@@ -202,6 +202,10 @@ func (w *thinkingToContentWriter) finalize() {
 	if w.stream {
 		w.pumpSSE()
 		if w.pending.Len() > 0 {
+			w.pending.WriteByte('\n')
+			w.pumpSSE()
+		}
+		if w.pending.Len() > 0 {
 			_, _ = w.ResponseWriter.Write(w.pending.Bytes())
 			w.pending.Reset()
 		}

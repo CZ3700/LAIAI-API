@@ -693,12 +693,12 @@ func (r *Relay) HandleChatCompletions(c *gin.Context) {
 	rdb := r.DB.WithContext(c.Request.Context())
 
 	// 1. API Key 认证
-	auth := c.GetHeader("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") {
+	rawKey := ExtractAPIKey(c)
+	if rawKey == "" {
 		relayErr(c, http.StatusUnauthorized, "missing api key")
 		return
 	}
-	key, err := identity.VerifyKey(rdb, strings.TrimPrefix(auth, "Bearer "), r.Now())
+	key, err := identity.VerifyKey(rdb, rawKey, r.Now())
 	if err != nil {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
@@ -1273,8 +1273,17 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		u, outBytes, streamErr = ad.pipeJSON(c, respBody)
 	}
 	if ttc != nil {
-		ttc.finalize()
+		if stream || streamErr == nil {
+			ttc.finalize()
+		}
 		c.Writer = origWriter
+	}
+	if !stream && streamErr != nil && !c.Writer.Written() {
+		r.release(hold.ID)
+		r.Log.Warn("upstream response body read failed", "channel", ch.ID, "model", model, "err", streamErr)
+		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream response body unreadable")
+		relayErr(c, http.StatusBadGateway, "upstream read failed")
+		return chatDone
 	}
 	inv.UsageSource = invocation.UsageSourceUpstream
 	// 第三档兜底（**按字段独立判定**）：上游缺某项 usage 就按估算补（宁可少收不多收）。

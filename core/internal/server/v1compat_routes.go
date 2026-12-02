@@ -3,6 +3,8 @@ package server
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math"
@@ -81,6 +83,7 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 
 			org.GET("/user/wallet", s.v1UserWallet)
 			org.GET("/user/recharge_records", s.v1UserRechargeRecords)
+			org.POST("/user/affiliate/transfer", s.v1TransferAffiliateCommission)
 			org.GET("/ark-monitor/overview", s.v1ArkUserOverview)
 			org.GET("/assets/user/list", s.v1AssetsUserList)
 			org.GET("/assets/user/groups", s.v1AssetsUserGroups)
@@ -252,6 +255,14 @@ func (s *Server) buildV1UserDTO(user *identity.User, orgID uint64, fallbackRole 
 		}
 	}
 	posted, _, _ := ledger.OrgBalances(s.db, orgID, ledger.AccountUserCredit)
+	var userMeta struct {
+		CreatedAt time.Time `gorm:"column:created_at"`
+	}
+	_ = s.readOnly().Table("users").Select("created_at").Where("id = ?", user.ID).Take(&userMeta).Error
+	createdAt := userMeta.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = s.now()
+	}
 	displayName := cmp.Or(strings.TrimSpace(user.DisplayName), user.Email)
 	return gin.H{
 		"id":                         user.ID,
@@ -260,6 +271,7 @@ func (s *Server) buildV1UserDTO(user *identity.User, orgID uint64, fallbackRole 
 		"username":                   displayName,
 		"display_name":               user.DisplayName,
 		"email":                      user.Email,
+		"mobile":                     "",
 		"org_id":                     orgID,
 		"role":                       uiRole,
 		"plat_role":                  role,
@@ -271,6 +283,7 @@ func (s *Server) buildV1UserDTO(user *identity.User, orgID uint64, fallbackRole 
 		"display_currency":           normalizeCurrency(user.DisplayCurrency),
 		"currency_display_available": s.currencyDisplayAvailable(user.ID, orgID),
 		"totp_enabled":               user.TOTPEnabled != 0,
+		"created_at":                 createdAt.UTC().Format(time.RFC3339),
 	}
 }
 
@@ -624,7 +637,7 @@ func (s *Server) v1DashboardStats(c *gin.Context) {
 		_ = rdb.Model(&ledger.Account{}).Where("type = ?", ledger.AccountUserCredit).
 			Select("COALESCE(SUM(posted_balance), 0)").Scan(&posted).Error
 		_ = rdb.Model(&ledger.Account{}).Where("type = ?", ledger.AccountUserCredit).
-			Select("COALESCE(SUM(held_balance), 0)").Scan(&held).Error
+			Select("COALESCE(SUM(held_amount), 0)").Scan(&held).Error
 	} else {
 		posted, held, _ = ledger.OrgBalances(s.db.WithContext(ctx), claims.OrgID, ledger.AccountUserCredit)
 	}
@@ -712,12 +725,16 @@ func (s *Server) v1DashboardStats(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
-func (s *Server) siteLocation() *time.Location {
+func defaultSiteLocation() *time.Location {
 	loc, err := time.LoadLocation("Asia/Shanghai")
 	if err != nil {
 		return time.FixedZone("CST", 8*3600)
 	}
 	return loc
+}
+
+func (s *Server) siteLocation() *time.Location {
+	return s.SiteLocation()
 }
 
 func (s *Server) orgAvailableBalance(ctx context.Context, orgID uint64) (decimal.Decimal, bool) {
@@ -789,46 +806,47 @@ func (s *Server) formatV1Token(k identity.APIKey, availableBalance decimal.Decim
 		userIDStr = strconv.FormatUint(*k.UserID, 10)
 	}
 	return gin.H{
-		"id":                          k.ID,
-		"user_id":                     userIDStr,
-		"org_id":                      k.OrgID,
-		"name":                        k.Name,
-		"kid":                         kid,
-		"token_key":                   k.Prefix + "••••••••••••••••",
-		"key_prefix":                  k.Prefix,
-		"masked_key":                  k.Prefix + "••••••••••••••••",
-		"is_active":                   k.Status,
-		"status":                      k.Status,
-		"scopes":                      k.Scopes,
-		"quota_limit":                 quotaLimit,
-		"quota_limit_f":               quotaLimit,
-		"quota_used":                  usedQuota,
-		"used_amount":                 usedQuota,
-		"daily_quota_limit":           k.DailyQuotaLimit,
-		"daily_quota_used":            k.DailyQuotaUsed,
-		"current_daily_quota_used":    effDaily,
-		"weekly_quota_limit":          k.WeeklyQuotaLimit,
-		"weekly_quota_used":           k.WeeklyQuotaUsed,
-		"current_weekly_quota_used":   effWeekly,
-		"monthly_quota_limit":         k.MonthlyQuotaLimit,
-		"monthly_quota_used":          k.MonthlyQuotaUsed,
-		"current_monthly_quota_used":  effMonthly,
-		"last_reset_day":              k.LastResetDay,
-		"last_reset_week":             k.LastResetWeek,
-		"last_reset_month":            k.LastResetMonth,
-		"allowed_models":              models,
-		"allowed_ips":                 k.AllowIPs,
-		"rps_limit":                   k.RPSLimit,
-		"rpm_limit":                   k.RPMLimit,
-		"tpm_limit":                   k.TPMLimit,
-		"route_policy":                k.RoutePolicy,
-		"billing_rule":                cmp.Or(k.RoutePolicy, "order"),
-		"high_availability":           k.HighAvailability,
-		"expires_at":                  k.ExpiresAt,
-		"last_used_at":                k.LastUsedAt,
-		"created_at":                  k.CreatedAt,
-		"updated_at":                  k.UpdatedAt,
-		"unavailable_reason":          unavailableReason,
+		"id":                         k.ID,
+		"user_id":                    userIDStr,
+		"org_id":                     k.OrgID,
+		"name":                       k.Name,
+		"kid":                        kid,
+		"token_key":                  k.Prefix + "••••••••••••••••",
+		"key_prefix":                 k.Prefix,
+		"masked_key":                 k.Prefix + "••••••••••••••••",
+		"is_active":                  k.Status,
+		"status":                     k.Status,
+		"scopes":                     k.Scopes,
+		"quota_limit":                quotaLimit,
+		"quota_limit_f":              quotaLimit,
+		"quota_used":                 usedQuota,
+		"used_quota":                 usedQuota,
+		"used_amount":                usedQuota,
+		"daily_quota_limit":          k.DailyQuotaLimit,
+		"daily_quota_used":           k.DailyQuotaUsed,
+		"current_daily_quota_used":   effDaily,
+		"weekly_quota_limit":         k.WeeklyQuotaLimit,
+		"weekly_quota_used":          k.WeeklyQuotaUsed,
+		"current_weekly_quota_used":  effWeekly,
+		"monthly_quota_limit":        k.MonthlyQuotaLimit,
+		"monthly_quota_used":         k.MonthlyQuotaUsed,
+		"current_monthly_quota_used": effMonthly,
+		"last_reset_day":             k.LastResetDay,
+		"last_reset_week":            k.LastResetWeek,
+		"last_reset_month":           k.LastResetMonth,
+		"allowed_models":             models,
+		"allowed_ips":                k.AllowIPs,
+		"rps_limit":                  k.RPSLimit,
+		"rpm_limit":                  k.RPMLimit,
+		"tpm_limit":                  k.TPMLimit,
+		"route_policy":               k.RoutePolicy,
+		"billing_rule":               cmp.Or(k.RoutePolicy, "order"),
+		"high_availability":          k.HighAvailability,
+		"expires_at":                 k.ExpiresAt,
+		"last_used_at":               k.LastUsedAt,
+		"created_at":                 k.CreatedAt,
+		"updated_at":                 k.UpdatedAt,
+		"unavailable_reason":         unavailableReason,
 	}
 }
 
@@ -845,7 +863,7 @@ func (s *Server) v1ListTokens(c *gin.Context) {
 	for _, k := range keys {
 		out = append(out, s.formatV1Token(k, avail, hasBal))
 	}
-	c.JSON(http.StatusOK, gin.H{"data": out})
+	c.JSON(http.StatusOK, gin.H{"data": out, "total": len(out)})
 }
 
 func (s *Server) v1CreateToken(c *gin.Context) {
@@ -962,7 +980,8 @@ func (s *Server) v1CreateToken(c *gin.Context) {
 	}
 	avail, hasBal := s.orgAvailableBalance(ctx, claims.OrgID)
 	out := s.formatV1Token(*issued, avail, hasBal)
-	out["key"] = plaintext // 红线 7：明文仅创建时返回一次
+	out["key"] = plaintext       // 红线 7：明文仅创建时返回一次
+	out["token_key"] = plaintext // tkeapi 文档字段兼容，与 key 同值
 	c.JSON(http.StatusCreated, out)
 }
 
@@ -1214,6 +1233,11 @@ func (s *Server) v1UserWallet(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "wallet query failed")
 		return
 	}
+	commPosted, commHeld, _ := ledger.OrgBalances(s.db.WithContext(ctx), claims.OrgID, ledger.AccountUserCommission)
+	availComm := commPosted.Sub(commHeld)
+	if availComm.IsNegative() {
+		availComm = decimal.Zero
+	}
 	var totalRecharged decimal.Decimal
 	_ = s.readOnly().WithContext(ctx).Model(&TopupOrder{}).
 		Where("org_id = ? AND status = ?", claims.OrgID, topupPaid).
@@ -1224,10 +1248,14 @@ func (s *Server) v1UserWallet(c *gin.Context) {
 		Select("COALESCE(SUM(cost_usd), 0)").Scan(&totalConsumed).Error
 
 	c.JSON(http.StatusOK, gin.H{
-		"balance":         posted,
-		"held":            held,
-		"total_recharged": totalRecharged,
-		"total_consumed":  totalConsumed,
+		"balance":              posted,
+		"held":                 held,
+		"spent":                totalConsumed,
+		"total_recharged":      totalRecharged,
+		"total_consumed":       totalConsumed,
+		"affiliate_commission": availComm,
+		"user_level":           "default",
+		"discount_rate":        1.0,
 	})
 }
 
@@ -1238,8 +1266,118 @@ func (s *Server) v1UserRechargeRecords(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "query recharge records failed")
 		return
 	}
-	if rows == nil {
-		rows = []TopupOrder{}
+	items := make([]gin.H, 0, len(rows))
+	for _, r := range rows {
+		items = append(items, gin.H{
+			"id":           r.ID,
+			"order_no":     r.OrderNo,
+			"org_id":       r.OrgID,
+			"provider":     r.Provider,
+			"method":       r.Provider,
+			"amount":       r.AmountUSD,
+			"amount_usd":   r.AmountUSD,
+			"pay_amount":   r.PayAmount,
+			"pay_currency": r.PayCurrency,
+			"status":       r.Status,
+			"trade_no":     r.TradeNo,
+			"created_at":   r.CreatedAt,
+			"paid_at":      r.PaidAt,
+		})
 	}
-	c.JSON(http.StatusOK, rows)
+	c.JSON(http.StatusOK, gin.H{"data": items, "total": len(items)})
+}
+
+var errInsufficientCommissionBalance = errors.New("insufficient commission balance")
+
+func (s *Server) v1TransferAffiliateCommission(c *gin.Context) {
+	claims := mustClaims(c)
+	var req struct {
+		Amount decimal.Decimal `json:"amount"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || !req.Amount.IsPositive() {
+		fail(c, http.StatusBadRequest, "amount must be positive")
+		return
+	}
+	var rnd [12]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		fail(c, http.StatusInternalServerError, "generate transfer id failed")
+		return
+	}
+	idemSuffix := hex.EncodeToString(rnd[:])
+	ctx := c.Request.Context()
+
+	var newBalance, remainingComm decimal.Decimal
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		commAcc, e := ledger.EnsureAccount(tx, claims.OrgID, ledger.AccountUserCommission)
+		if e != nil {
+			return e
+		}
+		creditAcc, e := ledger.EnsureAccount(tx, claims.OrgID, ledger.AccountUserCredit)
+		if e != nil {
+			return e
+		}
+		q := tx
+		if tx.Dialector.Name() != "sqlite" {
+			q = tx.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		var lockedComm ledger.Account
+		if e := q.Where("id = ?", commAcc.ID).First(&lockedComm).Error; e != nil {
+			return e
+		}
+		if lockedComm.Available().LessThan(req.Amount) {
+			return errInsufficientCommissionBalance
+		}
+		if _, _, e := ledger.Post(tx, ledger.PostInput{
+			IdempotencyKey: "aff_xfer_out:" + idemSuffix,
+			AccountID:      commAcc.ID,
+			Kind:           ledger.KindDebit,
+			Delta:          req.Amount.Neg(),
+			RefType:        "affiliate_transfer",
+			RefID:          strconv.FormatUint(claims.OrgID, 10),
+			Reason:         "transfer commission to credit wallet",
+		}); e != nil {
+			return e
+		}
+		if _, _, e := ledger.Post(tx, ledger.PostInput{
+			IdempotencyKey: "aff_xfer_in:" + idemSuffix,
+			AccountID:      creditAcc.ID,
+			Kind:           ledger.KindCredit,
+			Delta:          req.Amount,
+			RefType:        "affiliate_transfer",
+			RefID:          strconv.FormatUint(claims.OrgID, 10),
+			Reason:         "transfer commission to credit wallet",
+		}); e != nil {
+			return e
+		}
+		cPosted, cHeld, e := ledger.OrgBalances(tx, claims.OrgID, ledger.AccountUserCredit)
+		if e != nil {
+			return e
+		}
+		mPosted, mHeld, e := ledger.OrgBalances(tx, claims.OrgID, ledger.AccountUserCommission)
+		if e != nil {
+			return e
+		}
+		newBalance = cPosted.Sub(cHeld)
+		if newBalance.IsNegative() {
+			newBalance = decimal.Zero
+		}
+		remainingComm = mPosted.Sub(mHeld)
+		if remainingComm.IsNegative() {
+			remainingComm = decimal.Zero
+		}
+		return nil
+	})
+	if errors.Is(err, errInsufficientCommissionBalance) || errors.Is(err, ledger.ErrInsufficientBalance) {
+		fail(c, http.StatusBadRequest, "划转金额不能超过佣金钱包余额")
+		return
+	}
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "affiliate commission transfer failed")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"message":              "Commission transferred successfully",
+		"new_balance":          newBalance,
+		"remaining_commission": remainingComm,
+	})
 }

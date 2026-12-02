@@ -475,5 +475,6 @@ func DeleteDoc(ctx context.Context, db *gorm.DB, id uint64) error {
 
 // ClearAllDocs 清空全部文档与译文（管理员重置用）。
 func ClearAllDocs(ctx context.Context, db *gorm.DB) error {
+	ResetPresetSyncMark(db)
 	return db.WithContext(ctx).Where("1 = 1").Delete(&APIDoc{}).Error
 }

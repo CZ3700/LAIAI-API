@@ -28,7 +28,7 @@ func CallUpstreamActionRaw(
 	rateRetryOverride time.Duration,
 ) ([]byte, int, error) {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
+		httpClient = defaultGuardedHTTPClient
 	}
 	ver := cmp.Or(strings.TrimSpace(version), DefaultArkAPIVersion)
 	trimmedBase := strings.TrimRight(strings.TrimSpace(proxyBase), "/")

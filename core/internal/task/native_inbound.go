@@ -18,18 +18,9 @@ import (
 	"gorm.io/gorm"
 )
 
-// authKeyFlexible 支持 Bearer <key>、Token <key>（Vidu SDK）及 x-api-key 请求头。
+// authKeyFlexible 支持 Bearer/Token <key>、x-api-key、x-goog-api-key 及 ?key= 参数。
 func (s *Service) authKeyFlexible(c *gin.Context) (*identity.APIKey, bool) {
-	raw := ""
-	auth := strings.TrimSpace(c.GetHeader("Authorization"))
-	switch {
-	case strings.HasPrefix(auth, "Bearer "):
-		raw = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
-	case strings.HasPrefix(auth, "Token "):
-		raw = strings.TrimSpace(strings.TrimPrefix(auth, "Token "))
-	case strings.TrimSpace(c.GetHeader("x-api-key")) != "":
-		raw = strings.TrimSpace(c.GetHeader("x-api-key"))
-	}
+	raw := relay.ExtractAPIKey(c)
 	if raw == "" {
 		taskErr(c, http.StatusUnauthorized, "missing api key")
 		return nil, false
@@ -503,6 +494,44 @@ func (s *Service) HandleDashScopeNativeGet(c *gin.Context) {
 			return
 		}
 		taskErr(c, http.StatusInternalServerError, "task query failed")
+		return
+	}
+	meta := parseTaskRequestMeta(t.RequestMetaJSON)
+	if strings.HasPrefix(meta.InboundPath, "/api/v1/tools/") ||
+		strings.HasPrefix(strings.ToLower(t.Model), "vve-") ||
+		strings.HasPrefix(strings.ToLower(t.Model), "vvs-") {
+		mkStatus := "running"
+		switch t.Status {
+		case StatusQueued:
+			mkStatus = "pending"
+		case StatusSucceeded:
+			mkStatus = "success"
+		case StatusFailed:
+			mkStatus = "failed"
+		case StatusCancelled:
+			mkStatus = "cancelled"
+		}
+		resp := gin.H{
+			"task_id": t.TaskID,
+			"status":  mkStatus,
+		}
+		if mkStatus == "success" && t.ResultURL != "" {
+			resultObj := gin.H{"video_url": t.ResultURL}
+			if meta.Duration > 0 {
+				resultObj["duration"] = meta.Duration
+			}
+			if meta.Resolution != "" {
+				resultObj["resolution"] = meta.Resolution
+			}
+			if meta.FPS > 0 {
+				resultObj["fps"] = meta.FPS
+			}
+			resp["result"] = resultObj
+		}
+		if (mkStatus == "failed" || mkStatus == "cancelled") && t.FailReason != "" {
+			resp["error"] = t.FailReason
+		}
+		c.JSON(http.StatusOK, resp)
 		return
 	}
 	c.JSON(http.StatusOK, forward.WrapDashScopeQuery(taskToOfficialView(t)))

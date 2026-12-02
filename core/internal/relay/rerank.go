@@ -2,18 +2,20 @@ package relay
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
+	"github.com/laiai/laiai-next/core/internal/pricing"
+	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
 
@@ -63,12 +65,12 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 	t0 := r.Now()
 	rdb := r.DB.WithContext(c.Request.Context())
 
-	auth := c.GetHeader("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") {
+	rawKey := ExtractAPIKey(c)
+	if rawKey == "" {
 		relayErr(c, http.StatusUnauthorized, "missing api key")
 		return
 	}
-	key, err := identity.VerifyKey(rdb, strings.TrimPrefix(auth, "Bearer "), r.Now())
+	key, err := identity.VerifyKey(rdb, rawKey, r.Now())
 	if err != nil {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
@@ -94,8 +96,18 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		Model     string `json:"model"`
 		Query     string `json:"query"`
 		Documents []any  `json:"documents"`
+		Input     struct {
+			Query     string `json:"query"`
+			Documents []any  `json:"documents"`
+		} `json:"input"`
 	}
-	if err := json.Unmarshal(body, &req); err != nil || req.Model == "" || req.Query == "" || len(req.Documents) == 0 {
+	jerr := json.Unmarshal(body, &req)
+	query := cmp.Or(req.Query, req.Input.Query)
+	docs := req.Documents
+	if len(docs) == 0 {
+		docs = req.Input.Documents
+	}
+	if jerr != nil || req.Model == "" || query == "" || len(docs) == 0 {
 		relayErr(c, http.StatusBadRequest, "model, query and documents are required")
 		return
 	}
@@ -110,15 +122,30 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 	}
 	inv.Model = req.Model
 
-	price, err := r.cachedPrice(req.Model)
-	if err != nil {
-		relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", req.Model))
-		return
+	binding, bRule := r.cachedBillingRule(req.Model)
+	fwd := r.resolveForwardRule(c.Request.Context(), req.Model, inferInboundCategory(c.Request.URL.Path), c.Request.URL.Path)
+	if fwd != nil {
+		inv.ForwardRuleEID = fwd.EID
 	}
 
-	estIn := countRerankTokens(req.Query, req.Documents, len(body))
+	estIn := countRerankTokens(query, docs, len(body))
 	groupRatio := r.cachedRatio(key.OrgID, req.Model)
-	holdAmount := price.ChatCost(estIn, 0, 0).Mul(groupRatio)
+	timeMult := decimal.NewFromInt(1)
+	var price *ModelPrice
+	var holdAmount decimal.Decimal
+	if bRule != nil {
+		timeMult = pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
+		inv.BillingRulePID = bRule.PID
+		holdAmount = computeInputTokenRuleHold(binding, bRule, estIn, groupRatio, timeMult)
+	} else {
+		var perr error
+		price, perr = r.cachedPrice(req.Model)
+		if perr != nil {
+			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", req.Model))
+			return
+		}
+		holdAmount = price.ChatCost(estIn, 0, 0).Mul(groupRatio)
+	}
 	var hold *ledger.Hold
 	err = r.DB.Transaction(func(tx *gorm.DB) error {
 		// 分片感知 hold：org 未分片(n≤1)时与 CreateHold 逐字一致（零回归），分片后按 RequestID 散列打散写热点。
@@ -154,19 +181,25 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 
 	// 换渠道重试（Adapter contract v2 第二期：统一 forwardWithFailover）
 	build := func(ctx context.Context, ch *Channel, credential string) (*http.Request, error) {
-		url, ah, av, uerr := rerankUpstreamURL(ch, credential)
-		if uerr != nil {
-			// 任意 URL 构造失败=该 provider 不支持 rerank→400（保真旧"uerr!=nil→400"语义，
-			// 不依赖 mode.go"只返哨兵或 nil"不变量；对抗 review 记档的隐性耦合封堵）。
-			return nil, errRerankUnsupported
-		}
 		upBody, _ := mappedRawBody(ch, body, req.Model) // 模型映射（0009）
-		upReq, berr := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(upBody))
+		upReq, berr := buildForwardModeRequest(ctx, ch, fwd, credential, "application/json", upBody, func() (*http.Request, error) {
+			url, ah, av, uerr := rerankUpstreamURL(ch, credential)
+			if uerr != nil {
+				// 任意 URL 构造失败=该 provider 不支持 rerank→400（保真旧"uerr!=nil→400"语义，
+				// 不依赖 mode.go"只返哨兵或 nil"不变量；对抗 review 记档的隐性耦合封堵）。
+				return nil, errRerankUnsupported
+			}
+			req, rerr := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(upBody))
+			if rerr != nil {
+				return nil, rerr
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(ah, av)
+			return req, nil
+		})
 		if berr != nil {
 			return nil, berr
 		}
-		upReq.Header.Set("Content-Type", "application/json")
-		upReq.Header.Set(ah, av)
 		// 渠道级 header override（contract v2 作用域扩展）
 		applyHeaderOverrideForMode(upReq, ch.HeaderOverride, credential, ModeRerank)
 		return upReq, nil
@@ -192,24 +225,27 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 	raw, rerr := readResponseBody(responseBody, maxJSONResponseBytes)
 	if rerr != nil {
 		r.release(hold.ID)
+		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream response body unreadable")
 		relayErr(c, http.StatusBadGateway, "upstream read failed")
 		return
 	}
 	inv.FRTMs = int(r.Now().Sub(t0).Milliseconds())
 
-	// usage 解析：兼容 Jina/SiliconFlow 的 usage.total_tokens / usage.prompt_tokens 与
+	// usage 解析：兼容 Jina/SiliconFlow/DashScope 的 usage.total_tokens / usage.prompt_tokens 与
 	// Cohere 的 meta.billed_units.search_units（无 token 时回退估算，宁少不多）。
 	var parsed struct {
 		Usage struct {
 			TotalTokens  int64 `json:"total_tokens"`
 			PromptTokens int64 `json:"prompt_tokens"`
 		} `json:"usage"`
+		Meta struct {
+			BilledUnits struct {
+				SearchUnits int64 `json:"search_units"`
+			} `json:"billed_units"`
+		} `json:"meta"`
 	}
 	_ = json.Unmarshal(raw, &parsed)
-	inTokens := parsed.Usage.TotalTokens
-	if inTokens == 0 {
-		inTokens = parsed.Usage.PromptTokens
-	}
+	inTokens := cmp.Or(parsed.Usage.TotalTokens, parsed.Usage.PromptTokens, parsed.Meta.BilledUnits.SearchUnits)
 	inv.UsageSource = invocation.UsageSourceUpstream
 	if inTokens == 0 {
 		inTokens = estIn
@@ -219,7 +255,13 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 
 	c.Data(http.StatusOK, "application/json", raw)
 
-	actual := price.ChatCost(inTokens, 0, 0).Mul(groupRatio).Mul(r.byokFactor(ch, key.OrgID)).Round(8) // BYOK 费率（0044，非 BYOK=1）
+	byok := r.byokFactor(ch, key.OrgID)
+	var actual decimal.Decimal
+	if bRule != nil {
+		actual, _ = computeInputTokenRuleActual(binding, bRule, inTokens, groupRatio, byok, timeMult)
+	} else {
+		actual = price.ChatCost(inTokens, 0, 0).Mul(groupRatio).Mul(byok).Round(8) // BYOK 费率（0044，非 BYOK=1）
+	}
 	defer func() {
 		_ = identity.AddKeyUsageSigned(r.DB, key.ID, actual.Sub(holdAmount))
 		quotaSettled = true

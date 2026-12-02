@@ -558,10 +558,17 @@ func SyncAllAccounts(
 			if strings.TrimSpace(apiKey) == "" {
 				continue
 			}
-			const pageSize = 50
+			const (
+				pageSize            = 50
+				maxMonitorTaskPages = 100
+			)
 			bindingOK := true
 			seen := make(map[string]struct{})
 			for page := 1; ; page++ {
+				if page > maxMonitorTaskPages {
+					bindingOK = false
+					break
+				}
 				remoteTasks, err := arkClient.PullEndpointVideoTasks(ctx, openAIOverride, apiKey, b.EndpointID, page, pageSize)
 				if err != nil {
 					bindingOK = false
@@ -596,8 +603,11 @@ func SyncAllAccounts(
 		}
 
 		for _, period := range billPeriods {
-			const limit = 100
-			for offset := 0; ; {
+			const (
+				limit                = 100
+				maxMonitorBillOffset = 50000
+			)
+			for offset := 0; offset < maxMonitorBillOffset; {
 				bills, total, err := arkClient.ListSplitBillDetail(ctx, period, limit, offset)
 				if err != nil || len(bills) == 0 {
 					break

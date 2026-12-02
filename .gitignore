@@ -13,7 +13,9 @@ node_modules/
 *.bundle
 coverage.out
 /.cache/ark-mock-baseline/
+/.cache/dev-local/
 
 # OS / editor
 .DS_Store
 Thumbs.db
+/.openidea/

@@ -1,6 +1,7 @@
 package v1compat_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/glebarez/sqlite"
@@ -135,6 +136,77 @@ func TestPresetDocsAndCRUD(t *testing.T) {
 	}
 	if doc3.Slug != "endpoints" || doc3.Title != "Available Endpoints Overview" {
 		t.Fatalf("unexpected doc3: %+v", doc3)
+	}
+
+	// Verify full 9 categories / 33 articles, examples common-errors appendix, multi-lang & stale preset upgrade.
+	if len(tree) != 9 {
+		t.Fatalf("expected 9 doc categories, got %d", len(tree))
+	}
+	countNodes := 0
+	for _, cat := range tree {
+		for _, child := range cat.Children {
+			countNodes++
+			detail, derr := v1compat.GetDocDetail(ctx, db, child.ID, "zh", false, true)
+			if derr != nil || strings.TrimSpace(detail.Content) == "" {
+				t.Fatalf("doc %s missing zh content: %v", child.Slug, derr)
+			}
+			if cat.Slug == "examples" && !strings.Contains(detail.Content, "常见错误码与问题排查") {
+				t.Fatalf("examples doc %s missing common-errors appendix", child.Slug)
+			}
+			if child.Slug == "volc-video" && len(detail.Content) < 6000 {
+				t.Fatalf("expected full volc-video doc >=6000 bytes, got %d", len(detail.Content))
+			}
+			if child.Slug == "error-codes" && len(detail.Content) < 3500 {
+				t.Fatalf("expected full error-codes doc >=3500 bytes, got %d", len(detail.Content))
+			}
+			if child.Slug == "site-api-user" && !strings.Contains(detail.Content, "/api/v1/user/affiliate/transfer") {
+				t.Fatalf("expected site-api-user doc to document /api/v1/user/affiliate/transfer")
+			}
+			if child.Slug == "endpoints" && !strings.Contains(detail.Content, "/api/v3/responses") {
+				t.Fatalf("expected endpoints doc to include full volcengine/vendor routes")
+			}
+			if cat.Slug == "examples" {
+				enDet, eerr := v1compat.GetDocDetail(ctx, db, child.ID, "en", false, true)
+				if eerr != nil || !strings.Contains(enDet.Content, "Common Error Codes") {
+					t.Fatalf("examples doc %s missing EN common-errors appendix: %v", child.Slug, eerr)
+				}
+			}
+		}
+	}
+	if countNodes != 33 {
+		t.Fatalf("expected 33 preset articles, got %d", countNodes)
+	}
+	if jaTree, jerr := v1compat.ListDocTree(ctx, db, "ja", true); jerr != nil || len(jaTree) == 0 || jaTree[0].Title != "1. クイックスタート" {
+		t.Fatalf("expected Japanese root category translation, got err=%v tree=%+v", jerr, jaTree)
+	}
+
+	// Simulate stale preset content + admin is_active override and verify EnsurePresetDocs upgrades content while preserving is_active.
+	if err := db.Model(&v1compat.APIDoc{}).Where("is_preset = 1 AND slug = ?", "volc-video").Updates(map[string]any{
+		"content":    "stale placeholder",
+		"sort_order": 999,
+		"is_active":  0,
+	}).Error; err != nil {
+		t.Fatalf("seed stale preset: %v", err)
+	}
+	v1compat.ResetPresetSyncMark(db)
+	if err := v1compat.EnsurePresetDocs(ctx, db, false); err != nil {
+		t.Fatalf("EnsurePresetDocs upgrade failed: %v", err)
+	}
+	var upgraded v1compat.APIDoc
+	if err := db.Where("is_preset = 1 AND slug = ?", "volc-video").First(&upgraded).Error; err != nil {
+		t.Fatalf("reload upgraded preset: %v", err)
+	}
+	if len(upgraded.Content) < 6000 || upgraded.SortOrder != 50 {
+		t.Fatalf("expected preset upgrade (len=%d, sort_order=%d)", len(upgraded.Content), upgraded.SortOrder)
+	}
+	if upgraded.IsActive != 0 {
+		t.Fatalf("expected non-force preset upgrade to preserve is_active=0, got %d", upgraded.IsActive)
+	}
+	if err := v1compat.EnsurePresetDocs(ctx, db, true); err != nil {
+		t.Fatalf("EnsurePresetDocs forceReset failed: %v", err)
+	}
+	if err := db.Where("is_preset = 1 AND slug = ?", "volc-video").First(&upgraded).Error; err != nil || upgraded.IsActive != 1 {
+		t.Fatalf("expected forceReset to restore is_active=1, got %+v err=%v", upgraded, err)
 	}
 
 	// Admin CRUD + cycle protection

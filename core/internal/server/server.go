@@ -49,32 +49,33 @@ type Options struct {
 }
 
 type Server struct {
-	db                  *gorm.DB
-	readDB              *gorm.DB // 只读副本（规模化）；nil 时 readOnly() 回退主 db。仅非金钱分析读用。
-	secret              []byte
-	adminToken          []byte
-	keyring             *crypto.Keyring
-	authLimiter         *ipLimiter
-	diagLimiter         *ipLimiter         // per-user Key 检测配额（§4.8）——以 userID 为键，抗 IP 轮换
-	twofaLimiter        *ipLimiter         // 2FA 二阶段 per-account 限流（防中间票窗口内暴力猜 TOTP）
-	relay               *relay.Relay       // 渠道一键测试用；nil = 测试端点 503
-	mailer              mailer.Mailer      // 邮件发送；nil = 邮件功能禁用
-	notify              *notify.Dispatcher // 统一通知层（§4.9）；nil = 通知禁用
-	log                 *slog.Logger
-	now                 func() time.Time    // 可注入时钟，测试用
-	invRetentionDefault int                 // 调用日志保留天数的启动期默认（ext_settings 未配置时回退）
-	invocationQueries   invocationQueryGate // v1 metadata queries: global 4, subject 2, zero wait.
-	forwardResolver     *forward.Resolver
-	taskService         *task.Service
-	settingsCache       settingsCache
-	upstreamHTTP        *http.Client
-	arkHTTPClient       *http.Client
-	arkOpenAIOverride   string
-	arkPollOverride     time.Duration
-	maintenanceRunning  atomic.Bool
-	dailySyncTracker    invocation.DailySyncTracker
-	scheduleMu          sync.Mutex
-	scheduleCh          chan struct{}
+	db                   *gorm.DB
+	readDB               *gorm.DB // 只读副本（规模化）；nil 时 readOnly() 回退主 db。仅非金钱分析读用。
+	secret               []byte
+	adminToken           []byte
+	keyring              *crypto.Keyring
+	authLimiter          *ipLimiter
+	diagLimiter          *ipLimiter         // per-user Key 检测配额（§4.8）——以 userID 为键，抗 IP 轮换
+	twofaLimiter         *ipLimiter         // 2FA 二阶段 per-account 限流（防中间票窗口内暴力猜 TOTP）
+	relay                *relay.Relay       // 渠道一键测试用；nil = 测试端点 503
+	mailer               mailer.Mailer      // 邮件发送；nil = 邮件功能禁用
+	notify               *notify.Dispatcher // 统一通知层（§4.9）；nil = 通知禁用
+	log                  *slog.Logger
+	now                  func() time.Time    // 可注入时钟，测试用
+	invRetentionDefault  int                 // 调用日志保留天数的启动期默认（ext_settings 未配置时回退）
+	invocationQueries    invocationQueryGate // v1 metadata queries: global 4, subject 2, zero wait.
+	forwardResolver      *forward.Resolver
+	taskService          *task.Service
+	settingsCache        settingsCache
+	upstreamHTTP         *http.Client
+	arkHTTPClient        *http.Client
+	arkOpenAIOverride    string
+	arkPollOverride      time.Duration
+	upstreamAssetGroupMu sync.Mutex
+	maintenanceRunning   atomic.Bool
+	dailySyncTracker     invocation.DailySyncTracker
+	scheduleMu           sync.Mutex
+	scheduleCh           chan struct{}
 }
 
 // readOnly 返回只读副本句柄（规模化：分析/用量/排行/公开价目等重读卸载到副本）；未配副本回退主库。
@@ -465,6 +466,9 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		vg.GET("/v1/video/generations/:id", ts.HandleGet)
 		vg.GET("/v1/video/generations/:id/content", ts.HandleContent)
 		vg.DELETE("/v1/video/generations/:id", ts.HandleCancel)
+		vg.GET("/v1/images/omni-image/:id", ts.HandleGet)
+		vg.GET("/v1/images/multi-image2image/:id", ts.HandleGet)
+		vg.GET("/v1/images/generations/:id", ts.HandleGet)
 		vg.POST("/v1/videos", ts.HandleCreate)
 		vg.POST("/v1/videos/generations", ts.HandleCreate)
 		vg.GET("/v1/videos/*rest", ts.HandleVideosWildcardGet)

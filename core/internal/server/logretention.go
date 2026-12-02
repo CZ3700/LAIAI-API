@@ -15,8 +15,11 @@ import (
 // 运营据此判断清理影响：各表总行数 + 最旧记录时间 + 当前生效保留期。空表 oldest 为 null。
 func (s *Server) adminLogStats(c *gin.Context) {
 	rdb := s.db.WithContext(c.Request.Context())
-	var invTotal, auditTotal, taskTotal int64
+	var invTotal, archTotal, auditTotal, taskTotal int64
 	rdb.Model(&invocation.Invocation{}).Count(&invTotal)
+	if err := rdb.Model(&invocation.InvocationArchive{}).Count(&archTotal).Error; err != nil && !isMissingTableErr(err) {
+		s.Log().Warn("query invocations_archive count", "err", err)
+	}
 	rdb.Model(&AuditLog{}).Count(&auditTotal)
 	rdb.Model(&task.Task{}).Count(&taskTotal)
 
@@ -25,13 +28,17 @@ func (s *Server) adminLogStats(c *gin.Context) {
 	var auditOldestMs *int64 // audit_logs.created_at 是 unix 毫秒
 	rdb.Model(&AuditLog{}).Select("MIN(created_at)").Scan(&auditOldestMs)
 
+	cfg := s.LoadLogCleanupSettings()
 	c.JSON(http.StatusOK, gin.H{
-		"invocations":    gin.H{"total": invTotal, "oldest_at": invOldest},
-		"audit_logs":     gin.H{"total": auditTotal, "oldest_at_ms": auditOldestMs},
-		"request_logs":   gin.H{"total": invTotal, "contexts": 0},
-		"task_lifecycle": gin.H{"tasks": taskTotal},
+		"invocations":         gin.H{"total": invTotal, "oldest_at": invOldest},
+		"invocations_archive": gin.H{"total": archTotal},
+		"audit_logs":          gin.H{"total": auditTotal, "oldest_at_ms": auditOldestMs},
+		"request_logs":        gin.H{"total": invTotal, "contexts": 0},
+		"task_lifecycle":      gin.H{"tasks": taskTotal},
 		"retention": gin.H{ // 当前生效保留期（已并入 env 回退），前端展示「清理将影响…」
-			"log_retention_days":       s.retentionDaysSetting("log_retention_days", s.invRetentionDefault),
+			"log_retention_days":       cfg.LogRetentionDays,
+			"log_row_retention_days":   cfg.LogRowRetentionDays,
+			"error_log_retention_days": cfg.ErrorLogRetentionDays,
 			"audit_log_retention_days": s.retentionDaysSetting("audit_log_retention_days", 0),
 			"task_log_retention_days":  s.retentionDaysSetting("task_log_retention_days", 30),
 		},

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/laiai/laiai-next/core/internal/forward"
+	"github.com/laiai/laiai-next/core/internal/relay"
 	"github.com/shopspring/decimal"
 )
 
@@ -58,10 +59,12 @@ type Client struct {
 	deleteGap      time.Duration // 仅测试可覆盖，0 表示 1s
 }
 
+var defaultGuardedHTTPClient = relay.NewGuardedClient(30*time.Second, false)
+
 // NewClient 创建火山方舟客户端。
 func NewClient(cfg ClientConfig, httpClient *http.Client) *Client {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
+		httpClient = defaultGuardedHTTPClient
 	}
 	cfg.Region = cmp.Or(strings.TrimSpace(cfg.Region), DefaultVolcRegion)
 	cfg.ProjectName = cmp.Or(strings.TrimSpace(cfg.ProjectName), "default")

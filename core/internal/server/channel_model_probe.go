@@ -485,6 +485,8 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 	}
 
 	extMap := s.loadV1ModelExtMap()
+	newExts := map[string]v1ModelExt{}
+	ensureMids := map[string]string{}
 	results := make([]gin.H, 0, len(cands))
 	importedCount := 0
 	var importedMids []string
@@ -572,7 +574,7 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 			if apiProvID == 0 {
 				apiProvID = pID
 			}
-			extMap[cand.ModelID] = v1ModelExt{
+			newExts[cand.ModelID] = v1ModelExt{
 				ProviderID:        pID,
 				APIProviderID:     apiProvID,
 				TypeID:            tID,
@@ -582,12 +584,8 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 				GroupRatios:       "{}",
 			}
 			importedCount++
-		} else {
-			ext := extMap[cand.ModelID]
-			if ext.Mid == "" {
-				ext.Mid = mid
-				extMap[cand.ModelID] = ext
-			}
+		} else if extMap[cand.ModelID].Mid == "" {
+			ensureMids[cand.ModelID] = mid
 		}
 
 		importedMids = append(importedMids, mid)
@@ -604,8 +602,30 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 		})
 	}
 
-	if b, err := json.Marshal(extMap); err == nil {
-		_ = s.upsertRawSetting(v1KeyModelExt, string(b))
+	if len(newExts) > 0 || len(ensureMids) > 0 {
+		if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			return updateSettingJSON(tx, v1KeyModelExt, map[string]v1ModelExt{}, func(m *map[string]v1ModelExt) error {
+				if *m == nil {
+					*m = make(map[string]v1ModelExt)
+				}
+				for k, v := range newExts {
+					(*m)[k] = v
+				}
+				for k, mid := range ensureMids {
+					ext := (*m)[k]
+					if ext.Mid == "" {
+						ext.Mid = mid
+						(*m)[k] = ext
+					}
+				}
+				return nil
+			})
+		}); err != nil {
+			s.Log().Error("save imported model extensions", "err", err)
+			fail(c, http.StatusInternalServerError, "save model extensions failed")
+			return
+		}
+		s.invalidateSettingsCache()
 	}
 
 	if req.ChannelID != nil && *req.ChannelID > 0 {

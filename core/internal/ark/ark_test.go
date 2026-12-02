@@ -3,8 +3,10 @@ package ark
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -341,5 +343,224 @@ func TestSyncAllAccountsWalletFuseRecoveryAndZeroDrift(t *testing.T) {
 	drifts, err := ledger.CheckDrift(db)
 	if err != nil || len(drifts) != 0 {
 		t.Fatalf("ledger drift detected: drifts=%+v err=%v", drifts, err)
+	}
+}
+
+func TestConcurrentConvertGroupRecoveryTenantIsolationAndPaginatedSync(t *testing.T) {
+	ignore := goleak.IgnoreCurrent()
+	t.Cleanup(func() { goleak.VerifyNone(t, ignore) })
+
+	db := openArkTestDB(t)
+	kr := testKeyring(t)
+
+	db.Exec(`INSERT INTO organizations (id, slug, name, credit_shards) VALUES (1, 'org1', 'Org1', 1), (2, 'org2', 'Org2', 1)`)
+	for _, oid := range []uint64{1, 2} {
+		acc, err := ledger.EnsureAccount(db, oid, ledger.AccountUserCredit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := ledger.Post(db, ledger.PostInput{
+			IdempotencyKey: fmt.Sprintf("conc-topup-%d", oid),
+			AccountID:      acc.ID,
+			Kind:           ledger.KindCredit,
+			Delta:          decimal.NewFromInt(100),
+			RefType:        "topup",
+			RefID:          fmt.Sprintf("ord-%d", oid),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var groupCreateCalls, assetCreateCalls atomic.Int32
+	mediaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"fp-`+r.URL.Path+`"`)
+		w.Header().Set("Content-Range", "bytes 0-0/256")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("a"))
+	}))
+	defer mediaSrv.Close()
+
+	arkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("Action") {
+		case "CreateAssetGroup":
+			n := groupCreateCalls.Add(1)
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"ResponseMetadata":{"Action":"CreateAssetGroup"},"Result":{"Id":"grp-fresh-%d"}}`, n)))
+		case "CreateAsset":
+			if gid, _ := body["GroupId"].(string); gid == "grp-stale" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"ResponseMetadata":{"Error":{"Code":"GroupNotFound","Message":"asset group not found"}}}`))
+				return
+			}
+			n := assetCreateCalls.Add(1)
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"ResponseMetadata":{"Action":"CreateAsset"},"Result":{"Id":"asset-conc-%d"}}`, n)))
+		case "GetAsset":
+			aid, _ := body["Id"].(string)
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"ResponseMetadata":{"Action":"GetAsset"},"Result":{"Id":%q,"Status":"Active"}}`, aid)))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer arkSrv.Close()
+
+	skEnc, _ := kr.Encrypt("sk-conc")
+	_ = saveExtSetting(db, "plugin_cfg:asset_manager:volc_access_key", "ak-conc")
+	_ = saveExtSetting(db, "plugin_cfg:asset_manager:volc_secret_key", skEnc)
+	_ = saveExtSetting(db, "plugin_cfg:asset_manager:volc_group_id", "grp-stale")
+
+	contentItems := make([]any, 0, 10)
+	for i := 0; i < 10; i++ {
+		contentItems = append(contentItems, map[string]any{
+			"type":      "image_url",
+			"image_url": map[string]any{"url": fmt.Sprintf("%s/item-%d.png", mediaSrv.URL, i)},
+		})
+	}
+	org1Body := map[string]any{"content": contentItems}
+	opts1 := ConvertRequestOptions{
+		OrgID:             1,
+		UserID:            1,
+		AssetConvert:      true,
+		AssetConvertNS:    PluginAssetManager,
+		AllowPrivateFetch: true,
+		PollInterval:      time.Millisecond,
+		OpenAIOverride:    arkSrv.URL,
+	}
+	logs1, err := ConvertBodyAssets(context.Background(), db, mediaSrv.Client(), kr, opts1, org1Body)
+	if err != nil {
+		t.Fatalf("concurrent ConvertBodyAssets org 1: %v", err)
+	}
+	if len(logs1) != 10 {
+		t.Fatalf("expected 10 converted assets, got %d (%v)", len(logs1), logs1)
+	}
+	if groupCreateCalls.Load() != 1 {
+		t.Fatalf("expected single synchronized CreateAssetGroup recovery call, got %d", groupCreateCalls.Load())
+	}
+	if assetCreateCalls.Load() != 10 {
+		t.Fatalf("expected 10 CreateAsset calls after group recovery, got %d", assetCreateCalls.Load())
+	}
+
+	// Org 2 converting the same URL must NOT hit Org 1's cached PluginAsset
+	opts2 := opts1
+	opts2.OrgID = 2
+	opts2.UserID = 2
+	org2Body := map[string]any{
+		"content": []any{
+			map[string]any{"type": "image_url", "image_url": map[string]any{"url": mediaSrv.URL + "/item-0.png"}},
+		},
+	}
+	if _, err := ConvertBodyAssets(context.Background(), db, mediaSrv.Client(), kr, opts2, org2Body); err != nil {
+		t.Fatalf("ConvertBodyAssets org 2: %v", err)
+	}
+	if assetCreateCalls.Load() != 11 {
+		t.Fatalf("expected org 2 to bypass org 1 asset cache and call CreateAsset, calls=%d", assetCreateCalls.Load())
+	}
+	var org1Count, org2Count int64
+	_ = db.Model(&PluginAsset{}).Where("org_id = ?", 1).Count(&org1Count).Error
+	_ = db.Model(&PluginAsset{}).Where("org_id = ?", 2).Count(&org2Count).Error
+	if org1Count != 10 || org2Count != 1 {
+		t.Fatalf("asset ownership counts = (%d, %d), want (10, 1)", org1Count, org2Count)
+	}
+
+	// Multi-page & multi-month SyncAllAccounts (>50 tasks and >100 split bills across prev/current months)
+	nowCST := time.Now().In(cstZone)
+	currAnchor := time.Date(nowCST.Year(), nowCST.Month(), 1, 10, 2, 10, 0, cstZone)
+	prevAnchor := currAnchor.AddDate(0, -1, 0)
+	currPeriod := currAnchor.Format("2006-01")
+	prevPeriod := prevAnchor.Format("2006-01")
+	currExpense := time.Date(nowCST.Year(), nowCST.Month(), 1, 10, 5, 0, 0, cstZone).Format("2006-01-02 15:04:05")
+	prevExpense := time.Date(prevAnchor.Year(), prevAnchor.Month(), 1, 10, 5, 0, 0, cstZone).Format("2006-01-02 15:04:05")
+
+	epKeyEnc, _ := kr.Encrypt("ep-paginated-key")
+	accRow := Account{Name: "PaginatedAcc", AccessKey: "ak-page", SecretKeyEnc: skEnc, Region: "cn-beijing"}
+	_ = db.Create(&accRow).Error
+	bindRow := EndpointBinding{AccountID: accRow.ID, EndpointID: "ep-page-1", OrgID: 1, UserID: 1, APIKeyEnc: epKeyEnc, Status: 1}
+	_ = db.Create(&bindRow).Error
+
+	pageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v3/contents/generations/tasks" {
+			pageNum, _ := strconv.Atoi(r.URL.Query().Get("page_num"))
+			items := make([]map[string]any, 0, 50)
+			start := (pageNum - 1) * 50
+			end := start + 50
+			if pageNum == 2 {
+				end = 55
+			} else if pageNum > 2 {
+				end = start
+			}
+			for i := start; i < end; i++ {
+				createdAt := currAnchor.Format("2006-01-02 15:04:05")
+				if i == 0 {
+					createdAt = prevAnchor.Format("2006-01-02 15:04:05")
+				}
+				items = append(items, map[string]any{
+					"id":         fmt.Sprintf("cgt-page-%d", i),
+					"model":      "doubao-seedance-1-0-pro-fast-251015",
+					"status":     "succeeded",
+					"duration":   5,
+					"created_at": createdAt,
+					"usage":      map[string]any{"total_tokens": 100000 + i},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+			return
+		}
+		if r.URL.Query().Get("Action") == "ListSplitBillDetail" {
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			period, _ := req["BillPeriod"].(string)
+			offset := int(req["Offset"].(float64))
+			var bills []map[string]any
+			total := 0
+			switch period {
+			case prevPeriod:
+				total = 1
+				if offset == 0 {
+					bills = []map[string]any{{"BillPeriod": prevPeriod, "ExpenseTime": prevExpense, "Count": "100", "PayableAmount": "1.25"}}
+				}
+			case currPeriod:
+				total = 105
+				if offset == 0 {
+					bills = make([]map[string]any, 0, 100)
+					for j := 0; j < 100; j++ {
+						bills = append(bills, map[string]any{"BillPeriod": currPeriod, "ExpenseTime": currExpense, "Count": "999.999", "PayableAmount": "0.01"})
+					}
+				} else if offset == 100 {
+					bills = []map[string]any{
+						{"BillPeriod": currPeriod, "ExpenseTime": currExpense, "Count": "100.054", "PayableAmount": "2.50"},
+					}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ResponseMetadata": map[string]any{"Action": "ListSplitBillDetail"},
+				"Result":           map[string]any{"Total": total, "List": bills},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer pageSrv.Close()
+
+	sum, err := SyncAllAccounts(context.Background(), db, kr, decimal.NewFromFloat(7.3), pageSrv.Client(), pageSrv.URL)
+	if err != nil {
+		t.Fatalf("SyncAllAccounts paginated: %v", err)
+	}
+	if sum.TasksUpserted != 55 {
+		t.Fatalf("expected 55 tasks across 2 pages, got %d", sum.TasksUpserted)
+	}
+	var prevTask, page2Task VideoTask
+	if err := db.Where("task_id = ?", "cgt-page-0").Take(&prevTask).Error; err != nil {
+		t.Fatalf("load prev-month task: %v", err)
+	}
+	if err := db.Where("task_id = ?", "cgt-page-54").Take(&page2Task).Error; err != nil {
+		t.Fatalf("load page-2 task: %v", err)
+	}
+	if prevTask.IsEstimated || !prevTask.SplitAmount.Equal(decimal.RequireFromString("1.25")) {
+		t.Fatalf("expected prev-month task reconciled at 1.25, got est=%v amt=%s", prevTask.IsEstimated, prevTask.SplitAmount)
+	}
+	if page2Task.IsEstimated || !page2Task.SplitAmount.Equal(decimal.RequireFromString("2.5")) {
+		t.Fatalf("expected page-2/offset-100 task reconciled at 2.50, got est=%v amt=%s", page2Task.IsEstimated, page2Task.SplitAmount)
 	}
 }

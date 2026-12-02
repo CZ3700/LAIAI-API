@@ -11,7 +11,7 @@ export default defineConfig({
     dedupe: ['react', 'react-dom', 'react-is'],
   },
   server: {
-    host: '0.0.0.0',
+    host: '::',
     port: frontendPort,
     proxy: {
       '^/api(/|$)': { target: apiTarget, changeOrigin: true },

@@ -54,6 +54,7 @@ type taskRequestMeta struct {
 	Draft         bool             `json:"draft,omitempty"`
 	LastFrameURL  string           `json:"last_frame_url,omitempty"`
 	ViduType      string           `json:"vidu_type,omitempty"`
+	InboundPath   string           `json:"inbound_path,omitempty"`
 	Cascade       *cascadeTaskMeta `json:"cascade,omitempty"`
 }
 
@@ -71,7 +72,8 @@ func parseTaskRequestMeta(raw string) *taskRequestMeta {
 
 func encodeRequestMetaFull(in SubmitInput, cascade *cascadeTaskMeta) string {
 	meta := taskRequestMeta{
-		Cascade: cascade,
+		InboundPath: strings.TrimSpace(in.InboundPath),
+		Cascade:     cascade,
 	}
 	if strings.Contains(strings.ToLower(in.InboundPath), "/ent/v2/") {
 		meta.ViduType = forward.InferViduType(in.InboundPath)

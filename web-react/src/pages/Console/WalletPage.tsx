@@ -42,7 +42,8 @@ export const WalletPage: React.FC = () => {
         coreApi.get('/payment/methods').catch(() => ({ methods: [] })),
       ]);
       setWallet(wRes || {});
-      setRecharges(Array.isArray(rRes) ? rRes : []);
+      const rList = Array.isArray((rRes as any)?.data) ? (rRes as any).data : Array.isArray(rRes) ? rRes : [];
+      setRecharges(rList);
       const lList = Array.isArray((lRes as any)?.entries) ? (lRes as any).entries : Array.isArray(lRes) ? lRes : [];
       setLedgerRows(lList);
       const mList = Array.isArray((mRes as any)?.methods) ? (mRes as any).methods : Array.isArray(mRes) ? mRes : [];

@@ -91,7 +91,7 @@ const App: React.FC = () => {
 
         <Route path="/home/models" element={<ModelMarketplace />} />
         <Route path="/models" element={<ModelMarketplace />} />
-        <Route path="/docs" element={<Navigate to="/docs/quickstart/doc0003" replace />} />
+        <Route path="/docs" element={<RelayAPI />} />
         <Route path="/docs/:id" element={<RelayAPI />} />
         <Route path="/docs/:category/:id" element={<RelayAPI />} />
         <Route path="/console" element={<Navigate to="/dashboard" replace />} />

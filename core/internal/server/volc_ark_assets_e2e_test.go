@@ -353,3 +353,162 @@ func TestAssetConvertAndUpstreamRelayE2E(t *testing.T) {
 		t.Fatalf("upstream payload must contain converted asset:// URI, got %s", string(rawFirst))
 	}
 }
+
+func TestUpstreamAssetProxySharedDeleteGroupRecoveryAndVolcAccount(t *testing.T) {
+	f, db, _, _, apiKeyA := setupStage2Server(t)
+	if err := ark.EnsureSQLiteTestTables(db); err != nil {
+		t.Fatalf("EnsureSQLiteTestTables: %v", err)
+	}
+
+	f.do(t, "POST", "/api/auth/register", "", map[string]string{"email": "uar-b@test.com", "password": "longenough1"})
+	_, loginB := f.do(t, "POST", "/api/auth/login", "", map[string]string{"email": "uar-b@test.com", "password": "longenough1"})
+	tokenB := loginB["token"].(string)
+	orgB := uint64(loginB["org_id"].(float64))
+	f.doAdmin(t, "POST", "/api/admin/credits", map[string]any{"org_id": orgB, "amount_usd": "50", "reason": "b seed", "idempotency_key": "uar-b-credit"})
+	_, keyOutB := f.do(t, "POST", "/api/keys", tokenB, map[string]any{"name": "uar-b-key"})
+	apiKeyB := keyOutB["key"].(string)
+
+	_, meA := f.do(t, "POST", "/api/auth/login", "", map[string]string{"email": "stage2@test.com", "password": "longenough1"})
+	orgA := uint64(meA["org_id"].(float64))
+
+	var (
+		groupSeq          atomic.Int32
+		createAttempt     atomic.Int32
+		upstreamDeleteCnt atomic.Int32
+		seenSigV4         atomic.Int32
+	)
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Authorization"), "HMAC-SHA256") {
+			seenSigV4.Add(1)
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var reqBody map[string]any
+		_ = json.Unmarshal(raw, &reqBody)
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Query().Get("Action") {
+		case "CreateAssetGroup":
+			n := groupSeq.Add(1)
+			_, _ = w.Write([]byte(`{"ResponseMetadata":{"Action":"CreateAssetGroup"},"Result":{"Id":"grp-uar-` + strconv.Itoa(int(n)) + `"}}`))
+		case "CreateAsset":
+			n := createAttempt.Add(1)
+			// First call with stale initial group triggers GroupNotFound recovery & retry.
+			if gid, _ := reqBody["GroupId"].(string); gid == "grp-uar-stale" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"ResponseMetadata":{"Error":{"Code":"GroupNotFound","Message":"asset group does not exist"}}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"ResponseMetadata":{"Action":"CreateAsset"},"Result":{"Id":"asset-uar-` + strconv.Itoa(int(n)) + `"}}`))
+		case "GetAsset":
+			_, _ = w.Write([]byte(`{"ResponseMetadata":{"Action":"GetAsset"},"Result":{"Id":"` + reqBody["Id"].(string) + `","Status":"Active"}}`))
+		case "DeleteAsset":
+			upstreamDeleteCnt.Add(1)
+			_, _ = w.Write([]byte(`{"ResponseMetadata":{"Action":"DeleteAsset"},"Result":{}}`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer mockSrv.Close()
+	f.srv.SetArkTestHooks(mockSrv.Client(), mockSrv.URL, 5*time.Millisecond)
+
+	// 1. Channel mode binding with stale group -> auto-recovery on CreateAsset + disallowed Action + ListAssets isolation + shared DeleteAsset guard
+	wCfg := adminDo(t, f, http.MethodPost, "/api/v1/channel-configs", map[string]any{
+		"name": "UarRecoveryCfg", "provider_type": "volcengine", "base_url": mockSrv.URL, "api_key": "sk-uar", "status": 1,
+	}, true)
+	if wCfg.Code != http.StatusCreated {
+		t.Fatalf("create channel-config: %d %s", wCfg.Code, wCfg.Body.String())
+	}
+	var cfgOut struct {
+		Data struct {
+			ID uint64 `json:"id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(wCfg.Body.Bytes(), &cfgOut)
+
+	wBind := adminDo(t, f, http.MethodPost, "/api/v1/plugins/upstream_asset_relay/bindings", map[string]any{
+		"name": "UarChannelBind", "source_type": "channel", "channel_config_id": cfgOut.Data.ID,
+	}, true)
+	if wBind.Code != http.StatusCreated {
+		t.Fatalf("create binding: %d %s", wBind.Code, wBind.Body.String())
+	}
+	var chBind struct {
+		Data ark.UpstreamAssetBinding `json:"data"`
+	}
+	_ = json.Unmarshal(wBind.Body.Bytes(), &chBind)
+	if err := db.Model(&ark.UpstreamAssetBinding{}).Where("id = ?", chBind.Data.ID).Update("group_id", "grp-uar-stale").Error; err != nil {
+		t.Fatalf("seed stale group_id: %v", err)
+	}
+
+	basePath := "/v1/plugin/" + chBind.Data.RID + "/assets?Action="
+	if wDis := doAPIKeyReq(t, f, http.MethodPost, basePath+"DescribeInstances", "Authorization", "Bearer "+apiKeyA, map[string]any{}); wDis.Code != http.StatusBadRequest {
+		t.Fatalf("disallowed action expected 400, got %d", wDis.Code)
+	}
+
+	wCreated := doAPIKeyReq(t, f, http.MethodPost, basePath+"CreateAsset", "Authorization", "Bearer "+apiKeyA, map[string]any{
+		"URL": "https://cdn.example.com/shared.png", "AssetType": "Image",
+	})
+	if wCreated.Code != http.StatusOK {
+		t.Fatalf("CreateAsset with group recovery expected 200, got %d %s", wCreated.Code, wCreated.Body.String())
+	}
+	var createdEnv map[string]any
+	_ = json.Unmarshal(wCreated.Body.Bytes(), &createdEnv)
+	createdID := ark.ExtractResultField(createdEnv, "Id")
+	if createdID == "" || groupSeq.Load() != 1 {
+		t.Fatalf("expected group recovery & asset creation, id=%q groupSeq=%d", createdID, groupSeq.Load())
+	}
+
+	// Org B must see empty ListAssets
+	wListB := doAPIKeyReq(t, f, http.MethodPost, basePath+"ListAssets", "Authorization", "Bearer "+apiKeyB, map[string]any{})
+	if wListB.Code != http.StatusOK || strings.Contains(wListB.Body.String(), createdID) {
+		t.Fatalf("org B ListAssets leaked org A asset: %d %s", wListB.Code, wListB.Body.String())
+	}
+
+	// Simulate shared asset reference for Org B in same plugin_ns: Org A DeleteAsset must NOT hit upstream DeleteAsset!
+	if err := db.Create(&ark.PluginAsset{
+		OrgID: orgB, AssetID: createdID, AssetType: "image", Source: ark.SourceUpstreamRelay,
+		Status: "approved", FileName: "shared.png", FileURL: "https://cdn.example.com/shared.png",
+		PluginNS: ark.BindingNS(chBind.Data.ID), StorageProvider: "tos",
+	}).Error; err != nil {
+		t.Fatalf("seed shared orgB ref: %v", err)
+	}
+	wDelA := doAPIKeyReq(t, f, http.MethodPost, basePath+"DeleteAsset", "Authorization", "Bearer "+apiKeyA, map[string]any{"Id": createdID})
+	if wDelA.Code != http.StatusOK || upstreamDeleteCnt.Load() != 0 {
+		t.Fatalf("shared asset delete expected local ref removal without upstream delete: code=%d upDel=%d body=%s", wDelA.Code, upstreamDeleteCnt.Load(), wDelA.Body.String())
+	}
+	wGetB := doAPIKeyReq(t, f, http.MethodPost, basePath+"GetAsset", "Authorization", "Bearer "+apiKeyB, map[string]any{"Id": createdID})
+	if wGetB.Code != http.StatusOK {
+		t.Fatalf("org B should still own shared asset after org A removed its ref: %d %s", wGetB.Code, wGetB.Body.String())
+	}
+	// Once Org B (last owner) deletes, upstream DeleteAsset IS invoked
+	if wDelB := doAPIKeyReq(t, f, http.MethodPost, basePath+"DeleteAsset", "Authorization", "Bearer "+apiKeyB, map[string]any{"Id": createdID}); wDelB.Code != http.StatusOK || upstreamDeleteCnt.Load() != 1 {
+		t.Fatalf("final owner delete expected 1 upstream DeleteAsset, code=%d upDel=%d", wDelB.Code, upstreamDeleteCnt.Load())
+	}
+	_ = orgA
+
+	// 2. volc_account binding mode via /v1/plugin/:rid/assets
+	wVolcBind := adminDo(t, f, http.MethodPost, "/api/v1/plugins/upstream_asset_relay/bindings", map[string]any{
+		"name": "UarVolcAcc", "source_type": "volc_account", "volc_ak": "AK-UAR", "volc_sk": "SK-UAR",
+		"volc_region": "cn-beijing", "volc_project_name": "default", "asset_base_path": mockSrv.URL,
+	}, true)
+	if wVolcBind.Code != http.StatusCreated {
+		t.Fatalf("create volc_account binding: %d %s", wVolcBind.Code, wVolcBind.Body.String())
+	}
+	var volcBind struct {
+		Data ark.UpstreamAssetBinding `json:"data"`
+	}
+	_ = json.Unmarshal(wVolcBind.Body.Bytes(), &volcBind)
+
+	volcPath := "/v1/plugin/" + volcBind.Data.RID + "/assets?Action="
+	wVolcCreate := doAPIKeyReq(t, f, http.MethodPost, volcPath+"CreateAsset", "Authorization", "Bearer "+apiKeyA, map[string]any{
+		"URL": "https://cdn.example.com/volc.png", "AssetType": "Image",
+	})
+	if wVolcCreate.Code != http.StatusOK || seenSigV4.Load() == 0 {
+		t.Fatalf("volc_account proxy CreateAsset expected 200 & SigV4 auth, got %d sig=%d body=%s", wVolcCreate.Code, seenSigV4.Load(), wVolcCreate.Body.String())
+	}
+	var volcCreated map[string]any
+	_ = json.Unmarshal(wVolcCreate.Body.Bytes(), &volcCreated)
+	volcAID := ark.ExtractResultField(volcCreated, "Id")
+	if wVolcGet := doAPIKeyReq(t, f, http.MethodPost, volcPath+"GetAsset", "Authorization", "Bearer "+apiKeyA, map[string]any{"Id": volcAID}); wVolcGet.Code != http.StatusOK {
+		t.Fatalf("volc_account GetAsset failed: %d %s", wVolcGet.Code, wVolcGet.Body.String())
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/glebarez/sqlite"
+	"github.com/klauspost/compress/zstd"
 	"github.com/laiai/laiai-next/core/internal/crypto"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
@@ -1990,5 +1991,81 @@ func TestOAuthProvidersAndState(t *testing.T) {
 	w, _ := srv.do(t, "GET", "/api/auth/oauth/github/start", "", nil)
 	if w.Code != 400 {
 		t.Fatalf("unconfigured start = %d, want 400", w.Code)
+	}
+}
+
+func TestRelayOversizedZstdNonStreamReleasesHold(t *testing.T) {
+	var zstdBuf bytes.Buffer
+	enc, err := zstd.NewWriter(&zstdBuf, zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		t.Fatalf("zstd writer: %v", err)
+	}
+	const bombSize = (64 << 20) + 1024
+	if _, err := enc.Write(make([]byte, bombSize)); err != nil {
+		t.Fatalf("zstd write: %v", err)
+	}
+	if err := enc.Close(); err != nil {
+		t.Fatalf("zstd close: %v", err)
+	}
+	bombPayload := zstdBuf.Bytes()
+
+	for _, ttc := range []int8{0, 1} {
+		name := fmt.Sprintf("thinking_to_content=%d", ttc)
+		t.Run(name, func(t *testing.T) {
+			srv, db := setupRelayServer(t)
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Encoding", "zstd")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(bombPayload)
+			}))
+			defer up.Close()
+
+			wCh, outCh := srv.doAdmin(t, "POST", "/api/admin/channels", map[string]any{
+				"name": "bomb-ch", "provider": "openai", "base_url": up.URL,
+				"api_key": "sk-upstream-secret", "models": []string{"bomb-model"},
+			})
+			if wCh.Code != http.StatusCreated {
+				t.Fatalf("create channel = %d %v", wCh.Code, outCh)
+			}
+			if ttc != 0 {
+				if err := db.Table("channels").Where("name = ?", "bomb-ch").Update("thinking_to_content", ttc).Error; err != nil {
+					t.Fatalf("set thinking_to_content: %v", err)
+				}
+			}
+			wPr, outPr := srv.doAdmin(t, "POST", "/api/admin/model-prices", map[string]any{
+				"model": "bomb-model", "input_usd_per_1m": "2", "output_usd_per_1m": "6",
+			})
+			if wPr.Code != http.StatusOK {
+				t.Fatalf("upsert price = %d %v", wPr.Code, outPr)
+			}
+
+			apiKey, orgID := seedUserWithCredit(t, srv, fmt.Sprintf("bomb-%d@example.com", ttc), "10")
+			w, out := srv.do(t, "POST", "/v1/chat/completions", apiKey, map[string]any{
+				"model":      "bomb-model",
+				"max_tokens": 100,
+				"messages":   []map[string]string{{"role": "user", "content": "hi"}},
+			})
+			if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "upstream read failed") {
+				t.Fatalf("expected 502 upstream read failed, got %d %v body=%s", w.Code, out, w.Body.String())
+			}
+
+			acc := &ledger.Account{}
+			if err := db.Where("org_id = ? AND type = ?", uint64(orgID), ledger.AccountUserCredit).First(acc).Error; err != nil {
+				t.Fatalf("query account: %v", err)
+			}
+			if !acc.PostedBalance.Equal(decimal.RequireFromString("10")) || !acc.HeldAmount.IsZero() {
+				t.Fatalf("unexpected charge/stuck hold on oversized response: posted=%s held=%s", acc.PostedBalance, acc.HeldAmount)
+			}
+			var keyUsed decimal.Decimal
+			_ = db.Table("api_keys").Select("used_amount").Order("id DESC").Limit(1).Scan(&keyUsed).Error
+			if !keyUsed.IsZero() {
+				t.Fatalf("expected api_key used_amount=0, got %s", keyUsed)
+			}
+			inv := waitInvocation(t, db, "model = ?", "bomb-model")
+			if inv.Status != invocation.StatusUpstreamError {
+				t.Fatalf("expected invocation status=upstream_error, got %q", inv.Status)
+			}
+		})
 	}
 }

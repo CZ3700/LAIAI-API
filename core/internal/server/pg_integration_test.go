@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/laiai/laiai-next/core/internal/dbopen"
+	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/migrate"
 	"github.com/laiai/laiai-next/core/internal/task"
@@ -93,8 +95,8 @@ func TestPGFullMigrationsRulesChannelAndLedgerFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("migrate.Up failed: %v", err)
 	}
-	if len(ran) != 6 {
-		t.Fatalf("ran migrations = %v, want 6", ran)
+	if len(ran) != 7 {
+		t.Fatalf("ran migrations = %v, want 7", ran)
 	}
 	ran2, err := migrate.Up(db, fsys)
 	if err != nil || len(ran2) != 0 {
@@ -254,5 +256,41 @@ func TestPGFullMigrationsRulesChannelAndLedgerFlow(t *testing.T) {
 	drifts, err := ledger.CheckDrift(db)
 	if err != nil || len(drifts) != 0 {
 		t.Fatalf("pg drift = (%+v, %v), want empty", drifts, err)
+	}
+}
+
+func TestPostgresDocsAPISmokeMatrix(t *testing.T) {
+	db := openIsolatedPGTestDB(t)
+	migrationsDir := filepath.Clean(filepath.Join("..", "..", "..", "migrations"))
+	if _, err := migrate.Up(db, os.DirFS(migrationsDir)); err != nil {
+		t.Fatalf("migrate.Up failed: %v", err)
+	}
+
+	kr := testKeyring(t)
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	rec := invocation.NewRecorder(db, log)
+	t.Cleanup(rec.Close)
+
+	ts := task.NewService(db, kr, log)
+	ts.Client = &http.Client{Timeout: 10 * time.Second}
+
+	engine, apiSrv := NewWithServer(db, Options{
+		AuthSecret:    testSecret,
+		AdminToken:    []byte(testAdminToken),
+		Keyring:       kr,
+		Recorder:      rec,
+		TaskService:   ts,
+		AuthRateBurst: 100000,
+		Mailer:        &captureMailer{},
+	})
+	if err := apiSrv.WarmCaches(t.Context()); err != nil {
+		t.Fatalf("warm caches: %v", err)
+	}
+
+	runDocsAPISmokeMatrix(t, engine, db, ts, kr)
+
+	drifts, err := ledger.CheckDrift(db)
+	if err != nil || len(drifts) != 0 {
+		t.Fatalf("pg smoke drift = (%+v, %v), want empty", drifts, err)
 	}
 }

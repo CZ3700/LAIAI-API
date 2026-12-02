@@ -8,12 +8,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
+	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
@@ -82,12 +82,12 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	t0 := r.Now()
 	rdb := r.DB.WithContext(c.Request.Context()) // 纯读预检绑 ctx（审查 M-6）
 
-	auth := c.GetHeader("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") {
+	rawKey := ExtractAPIKey(c)
+	if rawKey == "" {
 		relayErr(c, http.StatusUnauthorized, "missing api key")
 		return
 	}
-	key, err := identity.VerifyKey(rdb, strings.TrimPrefix(auth, "Bearer "), r.Now())
+	key, err := identity.VerifyKey(rdb, rawKey, r.Now())
 	if err != nil {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
@@ -132,15 +132,30 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	}
 	inv.Model = req.Model
 
-	price, err := r.cachedPrice(req.Model)
-	if err != nil {
-		relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", req.Model))
-		return
+	binding, bRule := r.cachedBillingRule(req.Model)
+	fwd := r.resolveForwardRule(c.Request.Context(), req.Model, inferInboundCategory(c.Request.URL.Path), c.Request.URL.Path)
+	if fwd != nil {
+		inv.ForwardRuleEID = fwd.EID
 	}
 
 	estIn := countEmbeddingsTokens(req.Input, len(body))
 	groupRatio := r.cachedRatio(key.OrgID, req.Model) // 一层+二层倍率（0011/0027），hold/capture 同值
-	holdAmount := price.ChatCost(estIn, 0, 0).Mul(groupRatio)
+	timeMult := decimal.NewFromInt(1)
+	var price *ModelPrice
+	var holdAmount decimal.Decimal
+	if bRule != nil {
+		timeMult = pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
+		inv.BillingRulePID = bRule.PID
+		holdAmount = computeInputTokenRuleHold(binding, bRule, estIn, groupRatio, timeMult)
+	} else {
+		var perr error
+		price, perr = r.cachedPrice(req.Model)
+		if perr != nil {
+			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", req.Model))
+			return
+		}
+		holdAmount = price.ChatCost(estIn, 0, 0).Mul(groupRatio)
+	}
 	var hold *ledger.Hold
 	err = r.DB.Transaction(func(tx *gorm.DB) error {
 		// 分片感知 hold：org 未分片(n≤1)时与 CreateHold 逐字一致（零回归），分片后按 RequestID 散列打散写热点。
@@ -180,7 +195,9 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	// 换渠道重试（Adapter contract v2 第二期：统一 forwardWithFailover）
 	build := func(ctx context.Context, ch *Channel, credential string) (*http.Request, error) {
 		upBody, upModel := mappedRawBody(ch, body, req.Model) // 模型映射（0009）
-		upReq, err := buildEmbeddingsRequest(ctx, ch, credential, upBody, upModel)
+		upReq, err := buildForwardModeRequest(ctx, ch, fwd, credential, "application/json", upBody, func() (*http.Request, error) {
+			return buildEmbeddingsRequest(ctx, ch, credential, upBody, upModel)
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -209,6 +226,7 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	raw, err := readResponseBody(responseBody, maxJSONResponseBytes)
 	if err != nil {
 		r.release(hold.ID)
+		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream response body unreadable")
 		relayErr(c, http.StatusBadGateway, "upstream read failed")
 		return
 	}
@@ -217,10 +235,14 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	var parsed struct {
 		Usage struct {
 			PromptTokens int64 `json:"prompt_tokens"`
+			TotalTokens  int64 `json:"total_tokens"`
 		} `json:"usage"`
 	}
 	_ = json.Unmarshal(raw, &parsed)
 	inTokens := parsed.Usage.PromptTokens
+	if inTokens == 0 {
+		inTokens = parsed.Usage.TotalTokens
+	}
 	inv.UsageSource = invocation.UsageSourceUpstream
 	if inTokens == 0 {
 		inTokens = estIn // 兜底估算（宁可少收不多收的同款纪律）
@@ -230,7 +252,13 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 
 	c.Data(http.StatusOK, "application/json", raw)
 
-	actual := price.ChatCost(inTokens, 0, 0).Mul(groupRatio).Mul(r.byokFactor(ch, key.OrgID)).Round(8) // BYOK 费率（0044，非 BYOK=1）
+	byok := r.byokFactor(ch, key.OrgID)
+	var actual decimal.Decimal
+	if bRule != nil {
+		actual, _ = computeInputTokenRuleActual(binding, bRule, inTokens, groupRatio, byok, timeMult)
+	} else {
+		actual = price.ChatCost(inTokens, 0, 0).Mul(groupRatio).Mul(byok).Round(8) // BYOK 费率（0044，非 BYOK=1）
+	}
 	// 预留→实际对账（P0-3）：+(actual-hold) 落到真实 actual 并标记 settled（LIFO 先于退还 defer）
 	defer func() {
 		_ = identity.AddKeyUsageSigned(r.DB, key.ID, actual.Sub(holdAmount))

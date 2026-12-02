@@ -2,7 +2,9 @@ package server
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/ledger"
+	"gorm.io/gorm"
 )
 
 var allowedArkAssetActions = map[string]bool{
@@ -100,7 +103,7 @@ func (s *Server) loadPluginExtConfigMap(pluginNS string) map[string]string {
 
 func (s *Server) savePluginExtSetting(pluginNS, key, val string) error {
 	name := "plugin_cfg:" + pluginNS + ":" + key
-	return s.db.Save(&Setting{Name: name, Value: val}).Error
+	return s.upsertRawSetting(name, val)
 }
 
 func apiKeyUserID(key *identity.APIKey) uint64 {
@@ -116,11 +119,13 @@ func (s *Server) handleArkAssetProxy(c *gin.Context) {
 	if !ok {
 		return
 	}
+	ctx := c.Request.Context()
+	requestDB := s.db.WithContext(ctx)
 	userID := apiKeyUserID(key)
 	action := cmp.Or(strings.TrimSpace(c.Query("Action")), strings.TrimSpace(c.Query("action")))
 	version := cmp.Or(strings.TrimSpace(c.Query("Version")), strings.TrimSpace(c.Query("version")), ark.DefaultArkAPIVersion)
 	if !allowedArkAssetActions[action] {
-		fail(c, http.StatusBadRequest, "Unsupported Ark Asset Action: "+action)
+		fail(c, http.StatusBadRequest, "unsupported Ark asset action")
 		return
 	}
 	pluginNS := ark.PluginAssetManager
@@ -171,12 +176,12 @@ func (s *Server) handleArkAssetProxy(c *gin.Context) {
 	if !isAdmin {
 		switch action {
 		case "GetAsset", "UpdateAsset", "DeleteAsset":
-			if oerr := ark.EnsureOwnedOrClaimAssetOrGroup(s.db, "asset", bodyID, key.OrgID, userID, pluginNS); oerr != nil {
+			if oerr := ark.EnsureOwnedOrClaimAssetOrGroup(requestDB, "asset", bodyID, key.OrgID, userID, pluginNS); oerr != nil {
 				fail(c, http.StatusForbidden, oerr.Error())
 				return
 			}
 		case "GetAssetGroup", "UpdateAssetGroup", "DeleteAssetGroup":
-			if oerr := ark.EnsureOwnedOrClaimAssetOrGroup(s.db, "group", bodyID, key.OrgID, userID, pluginNS); oerr != nil {
+			if oerr := ark.EnsureOwnedOrClaimAssetOrGroup(requestDB, "group", bodyID, key.OrgID, userID, pluginNS); oerr != nil {
 				fail(c, http.StatusForbidden, oerr.Error())
 				return
 			}
@@ -185,26 +190,31 @@ func (s *Server) handleArkAssetProxy(c *gin.Context) {
 				fail(c, http.StatusBadRequest, "缺少必需参数 GroupId")
 				return
 			}
-			if oerr := ark.EnsureOwnedOrClaimAssetOrGroup(s.db, "group", bodyGroupID, key.OrgID, userID, pluginNS); oerr != nil {
+			if oerr := ark.EnsureOwnedOrClaimAssetOrGroup(requestDB, "group", bodyGroupID, key.OrgID, userID, pluginNS); oerr != nil {
 				fail(c, http.StatusForbidden, oerr.Error())
 				return
 			}
 		case "ListAssets":
-			ownedSet = s.loadOwnedIDs("plugin_assets", "asset_id", key.OrgID, pluginNS)
+			ownedSet = s.loadOwnedIDs(ctx, "plugin_assets", "asset_id", key.OrgID, pluginNS)
 			if len(ownedSet) == 0 {
 				c.JSON(http.StatusOK, emptyArkListEnvelope(action, version))
 				return
 			}
 		case "ListAssetGroups":
-			ownedSet = s.loadOwnedIDs("plugin_asset_groups", "group_id", key.OrgID, pluginNS)
+			ownedSet = s.loadOwnedIDs(ctx, "plugin_asset_groups", "group_id", key.OrgID, pluginNS)
 			if len(ownedSet) == 0 {
 				c.JSON(http.StatusOK, emptyArkListEnvelope(action, version))
 				return
 			}
 		}
+		if action == "DeleteAsset" {
+			if handled, ok := s.handleSharedAssetDeleteGuard(c, requestDB, pluginNS, key.OrgID, bodyID, version); !ok || handled {
+				return
+			}
+		}
 	}
 
-	rawResp, status, cerr := client.CallAPI(c.Request.Context(), http.MethodPost, "ark", "", action, version, body, nil)
+	rawResp, status, cerr := client.CallAPI(ctx, http.MethodPost, "ark", "", action, version, body, nil)
 	if cerr != nil {
 		code := status
 		if code < 400 || code >= 600 {
@@ -216,13 +226,19 @@ func (s *Server) handleArkAssetProxy(c *gin.Context) {
 	}
 
 	var parsed map[string]any
-	if uerr := json.Unmarshal(rawResp, &parsed); uerr == nil {
+	if uerr := json.Unmarshal(rawResp, &parsed); uerr == nil && parsed != nil {
 		if ownedSet != nil {
 			filterArkListEnvelope(parsed, ownedSet)
 		}
-		if action == "CreateAsset" {
+		if meta, ok := parsed["ResponseMetadata"].(map[string]any); ok && meta["Error"] != nil {
+			c.JSON(http.StatusOK, parsed)
+			return
+		}
+		var saveErr error
+		switch action {
+		case "CreateAsset":
 			if aid := ark.ExtractResultField(parsed, "Id"); aid != "" {
-				_ = s.db.Create(&ark.PluginAsset{
+				saveErr = requestDB.Create(&ark.PluginAsset{
 					OrgID:           key.OrgID,
 					UserID:          userID,
 					AssetType:       cmp.Or(strings.ToLower(bodyAssetType), "image"),
@@ -237,9 +253,9 @@ func (s *Server) handleArkAssetProxy(c *gin.Context) {
 					StorageProvider: "tos",
 				}).Error
 			}
-		} else if action == "CreateAssetGroup" {
+		case "CreateAssetGroup":
 			if gid := ark.ExtractResultField(parsed, "Id"); gid != "" {
-				_ = s.db.Create(&ark.PluginAssetGroup{
+				saveErr = requestDB.Create(&ark.PluginAssetGroup{
 					OrgID:       key.OrgID,
 					UserID:      userID,
 					GroupID:     gid,
@@ -248,14 +264,23 @@ func (s *Server) handleArkAssetProxy(c *gin.Context) {
 					PluginNS:    pluginNS,
 				}).Error
 			}
-		} else if action == "DeleteAsset" && strings.TrimSpace(bodyID) != "" {
-			_ = s.db.Where("asset_id = ? AND org_id = ? AND plugin_ns = ? AND source = ?",
-				strings.TrimSpace(bodyID), key.OrgID, pluginNS, ark.SourceAPIProxy).
-				Delete(&ark.PluginAsset{}).Error
-		} else if action == "DeleteAssetGroup" && strings.TrimSpace(bodyID) != "" {
-			_ = s.db.Where("group_id = ? AND org_id = ? AND plugin_ns = ?",
-				strings.TrimSpace(bodyID), key.OrgID, pluginNS).
-				Delete(&ark.PluginAssetGroup{}).Error
+		case "DeleteAsset":
+			if strings.TrimSpace(bodyID) != "" {
+				saveErr = requestDB.Where("asset_id = ? AND org_id = ? AND plugin_ns = ? AND source = ?",
+					strings.TrimSpace(bodyID), key.OrgID, pluginNS, ark.SourceAPIProxy).
+					Delete(&ark.PluginAsset{}).Error
+			}
+		case "DeleteAssetGroup":
+			if strings.TrimSpace(bodyID) != "" {
+				saveErr = requestDB.Where("group_id = ? AND org_id = ? AND plugin_ns = ?",
+					strings.TrimSpace(bodyID), key.OrgID, pluginNS).
+					Delete(&ark.PluginAssetGroup{}).Error
+			}
+		}
+		if saveErr != nil {
+			s.Log().Error("persist ark asset action", "action", action, "org", key.OrgID, "err", saveErr)
+			fail(c, http.StatusInternalServerError, "could not save ark asset changes")
+			return
 		}
 		c.JSON(http.StatusOK, parsed)
 		return
@@ -264,14 +289,48 @@ func (s *Server) handleArkAssetProxy(c *gin.Context) {
 	c.Data(http.StatusOK, "application/json", rawResp)
 }
 
-func (s *Server) loadOwnedIDs(table, col string, orgID uint64, pluginNS string) map[string]struct{} {
+func (s *Server) loadOwnedIDs(ctx context.Context, table, col string, orgID uint64, pluginNS string) map[string]struct{} {
 	var vals []string
-	_ = s.db.Table(table).Where("org_id = ? AND plugin_ns = ? AND "+col+" <> ''", orgID, pluginNS).Pluck(col, &vals).Error
+	_ = s.db.WithContext(ctx).Table(table).Where("org_id = ? AND plugin_ns = ? AND "+col+" <> ''", orgID, pluginNS).Pluck(col, &vals).Error
 	out := make(map[string]struct{}, len(vals))
 	for _, v := range vals {
 		out[v] = struct{}{}
 	}
 	return out
+}
+
+func (s *Server) handleSharedAssetDeleteGuard(c *gin.Context, requestDB *gorm.DB, pluginNS string, orgID uint64, assetID, version string) (handled bool, ok bool) {
+	cleanID := strings.TrimSpace(assetID)
+	if cleanID == "" {
+		return false, true
+	}
+	var otherRefs int64
+	if err := requestDB.Model(&ark.PluginAsset{}).
+		Where("asset_id = ? AND plugin_ns = ? AND (org_id <> ? OR source = ?)",
+			cleanID, pluginNS, orgID, ark.SourceRelayConvert).
+		Count(&otherRefs).Error; err != nil {
+		s.Log().Error("check shared asset references", "asset_id", cleanID, "err", err)
+		fail(c, http.StatusInternalServerError, "asset reference check failed")
+		return false, false
+	}
+	if otherRefs == 0 {
+		return false, true
+	}
+	if err := requestDB.Where("asset_id = ? AND org_id = ? AND plugin_ns = ?",
+		cleanID, orgID, pluginNS).Delete(&ark.PluginAsset{}).Error; err != nil {
+		s.Log().Error("delete org asset reference", "asset_id", cleanID, "org", orgID, "err", err)
+		fail(c, http.StatusInternalServerError, "could not delete asset reference")
+		return false, false
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ResponseMetadata": gin.H{
+			"Action":  "DeleteAsset",
+			"Version": version,
+			"Service": "ark",
+		},
+		"Result": gin.H{},
+	})
+	return true, true
 }
 
 func emptyArkListEnvelope(action, version string) map[string]any {
@@ -375,9 +434,9 @@ func (s *Server) handleUpstreamAssetProxy(c *gin.Context) {
 				table, column, id = "plugin_asset_groups", "group_id", bodyGroupID
 			}
 		case "ListAssets":
-			ownedSet = s.loadOwnedIDs("plugin_assets", "asset_id", key.OrgID, pluginNS)
+			ownedSet = s.loadOwnedIDs(ctx, "plugin_assets", "asset_id", key.OrgID, pluginNS)
 		case "ListAssetGroups":
-			ownedSet = s.loadOwnedIDs("plugin_asset_groups", "group_id", key.OrgID, pluginNS)
+			ownedSet = s.loadOwnedIDs(ctx, "plugin_asset_groups", "group_id", key.OrgID, pluginNS)
 		}
 		if table != "" {
 			id = strings.TrimSpace(id)
@@ -400,70 +459,54 @@ func (s *Server) handleUpstreamAssetProxy(c *gin.Context) {
 			c.JSON(http.StatusOK, emptyArkListEnvelope(action, version))
 			return
 		}
-	}
-
-	var cfgRow channelConfigRow
-	if err := s.db.WithContext(c.Request.Context()).First(&cfgRow, binding.ChannelConfigID).Error; err != nil {
-		fail(c, http.StatusBadRequest, "绑定关联的上游渠道配置不存在")
-		return
-	}
-	bearerKey := cfgRow.APIKeyEnc
-	if s.keyring != nil && strings.HasPrefix(bearerKey, "enc:v1:") {
-		dec, derr := s.keyring.Decrypt(bearerKey)
-		if derr != nil {
-			fail(c, http.StatusInternalServerError, "解密上游渠道密钥失败")
-			return
-		}
-		bearerKey = dec
-	}
-	proxyBase := strings.TrimRight(strings.TrimSpace(cfgRow.BaseURL), "/")
-	if rel := strings.TrimSpace(binding.AssetBasePath); rel != "" {
-		if strings.HasPrefix(rel, "http://") || strings.HasPrefix(rel, "https://") {
-			proxyBase = strings.TrimRight(rel, "/")
-		} else if u, uerr := forward.JoinUpstreamURL(proxyBase, rel); uerr == nil {
-			proxyBase = strings.TrimRight(u.String(), "/")
-		}
-	}
-
-	if action == "CreateAsset" {
-		if strings.TrimSpace(bodyGroupID) == "" {
-			if strings.TrimSpace(binding.GroupID) == "" {
-				rawGroup, status, err := ark.CallUpstreamActionRaw(ctx, s.arkHTTPClient, proxyBase, bearerKey,
-					"CreateAssetGroup", version, map[string]any{
-						"Name":      "laiai_upstream_auto_group",
-						"GroupType": "AIGC",
-					}, 10*time.Millisecond)
-				var group map[string]any
-				if err != nil || status < 200 || status >= 300 || json.Unmarshal(rawGroup, &group) != nil {
-					s.Log().Warn("create default upstream asset group", "binding", binding.ID, "status", status)
-					fail(c, http.StatusBadGateway, "upstream asset group creation failed")
-					return
-				}
-				binding.GroupID = ark.ExtractResultField(group, "Id")
-				if binding.GroupID == "" {
-					fail(c, http.StatusBadGateway, "upstream asset group response missing ID")
-					return
-				}
-				if err := requestDB.Model(&ark.UpstreamAssetBinding{}).Where("id = ?", binding.ID).Update("group_id", binding.GroupID).Error; err != nil {
-					s.Log().Error("save default upstream asset group", "binding", binding.ID, "err", err)
-					fail(c, http.StatusInternalServerError, "could not save upstream asset group")
-					return
-				}
+		if action == "DeleteAsset" {
+			if handled, ok := s.handleSharedAssetDeleteGuard(c, requestDB, pluginNS, key.OrgID, bodyID, version); !ok || handled {
+				return
 			}
-			bodyGroupID = binding.GroupID
-			body["GroupId"] = bodyGroupID
 		}
-		if rawName, ok := body["Name"].(string); ok {
+	}
+
+	if rawName, ok := body["Name"].(string); ok {
+		switch action {
+		case "CreateAsset", "UpdateAsset":
 			body["Name"] = ark.ClampCreateAssetName(rawName)
-		} else if u, _ := body["URL"].(string); u != "" {
+		case "CreateAssetGroup", "UpdateAssetGroup":
+			body["Name"] = ark.ClampArkName(rawName)
+		}
+	} else if action == "CreateAsset" {
+		if u, _ := body["URL"].(string); u != "" {
 			at, _ := body["AssetType"].(string)
 			body["Name"] = ark.DeriveCreateAssetName(u, cmp.Or(at, "Image"))
 		}
 	}
 
-	rawResp, statusCode, cerr := ark.CallUpstreamActionRaw(
-		c.Request.Context(), s.arkHTTPClient, proxyBase, bearerKey, action, version, body, 10*time.Millisecond,
-	)
+	createAutoGroup, invokeAction, ok := s.buildUpstreamAssetInvoker(c, binding, action, version, body)
+	if !ok {
+		return
+	}
+
+	usedAutoGroup := false
+	if action == "CreateAsset" && strings.TrimSpace(bodyGroupID) == "" {
+		gid, gerr := s.ensureUpstreamBindingGroup(ctx, requestDB, &binding, "", createAutoGroup)
+		if gerr != nil {
+			s.Log().Warn("create default upstream asset group", "binding", binding.ID, "err", gerr)
+			fail(c, http.StatusBadGateway, "upstream asset group creation failed")
+			return
+		}
+		usedAutoGroup = true
+		bodyGroupID = gid
+		body["GroupId"] = gid
+	}
+
+	rawResp, statusCode, cerr := invokeAction(ctx)
+	if usedAutoGroup && isUpstreamGroupNotFound(statusCode, rawResp, cerr) {
+		newGID, gerr := s.ensureUpstreamBindingGroup(ctx, requestDB, &binding, bodyGroupID, createAutoGroup)
+		if gerr == nil && newGID != "" {
+			bodyGroupID = newGID
+			body["GroupId"] = newGID
+			rawResp, statusCode, cerr = invokeAction(ctx)
+		}
+	}
 	if cerr != nil || statusCode < 200 || statusCode >= 300 {
 		s.Log().Warn("upstream asset request failed", "action", action, "binding", binding.ID, "status", statusCode)
 		if statusCode < 400 || statusCode >= 600 {
@@ -527,4 +570,140 @@ func (s *Server) handleUpstreamAssetProxy(c *gin.Context) {
 		return
 	}
 	c.Data(statusCode, "application/json", rawResp)
+}
+
+func (s *Server) buildUpstreamAssetInvoker(
+	c *gin.Context,
+	binding ark.UpstreamAssetBinding,
+	action, version string,
+	body map[string]any,
+) (createGroup func(context.Context) (string, error), invoke func(context.Context) ([]byte, int, error), ok bool) {
+	pluginNS := ark.BindingNS(binding.ID)
+	if binding.SourceType == "volc_account" {
+		sk := binding.VolcSKEnc
+		if s.keyring != nil && strings.HasPrefix(sk, "enc:v1:") {
+			dec, derr := s.keyring.Decrypt(sk)
+			if derr != nil {
+				s.Log().Error("decrypt upstream asset volc secret", "binding", binding.ID, "err", derr)
+				fail(c, http.StatusInternalServerError, "解密上游素材凭证失败")
+				return nil, nil, false
+			}
+			sk = dec
+		}
+		if strings.TrimSpace(binding.VolcAK) == "" || strings.TrimSpace(sk) == "" {
+			fail(c, http.StatusBadRequest, "绑定关联的火山凭证不完整")
+			return nil, nil, false
+		}
+		project := cmp.Or(strings.TrimSpace(binding.VolcProjectName), "default")
+		baseOverride := strings.TrimSpace(s.arkOpenAIOverride)
+		if baseOverride == "" {
+			if rel := strings.TrimSpace(binding.AssetBasePath); strings.HasPrefix(rel, "http://") || strings.HasPrefix(rel, "https://") {
+				baseOverride = strings.TrimRight(rel, "/")
+			}
+		}
+		cl := ark.NewClient(ark.ClientConfig{
+			AccessKey:       binding.VolcAK,
+			SecretKey:       sk,
+			Region:          cmp.Or(strings.TrimSpace(binding.VolcRegion), ark.DefaultVolcRegion),
+			ProjectName:     project,
+			GroupID:         binding.GroupID,
+			BaseURLOverride: baseOverride,
+			ThrottleScope:   pluginNS,
+		}, s.arkHTTPClient)
+		body["ProjectName"] = project
+		createGroup = func(gctx context.Context) (string, error) {
+			return cl.CreateAssetGroup(gctx, "laiai_upstream_auto_group", "由火山视频转素材ID自动创建的素材组")
+		}
+		invoke = func(ictx context.Context) ([]byte, int, error) {
+			return cl.CallAPI(ictx, http.MethodPost, "ark", "", action, version, body, nil)
+		}
+		return createGroup, invoke, true
+	}
+
+	var cfgRow channelConfigRow
+	if err := s.db.WithContext(c.Request.Context()).First(&cfgRow, binding.ChannelConfigID).Error; err != nil {
+		fail(c, http.StatusBadRequest, "绑定关联的上游渠道配置不存在")
+		return nil, nil, false
+	}
+	bearerKey := cfgRow.APIKeyEnc
+	if s.keyring != nil && strings.HasPrefix(bearerKey, "enc:v1:") {
+		dec, derr := s.keyring.Decrypt(bearerKey)
+		if derr != nil {
+			fail(c, http.StatusInternalServerError, "解密上游渠道密钥失败")
+			return nil, nil, false
+		}
+		bearerKey = dec
+	}
+	proxyBase := strings.TrimRight(strings.TrimSpace(cfgRow.BaseURL), "/")
+	if rel := strings.TrimSpace(binding.AssetBasePath); rel != "" {
+		if strings.HasPrefix(rel, "http://") || strings.HasPrefix(rel, "https://") {
+			proxyBase = strings.TrimRight(rel, "/")
+		} else if u, uerr := forward.JoinUpstreamURL(proxyBase, rel); uerr == nil {
+			proxyBase = strings.TrimRight(u.String(), "/")
+		}
+	}
+	createGroup = func(gctx context.Context) (string, error) {
+		rawGroup, status, err := ark.CallUpstreamActionRaw(gctx, s.arkHTTPClient, proxyBase, bearerKey,
+			"CreateAssetGroup", version, map[string]any{
+				"Name":      "laiai_upstream_auto_group",
+				"GroupType": "AIGC",
+			}, 10*time.Millisecond)
+		if err != nil {
+			return "", err
+		}
+		var group map[string]any
+		if status < 200 || status >= 300 || json.Unmarshal(rawGroup, &group) != nil {
+			return "", errors.New("upstream asset group creation failed")
+		}
+		if meta, ok := group["ResponseMetadata"].(map[string]any); ok && meta["Error"] != nil {
+			return "", errors.New("upstream asset group creation failed")
+		}
+		gid := ark.ExtractResultField(group, "Id")
+		if gid == "" {
+			return "", errors.New("upstream asset group response missing ID")
+		}
+		return gid, nil
+	}
+	invoke = func(ictx context.Context) ([]byte, int, error) {
+		return ark.CallUpstreamActionRaw(ictx, s.arkHTTPClient, proxyBase, bearerKey, action, version, body, 10*time.Millisecond)
+	}
+	return createGroup, invoke, true
+}
+
+func (s *Server) ensureUpstreamBindingGroup(
+	ctx context.Context,
+	requestDB *gorm.DB,
+	binding *ark.UpstreamAssetBinding,
+	staleGID string,
+	createGroup func(context.Context) (string, error),
+) (string, error) {
+	s.upstreamAssetGroupMu.Lock()
+	defer s.upstreamAssetGroupMu.Unlock()
+
+	var latest ark.UpstreamAssetBinding
+	if err := requestDB.Select("group_id").Where("id = ?", binding.ID).Take(&latest).Error; err == nil {
+		if cur := strings.TrimSpace(latest.GroupID); cur != "" && cur != staleGID {
+			binding.GroupID = cur
+			return cur, nil
+		}
+	}
+	gid, err := createGroup(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := requestDB.Model(&ark.UpstreamAssetBinding{}).Where("id = ?", binding.ID).Update("group_id", gid).Error; err != nil {
+		return "", err
+	}
+	binding.GroupID = gid
+	return gid, nil
+}
+
+func isUpstreamGroupNotFound(statusCode int, rawResp []byte, err error) bool {
+	if err != nil && ark.IsGroupNotFoundErr(err.Error()) {
+		return true
+	}
+	if len(rawResp) > 0 && (statusCode >= 400 || ark.IsResponseBusinessFailed(rawResp)) {
+		return ark.IsGroupNotFoundErr(string(rawResp))
+	}
+	return false
 }

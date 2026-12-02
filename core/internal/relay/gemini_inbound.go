@@ -15,41 +15,72 @@ import (
 var _ gin.ResponseWriter = (*geminiInboundWriter)(nil)
 
 // HandleGeminiNative 处理 Google Gemini 原生入站端点：
-// POST /v1beta/models/:modelAction（实际通配路径 /v1beta/models/*action，支持 :generateContent 与 :streamGenerateContent）。
-// 认证支持 x-goog-api-key 请求头、?key= 查询参数或 Authorization: Bearer，均验证平台 API Key 后走统一 Relay 主链路。
+// POST /v1/models/*action、POST /v1beta/models/*action（:generateContent 与 :streamGenerateContent）
+// 及 POST /v1/interactions、POST /v1beta/interactions。
+// 认证支持 x-goog-api-key、?key=、x-api-key 或 Authorization: Bearer，均验证平台 API Key 后走统一 Relay 主链路。
 func (r *Relay) HandleGeminiNative(c *gin.Context) {
-	action := strings.TrimPrefix(c.Param("action"), "/")
-	model, op, ok := strings.Cut(action, ":")
-	if !ok || strings.TrimSpace(model) == "" {
-		geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", "expected /v1beta/models/{model}:generateContent or :streamGenerateContent")
-		return
-	}
-	var stream bool
-	switch op {
-	case "generateContent":
-		stream = false
-	case "streamGenerateContent":
-		stream = true
-	default:
-		geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", "unsupported Gemini action :"+op)
-		return
-	}
+	reqPath := c.Request.URL.Path
+	var (
+		model      string
+		stream     bool
+		openaiBody []byte
+	)
+	if reqPath == "/v1/interactions" || reqPath == "/v1beta/interactions" {
+		raw, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
+		if err != nil {
+			geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", "cannot read request body")
+			return
+		}
+		var cerr error
+		model, stream, openaiBody, cerr = geminiInteractionsToOpenAIRequest(raw)
+		if cerr != nil {
+			geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", cerr.Error())
+			return
+		}
+	} else {
+		action := strings.TrimPrefix(c.Param("action"), "/")
+		if action == "" {
+			switch {
+			case strings.HasPrefix(reqPath, "/v1/models/"):
+				action = strings.TrimPrefix(reqPath, "/v1/models/")
+			case strings.HasPrefix(reqPath, "/v1beta/models/"):
+				action = strings.TrimPrefix(reqPath, "/v1beta/models/")
+			}
+		}
+		var op string
+		var ok bool
+		model, op, ok = strings.Cut(action, ":")
+		model = strings.TrimSpace(model)
+		if !ok || model == "" {
+			geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", "expected /v1/models/{model}:generateContent or :streamGenerateContent")
+			return
+		}
+		switch op {
+		case "generateContent":
+			stream = false
+		case "streamGenerateContent":
+			stream = true
+		default:
+			geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", "unsupported Gemini action :"+op)
+			return
+		}
 
-	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
-	if err != nil {
-		geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", "cannot read request body")
-		return
-	}
-	openaiBody, cerr := geminiToOpenAIRequest(model, stream, raw)
-	if cerr != nil {
-		geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", cerr.Error())
-		return
+		raw, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
+		if err != nil {
+			geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", "cannot read request body")
+			return
+		}
+		var cerr error
+		openaiBody, cerr = geminiToOpenAIRequest(model, stream, raw)
+		if cerr != nil {
+			geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", cerr.Error())
+			return
+		}
 	}
 
 	// 桥接鉴权头到标准 Authorization: Bearer，复用 HandleChatCompletions 全套校验/计费/路由/记录。
 	if c.GetHeader("Authorization") == "" {
-		apiKey := cmp.Or(strings.TrimSpace(c.GetHeader("x-goog-api-key")), strings.TrimSpace(c.Query("key")))
-		if apiKey != "" {
+		if apiKey := ExtractAPIKey(c); apiKey != "" {
 			c.Request.Header.Set("Authorization", "Bearer "+apiKey)
 		}
 	}
@@ -166,6 +197,154 @@ func geminiToOpenAIRequest(model string, stream bool, raw []byte) ([]byte, error
 	}
 	return json.Marshal(out)
 }
+
+func applyGeminiGenConfig(gen, out map[string]any) {
+	if gen == nil {
+		return
+	}
+	if v, exists := firstMapAny(gen, "maxOutputTokens", "max_output_tokens"); exists {
+		out["max_tokens"] = v
+	}
+	if v, exists := gen["temperature"]; exists {
+		out["temperature"] = v
+	}
+	if v, exists := firstMapAny(gen, "topP", "top_p"); exists {
+		out["top_p"] = v
+	}
+	if tc, exists := firstMapAny(gen, "thinkingConfig", "thinking_config"); exists {
+		out["thinkingConfig"] = tc
+	}
+	if mime, _ := firstMapAny(gen, "responseMimeType", "response_mime_type"); mime == "application/json" {
+		if schema, hasSchema := firstMapAny(gen, "responseSchema", "response_schema"); hasSchema {
+			out["response_format"] = map[string]any{
+				"type":        "json_schema",
+				"json_schema": map[string]any{"name": "response", "schema": schema},
+			}
+		} else {
+			out["response_format"] = map[string]any{"type": "json_object"}
+		}
+	}
+}
+
+func firstMapAny(m map[string]any, keys ...string) (any, bool) {
+	for _, k := range keys {
+		if v, ok := m[k]; ok {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+func geminiInteractionsToOpenAIRequest(raw []byte) (string, bool, []byte, error) {
+	var in map[string]any
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return "", false, nil, geminiMissingModelErr
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return "", false, nil, err
+	}
+	model, _ := in["model"].(string)
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return "", false, nil, geminiMissingModelErr
+	}
+	stream, _ := in["stream"].(bool)
+
+	msgs := []map[string]any{}
+	if sysRaw, ok := firstMapAny(in, "systemInstruction", "system_instruction"); ok {
+		switch sv := sysRaw.(type) {
+		case string:
+			if strings.TrimSpace(sv) != "" {
+				msgs = append(msgs, map[string]any{"role": "system", "content": sv})
+			}
+		case map[string]any:
+			if txt := joinGeminiPartsText(sv["parts"]); txt != "" {
+				msgs = append(msgs, map[string]any{"role": "system", "content": txt})
+			}
+		}
+	}
+
+	switch inp := in["input"].(type) {
+	case string:
+		if strings.TrimSpace(inp) != "" {
+			msgs = append(msgs, map[string]any{"role": "user", "content": inp})
+		}
+	case []any:
+		for _, item := range inp {
+			switch iv := item.(type) {
+			case string:
+				if strings.TrimSpace(iv) != "" {
+					msgs = append(msgs, map[string]any{"role": "user", "content": iv})
+				}
+			case map[string]any:
+				role, _ := iv["role"].(string)
+				switch role {
+				case "model":
+					role = "assistant"
+				case "":
+					role = "user"
+				}
+				if parts, ok := iv["parts"].([]any); ok {
+					if msg := convertGeminiPartsToOpenAIMessage(role, parts); msg != nil {
+						msgs = append(msgs, msg)
+					}
+					continue
+				}
+				if content, exists := iv["content"]; exists {
+					msgs = append(msgs, map[string]any{"role": role, "content": content})
+					continue
+				}
+				if txt, ok := iv["text"].(string); ok && strings.TrimSpace(txt) != "" {
+					msgs = append(msgs, map[string]any{"role": role, "content": txt})
+				}
+			}
+		}
+	default:
+		if contents, ok := in["contents"].([]any); ok {
+			for _, item := range contents {
+				cm, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				role, _ := cm["role"].(string)
+				switch role {
+				case "model":
+					role = "assistant"
+				case "":
+					role = "user"
+				}
+				parts, _ := cm["parts"].([]any)
+				if msg := convertGeminiPartsToOpenAIMessage(role, parts); msg != nil {
+					msgs = append(msgs, msg)
+				}
+			}
+		}
+	}
+	if len(msgs) == 0 {
+		msgs = append(msgs, map[string]any{"role": "user", "content": ""})
+	}
+
+	out := map[string]any{
+		"model":    model,
+		"messages": msgs,
+		"stream":   stream,
+	}
+	if gen, ok := firstMapAny(in, "generationConfig", "generation_config"); ok {
+		if genMap, ok := gen.(map[string]any); ok {
+			applyGeminiGenConfig(genMap, out)
+		}
+	}
+	applyGeminiGenConfig(in, out)
+
+	b, err := json.Marshal(out)
+	return model, stream, b, err
+}
+
+var geminiMissingModelErr = geminiBadArgErr("model is required")
+
+type geminiBadArgErr string
+
+func (e geminiBadArgErr) Error() string { return string(e) }
 
 func joinGeminiPartsText(v any) string {
 	arr, ok := v.([]any)

@@ -94,17 +94,7 @@ func projectGenericPublicPricing(ctx context.Context, prices []relay.ModelPrice,
 }
 
 func extractGatewayAPIKey(c *gin.Context) string {
-	auth := strings.TrimSpace(c.GetHeader("Authorization"))
-	if token, ok := strings.CutPrefix(auth, "Bearer "); ok && strings.TrimSpace(token) != "" {
-		return strings.TrimSpace(token)
-	}
-	if k := strings.TrimSpace(c.GetHeader("x-api-key")); k != "" {
-		return k
-	}
-	if k := strings.TrimSpace(c.GetHeader("x-goog-api-key")); k != "" {
-		return k
-	}
-	return strings.TrimSpace(c.Query("key"))
+	return relay.ExtractAPIKey(c)
 }
 
 func (s *Server) authenticateGatewayKey(c *gin.Context) (*identity.APIKey, bool) {
@@ -245,7 +235,8 @@ func (s *Server) listPricedModels(c *gin.Context) {
 	})
 
 	isGeminiFormat := strings.HasPrefix(c.Request.URL.Path, "/v1beta/") ||
-		(c.GetHeader("Authorization") == "" && (c.GetHeader("x-goog-api-key") != "" || c.Query("key") != ""))
+		c.GetHeader("x-goog-api-key") != "" ||
+		(c.GetHeader("Authorization") == "" && c.Query("key") != "")
 	if isGeminiFormat {
 		models := make([]gin.H, 0, len(entries))
 		for _, item := range entries {

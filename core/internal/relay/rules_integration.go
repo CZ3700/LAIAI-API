@@ -1,7 +1,13 @@
 package relay
 
 import (
+	"bytes"
+	"cmp"
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -89,17 +95,243 @@ func (r *Relay) resolveForwardRule(ctx context.Context, model, category, reqPath
 func inferInboundCategory(reqPath string) string {
 	p := strings.ToLower(reqPath)
 	switch {
-	case strings.Contains(p, "/images"):
+	case strings.Contains(p, "/api/v1/tools-sync/"), strings.Contains(p, "/api/v1/tools/"):
+		return "封装"
+	case strings.Contains(p, "/images"), strings.Contains(p, "/multimodal-generation/generation"), strings.Contains(p, "/hunyuan-image/"):
 		return "图片"
-	case strings.Contains(p, "/video"), strings.Contains(p, "/generations/tasks"):
+	case strings.Contains(p, "/video"), strings.Contains(p, "/generations/tasks"), strings.Contains(p, "/ent/v2/"):
 		return "视频"
-	case strings.Contains(p, "/audio"):
+	case strings.Contains(p, "/audio"), strings.Contains(p, "/tts/"):
 		return "音频"
 	case strings.Contains(p, "/embeddings"):
-		return "嵌入"
+		return "向量"
+	case strings.Contains(p, "/rerank"):
+		return "排序"
 	default:
 		return "聊天"
 	}
+}
+
+func applyForwardRuleOverlay(baseURL string, fwd *forward.ResolvedForward, credential string, upReq *http.Request) error {
+	if fwd == nil || upReq == nil {
+		return nil
+	}
+	if fwd.UpstreamPath != "" {
+		parsedURL, err := forward.JoinUpstreamURL(baseURL, fwd.UpstreamPath)
+		if err != nil {
+			return err
+		}
+		upReq.URL = parsedURL
+	}
+	if strings.TrimSpace(fwd.AuthType) != "" {
+		forward.ApplyAuth(upReq, fwd.AuthType, credential)
+	}
+	return nil
+}
+
+func buildForwardModeRequest(
+	ctx context.Context,
+	ch *Channel,
+	fwd *forward.ResolvedForward,
+	credential, contentType string,
+	body []byte,
+	fallback func() (*http.Request, error),
+) (*http.Request, error) {
+	if fwd != nil && fwd.UpstreamPath != "" {
+		parsedURL, err := forward.JoinUpstreamURL(ch.BaseURL, fwd.UpstreamPath)
+		if err != nil {
+			return nil, err
+		}
+		upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, parsedURL.String(), bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		if contentType != "" {
+			upReq.Header.Set("Content-Type", contentType)
+		}
+		authType := cmp.Or(strings.TrimSpace(fwd.AuthType), forward.AuthBearer)
+		forward.ApplyAuth(upReq, authType, credential)
+		return upReq, nil
+	}
+	upReq, err := fallback()
+	if err != nil {
+		return nil, err
+	}
+	if err := applyForwardRuleOverlay(ch.BaseURL, fwd, credential, upReq); err != nil {
+		return nil, err
+	}
+	return upReq, nil
+}
+
+func strFromMap(m map[string]any, keys ...string) string {
+	if m == nil {
+		return ""
+	}
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+func numFromAny(v any) int {
+	switch x := v.(type) {
+	case float64:
+		return int(x)
+	case int:
+		return x
+	case int64:
+		return int(x)
+	}
+	return 0
+}
+
+func countImageRefs(m map[string]any) int64 {
+	if m == nil {
+		return 0
+	}
+	seen := make(map[string]struct{})
+	var total int64
+	addVal := func(v any) {
+		switch x := v.(type) {
+		case string:
+			if s := strings.TrimSpace(x); s != "" {
+				if _, ok := seen[s]; !ok {
+					seen[s] = struct{}{}
+					total++
+				}
+			}
+		case []any:
+			for _, item := range x {
+				if u := forward.AsMediaURL(item); u != "" {
+					if _, ok := seen[u]; !ok {
+						seen[u] = struct{}{}
+						total++
+					}
+				}
+			}
+		}
+	}
+	for _, k := range []string{"image", "images", "image_urls", "image_url"} {
+		if v, exists := m[k]; exists {
+			addVal(v)
+		}
+	}
+	if inp, ok := m["input"].(map[string]any); ok {
+		for _, k := range []string{"img_url", "image", "images"} {
+			if v, exists := inp[k]; exists {
+				addVal(v)
+			}
+		}
+	}
+	return total
+}
+
+func isResolutionTierLike(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "0.5k", "512", "1k", "1.5k", "2k", "3k", "4k":
+		return true
+	}
+	return false
+}
+
+func extractImageFeaturesFromMap(m map[string]any, count int64) pricing.ExtractedFeatures {
+	sz := strFromMap(m, "size")
+	res := strFromMap(m, "resolution")
+	if res == "" && isResolutionTierLike(sz) {
+		res = sz
+	}
+	feat := pricing.ExtractedFeatures{
+		ImageCount:         &count,
+		Size:               sz,
+		Resolution:         res,
+		Quality:            strFromMap(m, "quality"),
+		LayerDecomposition: m != nil && forward.JSONTruthy(m["layer_decomposition"]),
+		PromptExtend:       m != nil && forward.JSONTruthy(m["prompt_extend"]),
+	}
+	if refCnt := countImageRefs(m); refCnt > 0 {
+		feat.HasImageRef = true
+		feat.ImageRefCount = &refCnt
+	}
+	return feat
+}
+
+func applyPreDeductionFloor(binding *pricing.ModelRuleBinding, groupRatio, amt decimal.Decimal) decimal.Decimal {
+	if binding != nil && binding.PreDeduction.IsPositive() {
+		pre := binding.PreDeduction.Mul(groupRatio).Round(6)
+		if pre.GreaterThan(amt) {
+			return pre
+		}
+	}
+	return amt
+}
+
+func computeImageRuleHold(
+	binding *pricing.ModelRuleBinding,
+	rule *pricing.BillingRule,
+	rawMap map[string]any,
+	reqN int64,
+	groupRatio, timeMult decimal.Decimal,
+) decimal.Decimal {
+	disc := binding.EffectiveDiscount().Mul(groupRatio)
+	feat := extractImageFeaturesFromMap(rawMap, reqN)
+	feat.TimeMultiplier = &timeMult
+	amt, _ := pricing.ComputeCost(rule, pricing.UsageTokens{}, disc, feat)
+	return applyPreDeductionFloor(binding, groupRatio, amt)
+}
+
+func computeImageRuleActual(
+	binding *pricing.ModelRuleBinding,
+	rule *pricing.BillingRule,
+	rawMap map[string]any,
+	actualN int64,
+	groupRatio, byok, timeMult decimal.Decimal,
+) (decimal.Decimal, string) {
+	disc := binding.EffectiveDiscount().Mul(groupRatio).Mul(byok)
+	feat := extractImageFeaturesFromMap(rawMap, actualN)
+	feat.TimeMultiplier = &timeMult
+	return pricing.ComputeCost(rule, pricing.UsageTokens{}, disc, feat)
+}
+
+func computeInputTokenRuleHold(
+	binding *pricing.ModelRuleBinding,
+	rule *pricing.BillingRule,
+	estIn int64,
+	groupRatio, timeMult decimal.Decimal,
+) decimal.Decimal {
+	disc := binding.EffectiveDiscount().Mul(groupRatio)
+	feat := pricing.ExtractedFeatures{TimeMultiplier: &timeMult}
+	amt, _ := pricing.ComputeCost(rule, pricing.UsageTokens{Prompt: estIn, Total: estIn, HasTotalTokens: true}, disc, feat)
+	return applyPreDeductionFloor(binding, groupRatio, amt)
+}
+
+func computeInputTokenRuleActual(
+	binding *pricing.ModelRuleBinding,
+	rule *pricing.BillingRule,
+	inTokens int64,
+	groupRatio, byok, timeMult decimal.Decimal,
+) (decimal.Decimal, string) {
+	disc := binding.EffectiveDiscount().Mul(groupRatio).Mul(byok)
+	feat := pricing.ExtractedFeatures{TimeMultiplier: &timeMult}
+	return pricing.ComputeCost(rule, pricing.UsageTokens{Prompt: inTokens, Total: inTokens, HasTotalTokens: true}, disc, feat)
+}
+
+func computeAudioRuleCost(
+	binding *pricing.ModelRuleBinding,
+	rule *pricing.BillingRule,
+	chars int64,
+	groupRatio, timeMult decimal.Decimal,
+) (decimal.Decimal, string) {
+	disc := binding.EffectiveDiscount().Mul(groupRatio)
+	feat := pricing.ExtractedFeatures{TimeMultiplier: &timeMult}
+	if chars > 0 {
+		c := chars
+		feat.TextCharacters = &c
+	}
+	amt, detail := pricing.ComputeCost(rule, pricing.UsageTokens{}, disc, feat)
+	amt = applyPreDeductionFloor(binding, groupRatio, amt)
+	return amt, detail
 }
 
 func adapterForTarget(targetType string, ch *Channel) adapter {
@@ -154,10 +386,26 @@ func buildForwardAwareRequest(
 	}
 	if fwd.UpstreamPath != "" {
 		tt := strings.ToLower(strings.TrimSpace(fwd.TargetType))
-		if tt == "openai" || tt == "volcengine_chat" || tt == "" {
-			parsedURL, uerr := forward.JoinUpstreamURL(ch.BaseURL, fwd.UpstreamPath)
+		switch tt {
+		case "openai", "volcengine_chat", "", "openai-responses", "responses", "anthropic", "gemini":
+			upPath := fwd.UpstreamPath
+			if tt == "gemini" {
+				model, _ := req["model"].(string)
+				if upPath == "/v1/interactions" || strings.HasSuffix(upPath, "/v1/interactions") {
+					upPath = "/v1/models/" + model + ":generateContent"
+				} else if strings.HasSuffix(upPath, "/interactions") {
+					upPath = "/v1beta/models/" + model + ":generateContent"
+				}
+				if stream && strings.Contains(upPath, ":generateContent") {
+					upPath = strings.Replace(upPath, ":generateContent", ":streamGenerateContent", 1)
+				}
+			}
+			parsedURL, uerr := forward.JoinUpstreamURL(ch.BaseURL, upPath)
 			if uerr != nil {
 				return nil, ad, uerr
+			}
+			if parsedURL.RawQuery == "" && upReq.URL != nil && upReq.URL.RawQuery != "" {
+				parsedURL.RawQuery = upReq.URL.RawQuery
 			}
 			upReq.URL = parsedURL
 		}
@@ -225,4 +473,444 @@ func computeBillingRuleActual(
 		TimeMultiplier: &timeMult,
 	}
 	return pricing.ComputeCost(rule, ut, disc, feat)
+}
+
+func buildGeminiImageBody(rawMap map[string]any, orig []byte, n int) []byte {
+	if rawMap == nil || rawMap["contents"] != nil {
+		return orig
+	}
+	parts := []map[string]any{}
+	if p := strFromMap(rawMap, "prompt"); p != "" {
+		parts = append(parts, map[string]any{"text": p})
+	}
+	addDataURI := func(s string) {
+		rest, ok := strings.CutPrefix(strings.TrimSpace(s), "data:")
+		if !ok {
+			return
+		}
+		mime, b64, ok := strings.Cut(rest, ";base64,")
+		if !ok || mime == "" || b64 == "" {
+			return
+		}
+		parts = append(parts, map[string]any{
+			"inline_data": map[string]any{"mime_type": mime, "data": b64},
+		})
+	}
+	for _, k := range []string{"image", "images", "image_urls", "image_url"} {
+		switch x := rawMap[k].(type) {
+		case string:
+			addDataURI(x)
+		case []any:
+			for _, item := range x {
+				if u := forward.AsMediaURL(item); u != "" {
+					addDataURI(u)
+				}
+			}
+		}
+	}
+	genCfg := map[string]any{"responseModalities": []string{"IMAGE"}}
+	if n > 1 {
+		genCfg["candidateCount"] = n
+	}
+	imgCfg := map[string]any{}
+	sz := strFromMap(rawMap, "size")
+	ar := strFromMap(rawMap, "ratio", "aspect_ratio", "aspectRatio")
+	if ar == "" && strings.Contains(sz, ":") {
+		ar = sz
+	}
+	if ar != "" {
+		imgCfg["aspectRatio"] = ar
+	}
+	res := strFromMap(rawMap, "resolution")
+	if res == "" && isResolutionTierLike(sz) {
+		res = sz
+	}
+	if res != "" {
+		imgCfg["imageSize"] = strings.ToUpper(res)
+	}
+	if len(imgCfg) > 0 {
+		genCfg["imageConfig"] = imgCfg
+	}
+	out := map[string]any{
+		"contents":         []map[string]any{{"role": "user", "parts": parts}},
+		"generationConfig": genCfg,
+	}
+	if forward.JSONTruthy(rawMap["google_search"]) ||
+		forward.JSONTruthy(rawMap["web_search"]) ||
+		forward.JSONTruthy(rawMap["google_image_search"]) {
+		out["tools"] = []map[string]any{{"google_search": map[string]any{}}}
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return orig
+	}
+	return b
+}
+
+func extractGeminiInlineImages(candidates []json.RawMessage) []map[string]any {
+	type inlineData struct {
+		Data string `json:"data"`
+	}
+	type part struct {
+		InlineDataCamel *inlineData `json:"inlineData"`
+		InlineDataSnake *inlineData `json:"inline_data"`
+	}
+	var items []map[string]any
+	for _, rawCand := range candidates {
+		var cand struct {
+			Content struct {
+				Parts []part `json:"parts"`
+			} `json:"content"`
+		}
+		if err := json.Unmarshal(rawCand, &cand); err != nil {
+			continue
+		}
+		for _, p := range cand.Content.Parts {
+			var data string
+			if p.InlineDataCamel != nil && p.InlineDataCamel.Data != "" {
+				data = p.InlineDataCamel.Data
+			} else if p.InlineDataSnake != nil && p.InlineDataSnake.Data != "" {
+				data = p.InlineDataSnake.Data
+			}
+			if data != "" {
+				items = append(items, map[string]any{"b64_json": data})
+			}
+		}
+	}
+	return items
+}
+
+func buildVolcengineImageBody(model string, rawMap map[string]any, orig []byte, n int) []byte {
+	if rawMap == nil {
+		return orig
+	}
+	fwd := maps.Clone(rawMap)
+	if model != "" {
+		fwd["model"] = model
+	}
+	if strFromMap(fwd, "size") == "" {
+		res := cmp.Or(strFromMap(fwd, "resolution"), "2k")
+		fwd["size"] = res
+	}
+	delete(fwd, "resolution")
+
+	imgURLs := forward.CollectURLs(rawMap, []string{"image", "image_urls", "image_url", "images"})
+	delete(fwd, "images")
+	delete(fwd, "image_urls")
+	delete(fwd, "image_url")
+	delete(fwd, "image")
+	if len(imgURLs) == 1 {
+		fwd["image"] = imgURLs[0]
+	} else if len(imgURLs) > 1 {
+		fwd["image"] = imgURLs
+	}
+
+	if n > 1 {
+		fwd["sequential_image_generation"] = "auto"
+		fwd["sequential_image_generation_options"] = map[string]any{"max_images": n}
+	}
+	delete(fwd, "n")
+
+	if forward.JSONTruthy(rawMap["web_search"]) && fwd["tools"] == nil {
+		fwd["tools"] = []map[string]any{{"type": "web_search"}}
+	}
+	delete(fwd, "web_search")
+
+	b, err := json.Marshal(fwd)
+	if err != nil {
+		return orig
+	}
+	return b
+}
+
+func buildDashScopeImageBody(model string, rawMap map[string]any, orig []byte, n int) []byte {
+	if rawMap == nil {
+		return orig
+	}
+	if rawMap["input"] != nil {
+		fwd := maps.Clone(rawMap)
+		if model != "" {
+			fwd["model"] = model
+		}
+		if b, err := json.Marshal(fwd); err == nil {
+			return b
+		}
+		return orig
+	}
+
+	content := make([]map[string]any, 0, 4)
+	for _, u := range forward.CollectURLs(rawMap, []string{"image", "image_urls", "image_url", "images"}) {
+		content = append(content, map[string]any{"image": u})
+	}
+	if p := strFromMap(rawMap, "prompt"); p != "" {
+		content = append(content, map[string]any{"text": p})
+	}
+
+	params := map[string]any{}
+	if np := strFromMap(rawMap, "negative_prompt"); np != "" {
+		params["negative_prompt"] = np
+	}
+	if n > 0 {
+		params["n"] = n
+	}
+	if sz := strFromMap(rawMap, "size"); sz != "" {
+		params["size"] = strings.ReplaceAll(sz, "x", "*")
+	}
+	for _, k := range []string{"style", "quality", "prompt_extend", "watermark", "seed"} {
+		if v, ok := rawMap[k]; ok && v != nil {
+			params[k] = v
+		}
+	}
+
+	out := map[string]any{
+		"model": model,
+		"input": map[string]any{
+			"messages": []map[string]any{{"role": "user", "content": content}},
+		},
+		"parameters": params,
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return orig
+	}
+	return b
+}
+
+var klingImagePassthroughKeys = []string{
+	"model_name", "prompt", "negative_prompt", "n", "aspect_ratio", "resolution",
+	"image", "image_list", "element_list", "subject_image_list", "image_fidelity",
+	"series_amount", "callback_url", "external_task_id", "image_reference",
+	"result_type", "watermark_info",
+}
+
+func buildKlingImageBody(model string, rawMap map[string]any, orig []byte, upstreamPath string) ([]byte, string) {
+	if rawMap == nil {
+		return orig, upstreamPath
+	}
+	result := map[string]any{}
+	if mn := strFromMap(rawMap, "model_name"); mn != "" {
+		result["model_name"] = mn
+	} else if model != "" {
+		result["model_name"] = model
+	}
+	for _, k := range klingImagePassthroughKeys {
+		if k == "model_name" {
+			continue
+		}
+		if v, ok := rawMap[k]; ok && v != nil {
+			result[k] = v
+		}
+	}
+	if result["aspect_ratio"] == nil {
+		if ratio, ok := rawMap["ratio"]; ok && ratio != nil {
+			result["aspect_ratio"] = ratio
+		}
+	}
+	if result["resolution"] == nil {
+		result["resolution"] = cmp.Or(strFromMap(rawMap, "size"), "1k")
+	}
+
+	outPath := upstreamPath
+	if result["subject_image_list"] == nil && result["image_list"] == nil {
+		urls := forward.CollectURLs(rawMap, []string{"image", "image_urls", "image_url", "images"})
+		delete(result, "image")
+		delete(result, "image_url")
+		delete(result, "images")
+		delete(result, "image_urls")
+		if strings.Contains(strings.ToLower(upstreamPath), "omni-image") {
+			if len(urls) > 0 {
+				list := make([]map[string]any, 0, len(urls))
+				for _, u := range urls {
+					list = append(list, map[string]any{"image": u})
+				}
+				result["image_list"] = list
+			}
+		} else {
+			if len(urls) == 1 {
+				result["image"] = urls[0]
+			} else if len(urls) >= 2 {
+				list := make([]map[string]any, 0, len(urls))
+				for _, u := range urls {
+					list = append(list, map[string]any{"subject_image": u})
+				}
+				result["subject_image_list"] = list
+				if strings.HasSuffix(upstreamPath, "/images/generations") {
+					outPath = strings.TrimSuffix(upstreamPath, "/images/generations") + "/images/multi-image2image"
+				}
+			}
+		}
+	}
+
+	b, err := json.Marshal(result)
+	if err != nil {
+		return orig, upstreamPath
+	}
+	return b, outPath
+}
+
+func buildGPTImageBody(model string, rawMap map[string]any, orig []byte) []byte {
+	if rawMap == nil {
+		return orig
+	}
+	if arr, ok := rawMap["images"].([]any); ok && len(arr) > 0 {
+		if m, ok := arr[0].(map[string]any); ok && m["image_url"] != nil {
+			fwd := maps.Clone(rawMap)
+			if model != "" {
+				fwd["model"] = model
+			}
+			delete(fwd, "response_format")
+			if b, err := json.Marshal(fwd); err == nil {
+				return b
+			}
+			return orig
+		}
+	}
+	urls := forward.CollectURLs(rawMap, []string{"image", "image_urls", "image_url", "images", "image[]"})
+	if len(urls) == 0 {
+		return orig
+	}
+	fwd := maps.Clone(rawMap)
+	if model != "" {
+		fwd["model"] = model
+	}
+	entries := make([]map[string]any, 0, len(urls))
+	for _, u := range urls {
+		entries = append(entries, map[string]any{"image_url": u})
+	}
+	delete(fwd, "image")
+	delete(fwd, "image_url")
+	delete(fwd, "images")
+	delete(fwd, "image_urls")
+	delete(fwd, "image[]")
+	delete(fwd, "response_format")
+	fwd["images"] = entries
+
+	b, err := json.Marshal(fwd)
+	if err != nil {
+		return orig
+	}
+	return b
+}
+
+func buildVolcengineTTSBody(rawMap map[string]any, orig []byte) ([]byte, string) {
+	if rawMap == nil {
+		return orig, "mp3"
+	}
+	respFormat := strFromMap(rawMap, "response_format")
+	if rp, ok := rawMap["req_params"].(map[string]any); ok {
+		if respFormat == "" {
+			if ap, ok := rp["audio_params"].(map[string]any); ok {
+				respFormat = strFromMap(ap, "format")
+			}
+		}
+		if respFormat == "" {
+			respFormat = "mp3"
+		}
+		fwd := maps.Clone(rawMap)
+		if fwd["user"] == nil {
+			fwd["user"] = map[string]any{"uid": "laiai"}
+		}
+		if b, err := json.Marshal(fwd); err == nil {
+			return b, respFormat
+		}
+		return orig, respFormat
+	}
+
+	if respFormat == "" {
+		respFormat = "mp3"
+	}
+	sampleRate := 24000
+	if sr := numFromAny(rawMap["sample_rate"]); sr > 0 {
+		sampleRate = sr
+	}
+	var speechRate any = 0
+	if sp, ok := rawMap["speed"]; ok && sp != nil {
+		speechRate = sp
+	}
+	reqParams := map[string]any{
+		"text":    strFromMap(rawMap, "input"),
+		"speaker": strFromMap(rawMap, "voice"),
+		"audio_params": map[string]any{
+			"format":      respFormat,
+			"sample_rate": sampleRate,
+			"speech_rate": speechRate,
+		},
+	}
+	if mix, ok := rawMap["mix_speaker"]; ok && mix != nil {
+		reqParams["mix_speaker"] = mix
+	}
+	out := map[string]any{
+		"user":       map[string]any{"uid": "laiai"},
+		"req_params": reqParams,
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return orig, respFormat
+	}
+	return b, respFormat
+}
+
+func decodeVolcengineTTSSSE(raw []byte) ([]byte, error) {
+	var audioBuf bytes.Buffer
+	type ttsEvent struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Data    string `json:"data"`
+	}
+	parsePayload := func(payload string) error {
+		trimmed := strings.TrimSpace(payload)
+		if trimmed == "" || trimmed == "[DONE]" {
+			return nil
+		}
+		var ev ttsEvent
+		if err := json.Unmarshal([]byte(trimmed), &ev); err != nil {
+			return nil
+		}
+		if ev.Code != 0 && ev.Code != 20000000 {
+			return fmt.Errorf("volcengine_tts upstream error (code=%d): %s", ev.Code, ev.Message)
+		}
+		if strings.TrimSpace(ev.Data) != "" {
+			cleaned := strings.Join(strings.Fields(ev.Data), "")
+			dec, err := base64.StdEncoding.DecodeString(cleaned)
+			if err != nil {
+				return fmt.Errorf("volcengine_tts invalid base64 audio chunk: %w", err)
+			}
+			audioBuf.Write(dec)
+		}
+		return nil
+	}
+
+	sawDataLine := false
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		t := strings.TrimSpace(line)
+		if payload, ok := strings.CutPrefix(t, "data:"); ok {
+			sawDataLine = true
+			if err := parsePayload(payload); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if !sawDataLine {
+		if err := parsePayload(string(raw)); err != nil {
+			return nil, err
+		}
+	}
+	return audioBuf.Bytes(), nil
+}
+
+func audioMIMEType(format string) string {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "opus", "ogg_opus":
+		return "audio/ogg"
+	case "aac":
+		return "audio/aac"
+	case "flac":
+		return "audio/flac"
+	case "wav":
+		return "audio/wav"
+	case "pcm":
+		return "audio/pcm"
+	default:
+		return "audio/mpeg"
+	}
 }

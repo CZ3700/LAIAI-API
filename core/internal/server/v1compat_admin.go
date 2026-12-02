@@ -1237,7 +1237,12 @@ func (s *Server) v1ModelSetListed(c *gin.Context, listed int8) {
 		fail(c, http.StatusBadRequest, "model not found")
 		return
 	}
-	_ = s.db.WithContext(c.Request.Context()).Model(&pricing.ModelRuleBinding{}).Where("model = ?", model).Update("is_listed", listed).Error
+	if err := s.db.WithContext(c.Request.Context()).Model(&pricing.ModelRuleBinding{}).Where("model = ?", model).Update("is_listed", listed).Error; err != nil {
+		s.Log().Error("update model listed state", "model", model, "err", err)
+		fail(c, http.StatusInternalServerError, "update model listed state failed")
+		return
+	}
+	s.invalidateCache(relay.KindPrice, model)
 	c.JSON(http.StatusOK, gin.H{"model": model, "is_listed": listed})
 }
 
@@ -1296,6 +1301,35 @@ func (s *Server) v1ModelCopy(c *gin.Context) {
 	c.JSON(http.StatusCreated, gin.H{"id": modelNumericID(newModel), "model": newModel})
 }
 
+var errAnnouncementNotFound = errors.New("announcement not found")
+
+func (s *Server) mutateAnnouncements(ctx context.Context, fn func(*[]v1Announcement) error) error {
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return updateSettingJSON(tx, "announcements_json", []v1Announcement{}, func(items *[]v1Announcement) error {
+			if len(*items) == 0 {
+				var single Setting
+				if tx.Where("name = ?", "announcement").First(&single).Error == nil && strings.TrimSpace(single.Value) != "" {
+					now := s.now().UTC().Format(time.RFC3339)
+					*items = []v1Announcement{{
+						ID:        1,
+						Title:     "平台公告",
+						Content:   single.Value,
+						IsPinned:  1,
+						IsActive:  1,
+						CreatedAt: now,
+						UpdatedAt: now,
+					}}
+				}
+			}
+			return fn(items)
+		})
+	})
+	if err == nil {
+		s.invalidateSettingsCache()
+	}
+	return err
+}
+
 func (s *Server) v1AdminListAnnouncements(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": s.loadAnnouncements(c.Request.Context())})
 }
@@ -1313,21 +1347,12 @@ func (s *Server) v1AdminCreateAnnouncement(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "title and content are required")
 		return
 	}
-	ctx := c.Request.Context()
-	items := s.loadAnnouncements(ctx)
-	var maxID uint64
-	for _, it := range items {
-		if it.ID > maxID {
-			maxID = it.ID
-		}
-	}
 	active := int8(1)
 	if req.IsActive != nil && *req.IsActive == 0 {
 		active = 0
 	}
 	now := s.now().UTC().Format(time.RFC3339)
 	entry := v1Announcement{
-		ID:        maxID + 1,
 		Title:     strings.TrimSpace(req.Title),
 		Content:   req.Content,
 		IsPinned:  req.IsPinned,
@@ -1337,8 +1362,19 @@ func (s *Server) v1AdminCreateAnnouncement(c *gin.Context) {
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	items = append([]v1Announcement{entry}, items...)
-	if err := s.saveAnnouncements(ctx, items); err != nil {
+	err := s.mutateAnnouncements(c.Request.Context(), func(items *[]v1Announcement) error {
+		var maxID uint64
+		for _, it := range *items {
+			if it.ID > maxID {
+				maxID = it.ID
+			}
+		}
+		entry.ID = maxID + 1
+		*items = append([]v1Announcement{entry}, *items...)
+		return nil
+	})
+	if err != nil {
+		s.Log().Error("create announcement", "err", err)
 		fail(c, http.StatusInternalServerError, "save announcement failed")
 		return
 	}
@@ -1362,39 +1398,40 @@ func (s *Server) v1AdminUpdateAnnouncement(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	ctx := c.Request.Context()
-	items := s.loadAnnouncements(ctx)
-	found := false
-	for i := range items {
-		if items[i].ID == id {
-			found = true
+	err := s.mutateAnnouncements(c.Request.Context(), func(items *[]v1Announcement) error {
+		for i := range *items {
+			if (*items)[i].ID != id {
+				continue
+			}
 			if req.Title != nil {
-				items[i].Title = strings.TrimSpace(*req.Title)
+				(*items)[i].Title = strings.TrimSpace(*req.Title)
 			}
 			if req.Content != nil {
-				items[i].Content = *req.Content
+				(*items)[i].Content = *req.Content
 			}
 			if req.IsPinned != nil {
-				items[i].IsPinned = *req.IsPinned
+				(*items)[i].IsPinned = *req.IsPinned
 			}
 			if req.IsActive != nil {
-				items[i].IsActive = *req.IsActive
+				(*items)[i].IsActive = *req.IsActive
 			}
 			if req.IsPopup != nil {
-				items[i].IsPopup = *req.IsPopup
+				(*items)[i].IsPopup = *req.IsPopup
 			}
 			if req.SortOrder != nil {
-				items[i].SortOrder = *req.SortOrder
+				(*items)[i].SortOrder = *req.SortOrder
 			}
-			items[i].UpdatedAt = s.now().UTC().Format(time.RFC3339)
-			break
+			(*items)[i].UpdatedAt = s.now().UTC().Format(time.RFC3339)
+			return nil
 		}
-	}
-	if !found {
+		return errAnnouncementNotFound
+	})
+	if errors.Is(err, errAnnouncementNotFound) {
 		fail(c, http.StatusNotFound, "announcement not found")
 		return
 	}
-	if err := s.saveAnnouncements(ctx, items); err != nil {
+	if err != nil {
+		s.Log().Error("update announcement", "id", id, "err", err)
 		fail(c, http.StatusInternalServerError, "save announcement failed")
 		return
 	}
@@ -1406,22 +1443,28 @@ func (s *Server) v1AdminDeleteAnnouncement(c *gin.Context) {
 	if !ok {
 		return
 	}
-	ctx := c.Request.Context()
-	items := s.loadAnnouncements(ctx)
-	next := make([]v1Announcement, 0, len(items))
-	removed := false
-	for _, it := range items {
-		if it.ID == id {
-			removed = true
-			continue
+	err := s.mutateAnnouncements(c.Request.Context(), func(items *[]v1Announcement) error {
+		next := make([]v1Announcement, 0, len(*items))
+		removed := false
+		for _, it := range *items {
+			if it.ID == id {
+				removed = true
+				continue
+			}
+			next = append(next, it)
 		}
-		next = append(next, it)
-	}
-	if !removed {
+		if !removed {
+			return errAnnouncementNotFound
+		}
+		*items = next
+		return nil
+	})
+	if errors.Is(err, errAnnouncementNotFound) {
 		fail(c, http.StatusNotFound, "announcement not found")
 		return
 	}
-	if err := s.saveAnnouncements(ctx, next); err != nil {
+	if err != nil {
+		s.Log().Error("delete announcement", "id", id, "err", err)
 		fail(c, http.StatusInternalServerError, "delete announcement failed")
 		return
 	}
@@ -1634,14 +1677,16 @@ func (s *Server) v1AdminTranslateDoc(c *gin.Context) {
 	defer cancel()
 	upReq, err := http.NewRequestWithContext(upCtx, http.MethodPost, targetURL, bytes.NewReader(b))
 	if err != nil {
-		fail(c, http.StatusInternalServerError, err.Error())
+		s.Log().Warn("build translate doc upstream request", "err", err)
+		fail(c, http.StatusInternalServerError, "AI 翻译请求构建失败")
 		return
 	}
 	upReq.Header.Set("Content-Type", "application/json")
 	upReq.Header.Set("Authorization", "Bearer "+cred)
 	resp, err := s.upstreamHTTPClient().Do(upReq)
 	if err != nil {
-		fail(c, http.StatusBadGateway, "AI 翻译请求失败: "+err.Error())
+		s.Log().Warn("translate doc upstream failed", "err", err)
+		fail(c, http.StatusBadGateway, "AI 翻译上游请求失败")
 		return
 	}
 	defer resp.Body.Close()

@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -61,7 +62,7 @@ func bindCreateReq(c *gin.Context) (*createReq, error) {
 			delete(all, k)
 		}
 	}
-	// 兼容 OpenAI 扁平风格（prompt + images/videos/audios/draft_task_id，无 content 数组）
+	// 兼容 OpenAI 扁平风格（prompt + images/videos/audios/video_url/files/links/draft_task_id，无 content 数组）
 	fromFlat := false
 	if len(req.Content) == 0 {
 		if p, ok := all["prompt"].(string); ok && strings.TrimSpace(p) != "" {
@@ -70,10 +71,22 @@ func bindCreateReq(c *gin.Context) (*createReq, error) {
 		} else if did, ok := all["draft_task_id"].(string); ok && strings.TrimSpace(did) != "" {
 			req.Content = []any{map[string]any{"type": "draft_task", "draft_task": map[string]any{"id": strings.TrimSpace(did)}}}
 			fromFlat = true
+		} else if vu, ok := all["video_url"].(string); ok && strings.TrimSpace(vu) != "" {
+			req.Content = []any{map[string]any{"type": "video_url", "video_url": map[string]any{"url": strings.TrimSpace(vu)}}}
+			fromFlat = true
 		} else if _, hasImgs := all["images"]; hasImgs {
 			req.Content = []any{map[string]any{"type": "text", "text": ""}}
 			fromFlat = true
+		} else if _, hasImgURLs := all["image_urls"]; hasImgURLs {
+			req.Content = []any{map[string]any{"type": "text", "text": ""}}
+			fromFlat = true
 		} else if _, hasVids := all["videos"]; hasVids {
+			req.Content = []any{map[string]any{"type": "text", "text": ""}}
+			fromFlat = true
+		} else if _, hasFiles := all["files"]; hasFiles {
+			req.Content = []any{map[string]any{"type": "text", "text": ""}}
+			fromFlat = true
+		} else if _, hasLinks := all["links"]; hasLinks {
 			req.Content = []any{map[string]any{"type": "text", "text": ""}}
 			fromFlat = true
 		}
@@ -160,8 +173,49 @@ func (s *Service) HandleCreate(c *gin.Context) {
 		s.Log.Error("task submit failed", "err", summarizeSubmitErr(err))
 		taskErr(c, http.StatusBadGateway, "task submit failed")
 	default:
-		c.JSON(http.StatusAccepted, t)
+		writeOpenAITask(c, http.StatusAccepted, t)
 	}
+}
+
+func writeOpenAITask(c *gin.Context, statusCode int, t *Task) {
+	if t == nil {
+		c.JSON(statusCode, gin.H{})
+		return
+	}
+	b, err := json.Marshal(t)
+	if err != nil {
+		c.JSON(statusCode, t)
+		return
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil || out == nil {
+		c.JSON(statusCode, t)
+		return
+	}
+	if _, exists := out["task_id"]; !exists && t.TaskID != "" {
+		out["task_id"] = t.TaskID
+	}
+	if _, exists := out["object"]; !exists {
+		out["object"] = "video.generation"
+	}
+	if _, exists := out["created"]; !exists && !t.SubmittedAt.IsZero() {
+		out["created"] = t.SubmittedAt.Unix()
+	}
+	if t.ResultURL != "" {
+		if _, exists := out["data"]; !exists {
+			out["data"] = []map[string]any{{"url": t.ResultURL}}
+		}
+	}
+	if t.ActualTokens > 0 {
+		if _, exists := out["usage"]; !exists {
+			out["usage"] = map[string]any{
+				"prompt_tokens":     int64(0),
+				"completion_tokens": t.ActualTokens,
+				"total_tokens":      t.ActualTokens,
+			}
+		}
+	}
+	c.JSON(statusCode, out)
 }
 
 func (s *Service) HandleGet(c *gin.Context) {
@@ -184,7 +238,7 @@ func (s *Service) HandleGet(c *gin.Context) {
 		taskErr(c, http.StatusInternalServerError, "task query failed")
 		return
 	}
-	c.JSON(http.StatusOK, t)
+	writeOpenAITask(c, http.StatusOK, t)
 }
 
 // HandleCancel handles DELETE /v1/video/generations/:id to cancel queued or running tasks.
@@ -210,7 +264,7 @@ func (s *Service) HandleCancel(c *gin.Context) {
 		taskErr(c, http.StatusInternalServerError, "task cancel failed")
 		return
 	}
-	c.JSON(http.StatusOK, t)
+	writeOpenAITask(c, http.StatusOK, t)
 }
 
 // HandleContent：GET /v1/video/generations/:id/content —— 产物代理下发（§3.8 批次 4）。
@@ -341,12 +395,12 @@ func (s *Service) proxyDirectContent(c *gin.Context, t *Task, guarded *http.Clie
 }
 
 func (s *Service) authKey(c *gin.Context) (*identity.APIKey, bool) {
-	auth := c.GetHeader("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") {
+	raw := relay.ExtractAPIKey(c)
+	if raw == "" {
 		taskErr(c, http.StatusUnauthorized, "missing api key")
 		return nil, false
 	}
-	key, err := identity.VerifyKey(s.DB, strings.TrimPrefix(auth, "Bearer "), s.Now())
+	key, err := identity.VerifyKey(s.DB, raw, s.Now())
 	if err != nil {
 		taskErr(c, http.StatusUnauthorized, "invalid api key")
 		return nil, false

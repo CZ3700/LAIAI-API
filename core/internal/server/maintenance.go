@@ -134,6 +134,9 @@ func (s *Server) LoadLogCleanupSettings() LogCleanupSettings {
 
 // SiteLocation returns the configured site display timezone, falling back to Asia/Shanghai.
 func (s *Server) SiteLocation() *time.Location {
+	if s == nil || s.db == nil {
+		return defaultSiteLocation()
+	}
 	if raw := strings.TrimSpace(s.getSetting(v1FullSettingsKey)); raw != "" {
 		var saved struct {
 			Site struct {
@@ -146,7 +149,7 @@ func (s *Server) SiteLocation() *time.Location {
 			}
 		}
 	}
-	return s.siteLocation()
+	return defaultSiteLocation()
 }
 
 // ScheduleChangedChan returns a channel closed whenever site timezone or daily cron schedules change.

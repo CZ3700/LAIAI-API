@@ -117,8 +117,9 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			inv.UpstreamErrorCode = "" // 成功清前次失败尝试的错误码（对抗 review，同 chat 主循环）
 			return resp, ch, false     // 成功：winCh=ch，hold 留给调用方 settle
 		}
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		resp.Body.Close()
+		errReader := wrapCompressedBody(resp)
+		errBody, _ := io.ReadAll(io.LimitReader(errReader, maxErrorBodyBytes))
+		_ = errReader.Close()
 		r.breakerNote(ch.ID, resp.StatusCode < 500) // 熔断口径：仅 5xx 计失败
 		disp := classifyUpstreamError(ch.Provider, resp.StatusCode, errBody)
 		inv.UpstreamErrorCode = upstreamErrorCode(disp.Reason, errBody) // 排障闭环（0045）

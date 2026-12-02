@@ -55,8 +55,9 @@ func (r *Relay) TestChannel(ctx context.Context, ch *Channel, model string) *Cha
 		res.Message = "upstream unreachable: " + err.Error()
 		return res
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+	errReader := wrapCompressedBody(resp)
+	defer errReader.Close()
+	body, _ := io.ReadAll(io.LimitReader(errReader, maxErrorBodyBytes))
 	res.LatencyMs = time.Since(t0).Milliseconds()
 	res.Status = resp.StatusCode
 

@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
+	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
@@ -62,10 +64,16 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Model string `json:"model"`
-		Input string `json:"input"`
+		Model     string `json:"model"`
+		Input     string `json:"input"`
+		ReqParams struct {
+			Text string `json:"text"`
+		} `json:"req_params"`
 	}
-	if e := json.Unmarshal(body, &req); e != nil || req.Model == "" || req.Input == "" {
+	jerr := json.Unmarshal(body, &req)
+	req.Model = cmp.Or(strings.TrimSpace(req.Model), strings.TrimSpace(c.GetHeader("X-Api-Resource-Id")))
+	req.Input = cmp.Or(req.Input, req.ReqParams.Text)
+	if jerr != nil || req.Model == "" || req.Input == "" {
 		relayErr(c, http.StatusBadRequest, "model and input are required")
 		return
 	}
@@ -79,19 +87,32 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		return
 	}
 	inv.Model = req.Model
-	price, err := r.cachedPrice(req.Model)
-	if err != nil {
-		relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", req.Model))
-		return
-	}
-	if !price.TTSPer1KChars.IsPositive() {
-		relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not priced for text-to-speech", req.Model))
-		return
+
+	binding, bRule := r.cachedBillingRule(req.Model)
+	fwd := r.resolveForwardRule(c.Request.Context(), req.Model, inferInboundCategory(c.Request.URL.Path), c.Request.URL.Path)
+	if fwd != nil {
+		inv.ForwardRuleEID = fwd.EID
 	}
 
 	chars := int64(len([]rune(req.Input)))
 	groupRatio := r.cachedRatio(key.OrgID, req.Model)
-	cost := price.SpeechCost(chars).Mul(groupRatio) // TTS 确定性计价：字符数已知，hold=capture
+	var cost decimal.Decimal
+	if bRule != nil {
+		timeMult := pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
+		inv.BillingRulePID = bRule.PID
+		cost, _ = computeAudioRuleCost(binding, bRule, chars, groupRatio, timeMult)
+	} else {
+		price, perr := r.cachedPrice(req.Model)
+		if perr != nil {
+			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", req.Model))
+			return
+		}
+		if !price.TTSPer1KChars.IsPositive() {
+			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not priced for text-to-speech", req.Model))
+			return
+		}
+		cost = price.SpeechCost(chars).Mul(groupRatio) // TTS 确定性计价：字符数已知，hold=capture
+	}
 	hold, ok := r.audioHold(c, key, req.Model, cost, finish)
 	if !ok {
 		return
@@ -111,18 +132,43 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	}()
 
 	// 上游请求构建器（带模型映射）
+	inboundResID := strings.TrimSpace(c.GetHeader("X-Api-Resource-Id"))
+	respFormat := "mp3"
 	build := func(ctx context.Context, ch *Channel, cred string) (*http.Request, error) {
-		url, ah, av, e := audioUpstreamURL(ch, ch.UpstreamModel(req.Model), "speech")
+		upBody, upModel := mappedRawBody(ch, body, req.Model)
+		isVolcTTS := fwd != nil && strings.EqualFold(fwd.TargetType, "volcengine_tts")
+		if isVolcTTS {
+			var reqMap map[string]any
+			_ = json.Unmarshal(upBody, &reqMap)
+			upBody, respFormat = buildVolcengineTTSBody(reqMap, upBody)
+		}
+		hr, e := buildForwardModeRequest(ctx, ch, fwd, cred, "application/json", upBody, func() (*http.Request, error) {
+			url, ah, av, uerr := audioUpstreamURL(ch, upModel, "speech")
+			if uerr != nil {
+				return nil, uerr
+			}
+			r, rerr := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(upBody))
+			if rerr != nil {
+				return nil, rerr
+			}
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set(ah, av+cred)
+			return r, nil
+		})
 		if e != nil {
 			return nil, e
 		}
-		upBody, _ := mappedRawBody(ch, body, req.Model)
-		hr, e := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(upBody))
-		if e != nil {
-			return nil, e
+		if isVolcTTS {
+			if hr.Header.Get("X-Api-Resource-Id") == "" {
+				hr.Header.Set("X-Api-Resource-Id", cmp.Or(inboundResID, upModel))
+			}
+			if hr.Header.Get("X-Api-Request-Id") == "" {
+				hr.Header.Set("X-Api-Request-Id", inv.RequestID)
+			}
+			hr.Header.Set("X-Control-Require-Usage-Tokens-Return", "*")
+		} else if inboundResID != "" && hr.Header.Get("X-Api-Resource-Id") == "" {
+			hr.Header.Set("X-Api-Resource-Id", inboundResID)
 		}
-		hr.Header.Set("Content-Type", "application/json")
-		hr.Header.Set(ah, av+cred)
 		// 渠道级 header override（contract v2 作用域扩展）
 		applyHeaderOverrideForMode(hr, ch.HeaderOverride, cred, ModeAudioSpeech)
 		return hr, nil
@@ -151,6 +197,22 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream response body unreadable")
 		relayErr(c, http.StatusBadGateway, "upstream read failed")
 		return
+	}
+	if fwd != nil && strings.EqualFold(fwd.TargetType, "volcengine_tts") && !strings.HasPrefix(c.Request.URL.Path, "/api/") {
+		trimmed := bytes.TrimSpace(raw)
+		if strings.Contains(strings.ToLower(ct), "event-stream") || bytes.HasPrefix(trimmed, []byte("data:")) || bytes.HasPrefix(trimmed, []byte("{")) {
+			decoded, derr := decodeVolcengineTTSSSE(raw)
+			if derr != nil {
+				r.release(hold.ID)
+				finish(invocation.StatusUpstreamError, http.StatusBadGateway, derr.Error())
+				relayErr(c, http.StatusBadGateway, "tts upstream synthesis failed")
+				return
+			}
+			if len(decoded) > 0 {
+				raw = decoded
+				ct = audioMIMEType(respFormat)
+			}
+		}
 	}
 	c.Data(http.StatusOK, ct, raw)
 
@@ -201,18 +263,30 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 		return
 	}
 	inv.Model = model
-	price, err := r.cachedPrice(model)
-	if err != nil {
-		relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", model))
-		return
-	}
-	if !price.TranscriptionPerCall.IsPositive() {
-		relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not priced for transcription", model))
-		return
+	binding, bRule := r.cachedBillingRule(model)
+	fwd := r.resolveForwardRule(c.Request.Context(), model, inferInboundCategory(c.Request.URL.Path), c.Request.URL.Path)
+	if fwd != nil {
+		inv.ForwardRuleEID = fwd.EID
 	}
 
 	groupRatio := r.cachedRatio(key.OrgID, model)
-	cost := price.TranscriptionPerCall.Mul(groupRatio) // 按次固定，hold=capture
+	var cost decimal.Decimal
+	if bRule != nil {
+		timeMult := pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
+		inv.BillingRulePID = bRule.PID
+		cost, _ = computeAudioRuleCost(binding, bRule, 0, groupRatio, timeMult)
+	} else {
+		price, perr := r.cachedPrice(model)
+		if perr != nil {
+			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", model))
+			return
+		}
+		if !price.TranscriptionPerCall.IsPositive() {
+			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not priced for transcription", model))
+			return
+		}
+		cost = price.TranscriptionPerCall.Mul(groupRatio) // 按次固定，hold=capture
+	}
 	hold, ok := r.audioHold(c, key, model, cost, finish)
 	if !ok {
 		return
@@ -234,17 +308,23 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	// P2-11：应用渠道模型映射——URL 用上游名（Azure deployment 形态），multipart 的 model
 	// 字段也重写为上游名（OpenAI 兼容 STT 模型在表单字段里）。无映射时原样透传。
 	build := func(ctx context.Context, ch *Channel, cred string) (*http.Request, error) {
-		url, ah, av, e := audioUpstreamURL(ch, ch.UpstreamModel(model), suffix)
-		if e != nil {
-			return nil, e
-		}
 		upBody, upCT := mappedMultipartBody(ch, body, ctHeader, model)
-		hr, e := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(upBody))
+		hr, e := buildForwardModeRequest(ctx, ch, fwd, cred, upCT, upBody, func() (*http.Request, error) {
+			url, ah, av, uerr := audioUpstreamURL(ch, ch.UpstreamModel(model), suffix)
+			if uerr != nil {
+				return nil, uerr
+			}
+			r, rerr := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(upBody))
+			if rerr != nil {
+				return nil, rerr
+			}
+			r.Header.Set("Content-Type", upCT) // 映射后用新 boundary；无映射则原 boundary
+			r.Header.Set(ah, av+cred)
+			return r, nil
+		})
 		if e != nil {
 			return nil, e
 		}
-		hr.Header.Set("Content-Type", upCT) // 映射后用新 boundary；无映射则原 boundary
-		hr.Header.Set(ah, av+cred)
 		// 渠道级 header override（contract v2 作用域扩展）：multipart 模态 Content-Type 防御性跳过
 		hoMode := ModeAudioTranscriptions
 		if suffix == "translations" {
@@ -291,12 +371,12 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 
 // audioPreamble：auth + invocation 初始化 + finish 闭包（与 images 同构）。
 func (r *Relay) audioPreamble(c *gin.Context, t0 time.Time) (*identity.APIKey, *invocation.Invocation, func(string, int, string), bool) {
-	auth := c.GetHeader("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") {
+	rawKey := ExtractAPIKey(c)
+	if rawKey == "" {
 		relayErr(c, http.StatusUnauthorized, "missing api key")
 		return nil, nil, nil, false
 	}
-	key, err := identity.VerifyKey(r.DB.WithContext(c.Request.Context()), strings.TrimPrefix(auth, "Bearer "), r.Now())
+	key, err := identity.VerifyKey(r.DB.WithContext(c.Request.Context()), rawKey, r.Now())
 	if err != nil {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return nil, nil, nil, false

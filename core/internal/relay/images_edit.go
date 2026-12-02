@@ -9,11 +9,13 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
+	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
@@ -46,12 +48,12 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	t0 := r.Now()
 	rdb := r.DB.WithContext(c.Request.Context())
 
-	auth := c.GetHeader("Authorization")
-	if len(auth) < 7 || auth[:7] != "Bearer " {
+	rawKey := ExtractAPIKey(c)
+	if rawKey == "" {
 		relayErr(c, http.StatusUnauthorized, "missing api key")
 		return
 	}
-	key, err := identity.VerifyKey(rdb, auth[7:], r.Now())
+	key, err := identity.VerifyKey(rdb, rawKey, r.Now())
 	if err != nil {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
@@ -81,15 +83,35 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		return
 	}
 	ctHeader := c.GetHeader("Content-Type")
-	model := multipartField(body, ctHeader, "model")
-	if model == "" {
-		relayErr(c, http.StatusBadRequest, "multipart form with a model field is required")
-		return
-	}
-	n := 1
-	if ns := multipartField(body, ctHeader, "n"); ns != "" {
-		if v, e := strconv.Atoi(ns); e == nil && v > 0 {
-			n = v
+	isJSONEdit := suffix == "edits" && strings.Contains(strings.ToLower(ctHeader), "application/json")
+	var (
+		model  string
+		n      = 1
+		rawMap map[string]any
+	)
+	if isJSONEdit {
+		if err := json.Unmarshal(body, &rawMap); err != nil || rawMap == nil {
+			relayErr(c, http.StatusBadRequest, "invalid json request body")
+			return
+		}
+		model = strFromMap(rawMap, "model")
+		if model == "" || countImageRefs(rawMap) == 0 {
+			relayErr(c, http.StatusBadRequest, "model and image are required")
+			return
+		}
+		if nv := numFromAny(rawMap["n"]); nv > 0 {
+			n = nv
+		}
+	} else {
+		model = multipartField(body, ctHeader, "model")
+		if model == "" {
+			relayErr(c, http.StatusBadRequest, "multipart form with a model field is required")
+			return
+		}
+		if ns := multipartField(body, ctHeader, "n"); ns != "" {
+			if v, e := strconv.Atoi(ns); e == nil && v > 0 {
+				n = v
+			}
 		}
 	}
 	if n > 10 { // 同生成：防按张 hold 被恶意撑爆
@@ -107,18 +129,39 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	}
 	inv.Model = model
 
-	price, err := r.cachedPrice(model)
-	if err != nil {
-		relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", model))
-		return
+	binding, bRule := r.cachedBillingRule(model)
+	fwd := r.resolveForwardRule(c.Request.Context(), model, "图片", c.Request.URL.Path)
+	if fwd != nil && strings.HasSuffix(fwd.UpstreamPath, "/images/generations") {
+		fCopy := *fwd
+		fCopy.UpstreamPath = strings.TrimSuffix(fwd.UpstreamPath, "/images/generations") + "/images/" + suffix
+		fwd = &fCopy
 	}
-	if !price.ImageUSD.IsPositive() {
-		relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not priced for image generation", model))
-		return
+	if fwd != nil {
+		inv.ForwardRuleEID = fwd.EID
 	}
 
 	groupRatio := r.cachedRatio(key.OrgID, model)
-	holdAmount := price.ImageUSD.Mul(decimal.NewFromInt(int64(n))).Mul(groupRatio)
+	timeMult := decimal.NewFromInt(1)
+	var price *ModelPrice
+	var holdAmount decimal.Decimal
+	if bRule != nil {
+		timeMult = pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
+		inv.BillingRulePID = bRule.PID
+		holdAmount = computeImageRuleHold(binding, bRule, rawMap, int64(n), groupRatio, timeMult)
+	} else {
+		var perr error
+		price, perr = r.cachedPrice(model)
+		if perr != nil {
+			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", model))
+			return
+		}
+		if !price.ImageUSD.IsPositive() {
+			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not priced for image generation", model))
+			return
+		}
+		holdAmount = price.ImageUSD.Mul(decimal.NewFromInt(int64(n))).Mul(groupRatio)
+	}
+
 	var hold *ledger.Hold
 	err = r.DB.Transaction(func(tx *gorm.DB) error {
 		// 分片感知 hold：org 未分片(n≤1)时与 CreateHold 逐字一致（零回归），分片后按 RequestID 散列打散写热点。
@@ -158,18 +201,31 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		hoMode = ModeImagesVariations
 	}
 	build := func(ctx context.Context, ch *Channel, cred string) (*http.Request, error) {
-		url, ah, av, uerr := imageUpstreamURL(ch, ch.UpstreamModel(model), suffix)
-		if uerr != nil {
-			// 任意 URL 构造失败=该 provider 不支持图像编辑→400（保真旧语义，不依赖 mode.go 不变量）。
-			return nil, errImagesUnsupported
+		var upBody []byte
+		var upCT string
+		if isJSONEdit {
+			upBody, _ = mappedRawBody(ch, body, model)
+			upCT = "application/json"
+		} else {
+			upBody, upCT = mappedMultipartBody(ch, body, ctHeader, model) // 重写 multipart 的 model 字段
 		}
-		upBody, upCT := mappedMultipartBody(ch, body, ctHeader, model) // 重写 multipart 的 model 字段
-		upReq, berr := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(upBody))
+		upReq, berr := buildForwardModeRequest(ctx, ch, fwd, cred, upCT, upBody, func() (*http.Request, error) {
+			url, ah, av, uerr := imageUpstreamURL(ch, ch.UpstreamModel(model), suffix)
+			if uerr != nil {
+				// 任意 URL 构造失败=该 provider 不支持图像编辑→400（保真旧语义，不依赖 mode.go 不变量）。
+				return nil, errImagesUnsupported
+			}
+			req, rerr := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(upBody))
+			if rerr != nil {
+				return nil, rerr
+			}
+			req.Header.Set("Content-Type", upCT)
+			req.Header.Set(ah, av+cred)
+			return req, nil
+		})
 		if berr != nil {
 			return nil, berr
 		}
-		upReq.Header.Set("Content-Type", upCT)
-		upReq.Header.Set(ah, av+cred)
 		// 渠道级 header override（contract v2 作用域扩展）：multipart 模态 Content-Type 防御性跳过
 		applyHeaderOverrideForMode(upReq, ch.HeaderOverride, cred, hoMode)
 		return upReq, nil
@@ -195,6 +251,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	raw, rerr := readResponseBody(responseBody, maxJSONResponseBytes)
 	if rerr != nil {
 		r.release(hold.ID)
+		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream response body unreadable")
 		relayErr(c, http.StatusBadGateway, "upstream read failed")
 		return
 	}
@@ -207,10 +264,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	actualN := n
 	inv.UsageSource = invocation.UsageSourceUpstream
 	if e := json.Unmarshal(raw, &parsed); e == nil && len(parsed.Data) > 0 {
-		actualN = len(parsed.Data)
-		if actualN > n {
-			actualN = n // 永不收超过请求张数（上游半可信）
-		}
+		actualN = min(len(parsed.Data), n)
 	} else {
 		inv.UsageSource = invocation.UsageSourceEstimated
 		r.Log.Warn("image-edit response without data array, charged by requested n", "model", model)
@@ -218,7 +272,13 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 
 	c.Data(http.StatusOK, "application/json", raw)
 
-	actual := price.ImageUSD.Mul(decimal.NewFromInt(int64(actualN))).Mul(groupRatio).Mul(r.byokFactor(ch, key.OrgID)).Round(8) // BYOK 费率（0044）
+	byok := r.byokFactor(ch, key.OrgID)
+	var actual decimal.Decimal
+	if bRule != nil {
+		actual, _ = computeImageRuleActual(binding, bRule, rawMap, int64(actualN), groupRatio, byok, timeMult)
+	} else {
+		actual = price.ImageUSD.Mul(decimal.NewFromInt(int64(actualN))).Mul(groupRatio).Mul(byok).Round(8) // BYOK 费率（0044）
+	}
 	defer func() {
 		_ = identity.AddKeyUsageSigned(r.DB, key.ID, actual.Sub(holdAmount))
 		quotaSettled = true
@@ -230,5 +290,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	}); err != nil {
 		r.Log.Error("IMAGE-EDIT SETTLE FAILED — manual reconcile needed", "hold", hold.ID, "err", err)
 	}
+	inv.CompletionTokens = int64(actualN)
+	inv.CostUSD = actual
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }

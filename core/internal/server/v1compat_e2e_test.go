@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -949,4 +950,107 @@ func TestV1ModelsClassificationFilterAndCrossStats(t *testing.T) {
 	assertModelsContainExact(fetchModels("?source=custom&provider_id=2"))
 	assertModelsContainExact(fetchModels("?source=custom&provider_id=0"), "filter-openai-chat", "filter-unclassified-mod")
 	assertModelsContainExact(fetchModels("?source=custom&api_provider_id=0"), "filter-openai-chat", "filter-unclassified-mod")
+}
+
+func TestConcurrentExtSettingsAndCacheInvalidation(t *testing.T) {
+	f, db, _, _, _ := setupStage2Server(t)
+	if err := db.Exec(`
+		CREATE TABLE IF NOT EXISTS model_meta (
+			model TEXT PRIMARY KEY,
+			vendor TEXT NOT NULL DEFAULT '',
+			category TEXT NOT NULL DEFAULT '',
+			tags TEXT NOT NULL DEFAULT '',
+			description TEXT NOT NULL DEFAULT '',
+			context_length INTEGER NOT NULL DEFAULT 0,
+			icon TEXT NOT NULL DEFAULT '',
+			updated_at INTEGER NOT NULL DEFAULT 0
+		);
+	`).Error; err != nil {
+		t.Fatalf("create model_meta: %v", err)
+	}
+	if err := f.srv.WarmCaches(t.Context()); err != nil {
+		t.Fatalf("WarmCaches: %v", err)
+	}
+
+	const modelCount = 6
+	modelIDs := make([]string, 0, modelCount)
+	for i := 0; i < modelCount; i++ {
+		name := "conc-model-" + strconv.Itoa(i)
+		w := adminDo(t, f, http.MethodPost, "/api/v1/models", map[string]any{
+			"model_id": name, "name": "Conc " + name, "is_listed": 1, "is_active": 1,
+		}, true)
+		if w.Code != http.StatusOK {
+			t.Fatalf("seed model %s: %d %s", name, w.Code, w.Body.String())
+		}
+		var out struct {
+			ID uint64 `json:"id"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		modelIDs = append(modelIDs, strconv.FormatUint(out.ID, 10))
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, modelCount*2+4)
+	for i := 0; i < modelCount; i++ {
+		wg.Add(2)
+		go func(idx int) {
+			defer wg.Done()
+			w := adminDo(t, f, http.MethodPut, "/api/v1/models/"+modelIDs[idx], map[string]any{
+				"description": "updated-" + strconv.Itoa(idx),
+			}, true)
+			if w.Code != http.StatusOK {
+				errs <- context.DeadlineExceeded
+			}
+		}(i)
+		go func(idx int) {
+			defer wg.Done()
+			w := adminDo(t, f, http.MethodPost, "/api/v1/channels/import-probed-models", map[string]any{
+				"models": []map[string]any{{"model_id": "conc-imported-" + strconv.Itoa(idx), "name": "Imported " + strconv.Itoa(idx)}},
+			}, true)
+			if w.Code != http.StatusOK {
+				errs <- context.Canceled
+			}
+		}(i)
+	}
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			w := adminDo(t, f, http.MethodPost, "/api/v1/announcements", map[string]any{
+				"title":   "Notice-" + strconv.Itoa(idx),
+				"content": "Body-" + strconv.Itoa(idx),
+			}, true)
+			if w.Code != http.StatusCreated {
+				errs <- context.Canceled
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatalf("concurrent ext_settings mutation failed: %v", e)
+	}
+
+	extMap := f.srv.loadV1ModelExtMap()
+	for i := 0; i < modelCount; i++ {
+		if _, ok := extMap["conc-model-"+strconv.Itoa(i)]; !ok {
+			t.Fatalf("lost v1KeyModelExt entry for conc-model-%d", i)
+		}
+		if _, ok := extMap["conc-imported-"+strconv.Itoa(i)]; !ok {
+			t.Fatalf("lost imported v1KeyModelExt entry for conc-imported-%d", i)
+		}
+	}
+
+	// Announcements must be immediately visible via public GET even with WarmCaches enabled
+	wPub, _ := f.do(t, http.MethodGet, "/api/v1/announcements/public", "", nil)
+	if wPub.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/announcements/public failed: %d %s", wPub.Code, wPub.Body.String())
+	}
+	var pubOut struct {
+		Data []map[string]any `json:"data"`
+	}
+	_ = json.Unmarshal(wPub.Body.Bytes(), &pubOut)
+	if len(pubOut.Data) != 3 {
+		t.Fatalf("expected 3 immediately visible announcements, got %d (%s)", len(pubOut.Data), wPub.Body.String())
+	}
 }

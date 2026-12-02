@@ -11,9 +11,11 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
+	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
@@ -44,12 +46,12 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	t0 := r.Now()
 	rdb := r.DB.WithContext(c.Request.Context()) // 纯读预检绑 ctx（审查 M-6）
 
-	auth := c.GetHeader("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") {
+	rawKey := ExtractAPIKey(c)
+	if rawKey == "" {
 		relayErr(c, http.StatusUnauthorized, "missing api key")
 		return
 	}
-	key, err := identity.VerifyKey(rdb, strings.TrimPrefix(auth, "Bearer "), r.Now())
+	key, err := identity.VerifyKey(rdb, rawKey, r.Now())
 	if err != nil {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
@@ -82,48 +84,89 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		relayErr(c, http.StatusBadRequest, "cannot read request body")
 		return
 	}
-	var req struct {
-		Model          string `json:"model"`
-		Prompt         string `json:"prompt"`
-		N              int    `json:"n"`
-		ResponseFormat string `json:"response_format"` // replicate 方言 b64_json 保真用
-	}
-	if err := json.Unmarshal(body, &req); err != nil || req.Model == "" || req.Prompt == "" {
+	var rawMap map[string]any
+	if err := json.Unmarshal(body, &rawMap); err != nil || rawMap == nil {
 		relayErr(c, http.StatusBadRequest, "model and prompt are required")
 		return
 	}
-	n := req.N
+	model := strFromMap(rawMap, "model")
+	prompt := strFromMap(rawMap, "prompt")
+	inpMap, _ := rawMap["input"].(map[string]any)
+	hasInputPromptOrMsg := false
+	if inpMap != nil {
+		if prompt == "" {
+			prompt = strFromMap(inpMap, "prompt")
+		}
+		if msgs, ok := inpMap["messages"].([]any); ok && len(msgs) > 0 {
+			hasInputPromptOrMsg = true
+		}
+	}
+	layerDecomp := forward.JSONTruthy(rawMap["layer_decomposition"])
+	isToolsSync := strings.HasPrefix(c.Request.URL.Path, "/api/v1/tools-sync/")
+	hasImgRef := countImageRefs(rawMap) > 0
+	if model == "" || (prompt == "" && !layerDecomp && !hasInputPromptOrMsg && !(isToolsSync && hasImgRef)) {
+		relayErr(c, http.StatusBadRequest, "model and prompt are required")
+		return
+	}
+	n := numFromAny(rawMap["n"])
+	if n <= 0 {
+		if seqOpts, ok := rawMap["sequential_image_generation_options"].(map[string]any); ok {
+			n = numFromAny(seqOpts["max_images"])
+		}
+	}
 	if n <= 0 {
 		n = 1
 	}
-	if n > 10 { // OpenAI 上限同款；防按张 hold 被恶意撑爆
-		relayErr(c, http.StatusBadRequest, "n must be between 1 and 10")
-		return
-	}
-	if code, msg, ok := r.gateRelayKey(c.Request.Context(), key, c.ClientIP(), req.Model); !ok { // Key 精细管控（0012）
+	respFormat := strFromMap(rawMap, "response_format")
+
+	if code, msg, ok := r.gateRelayKey(c.Request.Context(), key, c.ClientIP(), model); !ok { // Key 精细管控（0012）
 		relayErr(c, code, msg)
 		return
 	}
-	if ok, _ := r.allowModelRate(key.OrgID, req.Model); !ok { // 模型级限流（gap #2）
+	if ok, _ := r.allowModelRate(key.OrgID, model); !ok { // 模型级限流（gap #2）
 		c.Header("Retry-After", "60")
 		relayErr(c, http.StatusTooManyRequests, "model rate limit exceeded, slow down")
 		return
 	}
-	inv.Model = req.Model
+	inv.Model = model
 
-	price, err := r.cachedPrice(req.Model)
-	if err != nil {
-		relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", req.Model))
+	binding, bRule := r.cachedBillingRule(model)
+	fwd := r.resolveForwardRule(c.Request.Context(), model, inferInboundCategory(c.Request.URL.Path), c.Request.URL.Path)
+	if fwd != nil {
+		inv.ForwardRuleEID = fwd.EID
+	}
+	maxN := 10 // OpenAI 上限同款；Seedream 组图允许到 15
+	if strings.Contains(strings.ToLower(model), "seedream") || (fwd != nil && strings.Contains(strings.ToLower(fwd.TargetType), "volcengine")) {
+		maxN = 15
+	}
+	if n > maxN {
+		relayErr(c, http.StatusBadRequest, fmt.Sprintf("n must be between 1 and %d", maxN))
 		return
 	}
-	if !price.ImageUSD.IsPositive() {
-		relayErr(c, http.StatusBadRequest,
-			fmt.Sprintf("model %q is not priced for image generation", req.Model))
-		return
+
+	groupRatio := r.cachedRatio(key.OrgID, model) // 一层+二层倍率（0011/0027），hold/capture 同值
+	timeMult := decimal.NewFromInt(1)
+	var price *ModelPrice
+	var holdAmount decimal.Decimal
+	if bRule != nil {
+		timeMult = pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
+		inv.BillingRulePID = bRule.PID
+		holdAmount = computeImageRuleHold(binding, bRule, rawMap, int64(n), groupRatio, timeMult)
+	} else {
+		var perr error
+		price, perr = r.cachedPrice(model)
+		if perr != nil {
+			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", model))
+			return
+		}
+		if !price.ImageUSD.IsPositive() {
+			relayErr(c, http.StatusBadRequest,
+				fmt.Sprintf("model %q is not priced for image generation", model))
+			return
+		}
+		holdAmount = price.ImageUSD.Mul(decimal.NewFromInt(int64(n))).Mul(groupRatio)
 	}
 
-	groupRatio := r.cachedRatio(key.OrgID, req.Model) // 一层+二层倍率（0011/0027），hold/capture 同值
-	holdAmount := price.ImageUSD.Mul(decimal.NewFromInt(int64(n))).Mul(groupRatio)
 	var hold *ledger.Hold
 	err = r.DB.Transaction(func(tx *gorm.DB) error {
 		// 分片感知 hold：org 未分片(n≤1)时与 CreateHold 逐字一致（零回归），分片后按 RequestID 散列打散写热点。
@@ -131,7 +174,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 			IdempotencyKey: "img:" + inv.RequestID, // 每请求唯一 16-hex（非时间戳，杜绝纳秒碰撞共用 hold）
 			Amount:         holdAmount,
 			RefType:        "usage",
-			RefID:          req.Model,
+			RefID:          model,
 		})
 		hold = h
 		return err
@@ -164,23 +207,60 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	var upCred string // 胜出渠道的凭证（replicate 轮询/下载兜底用；build 按 attempt 顺序调用，最后一次即胜出）
 	build := func(ctx context.Context, ch *Channel, credential string) (*http.Request, error) {
 		upCred = credential
-		upBody, upModel := mappedRawBody(ch, body, req.Model) // 模型映射（0009）
+		reqCred := credential
+		upBody, upModel := mappedRawBody(ch, body, model) // 模型映射（0009）
+		reqFwd := fwd
+		if reqFwd != nil {
+			switch strings.ToLower(strings.TrimSpace(reqFwd.TargetType)) {
+			case "volcengine_image":
+				upBody = buildVolcengineImageBody(upModel, rawMap, upBody, n)
+			case "dashscope_image":
+				upBody = buildDashScopeImageBody(upModel, rawMap, upBody, n)
+			case "kling":
+				var nextPath string
+				upBody, nextPath = buildKlingImageBody(upModel, rawMap, upBody, reqFwd.UpstreamPath)
+				if nextPath != "" && nextPath != reqFwd.UpstreamPath {
+					fCopy := *reqFwd
+					fCopy.UpstreamPath = nextPath
+					reqFwd = &fCopy
+				}
+				if tok, kerr := forward.ResolveKlingBearer(credential, r.Now()); kerr == nil && tok != "" {
+					reqCred = tok
+				}
+			case "gpt":
+				if hasImgRef && strings.HasSuffix(reqFwd.UpstreamPath, "/images/generations") {
+					fCopy := *reqFwd
+					fCopy.UpstreamPath = strings.TrimSuffix(reqFwd.UpstreamPath, "/images/generations") + "/images/edits"
+					reqFwd = &fCopy
+				}
+				upBody = buildGPTImageBody(upModel, rawMap, upBody)
+			case "gemini_image":
+				upBody = buildGeminiImageBody(rawMap, upBody, n)
+				if strings.HasSuffix(reqFwd.UpstreamPath, "/interactions") {
+					fCopy := *reqFwd
+					fCopy.UpstreamPath = "/v1beta/models/" + upModel + ":generateContent"
+					reqFwd = &fCopy
+				}
+			}
+		}
 		var upReq *http.Request
 		var err error
 		if channelAdapterFamily(ch) == "replicate" { // Replicate 方言：prediction 协议（replicate.go）
 			upReq, err = buildReplicateImagesRequest(ctx, ch, credential, upBody, upModel)
 		} else {
-			upReq, err = buildImagesRequest(ctx, ch, credential, upBody, upModel)
+			upReq, err = buildForwardModeRequest(ctx, ch, reqFwd, reqCred, "application/json", upBody, func() (*http.Request, error) {
+				return buildImagesRequest(ctx, ch, credential, upBody, upModel)
+			})
 		}
 		if err != nil {
 			return nil, err
 		}
 		// 渠道级 header override（contract v2 作用域扩展）
-		applyHeaderOverrideForMode(upReq, ch.HeaderOverride, credential, ModeImagesGenerations)
+		applyHeaderOverrideForMode(upReq, ch.HeaderOverride, reqCred, ModeImagesGenerations)
 		return upReq, nil
 	}
 	resp, ch, aborted := r.forwardWithFailover(c, inv, finish, forwardOpts{
-		model: req.Model, key: key, hold: hold, unsupported: errImagesUnsupported, modality: "image generation", logLabel: "images", policy: resolveRoutePolicy(c, key), build: build,
+		model: model, key: key, hold: hold, unsupported: errImagesUnsupported, modality: "image generation", logLabel: "images", policy: resolveRoutePolicy(c, key), build: build,
 	})
 	if aborted {
 		return
@@ -200,6 +280,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	raw, err := readResponseBody(responseBody, maxJSONResponseBytes)
 	if err != nil {
 		r.release(hold.ID)
+		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream response body unreadable")
 		relayErr(c, http.StatusBadGateway, "upstream read failed")
 		return
 	}
@@ -209,10 +290,10 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	// 失败 = 上游错误：释放 hold 不收费（图像按张计费，失败 = 0 张，绝不按请求张数收）。
 	if channelAdapterFamily(ch) == "replicate" {
 		fixed, ferr := replicateFinalizeImages(c.Request.Context(), r.clientFor(ch), r.guardedMediaClient(false),
-			strings.TrimRight(ch.BaseURL, "/"), upCred, raw, req.ResponseFormat == "b64_json", n, r.Now)
+			strings.TrimRight(ch.BaseURL, "/"), upCred, raw, respFormat == "b64_json", n, r.Now)
 		if ferr != nil {
 			r.release(hold.ID)
-			r.Log.Warn("replicate prediction failed", "model", req.Model, "err", ferr)
+			r.Log.Warn("replicate prediction failed", "model", model, "err", ferr)
 			finish(invocation.StatusUpstreamError, http.StatusBadGateway, "replicate prediction failed")
 			relayErr(c, http.StatusBadGateway, "image generation failed at upstream")
 			return
@@ -220,36 +301,75 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		raw = fixed
 	}
 
-	// 按实际返回张数结算（data 数组长度）；解析失败按请求张数收（保守且有日志）
+	// 按实际返回张数结算（data 数组长度，兼容 DashScope output.results / Gemini candidates）；解析失败按请求张数收
 	var parsed struct {
-		Data []json.RawMessage `json:"data"`
+		Data       []json.RawMessage `json:"data"`
+		Candidates []json.RawMessage `json:"candidates"`
+		Output     struct {
+			Results []json.RawMessage `json:"results"`
+		} `json:"output"`
 	}
 	actualN := n
 	inv.UsageSource = invocation.UsageSourceUpstream
-	if err := json.Unmarshal(raw, &parsed); err == nil && len(parsed.Data) > 0 {
-		actualN = len(parsed.Data)
-		if actualN > n {
-			// 永不收超过用户请求的张数（审查 L-1：上游半可信，钳到 n 防恶意/异常 data 撑爆余额）
-			actualN = n
+	if err := json.Unmarshal(raw, &parsed); err == nil {
+		got := len(parsed.Data)
+		if got == 0 {
+			if len(parsed.Output.Results) > 0 && !strings.HasPrefix(c.Request.URL.Path, "/api/v1/services/") {
+				if norm, merr := json.Marshal(map[string]any{
+					"created": r.Now().Unix(),
+					"data":    parsed.Output.Results,
+				}); merr == nil {
+					raw = norm
+				}
+			}
+			got = len(parsed.Output.Results)
+		}
+		if got == 0 {
+			if len(parsed.Candidates) > 0 && !strings.Contains(c.Request.URL.Path, ":generateContent") {
+				if items := extractGeminiInlineImages(parsed.Candidates); len(items) > 0 {
+					if norm, merr := json.Marshal(map[string]any{
+						"created": r.Now().Unix(),
+						"data":    items,
+					}); merr == nil {
+						raw = norm
+					}
+					got = len(items)
+				}
+			}
+			if got == 0 {
+				got = len(parsed.Candidates)
+			}
+		}
+		if got > 0 {
+			actualN = min(got, n)
+		} else {
+			inv.UsageSource = invocation.UsageSourceEstimated
+			r.Log.Warn("images response without data array, charged by requested n", "model", model)
 		}
 	} else {
 		inv.UsageSource = invocation.UsageSourceEstimated
-		r.Log.Warn("images response without data array, charged by requested n", "model", req.Model)
+		r.Log.Warn("images response without data array, charged by requested n", "model", model)
 	}
 
 	c.Data(http.StatusOK, "application/json", raw)
 
-	actual := price.ImageUSD.Mul(decimal.NewFromInt(int64(actualN))).Mul(groupRatio).Mul(r.byokFactor(ch, key.OrgID)).Round(8) // BYOK 费率（0044）
+	byok := r.byokFactor(ch, key.OrgID)
+	var actual decimal.Decimal
+	if bRule != nil {
+		actual, _ = computeImageRuleActual(binding, bRule, rawMap, int64(actualN), groupRatio, byok, timeMult)
+	} else {
+		actual = price.ImageUSD.Mul(decimal.NewFromInt(int64(actualN))).Mul(groupRatio).Mul(byok).Round(8) // BYOK 费率（0044）
+	}
 	// 预留→实际对账（P0-3）：+(actual-hold) 落到真实 actual 并标记 settled
 	defer func() {
 		_ = identity.AddKeyUsageSigned(r.DB, key.ID, actual.Sub(holdAmount))
 		quotaSettled = true
 	}()
-	reason := fmt.Sprintf("images model=%s n=%d ×%s", req.Model, actualN, groupRatio)
+	reason := fmt.Sprintf("images model=%s n=%d ×%s", model, actualN, groupRatio)
 	var overage = decimal.Zero
 	if err := r.DB.Transaction(func(tx *gorm.DB) error {
 		var err error
-		overage, err = ledger.SettleHoldExact(tx, hold.ID, actual, "usage", req.Model, reason)
+		overage, err = ledger.SettleHoldExact(tx, hold.ID, actual, "usage", model, reason)
 		return err
 	}); err != nil {
 		r.Log.Error("IMAGES SETTLE FAILED — manual reconcile needed", "hold", hold.ID, "err", err)

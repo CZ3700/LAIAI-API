@@ -115,6 +115,34 @@ func TestThinkingToContentWriter(t *testing.T) {
 			t.Fatalf("expected </think> close before answer content in SSE, got:\n%s", body)
 		}
 	})
+
+	t.Run("stream SSE no-space prefix, multi-choice, and unterminated DONE", func(t *testing.T) {
+		t.Parallel()
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		ttc := &thinkingToContentWriter{ResponseWriter: c.Writer, stream: true}
+		c.Writer = ttc
+		ttc.WriteHeader(http.StatusOK)
+
+		_, _ = ttc.WriteString("data:{\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"r0\"}},{\"index\":1,\"delta\":{\"reasoning_content\":\"r1\"}}]}\n\n")
+		_, _ = ttc.WriteString("data:{\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a0\"}}]}\n\n")
+		_, _ = ttc.WriteString("data: [DONE]")
+		ttc.finalize()
+
+		body := rec.Body.String()
+		if !strings.Contains(body, `"content":"<think>r0"`) || !strings.Contains(body, `"content":"<think>r1"`) {
+			t.Fatalf("expected independent <think> open for both choices, got:\n%s", body)
+		}
+		if !strings.Contains(body, `"delta":{"content":"</think>\n\na0"},"index":0`) {
+			t.Fatalf("expected </think> close on choice 0 before content, got:\n%s", body)
+		}
+		if !strings.Contains(body, `"delta":{"content":"</think>\n\n"},"index":1`) {
+			t.Fatalf("expected synthetic </think> close for still-open choice 1 on unterminated [DONE], got:\n%s", body)
+		}
+		if !strings.HasSuffix(strings.TrimRight(body, "\r\n"), "data: [DONE]") {
+			t.Fatalf("expected flushed data: [DONE], got:\n%s", body)
+		}
+	})
 }
 
 func TestAnthropicThinkingSignatureAndRedactedRoundtrip(t *testing.T) {

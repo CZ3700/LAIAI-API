@@ -155,13 +155,24 @@ func buildResolvedForward(
 		}
 	}
 
+	expandedPath := ExpandUpstreamPath(upstreamPath, model, "")
+	lowerPath := strings.ToLower(strings.TrimSpace(expandedPath))
+	if qIdx := strings.IndexByte(lowerPath, '?'); qIdx >= 0 {
+		lowerPath = lowerPath[:qIdx]
+	}
+	if IsAnthropicMessagesPath(upstreamPath) || strings.HasSuffix(lowerPath, "/messages") {
+		defaultTT, defaultAuth = "anthropic", AuthXAPIKey
+	} else if strings.HasSuffix(lowerPath, "/responses") {
+		defaultTT = "openai-responses"
+	}
+
 	return ResolvedForward{
 		RuleID:                 ruleID,
 		EID:                    eid,
 		RuleName:               ruleName,
 		Model:                  model,
 		TargetType:             cmp.Or(strings.TrimSpace(cfg.TargetType), defaultTT),
-		UpstreamPath:           ExpandUpstreamPath(upstreamPath, model, ""),
+		UpstreamPath:           expandedPath,
 		AuthType:               cmp.Or(strings.TrimSpace(cfg.AuthType), defaultAuth),
 		PollPath:               strings.TrimSpace(cfg.PollPath),
 		CancelPath:             strings.TrimSpace(cfg.CancelPath),
@@ -295,6 +306,15 @@ func scoreForwardConfig(cfg ForwardConfig, openaiClean, requestPath string, isOp
 	return score
 }
 
+func categoryMatches(ruleCat, reqCat string) bool {
+	rc := strings.TrimSpace(ruleCat)
+	qc := strings.TrimSpace(reqCat)
+	if rc == qc || rc == "封装" {
+		return true
+	}
+	return (rc == "嵌入" || rc == "向量") && (qc == "嵌入" || qc == "向量")
+}
+
 // SelectBestForwardRule 按精确度 3/2/1 评分选出最匹配请求路径的规则：
 //
 //	3 分 — path_passthrough / path_accept 命中，或非 OpenAI 路径匹配 path_rewrite.old/new
@@ -308,7 +328,7 @@ func SelectBestForwardRule(rules []ForwardRule, category, requestPath string) (*
 	candidates := make([]ForwardRule, 0, len(rules))
 	if cat != "" {
 		for _, r := range rules {
-			if r.IsActive == 1 && (r.Category == cat || r.Category == "封装") {
+			if r.IsActive == 1 && categoryMatches(r.Category, cat) {
 				candidates = append(candidates, r)
 			}
 		}

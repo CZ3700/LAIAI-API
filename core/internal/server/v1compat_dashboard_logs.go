@@ -103,7 +103,7 @@ func (s *Server) v1TkeDashboard(c *gin.Context) {
 			"id":          r.ID,
 			"model":       r.Model,
 			"status_code": r.StatusCode,
-			"endpoint":    cmp.Or(r.Protocol, "/v1/chat/completions"),
+			"endpoint":    protocolToEndpoint(r.Protocol, r.Modality),
 			"latency_ms":  r.DurationMs,
 			"cost":        decFloat(r.CostUSD),
 			"created_at":  r.CreatedAt,
@@ -327,7 +327,7 @@ func (s *Server) v1Models30d(c *gin.Context) {
 		list = append(list, sortableTop{m, a.count, a.tokens, decFloat(a.cost)})
 	}
 	slices.SortFunc(list, func(a, b sortableTop) int {
-		return cmp.Compare(b.cost, a.cost)
+		return cmp.Or(cmp.Compare(b.cost, a.cost), cmp.Compare(b.count, a.count), cmp.Compare(a.model, b.model))
 	})
 	if len(list) > 15 {
 		list = list[:15]
@@ -341,8 +341,16 @@ func (s *Server) v1Models30d(c *gin.Context) {
 		})
 	}
 
-	dailyData := make([]gin.H, 0, len(byDayModel))
-	for k, a := range byDayModel {
+	dmKeys := make([]dmKey, 0, len(byDayModel))
+	for k := range byDayModel {
+		dmKeys = append(dmKeys, k)
+	}
+	slices.SortFunc(dmKeys, func(a, b dmKey) int {
+		return cmp.Or(cmp.Compare(a.day, b.day), cmp.Compare(a.model, b.model))
+	})
+	dailyData := make([]gin.H, 0, len(dmKeys))
+	for _, k := range dmKeys {
+		a := byDayModel[k]
 		dailyData = append(dailyData, gin.H{
 			"date":       k.day,
 			"model":      k.model,

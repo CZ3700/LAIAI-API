@@ -618,17 +618,31 @@ func buildBindingCreateAssetFn(
 		if strings.TrimSpace(binding.AssetBasePath) != "" && strings.HasPrefix(binding.AssetBasePath, "http") {
 			client.cfg.BaseURLOverride = strings.TrimSpace(binding.AssetBasePath)
 		}
-		gid := strings.TrimSpace(binding.GroupID)
-		if gid == "" {
-			newGID, gerr := client.CreateAssetGroup(ctx, fmt.Sprintf("laiai_uar_%d", binding.ID), "上游视频转素材自动建组")
+		group := conversionGroup{id: strings.TrimSpace(binding.GroupID)}
+		bindingID := binding.ID
+		createGroup := func(gctx context.Context) (string, error) {
+			gid, gerr := client.CreateAssetGroup(gctx, fmt.Sprintf("laiai_uar_%d", bindingID), "上游视频转素材自动建组")
 			if gerr != nil {
-				return nil, gerr
+				return "", gerr
 			}
-			gid = newGID
-			_ = db.Model(&UpstreamAssetBinding{}).Where("id = ?", binding.ID).Update("group_id", gid).Error
+			if gid == "" {
+				return "", errors.New("asset group response missing ID")
+			}
+			return gid, db.WithContext(gctx).Model(&UpstreamAssetBinding{}).Where("id = ?", bindingID).Update("group_id", gid).Error
 		}
 		return func(gctx context.Context, tgt MediaConvertTarget) (string, error) {
+			gid, err := group.resolve(gctx, "", createGroup)
+			if err != nil {
+				return "", err
+			}
 			aid, err := client.CreateAsset(gctx, gid, tgt.URL, tgt.AssetType, "", false)
+			if err != nil && IsGroupNotFoundErr(err.Error()) {
+				newGID, rerr := group.resolve(gctx, gid, createGroup)
+				if rerr != nil {
+					return "", rerr
+				}
+				aid, err = client.CreateAsset(gctx, newGID, tgt.URL, tgt.AssetType, "", false)
+			}
 			if err != nil {
 				return "", err
 			}
