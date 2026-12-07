@@ -5,10 +5,10 @@ services:
     profiles: ["bundled-pg"]
 
   core:
-    depends_on: !reset
+    depends_on: !override
       redis:
         condition: service_healthy
 
   caddy:
-    ports: !reset
+    ports: !override
       - "${HTTP_PORT:-10599}:80"
