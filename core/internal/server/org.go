@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/relay"
 	"gorm.io/gorm"
 )
 
@@ -281,6 +282,7 @@ func (s *Server) removeMember(c *gin.Context) {
 	case err != nil:
 		fail(c, http.StatusInternalServerError, "remove member failed")
 	default:
+		s.invalidateCache(relay.KindAPIKey, "")
 		c.JSON(http.StatusOK, gin.H{"removed": uid})
 	}
 }

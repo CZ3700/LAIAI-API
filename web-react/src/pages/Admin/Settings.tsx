@@ -735,6 +735,10 @@ const Settings: React.FC = () => {
           admin_display_timezone: values.admin_display_timezone || values.default_timezone || settings?.site?.default_timezone || 'Asia/Shanghai',
           show_timezone: values.show_timezone !== false,
           copyright: values.copyright || '',
+          support_email: (values.support_email || '').trim(),
+          contact_phone: (values.contact_phone || '').trim(),
+          contact_address: (values.contact_address || '').trim(),
+          icp_number: (values.icp_number || '').trim(),
           admin_path: values.admin_path || 'admin',
           ip_blacklist_enabled: values.ip_blacklist_enabled === true,
           ip_blacklist: (values.ip_blacklist_text || '')
@@ -1122,6 +1126,18 @@ const Settings: React.FC = () => {
       </Form.Item>
       <Form.Item label="版权信息" name="copyright" extra={<Text type="secondary">展示在登录页及底部，留空则不显示</Text>}>
         <Input placeholder="© 2026 laiai. All rights reserved." />
+      </Form.Item>
+      <Form.Item label="联系邮箱" name="support_email" extra={<Text type="secondary">展示在门户「联系我们」页面与站点页脚</Text>}>
+        <Input placeholder="support@example.com" />
+      </Form.Item>
+      <Form.Item label="联系电话" name="contact_phone" extra={<Text type="secondary">可选，展示在门户「联系我们」页面</Text>}>
+        <Input placeholder="+86 400-xxx-xxxx" />
+      </Form.Item>
+      <Form.Item label="联系地址" name="contact_address" extra={<Text type="secondary">可选，展示在门户「联系我们」页面</Text>}>
+        <Input placeholder="深圳市南山区 / 北京市海淀区..." />
+      </Form.Item>
+      <Form.Item label="ICP 备案号" name="icp_number" extra={<Text type="secondary">可选，展示在官网门户页脚</Text>}>
+        <Input placeholder="粤ICP备xxxxxxxx号" />
       </Form.Item>
     </div>
   );

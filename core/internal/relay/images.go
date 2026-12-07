@@ -51,7 +51,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		relayErr(c, http.StatusUnauthorized, "missing api key")
 		return
 	}
-	key, err := identity.VerifyKey(rdb, rawKey, r.Now())
+	key, err := r.VerifyAPIKey(c.Request.Context(), rawKey)
 	if err != nil {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
@@ -130,13 +130,15 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	}
 	inv.Model = model
 
-	binding, bRule := r.cachedBillingRule(model)
-	fwd := r.resolveForwardRule(c.Request.Context(), model, inferInboundCategory(c.Request.URL.Path), c.Request.URL.Path)
-	if fwd != nil {
-		inv.ForwardRuleEID = fwd.EID
+	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, model)
+	reqCat := inferInboundCategory(c.Request.URL.Path)
+	reqPath := c.Request.URL.Path
+	peekFwd := r.resolveForwardRule(c.Request.Context(), model, reqCat, reqPath)
+	if peekFwd != nil {
+		inv.ForwardRuleEID = peekFwd.EID
 	}
 	maxN := 10 // OpenAI 上限同款；Seedream 组图允许到 15
-	if strings.Contains(strings.ToLower(model), "seedream") || (fwd != nil && strings.Contains(strings.ToLower(fwd.TargetType), "volcengine")) {
+	if strings.Contains(strings.ToLower(model), "seedream") || (peekFwd != nil && strings.Contains(strings.ToLower(peekFwd.TargetType), "volcengine")) {
 		maxN = 15
 	}
 	if n > maxN {
@@ -144,7 +146,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		return
 	}
 
-	groupRatio := r.cachedRatio(key.OrgID, model) // 一层+二层倍率（0011/0027），hold/capture 同值
+	groupRatio := r.prepareGroupRatio(key, inv, model) // 一层+二层倍率（0011/0027），hold/capture 同值
 	timeMult := decimal.NewFromInt(1)
 	var price *ModelPrice
 	var holdAmount decimal.Decimal
@@ -189,8 +191,8 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		relayErr(c, http.StatusInternalServerError, "billing error")
 		return
 	}
-	// API Key 额度原子预留（P0-3）；失败由下方 defer 退还
-	if !identity.ReserveKeyQuota(r.DB, key.ID, holdAmount) {
+	// API Key 额度原子预留（P0-3）；无限额 key 跳过预锁
+	if !r.reserveKeyQuota(key, holdAmount) {
 		r.release(hold.ID)
 		finish(invocation.StatusInsufficientBalance, http.StatusPaymentRequired, "api key quota exceeded")
 		relayErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
@@ -199,7 +201,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	quotaSettled := false
 	defer func() {
 		if !quotaSettled {
-			_ = identity.AddKeyUsageSigned(r.DB, key.ID, holdAmount.Neg())
+			r.releaseKeyQuotaReservation(key, holdAmount)
 		}
 	}()
 
@@ -208,8 +210,13 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	build := func(ctx context.Context, ch *Channel, credential string) (*http.Request, error) {
 		upCred = credential
 		reqCred := credential
-		upBody, upModel := mappedRawBody(ch, body, model) // 模型映射（0009）
-		reqFwd := fwd
+		upBody, upModel := r.mappedRawBodyFor(ch, body, model) // 模型映射（0009 + model_alias）
+		reqFwd := r.resolveForwardRuleForChannel(ctx, ch, model, reqCat, reqPath)
+		if reqFwd != nil {
+			inv.ForwardRuleEID = reqFwd.EID
+		} else {
+			inv.ForwardRuleEID = ""
+		}
 		if reqFwd != nil {
 			switch strings.ToLower(strings.TrimSpace(reqFwd.TargetType)) {
 			case "volcengine_image":
@@ -354,6 +361,12 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	c.Data(http.StatusOK, "application/json", raw)
 
 	byok := r.byokFactor(ch, key.OrgID)
+	holdRule := bRule
+	binding, bRule, price, timeMult = r.settleBillingContext(ch, model, bRule, timeMult, price, inv)
+	if bRule == nil && (price == nil || !price.ImageUSD.IsPositive()) && holdRule != nil {
+		bRule = holdRule
+		inv.BillingRulePID = holdRule.PID
+	}
 	var actual decimal.Decimal
 	if bRule != nil {
 		actual, _ = computeImageRuleActual(binding, bRule, rawMap, int64(actualN), groupRatio, byok, timeMult)
@@ -362,7 +375,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	}
 	// 预留→实际对账（P0-3）：+(actual-hold) 落到真实 actual 并标记 settled
 	defer func() {
-		_ = identity.AddKeyUsageSigned(r.DB, key.ID, actual.Sub(holdAmount))
+		r.settleKeyQuota(context.Background(), key, holdAmount, actual)
 		quotaSettled = true
 	}()
 	reason := fmt.Sprintf("images model=%s n=%d ×%s", model, actualN, groupRatio)

@@ -11,7 +11,7 @@ import { fetchActivePlugins } from '../../utils/activePlugins';
 import { useThemeStore } from '../../store/theme';
 import useSettingsStore from '../../store/settings';
 import useAuthStore from '../../store/auth';
-import type { ApiToken } from '../../types';
+import type { ApiToken, ServiceGroup } from '../../types';
 import dayjs from 'dayjs';
 import { getPeriodicUsed, getQuotaRefreshText, hasPeriodicLimits } from './quotaUtils';
 import { QUOTA_RING_BLUE, quotaRingPercent } from '../../utils/quotaPeriod';
@@ -71,6 +71,7 @@ const Tokens: React.FC = () => {
   const [enableModelFilter, setEnableModelFilter] = useState(false);
   const [availableModels, setAvailableModels] = useState<Array<{ model_id: string; name?: string }>>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
+  const [availableGroups, setAvailableGroups] = useState<ServiceGroup[]>([]);
   const [limitQuotaEnabled, setLimitQuotaEnabled] = useState(false);
   const [periodicQuotaEnabled, setPeriodicQuotaEnabled] = useState(false);
   const [ipFilterEnabled, setIpFilterEnabled] = useState(false);
@@ -201,11 +202,21 @@ const Tokens: React.FC = () => {
     }
   };
 
+  const fetchAvailableGroups = async () => {
+    try {
+      const res = await (request.get('/groups/public') as Promise<{ data?: ServiceGroup[] }>);
+      setAvailableGroups(Array.isArray(res?.data) ? res.data : []);
+    } catch {
+      setAvailableGroups([]);
+    }
+  };
+
   useEffect(() => {
     fetchTokens();
     fetchPluginsState();
     fetchSettings();
     fetchAvailableModels();
+    fetchAvailableGroups();
   }, []);
 
   const handleCopy = async (key: string, tokenId: number) => {
@@ -235,6 +246,7 @@ const Tokens: React.FC = () => {
     form.setFieldsValue({
       is_active: true,
       high_availability: true,
+      group_name: '',
       daily_quota_limit: -1,
       weekly_quota_limit: -1,
       monthly_quota_limit: -1,
@@ -269,6 +281,7 @@ const Tokens: React.FC = () => {
       monthly_quota_limit: record.monthly_quota_limit === -1 ? undefined : record.monthly_quota_limit,
       rps_limit: record.rps_limit === 0 ? undefined : record.rps_limit,
       rpm_limit: record.rpm_limit === 0 ? undefined : record.rpm_limit,
+      group_name: record.group_name ?? '',
       high_availability: record.high_availability === 1,
       allowed_models: Array.isArray(models) ? models : [],
     });
@@ -402,6 +415,7 @@ const Tokens: React.FC = () => {
       monthly_quota_limit: (formValues.monthly_quota_limit === undefined || formValues.monthly_quota_limit === null) ? -1 : formValues.monthly_quota_limit,
       rps_limit: (formValues.rps_limit === undefined || formValues.rps_limit === null) ? 0 : formValues.rps_limit,
       rpm_limit: (formValues.rpm_limit === undefined || formValues.rpm_limit === null) ? 0 : formValues.rpm_limit,
+      group_name: String(formValues.group_name ?? '').trim(),
       allowed_ips: ipFilterEnabled ? (formValues.allowed_ips || '') : '',
       // 创作中心标识仅由创作中心创建令牌时自动写入；令牌管理页创建恒为 0，编辑时保留原值
       only_playground: editingToken ? editingToken.only_playground : 0,
@@ -687,6 +701,23 @@ const Tokens: React.FC = () => {
       dataIndex: 'token_key',
       key: 'token_key',
       render: (key: string, record: ApiToken) => renderTokenKey(key, record),
+    },
+    {
+      title: t('tokens.group', '路由分组'),
+      dataIndex: 'group_name',
+      key: 'group_name',
+      width: 140,
+      render: (groupName: string) => {
+        const g = String(groupName || '').trim();
+        if (!g) return <Tag color="default">{t('tokens.group_default_tag', '跟随默认')}</Tag>;
+        if (g === 'auto') return <Tag color="blue">Auto</Tag>;
+        const meta = availableGroups.find((it) => it.name === g);
+        return (
+          <Tag color={g === 'default' ? 'geekblue' : 'purple'}>
+            {meta ? `${meta.display_name || g} (${meta.ratio_num ?? 1}x)` : g}
+          </Tag>
+        );
+      },
     },
     {
       title: t('tokens.usage_quota'),
@@ -1476,6 +1507,40 @@ const Tokens: React.FC = () => {
                     </Form.Item>
                   </Col>
                 </Row>
+
+                <Form.Item
+                  name="group_name"
+                  label={
+                    <Space size={4}>
+                      <Text style={{ fontSize: '14px', fontWeight: 500, color: isLight ? '#09090b' : '#fafafa' }}>
+                        {t('tokens.routing_group', '路由分组')}
+                      </Text>
+                      <Tooltip title={t('tokens.routing_group_tooltip', '指定该令牌使用的渠道分组；选择具体分组时严格隔离不跨组回退，选择 Auto 时按优先级跨可用分组自动容灾。')}>
+                        <span style={{ cursor: 'pointer', color: isLight ? '#71717a' : '#a1a1aa', fontSize: '13px' }}>ⓘ</span>
+                      </Tooltip>
+                    </Space>
+                  }
+                  initialValue=""
+                  style={{ marginBottom: '16px' }}
+                  extra={
+                    <Text style={{ fontSize: 12, color: isLight ? '#71717a' : '#a1a1aa' }}>
+                      {t('tokens.routing_group_desc', '留空跟随账户默认分组；锁定分组可隔离国内版/国际版或专线渠道并按分组倍率计费。')}
+                    </Text>
+                  }
+                >
+                  <Select
+                    size="large"
+                    style={{ width: '100%', ...inputStyle }}
+                    options={[
+                      { value: '', label: t('tokens.group_inherit', '默认跟随账户分组（未锁定）') },
+                      { value: 'auto', label: t('tokens.group_auto', 'Auto（智能跨可用分组自动容灾）') },
+                      ...availableGroups.map((g) => ({
+                        value: g.name,
+                        label: `${g.display_name || g.name} (${g.name}) · ${t('tokens.group_ratio', '倍率')} ${g.ratio_num ?? 1}x`,
+                      })),
+                    ]}
+                  />
+                </Form.Item>
 
                 {/* 启用/禁用令牌开关（编辑模式） */}
                 {editingToken && (

@@ -45,6 +45,45 @@ func (s *Service) resolveTaskBillingRule(ctx context.Context, model string) (*pr
 	return b, rule
 }
 
+func (s *Service) resolveTaskBillingRuleForChannel(ctx context.Context, ch *relay.Channel, model string) (*pricing.ModelRuleBinding, *pricing.BillingRule) {
+	b, baseRule := s.resolveTaskBillingRule(ctx, model)
+	if ch != nil {
+		if overID := ch.ModelBillingRuleID(model); overID > 0 {
+			overRule, err := pricing.ResolveBillingRuleByIDContext(ctx, s.DB, overID)
+			if err != nil {
+				if !isMissingRuleTable(err) && s.Log != nil {
+					s.Log.Warn("task channel billing rule lookup failed", "channel", ch.ID, "model", model, "rule_id", overID, "err", err)
+				}
+			} else if overRule != nil {
+				return b, overRule
+			}
+		}
+	}
+	return b, baseRule
+}
+
+func (s *Service) resolveTaskBillingRuleForSettle(ctx context.Context, model, snappedPID string) (*pricing.ModelRuleBinding, *pricing.BillingRule) {
+	b, baseRule := s.resolveTaskBillingRule(ctx, model)
+	pid := strings.TrimSpace(snappedPID)
+	if pid == "" {
+		return b, baseRule
+	}
+	if baseRule != nil && baseRule.PID == pid {
+		return b, baseRule
+	}
+	overRule, err := pricing.ResolveBillingRuleByPIDContext(ctx, s.DB, pid)
+	if err != nil {
+		if !isMissingRuleTable(err) && s.Log != nil {
+			s.Log.Warn("task snapped billing rule lookup failed", "model", model, "pid", pid, "err", err)
+		}
+		return b, baseRule
+	}
+	if overRule != nil {
+		return b, overRule
+	}
+	return b, baseRule
+}
+
 func (s *Service) resolveTaskForward(ctx context.Context, model, reqPath string) *forward.ResolvedForward {
 	if s.Forward == nil || model == "" {
 		return nil
@@ -54,6 +93,55 @@ func (s *Service) resolveTaskForward(ctx context.Context, model, reqPath string)
 		s.Log.Warn("task forward rule resolve failed", "model", model, "err", err)
 	}
 	return fwd
+}
+
+func (s *Service) resolveTaskForwardForChannel(ctx context.Context, ch *relay.Channel, model, reqPath string) *forward.ResolvedForward {
+	var fwd *forward.ResolvedForward
+	if s.Forward != nil && model != "" {
+		var cmID, chID uint64
+		if ch != nil {
+			cmID = ch.ModelForwardRuleID(model)
+			chID = ch.DefaultForwardRuleID
+		}
+		var err error
+		fwd, err = s.Forward.ResolveForChannelModel(ctx, s.DB, cmID, chID, model, "视频", reqPath)
+		if err != nil && !isMissingRuleTable(err) && s.Log != nil {
+			s.Log.Warn("task channel forward rule resolve failed", "model", model, "err", err)
+		}
+	}
+	if fwd == nil && ch != nil {
+		fwd = forward.InferVideoForwardFromBaseURL(ch.BaseURL)
+	}
+	return fwd
+}
+
+func resolveTaskUpstreamModel(ch *relay.Channel, binding *pricing.ModelRuleBinding, model string) string {
+	if ch != nil {
+		if up := ch.UpstreamModel(model); up != "" && up != model {
+			return up
+		}
+	}
+	if binding != nil && strings.TrimSpace(binding.ModelAlias) != "" {
+		return strings.TrimSpace(binding.ModelAlias)
+	}
+	return model
+}
+
+func applyTaskUpstreamModel(ch *relay.Channel, binding *pricing.ModelRuleBinding, in SubmitInput) SubmitInput {
+	if ch != nil && ch.UpstreamModel(in.Model) != in.Model {
+		return in
+	}
+	if binding != nil && strings.TrimSpace(binding.ModelAlias) != "" {
+		in.Model = strings.TrimSpace(binding.ModelAlias)
+	}
+	return in
+}
+
+func (s *Service) verifyKey(ctx context.Context, raw string) (*identity.APIKey, error) {
+	if verifier, ok := s.Gate.(RoutedKeyVerifier); ok {
+		return verifier.VerifyAPIKey(ctx, raw)
+	}
+	return identity.VerifyKey(s.DB.WithContext(ctx), raw, s.Now())
 }
 
 func (s *Service) resolveTaskForwardByEID(ctx context.Context, eid, model string) *forward.ResolvedForward {
@@ -402,6 +490,7 @@ func (s *Service) HandleArkNativeCreate(c *gin.Context) {
 		OrgID:       key.OrgID,
 		UserID:      key.UserID,
 		APIKeyID:    key.ID,
+		GroupName:   key.GroupName,
 		Model:       req.Model,
 		Content:     req.Content,
 		Params:      req.Params,
@@ -440,7 +529,7 @@ func (s *Service) HandleArkNativeCreate(c *gin.Context) {
 
 // HandleArkNativeGet 处理 GET /api/v3/contents/generations/tasks/:id。
 func (s *Service) HandleArkNativeGet(c *gin.Context) {
-	key, ok := s.authKey(c)
+	key, ok := s.authKeyFresh(c)
 	if !ok {
 		return
 	}
@@ -463,7 +552,7 @@ func (s *Service) HandleArkNativeGet(c *gin.Context) {
 // HandleArkNativeCancel 处理 DELETE /api/v3/contents/generations/tasks/:id。
 // queued 态直接取消退款；running 态对 Volcengine/Ark 等支持上游 DELETE 的渠道先调用上游取消后再结算退款。
 func (s *Service) HandleArkNativeCancel(c *gin.Context) {
-	key, ok := s.authKey(c)
+	key, ok := s.authKeyFresh(c)
 	if !ok {
 		return
 	}

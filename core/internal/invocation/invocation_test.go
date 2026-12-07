@@ -33,6 +33,7 @@ CREATE TABLE invocations (
     upstream_error_code TEXT NOT NULL DEFAULT '',
     forward_rule_eid TEXT NOT NULL DEFAULT '', billing_rule_pid TEXT NOT NULL DEFAULT '',
     upstream_cost_ratio NUMERIC NOT NULL DEFAULT 1,
+    group_name TEXT NOT NULL DEFAULT '', channel_config_id INTEGER NOT NULL DEFAULT 0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE invocations_archive (
@@ -54,6 +55,7 @@ CREATE TABLE invocations_archive (
     upstream_error_code TEXT NOT NULL DEFAULT '',
     forward_rule_eid TEXT NOT NULL DEFAULT '', billing_rule_pid TEXT NOT NULL DEFAULT '',
     upstream_cost_ratio NUMERIC NOT NULL DEFAULT 1,
+    group_name TEXT NOT NULL DEFAULT '', channel_config_id INTEGER NOT NULL DEFAULT 0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     archived_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );

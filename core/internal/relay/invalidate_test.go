@@ -23,7 +23,7 @@ func TestApplyInvalidateRouting(t *testing.T) {
 	heat := func() {
 		r.prices.getOrLoad("m1", func() (*ModelPrice, error) { priceLoads++; return &ModelPrice{}, nil })
 		r.prices.getOrLoad("m2", func() (*ModelPrice, error) { priceLoads++; return &ModelPrice{}, nil })
-		r.ratios.getOrLoad(ratioKey{1, "m1"}, func() (decimal.Decimal, error) { ratioLoads++; return decimal.NewFromInt(1), nil })
+		r.ratios.getOrLoad(ratioKey{1, "", "m1"}, func() (decimal.Decimal, error) { ratioLoads++; return decimal.NewFromInt(1), nil })
 		r.channels.getOrLoad(func() ([]Channel, error) { chanLoads++; return nil, nil })
 	}
 	// reload helpers re-trigger load only on miss
@@ -31,7 +31,7 @@ func TestApplyInvalidateRouting(t *testing.T) {
 		r.prices.getOrLoad(k, func() (*ModelPrice, error) { priceLoads++; return &ModelPrice{}, nil })
 	}
 	getRatio := func() {
-		r.ratios.getOrLoad(ratioKey{1, "m1"}, func() (decimal.Decimal, error) { ratioLoads++; return decimal.NewFromInt(1), nil })
+		r.ratios.getOrLoad(ratioKey{1, "", "m1"}, func() (decimal.Decimal, error) { ratioLoads++; return decimal.NewFromInt(1), nil })
 	}
 	getChan := func() { r.channels.getOrLoad(func() ([]Channel, error) { chanLoads++; return nil, nil }) }
 

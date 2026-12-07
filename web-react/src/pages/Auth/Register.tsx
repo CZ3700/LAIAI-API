@@ -150,7 +150,10 @@ export const Register: React.FC = () => {
           </Form>
 
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
-            <Link to="/home/models">{t('menu.marketplace', '模型广场')}</Link>
+            <Space size={12}>
+              <Link to="/home">{t('menu.portal_home', '站点首页')}</Link>
+              <Link to="/home/models">{t('menu.marketplace', '模型广场')}</Link>
+            </Space>
             <Link to="/login">{t('auth.back_to_login', '已有账号？登录')}</Link>
           </div>
         </Space>

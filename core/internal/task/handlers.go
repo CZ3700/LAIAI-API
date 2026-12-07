@@ -146,7 +146,7 @@ func (s *Service) HandleCreate(c *gin.Context) {
 		return
 	}
 	t, err := s.Submit(c.Request.Context(), SubmitInput{
-		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID,
+		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, GroupName: key.GroupName,
 		Model: req.Model, Content: req.Content, Params: req.Params, RawBody: req.RawBody,
 		RequestPath: c.Request.URL.Path, InboundPath: c.Request.URL.Path,
 	})
@@ -219,7 +219,7 @@ func writeOpenAITask(c *gin.Context, statusCode int, t *Task) {
 }
 
 func (s *Service) HandleGet(c *gin.Context) {
-	key, ok := s.authKey(c)
+	key, ok := s.authKeyFresh(c)
 	if !ok {
 		return
 	}
@@ -243,7 +243,7 @@ func (s *Service) HandleGet(c *gin.Context) {
 
 // HandleCancel handles DELETE /v1/video/generations/:id to cancel queued or running tasks.
 func (s *Service) HandleCancel(c *gin.Context) {
-	key, ok := s.authKey(c)
+	key, ok := s.authKeyFresh(c)
 	if !ok {
 		return
 	}
@@ -271,7 +271,7 @@ func (s *Service) HandleCancel(c *gin.Context) {
 // sora 的产物是上游二进制流、veo 的产物 URI 带渠道 key（直接吐给用户=泄露凭证），
 // 平台用任务钉住的渠道凭证实时取流转发。鉴权/org 隔离与 HandleGet 同款；产物下发不额外计费。
 func (s *Service) HandleContent(c *gin.Context) {
-	key, ok := s.authKey(c)
+	key, ok := s.authKeyFresh(c)
 	if !ok {
 		return
 	}
@@ -309,6 +309,9 @@ func (s *Service) HandleContent(c *gin.Context) {
 	if err := s.DB.First(ch, t.ChannelID).Error; err != nil {
 		taskErr(c, http.StatusBadGateway, "channel unavailable")
 		return
+	}
+	if t.ChannelConfigID != 0 {
+		relay.HydrateChannelConfig(s.DB, ch, t.ChannelConfigID)
 	}
 	ad, err := adaptorFor(t.Provider)
 	if err != nil {
@@ -394,18 +397,33 @@ func (s *Service) proxyDirectContent(c *gin.Context, t *Task, guarded *http.Clie
 	}
 }
 
-func (s *Service) authKey(c *gin.Context) (*identity.APIKey, bool) {
-	raw := relay.ExtractAPIKey(c)
+func (s *Service) authRawKey(c *gin.Context, raw string, fresh bool) (*identity.APIKey, bool) {
 	if raw == "" {
 		taskErr(c, http.StatusUnauthorized, "missing api key")
 		return nil, false
 	}
-	key, err := identity.VerifyKey(s.DB, raw, s.Now())
+	var (
+		key *identity.APIKey
+		err error
+	)
+	if fresh {
+		key, err = identity.VerifyKey(s.DB.WithContext(c.Request.Context()), raw, s.Now())
+	} else {
+		key, err = s.verifyKey(c.Request.Context(), raw)
+	}
 	if err != nil {
 		taskErr(c, http.StatusUnauthorized, "invalid api key")
 		return nil, false
 	}
 	return key, true
+}
+
+func (s *Service) authKey(c *gin.Context) (*identity.APIKey, bool) {
+	return s.authRawKey(c, relay.ExtractAPIKey(c), false)
+}
+
+func (s *Service) authKeyFresh(c *gin.Context) (*identity.APIKey, bool) {
+	return s.authRawKey(c, relay.ExtractAPIKey(c), true)
 }
 
 func taskErr(c *gin.Context, code int, msg string) {

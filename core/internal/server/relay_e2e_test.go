@@ -81,6 +81,14 @@ CREATE TABLE channels (
     quota_limit_usd NUMERIC NOT NULL DEFAULT -1,
     used_quota_usd NUMERIC NOT NULL DEFAULT 0,
     remark TEXT NOT NULL DEFAULT '',
+    raw_provider_type TEXT NOT NULL DEFAULT '',
+    preset_id INTEGER NOT NULL DEFAULT 0,
+    group_aid TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    default_forward_rule_id INTEGER NOT NULL DEFAULT 0,
+    user_groups_csv TEXT NOT NULL DEFAULT '',
+    exclude_user_groups_csv TEXT NOT NULL DEFAULT '',
+    config_json TEXT NOT NULL DEFAULT '{}',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE channel_configs (
@@ -121,6 +129,13 @@ CREATE TABLE channel_configs (
     volc_sk_enc TEXT NOT NULL DEFAULT '',
     upstream_balance NUMERIC,
     upstream_balance_updated_at DATETIME,
+    quota_used_usd NUMERIC NOT NULL DEFAULT 0,
+    daily_quota_used_usd NUMERIC NOT NULL DEFAULT 0,
+    weekly_quota_used_usd NUMERIC NOT NULL DEFAULT 0,
+    monthly_quota_used_usd NUMERIC NOT NULL DEFAULT 0,
+    last_reset_day TEXT NOT NULL DEFAULT '',
+    last_reset_week TEXT NOT NULL DEFAULT '',
+    last_reset_month TEXT NOT NULL DEFAULT '',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
@@ -173,6 +188,8 @@ CREATE TABLE tasks (
     time_multiplier NUMERIC NOT NULL DEFAULT 1,
     billing_detail TEXT NOT NULL DEFAULT '',
     poll_attempts INTEGER NOT NULL DEFAULT 0,
+    group_name TEXT NOT NULL DEFAULT '',
+    channel_config_id INTEGER NOT NULL DEFAULT 0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE topup_orders (
@@ -234,6 +251,7 @@ CREATE TABLE invocations (
     upstream_error_code TEXT NOT NULL DEFAULT '',
     forward_rule_eid TEXT NOT NULL DEFAULT '', billing_rule_pid TEXT NOT NULL DEFAULT '',
     upstream_cost_ratio NUMERIC NOT NULL DEFAULT 1,
+    group_name TEXT NOT NULL DEFAULT '', channel_config_id INTEGER NOT NULL DEFAULT 0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE invocations_archive (
@@ -255,6 +273,7 @@ CREATE TABLE invocations_archive (
     upstream_error_code TEXT NOT NULL DEFAULT '',
     forward_rule_eid TEXT NOT NULL DEFAULT '', billing_rule_pid TEXT NOT NULL DEFAULT '',
     upstream_cost_ratio NUMERIC NOT NULL DEFAULT 1,
+    group_name TEXT NOT NULL DEFAULT '', channel_config_id INTEGER NOT NULL DEFAULT 0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     archived_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );

@@ -43,12 +43,12 @@ type APIKey struct {
 	// 精细管控与周期限额（对标 tkeapi ApiToken）
 	QuotaLimit        decimal.Decimal `gorm:"column:quota_limit"` // 累计消费上限 USD，<=0=无限
 	UsedAmount        decimal.Decimal `gorm:"column:used_amount"` // 已消费 USD
-	DailyQuotaLimit   float64         `gorm:"column:daily_quota_limit"`
-	DailyQuotaUsed    float64         `gorm:"column:daily_quota_used"`
-	WeeklyQuotaLimit  float64         `gorm:"column:weekly_quota_limit"`
-	WeeklyQuotaUsed   float64         `gorm:"column:weekly_quota_used"`
-	MonthlyQuotaLimit float64         `gorm:"column:monthly_quota_limit"`
-	MonthlyQuotaUsed  float64         `gorm:"column:monthly_quota_used"`
+	DailyQuotaLimit   decimal.Decimal `gorm:"column:daily_quota_limit"`
+	DailyQuotaUsed    decimal.Decimal `gorm:"column:daily_quota_used"`
+	WeeklyQuotaLimit  decimal.Decimal `gorm:"column:weekly_quota_limit"`
+	WeeklyQuotaUsed   decimal.Decimal `gorm:"column:weekly_quota_used"`
+	MonthlyQuotaLimit decimal.Decimal `gorm:"column:monthly_quota_limit"`
+	MonthlyQuotaUsed  decimal.Decimal `gorm:"column:monthly_quota_used"`
 	LastResetDay      string          `gorm:"column:last_reset_day"`
 	LastResetWeek     string          `gorm:"column:last_reset_week"`
 	LastResetMonth    string          `gorm:"column:last_reset_month"`
@@ -58,6 +58,7 @@ type APIKey struct {
 	RPMLimit          int             `gorm:"column:rpm_limit"`    // key 级每分钟请求上限，0=不限
 	TPMLimit          int             `gorm:"column:tpm_limit"`    // key 级每分钟 Token 上限，0=不限
 	RoutePolicy       string          `gorm:"column:route_policy"` // key 级路由策略，空=order 默认
+	GroupName         string          `gorm:"column:group_name"`   // 路由分组（空=跟随 org/default；'auto'=自动跨组；其他=严格锁定该分组）
 	HighAvailability  int8            `gorm:"column:high_availability"`
 	LastUsedAt        *time.Time      `gorm:"column:last_used_at"`
 	CreatedAt         time.Time       `gorm:"column:created_at"`
@@ -95,9 +96,9 @@ func QuotaPeriodKeys(now time.Time, loc *time.Location) (day, week, month string
 }
 
 // EffectivePeriodUsage 返回在指定时刻/时区下当前有效的日/周/月已用额度。
-func (k *APIKey) EffectivePeriodUsage(now time.Time, loc *time.Location) (daily, weekly, monthly float64) {
+func (k *APIKey) EffectivePeriodUsage(now time.Time, loc *time.Location) (daily, weekly, monthly decimal.Decimal) {
 	if k == nil {
-		return 0, 0, 0
+		return decimal.Zero, decimal.Zero, decimal.Zero
 	}
 	day, week, month := QuotaPeriodKeys(now, loc)
 	if k.LastResetDay == day {
@@ -110,6 +111,23 @@ func (k *APIKey) EffectivePeriodUsage(now time.Time, loc *time.Location) (daily,
 		monthly = k.MonthlyQuotaUsed
 	}
 	return daily, weekly, monthly
+}
+
+// HasAnyQuotaLimit reports whether the key enforces cumulative or periodic spending caps.
+func (k *APIKey) HasAnyQuotaLimit() bool {
+	if k == nil {
+		return false
+	}
+	return k.QuotaLimit.IsPositive() ||
+		!k.DailyQuotaLimit.IsNegative() ||
+		!k.WeeklyQuotaLimit.IsNegative() ||
+		!k.MonthlyQuotaLimit.IsNegative()
+}
+
+// KeyHash returns the deterministic SHA-256 fingerprint for a plaintext API key.
+func KeyHash(plaintext string) string {
+	sum := sha256.Sum256([]byte(plaintext))
+	return hex.EncodeToString(sum[:])
 }
 
 // AllowsModel 返回该 Key 是否允许使用指定模型（空白名单 = 允许全部）。
@@ -172,13 +190,13 @@ func (k *APIKey) ExhaustedQuotaCode(now time.Time, loc *time.Location) string {
 		return "quota_total"
 	}
 	daily, weekly, monthly := k.EffectivePeriodUsage(now, loc)
-	if k.DailyQuotaLimit >= 0 && daily >= k.DailyQuotaLimit {
+	if !k.DailyQuotaLimit.IsNegative() && daily.GreaterThanOrEqual(k.DailyQuotaLimit) {
 		return "quota_daily"
 	}
-	if k.WeeklyQuotaLimit >= 0 && weekly >= k.WeeklyQuotaLimit {
+	if !k.WeeklyQuotaLimit.IsNegative() && weekly.GreaterThanOrEqual(k.WeeklyQuotaLimit) {
 		return "quota_weekly"
 	}
-	if k.MonthlyQuotaLimit >= 0 && monthly >= k.MonthlyQuotaLimit {
+	if !k.MonthlyQuotaLimit.IsNegative() && monthly.GreaterThanOrEqual(k.MonthlyQuotaLimit) {
 		return "quota_monthly"
 	}
 	return ""
@@ -205,15 +223,16 @@ type IssueKeyInput struct {
 	RPMLimit          int             // key 级每分钟请求上限，0=不限
 	TPMLimit          int             // key 级每分钟 Token 上限，0=不限
 	RoutePolicy       string          // key 级路由策略，调用方先过白名单校验
+	GroupName         string          // 路由分组，空=跟随 org/default
 	HighAvailability  *int8           // nil 默认为 1
 	MaxKeys           int             // org 活跃 Key 上限（entitlements），0=不限
 }
 
-func resolvePeriodicLimit(v *float64) float64 {
+func resolvePeriodicLimit(v *float64) decimal.Decimal {
 	if v == nil || *v < 0 {
-		return -1
+		return decimal.NewFromInt(-1)
 	}
-	return *v
+	return decimal.NewFromFloat(*v)
 }
 
 // IssueKey 签发新 Key。返回 (明文, 记录)；明文此后不可再取。
@@ -286,6 +305,7 @@ func issueKeyTx(tx *gorm.DB, in IssueKeyInput) (string, *APIKey, error) {
 		RPMLimit:          max(0, in.RPMLimit),
 		TPMLimit:          max(0, in.TPMLimit),
 		RoutePolicy:       in.RoutePolicy,
+		GroupName:         strings.TrimSpace(in.GroupName),
 		HighAvailability:  ha,
 	}
 	if err := tx.Create(k).Error; err != nil {
@@ -294,14 +314,72 @@ func issueKeyTx(tx *gorm.DB, in IssueKeyInput) (string, *APIKey, error) {
 	return plaintext, k, nil
 }
 
+type verifyJoinedRow struct {
+	APIKey     `gorm:"embedded"`
+	OrgStatus  *int8   `gorm:"column:org_status"`
+	UserStatus *int8   `gorm:"column:user_status"`
+	MemberID   *uint64 `gorm:"column:member_id"`
+}
+
+func isMissingVerifyJoinTableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "no such table") ||
+		strings.Contains(s, "does not exist") ||
+		strings.Contains(s, "undefined_table") ||
+		strings.Contains(s, "no such column")
+}
+
 // VerifyKey 校验明文 Key，返回有效记录。无效/吊销/过期分别返回对应错误。
 func VerifyKey(db *gorm.DB, plaintext string, now time.Time) (*APIKey, error) {
 	if !strings.HasPrefix(plaintext, keyPrefix) {
 		return nil, ErrKeyInvalid
 	}
-	sum := sha256.Sum256([]byte(plaintext))
+	keyHash := KeyHash(plaintext)
+
+	var joined verifyJoinedRow
+	tx := db.Raw(
+		`SELECT k.*, o.status AS org_status, u.status AS user_status, m.id AS member_id
+		 FROM api_keys k
+		 LEFT JOIN organizations o ON o.id = k.org_id
+		 LEFT JOIN users u ON u.id = k.user_id
+		 LEFT JOIN org_members m ON m.org_id = k.org_id AND m.user_id = k.user_id
+		 WHERE k.key_hash = ?
+		 LIMIT 1`,
+		keyHash,
+	).Scan(&joined)
+	if tx.Error != nil && isMissingVerifyJoinTableErr(tx.Error) {
+		return verifyKeyFallback(db, keyHash, now)
+	}
+	if tx.Error != nil {
+		return nil, tx.Error
+	}
+	if joined.ID == 0 {
+		return nil, ErrKeyInvalid
+	}
+	k := &joined.APIKey
+	if k.Status != StatusActive {
+		return nil, ErrKeyRevoked
+	}
+	if k.ExpiresAt != nil && now.After(*k.ExpiresAt) {
+		return nil, ErrKeyExpired
+	}
+	if joined.OrgStatus == nil || *joined.OrgStatus != StatusActive {
+		return nil, ErrNotActiveMember
+	}
+	if k.UserID != nil {
+		if joined.MemberID == nil || joined.UserStatus == nil || *joined.UserStatus != StatusActive {
+			return nil, ErrNotActiveMember
+		}
+	}
+	return k, nil
+}
+
+func verifyKeyFallback(db *gorm.DB, keyHash string, now time.Time) (*APIKey, error) {
 	k := &APIKey{}
-	if err := db.Where("key_hash = ?", hex.EncodeToString(sum[:])).First(k).Error; err != nil {
+	if err := db.Where("key_hash = ?", keyHash).First(k).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrKeyInvalid
 		}
@@ -313,7 +391,6 @@ func VerifyKey(db *gorm.DB, plaintext string, now time.Time) (*APIKey, error) {
 	if k.ExpiresAt != nil && now.After(*k.ExpiresAt) {
 		return nil, ErrKeyExpired
 	}
-	// P0-1：key 所属 org 必须 active；per-member key（绑定具体成员）还需该成员 active 且 membership 仍在
 	if k.UserID != nil {
 		if err := VerifyActiveMembership(db, *k.UserID, k.OrgID); err != nil {
 			return nil, err
@@ -353,7 +430,6 @@ func AddKeyUsageSigned(db *gorm.DB, keyID uint64, delta decimal.Decimal) error {
 	if delta.IsZero() {
 		return nil
 	}
-	deltaF, _ := delta.Float64()
 	day, week, month := QuotaPeriodKeys(time.Now().UTC(), defaultCSTZone)
 	return db.Exec(
 		`UPDATE api_keys
@@ -364,9 +440,39 @@ func AddKeyUsageSigned(db *gorm.DB, keyID uint64, delta decimal.Decimal) error {
 		     updated_at = CURRENT_TIMESTAMP
 		 WHERE id = ?`,
 		delta,
-		day, deltaF, deltaF,
-		week, deltaF, deltaF,
-		month, deltaF, deltaF,
+		day, delta, delta,
+		week, delta, delta,
+		month, delta, delta,
+		keyID,
+	).Error
+}
+
+// RecordUnlimitedKeyUsage atomically adds settled usage to an unlimited key in a single UPDATE without pre-lock.
+func RecordUnlimitedKeyUsage(db *gorm.DB, keyID uint64, delta decimal.Decimal, now time.Time) error {
+	if db == nil || keyID == 0 || !delta.IsPositive() {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	day, week, month := QuotaPeriodKeys(now, defaultCSTZone)
+	return db.Exec(
+		`UPDATE api_keys
+		 SET used_amount = used_amount + ?,
+		     daily_quota_used = CASE WHEN last_reset_day = ? THEN daily_quota_used + ? ELSE ? END,
+		     weekly_quota_used = CASE WHEN last_reset_week = ? THEN weekly_quota_used + ? ELSE ? END,
+		     monthly_quota_used = CASE WHEN last_reset_month = ? THEN monthly_quota_used + ? ELSE ? END,
+		     last_reset_day = ?,
+		     last_reset_week = ?,
+		     last_reset_month = ?,
+		     last_used_at = CURRENT_TIMESTAMP,
+		     updated_at = CURRENT_TIMESTAMP
+		 WHERE id = ?`,
+		delta,
+		day, delta, delta,
+		week, delta, delta,
+		month, delta, delta,
+		day, week, month,
 		keyID,
 	).Error
 }
@@ -377,7 +483,6 @@ func ReserveKeyQuota(db *gorm.DB, keyID uint64, amount decimal.Decimal) bool {
 	if !amount.IsPositive() {
 		return true
 	}
-	amountF, _ := amount.Float64()
 	day, week, month := QuotaPeriodKeys(time.Now().UTC(), defaultCSTZone)
 	res := db.Exec(
 		`UPDATE api_keys
@@ -396,9 +501,9 @@ func ReserveKeyQuota(db *gorm.DB, keyID uint64, amount decimal.Decimal) bool {
 		   AND (weekly_quota_limit < 0 OR (CASE WHEN last_reset_week = ? THEN weekly_quota_used ELSE 0 END) < weekly_quota_limit)
 		   AND (monthly_quota_limit < 0 OR (CASE WHEN last_reset_month = ? THEN monthly_quota_used ELSE 0 END) < monthly_quota_limit)`,
 		amount,
-		day, amountF, amountF,
-		week, amountF, amountF,
-		month, amountF, amountF,
+		day, amount, amount,
+		week, amount, amount,
+		month, amount, amount,
 		day, week, month,
 		keyID,
 		day, week, month,

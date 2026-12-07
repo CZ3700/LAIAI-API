@@ -134,6 +134,9 @@ func legacyCredential(db *gorm.DB, ch *Channel) (uint64, string, bool) {
 
 // SelectCredential：导出的选 key（供 task/probe 等非 relay-cache 路径）。每次查 DB（低 QPS）。
 func SelectCredential(db *gorm.DB, ch *Channel) (uint64, string, bool) {
+	if ch != nil && ch.SelectedConfigID != 0 && strings.TrimSpace(ch.CredentialEnc) != "" {
+		return 0, ch.CredentialEnc, true
+	}
 	if id, enc, ok := selectCredentialFrom(ch, loadActiveCredentials(db, ch.ID)); ok {
 		return id, enc, ok
 	}
@@ -152,6 +155,9 @@ func CredentialByID(db *gorm.DB, id uint64) (string, bool) {
 
 // selectCredential：relay 热路径选 key。快照已填 ch.Credentials 则零查询；否则回退查库。
 func (r *Relay) selectCredential(ch *Channel) (uint64, string, bool) {
+	if ch != nil && ch.SelectedConfigID != 0 && strings.TrimSpace(ch.CredentialEnc) != "" {
+		return 0, ch.CredentialEnc, true
+	}
 	creds := ch.Credentials
 	if creds == nil {
 		creds = loadActiveCredentials(r.DB, ch.ID)

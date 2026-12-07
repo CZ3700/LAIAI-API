@@ -20,6 +20,7 @@ const (
 	KindChannel     = "channel"      // 渠道快照（key 忽略）
 	KindForwardRule = "forward_rule" // 转发规则与模型绑定快照
 	KindBillingRule = "billing_rule" // 计费规则快照
+	KindAPIKey      = "api_key"      // API Key 鉴权热读缓存
 )
 
 type invMsg struct {
@@ -38,27 +39,52 @@ func (r *Relay) applyInvalidate(kind, key string) {
 		}
 	case KindRatio:
 		r.ratios.invalidateAll()
+		if r.routeSnap != nil {
+			r.routeSnap.invalidate()
+		}
 	case KindChannel:
 		r.channels.invalidate()
+		if r.routeSnap != nil {
+			r.routeSnap.invalidate()
+		}
 		r.aff.clearLocal()
 	case KindForwardRule:
 		if r.Forward != nil {
 			r.Forward.Invalidate()
 		}
+		if r.routeSnap != nil {
+			r.routeSnap.invalidate()
+		}
 	case KindBillingRule:
 		if r.billingRules != nil {
 			r.billingRules.invalidateAll()
+		}
+		if r.billingRulesByID != nil {
+			r.billingRulesByID.invalidateAll()
+		}
+	case KindAPIKey:
+		if r.keyAuth != nil {
+			r.keyAuth.invalidateAll()
 		}
 	case KindAll:
 		r.prices.invalidateAll()
 		r.ratios.invalidateAll()
 		r.channels.invalidate()
+		if r.routeSnap != nil {
+			r.routeSnap.invalidate()
+		}
 		r.aff.clearLocal()
 		if r.Forward != nil {
 			r.Forward.Invalidate()
 		}
 		if r.billingRules != nil {
 			r.billingRules.invalidateAll()
+		}
+		if r.billingRulesByID != nil {
+			r.billingRulesByID.invalidateAll()
+		}
+		if r.keyAuth != nil {
+			r.keyAuth.invalidateAll()
 		}
 	}
 }

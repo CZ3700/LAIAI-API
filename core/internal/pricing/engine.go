@@ -98,3 +98,36 @@ func ResolveModelRuleContext(ctx context.Context, db *gorm.DB, model string) (*M
 func ResolveModelRule(db *gorm.DB, model string) (*ModelRuleBinding, *BillingRule, error) {
 	return ResolveModelRuleContext(context.Background(), db, model)
 }
+
+// ResolveBillingRuleByIDContext loads an active billing rule by primary ID.
+// Distinguishes missing/inactive rows (nil, nil) from database errors.
+func ResolveBillingRuleByIDContext(ctx context.Context, db *gorm.DB, ruleID uint64) (*BillingRule, error) {
+	if db == nil || ruleID == 0 {
+		return nil, nil
+	}
+	var rule BillingRule
+	if err := db.WithContext(ctx).Where("id = ? AND is_active = 1", ruleID).First(&rule).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("query billing_rules id=%d: %w", ruleID, err)
+	}
+	return &rule, nil
+}
+
+// ResolveBillingRuleByPIDContext loads a billing rule by stable public PID.
+// Prefers active rows so snapped task/channel rules continue settling cleanly.
+func ResolveBillingRuleByPIDContext(ctx context.Context, db *gorm.DB, pid string) (*BillingRule, error) {
+	pid = strings.TrimSpace(pid)
+	if db == nil || pid == "" {
+		return nil, nil
+	}
+	var rule BillingRule
+	if err := db.WithContext(ctx).Where("pid = ?", pid).Order("is_active DESC, id ASC").First(&rule).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("query billing_rules pid=%q: %w", pid, err)
+	}
+	return &rule, nil
+}

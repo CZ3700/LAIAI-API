@@ -1,0 +1,110 @@
+package relay
+
+import (
+	"cmp"
+	"context"
+	"strings"
+	"time"
+
+	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/invocation"
+	"github.com/shopspring/decimal"
+)
+
+// VerifyAPIKey validates rawKey with a short-TTL auth identity cache (KindAPIKey).
+// Expiration is re-checked on every hit and invalidated on any token/org/user write.
+func (r *Relay) VerifyAPIKey(ctx context.Context, rawKey string) (*identity.APIKey, error) {
+	if r == nil || r.DB == nil {
+		return nil, identity.ErrKeyInvalid
+	}
+	if !strings.HasPrefix(rawKey, "sk-laiai-") {
+		return nil, identity.ErrKeyInvalid
+	}
+	now := r.Now()
+	if r.keyAuth == nil {
+		return identity.VerifyKey(r.DB.WithContext(ctx), rawKey, now)
+	}
+	keyHash := identity.KeyHash(rawKey)
+	cached, err := r.keyAuth.getOrLoad(keyHash, func() (*identity.APIKey, error) {
+		return identity.VerifyKey(r.DB.WithContext(ctx), rawKey, now)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if cached.ExpiresAt != nil && now.After(*cached.ExpiresAt) {
+		r.keyAuth.invalidate(keyHash)
+		return nil, identity.ErrKeyExpired
+	}
+	cp := *cached
+	return &cp, nil
+}
+
+// EnableUsageCoalescing activates background write-behind batching for unlimited keys.
+func (r *Relay) EnableUsageCoalescing(window time.Duration) {
+	if r == nil || r.DB == nil {
+		return
+	}
+	if r.usageCoalescer != nil {
+		return
+	}
+	r.usageCoalescer = identity.NewKeyUsageCoalescer(r.DB, window, r.Now)
+}
+
+// FlushKeyUsage synchronously flushes any pending unlimited-key usage deltas to PostgreSQL.
+func (r *Relay) FlushKeyUsage(ctx context.Context) error {
+	if r == nil || r.usageCoalescer == nil {
+		return nil
+	}
+	return r.usageCoalescer.Flush(ctx)
+}
+
+// CloseUsageCoalescer stops the background usage coalescer and drains remaining increments.
+func (r *Relay) CloseUsageCoalescer() {
+	if r == nil || r.usageCoalescer == nil {
+		return
+	}
+	r.usageCoalescer.Close()
+}
+
+func (r *Relay) reserveKeyQuota(key *identity.APIKey, amount decimal.Decimal) bool {
+	if key != nil && !key.HasAnyQuotaLimit() {
+		return true
+	}
+	if key == nil {
+		return false
+	}
+	return identity.ReserveKeyQuota(r.DB, key.ID, amount)
+}
+
+func (r *Relay) releaseKeyQuotaReservation(key *identity.APIKey, amount decimal.Decimal) {
+	if key == nil || !key.HasAnyQuotaLimit() {
+		return
+	}
+	_ = identity.AddKeyUsageSigned(r.DB, key.ID, amount.Neg())
+}
+
+func (r *Relay) settleKeyQuota(ctx context.Context, key *identity.APIKey, holdAmount, actual decimal.Decimal) {
+	if key == nil {
+		return
+	}
+	if !key.HasAnyQuotaLimit() {
+		if r.usageCoalescer != nil {
+			r.usageCoalescer.Record(key.ID, actual)
+			return
+		}
+		_ = identity.RecordUnlimitedKeyUsage(r.DB.WithContext(ctx), key.ID, actual, r.Now())
+		return
+	}
+	_ = identity.AddKeyUsageSigned(r.DB.WithContext(ctx), key.ID, actual.Sub(holdAmount))
+}
+
+func (r *Relay) prepareGroupRatio(key *identity.APIKey, inv *invocation.Invocation, model string) decimal.Decimal {
+	billingGroup := r.resolveBillingGroup(key)
+	if inv != nil && key != nil {
+		inv.GroupName = cmp.Or(billingGroup, strings.TrimSpace(key.GroupName), "default")
+	}
+	if key == nil {
+		return decimal.NewFromInt(1)
+	}
+	return r.cachedRatioForGroup(key.OrgID, billingGroup, model)
+}

@@ -91,11 +91,23 @@ interface MarketplaceModel {
   /** 未挂计费模板或模板已停用/删除：调用会被拒绝，展示计费失效 */
   billing_invalid?: boolean;
   created_at: string;
+  groups?: string[];
   has_ha?: boolean;
   ha_sub_count?: number;
   variant_count?: number;
   variants?: MarketplaceModel[];
   feature_attributes?: string | string[];
+}
+
+interface MarketplaceGroup {
+  name: string;
+  display_name: string;
+  description?: string;
+  ratio: string;
+  ratio_num: number;
+  sort_order: number;
+  is_default?: boolean;
+  model_count: number;
 }
 
 interface FilterItem {
@@ -117,6 +129,7 @@ type MarketplaceQueryPatch = {
   tab?: 'trending' | 'models';
   type?: number | string | null;
   provider?: number | string | null;
+  group?: string | null;
   q?: string | null;
   closeModel?: boolean;
 };
@@ -129,11 +142,13 @@ function marketplaceModelMatchesFilters(
   model: MarketplaceModel,
   typeId: number | string | null,
   providerId: number | string | null,
+  groupName: string | null = null,
 ): boolean {
   return marketplaceVariants(model).some(
     (v) =>
       (typeId === null || String(v.type_id) === String(typeId)) &&
-      (providerId === null || String(v.provider_id) === String(providerId)),
+      (providerId === null || String(v.provider_id) === String(providerId)) &&
+      (!groupName || groupName === 'all' || (Array.isArray(v.groups) && v.groups.includes(groupName))),
   );
 }
 
@@ -1885,7 +1900,7 @@ const ModelMarketplace: React.FC = () => {
   const [unreadCount, setUnreadCount] = useState(0);
   const [activePlugins, setActivePlugins] = useState<any[]>(() => peekActivePlugins() ?? []);
   const [pluginsReady, setPluginsReady] = useState<boolean>(() => peekActivePlugins() !== null);
-  const headerNavReady = pluginsReady;
+  const headerNavReady = true;
 
   const [loading, setLoading] = useState(true);
   const [forbidden, setForbidden] = useState(false);
@@ -1893,6 +1908,7 @@ const ModelMarketplace: React.FC = () => {
   const [groupedModels, setGroupedModels] = useState<MarketplaceModel[]>([]);
   const [providers, setProviders] = useState<FilterItem[]>([]);
   const [types, setTypes] = useState<FilterItem[]>([]);
+  const [groups, setGroups] = useState<MarketplaceGroup[]>([]);
   const [trendingConfig, setTrendingConfig] = useState<any>(null);
   const [sortBy, setSortBy] = useState<'popular' | 'name' | 'newest'>('popular');
   const [searchParams, setSearchParams] = useSearchParams();
@@ -1903,21 +1919,29 @@ const ModelMarketplace: React.FC = () => {
 
   const typeParam = searchParams.get('type') || searchParams.get('category') || searchParams.get('type_id');
   const providerParam = searchParams.get('provider') || searchParams.get('providers') || searchParams.get('provider_id');
+  const groupParam = searchParams.get('group');
   const qParam = searchParams.get('q') || searchParams.get('keyword');
   const tabParam = searchParams.get('tab') || searchParams.get('view');
   const selectedType = resolveFilterId(typeParam, types);
   const selectedProvider = resolveFilterId(providerParam, providers, (item, token) =>
     item.provider_type?.toLowerCase() === token,
   );
+  const selectedGroup = groupParam && groupParam.trim() ? groupParam.trim() : 'all';
   const searchKeyword = qParam ?? '';
   const activeView: 'trending' | 'models' =
     tabParam === 'trending'
       ? 'trending'
-      : tabParam === 'models' || typeParam || providerParam || qParam
+      : tabParam === 'models' || typeParam || providerParam || groupParam || qParam
         ? 'models'
         : trendingConfig?.enabled !== false
           ? 'trending'
           : 'models';
+
+  const activeGroupObj = useMemo(
+    () => (selectedGroup !== 'all' ? groups.find((g) => g.name === selectedGroup) : undefined),
+    [groups, selectedGroup],
+  );
+  const activeGroupRatio = activeGroupObj && Number(activeGroupObj.ratio_num) > 0 ? Number(activeGroupObj.ratio_num) : 1;
 
   const patchMarketplaceParams = (patch: MarketplaceQueryPatch) => {
     const next = new URLSearchParams(searchParams);
@@ -1936,6 +1960,10 @@ const ModelMarketplace: React.FC = () => {
       next.delete('provider_id');
       if (patch.provider === null) next.delete('provider');
       else next.set('provider', String(patch.provider));
+    }
+    if (patch.group !== undefined) {
+      if (!patch.group || patch.group === 'all') next.delete('group');
+      else next.set('group', patch.group);
     }
     if (patch.q !== undefined) {
       next.delete('keyword');
@@ -2101,6 +2129,14 @@ const ModelMarketplace: React.FC = () => {
 
   useEffect(() => {
     fetchData();
+    fetchActivePlugins()
+      .then((res) => {
+        if (res?.active_plugins) setActivePlugins(res.active_plugins);
+        setPluginsReady(true);
+      })
+      .catch(() => {
+        setPluginsReady(true);
+      });
   }, []);
 
   useEffect(() => {
@@ -2155,6 +2191,7 @@ const ModelMarketplace: React.FC = () => {
         setGroupedModels(res.grouped_models || res.models || []);
         setProviders(res.providers || []);
         setTypes(res.types || []);
+        setGroups(Array.isArray(res.groups) ? res.groups : []);
         if (res.trending_config) {
           setTrendingConfig(res.trending_config);
         }
@@ -2174,7 +2211,7 @@ const ModelMarketplace: React.FC = () => {
 
   const filteredModels = useMemo(() => {
     let result = groupedModels.filter((m) =>
-      marketplaceModelMatchesFilters(m, selectedType, selectedProvider),
+      marketplaceModelMatchesFilters(m, selectedType, selectedProvider, selectedGroup),
     );
 
     if (searchKeyword.trim()) {
@@ -2214,7 +2251,7 @@ const ModelMarketplace: React.FC = () => {
     }
 
     return result;
-  }, [groupedModels, providers, selectedType, selectedProvider, searchKeyword, sortBy]);
+  }, [groupedModels, providers, selectedType, selectedProvider, selectedGroup, searchKeyword, sortBy]);
 
   // 全部模型和各个类型菜单都按品牌分组，品牌顺序与顶部品牌标签一致；全部模型下各品牌内部再按模型类型分类
   const groupedModelsByType = useMemo(() => {
@@ -2419,29 +2456,29 @@ const ModelMarketplace: React.FC = () => {
   }, [visibleCount, filteredModels.length, selectedModel, loading]);
 
   const modelsMatchingProviders = useMemo(
-    () => groupedModels.filter((m) => marketplaceModelMatchesFilters(m, null, selectedProvider)),
-    [groupedModels, selectedProvider],
+    () => groupedModels.filter((m) => marketplaceModelMatchesFilters(m, null, selectedProvider, selectedGroup)),
+    [groupedModels, selectedProvider, selectedGroup],
   );
 
   const typeCounts = useMemo(() => {
     const counts: Record<string | number, number> = {};
     types.forEach((t) => {
       counts[t.id] = groupedModels.filter((m) =>
-        marketplaceModelMatchesFilters(m, t.id, selectedProvider),
+        marketplaceModelMatchesFilters(m, t.id, selectedProvider, selectedGroup),
       ).length;
     });
     return counts;
-  }, [groupedModels, types, selectedProvider]);
+  }, [groupedModels, types, selectedProvider, selectedGroup]);
 
   const providerCounts = useMemo(() => {
     const counts: Record<string | number, number> = {};
     providers.forEach((p) => {
       counts[p.id] = groupedModels.filter((m) =>
-        marketplaceModelMatchesFilters(m, selectedType, p.id),
+        marketplaceModelMatchesFilters(m, selectedType, p.id, selectedGroup),
       ).length;
     });
     return counts;
-  }, [groupedModels, providers, selectedType]);
+  }, [groupedModels, providers, selectedType, selectedGroup]);
 
   const handleProviderToggle = (id: number | string) => {
     const nextProvider = selectedProvider !== null && String(selectedProvider) === String(id) ? null : id;
@@ -2457,13 +2494,14 @@ const ModelMarketplace: React.FC = () => {
     });
   };
 
-  const hasActiveFilters = selectedType !== null || selectedProvider !== null || !!searchKeyword.trim();
+  const hasActiveFilters = selectedType !== null || selectedProvider !== null || selectedGroup !== 'all' || !!searchKeyword.trim();
 
   const clearFilters = () => {
     patchMarketplaceParams({
       tab: 'models',
       type: null,
       provider: null,
+      group: null,
       q: null,
       closeModel: true,
     });
@@ -2531,7 +2569,8 @@ const ModelMarketplace: React.FC = () => {
 
   const formatMarketplacePrice = (price: number | string | undefined | null, discountModel?: MarketplaceModel, digits = 6) => {
     if (price === undefined || price === null || price === '') return '-';
-    const num = Number(price);
+    const rawNum = Number(price);
+    const num = !isNaN(rawNum) ? rawNum * activeGroupRatio : rawNum;
 
     const getRaw = (n: number) => {
       if (isNaN(n)) return String(price);
@@ -4222,7 +4261,7 @@ const ModelMarketplace: React.FC = () => {
                 overflow: 'hidden',
                 flexShrink: 0,
               }}
-              onClick={() => navigate('/dashboard')}
+              onClick={() => navigate(user ? '/dashboard' : '/home')}
             >
               <div
                 style={{
@@ -4413,7 +4452,7 @@ const ModelMarketplace: React.FC = () => {
                     overflow: 'hidden',
                     cursor: 'pointer'
                   }}
-                  onClick={() => navigate('/dashboard')}
+                  onClick={() => navigate(user ? '/dashboard' : '/home')}
                 >
                   {siteLogo ? (
                     <img src={siteLogo} alt="logo" style={{ width: 18, height: 18, objectFit: 'contain', flexShrink: 0 }} />
@@ -4605,6 +4644,36 @@ const ModelMarketplace: React.FC = () => {
                 {headerNavReady && (
                   <Button
                     type="text"
+                    href="/home"
+                    icon={
+                      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                        <path d="M12 3L3 10.2V20.5C3 20.8 3.2 21 3.5 21H9.5V14.5H14.5V21H20.5C20.8 21 21 20.8 21 20.5V10.2L12 3Z" fill={themeMode === 'light' ? '#b0b0b0' : '#555555'} />
+                        <path d="M12 3L21 10.2V11.2L12 4L3 11.2V10.2L12 3Z" fill={themeMode === 'light' ? '#757575' : '#9e9e9e'} />
+                      </svg>
+                    }
+                    style={{
+                      color: themeMode === 'light' ? '#1f2937' : '#fff',
+                      gap: 4,
+                      fontSize: 14,
+                      fontWeight: 500,
+                      height: screens.xs ? 34 : 40,
+                      width: screens.xs ? 34 : undefined,
+                      padding: screens.xs ? 0 : '0 10px 0 7px',
+                    }}
+                    onClick={(e) => {
+                      if (!e.metaKey && !e.ctrlKey) {
+                        e.preventDefault();
+                        navigate('/home');
+                      }
+                    }}
+                  >
+                    {!screens.xs && <span>{_t('menu.portal_home', '首页')}</span>}
+                  </Button>
+                )}
+
+                {headerNavReady && (
+                  <Button
+                    type="text"
                     href="/home/models"
                     icon={
                       <svg
@@ -4682,6 +4751,68 @@ const ModelMarketplace: React.FC = () => {
                       <span>{_t('menu.relay_api', 'API教程')}</span>
                     )}
                   </Button>
+                )}
+
+                {headerNavReady && screens.lg && (
+                  <>
+                    <Button
+                      type="text"
+                      href="/home/partners"
+                      style={{
+                        color: themeMode === 'light' ? '#1f2937' : '#fff',
+                        fontSize: 14,
+                        fontWeight: 500,
+                        height: 40,
+                        padding: '0 10px',
+                      }}
+                      onClick={(e) => {
+                        if (!e.metaKey && !e.ctrlKey) {
+                          e.preventDefault();
+                          navigate('/home/partners');
+                        }
+                      }}
+                    >
+                      <span>{_t('menu.partners', '生态合作')}</span>
+                    </Button>
+                    <Button
+                      type="text"
+                      href="/home/about"
+                      style={{
+                        color: themeMode === 'light' ? '#1f2937' : '#fff',
+                        fontSize: 14,
+                        fontWeight: 500,
+                        height: 40,
+                        padding: '0 10px',
+                      }}
+                      onClick={(e) => {
+                        if (!e.metaKey && !e.ctrlKey) {
+                          e.preventDefault();
+                          navigate('/home/about');
+                        }
+                      }}
+                    >
+                      <span>{_t('menu.about_us', '关于我们')}</span>
+                    </Button>
+                    <Button
+                      type="text"
+                      href="/home/contact"
+                      style={{
+                        color: themeMode === 'light' ? '#1f2937' : '#fff',
+                        fontSize: 14,
+                        fontWeight: 500,
+                        height: 40,
+                        padding: '0 10px',
+                      }}
+                      onClick={(e) => {
+                        if (!e.metaKey && !e.ctrlKey) {
+                          e.preventDefault();
+                          navigate('/home/contact');
+                        }
+                      }}
+                    >
+                      <span>{_t('menu.contact_us', '联系我们')}</span>
+                    </Button>
+                  </>
                 )}
               </div>
 
@@ -4943,7 +5074,7 @@ const ModelMarketplace: React.FC = () => {
                                 {tp('unavailable', 'Unavailable')}
                               </span>
                           )}
-                          {(selectedModel.variant_count || 0) > 1 && (
+                              {(selectedModel.variant_count || 0) > 1 && (
                             <span style={{
                               fontSize: 12, fontWeight: 500, lineHeight: '20px',
                               padding: '1px 8px', borderRadius: 4,
@@ -4954,6 +5085,14 @@ const ModelMarketplace: React.FC = () => {
                               {tp('pricing_count', { count: selectedModel.variant_count })}
                             </span>
                           )}
+                          {(selectedModel.groups || []).map((gName) => {
+                            const gm = groups.find((it) => it.name === gName);
+                            return (
+                              <Tag key={gName} color={gName === 'default' ? 'geekblue' : 'purple'} style={{ margin: 0 }}>
+                                {gm ? `${gm.display_name || gName} · ${gm.ratio_num}x` : gName}
+                              </Tag>
+                            );
+                          })}
                         </div>
                         {/* 服务商微徽章 */}
                         <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -5427,6 +5566,51 @@ const ModelMarketplace: React.FC = () => {
                   </Popover>
                 </div>
 
+                {/* 路由/计费分组横向筛选栏 */}
+                {groups.length > 0 && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: 13, color: c.text3, fontWeight: 500, marginRight: 4, whiteSpace: 'nowrap' }}>
+                      {tp('group', '路由分组')}
+                    </span>
+                    <button
+                      onClick={() => patchMarketplaceParams({ tab: 'models', group: null, closeModel: true })}
+                      style={{
+                        display: 'inline-flex', alignItems: 'center', gap: 6,
+                        padding: '4px 12px', borderRadius: 20, fontSize: 13,
+                        border: `1px solid ${selectedGroup === 'all' ? c.activeBorder : c.sortBorder}`,
+                        background: selectedGroup === 'all' ? c.activeBg : 'transparent',
+                        color: selectedGroup === 'all' ? c.active : c.text2,
+                        cursor: 'pointer', transition: 'all 0.2s', fontWeight: selectedGroup === 'all' ? 500 : 400,
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {tp('all_groups', '全部分组')}
+                    </button>
+                    {groups.map((g) => {
+                      const isActive = selectedGroup === g.name;
+                      return (
+                        <button
+                          key={g.name}
+                          onClick={() => patchMarketplaceParams({ tab: 'models', group: isActive ? null : g.name, closeModel: true })}
+                          style={{
+                            display: 'inline-flex', alignItems: 'center', gap: 6,
+                            padding: '4px 12px', borderRadius: 20, fontSize: 13,
+                            border: `1px solid ${isActive ? c.activeBorder : c.sortBorder}`,
+                            background: isActive ? c.activeBg : 'transparent',
+                            color: isActive ? c.active : c.text2,
+                            cursor: 'pointer', transition: 'all 0.2s', fontWeight: isActive ? 500 : 400,
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          <span>{g.display_name || g.name}</span>
+                          <span style={{ fontSize: 11, opacity: 0.78 }}>{g.ratio_num}x</span>
+                          <span style={{ fontSize: 11, opacity: 0.65 }}>{g.model_count}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
                 {/* 官方服务商横向筛选标签 */}
                 {providers.length > 0 && (
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 20, flexWrap: 'wrap' }}>
@@ -5652,6 +5836,18 @@ const ModelMarketplace: React.FC = () => {
                                     {renderCardPrice(model, true) || '—'}
                                   </div>
                                 </div>
+                                {Array.isArray(model.groups) && model.groups.length > 0 && (
+                                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                                    {model.groups.slice(0, 3).map((gName) => {
+                                      const gm = groups.find((it) => it.name === gName);
+                                      return (
+                                        <Tag key={gName} style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 5px' }}>
+                                          {gm?.display_name || gName}
+                                        </Tag>
+                                      );
+                                    })}
+                                  </div>
+                                )}
                               </div>
                             </div>
                           );
@@ -5799,6 +5995,14 @@ const ModelMarketplace: React.FC = () => {
                                     <span>{billingLabel}</span>
                                   </>
                                 )}
+                                {Array.isArray(model.groups) && model.groups.slice(0, 2).map((gName) => {
+                                  const gm = groups.find((it) => it.name === gName);
+                                  return (
+                                    <Tag key={gName} style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 5px' }}>
+                                      {gm?.display_name || gName}
+                                    </Tag>
+                                  );
+                                })}
                               </div>
                             </div>
                           </div>

@@ -52,6 +52,15 @@ func setupForwardTestDB(t *testing.T) *gorm.DB {
 			is_listed INTEGER NOT NULL DEFAULT 1,
 			is_active INTEGER NOT NULL DEFAULT 1,
 			sort_order INTEGER NOT NULL DEFAULT 0,
+			uid INTEGER NOT NULL DEFAULT 0,
+			mid TEXT NOT NULL DEFAULT '',
+			original_id TEXT NOT NULL DEFAULT '',
+			provider_id INTEGER NOT NULL DEFAULT 0,
+			api_provider_id INTEGER NOT NULL DEFAULT 0,
+			type_id INTEGER NOT NULL DEFAULT 0,
+			feature_attributes TEXT NOT NULL DEFAULT '[]',
+			remark TEXT NOT NULL DEFAULT '',
+			group_ratios_json TEXT NOT NULL DEFAULT '{}',
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 		)`,
@@ -237,4 +246,62 @@ func TestResolverConcurrentStampedeAndZeroValue(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+func TestResolveForChannelModelCategoryGuard(t *testing.T) {
+	db := setupForwardTestDB(t)
+	ctx := t.Context()
+
+	chatRule := ForwardRule{
+		EID:        "12001",
+		Name:       "Chat Anthropic",
+		Category:   "聊天",
+		IsActive:   1,
+		ConfigJSON: `{"target_type":"anthropic","auth_type":"x-api-key","path_rewrite":{"old":"/v1/chat/completions","new":"/v1/messages"}}`,
+	}
+	imgRule := ForwardRule{
+		EID:        "12002",
+		Name:       "Volcengine Image",
+		Category:   "图片",
+		IsActive:   1,
+		ConfigJSON: `{"target_type":"volcengine_image","auth_type":"bearer","path_rewrite":{"old":"/v1/images/generations","new":"/api/v3/images/generations"}}`,
+	}
+	wrapperRule := ForwardRule{
+		EID:        "12003",
+		Name:       "Wrapper Passthrough",
+		Category:   "封装",
+		IsActive:   1,
+		ConfigJSON: `{"target_type":"openai","auth_type":"bearer","path_passthrough":["/v1/chat/completions","/v1/images/generations"]}`,
+	}
+	for _, r := range []*ForwardRule{&chatRule, &imgRule, &wrapperRule} {
+		if err := db.Create(r).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Exec(
+		`INSERT INTO model_rule_bindings (model, display_name, billing_rule_id, forward_rule_ids, is_listed, is_active) VALUES (?, ?, 0, ?, 1, 1)`,
+		"multi-modal-m", "Multi Modal", fmt.Sprintf("[%d,%d]", chatRule.ID, imgRule.ID),
+	).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	res := NewResolver(time.Minute)
+
+	// Matching category hits the channel-model override directly.
+	gotImg, err := res.ResolveForChannelModel(ctx, db, imgRule.ID, 0, "multi-modal-m", "图片", "/v1/images/generations")
+	if err != nil || gotImg == nil || gotImg.EID != "12002" {
+		t.Fatalf("expected matching category image override 12002, got %+v err=%v", gotImg, err)
+	}
+
+	// Mismatched category (图片 override on 聊天 request) falls back cleanly to model's 聊天 rule.
+	gotChatFallback, err := res.ResolveForChannelModel(ctx, db, imgRule.ID, 0, "multi-modal-m", "聊天", "/v1/chat/completions")
+	if err != nil || gotChatFallback == nil || gotChatFallback.EID != "12001" {
+		t.Fatalf("expected mismatched category to fall back to chat rule 12001, got %+v err=%v", gotChatFallback, err)
+	}
+
+	// Wrapper category ("封装") applies across modalities.
+	gotWrapper, err := res.ResolveForChannelModel(ctx, db, wrapperRule.ID, 0, "multi-modal-m", "聊天", "/v1/chat/completions")
+	if err != nil || gotWrapper == nil || gotWrapper.EID != "12003" {
+		t.Fatalf("expected 封装 wrapper override 12003 to apply on chat request, got %+v err=%v", gotWrapper, err)
+	}
 }

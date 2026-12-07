@@ -17,8 +17,9 @@ $Root    = Split-Path -Parent $PSScriptRoot
 $CoreDir = Join-Path $Root 'core'
 $WebDir  = Join-Path $Root 'web-react'
 $RunDir  = Join-Path $Root '.cache\dev-local'
-$CoreExe = Join-Path $RunDir 'laiai-core.exe'
-$PidFile = Join-Path $RunDir 'pids.json'
+$CoreExe    = Join-Path $RunDir 'laiai-core.exe'
+$MigrateExe = Join-Path $RunDir 'laiai-migrate.exe'
+$PidFile    = Join-Path $RunDir 'pids.json'
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
 
 $EnvLocal = Join-Path $Root '.env.local'
@@ -41,7 +42,9 @@ function Stop-Dev {
         foreach ($id in @($p.core, $p.web)) {
             if ($id) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue; & cmd.exe /c "taskkill /PID $id /T /F >nul 2>nul" }
         }
-        Remove-Item $PidFile -Force
+        if (Test-Path $PidFile) {
+            Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
+        }
     }
     Write-Host '已停止前后端进程（PostgreSQL 容器保持运行）'
 }
@@ -96,12 +99,15 @@ if (-not (Test-PgReady)) {
     }
 }
 
-# 2. 后端
-if ($Rebuild -or -not (Test-Path $CoreExe)) {
+# 2. 后端（含自动迁移）
+if ($Rebuild -or -not (Test-Path $CoreExe) -or -not (Test-Path $MigrateExe)) {
     Write-Host '编译后端 ...'
     $env:GOPROXY = 'https://goproxy.cn,direct'
     Push-Location $CoreDir
-    try { & go build -tags=sonic -o $CoreExe ./cmd/core; if ($LASTEXITCODE -ne 0) { throw 'go build 失败' } }
+    try {
+        & go build -tags=sonic -o $CoreExe ./cmd/core; if ($LASTEXITCODE -ne 0) { throw 'go build core 失败' }
+        & go build -tags=sonic -o $MigrateExe ./cmd/migrate; if ($LASTEXITCODE -ne 0) { throw 'go build migrate 失败' }
+    }
     finally { Pop-Location }
 }
 if (-not $env:LAIAI_LISTEN_ADDR)     { $env:LAIAI_LISTEN_ADDR     = "127.0.0.1:$ApiPort" }
@@ -109,6 +115,7 @@ if (-not $env:LAIAI_DSN)             { $env:LAIAI_DSN             = 'postgres://
 if (-not $env:LAIAI_AUTH_SECRET)     { $env:LAIAI_AUTH_SECRET     = 'laiai-v2-dev-preview-auth-secret-key-2026' }
 if (-not $env:LAIAI_DATA_KEYS)       { $env:LAIAI_DATA_KEYS       = 'k1:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=' }
 if (-not $env:LAIAI_DATA_KEY_ACTIVE) { $env:LAIAI_DATA_KEY_ACTIVE = 'k1' }
+& $MigrateExe -dir (Join-Path $Root 'migrations'); if ($LASTEXITCODE -ne 0) { throw 'migrate 失败' }
 $core = Start-Process -FilePath $CoreExe -WorkingDirectory $CoreDir -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput (Join-Path $RunDir 'core.out.log') -RedirectStandardError (Join-Path $RunDir 'core.err.log')
 

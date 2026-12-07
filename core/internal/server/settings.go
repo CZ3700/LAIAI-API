@@ -157,7 +157,10 @@ func (s *Server) WarmCaches(ctx context.Context) error {
 	s.settingsCache.mu.Lock()
 	s.settingsCache.enabled = true
 	s.settingsCache.mu.Unlock()
-	return s.refreshSettingsCache(ctx)
+	if err := s.refreshSettingsCache(ctx); err != nil {
+		return err
+	}
+	return s.EnsureRoutingNormalizedBackfill(ctx)
 }
 
 func (s *Server) refreshSettingsCache(ctx context.Context) error {

@@ -69,6 +69,15 @@ CREATE TABLE model_rule_bindings (
     is_listed INTEGER NOT NULL DEFAULT 1,
     is_active INTEGER NOT NULL DEFAULT 1,
     sort_order INTEGER NOT NULL DEFAULT 0,
+    uid INTEGER NOT NULL DEFAULT 0,
+    mid TEXT NOT NULL DEFAULT '',
+    original_id TEXT NOT NULL DEFAULT '',
+    provider_id INTEGER NOT NULL DEFAULT 0,
+    api_provider_id INTEGER NOT NULL DEFAULT 0,
+    type_id INTEGER NOT NULL DEFAULT 0,
+    feature_attributes TEXT NOT NULL DEFAULT '[]',
+    remark TEXT NOT NULL DEFAULT '',
+    group_ratios_json TEXT NOT NULL DEFAULT '{}',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
@@ -102,7 +111,72 @@ CREATE TABLE channels (
     base_url TEXT NOT NULL DEFAULT '',
     models TEXT NOT NULL DEFAULT '',
     status INTEGER NOT NULL DEFAULT 1,
-    owner_org_id INTEGER NOT NULL DEFAULT 0
+    owner_org_id INTEGER NOT NULL DEFAULT 0,
+    raw_provider_type TEXT NOT NULL DEFAULT '',
+    preset_id INTEGER NOT NULL DEFAULT 0,
+    group_aid TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    default_forward_rule_id INTEGER NOT NULL DEFAULT 0,
+    user_groups_csv TEXT NOT NULL DEFAULT '',
+    exclude_user_groups_csv TEXT NOT NULL DEFAULT '',
+    config_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE group_ratios (
+    name TEXT PRIMARY KEY,
+    ratio NUMERIC NOT NULL DEFAULT 1,
+    display_name TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    is_public INTEGER NOT NULL DEFAULT 1,
+    status INTEGER NOT NULL DEFAULT 1,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    allowed_levels_json TEXT NOT NULL DEFAULT '[]',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE service_group_grants (
+    org_id INTEGER NOT NULL,
+    group_name TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (org_id, group_name)
+);
+CREATE TABLE channel_groups (
+    channel_id INTEGER NOT NULL,
+    group_name TEXT NOT NULL,
+    priority_override INTEGER,
+    status INTEGER NOT NULL DEFAULT 1,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (channel_id, group_name)
+);
+CREATE TABLE channel_models (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id INTEGER NOT NULL,
+    model TEXT NOT NULL,
+    model_uid INTEGER NOT NULL DEFAULT 0,
+    upstream_model TEXT NOT NULL DEFAULT '',
+    forward_rule_id INTEGER NOT NULL DEFAULT 0,
+    billing_rule_id INTEGER NOT NULL DEFAULT 0,
+    weight_override INTEGER NOT NULL DEFAULT 0,
+    res_mapping_json TEXT NOT NULL DEFAULT '{}',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (channel_id, model)
+);
+CREATE TABLE model_classifications (
+    id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    name_en TEXT NOT NULL DEFAULT '',
+    logo TEXT NOT NULL DEFAULT '',
+    remark TEXT NOT NULL DEFAULT '',
+    default_features TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    is_system INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (kind, id)
 );
 `
 

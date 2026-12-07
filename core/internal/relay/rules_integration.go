@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/laiai/laiai-next/core/internal/forward"
+	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/shopspring/decimal"
 )
@@ -75,6 +77,125 @@ func (r *Relay) cachedBillingRule(model string) (*pricing.ModelRuleBinding, *pri
 		return nil, nil
 	}
 	return res.Binding, res.Rule
+}
+
+func (r *Relay) cachedBillingRuleByID(id uint64) *pricing.BillingRule {
+	if id == 0 || r == nil || r.DB == nil {
+		return nil
+	}
+	if r.billingRulesByID == nil {
+		rule, err := pricing.ResolveBillingRuleByIDContext(context.Background(), r.DB, id)
+		if err != nil {
+			if !isMissingRuleTableErr(err) && r.Log != nil {
+				r.Log.Warn("billing rule id lookup failed", "rule_id", id, "err", err)
+			}
+			return nil
+		}
+		return rule
+	}
+	rule, err := r.billingRulesByID.getOrLoad(id, func() (*pricing.BillingRule, error) {
+		res, err := pricing.ResolveBillingRuleByIDContext(context.Background(), r.DB, id)
+		if err != nil {
+			if isMissingRuleTableErr(err) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		return res, nil
+	})
+	if err != nil {
+		if r.Log != nil {
+			r.Log.Warn("billing rule id lookup failed", "rule_id", id, "err", err)
+		}
+		return nil
+	}
+	return rule
+}
+
+func (r *Relay) resolveBillingRuleForChannel(ch *Channel, model string) (*pricing.ModelRuleBinding, *pricing.BillingRule) {
+	binding, baseRule := r.cachedBillingRule(model)
+	if ch != nil {
+		if overID := ch.ModelBillingRuleID(model); overID > 0 {
+			if overRule := r.cachedBillingRuleByID(overID); overRule != nil {
+				return binding, overRule
+			}
+		}
+	}
+	return binding, baseRule
+}
+
+func (r *Relay) peekHoldBillingRule(ctx context.Context, key *identity.APIKey, model string) (*pricing.ModelRuleBinding, *pricing.BillingRule) {
+	if key != nil && model != "" {
+		if ch, err := r.PickRoutedChannel(ctx, key, model, 0, nil, nil); err == nil && ch != nil {
+			return r.resolveBillingRuleForChannel(ch, model)
+		}
+	}
+	return r.cachedBillingRule(model)
+}
+
+func (r *Relay) settleBillingContext(
+	ch *Channel,
+	model string,
+	holdRule *pricing.BillingRule,
+	holdTimeMult decimal.Decimal,
+	price *ModelPrice,
+	inv *invocation.Invocation,
+) (*pricing.ModelRuleBinding, *pricing.BillingRule, *ModelPrice, decimal.Decimal) {
+	winBinding, winRule := r.resolveBillingRuleForChannel(ch, model)
+	if winRule != nil {
+		tm := holdTimeMult
+		if holdRule == nil || winRule.ID != holdRule.ID {
+			tm = pricing.ResolveTimeMultiplierAt(winRule, r.Now(), cstZone)
+		}
+		if inv != nil {
+			inv.BillingRulePID = winRule.PID
+		}
+		return winBinding, winRule, price, tm
+	}
+	if price == nil {
+		if p, err := r.cachedPrice(model); err == nil {
+			price = p
+		}
+	}
+	if price == nil && holdRule != nil {
+		return winBinding, holdRule, nil, holdTimeMult
+	}
+	if inv != nil {
+		inv.BillingRulePID = ""
+	}
+	return winBinding, nil, price, holdTimeMult
+}
+
+// resolveForwardRuleForChannel resolves forward rules using 4-tier hierarchy:
+// channel_models.forward_rule_id > channels.default_forward_rule_id > model_rule_bindings.forward_rule_ids.
+func (r *Relay) resolveForwardRuleForChannel(ctx context.Context, ch *Channel, model, category, reqPath string) *forward.ResolvedForward {
+	if r.Forward == nil || model == "" {
+		return nil
+	}
+	if ch == nil {
+		return r.resolveForwardRule(ctx, model, category, reqPath)
+	}
+	fwd, err := r.Forward.ResolveForChannelModel(ctx, r.DB, ch.ModelForwardRuleID(model), ch.DefaultForwardRuleID, model, category, reqPath)
+	if err != nil {
+		if !isMissingRuleTableErr(err) {
+			r.Log.Warn("channel forward rule resolve failed", "channel", ch.ID, "model", model, "err", err)
+		}
+		return nil
+	}
+	return fwd
+}
+
+// ResolveUpstreamModel applies precedence: channel model/sub mapping > model_rule_bindings.model_alias > model.
+func (r *Relay) ResolveUpstreamModel(ch *Channel, model string) string {
+	if ch != nil {
+		if up := ch.UpstreamModel(model); up != "" && up != model {
+			return up
+		}
+	}
+	if b, _ := r.cachedBillingRule(model); b != nil && strings.TrimSpace(b.ModelAlias) != "" {
+		return strings.TrimSpace(b.ModelAlias)
+	}
+	return model
 }
 
 // resolveForwardRule 查 model_rule_bindings 关联的 forward_rules 并按入站路径评分匹配。

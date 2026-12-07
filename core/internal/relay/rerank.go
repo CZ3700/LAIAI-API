@@ -11,7 +11,6 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
-	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/pricing"
@@ -63,14 +62,13 @@ func countRerankTokens(query string, documents []any, rawLen int) int64 {
 
 func (r *Relay) HandleRerank(c *gin.Context) {
 	t0 := r.Now()
-	rdb := r.DB.WithContext(c.Request.Context())
 
 	rawKey := ExtractAPIKey(c)
 	if rawKey == "" {
 		relayErr(c, http.StatusUnauthorized, "missing api key")
 		return
 	}
-	key, err := identity.VerifyKey(rdb, rawKey, r.Now())
+	key, err := r.VerifyAPIKey(c.Request.Context(), rawKey)
 	if err != nil {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
@@ -122,14 +120,12 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 	}
 	inv.Model = req.Model
 
-	binding, bRule := r.cachedBillingRule(req.Model)
-	fwd := r.resolveForwardRule(c.Request.Context(), req.Model, inferInboundCategory(c.Request.URL.Path), c.Request.URL.Path)
-	if fwd != nil {
-		inv.ForwardRuleEID = fwd.EID
-	}
+	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, req.Model)
+	reqCat := inferInboundCategory(c.Request.URL.Path)
+	reqPath := c.Request.URL.Path
 
 	estIn := countRerankTokens(query, docs, len(body))
-	groupRatio := r.cachedRatio(key.OrgID, req.Model)
+	groupRatio := r.prepareGroupRatio(key, inv, req.Model)
 	timeMult := decimal.NewFromInt(1)
 	var price *ModelPrice
 	var holdAmount decimal.Decimal
@@ -166,7 +162,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		relayErr(c, http.StatusInternalServerError, "billing error")
 		return
 	}
-	if !identity.ReserveKeyQuota(r.DB, key.ID, holdAmount) {
+	if !r.reserveKeyQuota(key, holdAmount) {
 		r.release(hold.ID)
 		finish(invocation.StatusInsufficientBalance, http.StatusPaymentRequired, "api key quota exceeded")
 		relayErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
@@ -175,13 +171,19 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 	quotaSettled := false
 	defer func() {
 		if !quotaSettled {
-			_ = identity.AddKeyUsageSigned(r.DB, key.ID, holdAmount.Neg())
+			r.releaseKeyQuotaReservation(key, holdAmount)
 		}
 	}()
 
 	// 换渠道重试（Adapter contract v2 第二期：统一 forwardWithFailover）
 	build := func(ctx context.Context, ch *Channel, credential string) (*http.Request, error) {
-		upBody, _ := mappedRawBody(ch, body, req.Model) // 模型映射（0009）
+		fwd := r.resolveForwardRuleForChannel(ctx, ch, req.Model, reqCat, reqPath)
+		if fwd != nil {
+			inv.ForwardRuleEID = fwd.EID
+		} else {
+			inv.ForwardRuleEID = ""
+		}
+		upBody, _ := r.mappedRawBodyFor(ch, body, req.Model) // 模型映射（0009 + model_alias）
 		upReq, berr := buildForwardModeRequest(ctx, ch, fwd, credential, "application/json", upBody, func() (*http.Request, error) {
 			url, ah, av, uerr := rerankUpstreamURL(ch, credential)
 			if uerr != nil {
@@ -256,6 +258,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 	c.Data(http.StatusOK, "application/json", raw)
 
 	byok := r.byokFactor(ch, key.OrgID)
+	binding, bRule, price, timeMult = r.settleBillingContext(ch, req.Model, bRule, timeMult, price, inv)
 	var actual decimal.Decimal
 	if bRule != nil {
 		actual, _ = computeInputTokenRuleActual(binding, bRule, inTokens, groupRatio, byok, timeMult)
@@ -263,7 +266,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		actual = price.ChatCost(inTokens, 0, 0).Mul(groupRatio).Mul(byok).Round(8) // BYOK 费率（0044，非 BYOK=1）
 	}
 	defer func() {
-		_ = identity.AddKeyUsageSigned(r.DB, key.ID, actual.Sub(holdAmount))
+		r.settleKeyQuota(context.Background(), key, holdAmount, actual)
 		quotaSettled = true
 	}()
 	reason := fmt.Sprintf("rerank model=%s in=%d ×%s", req.Model, inTokens, groupRatio)

@@ -32,14 +32,16 @@ func mjResp(c *gin.Context, code int, description, result string) {
 // authKeyMJ：mj-api-secret 头优先（方言标准），回退 Bearer。
 func (s *Service) authKeyMJ(c *gin.Context) (*identity.APIKey, bool) {
 	if secret := c.GetHeader("mj-api-secret"); secret != "" {
-		key, err := identity.VerifyKey(s.DB, secret, s.Now())
-		if err != nil {
-			taskErr(c, http.StatusUnauthorized, "invalid api key")
-			return nil, false
-		}
-		return key, true
+		return s.authRawKey(c, secret, false)
 	}
 	return s.authKey(c)
+}
+
+func (s *Service) authKeyMJFresh(c *gin.Context) (*identity.APIKey, bool) {
+	if secret := c.GetHeader("mj-api-secret"); secret != "" {
+		return s.authRawKey(c, secret, true)
+	}
+	return s.authKeyFresh(c)
 }
 
 // HandleMJSubmit：POST /mj/submit/:action。
@@ -92,7 +94,7 @@ func (s *Service) HandleMJSubmit(c *gin.Context) {
 		pinChannel = ref.ChannelID
 	}
 	t, err := s.Submit(c.Request.Context(), SubmitInput{
-		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID,
+		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, GroupName: key.GroupName,
 		Model: model, Params: params, PinChannelID: pinChannel,
 	})
 	var rejected *UpstreamRejectedError
@@ -118,7 +120,7 @@ func (s *Service) HandleMJSubmit(c *gin.Context) {
 // HandleMJFetch：GET /mj/task/:id/fetch。上游实时透传（保 buttons/progress 等全量字段，
 // MJ 客户端交互依赖），id 字段改写为平台 id；上游不可达/未提交时按任务行合成兜底。
 func (s *Service) HandleMJFetch(c *gin.Context) {
-	key, ok := s.authKeyMJ(c)
+	key, ok := s.authKeyMJFresh(c)
 	if !ok {
 		return
 	}
@@ -206,7 +208,7 @@ func mjTaskShape(t *Task) map[string]any {
 
 // HandleMJList：POST /mj/task/list-by-condition {ids:[...]}。DB 合成（不放大上游），上限 30。
 func (s *Service) HandleMJList(c *gin.Context) {
-	key, ok := s.authKeyMJ(c)
+	key, ok := s.authKeyMJFresh(c)
 	if !ok {
 		return
 	}
@@ -236,7 +238,7 @@ func (s *Service) HandleMJList(c *gin.Context) {
 // HandleMJImage：GET /mj/image/:id——产物图同源代理（Discord CDN 部分区域不可达/防混合内容，
 // 与视频 content 代理同款 SSRF 守卫）。仅 succeeded 且有直链的任务。
 func (s *Service) HandleMJImage(c *gin.Context) {
-	key, ok := s.authKeyMJ(c)
+	key, ok := s.authKeyMJFresh(c)
 	if !ok {
 		return
 	}

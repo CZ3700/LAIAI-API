@@ -10,7 +10,7 @@ import { useNavigate, useLocation, useParams, useSearchParams, Navigate } from '
 import request from '../../utils/request';
 import { localizeFeatureTag } from '../../utils/language';
 import useSettingsStore from '../../store/settings';
-import type { Channel, ChannelCategory } from '../../types';
+import type { Channel, ChannelCategory, ServiceGroup } from '../../types';
 import { useThemeStore } from '../../store/theme';
 import ChannelCategoryManager from '../../components/Channels/ChannelCategoryManager';
 import { ChannelBillingSimulator } from './components/ChannelBillingSimulator';
@@ -354,7 +354,7 @@ const Channels: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
   const screens = useBreakpoint();
   const [isExcludeMode, setIsExcludeMode] = useState(false);
-  const [activeRightPanel, setActiveRightPanel] = useState<'models' | 'levels' | 'mapping' | 'presets'>('models');
+  const [activeRightPanel, setActiveRightPanel] = useState<'models' | 'levels' | 'protocol' | 'mapping' | 'presets'>('models');
   const [presetSearchText, setPresetSearchText] = useState('');
   /** 选择上游渠道 / 高可用绑定物理上游：全部 | 激活 | 禁用 */
   const [upstreamStatusFilter, setUpstreamStatusFilter] = useState<'all' | 1 | 0>('all');
@@ -388,6 +388,15 @@ const Channels: React.FC = () => {
   const [probeCustomUrl, setProbeCustomUrl] = useState('');
   const [probeCustomKey, setProbeCustomKey] = useState('');
   const [modelSelectorRefreshKey, setModelSelectorRefreshKey] = useState(0);
+  const [forwardRules, setForwardRules] = useState<any[]>([]);
+  const [billingRules, setBillingRules] = useState<any[]>([]);
+  const [modelForwardRulesState, setModelForwardRulesState] = useState<Record<string, number>>({});
+  const [modelBillingRulesState, setModelBillingRulesState] = useState<Record<string, number>>({});
+  const [probedOverrides, setProbedOverrides] = useState<Record<string, { forward_rule_id?: number; target_model_id?: string }>>({});
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [groupSaving, setGroupSaving] = useState(false);
+  const [editingGroupName, setEditingGroupName] = useState<string | null>(null);
+  const [groupForm] = Form.useForm();
 
   // 快速编辑上游渠道在当前渠道分组下的优先级、权重
   const [quickEditModalOpen, setQuickEditModalOpen] = useState(false);
@@ -749,10 +758,52 @@ const Channels: React.FC = () => {
 
   const fetchUserLevels = async () => {
     try {
+      const resp = await (request.get('/groups') as unknown as Promise<{ data?: ServiceGroup[] }>);
+      const list = Array.isArray(resp?.data) ? resp.data : [];
+      if (list.length > 0) {
+        setAvailableUserLevels(
+          list.map((g, idx) => ({
+            id: g.name,
+            ulid_num: idx + 1,
+            name: g.display_name || g.name,
+            group_key: g.name,
+            description: g.description || '',
+            is_public: g.is_public,
+            status: g.status,
+            discount: Number(g.ratio_num ?? g.ratio ?? 1),
+            ratio: g.ratio,
+            sort_order: g.sort_order ?? 0,
+            is_default: g.is_default ? 1 : 0,
+          })),
+        );
+        return;
+      }
+    } catch { /* fallback to /user_levels */ }
+    try {
       const resp = await (request.get('/user_levels') as unknown as Promise<{ data: any[] }>);
       setAvailableUserLevels(resp.data || []);
     } catch (e) {
       console.error(e);
+    }
+  };
+
+  const fetchForwardRules = async () => {
+    try {
+      const resp = await (request.get('/forward-rules') as unknown as Promise<any>);
+      const list = Array.isArray(resp) ? resp : (Array.isArray(resp?.data) ? resp.data : (Array.isArray(resp?.rules) ? resp.rules : []));
+      setForwardRules(list);
+    } catch {
+      setForwardRules([]);
+    }
+  };
+
+  const fetchBillingRules = async () => {
+    try {
+      const resp = await (request.get('/billing-rules') as unknown as Promise<any>);
+      const list = Array.isArray(resp) ? resp : (Array.isArray(resp?.data) ? resp.data : (Array.isArray(resp?.rules) ? resp.rules : []));
+      setBillingRules(list);
+    } catch {
+      setBillingRules([]);
     }
   };
 
@@ -805,9 +856,10 @@ const Channels: React.FC = () => {
     const idStr = String(rawKey ?? '').trim();
     const lv = availableUserLevels.find(
       (l: any) =>
+        String(l.group_key || '') === idStr ||
         String(l.id) === idStr ||
-        String(l.id).padStart(4, '0') === idStr ||
-        l.group_key === idStr ||
+        String(l.ulid_num ?? l.id) === idStr ||
+        String(l.ulid_num ?? l.id).padStart(4, '0') === idStr ||
         l.name === idStr,
     );
     const isNumeric = /^\d+$/.test(idStr);
@@ -827,7 +879,7 @@ const Channels: React.FC = () => {
         discountText: '',
       };
     }
-    const ulid = String(lv.id).padStart(4, '0');
+    const ulid = String(lv.ulid_num ?? lv.id).padStart(4, '0');
     const v = lv.discount_type ?? 0;
     const mask = v >= 16 ? (v & 15) : (v === 1 ? 6 : v === 2 ? 3 : 15);
     const hasLevelDisc = (mask & 1) !== 0;
@@ -839,7 +891,7 @@ const Channels: React.FC = () => {
       isDisabled,
       hasLevelDisc,
       ulid,
-      isNumeric: true,
+      isNumeric: /^\d+$/.test(String(lv.ulid_num ?? lv.id)),
       name: lv.name,
       tagText: isDisabled ? `${lv.name} (已禁用)` : lv.name,
       statusTag,
@@ -855,12 +907,13 @@ const Channels: React.FC = () => {
       if (!key) continue;
       const match = levelsList.find(
         (l: any) =>
+          String(l.group_key || '') === key ||
           String(l.id) === key ||
-          String(l.id).padStart(4, '0') === key ||
-          l.group_key === key ||
+          String(l.ulid_num ?? l.id) === key ||
+          String(l.ulid_num ?? l.id).padStart(4, '0') === key ||
           l.name === key,
       );
-      const resolved = match ? String(match.id) : key;
+      const resolved = match ? String(match.group_key || match.id) : key;
       if (!out.includes(resolved)) out.push(resolved);
     }
     return out;
@@ -1249,6 +1302,8 @@ const Channels: React.FC = () => {
     fetchModels();
     fetchUnlistedModels();
     fetchUserLevels();
+    fetchForwardRules();
+    fetchBillingRules();
     fetchPresets();
     fetchCategories();
     fetchPluginsAndPools();
@@ -1314,6 +1369,8 @@ const Channels: React.FC = () => {
     setShowMapping(false);
     setActiveMappingInputs([]);
     setModelMappingState({});
+    setModelForwardRulesState({});
+    setModelBillingRulesState({});
     setHaModelMappingState({});
     setResModelMappingState({});
     setExpandedHaModels([]);
@@ -1353,6 +1410,7 @@ const Channels: React.FC = () => {
         weekly_quota_limit: -1,
         monthly_quota_limit: -1,
         preset_id: null,
+        default_forward_rule_id: 0,
         model_mapping: {},
         models: [],
         level_select: [],
@@ -1401,7 +1459,7 @@ const Channels: React.FC = () => {
 
     const rawLevelIds = (record.exclude_user_groups && record.exclude_user_groups.length > 0)
       ? record.exclude_user_groups
-      : (record.user_groups || []);
+      : ((record.groups && record.groups.length > 0) ? record.groups : (record.user_groups || []));
     const levelIds = normalizeLevelIds(rawLevelIds, availableUserLevels);
 
     // Sync refs (reliable source of truth for save)
@@ -1409,6 +1467,9 @@ const Channels: React.FC = () => {
     levelsRef.current = levelIds;
     categoryIdRef.current = record.category_id || null;
     setChannelModelMids(modelsForForm);
+    setModelForwardRulesState(record.model_forward_rules || {});
+    setModelBillingRulesState(record.model_billing_rules || {});
+    form.setFieldsValue({ default_forward_rule_id: record.default_forward_rule_id || 0 });
 
     const hasMapping = !isHaRecord && Object.values(mapping).some(v => v && String(v).trim());
     setShowMapping(hasMapping);
@@ -1756,6 +1817,16 @@ const Channels: React.FC = () => {
       });
       const list = Array.isArray(resp?.data) ? resp.data : [];
       setProbedModels(list);
+      const nextOverrides: Record<string, { forward_rule_id?: number; target_model_id?: string }> = {};
+      for (const m of list) {
+        if (m?.model_id) {
+          nextOverrides[m.model_id] = {
+            forward_rule_id: m.suggested_forward_rule_id || undefined,
+            target_model_id: '',
+          };
+        }
+      }
+      setProbedOverrides(nextOverrides);
       setProbeSourceInfo({ baseUrl: resp?.detected_base_url, source: resp?.source });
       setSelectedProbedIds(list.filter((m: any) => !m.exists).map((m: any) => m.model_id));
       if (list.length === 0) {
@@ -1796,21 +1867,36 @@ const Channels: React.FC = () => {
     try {
       const resp: any = await request.post('/channels/import-probed-models', {
         channel_id: bindToChannel && editingChannel?.id ? editingChannel.id : undefined,
-        models: chosen.map((m) => ({
-          model_id: m.model_id,
-          name: m.name || m.model_id,
-          vendor_name: m.vendor_name || '',
-          provider_id: m.provider_id || 0,
-          type_id: m.type_id || 0,
-          features: Array.isArray(m.default_features) ? m.default_features : [],
-          billing_rule_id: m.suggested_billing_rule_id || 0,
-          forward_rule_id: m.suggested_forward_rule_id || 0,
-          input_usd_per_1m: m.input_usd_per_1m || 0,
-          output_usd_per_1m: m.output_usd_per_1m || 0,
-          fixed_usd: m.fixed_usd || 0,
-        })),
+        models: chosen.map((m) => {
+          const ov = probedOverrides[m.model_id] || {};
+          return {
+            model_id: m.model_id,
+            target_model_id: (ov.target_model_id || '').trim() || undefined,
+            name: (ov.target_model_id || '').trim() || m.name || m.model_id,
+            vendor_name: m.vendor_name || '',
+            provider_id: m.provider_id || 0,
+            type_id: m.type_id || 0,
+            features: Array.isArray(m.default_features) ? m.default_features : [],
+            billing_rule_id: m.suggested_billing_rule_id || 0,
+            forward_rule_id: ov.forward_rule_id ?? m.suggested_forward_rule_id ?? 0,
+            input_usd_per_1m: m.input_usd_per_1m || 0,
+            output_usd_per_1m: m.output_usd_per_1m || 0,
+            fixed_usd: m.fixed_usd || 0,
+          };
+        }),
       });
       const returnedModels = Array.isArray(resp?.models) ? resp.models : [];
+      if (bindToChannel && returnedModels.length > 0) {
+        setModelForwardRulesState((prev) => {
+          const next = { ...prev };
+          for (const rm of returnedModels) {
+            if (rm?.model_id && Number(rm?.forward_rule_id) > 0) {
+              next[String(rm.model_id)] = Number(rm.forward_rule_id);
+            }
+          }
+          return next;
+        });
+      }
       setModelSelectorRefreshKey((k) => k + 1);
       await fetchModels();
       if (bindToChannel && returnedModels.length > 0) {
@@ -1986,6 +2072,39 @@ const Channels: React.FC = () => {
           ...(hasUpstreamOverrides ? { upstream_overrides: cleanedUpstreamOverrides } : {}),
         };
 
+    const canonicalGroups = reliableLevels
+      .map((lvKey: string) => {
+        const m = availableUserLevels.find(
+          (l: any) =>
+            String(l.group_key || '') === String(lvKey) ||
+            String(l.id) === String(lvKey) ||
+            String(l.ulid_num ?? l.id).padStart(4, '0') === String(lvKey),
+        );
+        return String(m?.group_key || lvKey).trim();
+      })
+      .filter(Boolean);
+
+    const finalModelForwardRules: Record<string, number> = {};
+    const finalModelBillingRules: Record<string, number> = {};
+    const selectedModelIds = new Set(
+      reliableModels.map((val: string) => {
+        const m = availableModels.find((item) => String(item.mid) === String(val) || String(item.model_id) === String(val));
+        return String(m?.model_id || val);
+      }),
+    );
+    for (const [mKey, ruleId] of Object.entries(modelForwardRulesState)) {
+      const numRule = Number(ruleId || 0);
+      if (numRule > 0 && selectedModelIds.has(mKey)) {
+        finalModelForwardRules[mKey] = numRule;
+      }
+    }
+    for (const [mKey, ruleId] of Object.entries(modelBillingRulesState)) {
+      const numRule = Number(ruleId || 0);
+      if (numRule > 0 && selectedModelIds.has(mKey)) {
+        finalModelBillingRules[mKey] = numRule;
+      }
+    }
+
     const data = {
       ...values,
       name,
@@ -1998,8 +2117,12 @@ const Channels: React.FC = () => {
             ? 'comfyui'
             : (values.provider_type || 'custom'),
       model_mapping: finalMapping,
-      user_groups: isExcludeMode ? [] : reliableLevels,
-      exclude_user_groups: isExcludeMode ? reliableLevels : [],
+      groups: isExcludeMode ? [] : canonicalGroups,
+      user_groups: isExcludeMode ? [] : canonicalGroups,
+      exclude_user_groups: isExcludeMode ? canonicalGroups : [],
+      default_forward_rule_id: Number(values.default_forward_rule_id || 0),
+      model_forward_rules: finalModelForwardRules,
+      model_billing_rules: finalModelBillingRules,
       config: finalConfig,
       sort_order: values.sort_order || 0,
       category_id: reliableCategoryId,
@@ -4413,7 +4536,7 @@ const Channels: React.FC = () => {
                           }}
                         </Form.Item>
 
-                        {/* User Levels */}
+                        {/* User Groups (Routing Groups) */}
                         <Form.Item shouldUpdate={(prev, curr) => prev.level_select !== curr.level_select} noStyle>
                           {() => {
                             const levels = form.getFieldValue('level_select') || [];
@@ -4421,7 +4544,7 @@ const Channels: React.FC = () => {
                             return (
                               <div onClick={() => setActiveRightPanel('levels')} style={{ padding: '12px 16px', borderRadius: 8, border: isActive ? '1px solid var(--text)' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), background: isActive ? (isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)') : (isLight ? '#fff' : 'rgba(255,255,255,0.02)'), cursor: 'pointer', transition: 'all 0.2s' }}>
                                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: levels.length > 0 ? 8 : 0 }}>
-                                  <Text strong={isActive} style={{ color: isActive ? 'var(--text)' : 'inherit' }}>{isExcludeMode ? '不支持用户等级' : '支持用户等级'}</Text>
+                                  <Text strong={isActive} style={{ color: isActive ? 'var(--text)' : 'inherit' }}>{isExcludeMode ? '不支持路由分组' : '支持路由分组'}</Text>
                                   <span style={{ fontSize: 12, color: isActive ? 'var(--text)' : 'var(--text-secondary)' }}>
                                     <Tag style={{ marginRight: 4, border: 'none', background: isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.1)', color: 'var(--text)' }}>{isExcludeMode ? '排除模式' : '允许模式'}</Tag>
                                     <ArrowRightOutlined />
@@ -4462,7 +4585,118 @@ const Channels: React.FC = () => {
                                     {levels.length > 8 && <div style={{ fontSize: 11, color: 'var(--text-secondary)', textAlign: 'center', marginTop: 2 }}>...还有 {levels.length - 8} 个</div>}
                                   </div>
                                 ) : (
-                                  <Text type="secondary" style={{ fontSize: 12 }}>{isExcludeMode ? '未排除任何等级 (全部允许)' : '当前全部用户等级允许'}</Text>
+                                  <Text type="secondary" style={{ fontSize: 12 }}>{isExcludeMode ? '未排除任何路由分组 (全部允许)' : '当前全部路由分组允许'}</Text>
+                                )}
+                              </div>
+                            );
+                          }}
+                        </Form.Item>
+
+                        {/* Forwarding Protocol Rules Summary Card */}
+                        <Form.Item shouldUpdate={(prev, curr) => prev.default_forward_rule_id !== curr.default_forward_rule_id || prev.models !== curr.models} noStyle>
+                          {() => {
+                            const isActive = activeRightPanel === 'protocol';
+                            const defaultFwdId = Number(form.getFieldValue('default_forward_rule_id') || 0);
+                            const defaultRule = forwardRules.find((fr: any) => Number(fr.id) === defaultFwdId);
+                            const selectedModelIds = new Set(
+                              (channelModelMids || []).map((midVal: string) => {
+                                const m = availableModels.find((item: any) => String(item.mid) === String(midVal)) || unlistedByKey.get(String(midVal));
+                                return String(m?.model_id || midVal);
+                              }),
+                            );
+                            const overrideEntries = Object.entries(modelForwardRulesState || {}).filter(
+                              ([mId, rId]) => Number(rId) > 0 && selectedModelIds.has(String(mId)),
+                            );
+                            const billingOverrideEntries = Object.entries(modelBillingRulesState || {}).filter(
+                              ([mId, rId]) => Number(rId) > 0 && selectedModelIds.has(String(mId)),
+                            );
+                            const totalOverrides = overrideEntries.length + billingOverrideEntries.length;
+                            const statusText = defaultFwdId > 0 || totalOverrides > 0
+                              ? `${defaultFwdId > 0 ? '已设渠道默认' : '跟随模型默认'}${overrideEntries.length > 0 ? ` · ${overrideEntries.length} 项协议覆盖` : ''}${billingOverrideEntries.length > 0 ? ` · ${billingOverrideEntries.length} 项计费覆盖` : ''}`
+                              : '跟随模型默认';
+                            return (
+                              <div onClick={() => setActiveRightPanel('protocol')} style={{ padding: '12px 16px', borderRadius: 8, border: isActive ? '1px solid var(--text)' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), background: isActive ? (isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)') : (isLight ? '#fff' : 'rgba(255,255,255,0.02)'), cursor: 'pointer', transition: 'all 0.2s' }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: (defaultRule || totalOverrides > 0) ? 8 : 0 }}>
+                                  <Text strong={isActive} style={{ color: isActive ? 'var(--text)' : 'inherit' }}>转发协议与计费覆盖</Text>
+                                  <span style={{ fontSize: 12, color: isActive ? 'var(--text)' : 'var(--text-secondary)' }}>
+                                    {statusText} <ArrowRightOutlined style={{ marginLeft: 4 }} />
+                                  </span>
+                                </div>
+                                {(defaultRule || totalOverrides > 0) ? (
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                    {defaultRule && (
+                                      <div style={{ padding: '6px 8px', background: isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)', borderRadius: 4, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                        <span style={{ fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, marginRight: 8 }}>
+                                          渠道默认: {defaultRule.name} ({defaultRule.eid})
+                                        </span>
+                                        <Button
+                                          type="text"
+                                          size="small"
+                                          icon={<CloseOutlined style={{ fontSize: 10 }} />}
+                                          style={{ width: 20, height: 20, minWidth: 20, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)', margin: 0, padding: 0 }}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            form.setFieldsValue({ default_forward_rule_id: 0 });
+                                          }}
+                                        />
+                                      </div>
+                                    )}
+                                    {overrideEntries.slice(0, 4).map(([mId, rId]) => {
+                                      const fr = forwardRules.find((x: any) => Number(x.id) === Number(rId));
+                                      return (
+                                        <div key={`fwd-${mId}`} style={{ padding: '6px 8px', background: isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)', borderRadius: 4, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                          <span style={{ fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, marginRight: 8 }} title={`协议 ${mId} ➔ ${fr ? `${fr.name} (${fr.eid})` : `#${rId}`}`}>
+                                            协议 {mId} ➔ {fr ? `${fr.name} (${fr.eid})` : `#${rId}`}
+                                          </span>
+                                          <Button
+                                            type="text"
+                                            size="small"
+                                            icon={<CloseOutlined style={{ fontSize: 10 }} />}
+                                            style={{ width: 20, height: 20, minWidth: 20, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)', margin: 0, padding: 0 }}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              setModelForwardRulesState((prev) => {
+                                                const next = { ...prev };
+                                                delete next[mId];
+                                                return next;
+                                              });
+                                            }}
+                                          />
+                                        </div>
+                                      );
+                                    })}
+                                    {billingOverrideEntries.slice(0, 4).map(([mId, rId]) => {
+                                      const br = billingRules.find((x: any) => Number(x.id) === Number(rId));
+                                      return (
+                                        <div key={`bill-${mId}`} style={{ padding: '6px 8px', background: isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)', borderRadius: 4, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                          <span style={{ fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, marginRight: 8 }} title={`计费 ${mId} ➔ ${br ? `${br.name} (${br.pid})` : `#${rId}`}`}>
+                                            计费 {mId} ➔ {br ? `${br.name} (${br.pid})` : `#${rId}`}
+                                          </span>
+                                          <Button
+                                            type="text"
+                                            size="small"
+                                            icon={<CloseOutlined style={{ fontSize: 10 }} />}
+                                            style={{ width: 20, height: 20, minWidth: 20, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)', margin: 0, padding: 0 }}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              setModelBillingRulesState((prev) => {
+                                                const next = { ...prev };
+                                                delete next[mId];
+                                                return next;
+                                              });
+                                            }}
+                                          />
+                                        </div>
+                                      );
+                                    })}
+                                    {(overrideEntries.length > 4 || billingOverrideEntries.length > 4) && (
+                                      <div style={{ fontSize: 11, color: 'var(--text-secondary)', textAlign: 'center', marginTop: 2 }}>
+                                        ...共 {overrideEntries.length} 项协议覆盖 / {billingOverrideEntries.length} 项计费覆盖
+                                      </div>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <Text type="secondary" style={{ fontSize: 12 }}>点击右侧配置渠道默认协议、单模型协议及计费覆盖</Text>
                                 )}
                               </div>
                             );
@@ -4472,7 +4706,27 @@ const Channels: React.FC = () => {
                     </Form.Item>
 
                     <div style={{ marginTop: 24 }}>
-                      <Text strong style={{ display: 'block', marginBottom: 12 }}>调度策略</Text>
+                      <Text strong style={{ display: 'block', marginBottom: 12 }}>调度与协议策略</Text>
+                      <Form.Item
+                        name="default_forward_rule_id"
+                        label="渠道默认转发协议规则"
+                        initialValue={0}
+                        tooltip="同一模型 ID 在不同渠道（如火山国内版 vs 国际版 BytePlus）可在此绑定不同的转发规则；未指定时回退模型默认规则。"
+                      >
+                        <Select
+                          allowClear
+                          showSearch
+                          optionFilterProp="label"
+                          placeholder="跟随模型默认转发规则"
+                          options={[
+                            { value: 0, label: '跟随模型默认转发规则' },
+                            ...forwardRules.map((fr: any) => ({
+                              value: fr.id,
+                              label: `${fr.name} (${fr.eid})`,
+                            })),
+                          ]}
+                        />
+                      </Form.Item>
                       <Row gutter={12}>
                         <Col span={12}>
                           <Form.Item name="priority" label="优先级" initialValue={0}>
@@ -5346,16 +5600,27 @@ const Channels: React.FC = () => {
                     <div style={{ display: activeRightPanel === 'levels' ? 'block' : 'none', animation: 'fadeIn 0.2s' }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 12 }}>
                           <Space size={16} align="center" wrap>
-                            <Title level={4} style={{ margin: 0, whiteSpace: 'nowrap' }}>{isExcludeMode ? '不支持用户等级' : '支持用户等级'}</Title>
+                            <Title level={4} style={{ margin: 0, whiteSpace: 'nowrap' }}>{isExcludeMode ? '不支持路由分组' : '支持路由分组'}</Title>
                             <Form.Item shouldUpdate={(prev, curr) => prev.level_select !== curr.level_select} noStyle>
                               {() => {
                                 const selected = form.getFieldValue('level_select') || [];
-                                const allLevelIds = availableUserLevels.map(l => l.id.toString());
+                                const allLevelIds = availableUserLevels.map(l => String(l.group_key || l.id));
                                 return (
                                   <Space>
                                     <Button onClick={() => { levelsRef.current = allLevelIds; form.setFieldsValue({ level_select: allLevelIds }); }}>全选</Button>
                                     <Button onClick={() => { levelsRef.current = []; form.setFieldsValue({ level_select: [] }); }} disabled={selected.length === 0}>
                                       清空
+                                    </Button>
+                                    <Button
+                                      icon={<SettingOutlined />}
+                                      onClick={() => {
+                                        setEditingGroupName(null);
+                                        groupForm.resetFields();
+                                        groupForm.setFieldsValue({ ratio: '1', is_public: 1, status: 1, sort_order: 0 });
+                                        setGroupModalOpen(true);
+                                      }}
+                                    >
+                                      管理路由分组
                                     </Button>
                                   </Space>
                                 );
@@ -5421,7 +5686,10 @@ const Channels: React.FC = () => {
                                               {meta.isDisabled && <Tag style={mutedTagStyle}>已禁用</Tag>}
                                               {!meta.isDisabled && !meta.hasLevelDisc && <Tag style={mutedTagStyle}>倍率未启用</Tag>}
                                             </div>
-                                            <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>ULID: {idStr.padStart(4, '0')} | {l.group_key}</div>
+                                            <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
+                                              {l.ulid_num ? `GID: ${String(l.ulid_num).padStart(4, '0')} | ` : ''}{l.group_key}
+                                              {l.is_public === 0 ? ' · 私有' : ' · 公开'}
+                                            </div>
                                           </div>
                                         </div>
                                       </Col>
@@ -5468,6 +5736,130 @@ const Channels: React.FC = () => {
                           }}
                         </Form.Item>
                       </div>
+
+                    <div style={{ display: activeRightPanel === 'protocol' ? 'block' : 'none', animation: 'fadeIn 0.2s' }}>
+                      <Title level={4} style={{ margin: 0, marginBottom: 12 }}>转发协议与计费覆盖</Title>
+                      <Alert
+                        type="info"
+                        showIcon
+                        style={{ marginBottom: 20, borderRadius: 6 }}
+                        message="同名模型按分组走不同转发协议与差异化计费（如火山国内 vs 火山国际）"
+                        description="只需建两个渠道：分别在「支持路由分组」勾选不同分组（如 volc-cn / volc-intl），再在此处为渠道或单个模型覆盖转发协议与计费规则即可，无需复制重复模型。"
+                      />
+                      <div style={{ marginBottom: 24 }}>
+                        <Text strong style={{ display: 'block', marginBottom: 8 }}>渠道默认转发协议规则</Text>
+                        <Text type="secondary" style={{ display: 'block', fontSize: 12, marginBottom: 10 }}>
+                          当本渠道下的模型未单独设置协议覆盖时，将优先使用此处绑定的转发规则（优先级：模型覆盖 &gt; 渠道默认 &gt; 模型全局默认）。
+                        </Text>
+                        <Form.Item shouldUpdate={(prev, curr) => prev.default_forward_rule_id !== curr.default_forward_rule_id} noStyle>
+                          {() => (
+                            <Select
+                              style={{ width: '100%' }}
+                              allowClear
+                              showSearch
+                              optionFilterProp="label"
+                              placeholder="跟随模型全局默认转发规则"
+                              value={Number(form.getFieldValue('default_forward_rule_id') || 0)}
+                              onChange={(val) => form.setFieldsValue({ default_forward_rule_id: val ? Number(val) : 0 })}
+                              options={[
+                                { value: 0, label: '跟随模型全局默认转发规则' },
+                                ...forwardRules.map((fr: any) => ({
+                                  value: fr.id,
+                                  label: `${fr.name} (${fr.eid})${fr.category || fr.rule_type ? ` · ${fr.category || fr.rule_type}` : ''}`,
+                                })),
+                              ]}
+                            />
+                          )}
+                        </Form.Item>
+                      </div>
+
+                      <div>
+                        <Text strong style={{ display: 'block', marginBottom: 8 }}>按模型单独覆盖转发协议 / 计费规则（可选）</Text>
+                        <Text type="secondary" style={{ display: 'block', fontSize: 12, marginBottom: 12 }}>
+                          若同一模型在不同区域或渠道上游使用不同的转发协议或计费公式，可在此为单个模型独立覆盖：
+                        </Text>
+                        {channelModelMids.length === 0 ? (
+                          <div style={{ padding: 32, textAlign: 'center', color: 'var(--text-secondary)', background: isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)', borderRadius: 8 }}>
+                            请先在左侧「选择模型」中添加模型
+                          </div>
+                        ) : (
+                          <Space direction="vertical" style={{ width: '100%' }} size={10}>
+                            {channelModelMids.map((midOrId: string) => {
+                              const mapKey = String(midOrId);
+                              const match = availableModels.find((m: any) => String(m.mid) === mapKey) || unlistedByKey.get(mapKey);
+                              const actualModelId = match?.model_id ? String(match.model_id) : mapKey;
+                              return (
+                                <div
+                                  key={mapKey}
+                                  style={{
+                                    padding: '10px 12px',
+                                    borderRadius: 8,
+                                    border: isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)',
+                                    background: isLight ? '#fff' : 'rgba(255,255,255,0.02)',
+                                    display: 'flex',
+                                    flexDirection: 'column',
+                                    gap: 10,
+                                  }}
+                                >
+                                  <div>
+                                    <div style={{ fontWeight: 500, fontSize: 13 }}>{match?.name || actualModelId}</div>
+                                    <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>ID: {actualModelId} | MID: {match?.mid || mapKey}</div>
+                                  </div>
+                                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
+                                    <div>
+                                      <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 4 }}>转发协议覆盖</div>
+                                      <Select
+                                        allowClear
+                                        showSearch
+                                        optionFilterProp="label"
+                                        style={{ width: '100%' }}
+                                        placeholder="跟随渠道默认 / 模型全局规则"
+                                        value={modelForwardRulesState[actualModelId] || undefined}
+                                        onChange={(val) => {
+                                          setModelForwardRulesState((prev) => {
+                                            const next = { ...prev };
+                                            if (!val) delete next[actualModelId];
+                                            else next[actualModelId] = Number(val);
+                                            return next;
+                                          });
+                                        }}
+                                        options={forwardRules.map((fr: any) => ({
+                                          value: fr.id,
+                                          label: `${fr.name} (${fr.eid})${fr.category || fr.rule_type ? ` · ${fr.category || fr.rule_type}` : ''}`,
+                                        }))}
+                                      />
+                                    </div>
+                                    <div>
+                                      <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 4 }}>计费规则覆盖</div>
+                                      <Select
+                                        allowClear
+                                        showSearch
+                                        optionFilterProp="label"
+                                        style={{ width: '100%' }}
+                                        placeholder="跟随模型全局默认计费规则"
+                                        value={modelBillingRulesState[actualModelId] || undefined}
+                                        onChange={(val) => {
+                                          setModelBillingRulesState((prev) => {
+                                            const next = { ...prev };
+                                            if (!val) delete next[actualModelId];
+                                            else next[actualModelId] = Number(val);
+                                            return next;
+                                          });
+                                        }}
+                                        options={billingRules.map((br: any) => ({
+                                          value: br.id,
+                                          label: `${br.name} (${br.pid})${br.billing_type ? ` · ${br.billing_type}` : ''}`,
+                                        }))}
+                                      />
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </Space>
+                        )}
+                      </div>
+                    </div>
 
 
                     <div style={{ display: activeRightPanel === 'mapping' ? 'block' : 'none', animation: 'fadeIn 0.2s' }}>
@@ -5870,6 +6262,31 @@ const Channels: React.FC = () => {
                                                   </Button>
                                                 )}
                                               </Space>
+                                            </div>
+
+                                            <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                              <Text type="secondary" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>本渠道转发协议覆盖：</Text>
+                                              <Select
+                                                size="small"
+                                                allowClear
+                                                showSearch
+                                                optionFilterProp="label"
+                                                style={{ minWidth: 220, maxWidth: 320 }}
+                                                placeholder="跟随渠道/模型默认规则"
+                                                value={modelForwardRulesState[actualModelId] || undefined}
+                                                onChange={(val) => {
+                                                  setModelForwardRulesState((prev) => {
+                                                    const next = { ...prev };
+                                                    if (!val) delete next[actualModelId];
+                                                    else next[actualModelId] = Number(val);
+                                                    return next;
+                                                  });
+                                                }}
+                                                options={forwardRules.map((fr: any) => ({
+                                                  value: fr.id,
+                                                  label: `${fr.name} (${fr.eid})`,
+                                                }))}
+                                              />
                                             </div>
 
                                             {/* 普通渠道别名与高级分辨率设置 */}
@@ -6293,12 +6710,63 @@ const Channels: React.FC = () => {
                       dataIndex: 'model_id',
                       key: 'model_id',
                       ellipsis: true,
-                      render: (v: string, rec: any) => (
-                        <div>
-                          <Text strong style={{ fontSize: 13 }}>{v}</Text>
-                          {rec.exists && <Tag color="green" style={{ marginLeft: 6, fontSize: 11 }}>{t('channels.probe_tag_exists', '已入库')}</Tag>}
-                          {!rec.exists && <Tag color="blue" style={{ marginLeft: 6, fontSize: 11 }}>{t('channels.probe_tag_new', '新模型')}</Tag>}
-                        </div>
+                      render: (v: string, rec: any) => {
+                        const ov = probedOverrides[v] || {};
+                        return (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                            <div>
+                              <Text strong style={{ fontSize: 13 }}>{v}</Text>
+                              {rec.exists && <Tag color="green" style={{ marginLeft: 6, fontSize: 11 }}>{t('channels.probe_tag_exists', '已入库')}</Tag>}
+                              {!rec.exists && <Tag color="blue" style={{ marginLeft: 6, fontSize: 11 }}>{t('channels.probe_tag_new', '新模型')}</Tag>}
+                              {rec.protocol_conflict && (
+                                <Tooltip title="该模型在模型库中已存在不同的转发协议规则；若留空另存为，将仅为本渠道绑定独立协议规则，不覆盖全局模型库。">
+                                  <Tag color="warning" style={{ marginLeft: 4, fontSize: 11 }}>协议冲突</Tag>
+                                </Tooltip>
+                              )}
+                            </div>
+                            {rec.exists && (
+                              <Input
+                                size="small"
+                                placeholder="可选: 另存变体 ID (如 seedance-intl)"
+                                value={ov.target_model_id || ''}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setProbedOverrides((prev) => ({
+                                    ...prev,
+                                    [v]: { ...(prev[v] || {}), target_model_id: val },
+                                  }));
+                                }}
+                                style={{ fontSize: 11 }}
+                              />
+                            )}
+                          </div>
+                        );
+                      },
+                    },
+                    {
+                      title: '转发协议规则',
+                      key: 'forward_rule_id',
+                      width: 210,
+                      render: (_: any, rec: any) => (
+                        <Select
+                          size="small"
+                          allowClear
+                          showSearch
+                          optionFilterProp="label"
+                          style={{ width: '100%' }}
+                          placeholder="默认"
+                          value={probedOverrides[rec.model_id]?.forward_rule_id ?? (rec.suggested_forward_rule_id || undefined)}
+                          onChange={(val) => {
+                            setProbedOverrides((prev) => ({
+                              ...prev,
+                              [rec.model_id]: { ...(prev[rec.model_id] || {}), forward_rule_id: val ? Number(val) : 0 },
+                            }));
+                          }}
+                          options={forwardRules.map((fr: any) => ({
+                            value: fr.id,
+                            label: `${fr.name} (${fr.eid})`,
+                          }))}
+                        />
                       ),
                     },
                     {
@@ -6330,6 +6798,143 @@ const Channels: React.FC = () => {
               </>
             );
           })()}
+        </Space>
+      </Modal>
+
+      <Modal
+        title="路由分组管理"
+        open={groupModalOpen}
+        onCancel={() => {
+          setGroupModalOpen(false);
+          setEditingGroupName(null);
+        }}
+        footer={null}
+        width={720}
+      >
+        <Space direction="vertical" style={{ width: '100%' }} size={16}>
+          <Form
+            form={groupForm}
+            layout="vertical"
+            onFinish={async (vals) => {
+              setGroupSaving(true);
+              try {
+                const payload = {
+                  name: String(vals.name || '').trim(),
+                  display_name: String(vals.display_name || vals.name || '').trim(),
+                  ratio: String(vals.ratio ?? '1').trim(),
+                  is_public: vals.is_public ? 1 : 0,
+                  status: 1,
+                  sort_order: Number(vals.sort_order || 0),
+                  description: String(vals.description || '').trim(),
+                };
+                if (editingGroupName) {
+                  await request.put(`/groups/${encodeURIComponent(editingGroupName)}`, payload);
+                } else {
+                  await request.post('/groups', payload);
+                }
+                message.success(t('common.success'));
+                setEditingGroupName(null);
+                groupForm.resetFields();
+                groupForm.setFieldsValue({ ratio: '1', is_public: true, sort_order: 0 });
+                await fetchUserLevels();
+              } catch (e) {
+                console.error(e);
+              } finally {
+                setGroupSaving(false);
+              }
+            }}
+          >
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'flex-start' }}>
+              <Form.Item label="分组标识" name="name" rules={[{ required: true, message: '请输入分组标识' }]} style={{ marginBottom: 8 }}>
+                <Input placeholder="标识 (如 volc-cn)" disabled={!!editingGroupName} style={{ width: 150 }} />
+              </Form.Item>
+              <Form.Item label="显示名称" name="display_name" rules={[{ required: true, message: '请输入显示名称' }]} style={{ marginBottom: 8 }}>
+                <Input placeholder="名称 (如 火山国内)" style={{ width: 150 }} />
+              </Form.Item>
+              <Form.Item label="计费倍率" name="ratio" initialValue="1" style={{ marginBottom: 8 }}>
+                <Input placeholder="倍率 (如 1)" style={{ width: 95 }} />
+              </Form.Item>
+              <Form.Item label="公开可见" name="is_public" valuePropName="checked" initialValue={true} style={{ marginBottom: 8 }}>
+                <Switch checkedChildren="公开" unCheckedChildren="私有" />
+              </Form.Item>
+              <Form.Item label="排序权重" name="sort_order" initialValue={0} style={{ marginBottom: 8 }}>
+                <InputNumber placeholder="0" style={{ width: 85 }} />
+              </Form.Item>
+              <Form.Item label=" " style={{ marginBottom: 8 }}>
+                <Space>
+                  <Button type="primary" htmlType="submit" loading={groupSaving}>
+                    {editingGroupName ? '保存分组' : '新增分组'}
+                  </Button>
+                  {editingGroupName && (
+                    <Button
+                      onClick={() => {
+                        setEditingGroupName(null);
+                        groupForm.resetFields();
+                        groupForm.setFieldsValue({ ratio: '1', is_public: true, sort_order: 0 });
+                      }}
+                    >
+                      取消编辑
+                    </Button>
+                  )}
+                </Space>
+              </Form.Item>
+            </div>
+          </Form>
+
+          <Table
+            size="small"
+            rowKey="group_key"
+            pagination={false}
+            dataSource={availableUserLevels}
+            columns={[
+              { title: '标识', dataIndex: 'group_key', key: 'group_key', width: 130 },
+              { title: '名称', dataIndex: 'name', key: 'name' },
+              { title: '倍率', dataIndex: 'discount', key: 'discount', width: 80, render: (v: number) => `${v ?? 1}x` },
+              {
+                title: '可见性',
+                dataIndex: 'is_public',
+                key: 'is_public',
+                width: 80,
+                render: (v: number) => (v === 0 ? <Tag color="orange">私有</Tag> : <Tag color="green">公开</Tag>),
+              },
+              {
+                title: '操作',
+                key: 'actions',
+                width: 140,
+                render: (_: any, rec: any) => (
+                  <Space size={4}>
+                    <Button
+                      size="small"
+                      onClick={() => {
+                        setEditingGroupName(rec.group_key);
+                        groupForm.setFieldsValue({
+                          name: rec.group_key,
+                          display_name: rec.name,
+                          ratio: String(rec.ratio ?? rec.discount ?? 1),
+                          is_public: rec.is_public !== 0,
+                          sort_order: rec.sort_order ?? 0,
+                        });
+                      }}
+                    >
+                      编辑
+                    </Button>
+                    {rec.group_key !== 'default' && (
+                      <Popconfirm
+                        title="确定删除该路由分组？"
+                        onConfirm={async () => {
+                          await request.delete(`/groups/${encodeURIComponent(rec.group_key)}`);
+                          message.success(t('common.success'));
+                          await fetchUserLevels();
+                        }}
+                      >
+                        <Button size="small" danger>删除</Button>
+                      </Popconfirm>
+                    )}
+                  </Space>
+                ),
+              },
+            ]}
+          />
         </Space>
       </Modal>
 

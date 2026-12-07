@@ -95,8 +95,8 @@ func TestPGFullMigrationsRulesChannelAndLedgerFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("migrate.Up failed: %v", err)
 	}
-	if len(ran) != 7 {
-		t.Fatalf("ran migrations = %v, want 7", ran)
+	if len(ran) != 8 {
+		t.Fatalf("ran migrations = %v, want 8", ran)
 	}
 	ran2, err := migrate.Up(db, fsys)
 	if err != nil || len(ran2) != 0 {

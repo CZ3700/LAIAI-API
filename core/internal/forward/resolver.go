@@ -592,6 +592,64 @@ func (r *Resolver) ResolveForModel(
 	return &resolved, nil
 }
 
+// ResolveForChannelModel resolves forwarding protocol using the 4-tier hierarchy:
+// channel_models.forward_rule_id > channels.default_forward_rule_id > model_rule_bindings.forward_rule_ids.
+func (r *Resolver) ResolveForChannelModel(
+	ctx context.Context,
+	db *gorm.DB,
+	channelModelRuleID uint64,
+	channelDefaultRuleID uint64,
+	model string,
+	category string,
+	requestPath string,
+) (*ResolvedForward, error) {
+	if r == nil || db == nil || strings.TrimSpace(model) == "" {
+		return nil, nil
+	}
+	if err := r.ensureLoaded(ctx, db); err != nil {
+		return nil, err
+	}
+	cat := strings.TrimSpace(category)
+	openaiPath := CategoryEndpoint(cat)
+	if channelModelRuleID > 0 {
+		r.mu.RLock()
+		entry, ok := r.rulesByID[channelModelRuleID]
+		r.mu.RUnlock()
+		if ok && entry.rule.IsActive == 1 && (cat == "" || entry.rule.Category == "" || entry.rule.Category == cat || entry.rule.Category == "封装") {
+			resolved := buildResolvedForward(
+				entry.cfg,
+				entry.raw,
+				openaiPath,
+				requestPath,
+				entry.rule.EID,
+				entry.rule.ID,
+				entry.rule.Name,
+				model,
+			)
+			return &resolved, nil
+		}
+	}
+	if channelDefaultRuleID > 0 {
+		r.mu.RLock()
+		entry, ok := r.rulesByID[channelDefaultRuleID]
+		r.mu.RUnlock()
+		if ok && entry.rule.IsActive == 1 && (cat == "" || entry.rule.Category == cat || entry.rule.Category == "封装") {
+			resolved := buildResolvedForward(
+				entry.cfg,
+				entry.raw,
+				openaiPath,
+				requestPath,
+				entry.rule.EID,
+				entry.rule.ID,
+				entry.rule.Name,
+				model,
+			)
+			return &resolved, nil
+		}
+	}
+	return r.ResolveForModel(ctx, db, model, category, requestPath)
+}
+
 // ResolveByEID 按转发规则 EID 从内存快照快速解析（用于异步任务轮询，免去每轮查库）。
 func (r *Resolver) ResolveByEID(
 	ctx context.Context,

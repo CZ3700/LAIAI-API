@@ -87,6 +87,8 @@ type Invocation struct {
 	ForwardRuleEID    string          `gorm:"column:forward_rule_eid" json:"forward_rule_eid,omitempty"`
 	BillingRulePID    string          `gorm:"column:billing_rule_pid" json:"billing_rule_pid,omitempty"`
 	UpstreamCostRatio decimal.Decimal `gorm:"column:upstream_cost_ratio" json:"-"`
+	GroupName         string          `gorm:"column:group_name" json:"group_name,omitempty"`
+	ChannelConfigID   uint64          `gorm:"column:channel_config_id" json:"-"`
 	CreatedAt         time.Time       `gorm:"column:created_at;autoCreateTime:milli" json:"created_at"`
 }
 

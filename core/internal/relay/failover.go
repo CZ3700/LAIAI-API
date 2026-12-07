@@ -43,20 +43,21 @@ type forwardOpts struct {
 func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, finish func(string, int, string), o forwardOpts) (*http.Response, *Channel, bool) {
 	var resp *http.Response
 	exclude := map[uint64]bool{}
+	failedSubs := map[uint64]bool{}
 	var lastStatus int
 	var lastBody []byte
-	channelSnap, snapErr := r.cachedChannels() // 取一次快照，maxAttempts 次重试复用（WS-2）
-	breaker := r.newBreakerPicker()            // 熔断闸（breaker.go）：与 chat 主循环同款
+	snap, snapErr := r.cachedRouteSnapshot() // 取一次预编译路由快照，maxAttempts 次重试复用（WS-2）
+	breaker := r.newBreakerPicker()          // 熔断闸（breaker.go）：与 chat 主循环同款
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if snapErr != nil {
 			break
 		}
-		ch, pickErr := r.pickRelayChannel(c.Request.Context(), o.key, channelSnap, o.model, attempt, exclude, o.policy, nil)
+		ch, pickErr := r.pickRoutedChannel(c.Request.Context(), o.key, snap, o.model, attempt, exclude, failedSubs, o.policy, nil, 0)
 		if pickErr != nil {
 			if !breaker.reopen(exclude) {
 				break
 			}
-			ch, pickErr = r.pickRelayChannel(c.Request.Context(), o.key, channelSnap, o.model, attempt, exclude, o.policy, nil)
+			ch, pickErr = r.pickRoutedChannel(c.Request.Context(), o.key, snap, o.model, attempt, exclude, failedSubs, o.policy, nil, 0)
 			if pickErr != nil {
 				break
 			}
@@ -67,17 +68,21 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		}
 		inv.Attempts = attempt + 1
 		inv.ChannelID, inv.Provider = ch.ID, ch.Provider
+		inv.ChannelConfigID = ch.SelectedConfigID
+		if ch.SelectedGroup != "" {
+			inv.GroupName = ch.SelectedGroup
+		}
 		credID, credEnc, credOK := r.selectCredential(ch) // 选 key（0034 Multi-key）
 		if !credOK {
 			r.Log.Error("channel has no usable credential", "channel", ch.ID)
-			exclude[ch.ID] = true
+			MarkAttemptFailed(ch, exclude, failedSubs)
 			lastStatus, lastBody = http.StatusServiceUnavailable, []byte(`{"error":{"message":"upstream configuration error"}}`)
 			continue
 		}
 		credential, e := r.Keyring.Decrypt(credEnc)
 		if e != nil {
 			r.Log.Error("channel credential decrypt failed", "channel", ch.ID, "cred", credID, "err", e)
-			exclude[ch.ID] = true
+			MarkAttemptFailed(ch, exclude, failedSubs)
 			lastStatus, lastBody = http.StatusServiceUnavailable, []byte(`{"error":{"message":"upstream configuration error"}}`)
 			continue
 		}
@@ -105,7 +110,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			r.Log.Warn(o.logLabel+" upstream unreachable", "channel", ch.ID, "err", e)
 			r.observe(ch.ID, false)     // 健康分：网络不可达
 			r.breakerNote(ch.ID, false) // 熔断：不可达计一次
-			exclude[ch.ID] = true
+			MarkAttemptFailed(ch, exclude, failedSubs)
 			lastStatus, lastBody = http.StatusBadGateway, []byte(`{"error":{"message":"upstream unreachable"}}`)
 			resp = nil
 			continue
@@ -137,7 +142,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		if !disp.Retryable {
 			break
 		}
-		exclude[ch.ID] = true
+		MarkAttemptFailed(ch, exclude, failedSubs)
 	}
 	// 全失败：释放 hold 并转译响应
 	r.release(o.hold.ID)

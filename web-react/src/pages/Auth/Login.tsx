@@ -153,7 +153,10 @@ export const Login: React.FC = () => {
           )}
 
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
-            <Link to="/home/models">{t('menu.marketplace', '模型广场')}</Link>
+            <Space size={12}>
+              <Link to="/home">{t('menu.portal_home', '站点首页')}</Link>
+              <Link to="/home/models">{t('menu.marketplace', '模型广场')}</Link>
+            </Space>
             <Space size={12}>
               <Link to="/docs/quickstart/doc0003">{t('menu.docs', '接口文档')}</Link>
               <Link to="/register">{t('auth.create_account', '注册账号')}</Link>

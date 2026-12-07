@@ -25,7 +25,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
-	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/shopspring/decimal"
@@ -99,7 +98,7 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		relayErr(c, http.StatusUnauthorized, "missing api key")
 		return
 	}
-	key, err := identity.VerifyKey(r.DB.WithContext(c.Request.Context()), rawKey, r.Now())
+	key, err := r.VerifyAPIKey(c.Request.Context(), rawKey)
 	if err != nil {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
@@ -135,8 +134,8 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		relayErr(c, http.StatusPaymentRequired, "insufficient balance")
 		return
 	}
-	// 3. 选渠道 + 凭证（realtime 用纯权重选路，不喂健康分）
-	ch, err := PickChannelForAttempt(r.DB, model, 0, nil, nil)
+	// 3. 选渠道 + 凭证（realtime 用分组路由选路，不喂健康分）
+	ch, err := r.PickRoutedChannel(c.Request.Context(), key, model, 0, nil, nil)
 	if err != nil {
 		relayErr(c, http.StatusServiceUnavailable, "no upstream available for this model")
 		return
@@ -155,8 +154,8 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 
 	sess := &realtimeSession{
 		orgID: key.OrgID, reqID: newRequestID(), model: model,
-		upstream: ch.UpstreamModel(model), price: price,
-		ratio: r.cachedRatio(key.OrgID, model), cost: decimal.Zero,
+		upstream: r.ResolveUpstreamModel(ch, model), price: price,
+		ratio: r.prepareGroupRatio(key, nil, model), cost: decimal.Zero,
 	}
 
 	// 4. 先拨上游（失败则不 upgrade 客户端，直接 HTTP 502——比 upgrade 后再关体验好）

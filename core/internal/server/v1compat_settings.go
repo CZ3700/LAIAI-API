@@ -49,6 +49,9 @@ func (s *Server) buildFullSettingsPayload() map[string]any {
 			"admin_display_timezone": "Asia/Shanghai",
 			"copyright":              s.getSetting("footer_text"),
 			"support_email":          s.getSetting("support_email"),
+			"contact_phone":          "",
+			"contact_address":        "",
+			"icp_number":             "",
 			"maintenance":            s.getBoolSetting("maintenance_mode"),
 		},
 		"currency": map[string]any{

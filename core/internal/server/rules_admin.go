@@ -287,12 +287,40 @@ func validateBillingRuleFields(billingType, billingRule, pricingTiers, extConfig
 
 func (s *Server) listedModelsUsingBillingRule(ctx context.Context, ruleID uint64) ([]string, error) {
 	models := []string{}
-	err := s.db.WithContext(ctx).
+	if err := s.db.WithContext(ctx).
 		Table("model_rule_bindings").
 		Where("billing_rule_id = ? AND is_listed = 1", ruleID).
 		Order("model ASC").
-		Pluck("model", &models).Error
-	return models, err
+		Pluck("model", &models).Error; err != nil {
+		return nil, err
+	}
+	var cmModels []string
+	if err := s.db.WithContext(ctx).
+		Table("channel_models").
+		Where("billing_rule_id = ? AND enabled = 1", ruleID).
+		Order("model ASC").
+		Pluck("model", &cmModels).Error; err != nil && !isMissingSchemaErr(err) {
+		return nil, err
+	}
+	if len(cmModels) == 0 {
+		return models, nil
+	}
+	seen := make(map[string]struct{}, len(models)+len(cmModels))
+	merged := make([]string, 0, len(models)+len(cmModels))
+	for _, m := range models {
+		if _, ok := seen[m]; !ok {
+			seen[m] = struct{}{}
+			merged = append(merged, m)
+		}
+	}
+	for _, m := range cmModels {
+		if _, ok := seen[m]; !ok {
+			seen[m] = struct{}{}
+			merged = append(merged, m)
+		}
+	}
+	slices.Sort(merged)
+	return merged, nil
 }
 
 func (s *Server) adminListBillingRules(c *gin.Context) {

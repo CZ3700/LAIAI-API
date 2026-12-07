@@ -73,6 +73,15 @@ type ModelRuleBinding struct {
 	IsListed              int8            `gorm:"column:is_listed" json:"is_listed"`
 	IsActive              int8            `gorm:"column:is_active" json:"is_active"`
 	SortOrder             int             `gorm:"column:sort_order" json:"sort_order"`
+	UID                   uint64          `gorm:"column:uid" json:"uid"`
+	Mid                   string          `gorm:"column:mid" json:"mid"`
+	OriginalID            string          `gorm:"column:original_id" json:"original_id"`
+	ProviderID            uint64          `gorm:"column:provider_id" json:"provider_id"`
+	APIProviderID         uint64          `gorm:"column:api_provider_id" json:"api_provider_id"`
+	TypeID                uint64          `gorm:"column:type_id" json:"type_id"`
+	FeatureAttributes     string          `gorm:"column:feature_attributes" json:"feature_attributes"`
+	Remark                string          `gorm:"column:remark" json:"remark"`
+	GroupRatiosJSON       string          `gorm:"column:group_ratios_json" json:"group_ratios_json"`
 	CreatedAt             time.Time       `gorm:"column:created_at" json:"created_at"`
 	UpdatedAt             time.Time       `gorm:"column:updated_at" json:"updated_at"`
 }

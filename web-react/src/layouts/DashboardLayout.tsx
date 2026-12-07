@@ -32,6 +32,7 @@ import {
   FileTextOutlined,
   FundOutlined,
   GlobalOutlined,
+  HomeOutlined,
   InfoCircleOutlined,
   KeyOutlined,
   LineChartOutlined,
@@ -459,6 +460,9 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
               icon={collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
               onClick={() => setCollapsed((v) => !v)}
             />
+            <Button type="text" icon={<HomeOutlined />} onClick={() => navigate('/home')}>
+              {t('menu.portal_home', '首页')}
+            </Button>
             <Button type="text" icon={<ShopOutlined />} onClick={() => navigate('/home/models')}>
               {t('menu.marketplace', '模型广场')}
             </Button>

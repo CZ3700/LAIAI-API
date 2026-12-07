@@ -9,7 +9,6 @@ import (
 	"errors"
 	"math"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -46,6 +45,7 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 	v1.GET("/settings", s.v1PublicSettings)
 	v1.GET("/plugins/active", s.v1ActivePlugins)
 	v1.GET("/announcements/public", s.v1PublicAnnouncements)
+	v1.GET("/groups/public", s.v1GroupsPublic)
 	v1.GET("/marketplace/public", s.v1MarketplacePublic)
 	v1.GET("/plugins/docs-api/public/tree", s.v1DocsPublicTree)
 	v1.GET("/plugins/docs-api/public/docs/:id", s.v1DocsPublicDetail)
@@ -110,6 +110,11 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 		admin.DELETE("/model-types/:id", s.v1DeleteModelType)
 
 		admin.GET("/classifications/stats", s.v1ClassificationsStats)
+
+		admin.GET("/groups", s.v1AdminListGroups)
+		admin.POST("/groups", s.v1AdminCreateGroup)
+		admin.PUT("/groups/:name", s.v1AdminUpdateGroup)
+		admin.DELETE("/groups/:name", s.v1AdminDeleteGroup)
 
 		admin.GET("/channel-categories", s.v1ListChannelCategories)
 		admin.POST("/channel-categories", s.adminCreateChannelCategory)
@@ -642,35 +647,49 @@ func (s *Server) v1DashboardStats(c *gin.Context) {
 		posted, held, _ = ledger.OrgBalances(s.db.WithContext(ctx), claims.OrgID, ledger.AccountUserCredit)
 	}
 
-	iq := rdb.Model(&invocation.Invocation{}).Where("created_at >= ?", sinceDate)
-	if !isAdminScope {
-		iq = iq.Where("org_id = ?", claims.OrgID)
+	dayExpr := "strftime('%Y-%m-%d', created_at)"
+	if strings.EqualFold(rdb.Dialector.Name(), "postgres") {
+		dayExpr = "TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')"
 	}
-	var invRows []invocation.Invocation
-	if err := iq.Select("model, status, prompt_tokens, completion_tokens, cost_usd, frt_ms, duration_ms, created_at").Find(&invRows).Error; err != nil {
+
+	applyInvScope := func(q *gorm.DB) *gorm.DB {
+		q = q.Model(&invocation.Invocation{}).Where("created_at >= ?", sinceDate)
+		if !isAdminScope {
+			q = q.Where("org_id = ?", claims.OrgID)
+		}
+		return q
+	}
+
+	var summary struct {
+		TotalReq    int64           `gorm:"column:total_req"`
+		SuccessReq  int64           `gorm:"column:success_req"`
+		TotalTokens int64           `gorm:"column:total_tokens"`
+		TotalCost   decimal.Decimal `gorm:"column:total_cost"`
+	}
+	if err := applyInvScope(rdb).
+		Select("COUNT(*) AS total_req, COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END), 0) AS success_req, COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens, COALESCE(SUM(cost_usd), 0) AS total_cost").
+		Scan(&summary).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "dashboard stats failed")
 		return
 	}
 
-	totalCost := decimal.Zero
-	var totalReq, successReq, totalTokens int64
+	var dailyRows []struct {
+		Day     string          `gorm:"column:day"`
+		Reqs    int64           `gorm:"column:reqs"`
+		CostUSD decimal.Decimal `gorm:"column:cost_usd"`
+	}
+	if err := applyInvScope(rdb).
+		Select(dayExpr + " AS day, COUNT(*) AS reqs, COALESCE(SUM(cost_usd), 0) AS cost_usd").
+		Group(dayExpr).
+		Scan(&dailyRows).Error; err != nil {
+		fail(c, http.StatusInternalServerError, "dashboard stats failed")
+		return
+	}
 	dailyCost := make(map[string]decimal.Decimal, days)
 	dailyReq := make(map[string]int64, days)
-	modelCost := make(map[string]decimal.Decimal)
-	modelReq := make(map[string]int64)
-
-	for _, row := range invRows {
-		totalReq++
-		if row.Status == invocation.StatusSuccess {
-			successReq++
-		}
-		totalTokens += row.PromptTokens + row.CompletionTokens
-		totalCost = totalCost.Add(row.CostUSD)
-		day := row.CreatedAt.UTC().Format("2006-01-02")
-		dailyCost[day] = dailyCost[day].Add(row.CostUSD)
-		dailyReq[day]++
-		modelCost[row.Model] = modelCost[row.Model].Add(row.CostUSD)
-		modelReq[row.Model]++
+	for _, r := range dailyRows {
+		dailyCost[r.Day] = r.CostUSD
+		dailyReq[r.Day] = r.Reqs
 	}
 
 	trend := make([]gin.H, 0, days)
@@ -684,32 +703,29 @@ func (s *Server) v1DashboardStats(c *gin.Context) {
 	}
 
 	type modelStat struct {
-		Model    string          `json:"model"`
-		Requests int64           `json:"requests"`
-		CostUSD  decimal.Decimal `json:"cost_usd"`
+		Model    string          `gorm:"column:model" json:"model"`
+		Requests int64           `gorm:"column:requests" json:"requests"`
+		CostUSD  decimal.Decimal `gorm:"column:cost_usd" json:"cost_usd"`
 	}
-	dist := make([]modelStat, 0, len(modelReq))
-	for m, cnt := range modelReq {
-		dist = append(dist, modelStat{Model: m, Requests: cnt, CostUSD: modelCost[m]})
-	}
-	slices.SortFunc(dist, func(a, b modelStat) int {
-		if c := b.CostUSD.Cmp(a.CostUSD); c != 0 {
-			return c
-		}
-		return cmp.Compare(b.Requests, a.Requests)
-	})
-	if len(dist) > 10 {
-		dist = dist[:10]
+	dist := make([]modelStat, 0)
+	if err := applyInvScope(rdb).
+		Select("model, COUNT(*) AS requests, COALESCE(SUM(cost_usd), 0) AS cost_usd").
+		Group("model").
+		Order("cost_usd DESC, requests DESC").
+		Limit(10).
+		Scan(&dist).Error; err != nil {
+		fail(c, http.StatusInternalServerError, "dashboard stats failed")
+		return
 	}
 
 	resp := gin.H{
 		"scope":              map[bool]string{true: "platform", false: "org"}[isAdminScope],
 		"balance_usd":        posted,
 		"held_usd":           held,
-		"total_requests":     totalReq,
-		"success_requests":   successReq,
-		"total_tokens":       totalTokens,
-		"total_cost_usd":     totalCost,
+		"total_requests":     summary.TotalReq,
+		"success_requests":   summary.SuccessReq,
+		"total_tokens":       summary.TotalTokens,
+		"total_cost_usd":     summary.TotalCost,
 		"daily_trend":        trend,
 		"model_distribution": dist,
 	}
@@ -822,18 +838,19 @@ func (s *Server) formatV1Token(k identity.APIKey, availableBalance decimal.Decim
 		"quota_used":                 usedQuota,
 		"used_quota":                 usedQuota,
 		"used_amount":                usedQuota,
-		"daily_quota_limit":          k.DailyQuotaLimit,
-		"daily_quota_used":           k.DailyQuotaUsed,
-		"current_daily_quota_used":   effDaily,
-		"weekly_quota_limit":         k.WeeklyQuotaLimit,
-		"weekly_quota_used":          k.WeeklyQuotaUsed,
-		"current_weekly_quota_used":  effWeekly,
-		"monthly_quota_limit":        k.MonthlyQuotaLimit,
-		"monthly_quota_used":         k.MonthlyQuotaUsed,
-		"current_monthly_quota_used": effMonthly,
+		"daily_quota_limit":          decFloat(k.DailyQuotaLimit),
+		"daily_quota_used":           decFloat(k.DailyQuotaUsed),
+		"current_daily_quota_used":   decFloat(effDaily),
+		"weekly_quota_limit":         decFloat(k.WeeklyQuotaLimit),
+		"weekly_quota_used":          decFloat(k.WeeklyQuotaUsed),
+		"current_weekly_quota_used":  decFloat(effWeekly),
+		"monthly_quota_limit":        decFloat(k.MonthlyQuotaLimit),
+		"monthly_quota_used":         decFloat(k.MonthlyQuotaUsed),
+		"current_monthly_quota_used": decFloat(effMonthly),
 		"last_reset_day":             k.LastResetDay,
 		"last_reset_week":            k.LastResetWeek,
 		"last_reset_month":           k.LastResetMonth,
+		"group_name":                 k.GroupName,
 		"allowed_models":             models,
 		"allowed_ips":                k.AllowIPs,
 		"rps_limit":                  k.RPSLimit,
@@ -853,6 +870,7 @@ func (s *Server) formatV1Token(k identity.APIKey, availableBalance decimal.Decim
 func (s *Server) v1ListTokens(c *gin.Context) {
 	claims := mustClaims(c)
 	ctx := c.Request.Context()
+	s.FlushKeyUsage(ctx)
 	var keys []identity.APIKey
 	if err := s.readOnly().WithContext(ctx).Where("org_id = ?", claims.OrgID).Order("id DESC").Find(&keys).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "list tokens failed")
@@ -885,6 +903,7 @@ func (s *Server) v1CreateToken(c *gin.Context) {
 		RPMLimit          int             `json:"rpm_limit"`
 		TPMLimit          int             `json:"tpm_limit"`
 		RoutePolicy       string          `json:"route_policy"`
+		GroupName         string          `json:"group_name"`
 		HighAvailability  *int8           `json:"high_availability"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -913,6 +932,11 @@ func (s *Server) v1CreateToken(c *gin.Context) {
 	}
 	if !relay.ValidRoutePolicy(req.RoutePolicy) {
 		fail(c, http.StatusBadRequest, "route_policy must be one of: order, latency, throughput, price")
+		return
+	}
+	groupName, gerr := s.validateTokenGroupName(c.Request.Context(), claims.OrgID, req.GroupName)
+	if gerr != nil {
+		fail(c, http.StatusBadRequest, gerr.Error())
 		return
 	}
 	models := req.ModelLimits
@@ -965,6 +989,7 @@ func (s *Server) v1CreateToken(c *gin.Context) {
 			RPMLimit:          req.RPMLimit,
 			TPMLimit:          req.TPMLimit,
 			RoutePolicy:       req.RoutePolicy,
+			GroupName:         groupName,
 			HighAvailability:  req.HighAvailability,
 			MaxKeys:           ent.MaxAPIKeys,
 		})
@@ -978,6 +1003,7 @@ func (s *Server) v1CreateToken(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "create token failed")
 		return
 	}
+	s.invalidateCache(relay.KindAPIKey, "")
 	avail, hasBal := s.orgAvailableBalance(ctx, claims.OrgID)
 	out := s.formatV1Token(*issued, avail, hasBal)
 	out["key"] = plaintext       // 红线 7：明文仅创建时返回一次
@@ -1006,6 +1032,7 @@ func (s *Server) v1UpdateToken(c *gin.Context) {
 		RPMLimit          *int             `json:"rpm_limit"`
 		TPMLimit          *int             `json:"tpm_limit"`
 		RoutePolicy       *string          `json:"route_policy"`
+		GroupName         *string          `json:"group_name"`
 		HighAvailability  *int8            `json:"high_availability"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -1062,33 +1089,33 @@ func (s *Server) v1UpdateToken(c *gin.Context) {
 			fail(c, http.StatusBadRequest, "invalid daily_quota_limit")
 			return
 		}
-		v := *req.DailyQuotaLimit
-		if v < 0 {
-			v = -1
+		if *req.DailyQuotaLimit < 0 {
+			updates["daily_quota_limit"] = decimal.NewFromInt(-1)
+		} else {
+			updates["daily_quota_limit"] = decimal.NewFromFloat(*req.DailyQuotaLimit)
 		}
-		updates["daily_quota_limit"] = v
 	}
 	if req.WeeklyQuotaLimit != nil {
 		if !validPeriodicQuota(req.WeeklyQuotaLimit) {
 			fail(c, http.StatusBadRequest, "invalid weekly_quota_limit")
 			return
 		}
-		v := *req.WeeklyQuotaLimit
-		if v < 0 {
-			v = -1
+		if *req.WeeklyQuotaLimit < 0 {
+			updates["weekly_quota_limit"] = decimal.NewFromInt(-1)
+		} else {
+			updates["weekly_quota_limit"] = decimal.NewFromFloat(*req.WeeklyQuotaLimit)
 		}
-		updates["weekly_quota_limit"] = v
 	}
 	if req.MonthlyQuotaLimit != nil {
 		if !validPeriodicQuota(req.MonthlyQuotaLimit) {
 			fail(c, http.StatusBadRequest, "invalid monthly_quota_limit")
 			return
 		}
-		v := *req.MonthlyQuotaLimit
-		if v < 0 {
-			v = -1
+		if *req.MonthlyQuotaLimit < 0 {
+			updates["monthly_quota_limit"] = decimal.NewFromInt(-1)
+		} else {
+			updates["monthly_quota_limit"] = decimal.NewFromFloat(*req.MonthlyQuotaLimit)
 		}
-		updates["monthly_quota_limit"] = v
 	}
 	if req.AllowedModels != nil {
 		updates["model_limits"] = joinTrim(*req.AllowedModels)
@@ -1126,6 +1153,14 @@ func (s *Server) v1UpdateToken(c *gin.Context) {
 		}
 		updates["route_policy"] = *req.RoutePolicy
 	}
+	if req.GroupName != nil {
+		groupName, gerr := s.validateTokenGroupName(ctx, claims.OrgID, *req.GroupName)
+		if gerr != nil {
+			fail(c, http.StatusBadRequest, gerr.Error())
+			return
+		}
+		updates["group_name"] = groupName
+	}
 	if req.HighAvailability != nil {
 		if *req.HighAvailability == 0 {
 			updates["high_availability"] = int8(0)
@@ -1139,6 +1174,7 @@ func (s *Server) v1UpdateToken(c *gin.Context) {
 			fail(c, http.StatusInternalServerError, "update token failed")
 			return
 		}
+		s.invalidateCache(relay.KindAPIKey, "")
 	}
 	_ = s.db.WithContext(ctx).Where("id = ? AND org_id = ?", id, claims.OrgID).First(&k).Error
 	avail, hasBal := s.orgAvailableBalance(ctx, claims.OrgID)
@@ -1152,14 +1188,15 @@ func (s *Server) v1ResetTokenUsage(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
+	s.FlushKeyUsage(ctx)
 	now := s.now().UTC()
 	res := s.db.WithContext(ctx).Model(&identity.APIKey{}).
 		Where("id = ? AND org_id = ?", id, claims.OrgID).
 		Updates(map[string]any{
 			"used_amount":        decimal.Zero,
-			"daily_quota_used":   0.0,
-			"weekly_quota_used":  0.0,
-			"monthly_quota_used": 0.0,
+			"daily_quota_used":   decimal.Zero,
+			"weekly_quota_used":  decimal.Zero,
+			"monthly_quota_used": decimal.Zero,
 			"updated_at":         now,
 		})
 	if res.Error != nil {
@@ -1170,6 +1207,7 @@ func (s *Server) v1ResetTokenUsage(c *gin.Context) {
 		fail(c, http.StatusNotFound, "token not found")
 		return
 	}
+	s.invalidateCache(relay.KindAPIKey, "")
 	s.writeAudit(c, "v1_token_reset_usage", strconv.FormatUint(id, 10), "reset token usage counters")
 	var k identity.APIKey
 	if err := s.db.WithContext(ctx).Where("id = ? AND org_id = ?", id, claims.OrgID).First(&k).Error; err != nil {
@@ -1190,6 +1228,7 @@ func (s *Server) v1DeleteToken(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
+	s.FlushKeyUsage(ctx)
 	var k identity.APIKey
 	if err := s.db.WithContext(ctx).Where("id = ? AND org_id = ?", id, claims.OrgID).First(&k).Error; err != nil {
 		fail(c, http.StatusNotFound, "token not found")
@@ -1207,6 +1246,7 @@ func (s *Server) v1DeleteToken(c *gin.Context) {
 		return identity.PurgeRevokedKeyTx(tx, claims.OrgID, k.ID, hasActiveTaskForKeyTx)
 	})
 	if errors.Is(err, identity.ErrKeyPurgeReferenced) {
+		s.invalidateCache(relay.KindAPIKey, "")
 		c.JSON(http.StatusOK, gin.H{"revoked": k.ID, "retained": true})
 		return
 	}
@@ -1214,6 +1254,7 @@ func (s *Server) v1DeleteToken(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "delete token failed")
 		return
 	}
+	s.invalidateCache(relay.KindAPIKey, "")
 	c.JSON(http.StatusOK, gin.H{"deleted": k.ID})
 }
 

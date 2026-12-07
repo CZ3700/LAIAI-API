@@ -103,6 +103,7 @@ func openCascadeTestDB(t *testing.T) *gorm.DB {
 			rpm_limit INTEGER NOT NULL DEFAULT 0,
 			tpm_limit INTEGER NOT NULL DEFAULT 0,
 			route_policy TEXT NOT NULL DEFAULT '',
+			group_name TEXT NOT NULL DEFAULT '',
 			last_used_at DATETIME,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -145,7 +146,9 @@ func openCascadeTestDB(t *testing.T) *gorm.DB {
 			request_meta_json TEXT NOT NULL DEFAULT '{}',
 			time_multiplier NUMERIC NOT NULL DEFAULT 1,
 			billing_detail TEXT NOT NULL DEFAULT '',
-			poll_attempts INTEGER NOT NULL DEFAULT 0
+			poll_attempts INTEGER NOT NULL DEFAULT 0,
+			group_name TEXT NOT NULL DEFAULT '',
+			channel_config_id INTEGER NOT NULL DEFAULT 0
 		)`,
 		`CREATE TABLE invocations (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -181,6 +184,8 @@ func openCascadeTestDB(t *testing.T) *gorm.DB {
 			forward_rule_eid TEXT NOT NULL DEFAULT '',
 			billing_rule_pid TEXT NOT NULL DEFAULT '',
 			upstream_cost_ratio NUMERIC NOT NULL DEFAULT 1,
+			group_name TEXT NOT NULL DEFAULT '',
+			channel_config_id INTEGER NOT NULL DEFAULT 0,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		)`,
 	}

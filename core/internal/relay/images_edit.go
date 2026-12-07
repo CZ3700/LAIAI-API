@@ -53,7 +53,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		relayErr(c, http.StatusUnauthorized, "missing api key")
 		return
 	}
-	key, err := identity.VerifyKey(rdb, rawKey, r.Now())
+	key, err := r.VerifyAPIKey(c.Request.Context(), rawKey)
 	if err != nil {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
@@ -129,18 +129,14 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	}
 	inv.Model = model
 
-	binding, bRule := r.cachedBillingRule(model)
-	fwd := r.resolveForwardRule(c.Request.Context(), model, "图片", c.Request.URL.Path)
-	if fwd != nil && strings.HasSuffix(fwd.UpstreamPath, "/images/generations") {
-		fCopy := *fwd
-		fCopy.UpstreamPath = strings.TrimSuffix(fwd.UpstreamPath, "/images/generations") + "/images/" + suffix
-		fwd = &fCopy
-	}
-	if fwd != nil {
-		inv.ForwardRuleEID = fwd.EID
+	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, model)
+	reqPath := c.Request.URL.Path
+	peekFwd := r.resolveForwardRule(c.Request.Context(), model, "图片", reqPath)
+	if peekFwd != nil {
+		inv.ForwardRuleEID = peekFwd.EID
 	}
 
-	groupRatio := r.cachedRatio(key.OrgID, model)
+	groupRatio := r.prepareGroupRatio(key, inv, model)
 	timeMult := decimal.NewFromInt(1)
 	var price *ModelPrice
 	var holdAmount decimal.Decimal
@@ -182,7 +178,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		relayErr(c, http.StatusInternalServerError, "billing error")
 		return
 	}
-	if !identity.ReserveKeyQuota(r.DB, key.ID, holdAmount) {
+	if !r.reserveKeyQuota(key, holdAmount) {
 		r.release(hold.ID)
 		finish(invocation.StatusInsufficientBalance, http.StatusPaymentRequired, "api key quota exceeded")
 		relayErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
@@ -191,7 +187,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	quotaSettled := false
 	defer func() {
 		if !quotaSettled {
-			_ = identity.AddKeyUsageSigned(r.DB, key.ID, holdAmount.Neg())
+			r.releaseKeyQuotaReservation(key, holdAmount)
 		}
 	}()
 
@@ -201,16 +197,27 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		hoMode = ModeImagesVariations
 	}
 	build := func(ctx context.Context, ch *Channel, cred string) (*http.Request, error) {
+		fwd := r.resolveForwardRuleForChannel(ctx, ch, model, "图片", reqPath)
+		if fwd != nil && strings.HasSuffix(fwd.UpstreamPath, "/images/generations") {
+			fCopy := *fwd
+			fCopy.UpstreamPath = strings.TrimSuffix(fwd.UpstreamPath, "/images/generations") + "/images/" + suffix
+			fwd = &fCopy
+		}
+		if fwd != nil {
+			inv.ForwardRuleEID = fwd.EID
+		} else {
+			inv.ForwardRuleEID = ""
+		}
 		var upBody []byte
 		var upCT string
 		if isJSONEdit {
-			upBody, _ = mappedRawBody(ch, body, model)
+			upBody, _ = r.mappedRawBodyFor(ch, body, model)
 			upCT = "application/json"
 		} else {
-			upBody, upCT = mappedMultipartBody(ch, body, ctHeader, model) // 重写 multipart 的 model 字段
+			upBody, upCT = r.mappedMultipartBody(ch, body, ctHeader, model) // 重写 multipart 的 model 字段
 		}
 		upReq, berr := buildForwardModeRequest(ctx, ch, fwd, cred, upCT, upBody, func() (*http.Request, error) {
-			url, ah, av, uerr := imageUpstreamURL(ch, ch.UpstreamModel(model), suffix)
+			url, ah, av, uerr := imageUpstreamURL(ch, r.ResolveUpstreamModel(ch, model), suffix)
 			if uerr != nil {
 				// 任意 URL 构造失败=该 provider 不支持图像编辑→400（保真旧语义，不依赖 mode.go 不变量）。
 				return nil, errImagesUnsupported
@@ -273,6 +280,12 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	c.Data(http.StatusOK, "application/json", raw)
 
 	byok := r.byokFactor(ch, key.OrgID)
+	holdRule := bRule
+	binding, bRule, price, timeMult = r.settleBillingContext(ch, model, bRule, timeMult, price, inv)
+	if bRule == nil && (price == nil || !price.ImageUSD.IsPositive()) && holdRule != nil {
+		bRule = holdRule
+		inv.BillingRulePID = holdRule.PID
+	}
 	var actual decimal.Decimal
 	if bRule != nil {
 		actual, _ = computeImageRuleActual(binding, bRule, rawMap, int64(actualN), groupRatio, byok, timeMult)
@@ -280,7 +293,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		actual = price.ImageUSD.Mul(decimal.NewFromInt(int64(actualN))).Mul(groupRatio).Mul(byok).Round(8) // BYOK 费率（0044）
 	}
 	defer func() {
-		_ = identity.AddKeyUsageSigned(r.DB, key.ID, actual.Sub(holdAmount))
+		r.settleKeyQuota(context.Background(), key, holdAmount, actual)
 		quotaSettled = true
 	}()
 	reason := fmt.Sprintf("images-%s model=%s n=%d ×%s", suffix, model, actualN, groupRatio)

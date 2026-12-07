@@ -10,7 +10,6 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
-	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/pricing"
@@ -80,14 +79,13 @@ func countEmbeddingsTokens(input any, rawLen int) int64 {
 
 func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	t0 := r.Now()
-	rdb := r.DB.WithContext(c.Request.Context()) // 纯读预检绑 ctx（审查 M-6）
 
 	rawKey := ExtractAPIKey(c)
 	if rawKey == "" {
 		relayErr(c, http.StatusUnauthorized, "missing api key")
 		return
 	}
-	key, err := identity.VerifyKey(rdb, rawKey, r.Now())
+	key, err := r.VerifyAPIKey(c.Request.Context(), rawKey)
 	if err != nil {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
@@ -132,14 +130,12 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	}
 	inv.Model = req.Model
 
-	binding, bRule := r.cachedBillingRule(req.Model)
-	fwd := r.resolveForwardRule(c.Request.Context(), req.Model, inferInboundCategory(c.Request.URL.Path), c.Request.URL.Path)
-	if fwd != nil {
-		inv.ForwardRuleEID = fwd.EID
-	}
+	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, req.Model)
+	reqCat := inferInboundCategory(c.Request.URL.Path)
+	reqPath := c.Request.URL.Path
 
 	estIn := countEmbeddingsTokens(req.Input, len(body))
-	groupRatio := r.cachedRatio(key.OrgID, req.Model) // 一层+二层倍率（0011/0027），hold/capture 同值
+	groupRatio := r.prepareGroupRatio(key, inv, req.Model) // 一层+二层倍率（0011/0027），hold/capture 同值
 	timeMult := decimal.NewFromInt(1)
 	var price *ModelPrice
 	var holdAmount decimal.Decimal
@@ -178,8 +174,8 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 		relayErr(c, http.StatusInternalServerError, "billing error")
 		return
 	}
-	// API Key 额度原子预留（P0-3）；失败由下方 defer 退还
-	if !identity.ReserveKeyQuota(r.DB, key.ID, holdAmount) {
+	// API Key 额度原子预留（P0-3）；无限额 key 跳过预锁
+	if !r.reserveKeyQuota(key, holdAmount) {
 		r.release(hold.ID)
 		finish(invocation.StatusInsufficientBalance, http.StatusPaymentRequired, "api key quota exceeded")
 		relayErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
@@ -188,13 +184,19 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	quotaSettled := false
 	defer func() {
 		if !quotaSettled {
-			_ = identity.AddKeyUsageSigned(r.DB, key.ID, holdAmount.Neg())
+			r.releaseKeyQuotaReservation(key, holdAmount)
 		}
 	}()
 
 	// 换渠道重试（Adapter contract v2 第二期：统一 forwardWithFailover）
 	build := func(ctx context.Context, ch *Channel, credential string) (*http.Request, error) {
-		upBody, upModel := mappedRawBody(ch, body, req.Model) // 模型映射（0009）
+		fwd := r.resolveForwardRuleForChannel(ctx, ch, req.Model, reqCat, reqPath)
+		if fwd != nil {
+			inv.ForwardRuleEID = fwd.EID
+		} else {
+			inv.ForwardRuleEID = ""
+		}
+		upBody, upModel := r.mappedRawBodyFor(ch, body, req.Model) // 模型映射（0009 + model_alias）
 		upReq, err := buildForwardModeRequest(ctx, ch, fwd, credential, "application/json", upBody, func() (*http.Request, error) {
 			return buildEmbeddingsRequest(ctx, ch, credential, upBody, upModel)
 		})
@@ -253,6 +255,7 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	c.Data(http.StatusOK, "application/json", raw)
 
 	byok := r.byokFactor(ch, key.OrgID)
+	binding, bRule, price, timeMult = r.settleBillingContext(ch, req.Model, bRule, timeMult, price, inv)
 	var actual decimal.Decimal
 	if bRule != nil {
 		actual, _ = computeInputTokenRuleActual(binding, bRule, inTokens, groupRatio, byok, timeMult)
@@ -261,7 +264,7 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	}
 	// 预留→实际对账（P0-3）：+(actual-hold) 落到真实 actual 并标记 settled（LIFO 先于退还 defer）
 	defer func() {
-		_ = identity.AddKeyUsageSigned(r.DB, key.ID, actual.Sub(holdAmount))
+		r.settleKeyQuota(context.Background(), key, holdAmount, actual)
 		quotaSettled = true
 	}()
 	reason := fmt.Sprintf("embeddings model=%s in=%d ×%s", req.Model, inTokens, groupRatio)

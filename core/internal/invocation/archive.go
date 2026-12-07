@@ -47,6 +47,8 @@ type InvocationArchive struct {
 	ForwardRuleEID    string          `gorm:"column:forward_rule_eid" json:"forward_rule_eid,omitempty"`
 	BillingRulePID    string          `gorm:"column:billing_rule_pid" json:"billing_rule_pid,omitempty"`
 	UpstreamCostRatio decimal.Decimal `gorm:"column:upstream_cost_ratio" json:"-"`
+	GroupName         string          `gorm:"column:group_name" json:"group_name,omitempty"`
+	ChannelConfigID   uint64          `gorm:"column:channel_config_id" json:"-"`
 	CreatedAt         time.Time       `gorm:"column:created_at" json:"created_at"`
 	ArchivedAt        time.Time       `gorm:"column:archived_at" json:"archived_at"`
 }
@@ -88,6 +90,8 @@ func toArchiveRow(inv Invocation, now time.Time) InvocationArchive {
 		ForwardRuleEID:    inv.ForwardRuleEID,
 		BillingRulePID:    inv.BillingRulePID,
 		UpstreamCostRatio: inv.UpstreamCostRatio,
+		GroupName:         inv.GroupName,
+		ChannelConfigID:   inv.ChannelConfigID,
 		CreatedAt:         inv.CreatedAt,
 		ArchivedAt:        now,
 	}

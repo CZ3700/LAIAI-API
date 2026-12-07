@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -124,19 +125,24 @@ type Relay struct {
 	// 热读缓存（WS-2）：极少变、读极热的运营配置。命中即把每请求 DB 读从 ~5 降到 0。
 	// 失效=本地写后同步 invalidate + 跨实例 Redis pub/sub（invalidate.go）；TTL 兜底。
 	// 绝不缓存任何资金可变字段（used_amount/quota/balance 永远走 DB 原子写）。
-	channels     *snapCache[[]Channel]                   // status=1 渠道全表快照（#1 读瓶颈，8s）
-	prices       *ttlCache[string, *ModelPrice]          // model → 定价（45s）
-	billingRules *ttlCache[string, *resolvedBillingRule] // model → 绑定与多模态计费规则（45s）
-	ratios       *ttlCache[ratioKey, decimal.Decimal]    // (org,model) → 最终倍率（45s）
-	Forward      *forward.Resolver                       // 数据驱动转发规则解析器（15s）
-	invRedis     *redis.Client                           // 跨实例失效 pub/sub（nil = 单实例 TTL 兜底）
-	invStop      chan struct{}
-	aff          affinityStore // Prompt-Cache / 会话粘性路由存储
+	channels         *snapCache[[]Channel]                   // status=1 渠道全表快照（8s）
+	routeSnap        *snapCache[*routeSnapshot]              // O(1) 倒排路由与分组快照（8s）
+	prices           *ttlCache[string, *ModelPrice]          // model → 定价（45s）
+	billingRules     *ttlCache[string, *resolvedBillingRule] // model → 绑定与多模态计费规则（45s）
+	billingRulesByID *ttlCache[uint64, *pricing.BillingRule] // rule_id → 计费规则（45s，按渠道单模型覆盖）
+	ratios           *ttlCache[ratioKey, decimal.Decimal]    // (org,group,model) → 最终倍率（45s）
+	keyAuth          *ttlCache[string, *identity.APIKey]     // key_hash → 鉴权身份热读缓存（5s）
+	usageCoalescer   *identity.KeyUsageCoalescer             // 无限额令牌异步合并写器（nil=同步单写）
+	Forward          *forward.Resolver                       // 数据驱动转发规则解析器（15s）
+	invRedis         *redis.Client                           // 跨实例失效 pub/sub（nil = 单实例 TTL 兜底）
+	invStop          chan struct{}
+	aff              affinityStore // Prompt-Cache / 会话粘性路由存储
 }
 
-// ratioKey：倍率缓存键（org × model 的最终倍率，含一层+二层合并）。
+// ratioKey：倍率缓存键（org × group × model 的最终倍率，含一层+二层合并）。
 type ratioKey struct {
 	org   uint64
+	group string
 	model string
 }
 
@@ -232,11 +238,14 @@ func New(db *gorm.DB, kr *crypto.Keyring, rec *invocation.Recorder, log *slog.Lo
 		rateWindows:   map[string]*rateWindow{},
 		tpmWindows:    map[string]*tpmWindow{},
 		// 热读缓存 TTL：渠道快照短(8s，禁用/重启用要较快跟随)；价目/倍率长(45s，纯运营低频改)。
-		channels:     newSnapCache[[]Channel](8*time.Second, now),
-		prices:       newTTLCache[string, *ModelPrice](45*time.Second, now),
-		billingRules: newTTLCache[string, *resolvedBillingRule](45*time.Second, now),
-		ratios:       newTTLCache[ratioKey, decimal.Decimal](45*time.Second, now),
-		Forward:      forward.NewResolver(15 * time.Second),
+		channels:         newSnapCache[[]Channel](8*time.Second, now),
+		routeSnap:        newSnapCache[*routeSnapshot](8*time.Second, now),
+		prices:           newTTLCache[string, *ModelPrice](45*time.Second, now),
+		billingRules:     newTTLCache[string, *resolvedBillingRule](45*time.Second, now),
+		billingRulesByID: newTTLCache[uint64, *pricing.BillingRule](45*time.Second, now),
+		ratios:           newTTLCache[ratioKey, decimal.Decimal](45*time.Second, now),
+		keyAuth:          newTTLCache[string, *identity.APIKey](5*time.Second, now),
+		Forward:          forward.NewResolver(15 * time.Second),
 	}
 	r.aff.init(now)
 	r.rehydrateSuggested() // 启动回填禁用建议内存 set（对抗 review：重启后成功请求才能清陈旧建议）
@@ -688,9 +697,6 @@ func clipMeta(s string, maxBytes int) string {
 
 func (r *Relay) HandleChatCompletions(c *gin.Context) {
 	t0 := r.Now()
-	// 纯读预检绑请求 context（审查 M-6）：客户端断连/超时即取消这些查询、卸载 DB 负载。
-	// 结算事务仍走裸 r.DB（必须完成，断连不可取消——否则资金冻死）。
-	rdb := r.DB.WithContext(c.Request.Context())
 
 	// 1. API Key 认证
 	rawKey := ExtractAPIKey(c)
@@ -698,7 +704,7 @@ func (r *Relay) HandleChatCompletions(c *gin.Context) {
 		relayErr(c, http.StatusUnauthorized, "missing api key")
 		return
 	}
-	key, err := identity.VerifyKey(rdb, rawKey, r.Now())
+	key, err := r.VerifyAPIKey(c.Request.Context(), rawKey)
 	if err != nil {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
@@ -921,8 +927,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	inv.ChannelID, inv.Provider, inv.Attempts, inv.UpstreamErrorCode = 0, "", 0, ""
 	inv.ForwardRuleEID, inv.BillingRulePID, inv.UpstreamCostRatio = "", "", decimal.NewFromInt(1)
 
-	// 3. 定价与规则解析（优先 model_rule_bindings + billing_rules，未绑定则平滑回退 legacy model_prices）
-	binding, bRule := r.cachedBillingRule(model)
+	// 3. 定价与规则解析（优先按路由预测渠道单模型 billing_rule_id 覆盖 → model_rule_bindings + billing_rules → legacy model_prices）
+	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, model)
 	timeMult := decimal.NewFromInt(1)
 	if bRule != nil {
 		timeMult = pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
@@ -941,10 +947,10 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 	}
 	reqServiceTier, _ := req["service_tier"].(string)
-	fwd := r.resolveForwardRule(c.Request.Context(), model, inferInboundCategory(c.Request.URL.Path), c.Request.URL.Path)
-	if fwd != nil {
-		inv.ForwardRuleEID = fwd.EID
-	}
+	reqCat := inferInboundCategory(c.Request.URL.Path)
+	reqPath := c.Request.URL.Path
+	billingGroup := r.resolveBillingGroup(key)
+	inv.GroupName = cmp.Or(billingGroup, strings.TrimSpace(key.GroupName), "default")
 
 	// 4. Hold：按 tiktoken 估算输入 + max_tokens 上限 冻结（整个重试周期只 hold 一次）
 	estIn := CountChatTokens(req, len(body))
@@ -972,7 +978,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		holdIn = estIn * 2 // 最坏情形：全部输入按 1h 写缓存 2x
 	}
 	// 计费倍率（0011 一层 + 0027 二层 (分组,模型)）：hold/capture 取同一次值，避免中途改配置导致 release 算错
-	groupRatio := r.cachedRatio(key.OrgID, model)
+	groupRatio := r.cachedRatioForGroup(key.OrgID, billingGroup, model)
 	var holdAmount decimal.Decimal
 	if bRule != nil {
 		holdAmount = computeBillingRuleHold(binding, bRule, holdIn, holdOutput, groupRatio, timeMult, reqServiceTier)
@@ -1012,9 +1018,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		return chatDone
 	}
 
-	// 4b. API Key 额度原子预留（P0-3：消解并发超 quota）。按 hold 估算预留；capture 对账到 actual，
-	// 失败由下方 defer 退还（统一覆盖所有 release 路径）。预留失败＝会超 quota → 释放 hold + 402。
-	if !identity.ReserveKeyQuota(r.DB, key.ID, holdAmount) {
+	// 4b. API Key 额度原子预留（P0-3：限额 key 并发锁预扣；无限额 key 免除热行锁，结算单写/合并落库）。
+	if !r.reserveKeyQuota(key, holdAmount) {
 		r.release(hold.ID)
 		if !last {
 			return chatNextModel // quota 预留是金额维度，备选模型可能更便宜 → 降级
@@ -1026,7 +1031,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	quotaSettled := false
 	defer func() {
 		if !quotaSettled { // 未走到 capture（任何失败/释放路径）→ 退还预留
-			_ = identity.AddKeyUsageSigned(r.DB, key.ID, holdAmount.Neg())
+			r.releaseKeyQuotaReservation(key, holdAmount)
 		}
 	}()
 
@@ -1039,10 +1044,11 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	var attemptStart time.Time
 	var credID uint64 // 本次终选的 credential id（0034 Multi-key）：成功清其失败计数，失败按 key 禁用
 	exclude := map[uint64]bool{}
+	failedSubs := map[uint64]bool{}
 	var lastStatus int
 	var lastBody []byte
-	// 渠道快照取一次（8s 缓存），3 次重试复用同一份；exclude 走内存（WS-2 #1 读瓶颈消除）。
-	channelSnap, snapErr := r.cachedChannels()
+	// 路由快照取一次（8s 缓存），3 次重试复用同一份；exclude 走内存（WS-2 #1 读瓶颈消除）。
+	routeSnap, snapErr := r.cachedRouteSnapshot()
 	breaker := r.newBreakerPicker() // 熔断闸（breaker.go）：open 渠道硬摘除；全被挡则降级放行
 	origReqCtx := c.Request.Context()
 	affKey := computeAffinityKey(sessionID, key.ID, model, req)
@@ -1060,12 +1066,12 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			break // 快照加载失败：当作无渠道，落循环后失败处理
 		}
 		var pickErr error
-		ch, pickErr = r.pickRelayChannelWithAffinity(origReqCtx, key, channelSnap, model, attempt, exclude, routePolicy, pref, stickyID)
+		ch, pickErr = r.pickRoutedChannel(origReqCtx, key, routeSnap, model, attempt, exclude, failedSubs, routePolicy, pref, stickyID)
 		if pickErr != nil {
 			if !breaker.reopen(exclude) {
 				break // 无渠道可用：落到循环后的失败处理
 			}
-			ch, pickErr = r.pickRelayChannelWithAffinity(origReqCtx, key, channelSnap, model, attempt, exclude, routePolicy, pref, stickyID)
+			ch, pickErr = r.pickRoutedChannel(origReqCtx, key, routeSnap, model, attempt, exclude, failedSubs, routePolicy, pref, stickyID)
 			if pickErr != nil {
 				break
 			}
@@ -1076,27 +1082,37 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 		inv.Attempts = attempt + 1
 		inv.ChannelID, inv.Provider = ch.ID, ch.Provider
+		inv.ChannelConfigID = ch.SelectedConfigID
+		if ch.SelectedGroup != "" {
+			inv.GroupName = ch.SelectedGroup
+		}
 		inv.UpstreamCostRatio = ch.EffectiveUpstreamCostRatio()
+		attemptFwd := r.resolveForwardRuleForChannel(origReqCtx, ch, model, reqCat, reqPath)
+		if attemptFwd != nil {
+			inv.ForwardRuleEID = attemptFwd.EID
+		} else {
+			inv.ForwardRuleEID = ""
+		}
 		attemptStart = r.Now()
 		// 选 key（0034 Multi-key）：按渠道模式从启用 key 挑一个；无 key → 换渠道。
 		credEnc, credOK := "", false
 		credID, credEnc, credOK = r.selectCredential(ch)
 		if !credOK {
 			r.Log.Error("channel has no usable credential", "channel", ch.ID)
-			exclude[ch.ID] = true
+			MarkAttemptFailed(ch, exclude, failedSubs)
 			lastStatus, lastBody = http.StatusServiceUnavailable, []byte(`{"error":{"message":"upstream configuration error"}}`)
 			continue
 		}
 		credential, err := r.Keyring.Decrypt(credEnc)
 		if err != nil {
 			r.Log.Error("channel credential decrypt failed", "channel", ch.ID, "cred", credID, "err", err)
-			exclude[ch.ID] = true
+			MarkAttemptFailed(ch, exclude, failedSubs)
 			lastStatus, lastBody = http.StatusServiceUnavailable, []byte(`{"error":{"message":"upstream configuration error"}}`)
 			continue // 我方配置错误（知识库 channel: 前缀类）→ 换渠道
 		}
-		// 模型映射（0009）：每次 attempt 按当前渠道覆盖写，无跨渠道残留；
-		// 计费/记录/对外响应仍用对外名（inv.Model / price 已定）。
-		upModel := ch.UpstreamModel(model)
+		// 模型映射（0009）：channel_models/model_mapping > model_rule_bindings.model_alias > 原名；
+		// 每次 attempt 按当前渠道覆盖写，计费/记录/对外响应仍用对外名（inv.Model / price 已定）。
+		upModel := r.ResolveUpstreamModel(ch, model)
 		req["model"] = upModel
 		attemptReq := prepareAttemptRequest(req, ch, upModel, suffixBudget)
 		reqCtx := origReqCtx
@@ -1115,7 +1131,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 		// 渠道级 param override（0033，指令 §3.4）：在**本 attempt 的副本**上深合并（无 override
 		// 零拷贝返回原 map）——换渠道重试各用各的 override，绝不残留。资金钳制键受保护（overrides.go）。
-		upReq, ad, err := buildForwardAwareRequest(reqCtx, ch, fwd, credential, attemptReq, stream)
+		upReq, ad, err := buildForwardAwareRequest(reqCtx, ch, attemptFwd, credential, attemptReq, stream)
 		lastAd = ad
 		if err != nil {
 			r.release(hold.ID)
@@ -1139,7 +1155,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			r.observe(ch.ID, false)     // 健康分：网络不可达 = 渠道可靠性失败
 			r.breakerNote(ch.ID, false) // 熔断：不可达计一次
 			r.aff.evictChannel(context.Background(), ch.ID)
-			exclude[ch.ID] = true
+			MarkAttemptFailed(ch, exclude, failedSubs)
 			lastStatus, lastBody = http.StatusBadGateway, []byte(`{"error":{"message":"upstream unreachable"}}`)
 			resp = nil
 			continue // 网络不可达 → 换渠道
@@ -1181,7 +1197,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		if !disp.Retryable {
 			break // 400/408/504/524 等：重试无意义，直接透传
 		}
-		exclude[ch.ID] = true
+		MarkAttemptFailed(ch, exclude, failedSubs)
 	}
 	if resp == nil {
 		// 所有尝试失败：release 全额解冻，透传最后一个上游错误（或无渠道）
@@ -1304,6 +1320,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 
 	// BYOK（0044）：命中自有渠道按费率结算（非 BYOK 因子恒为 1）
 	byok := r.byokFactor(ch, key.OrgID)
+	binding, bRule, price, timeMult = r.settleBillingContext(ch, model, bRule, timeMult, price, inv)
 	cw5m, cw1h := u.CacheWrites()          // Anthropic 写缓存溢价（1.25x/2x 输入价，差额补收）
 	aIn, aOut := u.AudioIn(), u.AudioOut() // 音频 token 价差补收（gpt-4o-audio 等，≈16× 文本价）
 	var actual decimal.Decimal
@@ -1350,7 +1367,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	inv.UpstreamErrorCode = ""
 	// 预留→实际对账（P0-3）：used_amount 已 +holdAmount，这里 +(actual-hold) 使其落到真实 actual；
 	// 标记 settled 让上面的退还 defer 不再触发。已交付的部分 token 照实计费（actual），不退。
-	_ = identity.AddKeyUsageSigned(r.DB.WithContext(settleCtx), key.ID, actual.Sub(holdAmount))
+	r.settleKeyQuota(settleCtx, key, holdAmount, actual)
 	quotaSettled = true
 	r.reconcileTPM(settleCtx, tpmEpoch, key.ID, key.TPMLimit, key.OrgID, model, (u.PromptTokens+u.CompletionTokens)-estIn)
 	tpmSettled = true
@@ -1446,8 +1463,12 @@ func (r *Relay) cachedPrice(model string) (*ModelPrice, error) {
 // cachedRatio 返回 (org,model) 最终倍率（45s TTL）。整体作一个值缓存，保证 hold/capture 取同值
 // （不拆一层/二层，不破坏合并语义）。任何异常回退 1（绝不返回 0 倍率致免费/错算钱）。
 func (r *Relay) cachedRatio(org uint64, model string) decimal.Decimal {
-	v, err := r.ratios.getOrLoad(ratioKey{org, model}, func() (decimal.Decimal, error) {
-		return EffectiveRatio(r.DB, org, model), nil // EffectiveRatio 内部 fail-to-1，永不 err
+	return r.cachedRatioForGroup(org, "", model)
+}
+
+func (r *Relay) cachedRatioForGroup(org uint64, group, model string) decimal.Decimal {
+	v, err := r.ratios.getOrLoad(ratioKey{org, group, model}, func() (decimal.Decimal, error) {
+		return EffectiveRatioForGroup(r.DB, org, group, model), nil
 	})
 	if err != nil || !v.IsPositive() {
 		return decimal.NewFromInt(1)

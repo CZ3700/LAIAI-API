@@ -5,11 +5,10 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/laiai/laiai-next/core/internal/identity"
 )
 
 // GET /v1/models（OpenAI 兼容必备端点——LangChain/SDK 工具链普遍依赖）。
-// 口径：已定价 且 至少有一个活跃渠道服务 的模型才对外可见（没渠道的模型列出来只会 503）。
+// 口径：已定价 且 至少有一个当前密钥分组可见活跃渠道服务 的模型才对外可见。
 func (r *Relay) HandleListModels(c *gin.Context) {
 	rdb := r.DB.WithContext(c.Request.Context()) // 纯读端点绑 ctx（审查 M-6）
 	auth := c.GetHeader("Authorization")
@@ -17,7 +16,8 @@ func (r *Relay) HandleListModels(c *gin.Context) {
 		relayErr(c, http.StatusUnauthorized, "missing api key")
 		return
 	}
-	if _, err := identity.VerifyKey(rdb, strings.TrimPrefix(auth, "Bearer "), r.Now()); err != nil {
+	key, err := r.VerifyAPIKey(c.Request.Context(), strings.TrimPrefix(auth, "Bearer "))
+	if err != nil {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
 	}
@@ -27,17 +27,25 @@ func (r *Relay) HandleListModels(c *gin.Context) {
 		relayErr(c, http.StatusInternalServerError, "model list failed")
 		return
 	}
-	var channels []Channel
-	if err := rdb.Where("status = 1").Find(&channels).Error; err != nil {
+	snap, err := r.cachedRouteSnapshot()
+	if err != nil {
 		relayErr(c, http.StatusInternalServerError, "model list failed")
 		return
 	}
 
-	// model → 服务它的第一个活跃渠道的 provider（owned_by 语义）
+	// model → 服务它的首个对当前 Key 分组可见活跃渠道 provider（owned_by 语义）
 	servedBy := func(model string) (string, bool) {
-		for i := range channels {
-			if channels[i].ServesModel(model) {
-				return channels[i].Provider, true
+		if !key.AllowsModel(model) {
+			return "", false
+		}
+		if cands := snap.eligibleCandidates(key, model, nil, nil, nil); len(cands) > 0 {
+			return cands[0].ch.Provider, true
+		}
+		if key.OrgID != 0 {
+			for _, ch := range snap.byokByOrg[key.OrgID] {
+				if ch.ServesModel(model) {
+					return ch.Provider, true
+				}
 			}
 		}
 		return "", false

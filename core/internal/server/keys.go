@@ -31,6 +31,7 @@ type createKeyReq struct {
 	RPMLimit          int      `json:"rpm_limit"`           // key 级每分钟请求上限，0=不限
 	TPMLimit          int      `json:"tpm_limit"`           // key 级每分钟 Token 上限，0=不限
 	RoutePolicy       string   `json:"route_policy"`        // key 级路由策略：''|order|latency|throughput|price
+	GroupName         string   `json:"group_name"`          // 路由分组，''|auto|group
 	HighAvailability  *int8    `json:"high_availability"`   // 高可用开关，默认 1
 }
 
@@ -64,6 +65,11 @@ func (s *Server) createKey(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "route_policy must be one of: order, latency, throughput, price")
 		return
 	}
+	groupName, gerr := s.validateTokenGroupName(c.Request.Context(), claims.OrgID, req.GroupName)
+	if gerr != nil {
+		fail(c, http.StatusBadRequest, gerr.Error())
+		return
+	}
 	var plaintext string
 	var key *identity.APIKey
 	err := s.db.Transaction(func(tx *gorm.DB) error {
@@ -95,6 +101,7 @@ func (s *Server) createKey(c *gin.Context) {
 			RPMLimit:          req.RPMLimit,
 			TPMLimit:          req.TPMLimit,
 			RoutePolicy:       req.RoutePolicy,
+			GroupName:         groupName,
 			HighAvailability:  req.HighAvailability,
 			MaxKeys:           ent.MaxAPIKeys,
 		})
@@ -108,18 +115,21 @@ func (s *Server) createKey(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "key issue failed")
 		return
 	}
+	s.invalidateCache(relay.KindAPIKey, "")
 	// 明文仅此一次返回（红线 7）
 	c.JSON(http.StatusCreated, gin.H{
-		"id":     key.ID,
-		"key":    plaintext,
-		"prefix": key.Prefix,
-		"kid":    key.KID,
-		"name":   key.Name,
+		"id":         key.ID,
+		"key":        plaintext,
+		"prefix":     key.Prefix,
+		"kid":        key.KID,
+		"name":       key.Name,
+		"group_name": key.GroupName,
 	})
 }
 
 func (s *Server) listKeys(c *gin.Context) {
 	claims := mustClaims(c)
+	s.FlushKeyUsage(c.Request.Context())
 	var keys []identity.APIKey
 	if err := s.db.Where("org_id = ?", claims.OrgID).Order("id DESC").Find(&keys).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "list failed")
@@ -137,18 +147,19 @@ func (s *Server) listKeys(c *gin.Context) {
 			"expires_at":          k.ExpiresAt,
 			"quota_limit":         k.QuotaLimit,
 			"used_amount":         k.UsedAmount,
-			"daily_quota_limit":   k.DailyQuotaLimit,
-			"daily_quota_used":    k.DailyQuotaUsed,
-			"weekly_quota_limit":  k.WeeklyQuotaLimit,
-			"weekly_quota_used":   k.WeeklyQuotaUsed,
-			"monthly_quota_limit": k.MonthlyQuotaLimit,
-			"monthly_quota_used":  k.MonthlyQuotaUsed,
+			"daily_quota_limit":   decFloat(k.DailyQuotaLimit),
+			"daily_quota_used":    decFloat(k.DailyQuotaUsed),
+			"weekly_quota_limit":  decFloat(k.WeeklyQuotaLimit),
+			"weekly_quota_used":   decFloat(k.WeeklyQuotaUsed),
+			"monthly_quota_limit": decFloat(k.MonthlyQuotaLimit),
+			"monthly_quota_used":  decFloat(k.MonthlyQuotaUsed),
 			"model_limits":        k.ModelLimits,
 			"allow_ips":           k.AllowIPs,
 			"rps_limit":           k.RPSLimit,
 			"rpm_limit":           k.RPMLimit,
 			"tpm_limit":           k.TPMLimit,
 			"route_policy":        k.RoutePolicy,
+			"group_name":          k.GroupName,
 			"high_availability":   k.HighAvailability,
 		})
 	}
@@ -184,6 +195,7 @@ func (s *Server) revokeKey(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "revoke failed")
 		return
 	}
+	s.invalidateCache(relay.KindAPIKey, "")
 	c.JSON(http.StatusOK, gin.H{"revoked": k.ID})
 }
 
@@ -220,6 +232,7 @@ func (s *Server) deleteKey(c *gin.Context) {
 		fail(c, http.StatusServiceUnavailable, "key deletion unavailable")
 		return
 	}
+	s.invalidateCache(relay.KindAPIKey, "")
 	c.JSON(http.StatusOK, gin.H{"deleted": id})
 }
 

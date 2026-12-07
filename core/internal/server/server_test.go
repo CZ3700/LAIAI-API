@@ -50,7 +50,73 @@ CREATE TABLE audit_logs (
     detail TEXT NOT NULL, ip TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL
 );
 CREATE TABLE group_ratios (
-    name TEXT PRIMARY KEY, ratio NUMERIC NOT NULL DEFAULT 1
+    name TEXT PRIMARY KEY,
+    ratio NUMERIC NOT NULL DEFAULT 1,
+    display_name TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    is_public INTEGER NOT NULL DEFAULT 1,
+    status INTEGER NOT NULL DEFAULT 1,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    allowed_levels_json TEXT NOT NULL DEFAULT '[]',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE service_group_grants (
+    org_id INTEGER NOT NULL,
+    group_name TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (org_id, group_name)
+);
+CREATE TABLE channel_groups (
+    channel_id INTEGER NOT NULL,
+    group_name TEXT NOT NULL,
+    priority_override INTEGER,
+    status INTEGER NOT NULL DEFAULT 1,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (channel_id, group_name)
+);
+CREATE TABLE channel_models (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id INTEGER NOT NULL,
+    model TEXT NOT NULL,
+    model_uid INTEGER NOT NULL DEFAULT 0,
+    upstream_model TEXT NOT NULL DEFAULT '',
+    forward_rule_id INTEGER NOT NULL DEFAULT 0,
+    billing_rule_id INTEGER NOT NULL DEFAULT 0,
+    weight_override INTEGER NOT NULL DEFAULT 0,
+    res_mapping_json TEXT NOT NULL DEFAULT '{}',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (channel_id, model)
+);
+CREATE TABLE channel_sub_targets (
+    channel_id INTEGER NOT NULL,
+    config_id INTEGER NOT NULL,
+    priority_override INTEGER,
+    weight_override INTEGER,
+    rpm_limit INTEGER NOT NULL DEFAULT 0,
+    status INTEGER NOT NULL DEFAULT 1,
+    model_mapping_json TEXT NOT NULL DEFAULT '{}',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (channel_id, config_id)
+);
+CREATE TABLE model_classifications (
+    id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    name_en TEXT NOT NULL DEFAULT '',
+    logo TEXT NOT NULL DEFAULT '',
+    remark TEXT NOT NULL DEFAULT '',
+    default_features TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    is_system INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (kind, id)
 );
 CREATE TABLE users (
     display_currency TEXT NOT NULL DEFAULT 'USD',
@@ -90,6 +156,7 @@ CREATE TABLE api_keys (
     last_reset_day TEXT NOT NULL DEFAULT '', last_reset_week TEXT NOT NULL DEFAULT '', last_reset_month TEXT NOT NULL DEFAULT '',
     model_limits TEXT NOT NULL DEFAULT '', allow_ips TEXT NOT NULL DEFAULT '',
     rps_limit INTEGER NOT NULL DEFAULT 0, rpm_limit INTEGER NOT NULL DEFAULT 0, tpm_limit INTEGER NOT NULL DEFAULT 0, route_policy TEXT NOT NULL DEFAULT '',
+    group_name TEXT NOT NULL DEFAULT '',
     high_availability INTEGER NOT NULL DEFAULT 1,
     last_used_at DATETIME,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,

@@ -34,6 +34,8 @@ type probedUpstreamModelDTO struct {
 	DefaultFeatures        []string `json:"default_features"`
 	SuggestedBillingRuleID uint64   `json:"suggested_billing_rule_id"`
 	SuggestedForwardRuleID uint64   `json:"suggested_forward_rule_id"`
+	ExistingForwardRuleIDs []uint64 `json:"existing_forward_rule_ids,omitempty"`
+	ProtocolConflict       bool     `json:"protocol_conflict"`
 	InputUSDPer1M          float64  `json:"input_usd_per_1m,omitempty"`
 	OutputUSDPer1M         float64  `json:"output_usd_per_1m,omitempty"`
 	FixedUSD               float64  `json:"fixed_usd,omitempty"`
@@ -135,6 +137,46 @@ func (s *Server) matchDefaultRulesForModel(ctx context.Context, modelID, typeNam
 		fID = forwardRules[0].ID
 	}
 	return bID, fID
+}
+
+func suggestForwardRuleForProbeTarget(targetBaseURL, modelID string, channelDefaultRuleID, defaultFID uint64, forwardRules []forward.ForwardRule) uint64 {
+	if channelDefaultRuleID > 0 {
+		return channelDefaultRuleID
+	}
+	lowerURL := strings.ToLower(strings.TrimSpace(targetBaseURL))
+	if lowerURL == "" {
+		return defaultFID
+	}
+	lowerModel := strings.ToLower(modelID)
+	var urlKeywords []string
+	switch {
+	case strings.Contains(lowerURL, "byteplus") || strings.Contains(lowerURL, "ap-southeast") || strings.Contains(lowerURL, "intl"):
+		urlKeywords = []string{"byteplus", "intl"}
+	case strings.Contains(lowerURL, "volces") || strings.Contains(lowerURL, "ark.cn-"):
+		urlKeywords = []string{"volc", "ark", "seedance"}
+	case strings.Contains(lowerURL, "anthropic"):
+		urlKeywords = []string{"anthropic", "claude"}
+	case strings.Contains(lowerURL, "googleapis") || strings.Contains(lowerURL, "generativelanguage"):
+		urlKeywords = []string{"gemini", "google"}
+	case strings.Contains(lowerURL, "dashscope"):
+		urlKeywords = []string{"dashscope", "wan"}
+	}
+	for _, kw := range urlKeywords {
+		for _, r := range forwardRules {
+			if r.IsActive != 1 {
+				continue
+			}
+			hay := strings.ToLower(r.EID + " " + r.Name + " " + r.Description + " " + r.ConfigJSON)
+			if !strings.Contains(hay, kw) {
+				continue
+			}
+			if !strings.Contains(lowerModel, "seedance") && strings.Contains(hay, "seedance") {
+				continue
+			}
+			return r.ID
+		}
+	}
+	return defaultFID
 }
 
 type probeTargetSpec struct {
@@ -342,13 +384,27 @@ func (s *Server) v1ProbeChannelModels(c *gin.Context) {
 	var forwardRules []forward.ForwardRule
 	_ = s.readOnly().WithContext(ctx).Order("sort_order DESC, id DESC").Find(&forwardRules).Error
 
+	var channelDefaultRuleID uint64
+	if req.ChannelID > 0 {
+		var chMeta relay.Channel
+		if err := s.readOnly().WithContext(ctx).Select("id, default_forward_rule_id").Where("id = ?", req.ChannelID).First(&chMeta).Error; err == nil {
+			channelDefaultRuleID = chMeta.DefaultForwardRuleID
+		}
+	}
+	primaryTargetURL := ""
+	if len(targets) > 0 {
+		primaryTargetURL = targets[0].BaseURL
+	}
+
 	existingMap := map[string]string{}
+	existingFwdMap := map[string][]uint64{}
 	extMap := s.loadV1ModelExtMap()
 	var bindings []pricing.ModelRuleBinding
-	_ = s.readOnly().WithContext(ctx).Select("model").Find(&bindings).Error
+	_ = s.readOnly().WithContext(ctx).Select("model, mid, forward_rule_ids").Find(&bindings).Error
 	for _, b := range bindings {
-		mid := cmp.Or(extMap[b.Model].Mid, "m-"+strconv.FormatUint(modelNumericID(b.Model), 10))
+		mid := cmp.Or(b.Mid, extMap[b.Model].Mid, "m-"+strconv.FormatUint(modelNumericID(b.Model), 10))
 		existingMap[b.Model] = mid
+		existingFwdMap[b.Model] = v1compat.ParseRuleIDList(b.ForwardRuleIDs)
 	}
 	var prices []relay.ModelPrice
 	_ = s.readOnly().WithContext(ctx).Select("model").Find(&prices).Error
@@ -365,7 +421,10 @@ func (s *Server) v1ProbeChannelModels(c *gin.Context) {
 		vName := vendorHints[m]
 		pID, pName, tID, tName, defFeatJSON := v1compat.InferModelProviderAndType(vName, "", m)
 		bID, fID := s.matchDefaultRulesForModel(ctx, m, tName, billingRules, forwardRules)
+		fID = suggestForwardRuleForProbeTarget(primaryTargetURL, m, channelDefaultRuleID, fID, forwardRules)
 		existingMid, exists := existingMap[m]
+		existingFwds := existingFwdMap[m]
+		conflict := exists && fID > 0 && len(existingFwds) > 0 && !slices.Contains(existingFwds, fID)
 		if exists {
 			existingCount++
 		} else {
@@ -382,6 +441,8 @@ func (s *Server) v1ProbeChannelModels(c *gin.Context) {
 			DefaultFeatures:        v1compat.ParseFeatureAttributes(defFeatJSON),
 			SuggestedBillingRuleID: bID,
 			SuggestedForwardRuleID: fID,
+			ExistingForwardRuleIDs: existingFwds,
+			ProtocolConflict:       conflict,
 			Exists:                 exists,
 			ExistingMid:            existingMid,
 		})
@@ -407,6 +468,9 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 		ModelIDs  []string `json:"model_ids"`
 		Models    []struct {
 			ModelID        string   `json:"model_id"`
+			TargetModelID  string   `json:"target_model_id"`
+			OriginalID     string   `json:"original_id"`
+			ModelAlias     string   `json:"model_alias"`
 			Name           string   `json:"name"`
 			VendorName     string   `json:"vendor_name"`
 			ProviderID     uint64   `json:"provider_id"`
@@ -448,6 +512,9 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 
 	type candidate struct {
 		ModelID        string
+		TargetModelID  string
+		OriginalID     string
+		ModelAlias     string
 		Name           string
 		VendorName     string
 		ProviderID     uint64
@@ -464,12 +531,15 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 	seen := map[string]bool{}
 	for _, m := range req.Models {
 		id := strings.TrimSpace(m.ModelID)
-		if id == "" || seen[id] {
+		targetID := cmp.Or(strings.TrimSpace(m.TargetModelID), id)
+		if targetID == "" || seen[targetID] {
 			continue
 		}
-		seen[id] = true
+		seen[targetID] = true
 		cands = append(cands, candidate{
-			ModelID: id, Name: cmp.Or(strings.TrimSpace(m.Name), id), VendorName: m.VendorName,
+			ModelID: cmp.Or(id, targetID), TargetModelID: targetID,
+			OriginalID: strings.TrimSpace(m.OriginalID), ModelAlias: strings.TrimSpace(m.ModelAlias),
+			Name: cmp.Or(strings.TrimSpace(m.Name), targetID), VendorName: m.VendorName,
 			ProviderID: m.ProviderID, APIProviderID: m.APIProviderID, TypeID: m.TypeID,
 			Features: m.Features, BillingRuleID: m.BillingRuleID, ForwardRuleID: m.ForwardRuleID,
 			InputUSDPer1M: m.InputUSDPer1M, OutputUSDPer1M: m.OutputUSDPer1M, FixedUSD: m.FixedUSD,
@@ -481,7 +551,7 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 			continue
 		}
 		seen[id] = true
-		cands = append(cands, candidate{ModelID: id, Name: id})
+		cands = append(cands, candidate{ModelID: id, TargetModelID: id, Name: id})
 	}
 
 	extMap := s.loadV1ModelExtMap()
@@ -491,11 +561,18 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 	importedCount := 0
 	var importedMids []string
 	var importedNames []string
+	channelFwdOverrides := map[string]uint64{}
+	channelUpstreamMap := map[string]string{}
+	channelModelUIDs := map[string]uint64{}
+	nextUID := s.nextModelUID(ctx, s.db)
 
 	for _, cand := range cands {
+		modelKey := cmp.Or(cand.TargetModelID, cand.ModelID)
+		upstreamID := cmp.Or(cand.ModelID, modelKey)
+
 		var existingB pricing.ModelRuleBinding
-		hasExisting := s.db.WithContext(ctx).Where("model = ?", cand.ModelID).First(&existingB).Error == nil
-		infProvID, infProvName, infTypeID, infTypeName, infDefFeat := v1compat.InferModelProviderAndType(cand.VendorName, "", cand.ModelID)
+		hasExisting := s.db.WithContext(ctx).Where("model = ?", modelKey).First(&existingB).Error == nil
+		infProvID, infProvName, infTypeID, infTypeName, infDefFeat := v1compat.InferModelProviderAndType(cand.VendorName, "", modelKey)
 		pID := cand.ProviderID
 		if pID == 0 {
 			pID = infProvID
@@ -506,11 +583,27 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 			tID = infTypeID
 		}
 		tName := cmp.Or(typeByID[tID].Name, infTypeName, "聊天")
-		numID := modelNumericID(cand.ModelID)
-		mid := cmp.Or(extMap[cand.ModelID].Mid, "m-"+strconv.FormatUint(numID, 10))
+		numID := modelNumericID(modelKey)
+		var uidVal uint64
+		var mid string
+		if hasExisting {
+			uidVal = existingB.UID
+			mid = cmp.Or(existingB.Mid, extMap[modelKey].Mid, "m-"+strconv.FormatUint(numID, 10))
+		} else {
+			uidVal = nextUID
+			nextUID++
+			mid = fmt.Sprintf("m-%d", uidVal)
+		}
+		channelModelUIDs[modelKey] = uidVal
+		if upstreamID != modelKey {
+			channelUpstreamMap[modelKey] = upstreamID
+		}
+		if req.ChannelID != nil && *req.ChannelID > 0 && cand.ForwardRuleID > 0 {
+			channelFwdOverrides[modelKey] = cand.ForwardRuleID
+		}
 
 		if !hasExisting {
-			bID, fID := s.matchDefaultRulesForModel(ctx, cand.ModelID, tName, billingRules, forwardRules)
+			bID, fID := s.matchDefaultRulesForModel(ctx, modelKey, tName, billingRules, forwardRules)
 			if cand.BillingRuleID > 0 {
 				bID = cand.BillingRuleID
 			}
@@ -527,8 +620,17 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 				feats = v1compat.ParseFeatureAttributes(defRaw)
 			}
 			featBytes, _ := json.Marshal(feats)
+			apiProvID := cand.APIProviderID
+			if apiProvID == 0 {
+				apiProvID = pID
+			}
+			origID := cmp.Or(cand.OriginalID, upstreamID)
+			alias := cand.ModelAlias
+			if alias == "" && upstreamID != modelKey {
+				alias = upstreamID
+			}
 
-			p := relay.ModelPrice{Model: cand.ModelID}
+			p := relay.ModelPrice{Model: modelKey}
 			if cand.InputUSDPer1M != nil && *cand.InputUSDPer1M > 0 {
 				p.InputUSDPer1M = decimal.NewFromFloat(*cand.InputUSDPer1M)
 			}
@@ -543,7 +645,7 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 				return
 			}
 			meta := ModelMeta{
-				Model:     cand.ModelID,
+				Model:     modelKey,
 				Vendor:    cmp.Or(cand.VendorName, pName),
 				Category:  tName,
 				Icon:      provByID[pID].Logo,
@@ -554,8 +656,9 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 				return
 			}
 			binding := pricing.ModelRuleBinding{
-				Model:               cand.ModelID,
+				Model:               modelKey,
 				DisplayName:         cand.Name,
+				ModelAlias:          alias,
 				BillingRuleID:       bID,
 				ForwardRuleIDs:      fwdJSON,
 				PreDeduction:        decimal.NewFromFloat(0.01),
@@ -564,41 +667,47 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 				GlobalDiscount:      decimal.NewFromInt(1),
 				IsListed:            1,
 				IsActive:            1,
+				UID:                 uidVal,
+				Mid:                 mid,
+				OriginalID:          origID,
+				ProviderID:          pID,
+				APIProviderID:       apiProvID,
+				TypeID:              tID,
+				FeatureAttributes:   string(featBytes),
+				GroupRatiosJSON:     "{}",
 			}
 			if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "model"}}, UpdateAll: true}).Create(&binding).Error; err != nil {
 				fail(c, http.StatusInternalServerError, "save model binding failed")
 				return
 			}
 
-			apiProvID := cand.APIProviderID
-			if apiProvID == 0 {
-				apiProvID = pID
-			}
-			newExts[cand.ModelID] = v1ModelExt{
+			newExts[modelKey] = v1ModelExt{
 				ProviderID:        pID,
 				APIProviderID:     apiProvID,
 				TypeID:            tID,
-				OriginalID:        cand.ModelID,
+				OriginalID:        origID,
 				Mid:               mid,
 				FeatureAttributes: string(featBytes),
 				GroupRatios:       "{}",
 			}
 			importedCount++
-		} else if extMap[cand.ModelID].Mid == "" {
-			ensureMids[cand.ModelID] = mid
+		} else if extMap[modelKey].Mid == "" {
+			ensureMids[modelKey] = mid
 		}
 
 		importedMids = append(importedMids, mid)
-		importedNames = append(importedNames, cand.ModelID)
+		importedNames = append(importedNames, modelKey)
 		results = append(results, gin.H{
-			"id":          numID,
-			"mid":         mid,
-			"model_id":    cand.ModelID,
-			"name":        cmp.Or(existingB.DisplayName, cand.Name),
-			"provider_id": pID,
-			"type_id":     tID,
-			"type_name":   tName,
-			"is_new":      !hasExisting,
+			"id":              cmp.Or(uidVal, numID),
+			"mid":             mid,
+			"model_id":        modelKey,
+			"upstream_model":  upstreamID,
+			"name":            cmp.Or(existingB.DisplayName, cand.Name),
+			"provider_id":     pID,
+			"type_id":         tID,
+			"type_name":       tName,
+			"forward_rule_id": channelFwdOverrides[modelKey],
+			"is_new":          !hasExisting,
 		})
 	}
 
@@ -645,8 +754,55 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 					mergedNames = append(mergedNames, name)
 				}
 			}
-			if err := tx.Model(&ch).Update("models", joinTrim(mergedNames)).Error; err != nil {
+			chUpdates := map[string]any{"models": joinTrim(mergedNames)}
+			if len(channelUpstreamMap) > 0 {
+				mapping := map[string]string{}
+				if strings.TrimSpace(ch.ModelMapping) != "" {
+					_ = json.Unmarshal([]byte(ch.ModelMapping), &mapping)
+				}
+				for k, v := range channelUpstreamMap {
+					mapping[k] = v
+				}
+				if b, merr := json.Marshal(mapping); merr == nil {
+					chUpdates["model_mapping"] = string(b)
+				}
+			}
+			if err := tx.Model(&ch).Updates(chUpdates).Error; err != nil {
 				return err
+			}
+			for _, name := range importedNames {
+				fwdOverride := channelFwdOverrides[name]
+				upName := channelUpstreamMap[name]
+				cm := relay.ChannelModelMeta{
+					ChannelID:      ch.ID,
+					Model:          name,
+					ModelUID:       channelModelUIDs[name],
+					UpstreamModel:  upName,
+					ForwardRuleID:  fwdOverride,
+					ResMappingJSON: "{}",
+					Enabled:        1,
+				}
+				var existingCM relay.ChannelModelMeta
+				cmErr := tx.Where("channel_id = ? AND model = ?", ch.ID, name).First(&existingCM).Error
+				if cmErr == nil {
+					upCols := map[string]any{"enabled": 1}
+					if fwdOverride > 0 {
+						upCols["forward_rule_id"] = fwdOverride
+					}
+					if upName != "" {
+						upCols["upstream_model"] = upName
+					}
+					if channelModelUIDs[name] > 0 {
+						upCols["model_uid"] = channelModelUIDs[name]
+					}
+					if uerr := tx.Model(&relay.ChannelModelMeta{}).Where("channel_id = ? AND model = ?", ch.ID, name).Updates(upCols).Error; uerr != nil && !isMissingSchemaErr(uerr) {
+						return uerr
+					}
+				} else if !isMissingSchemaErr(cmErr) {
+					if cerr := tx.Create(&cm).Error; cerr != nil && !isMissingSchemaErr(cerr) {
+						return cerr
+					}
+				}
 			}
 			return updateV1ChannelMeta(tx, ch.ID, func(meta *v1ChannelMeta) {
 				for _, mid := range importedMids {

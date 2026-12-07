@@ -1877,13 +1877,13 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                   aria-hidden={!showHeaderBrand}
                   onClick={() => {
                     if (!showHeaderBrand) return;
-                    navigate(isCyberHacker ? '/home-pro' : '/dashboard');
+                    navigate(isCyberHacker ? '/home-pro' : (user ? '/dashboard' : '/home'));
                   }}
                   onKeyDown={(e) => {
                     if (!showHeaderBrand) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
-                      navigate(isCyberHacker ? '/home-pro' : '/dashboard');
+                      navigate(isCyberHacker ? '/home-pro' : (user ? '/dashboard' : '/home'));
                     }
                   }}
                   style={{
@@ -2111,6 +2111,34 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
               `}</style>
               <div className="header-nav-hover-pill" />
               <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                  <Button
+                    type="text"
+                    href="/home"
+                    icon={
+                      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                        <path d="M12 3L3 10.2V20.5C3 20.8 3.2 21 3.5 21H9.5V14.5H14.5V21H20.5C20.8 21 21 20.8 21 20.5V10.2L12 3Z" fill={themeMode === 'light' ? '#b0b0b0' : '#555555'} />
+                        <path d="M12 3L21 10.2V11.2L12 4L3 11.2V10.2L12 3Z" fill={themeMode === 'light' ? '#757575' : '#9e9e9e'} />
+                      </svg>
+                    }
+                    style={{
+                      color: themeMode === 'light' ? '#1f2937' : '#fff',
+                      gap: 4,
+                      fontSize: 14,
+                      fontWeight: 500,
+                      height: screens.xs ? 34 : 40,
+                      width: screens.xs ? 34 : undefined,
+                      padding: screens.xs ? 0 : '0 10px 0 7px',
+                    }}
+                    onClick={(e) => {
+                      if (!e.metaKey && !e.ctrlKey) {
+                        e.preventDefault();
+                        navigate('/home');
+                      }
+                    }}
+                  >
+                    {!screens.xs && <span>{_t('menu.portal_home', '首页')}</span>}
+                  </Button>
+
                 {headerNavReady && isPluginVisibleForUser('model_marketplace') && (
                   <Button
                     type="text"
@@ -2191,6 +2219,68 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                       <span>{_t('menu.relay_api', 'API教程')}</span>
                     )}
                   </Button>
+                )}
+
+                {screens.xl && (
+                  <>
+                    <Button
+                      type="text"
+                      href="/home/partners"
+                      style={{
+                        color: themeMode === 'light' ? '#1f2937' : '#fff',
+                        fontSize: 14,
+                        fontWeight: 500,
+                        height: 40,
+                        padding: '0 10px',
+                      }}
+                      onClick={(e) => {
+                        if (!e.metaKey && !e.ctrlKey) {
+                          e.preventDefault();
+                          navigate('/home/partners');
+                        }
+                      }}
+                    >
+                      <span>{_t('menu.partners', '生态合作')}</span>
+                    </Button>
+                    <Button
+                      type="text"
+                      href="/home/about"
+                      style={{
+                        color: themeMode === 'light' ? '#1f2937' : '#fff',
+                        fontSize: 14,
+                        fontWeight: 500,
+                        height: 40,
+                        padding: '0 10px',
+                      }}
+                      onClick={(e) => {
+                        if (!e.metaKey && !e.ctrlKey) {
+                          e.preventDefault();
+                          navigate('/home/about');
+                        }
+                      }}
+                    >
+                      <span>{_t('menu.about_us', '关于我们')}</span>
+                    </Button>
+                    <Button
+                      type="text"
+                      href="/home/contact"
+                      style={{
+                        color: themeMode === 'light' ? '#1f2937' : '#fff',
+                        fontSize: 14,
+                        fontWeight: 500,
+                        height: 40,
+                        padding: '0 10px',
+                      }}
+                      onClick={(e) => {
+                        if (!e.metaKey && !e.ctrlKey) {
+                          e.preventDefault();
+                          navigate('/home/contact');
+                        }
+                      }}
+                    >
+                      <span>{_t('menu.contact_us', '联系我们')}</span>
+                    </Button>
+                  </>
                 )}
               </div>
 

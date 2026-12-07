@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -222,14 +223,23 @@ func (s *Server) v1ListChannels(c *gin.Context) {
 		return
 	}
 	metaMap := s.loadV1ChannelMetaMap()
+	grpMap := s.loadChannelGroupsMap(ctx)
+	modelFwdMap, modelBillMap := s.loadChannelModelOverridesMap(ctx)
 	out := make([]gin.H, 0, len(channels))
 	for _, ch := range channels {
-		out = append(out, s.formatV1TkeChannel(ch, metaMap[ch.ID]))
+		out = append(out, s.formatV1TkeChannelWithRelations(ch, metaMap[ch.ID], grpMap[ch.ID], modelFwdMap[ch.ID], modelBillMap[ch.ID]))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": out})
 }
 
 func (s *Server) formatV1TkeChannel(ch relay.Channel, meta v1ChannelMeta) gin.H {
+	ctx := context.Background()
+	grpMap := s.loadChannelGroupsMap(ctx)
+	modelFwdMap, modelBillMap := s.loadChannelModelOverridesMap(ctx)
+	return s.formatV1TkeChannelWithRelations(ch, meta, grpMap[ch.ID], modelFwdMap[ch.ID], modelBillMap[ch.ID])
+}
+
+func (s *Server) formatV1TkeChannelWithRelations(ch relay.Channel, meta v1ChannelMeta, groups []string, modelForwardRules, modelBillingRules map[string]uint64) gin.H {
 	models := []string{}
 	if len(meta.ModelMids) > 0 {
 		models = slices.Clone(meta.ModelMids)
@@ -244,45 +254,77 @@ func (s *Server) formatV1TkeChannel(ch relay.Channel, meta v1ChannelMeta) gin.H 
 	if strings.TrimSpace(ch.ModelMapping) != "" {
 		_ = json.Unmarshal([]byte(ch.ModelMapping), &mapping)
 	}
+	effGroups := normalizeGroupList(groups)
+	if len(effGroups) == 0 {
+		effGroups = splitCSVUnique(ch.UserGroupsCSV)
+	}
+	if len(effGroups) == 0 {
+		effGroups = normalizeGroupList(meta.UserGroups)
+	}
+	if ch.OwnerOrgID == 0 && len(effGroups) == 0 {
+		effGroups = []string{"default"}
+	}
+	effExcludes := normalizeGroupList(meta.ExcludeUserGroups)
+	if len(effExcludes) == 0 {
+		effExcludes = splitCSVUnique(ch.ExcludeUserGroupsCSV)
+	}
+	if effExcludes == nil {
+		effExcludes = []string{}
+	}
 	rateF, _ := ch.UpstreamCostRatio.Float64()
 	if rateF <= 0 {
 		rateF = 1
 	}
-	aid := cmp.Or(meta.GroupAID, "A"+strconv.FormatUint(ch.ID, 10))
+	aid := cmp.Or(ch.GroupAID, meta.GroupAID, "A"+strconv.FormatUint(ch.ID, 10))
 	var cfgVal any = map[string]any{}
 	if len(meta.Config) > 0 {
 		_ = json.Unmarshal(meta.Config, &cfgVal)
+	} else if strings.TrimSpace(ch.ConfigJSON) != "" && strings.TrimSpace(ch.ConfigJSON) != "{}" {
+		_ = json.Unmarshal([]byte(ch.ConfigJSON), &cfgVal)
 	}
 	var catID *uint64
 	if ch.CategoryID > 0 {
 		v := ch.CategoryID
 		catID = &v
 	}
+	presetID := meta.PresetID
+	if presetID == nil && ch.PresetID > 0 {
+		p := ch.PresetID
+		presetID = &p
+	}
+	sortOrder := meta.SortOrder
+	if sortOrder == 0 && ch.SortOrder != 0 {
+		sortOrder = ch.SortOrder
+	}
 	return gin.H{
-		"id":                  ch.ID,
-		"name":                ch.Name,
-		"provider_type":       cmp.Or(meta.RawProviderType, ch.Provider),
-		"base_url":            ch.BaseURL,
-		"models":              models,
-		"model_mapping":       mapping,
-		"user_groups":         slices.Clone(meta.UserGroups),
-		"exclude_user_groups": slices.Clone(meta.ExcludeUserGroups),
-		"group_aid":           aid,
-		"preset_id":           meta.PresetID,
-		"category_id":         catID,
-		"sort_order":          meta.SortOrder,
-		"priority":            ch.Priority,
-		"weight":              ch.Weight,
-		"status":              ch.Status,
-		"thinking_to_content": ch.ThinkingToContent == 1,
-		"quota_limit":         -1,
-		"quota_used":          0,
-		"daily_quota_limit":   -1,
-		"weekly_quota_limit":  -1,
-		"monthly_quota_limit": -1,
-		"rate":                rateF,
-		"config":              cfgVal,
-		"created_at":          time.Now().UTC().Format(time.RFC3339),
+		"id":                      ch.ID,
+		"name":                    ch.Name,
+		"provider_type":           cmp.Or(ch.RawProviderType, meta.RawProviderType, ch.Provider),
+		"base_url":                ch.BaseURL,
+		"models":                  models,
+		"model_mapping":           mapping,
+		"groups":                  effGroups,
+		"user_groups":             slices.Clone(effGroups),
+		"exclude_user_groups":     effExcludes,
+		"default_forward_rule_id": ch.DefaultForwardRuleID,
+		"model_forward_rules":     cloneStringUintMap(modelForwardRules),
+		"model_billing_rules":     cloneStringUintMap(modelBillingRules),
+		"group_aid":               aid,
+		"preset_id":               presetID,
+		"category_id":             catID,
+		"sort_order":              sortOrder,
+		"priority":                ch.Priority,
+		"weight":                  ch.Weight,
+		"status":                  ch.Status,
+		"thinking_to_content":     ch.ThinkingToContent == 1,
+		"quota_limit":             -1,
+		"quota_used":              0,
+		"daily_quota_limit":       -1,
+		"weekly_quota_limit":      -1,
+		"monthly_quota_limit":     -1,
+		"rate":                    rateF,
+		"config":                  cfgVal,
+		"created_at":              time.Now().UTC().Format(time.RFC3339),
 	}
 }
 
@@ -292,23 +334,27 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Name              string            `json:"name" binding:"required"`
-		ProviderType      string            `json:"provider_type"`
-		BaseURL           string            `json:"base_url"`
-		APIKey            string            `json:"api_key"`
-		Models            []string          `json:"models"`
-		ModelMapping      map[string]string `json:"model_mapping"`
-		Priority          int               `json:"priority"`
-		Weight            int               `json:"weight"`
-		Rate              float64           `json:"rate"`
-		CategoryID        *uint64           `json:"category_id"`
-		PresetID          *uint64           `json:"preset_id"`
-		SortOrder         int               `json:"sort_order"`
-		UserGroups        []string          `json:"user_groups"`
-		ExcludeUserGroups []string          `json:"exclude_user_groups"`
-		Config            json.RawMessage   `json:"config"`
-		Status            *int8             `json:"status"`
-		ThinkingToContent bool              `json:"thinking_to_content"`
+		Name                 string            `json:"name" binding:"required"`
+		ProviderType         string            `json:"provider_type"`
+		BaseURL              string            `json:"base_url"`
+		APIKey               string            `json:"api_key"`
+		Models               []string          `json:"models"`
+		ModelMapping         map[string]string `json:"model_mapping"`
+		Priority             int               `json:"priority"`
+		Weight               int               `json:"weight"`
+		Rate                 float64           `json:"rate"`
+		CategoryID           *uint64           `json:"category_id"`
+		PresetID             *uint64           `json:"preset_id"`
+		SortOrder            int               `json:"sort_order"`
+		Groups               []string          `json:"groups"`
+		UserGroups           []string          `json:"user_groups"`
+		ExcludeUserGroups    []string          `json:"exclude_user_groups"`
+		DefaultForwardRuleID uint64            `json:"default_forward_rule_id"`
+		ModelForwardRules    map[string]uint64 `json:"model_forward_rules"`
+		ModelBillingRules    map[string]uint64 `json:"model_billing_rules"`
+		Config               json.RawMessage   `json:"config"`
+		Status               *int8             `json:"status"`
+		ThinkingToContent    bool              `json:"thinking_to_content"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		fail(c, http.StatusBadRequest, "invalid channel request")
@@ -316,6 +362,29 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 	}
 
 	provider := mapTkeProviderToRelay(cmp.Or(req.ProviderType, "openai"))
+	fwdCheckIDs := make([]uint64, 0, 1+len(req.ModelForwardRules))
+	if req.DefaultForwardRuleID > 0 {
+		fwdCheckIDs = append(fwdCheckIDs, req.DefaultForwardRuleID)
+	}
+	for _, fid := range req.ModelForwardRules {
+		if fid > 0 {
+			fwdCheckIDs = append(fwdCheckIDs, fid)
+		}
+	}
+	if err := s.validateForwardRuleIDs(c.Request.Context(), fwdCheckIDs...); err != nil {
+		fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	billCheckIDs := make([]uint64, 0, len(req.ModelBillingRules))
+	for _, bid := range req.ModelBillingRules {
+		if bid > 0 {
+			billCheckIDs = append(billCheckIDs, bid)
+		}
+	}
+	if err := s.validateBillingRuleIDs(c.Request.Context(), billCheckIDs...); err != nil {
+		fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	baseURL := strings.TrimSpace(req.BaseURL)
 	apiKey := strings.TrimSpace(req.APIKey)
 	primary, subs := s.resolveV1SubChannels(req.PresetID, req.Config)
@@ -379,20 +448,48 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 	if req.ThinkingToContent {
 		thinkingToContent = 1
 	}
+	effGroups := normalizeGroupList(req.Groups)
+	if len(effGroups) == 0 {
+		effGroups = normalizeGroupList(req.UserGroups)
+	}
+	effGroups = s.normalizeChannelInputGroups(c.Request.Context(), effGroups)
+	if len(effGroups) == 0 {
+		effGroups = []string{"default"}
+	}
+	effExcludes := normalizeGroupList(req.ExcludeUserGroups)
+	cfgJSON := "{}"
+	if len(bytes.TrimSpace(req.Config)) > 0 {
+		cfgJSON = string(bytes.TrimSpace(req.Config))
+	}
+	subIDs := make([]uint64, 0, len(subs))
+	for _, sub := range subs {
+		subIDs = append(subIDs, sub.ID)
+	}
+	if len(subIDs) == 0 {
+		subIDs = parseSubChannelIDsJSON(cfgJSON)
+	}
+
 	ch := relay.Channel{
-		Name:               strings.TrimSpace(req.Name),
-		Provider:           provider,
-		BaseURL:            baseURL,
-		CredentialEnc:      credEnc,
-		Models:             joinTrim(canonicalModels),
-		ModelMapping:       mappingJSON,
-		Priority:           req.Priority,
-		Weight:             weight,
-		MaxConcurrentTasks: 3,
-		ThinkingToContent:  thinkingToContent,
-		CategoryID:         catID,
-		UpstreamCostRatio:  rateDec,
-		Status:             status,
+		Name:                 strings.TrimSpace(req.Name),
+		Provider:             provider,
+		BaseURL:              baseURL,
+		CredentialEnc:        credEnc,
+		Models:               joinTrim(canonicalModels),
+		ModelMapping:         mappingJSON,
+		Priority:             req.Priority,
+		Weight:               weight,
+		MaxConcurrentTasks:   3,
+		ThinkingToContent:    thinkingToContent,
+		CategoryID:           catID,
+		UpstreamCostRatio:    rateDec,
+		Status:               status,
+		RawProviderType:      strings.TrimSpace(req.ProviderType),
+		PresetID:             derefUint64(req.PresetID),
+		SortOrder:            req.SortOrder,
+		DefaultForwardRuleID: req.DefaultForwardRuleID,
+		UserGroupsCSV:        joinTrim(effGroups),
+		ExcludeUserGroupsCSV: joinTrim(effExcludes),
+		ConfigJSON:           cfgJSON,
 	}
 	if err := s.db.WithContext(c.Request.Context()).Create(&ch).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "create channel failed")
@@ -406,12 +503,16 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 		ModelMids:         rawModelMids,
 		GroupAID:          "A" + strconv.FormatUint(ch.ID, 10),
 		SortOrder:         req.SortOrder,
-		UserGroups:        req.UserGroups,
-		ExcludeUserGroups: req.ExcludeUserGroups,
+		UserGroups:        effGroups,
+		ExcludeUserGroups: effExcludes,
 		Config:            req.Config,
 	}
 	if err := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
-		return updateV1ChannelMeta(tx, ch.ID, func(current *v1ChannelMeta) { *current = meta })
+		_ = tx.Model(&relay.Channel{}).Where("id = ?", ch.ID).Update("group_aid", meta.GroupAID).Error
+		if err := updateV1ChannelMeta(tx, ch.ID, func(current *v1ChannelMeta) { *current = meta }); err != nil {
+			return err
+		}
+		return s.syncChannelNormalizedRelations(c.Request.Context(), tx, &ch, effGroups, canonicalModels, req.ModelMapping, req.ModelForwardRules, req.ModelBillingRules, subIDs)
 	}); err != nil {
 		s.Log().Error("save channel metadata", "channel", ch.ID, "err", err)
 		fail(c, http.StatusInternalServerError, "save channel metadata failed")
@@ -419,8 +520,10 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 	}
 	s.invalidateSettingsCache()
 	s.invalidateCache(relay.KindChannel, "")
+	s.invalidateCache(relay.KindForwardRule, "")
+	s.invalidateCache(relay.KindBillingRule, "")
 	s.writeAudit(c, "v1_channel_create", strconv.FormatUint(ch.ID, 10), "created channel "+ch.Name)
-	c.JSON(http.StatusCreated, gin.H{"data": s.formatV1TkeChannel(ch, meta)})
+	c.JSON(http.StatusCreated, gin.H{"data": s.formatV1TkeChannelWithRelations(ch, meta, effGroups, req.ModelForwardRules, req.ModelBillingRules)})
 }
 
 func (s *Server) v1UpdateChannel(c *gin.Context) {
@@ -434,23 +537,27 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Name              *string            `json:"name"`
-		ProviderType      *string            `json:"provider_type"`
-		BaseURL           *string            `json:"base_url"`
-		APIKey            *string            `json:"api_key"`
-		Models            *[]string          `json:"models"`
-		ModelMapping      *map[string]string `json:"model_mapping"`
-		Priority          *int               `json:"priority"`
-		Weight            *int               `json:"weight"`
-		Rate              *float64           `json:"rate"`
-		CategoryID        *uint64            `json:"category_id"`
-		PresetID          *uint64            `json:"preset_id"`
-		SortOrder         *int               `json:"sort_order"`
-		UserGroups        *[]string          `json:"user_groups"`
-		ExcludeUserGroups *[]string          `json:"exclude_user_groups"`
-		Config            json.RawMessage    `json:"config"`
-		Status            *int8              `json:"status"`
-		ThinkingToContent *bool              `json:"thinking_to_content"`
+		Name                 *string            `json:"name"`
+		ProviderType         *string            `json:"provider_type"`
+		BaseURL              *string            `json:"base_url"`
+		APIKey               *string            `json:"api_key"`
+		Models               *[]string          `json:"models"`
+		ModelMapping         *map[string]string `json:"model_mapping"`
+		Priority             *int               `json:"priority"`
+		Weight               *int               `json:"weight"`
+		Rate                 *float64           `json:"rate"`
+		CategoryID           *uint64            `json:"category_id"`
+		PresetID             *uint64            `json:"preset_id"`
+		SortOrder            *int               `json:"sort_order"`
+		Groups               *[]string          `json:"groups"`
+		UserGroups           *[]string          `json:"user_groups"`
+		ExcludeUserGroups    *[]string          `json:"exclude_user_groups"`
+		DefaultForwardRuleID *uint64            `json:"default_forward_rule_id"`
+		ModelForwardRules    *map[string]uint64 `json:"model_forward_rules"`
+		ModelBillingRules    *map[string]uint64 `json:"model_billing_rules"`
+		Config               json.RawMessage    `json:"config"`
+		Status               *int8              `json:"status"`
+		ThinkingToContent    *bool              `json:"thinking_to_content"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		fail(c, http.StatusBadRequest, "invalid request body")
@@ -463,6 +570,7 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 	}
 	if req.ProviderType != nil {
 		updates["provider"] = mapTkeProviderToRelay(*req.ProviderType)
+		updates["raw_provider_type"] = strings.TrimSpace(*req.ProviderType)
 	}
 	if req.BaseURL != nil && strings.TrimSpace(*req.BaseURL) != "" {
 		updates["base_url"] = strings.TrimSpace(*req.BaseURL)
@@ -479,11 +587,43 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		}
 		updates["credential_enc"] = enc
 	}
+
+	var fwdCheckIDs []uint64
+	if req.DefaultForwardRuleID != nil {
+		if *req.DefaultForwardRuleID > 0 {
+			fwdCheckIDs = append(fwdCheckIDs, *req.DefaultForwardRuleID)
+		}
+		updates["default_forward_rule_id"] = *req.DefaultForwardRuleID
+	}
+	if req.ModelForwardRules != nil {
+		for _, fid := range *req.ModelForwardRules {
+			if fid > 0 {
+				fwdCheckIDs = append(fwdCheckIDs, fid)
+			}
+		}
+	}
+	if err := s.validateForwardRuleIDs(c.Request.Context(), fwdCheckIDs...); err != nil {
+		fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	var billCheckIDs []uint64
+	if req.ModelBillingRules != nil {
+		for _, bid := range *req.ModelBillingRules {
+			if bid > 0 {
+				billCheckIDs = append(billCheckIDs, bid)
+			}
+		}
+	}
+	if err := s.validateBillingRuleIDs(c.Request.Context(), billCheckIDs...); err != nil {
+		fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var canonicalModels []string
 	var updatedModelMids []string
 	if req.Models != nil {
-		canonicalModels, rawMids := s.resolveCanonicalChannelModels(c.Request.Context(), *req.Models)
+		canonicalModels, updatedModelMids = s.resolveCanonicalChannelModels(c.Request.Context(), *req.Models)
 		updates["models"] = joinTrim(canonicalModels)
-		updatedModelMids = rawMids
 	}
 	if req.ModelMapping != nil {
 		if b, err := json.Marshal(*req.ModelMapping); err == nil {
@@ -502,22 +642,56 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 	if req.CategoryID != nil {
 		updates["category_id"] = *req.CategoryID
 	}
+	if req.PresetID != nil {
+		updates["preset_id"] = *req.PresetID
+	}
+	if req.SortOrder != nil {
+		updates["sort_order"] = *req.SortOrder
+	}
 	if req.Status != nil {
 		updates["status"] = *req.Status
 	}
 	if req.ThinkingToContent != nil {
 		updates["thinking_to_content"] = b2i8(*req.ThinkingToContent)
 	}
+	var updatedGroups []string
+	hasGroupUpdate := req.Groups != nil || req.UserGroups != nil
+	if req.Groups != nil {
+		updatedGroups = s.normalizeChannelInputGroups(c.Request.Context(), *req.Groups)
+	} else if req.UserGroups != nil {
+		updatedGroups = s.normalizeChannelInputGroups(c.Request.Context(), *req.UserGroups)
+	}
+	if hasGroupUpdate {
+		if ch.OwnerOrgID == 0 && len(updatedGroups) == 0 {
+			updatedGroups = []string{"default"}
+		}
+		updates["user_groups_csv"] = joinTrim(updatedGroups)
+	}
+	var updatedExcludes []string
+	if req.ExcludeUserGroups != nil {
+		updatedExcludes = normalizeGroupList(*req.ExcludeUserGroups)
+		updates["exclude_user_groups_csv"] = joinTrim(updatedExcludes)
+	}
+	if len(bytes.TrimSpace(req.Config)) > 0 {
+		updates["config_json"] = string(bytes.TrimSpace(req.Config))
+	}
+
+	ctx := c.Request.Context()
 	if len(updates) > 0 {
-		if err := s.db.WithContext(c.Request.Context()).Model(&relay.Channel{}).Where("id = ?", id).Updates(updates).Error; err != nil {
+		if err := s.db.WithContext(ctx).Model(&relay.Channel{}).Where("id = ?", id).Updates(updates).Error; err != nil {
 			fail(c, http.StatusInternalServerError, "update channel failed")
 			return
 		}
 	}
 
+	existingGroups := s.loadChannelGroupsMap(ctx)[id]
+	allFwdMap, allBillMap := s.loadChannelModelOverridesMap(ctx)
+	existingModelFwds := allFwdMap[id]
+	existingModelBills := allBillMap[id]
+
 	var meta v1ChannelMeta
-	if err := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
-		return updateV1ChannelMeta(tx, id, func(current *v1ChannelMeta) {
+	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := updateV1ChannelMeta(tx, id, func(current *v1ChannelMeta) {
 			if req.Models != nil {
 				current.ModelMids = updatedModelMids
 			}
@@ -530,17 +704,54 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 			if req.SortOrder != nil {
 				current.SortOrder = *req.SortOrder
 			}
-			if req.UserGroups != nil {
-				current.UserGroups = *req.UserGroups
+			if hasGroupUpdate {
+				current.UserGroups = updatedGroups
 			}
 			if req.ExcludeUserGroups != nil {
-				current.ExcludeUserGroups = *req.ExcludeUserGroups
+				current.ExcludeUserGroups = updatedExcludes
 			}
 			if len(req.Config) > 0 {
 				current.Config = req.Config
 			}
 			meta = *current
-		})
+		}); err != nil {
+			return err
+		}
+
+		var refreshed relay.Channel
+		if err := tx.Where("id = ?", id).First(&refreshed).Error; err != nil {
+			return err
+		}
+		effGroups := existingGroups
+		if hasGroupUpdate {
+			effGroups = updatedGroups
+		} else if len(effGroups) == 0 {
+			effGroups = normalizeGroupList(meta.UserGroups)
+		}
+		effModels := canonicalModels
+		if req.Models == nil {
+			for item := range strings.SplitSeq(refreshed.Models, ",") {
+				if m := strings.TrimSpace(item); m != "" {
+					effModels = append(effModels, m)
+				}
+			}
+		}
+		effMapping := map[string]string{}
+		if req.ModelMapping != nil {
+			effMapping = *req.ModelMapping
+		} else if strings.TrimSpace(refreshed.ModelMapping) != "" {
+			_ = json.Unmarshal([]byte(refreshed.ModelMapping), &effMapping)
+		}
+		effModelFwds := existingModelFwds
+		if req.ModelForwardRules != nil {
+			effModelFwds = *req.ModelForwardRules
+		}
+		effModelBills := existingModelBills
+		if req.ModelBillingRules != nil {
+			effModelBills = *req.ModelBillingRules
+		}
+		subIDs := parseSubChannelIDsJSON(cmp.Or(string(meta.Config), refreshed.ConfigJSON))
+		return s.syncChannelNormalizedRelations(ctx, tx, &refreshed, effGroups, effModels, effMapping, effModelFwds, effModelBills, subIDs)
 	}); err != nil {
 		s.Log().Error("update channel metadata", "channel", id, "err", err)
 		fail(c, http.StatusInternalServerError, "update channel metadata failed")
@@ -549,7 +760,7 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 	s.invalidateSettingsCache()
 	primary, subs := s.resolveV1SubChannels(meta.PresetID, meta.Config)
 	if len(subs) > 0 {
-		s.syncChannelSubCredentials(c.Request.Context(), id, subs)
+		s.syncChannelSubCredentials(ctx, id, subs)
 	}
 	if primary != nil {
 		subUp := map[string]any{}
@@ -563,13 +774,43 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 			subUp["provider"] = mapTkeProviderToRelay(primary.ProviderType)
 		}
 		if len(subUp) > 0 {
-			_ = s.db.WithContext(c.Request.Context()).Model(&relay.Channel{}).Where("id = ?", id).Updates(subUp).Error
+			_ = s.db.WithContext(ctx).Model(&relay.Channel{}).Where("id = ?", id).Updates(subUp).Error
 		}
 	}
 
-	_ = s.db.WithContext(c.Request.Context()).Where("id = ?", id).First(&ch).Error
+	_ = s.db.WithContext(ctx).Where("id = ?", id).First(&ch).Error
+	s.invalidateSettingsCache()
 	s.invalidateCache(relay.KindChannel, "")
-	c.JSON(http.StatusOK, gin.H{"data": s.formatV1TkeChannel(ch, meta)})
+	s.invalidateCache(relay.KindForwardRule, "")
+	s.invalidateCache(relay.KindBillingRule, "")
+	outFwdMap, outBillMap := s.loadChannelModelOverridesMap(ctx)
+	c.JSON(http.StatusOK, gin.H{"data": s.formatV1TkeChannelWithRelations(ch, meta, s.loadChannelGroupsMap(ctx)[id], outFwdMap[id], outBillMap[id])})
+}
+
+func (s *Server) validateRuleIDsExist(ctx context.Context, table, errMsg string, ids ...uint64) error {
+	clean := compactUintIDs(ids)
+	if len(clean) == 0 {
+		return nil
+	}
+	var cnt int64
+	if err := s.db.WithContext(ctx).Table(table).Where("id IN ?", clean).Count(&cnt).Error; err != nil {
+		if isMissingSchemaErr(err) {
+			return nil
+		}
+		return err
+	}
+	if cnt != int64(len(clean)) {
+		return errors.New(errMsg)
+	}
+	return nil
+}
+
+func (s *Server) validateForwardRuleIDs(ctx context.Context, ids ...uint64) error {
+	return s.validateRuleIDsExist(ctx, "forward_rules", "referenced forward rule id not found", ids...)
+}
+
+func (s *Server) validateBillingRuleIDs(ctx context.Context, ids ...uint64) error {
+	return s.validateRuleIDsExist(ctx, "billing_rules", "referenced billing rule id not found", ids...)
 }
 
 func (s *Server) v1DeleteChannel(c *gin.Context) {
@@ -579,6 +820,15 @@ func (s *Server) v1DeleteChannel(c *gin.Context) {
 	}
 	if err := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("channel_id = ?", id).Delete(&relay.ChannelCredential{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("channel_id = ?", id).Delete(&relay.ChannelGroupMeta{}).Error; err != nil && !isMissingSchemaErr(err) {
+			return err
+		}
+		if err := tx.Where("channel_id = ?", id).Delete(&relay.ChannelModelMeta{}).Error; err != nil && !isMissingSchemaErr(err) {
+			return err
+		}
+		if err := tx.Where("channel_id = ?", id).Delete(&ChannelSubTargetRow{}).Error; err != nil && !isMissingSchemaErr(err) {
 			return err
 		}
 		if err := tx.Delete(&relay.Channel{}, id).Error; err != nil {
@@ -1208,18 +1458,72 @@ func (s *Server) v1ListUpstreams(c *gin.Context) {
 	c.JSON(http.StatusOK, out)
 }
 
+func (s *Server) normalizeChannelInputGroups(ctx context.Context, raw []string) []string {
+	cleaned := normalizeGroupList(raw)
+	if len(cleaned) == 0 {
+		return cleaned
+	}
+	needNumeric := false
+	for _, g := range cleaned {
+		if _, err := strconv.Atoi(g); err == nil {
+			needNumeric = true
+			break
+		}
+	}
+	if !needNumeric {
+		return cleaned
+	}
+	groups, err := s.listServiceGroupsWithFallback(ctx)
+	if err != nil || len(groups) == 0 {
+		return cleaned
+	}
+	slices.SortFunc(groups, func(a, b ServiceGroup) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	knownNames := make(map[string]bool, len(groups))
+	for _, g := range groups {
+		knownNames[g.Name] = true
+	}
+	out := make([]string, 0, len(cleaned))
+	for _, g := range cleaned {
+		if knownNames[g] {
+			out = append(out, g)
+			continue
+		}
+		if idx, err := strconv.Atoi(g); err == nil && idx >= 1 && idx <= len(groups) {
+			out = append(out, groups[idx-1].Name)
+			continue
+		}
+		out = append(out, g)
+	}
+	return normalizeGroupList(out)
+}
+
 func (s *Server) v1ListUserLevels(c *gin.Context) {
-	var rows []GroupRatio
-	_ = s.readOnly().WithContext(c.Request.Context()).Order("name").Find(&rows).Error
-	out := make([]gin.H, 0, len(rows))
-	for i, r := range rows {
-		disc, _ := r.Ratio.Float64()
+	ctx := c.Request.Context()
+	groups, err := s.listServiceGroupsWithFallback(ctx)
+	if err != nil {
+		var rows []GroupRatio
+		_ = s.readOnly().WithContext(ctx).Order("name ASC").Find(&rows).Error
+		for _, r := range rows {
+			groups = append(groups, ServiceGroup{Name: r.Name, Ratio: r.Ratio, DisplayName: r.Name, IsPublic: 1, Status: 1})
+		}
+	}
+	slices.SortFunc(groups, func(a, b ServiceGroup) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	out := make([]gin.H, 0, len(groups))
+	for i, g := range groups {
+		disc, _ := g.Ratio.Float64()
 		out = append(out, gin.H{
 			"id":                     i + 1,
-			"name":                   r.Name,
-			"group_key":              r.Name,
+			"name":                   cmp.Or(strings.TrimSpace(g.DisplayName), g.Name),
+			"group_key":              g.Name,
+			"description":            g.Description,
+			"is_public":              g.IsPublic,
+			"status":                 g.Status,
 			"discount":               disc,
-			"is_default":             map[bool]int{true: 1, false: 0}[r.Name == "default"],
+			"is_default":             map[bool]int{true: 1, false: 0}[g.Name == "default"],
 			"allow_view_log_details": 1,
 		})
 	}

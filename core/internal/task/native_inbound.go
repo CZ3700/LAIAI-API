@@ -25,7 +25,7 @@ func (s *Service) authKeyFlexible(c *gin.Context) (*identity.APIKey, bool) {
 		taskErr(c, http.StatusUnauthorized, "missing api key")
 		return nil, false
 	}
-	key, err := identity.VerifyKey(s.DB, raw, s.Now())
+	key, err := s.verifyKey(c.Request.Context(), raw)
 	if err != nil {
 		taskErr(c, http.StatusUnauthorized, "invalid api key")
 		return nil, false
@@ -189,7 +189,7 @@ func contentFromAnyMap(all map[string]any) []any {
 
 // HandleArkNativeList 处理 GET /api/v3/contents/generations/tasks（租户隔离分页列表）。
 func (s *Service) HandleArkNativeList(c *gin.Context) {
-	key, ok := s.authKeyFlexible(c)
+	key, ok := s.authKeyFresh(c)
 	if !ok {
 		return
 	}
@@ -248,7 +248,7 @@ func (s *Service) HandleViduNativeCreate(c *gin.Context) {
 	rawCopy := maps.Clone(all)
 	delete(all, "model")
 	t, err := s.Submit(c.Request.Context(), SubmitInput{
-		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID,
+		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, GroupName: key.GroupName,
 		Model:       model,
 		Content:     contentFromAnyMap(all),
 		Params:      all,
@@ -267,7 +267,7 @@ func (s *Service) HandleViduNativeCreate(c *gin.Context) {
 
 // HandleViduNativeGet 处理 GET /ent/v2/tasks/:id/creations。
 func (s *Service) HandleViduNativeGet(c *gin.Context) {
-	key, ok := s.authKeyFlexible(c)
+	key, ok := s.authKeyFresh(c)
 	if !ok {
 		return
 	}
@@ -312,7 +312,7 @@ func (s *Service) HandleMiniMaxV2NativeCreate(c *gin.Context) {
 	rawCopy := maps.Clone(all)
 	delete(all, "model")
 	t, err := s.Submit(c.Request.Context(), SubmitInput{
-		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID,
+		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, GroupName: key.GroupName,
 		Model:       model,
 		Content:     contentFromAnyMap(all),
 		Params:      all,
@@ -329,7 +329,7 @@ func (s *Service) HandleMiniMaxV2NativeCreate(c *gin.Context) {
 
 // HandleMiniMaxV2NativeGet 处理 GET /v2/query/video_generation/:id 与 ?task_id=...。
 func (s *Service) HandleMiniMaxV2NativeGet(c *gin.Context) {
-	key, ok := s.authKeyFlexible(c)
+	key, ok := s.authKeyFresh(c)
 	if !ok {
 		return
 	}
@@ -374,7 +374,7 @@ func (s *Service) HandleKlingV3NativeCreate(c *gin.Context) {
 	rawCopy := maps.Clone(all)
 	delete(all, "model")
 	t, err := s.Submit(c.Request.Context(), SubmitInput{
-		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID,
+		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, GroupName: key.GroupName,
 		Model:       model,
 		Content:     contentFromAnyMap(all),
 		Params:      all,
@@ -391,7 +391,7 @@ func (s *Service) HandleKlingV3NativeCreate(c *gin.Context) {
 
 // HandleKlingV3NativeList 处理 GET /tasks?task_ids=id1,id2。
 func (s *Service) HandleKlingV3NativeList(c *gin.Context) {
-	key, ok := s.authKeyFlexible(c)
+	key, ok := s.authKeyFresh(c)
 	if !ok {
 		return
 	}
@@ -462,7 +462,7 @@ func (s *Service) HandleDashScopeNativeCreate(c *gin.Context) {
 	}
 	delete(params, "model")
 	t, err := s.Submit(c.Request.Context(), SubmitInput{
-		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID,
+		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, GroupName: key.GroupName,
 		Model:       model,
 		Content:     contentFromAnyMap(all),
 		Params:      params,
@@ -479,7 +479,7 @@ func (s *Service) HandleDashScopeNativeCreate(c *gin.Context) {
 
 // HandleDashScopeNativeGet 处理 GET /api/v1/tasks/:id（按任务所属原始入站路径自动回包 DashScope / OpenAI）。
 func (s *Service) HandleDashScopeNativeGet(c *gin.Context) {
-	key, ok := s.authKeyFlexible(c)
+	key, ok := s.authKeyFresh(c)
 	if !ok {
 		return
 	}
@@ -555,7 +555,7 @@ func (s *Service) HandleMediaKitNativeCreate(c *gin.Context) {
 	rawCopy := maps.Clone(all)
 	delete(all, "model")
 	t, err := s.Submit(c.Request.Context(), SubmitInput{
-		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID,
+		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, GroupName: key.GroupName,
 		Model:       model,
 		Content:     contentFromAnyMap(all),
 		Params:      all,

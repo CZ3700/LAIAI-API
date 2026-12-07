@@ -351,6 +351,23 @@ export interface WalletStats {
   discounted_models?: UserDiscountedModel[];
 }
 
+export interface ServiceGroup {
+  name: string;
+  display_name: string;
+  description?: string;
+  ratio: string;
+  ratio_num: number;
+  is_public: number;
+  status: number;
+  sort_order: number;
+  allowed_levels?: number[];
+  grant_org_ids?: number[];
+  channel_count?: number;
+  is_default?: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface Channel {
   id: number;
   name: string;
@@ -358,8 +375,12 @@ export interface Channel {
   base_url: string;
   models: string[];
   model_mapping: Record<string, string>;
+  groups?: string[];
   user_groups: string[];
   exclude_user_groups?: string[];
+  default_forward_rule_id?: number;
+  model_forward_rules?: Record<string, number>;
+  model_billing_rules?: Record<string, number>;
   group_aid?: string;
   preset_id?: number | null;
   category_id?: number | null;
@@ -413,6 +434,7 @@ export interface ApiToken {
   rpm_limit: number;
   billing_rule: string;
   forward_rule_ids?: string;
+  group_name?: string;
   is_active: number | boolean;
   only_playground?: number;
   only_playground_2026?: number;
@@ -701,6 +723,10 @@ interface SiteSettings {
   enable_theme_toggle?: boolean;
   default_theme?: 'light' | 'dark';
   copyright?: string;
+  support_email?: string;
+  contact_phone?: string;
+  contact_address?: string;
+  icp_number?: string;
   supported_languages?: string[];
   default_language?: string;
   admin_path?: string;

@@ -117,6 +117,7 @@ func (s *Server) authenticateGatewayKey(c *gin.Context) (*identity.APIKey, bool)
 // GET /v1/balance: 返回当前 API Key 令牌子配额的剩余与已用额度。
 func (s *Server) getTokenBalance(c *gin.Context) {
 	c.Header("Cache-Control", "private, no-store")
+	s.FlushKeyUsage(c.Request.Context())
 	key, ok := s.authenticateGatewayKey(c)
 	if !ok {
 		return
@@ -181,17 +182,23 @@ func (s *Server) listPricedModels(c *gin.Context) {
 		c.AbortWithStatusJSON(status, gin.H{"error": gin.H{"message": message, "type": "laiai_relay_error"}})
 	}
 	c.Header("Cache-Control", "private, no-store")
-	key, ok := s.authenticateGatewayKey(c)
-	if !ok {
+	rawKey := extractGatewayAPIKey(c)
+	if rawKey == "" {
+		reject(http.StatusUnauthorized, "missing api key")
 		return
 	}
 	ctx := c.Request.Context()
-	var channels []relay.Channel
-	if err := s.readOnly().WithContext(ctx).
-		Select("id,provider,models,model_mapping,status,owner_org_id").
-		Where("status = 1 AND (owner_org_id = 0 OR owner_org_id = ?)", key.OrgID).
-		Order("id").Find(&channels).Error; err != nil {
-		reject(503, "model catalog unavailable")
+	var (
+		key *identity.APIKey
+		err error
+	)
+	if s.relay != nil {
+		key, err = s.relay.VerifyAPIKey(ctx, rawKey)
+	} else {
+		key, err = identity.VerifyKey(s.db.WithContext(ctx), rawKey, s.now())
+	}
+	if err != nil {
+		reject(http.StatusUnauthorized, "invalid api key")
 		return
 	}
 	var prices []relay.ModelPrice
@@ -220,14 +227,37 @@ func (s *Server) listPricedModels(c *gin.Context) {
 	}
 	entries := make([]modelEntry, 0, len(priced))
 	seen := map[string]bool{}
-	for _, ch := range channels {
-		for m := range strings.SplitSeq(ch.Models, ",") {
-			m = strings.TrimSpace(m)
-			if m == "" || seen[m] || !priced[m] || !key.AllowsModel(m) {
+	if s.relay != nil {
+		visible, verr := s.relay.VisibleModelsForKey(key)
+		if verr != nil {
+			reject(503, "model catalog unavailable")
+			return
+		}
+		for m, provider := range visible {
+			if seen[m] || !priced[m] || !key.AllowsModel(m) {
 				continue
 			}
 			seen[m] = true
-			entries = append(entries, modelEntry{ID: m, OwnedBy: ch.Provider})
+			entries = append(entries, modelEntry{ID: m, OwnedBy: provider})
+		}
+	} else {
+		var channels []relay.Channel
+		if err := s.readOnly().WithContext(ctx).
+			Select("id,provider,models,model_mapping,status,owner_org_id").
+			Where("status = 1 AND (owner_org_id = 0 OR owner_org_id = ?)", key.OrgID).
+			Order("id").Find(&channels).Error; err != nil {
+			reject(503, "model catalog unavailable")
+			return
+		}
+		for _, ch := range channels {
+			for m := range strings.SplitSeq(ch.Models, ",") {
+				m = strings.TrimSpace(m)
+				if m == "" || seen[m] || !priced[m] || !key.AllowsModel(m) {
+					continue
+				}
+				seen[m] = true
+				entries = append(entries, modelEntry{ID: m, OwnedBy: ch.Provider})
+			}
 		}
 	}
 	slices.SortFunc(entries, func(a, b modelEntry) int {

@@ -54,11 +54,23 @@ type Channel struct {
 	QuotaLimitUSD        decimal.Decimal `gorm:"column:quota_limit_usd"`
 	UsedQuotaUSD         decimal.Decimal `gorm:"column:used_quota_usd"`
 	Remark               string          `gorm:"column:remark"`
+	RawProviderType      string          `gorm:"column:raw_provider_type"`
+	PresetID             uint64          `gorm:"column:preset_id"`
+	GroupAID             string          `gorm:"column:group_aid"`
+	SortOrder            int             `gorm:"column:sort_order"`
+	DefaultForwardRuleID uint64          `gorm:"column:default_forward_rule_id"`
+	UserGroupsCSV        string          `gorm:"column:user_groups_csv"`
+	ExcludeUserGroupsCSV string          `gorm:"column:exclude_user_groups_csv"`
+	ConfigJSON           string          `gorm:"column:config_json"`
 
 	// Credentials：该渠道的启用 key 列表（非持久列；快照/选择器按需填充，0034 Multi-key）。
 	// 空 = 回退 CredentialEnc 单 key（legacy）。调用方只读，绝不原地改。
-	Credentials []ChannelCredential `gorm:"-"`
-	compiled    *compiledChannel    `gorm:"-"`
+	Credentials      []ChannelCredential         `gorm:"-"`
+	SelectedConfigID uint64                      `gorm:"-"` // HA 命中子渠道时的 channel_configs.id
+	SelectedGroup    string                      `gorm:"-"` // 命中的路由分组
+	modelRuleMap     map[string]ChannelModelMeta `gorm:"-"` // 来自 channel_models 的按模型规则覆盖
+	subTargets       []ChannelSubTargetMeta      `gorm:"-"` // 来自 channel_sub_targets + channel_configs
+	compiled         *compiledChannel            `gorm:"-"`
 }
 
 type patternMapping struct {
@@ -165,8 +177,17 @@ func (c *Channel) upstreamURL(defaultPath string) string {
 }
 
 // UpstreamModel 返回该渠道上游实际使用的模型名（无映射/解析失败 → 原名）。
+// 优先级：channel_models.upstream_model / channel.model_mapping > 原名。
 // 计费、调用记录、对外响应一律用对外名；映射只影响上游请求体。
 func (c *Channel) UpstreamModel(model string) string {
+	if c == nil {
+		return model
+	}
+	if len(c.modelRuleMap) > 0 {
+		if cm, ok := c.modelRuleMap[model]; ok && cm.UpstreamModel != "" {
+			return cm.UpstreamModel
+		}
+	}
 	if c.compiled != nil {
 		if v, ok := c.compiled.exactMap[model]; ok && v != "" {
 			return v
@@ -194,6 +215,28 @@ func (c *Channel) UpstreamModel(model string) string {
 	return model
 }
 
+// ModelForwardRuleID returns any explicit per-channel per-model forward_rule_id override.
+func (c *Channel) ModelForwardRuleID(model string) uint64 {
+	if c == nil || len(c.modelRuleMap) == 0 {
+		return 0
+	}
+	if cm, ok := c.modelRuleMap[model]; ok {
+		return cm.ForwardRuleID
+	}
+	return 0
+}
+
+// ModelBillingRuleID returns any explicit per-channel per-model billing_rule_id override.
+func (c *Channel) ModelBillingRuleID(model string) uint64 {
+	if c == nil || len(c.modelRuleMap) == 0 {
+		return 0
+	}
+	if cm, ok := c.modelRuleMap[model]; ok {
+		return cm.BillingRuleID
+	}
+	return 0
+}
+
 // MappingPairs 解析 model_mapping（对外名→上游名）；空/非法 → nil。
 // 模型同步 diff 用：channels.models 存对外名，上游 /models 返回上游原名，需按此表对齐两轴。
 func (c *Channel) MappingPairs() map[string]string {
@@ -213,8 +256,11 @@ func (c *Channel) MappingPairs() map[string]string {
 // mappedRawBody：embeddings/images 等透传 rawBody 的路径上应用模型映射。
 // 返回（可能改写后的 body, 上游模型名）；无映射时零开销原样返回。
 func mappedRawBody(ch *Channel, rawBody []byte, model string) ([]byte, string) {
-	up := ch.UpstreamModel(model)
-	if up == model {
+	return mappedBodyWithName(rawBody, model, ch.UpstreamModel(model))
+}
+
+func mappedBodyWithName(rawBody []byte, model, up string) ([]byte, string) {
+	if up == "" || up == model {
 		return rawBody, model
 	}
 	var m map[string]any
@@ -227,6 +273,10 @@ func mappedRawBody(ch *Channel, rawBody []byte, model string) ([]byte, string) {
 		return rawBody, model
 	}
 	return b, up
+}
+
+func (r *Relay) mappedRawBodyFor(ch *Channel, rawBody []byte, model string) ([]byte, string) {
+	return mappedBodyWithName(rawBody, model, r.ResolveUpstreamModel(ch, model))
 }
 
 // EnforcesStrictResponse 返回是否启用上游响应校验（默认开；历史/手工行未设值视为开）。
@@ -253,6 +303,13 @@ func IsLLMContentType(ct string) bool {
 func (Channel) TableName() string { return "channels" }
 
 func (c *Channel) ServesModel(model string) bool {
+	if c == nil {
+		return false
+	}
+	if len(c.modelRuleMap) > 0 {
+		cm, ok := c.modelRuleMap[model]
+		return ok && cm.Enabled == 1
+	}
 	if c.compiled != nil {
 		_, ok := c.compiled.modelSet[model]
 		return ok
@@ -411,6 +468,26 @@ func ModelGroupRatio(db *gorm.DB, groupName, model string) decimal.Decimal {
 	return ratio
 }
 
+// EffectiveRatioForGroup computes final billing ratio for a target routing group:
+// group_ratios[effectiveGroup].ratio * model_group_ratios[(effectiveGroup, model)].ratio.
+func EffectiveRatioForGroup(db *gorm.DB, orgID uint64, effectiveGroup, model string) decimal.Decimal {
+	group := strings.TrimSpace(effectiveGroup)
+	if group == "" {
+		return EffectiveRatio(db, orgID, model)
+	}
+	var ratio decimal.Decimal
+	err := db.Raw(`SELECT ratio FROM group_ratios WHERE name = ? AND status = 1`, group).Scan(&ratio).Error
+	if err != nil {
+		// Fallback for minimal SQLite test schemas without status column on group_ratios.
+		err = db.Raw(`SELECT ratio FROM group_ratios WHERE name = ?`, group).Scan(&ratio).Error
+	}
+	base := decimal.NewFromInt(1)
+	if err == nil && ratio.IsPositive() {
+		base = ratio
+	}
+	return base.Mul(ModelGroupRatio(db, group, model))
+}
+
 // EffectiveRatio：最终计费倍率 = 一层分组倍率 × 二层(分组,模型)倍率（gap P2-F「二层分组倍率」）。
 // 取代裸 GroupRatio：hold 与 capture 必须用同一次取值（调用方取一次传两处）。各层查不到/异常回退 1。
 func EffectiveRatio(db *gorm.DB, orgID uint64, model string) decimal.Decimal {
@@ -497,34 +574,35 @@ func tierForAttempt(channels []Channel, model string, attempt int, exclude map[u
 	return tiers[tier], nil
 }
 
-// weightedPick 层内加权随机：基础权重（零权重均分 + 低均值平滑，知识库 §3 烧出来的语义）
-// 再乘以健康因子 health(id)∈[0.1,1]（nil=全 1.0）——健康渠道分到更多流量，但 floor>0
-// 保证不健康渠道永不被硬排除（保留恢复机会；硬下线是 auto-disable 的职责）。
+// weightedPick 层内加权随机：严格按配置的权重比例分配，并乘以健康因子 health(id)∈[0.1,1]。
+// 全零权重均分；混合场景下 weight<=0 按最小权重 1 参与，不加入会扭曲 1:3 比例的 100 平滑偏置。
 func weightedPick(tier []*Channel, health func(uint64) float64) *Channel {
 	if len(tier) == 1 {
 		return tier[0] // lone 渠道：无可重分配对象，健康分不参与
 	}
-	sum := 0
+	hasPositive := false
 	for _, ch := range tier {
-		sum += ch.Weight
+		if ch.Weight > 0 {
+			hasPositive = true
+			break
+		}
 	}
-	smoothing := 0
-	if sum == 0 || sum/len(tier) < 10 {
-		smoothing = 100 // 全零均分 / 低均值平滑：防低权重渠道几乎永不被选
-	}
-	// 有效权重 = (weight+smoothing) × 健康因子；float 累加（健康分是乘子）。
 	weights := make([]float64, len(tier))
 	var total float64
 	for i, ch := range tier {
+		w := float64(ch.Weight)
+		if !hasPositive || w <= 0 {
+			w = 1.0
+		}
 		h := 1.0
 		if health != nil {
 			h = health(ch.ID)
 		}
-		weights[i] = float64(ch.Weight+smoothing) * h
+		weights[i] = w * h
 		total += weights[i]
 	}
 	if total <= 0 {
-		return tier[len(tier)-1] // floor>0 下理论不可达；兜底防除零
+		return tier[len(tier)-1]
 	}
 	pick := rand.Float64() * total
 	for i, ch := range tier {

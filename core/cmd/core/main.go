@@ -84,9 +84,14 @@ func runCore(log *slog.Logger) (code int) {
 	defer stop()
 
 	var srv *http.Server
+	var apiSrv *server.Server
 	defer func() {
 		log.Info("shutting down")
-		if err := shutdownCore(srv, jobs, requests, cancelRequests, rec.Close, productionShutdownBudgets); err != nil {
+		closeAll := func() {
+			apiSrv.CloseUsageCoalescer()
+			rec.Close()
+		}
+		if err := shutdownCore(srv, jobs, requests, cancelRequests, closeAll, productionShutdownBudgets); err != nil {
 			log.Error("shutdown incomplete", "err", err)
 			code = shutdownExitCode(nil, err)
 		}
@@ -126,7 +131,7 @@ func runCore(log *slog.Logger) (code int) {
 		})
 	}
 
-	handler, apiSrv := server.NewWithServer(db, server.Options{
+	handler, srvInst := server.NewWithServer(db, server.Options{
 		AuthSecret:  cfg.AuthSecret,
 		AdminToken:  cfg.AdminToken,
 		Keyring:     cfg.Keyring,
@@ -142,6 +147,8 @@ func runCore(log *slog.Logger) (code int) {
 		ReadDB:                  readDB,
 		TrustedProxies:          cfg.TrustedProxies,
 	})
+	apiSrv = srvInst
+	apiSrv.EnableUsageCoalescing(200 * time.Millisecond)
 
 	if err := apiSrv.WarmCaches(stopCtx); err != nil {
 		log.Warn("settings cache warmup failed", "err", err)
@@ -162,6 +169,9 @@ func runCore(log *slog.Logger) (code int) {
 
 	jobs.goRun(func(ctx context.Context) {
 		runStartupLeaderInit(ctx, leaderLease, log, func(ctx context.Context) {
+			if err := apiSrv.EnsureRoutingNormalizedBackfill(ctx); err != nil {
+				log.Warn("startup routing normalized backfill failed", "err", err)
+			}
 			stuckCutoff := time.Now().UTC().Add(-15 * time.Minute)
 			if n, err := ledger.SweepStuckHolds(db.WithContext(ctx), "usage", stuckCutoff, 500); err != nil {
 				log.Error("startup stuck hold sweep failed", "err", err)

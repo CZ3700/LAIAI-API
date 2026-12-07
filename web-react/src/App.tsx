@@ -8,6 +8,10 @@ import DashboardLayout from './layouts/DashboardLayout';
 const Login = lazy(() => import('./pages/Auth/Login'));
 const Register = lazy(() => import('./pages/Auth/Register'));
 const AdminLogin = lazy(() => import('./pages/Auth/AdminLogin'));
+const PortalHome = lazy(() => import('./pages/Portal/PortalHome'));
+const PortalPartners = lazy(() => import('./pages/Portal/PortalPartners'));
+const PortalAbout = lazy(() => import('./pages/Portal/PortalAbout'));
+const PortalContact = lazy(() => import('./pages/Portal/PortalContact'));
 const ModelMarketplace = lazy(() => import('./pages/Plugins/ModelMarketplace/ModelMarketplace'));
 const RelayAPI = lazy(() => import('./pages/Plugins/DocsApi/RelayAPI'));
 const DocsManager = lazy(() => import('./pages/Plugins/DocsApi/DocsManager'));
@@ -85,10 +89,14 @@ const App: React.FC = () => {
   return (
     <Suspense fallback={<Loading />}>
       <Routes>
-        <Route path="/" element={<Navigate to="/home/models" replace />} />
+        <Route path="/" element={<Navigate to="/home" replace />} />
         <Route path="/login" element={<Login />} />
         <Route path="/register" element={<Register />} />
 
+        <Route path="/home" element={<PortalHome />} />
+        <Route path="/home/partners" element={<PortalPartners />} />
+        <Route path="/home/about" element={<PortalAbout />} />
+        <Route path="/home/contact" element={<PortalContact />} />
         <Route path="/home/models" element={<ModelMarketplace />} />
         <Route path="/models" element={<ModelMarketplace />} />
         <Route path="/docs" element={<RelayAPI />} />
@@ -167,7 +175,7 @@ const App: React.FC = () => {
           <Route path={`/${adminPath}/about`} element={<SystemAbout />} />
         </Route>
 
-        <Route path="*" element={initialSettingsLoaded ? <Navigate to="/home/models" replace /> : <Loading />} />
+        <Route path="*" element={initialSettingsLoaded ? <Navigate to="/home" replace /> : <Loading />} />
       </Routes>
     </Suspense>
   );

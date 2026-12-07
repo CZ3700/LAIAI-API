@@ -76,6 +76,15 @@ CREATE TABLE IF NOT EXISTS model_rule_bindings (
     is_listed INTEGER NOT NULL DEFAULT 1,
     is_active INTEGER NOT NULL DEFAULT 1,
     sort_order INTEGER NOT NULL DEFAULT 0,
+    uid INTEGER NOT NULL DEFAULT 0,
+    mid TEXT NOT NULL DEFAULT '',
+    original_id TEXT NOT NULL DEFAULT '',
+    provider_id INTEGER NOT NULL DEFAULT 0,
+    api_provider_id INTEGER NOT NULL DEFAULT 0,
+    type_id INTEGER NOT NULL DEFAULT 0,
+    feature_attributes TEXT NOT NULL DEFAULT '[]',
+    remark TEXT NOT NULL DEFAULT '',
+    group_ratios_json TEXT NOT NULL DEFAULT '{}',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );

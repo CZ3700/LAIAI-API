@@ -31,7 +31,15 @@ CREATE TABLE channels (
     sub_channels_json TEXT NOT NULL DEFAULT '[]',
     quota_limit_usd NUMERIC NOT NULL DEFAULT -1,
     used_quota_usd NUMERIC NOT NULL DEFAULT 0,
-    remark TEXT NOT NULL DEFAULT ''
+    remark TEXT NOT NULL DEFAULT '',
+    raw_provider_type TEXT NOT NULL DEFAULT '',
+    preset_id INTEGER NOT NULL DEFAULT 0,
+    group_aid TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    default_forward_rule_id INTEGER NOT NULL DEFAULT 0,
+    user_groups_csv TEXT NOT NULL DEFAULT '',
+    exclude_user_groups_csv TEXT NOT NULL DEFAULT '',
+    config_json TEXT NOT NULL DEFAULT '{}'
 );
 `
 

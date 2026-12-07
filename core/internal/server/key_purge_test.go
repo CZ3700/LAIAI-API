@@ -80,7 +80,9 @@ func keyPurgeSQLite(t *testing.T) *keyPurgeHTTPFixture {
 		api_key_id INTEGER NOT NULL DEFAULT 0,
 		task_id TEXT NOT NULL DEFAULT '',
 		model TEXT NOT NULL DEFAULT '',
-		status TEXT NOT NULL DEFAULT 'queued'
+		status TEXT NOT NULL DEFAULT 'queued',
+		group_name TEXT NOT NULL DEFAULT '',
+		channel_config_id INTEGER NOT NULL DEFAULT 0
 	)`)
 	return keyPurgeHTTP(t, db)
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
@@ -88,21 +89,22 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	}
 	inv.Model = req.Model
 
-	binding, bRule := r.cachedBillingRule(req.Model)
-	fwd := r.resolveForwardRule(c.Request.Context(), req.Model, inferInboundCategory(c.Request.URL.Path), c.Request.URL.Path)
-	if fwd != nil {
-		inv.ForwardRuleEID = fwd.EID
-	}
+	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, req.Model)
+	reqCat := inferInboundCategory(c.Request.URL.Path)
+	reqPath := c.Request.URL.Path
 
 	chars := int64(len([]rune(req.Input)))
-	groupRatio := r.cachedRatio(key.OrgID, req.Model)
+	groupRatio := r.prepareGroupRatio(key, inv, req.Model)
+	timeMult := decimal.NewFromInt(1)
+	var price *ModelPrice
 	var cost decimal.Decimal
 	if bRule != nil {
-		timeMult := pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
+		timeMult = pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
 		inv.BillingRulePID = bRule.PID
 		cost, _ = computeAudioRuleCost(binding, bRule, chars, groupRatio, timeMult)
 	} else {
-		price, perr := r.cachedPrice(req.Model)
+		var perr error
+		price, perr = r.cachedPrice(req.Model)
 		if perr != nil {
 			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", req.Model))
 			return
@@ -117,8 +119,8 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	if !ok {
 		return
 	}
-	// API Key 额度原子预留（P0-3）；cost 确定性，成功即 settled，失败由 defer 退还
-	if !identity.ReserveKeyQuota(r.DB, key.ID, cost) {
+	// API Key 额度原子预留（P0-3）；无限额 key 跳过预锁
+	if !r.reserveKeyQuota(key, cost) {
 		r.release(hold.ID)
 		finish(invocation.StatusInsufficientBalance, http.StatusPaymentRequired, "api key quota exceeded")
 		relayErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
@@ -127,15 +129,23 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	quotaSettled := false
 	defer func() {
 		if !quotaSettled {
-			_ = identity.AddKeyUsageSigned(r.DB, key.ID, cost.Neg())
+			r.releaseKeyQuotaReservation(key, cost)
 		}
 	}()
 
 	// 上游请求构建器（带模型映射）
 	inboundResID := strings.TrimSpace(c.GetHeader("X-Api-Resource-Id"))
 	respFormat := "mp3"
+	var winningFwd *forward.ResolvedForward
 	build := func(ctx context.Context, ch *Channel, cred string) (*http.Request, error) {
-		upBody, upModel := mappedRawBody(ch, body, req.Model)
+		fwd := r.resolveForwardRuleForChannel(ctx, ch, req.Model, reqCat, reqPath)
+		winningFwd = fwd
+		if fwd != nil {
+			inv.ForwardRuleEID = fwd.EID
+		} else {
+			inv.ForwardRuleEID = ""
+		}
+		upBody, upModel := r.mappedRawBodyFor(ch, body, req.Model)
 		isVolcTTS := fwd != nil && strings.EqualFold(fwd.TargetType, "volcengine_tts")
 		if isVolcTTS {
 			var reqMap map[string]any
@@ -198,7 +208,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		relayErr(c, http.StatusBadGateway, "upstream read failed")
 		return
 	}
-	if fwd != nil && strings.EqualFold(fwd.TargetType, "volcengine_tts") && !strings.HasPrefix(c.Request.URL.Path, "/api/") {
+	if winningFwd != nil && strings.EqualFold(winningFwd.TargetType, "volcengine_tts") && !strings.HasPrefix(c.Request.URL.Path, "/api/") {
 		trimmed := bytes.TrimSpace(raw)
 		if strings.Contains(strings.ToLower(ct), "event-stream") || bytes.HasPrefix(trimmed, []byte("data:")) || bytes.HasPrefix(trimmed, []byte("{")) {
 			decoded, derr := decodeVolcengineTTSSSE(raw)
@@ -217,9 +227,17 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	c.Data(http.StatusOK, ct, raw)
 
 	// BYOK 费率（0044）：命中自有渠道按费率结算（非 BYOK=1，actual==cost 原语义不变）
-	actual := cost.Mul(r.byokFactor(winCh, key.OrgID)).Round(8)
+	byok := r.byokFactor(winCh, key.OrgID)
+	winBinding, winRule, winPrice, winTM := r.settleBillingContext(winCh, req.Model, bRule, timeMult, price, inv)
+	settleCost := cost
+	if winRule != nil {
+		settleCost, _ = computeAudioRuleCost(winBinding, winRule, chars, groupRatio, winTM)
+	} else if winPrice != nil && winPrice.TTSPer1KChars.IsPositive() {
+		settleCost = winPrice.SpeechCost(chars).Mul(groupRatio)
+	}
+	actual := settleCost.Mul(byok).Round(8)
 	r.audioSettle(c, key, req.Model, hold, actual, fmt.Sprintf("tts model=%s chars=%d ×%s", req.Model, chars, groupRatio))
-	_ = identity.AddKeyUsageSigned(r.DB, key.ID, actual.Sub(cost)) // quota 预留按 cost，差额退还
+	r.settleKeyQuota(context.Background(), key, cost, actual)
 	quotaSettled = true
 	inv.PromptTokens = chars // 字符数记入 prompt 槽（语义：计价单位量）
 	inv.CostUSD = actual
@@ -263,20 +281,21 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 		return
 	}
 	inv.Model = model
-	binding, bRule := r.cachedBillingRule(model)
-	fwd := r.resolveForwardRule(c.Request.Context(), model, inferInboundCategory(c.Request.URL.Path), c.Request.URL.Path)
-	if fwd != nil {
-		inv.ForwardRuleEID = fwd.EID
-	}
+	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, model)
+	reqCat := inferInboundCategory(c.Request.URL.Path)
+	reqPath := c.Request.URL.Path
 
-	groupRatio := r.cachedRatio(key.OrgID, model)
+	groupRatio := r.prepareGroupRatio(key, inv, model)
+	timeMult := decimal.NewFromInt(1)
+	var price *ModelPrice
 	var cost decimal.Decimal
 	if bRule != nil {
-		timeMult := pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
+		timeMult = pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
 		inv.BillingRulePID = bRule.PID
 		cost, _ = computeAudioRuleCost(binding, bRule, 0, groupRatio, timeMult)
 	} else {
-		price, perr := r.cachedPrice(model)
+		var perr error
+		price, perr = r.cachedPrice(model)
 		if perr != nil {
 			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", model))
 			return
@@ -291,8 +310,8 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	if !ok {
 		return
 	}
-	// API Key 额度原子预留（P0-3）；cost 确定性，成功即 settled，失败由 defer 退还
-	if !identity.ReserveKeyQuota(r.DB, key.ID, cost) {
+	// API Key 额度原子预留（P0-3）；无限额 key 跳过预锁
+	if !r.reserveKeyQuota(key, cost) {
 		r.release(hold.ID)
 		finish(invocation.StatusInsufficientBalance, http.StatusPaymentRequired, "api key quota exceeded")
 		relayErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
@@ -301,16 +320,22 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	quotaSettled := false
 	defer func() {
 		if !quotaSettled {
-			_ = identity.AddKeyUsageSigned(r.DB, key.ID, cost.Neg())
+			r.releaseKeyQuotaReservation(key, cost)
 		}
 	}()
 
 	// P2-11：应用渠道模型映射——URL 用上游名（Azure deployment 形态），multipart 的 model
 	// 字段也重写为上游名（OpenAI 兼容 STT 模型在表单字段里）。无映射时原样透传。
 	build := func(ctx context.Context, ch *Channel, cred string) (*http.Request, error) {
-		upBody, upCT := mappedMultipartBody(ch, body, ctHeader, model)
+		fwd := r.resolveForwardRuleForChannel(ctx, ch, model, reqCat, reqPath)
+		if fwd != nil {
+			inv.ForwardRuleEID = fwd.EID
+		} else {
+			inv.ForwardRuleEID = ""
+		}
+		upBody, upCT := r.mappedMultipartBody(ch, body, ctHeader, model)
 		hr, e := buildForwardModeRequest(ctx, ch, fwd, cred, upCT, upBody, func() (*http.Request, error) {
-			url, ah, av, uerr := audioUpstreamURL(ch, ch.UpstreamModel(model), suffix)
+			url, ah, av, uerr := audioUpstreamURL(ch, r.ResolveUpstreamModel(ch, model), suffix)
 			if uerr != nil {
 				return nil, uerr
 			}
@@ -359,9 +384,17 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	c.Data(http.StatusOK, ct, raw)
 
 	// BYOK 费率（0044）：命中自有渠道按费率结算（非 BYOK=1，actual==cost 原语义不变）
-	actual := cost.Mul(r.byokFactor(winCh, key.OrgID)).Round(8)
+	byok := r.byokFactor(winCh, key.OrgID)
+	winBinding, winRule, winPrice, winTM := r.settleBillingContext(winCh, model, bRule, timeMult, price, inv)
+	settleCost := cost
+	if winRule != nil {
+		settleCost, _ = computeAudioRuleCost(winBinding, winRule, 0, groupRatio, winTM)
+	} else if winPrice != nil && winPrice.TranscriptionPerCall.IsPositive() {
+		settleCost = winPrice.TranscriptionPerCall.Mul(groupRatio)
+	}
+	actual := settleCost.Mul(byok).Round(8)
 	r.audioSettle(c, key, model, hold, actual, fmt.Sprintf("%s model=%s ×%s", suffix, model, groupRatio))
-	_ = identity.AddKeyUsageSigned(r.DB, key.ID, actual.Sub(cost)) // quota 预留按 cost，差额退还
+	r.settleKeyQuota(context.Background(), key, cost, actual)
 	quotaSettled = true
 	inv.CostUSD = actual
 	finish(invocation.StatusSuccess, http.StatusOK, "")
@@ -376,7 +409,7 @@ func (r *Relay) audioPreamble(c *gin.Context, t0 time.Time) (*identity.APIKey, *
 		relayErr(c, http.StatusUnauthorized, "missing api key")
 		return nil, nil, nil, false
 	}
-	key, err := identity.VerifyKey(r.DB.WithContext(c.Request.Context()), rawKey, r.Now())
+	key, err := r.VerifyAPIKey(c.Request.Context(), rawKey)
 	if err != nil {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return nil, nil, nil, false
@@ -461,9 +494,16 @@ func multipartField(body []byte, contentType, field string) string {
 // mappedMultipartBody：渠道对该模型有映射时，重写 multipart 的 model 字段为上游名，
 // 其余 part（含音频文件）原样复制并保留 header，用新 boundary 重新编码；返回新 body 与
 // 新 Content-Type。无映射/解析失败 → 原样返回（不破坏透传）。修复 P2-11：STT 模型映射缺失。
+func (r *Relay) mappedMultipartBody(ch *Channel, body []byte, contentType, platformModel string) ([]byte, string) {
+	return mappedMultipartWithUpstream(body, contentType, platformModel, r.ResolveUpstreamModel(ch, platformModel))
+}
+
 func mappedMultipartBody(ch *Channel, body []byte, contentType, platformModel string) ([]byte, string) {
-	upstream := ch.UpstreamModel(platformModel)
-	if upstream == platformModel {
+	return mappedMultipartWithUpstream(body, contentType, platformModel, ch.UpstreamModel(platformModel))
+}
+
+func mappedMultipartWithUpstream(body []byte, contentType, platformModel, upstream string) ([]byte, string) {
+	if upstream == "" || upstream == platformModel {
 		return body, contentType // 无映射，原样透传
 	}
 	_, params, err := mime.ParseMediaType(contentType)

@@ -61,8 +61,21 @@ type MarketplaceModel struct {
 	Billing               any                `json:"billing"`
 	BillingInvalid        bool               `json:"billing_invalid"`
 	CreatedAt             string             `json:"created_at"`
+	Groups                []string           `json:"groups"`
 	VariantCount          int                `json:"variant_count,omitempty"`
 	Variants              []MarketplaceModel `json:"variants,omitempty"`
+}
+
+// MarketplaceGroup exposes public routing/billing groups and their multiplier in Marketplace responses.
+type MarketplaceGroup struct {
+	Name        string  `json:"name"`
+	DisplayName string  `json:"display_name"`
+	Description string  `json:"description,omitempty"`
+	Ratio       string  `json:"ratio"`
+	RatioNum    float64 `json:"ratio_num"`
+	SortOrder   int     `json:"sort_order"`
+	IsDefault   bool    `json:"is_default"`
+	ModelCount  int     `json:"model_count"`
 }
 
 type providerProfile struct {
@@ -328,6 +341,42 @@ func billingDTOFromPrice(p *relay.ModelPrice) map[string]any {
 	}
 }
 
+func isMissingSchemaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if IsMissingTable(err) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such column") ||
+		strings.Contains(msg, "unknown column") ||
+		(strings.Contains(msg, "column") && strings.Contains(msg, "does not exist")) ||
+		strings.Contains(msg, "42703")
+}
+
+func resolveProviderByIDOrHint(id uint64, rawHint, model string) providerProfile {
+	if id > 0 {
+		for _, p := range standardProviderProfiles {
+			if p.ID == id {
+				return p
+			}
+		}
+	}
+	return resolveProvider(rawHint, model)
+}
+
+func resolveTypeByIDOrHint(id uint64, rawCategory, billingType, billingRule, model string) typeProfile {
+	if id > 0 {
+		for _, t := range standardTypeProfiles {
+			if t.ID == id {
+				return t
+			}
+		}
+	}
+	return resolveType(rawCategory, billingType, billingRule, model)
+}
+
 // BuildPublicMarketplace 实时聚合已上架模型、billing_rules / model_prices 与元数据，
 // 生成符合前端 ModelMarketplace.tsx 规范且严格隐藏内部渠道隐私字段的公开清单。
 func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, error) {
@@ -336,6 +385,7 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 			"enabled":         true,
 			"models":          []MarketplaceModel{},
 			"grouped_models":  []MarketplaceModel{},
+			"groups":          []MarketplaceGroup{},
 			"providers":       []ClassificationItem{},
 			"types":           []ClassificationItem{},
 			"trending_config": defaultTrendingConfig(),
@@ -374,23 +424,142 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 		metaByModel[m.Model] = m
 	}
 
-	// Only check whether at least one public channel serves a model; never leak channel name/URL/cost.
+	// Load active public routing groups without exposing private groups or internal channels.
+	type rawGroupRow struct {
+		Name        string          `gorm:"column:name"`
+		DisplayName string          `gorm:"column:display_name"`
+		Description string          `gorm:"column:description"`
+		Ratio       decimal.Decimal `gorm:"column:ratio"`
+		IsPublic    int8            `gorm:"column:is_public"`
+		Status      int8            `gorm:"column:status"`
+		SortOrder   int             `gorm:"column:sort_order"`
+	}
+	var rawGroups []rawGroupRow
+	if err := db.WithContext(ctx).Table("group_ratios").
+		Select("name, display_name, description, ratio, is_public, status, sort_order").
+		Where("status = 1 AND is_public = 1").
+		Order("sort_order DESC, name ASC").
+		Scan(&rawGroups).Error; err != nil {
+		if isMissingSchemaError(err) {
+			var legacyGroups []struct {
+				Name  string          `gorm:"column:name"`
+				Ratio decimal.Decimal `gorm:"column:ratio"`
+			}
+			if lerr := db.WithContext(ctx).Table("group_ratios").Select("name, ratio").Order("name ASC").Scan(&legacyGroups).Error; lerr == nil {
+				for _, lg := range legacyGroups {
+					rawGroups = append(rawGroups, rawGroupRow{
+						Name: lg.Name, DisplayName: lg.Name, Ratio: lg.Ratio, IsPublic: 1, Status: 1,
+					})
+				}
+			}
+		}
+	}
+	publicGroups := make(map[string]MarketplaceGroup, len(rawGroups)+1)
+	for _, rg := range rawGroups {
+		rNum, _ := rg.Ratio.Float64()
+		if rNum <= 0 && rg.Ratio.IsZero() {
+			rNum = 1
+		}
+		publicGroups[rg.Name] = MarketplaceGroup{
+			Name:        rg.Name,
+			DisplayName: cmp.Or(strings.TrimSpace(rg.DisplayName), rg.Name),
+			Description: rg.Description,
+			Ratio:       rg.Ratio.String(),
+			RatioNum:    rNum,
+			SortOrder:   rg.SortOrder,
+			IsDefault:   rg.Name == "default",
+		}
+	}
+	if _, ok := publicGroups["default"]; !ok {
+		publicGroups["default"] = MarketplaceGroup{
+			Name:        "default",
+			DisplayName: "默认分组",
+			Description: "平台标准默认路由分组",
+			Ratio:       "1",
+			RatioNum:    1,
+			SortOrder:   100,
+			IsDefault:   true,
+		}
+	}
+
+	chGroupsByID := make(map[uint64][]string)
+	var cgRows []relay.ChannelGroupMeta
+	if err := db.WithContext(ctx).Table("channel_groups").Select("channel_id, group_name").Where("status = 1").Find(&cgRows).Error; err == nil {
+		for _, cg := range cgRows {
+			if g := strings.TrimSpace(cg.GroupName); g != "" {
+				chGroupsByID[cg.ChannelID] = append(chGroupsByID[cg.ChannelID], g)
+			}
+		}
+	}
+
+	chModelsByID := make(map[uint64][]string)
+	var cmRows []relay.ChannelModelMeta
+	if err := db.WithContext(ctx).Table("channel_models").Select("channel_id, model, enabled").Where("enabled = 1").Find(&cmRows).Error; err == nil {
+		for _, cm := range cmRows {
+			if m := strings.TrimSpace(cm.Model); m != "" {
+				chModelsByID[cm.ChannelID] = append(chModelsByID[cm.ChannelID], m)
+			}
+		}
+	}
+
+	// Only check whether active public channels serve a model and which public groups contain it;
+	// never expose channel_id / channel_name / base_url / upstream_cost_ratio.
 	var channels []relay.Channel
-	if err := db.WithContext(ctx).
-		Select("id, provider, models, status, owner_org_id").
+	chErr := db.WithContext(ctx).
+		Select("id, provider, models, user_groups_csv, status, owner_org_id").
 		Where("status = 1 AND owner_org_id = 0").
-		Find(&channels).Error; err != nil && !IsMissingTable(err) {
-		return nil, fmt.Errorf("load channels: %w", err)
+		Find(&channels).Error
+	if chErr != nil && isMissingSchemaError(chErr) {
+		chErr = db.WithContext(ctx).
+			Select("id, provider, models, status, owner_org_id").
+			Where("status = 1 AND owner_org_id = 0").
+			Find(&channels).Error
+	}
+	if chErr != nil && !IsMissingTable(chErr) {
+		return nil, fmt.Errorf("load channels: %w", chErr)
 	}
 	servedProviderHint := make(map[string]string)
+	modelPublicGroupSet := make(map[string]map[string]bool)
 	for _, ch := range channels {
-		for _, m := range strings.Split(ch.Models, ",") {
-			m = strings.TrimSpace(m)
-			if m == "" {
-				continue
+		cGroups := chGroupsByID[ch.ID]
+		if len(cGroups) == 0 && strings.TrimSpace(ch.UserGroupsCSV) != "" {
+			for g := range strings.SplitSeq(ch.UserGroupsCSV, ",") {
+				if tg := strings.TrimSpace(g); tg != "" {
+					cGroups = append(cGroups, tg)
+				}
 			}
+		}
+		if len(cGroups) == 0 {
+			cGroups = []string{"default"}
+		}
+		activePublicForCh := make([]string, 0, len(cGroups))
+		for _, g := range cGroups {
+			if _, ok := publicGroups[g]; ok {
+				activePublicForCh = append(activePublicForCh, g)
+			}
+		}
+
+		cModels := chModelsByID[ch.ID]
+		if len(cModels) == 0 {
+			for m := range strings.SplitSeq(ch.Models, ",") {
+				if tm := strings.TrimSpace(m); tm != "" {
+					cModels = append(cModels, tm)
+				}
+			}
+		}
+		for _, m := range cModels {
 			if _, exists := servedProviderHint[m]; !exists {
 				servedProviderHint[m] = ch.Provider
+			}
+			if len(activePublicForCh) > 0 {
+				gm := modelPublicGroupSet[m]
+				if gm == nil {
+					gm = make(map[string]bool)
+					modelPublicGroupSet[m] = gm
+				}
+				for _, g := range activePublicForCh {
+					gm[g] = true
+				}
 			}
 		}
 	}
@@ -424,6 +593,7 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 	outModels := make([]MarketplaceModel, 0, len(orderedNames))
 	usedProviders := make(map[uint64]ClassificationItem)
 	usedTypes := make(map[uint64]ClassificationItem)
+	groupModelCount := make(map[string]int)
 
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	for idx, modelName := range orderedNames {
@@ -450,8 +620,13 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 		}
 
 		provHint := cmp.Or(meta.Vendor, servedProviderHint[modelName])
-		prov := resolveProvider(provHint, modelName)
-		tp := resolveType(meta.Category, billingType, billingRuleName, modelName)
+		var provIDVal, typeIDVal uint64
+		if hasBinding {
+			provIDVal = b.ProviderID
+			typeIDVal = b.TypeID
+		}
+		prov := resolveProviderByIDOrHint(provIDVal, provHint, modelName)
+		tp := resolveTypeByIDOrHint(typeIDVal, meta.Category, billingType, billingRuleName, modelName)
 
 		usedProviders[prov.ID] = ClassificationItem{
 			ID:        prov.ID,
@@ -478,9 +653,23 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 		globalDiscEn := int8(0)
 		discSched := ""
 		createdAt := nowStr
+		cardID := uint64(idx + 1)
+		cardMid := "m-" + strconv.Itoa(idx+1)
+		origID := modelName
+		featAttrs := ""
+		var featKeys []string
 		if hasBinding {
 			displayName = cmp.Or(strings.TrimSpace(b.DisplayName), modelName)
 			sortOrder = b.SortOrder
+			if b.UID > 0 {
+				cardID = b.UID
+			}
+			if strings.TrimSpace(b.Mid) != "" {
+				cardMid = strings.TrimSpace(b.Mid)
+			}
+			origID = cmp.Or(strings.TrimSpace(b.OriginalID), modelName)
+			featAttrs = b.FeatureAttributes
+			featKeys = ParseFeatureAttributes(b.FeatureAttributes)
 			if b.SiteDiscount.IsPositive() {
 				siteDisc = b.SiteDiscount
 			}
@@ -495,13 +684,25 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 			}
 		}
 
+		cardGroups := make([]string, 0, len(modelPublicGroupSet[modelName]))
+		for g := range modelPublicGroupSet[modelName] {
+			cardGroups = append(cardGroups, g)
+			groupModelCount[g]++
+		}
+		slices.SortFunc(cardGroups, func(a, b string) int {
+			if c := cmp.Compare(publicGroups[b].SortOrder, publicGroups[a].SortOrder); c != 0 {
+				return c
+			}
+			return cmp.Compare(a, b)
+		})
+
 		logo := cmp.Or(strings.TrimSpace(meta.Icon), prov.Logo)
 		outModels = append(outModels, MarketplaceModel{
-			ID:                    uint64(idx + 1),
-			Mid:                   "m-" + strconv.Itoa(idx+1),
+			ID:                    cardID,
+			Mid:                   cardMid,
 			Name:                  displayName,
 			ModelID:               modelName,
-			OriginalID:            modelName,
+			OriginalID:            origID,
 			ProviderID:            prov.ID,
 			ProviderName:          prov.Name,
 			ProviderNameEn:        prov.NameEn,
@@ -514,6 +715,8 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 			SortOrder:             sortOrder,
 			Description:           meta.Description,
 			ModelDescription:      meta.Description,
+			FeatureAttributes:     featAttrs,
+			FeatureKeys:           featKeys,
 			SiteDiscount:          siteDisc,
 			SiteDiscountEnabled:   siteDiscEn,
 			GlobalDiscount:        globalDisc,
@@ -522,6 +725,7 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 			Billing:               billingObj,
 			BillingInvalid:        billingInvalid,
 			CreatedAt:             createdAt,
+			Groups:                cardGroups,
 		})
 	}
 
@@ -554,11 +758,56 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 		return cmp.Compare(a.ID, b.ID)
 	})
 
-	grouped := make([]MarketplaceModel, 0, len(outModels))
+	groupsList := make([]MarketplaceGroup, 0, len(publicGroups))
+	for _, g := range publicGroups {
+		g.ModelCount = groupModelCount[g.Name]
+		groupsList = append(groupsList, g)
+	}
+	slices.SortFunc(groupsList, func(a, b MarketplaceGroup) int {
+		if c := cmp.Compare(b.SortOrder, a.SortOrder); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+
+	type familyKey struct {
+		orig   string
+		typeID uint64
+	}
+	familyOrder := make([]familyKey, 0, len(outModels))
+	familyVariants := make(map[familyKey][]MarketplaceModel, len(outModels))
 	for _, m := range outModels {
-		item := m
-		item.VariantCount = 1
-		item.Variants = []MarketplaceModel{m}
+		fk := familyKey{orig: cmp.Or(m.OriginalID, m.ModelID), typeID: m.TypeID}
+		if _, exists := familyVariants[fk]; !exists {
+			familyOrder = append(familyOrder, fk)
+		}
+		familyVariants[fk] = append(familyVariants[fk], m)
+	}
+	grouped := make([]MarketplaceModel, 0, len(familyOrder))
+	for _, fk := range familyOrder {
+		variants := familyVariants[fk]
+		item := variants[0]
+		item.VariantCount = len(variants)
+		item.Variants = variants
+		if len(variants) > 1 {
+			unionMap := make(map[string]bool)
+			for _, v := range variants {
+				for _, g := range v.Groups {
+					unionMap[g] = true
+				}
+			}
+			union := make([]string, 0, len(unionMap))
+			for g := range unionMap {
+				union = append(union, g)
+			}
+			slices.SortFunc(union, func(a, b string) int {
+				if c := cmp.Compare(publicGroups[b].SortOrder, publicGroups[a].SortOrder); c != 0 {
+					return c
+				}
+				return cmp.Compare(a, b)
+			})
+			item.Groups = union
+		}
 		grouped = append(grouped, item)
 	}
 
@@ -566,6 +815,7 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 		"enabled":         true,
 		"models":          outModels,
 		"grouped_models":  grouped,
+		"groups":          groupsList,
 		"providers":       providersList,
 		"types":           typesList,
 		"total":           len(outModels),

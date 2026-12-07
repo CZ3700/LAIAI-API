@@ -196,14 +196,48 @@ func resolveModelClassificationIDs(
 	return provID, apiProvID, typeID, inferredTypeName
 }
 
-func (s *Server) loadClassifications(settingKey string, defaults []v1compat.ClassificationItem) []v1compat.ClassificationItem {
-	raw := s.getSetting(settingKey)
-	if strings.TrimSpace(raw) == "" {
-		return slices.Clone(defaults)
+func classificationKindForSettingKey(settingKey string) string {
+	switch settingKey {
+	case v1KeyModelProviders:
+		return "provider"
+	case v1KeyModelAPIProviders:
+		return "api_provider"
+	case v1KeyModelTypes:
+		return "type"
+	default:
+		return ""
 	}
+}
+
+func (s *Server) loadClassifications(settingKey string, defaults []v1compat.ClassificationItem) []v1compat.ClassificationItem {
 	var list []v1compat.ClassificationItem
-	if err := json.Unmarshal([]byte(raw), &list); err != nil || len(list) == 0 {
-		return slices.Clone(defaults)
+	if kind := classificationKindForSettingKey(settingKey); kind != "" && s.readOnly() != nil {
+		var rows []ModelClassificationRow
+		if err := s.readOnly().Where("kind = ?", kind).Order("sort_order DESC, id ASC").Find(&rows).Error; err == nil && len(rows) > 0 {
+			list = make([]v1compat.ClassificationItem, 0, len(rows))
+			for _, r := range rows {
+				list = append(list, v1compat.ClassificationItem{
+					ID:              r.ID,
+					Name:            r.Name,
+					NameEn:          r.NameEn,
+					Logo:            r.Logo,
+					SortOrder:       r.SortOrder,
+					IsActive:        r.IsActive,
+					IsSystem:        r.IsSystem,
+					Remark:          r.Remark,
+					DefaultFeatures: r.DefaultFeatures,
+				})
+			}
+		}
+	}
+	if len(list) == 0 {
+		raw := s.getSetting(settingKey)
+		if strings.TrimSpace(raw) == "" {
+			return slices.Clone(defaults)
+		}
+		if err := json.Unmarshal([]byte(raw), &list); err != nil || len(list) == 0 {
+			return slices.Clone(defaults)
+		}
 	}
 	defByID := make(map[uint64]v1compat.ClassificationItem, len(defaults))
 	defByName := make(map[string]v1compat.ClassificationItem, len(defaults))
@@ -259,7 +293,7 @@ func (s *Server) loadAllModelClassificationInputs(c *gin.Context) []modelClassif
 	ctx := c.Request.Context()
 	rdb := s.readOnly().WithContext(ctx)
 	var bindings []pricing.ModelRuleBinding
-	_ = rdb.Select("model, display_name, is_listed").Find(&bindings).Error
+	_ = rdb.Select("model, display_name, is_listed, provider_id, api_provider_id, type_id").Find(&bindings).Error
 	var prices []relay.ModelPrice
 	_ = rdb.Select("model").Find(&prices).Error
 	var metas []ModelMeta
@@ -275,12 +309,23 @@ func (s *Server) loadAllModelClassificationInputs(c *gin.Context) []modelClassif
 	seen := make(map[string]struct{}, len(bindings)+len(prices))
 	extMap := s.loadV1ModelExtMap()
 	out := make([]modelClassificationCountInput, 0, len(bindings)+len(prices))
-	addModel := func(modelName, displayName string, isListed bool) {
+	addModel := func(modelName, displayName string, isListed bool, b *pricing.ModelRuleBinding) {
 		if _, ok := seen[modelName]; ok {
 			return
 		}
 		seen[modelName] = struct{}{}
 		ext := extMap[modelName]
+		if b != nil {
+			if b.ProviderID > 0 {
+				ext.ProviderID, ext.ProviderSet = b.ProviderID, true
+			}
+			if b.APIProviderID > 0 {
+				ext.APIProviderID, ext.APIProviderSet = b.APIProviderID, true
+			}
+			if b.TypeID > 0 {
+				ext.TypeID, ext.TypeSet = b.TypeID, true
+			}
+		}
 		meta := metaMap[modelName]
 		pid, apid, tid, _ := resolveModelClassificationIDs(ext, meta, modelName, validProv, validAPIProv, validType)
 		out = append(out, modelClassificationCountInput{
@@ -292,11 +337,12 @@ func (s *Server) loadAllModelClassificationInputs(c *gin.Context) []modelClassif
 			IsListed:      isListed,
 		})
 	}
-	for _, b := range bindings {
-		addModel(b.Model, b.DisplayName, b.IsListed == 1)
+	for i := range bindings {
+		b := &bindings[i]
+		addModel(b.Model, b.DisplayName, b.IsListed == 1, b)
 	}
 	for _, p := range prices {
-		addModel(p.Model, p.Model, true)
+		addModel(p.Model, p.Model, true, nil)
 	}
 	return out
 }
@@ -421,6 +467,17 @@ func (s *Server) handleSaveClassification(c *gin.Context, settingKey string, def
 		fail(c, http.StatusInternalServerError, "save classification failed")
 		return
 	}
+	if kind := classificationKindForSettingKey(settingKey); kind != "" {
+		row := ModelClassificationRow{
+			ID: item.ID, Kind: kind, Name: item.Name, NameEn: item.NameEn, Logo: item.Logo,
+			Remark: item.Remark, DefaultFeatures: item.DefaultFeatures, SortOrder: item.SortOrder,
+			IsActive: item.IsActive, IsSystem: item.IsSystem,
+		}
+		_ = s.db.WithContext(c.Request.Context()).Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "kind"}, {Name: "id"}},
+			UpdateAll: true,
+		}).Create(&row).Error
+	}
 	s.invalidateSettingsCache()
 	c.JSON(status, item)
 }
@@ -432,6 +489,19 @@ func (s *Server) handleDeleteClassification(c *gin.Context, settingKey string, d
 	}
 	system := errors.New("system classification cannot be deleted")
 	err := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		if kind := classificationKindForSettingKey(settingKey); kind != "" {
+			if derr := tx.Where("kind = ? AND id = ?", kind, id).Delete(&ModelClassificationRow{}).Error; derr != nil && !isMissingSchemaErr(derr) {
+				return derr
+			}
+			switch settingKey {
+			case v1KeyModelProviders:
+				_ = tx.Model(&pricing.ModelRuleBinding{}).Where("provider_id = ?", id).Update("provider_id", 0).Error
+			case v1KeyModelAPIProviders:
+				_ = tx.Model(&pricing.ModelRuleBinding{}).Where("api_provider_id = ?", id).Update("api_provider_id", 0).Error
+			case v1KeyModelTypes:
+				_ = tx.Model(&pricing.ModelRuleBinding{}).Where("type_id = ?", id).Update("type_id", 0).Error
+			}
+		}
 		if err := updateSettingJSON(tx, settingKey, defaults, func(list *[]v1compat.ClassificationItem) error {
 			for _, item := range *list {
 				if item.ID == id && item.IsSystem == 1 {
@@ -602,6 +672,10 @@ func (s *Server) resolveModelNameByParam(c *gin.Context) string {
 		return ""
 	}
 	if numID, err := strconv.ParseUint(param, 10, 64); err == nil && numID > 0 {
+		var byUID pricing.ModelRuleBinding
+		if uerr := s.readOnly().WithContext(c.Request.Context()).Select("model").Where("uid = ?", numID).First(&byUID).Error; uerr == nil && byUID.Model != "" {
+			return byUID.Model
+		}
 		var bindings []pricing.ModelRuleBinding
 		_ = s.readOnly().WithContext(c.Request.Context()).Select("model").Find(&bindings).Error
 		for _, b := range bindings {
@@ -793,12 +867,38 @@ func (s *Server) v1AdminListModels(c *gin.Context) {
 		}
 
 		ext := extMap[modelName]
+		if hasB {
+			if b.ProviderID > 0 {
+				ext.ProviderID, ext.ProviderSet = b.ProviderID, true
+			}
+			if b.APIProviderID > 0 {
+				ext.APIProviderID, ext.APIProviderSet = b.APIProviderID, true
+			}
+			if b.TypeID > 0 {
+				ext.TypeID, ext.TypeSet = b.TypeID, true
+			}
+			if strings.TrimSpace(b.Mid) != "" {
+				ext.Mid = b.Mid
+			}
+			if strings.TrimSpace(b.OriginalID) != "" {
+				ext.OriginalID = b.OriginalID
+			}
+			if strings.TrimSpace(b.FeatureAttributes) != "" && strings.TrimSpace(b.FeatureAttributes) != "[]" {
+				ext.FeatureAttributes = b.FeatureAttributes
+			}
+			if strings.TrimSpace(b.Remark) != "" {
+				ext.Remark = b.Remark
+			}
+			if strings.TrimSpace(b.GroupRatiosJSON) != "" && strings.TrimSpace(b.GroupRatiosJSON) != "{}" {
+				ext.GroupRatios = b.GroupRatiosJSON
+			}
+		}
 		provID, apiProvID, typeID, inferredTypeName := resolveModelClassificationIDs(ext, meta, modelName, validProv, validAPIProv, validType)
 		if !matchesClassFilter(provID, q.ProviderID) || !matchesClassFilter(apiProvID, q.APIProviderID) || !matchesClassFilter(typeID, q.TypeID) {
 			continue
 		}
 
-		numID := modelNumericID(modelName)
+		numID := cmp.Or(b.UID, modelNumericID(modelName))
 		mid := cmp.Or(ext.Mid, "m-"+strconv.FormatUint(numID, 10))
 		origID := cmp.Or(ext.OriginalID, modelName)
 		if kwLower != "" {
@@ -1004,6 +1104,7 @@ func (s *Server) v1AdminUpsertModel(c *gin.Context) {
 	_ = db.Where("model = ?", model).First(&existingB).Error
 	var existingMeta ModelMeta
 	_ = db.Where("model = ?", model).First(&existingMeta).Error
+	curExt := s.loadV1ModelExtMap()[model]
 
 	_, hasVendorField := rawFields["vendor"]
 	_, hasCategoryField := rawFields["category"]
@@ -1135,6 +1236,48 @@ func (s *Server) v1AdminUpsertModel(c *gin.Context) {
 		if hasSortOrderField {
 			sortOrder = req.SortOrder
 		}
+		uidVal := existingB.UID
+		if uidVal == 0 {
+			uidVal = s.nextModelUID(ctx, tx)
+		}
+		midVal := cmp.Or(strings.TrimSpace(existingB.Mid), strings.TrimSpace(curExt.Mid), fmt.Sprintf("m-%d", uidVal))
+		origIDVal := cmp.Or(strings.TrimSpace(existingB.OriginalID), strings.TrimSpace(curExt.OriginalID), model)
+		if req.OriginalID != nil {
+			origIDVal = cmp.Or(strings.TrimSpace(*req.OriginalID), model)
+		}
+		provIDVal := existingB.ProviderID
+		if provIDVal == 0 && (curExt.ProviderSet || curExt.ProviderID > 0) {
+			provIDVal = curExt.ProviderID
+		}
+		if _, ok := rawFields["provider_id"]; ok {
+			provIDVal = derefUint64(req.ProviderID)
+		}
+		apiProvIDVal := existingB.APIProviderID
+		if apiProvIDVal == 0 && (curExt.APIProviderSet || curExt.APIProviderID > 0) {
+			apiProvIDVal = curExt.APIProviderID
+		}
+		if _, ok := rawFields["api_provider_id"]; ok {
+			apiProvIDVal = derefUint64(req.APIProviderID)
+		}
+		typeIDVal := existingB.TypeID
+		if typeIDVal == 0 && (curExt.TypeSet || curExt.TypeID > 0) {
+			typeIDVal = curExt.TypeID
+		}
+		if _, ok := rawFields["type_id"]; ok {
+			typeIDVal = derefUint64(req.TypeID)
+		}
+		featVal := cmp.Or(strings.TrimSpace(existingB.FeatureAttributes), strings.TrimSpace(curExt.FeatureAttributes), "[]")
+		if req.FeatureAttributes != nil {
+			featVal = cmp.Or(strings.TrimSpace(*req.FeatureAttributes), "[]")
+		}
+		remarkVal := cmp.Or(existingB.Remark, curExt.Remark)
+		if req.Remark != nil {
+			remarkVal = strings.TrimSpace(*req.Remark)
+		}
+		groupRatiosVal := cmp.Or(strings.TrimSpace(existingB.GroupRatiosJSON), strings.TrimSpace(curExt.GroupRatios), "{}")
+		if req.GroupRatios != nil {
+			groupRatiosVal = cmp.Or(strings.TrimSpace(*req.GroupRatios), "{}")
+		}
 		binding := pricing.ModelRuleBinding{
 			Model:                 model,
 			DisplayName:           cmp.Or(strings.TrimSpace(req.Name), existingB.DisplayName, model),
@@ -1151,35 +1294,31 @@ func (s *Server) v1AdminUpsertModel(c *gin.Context) {
 			IsListed:              isListed,
 			IsActive:              isActive,
 			SortOrder:             sortOrder,
+			UID:                   uidVal,
+			Mid:                   midVal,
+			OriginalID:            origIDVal,
+			ProviderID:            provIDVal,
+			APIProviderID:         apiProvIDVal,
+			TypeID:                typeIDVal,
+			FeatureAttributes:     featVal,
+			Remark:                remarkVal,
+			GroupRatiosJSON:       groupRatiosVal,
 		}
 		if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "model"}}, UpdateAll: true}).Create(&binding).Error; err != nil {
 			return err
 		}
 		return s.updateV1ModelExt(tx, model, func(ext *v1ModelExt) {
-			if _, ok := rawFields["provider_id"]; ok {
-				ext.ProviderSet = true
-				ext.ProviderID = derefUint64(req.ProviderID)
-			}
-			if _, ok := rawFields["api_provider_id"]; ok {
-				ext.APIProviderSet = true
-				ext.APIProviderID = derefUint64(req.APIProviderID)
-			}
-			if _, ok := rawFields["type_id"]; ok {
-				ext.TypeSet = true
-				ext.TypeID = derefUint64(req.TypeID)
-			}
-			if req.OriginalID != nil {
-				ext.OriginalID = strings.TrimSpace(*req.OriginalID)
-			}
-			if req.Remark != nil {
-				ext.Remark = strings.TrimSpace(*req.Remark)
-			}
-			if req.FeatureAttributes != nil {
-				ext.FeatureAttributes = cmp.Or(strings.TrimSpace(*req.FeatureAttributes), "[]")
-			}
-			if req.GroupRatios != nil {
-				ext.GroupRatios = cmp.Or(strings.TrimSpace(*req.GroupRatios), "{}")
-			}
+			ext.ProviderSet = true
+			ext.ProviderID = provIDVal
+			ext.APIProviderSet = true
+			ext.APIProviderID = apiProvIDVal
+			ext.TypeSet = true
+			ext.TypeID = typeIDVal
+			ext.OriginalID = origIDVal
+			ext.Mid = midVal
+			ext.Remark = remarkVal
+			ext.FeatureAttributes = featVal
+			ext.GroupRatios = groupRatiosVal
 		})
 	})
 	if err != nil {
@@ -1193,7 +1332,9 @@ func (s *Server) v1AdminUpsertModel(c *gin.Context) {
 	s.invalidateCache(relay.KindPrice, model)
 	s.invalidateCache(relay.KindForwardRule, model)
 	s.invalidateCache(relay.KindBillingRule, model)
-	c.JSON(http.StatusOK, gin.H{"id": modelNumericID(model), "model": model})
+	var savedUID uint64
+	_ = s.db.WithContext(ctx).Table("model_rule_bindings").Select("uid").Where("model = ?", model).Scan(&savedUID).Error
+	c.JSON(http.StatusOK, gin.H{"id": cmp.Or(savedUID, modelNumericID(model)), "model": model})
 }
 
 func (s *Server) v1AdminDeleteModel(c *gin.Context) {
@@ -1266,6 +1407,9 @@ func (s *Server) v1ModelCopy(c *gin.Context) {
 	src.Model = newModel
 	src.DisplayName = cmp.Or(strings.TrimSpace(req.Name), src.DisplayName+" (Copy)")
 	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		uidVal := s.nextModelUID(ctx, tx)
+		src.UID = uidVal
+		src.Mid = fmt.Sprintf("m-%d", uidVal)
 		if err := tx.Create(&src).Error; err != nil {
 			return err
 		}

@@ -1245,6 +1245,8 @@ func (s *Server) adminUpsertGroupRatio(c *gin.Context) {
 	}
 	s.writeAudit(c, "group_ratio_set", g.Name, "ratio = "+req.Ratio)
 	s.invalidateCache(relay.KindRatio, "")
+	s.invalidateCache(relay.KindChannel, "")
+	s.invalidateCache(relay.KindAPIKey, "")
 	c.JSON(http.StatusOK, gin.H{"name": g.Name})
 }
 
@@ -1261,6 +1263,8 @@ func (s *Server) adminDeleteGroupRatio(c *gin.Context) {
 	}
 	s.writeAudit(c, "group_ratio_delete", name, "group ratio deleted")
 	s.invalidateCache(relay.KindRatio, "")
+	s.invalidateCache(relay.KindChannel, "")
+	s.invalidateCache(relay.KindAPIKey, "")
 	c.JSON(http.StatusOK, gin.H{"deleted": name})
 }
 
@@ -1354,6 +1358,7 @@ func (s *Server) adminSetOrgGroup(c *gin.Context) {
 	}
 	s.writeAudit(c, "org_group_set", strconv.FormatUint(id, 10), "group → "+req.Group)
 	s.invalidateCache(relay.KindRatio, "") // 改 org 分组影响该 org 所有 (org,model) 倍率
+	s.invalidateCache(relay.KindAPIKey, "")
 	c.JSON(http.StatusOK, gin.H{"id": id, "group": req.Group})
 }
 
@@ -1557,6 +1562,7 @@ func (s *Server) adminManageUser(c *gin.Context) {
 		return
 	}
 	s.writeAudit(c, "user_"+req.Action, strconv.FormatUint(id, 10), "user "+req.Action)
+	s.invalidateCache(relay.KindAPIKey, "")
 	c.JSON(http.StatusOK, gin.H{"id": id, "status": status})
 }
 
