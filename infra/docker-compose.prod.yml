@@ -8,14 +8,14 @@
 #
 # 取 digest：  docker manifest inspect mysql:8.4 --verbose | grep -m1 digest
 #       或：  docker image inspect mysql:8.4 --format '{{index .RepoDigests 0}}'
-# 填入 .env： MYSQL_IMAGE=mysql:8.4@sha256:<实际 digest>
+# 填入 .env： POSTGRES_IMAGE=postgres:16-alpine@sha256:<实际 digest>
 #             REDIS_IMAGE=redis:7-alpine@sha256:<实际 digest>
 #
 # core / caddy 从源码构建，由 git commit 锁定可复现；其运行镜像 ID 由
 # release-manifest.sh 在部署后记录入快照，用 diff 子命令揪任何漂移。
 services:
-  mysql:
-    image: ${MYSQL_IMAGE:?prod 必须在 .env 设 digest 锁定镜像，见 docker-compose.prod.yml 头注}
+  postgres:
+    image: ${POSTGRES_IMAGE:?prod 必须在 .env 设 digest 锁定镜像，见 docker-compose.prod.yml 头注}
 
   redis:
     image: ${REDIS_IMAGE:?prod 必须在 .env 设 digest 锁定镜像，见 docker-compose.prod.yml 头注}

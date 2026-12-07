@@ -2,26 +2,21 @@
 # 用法：cp .env.example .env && 填密钥 && docker compose up -d --build
 # 纪律：无 ${VAR:-tag} 镜像 fallback 漂移（旧平台隐式回滚事故）；版本升级显式改本文件
 services:
-  mysql:
-    image: mysql:8.4
-    container_name: laiai-mysql
+  postgres:
+    image: postgres:16-alpine
+    container_name: laiai-postgres
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set in .env}
-      MYSQL_DATABASE: laiai
-      MYSQL_USER: laiai
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set in .env}
+      POSTGRES_USER: ${POSTGRES_USER:-laiai}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-laiai}
     volumes:
-      - mysql-data:/var/lib/mysql
-      # Existing releases may keep this source under a versioned immutable path.
-      - ${MYSQL_CONFIG_FILE:-./mysql/my.cnf}:/etc/mysql/conf.d/laiai.cnf:ro
-    # 仅绑宿主机回环：供 SSH 隧道（FinalShell/Navicat）访问线上库。
-    # 绝不写 "3306:3306"（= 0.0.0.0，公网直连生产库）；本地开发用 local overlay 重置掉
+      - postgres-data:/var/lib/postgresql/data
+    # 仅绑宿主机回环：供 SSH 隧道访问线上库，绝不写 "5432:5432" 暴露到公网
     ports:
-      - "127.0.0.1:${MYSQL_HOST_PORT:-3306}:3306"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
     healthcheck:
-      # P2-6：口令走 MYSQL_PWD 环境变量，不上命令行（否则 docker inspect / ps 可见）
-      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_ROOT_PASSWORD mysqladmin ping -h localhost -uroot --silent"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-laiai} -d ${POSTGRES_DB:-laiai}"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -50,7 +45,7 @@ services:
     stop_grace_period: 60s
     # WS-3 多实例：无 container_name → 可 `docker compose up -d --scale core=N` 起多副本。
     # Caddy 用 dynamic DNS（服务名 core）轮询所有副本；后台 job 用 Redis leader 租约只在一个副本跑；
-    # 迁移用 MySQL GET_LOCK 串行化（N 个副本启动只一个真正迁移）。多实例务必配 LAIAI_REDIS_ADDR
+    # 迁移用 PostgreSQL advisory lock 串行化（N 个副本启动只一个真正迁移）。多实例务必配 LAIAI_REDIS_ADDR
     # （已默认 redis:6379），否则限流/缓存失效退化为各副本独立（运维红线）。
     build:
       context: ..
@@ -59,53 +54,24 @@ services:
         GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
     restart: unless-stopped
     environment:
-      LAIAI_DSN: "laiai:${MYSQL_PASSWORD}@tcp(mysql:3306)/laiai?parseTime=true&charset=utf8mb4&loc=UTC"
+      LAIAI_DSN: ${LAIAI_DSN:-postgres://laiai:${POSTGRES_PASSWORD:-}@postgres:5432/laiai?sslmode=disable}
       LAIAI_AUTH_SECRET: ${LAIAI_AUTH_SECRET:?set in .env (>=32 chars)}
       LAIAI_ADMIN_TOKEN: ${LAIAI_ADMIN_TOKEN:-}
       LAIAI_DATA_KEYS: ${LAIAI_DATA_KEYS:-}
       LAIAI_DATA_KEY_ACTIVE: ${LAIAI_DATA_KEY_ACTIVE:-}
       LAIAI_INVOCATION_RETENTION_DAYS: ${LAIAI_INVOCATION_RETENTION_DAYS:-30}
-      LAIAI_VIDEO_HMAC_SECRET: ${LAIAI_VIDEO_HMAC_SECRET:-}
-      # New producers stay off until the versioned consumer rollout and handoff gates pass.
-      LAIAI_VIDEO_RESPONSE_INBOX: ${LAIAI_VIDEO_RESPONSE_INBOX:-false}
-      LAIAI_VIDEO_MUTATION_RESPONSE_INBOX: ${LAIAI_VIDEO_MUTATION_RESPONSE_INBOX:-false}
-      LAIAI_VIDEO_PORTRAIT_CALLBACK_URL: ${LAIAI_VIDEO_PORTRAIT_CALLBACK_URL:-}
-      LAIAI_VIDEO_PORTRAIT_RETURN_URL: ${LAIAI_VIDEO_PORTRAIT_RETURN_URL:-}
-      LAIAI_VIDEO_ARK_CALLBACK_BASE: ${LAIAI_VIDEO_ARK_CALLBACK_BASE:-}
-      # Private media remains off until the operator provides all required
-      # values, including a real scanner and the private volume mounted below.
-      LAIAI_VIDEO_MEDIA_ROOT: ${LAIAI_VIDEO_MEDIA_ROOT:-}
-      LAIAI_VIDEO_MEDIA_PUBLIC_BASE_URL: ${LAIAI_VIDEO_MEDIA_PUBLIC_BASE_URL:-}
-      LAIAI_VIDEO_MEDIA_SIGNING_KEY: ${LAIAI_VIDEO_MEDIA_SIGNING_KEY:-}
-      LAIAI_VIDEO_MEDIA_FFPROBE_PATH: ${LAIAI_VIDEO_MEDIA_FFPROBE_PATH:-}
-      LAIAI_VIDEO_MEDIA_SCAN_COMMAND: ${LAIAI_VIDEO_MEDIA_SCAN_COMMAND:-}
-      LAIAI_VIDEO_WATERMARK_FILTER: ${LAIAI_VIDEO_WATERMARK_FILTER:-}
-      LAIAI_VIDEO_WATERMARK_FFMPEG: ${LAIAI_VIDEO_WATERMARK_FFMPEG:-ffmpeg}
-      LAIAI_VIDEO_WATERMARK_FFPROBE: ${LAIAI_VIDEO_WATERMARK_FFPROBE:-ffprobe}
-      LAIAI_VIDEO_WATERMARK_TIMEOUT: ${LAIAI_VIDEO_WATERMARK_TIMEOUT:-10m}
-      LAIAI_VIDEO_WATERMARK_CONCURRENCY: ${LAIAI_VIDEO_WATERMARK_CONCURRENCY:-2}
-      LAIAI_VIDEO_WATERMARK_MAX_BYTES: ${LAIAI_VIDEO_WATERMARK_MAX_BYTES:-200000000}
-      LAIAI_VIDEO_WATERMARK_RETENTION_DAYS: ${LAIAI_VIDEO_WATERMARK_RETENTION_DAYS:-30}
       LAIAI_TRUSTED_PROXIES: ${LAIAI_TRUSTED_PROXIES:-} # 可信反代（P1-2）；空=私网段默认（本 compose 拓扑即用）
       LAIAI_REDIS_ADDR: "redis:6379"
       LAIAI_REDIS_PASSWORD: ${REDIS_PASSWORD:?set in .env} # 跨实例限流连 redis（requirepass）
       LAIAI_LISTEN_ADDR: ":8080"
     read_only: true
-    volumes:
-      # The host creates the private directory as UID 10001 mode 0700 before
-      # release preflight. This stores both tenant uploads and processed copies.
-      - /var/lib/laiai/video-media:/var/lib/laiai/video-media
-      # Host freshclam keeps the signature files current. Core only reads them.
-      - /var/lib/clamav:/var/lib/clamav:ro
     tmpfs:
-      # Two concurrent jobs may each hold an input and encoded output up to
-      # 200 MB; leave room for FFmpeg scratch without writing to the root FS.
-      - /tmp:size=2G
+      - /tmp:size=512M
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
     depends_on:
-      mysql:
+      postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
@@ -126,8 +92,8 @@ services:
     container_name: laiai-caddy
     restart: unless-stopped
     ports:
-      - "80:80"
-      - "443:443"
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro # 配置可挂载；前端产物在镜像内（绝不 bind mount）
       - caddy-data:/data
@@ -139,7 +105,7 @@ services:
     networks: [laiai]
 
 volumes:
-  mysql-data:
+  postgres-data:
   redis-data:
   caddy-data:
   caddy-config:

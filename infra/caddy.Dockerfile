@@ -7,11 +7,11 @@ ARG CADDY_IMAGE=caddy:2-alpine
 
 FROM ${NODE_IMAGE} AS webbuilder
 ARG NPM_REGISTRY
-WORKDIR /src/web
-COPY web/package.json web/package-lock.json ./
+WORKDIR /src/web-react
+COPY web-react/package.json web-react/package-lock.json ./
 RUN npm ci --no-audit --no-fund --registry=${NPM_REGISTRY}
-COPY web/ ./
+COPY web-react/ ./
 RUN npm run build
 
 FROM ${CADDY_IMAGE}
-COPY --from=webbuilder /src/web/dist /srv/console
+COPY --from=webbuilder /src/web-react/dist /srv/console

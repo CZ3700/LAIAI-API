@@ -24,7 +24,7 @@ ENVFILE="$INFRA_DIR/.env"
 # 容器名（与 docker-compose.yml 的 container_name 对齐）
 # core 刻意无 container_name（--scale 多副本，WS-3），按 compose service 标签动态解析全部副本。
 C_CADDY=laiai-caddy
-C_MYSQL=laiai-mysql
+C_POSTGRES=${POSTGRES_CONTAINER:-laiai-postgres}
 C_REDIS=laiai-redis
 
 sha_of() { # 文件 sha256（缺失则 MISSING）；只输出哈希，不泄露内容
@@ -81,10 +81,10 @@ generate() {
     "env": "$env_sha"
   },
   "services": {
-    "core":  { "image_id": "$(core_image_id)",  "image_ref": "$(json_escape "$(core_image_ref)")" },
-    "caddy": { "image_id": "$(running_image_id $C_CADDY)", "image_ref": "$(json_escape "$(configured_image_ref $C_CADDY)")" },
-    "mysql": { "image_id": "$(running_image_id $C_MYSQL)", "image_ref": "$(json_escape "$(configured_image_ref $C_MYSQL)")" },
-    "redis": { "image_id": "$(running_image_id $C_REDIS)", "image_ref": "$(json_escape "$(configured_image_ref $C_REDIS)")" }
+    "core":     { "image_id": "$(core_image_id)",  "image_ref": "$(json_escape "$(core_image_ref)")" },
+    "caddy":    { "image_id": "$(running_image_id $C_CADDY)", "image_ref": "$(json_escape "$(configured_image_ref $C_CADDY)")" },
+    "postgres": { "image_id": "$(running_image_id $C_POSTGRES)", "image_ref": "$(json_escape "$(configured_image_ref $C_POSTGRES)")" },
+    "redis":    { "image_id": "$(running_image_id $C_REDIS)", "image_ref": "$(json_escape "$(configured_image_ref $C_REDIS)")" }
   }
 }
 EOF
@@ -98,7 +98,7 @@ diff_baseline() {
 
   # 比较关键字段：四服务 image_id + 全部 config sha256 + git_commit。
   drift=0
-  paths="services.core.image_id services.caddy.image_id services.mysql.image_id services.redis.image_id config_sha256.docker_compose config_sha256.docker_compose_prod config_sha256.caddyfile config_sha256.env git_commit"
+  paths="services.core.image_id services.caddy.image_id services.postgres.image_id services.redis.image_id config_sha256.docker_compose config_sha256.docker_compose_prod config_sha256.caddyfile config_sha256.env git_commit"
   for p in $paths; do
     b=$(jq -r ".$p // \"MISSING\"" "$baseline")
     c=$(printf '%s' "$current" | jq -r ".$p // \"MISSING\"")

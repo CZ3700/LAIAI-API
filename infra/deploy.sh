@@ -63,14 +63,13 @@ if [ -f "$ENV_FILE" ]; then
 else
   # 变砖保险丝（对抗 review CONFIRMED）：.env 不在但数据卷还在（服务器迁移/误删 .env）时，
   # 重新生成 DATA_KEYS 会让旧库里所有信封加密的渠道凭证永远解不开，且脚本还会"成功"启动。
-  if docker volume ls -q 2>/dev/null | grep -qE '(^|_)mysql-data$'; then
-    die "检测到已有数据卷 mysql-data，但 infra/.env 缺失。此时生成新密钥会让旧库里所有信封加密的渠道凭证永远无法解密（平台变砖）。
+  if docker volume ls -q 2>/dev/null | grep -qE '(^|_)postgres-data$'; then
+    die "检测到已有数据卷 postgres-data，但 infra/.env 缺失。此时生成新密钥会让旧库里所有信封加密的渠道凭证永远无法解密（平台变砖）。
      → 正确做法：恢复原 .env 备份到 infra/.env 后重跑本脚本。
-     → 确要丢弃旧数据重来：先 docker volume rm <project>_mysql-data（删卷）再跑。"
+     → 确要丢弃旧数据重来：先 docker volume rm <project>_postgres-data（删卷）再跑。"
   fi
   # hex 密钥：纯 [0-9a-f]，在 DSN/YAML/命令行零转义麻烦
-  MYSQL_ROOT_PASSWORD=$(openssl rand -hex 24)
-  MYSQL_PASSWORD=$(openssl rand -hex 24)
+  POSTGRES_PASSWORD=$(openssl rand -hex 24)
   REDIS_PASSWORD=$(openssl rand -hex 24)
   LAIAI_AUTH_SECRET=$(openssl rand -hex 32)   # 64 hex ≥ 32 字符
   LAIAI_ADMIN_TOKEN=$(openssl rand -hex 32)
@@ -80,8 +79,9 @@ else
   cat > "$ENV_FILE" <<EOF
 # LAIAI-NEXT 部署配置 —— 由 deploy.sh 自动生成于首次部署。
 # 🚨 妥善保管：LAIAI_DATA_KEYS 丢失 = 所有渠道凭证无法解密。绝不重新生成覆盖。
-MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD}
-MYSQL_PASSWORD=${MYSQL_PASSWORD}
+POSTGRES_USER=laiai
+POSTGRES_DB=laiai
+POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
 REDIS_PASSWORD=${REDIS_PASSWORD}
 LAIAI_AUTH_SECRET=${LAIAI_AUTH_SECRET}
 LAIAI_ADMIN_TOKEN=${LAIAI_ADMIN_TOKEN}
@@ -111,7 +111,7 @@ fi
 COMPOSE_FILES="-f docker-compose.yml"
 if [ "$PROD" = 1 ]; then
   COMPOSE_FILES="-f docker-compose.yml -f docker-compose.prod.yml"
-  for spec in "MYSQL_IMAGE mysql:8.4" "REDIS_IMAGE redis:7-alpine"; do
+  for spec in "POSTGRES_IMAGE postgres:16-alpine" "REDIS_IMAGE redis:7-alpine"; do
     var="${spec%% *}"; tag="${spec#* }"
     cur=$(grep "^${var}=" "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)
     if [ -z "$cur" ] || printf '%s' "$cur" | grep -q "REPLACE"; then
@@ -163,17 +163,19 @@ fi
 
 DOM=$(grep '^LAIAI_DOMAIN=' "$ENV_FILE" | cut -d= -f2-)
 if [ -n "$DOM" ] && [ "$DOM" != ":80" ]; then
-  echo "  控制台：https://${DOM}/    （首次访问 Caddy 签 TLS 需十几秒）"
-  echo "  API：   https://${DOM}/v1  （OpenAI 兼容）"
+  echo "  门户首页：https://${DOM}/home   （首次访问 Caddy 签 TLS 需十几秒）"
+  echo "  管理后台：https://${DOM}/admin  （首次进入可创建首个超级管理员）"
+  echo "  API：     https://${DOM}/v1     （OpenAI 兼容）"
 else
   ip=$(hostname -I 2>/dev/null | awk '{print $1}'); [ -n "$ip" ] || ip="<server-ip>"
-  echo "  控制台：http://${ip}/       （裸 HTTP；配 --domain 后自动 TLS）"
-  echo "  API：   http://${ip}/v1"
+  echo "  门户首页：http://${ip}/home     （裸 HTTP；配 --domain 后自动 TLS）"
+  echo "  管理后台：http://${ip}/admin    （首次进入可创建首个超级管理员）"
+  echo "  API：     http://${ip}/v1"
 fi
 ADMIN=$(grep '^LAIAI_ADMIN_TOKEN=' "$ENV_FILE" | cut -d= -f2-)
-echo "  管理员令牌（控制台 Admin 页填它解锁运营后台，等同超管权限，请妥善保存）："
+echo "  破玻璃管理员令牌（支持 X-Admin-Token 头调用运营接口，请妥善保存）："
 echo "    ${ADMIN}"
 echo
-echo "  下一步：① 浏览器打开控制台，注册一个账号（默认无需邮箱验证）用于日常/建 API Key；"
-echo "         ② 进 Admin 页，填上面的管理员令牌解锁后台 → 配渠道/定价/支付。"
+echo "  下一步：① 打开管理后台 /admin 创建首个超级管理员账号（或登录控制台）；"
+echo "         ② 进入控制台配渠道/定价/支付。"
 echo "  所有密钥在 infra/.env（chmod 600）。务必备份——尤其 LAIAI_DATA_KEYS，丢了渠道凭证永远解不开。"

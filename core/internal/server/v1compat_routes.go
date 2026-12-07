@@ -296,8 +296,9 @@ func (s *Server) v1InitStatus(c *gin.Context) {
 	var userCount int64
 	_ = s.db.WithContext(c.Request.Context()).Model(&identity.User{}).Count(&userCount).Error
 	c.JSON(http.StatusOK, gin.H{
-		"initialized": userCount > 0 || len(s.adminToken) > 0,
-		"has_users":   userCount > 0,
+		"initialized":     userCount > 0,
+		"has_users":       userCount > 0,
+		"has_admin_token": len(s.adminToken) > 0,
 	})
 }
 

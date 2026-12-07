@@ -20,7 +20,9 @@
 # 上线后接入（跨云容灾纪律，设计 §7）。
 set -eu
 
-CONTAINER="${MYSQL_CONTAINER:-laiai-mysql}"
+CONTAINER="${POSTGRES_CONTAINER:-laiai-postgres}"
+PG_USER="${POSTGRES_USER:-laiai}"
+PG_DB="${POSTGRES_DB:-laiai}"
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/laiai}"
 RETAIN="${RETAIN:-14}"
 STAMP=$(date +%Y%m%d-%H%M%S)
@@ -32,15 +34,14 @@ chmod 700 "$BACKUP_DIR" # 备份含全量业务数据，目录仅 root
 
 echo "[$(date -u +%FT%TZ)] backup start -> $OUT"
 
-# --single-transaction：InnoDB 一致性快照，不锁表；--routines 带存储过程
-docker exec "$CONTAINER" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqldump -uroot --single-transaction --routines --databases laiai' \
+docker exec "$CONTAINER" pg_dump -U "$PG_USER" -d "$PG_DB" \
   | gzip > "$TMP"
 
-# 完整性双检：gzip 结构 + mysqldump 完成哨兵（半截 dump 不会有这行）
+# 完整性双检：gzip 结构 + pg_dump 完成哨兵（半截 dump 不会有这行）
 gzip -t "$TMP"
-if ! zcat "$TMP" | tail -1 | grep -q "Dump completed"; then
+if ! zcat "$TMP" | tail -n 10 | grep -q "PostgreSQL database dump complete"; then
   rm -f "$TMP"
-  echo "FATAL: dump incomplete (no 'Dump completed' sentinel)" >&2
+  echo "FATAL: dump incomplete (no 'PostgreSQL database dump complete' sentinel)" >&2
   exit 1
 fi
 

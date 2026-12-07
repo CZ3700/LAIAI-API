@@ -68,21 +68,14 @@
 		# 扩到可读响应的 fetch——但本站 img-src 早已放行 https:（信标外泄本就存在），且 Vue 默认转义 +
 		# 无内联脚本，权衡后接受；若将来收紧，应改为「产物一律经平台代理 + connect-src 收回 'self'」，
 		# 前提是部署地与厂商存储网络可达（当前海外 VPS ↔ 国内 TOS 不可达，故做不到）。
-		Content-Security-Policy "default-src 'self'; img-src 'self' data: https:; media-src 'self' blob: data: https:; style-src 'self' 'unsafe-inline'; connect-src 'self' https:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
+		Content-Security-Policy "default-src 'self'; img-src 'self' data: https:; media-src 'self' blob: data: https:; style-src 'self' 'unsafe-inline'; connect-src 'self' https: wss: ws:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
 		-Server
 	}
 
-	handle /healthz {
-		import core_proxy
+	@backend {
+		path /healthz /api /api/* /v1/* /v1beta/* /anthropic/* /compatible-mode/* /compatible-api/* /mj/* /ent/v2/* /v2/* /text-to-video/* /image-to-video/* /omni-video/* /tasks
 	}
-
-	# 控制面 API（Console 用）
-	handle /api/* {
-		import core_proxy
-	}
-
-	# 数据面 relay（chat/embeddings/images/video——对外统一 API）
-	handle /v1/* {
+	handle @backend {
 		import core_proxy
 	}
 

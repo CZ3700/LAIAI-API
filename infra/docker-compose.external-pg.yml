@@ -1,0 +1,14 @@
+# Overlay for reusing an external PostgreSQL container (e.g. host-managed lz-pg)
+# and binding Caddy to a non-privileged HTTP port without touching host 80/443.
+services:
+  postgres:
+    profiles: ["bundled-pg"]
+
+  core:
+    depends_on: !reset
+      redis:
+        condition: service_healthy
+
+  caddy:
+    ports: !reset
+      - "${HTTP_PORT:-10599}:80"
