@@ -824,6 +824,8 @@
     "requests": "Requests",
     "success_rate": "Success Rate",
     "total_cost": "Total Cost",
+    "rpm": "RPM",
+    "rpm_tooltip": "Average requests per minute in selected window (Last 1m live: {{live}})",
     "total_tokens": "Tokens",
     "total_prompt_tokens": "Input Tokens",
     "total_completion_tokens": "Output Tokens",

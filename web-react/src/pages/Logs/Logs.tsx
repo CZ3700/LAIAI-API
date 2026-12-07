@@ -82,6 +82,13 @@ function formatCleanCost(cost: number | undefined | null): string {
   return String(Number(Number(cost).toFixed(6)));
 }
 
+/** 精简 RPM 格式化（保留最多 2 位小数） */
+function formatRpm(rpm: number | undefined | null): string {
+  const n = Number(rpm ?? 0);
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  return String(Number(n.toFixed(2)));
+}
+
 type TokenUnit = 'k' | 'm' | 'yi';
 const TOKEN_UNIT_STORAGE_KEY = 'logs_token_unit';
 const TOKEN_UNIT_DIVISOR: Record<TokenUnit, number> = { k: 1_000, m: 1_000_000, yi: 100_000_000 };
@@ -249,6 +256,8 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
     total_prompt_tokens: number;
     total_completion_tokens: number;
     total_with_video_tokens?: number;
+    rpm: number;
+    live_rpm: number;
   }>({
     total_cost: 0,
     success_count: 0,
@@ -256,6 +265,8 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
     total_prompt_tokens: 0,
     total_completion_tokens: 0,
     total_with_video_tokens: 0,
+    rpm: 0,
+    live_rpm: 0,
   });
   const [tokenUnit, setTokenUnit] = useState<TokenUnit>(readTokenUnit);
   const { user } = useAuthStore();
@@ -367,6 +378,8 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
         total_prompt_tokens?: number;
         total_completion_tokens?: number;
         total_with_video_tokens?: number;
+        rpm?: number;
+        live_rpm?: number;
       }>);
       if (!queryGuardRef.current.isCurrent(signal)) return;
       setLogs(resp.data);
@@ -386,6 +399,8 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
           total_prompt_tokens: resp.total_prompt_tokens || 0,
           total_completion_tokens: resp.total_completion_tokens || 0,
           total_with_video_tokens: resp.total_with_video_tokens || 0,
+          rpm: resp.rpm ?? 0,
+          live_rpm: resp.live_rpm ?? 0,
         });
       }
     } catch (e) {
@@ -460,7 +475,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
     }
     fetchLogs();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pageSize, actionTypeFilter, subTypeFilter, statusFilter, tokenTypeFilter, userGroupFilter, redirectTo]);
+  }, [page, pageSize, actionTypeFilter, subTypeFilter, statusFilter, tokenTypeFilter, userGroupFilter, statusCodeFilter, dateRange, redirectTo]);
 
   const columns = ([
     {
@@ -967,64 +982,68 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
             </div>
           </div>
         </div>
-        {total > 0 && (
-          <div style={{ marginTop: 8 }}>
-            <Space size={12} wrap split={<span style={{ color: themeToken.colorBorder }}>|</span>}>
-              <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.requests', '请求')} <strong style={{ color: themeToken.colorText }}>{total}</strong></Text>
-              <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.success', '成功')} <strong style={{ color: themeToken.colorText }}>{stats.success_count}</strong></Text>
-              <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.fail', '失败')} <strong style={{ color: themeToken.colorText }}>{stats.fail_count}</strong></Text>
-              <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.success_rate', '成功率')} <strong style={{ color: themeToken.colorText }}>{total > 0 ? ((stats.success_count / total) * 100).toFixed(1) : '0.0'}%</strong></Text>
-              <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.total_cost', '成本合计')} <strong style={{ color: themeToken.colorText }}>{formatDisplayCost(stats.total_cost)}</strong></Text>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12, color: themeToken.colorTextSecondary }}>
-                <Tooltip title={`${Number(stats.total_prompt_tokens || 0).toLocaleString()} Token`}>
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    {t('logs.total_prompt_tokens', '输入 Token')}{' '}
-                    <strong style={{ color: themeToken.colorText }}>{formatTokenTotal(stats.total_prompt_tokens, tokenUnit)}</strong>
-                  </Text>
-                </Tooltip>
-                <span style={{ color: themeToken.colorBorder }}>|</span>
-                <Tooltip title={`${Number(stats.total_completion_tokens || 0).toLocaleString()} Token`}>
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    {t('logs.total_completion_tokens', '输出 Token')}{' '}
-                    <strong style={{ color: themeToken.colorText }}>{formatTokenTotal(stats.total_completion_tokens, tokenUnit)}</strong>
-                  </Text>
-                </Tooltip>
-                {(stats.total_with_video_tokens || 0) > 0 && (
-                  <>
-                    <span style={{ color: themeToken.colorBorder }}>|</span>
-                    <Tooltip title={`${Number(stats.total_with_video_tokens || 0).toLocaleString()} Token`}>
-                      <Text type="secondary" style={{ fontSize: 12 }}>
-                        {t('logs.with_video_short', '含视')}{' '}
-                        <strong style={{ color: themeToken.colorText }}>{formatTokenTotal(stats.total_with_video_tokens, tokenUnit)}</strong>
-                      </Text>
-                    </Tooltip>
-                    <span style={{ color: themeToken.colorBorder }}>|</span>
-                    <Tooltip title={`${Number(Math.max(0, (stats.total_completion_tokens || 0) - (stats.total_with_video_tokens || 0))).toLocaleString()} Token`}>
-                      <Text type="secondary" style={{ fontSize: 12 }}>
-                        {t('logs.without_video_short', '无视')}{' '}
-                        <strong style={{ color: themeToken.colorText }}>{formatTokenTotal(Math.max(0, (stats.total_completion_tokens || 0) - (stats.total_with_video_tokens || 0)), tokenUnit)}</strong>
-                      </Text>
-                    </Tooltip>
-                  </>
-                )}
-                <Segmented
-                  size="small"
-                  value={tokenUnit}
-                  onChange={(val) => {
-                    const next = val as TokenUnit;
-                    setTokenUnit(next);
-                    try { localStorage.setItem(TOKEN_UNIT_STORAGE_KEY, next); } catch { /* ignore */ }
-                  }}
-                  options={[
-                    { label: t('logs.token_unit_k', '千'), value: 'k' },
-                    { label: t('logs.token_unit_m', '百万'), value: 'm' },
-                    { label: t('logs.token_unit_yi', '亿'), value: 'yi' },
-                  ]}
-                />
-              </span>
-            </Space>
-          </div>
-        )}
+        <div style={{ marginTop: 8 }}>
+          <Space size={12} wrap split={<span style={{ color: themeToken.colorBorder }}>|</span>}>
+            <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.requests', '请求')} <strong style={{ color: themeToken.colorText }}>{total}</strong></Text>
+            <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.success', '成功')} <strong style={{ color: themeToken.colorText }}>{stats.success_count}</strong></Text>
+            <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.fail', '失败')} <strong style={{ color: themeToken.colorText }}>{stats.fail_count}</strong></Text>
+            <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.success_rate', '成功率')} <strong style={{ color: themeToken.colorText }}>{total > 0 ? ((stats.success_count / total) * 100).toFixed(1) : '0.0'}%</strong></Text>
+            <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.total_cost', '成本合计')} <strong style={{ color: themeToken.colorText }}>{formatDisplayCost(stats.total_cost)}</strong></Text>
+            <Tooltip title={t('logs.rpm_tooltip', { live: stats.live_rpm ?? 0, defaultValue: `当前筛选时间窗口平均每分钟请求数（近 1 分钟实时: ${stats.live_rpm ?? 0}）` })}>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                {t('logs.rpm', 'RPM')}{' '}
+                <strong style={{ color: themeToken.colorText }}>{formatRpm(stats.rpm)}</strong>
+              </Text>
+            </Tooltip>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12, color: themeToken.colorTextSecondary }}>
+              <Tooltip title={`${Number(stats.total_prompt_tokens || 0).toLocaleString()} Token`}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  {t('logs.total_prompt_tokens', '输入 Token')}{' '}
+                  <strong style={{ color: themeToken.colorText }}>{formatTokenTotal(stats.total_prompt_tokens, tokenUnit)}</strong>
+                </Text>
+              </Tooltip>
+              <span style={{ color: themeToken.colorBorder }}>|</span>
+              <Tooltip title={`${Number(stats.total_completion_tokens || 0).toLocaleString()} Token`}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  {t('logs.total_completion_tokens', '输出 Token')}{' '}
+                  <strong style={{ color: themeToken.colorText }}>{formatTokenTotal(stats.total_completion_tokens, tokenUnit)}</strong>
+                </Text>
+              </Tooltip>
+              {(stats.total_with_video_tokens || 0) > 0 && (
+                <>
+                  <span style={{ color: themeToken.colorBorder }}>|</span>
+                  <Tooltip title={`${Number(stats.total_with_video_tokens || 0).toLocaleString()} Token`}>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      {t('logs.with_video_short', '含视')}{' '}
+                      <strong style={{ color: themeToken.colorText }}>{formatTokenTotal(stats.total_with_video_tokens, tokenUnit)}</strong>
+                    </Text>
+                  </Tooltip>
+                  <span style={{ color: themeToken.colorBorder }}>|</span>
+                  <Tooltip title={`${Number(Math.max(0, (stats.total_completion_tokens || 0) - (stats.total_with_video_tokens || 0))).toLocaleString()} Token`}>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      {t('logs.without_video_short', '无视')}{' '}
+                      <strong style={{ color: themeToken.colorText }}>{formatTokenTotal(Math.max(0, (stats.total_completion_tokens || 0) - (stats.total_with_video_tokens || 0)), tokenUnit)}</strong>
+                    </Text>
+                  </Tooltip>
+                </>
+              )}
+              <Segmented
+                size="small"
+                value={tokenUnit}
+                onChange={(val) => {
+                  const next = val as TokenUnit;
+                  setTokenUnit(next);
+                  try { localStorage.setItem(TOKEN_UNIT_STORAGE_KEY, next); } catch { /* ignore */ }
+                }}
+                options={[
+                  { label: t('logs.token_unit_k', '千'), value: 'k' },
+                  { label: t('logs.token_unit_m', '百万'), value: 'm' },
+                  { label: t('logs.token_unit_yi', '亿'), value: 'yi' },
+                ]}
+              />
+            </span>
+          </Space>
+        </div>
       </div>
 
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginBottom: 12, width: '100%' }}>
@@ -1034,7 +1053,13 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
                 placeholder={t('logs.search_user_id', '搜索用户 UID/用户名')}
                 prefix={<Search size={16} />}
                 value={userFilter || ''}
-                onChange={e => setUserFilter(e.target.value || undefined)}
+                onChange={e => {
+                  const val = e.target.value || undefined;
+                  setUserFilter(val);
+                  if (!val && (e.type === 'click' || (e.nativeEvent as Event)?.type === 'click')) {
+                    void fetchLogs({ page: 1, userFilter: undefined });
+                  }
+                }}
                 onPressEnter={() => fetchLogs({ page: 1 })}
                 style={{ width: screens.xs ? '100%' : 180, fontSize: 12, height: 32 }}
                 allowClear
@@ -1066,7 +1091,13 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
             placeholder={t('logs.search_keyword', '日志ID/任务ID/渠道AID/密钥KID/上游YID')}
             prefix={<Search size={16} />}
             value={searchKeyword}
-            onChange={e => setSearchKeyword(e.target.value)}
+            onChange={e => {
+              const val = e.target.value;
+              setSearchKeyword(val);
+              if (!val && (e.type === 'click' || (e.nativeEvent as Event)?.type === 'click')) {
+                void fetchLogs({ page: 1, searchKeyword: '' });
+              }
+            }}
             onPressEnter={() => fetchLogs({ page: 1 })}
             style={{ width: screens.xs ? '100%' : 270, fontSize: 12, height: 32 }}
             allowClear
@@ -1075,14 +1106,24 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
             placeholder={t('logs.model_name', '模型名称')}
             prefix={<Search size={16} />}
             value={modelFilter}
-            onChange={e => setModelFilter(e.target.value)}
+            onChange={e => {
+              const val = e.target.value;
+              setModelFilter(val);
+              if (!val && (e.type === 'click' || (e.nativeEvent as Event)?.type === 'click')) {
+                void fetchLogs({ page: 1, modelFilter: '' });
+              }
+            }}
             onPressEnter={() => fetchLogs({ page: 1 })}
             style={{ width: screens.xs ? '100%' : 220, fontSize: 12, height: 32 }}
+            allowClear
           />
           <Select
             placeholder={t('logs.search_status_code', '错误码')}
             value={statusCodeFilter}
-            onChange={(v) => setStatusCodeFilter(v ?? undefined)}
+            onChange={(v) => {
+              setStatusCodeFilter(v ?? undefined);
+              setPage(1);
+            }}
             options={statusCodeOptions}
             style={{ width: screens.xs ? '100%' : 120, fontSize: 12, height: 32 }}
             popupMatchSelectWidth={false}
@@ -1092,7 +1133,10 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
           />
           <LogDateTimeRangePicker
             value={dateRange}
-            onChange={setDateRange}
+            onChange={(val) => {
+              setDateRange(val);
+              setPage(1);
+            }}
             isAdmin={isAdmin}
             className="font-size-12"
           />

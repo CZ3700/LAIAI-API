@@ -113,7 +113,7 @@ const OrderDetails: React.FC = () => {
   const [totalAmount, setTotalAmount] = useState<number>(0);
   const [totalFee, setTotalFee] = useState<number>(0);
   const [paymentMethods, setPaymentMethods] = useState<string[]>([]);
-  const { page, pageSize, onChange } = useListPager();
+  const { page, pageSize, setPage, onChange } = useListPager();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string | undefined>();
   const [methodFilter, setMethodFilter] = useState<string | undefined>();
@@ -503,7 +503,10 @@ const OrderDetails: React.FC = () => {
         <Space wrap style={{ width: screens.xs ? '100%' : 'auto' }}>
           <LogDateTimeRangePicker
             value={dateRange}
-            onChange={setDateRange}
+            onChange={(val) => {
+              setDateRange(val);
+              setPage(1);
+            }}
             isAdmin
             className="font-size-12"
           />
@@ -511,7 +514,10 @@ const OrderDetails: React.FC = () => {
             placeholder="支付状态"
             allowClear
             value={statusFilter}
-            onChange={setStatusFilter}
+            onChange={(val) => {
+              setStatusFilter(val);
+              setPage(1);
+            }}
             style={{ width: 145 }}
             options={[
               { label: '待支付', value: 'pending' },
@@ -524,7 +530,10 @@ const OrderDetails: React.FC = () => {
             placeholder="支付方式"
             allowClear
             value={methodFilter}
-            onChange={setMethodFilter}
+            onChange={(val) => {
+              setMethodFilter(val);
+              setPage(1);
+            }}
             style={{ width: 120 }}
             options={methodOptions}
           />
@@ -532,8 +541,12 @@ const OrderDetails: React.FC = () => {
             placeholder="搜索 用户名 / UID / 订单号 / 第三方交易号"
             prefix={<SearchOutlined />}
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(1);
+            }}
             onPressEnter={fetchData}
+            allowClear
             style={{ width: 260 }}
           />
           <Button icon={<SyncOutlined />} onClick={fetchData}>

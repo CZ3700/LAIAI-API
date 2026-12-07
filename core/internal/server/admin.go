@@ -1468,17 +1468,17 @@ func (s *Server) adminListUsers(c *gin.Context) {
 	rdb := s.db.WithContext(c.Request.Context())
 
 	where, args := "", []any{}
-	if kw := c.Query("q"); kw != "" {
-		like := "%" + kw + "%"
-		where = " WHERE u.email LIKE ? OR u.display_name LIKE ?"
-		args = append(args, like, like)
+	if kw := strings.TrimSpace(c.Query("q")); kw != "" {
+		pat := "%" + escapeSQLLike(strings.ToLower(kw)) + "%"
+		where = ` WHERE LOWER(u.email) LIKE ? ESCAPE '\' OR LOWER(u.display_name) LIKE ? ESCAPE '\' OR CAST(u.id AS TEXT) = ?`
+		args = append(args, pat, pat, kw)
 	}
 	var total int64
 	rdb.Raw("SELECT COUNT(*) FROM users u"+where, args...).Scan(&total)
 
 	// 每个用户带出其个人组织(kind=0)与余额——授信入账（加余额）的 ledger 目标。
 	// 相关子查询锁定唯一个人组织，避免 owner 多组织 JOIN 扇出导致行重复/分页错乱。
-	var rows []struct {
+	rows := make([]struct {
 		ID           uint64          `json:"id"`
 		Email        string          `json:"email"`
 		DisplayName  string          `json:"display_name"`
@@ -1490,7 +1490,7 @@ func (s *Server) adminListUsers(c *gin.Context) {
 		Invited      int64           `json:"invited"`        // 该用户邀请的组织数
 		InviterOrgID uint64          `json:"inviter_org_id"` // 邀请来源组织（0=无）
 		AdminRemark  string          `json:"admin_remark"`   // 运营备注（0025，gap P2-B）
-	}
+	}, 0)
 	pageArgs := append(append([]any{}, args...), pageSize, (page-1)*pageSize)
 	rdb.Raw(`
 		SELECT u.id, u.email, u.display_name, u.status, u.role, u.admin_remark,

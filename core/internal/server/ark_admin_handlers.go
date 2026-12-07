@@ -417,14 +417,14 @@ func (s *Server) v1ArkBindingsToggle(c *gin.Context) {
 func (s *Server) v1ArkTasksList(c *gin.Context) {
 	q := s.readOnly().WithContext(c.Request.Context()).Model(&ark.VideoTask{})
 	if ep := strings.TrimSpace(c.Query("endpoint_id")); ep != "" {
-		q = q.Where("endpoint_id = ?", ep)
+		q = q.Where(`LOWER(endpoint_id) LIKE ? ESCAPE '\'`, "%"+escapeSQLLike(strings.ToLower(ep))+"%")
 	}
 	if accID := ark.ParseUintOrZero(c.Query("account_id")); accID > 0 {
 		q = q.Where("account_id = ?", accID)
 	}
 	var total int64
 	_ = q.Count(&total).Error
-	var rows []ark.VideoTask
+	rows := make([]ark.VideoTask, 0)
 	if err := q.Order("id DESC").Limit(100).Find(&rows).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "query ark tasks failed")
 		return
@@ -727,7 +727,7 @@ func (s *Server) v1AssetsAdminList(c *gin.Context) {
 	if src := strings.TrimSpace(c.Query("source")); src != "" {
 		q = q.Where("source = ?", src)
 	}
-	var rows []ark.PluginAsset
+	rows := make([]ark.PluginAsset, 0)
 	if err := q.Order("id DESC").Limit(200).Find(&rows).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "query assets failed")
 		return
@@ -785,7 +785,7 @@ func (s *Server) v1AssetsAdminModerationResult(c *gin.Context) {
 func (s *Server) v1AssetsUserList(c *gin.Context) {
 	claims := mustClaims(c)
 	ns := cmp.Or(strings.TrimSpace(c.GetHeader("x-plugin-ns")), strings.TrimSpace(c.Query("ns")), ark.PluginAssetManager)
-	var rows []ark.PluginAsset
+	rows := make([]ark.PluginAsset, 0)
 	_ = s.readOnly().WithContext(c.Request.Context()).
 		Where("org_id = ? AND plugin_ns = ?", claims.OrgID, ns).
 		Order("id DESC").Limit(100).Find(&rows).Error
@@ -795,7 +795,7 @@ func (s *Server) v1AssetsUserList(c *gin.Context) {
 func (s *Server) v1AssetsUserGroups(c *gin.Context) {
 	claims := mustClaims(c)
 	ns := cmp.Or(strings.TrimSpace(c.GetHeader("x-plugin-ns")), strings.TrimSpace(c.Query("ns")), ark.PluginAssetManager)
-	var rows []ark.PluginAssetGroup
+	rows := make([]ark.PluginAssetGroup, 0)
 	_ = s.readOnly().WithContext(c.Request.Context()).
 		Where("org_id = ? AND plugin_ns = ?", claims.OrgID, ns).
 		Order("id DESC").Find(&rows).Error

@@ -105,7 +105,7 @@ func WithArchive(db *gorm.DB) *gorm.DB {
 	return db.Model(&Invocation{}).Table("(SELECT " + invocationColumns + " FROM invocations UNION ALL SELECT " + invocationColumns + " FROM invocations_archive) AS invocations")
 }
 
-const invocationColumns = "id, org_id, user_id, api_key_id, request_id, model, modality, channel_id, provider, status, status_code, is_stream, attempts, prompt_tokens, completion_tokens, cost_usd, usage_source, frt_ms, duration_ms, upstream_request_id, error_brief, payload_object_key, finish_reason, protocol, cached_tokens, reasoning_tokens, upstream_error_code, client_ip, user_agent, referer, forward_rule_eid, billing_rule_pid, upstream_cost_ratio, created_at"
+const invocationColumns = "id, org_id, user_id, api_key_id, request_id, model, modality, channel_id, provider, status, status_code, is_stream, attempts, prompt_tokens, completion_tokens, cost_usd, usage_source, frt_ms, duration_ms, upstream_request_id, error_brief, payload_object_key, finish_reason, protocol, cached_tokens, reasoning_tokens, upstream_error_code, client_ip, user_agent, referer, forward_rule_eid, billing_rule_pid, upstream_cost_ratio, group_name, channel_config_id, created_at"
 
 // CleanupInvocationContent clears heavy detail text fields on old invocations in small batches
 // while preserving token, billing, model, and status metadata.

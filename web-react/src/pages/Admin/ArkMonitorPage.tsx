@@ -87,7 +87,7 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
   const [accountForm] = Form.useForm();
   const [bindingForm] = Form.useForm();
 
-  const loadData = async () => {
+  const loadData = async (epOverride?: string) => {
     setLoading(true);
     try {
       if (mode === 'user') {
@@ -97,11 +97,12 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
         setTasks(Array.isArray(res?.tasks) ? res.tasks : []);
         return;
       }
+      const ep = (epOverride !== undefined ? epOverride : endpointFilter).trim();
       const [accRes, bindRes, taskRes]: any[] = await Promise.all([
         request.get('/plugins/volcengine_ark_monitor/accounts'),
         request.get('/plugins/volcengine_ark_monitor/bindings'),
         request.get('/plugins/volcengine_ark_monitor/tasks', {
-          params: endpointFilter ? { endpoint_id: endpointFilter.trim() } : undefined,
+          params: ep ? { endpoint_id: ep } : undefined,
         }),
       ]);
       setAccounts(Array.isArray(accRes?.data) ? accRes.data : []);
@@ -424,7 +425,14 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
                     <Input
                       placeholder={t('ark_monitor.filter_endpoint_placeholder', '按接入点 ep-xxx 过滤')}
                       value={endpointFilter}
-                      onChange={(e) => setEndpointFilter(e.target.value)}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setEndpointFilter(next);
+                        if (!next && endpointFilter) {
+                          void loadData('');
+                        }
+                      }}
+                      onPressEnter={() => void loadData()}
                       style={{ width: 240 }}
                       allowClear
                     />

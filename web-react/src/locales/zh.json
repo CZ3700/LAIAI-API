@@ -824,6 +824,8 @@
     "requests": "请求",
     "success_rate": "成功率",
     "total_cost": "成本合计",
+    "rpm": "RPM",
+    "rpm_tooltip": "当前筛选时间窗口平均每分钟请求数（近 1 分钟实时: {{live}}）",
     "total_tokens": "使用 Token",
     "total_prompt_tokens": "输入 Token",
     "total_completion_tokens": "输出 Token",

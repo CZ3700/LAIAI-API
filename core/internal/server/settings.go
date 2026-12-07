@@ -417,13 +417,13 @@ func (s *Server) adminListAuditLogs(c *gin.Context) {
 		page = n
 	}
 	const pageSize = 30
-	q := s.db.Model(&AuditLog{})
-	if a := c.Query("action"); a != "" {
-		q = q.Where("action = ?", a)
+	q := s.db.WithContext(c.Request.Context()).Model(&AuditLog{})
+	if a := strings.TrimSpace(c.Query("action")); a != "" {
+		q = q.Where(`LOWER(action) LIKE ? ESCAPE '\'`, "%"+escapeSQLLike(strings.ToLower(a))+"%")
 	}
 	var total int64
 	q.Count(&total)
-	var rows []AuditLog
+	rows := make([]AuditLog, 0)
 	q.Order("id DESC").Limit(pageSize).Offset((page - 1) * pageSize).Find(&rows)
 	c.JSON(http.StatusOK, gin.H{"total": total, "page": page, "page_size": pageSize, "items": rows})
 }

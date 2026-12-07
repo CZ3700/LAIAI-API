@@ -2,9 +2,11 @@ package server
 
 import (
 	"cmp"
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -33,7 +35,7 @@ func (s *Server) v1TkeDashboard(c *gin.Context) {
 	rdb := s.readOnly().WithContext(ctx)
 	isAdmin := s.callerIsAdmin(c) && !strings.EqualFold(c.Query("scope"), "self")
 
-	loc := s.siteLocation()
+	loc := s.requestLocation(c)
 	now := s.now().In(loc)
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
 	startDay, endDay := today, today
@@ -278,7 +280,7 @@ func (s *Server) v1Models30d(c *gin.Context) {
 	if d, err := strconv.Atoi(c.Query("days")); err == nil && d >= 1 && d <= 90 {
 		days = d
 	}
-	loc := s.siteLocation()
+	loc := s.requestLocation(c)
 	now := s.now().In(loc)
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
 
@@ -361,6 +363,127 @@ func (s *Server) v1Models30d(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"top_models": top, "daily_data": dailyData})
 }
 
+func parseRequestTimezone(raw string) (*time.Location, bool) {
+	tz := strings.TrimSpace(raw)
+	if tz == "" {
+		return nil, false
+	}
+	upper := strings.ToUpper(tz)
+	if upper == "UTC" || upper == "UTC+0" || upper == "UTC-0" || upper == "GMT" || upper == "Z" {
+		return time.UTC, true
+	}
+	if loc, err := time.LoadLocation(tz); err == nil {
+		return loc, true
+	}
+	switch upper {
+	case "ASIA/SHANGHAI", "ASIA/CHONGQING", "ASIA/HARBIN", "ASIA/URUMQI", "ASIA/HONG_KONG", "ASIA/TAIPEI", "ASIA/SINGAPORE", "ASIA/MACAU":
+		return time.FixedZone(tz, 8*3600), true
+	case "ASIA/TOKYO", "ASIA/SEOUL":
+		return time.FixedZone(tz, 9*3600), true
+	}
+	if rest, ok := strings.CutPrefix(upper, "UTC"); ok && len(rest) >= 2 && (rest[0] == '+' || rest[0] == '-') {
+		sign := 1
+		if rest[0] == '-' {
+			sign = -1
+		}
+		offStr := rest[1:]
+		hStr, mStr, hasColon := strings.Cut(offStr, ":")
+		hours, errH := strconv.Atoi(hStr)
+		mins := 0
+		var errM error
+		if hasColon {
+			mins, errM = strconv.Atoi(mStr)
+		}
+		if errH == nil && errM == nil && hours >= 0 && hours <= 14 && mins >= 0 && mins < 60 {
+			return time.FixedZone(tz, sign*(hours*3600+mins*60)), true
+		}
+	}
+	return nil, false
+}
+
+func (s *Server) requestLocation(c *gin.Context) *time.Location {
+	if c != nil {
+		if loc, ok := parseRequestTimezone(c.GetHeader("X-Timezone")); ok {
+			return loc
+		}
+	}
+	return s.siteLocation()
+}
+
+func parseV1TimeBound(raw string, isEnd bool, loc *time.Location) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			inLoc := t.In(loc)
+			if isEnd && (inLoc.Hour() != 0 || inLoc.Minute() != 0 || inLoc.Second() != 0 || inLoc.Nanosecond() != 0) {
+				t = t.Add(time.Second)
+			}
+			return t.UTC(), true
+		}
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02T15:04:05"} {
+		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
+			if isEnd && (t.Hour() != 0 || t.Minute() != 0 || t.Second() != 0) {
+				t = t.Add(time.Second)
+			}
+			return t.UTC(), true
+		}
+	}
+	for _, layout := range []string{"2006-01-02 15:04", "2006-01-02T15:04"} {
+		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
+			if isEnd && (t.Hour() != 0 || t.Minute() != 0) {
+				t = t.Add(time.Minute)
+			}
+			return t.UTC(), true
+		}
+	}
+	if t, err := time.ParseInLocation("2006-01-02", s, loc); err == nil {
+		if isEnd {
+			t = t.AddDate(0, 0, 1)
+		}
+		return t.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func (s *Server) computeLogWindowRPM(c *gin.Context, isAdmin bool, orgID uint64, total int64) (float64, int64) {
+	loc := s.requestLocation(c)
+	nowUTC := s.now().UTC()
+	nowLocal := nowUTC.In(loc)
+	todayStartUTC := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, loc).UTC()
+
+	startUTC, hasStart := parseV1TimeBound(c.Query("start_date"), false, loc)
+	endUTC, hasEnd := parseV1TimeBound(c.Query("end_date"), true, loc)
+
+	winEnd := nowUTC
+	if hasEnd && endUTC.Before(nowUTC) {
+		winEnd = endUTC
+	}
+	winStart := todayStartUTC
+	if hasStart {
+		winStart = startUTC
+	} else if total > 0 {
+		var earliest invocation.Invocation
+		if err := s.applyV1LogFilters(c, isAdmin, orgID).Order("created_at ASC").Limit(1).Select("created_at").Take(&earliest).Error; err == nil && !earliest.CreatedAt.IsZero() {
+			winStart = earliest.CreatedAt.UTC()
+		}
+	}
+	winMinutes := max(1.0, winEnd.Sub(winStart).Minutes())
+	rpm := math.Round((float64(total)/winMinutes)*100) / 100
+
+	var liveRPM int64
+	_ = s.applyV1LogFiltersBase(c, isAdmin, orgID, false).
+		Where("created_at >= ? AND created_at <= ?", nowUTC.Add(-time.Minute), nowUTC).
+		Count(&liveRPM).Error
+	return rpm, liveRPM
+}
+
 func (s *Server) v1ListLogs(c *gin.Context) {
 	claims := mustClaims(c)
 	isAdmin := s.callerIsAdmin(c) && !strings.EqualFold(c.Query("scope"), "self")
@@ -386,6 +509,8 @@ func (s *Server) v1ListLogs(c *gin.Context) {
 
 	var totalCost decimal.Decimal
 	var okCnt, failCnt, pTok, cTok int64
+	var rpm float64
+	var liveRPM int64
 	if page == 1 {
 		var agg struct {
 			Cost decimal.Decimal
@@ -400,6 +525,7 @@ func (s *Server) v1ListLogs(c *gin.Context) {
 		cTok = agg.CTok
 		_ = s.applyV1LogFilters(c, isAdmin, claims.OrgID).Where("status = ?", invocation.StatusSuccess).Count(&okCnt).Error
 		failCnt = max(0, total-okCnt)
+		rpm, liveRPM = s.computeLogWindowRPM(c, isAdmin, claims.OrgID, total)
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -413,11 +539,74 @@ func (s *Server) v1ListLogs(c *gin.Context) {
 		"fail_count":              failCnt,
 		"total_prompt_tokens":     pTok,
 		"total_completion_tokens": cTok,
+		"rpm":                     rpm,
+		"live_rpm":                liveRPM,
 	})
 }
 
+func (s *Server) resolveFilterUserTargets(ctx context.Context, raw string) ([]uint64, []uint64) {
+	pat := "%" + escapeSQLLike(strings.ToLower(strings.TrimSpace(raw))) + "%"
+	rdb := s.readOnly().WithContext(ctx)
+	uq := rdb.Model(&identity.User{}).Where(`LOWER(email) LIKE ? ESCAPE '\' OR LOWER(display_name) LIKE ? ESCAPE '\'`, pat, pat)
+	if numID, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64); err == nil && numID > 0 {
+		uq = uq.Or("id = ?", numID)
+	}
+	userIDs := make([]uint64, 0)
+	_ = uq.Pluck("id", &userIDs).Error
+	orgIDs := make([]uint64, 0)
+	if len(userIDs) > 0 {
+		_ = rdb.Table("org_members om").
+			Joins("JOIN organizations o ON o.id = om.org_id").
+			Where("om.user_id IN ? AND om.role = ? AND o.kind = ?", userIDs, identity.RoleOwner, identity.OrgKindPersonal).
+			Pluck("om.org_id", &orgIDs).Error
+	}
+	return userIDs, orgIDs
+}
+
+func applyUserGroupFilter(q *gorm.DB, ug string) *gorm.DB {
+	if strings.EqualFold(ug, "default") {
+		return q.Where(`(group_name = 'default' OR (group_name = '' AND ((api_key_id > 0 AND api_key_id IN (SELECT id FROM api_keys WHERE group_name IN ('', 'default'))) OR (api_key_id = 0 AND org_id IN (SELECT id FROM organizations WHERE group_name IN ('', 'default'))))))`)
+	}
+	return q.Where(`(group_name = ? OR (group_name = '' AND ((api_key_id > 0 AND api_key_id IN (SELECT id FROM api_keys WHERE group_name = ?)) OR (api_key_id = 0 AND org_id IN (SELECT id FROM organizations WHERE group_name = ?)))))`, ug, ug, ug)
+}
+
+func (s *Server) collectKeywordRelatedIDs(ctx context.Context, isAdmin bool, orgID uint64, kw string) (keyIDs, chanIDs, cfgIDs []uint64) {
+	rdb := s.readOnly().WithContext(ctx)
+	pat := "%" + escapeSQLLike(strings.ToLower(kw)) + "%"
+
+	kq := rdb.Model(&identity.APIKey{}).Where(`LOWER(kid) LIKE ? ESCAPE '\' OR LOWER(prefix) LIKE ? ESCAPE '\' OR LOWER(name) LIKE ? ESCAPE '\'`, pat, pat, pat)
+	if !isAdmin {
+		kq = kq.Where("org_id = ?", orgID)
+	}
+	_ = kq.Pluck("id", &keyIDs).Error
+
+	if !isAdmin {
+		return keyIDs, nil, nil
+	}
+
+	cq := rdb.Model(&relay.Channel{}).Where(`LOWER(group_aid) LIKE ? ESCAPE '\' OR LOWER(name) LIKE ? ESCAPE '\'`, pat, pat)
+	aidStr := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(kw)), "a")
+	if aidNum, err := strconv.ParseUint(aidStr, 10, 64); err == nil && aidNum > 0 {
+		cq = cq.Or("id = ?", aidNum)
+	}
+	_ = cq.Pluck("id", &chanIDs).Error
+
+	if rdb.Migrator().HasTable("channel_configs") {
+		_ = rdb.Table("channel_configs").
+			Where(`LOWER(yid) LIKE ? ESCAPE '\' OR LOWER(name) LIKE ? ESCAPE '\'`, pat, pat).
+			Pluck("id", &cfgIDs).Error
+	}
+	return keyIDs, chanIDs, cfgIDs
+}
+
 func (s *Server) applyV1LogFilters(c *gin.Context, isAdmin bool, orgID uint64) *gorm.DB {
-	q := invocation.WithArchive(s.readOnly().WithContext(c.Request.Context()))
+	return s.applyV1LogFiltersBase(c, isAdmin, orgID, true)
+}
+
+func (s *Server) applyV1LogFiltersBase(c *gin.Context, isAdmin bool, orgID uint64, includeTime bool) *gorm.DB {
+	ctx := c.Request.Context()
+	rdb := s.readOnly().WithContext(ctx)
+	q := invocation.WithArchive(rdb)
 	if !isAdmin {
 		q = q.Where("org_id = ?", orgID)
 	} else if rawOrg := strings.TrimSpace(c.Query("org_id")); rawOrg != "" {
@@ -425,14 +614,53 @@ func (s *Server) applyV1LogFilters(c *gin.Context, isAdmin bool, orgID uint64) *
 			q = q.Where("org_id = ?", parsed)
 		}
 	}
+	if isAdmin {
+		if uidRaw := strings.TrimSpace(c.Query("user_id")); uidRaw != "" {
+			uIDs, oIDs := s.resolveFilterUserTargets(ctx, uidRaw)
+			switch {
+			case len(uIDs) > 0 && len(oIDs) > 0:
+				q = q.Where("(user_id IN ? OR (user_id IS NULL AND org_id IN ?))", uIDs, oIDs)
+			case len(uIDs) > 0:
+				q = q.Where("user_id IN ?", uIDs)
+			default:
+				q = q.Where("1 = 0")
+			}
+		}
+	}
+	if ug := strings.TrimSpace(cmp.Or(c.Query("user_group"), c.Query("group_name"))); ug != "" {
+		q = applyUserGroupFilter(q, ug)
+	}
 	if m := strings.TrimSpace(c.Query("model")); m != "" {
-		q = q.Where("model LIKE ?", "%"+escapeSQLLike(m)+"%")
+		q = q.Where(`LOWER(model) LIKE ? ESCAPE '\'`, "%"+escapeSQLLike(strings.ToLower(m))+"%")
+	}
+	if rep := strings.ToLower(strings.TrimSpace(c.Query("router_ep"))); rep != "" {
+		switch rep {
+		case "messages":
+			q = q.Where("protocol = ?", "anthropic")
+		case "responses":
+			q = q.Where("protocol = ?", "responses")
+		case "gemini":
+			q = q.Where("protocol = ?", "gemini")
+		case "chat":
+			q = q.Where("protocol IN ? AND modality IN ?", []string{"", "openai"}, []string{"", "chat"})
+		case "embeddings":
+			q = q.Where("modality IN ?", []string{"embedding", "embeddings"})
+		case "images":
+			q = q.Where("modality = ?", "image")
+		case "audio":
+			q = q.Where("modality IN ?", []string{"audio", "audio_speech", "audio_transcription", "music"})
+		case "videos":
+			q = q.Where("modality = ?", "video")
+		}
 	}
 	if st := strings.TrimSpace(c.Query("status")); st != "" {
-		if st == "failed" || st == "error" || st == "fail" {
-			q = q.Where("status <> ?", invocation.StatusSuccess)
-		} else if st == "success" {
+		switch strings.ToLower(st) {
+		case "success", "succeeded":
 			q = q.Where("status = ?", invocation.StatusSuccess)
+		case "processing", "pending":
+			q = q.Where("(status IN ? OR status_code = 0)", []string{"processing", "pending"})
+		case "failed", "error", "fail":
+			q = q.Where("(status NOT IN ? AND status_code <> 0)", []string{invocation.StatusSuccess, "processing", "pending"})
 		}
 	}
 	if scRaw := strings.TrimSpace(c.Query("status_code")); scRaw != "" {
@@ -440,24 +668,64 @@ func (s *Server) applyV1LogFilters(c *gin.Context, isAdmin bool, orgID uint64) *
 			q = q.Where("status_code = ?", sc)
 		}
 	}
-	if at := mapTkeActionToModality(c.Query("action_type")); at == "vision" {
+	if tt := strings.ToLower(strings.TrimSpace(c.Query("token_type"))); tt != "" {
+		switch tt {
+		case "ha":
+			q = q.Where("api_key_id IN (SELECT id FROM api_keys WHERE high_availability = 1)")
+		case "normal":
+			q = q.Where("(api_key_id = 0 OR api_key_id IN (SELECT id FROM api_keys WHERE COALESCE(high_availability, 0) = 0 AND name <> ?))", "创作中心2026")
+		case "pg":
+			q = q.Where("api_key_id IN (SELECT id FROM api_keys WHERE name = ?)", "创作中心2026")
+		}
+	}
+	switch at := mapTkeActionToModality(c.Query("action_type")); at {
+	case "vision":
 		q = q.Where("modality IN ?", []string{"image", "video"})
-	} else if at != "" {
-		q = q.Where("modality = ?", at)
-	} else if mod := strings.TrimSpace(c.Query("modality")); mod != "" {
-		q = q.Where("modality = ?", mod)
+	case "chat":
+		q = q.Where("modality IN ?", []string{"", "chat"})
+	case "embedding":
+		q = q.Where("modality IN ?", []string{"embedding", "embeddings"})
+	case "audio":
+		q = q.Where("modality IN ?", []string{"audio", "audio_speech", "audio_transcription", "music"})
+	case "other":
+		q = q.Where("modality NOT IN ?", []string{"", "chat", "image", "video"})
+	default:
+		if at != "" {
+			q = q.Where("modality = ?", at)
+		} else if mod := strings.TrimSpace(c.Query("modality")); mod != "" {
+			q = q.Where("modality = ?", mod)
+		}
 	}
 	if kw := strings.TrimSpace(cmp.Or(c.Query("search_keyword"), c.Query("q"))); kw != "" {
-		pat := "%" + escapeSQLLike(kw) + "%"
-		q = q.Where(`request_id LIKE ? ESCAPE '\' OR upstream_request_id LIKE ? ESCAPE '\' OR model LIKE ? ESCAPE '\'`, pat, pat, pat)
+		pat := "%" + escapeSQLLike(strings.ToLower(kw)) + "%"
+		keyIDs, chanIDs, cfgIDs := s.collectKeywordRelatedIDs(ctx, isAdmin, orgID, kw)
+		clauses := []string{
+			`LOWER(request_id) LIKE ? ESCAPE '\'`,
+			`LOWER(upstream_request_id) LIKE ? ESCAPE '\'`,
+			`LOWER(model) LIKE ? ESCAPE '\'`,
+		}
+		args := []any{pat, pat, pat}
+		if len(keyIDs) > 0 {
+			clauses = append(clauses, "api_key_id IN ?")
+			args = append(args, keyIDs)
+		}
+		if len(chanIDs) > 0 {
+			clauses = append(clauses, "channel_id IN ?")
+			args = append(args, chanIDs)
+		}
+		if len(cfgIDs) > 0 {
+			clauses = append(clauses, "channel_config_id IN ?")
+			args = append(args, cfgIDs)
+		}
+		q = q.Where("("+strings.Join(clauses, " OR ")+")", args...)
 	}
 	if lid := strings.TrimSpace(c.Query("log_id")); lid != "" {
-		q = q.Where("request_id LIKE ? ESCAPE '\\'", "%"+escapeSQLLike(lid)+"%")
+		q = q.Where(`LOWER(request_id) LIKE ? ESCAPE '\'`, "%"+escapeSQLLike(strings.ToLower(lid))+"%")
 	}
 	if tkid := strings.TrimSpace(c.Query("token_kid")); tkid != "" {
 		var keyIDs []uint64
-		pat := "%" + escapeSQLLike(tkid) + "%"
-		kq := s.readOnly().WithContext(c.Request.Context()).Model(&identity.APIKey{}).Where(`kid LIKE ? ESCAPE '\' OR prefix LIKE ? ESCAPE '\'`, pat, pat)
+		pat := "%" + escapeSQLLike(strings.ToLower(tkid)) + "%"
+		kq := rdb.Model(&identity.APIKey{}).Where(`LOWER(kid) LIKE ? ESCAPE '\' OR LOWER(prefix) LIKE ? ESCAPE '\'`, pat, pat)
 		if !isAdmin {
 			kq = kq.Where("org_id = ?", orgID)
 		}
@@ -468,14 +736,13 @@ func (s *Server) applyV1LogFilters(c *gin.Context, isAdmin bool, orgID uint64) *
 			q = q.Where("api_key_id IN ?", keyIDs)
 		}
 	}
-	if sd := strings.TrimSpace(c.Query("start_date")); sd != "" {
-		if t, err := time.ParseInLocation("2006-01-02", sd, s.siteLocation()); err == nil {
-			q = q.Where("created_at >= ?", t.UTC())
+	if includeTime {
+		loc := s.requestLocation(c)
+		if startUTC, ok := parseV1TimeBound(c.Query("start_date"), false, loc); ok {
+			q = q.Where("created_at >= ?", startUTC)
 		}
-	}
-	if ed := strings.TrimSpace(c.Query("end_date")); ed != "" {
-		if t, err := time.ParseInLocation("2006-01-02", ed, s.siteLocation()); err == nil {
-			q = q.Where("created_at < ?", t.AddDate(0, 0, 1).UTC())
+		if endUTC, ok := parseV1TimeBound(c.Query("end_date"), true, loc); ok {
+			q = q.Where("created_at < ?", endUTC)
 		}
 	}
 	return q
@@ -505,7 +772,7 @@ func (s *Server) formatInvocationRowsForV1(c *gin.Context, rows []invocation.Inv
 		}
 		if len(keyIDs) > 0 {
 			var ks []identity.APIKey
-			_ = rdb.Select("id, name, prefix, kid").Where("id IN ?", keyIDs).Find(&ks).Error
+			_ = rdb.Select("id, name, prefix, kid, group_name, high_availability").Where("id IN ?", keyIDs).Find(&ks).Error
 			for _, k := range ks {
 				keyMap[k.ID] = k
 			}
@@ -519,7 +786,7 @@ func (s *Server) formatInvocationRowsForV1(c *gin.Context, rows []invocation.Inv
 		}
 		if isAdmin && len(chanIDs) > 0 {
 			var chs []relay.Channel
-			_ = rdb.Select("id, name, provider").Where("id IN ?", chanIDs).Find(&chs).Error
+			_ = rdb.Select("id, name, provider, group_aid").Where("id IN ?", chanIDs).Find(&chs).Error
 			for _, ch := range chs {
 				chanMap[ch.ID] = ch
 			}
@@ -533,6 +800,10 @@ func (s *Server) formatInvocationRowsForV1(c *gin.Context, rows []invocation.Inv
 		if inv.IsStream {
 			streamInt = 1
 		}
+		tokenPG := 0
+		if k.Name == "创作中心2026" {
+			tokenPG = 1
+		}
 		entry := gin.H{
 			"id":                inv.ID,
 			"log_id":            inv.RequestID,
@@ -540,6 +811,10 @@ func (s *Server) formatInvocationRowsForV1(c *gin.Context, rows []invocation.Inv
 			"api_key_id":        inv.APIKeyID,
 			"token_name":        k.Name,
 			"token_kid":         cmp.Or(strings.TrimSpace(k.KID), k.Prefix),
+			"token_ha":          int(k.HighAvailability),
+			"token_is_ha":       int(k.HighAvailability),
+			"token_pg":          tokenPG,
+			"user_group":        cmp.Or(strings.TrimSpace(inv.GroupName), strings.TrimSpace(k.GroupName), "default"),
 			"model":             inv.Model,
 			"modality":          inv.Modality,
 			"action_type":       modalityToCN(inv.Modality),
@@ -583,7 +858,7 @@ func (s *Server) formatInvocationRowsForV1(c *gin.Context, rows []invocation.Inv
 			entry["channel_name"] = cmp.Or(ch.Name, inv.Provider)
 			entry["sub_channel_name"] = cmp.Or(ch.Name, inv.Provider)
 			if inv.ChannelID > 0 {
-				entry["channel_group_aid"] = "A" + strconv.FormatUint(inv.ChannelID, 10)
+				entry["channel_group_aid"] = cmp.Or(strings.TrimSpace(ch.GroupAID), "A"+strconv.FormatUint(inv.ChannelID, 10))
 			}
 			entry["provider"] = inv.Provider
 			entry["upstream_cost_ratio"] = inv.UpstreamCostRatio
@@ -673,7 +948,7 @@ func (s *Server) formatV1TaskRows(db *gorm.DB, rows []task.Task, isAdmin bool) [
 		}
 		if len(keyIDs) > 0 {
 			var ks []identity.APIKey
-			_ = db.Select("id, name, prefix, kid").Where("id IN ?", keyIDs).Find(&ks).Error
+			_ = db.Select("id, name, prefix, kid, group_name, high_availability").Where("id IN ?", keyIDs).Find(&ks).Error
 			for _, k := range ks {
 				keyMap[k.ID] = k
 			}
@@ -687,7 +962,7 @@ func (s *Server) formatV1TaskRows(db *gorm.DB, rows []task.Task, isAdmin bool) [
 		}
 		if isAdmin && len(chanIDs) > 0 {
 			var chs []relay.Channel
-			_ = db.Select("id, name, provider").Where("id IN ?", chanIDs).Find(&chs).Error
+			_ = db.Select("id, name, provider, group_aid").Where("id IN ?", chanIDs).Find(&chs).Error
 			for _, ch := range chs {
 				chanMap[ch.ID] = ch
 			}
@@ -724,16 +999,17 @@ func (s *Server) formatV1TaskRows(db *gorm.DB, rows []task.Task, isAdmin bool) [
 		hasVideo := strings.TrimSpace(t.ResultURL) != ""
 		billingPresent := t.CostUSD.IsPositive() || t.BillingDetail != "" || t.BillingRulePID != ""
 		billingFailed := t.Status == task.StatusSucceeded && t.CostUSD.IsZero() && !t.PricePerCallUSD.IsPositive() && t.ActualTokens > 0
-		actionType := "视频"
-		modality := "video"
-		switch t.Provider {
-		case "suno":
-			actionType = "音频"
-			modality = "audio"
-		case "midjourney":
-			actionType = "图片"
-			modality = "image"
+		modality := strings.TrimSpace(t.Modality)
+		if modality == "" {
+			modality = "video"
+			switch t.Provider {
+			case "suno":
+				modality = "audio"
+			case "midjourney":
+				modality = "image"
+			}
 		}
+		actionType := modalityToCN(modality)
 		entry := gin.H{
 			"id":                t.ID,
 			"log_id":            t.TaskID,
@@ -741,6 +1017,9 @@ func (s *Server) formatV1TaskRows(db *gorm.DB, rows []task.Task, isAdmin bool) [
 			"api_key_id":        t.APIKeyID,
 			"token_name":        k.Name,
 			"token_kid":         cmp.Or(strings.TrimSpace(k.KID), k.Prefix),
+			"token_ha":          int(k.HighAvailability),
+			"is_ha":             int(k.HighAvailability),
+			"user_group":        cmp.Or(strings.TrimSpace(t.GroupName), strings.TrimSpace(k.GroupName), "default"),
 			"model":             t.Model,
 			"endpoint":          protocolToEndpoint(t.Provider, modality),
 			"action_type":       actionType,
@@ -789,8 +1068,15 @@ func (s *Server) formatV1TaskRows(db *gorm.DB, rows []task.Task, isAdmin bool) [
 		}
 		if isAdmin {
 			chName := t.Provider
-			if ch, ok := chanMap[t.ChannelID]; ok && strings.TrimSpace(ch.Name) != "" {
-				chName = ch.Name
+			chGroupAID := ""
+			if ch, ok := chanMap[t.ChannelID]; ok {
+				if strings.TrimSpace(ch.Name) != "" {
+					chName = ch.Name
+				}
+				chGroupAID = strings.TrimSpace(ch.GroupAID)
+			}
+			if t.ChannelID > 0 {
+				entry["channel_group_aid"] = cmp.Or(chGroupAID, "A"+strconv.FormatUint(t.ChannelID, 10))
 			}
 			entry["org_id"] = t.OrgID
 			entry["channel_id"] = t.ChannelID
@@ -835,7 +1121,9 @@ func (s *Server) v1ListTaskLogs(c *gin.Context) {
 }
 
 func (s *Server) applyV1TaskFilters(c *gin.Context, isAdmin bool, orgID uint64) *gorm.DB {
-	q := s.readOnly().WithContext(c.Request.Context()).Model(&task.Task{})
+	ctx := c.Request.Context()
+	rdb := s.readOnly().WithContext(ctx)
+	q := rdb.Model(&task.Task{})
 	if !isAdmin {
 		q = q.Where("org_id = ?", orgID)
 	} else if rawOrg := strings.TrimSpace(c.Query("org_id")); rawOrg != "" {
@@ -843,12 +1131,28 @@ func (s *Server) applyV1TaskFilters(c *gin.Context, isAdmin bool, orgID uint64) 
 			q = q.Where("org_id = ?", parsed)
 		}
 	}
+	if isAdmin {
+		if uidRaw := strings.TrimSpace(c.Query("user_id")); uidRaw != "" {
+			uIDs, oIDs := s.resolveFilterUserTargets(ctx, uidRaw)
+			switch {
+			case len(uIDs) > 0 && len(oIDs) > 0:
+				q = q.Where("(user_id IN ? OR (user_id IS NULL AND org_id IN ?))", uIDs, oIDs)
+			case len(uIDs) > 0:
+				q = q.Where("user_id IN ?", uIDs)
+			default:
+				q = q.Where("1 = 0")
+			}
+		}
+	}
+	if ug := strings.TrimSpace(cmp.Or(c.Query("user_group"), c.Query("group_name"))); ug != "" {
+		q = applyUserGroupFilter(q, ug)
+	}
 	if m := strings.TrimSpace(c.Query("model")); m != "" {
-		q = q.Where("model LIKE ? ESCAPE '\\'", "%"+escapeSQLLike(m)+"%")
+		q = q.Where(`LOWER(model) LIKE ? ESCAPE '\'`, "%"+escapeSQLLike(strings.ToLower(m))+"%")
 	}
 	if tid := strings.TrimSpace(cmp.Or(c.Query("task_id"), c.Query("log_id"))); tid != "" {
-		pat := "%" + escapeSQLLike(tid) + "%"
-		q = q.Where(`task_id LIKE ? ESCAPE '\' OR upstream_task_id LIKE ? ESCAPE '\'`, pat, pat)
+		pat := "%" + escapeSQLLike(strings.ToLower(tid)) + "%"
+		q = q.Where(`LOWER(task_id) LIKE ? ESCAPE '\' OR LOWER(upstream_task_id) LIKE ? ESCAPE '\'`, pat, pat)
 	}
 	if st := strings.TrimSpace(c.Query("status")); st != "" {
 		switch strings.ToLower(st) {
@@ -856,6 +1160,8 @@ func (s *Server) applyV1TaskFilters(c *gin.Context, isAdmin bool, orgID uint64) 
 			q = q.Where("status IN ?", []string{task.StatusQueued, task.StatusRunning})
 		case "success", "succeeded":
 			q = q.Where("status = ?", task.StatusSucceeded)
+		case "fail", "failed", "error":
+			q = q.Where("status = ?", task.StatusFailed)
 		case "cancelled", "canceled":
 			q = q.Where("status = ?", task.StatusCancelled)
 		default:
@@ -865,21 +1171,29 @@ func (s *Server) applyV1TaskFilters(c *gin.Context, isAdmin bool, orgID uint64) 
 	if at := strings.TrimSpace(c.Query("action_type")); at != "" {
 		switch mapTkeActionToModality(at) {
 		case "vision":
-			q = q.Where("provider <> ?", "suno")
+			q = q.Where("(modality IN ? OR (modality = '' AND provider <> ?))", []string{"image", "video"}, "suno")
 		case "video":
-			q = q.Where("provider NOT IN ?", []string{"suno", "midjourney"})
-		case "audio":
-			q = q.Where("provider = ?", "suno")
+			q = q.Where("(modality = ? OR (modality = '' AND provider NOT IN ?))", "video", []string{"suno", "midjourney"})
 		case "image":
-			q = q.Where("provider = ?", "midjourney")
+			q = q.Where("(modality = ? OR (modality = '' AND provider = ?))", "image", "midjourney")
+		case "audio":
+			q = q.Where("(modality IN ? OR (modality = '' AND provider = ?))", []string{"audio", "music"}, "suno")
+		case "chat":
+			q = q.Where("modality = ?", "chat")
+		case "embedding":
+			q = q.Where("modality IN ?", []string{"embedding", "embeddings"})
+		case "rerank":
+			q = q.Where("modality = ?", "rerank")
+		case "other":
+			q = q.Where("(modality NOT IN ? OR (modality = '' AND provider = ?))", []string{"", "chat", "image", "video"}, "suno")
 		default:
 			q = q.Where("1 = 0")
 		}
 	}
 	if tkid := strings.TrimSpace(c.Query("token_kid")); tkid != "" {
 		var keyIDs []uint64
-		pat := "%" + escapeSQLLike(tkid) + "%"
-		kq := s.readOnly().WithContext(c.Request.Context()).Model(&identity.APIKey{}).Where(`kid LIKE ? ESCAPE '\' OR prefix LIKE ? ESCAPE '\'`, pat, pat)
+		pat := "%" + escapeSQLLike(strings.ToLower(tkid)) + "%"
+		kq := rdb.Model(&identity.APIKey{}).Where(`LOWER(kid) LIKE ? ESCAPE '\' OR LOWER(prefix) LIKE ? ESCAPE '\'`, pat, pat)
 		if !isAdmin {
 			kq = kq.Where("org_id = ?", orgID)
 		}
@@ -890,19 +1204,35 @@ func (s *Server) applyV1TaskFilters(c *gin.Context, isAdmin bool, orgID uint64) 
 			q = q.Where("api_key_id IN ?", keyIDs)
 		}
 	}
-	if sd := strings.TrimSpace(c.Query("start_date")); sd != "" {
-		if t, err := time.ParseInLocation("2006-01-02", sd, s.siteLocation()); err == nil {
-			q = q.Where("submitted_at >= ?", t.UTC())
-		}
+	loc := s.requestLocation(c)
+	if startUTC, ok := parseV1TimeBound(c.Query("start_date"), false, loc); ok {
+		q = q.Where("submitted_at >= ?", startUTC)
 	}
-	if ed := strings.TrimSpace(c.Query("end_date")); ed != "" {
-		if t, err := time.ParseInLocation("2006-01-02", ed, s.siteLocation()); err == nil {
-			q = q.Where("submitted_at < ?", t.AddDate(0, 0, 1).UTC())
-		}
+	if endUTC, ok := parseV1TimeBound(c.Query("end_date"), true, loc); ok {
+		q = q.Where("submitted_at < ?", endUTC)
 	}
 	if kw := strings.TrimSpace(cmp.Or(c.Query("search_keyword"), c.Query("q"))); kw != "" {
-		pat := "%" + escapeSQLLike(kw) + "%"
-		q = q.Where(`task_id LIKE ? ESCAPE '\' OR upstream_task_id LIKE ? ESCAPE '\' OR model LIKE ? ESCAPE '\'`, pat, pat, pat)
+		pat := "%" + escapeSQLLike(strings.ToLower(kw)) + "%"
+		keyIDs, chanIDs, cfgIDs := s.collectKeywordRelatedIDs(ctx, isAdmin, orgID, kw)
+		clauses := []string{
+			`LOWER(task_id) LIKE ? ESCAPE '\'`,
+			`LOWER(upstream_task_id) LIKE ? ESCAPE '\'`,
+			`LOWER(model) LIKE ? ESCAPE '\'`,
+		}
+		args := []any{pat, pat, pat}
+		if len(keyIDs) > 0 {
+			clauses = append(clauses, "api_key_id IN ?")
+			args = append(args, keyIDs)
+		}
+		if len(chanIDs) > 0 {
+			clauses = append(clauses, "channel_id IN ?")
+			args = append(args, chanIDs)
+		}
+		if len(cfgIDs) > 0 {
+			clauses = append(clauses, "channel_config_id IN ?")
+			args = append(args, cfgIDs)
+		}
+		q = q.Where("("+strings.Join(clauses, " OR ")+")", args...)
 	}
 	return q
 }
@@ -1018,6 +1348,8 @@ func mapTkeActionToModality(raw string) string {
 		return "embedding"
 	case "排序", "rerank":
 		return "rerank"
+	case "其它", "其他", "other":
+		return "other"
 	default:
 		return ""
 	}

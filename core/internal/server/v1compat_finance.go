@@ -30,17 +30,20 @@ func (s *Server) v1FinanceRecharges(c *gin.Context) {
 	pageSize = min(100, max(1, pageSize))
 
 	type ledgerJoinRow struct {
-		ID         uint64          `gorm:"column:id"`
-		OrgID      uint64          `gorm:"column:org_id"`
-		Kind       string          `gorm:"column:kind"`
-		Delta      decimal.Decimal `gorm:"column:delta"`
-		RefType    string          `gorm:"column:ref_type"`
-		RefID      string          `gorm:"column:ref_id"`
-		Reason     string          `gorm:"column:reason"`
-		CreatedAt  time.Time       `gorm:"column:created_at"`
-		OwnerID    uint64          `gorm:"column:owner_id"`
-		OwnerEmail string          `gorm:"column:owner_email"`
-		OwnerName  string          `gorm:"column:owner_name"`
+		ID            uint64          `gorm:"column:id"`
+		OrgID         uint64          `gorm:"column:org_id"`
+		Kind          string          `gorm:"column:kind"`
+		Delta         decimal.Decimal `gorm:"column:delta"`
+		RefType       string          `gorm:"column:ref_type"`
+		RefID         string          `gorm:"column:ref_id"`
+		Reason        string          `gorm:"column:reason"`
+		CreatedAt     time.Time       `gorm:"column:created_at"`
+		OwnerID       uint64          `gorm:"column:owner_id"`
+		OwnerEmail    string          `gorm:"column:owner_email"`
+		OwnerName     string          `gorm:"column:owner_name"`
+		ReferrerID    uint64          `gorm:"column:referrer_id"`
+		ReferrerEmail string          `gorm:"column:referrer_email"`
+		ReferrerName  string          `gorm:"column:referrer_name"`
 	}
 
 	baseSQL := `FROM ledger_journal j
@@ -48,14 +51,21 @@ func (s *Server) v1FinanceRecharges(c *gin.Context) {
 		LEFT JOIN organizations o ON o.id = a.org_id
 		LEFT JOIN org_members om ON om.org_id = a.org_id AND om.role = 'owner'
 		LEFT JOIN users u ON u.id = om.user_id
+		LEFT JOIN org_members ref_om ON ref_om.org_id = o.inviter_org_id AND o.inviter_org_id > 0 AND ref_om.role = 'owner'
+		LEFT JOIN users ref_u ON ref_u.id = ref_om.user_id
 		WHERE j.kind IN ('credit', 'grant', 'debit')
 		AND COALESCE(j.ref_type, '') NOT IN ('video', 'task', 'rebalance')`
 
 	var args []any
-	if kw := strings.TrimSpace(c.Query("user_id")); kw != "" {
-		pat := "%" + escapeSQLLike(kw) + "%"
-		baseSQL += ` AND (u.email LIKE ? ESCAPE '\' OR u.display_name LIKE ? ESCAPE '\' OR CAST(u.id AS TEXT) = ? OR j.ref_id LIKE ? ESCAPE '\')`
+	if kw := strings.TrimSpace(cmp.Or(c.Query("user_id"), c.Query("search"))); kw != "" {
+		pat := "%" + escapeSQLLike(strings.ToLower(kw)) + "%"
+		baseSQL += ` AND (LOWER(COALESCE(u.email, '')) LIKE ? ESCAPE '\' OR LOWER(COALESCE(u.display_name, '')) LIKE ? ESCAPE '\' OR CAST(COALESCE(u.id, 0) AS TEXT) = ? OR LOWER(COALESCE(j.ref_id, '')) LIKE ? ESCAPE '\')`
 		args = append(args, pat, pat, kw, pat)
+	}
+	if refKw := strings.TrimSpace(c.Query("referrer")); refKw != "" {
+		refPat := "%" + escapeSQLLike(strings.ToLower(refKw)) + "%"
+		baseSQL += ` AND (LOWER(COALESCE(ref_u.email, '')) LIKE ? ESCAPE '\' OR LOWER(COALESCE(ref_u.display_name, '')) LIKE ? ESCAPE '\' OR CAST(COALESCE(ref_u.id, 0) AS TEXT) = ?)`
+		args = append(args, refPat, refPat, refKw)
 	}
 	if rt := strings.TrimSpace(c.Query("recharge_type")); rt != "" {
 		switch rt {
@@ -73,14 +83,14 @@ func (s *Server) v1FinanceRecharges(c *gin.Context) {
 			baseSQL += " AND j.ref_type = 'ark_video_refund'"
 		}
 	}
-	if startUnix, endUnix, ok := parseFinanceUnixRange(c); ok {
-		if startUnix > 0 {
+	if startUTC, hasStart, endUTC, hasEnd := s.parseFinanceTimeRange(c); hasStart || hasEnd {
+		if hasStart {
 			baseSQL += " AND j.created_at >= ?"
-			args = append(args, time.Unix(startUnix, 0).UTC())
+			args = append(args, startUTC)
 		}
-		if endUnix > 0 {
-			baseSQL += " AND j.created_at <= ?"
-			args = append(args, time.Unix(endUnix, 0).UTC())
+		if hasEnd {
+			baseSQL += " AND j.created_at < ?"
+			args = append(args, endUTC)
 		}
 	}
 
@@ -93,9 +103,10 @@ func (s *Server) v1FinanceRecharges(c *gin.Context) {
 	_ = rdb.Raw("SELECT COALESCE(SUM(j.delta), 0) "+baseSQL, args...).Scan(&totalAmt).Error
 
 	pageArgs := append(append([]any{}, args...), pageSize, (page-1)*pageSize)
-	var rows []ledgerJoinRow
+	rows := make([]ledgerJoinRow, 0)
 	if err := rdb.Raw(`SELECT j.id, a.org_id, j.kind, j.delta, j.ref_type, j.ref_id, j.reason, j.created_at,
-		COALESCE(u.id, 0) AS owner_id, COALESCE(u.email, '') AS owner_email, COALESCE(u.display_name, '') AS owner_name `+
+		COALESCE(u.id, 0) AS owner_id, COALESCE(u.email, '') AS owner_email, COALESCE(u.display_name, '') AS owner_name,
+		COALESCE(ref_u.id, 0) AS referrer_id, COALESCE(ref_u.email, '') AS referrer_email, COALESCE(ref_u.display_name, '') AS referrer_name `+
 		baseSQL+` ORDER BY j.id DESC LIMIT ? OFFSET ?`, pageArgs...).Scan(&rows).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "query finance recharges failed")
 		return
@@ -105,7 +116,7 @@ func (s *Server) v1FinanceRecharges(c *gin.Context) {
 	for _, r := range rows {
 		rt := mapLedgerKindToRechargeType(r.Kind, r.RefType, r.Delta)
 		amt, _ := r.Delta.Float64()
-		out = append(out, gin.H{
+		entry := gin.H{
 			"id":            r.ID,
 			"user_id":       strconv.FormatUint(cmp.Or(r.OwnerID, r.OrgID), 10),
 			"username":      cmp.Or(r.OwnerName, r.OwnerEmail, "org#"+strconv.FormatUint(r.OrgID, 10)),
@@ -117,7 +128,12 @@ func (s *Server) v1FinanceRecharges(c *gin.Context) {
 			"operator":      cmp.Or(r.RefType, "system"),
 			"fee_amount":    0.0,
 			"created_at":    r.CreatedAt.UTC().Format(time.RFC3339),
-		})
+		}
+		if r.ReferrerID > 0 {
+			entry["referrer_uid"] = strconv.FormatUint(r.ReferrerID, 10)
+			entry["referrer_username"] = cmp.Or(r.ReferrerName, r.ReferrerEmail)
+		}
+		out = append(out, entry)
 	}
 	totF, _ := totalAmt.Float64()
 	c.JSON(http.StatusOK, gin.H{
@@ -174,15 +190,18 @@ func (s *Server) v1FinanceOrders(c *gin.Context) {
 		LEFT JOIN users u ON u.id = om.user_id
 		WHERE 1=1`
 	var args []any
-	if kw := strings.TrimSpace(c.Query("search")); kw != "" {
-		pat := "%" + escapeSQLLike(kw) + "%"
-		baseSQL += ` AND (t.order_no LIKE ? ESCAPE '\' OR t.trade_no LIKE ? ESCAPE '\' OR u.email LIKE ? ESCAPE '\' OR CAST(t.org_id AS TEXT) = ?)`
-		args = append(args, pat, pat, pat, kw)
+	if kw := strings.TrimSpace(cmp.Or(c.Query("search"), c.Query("user_id"))); kw != "" {
+		pat := "%" + escapeSQLLike(strings.ToLower(kw)) + "%"
+		baseSQL += ` AND (LOWER(t.order_no) LIKE ? ESCAPE '\' OR LOWER(COALESCE(t.trade_no, '')) LIKE ? ESCAPE '\' OR LOWER(COALESCE(u.email, '')) LIKE ? ESCAPE '\' OR LOWER(COALESCE(u.display_name, '')) LIKE ? ESCAPE '\' OR CAST(COALESCE(u.id, 0) AS TEXT) = ? OR CAST(t.org_id AS TEXT) = ?)`
+		args = append(args, pat, pat, pat, pat, kw, kw)
 	}
 	if st := strings.TrimSpace(c.Query("status")); st != "" {
 		switch st {
 		case "pending":
 			baseSQL += " AND t.status = ?"
+			args = append(args, topupPending)
+		case "third_party_paid":
+			baseSQL += " AND t.status = ? AND COALESCE(t.trade_no, '') <> ''"
 			args = append(args, topupPending)
 		case "paid":
 			baseSQL += " AND t.status = ?"
@@ -190,20 +209,22 @@ func (s *Server) v1FinanceOrders(c *gin.Context) {
 		case "closed":
 			baseSQL += " AND t.status NOT IN (?, ?)"
 			args = append(args, topupPending, topupPaid)
+		default:
+			baseSQL += " AND 1 = 0"
 		}
 	}
 	if pm := strings.TrimSpace(c.Query("payment_method")); pm != "" {
 		baseSQL += " AND t.provider = ?"
 		args = append(args, pm)
 	}
-	if startUnix, endUnix, ok := parseFinanceUnixRange(c); ok {
-		if startUnix > 0 {
+	if startUTC, hasStart, endUTC, hasEnd := s.parseFinanceTimeRange(c); hasStart || hasEnd {
+		if hasStart {
 			baseSQL += " AND t.created_at >= ?"
-			args = append(args, startUnix)
+			args = append(args, startUTC.Unix())
 		}
-		if endUnix > 0 {
-			baseSQL += " AND t.created_at <= ?"
-			args = append(args, endUnix)
+		if hasEnd {
+			baseSQL += " AND t.created_at < ?"
+			args = append(args, endUTC.Unix())
 		}
 	}
 
@@ -242,6 +263,11 @@ func (s *Server) v1FinanceOrders(c *gin.Context) {
 	}
 
 	methodsSet := map[string]struct{}{}
+	var distinctProviders []string
+	_ = rdb.Raw("SELECT DISTINCT provider FROM topup_orders WHERE COALESCE(provider, '') <> '' ORDER BY provider ASC").Scan(&distinctProviders).Error
+	for _, m := range distinctProviders {
+		methodsSet[m] = struct{}{}
+	}
 	out := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
 		methodsSet[r.Provider] = struct{}{}
@@ -298,17 +324,23 @@ func (s *Server) v1FinanceOrderAction(c *gin.Context) {
 func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 	ctx := c.Request.Context()
 	rdb := s.readOnly().WithContext(ctx)
+	loc := s.requestLocation(c)
 
-	endDay := s.now().UTC()
+	nowLocal := s.now().In(loc)
+	todayStart := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, loc)
+	endDay := todayStart
 	startDay := endDay.AddDate(0, 0, -29)
+	hasDateFilter := false
 	if raw := strings.TrimSpace(c.Query("start_date")); raw != "" {
-		if parsed, err := time.Parse("2006-01-02", raw); err == nil {
-			startDay = parsed.UTC()
+		if parsed, err := time.ParseInLocation("2006-01-02", raw, loc); err == nil {
+			startDay = parsed
+			hasDateFilter = true
 		}
 	}
 	if raw := strings.TrimSpace(c.Query("end_date")); raw != "" {
-		if parsed, err := time.Parse("2006-01-02", raw); err == nil {
-			endDay = parsed.UTC()
+		if parsed, err := time.ParseInLocation("2006-01-02", raw, loc); err == nil {
+			endDay = parsed
+			hasDateFilter = true
 		}
 	}
 	if endDay.Before(startDay) {
@@ -320,14 +352,18 @@ func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 		days = 180
 	}
 
-	sinceDate := startDay.Format("2006-01-02")
+	rangeStartUTC := startDay.UTC()
+	rangeEndUTC := endDay.AddDate(0, 0, 1).UTC()
 	var invRows []invocation.Invocation
-	_ = rdb.Model(&invocation.Invocation{}).
+	_ = invocation.WithArchive(rdb).
 		Select("model, api_key_id, org_id, prompt_tokens, completion_tokens, cost_usd, created_at").
-		Where("created_at >= ?", sinceDate).Find(&invRows).Error
+		Where("created_at >= ? AND created_at < ?", rangeStartUTC, rangeEndUTC).
+		Find(&invRows).Error
 
 	var topups []TopupOrder
-	_ = rdb.Model(&TopupOrder{}).Where("status = ? AND paid_at >= ?", topupPaid, startDay.Unix()).Find(&topups).Error
+	_ = rdb.Model(&TopupOrder{}).
+		Where("status = ? AND paid_at >= ? AND paid_at < ?", topupPaid, rangeStartUTC.Unix(), rangeEndUTC.Unix()).
+		Find(&topups).Error
 
 	var totalUsers int64
 	_ = rdb.Model(&identity.User{}).Count(&totalUsers).Error
@@ -355,7 +391,7 @@ func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 	modelCount := map[string]int64{}
 	modelCost := map[string]decimal.Decimal{}
 	for _, inv := range invRows {
-		d := inv.CreatedAt.UTC().Format("2006-01-02")
+		d := inv.CreatedAt.In(loc).Format("2006-01-02")
 		g := ensureDay(d)
 		g.requests++
 		g.tokens += inv.PromptTokens + inv.CompletionTokens
@@ -368,9 +404,27 @@ func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 		modelCost[inv.Model] = modelCost[inv.Model].Add(inv.CostUSD)
 	}
 	for _, tp := range topups {
-		d := time.Unix(tp.PaidAt, 0).UTC().Format("2006-01-02")
+		d := time.Unix(tp.PaidAt, 0).In(loc).Format("2006-01-02")
 		g := ensureDay(d)
 		g.recharge = g.recharge.Add(tp.AmountUSD)
+	}
+
+	if !hasDateFilter {
+		var allRows []struct {
+			Model     string
+			Count     int64
+			TotalCost decimal.Decimal
+		}
+		_ = invocation.WithArchive(rdb).
+			Select("model, COUNT(*) AS count, COALESCE(SUM(cost_usd), 0) AS total_cost").
+			Group("model").
+			Scan(&allRows).Error
+		modelCount = make(map[string]int64, len(allRows))
+		modelCost = make(map[string]decimal.Decimal, len(allRows))
+		for _, r := range allRows {
+			modelCount[r.Model] = r.Count
+			modelCost[r.Model] = r.TotalCost
+		}
 	}
 
 	retainedF, _ := retainedTotal.Float64()
@@ -419,7 +473,7 @@ func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 		mStats = append(mStats, ms{Model: m, Count: cnt, TotalCost: cf, LastThree: []any{}})
 	}
 	slices.SortFunc(mStats, func(a, b ms) int {
-		return cmp.Compare(b.TotalCost, a.TotalCost)
+		return cmp.Or(cmp.Compare(b.TotalCost, a.TotalCost), cmp.Compare(b.Count, a.Count), cmp.Compare(a.Model, b.Model))
 	})
 	if len(mStats) > 20 {
 		mStats = mStats[:20]
@@ -431,22 +485,11 @@ func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 	})
 }
 
-func parseFinanceUnixRange(c *gin.Context) (int64, int64, bool) {
-	var startUnix, endUnix int64
-	if raw := strings.TrimSpace(c.Query("start_time")); raw != "" {
-		if t, err := time.Parse(time.RFC3339, raw); err == nil {
-			startUnix = t.Unix()
-		}
-	}
-	if raw := strings.TrimSpace(c.Query("end_time")); raw != "" {
-		if t, err := time.Parse(time.RFC3339, raw); err == nil {
-			endUnix = t.Unix()
-		}
-	}
-	if startUnix == 0 && endUnix == 0 {
-		return 0, 0, false
-	}
-	return startUnix, endUnix, true
+func (s *Server) parseFinanceTimeRange(c *gin.Context) (time.Time, bool, time.Time, bool) {
+	loc := s.requestLocation(c)
+	startUTC, hasStart := parseV1TimeBound(cmp.Or(c.Query("start_time"), c.Query("start_date")), false, loc)
+	endUTC, hasEnd := parseV1TimeBound(cmp.Or(c.Query("end_time"), c.Query("end_date")), true, loc)
+	return startUTC, hasStart, endUTC, hasEnd
 }
 
 func mustUnmarshalJSONSlice[T any](raw string) []T {

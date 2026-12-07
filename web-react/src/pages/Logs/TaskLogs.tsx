@@ -775,7 +775,17 @@ const TaskLogs: React.FC = () => {
   // ── 筛选栏 ───────────────────────────────────────────────────
   const filterBar = (
     <div style={{ width: '100%' }}>
-      <Form form={form} style={{ width: '100%' }} initialValues={{ dateRange: defaultLogDayRange() }} onFinish={() => fetchLogs(1, pageSize)}>
+      <Form
+        form={form}
+        style={{ width: '100%' }}
+        initialValues={{ dateRange: defaultLogDayRange() }}
+        onFinish={() => fetchLogs(1, pageSize)}
+        onValuesChange={(changed) => {
+          if ('dateRange' in changed) {
+            void fetchLogs(1, pageSize);
+          }
+        }}
+      >
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, width: '100%' }}>
           {isAdmin && (
             <>

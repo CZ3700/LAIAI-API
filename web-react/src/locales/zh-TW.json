@@ -820,6 +820,8 @@
     "requests": "請求",
     "success_rate": "成功率",
     "total_cost": "成本合計",
+    "rpm": "RPM",
+    "rpm_tooltip": "目前篩選時間視窗平均每分鐘請求數（近 1 分鐘即時: {{live}}）",
     "total_tokens": "使用 Token",
     "total_prompt_tokens": "輸入 Token",
     "total_completion_tokens": "輸出 Token",

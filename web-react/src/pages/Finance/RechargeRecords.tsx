@@ -38,7 +38,7 @@ const RechargeRecords: React.FC = () => {
   const [data, setData] = useState<RechargeRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [total, setTotal] = useState(0);
-  const { page, pageSize, onChange } = useListPager();
+  const { page, pageSize, setPage, onChange } = useListPager();
   const [search, setSearch] = useState('');
   const [referrerSearch, setReferrerSearch] = useState('');
   const [rechargeTypes, setRechargeTypes] = useState<string[]>([]);
@@ -213,7 +213,10 @@ const RechargeRecords: React.FC = () => {
         <Space wrap style={{ width: screens.xs ? '100%' : 'auto' }}>
           <LogDateTimeRangePicker
             value={dateRange}
-            onChange={setDateRange}
+            onChange={(val) => {
+              setDateRange(val);
+              setPage(1);
+            }}
             isAdmin
             className="font-size-12"
           />
@@ -221,7 +224,10 @@ const RechargeRecords: React.FC = () => {
             placeholder="按类型筛选"
             allowClear
             value={selectedType}
-            onChange={setSelectedType}
+            onChange={(val) => {
+              setSelectedType(val);
+              setPage(1);
+            }}
             style={{ width: 140 }}
           >
             {rechargeTypes.map(rt => (
@@ -232,16 +238,24 @@ const RechargeRecords: React.FC = () => {
             placeholder="搜索 用户名 / UID / 订单号"
             prefix={<SearchOutlined />} 
             value={search}
-            onChange={e => setSearch(e.target.value)}
+            onChange={e => {
+              setSearch(e.target.value);
+              setPage(1);
+            }}
             onPressEnter={fetchData}
+            allowClear
             style={{ width: 200 }}
           />
           <Input 
             placeholder="搜索推荐人 用户名/UID"
             prefix={<SearchOutlined />} 
             value={referrerSearch}
-            onChange={e => setReferrerSearch(e.target.value)}
+            onChange={e => {
+              setReferrerSearch(e.target.value);
+              setPage(1);
+            }}
             onPressEnter={fetchData}
+            allowClear
             style={{ width: 180 }}
           />
           <Button icon={<SyncOutlined />} onClick={fetchData}>{t('common.refresh')}</Button>
