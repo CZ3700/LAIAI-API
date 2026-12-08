@@ -1,0 +1,13 @@
+# Overlay for combining multi-role split (docker-compose.roles.yml) with an external
+# PostgreSQL instance (docker-compose.external-pg.yml): removes bundled postgres
+# dependency from core-admin and core-worker as well.
+services:
+  core-admin:
+    depends_on: !override
+      redis:
+        condition: service_healthy
+
+  core-worker:
+    depends_on: !override
+      redis:
+        condition: service_healthy

@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 # LAIAI-NEXT 一键建站部署 —— 新服务器从零到可用站点，一条命令搞定。
 #
-#   cd infra && ./deploy.sh                      裸 HTTP :80（首次验证/内网）
-#   ./deploy.sh --domain api.example.com         配域名，Caddy 自动 ACME 签 TLS
-#   ./deploy.sh --prod                           生产：第三方镜像 digest 锁定（自动 pull+取）
-#   ./deploy.sh --cn                             国内机器：Go/npm 走国内镜像源加速构建
-#   ./deploy.sh --domain x --prod --cn           组合
+#   cd infra && ./deploy.sh                                裸 HTTP :80（首次验证/内网）
+#   ./deploy.sh --domain api.example.com                   配域名，Caddy 自动 ACME 签 TLS
+#   ./deploy.sh --http-port 10599                          指定宿主机 HTTP 端口
+#   ./deploy.sh --prod                                     生产：第三方镜像 digest 锁定（自动 pull+取）
+#   ./deploy.sh --cn                                       国内机器：Go/npm 走国内镜像源加速构建
+#   ./deploy.sh --scale-core 3                             WS-3 单角色多副本（core×3 + Redis 限流/选主）
+#   ./deploy.sh --roles --scale-gateway 3 --scale-worker 2 多服务角色水平拆分（gateway×3 + admin×1 + worker×2）
+#   ./deploy.sh --external-pg                              复用外部 PostgreSQL（跳过内置 postgres 容器）
+#   ./deploy.sh --domain x --prod --cn --roles             组合
 #
 # 做的事：① 检查 docker/openssl ② 首次自动生成全套密钥写 .env（chmod 600）
-#         ③ --prod 自动锁镜像 digest ④ build + up ⑤ 等 core 健康 ⑥ 打印访问地址 + admin token
+#         ③ --prod 自动锁镜像 digest ④ 校验 Caddyfile + build + up（支持多副本/角色拆分）
+#         ⑤ 等全部 core/admin/worker 副本健康 ⑥ 打印访问地址 + admin token
 #
 # 🚨 资金红线：**绝不覆盖已存在的 .env**。LAIAI_DATA_KEYS 是渠道凭证的信封加密密钥，
 #    重新生成 = 所有已加密数据无法解密（变砖）。重复运行本脚本安全——已有 .env 原样复用。
@@ -18,13 +23,52 @@ cd "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)" # 切到 infra/ 目录
 ENV_FILE=".env"
 
 # ── 解析参数 ──
-DOMAIN="" ; PROD=0 ; CN=0
+DOMAIN="" ; HTTP_PORT_ARG="" ; PROD=0 ; CN=0
+ROLES_ARG="" ; EXTERNAL_PG_ARG=""
+CORE_REPLICAS_ARG="" ; ADMIN_REPLICAS_ARG="" ; WORKER_REPLICAS_ARG=""
+
+require_pos_int() {
+  local flag="$1" val="$2"
+  case "$val" in
+    ''|*[!0-9]*|0) echo "参数 ${flag} 需要正整数，收到：${val}" >&2; exit 2 ;;
+  esac
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --domain) DOMAIN="${2:?--domain 需要一个域名}"; shift 2 ;;
     --domain=*) DOMAIN="${1#*=}"; shift ;;
+    --http-port) HTTP_PORT_ARG="${2:?--http-port 需要端口号}"; shift 2 ;;
+    --http-port=*) HTTP_PORT_ARG="${1#*=}"; shift ;;
     --prod) PROD=1; shift ;;
     --cn) CN=1; shift ;;
+    --roles) ROLES_ARG=1; shift ;;
+    --no-roles) ROLES_ARG=0; shift ;;
+    --external-pg) EXTERNAL_PG_ARG=1; shift ;;
+    --scale-core|--core-replicas|--scale-gateway|--gateway-replicas)
+      CORE_REPLICAS_ARG="${2:?$1 需要副本数}"; require_pos_int "$1" "$CORE_REPLICAS_ARG"
+      case "$1" in --scale-gateway|--gateway-replicas) [ -n "$ROLES_ARG" ] || ROLES_ARG=1 ;; esac
+      shift 2 ;;
+    --scale-core=*|--core-replicas=*|--scale-gateway=*|--gateway-replicas=*)
+      CORE_REPLICAS_ARG="${1#*=}"; require_pos_int "${1%%=*}" "$CORE_REPLICAS_ARG"
+      case "$1" in --scale-gateway=*|--gateway-replicas=*) [ -n "$ROLES_ARG" ] || ROLES_ARG=1 ;; esac
+      shift ;;
+    --scale-admin|--admin-replicas)
+      ADMIN_REPLICAS_ARG="${2:?$1 需要副本数}"; require_pos_int "$1" "$ADMIN_REPLICAS_ARG"
+      [ -n "$ROLES_ARG" ] || ROLES_ARG=1
+      shift 2 ;;
+    --scale-admin=*|--admin-replicas=*)
+      ADMIN_REPLICAS_ARG="${1#*=}"; require_pos_int "${1%%=*}" "$ADMIN_REPLICAS_ARG"
+      [ -n "$ROLES_ARG" ] || ROLES_ARG=1
+      shift ;;
+    --scale-worker|--worker-replicas)
+      WORKER_REPLICAS_ARG="${2:?$1 需要副本数}"; require_pos_int "$1" "$WORKER_REPLICAS_ARG"
+      [ -n "$ROLES_ARG" ] || ROLES_ARG=1
+      shift 2 ;;
+    --scale-worker=*|--worker-replicas=*)
+      WORKER_REPLICAS_ARG="${1#*=}"; require_pos_int "${1%%=*}" "$WORKER_REPLICAS_ARG"
+      [ -n "$ROLES_ARG" ] || ROLES_ARG=1
+      shift ;;
     -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数：$1（--help 看用法）" >&2; exit 2 ;;
   esac
@@ -107,10 +151,36 @@ if [ "$CN" = 1 ]; then
   say "构建源 → 国内镜像（goproxy.cn / npmmirror）"
 fi
 
+# ── 端口 / 多实例 / 角色拆分配置（非密钥，可安全持久化到 .env）──
+if [ -n "$HTTP_PORT_ARG" ]; then
+  require_pos_int "--http-port" "$HTTP_PORT_ARG"
+  upsert_env HTTP_PORT "$HTTP_PORT_ARG"
+  say "HTTP 端口 → $HTTP_PORT_ARG"
+fi
+
+get_env_val() {
+  local key="$1" def="${2:-}"
+  local val
+  val=$(grep -E "^${key}=" "$ENV_FILE" 2>/dev/null | head -n 1 | cut -d= -f2- || true)
+  if [ -n "$val" ]; then printf '%s' "$val"; else printf '%s' "$def"; fi
+}
+
+ROLES="${ROLES_ARG:-$(get_env_val LAIAI_ROLES_MODE 0)}"
+EXTERNAL_PG="${EXTERNAL_PG_ARG:-$(get_env_val LAIAI_EXTERNAL_PG 0)}"
+CORE_REPLICAS="${CORE_REPLICAS_ARG:-$(get_env_val LAIAI_CORE_REPLICAS 1)}"
+ADMIN_REPLICAS="${ADMIN_REPLICAS_ARG:-$(get_env_val LAIAI_ADMIN_REPLICAS 1)}"
+WORKER_REPLICAS="${WORKER_REPLICAS_ARG:-$(get_env_val LAIAI_WORKER_REPLICAS 1)}"
+
+[ -n "$ROLES_ARG" ] && upsert_env LAIAI_ROLES_MODE "$ROLES"
+[ -n "$EXTERNAL_PG_ARG" ] && upsert_env LAIAI_EXTERNAL_PG "$EXTERNAL_PG"
+[ -n "$CORE_REPLICAS_ARG" ] && upsert_env LAIAI_CORE_REPLICAS "$CORE_REPLICAS"
+[ -n "$ADMIN_REPLICAS_ARG" ] && upsert_env LAIAI_ADMIN_REPLICAS "$ADMIN_REPLICAS"
+[ -n "$WORKER_REPLICAS_ARG" ] && upsert_env LAIAI_WORKER_REPLICAS "$WORKER_REPLICAS"
+
 # ── 生产 digest 锁定：自动 pull 第三方镜像并取真实 digest 写入 .env ──
 COMPOSE_FILES="-f docker-compose.yml"
 if [ "$PROD" = 1 ]; then
-  COMPOSE_FILES="-f docker-compose.yml -f docker-compose.prod.yml"
+  COMPOSE_FILES="$COMPOSE_FILES -f docker-compose.prod.yml"
   for spec in "POSTGRES_IMAGE postgres:16-alpine" "REDIS_IMAGE redis:7-alpine"; do
     var="${spec%% *}"; tag="${spec#* }"
     cur=$(grep "^${var}=" "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)
@@ -125,52 +195,107 @@ if [ "$PROD" = 1 ]; then
   done
 fi
 
+SCALE_ARGS="--scale core=${CORE_REPLICAS}"
+CADDY_GW_UPSTREAM="core"
+CADDY_ADMIN_UPSTREAM="core"
+WAIT_SERVICES="core"
+
+if [ "$ROLES" = 1 ]; then
+  COMPOSE_FILES="$COMPOSE_FILES -f docker-compose.roles.yml"
+  SCALE_ARGS="--scale core=${CORE_REPLICAS} --scale core-admin=${ADMIN_REPLICAS} --scale core-worker=${WORKER_REPLICAS}"
+  CADDY_GW_UPSTREAM="core-gateway"
+  CADDY_ADMIN_UPSTREAM="core-admin"
+  WAIT_SERVICES="core core-admin core-worker"
+  say "部署拓扑：多服务角色拆分（gateway×${CORE_REPLICAS} + admin×${ADMIN_REPLICAS} + worker×${WORKER_REPLICAS}）"
+else
+  say "部署拓扑：单角色实例（core×${CORE_REPLICAS}）"
+fi
+
+if [ "$EXTERNAL_PG" = 1 ]; then
+  COMPOSE_FILES="$COMPOSE_FILES -f docker-compose.external-pg.yml"
+  if [ "$ROLES" = 1 ]; then
+    COMPOSE_FILES="$COMPOSE_FILES -f docker-compose.roles-external-pg.yml"
+  fi
+  say "数据库模式：外部 PostgreSQL（LAIAI_DSN）"
+fi
+
+# ── 离线校验 Caddyfile ──
+DOM_CHECK=$(get_env_val LAIAI_DOMAIN ":80")
+say "离线校验 Caddyfile…"
+docker run --rm -v "${PWD}/Caddyfile:/etc/caddy/Caddyfile:ro" \
+  -e "LAIAI_DOMAIN=${DOM_CHECK}" \
+  -e "LAIAI_GATEWAY_UPSTREAM=${CADDY_GW_UPSTREAM}" \
+  -e "LAIAI_ADMIN_UPSTREAM=${CADDY_ADMIN_UPSTREAM}" \
+  caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
+
 # ── 起栈 ──
 say "构建并启动（首次编译 core+caddy 约 2-3 分钟）…"
 # shellcheck disable=SC2086
-$COMPOSE $COMPOSE_FILES up -d --build
+$COMPOSE $COMPOSE_FILES up -d --build --remove-orphans $SCALE_ARGS
 
-# ── 等 core 健康（直读容器健康态，不依赖 Caddy 路由）──
-say "等待 core 就绪…"
-cid=""
-for _ in $(seq 1 20); do
-  # shellcheck disable=SC2086
-  cid=$($COMPOSE $COMPOSE_FILES ps -q core | head -1 || true)
-  [ -n "$cid" ] && break
-  sleep 1
-done
-[ -n "$cid" ] || die "core 容器未起来，查日志：$COMPOSE $COMPOSE_FILES logs core"
+# ── 等全部服务副本健康（直读容器健康态，不依赖 Caddy 路由）──
+wait_service_healthy() {
+  local svc="$1" expected="$2"
+  say "等待 ${svc}（×${expected}）就绪…"
+  local cids="" count=0
+  for _ in $(seq 1 20); do
+    # shellcheck disable=SC2086
+    cids=$($COMPOSE $COMPOSE_FILES ps -q "$svc" || true)
+    count=$(printf '%s\n' "$cids" | grep -c . || true)
+    [ "$count" -ge "$expected" ] && break
+    sleep 1
+  done
+  [ "$count" -ge "$expected" ] || die "${svc} 副本数不足（期望 ${expected}，实际 ${count}），查日志：$COMPOSE $COMPOSE_FILES logs ${svc}"
 
-healthy=0
-for _ in $(seq 1 60); do # 最多等 ~180s（含首次迁移；compose healthcheck start_period 90s）
-  run=$(docker inspect --format '{{.State.Status}}' "$cid" 2>/dev/null || echo "?")
-  case "$run" in
-    exited|dead) die "core 启动失败。查日志：$COMPOSE $COMPOSE_FILES logs core" ;;
-  esac
-  # core 在 compose 里定义了 healthcheck（wget /healthz）→ 直接读健康态
-  status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$cid" 2>/dev/null || echo "")
-  if [ "$status" = healthy ]; then healthy=1; break; fi
-  sleep 3
-done
+  for _ in $(seq 1 60); do
+    local all_ok=1
+    for cid in $cids; do
+      local run status
+      run=$(docker inspect --format '{{.State.Status}}' "$cid" 2>/dev/null || echo "?")
+      case "$run" in
+        exited|dead) die "${svc} 容器 ${cid} 启动失败。查日志：$COMPOSE $COMPOSE_FILES logs ${svc}" ;;
+      esac
+      status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$cid" 2>/dev/null || echo "")
+      if [ "$status" != "healthy" ]; then
+        all_ok=0
+      fi
+    done
+    if [ "$all_ok" = 1 ]; then
+      return 0
+    fi
+    sleep 3
+  done
+  return 1
+}
+
+healthy=1
+if ! wait_service_healthy core "$CORE_REPLICAS"; then healthy=0; fi
+if [ "$ROLES" = 1 ]; then
+  if ! wait_service_healthy core-admin "$ADMIN_REPLICAS"; then healthy=0; fi
+  if ! wait_service_healthy core-worker "$WORKER_REPLICAS"; then healthy=0; fi
+fi
 
 # ── 汇报 ──
 echo
 if [ "$healthy" = 1 ]; then
   say "部署成功 ✅"
 else
-  warn "core 未在超时内报告健康——可能仍在迁移或构建。查日志：$COMPOSE $COMPOSE_FILES logs -f core"
+  warn "部分服务未在超时内报告健康——可能仍在迁移或构建。查日志：$COMPOSE $COMPOSE_FILES logs -f ${WAIT_SERVICES}"
 fi
 
-DOM=$(grep '^LAIAI_DOMAIN=' "$ENV_FILE" | cut -d= -f2-)
+DOM=$(get_env_val LAIAI_DOMAIN ":80")
+HTTP_PORT_VAL=$(get_env_val HTTP_PORT "80")
+PORT_SUFFIX=""
+if [ "$HTTP_PORT_VAL" != "80" ]; then PORT_SUFFIX=":${HTTP_PORT_VAL}"; fi
 if [ -n "$DOM" ] && [ "$DOM" != ":80" ]; then
   echo "  门户首页：https://${DOM}/home   （首次访问 Caddy 签 TLS 需十几秒）"
   echo "  管理后台：https://${DOM}/admin  （首次进入可创建首个超级管理员）"
   echo "  API：     https://${DOM}/v1     （OpenAI 兼容）"
 else
   ip=$(hostname -I 2>/dev/null | awk '{print $1}'); [ -n "$ip" ] || ip="<server-ip>"
-  echo "  门户首页：http://${ip}/home     （裸 HTTP；配 --domain 后自动 TLS）"
-  echo "  管理后台：http://${ip}/admin    （首次进入可创建首个超级管理员）"
-  echo "  API：     http://${ip}/v1"
+  echo "  门户首页：http://${ip}${PORT_SUFFIX}/home     （裸 HTTP；配 --domain 后自动 TLS）"
+  echo "  管理后台：http://${ip}${PORT_SUFFIX}/admin    （首次进入可创建首个超级管理员）"
+  echo "  API：     http://${ip}${PORT_SUFFIX}/v1"
 fi
 ADMIN=$(grep '^LAIAI_ADMIN_TOKEN=' "$ENV_FILE" | cut -d= -f2-)
 echo "  破玻璃管理员令牌（支持 X-Admin-Token 头调用运营接口，请妥善保存）："
