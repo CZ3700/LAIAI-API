@@ -23,7 +23,9 @@ func SetShardConfig(db *gorm.DB, orgID uint64, accType string, count int) error 
 	if count < 1 {
 		count = 1
 	}
-	return db.Table("organizations").Where("id = ?", orgID).Update("credit_shards", count).Error
+	err := db.Table("organizations").Where("id = ?", orgID).Update("credit_shards", count).Error
+	InvalidateOrgMetaCache(db, orgID)
+	return err
 }
 
 // ShardedOrg：一条 credit_shards>1 的配置。

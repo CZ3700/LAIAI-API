@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -529,12 +530,14 @@ func (anthropicAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 	var u usage
 	outBytes := 0
 	emit := func(payload any) {
-		raw, err := json.Marshal(payload)
+		raw, err := marshalJSON(payload)
 		if err != nil {
 			return
 		}
 		outBytes += len(raw)
-		_, _ = w.WriteString("data: " + string(raw) + "\n\n")
+		_, _ = w.Write(sseDataPrefixBytes)
+		_, _ = w.Write(raw)
+		_, _ = w.WriteString("\n\n")
 		w.Flush()
 	}
 
@@ -546,10 +549,10 @@ func (anthropicAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 	toolCount := 0
 	jsonEmuBlocks := map[int]bool{} // response_format json_schema 模拟：哨兵工具块 → 重写为 content 流
 	isAnthropicIngress := ingressProtocol(c) == "anthropic"
-	err := pumpLines(c.Request.Context(), body, func(line string) {
-		data, ok := strings.CutPrefix(line, "data: ")
+	err := pumpLineBytes(c.Request.Context(), body, w, func(rawLine []byte) error {
+		data, ok := bytes.CutPrefix(rawLine, sseDataPrefixBytes)
 		if !ok {
-			return // event: 行与空行不需要（data JSON 自带 type）
+			return nil // event: 行与空行不需要（data JSON 自带 type）
 		}
 		var ev struct {
 			Type    string `json:"type"`
@@ -573,8 +576,8 @@ func (anthropicAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 			} `json:"delta"`
 			Usage anthropicUsage `json:"usage"`
 		}
-		if json.Unmarshal([]byte(data), &ev) != nil {
-			return
+		if unmarshalJSON(data, &ev) != nil {
+			return nil
 		}
 		switch ev.Type {
 		case "message_start":
@@ -662,11 +665,14 @@ func (anthropicAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 			_, _ = w.WriteString("data: [DONE]\n\n")
 			w.Flush()
 		}
+		return nil
 	})
 	// 排障闭环（0045）：只在真收到过上游 stop_reason 时记 finish_reason；截断/断连（err!=nil，
 	// 从未走到 message_delta）留空，不把默认 "stop" 伪造成真实收尾（对抗 review，对齐 openai/gemini 口径）。
 	if err == nil {
 		u.FinishReason = finishReason
+	} else if errors.Is(err, errStreamMaxDuration) {
+		emitStreamError(w, "stream exceeded max duration")
 	} else { // 截断流（无 message_stop）：补 error 帧，不可计 success
 		emitStreamError(w, "upstream stream ended abnormally")
 	}

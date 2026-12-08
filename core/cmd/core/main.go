@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -44,6 +45,7 @@ func runCore(log *slog.Logger) (code int) {
 		log.Error("config load failed", "err", err)
 		return 1
 	}
+	cfg.ApplyRuntimeTuning(log)
 
 	gormCfg := &gorm.Config{Logger: gormlogger.Default.LogMode(gormlogger.Warn)}
 	db, err := dbopen.Open(cfg.DSN, gormCfg)
@@ -58,6 +60,7 @@ func runCore(log *slog.Logger) (code int) {
 	}
 	sqlDB.SetMaxOpenConns(cfg.DBMaxOpenConns)
 	sqlDB.SetMaxIdleConns(cfg.DBMaxIdleConns)
+	sqlDB.SetConnMaxIdleTime(2 * time.Minute)
 	sqlDB.SetConnMaxLifetime(5 * time.Minute)
 
 	readDB := db
@@ -69,6 +72,7 @@ func runCore(log *slog.Logger) (code int) {
 			if rsql, e := rdb.DB(); e == nil {
 				rsql.SetMaxOpenConns(cfg.DBMaxOpenConns)
 				rsql.SetMaxIdleConns(cfg.DBMaxIdleConns)
+				rsql.SetConnMaxIdleTime(2 * time.Minute)
 				rsql.SetConnMaxLifetime(5 * time.Minute)
 			}
 			readDB = rdb
@@ -83,6 +87,11 @@ func runCore(log *slog.Logger) (code int) {
 	stopCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	shutdownBudgets := productionShutdownBudgets
+	if cfg.ShutdownGrace > 0 {
+		shutdownBudgets = shutdownBudgetsForTotal(cfg.ShutdownGrace)
+	}
+
 	var srv *http.Server
 	var apiSrv *server.Server
 	defer func() {
@@ -91,7 +100,7 @@ func runCore(log *slog.Logger) (code int) {
 			apiSrv.CloseUsageCoalescer()
 			rec.Close()
 		}
-		if err := shutdownCore(srv, jobs, requests, cancelRequests, closeAll, productionShutdownBudgets); err != nil {
+		if err := shutdownCore(srv, jobs, requests, cancelRequests, closeAll, shutdownBudgets); err != nil {
 			log.Error("shutdown incomplete", "err", err)
 			code = shutdownExitCode(nil, err)
 		}
@@ -102,33 +111,45 @@ func runCore(log *slog.Logger) (code int) {
 
 	var redisRL *redis.Client
 	if cfg.RedisAddr != "" {
-		redisRL = redis.NewClient(&redis.Options{Addr: cfg.RedisAddr, Password: cfg.RedisPassword})
-		log.Info("redis enabled (rate limit + cache invalidation + leader lease)", "addr", cfg.RedisAddr)
+		redisPoolSize := max(64, 16*runtime.GOMAXPROCS(0))
+		redisRL = redis.NewClient(&redis.Options{
+			Addr:         cfg.RedisAddr,
+			Password:     cfg.RedisPassword,
+			PoolSize:     redisPoolSize,
+			MinIdleConns: min(16, redisPoolSize),
+		})
+		log.Info("redis enabled (rate limit + cache invalidation + leader lease)", "addr", cfg.RedisAddr, "pool_size", redisPoolSize)
 	}
 
-	var leaderStore leader.Store
-	if redisRL != nil {
-		leaderStore = leader.NewRedisStore(redisRL)
-	} else if db.Dialector.Name() == "postgres" {
-		pgLeader := leader.NewPGStore(sqlDB, leaderAdvisoryLockID)
-		defer func() { _ = pgLeader.Close() }()
-		leaderStore = pgLeader
-		log.Info("postgres advisory lock enabled for singleton workers")
+	var leaderLease *leader.Lease
+	if cfg.RunsWorker() {
+		var leaderStore leader.Store
+		if redisRL != nil {
+			leaderStore = leader.NewRedisStore(redisRL)
+		} else if db.Dialector.Name() == "postgres" {
+			pgLeader := leader.NewPGStore(sqlDB, leaderAdvisoryLockID)
+			defer func() { _ = pgLeader.Close() }()
+			leaderStore = pgLeader
+			log.Info("postgres advisory lock enabled for singleton workers")
+		}
+		leaderLease = leader.New(leaderStore, "laiai:leader:jobs", randToken(), 30*time.Second, log.With("component", "leader"))
+		jobs.goRun(leaderLease.Run)
 	}
-	leaderLease := leader.New(leaderStore, "laiai:leader:jobs", randToken(), 30*time.Second, log.With("component", "leader"))
-	jobs.goRun(leaderLease.Run)
 
 	var taskSvc *task.Service
-	if cfg.Keyring != nil {
+	if cfg.Keyring != nil && (cfg.ServesGateway() || cfg.RunsWorker()) {
 		taskSvc = task.NewService(db, cfg.Keyring, log.With("component", "task"))
-		jobs.goRun(func(ctx context.Context) {
-			runWakeLoop(ctx, taskSvc.WakeChan(), 20*time.Second, 2*time.Second, func(ctx context.Context) bool {
-				if !leaderLease.IsLeader() {
-					return false
-				}
-				return taskSvc.PollOnce(ctx) > 0
+		if cfg.RunsWorker() {
+			isPG := db.Dialector.Name() == "postgres"
+			jobs.goRun(func(ctx context.Context) {
+				runWakeLoop(ctx, taskSvc.WakeChan(), 20*time.Second, 2*time.Second, func(ctx context.Context) bool {
+					if !isPG && !leaderLease.IsLeader() {
+						return false
+					}
+					return taskSvc.PollOnce(ctx) > 0
+				})
 			})
-		})
+		}
 	}
 
 	handler, srvInst := server.NewWithServer(db, server.Options{
@@ -141,172 +162,181 @@ func runCore(log *slog.Logger) (code int) {
 			Host: cfg.SMTPHost, Port: cfg.SMTPPort,
 			Username: cfg.SMTPUsername, Password: cfg.SMTPPassword, From: cfg.SMTPFrom,
 		}, log.With("component", "mailer")),
-		Log:                     log,
-		InvocationRetentionDays: cfg.InvocationRetentionDays,
-		RedisRateLimiter:        redisRL,
-		ReadDB:                  readDB,
-		TrustedProxies:          cfg.TrustedProxies,
+		Log:                      log,
+		InvocationRetentionDays:  cfg.InvocationRetentionDays,
+		RedisRateLimiter:         redisRL,
+		ReadDB:                   readDB,
+		TrustedProxies:           cfg.TrustedProxies,
+		Role:                     cfg.Role,
+		MaxInflightRequests:      cfg.MaxInflightRequests,
+		ChannelMaxConcurrent:     cfg.ChannelMaxConcurrent,
+		StreamMaxDuration:        cfg.StreamMaxDuration,
+		UpstreamFirstByteTimeout: cfg.UpstreamFirstByteTimeout,
+		StreamChunkIdleTimeout:   cfg.StreamChunkIdleTimeout,
 	})
 	apiSrv = srvInst
-	apiSrv.EnableUsageCoalescing(200 * time.Millisecond)
-
-	if err := apiSrv.WarmCaches(stopCtx); err != nil {
-		log.Warn("settings cache warmup failed", "err", err)
+	if cfg.ServesGateway() || cfg.ServesAdmin() {
+		apiSrv.EnableUsageCoalescing(200 * time.Millisecond)
+		if err := apiSrv.WarmCaches(stopCtx); err != nil {
+			log.Warn("settings cache warmup failed", "err", err)
+		}
 	}
 
-	jobs.goRun(func(ctx context.Context) {
-		runWakeLoop(ctx, apiSrv.NotifyWakeChan(), 60*time.Second, 5*time.Second, func(ctx context.Context) bool {
-			if !leaderLease.IsLeader() {
-				return false
-			}
-			sentN, failedN := apiSrv.ProcessNotifyOutbox(ctx, 200)
-			if sentN > 0 || failedN > 0 {
-				log.Info("notify outbox processed", "sent", sentN, "failed", failedN)
-			}
-			return sentN >= 200
-		})
-	})
-
-	jobs.goRun(func(ctx context.Context) {
-		runStartupLeaderInit(ctx, leaderLease, log, func(ctx context.Context) {
-			if err := apiSrv.EnsureRoutingNormalizedBackfill(ctx); err != nil {
-				log.Warn("startup routing normalized backfill failed", "err", err)
-			}
-			stuckCutoff := time.Now().UTC().Add(-15 * time.Minute)
-			if n, err := ledger.SweepStuckHolds(db.WithContext(ctx), "usage", stuckCutoff, 500); err != nil {
-				log.Error("startup stuck hold sweep failed", "err", err)
-			} else if n > 0 {
-				log.Warn("startup released stuck relay holds", "count", n)
-			}
-			if n, err := apiSrv.BackfillDailyUsageStats(ctx); err != nil {
-				log.Warn("startup daily stats backfill failed", "err", err)
-			} else if n > 0 {
-				log.Info("startup daily stats backfilled", "rows", n)
-			}
-			if arkDel, syncDel, obDel, err := apiSrv.CleanupStorageAndPluginLogs(ctx); err != nil {
-				log.Warn("startup storage cleanup failed", "err", err)
-			} else if arkDel > 0 || syncDel > 0 || obDel > 0 {
-				log.Info("startup storage cleanup done", "ark_assets", arkDel, "sync_logs", syncDel, "outbox", obDel)
-			}
-		})
-	})
-
-	jobs.goRun(func(ctx context.Context) {
-		periodic(ctx, time.Minute, func(ctx context.Context) {
-			if !leaderLease.IsLeader() {
-				return
-			}
-			if synced := apiSrv.SyncUpstreamChannelRates(ctx); synced > 0 {
-				log.Info("upstream channel rates synced", "count", synced)
-			}
-			if sum, err := apiSrv.SyncArkMonitor(ctx); err != nil {
-				log.Warn("ark monitor sync failed", "err", err)
-			} else if sum != nil && (sum.TasksUpserted > 0 || sum.BillsReconciled > 0 || sum.EndpointsFused > 0 || sum.EndpointsRecovered > 0) {
-				log.Info("ark monitor synced", "accounts", sum.AccountsProcessed, "tasks", sum.TasksUpserted, "reconciled", sum.BillsReconciled, "fused", sum.EndpointsFused, "recovered", sum.EndpointsRecovered)
-			}
-		})
-	})
-
-	jobs.goRun(func(ctx context.Context) {
-		periodic(ctx, 5*time.Minute, func(ctx context.Context) {
-			if !leaderLease.IsLeader() {
-				return
-			}
-			if checked, credited, err := apiSrv.ReconcileTopups(ctx, 2*time.Minute, 200); err != nil {
-				log.Error("topup reconcile failed", "err", err)
-			} else if credited > 0 {
-				log.Warn("topup reconcile credited orphans", "checked", checked, "credited", credited)
-			}
-			if n, err := apiSrv.ExpireStaleTopups(ctx, 24*time.Hour, 500); err != nil {
-				log.Error("topup expire sweep failed", "err", err)
-			} else if n > 0 {
-				log.Info("topup orders expired", "count", n)
-			}
-		})
-	})
-
-	jobs.goRun(func(ctx context.Context) {
-		periodic(ctx, 10*time.Minute, func(ctx context.Context) {
-			if !leaderLease.IsLeader() {
-				return
-			}
-			stuckCutoff := time.Now().UTC().Add(-15 * time.Minute)
-			if n, err := ledger.SweepStuckHolds(db.WithContext(ctx), "usage", stuckCutoff, 500); err != nil {
-				log.Error("stuck hold sweep failed", "err", err)
-			} else if n > 0 {
-				log.Warn("released stuck relay holds", "count", n)
-			}
-			if drifts, err := ledger.CheckDrift(db.WithContext(ctx)); err != nil {
-				log.Error("ledger drift check failed", "err", err)
-			} else {
-				for _, d := range drifts {
-					log.Error("LEDGER DRIFT DETECTED — manual reconcile needed",
-						"account", d.AccountID, "org", d.OrgID, "type", d.Type,
-						"posted_stored", d.PostedStored.String(), "posted_derived", d.PostedDerived.String(), "posted_drift", d.PostedDrift().String(),
-						"held_stored", d.HeldStored.String(), "held_derived", d.HeldDerived.String(), "held_drift", d.HeldDrift().String())
+	if cfg.RunsWorker() {
+		jobs.goRun(func(ctx context.Context) {
+			runWakeLoop(ctx, apiSrv.NotifyWakeChan(), 60*time.Second, 5*time.Second, func(ctx context.Context) bool {
+				if !leaderLease.IsLeader() {
+					return false
 				}
-			}
+				sentN, failedN := apiSrv.ProcessNotifyOutbox(ctx, 200)
+				if sentN > 0 || failedN > 0 {
+					log.Info("notify outbox processed", "sent", sentN, "failed", failedN)
+				}
+				return sentN >= 200
+			})
 		})
-	})
 
-	jobs.goRun(func(ctx context.Context) {
-		periodic(ctx, time.Hour, func(ctx context.Context) {
-			if !leaderLease.IsLeader() {
-				return
-			}
-			runHourlyMaintenance(ctx, db, apiSrv, log)
+		jobs.goRun(func(ctx context.Context) {
+			runStartupLeaderInit(ctx, leaderLease, log, func(ctx context.Context) {
+				if err := apiSrv.EnsureRoutingNormalizedBackfill(ctx); err != nil {
+					log.Warn("startup routing normalized backfill failed", "err", err)
+				}
+				stuckCutoff := stuckHoldCutoff(time.Now(), cfg.StreamMaxDuration)
+				if n, err := ledger.SweepStuckHolds(db.WithContext(ctx), "usage", stuckCutoff, 500); err != nil {
+					log.Error("startup stuck hold sweep failed", "err", err)
+				} else if n > 0 {
+					log.Warn("startup released stuck relay holds", "count", n)
+				}
+				if n, err := apiSrv.BackfillDailyUsageStats(ctx); err != nil {
+					log.Warn("startup daily stats backfill failed", "err", err)
+				} else if n > 0 {
+					log.Info("startup daily stats backfilled", "rows", n)
+				}
+				if arkDel, syncDel, obDel, err := apiSrv.CleanupStorageAndPluginLogs(ctx); err != nil {
+					log.Warn("startup storage cleanup failed", "err", err)
+				} else if arkDel > 0 || syncDel > 0 || obDel > 0 {
+					log.Info("startup storage cleanup done", "ark_assets", arkDel, "sync_logs", syncDel, "outbox", obDel)
+				}
+			})
 		})
-	})
 
-	var dailyScheduleMu sync.Mutex
-	jobs.goRun(func(ctx context.Context) {
-		runDailyScheduledTask(ctx, apiSrv, leaderLease, &dailyScheduleMu, log, "DailyStatsSync", server.LogCleanupSettings.SafeDailyStatsHM, func(ctx context.Context) {
-			if n, err := apiSrv.SyncDailyUsageStats(ctx, false); err != nil {
-				log.Warn("daily stats sync failed", "err", err)
-			} else if n > 0 {
-				log.Info("daily stats synced", "rows", n)
-			}
+		jobs.goRun(func(ctx context.Context) {
+			periodic(ctx, time.Minute, func(ctx context.Context) {
+				if !leaderLease.IsLeader() {
+					return
+				}
+				if synced := apiSrv.SyncUpstreamChannelRates(ctx); synced > 0 {
+					log.Info("upstream channel rates synced", "count", synced)
+				}
+				if sum, err := apiSrv.SyncArkMonitor(ctx); err != nil {
+					log.Warn("ark monitor sync failed", "err", err)
+				} else if sum != nil && (sum.TasksUpserted > 0 || sum.BillsReconciled > 0 || sum.EndpointsFused > 0 || sum.EndpointsRecovered > 0) {
+					log.Info("ark monitor synced", "accounts", sum.AccountsProcessed, "tasks", sum.TasksUpserted, "reconciled", sum.BillsReconciled, "fused", sum.EndpointsFused, "recovered", sum.EndpointsRecovered)
+				}
+			})
 		})
-	})
-	jobs.goRun(func(ctx context.Context) {
-		runDailyScheduledTask(ctx, apiSrv, leaderLease, &dailyScheduleMu, log, "LogContentCleanup", server.LogCleanupSettings.SafeCleanHM, func(ctx context.Context) {
-			cfg := apiSrv.LoadLogCleanupSettings()
-			if n, err := apiSrv.CleanupLogContent(ctx, cfg.LogRetentionDays); err != nil {
-				log.Warn("log content cleanup failed", "err", err)
-			} else if n > 0 {
-				log.Info("log content cleaned", "rows", n, "retention_days", cfg.LogRetentionDays)
-			}
+
+		jobs.goRun(func(ctx context.Context) {
+			periodic(ctx, 5*time.Minute, func(ctx context.Context) {
+				if !leaderLease.IsLeader() {
+					return
+				}
+				if checked, credited, err := apiSrv.ReconcileTopups(ctx, 2*time.Minute, 200); err != nil {
+					log.Error("topup reconcile failed", "err", err)
+				} else if credited > 0 {
+					log.Warn("topup reconcile credited orphans", "checked", checked, "credited", credited)
+				}
+				if n, err := apiSrv.ExpireStaleTopups(ctx, 24*time.Hour, 500); err != nil {
+					log.Error("topup expire sweep failed", "err", err)
+				} else if n > 0 {
+					log.Info("topup orders expired", "count", n)
+				}
+			})
 		})
-	})
-	jobs.goRun(func(ctx context.Context) {
-		runDailyScheduledTask(ctx, apiSrv, leaderLease, &dailyScheduleMu, log, "LogRowArchive", server.LogCleanupSettings.SafeArchiveHM, func(ctx context.Context) {
-			cfg := apiSrv.LoadLogCleanupSettings()
-			if n, err := apiSrv.ArchiveOldLogs(ctx, cfg.LogRowRetentionDays); err != nil {
-				log.Warn("log row archive failed", "err", err)
-			} else if n > 0 {
-				log.Info("log rows archived", "rows", n, "row_retention_days", cfg.LogRowRetentionDays)
-			}
+
+		jobs.goRun(func(ctx context.Context) {
+			periodic(ctx, 10*time.Minute, func(ctx context.Context) {
+				if !leaderLease.IsLeader() {
+					return
+				}
+				stuckCutoff := stuckHoldCutoff(time.Now(), cfg.StreamMaxDuration)
+				if n, err := ledger.SweepStuckHolds(db.WithContext(ctx), "usage", stuckCutoff, 500); err != nil {
+					log.Error("stuck hold sweep failed", "err", err)
+				} else if n > 0 {
+					log.Warn("released stuck relay holds", "count", n)
+				}
+				if drifts, err := ledger.CheckDrift(db.WithContext(ctx)); err != nil {
+					log.Error("ledger drift check failed", "err", err)
+				} else {
+					for _, d := range drifts {
+						log.Error("LEDGER DRIFT DETECTED — manual reconcile needed",
+							"account", d.AccountID, "org", d.OrgID, "type", d.Type,
+							"posted_stored", d.PostedStored.String(), "posted_derived", d.PostedDerived.String(), "posted_drift", d.PostedDrift().String(),
+							"held_stored", d.HeldStored.String(), "held_derived", d.HeldDerived.String(), "held_drift", d.HeldDrift().String())
+					}
+				}
+			})
 		})
-	})
-	jobs.goRun(func(ctx context.Context) {
-		runDailyScheduledTask(ctx, apiSrv, leaderLease, &dailyScheduleMu, log, "ErrorLogsCleanup", server.LogCleanupSettings.SafeErrorCleanHM, func(ctx context.Context) {
-			cfg := apiSrv.LoadLogCleanupSettings()
-			if h, a, tk, err := apiSrv.CleanupErrorLogs(ctx, cfg.ErrorLogRetentionDays); err != nil {
-				log.Warn("error logs cleanup failed", "err", err)
-			} else if h > 0 || a > 0 || tk > 0 {
-				log.Info("error logs cleaned", "invocations", h, "archive", a, "tasks", tk, "retention_days", cfg.ErrorLogRetentionDays)
-			}
+
+		jobs.goRun(func(ctx context.Context) {
+			periodic(ctx, time.Hour, func(ctx context.Context) {
+				if !leaderLease.IsLeader() {
+					return
+				}
+				runHourlyMaintenance(ctx, db, apiSrv, cfg.StreamMaxDuration, log)
+			})
 		})
-	})
-	jobs.goRun(func(ctx context.Context) {
-		runDailyScheduledTask(ctx, apiSrv, leaderLease, &dailyScheduleMu, log, "StorageAndPluginCleanup", server.LogCleanupSettings.SafeStorageCleanHM, func(ctx context.Context) {
-			if arkDel, syncDel, obDel, err := apiSrv.CleanupStorageAndPluginLogs(ctx); err != nil {
-				log.Warn("storage cleanup failed", "err", err)
-			} else if arkDel > 0 || syncDel > 0 || obDel > 0 {
-				log.Info("storage and plugin cleanup done", "ark_assets", arkDel, "sync_logs", syncDel, "outbox", obDel)
-			}
+
+		var dailyScheduleMu sync.Mutex
+		jobs.goRun(func(ctx context.Context) {
+			runDailyScheduledTask(ctx, apiSrv, leaderLease, &dailyScheduleMu, log, "DailyStatsSync", server.LogCleanupSettings.SafeDailyStatsHM, func(ctx context.Context) {
+				if n, err := apiSrv.SyncDailyUsageStats(ctx, false); err != nil {
+					log.Warn("daily stats sync failed", "err", err)
+				} else if n > 0 {
+					log.Info("daily stats synced", "rows", n)
+				}
+			})
 		})
-	})
+		jobs.goRun(func(ctx context.Context) {
+			runDailyScheduledTask(ctx, apiSrv, leaderLease, &dailyScheduleMu, log, "LogContentCleanup", server.LogCleanupSettings.SafeCleanHM, func(ctx context.Context) {
+				cfg := apiSrv.LoadLogCleanupSettings()
+				if n, err := apiSrv.CleanupLogContent(ctx, cfg.LogRetentionDays); err != nil {
+					log.Warn("log content cleanup failed", "err", err)
+				} else if n > 0 {
+					log.Info("log content cleaned", "rows", n, "retention_days", cfg.LogRetentionDays)
+				}
+			})
+		})
+		jobs.goRun(func(ctx context.Context) {
+			runDailyScheduledTask(ctx, apiSrv, leaderLease, &dailyScheduleMu, log, "LogRowArchive", server.LogCleanupSettings.SafeArchiveHM, func(ctx context.Context) {
+				cfg := apiSrv.LoadLogCleanupSettings()
+				if n, err := apiSrv.ArchiveOldLogs(ctx, cfg.LogRowRetentionDays); err != nil {
+					log.Warn("log row archive failed", "err", err)
+				} else if n > 0 {
+					log.Info("log rows archived", "rows", n, "row_retention_days", cfg.LogRowRetentionDays)
+				}
+			})
+		})
+		jobs.goRun(func(ctx context.Context) {
+			runDailyScheduledTask(ctx, apiSrv, leaderLease, &dailyScheduleMu, log, "ErrorLogsCleanup", server.LogCleanupSettings.SafeErrorCleanHM, func(ctx context.Context) {
+				cfg := apiSrv.LoadLogCleanupSettings()
+				if h, a, tk, err := apiSrv.CleanupErrorLogs(ctx, cfg.ErrorLogRetentionDays); err != nil {
+					log.Warn("error logs cleanup failed", "err", err)
+				} else if h > 0 || a > 0 || tk > 0 {
+					log.Info("error logs cleaned", "invocations", h, "archive", a, "tasks", tk, "retention_days", cfg.ErrorLogRetentionDays)
+				}
+			})
+		})
+		jobs.goRun(func(ctx context.Context) {
+			runDailyScheduledTask(ctx, apiSrv, leaderLease, &dailyScheduleMu, log, "StorageAndPluginCleanup", server.LogCleanupSettings.SafeStorageCleanHM, func(ctx context.Context) {
+				if arkDel, syncDel, obDel, err := apiSrv.CleanupStorageAndPluginLogs(ctx); err != nil {
+					log.Warn("storage cleanup failed", "err", err)
+				} else if arkDel > 0 || syncDel > 0 || obDel > 0 {
+					log.Info("storage and plugin cleanup done", "ark_assets", arkDel, "sync_logs", syncDel, "outbox", obDel)
+				}
+			})
+		})
+	}
 
 	srv = &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -315,7 +345,7 @@ func runCore(log *slog.Logger) (code int) {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	log.Info("listening", "addr", cfg.ListenAddr, "dialect", db.Dialector.Name())
+	log.Info("listening", "addr", cfg.ListenAddr, "role", cfg.Role, "dialect", db.Dialector.Name())
 	err = awaitServerStop(stopCtx, jobs, srv.ListenAndServe)
 	if err != nil {
 		log.Error("server failed", "err", err)
@@ -323,7 +353,12 @@ func runCore(log *slog.Logger) (code int) {
 	return shutdownExitCode(err, nil)
 }
 
-func runHourlyMaintenance(ctx context.Context, db *gorm.DB, apiSrv *server.Server, log *slog.Logger) {
+func stuckHoldCutoff(now time.Time, streamMax time.Duration) time.Time {
+	window := max(30*time.Minute, streamMax+15*time.Minute)
+	return now.UTC().Add(-window)
+}
+
+func runHourlyMaintenance(ctx context.Context, db *gorm.DB, apiSrv *server.Server, streamMax time.Duration, log *slog.Logger) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -335,7 +370,7 @@ func runHourlyMaintenance(ctx context.Context, db *gorm.DB, apiSrv *server.Serve
 	if ctx.Err() != nil {
 		return
 	}
-	stuckCutoff := time.Now().UTC().Add(-15 * time.Minute)
+	stuckCutoff := stuckHoldCutoff(time.Now(), streamMax)
 	if n, err := ledger.SweepStuckHolds(db.WithContext(ctx), "usage", stuckCutoff, 500); err != nil {
 		log.Error("stuck hold sweep failed", "err", err)
 	} else if n > 0 {

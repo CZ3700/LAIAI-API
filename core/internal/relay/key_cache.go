@@ -3,6 +3,7 @@ package relay
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"strings"
 	"time"
 
@@ -24,15 +25,15 @@ func (r *Relay) VerifyAPIKey(ctx context.Context, rawKey string) (*identity.APIK
 	if r.keyAuth == nil {
 		return identity.VerifyKey(r.DB.WithContext(ctx), rawKey, now)
 	}
-	keyHash := identity.KeyHash(rawKey)
-	cached, err := r.keyAuth.getOrLoad(keyHash, func() (*identity.APIKey, error) {
+	keyDigest := sha256.Sum256([]byte(rawKey))
+	cached, err := r.keyAuth.getOrLoad(keyDigest, func() (*identity.APIKey, error) {
 		return identity.VerifyKey(r.DB.WithContext(ctx), rawKey, now)
 	})
 	if err != nil {
 		return nil, err
 	}
 	if cached.ExpiresAt != nil && now.After(*cached.ExpiresAt) {
-		r.keyAuth.invalidate(keyHash)
+		r.keyAuth.invalidate(keyDigest)
 		return nil, identity.ErrKeyExpired
 	}
 	cp := *cached

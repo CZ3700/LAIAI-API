@@ -3,11 +3,15 @@
 package config
 
 import (
+	"cmp"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/laiai/laiai-next/core/internal/crypto"
 )
@@ -21,10 +25,19 @@ type Config struct {
 	RedisAddr               string          // LAIAI_REDIS_ADDR，可选（跨实例限流需要；空=退化进程内限流）
 	RedisPassword           string          // LAIAI_REDIS_PASSWORD，可选（compose 的 redis 启用 requirepass）
 	ReplicaDSNs             []string        // LAIAI_DSN_REPLICAS
-	DBMaxOpenConns          int             // LAIAI_DB_MAX_OPEN_CONNS，默认 50
-	DBMaxIdleConns          int             // LAIAI_DB_MAX_IDLE_CONNS，默认 10
-	InvocationRetentionDays int
-	TrustedProxies          []string
+	DBMaxOpenConns           int           // LAIAI_DB_MAX_OPEN_CONNS，按角色默认 128(gateway/all) 或 32(admin/worker)
+	DBMaxIdleConns           int           // LAIAI_DB_MAX_IDLE_CONNS，按角色默认 64(gateway/all) 或 16(admin/worker)
+	Role                     string        // LAIAI_ROLE: all | gateway | admin | worker
+	StreamMaxDuration        time.Duration // LAIAI_STREAM_MAX_DURATION，默认 600s
+	UpstreamFirstByteTimeout time.Duration // LAIAI_UPSTREAM_FIRST_BYTE_TIMEOUT，默认 120s
+	StreamChunkIdleTimeout   time.Duration // LAIAI_STREAM_CHUNK_IDLE_TIMEOUT，默认 120s
+	MaxInflightRequests      int           // LAIAI_MAX_INFLIGHT_REQUESTS，0=不限
+	ChannelMaxConcurrent     int           // LAIAI_CHANNEL_MAX_CONCURRENT，0=不限
+	ShutdownGrace            time.Duration // LAIAI_SHUTDOWN_GRACE，0=默认 45s
+	GoMemLimit               int64         // LAIAI_GOMEMLIMIT（字节；支持 auto / 12GiB / 4096MiB），0=不设
+	GoGC                     int           // LAIAI_GOGC，设 GoMemLimit 时默认 200
+	InvocationRetentionDays  int
+	TrustedProxies           []string
 	SMTPHost                string // LAIAI_SMTP_HOST
 	SMTPPort                int    // LAIAI_SMTP_PORT，默认 587
 	SMTPUsername            string // LAIAI_SMTP_USERNAME
@@ -48,12 +61,57 @@ func Load() (*Config, error) {
 			c.ReplicaDSNs = append(c.ReplicaDSNs, s)
 		}
 	}
+	role, err := parseServiceRole(os.Getenv("LAIAI_ROLE"))
+	if err != nil {
+		return nil, err
+	}
+	c.Role = role
+
+	defaultOpen, defaultIdle := 128, 64
+	if !c.ServesGateway() {
+		defaultOpen, defaultIdle = 32, 16
+	}
 	var perr error
-	if c.DBMaxOpenConns, perr = getenvInt("LAIAI_DB_MAX_OPEN_CONNS", 50, 1); perr != nil {
+	if c.DBMaxOpenConns, perr = getenvInt("LAIAI_DB_MAX_OPEN_CONNS", defaultOpen, 1); perr != nil {
 		return nil, perr
 	}
-	if c.DBMaxIdleConns, perr = getenvInt("LAIAI_DB_MAX_IDLE_CONNS", 10, 0); perr != nil {
+	if c.DBMaxIdleConns, perr = getenvInt("LAIAI_DB_MAX_IDLE_CONNS", defaultIdle, 0); perr != nil {
 		return nil, perr
+	}
+	c.DBMaxIdleConns = min(c.DBMaxIdleConns, c.DBMaxOpenConns)
+
+	if c.StreamMaxDuration, perr = getenvDuration("LAIAI_STREAM_MAX_DURATION", 600*time.Second, time.Second); perr != nil {
+		return nil, perr
+	}
+	if c.UpstreamFirstByteTimeout, perr = getenvDuration("LAIAI_UPSTREAM_FIRST_BYTE_TIMEOUT", 120*time.Second, time.Second); perr != nil {
+		return nil, perr
+	}
+	if c.StreamChunkIdleTimeout, perr = getenvDuration("LAIAI_STREAM_CHUNK_IDLE_TIMEOUT", 120*time.Second, time.Second); perr != nil {
+		return nil, perr
+	}
+	if c.MaxInflightRequests, perr = getenvInt("LAIAI_MAX_INFLIGHT_REQUESTS", 0, 0); perr != nil {
+		return nil, perr
+	}
+	if c.ChannelMaxConcurrent, perr = getenvInt("LAIAI_CHANNEL_MAX_CONCURRENT", 0, 0); perr != nil {
+		return nil, perr
+	}
+	if c.ShutdownGrace, perr = getenvDuration("LAIAI_SHUTDOWN_GRACE", 0, 0); perr != nil {
+		return nil, perr
+	}
+	if c.ShutdownGrace > 0 && c.ShutdownGrace < 20*time.Second {
+		return nil, fmt.Errorf("config: LAIAI_SHUTDOWN_GRACE must be 0 or >= 20s")
+	}
+	if c.GoMemLimit, perr = parseGoMemLimit(os.Getenv("LAIAI_GOMEMLIMIT")); perr != nil {
+		return nil, perr
+	}
+	if rawGOGC := strings.TrimSpace(os.Getenv("LAIAI_GOGC")); rawGOGC != "" {
+		n, err := strconv.Atoi(rawGOGC)
+		if err != nil || n < 10 {
+			return nil, fmt.Errorf("config: LAIAI_GOGC must be an integer >= 10")
+		}
+		c.GoGC = n
+	} else if c.GoMemLimit > 0 && strings.TrimSpace(os.Getenv("GOGC")) == "" {
+		c.GoGC = 200
 	}
 	secret := os.Getenv("LAIAI_AUTH_SECRET")
 	if len(secret) < 32 {
@@ -120,6 +178,140 @@ func Load() (*Config, error) {
 	c.SMTPPassword = os.Getenv("LAIAI_SMTP_PASSWORD")
 	c.SMTPFrom = os.Getenv("LAIAI_SMTP_FROM")
 	return c, nil
+}
+
+func (c *Config) ServesGateway() bool {
+	r := cmp.Or(c.Role, "all")
+	return r == "all" || r == "gateway"
+}
+
+func (c *Config) ServesAdmin() bool {
+	r := cmp.Or(c.Role, "all")
+	return r == "all" || r == "admin"
+}
+
+func (c *Config) RunsWorker() bool {
+	r := cmp.Or(c.Role, "all")
+	return r == "all" || r == "worker"
+}
+
+// ApplyRuntimeTuning configures GOMEMLIMIT and GOGC soft/hard runtime balance at startup.
+func (c *Config) ApplyRuntimeTuning(log *slog.Logger) {
+	if c == nil {
+		return
+	}
+	if c.GoMemLimit > 0 {
+		prev := debug.SetMemoryLimit(c.GoMemLimit)
+		if log != nil {
+			log.Info("runtime memory limit configured", "gomemlimit_bytes", c.GoMemLimit, "prev_bytes", prev)
+		}
+	}
+	if c.GoGC > 0 {
+		prev := debug.SetGCPercent(c.GoGC)
+		if log != nil {
+			log.Info("runtime gogc configured", "gogc", c.GoGC, "prev", prev)
+		}
+	}
+}
+
+func parseServiceRole(raw string) (string, error) {
+	role := strings.ToLower(strings.TrimSpace(raw))
+	if role == "" {
+		return "all", nil
+	}
+	switch role {
+	case "all", "gateway", "admin", "worker":
+		return role, nil
+	default:
+		return "", fmt.Errorf("config: LAIAI_ROLE must be one of all, gateway, admin, worker")
+	}
+}
+
+func getenvDuration(key string, def, minVal time.Duration) (time.Duration, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		if secs, serr := strconv.ParseInt(v, 10, 64); serr == nil {
+			d = time.Duration(secs) * time.Second
+			err = nil
+		}
+	}
+	if err != nil || d < minVal {
+		return 0, fmt.Errorf("config: %s must be a valid duration >= %s", key, minVal)
+	}
+	return d, nil
+}
+
+func parseGoMemLimit(raw string) (int64, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return 0, nil
+	}
+	if strings.EqualFold(v, "auto") {
+		return detectCgroupMemoryLimit80Pct(), nil
+	}
+	n, err := parseByteSize(v)
+	if err != nil || n < 64<<20 {
+		return 0, fmt.Errorf("config: LAIAI_GOMEMLIMIT must be >= 64MiB or \"auto\"")
+	}
+	return n, nil
+}
+
+func parseByteSize(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	upper := strings.ToUpper(s)
+	type suffix struct {
+		unit string
+		mult int64
+	}
+	suffixes := []suffix{
+		{"GIB", 1 << 30},
+		{"MIB", 1 << 20},
+		{"KIB", 1 << 10},
+		{"GB", 1_000_000_000},
+		{"MB", 1_000_000},
+		{"KB", 1_000},
+		{"B", 1},
+	}
+	for _, item := range suffixes {
+		if numStr, ok := strings.CutSuffix(upper, item.unit); ok {
+			n, err := strconv.ParseInt(strings.TrimSpace(numStr), 10, 64)
+			if err != nil || n <= 0 || n > (1<<62)/item.mult {
+				return 0, fmt.Errorf("invalid byte size %q", raw)
+			}
+			return n * item.mult, nil
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("invalid byte size %q", raw)
+	}
+	return n, nil
+}
+
+func detectCgroupMemoryLimit80Pct() int64 {
+	for _, path := range []string{
+		"/sys/fs/cgroup/memory.max",
+		"/sys/fs/cgroup/memory/memory.limit_in_bytes",
+	} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		txt := strings.TrimSpace(string(data))
+		if txt == "" || strings.EqualFold(txt, "max") {
+			continue
+		}
+		limit, err := strconv.ParseInt(txt, 10, 64)
+		if err != nil || limit < 128<<20 || limit >= (1<<50) {
+			continue
+		}
+		return limit * 80 / 100
+	}
+	return 0
 }
 
 func getenvDefault(key, def string) string {

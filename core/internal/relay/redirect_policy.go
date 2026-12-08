@@ -1,6 +1,8 @@
 package relay
 
 import (
+	"context"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -10,10 +12,51 @@ import (
 	"unicode"
 )
 
+const maxCachedProxyClients = 256
+
+var defaultUpstreamTransport = NewUpstreamTransport(nil, nil)
+
+// NewUpstreamTransport builds a high-concurrency HTTP/2-capable upstream transport
+// cloned from net/http.DefaultTransport so pooled connections reuse TLS sessions.
+func NewUpstreamTransport(dialCtx func(context.Context, string, string) (net.Conn, error), proxyFn func(*http.Request) (*url.URL, error)) *http.Transport {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.MaxIdleConns = 4096
+	tr.MaxIdleConnsPerHost = 512
+	tr.MaxConnsPerHost = 0
+	tr.IdleConnTimeout = 90 * time.Second
+	tr.TLSHandshakeTimeout = 10 * time.Second
+	tr.ExpectContinueTimeout = 1 * time.Second
+	tr.ResponseHeaderTimeout = 0
+	tr.ForceAttemptHTTP2 = true
+	tr.ReadBufferSize = 32 << 10
+	tr.WriteBufferSize = 32 << 10
+	if dialCtx != nil {
+		tr.DialContext = dialCtx
+	} else {
+		tr.DialContext = (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext
+	}
+	if proxyFn != nil {
+		tr.Proxy = proxyFn
+	}
+	return tr
+}
+
 // NewUpstreamClient preserves the caller's existing first-hop network policy.
 // Redirects may not move credentials or request bodies to another origin.
 func NewUpstreamClient(timeout time.Duration) *http.Client {
-	return &http.Client{Timeout: timeout, CheckRedirect: upstreamCheckRedirect}
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     defaultUpstreamTransport,
+		CheckRedirect: upstreamCheckRedirect,
+	}
 }
 
 type requestOrigin struct {

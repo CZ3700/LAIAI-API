@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -443,29 +444,31 @@ func (geminiAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error)
 	var u usage
 	outBytes := 0
 	emit := func(payload any) {
-		raw, err := json.Marshal(payload)
+		raw, err := marshalJSON(payload)
 		if err != nil {
 			return
 		}
 		outBytes += len(raw)
-		_, _ = w.WriteString("data: " + string(raw) + "\n\n")
+		_, _ = w.Write(sseDataPrefixBytes)
+		_, _ = w.Write(raw)
+		_, _ = w.WriteString("\n\n")
 		w.Flush()
 	}
 
 	finishReason := "stop"
 	sentRole := false
 	toolCount := 0
-	err := pumpLines(c.Request.Context(), body, func(line string) {
-		data, ok := strings.CutPrefix(line, "data: ")
+	err := pumpLineBytes(c.Request.Context(), body, w, func(rawLine []byte) error {
+		data, ok := bytes.CutPrefix(rawLine, sseDataPrefixBytes)
 		if !ok {
-			return
+			return nil
 		}
 		var chunk struct {
 			Candidates    []geminiCandidate `json:"candidates"`
 			UsageMetadata *geminiUsage      `json:"usageMetadata"`
 		}
-		if json.Unmarshal([]byte(data), &chunk) != nil {
-			return
+		if unmarshalJSON(data, &chunk) != nil {
+			return nil
 		}
 		if chunk.UsageMetadata != nil {
 			u.PromptTokens = chunk.UsageMetadata.PromptTokenCount
@@ -474,7 +477,7 @@ func (geminiAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error)
 			u.CompletionTokensDetails.ReasoningTokens = chunk.UsageMetadata.ThoughtsTokenCount
 		}
 		if len(chunk.Candidates) == 0 {
-			return
+			return nil
 		}
 		if !sentRole {
 			sentRole = true
@@ -511,9 +514,14 @@ func (geminiAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error)
 		if cand.FinishReason != "" && finishReason != "tool_calls" {
 			finishReason = mapGeminiFinishReason(cand.FinishReason, false)
 		}
+		return nil
 	})
 	if err != nil { // 截断流：发 error 帧而非合成"正常收尾"帧，不可计 success
-		emitStreamError(w, "upstream stream ended abnormally")
+		if errors.Is(err, errStreamMaxDuration) {
+			emitStreamError(w, "stream exceeded max duration")
+		} else {
+			emitStreamError(w, "upstream stream ended abnormally")
+		}
 		return u, outBytes, err
 	}
 

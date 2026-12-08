@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -360,12 +361,14 @@ func (openaiResponsesAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, in
 	var u usage
 	outBytes := 0
 	emit := func(payload any) {
-		raw, err := json.Marshal(payload)
+		raw, err := marshalJSON(payload)
 		if err != nil {
 			return
 		}
 		outBytes += len(raw)
-		_, _ = w.WriteString("data: " + string(raw) + "\n\n")
+		_, _ = w.Write(sseDataPrefixBytes)
+		_, _ = w.Write(raw)
+		_, _ = w.WriteString("\n\n")
 		w.Flush()
 	}
 
@@ -377,10 +380,10 @@ func (openaiResponsesAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, in
 	streamID := ""
 	failMsg := "" // 非空 = 上游发过 response.failed（记 upstream_error，不合成正常收尾）
 
-	err := pumpLines(c.Request.Context(), body, func(line string) {
-		data, ok := strings.CutPrefix(line, "data: ")
-		if !ok || data == "" {
-			return // event: 行/空行忽略（事件类型靠 JSON type 字段判定）
+	err := pumpLineBytes(c.Request.Context(), body, w, func(rawLine []byte) error {
+		data, ok := bytes.CutPrefix(rawLine, sseDataPrefixBytes)
+		if !ok || len(data) == 0 {
+			return nil // event: 行/空行忽略（事件类型靠 JSON type 字段判定）
 		}
 		var ev struct {
 			Type     string         `json:"type"`
@@ -405,8 +408,8 @@ func (openaiResponsesAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, in
 				} `json:"error"`
 			} `json:"response"`
 		}
-		if json.Unmarshal([]byte(data), &ev) != nil {
-			return
+		if unmarshalJSON(data, &ev) != nil {
+			return nil
 		}
 		if ev.Response != nil {
 			if ev.Response.ID != "" {
@@ -491,9 +494,14 @@ func (openaiResponsesAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, in
 			emitStreamError(w, msg) // 写 error 帧 + [DONE]
 			failMsg = msg
 		}
+		return nil
 	})
 	if err != nil { // 截断流：发 error 帧，不可计 success
-		emitStreamError(w, "upstream stream ended abnormally")
+		if errors.Is(err, errStreamMaxDuration) {
+			emitStreamError(w, "stream exceeded max duration")
+		} else {
+			emitStreamError(w, "upstream stream ended abnormally")
+		}
 		return u, outBytes, err
 	}
 	if failMsg != "" { // 上游显式失败：error 帧+[DONE] 已发，绝不再合成正常收尾；记 upstream_error

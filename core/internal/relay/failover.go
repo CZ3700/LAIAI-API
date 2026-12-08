@@ -72,22 +72,24 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		if ch.SelectedGroup != "" {
 			inv.GroupName = ch.SelectedGroup
 		}
-		credID, credEnc, credOK := r.selectCredential(ch) // 选 key（0034 Multi-key）
+		credID, credEnc, prePlain, credOK := r.selectCredentialResolved(ch) // 选 key（0034 Multi-key）
 		if !credOK {
 			r.Log.Error("channel has no usable credential", "channel", ch.ID)
 			MarkAttemptFailed(ch, exclude, failedSubs)
 			lastStatus, lastBody = http.StatusServiceUnavailable, []byte(`{"error":{"message":"upstream configuration error"}}`)
 			continue
 		}
-		credential, e := r.Keyring.Decrypt(credEnc)
+		credential, e := r.decryptChannelCredential(credEnc, prePlain)
 		if e != nil {
 			r.Log.Error("channel credential decrypt failed", "channel", ch.ID, "cred", credID, "err", e)
 			MarkAttemptFailed(ch, exclude, failedSubs)
 			lastStatus, lastBody = http.StatusServiceUnavailable, []byte(`{"error":{"message":"upstream configuration error"}}`)
 			continue
 		}
-		upReq, e := o.build(c.Request.Context(), ch, credential)
+		attCtx, attCancel := context.WithTimeout(c.Request.Context(), upstreamTimeout)
+		upReq, e := o.build(attCtx, ch, credential)
 		if e != nil {
+			attCancel()
 			// build 失败 = 请求不合法，不换渠道：释放 hold + 转译（unsupported→400，其余→500）。
 			r.release(o.hold.ID)
 			if e == o.unsupported {
@@ -101,6 +103,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		}
 		resp, e = r.clientFor(ch).Do(upReq)
 		if e != nil {
+			attCancel()
 			// 下游 ctx 取消（客户端断连）不是渠道故障，不喂健康分/熔断并终止（对抗 review 修，同 chat 主循环）
 			if c.Request.Context().Err() != nil {
 				r.release(o.hold.ID)
@@ -120,8 +123,10 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			r.resetKeyFailures(credID)
 			r.breakerNote(ch.ID, true) // 熔断：成功即闭合
 			inv.UpstreamErrorCode = "" // 成功清前次失败尝试的错误码（对抗 review，同 chat 主循环）
-			return resp, ch, false     // 成功：winCh=ch，hold 留给调用方 settle
+			resp.Body = wrapBodyCancel(resp.Body, attCancel)
+			return resp, ch, false // 成功：winCh=ch，hold 留给调用方 settle
 		}
+		attCancel()
 		errReader := wrapCompressedBody(resp)
 		errBody, _ := io.ReadAll(io.LimitReader(errReader, maxErrorBodyBytes))
 		_ = errReader.Close()

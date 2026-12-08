@@ -2,12 +2,12 @@
 #   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 #
 # 目的（P1-6）：生产环境第三方镜像必须 **digest 锁定**，杜绝可变 tag 的静默漂移
-# （mysql:8.4 / redis:7-alpine 这类 tag 会被上游重推到不同内容）。
+# （postgres:16-alpine / redis:7-alpine 这类 tag 会被上游重推到不同内容）。
 # 这里用 ${VAR:?} 强制必填、**无 fallback 默认**——未提供 digest 即拒绝启动，
 # 绝不像 ${VAR:-tag} 那样悄悄回退到可变 tag（旧平台跨十版隐式回滚事故的根因）。
 #
-# 取 digest：  docker manifest inspect mysql:8.4 --verbose | grep -m1 digest
-#       或：  docker image inspect mysql:8.4 --format '{{index .RepoDigests 0}}'
+# 取 digest：  docker manifest inspect postgres:16-alpine --verbose | grep -m1 digest
+#       或：  docker image inspect postgres:16-alpine --format '{{index .RepoDigests 0}}'
 # 填入 .env： POSTGRES_IMAGE=postgres:16-alpine@sha256:<实际 digest>
 #             REDIS_IMAGE=redis:7-alpine@sha256:<实际 digest>
 #

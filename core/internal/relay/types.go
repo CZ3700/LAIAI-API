@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -88,12 +89,17 @@ type headerOverrideOp struct {
 }
 
 type compiledChannel struct {
-	modelSet        map[string]struct{}
-	exactMap        map[string]string
-	patternMaps     []patternMapping
-	rawMapping      map[string]string
-	paramOverride   map[string]any
-	headerOverrides []headerOverrideOp
+	modelSet          map[string]struct{}
+	exactMap          map[string]string
+	patternMaps       []patternMapping
+	rawMapping        map[string]string
+	paramOverride     map[string]any
+	headerOverrides   []headerOverrideOp
+	plainCred         string
+	maxConcurrent     int
+	streamMaxDuration time.Duration
+	firstByteTimeout  time.Duration
+	streamChunkIdle   time.Duration
 }
 
 // compile pre-parses Models, ModelMapping, ParamOverride, and HeaderOverride once at snapshot load
@@ -159,7 +165,120 @@ func (c *Channel) compile() {
 			cc.headerOverrides = ops
 		}
 	}
+	if rawCfg := strings.TrimSpace(c.ConfigJSON); rawCfg != "" && rawCfg != "{}" {
+		var cfg map[string]any
+		if json.Unmarshal([]byte(rawCfg), &cfg) == nil && len(cfg) > 0 {
+			cc.maxConcurrent = parseChannelIntOpt(cfg, "max_concurrent", "max_concurrent_streams", "concurrency_limit")
+			cc.streamMaxDuration = parseChannelDurationOpt(cfg, "stream_max_duration", "stream_max_duration_seconds")
+			cc.firstByteTimeout = parseChannelDurationOpt(cfg, "first_byte_timeout", "first_byte_timeout_seconds")
+			cc.streamChunkIdle = parseChannelDurationOpt(cfg, "stream_chunk_idle_timeout", "stream_chunk_idle_seconds")
+		}
+	}
 	c.compiled = cc
+}
+
+func parseChannelIntOpt(cfg map[string]any, keys ...string) int {
+	for _, k := range keys {
+		v, ok := cfg[k]
+		if !ok || v == nil {
+			continue
+		}
+		switch tv := v.(type) {
+		case float64:
+			if int(tv) > 0 {
+				return int(tv)
+			}
+		case int:
+			if tv > 0 {
+				return tv
+			}
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(tv)); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func parseChannelDurationOpt(cfg map[string]any, keys ...string) time.Duration {
+	for _, k := range keys {
+		v, ok := cfg[k]
+		if !ok || v == nil {
+			continue
+		}
+		isSecKey := strings.HasSuffix(k, "_seconds")
+		switch tv := v.(type) {
+		case float64:
+			if tv > 0 {
+				if isSecKey {
+					return time.Duration(tv * float64(time.Second))
+				}
+				return time.Duration(tv) * time.Second
+			}
+		case int:
+			if tv > 0 {
+				return time.Duration(tv) * time.Second
+			}
+		case string:
+			s := strings.TrimSpace(tv)
+			if s == "" {
+				continue
+			}
+			if d, err := time.ParseDuration(s); err == nil && d > 0 {
+				return d
+			}
+			if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+				return time.Duration(n) * time.Second
+			}
+		}
+	}
+	return 0
+}
+
+func (c *Channel) ensureCompiledForConfig() *compiledChannel {
+	if c == nil {
+		return nil
+	}
+	if c.compiled != nil {
+		return c.compiled
+	}
+	if strings.TrimSpace(c.ConfigJSON) != "" && strings.TrimSpace(c.ConfigJSON) != "{}" {
+		c.compile()
+	}
+	return c.compiled
+}
+
+// EffectiveMaxConcurrent returns the per-channel inflight concurrency limit or fallback.
+func (c *Channel) EffectiveMaxConcurrent(fallback int) int {
+	if cc := c.ensureCompiledForConfig(); cc != nil && cc.maxConcurrent > 0 {
+		return cc.maxConcurrent
+	}
+	return fallback
+}
+
+// EffectiveStreamMaxDuration returns the per-channel max streaming duration or fallback.
+func (c *Channel) EffectiveStreamMaxDuration(fallback time.Duration) time.Duration {
+	if cc := c.ensureCompiledForConfig(); cc != nil && cc.streamMaxDuration > 0 {
+		return cc.streamMaxDuration
+	}
+	return fallback
+}
+
+// EffectiveFirstByteTimeout returns the per-channel first-byte response timeout or fallback.
+func (c *Channel) EffectiveFirstByteTimeout(fallback time.Duration) time.Duration {
+	if cc := c.ensureCompiledForConfig(); cc != nil && cc.firstByteTimeout > 0 {
+		return cc.firstByteTimeout
+	}
+	return fallback
+}
+
+// EffectiveStreamChunkIdleTimeout returns the per-channel SSE chunk idle timeout or fallback.
+func (c *Channel) EffectiveStreamChunkIdleTimeout(fallback time.Duration) time.Duration {
+	if cc := c.ensureCompiledForConfig(); cc != nil && cc.streamChunkIdle > 0 {
+		return cc.streamChunkIdle
+	}
+	return fallback
 }
 
 // upstreamURL：base_url + 端点路径。upstream_path 非空（0036 advanced_custom）覆盖 adapter

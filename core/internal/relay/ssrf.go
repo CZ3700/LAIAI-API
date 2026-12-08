@@ -140,16 +140,29 @@ func (c *Channel) isAdvancedCustom() bool {
 
 // ssrfDialContext：advanced_custom 渠道用的带 SSRF 复检的 DialContext（默认拨号器 + Control）。
 func ssrfDialContext(allowPrivate bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	d := &net.Dialer{Control: ssrfControlFor(allowPrivate)}
+	d := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   ssrfControlFor(allowPrivate),
+	}
 	return d.DialContext
 }
+
+var (
+	guardedTransportDenyPrivate  = NewUpstreamTransport(ssrfDialContext(false), nil)
+	guardedTransportAllowPrivate = NewUpstreamTransport(ssrfDialContext(true), nil)
+)
 
 // NewGuardedClient protects every dial and permits only same-origin redirects.
 // API/webhook bodies and arbitrary credential headers must not cross origins.
 func NewGuardedClient(timeout time.Duration, allowPrivate bool) *http.Client {
+	tr := guardedTransportDenyPrivate
+	if allowPrivate {
+		tr = guardedTransportAllowPrivate
+	}
 	return &http.Client{
 		Timeout:       timeout,
-		Transport:     &http.Transport{DialContext: ssrfDialContext(allowPrivate)},
+		Transport:     tr,
 		CheckRedirect: upstreamCheckRedirect,
 	}
 }

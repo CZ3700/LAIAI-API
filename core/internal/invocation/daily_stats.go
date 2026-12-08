@@ -34,12 +34,7 @@ type dailyStatKey struct {
 	model string
 }
 
-// AggregateDailyStats folds a batch of invocations into sorted daily rollup rows.
-func AggregateDailyStats(batch []*Invocation) []UsageDailyStat {
-	if len(batch) == 0 {
-		return nil
-	}
-	acc := make(map[dailyStatKey]*UsageDailyStat, len(batch))
+func foldDailyStatsInto(acc map[dailyStatKey]*UsageDailyStat, batch []*Invocation) {
 	for _, inv := range batch {
 		if inv == nil {
 			continue
@@ -74,6 +69,9 @@ func AggregateDailyStats(batch []*Invocation) []UsageDailyStat {
 		row.ReasoningTokens += inv.ReasoningTokens
 		row.CostUSD = row.CostUSD.Add(inv.CostUSD)
 	}
+}
+
+func sortDailyStatMap(acc map[dailyStatKey]*UsageDailyStat) []UsageDailyStat {
 	if len(acc) == 0 {
 		return nil
 	}
@@ -93,9 +91,18 @@ func AggregateDailyStats(batch []*Invocation) []UsageDailyStat {
 	return out
 }
 
-// UpsertDailyStats accumulates daily rollups atomically across PostgreSQL and SQLite.
-func UpsertDailyStats(db *gorm.DB, batch []*Invocation) error {
-	rows := AggregateDailyStats(batch)
+// AggregateDailyStats folds a batch of invocations into sorted daily rollup rows.
+func AggregateDailyStats(batch []*Invocation) []UsageDailyStat {
+	if len(batch) == 0 {
+		return nil
+	}
+	acc := make(map[dailyStatKey]*UsageDailyStat, len(batch))
+	foldDailyStatsInto(acc, batch)
+	return sortDailyStatMap(acc)
+}
+
+// UpsertDailyStatRows persists pre-aggregated daily rollup rows atomically.
+func UpsertDailyStatRows(db *gorm.DB, rows []UsageDailyStat) error {
 	if len(rows) == 0 || db == nil {
 		return nil
 	}
@@ -115,6 +122,11 @@ func UpsertDailyStats(db *gorm.DB, batch []*Invocation) error {
 		return fmt.Errorf("invocation: upsert daily stats: %w", err)
 	}
 	return nil
+}
+
+// UpsertDailyStats accumulates daily rollups atomically across PostgreSQL and SQLite.
+func UpsertDailyStats(db *gorm.DB, batch []*Invocation) error {
+	return UpsertDailyStatRows(db, AggregateDailyStats(batch))
 }
 
 func isMissingDailyStatsTable(err error) bool {

@@ -3,6 +3,7 @@
 package server
 
 import (
+	"cmp"
 	"log/slog"
 	"net/http"
 	"os"
@@ -46,11 +47,20 @@ type Options struct {
 	// TrustedProxies（指令 P1-2）：可信反代 CIDR/IP。空 = 私网段默认；["none"] = 不信任任何代理头。
 	// ClientIP 是 keyGate IP 白名单/认证限流/审计 IP 的共同口径。
 	TrustedProxies []string
+
+	// 多服务角色与长流并发治理（性能优化方案）：Role 空值等效 "all"（零回归兼容现有调用方）。
+	Role                     string
+	MaxInflightRequests      int
+	ChannelMaxConcurrent     int
+	StreamMaxDuration        time.Duration
+	UpstreamFirstByteTimeout time.Duration
+	StreamChunkIdleTimeout   time.Duration
 }
 
 type Server struct {
 	db                   *gorm.DB
 	readDB               *gorm.DB // 只读副本（规模化）；nil 时 readOnly() 回退主 db。仅非金钱分析读用。
+	role                 string
 	secret               []byte
 	adminToken           []byte
 	keyring              *crypto.Keyring
@@ -121,8 +131,12 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 	if authBurst == 0 {
 		authBurst = 5 // 生产默认：5 突发 + 1/秒补充
 	}
+	role := normalizeServiceRole(opts.Role)
+	servesGateway := role == "all" || role == "gateway"
+	servesAdmin := role == "all" || role == "admin"
+
 	s := &Server{
-		db: db, readDB: opts.ReadDB, secret: opts.AuthSecret,
+		db: db, readDB: opts.ReadDB, role: role, secret: opts.AuthSecret,
 		adminToken: opts.AdminToken, keyring: opts.Keyring,
 		authLimiter:         newIPLimiter(rate.Every(time.Second), authBurst),
 		twofaLimiter:        newIPLimiter(rate.Every(time.Second), authBurst), // 与 auth 同档（生产默认 5）；测试设大值绕开
@@ -158,10 +172,12 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		_ = r.SetTrustedProxies(nil)
 	}
 
-	// relay 实例先建（admin 渠道测试 + 数据面共用）；keyring 缺失则两者一并禁用
+	// relay 实例先建（admin 渠道测试与 gateway 数据面共用）；worker-only 角色无需实例化
 	var rl *relay.Relay
-	if opts.Keyring != nil {
+	if opts.Keyring != nil && (servesGateway || servesAdmin) {
 		rl = relay.New(db, opts.Keyring, opts.Recorder, log.With("component", "relay"))
+		rl.ConfigureConcurrency(opts.ChannelMaxConcurrent)
+		rl.ConfigureTimeouts(opts.StreamMaxDuration, opts.UpstreamFirstByteTimeout, opts.StreamChunkIdleTimeout)
 		rl.UseRedisRateLimiter(opts.RedisRateLimiter)    // 非 nil 才接入；nil 退化进程内限流
 		rl.SubscribeInvalidations(opts.RedisRateLimiter) // 跨实例热读缓存失效（同一 Redis 客户端复用）
 		s.relay = rl
@@ -182,14 +198,19 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 	s.notify.EnableWake()
 
 	r.GET("/healthz", s.healthz)
-	r.GET("/v1/balance", echoTraceHeaders(), s.getTokenBalance)
-	r.GET("/v1/user/balance", echoTraceHeaders(), s.getUserBalance)
-	r.GET("/v1/models", echoTraceHeaders(), s.listPricedModels)
-	r.GET("/v1beta/models", echoTraceHeaders(), s.listPricedModels)
-	r.GET("/api/v3/models", echoTraceHeaders(), s.listPricedModels)
+	r.GET("/readyz", s.readyz)
+	inflightGuard := maxInflightMiddleware(opts.MaxInflightRequests)
+	if servesGateway {
+		r.GET("/v1/balance", echoTraceHeaders(), s.getTokenBalance)
+		r.GET("/v1/user/balance", echoTraceHeaders(), s.getUserBalance)
+		r.GET("/v1/models", echoTraceHeaders(), s.listPricedModels)
+		r.GET("/v1beta/models", echoTraceHeaders(), s.listPricedModels)
+		r.GET("/api/v3/models", echoTraceHeaders(), s.listPricedModels)
+	}
 
-	api := r.Group("/api")
-	api.Use(bodyLimit(controlPlaneBodyLimit)) // 控制面体上限（审查 M2）
+	if servesAdmin {
+		api := r.Group("/api")
+		api.Use(bodyLimit(controlPlaneBodyLimit)) // 控制面体上限（审查 M2）
 	{
 		// 认证端点限流（审查 H1）：挡暴力破解 + Argon2 内存放大
 		api.POST("/auth/register", s.authRateLimit(), s.register)
@@ -354,13 +375,17 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 				su.GET("/payment-channels/route-preview", s.adminPaymentRoutePreview)
 			}
 		}
+		}
 	}
 
-	// Relay 数据面（M1 暂驻 core 进程，M2/M3 拆独立二进制）
-	if rl != nil {
+	// Relay 数据面：仅 servesGateway 时挂载（gateway / all）
+	if servesGateway && rl != nil {
 		// 客户端可观测性头透传（DevEx 承诺）：x-trace-id / x-user-id / x-agent-name 原样回显到响应头，
 		// 客户端据此把自己的 trace 与我方 X-Request-Id 对齐。中间件挂在 relay 路由组，不动各 handler。
 		rg := r.Group("", echoTraceHeaders())
+		if inflightGuard != nil {
+			rg.Use(inflightGuard)
+		}
 		rg.POST("/v1/chat/completions", rl.HandleChatCompletions)
 		// 国内与各厂商原生兼容入站端点：火山方舟 /api/v3、Anthropic /v1/messages、Google Gemini /v1 & /v1beta
 		rg.POST("/api/v3/chat/completions", rl.HandleChatCompletions)
@@ -401,6 +426,12 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		// Handle Google /v1/models/{model}:generateContent without colliding with static GET /v1/models
 		r.NoRoute(echoTraceHeaders(), func(c *gin.Context) {
 			if c.Request.Method == http.MethodPost && strings.HasPrefix(c.Request.URL.Path, "/v1/models/") {
+				if inflightGuard != nil {
+					inflightGuard(c)
+					if c.IsAborted() {
+						return
+					}
+				}
 				rl.HandleGeminiNative(c)
 				return
 			}
@@ -426,6 +457,9 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		}
 		// 数据面体上限（P0-2）：与 relay 各端点 io.LimitReader 同一上限，超限 413
 		vg := r.Group("", bodyLimit(relay.MaxRequestBodySize))
+		if inflightGuard != nil {
+			vg.Use(inflightGuard)
+		}
 		// Seedance / 火山方舟原生异步视频任务入站（/api/v3/contents/generations/tasks）
 		vg.POST("/api/v3/contents/generations/tasks", ts.HandleArkNativeCreate)
 		vg.GET("/api/v3/contents/generations/tasks", ts.HandleArkNativeList)
@@ -494,9 +528,60 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 	}
 	s.wireTaskAssetConverter(s.taskService)
 
-	s.registerV1CompatRoutes(r)
+	if servesAdmin {
+		s.registerV1CompatRoutes(r)
+	}
 
 	return r, s
+}
+
+func normalizeServiceRole(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "gateway", "admin", "worker":
+		return strings.ToLower(strings.TrimSpace(role))
+	default:
+		return "all"
+	}
+}
+
+func maxInflightMiddleware(limit int) gin.HandlerFunc {
+	if limit <= 0 {
+		return nil
+	}
+	var cur atomic.Int64
+	limit64 := int64(limit)
+	return func(c *gin.Context) {
+		for {
+			v := cur.Load()
+			if v >= limit64 {
+				c.Header("Retry-After", "1")
+				c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+					"error": gin.H{
+						"message": "server busy: max inflight requests exceeded",
+						"type":    "rate_limit_error",
+					},
+				})
+				return
+			}
+			if cur.CompareAndSwap(v, v+1) {
+				defer cur.Add(-1)
+				c.Next()
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) readyz(c *gin.Context) {
+	sqlDB, err := s.db.DB()
+	if err == nil {
+		err = sqlDB.PingContext(c.Request.Context())
+	}
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "db": "down"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ready", "role": cmp.Or(s.role, "all")})
 }
 
 func (s *Server) healthz(c *gin.Context) {

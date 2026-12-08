@@ -111,6 +111,7 @@ func (r *Relay) SubscribeInvalidations(cli *redis.Client) {
 	}
 	r.invRedis = cli
 	r.invStop = make(chan struct{})
+	r.aff.startAsync(cli)
 	sub := cli.Subscribe(context.Background(), cacheInvalidateChannel)
 	go func() {
 		ch := sub.Channel()
@@ -135,6 +136,7 @@ func (r *Relay) SubscribeInvalidations(cli *redis.Client) {
 
 // StopInvalidations 优雅停机时关闭订阅 goroutine（可选）。
 func (r *Relay) StopInvalidations() {
+	r.aff.stopAsync()
 	if r.invStop != nil {
 		close(r.invStop)
 		r.invStop = nil

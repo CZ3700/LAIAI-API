@@ -16,6 +16,7 @@ package invocation
 
 import (
 	"log/slog"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -95,45 +96,79 @@ type Invocation struct {
 func (Invocation) TableName() string { return "invocations" }
 
 const (
-	defaultBuffer = 4096
-	batchSize     = 64
-	flushInterval = 250 * time.Millisecond
+	defaultBuffer           = 4096
+	pgTotalBuffer           = 32768
+	batchSize               = 64
+	pgBatchSize             = 256
+	flushInterval           = 250 * time.Millisecond
+	dailyStatsFlushInterval = time.Second
 )
 
-// Recorder：异步批量写入器。单 worker 顺序消费，批量 INSERT；
+type recorderShard struct {
+	ch chan *Invocation
+}
+
+// Recorder：无锁热路径异步批量写入器。PostgreSQL 下按多核分片并行批量 INSERT，
+// usage_daily_stats 在内存中合并后由独立聚合协程每 1s 批量 Upsert，避免多分片行锁争用。
 // 写库失败只告警不重试（元数据尽力而为；计费事实源是 journal，不依赖本表）。
 type Recorder struct {
-	db      *gorm.DB
-	log     *slog.Logger
-	ch      chan *Invocation
-	wg      sync.WaitGroup
-	dropped atomic.Int64
-	mu      sync.RWMutex // 保护 closed 并使「向 ch 发送」与「close(ch)」互斥（防关停期 send-on-closed panic）
-	closed  bool
+	db       *gorm.DB
+	log      *slog.Logger
+	shards   []recorderShard
+	batchSz  int
+	seq      atomic.Uint64
+	closing  atomic.Bool
+	inFlight atomic.Int64
+	wg       sync.WaitGroup
+	dropped  atomic.Int64
+
+	dailyMu       sync.Mutex
+	dailyPending  map[dailyStatKey]*UsageDailyStat
+	dailyStop     chan struct{}
+	dailyStopOnce sync.Once
+	dailyWG       sync.WaitGroup
 }
 
 func NewRecorder(db *gorm.DB, log *slog.Logger) *Recorder {
-	r := &Recorder{
-		db:  db,
-		log: log.With("component", "invocation"),
-		ch:  make(chan *Invocation, defaultBuffer),
+	numShards := 1
+	bufPerShard := defaultBuffer
+	bSize := batchSize
+	if db != nil && db.Dialector.Name() == "postgres" {
+		numShards = min(max(runtime.GOMAXPROCS(0)/2, 2), 8)
+		bufPerShard = max(512, pgTotalBuffer/numShards)
+		bSize = pgBatchSize
 	}
-	r.wg.Add(1)
-	go r.worker()
+	r := &Recorder{
+		db:           db,
+		log:          log.With("component", "invocation"),
+		shards:       make([]recorderShard, numShards),
+		batchSz:      bSize,
+		dailyPending: make(map[dailyStatKey]*UsageDailyStat, 64),
+		dailyStop:    make(chan struct{}),
+	}
+	r.dailyWG.Add(1)
+	go r.dailyWorker(r.dailyStop)
+	for i := range r.shards {
+		r.shards[i].ch = make(chan *Invocation, bufPerShard)
+		r.wg.Add(1)
+		go r.worker(&r.shards[i])
+	}
 	return r
 }
 
-// Record 非阻塞投递。队列满 → 丢弃 + 计数告警（绝不阻塞 relay 热路径）。
-// 持 RLock 做「检查 closed + 发送」一体化：与 Close 的 Lock 互斥，杜绝 check-then-send 间隙里
-// Close 抢先 close(ch) 导致的 send-on-closed panic。发送是非阻塞 select，RLock 只持极短一瞬。
+// Record 无锁非阻塞投递。队列满 → 丢弃 + 计数告警（绝不阻塞 relay 热路径）。
 func (r *Recorder) Record(inv *Invocation) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if r.closed {
+	if r == nil || inv == nil || len(r.shards) == 0 || r.closing.Load() {
 		return
 	}
+	r.inFlight.Add(1)
+	defer r.inFlight.Add(-1)
+	if r.closing.Load() {
+		return
+	}
+	idx := r.seq.Add(1) % uint64(len(r.shards))
 	select {
-	case r.ch <- inv:
+	case r.shards[idx].ch <- inv:
 	default:
 		if n := r.dropped.Add(1); n%100 == 1 {
 			r.log.Warn("invocation queue full, records dropped", "total_dropped", n)
@@ -144,24 +179,75 @@ func (r *Recorder) Record(inv *Invocation) {
 // Dropped 返回累计丢弃数（暴露给指标）。
 func (r *Recorder) Dropped() int64 { return r.dropped.Load() }
 
-// Close 停止接收并排空队列（优雅停机路径调用；幂等）。
-// 持 Lock 置 closed 并 close(ch)，与 Record 的 RLock 互斥；释放锁后再 wg.Wait 排空（worker 不取此锁，
-// 不必在锁内等待）。
+// Close 停止接收、排空所有分片队列并同步落盘全部内存日统计（优雅停机路径调用；幂等）。
 func (r *Recorder) Close() {
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
+	if r == nil {
 		return
 	}
-	r.closed = true
-	close(r.ch)
-	r.mu.Unlock()
+	if r.closing.CompareAndSwap(false, true) {
+		for r.inFlight.Load() > 0 {
+			runtime.Gosched()
+		}
+		for i := range r.shards {
+			close(r.shards[i].ch)
+		}
+	}
 	r.wg.Wait()
+	r.dailyStopOnce.Do(func() {
+		if r.dailyStop != nil {
+			close(r.dailyStop)
+		}
+	})
+	r.dailyWG.Wait()
 }
 
-func (r *Recorder) worker() {
+func (r *Recorder) accumulateDailyStats(batch []*Invocation) {
+	if len(batch) == 0 {
+		return
+	}
+	r.dailyMu.Lock()
+	if r.dailyPending == nil {
+		r.dailyPending = make(map[dailyStatKey]*UsageDailyStat, len(batch))
+	}
+	foldDailyStatsInto(r.dailyPending, batch)
+	r.dailyMu.Unlock()
+}
+
+func (r *Recorder) flushDailyStats() {
+	r.dailyMu.Lock()
+	if len(r.dailyPending) == 0 {
+		r.dailyMu.Unlock()
+		return
+	}
+	snapshot := r.dailyPending
+	r.dailyPending = make(map[dailyStatKey]*UsageDailyStat, min(len(snapshot), 256))
+	r.dailyMu.Unlock()
+
+	rows := sortDailyStatMap(snapshot)
+	if err := UpsertDailyStatRows(r.db, rows); err != nil && !isMissingDailyStatsTable(err) {
+		r.log.Warn("invocation daily stats rollup failed", "rows", len(rows), "err", err)
+	}
+}
+
+func (r *Recorder) dailyWorker(stopCh <-chan struct{}) {
+	defer r.dailyWG.Done()
+	ticker := time.NewTicker(dailyStatsFlushInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			r.flushDailyStats()
+		case <-stopCh:
+			r.flushDailyStats()
+			return
+		}
+	}
+}
+
+func (r *Recorder) worker(sh *recorderShard) {
 	defer r.wg.Done()
-	batch := make([]*Invocation, 0, batchSize)
+	batch := make([]*Invocation, 0, r.batchSz)
 	ticker := time.NewTicker(flushInterval)
 	defer ticker.Stop()
 
@@ -169,22 +255,22 @@ func (r *Recorder) worker() {
 		if len(batch) == 0 {
 			return
 		}
-		if err := r.db.CreateInBatches(batch, batchSize).Error; err != nil {
+		if err := r.db.CreateInBatches(batch, r.batchSz).Error; err != nil {
 			r.log.Error("invocation batch insert failed", "count", len(batch), "err", err)
-		} else if err := UpsertDailyStats(r.db, batch); err != nil && !isMissingDailyStatsTable(err) {
-			r.log.Warn("invocation daily stats rollup failed", "count", len(batch), "err", err)
+		} else {
+			r.accumulateDailyStats(batch)
 		}
 		batch = batch[:0]
 	}
 	for {
 		select {
-		case inv, ok := <-r.ch:
+		case inv, ok := <-sh.ch:
 			if !ok {
 				flush()
 				return
 			}
 			batch = append(batch, inv)
-			if len(batch) >= batchSize {
+			if len(batch) >= r.batchSz {
 				flush()
 			}
 		case <-ticker.C:

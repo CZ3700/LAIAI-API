@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/laiai/laiai-next/core/internal/crypto"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
@@ -50,6 +51,7 @@ type ChannelSubTargetMeta struct {
 	Rate             decimal.Decimal
 	RPMLimit         int
 	ModelMappingJSON string
+	plainAPIKey      string
 }
 
 // GroupMeta holds normalized group_ratios metadata for access checks and display.
@@ -76,15 +78,16 @@ type routedCandidate struct {
 }
 
 type routeSnapshot struct {
-	channels       []Channel
-	byGroupModel   map[routeGroupModelKey][]*routedCandidate
-	autoByModel    map[string][]*routedCandidate
-	byokByOrg      map[uint64][]*Channel
-	explicitGroups map[string]bool
-	groupsByName   map[string]GroupMeta
-	grantsByOrg    map[uint64]map[string]bool
-	orgGroups      map[uint64]string
-	excludeByCh    map[uint64]map[string]bool
+	channels        []Channel
+	autoDisabledIDs []uint64
+	byGroupModel    map[routeGroupModelKey][]*routedCandidate
+	autoByModel     map[string][]*routedCandidate
+	byokByOrg       map[uint64][]*Channel
+	explicitGroups  map[string]bool
+	groupsByName    map[string]GroupMeta
+	grantsByOrg     map[uint64]map[string]bool
+	orgGroups       map[uint64]string
+	excludeByCh     map[uint64]map[string]bool
 }
 
 func mapCompatProviderToRelay(p string) string {
@@ -141,17 +144,38 @@ func isIgnorableSchemaErr(err error) bool {
 
 func (r *Relay) cachedRouteSnapshot() (*routeSnapshot, error) {
 	if r.routeSnap == nil {
-		return loadRouteSnapshot(r.DB)
+		snap, err := loadRouteSnapshotWithKeyring(r.DB, r.Keyring)
+		if err == nil && snap != nil {
+			r.syncAutoDisabled(snap.autoDisabledIDs)
+		}
+		return snap, err
 	}
 	return r.routeSnap.getOrLoad(func() (*routeSnapshot, error) {
-		return loadRouteSnapshot(r.DB)
+		snap, err := loadRouteSnapshotWithKeyring(r.DB, r.Keyring)
+		if err == nil && snap != nil {
+			r.syncAutoDisabled(snap.autoDisabledIDs)
+		}
+		return snap, err
 	})
 }
 
 func loadRouteSnapshot(db *gorm.DB) (*routeSnapshot, error) {
-	var chs []Channel
-	if err := db.Where("status = 1").Order("priority DESC, id ASC").Find(&chs).Error; err != nil {
+	return loadRouteSnapshotWithKeyring(db, nil)
+}
+
+func loadRouteSnapshotWithKeyring(db *gorm.DB, kr *crypto.Keyring) (*routeSnapshot, error) {
+	var allChs []Channel
+	if err := db.Where("status IN (1, 2)").Order("priority DESC, id ASC").Find(&allChs).Error; err != nil {
 		return nil, err
+	}
+	chs := make([]Channel, 0, len(allChs))
+	var disabledIDs []uint64
+	for _, ch := range allChs {
+		if ch.Status == 2 {
+			disabledIDs = append(disabledIDs, ch.ID)
+			continue
+		}
+		chs = append(chs, ch)
 	}
 	var creds []ChannelCredential
 	if err := db.Where("status = ?", CredentialActive).Order("channel_id, id").Find(&creds).Error; err != nil {
@@ -159,6 +183,11 @@ func loadRouteSnapshot(db *gorm.DB) (*routeSnapshot, error) {
 	}
 	credByCh := make(map[uint64][]ChannelCredential, len(chs))
 	for _, c := range creds {
+		if kr != nil && c.CredentialEnc != "" {
+			if p, err := kr.Decrypt(c.CredentialEnc); err == nil {
+				c.plainCred = p
+			}
+		}
 		credByCh[c.ChannelID] = append(credByCh[c.ChannelID], c)
 	}
 
@@ -226,6 +255,12 @@ func loadRouteSnapshot(db *gorm.DB) (*routeSnapshot, error) {
 			if row.Rate > 0 {
 				rate = decimal.NewFromFloat(row.Rate)
 			}
+			plainSubKey := ""
+			if kr != nil && row.APIKeyEnc != "" {
+				if p, err := kr.Decrypt(row.APIKeyEnc); err == nil {
+					plainSubKey = p
+				}
+			}
 			subTargetsByCh[row.ChannelID] = append(subTargetsByCh[row.ChannelID], ChannelSubTargetMeta{
 				ChannelID:        row.ChannelID,
 				ConfigID:         row.ConfigID,
@@ -237,6 +272,7 @@ func loadRouteSnapshot(db *gorm.DB) (*routeSnapshot, error) {
 				Rate:             rate,
 				RPMLimit:         row.RPMLimit,
 				ModelMappingJSON: row.ModelMappingJSON,
+				plainAPIKey:      plainSubKey,
 			})
 		}
 	} else if !isIgnorableSchemaErr(err) {
@@ -315,15 +351,16 @@ func loadRouteSnapshot(db *gorm.DB) (*routeSnapshot, error) {
 	}
 
 	snap := &routeSnapshot{
-		channels:       chs,
-		byGroupModel:   make(map[routeGroupModelKey][]*routedCandidate),
-		autoByModel:    make(map[string][]*routedCandidate),
-		byokByOrg:      make(map[uint64][]*Channel),
-		explicitGroups: make(map[string]bool),
-		groupsByName:   groupsByName,
-		grantsByOrg:    grantsByOrg,
-		orgGroups:      orgGroups,
-		excludeByCh:    make(map[uint64]map[string]bool, len(chs)),
+		channels:        chs,
+		autoDisabledIDs: disabledIDs,
+		byGroupModel:    make(map[routeGroupModelKey][]*routedCandidate),
+		autoByModel:     make(map[string][]*routedCandidate),
+		byokByOrg:       make(map[uint64][]*Channel),
+		explicitGroups:  make(map[string]bool),
+		groupsByName:    groupsByName,
+		grantsByOrg:     grantsByOrg,
+		orgGroups:       orgGroups,
+		excludeByCh:     make(map[uint64]map[string]bool, len(chs)),
 	}
 
 	for i := range snap.channels {
@@ -332,6 +369,11 @@ func loadRouteSnapshot(db *gorm.DB) (*routeSnapshot, error) {
 		ch.modelRuleMap = modelsByCh[ch.ID]
 		ch.subTargets = subTargetsByCh[ch.ID]
 		ch.compile()
+		if kr != nil && ch.CredentialEnc != "" && ch.compiled != nil {
+			if p, err := kr.Decrypt(ch.CredentialEnc); err == nil {
+				ch.compiled.plainCred = p
+			}
+		}
 
 		if excl := strings.TrimSpace(ch.ExcludeUserGroupsCSV); excl != "" {
 			es := make(map[string]bool)
@@ -528,6 +570,17 @@ func hydrateSubTarget(base *Channel, sub ChannelSubTargetMeta, cand *routedCandi
 			clone.compile()
 		}
 	}
+	if sub.plainAPIKey != "" {
+		if clone.compiled == base.compiled && base.compiled != nil {
+			cc := *base.compiled
+			cc.plainCred = sub.plainAPIKey
+			clone.compiled = &cc
+		} else if clone.compiled != nil {
+			clone.compiled.plainCred = sub.plainAPIKey
+		} else {
+			clone.compiled = &compiledChannel{plainCred: sub.plainAPIKey}
+		}
+	}
 	return &clone
 }
 
@@ -632,9 +685,15 @@ func (r *Relay) pickCandidateWithPolicy(
 	if len(chs) == 0 {
 		return nil
 	}
+	weightFn := func(id uint64) float64 {
+		if c, ok := byChID[id]; ok {
+			return r.channelSelectionFactor(c.ch)
+		}
+		return r.healthFactor(id)
+	}
 	var chosen *Channel
 	if pref != nil && len(pref.order) > 0 {
-		chosen = pickByPrefOrder(chs, pref, r.healthFactor)
+		chosen = pickByPrefOrder(chs, pref, weightFn)
 	}
 	if chosen == nil && attempt == 0 && stickyChannelID != 0 {
 		for _, ch := range chs {
@@ -648,7 +707,7 @@ func (r *Relay) pickCandidateWithPolicy(
 		chosen = pickByPolicy(chs, r.channelStats(), model, policy)
 	}
 	if chosen == nil {
-		chosen = weightedPick(chs, r.healthFactor)
+		chosen = weightedPick(chs, weightFn)
 	}
 	if chosen == nil {
 		return nil

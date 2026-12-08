@@ -489,8 +489,26 @@ func buildForwardAwareRequest(
 	req map[string]any,
 	stream bool,
 ) (*http.Request, adapter, error) {
+	return buildForwardAwareRequestWithRaw(ctx, ch, fwd, credential, req, nil, stream)
+}
+
+func buildForwardAwareRequestWithRaw(
+	ctx context.Context,
+	ch *Channel,
+	fwd *forward.ResolvedForward,
+	credential string,
+	req map[string]any,
+	rawBody []byte,
+	stream bool,
+) (*http.Request, adapter, error) {
 	if fwd == nil {
 		ad := adapterForChannel(ch)
+		if len(rawBody) > 0 {
+			if oa, ok := ad.(openaiAdapter); ok {
+				upReq, err := oa.buildRequestRaw(ctx, ch, credential, rawBody, req, stream)
+				return upReq, ad, err
+			}
+		}
 		upReq, err := ad.buildRequest(ctx, ch, credential, req, stream)
 		return upReq, ad, err
 	}
@@ -501,7 +519,19 @@ func buildForwardAwareRequest(
 	if fwd.UpstreamPath != "" {
 		chCopy.UpstreamPath = fwd.UpstreamPath
 	}
-	upReq, err := ad.buildRequest(ctx, &chCopy, credential, req, stream)
+	var (
+		upReq *http.Request
+		err   error
+	)
+	if len(rawBody) > 0 {
+		if oa, ok := ad.(openaiAdapter); ok {
+			upReq, err = oa.buildRequestRaw(ctx, &chCopy, credential, rawBody, req, stream)
+		} else {
+			upReq, err = ad.buildRequest(ctx, &chCopy, credential, req, stream)
+		}
+	} else {
+		upReq, err = ad.buildRequest(ctx, &chCopy, credential, req, stream)
+	}
 	if err != nil {
 		return nil, ad, err
 	}

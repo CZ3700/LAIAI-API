@@ -96,7 +96,6 @@ func TestAffinityPickBYOKAndEviction(t *testing.T) {
 	r := &Relay{
 		Now:           now,
 		Log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
-		health:        map[uint64]float64{},
 		breakerStates: map[uint64]*breakerState{},
 	}
 	r.aff.init(now)

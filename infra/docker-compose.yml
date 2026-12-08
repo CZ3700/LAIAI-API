@@ -64,6 +64,19 @@ services:
       LAIAI_REDIS_ADDR: "redis:6379"
       LAIAI_REDIS_PASSWORD: ${REDIS_PASSWORD:?set in .env} # 跨实例限流连 redis（requirepass）
       LAIAI_LISTEN_ADDR: ":8080"
+      LAIAI_ROLE: ${LAIAI_ROLE:-all}
+      LAIAI_GOMEMLIMIT: ${LAIAI_GOMEMLIMIT:-auto}
+      LAIAI_GOGC: ${LAIAI_GOGC:-200}
+      LAIAI_STREAM_MAX_DURATION: ${LAIAI_STREAM_MAX_DURATION:-600s}
+      LAIAI_UPSTREAM_FIRST_BYTE_TIMEOUT: ${LAIAI_UPSTREAM_FIRST_BYTE_TIMEOUT:-120s}
+      LAIAI_STREAM_CHUNK_IDLE_TIMEOUT: ${LAIAI_STREAM_CHUNK_IDLE_TIMEOUT:-120s}
+      LAIAI_MAX_INFLIGHT_REQUESTS: ${LAIAI_MAX_INFLIGHT_REQUESTS:-0}
+      LAIAI_CHANNEL_MAX_CONCURRENT: ${LAIAI_CHANNEL_MAX_CONCURRENT:-0}
+      LAIAI_SHUTDOWN_GRACE: ${LAIAI_SHUTDOWN_GRACE:-45s}
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
     read_only: true
     tmpfs:
       - /tmp:size=512M
@@ -98,8 +111,14 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro # 配置可挂载；前端产物在镜像内（绝不 bind mount）
       - caddy-data:/data
       - caddy-config:/config
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
     environment:
       LAIAI_DOMAIN: ${LAIAI_DOMAIN:-:80}
+      LAIAI_GATEWAY_UPSTREAM: ${LAIAI_GATEWAY_UPSTREAM:-core}
+      LAIAI_ADMIN_UPSTREAM: ${LAIAI_ADMIN_UPSTREAM:-core}
     depends_on:
       - core
     networks: [laiai]

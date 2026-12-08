@@ -30,13 +30,154 @@ import (
 	"fmt"
 	"hash/fnv"
 	"strconv"
+	"sync"
 	"time"
+	"weak"
 
 	"github.com/laiai/laiai-next/core/internal/dberr"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+const (
+	orgMetaCacheTTL    = 60 * time.Second
+	orgMetaCacheShards = 16
+)
+
+type orgMetaKey struct {
+	dbPtr   weak.Pointer[sql.DB]
+	orgID   uint64
+	accType string
+}
+
+type orgMetaEntry struct {
+	shardCount int
+	accounts   map[int]uint64
+	expiresAt  time.Time
+}
+
+type orgMetaShard struct {
+	mu      sync.RWMutex
+	entries map[orgMetaKey]*orgMetaEntry
+}
+
+var orgMetaShards [orgMetaCacheShards]orgMetaShard
+
+func orgShardBucket(orgID uint64) *orgMetaShard {
+	return &orgMetaShards[orgID%orgMetaCacheShards]
+}
+
+func sqlDBFromGorm(tx *gorm.DB) *sql.DB {
+	if tx == nil {
+		return nil
+	}
+	sdb, err := tx.DB()
+	if err != nil {
+		return nil
+	}
+	return sdb
+}
+
+func getOrgMetaCached(tx *gorm.DB, orgID uint64, accType string) (int, uint64, bool) {
+	sdb := sqlDBFromGorm(tx)
+	if sdb == nil {
+		return 0, 0, false
+	}
+	sh := orgShardBucket(orgID)
+	key := orgMetaKey{dbPtr: weak.Make(sdb), orgID: orgID, accType: accType}
+	now := time.Now()
+
+	sh.mu.RLock()
+	e := sh.entries[key]
+	if e != nil && e.shardCount > 0 && now.Before(e.expiresAt) {
+		n := e.shardCount
+		var acc0 uint64
+		if n <= 1 && e.accounts != nil {
+			acc0 = e.accounts[0]
+		}
+		sh.mu.RUnlock()
+		return n, acc0, true
+	}
+	sh.mu.RUnlock()
+	return 0, 0, false
+}
+
+func getOrgShardAccountCached(tx *gorm.DB, orgID uint64, accType string, shard int) uint64 {
+	sdb := sqlDBFromGorm(tx)
+	if sdb == nil {
+		return 0
+	}
+	sh := orgShardBucket(orgID)
+	key := orgMetaKey{dbPtr: weak.Make(sdb), orgID: orgID, accType: accType}
+	now := time.Now()
+
+	sh.mu.RLock()
+	e := sh.entries[key]
+	if e != nil && now.Before(e.expiresAt) && e.accounts != nil {
+		id := e.accounts[shard]
+		sh.mu.RUnlock()
+		return id
+	}
+	sh.mu.RUnlock()
+	return 0
+}
+
+func putOrgMetaCached(tx *gorm.DB, orgID uint64, accType string, shardCount, shard int, accID uint64) {
+	sdb := sqlDBFromGorm(tx)
+	if sdb == nil || orgID == 0 || accType == "" {
+		return
+	}
+	sh := orgShardBucket(orgID)
+	key := orgMetaKey{dbPtr: weak.Make(sdb), orgID: orgID, accType: accType}
+	now := time.Now()
+
+	sh.mu.Lock()
+	if sh.entries == nil {
+		sh.entries = make(map[orgMetaKey]*orgMetaEntry)
+	}
+	if len(sh.entries) > 256 {
+		for k, v := range sh.entries {
+			if k.dbPtr.Value() == nil || !now.Before(v.expiresAt) {
+				delete(sh.entries, k)
+			}
+		}
+	}
+	e := sh.entries[key]
+	if e == nil || !now.Before(e.expiresAt) {
+		e = &orgMetaEntry{
+			shardCount: shardCount,
+			accounts:   make(map[int]uint64),
+			expiresAt:  now.Add(orgMetaCacheTTL),
+		}
+		sh.entries[key] = e
+	}
+	if shardCount > 0 {
+		e.shardCount = shardCount
+	}
+	if accID != 0 {
+		if e.accounts == nil {
+			e.accounts = make(map[int]uint64)
+		}
+		e.accounts[shard] = accID
+	}
+	sh.mu.Unlock()
+}
+
+// InvalidateOrgMetaCache removes cached shard/account metadata for orgID on db.
+func InvalidateOrgMetaCache(db *gorm.DB, orgID uint64) {
+	sdb := sqlDBFromGorm(db)
+	if sdb == nil || orgID == 0 {
+		return
+	}
+	sh := orgShardBucket(orgID)
+	wp := weak.Make(sdb)
+	sh.mu.Lock()
+	for _, typ := range []string{AccountUserCredit, AccountUserCommission, AccountOrgMargin, AccountPlatformRevenue} {
+		delete(sh.entries, orgMetaKey{dbPtr: wp, orgID: orgID, accType: typ})
+	}
+	sh.mu.Unlock()
+}
 
 // 账户类型
 const (
@@ -144,12 +285,14 @@ func ensureAccountAt(tx *gorm.DB, orgID uint64, accType string, shard int) (*Acc
 				return nil, cerr
 			}
 		} else {
+			putOrgMetaCached(tx, orgID, accType, 0, shard, acc.ID)
 			return acc, nil
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
+	putOrgMetaCached(tx, orgID, accType, 0, shard, acc.ID)
 	return acc, nil
 }
 
@@ -211,24 +354,48 @@ func shardOrder(primary, n int) []int {
 //
 // N<=1（缺省/未分片）→ 直接走 CreateHold，与现状逐字一致（零回归，不引入 SAVEPOINT 开销）。
 func CreateHoldSharded(tx *gorm.DB, orgID uint64, accType, shardKey string, in HoldInput) (*Hold, bool, error) {
-	n, err := shardCountFor(tx, orgID, accType)
-	if err != nil {
-		return nil, false, err
+	n, cachedAcc0, ok := getOrgMetaCached(tx, orgID, accType)
+	if !ok {
+		var err error
+		n, err = shardCountFor(tx, orgID, accType)
+		if err != nil {
+			return nil, false, err
+		}
+		putOrgMetaCached(tx, orgID, accType, n, 0, 0)
 	}
 	if n <= 1 {
+		if cachedAcc0 != 0 {
+			in.AccountID = cachedAcc0
+			h, already, herr := CreateHold(tx, in)
+			if herr == nil || !errors.Is(herr, ErrInsufficientBalance) {
+				return h, already, herr
+			}
+			// Guard against stale cached account_id: verify row exists; if missing, invalidate and fall through.
+			var existID uint64
+			if tx.Model(&Account{}).Select("id").Where("id = ?", cachedAcc0).Take(&existID).Error == nil && existID != 0 {
+				return nil, false, ErrInsufficientBalance
+			}
+			InvalidateOrgMetaCache(tx, orgID)
+		}
 		acc, e := ensureAccountAt(tx, orgID, accType, 0)
 		if e != nil {
 			return nil, false, e
 		}
+		putOrgMetaCached(tx, orgID, accType, n, 0, acc.ID)
 		in.AccountID = acc.ID
 		return CreateHold(tx, in)
 	}
 	for attempt, shard := range shardOrder(shardForKey(shardKey, n), n) {
-		acc, e := ensureAccountAt(tx, orgID, accType, shard)
-		if e != nil {
-			return nil, false, e
+		accID := getOrgShardAccountCached(tx, orgID, accType, shard)
+		if accID == 0 {
+			acc, e := ensureAccountAt(tx, orgID, accType, shard)
+			if e != nil {
+				return nil, false, e
+			}
+			accID = acc.ID
+			putOrgMetaCached(tx, orgID, accType, n, shard, accID)
 		}
-		in.AccountID = acc.ID
+		in.AccountID = accID
 		sp := "sp_" + strconv.Itoa(attempt) // 受控字符（绝不拼 shardKey）
 		if e := tx.SavePoint(sp).Error; e != nil {
 			return nil, false, e
@@ -414,20 +581,9 @@ func CreateHold(tx *gorm.DB, in HoldInput) (*Hold, bool, error) {
 	if in.IdempotencyKey == "" || in.AccountID == 0 || !in.Amount.IsPositive() {
 		return nil, false, fmt.Errorf("%w: idempotency_key/account_id/positive amount required", ErrInvalidInput)
 	}
-	// 幂等前置（P1-2）：已存在同键 hold → 直接返回首次结果，**不再做余额检查**。
-	// 否则重放会在期间可用余额下降时误报 ErrInsufficientBalance——但首次早已成功冻结，
-	// 重放本应原样返回首次结果（幂等契约），绝不能因后续余额变化翻盘。
-	existing := &Hold{}
-	switch err := tx.Where("idempotency_key = ?", in.IdempotencyKey).First(existing).Error; {
-	case err == nil:
-		return existing, true, nil
-	case !errors.Is(err, gorm.ErrRecordNotFound):
-		return nil, false, err
-	}
-	// 方案A（去 FOR UPDATE 行锁，乐观条件原子写）：先插 hold 行（UNIQUE(idempotency_key)
-	// 是并发幂等 tripwire，也是恒等式 B 的派生来源），再发条件冻结 UPDATE。
-	// 顺序理由：hold 行先落 → 并发同键重放在此处即被 UNIQUE 拦下，绝不会双重进入条件冻结；
-	// 若随后条件冻结失败（余额不足）返回 error → 同事务回滚把刚插的 hold 行一并撤销。
+	// 先借 UNIQUE(idempotency_key) 做单句 ON CONFLICT DO NOTHING 抢占插入（正常新请求零前置 SELECT）：
+	// 若 RowsAffected==0（幂等重放）再查库原样返回首次记录且不做余额校验；若插入后条件冻结失败（余额不足），
+	// 上层事务回滚（或 SAVEPOINT 回滚）会将刚插入的 hold 行一并撤销。
 	h := &Hold{
 		IdempotencyKey: in.IdempotencyKey,
 		AccountID:      in.AccountID,
@@ -436,13 +592,22 @@ func CreateHold(tx *gorm.DB, in HoldInput) (*Hold, bool, error) {
 		RefType:        in.RefType,
 		RefID:          in.RefID,
 	}
-	if err := tx.Create(h).Error; err != nil {
-		if isDuplicate(err) { // 并发竞态：前置查询后、Create 前被另一事务抢先插入 → 重读返回首次结果
+	res := tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "idempotency_key"}},
+		DoNothing: true,
+	}).Create(h)
+	if res.Error != nil {
+		if isDuplicate(res.Error) {
 			prior := &Hold{}
 			ferr := tx.Where("idempotency_key = ?", in.IdempotencyKey).First(prior).Error
 			return prior, true, ferr
 		}
-		return nil, false, err
+		return nil, false, res.Error
+	}
+	if res.RowsAffected == 0 {
+		prior := &Hold{}
+		ferr := tx.Where("idempotency_key = ?", in.IdempotencyKey).First(prior).Error
+		return prior, true, ferr
 	}
 	// 条件冻结：held += amount，守卫 available(=posted-held) >= amount。
 	// 守卫把 amount 折进算术（- ? >= 0）而非直接比较（>= ?）——见 applyBalanceDelta 注释（SQLite 方言）。
@@ -467,6 +632,13 @@ func Capture(tx *gorm.DB, holdID uint64, actual decimal.Decimal, reason string) 
 	if err != nil {
 		return nil, err
 	}
+	return captureLocked(tx, h, actual, reason)
+}
+
+func captureLocked(tx *gorm.DB, h *Hold, actual decimal.Decimal, reason string) (*JournalEntry, error) {
+	if actual.IsNegative() {
+		return nil, fmt.Errorf("%w: actual must be >= 0", ErrInvalidInput)
+	}
 	if h.Status != HoldActive {
 		return nil, ErrHoldNotActive
 	}
@@ -483,10 +655,18 @@ func Capture(tx *gorm.DB, holdID uint64, actual decimal.Decimal, reason string) 
 	if res.RowsAffected == 0 {
 		return nil, ErrHoldNotActive // 并发已抢走该 hold
 	}
-	// posted -= actual；held -= h.Amount（整笔 hold 解除，未用差额自动回到可用）。
-	// held 守卫 held-h.Amount>=0：把旧 setBalances 的 held 负值防御从「兜底」提为「强制前置守卫」。
-	n, err := applyBalanceDelta(tx, h.AccountID, actual.Neg(), h.Amount.Neg(),
-		"ROUND(held_amount - ?, 8) >= 0", h.Amount)
+	var (
+		n      int64
+		posted decimal.Decimal
+		err    error
+	)
+	if actual.IsPositive() && tx.Dialector.Name() == "postgres" {
+		n, posted, err = applyBalanceDeltaReturningPosted(tx, h.AccountID, actual.Neg(), h.Amount.Neg(),
+			"ROUND(held_amount - ?, 8) >= 0", h.Amount)
+	} else {
+		n, err = applyBalanceDelta(tx, h.AccountID, actual.Neg(), h.Amount.Neg(),
+			"ROUND(held_amount - ?, 8) >= 0", h.Amount)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -495,11 +675,12 @@ func Capture(tx *gorm.DB, holdID uint64, actual decimal.Decimal, reason string) 
 	}
 	var entry *JournalEntry
 	if actual.IsPositive() {
-		// 回读 posted 填 balance_after：本事务上一条 UPDATE 已持该账户行锁、并发写被挡到提交后，
-		// 故回读即结算后真实余额（精确）。绝不 UPDATE journal（红线4 append-only）。
-		posted, perr := readPosted(tx, h.AccountID)
-		if perr != nil {
-			return nil, perr
+		if tx.Dialector.Name() != "postgres" {
+			var perr error
+			posted, perr = readPosted(tx, h.AccountID)
+			if perr != nil {
+				return nil, perr
+			}
 		}
 		entry = &JournalEntry{
 			IdempotencyKey: fmt.Sprintf("capture:%d", h.ID), // hold 一次性，天然唯一
@@ -534,10 +715,10 @@ func SettleHoldExact(tx *gorm.DB, holdID uint64, actual decimal.Decimal, refType
 		return decimal.Zero, ErrHoldNotActive
 	}
 	if actual.LessThanOrEqual(h.Amount) {
-		_, err := Capture(tx, holdID, actual, reason)
+		_, err := captureLocked(tx, h, actual, reason)
 		return decimal.Zero, err
 	}
-	if _, err := Capture(tx, holdID, h.Amount, reason); err != nil {
+	if _, err := captureLocked(tx, h, h.Amount, reason); err != nil {
 		return decimal.Zero, err
 	}
 	overage := actual.Sub(h.Amount)
@@ -712,6 +893,43 @@ func lockHold(tx *gorm.DB, id uint64) (*Hold, error) {
 // 会强制 text→numeric 数值化，MySQL/SQLite 均得正确比较。直接比较形式在 MySQL 工作、SQLite 失效，
 // 是最隐蔽的护栏盲区，绝不可用。
 func applyBalanceDelta(tx *gorm.DB, accID uint64, postedDelta, heldDelta decimal.Decimal, guard string, guardArgs ...any) (int64, error) {
+	n, _, err := applyBalanceDeltaInternal(tx, accID, postedDelta, heldDelta, guard, false, guardArgs...)
+	return n, err
+}
+
+func applyBalanceDeltaReturningPosted(tx *gorm.DB, accID uint64, postedDelta, heldDelta decimal.Decimal, guard string, guardArgs ...any) (int64, decimal.Decimal, error) {
+	return applyBalanceDeltaInternal(tx, accID, postedDelta, heldDelta, guard, true, guardArgs...)
+}
+
+func applyBalanceDeltaInternal(tx *gorm.DB, accID uint64, postedDelta, heldDelta decimal.Decimal, guard string, returnPosted bool, guardArgs ...any) (int64, decimal.Decimal, error) {
+	if returnPosted && tx.Dialector.Name() == "postgres" && !postedDelta.IsZero() {
+		var sets []string
+		args := make([]any, 0, 4+len(guardArgs))
+		if !postedDelta.IsZero() {
+			sets = append(sets, "posted_balance = ROUND(posted_balance + ?, 8)")
+			args = append(args, postedDelta)
+		}
+		if !heldDelta.IsZero() {
+			sets = append(sets, "held_amount = ROUND(held_amount + ?, 8)")
+			args = append(args, heldDelta)
+		}
+		query := "UPDATE ledger_accounts SET " + sets[0]
+		if len(sets) == 2 {
+			query += ", " + sets[1]
+		}
+		query += " WHERE id = ?"
+		args = append(args, accID)
+		if guard != "" {
+			query += " AND (" + guard + ")"
+			args = append(args, guardArgs...)
+		}
+		query += " RETURNING posted_balance"
+		var out struct {
+			PostedBalance decimal.Decimal `gorm:"column:posted_balance"`
+		}
+		res := tx.Raw(query, args...).Scan(&out)
+		return res.RowsAffected, out.PostedBalance, res.Error
+	}
 	// ROUND(..,8) 把结果钳到货币精度（DECIMAL(20,8) 列契约）：MySQL 上对精确 DECIMAL 是恒等，
 	// SQLite 上把 NUMERIC 列的 REAL(float64) 运算噪声（如 9.995→9.995000000000001）钳回 8 位，
 	// 两方言存储口径一致（实为修掉旧 setBalances 时代 SQLite 存全精度、MySQL 存 8 位的隐性分叉）。
@@ -723,14 +941,14 @@ func applyBalanceDelta(tx *gorm.DB, accID uint64, postedDelta, heldDelta decimal
 		updates["held_amount"] = gorm.Expr("ROUND(held_amount + ?, 8)", heldDelta)
 	}
 	if len(updates) == 0 {
-		return 1, nil // 无余额变化（如 actual==0 的 capture 不动 posted）：视为成功 noop
+		return 1, decimal.Zero, nil // 无余额变化（如 actual==0 的 capture 不动 posted）：视为成功 noop
 	}
 	q := tx.Model(&Account{}).Where("id = ?", accID)
 	if guard != "" {
 		q = q.Where(guard, guardArgs...)
 	}
 	res := q.Updates(updates)
-	return res.RowsAffected, res.Error
+	return res.RowsAffected, decimal.Zero, res.Error
 }
 
 // readPosted 回读账户 posted_balance（填 capture 的 balance_after 锚点）。

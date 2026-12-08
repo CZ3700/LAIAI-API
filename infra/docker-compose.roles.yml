@@ -1,0 +1,116 @@
+# LAIAI-NEXT 多服务角色水平扩展 overlay —— 与 docker-compose.yml 叠加使用：
+#   docker compose -f docker-compose.yml -f docker-compose.roles.yml up -d --scale core=4 --scale core-worker=2
+#
+# 角色分工（单一镜像按 LAIAI_ROLE 拆分职责，互不干扰）：
+#   - core        (LAIAI_ROLE=gateway, 网络别名 core-gateway): 纯数据面转发、SSE 长连接、限流与快速计费
+#   - core-admin  (LAIAI_ROLE=admin): 控制台管理接口、鉴权、账本授信与配置热广播
+#   - core-worker (LAIAI_ROLE=worker): 异步视频任务 SKIP LOCKED 并发轮询、日志归档与账本对账
+services:
+  core:
+    stop_grace_period: 630s
+    environment:
+      LAIAI_ROLE: "gateway"
+      LAIAI_SHUTDOWN_GRACE: ${LAIAI_SHUTDOWN_GRACE:-615s}
+    networks:
+      laiai:
+        aliases:
+          - core-gateway
+
+  core-admin:
+    stop_grace_period: 60s
+    build:
+      context: ..
+      dockerfile: infra/core.Dockerfile
+      args:
+        GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
+    restart: unless-stopped
+    environment:
+      LAIAI_DSN: ${LAIAI_DSN:-postgres://laiai:${POSTGRES_PASSWORD:-}@postgres:5432/laiai?sslmode=disable}
+      LAIAI_AUTH_SECRET: ${LAIAI_AUTH_SECRET:?set in .env (>=32 chars)}
+      LAIAI_ADMIN_TOKEN: ${LAIAI_ADMIN_TOKEN:-}
+      LAIAI_DATA_KEYS: ${LAIAI_DATA_KEYS:-}
+      LAIAI_DATA_KEY_ACTIVE: ${LAIAI_DATA_KEY_ACTIVE:-}
+      LAIAI_INVOCATION_RETENTION_DAYS: ${LAIAI_INVOCATION_RETENTION_DAYS:-30}
+      LAIAI_TRUSTED_PROXIES: ${LAIAI_TRUSTED_PROXIES:-}
+      LAIAI_REDIS_ADDR: "redis:6379"
+      LAIAI_REDIS_PASSWORD: ${REDIS_PASSWORD:?set in .env}
+      LAIAI_LISTEN_ADDR: ":8080"
+      LAIAI_ROLE: "admin"
+      LAIAI_GOMEMLIMIT: ${LAIAI_ADMIN_GOMEMLIMIT:-2GiB}
+      LAIAI_GOGC: ${LAIAI_ADMIN_GOGC:-200}
+      LAIAI_SHUTDOWN_GRACE: 45s
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    read_only: true
+    tmpfs:
+      - /tmp:size=512M
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks: [laiai]
+
+  core-worker:
+    stop_grace_period: 90s
+    build:
+      context: ..
+      dockerfile: infra/core.Dockerfile
+      args:
+        GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
+    restart: unless-stopped
+    environment:
+      LAIAI_DSN: ${LAIAI_DSN:-postgres://laiai:${POSTGRES_PASSWORD:-}@postgres:5432/laiai?sslmode=disable}
+      LAIAI_AUTH_SECRET: ${LAIAI_AUTH_SECRET:?set in .env (>=32 chars)}
+      LAIAI_DATA_KEYS: ${LAIAI_DATA_KEYS:-}
+      LAIAI_DATA_KEY_ACTIVE: ${LAIAI_DATA_KEY_ACTIVE:-}
+      LAIAI_INVOCATION_RETENTION_DAYS: ${LAIAI_INVOCATION_RETENTION_DAYS:-30}
+      LAIAI_REDIS_ADDR: "redis:6379"
+      LAIAI_REDIS_PASSWORD: ${REDIS_PASSWORD:?set in .env}
+      LAIAI_LISTEN_ADDR: ":8080"
+      LAIAI_ROLE: "worker"
+      LAIAI_GOMEMLIMIT: ${LAIAI_WORKER_GOMEMLIMIT:-2GiB}
+      LAIAI_GOGC: ${LAIAI_WORKER_GOGC:-200}
+      LAIAI_STREAM_MAX_DURATION: ${LAIAI_STREAM_MAX_DURATION:-600s}
+      LAIAI_SHUTDOWN_GRACE: 60s
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    read_only: true
+    tmpfs:
+      - /tmp:size=512M
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks: [laiai]
+
+  caddy:
+    environment:
+      LAIAI_GATEWAY_UPSTREAM: "core-gateway"
+      LAIAI_ADMIN_UPSTREAM: "core-admin"
+    depends_on:
+      - core
+      - core-admin

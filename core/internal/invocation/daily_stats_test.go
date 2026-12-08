@@ -1,6 +1,10 @@
 package invocation
 
 import (
+	"fmt"
+	"io"
+	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -84,5 +88,68 @@ func TestUpsertDailyStatsAccumulatesAcrossFlushes(t *testing.T) {
 	}
 	if got.CostUSD.StringFixed(4) != "0.0200" {
 		t.Fatalf("cost_usd = %s, want 0.0200", got.CostUSD.String())
+	}
+}
+
+func TestRecorderLockFreeAndAsyncDailyStatsCoalescing(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if sqlDB, e := db.DB(); e == nil {
+		sqlDB.SetMaxOpenConns(1)
+	}
+	if err := db.Exec(testSchema).Error; err != nil {
+		t.Fatalf("schema: %v", err)
+	}
+
+	rec := NewRecorder(db, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ts := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	const workers = 16
+	const perWorker = 10
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(wid int) {
+			defer wg.Done()
+			for j := range perWorker {
+				rec.Record(&Invocation{
+					OrgID:            7,
+					APIKeyID:         1,
+					RequestID:        fmt.Sprintf("req-%d-%d", wid, j),
+					Model:            "gpt-4o",
+					Status:           StatusSuccess,
+					PromptTokens:     100,
+					CompletionTokens: 50,
+					CostUSD:          decimal.RequireFromString("0.01"),
+					CreatedAt:        ts,
+				})
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	// Close must drain all shard queues and flush aggregated daily stats cleanly (and be idempotent).
+	rec.Close()
+	rec.Close()
+
+	var invCount int64
+	if err := db.Model(&Invocation{}).Count(&invCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if invCount != workers*perWorker {
+		t.Fatalf("invocations count = %d, want %d", invCount, workers*perWorker)
+	}
+
+	var stat UsageDailyStat
+	if err := db.Where("stat_date = ? AND org_id = ? AND model = ?", "2026-12-08", 7, "gpt-4o").Take(&stat).Error; err != nil {
+		t.Fatalf("query daily stat: %v", err)
+	}
+	if stat.RequestCount != 160 || stat.SuccessCount != 160 || stat.PromptTokens != 16000 || stat.CompletionTokens != 8000 {
+		t.Fatalf("unexpected coalesced daily stat: %+v", stat)
+	}
+	if stat.CostUSD.StringFixed(4) != "1.6000" {
+		t.Fatalf("cost_usd = %s, want 1.6000", stat.CostUSD.String())
 	}
 }

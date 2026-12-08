@@ -5,18 +5,20 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -72,11 +74,19 @@ type Relay struct {
 	keyFailMu     sync.Mutex
 	keyFailCounts map[uint64]int
 
-	// 渠道健康分（内存态 EWMA，M2 收尾）：每次 attempt 终态喂 1.0/0.0，α=0.3。
+	// 渠道健康分（无锁 atomic.Uint64 EWMA，M2 收尾）：每次 attempt 终态喂 1.0/0.0，α=0.3。
 	// 作层内选路权重乘子（见 types.weightedPick），不影响 auto-disable 与计费。
 	// 重启乐观置满分（未知=1.0），与 failCounts 同保守哲学。
-	healthMu sync.Mutex
-	health   map[uint64]float64
+	health  sync.Map // uint64 -> *atomic.Uint64 (math.Float64bits)
+	frtEWMA sync.Map // uint64 -> *atomic.Uint64 (math.Float64bits of EWMA FRT ms)
+
+	// 自动禁用内存追踪与单渠道并发舱壁（消除每请求无效 UPDATE 写库，并隔离慢渠道堆积）。
+	autoDisabled                sync.Map // uint64 -> struct{}
+	channelInflight             sync.Map // uint64 -> *atomic.Int64
+	defaultChannelMaxConcurrent int
+	streamMaxDuration           time.Duration
+	upstreamFirstByteTimeout    time.Duration
+	streamChunkIdleTimeout      time.Duration
 
 	// 渠道熔断器（内存态，breaker.go）：连续 5xx/不可达 → 选路硬摘除 + 半开探活自愈。
 	// 重启清零（乐观），与健康分同哲学；语义见 breaker.go 文件头。
@@ -131,7 +141,7 @@ type Relay struct {
 	billingRules     *ttlCache[string, *resolvedBillingRule] // model → 绑定与多模态计费规则（45s）
 	billingRulesByID *ttlCache[uint64, *pricing.BillingRule] // rule_id → 计费规则（45s，按渠道单模型覆盖）
 	ratios           *ttlCache[ratioKey, decimal.Decimal]    // (org,group,model) → 最终倍率（45s）
-	keyAuth          *ttlCache[string, *identity.APIKey]     // key_hash → 鉴权身份热读缓存（5s）
+	keyAuth          *ttlCache[[32]byte, *identity.APIKey]   // sha256(key) → 鉴权身份热读缓存（5s）
 	usageCoalescer   *identity.KeyUsageCoalescer             // 无限额令牌异步合并写器（nil=同步单写）
 	Forward          *forward.Resolver                       // 数据驱动转发规则解析器（15s）
 	invRedis         *redis.Client                           // 跨实例失效 pub/sub（nil = 单实例 TTL 兜底）
@@ -176,8 +186,16 @@ func (r *Relay) clientFor(ch *Channel) *http.Client {
 		r.proxyClients[ch.Proxy] = r.Client // 缓存降级结果，避免反复解析
 		return r.Client
 	}
-	cl := NewUpstreamClient(upstreamTimeout)
-	cl.Transport = &http.Transport{Proxy: http.ProxyURL(pu)}
+	cl := NewUpstreamClient(0)
+	cl.Transport = NewUpstreamTransport(nil, http.ProxyURL(pu))
+	if len(r.proxyClients) >= maxCachedProxyClients {
+		for k, old := range r.proxyClients {
+			if old != nil && old != r.Client {
+				old.CloseIdleConnections()
+			}
+			delete(r.proxyClients, k)
+		}
+	}
 	r.proxyClients[ch.Proxy] = cl
 	return cl
 }
@@ -197,7 +215,7 @@ func (r *Relay) guardedClient(allowPrivate bool) *http.Client {
 	if cl, ok := r.ssrfClients[allowPrivate]; ok {
 		return cl
 	}
-	cl := NewGuardedClient(upstreamTimeout, allowPrivate)
+	cl := NewGuardedClient(0, allowPrivate)
 	r.ssrfClients[allowPrivate] = cl
 	return cl
 }
@@ -221,35 +239,202 @@ func (r *Relay) advancedAllowPrivate() bool {
 	return row.Value == "true"
 }
 
+func hashRatioKey(rk ratioKey) uint64 {
+	h := mixUint64(rk.org)
+	h ^= fnv1aString(rk.group)
+	h *= 1099511628211
+	h ^= fnv1aString(rk.model)
+	return h
+}
+
+func sfRatioKey(rk ratioKey) string {
+	return strconv.FormatUint(rk.org, 10) + ":" + rk.group + ":" + rk.model
+}
+
+func hashUint64Key(id uint64) uint64 { return mixUint64(id) }
+
+func sfUint64Key(id uint64) string { return strconv.FormatUint(id, 10) }
+
+func hashDigest32(d [32]byte) uint64 { return binary.LittleEndian.Uint64(d[:8]) }
+
+func sfDigest32(d [32]byte) string { return string(d[:]) }
+
 func New(db *gorm.DB, kr *crypto.Keyring, rec *invocation.Recorder, log *slog.Logger) *Relay {
 	now := time.Now
 	r := &Relay{
 		DB:            db,
 		Keyring:       kr,
-		Client:        NewUpstreamClient(upstreamTimeout),
+		Client:        NewUpstreamClient(0),
 		Log:           log,
 		Rec:           rec,
 		Now:           now,
 		failCounts:    map[uint64]int{},
 		keyFailCounts: map[uint64]int{},
-		health:        map[uint64]float64{},
 		breakerStates: map[uint64]*breakerState{},
 		suggested:     map[uint64]bool{},
 		rateWindows:   map[string]*rateWindow{},
 		tpmWindows:    map[string]*tpmWindow{},
 		// 热读缓存 TTL：渠道快照短(8s，禁用/重启用要较快跟随)；价目/倍率长(45s，纯运营低频改)。
-		channels:         newSnapCache[[]Channel](8*time.Second, now),
-		routeSnap:        newSnapCache[*routeSnapshot](8*time.Second, now),
-		prices:           newTTLCache[string, *ModelPrice](45*time.Second, now),
-		billingRules:     newTTLCache[string, *resolvedBillingRule](45*time.Second, now),
-		billingRulesByID: newTTLCache[uint64, *pricing.BillingRule](45*time.Second, now),
-		ratios:           newTTLCache[ratioKey, decimal.Decimal](45*time.Second, now),
-		keyAuth:          newTTLCache[string, *identity.APIKey](5*time.Second, now),
+		channels:                 newSnapCache[[]Channel](8*time.Second, now),
+		routeSnap:                newSnapCache[*routeSnapshot](8*time.Second, now),
+		prices:                   newTTLCacheWithHash[string, *ModelPrice](45*time.Second, now, fnv1aString, nil),
+		billingRules:             newTTLCacheWithHash[string, *resolvedBillingRule](45*time.Second, now, fnv1aString, nil),
+		billingRulesByID:         newTTLCacheWithHash[uint64, *pricing.BillingRule](45*time.Second, now, hashUint64Key, sfUint64Key),
+		ratios:                   newTTLCacheWithHash[ratioKey, decimal.Decimal](45*time.Second, now, hashRatioKey, sfRatioKey),
+		keyAuth:          newTTLCacheWithHash[[32]byte, *identity.APIKey](5*time.Second, now, hashDigest32, sfDigest32),
 		Forward:          forward.NewResolver(15 * time.Second),
 	}
 	r.aff.init(now)
-	r.rehydrateSuggested() // 启动回填禁用建议内存 set（对抗 review：重启后成功请求才能清陈旧建议）
+	r.rehydrateSuggested() // 启动回填禁用建议与自动禁用集合（对抗 review）
 	return r
+}
+
+// ConfigureConcurrency sets the fallback per-channel inflight concurrency limit.
+func (r *Relay) ConfigureConcurrency(defaultChannelMaxConcurrent int) {
+	if r == nil || defaultChannelMaxConcurrent < 0 {
+		return
+	}
+	r.defaultChannelMaxConcurrent = defaultChannelMaxConcurrent
+}
+
+// ConfigureTimeouts configures streaming max duration, first-byte timeout, and chunk idle timeout.
+func (r *Relay) ConfigureTimeouts(streamMax, firstByte, chunkIdle time.Duration) {
+	if r == nil {
+		return
+	}
+	if streamMax > 0 {
+		r.streamMaxDuration = streamMax
+	}
+	if firstByte > 0 {
+		r.upstreamFirstByteTimeout = firstByte
+	}
+	if chunkIdle > 0 {
+		r.streamChunkIdleTimeout = chunkIdle
+	}
+}
+
+func (r *Relay) inflightCounter(channelID uint64) *atomic.Int64 {
+	if v, ok := r.channelInflight.Load(channelID); ok {
+		return v.(*atomic.Int64)
+	}
+	actual, _ := r.channelInflight.LoadOrStore(channelID, new(atomic.Int64))
+	return actual.(*atomic.Int64)
+}
+
+func (r *Relay) channelInflightCount(channelID uint64) int64 {
+	if r == nil || channelID == 0 {
+		return 0
+	}
+	if v, ok := r.channelInflight.Load(channelID); ok {
+		return max(int64(0), v.(*atomic.Int64).Load())
+	}
+	return 0
+}
+
+func (r *Relay) tryAcquireChannelSlot(ch *Channel) (func(), bool) {
+	if r == nil || ch == nil || ch.ID == 0 {
+		return func() {}, true
+	}
+	limit := ch.EffectiveMaxConcurrent(r.defaultChannelMaxConcurrent)
+	ctr := r.inflightCounter(ch.ID)
+	for {
+		cur := ctr.Load()
+		if limit > 0 && cur >= int64(limit) {
+			return nil, false
+		}
+		if ctr.CompareAndSwap(cur, cur+1) {
+			var once sync.Once
+			return func() { once.Do(func() { ctr.Add(-1) }) }, true
+		}
+	}
+}
+
+const (
+	frtEWMAAlpha        = 0.25
+	frtHealthyThreshold = 1000.0 // <= 1s 首包延迟不降权
+	frtDecayScaleMs     = 5000.0 // 超出阈值后按 1/(1+excess/5000ms) 平滑衰减
+	frtFactorFloor      = 0.25   // 最低保底权重，防止慢渠道被彻底饿死
+)
+
+func (r *Relay) observeFRT(channelID uint64, frtMs float64) {
+	if r == nil || channelID == 0 || frtMs < 0 {
+		return
+	}
+	var ptr *atomic.Uint64
+	if v, found := r.frtEWMA.Load(channelID); found {
+		ptr = v.(*atomic.Uint64)
+	} else {
+		fresh := new(atomic.Uint64)
+		fresh.Store(math.Float64bits(frtMs))
+		actual, loaded := r.frtEWMA.LoadOrStore(channelID, fresh)
+		if !loaded {
+			return
+		}
+		ptr = actual.(*atomic.Uint64)
+	}
+	for {
+		oldBits := ptr.Load()
+		old := math.Float64frombits(oldBits)
+		next := frtEWMAAlpha*frtMs + (1-frtEWMAAlpha)*old
+		if ptr.CompareAndSwap(oldBits, math.Float64bits(next)) {
+			return
+		}
+	}
+}
+
+func (r *Relay) frtFactor(channelID uint64) float64 {
+	if r == nil || channelID == 0 {
+		return 1.0
+	}
+	v, ok := r.frtEWMA.Load(channelID)
+	if !ok {
+		return 1.0
+	}
+	ewma := math.Float64frombits(v.(*atomic.Uint64).Load())
+	if ewma <= frtHealthyThreshold {
+		return 1.0
+	}
+	return max(frtFactorFloor, 1.0/(1.0+(ewma-frtHealthyThreshold)/frtDecayScaleMs))
+}
+
+func (r *Relay) channelSelectionFactor(ch *Channel) float64 {
+	if ch == nil {
+		return 1.0
+	}
+	factor := r.healthFactor(ch.ID) * r.frtFactor(ch.ID)
+	in := float64(r.channelInflightCount(ch.ID))
+	if in <= 0 {
+		return factor
+	}
+	if limit := ch.EffectiveMaxConcurrent(r.defaultChannelMaxConcurrent); limit > 0 {
+		return factor * max(0.15, 1.0-0.75*(in/float64(limit)))
+	}
+	return factor / (1.0 + in/256.0)
+}
+
+func (r *Relay) syncAutoDisabled(disabledIDs []uint64) {
+	if r == nil {
+		return
+	}
+	seen := make(map[uint64]struct{}, len(disabledIDs))
+	for _, id := range disabledIDs {
+		seen[id] = struct{}{}
+		r.autoDisabled.Store(id, struct{}{})
+	}
+	r.autoDisabled.Range(func(k, _ any) bool {
+		id := k.(uint64)
+		if _, ok := seen[id]; !ok {
+			r.autoDisabled.Delete(id)
+		}
+		return true
+	})
+}
+
+func (r *Relay) decryptChannelCredential(credEnc, prePlain string) (string, error) {
+	if prePlain != "" {
+		return prePlain, nil
+	}
+	return r.Keyring.Decrypt(credEnc)
 }
 
 // 健康分 EWMA 参数（M2 收尾）：α 越大越灵敏；floor 保证不健康渠道不被硬排除。
@@ -259,32 +444,38 @@ const (
 )
 
 // observe：把一次 attempt 结果喂进渠道健康 EWMA（成功 1.0 / 失败 0.0）。
-// 内存态、并发安全；map 懒初始化（兼容不经 New 构造的测试实例）。
+// 内存态、无锁 CAS 并发安全；zero-value sync.Map 兼容不经 New 构造的测试实例。
 func (r *Relay) observe(channelID uint64, ok bool) {
 	sample := 0.0
 	if ok {
 		sample = 1.0
 	}
-	r.healthMu.Lock()
-	if r.health == nil {
-		r.health = map[uint64]float64{}
+	var ptr *atomic.Uint64
+	if v, found := r.health.Load(channelID); found {
+		ptr = v.(*atomic.Uint64)
+	} else {
+		fresh := new(atomic.Uint64)
+		fresh.Store(math.Float64bits(1.0)) // 乐观默认：新/未知渠道满分
+		actual, _ := r.health.LoadOrStore(channelID, fresh)
+		ptr = actual.(*atomic.Uint64)
 	}
-	h, seen := r.health[channelID]
-	if !seen {
-		h = 1.0 // 乐观默认：新/未知渠道满分，先给正常流量再凭实绩调整
+	for {
+		oldBits := ptr.Load()
+		h := math.Float64frombits(oldBits)
+		next := healthEWMAAlpha*sample + (1-healthEWMAAlpha)*h
+		if ptr.CompareAndSwap(oldBits, math.Float64bits(next)) {
+			return
+		}
 	}
-	r.health[channelID] = healthEWMAAlpha*sample + (1-healthEWMAAlpha)*h
-	r.healthMu.Unlock()
 }
 
 // healthFactor：渠道健康因子∈[floor,1]，作 weightedPick 层内权重乘子。未知=1.0。
 func (r *Relay) healthFactor(channelID uint64) float64 {
-	r.healthMu.Lock()
-	h, seen := r.health[channelID]
-	r.healthMu.Unlock()
+	v, seen := r.health.Load(channelID)
 	if !seen {
 		return 1.0
 	}
+	h := math.Float64frombits(v.(*atomic.Uint64).Load())
 	if h < healthFloor {
 		return healthFloor
 	}
@@ -369,13 +560,19 @@ func (r *Relay) rehydrateSuggested() {
 		var ids []uint64
 		if err := r.DB.Model(&Channel{}).Where("suggest_disable_reason <> ''").Pluck("id", &ids).Error; err != nil {
 			r.Log.Warn("rehydrate suggested set failed", "err", err)
-			return
+		} else {
+			r.suggestMu.Lock()
+			for _, id := range ids {
+				r.suggested[id] = true
+			}
+			r.suggestMu.Unlock()
 		}
-		r.suggestMu.Lock()
-		for _, id := range ids {
-			r.suggested[id] = true
+		var disabledIDs []uint64
+		if err := r.DB.Model(&Channel{}).Where("status = 2").Pluck("id", &disabledIDs).Error; err == nil && len(disabledIDs) > 0 {
+			for _, id := range disabledIDs {
+				r.autoDisabled.Store(id, struct{}{})
+			}
 		}
-		r.suggestMu.Unlock()
 	}()
 }
 
@@ -532,22 +729,50 @@ func stripInternalMsgFields(req map[string]any) map[string]any {
 }
 
 func prepareAttemptRequest(req map[string]any, ch *Channel, upstreamModel string, suffixBudget int64) map[string]any {
+	out, _ := prepareAttemptRequestTracked(req, ch, upstreamModel, suffixBudget)
+	return out
+}
+
+func prepareAttemptRequestTracked(req map[string]any, ch *Channel, upstreamModel string, suffixBudget int64) (map[string]any, bool) {
+	mutated := strings.TrimSpace(ch.ParamOverride) != ""
 	base := applyParamOverrideChannel(req, ch)
 	if isAnthropicLikeChannel(ch, upstreamModel) {
 		if suffixBudget > 0 {
 			cp := maps.Clone(base)
 			cp["_suffix_thinking_budget"] = suffixBudget
-			return cp
+			return cp, true
 		}
-		return base
+		return base, mutated
 	}
 	cleaned := stripInternalMsgFields(base)
+	if hasInternalMsgFields(base) {
+		mutated = true
+	}
 	if _, hasSB := cleaned["_suffix_thinking_budget"]; hasSB {
 		cp := maps.Clone(cleaned)
 		delete(cp, "_suffix_thinking_budget")
-		return cp
+		return cp, true
 	}
-	return cleaned
+	return cleaned, mutated
+}
+
+func hasInternalMsgFields(req map[string]any) bool {
+	msgs, ok := req["messages"].([]any)
+	if !ok {
+		return false
+	}
+	for _, rm := range msgs {
+		m, ok := rm.(map[string]any)
+		if !ok {
+			continue
+		}
+		for k := range m {
+			if strings.HasPrefix(k, "_") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *Relay) AllowModelRate(orgID uint64, model string) (ok bool, rpm int) {
@@ -599,6 +824,32 @@ func (f *firstByteReader) Read(p []byte) (int, error) {
 		f.once.Do(f.onFirst)
 	}
 	return n, err
+}
+
+func (f *firstByteReader) Close() error {
+	if c, ok := f.inner.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
+}
+
+type cancelOnCloseReadCloser struct {
+	io.ReadCloser
+	cancel func()
+	once   sync.Once
+}
+
+func wrapBodyCancel(rc io.ReadCloser, cancel func()) io.ReadCloser {
+	if rc == nil || cancel == nil {
+		return rc
+	}
+	return &cancelOnCloseReadCloser{ReadCloser: rc, cancel: cancel}
+}
+
+func (c *cancelOnCloseReadCloser) Close() error {
+	err := c.ReadCloser.Close()
+	c.once.Do(c.cancel)
+	return err
 }
 
 type usage struct {
@@ -695,6 +946,25 @@ func clipMeta(s string, maxBytes int) string {
 	return strings.ToValidUTF8(s[:maxBytes], "")
 }
 
+type chatPayload struct {
+	raw              []byte
+	buf              *bytes.Buffer
+	req              map[string]any
+	rawPassthroughOK bool
+}
+
+func (p *chatPayload) release() {
+	if p == nil {
+		return
+	}
+	p.raw = nil
+	p.req = nil
+	if p.buf != nil {
+		releaseBodyBuffer(p.buf)
+		p.buf = nil
+	}
+}
+
 func (r *Relay) HandleChatCompletions(c *gin.Context) {
 	t0 := r.Now()
 
@@ -730,18 +1000,24 @@ func (r *Relay) HandleChatCompletions(c *gin.Context) {
 		r.Rec.Record(inv)
 	}
 
-	// 2. 读请求体，取 model / stream / max_tokens
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
+	// 2. 读请求体（池化读缓冲），取 model / stream / max_tokens
+	rawBody, bodyBuf, err := readBodyPooled(c.Request.Body, maxRequestBodySize)
 	if err != nil {
 		relayErr(c, http.StatusBadRequest, "cannot read request body")
 		return
 	}
-	var req map[string]any
-	if err := json.Unmarshal(body, &req); err != nil {
+	var parsedReq map[string]any
+	if err := unmarshalJSON(rawBody, &parsedReq); err != nil {
+		releaseBodyBuffer(bodyBuf)
 		relayErr(c, http.StatusBadRequest, "invalid json")
 		return
 	}
-	model, _ := req["model"].(string)
+	payload := &chatPayload{raw: rawBody, buf: bodyBuf, req: parsedReq, rawPassthroughOK: true}
+	rawBody = nil
+	parsedReq = nil
+	defer payload.release()
+
+	model, _ := payload.req["model"].(string)
 	if model == "" {
 		relayErr(c, http.StatusBadRequest, "model is required")
 		return
@@ -752,7 +1028,8 @@ func (r *Relay) HandleChatCompletions(c *gin.Context) {
 		if base, effort, ok := splitReasoningSuffix(model); ok {
 			model = base
 			suffixEffort = effort
-			req["model"] = base
+			payload.req["model"] = base
+			payload.rawPassthroughOK = false
 		}
 	}
 	routePolicy := resolveRoutePolicy(c, key)                                                // 路由策略（0043）：X-LAIAI-Route 头 > key 默认 > order
@@ -765,12 +1042,18 @@ func (r *Relay) HandleChatCompletions(c *gin.Context) {
 		relayErr(c, http.StatusTooManyRequests, "model rate limit exceeded, slow down")
 		return
 	}
-	stream, _ := req["stream"].(bool)
-	pref := parseProviderPref(req) // provider preference（设计 §4.4）：解析并从转发体剥除
+	stream, _ := payload.req["stream"].(bool)
+	pref := parseProviderPref(payload.req) // provider preference（设计 §4.4）：解析并从转发体剥除
+	if pref != nil {
+		payload.rawPassthroughOK = false
+	}
+	if _, hasModels := payload.req["models"]; hasModels {
+		payload.rawPassthroughOK = false
+	}
 	// 模型级 fallback 链（设计 §4.4，2026-07-11；顶级审计修排名 7，对标 OpenRouter models:[a,b,c]）：
 	// 主模型"此路不通"类失败（无渠道/上游耗尽/余额或额度不足）自动降级下一模型；
 	// 客户端 400 类与已开始写响应的失败绝不换模型。每个模型独立 hold（serveChatModel 自建自释）。
-	chain := parseModelChain(req, model)
+	chain := parseModelChain(payload.req, model)
 	for i, m := range chain {
 		if i > 0 {
 			// 降级模型重新过模型白名单 + 模型级限流（IP/quota/key RPM 已在入口过、与模型无关）
@@ -780,14 +1063,15 @@ func (r *Relay) HandleChatCompletions(c *gin.Context) {
 			if ok, _ := r.allowModelRate(key.OrgID, m); !ok {
 				continue
 			}
-			req["model"] = m
+			payload.req["model"] = m
+			payload.rawPassthroughOK = false
 			r.Log.Warn("model fallback: trying next model", "model", m, "chain_pos", i)
 		}
 		iterSuffix := ""
 		if i == 0 {
 			iterSuffix = suffixEffort
 		}
-		if r.serveChatModel(c, key, inv, finish, req, body, m, stream, routePolicy, pref, i, i == len(chain)-1, sessionID, iterSuffix) == chatDone {
+		if r.serveChatModel(c, key, inv, finish, payload, m, stream, routePolicy, pref, i, i == len(chain)-1, sessionID, iterSuffix) == chatDone {
 			return
 		}
 	}
@@ -839,7 +1123,9 @@ const (
 // serveChatModel：单模型的完整服务周期（估算→hold→quota 预留→换渠道重试→回传→结算），
 // 由 HandleChatCompletions 提取（模型级 fallback 链按模型重入）。last=false 时"此路不通"
 // 类失败不写响应、返回 chatNextModel——返回前 hold 已释放、quota 预留由 defer 退还。
-func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invocation.Invocation, finish func(string, int, string), req map[string]any, body []byte, model string, stream bool, routePolicy string, pref *providerPref, chainIdx int, last bool, sessionID, suffixEffort string) chatOutcome {
+func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invocation.Invocation, finish func(string, int, string), payload *chatPayload, model string, stream bool, routePolicy string, pref *providerPref, chainIdx int, last bool, sessionID, suffixEffort string) chatOutcome {
+	req := payload.req
+	body := payload.raw
 	maxTokens := int64(defaultMaxTokens)
 	if v := requestedMaxOutput(req); v > 0 { // 同时识别 max_tokens 与 max_completion_tokens（P0-2）
 		maxTokens = v
@@ -851,15 +1137,18 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	// 原始的超大 max_tokens 仍会被各 adapter 原样转发；若上游真按其产出 >hold 口径，capture 的 actual 会
 	// 超 hold、走 overage 把 org 余额刷负（与下方 n 倍同类资金红线）。只钳「已存在且确超 ceiling」的字段——
 	// 不给未带该字段的请求平添字段，也不误抬小字段。方言别名同钳（outputCapAliases，对抗 review）。
+	modelRawClean := payload.rawPassthroughOK
 	for _, f := range outputCapAliases {
 		if v, ok := req[f].(float64); ok && v > float64(maxOutputTokensCeiling) {
 			req[f] = float64(maxOutputTokensCeiling)
+			modelRawClean = false
 		}
 	}
 	var suffixBudget int64
 	if suffixEffort != "" {
 		applyReasoningEffort(req, suffixEffort)
 		suffixBudget = reasoningEffortBudget(suffixEffort)
+		modelRawClean = false
 	}
 	// 扩展思考（Anthropic thinking）：thinking token 计入 output 计费，anthropic 适配器会把上游
 	// max_tokens 上调到 budget+4096。hold 必须同口径计入，否则低余额可借 overage 把 org 余额刷负
@@ -910,6 +1199,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			if cand > maxCompletionChoices {
 				cand = maxCompletionChoices
 				req[f] = float64(cand) // 同步夹紧**转发体**：否则上游按原始值产出全部候选，
+				modelRawClean = false
 				// capture 按真实倍数结算 > 夹紧后 hold，超出走 AllowNegative overage 刷负余额（资金红线）。
 			}
 			if cand > candidates {
@@ -952,8 +1242,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	billingGroup := r.resolveBillingGroup(key)
 	inv.GroupName = cmp.Or(billingGroup, strings.TrimSpace(key.GroupName), "default")
 
-	// 4. Hold：按 tiktoken 估算输入 + max_tokens 上限 冻结（整个重试周期只 hold 一次）
-	estIn := CountChatTokens(req, len(body))
+	// 4. Hold：小报文 tiktoken / 大报文零分配启发式估算输入 + max_tokens 上限 冻结（整个重试周期只 hold 一次）
+	estIn := CountChatTokensFast(req, body)
 	tpmEpoch, tpmOK := r.reserveTPM(c.Request.Context(), key.ID, key.TPMLimit, key.OrgID, model, estIn)
 	if !tpmOK {
 		if !last {
@@ -1058,8 +1348,13 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	}
 	var streamGraceCtx context.Context
 	cleanupStreamGrace := func() {}
+	activeSlotRelease := func() {}
+	activeCancelNonStream := func() {}
+	bulkheadSkipped := false
 	defer func() {
 		cleanupStreamGrace()
+		activeSlotRelease()
+		activeCancelNonStream()
 	}()
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if snapErr != nil {
@@ -1080,6 +1375,14 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			attempt-- // 熔断摘除不烧重试预算（exclude 增长保证循环有界）
 			continue
 		}
+		slotRelease, slotOK := r.tryAcquireChannelSlot(ch)
+		if !slotOK {
+			exclude[ch.ID] = true
+			bulkheadSkipped = true
+			attempt-- // 渠道并发舱壁满载：0ms 旁路切往同组健康快渠道
+			continue
+		}
+		activeSlotRelease = slotRelease
 		inv.Attempts = attempt + 1
 		inv.ChannelID, inv.Provider = ch.ID, ch.Provider
 		inv.ChannelConfigID = ch.SelectedConfigID
@@ -1094,17 +1397,21 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			inv.ForwardRuleEID = ""
 		}
 		attemptStart = r.Now()
-		// 选 key（0034 Multi-key）：按渠道模式从启用 key 挑一个；无 key → 换渠道。
-		credEnc, credOK := "", false
-		credID, credEnc, credOK = r.selectCredential(ch)
+		// 选 key（0034 Multi-key）：按渠道模式从启用 key 挑一个（优先用快照预解密凭证）；无 key → 换渠道。
+		credEnc, prePlain, credOK := "", "", false
+		credID, credEnc, prePlain, credOK = r.selectCredentialResolved(ch)
 		if !credOK {
+			activeSlotRelease()
+			activeSlotRelease = func() {}
 			r.Log.Error("channel has no usable credential", "channel", ch.ID)
 			MarkAttemptFailed(ch, exclude, failedSubs)
 			lastStatus, lastBody = http.StatusServiceUnavailable, []byte(`{"error":{"message":"upstream configuration error"}}`)
 			continue
 		}
-		credential, err := r.Keyring.Decrypt(credEnc)
+		credential, err := r.decryptChannelCredential(credEnc, prePlain)
 		if err != nil {
+			activeSlotRelease()
+			activeSlotRelease = func() {}
 			r.Log.Error("channel credential decrypt failed", "channel", ch.ID, "cred", credID, "err", err)
 			MarkAttemptFailed(ch, exclude, failedSubs)
 			lastStatus, lastBody = http.StatusServiceUnavailable, []byte(`{"error":{"message":"upstream configuration error"}}`)
@@ -1114,26 +1421,55 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		// 每次 attempt 按当前渠道覆盖写，计费/记录/对外响应仍用对外名（inv.Model / price 已定）。
 		upModel := r.ResolveUpstreamModel(ch, model)
 		req["model"] = upModel
-		attemptReq := prepareAttemptRequest(req, ch, upModel, suffixBudget)
+		attemptReq, attemptMutated := prepareAttemptRequestTracked(req, ch, upModel, suffixBudget)
+		var passthroughRaw []byte
+		if modelRawClean && !attemptMutated && upModel == model {
+			passthroughRaw = body
+		}
 		reqCtx := origReqCtx
+		var nonStreamCancel context.CancelFunc
+		var fbTimer *time.Timer
+		var headersDone atomic.Bool
+		var firstByteTimedOut atomic.Bool
 		if stream {
 			cleanupStreamGrace()
 			gCtx, gCancel := context.WithCancel(context.Background())
 			stopWatch := context.AfterFunc(origReqCtx, func() {
 				time.AfterFunc(StreamDisconnectGrace, gCancel)
 			})
-			streamGraceCtx = gCtx
+			attCtx, attCancel := context.WithCancel(gCtx)
+			fbTimeout := ch.EffectiveFirstByteTimeout(cmp.Or(r.upstreamFirstByteTimeout, UpstreamFirstByteTimeout))
+			fbTimer = time.AfterFunc(fbTimeout, func() {
+				if headersDone.CompareAndSwap(false, true) {
+					firstByteTimedOut.Store(true)
+					attCancel()
+				}
+			})
+			streamGraceCtx = attCtx
 			cleanupStreamGrace = func() {
+				fbTimer.Stop()
+				headersDone.Store(true)
 				stopWatch()
+				attCancel()
 				gCancel()
 			}
-			reqCtx = streamGraceCtx
+			reqCtx = attCtx
+		} else {
+			nonStreamBudget := max(upstreamTimeout, ch.EffectiveFirstByteTimeout(0))
+			reqCtx, nonStreamCancel = context.WithTimeout(origReqCtx, nonStreamBudget)
+			activeCancelNonStream = nonStreamCancel
 		}
 		// 渠道级 param override（0033，指令 §3.4）：在**本 attempt 的副本**上深合并（无 override
 		// 零拷贝返回原 map）——换渠道重试各用各的 override，绝不残留。资金钳制键受保护（overrides.go）。
-		upReq, ad, err := buildForwardAwareRequest(reqCtx, ch, attemptFwd, credential, attemptReq, stream)
+		upReq, ad, err := buildForwardAwareRequestWithRaw(reqCtx, ch, attemptFwd, credential, attemptReq, passthroughRaw, stream)
 		lastAd = ad
 		if err != nil {
+			if fbTimer != nil {
+				fbTimer.Stop()
+				headersDone.Store(true)
+			}
+			activeCancelNonStream()
+			activeCancelNonStream = func() {}
 			r.release(hold.ID)
 			finish(invocation.StatusUpstreamError, http.StatusInternalServerError, "upstream request build failed")
 			relayErr(c, http.StatusInternalServerError, "upstream request build failed")
@@ -1143,7 +1479,24 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		// {{credential}} 占位符注入解密凭证——自定义认证头不需要明文 key 进配置。
 		applyHeaderOverrideChannel(upReq, ch, credential)
 		resp, err = r.clientFor(ch).Do(upReq)
+		if stream {
+			if !headersDone.CompareAndSwap(false, true) || firstByteTimedOut.Load() {
+				fbTimer.Stop()
+				if resp != nil && resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+				if err == nil {
+					err = context.DeadlineExceeded
+				}
+			} else {
+				fbTimer.Stop()
+			}
+		}
 		if err != nil {
+			activeCancelNonStream()
+			activeCancelNonStream = func() {}
+			activeSlotRelease()
+			activeSlotRelease = func() {}
 			// 下游客户端断连/超时（ctx 取消）不是渠道故障——绝不喂健康分/熔断（对抗 review CONFIRMED：
 			// 否则客户端批量中止可硬熔断健康渠道），且换渠道重试也是继续对已死 ctx 打水漂，直接终止。
 			if origReqCtx.Err() != nil {
@@ -1163,6 +1516,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			break // 成功
 		}
+		activeCancelNonStream()
+		activeCancelNonStream = func() {}
 		// 非 2xx：分类 → 禁用/重试决策
 		errReader := wrapCompressedBody(resp)
 		errBody, _ := io.ReadAll(io.LimitReader(errReader, maxErrorBodyBytes))
@@ -1195,16 +1550,26 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			return chatDone
 		}
 		if !disp.Retryable {
+			activeSlotRelease()
+			activeSlotRelease = func() {}
 			break // 400/408/504/524 等：重试无意义，直接透传
 		}
+		activeSlotRelease()
+		activeSlotRelease = func() {}
 		MarkAttemptFailed(ch, exclude, failedSubs)
 	}
 	if resp == nil {
-		// 所有尝试失败：release 全额解冻，透传最后一个上游错误（或无渠道）
+		// 所有尝试失败：release 全额解冻，透传最后一个上游错误（或无渠道/舱壁满载）
 		r.release(hold.ID)
 		if lastStatus == 0 {
 			if !last {
-				return chatNextModel // 该模型无可用渠道 → 降级下一模型
+				return chatNextModel // 该模型无可用渠道或全满 → 降级下一模型
+			}
+			if bulkheadSkipped {
+				finish(invocation.StatusUpstreamError, http.StatusTooManyRequests, "channel concurrency limit exceeded")
+				c.Header("Retry-After", "1")
+				c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": gin.H{"message": "upstream channel busy, please retry shortly", "type": "rate_limit_error"}})
+				return chatDone
 			}
 			finish(invocation.StatusNoChannel, http.StatusServiceUnavailable, "no upstream available")
 			relayErr(c, http.StatusServiceUnavailable, "no upstream available for this model")
@@ -1250,6 +1615,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	}
 	respBody := &firstByteReader{inner: rawBody, onFirst: func() {
 		inv.FRTMs = int(r.Now().Sub(attemptStart).Milliseconds())
+		r.observeFRT(ch.ID, float64(inv.FRTMs))
 	}}
 
 	// 成功响应：若渠道曾被 auto-disabled，自动重启用（知识库 §2.2）
@@ -1267,6 +1633,12 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	if um, ok := req["model"].(string); ok { // 上游名（映射后）：Vertex 响应侧据此选 anthropic/gemini 解析器
 		c.Set(respUpstreamModelKey, um)
 	}
+	// 请求体大对象堆内存即时解钉：收到 2xx 响应头、进入长达 600s 的流传输之前彻底释放 req map 与 rawBody，
+	// 防止数万条长连接把数百 KB~MB 的请求 AST 钉死在 Go 存活堆上。
+	payload.release()
+	req = nil
+	body = nil
+
 	var u usage
 	var outBytes int
 	var streamErr error
@@ -1277,14 +1649,23 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		c.Writer = ttc
 	}
 	if stream {
-		if streamGraceCtx != nil {
-			origReq := c.Request
-			c.Request = origReq.WithContext(streamGraceCtx)
-			u, outBytes, streamErr = ad.pipeSSE(c, respBody)
-			c.Request = origReq
-		} else {
-			u, outBytes, streamErr = ad.pipeSSE(c, respBody)
+		streamMax := ch.EffectiveStreamMaxDuration(cmp.Or(r.streamMaxDuration, StreamMaxDuration))
+		streamIdle := ch.EffectiveStreamChunkIdleTimeout(cmp.Or(r.streamChunkIdleTimeout, StreamChunkTimeout))
+		baseStreamCtx := streamGraceCtx
+		if baseStreamCtx == nil {
+			baseStreamCtx = c.Request.Context()
 		}
+		runtimeStreamCtx := withStreamRuntime(baseStreamCtx, streamRuntimeCfg{
+			maxDuration:    streamMax,
+			chunkIdle:      streamIdle,
+			heartbeatEvery: StreamHeartbeatInterval,
+			origClientCtx:  origReqCtx,
+			hbWriter:       origWriter,
+		})
+		origReq := c.Request
+		c.Request = origReq.WithContext(runtimeStreamCtx)
+		u, outBytes, streamErr = ad.pipeSSE(c, respBody)
+		c.Request = origReq
 	} else {
 		u, outBytes, streamErr = ad.pipeJSON(c, respBody)
 	}
@@ -1371,9 +1752,16 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	quotaSettled = true
 	r.reconcileTPM(settleCtx, tpmEpoch, key.ID, key.TPMLimit, key.OrgID, model, (u.PromptTokens+u.CompletionTokens)-estIn)
 	tpmSettled = true
-	// P1-5：流中途 stall/读错误 → 已发 200 头的截断流，照实计费但**不可记为 success**。
+	// P1-5：流中途 stall/读错误/600s 会话上限断开 → 已发 200 头的截断流，照实计费但**不可记为 success**。
 	// 已开始写响应，绝不换模型（设计 §4.4）。
 	if streamErr != nil {
+		if errors.Is(streamErr, errStreamMaxDuration) {
+			inv.UpstreamErrorCode = "stream_max_duration"
+			r.Log.Warn("upstream stream exceeded max duration — partial usage billed",
+				"channel", ch.ID, "model", model, "max_duration", ch.EffectiveStreamMaxDuration(cmp.Or(r.streamMaxDuration, StreamMaxDuration)))
+			finish(invocation.StatusUpstreamError, http.StatusGatewayTimeout, "stream exceeded max duration")
+			return chatDone
+		}
 		r.Log.Warn("upstream stream ended abnormally — recording as upstream_error",
 			"channel", ch.ID, "model", model, "err", streamErr)
 		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream stream ended abnormally")
@@ -1394,6 +1782,7 @@ func (r *Relay) release(holdID uint64) {
 // disableChannel 异步禁用渠道（知识库 §2.2）。一次成功请求会自动重启用（见 enableChannelIfDisabled）。
 // 用独立 goroutine + 新 context，不依赖已可能结束的请求 context。
 func (r *Relay) disableChannel(channelID uint64, reason string) {
+	r.autoDisabled.Store(channelID, struct{}{})
 	r.aff.evictChannel(context.Background(), channelID)
 	go func() {
 		if err := r.DB.Model(&Channel{}).Where("id = ? AND status = 1", channelID).
@@ -1406,48 +1795,70 @@ func (r *Relay) disableChannel(channelID uint64, reason string) {
 	}()
 }
 
-// enableChannelIfDisabled：成功请求后清零失败计数；若渠道处于 auto-disabled 则自动重启用（知识库 §2.2）。
+// enableChannelIfDisabled：成功请求后清零失败计数；仅当渠道被标记为 auto-disabled 时才异步写库恢复。
 func (r *Relay) enableChannelIfDisabled(ch *Channel) {
 	r.resetFailures(ch.ID)
 	r.observe(ch.ID, true)       // 健康分：一次成功（三类 relay 共用此成功钩子）
 	r.clearSuggestDisable(ch.ID) // 渠道又好了 → 撤销禁用建议（B-2，共用钩子覆盖 chat/failover/realtime）
-	// 不预读 ch.Status——它来自 status=1 活跃快照恒为 1，预读判定(if ch.Status!=2)会让本函数永不重启用（旧 BUG）。
-	// 直接用条件 UPDATE 作原子闸：仅当当前确为 auto-disabled(status=2) 才翻回 1（对 status=1 是零行 no-op）。
-	// 这样在另一实例持陈旧快照、把刚被禁的渠道选中并成功时仍能自愈。广播只在真发生翻转(RowsAffected>0)时发，
-	// 不对每个成功请求都广播失效。
-	go func() {
-		res := r.DB.Model(&Channel{}).Where("id = ? AND status = 2", ch.ID).Update("status", 1)
+	if ch == nil {
+		return
+	}
+	_, tracked := r.autoDisabled.LoadAndDelete(ch.ID)
+	if !tracked && ch.Status != 2 {
+		return
+	}
+	go func(chID uint64) {
+		res := r.DB.Model(&Channel{}).Where("id = ? AND status = 2", chID).Update("status", 1)
 		if res.Error == nil && res.RowsAffected > 0 {
 			r.broadcastInvalidate(KindChannel, "") // 重启用的渠道即时回到快照可被选
-			r.Log.Info("channel auto-re-enabled after success", "channel", ch.ID)
+			r.Log.Info("channel auto-re-enabled after success", "channel", chID)
 		}
-	}()
+	}(ch.ID)
 }
 
 // ---- 热读缓存包裹（WS-2）----
 // 一律用 r.DB（裸库）加载，不用请求级 rdb：缓存值跨请求共享，绑某个请求 context 会让该请求
 // 断连时取消别人正复用的加载查询。代价：填充那一次查询不随客户端断连取消（极快小表，净收益正）。
 
-// cachedChannels 返回 status=1 活跃渠道快照（8s TTL）。返回只读 slice，调用方绝不可原地改元素。
-// 一并填充每渠道的启用 key（0034 Multi-key）：一次批量查全部 active credential 按 channel 分组，
-// 挂到 ch.Credentials——热路径选 key 零查询；key 禁用/新增触发快照失效重载。
+// cachedChannels 返回 status=1 活跃渠道快照（8s TTL），同时刷新 autoDisabled 集合并预解密启用密钥。
 func (r *Relay) cachedChannels() ([]Channel, error) {
 	return r.channels.getOrLoad(func() ([]Channel, error) {
-		var chs []Channel
-		if err := r.DB.Where("status = 1").Order("priority DESC, id").Find(&chs).Error; err != nil {
+		var allChs []Channel
+		if err := r.DB.Where("status IN (1, 2)").Order("priority DESC, id").Find(&allChs).Error; err != nil {
 			return nil, err
 		}
+		chs := make([]Channel, 0, len(allChs))
+		var disabledIDs []uint64
+		for _, ch := range allChs {
+			if ch.Status == 2 {
+				disabledIDs = append(disabledIDs, ch.ID)
+				continue
+			}
+			chs = append(chs, ch)
+		}
+		r.syncAutoDisabled(disabledIDs)
+
 		var creds []ChannelCredential
 		if err := r.DB.Where("status = ?", CredentialActive).Order("channel_id, id").Find(&creds).Error; err != nil {
 			return nil, err
 		}
 		byChannel := make(map[uint64][]ChannelCredential, len(chs))
 		for _, c := range creds {
+			if r.Keyring != nil && c.CredentialEnc != "" {
+				if p, err := r.Keyring.Decrypt(c.CredentialEnc); err == nil {
+					c.plainCred = p
+				}
+			}
 			byChannel[c.ChannelID] = append(byChannel[c.ChannelID], c)
 		}
 		for i := range chs {
 			chs[i].Credentials = byChannel[chs[i].ID]
 			chs[i].compile()
+			if r.Keyring != nil && chs[i].CredentialEnc != "" && chs[i].compiled != nil {
+				if p, err := r.Keyring.Decrypt(chs[i].CredentialEnc); err == nil {
+					chs[i].compiled.plainCred = p
+				}
+			}
 		}
 		return chs, nil
 	})

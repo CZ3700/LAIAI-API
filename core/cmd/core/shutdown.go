@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -13,49 +14,62 @@ const (
 	shutdownTotal    = 45 * time.Second
 	shutdownHTTP     = 10 * time.Second
 	shutdownRecorder = 5 * time.Second
+	drainSealedBit   = uint64(1) << 63
 )
 
-// drainTracker seals admission before waiting. Add/Wait cannot race: the done
-// channel closes only after Seal and the last admitted operation returns.
+// drainTracker seals admission before waiting using lock-free atomic state. Add/Wait cannot race:
+// the done channel closes only after Seal and the last admitted operation returns.
 type drainTracker struct {
-	mu     sync.Mutex
-	sealed bool
-	active int
-	done   chan struct{}
+	state     atomic.Uint64
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 func newDrainTracker() *drainTracker { return &drainTracker{done: make(chan struct{})} }
 
-func (t *drainTracker) enter() (func(), bool) {
-	t.mu.Lock()
-	if t.sealed {
-		t.mu.Unlock()
-		return nil, false
-	}
-	t.active++
-	t.mu.Unlock()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			t.mu.Lock()
-			defer t.mu.Unlock()
-			t.active--
-			if t.sealed && t.active == 0 {
-				close(t.done)
+func (t *drainTracker) finishOne() {
+	for {
+		cur := t.state.Load()
+		count := cur &^ drainSealedBit
+		if count == 0 {
+			return
+		}
+		next := (cur & drainSealedBit) | (count - 1)
+		if t.state.CompareAndSwap(cur, next) {
+			if next == drainSealedBit {
+				t.closeOnce.Do(func() { close(t.done) })
 			}
-		})
-	}, true
+			return
+		}
+	}
+}
+
+func (t *drainTracker) enter() (func(), bool) {
+	for {
+		cur := t.state.Load()
+		if cur&drainSealedBit != 0 {
+			return nil, false
+		}
+		if t.state.CompareAndSwap(cur, cur+1) {
+			var once sync.Once
+			return func() { once.Do(t.finishOne) }, true
+		}
+	}
 }
 
 func (t *drainTracker) seal() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.sealed {
-		return
-	}
-	t.sealed = true
-	if t.active == 0 {
-		close(t.done)
+	for {
+		cur := t.state.Load()
+		if cur&drainSealedBit != 0 {
+			return
+		}
+		next := cur | drainSealedBit
+		if t.state.CompareAndSwap(cur, next) {
+			if next == drainSealedBit {
+				t.closeOnce.Do(func() { close(t.done) })
+			}
+			return
+		}
 	}
 }
 
@@ -212,6 +226,15 @@ func minTime(a, b time.Time) time.Time {
 		return a
 	}
 	return b
+}
+
+func shutdownBudgetsForTotal(total time.Duration) shutdownBudgets {
+	if total <= 0 {
+		return productionShutdownBudgets
+	}
+	rec := min(max(shutdownRecorder, total/9), total/3)
+	httpB := min(max(shutdownHTTP, total/4), total-rec-time.Second)
+	return shutdownBudgets{total: total, http: httpB, recorder: rec}
 }
 
 func shutdownExitCode(runErr, drainErr error) int {

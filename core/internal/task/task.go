@@ -28,6 +28,7 @@ import (
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"github.com/shopspring/decimal"
+	"golang.org/x/sync/errgroup"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -149,9 +150,10 @@ type Service struct {
 	Rec            *invocation.Recorder // 任务终态落 Invocation Store（请求日志可见视频消费）；nil=不记录
 	Notify         Notifier             // 终态通知（§4.9）；nil=不通知（best-effort，绝不影响结算）
 	Forward        *forward.Resolver    // 数据驱动转发规则解析器；nil=按默认 provider adaptor
-	AssetConverter AssetConverter       // 前置火山素材转换回调（asset_convert / upstream_asset_convert）
-	pollCursor     uint64               // 轮询游标（B-4 饥饿修复）：上次轮询到的最大 task id，回绕轮转。
-	wakeCh         chan struct{}        // 提交新任务即时唤醒信号，消除空转
+	AssetConverter  AssetConverter       // 前置火山素材转换回调（asset_convert / upstream_asset_convert）
+	PollConcurrency int                  // 并发轮询协程数（PostgreSQL 默认 16）
+	pollCursor      uint64               // 轮询游标（SQLite 兼容路径）：上次轮询到的最大 task id，回绕轮转。
+	wakeCh          chan struct{}        // 提交新任务即时唤醒信号，消除空转
 }
 
 // Wake 非阻塞通知后台轮询器有新任务到达。
@@ -909,12 +911,58 @@ func (s *Service) Get(orgID uint64, taskID string) (*Task, error) {
 	return t, nil
 }
 
-// PollOnce：轮询一轮——超时清扫 + 未终态任务逐个查上游并转移，返回本轮观测到的活跃任务数。
-// main 的轮询循环与测试都调用它（可测性：循环与逻辑分离）。
+// PollOnce：轮询一轮——超时清扫 + 未终态任务认领并并发查询上游转移，返回本轮观测到的活跃任务数。
 func (s *Service) PollOnce(ctx context.Context) int {
 	s.sweepTimedOut()
 
-	// 游标轮转（B-4 饥饿修复）：从上次轮询到的 id 之后取一批，到尾回绕（cursor→0）。
+	if s.DB != nil && s.DB.Dialector.Name() == "postgres" {
+		const pgClaimBatch = 100
+		now := s.Now().UTC()
+		cooldownCutoff := now.Add(-2 * time.Second)
+		var tasks []Task
+		err := s.DB.WithContext(ctx).Raw(
+			`WITH claimed AS (
+				SELECT id FROM tasks
+				WHERE status IN (?, ?)
+				  AND upstream_task_id <> ''
+				  AND (poll_attempts = 0 OR updated_at <= ?)
+				ORDER BY updated_at ASC, id ASC
+				LIMIT ?
+				FOR UPDATE SKIP LOCKED
+			)
+			UPDATE tasks AS t
+			SET poll_attempts = t.poll_attempts + 1,
+			    updated_at = ?
+			FROM claimed
+			WHERE t.id = claimed.id
+			RETURNING t.*`,
+			StatusQueued, StatusRunning, cooldownCutoff, pgClaimBatch, now,
+		).Scan(&tasks).Error
+		if err != nil {
+			s.Log.Error("task poll claim failed", "err", err)
+			return 0
+		}
+		if len(tasks) == 0 {
+			return 0
+		}
+		conc := s.PollConcurrency
+		if conc <= 0 {
+			conc = 16
+		}
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(conc)
+		for i := range tasks {
+			t := &tasks[i]
+			g.Go(func() error {
+				s.pollOne(gctx, t)
+				return nil
+			})
+		}
+		_ = g.Wait()
+		return len(tasks)
+	}
+
+	// SQLite / 非 PostgreSQL 路径：保持游标轮转，避免内存 SQLite 连接池竞态
 	var tasks []Task
 	if err := s.DB.Where("status IN ? AND id > ?", []string{StatusQueued, StatusRunning}, s.pollCursor).
 		Order("id").Limit(pollBatch).Find(&tasks).Error; err != nil {

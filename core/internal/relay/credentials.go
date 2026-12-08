@@ -42,6 +42,7 @@ type ChannelCredential struct {
 	LastUsedAt     *time.Time `gorm:"column:last_used_at" json:"last_used_at,omitempty"`
 	ModeWeight     int        `gorm:"column:mode_weight" json:"mode_weight"`
 	CreatedAt      time.Time  `gorm:"column:created_at" json:"created_at"`
+	plainCred      string     `gorm:"-" json:"-"`
 }
 
 func (ChannelCredential) TableName() string { return "channel_credentials" }
@@ -155,17 +156,30 @@ func CredentialByID(db *gorm.DB, id uint64) (string, bool) {
 
 // selectCredential：relay 热路径选 key。快照已填 ch.Credentials 则零查询；否则回退查库。
 func (r *Relay) selectCredential(ch *Channel) (uint64, string, bool) {
+	id, enc, _, ok := r.selectCredentialResolved(ch)
+	return id, enc, ok
+}
+
+func (r *Relay) selectCredentialResolved(ch *Channel) (uint64, string, string, bool) {
 	if ch != nil && ch.SelectedConfigID != 0 && strings.TrimSpace(ch.CredentialEnc) != "" {
-		return 0, ch.CredentialEnc, true
+		plain := ""
+		if ch.compiled != nil {
+			plain = ch.compiled.plainCred
+		}
+		return 0, ch.CredentialEnc, plain, true
 	}
 	creds := ch.Credentials
 	if creds == nil {
 		creds = loadActiveCredentials(r.DB, ch.ID)
 	}
-	if id, enc, ok := selectCredentialFrom(ch, creds); ok {
-		return id, enc, ok
+	if c := pickCredential(ch.CredentialMode, creds); c != nil {
+		return c.ID, c.CredentialEnc, c.plainCred, true
 	}
-	return legacyCredential(r.DB, ch)
+	id, enc, ok := legacyCredential(r.DB, ch)
+	if ok && ch != nil && ch.compiled != nil {
+		return id, enc, ch.compiled.plainCred, true
+	}
+	return id, enc, "", ok
 }
 
 // ---- key 级失败计数与自动禁用（对齐 channel auto-disable 的开关+阈值）----
