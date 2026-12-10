@@ -69,11 +69,6 @@ const (
 	OrgKindPersonal int8 = 0
 	OrgKindTeam     int8 = 1
 
-	RoleOwner   = "owner"
-	RoleAdmin   = "admin"
-	RoleMember  = "member"
-	RoleBilling = "billing"
-
 	StatusActive        int8 = 1
 	StatusDisabled      int8 = 0
 	StatusPendingVerify int8 = 2
@@ -89,25 +84,60 @@ type User struct {
 	TOTPSecretEnc       string `gorm:"column:totp_secret_enc"` // 2FA 共享密钥（信封加密，0017）
 	TOTPEnabled         int8   `gorm:"column:totp_enabled"`    // 2FA 是否启用
 	TOTPBackupCodesJSON string `gorm:"column:totp_backup_codes_json" json:"-"`
-	Role                string `gorm:"column:role"` // 平台角色（0020，RBAC）：user|support|admin|superadmin
+	Role                string `gorm:"column:role"` // 统一角色（0020/0009）：user|support|admin|superadmin
 	Status              int8   `gorm:"column:status"`
 	EmailVerified       int8   `gorm:"column:email_verified"`        // 0030：邮箱是否已验证（注册时过验证码即 1，供邮件推送/未验证门控）
 	AdminRemark         string `gorm:"column:admin_remark" json:"-"` // 运营备注（0025，gap P2-B）：仅后台可见可改，json:"-" 防原样返回时外露给用户
 }
 
-// 平台角色（0020 RBAC）。线性等级，rank 越大权越大。X-Admin-Token 视同 superadmin。
-// 注意：与上面的「组织成员角色」(RoleOwner/RoleAdmin/RoleMember/RoleBilling) 是两套体系，
-// 故用 PlatRole 前缀区分——这套存 users.role，决定能否进后台、进到哪一层。
+// 统一 4 级角色体系（0009 合并平台角色与组织成员角色，不再分两套名称）。
+// 线性等级：superadmin(3) > admin(2) > support(1) > user(0)。X-Admin-Token 视同 superadmin。
 const (
 	PlatRoleUser       = "user"
 	PlatRoleSupport    = "support"
 	PlatRoleAdmin      = "admin"
 	PlatRoleSuperadmin = "superadmin"
+
+	// 组织成员角色与历史兼容别名（统一映射到 4 级词表）。
+	RoleSuperadmin = PlatRoleSuperadmin
+	RoleOwner      = PlatRoleSuperadmin // 历史别名：等价于 superadmin（org 最高拥有者）
+	RoleAdmin      = PlatRoleAdmin
+	RoleSupport    = PlatRoleSupport
+	RoleUser       = PlatRoleUser
+	RoleMember     = PlatRoleUser // 历史别名：等价于 user
+	RoleBilling    = PlatRoleUser // 历史别名：等价于 user
 )
 
-// RoleRank：平台角色等级（未知角色视作最低 user=0）。用于「至少 X 级」门禁。
+// NormalizeRole 将新旧角色名称规范化为统一 4 级词表（superadmin/admin/support/user）。
+// 历史组织角色映射：owner -> superadmin，member/billing/空串 -> user；未知值返回小写原串以便校验拦截。
+func NormalizeRole(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case PlatRoleSuperadmin, "owner":
+		return PlatRoleSuperadmin
+	case PlatRoleAdmin:
+		return PlatRoleAdmin
+	case PlatRoleSupport:
+		return PlatRoleSupport
+	case PlatRoleUser, "member", "billing", "":
+		return PlatRoleUser
+	default:
+		return strings.ToLower(strings.TrimSpace(role))
+	}
+}
+
+// OwnerRoleValues 返回组织拥有者角色在库内的兼容集合，用于 SQL IN ? 查询存量数据与测试行。
+func OwnerRoleValues() []string {
+	return []string{PlatRoleSuperadmin, "owner"}
+}
+
+// IsOrgOwner 判定是否为组织最高拥有者（superadmin 或历史 owner）。
+func IsOrgOwner(role string) bool {
+	return NormalizeRole(role) == PlatRoleSuperadmin
+}
+
+// RoleRank 统一角色等级（未知角色视作最低 user=0）。用于平台后台门禁与组织成员等级守卫。
 func RoleRank(role string) int {
-	switch role {
+	switch NormalizeRole(role) {
 	case PlatRoleSuperadmin:
 		return 3
 	case PlatRoleAdmin:
@@ -119,19 +149,18 @@ func RoleRank(role string) int {
 	}
 }
 
-// CanManageUser：能否对目标用户执行管理操作（封禁/改角色等）。
-// 对标 NewAPI（controller/user.go）规则：superadmin/root 可管理任何人；
-// 其余角色仅能管理「严格更低」等级者——admin 管不了 admin/superadmin（防平级互掀/提权）。
+// CanManageUser 能否对目标用户/成员执行管理操作（封禁/改角色/移出组织等）。
+// superadmin（或历史 owner）可管理任何人；其余角色仅能管理「严格更低」等级者（防平级互掀/提权）。
 func CanManageUser(actorRole, targetRole string) bool {
-	if actorRole == PlatRoleSuperadmin {
+	if NormalizeRole(actorRole) == PlatRoleSuperadmin {
 		return true
 	}
 	return RoleRank(actorRole) > RoleRank(targetRole)
 }
 
-// ValidRole：是否是已知可授予的平台角色。
+// ValidRole 是否是已知可授予的统一 4 级平台角色。
 func ValidRole(role string) bool {
-	switch role {
+	switch strings.ToLower(strings.TrimSpace(role)) {
 	case PlatRoleUser, PlatRoleSupport, PlatRoleAdmin, PlatRoleSuperadmin:
 		return true
 	}
@@ -149,6 +178,10 @@ type Organization struct {
 	Group                  string          `gorm:"column:group_name"`     // 计费分组（0011，差异化定价）
 	AffCode                *string         `gorm:"column:aff_code"`       // 邀请码（0016，NULL=未生成）
 	InviterOrgID           uint64          `gorm:"column:inviter_org_id"` // 邀请来源组织（0016）
+	AllowJoin              int8            `gorm:"column:allow_join"`
+	JoinPublic             int8            `gorm:"column:join_public"`
+	JoinCode               *string         `gorm:"column:join_code"`
+	JoinDefaultRole        string          `gorm:"column:join_default_role"`
 	Status                 int8            `gorm:"column:status"`
 	LowBalanceAlertUSD     decimal.Decimal `gorm:"column:low_balance_alert_usd"`
 	LowBalanceAlertedAt    *time.Time      `gorm:"column:low_balance_alerted_at"`
@@ -252,22 +285,25 @@ func Register(tx *gorm.DB, in RegisterInput) (*User, *Organization, error) {
 	}
 	affCode := genAffCode()
 	org := &Organization{
-		Slug:          fmt.Sprintf("u-%d", u.ID), // 用户 ID 派生，天然唯一
-		Name:          name,
-		Kind:          OrgKindPersonal,
-		Group:         "default", // 默认计费分组（0011）；显式设避免 GORM 零值覆盖 DB 默认
-		AffCode:       &affCode,
-		InviterOrgID:  inviterOrgID,
-		Status:        StatusActive,
-		FeatureImages: true,
-		FeatureVideo:  true,
-		CreditShards:  1,
-		NotifyEvents:  "[]",
+		Slug:            fmt.Sprintf("u-%d", u.ID), // 用户 ID 派生，天然唯一
+		Name:            name,
+		Kind:            OrgKindPersonal,
+		Group:           "default", // 默认计费分组（0011）；显式设避免 GORM 零值覆盖 DB 默认
+		AffCode:         &affCode,
+		InviterOrgID:    inviterOrgID,
+		AllowJoin:       0,
+		JoinPublic:      0,
+		JoinDefaultRole: PlatRoleUser,
+		Status:          StatusActive,
+		FeatureImages:   true,
+		FeatureVideo:    true,
+		CreditShards:    1,
+		NotifyEvents:    "[]",
 	}
 	if err := tx.Create(org).Error; err != nil {
 		return nil, nil, err
 	}
-	m := &OrgMember{OrgID: org.ID, UserID: u.ID, Role: RoleOwner}
+	m := &OrgMember{OrgID: org.ID, UserID: u.ID, Role: RoleSuperadmin}
 	if err := tx.Create(m).Error; err != nil {
 		return nil, nil, err
 	}

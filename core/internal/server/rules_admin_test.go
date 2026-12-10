@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS billing_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     pid TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL UNIQUE,
+    provider_id INTEGER DEFAULT NULL,
+    type_id INTEGER DEFAULT NULL,
     billing_type TEXT NOT NULL DEFAULT 'tokens',
     billing_rule TEXT NOT NULL DEFAULT 'standard',
     pricing_type TEXT NOT NULL DEFAULT 'standard',

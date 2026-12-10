@@ -43,9 +43,7 @@ func NewUpstreamTransport(dialCtx func(context.Context, string, string) (net.Con
 			KeepAlive: 30 * time.Second,
 		}).DialContext
 	}
-	if proxyFn != nil {
-		tr.Proxy = proxyFn
-	}
+	tr.Proxy = proxyFn
 	return tr
 }
 

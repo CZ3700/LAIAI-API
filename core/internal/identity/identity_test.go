@@ -19,6 +19,8 @@ CREATE TABLE organizations (
     kind INTEGER NOT NULL DEFAULT 0,
     white_label INTEGER NOT NULL DEFAULT 0,
     group_name TEXT NOT NULL DEFAULT 'default', aff_code TEXT, inviter_org_id INTEGER NOT NULL DEFAULT 0,
+    allow_join INTEGER NOT NULL DEFAULT 0, join_public INTEGER NOT NULL DEFAULT 0,
+    join_code TEXT UNIQUE, join_default_role TEXT NOT NULL DEFAULT 'user',
     status INTEGER NOT NULL DEFAULT 1,
     low_balance_alert_usd NUMERIC NOT NULL DEFAULT 0, low_balance_alerted_at DATETIME,
     feature_images BOOLEAN NOT NULL DEFAULT 1, feature_video BOOLEAN NOT NULL DEFAULT 1,
@@ -48,9 +50,18 @@ CREATE TABLE org_members (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     org_id INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
-    role TEXT NOT NULL DEFAULT 'member',
+    role TEXT NOT NULL DEFAULT 'user',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (org_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS org_invitations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    org_id INTEGER NOT NULL,
+    inviter_user_id INTEGER NOT NULL,
+    invitee_user_id INTEGER NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (org_id, invitee_user_id)
 );
 CREATE TABLE api_keys (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

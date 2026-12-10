@@ -62,7 +62,7 @@ type UnifiedLogEntry struct {
 
 func (s *Server) getUnifiedLogs(c *gin.Context) {
 	claims := mustClaims(c)
-	s.handleUnifiedLogs(c, claims.OrgID, false)
+	s.handleUnifiedLogs(c, claims.OrgID, false, false)
 }
 
 func (s *Server) adminListUnifiedLogs(c *gin.Context) {
@@ -75,10 +75,10 @@ func (s *Server) adminListUnifiedLogs(c *gin.Context) {
 		}
 		orgID = v
 	}
-	s.handleUnifiedLogs(c, orgID, true)
+	s.handleUnifiedLogs(c, orgID, true, s.callerIsAdmin(c))
 }
 
-func (s *Server) handleUnifiedLogs(c *gin.Context, orgID uint64, admin bool) {
+func (s *Server) handleUnifiedLogs(c *gin.Context, orgID uint64, admin, includeCostRatio bool) {
 	kindFilter := strings.ToLower(strings.TrimSpace(c.DefaultQuery("kind", "all")))
 	switch kindFilter {
 	case "all", "invocation", "task":
@@ -192,8 +192,10 @@ func (s *Server) handleUnifiedLogs(c *gin.Context, orgID uint64, admin bool) {
 		if admin {
 			item.ChannelID = inv.ChannelID
 			item.Provider = inv.Provider
-			r := inv.UpstreamCostRatio
-			item.UpstreamCostRatio = &r
+			if includeCostRatio {
+				r := inv.UpstreamCostRatio
+				item.UpstreamCostRatio = &r
+			}
 		} else {
 			item.OrgID = 0
 		}

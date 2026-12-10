@@ -234,6 +234,9 @@ func (r *Relay) AdvancedAllowPrivate() bool { return r.advancedAllowPrivate() }
 
 // advancedAllowPrivate：ext_settings 读 advanced_custom_allow_private（默认 false）。
 func (r *Relay) advancedAllowPrivate() bool {
+	if r == nil || r.DB == nil {
+		return false
+	}
 	var row struct{ Value string }
 	r.DB.Table("ext_settings").Where("name = ?", "advanced_custom_allow_private").Take(&row)
 	return row.Value == "true"

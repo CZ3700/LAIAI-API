@@ -496,10 +496,12 @@ func (s *Server) handleDeleteClassification(c *gin.Context, settingKey string, d
 			switch settingKey {
 			case v1KeyModelProviders:
 				_ = tx.Model(&pricing.ModelRuleBinding{}).Where("provider_id = ?", id).Update("provider_id", 0).Error
+				_ = tx.Model(&pricing.BillingRule{}).Where("provider_id = ?", id).Update("provider_id", nil).Error
 			case v1KeyModelAPIProviders:
 				_ = tx.Model(&pricing.ModelRuleBinding{}).Where("api_provider_id = ?", id).Update("api_provider_id", 0).Error
 			case v1KeyModelTypes:
 				_ = tx.Model(&pricing.ModelRuleBinding{}).Where("type_id = ?", id).Update("type_id", 0).Error
+				_ = tx.Model(&pricing.BillingRule{}).Where("type_id = ?", id).Update("type_id", nil).Error
 			}
 		}
 		if err := updateSettingJSON(tx, settingKey, defaults, func(list *[]v1compat.ClassificationItem) error {
@@ -706,6 +708,9 @@ func (s *Server) v1ListChannelCategories(c *gin.Context) {
 func (s *Server) v1ListBillingRules(c *gin.Context) {
 	ctx := c.Request.Context()
 	_ = v1compat.EnsurePresetRules(ctx, s.db)
+	if s.getSetting("v1_billing_rules_class_backfill_v1") != "1" {
+		_ = s.EnsureBillingRulesClassificationBackfill(ctx)
+	}
 	rows := []pricing.BillingRule{}
 	if err := s.readOnly().WithContext(ctx).Order("sort_order DESC, id DESC").Find(&rows).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "list billing rules failed")
@@ -731,6 +736,8 @@ func (s *Server) v1RestoreDefaultBillingRule(c *gin.Context) {
 		return
 	}
 	updates := map[string]any{
+		"provider_id":                preset.ProviderID,
+		"type_id":                    preset.TypeID,
 		"billing_type":               preset.BillingType,
 		"billing_rule":               preset.BillingRule,
 		"pricing_type":               preset.PricingType,

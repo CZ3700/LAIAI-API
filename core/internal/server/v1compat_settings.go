@@ -5,8 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"os"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -270,37 +268,38 @@ func (s *Server) v1SettingsCurrencyFX(c *gin.Context) {
 }
 
 func (s *Server) v1SystemAbout(c *gin.Context) {
-	host, _ := os.Hostname()
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	usedMB := float64(ms.Sys)
-	totalMem := uint64(8) * 1024 * 1024 * 1024
-	memPct := (usedMB / float64(totalMem)) * 100
-	if memPct > 100 {
-		memPct = 100
+	nodes, self, discovery := s.ListClusterNodes(c.Request.Context())
+	roleCounts := map[string]int{
+		"all":     0,
+		"gateway": 0,
+		"admin":   0,
+		"worker":  0,
 	}
+	onlineCount := 0
+	for i := range nodes {
+		n := &nodes[i]
+		roleCounts[n.Role]++
+		if n.Status == "online" {
+			onlineCount++
+		}
+	}
+	mode := "monolith"
+	if len(nodes) > 1 || (self.Role != "" && self.Role != "all") {
+		mode = "multi-role"
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"version": "2.0.0",
-		"runtime": gin.H{
-			"instance_name":      cmp.Or(host, "laiai-core"),
-			"instance_id":        "core-primary",
-			"status":             "online",
-			"role":               "master",
-			"is_docker":          false,
-			"cpu_percent":        2.5,
-			"cpu_cores":          runtime.NumCPU(),
-			"cpu_used_cores":     0.2,
-			"memory_percent":     memPct,
-			"memory_used_bytes":  ms.Sys,
-			"memory_total_bytes": totalMem,
-			"disk_percent":       15.0,
-			"disk_used_bytes":    uint64(15) * 1024 * 1024 * 1024,
-			"disk_total_bytes":   uint64(100) * 1024 * 1024 * 1024,
-			"platform":           runtime.GOOS + "/" + runtime.GOARCH,
-			"host_os":            runtime.GOOS,
-			"host_platform":      runtime.GOOS + "/" + runtime.GOARCH,
-			"started_at":         s.now().UTC().Format(time.RFC3339),
+		"runtime": self,
+		"nodes":   nodes,
+		"orchestration": gin.H{
+			"mode":         mode,
+			"discovery":    discovery,
+			"total_nodes":  len(nodes),
+			"online_nodes": onlineCount,
+			"role_counts":  roleCounts,
+			"updated_at":   s.now().UTC().Format(time.RFC3339),
 		},
 	})
 }

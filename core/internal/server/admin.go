@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/csv"
@@ -46,11 +47,9 @@ func (s *Server) resolveAdmin(c *gin.Context) (label, role string, uid uint64, o
 			if e := s.db.WithContext(c.Request.Context()).
 				Select("id, role, status").First(&u, claims.UserID).Error; e == nil &&
 				u.Status == identity.StatusActive {
-				r := u.Role
-				if r == "" {
-					r = identity.PlatRoleUser
-				}
+				r := identity.NormalizeRole(u.Role)
 				// 审计标签只存 user#id(role)，不含 email（P2-4：审计日志禁 PII，红线 8）
+				c.Set("claims", claims)
 				return fmt.Sprintf("user#%d(%s)", u.ID, r), r, u.ID, true
 			}
 		}
@@ -886,15 +885,22 @@ func (s *Server) adminListOrgs(c *gin.Context) {
 		// Entitlements（P0-2 功能调配）：无配置行 → COALESCE 回平台默认（全开/不限）。
 		FeatureImages bool `json:"feature_images"`
 		FeatureVideo  bool `json:"feature_video"`
-		MaxMembers    int  `json:"max_members"`
-		MaxAPIKeys    int  `json:"max_api_keys"`
-		ShardCount    int  `json:"shard_count"` // 规模化：余额账户物理分片数（无配置=1）
+		MaxMembers      int    `json:"max_members"`
+		MaxAPIKeys      int    `json:"max_api_keys"`
+		ShardCount      int    `json:"shard_count"` // 规模化：余额账户物理分片数（无配置=1）
+		AllowJoin       int8   `json:"allow_join"`
+		JoinPublic      int8   `json:"join_public"`
+		JoinCode        string `json:"join_code"`
+		JoinDefaultRole string `json:"join_default_role"`
 	}
 	// 活跃度子查询独立聚合（每 org 一行），避免与 members 子查询交叉相乘。
 	// 余额/冻结用相关子查询 SUM 跨所有分片（分片 org 的 ledger_accounts 有多行；JOIN 会扇出→行重复/漏算）。
 	err := s.db.Raw(`
 		SELECT o.id, o.name, o.kind, o.status, o.group_name AS "group",
-		       COALESCE(u.email, '') AS owner_email,
+		       COALESCE((SELECT u.email FROM org_members om
+		           JOIN users u ON u.id = om.user_id
+		           WHERE om.org_id = o.id AND om.role IN ('superadmin', 'owner')
+		           ORDER BY om.id LIMIT 1), '') AS owner_email,
 		       (SELECT COUNT(*) FROM org_members m WHERE m.org_id = o.id) AS members,
 		       (SELECT COALESCE(SUM(la.posted_balance), 0) FROM ledger_accounts la
 		           WHERE la.org_id = o.id AND la.type = 'user_credit') AS posted_balance,
@@ -907,10 +913,12 @@ func (s *Server) adminListOrgs(c *gin.Context) {
 		       o.feature_video AS feature_video,
 		       o.max_members AS max_members,
 		       o.max_api_keys AS max_api_keys,
-		       o.credit_shards AS shard_count
+		       o.credit_shards AS shard_count,
+		       o.allow_join AS allow_join,
+		       o.join_public AS join_public,
+		       COALESCE(o.join_code, '') AS join_code,
+		       COALESCE(NULLIF(o.join_default_role, ''), 'user') AS join_default_role
 		FROM organizations o
-		LEFT JOIN org_members om ON om.org_id = o.id AND om.role = 'owner'
-		LEFT JOIN users u ON u.id = om.user_id
 		LEFT JOIN (
 		    SELECT org_id, COUNT(*) AS calls,
 		           COALESCE(SUM(cost_usd), 0) AS spend, MAX(created_at) AS last_active
@@ -1458,6 +1466,104 @@ func (s *Server) adminSetOrgShards(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"org_id": id, "type": accType, "shard_count": req.ShardCount})
 }
 
+// adminCreateUser：POST /api/admin/users —— 管理员新增用户并指定平台角色（默认 user）。
+// 仅 superadmin（含 X-Admin-Token）可直接创建 support/admin/superadmin 或非 default 计费分组。
+func (s *Server) adminCreateUser(c *gin.Context) {
+	var req struct {
+		Email       string `json:"email" binding:"required"`
+		Password    string `json:"password" binding:"required"`
+		DisplayName string `json:"display_name"`
+		Role        string `json:"role"`
+		Group       string `json:"group"`
+		AdminRemark string `json:"admin_remark"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		fail(c, http.StatusBadRequest, "email and password are required")
+		return
+	}
+	role := cmp.Or(strings.ToLower(strings.TrimSpace(req.Role)), identity.PlatRoleUser)
+	if !identity.ValidRole(role) {
+		fail(c, http.StatusBadRequest, "invalid role (user|support|admin|superadmin)")
+		return
+	}
+	actorRole := c.GetString("actor_role")
+	if role != identity.PlatRoleUser && identity.RoleRank(actorRole) < identity.RoleRank(identity.PlatRoleSuperadmin) {
+		fail(c, http.StatusForbidden, "superadmin role required to assign non-user roles")
+		return
+	}
+	group := cmp.Or(strings.TrimSpace(req.Group), "default")
+	if group != "default" && identity.RoleRank(actorRole) < identity.RoleRank(identity.PlatRoleSuperadmin) {
+		fail(c, http.StatusForbidden, "superadmin role required to assign custom billing group")
+		return
+	}
+	if isReservedSyntheticEmail(req.Email) {
+		fail(c, http.StatusBadRequest, "this email domain is reserved")
+		return
+	}
+	remark := strings.TrimSpace(req.AdminRemark)
+	if len([]rune(remark)) > 500 {
+		fail(c, http.StatusBadRequest, "remark too long (max 500 chars)")
+		return
+	}
+
+	var user *identity.User
+	var org *identity.Organization
+	err := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		var rerr error
+		user, org, rerr = identity.Register(tx, identity.RegisterInput{
+			Email:         req.Email,
+			Password:      req.Password,
+			DisplayName:   req.DisplayName,
+			EmailVerified: true,
+		})
+		if rerr != nil {
+			return rerr
+		}
+		updates := map[string]any{}
+		if role != identity.PlatRoleUser {
+			updates["role"] = role
+		}
+		if remark != "" {
+			updates["admin_remark"] = remark
+		}
+		if len(updates) > 0 {
+			if err := tx.Model(&identity.User{}).Where("id = ?", user.ID).Updates(updates).Error; err != nil {
+				return err
+			}
+		}
+		if group != "default" {
+			if err := tx.Model(&identity.Organization{}).Where("id = ?", org.ID).Update("group_name", group).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, identity.ErrEmailTaken):
+			fail(c, http.StatusConflict, "email already registered")
+		case errors.Is(err, identity.ErrInvalidInput):
+			fail(c, http.StatusBadRequest, err.Error())
+		default:
+			fail(c, http.StatusInternalServerError, "create user failed")
+		}
+		return
+	}
+
+	// 红线 8：审计日志详情禁止落邮箱明文（PII）。
+	s.writeAudit(c, "user_create", strconv.FormatUint(user.ID, 10), "created user role="+role)
+	c.JSON(http.StatusCreated, gin.H{
+		"id":           user.ID,
+		"email":        user.Email,
+		"display_name": user.DisplayName,
+		"role":         role,
+		"status":       user.Status,
+		"org_id":       org.ID,
+		"group":        group,
+		"admin_remark": remark,
+	})
+}
+
 // adminListUsers：GET /api/admin/users?page=&q= —— 用户清单（含状态/注册时间，运营视图）。
 func (s *Server) adminListUsers(c *gin.Context) {
 	page := 1
@@ -1504,7 +1610,7 @@ func (s *Server) adminListUsers(c *gin.Context) {
 		LEFT JOIN organizations o ON o.id = (
 		    SELECT om.org_id FROM org_members om
 		    JOIN organizations oo ON oo.id = om.org_id
-		    WHERE om.user_id = u.id AND om.role = 'owner' AND oo.kind = 0
+		    WHERE om.user_id = u.id AND om.role IN ('superadmin', 'owner') AND oo.kind = 0
 		    ORDER BY om.org_id LIMIT 1)`+
 		where+` ORDER BY u.id DESC LIMIT ? OFFSET ?`, pageArgs...).Scan(&rows)
 

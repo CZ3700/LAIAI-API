@@ -44,7 +44,22 @@ type probedUpstreamModelDTO struct {
 }
 
 func (s *Server) matchDefaultRulesForModel(ctx context.Context, modelID, typeName string, billingRules []pricing.BillingRule, forwardRules []forward.ForwardRule) (uint64, uint64) {
+	return s.matchRulesForProviderAndType("", typeName, modelID, "", "", billingRules, forwardRules)
+}
+
+func (s *Server) matchRulesForProviderAndType(
+	providerName string,
+	typeName string,
+	modelID string,
+	targetBaseURL string,
+	billingRuleHint string,
+	billingRules []pricing.BillingRule,
+	forwardRules []forward.ForwardRule,
+) (uint64, uint64) {
 	lowerModel := strings.ToLower(strings.TrimSpace(modelID))
+	lowerProv := strings.ToLower(strings.TrimSpace(providerName))
+	lowerURL := strings.ToLower(strings.TrimSpace(targetBaseURL))
+	lowerRuleHint := strings.ToLower(strings.TrimSpace(billingRuleHint))
 
 	findBillingByPID := func(pid string) uint64 {
 		for _, r := range billingRules {
@@ -62,74 +77,223 @@ func (s *Server) matchDefaultRulesForModel(ctx context.Context, modelID, typeNam
 		}
 		return 0
 	}
-	findForwardByEID := func(eid string) uint64 {
-		for _, r := range forwardRules {
-			if r.IsActive == 1 && r.EID == eid {
-				return r.ID
+	findFwd := func(eids []string, names []string, category string, keywords ...string) uint64 {
+		for _, eid := range eids {
+			if eid == "" {
+				continue
+			}
+			for _, r := range forwardRules {
+				if r.IsActive == 1 && r.EID == eid {
+					return r.ID
+				}
+			}
+		}
+		for _, name := range names {
+			if name == "" {
+				continue
+			}
+			for _, r := range forwardRules {
+				if r.IsActive == 1 && r.Name == name {
+					return r.ID
+				}
+			}
+		}
+		for _, kw := range keywords {
+			kwLower := strings.ToLower(kw)
+			for _, r := range forwardRules {
+				if r.IsActive != 1 {
+					continue
+				}
+				if category != "" && r.Category != category {
+					continue
+				}
+				hay := strings.ToLower(r.Name + " " + r.RuleType + " " + r.Description)
+				if strings.Contains(hay, kwLower) {
+					return r.ID
+				}
 			}
 		}
 		return 0
 	}
-	findForwardByCategory := func(cat string) uint64 {
-		for _, r := range forwardRules {
-			if r.IsActive == 1 && (r.Category == cat || strings.Contains(strings.ToLower(r.Name), strings.ToLower(cat))) {
-				return r.ID
+	hasAny := func(hay string, needles ...string) bool {
+		for _, n := range needles {
+			if strings.Contains(hay, n) {
+				return true
 			}
 		}
-		return 0
+		return false
 	}
+
+	isVolcURL := hasAny(lowerURL, "volces", "byteplus", "ark.")
+	isIntlVolcURL := hasAny(lowerURL, "byteplus", "ap-southeast", "intl")
+	isDashScopeURL := hasAny(lowerURL, "dashscope", "aliyuncs")
+	isAnthropicURL := hasAny(lowerURL, "anthropic")
+	isGoogleURL := hasAny(lowerURL, "googleapis", "generativelanguage")
+
+	isVolc := hasAny(lowerProv, "火山", "字节", "volc", "doubao", "ark") || hasAny(lowerModel, "seedance", "seedream", "doubao", "seed-audio", "seed-tts")
+	isAli := hasAny(lowerProv, "阿里", "百炼", "qwen", "ali", "dashscope") || hasAny(lowerModel, "qwen", "wan", "happywan", "gte-rerank", "text-embedding-v")
+	isKling := hasAny(lowerProv, "可灵", "kling") || strings.Contains(lowerModel, "kling")
+	isVidu := hasAny(lowerProv, "vidu") || strings.Contains(lowerModel, "vidu")
+	isMiniMax := hasAny(lowerProv, "minimax", "海螺") || hasAny(lowerModel, "minimax", "hailuo", "abab") || strings.Contains(lowerRuleHint, "minimax")
+	isJimeng := hasAny(lowerProv, "即梦", "jimeng", "dreamina") || hasAny(lowerModel, "jimeng", "dreamina")
+	isTencent := hasAny(lowerProv, "腾讯", "混元", "tencent", "qcloud") || hasAny(lowerModel, "hunyuan", "hy-image", "scene-image")
+	isGoogle := hasAny(lowerProv, "google", "gemini") || hasAny(lowerModel, "gemini", "imagen", "veo", "gemma")
+	isAnthropic := hasAny(lowerProv, "anthropic", "claude") || strings.Contains(lowerModel, "claude")
+	isOpenAI := hasAny(lowerProv, "openai") || hasAny(lowerModel, "gpt-", "dall-e", "tts-", "whisper")
 
 	var bID, fID uint64
 	switch typeName {
 	case "视频":
 		switch {
 		case strings.Contains(lowerModel, "seedance"):
-			bID = cmp.Or(findBillingByPID("preset-seedance-video"), findBillingByType(pricing.BillingTypeDuration))
-			fID = cmp.Or(findForwardByEID("seedance-video"), findForwardByCategory("视频"))
-		case strings.Contains(lowerModel, "kling"):
-			bID = cmp.Or(findBillingByPID("preset-kling-video"), findBillingByType(pricing.BillingTypeDuration))
-			fID = cmp.Or(findForwardByEID("kling-video"), findForwardByCategory("视频"))
-		case strings.Contains(lowerModel, "vidu"):
-			bID = findBillingByType(pricing.BillingTypeDuration)
-			fID = cmp.Or(findForwardByEID("vidu-video"), findForwardByCategory("视频"))
-		case strings.Contains(lowerModel, "wan"):
-			bID = findBillingByType(pricing.BillingTypeDuration)
-			fID = cmp.Or(findForwardByEID("wan-video"), findForwardByCategory("视频"))
+			switch {
+			case hasAny(lowerModel, "2-5", "2.5"):
+				bID = cmp.Or(findBillingByPID("77795"), findBillingByPID("71749"), findBillingByType(pricing.BillingTypeTokens))
+			case strings.Contains(lowerModel, "fast"):
+				bID = cmp.Or(findBillingByPID("77676"), findBillingByPID("71749"), findBillingByType(pricing.BillingTypeTokens))
+			case strings.Contains(lowerModel, "mini"):
+				bID = cmp.Or(findBillingByPID("77023"), findBillingByPID("71749"), findBillingByType(pricing.BillingTypeTokens))
+			default:
+				bID = cmp.Or(findBillingByPID("71749"), findBillingByType(pricing.BillingTypeTokens))
+			}
 		default:
 			bID = findBillingByType(pricing.BillingTypeDuration)
-			fID = findForwardByCategory("视频")
 		}
+		switch {
+		case (isVolc || isVolcURL) && isIntlVolcURL:
+			fID = cmp.Or(findFwd([]string{"18143", "13712"}, []string{"火山方舟 视频素材转换(国际版)", "火山方舟 视频生成"}, "视频", "国际版", "火山方舟 视频生成"))
+		case isVolc || isVolcURL:
+			fID = findFwd([]string{"13712"}, []string{"火山方舟 视频生成"}, "视频", "火山方舟 视频生成")
+		case isKling:
+			if strings.Contains(lowerModel, "omni") {
+				fID = findFwd([]string{"19306"}, []string{"可灵 Omni 视频 3.0（推荐）"}, "视频", "可灵 omni")
+			} else {
+				fID = findFwd([]string{"15476"}, []string{"可灵视频 3.0（文/图·推荐）"}, "视频", "可灵视频")
+			}
+		case isVidu:
+			fID = findFwd([]string{"17133"}, []string{"Vidu 官方旗舰视频生成"}, "视频", "vidu")
+		case isAli || isDashScopeURL:
+			fID = findFwd([]string{"12821"}, []string{"阿里百炼 DashScope 视频生成"}, "视频", "dashscope 视频")
+		case isMiniMax:
+			if strings.Contains(lowerURL, "fal.run") || lowerRuleHint == "fal_ref_video" {
+				fID = findFwd([]string{"16877"}, []string{"fal.ai MiniMax H3 Max 参考生视频"}, "视频", "fal.ai")
+			} else {
+				fID = findFwd([]string{"17885"}, []string{"MiniMax 视频生成"}, "视频", "minimax 视频")
+			}
+		case isJimeng:
+			fID = findFwd([]string{"12043"}, []string{"即梦AI 视频生成"}, "视频", "即梦ai 视频")
+		case isTencent:
+			fID = findFwd([]string{"14918"}, []string{"腾讯云 VOD AIGC 生视频"}, "视频", "腾讯云 vod aigc 生视频")
+		default:
+			fID = findFwd([]string{"13327"}, []string{"OpenAI 兼容原生通道 (视频)"}, "视频", "openai 兼容原生通道")
+		}
+
 	case "图片":
-		bID = cmp.Or(findBillingByPID("preset-per-image"), findBillingByType(pricing.BillingTypeRequests))
-		if strings.Contains(lowerModel, "seedream") {
-			fID = cmp.Or(findForwardByEID("volc-image"), findForwardByCategory("图片"))
-		} else {
-			fID = cmp.Or(findForwardByEID("openai-images"), findForwardByCategory("图片"))
+		bID = cmp.Or(findBillingByPID("79321"), findBillingByType(pricing.BillingTypeRequests))
+		switch {
+		case isVolc || isVolcURL || strings.Contains(lowerRuleHint, "seedream"):
+			fID = findFwd([]string{"17682"}, []string{"火山方舟 图片生成"}, "图片", "火山方舟 图片")
+		case isGoogle || isGoogleURL:
+			fID = findFwd([]string{"15471"}, []string{"Google Gemini 原生生图"}, "图片", "gemini 原生生图")
+		case isAli || isDashScopeURL:
+			fID = findFwd([]string{"19709"}, []string{"阿里百炼 DashScope 图片生成"}, "图片", "dashscope 图片")
+		case isKling || strings.Contains(lowerModel, "kolors"):
+			if strings.Contains(lowerModel, "omni") || strings.Contains(lowerModel, "image-o1") {
+				fID = findFwd([]string{"12793"}, []string{"可灵 Omni 图片 (kling-v3-omni/image-o1)"}, "图片", "可灵 omni 图片")
+			} else {
+				fID = findFwd([]string{"12983"}, []string{"可灵 图片生成"}, "图片", "可灵 图片")
+			}
+		case isMiniMax:
+			fID = findFwd([]string{"15638"}, []string{"MiniMax 图片生成"}, "图片", "minimax 图片")
+		case isJimeng:
+			fID = findFwd([]string{"16318"}, []string{"即梦AI 图片生成"}, "图片", "即梦ai 图片")
+		case isTencent:
+			switch {
+			case hasAny(lowerModel, "v3.5", "v35"):
+				fID = findFwd([]string{"17884"}, []string{"腾讯云 TokenHub 混元生图 3.5"}, "图片", "混元生图 3.5")
+			case strings.Contains(lowerModel, "hy-image"):
+				fID = findFwd([]string{"11857"}, []string{"腾讯云 TokenHub 混元生图 3.0"}, "图片", "混元生图 3.0")
+			case strings.Contains(lowerModel, "scene-image"):
+				fID = findFwd([]string{"15316"}, []string{"腾讯云 MPS 场景生图 (同步轮询)"}, "图片", "场景生图")
+			default:
+				fID = findFwd([]string{"19293"}, []string{"腾讯云 VOD AIGC 生图 (同步轮询)"}, "图片", "vod aigc 生图")
+			}
+		case isOpenAI:
+			fID = findFwd([]string{"18257"}, []string{"GPT 官方图片生成"}, "图片", "gpt 官方图片")
+		default:
+			fID = findFwd([]string{"19823"}, []string{"OpenAI 兼容原生通道 (图片)"}, "图片", "openai 兼容原生通道")
 		}
+
 	case "音频":
-		bID = cmp.Or(findBillingByPID("preset-tts-chars"), findBillingByType(pricing.BillingTypeRequests))
-		fID = cmp.Or(findForwardByEID("openai-audio-speech"), findForwardByCategory("音频"))
-	case "向量":
-		bID = findBillingByType(pricing.BillingTypeTokens)
-		fID = cmp.Or(findForwardByEID("openai-embeddings"), findForwardByCategory("向量"))
-	case "排序":
-		bID = findBillingByType(pricing.BillingTypeRequests)
-		fID = cmp.Or(findForwardByEID("rerank-v1"), findForwardByCategory("排序"))
-	case "封装":
-		bID = findBillingByType(pricing.BillingTypeRequests)
-		fID = cmp.Or(findForwardByCategory("封装"), findForwardByCategory("视频"))
-	default: // 聊天
-		if strings.Contains(lowerModel, "claude") {
-			bID = cmp.Or(findBillingByPID("preset-claude-cache"), findBillingByType(pricing.BillingTypeTokens))
-			fID = cmp.Or(findForwardByEID("anthropic-messages"), findForwardByCategory("聊天"))
-		} else if strings.Contains(lowerModel, "gemini") {
-			bID = findBillingByType(pricing.BillingTypeTokens)
-			fID = cmp.Or(findForwardByEID("gemini-generate"), findForwardByCategory("聊天"))
+		if strings.Contains(lowerModel, "seed-audio") || lowerRuleHint == "volc_audio_gen" {
+			bID = cmp.Or(findBillingByPID("77403"), findBillingByPID("78511"), findBillingByType(pricing.BillingTypeDuration))
 		} else {
-			bID = cmp.Or(findBillingByPID("preset-openai-tokens"), findBillingByType(pricing.BillingTypeTokens))
-			fID = cmp.Or(findForwardByEID("openai-chat"), findForwardByCategory("聊天"))
+			bID = cmp.Or(findBillingByPID("78511"), findBillingByType(pricing.BillingTypeRequests))
+		}
+		if isVolc || isVolcURL {
+			if strings.Contains(lowerModel, "seed-audio") || lowerRuleHint == "volc_audio_gen" {
+				fID = findFwd([]string{"15884"}, []string{"火山音频生成"}, "音频", "火山音频生成")
+			} else if hasAny(lowerModel, "tts", "seed-tts") || hasAny(lowerURL, "openspeech", "volces") {
+				fID = findFwd([]string{"14370"}, []string{"火山方舟 语音合成"}, "音频", "火山方舟 语音合成")
+			}
+		}
+		if fID == 0 {
+			fID = findFwd([]string{"12887"}, []string{"OpenAI 兼容原生通道 (语音)"}, "音频", "openai 兼容原生通道")
+		}
+
+	case "向量":
+		bID = cmp.Or(findBillingByPID("76487"), findBillingByType(pricing.BillingTypeTokens))
+		switch {
+		case isVolc || isVolcURL:
+			fID = findFwd([]string{"13204"}, []string{"火山方舟 多模态向量"}, "向量", "火山方舟 多模态向量")
+		case isAli || isDashScopeURL:
+			fID = findFwd([]string{"12407"}, []string{"阿里百炼 DashScope 文本向量 (OpenAI兼容)"}, "向量", "dashscope 文本向量")
+		default:
+			fID = cmp.Or(findFwd([]string{"18993"}, []string{"OpenAI 兼容原生通道 (向量)"}, "向量", "openai 兼容原生通道"), findFwd(nil, nil, "向量", "向量"))
+		}
+
+	case "排序":
+		bID = cmp.Or(findBillingByPID("71742"), findBillingByType(pricing.BillingTypeTokens))
+		switch {
+		case strings.Contains(lowerModel, "gte-rerank"):
+			fID = findFwd([]string{"16769"}, []string{"阿里百炼 DashScope 排序 (原生)"}, "排序", "排序 (原生)")
+		case isAli || isDashScopeURL:
+			fID = findFwd([]string{"19582"}, []string{"阿里百炼 DashScope 排序 (兼容模式)"}, "排序", "排序 (兼容模式)")
+		default:
+			fID = cmp.Or(findFwd([]string{"18994"}, []string{"OpenAI 兼容原生通道 (排序)"}, "排序", "openai 兼容原生通道"), findFwd(nil, nil, "排序", "排序"))
+		}
+
+	case "封装", "媒体工具":
+		bID = cmp.Or(findBillingByPID("78242"), findBillingByType(pricing.BillingTypeRequests))
+		switch {
+		case hasAny(lowerModel, "erase", "subtitle", "字幕"):
+			fID = findFwd([]string{"19590"}, []string{"火山 MediaKit 视频字幕擦除"}, "封装", "字幕擦除")
+		case hasAny(lowerModel, "remove-image-background", "remove_bg", "背景"):
+			fID = findFwd([]string{"12070"}, []string{"火山 MediaKit 图像背景移除"}, "封装", "背景移除")
+		case hasAny(lowerModel, "enhance-image", "image_enhance"):
+			fID = findFwd([]string{"13366"}, []string{"火山 MediaKit 图像画质增强"}, "封装", "图像画质增强")
+		default:
+			fID = findFwd([]string{"17799"}, []string{"火山 MediaKit 视频画质增强"}, "封装", "视频画质增强")
+		}
+
+	default: // 聊天
+		bID = cmp.Or(findBillingByPID("75838"), findBillingByType(pricing.BillingTypeTokens))
+		switch {
+		case isGoogle || isGoogleURL:
+			fID = findFwd([]string{"11574"}, []string{"Google Gemini 格式转换 (聊天)"}, "聊天", "gemini 格式转换")
+		case isAnthropic || isAnthropicURL:
+			fID = findFwd([]string{"14132"}, []string{"Anthropic 原生转化"}, "聊天", "anthropic 原生转化")
+		case isVolcURL || (isVolc && lowerURL == ""):
+			fID = findFwd([]string{"16252"}, []string{"火山方舟 聊天"}, "聊天", "火山方舟 聊天")
+		case isDashScopeURL || (isAli && lowerURL == ""):
+			fID = findFwd([]string{"11659"}, []string{"阿里百炼 DashScope 聊天"}, "聊天", "dashscope 聊天")
+		case isMiniMax:
+			fID = findFwd([]string{"10721"}, []string{"MiniMax 聊天"}, "聊天", "minimax 聊天")
+		default:
+			fID = findFwd([]string{"18992"}, []string{"OpenAI 兼容原生通道 (聊天)"}, "聊天", "openai 兼容原生通道")
 		}
 	}
+
 	if bID == 0 && len(billingRules) > 0 {
 		bID = billingRules[0].ID
 	}
@@ -137,46 +301,6 @@ func (s *Server) matchDefaultRulesForModel(ctx context.Context, modelID, typeNam
 		fID = forwardRules[0].ID
 	}
 	return bID, fID
-}
-
-func suggestForwardRuleForProbeTarget(targetBaseURL, modelID string, channelDefaultRuleID, defaultFID uint64, forwardRules []forward.ForwardRule) uint64 {
-	if channelDefaultRuleID > 0 {
-		return channelDefaultRuleID
-	}
-	lowerURL := strings.ToLower(strings.TrimSpace(targetBaseURL))
-	if lowerURL == "" {
-		return defaultFID
-	}
-	lowerModel := strings.ToLower(modelID)
-	var urlKeywords []string
-	switch {
-	case strings.Contains(lowerURL, "byteplus") || strings.Contains(lowerURL, "ap-southeast") || strings.Contains(lowerURL, "intl"):
-		urlKeywords = []string{"byteplus", "intl"}
-	case strings.Contains(lowerURL, "volces") || strings.Contains(lowerURL, "ark.cn-"):
-		urlKeywords = []string{"volc", "ark", "seedance"}
-	case strings.Contains(lowerURL, "anthropic"):
-		urlKeywords = []string{"anthropic", "claude"}
-	case strings.Contains(lowerURL, "googleapis") || strings.Contains(lowerURL, "generativelanguage"):
-		urlKeywords = []string{"gemini", "google"}
-	case strings.Contains(lowerURL, "dashscope"):
-		urlKeywords = []string{"dashscope", "wan"}
-	}
-	for _, kw := range urlKeywords {
-		for _, r := range forwardRules {
-			if r.IsActive != 1 {
-				continue
-			}
-			hay := strings.ToLower(r.EID + " " + r.Name + " " + r.Description + " " + r.ConfigJSON)
-			if !strings.Contains(hay, kw) {
-				continue
-			}
-			if !strings.Contains(lowerModel, "seedance") && strings.Contains(hay, "seedance") {
-				continue
-			}
-			return r.ID
-		}
-	}
-	return defaultFID
 }
 
 type probeTargetSpec struct {
@@ -225,7 +349,16 @@ func (s *Server) resolveProbeTargets(ctx context.Context, req struct {
 		var ch relay.Channel
 		if err := s.db.WithContext(ctx).First(&ch, req.ChannelID).Error; err == nil {
 			meta := s.loadV1ChannelMetaMap()[ch.ID]
-			primary, subs := s.resolveV1SubChannels(meta.PresetID, meta.Config)
+			presetID := meta.PresetID
+			if presetID == nil && ch.PresetID > 0 {
+				p := ch.PresetID
+				presetID = &p
+			}
+			rawCfg := meta.Config
+			if len(rawCfg) == 0 && strings.TrimSpace(ch.ConfigJSON) != "" && strings.TrimSpace(ch.ConfigJSON) != "{}" {
+				rawCfg = json.RawMessage(ch.ConfigJSON)
+			}
+			primary, subs := s.resolveV1SubChannels(presetID, rawCfg)
 			for _, sub := range subs {
 				if strings.TrimSpace(sub.BaseURL) != "" {
 					savedTargets = append(savedTargets, probeTargetSpec{
@@ -245,9 +378,18 @@ func (s *Server) resolveProbeTargets(ctx context.Context, req struct {
 				})
 			}
 			if len(savedTargets) == 0 && strings.TrimSpace(ch.BaseURL) != "" {
+				credEnc := ch.CredentialEnc
+				if strings.TrimSpace(credEnc) == "" {
+					var creds []relay.ChannelCredential
+					if err := s.db.WithContext(ctx).
+						Where("channel_id = ? AND status = ?", ch.ID, relay.CredentialActive).
+						Order("id ASC").Limit(1).Find(&creds).Error; err == nil && len(creds) > 0 {
+						credEnc = creds[0].CredentialEnc
+					}
+				}
 				savedTargets = append(savedTargets, probeTargetSpec{
 					BaseURL:      ch.BaseURL,
-					APIKey:       s.decryptConfigSecret(ch.CredentialEnc),
+					APIKey:       s.decryptConfigSecret(credEnc),
 					ProviderType: ch.Provider,
 				})
 			}
@@ -306,6 +448,48 @@ func detectedModelsSource(detectedURL string) string {
 	}
 }
 
+func summarizeProbeFailure(pr *relay.ProbeResult) string {
+	if pr == nil {
+		return ""
+	}
+	var authStatus, serverStatus int
+	var ssrfBlocked, emptyList bool
+	allUnreachable := len(pr.Tried) > 0
+	for _, attempt := range pr.Tried {
+		if attempt.Status != 0 {
+			allUnreachable = false
+		}
+		switch {
+		case (attempt.Status == http.StatusUnauthorized || attempt.Status == http.StatusForbidden) && authStatus == 0:
+			authStatus = attempt.Status
+		case attempt.Status >= http.StatusInternalServerError && serverStatus == 0:
+			serverStatus = attempt.Status
+		}
+		switch attempt.Note {
+		case "ssrf blocked":
+			ssrfBlocked = true
+		case "empty model list":
+			emptyList = true
+		}
+	}
+	switch {
+	case ssrfBlocked:
+		return "探测失败：目标地址受 SSRF 安全策略拦截（禁止访问私网/本地/元数据地址）"
+	case authStatus > 0:
+		return fmt.Sprintf("探测失败：上游返回 HTTP %d（API Key 无效、过期或无模型列表权限）", authStatus)
+	case emptyList:
+		return "探测失败：上游 /models 返回的模型列表为空，请检查令牌分组权限"
+	case serverStatus > 0:
+		return fmt.Sprintf("探测失败：上游网关返回 HTTP %d 异常，请稍后重试或检查上游状态", serverStatus)
+	case allUnreachable:
+		return "探测失败：无法连接上游端点（超时或网络不可达），请检查 Base URL 域名与网络连通性"
+	case len(pr.Tried) > 0:
+		return "未能探测到可用模型列表，请检查 Base URL 域名与 API Key 是否正确"
+	default:
+		return pr.Message
+	}
+}
+
 func (s *Server) v1ProbeChannelModels(c *gin.Context) {
 	ctx := c.Request.Context()
 	var req struct {
@@ -361,8 +545,10 @@ func (s *Server) v1ProbeChannelModels(c *gin.Context) {
 					vendorHints[m] = owner
 				}
 			}
-		} else if pr != nil && pr.Message != "" {
-			lastErr = pr.Message
+		} else if pr != nil {
+			if msg := summarizeProbeFailure(pr); msg != "" {
+				lastErr = msg
+			}
 		}
 	}
 
@@ -398,12 +584,14 @@ func (s *Server) v1ProbeChannelModels(c *gin.Context) {
 
 	existingMap := map[string]string{}
 	existingFwdMap := map[string][]uint64{}
+	existingBillMap := map[string]uint64{}
 	extMap := s.loadV1ModelExtMap()
 	var bindings []pricing.ModelRuleBinding
-	_ = s.readOnly().WithContext(ctx).Select("model, mid, forward_rule_ids").Find(&bindings).Error
+	_ = s.readOnly().WithContext(ctx).Select("model, mid, billing_rule_id, forward_rule_ids").Find(&bindings).Error
 	for _, b := range bindings {
 		mid := cmp.Or(b.Mid, extMap[b.Model].Mid, "m-"+strconv.FormatUint(modelNumericID(b.Model), 10))
 		existingMap[b.Model] = mid
+		existingBillMap[b.Model] = b.BillingRuleID
 		existingFwdMap[b.Model] = v1compat.ParseRuleIDList(b.ForwardRuleIDs)
 	}
 	var prices []relay.ModelPrice
@@ -415,15 +603,63 @@ func (s *Server) v1ProbeChannelModels(c *gin.Context) {
 		}
 	}
 
+	providersList := s.listModelProvidersData()
+	typesList := s.listModelTypesData()
+	provByName := make(map[string]v1compat.ClassificationItem, len(providersList))
+	for _, pv := range providersList {
+		if pv.IsActive == 1 {
+			provByName[strings.ToLower(strings.TrimSpace(pv.Name))] = pv
+		}
+	}
+	typeByName := make(map[string]v1compat.ClassificationItem, len(typesList))
+	for _, tp := range typesList {
+		if tp.IsActive == 1 {
+			typeByName[strings.ToLower(strings.TrimSpace(tp.Name))] = tp
+		}
+	}
+	probeChannelHint := ""
+	switch lowerPT := strings.ToLower(strings.TrimSpace(req.ProviderType)); lowerPT {
+	case "", "openai", "custom", "兼容", "newapi", "high_availability_group":
+	default:
+		probeChannelHint = req.ProviderType
+	}
+
 	items := make([]probedUpstreamModelDTO, 0, len(discoveredOrder))
 	var newCount, existingCount int
 	for _, m := range discoveredOrder {
 		vName := vendorHints[m]
 		pID, pName, tID, tName, defFeatJSON := v1compat.InferModelProviderAndType(vName, "", m)
-		bID, fID := s.matchDefaultRulesForModel(ctx, m, tName, billingRules, forwardRules)
-		fID = suggestForwardRuleForProbeTarget(primaryTargetURL, m, channelDefaultRuleID, fID, forwardRules)
+		if pID == 99 && probeChannelHint != "" {
+			infID, infName, _, _, _ := v1compat.InferModelProviderAndType(probeChannelHint, "", m)
+			if infID != 99 {
+				pID, pName = infID, infName
+			} else if pv, ok := provByName[strings.ToLower(strings.TrimSpace(probeChannelHint))]; ok {
+				pID, pName = pv.ID, pv.Name
+			}
+		}
+		if pv, ok := provByName[strings.ToLower(strings.TrimSpace(pName))]; ok {
+			pID, pName = pv.ID, pv.Name
+		} else if pv, ok := provByName[strings.ToLower(strings.TrimSpace(vName))]; ok {
+			pID, pName = pv.ID, pv.Name
+		}
+		if tp, ok := typeByName[strings.ToLower(strings.TrimSpace(tName))]; ok {
+			tID, tName = tp.ID, tp.Name
+			if tp.DefaultFeatures != "" {
+				defFeatJSON = tp.DefaultFeatures
+			}
+		}
+		bID, fID := s.matchRulesForProviderAndType(cmp.Or(vName, pName), tName, m, primaryTargetURL, "", billingRules, forwardRules)
+		if channelDefaultRuleID > 0 {
+			fID = channelDefaultRuleID
+		}
 		existingMid, exists := existingMap[m]
+		if existingBillMap[m] > 0 {
+			bID = existingBillMap[m]
+		}
 		existingFwds := existingFwdMap[m]
+		if len(existingFwds) > 0 && fID == 0 {
+			fID = existingFwds[0]
+		}
 		conflict := exists && fID > 0 && len(existingFwds) > 0 && !slices.Contains(existingFwds, fID)
 		if exists {
 			existingCount++
@@ -572,6 +808,10 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 
 		var existingB pricing.ModelRuleBinding
 		hasExisting := s.db.WithContext(ctx).Where("model = ?", modelKey).First(&existingB).Error == nil
+		var existingFwds []uint64
+		if hasExisting {
+			existingFwds = v1compat.ParseRuleIDList(existingB.ForwardRuleIDs)
+		}
 		infProvID, infProvName, infTypeID, infTypeName, infDefFeat := v1compat.InferModelProviderAndType(cand.VendorName, "", modelKey)
 		pID := cand.ProviderID
 		if pID == 0 {
@@ -598,12 +838,12 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 		if upstreamID != modelKey {
 			channelUpstreamMap[modelKey] = upstreamID
 		}
-		if req.ChannelID != nil && *req.ChannelID > 0 && cand.ForwardRuleID > 0 {
+		if req.ChannelID != nil && *req.ChannelID > 0 && cand.ForwardRuleID > 0 && hasExisting && len(existingFwds) > 0 && !slices.Contains(existingFwds, cand.ForwardRuleID) {
 			channelFwdOverrides[modelKey] = cand.ForwardRuleID
 		}
 
 		if !hasExisting {
-			bID, fID := s.matchDefaultRulesForModel(ctx, modelKey, tName, billingRules, forwardRules)
+			bID, fID := s.matchRulesForProviderAndType(pName, tName, modelKey, "", "", billingRules, forwardRules)
 			if cand.BillingRuleID > 0 {
 				bID = cand.BillingRuleID
 			}
@@ -663,7 +903,7 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 				ForwardRuleIDs:      fwdJSON,
 				PreDeduction:        decimal.NewFromFloat(0.01),
 				SiteDiscount:        decimal.NewFromInt(1),
-				SiteDiscountEnabled: 1,
+				SiteDiscountEnabled: 0,
 				GlobalDiscount:      decimal.NewFromInt(1),
 				IsListed:            1,
 				IsActive:            1,
@@ -691,8 +931,17 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 				GroupRatios:       "{}",
 			}
 			importedCount++
-		} else if extMap[modelKey].Mid == "" {
-			ensureMids[modelKey] = mid
+		} else {
+			if len(existingFwds) == 0 && cand.ForwardRuleID > 0 {
+				if fwdBytes, err := json.Marshal([]uint64{cand.ForwardRuleID}); err == nil {
+					_ = s.db.WithContext(ctx).Model(&pricing.ModelRuleBinding{}).
+						Where("model = ?", modelKey).
+						Update("forward_rule_ids", string(fwdBytes)).Error
+				}
+			}
+			if extMap[modelKey].Mid == "" {
+				ensureMids[modelKey] = mid
+			}
 		}
 
 		importedMids = append(importedMids, mid)

@@ -362,6 +362,8 @@ func TestResolveModelRuleSQLite(t *testing.T) {
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			pid TEXT NOT NULL DEFAULT '',
 			name TEXT NOT NULL,
+			provider_id INTEGER DEFAULT NULL,
+			type_id INTEGER DEFAULT NULL,
 			billing_type TEXT NOT NULL DEFAULT 'tokens',
 			billing_rule TEXT NOT NULL DEFAULT 'standard',
 			pricing_type TEXT NOT NULL DEFAULT 'standard',
@@ -479,4 +481,35 @@ func TestRegistryExtensibilityAndErrorDistinction(t *testing.T) {
 	if _, _, err := ResolveModelRuleContext(context.Background(), bareDB, "any-model"); err == nil {
 		t.Fatal("expected real DB error when table is missing")
 	}
+}
+
+func TestVolcAudioGenPricing(t *testing.T) {
+	if !IsKnownBillingRule(BillingTypeDuration, "volc_audio_gen") {
+		t.Fatal("expected volc_audio_gen to be a known duration billing rule")
+	}
+	rule := &BillingRule{
+		BillingType:    BillingTypeDuration,
+		BillingRule:    "volc_audio_gen",
+		DurationRate:   dec("6"),
+		ExtendedConfig: `{"duration_unit":"minute","price_table":{"dubbing":4.0,"ref_no_video":1.0,"ref_video":6.0,"separate":0.35,"text":1.0}}`,
+	}
+	// 120s = 2 minutes; HasVideo=true -> ref_video=6.0/min; discount 0.85 => 2 * 6.0 * 0.85 = 10.2
+	costVideo, _ := ComputeCost(rule, UsageTokens{}, dec("0.85"), ExtractedFeatures{
+		DurationSeconds: ptrDec("120"),
+		HasVideo:        true,
+	})
+	assertDecEq(t, "volc_audio_gen ref_video", costVideo, dec("10.2"))
+
+	// 30s = 0.5 minutes; text=1.0/min; discount 1 => 0.5
+	costText, _ := ComputeCost(rule, UsageTokens{}, dec("1"), ExtractedFeatures{
+		DurationSeconds: ptrDec("30"),
+	})
+	assertDecEq(t, "volc_audio_gen text", costText, dec("0.5"))
+
+	// Explicit mode via Version="separate": 60s = 1 min * 0.35 = 0.35
+	costSep, _ := ComputeCost(rule, UsageTokens{}, dec("1"), ExtractedFeatures{
+		DurationSeconds: ptrDec("60"),
+		Version:         "separate",
+	})
+	assertDecEq(t, "volc_audio_gen separate", costSep, dec("0.35"))
 }

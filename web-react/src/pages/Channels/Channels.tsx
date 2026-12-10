@@ -40,6 +40,9 @@ const { Title, Text } = Typography;
 const { Option } = Select;
 const { useBreakpoint } = Grid;
 
+// 暂时在渠道新建/编辑页隐藏「调度与协议策略」与「转发协议与计费覆盖」，统一在 /admin/models 模型列表配置。
+const SHOW_CHANNEL_PROTOCOL_AND_STRATEGY = false;
+
 /** 视频/图片默认基准分辨率档与快捷扩展池 */
 const VIDEO_RES_PRESETS = ['480p', '720p', '1080p'] as const;
 const IMAGE_RES_PRESETS = ['1k', '2k', '4k'] as const;
@@ -1811,7 +1814,7 @@ const Channels: React.FC = () => {
         channel_id: editingChannel?.id || 0,
         preset_id: validPresetId,
         sub_channel_ids: subIds,
-        base_url: customUrl || form.getFieldValue('base_url') || '',
+        base_url: subIds.length > 0 ? customUrl : (customUrl || form.getFieldValue('base_url') || ''),
         api_key: customKey || form.getFieldValue('api_key') || '',
         provider_type: providerType || '',
       });
@@ -1843,8 +1846,11 @@ const Channels: React.FC = () => {
 
   const handleOpenProbeModal = () => {
     const presetId = form.getFieldValue('preset_id');
+    const providerType = form.getFieldValue('provider_type');
     const matchedPreset = typeof presetId === 'number' && presetId > 0 ? presets.find((p: any) => p.id === presetId) : null;
-    const initialUrl = String(matchedPreset?.base_url || form.getFieldValue('base_url') || '').trim();
+    const initialUrl = providerType === 'high_availability_group'
+      ? ''
+      : String(matchedPreset?.base_url || form.getFieldValue('base_url') || '').trim();
     setProbeCustomUrl(initialUrl);
     setProbeCustomKey('');
     setProbedModels([]);
@@ -4593,6 +4599,7 @@ const Channels: React.FC = () => {
                         </Form.Item>
 
                         {/* Forwarding Protocol Rules Summary Card */}
+                        {SHOW_CHANNEL_PROTOCOL_AND_STRATEGY && (
                         <Form.Item shouldUpdate={(prev, curr) => prev.default_forward_rule_id !== curr.default_forward_rule_id || prev.models !== curr.models} noStyle>
                           {() => {
                             const isActive = activeRightPanel === 'protocol';
@@ -4702,10 +4709,12 @@ const Channels: React.FC = () => {
                             );
                           }}
                         </Form.Item>
+                        )}
                       </Space>
                     </Form.Item>
 
                     <div style={{ marginTop: 24 }}>
+                      <div style={{ display: SHOW_CHANNEL_PROTOCOL_AND_STRATEGY ? 'block' : 'none' }}>
                       <Text strong style={{ display: 'block', marginBottom: 12 }}>调度与协议策略</Text>
                       <Form.Item
                         name="default_forward_rule_id"
@@ -4896,6 +4905,7 @@ const Channels: React.FC = () => {
                         )}
                       </Row>
                       <Form.Item name="rate" initialValue={1.0} style={{ display: 'none' }}><InputNumber /></Form.Item>
+                      </div>
 
                       {/* ─── 存储设置 ─── */}
                       <Divider style={{ margin: '12px 0 8px' }}>存储设置</Divider>
@@ -5737,7 +5747,7 @@ const Channels: React.FC = () => {
                         </Form.Item>
                       </div>
 
-                    <div style={{ display: activeRightPanel === 'protocol' ? 'block' : 'none', animation: 'fadeIn 0.2s' }}>
+                    <div style={{ display: SHOW_CHANNEL_PROTOCOL_AND_STRATEGY && activeRightPanel === 'protocol' ? 'block' : 'none', animation: 'fadeIn 0.2s' }}>
                       <Title level={4} style={{ margin: 0, marginBottom: 12 }}>转发协议与计费覆盖</Title>
                       <Alert
                         type="info"

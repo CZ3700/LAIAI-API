@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
-import { Button, Card, Form, Input, Space, Typography, message } from 'antd';
-import { LockOutlined, MailOutlined, SafetyOutlined, UserOutlined } from '@ant-design/icons';
-import { Link, useNavigate } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { Button, Card, Form, Input, Select, Space, Typography, message } from 'antd';
+import { LockOutlined, MailOutlined, SafetyOutlined, TeamOutlined, UserOutlined } from '@ant-design/icons';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import request from '../../utils/request';
 import useAuthStore from '../../store/auth';
@@ -12,6 +12,7 @@ import { solidAccent } from '../../theme/tokens';
 export const Register: React.FC = () => {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { setAuth } = useAuthStore();
   const { settings } = useSettingsStore();
   const { themeMode } = useThemeStore();
@@ -19,10 +20,24 @@ export const Register: React.FC = () => {
 
   const [loading, setLoading] = useState(false);
   const [sendingCode, setSendingCode] = useState(false);
+  const [publicTeams, setPublicTeams] = useState<any[]>([]);
 
   const isLight = themeMode === 'light';
   const accent = solidAccent(isLight ? 'light' : 'dark');
   const emailVerification = Boolean(settings?.registration?.email_verification_enabled);
+
+  useEffect(() => {
+    const code = searchParams.get('team_code');
+    if (code) {
+      form.setFieldValue('team_join_code', code.trim());
+    }
+    request
+      .get('/orgs/public', { skipErrorHandler: true } as any)
+      .then((res: any) => {
+        setPublicTeams(Array.isArray(res?.orgs) ? res.orgs : []);
+      })
+      .catch(() => {});
+  }, [form, searchParams]);
 
   const onSendCode = async () => {
     const email = String(form.getFieldValue('email') || '').trim();
@@ -46,6 +61,8 @@ export const Register: React.FC = () => {
     password: string;
     display_name?: string;
     code?: string;
+    team_join_code?: string;
+    team_org_id?: number;
   }) => {
     setLoading(true);
     try {
@@ -54,6 +71,8 @@ export const Register: React.FC = () => {
         password: values.password,
         display_name: values.display_name?.trim(),
         code: values.code?.trim(),
+        team_join_code: values.team_join_code?.trim() || undefined,
+        team_org_id: values.team_org_id ? Number(values.team_org_id) : undefined,
       });
       const tok = res?.token || res?.access_token;
       if (tok) {
@@ -142,6 +161,23 @@ export const Register: React.FC = () => {
               ]}
             >
               <Input.Password prefix={<LockOutlined />} placeholder="••••••••" autoComplete="new-password" />
+            </Form.Item>
+
+            {publicTeams.length > 0 && (
+              <Form.Item name="team_org_id" label={t('auth.join_public_team', '加入开放团队组织（可选）')}>
+                <Select
+                  allowClear
+                  placeholder="注册即加入指定团队（个人独立账户仍保留）"
+                  options={publicTeams.map((team: any) => ({
+                    value: team.org_id,
+                    label: `${team.name} (成员 ${team.member_count}${team.max_members > 0 ? '/' + team.max_members : ''})`,
+                  }))}
+                />
+              </Form.Item>
+            )}
+
+            <Form.Item name="team_join_code" label={t('auth.team_join_code', '团队加入码（可选）')}>
+              <Input prefix={<TeamOutlined />} placeholder="如 TM-XXXXXXXX，填写后自动加入对应团队" />
             </Form.Item>
 
             <Button type="primary" htmlType="submit" loading={loading} block>

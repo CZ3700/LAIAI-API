@@ -130,6 +130,7 @@ type MarketplaceQueryPatch = {
   type?: number | string | null;
   provider?: number | string | null;
   group?: string | null;
+  discount?: 'special' | 'resolution' | null;
   q?: string | null;
   closeModel?: boolean;
 };
@@ -150,6 +151,49 @@ function marketplaceModelMatchesFilters(
       (providerId === null || String(v.provider_id) === String(providerId)) &&
       (!groupName || groupName === 'all' || (Array.isArray(v.groups) && v.groups.includes(groupName))),
   );
+}
+
+function getEffectiveMarketplaceDiscount(m?: MarketplaceModel | null): number | null {
+  if (!m) return null;
+  const hasGlobal = (Number(m.global_discount_enabled) === 1 || m.global_discount_enabled === true) && m.global_discount !== undefined && m.global_discount !== null;
+  const hasSite = (Number(m.site_discount_enabled) === 1 || m.site_discount_enabled === true) && m.site_discount !== undefined && m.site_discount !== null;
+  const g = hasGlobal ? Number(m.global_discount) : null;
+  const s = hasSite ? Number(m.site_discount) : null;
+  const floor = s !== null && Number.isFinite(s) && s >= 0 ? s : null;
+  if (g !== null && Number.isFinite(g) && g >= 0) {
+    const eff = floor !== null ? Math.max(g, floor) : g;
+    return Math.abs(eff - 1) > 1e-6 ? eff : null;
+  }
+  if (floor !== null && floor > 1 + 1e-6) {
+    return floor;
+  }
+  return null;
+}
+
+function collectModelDiscountRates(m?: MarketplaceModel | null): { rates: number[]; hasResolutionDiscount: boolean } {
+  if (!m) return { rates: [], hasResolutionDiscount: false };
+  const rates: number[] = [];
+  let hasResolutionDiscount = false;
+  for (const v of marketplaceVariants(m)) {
+    const eff = getEffectiveMarketplaceDiscount(v);
+    if (eff !== null) rates.push(eff);
+    const hasGlobal = Number(v.global_discount_enabled) === 1 || v.global_discount_enabled === true;
+    const hasSite = Number(v.site_discount_enabled) === 1 || v.site_discount_enabled === true;
+    const siteFloor = hasSite && v.site_discount != null && Number.isFinite(Number(v.site_discount)) && Number(v.site_discount) >= 0
+      ? Number(v.site_discount)
+      : null;
+    if (hasGlobal && v.resolution_discounts && typeof v.resolution_discounts === 'object') {
+      const entries = Object.values(v.resolution_discounts);
+      if (entries.length > 0) hasResolutionDiscount = true;
+      for (const rawRate of entries) {
+        const r = Number(rawRate);
+        if (!Number.isFinite(r) || r < 0) continue;
+        const clamped = siteFloor !== null ? Math.max(r, siteFloor) : r;
+        if (Math.abs(clamped - 1) > 1e-6) rates.push(clamped);
+      }
+    }
+  }
+  return { rates, hasResolutionDiscount };
 }
 
 function firstQueryToken(raw: string | null): string {
@@ -1721,10 +1765,10 @@ const handleLobeIconError = (e: React.SyntheticEvent<HTMLImageElement>) => {
   }
 };
 
-/** 所有变体均无绑定可用渠道时视为暂不可用 */
+/** 所有变体显式返回空绑定渠道时视为暂不可用（未下发 ha_subchannels 字段的目录模型不误报） */
 const isModelUnavailable = (model: any) =>
   (model?.variants || [model]).every(
-    (v: any) => !Array.isArray(v?.ha_subchannels) || v.ha_subchannels.length === 0
+    (v: any) => Array.isArray(v?.ha_subchannels) && v.ha_subchannels.length === 0
   );
 
 /** 高可用组可对应多个上游；倍率相同则计价相同，按倍率升序排列且相同倍率只保留一条展示 */
@@ -1920,6 +1964,7 @@ const ModelMarketplace: React.FC = () => {
   const typeParam = searchParams.get('type') || searchParams.get('category') || searchParams.get('type_id');
   const providerParam = searchParams.get('provider') || searchParams.get('providers') || searchParams.get('provider_id');
   const groupParam = searchParams.get('group');
+  const discountParam = searchParams.get('discount');
   const qParam = searchParams.get('q') || searchParams.get('keyword');
   const tabParam = searchParams.get('tab') || searchParams.get('view');
   const selectedType = resolveFilterId(typeParam, types);
@@ -1927,11 +1972,13 @@ const ModelMarketplace: React.FC = () => {
     item.provider_type?.toLowerCase() === token,
   );
   const selectedGroup = groupParam && groupParam.trim() ? groupParam.trim() : 'all';
+  const discountFilter: 'special' | 'resolution' | null =
+    discountParam === 'special' || discountParam === 'resolution' ? discountParam : null;
   const searchKeyword = qParam ?? '';
   const activeView: 'trending' | 'models' =
     tabParam === 'trending'
       ? 'trending'
-      : tabParam === 'models' || typeParam || providerParam || groupParam || qParam
+      : tabParam === 'models' || typeParam || providerParam || groupParam || discountParam || qParam
         ? 'models'
         : trendingConfig?.enabled !== false
           ? 'trending'
@@ -1964,6 +2011,10 @@ const ModelMarketplace: React.FC = () => {
     if (patch.group !== undefined) {
       if (!patch.group || patch.group === 'all') next.delete('group');
       else next.set('group', patch.group);
+    }
+    if (patch.discount !== undefined) {
+      if (!patch.discount) next.delete('discount');
+      else next.set('discount', patch.discount);
     }
     if (patch.q !== undefined) {
       next.delete('keyword');
@@ -2209,9 +2260,17 @@ const ModelMarketplace: React.FC = () => {
     }
   };
 
+  const matchesDiscountFilter = (m: MarketplaceModel, df: 'special' | 'resolution' | null = discountFilter) => {
+    if (!df) return true;
+    const info = collectModelDiscountRates(m);
+    if (df === 'resolution') return info.hasResolutionDiscount;
+    return info.rates.some((r) => r < 1 - 1e-6);
+  };
+
   const filteredModels = useMemo(() => {
     let result = groupedModels.filter((m) =>
-      marketplaceModelMatchesFilters(m, selectedType, selectedProvider, selectedGroup),
+      marketplaceModelMatchesFilters(m, selectedType, selectedProvider, selectedGroup) &&
+      matchesDiscountFilter(m, discountFilter),
     );
 
     if (searchKeyword.trim()) {
@@ -2251,7 +2310,7 @@ const ModelMarketplace: React.FC = () => {
     }
 
     return result;
-  }, [groupedModels, providers, selectedType, selectedProvider, selectedGroup, searchKeyword, sortBy]);
+  }, [groupedModels, providers, selectedType, selectedProvider, selectedGroup, discountFilter, searchKeyword, sortBy]);
 
   // 全部模型和各个类型菜单都按品牌分组，品牌顺序与顶部品牌标签一致；全部模型下各品牌内部再按模型类型分类
   const groupedModelsByType = useMemo(() => {
@@ -2441,7 +2500,7 @@ const ModelMarketplace: React.FC = () => {
   useEffect(() => {
     setVisibleCount(MARKETPLACE_BATCH);
     if (modelsScrollRef.current) modelsScrollRef.current.scrollTop = 0;
-  }, [selectedType, selectedProvider, searchKeyword, sortBy]);
+  }, [selectedType, selectedProvider, selectedGroup, discountFilter, searchKeyword, sortBy]);
 
   useEffect(() => {
     const root = modelsScrollRef.current;
@@ -2456,29 +2515,62 @@ const ModelMarketplace: React.FC = () => {
   }, [visibleCount, filteredModels.length, selectedModel, loading]);
 
   const modelsMatchingProviders = useMemo(
-    () => groupedModels.filter((m) => marketplaceModelMatchesFilters(m, null, selectedProvider, selectedGroup)),
-    [groupedModels, selectedProvider, selectedGroup],
+    () => groupedModels.filter((m) => marketplaceModelMatchesFilters(m, null, selectedProvider, selectedGroup) && matchesDiscountFilter(m, discountFilter)),
+    [groupedModels, selectedProvider, selectedGroup, discountFilter],
   );
 
   const typeCounts = useMemo(() => {
     const counts: Record<string | number, number> = {};
     types.forEach((t) => {
       counts[t.id] = groupedModels.filter((m) =>
-        marketplaceModelMatchesFilters(m, t.id, selectedProvider, selectedGroup),
+        marketplaceModelMatchesFilters(m, t.id, selectedProvider, selectedGroup) &&
+        matchesDiscountFilter(m, discountFilter),
       ).length;
     });
     return counts;
-  }, [groupedModels, types, selectedProvider, selectedGroup]);
+  }, [groupedModels, types, selectedProvider, selectedGroup, discountFilter]);
 
   const providerCounts = useMemo(() => {
     const counts: Record<string | number, number> = {};
     providers.forEach((p) => {
       counts[p.id] = groupedModels.filter((m) =>
-        marketplaceModelMatchesFilters(m, selectedType, p.id, selectedGroup),
+        marketplaceModelMatchesFilters(m, selectedType, p.id, selectedGroup) &&
+        matchesDiscountFilter(m, discountFilter),
       ).length;
     });
     return counts;
-  }, [groupedModels, providers, selectedType, selectedGroup]);
+  }, [groupedModels, providers, selectedType, selectedGroup, discountFilter]);
+
+  const modelsForDiscountCounts = useMemo(
+    () => groupedModels.filter((m) => marketplaceModelMatchesFilters(m, selectedType, selectedProvider, selectedGroup)),
+    [groupedModels, selectedType, selectedProvider, selectedGroup],
+  );
+
+  const resolutionDiscountCount = useMemo(
+    () => modelsForDiscountCounts.filter((m) => collectModelDiscountRates(m).hasResolutionDiscount).length,
+    [modelsForDiscountCounts],
+  );
+
+  const specialDiscountCount = useMemo(
+    () => modelsForDiscountCounts.filter((m) => collectModelDiscountRates(m).rates.some((r) => r < 1 - 1e-6)).length,
+    [modelsForDiscountCounts],
+  );
+
+  const allGroupsCount = useMemo(
+    () => groupedModels.filter((m) => marketplaceModelMatchesFilters(m, selectedType, selectedProvider, 'all') && matchesDiscountFilter(m, discountFilter)).length,
+    [groupedModels, selectedType, selectedProvider, discountFilter],
+  );
+
+  const groupCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    groups.forEach((g) => {
+      counts[g.name] = groupedModels.filter((m) =>
+        marketplaceModelMatchesFilters(m, selectedType, selectedProvider, g.name) &&
+        matchesDiscountFilter(m, discountFilter),
+      ).length;
+    });
+    return counts;
+  }, [groupedModels, groups, selectedType, selectedProvider, discountFilter]);
 
   const handleProviderToggle = (id: number | string) => {
     const nextProvider = selectedProvider !== null && String(selectedProvider) === String(id) ? null : id;
@@ -2494,7 +2586,7 @@ const ModelMarketplace: React.FC = () => {
     });
   };
 
-  const hasActiveFilters = selectedType !== null || selectedProvider !== null || selectedGroup !== 'all' || !!searchKeyword.trim();
+  const hasActiveFilters = selectedType !== null || selectedProvider !== null || selectedGroup !== 'all' || discountFilter !== null || !!searchKeyword.trim();
 
   const clearFilters = () => {
     patchMarketplaceParams({
@@ -2502,6 +2594,7 @@ const ModelMarketplace: React.FC = () => {
       type: null,
       provider: null,
       group: null,
+      discount: null,
       q: null,
       closeModel: true,
     });
@@ -2541,30 +2634,21 @@ const ModelMarketplace: React.FC = () => {
     persistUserLanguagePreference(lng);
   };
 
-  const getEffectiveMarketplaceDiscount = (m?: MarketplaceModel | null): number | null => {
-    if (!m) return null;
-    const hasGlobal = Number(m.global_discount_enabled) === 1 && m.global_discount !== undefined && m.global_discount !== null;
-    const hasSite = Number(m.site_discount_enabled) === 1 && m.site_discount !== undefined && m.site_discount !== null;
-    const g = hasGlobal ? Number(m.global_discount) : null;
-    const s = hasSite ? Number(m.site_discount) : null;
-    const floor = s !== null && Number.isFinite(s) && s >= 0 ? s : null;
-    if (g !== null && Number.isFinite(g) && g >= 0) {
-      const eff = floor !== null ? Math.max(g, floor) : g;
-      return Math.abs(eff - 1) > 1e-6 ? eff : null;
-    }
-    if (floor !== null && floor > 1 + 1e-6) {
-      return floor;
-    }
-    return null;
-  };
+  const resolveDurationUnit = (billingRule?: string, ext?: any) =>
+    (billingRule === 'volc_audio_gen' || ext?.duration_unit === 'minute')
+      ? tp('unit_per_minute', '/分钟')
+      : tp('unit_per_second');
 
-  const formatMarketplaceDiscountBadgeText = (discount: number): string => {
+  const formatMarketplaceDiscountBadgeText = (discount: number, isFrom = false): string => {
     if (discount <= 0) return tp('free');
     if (discount > 1) return `${Number(discount.toFixed(3))}${tp('unit_multiplier')}`;
-    return tp('discount_percent_off', {
+    const params = {
       percent: Number(((1 - discount) * 100).toFixed(1)),
       discount: Number((discount * 10).toFixed(2)),
-    });
+    };
+    return isFrom
+      ? tp('discount_percent_off_from', params)
+      : tp('discount_percent_off', params);
   };
 
   const formatMarketplacePrice = (price: number | string | undefined | null, discountModel?: MarketplaceModel, digits = 6) => {
@@ -2864,11 +2948,11 @@ const ModelMarketplace: React.FC = () => {
         });
         pushMinPrice(values, tp('unit_per_second'));
       }
-      else if (billing_rule === 'vidu_video' || billing_rule === 'volc_enhance_cascade') {
+      else if (billing_rule === 'vidu_video' || billing_rule === 'volc_enhance_cascade' || billing_rule === 'volc_audio_gen') {
         const pt = ext.price_table || {};
         const disabledKeys: string[] = Array.isArray(ext.price_table_disabled) ? ext.price_table_disabled : [];
         const values = Object.entries(pt).filter(([k]) => !disabledKeys.includes(k)).map(([, v]) => v as number);
-        pushMinPrice(values, tp('unit_per_second'));
+        pushMinPrice(values, resolveDurationUnit(billing_rule, ext));
       }
       else if (billing_rule === 'video_quality' && Array.isArray(tiers) && tiers.length > 0) {
         pushMinPrice(tiers.filter(t => t.enabled !== false).map(t => t.rate), tp('unit_per_second'));
@@ -2915,7 +2999,7 @@ const ModelMarketplace: React.FC = () => {
         const dRate = duration_rate !== undefined && duration_rate !== null ? Number(duration_rate) : 0;
         if (dRate === 0) isFree = true;
         else {
-          priceItems.push(<><span style={{ fontWeight: 400 }}>{formatPrice(dRate, model)}</span>{tp('unit_per_second')}</>);
+          priceItems.push(<><span style={{ fontWeight: 400 }}>{formatPrice(dRate, model)}</span>{resolveDurationUnit(billing_rule, ext)}</>);
         }
       }
     }
@@ -3069,9 +3153,19 @@ const ModelMarketplace: React.FC = () => {
         </div>
       }>
         <Tag
-          color="orange"
           onClick={(e) => e.stopPropagation()}
-          style={{ margin: 0, padding: '0 6px', fontSize: 11, lineHeight: '18px', height: 18, borderRadius: 4, border: 'none', flexShrink: 0 }}
+          style={{
+            margin: 0,
+            padding: '0 7px',
+            fontSize: 11,
+            lineHeight: '18px',
+            height: 20,
+            borderRadius: 8,
+            background: isLight ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.08)',
+            color: isLight ? '#374151' : 'rgba(255,255,255,0.82)',
+            border: isLight ? '1px solid rgba(0,0,0,0.08)' : '1px solid rgba(255,255,255,0.14)',
+            flexShrink: 0,
+          }}
         >
           {tp('offpeak_discount')}
         </Tag>
@@ -3148,7 +3242,7 @@ const ModelMarketplace: React.FC = () => {
 
       // 其它阶梯情况，如 image_resolution, image_size_pixel, video_resolution, video_quality 等
       const items: any[] = [];
-      const unit = isDuration ? tp('unit_per_second') : (isRequests ? tp('unit_per_image') : tp('unit_per_request'));
+      const unit = isDuration ? resolveDurationUnit(br, ext) : (isRequests ? tp('unit_per_image') : tp('unit_per_request'));
       let freeImageLine: React.ReactNode = null;
       if ((br === 'volc_seedream_pro' || br === 'minimax_h3' || br === 'video_seconds_io' || br === 'video_seconds_ref') && Number(billing.prompt_rate) > 0) {
         const freeCount = resolveFreeImageCount(ext.free_image_count, br);
@@ -3215,7 +3309,7 @@ const ModelMarketplace: React.FC = () => {
     if (pt && typeof pt === 'object') {
       const disabledKeys: string[] = Array.isArray(ext.price_table_disabled) ? ext.price_table_disabled : [];
       const items: any[] = [];
-      const unit = isDuration ? tp('unit_per_second') : (variant.type_name?.includes('图') || isRequests ? tp('unit_per_image') : tp('unit_per_request'));
+      const unit = isDuration ? resolveDurationUnit(br, ext) : (variant.type_name?.includes('图') || isRequests ? tp('unit_per_image') : tp('unit_per_request'));
 
       // 扁平化遍历 price_table 或 resolution_rates
       const resDiscountMap = (br === 'seedance2.0' && variant?.resolution_discounts && typeof variant.resolution_discounts === 'object')
@@ -3380,7 +3474,7 @@ const ModelMarketplace: React.FC = () => {
       const unit = isImageRule ? tp('unit_per_image') : (br === 'characters' ? tp('unit_per_10k_chars') : tp('unit_per_request'));
       items.push({ label: tp('fixed_rate'), price: fRate, unit });
     } else if (dRate > 0) {
-      items.push({ label: tp('duration_rate'), price: dRate, unit: tp('unit_per_second') });
+      items.push({ label: tp('duration_rate'), price: dRate, unit: resolveDurationUnit(br, ext) });
     }
 
     if (items.length > 0) {
@@ -4167,7 +4261,7 @@ const ModelMarketplace: React.FC = () => {
           overflow: hidden;
           transition: all 0.2s ease;
         }
-        .mp-new-badge { font-size: 11px; font-weight: 600; line-height: 18px; padding: 0 8px; border-radius: 999px; background: #2563eb; color: #fff; flex-shrink: 0; }
+        .mp-new-badge { font-size: 11px; font-weight: 600; line-height: 18px; padding: 1px 8px; border-radius: 8px; background: ${isLight ? '#18181b' : '#fafafa'}; color: ${isLight ? '#fafafa' : '#18181b'}; flex-shrink: 0; }
         @keyframes mp-skel-shimmer {
           0% { background-position: 100% 0; }
           100% { background-position: -100% 0; }
@@ -4194,10 +4288,10 @@ const ModelMarketplace: React.FC = () => {
         .mp-sidebar-content::-webkit-scrollbar { width: 4px; }
         .mp-sidebar-content::-webkit-scrollbar-thumb { background: ${c.scrollThumb}; border-radius: 4px; }
         .mp-sidebar-title { font-size: 11px; font-weight: 600; color: ${c.text3}; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 12px; padding: 0 20px; }
-        .mp-sidebar-item { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; margin: 2px 8px; border-radius: 8px; cursor: pointer; transition: background-color 0.12s, color 0.12s; font-size: 13.5px; color: ${isLight ? '#52525b' : 'rgba(255, 255, 255, 0.65)'}; }
+        .mp-sidebar-item { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px; margin: 4px 8px; border-radius: 8px; border: 1px solid transparent; cursor: pointer; transition: background-color 0.12s, color 0.12s, border-color 0.12s; font-size: 13.5px; color: ${isLight ? '#52525b' : 'rgba(255, 255, 255, 0.65)'}; }
         .mp-sidebar-item:hover { background: ${isLight ? 'rgba(0, 0, 0, 0.04)' : 'rgba(255, 255, 255, 0.08)'}; color: ${isLight ? '#18181b' : '#ffffff'}; }
         .mp-sidebar-item:active { background: ${isLight ? 'rgba(0, 0, 0, 0.1)' : 'rgba(255, 255, 255, 0.16)'}; }
-        .mp-sidebar-item.active { background: ${isLight ? 'rgba(0, 0, 0, 0.06)' : 'rgba(255, 255, 255, 0.12)'} !important; color: ${isLight ? '#18181b' : '#ffffff'} !important; font-weight: 500; }
+        .mp-sidebar-item.active { background: ${isLight ? 'rgba(0, 0, 0, 0.06)' : 'rgba(255, 255, 255, 0.06)'} !important; border-color: ${isLight ? 'rgba(0, 0, 0, 0.12)' : 'rgba(255, 255, 255, 0.16) rgba(255, 255, 255, 0.1) rgba(255, 255, 255, 0.1)'}; box-shadow: ${isLight ? '0 1px 2px rgba(0, 0, 0, 0.04)' : 'inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 1px 2px rgba(0, 0, 0, 0.24)'}; color: ${isLight ? '#18181b' : '#ffffff'} !important; font-weight: 500; }
         .mp-sidebar-item.active .mp-sidebar-count { color: ${isLight ? 'rgba(0,0,0,0.65)' : 'rgba(255,255,255,0.85)'}; }
         .mp-sidebar-count { margin-left: auto; font-size: 12px; color: ${c.textMuted}; font-weight: 500; }
         .mp-sidebar-divider { height: 1px; background: ${c.cardBorder}; margin: 20px 8px; }
@@ -5085,14 +5179,6 @@ const ModelMarketplace: React.FC = () => {
                               {tp('pricing_count', { count: selectedModel.variant_count })}
                             </span>
                           )}
-                          {(selectedModel.groups || []).map((gName) => {
-                            const gm = groups.find((it) => it.name === gName);
-                            return (
-                              <Tag key={gName} color={gName === 'default' ? 'geekblue' : 'purple'} style={{ margin: 0 }}>
-                                {gm ? `${gm.display_name || gName} · ${gm.ratio_num}x` : gName}
-                              </Tag>
-                            );
-                          })}
                         </div>
                         {/* 服务商微徽章 */}
                         <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -5465,6 +5551,68 @@ const ModelMarketplace: React.FC = () => {
                       allowClear
                     />
                   </div>
+                  {(resolutionDiscountCount > 0 || specialDiscountCount > 0 || discountFilter !== null) && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      {(resolutionDiscountCount > 0 || discountFilter === 'resolution') && (
+                        <button
+                          type="button"
+                          onClick={() => patchMarketplaceParams({
+                            tab: 'models',
+                            discount: discountFilter === 'resolution' ? null : 'resolution',
+                            closeModel: true,
+                          })}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            padding: '5px 11px',
+                            borderRadius: 8,
+                            fontSize: 12.5,
+                            lineHeight: '18px',
+                            border: `1px solid ${discountFilter === 'resolution' ? c.activeBorder : c.sortBorder}`,
+                            background: discountFilter === 'resolution' ? c.activeBg : 'transparent',
+                            color: discountFilter === 'resolution' ? c.active : c.text2,
+                            fontWeight: discountFilter === 'resolution' ? 500 : 400,
+                            cursor: 'pointer',
+                            transition: 'all 0.2s',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          <span>{tp('resolution_discount', '分辨率折扣')}</span>
+                          <span style={{ fontSize: 11, opacity: 0.7, fontVariantNumeric: 'tabular-nums' }}>{resolutionDiscountCount}</span>
+                        </button>
+                      )}
+                      {(specialDiscountCount > 0 || discountFilter === 'special') && (
+                        <button
+                          type="button"
+                          onClick={() => patchMarketplaceParams({
+                            tab: 'models',
+                            discount: discountFilter === 'special' ? null : 'special',
+                            closeModel: true,
+                          })}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            padding: '5px 11px',
+                            borderRadius: 8,
+                            fontSize: 12.5,
+                            lineHeight: '18px',
+                            border: `1px solid ${discountFilter === 'special' ? c.activeBorder : c.sortBorder}`,
+                            background: discountFilter === 'special' ? c.activeBg : 'transparent',
+                            color: discountFilter === 'special' ? c.active : c.text2,
+                            fontWeight: discountFilter === 'special' ? 500 : 400,
+                            cursor: 'pointer',
+                            transition: 'all 0.2s',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          <span>{tp('special_discount', '特惠折扣')}</span>
+                          <span style={{ fontSize: 11, opacity: 0.7, fontVariantNumeric: 'tabular-nums' }}>{specialDiscountCount}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
                   <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginLeft: screens.xs ? 0 : 'auto' }}>
                     <Tooltip title={tp('list_layout')} placement="top">
                       <button
@@ -5576,7 +5724,7 @@ const ModelMarketplace: React.FC = () => {
                       onClick={() => patchMarketplaceParams({ tab: 'models', group: null, closeModel: true })}
                       style={{
                         display: 'inline-flex', alignItems: 'center', gap: 6,
-                        padding: '4px 12px', borderRadius: 20, fontSize: 13,
+                        padding: '4px 12px', borderRadius: 8, fontSize: 13,
                         border: `1px solid ${selectedGroup === 'all' ? c.activeBorder : c.sortBorder}`,
                         background: selectedGroup === 'all' ? c.activeBg : 'transparent',
                         color: selectedGroup === 'all' ? c.active : c.text2,
@@ -5584,17 +5732,19 @@ const ModelMarketplace: React.FC = () => {
                         whiteSpace: 'nowrap',
                       }}
                     >
-                      {tp('all_groups', '全部分组')}
+                      <span>{tp('all_groups', '全部分组')}</span>
+                      <span style={{ fontSize: 11, opacity: 0.7 }}>{allGroupsCount}</span>
                     </button>
                     {groups.map((g) => {
                       const isActive = selectedGroup === g.name;
+                      const gCount = groupCounts[g.name] ?? g.model_count ?? 0;
                       return (
                         <button
                           key={g.name}
                           onClick={() => patchMarketplaceParams({ tab: 'models', group: isActive ? null : g.name, closeModel: true })}
                           style={{
                             display: 'inline-flex', alignItems: 'center', gap: 6,
-                            padding: '4px 12px', borderRadius: 20, fontSize: 13,
+                            padding: '4px 12px', borderRadius: 8, fontSize: 13,
                             border: `1px solid ${isActive ? c.activeBorder : c.sortBorder}`,
                             background: isActive ? c.activeBg : 'transparent',
                             color: isActive ? c.active : c.text2,
@@ -5604,10 +5754,18 @@ const ModelMarketplace: React.FC = () => {
                         >
                           <span>{g.display_name || g.name}</span>
                           <span style={{ fontSize: 11, opacity: 0.78 }}>{g.ratio_num}x</span>
-                          <span style={{ fontSize: 11, opacity: 0.65 }}>{g.model_count}</span>
+                          <span style={{ fontSize: 11, opacity: 0.65 }}>{gCount}</span>
                         </button>
                       );
                     })}
+                    {selectedGroup !== 'all' && (
+                      <button
+                        onClick={() => patchMarketplaceParams({ tab: 'models', group: null, closeModel: true })}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 10px', borderRadius: 8, fontSize: 12, border: 'none', background: 'transparent', color: c.link, cursor: 'pointer' }}
+                      >
+                        <CloseOutlined style={{ fontSize: 10 }} /> {tp('clear')}
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -5623,7 +5781,7 @@ const ModelMarketplace: React.FC = () => {
                           onClick={() => handleProviderToggle(p.id)}
                           style={{
                             display: 'inline-flex', alignItems: 'center', gap: 6,
-                            padding: '4px 12px', borderRadius: 20, fontSize: 13,
+                            padding: '4px 12px', borderRadius: 8, fontSize: 13,
                             border: `1px solid ${isActive ? c.activeBorder : c.sortBorder}`,
                             background: isActive ? c.activeBg : 'transparent',
                             color: isActive ? c.active : c.text2,
@@ -5661,7 +5819,7 @@ const ModelMarketplace: React.FC = () => {
                           provider: null,
                           closeModel: true,
                         })}
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 10px', borderRadius: 20, fontSize: 12, border: 'none', background: 'transparent', color: c.link, cursor: 'pointer' }}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 10px', borderRadius: 8, fontSize: 12, border: 'none', background: 'transparent', color: c.link, cursor: 'pointer' }}
                       >
                         <CloseOutlined style={{ fontSize: 10 }} /> {tp('clear')}
                       </button>
@@ -5686,12 +5844,16 @@ const ModelMarketplace: React.FC = () => {
                         const billing = model.billing_invalid ? null : (model.billing || getFallbackBilling(model));
                         const modelTitle = model.original_id || model.name;
                         const copyId = model.original_id && model.variants?.length ? model.variants[0].model_id : model.model_id;
-                        const validDiscounts = (model.variants || [model])
-                          .map(v => getEffectiveMarketplaceDiscount(v))
-                          .filter((d): d is number => d !== null);
-                        const minDiscount = validDiscounts.length > 0 ? Math.min(...validDiscounts) : null;
+                        const { rates: discountRates, hasResolutionDiscount } = collectModelDiscountRates(model);
+                        const minDiscount = discountRates.length > 0 ? Math.min(...discountRates) : null;
+                        const maxDiscount = discountRates.length > 0 ? Math.max(...discountRates) : null;
+                        const hasVariableDiscount = discountRates.length > 1 && minDiscount !== null && maxDiscount !== null && Math.abs(maxDiscount - minDiscount) > 1e-4;
                         const billingLabel = billing?.billing_type === 'requests' ? tp('billing_requests')
-                          : billing?.billing_type === 'duration' ? tp('billing_duration')
+                          : billing?.billing_type === 'duration' ? (
+                            ['video_seconds_io', 'video_seconds_ref', 'kling4_video'].includes(billing?.billing_rule || '')
+                              ? tp('billing_duration_io', '按输入/输出时长')
+                              : tp('billing_duration')
+                          )
                             : billing?.billing_type ? tp('billing_tokens') : null;
                         const metricValueStyle: React.CSSProperties = {
                           fontSize: 12,
@@ -5703,25 +5865,53 @@ const ModelMarketplace: React.FC = () => {
                         const discountBadge = showDiscount && minDiscount !== null ? (
                           <span style={{
                             fontSize: 11, fontWeight: 600, lineHeight: '18px',
-                            padding: '0 8px', borderRadius: 10, flexShrink: 0,
+                            padding: '1px 8px', borderRadius: 8, flexShrink: 0,
                             background: 'linear-gradient(135deg, #ff4d4f 0%, #ff7875 100%)',
                             color: '#fff',
                             border: 'none',
                             boxShadow: '0 2px 4px rgba(255,77,79,0.2)'
                           }}>
-                            {formatMarketplaceDiscountBadgeText(minDiscount)}
+                            {formatMarketplaceDiscountBadgeText(minDiscount, hasVariableDiscount || hasResolutionDiscount)}
+                          </span>
+                        ) : null;
+                        const resolutionDiscountBadge = showDiscount && hasResolutionDiscount ? (
+                          <span style={{
+                            fontSize: 11, fontWeight: 600, lineHeight: '18px',
+                            padding: '1px 8px', borderRadius: 8, flexShrink: 0,
+                            background: isLight ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.08)',
+                            color: isLight ? '#374151' : 'rgba(255,255,255,0.82)',
+                            border: isLight ? '1px solid rgba(0,0,0,0.08)' : '1px solid rgba(255,255,255,0.14)',
+                          }}>
+                            {tp('resolution_discount', '分辨率折扣')}
                           </span>
                         ) : null;
                         const unavailableBadge = isModelUnavailable(model) ? (
                           <span style={{
                             fontSize: 11, fontWeight: 500, lineHeight: '18px',
-                            padding: '0 8px', borderRadius: 10, flexShrink: 0,
-                            background: 'rgba(255,77,79,0.1)',
-                            color: '#ff4d4f',
-                            border: '1px solid rgba(255,77,79,0.3)',
+                            padding: '1px 8px', borderRadius: 8, flexShrink: 0,
+                            background: isLight ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.08)',
+                            color: isLight ? '#6b7280' : 'rgba(255,255,255,0.5)',
+                            border: isLight ? '1px solid rgba(0,0,0,0.08)' : '1px solid rgba(255,255,255,0.14)',
                           }}>
                             {tp('unavailable', 'Unavailable')}
                           </span>
+                        ) : null;
+                        const badgeCluster = (discountBadge || isNewModel(model) || resolutionDiscountBadge || unavailableBadge) ? (
+                          <div style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'flex-end',
+                            flexWrap: 'wrap',
+                            gap: 4,
+                            marginLeft: 'auto',
+                          }}>
+                            {discountBadge}
+                            {isNewModel(model) && (
+                              <span className="mp-new-badge">{tp('new_badge', 'New')}</span>
+                            )}
+                            {resolutionDiscountBadge}
+                            {unavailableBadge}
+                          </div>
                         ) : null;
 
                         if (viewMode === 'grid') {
@@ -5742,7 +5932,7 @@ const ModelMarketplace: React.FC = () => {
                               }}
                             >
                               <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
-                                <div className="mp-card-logo">
+                                <div className="mp-card-logo" style={{ marginLeft: -7 }}>
                                   {(() => {
                                     const resolvedLogo = model.logo || model.variants?.find(v => v.logo)?.logo;
                                     const cardIconSrc = lobeIconSrc(resolvedLogo, model.provider_logo, isLight, modelTitle);
@@ -5762,7 +5952,7 @@ const ModelMarketplace: React.FC = () => {
                                   })()}
                                 </div>
                                 <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, paddingTop: 1 }}>
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', flexWrap: 'wrap' }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', width: '100%' }}>
                                     <h3 style={{
                                       margin: 0,
                                       fontSize: 14,
@@ -5771,17 +5961,11 @@ const ModelMarketplace: React.FC = () => {
                                       overflow: 'hidden',
                                       textOverflow: 'ellipsis',
                                       whiteSpace: 'nowrap',
-                                      flex: '1 1 auto',
-                                      minWidth: 0,
+                                      width: '100%',
                                       lineHeight: 1.5,
                                     }}>
                                       {modelTitle}
                                     </h3>
-                                    {isNewModel(model) && (
-                                      <span className="mp-new-badge">{tp('new_badge', 'New')}</span>
-                                    )}
-                                    {unavailableBadge}
-                                    {discountBadge}
                                   </div>
                                   <div style={{
                                     marginTop: 2,
@@ -5831,23 +6015,19 @@ const ModelMarketplace: React.FC = () => {
                                   </span>
                                   {renderOffpeakBadge(model)}
                                 </div>
-                                <div style={{ minWidth: 0 }}>
+                                <div style={{
+                                  display: 'flex',
+                                  alignItems: 'flex-end',
+                                  justifyContent: 'space-between',
+                                  flexWrap: 'wrap',
+                                  gap: '6px 8px',
+                                  minWidth: 0,
+                                }}>
                                   <div style={{ ...metricValueStyle, minWidth: 0 }}>
                                     {renderCardPrice(model, true) || '—'}
                                   </div>
+                                  {badgeCluster}
                                 </div>
-                                {Array.isArray(model.groups) && model.groups.length > 0 && (
-                                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-                                    {model.groups.slice(0, 3).map((gName) => {
-                                      const gm = groups.find((it) => it.name === gName);
-                                      return (
-                                        <Tag key={gName} style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 5px' }}>
-                                          {gm?.display_name || gName}
-                                        </Tag>
-                                      );
-                                    })}
-                                  </div>
-                                )}
                               </div>
                             </div>
                           );
@@ -5860,36 +6040,30 @@ const ModelMarketplace: React.FC = () => {
                             onClick={() => setSelectedModel(model)}
                             style={{
                               display: 'flex',
-                              flexDirection: 'column',
+                              flexDirection: screens.xs ? 'column' : 'row',
+                              alignItems: screens.xs ? 'stretch' : 'center',
+                              justifyContent: 'space-between',
+                              gap: screens.xs ? 10 : 18,
                               position: 'relative',
-                              padding: '16px 20px',
+                              padding: screens.xs ? '12px 14px' : '10px 16px',
                               background: c.cardBg,
                               borderColor: c.cardBorder,
-                              borderRadius: 5,
+                              borderRadius: 7,
                               animationDelay: `${cardRevealDelayMs(revealIndex, model.id)}ms`,
                             }}
                           >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 8 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 12, flex: 1, minWidth: 0 }}>
                               {(() => {
                                 const resolvedLogo = model.logo || model.variants?.find(v => v.logo)?.logo;
                                 const listIconSrc = lobeIconSrc(resolvedLogo, model.provider_logo, isLight, modelTitle);
                                 return (
-                                  <div className="mp-card-icon" style={{
-                                    overflow: 'hidden',
-                                    width: 20,
-                                    height: 20,
-                                    borderRadius: 5,
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    justifyContent: 'center',
-                                    flexShrink: 0
-                                  }}>
+                                  <div className="mp-card-logo" style={{ width: 38, height: 38, borderRadius: 7 }}>
                                     <img
                                       src={listIconSrc}
                                       alt=""
                                       style={{
-                                        width: 14,
-                                        height: 14,
+                                        width: 22,
+                                        height: 22,
                                         objectFit: 'contain',
                                         filter: getLogoFilter(model.logo || model.provider_logo || modelTitle, isLight, listIconSrc),
                                       }}
@@ -5899,111 +6073,71 @@ const ModelMarketplace: React.FC = () => {
                                 );
                               })()}
 
-                              <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0 }}>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%' }}>
-                                  <h3 style={{
-                                    margin: 0,
-                                    fontSize: 14,
-                                    fontWeight: 400,
-                                    color: c.text1,
-                                    overflow: 'hidden',
-                                    textOverflow: 'ellipsis',
-                                    whiteSpace: 'nowrap',
-                                    flex: 1,
-                                    minWidth: 0,
-                                    lineHeight: 1.5,
-                                  }}>
-                                    {modelTitle}
-                                  </h3>
-                                  {isNewModel(model) && (
-                                    <span className="mp-new-badge">{tp('new_badge', 'New')}</span>
-                                  )}
-                                  {unavailableBadge}
-                                  {discountBadge}
-                                </div>
-
-                                {(model.variant_count || 0) > 1 ? (
-                                  <div style={{ marginTop: 4, color: c.text3, fontSize: 12, fontWeight: 400 }}>
-                                    {tp('model_id_count', { count: model.variant_count })}
-                                  </div>
-                                ) : (
-                                  <div style={{
-                                    marginTop: 4,
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    gap: 4,
-                                    maxWidth: '100%'
-                                  }}>
-                                    <span style={{
-                                      fontSize: 12,
-                                      fontWeight: 400,
-                                      color: c.text2,
-                                      overflow: 'hidden',
-                                      textOverflow: 'ellipsis',
-                                      whiteSpace: 'nowrap',
-                                      maxWidth: 'calc(100% - 22px)'
-                                    }}>
-                                      {copyId}
+                              <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, gap: 3 }}>
+                                <h3 style={{
+                                  margin: 0,
+                                  fontSize: 14.5,
+                                  fontWeight: 500,
+                                  color: c.text1,
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                  lineHeight: 1.4,
+                                }}>
+                                  {modelTitle}
+                                </h3>
+                                <div style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  flexWrap: 'wrap',
+                                  gap: 8,
+                                  fontSize: 12,
+                                  color: c.text3,
+                                }}>
+                                  {(model.variant_count || 0) > 1 ? (
+                                    <span>{tp('model_id_count', { count: model.variant_count })}</span>
+                                  ) : (
+                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, maxWidth: '100%' }}>
+                                      <span style={{
+                                        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                                        color: c.text2,
+                                        overflow: 'hidden',
+                                        textOverflow: 'ellipsis',
+                                        whiteSpace: 'nowrap',
+                                        maxWidth: 260,
+                                      }}>
+                                        {copyId}
+                                      </span>
+                                      <CopyModelIdButton modelId={copyId} isLight={isLight} c={c} />
                                     </span>
-                                    <CopyModelIdButton
-                                      modelId={copyId}
-                                      isLight={isLight}
-                                      c={c}
-                                    />
-                                  </div>
-                                )}
+                                  )}
+                                  <span style={{ color: c.textMuted }}>•</span>
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                    {getTypeIcon(model.type_name)}
+                                    <span>{displayClassName(model.type_name, model.type_name_en, model.type_name)}</span>
+                                    {billingLabel ? <span>· {billingLabel}</span> : null}
+                                    {renderOffpeakBadge(model)}
+                                  </span>
+                                  <span style={{ color: c.textMuted }}>•</span>
+                                  <span>{tp('updated_at', 'Updated')} {formatApiDateTime(model.created_at, 'YYYY-MM-DD')}</span>
+                                </div>
                               </div>
                             </div>
 
-                            {billing && (
-                              <div style={{
-                                marginBottom: 6,
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'flex-end',
-                              }}>
-                                {renderCardPrice(model)}
-                              </div>
-                            )}
-
                             <div style={{
-                              fontSize: 12,
-                              fontWeight: 400,
-                              color: c.text3,
                               display: 'flex',
                               alignItems: 'center',
-                              justifyContent: 'space-between',
-                              width: '100%',
-                              gap: 12,
+                              justifyContent: screens.xs ? 'space-between' : 'flex-end',
+                              flexWrap: 'wrap',
+                              gap: 10,
+                              flexShrink: 0,
                             }}>
-                              <div style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                flexWrap: 'wrap',
-                                gap: 8,
-                              }}>
-                                <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                                  {getTypeIcon(model.type_name)}
-                                  {displayClassName(model.type_name, model.type_name_en, model.type_name)}
-                                  {renderOffpeakBadge(model)}
-                                </span>
-                                <span style={{ color: c.textMuted }}>•</span>
-                                <span>{tp('updated_at', 'Updated')} {formatApiDateTime(model.created_at, 'YYYY-MM-DD')}</span>
-                                {billingLabel && (
-                                  <>
-                                    <span style={{ color: c.textMuted }}>•</span>
-                                    <span>{billingLabel}</span>
-                                  </>
-                                )}
-                                {Array.isArray(model.groups) && model.groups.slice(0, 2).map((gName) => {
-                                  const gm = groups.find((it) => it.name === gName);
-                                  return (
-                                    <Tag key={gName} style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 5px' }}>
-                                      {gm?.display_name || gName}
-                                    </Tag>
-                                  );
-                                })}
-                              </div>
+                              {billing && (
+                                <div style={{ fontSize: 12, color: c.text1, minWidth: 0 }}>
+                                  {renderCardPrice(model)}
+                                </div>
+                              )}
+                              {badgeCluster}
                             </div>
                           </div>
                         );
@@ -6011,19 +6145,26 @@ const ModelMarketplace: React.FC = () => {
                         </div>
                       );
 
+                      const brandIdFromSection = sec.brand && String(sec.typeId).startsWith('brand-')
+                        ? String(sec.typeId).slice(6)
+                        : null;
                       return (
                         <div key={sec.typeId || secIdx} style={{ marginBottom: secIdx === visibleSections.length - 1 ? 0 : 20 }}>
-                          <div style={{
-                            position: 'sticky',
-                            top: screens.xs ? -12 : -20,
-                            zIndex: 20,
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            margin: 0,
-                            padding: '10px 0',
-                            background: c.bg,
-                          }}>
+                          <div
+                            data-mp-brand-sticky={sec.brand ? '1' : undefined}
+                            style={{
+                              position: 'sticky',
+                              top: screens.xs ? -12 : -20,
+                              zIndex: 20,
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 10,
+                              margin: 0,
+                              padding: '10px 0',
+                              background: c.bg,
+                            }}
+                          >
                             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                               <span style={{ fontSize: 16, color: c.active, display: 'inline-flex', alignItems: 'center' }}>
                                 {sec.brand && sec.logo ? (
@@ -6041,16 +6182,53 @@ const ModelMarketplace: React.FC = () => {
                                 {displayClassName(sec.typeName, sec.typeNameEn, sec.typeName)}
                               </h3>
                               <span style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                height: 28,
                                 fontSize: 12,
-                                padding: '2px 9px',
-                                borderRadius: 12,
-                                background: isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.08)',
+                                padding: '0 9px',
+                                borderRadius: 8,
+                                border: `1px solid ${c.cardBorder}`,
+                                background: isLight ? 'rgba(0,0,0,0.03)' : 'rgba(255,255,255,0.05)',
                                 color: c.text2,
-                                fontWeight: 600
+                                fontWeight: 600,
                               }}>
                                 {total} {tp('kinds', '种')}
                               </span>
                             </div>
+                            {sec.typeGroups && sec.typeGroups.length > 1 && (
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                                {sec.typeGroups.map((tg) => (
+                                  <Tooltip key={`${sec.typeId}-nav-${tg.typeId}`} title={`${displayClassName(tg.typeName, tg.typeNameEn, tg.typeName)} (${tg.models.length})`}>
+                                    <button
+                                      type="button"
+                                      onClick={() => patchMarketplaceParams({
+                                        tab: 'models',
+                                        type: tg.typeId,
+                                        provider: brandIdFromSection || undefined,
+                                        closeModel: true,
+                                      })}
+                                      style={{
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        justifyContent: 'center',
+                                        width: 28,
+                                        height: 28,
+                                        borderRadius: 8,
+                                        border: `1px solid ${c.cardBorder}`,
+                                        background: isLight ? 'rgba(0,0,0,0.02)' : 'rgba(255,255,255,0.04)',
+                                        color: c.text2,
+                                        cursor: 'pointer',
+                                        fontSize: 13,
+                                        transition: 'all 0.2s',
+                                      }}
+                                    >
+                                      {getTypeIcon(tg.typeName)}
+                                    </button>
+                                  </Tooltip>
+                                ))}
+                              </div>
+                            )}
                           </div>
 
                           {visibleTypeGroups && visibleTypeGroups.length > 0 ? (
@@ -6076,7 +6254,7 @@ const ModelMarketplace: React.FC = () => {
                                     <span style={{
                                       fontSize: 11,
                                       padding: '1px 7px',
-                                      borderRadius: 10,
+                                      borderRadius: 8,
                                       background: isLight ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.07)',
                                       color: c.text3,
                                       fontWeight: 500,

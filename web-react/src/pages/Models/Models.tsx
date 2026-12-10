@@ -2,7 +2,7 @@ import React, { useEffect, useState, useMemo, useRef } from 'react';
 import { Table, Button, Space, Tag, Modal, Form, Input, InputNumber, message, Popconfirm, Card, Typography, Select, Row, Col, Switch, Grid, Radio, Empty, Tooltip, Checkbox, Segmented } from 'antd';
 import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
 import ListPagination, { listPagination, useListPager } from '../../components/ListPagination';
-import { PlusOutlined, EditOutlined, DeleteOutlined, SearchOutlined, RightOutlined, ArrowLeftOutlined, ArrowRightOutlined, CloseOutlined, FilterOutlined, FolderOutlined, UnorderedListOutlined, SettingOutlined, CheckSquareOutlined, CheckCircleOutlined, StopOutlined, FileTextOutlined, FileOutlined, CloudUploadOutlined, CloudDownloadOutlined, CopyOutlined } from '@ant-design/icons';
+import { PlusOutlined, EditOutlined, DeleteOutlined, SearchOutlined, RightOutlined, ArrowLeftOutlined, ArrowRightOutlined, CloseOutlined, FilterOutlined, FolderOutlined, UnorderedListOutlined, SettingOutlined, CheckSquareOutlined, CheckCircleOutlined, StopOutlined, FileTextOutlined, FileOutlined, CloudUploadOutlined, CloudDownloadOutlined, CopyOutlined, SyncOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { localizeClassificationName, localizeFeatureTag } from '../../utils/language';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
@@ -613,6 +613,14 @@ const Models: React.FC = () => {
   ));
   const [publishingId, setPublishingId] = useState<string | null>(null);
   const [sourceCounts, setSourceCounts] = useState<{ custom: number; library: number } | null>(null);
+  const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [syncingMarketplace, setSyncingMarketplace] = useState(false);
+  const [syncSourceUrl, setSyncSourceUrl] = useState('https://ai.artsapi.com/models');
+  const [syncExcludeArts, setSyncExcludeArts] = useState(true);
+  const [syncIconsEnabled, setSyncIconsEnabled] = useState(true);
+  const [syncBillingEnabled, setSyncBillingEnabled] = useState(true);
+  const [syncForwardEnabled, setSyncForwardEnabled] = useState(true);
+  const [syncOverwriteExisting, setSyncOverwriteExisting] = useState(true);
   const isLibrary = sourceFilter === 'library';
   type ActiveRightPanel = 'billing' | 'forwarding' | 'provider' | 'api_provider' | 'type' | 'billing_rule' | 'forward_rules';
   const [activeRightPanel, setActiveRightPanel] = useState<ActiveRightPanel | null>('provider');
@@ -2383,7 +2391,12 @@ const Models: React.FC = () => {
               {isBatchEditMode ? "退出选择" : "选择编辑"}
             </Button>
             {!isLibrary && (
-              <Button type="primary" icon={<PlusOutlined />} onClick={handleAdd}>{t('models.add_model')}</Button>
+              <>
+                <Button icon={<SyncOutlined />} onClick={() => setSyncModalOpen(true)}>
+                  同步模型广场
+                </Button>
+                <Button type="primary" icon={<PlusOutlined />} onClick={handleAdd}>{t('models.add_model')}</Button>
+              </>
             )}
           </Space>
         </div>
@@ -3847,6 +3860,74 @@ const Models: React.FC = () => {
           </div>
       </div>
       )}
+
+      <Modal
+        title="同步采集模型广场"
+        open={syncModalOpen}
+        onCancel={() => { if (!syncingMarketplace) setSyncModalOpen(false); }}
+        onOk={async () => {
+          const url = syncSourceUrl.trim();
+          if (!url) {
+            message.warning('请输入采集源地址');
+            return;
+          }
+          setSyncingMarketplace(true);
+          try {
+            const resp: any = await request.post('/models/sync-marketplace', {
+              source_url: url,
+              exclude_self_developed: syncExcludeArts,
+              sync_icons: syncIconsEnabled,
+              sync_billing_rules: syncBillingEnabled,
+              sync_forward_rules: syncForwardEnabled,
+              overwrite_existing: syncOverwriteExisting,
+            }, { timeout: 60000 });
+            const d = resp?.data || {};
+            message.success(
+              resp?.message ||
+              `已同步 ${d.deduplicated_models ?? 0} 个模型（新增 ${d.created_models ?? 0} / 更新 ${d.updated_models ?? 0}，剔除自研 ${d.skipped_arts_models ?? 0} 个）、品牌 ${d.synced_providers ?? 0} 个、SVG 图标 ${d.synced_icons ?? 0} 个、计费规则 ${(d.created_billing_rules ?? 0) + (d.reused_billing_rules ?? 0)} 条`
+            );
+            setSyncModalOpen(false);
+            await Promise.all([fetchAllClassifications(), fetchClassificationsStats(), fetchModels()]);
+          } catch (e: any) {
+            message.error(e?.response?.data?.message || e?.response?.data?.error || e?.message || '同步模型广场失败');
+          } finally {
+            setSyncingMarketplace(false);
+          }
+        }}
+        confirmLoading={syncingMarketplace}
+        okText="开始采集同步"
+        cancelText={t('common.cancel')}
+        destroyOnHidden
+        centered
+        width={520}
+      >
+        <Space direction="vertical" style={{ width: '100%', padding: '8px 0' }} size={12}>
+          <div>
+            <Text strong style={{ display: 'block', marginBottom: 6 }}>采集源地址</Text>
+            <Input
+              value={syncSourceUrl}
+              onChange={(e) => setSyncSourceUrl(e.target.value)}
+              placeholder="https://ai.artsapi.com/models"
+              disabled={syncingMarketplace}
+            />
+          </div>
+          <Checkbox checked={syncExcludeArts} onChange={(e) => setSyncExcludeArts(e.target.checked)} disabled={syncingMarketplace}>
+            剔除自研 (arts / 自研 / Artsintl) 品牌与模型
+          </Checkbox>
+          <Checkbox checked={syncIconsEnabled} onChange={(e) => setSyncIconsEnabled(e.target.checked)} disabled={syncingMarketplace}>
+            同步品牌、类型与模型 SVG 图标
+          </Checkbox>
+          <Checkbox checked={syncBillingEnabled} onChange={(e) => setSyncBillingEnabled(e.target.checked)} disabled={syncingMarketplace}>
+            同步去重计价规则（自动映射阶梯/按次/按秒计费）
+          </Checkbox>
+          <Checkbox checked={syncForwardEnabled} onChange={(e) => setSyncForwardEnabled(e.target.checked)} disabled={syncingMarketplace}>
+            按品牌与类型自动匹配转发协议规则
+          </Checkbox>
+          <Checkbox checked={syncOverwriteExisting} onChange={(e) => setSyncOverwriteExisting(e.target.checked)} disabled={syncingMarketplace}>
+            更新已存在模型的计费规则、协议绑定与展示元数据
+          </Checkbox>
+        </Space>
+      </Modal>
 
       <Modal
         title={t('models.copy_model')}

@@ -22,11 +22,19 @@ import (
 	"gorm.io/gorm"
 )
 
-func (s *Server) callerIsAdmin(c *gin.Context) bool {
-	if _, role, _, ok := s.resolveAdmin(c); ok && identity.RoleRank(role) >= identity.RoleRank(identity.PlatRoleAdmin) {
-		return true
+func (s *Server) callerRole(c *gin.Context) string {
+	if _, role, _, ok := s.resolveAdmin(c); ok {
+		return identity.NormalizeRole(role)
 	}
-	return false
+	return ""
+}
+
+func (s *Server) callerIsAdmin(c *gin.Context) bool {
+	return identity.RoleRank(s.callerRole(c)) >= identity.RoleRank(identity.PlatRoleAdmin)
+}
+
+func (s *Server) callerIsSupportOrAbove(c *gin.Context) bool {
+	return identity.RoleRank(s.callerRole(c)) >= identity.RoleRank(identity.PlatRoleSupport)
 }
 
 func (s *Server) v1TkeDashboard(c *gin.Context) {
@@ -485,15 +493,22 @@ func (s *Server) computeLogWindowRPM(c *gin.Context, isAdmin bool, orgID uint64,
 }
 
 func (s *Server) v1ListLogs(c *gin.Context) {
-	claims := mustClaims(c)
-	isAdmin := s.callerIsAdmin(c) && !strings.EqualFold(c.Query("scope"), "self")
+	var callerOrgID uint64
+	if cl, ok := optionalClaims(c); ok {
+		callerOrgID = cl.OrgID
+	}
+	isStaff := s.callerIsSupportOrAbove(c) && !strings.EqualFold(c.Query("scope"), "self")
+	if !isStaff && callerOrgID == 0 {
+		fail(c, http.StatusUnauthorized, "session required")
+		return
+	}
 
 	page, _ := strconv.Atoi(cmp.Or(c.Query("page"), "1"))
 	page = max(1, page)
 	pageSize, _ := strconv.Atoi(cmp.Or(c.Query("per_page"), c.Query("page_size"), "20"))
 	pageSize = min(100, max(1, pageSize))
 
-	q := s.applyV1LogFilters(c, isAdmin, claims.OrgID)
+	q := s.applyV1LogFilters(c, isStaff, callerOrgID)
 	var total int64
 	if err := q.Session(&gorm.Session{}).Count(&total).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "query logs failed")
@@ -505,7 +520,7 @@ func (s *Server) v1ListLogs(c *gin.Context) {
 		return
 	}
 
-	out := s.formatInvocationRowsForV1(c, rows, isAdmin)
+	out := s.formatInvocationRowsForV1(c, rows, isStaff)
 
 	var totalCost decimal.Decimal
 	var okCnt, failCnt, pTok, cTok int64
@@ -517,15 +532,15 @@ func (s *Server) v1ListLogs(c *gin.Context) {
 			PTok int64
 			CTok int64
 		}
-		_ = s.applyV1LogFilters(c, isAdmin, claims.OrgID).
+		_ = s.applyV1LogFilters(c, isStaff, callerOrgID).
 			Select("COALESCE(SUM(cost_usd), 0) AS cost, COALESCE(SUM(prompt_tokens), 0) AS p_tok, COALESCE(SUM(completion_tokens), 0) AS c_tok").
 			Scan(&agg).Error
 		totalCost = agg.Cost
 		pTok = agg.PTok
 		cTok = agg.CTok
-		_ = s.applyV1LogFilters(c, isAdmin, claims.OrgID).Where("status = ?", invocation.StatusSuccess).Count(&okCnt).Error
+		_ = s.applyV1LogFilters(c, isStaff, callerOrgID).Where("status = ?", invocation.StatusSuccess).Count(&okCnt).Error
 		failCnt = max(0, total-okCnt)
-		rpm, liveRPM = s.computeLogWindowRPM(c, isAdmin, claims.OrgID, total)
+		rpm, liveRPM = s.computeLogWindowRPM(c, isStaff, callerOrgID, total)
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -557,7 +572,7 @@ func (s *Server) resolveFilterUserTargets(ctx context.Context, raw string) ([]ui
 	if len(userIDs) > 0 {
 		_ = rdb.Table("org_members om").
 			Joins("JOIN organizations o ON o.id = om.org_id").
-			Where("om.user_id IN ? AND om.role = ? AND o.kind = ?", userIDs, identity.RoleOwner, identity.OrgKindPersonal).
+			Where("om.user_id IN ? AND om.role IN ? AND o.kind = ?", userIDs, identity.OwnerRoleValues(), identity.OrgKindPersonal).
 			Pluck("om.org_id", &orgIDs).Error
 	}
 	return userIDs, orgIDs
@@ -751,6 +766,7 @@ func (s *Server) applyV1LogFiltersBase(c *gin.Context, isAdmin bool, orgID uint6
 func (s *Server) formatInvocationRowsForV1(c *gin.Context, rows []invocation.Invocation, isAdmin bool) []gin.H {
 	ctx := c.Request.Context()
 	rdb := s.readOnly().WithContext(ctx)
+	showCostRatio := s.callerIsAdmin(c)
 
 	keyMap := map[uint64]identity.APIKey{}
 	chanMap := map[uint64]relay.Channel{}
@@ -861,7 +877,9 @@ func (s *Server) formatInvocationRowsForV1(c *gin.Context, rows []invocation.Inv
 				entry["channel_group_aid"] = cmp.Or(strings.TrimSpace(ch.GroupAID), "A"+strconv.FormatUint(inv.ChannelID, 10))
 			}
 			entry["provider"] = inv.Provider
-			entry["upstream_cost_ratio"] = inv.UpstreamCostRatio
+			if showCostRatio {
+				entry["upstream_cost_ratio"] = inv.UpstreamCostRatio
+			}
 			entry["upstream_request_id"] = inv.UpstreamRequestID
 		}
 		out = append(out, entry)
@@ -870,25 +888,32 @@ func (s *Server) formatInvocationRowsForV1(c *gin.Context, rows []invocation.Inv
 }
 
 func (s *Server) v1LogDetail(c *gin.Context) {
-	claims := mustClaims(c)
+	var callerOrgID uint64
+	if cl, ok := optionalClaims(c); ok {
+		callerOrgID = cl.OrgID
+	}
 	id, ok := parseUintIDParam(c, "id")
 	if !ok {
 		return
 	}
-	isAdmin := s.callerIsAdmin(c)
+	isStaff := s.callerIsSupportOrAbove(c)
+	if !isStaff && callerOrgID == 0 {
+		fail(c, http.StatusUnauthorized, "session required")
+		return
+	}
 	var inv invocation.Invocation
 	q := invocation.WithArchive(s.readOnly().WithContext(c.Request.Context())).Where("id = ?", id)
-	if !isAdmin {
-		q = q.Where("org_id = ?", claims.OrgID)
+	if !isStaff {
+		q = q.Where("org_id = ?", callerOrgID)
 	}
 	if err := q.First(&inv).Error; err != nil {
 		fail(c, http.StatusNotFound, "log not found")
 		return
 	}
-	if isAdmin {
+	if isStaff {
 		s.writeAudit(c, "invocation_detail_read", strconv.FormatUint(inv.ID, 10), "viewed log metadata "+inv.RequestID)
 	}
-	rows := s.formatInvocationRowsForV1(c, []invocation.Invocation{inv}, isAdmin)
+	rows := s.formatInvocationRowsForV1(c, []invocation.Invocation{inv}, isStaff)
 	out := rows[0]
 	out["client_ip"] = inv.ClientIP
 	out["user_agent"] = inv.UserAgent
@@ -1091,15 +1116,22 @@ func (s *Server) formatV1TaskRows(db *gorm.DB, rows []task.Task, isAdmin bool) [
 }
 
 func (s *Server) v1ListTaskLogs(c *gin.Context) {
-	claims := mustClaims(c)
-	isAdmin := s.callerIsAdmin(c) && !strings.EqualFold(c.Query("scope"), "self")
+	var callerOrgID uint64
+	if cl, ok := optionalClaims(c); ok {
+		callerOrgID = cl.OrgID
+	}
+	isStaff := s.callerIsSupportOrAbove(c) && !strings.EqualFold(c.Query("scope"), "self")
+	if !isStaff && callerOrgID == 0 {
+		fail(c, http.StatusUnauthorized, "session required")
+		return
+	}
 
 	page, _ := strconv.Atoi(cmp.Or(c.Query("page"), "1"))
 	page = max(1, page)
 	pageSize, _ := strconv.Atoi(cmp.Or(c.Query("per_page"), c.Query("page_size"), "20"))
 	pageSize = min(100, max(1, pageSize))
 
-	q := s.applyV1TaskFilters(c, isAdmin, claims.OrgID)
+	q := s.applyV1TaskFilters(c, isStaff, callerOrgID)
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "query task logs failed")
@@ -1110,7 +1142,7 @@ func (s *Server) v1ListTaskLogs(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "query task logs failed")
 		return
 	}
-	out := s.formatV1TaskRows(s.readOnly().WithContext(c.Request.Context()), rows, isAdmin)
+	out := s.formatV1TaskRows(s.readOnly().WithContext(c.Request.Context()), rows, isStaff)
 	c.JSON(http.StatusOK, gin.H{
 		"data":          out,
 		"total":         total,
@@ -1238,20 +1270,27 @@ func (s *Server) applyV1TaskFilters(c *gin.Context, isAdmin bool, orgID uint64) 
 }
 
 func (s *Server) v1TaskLogDetail(c *gin.Context) {
-	claims := mustClaims(c)
-	isAdmin := s.callerIsAdmin(c)
+	var callerOrgID uint64
+	if cl, ok := optionalClaims(c); ok {
+		callerOrgID = cl.OrgID
+	}
+	isStaff := s.callerIsSupportOrAbove(c)
+	if !isStaff && callerOrgID == 0 {
+		fail(c, http.StatusUnauthorized, "session required")
+		return
+	}
 	ref := strings.TrimSpace(c.Param("id"))
 	q := s.readOnly().WithContext(c.Request.Context()).Where("task_id = ?", ref)
-	if !isAdmin {
-		q = q.Where("org_id = ?", claims.OrgID)
+	if !isStaff {
+		q = q.Where("org_id = ?", callerOrgID)
 	}
 	var t task.Task
 	err := q.First(&t).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		if numID, perr := strconv.ParseUint(ref, 10, 64); perr == nil && numID > 0 {
 			qNum := s.readOnly().WithContext(c.Request.Context()).Where("id = ?", numID)
-			if !isAdmin {
-				qNum = qNum.Where("org_id = ?", claims.OrgID)
+			if !isStaff {
+				qNum = qNum.Where("org_id = ?", callerOrgID)
 			}
 			err = qNum.First(&t).Error
 		}
@@ -1260,7 +1299,7 @@ func (s *Server) v1TaskLogDetail(c *gin.Context) {
 		fail(c, http.StatusNotFound, "task not found")
 		return
 	}
-	c.JSON(http.StatusOK, s.formatV1TaskRow(t, isAdmin))
+	c.JSON(http.StatusOK, s.formatV1TaskRow(t, isStaff))
 }
 
 func (s *Server) v1SyncTaskLog(c *gin.Context) {

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
+	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"github.com/laiai/laiai-next/core/internal/server/v1compat"
 	"github.com/laiai/laiai-next/core/internal/task"
@@ -269,8 +271,8 @@ func TestV1CompatStage3Endpoints(t *testing.T) {
 	if dbBillingCnt != 14 {
 		t.Fatalf("expected 14 billing rules in DB, got %d", dbBillingCnt)
 	}
-	if dbForwardCnt != 54 {
-		t.Fatalf("expected 54 forward rules in DB, got %d", dbForwardCnt)
+	if dbForwardCnt != 56 {
+		t.Fatalf("expected 56 forward rules in DB, got %d", dbForwardCnt)
 	}
 
 	wBR := adminDo(t, f, http.MethodGet, "/api/v1/billing-rules", nil, true)
@@ -287,8 +289,8 @@ func TestV1CompatStage3Endpoints(t *testing.T) {
 		t.Fatalf("GET /api/v1/forward-rules status=%d body=%s", wFR.Code, wFR.Body.String())
 	}
 	var frList []map[string]any
-	if err := json.Unmarshal(wFR.Body.Bytes(), &frList); err != nil || len(frList) != 52 {
-		t.Fatalf("expected 52 visible forward rules, got %d (err=%v)", len(frList), err)
+	if err := json.Unmarshal(wFR.Body.Bytes(), &frList); err != nil || len(frList) != 54 {
+		t.Fatalf("expected 54 visible forward rules, got %d (err=%v)", len(frList), err)
 	}
 
 	// 2. Dashboard / Live Metrics / Models 30d
@@ -1052,5 +1054,108 @@ func TestConcurrentExtSettingsAndCacheInvalidation(t *testing.T) {
 	_ = json.Unmarshal(wPub.Body.Bytes(), &pubOut)
 	if len(pubOut.Data) != 3 {
 		t.Fatalf("expected 3 immediately visible announcements, got %d (%s)", len(pubOut.Data), wPub.Body.String())
+	}
+}
+
+func TestBillingRulesClassificationBackfillAndCRUD(t *testing.T) {
+	f, db, _, _, _ := setupStage2Server(t)
+
+	// Seed unclassified billing rules covering presets, custom rules, cross-vendor rules, and special types.
+	seeded := []pricing.BillingRule{
+		{PID: "67344", Name: "Seedance2.5flash官方计费", BillingType: pricing.BillingTypeTokens, BillingRule: "seedance2.0", PricingType: "custom", PricingTiers: "[]", ExtendedConfig: `{"resolution_rates":{"720p":{"with_video":28,"without_video":46}}}`, IsActive: 1},
+		{PID: "65596", Name: "claude f系", BillingType: pricing.BillingTypeTokens, BillingRule: "claude", PricingType: "custom", PromptRate: decimal.NewFromInt(3), CompletionRate: decimal.NewFromInt(15), PricingTiers: "[]", ExtendedConfig: "{}", IsActive: 1},
+		{PID: "sync-qwen4", Name: "阿里百炼 · qwen4-max", BillingType: pricing.BillingTypeTokens, BillingRule: "claude", PricingType: "custom", PromptRate: decimal.NewFromInt(4), CompletionRate: decimal.NewFromInt(16), PricingTiers: "[]", ExtendedConfig: "{}", IsActive: 1},
+		{PID: "sync-rerank", Name: "阿里百炼 · qwen3-vl-rerank", BillingType: pricing.BillingTypeTokens, BillingRule: "multimodal", PricingType: "custom", PromptRate: decimal.NewFromFloat(0.35), PricingTiers: "[]", ExtendedConfig: `{"image_prompt_rate":0.35}`, IsActive: 1},
+		{PID: "sync-embed", Name: "阿里百炼 · text-embedding-v4", BillingType: pricing.BillingTypeTokens, BillingRule: "multimodal", PricingType: "custom", PromptRate: decimal.NewFromFloat(0.5), PricingTiers: "[]", ExtendedConfig: `{"image_prompt_rate":0.5}`, IsActive: 1},
+	}
+	for i := range seeded {
+		if err := db.Create(&seeded[i]).Error; err != nil {
+			t.Fatalf("seed billing rule %s: %v", seeded[i].PID, err)
+		}
+	}
+
+	wList := adminDo(t, f, http.MethodGet, "/api/v1/billing-rules", nil, true)
+	if wList.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/billing-rules = %d body=%s", wList.Code, wList.Body.String())
+	}
+	var listRows []pricing.BillingRule
+	if err := json.Unmarshal(wList.Body.Bytes(), &listRows); err != nil {
+		t.Fatalf("unmarshal billing rules: %v", err)
+	}
+	byPID := make(map[string]pricing.BillingRule, len(listRows))
+	for _, r := range listRows {
+		byPID[r.PID] = r
+	}
+
+	checkRuleClass := func(pid string, wantProv *uint64, wantType uint64) {
+		t.Helper()
+		r, ok := byPID[pid]
+		if !ok {
+			t.Fatalf("missing billing rule pid=%s", pid)
+		}
+		if (r.ProviderID == nil) != (wantProv == nil) || (wantProv != nil && *r.ProviderID != *wantProv) {
+			t.Fatalf("rule %s (%s) provider_id = %v, want %v", pid, r.Name, r.ProviderID, wantProv)
+		}
+		if r.TypeID == nil || *r.TypeID != wantType {
+			t.Fatalf("rule %s (%s) type_id = %v, want %d", pid, r.Name, r.TypeID, wantType)
+		}
+	}
+	u64 := func(v uint64) *uint64 { return &v }
+
+	checkRuleClass("67344", u64(1), 2)       // Seedance2.5flash -> 字节火山 + 视频
+	checkRuleClass("65596", u64(3), 1)       // claude f系 -> Anthropic + 聊天
+	checkRuleClass("sync-qwen4", u64(6), 1)  // 阿里百炼 · qwen4-max -> 阿里百炼(NOT Anthropic) + 聊天
+	checkRuleClass("sync-rerank", u64(6), 6) // 阿里百炼 · qwen3-vl-rerank -> 阿里百炼 + 排序
+	checkRuleClass("sync-embed", u64(6), 5)  // 阿里百炼 · text-embedding-v4 -> 阿里百炼 + 向量
+	checkRuleClass("76487", nil, 5)          // 文本向量标准计费 -> 通用(nil) + 向量
+	checkRuleClass("77795", u64(1), 2)       // Seedance2.5官方计费 -> 字节火山 + 视频
+
+	// Verify CRUD persistence: create with provider_id=5 & type_id=1, update clearing provider_id=null, re-fetch stays null.
+	wCreate := adminDo(t, f, http.MethodPost, "/api/v1/billing-rules", map[string]any{
+		"name":            "Custom DeepSeek Chat Rule",
+		"provider_id":     5,
+		"type_id":         1,
+		"billing_type":    "tokens",
+		"billing_rule":    "standard",
+		"pricing_type":    "custom",
+		"prompt_rate":     1,
+		"completion_rate": 2,
+	}, true)
+	if wCreate.Code != http.StatusCreated {
+		t.Fatalf("POST /api/v1/billing-rules = %d body=%s", wCreate.Code, wCreate.Body.String())
+	}
+	var createResp struct {
+		Rule pricing.BillingRule `json:"rule"`
+	}
+	if err := json.Unmarshal(wCreate.Body.Bytes(), &createResp); err != nil {
+		t.Fatalf("unmarshal created rule: %v", err)
+	}
+	if createResp.Rule.ProviderID == nil || *createResp.Rule.ProviderID != 5 || createResp.Rule.TypeID == nil || *createResp.Rule.TypeID != 1 {
+		t.Fatalf("created rule classifications mismatch: %+v", createResp.Rule)
+	}
+
+	wUpd := adminDo(t, f, http.MethodPut, fmt.Sprintf("/api/v1/billing-rules/%d", createResp.Rule.ID), map[string]any{
+		"provider_id": nil,
+		"type_id":     4,
+	}, true)
+	if wUpd.Code != http.StatusOK {
+		t.Fatalf("PUT /api/v1/billing-rules/%d = %d body=%s", createResp.Rule.ID, wUpd.Code, wUpd.Body.String())
+	}
+
+	wList2 := adminDo(t, f, http.MethodGet, "/api/v1/billing-rules", nil, true)
+	if wList2.Code != http.StatusOK {
+		t.Fatalf("second GET /api/v1/billing-rules = %d", wList2.Code)
+	}
+	var listRows2 []pricing.BillingRule
+	_ = json.Unmarshal(wList2.Body.Bytes(), &listRows2)
+	var foundEdited *pricing.BillingRule
+	for i := range listRows2 {
+		if listRows2[i].ID == createResp.Rule.ID {
+			foundEdited = &listRows2[i]
+			break
+		}
+	}
+	if foundEdited == nil || foundEdited.ProviderID != nil || foundEdited.TypeID == nil || *foundEdited.TypeID != 4 {
+		t.Fatalf("expected edited rule to keep provider_id=nil and type_id=4 after refetch, got %+v", foundEdited)
 	}
 }

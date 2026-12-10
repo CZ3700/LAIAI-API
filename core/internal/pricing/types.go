@@ -32,6 +32,8 @@ type BillingRule struct {
 	ID                      uint64          `gorm:"primaryKey;column:id" json:"id"`
 	PID                     string          `gorm:"column:pid" json:"pid"`
 	Name                    string          `gorm:"column:name" json:"name"`
+	ProviderID              *uint64         `gorm:"column:provider_id" json:"provider_id"`
+	TypeID                  *uint64         `gorm:"column:type_id" json:"type_id"`
 	BillingType             string          `gorm:"column:billing_type" json:"billing_type"`
 	BillingRule             string          `gorm:"column:billing_rule" json:"billing_rule"`
 	PricingType             string          `gorm:"column:pricing_type" json:"pricing_type"`

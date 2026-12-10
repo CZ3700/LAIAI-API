@@ -65,6 +65,23 @@ func extBool(ext map[string]json.RawMessage, key string, def bool) bool {
 	return def
 }
 
+func extString(ext map[string]json.RawMessage, key, def string) string {
+	if ext == nil {
+		return def
+	}
+	raw, ok := ext[key]
+	if !ok {
+		return def
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			return trimmed
+		}
+	}
+	return def
+}
+
 func freeImageCountFromExt(extJSON string, def int64) int64 {
 	ext := parseExtMap(extJSON)
 	if d, ok := extDecimal(ext, "free_image_count"); ok {

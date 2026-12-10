@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -53,10 +54,13 @@ type MarketplaceModel struct {
 	ModelDescription      string             `json:"model_description,omitempty"`
 	FeatureAttributes     string             `json:"feature_attributes,omitempty"`
 	FeatureKeys           []string           `json:"feature_keys,omitempty"`
-	SiteDiscount          decimal.Decimal    `json:"site_discount"`
+	SiteDiscount          float64            `json:"site_discount"`
 	SiteDiscountEnabled   int8               `json:"site_discount_enabled"`
-	GlobalDiscount        decimal.Decimal    `json:"global_discount"`
+	GlobalDiscount        float64            `json:"global_discount"`
 	GlobalDiscountEnabled int8               `json:"global_discount_enabled"`
+	BaseSiteDiscount      *float64           `json:"base_site_discount,omitempty"`
+	BaseGlobalDiscount    *float64           `json:"base_global_discount,omitempty"`
+	ResolutionDiscounts   map[string]float64 `json:"resolution_discounts,omitempty"`
 	DiscountSchedule      string             `json:"discount_schedule,omitempty"`
 	Billing               any                `json:"billing"`
 	BillingInvalid        bool               `json:"billing_invalid"`
@@ -88,17 +92,24 @@ type providerProfile struct {
 }
 
 var standardProviderProfiles = []providerProfile{
-	{ID: 1, Name: "字节火山", NameEn: "Volcengine", Logo: "doubao", Aliases: []string{"volcengine", "modelark", "ark", "doubao", "seedance", "seedream", "seed-tts", "bytedance", "字节", "火山"}, SortRank: 100},
-	{ID: 2, Name: "OpenAI", NameEn: "OpenAI", Logo: "openai", Aliases: []string{"openai", "gpt-", "o1", "o3", "o4", "sora", "dall-e", "whisper", "tts-", "text-embedding"}, SortRank: 95},
+	{ID: 1, Name: "字节火山", NameEn: "Volcengine", Logo: "volcengine", Aliases: []string{"volcengine", "modelark", "ark", "doubao", "seedance", "seedream", "seed-tts", "seed-audio", "bytedance", "字节", "火山"}, SortRank: 100},
+	{ID: 2, Name: "OpenAI", NameEn: "OpenAI", Logo: "openai", Aliases: []string{"openai", "gpt-", "o1", "o3", "o4", "sora", "dall-e", "whisper", "tts-", "text-embedding-3", "text-embedding-ada"}, SortRank: 95},
 	{ID: 3, Name: "Anthropic", NameEn: "Anthropic", Logo: "claude", Aliases: []string{"anthropic", "claude"}, SortRank: 90},
 	{ID: 4, Name: "Google", NameEn: "Google", Logo: "gemini", Aliases: []string{"google", "gemini", "veo", "imagen", "gemma"}, SortRank: 85},
 	{ID: 5, Name: "DeepSeek", NameEn: "DeepSeek", Logo: "deepseek", Aliases: []string{"deepseek"}, SortRank: 80},
-	{ID: 6, Name: "阿里百炼", NameEn: "Qwen", Logo: "qwen", Aliases: []string{"ali", "dashscope", "qwen", "wan", "通义", "阿里"}, SortRank: 75},
-	{ID: 7, Name: "快手可灵", NameEn: "Kling", Logo: "kling", Aliases: []string{"kling", "可灵"}, SortRank: 70},
-	{ID: 8, Name: "MiniMax", NameEn: "MiniMax", Logo: "minimax", Aliases: []string{"minimax", "hailuo", "abab"}, SortRank: 65},
+	{ID: 6, Name: "阿里百炼", NameEn: "Qwen", Logo: "qwen", Aliases: []string{"ali", "aliyun", "alibabacloud", "bailian", "dashscope", "qwen", "wan", "happywan", "text-embedding-v", "gte-rerank", "百炼", "通义", "阿里"}, SortRank: 75},
+	{ID: 7, Name: "快手可灵", NameEn: "Kling", Logo: "kling", Aliases: []string{"kling", "可灵 ai", "可灵", "king"}, SortRank: 70},
+	{ID: 8, Name: "MiniMax", NameEn: "MiniMax", Logo: "minimax", Aliases: []string{"minimax", "hailuo", "abab", "海螺"}, SortRank: 65},
 	{ID: 9, Name: "Vidu", NameEn: "Vidu", Logo: "vidu", Aliases: []string{"vidu"}, SortRank: 60},
-	{ID: 10, Name: "月之暗面", NameEn: "Moonshot", Logo: "moonshot", Aliases: []string{"moonshot", "kimi"}, SortRank: 55},
+	{ID: 10, Name: "月之暗面", NameEn: "Moonshot", Logo: "kimi", Aliases: []string{"kimi", "moonshot", "月之暗面"}, SortRank: 55},
 	{ID: 11, Name: "xAI", NameEn: "xAI", Logo: "grok", Aliases: []string{"xai", "grok"}, SortRank: 50},
+	{ID: 12, Name: "智谱 GLM", NameEn: "GLM", Logo: "zai", Aliases: []string{"zhipu", "glm", "chatglm", "cogview", "cogvideo", "zai", "智谱"}, SortRank: 48},
+	{ID: 13, Name: "腾讯云", NameEn: "Tencent Cloud", Logo: "tencentcloud", Aliases: []string{"tencent", "qcloud", "hunyuan", "hy-image", "scene-image", "腾讯", "混元"}, SortRank: 46},
+	{ID: 14, Name: "即梦AI", NameEn: "Jimeng", Logo: "jimeng", Aliases: []string{"jimeng", "dreamina", "即梦"}, SortRank: 44},
+	{ID: 15, Name: "Midjourney", NameEn: "Midjourney", Logo: "midjourney", Aliases: []string{"midjourney", "mj-", "mj_", "niji", "mj "}, SortRank: 42},
+	{ID: 16, Name: "MAGI", NameEn: "MAGI", Logo: "magic", Aliases: []string{"magi", "sand.ai"}, SortRank: 40},
+	{ID: 17, Name: "Suno", NameEn: "Suno", Logo: "suno", Aliases: []string{"suno", "chirp"}, SortRank: 38},
+	{ID: 18, Name: "Flux", NameEn: "Flux", Logo: "flux", Aliases: []string{"flux", "black-forest"}, SortRank: 36},
 	{ID: 99, Name: "其他厂商", NameEn: "Other", Logo: "default-model", Aliases: nil, SortRank: 1},
 }
 
@@ -138,7 +149,7 @@ var standardTypeProfiles = []typeProfile{
 		DefaultFeatures: `["文本重排","多模态重排"]`,
 	},
 	{
-		ID: 7, Name: "封装", NameEn: "Encapsulation", Logo: "", Aliases: []string{"encapsulation", "mediakit", "tool", "封装", "画质增强", "字幕擦除"}, SortRank: 40,
+		ID: 7, Name: "封装", NameEn: "Encapsulation", Logo: "", Aliases: []string{"encapsulation", "mediakit", "tool", "封装", "画质增强", "字幕擦除", "媒体工具", "media tools", "media"}, SortRank: 40,
 		DefaultFeatures: `["视频画质增强","视频字幕擦除","图像画质增强","图像背景移除"]`,
 	},
 }
@@ -225,6 +236,8 @@ func resolveType(rawCategory, billingType, billingRule, model string) typeProfil
 		strings.Contains(combined, "volc_image_remove_bg") ||
 		strings.Contains(combined, "enhance-image") ||
 		strings.Contains(combined, "remove-image-background") ||
+		strings.Contains(combined, "媒体工具") ||
+		strings.Contains(combined, "media tools") ||
 		strings.Contains(combined, "封装") {
 		return standardTypeProfiles[6]
 	}
@@ -235,7 +248,14 @@ func resolveType(rawCategory, billingType, billingRule, model string) typeProfil
 		strings.Contains(combined, "vidu") ||
 		strings.Contains(combined, "sora") ||
 		strings.Contains(combined, "veo") ||
-		strings.Contains(combined, "hailuo") {
+		strings.Contains(combined, "hailuo") ||
+		strings.Contains(combined, "wan-") ||
+		strings.Contains(combined, "wan2") ||
+		strings.Contains(combined, "wan3") ||
+		strings.Contains(combined, "happywan") ||
+		strings.Contains(combined, "cogvideo") ||
+		strings.Contains(combined, "hunyuan-video") ||
+		strings.Contains(combined, "magi") {
 		return standardTypeProfiles[1]
 	}
 	if strings.Contains(combined, "image") ||
@@ -247,6 +267,12 @@ func resolveType(rawCategory, billingType, billingRule, model string) typeProfil
 		strings.Contains(combined, "flux") ||
 		strings.Contains(combined, "imagen") ||
 		strings.Contains(combined, "hunyuan-image") ||
+		strings.Contains(combined, "hy-image") ||
+		strings.Contains(combined, "scene-image") ||
+		strings.Contains(combined, "qwen-image") ||
+		strings.Contains(combined, "cogview") ||
+		strings.Contains(combined, "kolors") ||
+		strings.Contains(combined, "jimeng-image") ||
 		strings.Contains(combined, "wanx") {
 		return standardTypeProfiles[2]
 	}
@@ -255,6 +281,10 @@ func resolveType(rawCategory, billingType, billingRule, model string) typeProfil
 		strings.Contains(combined, "tts") ||
 		strings.Contains(combined, "whisper") ||
 		strings.Contains(combined, "characters") ||
+		strings.Contains(combined, "seed-audio") ||
+		strings.Contains(combined, "volc_audio_gen") ||
+		strings.Contains(combined, "cosyvoice") ||
+		strings.Contains(combined, "minimax-speech") ||
 		strings.Contains(combined, "suno") {
 		return standardTypeProfiles[3]
 	}
@@ -278,6 +308,18 @@ type modelMetaRow struct {
 }
 
 func (modelMetaRow) TableName() string { return "model_meta" }
+
+type marketplaceClassRow struct {
+	ID        uint64 `gorm:"column:id"`
+	Kind      string `gorm:"column:kind"`
+	Name      string `gorm:"column:name"`
+	NameEn    string `gorm:"column:name_en"`
+	Logo      string `gorm:"column:logo"`
+	SortOrder int    `gorm:"column:sort_order"`
+	IsActive  int8   `gorm:"column:is_active"`
+}
+
+func (marketplaceClassRow) TableName() string { return "model_classifications" }
 
 func billingDTOFromRule(rule *pricing.BillingRule) map[string]any {
 	if rule == nil {
@@ -377,6 +419,237 @@ func resolveTypeByIDOrHint(id uint64, rawCategory, billingType, billingRule, mod
 	return resolveType(rawCategory, billingType, billingRule, model)
 }
 
+type marketplaceDiscountSlot struct {
+	Start          string   `json:"start"`
+	End            string   `json:"end"`
+	SiteDiscount   *float64 `json:"site_discount"`
+	GlobalDiscount *float64 `json:"global_discount"`
+	Days           []int    `json:"days"`
+	AllDay         bool     `json:"all_day"`
+}
+
+type marketplaceLimitedDiscount struct {
+	Enabled             bool               `json:"enabled"`
+	Discount            *float64           `json:"discount"`
+	SiteDiscount        *float64           `json:"site_discount"`
+	EndAt               string             `json:"end_at"`
+	ResolutionDiscounts map[string]float64 `json:"resolution_discounts"`
+}
+
+type marketplaceDiscountSchedule struct {
+	Enabled bool                        `json:"enabled"`
+	EndAt   string                      `json:"end_at"`
+	Slots   []marketplaceDiscountSlot   `json:"slots"`
+	Limited *marketplaceLimitedDiscount `json:"limited"`
+}
+
+func isValidMarketplaceDiscount(v float64) bool {
+	return v >= 0 && !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func parseMarketplaceScheduleEnd(raw string, loc *time.Location) (time.Time, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02 15:04"} {
+		if t, err := time.ParseInLocation(layout, trimmed, loc); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func normalizeMarketplaceResolutionKey(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	allDigits := true
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return s + "p"
+	}
+	return s
+}
+
+func parseMarketplaceClockMinutes(raw string) (int, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, false
+	}
+	parts := strings.Split(trimmed, ":")
+	if len(parts) < 2 {
+		return 0, false
+	}
+	h, errH := strconv.Atoi(strings.TrimSpace(parts[0]))
+	m, errM := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if errH != nil || errM != nil || h < 0 || h > 24 || m < 0 || m >= 60 {
+		return 0, false
+	}
+	return h*60 + m, true
+}
+
+func marketplaceWeekdayMatches(days []int, targetDay int) bool {
+	if len(days) == 0 {
+		return true
+	}
+	for _, d := range days {
+		norm := d
+		if norm == 0 {
+			norm = 7
+		}
+		if norm == targetDay {
+			return true
+		}
+	}
+	return false
+}
+
+func findMatchingMarketplaceSlot(slots []marketplaceDiscountSlot, curMinutes, weekday int) *marketplaceDiscountSlot {
+	prevDay := weekday - 1
+	if prevDay < 1 {
+		prevDay = 7
+	}
+	for i := range slots {
+		s := &slots[i]
+		if s.AllDay {
+			continue
+		}
+		startMin, okStart := parseMarketplaceClockMinutes(s.Start)
+		endMin, okEnd := parseMarketplaceClockMinutes(s.End)
+		if !okStart || !okEnd || startMin == endMin {
+			continue
+		}
+		if startMin > endMin {
+			if (curMinutes >= startMin && marketplaceWeekdayMatches(s.Days, weekday)) ||
+				(curMinutes < endMin && marketplaceWeekdayMatches(s.Days, prevDay)) {
+				return s
+			}
+		} else if curMinutes >= startMin && curMinutes < endMin && marketplaceWeekdayMatches(s.Days, weekday) {
+			return s
+		}
+	}
+	for i := range slots {
+		s := &slots[i]
+		if !s.AllDay {
+			continue
+		}
+		if marketplaceWeekdayMatches(s.Days, weekday) {
+			return s
+		}
+	}
+	return nil
+}
+
+func evaluateMarketplaceDiscount(
+	siteDisc, globalDisc float64,
+	siteEn, globalEn int8,
+	scheduleRaw string,
+	now time.Time,
+) (effSite, effGlobal float64, effSiteEn int8, baseSite, baseGlobal *float64, resDiscounts map[string]float64, outSchedule string) {
+	effSite = siteDisc
+	effGlobal = globalDisc
+	effSiteEn = siteEn
+	outSchedule = scheduleRaw
+
+	// Normalize legacy SiteDiscount=1, SiteDiscountEnabled=1 floor so it never suppresses active GlobalDiscount < 1.
+	if globalEn == 1 && effGlobal < 1.0-1e-9 && effSiteEn == 1 && effSite >= 1.0-1e-9 {
+		effSiteEn = 0
+	}
+
+	trimmed := strings.TrimSpace(scheduleRaw)
+	if trimmed == "" || trimmed == "{}" {
+		return
+	}
+	var sched marketplaceDiscountSchedule
+	if err := json.Unmarshal([]byte(trimmed), &sched); err != nil {
+		return
+	}
+
+	cstLoc := time.FixedZone("CST", 8*3600)
+	nowCST := now.In(cstLoc)
+
+	if sched.Limited != nil && sched.Limited.Enabled {
+		limitedActive := true
+		if endRaw := strings.TrimSpace(sched.Limited.EndAt); endRaw != "" {
+			endTime, ok := parseMarketplaceScheduleEnd(endRaw, cstLoc)
+			if !ok || !nowCST.Before(endTime) {
+				limitedActive = false
+			}
+		}
+		if limitedActive && globalEn == 1 {
+			bs, bg := effSite, effGlobal
+			baseSite, baseGlobal = &bs, &bg
+			if len(sched.Limited.ResolutionDiscounts) > 0 {
+				resMap := make(map[string]float64, len(sched.Limited.ResolutionDiscounts))
+				minRate := 0.0
+				foundMin := false
+				for k, rate := range sched.Limited.ResolutionDiscounts {
+					nk := normalizeMarketplaceResolutionKey(k)
+					if nk == "" || !isValidMarketplaceDiscount(rate) {
+						continue
+					}
+					resMap[nk] = rate
+					if !foundMin || rate < minRate {
+						minRate = rate
+						foundMin = true
+					}
+				}
+				if foundMin {
+					effGlobal = minRate
+				}
+				if len(resMap) > 0 {
+					resDiscounts = resMap
+				}
+			} else if sched.Limited.Discount != nil && isValidMarketplaceDiscount(*sched.Limited.Discount) {
+				effGlobal = *sched.Limited.Discount
+			}
+			if effSiteEn == 1 {
+				candSite := effSite
+				if sched.Limited.SiteDiscount != nil && isValidMarketplaceDiscount(*sched.Limited.SiteDiscount) {
+					candSite = *sched.Limited.SiteDiscount
+				}
+				effSite = min(candSite, effGlobal)
+			}
+		}
+		return
+	}
+
+	if sched.Enabled && strings.TrimSpace(sched.EndAt) != "" {
+		if endTime, ok := parseMarketplaceScheduleEnd(sched.EndAt, cstLoc); !ok || !nowCST.Before(endTime) {
+			outSchedule = ""
+			return
+		}
+	}
+	if !sched.Enabled || len(sched.Slots) == 0 || globalEn != 1 {
+		return
+	}
+	wd := int(nowCST.Weekday())
+	if wd == 0 {
+		wd = 7
+	}
+	curMin := nowCST.Hour()*60 + nowCST.Minute()
+	slot := findMatchingMarketplaceSlot(sched.Slots, curMin, wd)
+	if slot == nil {
+		return
+	}
+	bs, bg := effSite, effGlobal
+	baseSite, baseGlobal = &bs, &bg
+	if effSiteEn == 1 && slot.SiteDiscount != nil && isValidMarketplaceDiscount(*slot.SiteDiscount) {
+		effSite = *slot.SiteDiscount
+	}
+	if slot.GlobalDiscount != nil && isValidMarketplaceDiscount(*slot.GlobalDiscount) {
+		effGlobal = *slot.GlobalDiscount
+	}
+	return
+}
+
 // BuildPublicMarketplace 实时聚合已上架模型、billing_rules / model_prices 与元数据，
 // 生成符合前端 ModelMarketplace.tsx 规范且严格隐藏内部渠道隐私字段的公开清单。
 func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, error) {
@@ -422,6 +695,45 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 	metaByModel := make(map[string]modelMetaRow, len(metas))
 	for _, m := range metas {
 		metaByModel[m.Model] = m
+	}
+
+	dbProvByID := make(map[uint64]ClassificationItem)
+	dbProvByName := make(map[string]ClassificationItem)
+	dbTypeByID := make(map[uint64]ClassificationItem)
+	var classRows []marketplaceClassRow
+	if err := db.WithContext(ctx).Where("is_active = 1 AND kind IN ?", []string{"provider", "type"}).Find(&classRows).Error; err != nil && !IsMissingTable(err) {
+		return nil, fmt.Errorf("load model_classifications: %w", err)
+	}
+	for _, r := range classRows {
+		ci := ClassificationItem{
+			ID:        r.ID,
+			Name:      r.Name,
+			NameEn:    r.NameEn,
+			Logo:      r.Logo,
+			SortOrder: r.SortOrder,
+			IsActive:  r.IsActive,
+		}
+		if r.Kind == "provider" {
+			dbProvByID[r.ID] = ci
+			if k := strings.ToLower(strings.TrimSpace(r.Name)); k != "" {
+				dbProvByName[k] = ci
+			}
+		} else if r.Kind == "type" {
+			dbTypeByID[r.ID] = ci
+		}
+	}
+
+	iconVersions := map[string]string{}
+	var verSetting struct {
+		Value string `gorm:"column:value"`
+	}
+	if err := db.WithContext(ctx).Table("ext_settings").Select("value").Where("name = ?", "v1_site_icons_versions_json").Take(&verSetting).Error; err == nil {
+		if strings.TrimSpace(verSetting.Value) != "" {
+			_ = json.Unmarshal([]byte(verSetting.Value), &iconVersions)
+		}
+	}
+	if iconVersions == nil {
+		iconVersions = map[string]string{}
 	}
 
 	// Load active public routing groups without exposing private groups or internal channels.
@@ -595,7 +907,8 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 	usedTypes := make(map[uint64]ClassificationItem)
 	groupModelCount := make(map[string]int)
 
-	nowStr := time.Now().UTC().Format(time.RFC3339)
+	now := time.Now()
+	nowStr := now.UTC().Format(time.RFC3339)
 	for idx, modelName := range orderedNames {
 		b, hasBinding := bindingByModel[modelName]
 		meta := metaByModel[modelName]
@@ -625,31 +938,55 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 			provIDVal = b.ProviderID
 			typeIDVal = b.TypeID
 		}
-		prov := resolveProviderByIDOrHint(provIDVal, provHint, modelName)
-		tp := resolveTypeByIDOrHint(typeIDVal, meta.Category, billingType, billingRuleName, modelName)
+		var provItem ClassificationItem
+		if provIDVal > 0 {
+			if ci, ok := dbProvByID[provIDVal]; ok {
+				provItem = ci
+			}
+		}
+		if provItem.ID == 0 && provHint != "" {
+			if ci, ok := dbProvByName[strings.ToLower(strings.TrimSpace(provHint))]; ok {
+				provItem = ci
+			}
+		}
+		if provItem.ID == 0 {
+			prov := resolveProviderByIDOrHint(provIDVal, provHint, modelName)
+			provItem = ClassificationItem{
+				ID:        prov.ID,
+				Name:      prov.Name,
+				NameEn:    prov.NameEn,
+				Logo:      prov.Logo,
+				SortOrder: prov.SortRank,
+				IsActive:  1,
+			}
+		}
 
-		usedProviders[prov.ID] = ClassificationItem{
-			ID:        prov.ID,
-			Name:      prov.Name,
-			NameEn:    prov.NameEn,
-			Logo:      prov.Logo,
-			SortOrder: prov.SortRank,
-			IsActive:  1,
+		var typeItem ClassificationItem
+		if typeIDVal > 0 {
+			if ci, ok := dbTypeByID[typeIDVal]; ok {
+				typeItem = ci
+			}
 		}
-		usedTypes[tp.ID] = ClassificationItem{
-			ID:        tp.ID,
-			Name:      tp.Name,
-			NameEn:    tp.NameEn,
-			Logo:      tp.Logo,
-			SortOrder: tp.SortRank,
-			IsActive:  1,
+		if typeItem.ID == 0 {
+			tp := resolveTypeByIDOrHint(typeIDVal, meta.Category, billingType, billingRuleName, modelName)
+			typeItem = ClassificationItem{
+				ID:        tp.ID,
+				Name:      tp.Name,
+				NameEn:    tp.NameEn,
+				Logo:      tp.Logo,
+				SortOrder: tp.SortRank,
+				IsActive:  1,
+			}
 		}
+
+		usedProviders[provItem.ID] = provItem
+		usedTypes[typeItem.ID] = typeItem
 
 		displayName := modelName
 		sortOrder := 0
-		siteDisc := decimal.NewFromInt(1)
+		siteDisc := 1.0
 		siteDiscEn := int8(0)
-		globalDisc := decimal.NewFromInt(1)
+		globalDisc := 1.0
 		globalDiscEn := int8(0)
 		discSched := ""
 		createdAt := nowStr
@@ -671,11 +1008,15 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 			featAttrs = b.FeatureAttributes
 			featKeys = ParseFeatureAttributes(b.FeatureAttributes)
 			if b.SiteDiscount.IsPositive() {
-				siteDisc = b.SiteDiscount
+				if v, _ := b.SiteDiscount.Float64(); isValidMarketplaceDiscount(v) {
+					siteDisc = v
+				}
 			}
 			siteDiscEn = b.SiteDiscountEnabled
 			if b.GlobalDiscount.IsPositive() {
-				globalDisc = b.GlobalDiscount
+				if v, _ := b.GlobalDiscount.Float64(); isValidMarketplaceDiscount(v) {
+					globalDisc = v
+				}
 			}
 			globalDiscEn = b.GlobalDiscountEnabled
 			discSched = b.DiscountSchedule
@@ -684,10 +1025,25 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 			}
 		}
 
-		cardGroups := make([]string, 0, len(modelPublicGroupSet[modelName]))
+		effSite, effGlobal, effSiteEn, baseSite, baseGlobal, resDiscounts, outSched := evaluateMarketplaceDiscount(
+			siteDisc,
+			globalDisc,
+			siteDiscEn,
+			globalDiscEn,
+			discSched,
+			now,
+		)
+
+		cardGroups := make([]string, 0, len(modelPublicGroupSet[modelName])+1)
 		for g := range modelPublicGroupSet[modelName] {
 			cardGroups = append(cardGroups, g)
 			groupModelCount[g]++
+		}
+		if len(cardGroups) == 0 {
+			if _, ok := publicGroups["default"]; ok {
+				cardGroups = append(cardGroups, "default")
+				groupModelCount["default"]++
+			}
 		}
 		slices.SortFunc(cardGroups, func(a, b string) int {
 			if c := cmp.Compare(publicGroups[b].SortOrder, publicGroups[a].SortOrder); c != 0 {
@@ -696,32 +1052,35 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 			return cmp.Compare(a, b)
 		})
 
-		logo := cmp.Or(strings.TrimSpace(meta.Icon), prov.Logo)
+		logo := cmp.Or(strings.TrimSpace(meta.Icon), provItem.Logo)
 		outModels = append(outModels, MarketplaceModel{
 			ID:                    cardID,
 			Mid:                   cardMid,
 			Name:                  displayName,
 			ModelID:               modelName,
 			OriginalID:            origID,
-			ProviderID:            prov.ID,
-			ProviderName:          prov.Name,
-			ProviderNameEn:        prov.NameEn,
-			ProviderLogo:          prov.Logo,
-			TypeID:                tp.ID,
-			TypeName:              tp.Name,
-			TypeNameEn:            tp.NameEn,
-			TypeLogo:              tp.Logo,
+			ProviderID:            provItem.ID,
+			ProviderName:          provItem.Name,
+			ProviderNameEn:        provItem.NameEn,
+			ProviderLogo:          provItem.Logo,
+			TypeID:                typeItem.ID,
+			TypeName:              typeItem.Name,
+			TypeNameEn:            typeItem.NameEn,
+			TypeLogo:              typeItem.Logo,
 			Logo:                  logo,
 			SortOrder:             sortOrder,
 			Description:           meta.Description,
 			ModelDescription:      meta.Description,
 			FeatureAttributes:     featAttrs,
 			FeatureKeys:           featKeys,
-			SiteDiscount:          siteDisc,
-			SiteDiscountEnabled:   siteDiscEn,
-			GlobalDiscount:        globalDisc,
+			SiteDiscount:          effSite,
+			SiteDiscountEnabled:   effSiteEn,
+			GlobalDiscount:        effGlobal,
 			GlobalDiscountEnabled: globalDiscEn,
-			DiscountSchedule:      discSched,
+			BaseSiteDiscount:      baseSite,
+			BaseGlobalDiscount:    baseGlobal,
+			ResolutionDiscounts:   resDiscounts,
+			DiscountSchedule:      outSched,
 			Billing:               billingObj,
 			BillingInvalid:        billingInvalid,
 			CreatedAt:             createdAt,
@@ -821,7 +1180,7 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 		"total":           len(outModels),
 		"group_total":     len(grouped),
 		"trending_config": defaultTrendingConfig(),
-		"icon_versions":   map[string]string{},
+		"icon_versions":   iconVersions,
 	}, nil
 }
 

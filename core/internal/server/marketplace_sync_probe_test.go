@@ -1,0 +1,345 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/laiai/laiai-next/core/internal/forward"
+	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/pricing"
+	"github.com/laiai/laiai-next/core/internal/server/v1compat"
+)
+
+func TestSyncMarketplaceExcludesArtsSyncsIconsBillingAndForwardRules(t *testing.T) {
+	f, db, _, _, _ := setupStage2Server(t)
+	_ = db.Exec(`
+		CREATE TABLE IF NOT EXISTS model_meta (
+			model TEXT PRIMARY KEY,
+			vendor TEXT NOT NULL DEFAULT '',
+			category TEXT NOT NULL DEFAULT '',
+			tags TEXT NOT NULL DEFAULT '',
+			description TEXT NOT NULL DEFAULT '',
+			context_length INTEGER NOT NULL DEFAULT 0,
+			icon TEXT NOT NULL DEFAULT '',
+			updated_at INTEGER NOT NULL DEFAULT 0
+		);
+	`).Error
+
+	f.do(t, http.MethodPost, "/api/auth/register", "", map[string]string{"email": "mktsync@test.com", "password": "longenough1"})
+	if err := db.Model(&identity.User{}).Where("email_canonical = ?", "mktsync@test.com").Update("role", identity.PlatRoleSuperadmin).Error; err != nil {
+		t.Fatalf("promote superadmin: %v", err)
+	}
+	_, adminLogin := f.do(t, http.MethodPost, "/api/auth/login", "", map[string]string{"email": "mktsync@test.com", "password": "longenough1"})
+	adminTok, _ := adminLogin["token"].(string)
+	if adminTok == "" {
+		t.Fatal("missing admin token")
+	}
+
+	validSVG := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 2h20v20H2z" fill="#006EFF"/></svg>`
+	xssSVG := `<svg onload="alert(1)"><script>alert(1)</script></svg>`
+	if _, ok := sanitizeSVGContent([]byte(xssSVG)); ok {
+		t.Fatal("sanitizeSVGContent must reject SVG containing script or inline event handler")
+	}
+
+	mockMkt := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/marketplace/public":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"enabled": true,
+				"providers": [
+					{"id": 1, "logo": "volcengine", "name": "火山引擎", "name_en": "Volcengine"},
+					{"id": 5, "logo": "alibabacloud", "name": "阿里云", "name_en": "Aliyun"},
+					{"id": 39, "logo": "tencentcloud", "name": "腾讯云", "name_en": "Qcloud"},
+					{"id": 86, "logo": "kling", "name": "可灵 AI", "name_en": "King"},
+					{"id": 173, "logo": "zai", "name": "GLM", "name_en": ""},
+					{"id": 347, "logo": "assemblyai", "name": "自研", "name_en": ""},
+					{"id": 352, "logo": "assemblyai", "name": "Artsintl", "name_en": ""},
+					{"id": 348, "logo": "novita", "name": "原版", "name_en": ""},
+					{"id": 354, "logo": "nextbit", "name": "特价", "name_en": "Special offer"}
+				],
+				"types": [
+					{"id": 1, "logo": "chatgpt", "name": "聊天", "name_en": "Chat"},
+					{"id": 2, "logo": "midjourney", "name": "图片", "name_en": "Image"},
+					{"id": 3, "logo": "sora", "name": "视频", "name_en": "Video"},
+					{"id": 8, "logo": "suno", "name": "音频", "name_en": "Audio"},
+					{"id": 53, "logo": null, "name": "向量", "name_en": "Embedding"}
+				],
+				"icon_versions": {
+					"volcengine": "2026-09-22T05:24:46.741Z",
+					"kling": "2026-09-22T05:24:46.741Z",
+					"zai": "2026-10-21T13:26:41.702Z"
+				},
+				"models": [
+					{
+						"id": 1, "model_id": "artsdance-2-5-flash-261101", "name": "artsdance-2-5-flash-261101",
+						"provider_id": 347, "provider_name": "自研", "provider_logo": "assemblyai",
+						"type_id": 3, "type_name": "视频", "logo": "assemblyai", "feature_attributes": "[\"文生视频\"]",
+						"billing": {"billing_type": "tokens", "billing_rule": "seedance2.0", "extended_config": "{\"resolution_rates\":{\"720p\":{\"with_video\":18,\"without_video\":30}}}"}
+					},
+					{
+						"id": 2, "model_id": "artsdance2-0-mini-intl-260701", "name": "artsdance2-0-mini-intl-260701",
+						"provider_id": 352, "provider_name": "Artsintl", "provider_logo": "assemblyai",
+						"type_id": 3, "type_name": "视频", "logo": "assemblyai", "feature_attributes": "[]",
+						"billing": {"billing_type": "tokens", "billing_rule": "standard", "prompt_rate": 10}
+					},
+					{
+						"id": 3, "model_id": "artsdance-tx-pro", "name": "artsdance-tx-pro",
+						"provider_id": 39, "provider_name": "腾讯云", "provider_logo": "tencentcloud",
+						"type_id": 3, "type_name": "视频", "logo": "tencentcloud", "feature_attributes": "[]",
+						"billing": {"billing_type": "duration", "billing_rule": "standard", "duration_rate": 0.5}
+					},
+					{
+						"id": 10, "model_id": "doubao-seedance-2-5-260628", "name": "doubao-seedance-2-5-260628",
+						"provider_id": 1, "provider_name": "火山引擎", "provider_logo": "volcengine",
+						"type_id": 3, "type_name": "视频", "logo": "doubao", "sort_order": 99,
+						"feature_attributes": "[\"文生视频\",\"图生视频\"]",
+						"global_discount": 0.8, "global_discount_enabled": 1,
+						"billing": {"billing_type": "tokens", "billing_rule": "seedance2.0", "extended_config": "{\"resolution_rates\":{\"720p\":{\"with_video\":42,\"without_video\":70}}}"}
+					},
+					{
+						"id": 11, "model_id": "doubao-seed-audio-1-5-261128", "name": "Doubao-音频生成-1.5",
+						"provider_id": 1, "provider_name": "火山引擎", "provider_logo": "volcengine",
+						"type_id": 8, "type_name": "音频", "logo": "doubao",
+						"feature_attributes": "[\"音频生成\"]",
+						"billing": {"billing_type": "duration", "billing_rule": "volc_audio_gen", "duration_rate": 6, "extended_config": "{\"duration_unit\":\"minute\",\"price_table\":{\"text\":1.0,\"ref_video\":6.0}}"}
+					},
+					{
+						"id": 12, "model_id": "kling-3.0-omni", "name": "kling-3.0-omni",
+						"provider_id": 354, "provider_name": "特价", "provider_logo": "nextbit",
+						"type_id": 3, "type_name": "视频", "logo": "kling",
+						"billing": {"billing_type": "duration", "billing_rule": "kling_video", "extended_config": "{\"price_table\":{\"std|off|no\":0.6}}"}
+					},
+					{
+						"id": 13, "model_id": "kling-3.0-omni", "name": "kling-3.0-omni",
+						"provider_id": 86, "provider_name": "可灵 AI", "provider_logo": "kling",
+						"type_id": 3, "type_name": "视频", "logo": "kling",
+						"billing": {"billing_type": "duration", "billing_rule": "kling_video", "extended_config": "{\"price_table\":{\"std|off|no\":0.6}}"}
+					},
+					{
+						"id": 14, "model_id": "glm-5.3", "name": "glm-5.3",
+						"provider_id": 173, "provider_name": "GLM", "provider_logo": "zai",
+						"type_id": 1, "type_name": "聊天", "logo": "zai",
+						"billing": {"billing_type": "tokens", "billing_rule": "glm_5_3", "prompt_rate": 2.4, "completion_rate": 9.6}
+					},
+					{
+						"id": 15, "model_id": "hy-image-v3", "name": "hy-image-v3",
+						"provider_id": 39, "provider_name": "腾讯云", "provider_logo": "tencentcloud",
+						"type_id": 2, "type_name": "图片", "logo": "tencentcloud",
+						"billing": {"billing_type": "requests", "billing_rule": "image_resolution", "pricing_tiers": "[{\"resolution\":\"1k\",\"rate\":0.2}]"}
+					},
+					{
+						"id": 16, "model_id": "text-embedding-v4", "name": "text-embedding-v4",
+						"provider_id": 5, "provider_name": "阿里云", "provider_logo": "alibabacloud",
+						"type_id": 53, "type_name": "向量", "logo": "qwen",
+						"billing": {"billing_type": "tokens", "billing_rule": "multimodal", "prompt_rate": 0.5, "extended_config": "{\"image_prompt_rate\":0.5}"}
+					}
+				]
+			}`))
+		default:
+			if strings.HasPrefix(r.URL.Path, "/assets/icons/lobe/") && strings.HasSuffix(r.URL.Path, ".svg") {
+				if strings.Contains(r.URL.Path, "xss") {
+					w.Header().Set("Content-Type", "image/svg+xml")
+					_, _ = w.Write([]byte(xssSVG))
+					return
+				}
+				w.Header().Set("Content-Type", "image/svg+xml")
+				_, _ = w.Write([]byte(validSVG))
+				return
+			}
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockMkt.Close()
+
+	f.srv.upstreamHTTP = mockMkt.Client()
+
+	wSync, syncOut := f.do(t, http.MethodPost, "/api/v1/models/sync-marketplace", adminTok, map[string]any{
+		"source_url": mockMkt.URL + "/models",
+	})
+	if wSync.Code != http.StatusOK || syncOut["success"] != true {
+		t.Fatalf("sync-marketplace = %d body=%s", wSync.Code, wSync.Body.String())
+	}
+	syncData := syncOut["data"].(map[string]any)
+	if int(syncData["skipped_arts_models"].(float64)) != 3 {
+		t.Fatalf("expected 3 skipped arts models, got %v", syncData["skipped_arts_models"])
+	}
+	if int(syncData["deduplicated_models"].(float64)) != 6 {
+		t.Fatalf("expected 6 deduplicated models, got %v", syncData["deduplicated_models"])
+	}
+	if int(syncData["synced_icons"].(float64)) == 0 {
+		t.Fatalf("expected SVG icons synced, got %v", syncData["synced_icons"])
+	}
+
+	// Verify dynamic SVG endpoint serves synced SVG and public icon search lists it.
+	wSVG := f.doRaw(t, http.MethodGet, "/assets/icons/lobe/volcengine.svg", "")
+	if wSVG.Code != http.StatusOK || !strings.Contains(wSVG.Header().Get("Content-Type"), "image/svg+xml") || !strings.Contains(wSVG.Body.String(), "<svg") {
+		t.Fatalf("GET /assets/icons/lobe/volcengine.svg = %d ct=%q body=%q", wSVG.Code, wSVG.Header().Get("Content-Type"), wSVG.Body.String())
+	}
+	wIcons := f.doRaw(t, http.MethodGet, "/api/v1/plugins/site-icons/public?q=volcengine", "")
+	if wIcons.Code != http.StatusOK || !strings.Contains(wIcons.Body.String(), `"volcengine"`) {
+		t.Fatalf("GET /api/v1/plugins/site-icons/public = %d body=%s", wIcons.Code, wIcons.Body.String())
+	}
+
+	// Verify /api/v1/marketplace/public contains zero arts models/brands and exposes all synced models + billing.
+	wPub, pubOut := f.do(t, http.MethodGet, "/api/v1/marketplace/public", "", nil)
+	if wPub.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/marketplace/public = %d", wPub.Code)
+	}
+	pubModels, _ := pubOut["models"].([]any)
+	if len(pubModels) != 6 {
+		t.Fatalf("expected 6 public marketplace models, got %d", len(pubModels))
+	}
+	for _, item := range pubModels {
+		m := item.(map[string]any)
+		mid := strings.ToLower(m["model_id"].(string))
+		pName := m["provider_name"].(string)
+		if strings.HasPrefix(mid, "arts") || pName == "自研" || pName == "Artsintl" || pName == "特价" || pName == "原版" {
+			t.Fatalf("forbidden arts or promo entry leaked into public marketplace: %v", m)
+		}
+		if m["billing"] == nil {
+			t.Fatalf("expected non-nil billing on synced model %s", mid)
+		}
+	}
+
+	// Verify brand + type forward rule matching on synced bindings.
+	var fwdRules []forward.ForwardRule
+	_ = db.Find(&fwdRules).Error
+	fwdEIDByID := make(map[uint64]string, len(fwdRules))
+	for _, fr := range fwdRules {
+		fwdEIDByID[fr.ID] = fr.EID
+	}
+	wantFwdEID := map[string]string{
+		"doubao-seedance-2-5-260628":  "13712", // 火山方舟 视频生成
+		"doubao-seed-audio-1-5-261128": "15884", // 火山音频生成
+		"kling-3.0-omni":              "19306", // 可灵 Omni 视频 3.0（推荐）
+		"hy-image-v3":                 "11857", // 腾讯云 TokenHub 混元生图 3.0
+		"text-embedding-v4":           "12407", // 阿里百炼 DashScope 文本向量
+	}
+	for modelID, wantEID := range wantFwdEID {
+		var b pricing.ModelRuleBinding
+		if err := db.Where("model = ?", modelID).First(&b).Error; err != nil {
+			t.Fatalf("query binding %s: %v", modelID, err)
+		}
+		ids := v1compat.ParseRuleIDList(b.ForwardRuleIDs)
+		if len(ids) == 0 || fwdEIDByID[ids[0]] != wantEID {
+			t.Fatalf("model %s bound to forward rule IDs=%v (eid=%q), want eid=%q", modelID, ids, func() string {
+				if len(ids) > 0 {
+					return fwdEIDByID[ids[0]]
+				}
+				return ""
+			}(), wantEID)
+		}
+		if modelID == "kling-3.0-omni" {
+			// Must resolve to 可灵 provider (not 特价).
+			if b.ProviderID != 7 {
+				t.Fatalf("kling-3.0-omni provider_id = %d, want 7 (快手可灵)", b.ProviderID)
+			}
+		}
+	}
+}
+
+func TestProbeModelsAutoMatchesBrandAndTypeForwardProtocol(t *testing.T) {
+	f, db, _, _, _ := setupStage2Server(t)
+
+	f.do(t, http.MethodPost, "/api/auth/register", "", map[string]string{"email": "probeproto@test.com", "password": "longenough1"})
+	if err := db.Model(&identity.User{}).Where("email_canonical = ?", "probeproto@test.com").Update("role", identity.PlatRoleSuperadmin).Error; err != nil {
+		t.Fatalf("promote superadmin: %v", err)
+	}
+	_, adminLogin := f.do(t, http.MethodPost, "/api/auth/login", "", map[string]string{"email": "probeproto@test.com", "password": "longenough1"})
+	adminTok, _ := adminLogin["token"].(string)
+
+	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"object": "list",
+			"data": [
+				{"id": "doubao-seedance-2-5-260628", "owned_by": "volcengine"},
+				{"id": "kling-3.0-omni", "owned_by": "kling"},
+				{"id": "viduq3-pro", "owned_by": "vidu"},
+				{"id": "qwen-max", "owned_by": "aliyun"},
+				{"id": "claude-sonnet-4-5", "owned_by": "anthropic"},
+				{"id": "gemini-2.5-pro", "owned_by": "google"},
+				{"id": "doubao-seedream-5-5", "owned_by": "volcengine"},
+				{"id": "doubao-seed-audio-1-5-261128", "owned_by": "volcengine"},
+				{"id": "text-embedding-v4", "owned_by": "aliyun"},
+				{"id": "qwen3-vl-rerank", "owned_by": "aliyun"}
+			]
+		}`))
+	}))
+	defer mockUp.Close()
+	f.srv.upstreamHTTP = mockUp.Client()
+
+	wProbe := adminDo(t, f, http.MethodPost, "/api/v1/channels/probe-models", map[string]any{
+		"base_url": mockUp.URL,
+		"api_key":  "sk-proto-probe",
+	}, true)
+	if wProbe.Code != http.StatusOK {
+		t.Fatalf("probe-models = %d body=%s", wProbe.Code, wProbe.Body.String())
+	}
+	var resp struct {
+		Success bool `json:"success"`
+		Data    []struct {
+			ModelID                string `json:"model_id"`
+			ProviderName           string `json:"provider_name"`
+			TypeName               string `json:"type_name"`
+			SuggestedForwardRuleID uint64 `json:"suggested_forward_rule_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(wProbe.Body.Bytes(), &resp); err != nil || !resp.Success {
+		t.Fatalf("unexpected probe response: err=%v body=%s", err, wProbe.Body.String())
+	}
+
+	var fwdRules []forward.ForwardRule
+	_ = db.Find(&fwdRules).Error
+	fwdEIDByID := make(map[uint64]string, len(fwdRules))
+	for _, fr := range fwdRules {
+		fwdEIDByID[fr.ID] = fr.EID
+	}
+
+	wantEID := map[string]string{
+		"doubao-seedance-2-5-260628":  "13712",
+		"kling-3.0-omni":              "19306",
+		"viduq3-pro":                  "17133",
+		"qwen-max":                    "18992", // generic /v1 aggregator preserves OpenAI compat chat
+		"claude-sonnet-4-5":           "14132",
+		"gemini-2.5-pro":              "11574",
+		"doubao-seedream-5-5":         "17682",
+		"doubao-seed-audio-1-5-261128": "15884",
+		"text-embedding-v4":           "12407",
+		"qwen3-vl-rerank":             "19582",
+	}
+	gotCount := 0
+	for _, item := range resp.Data {
+		if want, ok := wantEID[item.ModelID]; ok {
+			gotCount++
+			got := fwdEIDByID[item.SuggestedForwardRuleID]
+			if got != want {
+				t.Errorf("model %s (%s/%s): suggested forward EID = %q (id=%d), want %q",
+					item.ModelID, item.ProviderName, item.TypeName, got, item.SuggestedForwardRuleID, want)
+			}
+		}
+	}
+	if gotCount != len(wantEID) {
+		t.Fatalf("expected %d probed models verified, checked %d (adminTok len=%d)", len(wantEID), gotCount, len(adminTok))
+	}
+
+	// Direct / empty-URL (marketplace sync) & official vendor URLs select vendor-native chat rules.
+	_, dashDirect := f.srv.matchRulesForProviderAndType("阿里百炼", "聊天", "qwen-max", "", "", nil, fwdRules)
+	_, dashURL := f.srv.matchRulesForProviderAndType("阿里百炼", "聊天", "qwen-max", "https://dashscope.aliyuncs.com", "", nil, fwdRules)
+	_, arkURL := f.srv.matchRulesForProviderAndType("字节火山", "聊天", "doubao-seed-2-0", "https://ark.cn-beijing.volces.com/api/v3", "", nil, fwdRules)
+	_, arkThirdParty := f.srv.matchRulesForProviderAndType("智谱 GLM", "聊天", "glm-5-4-261123", "https://ark.cn-beijing.volces.com", "", nil, fwdRules)
+	if fwdEIDByID[dashDirect] != "11659" || fwdEIDByID[dashURL] != "11659" {
+		t.Fatalf("expected Aliyun DashScope chat EID 11659, got direct=%q url=%q", fwdEIDByID[dashDirect], fwdEIDByID[dashURL])
+	}
+	if fwdEIDByID[arkURL] != "16252" || fwdEIDByID[arkThirdParty] != "16252" {
+		t.Fatalf("expected Volcengine Ark chat EID 16252, got ark=%q thirdParty=%q", fwdEIDByID[arkURL], fwdEIDByID[arkThirdParty])
+	}
+}

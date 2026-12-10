@@ -67,6 +67,7 @@ const RULE_LABELS: Record<string, string> = {
   vidu_video: 'Vidu 视频',
   vidu_image: 'Vidu 图片',
   characters: '字符计费',
+  volc_audio_gen: '火山音频生成',
   volc_enhance_cascade: '火山级联封装',
 };
 

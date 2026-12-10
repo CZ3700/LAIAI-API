@@ -38,7 +38,7 @@ var (
 		BillingTypeDuration: {
 			"fixed", "standard", "video_resolution", "minimax_h3", "video_seconds_io",
 			"video_seconds_ref", "fal_ref_video", "video_quality", "kling_video",
-			"kling4_video", "vidu_video", "volc_enhance_cascade",
+			"kling4_video", "vidu_video", "volc_enhance_cascade", "volc_audio_gen",
 		},
 	}
 )

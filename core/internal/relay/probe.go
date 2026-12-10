@@ -3,8 +3,11 @@ package relay
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -56,6 +59,38 @@ func candidateBaseURLs(raw string) []string {
 	return []string{raw + "/v1", raw + "/api/v1", raw + "/api/v3", raw + "/v1beta", raw, raw + "/openai/v1"}
 }
 
+func candidateBaseURLsForProvider(raw, provider string) []string {
+	cands := candidateBaseURLs(raw)
+	if len(cands) <= 1 {
+		return cands
+	}
+	u, err := url.Parse(cands[0])
+	if err != nil {
+		return cands
+	}
+	host := strings.ToLower(u.Hostname())
+	preferSuffix := ""
+	switch {
+	case strings.Contains(host, "volces.com") || strings.Contains(host, "bytepluses.com") || strings.HasPrefix(host, "ark."):
+		preferSuffix = "/api/v3"
+	case provider == "gemini" || strings.Contains(host, "googleapis.com"):
+		preferSuffix = "/v1beta"
+	}
+	if preferSuffix == "" {
+		return cands
+	}
+	prioritized := make([]string, 0, len(cands))
+	rest := make([]string, 0, len(cands))
+	for _, c := range cands {
+		if strings.HasSuffix(c, preferSuffix) {
+			prioritized = append(prioritized, c)
+		} else {
+			rest = append(rest, c)
+		}
+	}
+	return append(prioritized, rest...)
+}
+
 // probeFamily：把渠道 provider 归一到协议族（anthropic/gemini/openai），决定 /models 的
 // 鉴权方式与响应解析口径（P2-10：provider-aware probe）。未登记按 OpenAI 兼容。
 func probeFamily(provider string) string {
@@ -74,16 +109,44 @@ func probeFamily(provider string) string {
 // 绕过 SSRF 边界可打内网/metadata 并回显响应）。
 func (r *Relay) ProbeChannel(ctx context.Context, apiKey, rawURL, provider string, guarded bool) *ProbeResult {
 	res := &ProbeResult{}
-	candidates := candidateBaseURLs(rawURL)
+	candidates := candidateBaseURLsForProvider(rawURL, provider)
 	if len(candidates) == 0 {
 		res.Message = "base_url is required"
 		return res
 	}
 	cl := r.Client
+	allowPrivate := false
 	if guarded {
-		cl = r.guardedClient(r.advancedAllowPrivate())
+		allowPrivate = r.advancedAllowPrivate()
+		cl = r.guardedClient(allowPrivate)
+	}
+	if cl == nil {
+		cl = NewUpstreamClient(0)
 	}
 	family := probeFamily(provider)
+	res, allUnreachable := r.probeCandidates(ctx, cl, candidates, apiKey, family)
+	if res.OK {
+		return res
+	}
+	if allUnreachable {
+		if proxyCl, cleanup := envProxyClientForProbe(ctx, candidates[0], guarded, allowPrivate); proxyCl != nil {
+			proxyRes, _ := r.probeCandidates(ctx, proxyCl, candidates, apiKey, family)
+			cleanup()
+			if proxyRes.OK {
+				return proxyRes
+			}
+			if hasProbeHTTPStatus(proxyRes.Tried) {
+				res.Tried = proxyRes.Tried
+			}
+		}
+	}
+	res.Message = "no base_url variant returned a valid model list — check the key and domain"
+	return res
+}
+
+func (r *Relay) probeCandidates(ctx context.Context, cl *http.Client, candidates []string, apiKey, family string) (*ProbeResult, bool) {
+	res := &ProbeResult{}
+	allTransportUnreachable := len(candidates) > 0
 	for _, base := range candidates {
 		attempt := ProbeAttempt{BaseURL: base}
 		models, owners, gw, status, err := r.fetchModelsWithOwners(ctx, cl, base, apiKey, family)
@@ -91,6 +154,9 @@ func (r *Relay) ProbeChannel(ctx context.Context, apiKey, rawURL, provider strin
 		if err != nil {
 			attempt.Note = err.Error()
 			res.Tried = append(res.Tried, attempt)
+			if status != 0 || attempt.Note == "ssrf blocked" {
+				allTransportUnreachable = false
+			}
 			continue
 		}
 		attempt.OK = true
@@ -101,10 +167,79 @@ func (r *Relay) ProbeChannel(ctx context.Context, apiKey, rawURL, provider strin
 		res.Models = models
 		res.ModelOwners = owners
 		res.Gateway = gw
-		return res
+		return res, false
 	}
-	res.Message = "no base_url variant returned a valid model list — check the key and domain"
-	return res
+	return res, allTransportUnreachable
+}
+
+func hasProbeHTTPStatus(tried []ProbeAttempt) bool {
+	for _, attempt := range tried {
+		if attempt.Status > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyProbeTransportErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if strings.Contains(err.Error(), "ssrf blocked") {
+		return errors.New("ssrf blocked")
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errors.New("timeout")
+	}
+	return errors.New("unreachable")
+}
+
+// envProxyClientForProbe builds a one-shot env-proxy probe client only after
+// verifying the target URL and all resolved IPs pass SSRF validation.
+func envProxyClientForProbe(ctx context.Context, targetURL string, guarded, allowPrivate bool) (*http.Client, func()) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, nil
+	}
+	pu, err := http.ProxyFromEnvironment(req)
+	if err != nil || pu == nil {
+		return nil, nil
+	}
+	if IsMetadataURL(targetURL) {
+		return nil, nil
+	}
+	if guarded {
+		if err := ValidateAdvancedUpstreamURL(targetURL, allowPrivate); err != nil {
+			return nil, nil
+		}
+		u, err := url.Parse(strings.TrimSpace(targetURL))
+		if err != nil {
+			return nil, nil
+		}
+		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+		if !allowPrivate && (host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal")) {
+			return nil, nil
+		}
+		if net.ParseIP(host) == nil {
+			lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+			cancel()
+			if err != nil || len(addrs) == 0 {
+				return nil, nil
+			}
+			for _, addr := range addrs {
+				if blockUpstreamIP(addr.IP, allowPrivate) != "" {
+					return nil, nil
+				}
+			}
+		}
+	}
+	tr := NewUpstreamTransport(nil, http.ProxyURL(pu))
+	cl := &http.Client{
+		Transport:     tr,
+		CheckRedirect: upstreamCheckRedirect,
+	}
+	return cl, tr.CloseIdleConnections
 }
 
 // ProbeExistingChannel：对已落库渠道拉取上游模型列表（gap P2-D，自动拉模型/缺失检测用）。
@@ -150,6 +285,8 @@ func (r *Relay) fetchModelsWithOwners(ctx context.Context, cl *http.Client, base
 	if err != nil {
 		return nil, nil, "", 0, err
 	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "LAIAI-Gateway/2.0")
 	if key := strings.TrimSpace(apiKey); key != "" {
 		switch family {
 		case "anthropic":
@@ -165,7 +302,7 @@ func (r *Relay) fetchModelsWithOwners(ctx context.Context, cl *http.Client, base
 	}
 	resp, err := cl.Do(req)
 	if err != nil {
-		return nil, nil, "", 0, fmt.Errorf("unreachable")
+		return nil, nil, "", 0, classifyProbeTransportErr(err)
 	}
 	reader := wrapCompressedBody(resp)
 	defer reader.Close()

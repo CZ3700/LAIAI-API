@@ -1603,8 +1603,8 @@ const BillingRules: React.FC = () => {
       key: 'attributes',
       width: 250,
       render: (_: any, record: BillingRuleData) => {
-        const p = allProviders.find(x => x.id === record.provider_id);
-        const tObj = allTypes.find(x => x.id === record.type_id);
+        const p = record.provider_id != null ? allProviders.find(x => Number(x.id) === Number(record.provider_id)) : undefined;
+        const tObj = record.type_id != null ? allTypes.find(x => Number(x.id) === Number(record.type_id)) : undefined;
         const colors: Record<string, string> = { tokens: 'cyan', requests: 'orange', duration: 'purple' };
 
         return (
@@ -1693,9 +1693,9 @@ const BillingRules: React.FC = () => {
       }
     }
     if (filterProvider === 0 && item.provider_id) return false;
-    if (filterProvider && item.provider_id !== filterProvider) return false;
+    if (filterProvider && Number(item.provider_id) !== Number(filterProvider)) return false;
     if (filterTypeSelect === 0 && item.type_id) return false;
-    if (filterTypeSelect && item.type_id !== filterTypeSelect) return false;
+    if (filterTypeSelect && Number(item.type_id) !== Number(filterTypeSelect)) return false;
     return true;
   });
 
@@ -1794,6 +1794,8 @@ const BillingRules: React.FC = () => {
               pagination={paginationConfig}
               renderCard={(record: any) => {
                 const colors: Record<string, string> = { tokens: 'cyan', requests: 'orange', duration: 'purple' };
+                const p = record.provider_id != null ? allProviders.find(x => Number(x.id) === Number(record.provider_id)) : undefined;
+                const tObj = record.type_id != null ? allTypes.find(x => Number(x.id) === Number(record.type_id)) : undefined;
                 return (
                   <MobileCard
                     title={<Text strong>{record.name}</Text>}
@@ -1804,6 +1806,12 @@ const BillingRules: React.FC = () => {
                     }
                   >
                     <CardRow label="计费 (PID)"><Tag color="blue">{record.pid || '-'}</Tag></CardRow>
+                    <CardRow label="服务商 / 分类">
+                      <Space size={[4, 4]} wrap>
+                        {p ? <Tag color="default" style={{ margin: 0 }}>{p.name}</Tag> : <Tag style={{ margin: 0 }}>未归类</Tag>}
+                        {tObj ? <Tag color="processing" style={{ margin: 0 }}>{tObj.name}</Tag> : <Tag style={{ margin: 0 }}>未归类</Tag>}
+                      </Space>
+                    </CardRow>
                     <CardRow label="计费类型"><Tag color={colors[record.billing_type]}>{t(`models.type_${record.billing_type}`)}</Tag></CardRow>
                     <CardRow label="费率"><RateDisplay rule={record} currencySymbol={currencySymbol} formatPrice={formatPrice} /></CardRow>
                     <CardRow label="排序"><Text type="secondary" style={{ fontSize: 13 }}>{record.sort_order || 0}</Text></CardRow>

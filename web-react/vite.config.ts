@@ -19,6 +19,7 @@ export default defineConfig({
       '^/v1beta(/|$)': { target: apiTarget, changeOrigin: true },
       '^/anthropic(/|$)': { target: apiTarget, changeOrigin: true },
       '^/mj(/|$)': { target: apiTarget, changeOrigin: true },
+      '^/assets/icons/lobe/': { target: apiTarget, changeOrigin: true },
       '^/healthz$': { target: apiTarget, changeOrigin: true },
     },
   },

@@ -34,8 +34,8 @@ func (s *Server) putBalanceAlert(c *gin.Context) {
 	claims := mustClaims(c)
 	var m identity.OrgMember
 	if err := s.db.Where("org_id = ? AND user_id = ?", claims.OrgID, claims.UserID).First(&m).Error; err != nil ||
-		(m.Role != "owner" && m.Role != "admin") {
-		fail(c, http.StatusForbidden, "owner or admin role required")
+		!identity.CanManageMembers(m.Role) {
+		fail(c, http.StatusForbidden, "superadmin or admin role required")
 		return
 	}
 	var req struct {
@@ -100,7 +100,7 @@ func (s *Server) SweepLowBalanceAlerts(ctx context.Context, batch int) (checked,
 		// 收件人 = 全部 owner 的邮箱（org 自己的管理者，无跨界 PII）
 		var emails []string
 		if err := s.db.Raw(`SELECT u.email FROM org_members m JOIN users u ON u.id = m.user_id
-			WHERE m.org_id = ? AND m.role = 'owner' AND u.status = 1`, org.ID).Scan(&emails).Error; err != nil || len(emails) == 0 {
+			WHERE m.org_id = ? AND m.role IN ('superadmin', 'owner') AND u.status = 1`, org.ID).Scan(&emails).Error; err != nil || len(emails) == 0 {
 			continue
 		}
 		subject := fmt.Sprintf("[%s] Low balance alert: $%s remaining", site, avail.StringFixed(2))

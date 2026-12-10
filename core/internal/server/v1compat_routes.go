@@ -46,7 +46,9 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 	v1.GET("/plugins/active", s.v1ActivePlugins)
 	v1.GET("/announcements/public", s.v1PublicAnnouncements)
 	v1.GET("/groups/public", s.v1GroupsPublic)
+	v1.GET("/orgs/public", s.publicJoinableOrgs)
 	v1.GET("/marketplace/public", s.v1MarketplacePublic)
+	v1.GET("/plugins/site-icons/public", s.v1SiteIconsPublic)
 	v1.GET("/plugins/docs-api/public/tree", s.v1DocsPublicTree)
 	v1.GET("/plugins/docs-api/public/docs/:id", s.v1DocsPublicDetail)
 
@@ -88,7 +90,21 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 			org.GET("/assets/user/list", s.v1AssetsUserList)
 			org.GET("/assets/user/groups", s.v1AssetsUserGroups)
 			org.GET("/assets/user/storage-info", s.v1AssetsUserStorageInfo)
+			org.GET("/my/tickets", s.listMyTickets)
+			org.POST("/my/tickets", s.createTicket)
 		}
+	}
+
+	// —— 客服只读后台 /api/v1 路由组（support 及以上可访问，禁止写操作/渠道/资金）——
+	supportAdmin := v1.Group("", s.adminRequired(identity.PlatRoleSupport))
+	{
+		supportAdmin.GET("/user_levels", s.v1ListUserLevels)
+		supportAdmin.GET("/support/logs", s.v1ListLogs)
+		supportAdmin.GET("/support/logs/:id/detail", s.v1LogDetail)
+		supportAdmin.GET("/support/task_logs", s.v1ListTaskLogs)
+		supportAdmin.GET("/support/task_logs/:id/detail", s.v1TaskLogDetail)
+		supportAdmin.GET("/tickets", s.adminListTickets)
+		supportAdmin.GET("/tickets/:id", s.adminGetTicket)
 	}
 
 	// ── 管理端 /api/v1/* 桥接 ──────────────────
@@ -148,8 +164,9 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 		admin.PUT("/channel-configs/providers/:id", s.v1SaveChannelConfigProvider)
 		admin.DELETE("/channel-configs/providers/:id", s.v1SaveChannelConfigProvider)
 		admin.GET("/upstreams", s.v1ListUpstreams)
-		admin.GET("/user_levels", s.v1ListUserLevels)
 		admin.PUT("/user_levels/:id", s.v1UpdateUserLevel)
+		admin.POST("/tickets/:id/reply", s.adminReplyTicket)
+		admin.PATCH("/tickets/:id/status", s.adminUpdateTicketStatus)
 
 		admin.GET("/billing-rules", s.v1ListBillingRules)
 		admin.POST("/billing-rules", s.adminCreateBillingRule)
@@ -163,6 +180,7 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 		admin.DELETE("/forward-rules/:id", s.adminDeleteForwardRule)
 
 		admin.GET("/models", s.v1AdminListModels)
+		admin.POST("/models/sync-marketplace", s.v1AdminSyncMarketplace)
 		admin.POST("/models", s.v1AdminUpsertModel)
 		admin.PUT("/models/:id", s.v1AdminUpsertModel)
 		admin.PUT("/models/library/:id", s.v1AdminUpsertModel)
@@ -246,9 +264,7 @@ func (s *Server) buildV1UserDTO(user *identity.User, orgID uint64, fallbackRole 
 	if len(fallbackRole) > 0 && fallbackRole[0] != "" {
 		role = fallbackRole[0]
 	}
-	if role == "" {
-		role = identity.PlatRoleUser
-	}
+	role = identity.NormalizeRole(role)
 	// Map superadmin/admin uniformly to role='admin' for Console UI route guards; sub-admin flag distinguishes privilege.
 	uiRole := "user"
 	var adminGroupID *uint64
@@ -389,7 +405,7 @@ func (s *Server) v1Login(c *gin.Context) {
 		return
 	}
 	m := &identity.OrgMember{}
-	if err := s.db.WithContext(ctx).Where("user_id = ? AND role = ?", user.ID, identity.RoleOwner).
+	if err := s.db.WithContext(ctx).Where("user_id = ? AND role IN ?", user.ID, identity.OwnerRoleValues()).
 		Order("id").First(m).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "no organization")
 		return

@@ -26,25 +26,36 @@ var (
 
 // Membership：用户视角的 org 列表行。
 type Membership struct {
-	OrgID uint64 `json:"org_id"`
-	Name  string `json:"name"`
-	Kind  int8   `json:"kind"`
-	Role  string `json:"role"`
+	OrgID           uint64 `json:"org_id"`
+	Name            string `json:"name"`
+	Kind            int8   `json:"kind"`
+	Role            string `json:"role"`
+	AllowJoin       int8   `json:"allow_join"`
+	JoinPublic      int8   `json:"join_public"`
+	JoinDefaultRole string `json:"join_default_role"`
 }
 
-// OrgsOf 返回用户的全部 org（含角色）。
+// OrgsOf 返回用户的全部 org（含统一规范化后的角色）。
 func OrgsOf(db *gorm.DB, userID uint64) ([]Membership, error) {
 	var out []Membership
 	err := db.Table("org_members").
-		Select("org_members.org_id, organizations.name, organizations.kind, org_members.role").
+		Select("org_members.org_id, organizations.name, organizations.kind, org_members.role, organizations.allow_join, organizations.join_public, organizations.join_default_role").
 		Joins("JOIN organizations ON organizations.id = org_members.org_id").
 		Where("org_members.user_id = ? AND organizations.status = 1", userID).
 		Order("org_members.org_id").
 		Scan(&out).Error
+	for i := range out {
+		out[i].Role = NormalizeRole(out[i].Role)
+		if r, ok := NormalizeJoinDefaultRole(out[i].JoinDefaultRole); ok {
+			out[i].JoinDefaultRole = r
+		} else {
+			out[i].JoinDefaultRole = PlatRoleUser
+		}
+	}
 	return out, err
 }
 
-// RoleIn 返回用户在 org 中的角色；非成员返回 ErrNotMember。
+// RoleIn 返回用户在 org 中的统一规范化角色；非成员返回 ErrNotMember。
 func RoleIn(db *gorm.DB, orgID, userID uint64) (string, error) {
 	m := &OrgMember{}
 	if err := db.Where("org_id = ? AND user_id = ?", orgID, userID).First(m).Error; err != nil {
@@ -53,55 +64,70 @@ func RoleIn(db *gorm.DB, orgID, userID uint64) (string, error) {
 		}
 		return "", err
 	}
-	return m.Role, nil
+	return NormalizeRole(m.Role), nil
 }
 
-// CanManageMembers：成员管理权限门（owner/admin）。
-func CanManageMembers(role string) bool { return role == RoleOwner || role == RoleAdmin }
+// CanManageMembers：成员管理权限门（superadmin/admin）。
+func CanManageMembers(role string) bool { return RoleRank(role) >= RoleRank(PlatRoleAdmin) }
 
-// OrgRoleRank：团队角色等级 owner>admin>member=billing。用于「不能管理同级/更高级成员」守卫。
-func OrgRoleRank(role string) int {
-	switch role {
-	case RoleOwner:
-		return 3
-	case RoleAdmin:
-		return 2
-	case RoleMember, RoleBilling:
-		return 1
+// OrgRoleRank：团队角色等级（与平台角色统一：superadmin=3 > admin=2 > support=1 > user=0）。
+func OrgRoleRank(role string) int { return RoleRank(role) }
+
+// CanManageMember：actor 能否对 target 成员执行管理（移除）。superadmin 可管理任何人；
+// 其余仅当严格高于 target——admin 可管 support/user，但不能动 superadmin 或平级 admin。
+func CanManageMember(actorRole, targetRole string) bool { return CanManageUser(actorRole, targetRole) }
+
+// NormalizeAssignableOrgRole 校验并规范化团队邀请可授予的角色（admin / support / user）。
+// superadmin（含历史 owner）不可通过邀请产生；member / billing 兼容映射为 user。
+func NormalizeAssignableOrgRole(role string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case PlatRoleAdmin:
+		return PlatRoleAdmin, true
+	case PlatRoleSupport:
+		return PlatRoleSupport, true
+	case PlatRoleUser, "member", "billing":
+		return PlatRoleUser, true
 	default:
-		return 0
+		return "", false
 	}
 }
 
-// CanManageMember：actor 能否对 target 成员执行管理（移除）。owner 可管理任何人；其余仅当
-// 严格高于 target——admin 可管 member/billing，但**不能动 owner 或平级 admin**（BUG-H3 越权修复，
-// 与平台侧 CanManageUser 同范式）。自我移除（leave）由调用方单独放行。
-func CanManageMember(actorRole, targetRole string) bool {
-	if actorRole == RoleOwner {
-		return true
-	}
-	return OrgRoleRank(actorRole) > OrgRoleRank(targetRole)
-}
-
-// CanAssignRole：actor 能否授予 newRole。owner 可授 admin/member/billing；admin 只能授
-// member/billing（不能造平级 admin，防横向提权）。owner 角色永不经此 API 指派。
+// CanAssignRole：actor 能否授予 newRole。superadmin 可授 admin/support/user；
+// admin 仅能授 support/user（不能造平级 admin，防横向提权）。
 func CanAssignRole(actorRole, newRole string) bool {
-	if actorRole == RoleOwner {
+	normNew, ok := NormalizeAssignableOrgRole(newRole)
+	if !ok {
+		return false
+	}
+	if IsOrgOwner(actorRole) {
 		return true
 	}
-	if actorRole == RoleAdmin {
-		return newRole == RoleMember || newRole == RoleBilling
+	if NormalizeRole(actorRole) == PlatRoleAdmin {
+		return RoleRank(normNew) < RoleRank(PlatRoleAdmin)
 	}
 	return false
 }
 
-// CreateTeamOrg 建团队 org，创建者为 owner。
+// CreateTeamOrg 建团队 org，创建者为 superadmin。
 func CreateTeamOrg(tx *gorm.DB, ownerID uint64, name string) (*Organization, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > 64 {
 		return nil, fmt.Errorf("%w: name required (max 64 chars)", ErrInvalidInput)
 	}
-	org := &Organization{Slug: "", Name: name, Kind: OrgKindTeam, Group: "default", Status: StatusActive}
+	org := &Organization{
+		Slug:            "",
+		Name:            name,
+		Kind:            OrgKindTeam,
+		Group:           "default",
+		AllowJoin:       0,
+		JoinPublic:      0,
+		JoinDefaultRole: PlatRoleUser,
+		Status:          StatusActive,
+		FeatureImages:   true,
+		FeatureVideo:    true,
+		CreditShards:    1,
+		NotifyEvents:    "[]",
+	}
 	// slug 由 org id 派生（与个人 org 同款策略，天然唯一）：先建行再补 slug
 	if err := tx.Create(org).Error; err != nil {
 		return nil, err
@@ -110,7 +136,7 @@ func CreateTeamOrg(tx *gorm.DB, ownerID uint64, name string) (*Organization, err
 	if err := tx.Model(org).Update("slug", org.Slug).Error; err != nil {
 		return nil, err
 	}
-	if err := tx.Create(&OrgMember{OrgID: org.ID, UserID: ownerID, Role: RoleOwner}).Error; err != nil {
+	if err := tx.Create(&OrgMember{OrgID: org.ID, UserID: ownerID, Role: RoleSuperadmin}).Error; err != nil {
 		return nil, err
 	}
 	return org, nil
@@ -118,16 +144,15 @@ func CreateTeamOrg(tx *gorm.DB, ownerID uint64, name string) (*Organization, err
 
 // InviteMember：按邮箱发出团队邀请（对方必须已注册；查找走 canonical 形态，alias 绕不过）。
 // 不再直接拉人入伙——只落一条 pending 邀请，被邀请人 AcceptInvitation 才真正成为成员
-// （未经同意拉人 = 让其访问团队共享余额，红线）。可指派角色限 admin|member|billing——
-// owner 不经此流程产生（所有权转移是单独流程）。maxMembers 这里做软预检（UX 早反馈），
+// （未经同意拉人 = 让其访问团队共享余额，红线）。可指派角色限 admin|support|user（兼容 member|billing）——
+// superadmin 不经此流程产生。maxMembers 这里做软预检（UX 早反馈），
 // 真正权威的上限校验在 accept 时再做一次（邀请期间团队可能已满）。
 func InviteMember(tx *gorm.DB, orgID, inviterUserID uint64, email, role string, maxMembers int, actorRole string, now int64) (*OrgInvitation, *User, error) {
-	switch role {
-	case RoleAdmin, RoleMember, RoleBilling:
-	default:
+	normRole, ok := NormalizeAssignableOrgRole(role)
+	if !ok {
 		return nil, nil, ErrForbiddenRole
 	}
-	if !CanAssignRole(actorRole, role) { // BUG-H3：admin 不能授 admin（横向提权）；仅 owner 可授 admin
+	if !CanAssignRole(actorRole, normRole) { // BUG-H3：admin 不能授 admin（横向提权）；仅 superadmin 可授 admin
 		return nil, nil, ErrCannotManageTarget
 	}
 	u, err := FindUserByEmail(tx, email)
@@ -153,7 +178,7 @@ func InviteMember(tx *gorm.DB, orgID, inviterUserID uint64, email, role string, 
 			return nil, nil, ErrMemberLimit
 		}
 	}
-	inv := &OrgInvitation{OrgID: orgID, InviterUserID: inviterUserID, InviteeUserID: u.ID, Role: role, CreatedAt: now}
+	inv := &OrgInvitation{OrgID: orgID, InviterUserID: inviterUserID, InviteeUserID: u.ID, Role: normRole, CreatedAt: now}
 	if err := tx.Create(inv).Error; err != nil {
 		if isDuplicate(err) { // UNIQUE(org_id, invitee_user_id)：已有待处理邀请
 			return nil, nil, ErrInvitePending
@@ -183,6 +208,9 @@ func InvitationsForUser(db *gorm.DB, userID uint64) ([]InvitationView, error) {
 		Where("org_invitations.invitee_user_id = ? AND organizations.status = 1", userID).
 		Order("org_invitations.id DESC").
 		Scan(&out).Error
+	for i := range out {
+		out[i].Role = NormalizeRole(out[i].Role)
+	}
 	return out, err
 }
 
@@ -205,6 +233,9 @@ func InvitationsForOrg(db *gorm.DB, orgID uint64) ([]OrgInvitationView, error) {
 		Where("org_invitations.org_id = ?", orgID).
 		Order("org_invitations.id DESC").
 		Scan(&out).Error
+	for i := range out {
+		out[i].Role = NormalizeRole(out[i].Role)
+	}
 	return out, err
 }
 
@@ -248,7 +279,12 @@ func AcceptInvitation(tx *gorm.DB, invID, userID uint64) (*OrgInvitation, error)
 			return nil, ErrMemberLimit
 		}
 	}
-	m := &OrgMember{OrgID: inv.OrgID, UserID: userID, Role: inv.Role}
+	invRole := NormalizeRole(inv.Role)
+	if invRole == PlatRoleSuperadmin {
+		invRole = PlatRoleUser
+	}
+	inv.Role = invRole
+	m := &OrgMember{OrgID: inv.OrgID, UserID: userID, Role: invRole}
 	if err := tx.Create(m).Error; err != nil {
 		if isDuplicate(err) { // 已是成员（并发/重复）——清掉邀请即可，幂等
 			_ = tx.Where("id = ?", invID).Delete(&OrgInvitation{}).Error
@@ -296,10 +332,10 @@ func RemoveMember(tx *gorm.DB, orgID uint64, actorRole string, actorUserID, user
 	if userID != actorUserID && !CanManageMember(actorRole, role) { // 非自我移除才查等级
 		return ErrCannotManageTarget
 	}
-	if role == RoleOwner {
+	if IsOrgOwner(role) {
 		var owners int64
 		if err := tx.Model(&OrgMember{}).
-			Where("org_id = ? AND role = ?", orgID, RoleOwner).Count(&owners).Error; err != nil {
+			Where("org_id = ? AND role IN ?", orgID, OwnerRoleValues()).Count(&owners).Error; err != nil {
 			return err
 		}
 		if owners <= 1 {

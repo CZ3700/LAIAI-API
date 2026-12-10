@@ -55,6 +55,9 @@ type Options struct {
 	StreamMaxDuration        time.Duration
 	UpstreamFirstByteTimeout time.Duration
 	StreamChunkIdleTimeout   time.Duration
+	ListenAddr               string
+	InstanceName             string
+	IsLeader                 func() bool
 }
 
 type Server struct {
@@ -64,6 +67,15 @@ type Server struct {
 	secret               []byte
 	adminToken           []byte
 	keyring              *crypto.Keyring
+	redisClient          *redis.Client
+	startedAt            time.Time
+	instanceID           string
+	instanceName         string
+	hostname             string
+	listenAddr           string
+	isLeaderFn           func() bool
+	cpuSampleMu          sync.Mutex
+	lastCPUSample        hostCPUSample
 	authLimiter          *ipLimiter
 	diagLimiter          *ipLimiter         // per-user Key 检测配额（§4.8）——以 userID 为键，抗 IP 轮换
 	twofaLimiter         *ipLimiter         // 2FA 二阶段 per-account 限流（防中间票窗口内暴力猜 TOTP）
@@ -138,6 +150,10 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 	s := &Server{
 		db: db, readDB: opts.ReadDB, role: role, secret: opts.AuthSecret,
 		adminToken: opts.AdminToken, keyring: opts.Keyring,
+		redisClient:         opts.RedisRateLimiter,
+		startedAt:           time.Now().UTC(),
+		listenAddr:          opts.ListenAddr,
+		isLeaderFn:          opts.IsLeader,
 		authLimiter:         newIPLimiter(rate.Every(time.Second), authBurst),
 		twofaLimiter:        newIPLimiter(rate.Every(time.Second), authBurst), // 与 auth 同档（生产默认 5）；测试设大值绕开
 		diagLimiter:         newIPLimiter(rate.Every(30*time.Second), 20),     // per-user 诊断配额（§4.8 对抗 review）：突发 20 后 2/min，抗 IP 轮换的账号侧封顶
@@ -146,6 +162,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		invRetentionDefault: opts.InvocationRetentionDays,
 		scheduleCh:          make(chan struct{}),
 	}
+	s.initRuntimeIdentity(role, opts)
 	// 邮件走「settings 热配优先 + env 回退」包装：admin 后台填 SMTP 即生效，无需重启/改 env。
 	s.mailer = &settingsMailer{s: s, env: opts.Mailer}
 	s.authLimiter.useRedis(opts.RedisRateLimiter)  // 多实例：auth 限流跨副本聚合（nil 退化进程内）
@@ -199,6 +216,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 
 	r.GET("/healthz", s.healthz)
 	r.GET("/readyz", s.readyz)
+	r.GET("/assets/icons/lobe/:file", s.handleServeLobeIcon)
 	inflightGuard := maxInflightMiddleware(opts.MaxInflightRequests)
 	if servesGateway {
 		r.GET("/v1/balance", echoTraceHeaders(), s.getTokenBalance)
@@ -223,6 +241,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		api.POST("/auth/telegram", s.authRateLimit(), s.telegramLogin)                // Telegram Login Widget（gap P1-C）
 		api.GET("/pricing", s.getPricing)                                             // 公开价目（营销站/模型市场同源）
 		api.GET("/config", s.getConfig)                                               // 公开运营配置（站名/注册开关/公告/法务）
+		api.GET("/orgs/public", s.publicJoinableOrgs)                                 // 公开开放加入的团队组织列表
 		api.GET("/status", s.publicStatus)                                            // 公开状态页（粗粒度组件健康，M3）
 		api.POST("/payment/callback/:provider", s.paymentCallback)                    // 支付 webhook（验签入金，无需登录）
 
@@ -242,6 +261,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 			authed.POST("/me/verify", s.authRateLimit(), s.meVerify) // 二次验证换 step-up 令牌（gap #4）；限流防暴力猜密码/TOTP
 			authed.GET("/orgs", s.listOrgs)
 			authed.POST("/orgs", s.createOrg)
+			authed.POST("/orgs/join", s.joinOrg)
 			authed.POST("/auth/switch", s.switchOrg)
 			authed.POST("/diagnostics/check", s.authRateLimit(), s.checkKey) // Key 检测工具站（§4.8）；限流防拿平台当扫描器/SSRF 跳板
 			// 团队邀请（被邀请人侧，0029）：未入队前不能 org-scoped，故挂 authed。
@@ -283,7 +303,20 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 				org.DELETE("/org/members/:user_id", s.removeMember)
 				org.GET("/org/invitations", s.listOrgInvitations)         // 本团队待确认邀请（管理者）
 				org.DELETE("/org/invitations/:id", s.revokeOrgInvitation) // 撤销待确认邀请（管理者）
+				org.GET("/org/join-settings", s.getOrgJoinSettings)       // 读取团队自助加入设置
+				org.PUT("/org/join-settings", s.putOrgJoinSettings)       // 更新团队自助加入设置（仅团队管理者）
+				org.GET("/tickets", s.listMyTickets)                      // 当前组织客服工单列表
+				org.POST("/tickets", s.createTicket)                      // 提交客服工单
 			}
+		}
+
+		// —— support 级（客服只读排查）：仅工单与统一日志/统计只读视图（禁止改渠道/动资金/改设置）——
+		adminSupport := api.Group("/admin", s.adminRequired(identity.PlatRoleSupport))
+		{
+			adminSupport.GET("/log-stats", s.adminLogStats)           // 日志量 + 保留期一览
+			adminSupport.GET("/logs/unified", s.adminListUnifiedLogs) // 全平台统一调用+视频任务只读视图
+			adminSupport.GET("/tickets", s.adminListTickets)          // 全平台客服工单只读列表
+			adminSupport.GET("/tickets/:id", s.adminGetTicket)        // 全平台客服工单只读详情
 		}
 
 		admin := api.Group("/admin", s.adminRequired(identity.PlatRoleAdmin))
@@ -316,18 +349,21 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 			admin.GET("/pricing-catalog", s.adminPricingCatalog)
 			admin.GET("/providers", s.adminListProviders)
 			admin.GET("/orgs", s.adminListOrgs)
+			admin.POST("/orgs", s.adminCreateTeamOrg)
+			admin.PUT("/orgs/:id/join-settings", s.adminSetOrgJoinSettings)
+			admin.POST("/tickets/:id/reply", s.adminReplyTicket)
+			admin.PATCH("/tickets/:id/status", s.adminUpdateTicketStatus)
 			admin.GET("/overview", s.adminOverview)
 			admin.GET("/analytics", s.adminAnalytics)
 			admin.GET("/channel-health", s.adminChannelHealth)          // M2 渠道健康看板
 			admin.GET("/model-channel-stats", s.adminModelChannelStats) // (model×channel) 交叉看板（§5）
 			admin.GET("/audit-logs", s.adminListAuditLogs)
 			admin.GET("/users", s.adminListUsers)
+			admin.POST("/users", s.adminCreateUser)
 			admin.POST("/users/:id/manage", s.adminManageUser)           // 含 targetRole 守卫（不能动同级/更高）
 			admin.POST("/users/:id/remark", s.adminSetUserRemark)        // 运营备注（gap P2-B，含等级守卫）
 			admin.GET("/usage/by-user", s.adminUsageByUser)              // 全平台按用户聚合用量（gap P2-B）
 			admin.GET("/usage/by-user/export", s.adminUsageByUserExport) // 同上 CSV 导出
-			admin.GET("/log-stats", s.adminLogStats)                     // 日志量 + 保留期一览（gap P2-C）
-			admin.GET("/logs/unified", s.adminListUnifiedLogs)           // 全平台统一调用+视频任务日志视图
 
 			admin.GET("/channel-categories", s.adminListChannelCategories)
 			admin.POST("/channel-categories", s.adminCreateChannelCategory)

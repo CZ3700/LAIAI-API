@@ -246,9 +246,35 @@ func (s *Server) adminDeleteChannelCategory(c *gin.Context) {
 
 // ── 多模态计费规则（billing_rules） ────────────────────────
 
+type nullableUint64 struct {
+	Set   bool
+	Value *uint64
+}
+
+func (n *nullableUint64) UnmarshalJSON(data []byte) error {
+	n.Set = true
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		n.Value = nil
+		return nil
+	}
+	var v uint64
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	if v == 0 {
+		n.Value = nil
+	} else {
+		n.Value = &v
+	}
+	return nil
+}
+
 type billingRuleReq struct {
 	PID                     string           `json:"pid"`
 	Name                    string           `json:"name"`
+	ProviderID              nullableUint64   `json:"provider_id"`
+	TypeID                  nullableUint64   `json:"type_id"`
 	BillingType             string           `json:"billing_type"`
 	BillingRule             string           `json:"billing_rule"`
 	PricingType             string           `json:"pricing_type"`
@@ -396,6 +422,8 @@ func (s *Server) adminCreateBillingRule(c *gin.Context) {
 	rule := &pricing.BillingRule{
 		PID:                     pid,
 		Name:                    name,
+		ProviderID:              req.ProviderID.Value,
+		TypeID:                  req.TypeID.Value,
 		BillingType:             bType,
 		BillingRule:             bRule,
 		PricingType:             pType,
@@ -475,6 +503,12 @@ func (s *Server) adminUpdateBillingRule(c *gin.Context) {
 	updates := map[string]any{}
 	if strings.TrimSpace(req.Name) != "" {
 		updates["name"] = strings.TrimSpace(req.Name)
+	}
+	if req.ProviderID.Set {
+		updates["provider_id"] = req.ProviderID.Value
+	}
+	if req.TypeID.Set {
+		updates["type_id"] = req.TypeID.Value
 	}
 	if strings.TrimSpace(req.BillingType) != "" {
 		updates["billing_type"] = effType

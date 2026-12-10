@@ -35,6 +35,8 @@ CREATE TABLE billing_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     pid TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL UNIQUE,
+    provider_id INTEGER DEFAULT NULL,
+    type_id INTEGER DEFAULT NULL,
     billing_type TEXT NOT NULL DEFAULT 'tokens',
     billing_rule TEXT NOT NULL DEFAULT 'standard',
     pricing_type TEXT NOT NULL DEFAULT 'standard',
@@ -414,5 +416,111 @@ func TestPresetForwardRulesAllValidAndCascadeVisible(t *testing.T) {
 	}
 	if !foundCascade {
 		t.Fatal("missing cascade forward rule 12184")
+	}
+}
+
+func TestBuildPublicMarketplaceDiscountsAndDefaultGroup(t *testing.T) {
+	ctx := t.Context()
+	db := openCompatDB(t)
+
+	rule := pricing.BillingRule{
+		PID:            "60002",
+		Name:           "Seedance 2.0",
+		BillingType:    pricing.BillingTypeTokens,
+		BillingRule:    "seedance2.0",
+		PricingType:    "tiers",
+		ExtendedConfig: `{"resolution_rates":{"480p":{"with_video":20,"without_video":32},"720p":{"with_video":28,"without_video":46}}}`,
+		IsActive:       1,
+	}
+	if err := db.Create(&rule).Error; err != nil {
+		t.Fatalf("create rule: %v", err)
+	}
+	chatRule := pricing.BillingRule{
+		PID:            "60003",
+		Name:           "Standard Chat",
+		BillingType:    pricing.BillingTypeTokens,
+		BillingRule:    "standard",
+		PricingType:    "standard",
+		PromptRate:     decimal.RequireFromString("6"),
+		CompletionRate: decimal.RequireFromString("24"),
+		IsActive:       1,
+	}
+	if err := db.Create(&chatRule).Error; err != nil {
+		t.Fatalf("create chat rule: %v", err)
+	}
+	if err := db.Exec(`INSERT INTO group_ratios(name, ratio, display_name, is_public, status, sort_order) VALUES ('default', 1, '默认分组', 1, 1, 100), ('vip', 0.8, 'VIP分组', 1, 1, 90)`).Error; err != nil {
+		t.Fatalf("insert group_ratios: %v", err)
+	}
+
+	// 1. Legacy site_discount=1 + site_discount_enabled=1 with global_discount=0.75 + unbound model -> default group.
+	if err := db.Create(&pricing.ModelRuleBinding{
+		Model:                 "doubao-seed-evolving",
+		DisplayName:           "doubao-seed-evolving",
+		BillingRuleID:         chatRule.ID,
+		SiteDiscount:          decimal.RequireFromString("1"),
+		SiteDiscountEnabled:   1,
+		GlobalDiscount:        decimal.RequireFromString("0.75"),
+		GlobalDiscountEnabled: 1,
+		IsListed:              1,
+		IsActive:              1,
+		SortOrder:             200,
+	}).Error; err != nil {
+		t.Fatalf("create chat binding: %v", err)
+	}
+
+	// 2. Active limited resolution_discounts overriding base global_discount=0.85, bound only to vip channel.
+	if err := db.Create(&pricing.ModelRuleBinding{
+		Model:                 "doubao-seedance-2-0-260128",
+		DisplayName:           "doubao-seedance-2-0-260128",
+		BillingRuleID:         rule.ID,
+		SiteDiscount:          decimal.RequireFromString("0.5"),
+		SiteDiscountEnabled:   1,
+		GlobalDiscount:        decimal.RequireFromString("0.85"),
+		GlobalDiscountEnabled: 1,
+		DiscountSchedule:      `{"enabled":false,"slots":[],"limited":{"enabled":true,"resolution_discounts":{"480P":0.6,"720p":0.73}}}`,
+		IsListed:              1,
+		IsActive:              1,
+		SortOrder:             100,
+	}).Error; err != nil {
+		t.Fatalf("create seedance binding: %v", err)
+	}
+	if err := db.Exec(`INSERT INTO channels(name, provider, base_url, models, user_groups_csv, status, owner_org_id) VALUES('vip-ch', 'volcengine', 'https://example.com', 'doubao-seedance-2-0-260128', 'vip', 1, 0)`).Error; err != nil {
+		t.Fatalf("insert vip channel: %v", err)
+	}
+
+	res, err := v1compat.BuildPublicMarketplace(ctx, db)
+	if err != nil {
+		t.Fatalf("BuildPublicMarketplace: %v", err)
+	}
+	models := res["models"].([]v1compat.MarketplaceModel)
+	if len(models) != 2 {
+		t.Fatalf("expected 2 models, got %d", len(models))
+	}
+
+	byID := make(map[string]v1compat.MarketplaceModel, len(models))
+	for _, m := range models {
+		byID[m.ModelID] = m
+	}
+
+	chat := byID["doubao-seed-evolving"]
+	if chat.GlobalDiscount != 0.75 || chat.SiteDiscountEnabled != 0 {
+		t.Fatalf("expected legacy floor disabled and global=0.75, got global=%v site_en=%d", chat.GlobalDiscount, chat.SiteDiscountEnabled)
+	}
+	if len(chat.Groups) != 1 || chat.Groups[0] != "default" {
+		t.Fatalf("expected unbound model in default group, got %v", chat.Groups)
+	}
+
+	sd := byID["doubao-seedance-2-0-260128"]
+	if sd.BaseGlobalDiscount == nil || *sd.BaseGlobalDiscount != 0.85 {
+		t.Fatalf("expected base_global_discount=0.85, got %v", sd.BaseGlobalDiscount)
+	}
+	if sd.GlobalDiscount != 0.6 {
+		t.Fatalf("expected global_discount=0.6 (min resolution discount), got %v", sd.GlobalDiscount)
+	}
+	if sd.ResolutionDiscounts["480p"] != 0.6 || sd.ResolutionDiscounts["720p"] != 0.73 {
+		t.Fatalf("expected normalized resolution_discounts, got %v", sd.ResolutionDiscounts)
+	}
+	if len(sd.Groups) != 1 || sd.Groups[0] != "vip" {
+		t.Fatalf("expected vip channel model strictly in vip group, got %v", sd.Groups)
 	}
 }

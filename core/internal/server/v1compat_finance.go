@@ -49,9 +49,9 @@ func (s *Server) v1FinanceRecharges(c *gin.Context) {
 	baseSQL := `FROM ledger_journal j
 		JOIN ledger_accounts a ON a.id = j.account_id AND a.type = 'user_credit'
 		LEFT JOIN organizations o ON o.id = a.org_id
-		LEFT JOIN org_members om ON om.org_id = a.org_id AND om.role = 'owner'
+		LEFT JOIN org_members om ON om.org_id = a.org_id AND om.role IN ('superadmin', 'owner')
 		LEFT JOIN users u ON u.id = om.user_id
-		LEFT JOIN org_members ref_om ON ref_om.org_id = o.inviter_org_id AND o.inviter_org_id > 0 AND ref_om.role = 'owner'
+		LEFT JOIN org_members ref_om ON ref_om.org_id = o.inviter_org_id AND o.inviter_org_id > 0 AND ref_om.role IN ('superadmin', 'owner')
 		LEFT JOIN users ref_u ON ref_u.id = ref_om.user_id
 		WHERE j.kind IN ('credit', 'grant', 'debit')
 		AND COALESCE(j.ref_type, '') NOT IN ('video', 'task', 'rebalance')`
@@ -186,7 +186,7 @@ func (s *Server) v1FinanceOrders(c *gin.Context) {
 	pageSize = min(100, max(1, pageSize))
 
 	baseSQL := `FROM topup_orders t
-		LEFT JOIN org_members om ON om.org_id = t.org_id AND om.role = 'owner'
+		LEFT JOIN org_members om ON om.org_id = t.org_id AND om.role IN ('superadmin', 'owner')
 		LEFT JOIN users u ON u.id = om.user_id
 		WHERE 1=1`
 	var args []any

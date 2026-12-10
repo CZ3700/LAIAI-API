@@ -10,6 +10,7 @@ services:
     stop_grace_period: 630s
     environment:
       LAIAI_ROLE: "gateway"
+      LAIAI_INSTANCE_NAME: "core-gateway"
       LAIAI_SHUTDOWN_GRACE: ${LAIAI_SHUTDOWN_GRACE:-615s}
     networks:
       laiai:
@@ -36,6 +37,7 @@ services:
       LAIAI_REDIS_PASSWORD: ${REDIS_PASSWORD:?set in .env}
       LAIAI_LISTEN_ADDR: ":8080"
       LAIAI_ROLE: "admin"
+      LAIAI_INSTANCE_NAME: "core-admin"
       LAIAI_GOMEMLIMIT: ${LAIAI_ADMIN_GOMEMLIMIT:-2GiB}
       LAIAI_GOGC: ${LAIAI_ADMIN_GOGC:-200}
       LAIAI_SHUTDOWN_GRACE: 45s
@@ -80,6 +82,7 @@ services:
       LAIAI_REDIS_PASSWORD: ${REDIS_PASSWORD:?set in .env}
       LAIAI_LISTEN_ADDR: ":8080"
       LAIAI_ROLE: "worker"
+      LAIAI_INSTANCE_NAME: "core-worker"
       LAIAI_GOMEMLIMIT: ${LAIAI_WORKER_GOMEMLIMIT:-2GiB}
       LAIAI_GOGC: ${LAIAI_WORKER_GOGC:-200}
       LAIAI_STREAM_MAX_DURATION: ${LAIAI_STREAM_MAX_DURATION:-600s}

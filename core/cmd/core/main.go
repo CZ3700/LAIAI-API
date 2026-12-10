@@ -167,14 +167,19 @@ func runCore(log *slog.Logger) (code int) {
 		RedisRateLimiter:         redisRL,
 		ReadDB:                   readDB,
 		TrustedProxies:           cfg.TrustedProxies,
+		ListenAddr:               cfg.ListenAddr,
 		Role:                     cfg.Role,
 		MaxInflightRequests:      cfg.MaxInflightRequests,
 		ChannelMaxConcurrent:     cfg.ChannelMaxConcurrent,
 		StreamMaxDuration:        cfg.StreamMaxDuration,
 		UpstreamFirstByteTimeout: cfg.UpstreamFirstByteTimeout,
 		StreamChunkIdleTimeout:   cfg.StreamChunkIdleTimeout,
+		IsLeader: func() bool {
+			return leaderLease != nil && leaderLease.IsLeader()
+		},
 	})
 	apiSrv = srvInst
+	jobs.goRun(apiSrv.RunClusterHeartbeat)
 	if cfg.ServesGateway() || cfg.ServesAdmin() {
 		apiSrv.EnableUsageCoalescing(200 * time.Millisecond)
 		if err := apiSrv.WarmCaches(stopCtx); err != nil {

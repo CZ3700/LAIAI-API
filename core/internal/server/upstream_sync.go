@@ -97,7 +97,7 @@ type UpstreamGroupOption struct {
 
 func isMaskedSecret(s string) bool {
 	t := strings.TrimSpace(s)
-	return strings.HasPrefix(t, "••••") || strings.HasPrefix(t, "****")
+	return strings.Contains(t, "••••") || strings.Contains(t, "****")
 }
 
 // NormalizeNewAPIOrigin 归一化 NewAPI/OneAPI 站点根地址（去掉末尾 /、/v1、/v1beta、/api/v3、/api 等后缀）。

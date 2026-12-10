@@ -12,7 +12,7 @@ export type LogDetailFields = {
 };
 
 /** 列表展开详情：缓存/去重；刷新清空后对仍展开行自动重拉 detail。 */
-export function useLogDetailLoader(rowIds: number[]) {
+export function useLogDetailLoader(rowIds: number[], detailBasePath = '/logs') {
   const [detailCache, setDetailCache] = useState<Record<number, LogDetailFields>>({});
   const [detailLoadingIds, setDetailLoadingIds] = useState<Record<number, boolean>>({});
   const [expandedRowKeys, setExpandedRowKeys] = useState<Key[]>([]);
@@ -29,7 +29,7 @@ export function useLogDetailLoader(rowIds: number[]) {
     inflightRef.current.add(id);
     setDetailLoadingIds((prev) => ({ ...prev, [id]: true }));
     try {
-      const detail = (await request.get(`/logs/${id}/detail`)) as LogDetailFields;
+      const detail = (await request.get(`${detailBasePath}/${id}/detail`)) as LogDetailFields;
       if (generation !== generationRef.current) return null;
       const mapped: LogDetailFields = {
         request_content: detail.request_content ?? null,
@@ -56,7 +56,7 @@ export function useLogDetailLoader(rowIds: number[]) {
         });
       }
     }
-  }, []);
+  }, [detailBasePath]);
 
   const resetDetailCache = useCallback(() => {
     generationRef.current += 1;

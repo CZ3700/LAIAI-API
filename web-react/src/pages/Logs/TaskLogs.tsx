@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { Navigate } from 'react-router-dom';
+import { Navigate, useLocation } from 'react-router-dom';
 import { Table, Tag, Button, Space, Typography, Input, Select, Row, Col, Form, message, Grid, Descriptions, Card, Tooltip, theme, Radio, Popconfirm, Modal, Image, Carousel, Spin } from 'antd';
 import { QuestionCircleOutlined } from '@ant-design/icons';
 import MobileCardList, { MobileCard, CardRow } from '../../components/MobileCardList';
@@ -18,7 +18,9 @@ import { parsePluginTagMeta } from '../../utils/pluginTagMeta';
 import MediaPreviewModal from './components/MediaPreviewModal';
 import { useTranslation } from 'react-i18next';
 import useAuthStore from '../../store/auth';
+import useSettingsStore from '../../store/settings';
 import { useThemeStore } from '../../store/theme';
+import { isFullAdminUser, isSupportOnlyUser } from '../../utils/roles';
 import { useLogTypeRoute } from './logTypeRoutes';
 import { LogTypeTabs, buildLogTypeTabOptions } from './LogTypeTabs';
 dayjs.extend(utc);
@@ -189,8 +191,14 @@ const extractUrls = (content: string | null): string[] => {
 const TaskLogs: React.FC = () => {
   const { t } = useTranslation();
   const { user } = useAuthStore();
-  const isSuperAdmin = user?.role === 'admin' && !user?.admin_group_id;
-  const isAdmin = user?.role === 'admin';
+  const { settings } = useSettingsStore();
+  const location = useLocation();
+  const adminPath = settings?.site?.admin_path || localStorage.getItem('laiai_admin_path') || 'admin';
+  const isAdminRoute = location.pathname.startsWith(`/${adminPath}/`);
+  const isFullAdmin = isFullAdminUser(user);
+  const isReadOnlySupport = isAdminRoute && isSupportOnlyUser(user);
+  const isSuperAdmin = isFullAdmin && !user?.admin_group_id;
+  const isAdmin = (isFullAdmin && isAdminRoute) || isReadOnlySupport;
   const { themeMode } = useThemeStore();
   const { token: themeToken } = theme.useToken();
   const isLight = themeMode === 'light';
@@ -225,7 +233,7 @@ const TaskLogs: React.FC = () => {
     loadLogDetail,
     handleExpand,
     resetDetailCache,
-  } = useLogDetailLoader(rowIds);
+  } = useLogDetailLoader(rowIds, isReadOnlySupport ? '/support/logs' : '/logs');
 
   useEffect(() => {
     const guard = queryGuardRef.current;
@@ -326,7 +334,11 @@ const TaskLogs: React.FC = () => {
       if (statusFilter) params.status = statusFilter;
       Object.assign(params, toDateRangeParams(v.dateRange));
 
-      const res = await (request.get('/task_logs', { params, signal }) as any);
+      if (!isAdminRoute) {
+        params.scope = 'self';
+      }
+      const taskEndpoint = isReadOnlySupport ? '/support/task_logs' : '/task_logs';
+      const res = await (request.get(taskEndpoint, { params, signal }) as any);
       if (!queryGuardRef.current.isCurrent(signal)) return;
       setData(res.data);
       setTotal(res.total);
@@ -612,7 +624,7 @@ const TaskLogs: React.FC = () => {
       render: (v: string, record: TaskLog) => (
         <Space vertical size={0}>
           <Text style={{ fontSize: 12, fontFamily: 'monospace' }}>{v || '-'}</Text>
-          {user?.role === 'admin' && (record.mid || record.billing_pid || record.forward_eid) && (
+          {isAdmin && (record.mid || record.billing_pid || record.forward_eid) && (
             <Space size={4}>
               {record.mid && <Text type="secondary" style={{ fontSize: 10, fontFamily: 'monospace' }}>MID:{record.mid}</Text>}
               {record.billing_pid && <Text type="secondary" style={{ fontSize: 10, fontFamily: 'monospace' }}>PID:{record.billing_pid}</Text>}
@@ -652,7 +664,7 @@ const TaskLogs: React.FC = () => {
           return (
             <Space>
               <Tag color="processing">{t('task_logs.pending', '进行中')}</Tag>
-              {isAsyncPost(r) && (
+              {!isReadOnlySupport && isAsyncPost(r) && (
                 <Button 
                   type="text" 
                   size="small" 
@@ -661,7 +673,7 @@ const TaskLogs: React.FC = () => {
                   title={t('logs.manual_sync', '手动同步状态')}
                 />
               )}
-              {canCancel && (
+              {!isReadOnlySupport && canCancel && (
                 <Popconfirm
                   title={t('task_logs.confirm_cancel', '确认取消此视频任务？')}
                   onConfirm={(e) => { e?.stopPropagation(); handleCancelTask(r.log_id!); }}
@@ -817,7 +829,7 @@ const TaskLogs: React.FC = () => {
           </Form.Item>
           <Space size={8} style={{ marginLeft: screens.xs ? 0 : 'auto' }}>
             <Button type="primary" htmlType="submit" icon={<Search size={14} />} loading={loading} disabled={loading} style={{ height: 32, borderRadius: 6, fontSize: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{t('task_logs.query', '查询')}</Button>
-            {isAdmin && (
+            {isFullAdmin && isAdminRoute && (
               <Tooltip title={t('logs.export_tooltip', '根据当前筛选条件导出 CSV（上限10万条）')}>
                 <Button icon={<Download size={14} />} loading={exporting} disabled={loading} onClick={handleExport} style={{ height: 32, borderRadius: 6, fontSize: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{t('task_logs.export', '导出')}</Button>
               </Tooltip>
@@ -843,7 +855,7 @@ const TaskLogs: React.FC = () => {
               <Tag color={tp.color}>{tp.icon} {tp.label}</Tag>
               <Text style={{ fontSize: 12, fontFamily: 'monospace' }}>{record.model}</Text>
             </Space>
-            {user?.role === 'admin' && (record.mid || record.billing_pid || record.forward_eid) && (
+            {isAdmin && (record.mid || record.billing_pid || record.forward_eid) && (
               <Space size={4} style={{ display: 'flex', flexWrap: 'wrap' }}>
                 {record.mid && <Text type="secondary" style={{ fontSize: 10, fontFamily: 'monospace' }}>MID:{record.mid}</Text>}
                 {record.billing_pid && <Text type="secondary" style={{ fontSize: 10, fontFamily: 'monospace' }}>PID:{record.billing_pid}</Text>}
@@ -856,8 +868,8 @@ const TaskLogs: React.FC = () => {
           status === 'pending' ? (
             <Space>
               <Tag color="processing">{t('task_logs.pending', '进行中')}</Tag>
-              {isAsyncPost(record) && <Button type="text" size="small" icon={<RefreshCw size={14} />} onClick={(e) => { e.stopPropagation(); handleSyncTask(record.log_id!); }} />}
-              {record.action_type === '视频' && (
+              {!isReadOnlySupport && isAsyncPost(record) && <Button type="text" size="small" icon={<RefreshCw size={14} />} onClick={(e) => { e.stopPropagation(); handleSyncTask(record.log_id!); }} />}
+              {!isReadOnlySupport && record.action_type === '视频' && (
                 <Popconfirm
                   title={t('task_logs.confirm_cancel', '确认取消此视频任务？')}
                   onConfirm={(e) => { e?.stopPropagation(); handleCancelTask(record.log_id!); }}
@@ -982,6 +994,7 @@ const TaskLogs: React.FC = () => {
           <Typography.Title level={4} style={{ margin: 0, fontSize: 18 }}>
             {t('menu.task_logs', '任务日志')}
           </Typography.Title>
+          {isReadOnlySupport && <Tag color="cyan">客服只读模式</Tag>}
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <LogTypeTabs
               value={actionTypeFilter}

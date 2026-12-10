@@ -211,7 +211,7 @@ func (s *Server) oauthCallback(c *gin.Context) {
 	}
 	// 签发 session，跳回前端 /oauth 带 token（前端立即存并清 URL）
 	m := &identity.OrgMember{}
-	if e := s.db.Where("user_id = ? AND role = ?", user.ID, identity.RoleOwner).Order("id").First(m).Error; e != nil {
+	if e := s.db.Where("user_id = ? AND role IN ?", user.ID, identity.OwnerRoleValues()).Order("id").First(m).Error; e != nil {
 		fail(c, http.StatusInternalServerError, "no organization")
 		return
 	}

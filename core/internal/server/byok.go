@@ -27,8 +27,8 @@ func (s *Server) byokRequireManager(c *gin.Context) (orgID uint64, ok bool) {
 	claims := mustClaims(c)
 	var m identity.OrgMember
 	if err := s.db.Where("org_id = ? AND user_id = ?", claims.OrgID, claims.UserID).First(&m).Error; err != nil ||
-		(m.Role != "owner" && m.Role != "admin") {
-		fail(c, http.StatusForbidden, "owner or admin role required")
+		!identity.CanManageMembers(m.Role) {
+		fail(c, http.StatusForbidden, "superadmin or admin role required")
 		return 0, false
 	}
 	return claims.OrgID, true

@@ -8,6 +8,7 @@ import useAuthStore from '../../store/auth';
 import useSettingsStore from '../../store/settings';
 import { useThemeStore } from '../../store/theme';
 import { clearAwaitingFreshSetup, fetchAdminInitStatus } from '../../utils/freshSetup';
+import { canAccessAdminConsole, defaultAdminEntryPath } from '../../utils/roles';
 import { solidAccent } from '../../theme/tokens';
 
 export const AdminLogin: React.FC = () => {
@@ -56,13 +57,13 @@ export const AdminLogin: React.FC = () => {
       });
       if (res?.token) {
         const u = res.user;
-        if (u?.role !== 'admin' && u?.plat_role !== 'admin' && u?.plat_role !== 'superadmin') {
+        if (!canAccessAdminConsole(u)) {
           message.error(t('admin.not_admin', '该账号没有管理后台权限'));
           return;
         }
         setAuth(u, res.token);
         message.success(t('auth.login_success', '登录成功'));
-        navigate(`/${adminPath}/dashboard`, { replace: true });
+        navigate(defaultAdminEntryPath(adminPath, u), { replace: true });
       }
     } catch {
       // handled

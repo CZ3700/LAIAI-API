@@ -20,6 +20,8 @@ CREATE TABLE organizations (
     slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
     kind INTEGER NOT NULL DEFAULT 0, white_label INTEGER NOT NULL DEFAULT 0,
     group_name TEXT NOT NULL DEFAULT 'default', aff_code TEXT, inviter_org_id INTEGER NOT NULL DEFAULT 0,
+    allow_join INTEGER NOT NULL DEFAULT 0, join_public INTEGER NOT NULL DEFAULT 0,
+    join_code TEXT UNIQUE, join_default_role TEXT NOT NULL DEFAULT 'user',
     status INTEGER NOT NULL DEFAULT 1,
     low_balance_alert_usd NUMERIC NOT NULL DEFAULT 0, low_balance_alerted_at DATETIME,
     feature_images BOOLEAN NOT NULL DEFAULT 1, feature_video BOOLEAN NOT NULL DEFAULT 1,
@@ -133,15 +135,31 @@ CREATE TABLE users (
 CREATE TABLE org_members (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     org_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
-    role TEXT NOT NULL DEFAULT 'member',
+    role TEXT NOT NULL DEFAULT 'user',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (org_id, user_id)
 );
 CREATE TABLE org_invitations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     org_id INTEGER NOT NULL, inviter_user_id INTEGER NOT NULL, invitee_user_id INTEGER NOT NULL,
-    role TEXT NOT NULL DEFAULT 'member', created_at INTEGER NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user', created_at INTEGER NOT NULL,
     UNIQUE (org_id, invitee_user_id)
+);
+CREATE TABLE support_tickets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_no TEXT NOT NULL UNIQUE,
+    org_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    category TEXT NOT NULL DEFAULT 'general',
+    subject TEXT NOT NULL,
+    content TEXT NOT NULL,
+    related_log_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    admin_reply TEXT NOT NULL DEFAULT '',
+    replied_by TEXT NOT NULL DEFAULT '',
+    replied_at DATETIME,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE api_keys (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

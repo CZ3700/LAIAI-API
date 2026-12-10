@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Navigate, useSearchParams } from 'react-router-dom';
+import { Navigate, useLocation, useSearchParams } from 'react-router-dom';
 import { Table, Tag, Card, Typography, Space, Input, Button, Row, Col, Descriptions, theme, Grid, Tooltip, message, Modal, Spin, Select, Checkbox, Segmented, Dropdown } from 'antd';
 import { QuestionCircleOutlined } from '@ant-design/icons';
 import MobileCardList, { MobileCard, CardRow } from '../../components/MobileCardList';
@@ -22,6 +22,7 @@ import { useDragScroll } from '../../hooks/useDragScroll';
 import { parsePluginTagMeta } from '../../utils/pluginTagMeta';
 import { copyToClipboard } from '../../utils/clipboard';
 import { LOG_ERROR_STATUS_CODES } from '../../constants/relayStatusCodes';
+import { isFullAdminUser, isSupportOnlyUser } from '../../utils/roles';
 import { useLogTypeRoute } from './logTypeRoutes';
 import { LogTypeTabs, buildLogTypeTabOptions } from './LogTypeTabs';
 dayjs.extend(utc);
@@ -270,8 +271,13 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
   });
   const [tokenUnit, setTokenUnit] = useState<TokenUnit>(readTokenUnit);
   const { user } = useAuthStore();
-  const isAdmin = user?.role === 'admin';
-  const isSuperAdmin = isAdmin && !user?.admin_group_id;
+  const location = useLocation();
+  const adminPath = settings?.site?.admin_path || localStorage.getItem('laiai_admin_path') || 'admin';
+  const isAdminRoute = location.pathname.startsWith(`/${adminPath}/`);
+  const isFullAdmin = isFullAdminUser(user);
+  const isReadOnlySupport = isAdminRoute && isSupportOnlyUser(user);
+  const isAdmin = (isFullAdmin && isAdminRoute) || isReadOnlySupport;
+  const isSuperAdmin = isFullAdmin && !user?.admin_group_id;
   const screens = useBreakpoint();
   const [isSettingsModalVisible, setIsSettingsModalVisible] = useState(false);
   const [tempDefaultType, setTempDefaultType] = useState<string>('视觉');
@@ -285,7 +291,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
     expandedRowKeys,
     handleExpand,
     resetDetailCache,
-  } = useLogDetailLoader(rowIds);
+  } = useLogDetailLoader(rowIds, isReadOnlySupport ? '/support/logs' : '/logs');
 
   useEffect(() => {
     const guard = queryGuardRef.current;
@@ -299,9 +305,9 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
   }, [isSettingsModalVisible, defaultLogType]);
 
   useEffect(() => {
-    if (user?.role !== 'admin') return;
+    if (!isAdmin) return;
     request.get('/user_levels').then((res: any) => setUserLevels(res.data || [])).catch(console.error);
-  }, [user]);
+  }, [isAdmin]);
 
   const buildParams = useCallback(
     () => buildLogListParams({
@@ -367,8 +373,12 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
       if (isPaging && total > 0) {
         params.known_total = total;
       }
+      if (!isAdminRoute) {
+        params.scope = 'self';
+      }
 
-      const resp = await (request.get('/logs', { params, signal }) as unknown as Promise<{
+      const logsEndpoint = isReadOnlySupport ? '/support/logs' : '/logs';
+      const resp = await (request.get(logsEndpoint, { params, signal }) as unknown as Promise<{
         data: RequestLog[];
         total: number;
         allow_details?: boolean;
@@ -510,7 +520,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
         </Space>
       ),
     },
-    user?.role === 'admin' ? {
+    isAdmin ? {
       title: t('logs.channel_aid', '渠道信息'),
       dataIndex: 'channel_group_aid',
       key: 'channel_group_aid',
@@ -540,7 +550,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
         </Space>
       ),
     } : null,
-    user?.role === 'admin' ? {
+    isAdmin ? {
       title: t('logs.user', '用户'),
       key: 'user',
       align: 'left' as const,
@@ -633,7 +643,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
               </Tag>
             )}
           </Space>
-          {user?.role === 'admin' && (record.mid || record.billing_pid || record.forward_eid) && (
+          {isAdmin && (record.mid || record.billing_pid || record.forward_eid) && (
             <Space size={4}>
               {record.mid && <Text type="secondary" style={{ fontSize: 10, fontFamily: 'monospace' }}>MID:{record.mid}</Text>}
               {record.billing_pid && <Text type="secondary" style={{ fontSize: 10, fontFamily: 'monospace' }}>PID:{record.billing_pid}</Text>}
@@ -704,7 +714,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
     const respJson = prettyJson(merged.response_content);
     const postRespJson = prettyJson(merged.post_response);
     // 上游出参仅超管展示；用户端 API 已不返回该字段
-    const upstreamReqJson = user?.role === 'admin' ? prettyJson(merged.upstream_req_content) : null;
+    const upstreamReqJson = isAdmin ? prettyJson(merged.upstream_req_content) : null;
 
     const costFormula = t('logs.cost_formula_dynamic', '由绑定的计费模板动态结算');
     const { clientCt, cascadeS1TaskId, upstreamTaskId } = parsePluginTagMeta(merged.plugin_tag);
@@ -734,7 +744,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
               {record.upstream_url}
             </Descriptions.Item>
           )}
-          {user?.role === 'admin' && (
+          {isAdmin && (
             <Descriptions.Item label={t('logs.channel_aid', '渠道信息')}>
               <Space size={4}>
                 <span>{record.channel_group_aid ? `AID: ${record.channel_group_aid}` : '-'}</span>
@@ -742,7 +752,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
               </Space>
             </Descriptions.Item>
           )}
-          {user?.role === 'admin' && record.sub_channel_name && (
+          {isAdmin && record.sub_channel_name && (
             <Descriptions.Item label={t('logs.sub_channel_name', '实际调用上游')}>
               <Tag color="cyan">{record.sub_channel_name}</Tag>
             </Descriptions.Item>
@@ -824,7 +834,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
               }
             })()}
           </Descriptions.Item>
-          {user?.role === 'admin' && (
+          {isAdmin && (
           <Descriptions.Item label={t('logs.match_rule', '匹配规则')}>
             <Space size={16} wrap>
               <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.billing_rule', '计费规则 (PID)')}: {record.billing_pid ? <Typography.Text keyboard>{record.billing_pid}</Typography.Text> : '-'}</Text>
@@ -870,7 +880,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
               </pre>
             </div>
           </Col>
-          {user?.role === 'admin' && (
+          {isAdmin && (
           <Col span={24} style={{ maxWidth: '100%', overflow: 'hidden' }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <Text strong style={{ fontSize: 13 }}>{t('logs.upstream_req_params', '真实转发给上游的请求参数（出参）')}</Text>
@@ -947,6 +957,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
             <Typography.Title level={4} style={{ margin: 0, fontSize: 18 }}>
               {t('menu.usage_logs', '使用日志')}
             </Typography.Title>
+            {isReadOnlySupport && <Tag color="cyan">客服只读模式</Tag>}
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <LogTypeTabs
                 value={actionTypeFilter}
@@ -1047,7 +1058,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
       </div>
 
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginBottom: 12, width: '100%' }}>
-          {user?.role === 'admin' && (
+          {isAdmin && (
             <>
               <Input
                 placeholder={t('logs.search_user_id', '搜索用户 UID/用户名')}
@@ -1080,7 +1091,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
               />
             </>
           )}
-          {user?.role !== 'admin' && userFilter && (
+          {!isAdmin && userFilter && (
             <Input
               value={userFilter}
               style={{ width: screens.xs ? '100%' : 120, fontSize: 12, height: 32 }}
@@ -1163,7 +1174,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
               </Dropdown>
             )}
             <Button type="primary" icon={<Search size={14} />} onClick={() => fetchLogs({ page: 1 })} loading={loading} disabled={loading} style={{ height: 32, borderRadius: 6, fontSize: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{t('logs.query', '查询')}</Button>
-            {user?.role === 'admin' && (
+            {isFullAdmin && isAdminRoute && (
               <Tooltip title={t('logs.export_tooltip', '按当前筛选与列表顺序导出 CSV，可勾选字段（上限10万条）')}>
                 <Button icon={<Download size={14} />} loading={exporting} disabled={loading} onClick={openExportModal} style={{ height: 32, borderRadius: 6, fontSize: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{t('logs.export', '导出')}</Button>
               </Tooltip>
@@ -1211,7 +1222,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
                     )}
                   </Space>
                 </CardRow>
-                {user?.role === 'admin' && (
+                {isAdmin && (
                   <CardRow label={t('logs.user', '用户')}>
                     <Space direction="vertical" size={0}>
                       <Text style={{ fontSize: 12 }}>
@@ -1230,13 +1241,13 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
                     </Space>
                   </CardRow>
                 )}
-                {user?.role === 'admin' && record.channel_group_aid && <CardRow label={t('logs.channel_aid', '渠道信息')}>
+                {isAdmin && record.channel_group_aid && <CardRow label={t('logs.channel_aid', '渠道信息')}>
                   <Space size={4}>
                     <Text type="secondary" style={{ fontSize: 12 }}>AID: {record.channel_group_aid}</Text>
                     {record.is_ha === 1 && <Tag color="blue" style={{ fontSize: 10, margin: 0, padding: '0 4px', lineHeight: '16px' }}>HA</Tag>}
                   </Space>
                 </CardRow>}
-                {user?.role === 'admin' && (record.sub_channel_name || record.yid) && (
+                {isAdmin && (record.sub_channel_name || record.yid) && (
                   <CardRow label={t('logs.sub_channel_name', '实际调用上游')}>
                     <Space size={4} align="center" wrap>
                       {record.sub_channel_name && <Text style={{ fontSize: 11 }}>{record.sub_channel_name}</Text>}
@@ -1244,7 +1255,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
                     </Space>
                   </CardRow>
                 )}
-                {user?.role === 'admin' && (record.mid || record.billing_pid || record.forward_eid) && (
+                {isAdmin && (record.mid || record.billing_pid || record.forward_eid) && (
                   <CardRow label={t('logs.match_rule', '匹配规则')}>
                     <Space size={8}>
                       {record.mid && <Text type="secondary" style={{ fontSize: 11 }}>MID:<Typography.Text keyboard style={{ fontSize: 10 }}>{record.mid}</Typography.Text></Text>}

@@ -179,7 +179,7 @@ func (d *Dispatcher) Emit(orgID uint64, event string, payload map[string]any) {
 func (d *Dispatcher) ownerEmails(orgID uint64) []string {
 	var emails []string
 	if err := d.DB.Raw(`SELECT u.email FROM org_members m JOIN users u ON u.id = m.user_id
-		WHERE m.org_id = ? AND m.role = 'owner' AND u.status = 1`, orgID).Scan(&emails).Error; err != nil {
+		WHERE m.org_id = ? AND m.role IN ('superadmin', 'owner') AND u.status = 1`, orgID).Scan(&emails).Error; err != nil {
 		return nil
 	}
 	return emails

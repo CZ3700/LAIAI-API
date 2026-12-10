@@ -744,6 +744,96 @@ func (s *Server) EnsureRoutingNormalizedBackfill(ctx context.Context) error {
 	if changed {
 		s.invalidateCache(relay.KindChannel, "")
 	}
+	if err := s.EnsureBillingRulesClassificationBackfill(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+// EnsureBillingRulesClassificationBackfill idempotently ensures billing_rules provider_id/type_id columns exist and backfills unclassified rules once.
+func (s *Server) EnsureBillingRulesClassificationBackfill(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	db := s.db.WithContext(ctx)
+	if db.Dialector.Name() == "postgres" {
+		_ = db.Exec(`ALTER TABLE billing_rules ADD COLUMN IF NOT EXISTS provider_id BIGINT DEFAULT NULL`).Error
+		_ = db.Exec(`ALTER TABLE billing_rules ADD COLUMN IF NOT EXISTS type_id BIGINT DEFAULT NULL`).Error
+		_ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_billing_rules_provider_type ON billing_rules (provider_id, type_id)`).Error
+	} else {
+		var probe []pricing.BillingRule
+		if err := db.Select("provider_id, type_id").Limit(1).Find(&probe).Error; err != nil && isMissingSchemaErr(err) {
+			_ = db.Exec(`ALTER TABLE billing_rules ADD COLUMN provider_id INTEGER DEFAULT NULL`).Error
+			_ = db.Exec(`ALTER TABLE billing_rules ADD COLUMN type_id INTEGER DEFAULT NULL`).Error
+		}
+	}
+
+	if err := v1compat.EnsurePresetRules(ctx, db); err != nil && !v1compat.IsMissingTable(err) {
+		return fmt.Errorf("ensure preset billing rules: %w", err)
+	}
+	if s.getSetting("v1_billing_rules_class_backfill_v1") == "1" {
+		return nil
+	}
+
+	var rules []pricing.BillingRule
+	if err := db.Order("id ASC").Find(&rules).Error; err != nil {
+		if isMissingSchemaErr(err) {
+			return nil
+		}
+		return fmt.Errorf("load billing_rules for backfill: %w", err)
+	}
+
+	boundProv := map[uint64]map[uint64]int{}
+	boundType := map[uint64]map[uint64]int{}
+	var bindings []pricing.ModelRuleBinding
+	if err := db.Select("billing_rule_id, provider_id, type_id").Where("billing_rule_id > 0").Find(&bindings).Error; err == nil {
+		for _, b := range bindings {
+			if b.ProviderID > 0 {
+				if boundProv[b.BillingRuleID] == nil {
+					boundProv[b.BillingRuleID] = map[uint64]int{}
+				}
+				boundProv[b.BillingRuleID][b.ProviderID]++
+			}
+			if b.TypeID > 0 {
+				if boundType[b.BillingRuleID] == nil {
+					boundType[b.BillingRuleID] = map[uint64]int{}
+				}
+				boundType[b.BillingRuleID][b.TypeID]++
+			}
+		}
+	}
+
+	providers := s.listModelProvidersData()
+	types := s.listModelTypesData()
+	updatedAny := false
+	for _, r := range rules {
+		if r.ProviderID != nil && r.TypeID != nil {
+			continue
+		}
+		infProv, infType := v1compat.InferBillingRuleClassification(r, boundProv[r.ID], boundType[r.ID], providers, types)
+		updates := map[string]any{}
+		if r.ProviderID == nil && infProv != nil {
+			updates["provider_id"] = *infProv
+		}
+		if r.TypeID == nil && infType != nil {
+			updates["type_id"] = *infType
+		}
+		if len(updates) == 0 {
+			continue
+		}
+		if err := db.Model(&pricing.BillingRule{}).Where("id = ?", r.ID).Updates(updates).Error; err != nil {
+			return fmt.Errorf("backfill billing rule %d classifications: %w", r.ID, err)
+		}
+		updatedAny = true
+	}
+
+	if err := db.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "name"}}, UpdateAll: true}).
+		Create(&Setting{Name: "v1_billing_rules_class_backfill_v1", Value: "1"}).Error; err == nil {
+		s.invalidateSettingsCache()
+	}
+	if updatedAny {
+		s.invalidateCache(relay.KindBillingRule, "")
+	}
 	return nil
 }
 

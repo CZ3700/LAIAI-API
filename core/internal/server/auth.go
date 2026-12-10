@@ -22,6 +22,8 @@ type registerReq struct {
 	DisplayName      string `json:"display_name"`
 	VerificationCode string `json:"verification_code"` // email_verification_enabled 时必填
 	InviterCode      string `json:"inviter_code"`      // 邀请码（0016，可选）
+	TeamJoinCode     string `json:"team_join_code"`    // 团队组织加入码（0009，可选）
+	TeamOrgID        uint64 `json:"team_org_id"`       // 公开开放团队 ID（0009，可选）
 }
 
 // register：去重由 users.email_canonical UNIQUE 兜底（schema 层红线）。
@@ -78,6 +80,8 @@ func (s *Server) register(c *gin.Context) {
 	emailVerified := s.getBoolSetting("email_verification_enabled")
 	var user *identity.User
 	var org *identity.Organization
+	var joinedTeam *identity.Organization
+	var joinedRole string
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		var err error
 		user, org, err = identity.Register(tx, identity.RegisterInput{
@@ -87,6 +91,12 @@ func (s *Server) register(c *gin.Context) {
 		})
 		if err != nil {
 			return err
+		}
+		if strings.TrimSpace(req.TeamJoinCode) != "" || req.TeamOrgID > 0 {
+			joinedTeam, joinedRole, err = identity.JoinTeamOrg(tx, user.ID, req.TeamOrgID, req.TeamJoinCode)
+			if err != nil {
+				return err
+			}
 		}
 		if welcome.IsPositive() {
 			acc, e := ledger.EnsureAccount(tx, org.ID, ledger.AccountUserCredit)
@@ -129,10 +139,22 @@ func (s *Server) register(c *gin.Context) {
 		fail(c, http.StatusConflict, "email already registered")
 	case errors.Is(err, identity.ErrInvalidInput):
 		fail(c, http.StatusBadRequest, "invalid email or password (min 8 chars)")
+	case errors.Is(err, identity.ErrInvalidJoinCode):
+		fail(c, http.StatusBadRequest, "invalid or disabled team join code")
+	case errors.Is(err, identity.ErrJoinDisabled):
+		fail(c, http.StatusForbidden, "selected team does not allow public joining")
+	case errors.Is(err, identity.ErrMemberLimit):
+		fail(c, http.StatusForbidden, "team member limit reached")
 	case err != nil:
 		fail(c, http.StatusInternalServerError, "registration failed")
 	default:
-		c.JSON(http.StatusCreated, gin.H{"user_id": user.ID, "org_id": org.ID})
+		resp := gin.H{"user_id": user.ID, "org_id": org.ID}
+		if joinedTeam != nil {
+			resp["joined_team_org_id"] = joinedTeam.ID
+			resp["joined_team_name"] = joinedTeam.Name
+			resp["joined_team_role"] = joinedRole
+		}
+		c.JSON(http.StatusCreated, resp)
 	}
 }
 
@@ -169,10 +191,10 @@ func (s *Server) login(c *gin.Context) {
 	s.issueSessionFor(c, user)
 }
 
-// issueSessionFor：为用户签发会话（登入其 owner 的第一个 org）。2FA 通过后复用。
+// issueSessionFor：为用户签发会话（登入其拥有者角色下的第一个 org）。2FA 通过后复用。
 func (s *Server) issueSessionFor(c *gin.Context, user *identity.User) {
 	m := &identity.OrgMember{}
-	if err := s.db.Where("user_id = ? AND role = ?", user.ID, identity.RoleOwner).
+	if err := s.db.Where("user_id = ? AND role IN ?", user.ID, identity.OwnerRoleValues()).
 		Order("id").First(m).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "no organization")
 		return
@@ -192,10 +214,7 @@ func (s *Server) me(c *gin.Context) {
 		fail(c, http.StatusNotFound, "user not found")
 		return
 	}
-	role := user.Role
-	if role == "" {
-		role = identity.PlatRoleUser
-	}
+	role := identity.NormalizeRole(user.Role)
 	out := gin.H{
 		"display_currency":           normalizeCurrency(user.DisplayCurrency),
 		"currency_display_available": s.currencyDisplayAvailable(user.ID, claims.OrgID),
@@ -290,6 +309,15 @@ func (s *Server) authRequired() gin.HandlerFunc {
 
 func mustClaims(c *gin.Context) *identity.SessionClaims {
 	return c.MustGet("claims").(*identity.SessionClaims)
+}
+
+func optionalClaims(c *gin.Context) (*identity.SessionClaims, bool) {
+	v, ok := c.Get("claims")
+	if !ok || v == nil {
+		return nil, false
+	}
+	cl, ok := v.(*identity.SessionClaims)
+	return cl, ok && cl != nil
 }
 
 // requireActiveUser：P0-1——会话用户必须 active（封禁用户的旧令牌即时失效，不等 24h TTL）。

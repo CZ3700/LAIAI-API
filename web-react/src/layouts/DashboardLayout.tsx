@@ -27,6 +27,7 @@ import {
   CloudServerOutlined,
   ControlOutlined,
   CreditCardOutlined,
+  CustomerServiceOutlined,
   DashboardOutlined,
   DollarOutlined,
   FileTextOutlined,
@@ -66,6 +67,14 @@ import request, { coreApi } from '../utils/request';
 import { LANG_NAME_MAP, persistUserLanguagePreference, resolveContentLang } from '../utils/language';
 import { getAnnouncementDisplayTime } from '../utils/announcement';
 import { formatApiDateTime } from '../utils/timedisplay';
+import {
+  UNIFIED_ROLE_META,
+  canAccessAdminConsole,
+  defaultAdminEntryPath,
+  isFullAdminUser,
+  isSupportOnlyUser,
+  resolvePlatformRole,
+} from '../utils/roles';
 import { getSiderMenuTokens, solidAccent } from '../theme/tokens';
 import type { Announcement } from '../types';
 
@@ -99,7 +108,11 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
 
   const adminPath = settings?.site?.admin_path || localStorage.getItem('laiai_admin_path') || 'admin';
   const siteTitle = settings?.site?.title || settings?.site?.name || 'LAIAI';
-  const isAdmin = user?.role === 'admin' || user?.plat_role === 'admin' || user?.plat_role === 'superadmin';
+  const platRole = resolvePlatformRole(user);
+  const isFullAdmin = isFullAdminUser(user);
+  const isSupportOnly = isSupportOnlyUser(user);
+  const canAccessAdmin = canAccessAdminConsole(user);
+  const roleBadge = UNIFIED_ROLE_META[platRole];
   const isLight = themeMode === 'light';
   const accent = solidAccent(isLight ? 'light' : 'dark');
   const siderMenuTokens = useMemo(() => getSiderMenuTokens(isLight ? 'light' : 'dark'), [isLight]);
@@ -149,8 +162,9 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
     setSwitchingOrg(true);
     try {
       const res: any = await coreApi.post('/auth/switch', { org_id: orgId });
-      if (res?.access_token) {
-        setToken(res.access_token);
+      const nextTok = res?.token || res?.access_token;
+      if (nextTok) {
+        setToken(nextTok);
       }
       const boot: any = await request.get('/console/bootstrap');
       if (boot?.user) {
@@ -180,6 +194,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
         children: [
           { key: '/logs', icon: <UnorderedListOutlined />, label: t('menu.logs', '调用日志') },
           { key: '/task-logs', icon: <VideoCameraOutlined />, label: t('menu.task_logs', '异步任务') },
+          { key: '/tickets', icon: <CustomerServiceOutlined />, label: t('menu.tickets', '客服工单') },
         ],
       },
       {
@@ -207,12 +222,19 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
   );
 
   const adminBase = `/${adminPath}`;
-  const adminMenuItems: MenuProps['items'] = useMemo(
-    () => [
-      { key: `${adminBase}/dashboard`, icon: <DashboardOutlined />, label: t('menu.admin_dashboard', '系统概览') },
-      { key: `${adminBase}/apikeys`, icon: <KeyOutlined />, label: t('menu.tokens', '令牌管理') },
+  const adminMenuItems: MenuProps['items'] = useMemo(() => {
+    const supportOnlyItems: MenuProps['items'] = [
+      { key: `${adminBase}/tickets`, icon: <CustomerServiceOutlined />, label: t('menu.tickets', '客服工单') },
       { key: `${adminBase}/logs`, icon: <UnorderedListOutlined />, label: t('menu.admin_logs', '日志记录') },
       { key: `${adminBase}/task-logs`, icon: <VideoCameraOutlined />, label: t('menu.admin_task_logs', '任务列表') },
+    ];
+    if (isSupportOnly) {
+      return supportOnlyItems;
+    }
+    return [
+      { key: `${adminBase}/dashboard`, icon: <DashboardOutlined />, label: t('menu.admin_dashboard', '系统概览') },
+      { key: `${adminBase}/apikeys`, icon: <KeyOutlined />, label: t('menu.tokens', '令牌管理') },
+      ...supportOnlyItems,
       {
         key: 'sub-channels',
         icon: <CloudServerOutlined />,
@@ -276,15 +298,15 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
           { key: `${adminBase}/about`, icon: <InfoCircleOutlined />, label: t('menu.about', '关于系统') },
         ],
       },
-    ],
-    [adminBase, t],
-  );
+    ];
+  }, [adminBase, isSupportOnly, t]);
 
   const items = mode === 'admin' ? adminMenuItems : userMenuItems;
 
   const selectedKey = useMemo(() => {
     const p = location.pathname;
     if (mode === 'admin') {
+      if (p.includes('/tickets')) return `${adminBase}/tickets`;
       if (p.includes('/dashboard')) return `${adminBase}/dashboard`;
       if (p.includes('/apikeys')) return `${adminBase}/apikeys`;
       if (p.includes('/task-logs')) return `${adminBase}/task-logs`;
@@ -306,6 +328,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
       return p;
     }
     if (p.startsWith('/dashboard')) return '/dashboard';
+    if (p.startsWith('/tickets')) return '/tickets';
     if (p.startsWith('/task-logs')) return '/task-logs';
     if (p.startsWith('/logs')) return '/logs';
     return p;
@@ -469,14 +492,20 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
             <Button type="text" icon={<BookOutlined />} onClick={() => navigate('/docs/quickstart/doc0003')}>
               {t('menu.docs', '接口文档')}
             </Button>
-            {isAdmin && (
+            {canAccessAdmin && (
               <Button
                 type="default"
                 size="small"
                 icon={<ControlOutlined />}
-                onClick={() => navigate(mode === 'admin' ? '/dashboard' : `${adminBase}/dashboard`)}
+                onClick={() =>
+                  navigate(mode === 'admin' ? '/dashboard' : defaultAdminEntryPath(adminPath, user))
+                }
               >
-                {mode === 'admin' ? t('menu.back_user_console', '用户控制台') : t('menu.enter_admin', '管理后台')}
+                {mode === 'admin'
+                  ? t('menu.back_user_console', '用户控制台')
+                  : isSupportOnly
+                    ? t('menu.enter_support_admin', '客服工作台')
+                    : t('menu.enter_admin', '管理后台')}
               </Button>
             )}
           </Space>
@@ -532,12 +561,9 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
                         <Typography.Text strong style={{ fontSize: 15, maxWidth: 132 }} ellipsis>
                           {user?.nickname || user?.username || user?.email || 'User'}
                         </Typography.Text>
-                        <Tag color={isAdmin ? 'blue' : 'default'} style={{ margin: 0, fontSize: 11, lineHeight: '18px' }}>
-                          {user?.plat_role === 'superadmin'
-                            ? t('menu.role_superadmin', '超级管理员')
-                            : isAdmin
-                              ? t('menu.role_admin', '管理员')
-                              : t('menu.role_member', '普通用户')}
+                        <Tag color={roleBadge.color} style={{ margin: 0, fontSize: 11, lineHeight: '18px' }}>
+                          {roleBadge.label}
+                          {isSupportOnly ? ' (只读)' : ''}
                         </Tag>
                       </div>
                       {user?.email && user.email !== (user?.nickname || user?.username) && (
@@ -578,7 +604,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
                         {t('menu.wallet_ledger', '钱包流水')}
                       </Button>
                     )}
-                    {isAdmin && (
+                    {canAccessAdmin && (
                       <Button
                         type="text"
                         block
@@ -586,12 +612,14 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
                         style={{ justifyContent: 'flex-start' }}
                         onClick={() => {
                           setUserPopoverOpen(false);
-                          navigate(mode === 'admin' ? '/dashboard' : `${adminBase}/dashboard`);
+                          navigate(mode === 'admin' ? '/dashboard' : defaultAdminEntryPath(adminPath, user));
                         }}
                       >
                         {mode === 'admin'
                           ? t('menu.back_user_console', '返回用户控制台')
-                          : t('menu.enter_admin', '进入管理后台')}
+                          : isSupportOnly
+                            ? t('menu.enter_support_admin', '进入客服工作台')
+                            : t('menu.enter_admin', '进入管理后台')}
                       </Button>
                     )}
                     <Divider style={{ margin: '6px 0' }} />
