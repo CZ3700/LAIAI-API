@@ -371,11 +371,14 @@ func (s *Server) adminCreateChannel(c *gin.Context) {
 		if e := tx.Create(ch).Error; e != nil {
 			return e
 		}
-		return tx.Create(&relay.ChannelCredential{
+		if e := tx.Create(&relay.ChannelCredential{
 			ChannelID: ch.ID, CredentialEnc: enc,
 			Fingerprint: relay.CredentialFingerprint(req.APIKey),
 			Status:      relay.CredentialActive, ModeWeight: 1,
-		}).Error
+		}).Error; e != nil {
+			return e
+		}
+		return promoteChannelModelsToListedTx(tx, ch, req.Models)
 	}); err != nil {
 		fail(c, http.StatusInternalServerError, "channel create failed")
 		return
@@ -576,10 +579,18 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 				return upd.Error
 			}
 			if upd.RowsAffected == 0 {
-				return tx.Create(&relay.ChannelCredential{
+				if cerr := tx.Create(&relay.ChannelCredential{
 					ChannelID: id, CredentialEnc: syncCredEnc, Fingerprint: syncFingerprint,
 					Status: relay.CredentialActive, ModeWeight: 1,
-				}).Error
+				}).Error; cerr != nil {
+					return cerr
+				}
+			}
+		}
+		var updatedCh relay.Channel
+		if qerr := tx.Select("id, owner_org_id, status, models").First(&updatedCh, id).Error; qerr == nil {
+			if perr := promoteChannelModelsToListedTx(tx, &updatedCh, splitCSVUnique(updatedCh.Models)); perr != nil {
+				return perr
 			}
 		}
 		return nil
@@ -696,6 +707,10 @@ func (s *Server) adminEnableChannel(c *gin.Context) {
 	if res.Error != nil || res.RowsAffected == 0 {
 		fail(c, http.StatusNotFound, "channel not found")
 		return
+	}
+	var ch relay.Channel
+	if qerr := s.db.Select("id, owner_org_id, status, models").First(&ch, id).Error; qerr == nil {
+		_ = promoteChannelModelsToListedTx(s.db, &ch, splitCSVUnique(ch.Models))
 	}
 	s.writeAudit(c, "channel_enable", strconv.FormatUint(id, 10), "channel re-enabled")
 	s.invalidateCache(relay.KindChannel, "")

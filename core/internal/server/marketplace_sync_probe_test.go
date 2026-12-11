@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -184,24 +185,42 @@ func TestSyncMarketplaceExcludesArtsSyncsIconsBillingAndForwardRules(t *testing.
 		t.Fatalf("GET /api/v1/plugins/site-icons/public = %d body=%s", wIcons.Code, wIcons.Body.String())
 	}
 
-	// Verify /api/v1/marketplace/public contains zero arts models/brands and exposes all synced models + billing.
+	// 1. Immediately after sync (with no active channels), synced models live in Model Repository (is_listed=0)
+	// and are NOT displayed on /api/v1/marketplace/public.
 	wPub, pubOut := f.do(t, http.MethodGet, "/api/v1/marketplace/public", "", nil)
 	if wPub.Code != http.StatusOK {
 		t.Fatalf("GET /api/v1/marketplace/public = %d", wPub.Code)
 	}
 	pubModels, _ := pubOut["models"].([]any)
-	if len(pubModels) != 6 {
-		t.Fatalf("expected 6 public marketplace models, got %d", len(pubModels))
+	if len(pubModels) != 0 {
+		t.Fatalf("expected 0 public marketplace models before any active channel binding, got %d", len(pubModels))
 	}
-	for _, item := range pubModels {
+	wListedAdmin, listedAdminOut := f.do(t, http.MethodGet, "/api/v1/models", adminTok, nil)
+	if wListedAdmin.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/models = %d", wListedAdmin.Code)
+	}
+	if listedRows, _ := listedAdminOut["data"].([]any); len(listedRows) != 0 {
+		t.Fatalf("expected 0 active listed models before channel binding, got %d", len(listedRows))
+	}
+	wLibAdmin, libAdminOut := f.do(t, http.MethodGet, "/api/v1/models?source=library", adminTok, nil)
+	if wLibAdmin.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/models?source=library = %d", wLibAdmin.Code)
+	}
+	libRows, _ := libAdminOut["data"].([]any)
+	if len(libRows) != 6 {
+		t.Fatalf("expected 6 repository (unlisted) models after sync, got %d", len(libRows))
+	}
+	for _, item := range libRows {
 		m := item.(map[string]any)
 		mid := strings.ToLower(m["model_id"].(string))
-		pName := m["provider_name"].(string)
-		if strings.HasPrefix(mid, "arts") || pName == "自研" || pName == "Artsintl" || pName == "特价" || pName == "原版" {
-			t.Fatalf("forbidden arts or promo entry leaked into public marketplace: %v", m)
+		if strings.HasPrefix(mid, "arts") {
+			t.Fatalf("forbidden arts entry leaked into model repository: %v", m)
 		}
-		if m["billing"] == nil {
-			t.Fatalf("expected non-nil billing on synced model %s", mid)
+		if int(m["is_listed"].(float64)) != 0 || m["library_kind"] != "unlisted" {
+			t.Fatalf("synced repository model %s must be unlisted repository item, got is_listed=%v library_kind=%v", mid, m["is_listed"], m["library_kind"])
+		}
+		if m["billing_rule"] == nil {
+			t.Fatalf("expected non-nil billing_rule on synced repository model %s", mid)
 		}
 	}
 
@@ -239,6 +258,101 @@ func TestSyncMarketplaceExcludesArtsSyncsIconsBillingAndForwardRules(t *testing.
 				t.Fatalf("kling-3.0-omni provider_id = %d, want 7 (快手可灵)", b.ProviderID)
 			}
 		}
+	}
+
+	// 2. Binding models to a disabled public channel must NOT expose them on /api/v1/marketplace/public.
+	disabledStatus := 0
+	wDisCh, disChOut := f.do(t, http.MethodPost, "/api/v1/channels", adminTok, map[string]any{
+		"name":          "disabled-embed-ch",
+		"provider_type": "openai",
+		"base_url":      "https://dashscope.aliyuncs.com/compatible-mode/v1",
+		"api_key":       "sk-dis-1",
+		"models":        []string{"text-embedding-v4"},
+		"status":        disabledStatus,
+	})
+	if wDisCh.Code != http.StatusCreated {
+		t.Fatalf("create disabled channel = %d body=%v", wDisCh.Code, disChOut)
+	}
+	disChID := uint64(disChOut["data"].(map[string]any)["id"].(float64))
+
+	wPubDis, pubDisOut := f.do(t, http.MethodGet, "/api/v1/marketplace/public", "", nil)
+	if wPubDis.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/marketplace/public = %d", wPubDis.Code)
+	}
+	if pm, _ := pubDisOut["models"].([]any); len(pm) != 0 {
+		t.Fatalf("expected 0 public marketplace models after disabled channel, got %d", len(pm))
+	}
+
+	// 3. Binding models to an active public channel promotes only those bound models into active usage & marketplace.
+	activeStatus := 1
+	wActCh, actChOut := f.do(t, http.MethodPost, "/api/v1/channels", adminTok, map[string]any{
+		"name":          "active-video-ch",
+		"provider_type": "openai",
+		"base_url":      "https://ark.cn-beijing.volces.com/api/v3",
+		"api_key":       "sk-act-1",
+		"models":        []string{"doubao-seedance-2-5-260628", "kling-3.0-omni"},
+		"status":        activeStatus,
+	})
+	if wActCh.Code != http.StatusCreated {
+		t.Fatalf("create active channel = %d body=%v", wActCh.Code, actChOut)
+	}
+
+	wPubAct, pubActOut := f.do(t, http.MethodGet, "/api/v1/marketplace/public", "", nil)
+	if wPubAct.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/marketplace/public = %d", wPubAct.Code)
+	}
+	pubActModels, _ := pubActOut["models"].([]any)
+	if len(pubActModels) != 2 {
+		t.Fatalf("expected 2 public marketplace models after active channel, got %d", len(pubActModels))
+	}
+	for _, item := range pubActModels {
+		m := item.(map[string]any)
+		mid := m["model_id"].(string)
+		pName := m["provider_name"].(string)
+		if mid != "doubao-seedance-2-5-260628" && mid != "kling-3.0-omni" {
+			t.Fatalf("unexpected model %s promoted into public marketplace", mid)
+		}
+		if strings.HasPrefix(strings.ToLower(mid), "arts") || pName == "自研" || pName == "Artsintl" || pName == "特价" || pName == "原版" {
+			t.Fatalf("forbidden arts or promo entry leaked into public marketplace: %v", m)
+		}
+		if m["billing"] == nil {
+			t.Fatalf("expected non-nil billing on promoted model %s", mid)
+		}
+	}
+	_, listedAfterAct := f.do(t, http.MethodGet, "/api/v1/models", adminTok, nil)
+	if rows, _ := listedAfterAct["data"].([]any); len(rows) != 2 {
+		t.Fatalf("expected 2 active listed models after active channel, got %d", len(rows))
+	}
+	_, libAfterAct := f.do(t, http.MethodGet, "/api/v1/models?source=library", adminTok, nil)
+	if rows, _ := libAfterAct["data"].([]any); len(rows) != 4 {
+		t.Fatalf("expected 4 remaining unlisted repository models, got %d", len(rows))
+	}
+
+	// 4. Enabling the previously disabled channel promotes its bound model into active usage & marketplace.
+	wEnCh, enChOut := f.do(t, http.MethodPut, "/api/v1/channels/"+strconv.FormatUint(disChID, 10), adminTok, map[string]any{
+		"status": 1,
+	})
+	if wEnCh.Code != http.StatusOK {
+		t.Fatalf("enable disabled channel = %d body=%v", wEnCh.Code, enChOut)
+	}
+	wPubEn, pubEnOut := f.do(t, http.MethodGet, "/api/v1/marketplace/public", "", nil)
+	if wPubEn.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/marketplace/public = %d", wPubEn.Code)
+	}
+	if pm, _ := pubEnOut["models"].([]any); len(pm) != 3 {
+		t.Fatalf("expected 3 public marketplace models after enabling second channel, got %d", len(pm))
+	}
+	// Re-syncing marketplace must preserve active promotion for bound models and keep unbound models unlisted.
+	wReSync, _ := f.do(t, http.MethodPost, "/api/v1/models/sync-marketplace", adminTok, map[string]any{
+		"source_url":         mockMkt.URL + "/models",
+		"overwrite_existing": true,
+	})
+	if wReSync.Code != http.StatusOK {
+		t.Fatalf("re-sync marketplace = %d", wReSync.Code)
+	}
+	_, pubReSync := f.do(t, http.MethodGet, "/api/v1/marketplace/public", "", nil)
+	if pm, _ := pubReSync["models"].([]any); len(pm) != 3 {
+		t.Fatalf("expected 3 public marketplace models after re-sync, got %d", len(pm))
 	}
 }
 

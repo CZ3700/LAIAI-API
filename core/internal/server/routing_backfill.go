@@ -222,6 +222,76 @@ func ensureGroupsExistTx(tx *gorm.DB, groups []string) error {
 	return nil
 }
 
+// loadActivePublicChannelModelsTx returns the set of models currently configured on active public channels.
+func loadActivePublicChannelModelsTx(tx *gorm.DB) (map[string]bool, error) {
+	out := make(map[string]bool)
+	if tx == nil {
+		return out, nil
+	}
+	var channels []relay.Channel
+	if err := tx.Select("id, models").Where("status = 1 AND owner_org_id = 0").Find(&channels).Error; err != nil {
+		if isMissingSchemaErr(err) {
+			return out, nil
+		}
+		return nil, fmt.Errorf("load active public channels: %w", err)
+	}
+	if len(channels) == 0 {
+		return out, nil
+	}
+	chIDs := make([]uint64, 0, len(channels))
+	for _, ch := range channels {
+		chIDs = append(chIDs, ch.ID)
+	}
+	cmByChannel := make(map[uint64][]string, len(channels))
+	var cmRows []relay.ChannelModelMeta
+	if err := tx.Table("channel_models").Select("channel_id, model").Where("enabled = 1 AND channel_id IN ?", chIDs).Find(&cmRows).Error; err == nil {
+		for _, cm := range cmRows {
+			if m := strings.TrimSpace(cm.Model); m != "" {
+				cmByChannel[cm.ChannelID] = append(cmByChannel[cm.ChannelID], m)
+			}
+		}
+	}
+	for _, ch := range channels {
+		models := cmByChannel[ch.ID]
+		if len(models) == 0 {
+			models = splitCSVUnique(ch.Models)
+		}
+		for _, m := range models {
+			out[m] = true
+		}
+	}
+	return out, nil
+}
+
+// promoteChannelModelsToListedTx promotes unlisted repository models into active production once an enabled public channel serves them.
+func promoteChannelModelsToListedTx(tx *gorm.DB, ch *relay.Channel, models []string) error {
+	if tx == nil || ch == nil || ch.OwnerOrgID != 0 || ch.Status != 1 || len(models) == 0 {
+		return nil
+	}
+	cleaned := make([]string, 0, len(models))
+	seen := make(map[string]struct{}, len(models))
+	for _, m := range models {
+		m = strings.TrimSpace(m)
+		if m == "" {
+			continue
+		}
+		if _, ok := seen[m]; ok {
+			continue
+		}
+		seen[m] = struct{}{}
+		cleaned = append(cleaned, m)
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	if err := tx.Model(&pricing.ModelRuleBinding{}).
+		Where("model IN ? AND is_listed = 0", cleaned).
+		Updates(map[string]any{"is_listed": 1, "is_active": 1}).Error; err != nil && !isMissingSchemaErr(err) {
+		return fmt.Errorf("promote channel models to listed: %w", err)
+	}
+	return nil
+}
+
 // syncChannelNormalizedRelations replaces normalized channel_groups, channel_models, and channel_sub_targets for ch.
 func (s *Server) syncChannelNormalizedRelations(
 	ctx context.Context,
@@ -313,6 +383,10 @@ func (s *Server) syncChannelNormalizedRelations(
 				return fmt.Errorf("insert channel_models: %w", err)
 			}
 		}
+	}
+
+	if err := promoteChannelModelsToListedTx(tx, ch, models); err != nil {
+		return err
 	}
 
 	if err := tx.Where("channel_id = ?", ch.ID).Delete(&ChannelSubTargetRow{}).Error; err != nil {

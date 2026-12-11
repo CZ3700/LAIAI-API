@@ -1053,6 +1053,9 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 					}
 				}
 			}
+			if err := promoteChannelModelsToListedTx(tx, &ch, importedNames); err != nil {
+				return err
+			}
 			return updateV1ChannelMeta(tx, ch.ID, func(meta *v1ChannelMeta) {
 				for _, mid := range importedMids {
 					if !slices.Contains(meta.ModelMids, mid) {

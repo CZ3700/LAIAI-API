@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useMemo, useRef } from 'react';
-import { Table, Button, Space, Tag, Modal, Form, Input, InputNumber, message, Popconfirm, Card, Typography, Select, Row, Col, Switch, Grid, Radio, Empty, Tooltip, Checkbox, Segmented } from 'antd';
+import { Table, Button, Space, Tag, Modal, Form, Input, InputNumber, message, Popconfirm, Card, Typography, Select, Row, Col, Switch, Grid, Radio, Empty, Tooltip, Checkbox, Segmented, Alert } from 'antd';
 import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
 import ListPagination, { listPagination, useListPager } from '../../components/ListPagination';
 import { PlusOutlined, EditOutlined, DeleteOutlined, SearchOutlined, RightOutlined, ArrowLeftOutlined, ArrowRightOutlined, CloseOutlined, FilterOutlined, FolderOutlined, UnorderedListOutlined, SettingOutlined, CheckSquareOutlined, CheckCircleOutlined, StopOutlined, FileTextOutlined, FileOutlined, CloudUploadOutlined, CloudDownloadOutlined, CopyOutlined, SyncOutlined } from '@ant-design/icons';
@@ -3884,7 +3884,7 @@ const Models: React.FC = () => {
             const d = resp?.data || {};
             message.success(
               resp?.message ||
-              `已同步 ${d.deduplicated_models ?? 0} 个模型（新增 ${d.created_models ?? 0} / 更新 ${d.updated_models ?? 0}，剔除自研 ${d.skipped_arts_models ?? 0} 个）、品牌 ${d.synced_providers ?? 0} 个、SVG 图标 ${d.synced_icons ?? 0} 个、计费规则 ${(d.created_billing_rules ?? 0) + (d.reused_billing_rules ?? 0)} 条`
+              `已采集 ${d.deduplicated_models ?? 0} 个模型至「模型仓库」（新增 ${d.created_models ?? 0} / 更新 ${d.updated_models ?? 0}，剔除自研 ${d.skipped_arts_models ?? 0} 个）、品牌 ${d.synced_providers ?? 0} 个、SVG 图标 ${d.synced_icons ?? 0} 个、计费规则 ${(d.created_billing_rules ?? 0) + (d.reused_billing_rules ?? 0)} 条`
             );
             setSyncModalOpen(false);
             await Promise.all([fetchAllClassifications(), fetchClassificationsStats(), fetchModels()]);
@@ -3902,6 +3902,11 @@ const Models: React.FC = () => {
         width={520}
       >
         <Space direction="vertical" style={{ width: '100%', padding: '8px 0' }} size={12}>
+          <Alert
+            type="info"
+            showIcon
+            message="采集的模型默认入库至「模型仓库」（未上架，不在模型广场展示）；待渠道实际接入并启用对应模型后，将自动投入使用并展示。"
+          />
           <div>
             <Text strong style={{ display: 'block', marginBottom: 6 }}>采集源地址</Text>
             <Input

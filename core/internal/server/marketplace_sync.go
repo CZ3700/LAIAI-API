@@ -843,6 +843,10 @@ func (s *Server) SyncMarketplaceCatalog(ctx context.Context, opts SyncMarketplac
 	res.SyncedProviders = len(syncedBrandKeys)
 
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		activeChannelModels, chErr := loadActivePublicChannelModelsTx(tx)
+		if chErr != nil {
+			return chErr
+		}
 		nextUID := s.nextModelUID(ctx, tx)
 		newExts := make(map[string]v1ModelExt, len(keptOrder))
 		nowMs := s.now().UnixMilli()
@@ -1066,7 +1070,7 @@ func (s *Server) SyncMarketplaceCatalog(ctx context.Context, opts SyncMarketplac
 				GlobalDiscount:        globalDisc,
 				GlobalDiscountEnabled: globalEn,
 				DiscountSchedule:      cmp.Or(m.DiscountSchedule, existingB.DiscountSchedule),
-				IsListed:              1,
+				IsListed:              0,
 				IsActive:              1,
 				SortOrder:             sortOrd,
 				UID:                   uidVal,
@@ -1079,8 +1083,12 @@ func (s *Server) SyncMarketplaceCatalog(ctx context.Context, opts SyncMarketplac
 				Remark:                existingB.Remark,
 				GroupRatiosJSON:       cmp.Or(existingB.GroupRatiosJSON, "{}"),
 			}
-			if hasExisting {
+			if activeChannelModels[modelKey] {
+				binding.IsListed = 1
+			} else if hasExisting && !overwrite {
 				binding.IsListed = existingB.IsListed
+			}
+			if hasExisting {
 				binding.IsActive = existingB.IsActive
 			}
 			if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "model"}}, UpdateAll: true}).Create(&binding).Error; err != nil {
@@ -1160,7 +1168,7 @@ func (s *Server) v1AdminSyncMarketplace(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data":    res,
-		"message": fmt.Sprintf("已同步 %d 个模型（新增 %d / 更新 %d，剔除自研 %d 个）、品牌 %d 个、图标 %d 个、计费规则 %d/%d",
+		"message": fmt.Sprintf("已采集 %d 个模型至模型仓库（新增 %d / 更新 %d，剔除自研 %d 个，待渠道接入后自动投入使用）、品牌 %d 个、图标 %d 个、计费规则 %d/%d",
 			res.DeduplicatedModels, res.CreatedModels, res.UpdatedModels, res.SkippedArtsModels,
 			res.SyncedProviders, res.SyncedIcons, res.CreatedBillingRules, res.CreatedBillingRules+res.ReusedBillingRules),
 	})

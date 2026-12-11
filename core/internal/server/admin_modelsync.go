@@ -163,7 +163,7 @@ func (s *Server) mutateChannelModels(c *gin.Context, action string, mutate func(
 		// FOR UPDATE 行锁（对抗 review CONFIRMED）：channels.models 是读-改-写，两个 admin 并发
 		// apply/mark-removed 同渠道时，非锁定快照读会丢更新（第二个提交覆盖第一个）。锁定读串行化。
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Select("id", "models", "detected_models").First(&ch, id).Error; err != nil {
+			Select("id", "owner_org_id", "status", "models", "detected_models").First(&ch, id).Error; err != nil {
 			notFound = true
 			return nil
 		}
@@ -174,8 +174,14 @@ func (s *Server) mutateChannelModels(c *gin.Context, action string, mutate func(
 		for m := range sel {
 			delete(det, m)
 		}
-		return tx.Model(&relay.Channel{}).Where("id = ?", id).
-			Updates(map[string]any{"models": newModelsCSV, "detected_models": setToCSV(det)}).Error
+		if err := tx.Model(&relay.Channel{}).Where("id = ?", id).
+			Updates(map[string]any{"models": newModelsCSV, "detected_models": setToCSV(det)}).Error; err != nil {
+			return err
+		}
+		if action == "channel_models_apply" {
+			return promoteChannelModelsToListedTx(tx, &ch, sortedKeys(sel))
+		}
+		return nil
 	}); e != nil {
 		fail(c, http.StatusInternalServerError, "update failed")
 		return
