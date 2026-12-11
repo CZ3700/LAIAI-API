@@ -139,9 +139,9 @@ EOF
 fi
 
 # ── 域名（非密钥，可安全 upsert）──
-if [ -n "$DOMAIN" ]; then
-  upsert_env LAIAI_DOMAIN "$DOMAIN"
-  say "域名 → $DOMAIN（Caddy 将自动签发 TLS）"
+if [ -n "${DOMAIN}" ]; then
+  upsert_env LAIAI_DOMAIN "${DOMAIN}"
+  say "域名 → ${DOMAIN}（Caddy 将自动签发 TLS）"
 fi
 
 # ── 国内镜像源加速构建（非密钥）──
