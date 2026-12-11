@@ -1169,13 +1169,15 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 	} else if primary, _ := s.resolveV1SubChannels(meta.PresetID, meta.Config); primary != nil {
 		pID := primary.ID
 		activeSubID = &pID
-		if chCopy.BaseURL == "" || chCopy.BaseURL == "https://api.openai.com" {
-			if primary.BaseURL != "" {
-				chCopy.BaseURL = primary.BaseURL
-			}
+		isDirectPreset := meta.PresetID != nil && *meta.PresetID > 0 && meta.RawProviderType != "high_availability_group"
+		if primary.BaseURL != "" && (isDirectPreset || chCopy.BaseURL == "" || chCopy.BaseURL == "https://api.openai.com") {
+			chCopy.BaseURL = primary.BaseURL
 		}
 		if primary.APIKeyEnc != "" {
 			chCopy.CredentialEnc = primary.APIKeyEnc
+		}
+		if isDirectPreset && primary.ProviderType != "" {
+			chCopy.Provider = mapTkeProviderToRelay(primary.ProviderType)
 		}
 	}
 

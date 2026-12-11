@@ -3,7 +3,9 @@ package server
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/laiai/laiai-next/core/internal/identity"
@@ -100,5 +102,103 @@ func TestIsMaskedSecretCoversMiddleMasks(t *testing.T) {
 		if isMaskedSecret(plain) {
 			t.Fatalf("expected %q not to be treated as masked", plain)
 		}
+	}
+}
+
+func TestChannelConfigBaseURLUpdatePropagatesToBoundChannelAndTest(t *testing.T) {
+	f, db, _, _, _ := setupStage2Server(t)
+
+	f.do(t, http.MethodPost, "/api/auth/register", "", map[string]string{"email": "cfgurl@test.com", "password": "longenough1"})
+	if err := db.Model(&identity.User{}).Where("email_canonical = ?", "cfgurl@test.com").Update("role", identity.PlatRoleSuperadmin).Error; err != nil {
+		t.Fatalf("promote superadmin: %v", err)
+	}
+	_, adminLogin := f.do(t, http.MethodPost, "/api/auth/login", "", map[string]string{"email": "cfgurl@test.com", "password": "longenough1"})
+	adminTok, _ := adminLogin["token"].(string)
+
+	var oldHits atomic.Int32
+	mockOld := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		oldHits.Add(1)
+		http.Error(w, "old endpoint", http.StatusBadGateway)
+	}))
+	defer mockOld.Close()
+
+	var newHits atomic.Int32
+	mockNew := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		newHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-new","choices":[{"message":{"role":"assistant","content":"pong"}}]}`))
+	}))
+	defer mockNew.Close()
+	f.srv.upstreamHTTP = mockNew.Client()
+
+	// 1. Create preset with old URL and bind channel via preset_id.
+	wCfg, cfgOut := f.do(t, http.MethodPost, "/api/v1/channel-configs", adminTok, map[string]any{
+		"name":          "cfg-url-sync",
+		"provider_type": "openai",
+		"base_url":      mockOld.URL + "/v1",
+		"api_key":       "sk-cfg-sync-key",
+	})
+	if wCfg.Code != http.StatusCreated {
+		t.Fatalf("create channel-config = %d body=%s", wCfg.Code, wCfg.Body.String())
+	}
+	cfgID := uint64(cfgOut["data"].(map[string]any)["id"].(float64))
+
+	wCh, chOut := f.do(t, http.MethodPost, "/api/v1/channels", adminTok, map[string]any{
+		"name":          "bound-channel",
+		"provider_type": "openai",
+		"preset_id":     cfgID,
+		"models":        []string{"gpt-4o"},
+	})
+	if wCh.Code != http.StatusCreated {
+		t.Fatalf("create channel = %d body=%s", wCh.Code, chOut)
+	}
+	chID := uint64(chOut["data"].(map[string]any)["id"].(float64))
+
+	// 2. Update BaseURL on channel-config -> bound channel must sync immediately.
+	wantNewURL := mockNew.URL + "/v1"
+	wUpdCfg, updCfgOut := f.do(t, http.MethodPut, "/api/v1/channel-configs/"+strconv.FormatUint(cfgID, 10), adminTok, map[string]any{
+		"base_url": wantNewURL,
+	})
+	if wUpdCfg.Code != http.StatusOK {
+		t.Fatalf("update channel-config = %d body=%v", wUpdCfg.Code, updCfgOut)
+	}
+
+	_, listOut := f.do(t, http.MethodGet, "/api/v1/channels", adminTok, nil)
+	channelsList, _ := listOut["data"].([]any)
+	found := false
+	for _, item := range channelsList {
+		m := item.(map[string]any)
+		if uint64(m["id"].(float64)) == chID {
+			found = true
+			if m["base_url"] != wantNewURL {
+				t.Fatalf("channel base_url = %v, want %q", m["base_url"], wantNewURL)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("bound channel %d missing from GET /api/v1/channels", chID)
+	}
+
+	// 3. Even if editing the channel submits a stale hidden base_url alongside preset_id, preset wins.
+	wUpdCh, updChOut := f.do(t, http.MethodPut, "/api/v1/channels/"+strconv.FormatUint(chID, 10), adminTok, map[string]any{
+		"preset_id": cfgID,
+		"base_url":  mockOld.URL + "/v1",
+	})
+	if wUpdCh.Code != http.StatusOK {
+		t.Fatalf("update channel = %d body=%v", wUpdCh.Code, updChOut)
+	}
+	if updChOut["data"].(map[string]any)["base_url"] != wantNewURL {
+		t.Fatalf("updated channel base_url = %v, want %q", updChOut["data"].(map[string]any)["base_url"], wantNewURL)
+	}
+
+	// 4. Channel model test must hit mockNew, never mockOld.
+	wTest, testOut := f.do(t, http.MethodPost, "/api/v1/channels/"+strconv.FormatUint(chID, 10)+"/test", adminTok, map[string]any{
+		"model": "gpt-4o",
+	})
+	if wTest.Code != http.StatusOK || testOut["success"] != true {
+		t.Fatalf("channel test = %d body=%v", wTest.Code, testOut)
+	}
+	if oldHits.Load() != 0 || newHits.Load() == 0 {
+		t.Fatalf("expected oldHits=0 and newHits>0, got old=%d new=%d", oldHits.Load(), newHits.Load())
 	}
 }

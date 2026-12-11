@@ -1573,7 +1573,7 @@ const Channels: React.FC = () => {
       form.setFieldsValue({
         name: record.name,
         provider_type: record.provider_type || 'custom',
-        base_url: record.base_url,
+        base_url: singlePreset?.base_url || record.base_url,
         api_key: (record as any).api_key || '',
         sort_order: record.sort_order || 0,
         category_id: record.category_id || null,
@@ -2114,6 +2114,7 @@ const Channels: React.FC = () => {
     const data = {
       ...values,
       name,
+      base_url: (!isHaGroup && !isVolcEnhance && !isComfyui && singlePresetTarget?.base_url) ? singlePresetTarget.base_url : (values.base_url || ''),
       models: reliableModels,
       provider_type: isHaGroup
         ? 'high_availability_group'
@@ -5521,6 +5522,7 @@ const Channels: React.FC = () => {
                                                 const currentCat = categoryIdRef.current;
                                                 form.setFieldsValue({
                                                   preset_id: item.id,
+                                                  base_url: item.base_url || '',
                                                   rate: eff.rate,
                                                   priority: eff.priority,
                                                   weight: eff.weight,

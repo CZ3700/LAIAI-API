@@ -763,14 +763,15 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		s.syncChannelSubCredentials(ctx, id, subs)
 	}
 	if primary != nil {
+		isDirectPreset := meta.PresetID != nil && *meta.PresetID > 0 && meta.RawProviderType != "high_availability_group"
 		subUp := map[string]any{}
-		if primary.BaseURL != "" && (req.BaseURL == nil || strings.TrimSpace(*req.BaseURL) == "") {
+		if primary.BaseURL != "" && (isDirectPreset || req.BaseURL == nil || strings.TrimSpace(*req.BaseURL) == "") {
 			subUp["base_url"] = primary.BaseURL
 		}
-		if primary.APIKeyEnc != "" && (req.APIKey == nil || strings.TrimSpace(*req.APIKey) == "") {
+		if primary.APIKeyEnc != "" && (isDirectPreset || req.APIKey == nil || strings.TrimSpace(*req.APIKey) == "" || strings.HasPrefix(strings.TrimSpace(*req.APIKey), "••••")) {
 			subUp["credential_enc"] = primary.APIKeyEnc
 		}
-		if primary.ProviderType != "" && (meta.RawProviderType == "" || meta.RawProviderType == "high_availability_group") {
+		if primary.ProviderType != "" && (isDirectPreset || meta.RawProviderType == "" || meta.RawProviderType == "high_availability_group") {
 			subUp["provider"] = mapTkeProviderToRelay(primary.ProviderType)
 		}
 		if len(subUp) > 0 {
@@ -1333,9 +1334,58 @@ func (s *Server) v1UpdateChannelConfig(c *gin.Context) {
 			row = *syncedRow
 		}
 	}
+	s.syncBoundChannelsFromConfig(ctx, row)
 	out := row.toV1()
 	out.APIKeyEnc = ""
 	c.JSON(http.StatusOK, gin.H{"data": out})
+}
+
+// syncBoundChannelsFromConfig propagates upstream preset updates (BaseURL, Key, Provider, Rate)
+// to non-HA channels bound via preset_id and invalidates relay channel routing cache.
+func (s *Server) syncBoundChannelsFromConfig(ctx context.Context, row channelConfigRow) {
+	if s.db == nil || row.ID == 0 {
+		return
+	}
+	updates := map[string]any{}
+	if base := strings.TrimSpace(row.BaseURL); base != "" {
+		updates["base_url"] = base
+	}
+	if strings.TrimSpace(row.APIKeyEnc) != "" {
+		updates["credential_enc"] = row.APIKeyEnc
+	}
+	if pt := strings.TrimSpace(row.ProviderType); pt != "" {
+		updates["provider"] = mapTkeProviderToRelay(pt)
+		updates["raw_provider_type"] = pt
+	}
+	if row.Rate > 0 {
+		updates["upstream_cost_ratio"] = decimal.NewFromFloat(row.Rate)
+	}
+	if len(updates) > 0 {
+		idSet := make(map[uint64]bool)
+		var colIDs []uint64
+		if err := s.db.WithContext(ctx).Model(&relay.Channel{}).
+			Where("preset_id = ? AND (raw_provider_type IS NULL OR raw_provider_type <> ?)", row.ID, "high_availability_group").
+			Pluck("id", &colIDs).Error; err == nil {
+			for _, cid := range colIDs {
+				if cid > 0 {
+					idSet[cid] = true
+				}
+			}
+		}
+		for chID, meta := range s.loadV1ChannelMetaMap() {
+			if meta.PresetID != nil && *meta.PresetID == row.ID && meta.RawProviderType != "high_availability_group" {
+				idSet[chID] = true
+			}
+		}
+		if len(idSet) > 0 {
+			ids := make([]uint64, 0, len(idSet))
+			for cid := range idSet {
+				ids = append(ids, cid)
+			}
+			_ = s.db.WithContext(ctx).Model(&relay.Channel{}).Where("id IN ?", ids).Updates(updates).Error
+		}
+	}
+	s.invalidateCache(relay.KindChannel, "")
 }
 
 func (s *Server) v1DeleteChannelConfig(c *gin.Context) {
