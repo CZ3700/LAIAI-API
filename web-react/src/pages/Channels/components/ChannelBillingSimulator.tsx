@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Drawer,
   Row,
@@ -179,6 +179,27 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
   const [modalityMode, setModalityMode] = useState<ModalityType>('text');
   const [selectedScenario, setSelectedScenario] = useState<ScenarioType>('chat');
   const watchedSubChannelId = Form.useWatch('sub_channel_id', form);
+  const initializedKeyRef = useRef<string | null>(null);
+  const simSeqRef = useRef(0);
+
+  const inferScenarioForModel = (modelKey: string, list: any[] = globalModels): ScenarioType => {
+    const matched = list.find((gm) => String(gm.model_id) === modelKey || String(gm.mid) === modelKey);
+    const cat = String(matched?.type_name || matched?.category || '').toLowerCase();
+    const idLow = modelKey.toLowerCase();
+    if (cat.includes('视频') || cat.includes('video') || cat.includes('封装') || idLow.includes('seedance') || idLow.includes('kling') || idLow.includes('vidu') || idLow.includes('sora') || idLow.includes('veo')) {
+      return 'video';
+    }
+    if (cat.includes('图片') || cat.includes('image') || idLow.includes('seedream') || idLow.includes('imagen') || idLow.includes('dall-e') || idLow.includes('flux') || idLow.includes('image')) {
+      return 'image';
+    }
+    if (cat.includes('音频') || cat.includes('audio') || idLow.includes('tts') || idLow.includes('whisper') || idLow.includes('audio')) {
+      return 'audio';
+    }
+    if (cat.includes('向量') || cat.includes('排序') || cat.includes('embedding') || cat.includes('rerank') || idLow.includes('embedding') || idLow.includes('rerank')) {
+      return 'embedding';
+    }
+    return 'chat';
+  };
 
   // 解析渠道模型列表与映射关系
   const channelModels = useMemo<string[]>(() => {
@@ -229,19 +250,41 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
     }
   }, [channelData, watchedSubChannelId, selectedSubChannels]);
 
-  // 加载系统用户等级列表与全局模型列表（用于将 mid 翻译为友好名称与 model_id）
+  // 加载系统用户等级列表与全局模型列表（含运营模型与模型仓库，用于将 mid 翻译为友好名称与 model_id）
   useEffect(() => {
     if (!open) return;
     const fetchMetadata = async () => {
-      try {
-        const [levelsResp, modelsResp] = await Promise.all([
-          request.get('/user_levels') as unknown as Promise<{ data: UserLevel[] }>,
-          request.get('/models') as unknown as Promise<{ data: any[] }>,
-        ]);
-        if (levelsResp?.data) setUserLevels(levelsResp.data);
-        if (modelsResp?.data) setGlobalModels(modelsResp.data);
-      } catch (err) {
-        console.error('Failed to fetch user levels or models', err);
+      const [levelsRes, listedRes, libraryRes] = await Promise.allSettled([
+        request.get('/user_levels') as unknown as Promise<{ data: UserLevel[] }>,
+        request.get('/models') as unknown as Promise<{ data: any[] }>,
+        request.get('/models', { params: { source: 'library' } }) as unknown as Promise<{ data: any[] }>,
+      ]);
+      if (levelsRes.status === 'fulfilled' && Array.isArray(levelsRes.value?.data)) {
+        setUserLevels(levelsRes.value.data);
+      }
+      const merged: any[] = [];
+      const seen = new Set<string>();
+      for (const res of [listedRes, libraryRes]) {
+        if (res.status === 'fulfilled' && Array.isArray(res.value?.data)) {
+          for (const m of res.value.data) {
+            const k = String(m.model_id || m.mid || '');
+            if (k && !seen.has(k)) {
+              seen.add(k);
+              merged.push(m);
+            }
+          }
+        }
+      }
+      if (merged.length > 0) {
+        setGlobalModels(merged);
+        // 若当前表单仍为原始 mid，静默升级为可读 model_id（不重置用户已选模型）
+        const curModel = String(form.getFieldValue('model') || '');
+        if (curModel) {
+          const hit = merged.find((gm) => String(gm.mid) === curModel && gm.model_id && String(gm.model_id) !== curModel);
+          if (hit) {
+            form.setFieldsValue({ model: hit.model_id });
+          }
+        }
       }
     };
     void fetchMetadata();
@@ -250,15 +293,19 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
   // 构建模型下拉选项：将单纯的 mid（如 300801）映射为真实 model_id、中文名及别名
   const modelOptions = useMemo(() => {
     if (!channelModels || channelModels.length === 0) return [];
-    return channelModels.map((m) => {
+    const seenVals = new Set<string>();
+    const opts: Array<{ label: React.ReactNode; value: string; searchText: string }> = [];
+    for (const m of channelModels) {
       const strM = String(m);
       const matched = globalModels.find((gm) => String(gm.mid) === strM || String(gm.model_id) === strM);
-      const actualModelId = matched ? matched.model_id : strM;
+      const actualModelId = matched ? String(matched.model_id) : strM;
+      if (seenVals.has(actualModelId)) continue;
+      seenVals.add(actualModelId);
       const modelName = matched?.name && matched.name !== actualModelId ? matched.name : '';
       const midTag = matched?.mid ? matched.mid : (strM !== actualModelId ? strM : '');
       const mappedTarget = channelModelMapping[actualModelId] || channelModelMapping[strM];
 
-      return {
+      opts.push({
         label: (
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -282,8 +329,10 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
           </div>
         ),
         value: actualModelId,
-      };
-    });
+        searchText: `${actualModelId} ${modelName} ${midTag} ${mappedTarget || ''}`,
+      });
+    }
+    return opts;
   }, [channelModels, globalModels, channelModelMapping, token]);
 
   // 获取当前默认首选模型
@@ -292,58 +341,93 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
     if (channelModels.length > 0) {
       const firstM = String(channelModels[0]);
       const matched = globalModels.find((gm) => String(gm.mid) === firstM || String(gm.model_id) === firstM);
-      return matched ? matched.model_id : firstM;
+      return matched ? String(matched.model_id) : firstM;
     }
     return 'gpt-4o';
   };
 
   // 初始化与重置表单参数
-  const applyScenario = (type: ScenarioType) => {
+  const applyScenario = (type: ScenarioType, modelOverride?: string) => {
     const preset = SCENARIO_PRESETS[type];
-    if (!preset) return;
+    if (!preset) return null;
     setSelectedScenario(type);
     setModalityMode(preset.modality);
-    form.setFieldsValue({
-      model: form.getFieldValue('model') || getDefaultModel(),
+    const nextFields = {
+      model: modelOverride || form.getFieldValue('model') || getDefaultModel(),
       ...DEFAULT_PRESET_FIELDS,
       ...preset.fields,
-    });
+    };
+    form.setFieldsValue(nextFields);
+    return { nextFields, modality: preset.modality };
   };
 
   const handleScenarioSelect = (type: ScenarioType) => {
-    applyScenario(type);
-    setTimeout(() => void executeSimulation(), 50);
+    const applied = applyScenario(type);
+    if (applied) {
+      void executeSimulation(applied.nextFields, applied.modality);
+    }
   };
 
-  // 抽屉开启时初始化
-  useEffect(() => {
-    if (open && channelId) {
-      const defaultModel = getDefaultModel();
-      setSelectedSubChannels([]);
-      form.setFieldsValue({
-        model: defaultModel,
-        sub_channel_id: undefined,
-        user_level_id: undefined,
-        user_id: '',
-        custom_upstream_rate: undefined,
-        mock_user_balance: 10.0,
-        simulated_time: undefined,
-      });
-      applyScenario('chat');
-
-      // 延迟微秒发起首次默认试算
-      const timer = setTimeout(() => {
-        void executeSimulation();
-      }, 60);
-      return () => clearTimeout(timer);
+  const handleModelChange = (nextModel: string) => {
+    form.setFieldsValue({ model: nextModel });
+    const inferredScenario = inferScenarioForModel(nextModel);
+    if (inferredScenario !== selectedScenario) {
+      const applied = applyScenario(inferredScenario, nextModel);
+      if (applied) {
+        void executeSimulation(applied.nextFields, applied.modality);
+        return;
+      }
     }
-  }, [open, channelId, channelModels, globalModels, initialModel]);
+    void executeSimulation({ model: nextModel });
+  };
 
-  // 执行沙盒模拟请求
-  const executeSimulation = async () => {
+  // 抽屉开启时仅初始化一次，避免元数据加载或父组件刷新重置用户已切换的模型
+  useEffect(() => {
+    if (!open) {
+      initializedKeyRef.current = null;
+      return;
+    }
+    if (!channelId) return;
+    const initKey = `${channelId}:${initialModel || ''}`;
+    if (initializedKeyRef.current === initKey) return;
+    initializedKeyRef.current = initKey;
+
+    const defaultModel = getDefaultModel();
+    const initScenario = inferScenarioForModel(defaultModel);
+    const preset = SCENARIO_PRESETS[initScenario] || SCENARIO_PRESETS.chat;
+    setSelectedSubChannels([]);
+    setSelectedScenario(initScenario);
+    setModalityMode(preset.modality);
+    const initialValues = {
+      model: defaultModel,
+      sub_channel_id: undefined,
+      user_level_id: undefined,
+      user_id: '',
+      custom_upstream_rate: undefined,
+      mock_user_balance: 10.0,
+      simulated_time: undefined,
+      ...DEFAULT_PRESET_FIELDS,
+      ...preset.fields,
+    };
+    form.setFieldsValue(initialValues);
+
+    const timer = setTimeout(() => {
+      void executeSimulation(initialValues, preset.modality);
+    }, 40);
+    return () => clearTimeout(timer);
+  }, [open, channelId, initialModel]);
+
+  // 执行沙盒模拟请求（支持显式 overrides 避免 AntD Form.Item onChange 读取旧值）
+  const executeSimulation = async (overrides?: Record<string, any> | unknown, modalityOverride?: ModalityType) => {
+    const seq = ++simSeqRef.current;
     try {
-      const values = form.getFieldsValue(true);
+      const patch =
+        overrides && typeof overrides === 'object' && !('nativeEvent' in (overrides as any)) && !Array.isArray(overrides)
+          ? (overrides as Record<string, any>)
+          : {};
+      const values = { ...form.getFieldsValue(true), ...patch };
       const curModel = values.model || getDefaultModel();
+      const effModality = modalityOverride ?? modalityMode;
 
       setLoading(true);
 
@@ -366,28 +450,33 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
         },
         features: {
           web_search: values.web_search ? Number(values.web_search) : 0,
-          resolution: values.resolution || (modalityMode === 'image' ? '1k' : modalityMode === 'video' ? '720p' : null),
+          has_video: effModality === 'video',
+          resolution: values.resolution || (effModality === 'image' ? '1k' : effModality === 'video' ? '720p' : null),
           duration_seconds: values.duration_seconds !== undefined && values.duration_seconds !== null && values.duration_seconds !== ''
             ? Number(values.duration_seconds)
-            : (modalityMode === 'video' ? 5.0 : modalityMode === 'audio' ? 15.0 : null),
+            : (effModality === 'video' ? 5.0 : effModality === 'audio' ? 15.0 : null),
           image_count: values.image_count !== undefined && values.image_count !== null && values.image_count !== ''
             ? Math.max(1, Number(values.image_count))
             : 1,
-          size: values.resolution || (modalityMode === 'image' ? '1k' : null),
+          size: values.resolution || (effModality === 'image' ? '1k' : null),
           text_characters: values.text_characters ? Number(values.text_characters) : null,
         },
       };
 
       const resp = await (request.post(`/channels/${channelId}/simulate-billing`, payload) as unknown as Promise<SimulateBillingResponse>);
-      if (resp) {
+      if (resp && seq === simSeqRef.current) {
         setSimResult(resp);
         setSelectedSubChannels(resp.available_sub_channels || []);
       }
     } catch (err: any) {
       if (err?.errorFields) return; // 校验失败
-      message.error(err?.message || '计费沙盒试算异常');
+      if (seq === simSeqRef.current) {
+        message.error(err?.message || '计费沙盒试算异常');
+      }
     } finally {
-      setLoading(false);
+      if (seq === simSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -629,7 +718,12 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                   showSearch
                   allowClear={false}
                   placeholder={t('channels.simulator.target_model_placeholder', '选择或输入模型')}
-                  onChange={executeSimulation}
+                  filterOption={(input, option) =>
+                    String((option as any)?.searchText || option?.value || '')
+                      .toLowerCase()
+                      .includes(input.toLowerCase())
+                  }
+                  onChange={(val) => handleModelChange(String(val))}
                   options={modelOptions}
                 />
               </Form.Item>
@@ -645,7 +739,10 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                   <Select
                     allowClear
                     placeholder={t('channels.simulator.ha_subchannel_placeholder', '默认首项子渠道')}
-                    onChange={executeSimulation}
+                    onChange={(val) => {
+                      form.setFieldsValue({ sub_channel_id: val });
+                      void executeSimulation({ sub_channel_id: val });
+                    }}
                     options={selectedSubChannels.map((sub) => ({
                       label: `${sub.name} (上游倍率: ${sub.rate}x)`,
                       value: sub.id,
@@ -667,7 +764,10 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                   precision={4}
                   placeholder={t('channels.simulator.upstream_rate_placeholder', '未绑默认 1.0x (留空自动读取)')}
                   style={{ width: '100%' }}
-                  onChange={executeSimulation}
+                  onChange={(val) => {
+                    form.setFieldsValue({ custom_upstream_rate: val });
+                    void executeSimulation({ custom_upstream_rate: val });
+                  }}
                 />
               </Form.Item>
             </Card>
@@ -687,7 +787,10 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                 <Select
                   allowClear
                   placeholder={t('channels.simulator.user_level_placeholder', '选择用户等级 (默认 1.0x)')}
-                  onChange={executeSimulation}
+                  onChange={(val) => {
+                    form.setFieldsValue({ user_level_id: val });
+                    void executeSimulation({ user_level_id: val });
+                  }}
                   options={userLevels.map((lvl) => {
                     const v = lvl.discount_type ?? 0;
                     const mask = v >= 16 ? (v & 15) : (v === 1 ? 6 : v === 2 ? 3 : 15);
@@ -734,7 +837,10 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                       precision={2}
                       prefix={currencySymbol}
                       style={{ width: '100%' }}
-                      onChange={executeSimulation}
+                      onChange={(val) => {
+                        form.setFieldsValue({ mock_user_balance: val });
+                        void executeSimulation({ mock_user_balance: val });
+                      }}
                     />
                   </Form.Item>
                 </Col>
@@ -750,7 +856,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                       placeholder={t('channels.simulator.simulated_time_placeholder', '实时系统时间')}
                       onChange={(val) => {
                         form.setFieldsValue({ simulated_time: val });
-                        void executeSimulation();
+                        void executeSimulation({ simulated_time: val });
                       }}
                       options={[
                         { label: '当前系统时间 (实时)', value: '' },
@@ -776,7 +882,6 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                 size="small"
                 value={modalityMode}
                 onChange={(val) => {
-                  setModalityMode(val);
                   const scenarioMap: Record<ModalityType, ScenarioType> = {
                     text: 'chat',
                     image: 'image',
@@ -784,8 +889,10 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                     audio: 'audio',
                     embedding: 'embedding',
                   };
-                  applyScenario(scenarioMap[val]);
-                  setTimeout(() => void executeSimulation(), 50);
+                  const applied = applyScenario(scenarioMap[val]);
+                  if (applied) {
+                    void executeSimulation(applied.nextFields, applied.modality);
+                  }
                 }}
                 options={[
                   { label: t('channels.simulator.tab_text', '文本'), value: 'text' },
@@ -801,36 +908,36 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                   <Row gutter={8}>
                     <Col span={12}>
                       <Form.Item label={t('channels.simulator.prompt_tokens', '提示词 (Prompt)')} name="prompt_tokens" style={{ marginBottom: 10 }}>
-                        <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={executeSimulation} />
+                        <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                     <Col span={12}>
                       <Form.Item label={t('channels.simulator.completion_tokens', '补全 (Completion)')} name="completion_tokens" style={{ marginBottom: 10 }}>
-                        <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={executeSimulation} />
+                        <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                   </Row>
                   <Row gutter={8}>
                     <Col span={12}>
                       <Form.Item label={t('channels.simulator.cached_tokens', '缓存命中 (Cache Read)')} name="cached_tokens" style={{ marginBottom: 10 }}>
-                        <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={executeSimulation} />
+                        <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                     <Col span={12}>
                       <Form.Item label={t('channels.simulator.cache_write_tokens', '缓存写入 (Cache Write)')} name="cache_write_tokens" style={{ marginBottom: 10 }}>
-                        <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={executeSimulation} />
+                        <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                   </Row>
                   <Row gutter={8}>
                     <Col span={12}>
                       <Form.Item label={t('channels.simulator.web_search', '联网搜索 (次)')} name="web_search" style={{ marginBottom: 4 }}>
-                        <InputNumber min={0} max={10} step={1} style={{ width: '100%' }} onChange={executeSimulation} />
+                        <InputNumber min={0} max={10} step={1} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                     <Col span={12}>
                       <Form.Item label={t('channels.simulator.audio_tokens', '音频 Tokens')} name="audio_tokens" tooltip={t('channels.simulator.audio_tokens_tip', '原生语音音频 Tokens 消耗')} style={{ marginBottom: 4 }}>
-                        <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={executeSimulation} />
+                        <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                   </Row>
@@ -880,7 +987,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                         tooltip={t('channels.simulator.image_count_tip', '图片张数 (默认 1)')}
                         style={{ marginBottom: 10 }}
                       >
-                        <InputNumber min={1} max={10} style={{ width: '100%' }} onChange={executeSimulation} />
+                        <InputNumber min={1} max={10} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                   </Row>
@@ -892,7 +999,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                         tooltip={t('channels.simulator.image_prompt_tokens_tip', '用于 GPT-Image-2 / FLUX 等按 Token 计费的图像模型')}
                         style={{ marginBottom: 4 }}
                       >
-                        <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={executeSimulation} />
+                        <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                     <Col span={12}>
@@ -902,7 +1009,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                         tooltip={t('channels.simulator.image_completion_tokens_tip', '图片生成 Token 消耗（如 GPT-Image-2 生成 1K 图片通常约 10,000 Tokens）')}
                         style={{ marginBottom: 4 }}
                       >
-                        <InputNumber min={0} step={1000} style={{ width: '100%' }} onChange={executeSimulation} />
+                        <InputNumber min={0} step={1000} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                   </Row>
@@ -919,7 +1026,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                         tooltip={t('channels.simulator.duration_seconds_tip', '视频秒数 (默认 5 秒，按秒预扣与时长计费)')}
                         style={{ marginBottom: 10 }}
                       >
-                        <InputNumber min={0.5} max={600} step={1} addonAfter="秒" style={{ width: '100%' }} onChange={executeSimulation} />
+                        <InputNumber min={0.5} max={600} step={1} addonAfter="秒" style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                     <Col span={12}>
@@ -960,7 +1067,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                         tooltip={t('channels.simulator.video_prompt_tokens_tip', '用于 Seedance / MiniMax 等按 Token 计费的视频模型')}
                         style={{ marginBottom: 4 }}
                       >
-                        <InputNumber min={0} step={500} style={{ width: '100%' }} onChange={executeSimulation} />
+                        <InputNumber min={0} step={500} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                     <Col span={12}>
@@ -970,7 +1077,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                         tooltip={t('channels.simulator.video_completion_tokens_tip', '视频生成 Token 消耗（如 5 秒 720p 视频通常约 45,000 Tokens）')}
                         style={{ marginBottom: 4 }}
                       >
-                        <InputNumber min={0} step={5000} style={{ width: '100%' }} onChange={executeSimulation} />
+                        <InputNumber min={0} step={5000} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                   </Row>
@@ -987,7 +1094,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                         tooltip={t('channels.simulator.audio_tokens_tip', '原生语音音频 Tokens 消耗')}
                         style={{ marginBottom: 10 }}
                       >
-                        <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={executeSimulation} />
+                        <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                     <Col span={12}>
@@ -997,7 +1104,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                         tooltip={t('channels.simulator.text_characters_tip', '按字符计费的语音合成数量')}
                         style={{ marginBottom: 10 }}
                       >
-                        <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={executeSimulation} />
+                        <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                   </Row>
@@ -1009,7 +1116,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                         tooltip={t('channels.simulator.audio_duration_tip', '按秒/分计费的语音时长')}
                         style={{ marginBottom: 4 }}
                       >
-                        <InputNumber min={0} step={1} addonAfter="秒" style={{ width: '100%' }} onChange={executeSimulation} />
+                        <InputNumber min={0} step={1} addonAfter="秒" style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                     <Col span={12}>
@@ -1019,7 +1126,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                         tooltip={t('channels.simulator.prompt_tokens', '提示词 (Prompt)')}
                         style={{ marginBottom: 4 }}
                       >
-                        <InputNumber min={0} step={50} style={{ width: '100%' }} onChange={executeSimulation} />
+                        <InputNumber min={0} step={50} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                   </Row>
@@ -1036,7 +1143,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                         tooltip={t('channels.simulator.embedding_tokens_tip', '向量化或重排输入 Tokens')}
                         style={{ marginBottom: 10 }}
                       >
-                        <InputNumber min={1} step={100} style={{ width: '100%' }} onChange={executeSimulation} />
+                        <InputNumber min={1} step={100} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                     <Col span={12}>
@@ -1045,7 +1152,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                         name="cached_tokens"
                         style={{ marginBottom: 10 }}
                       >
-                        <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={executeSimulation} />
+                        <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                   </Row>

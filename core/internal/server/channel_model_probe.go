@@ -1102,6 +1102,462 @@ func resolveChannelUpstreamModelWithMeta(meta v1ChannelMeta, ch *relay.Channel, 
 	return ch.UpstreamModel(targetModel)
 }
 
+func categoryProbeEndpoint(category string) string {
+	switch strings.TrimSpace(category) {
+	case "图片":
+		return "/v1/images/generations"
+	case "视频", "封装":
+		return "/v1/video/generations"
+	case "音频":
+		return "/v1/audio/speech"
+	case "向量":
+		return "/v1/embeddings"
+	case "排序":
+		return "/v1/rerank"
+	default:
+		return "/v1/chat/completions"
+	}
+}
+
+func deepMergeProbeMap(base, patch map[string]any) map[string]any {
+	out := make(map[string]any, len(base)+len(patch))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range patch {
+		if subPatch, ok := v.(map[string]any); ok {
+			if subBase, ok2 := out[k].(map[string]any); ok2 {
+				out[k] = deepMergeProbeMap(subBase, subPatch)
+				continue
+			}
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func buildProbePayloadAndRoute(category, upstreamModel, scenario, baseURL string, fwd *forward.ResolvedForward) (relPath, authKind string, payload map[string]any) {
+	relPath = categoryProbeEndpoint(category)
+	authKind = "bearer"
+	if fwd != nil && strings.TrimSpace(fwd.AuthType) != "" {
+		at := strings.ToLower(strings.TrimSpace(fwd.AuthType))
+		switch {
+		case strings.Contains(at, "anthropic") || at == "x-api-key":
+			authKind = "anthropic"
+		case strings.Contains(at, "gemini") || strings.Contains(at, "google") || at == "x-goog-api-key":
+			authKind = "gemini"
+		}
+	}
+
+	const tinyPNGDataURI = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+	lowerBase := strings.ToLower(baseURL)
+	lowerModel := strings.ToLower(upstreamModel)
+	targetType := ""
+	if fwd != nil {
+		targetType = strings.ToLower(strings.TrimSpace(fwd.TargetType))
+	}
+
+	switch scenario {
+	case "anthropic_messages":
+		relPath = "/v1/messages"
+		authKind = "anthropic"
+		payload = map[string]any{
+			"model":      upstreamModel,
+			"max_tokens": 16,
+			"messages":   []map[string]any{{"role": "user", "content": "ping"}},
+		}
+	case "gemini_native":
+		relPath = "/v1beta/models/" + upstreamModel + ":generateContent"
+		authKind = "gemini"
+		payload = map[string]any{
+			"contents": []map[string]any{{"role": "user", "parts": []map[string]any{{"text": "ping"}}}},
+		}
+	case "openai_responses":
+		relPath = "/v1/responses"
+		payload = map[string]any{
+			"model": upstreamModel,
+			"input": "ping",
+		}
+	case "stream":
+		relPath = "/v1/chat/completions"
+		payload = map[string]any{
+			"model":      upstreamModel,
+			"messages":   []map[string]any{{"role": "user", "content": "ping"}},
+			"max_tokens": 32,
+			"stream":     true,
+		}
+	case "image_i2i":
+		relPath = "/v1/images/generations"
+		payload = map[string]any{
+			"model":  upstreamModel,
+			"prompt": "keep layout and enhance clarity",
+			"image":  tinyPNGDataURI,
+			"size":   "1024x1024",
+			"n":      1,
+		}
+	case "stt":
+		relPath = "/v1/audio/transcriptions"
+		payload = map[string]any{
+			"model":           upstreamModel,
+			"response_format": "json",
+			"language":        "zh",
+		}
+	default:
+		switch category {
+		case "向量":
+			relPath = "/v1/embeddings"
+			payload = map[string]any{"model": upstreamModel, "input": "ping"}
+		case "排序":
+			relPath = "/v1/rerank"
+			payload = map[string]any{"model": upstreamModel, "query": "ping", "documents": []string{"ping pong", "hello"}}
+		case "图片":
+			relPath = "/v1/images/generations"
+			payload = map[string]any{"model": upstreamModel, "prompt": "a minimal geometric cube", "size": "1024x1024", "n": 1}
+		case "音频":
+			relPath = "/v1/audio/speech"
+			payload = map[string]any{"model": upstreamModel, "input": "ping", "voice": "alloy"}
+		case "视频", "封装":
+			res := "480p"
+			switch scenario {
+			case "video_720p":
+				res = "720p"
+			case "video_1080p":
+				res = "1080p"
+			}
+			isArk := strings.Contains(lowerBase, "volces") || strings.Contains(lowerModel, "seedance") || strings.Contains(targetType, "volc") || strings.Contains(targetType, "ark")
+			if isArk {
+				relPath = "/api/v3/contents/generations/tasks"
+				content := []map[string]any{{"type": "text", "text": "calm ocean waves"}}
+				if scenario == "video_i2v" {
+					content = append(content, map[string]any{"type": "image_url", "image_url": map[string]any{"url": tinyPNGDataURI}})
+				}
+				payload = map[string]any{
+					"model":                   upstreamModel,
+					"content":                 content,
+					"resolution":              res,
+					"duration":                5,
+					"execution_expires_after": 3600,
+				}
+			} else {
+				relPath = "/v1/video/generations"
+				payload = map[string]any{
+					"model":      upstreamModel,
+					"prompt":     "calm ocean waves",
+					"resolution": res,
+					"duration":   5,
+				}
+				if scenario == "video_i2v" {
+					payload["image_url"] = tinyPNGDataURI
+				}
+			}
+		default:
+			relPath = "/v1/chat/completions"
+			payload = map[string]any{
+				"model":      upstreamModel,
+				"messages":   []map[string]any{{"role": "user", "content": "ping"}},
+				"max_tokens": 16,
+			}
+		}
+	}
+
+	if fwd != nil && strings.TrimSpace(fwd.UpstreamPath) != "" &&
+		scenario != "anthropic_messages" && scenario != "gemini_native" && scenario != "openai_responses" && scenario != "stt" {
+		up := strings.ReplaceAll(strings.TrimSpace(fwd.UpstreamPath), "${model}", upstreamModel)
+		if strings.HasPrefix(up, "/") {
+			relPath = up
+		}
+	}
+	return relPath, authKind, payload
+}
+
+func unpackProbeSSEResponse(raw string) (map[string]any, bool) {
+	lines := strings.Split(raw, "\n")
+	var acc strings.Builder
+	var lastUsage any
+	chunkCount := 0
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(data), &obj) != nil {
+			continue
+		}
+		chunkCount++
+		if u, ok := obj["usage"]; ok && u != nil {
+			lastUsage = u
+		}
+		// OpenAI Chat Completions delta
+		if choices, ok := obj["choices"].([]any); ok && len(choices) > 0 {
+			if c0, ok := choices[0].(map[string]any); ok {
+				if delta, ok := c0["delta"].(map[string]any); ok {
+					if content, ok := delta["content"].(string); ok {
+						acc.WriteString(content)
+					}
+					if reasoning, ok := delta["reasoning_content"].(string); ok && acc.Len() == 0 {
+						acc.WriteString(reasoning)
+					}
+				}
+			}
+		}
+		// Anthropic Messages SSE delta
+		if delta, ok := obj["delta"].(map[string]any); ok {
+			if txt, ok := delta["text"].(string); ok {
+				acc.WriteString(txt)
+			}
+		}
+		// OpenAI Responses API delta
+		if deltaStr, ok := obj["delta"].(string); ok {
+			acc.WriteString(deltaStr)
+		}
+		// Gemini SSE candidates
+		if cands, ok := obj["candidates"].([]any); ok && len(cands) > 0 {
+			if c0, ok := cands[0].(map[string]any); ok {
+				if content, ok := c0["content"].(map[string]any); ok {
+					if parts, ok := content["parts"].([]any); ok && len(parts) > 0 {
+						if p0, ok := parts[0].(map[string]any); ok {
+							if txt, ok := p0["text"].(string); ok {
+								acc.WriteString(txt)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if chunkCount == 0 {
+		return nil, false
+	}
+	out := map[string]any{
+		"status":      "success",
+		"stream":      true,
+		"text":        acc.String(),
+		"chunk_count": chunkCount,
+	}
+	if lastUsage != nil {
+		out["usage"] = lastUsage
+	}
+	return out, true
+}
+
+func extractProbeTaskID(v any) string {
+	m, ok := v.(map[string]any)
+	if !ok || m == nil {
+		return ""
+	}
+	for _, k := range []string{"task_id", "taskId", "id"} {
+		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	if data, ok := m["data"].(map[string]any); ok {
+		for _, k := range []string{"task_id", "taskId", "id"} {
+			if s, ok := data[k].(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+func joinProbeBaseAndPath(baseTrim, relPath string) string {
+	targetURL := baseTrim + relPath
+	if strings.HasSuffix(baseTrim, "/v1") && strings.HasPrefix(relPath, "/v1/") {
+		targetURL = baseTrim + strings.TrimPrefix(relPath, "/v1")
+	} else if strings.HasSuffix(baseTrim, "/v1beta") && strings.HasPrefix(relPath, "/v1beta/") {
+		targetURL = baseTrim + strings.TrimPrefix(relPath, "/v1beta")
+	} else if strings.HasSuffix(baseTrim, "/api/v3") && strings.HasPrefix(relPath, "/api/v3/") {
+		targetURL = baseTrim + strings.TrimPrefix(relPath, "/api/v3")
+	}
+	return targetURL
+}
+
+var (
+	probePollTimeout      = 180 * time.Second
+	probePollInitialDelay = 4 * time.Second
+	probePollRetryDelay   = 2 * time.Second
+)
+
+func extractProbeTaskStatus(v any) string {
+	m, ok := v.(map[string]any)
+	if !ok || m == nil {
+		return ""
+	}
+	for _, k := range []string{"status", "task_status", "state"} {
+		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.ToLower(strings.TrimSpace(s))
+		}
+	}
+	for _, nested := range []string{"data", "output"} {
+		if sub, ok := m[nested].(map[string]any); ok {
+			for _, k := range []string{"status", "task_status", "state"} {
+				if s, ok := sub[k].(string); ok && strings.TrimSpace(s) != "" {
+					return strings.ToLower(strings.TrimSpace(s))
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func normalizeProbeTaskStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "succeeded", "success", "completed", "done", "finished":
+		return "succeeded"
+	case "failed", "error", "cancelled", "canceled", "expired", "timeout":
+		return "failed"
+	case "queued", "pending", "submitted", "running", "processing", "in_progress", "created":
+		return "running"
+	default:
+		return ""
+	}
+}
+
+func probeHasTerminalMediaPayload(v any) bool {
+	m, ok := v.(map[string]any)
+	if !ok || m == nil {
+		return false
+	}
+	if c, ok := m["content"].(map[string]any); ok {
+		if u, ok := c["video_url"].(string); ok && strings.TrimSpace(u) != "" {
+			return true
+		}
+	}
+	if u, ok := m["video_url"].(string); ok && strings.TrimSpace(u) != "" {
+		return true
+	}
+	if arr, ok := m["data"].([]any); ok && len(arr) > 0 {
+		if first, ok := arr[0].(map[string]any); ok {
+			if _, hasURL := first["url"]; hasURL {
+				return true
+			}
+			if _, hasB64 := first["b64_json"]; hasB64 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func resolveProbePollPath(relPath, upstreamModel, taskID string, fwd *forward.ResolvedForward) string {
+	if fwd != nil && strings.TrimSpace(fwd.PollPath) != "" {
+		return forward.ExpandUpstreamPath(strings.TrimSpace(fwd.PollPath), upstreamModel, taskID)
+	}
+	lowRel := strings.ToLower(strings.TrimSpace(relPath))
+	switch {
+	case strings.Contains(lowRel, "/api/v3/contents/generations/tasks"):
+		return "/api/v3/contents/generations/tasks/" + taskID
+	case strings.Contains(lowRel, "/api/v1/services/"):
+		return "/api/v1/tasks/" + taskID
+	case strings.Contains(lowRel, "/ent/v2/"):
+		return "/ent/v2/tasks/" + taskID + "/creations"
+	default:
+		return strings.TrimRight(relPath, "/") + "/" + taskID
+	}
+}
+
+func (s *Server) pollProbeAsyncTask(
+	ctx context.Context,
+	pollURL, authKind, credPlain string,
+) (finalResp any, terminalStatus string, attempts int, errMsg string) {
+	deadline := time.Now().Add(probePollTimeout)
+	const maxConsecutiveErrors = 5
+	consecutiveErrs := 0
+
+	for time.Now().Before(deadline) {
+		attempts++
+		wait := probePollRetryDelay
+		if attempts <= 2 {
+			wait = probePollInitialDelay
+		} else if attempts == 3 && probePollInitialDelay > probePollRetryDelay {
+			wait = (probePollInitialDelay + probePollRetryDelay) / 2
+		}
+		if rem := time.Until(deadline); rem < wait {
+			wait = rem
+		}
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return finalResp, "cancelled", attempts, "轮询已取消"
+			case <-timer.C:
+			}
+		}
+
+		reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		pReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, pollURL, nil)
+		if err != nil {
+			cancel()
+			return finalResp, "error", attempts, err.Error()
+		}
+		switch authKind {
+		case "anthropic":
+			pReq.Header.Set("x-api-key", credPlain)
+			pReq.Header.Set("anthropic-version", "2023-06-01")
+		case "gemini":
+			pReq.Header.Set("x-goog-api-key", credPlain)
+		default:
+			pReq.Header.Set("Authorization", "Bearer "+credPlain)
+		}
+		resp, doErr := s.upstreamHTTPClient().Do(pReq)
+		if doErr != nil {
+			cancel()
+			consecutiveErrs++
+			if consecutiveErrs >= maxConsecutiveErrors {
+				return finalResp, "error", attempts, "轮询连续失败: " + doErr.Error()
+			}
+			continue
+		}
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+		resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+			return finalResp, "error", attempts, fmt.Sprintf("轮询返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
+		}
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+			consecutiveErrs++
+			if consecutiveErrs >= maxConsecutiveErrors {
+				return finalResp, "error", attempts, fmt.Sprintf("轮询连续返回 HTTP %d", resp.StatusCode)
+			}
+			continue
+		}
+
+		consecutiveErrs = 0
+		var parsed any
+		if json.Unmarshal(bodyBytes, &parsed) != nil {
+			parsed = gin.H{"raw": strings.TrimSpace(string(bodyBytes))}
+		}
+		finalResp = parsed
+
+		norm := normalizeProbeTaskStatus(extractProbeTaskStatus(parsed))
+		if norm == "succeeded" || (norm == "" && probeHasTerminalMediaPayload(parsed)) {
+			return finalResp, "succeeded", attempts, ""
+		}
+		if norm == "failed" {
+			msg := "异步任务执行失败"
+			if m, ok := parsed.(map[string]any); ok {
+				if eObj, ok := m["error"].(map[string]any); ok {
+					if em, ok := eObj["message"].(string); ok && strings.TrimSpace(em) != "" {
+						msg = em
+					}
+				} else if em, ok := m["message"].(string); ok && strings.TrimSpace(em) != "" {
+					msg = em
+				}
+			}
+			return finalResp, "failed", attempts, msg
+		}
+	}
+
+	return finalResp, "timeout", attempts, fmt.Sprintf("轮询超时 (%ds)，任务仍在后台执行", int(probePollTimeout.Seconds()))
+}
+
 func (s *Server) v1TestChannel(c *gin.Context) {
 	if s.relay == nil {
 		fail(c, http.StatusServiceUnavailable, "relay not configured")
@@ -1122,6 +1578,7 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 		ForwardRuleID *uint64        `json:"forward_rule_id"`
 		SubChannelID  *uint64        `json:"sub_channel_id"`
 		Scenario      string         `json:"scenario"`
+		EntryPath     string         `json:"entry_path"`
 		CustomBody    map[string]any `json:"custom_body"`
 	}
 	_ = c.ShouldBindJSON(&req)
@@ -1153,9 +1610,11 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 	meta := s.loadV1ChannelMetaMap()[ch.ID]
 	chCopy := ch
 	var activeSubID *uint64
+	upstreamSource := "渠道直连配置"
 	if req.SubChannelID != nil && *req.SubChannelID > 0 {
 		activeSubID = req.SubChannelID
 		if subCfg, found := s.findV1ChannelConfig(*req.SubChannelID); found {
+			upstreamSource = "高可用子渠道: " + subCfg.Name
 			if subCfg.BaseURL != "" {
 				chCopy.BaseURL = subCfg.BaseURL
 			}
@@ -1170,6 +1629,11 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 		pID := primary.ID
 		activeSubID = &pID
 		isDirectPreset := meta.PresetID != nil && *meta.PresetID > 0 && meta.RawProviderType != "high_availability_group"
+		if isDirectPreset {
+			upstreamSource = "上游配置预设: " + primary.Name
+		} else {
+			upstreamSource = "高可用首项子渠道: " + primary.Name
+		}
 		if primary.BaseURL != "" && (isDirectPreset || chCopy.BaseURL == "" || chCopy.BaseURL == "https://api.openai.com") {
 			chCopy.BaseURL = primary.BaseURL
 		}
@@ -1182,170 +1646,203 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 	}
 
 	ext := s.loadV1ModelExtMap()[targetModel]
-	targetMid := cmp.Or(ext.Mid, rawInputModel)
+	var binding pricing.ModelRuleBinding
+	_ = s.readOnly().WithContext(ctx).Where("model = ?", targetModel).First(&binding).Error
+	targetMid := cmp.Or(binding.Mid, ext.Mid, rawInputModel)
 	upstreamModel := resolveChannelUpstreamModelWithMeta(meta, &chCopy, activeSubID, targetModel, targetMid)
 
 	_, _, _, typeName, _ := v1compat.InferModelProviderAndType("", "", targetModel)
-	if ext.TypeID > 0 {
+	resolvedTypeID := cmp.Or(binding.TypeID, ext.TypeID)
+	if resolvedTypeID > 0 {
 		for _, tp := range s.listModelTypesData() {
-			if tp.ID == ext.TypeID {
+			if tp.ID == resolvedTypeID {
 				typeName = tp.Name
 				break
 			}
 		}
 	}
 
-	var matchedRule gin.H
-	entryPath := ""
+	scenario := cmp.Or(strings.TrimSpace(req.Scenario), "default")
+	var explicitRule *forward.ForwardRule
 	if req.ForwardRuleID != nil && *req.ForwardRuleID > 0 {
 		var fr forward.ForwardRule
 		if err := s.readOnly().WithContext(ctx).First(&fr, *req.ForwardRuleID).Error; err == nil {
-			matchedRule = gin.H{
-				"id":        fr.ID,
-				"eid":       fr.EID,
-				"name":      fr.Name,
-				"rule_type": fr.RuleType,
-				"category":  fr.Category,
-			}
-			var cfg struct {
-				PathAccept []string `json:"path_accept"`
-			}
-			if json.Unmarshal([]byte(fr.ConfigJSON), &cfg) == nil && len(cfg.PathAccept) > 0 && strings.TrimSpace(cfg.PathAccept[0]) != "" {
-				entryPath = cfg.PathAccept[0]
+			explicitRule = &fr
+			if strings.TrimSpace(fr.Category) != "" {
+				typeName = strings.TrimSpace(fr.Category)
 			}
 		}
 	}
 
-	scenario := cmp.Or(strings.TrimSpace(req.Scenario), "default")
-	relPath := "/v1/chat/completions"
-	payload := map[string]any{
-		"model":      upstreamModel,
-		"messages":   []map[string]any{{"role": "user", "content": "ping"}},
-		"max_tokens": 16,
+	entryPath := strings.TrimSpace(req.EntryPath)
+	if entryPath == "" {
+		switch scenario {
+		case "anthropic_messages":
+			entryPath = "/v1/messages"
+		case "gemini_native":
+			entryPath = "/v1beta/models/${model}:generateContent"
+		case "openai_responses":
+			entryPath = "/v1/responses"
+		case "stt":
+			entryPath = "/v1/audio/transcriptions"
+		default:
+			entryPath = categoryProbeEndpoint(typeName)
+		}
 	}
-	authKind := "bearer"
 
-	switch scenario {
-	case "anthropic_messages":
-		relPath = "/v1/messages"
-		authKind = "anthropic"
-		payload = map[string]any{
-			"model":      upstreamModel,
-			"max_tokens": 16,
-			"messages":   []map[string]any{{"role": "user", "content": "ping"}},
+	var resolvedFwd *forward.ResolvedForward
+	if explicitRule != nil {
+		if parsed, perr := forward.ParseForwardConfig(
+			explicitRule.ConfigJSON,
+			categoryProbeEndpoint(typeName),
+			entryPath,
+			explicitRule.EID,
+			explicitRule.ID,
+			explicitRule.Name,
+			upstreamModel,
+		); perr == nil {
+			resolvedFwd = &parsed
 		}
-	case "gemini_native":
-		relPath = "/v1beta/models/" + upstreamModel + ":generateContent"
-		authKind = "gemini"
-		payload = map[string]any{
-			"contents": []map[string]any{{"role": "user", "parts": []map[string]any{{"text": "ping"}}}},
-		}
-	case "openai_responses":
-		relPath = "/v1/responses"
-		payload = map[string]any{
-			"model": upstreamModel,
-			"input": "ping",
-		}
-	case "stream":
-		relPath = "/v1/chat/completions"
-		payload["stream"] = true
-	default:
-		switch typeName {
-		case "向量":
-			relPath = "/v1/embeddings"
-			payload = map[string]any{"model": upstreamModel, "input": "ping"}
-		case "排序":
-			relPath = "/v1/rerank"
-			payload = map[string]any{"model": upstreamModel, "query": "ping", "documents": []string{"ping pong", "hello"}}
-		case "图片":
-			relPath = "/v1/images/generations"
-			payload = map[string]any{"model": upstreamModel, "prompt": "a minimal geometric cube", "size": "1024x1024", "n": 1}
-		case "音频":
-			if scenario == "stt" {
-				relPath = "/v1/audio/transcriptions"
-			} else {
-				relPath = "/v1/audio/speech"
-				payload = map[string]any{"model": upstreamModel, "input": "ping", "voice": "alloy"}
-			}
-		case "视频":
-			if strings.Contains(strings.ToLower(chCopy.BaseURL), "volces") || strings.Contains(strings.ToLower(upstreamModel), "seedance") {
-				relPath = "/api/v3/contents/generations/tasks"
-				payload = map[string]any{
-					"model":      upstreamModel,
-					"content":    []map[string]any{{"type": "text", "text": "calm ocean waves"}},
-					"resolution": "480p",
-					"duration":   5,
-				}
-			} else {
-				relPath = "/v1/video/generations"
-				payload = map[string]any{"model": upstreamModel, "prompt": "calm ocean waves", "resolution": "480p", "duration": 5}
-			}
+	} else if s.forwardResolver != nil {
+		if fwd, ferr := s.forwardResolver.ResolveForModel(ctx, s.db, targetModel, typeName, entryPath); ferr == nil && fwd != nil {
+			resolvedFwd = fwd
 		}
 	}
+	if resolvedFwd == nil && (typeName == "视频" || typeName == "封装") {
+		resolvedFwd = forward.InferVideoForwardFromBaseURL(chCopy.BaseURL)
+	}
+
+	relPath, authKind, payload := buildProbePayloadAndRoute(typeName, upstreamModel, scenario, chCopy.BaseURL, resolvedFwd)
 	if len(req.CustomBody) > 0 {
-		payload = map[string]any{}
-		for k, v := range req.CustomBody {
-			payload[k] = v
-		}
-		if _, exists := payload["model"]; !exists {
+		payload = deepMergeProbeMap(payload, req.CustomBody)
+		if _, exists := payload["model"]; !exists && scenario != "gemini_native" {
 			payload["model"] = upstreamModel
 		}
 	}
-	if entryPath == "" {
-		entryPath = relPath
+
+	var matchedRule gin.H
+	var cascadePreflight gin.H
+	if resolvedFwd != nil {
+		ruleCat := typeName
+		if explicitRule != nil && explicitRule.Category != "" {
+			ruleCat = explicitRule.Category
+		}
+		matchedRule = gin.H{
+			"id":             resolvedFwd.RuleID,
+			"eid":            resolvedFwd.EID,
+			"name":           resolvedFwd.RuleName,
+			"category":       ruleCat,
+			"target_type":    cmp.Or(resolvedFwd.TargetType, chCopy.Provider, "openai"),
+			"upstream_path":  cmp.Or(resolvedFwd.UpstreamPath, relPath),
+			"auth_type":      cmp.Or(resolvedFwd.AuthType, authKind),
+			"is_cascade":     resolvedFwd.IsCascade,
+			"cascade_engine": resolvedFwd.CascadeEngine,
+			"asset_convert":  resolvedFwd.AssetConvert,
+			"fast_response":  resolvedFwd.FastResponse,
+		}
+		if resolvedFwd.IsCascade {
+			cascadePreflight = gin.H{
+				"engine":      cmp.Or(resolvedFwd.CascadeEngine, "cascade"),
+				"ready":       true,
+				"message":     fmt.Sprintf("已命中级联规则 %s，支持多分辨率超分与倍率换算", cmp.Or(resolvedFwd.EID, resolvedFwd.RuleName)),
+				"crop_480p":   resolvedFwd.Crop480p,
+				"crop_timing": cmp.Or(resolvedFwd.CropTiming, "before_enhance"),
+			}
+		}
+	} else {
+		matchedRule = gin.H{
+			"target_type":   cmp.Or(chCopy.Provider, "openai"),
+			"upstream_path": relPath,
+			"auth_type":     authKind,
+			"category":      typeName,
+		}
+	}
+
+	baseTrim := strings.TrimRight(chCopy.BaseURL, "/")
+	targetURL := joinProbeBaseAndPath(baseTrim, relPath)
+
+	mappingDesc := "未配置模型重命名映射，直通上游模型名"
+	if upstreamModel != targetModel {
+		mappingDesc = fmt.Sprintf("命中渠道映射：%s ➞ %s", targetModel, upstreamModel)
+	}
+	ruleDesc := fmt.Sprintf("默认协议 %s · 鉴权 %s · 路径 %s", cmp.Or(chCopy.Provider, "openai"), authKind, relPath)
+	if resolvedFwd != nil && resolvedFwd.RuleName != "" {
+		ruleDesc = fmt.Sprintf("命中规则 [%s] %s (%s / %s) · %s ➞ %s",
+			resolvedFwd.EID, resolvedFwd.RuleName, cmp.Or(resolvedFwd.TargetType, "openai"), cmp.Or(resolvedFwd.AuthType, authKind), entryPath, relPath)
+	}
+	traceSteps := []gin.H{
+		{
+			"step":   1,
+			"stage":  "channel_route",
+			"title":  "渠道与上游节点解析",
+			"detail": fmt.Sprintf("%s · BaseURL: %s", upstreamSource, baseTrim),
+			"status": "pass",
+		},
+		{
+			"step":   2,
+			"stage":  "model_mapping",
+			"title":  "模型类型与别名映射",
+			"detail": fmt.Sprintf("分类: %s · %s", typeName, mappingDesc),
+			"status": "pass",
+		},
+		{
+			"step":   3,
+			"stage":  "forward_rule",
+			"title":  "转发协议与路径重写",
+			"detail": ruleDesc,
+			"status": "pass",
+		},
+		{
+			"step":   4,
+			"stage":  "request_build",
+			"title":  "场景报文组装",
+			"detail": fmt.Sprintf("场景: %s · 目标端点: %s", scenario, targetURL),
+			"status": "pass",
+		},
+	}
+
+	bodyBytes, _ := json.Marshal(payload)
+	buildCurl := func() string {
+		var authHdr string
+		switch authKind {
+		case "anthropic":
+			authHdr = `-H "x-api-key: sk-****" -H "anthropic-version: 2023-06-01"`
+		case "gemini":
+			authHdr = `-H "x-goog-api-key: sk-****"`
+		default:
+			authHdr = `-H "Authorization: Bearer sk-****"`
+		}
+		return fmt.Sprintf(`curl -X POST %q -H "Content-Type: application/json" %s -d '%s'`, targetURL, authHdr, string(bodyBytes))
 	}
 
 	credPlain := s.decryptConfigSecret(chCopy.CredentialEnc)
 	if credPlain == "" || credPlain == "placeholder-key" {
+		traceSteps = append(traceSteps, gin.H{
+			"step":   5,
+			"stage":  "upstream_response",
+			"title":  "上游凭证校验失败",
+			"detail": "当前渠道或子渠道未配置有效的上游 API Key",
+			"status": "error",
+		})
 		c.JSON(http.StatusOK, gin.H{
-			"success":      false,
-			"err_msg":      "当前渠道或子渠道未配置有效的上游 API Key",
-			"latency":      0,
-			"status":       0,
-			"entry_path":   entryPath,
-			"scenario":     scenario,
-			"matched_rule": matchedRule,
-			"request_data": payload,
+			"success":           false,
+			"err_msg":           "当前渠道或子渠道未配置有效的上游 API Key",
+			"latency":           0,
+			"status":            0,
+			"entry_path":        entryPath,
+			"upstream_url":      targetURL,
+			"upstream_model":    upstreamModel,
+			"category":          typeName,
+			"scenario":          scenario,
+			"matched_rule":      matchedRule,
+			"cascade_preflight": cascadePreflight,
+			"trace_steps":       traceSteps,
+			"request_data":      payload,
+			"curl_command":      buildCurl(),
 		})
 		return
 	}
 
-	if scenario == "default" && typeName == "聊天" && len(req.CustomBody) == 0 && s.upstreamHTTP == nil {
-		res := s.relay.TestChannel(ctx, &chCopy, upstreamModel)
-		targetURL := strings.TrimRight(chCopy.BaseURL, "/") + "/chat/completions"
-		bodyJSON, _ := json.Marshal(payload)
-		curlCmd := fmt.Sprintf(`curl -X POST %q -H "Content-Type: application/json" -H "Authorization: Bearer sk-****" -d '%s'`, targetURL, string(bodyJSON))
-		c.JSON(http.StatusOK, gin.H{
-			"success":      res.OK,
-			"err_msg":      res.Message,
-			"latency":      res.LatencyMs,
-			"status":       res.Status,
-			"entry_path":   entryPath,
-			"scenario":     scenario,
-			"matched_rule": matchedRule,
-			"request_data": payload,
-			"response_data": gin.H{
-				"ok":         res.OK,
-				"status":     res.Status,
-				"latency_ms": res.LatencyMs,
-				"message":    res.Message,
-			},
-			"curl_command": curlCmd,
-		})
-		return
-	}
-
-	baseTrim := strings.TrimRight(chCopy.BaseURL, "/")
-	targetURL := baseTrim + relPath
-	if strings.HasSuffix(baseTrim, "/v1") && strings.HasPrefix(relPath, "/v1/") {
-		targetURL = baseTrim + strings.TrimPrefix(relPath, "/v1")
-	} else if strings.HasSuffix(baseTrim, "/v1beta") && strings.HasPrefix(relPath, "/v1beta/") {
-		targetURL = baseTrim + strings.TrimPrefix(relPath, "/v1beta")
-	} else if strings.HasSuffix(baseTrim, "/api/v3") && strings.HasPrefix(relPath, "/api/v3/") {
-		targetURL = baseTrim + strings.TrimPrefix(relPath, "/api/v3")
-	}
-
-	bodyBytes, _ := json.Marshal(payload)
 	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	upReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
@@ -1367,43 +1864,151 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 	resp, doErr := s.upstreamHTTPClient().Do(upReq)
 	latency := time.Since(t0).Milliseconds()
 	if doErr != nil {
+		traceSteps = append(traceSteps, gin.H{
+			"step":   5,
+			"stage":  "upstream_response",
+			"title":  "上游网络请求异常",
+			"detail": fmt.Sprintf("耗时 %dms · %s", latency, doErr.Error()),
+			"status": "error",
+		})
 		c.JSON(http.StatusOK, gin.H{
-			"success":      false,
-			"err_msg":      "upstream unreachable: " + doErr.Error(),
-			"latency":      latency,
-			"status":       0,
-			"entry_path":   entryPath,
-			"scenario":     scenario,
-			"matched_rule": matchedRule,
-			"request_data": payload,
+			"success":           false,
+			"err_msg":           "upstream unreachable: " + doErr.Error(),
+			"latency":           latency,
+			"status":            0,
+			"entry_path":        entryPath,
+			"upstream_url":      targetURL,
+			"upstream_model":    upstreamModel,
+			"category":          typeName,
+			"scenario":          scenario,
+			"matched_rule":      matchedRule,
+			"cascade_preflight": cascadePreflight,
+			"trace_steps":       traceSteps,
+			"request_data":      payload,
+			"response_data": gin.H{
+				"_upstream_status": 0,
+				"_upstream_error":  gin.H{"connection_error": doErr.Error()},
+			},
+			"curl_command": buildCurl(),
 		})
 		return
 	}
 	defer resp.Body.Close()
 	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
-	var parsedResp any
-	if json.Unmarshal(respBytes, &parsedResp) != nil {
-		parsedResp = string(respBytes)
-	}
+	rawText := string(respBytes)
 	okResp := resp.StatusCode >= 200 && resp.StatusCode < 300
+	var parsedResp any
+	if okResp {
+		isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") ||
+			strings.Contains(rawText, "\ndata:") || strings.HasPrefix(strings.TrimSpace(rawText), "data:")
+		if isSSE {
+			if sseObj, ok := unpackProbeSSEResponse(rawText); ok {
+				parsedResp = sseObj
+			}
+		}
+		if parsedResp == nil {
+			if json.Unmarshal(respBytes, &parsedResp) != nil {
+				preview := rawText
+				if len(preview) > 500 {
+					preview = preview[:500]
+				}
+				parsedResp = gin.H{"status": "success", "raw": preview}
+			}
+		}
+	} else {
+		var errBody any
+		if json.Unmarshal(respBytes, &errBody) != nil {
+			errBody = gin.H{"raw_error": strings.TrimSpace(rawText)}
+		}
+		parsedResp = gin.H{
+			"_upstream_status": resp.StatusCode,
+			"_upstream_error":  errBody,
+		}
+	}
+
 	errMsg := ""
+	respTraceDetail := fmt.Sprintf("HTTP %d · 耗时 %dms", resp.StatusCode, latency)
+	respTraceStatus := "pass"
+	taskID := ""
 	if !okResp {
-		errMsg = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+		respTraceStatus = "error"
+		errMsg = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(rawText))
 		if len(errMsg) > 300 {
 			errMsg = errMsg[:300]
 		}
+		respTraceDetail = fmt.Sprintf("HTTP %d 失败 · 耗时 %dms", resp.StatusCode, latency)
+	} else if tid := extractProbeTaskID(parsedResp); tid != "" && (typeName == "视频" || typeName == "图片" || typeName == "封装") {
+		taskID = tid
+		respTraceDetail = fmt.Sprintf("HTTP %d · 耗时 %dms · 异步任务 ID: %s", resp.StatusCode, latency, taskID)
+	} else if sseMap, ok := parsedResp.(map[string]any); ok && sseMap["stream"] == true {
+		respTraceDetail = fmt.Sprintf("HTTP %d · 耗时 %dms · SSE 流式聚合 %v 帧", resp.StatusCode, latency, sseMap["chunk_count"])
 	}
-	curlCmd := fmt.Sprintf(`curl -X POST %q -H "Content-Type: application/json" -H "Authorization: Bearer sk-****" -d '%s'`, targetURL, string(bodyBytes))
+	traceSteps = append(traceSteps, gin.H{
+		"step":   5,
+		"stage":  "upstream_response",
+		"title":  "上游响应与解包",
+		"detail": respTraceDetail,
+		"status": respTraceStatus,
+	})
+
+	// Align with tkeapi: for async video/image tasks that return a pending task_id,
+	// poll upstream until terminal state so the final result (e.g. video_url) is displayed.
+	initStatus := normalizeProbeTaskStatus(extractProbeTaskStatus(parsedResp))
+	shouldPoll := okResp && taskID != "" && (typeName == "视频" || typeName == "图片" || typeName == "封装") &&
+		initStatus != "succeeded" && initStatus != "failed" && !probeHasTerminalMediaPayload(parsedResp)
+	if shouldPoll {
+		pollPath := resolveProbePollPath(relPath, upstreamModel, taskID, resolvedFwd)
+		pollURL := joinProbeBaseAndPath(baseTrim, pollPath)
+		polledResp, termStatus, attempts, pollErr := s.pollProbeAsyncTask(ctx, pollURL, authKind, credPlain)
+		latency = time.Since(t0).Milliseconds()
+		if polledResp != nil {
+			parsedResp = polledResp
+		}
+		switch termStatus {
+		case "succeeded":
+			traceSteps = append(traceSteps, gin.H{
+				"step":   6,
+				"stage":  "task_poll",
+				"title":  "异步任务轮询终态",
+				"detail": fmt.Sprintf("任务 %s 执行成功 · 轮询 %d 次 · 总耗时 %dms · 轮询路径 %s", taskID, attempts, latency, pollPath),
+				"status": "pass",
+			})
+		case "failed":
+			okResp = false
+			errMsg = cmp.Or(pollErr, "异步任务执行失败")
+			traceSteps = append(traceSteps, gin.H{
+				"step":   6,
+				"stage":  "task_poll",
+				"title":  "异步任务轮询终态",
+				"detail": fmt.Sprintf("任务 %s 失败 (%s) · 轮询 %d 次 · 总耗时 %dms", taskID, errMsg, attempts, latency),
+				"status": "error",
+			})
+		default:
+			traceSteps = append(traceSteps, gin.H{
+				"step":   6,
+				"stage":  "task_poll",
+				"title":  "异步任务轮询状态",
+				"detail": fmt.Sprintf("任务 %s 结束态=%s (%s) · 轮询 %d 次 · 总耗时 %dms", taskID, termStatus, pollErr, attempts, latency),
+				"status": "warn",
+			})
+		}
+	}
+
 	c.JSON(http.StatusOK, gin.H{
-		"success":       okResp,
-		"err_msg":       errMsg,
-		"latency":       latency,
-		"status":        resp.StatusCode,
-		"entry_path":    entryPath,
-		"scenario":      scenario,
-		"matched_rule":  matchedRule,
-		"request_data":  payload,
-		"response_data": parsedResp,
-		"curl_command":  curlCmd,
+		"success":           okResp,
+		"err_msg":           errMsg,
+		"latency":           latency,
+		"status":            resp.StatusCode,
+		"entry_path":        entryPath,
+		"upstream_url":      targetURL,
+		"upstream_model":    upstreamModel,
+		"category":          typeName,
+		"scenario":          scenario,
+		"matched_rule":      matchedRule,
+		"cascade_preflight": cascadePreflight,
+		"trace_steps":       traceSteps,
+		"request_data":      payload,
+		"response_data":     parsedResp,
+		"curl_command":      buildCurl(),
 	})
 }

@@ -49,7 +49,17 @@ interface TestResult {
     crop_timing?: string;
   };
   entry_path?: string;
+  upstream_url?: string;
+  upstream_model?: string;
+  category?: string;
   scenario?: string;
+  trace_steps?: Array<{
+    step: number;
+    stage: string;
+    title: string;
+    detail: string;
+    status: 'pass' | 'error' | 'warn' | 'normal';
+  }>;
 }
 
 const SCENARIO_LABELS: Record<string, string> = {
@@ -159,16 +169,17 @@ const ChannelTest: React.FC = () => {
     useEffect(() => {
         const fetchChannelData = async () => {
             try {
-                // Parallel fetch resources needed for UI mappings
-                const [channelResp, modelsResp, configsResp, rulesResp] = await Promise.all([
+                // Parallel fetch resources needed for UI mappings (including both listed & repository models)
+                const [channelResp, modelsResp, libraryResp, configsResp, rulesResp] = await Promise.all([
                     request.get('/channels') as unknown as Promise<{ data: Channel[] }>,
                     request.get('/models') as unknown as Promise<{ data: any[] }>,
+                    request.get('/models', { params: { source: 'library' } }).catch(() => ({ data: [] })) as unknown as Promise<{ data: any[] }>,
                     request.get('/channel-configs') as unknown as Promise<{ data: any[] }>,
                     request.get('/forward-rules') as unknown as Promise<any[]>
                 ]);
                 
                 const modMap: Record<string, any> = {};
-                modelsResp.data.forEach(m => { 
+                [...(libraryResp?.data || []), ...(modelsResp?.data || [])].forEach(m => { 
                     modMap[String(m.model_id)] = m; 
                     if (m.mid) {
                         modMap[String(m.mid)] = m;
@@ -283,7 +294,7 @@ const ChannelTest: React.FC = () => {
                 custom_body: custom_body,
             };
             if (subChannelId) payload.sub_channel_id = subChannelId;
-            const resp = await (request.post(`/channels/${channelId}/test`, payload) as unknown as Promise<{ 
+            const resp = await (request.post(`/channels/${channelId}/test`, payload, { timeout: 210000 }) as unknown as Promise<{ 
                 success: boolean; 
                 err_msg?: string; 
                 latency?: number; 
@@ -293,7 +304,11 @@ const ChannelTest: React.FC = () => {
                 matched_rule?: any;
                 cascade_preflight?: any;
                 entry_path?: string;
+                upstream_url?: string;
+                upstream_model?: string;
+                category?: string;
                 scenario?: string;
+                trace_steps?: any[];
             }>);
             if (resp.success) {
                 setTestStatuses(prev => ({ 
@@ -307,7 +322,11 @@ const ChannelTest: React.FC = () => {
                         matched_rule: resp.matched_rule,
                         cascade_preflight: resp.cascade_preflight,
                         entry_path: resp.entry_path,
+                        upstream_url: resp.upstream_url,
+                        upstream_model: resp.upstream_model,
+                        category: resp.category,
                         scenario: resp.scenario,
+                        trace_steps: resp.trace_steps,
                         timestamp: new Date().toISOString() 
                     } 
                 }));
@@ -324,7 +343,11 @@ const ChannelTest: React.FC = () => {
                         matched_rule: resp.matched_rule,
                         cascade_preflight: resp.cascade_preflight,
                         entry_path: resp.entry_path,
+                        upstream_url: resp.upstream_url,
+                        upstream_model: resp.upstream_model,
+                        category: resp.category,
                         scenario: resp.scenario,
+                        trace_steps: resp.trace_steps,
                         timestamp: new Date().toISOString() 
                     } 
                 }));
@@ -447,17 +470,21 @@ const ChannelTest: React.FC = () => {
                             pagination={false}
                             scroll={{ x: 'max-content', y: 'calc(100vh - 350px)' }}
                             onRow={(record) => {
+                                const isActiveRow = !isHaMode && activeModelLog === record.model;
                                 return {
                                     onClick: () => {
-                                        if (isHaMode) {
-                                            if (subChannels.length > 0) {
-                                                setActiveModelLog(`${record.model}_${subChannels[0].id}`);
-                                            }
+                                        if (isHaMode && subChannels.length > 0) {
+                                            setActiveModelLog(`${record.model}_${subChannels[0].id}`);
                                         } else {
                                             setActiveModelLog(record.model);
                                         }
                                     },
-                                    style: { cursor: 'pointer' }
+                                    style: {
+                                        cursor: 'pointer',
+                                        background: isActiveRow
+                                            ? (_isLight ? 'rgba(22, 119, 255, 0.08)' : 'rgba(22, 119, 255, 0.16)')
+                                            : undefined,
+                                    }
                                 };
                             }}
                             rowSelection={{
@@ -639,7 +666,7 @@ const ChannelTest: React.FC = () => {
                                                             placeholder="选择转发规则"
                                                             value={curRuleId || undefined}
                                                             onChange={(val) => {
-                                                                setSelectedRules({ ...selectedRules, [record.model]: val });
+                                                                setSelectedRules(prev => ({ ...prev, [record.model]: val }));
                                                                 const nextCat = resolveTestCategory(gModel, record.model, val ? forwardRules[val]?.category : undefined);
                                                                 const nextScenarios = getAvailableScenarios(nextCat);
                                                                 if (!nextScenarios.some(s => s.value === selectedScenarios[record.model])) {
@@ -658,7 +685,7 @@ const ChannelTest: React.FC = () => {
                                                         style={{ minWidth: 140 }}
                                                         placeholder="场景预设"
                                                         value={selectedScenarios[record.model] || 'default'}
-                                                        onChange={(val) => setSelectedScenarios({ ...selectedScenarios, [record.model]: val })}
+                                                        onChange={(val) => setSelectedScenarios(prev => ({ ...prev, [record.model]: val }))}
                                                         options={scenarioOptions}
                                                         onClick={(e) => e.stopPropagation()}
                                                     />
@@ -706,7 +733,7 @@ const ChannelTest: React.FC = () => {
 
                 {/* Right Panel: Data Layout Rendering */}
                 <Col xs={24} lg={12} xl={10}>
-                    <Card size="small" title={activeModelLog ? `链路解包跟踪 - ${displayLogTarget}${displaySubChannelName}` : '链路解包跟踪'}>
+                    <Card size="small" title={activeModelLog ? `链路解包跟踪 - ${globalModels[String(displayLogTarget)]?.model_id || displayLogTarget}${displaySubChannelName}` : '链路解包跟踪'}>
                         {!activeModelLog ? (
                             <div style={{ padding: 40, textAlign: 'center', color: '#666', display: 'flex', flexDirection: 'column', justifyContent: 'center', height: 'calc(100vh - 350px)' }}>
                                 <div style={{ fontSize: 16, marginBottom: 12 }}>等待查看底层链路</div>
@@ -760,6 +787,28 @@ const ChannelTest: React.FC = () => {
                                                 {activeLogData.scenario && (
                                                     <Tag color="green">场景: {SCENARIO_LABELS[activeLogData.scenario] || activeLogData.scenario}</Tag>
                                                 )}
+                                            </div>
+                                        )}
+
+                                        {/* 链路解包分步跟踪 */}
+                                        {Array.isArray(activeLogData.trace_steps) && activeLogData.trace_steps.length > 0 && (
+                                            <div style={{ marginBottom: 14, padding: '10px 12px', borderRadius: 6, background: '#252526', border: '1px solid #333' }}>
+                                                <div style={{ color: '#4ec9b0', fontSize: 12, fontWeight: 600, marginBottom: 8 }}>
+                                                    ### [TRACE] 全链路解包跟踪 ({activeLogData.category || '聊天'}) ###
+                                                </div>
+                                                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                                    {activeLogData.trace_steps.map((st) => (
+                                                        <div key={st.step} style={{ display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 12 }}>
+                                                            <span style={{ color: st.status === 'error' ? '#ff7875' : '#73d13d', fontWeight: 700, flexShrink: 0 }}>
+                                                                [{st.step}] {st.status === 'error' ? '✗' : '✓'}
+                                                            </span>
+                                                            <div style={{ minWidth: 0 }}>
+                                                                <span style={{ color: '#9cdcfe', fontWeight: 600 }}>{st.title}: </span>
+                                                                <span style={{ color: '#d4d4d4', wordBreak: 'break-all' }}>{st.detail}</span>
+                                                            </div>
+                                                        </div>
+                                                    ))}
+                                                </div>
                                             </div>
                                         )}
 

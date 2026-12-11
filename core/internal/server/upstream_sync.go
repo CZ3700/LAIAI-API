@@ -285,8 +285,8 @@ func (s *Server) upstreamHTTPClient() *http.Client {
 	if s.upstreamHTTP != nil {
 		return s.upstreamHTTP
 	}
-	allowPrivate := false
-	if s.db != nil {
+	allowPrivate := relay.ByokAllowPrivateForTest
+	if !allowPrivate && s.db != nil {
 		allowPrivate = relay.AllowPrivateFromDB(s.db)
 	}
 	// The dial guard must see the resolved target, including on redirects.

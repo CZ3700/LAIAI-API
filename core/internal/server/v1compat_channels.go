@@ -15,6 +15,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/forward"
+	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"github.com/shopspring/decimal"
@@ -1649,12 +1651,15 @@ func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 		CustomUpstreamRate *float64 `json:"custom_upstream_rate"`
 		SimulatedTime      string   `json:"simulated_time"`
 		MockUserBalance    *float64 `json:"mock_user_balance"`
-		Usage              struct {
-			PromptTokens     int64 `json:"prompt_tokens"`
-			CompletionTokens int64 `json:"completion_tokens"`
-			CachedTokens     int64 `json:"cached_tokens"`
-			CacheWriteTokens int64 `json:"cache_write_tokens"`
-			AudioTokens      int64 `json:"audio_tokens"`
+		Usage struct {
+			PromptTokens      int64 `json:"prompt_tokens"`
+			CompletionTokens  int64 `json:"completion_tokens"`
+			CachedTokens      int64 `json:"cached_tokens"`
+			CacheWriteTokens  int64 `json:"cache_write_tokens"`
+			AudioTokens       int64 `json:"audio_tokens"`
+			AudioCachedTokens int64 `json:"audio_cached_tokens"`
+			ImageTokens       int64 `json:"image_tokens"`
+			OutputImageTokens int64 `json:"output_image_tokens"`
 		} `json:"usage"`
 		Features struct {
 			WebSearch       int64    `json:"web_search"`
@@ -1662,6 +1667,8 @@ func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 			DurationSeconds *float64 `json:"duration_seconds"`
 			ImageCount      *int64   `json:"image_count"`
 			Size            string   `json:"size"`
+			Quality         string   `json:"quality"`
+			HasVideo        *bool    `json:"has_video"`
 			TextCharacters  *int64   `json:"text_characters"`
 		} `json:"features"`
 	}
@@ -1713,12 +1720,12 @@ func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 	if !upstreamRateDec.IsPositive() {
 		upstreamRateDec = decimal.NewFromInt(1)
 	}
-	if req.CustomUpstreamRate != nil && *req.CustomUpstreamRate >= 0 {
-		upstreamName = "自定义上游 (手动指定倍率)"
-		upstreamRateDec = decimal.NewFromFloat(*req.CustomUpstreamRate)
-	} else if req.SubChannelID != nil && *req.SubChannelID > 0 {
+	var activeSubID *uint64
+	if req.SubChannelID != nil && *req.SubChannelID > 0 {
 		for _, sub := range subs {
 			if sub.ID == *req.SubChannelID {
+				sid := sub.ID
+				activeSubID = &sid
 				upstreamName = "HA子渠道: " + sub.Name
 				if sub.Rate > 0 {
 					upstreamRateDec = decimal.NewFromFloat(sub.Rate)
@@ -1727,32 +1734,55 @@ func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 			}
 		}
 	} else if len(subs) > 0 {
+		sid := subs[0].ID
+		activeSubID = &sid
 		upstreamName = "HA子渠道(默认首项): " + subs[0].Name
 		if subs[0].Rate > 0 {
 			upstreamRateDec = decimal.NewFromFloat(subs[0].Rate)
 		}
 	} else if primary != nil {
+		pid := primary.ID
+		activeSubID = &pid
 		upstreamName = "上游预设: " + primary.Name
 		if primary.Rate > 0 {
 			upstreamRateDec = decimal.NewFromFloat(primary.Rate)
 		}
 	}
-
-	resolvedModel := ch.UpstreamModel(reqModel)
-	mappingHit := resolvedModel != reqModel
-	mappingSource := "未启用模型映射"
-	if mappingHit {
-		mappingSource = "精确匹配"
+	if req.CustomUpstreamRate != nil && *req.CustomUpstreamRate >= 0 {
+		upstreamName += " (手动指定倍率)"
+		upstreamRateDec = decimal.NewFromFloat(*req.CustomUpstreamRate)
 	}
 
 	var binding pricing.ModelRuleBinding
 	hasBinding := rdb.Where("model = ?", reqModel).First(&binding).Error == nil
+	extMap := s.loadV1ModelExtMap()
+	targetMid := cmp.Or(binding.Mid, extMap[reqModel].Mid, strings.TrimSpace(req.Model))
+	resolvedModel := resolveChannelUpstreamModelWithMeta(meta, &ch, activeSubID, reqModel, targetMid)
+	mappingHit := resolvedModel != reqModel
+	mappingSource := "无映射(直通模型名)"
+	if mappingHit {
+		if activeSubID != nil && meta.RawProviderType == "high_availability_group" {
+			mappingSource = "高可用子渠道模型映射(精确匹配)"
+		} else {
+			mappingSource = "渠道模型映射(精确匹配)"
+		}
+	}
+
 	if !hasBinding && resolvedModel != reqModel {
 		hasBinding = rdb.Where("model = ?", resolvedModel).First(&binding).Error == nil
 	}
 
 	var rule *pricing.BillingRule
-	if hasBinding && binding.BillingRuleID > 0 {
+	var cmOverride relay.ChannelModelMeta
+	if err := rdb.Table("channel_models").Select("billing_rule_id").
+		Where("channel_id = ? AND model = ? AND enabled = 1 AND billing_rule_id > 0", ch.ID, reqModel).
+		First(&cmOverride).Error; err == nil && cmOverride.BillingRuleID > 0 {
+		var r pricing.BillingRule
+		if rdb.Where("id = ?", cmOverride.BillingRuleID).First(&r).Error == nil {
+			rule = &r
+		}
+	}
+	if rule == nil && hasBinding && binding.BillingRuleID > 0 {
 		var r pricing.BillingRule
 		if rdb.Where("id = ?", binding.BillingRuleID).First(&r).Error == nil {
 			rule = &r
@@ -1760,16 +1790,49 @@ func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 	}
 
 	levelDisc := decimal.NewFromInt(1)
-	if req.UserLevelID != nil && *req.UserLevelID > 0 {
-		var ratios []GroupRatio
-		_ = rdb.Order("name").Find(&ratios).Error
+	identityDesc := "默认标准用户 (1.0x)"
+	var resolvedBalanceDec *decimal.Decimal
+	if rawUID := strings.TrimSpace(req.UserID); rawUID != "" {
+		var u identity.User
+		var uErr error
+		if numUID, perr := strconv.ParseUint(rawUID, 10, 64); perr == nil && numUID > 0 {
+			uErr = rdb.Where("id = ?", numUID).First(&u).Error
+		} else {
+			low := strings.ToLower(rawUID)
+			uErr = rdb.Where("email_canonical = ? OR LOWER(display_name) = ?", low, low).First(&u).Error
+		}
+		if uErr == nil && u.ID > 0 {
+			grpName := "default"
+			var gr GroupRatio
+			if rdb.Where("name = ?", grpName).First(&gr).Error == nil && gr.Ratio.IsPositive() {
+				levelDisc = gr.Ratio
+			}
+			var bal decimal.Decimal
+			if rdb.Model(&ledger.Account{}).Where("type = ? AND owner_id = ?", ledger.AccountUserCredit, u.ID).
+				Select("COALESCE(SUM(posted_balance), 0)").Scan(&bal).Error == nil {
+				resolvedBalanceDec = &bal
+			}
+			identityDesc = fmt.Sprintf("真实用户 %s (分组: %s, 折扣: %sx)", cmp.Or(u.DisplayName, u.Email, rawUID), grpName, levelDisc.String())
+		}
+	} else if req.UserLevelID != nil && *req.UserLevelID > 0 {
+		groups, gerr := s.listServiceGroupsWithFallback(ctx)
+		if gerr != nil {
+			var ratios []GroupRatio
+			_ = rdb.Order("name ASC").Find(&ratios).Error
+			for _, r := range ratios {
+				groups = append(groups, ServiceGroup{Name: r.Name, DisplayName: r.Name, Ratio: r.Ratio})
+			}
+		}
+		slices.SortFunc(groups, func(a, b ServiceGroup) int { return cmp.Compare(a.Name, b.Name) })
 		idx := int(*req.UserLevelID) - 1
-		if idx >= 0 && idx < len(ratios) && ratios[idx].Ratio.IsPositive() {
-			levelDisc = ratios[idx].Ratio
+		if idx >= 0 && idx < len(groups) && groups[idx].Ratio.IsPositive() {
+			levelDisc = groups[idx].Ratio
+			identityDesc = fmt.Sprintf("用户等级: %s (折扣: %sx)", cmp.Or(groups[idx].DisplayName, groups[idx].Name), levelDisc.String())
 		}
 	}
 	if req.CustomDiscount != nil && *req.CustomDiscount >= 0 {
 		levelDisc = decimal.NewFromFloat(*req.CustomDiscount)
+		identityDesc += fmt.Sprintf(" [手动折率: %sx]", levelDisc.String())
 	}
 
 	modelDisc := decimal.NewFromInt(1)
@@ -1790,25 +1853,32 @@ func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 	cstLoc := time.FixedZone("CST", 8*3600)
 	simTime := s.now().In(cstLoc)
 	if rawT := strings.TrimSpace(req.SimulatedTime); rawT != "" {
-		layout := "15:04:05"
-		if len(rawT) == 5 {
-			layout = "15:04"
-		}
-		if parsed, err := time.ParseInLocation(layout, rawT, cstLoc); err == nil {
-			simTime = time.Date(simTime.Year(), simTime.Month(), simTime.Day(), parsed.Hour(), parsed.Minute(), parsed.Second(), 0, cstLoc)
+		for _, layout := range []string{time.RFC3339, "2006-01-02 15:04:05", "2006-01-02 15:04", "15:04:05", "15:04"} {
+			if parsed, err := time.ParseInLocation(layout, rawT, cstLoc); err == nil {
+				if layout == "15:04:05" || layout == "15:04" {
+					simTime = time.Date(simTime.Year(), simTime.Month(), simTime.Day(), parsed.Hour(), parsed.Minute(), parsed.Second(), 0, cstLoc)
+				} else {
+					simTime = parsed.In(cstLoc)
+				}
+				break
+			}
 		}
 	}
 	timeMult := pricing.ResolveTimeMultiplierAt(rule, simTime, cstLoc)
 
 	ut := pricing.UsageTokens{
-		Prompt:        req.Usage.PromptTokens,
-		Completion:    req.Usage.CompletionTokens,
-		Total:         req.Usage.PromptTokens + req.Usage.CompletionTokens,
-		Cached:        req.Usage.CachedTokens,
-		CacheWrite:    req.Usage.CacheWriteTokens,
-		CacheCreation: req.Usage.CacheWriteTokens,
-		AudioTokens:   req.Usage.AudioTokens,
-		WebSearch:     req.Features.WebSearch,
+		Prompt:            req.Usage.PromptTokens,
+		Completion:        req.Usage.CompletionTokens,
+		Total:             req.Usage.PromptTokens + req.Usage.CompletionTokens,
+		HasTotalTokens:    true,
+		Cached:            req.Usage.CachedTokens,
+		CacheWrite:        req.Usage.CacheWriteTokens,
+		CacheCreation:     req.Usage.CacheWriteTokens,
+		AudioTokens:       req.Usage.AudioTokens,
+		AudioCachedTokens: req.Usage.AudioCachedTokens,
+		ImageTokens:       req.Usage.ImageTokens,
+		OutputImageTokens: req.Usage.OutputImageTokens,
+		WebSearch:         req.Features.WebSearch,
 	}
 	cascadeMul := 1.0
 	cascadeNote := ""
@@ -1821,10 +1891,15 @@ func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 		}
 	}
 	featNoTime := pricing.ExtractedFeatures{
+		HasAudio:   req.Usage.AudioTokens > 0 || req.Features.TextCharacters != nil,
 		Resolution: req.Features.Resolution,
-		Size:       req.Features.Size,
+		Size:       cmp.Or(req.Features.Size, req.Features.Resolution),
+		Quality:    req.Features.Quality,
 		ImageCount: req.Features.ImageCount,
 		WebSearch:  func() *int64 { v := req.Features.WebSearch; return &v }(),
+	}
+	if req.Features.HasVideo != nil && *req.Features.HasVideo {
+		featNoTime.HasVideo = true
 	}
 	if req.Features.DurationSeconds != nil {
 		d := decimal.NewFromFloat(*req.Features.DurationSeconds)
@@ -1841,9 +1916,33 @@ func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 	baseCostDec = pricing.RoundMoney(baseCostDec)
 	actualCostDec, billDetail := pricing.ComputeCost(rule, ut, effectiveDisc, featWithTime)
 
+	isVideoModel := featNoTime.HasVideo
+	if !isVideoModel && hasBinding && binding.TypeID > 0 {
+		for _, tp := range s.listModelTypesData() {
+			if tp.ID == binding.TypeID && (strings.Contains(tp.Name, "视频") || strings.Contains(tp.Name, "封装")) {
+				isVideoModel = true
+				break
+			}
+		}
+	}
 	preDeductDec := actualCostDec
-	if hasBinding && binding.PreDeduction.IsPositive() && binding.PreDeduction.GreaterThan(preDeductDec) {
-		preDeductDec = pricing.RoundMoney(binding.PreDeduction)
+	preDeductBySecond := false
+	if hasBinding && binding.PreDeduction.IsPositive() {
+		unitPre := binding.PreDeduction
+		if isVideoModel {
+			dur := decimal.NewFromInt(5)
+			if featNoTime.DurationSeconds != nil && featNoTime.DurationSeconds.IsPositive() {
+				dur = *featNoTime.DurationSeconds
+				if dur.LessThan(decimal.NewFromInt(1)) {
+					dur = decimal.NewFromInt(1)
+				}
+			}
+			unitPre = pricing.RoundMoney(unitPre.Mul(dur))
+			preDeductBySecond = true
+		}
+		if unitPre.GreaterThan(preDeductDec) {
+			preDeductDec = pricing.RoundMoney(unitPre)
+		}
 	}
 	refundDec := decimal.Zero
 	addDeductDec := decimal.Zero
@@ -1875,11 +1974,21 @@ func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 	timeMultF, _ := timeMult.Float64()
 	chRateF, _ := ch.UpstreamCostRatio.Float64()
 
+	effectiveBalDec := decimal.NewFromFloat(10.0)
+	if resolvedBalanceDec != nil {
+		effectiveBalDec = *resolvedBalanceDec
+	}
+	if req.MockUserBalance != nil {
+		effectiveBalDec = decimal.NewFromFloat(*req.MockUserBalance)
+	}
+	effBalF, _ := effectiveBalDec.Float64()
+	preBalancePass := !effectiveBalDec.LessThan(preDeductDec)
+
 	var warningMsg string
 	if ch.Status == 0 {
 		warningMsg = "当前渠道处于禁用状态，线上调用将被拦截；此处仅演算理论计费。"
-	} else if req.MockUserBalance != nil && decimal.NewFromFloat(*req.MockUserBalance).LessThan(preDeductDec) {
-		warningMsg = fmt.Sprintf("模拟钱包余额 ($%.4f) 低于预扣冻结 ($%.6f)，线上将被余额不足拦截。", *req.MockUserBalance, preF)
+	} else if !preBalancePass {
+		warningMsg = fmt.Sprintf("钱包余额 ($%.4f) 低于预扣冻结 ($%.6f)，线上将被余额不足拦截。", effBalF, preF)
 	}
 
 	ruleInfo := gin.H{
@@ -1892,20 +2001,33 @@ func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 	if rule != nil {
 		pF, _ := rule.PromptRate.Float64()
 		cF, _ := rule.CompletionRate.Float64()
+		fixF, _ := rule.FixedRate.Float64()
+		cacheF, _ := rule.CachedRate.Float64()
+		cacheWF, _ := rule.ClaudeCacheCreationRate.Float64()
+		durF, _ := rule.DurationRate.Float64()
 		ruleInfo = gin.H{
 			"rule_id":             rule.ID,
 			"rule_name":           rule.Name,
 			"pricing_type":        rule.PricingType,
 			"billing_type":        rule.BillingType,
+			"billing_rule":        rule.BillingRule,
 			"is_default_fallback": false,
 			"rates": gin.H{
-				"prompt_rate":     pF,
-				"completion_rate": cF,
+				"prompt_rate":      pF,
+				"completion_rate":  cF,
+				"fixed_rate":       fixF,
+				"cached_rate":      cacheF,
+				"cache_write_rate": cacheWF,
+				"duration_rate":    durF,
 			},
 		}
 	}
 
 	isLoss := grossProfitDec.IsNegative()
+	var marginWarning string
+	if isLoss {
+		marginWarning = fmt.Sprintf("当前终端收费 $%.6f 低于上游采购成本 $%.6f，单次调用亏损 $%.6f（毛利率 %.2f%%），建议调整渠道倍率或模型保底限价。", actF, upCostF, upCostF-actF, marginF)
+	}
 	floorStatus := "pass"
 	floorDesc := fmt.Sprintf("有效折扣率 %.4fx 未低于保底限价。", discF)
 	if floorClamped {
@@ -1915,6 +2037,16 @@ func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 	marginStatus := "pass"
 	if isLoss {
 		marginStatus = "danger"
+	}
+	preTitle := "请求预冻结检查"
+	if preDeductBySecond {
+		preTitle = "请求预冻结检查 (视频按秒动态预扣)"
+	}
+	preStatus := "pass"
+	preDesc := fmt.Sprintf("余额 $%.4f 覆盖预扣冻结 $%.6f，放行进入上游转发。", effBalF, preF)
+	if !preBalancePass {
+		preStatus = "danger"
+		preDesc = fmt.Sprintf("余额 $%.4f 低于预扣冻结 $%.6f，线上将触发余额不足拦截。", effBalF, preF)
 	}
 
 	trace := []gin.H{
@@ -1929,11 +2061,11 @@ func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 		{
 			"step":        2,
 			"stage":       "pre_deduct",
-			"title":       "请求预冻结检查",
+			"title":       preTitle,
 			"formula":     fmt.Sprintf("预扣冻结: %.6f USD", preF),
-			"description": "进入上游转发前创建账本 Hold 冻结资金。",
+			"description": preDesc,
 			"value":       preF,
-			"status":      "normal",
+			"status":      preStatus,
 		},
 		{
 			"step":        3,
@@ -1949,7 +2081,7 @@ func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 			"stage":       "discount",
 			"title":       "分组与模型折扣折算",
 			"formula":     fmt.Sprintf("有效折扣率 = %.4fx", discF),
-			"description": "合并分组/等级倍率与模型绑定折扣。",
+			"description": identityDesc,
 			"value":       discF,
 			"status":      "normal",
 		},
@@ -2021,12 +2153,13 @@ func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 			"billing_detail_text": billDetail,
 		},
 		"cost_and_margin": gin.H{
-			"upstream_name":  upstreamName,
-			"upstream_rate":  upRateF,
-			"upstream_cost":  upCostF,
-			"gross_profit":   profitF,
-			"margin_percent": marginF,
-			"is_loss_making": isLoss,
+			"upstream_name":   upstreamName,
+			"upstream_rate":   upRateF,
+			"upstream_cost":   upCostF,
+			"gross_profit":    profitF,
+			"margin_percent":  marginF,
+			"is_loss_making":  isLoss,
+			"warning_message": marginWarning,
 		},
 		"warning": warningMsg,
 	})
