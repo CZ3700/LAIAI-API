@@ -502,13 +502,27 @@ func computeDurationCost(
 		}
 
 	case "volc_audio_gen":
+		var pt map[string]json.RawMessage
+		if rawPT, ok := ext["price_table"]; ok {
+			_ = json.Unmarshal(rawPT, &pt)
+		}
+		hasModeInPT := func(target string) bool {
+			for k := range pt {
+				if strings.EqualFold(k, target) {
+					return true
+				}
+			}
+			return false
+		}
 		modeKey := ""
 		for _, cand := range []string{feat.Version, feat.ServiceTier, feat.Quality} {
-			if c := strings.ToLower(strings.TrimSpace(cand)); c != "" {
-				if _, ok := lookupPriceTable(ext, c); ok {
-					modeKey = c
-					break
-				}
+			c := strings.ToLower(strings.TrimSpace(cand))
+			if c == "" {
+				continue
+			}
+			if _, ok := lookupPriceTable(ext, c); ok || hasModeInPT(c) {
+				modeKey = c
+				break
 			}
 		}
 		if modeKey == "" {
@@ -523,17 +537,16 @@ func computeDurationCost(
 		}
 		if tr, ok := lookupPriceTable(ext, modeKey); ok {
 			rate = tr
-		} else if !rate.IsPositive() {
-			if rawPT, ok := ext["price_table"]; ok {
-				var pt map[string]json.RawMessage
-				if json.Unmarshal(rawPT, &pt) == nil {
-					for k, raw := range pt {
-						if d, ok := parseJSONDecimal(raw); ok && d.GreaterThan(rate) {
-							rate = d
-							modeKey = k
-						}
-					}
+		} else if len(pt) > 0 {
+			bestRate := decimal.Zero
+			for k := range pt {
+				if d, ok := lookupPriceTable(ext, k); ok && d.GreaterThan(bestRate) {
+					bestRate = d
+					modeKey = k
 				}
+			}
+			if bestRate.IsPositive() {
+				rate = bestRate
 			}
 		}
 		unitLabel := "秒"
@@ -542,9 +555,13 @@ func computeDurationCost(
 			durInUnit = dur.Div(decimal.NewFromInt(60))
 			unitLabel = "分钟"
 		}
+		modeLabel := "文生音频"
+		if !strings.EqualFold(modeKey, "text") {
+			modeLabel = translateBillingKey(modeKey)
+		}
 		cost := durInUnit.Mul(rate).Mul(discount)
 		return cost, fmt.Sprintf("火山音频生成(%s 单价:%s/%s) -> (%s%s * %s * %s倍率)",
-			modeKey, fmtRate(rate), unitLabel, fmtSec(durInUnit), unitLabel, fmtRate(rate), fmtDiscount(discount))
+			modeLabel, fmtRate(rate), unitLabel, fmtSec(durInUnit), unitLabel, fmtRate(rate), fmtDiscount(discount))
 	}
 
 	cost := dur.Mul(rate).Mul(discount)

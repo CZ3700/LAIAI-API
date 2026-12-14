@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"github.com/laiai/laiai-next/core/internal/server/v1compat"
@@ -824,6 +825,21 @@ func (s *Server) EnsureRoutingNormalizedBackfill(ctx context.Context) error {
 	return nil
 }
 
+// EnsureForwardRulePresetsAndMigrations idempotently ensures preset forward/billing rules exist
+// and runs Seed-Audio 1.5+ forward rule migrations even if earlier billing backfills already ran.
+func (s *Server) EnsureForwardRulePresetsAndMigrations(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	if err := v1compat.EnsurePresetRules(ctx, s.db); err != nil && !v1compat.IsMissingTable(err) {
+		return fmt.Errorf("ensure preset rules: %w", err)
+	}
+	if err := s.backfillSeedAudio15ForwardRule(ctx, s.db); err != nil && !v1compat.IsMissingTable(err) {
+		return err
+	}
+	return nil
+}
+
 // EnsureBillingRulesClassificationBackfill idempotently ensures billing_rules provider_id/type_id columns exist and backfills unclassified rules once.
 func (s *Server) EnsureBillingRulesClassificationBackfill(ctx context.Context) error {
 	if s == nil || s.db == nil {
@@ -842,8 +858,8 @@ func (s *Server) EnsureBillingRulesClassificationBackfill(ctx context.Context) e
 		}
 	}
 
-	if err := v1compat.EnsurePresetRules(ctx, db); err != nil && !v1compat.IsMissingTable(err) {
-		return fmt.Errorf("ensure preset billing rules: %w", err)
+	if err := s.EnsureForwardRulePresetsAndMigrations(ctx); err != nil {
+		return err
 	}
 	if s.getSetting("v1_billing_rules_class_backfill_v1") == "1" {
 		return nil
@@ -907,6 +923,183 @@ func (s *Server) EnsureBillingRulesClassificationBackfill(ctx context.Context) e
 	}
 	if updatedAny {
 		s.invalidateCache(relay.KindBillingRule, "")
+	}
+	return nil
+}
+
+func isSeedAudio15OrNewerModel(model string) bool {
+	low := strings.ToLower(strings.TrimSpace(model))
+	return strings.Contains(low, "seed-audio") &&
+		!strings.Contains(low, "1.0") &&
+		!strings.Contains(low, "1-0")
+}
+
+// backfillSeedAudio15ForwardRule upgrades seed-audio-1.5+ bindings & non-openspeech channel_models
+// from legacy/mismatched default rules (15884/14370/12887 or non-audio categories) to Ark 1.5 EID 15885 idempotently.
+func (s *Server) backfillSeedAudio15ForwardRule(ctx context.Context, db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+	const markerKey = "v1_seed_audio_15_fwd_backfill_v3"
+	if s.getSetting(markerKey) == "1" {
+		return nil
+	}
+
+	var allRules []forward.ForwardRule
+	if err := db.WithContext(ctx).Select("id, eid, name, category").Find(&allRules).Error; err != nil {
+		if isMissingSchemaErr(err) {
+			return nil
+		}
+		return fmt.Errorf("load forward rules for seed-audio backfill: %w", err)
+	}
+	frByID := make(map[uint64]forward.ForwardRule, len(allRules))
+	var r15 forward.ForwardRule
+	for _, fr := range allRules {
+		frByID[fr.ID] = fr
+		if fr.EID == "15885" || (r15.ID == 0 && fr.Name == "火山方舟 音频生成 1.5") {
+			r15 = fr
+		}
+	}
+	if r15.ID == 0 {
+		return nil
+	}
+
+	var allBilling []pricing.BillingRule
+	if err := db.WithContext(ctx).Select("id, pid, name, billing_rule").Find(&allBilling).Error; err != nil && !isMissingSchemaErr(err) {
+		return fmt.Errorf("load billing rules for seed-audio backfill: %w", err)
+	}
+	brByID := make(map[uint64]pricing.BillingRule, len(allBilling))
+	var br15 pricing.BillingRule
+	for _, br := range allBilling {
+		brByID[br.ID] = br
+		if br.PID == "77404" || (br15.ID == 0 && br.Name == "Doubao-音频生成-1.5") {
+			br15 = br
+		}
+	}
+
+	shouldUpgradeSeedAudio15BillingID := func(bid uint64) bool {
+		if br15.ID == 0 || bid == br15.ID {
+			return false
+		}
+		if bid == 0 {
+			return true
+		}
+		br, ok := brByID[bid]
+		if !ok {
+			return true
+		}
+		if strings.EqualFold(strings.TrimSpace(br.BillingRule), "volc_audio_gen") {
+			return false
+		}
+		switch br.PID {
+		case "77403", "78511", "79321":
+			return true
+		}
+		return false
+	}
+
+	shouldUpgradeSeedAudio15RuleID := func(fid uint64) bool {
+		if fid == r15.ID {
+			return false
+		}
+		fr, ok := frByID[fid]
+		if !ok {
+			return true
+		}
+		if strings.TrimSpace(fr.Category) != "音频" {
+			return true
+		}
+		switch fr.EID {
+		case "15884", "14370", "12887":
+			return true
+		}
+		switch fr.Name {
+		case "火山音频生成", "火山方舟 语音合成", "OpenAI 兼容原生通道 (语音)":
+			return true
+		}
+		return false
+	}
+
+	updated := false
+	var bindings []pricing.ModelRuleBinding
+	if err := db.WithContext(ctx).Where("LOWER(model) LIKE ?", "%seed-audio%").Find(&bindings).Error; err != nil && !isMissingSchemaErr(err) {
+		return fmt.Errorf("load seed-audio bindings for backfill: %w", err)
+	} else {
+		for _, b := range bindings {
+			if !isSeedAudio15OrNewerModel(b.Model) {
+				continue
+			}
+			ids := v1compat.ParseRuleIDList(b.ForwardRuleIDs)
+			needFwdUpgrade := len(ids) == 0
+			if !needFwdUpgrade && !slices.Contains(ids, r15.ID) {
+				needFwdUpgrade = true
+				for _, fid := range ids {
+					if !shouldUpgradeSeedAudio15RuleID(fid) {
+						needFwdUpgrade = false
+						break
+					}
+				}
+			}
+			needBillUpgrade := shouldUpgradeSeedAudio15BillingID(b.BillingRuleID)
+			if !needFwdUpgrade && !needBillUpgrade {
+				continue
+			}
+			up := map[string]any{}
+			if needFwdUpgrade {
+				up["forward_rule_ids"] = fmt.Sprintf("[%d]", r15.ID)
+			}
+			if needBillUpgrade {
+				up["billing_rule_id"] = br15.ID
+			}
+			if err := db.WithContext(ctx).Model(&pricing.ModelRuleBinding{}).Where("model = ?", b.Model).Updates(up).Error; err != nil {
+				return fmt.Errorf("upgrade binding %s to seed-audio 1.5 rules: %w", b.Model, err)
+			}
+			updated = true
+		}
+	}
+
+	var cmRows []relay.ChannelModelMeta
+	if err := db.WithContext(ctx).Table("channel_models").
+		Where("forward_rule_id > 0 AND LOWER(model) LIKE ?", "%seed-audio%").
+		Find(&cmRows).Error; err == nil && len(cmRows) > 0 {
+		chIDs := make([]uint64, 0, len(cmRows))
+		for _, cm := range cmRows {
+			if isSeedAudio15OrNewerModel(cm.Model) && shouldUpgradeSeedAudio15RuleID(cm.ForwardRuleID) {
+				chIDs = append(chIDs, cm.ChannelID)
+			}
+		}
+		baseByCh := make(map[uint64]string, len(chIDs))
+		if len(chIDs) > 0 {
+			var chs []relay.Channel
+			if err := db.WithContext(ctx).Select("id, base_url").Where("id IN ?", chIDs).Find(&chs).Error; err == nil {
+				for _, ch := range chs {
+					baseByCh[ch.ID] = strings.ToLower(strings.TrimSpace(ch.BaseURL))
+				}
+			}
+		}
+		for _, cm := range cmRows {
+			if !isSeedAudio15OrNewerModel(cm.Model) || !shouldUpgradeSeedAudio15RuleID(cm.ForwardRuleID) {
+				continue
+			}
+			if strings.Contains(baseByCh[cm.ChannelID], "openspeech") {
+				continue
+			}
+			if uerr := db.WithContext(ctx).Table("channel_models").
+				Where("channel_id = ? AND model = ?", cm.ChannelID, cm.Model).
+				Update("forward_rule_id", r15.ID).Error; uerr == nil {
+				updated = true
+			}
+		}
+	}
+
+	if err := db.WithContext(ctx).Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "name"}}, UpdateAll: true}).
+		Create(&Setting{Name: markerKey, Value: "1"}).Error; err == nil {
+		s.invalidateSettingsCache()
+	}
+	if updated {
+		s.invalidateCache(relay.KindForwardRule, "")
+		s.invalidateCache(relay.KindBillingRule, "")
+		s.invalidateCache(relay.KindChannel, "")
 	}
 	return nil
 }

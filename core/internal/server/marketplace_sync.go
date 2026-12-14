@@ -679,7 +679,7 @@ func (s *Server) SyncMarketplaceCatalog(ctx context.Context, opts SyncMarketplac
 		return nil, errors.New("未采集到任何有效模型（请检查源站公开广场配置）")
 	}
 
-	_ = v1compat.EnsurePresetRules(ctx, s.db)
+	_ = s.EnsureForwardRulePresetsAndMigrations(ctx)
 
 	// Reconcile brands & types with local model classifications.
 	providersList := s.listModelProvidersData()
@@ -807,6 +807,12 @@ func (s *Server) SyncMarketplaceCatalog(ctx context.Context, opts SyncMarketplac
 	var forwardRules []forward.ForwardRule
 	if err := s.db.WithContext(ctx).Order("sort_order DESC, id DESC").Find(&forwardRules).Error; err != nil {
 		return nil, fmt.Errorf("读取转发规则失败: %w", err)
+	}
+	fwdCatByID := make(map[uint64]string, len(forwardRules))
+	fwdEIDByID := make(map[uint64]string, len(forwardRules))
+	for _, fr := range forwardRules {
+		fwdCatByID[fr.ID] = strings.TrimSpace(fr.Category)
+		fwdEIDByID[fr.ID] = strings.TrimSpace(fr.EID)
 	}
 
 	brByFingerprint := make(map[string]pricing.BillingRule, len(billingRules))
@@ -941,12 +947,25 @@ func (s *Server) SyncMarketplaceCatalog(ctx context.Context, opts SyncMarketplac
 				res.MatchedForwardRules++
 			}
 			fwdJSON := cmp.Or(existingB.ForwardRuleIDs, "[]")
-			if (!hasExisting || overwrite) && len(fwdIDs) > 0 {
-				b, _ := json.Marshal(fwdIDs)
-				fwdJSON = string(b)
-			} else if hasExisting && len(v1compat.ParseRuleIDList(existingB.ForwardRuleIDs)) == 0 && len(fwdIDs) > 0 {
-				b, _ := json.Marshal(fwdIDs)
-				fwdJSON = string(b)
+			if len(fwdIDs) > 0 {
+				curIDs := v1compat.ParseRuleIDList(existingB.ForwardRuleIDs)
+				shouldHealExisting := hasExisting && len(curIDs) > 0 && !slices.Contains(curIDs, defaultFID)
+				if shouldHealExisting {
+					for _, cid := range curIDs {
+						cat, ok := fwdCatByID[cid]
+						eid := fwdEIDByID[cid]
+						mismatchedCat := ok && tpItem.Name != "" && cat != "" && cat != tpItem.Name
+						legacySeed15 := isSeedAudio15OrNewerModel(modelKey) && (eid == "15884" || eid == "14370" || eid == "12887")
+						if ok && !mismatchedCat && !legacySeed15 {
+							shouldHealExisting = false
+							break
+						}
+					}
+				}
+				if !hasExisting || overwrite || len(curIDs) == 0 || shouldHealExisting {
+					b, _ := json.Marshal(fwdIDs)
+					fwdJSON = string(b)
+				}
 			}
 
 			featAttr := normalizeFeatureAttributesJSON(m.FeatureAttributes)

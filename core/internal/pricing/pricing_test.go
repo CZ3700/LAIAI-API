@@ -2,6 +2,7 @@ package pricing
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -507,9 +508,28 @@ func TestVolcAudioGenPricing(t *testing.T) {
 	assertDecEq(t, "volc_audio_gen text", costText, dec("0.5"))
 
 	// Explicit mode via Version="separate": 60s = 1 min * 0.35 = 0.35
-	costSep, _ := ComputeCost(rule, UsageTokens{}, dec("1"), ExtractedFeatures{
+	costSep, descSep := ComputeCost(rule, UsageTokens{}, dec("1"), ExtractedFeatures{
 		DurationSeconds: ptrDec("60"),
 		Version:         "separate",
 	})
 	assertDecEq(t, "volc_audio_gen separate", costSep, dec("0.35"))
+	if !strings.Contains(descSep, "音频分轨") {
+		t.Fatalf("expected detail description to include 音频分轨, got %q", descSep)
+	}
+
+	// Disabled key in price_table_disabled must be skipped and fall back to highest enabled key (ref_video=6.0).
+	disabledRule := &BillingRule{
+		BillingType:    BillingTypeDuration,
+		BillingRule:    "volc_audio_gen",
+		DurationRate:   dec("6"),
+		ExtendedConfig: `{"duration_unit":"minute","price_table":{"dubbing":4.0,"ref_no_video":1.0,"ref_video":6.0,"separate":0.35,"text":1.0},"price_table_disabled":["separate"]}`,
+	}
+	costDisabled, descDisabled := ComputeCost(disabledRule, UsageTokens{}, dec("1"), ExtractedFeatures{
+		DurationSeconds: ptrDec("60"),
+		Version:         "separate",
+	})
+	assertDecEq(t, "volc_audio_gen disabled fallback", costDisabled, dec("6.0"))
+	if !strings.Contains(descDisabled, "多模态参考(含视频)") {
+		t.Fatalf("expected disabled fallback description to include 多模态参考(含视频), got %q", descDisabled)
+	}
 }

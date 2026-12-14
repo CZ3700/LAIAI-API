@@ -3316,11 +3316,26 @@ const ModelMarketplace: React.FC = () => {
         ? variant.resolution_discounts as Record<string, number>
         : null;
       const baseGlobalDisc = variant?.base_global_discount != null ? Number(variant.base_global_discount) : variant?.global_discount;
+      const audioOrder = ['text', 'ref_no_video', 'ref_video', 'dubbing', 'separate'];
+      const sortEntries = (obj: any, prefix: string) => {
+        const entries = Object.entries(obj);
+        if (prefix === '' && br === 'volc_audio_gen') {
+          entries.sort(([a], [b]) => {
+            const ia = audioOrder.indexOf(a.trim().toLowerCase());
+            const ib = audioOrder.indexOf(b.trim().toLowerCase());
+            return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || a.localeCompare(b);
+          });
+        }
+        return entries;
+      };
       const traverseTable = (obj: any, prefix = '') => {
-        Object.entries(obj).forEach(([key, val]) => {
+        sortEntries(obj, prefix).forEach(([key, val]) => {
           if (disabledKeys.includes(key)) return;
           const label = prefix ? `${prefix} | ${key}` : key;
-          const friendlyLabel = translateBillingKey(label, tp, uiLang !== 'zh' && uiLang !== 'zh-TW');
+          const isAudioText = br === 'volc_audio_gen' && !prefix && key.trim().toLowerCase() === 'text';
+          const friendlyLabel = isAudioText
+            ? tp('billing_key_audio_text', '文生音频')
+            : translateBillingKey(label, tp, uiLang !== 'zh' && uiLang !== 'zh-TW');
           if (typeof val === 'number') {
             items.push({ label: friendlyLabel, price: val, unit });
           } else if (val && typeof val === 'object') {
@@ -6332,6 +6347,10 @@ const translateBillingKey = (key: string, tp: any, isEnglish = false): string =>
     img2img: 'billing_key_img2img',
     ref_1_3: 'billing_key_ref_1_3',
     ref_4_7: 'billing_key_ref_4_7',
+    ref_no_video: 'billing_key_ref_no_video',
+    ref_video: 'billing_key_ref_video',
+    dubbing: 'billing_key_dubbing',
+    separate: 'billing_key_separate',
   };
   const delimiter = key.includes(' | ') ? ' | ' : '|';
   return key.split(delimiter)

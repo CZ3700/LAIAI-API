@@ -10,7 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/invocation"
+	"github.com/laiai/laiai-next/core/internal/pricing"
+	"github.com/laiai/laiai-next/core/internal/relay"
+	"github.com/laiai/laiai-next/core/internal/server/v1compat"
+	"github.com/shopspring/decimal"
 )
 
 func TestProbeModelsSucceedsWithAmbientHTTPProxyAndMaskedSecret(t *testing.T) {
@@ -292,8 +298,8 @@ func TestChannelProbeMultiTypeAndTraceUnpacking(t *testing.T) {
 	if sseResp["stream"] != true || sseResp["text"] != "Hello World" {
 		t.Fatalf("expected unpacked SSE text 'Hello World', got %v", sseResp)
 	}
-	if steps, _ := sseOut["trace_steps"].([]any); len(steps) != 5 {
-		t.Fatalf("expected 5 trace_steps, got %d", len(steps))
+	if steps, _ := sseOut["trace_steps"].([]any); len(steps) != 6 || steps[5].(map[string]any)["stage"] != "billing_log" {
+		t.Fatalf("expected 6 trace_steps ending with billing_log, got %v", steps)
 	}
 
 	// 2. Anthropic native protocol + auth header
@@ -325,12 +331,15 @@ func TestChannelProbeMultiTypeAndTraceUnpacking(t *testing.T) {
 		t.Fatalf("expected polled terminal video_url response, got %v", vidResp)
 	}
 	vidSteps := vidOut["trace_steps"].([]any)
-	if len(vidSteps) != 6 {
-		t.Fatalf("expected 6 trace_steps including task_poll, got %d: %v", len(vidSteps), vidSteps)
+	if len(vidSteps) != 7 {
+		t.Fatalf("expected 7 trace_steps including task_poll and billing_log, got %d: %v", len(vidSteps), vidSteps)
 	}
 	pollStep := vidSteps[5].(map[string]any)
 	if pollStep["stage"] != "task_poll" || pollStep["status"] != "pass" || !strings.Contains(pollStep["detail"].(string), "cgt-20261211-abc") {
 		t.Fatalf("unexpected task_poll step: %v", pollStep)
+	}
+	if vidSteps[6].(map[string]any)["stage"] != "billing_log" {
+		t.Fatalf("expected billing_log final step, got %v", vidSteps[6])
 	}
 
 	// 4. Deep-merge custom_body preserves default messages
@@ -468,4 +477,529 @@ func TestChannelBillingSimulatorMultiModelAndUserContext(t *testing.T) {
 	if strings.TrimSpace(simB["warning"].(string)) == "" {
 		t.Fatalf("expected low-balance warning, got empty")
 	}
+}
+
+func TestChannelProbeAsyncAudioImageAndUsageLogBilling(t *testing.T) {
+	f, db, _, _, _ := setupStage2Server(t)
+
+	// Verify unbounded probe client constructor does not inherit the 20s discovery cap.
+	if cl := f.srv.upstreamHTTPClientWithTimeout(0); cl.Timeout != 0 {
+		t.Fatalf("upstreamHTTPClientWithTimeout(0).Timeout = %v, want 0", cl.Timeout)
+	}
+
+	f.do(t, http.MethodPost, "/api/auth/register", "", map[string]string{"email": "probebill@test.com", "password": "longenough1"})
+	if err := db.Model(&identity.User{}).Where("email_canonical = ?", "probebill@test.com").Update("role", identity.PlatRoleSuperadmin).Error; err != nil {
+		t.Fatalf("promote superadmin: %v", err)
+	}
+	_, adminLogin := f.do(t, http.MethodPost, "/api/auth/login", "", map[string]string{"email": "probebill@test.com", "password": "longenough1"})
+	adminTok, _ := adminLogin["token"].(string)
+
+	prevInit, prevRetry := probePollInitialDelay, probePollRetryDelay
+	probePollInitialDelay, probePollRetryDelay = 1*time.Millisecond, 1*time.Millisecond
+	t.Cleanup(func() {
+		probePollInitialDelay, probePollRetryDelay = prevInit, prevRetry
+	})
+
+	audioRule := pricing.BillingRule{
+		PID:          "probe-audio-dur",
+		Name:         "probe-audio-dur",
+		BillingType:  pricing.BillingTypeDuration,
+		BillingRule:  pricing.BillingTypeDuration,
+		DurationRate: decimal.NewFromFloat(0.05),
+		IsActive:     1,
+	}
+	imageRule := pricing.BillingRule{
+		PID:         "probe-image-req",
+		Name:        "probe-image-req",
+		BillingType: pricing.BillingTypeRequests,
+		BillingRule: pricing.BillingTypeRequests,
+		FixedRate:   decimal.NewFromFloat(0.08),
+		IsActive:    1,
+	}
+	chatRule := pricing.BillingRule{
+		PID:            "probe-chat-tok",
+		Name:           "probe-chat-tok",
+		BillingType:    pricing.BillingTypeTokens,
+		BillingRule:    pricing.BillingTypeTokens,
+		PromptRate:     decimal.NewFromFloat(2.0),
+		CompletionRate: decimal.NewFromFloat(6.0),
+		IsActive:       1,
+	}
+	for _, r := range []*pricing.BillingRule{&audioRule, &imageRule, &chatRule} {
+		if err := db.Create(r).Error; err != nil {
+			t.Fatalf("create billing rule %s: %v", r.PID, err)
+		}
+	}
+
+	audioFwd := forward.ForwardRule{
+		EID:        "probe-audio-async",
+		Name:       "Async Audio Service",
+		RuleType:   "aliyun",
+		Category:   "音频",
+		ConfigJSON: `{"target_type":"dashscope","path_rewrite":{"old":"/v1/audio/speech","new":"/api/v1/services/aigc/audio-generation/generation"},"poll_path":"/api/v1/tasks/${task_id}","auth_type":"bearer"}`,
+		IsActive:   1,
+	}
+	imgFwd := forward.ForwardRule{
+		EID:        "probe-img-async",
+		Name:       "Async Image Service",
+		RuleType:   "aliyun",
+		Category:   "图片",
+		ConfigJSON: `{"target_type":"dashscope_image","path_rewrite":{"old":"/v1/images/generations","new":"/api/v1/services/aigc/multimodal-generation/generation"},"poll_path":"/api/v1/tasks/${task_id}","auth_type":"bearer"}`,
+		IsActive:   1,
+	}
+	for _, fr := range []*forward.ForwardRule{&audioFwd, &imgFwd} {
+		if err := db.Create(fr).Error; err != nil {
+			t.Fatalf("create forward rule %s: %v", fr.EID, err)
+		}
+	}
+
+	bindings := []pricing.ModelRuleBinding{
+		{Model: "probe-audio-m", DisplayName: "probe-audio-m", TypeID: 4, BillingRuleID: audioRule.ID, ForwardRuleIDs: `[` + strconv.FormatUint(audioFwd.ID, 10) + `]`, IsListed: 1, IsActive: 1},
+		{Model: "probe-img-m", DisplayName: "probe-img-m", TypeID: 3, BillingRuleID: imageRule.ID, ForwardRuleIDs: `[` + strconv.FormatUint(imgFwd.ID, 10) + `]`, IsListed: 1, IsActive: 1},
+		{Model: "probe-chat-m", DisplayName: "probe-chat-m", TypeID: 1, BillingRuleID: chatRule.ID, IsListed: 1, IsActive: 1},
+	}
+	for _, b := range bindings {
+		if err := db.Create(&b).Error; err != nil {
+			t.Fatalf("create binding %s: %v", b.Model, err)
+		}
+	}
+
+	var audioPollHits, imgPollHits atomic.Int32
+	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/services/aigc/audio-generation/generation":
+			if r.Header.Get("X-DashScope-Async") != "enable" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"missing X-DashScope-Async"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"output":{"task_id":"aud-task-101","task_status":"PENDING"}}`))
+		case "/api/v1/tasks/aud-task-101":
+			if r.Header.Get("X-DashScope-Async") != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"unexpected X-DashScope-Async on GET poll"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if audioPollHits.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"output":{"task_id":"aud-task-101","task_status":"RUNNING"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"output":{"task_id":"aud-task-101","task_status":"SUCCEEDED","audio_url":"https://example.com/out.mp3","duration":12}}`))
+		case "/api/v1/services/aigc/multimodal-generation/generation":
+			if r.Header.Get("X-DashScope-Async") != "enable" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"output":{"task_id":"img-task-202","task_status":"PENDING"}}`))
+		case "/api/v1/tasks/img-task-202":
+			if r.Header.Get("X-DashScope-Async") != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if imgPollHits.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"output":{"task_id":"img-task-202","task_status":"PROCESSING"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"output":{"task_id":"img-task-202","task_status":"SUCCEEDED","results":[{"url":"https://example.com/out.png"}]}}`))
+		case "/v1/chat/completions":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["trigger_401"] == true {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"message":"invalid key"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"chatcmpl-probe-1","choices":[{"message":{"role":"assistant","content":"pong"}}],"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockUp.Close()
+	f.srv.upstreamHTTP = mockUp.Client()
+
+	wCh, chOut := f.do(t, http.MethodPost, "/api/v1/channels", adminTok, map[string]any{
+		"name":          "probe-billing-ch",
+		"provider_type": "openai",
+		"base_url":      mockUp.URL,
+		"api_key":       "sk-probe-bill",
+		"models":        []string{"probe-audio-m", "probe-img-m", "probe-chat-m"},
+	})
+	if wCh.Code != http.StatusCreated {
+		t.Fatalf("create channel = %d body=%v", wCh.Code, chOut)
+	}
+	chID := strconv.FormatUint(uint64(chOut["data"].(map[string]any)["id"].(float64)), 10)
+
+	// 1. Async audio probe waits for SUCCEEDED, charges duration (12 * 0.05 = 0.60), and logs invocation.
+	wAud, audOut := f.do(t, http.MethodPost, "/api/v1/channels/"+chID+"/test", adminTok, map[string]any{
+		"model":           "probe-audio-m",
+		"forward_rule_id": audioFwd.ID,
+	})
+	if wAud.Code != http.StatusOK || audOut["success"] != true {
+		t.Fatalf("async audio probe = %d body=%v", wAud.Code, audOut)
+	}
+	if audOut["cost_usd"] != "0.600000" {
+		t.Fatalf("audio probe cost_usd = %v, want 0.600000", audOut["cost_usd"])
+	}
+	audLogID, _ := audOut["log_id"].(string)
+	if !strings.HasPrefix(audLogID, "tsk_probe_") {
+		t.Fatalf("audio log_id = %q, want tsk_probe_*", audLogID)
+	}
+
+	// 2. Async image probe waits for SUCCEEDED, charges per-request (0.08), and logs invocation.
+	wImg, imgOut := f.do(t, http.MethodPost, "/api/v1/channels/"+chID+"/test", adminTok, map[string]any{
+		"model":           "probe-img-m",
+		"forward_rule_id": imgFwd.ID,
+	})
+	if wImg.Code != http.StatusOK || imgOut["success"] != true {
+		t.Fatalf("async image probe = %d body=%v", wImg.Code, imgOut)
+	}
+	if imgOut["cost_usd"] != "0.080000" {
+		t.Fatalf("image probe cost_usd = %v, want 0.080000", imgOut["cost_usd"])
+	}
+	imgLogID, _ := imgOut["log_id"].(string)
+
+	// 3. Chat probe with token usage charges 0.005000 and writes invocation log.
+	wChat, chatOut := f.do(t, http.MethodPost, "/api/v1/channels/"+chID+"/test", adminTok, map[string]any{
+		"model": "probe-chat-m",
+	})
+	if wChat.Code != http.StatusOK || chatOut["success"] != true {
+		t.Fatalf("chat probe = %d body=%v", wChat.Code, chatOut)
+	}
+	if chatOut["cost_usd"] != "0.005000" {
+		t.Fatalf("chat probe cost_usd = %v, want 0.005000", chatOut["cost_usd"])
+	}
+	chatLogID, _ := chatOut["log_id"].(string)
+
+	// 4. Failed 401 probe records upstream_error invocation with 0 cost.
+	wErr, errOut := f.do(t, http.MethodPost, "/api/v1/channels/"+chID+"/test", adminTok, map[string]any{
+		"model":       "probe-chat-m",
+		"custom_body": map[string]any{"trigger_401": true},
+	})
+	if wErr.Code != http.StatusOK || errOut["success"] != false {
+		t.Fatalf("401 probe = %d body=%v", wErr.Code, errOut)
+	}
+	errLogID, _ := errOut["log_id"].(string)
+	if errOut["cost_usd"] != "0.000000" {
+		t.Fatalf("failed probe cost_usd = %v, want 0.000000", errOut["cost_usd"])
+	}
+
+	var invs []invocation.Invocation
+	if err := db.Where("request_id IN ?", []string{audLogID, imgLogID, chatLogID, errLogID}).Find(&invs).Error; err != nil {
+		t.Fatalf("query probe invocations: %v", err)
+	}
+	if len(invs) != 4 {
+		t.Fatalf("expected 4 invocation rows, got %d", len(invs))
+	}
+	byReq := make(map[string]invocation.Invocation, len(invs))
+	for _, inv := range invs {
+		byReq[inv.RequestID] = inv
+	}
+	if byReq[audLogID].Modality != invocation.ModalityAudioSpeech || byReq[audLogID].UpstreamRequestID != "aud-task-101" || !byReq[audLogID].CostUSD.Equal(decimal.NewFromFloat(0.6)) {
+		t.Fatalf("unexpected audio invocation: %+v", byReq[audLogID])
+	}
+	if byReq[imgLogID].Modality != invocation.ModalityImage || byReq[imgLogID].UpstreamRequestID != "img-task-202" || !byReq[imgLogID].CostUSD.Equal(decimal.NewFromFloat(0.08)) {
+		t.Fatalf("unexpected image invocation: %+v", byReq[imgLogID])
+	}
+	if byReq[chatLogID].PromptTokens != 1000 || byReq[chatLogID].CompletionTokens != 500 || !byReq[chatLogID].CostUSD.Equal(decimal.NewFromFloat(0.005)) {
+		t.Fatalf("unexpected chat invocation: %+v", byReq[chatLogID])
+	}
+	if byReq[errLogID].Status != invocation.StatusUpstreamError || byReq[errLogID].StatusCode != 401 || !byReq[errLogID].CostUSD.IsZero() {
+		t.Fatalf("unexpected failed invocation: %+v", byReq[errLogID])
+	}
+
+	// Verify /api/v1/logs exposes probe invocations with token_name="模型拨测".
+	wLogs, logsOut := f.do(t, http.MethodGet, "/api/v1/logs?log_id="+chatLogID, adminTok, nil)
+	if wLogs.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/logs = %d body=%v", wLogs.Code, logsOut)
+	}
+	rows, _ := logsOut["data"].([]any)
+	if len(rows) != 1 || rows[0].(map[string]any)["token_name"] != "模型拨测" {
+		t.Fatalf("unexpected /api/v1/logs row: %v", rows)
+	}
+}
+
+func TestSeedAudio15MigrationProbeGatewayAndBackfill(t *testing.T) {
+	f, db, _, _, apiKey := setupStage2Server(t)
+	db.Exec("INSERT OR REPLACE INTO ext_settings (name, value) VALUES ('advanced_custom_allow_private', 'true')")
+
+	if err := v1compat.EnsurePresetRules(t.Context(), db); err != nil {
+		t.Fatalf("EnsurePresetRules: %v", err)
+	}
+	var r10, r15, rVideo forward.ForwardRule
+	if err := db.Where("eid = ?", "15884").First(&r10).Error; err != nil {
+		t.Fatalf("find preset 15884: %v", err)
+	}
+	if err := db.Where("eid = ?", "15885").First(&r15).Error; err != nil {
+		t.Fatalf("find preset 15885: %v", err)
+	}
+	if err := db.Where("eid = ?", "13712").First(&rVideo).Error; err != nil {
+		t.Fatalf("find preset 13712: %v", err)
+	}
+	var br10, br15 pricing.BillingRule
+	if err := db.Where("pid = ?", "77403").First(&br10).Error; err != nil {
+		t.Fatalf("find preset billing 77403: %v", err)
+	}
+	if err := db.Where("pid = ?", "77404").First(&br15).Error; err != nil {
+		t.Fatalf("find preset billing 77404: %v", err)
+	}
+	if br15.BillingRule != "volc_audio_gen" || !br15.DurationRate.Equal(decimal.NewFromInt(6)) {
+		t.Fatalf("unexpected preset billing 77404: %+v", br15)
+	}
+
+	var fwdRules []forward.ForwardRule
+	var billRules []pricing.BillingRule
+	_ = db.Find(&fwdRules).Error
+	_ = db.Find(&billRules).Error
+	matched15B, matched15F := f.srv.matchRulesForProviderAndType("字节火山", "音频", "doubao-seed-audio-1-5-261128", "", "", billRules, fwdRules)
+	matched10B, matched10F := f.srv.matchRulesForProviderAndType("字节火山", "音频", "seed-audio-1.0", "", "", billRules, fwdRules)
+	if matched15B != br15.ID || matched15F != r15.ID {
+		t.Fatalf("expected 1.5 match (%d,%d), got (%d,%d)", br15.ID, r15.ID, matched15B, matched15F)
+	}
+	if matched10B != br10.ID || matched10F != r10.ID {
+		t.Fatalf("expected 1.0 match (%d,%d), got (%d,%d)", br10.ID, r10.ID, matched10B, matched10F)
+	}
+
+	volcAudioRule := pricing.BillingRule{
+		PID:            "volc-audio-15-test",
+		Name:           "volc-audio-15-test",
+		BillingType:    pricing.BillingTypeDuration,
+		BillingRule:    "volc_audio_gen",
+		DurationRate:   decimal.NewFromFloat(1.0),
+		ExtendedConfig: `{"duration_unit":"minute","price_table":{"text":1.0,"ref_no_video":1.0,"ref_video":6.0,"separate":0.35,"dubbing":4.0}}`,
+		IsActive:       1,
+	}
+	if err := db.Create(&volcAudioRule).Error; err != nil {
+		t.Fatalf("create billing rule: %v", err)
+	}
+
+	// Seed legacy 15884 and wrong-category 13712 + legacy billing 77403 bindings for 1.5, plus 15884/77403 for 1.0,
+	// then verify backfill upgrades ONLY 1.5+ bindings.
+	if err := db.Create(&pricing.ModelRuleBinding{
+		Model:          "doubao-seed-audio-1-5-261128",
+		DisplayName:    "Doubao-Seed-Audio-1.5",
+		TypeID:         4,
+		BillingRuleID:  volcAudioRule.ID,
+		ForwardRuleIDs: "[" + strconv.FormatUint(r10.ID, 10) + "]",
+		IsListed:       1,
+		IsActive:       1,
+	}).Error; err != nil {
+		t.Fatalf("seed 1.5 binding: %v", err)
+	}
+	if err := db.Create(&pricing.ModelRuleBinding{
+		Model:          "doubao-seed-audio-1-5-pro",
+		DisplayName:    "Doubao-Seed-Audio-1.5-Pro",
+		TypeID:         4,
+		BillingRuleID:  br10.ID,
+		ForwardRuleIDs: "[" + strconv.FormatUint(rVideo.ID, 10) + "]",
+		IsListed:       1,
+		IsActive:       1,
+	}).Error; err != nil {
+		t.Fatalf("seed wrong-category 1.5 binding: %v", err)
+	}
+	if err := db.Create(&pricing.ModelRuleBinding{
+		Model:          "seed-audio-1.0",
+		DisplayName:    "Seed-Audio-1.0",
+		TypeID:         4,
+		BillingRuleID:  br10.ID,
+		ForwardRuleIDs: "[" + strconv.FormatUint(r10.ID, 10) + "]",
+		IsListed:       1,
+		IsActive:       1,
+	}).Error; err != nil {
+		t.Fatalf("seed 1.0 binding: %v", err)
+	}
+	if err := f.srv.EnsureBillingRulesClassificationBackfill(t.Context()); err != nil {
+		t.Fatalf("EnsureBillingRulesClassificationBackfill: %v", err)
+	}
+
+	var check15, check15WrongCat, check10 pricing.ModelRuleBinding
+	_ = db.Where("model = ?", "doubao-seed-audio-1-5-261128").First(&check15).Error
+	_ = db.Where("model = ?", "doubao-seed-audio-1-5-pro").First(&check15WrongCat).Error
+	_ = db.Where("model = ?", "seed-audio-1.0").First(&check10).Error
+	if ids15 := v1compat.ParseRuleIDList(check15.ForwardRuleIDs); len(ids15) != 1 || ids15[0] != r15.ID || check15.BillingRuleID != volcAudioRule.ID {
+		t.Fatalf("expected 1.5 binding upgraded forward=%d & preserve volc_audio_gen billing=%d, got fwds=%v billing=%d", r15.ID, volcAudioRule.ID, ids15, check15.BillingRuleID)
+	}
+	if idsWrong := v1compat.ParseRuleIDList(check15WrongCat.ForwardRuleIDs); len(idsWrong) != 1 || idsWrong[0] != r15.ID || check15WrongCat.BillingRuleID != br15.ID {
+		t.Fatalf("expected 1.5-pro binding upgraded forward=%d billing=%d, got fwds=%v billing=%d", r15.ID, br15.ID, idsWrong, check15WrongCat.BillingRuleID)
+	}
+	if ids10 := v1compat.ParseRuleIDList(check10.ForwardRuleIDs); len(ids10) != 1 || ids10[0] != r10.ID || check10.BillingRuleID != br10.ID {
+		t.Fatalf("expected 1.0 binding to remain on 15884/77403 (%d/%d), got %v/%d", r10.ID, br10.ID, ids10, check10.BillingRuleID)
+	}
+
+	var genHits, pollHits atomic.Int32
+	var lastGenBody map[string]any
+	var lastGenAuth string
+	var mockURL string
+	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/contents/generations":
+			genHits.Add(1)
+			lastGenAuth = r.Header.Get("Authorization")
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			lastGenBody = body
+			w.Header().Set("Content-Type", "application/json")
+			// Inspect role / format to vary duration_ms deterministically for billing assertions.
+			durMs := 30000 // 0.5 min default (text=1.0 -> $0.50)
+			if dc, ok := body["dubbing_config"].(map[string]any); ok && dc != nil {
+				durMs = 15000 // 0.25 min (dubbing=4.0 -> $1.00)
+			} else if content, ok := body["content"].([]any); ok {
+				for _, item := range content {
+					if m, ok := item.(map[string]any); ok && m["role"] == "reference_video" {
+						durMs = 20000 // 1/3 min (ref_video=6.0 -> $2.00)
+						break
+					}
+				}
+			}
+			_, _ = w.Write([]byte(`{"id":"cg-20261214-001","model":"doubao-seed-audio-1-5-261128","content":{"audios":[{"url":"` + mockURL + `/dl/out.opus"}]},"output_format":"` + cmpStr(body["output_format"], "wav") + `","usage":{"duration_ms":` + strconv.Itoa(durMs) + `,"final_duration_ms":` + strconv.Itoa(durMs-100) + `}}`))
+		case "/dl/out.opus":
+			w.Header().Set("Content-Type", "audio/ogg")
+			_, _ = w.Write([]byte("OGGS-FAKE-AUDIO-15"))
+		default:
+			pollHits.Add(1)
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockUp.Close()
+	mockURL = mockUp.URL
+	f.srv.upstreamHTTP = mockUp.Client()
+
+	f.do(t, http.MethodPost, "/api/auth/register", "", map[string]string{"email": "audio15@test.com", "password": "longenough1"})
+	if err := db.Model(&identity.User{}).Where("email_canonical = ?", "audio15@test.com").Update("role", identity.PlatRoleSuperadmin).Error; err != nil {
+		t.Fatalf("promote superadmin: %v", err)
+	}
+	_, adminLogin := f.do(t, http.MethodPost, "/api/auth/login", "", map[string]string{"email": "audio15@test.com", "password": "longenough1"})
+	adminTok, _ := adminLogin["token"].(string)
+
+	wCh, chOut := f.do(t, http.MethodPost, "/api/v1/channels", adminTok, map[string]any{
+		"name":                "ark-audio-15-ch",
+		"provider_type":       "openai",
+		"base_url":            mockUp.URL,
+		"api_key":             "sk-ark-audio-15",
+		"models":              []string{"doubao-seed-audio-1-5-261128"},
+		"model_forward_rules": map[string]uint64{"doubao-seed-audio-1-5-261128": r15.ID},
+	})
+	if wCh.Code != http.StatusCreated {
+		t.Fatalf("create channel = %d body=%v", wCh.Code, chOut)
+	}
+	chID := strconv.FormatUint(uint64(chOut["data"].(map[string]any)["id"].(float64)), 10)
+	f.srv.relay.InvalidateCache(relay.KindChannel, "")
+
+	// 1. Channel probe on 1.5 hits POST /api/v3/contents/generations synchronously (no GET poll) and bills text rate (0.5 min * 1.0 = $0.50).
+	wProbe, probeOut := f.do(t, http.MethodPost, "/api/v1/channels/"+chID+"/test", adminTok, map[string]any{
+		"model": "doubao-seed-audio-1-5-261128",
+	})
+	if wProbe.Code != http.StatusOK || probeOut["success"] != true {
+		t.Fatalf("audio 1.5 probe = %d body=%v", wProbe.Code, probeOut)
+	}
+	if pollHits.Load() != 0 {
+		t.Fatalf("expected 0 async poll requests for synchronous cg- response, got %d", pollHits.Load())
+	}
+	if lastGenAuth != "Bearer sk-ark-audio-15" {
+		t.Fatalf("expected Bearer auth header for 1.5, got %q", lastGenAuth)
+	}
+	if lastGenBody["output_format"] != "wav" || lastGenBody["content"] == nil {
+		t.Fatalf("expected 1.5 content[] + output_format=wav payload, got %v", lastGenBody)
+	}
+	if probeOut["cost_usd"] != "0.500000" {
+		t.Fatalf("audio 1.5 text probe cost_usd = %v, want 0.500000", probeOut["cost_usd"])
+	}
+	var probeInv invocation.Invocation
+	if err := db.Where("request_id = ?", probeOut["log_id"]).First(&probeInv).Error; err != nil {
+		t.Fatalf("query probe invocation: %v", err)
+	}
+	if probeInv.UpstreamRequestID != "cg-20261214-001" {
+		t.Fatalf("probe invocation upstream_request_id = %q, want cg-20261214-001", probeInv.UpstreamRequestID)
+	}
+
+	// 2. Dubbing probe uses custom_body & charges dubbing tier (15000ms = 0.25 min * 4.0 = $1.00).
+	wDub, dubOut := f.do(t, http.MethodPost, "/api/v1/channels/"+chID+"/test", adminTok, map[string]any{
+		"model": "doubao-seed-audio-1-5-261128",
+		"custom_body": map[string]any{
+			"content":        []map[string]any{{"type": "video_url", "role": "dubbing_video", "video_url": map[string]any{"url": "https://example.com/in.mp4"}}},
+			"dubbing_config": map[string]any{"target_language": "fr"},
+		},
+	})
+	if wDub.Code != http.StatusOK || dubOut["success"] != true {
+		t.Fatalf("dubbing probe = %d body=%v", wDub.Code, dubOut)
+	}
+	if dubOut["cost_usd"] != "1.000000" {
+		t.Fatalf("dubbing probe cost_usd = %v, want 1.000000", dubOut["cost_usd"])
+	}
+
+	// 3. Gateway native /api/v3/contents/generations relay (TAV2A: reference_video + reference_audio -> 20000ms = $2.00)
+	wNat := doAPIKeyReq(t, f, http.MethodPost, "/api/v3/contents/generations", "Authorization", "Bearer "+apiKey, map[string]any{
+		"model": "doubao-seed-audio-1-5-261128",
+		"content": []map[string]any{
+			{"type": "video_url", "role": "reference_video", "video_url": map[string]any{"url": "https://example.com/v.mp4"}},
+			{"type": "audio_url", "role": "reference_audio", "audio_url": map[string]any{"url": "https://example.com/a.wav"}},
+			{"type": "text", "text": "配音旁白"},
+		},
+		"output_format": "wav",
+	})
+	if wNat.Code != http.StatusOK || !strings.Contains(wNat.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("native /api/v3/contents/generations = %d ct=%q body=%s", wNat.Code, wNat.Header().Get("Content-Type"), wNat.Body.String())
+	}
+	var natResp map[string]any
+	if err := json.Unmarshal(wNat.Body.Bytes(), &natResp); err != nil || natResp["id"] != "cg-20261214-001" {
+		t.Fatalf("unexpected native JSON body: %s (err=%v)", wNat.Body.String(), err)
+	}
+	natReqID := wNat.Header().Get("X-Request-Id")
+
+	// 4. Gateway OpenAI /v1/audio/speech relay translates opus->ogg_opus, sample_rate->48000, speed=1.0->speech_rate=0 and streams binary audio!
+	wOAI := doAPIKeyReq(t, f, http.MethodPost, "/v1/audio/speech", "Authorization", "Bearer "+apiKey, map[string]any{
+		"model":           "doubao-seed-audio-1-5-261128",
+		"input":           "你好，欢迎使用 1.5 模型",
+		"response_format": "opus",
+		"speed":           1.0,
+	})
+	if wOAI.Code != http.StatusOK || wOAI.Body.String() != "OGGS-FAKE-AUDIO-15" {
+		t.Fatalf("OpenAI /v1/audio/speech = %d ct=%q body=%q", wOAI.Code, wOAI.Header().Get("Content-Type"), wOAI.Body.String())
+	}
+	if lastGenBody["output_format"] != "ogg_opus" {
+		t.Fatalf("expected translated output_format=ogg_opus, got %v", lastGenBody["output_format"])
+	}
+	ac, _ := lastGenBody["audio_config"].(map[string]any)
+	if int(ac["sample_rate"].(float64)) != 48000 || int(ac["speech_rate"].(float64)) != 0 {
+		t.Fatalf("expected sample_rate=48000 speech_rate=0, got %v", ac)
+	}
+	oaiReqID := wOAI.Header().Get("X-Request-Id")
+
+	// Flush async recorder and verify exact settled costs in invocations.
+	f.srv.relay.Rec.Close()
+	var natInv, oaiInv invocation.Invocation
+	if err := db.Where("request_id = ?", natReqID).First(&natInv).Error; err != nil {
+		t.Fatalf("query native invocation: %v", err)
+	}
+	if !natInv.CostUSD.Equal(decimal.NewFromFloat(2.0)) {
+		t.Fatalf("native ref_video settled cost_usd = %s, want 2.0", natInv.CostUSD)
+	}
+	if err := db.Where("request_id = ?", oaiReqID).First(&oaiInv).Error; err != nil {
+		t.Fatalf("query openai invocation: %v", err)
+	}
+	if !oaiInv.CostUSD.Equal(decimal.NewFromFloat(0.5)) {
+		t.Fatalf("openai text settled cost_usd = %s, want 0.5", oaiInv.CostUSD)
+	}
+
+	// Verify whole-second ceiling rounding on usage.duration_ms (e.g. 15100ms -> 16s).
+	durMsSample := decimal.Zero
+	if _, _, _, durPtr, uErr := relay.ParseVolcArkAudio15Response([]byte(`{"id":"cg-round","usage":{"duration_ms":15100}}`)); uErr != "" || durPtr == nil {
+		t.Fatalf("expected non-nil duration from duration_ms=15100, got dur=%v err=%q", durPtr, uErr)
+	} else {
+		durMsSample = *durPtr
+	}
+	if !durMsSample.Equal(decimal.NewFromInt(16)) {
+		t.Fatalf("expected duration_ms=15100 rounded up to 16s, got %s", durMsSample)
+	}
+}
+
+func cmpStr(v any, fallback string) string {
+	if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+		return s
+	}
+	return fallback
 }

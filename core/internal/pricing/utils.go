@@ -208,6 +208,14 @@ func translateBillingKey(key string) string {
 			out = append(out, "1-3张参考")
 		case "ref_4_7":
 			out = append(out, "4-7张参考")
+		case "ref_no_video":
+			out = append(out, "多模态参考(无视频)")
+		case "ref_video":
+			out = append(out, "多模态参考(含视频)")
+		case "dubbing":
+			out = append(out, "视频翻配")
+		case "separate":
+			out = append(out, "音频分轨")
 		default:
 			out = append(out, strings.ToLower(strings.TrimSpace(p)))
 		}

@@ -75,6 +75,22 @@ const VIDU_VIDEO_RESOLUTIONS = ['540p', '720p', '1080p', '2k', '4k'];
 
 const BILLING_RULE_REMARKS_STORAGE_KEY = 'tke_billing_rule_guide_remarks_v1';
 
+const DEFAULT_VOLC_AUDIO_PRICE_TABLE: Record<string, number> = {
+  text: 1.0,
+  ref_no_video: 1.0,
+  ref_video: 6.0,
+  dubbing: 4.0,
+  separate: 0.35,
+};
+
+const VOLC_AUDIO_MODES: { key: string; label: string }[] = [
+  { key: 'text', label: '文生音频 (text)' },
+  { key: 'ref_no_video', label: '多模态参考 · 无视频 (ref_no_video)' },
+  { key: 'ref_video', label: '多模态参考 · 含视频 (ref_video)' },
+  { key: 'dubbing', label: '视频翻配 (dubbing)' },
+  { key: 'separate', label: '音频分轨 (separate)' },
+];
+
 interface BillingRuleGuideItem {
   value: string;
   labelKey?: string;
@@ -119,6 +135,7 @@ const BILLING_RULE_GUIDE_META: Record<string, BillingRuleGuideItem[]> = {
     { value: 'kling_video', fallbackLabel: '可灵视频', tag: '快手可灵', category: 'vendor' },
     { value: 'kling4_video', fallbackLabel: '可灵 4.0 视频', tag: '快手可灵', category: 'vendor' },
     { value: 'vidu_video', fallbackLabel: 'Vidu 视频', tag: 'Vidu 专有', category: 'vendor' },
+    { value: 'volc_audio_gen', fallbackLabel: '火山音频生成', tag: '火山音频', category: 'vendor' },
     { value: 'volc_enhance_cascade', fallbackLabel: '火山级联封装', tag: '级联插件', category: 'vendor', pluginOnly: true },
   ],
 };
@@ -516,6 +533,10 @@ const BillingRules: React.FC = () => {
   // 火山引擎级联增强精确查表 state
   const [volcCascadePriceTable, setVolcCascadePriceTable] = useState<Record<string, number>>({});
   const [volcCascadeDisabledKeys, setVolcCascadeDisabledKeys] = useState<string[]>([]);
+  // 火山音频生成 1.5 分模态查表 state
+  const [volcAudioPriceTable, setVolcAudioPriceTable] = useState<Record<string, number>>({ ...DEFAULT_VOLC_AUDIO_PRICE_TABLE });
+  const [volcAudioDisabledKeys, setVolcAudioDisabledKeys] = useState<string[]>([]);
+  const [volcAudioDurationUnit, setVolcAudioDurationUnit] = useState<'minute' | 'second'>('minute');
   const [allProviders, setAllProviders] = useState<ModelProvider[]>([]);
   const [allTypes, setAllTypes] = useState<ModelType[]>([]);
   const [filterProvider, setFilterProvider] = useState<number | null>(null);
@@ -721,6 +742,9 @@ const BillingRules: React.FC = () => {
     setViduImageDisabledKeys([]);
     setVolcCascadePriceTable({});
     setVolcCascadeDisabledKeys([]);
+    setVolcAudioPriceTable({ ...DEFAULT_VOLC_AUDIO_PRICE_TABLE });
+    setVolcAudioDisabledKeys([]);
+    setVolcAudioDurationUnit('minute');
     form.resetFields();
     form.setFieldsValue({
       pid: '',
@@ -839,6 +863,15 @@ const BillingRules: React.FC = () => {
     } else {
       setVolcCascadePriceTable({});
       setVolcCascadeDisabledKeys([]);
+    }
+    if (item.billing_rule === 'volc_audio_gen') {
+      setVolcAudioPriceTable({ ...DEFAULT_VOLC_AUDIO_PRICE_TABLE, ...(ext.price_table || {}) });
+      setVolcAudioDisabledKeys(Array.isArray(ext.price_table_disabled) ? ext.price_table_disabled : []);
+      setVolcAudioDurationUnit(ext.duration_unit === 'second' ? 'second' : 'minute');
+    } else {
+      setVolcAudioPriceTable({ ...DEFAULT_VOLC_AUDIO_PRICE_TABLE });
+      setVolcAudioDisabledKeys([]);
+      setVolcAudioDurationUnit('minute');
     }
 
     let timeMultipliers: any[] = [];
@@ -1251,6 +1284,16 @@ const BillingRules: React.FC = () => {
         extConfig = {
           price_table: volcCascadePriceTable,
           price_table_disabled: volcCascadeDisabledKeys,
+        };
+      } else if (values.billing_rule === 'volc_audio_gen') {
+        const activeRates = Object.entries(volcAudioPriceTable)
+          .filter(([k]) => !volcAudioDisabledKeys.includes(k))
+          .map(([, v]) => Number(v) || 0);
+        values.duration_rate = activeRates.length > 0 ? Math.max(...activeRates) : 6;
+        extConfig = {
+          duration_unit: volcAudioDurationUnit,
+          price_table: volcAudioPriceTable,
+          ...(volcAudioDisabledKeys.length > 0 ? { price_table_disabled: volcAudioDisabledKeys } : {}),
         };
       } else if (values.billing_rule === 'vidu_image') {
         extConfig = {
@@ -4092,6 +4135,57 @@ const BillingRules: React.FC = () => {
                                   />
                                 );
                               }))).flat(2)}
+                            </div>
+                          </RuleContainer>
+                        );
+                      }
+
+                      if (rule === 'volc_audio_gen') {
+                        const unitSuffix = volcAudioDurationUnit === 'second' ? '/秒' : '/分钟';
+                        return (
+                          <RuleContainer
+                            isLight={_isLight}
+                            title="火山音频生成分模态时长计费"
+                            description="适用 Seed-Audio 1.5：按上游 usage.duration_ms 整秒进位折算时长（不受语速影响，失败免费），按模态精确查表计费。"
+                            extra={
+                              <Button
+                                size="small"
+                                onClick={() => {
+                                  setVolcAudioDurationUnit('minute');
+                                  setVolcAudioPriceTable({ ...DEFAULT_VOLC_AUDIO_PRICE_TABLE });
+                                  setVolcAudioDisabledKeys([]);
+                                }}
+                              >
+                                恢复火山官方基准价
+                              </Button>
+                            }
+                          >
+                            <div style={{ marginBottom: 12, display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                              <Text style={{ fontSize: 13 }}>计费时长单位：</Text>
+                              <Radio.Group
+                                size="small"
+                                buttonStyle="solid"
+                                value={volcAudioDurationUnit}
+                                onChange={(e) => setVolcAudioDurationUnit(e.target.value)}
+                              >
+                                <Radio.Button value="minute">按分钟 (/分钟 · 官方标准)</Radio.Button>
+                                <Radio.Button value="second">按秒 (/秒)</Radio.Button>
+                              </Radio.Group>
+                            </div>
+                            <div style={{ padding: '12px', background: _isLight ? 'rgba(0,0,0,0.02)' : 'rgba(255,255,255,0.02)', borderRadius: 8 }}>
+                              <Text strong style={{ fontSize: '13px', display: 'block', marginBottom: 12 }}>分模态价格表 ({currencyUnit}{unitSuffix})</Text>
+                              {VOLC_AUDIO_MODES.map((m) => (
+                                <PriceTableRow
+                                  key={m.key}
+                                  label={m.label}
+                                  value={volcAudioPriceTable[m.key] ?? 0}
+                                  isDisabled={volcAudioDisabledKeys.includes(m.key)}
+                                  step={0.01}
+                                  addonAfter={unitSuffix}
+                                  onChange={(val) => setVolcAudioPriceTable(prev => ({ ...prev, [m.key]: val }))}
+                                  onActiveChange={(checked) => setVolcAudioDisabledKeys(prev => checked ? prev.filter(k => k !== m.key) : [...prev, m.key])}
+                                />
+                              ))}
                             </div>
                           </RuleContainer>
                         );

@@ -707,7 +707,7 @@ func (s *Server) v1ListChannelCategories(c *gin.Context) {
 
 func (s *Server) v1ListBillingRules(c *gin.Context) {
 	ctx := c.Request.Context()
-	_ = v1compat.EnsurePresetRules(ctx, s.db)
+	_ = s.EnsureForwardRulePresetsAndMigrations(ctx)
 	if s.getSetting("v1_billing_rules_class_backfill_v1") != "1" {
 		_ = s.EnsureBillingRulesClassificationBackfill(ctx)
 	}
@@ -762,7 +762,7 @@ func (s *Server) v1RestoreDefaultBillingRule(c *gin.Context) {
 
 func (s *Server) v1ListForwardRules(c *gin.Context) {
 	ctx := c.Request.Context()
-	_ = v1compat.EnsurePresetRules(ctx, s.db)
+	_ = s.EnsureForwardRulePresetsAndMigrations(ctx)
 	rows := []forward.ForwardRule{}
 	if err := s.readOnly().WithContext(ctx).Order("sort_order DESC, id DESC").Find(&rows).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "list forward rules failed")
@@ -779,6 +779,7 @@ func (s *Server) v1ListForwardRules(c *gin.Context) {
 
 func (s *Server) v1AdminListModels(c *gin.Context) {
 	ctx := c.Request.Context()
+	_ = s.EnsureForwardRulePresetsAndMigrations(ctx)
 	rdb := s.readOnly().WithContext(ctx)
 	q := parseClassificationQuery(c)
 

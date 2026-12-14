@@ -53,6 +53,19 @@ interface TestResult {
   upstream_model?: string;
   category?: string;
   scenario?: string;
+  task_id?: string;
+  log_id?: string;
+  invocation_id?: number;
+  cost_usd?: string;
+  billing_rule_pid?: string;
+  billing_detail?: string;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    cached_tokens?: number;
+    reasoning_tokens?: number;
+    total_tokens?: number;
+  };
   trace_steps?: Array<{
     step: number;
     stage: string;
@@ -127,8 +140,24 @@ const PAYLOAD_PLACEHOLDERS: Record<string, string> = {
   音频: '{\n  "input": "欢迎使用laiai系统",\n  "voice": "alloy"\n}',
 };
 
-const getDefaultPayloadTemplate = (category: string) =>
-  PAYLOAD_PLACEHOLDERS[category] || '{\n  "messages": [\n    {"role": "user", "content": "你好"}\n  ],\n  "temperature": 0.7\n}';
+const getDefaultPayloadTemplate = (category: string, targetType?: string, modelId?: string) => {
+  if (category === '音频' && (targetType === 'volcengine_ark_audio' || /seed-audio-(?!1[.-]0)/i.test(modelId || ''))) {
+    return JSON.stringify({
+      content: [
+        {
+          type: 'text',
+          text: '女声清晰自然地说道：欢迎体验音频生成。时长约 5 秒，无背景音乐。',
+        },
+      ],
+      output_format: 'wav',
+      audio_config: {
+        sample_rate: 44100,
+      },
+      watermark: false,
+    }, null, 2);
+  }
+  return PAYLOAD_PLACEHOLDERS[category] || '{\n  "messages": [\n    {"role": "user", "content": "你好"}\n  ],\n  "temperature": 0.7\n}';
+};
 
 const ChannelTest: React.FC = () => {
     const { t } = useTranslation();
@@ -294,7 +323,7 @@ const ChannelTest: React.FC = () => {
                 custom_body: custom_body,
             };
             if (subChannelId) payload.sub_channel_id = subChannelId;
-            const resp = await (request.post(`/channels/${channelId}/test`, payload, { timeout: 210000 }) as unknown as Promise<{ 
+            const resp = await (request.post(`/channels/${channelId}/test`, payload, { timeout: 360000 }) as unknown as Promise<{ 
                 success: boolean; 
                 err_msg?: string; 
                 latency?: number; 
@@ -308,6 +337,13 @@ const ChannelTest: React.FC = () => {
                 upstream_model?: string;
                 category?: string;
                 scenario?: string;
+                task_id?: string;
+                log_id?: string;
+                invocation_id?: number;
+                cost_usd?: string;
+                billing_rule_pid?: string;
+                billing_detail?: string;
+                usage?: any;
                 trace_steps?: any[];
             }>);
             if (resp.success) {
@@ -326,6 +362,13 @@ const ChannelTest: React.FC = () => {
                         upstream_model: resp.upstream_model,
                         category: resp.category,
                         scenario: resp.scenario,
+                        task_id: resp.task_id,
+                        log_id: resp.log_id,
+                        invocation_id: resp.invocation_id,
+                        cost_usd: resp.cost_usd,
+                        billing_rule_pid: resp.billing_rule_pid,
+                        billing_detail: resp.billing_detail,
+                        usage: resp.usage,
                         trace_steps: resp.trace_steps,
                         timestamp: new Date().toISOString() 
                     } 
@@ -347,6 +390,13 @@ const ChannelTest: React.FC = () => {
                         upstream_model: resp.upstream_model,
                         category: resp.category,
                         scenario: resp.scenario,
+                        task_id: resp.task_id,
+                        log_id: resp.log_id,
+                        invocation_id: resp.invocation_id,
+                        cost_usd: resp.cost_usd,
+                        billing_rule_pid: resp.billing_rule_pid,
+                        billing_detail: resp.billing_detail,
+                        usage: resp.usage,
                         trace_steps: resp.trace_steps,
                         timestamp: new Date().toISOString() 
                     } 
@@ -699,7 +749,8 @@ const ChannelTest: React.FC = () => {
                                                         onClick={(e) => {
                                                             e.stopPropagation();
                                                             const existing = customPayloads[record.model];
-                                                            setEditingPayloadDraft(existing && existing.trim() ? existing : getDefaultPayloadTemplate(category));
+                                                            const selectedTargetType = curRuleId ? forwardRules[curRuleId]?.parsedConfig?.target_type : undefined;
+                                                            setEditingPayloadDraft(existing && existing.trim() ? existing : getDefaultPayloadTemplate(category, selectedTargetType, gModel?.model_id || record.model));
                                                             setEditingPayloadModel(record.model);
                                                         }}
                                                     />
@@ -761,7 +812,7 @@ const ChannelTest: React.FC = () => {
                                 
                                 {activeLogData?.status === 'testing' && (
                                     <div style={{ color: '#569cd6' }}>&gt; 正在拨号并执行网关校验... 
-                                      <span style={{ color: '#9cdcfe', paddingLeft: 8, fontSize: 12 }}>(若是视频/异步任务，可能自动轮询，预计 1-3 分钟，请耐心等待)</span>
+                                      <span style={{ color: '#9cdcfe', paddingLeft: 8, fontSize: 12 }}>(若是视频/图片/音频等异步任务，将自动等待轮询终态，预计 1-5 分钟，请耐心等待)</span>
                                     </div>
                                 )}
 
@@ -809,6 +860,35 @@ const ChannelTest: React.FC = () => {
                                                         </div>
                                                     ))}
                                                 </div>
+                                            </div>
+                                        )}
+
+                                        {/* 统一计费与使用日志摘要 */}
+                                        {(activeLogData.log_id || activeLogData.cost_usd !== undefined) && (
+                                            <div style={{ marginBottom: 12, padding: '8px 12px', borderRadius: 6, background: '#252526', border: '1px solid #333', fontSize: 12 }}>
+                                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
+                                                    {activeLogData.cost_usd !== undefined && (
+                                                        <span>
+                                                            <span style={{ color: '#8c8c8c' }}>实际计费: </span>
+                                                            <strong style={{ color: '#ffd666' }}>${activeLogData.cost_usd}</strong>
+                                                        </span>
+                                                    )}
+                                                    {activeLogData.billing_rule_pid && (
+                                                        <span>
+                                                            <span style={{ color: '#8c8c8c' }}>计费规则: </span>
+                                                            <code style={{ color: '#9cdcfe' }}>{activeLogData.billing_rule_pid}</code>
+                                                        </span>
+                                                    )}
+                                                    {activeLogData.log_id && (
+                                                        <span>
+                                                            <span style={{ color: '#8c8c8c' }}>使用日志: </span>
+                                                            <code style={{ color: '#73d13d' }}>{activeLogData.log_id}</code>
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                {activeLogData.billing_detail && (
+                                                    <div style={{ color: '#aaa', marginTop: 4 }}>{activeLogData.billing_detail}</div>
+                                                )}
                                             </div>
                                         )}
 

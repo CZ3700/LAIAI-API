@@ -3680,6 +3680,7 @@ const Models: React.FC = () => {
                                         <Radio.Button value="kling_video" style={{ fontSize: 11.5, paddingInline: 7, height: 22, lineHeight: '20px' }}>{t('models.rule_kling_video', '可灵视频')}</Radio.Button>
                                         <Radio.Button value="kling4_video" style={{ fontSize: 11.5, paddingInline: 7, height: 22, lineHeight: '20px' }}>{t('models.rule_kling4_video', '可灵 4.0 视频')}</Radio.Button>
                                         <Radio.Button value="vidu_video" style={{ fontSize: 11.5, paddingInline: 7, height: 22, lineHeight: '20px' }}>{t('models.rule_vidu_video', 'Vidu 视频')}</Radio.Button>
+                                        <Radio.Button value="volc_audio_gen" style={{ fontSize: 11.5, paddingInline: 7, height: 22, lineHeight: '20px' }}>{t('models.rule_volc_audio_gen', '火山音频生成')}</Radio.Button>
                                         {allBillingRules.some(b => b.billing_rule === 'volc_enhance_cascade') && (
                                           <Radio.Button value="volc_enhance_cascade" style={{ fontSize: 11.5, paddingInline: 7, height: 22, lineHeight: '20px' }}>{t('models.rule_volc_enhance_cascade', '火山级联封装')}</Radio.Button>
                                         )}

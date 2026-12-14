@@ -261,18 +261,18 @@ func TestV1CompatStage3Endpoints(t *testing.T) {
 		t.Fatalf("exec model_meta: %v", err)
 	}
 
-	// 1. Seeded presets: 14 billing rules, 54 total forward rules in DB, 46 visible via GET /forward-rules.
+	// 1. Seeded presets: 15 billing rules, 57 total forward rules in DB, 55 visible via GET /forward-rules.
 	if err := v1compat.EnsurePresetRules(context.Background(), db); err != nil {
 		t.Fatalf("EnsurePresetRules: %v", err)
 	}
 	var dbBillingCnt, dbForwardCnt int64
 	db.Table("billing_rules").Count(&dbBillingCnt)
 	db.Table("forward_rules").Count(&dbForwardCnt)
-	if dbBillingCnt != 14 {
-		t.Fatalf("expected 14 billing rules in DB, got %d", dbBillingCnt)
+	if dbBillingCnt != 15 {
+		t.Fatalf("expected 15 billing rules in DB, got %d", dbBillingCnt)
 	}
-	if dbForwardCnt != 56 {
-		t.Fatalf("expected 56 forward rules in DB, got %d", dbForwardCnt)
+	if dbForwardCnt != 57 {
+		t.Fatalf("expected 57 forward rules in DB, got %d", dbForwardCnt)
 	}
 
 	wBR := adminDo(t, f, http.MethodGet, "/api/v1/billing-rules", nil, true)
@@ -280,8 +280,8 @@ func TestV1CompatStage3Endpoints(t *testing.T) {
 		t.Fatalf("GET /api/v1/billing-rules status=%d body=%s", wBR.Code, wBR.Body.String())
 	}
 	var brList []map[string]any
-	if err := json.Unmarshal(wBR.Body.Bytes(), &brList); err != nil || len(brList) != 14 {
-		t.Fatalf("expected 14 billing rules in API response, got %d (err=%v)", len(brList), err)
+	if err := json.Unmarshal(wBR.Body.Bytes(), &brList); err != nil || len(brList) != 15 {
+		t.Fatalf("expected 15 billing rules in API response, got %d (err=%v)", len(brList), err)
 	}
 
 	wFR := adminDo(t, f, http.MethodGet, "/api/v1/forward-rules", nil, true)
@@ -289,8 +289,8 @@ func TestV1CompatStage3Endpoints(t *testing.T) {
 		t.Fatalf("GET /api/v1/forward-rules status=%d body=%s", wFR.Code, wFR.Body.String())
 	}
 	var frList []map[string]any
-	if err := json.Unmarshal(wFR.Body.Bytes(), &frList); err != nil || len(frList) != 54 {
-		t.Fatalf("expected 54 visible forward rules, got %d (err=%v)", len(frList), err)
+	if err := json.Unmarshal(wFR.Body.Bytes(), &frList); err != nil || len(frList) != 55 {
+		t.Fatalf("expected 55 visible forward rules, got %d (err=%v)", len(frList), err)
 	}
 
 	// 2. Dashboard / Live Metrics / Models 30d

@@ -623,8 +623,10 @@ type forwardRuleReq struct {
 }
 
 func (s *Server) adminListForwardRules(c *gin.Context) {
+	ctx := c.Request.Context()
+	_ = s.EnsureForwardRulePresetsAndMigrations(ctx)
 	rows := []forward.ForwardRule{}
-	if err := s.readOnly().WithContext(c.Request.Context()).Order("sort_order ASC, id ASC").Find(&rows).Error; err != nil {
+	if err := s.readOnly().WithContext(ctx).Order("sort_order ASC, id ASC").Find(&rows).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "list forward rules failed")
 		return
 	}

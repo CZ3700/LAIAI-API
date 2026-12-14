@@ -222,7 +222,7 @@ func inferInboundCategory(reqPath string) string {
 		return "图片"
 	case strings.Contains(p, "/video"), strings.Contains(p, "/generations/tasks"), strings.Contains(p, "/ent/v2/"):
 		return "视频"
-	case strings.Contains(p, "/audio"), strings.Contains(p, "/tts/"):
+	case strings.Contains(p, "/audio"), strings.Contains(p, "/tts/"), strings.HasSuffix(strings.TrimRight(p, "/"), "/contents/generations"):
 		return "音频"
 	case strings.Contains(p, "/embeddings"):
 		return "向量"
@@ -444,9 +444,19 @@ func computeAudioRuleCost(
 	chars int64,
 	groupRatio, timeMult decimal.Decimal,
 ) (decimal.Decimal, string) {
+	return computeAudioRuleCostWithFeatures(binding, rule, chars, pricing.ExtractedFeatures{}, groupRatio, timeMult)
+}
+
+func computeAudioRuleCostWithFeatures(
+	binding *pricing.ModelRuleBinding,
+	rule *pricing.BillingRule,
+	chars int64,
+	feat pricing.ExtractedFeatures,
+	groupRatio, timeMult decimal.Decimal,
+) (decimal.Decimal, string) {
 	disc := binding.EffectiveDiscount().Mul(groupRatio)
-	feat := pricing.ExtractedFeatures{TimeMultiplier: &timeMult}
-	if chars > 0 {
+	feat.TimeMultiplier = &timeMult
+	if chars > 0 && feat.TextCharacters == nil {
 		c := chars
 		feat.TextCharacters = &c
 	}

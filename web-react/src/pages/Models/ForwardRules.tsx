@@ -22,6 +22,71 @@ const PRESET_CATEGORIES = ['视频', '图片', '聊天', '音频', '封装', '�
 const PRESET_IMAGE_RESOLUTIONS = ['1k', '2k', '4k', '1024x1024'] as const;
 const PRESET_IMAGE_QUALITIES = ['low', 'medium', 'high', 'auto'] as const;
 
+const extractTargetType = (configJson?: string): string => {
+  try {
+    const parsed = JSON.parse(configJson || '{}');
+    return String(parsed?.target_type || '').trim();
+  } catch {
+    return '';
+  }
+};
+
+const AUDIO_PROTOCOL_PRESETS = [
+  {
+    key: 'volcengine_ark_audio',
+    label: '火山方舟 音频生成 1.5 (volcengine_ark_audio)',
+    rule_type: 'volcengine',
+    description:
+      '火山方舟 Seed-Audio 1.5（doubao-seed-audio-1-5-*）同步音频生成通道：支持 /api/v3/contents/generations 原生透传与 OpenAI /v1/audio/speech 自动转换，渠道地址 ark.cn-beijing.volces.com/api/v3，Bearer 鉴权',
+    config: {
+      target_type: 'volcengine_ark_audio',
+      auth_type: 'bearer',
+      path_rewrites: [
+        { old: '/v1/audio/speech', new: '/api/v3/contents/generations' },
+        { old: '/api/v3/contents/generations', new: '/api/v3/contents/generations' },
+      ],
+      path_passthrough: ['/api/v3/contents/generations'],
+    },
+  },
+  {
+    key: 'volcengine_audio_gen',
+    label: '火山音频生成 1.0 (volcengine_audio_gen)',
+    rule_type: 'volcengine',
+    description:
+      'OpenAI 语音接口（/v1/audio/speech）转豆包音频生成 POST /api/v3/tts/create。渠道地址 openspeech.bytedance.com，鉴权 X-Api-Key，模型号在正文 model。',
+    config: {
+      target_type: 'volcengine_audio_gen',
+      auth_type: 'volcengine_tts',
+      path_rewrites: [{ old: '/v1/audio/speech', new: '/api/v3/tts/create' }],
+    },
+  },
+  {
+    key: 'volcengine_tts',
+    label: '火山方舟 语音合成 TTS (volcengine_tts)',
+    rule_type: 'volcengine',
+    description:
+      'OpenAI 语音合成（/v1/audio/speech）转火山方舟 TTS V3 SSE，支持官方原生 /api/v3/tts/unidirectional(sse) 自适应透传。',
+    config: {
+      target_type: 'volcengine_tts',
+      auth_type: 'volcengine_tts',
+      path_rewrites: [
+        { old: '/v1/audio/speech', new: '/api/v3/tts/unidirectional/sse' },
+        { old: '/api/v3/tts/unidirectional/sse', new: '/api/v3/tts/unidirectional/sse' },
+        { old: '/api/v3/tts/unidirectional', new: '/api/v3/tts/unidirectional' },
+      ],
+    },
+  },
+  {
+    key: 'openai_audio',
+    label: 'OpenAI 兼容原生语音',
+    rule_type: 'openai',
+    description: 'OpenAI 原生 /v1/audio/speech 语音接口透传。',
+    config: {
+      path_rewrite: { old: '/v1/audio/speech', new: '/v1/audio/speech' },
+    },
+  },
+] as const;
+
 const filterActiveKeys = <T,>(map?: Record<string, T>, active?: string[]): Record<string, T> | undefined => {
   if (!map || !active) return map;
   const out: Record<string, T> = {};
@@ -452,8 +517,10 @@ const ForwardRules: React.FC = () => {
   const [tencentCropTemplates, setTencentCropTemplates] = useState<Record<string, number>>({});
   const [form] = Form.useForm();
   const category = Form.useWatch('category', form);
-  const isVideoCategory = (Array.isArray(category) ? category[0] : category)?.includes('视频');
-  const isImageCategory = (Array.isArray(category) ? category[0] : category)?.includes('图片');
+  const catVal = Array.isArray(category) ? category[0] : category;
+  const isVideoCategory = catVal?.includes('视频');
+  const isImageCategory = catVal?.includes('图片');
+  const isAudioCategory = catVal?.includes('音频') || catVal?.includes('语音');
   const [activeResKeys, setActiveResKeys] = useState<string[]>([...DEFAULT_CASCADE_RES]);
   const [activeRatios, setActiveRatios] = useState<string[]>([...DEFAULT_CASCADE_RATIOS]);
   const screens = useBreakpoint();
@@ -518,7 +585,9 @@ const ForwardRules: React.FC = () => {
       const lowerQuery = searchQuery.toLowerCase();
       matchQuery = Boolean(
         (item.name && item.name.toLowerCase().includes(lowerQuery)) ||
-        (item.eid && String(item.eid).toLowerCase().includes(lowerQuery))
+        (item.eid && String(item.eid).toLowerCase().includes(lowerQuery)) ||
+        (item.config_json && item.config_json.toLowerCase().includes(lowerQuery)) ||
+        (item.description && item.description.toLowerCase().includes(lowerQuery))
       );
     }
     const matchCategory = categoryFilter === 'all' || item.category === categoryFilter;
@@ -1100,8 +1169,18 @@ const ForwardRules: React.FC = () => {
       title: '模式/厂商类型',
       dataIndex: 'rule_type',
       key: 'rule_type',
-      width: 150,
-      render: (text: string) => <Tag color="purple">{text}</Tag>
+      width: 210,
+      render: (text: string, record: ForwardRule) => {
+        const targetType = extractTargetType(record.config_json);
+        return (
+          <Space size={[4, 4]} wrap>
+            <Tag color="purple" style={{ margin: 0 }}>{text}</Tag>
+            {targetType && targetType !== text && (
+              <Tag color="cyan" style={{ margin: 0, fontFamily: 'monospace', fontSize: 11 }}>{targetType}</Tag>
+            )}
+          </Space>
+        );
+      }
     },
     {
       title: '所属分类',
@@ -1234,7 +1313,7 @@ const ForwardRules: React.FC = () => {
     {
       n: '1',
       body: <>
-        <CText>target_type</CText>：目标协议类型。常用 <CText>openai</CText>、<CText>anthropic</CText>、<CText>gemini</CText>、<CText>volcengine</CText>、<CText>dashscope</CText>、<CText>kling_video</CText>、<CText>minimax_video</CText>、<CText>fal_video</CText>、<CText>vidu</CText>、<CText>tencent_vod_video</CText> 等。
+        <CText>target_type</CText>：目标协议类型。常用 <CText>openai</CText>、<CText>anthropic</CText>、<CText>gemini</CText>、<CText>volcengine</CText>、<CText>volcengine_ark_audio</CText>、<CText>volcengine_audio_gen</CText>、<CText>volcengine_tts</CText>、<CText>dashscope</CText>、<CText>kling_video</CText>、<CText>minimax_video</CText>、<CText>fal_video</CText>、<CText>vidu</CText>、<CText>tencent_vod_video</CText> 等。
       </>,
     },
     {
@@ -1249,7 +1328,7 @@ const ForwardRules: React.FC = () => {
     {
       n: '3',
       body: <>
-        <CText>auth_type</CText>：上游鉴权方式，默认 <CText>bearer</CText>。可选 <CText>query_key</CText>、<CText>x-goog-api-key</CText>、<CText>x-api-key</CText>、<CText>token</CText>（Authorization: Token）、<CText>key</CText>（Authorization: Key）、<CText>tencent_vod</CText>、<CText>tencent_mps</CText> 等。
+        <CText>auth_type</CText>：上游鉴权方式，默认 <CText>bearer</CText>。可选 <CText>query_key</CText>、<CText>x-goog-api-key</CText>、<CText>x-api-key</CText>、<CText>volcengine_tts</CText>（X-Api-Key）、<CText>token</CText>（Authorization: Token）、<CText>key</CText>（Authorization: Key）、<CText>tencent_vod</CText>、<CText>tencent_mps</CText> 等。
       </>,
     },
     {
@@ -1456,7 +1535,17 @@ const ForwardRules: React.FC = () => {
                 >
                   <CardRow label="转发 (EID)"><Tag color="blue">{record.eid || '-'}</Tag></CardRow>
                   <CardRow label="来源类型">{record.is_system === 1 ? <Tag color="blue">系统内置</Tag> : <Tag color="default">自定义</Tag>}</CardRow>
-                  <CardRow label="模式"><Tag color="purple">{record.rule_type}</Tag></CardRow>
+                  <CardRow label="模式">
+                    <Space size={[4, 4]} wrap>
+                      <Tag color="purple" style={{ margin: 0 }}>{record.rule_type}</Tag>
+                      {(() => {
+                        const tt = extractTargetType(record.config_json);
+                        return tt && tt !== record.rule_type
+                          ? <Tag color="cyan" style={{ margin: 0, fontFamily: 'monospace', fontSize: 11 }}>{tt}</Tag>
+                          : null;
+                      })()}
+                    </Space>
+                  </CardRow>
                   <CardRow label="分类"><Tag color={categoryColor}>{record.category || '聊天'}</Tag></CardRow>
                   <CardRow label="排序"><Text>{record.sort_order || 0}</Text></CardRow>
                   {record.description && <CardRow label="描述"><Text type="secondary" style={{ fontSize: 12 }}>{record.description}</Text></CardRow>}
@@ -1511,7 +1600,7 @@ const ForwardRules: React.FC = () => {
           </Form.Item>
 
           <Form.Item name="rule_type" label="映射厂商及模式 (类型标识)" rules={[{ required: true }]}>
-            <Input placeholder="如: openai, anthropic, gemini, kling, tencent, minimax, fal, passthrough" />
+            <Input placeholder="如: openai, anthropic, gemini, volcengine, aliyun, kling, tencent, minimax, vidu, passthrough" />
           </Form.Item>
 
           <Form.Item name="category" label="模型分类属类" rules={[{ required: true }]} initialValue="视频">
@@ -2219,6 +2308,28 @@ const ForwardRules: React.FC = () => {
                 }}
               </Form.Item>
             </>
+          )}
+
+          {isAudioCategory && (
+            <Form.Item label="音频转发协议快捷模板" tooltip="Seed-Audio 1.5（火山方舟 /api/v3/contents/generations + Bearer）与 1.0（openspeech /api/v3/tts/create + X-Api-Key）协议不兼容，可点击快速填充标准协议参数">
+              <Space wrap size={[8, 8]}>
+                {AUDIO_PROTOCOL_PRESETS.map((preset) => (
+                  <Button
+                    key={preset.key}
+                    size="small"
+                    onClick={() => {
+                      form.setFieldValue('rule_type', preset.rule_type);
+                      form.setFieldValue('config_json', JSON.stringify(preset.config, null, 2));
+                      if (!String(form.getFieldValue('description') || '').trim()) {
+                        form.setFieldValue('description', preset.description);
+                      }
+                    }}
+                  >
+                    {preset.label}
+                  </Button>
+                ))}
+              </Space>
+            </Form.Item>
           )}
 
           <Form.Item name="config_json" label="JSON 引擎路由协议参数配置 (核心)" rules={[{ required: true }]}>

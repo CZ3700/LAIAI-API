@@ -820,12 +820,16 @@ func (s *Server) formatInvocationRowsForV1(c *gin.Context, rows []invocation.Inv
 		if k.Name == "创作中心2026" {
 			tokenPG = 1
 		}
+		tokenName := k.Name
+		if inv.APIKeyID == 0 && (strings.HasPrefix(inv.RequestID, "probe_") || strings.HasPrefix(inv.RequestID, "tsk_probe_")) {
+			tokenName = cmp.Or(tokenName, "模型拨测")
+		}
 		entry := gin.H{
 			"id":                inv.ID,
 			"log_id":            inv.RequestID,
 			"request_id":        inv.RequestID,
 			"api_key_id":        inv.APIKeyID,
-			"token_name":        k.Name,
+			"token_name":        tokenName,
 			"token_kid":         cmp.Or(strings.TrimSpace(k.KID), k.Prefix),
 			"token_ha":          int(k.HighAvailability),
 			"token_is_ha":       int(k.HighAvailability),
@@ -1400,9 +1404,9 @@ func modalityToCN(m string) string {
 		return "图片"
 	case "video":
 		return "视频"
-	case "audio":
+	case "audio", "audio_speech", "audio_transcription", "music":
 		return "音频"
-	case "embedding":
+	case "embedding", "embeddings":
 		return "向量"
 	case "rerank":
 		return "排序"
@@ -1417,6 +1421,12 @@ func protocolToEndpoint(proto, modality string) string {
 		return "/v1/messages"
 	case "gemini":
 		return "/v1beta/models"
+	case "responses":
+		return "/v1/responses"
+	case "volcengine_ark_audio":
+		return "/api/v3/contents/generations"
+	case "volcengine_audio_gen":
+		return "/api/v3/tts/create"
 	case "ark", "volcengine":
 		return "/api/v3/contents/generations/tasks"
 	}
@@ -1425,8 +1435,14 @@ func protocolToEndpoint(proto, modality string) string {
 		return "/v1/images/generations"
 	case "video":
 		return "/v1/video/generations"
-	case "embedding":
+	case "audio", "audio_speech":
+		return "/v1/audio/speech"
+	case "audio_transcription":
+		return "/v1/audio/transcriptions"
+	case "embedding", "embeddings":
 		return "/v1/embeddings"
+	case "rerank":
+		return "/v1/rerank"
 	default:
 		return "/v1/chat/completions"
 	}

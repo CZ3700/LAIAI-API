@@ -233,7 +233,7 @@ func TestSyncMarketplaceExcludesArtsSyncsIconsBillingAndForwardRules(t *testing.
 	}
 	wantFwdEID := map[string]string{
 		"doubao-seedance-2-5-260628":  "13712", // 火山方舟 视频生成
-		"doubao-seed-audio-1-5-261128": "15884", // 火山音频生成
+		"doubao-seed-audio-1-5-261128": "15885", // 火山方舟 音频生成 1.5
 		"kling-3.0-omni":              "19306", // 可灵 Omni 视频 3.0（推荐）
 		"hy-image-v3":                 "11857", // 腾讯云 TokenHub 混元生图 3.0
 		"text-embedding-v4":           "12407", // 阿里百炼 DashScope 文本向量
@@ -426,7 +426,7 @@ func TestProbeModelsAutoMatchesBrandAndTypeForwardProtocol(t *testing.T) {
 		"claude-sonnet-4-5":           "14132",
 		"gemini-2.5-pro":              "11574",
 		"doubao-seedream-5-5":         "17682",
-		"doubao-seed-audio-1-5-261128": "15884",
+		"doubao-seed-audio-1-5-261128": "15885",
 		"text-embedding-v4":           "12407",
 		"qwen3-vl-rerank":             "19582",
 	}
@@ -455,5 +455,13 @@ func TestProbeModelsAutoMatchesBrandAndTypeForwardProtocol(t *testing.T) {
 	}
 	if fwdEIDByID[arkURL] != "16252" || fwdEIDByID[arkThirdParty] != "16252" {
 		t.Fatalf("expected Volcengine Ark chat EID 16252, got ark=%q thirdParty=%q", fwdEIDByID[arkURL], fwdEIDByID[arkThirdParty])
+	}
+	_, audio10Fwd := f.srv.matchRulesForProviderAndType("字节火山", "音频", "seed-audio-1.0", "https://openspeech.bytedance.com", "volc_audio_gen", nil, fwdRules)
+	_, audio15Fwd := f.srv.matchRulesForProviderAndType("字节火山", "音频", "doubao-seed-audio-1-5-261128", "https://ark.cn-beijing.volces.com/api/v3", "volc_audio_gen", nil, fwdRules)
+	if fwdEIDByID[audio10Fwd] != "15884" {
+		t.Fatalf("expected seed-audio-1.0 forward EID 15884, got %q", fwdEIDByID[audio10Fwd])
+	}
+	if fwdEIDByID[audio15Fwd] != "15885" {
+		t.Fatalf("expected doubao-seed-audio-1-5-261128 forward EID 15885, got %q", fwdEIDByID[audio15Fwd])
 	}
 }

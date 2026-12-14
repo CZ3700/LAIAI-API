@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/identity"
@@ -30,8 +31,9 @@ type forwardOpts struct {
 	hold        *ledger.Hold // 提交时冻结的 hold（全失败时 release）
 	unsupported error        // build 返回它（==）→ 该 provider 不支持本模态，400 终止不换渠道
 	modality    string       // 400 消息/finish brief 用："embeddings"/"rerank"/"audio"/"image generation"/"image editing"
-	logLabel    string       // 日志前缀："embeddings"/"rerank"/"audio"/"images"/"image-edit"
-	policy      string       // 路由策略（0043，resolveRoutePolicy 求解；空=order 默认加权随机）
+	logLabel       string       // 日志前缀："embeddings"/"rerank"/"audio"/"images"/"image-edit"
+	policy         string       // 路由策略（0043，resolveRoutePolicy 求解；空=order 默认加权随机）
+	attemptTimeout time.Duration
 	// build：为选定渠道 + 解密凭证构造上游请求（含 URL/鉴权/模型映射/header override）。
 	// 返回 opts.unsupported → 400；其他错误 → 500 upstream request build failed。
 	build func(ctx context.Context, ch *Channel, credential string) (*http.Request, error)
@@ -86,7 +88,11 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			lastStatus, lastBody = http.StatusServiceUnavailable, []byte(`{"error":{"message":"upstream configuration error"}}`)
 			continue
 		}
-		attCtx, attCancel := context.WithTimeout(c.Request.Context(), upstreamTimeout)
+		attBudget := o.attemptTimeout
+		if attBudget <= 0 {
+			attBudget = upstreamTimeout
+		}
+		attCtx, attCancel := context.WithTimeout(c.Request.Context(), attBudget)
 		upReq, e := o.build(attCtx, ch, credential)
 		if e != nil {
 			attCancel()

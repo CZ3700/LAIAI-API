@@ -282,6 +282,10 @@ func (s *Server) validateUpstreamTargetURL(rawURL string) error {
 }
 
 func (s *Server) upstreamHTTPClient() *http.Client {
+	return s.upstreamHTTPClientWithTimeout(20 * time.Second)
+}
+
+func (s *Server) upstreamHTTPClientWithTimeout(timeout time.Duration) *http.Client {
 	if s.upstreamHTTP != nil {
 		return s.upstreamHTTP
 	}
@@ -290,7 +294,7 @@ func (s *Server) upstreamHTTPClient() *http.Client {
 		allowPrivate = relay.AllowPrivateFromDB(s.db)
 	}
 	// The dial guard must see the resolved target, including on redirects.
-	cl := relay.NewGuardedClient(20*time.Second, allowPrivate)
+	cl := relay.NewGuardedClient(timeout, allowPrivate)
 	cl.Transport.(*http.Transport).TLSHandshakeTimeout = 10 * time.Second
 	origCheck := cl.CheckRedirect
 	cl.CheckRedirect = func(req *http.Request, via []*http.Request) error {

@@ -178,6 +178,7 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
       case 'vidu_video': return t('rate_display.vidu_video', 'Vidu 视频');
       case 'vidu_image': return t('rate_display.vidu_image', 'Vidu 图片');
       case 'characters': return t('rate_display.characters', '字符计费');
+      case 'volc_audio_gen': return t('rate_display.volc_audio_gen', '火山音频生成');
       case 'volc_enhance_cascade': return t('rate_display.volc_enhance_cascade', '火山级联封装');
       default: return RULE_LABELS[billingRule] || billingRule;
     }
@@ -666,7 +667,50 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
     if (rule.billing_rule === 'volc_enhance_cascade') {
       return renderPriceTableSummary('s');
     }
-    return <Text type="secondary" style={s}>{fp(rule.duration_rate)}{t('rate_display.per_second', '/秒')}</Text>;
+    if (rule.billing_rule === 'volc_audio_gen') {
+      const unit = ext.duration_unit === 'second'
+        ? t('rate_display.per_second', '/秒')
+        : t('rate_display.per_minute', '/分钟');
+      const pt = ext.price_table || {};
+      const disabledKeys: string[] = Array.isArray(ext.price_table_disabled) ? ext.price_table_disabled : [];
+      const audioModes = [
+        { key: 'text', label: t('rate_display.audio_text', '文生音频') },
+        { key: 'ref_no_video', label: t('rate_display.audio_ref_no_video', '多模态参考(无视频)') },
+        { key: 'ref_video', label: t('rate_display.audio_ref_video', '多模态参考(含视频)') },
+        { key: 'dubbing', label: t('rate_display.audio_dubbing', '视频翻配') },
+        { key: 'separate', label: t('rate_display.audio_separate', '音频分轨') },
+      ];
+      const activeItems = audioModes
+        .filter((m) => !disabledKeys.includes(m.key) && pt[m.key] !== undefined && Number.isFinite(Number(pt[m.key])))
+        .map((m) => `${m.label}: `);
+      if (activeItems.length > 0) {
+        const renderedModes = audioModes
+          .filter((m) => !disabledKeys.includes(m.key) && pt[m.key] !== undefined && Number.isFinite(Number(pt[m.key])));
+        const rows: typeof renderedModes[] = [];
+        for (let i = 0; i < renderedModes.length; i += 2) {
+          rows.push(renderedModes.slice(i, i + 2));
+        }
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 0 }}>
+            {rows.map((pair, idx) => (
+              <Text key={idx} type="secondary" style={s}>
+                {pair.map((m, mIdx) => (
+                  <React.Fragment key={m.key}>
+                    {mIdx > 0 && ' · '}
+                    {m.label}: {fp(pt[m.key])}{unit}
+                  </React.Fragment>
+                ))}
+              </Text>
+            ))}
+          </div>
+        );
+      }
+      return <Text type="secondary" style={s}>{fp(rule.duration_rate)}{unit}</Text>;
+    }
+    const fallbackDurUnit = ext.duration_unit === 'minute'
+      ? t('rate_display.per_minute', '/分钟')
+      : t('rate_display.per_second', '/秒');
+    return <Text type="secondary" style={s}>{fp(rule.duration_rate)}{fallbackDurUnit}</Text>;
   };
 
   const hasTimeMultipliers = ext?.enable_time_multipliers && Array.isArray(ext.time_multipliers) && ext.time_multipliers.length > 0;

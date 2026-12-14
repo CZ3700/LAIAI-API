@@ -429,6 +429,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		rg.POST("/api/v3/images/generations", rl.HandleImages)
 		rg.POST("/api/v3/tts/unidirectional", rl.HandleAudioSpeech)
 		rg.POST("/api/v3/tts/unidirectional/sse", rl.HandleAudioSpeech)
+		rg.POST("/api/v3/contents/generations", rl.HandleAudioSpeech)
 		rg.POST("/api/v3/embeddings/multimodal", rl.HandleEmbeddings)
 		rg.POST("/v1/messages", rl.HandleAnthropicMessages)
 		rg.POST("/api/compatible/v1/messages", rl.HandleAnthropicMessages)

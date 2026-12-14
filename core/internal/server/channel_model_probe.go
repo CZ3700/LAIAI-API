@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,6 +19,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/forward"
+	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"github.com/laiai/laiai-next/core/internal/server/v1compat"
@@ -41,6 +46,12 @@ type probedUpstreamModelDTO struct {
 	FixedUSD               float64  `json:"fixed_usd,omitempty"`
 	Exists                 bool     `json:"exists"`
 	ExistingMid            string   `json:"existing_mid,omitempty"`
+}
+
+func isVolcSeedAudio10(lowerModel, lowerURL string) bool {
+	return strings.Contains(lowerModel, "1.0") ||
+		strings.Contains(lowerModel, "1-0") ||
+		strings.Contains(lowerURL, "openspeech")
 }
 
 func (s *Server) matchDefaultRulesForModel(ctx context.Context, modelID, typeName string, billingRules []pricing.BillingRule, forwardRules []forward.ForwardRule) (uint64, uint64) {
@@ -72,6 +83,14 @@ func (s *Server) matchRulesForProviderAndType(
 	findBillingByType := func(bType string) uint64 {
 		for _, r := range billingRules {
 			if r.IsActive == 1 && r.BillingType == bType {
+				return r.ID
+			}
+		}
+		return 0
+	}
+	findBillingByRule := func(bRule string) uint64 {
+		for _, r := range billingRules {
+			if r.IsActive == 1 && r.BillingRule == bRule {
 				return r.ID
 			}
 		}
@@ -226,13 +245,24 @@ func (s *Server) matchRulesForProviderAndType(
 
 	case "音频":
 		if strings.Contains(lowerModel, "seed-audio") || lowerRuleHint == "volc_audio_gen" {
-			bID = cmp.Or(findBillingByPID("77403"), findBillingByPID("78511"), findBillingByType(pricing.BillingTypeDuration))
+			if isVolcSeedAudio10(lowerModel, lowerURL) && lowerRuleHint != "volc_audio_gen" {
+				bID = cmp.Or(findBillingByPID("77403"), findBillingByPID("78511"), findBillingByType(pricing.BillingTypeDuration))
+			} else {
+				bID = cmp.Or(findBillingByPID("77404"), findBillingByRule("volc_audio_gen"), findBillingByPID("77403"), findBillingByPID("78511"), findBillingByType(pricing.BillingTypeDuration))
+			}
 		} else {
 			bID = cmp.Or(findBillingByPID("78511"), findBillingByType(pricing.BillingTypeRequests))
 		}
 		if isVolc || isVolcURL {
 			if strings.Contains(lowerModel, "seed-audio") || lowerRuleHint == "volc_audio_gen" {
-				fID = findFwd([]string{"15884"}, []string{"火山音频生成"}, "音频", "火山音频生成")
+				if isVolcSeedAudio10(lowerModel, lowerURL) {
+					fID = findFwd([]string{"15884"}, []string{"火山音频生成"}, "音频", "火山音频生成")
+				} else {
+					fID = cmp.Or(
+						findFwd([]string{"15885"}, []string{"火山方舟 音频生成 1.5"}, "音频", "音频生成 1.5"),
+						findFwd([]string{"15884"}, []string{"火山音频生成"}, "音频", "火山音频生成"),
+					)
+				}
 			} else if hasAny(lowerModel, "tts", "seed-tts") || hasAny(lowerURL, "openspeech", "volces") {
 				fID = findFwd([]string{"14370"}, []string{"火山方舟 语音合成"}, "音频", "火山方舟 语音合成")
 			}
@@ -564,7 +594,7 @@ func (s *Server) v1ProbeChannelModels(c *gin.Context) {
 		return
 	}
 
-	_ = v1compat.EnsurePresetRules(ctx, s.db)
+	_ = s.EnsureForwardRulePresetsAndMigrations(ctx)
 	var billingRules []pricing.BillingRule
 	_ = s.readOnly().WithContext(ctx).Order("sort_order DESC, id DESC").Find(&billingRules).Error
 	var forwardRules []forward.ForwardRule
@@ -729,7 +759,7 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 		return
 	}
 
-	_ = v1compat.EnsurePresetRules(ctx, s.db)
+	_ = s.EnsureForwardRulePresetsAndMigrations(ctx)
 	var billingRules []pricing.BillingRule
 	_ = s.readOnly().WithContext(ctx).Order("sort_order DESC, id DESC").Find(&billingRules).Error
 	var forwardRules []forward.ForwardRule
@@ -802,6 +832,56 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 	channelModelUIDs := map[string]uint64{}
 	nextUID := s.nextModelUID(ctx, s.db)
 
+	importBaseURL := ""
+	isOpenAIAggregatorChannel := false
+	var openAIChatRuleID uint64
+	if req.ChannelID != nil && *req.ChannelID > 0 {
+		var importCh relay.Channel
+		if err := s.readOnly().WithContext(ctx).First(&importCh, *req.ChannelID).Error; err == nil {
+			importBaseURL = strings.TrimSpace(importCh.BaseURL)
+			chProv := strings.ToLower(strings.TrimSpace(importCh.Provider))
+			presetType := ""
+			presetSys := ""
+			if importMeta, ok := s.loadV1ChannelMetaMap()[importCh.ID]; ok {
+				presetType = strings.ToLower(strings.TrimSpace(importMeta.RawProviderType))
+				if importMeta.PresetID != nil && *importMeta.PresetID > 0 {
+					if cfg, ok2 := s.findV1ChannelConfig(*importMeta.PresetID); ok2 {
+						if importBaseURL == "" {
+							importBaseURL = strings.TrimSpace(cfg.BaseURL)
+						}
+						if presetType == "" {
+							presetType = strings.ToLower(strings.TrimSpace(cfg.ProviderType))
+						}
+						presetSys = strings.ToLower(strings.TrimSpace(cfg.UpstreamSystem))
+					}
+				}
+			}
+			lowerImportBase := strings.ToLower(importBaseURL)
+			isVendorHost := strings.Contains(lowerImportBase, "anthropic") ||
+				strings.Contains(lowerImportBase, "googleapis") ||
+				strings.Contains(lowerImportBase, "generativelanguage") ||
+				strings.Contains(lowerImportBase, "volces") ||
+				strings.Contains(lowerImportBase, "dashscope")
+			isCompatType := func(v string) bool {
+				switch v {
+				case "openai", "newapi", "oneapi", "custom", "compatible", "兼容":
+					return true
+				default:
+					return false
+				}
+			}
+			if !isVendorHost && (isCompatType(chProv) || isCompatType(presetType) || isCompatType(presetSys)) {
+				isOpenAIAggregatorChannel = true
+			}
+		}
+		for _, fr := range forwardRules {
+			if fr.IsActive == 1 && (fr.EID == "18992" || fr.Name == "OpenAI 兼容原生通道 (聊天)") {
+				openAIChatRuleID = fr.ID
+				break
+			}
+		}
+	}
+
 	for _, cand := range cands {
 		modelKey := cmp.Or(cand.TargetModelID, cand.ModelID)
 		upstreamID := cmp.Or(cand.ModelID, modelKey)
@@ -838,12 +918,19 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 		if upstreamID != modelKey {
 			channelUpstreamMap[modelKey] = upstreamID
 		}
-		if req.ChannelID != nil && *req.ChannelID > 0 && cand.ForwardRuleID > 0 && hasExisting && len(existingFwds) > 0 && !slices.Contains(existingFwds, cand.ForwardRuleID) {
-			channelFwdOverrides[modelKey] = cand.ForwardRuleID
+		if req.ChannelID != nil && *req.ChannelID > 0 {
+			if cand.ForwardRuleID > 0 && hasExisting && len(existingFwds) > 0 && !slices.Contains(existingFwds, cand.ForwardRuleID) {
+				channelFwdOverrides[modelKey] = cand.ForwardRuleID
+			} else if cand.ForwardRuleID == 0 && isOpenAIAggregatorChannel && tName == "聊天" && openAIChatRuleID > 0 && hasExisting && len(existingFwds) > 0 && !slices.Contains(existingFwds, openAIChatRuleID) {
+				channelFwdOverrides[modelKey] = openAIChatRuleID
+			}
 		}
 
 		if !hasExisting {
-			bID, fID := s.matchRulesForProviderAndType(pName, tName, modelKey, "", "", billingRules, forwardRules)
+			bID, fID := s.matchRulesForProviderAndType(pName, tName, modelKey, importBaseURL, "", billingRules, forwardRules)
+			if isOpenAIAggregatorChannel && tName == "聊天" && openAIChatRuleID > 0 {
+				fID = openAIChatRuleID
+			}
 			if cand.BillingRuleID > 0 {
 				bID = cand.BillingRuleID
 			}
@@ -1146,6 +1233,12 @@ func buildProbePayloadAndRoute(category, upstreamModel, scenario, baseURL string
 			authKind = "anthropic"
 		case strings.Contains(at, "gemini") || strings.Contains(at, "google") || at == "x-goog-api-key":
 			authKind = "gemini"
+		case at == "volcengine_tts":
+			authKind = "volcengine_tts"
+		case at == "key":
+			authKind = "key"
+		case at == "token":
+			authKind = "token"
 		}
 	}
 
@@ -1211,11 +1304,60 @@ func buildProbePayloadAndRoute(category, upstreamModel, scenario, baseURL string
 			relPath = "/v1/rerank"
 			payload = map[string]any{"model": upstreamModel, "query": "ping", "documents": []string{"ping pong", "hello"}}
 		case "图片":
-			relPath = "/v1/images/generations"
-			payload = map[string]any{"model": upstreamModel, "prompt": "a minimal geometric cube", "size": "1024x1024", "n": 1}
+			switch targetType {
+			case "dashscope_image":
+				relPath = "/api/v1/services/aigc/multimodal-generation/generation"
+				payload = map[string]any{
+					"model":      upstreamModel,
+					"input":      map[string]any{"prompt": "a minimal geometric cube"},
+					"parameters": map[string]any{"size": "1024*1024", "n": 1},
+				}
+			case "gemini_image":
+				relPath = "/v1beta/models/" + upstreamModel + ":generateContent"
+				authKind = "gemini"
+				payload = map[string]any{
+					"contents":         []map[string]any{{"role": "user", "parts": []map[string]any{{"text": "a minimal geometric cube"}}}},
+					"generationConfig": map[string]any{"responseModalities": []string{"TEXT", "IMAGE"}},
+				}
+			default:
+				relPath = "/v1/images/generations"
+				payload = map[string]any{"model": upstreamModel, "prompt": "a minimal geometric cube", "size": "1024x1024", "n": 1}
+			}
 		case "音频":
-			relPath = "/v1/audio/speech"
-			payload = map[string]any{"model": upstreamModel, "input": "ping", "voice": "alloy"}
+			if targetType == "volcengine_ark_audio" || (strings.Contains(lowerModel, "seed-audio") && !isVolcSeedAudio10(lowerModel, lowerBase)) {
+				relPath = "/api/v3/contents/generations"
+				authKind = "bearer"
+				payload = map[string]any{
+					"model": upstreamModel,
+					"content": []map[string]any{
+						{
+							"type": "text",
+							"text": "女声清晰自然地说道：欢迎体验音频生成。时长约 5 秒，无背景音乐。",
+						},
+					},
+					"output_format": "wav",
+					"audio_config": map[string]any{
+						"sample_rate": 44100,
+					},
+					"watermark": false,
+				}
+			} else if targetType == "volcengine_audio_gen" {
+				relPath = "/api/v3/tts/create"
+				payload = map[string]any{
+					"model":       upstreamModel,
+					"text_prompt": "欢迎使用模型拨测",
+					"audio_config": map[string]any{
+						"format":        "mp3",
+						"sample_rate":   44100,
+						"speech_rate":   0,
+						"loudness_rate": 0,
+						"pitch_rate":    0,
+					},
+				}
+			} else {
+				relPath = "/v1/audio/speech"
+				payload = map[string]any{"model": upstreamModel, "input": "ping", "voice": "alloy"}
+			}
 		case "视频", "封装":
 			res := "480p"
 			switch scenario {
@@ -1345,20 +1487,103 @@ func unpackProbeSSEResponse(raw string) (map[string]any, bool) {
 	return out, true
 }
 
+func isAsyncProbeCategory(typeName string) bool {
+	switch strings.TrimSpace(typeName) {
+	case "视频", "图片", "音频", "封装":
+		return true
+	default:
+		return false
+	}
+}
+
+func probeIsDashscopeAsync(targetType, relPath string) bool {
+	tt := strings.ToLower(strings.TrimSpace(targetType))
+	if tt == "dashscope" || tt == "dashscope_image" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(strings.TrimSpace(relPath)), "/api/v1/services/aigc/")
+}
+
+func applyProbeAuthHeaders(req *http.Request, authKind, credPlain, targetType, relPath string, isPost bool) {
+	switch authKind {
+	case "anthropic":
+		req.Header.Set("x-api-key", credPlain)
+		req.Header.Set("anthropic-version", "2023-06-01")
+	case "gemini":
+		req.Header.Set("x-goog-api-key", credPlain)
+	case "volcengine_tts":
+		req.Header.Set("X-Api-Key", credPlain)
+	case "key":
+		req.Header.Set("Authorization", "Key "+credPlain)
+	case "token":
+		req.Header.Set("Authorization", "Token "+credPlain)
+	default:
+		req.Header.Set("Authorization", "Bearer "+credPlain)
+	}
+	if isPost && probeIsDashscopeAsync(targetType, relPath) {
+		req.Header.Set("X-DashScope-Async", "enable")
+	}
+}
+
+func formatProbeCurlHeaders(authKind, targetType, relPath string) string {
+	var authHdr string
+	switch authKind {
+	case "anthropic":
+		authHdr = `-H "x-api-key: sk-****" -H "anthropic-version: 2023-06-01"`
+	case "gemini":
+		authHdr = `-H "x-goog-api-key: sk-****"`
+	case "volcengine_tts":
+		authHdr = `-H "X-Api-Key: sk-****"`
+	case "key":
+		authHdr = `-H "Authorization: Key sk-****"`
+	case "token":
+		authHdr = `-H "Authorization: Token sk-****"`
+	default:
+		authHdr = `-H "Authorization: Bearer sk-****"`
+	}
+	if probeIsDashscopeAsync(targetType, relPath) {
+		authHdr += ` -H "X-DashScope-Async: enable"`
+	}
+	return authHdr
+}
+
+func isSyncResponseID(raw string) bool {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(low, "chatcmpl-") ||
+		strings.HasPrefix(low, "cmpl-") ||
+		strings.HasPrefix(low, "msg_") ||
+		strings.HasPrefix(low, "resp_") ||
+		strings.HasPrefix(low, "cg-")
+}
+
 func extractProbeTaskID(v any) string {
 	m, ok := v.(map[string]any)
 	if !ok || m == nil {
 		return ""
 	}
-	for _, k := range []string{"task_id", "taskId", "id"} {
-		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
-			return strings.TrimSpace(s)
+	hasAsyncHint := normalizeProbeTaskStatus(extractProbeTaskStatus(m)) == "running"
+	findKey := func(obj map[string]any) string {
+		for _, k := range []string{"task_id", "taskId", "job_id", "id"} {
+			if s, ok := obj[k].(string); ok {
+				s = strings.TrimSpace(s)
+				if s == "" {
+					continue
+				}
+				if k == "id" && !hasAsyncHint && isSyncResponseID(s) {
+					continue
+				}
+				return s
+			}
 		}
+		return ""
 	}
-	if data, ok := m["data"].(map[string]any); ok {
-		for _, k := range []string{"task_id", "taskId", "id"} {
-			if s, ok := data[k].(string); ok && strings.TrimSpace(s) != "" {
-				return strings.TrimSpace(s)
+	if s := findKey(m); s != "" {
+		return s
+	}
+	for _, nested := range []string{"data", "output", "result"} {
+		if sub, ok := m[nested].(map[string]any); ok {
+			if s := findKey(sub); s != "" {
+				return s
 			}
 		}
 	}
@@ -1378,9 +1603,13 @@ func joinProbeBaseAndPath(baseTrim, relPath string) string {
 }
 
 var (
-	probePollTimeout      = 180 * time.Second
-	probePollInitialDelay = 4 * time.Second
-	probePollRetryDelay   = 2 * time.Second
+	probeRequestTimeout      = 120 * time.Second
+	probeMediaRequestTimeout = 300 * time.Second
+	probeArkAudio15Timeout   = 600 * time.Second
+	probePollTimeout         = 300 * time.Second
+	probePollPerReqTimeout   = 30 * time.Second
+	probePollInitialDelay    = 4 * time.Second
+	probePollRetryDelay      = 2 * time.Second
 )
 
 func extractProbeTaskStatus(v any) string {
@@ -1388,17 +1617,21 @@ func extractProbeTaskStatus(v any) string {
 	if !ok || m == nil {
 		return ""
 	}
-	for _, k := range []string{"status", "task_status", "state"} {
-		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
-			return strings.ToLower(strings.TrimSpace(s))
+	checkMap := func(obj map[string]any) string {
+		for _, k := range []string{"status", "task_status", "state", "task_state"} {
+			if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
+				return strings.ToLower(strings.TrimSpace(s))
+			}
 		}
+		return ""
 	}
-	for _, nested := range []string{"data", "output"} {
+	if s := checkMap(m); s != "" {
+		return s
+	}
+	for _, nested := range []string{"data", "output", "result"} {
 		if sub, ok := m[nested].(map[string]any); ok {
-			for _, k := range []string{"status", "task_status", "state"} {
-				if s, ok := sub[k].(string); ok && strings.TrimSpace(s) != "" {
-					return strings.ToLower(strings.TrimSpace(s))
-				}
+			if s := checkMap(sub); s != "" {
+				return s
 			}
 		}
 	}
@@ -1411,7 +1644,8 @@ func normalizeProbeTaskStatus(raw string) string {
 		return "succeeded"
 	case "failed", "error", "cancelled", "canceled", "expired", "timeout":
 		return "failed"
-	case "queued", "pending", "submitted", "running", "processing", "in_progress", "created":
+	case "queued", "pending", "submitted", "running", "processing", "in_progress", "created",
+		"waiting", "initializing", "starting", "submitting", "in_queue":
 		return "running"
 	default:
 		return ""
@@ -1423,13 +1657,55 @@ func probeHasTerminalMediaPayload(v any) bool {
 	if !ok || m == nil {
 		return false
 	}
-	if c, ok := m["content"].(map[string]any); ok {
-		if u, ok := c["video_url"].(string); ok && strings.TrimSpace(u) != "" {
+	if ct, ok := m["content_type"].(string); ok {
+		lowCT := strings.ToLower(strings.TrimSpace(ct))
+		if strings.HasPrefix(lowCT, "audio/") || strings.HasPrefix(lowCT, "image/") || strings.HasPrefix(lowCT, "video/") {
 			return true
 		}
 	}
-	if u, ok := m["video_url"].(string); ok && strings.TrimSpace(u) != "" {
+	hasNonEmptyURL := func(obj map[string]any, keys ...string) bool {
+		for _, k := range keys {
+			if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
+				return true
+			}
+		}
+		return false
+	}
+	hasNonEmptySlice := func(obj map[string]any, keys ...string) bool {
+		for _, k := range keys {
+			if arr, ok := obj[k].([]any); ok && len(arr) > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	if hasNonEmptyURL(m, "video_url", "image_url", "audio_url", "audio", "url") {
 		return true
+	}
+	if hasNonEmptySlice(m, "images", "audios", "clips", "candidates") {
+		return true
+	}
+	if c, ok := m["content"].(map[string]any); ok {
+		if hasNonEmptyURL(c, "video_url", "image_url", "audio_url") ||
+			hasNonEmptySlice(c, "audios", "subtitles") {
+			return true
+		}
+	}
+	if out, ok := m["output"].(map[string]any); ok {
+		if hasNonEmptyURL(out, "video_url", "image_url", "audio_url", "audio") ||
+			hasNonEmptySlice(out, "results", "choices") {
+			return true
+		}
+	}
+	if dataMap, ok := m["data"].(map[string]any); ok {
+		if hasNonEmptyURL(dataMap, "video_url", "image_url", "audio_url", "audio") {
+			return true
+		}
+		if tr, ok := dataMap["task_result"].(map[string]any); ok {
+			if hasNonEmptySlice(tr, "videos", "images", "audios") {
+				return true
+			}
+		}
 	}
 	if arr, ok := m["data"].([]any); ok && len(arr) > 0 {
 		if first, ok := arr[0].(map[string]any); ok {
@@ -1461,9 +1737,54 @@ func resolveProbePollPath(relPath, upstreamModel, taskID string, fwd *forward.Re
 	}
 }
 
+func extractProbeExplicitPollEndpoint(v any) string {
+	m, ok := v.(map[string]any)
+	if !ok || m == nil {
+		return ""
+	}
+	check := func(obj map[string]any) string {
+		for _, k := range []string{"status_url", "poll_url"} {
+			if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+		if urls, ok := obj["urls"].(map[string]any); ok {
+			if s, ok := urls["get"].(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+		return ""
+	}
+	if s := check(m); s != "" {
+		return s
+	}
+	if sub, ok := m["data"].(map[string]any); ok {
+		return check(sub)
+	}
+	return ""
+}
+
+func resolveProbePollURL(baseTrim, relPath, upstreamModel, taskID string, initResp any, fwd *forward.ResolvedForward) (string, string) {
+	if explicit := extractProbeExplicitPollEndpoint(initResp); explicit != "" {
+		if strings.HasPrefix(explicit, "/") {
+			return joinProbeBaseAndPath(baseTrim, explicit), explicit
+		}
+		if baseParsed, err1 := url.Parse(baseTrim); err1 == nil {
+			if expParsed, err2 := url.Parse(explicit); err2 == nil &&
+				expParsed.Scheme != "" && expParsed.Host != "" &&
+				strings.EqualFold(expParsed.Scheme, baseParsed.Scheme) &&
+				strings.EqualFold(expParsed.Host, baseParsed.Host) {
+				return explicit, expParsed.RequestURI()
+			}
+		}
+	}
+	pollPath := resolveProbePollPath(relPath, upstreamModel, taskID, fwd)
+	return joinProbeBaseAndPath(baseTrim, pollPath), pollPath
+}
+
 func (s *Server) pollProbeAsyncTask(
 	ctx context.Context,
-	pollURL, authKind, credPlain string,
+	pollURL, authKind, credPlain, targetType string,
 ) (finalResp any, terminalStatus string, attempts int, errMsg string) {
 	deadline := time.Now().Add(probePollTimeout)
 	const maxConsecutiveErrors = 5
@@ -1490,22 +1811,14 @@ func (s *Server) pollProbeAsyncTask(
 			}
 		}
 
-		reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		reqCtx, cancel := context.WithTimeout(ctx, probePollPerReqTimeout)
 		pReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, pollURL, nil)
 		if err != nil {
 			cancel()
 			return finalResp, "error", attempts, err.Error()
 		}
-		switch authKind {
-		case "anthropic":
-			pReq.Header.Set("x-api-key", credPlain)
-			pReq.Header.Set("anthropic-version", "2023-06-01")
-		case "gemini":
-			pReq.Header.Set("x-goog-api-key", credPlain)
-		default:
-			pReq.Header.Set("Authorization", "Bearer "+credPlain)
-		}
-		resp, doErr := s.upstreamHTTPClient().Do(pReq)
+		applyProbeAuthHeaders(pReq, authKind, credPlain, targetType, pollURL, false)
+		resp, doErr := s.upstreamHTTPClientWithTimeout(0).Do(pReq)
 		if doErr != nil {
 			cancel()
 			consecutiveErrs++
@@ -1704,7 +2017,14 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 			resolvedFwd = &parsed
 		}
 	} else if s.forwardResolver != nil {
-		if fwd, ferr := s.forwardResolver.ResolveForModel(ctx, s.db, targetModel, typeName, entryPath); ferr == nil && fwd != nil {
+		var chModelFwdID uint64
+		var cm relay.ChannelModelMeta
+		if err := s.readOnly().WithContext(ctx).Select("forward_rule_id").
+			Where("channel_id = ? AND model = ? AND enabled = 1", ch.ID, targetModel).
+			First(&cm).Error; err == nil {
+			chModelFwdID = cm.ForwardRuleID
+		}
+		if fwd, ferr := s.forwardResolver.ResolveForChannelModel(ctx, s.db, chModelFwdID, chCopy.DefaultForwardRuleID, targetModel, typeName, entryPath); ferr == nil && fwd != nil {
 			resolvedFwd = fwd
 		}
 	}
@@ -1801,17 +2121,14 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 		},
 	}
 
+	targetType := ""
+	if resolvedFwd != nil {
+		targetType = strings.TrimSpace(resolvedFwd.TargetType)
+	}
+
 	bodyBytes, _ := json.Marshal(payload)
 	buildCurl := func() string {
-		var authHdr string
-		switch authKind {
-		case "anthropic":
-			authHdr = `-H "x-api-key: sk-****" -H "anthropic-version: 2023-06-01"`
-		case "gemini":
-			authHdr = `-H "x-goog-api-key: sk-****"`
-		default:
-			authHdr = `-H "Authorization: Bearer sk-****"`
-		}
+		authHdr := formatProbeCurlHeaders(authKind, targetType, relPath)
 		return fmt.Sprintf(`curl -X POST %q -H "Content-Type: application/json" %s -d '%s'`, targetURL, authHdr, string(bodyBytes))
 	}
 
@@ -1843,7 +2160,13 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 		return
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	initialTimeout := probeRequestTimeout
+	if strings.EqualFold(targetType, "volcengine_ark_audio") {
+		initialTimeout = probeArkAudio15Timeout
+	} else if isAsyncProbeCategory(typeName) {
+		initialTimeout = probeMediaRequestTimeout
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, initialTimeout)
 	defer cancel()
 	upReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -1851,18 +2174,11 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 		return
 	}
 	upReq.Header.Set("Content-Type", "application/json")
-	switch authKind {
-	case "anthropic":
-		upReq.Header.Set("x-api-key", credPlain)
-		upReq.Header.Set("anthropic-version", "2023-06-01")
-	case "gemini":
-		upReq.Header.Set("x-goog-api-key", credPlain)
-	default:
-		upReq.Header.Set("Authorization", "Bearer "+credPlain)
-	}
+	applyProbeAuthHeaders(upReq, authKind, credPlain, targetType, relPath, true)
 	t0 := time.Now()
-	resp, doErr := s.upstreamHTTPClient().Do(upReq)
-	latency := time.Since(t0).Milliseconds()
+	resp, doErr := s.upstreamHTTPClientWithTimeout(0).Do(upReq)
+	frtMs := time.Since(t0).Milliseconds()
+	latency := frtMs
 	if doErr != nil {
 		traceSteps = append(traceSteps, gin.H{
 			"step":   5,
@@ -1870,6 +2186,16 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 			"title":  "上游网络请求异常",
 			"detail": fmt.Sprintf("耗时 %dms · %s", latency, doErr.Error()),
 			"status": "error",
+		})
+		usage, feat, usageSrc := extractProbeUsageAndFeatures(typeName, scenario, payload, nil, false)
+		costUSD, billPID, billDetail := s.computeProbeCost(ctx, &ch, targetModel, &binding, usage, feat, false)
+		invID, logID := s.recordProbeInvocation(c, &chCopy, activeSubID, targetModel, typeName, scenario, authKind, resolvedFwd, billPID, costUSD, usage, usageSrc, 0, scenario == "stream", 1, int(frtMs), int(latency), "", "probe_network_error", false)
+		traceSteps = append(traceSteps, gin.H{
+			"step":   6,
+			"stage":  "billing_log",
+			"title":  "统一计费与使用日志入库",
+			"detail": fmt.Sprintf("费用 $%s (%s) · 日志 %s", costUSD.String(), billDetail, cmp.Or(logID, "未写入")),
+			"status": "normal",
 		})
 		c.JSON(http.StatusOK, gin.H{
 			"success":           false,
@@ -1883,6 +2209,11 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 			"scenario":          scenario,
 			"matched_rule":      matchedRule,
 			"cascade_preflight": cascadePreflight,
+			"log_id":            logID,
+			"invocation_id":     invID,
+			"cost_usd":          costUSD.StringFixed(6),
+			"billing_rule_pid":  billPID,
+			"billing_detail":    billDetail,
 			"trace_steps":       traceSteps,
 			"request_data":      payload,
 			"response_data": gin.H{
@@ -1898,12 +2229,25 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 	rawText := string(respBytes)
 	okResp := resp.StatusCode >= 200 && resp.StatusCode < 300
 	var parsedResp any
+	isStreamResp := scenario == "stream"
 	if okResp {
-		isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") ||
+		ctLower := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+		isBinaryMedia := strings.HasPrefix(ctLower, "audio/") ||
+			strings.HasPrefix(ctLower, "image/") ||
+			strings.HasPrefix(ctLower, "video/") ||
+			strings.HasPrefix(ctLower, "application/octet-stream")
+		isSSE := strings.Contains(ctLower, "text/event-stream") ||
 			strings.Contains(rawText, "\ndata:") || strings.HasPrefix(strings.TrimSpace(rawText), "data:")
 		if isSSE {
 			if sseObj, ok := unpackProbeSSEResponse(rawText); ok {
 				parsedResp = sseObj
+				isStreamResp = true
+			}
+		} else if isBinaryMedia {
+			parsedResp = gin.H{
+				"status":       "success",
+				"content_type": ctLower,
+				"bytes":        len(respBytes),
 			}
 		}
 		if parsedResp == nil {
@@ -1930,14 +2274,15 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 	respTraceDetail := fmt.Sprintf("HTTP %d · 耗时 %dms", resp.StatusCode, latency)
 	respTraceStatus := "pass"
 	taskID := ""
+	isAsyncCat := isAsyncProbeCategory(typeName)
 	if !okResp {
 		respTraceStatus = "error"
 		errMsg = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(rawText))
 		if len(errMsg) > 300 {
-			errMsg = errMsg[:300]
+			errMsg = truncateRunes(errMsg, 300)
 		}
 		respTraceDetail = fmt.Sprintf("HTTP %d 失败 · 耗时 %dms", resp.StatusCode, latency)
-	} else if tid := extractProbeTaskID(parsedResp); tid != "" && (typeName == "视频" || typeName == "图片" || typeName == "封装") {
+	} else if tid := extractProbeTaskID(parsedResp); tid != "" && isAsyncCat {
 		taskID = tid
 		respTraceDetail = fmt.Sprintf("HTTP %d · 耗时 %dms · 异步任务 ID: %s", resp.StatusCode, latency, taskID)
 	} else if sseMap, ok := parsedResp.(map[string]any); ok && sseMap["stream"] == true {
@@ -1951,15 +2296,16 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 		"status": respTraceStatus,
 	})
 
-	// Align with tkeapi: for async video/image tasks that return a pending task_id,
-	// poll upstream until terminal state so the final result (e.g. video_url) is displayed.
+	// Align with tkeapi: for async video/image/audio tasks returning a task_id without terminal media payload,
+	// poll upstream until terminal state so the final result & billing usage are captured.
+	pollAttempts := 0
 	initStatus := normalizeProbeTaskStatus(extractProbeTaskStatus(parsedResp))
-	shouldPoll := okResp && taskID != "" && (typeName == "视频" || typeName == "图片" || typeName == "封装") &&
+	shouldPoll := okResp && taskID != "" && isAsyncCat &&
 		initStatus != "succeeded" && initStatus != "failed" && !probeHasTerminalMediaPayload(parsedResp)
 	if shouldPoll {
-		pollPath := resolveProbePollPath(relPath, upstreamModel, taskID, resolvedFwd)
-		pollURL := joinProbeBaseAndPath(baseTrim, pollPath)
-		polledResp, termStatus, attempts, pollErr := s.pollProbeAsyncTask(ctx, pollURL, authKind, credPlain)
+		pollURL, pollDisplayPath := resolveProbePollURL(baseTrim, relPath, upstreamModel, taskID, parsedResp, resolvedFwd)
+		polledResp, termStatus, attempts, pollErr := s.pollProbeAsyncTask(ctx, pollURL, authKind, credPlain, targetType)
+		pollAttempts = attempts
 		latency = time.Since(t0).Milliseconds()
 		if polledResp != nil {
 			parsedResp = polledResp
@@ -1970,7 +2316,7 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 				"step":   6,
 				"stage":  "task_poll",
 				"title":  "异步任务轮询终态",
-				"detail": fmt.Sprintf("任务 %s 执行成功 · 轮询 %d 次 · 总耗时 %dms · 轮询路径 %s", taskID, attempts, latency, pollPath),
+				"detail": fmt.Sprintf("任务 %s 执行成功 · 轮询 %d 次 · 总耗时 %dms · 轮询路径 %s", taskID, attempts, latency, pollDisplayPath),
 				"status": "pass",
 			})
 		case "failed":
@@ -1981,6 +2327,16 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 				"stage":  "task_poll",
 				"title":  "异步任务轮询终态",
 				"detail": fmt.Sprintf("任务 %s 失败 (%s) · 轮询 %d 次 · 总耗时 %dms", taskID, errMsg, attempts, latency),
+				"status": "error",
+			})
+		case "error", "cancelled":
+			okResp = false
+			errMsg = cmp.Or(pollErr, "异步任务轮询失败")
+			traceSteps = append(traceSteps, gin.H{
+				"step":   6,
+				"stage":  "task_poll",
+				"title":  "异步任务轮询异常",
+				"detail": fmt.Sprintf("任务 %s 轮询异常 (%s) · 轮询 %d 次 · 总耗时 %dms", taskID, errMsg, attempts, latency),
 				"status": "error",
 			})
 		default:
@@ -1994,6 +2350,26 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 		}
 	}
 
+	usage, feat, usageSrc := extractProbeUsageAndFeatures(typeName, scenario, payload, parsedResp, okResp)
+	costUSD, billPID, billDetail := s.computeProbeCost(ctx, &ch, targetModel, &binding, usage, feat, okResp)
+	upstreamReqID := cmp.Or(taskID, extractProbeResponseID(parsedResp), strings.TrimSpace(resp.Header.Get("X-Request-Id")))
+	errBrief := ""
+	if !okResp {
+		errBrief = cmp.Or(truncateRunes(errMsg, 200), fmt.Sprintf("http_%d", resp.StatusCode))
+	}
+	invID, logID := s.recordProbeInvocation(
+		c, &chCopy, activeSubID, targetModel, typeName, scenario, authKind, resolvedFwd,
+		billPID, costUSD, usage, usageSrc, resp.StatusCode, isStreamResp,
+		1+pollAttempts, int(frtMs), int(latency), upstreamReqID, errBrief, okResp,
+	)
+	traceSteps = append(traceSteps, gin.H{
+		"step":   len(traceSteps) + 1,
+		"stage":  "billing_log",
+		"title":  "统一计费与使用日志入库",
+		"detail": fmt.Sprintf("实计费用 $%s (%s) · 使用日志 %s", costUSD.StringFixed(6), cmp.Or(billPID, "默认价目"), cmp.Or(logID, "未写入")),
+		"status": map[bool]string{true: "pass", false: "normal"}[okResp],
+	})
+
 	c.JSON(http.StatusOK, gin.H{
 		"success":           okResp,
 		"err_msg":           errMsg,
@@ -2006,9 +2382,627 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 		"scenario":          scenario,
 		"matched_rule":      matchedRule,
 		"cascade_preflight": cascadePreflight,
-		"trace_steps":       traceSteps,
-		"request_data":      payload,
-		"response_data":     parsedResp,
-		"curl_command":      buildCurl(),
+		"task_id":           taskID,
+		"log_id":            logID,
+		"invocation_id":     invID,
+		"cost_usd":          costUSD.StringFixed(6),
+		"billing_rule_pid":  billPID,
+		"billing_detail":    billDetail,
+		"usage": gin.H{
+			"prompt_tokens":     usage.Prompt,
+			"completion_tokens": usage.Completion,
+			"cached_tokens":     usage.Cached,
+			"reasoning_tokens":  usage.ReasoningTokens,
+			"total_tokens":      usage.Total,
+		},
+		"trace_steps":   traceSteps,
+		"request_data":  payload,
+		"response_data": parsedResp,
+		"curl_command":  buildCurl(),
 	})
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
+}
+
+func extractProbeResponseID(v any) string {
+	m, ok := v.(map[string]any)
+	if !ok || m == nil {
+		return ""
+	}
+	for _, k := range []string{"request_id", "id", "task_id", "taskId"} {
+		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+func probeAnyInt64(v any) (int64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return int64(x), true
+	case int64:
+		return x, true
+	case int:
+		return int64(x), true
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return n, true
+		}
+	case string:
+		if n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func probeAnyFloat64(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case int64:
+		return float64(x), true
+	case int:
+		return float64(x), true
+	case json.Number:
+		if f, err := x.Float64(); err == nil {
+			return f, true
+		}
+	case string:
+		if f, err := strconv.ParseFloat(strings.TrimSpace(x), 64); err == nil {
+			return f, true
+		}
+	}
+	return 0, false
+}
+
+func modalityForProbeCategory(typeName, scenario string) string {
+	if strings.TrimSpace(scenario) == "stt" {
+		return invocation.ModalityAudioSTT
+	}
+	switch strings.TrimSpace(typeName) {
+	case "图片":
+		return invocation.ModalityImage
+	case "视频", "封装":
+		return invocation.ModalityVideo
+	case "音频":
+		return invocation.ModalityAudioSpeech
+	case "向量":
+		return invocation.ModalityEmbeddings
+	case "排序":
+		return invocation.ModalityRerank
+	default:
+		return invocation.ModalityChat
+	}
+}
+
+func protocolForProbeScenario(scenario, authKind string, fwd *forward.ResolvedForward) string {
+	switch strings.TrimSpace(scenario) {
+	case "anthropic_messages":
+		return "anthropic"
+	case "gemini_native":
+		return "gemini"
+	case "openai_responses":
+		return "responses"
+	}
+	if authKind == "anthropic" {
+		return "anthropic"
+	}
+	if authKind == "gemini" {
+		return "gemini"
+	}
+	if fwd != nil && strings.TrimSpace(fwd.TargetType) != "" {
+		return strings.TrimSpace(fwd.TargetType)
+	}
+	return "openai"
+}
+
+func extractProbeUsageAndFeatures(typeName, scenario string, payload map[string]any, finalResp any, okResp bool) (pricing.UsageTokens, pricing.ExtractedFeatures, string) {
+	var ut pricing.UsageTokens
+	var feat pricing.ExtractedFeatures
+	hasUpstreamUsage := false
+
+	applyUsageMap := func(u map[string]any) {
+		if u == nil {
+			return
+		}
+		for _, k := range []string{"prompt_tokens", "input_tokens", "promptTokenCount"} {
+			if n, ok := probeAnyInt64(u[k]); ok && n > 0 {
+				ut.Prompt = n
+				hasUpstreamUsage = true
+				break
+			}
+		}
+		for _, k := range []string{"completion_tokens", "output_tokens", "candidatesTokenCount"} {
+			if n, ok := probeAnyInt64(u[k]); ok && n > 0 {
+				ut.Completion = n
+				hasUpstreamUsage = true
+				break
+			}
+		}
+		for _, k := range []string{"total_tokens", "totalTokenCount"} {
+			if n, ok := probeAnyInt64(u[k]); ok && n > 0 {
+				ut.Total = n
+				ut.HasTotalTokens = true
+				hasUpstreamUsage = true
+				break
+			}
+		}
+		if n, ok := probeAnyInt64(u["cache_read_input_tokens"]); ok && n > 0 {
+			ut.Cached = n
+		} else if n, ok := probeAnyInt64(u["cachedContentTokenCount"]); ok && n > 0 {
+			ut.Cached = n
+		} else if det, ok := u["prompt_tokens_details"].(map[string]any); ok {
+			if n, ok := probeAnyInt64(det["cached_tokens"]); ok && n > 0 {
+				ut.Cached = n
+			}
+			if n, ok := probeAnyInt64(det["audio_tokens"]); ok && n > 0 {
+				ut.AudioTokens = n
+			}
+		}
+		if n, ok := probeAnyInt64(u["cache_creation_input_tokens"]); ok && n > 0 {
+			ut.CacheWrite = n
+			ut.CacheCreation = n
+		}
+		if n, ok := probeAnyInt64(u["reasoning_tokens"]); ok && n > 0 {
+			ut.ReasoningTokens = n
+		} else if det, ok := u["completion_tokens_details"].(map[string]any); ok {
+			if n, ok := probeAnyInt64(det["reasoning_tokens"]); ok && n > 0 {
+				ut.ReasoningTokens = n
+			}
+		}
+		if n, ok := probeAnyInt64(u["audio_tokens"]); ok && n > 0 && ut.AudioTokens == 0 {
+			ut.AudioTokens = n
+		}
+		if n, ok := probeAnyInt64(u["image_count"]); ok && n > 0 {
+			imgN := n
+			feat.ImageCount = &imgN
+		}
+	}
+
+	var respMap map[string]any
+	if m, ok := finalResp.(map[string]any); ok {
+		respMap = m
+		if u, ok := m["usage"].(map[string]any); ok {
+			applyUsageMap(u)
+		} else if out, ok := m["output"].(map[string]any); ok {
+			if u, ok := out["usage"].(map[string]any); ok {
+				applyUsageMap(u)
+			}
+		}
+		if u, ok := m["usageMetadata"].(map[string]any); ok {
+			applyUsageMap(u)
+		}
+	}
+	if ut.Total == 0 && (ut.Prompt > 0 || ut.Completion > 0) {
+		ut.Total = ut.Prompt + ut.Completion
+		ut.HasTotalTokens = true
+	}
+
+	if typeName == "视频" || typeName == "封装" {
+		feat.HasVideo = true
+	}
+	if typeName == "音频" {
+		var textBuilder strings.Builder
+		for _, k := range []string{"input", "text_prompt", "text"} {
+			if s, ok := payload[k].(string); ok && strings.TrimSpace(s) != "" {
+				textBuilder.WriteString(strings.TrimSpace(s))
+				break
+			}
+		}
+		hasRefAudio := false
+		hasRefImage := false
+		hasRefVideo := false
+		if arr, ok := payload["content"].([]any); ok {
+			for _, item := range arr {
+				m, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				tp, _ := m["type"].(string)
+				role, _ := m["role"].(string)
+				switch strings.ToLower(strings.TrimSpace(role)) {
+				case "dubbing_video":
+					feat.Version = "dubbing"
+					hasRefVideo = true
+				case "separate_audio":
+					feat.Version = "separate"
+					hasRefAudio = true
+				case "reference_video":
+					hasRefVideo = true
+				case "reference_audio":
+					hasRefAudio = true
+				case "reference_image":
+					hasRefImage = true
+				default:
+					switch strings.ToLower(strings.TrimSpace(tp)) {
+					case "video_url":
+						hasRefVideo = true
+					case "audio_url":
+						hasRefAudio = true
+					case "image_url":
+						hasRefImage = true
+					case "text":
+						if txt, ok := m["text"].(string); ok && strings.TrimSpace(txt) != "" {
+							textBuilder.WriteString(strings.TrimSpace(txt))
+						}
+					}
+				}
+			}
+		} else if arr, ok := payload["content"].([]map[string]any); ok {
+			for _, m := range arr {
+				tp, _ := m["type"].(string)
+				role, _ := m["role"].(string)
+				switch strings.ToLower(strings.TrimSpace(role)) {
+				case "dubbing_video":
+					feat.Version = "dubbing"
+					hasRefVideo = true
+				case "separate_audio":
+					feat.Version = "separate"
+					hasRefAudio = true
+				case "reference_video":
+					hasRefVideo = true
+				case "reference_audio":
+					hasRefAudio = true
+				case "reference_image":
+					hasRefImage = true
+				default:
+					switch strings.ToLower(strings.TrimSpace(tp)) {
+					case "video_url":
+						hasRefVideo = true
+					case "audio_url":
+						hasRefAudio = true
+					case "image_url":
+						hasRefImage = true
+					case "text":
+						if txt, ok := m["text"].(string); ok && strings.TrimSpace(txt) != "" {
+							textBuilder.WriteString(strings.TrimSpace(txt))
+						}
+					}
+				}
+			}
+		}
+		if _, hasDub := payload["dubbing_config"].(map[string]any); hasDub {
+			feat.Version = "dubbing"
+			hasRefVideo = true
+		}
+		if refs, ok := payload["references"].([]any); ok && len(refs) > 0 {
+			for _, item := range refs {
+				if rm, ok := item.(map[string]any); ok {
+					if _, hasI := rm["image_url"]; hasI {
+						hasRefImage = true
+					} else if _, hasID := rm["image_data"]; hasID {
+						hasRefImage = true
+					} else {
+						hasRefAudio = true
+					}
+				}
+			}
+		}
+		if arr, ok := payload["audio_urls"].([]any); ok && len(arr) > 0 {
+			hasRefAudio = true
+		}
+		if arr, ok := payload["video_urls"].([]any); ok && len(arr) > 0 {
+			hasRefVideo = true
+		}
+		feat.HasVideo = feat.HasVideo || hasRefVideo
+		feat.HasAudio = hasRefAudio
+		feat.HasImageRef = hasRefImage
+		if feat.Version == "" {
+			switch {
+			case feat.HasVideo:
+				feat.Version = "ref_video"
+			case feat.HasAudio || feat.HasImageRef:
+				feat.Version = "ref_no_video"
+			default:
+				feat.Version = "text"
+			}
+		}
+		if textBuilder.Len() > 0 {
+			chars := int64(len([]rune(textBuilder.String())))
+			feat.TextCharacters = &chars
+		}
+	}
+
+	findDuration := func() (float64, bool) {
+		candidates := []map[string]any{respMap}
+		if respMap != nil {
+			for _, nested := range []string{"output", "data", "usage", "result"} {
+				if sub, ok := respMap[nested].(map[string]any); ok {
+					candidates = append(candidates, sub)
+				}
+			}
+		}
+		for _, obj := range candidates {
+			if obj == nil {
+				continue
+			}
+			for _, k := range []string{"duration_ms", "final_duration_ms"} {
+				if f, ok := probeAnyFloat64(obj[k]); ok && f > 0 {
+					hasUpstreamUsage = true
+					return math.Ceil(f / 1000.0), true
+				}
+			}
+			for _, k := range []string{"original_duration", "duration", "duration_seconds", "video_duration", "audio_duration"} {
+				if f, ok := probeAnyFloat64(obj[k]); ok && f > 0 {
+					hasUpstreamUsage = true
+					return f, true
+				}
+			}
+		}
+		for _, k := range []string{"duration", "duration_seconds"} {
+			if f, ok := probeAnyFloat64(payload[k]); ok && f > 0 {
+				return f, true
+			}
+		}
+		return 0, false
+	}
+	if dur, ok := findDuration(); ok && (typeName == "视频" || typeName == "封装" || typeName == "音频") {
+		d := decimal.NewFromFloat(dur)
+		feat.DurationSeconds = &d
+	}
+
+	if res, ok := payload["resolution"].(string); ok && strings.TrimSpace(res) != "" {
+		feat.Resolution = strings.TrimSpace(res)
+	}
+	if size, ok := payload["size"].(string); ok && strings.TrimSpace(size) != "" {
+		feat.Size = strings.TrimSpace(size)
+	} else if params, ok := payload["parameters"].(map[string]any); ok {
+		if size, ok := params["size"].(string); ok && strings.TrimSpace(size) != "" {
+			feat.Size = strings.TrimSpace(size)
+		}
+	}
+	if q, ok := payload["quality"].(string); ok && strings.TrimSpace(q) != "" {
+		feat.Quality = strings.TrimSpace(q)
+	}
+
+	if typeName == "图片" && feat.ImageCount == nil {
+		var imgN int64
+		if respMap != nil {
+			if arr, ok := respMap["data"].([]any); ok && len(arr) > 0 {
+				imgN = int64(len(arr))
+				hasUpstreamUsage = true
+			} else if out, ok := respMap["output"].(map[string]any); ok {
+				if arr, ok := out["results"].([]any); ok && len(arr) > 0 {
+					imgN = int64(len(arr))
+					hasUpstreamUsage = true
+				}
+			} else if arr, ok := respMap["images"].([]any); ok && len(arr) > 0 {
+				imgN = int64(len(arr))
+				hasUpstreamUsage = true
+			} else if dataMap, ok := respMap["data"].(map[string]any); ok {
+				if tr, ok := dataMap["task_result"].(map[string]any); ok {
+					if arr, ok := tr["images"].([]any); ok && len(arr) > 0 {
+						imgN = int64(len(arr))
+						hasUpstreamUsage = true
+					}
+				}
+			}
+		}
+		if imgN == 0 {
+			if n, ok := probeAnyInt64(payload["n"]); ok && n > 0 {
+				imgN = n
+			} else if params, ok := payload["parameters"].(map[string]any); ok {
+				if n, ok := probeAnyInt64(params["n"]); ok && n > 0 {
+					imgN = n
+				}
+			}
+		}
+		if imgN == 0 && okResp {
+			imgN = 1
+		}
+		if imgN > 0 {
+			feat.ImageCount = &imgN
+		}
+	}
+
+	usageSrc := invocation.UsageSourceEstimated
+	if hasUpstreamUsage {
+		usageSrc = invocation.UsageSourceUpstream
+	}
+	return ut, feat, usageSrc
+}
+
+func (s *Server) computeProbeCost(
+	ctx context.Context,
+	ch *relay.Channel,
+	modelName string,
+	binding *pricing.ModelRuleBinding,
+	usage pricing.UsageTokens,
+	feat pricing.ExtractedFeatures,
+	okResp bool,
+) (decimal.Decimal, string, string) {
+	var rule *pricing.BillingRule
+	var modelPrice *relay.ModelPrice
+	if s.db != nil {
+		rdb := s.readOnly().WithContext(ctx)
+		if ch != nil && ch.ID > 0 {
+			var cm relay.ChannelModelMeta
+			if err := rdb.Table("channel_models").Select("billing_rule_id").
+				Where("channel_id = ? AND model = ? AND enabled = 1 AND billing_rule_id > 0", ch.ID, modelName).
+				First(&cm).Error; err == nil && cm.BillingRuleID > 0 {
+				var r pricing.BillingRule
+				if rdb.Where("id = ?", cm.BillingRuleID).First(&r).Error == nil {
+					rule = &r
+				}
+			}
+		}
+		if rule == nil && binding != nil && binding.BillingRuleID > 0 {
+			var r pricing.BillingRule
+			if rdb.Where("id = ?", binding.BillingRuleID).First(&r).Error == nil {
+				rule = &r
+			}
+		}
+		if rule == nil {
+			var mp relay.ModelPrice
+			if rdb.Where("model = ?", modelName).First(&mp).Error == nil {
+				modelPrice = &mp
+			}
+		}
+	}
+
+	rulePID := ""
+	if rule != nil {
+		rulePID = rule.PID
+	}
+	if !okResp {
+		return decimal.Zero, rulePID, "拨测失败不计费"
+	}
+
+	effectiveDisc := decimal.NewFromInt(1)
+	if binding != nil && binding.Model != "" {
+		effectiveDisc = binding.EffectiveDiscount()
+		if binding.SiteDiscountEnabled == 1 && binding.SiteDiscount.IsPositive() && effectiveDisc.LessThan(binding.SiteDiscount) {
+			effectiveDisc = binding.SiteDiscount
+		}
+	}
+
+	if rule != nil {
+		cstLoc := time.FixedZone("CST", 8*3600)
+		timeMult := pricing.ResolveTimeMultiplierAt(rule, s.now().In(cstLoc), cstLoc)
+		featWithTime := feat
+		featWithTime.TimeMultiplier = &timeMult
+		costUSD, detail := pricing.ComputeCost(rule, usage, effectiveDisc, featWithTime)
+		return costUSD, rule.PID, detail
+	}
+
+	if modelPrice != nil {
+		oneMil := decimal.NewFromInt(1_000_000)
+		var cost decimal.Decimal
+		switch {
+		case feat.ImageCount != nil && *feat.ImageCount > 0 && modelPrice.ImageUSD.IsPositive():
+			cost = modelPrice.ImageUSD.Mul(decimal.NewFromInt(*feat.ImageCount))
+		case modelPrice.PerCallUSD.IsPositive():
+			cost = modelPrice.PerCallUSD
+		case feat.TextCharacters != nil && *feat.TextCharacters > 0 && modelPrice.TTSPer1KChars.IsPositive():
+			cost = decimal.NewFromInt(*feat.TextCharacters).Div(decimal.NewFromInt(1000)).Mul(modelPrice.TTSPer1KChars)
+		default:
+			billablePrompt := max(0, usage.Prompt-usage.Cached)
+			cost = decimal.NewFromInt(billablePrompt).Div(oneMil).Mul(modelPrice.InputUSDPer1M).
+				Add(decimal.NewFromInt(usage.Completion).Div(oneMil).Mul(modelPrice.OutputUSDPer1M))
+			if usage.Cached > 0 {
+				cp := modelPrice.CachedInputUSDPer1M
+				if !cp.IsPositive() {
+					cp = modelPrice.InputUSDPer1M
+				}
+				cost = cost.Add(decimal.NewFromInt(usage.Cached).Div(oneMil).Mul(cp))
+			}
+		}
+		cost = pricing.RoundMoney(cost.Mul(effectiveDisc))
+		return cost, "", fmt.Sprintf("model_prices 价目计费 (倍率 %s)", effectiveDisc.String())
+	}
+
+	return decimal.Zero, "", "未配置计费规则或价目，按 0 计费"
+}
+
+func newProbeRequestID(prefix string) string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return prefix + hex.EncodeToString(b[:])
+}
+
+func (s *Server) recordProbeInvocation(
+	c *gin.Context,
+	ch *relay.Channel,
+	subChannelID *uint64,
+	modelName, typeName, scenario, authKind string,
+	fwd *forward.ResolvedForward,
+	billingRulePID string,
+	costUSD decimal.Decimal,
+	usage pricing.UsageTokens,
+	usageSrc string,
+	statusCode int,
+	isStream bool,
+	attempts, frtMs, durationMs int,
+	upstreamReqID, errBrief string,
+	okResp bool,
+) (uint64, string) {
+	if s.db == nil || ch == nil {
+		return 0, ""
+	}
+	modality := modalityForProbeCategory(typeName, scenario)
+	prefix := "probe_"
+	if isAsyncProbeCategory(typeName) {
+		prefix = "tsk_probe_"
+	}
+	logID := newProbeRequestID(prefix)
+
+	var orgID uint64
+	if cl, ok := optionalClaims(c); ok && cl.OrgID > 0 {
+		orgID = cl.OrgID
+	} else if ch.OwnerOrgID > 0 {
+		orgID = ch.OwnerOrgID
+	}
+	var userIDPtr *uint64
+	if _, _, uid, ok := s.resolveAdmin(c); ok && uid > 0 {
+		u := uid
+		userIDPtr = &u
+	}
+	var cfgID uint64
+	if subChannelID != nil {
+		cfgID = *subChannelID
+	}
+	var fwdEID string
+	if fwd != nil {
+		fwdEID = fwd.EID
+	}
+	upstreamRatio := ch.UpstreamCostRatio
+	if !upstreamRatio.IsPositive() {
+		upstreamRatio = decimal.NewFromInt(1)
+	}
+	status := invocation.StatusSuccess
+	if !okResp {
+		status = invocation.StatusUpstreamError
+	}
+
+	inv := invocation.Invocation{
+		OrgID:             orgID,
+		UserID:            userIDPtr,
+		APIKeyID:          0,
+		RequestID:         logID,
+		Model:             modelName,
+		Modality:          modality,
+		ChannelID:         ch.ID,
+		Provider:          cmp.Or(ch.Provider, "openai"),
+		Status:            status,
+		StatusCode:        statusCode,
+		IsStream:          isStream,
+		Attempts:          max(1, attempts),
+		PromptTokens:      usage.Prompt,
+		CompletionTokens:  usage.Completion,
+		CostUSD:           costUSD,
+		UsageSource:       usageSrc,
+		FRTMs:             frtMs,
+		DurationMs:        durationMs,
+		UpstreamRequestID: truncateRunes(upstreamReqID, 128),
+		ErrorBrief:        truncateRunes(errBrief, 200),
+		FinishReason:      "channel_probe",
+		Protocol:          protocolForProbeScenario(scenario, authKind, fwd),
+		CachedTokens:      usage.Cached,
+		ReasoningTokens:   usage.ReasoningTokens,
+		ClientIP:          c.ClientIP(),
+		UserAgent:         "channel-probe",
+		ForwardRuleEID:    fwdEID,
+		BillingRulePID:    billingRulePID,
+		UpstreamCostRatio: upstreamRatio,
+		GroupName:         "channel_probe",
+		ChannelConfigID:   cfgID,
+		CreatedAt:         s.now().UTC(),
+	}
+	if err := s.db.WithContext(c.Request.Context()).Create(&inv).Error; err != nil {
+		s.Log().Warn("record probe invocation failed", "model", modelName, "err", err)
+		return 0, ""
+	}
+	return inv.ID, inv.RequestID
 }
