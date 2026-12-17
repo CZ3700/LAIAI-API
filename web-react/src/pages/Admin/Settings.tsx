@@ -2120,6 +2120,7 @@ const Settings: React.FC = () => {
         rowKey="key"
         pagination={false}
         size="middle"
+        scroll={{ x: 'max-content' }}
         columns={[
           {
             title: '顺序',

@@ -41,6 +41,11 @@
   --accent-bg: rgba(9, 9, 11, 0.06);
   --accent-border: rgba(9, 9, 11, 0.2);
   --social-bg: rgba(244, 243, 236, 0.5);
+  --laiai-mark-a: #D97757;
+  --laiai-mark-b: #C96442;
+  --laiai-mark-c: #B5502E;
+  --laiai-mark-d: #8F3D22;
+  --laiai-mark-glint: #FAF9F5;
   --shadow:
     rgba(0, 0, 0, 0.1) 0 10px 15px -3px, rgba(0, 0, 0, 0.05) 0 4px 6px -2px;
 
@@ -102,6 +107,11 @@
   --accent-bg: rgba(250, 250, 250, 0.12);
   --accent-border: rgba(250, 250, 250, 0.3);
   --social-bg: rgba(47, 48, 58, 0.5);
+  --laiai-mark-a: #F1B397;
+  --laiai-mark-b: #DC7A54;
+  --laiai-mark-c: #C96442;
+  --laiai-mark-d: #A34D30;
+  --laiai-mark-glint: #1B1A18;
   --shadow:
     rgba(0, 0, 0, 0.4) 0 10px 15px -3px, rgba(0, 0, 0, 0.25) 0 4px 6px -2px;
 
@@ -333,14 +343,26 @@ body[data-theme='dark'] .ant-tag-checkable:active {
 }
 
 /* 侧栏菜单选中：仅叶子项有背景；上级 submenu-title 无背景 */
-.custom-sider .ant-menu-light .ant-menu-item-selected {
+body[data-theme='light'] .custom-sider .ant-menu-light .ant-menu-item-selected,
+html[data-theme='light'] .custom-sider .ant-menu-light .ant-menu-item-selected,
+body:not([data-theme='dark']) .custom-sider .ant-menu-light .ant-menu-item-selected {
   background-color: rgba(0, 0, 0, 0.06) !important;
   color: #18181b !important;
 }
 
 .custom-sider .ant-menu-dark .ant-menu-item-selected,
-.custom-sider .ant-menu-dark.ant-menu-inline .ant-menu-item-selected {
-  background-color: rgba(255, 255, 255, 0.12) !important;
+.custom-sider .ant-menu-dark.ant-menu-inline .ant-menu-item-selected,
+[data-theme='dark'] .custom-sider .ant-menu-light .ant-menu-item-selected {
+  background-color: rgba(255, 255, 255, 0.14) !important;
+  color: #ffffff !important;
+}
+
+.custom-sider .ant-menu-dark .ant-menu-item-selected .anticon,
+.custom-sider .ant-menu-dark .ant-menu-item-selected .ant-menu-title-content,
+.custom-sider .ant-menu-dark .ant-menu-item-selected a,
+[data-theme='dark'] .custom-sider .ant-menu-light .ant-menu-item-selected .anticon,
+[data-theme='dark'] .custom-sider .ant-menu-light .ant-menu-item-selected .ant-menu-title-content,
+[data-theme='dark'] .custom-sider .ant-menu-light .ant-menu-item-selected a {
   color: #ffffff !important;
 }
 
@@ -349,11 +371,18 @@ body[data-theme='dark'] .ant-tag-checkable:active {
   background-color: transparent !important;
 }
 
-.custom-sider .ant-menu-light .ant-menu-submenu-selected > .ant-menu-submenu-title {
+body[data-theme='light'] .custom-sider .ant-menu-light .ant-menu-submenu-selected > .ant-menu-submenu-title,
+html[data-theme='light'] .custom-sider .ant-menu-light .ant-menu-submenu-selected > .ant-menu-submenu-title,
+body:not([data-theme='dark']) .custom-sider .ant-menu-light .ant-menu-submenu-selected > .ant-menu-submenu-title {
   color: #18181b !important;
 }
 
-.custom-sider .ant-menu-dark .ant-menu-submenu-selected > .ant-menu-submenu-title {
+.custom-sider .ant-menu-dark .ant-menu-submenu-selected > .ant-menu-submenu-title,
+.custom-sider .ant-menu-dark .ant-menu-submenu-selected > .ant-menu-submenu-title .anticon,
+.custom-sider .ant-menu-dark .ant-menu-submenu-selected > .ant-menu-submenu-title .ant-menu-title-content,
+[data-theme='dark'] .custom-sider .ant-menu-light .ant-menu-submenu-selected > .ant-menu-submenu-title,
+[data-theme='dark'] .custom-sider .ant-menu-light .ant-menu-submenu-selected > .ant-menu-submenu-title .anticon,
+[data-theme='dark'] .custom-sider .ant-menu-light .ant-menu-submenu-selected > .ant-menu-submenu-title .ant-menu-title-content {
   color: #ffffff !important;
 }
 
@@ -1406,4 +1435,64 @@ tr.ant-table-measure-row .ant-table-cell {
 .recharts-surface:focus-visible {
   outline: none !important;
   box-shadow: none !important;
+}
+
+/* 控制台 / 管理后台移动端响应式兜底 (.laiai-console-shell) */
+@media (max-width: 767px) {
+  .laiai-console-shell .ant-card-head {
+    padding: 0 12px;
+    min-height: 44px;
+  }
+  .laiai-console-shell .ant-card-head-wrapper {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 0;
+  }
+  .laiai-console-shell .ant-card-head-title {
+    padding: 2px 0;
+    white-space: normal;
+  }
+  .laiai-console-shell .ant-card-extra {
+    padding: 2px 0;
+    margin-inline-start: 0;
+  }
+  .laiai-console-shell .ant-card-body {
+    padding: 12px;
+  }
+  .laiai-console-shell .ant-table-content,
+  .laiai-console-shell .ant-table-body {
+    -webkit-overflow-scrolling: touch;
+  }
+  .laiai-console-shell .ant-pagination {
+    display: flex;
+    flex-wrap: wrap;
+    row-gap: 6px;
+    justify-content: center;
+  }
+  .laiai-console-shell .ant-tabs-nav {
+    margin-bottom: 12px;
+  }
+  .laiai-console-shell .ant-tabs-tab {
+    padding: 8px 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .ant-modal:not(.task-preview-modal) {
+    max-width: calc(100vw - 24px) !important;
+    margin: 12px auto !important;
+  }
+  .ant-picker-dropdown {
+    max-width: calc(100vw - 16px) !important;
+  }
+  .ant-picker-dropdown .ant-picker-panel-container {
+    max-width: calc(100vw - 16px) !important;
+    overflow-x: auto !important;
+  }
+}
+
+@media (max-width: 575px) {
+  .laiai-console-shell .ant-pagination-options-quick-jumper {
+    display: none !important;
+  }
 }

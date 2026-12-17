@@ -4,6 +4,7 @@ import {
   Card,
   Col,
   Form,
+  Grid,
   InputNumber,
   Modal,
   Row,
@@ -20,9 +21,12 @@ import { DollarOutlined, PlusOutlined, WalletOutlined } from '@ant-design/icons'
 import { useTranslation } from 'react-i18next';
 import request, { coreApi } from '../../utils/request';
 import { formatApiDateTime } from '../../utils/timedisplay';
+import MobileCardList, { MobileCard, CardRow } from '../../components/MobileCardList';
 
 export const WalletPage: React.FC = () => {
   const { t } = useTranslation();
+  const screens = Grid.useBreakpoint();
+  const isMobile = Boolean(screens.xs);
   const [loading, setLoading] = useState(true);
   const [wallet, setWallet] = useState<any>({});
   const [recharges, setRecharges] = useState<any[]>([]);
@@ -82,25 +86,46 @@ export const WalletPage: React.FC = () => {
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <Row gutter={[16, 16]}>
-        <Col xs={24} sm={12} lg={6}>
+      <Row gutter={isMobile ? [10, 10] : [16, 16]}>
+        <Col xs={12} sm={12} lg={6}>
           <Card loading={loading}>
-            <Statistic title={t('wallet.balance', '可用余额 ($)')} value={Number(wallet.balance || 0)} precision={4} prefix={<DollarOutlined />} />
+            <Statistic
+              title={t('wallet.balance', '可用余额 ($)')}
+              value={Number(wallet.balance || 0)}
+              precision={4}
+              prefix={<DollarOutlined />}
+              styles={isMobile ? { content: { fontSize: 18 } } : undefined}
+            />
           </Card>
         </Col>
-        <Col xs={24} sm={12} lg={6}>
+        <Col xs={12} sm={12} lg={6}>
           <Card loading={loading}>
-            <Statistic title={t('wallet.held', '任务预扣冻结 ($)')} value={Number(wallet.held || 0)} precision={4} />
+            <Statistic
+              title={t('wallet.held', '任务预扣冻结 ($)')}
+              value={Number(wallet.held || 0)}
+              precision={4}
+              styles={isMobile ? { content: { fontSize: 18 } } : undefined}
+            />
           </Card>
         </Col>
-        <Col xs={24} sm={12} lg={6}>
+        <Col xs={12} sm={12} lg={6}>
           <Card loading={loading}>
-            <Statistic title={t('wallet.total_recharged', '累计充值 ($)')} value={Number(wallet.total_recharged || 0)} precision={2} />
+            <Statistic
+              title={t('wallet.total_recharged', '累计充值 ($)')}
+              value={Number(wallet.total_recharged || 0)}
+              precision={2}
+              styles={isMobile ? { content: { fontSize: 18 } } : undefined}
+            />
           </Card>
         </Col>
-        <Col xs={24} sm={12} lg={6}>
+        <Col xs={12} sm={12} lg={6}>
           <Card loading={loading}>
-            <Statistic title={t('wallet.total_consumed', '累计消费 ($)')} value={Number(wallet.total_consumed || 0)} precision={4} />
+            <Statistic
+              title={t('wallet.total_consumed', '累计消费 ($)')}
+              value={Number(wallet.total_consumed || 0)}
+              precision={4}
+              styles={isMobile ? { content: { fontSize: 18 } } : undefined}
+            />
           </Card>
         </Col>
       </Row>
@@ -123,11 +148,30 @@ export const WalletPage: React.FC = () => {
             {
               key: 'recharges',
               label: t('wallet.recharge_records', '充值订单'),
-              children: (
+              children: isMobile ? (
+                <MobileCardList
+                  loading={loading}
+                  rowKey="id"
+                  dataSource={recharges}
+                  renderCard={(row: any) => (
+                    <MobileCard
+                      title={<Typography.Text code style={{ fontSize: 12 }}>{row.order_no}</Typography.Text>}
+                      extra={<Tag color={row.status === 'paid' ? 'green' : 'default'}>{row.status}</Tag>}
+                    >
+                      <CardRow label={t('wallet.amount_col', '金额 ($)')}>
+                        <Typography.Text strong>${Number(row.amount_usd || 0).toFixed(2)}</Typography.Text>
+                      </CardRow>
+                      <CardRow label={t('wallet.provider', '支付渠道')}>{row.provider || '-'}</CardRow>
+                      <CardRow label={t('common.time', '创建时间')}>{formatApiDateTime(row.created_at)}</CardRow>
+                    </MobileCard>
+                  )}
+                />
+              ) : (
                 <Table
                   loading={loading}
                   rowKey="id"
                   dataSource={recharges}
+                  scroll={{ x: 'max-content' }}
                   columns={[
                     { title: t('common.time', '创建时间'), dataIndex: 'created_at', render: (v: string) => formatApiDateTime(v) },
                     { title: t('wallet.order_no', '订单号'), dataIndex: 'order_no', render: (v: string) => <Typography.Text code>{v}</Typography.Text> },
@@ -149,11 +193,30 @@ export const WalletPage: React.FC = () => {
             {
               key: 'ledger',
               label: t('wallet.ledger', '资金流水 (Ledger)'),
-              children: (
+              children: isMobile ? (
+                <MobileCardList
+                  loading={loading}
+                  rowKey="id"
+                  dataSource={ledgerRows}
+                  renderCard={(row: any) => (
+                    <MobileCard
+                      title={<Tag>{row.entry_type}</Tag>}
+                      extra={<Typography.Text strong>${Number(row.delta || 0).toFixed(4)}</Typography.Text>}
+                    >
+                      <CardRow label={t('wallet.balance_after', '结余 ($)')}>${Number(row.balance_after || 0).toFixed(4)}</CardRow>
+                      <CardRow label={t('common.remark', '说明')}>
+                        <span style={{ wordBreak: 'break-word' }}>{row.description || '-'}</span>
+                      </CardRow>
+                      <CardRow label={t('common.time', '时间')}>{formatApiDateTime(row.created_at)}</CardRow>
+                    </MobileCard>
+                  )}
+                />
+              ) : (
                 <Table
                   loading={loading}
                   rowKey="id"
                   dataSource={ledgerRows}
+                  scroll={{ x: 'max-content' }}
                   columns={[
                     { title: t('common.time', '时间'), dataIndex: 'created_at', render: (v: string) => formatApiDateTime(v) },
                     { title: t('common.type', '类型'), dataIndex: 'entry_type', render: (v: string) => <Tag>{v}</Tag> },

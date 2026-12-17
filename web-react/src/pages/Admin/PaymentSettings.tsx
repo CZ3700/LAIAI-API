@@ -1326,6 +1326,7 @@ const PaymentSettings: React.FC = () => {
             columns={channelColumns}
             pagination={false}
             size="middle"
+            scroll={{ x: 'max-content' }}
           />
         </div>
       ),
@@ -1594,6 +1595,7 @@ const PaymentSettings: React.FC = () => {
                   columns={userLevelColumns}
                   pagination={false}
                   size="middle"
+                  scroll={{ x: 'max-content' }}
                   rowSelection={{
                     selectedRowKeys: selectedLevelKeys,
                     onChange: (keys) => setSelectedLevelKeys(keys),

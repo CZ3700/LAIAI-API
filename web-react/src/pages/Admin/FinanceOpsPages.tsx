@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Alert, Button, Card, Descriptions, Form, Input, InputNumber, Modal, Popconfirm, Segmented, Select, Space, Switch, Table, Tag, Typography, message,
+  Alert, Button, Card, Col, Descriptions, Form, Grid, Input, InputNumber, Modal, Popconfirm, Row, Segmented, Select, Space, Switch, Table, Tag, Typography, message,
 } from 'antd';
 import {
   AuditOutlined, CreditCardOutlined, DeleteOutlined, FundOutlined, NotificationOutlined, PlusOutlined, SaveOutlined, SettingOutlined,
@@ -8,6 +8,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import request, { coreApi } from '../../utils/request';
 import { formatApiDateTime } from '../../utils/timedisplay';
+import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
 
 function flatten(obj: any, prefix = ''): [string, string][] {
   const out: [string, string][] = [];
@@ -22,6 +23,8 @@ function flatten(obj: any, prefix = ''): [string, string][] {
 
 export const RechargesAdminPage: React.FC = () => {
   const { t } = useTranslation();
+  const screens = Grid.useBreakpoint();
+  const isMobile = Boolean(screens.xs);
   const [days, setDays] = useState(14);
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
@@ -36,7 +39,7 @@ export const RechargesAdminPage: React.FC = () => {
   return (
     <Card loading={loading} title={<Space><FundOutlined />{t('admin.recharges', '财务分析')}</Space>}
       extra={<Segmented value={days} onChange={(v) => setDays(Number(v))} options={[{ label: '7D', value: 7 }, { label: '14D', value: 14 }, { label: '30D', value: 30 }]} />}>
-      <Descriptions bordered size="small" column={2}>
+      <Descriptions bordered size="small" column={isMobile ? 1 : 2}>
         {flatten(data).map(([k, v]) => (<Descriptions.Item key={k} label={k}>{v}</Descriptions.Item>))}
       </Descriptions>
     </Card>
@@ -45,6 +48,8 @@ export const RechargesAdminPage: React.FC = () => {
 
 export const PaymentChannelsPage: React.FC = () => {
   const { t } = useTranslation();
+  const screens = Grid.useBreakpoint();
+  const isMobile = Boolean(screens.xs);
   const [rows, setRows] = useState<any[]>([]);
   const [open, setOpen] = useState(false);
   const [form] = Form.useForm();
@@ -74,26 +79,54 @@ export const PaymentChannelsPage: React.FC = () => {
     <Card title={<Space><CreditCardOutlined />{t('admin.payment_channels', '支付渠道')}</Space>}
       extra={<Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); form.setFieldsValue({ enabled: false, priority: 0, protocol: 'epay' }); setOpen(true); }}>{t('common.add', '新建')}</Button>}>
       <Alert type="info" showIcon style={{ marginBottom: 12 }} title={t('admin.payment_channels_notice', '新建渠道默认禁用；测试连通后再启用。密钥只写不回显。微信/支付宝直连按需后续补充。')} />
-      <Table rowKey="id" dataSource={rows} pagination={false}
-        columns={[
-          { title: 'Code', dataIndex: 'code' },
-          { title: t('common.name', '名称'), dataIndex: 'display_name' },
-          { title: t('admin.protocol', '协议'), dataIndex: 'protocol', render: (v: string) => <Tag>{v}</Tag> },
-          { title: t('admin.priority', '优先级'), dataIndex: 'priority', width: 80 },
-          { title: t('common.status', '状态'), dataIndex: 'enabled', width: 80, render: (v: any) => <Tag color={v ? 'green' : 'default'}>{v ? 'ON' : 'OFF'}</Tag> },
-          { title: t('common.actions', '操作'), width: 190, render: (_: unknown, r: any) => (
-            <Space size={4}>
-              <Button size="small" onClick={async () => { await coreApi.post(`/admin/payment-channels/${r.id}/test`); message.success(t('admin.test_passed', '测试通过')); }}>{t('common.test', '测试')}</Button>
-              <Button size="small" onClick={() => {
-                form.setFieldsValue({ code: r.code, display_name: r.display_name, protocol: r.protocol, priority: r.priority, pay_methods: r.pay_methods, currency: r.currency, enabled: Boolean(r.enabled), config_json: '' });
-                setOpen(true);
-              }}>{t('common.edit', '编辑')}</Button>
-              <Popconfirm title={t('common.confirm_delete', '确认删除？')} onConfirm={async () => { await coreApi.delete(`/admin/payment-channels/${r.id}`); await load(); }}>
-                <Button size="small" danger icon={<DeleteOutlined />} />
-              </Popconfirm>
-            </Space>
-          ) },
-        ]} />
+      {isMobile ? (
+        <MobileCardList
+          rowKey="id"
+          dataSource={rows}
+          pagination={false}
+          renderCard={(r: any) => (
+            <MobileCard
+              title={r.display_name || r.code}
+              extra={<Tag color={r.enabled ? 'green' : 'default'}>{r.enabled ? 'ON' : 'OFF'}</Tag>}
+            >
+              <CardRow label="Code"><Typography.Text code>{r.code}</Typography.Text></CardRow>
+              <CardRow label={t('admin.protocol', '协议')}><Tag style={{ margin: 0 }}>{r.protocol}</Tag></CardRow>
+              <CardRow label={t('admin.priority', '优先级')}>{r.priority ?? 0}</CardRow>
+              <CardActions>
+                <Button size="small" onClick={async () => { await coreApi.post(`/admin/payment-channels/${r.id}/test`); message.success(t('admin.test_passed', '测试通过')); }}>{t('common.test', '测试')}</Button>
+                <Button size="small" onClick={() => {
+                  form.setFieldsValue({ code: r.code, display_name: r.display_name, protocol: r.protocol, priority: r.priority, pay_methods: r.pay_methods, currency: r.currency, enabled: Boolean(r.enabled), config_json: '' });
+                  setOpen(true);
+                }}>{t('common.edit', '编辑')}</Button>
+                <Popconfirm title={t('common.confirm_delete', '确认删除？')} onConfirm={async () => { await coreApi.delete(`/admin/payment-channels/${r.id}`); await load(); }}>
+                  <Button size="small" danger icon={<DeleteOutlined />} />
+                </Popconfirm>
+              </CardActions>
+            </MobileCard>
+          )}
+        />
+      ) : (
+        <Table rowKey="id" dataSource={rows} pagination={false} scroll={{ x: 'max-content' }}
+          columns={[
+            { title: 'Code', dataIndex: 'code' },
+            { title: t('common.name', '名称'), dataIndex: 'display_name' },
+            { title: t('admin.protocol', '协议'), dataIndex: 'protocol', render: (v: string) => <Tag>{v}</Tag> },
+            { title: t('admin.priority', '优先级'), dataIndex: 'priority', width: 80 },
+            { title: t('common.status', '状态'), dataIndex: 'enabled', width: 80, render: (v: any) => <Tag color={v ? 'green' : 'default'}>{v ? 'ON' : 'OFF'}</Tag> },
+            { title: t('common.actions', '操作'), width: 190, render: (_: unknown, r: any) => (
+              <Space size={4}>
+                <Button size="small" onClick={async () => { await coreApi.post(`/admin/payment-channels/${r.id}/test`); message.success(t('admin.test_passed', '测试通过')); }}>{t('common.test', '测试')}</Button>
+                <Button size="small" onClick={() => {
+                  form.setFieldsValue({ code: r.code, display_name: r.display_name, protocol: r.protocol, priority: r.priority, pay_methods: r.pay_methods, currency: r.currency, enabled: Boolean(r.enabled), config_json: '' });
+                  setOpen(true);
+                }}>{t('common.edit', '编辑')}</Button>
+                <Popconfirm title={t('common.confirm_delete', '确认删除？')} onConfirm={async () => { await coreApi.delete(`/admin/payment-channels/${r.id}`); await load(); }}>
+                  <Button size="small" danger icon={<DeleteOutlined />} />
+                </Popconfirm>
+              </Space>
+            ) },
+          ]} />
+      )}
       <Modal title={t('admin.payment_channels', '支付渠道')} open={open} onCancel={() => setOpen(false)} onOk={onSave}>
         <Form form={form} layout="vertical">
           <Form.Item name="code" label={t('admin.payment_code_label', 'Code（唯一，协议不可改）')} rules={[{ required: true }]}><Input /></Form.Item>
@@ -101,12 +134,12 @@ export const PaymentChannelsPage: React.FC = () => {
           <Form.Item name="protocol" label={t('admin.protocol', '协议')} rules={[{ required: true }]}>
             <Select options={['stripe', 'epay', 'crypto', 'webhook', 'custom', 'paypal'].map((p) => ({ value: p, label: p }))} />
           </Form.Item>
-          <Space size={12}>
-            <Form.Item name="priority" label={t('admin.priority', '优先级')}><InputNumber /></Form.Item>
-            <Form.Item name="currency" label={t('admin.currency', '币种')}><Input style={{ width: 100 }} /></Form.Item>
-            <Form.Item name="pay_methods" label={t('wallet.method', '支付方式')}><Input placeholder="alipay,wxpay" /></Form.Item>
-            <Form.Item name="enabled" label={t('common.enabled', '启用')} valuePropName="checked"><Switch /></Form.Item>
-          </Space>
+          <Row gutter={12}>
+            <Col xs={12} sm={6}><Form.Item name="priority" label={t('admin.priority', '优先级')}><InputNumber style={{ width: '100%' }} /></Form.Item></Col>
+            <Col xs={12} sm={6}><Form.Item name="currency" label={t('admin.currency', '币种')}><Input /></Form.Item></Col>
+            <Col xs={12} sm={6}><Form.Item name="pay_methods" label={t('wallet.method', '支付方式')}><Input placeholder="alipay,wxpay" /></Form.Item></Col>
+            <Col xs={12} sm={6}><Form.Item name="enabled" label={t('common.enabled', '启用')} valuePropName="checked"><Switch /></Form.Item></Col>
+          </Row>
           <Form.Item name="config_json" label={t('admin.config_json_label', '配置 JSON（留空保持原配置）')}><Input.TextArea rows={4} placeholder='{"api_key":"..."}' /></Form.Item>
         </Form>
       </Modal>
@@ -139,7 +172,7 @@ export const AnnouncementsAdminPage: React.FC = () => {
   return (
     <Card title={<Space><NotificationOutlined />{t('admin.announcements', '系统公告')}</Space>}
       extra={<Button type="primary" icon={<PlusOutlined />} onClick={() => { setEditing(null); form.resetFields(); form.setFieldsValue({ is_active: true }); setOpen(true); }}>{t('common.add', '新建')}</Button>}>
-      <Table rowKey="id" dataSource={rows} pagination={false}
+      <Table rowKey="id" dataSource={rows} pagination={false} scroll={{ x: 'max-content' }}
         columns={[
           { title: 'ID', dataIndex: 'id', width: 60 },
           { title: '标题', dataIndex: 'title' },
@@ -159,7 +192,7 @@ export const AnnouncementsAdminPage: React.FC = () => {
         <Form form={form} layout="vertical">
           <Form.Item name="title" label="标题" rules={[{ required: true }]}><Input /></Form.Item>
           <Form.Item name="content" label="内容" rules={[{ required: true }]}><Input.TextArea rows={5} /></Form.Item>
-          <Space size={24}>
+          <Space wrap size={16}>
             <Form.Item name="is_pinned" label="置顶" valuePropName="checked"><Switch /></Form.Item>
             <Form.Item name="is_popup" label="弹窗" valuePropName="checked"><Switch /></Form.Item>
             <Form.Item name="is_active" label="启用" valuePropName="checked"><Switch /></Form.Item>
@@ -172,6 +205,8 @@ export const AnnouncementsAdminPage: React.FC = () => {
 
 export const AuditLogsPage: React.FC = () => {
   const { t } = useTranslation();
+  const screens = Grid.useBreakpoint();
+  const isMobile = Boolean(screens.xs);
   const [rows, setRows] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -181,23 +216,49 @@ export const AuditLogsPage: React.FC = () => {
       .finally(() => setLoading(false));
   }, []);
 
+  const formatTs = (v: number | string) =>
+    typeof v === 'number'
+      ? formatApiDateTime(new Date(v * (v < 1e12 ? 1000 : 1)).toISOString())
+      : formatApiDateTime(v);
+
   return (
     <Card title={<Space><AuditOutlined />{t('admin.audit_logs', '审计日志')}</Space>}>
-      <Table loading={loading} rowKey="id" dataSource={rows} scroll={{ x: 900 }}
-        columns={[
-          { title: t('common.time', '时间'), dataIndex: 'created_at', width: 170, render: (v: number | string) => (typeof v === 'number' ? formatApiDateTime(new Date(v * (v < 1e12 ? 1000 : 1)).toISOString()) : formatApiDateTime(v)) },
-          { title: t('admin.audit_actor', '操作者'), dataIndex: 'actor', width: 120 },
-          { title: t('admin.audit_action', '动作'), dataIndex: 'action', render: (v: string) => <Tag>{v}</Tag> },
-          { title: t('admin.audit_target', '目标'), dataIndex: 'target', ellipsis: true },
-          { title: t('common.detail', '详情'), dataIndex: 'detail', ellipsis: true },
-          { title: 'IP', dataIndex: 'ip', width: 130 },
-        ]} />
+      {isMobile ? (
+        <MobileCardList
+          loading={loading}
+          rowKey="id"
+          dataSource={rows}
+          renderCard={(r: any) => (
+            <MobileCard
+              title={<Tag style={{ margin: 0 }}>{r.action}</Tag>}
+              extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>{formatTs(r.created_at)}</Typography.Text>}
+            >
+              <CardRow label={t('admin.audit_actor', '操作者')}>{r.actor || '-'}</CardRow>
+              <CardRow label={t('admin.audit_target', '目标')}><span style={{ wordBreak: 'break-all' }}>{r.target || '-'}</span></CardRow>
+              <CardRow label={t('common.detail', '详情')}><span style={{ wordBreak: 'break-word' }}>{r.detail || '-'}</span></CardRow>
+              <CardRow label="IP">{r.ip || '-'}</CardRow>
+            </MobileCard>
+          )}
+        />
+      ) : (
+        <Table loading={loading} rowKey="id" dataSource={rows} scroll={{ x: 900 }}
+          columns={[
+            { title: t('common.time', '时间'), dataIndex: 'created_at', width: 170, render: formatTs },
+            { title: t('admin.audit_actor', '操作者'), dataIndex: 'actor', width: 120 },
+            { title: t('admin.audit_action', '动作'), dataIndex: 'action', render: (v: string) => <Tag>{v}</Tag> },
+            { title: t('admin.audit_target', '目标'), dataIndex: 'target', ellipsis: true },
+            { title: t('common.detail', '详情'), dataIndex: 'detail', ellipsis: true },
+            { title: 'IP', dataIndex: 'ip', width: 130 },
+          ]} />
+      )}
     </Card>
   );
 };
 
 export const SystemSettingsPage: React.FC = () => {
   const { t } = useTranslation();
+  const screens = Grid.useBreakpoint();
+  const isMobile = Boolean(screens.xs);
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [dirty, setDirty] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
@@ -226,8 +287,16 @@ export const SystemSettingsPage: React.FC = () => {
       extra={<Button type="primary" icon={<SaveOutlined />} loading={saving} disabled={!Object.keys(dirty).length} onClick={onSave}>保存 ({Object.keys(dirty).length})</Button>}>
       <Space direction="vertical" style={{ width: '100%' }} size={8}>
         {keys.map((k) => (
-          <div key={k} style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
-            <Typography.Text code style={{ width: 280, flexShrink: 0 }}>{k}</Typography.Text>
+          <div
+            key={k}
+            style={{
+              display: 'flex',
+              flexDirection: isMobile ? 'column' : 'row',
+              gap: isMobile ? 6 : 12,
+              alignItems: isMobile ? 'stretch' : 'center',
+            }}
+          >
+            <Typography.Text code style={{ width: isMobile ? '100%' : 280, flexShrink: 0, wordBreak: 'break-all' }}>{k}</Typography.Text>
             <Input value={dirty[k] ?? settings[k]} onChange={(e) => setDirty((d) => ({ ...d, [k]: e.target.value }))} />
           </div>
         ))}

@@ -477,3 +477,270 @@ body:has(.docs-api-system .medium-zoom-image--opened) .docs-api-system .md-edito
   height: 100% !important;
   overflow: hidden;
 }
+
+/* ==========================================================================
+   6. DocsApi Warm Paper & Terracotta Theme Sync (.docs-warm-paper)
+   Strictly scoped to RelayAPI documentation view; leaves DocsManager & portal untouched.
+   ========================================================================== */
+.docs-api-system.docs-warm-paper {
+  --laiai-mark-a: #D97757;
+  --laiai-mark-b: #C96442;
+  --laiai-mark-c: #B5502E;
+  --laiai-mark-d: #8F3D22;
+  --laiai-mark-glint: #FAF9F5;
+}
+
+html[data-theme='dark'] .docs-api-system.docs-warm-paper,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper,
+.dark .docs-api-system.docs-warm-paper {
+  --laiai-mark-a: #F1B397;
+  --laiai-mark-b: #DC7A54;
+  --laiai-mark-c: #C96442;
+  --laiai-mark-d: #A34D30;
+  --laiai-mark-glint: #1B1A18;
+}
+
+.docs-api-system.docs-warm-paper .docs-header-icon-btn {
+  color: rgba(20, 20, 19, 0.56);
+}
+.docs-api-system.docs-warm-paper .docs-header-icon-btn:hover {
+  color: #141413;
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-header-icon-btn,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-header-icon-btn,
+.dark .docs-api-system.docs-warm-paper .docs-header-icon-btn {
+  color: rgba(249, 248, 244, 0.58);
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-header-icon-btn:hover,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-header-icon-btn:hover,
+.dark .docs-api-system.docs-warm-paper .docs-header-icon-btn:hover {
+  color: #F9F8F4;
+}
+
+.docs-api-system.docs-warm-paper .docs-category-btn {
+  color: rgba(20, 20, 19, 0.62);
+}
+.docs-api-system.docs-warm-paper .docs-category-btn:hover {
+  color: #141413;
+  background: rgba(20, 20, 19, 0.05);
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-category-btn,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-category-btn,
+.dark .docs-api-system.docs-warm-paper .docs-category-btn {
+  color: rgba(249, 248, 244, 0.62);
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-category-btn:hover,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-category-btn:hover,
+.dark .docs-api-system.docs-warm-paper .docs-category-btn:hover {
+  color: #F9F8F4;
+  background: rgba(249, 248, 244, 0.08);
+}
+
+.docs-api-system.docs-warm-paper .docs-category-btn.active,
+.docs-api-system.docs-warm-paper .docs-category-btn.active:hover {
+  background: #C96442;
+  color: #ffffff;
+  font-weight: 600;
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-category-btn.active,
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-category-btn.active:hover,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-category-btn.active,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-category-btn.active:hover,
+.dark .docs-api-system.docs-warm-paper .docs-category-btn.active,
+.dark .docs-api-system.docs-warm-paper .docs-category-btn.active:hover {
+  background: #DC7A54;
+  color: #ffffff;
+}
+
+.docs-api-system.docs-warm-paper .docs-content-article h1 {
+  color: #141413;
+  background: none;
+  -webkit-background-clip: border-box;
+  -webkit-text-fill-color: currentColor;
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article h1,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article h1,
+.dark .docs-api-system.docs-warm-paper .docs-content-article h1 {
+  color: #F9F8F4;
+  background: none;
+  -webkit-text-fill-color: currentColor;
+}
+
+.docs-api-system.docs-warm-paper .docs-content-article h2 {
+  color: #141413;
+  border-bottom-color: #E7E3DA;
+}
+.docs-api-system.docs-warm-paper .docs-content-article h2::before {
+  background: linear-gradient(180deg, #C96442 0%, #B5502E 100%);
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article h2,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article h2,
+.dark .docs-api-system.docs-warm-paper .docs-content-article h2 {
+  color: #F9F8F4;
+  border-bottom-color: rgba(255, 255, 255, 0.10);
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article h2::before,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article h2::before,
+.dark .docs-api-system.docs-warm-paper .docs-content-article h2::before {
+  background: linear-gradient(180deg, #DC7A54 0%, #E69A78 100%);
+}
+
+.docs-api-system.docs-warm-paper .docs-content-article h3 {
+  color: #2A2825;
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article h3,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article h3,
+.dark .docs-api-system.docs-warm-paper .docs-content-article h3 {
+  color: #ECEAE3;
+}
+
+.docs-api-system.docs-warm-paper .docs-content-article p,
+.docs-api-system.docs-warm-paper .docs-content-article li {
+  color: rgba(20, 20, 19, 0.78);
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article p,
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article li,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article p,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article li,
+.dark .docs-api-system.docs-warm-paper .docs-content-article p,
+.dark .docs-api-system.docs-warm-paper .docs-content-article li {
+  color: rgba(249, 248, 244, 0.78);
+}
+
+.docs-api-system.docs-warm-paper .docs-content-article :not(pre) > code,
+.docs-api-system.docs-warm-paper .docs-content-article td code,
+.docs-api-system.docs-warm-paper .docs-content-article th code {
+  background: #F0EDE6 !important;
+  border-color: #E7E3DA !important;
+  color: #B5502E !important;
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article :not(pre) > code,
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article td code,
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article th code,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article :not(pre) > code,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article td code,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article th code,
+.dark .docs-api-system.docs-warm-paper .docs-content-article :not(pre) > code,
+.dark .docs-api-system.docs-warm-paper .docs-content-article td code,
+.dark .docs-api-system.docs-warm-paper .docs-content-article th code {
+  background: #32302C !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  color: #E69A78 !important;
+}
+
+.docs-api-system.docs-warm-paper .docs-content-article .docs-table-wrap table {
+  display: table !important;
+  width: 100% !important;
+  min-width: 100% !important;
+  max-width: none !important;
+  margin: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  background: transparent !important;
+}
+.docs-api-system.docs-warm-paper .docs-content-article table {
+  border-color: #E7E3DA;
+  background: #FDFCF9;
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article table,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article table,
+.dark .docs-api-system.docs-warm-paper .docs-content-article table {
+  border-color: rgba(255, 255, 255, 0.10);
+  background: #242320;
+}
+
+.docs-api-system.docs-warm-paper .docs-content-article th {
+  background: #F0EDE6;
+  border-bottom-color: #E7E3DA;
+  color: #141413 !important;
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article th,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article th,
+.dark .docs-api-system.docs-warm-paper .docs-content-article th {
+  background: #2B2925;
+  border-bottom-color: rgba(255, 255, 255, 0.10);
+  color: #F9F8F4 !important;
+}
+
+.docs-api-system.docs-warm-paper .docs-content-article td {
+  border-bottom-color: #E7E3DA;
+  color: rgba(20, 20, 19, 0.78) !important;
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article td,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article td,
+.dark .docs-api-system.docs-warm-paper .docs-content-article td {
+  border-bottom-color: rgba(255, 255, 255, 0.08);
+  color: rgba(249, 248, 244, 0.78) !important;
+}
+
+.docs-api-system.docs-warm-paper .docs-content-article tr:hover td {
+  background: rgba(201, 100, 66, 0.04);
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article tr:hover td,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article tr:hover td,
+.dark .docs-api-system.docs-warm-paper .docs-content-article tr:hover td {
+  background: rgba(220, 122, 84, 0.06);
+}
+
+.docs-api-system.docs-warm-paper .docs-content-article a {
+  color: #B5502E;
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article a,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article a,
+.dark .docs-api-system.docs-warm-paper .docs-content-article a {
+  color: #E69A78;
+}
+
+.docs-api-system.docs-warm-paper .docs-content-article blockquote {
+  border-left: 4px solid rgba(201, 100, 66, 0.65);
+  background: rgba(240, 237, 230, 0.72);
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article blockquote,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article blockquote,
+.dark .docs-api-system.docs-warm-paper .docs-content-article blockquote {
+  border-left-color: rgba(220, 122, 84, 0.65);
+  background: rgba(36, 35, 32, 0.9);
+}
+.docs-api-system.docs-warm-paper .docs-content-article blockquote p,
+.docs-api-system.docs-warm-paper .docs-content-article blockquote span,
+.docs-api-system.docs-warm-paper .docs-content-article blockquote div {
+  color: rgba(20, 20, 19, 0.8) !important;
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article blockquote p,
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article blockquote span,
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article blockquote div,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article blockquote p,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article blockquote span,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article blockquote div,
+.dark .docs-api-system.docs-warm-paper .docs-content-article blockquote p,
+.dark .docs-api-system.docs-warm-paper .docs-content-article blockquote span,
+.dark .docs-api-system.docs-warm-paper .docs-content-article blockquote div {
+  color: rgba(249, 248, 244, 0.8) !important;
+}
+
+.docs-api-system.docs-warm-paper .docs-steps-container {
+  border-left-color: #E7E3DA;
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-steps-container,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-steps-container,
+.dark .docs-api-system.docs-warm-paper .docs-steps-container {
+  border-left-color: rgba(255, 255, 255, 0.14);
+}
+
+.docs-api-system.docs-warm-paper .docs-steps-container h3::before,
+.docs-api-system.docs-warm-paper .docs-steps-container h2::before {
+  background: #FAF9F5;
+  border-color: #C96442;
+  color: #B5502E;
+}
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-steps-container h3::before,
+html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-steps-container h2::before,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-steps-container h3::before,
+body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-steps-container h2::before,
+.dark .docs-api-system.docs-warm-paper .docs-steps-container h3::before,
+.dark .docs-api-system.docs-warm-paper .docs-steps-container h2::before {
+  background: #1B1A18;
+  border-color: #DC7A54;
+  color: #E69A78;
+}

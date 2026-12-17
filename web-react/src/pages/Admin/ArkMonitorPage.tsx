@@ -4,6 +4,7 @@ import {
   Card,
   Col,
   Form,
+  Grid,
   Input,
   InputNumber,
   Modal,
@@ -27,6 +28,7 @@ import {
 } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import request from '../../utils/request';
+import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
 
 const { Title, Text } = Typography;
 
@@ -74,6 +76,8 @@ interface ArkTaskRow {
 
 const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' }) => {
   const { t } = useTranslation();
+  const screens = Grid.useBreakpoint();
+  const isMobile = Boolean(screens.xs);
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [accounts, setAccounts] = useState<ArkAccountRow[]>([]);
@@ -286,21 +290,88 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
     { title: t('ark_monitor.col_created_time', '方舟创建时间'), dataIndex: 'created_time' },
   ];
 
+  const renderBindingStatus = (row: ArkBindingRow) =>
+    row.status === 1 ? (
+      <Tag color="green" style={{ margin: 0 }}>{t('ark_monitor.status_running', '运行中')}</Tag>
+    ) : (
+      <Tag color={row.fuse_reason === 'manual' ? 'default' : 'red'} style={{ margin: 0 }}>
+        {row.fuse_reason === 'manual'
+          ? t('ark_monitor.status_manual_stopped', '已手动停用')
+          : t('ark_monitor.status_fused', '余额熔断停用')}
+      </Tag>
+    );
+
+  const renderBindingCard = (row: ArkBindingRow) => (
+    <MobileCard title={<Text code>{row.endpoint_id}</Text>} extra={renderBindingStatus(row)}>
+      {mode === 'admin' && (
+        <>
+          <CardRow label="ID / 主账号 / 组织">{`#${row.id} · 账号 #${row.account_id} · Org #${row.org_id}`}</CardRow>
+          <CardRow label="API Key">{row.api_key_mask || '-'}</CardRow>
+        </>
+      )}
+      <CardRow label={t('ark_monitor.col_used_quota', '累计用量 (CNY)')}>{`¥${Number(row.used_quota || 0).toFixed(4)}`}</CardRow>
+      {mode === 'admin' && (
+        <>
+          <CardRow label={t('ark_monitor.col_wallet_anchor', '已入账锚点 (CNY)')}>{`¥${Number(row.wallet_charged_quota || 0).toFixed(4)}`}</CardRow>
+          <CardRow label={t('ark_monitor.col_org_available', '组织可用余额 (USD)')}>{`$${Number(row.org_available_usd || 0).toFixed(4)}`}</CardRow>
+        </>
+      )}
+      {mode === 'admin' && (
+        <CardActions>
+          <Button size="small" onClick={() => void handleToggleBinding(row)}>
+            {row.status === 1 ? t('ark_monitor.btn_disable', '停用') : t('ark_monitor.btn_enable', '启用')}
+          </Button>
+          <Popconfirm
+            title={t('ark_monitor.confirm_delete_binding', '确认删除该绑定?')}
+            onConfirm={async () => {
+              await request.delete(`/plugins/volcengine_ark_monitor/bindings/${row.id}`);
+              message.success(t('ark_monitor.binding_deleted', '已删除绑定'));
+              await loadData();
+            }}
+          >
+            <Button size="small" danger icon={<DeleteOutlined />} />
+          </Popconfirm>
+        </CardActions>
+      )}
+    </MobileCard>
+  );
+
+  const renderTaskCard = (row: ArkTaskRow) => (
+    <MobileCard
+      title={<Text code style={{ fontSize: 12 }}>{row.task_id}</Text>}
+      extra={<Tag color={row.status === 'succeeded' || row.status === 'success' ? 'green' : row.status === 'failed' ? 'red' : 'blue'}>{row.status}</Tag>}
+    >
+      <CardRow label={t('ark_monitor.col_endpoint', '接入点')}>{row.endpoint_id}</CardRow>
+      <CardRow label={t('common.model', '模型')}>{row.model}</CardRow>
+      <CardRow label={t('ark_monitor.col_spec', '规格')}>{`${row.resolution || '-'} / ${row.duration || 0}s`}</CardRow>
+      <CardRow label="Token">{row.total_tokens}</CardRow>
+      <CardRow label={t('ark_monitor.col_amount_cny', '金额 (CNY)')}>
+        <Space size={4}>
+          <span>¥{Number(row.split_amount || 0).toFixed(4)}</span>
+          <Tag color={row.is_estimated ? 'orange' : 'cyan'} style={{ margin: 0 }}>
+            {row.is_estimated ? t('ark_monitor.tag_estimated', '估算中') : t('ark_monitor.tag_reconciled', '账单确认')}
+          </Tag>
+        </Space>
+      </CardRow>
+      <CardRow label={t('ark_monitor.col_created_time', '方舟创建时间')}>{row.created_time}</CardRow>
+    </MobileCard>
+  );
+
   if (mode === 'user') {
     return (
       <Space direction="vertical" size={16} style={{ width: '100%' }}>
-        <Row gutter={16}>
+        <Row gutter={isMobile ? [10, 10] : [16, 16]}>
           <Col xs={24} sm={8}>
             <Card>
               <Statistic title={t('ark_monitor.user_org_balance', '组织钱包可用余额 (USD)')} value={Number(orgAvailableUSD || 0)} precision={4} prefix="$" />
             </Card>
           </Col>
-          <Col xs={24} sm={8}>
+          <Col xs={12} sm={8}>
             <Card>
               <Statistic title={t('ark_monitor.user_binding_count', '已绑定接入点数')} value={bindings.length} />
             </Card>
           </Col>
-          <Col xs={24} sm={8}>
+          <Col xs={12} sm={8}>
             <Card>
               <Statistic title={t('ark_monitor.user_task_count', '同步方舟任务数')} value={tasks.length} />
             </Card>
@@ -314,10 +385,18 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
             </Button>
           }
         >
-          <Table rowKey="id" dataSource={bindings} columns={bindingColumns} pagination={false} loading={loading} />
+          {isMobile ? (
+            <MobileCardList rowKey="id" dataSource={bindings} loading={loading} pagination={false} renderCard={renderBindingCard} />
+          ) : (
+            <Table rowKey="id" dataSource={bindings} columns={bindingColumns} pagination={false} loading={loading} scroll={{ x: 'max-content' }} />
+          )}
         </Card>
         <Card title={t('ark_monitor.user_tasks_title', '火山方舟视频任务对账明细')}>
-          <Table rowKey="id" dataSource={tasks} columns={taskColumns} loading={loading} pagination={{ pageSize: 20 }} />
+          {isMobile ? (
+            <MobileCardList rowKey="id" dataSource={tasks} loading={loading} pagination={{ pageSize: 20 }} renderCard={renderTaskCard} />
+          ) : (
+            <Table rowKey="id" dataSource={tasks} columns={taskColumns} loading={loading} pagination={{ pageSize: 20 }} scroll={{ x: 'max-content' }} />
+          )}
         </Card>
       </Space>
     );
@@ -335,7 +414,7 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
               {t('ark_monitor.page_desc', '管理火山方舟主账号 AK/SK、接入点 Endpoint 与组织钱包绑定、分账账单 1:1 核销及欠费自动 StopEndpoint 熔断')}
             </Text>
           </div>
-          <Space>
+          <Space wrap>
             <Button icon={<ReloadOutlined />} onClick={() => void loadData()} loading={loading}>
               {t('common.refresh', '刷新')}
             </Button>
@@ -355,28 +434,26 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
               children: (
                 <>
                   <div style={{ marginBottom: 12 }}>
-                    <Button type="primary" icon={<PlusOutlined />} onClick={() => setAccountModalOpen(true)}>
+                    <Button type="primary" icon={<PlusOutlined />} onClick={() => setAccountModalOpen(true)} block={isMobile}>
                       {t('ark_monitor.add_account', '新增主账号 AK/SK')}
                     </Button>
                   </div>
-                  <Table
-                    rowKey="id"
-                    loading={loading}
-                    dataSource={accounts}
-                    pagination={{ pageSize: 20 }}
-                    columns={[
-                      { title: 'ID', dataIndex: 'id', width: 70 },
-                      { title: t('common.name', '名称'), dataIndex: 'name' },
-                      { title: t('ark_monitor.col_volc_account_id', '火山账号 ID'), dataIndex: 'volc_account_id', render: (v: string) => v || '-' },
-                      { title: 'AccessKey', dataIndex: 'access_key' },
-                      { title: 'SecretKey', dataIndex: 'secret_key_mask' },
-                      { title: t('ark_monitor.col_region', '区域'), dataIndex: 'region' },
-                      { title: t('common.remark', '备注'), dataIndex: 'remark' },
-                      {
-                        title: t('common.actions', '操作'),
-                        width: 190,
-                        render: (_: any, row: ArkAccountRow) => (
-                          <Space>
+                  {isMobile ? (
+                    <MobileCardList
+                      rowKey="id"
+                      loading={loading}
+                      dataSource={accounts}
+                      pagination={{ pageSize: 20 }}
+                      renderCard={(row: ArkAccountRow) => (
+                        <MobileCard
+                          title={`${row.name} (#${row.id})`}
+                          extra={<Tag style={{ margin: 0 }}>{row.region}</Tag>}
+                        >
+                          <CardRow label={t('ark_monitor.col_volc_account_id', '火山账号 ID')}>{row.volc_account_id || '-'}</CardRow>
+                          <CardRow label="AccessKey"><span style={{ wordBreak: 'break-all' }}>{row.access_key}</span></CardRow>
+                          <CardRow label="SecretKey">{row.secret_key_mask}</CardRow>
+                          {row.remark && <CardRow label={t('common.remark', '备注')}>{row.remark}</CardRow>}
+                          <CardActions>
                             <Button
                               size="small"
                               icon={<DollarOutlined />}
@@ -394,11 +471,53 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
                             >
                               <Button size="small" danger icon={<DeleteOutlined />} />
                             </Popconfirm>
-                          </Space>
-                        ),
-                      },
-                    ]}
-                  />
+                          </CardActions>
+                        </MobileCard>
+                      )}
+                    />
+                  ) : (
+                    <Table
+                      rowKey="id"
+                      loading={loading}
+                      dataSource={accounts}
+                      pagination={{ pageSize: 20 }}
+                      scroll={{ x: 'max-content' }}
+                      columns={[
+                        { title: 'ID', dataIndex: 'id', width: 70 },
+                        { title: t('common.name', '名称'), dataIndex: 'name' },
+                        { title: t('ark_monitor.col_volc_account_id', '火山账号 ID'), dataIndex: 'volc_account_id', render: (v: string) => v || '-' },
+                        { title: 'AccessKey', dataIndex: 'access_key' },
+                        { title: 'SecretKey', dataIndex: 'secret_key_mask' },
+                        { title: t('ark_monitor.col_region', '区域'), dataIndex: 'region' },
+                        { title: t('common.remark', '备注'), dataIndex: 'remark' },
+                        {
+                          title: t('common.actions', '操作'),
+                          width: 190,
+                          render: (_: any, row: ArkAccountRow) => (
+                            <Space>
+                              <Button
+                                size="small"
+                                icon={<DollarOutlined />}
+                                onClick={() => void handleCheckBalance(row.id, row.name)}
+                              >
+                                {t('ark_monitor.btn_balance', '余额')}
+                              </Button>
+                              <Popconfirm
+                                title={t('ark_monitor.confirm_delete_account', '确认删除主账号及其绑定?')}
+                                onConfirm={async () => {
+                                  await request.delete(`/plugins/volcengine_ark_monitor/accounts/${row.id}`);
+                                  message.success(t('ark_monitor.account_deleted', '已删除主账号'));
+                                  await loadData();
+                                }}
+                              >
+                                <Button size="small" danger icon={<DeleteOutlined />} />
+                              </Popconfirm>
+                            </Space>
+                          ),
+                        },
+                      ]}
+                    />
+                  )}
                 </>
               ),
             },
@@ -408,11 +527,15 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
               children: (
                 <>
                   <div style={{ marginBottom: 12 }}>
-                    <Button type="primary" icon={<PlusOutlined />} onClick={() => setBindingModalOpen(true)}>
+                    <Button type="primary" icon={<PlusOutlined />} onClick={() => setBindingModalOpen(true)} block={isMobile}>
                       {t('ark_monitor.add_binding', '新增接入点绑定')}
                     </Button>
                   </div>
-                  <Table rowKey="id" loading={loading} dataSource={bindings} columns={bindingColumns} pagination={{ pageSize: 20 }} />
+                  {isMobile ? (
+                    <MobileCardList rowKey="id" loading={loading} dataSource={bindings} pagination={{ pageSize: 20 }} renderCard={renderBindingCard} />
+                  ) : (
+                    <Table rowKey="id" loading={loading} dataSource={bindings} columns={bindingColumns} pagination={{ pageSize: 20 }} scroll={{ x: 'max-content' }} />
+                  )}
                 </>
               ),
             },
@@ -421,7 +544,7 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
               label: `${t('ark_monitor.tab_tasks', '方舟视频任务')} (${tasks.length})`,
               children: (
                 <>
-                  <Space style={{ marginBottom: 12 }}>
+                  <div style={{ display: 'flex', flexDirection: isMobile ? 'column' : 'row', gap: 8, marginBottom: 12 }}>
                     <Input
                       placeholder={t('ark_monitor.filter_endpoint_placeholder', '按接入点 ep-xxx 过滤')}
                       value={endpointFilter}
@@ -433,12 +556,16 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
                         }
                       }}
                       onPressEnter={() => void loadData()}
-                      style={{ width: 240 }}
+                      style={{ width: isMobile ? '100%' : 240 }}
                       allowClear
                     />
-                    <Button onClick={() => void loadData()}>{t('common.search', '查询')}</Button>
-                  </Space>
-                  <Table rowKey="id" loading={loading} dataSource={tasks} columns={taskColumns} pagination={{ pageSize: 20 }} />
+                    <Button onClick={() => void loadData()} block={isMobile}>{t('common.search', '查询')}</Button>
+                  </div>
+                  {isMobile ? (
+                    <MobileCardList rowKey="id" loading={loading} dataSource={tasks} pagination={{ pageSize: 20 }} renderCard={renderTaskCard} />
+                  ) : (
+                    <Table rowKey="id" loading={loading} dataSource={tasks} columns={taskColumns} pagination={{ pageSize: 20 }} scroll={{ x: 'max-content' }} />
+                  )}
                 </>
               ),
             },

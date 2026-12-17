@@ -77,6 +77,8 @@ function MobileCardList<T extends Record<string, any>>({
         <div style={{ textAlign: 'center', marginTop: 16 }}>
           <ListPagination
             size="small"
+            showQuickJumper={false}
+            showSizeChanger={false}
             {...pager}
             current={current}
             pageSize={size}

@@ -219,6 +219,8 @@
   "unknown_provider": "服务商",
   "upstream": "上游",
   "default_group": "默认分组",
+  "group": "路由分组",
+  "all_groups": "全部分组",
   "more": "更多",
   "text_completion_short": "文本出",
   "image_completion_short": "图片出",

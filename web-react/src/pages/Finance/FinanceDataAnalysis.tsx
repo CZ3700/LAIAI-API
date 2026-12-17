@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useCallback } from 'react';
-import { Card, DatePicker, Row, Col, Typography, Spin, Segmented } from 'antd';
+import { Card, DatePicker, Row, Col, Typography, Spin, Segmented, Grid } from 'antd';
 import { useTranslation } from 'react-i18next';
 import request from '../../utils/request';
 import dayjs from 'dayjs';
@@ -58,6 +58,8 @@ const COLORS = ['#1677ff', '#52c41a', '#faad14', '#f5222d', '#722ed1', '#13c2c2'
 
 const FinanceDataAnalysis: React.FC = () => {
   const { t } = useTranslation();
+  const screens = Grid.useBreakpoint();
+  const isMobile = Boolean(screens.xs);
   const [data, setData] = useState<DailyStat[]>([]);
   const [modelData, setModelData] = useState<FinanceModelStat[]>([]);
   const [loading, setLoading] = useState(false);
@@ -143,12 +145,13 @@ const FinanceDataAnalysis: React.FC = () => {
       : `${dates[0].format('YYYY-MM-DD')} ~ ${dates[1].format('YYYY-MM-DD')}`;
 
   return (
-    <div style={{ padding: 24, minHeight: '100%' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24 }}>
+    <div style={{ padding: isMobile ? 4 : 24, minHeight: '100%' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: isMobile ? 'stretch' : 'center', flexWrap: 'wrap', gap: 12, marginBottom: isMobile ? 14 : 24 }}>
         <Title level={4} style={{ margin: 0, color: textColor }}>
           {t('menu.finance_analysis', '财务数据分析')}
         </Title>
         <RangePicker
+          style={{ width: isMobile ? '100%' : undefined }}
           value={dates}
           onChange={(val) => {
             if (val && val[0] && val[1]) {
@@ -160,7 +163,7 @@ const FinanceDataAnalysis: React.FC = () => {
       </div>
 
       <Spin spinning={loading}>
-        <Row gutter={[24, 24]}>
+        <Row gutter={isMobile ? [12, 12] : [24, 24]}>
           <Col span={24} lg={12}>
             <Card 
               title="系统余额与赠送增加趋势 (Balance & Gift Trends)" 
@@ -168,9 +171,9 @@ const FinanceDataAnalysis: React.FC = () => {
               style={{ background: cardBg, borderRadius: 12, boxShadow: '0 1px 2px 0 rgba(0, 0, 0, 0.03)' }}
               styles={{ header: { borderBottom: isDark ? '1px solid rgba(255,255,255,0.08)' : '1px solid #f0f0f0' } }}
             >
-              <div style={{ height: 350 }}>
+              <div style={{ height: isMobile ? 260 : 350 }}>
                 <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={data} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
+                  <LineChart data={data} margin={{ top: 10, right: isMobile ? 8 : 30, left: isMobile ? -12 : 0, bottom: 0 }}>
                     <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
                     <XAxis dataKey="date" stroke={textColor} tick={{fill: textColor}} tickLine={false} axisLine={false} />
                     <YAxis 
@@ -201,9 +204,9 @@ const FinanceDataAnalysis: React.FC = () => {
               style={{ background: cardBg, borderRadius: 12, boxShadow: '0 1px 2px 0 rgba(0, 0, 0, 0.03)' }}
               styles={{ header: { borderBottom: isDark ? '1px solid rgba(255,255,255,0.08)' : '1px solid #f0f0f0' } }}
             >
-              <div style={{ height: 350 }}>
+              <div style={{ height: isMobile ? 260 : 350 }}>
                 <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={data} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
+                  <LineChart data={data} margin={{ top: 10, right: isMobile ? 8 : 30, left: isMobile ? -12 : 0, bottom: 0 }}>
                     <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
                     <XAxis dataKey="date" stroke={textColor} tick={{fill: textColor}} tickLine={false} axisLine={false} />
                     <YAxis 
@@ -232,9 +235,9 @@ const FinanceDataAnalysis: React.FC = () => {
               style={{ background: cardBg, borderRadius: 12, boxShadow: '0 1px 2px 0 rgba(0, 0, 0, 0.03)' }}
               styles={{ header: { borderBottom: isDark ? '1px solid rgba(255,255,255,0.08)' : '1px solid #f0f0f0' } }}
             >
-              <div style={{ height: 350 }}>
+              <div style={{ height: isMobile ? 260 : 350 }}>
                 <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={data} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
+                  <LineChart data={data} margin={{ top: 10, right: isMobile ? 8 : 30, left: isMobile ? -12 : 0, bottom: 0 }}>
                     <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
                     <XAxis dataKey="date" stroke={textColor} tick={{fill: textColor}} tickLine={false} axisLine={false} />
                     <YAxis 
@@ -265,9 +268,9 @@ const FinanceDataAnalysis: React.FC = () => {
               style={{ background: cardBg, borderRadius: 12, boxShadow: '0 1px 2px 0 rgba(0, 0, 0, 0.03)' }}
               styles={{ header: { borderBottom: isDark ? '1px solid rgba(255,255,255,0.08)' : '1px solid #f0f0f0' } }}
             >
-              <div style={{ height: 350 }}>
+              <div style={{ height: isMobile ? 260 : 350 }}>
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={data} margin={{ top: 10, right: 30, left: 0, bottom: 0 }} barSize={20}>
+                  <BarChart data={data} margin={{ top: 10, right: isMobile ? 8 : 30, left: isMobile ? -12 : 0, bottom: 0 }} barSize={20}>
                     <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
                     <XAxis dataKey="date" stroke={textColor} tick={{fill: textColor}} tickLine={false} axisLine={false} />
                     <YAxis stroke={textColor} tick={{fill: textColor}} tickLine={false} axisLine={false} />
@@ -290,9 +293,9 @@ const FinanceDataAnalysis: React.FC = () => {
               style={{ background: cardBg, borderRadius: 12, boxShadow: '0 1px 2px 0 rgba(0, 0, 0, 0.03)' }}
               styles={{ header: { borderBottom: isDark ? '1px solid rgba(255,255,255,0.08)' : '1px solid #f0f0f0' } }}
             >
-              <div style={{ height: 350 }}>
+              <div style={{ height: isMobile ? 260 : 350 }}>
                 <ResponsiveContainer width="100%" height="100%">
-                  <ComposedChart data={data} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
+                  <ComposedChart data={data} margin={{ top: 10, right: isMobile ? 8 : 30, left: isMobile ? -12 : 0, bottom: 0 }}>
                     <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
                     <XAxis dataKey="date" stroke={textColor} tick={{fill: textColor}} tickLine={false} axisLine={false} />
                     <YAxis yAxisId="left" stroke={textColor} tick={{fill: textColor}} tickLine={false} axisLine={false} />
@@ -461,7 +464,7 @@ const FinanceDataAnalysis: React.FC = () => {
                             </div>
 
                             {/* Cost Display */}
-                            <div style={{ width: 110, textAlign: 'right', flexShrink: 0 }}>
+                            <div style={{ width: isMobile ? 88 : 110, textAlign: 'right', flexShrink: 0 }}>
                               <span style={{ 
                                 fontFamily: 'SFMono-Regular, Consolas, "Liberation Mono", Menlo, Courier, monospace', 
                                 fontWeight: 700, 

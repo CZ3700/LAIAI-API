@@ -1,20 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Button, Drawer, Dropdown, Grid, Input, Popover, Tooltip } from 'antd';
-import {
-  ArrowRightOutlined,
-  CheckCircleFilled,
-  CloseOutlined,
-  CompassOutlined,
-  DashboardOutlined,
-  GlobalOutlined,
-  MenuOutlined,
-  MoonOutlined,
-  RocketOutlined,
-  SearchOutlined,
-  SunOutlined,
-} from '@ant-design/icons';
-import { Terminal } from 'lucide-react';
+import { Drawer, Dropdown, Grid, Input } from 'antd';
+import { ArrowRight, Globe, LayoutDashboard, Menu, Moon, Search, Sun, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import useAuthStore from '../../store/auth';
 import useSettingsStore from '../../store/settings';
@@ -25,7 +12,8 @@ import {
   resolveContentLang,
 } from '../../utils/language';
 import UserAvatarMenu from '../../components/UserAvatarMenu';
-import { usePortalI18n } from './portalI18n';
+import LaiaiBrandMark from '../../components/LaiaiBrandMark';
+import { usePortalCraftCopy } from './portalCraftCopy';
 import './portalStyles.css';
 
 const { useBreakpoint } = Grid;
@@ -41,20 +29,26 @@ export const PortalLayout: React.FC<PortalLayoutProps> = ({ activeKey, children 
   const navigate = useNavigate();
   const screens = useBreakpoint();
   const { i18n } = useTranslation();
-  const { pt, isEn } = usePortalI18n();
+  const { isEn, copy } = usePortalCraftCopy();
   const { themeMode, toggleTheme } = useThemeStore();
   const { settings } = useSettingsStore();
   const { user, token } = useAuthStore();
 
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [searchOpen, setSearchOpen] = useState(false);
   const [searchValue, setSearchValue] = useState('');
   const [scrolled, setScrolled] = useState(false);
 
+  // Scope Warm Paper & Terracotta styles strictly while Portal pages are mounted
   useEffect(() => {
-    const onScroll = () => {
-      setScrolled(window.scrollY >= 80);
+    const root = document.documentElement;
+    root.classList.add('portal-editorial-active');
+    return () => {
+      root.classList.remove('portal-editorial-active');
     };
+  }, []);
+
+  useEffect(() => {
+    const onScroll = () => setScrolled(window.scrollY > 36);
     onScroll();
     window.addEventListener('scroll', onScroll, { passive: true });
     return () => window.removeEventListener('scroll', onScroll);
@@ -64,6 +58,20 @@ export const PortalLayout: React.FC<PortalLayoutProps> = ({ activeKey, children 
   const site = settings?.site;
   const siteName = site?.name || 'LAIAI';
   const siteLogo = site?.logo || '';
+
+  useEffect(() => {
+    const baseTitle = site?.title?.trim() || `${siteName} AI Gateway`;
+    if (activeKey === 'about') {
+      document.title = `${copy.nav.about} - ${siteName}`;
+    } else if (activeKey === 'contact') {
+      document.title = `${copy.nav.contact} - ${siteName}`;
+    } else if (activeKey === 'partners') {
+      document.title = `${copy.nav.partners} - ${siteName}`;
+    } else {
+      document.title = baseTitle;
+    }
+  }, [activeKey, copy.nav.about, copy.nav.contact, copy.nav.partners, site?.title, siteName]);
+
   const enableThemeToggle = site?.enable_theme_toggle !== false;
   const enableMultilingual = site?.enable_multilingual !== false;
   const adminPath = site?.admin_path || localStorage.getItem('laiai_admin_path') || 'admin';
@@ -94,116 +102,59 @@ export const PortalLayout: React.FC<PortalLayoutProps> = ({ activeKey, children 
     [i18n, implementedLangs, supportedLanguages],
   );
 
-  const currentLangLabel = LANG_NAME_MAP[resolveContentLang(i18n.language)] || '简体中文';
+  const currentLang = resolveContentLang(i18n.language);
+  const currentLangLabel = LANG_NAME_MAP[currentLang] || '简体中文';
 
-  // 5 Balanced Center Links matching RelayRouter cadence
-  const navItems: { key: PortalNavKey; label: string; to: string }[] = [
-    { key: 'home', label: pt('nav_home'), to: '/home' },
-    { key: 'models', label: pt('nav_models'), to: '/home/models' },
-    { key: 'docs', label: pt('nav_docs'), to: '/docs' },
-    { key: 'partners', label: pt('nav_partners'), to: '/home/partners' },
-    { key: 'about', label: pt('nav_about'), to: '/home/about' },
+  const desktopNavItems: { key: PortalNavKey; label: string; to: string }[] = [
+    { key: 'models', label: copy.nav.models, to: '/home/models' },
+    { key: 'docs', label: copy.nav.docs, to: '/docs' },
+    { key: 'partners', label: copy.nav.partners, to: '/home/partners' },
+    { key: 'about', label: copy.nav.about, to: '/home/about' },
+    { key: 'contact', label: copy.nav.contact, to: '/home/contact' },
+  ];
+
+  const mobileNavItems: { key: PortalNavKey; label: string; to: string }[] = [
+    { key: 'home', label: copy.nav.home, to: '/home' },
+    ...desktopNavItems,
   ];
 
   const handleSearchSubmit = () => {
     const q = searchValue.trim();
     setMobileOpen(false);
-    setSearchOpen(false);
-    if (q) {
-      navigate(`/home/models?q=${encodeURIComponent(q)}`);
-    } else {
-      navigate('/home/models');
-    }
-  };
-
-  const scrollToTop = () => {
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    navigate(q ? `/home/models?q=${encodeURIComponent(q)}` : '/home/models');
   };
 
   const termsUrl = isEn ? '/legal/terms_en.html' : '/legal/terms.html';
   const privacyUrl = isEn ? '/legal/privacy_en.html' : '/legal/privacy.html';
-  const footerDesc = site?.intro?.trim() || site?.description?.trim() || pt('footer_desc_default');
-  const copyrightText = site?.copyright?.trim() || `© 2026 ${siteName}. All rights reserved.`;
-
-  const searchPopoverContent = (
-    <div style={{ width: 260, padding: 4 }}>
-      <Input
-        autoFocus
-        value={searchValue}
-        onChange={(e) => setSearchValue(e.target.value)}
-        onPressEnter={handleSearchSubmit}
-        placeholder={pt('nav_search_placeholder')}
-        prefix={<SearchOutlined />}
-        allowClear
-      />
-    </div>
-  );
+  const copyrightText = site?.copyright?.trim() || `© 2026 ${siteName}`;
 
   return (
-    <div className="portal-shell">
-      {/* Scroll-Morphing 3-Column Header */}
-      <header className={`portal-nav-outer ${scrolled ? 'is-scrolled' : ''}`}>
-        <div className="portal-nav-inner">
-          {/* Col 1 (Left): Brand Orbital Logo */}
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-start', minWidth: 0 }}>
-            <Link
-              to="/home"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 10,
-                textDecoration: 'none',
-                color: '#f8fafc',
-                flexShrink: 0,
-              }}
-            >
-              {siteLogo ? (
-                <img
-                  src={siteLogo}
-                  alt={siteName}
-                  style={{ width: 26, height: 26, objectFit: 'contain', borderRadius: 6 }}
-                />
-              ) : (
-                <span
-                  style={{
-                    width: 30,
-                    height: 30,
-                    borderRadius: 9,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    background: 'linear-gradient(135deg, #2559f6, #06b6d4)',
-                    color: '#fff',
-                    boxShadow: '0 0 18px rgba(37, 89, 246, 0.45)',
-                  }}
-                >
-                  <Terminal size={15} />
-                </span>
-              )}
-              <span
-                style={{
-                  fontSize: 17,
-                  fontWeight: 800,
-                  letterSpacing: '-0.03em',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {siteName}
-              </span>
-            </Link>
-          </div>
+    <div className="portal-editorial-shell">
+      {/* Centered Floating Frosted-Pill Topbar */}
+      <div className="ed-nav-wrap">
+        <header className={`ed-nav ${scrolled ? 'is-scrolled' : ''}`}>
+          <Link to="/home" className="ed-brand-link" aria-label={siteName}>
+            {siteLogo ? (
+              <img
+                src={siteLogo}
+                alt={siteName}
+                width={24}
+                height={24}
+                style={{ width: 24, height: 24, borderRadius: 6, objectFit: 'contain' }}
+              />
+            ) : (
+              <LaiaiBrandMark size={24} />
+            )}
+            <span className="ed-brand-word">{siteName}</span>
+          </Link>
 
-          {/* Col 2 (Center): 5 Primary Nav Links */}
-          {screens.md && (
-            <nav
-              aria-label="Portal Primary Navigation"
-              style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 4 }}
-            >
-              {navItems.map((item) => (
+          {screens.lg && (
+            <nav className="ed-nav-links" aria-label="Portal Navigation">
+              {desktopNavItems.map((item) => (
                 <Link
                   key={item.key}
                   to={item.to}
-                  className={`portal-nav-link ${activeKey === item.key ? 'is-active' : ''}`}
+                  className={`ed-nav-link ${activeKey === item.key ? 'is-active' : ''}`}
                 >
                   {item.label}
                 </Link>
@@ -211,460 +162,238 @@ export const PortalLayout: React.FC<PortalLayoutProps> = ({ activeKey, children 
             </nav>
           )}
 
-          {/* Col 3 (Right): Compact Controls + Auth CTA */}
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 6, flexShrink: 0 }}>
-            {screens.md && (
-              <Popover
-                content={searchPopoverContent}
-                trigger="click"
-                open={searchOpen}
-                onOpenChange={setSearchOpen}
-                placement="bottomRight"
-              >
-                <Tooltip title={pt('nav_search_trigger')}>
-                  <Button
-                    type="text"
-                    shape="circle"
-                    aria-label={pt('nav_search_trigger')}
-                    icon={<SearchOutlined />}
-                    style={{ color: 'rgba(226,232,240,0.82)' }}
-                  />
-                </Tooltip>
-              </Popover>
-            )}
-
+          <div className="ed-nav-actions">
             {enableThemeToggle && (
-              <Tooltip title={isLight ? 'Switch to Dark' : 'Switch to Light'}>
-                <Button
-                  type="text"
-                  shape="circle"
-                  aria-label="Toggle theme"
-                  icon={isLight ? <MoonOutlined /> : <SunOutlined />}
-                  onClick={toggleTheme}
-                  style={{ color: 'rgba(226,232,240,0.82)' }}
-                />
-              </Tooltip>
+              <button
+                type="button"
+                aria-label={copy.nav.themeSwitchTitle}
+                title={copy.nav.themeSwitchTitle}
+                onClick={toggleTheme}
+                className="ed-btn-icon"
+              >
+                {isLight ? <Sun size={15} /> : <Moon size={15} />}
+              </button>
             )}
 
             {enableMultilingual && langMenuItems.length > 0 && screens.sm && (
               <Dropdown menu={{ items: langMenuItems }} placement="bottomRight">
-                <Button
-                  type="text"
-                  icon={<GlobalOutlined />}
-                  style={{
-                    color: 'rgba(226,232,240,0.86)',
-                    fontSize: 13,
-                    padding: '0 10px',
-                    borderRadius: 999,
-                  }}
+                <button
+                  type="button"
+                  className="ed-btn-icon"
+                  aria-label="Switch language"
+                  title={currentLangLabel}
                 >
-                  {screens.xl ? currentLangLabel : undefined}
-                </Button>
+                  <Globe size={15} />
+                </button>
               </Dropdown>
             )}
 
-            {screens.md && (
+            {screens.lg && (
               <>
                 {token && user ? (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginLeft: 4 }}>
-                    <Button
-                      type="primary"
-                      icon={<DashboardOutlined />}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <button
+                      type="button"
                       onClick={() => navigate(consolePath)}
-                      style={{
-                        borderRadius: 999,
-                        fontWeight: 600,
-                        fontSize: 13,
-                        background: '#2559f6',
-                        borderColor: '#2559f6',
-                        color: '#fff',
-                      }}
+                      className="ed-btn-primary is-nav"
                     >
-                      {pt('nav_dashboard')}
-                    </Button>
+                      <LayoutDashboard size={14} />
+                      <span>{copy.nav.dashboard}</span>
+                    </button>
                     <UserAvatarMenu isUserEnd={!isAdmin} agreement={settings?.agreement} />
                   </div>
                 ) : (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginLeft: 4 }}>
-                    <Button
-                      type="text"
-                      onClick={() => navigate('/login')}
-                      style={{ fontWeight: 500, fontSize: 13, color: '#e2e8f0' }}
-                    >
-                      {pt('nav_login')}
-                    </Button>
-                    <Button
-                      type="primary"
-                      onClick={() => navigate('/register')}
-                      icon={<ArrowRightOutlined />}
-                      iconPlacement="end"
-                      style={{
-                        borderRadius: 999,
-                        fontWeight: 600,
-                        fontSize: 13,
-                        background: '#2559f6',
-                        borderColor: '#2559f6',
-                        color: '#fff',
-                        boxShadow: '0 4px 16px rgba(37, 89, 246, 0.45)',
-                      }}
-                    >
-                      {pt('nav_register')}
-                    </Button>
-                  </div>
+                  <Link to="/login" className="ed-btn-primary is-nav">
+                    <span>{copy.nav.login}</span>
+                    <ArrowRight size={14} />
+                  </Link>
                 )}
               </>
             )}
 
-            {!screens.md && (
-              <Button
-                type="text"
-                icon={<MenuOutlined />}
+            {!screens.lg && (
+              <button
+                type="button"
                 aria-label="Open navigation menu"
                 onClick={() => setMobileOpen(true)}
-                style={{ color: '#f8fafc' }}
-              />
+                className="ed-btn-icon"
+              >
+                <Menu size={16} />
+              </button>
             )}
           </div>
-        </div>
-      </header>
+        </header>
+      </div>
 
       {/* Mobile Navigation Drawer */}
       <Drawer
         open={mobileOpen}
         onClose={() => setMobileOpen(false)}
-        closeIcon={<CloseOutlined />}
+        closeIcon={<X size={16} style={{ color: 'var(--ed-fg)' }} />}
         size={300}
+        styles={{
+          header: {
+            background: 'var(--ed-surface)',
+            color: 'var(--ed-fg)',
+            borderBottom: '1px solid var(--ed-border)',
+          },
+          body: {
+            background: 'var(--ed-bg)',
+            color: 'var(--ed-fg)',
+          },
+        }}
         title={
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <CompassOutlined style={{ color: '#2559f6' }} />
-            <span>{siteName}</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+            {siteLogo ? (
+              <img
+                src={siteLogo}
+                alt={siteName}
+                width={22}
+                height={22}
+                style={{ width: 22, height: 22, borderRadius: 6, objectFit: 'contain' }}
+              />
+            ) : (
+              <LaiaiBrandMark size={22} />
+            )}
+            <span className="ed-brand-word">{siteName}</span>
           </div>
         }
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           <Input
             value={searchValue}
             onChange={(e) => setSearchValue(e.target.value)}
             onPressEnter={handleSearchSubmit}
-            placeholder={pt('nav_search_placeholder')}
-            prefix={<SearchOutlined />}
+            placeholder={copy.nav.searchPlaceholder}
+            prefix={<Search size={14} />}
             allowClear
           />
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            {[...navItems, { key: 'contact' as PortalNavKey, label: pt('nav_contact'), to: '/home/contact' }].map(
-              (item) => (
-                <Link
+          <nav style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            {mobileNavItems.map((item) => (
+              <Link
+                key={item.key}
+                to={item.to}
+                onClick={() => setMobileOpen(false)}
+                className={`ed-nav-link ${activeKey === item.key ? 'is-active' : ''}`}
+                style={{ padding: '10px 14px' }}
+              >
+                {item.label}
+              </Link>
+            ))}
+          </nav>
+
+          {enableMultilingual && langMenuItems.length > 0 && (
+            <div className="ed-choice-row" style={{ paddingTop: 12, borderTop: '1px solid var(--ed-border)' }}>
+              {langMenuItems.map((item) => (
+                <button
                   key={item.key}
-                  to={item.to}
-                  onClick={() => setMobileOpen(false)}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    padding: '10px 14px',
-                    borderRadius: 12,
-                    textDecoration: 'none',
-                    fontWeight: activeKey === item.key ? 700 : 500,
-                    color: activeKey === item.key ? '#2559f6' : 'var(--p-ink)',
-                    background: activeKey === item.key ? 'var(--p-accent-soft)' : 'transparent',
-                  }}
+                  type="button"
+                  onClick={() => item.onClick?.()}
+                  className={`ed-choice-btn ${currentLang === item.key ? 'is-active' : ''}`}
                 >
-                  <span>{item.label}</span>
-                  <ArrowRightOutlined style={{ fontSize: 12, opacity: 0.6 }} />
-                </Link>
-              ),
-            )}
-          </div>
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          )}
 
           <div
             style={{
-              borderTop: '1px solid var(--p-border)',
-              paddingTop: 16,
               display: 'flex',
               flexDirection: 'column',
               gap: 10,
+              paddingTop: 12,
+              borderTop: '1px solid var(--ed-border)',
             }}
           >
-            {enableMultilingual && langMenuItems.length > 0 && (
-              <Dropdown menu={{ items: langMenuItems }}>
-                <Button icon={<GlobalOutlined />} block>
-                  {currentLangLabel}
-                </Button>
-              </Dropdown>
-            )}
             {token && user ? (
-              <Button
-                type="primary"
-                icon={<DashboardOutlined />}
-                block
+              <button
+                type="button"
                 onClick={() => {
                   setMobileOpen(false);
                   navigate(consolePath);
                 }}
+                className="ed-btn-primary"
+                style={{ width: '100%' }}
               >
-                {pt('nav_dashboard')}
-              </Button>
+                <LayoutDashboard size={14} />
+                <span>{copy.nav.dashboard}</span>
+              </button>
             ) : (
               <>
-                <Button
-                  block
-                  onClick={() => {
-                    setMobileOpen(false);
-                    navigate('/login');
-                  }}
-                >
-                  {pt('nav_login')}
-                </Button>
-                <Button
-                  type="primary"
-                  block
+                <button
+                  type="button"
                   onClick={() => {
                     setMobileOpen(false);
                     navigate('/register');
                   }}
+                  className="ed-btn-primary"
+                  style={{ width: '100%' }}
                 >
-                  {pt('nav_register')}
-                </Button>
+                  <span>{copy.nav.register}</span>
+                  <ArrowRight size={14} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileOpen(false);
+                    navigate('/login');
+                  }}
+                  className="ed-btn-secondary"
+                  style={{ width: '100%' }}
+                >
+                  {copy.nav.login}
+                </button>
               </>
             )}
           </div>
         </div>
       </Drawer>
 
-      <main style={{ flex: 1 }}>{children}</main>
+      {/* Main Content */}
+      <main className="portal-editorial-main">{children}</main>
 
-      {/* Deep Cosmos Footer with Glowing Blue Orbs & Back-to-Top */}
-      <footer
-        style={{
-          position: 'relative',
-          overflow: 'hidden',
-          backgroundColor: '#070910',
-          color: '#f8fafc',
-          borderTop: '1px solid rgba(59, 130, 246, 0.22)',
-          boxShadow: '0 -12px 36px rgba(37, 89, 246, 0.14)',
-        }}
-      >
-        {/* Subtle Cosmic Orbs */}
-        <div
-          aria-hidden="true"
-          style={{
-            position: 'absolute',
-            left: '-8%',
-            bottom: '-30%',
-            width: 420,
-            height: 420,
-            borderRadius: '50%',
-            background: 'radial-gradient(circle, rgba(37,89,246,0.22), transparent 65%)',
-            filter: 'blur(36px)',
-            pointerEvents: 'none',
-          }}
-        />
-        <div
-          aria-hidden="true"
-          style={{
-            position: 'absolute',
-            right: '-6%',
-            top: '-25%',
-            width: 380,
-            height: 380,
-            borderRadius: '50%',
-            background: 'radial-gradient(circle, rgba(124,246,248,0.14), transparent 65%)',
-            filter: 'blur(36px)',
-            pointerEvents: 'none',
-          }}
-        />
-
-        <div className="portal-container" style={{ position: 'relative', zIndex: 1, paddingTop: 64, paddingBottom: 36 }}>
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-              gap: 36,
-              marginBottom: 48,
-            }}
-          >
-            {/* Brand Column */}
-            <div style={{ gridColumn: screens.md ? 'span 2' : 'span 1', maxWidth: 400 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 14 }}>
-                {siteLogo ? (
-                  <img
-                    src={siteLogo}
-                    alt={siteName}
-                    style={{ width: 26, height: 26, objectFit: 'contain', borderRadius: 6 }}
-                  />
-                ) : (
-                  <span
-                    style={{
-                      width: 28,
-                      height: 28,
-                      borderRadius: 7,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      background: 'linear-gradient(135deg, #2559f6, #06b6d4)',
-                      color: '#fff',
-                    }}
-                  >
-                    <Terminal size={14} />
-                  </span>
-                )}
-                <span style={{ fontSize: 17, fontWeight: 800, color: '#ffffff' }}>{siteName}</span>
-              </div>
-              <p
-                style={{
-                  color: '#94a3b8',
-                  fontSize: 14,
-                  lineHeight: 1.7,
-                  margin: '0 0 18px',
-                }}
-              >
-                {footerDesc}
-              </p>
-              <div
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  fontSize: 12,
-                  color: '#34d399',
-                  background: 'rgba(16, 185, 129, 0.1)',
-                  border: '1px solid rgba(16, 185, 129, 0.24)',
-                  padding: '5px 13px',
-                  borderRadius: 999,
-                  fontWeight: 600,
-                }}
-              >
-                <CheckCircleFilled style={{ fontSize: 12 }} />
-                <span>{pt('footer_status_ok')}</span>
-              </div>
-            </div>
-
-            {/* Col 1: Models & Dev */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
-              <div style={footerHeaderStyle}>{pt('footer_col_product')}</div>
-              <Link to="/home" style={footerLinkStyle}>
-                {pt('nav_home')}
-              </Link>
-              <Link to="/home/models" style={footerLinkStyle}>
-                {pt('nav_models')}
-              </Link>
-              <Link to="/docs" style={footerLinkStyle}>
-                {pt('nav_docs')}
-              </Link>
-            </div>
-
-            {/* Col 2: Partners & Company */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
-              <div style={footerHeaderStyle}>{pt('footer_col_company')}</div>
-              <Link to="/home/partners" style={footerLinkStyle}>
-                {pt('nav_partners')}
-              </Link>
-              <Link to="/home/about" style={footerLinkStyle}>
-                {pt('nav_about')}
-              </Link>
-              <Link to="/home/contact" style={footerLinkStyle}>
-                {pt('nav_contact')}
-              </Link>
-            </div>
-
-            {/* Col 3: Support */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
-              <div style={footerHeaderStyle}>{pt('footer_col_support')}</div>
-              <Link to={token ? consolePath : '/login'} style={footerLinkStyle}>
-                {token ? pt('nav_dashboard') : pt('nav_login')}
-              </Link>
-              <Link to="/register" style={footerLinkStyle}>
-                {pt('nav_register')}
-              </Link>
-              {site?.support_email && (
-                <a href={`mailto:${site.support_email}`} style={footerLinkStyle}>
-                  {site.support_email}
-                </a>
+      {/* Single-Row Editorial Footer */}
+      <footer className="ed-footer">
+        <div className="ed-wrap">
+          <div className="ed-footer-row">
+            <div className="ed-footer-brand">
+              {siteLogo ? (
+                <img
+                  src={siteLogo}
+                  alt={siteName}
+                  width={18}
+                  height={18}
+                  style={{ width: 18, height: 18, borderRadius: 4, objectFit: 'contain' }}
+                />
+              ) : (
+                <LaiaiBrandMark size={18} />
               )}
+              <strong style={{ color: 'var(--ed-fg)', fontWeight: 600 }}>{siteName}</strong>
+              <span>·</span>
+              <span>{copy.footer.tagline}</span>
             </div>
 
-            {/* Col 4: Legal */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
-              <div style={footerHeaderStyle}>{pt('footer_col_legal')}</div>
-              <a href={termsUrl} target="_blank" rel="noopener noreferrer" style={footerLinkStyle}>
-                {pt('footer_terms')}
+            <div className="ed-footer-links">
+              <Link to="/home/models">{copy.nav.models}</Link>
+              <Link to="/docs">{copy.nav.docs}</Link>
+              <Link to="/home/partners">{copy.nav.partners}</Link>
+              <Link to="/home/about">{copy.nav.about}</Link>
+              <Link to="/home/contact">{copy.nav.contact}</Link>
+              <a href={termsUrl} target="_blank" rel="noreferrer">
+                {copy.footer.terms}
               </a>
-              <a href={privacyUrl} target="_blank" rel="noopener noreferrer" style={footerLinkStyle}>
-                {pt('footer_privacy')}
+              <a href={privacyUrl} target="_blank" rel="noreferrer">
+                {copy.footer.privacy}
               </a>
-              {site?.icp_number && (
-                <a
-                  href="https://beian.miit.gov.cn/"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  style={footerLinkStyle}
-                >
-                  {site.icp_number}
-                </a>
-              )}
+              <span style={{ color: 'var(--ed-fg-60)' }}>{copyrightText}</span>
             </div>
-          </div>
-
-          {/* Footer Bottom + Centered Back-to-Top Rocket Pill */}
-          <div
-            style={{
-              borderTop: '1px solid rgba(255, 255, 255, 0.08)',
-              paddingTop: 22,
-              display: 'flex',
-              flexWrap: 'wrap',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              gap: 14,
-              fontSize: 13,
-              color: '#64748b',
-            }}
-          >
-            <span>{copyrightText}</span>
-
-            <button
-              type="button"
-              onClick={scrollToTop}
-              aria-label="Back to top"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 6,
-                padding: '6px 16px',
-                borderRadius: 999,
-                border: '1px solid rgba(59, 130, 246, 0.35)',
-                background: 'rgba(37, 89, 246, 0.14)',
-                color: '#7cf6f8',
-                fontSize: 12,
-                fontWeight: 700,
-                letterSpacing: '0.08em',
-                cursor: 'pointer',
-              }}
-            >
-              <RocketOutlined />
-              <span>{pt('footer_back_top')}</span>
-            </button>
-
-            <span>{site?.title || `${siteName} AI Gateway`}</span>
           </div>
         </div>
       </footer>
     </div>
   );
-};
-
-const footerHeaderStyle: React.CSSProperties = {
-  fontSize: 13.5,
-  fontWeight: 700,
-  color: '#60a5fa',
-  marginBottom: 4,
-};
-
-const footerLinkStyle: React.CSSProperties = {
-  color: '#94a3b8',
-  fontSize: 13.5,
-  textDecoration: 'none',
-  transition: 'color 0.16s ease',
 };
 
 export default PortalLayout;

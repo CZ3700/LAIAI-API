@@ -1,458 +1,345 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { Button, Input, Select, Tag, message } from 'antd';
-import {
-  ArrowRightOutlined,
-  CheckCircleOutlined,
-  CopyOutlined,
-  DashboardOutlined,
-  EnvironmentOutlined,
-  MailOutlined,
-  PhoneOutlined,
-  ReadOutlined,
-  SendOutlined,
-} from '@ant-design/icons';
-import useAuthStore from '../../store/auth';
+import { message } from 'antd';
+import { Check, Copy, Mail, MapPin, Phone, Send } from 'lucide-react';
 import useSettingsStore from '../../store/settings';
-import { copyWithFeedback } from '../../utils/clipboard';
 import PortalLayout from './PortalLayout';
-import { usePortalI18n } from './portalI18n';
-import { PortalStarCanvas } from './PortalSciFiVisuals';
+import { usePortalCraftCopy } from './portalCraftCopy';
+import { useEditorialReveal } from './PortalHalftoneVisuals';
 
-const { TextArea } = Input;
-
-const VALID_TOPICS = new Set(['tech', 'ent', 'partner', 'deploy']);
+const DEFAULT_SUPPORT_EMAIL = 'support@laiai.ai';
 
 const PortalContact: React.FC = () => {
   const [searchParams] = useSearchParams();
-  const { pt } = usePortalI18n();
   const { settings } = useSettingsStore();
-  const { token, user } = useAuthStore();
+  const { copy } = usePortalCraftCopy();
+  useEditorialReveal();
+  const site = settings?.site;
 
-  const initialTopicParam = (searchParams.get('topic') || '').toLowerCase();
-  const [topic, setTopic] = useState<string>(
-    VALID_TOPICS.has(initialTopicParam) ? initialTopicParam : 'tech',
-  );
-  const [orgName, setOrgName] = useState<string>('');
-  const [replyTo, setReplyTo] = useState<string>('');
-  const [notes, setNotes] = useState<string>('');
+  const initialTopicParam = searchParams.get('topic');
+  const resolvedInitialTopic = useMemo(() => {
+    const found = copy.contact.topics.find((t) => t.id === initialTopicParam);
+    return found ? found.id : copy.contact.topics[0].id;
+  }, [copy.contact.topics, initialTopicParam]);
+
+  const [topicId, setTopicId] = useState(resolvedInitialTopic);
+  const [selectedModIndices, setSelectedModIndices] = useState<number[]>([0, 1]);
+  const [scaleIdx, setScaleIdx] = useState<number>(1);
+  const [orgName, setOrgName] = useState('');
+  const [replyContact, setReplyContact] = useState('');
+  const [note, setNote] = useState('');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   useEffect(() => {
-    const param = (searchParams.get('topic') || '').toLowerCase();
-    if (VALID_TOPICS.has(param)) {
-      setTopic(param);
-    }
-  }, [searchParams]);
+    setTopicId(resolvedInitialTopic);
+  }, [resolvedInitialTopic]);
 
-  const site = settings?.site;
-  const siteName = site?.name || 'LAIAI';
-  const configuredEmail = (site?.support_email || '').trim();
-  const displayEmail = configuredEmail || 'support@laiai.ai';
-  const contactPhone = (site?.contact_phone || '').trim();
-  const contactAddress = (site?.contact_address || '').trim();
-  const adminPath = site?.admin_path || localStorage.getItem('laiai_admin_path') || 'admin';
-  const isAdmin =
-    user?.role === 'admin' || user?.plat_role === 'admin' || user?.plat_role === 'superadmin';
-  const consolePath = isAdmin ? `/${adminPath}/dashboard` : '/dashboard';
+  const supportEmail = site?.support_email?.trim() || DEFAULT_SUPPORT_EMAIL;
+  const hasConfiguredEmail = Boolean(site?.support_email?.trim());
+  const contactPhone = site?.contact_phone?.trim() || '';
+  const contactAddress = site?.contact_address?.trim() || copy.contact.addressFallback;
 
-  const topicLabels = useMemo(
-    () => ({
-      tech: pt('contact_topic_tech'),
-      ent: pt('contact_topic_ent'),
-      partner: pt('contact_topic_partner'),
-      deploy: pt('contact_topic_deploy'),
-    }),
-    [pt],
-  );
+  const selectedModalities = selectedModIndices
+    .map((idx) => copy.contact.modalities[idx])
+    .filter(Boolean);
+  const scaleTier = copy.contact.scales[scaleIdx] || copy.contact.scales[0];
+  const activeTopicLabel =
+    copy.contact.topics.find((t) => t.id === topicId)?.label || copy.contact.topics[0].label;
 
-  const structuredBrief = useMemo(() => {
-    const topicTitle = topicLabels[topic as keyof typeof topicLabels] || topicLabels.tech;
-    return [
-      `[${siteName}] ${topicTitle}`,
-      `Team/Project: ${orgName.trim() || '-'}`,
-      `Reply Contact: ${replyTo.trim() || '-'}`,
-      `Details: ${notes.trim() || '-'}`,
-    ].join('\n');
-  }, [notes, orgName, replyTo, siteName, topic, topicLabels]);
-
-  const handleOpenMail = () => {
-    const topicTitle = topicLabels[topic as keyof typeof topicLabels] || topicLabels.tech;
-    const subject = encodeURIComponent(`[${siteName}] ${topicTitle}`);
-    const body = encodeURIComponent(structuredBrief);
-    if (!configuredEmail) {
-      void copyWithFeedback(structuredBrief, pt('contact_brief_copied'));
-      message.info(`${pt('contact_email_fallback_hint')}: ${displayEmail}`);
-      return;
-    }
-    window.location.href = `mailto:${configuredEmail}?subject=${subject}&body=${body}`;
+  const toggleModalityIdx = (idx: number) => {
+    setSelectedModIndices((prev) =>
+      prev.includes(idx)
+        ? prev.length > 1
+          ? prev.filter((item) => item !== idx)
+          : prev
+        : [...prev, idx].sort((a, b) => a - b),
+    );
   };
+
+  const formattedBrief = useMemo(() => {
+    const lines = [
+      `[${site?.name || 'LAIAI'} Global Relay Inquiry]`,
+      `Topic: ${activeTopicLabel}`,
+      `Modalities: ${selectedModalities.join(' / ')}`,
+      `Scale: ${scaleTier}`,
+      `Team / Org: ${orgName.trim() || '-'}`,
+      `Reply Contact: ${replyContact.trim() || '-'}`,
+      `Requirements: ${note.trim() || '-'}`,
+    ];
+    return lines.join('\n');
+  }, [site?.name, activeTopicLabel, selectedModalities, scaleTier, orgName, replyContact, note]);
+
+  const copyValue = (key: string, text: string, notifyToast = false) => {
+    void navigator.clipboard?.writeText(text);
+    setCopiedKey(key);
+    if (notifyToast) {
+      message.success(copy.contact.briefCopiedToast);
+    }
+    window.setTimeout(() => {
+      setCopiedKey((cur) => (cur === key ? null : cur));
+    }, 1800);
+  };
+
+  const mailtoHref = useMemo(() => {
+    const subject = `[${site?.name || 'LAIAI'}] ${activeTopicLabel}`;
+    return `mailto:${encodeURIComponent(supportEmail)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(formattedBrief)}`;
+  }, [site?.name, activeTopicLabel, supportEmail, formattedBrief]);
 
   return (
     <PortalLayout activeKey="contact">
-      {/* 1. Deep Cosmos Hero Header */}
-      <section
-        className="portal-cosmos-stage"
-        style={{
-          padding: '136px 0 72px',
-          borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
-        }}
-      >
-        <PortalStarCanvas forceCosmos count={42} />
-        <div
-          className="portal-container"
-          style={{ position: 'relative', zIndex: 2, maxWidth: 820, textAlign: 'center' }}
-        >
-          <div className="portal-eyebrow" style={{ marginBottom: 16 }}>
-            {pt('contact_eyebrow')}
+      {/* Editorial Header */}
+      <section className="ed-subhero">
+        <div className="ed-wrap">
+          <div style={{ maxWidth: 640 }} data-reveal="">
+            <h1 className="ed-h1">{copy.contact.title}</h1>
+            <p className="ed-lead">{copy.contact.subtitle}</p>
           </div>
-          <h1
-            style={{
-              fontSize: 'clamp(2.2rem, 4.2vw, 3.35rem)',
-              fontWeight: 850,
-              letterSpacing: '-0.04em',
-              lineHeight: 1.12,
-              margin: '0 0 14px',
-              color: '#ffffff',
-            }}
-          >
-            {pt('contact_title')}
-          </h1>
-          <p
-            style={{
-              fontSize: 16,
-              lineHeight: 1.7,
-              color: '#cbd5e1',
-              margin: '0 auto',
-              maxWidth: 640,
-            }}
-          >
-            {pt('contact_subtitle')}
-          </p>
         </div>
       </section>
 
-      {/* 2. Pure White Contrast Split Hub (Open Left Column Hairlines + Clean Right Brief Form) */}
-      <section className="portal-blk-white">
-        <div className="portal-container">
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 400px), 1fr))',
-              gap: '44px 64px',
-              alignItems: 'start',
-            }}
-          >
-            {/* Left: Open Hairline Support Rows & SLA */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 28 }}>
-              <div>
-                <h2 style={{ fontSize: 22, fontWeight: 850, margin: '0 0 20px', color: '#0a0d16' }}>
-                  {pt('contact_channels_title')}
-                </h2>
-
-                <div style={{ borderTop: '1px solid #e2e8f0' }}>
-                  {/* Email Row */}
+      {/* Direct Channels + Brief Composer */}
+      <section className="ed-section" style={{ paddingTop: 0, borderTop: 0 }}>
+        <div className="ed-wrap">
+          <div className="ed-split-5-7" style={{ alignItems: 'start' }}>
+            {/* Left: Clean Hairline Direct Contact List */}
+            <div className="ed-col" data-reveal="">
+              <div
+                className="ed-hairline-grid-2"
+                style={{ gridTemplateColumns: 'minmax(0, 1fr)' }}
+              >
+                <div className="ed-cell">
+                  <span className="ed-field-label" style={{ marginBottom: 4 }}>
+                    {copy.contact.emailLabel}
+                  </span>
                   <div
                     style={{
-                      padding: '18px 0',
-                      borderBottom: '1px solid #e2e8f0',
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'space-between',
                       gap: 12,
+                      flexWrap: 'wrap',
                     }}
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 14, minWidth: 0 }}>
-                      <MailOutlined style={{ fontSize: 18, color: '#2559f6', flexShrink: 0 }} />
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 600, color: '#64748b' }}>
-                          {pt('contact_email_label')}
-                        </div>
-                        <div
-                          style={{
-                            fontSize: 15.5,
-                            fontWeight: 700,
-                            color: '#0a0d16',
-                            wordBreak: 'break-all',
-                          }}
-                        >
-                          {displayEmail}
-                        </div>
-                        {!configuredEmail && (
-                          <div style={{ fontSize: 11.5, color: '#64748b', marginTop: 2 }}>
-                            {pt('contact_email_fallback_hint')}
-                          </div>
-                        )}
-                      </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <Mail size={16} className="ed-cell-icon" style={{ marginBottom: 0 }} />
+                      <span className="ed-mono-num" style={{ fontSize: 15, fontWeight: 500 }}>
+                        {supportEmail}
+                      </span>
                     </div>
-                    <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                      <Button
-                        size="small"
-                        icon={<CopyOutlined />}
-                        onClick={() => void copyWithFeedback(displayEmail, pt('btn_copied'))}
-                      >
-                        {pt('contact_copy_btn')}
-                      </Button>
-                      <Button size="small" type="primary" href={`mailto:${displayEmail}`}>
-                        {pt('contact_mail_btn')}
-                      </Button>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => copyValue('email', supportEmail)}
+                      className="ed-btn-icon"
+                      style={{ height: 32, padding: '0 12px', gap: 6 }}
+                    >
+                      {copiedKey === 'email' ? <Check size={13} /> : <Copy size={13} />}
+                      <span>
+                        {copiedKey === 'email' ? copy.contact.copiedBtn : copy.contact.copyBtn}
+                      </span>
+                    </button>
                   </div>
-
-                  {/* Optional Phone Row */}
-                  {contactPhone && (
-                    <div
-                      style={{
-                        padding: '18px 0',
-                        borderBottom: '1px solid #e2e8f0',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 12,
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-                        <PhoneOutlined style={{ fontSize: 18, color: '#2559f6' }} />
-                        <div>
-                          <div style={{ fontSize: 12.5, fontWeight: 600, color: '#64748b' }}>
-                            {pt('contact_phone_label')}
-                          </div>
-                          <a
-                            href={`tel:${contactPhone}`}
-                            style={{ fontSize: 15, fontWeight: 650, color: '#0a0d16', textDecoration: 'none' }}
-                          >
-                            {contactPhone}
-                          </a>
-                        </div>
-                      </div>
-                      <Button
-                        size="small"
-                        icon={<CopyOutlined />}
-                        onClick={() => void copyWithFeedback(contactPhone, pt('btn_copied'))}
-                      >
-                        {pt('contact_copy_btn')}
-                      </Button>
-                    </div>
-                  )}
-
-                  {/* Optional Address Row */}
-                  {contactAddress && (
-                    <div
-                      style={{
-                        padding: '18px 0',
-                        borderBottom: '1px solid #e2e8f0',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 12,
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-                        <EnvironmentOutlined style={{ fontSize: 18, color: '#2559f6' }} />
-                        <div>
-                          <div style={{ fontSize: 12.5, fontWeight: 600, color: '#64748b' }}>
-                            {pt('contact_address_label')}
-                          </div>
-                          <div style={{ fontSize: 14.5, color: '#0a0d16' }}>{contactAddress}</div>
-                        </div>
-                      </div>
-                      <Button
-                        size="small"
-                        icon={<CopyOutlined />}
-                        onClick={() => void copyWithFeedback(contactAddress, pt('btn_copied'))}
-                      >
-                        {pt('contact_copy_btn')}
-                      </Button>
-                    </div>
+                  {!hasConfiguredEmail && (
+                    <span className="ed-body-muted" style={{ fontSize: 13 }}>
+                      {copy.contact.emailDefaultHint}
+                    </span>
                   )}
                 </div>
-              </div>
 
-              {/* Flush 2-Column Docs & Console Links */}
-              <div
-                className="portal-flush-grid"
-                style={{
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
-                  background: '#ffffff',
-                  borderColor: '#e2e8f0',
-                }}
-              >
-                <Link
-                  to="/docs"
-                  className="portal-flush-cell"
-                  style={{ borderColor: '#e2e8f0', textDecoration: 'none', padding: 20 }}
-                >
-                  <ReadOutlined style={{ fontSize: 18, color: '#2559f6', marginBottom: 8 }} />
-                  <div style={{ fontSize: 14.5, fontWeight: 750, color: '#0a0d16', marginBottom: 4 }}>
-                    {pt('contact_docs_label')}
+                {contactPhone && (
+                  <div className="ed-cell">
+                    <span className="ed-field-label" style={{ marginBottom: 4 }}>
+                      {copy.contact.phoneLabel}
+                    </span>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 12,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                        <Phone size={16} className="ed-cell-icon" style={{ marginBottom: 0 }} />
+                        <span className="ed-mono-num" style={{ fontSize: 15, fontWeight: 500 }}>
+                          {contactPhone}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => copyValue('phone', contactPhone)}
+                        className="ed-btn-icon"
+                        style={{ height: 32, padding: '0 12px', gap: 6 }}
+                      >
+                        {copiedKey === 'phone' ? <Check size={13} /> : <Copy size={13} />}
+                        <span>
+                          {copiedKey === 'phone' ? copy.contact.copiedBtn : copy.contact.copyBtn}
+                        </span>
+                      </button>
+                    </div>
                   </div>
-                  <div style={{ fontSize: 12.5, color: '#475569', lineHeight: 1.55 }}>
-                    {pt('contact_docs_val')}
-                  </div>
-                </Link>
+                )}
 
-                <Link
-                  to={token ? consolePath : '/login'}
-                  className="portal-flush-cell"
-                  style={{ borderColor: '#e2e8f0', textDecoration: 'none', padding: 20 }}
-                >
-                  <DashboardOutlined style={{ fontSize: 18, color: '#2559f6', marginBottom: 8 }} />
-                  <div style={{ fontSize: 14.5, fontWeight: 750, color: '#0a0d16', marginBottom: 4 }}>
-                    {pt('contact_console_label')}
-                  </div>
-                  <div style={{ fontSize: 12.5, color: '#475569', lineHeight: 1.55 }}>
-                    {pt('contact_console_val')}
-                  </div>
-                </Link>
-              </div>
-
-              {/* Open Unboxed SLA Scope Section */}
-              <div style={{ paddingTop: 22, borderTop: '1px dashed #cbd5e1' }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16 }}>
-                  <span style={{ fontSize: 15.5, fontWeight: 750, color: '#0a0d16' }}>
-                    {pt('contact_sla_title')}
+                <div className="ed-cell">
+                  <span className="ed-field-label" style={{ marginBottom: 4 }}>
+                    {copy.contact.addressLabel}
                   </span>
-                  <Tag color="blue" style={{ margin: 0, borderRadius: 999 }}>
-                    SLA Active
-                  </Tag>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <MapPin size={16} className="ed-cell-icon" style={{ marginBottom: 0 }} />
+                    <span style={{ fontSize: 14, color: 'var(--ed-fg-75)' }}>
+                      {contactAddress}
+                    </span>
+                  </div>
                 </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                  {[
-                    { title: pt('contact_sla_1_t'), desc: pt('contact_sla_1_d') },
-                    { title: pt('contact_sla_2_t'), desc: pt('contact_sla_2_d') },
-                    { title: pt('contact_sla_3_t'), desc: pt('contact_sla_3_d') },
-                  ].map((item) => (
-                    <div key={item.title} style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
-                      <CheckCircleOutlined style={{ color: '#2559f6', marginTop: 4 }} />
-                      <div>
-                        <div style={{ fontSize: 14, fontWeight: 700, color: '#0a0d16' }}>
-                          {item.title}
-                        </div>
-                        <div style={{ fontSize: 13, color: '#475569', lineHeight: 1.55 }}>
-                          {item.desc}
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+              </div>
+
+              <div style={{ marginTop: 20 }}>
+                <Link to="/docs" className="ed-btn-secondary">
+                  {copy.contact.docsCta}
+                </Link>
               </div>
             </div>
 
-            {/* Right: Clean Flush Brief Generator */}
+            {/* Right: Brief Composer */}
             <div
-              style={{
-                padding: '32px 30px',
-                borderRadius: 16,
-                background: '#f8fafc',
-                border: '1px solid #e2e8f0',
-              }}
+              className="ed-col"
+              data-reveal=""
+              style={{ '--reveal-delay': '90ms' } as React.CSSProperties}
             >
-              <h2 style={{ fontSize: 20, fontWeight: 850, margin: '0 0 6px', color: '#0a0d16' }}>
-                {pt('contact_form_title')}
-              </h2>
-              <p style={{ fontSize: 13.5, color: '#475569', lineHeight: 1.6, margin: '0 0 22px' }}>
-                {pt('contact_form_sub')}
-              </p>
+              <div className="ed-form-card">
+                <h2 className="ed-h3" style={{ fontSize: 18, marginBottom: 22 }}>
+                  {copy.contact.composerTitle}
+                </h2>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-                <div>
-                  <label style={labelStyle}>{pt('contact_topic_label')}</label>
-                  <Select
-                    value={topic}
-                    onChange={setTopic}
-                    style={{ width: '100%' }}
-                    size="large"
-                    options={[
-                      { value: 'tech', label: pt('contact_topic_tech') },
-                      { value: 'ent', label: pt('contact_topic_ent') },
-                      { value: 'partner', label: pt('contact_topic_partner') },
-                      { value: 'deploy', label: pt('contact_topic_deploy') },
-                    ]}
-                  />
-                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+                  <div>
+                    <span className="ed-field-label">{copy.contact.topicLabel}</span>
+                    <div className="ed-choice-row">
+                      {copy.contact.topics.map((topic) => (
+                        <button
+                          key={topic.id}
+                          type="button"
+                          onClick={() => setTopicId(topic.id)}
+                          aria-pressed={topicId === topic.id}
+                          className={`ed-choice-btn ${topicId === topic.id ? 'is-active' : ''}`}
+                        >
+                          {topic.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
 
-                <div>
-                  <label style={labelStyle}>{pt('contact_org_label')}</label>
-                  <Input
-                    size="large"
-                    value={orgName}
-                    onChange={(e) => setOrgName(e.target.value)}
-                    placeholder={pt('contact_org_ph')}
-                  />
-                </div>
+                  <div>
+                    <span className="ed-field-label">{copy.contact.modalityLabel}</span>
+                    <div className="ed-choice-row">
+                      {copy.contact.modalities.map((mod, idx) => {
+                        const active = selectedModIndices.includes(idx);
+                        return (
+                          <button
+                            key={mod}
+                            type="button"
+                            onClick={() => toggleModalityIdx(idx)}
+                            aria-pressed={active}
+                            className={`ed-choice-btn ${active ? 'is-active' : ''}`}
+                          >
+                            {mod}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
 
-                <div>
-                  <label style={labelStyle}>{pt('contact_reply_label')}</label>
-                  <Input
-                    size="large"
-                    value={replyTo}
-                    onChange={(e) => setReplyTo(e.target.value)}
-                    placeholder={pt('contact_reply_ph')}
-                  />
-                </div>
+                  <div>
+                    <span className="ed-field-label">{copy.contact.scaleLabel}</span>
+                    <div className="ed-choice-row">
+                      {copy.contact.scales.map((tier, idx) => (
+                        <button
+                          key={tier}
+                          type="button"
+                          onClick={() => setScaleIdx(idx)}
+                          aria-pressed={scaleIdx === idx}
+                          className={`ed-choice-btn ${scaleIdx === idx ? 'is-active' : ''}`}
+                        >
+                          {tier}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
 
-                <div>
-                  <label style={labelStyle}>{pt('contact_note_label')}</label>
-                  <TextArea
-                    rows={4}
-                    value={notes}
-                    onChange={(e) => setNotes(e.target.value)}
-                    placeholder={pt('contact_note_ph')}
-                  />
-                </div>
-
-                <pre
-                  style={{
-                    margin: 0,
-                    padding: 14,
-                    borderRadius: 10,
-                    background: '#ffffff',
-                    border: '1px solid #e2e8f0',
-                    fontSize: 12,
-                    fontFamily: 'var(--mono)',
-                    color: '#334155',
-                    whiteSpace: 'pre-wrap',
-                    wordBreak: 'break-word',
-                  }}
-                >
-                  {structuredBrief}
-                </pre>
-
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginTop: 4 }}>
-                  <Button
-                    type="primary"
-                    size="large"
-                    icon={<CopyOutlined />}
-                    onClick={() => void copyWithFeedback(structuredBrief, pt('contact_brief_copied'))}
-                    style={{ flex: '1 1 180px', borderRadius: 999, fontWeight: 600 }}
-                  >
-                    {pt('contact_btn_copy_brief')}
-                  </Button>
-                  <Button
-                    size="large"
-                    icon={<SendOutlined />}
-                    onClick={handleOpenMail}
-                    style={{ flex: '1 1 160px', borderRadius: 999, fontWeight: 600 }}
-                  >
-                    {pt('contact_btn_send_mail')}
-                  </Button>
-                </div>
-
-                <div style={{ textAlign: 'right', marginTop: 4 }}>
-                  <Link
-                    to="/home/models"
+                  <div
                     style={{
-                      fontSize: 13,
-                      color: '#2559f6',
-                      textDecoration: 'none',
-                      fontWeight: 600,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 4,
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+                      gap: 14,
                     }}
                   >
-                    <span>{pt('btn_explore_models')}</span>
-                    <ArrowRightOutlined style={{ fontSize: 11 }} />
-                  </Link>
+                    <div>
+                      <label htmlFor="ed-org-input" className="ed-field-label">
+                        {copy.contact.orgLabel}
+                      </label>
+                      <input
+                        id="ed-org-input"
+                        type="text"
+                        value={orgName}
+                        onChange={(e) => setOrgName(e.target.value)}
+                        placeholder={copy.contact.orgPlaceholder}
+                        className="ed-input"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="ed-reply-input" className="ed-field-label">
+                        {copy.contact.replyLabel}
+                      </label>
+                      <input
+                        id="ed-reply-input"
+                        type="text"
+                        value={replyContact}
+                        onChange={(e) => setReplyContact(e.target.value)}
+                        placeholder={copy.contact.replyPlaceholder}
+                        className="ed-input"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label htmlFor="ed-note-input" className="ed-field-label">
+                      {copy.contact.noteLabel}
+                    </label>
+                    <textarea
+                      id="ed-note-input"
+                      rows={3}
+                      value={note}
+                      onChange={(e) => setNote(e.target.value)}
+                      placeholder={copy.contact.notePlaceholder}
+                      className="ed-textarea"
+                    />
+                  </div>
+                </div>
+
+                <div style={{ marginTop: 22 }}>
+                  <span className="ed-field-label" style={{ marginBottom: 6 }}>
+                    {copy.contact.previewLabel}
+                  </span>
+                  <div className="ed-brief-box">{formattedBrief}</div>
+                </div>
+
+                <div className="ed-hero-actions" style={{ marginTop: 20 }}>
+                  <a href={mailtoHref} className="ed-btn-primary">
+                    <Send size={14} />
+                    <span>{copy.contact.mailtoBtn}</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => copyValue('brief', formattedBrief, true)}
+                    className="ed-btn-secondary"
+                  >
+                    {copiedKey === 'brief' ? <Check size={14} /> : <Copy size={14} />}
+                    <span>
+                      {copiedKey === 'brief'
+                        ? copy.contact.copiedBtn
+                        : copy.contact.copyBriefBtn}
+                    </span>
+                  </button>
                 </div>
               </div>
             </div>
@@ -461,14 +348,6 @@ const PortalContact: React.FC = () => {
       </section>
     </PortalLayout>
   );
-};
-
-const labelStyle: React.CSSProperties = {
-  display: 'block',
-  fontSize: 13,
-  fontWeight: 600,
-  color: '#0a0d16',
-  marginBottom: 6,
 };
 
 export default PortalContact;

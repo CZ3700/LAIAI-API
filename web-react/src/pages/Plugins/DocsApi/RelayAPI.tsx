@@ -35,6 +35,7 @@ import { useThemeStore } from '../../../store/theme';
 import useSettingsStore from '../../../store/settings';
 import useAuthStore from '../../../store/auth';
 import UserAvatarMenu from '../../../components/UserAvatarMenu';
+import LaiaiBrandMark from '../../../components/LaiaiBrandMark';
 import { formatApiDateTime } from '../../../utils/timedisplay';
 import { copyToClipboard } from '../../../utils/clipboard';
 
@@ -123,17 +124,17 @@ const CodeBlock: React.FC<{ language: string; value: string; children: React.Rea
   };
 
   return (
-    <div className="relative border border-slate-700/60 dark:border-zinc-800 rounded-xl overflow-hidden my-6 bg-[#0d1117] text-[#e6edf3] shadow-md">
-      <div className="flex items-center justify-between px-4 py-2 border-b border-slate-800 bg-[#161b22] text-[11px] font-mono text-slate-400 select-none">
-        <span className="uppercase font-semibold tracking-wider text-zinc-400">{language}</span>
+    <div className="relative border border-[#2e2c27] rounded-xl overflow-hidden my-6 bg-[#1F1E1B] text-[#F4F2EC] shadow-md">
+      <div className="flex items-center justify-between px-4 py-2 border-b border-white/10 bg-[#282622] text-[11px] font-mono text-[#F4F2EC]/60 select-none">
+        <span className="uppercase font-semibold tracking-wider text-[#F4F2EC]/70">{language}</span>
         <button
           onClick={handleCopy}
-          className="flex items-center gap-1.5 px-2 py-1 rounded hover:bg-slate-800 text-slate-300 hover:text-white transition-colors cursor-pointer text-xs"
+          className="flex items-center gap-1.5 px-2 py-1 rounded hover:bg-white/10 text-[#F4F2EC]/80 hover:text-white transition-colors cursor-pointer text-xs"
         >
           {copied ? (
             <>
-              <CheckCircle className="w-3.5 h-3.5 text-zinc-200" />
-              <span className="text-zinc-200">{docsT('copied')}</span>
+              <CheckCircle className="w-3.5 h-3.5 text-[#DC7A54]" />
+              <span className="text-[#E69A78]">{docsT('copied')}</span>
             </>
           ) : (
             <>
@@ -143,7 +144,7 @@ const CodeBlock: React.FC<{ language: string; value: string; children: React.Rea
           )}
         </button>
       </div>
-      <pre className="p-4 m-0 overflow-x-auto text-xs leading-relaxed font-mono bg-transparent! border-none!">
+      <pre className="p-4 m-0 overflow-x-auto text-xs leading-relaxed font-mono bg-transparent! border-none! text-[#F4F2EC]">
         <code className={`language-${language} hljs bg-transparent! border-none! p-0!`}>{children}</code>
       </pre>
     </div>
@@ -161,16 +162,16 @@ const TabsComponent: React.FC<{
   if (items.length === 0) return null;
 
   return (
-    <div className="border border-border rounded-lg overflow-hidden my-6 bg-card/30">
-      <div className="flex border-b border-border bg-zinc-50/50 dark:bg-zinc-900/20 px-2 gap-1">
+    <div className="border border-[#E7E3DA] dark:border-white/10 rounded-xl overflow-hidden my-6 bg-[#FDFCF9] dark:bg-[#242320]">
+      <div className="flex border-b border-[#E7E3DA] dark:border-white/10 bg-[#F0EDE6]/65 dark:bg-[#1F1E1B] px-2 gap-1">
         {items.map((item, idx) => (
           <button
             key={idx}
             onClick={() => setActiveIdx(idx)}
-            className={`px-4 py-2.5 text-xs font-medium border-b-2 transition-all cursor-pointer ${
+            className={`px-4 py-2.5 text-xs font-medium border-b-2 transition-colors cursor-pointer ${
               activeIdx === idx
-                ? 'border-zinc-900 dark:border-zinc-100 text-zinc-950 dark:text-zinc-50'
-                : 'border-transparent text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200'
+                ? 'border-[#C96442] dark:border-[#DC7A54] text-[#B5502E] dark:text-[#E69A78]'
+                : 'border-transparent text-[#141413]/60 hover:text-[#141413] dark:text-[#F9F8F4]/60 dark:hover:text-[#F9F8F4]'
             }`}
           >
             {item.title}
@@ -272,12 +273,12 @@ const parseTabs = (content: string) => {
 
 const renderCardIcon = (iconName: string) => {
   const name = iconName.toLowerCase();
-  if (name === 'rocket' || name === 'quickstart') return <Rocket className="w-4 h-4 text-blue-500" />;
-  if (name === 'api' || name === 'code') return <Code className="w-4 h-4 text-purple-500" />;
-  if (name === 'settings' || name === 'config') return <Settings className="w-4 h-4 text-zinc-500" />;
-  if (name === 'book' || name === 'guide') return <BookOpen className="w-4 h-4 text-zinc-500" />;
-  if (name === 'terminal' || name === 'cli') return <Terminal className="w-4 h-4 text-amber-500" />;
-  return <FileText className="w-4 h-4 text-zinc-400" />;
+  if (name === 'rocket' || name === 'quickstart') return <Rocket className="w-4 h-4 text-[#C96442] dark:text-[#DC7A54]" />;
+  if (name === 'api' || name === 'code') return <Code className="w-4 h-4 text-[#B5502E] dark:text-[#E69A78]" />;
+  if (name === 'settings' || name === 'config') return <Settings className="w-4 h-4 text-[#141413]/60 dark:text-[#F9F8F4]/60" />;
+  if (name === 'book' || name === 'guide') return <BookOpen className="w-4 h-4 text-[#141413]/60 dark:text-[#F9F8F4]/60" />;
+  if (name === 'terminal' || name === 'cli') return <Terminal className="w-4 h-4 text-[#C96442] dark:text-[#DC7A54]" />;
+  return <FileText className="w-4 h-4 text-[#141413]/50 dark:text-[#F9F8F4]/50" />;
 };
 
 // ----------------------------------------------------
@@ -399,19 +400,22 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
   const isEn = resolveContentLang(i18n.language) === 'en';
   const enableThemeToggle = settings?.site?.enable_theme_toggle !== false;
   const enableMultilingual = settings?.site?.enable_multilingual !== false;
-  const siteName = settings?.site?.name || 'laiai';
+  const siteName = settings?.site?.name || 'LAIAI';
   const siteLogo = settings?.site?.logo || '';
   const siteTitle = settings?.site?.title || '';
   const agreement = settings?.agreement || null;
 
   const isLight = themeMode === 'light';
   const c = {
-    siderBg: isLight ? '#ffffff' : '#141414',
-    cardBorder: isLight ? '#eaeaea' : '#222225',
-    text1: isLight ? '#1f2937' : 'rgba(255,255,255,0.95)',
-    text2: isLight ? '#4b5563' : 'rgba(255,255,255,0.75)',
-    text3: isLight ? '#6b7280' : 'rgba(255,255,255,0.5)',
-    scrollThumb: isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.06)',
+    pageBg: isLight ? '#FAF9F5' : '#1B1A18',
+    siderBg: isLight ? '#FDFCF9' : '#201F1C',
+    cardBorder: isLight ? '#E7E3DA' : 'rgba(255, 255, 255, 0.10)',
+    text1: isLight ? '#141413' : '#F9F8F4',
+    text2: isLight ? 'rgba(20, 20, 19, 0.74)' : 'rgba(249, 248, 244, 0.76)',
+    text3: isLight ? 'rgba(20, 20, 19, 0.56)' : 'rgba(249, 248, 244, 0.56)',
+    accent: isLight ? '#C96442' : '#DC7A54',
+    link: isLight ? '#B5502E' : '#E69A78',
+    scrollThumb: isLight ? 'rgba(20, 20, 19, 0.10)' : 'rgba(249, 248, 244, 0.12)',
   };
 
   // 拉取公告 + 已启用插件（对齐控制台右上角）
@@ -770,26 +774,27 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
             renderItem={(item) => (
               <div
                 style={{
-                  background: isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)',
+                  background: isLight ? '#F0EDE6' : 'rgba(255, 255, 255, 0.04)',
                   borderRadius: 12,
                   padding: 16,
                   marginBottom: 12,
-                  transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)',
+                  border: `1px solid ${c.cardBorder}`,
+                  transition: 'background-color 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
                 }}
                 onMouseEnter={(e) => {
-                  e.currentTarget.style.background = isLight ? '#f3f4f6' : 'rgba(255, 255, 255, 0.08)';
+                  e.currentTarget.style.background = isLight ? '#E7E3DA' : 'rgba(255, 255, 255, 0.08)';
                 }}
                 onMouseLeave={(e) => {
-                  e.currentTarget.style.background = isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)';
+                  e.currentTarget.style.background = isLight ? '#F0EDE6' : 'rgba(255, 255, 255, 0.04)';
                 }}
               >
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
                   <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
                     {item.is_pinned === 1 && (
                       <div style={{
-                        background: isLight ? 'rgba(24, 24, 27, 0.06)' : 'rgba(250, 250, 250, 0.1)',
-                        color: isLight ? '#18181b' : '#fafafa',
-                        border: isLight ? '1px solid rgba(24, 24, 27, 0.12)' : '1px solid rgba(250, 250, 250, 0.18)',
+                        background: isLight ? 'rgba(201, 100, 66, 0.12)' : 'rgba(220, 122, 84, 0.18)',
+                        color: c.link,
+                        border: isLight ? '1px solid rgba(201, 100, 66, 0.25)' : '1px solid rgba(220, 122, 84, 0.30)',
                         fontSize: 12,
                         padding: '2px 6px', borderRadius: 4, whiteSpace: 'nowrap', flexShrink: 0
                       }}>
@@ -1181,7 +1186,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
               }`}>
                 <div
                   className="overflow-hidden flex flex-col ml-2.5 pl-1.5"
-                  style={{ borderLeft: isLight ? '1px solid #e4e4e7' : '1px solid #1f1f23' }}
+                  style={{ borderLeft: `1px solid ${c.cardBorder}` }}
                 >
                   {renderSidebarTree(node.children, level + 1)}
                 </div>
@@ -1236,21 +1241,21 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
           <button
             type="button"
             onClick={handleCopyDoc}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border transition-all cursor-pointer shadow-xs ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
               docCopied
-                ? 'text-zinc-900 dark:text-zinc-50 bg-zinc-200/90 dark:bg-zinc-700/90 border-zinc-300 dark:border-zinc-600'
-                : 'text-zinc-700 dark:text-zinc-200 hover:text-zinc-900 dark:hover:text-white bg-zinc-100 dark:bg-zinc-800/90 hover:bg-zinc-200 dark:hover:bg-zinc-700 border-zinc-200/80 dark:border-zinc-700/80'
+                ? 'text-[#B5502E] dark:text-[#E69A78] bg-[#C96442]/10 dark:bg-[#DC7A54]/15 border-[#C96442]/35 dark:border-[#DC7A54]/40'
+                : 'text-[#141413]/80 dark:text-[#F9F8F4]/80 hover:text-[#141413] dark:hover:text-[#F9F8F4] bg-[#F0EDE6] dark:bg-[#242320] hover:bg-[#E7E3DA] dark:hover:bg-[#32302C] border-[#E7E3DA] dark:border-white/10'
             }`}
             aria-label={docsT('copy_md', '复制MD')}
           >
             {docCopied ? (
               <>
-                <Check className="w-3.5 h-3.5 text-zinc-900 dark:text-zinc-100" />
-                <span className="font-medium text-zinc-900 dark:text-zinc-100">{docsT('copied', '已复制')}</span>
+                <Check className="w-3.5 h-3.5 text-[#B5502E] dark:text-[#E69A78]" />
+                <span className="font-medium text-[#B5502E] dark:text-[#E69A78]">{docsT('copied', '已复制')}</span>
               </>
             ) : (
               <>
-                <Copy className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400" />
+                <Copy className="w-3.5 h-3.5 text-[#141413]/55 dark:text-[#F9F8F4]/55" />
                 <span className="font-medium">{docsT('copy_md', '复制MD')}</span>
               </>
             )}
@@ -1279,7 +1284,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
             ? cleanTitle(rawText, docDetail.slug)
             : null;
         return (
-          <div className="flex items-center justify-between border-b border-border/80 pb-3 mb-6 mt-2 gap-4">
+          <div className="flex items-center justify-between border-b border-[#E7E3DA] dark:border-white/10 pb-3 mb-6 mt-2 gap-4">
             <h1 {...props}>{resolvedH1 || children}</h1>
             {renderDocHeaderActions()}
           </div>
@@ -1319,6 +1324,13 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
           </a>
         );
       },
+      table: ({ children, ...props }: any) => (
+        <div className="docs-table-wrap overflow-x-auto my-6 rounded-xl border border-[#E7E3DA] dark:border-white/10 bg-[#FDFCF9] dark:bg-[#242320]">
+          <table className="w-full min-w-full border-collapse m-0!" {...props}>
+            {children}
+          </table>
+        </div>
+      ),
       code({ node, inline, className, children, ...props }: any) {
         const match = /language-(\w+)/.exec(className || '');
         const rawValue = extractText(children).replace(/\n$/, '');
@@ -1351,7 +1363,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
           cleanText = textContent.replace(/^\[!SUCCESS\]\s*/i, '');
         } else {
           return (
-            <blockquote className="border-l-4 border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900/30 py-3 px-4 my-6 rounded-r-md font-sans italic text-zinc-600 dark:text-zinc-400">
+            <blockquote className="border-l-4 border-[#C96442]/60 dark:border-[#DC7A54]/60 bg-[#F0EDE6]/60 dark:bg-[#242320] py-3 px-4 my-6 rounded-r-md font-sans text-[#141413]/80 dark:text-[#F9F8F4]/80">
               {children}
             </blockquote>
           );
@@ -1359,16 +1371,16 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
 
         const colors: Record<string, { bg: string; border: string; text: string; icon: React.ReactNode; title: string }> = {
           info: {
-            bg: 'bg-blue-500/5 dark:bg-blue-500/5',
-            border: 'border-blue-500/20 dark:border-blue-400/20',
-            text: 'text-blue-600 dark:text-blue-400',
+            bg: 'bg-[#C96442]/[0.06] dark:bg-[#DC7A54]/[0.08]',
+            border: 'border-[#C96442]/25 dark:border-[#DC7A54]/25',
+            text: 'text-[#B5502E] dark:text-[#E69A78]',
             title: docsT('callout_note', 'NOTE'),
             icon: <Sparkles className="w-4 h-4" />
           },
           warning: {
             bg: 'bg-amber-500/5 dark:bg-amber-500/5',
             border: 'border-amber-500/20 dark:border-amber-400/20',
-            text: 'text-amber-600 dark:text-amber-400',
+            text: 'text-amber-700 dark:text-amber-400',
             title: docsT('callout_warning', 'WARNING'),
             icon: <AlertTriangle className="w-4 h-4" />
           },
@@ -1380,9 +1392,9 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
             icon: <XCircle className="w-4 h-4" />
           },
           success: {
-            bg: 'bg-zinc-500/5 dark:bg-zinc-500/5',
-            border: 'border-zinc-500/20 dark:border-zinc-400/20',
-            text: 'text-zinc-700 dark:text-zinc-300',
+            bg: 'bg-[#26774E]/[0.06] dark:bg-[#78C79B]/[0.08]',
+            border: 'border-[#26774E]/25 dark:border-[#78C79B]/25',
+            text: 'text-[#26774E] dark:text-[#78C79B]',
             title: docsT('callout_success', 'TIP'),
             icon: <CheckCircle2 className="w-4 h-4" />
           }
@@ -1395,7 +1407,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
             <div className={`flex-shrink-0 ${cur.text} mt-0.5`}>{cur.icon}</div>
             <div className="flex-1">
               <div className={`font-bold ${cur.text} mb-1 tracking-wider text-[10px]`}>{cur.title}</div>
-              <div className="text-zinc-700 dark:text-zinc-300 leading-relaxed text-xs">{cleanText}</div>
+              <div className="text-[#141413]/80 dark:text-[#F9F8F4]/80 leading-relaxed text-xs">{cleanText}</div>
             </div>
           </div>
         );
@@ -1408,7 +1420,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
     return (
       <div className="docs-content-article space-y-6">
         {!hasH1 && docDetail?.title && (
-          <div className="flex items-center justify-between border-b border-border/80 pb-3 mb-6 mt-2 gap-4">
+          <div className="flex items-center justify-between border-b border-[#E7E3DA] dark:border-white/10 pb-3 mb-6 mt-2 gap-4">
             <h1>{currentDocTitle || docDetail.title}</h1>
             {renderDocHeaderActions()}
           </div>
@@ -1440,16 +1452,16 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                     href={card.href}
                     target={card.href.startsWith('http') ? '_blank' : '_self'}
                     rel="noopener noreferrer"
-                    className="group p-5 rounded-lg border border-border bg-card/40 hover:bg-zinc-50 dark:hover:bg-zinc-900/30 transition-all duration-200 hover:border-zinc-400 dark:hover:border-zinc-700 flex flex-col gap-2 cursor-pointer no-underline"
+                    className="group p-5 rounded-xl border border-[#E7E3DA] dark:border-white/10 bg-[#FDFCF9] dark:bg-[#242320] hover:bg-[#F0EDE6]/60 dark:hover:bg-[#32302C]/70 transition-colors duration-200 hover:border-[#C96442]/50 dark:hover:border-[#DC7A54]/50 flex flex-col gap-2 cursor-pointer no-underline"
                   >
                     <div className="flex items-center gap-2">
                       {renderCardIcon(card.icon)}
-                      <span className="font-semibold text-xs text-foreground group-hover:text-primary transition-colors">
+                      <span className="font-semibold text-xs text-[#141413] dark:text-[#F9F8F4] group-hover:text-[#B5502E] dark:group-hover:text-[#E69A78] transition-colors">
                         {card.title}
                       </span>
                     </div>
                     {card.desc && (
-                      <span className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
+                      <span className="text-[11px] text-[#141413]/60 dark:text-[#F9F8F4]/60 leading-relaxed">
                         {card.desc}
                       </span>
                     )}
@@ -1471,7 +1483,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
           return null;
         })}
         {(prevArticle || nextArticle) && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-8 mt-10 border-t border-border/80 select-none">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-8 mt-10 border-t border-[#E7E3DA] dark:border-white/10 select-none">
             {prevArticle ? (
               <button
                 type="button"
@@ -1482,12 +1494,12 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                     : `${basePath}/${idToSlug(prevArticle.id)}`;
                   navigate(path);
                 }}
-                className="group flex flex-col items-start gap-1 p-4 rounded-xl border border-border bg-card/30 hover:bg-zinc-50 dark:hover:bg-zinc-900/40 hover:border-zinc-400 dark:hover:border-zinc-700 transition-all text-left cursor-pointer"
+                className="group flex flex-col items-start gap-1 p-4 rounded-xl border border-[#E7E3DA] dark:border-white/10 bg-[#FDFCF9] dark:bg-[#242320] hover:bg-[#F0EDE6]/60 dark:hover:bg-[#32302C]/70 hover:border-[#C96442]/50 dark:hover:border-[#DC7A54]/50 transition-colors text-left cursor-pointer"
               >
-                <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
+                <span className="text-[11px] text-[#141413]/55 dark:text-[#F9F8F4]/55">
                   ← {docsT('prev_doc', '上一篇')}
                 </span>
-                <span className="text-xs font-medium text-zinc-700 dark:text-zinc-200 group-hover:text-zinc-950 dark:group-hover:text-white truncate max-w-full">
+                <span className="text-xs font-medium text-[#141413]/85 dark:text-[#F9F8F4]/85 group-hover:text-[#B5502E] dark:group-hover:text-[#E69A78] truncate max-w-full">
                   {prevArticle.title}
                 </span>
               </button>
@@ -1502,12 +1514,12 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                     : `${basePath}/${idToSlug(nextArticle.id)}`;
                   navigate(path);
                 }}
-                className="group flex flex-col items-end gap-1 p-4 rounded-xl border border-border bg-card/30 hover:bg-zinc-50 dark:hover:bg-zinc-900/40 hover:border-zinc-400 dark:hover:border-zinc-700 transition-all text-right cursor-pointer"
+                className="group flex flex-col items-end gap-1 p-4 rounded-xl border border-[#E7E3DA] dark:border-white/10 bg-[#FDFCF9] dark:bg-[#242320] hover:bg-[#F0EDE6]/60 dark:hover:bg-[#32302C]/70 hover:border-[#C96442]/50 dark:hover:border-[#DC7A54]/50 transition-colors text-right cursor-pointer"
               >
-                <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
+                <span className="text-[11px] text-[#141413]/55 dark:text-[#F9F8F4]/55">
                   {docsT('next_doc', '下一篇')} →
                 </span>
-                <span className="text-xs font-medium text-zinc-700 dark:text-zinc-200 group-hover:text-zinc-950 dark:group-hover:text-white truncate max-w-full">
+                <span className="text-xs font-medium text-[#141413]/85 dark:text-[#F9F8F4]/85 group-hover:text-[#B5502E] dark:group-hover:text-[#E69A78] truncate max-w-full">
                   {nextArticle.title}
                 </span>
               </button>
@@ -1602,20 +1614,20 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
           {/* 左侧绝对定位的大纲指示线 */}
           <div className="absolute left-0 top-0 bottom-0 w-6 pointer-events-none">
             <svg className="w-full h-full" viewBox="0 0 24 32" fill="none">
-              {/* 底层深灰/低调背景线 */}
-              <path d={pathD} stroke="currentColor" className="text-zinc-200 dark:text-zinc-900/60" strokeWidth="1.5" />
-              {/* 顶层高亮白色/主色线 */}
+              {/* 底层低调背景线 */}
+              <path d={pathD} stroke="currentColor" className="text-[#E7E3DA] dark:text-white/10" strokeWidth="1.5" />
+              {/* 顶层高亮焦陶土线 */}
               {isActiveChain && activePathD && (
-                <path d={activePathD} stroke="currentColor" className="text-zinc-900 dark:text-zinc-100" strokeWidth="1.5" />
+                <path d={activePathD} stroke="currentColor" className="text-[#C96442] dark:text-[#DC7A54]" strokeWidth="1.5" />
               )}
               {/* 当前激活聚焦项的指示小圆点 (位于文字中线 y=16) */}
               {isTarget && (
                 <circle 
                   cx={currentLevel === 3 ? 20 : 8} 
                   cy={16} 
-                  r="2.2" 
+                  r="2.4" 
                   fill="currentColor" 
-                  className="text-zinc-900 dark:text-zinc-100" 
+                  className="text-[#C96442] dark:text-[#DC7A54]" 
                 />
               )}
             </svg>
@@ -1626,10 +1638,10 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
             style={{ paddingLeft: textPaddingLeft }}
             className={`flex items-center text-xs truncate transition-colors leading-relaxed select-none ${
               isTarget
-                ? 'text-zinc-900 dark:text-zinc-50 font-semibold'
+                ? 'text-[#B5502E] dark:text-[#E69A78] font-semibold'
                 : isActiveChain
-                  ? 'text-zinc-700 dark:text-zinc-300 font-medium'
-                  : 'text-zinc-400 group-hover:text-zinc-700 dark:text-zinc-600 dark:group-hover:text-zinc-300'
+                  ? 'text-[#141413]/85 dark:text-[#F9F8F4]/85 font-medium'
+                  : 'text-[#141413]/50 group-hover:text-[#141413]/85 dark:text-[#F9F8F4]/45 dark:group-hover:text-[#F9F8F4]/85'
             }`}
           >
             {item.text}
@@ -1640,11 +1652,17 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
   };
 
   const isCyberHacker = isSitePortalPro;
-  const systemClass = isCyberHacker ? 'cyber-hacker-docs' : 'docs-api-system';
+  const systemClass = isCyberHacker ? 'cyber-hacker-docs' : 'docs-api-system docs-warm-paper';
   const showHeaderBrand = !!(screens.xs || collapsed);
 
   return (
-    <div className={`h-screen w-screen overflow-hidden bg-background text-foreground font-sans ${systemClass}`}>
+    <div
+      className={`h-screen w-screen overflow-hidden font-sans ${systemClass}`}
+      style={{
+        background: isCyberHacker ? undefined : c.pageBg,
+        color: isCyberHacker ? undefined : c.text1,
+      }}
+    >
       <style>{`
         .docs-top-nav-glass.ant-layout-header {
           line-height: inherit;
@@ -1660,47 +1678,47 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
         }
         .docs-nav-dir,
         .docs-nav-item {
-          color: ${isLight ? '#52525b' : 'rgba(255, 255, 255, 0.65)'};
+          color: ${c.text2};
           background: transparent;
           border-radius: 8px;
-          transition: background-color 0.12s, color 0.12s;
+          transition: background-color 0.14s, color 0.14s;
         }
         .docs-nav-dir.has-selected {
-          color: ${isLight ? '#18181b' : '#ffffff'};
+          color: ${c.text1};
         }
         .docs-nav-dir:hover,
         .docs-nav-item:hover {
-          background: ${isLight ? 'rgba(0, 0, 0, 0.04)' : 'rgba(255, 255, 255, 0.08)'};
-          color: ${isLight ? '#18181b' : '#ffffff'};
+          background: ${isLight ? 'rgba(20, 20, 19, 0.045)' : 'rgba(255, 255, 255, 0.07)'};
+          color: ${c.text1};
         }
         .docs-nav-dir:active,
         .docs-nav-item:active {
-          background: ${isLight ? 'rgba(0, 0, 0, 0.1)' : 'rgba(255, 255, 255, 0.16)'};
+          background: ${isLight ? 'rgba(20, 20, 19, 0.08)' : 'rgba(255, 255, 255, 0.14)'};
         }
         .docs-nav-item.selected {
-          background: ${isLight ? 'rgba(0, 0, 0, 0.06)' : 'rgba(255, 255, 255, 0.12)'} !important;
-          color: ${isLight ? '#18181b' : '#ffffff'} !important;
-          font-weight: 500;
+          background: ${isLight ? 'rgba(201, 100, 66, 0.11)' : 'rgba(220, 122, 84, 0.16)'} !important;
+          color: ${c.link} !important;
+          font-weight: 600;
         }
         .docs-search-btn {
-          background: ${isLight ? 'rgba(0, 0, 0, 0.03)' : 'rgba(255, 255, 255, 0.04)'};
-          border: 1px solid ${isLight ? '#e4e4e7' : '#1f1f23'};
-          color: ${isLight ? '#52525b' : 'rgba(255, 255, 255, 0.65)'};
+          background: ${isLight ? '#F0EDE6' : 'rgba(255, 255, 255, 0.05)'};
+          border: 1px solid ${c.cardBorder};
+          color: ${c.text2};
           border-radius: 8px;
-          transition: background-color 0.12s, color 0.12s, border-color 0.12s;
+          transition: background-color 0.14s, color 0.14s, border-color 0.14s;
         }
         .docs-search-btn:hover {
-          background: ${isLight ? 'rgba(0, 0, 0, 0.06)' : 'rgba(255, 255, 255, 0.08)'};
-          color: ${isLight ? '#18181b' : '#ffffff'};
+          background: ${isLight ? '#E7E3DA' : 'rgba(255, 255, 255, 0.09)'};
+          color: ${c.text1};
         }
         .docs-search-kbd {
-          background: ${isLight ? 'rgba(0, 0, 0, 0.05)' : 'rgba(255, 255, 255, 0.08)'};
-          border: 1px solid ${isLight ? '#e4e4e7' : 'rgba(255, 255, 255, 0.12)'};
-          color: ${isLight ? '#52525b' : 'rgba(255, 255, 255, 0.65)'};
+          background: ${isLight ? '#FDFCF9' : 'rgba(255, 255, 255, 0.08)'};
+          border: 1px solid ${c.cardBorder};
+          color: ${c.text3};
         }
       `}</style>
 
-      <Layout style={{ height: '100vh', overflow: 'hidden', background: 'var(--dashboard)' }}>
+      <Layout style={{ height: '100vh', overflow: 'hidden', background: isCyberHacker ? 'var(--dashboard)' : c.pageBg }}>
         <Sider
           trigger={null}
           collapsible
@@ -1710,7 +1728,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
           collapsedWidth={0}
           style={{
             boxShadow: 'none',
-            borderRight: isLight ? '1px solid #e4e4e7' : '1px solid #1f1f23',
+            borderRight: `1px solid ${c.cardBorder}`,
             zIndex: screens.xs ? 1050 : 10,
             position: screens.xs ? 'fixed' : 'relative',
             height: '100%',
@@ -1745,7 +1763,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                 alignItems: 'center',
                 justifyContent: 'center',
                 padding: '0 8px',
-                borderBottom: isLight ? '1px solid #e4e4e7' : '1px solid #1f1f23',
+                borderBottom: `1px solid ${c.cardBorder}`,
                 cursor: 'pointer',
                 flexShrink: 0,
               }}
@@ -1755,13 +1773,11 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                 {siteLogo ? (
                   <img src={siteLogo} alt="logo" style={{ width: 20, height: 20, objectFit: 'contain', flexShrink: 0 }} />
                 ) : (
-                  <div className="flex items-center justify-center w-5 h-5 rounded bg-primary text-primary-foreground flex-shrink-0">
-                    <Terminal className="w-3 h-3" />
-                  </div>
+                  <LaiaiBrandMark size={20} />
                 )}
                 <div
                   style={{
-                    color: isLight ? '#1f2937' : '#fff',
+                    color: c.link,
                     margin: 0,
                     fontSize: siteName.length > 14 ? 12 : siteName.length > 10 ? 13 : siteName.length > 6 ? 14 : 16,
                     fontWeight: 700,
@@ -1781,7 +1797,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
             {/* 快捷搜索 */}
             <div
               className="p-3"
-              style={{ borderBottom: isLight ? '1px solid #e4e4e7' : '1px solid #1f1f23' }}
+              style={{ borderBottom: `1px solid ${c.cardBorder}` }}
             >
               <button
                 onClick={() => {
@@ -1812,7 +1828,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
         </Sider>
 
         <Layout style={{
-          background: 'var(--dashboard)',
+          background: isCyberHacker ? 'var(--dashboard)' : c.pageBg,
           position: 'relative',
           overflow: 'hidden',
           display: 'flex',
@@ -1827,7 +1843,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
               right: 0,
               zIndex: 100,
               padding: '0 12px',
-              background: isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(0, 0, 0, 0.48)',
+              background: isLight ? 'rgba(253, 252, 249, 0.88)' : 'rgba(27, 26, 24, 0.82)',
               backdropFilter: isLight ? 'blur(16px)' : 'blur(18px) saturate(180%)',
               WebkitBackdropFilter: isLight ? 'blur(16px)' : 'blur(18px) saturate(180%)',
               height: screens.xs ? 48 : 56,
@@ -1836,9 +1852,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
               alignItems: 'center',
               justifyContent: 'space-between',
               paddingRight: screens.xs ? 8 : 24,
-              borderBottom: isLight
-                ? '1px solid rgba(0, 0, 0, 0.08)'
-                : '1px solid rgba(255, 255, 255, 0.08)',
+              borderBottom: `1px solid ${c.cardBorder}`,
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', minWidth: 32, flexShrink: 1 }}>
@@ -1852,7 +1866,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  color: themeMode === 'light' ? '#71717a' : '#a1a1aa',
+                  color: c.text2,
                   borderRadius: 6,
                   flexShrink: 0
                 }}
@@ -1901,18 +1915,16 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                   {siteLogo ? (
                     <img src={siteLogo} alt="logo" style={{ width: 18, height: 18, objectFit: 'contain', flexShrink: 0 }} />
                   ) : (
-                    <div className="flex items-center justify-center w-4.5 h-4.5 rounded bg-primary text-primary-foreground flex-shrink-0">
-                      <Terminal className="w-3 h-3" />
-                    </div>
+                    <LaiaiBrandMark size={18} />
                   )}
                   <span
                     style={{
-                      color: themeMode === 'light' ? '#1f2937' : '#fff',
+                      color: c.link,
                       margin: 0,
                       fontSize: screens.xs
                         ? (siteName.length > 14 ? 11 : siteName.length > 10 ? 12 : 13)
                         : (siteName.length > 14 ? 12 : siteName.length > 10 ? 13 : siteName.length > 6 ? 14 : 16),
-                      fontWeight: 600,
+                      fontWeight: 700,
                       whiteSpace: 'nowrap',
                       lineHeight: 1.2,
                       flexShrink: 0,
@@ -2064,8 +2076,8 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                   will-change: transform, width, height, border-radius, opacity;
                   background: ${
                     themeMode === 'light'
-                      ? 'rgba(0, 0, 0, 0.075)'
-                      : 'rgba(255, 255, 255, 0.085)'
+                      ? 'rgba(201, 100, 66, 0.09)'
+                      : 'rgba(220, 122, 84, 0.14)'
                   };
                   backdrop-filter: blur(10px) saturate(150%);
                   -webkit-backdrop-filter: blur(10px) saturate(150%);
@@ -2121,7 +2133,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                       </svg>
                     }
                     style={{
-                      color: themeMode === 'light' ? '#1f2937' : '#fff',
+                      color: c.text1,
                       gap: 4,
                       fontSize: 14,
                       fontWeight: 500,
@@ -2157,7 +2169,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                       </svg>
                     }
                     style={{
-                      color: themeMode === 'light' ? '#1f2937' : '#fff',
+                      color: c.text1,
                       gap: 4,
                       fontSize: 14,
                       fontWeight: 500,
@@ -2200,7 +2212,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                       </svg>
                     }
                     style={{
-                      color: themeMode === 'light' ? '#1f2937' : '#fff',
+                      color: c.text1,
                       gap: 4,
                       fontSize: 14,
                       fontWeight: 500,
@@ -2227,7 +2239,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                       type="text"
                       href="/home/partners"
                       style={{
-                        color: themeMode === 'light' ? '#1f2937' : '#fff',
+                        color: c.text1,
                         fontSize: 14,
                         fontWeight: 500,
                         height: 40,
@@ -2246,7 +2258,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                       type="text"
                       href="/home/about"
                       style={{
-                        color: themeMode === 'light' ? '#1f2937' : '#fff',
+                        color: c.text1,
                         fontSize: 14,
                         fontWeight: 500,
                         height: 40,
@@ -2265,7 +2277,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                       type="text"
                       href="/home/contact"
                       style={{
-                        color: themeMode === 'light' ? '#1f2937' : '#fff',
+                        color: c.text1,
                         fontSize: 14,
                         fontWeight: 500,
                         height: 40,
@@ -2288,8 +2300,8 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                 <Tooltip
                   title={themeMode === 'light' ? _t('header.switch_dark_mode', '切换暗色模式') : _t('header.switch_light_mode', '切换亮色模式')}
                   placement="bottom"
-                  color={themeMode === 'light' ? '#fff' : '#2b2b2b'}
-                  styles={{ container: { color: themeMode === 'light' ? '#1f2937' : '#fff' } }}
+                  color={isLight ? '#FDFCF9' : '#242320'}
+                  styles={{ container: { color: c.text1 } }}
                 >
                   <Button
                     type="text"
@@ -2309,7 +2321,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                           </svg>
                         )
                     }
-                    style={{ color: themeMode === 'light' ? '#1f2937' : '#fff', width: screens.xs ? 34 : 40, height: screens.xs ? 34 : 40, padding: 0 }}
+                    style={{ color: c.text1, width: screens.xs ? 34 : 40, height: screens.xs ? 34 : 40, padding: 0 }}
                   />
                 </Tooltip>
               )}
@@ -2326,7 +2338,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                         <ellipse cx="12" cy="12" rx="3.5" ry="8.5" stroke={themeMode === 'light' ? '#b0b0b0' : '#555555'} strokeWidth="2" />
                       </svg>
                     }
-                    style={{ color: themeMode === 'light' ? '#1f2937' : '#fff', width: screens.xs ? 34 : 40, height: screens.xs ? 34 : 40, padding: 0 }}
+                    style={{ color: c.text1, width: screens.xs ? 34 : 40, height: screens.xs ? 34 : 40, padding: 0 }}
                   />
                 </Dropdown>
               )}
@@ -2345,8 +2357,8 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                 <Tooltip
                   title={_t('header.notifications', '通知')}
                   placement="bottom"
-                  color={themeMode === 'light' ? '#fff' : '#2b2b2b'}
-                  styles={{ container: { color: themeMode === 'light' ? '#1f2937' : '#fff' } }}
+                  color={isLight ? '#FDFCF9' : '#242320'}
+                  styles={{ container: { color: c.text1 } }}
                 >
                   <Badge count={unreadCount} overflowCount={99} offset={[-4, 4]} className="header-badge">
                     <Button
@@ -2364,7 +2376,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                           <path d="M10 19a2 2 0 004 0" stroke={themeMode === 'light' ? '#b0b0b0' : '#555555'} strokeWidth="2.5" strokeLinecap="round" />
                         </svg>
                       }
-                      style={{ color: themeMode === 'light' ? '#1f2937' : '#fff', width: screens.xs ? 34 : 40, height: screens.xs ? 34 : 40, padding: 0 }}
+                      style={{ color: c.text1, width: screens.xs ? 34 : 40, height: screens.xs ? 34 : 40, padding: 0 }}
                       onClick={() => {
                         setUnreadCount(0);
                       }}
@@ -2386,7 +2398,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
             padding: 0,
             flex: 1,
             overflow: 'hidden',
-            background: 'var(--dashboard)',
+            background: isCyberHacker ? 'var(--dashboard)' : c.pageBg,
             display: 'flex',
             flexDirection: 'column',
           }}>
@@ -2397,15 +2409,15 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
               >
                 <div className="max-w-[820px] mx-auto pb-20">
                   {forbidden ? (
-                    <div className="max-w-md mx-auto text-center border border-border bg-card p-10 rounded-xl mt-16 shadow-sm">
+                    <div className="max-w-md mx-auto text-center border border-[#E7E3DA] dark:border-white/10 bg-[#FDFCF9] dark:bg-[#242320] p-10 rounded-xl mt-16 shadow-sm">
                       <AlertTriangle className="text-4xl text-amber-500 mb-6 mx-auto" />
                       <h3 className="text-base font-bold mb-2">{_t('marketplace.no_access', '无访问权限')}</h3>
-                      <p className="text-xs text-zinc-500 mb-6 leading-relaxed">
+                      <p className="text-xs text-[#141413]/60 dark:text-[#F9F8F4]/60 mb-6 leading-relaxed">
                         {_t('marketplace.no_access_desc', '您当前所在的用户等级暂未开放此功能访问权限')}
                       </p>
                       <button
                         onClick={() => navigate(isCyberHacker ? '/home-pro' : '/dashboard')}
-                        className="px-4 h-9 text-xs font-medium bg-zinc-900 hover:bg-zinc-800 text-white dark:bg-zinc-50 dark:hover:bg-zinc-100 dark:text-zinc-950 rounded-md transition-colors cursor-pointer"
+                        className="px-4 h-9 text-xs font-medium bg-[#C96442] hover:bg-[#B5502E] text-white rounded-full transition-colors cursor-pointer"
                       >
                         {docsT('client_back_to_dashboard')}
                       </button>
@@ -2413,11 +2425,11 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                   ) : pluginEnabled ? (
                     <>
                       {breadcrumbs.length > 0 && (
-                        <nav className="flex items-center gap-1 text-[11px] text-zinc-400 mb-6 select-none">
+                        <nav className="flex items-center gap-1 text-[11px] text-[#141413]/55 dark:text-[#F9F8F4]/55 mb-6 select-none">
                           {breadcrumbs.map((crumb, idx) => (
                             <React.Fragment key={idx}>
-                              {idx > 0 && <span className="text-[9px] text-zinc-300 dark:text-zinc-700 mx-1">/</span>}
-                              <span className={idx === breadcrumbs.length - 1 ? "text-zinc-700 dark:text-zinc-300 font-medium" : ""}>
+                              {idx > 0 && <span className="text-[9px] text-[#141413]/30 dark:text-[#F9F8F4]/30 mx-1">/</span>}
+                              <span className={idx === breadcrumbs.length - 1 ? "text-[#B5502E] dark:text-[#E69A78] font-medium" : ""}>
                                 {crumb}
                               </span>
                             </React.Fragment>
@@ -2429,15 +2441,15 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                       </div>
                     </>
                   ) : (
-                    <div className="max-w-md mx-auto text-center border border-border bg-card p-10 rounded-xl mt-16 shadow-sm">
-                      <BookOpen className="text-4xl text-red-500 mb-6 mx-auto" />
+                    <div className="max-w-md mx-auto text-center border border-[#E7E3DA] dark:border-white/10 bg-[#FDFCF9] dark:bg-[#242320] p-10 rounded-xl mt-16 shadow-sm">
+                      <BookOpen className="text-4xl text-[#C96442] dark:text-[#DC7A54] mb-6 mx-auto" />
                       <h3 className="text-base font-bold mb-2">{docsT('client_plugin_disabled')}</h3>
-                      <p className="text-xs text-zinc-500 mb-6 leading-relaxed">
+                      <p className="text-xs text-[#141413]/60 dark:text-[#F9F8F4]/60 mb-6 leading-relaxed">
                         {docsT('client_plugin_disabled_desc')}
                       </p>
                       <button
                         onClick={() => navigate(isCyberHacker ? '/home-pro' : '/dashboard')}
-                        className="px-4 h-9 text-xs font-medium bg-zinc-900 hover:bg-zinc-800 text-white dark:bg-zinc-50 dark:hover:bg-zinc-100 dark:text-zinc-950 rounded-md transition-colors cursor-pointer"
+                        className="px-4 h-9 text-xs font-medium bg-[#C96442] hover:bg-[#B5502E] text-white rounded-full transition-colors cursor-pointer"
                       >
                         {docsT('client_back_to_dashboard')}
                       </button>
@@ -2449,9 +2461,9 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
               {pluginEnabled && tocList.length > 0 && (
                 <aside className="hidden xl:block w-[280px] flex-shrink-0 pt-[88px] pb-8 pl-4 pr-4 select-none overflow-y-auto no-scrollbar">
                   <div className="sticky top-0">
-                    <div className="flex items-center gap-2 text-zinc-500 dark:text-zinc-400 mb-5">
-                      <GalleryVerticalEnd className="w-4 h-4 text-zinc-400 dark:text-zinc-500" />
-                      <h4 className="text-xs font-semibold m-0 text-zinc-700 dark:text-zinc-300">{docsT('client_toc_title')}</h4>
+                    <div className="flex items-center gap-2 text-[#141413]/65 dark:text-[#F9F8F4]/65 mb-5">
+                      <GalleryVerticalEnd className="w-4 h-4 text-[#C96442] dark:text-[#DC7A54]" />
+                      <h4 className="text-xs font-semibold m-0 text-[#141413] dark:text-[#F9F8F4]">{docsT('client_toc_title')}</h4>
                     </div>
                     <div className="flex flex-col">
                       {renderOutline(false)}
@@ -2486,27 +2498,30 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
           onClick={() => setOpenSearch(false)}
         >
           <div
-            className="w-full max-w-lg bg-card border border-border rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[400px] animate-in fade-in zoom-in-95 duration-150"
+            role="dialog"
+            aria-modal="true"
+            aria-label={docsT('client_palette_placeholder')}
+            className="w-full max-w-lg bg-[#FDFCF9] dark:bg-[#242320] border border-[#E7E3DA] dark:border-white/10 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[400px] animate-in fade-in zoom-in-95 duration-150"
             onClick={e => e.stopPropagation()}
           >
             {/* 顶层搜索输入区 */}
-            <div className="flex items-center px-4 border-b border-border h-12 gap-3">
-              <Search className="w-4 h-4 text-zinc-400" />
+            <div className="flex items-center px-4 border-b border-[#E7E3DA] dark:border-white/10 h-12 gap-3">
+              <Search className="w-4 h-4 text-[#141413]/45 dark:text-[#F9F8F4]/45" />
               <input
                 autoFocus
                 type="text"
                 placeholder={docsT('client_palette_placeholder')}
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="flex-1 bg-transparent text-foreground text-xs placeholder-zinc-400 border-none outline-none focus:ring-0 focus:border-none focus:outline-none"
+                className="flex-1 bg-transparent text-[#141413] dark:text-[#F9F8F4] text-xs placeholder-[#141413]/40 dark:placeholder-[#F9F8F4]/40 border-none outline-none focus:ring-0 focus:border-none focus:outline-none"
               />
-              <kbd className="text-[9px] text-zinc-400 bg-zinc-100 dark:bg-zinc-900 border border-border px-1.5 py-0.5 rounded shadow-sm">ESC</kbd>
+              <kbd className="text-[9px] text-[#141413]/55 dark:text-[#F9F8F4]/55 bg-[#F0EDE6] dark:bg-[#1B1A18] border border-[#E7E3DA] dark:border-white/10 px-1.5 py-0.5 rounded shadow-sm">ESC</kbd>
             </div>
 
             {/* 搜索结果区 */}
             <div className="flex-1 overflow-y-auto p-2 docs-sidebar-scroll">
               {flatList.length === 0 ? (
-                <div className="text-center py-10 text-xs text-zinc-400">{docsT('client_palette_no_results')}</div>
+                <div className="text-center py-10 text-xs text-[#141413]/50 dark:text-[#F9F8F4]/50">{docsT('client_palette_no_results')}</div>
               ) : (
                 flatList.map((doc, idx) => {
                   const isFocused = searchFocusIndex === idx;
@@ -2517,13 +2532,13 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                       onMouseEnter={() => setSearchFocusIndex(idx)}
                       className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs transition-colors cursor-pointer ${
                         isFocused
-                          ? 'bg-zinc-50 dark:bg-zinc-900/60 text-foreground font-semibold'
-                          : 'text-zinc-600 dark:text-zinc-400'
+                          ? 'bg-[#C96442]/10 dark:bg-[#DC7A54]/15 text-[#B5502E] dark:text-[#E69A78] font-semibold'
+                          : 'text-[#141413]/75 dark:text-[#F9F8F4]/75'
                       }`}
                     >
-                      {doc.is_dir ? <Folder className="w-3.5 h-3.5 text-zinc-400" /> : <FileText className="w-3.5 h-3.5 text-zinc-400" />}
+                      {doc.is_dir ? <Folder className="w-3.5 h-3.5 opacity-60" /> : <FileText className="w-3.5 h-3.5 opacity-60" />}
                       <span className="flex-1 truncate">{doc.title}</span>
-                      {isFocused && <span className="text-[10px] text-zinc-400 font-sans">Enter ↩</span>}
+                      {isFocused && <span className="text-[10px] text-[#C96442] dark:text-[#DC7A54] font-sans">Enter ↩</span>}
                     </div>
                   );
                 })
@@ -2531,10 +2546,10 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
             </div>
 
             {/* 操作提示页脚 */}
-            <div className="px-4 py-2 border-t border-border bg-zinc-50/50 dark:bg-zinc-900/20 flex items-center justify-between text-[10px] text-zinc-400 select-none">
+            <div className="px-4 py-2 border-t border-[#E7E3DA] dark:border-white/10 bg-[#FAF9F5] dark:bg-[#1B1A18] flex items-center justify-between text-[10px] text-[#141413]/55 dark:text-[#F9F8F4]/55 select-none">
               <div className="flex items-center gap-3">
-                <span><kbd className="bg-zinc-100 dark:bg-zinc-800 px-1 py-0.5 rounded border border-border">↑↓</kbd> {docsT('client_palette_move')}</span>
-                <span><kbd className="bg-zinc-100 dark:bg-zinc-800 px-1 py-0.5 rounded border border-border">↵</kbd> {docsT('client_palette_select')}</span>
+                <span><kbd className="bg-[#F0EDE6] dark:bg-[#242320] px-1 py-0.5 rounded border border-[#E7E3DA] dark:border-white/10">↑↓</kbd> {docsT('client_palette_move')}</span>
+                <span><kbd className="bg-[#F0EDE6] dark:bg-[#242320] px-1 py-0.5 rounded border border-[#E7E3DA] dark:border-white/10">↵</kbd> {docsT('client_palette_select')}</span>
               </div>
               <span>{docsT('client_palette_exit')}</span>
             </div>
@@ -2548,15 +2563,17 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
         placement="right"
         onClose={() => setOpenOutlineDrawer(false)}
         open={openOutlineDrawer}
-        width={280}
+        size={280}
         styles={{
           body: {
             padding: '24px 16px',
-            background: themeMode === 'light' ? '#fff' : '#09090b',
+            background: c.pageBg,
+            color: c.text1,
           },
           header: {
-            background: themeMode === 'light' ? '#fff' : '#09090b',
-            borderBottom: themeMode === 'light' ? '1px solid rgba(0,0,0,0.06)' : '1px solid rgba(255,255,255,0.08)',
+            background: c.siderBg,
+            color: c.text1,
+            borderBottom: `1px solid ${c.cardBorder}`,
           }
         }}
       >

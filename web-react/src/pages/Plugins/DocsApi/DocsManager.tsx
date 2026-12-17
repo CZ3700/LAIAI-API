@@ -1,12 +1,12 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Row, Col, Tree, Input, Button, Switch, InputNumber,
-  Form, Space, Empty, message, Popconfirm, Tooltip, Modal, Tag, Spin
+  Form, Space, Empty, message, Popconfirm, Tooltip, Modal, Tag, Spin, Drawer, Grid
 } from 'antd';
 import {
   PlusOutlined, DeleteOutlined, SaveOutlined, ReloadOutlined,
   FolderOutlined, FileTextOutlined, ArrowUpOutlined, ArrowDownOutlined,
-  SettingOutlined, SearchOutlined, FolderAddOutlined, FileAddOutlined
+  SettingOutlined, SearchOutlined, FolderAddOutlined, FileAddOutlined, MenuOutlined
 } from '@ant-design/icons';
 import { MdEditor } from 'md-editor-rt';
 import 'md-editor-rt/lib/style.css';
@@ -60,6 +60,12 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
   const { t } = useTranslation('docs_api');
   const { themeMode } = useThemeStore();
   const isLight = themeMode === 'light';
+  const screens = Grid.useBreakpoint();
+  const isMobile =
+    typeof screens.md === 'boolean'
+      ? !screens.md
+      : typeof window !== 'undefined' && window.innerWidth < 768;
+  const [mobileOutlineOpen, setMobileOutlineOpen] = useState(false);
 
   const LANGUAGES = useMemo(() => [
     { key: 'zh', label: t('lang_zh_default') },
@@ -118,7 +124,8 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
       display: 'flex',
       flexDirection: 'column' as const,
       gap: '12px',
-      height: 'calc(100vh - 160px)',
+      height: isMobile ? 'auto' : 'calc(100vh - 160px)',
+      minHeight: isMobile ? 'calc(100dvh - 108px)' : undefined,
       color: colors.foreground,
       fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
     },
@@ -198,14 +205,16 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
       display: 'flex',
       alignItems: 'center',
       justifyContent: 'space-between',
-      padding: '16px 20px',
+      flexWrap: 'wrap' as const,
+      gap: isMobile ? '8px' : '12px',
+      padding: isMobile ? '10px 12px' : '16px 20px',
       borderBottom: `1px solid ${colors.border}`,
     },
     metaRow: {
       display: 'flex',
       alignItems: 'center',
-      gap: '16px',
-      padding: '12px 20px',
+      gap: isMobile ? '10px' : '16px',
+      padding: isMobile ? '10px 12px' : '12px 20px',
       background: colors.cardMuted,
       borderBottom: `1px solid ${colors.border}`,
       flexWrap: 'wrap' as const,
@@ -235,7 +244,8 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
       flex: 1,
       display: 'flex',
       flexDirection: 'column' as const,
-      height: 'calc(100% - 110px)',
+      height: isMobile ? 'auto' : 'calc(100% - 110px)',
+      minHeight: isMobile ? '440px' : undefined,
       background: colors.background,
       overflow: 'hidden',
     }
@@ -423,6 +433,7 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
     const docId = Number(keys[0]);
     const reqSeq = ++selectReqSeqRef.current;
     setSelectedKey(docId);
+    if (isMobile) setMobileOutlineOpen(false);
     // 先清空，避免切换时标题/内容残留上一篇
     setEditingDoc(null);
     setActiveLang('zh');
@@ -1032,6 +1043,106 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
 
   const systemClass = 'docs-api-system';
 
+  const outlinePanelContent = (
+    <>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '10px' }}>
+        <span style={{ fontSize: '14px', fontWeight: 600, letterSpacing: '-0.01em' }}>{t('doc_outline')}</span>
+        {!isSitePortalPro && (
+          <Space size={4}>
+            <Popconfirm
+              title={t('reset_confirm_title')}
+              description={t('reset_confirm_desc')}
+              onConfirm={handleResetInitializeDocs}
+              okText={t('reset_btn')}
+              cancelText={t('cancel_btn')}
+              okButtonProps={{ danger: true }}
+            >
+              <Tooltip title={t('reset_tooltip')}>
+                <Button
+                  type="text"
+                  size="small"
+                  danger
+                  loading={loading}
+                  icon={<ReloadOutlined style={{ fontSize: '14px' }} />}
+                  aria-label={t('reset_tooltip')}
+                />
+              </Tooltip>
+            </Popconfirm>
+            <Popconfirm
+              title={t('clear_confirm_title')}
+              description={t('clear_confirm_desc')}
+              onConfirm={handleClearAllDocs}
+              okText={t('delete_btn')}
+              cancelText={t('cancel_btn')}
+              okButtonProps={{ danger: true }}
+            >
+              <Tooltip title={t('clear_tooltip')}>
+                <Button
+                  type="text"
+                  size="small"
+                  danger
+                  loading={loading}
+                  icon={<DeleteOutlined style={{ fontSize: '14px' }} />}
+                  aria-label={t('clear_tooltip')}
+                />
+              </Tooltip>
+            </Popconfirm>
+          </Space>
+        )}
+      </div>
+
+      <div style={{ display: 'flex', gap: '8px', marginBottom: '10px' }}>
+        <button
+          style={{ ...styleSheet.buttonOutline, flex: 1 }}
+          onClick={() => openCreateModal(null, 1)}
+        >
+          <FolderAddOutlined /> {t('new_dir')}
+        </button>
+        <button
+          style={{ ...styleSheet.buttonOutline, flex: 1 }}
+          onClick={() => openCreateModal(null, 0)}
+        >
+          <FileAddOutlined /> {t('new_doc')}
+        </button>
+      </div>
+
+      <div style={{ position: 'relative', marginBottom: '10px' }}>
+        <SearchOutlined style={{ position: 'absolute', left: '10px', top: '11px', color: colors.muted, zIndex: 2 }} />
+        <input
+          className="shadcn-input"
+          style={{ ...styleSheet.input, paddingLeft: '30px' }}
+          placeholder={t('search_placeholder')}
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+        />
+      </div>
+
+      <div className="docs-sidebar-scroll" style={{ flex: 1, overflowY: 'auto' }}>
+        {formattedTreeData.length === 0 ? (
+          <Empty description={t('no_docs')} image={Empty.PRESENTED_IMAGE_SIMPLE} style={{ marginTop: '20px' }} />
+        ) : (
+          <Tree
+            draggable
+            blockNode
+            selectable
+            allowDrop={({ dropNode, dropPosition }) => {
+              const target = flatDocs.find(d => d.id === Number(dropNode.key));
+              if (dropPosition === 0 && target && !target.is_dir) return false;
+              return true;
+            }}
+            onSelect={handleSelect}
+            selectedKeys={selectedKey ? [String(selectedKey)] : []}
+            onDrop={onDrop}
+            treeData={formattedTreeData}
+            expandedKeys={expandedKeys}
+            onExpand={(keys) => setExpandedKeys(keys)}
+            style={{ background: 'transparent', color: colors.foreground }}
+          />
+        )}
+      </div>
+    </>
+  );
+
   return (
     <div style={styleSheet.container} className={systemClass}>
 
@@ -1112,109 +1223,25 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
       )}
 
       <div style={styleSheet.body}>
-      {/* 左侧侧边栏 - 文档大纲 */}
-      <div style={styleSheet.sidebar}>
-        {/* 大纲标题 */}
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '10px' }}>
-          <span style={{ fontSize: '14px', fontWeight: 600, letterSpacing: '-0.01em' }}>{t('doc_outline')}</span>
-          {!isSitePortalPro && (
-            <Space size={4}>
-              <Popconfirm
-                title={t('reset_confirm_title')}
-                description={t('reset_confirm_desc')}
-                onConfirm={handleResetInitializeDocs}
-                okText={t('reset_btn')}
-                cancelText={t('cancel_btn')}
-                okButtonProps={{ danger: true }}
-              >
-                <Tooltip title={t('reset_tooltip')}>
-                  <Button
-                    type="text"
-                    size="small"
-                    danger
-                    loading={loading}
-                    icon={<ReloadOutlined style={{ fontSize: '14px' }} />}
-                    aria-label={t('reset_tooltip')}
-                  />
-                </Tooltip>
-              </Popconfirm>
-              <Popconfirm
-                title={t('clear_confirm_title')}
-                description={t('clear_confirm_desc')}
-                onConfirm={handleClearAllDocs}
-                okText={t('delete_btn')}
-                cancelText={t('cancel_btn')}
-                okButtonProps={{ danger: true }}
-              >
-                <Tooltip title={t('clear_tooltip')}>
-                  <Button
-                    type="text"
-                    size="small"
-                    danger
-                    loading={loading}
-                    icon={<DeleteOutlined style={{ fontSize: '14px' }} />}
-                    aria-label={t('clear_tooltip')}
-                  />
-                </Tooltip>
-              </Popconfirm>
-            </Space>
-          )}
+      {isMobile ? (
+        <Drawer
+          title={t('doc_outline')}
+          placement="left"
+          open={mobileOutlineOpen}
+          onClose={() => setMobileOutlineOpen(false)}
+          size={320}
+          styles={{
+            wrapper: { width: 'min(320px, 88vw)' },
+            body: { padding: 12, display: 'flex', flexDirection: 'column', height: '100%' },
+          }}
+        >
+          {outlinePanelContent}
+        </Drawer>
+      ) : (
+        <div style={styleSheet.sidebar}>
+          {outlinePanelContent}
         </div>
-
-        {/* 新增按钮组 */}
-        <div style={{ display: 'flex', gap: '8px', marginBottom: '10px' }}>
-          <button 
-            style={{ ...styleSheet.buttonOutline, flex: 1 }} 
-            onClick={() => openCreateModal(null, 1)}
-          >
-            <FolderAddOutlined /> {t('new_dir')}
-          </button>
-          <button 
-            style={{ ...styleSheet.buttonOutline, flex: 1 }} 
-            onClick={() => openCreateModal(null, 0)}
-          >
-            <FileAddOutlined /> {t('new_doc')}
-          </button>
-        </div>
-
-        {/* 搜索框 */}
-        <div style={{ position: 'relative', marginBottom: '10px' }}>
-          <SearchOutlined style={{ position: 'absolute', left: '10px', top: '11px', color: colors.muted, zIndex: 2 }} />
-          <input
-            className="shadcn-input"
-            style={{ ...styleSheet.input, paddingLeft: '30px' }}
-            placeholder={t('search_placeholder')}
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-          />
-        </div>
-
-        {/* 树控件 */}
-        <div className="docs-sidebar-scroll" style={{ flex: 1, overflowY: 'auto' }}>
-          {formattedTreeData.length === 0 ? (
-            <Empty description={t('no_docs')} image={Empty.PRESENTED_IMAGE_SIMPLE} style={{ marginTop: '20px' }} />
-          ) : (
-            <Tree
-              draggable
-              blockNode
-              selectable
-              allowDrop={({ dropNode, dropPosition }) => {
-                const target = flatDocs.find(d => d.id === Number(dropNode.key));
-                // 仅允许放入目录节点内部
-                if (dropPosition === 0 && target && !target.is_dir) return false;
-                return true;
-              }}
-              onSelect={handleSelect}
-              selectedKeys={selectedKey ? [String(selectedKey)] : []}
-              onDrop={onDrop}
-              treeData={formattedTreeData}
-              expandedKeys={expandedKeys}
-              onExpand={(keys) => setExpandedKeys(keys)}
-              style={{ background: 'transparent', color: colors.foreground }}
-            />
-          )}
-        </div>
-      </div>
+      )}
 
       {/* 右侧主编辑工作区 */}
       <div style={styleSheet.main}>
@@ -1227,6 +1254,16 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
             {/* 工作区 Header */}
             <div style={styleSheet.header}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
+                {isMobile && (
+                  <button
+                    type="button"
+                    style={{ ...styleSheet.buttonOutline, padding: '0 8px', flexShrink: 0 }}
+                    onClick={() => setMobileOutlineOpen(true)}
+                    aria-label={t('doc_outline')}
+                  >
+                    <MenuOutlined />
+                  </button>
+                )}
                 {editingDoc.is_dir ? (
                   <FolderOutlined style={{ color: colors.muted, fontSize: '18px' }} />
                 ) : (
@@ -1387,11 +1424,13 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
-              padding: '8px 20px',
+              flexWrap: 'wrap',
+              gap: '8px',
+              padding: isMobile ? '8px 12px' : '8px 20px',
               borderBottom: `1px solid ${colors.border}`,
               background: colors.card,
             }}>
-              <div style={{ display: 'flex', gap: '8px' }}>
+              <div style={{ display: 'flex', gap: '8px', overflowX: 'auto', maxWidth: '100%', flexWrap: isMobile ? 'nowrap' : 'wrap' }}>
                 {LANGUAGES.map(lang => {
                   const isActive = activeLang === lang.key;
                   return (
@@ -1464,6 +1503,7 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
                   }}
                   theme={themeMode === 'dark' ? 'dark' : 'light'}
                   previewTheme="github"
+                  preview={!isMobile}
                   toolbars={[
                     'bold',
                     'underline',
@@ -1598,12 +1638,21 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
             )}
           </div>
         ) : (
-          <div style={{ display: 'flex', flex: 1, alignItems: 'center', justifyContent: 'center', height: '100%', padding: '40px' }}>
+          <div style={{ display: 'flex', flex: 1, alignItems: 'center', justifyContent: 'center', height: '100%', minHeight: isMobile ? '320px' : undefined, padding: isMobile ? '24px 16px' : '40px' }}>
             <Empty
               description={
                 <div style={{ color: colors.muted }}>
                   <h3 style={{ fontSize: '16px', fontWeight: 600, color: colors.foreground, margin: 0 }}>{t('system_title')}</h3>
                   <p style={{ fontSize: '13px', margin: '8px 0 0 0' }}>{t('system_desc')}</p>
+                  {isMobile && (
+                    <Button
+                      icon={<MenuOutlined />}
+                      onClick={() => setMobileOutlineOpen(true)}
+                      style={{ marginTop: 14 }}
+                    >
+                      {t('doc_outline')}
+                    </Button>
+                  )}
                 </div>
               }
             />

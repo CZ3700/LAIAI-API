@@ -5,6 +5,7 @@ import {
   Card,
   Divider,
   Form,
+  Grid,
   Input,
   InputNumber,
   List,
@@ -38,9 +39,12 @@ import request, { coreApi } from '../../utils/request';
 import useAuthStore from '../../store/auth';
 import { copyToClipboard } from '../../utils/clipboard';
 import { UNIFIED_ROLE_META, normalizeUnifiedRole } from '../../utils/roles';
+import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
 
 export const TeamByokPage: React.FC = () => {
   const { t } = useTranslation();
+  const screens = Grid.useBreakpoint();
+  const isMobile = Boolean(screens.xs);
   const { user, setUser, setToken } = useAuthStore();
   const [loading, setLoading] = useState(true);
   const [orgs, setOrgs] = useState<any[]>([]);
@@ -241,6 +245,7 @@ export const TeamByokPage: React.FC = () => {
                 const roleMeta = UNIFIED_ROLE_META[normalizeUnifiedRole(inv.role)];
                 return (
                   <List.Item
+                    style={isMobile ? { flexDirection: 'column', alignItems: 'flex-start', gap: 8 } : undefined}
                     actions={[
                       <Button
                         key="accept"
@@ -317,47 +322,88 @@ export const TeamByokPage: React.FC = () => {
                     </Button>
                   </Space>
 
-                  <Table
-                    loading={loading}
-                    rowKey="user_id"
-                    dataSource={members}
-                    pagination={false}
-                    columns={[
-                      { title: 'User ID', dataIndex: 'user_id', width: 90 },
-                      { title: t('auth.email', '邮箱'), dataIndex: 'email' },
-                      {
-                        title: t('common.role', '统一角色'),
-                        dataIndex: 'role',
-                        width: 210,
-                        render: (v: string) => {
-                          const meta = UNIFIED_ROLE_META[normalizeUnifiedRole(v)];
-                          return <Tag color={meta.color}>{meta.orgLabel}</Tag>;
+                  {isMobile ? (
+                    <MobileCardList
+                      loading={loading}
+                      rowKey="user_id"
+                      dataSource={members}
+                      pagination={false}
+                      renderCard={(row: any) => {
+                        const targetRole = normalizeUnifiedRole(row.role);
+                        const roleMeta = UNIFIED_ROLE_META[targetRole];
+                        const canRemove =
+                          canManageOrg &&
+                          targetRole !== 'superadmin' &&
+                          (myOrgRole === 'superadmin' || targetRole !== 'admin');
+                        return (
+                          <MobileCard
+                            title={<span style={{ wordBreak: 'break-all' }}>{row.email}</span>}
+                            extra={<Tag color={roleMeta.color}>{roleMeta.orgLabel}</Tag>}
+                          >
+                            <CardRow label="User ID">{row.user_id}</CardRow>
+                            {canRemove && (
+                              <CardActions>
+                                <Popconfirm
+                                  title={t('common.confirm_delete', '确认移除该成员？')}
+                                  onConfirm={async () => {
+                                    await coreApi.delete(`/org/members/${row.user_id}`);
+                                    await loadAll();
+                                  }}
+                                >
+                                  <Button size="small" danger icon={<DeleteOutlined />}>
+                                    {t('common.remove', '移除')}
+                                  </Button>
+                                </Popconfirm>
+                              </CardActions>
+                            )}
+                          </MobileCard>
+                        );
+                      }}
+                    />
+                  ) : (
+                    <Table
+                      loading={loading}
+                      rowKey="user_id"
+                      dataSource={members}
+                      pagination={false}
+                      scroll={{ x: 'max-content' }}
+                      columns={[
+                        { title: 'User ID', dataIndex: 'user_id', width: 90 },
+                        { title: t('auth.email', '邮箱'), dataIndex: 'email' },
+                        {
+                          title: t('common.role', '统一角色'),
+                          dataIndex: 'role',
+                          width: 210,
+                          render: (v: string) => {
+                            const meta = UNIFIED_ROLE_META[normalizeUnifiedRole(v)];
+                            return <Tag color={meta.color}>{meta.orgLabel}</Tag>;
+                          },
                         },
-                      },
-                      {
-                        title: t('common.actions', '操作'),
-                        width: 100,
-                        render: (_: unknown, row: any) => {
-                          const targetRole = normalizeUnifiedRole(row.role);
-                          const canRemove =
-                            canManageOrg &&
-                            targetRole !== 'superadmin' &&
-                            (myOrgRole === 'superadmin' || targetRole !== 'admin');
-                          return canRemove ? (
-                            <Popconfirm
-                              title={t('common.confirm_delete', '确认移除该成员？')}
-                              onConfirm={async () => {
-                                await coreApi.delete(`/org/members/${row.user_id}`);
-                                await loadAll();
-                              }}
-                            >
-                              <Button size="small" danger icon={<DeleteOutlined />} />
-                            </Popconfirm>
-                          ) : null;
+                        {
+                          title: t('common.actions', '操作'),
+                          width: 100,
+                          render: (_: unknown, row: any) => {
+                            const targetRole = normalizeUnifiedRole(row.role);
+                            const canRemove =
+                              canManageOrg &&
+                              targetRole !== 'superadmin' &&
+                              (myOrgRole === 'superadmin' || targetRole !== 'admin');
+                            return canRemove ? (
+                              <Popconfirm
+                                title={t('common.confirm_delete', '确认移除该成员？')}
+                                onConfirm={async () => {
+                                  await coreApi.delete(`/org/members/${row.user_id}`);
+                                  await loadAll();
+                                }}
+                              >
+                                <Button size="small" danger icon={<DeleteOutlined />} />
+                              </Popconfirm>
+                            ) : null;
+                          },
                         },
-                      },
-                    ]}
-                  />
+                      ]}
+                    />
+                  )}
 
                   {isTeamOrg && canManageOrg && (
                     <Card
@@ -460,7 +506,7 @@ export const TeamByokPage: React.FC = () => {
                   <Typography.Title level={5} style={{ margin: 0 }}>
                     {t('team.my_orgs', '我的组织')}
                   </Typography.Title>
-                  <Space wrap>
+                  <Space wrap style={{ width: '100%' }}>
                     {orgs.map((o) => {
                       const oid = Number(o.org_id ?? o.id);
                       const active = oid === Number(user?.org_id);
@@ -470,7 +516,8 @@ export const TeamByokPage: React.FC = () => {
                           key={oid}
                           size="small"
                           style={{
-                            minWidth: 250,
+                            minWidth: isMobile ? 0 : 250,
+                            width: isMobile ? '100%' : undefined,
                             borderColor: active ? '#6366f1' : undefined,
                           }}
                         >
@@ -518,46 +565,92 @@ export const TeamByokPage: React.FC = () => {
                   ) : (
                     <Tag color="cyan">仅组织拥有者或团队管理员可修改 BYOK 渠道</Tag>
                   )}
-                  <Table
-                    loading={loading}
-                    rowKey="id"
-                    dataSource={byoks}
-                    columns={[
-                      { title: t('common.name', '名称'), dataIndex: 'name' },
-                      { title: 'Provider', dataIndex: 'provider', render: (v: string) => <Tag>{v}</Tag> },
-                      { title: 'Base URL', dataIndex: 'base_url', ellipsis: true },
-                      {
-                        title: 'Models',
-                        dataIndex: 'models',
-                        ellipsis: true,
-                        render: (v: any) => (Array.isArray(v) ? v.join(', ') : String(v || '*')),
-                      },
-                      {
-                        title: t('common.status', '状态'),
-                        dataIndex: 'status',
-                        render: (v: number) => <Tag color={v === 1 ? 'green' : 'default'}>{v === 1 ? 'ON' : 'OFF'}</Tag>,
-                      },
-                      ...(canManageOrg
-                        ? [
-                            {
-                              title: t('common.actions', '操作'),
-                              width: 90,
-                              render: (_: unknown, row: any) => (
-                                <Popconfirm
-                                  title={t('common.confirm_delete', '确认删除 BYOK 渠道？')}
-                                  onConfirm={async () => {
-                                    await coreApi.delete(`/org/byok-channels/${row.id}`);
-                                    await loadAll();
-                                  }}
-                                >
-                                  <Button size="small" danger icon={<DeleteOutlined />} />
-                                </Popconfirm>
-                              ),
-                            },
-                          ]
-                        : []),
-                    ]}
-                  />
+                  {isMobile ? (
+                    <MobileCardList
+                      loading={loading}
+                      rowKey="id"
+                      dataSource={byoks}
+                      renderCard={(row: any) => (
+                        <MobileCard
+                          title={row.name}
+                          extra={
+                            <Tag color={row.status === 1 ? 'green' : 'default'}>
+                              {row.status === 1 ? 'ON' : 'OFF'}
+                            </Tag>
+                          }
+                        >
+                          <CardRow label="Provider">
+                            <Tag style={{ margin: 0 }}>{row.provider}</Tag>
+                          </CardRow>
+                          <CardRow label="Base URL">
+                            <span style={{ wordBreak: 'break-all' }}>{row.base_url || '-'}</span>
+                          </CardRow>
+                          <CardRow label="Models">
+                            <span style={{ wordBreak: 'break-all' }}>
+                              {Array.isArray(row.models) ? row.models.join(', ') : String(row.models || '*')}
+                            </span>
+                          </CardRow>
+                          {canManageOrg && (
+                            <CardActions>
+                              <Popconfirm
+                                title={t('common.confirm_delete', '确认删除 BYOK 渠道？')}
+                                onConfirm={async () => {
+                                  await coreApi.delete(`/org/byok-channels/${row.id}`);
+                                  await loadAll();
+                                }}
+                              >
+                                <Button size="small" danger icon={<DeleteOutlined />}>
+                                  {t('common.delete', '删除')}
+                                </Button>
+                              </Popconfirm>
+                            </CardActions>
+                          )}
+                        </MobileCard>
+                      )}
+                    />
+                  ) : (
+                    <Table
+                      loading={loading}
+                      rowKey="id"
+                      dataSource={byoks}
+                      scroll={{ x: 'max-content' }}
+                      columns={[
+                        { title: t('common.name', '名称'), dataIndex: 'name' },
+                        { title: 'Provider', dataIndex: 'provider', render: (v: string) => <Tag>{v}</Tag> },
+                        { title: 'Base URL', dataIndex: 'base_url', ellipsis: true },
+                        {
+                          title: 'Models',
+                          dataIndex: 'models',
+                          ellipsis: true,
+                          render: (v: any) => (Array.isArray(v) ? v.join(', ') : String(v || '*')),
+                        },
+                        {
+                          title: t('common.status', '状态'),
+                          dataIndex: 'status',
+                          render: (v: number) => <Tag color={v === 1 ? 'green' : 'default'}>{v === 1 ? 'ON' : 'OFF'}</Tag>,
+                        },
+                        ...(canManageOrg
+                          ? [
+                              {
+                                title: t('common.actions', '操作'),
+                                width: 90,
+                                render: (_: unknown, row: any) => (
+                                  <Popconfirm
+                                    title={t('common.confirm_delete', '确认删除 BYOK 渠道？')}
+                                    onConfirm={async () => {
+                                      await coreApi.delete(`/org/byok-channels/${row.id}`);
+                                      await loadAll();
+                                    }}
+                                  >
+                                    <Button size="small" danger icon={<DeleteOutlined />} />
+                                  </Popconfirm>
+                                ),
+                              },
+                            ]
+                          : []),
+                      ]}
+                    />
+                  )}
                 </Space>
               ),
             },
@@ -602,16 +695,16 @@ export const TeamByokPage: React.FC = () => {
         footer={null}
       >
         <Space direction="vertical" size={16} style={{ width: '100%' }}>
-          <Form form={joinForm} layout="inline" onFinish={onJoinByCode} style={{ width: '100%' }}>
+          <Form form={joinForm} layout={isMobile ? 'vertical' : 'inline'} onFinish={onJoinByCode} style={{ width: '100%' }}>
             <Form.Item
               name="join_code"
               rules={[{ required: true, message: '请输入团队加入码' }]}
-              style={{ flex: 1 }}
+              style={isMobile ? { width: '100%', marginBottom: 8 } : { flex: 1 }}
             >
               <Input placeholder="输入团队加入码（如 TM-XXXXXXXX）" />
             </Form.Item>
-            <Form.Item style={{ marginInlineEnd: 0 }}>
-              <Button type="primary" htmlType="submit" loading={joining}>
+            <Form.Item style={{ marginInlineEnd: 0, marginBottom: 0 }}>
+              <Button type="primary" htmlType="submit" loading={joining} block={isMobile}>
                 凭码加入
               </Button>
             </Form.Item>

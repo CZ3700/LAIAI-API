@@ -5,6 +5,7 @@ import {
   Card,
   Descriptions,
   Form,
+  Grid,
   Input,
   Modal,
   Space,
@@ -19,6 +20,8 @@ import useAuthStore from '../../store/auth';
 
 export const ProfilePage: React.FC = () => {
   const { t } = useTranslation();
+  const screens = Grid.useBreakpoint();
+  const isMobile = Boolean(screens.xs);
   const { user, setUser } = useAuthStore();
   const [profile, setProfile] = useState<any>(user);
   const [savingProfile, setSavingProfile] = useState(false);
@@ -101,7 +104,7 @@ export const ProfilePage: React.FC = () => {
           </Space>
         }
       >
-        <Descriptions bordered size="small" column={2} style={{ marginBottom: 20 }}>
+        <Descriptions bordered size="small" column={isMobile ? 1 : 2} style={{ marginBottom: 20 }}>
           <Descriptions.Item label="UID">{profile?.uid || profile?.id}</Descriptions.Item>
           <Descriptions.Item label={t('auth.email', '邮箱')}>{profile?.email}</Descriptions.Item>
           <Descriptions.Item label="Role">
@@ -114,12 +117,12 @@ export const ProfilePage: React.FC = () => {
           </Descriptions.Item>
         </Descriptions>
 
-        <Form form={profileForm} layout="inline" onFinish={onSaveProfile}>
+        <Form form={profileForm} layout={isMobile ? 'vertical' : 'inline'} onFinish={onSaveProfile}>
           <Form.Item name="display_name" label={t('auth.display_name', '显示名称')} rules={[{ required: true }]}>
-            <Input style={{ width: 240 }} />
+            <Input style={{ width: isMobile ? '100%' : 240 }} />
           </Form.Item>
           <Form.Item>
-            <Button type="primary" htmlType="submit" loading={savingProfile}>
+            <Button type="primary" htmlType="submit" loading={savingProfile} block={isMobile}>
               {t('common.save', '保存资料')}
             </Button>
           </Form.Item>

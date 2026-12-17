@@ -10,7 +10,7 @@ import {
   shouldShowWebNotifications,
   maybeShowBrowserPush,
 } from '../../../utils/notificationPrefs';
-import { Sidebar as SidebarIcon, Terminal } from 'lucide-react';
+import { Sidebar as SidebarIcon } from 'lucide-react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { ConfigProvider, theme, Input, Checkbox, Avatar, Dropdown, Empty, Tooltip, Popover, Button, Layout, Grid, Result, Descriptions, Tag, Breadcrumb, Badge, List, message, Switch } from 'antd';
@@ -34,6 +34,7 @@ import { useThemeStore } from '../../../store/theme';
 import useSettingsStore from '../../../store/settings';
 import useAuthStore from '../../../store/auth';
 import UserAvatarMenu from '../../../components/UserAvatarMenu';
+import LaiaiBrandMark from '../../../components/LaiaiBrandMark';
 import { SunOutlined, MoonOutlined, FireOutlined } from '@ant-design/icons';
 import { formatApiDateTime, parseApiTimeAsUtc } from '../../../utils/timedisplay';
 import { resolveFreeImageCount } from '../../../utils/billingFreeImages';
@@ -102,6 +103,7 @@ interface MarketplaceModel {
 interface MarketplaceGroup {
   name: string;
   display_name: string;
+  display_name_en?: string;
   description?: string;
   ratio: string;
   ratio_num: number;
@@ -1930,6 +1932,25 @@ const ModelMarketplace: React.FC = () => {
     }
     return model.description || model.model_description || '';
   };
+  const localizedGroupName = (g: MarketplaceGroup) => {
+    const rawDisplay = (g.display_name || '').trim();
+    const rawName = (g.name || '').trim();
+    const isDefaultGroup =
+      g.is_default === true ||
+      rawName.toLowerCase() === 'default' ||
+      rawDisplay === '默认分组' ||
+      rawDisplay === '預設分組';
+    if (isDefaultGroup) {
+      return uiLang === 'zh' ? (rawDisplay || tp('default_group', '默认分组')) : tp('default_group', '默认分组');
+    }
+    if (uiLang !== 'zh' && uiLang !== 'zh-TW') {
+      const enName = (g.display_name_en || '').trim();
+      if (enName) return enName;
+      if (rawDisplay && !CJK_PATTERN.test(rawDisplay)) return rawDisplay;
+      if (rawName && !CJK_PATTERN.test(rawName)) return rawName;
+    }
+    return rawDisplay || rawName;
+  };
   const { themeMode, toggleTheme } = useThemeStore();
   const { settings } = useSettingsStore();
   const enableThemeToggle = settings?.site?.enable_theme_toggle !== false;
@@ -2166,7 +2187,7 @@ const ModelMarketplace: React.FC = () => {
   };
 
   // 从 settings store 派生站点信息，不再独立调 /settings 接口
-  const siteName = settings?.site?.name || 'laiai';
+  const siteName = settings?.site?.name || 'LAIAI';
   const siteLogo = settings?.site?.logo || '';
   const currencySymbol = settings?.currency?.currency_symbol || '¥';
   const auxiliaryCurrencies = useMemo(() => {
@@ -2602,31 +2623,32 @@ const ModelMarketplace: React.FC = () => {
 
   const isLight = themeMode === 'light';
   const c = {
-    bg: isLight ? 'var(--dashboard)' : '#000000',
-    siderBg: isLight ? '#ffffff' : '#141414',
-    cardBg: isLight ? '#ffffff' : '#141414',
-    cardBorder: isLight ? '#e4e4e7' : '#1f1f23',
-    cardHoverBg: isLight ? '#fafafa' : '#1a1a1a',
-    panelBg: isLight ? '#f4f5f7' : '#141414',
-    text1: isLight ? '#1f2937' : 'rgba(255,255,255,0.95)',
-    text2: isLight ? '#4b5563' : 'rgba(255,255,255,0.75)',
-    text3: isLight ? '#6b7280' : 'rgba(255,255,255,0.5)',
-    textMuted: isLight ? '#9ca3af' : 'rgba(255,255,255,0.25)',
-    searchBg: isLight ? '#f8f9fa' : '#141414',
-    searchBorder: isLight ? '#e4e4e7' : '#1f1f23',
-    focusBorder: isLight ? '#434343' : '#4f4f56',
-    hoverBg: isLight ? 'rgba(0,0,0,0.03)' : 'rgba(255,255,255,0.05)',
-    sidebarText: isLight ? '#374151' : 'rgba(255,255,255,0.75)',
-    scrollThumb: isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.06)',
-    sortBorder: isLight ? '#e4e4e7' : '#1f1f23',
-    link: isLight ? '#1f2937' : 'rgba(255,255,255,0.95)',
-    active: isLight ? '#000000' : '#ffffff',
-    activeBg: isLight ? '#f4f5f7' : 'rgba(255,255,255,0.08)',
-    activeBorder: isLight ? '#1f2937' : 'rgba(255,255,255,0.3)',
-    codeBg: isLight ? '#f4f5f7' : '#1a1a1a',
-    codeText: isLight ? '#374151' : 'rgba(255,255,255,0.75)',
-    detailBg: isLight ? '#ffffff' : '#141414',
-    shadow: isLight ? 'rgba(0,0,0,0.04)' : 'rgba(0,0,0,0.4)',
+    bg: isLight ? '#FAF9F5' : '#1B1A18',
+    siderBg: isLight ? '#FDFCF9' : '#201F1C',
+    cardBg: isLight ? '#FDFCF9' : '#242320',
+    cardBorder: isLight ? '#E7E3DA' : 'rgba(255, 255, 255, 0.10)',
+    cardHoverBg: isLight ? '#FAF9F5' : '#2B2925',
+    panelBg: isLight ? '#F0EDE6' : '#242320',
+    text1: isLight ? '#141413' : '#F9F8F4',
+    text2: isLight ? 'rgba(20, 20, 19, 0.74)' : 'rgba(249, 248, 244, 0.76)',
+    text3: isLight ? 'rgba(20, 20, 19, 0.56)' : 'rgba(249, 248, 244, 0.56)',
+    textMuted: isLight ? 'rgba(20, 20, 19, 0.42)' : 'rgba(249, 248, 244, 0.38)',
+    searchBg: isLight ? '#FDFCF9' : '#242320',
+    searchBorder: isLight ? '#E7E3DA' : 'rgba(255, 255, 255, 0.10)',
+    focusBorder: isLight ? '#C96442' : '#DC7A54',
+    hoverBg: isLight ? 'rgba(20, 20, 19, 0.04)' : 'rgba(255, 255, 255, 0.06)',
+    sidebarText: isLight ? 'rgba(20, 20, 19, 0.72)' : 'rgba(249, 248, 244, 0.74)',
+    scrollThumb: isLight ? 'rgba(20, 20, 19, 0.10)' : 'rgba(249, 248, 244, 0.12)',
+    sortBorder: isLight ? '#E7E3DA' : 'rgba(255, 255, 255, 0.10)',
+    accent: isLight ? '#C96442' : '#DC7A54',
+    link: isLight ? '#B5502E' : '#E69A78',
+    active: isLight ? '#B5502E' : '#E69A78',
+    activeBg: isLight ? 'rgba(201, 100, 66, 0.11)' : 'rgba(220, 122, 84, 0.16)',
+    activeBorder: isLight ? 'rgba(201, 100, 66, 0.45)' : 'rgba(220, 122, 84, 0.48)',
+    codeBg: isLight ? '#F0EDE6' : '#32302C',
+    codeText: isLight ? '#B5502E' : '#E69A78',
+    detailBg: isLight ? '#FDFCF9' : '#242320',
+    shadow: isLight ? 'rgba(20, 20, 19, 0.07)' : 'rgba(0, 0, 0, 0.42)',
   };
 
   const changeLanguage = (lng: string) => {
@@ -3726,7 +3748,7 @@ const ModelMarketplace: React.FC = () => {
         marginTop: 8,
         borderRadius: 6,
         border: `1px solid ${c.cardBorder}`,
-        background: isLight ? '#fafafa' : c.cardBg,
+        background: isLight ? '#FAF9F5' : c.cardBg,
         overflow: 'hidden',
         whiteSpace: 'normal',
         minWidth: 280,
@@ -4058,8 +4080,8 @@ const ModelMarketplace: React.FC = () => {
             {showDefaultPricingHeader && (
               <span style={{
                 fontSize: 11, fontWeight: 600, padding: '2px 8px', borderRadius: 4,
-                background: isLight ? '#09090b' : '#fafafa',
-                color: isLight ? '#fafafa' : '#09090b',
+                background: c.accent,
+                color: '#ffffff',
                 display: 'inline-block', lineHeight: '16px'
               }}>
                 {tp('default_pricing', 'Default pricing')}
@@ -4165,7 +4187,7 @@ const ModelMarketplace: React.FC = () => {
     <div style={{ width: 360, display: 'flex', flexDirection: 'column' }}>
       <div style={{
         display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-        padding: '16px 20px', borderBottom: isLight ? '1px solid #f0f0f0' : '1px solid rgba(255,255,255,0.08)'
+        padding: '16px 20px', borderBottom: `1px solid ${c.cardBorder}`
       }}>
         <span style={{ color: c.text1, fontSize: 16, fontWeight: 500 }}>{_t('header.notifications', '通知')}</span>
       </div>
@@ -4183,26 +4205,27 @@ const ModelMarketplace: React.FC = () => {
               <div
                 key={item.id}
                 style={{
-                  background: isLight ? '#f9fafb' : 'rgba(255, 255, 255, 0.04)',
+                  background: isLight ? '#F0EDE6' : 'rgba(255, 255, 255, 0.04)',
+                  border: `1px solid ${c.cardBorder}`,
                   borderRadius: 12,
                   padding: '16px',
                   marginBottom: 12,
-                  transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)',
+                  transition: 'background-color 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
                 }}
                 onMouseEnter={(e) => {
-                  e.currentTarget.style.background = isLight ? '#f3f4f6' : 'rgba(255, 255, 255, 0.08)';
+                  e.currentTarget.style.background = isLight ? '#E7E3DA' : 'rgba(255, 255, 255, 0.08)';
                 }}
                 onMouseLeave={(e) => {
-                  e.currentTarget.style.background = isLight ? '#f9fafb' : 'rgba(255, 255, 255, 0.04)';
+                  e.currentTarget.style.background = isLight ? '#F0EDE6' : 'rgba(255, 255, 255, 0.04)';
                 }}
               >
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
                   <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
                     {item.is_pinned === 1 && (
                       <div style={{
-                        background: isLight ? 'rgba(24, 24, 27, 0.06)' : 'rgba(250, 250, 250, 0.1)',
-                        color: isLight ? '#18181b' : '#fafafa',
-                        border: isLight ? '1px solid rgba(24, 24, 27, 0.12)' : '1px solid rgba(250, 250, 250, 0.18)',
+                        background: c.activeBg,
+                        color: c.link,
+                        border: `1px solid ${c.activeBorder}`,
                         fontSize: 12,
                         padding: '2px 6px', borderRadius: 4, marginTop: 2, whiteSpace: 'nowrap',
                         flexShrink: 0
@@ -4249,6 +4272,13 @@ const ModelMarketplace: React.FC = () => {
   return (
     <>
       <style>{`
+        .mp-warm-paper {
+          --laiai-mark-a: ${isLight ? '#D97757' : '#F1B397'};
+          --laiai-mark-b: ${isLight ? '#C96442' : '#DC7A54'};
+          --laiai-mark-c: ${isLight ? '#B5502E' : '#C96442'};
+          --laiai-mark-d: ${isLight ? '#8F3D22' : '#A34D30'};
+          --laiai-mark-glint: ${isLight ? '#FAF9F5' : '#1B1A18'};
+        }
         .mp-top-nav-glass.ant-layout-header {
           line-height: inherit;
           -webkit-backdrop-filter: ${isLight ? 'blur(16px)' : 'blur(18px) saturate(180%)'} !important;
@@ -4258,31 +4288,31 @@ const ModelMarketplace: React.FC = () => {
         .mp-search .ant-input-affix-wrapper:hover, .mp-search .ant-input-affix-wrapper:focus-within { border-color: ${c.focusBorder} !important; }
         .mp-search .ant-input { background: transparent !important; color: ${c.text2} !important; }
         .mp-models-page { width: 100%; max-width: ${MP_GRID_MAX_WIDTH}px; margin-left: auto; margin-right: auto; }
-        .mp-card { border: 1px solid ${c.cardBorder}; border-radius: 5px; padding: 15px; cursor: pointer; transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1); background: ${c.cardBg}; position: relative; font-size: 14px; font-weight: 400; }
+        .mp-card { border: 1px solid ${c.cardBorder}; border-radius: 5px; padding: 15px; cursor: pointer; transition: border-color 0.22s cubic-bezier(0.4, 0, 0.2, 1), background-color 0.22s cubic-bezier(0.4, 0, 0.2, 1), transform 0.22s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.22s cubic-bezier(0.4, 0, 0.2, 1); background: ${c.cardBg}; position: relative; font-size: 14px; font-weight: 400; }
         .mp-card h3 { font-size: 14px; font-weight: 400; }
-        .mp-card:hover { border-color: ${isLight ? '#999999' : '#444448'} !important; background: ${c.cardHoverBg}; transform: translateY(-4px); box-shadow: 0 12px 30px ${c.shadow}; }
+        .mp-card:hover { border-color: ${c.activeBorder} !important; background: ${c.cardHoverBg}; transform: translateY(-4px); box-shadow: 0 12px 30px ${c.shadow}; }
         .mp-card-icon { width: 36px; height: 36px; border-radius: 5px; display: flex; align-items: center; justify-content: center; font-size: 16px; flex-shrink: 0; }
         .mp-card-logo {
           width: 48px;
           height: 48px;
           border-radius: 5px;
-          background: ${isLight ? '#ffffff' : 'rgba(255, 255, 255, 0.05)'};
-          border: 1px solid ${isLight ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.08)'};
-          box-shadow: ${isLight ? '0 1px 3px rgba(0, 0, 0, 0.04)' : '0 2px 6px rgba(0, 0, 0, 0.2)'};
+          background: ${isLight ? '#FAF9F5' : '#1B1A18'};
+          border: 1px solid ${c.cardBorder};
+          box-shadow: ${isLight ? '0 1px 3px rgba(20, 20, 19, 0.04)' : '0 2px 6px rgba(0, 0, 0, 0.22)'};
           display: flex;
           align-items: center;
           justify-content: center;
           flex-shrink: 0;
           overflow: hidden;
-          transition: all 0.2s ease;
+          transition: border-color 0.2s ease, background-color 0.2s ease;
         }
-        .mp-new-badge { font-size: 11px; font-weight: 600; line-height: 18px; padding: 1px 8px; border-radius: 8px; background: ${isLight ? '#18181b' : '#fafafa'}; color: ${isLight ? '#fafafa' : '#18181b'}; flex-shrink: 0; }
+        .mp-new-badge { font-size: 11px; font-weight: 600; line-height: 18px; padding: 1px 8px; border-radius: 8px; background: ${c.accent}; color: #ffffff; flex-shrink: 0; }
         @keyframes mp-skel-shimmer {
           0% { background-position: 100% 0; }
           100% { background-position: -100% 0; }
         }
         .mp-skel {
-          background-image: linear-gradient(90deg, ${isLight ? '#ececef 25%, #f7f7f8 50%, #ececef 75%' : 'rgba(255,255,255,0.05) 25%, rgba(255,255,255,0.10) 50%, rgba(255,255,255,0.05) 75%'});
+          background-image: linear-gradient(90deg, ${isLight ? '#EFECE5 25%, #F8F6F1 50%, #EFECE5 75%' : 'rgba(255,255,255,0.05) 25%, rgba(255,255,255,0.10) 50%, rgba(255,255,255,0.05) 75%'});
           background-size: 200% 100%;
           animation: mp-skel-shimmer 1.15s ease-in-out infinite;
         }
@@ -4303,11 +4333,11 @@ const ModelMarketplace: React.FC = () => {
         .mp-sidebar-content::-webkit-scrollbar { width: 4px; }
         .mp-sidebar-content::-webkit-scrollbar-thumb { background: ${c.scrollThumb}; border-radius: 4px; }
         .mp-sidebar-title { font-size: 11px; font-weight: 600; color: ${c.text3}; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 12px; padding: 0 20px; }
-        .mp-sidebar-item { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px; margin: 4px 8px; border-radius: 8px; border: 1px solid transparent; cursor: pointer; transition: background-color 0.12s, color 0.12s, border-color 0.12s; font-size: 13.5px; color: ${isLight ? '#52525b' : 'rgba(255, 255, 255, 0.65)'}; }
-        .mp-sidebar-item:hover { background: ${isLight ? 'rgba(0, 0, 0, 0.04)' : 'rgba(255, 255, 255, 0.08)'}; color: ${isLight ? '#18181b' : '#ffffff'}; }
-        .mp-sidebar-item:active { background: ${isLight ? 'rgba(0, 0, 0, 0.1)' : 'rgba(255, 255, 255, 0.16)'}; }
-        .mp-sidebar-item.active { background: ${isLight ? 'rgba(0, 0, 0, 0.06)' : 'rgba(255, 255, 255, 0.06)'} !important; border-color: ${isLight ? 'rgba(0, 0, 0, 0.12)' : 'rgba(255, 255, 255, 0.16) rgba(255, 255, 255, 0.1) rgba(255, 255, 255, 0.1)'}; box-shadow: ${isLight ? '0 1px 2px rgba(0, 0, 0, 0.04)' : 'inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 1px 2px rgba(0, 0, 0, 0.24)'}; color: ${isLight ? '#18181b' : '#ffffff'} !important; font-weight: 500; }
-        .mp-sidebar-item.active .mp-sidebar-count { color: ${isLight ? 'rgba(0,0,0,0.65)' : 'rgba(255,255,255,0.85)'}; }
+        .mp-sidebar-item { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px; margin: 4px 8px; border-radius: 8px; border: 1px solid transparent; cursor: pointer; transition: background-color 0.14s, color 0.14s, border-color 0.14s; font-size: 13.5px; color: ${c.sidebarText}; }
+        .mp-sidebar-item:hover { background: ${c.hoverBg}; color: ${c.text1}; }
+        .mp-sidebar-item:active { background: ${c.activeBg}; }
+        .mp-sidebar-item.active { background: ${c.activeBg} !important; border-color: ${c.activeBorder}; color: ${c.active} !important; font-weight: 600; }
+        .mp-sidebar-item.active .mp-sidebar-count { color: ${c.active}; }
         .mp-sidebar-count { margin-left: auto; font-size: 12px; color: ${c.textMuted}; font-weight: 500; }
         .mp-sidebar-divider { height: 1px; background: ${c.cardBorder}; margin: 20px 8px; }
         
@@ -4333,7 +4363,7 @@ const ModelMarketplace: React.FC = () => {
         }
       `}</style>
 
-      <Layout style={{ height: '100vh', overflow: 'hidden', background: c.bg }}>
+      <Layout className="mp-warm-paper" style={{ height: '100vh', overflow: 'hidden', background: c.bg }}>
         <Sider
           trigger={null}
           collapsible
@@ -4343,7 +4373,7 @@ const ModelMarketplace: React.FC = () => {
           collapsedWidth={screens.xs ? 0 : 68}
           style={{
             boxShadow: 'none',
-            borderRight: isLight ? '1px solid #e4e4e7' : '1px solid #1f1f23',
+            borderRight: `1px solid ${c.cardBorder}`,
             zIndex: screens.xs ? 1050 : 10,
             position: screens.xs ? 'fixed' : 'relative',
             height: '100%',
@@ -4356,7 +4386,7 @@ const ModelMarketplace: React.FC = () => {
           className="custom-sider"
         >
           <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
-            {/* Logo Area：展开态固定宽度裁切 + 与图标轨交叉淡入，避免文字挤压 */}
+            {/* Logo Area：展开态固定宽度裁切 + 与图标轨交叉淡入，同步暖陶土品牌色 */}
             <div
               style={{
                 height: screens.xs ? 48 : 56,
@@ -4365,7 +4395,7 @@ const ModelMarketplace: React.FC = () => {
                 alignItems: 'center',
                 justifyContent: 'center',
                 padding: '0 8px',
-                borderBottom: isLight ? '1px solid #e4e4e7' : '1px solid #1f1f23',
+                borderBottom: `1px solid ${c.cardBorder}`,
                 cursor: 'pointer',
                 overflow: 'hidden',
                 flexShrink: 0,
@@ -4376,7 +4406,7 @@ const ModelMarketplace: React.FC = () => {
                 style={{
                   display: 'flex',
                   alignItems: 'center',
-                  gap: 6,
+                  gap: 8,
                   justifyContent: 'center',
                   width: 224,
                   minWidth: 224,
@@ -4389,18 +4419,17 @@ const ModelMarketplace: React.FC = () => {
                 }}
               >
                 {siteLogo ? (
-                  <img src={siteLogo} alt="logo" style={{ width: 20, height: 20, objectFit: 'contain', flexShrink: 0 }} />
+                  <img src={siteLogo} alt="logo" style={{ width: 22, height: 22, objectFit: 'contain', flexShrink: 0 }} />
                 ) : (
-                  <div className="flex items-center justify-center w-5 h-5 rounded bg-primary text-primary-foreground flex-shrink-0">
-                    <Terminal className="w-3 h-3" />
-                  </div>
+                  <LaiaiBrandMark size={22} />
                 )}
                 <div
                   style={{
-                    color: isLight ? '#1f2937' : '#fff',
+                    color: c.link,
                     margin: 0,
                     fontSize: siteName.length > 14 ? 12 : siteName.length > 10 ? 13 : siteName.length > 6 ? 14 : 16,
                     fontWeight: 700,
+                    letterSpacing: '-0.02em',
                     lineHeight: 1.2,
                     whiteSpace: 'nowrap',
                     overflow: 'hidden',
@@ -4430,9 +4459,7 @@ const ModelMarketplace: React.FC = () => {
                   {siteLogo ? (
                     <img src={siteLogo} alt="logo" style={{ width: 24, height: 24, objectFit: 'contain' }} />
                   ) : (
-                    <div className="flex items-center justify-center w-6 h-6 rounded-md bg-primary text-primary-foreground">
-                      <Terminal className="w-3.5 h-3.5" />
-                    </div>
+                    <LaiaiBrandMark size={24} />
                   )}
                 </div>
               )}
@@ -4520,7 +4547,7 @@ const ModelMarketplace: React.FC = () => {
               right: 0,
               zIndex: 100,
               padding: '0 12px',
-              background: isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(0, 0, 0, 0.48)',
+              background: isLight ? 'rgba(253, 252, 249, 0.88)' : 'rgba(27, 26, 24, 0.82)',
               backdropFilter: isLight ? 'blur(16px)' : 'blur(18px) saturate(180%)',
               WebkitBackdropFilter: isLight ? 'blur(16px)' : 'blur(18px) saturate(180%)',
               height: screens.xs ? 48 : 56,
@@ -4529,9 +4556,7 @@ const ModelMarketplace: React.FC = () => {
               alignItems: 'center',
               justifyContent: 'space-between',
               paddingRight: screens.xs ? 8 : 24,
-              borderBottom: isLight
-                ? '1px solid rgba(0, 0, 0, 0.08)'
-                : '1px solid rgba(255, 255, 255, 0.08)',
+              borderBottom: `1px solid ${c.cardBorder}`,
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', minWidth: 0, flexShrink: 1, overflow: 'hidden' }}>
@@ -4545,7 +4570,7 @@ const ModelMarketplace: React.FC = () => {
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  color: themeMode === 'light' ? '#71717a' : '#a1a1aa',
+                  color: c.text2,
                   borderRadius: 6,
                   flexShrink: 0
                 }}
@@ -4555,7 +4580,7 @@ const ModelMarketplace: React.FC = () => {
                   style={{
                     display: 'flex',
                     alignItems: 'center',
-                    gap: 6,
+                    gap: 7,
                     marginLeft: 6,
                     minWidth: 0,
                     overflow: 'hidden',
@@ -4564,17 +4589,16 @@ const ModelMarketplace: React.FC = () => {
                   onClick={() => navigate(user ? '/dashboard' : '/home')}
                 >
                   {siteLogo ? (
-                    <img src={siteLogo} alt="logo" style={{ width: 18, height: 18, objectFit: 'contain', flexShrink: 0 }} />
+                    <img src={siteLogo} alt="logo" style={{ width: 20, height: 20, objectFit: 'contain', flexShrink: 0 }} />
                   ) : (
-                    <div className="flex items-center justify-center w-4.5 h-4.5 rounded bg-primary text-primary-foreground flex-shrink-0">
-                      <Terminal className="w-3 h-3" />
-                    </div>
+                    <LaiaiBrandMark size={20} />
                   )}
                   <span
                     style={{
-                      color: c.text1,
-                      fontSize: siteName.length > 14 ? 11 : siteName.length > 10 ? 12 : 13,
-                      fontWeight: 600,
+                      color: c.link,
+                      fontSize: siteName.length > 14 ? 11 : siteName.length > 10 ? 12 : 14,
+                      fontWeight: 700,
+                      letterSpacing: '-0.02em',
                       whiteSpace: 'nowrap',
                       overflow: 'hidden',
                       textOverflow: 'ellipsis',
@@ -4703,8 +4727,8 @@ const ModelMarketplace: React.FC = () => {
                   will-change: transform, width, height, border-radius, opacity;
                   background: ${
                     themeMode === 'light'
-                      ? 'rgba(0, 0, 0, 0.075)'
-                      : 'rgba(255, 255, 255, 0.085)'
+                      ? 'rgba(201, 100, 66, 0.09)'
+                      : 'rgba(220, 122, 84, 0.14)'
                   };
                   backdrop-filter: blur(10px) saturate(150%);
                   -webkit-backdrop-filter: blur(10px) saturate(150%);
@@ -4761,7 +4785,7 @@ const ModelMarketplace: React.FC = () => {
                       </svg>
                     }
                     style={{
-                      color: themeMode === 'light' ? '#1f2937' : '#fff',
+                      color: c.text1,
                       gap: 4,
                       fontSize: 14,
                       fontWeight: 500,
@@ -4798,10 +4822,10 @@ const ModelMarketplace: React.FC = () => {
                       </svg>
                     }
                     style={{
-                      color: themeMode === 'light' ? '#1f2937' : '#fff',
+                      color: c.link,
                       gap: 4,
                       fontSize: 14,
-                      fontWeight: 500,
+                      fontWeight: 600,
                       height: screens.xs ? 34 : 40,
                       width: screens.xs ? 34 : undefined,
                       padding: screens.xs ? 0 : '0 10px 0 7px',
@@ -4841,7 +4865,7 @@ const ModelMarketplace: React.FC = () => {
                       </svg>
                     }
                     style={{
-                      color: themeMode === 'light' ? '#1f2937' : '#fff',
+                      color: c.text1,
                       gap: 4,
                       fontSize: 14,
                       fontWeight: 500,
@@ -4868,7 +4892,7 @@ const ModelMarketplace: React.FC = () => {
                       type="text"
                       href="/home/partners"
                       style={{
-                        color: themeMode === 'light' ? '#1f2937' : '#fff',
+                        color: c.text1,
                         fontSize: 14,
                         fontWeight: 500,
                         height: 40,
@@ -4887,7 +4911,7 @@ const ModelMarketplace: React.FC = () => {
                       type="text"
                       href="/home/about"
                       style={{
-                        color: themeMode === 'light' ? '#1f2937' : '#fff',
+                        color: c.text1,
                         fontSize: 14,
                         fontWeight: 500,
                         height: 40,
@@ -4906,7 +4930,7 @@ const ModelMarketplace: React.FC = () => {
                       type="text"
                       href="/home/contact"
                       style={{
-                        color: themeMode === 'light' ? '#1f2937' : '#fff',
+                        color: c.text1,
                         fontSize: 14,
                         fontWeight: 500,
                         height: 40,
@@ -4929,8 +4953,8 @@ const ModelMarketplace: React.FC = () => {
                 <Tooltip
                   title={themeMode === 'light' ? _t('header.switch_dark_mode', '切换暗色模式') : _t('header.switch_light_mode', '切换亮色模式')}
                   placement="bottom"
-                  color={themeMode === 'light' ? '#fff' : '#2b2b2b'}
-                  styles={{ container: { color: themeMode === 'light' ? '#1f2937' : '#fff' } }}
+                  color={isLight ? '#FDFCF9' : '#242320'}
+                  styles={{ container: { color: c.text1 } }}
                 >
                   <Button
                     type="text"
@@ -4950,7 +4974,7 @@ const ModelMarketplace: React.FC = () => {
                           </svg>
                         )
                     }
-                    style={{ color: themeMode === 'light' ? '#1f2937' : '#fff', width: screens.xs ? 34 : 40, height: screens.xs ? 34 : 40, padding: 0 }}
+                    style={{ color: c.text1, width: screens.xs ? 34 : 40, height: screens.xs ? 34 : 40, padding: 0 }}
                   />
                 </Tooltip>
               )}
@@ -4967,7 +4991,7 @@ const ModelMarketplace: React.FC = () => {
                         <ellipse cx="12" cy="12" rx="3.5" ry="8.5" stroke={themeMode === 'light' ? '#b0b0b0' : '#555555'} strokeWidth="2" />
                       </svg>
                     }
-                    style={{ color: themeMode === 'light' ? '#1f2937' : '#fff', width: screens.xs ? 34 : 40, height: screens.xs ? 34 : 40, padding: 0 }}
+                    style={{ color: c.text1, width: screens.xs ? 34 : 40, height: screens.xs ? 34 : 40, padding: 0 }}
                   />
                 </Dropdown>
               )}
@@ -4986,8 +5010,8 @@ const ModelMarketplace: React.FC = () => {
                 <Tooltip
                   title={_t('header.notifications', '通知')}
                   placement="bottom"
-                  color={themeMode === 'light' ? '#fff' : '#2b2b2b'}
-                  styles={{ container: { color: themeMode === 'light' ? '#1f2937' : '#fff' } }}
+                  color={isLight ? '#FDFCF9' : '#242320'}
+                  styles={{ container: { color: c.text1 } }}
                 >
                   <Badge count={unreadCount} overflowCount={99} offset={[-4, 4]} className="header-badge">
                     <Button
@@ -5005,7 +5029,7 @@ const ModelMarketplace: React.FC = () => {
                           <path d="M10 19a2 2 0 004 0" stroke={themeMode === 'light' ? '#b0b0b0' : '#555555'} strokeWidth="2.5" strokeLinecap="round" />
                         </svg>
                       }
-                      style={{ color: themeMode === 'light' ? '#1f2937' : '#fff', width: screens.xs ? 34 : 40, height: screens.xs ? 34 : 40, padding: 0 }}
+                      style={{ color: c.text1, width: screens.xs ? 34 : 40, height: screens.xs ? 34 : 40, padding: 0 }}
                       onClick={() => {
                         setUnreadCount(0);
                       }}
@@ -5273,7 +5297,7 @@ const ModelMarketplace: React.FC = () => {
                       size="small"
                       styles={{
                         label: {
-                          background: isLight ? '#f9fafb' : 'rgba(255,255,255,0.02)',
+                          background: isLight ? '#F0EDE6' : '#2B2925',
                           color: c.text3,
                           width: screens.xs ? 85 : 92,
                           minWidth: screens.xs ? 85 : 92,
@@ -5434,7 +5458,7 @@ const ModelMarketplace: React.FC = () => {
                     <div style={{ overflowX: 'auto' }}>
                       <table className="responsive-table" style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: 14, minWidth: 600 }}>
                         <thead>
-                          <tr style={{ background: isLight ? '#fafafa' : 'rgba(255,255,255,0.025)', borderBottom: `1px solid ${c.cardBorder}` }}>
+                          <tr style={{ background: isLight ? '#F0EDE6' : '#2B2925', borderBottom: `1px solid ${c.cardBorder}` }}>
                             <th style={{ padding: '10px 16px', fontWeight: 600, color: c.text3, whiteSpace: 'nowrap', fontSize: 12, textTransform: 'uppercase', letterSpacing: '0.5px' }}>{tp('provider_col', 'Provider')}</th>
                             <th style={{ padding: '10px 16px', fontWeight: 600, color: c.text3, whiteSpace: 'nowrap', fontSize: 12, textTransform: 'uppercase', letterSpacing: '0.5px' }}>{tp('billing_type_col', 'Billing Type')}</th>
                             <th style={{ padding: '10px 16px', fontWeight: 600, color: c.text3, whiteSpace: 'nowrap', fontSize: 12, textTransform: 'uppercase', letterSpacing: '0.5px' }}>{tp('price_details_col', '价格明细')}</th>
@@ -5767,7 +5791,7 @@ const ModelMarketplace: React.FC = () => {
                             whiteSpace: 'nowrap',
                           }}
                         >
-                          <span>{g.display_name || g.name}</span>
+                          <span>{localizedGroupName(g)}</span>
                           <span style={{ fontSize: 11, opacity: 0.78 }}>{g.ratio_num}x</span>
                           <span style={{ fontSize: 11, opacity: 0.65 }}>{gCount}</span>
                         </button>
@@ -5893,9 +5917,9 @@ const ModelMarketplace: React.FC = () => {
                           <span style={{
                             fontSize: 11, fontWeight: 600, lineHeight: '18px',
                             padding: '1px 8px', borderRadius: 8, flexShrink: 0,
-                            background: isLight ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.08)',
-                            color: isLight ? '#374151' : 'rgba(255,255,255,0.82)',
-                            border: isLight ? '1px solid rgba(0,0,0,0.08)' : '1px solid rgba(255,255,255,0.14)',
+                            background: c.panelBg,
+                            color: c.text2,
+                            border: `1px solid ${c.cardBorder}`,
                           }}>
                             {tp('resolution_discount', '分辨率折扣')}
                           </span>
@@ -5904,9 +5928,9 @@ const ModelMarketplace: React.FC = () => {
                           <span style={{
                             fontSize: 11, fontWeight: 500, lineHeight: '18px',
                             padding: '1px 8px', borderRadius: 8, flexShrink: 0,
-                            background: isLight ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.08)',
-                            color: isLight ? '#6b7280' : 'rgba(255,255,255,0.5)',
-                            border: isLight ? '1px solid rgba(0,0,0,0.08)' : '1px solid rgba(255,255,255,0.14)',
+                            background: c.panelBg,
+                            color: c.text3,
+                            border: `1px solid ${c.cardBorder}`,
                           }}>
                             {tp('unavailable', 'Unavailable')}
                           </span>
@@ -6020,7 +6044,7 @@ const ModelMarketplace: React.FC = () => {
                                 flexDirection: 'column',
                                 gap: 8,
                                 paddingTop: 10,
-                                borderTop: `1px solid ${isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.08)'}`,
+                                borderTop: `1px solid ${c.cardBorder}`,
                                 minWidth: 0,
                               }}>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>

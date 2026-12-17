@@ -5,6 +5,7 @@ import {
   Card,
   Descriptions,
   Form,
+  Grid,
   Input,
   Modal,
   Select,
@@ -22,6 +23,7 @@ import useAuthStore from '../../store/auth';
 import useSettingsStore from '../../store/settings';
 import { formatApiDateTime } from '../../utils/timedisplay';
 import { isFullAdminUser, isSupportOnlyUser } from '../../utils/roles';
+import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
 
 interface TicketItem {
   id: number;
@@ -60,6 +62,8 @@ const CATEGORY_LABELS: Record<string, string> = {
 
 export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode }) => {
   const { t } = useTranslation();
+  const screens = Grid.useBreakpoint();
+  const isMobile = Boolean(screens.xs);
   const navigate = useNavigate();
   const user = useAuthStore((s) => s.user);
   const { settings } = useSettingsStore();
@@ -295,11 +299,19 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
           </Space>
         }
       >
-        <Space wrap style={{ marginBottom: 14 }}>
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: isMobile ? 'column' : 'row',
+            flexWrap: 'wrap',
+            gap: 8,
+            marginBottom: 14,
+          }}
+        >
           <Select
             allowClear
             placeholder={t('tickets.filter_status', '工单状态')}
-            style={{ width: 130 }}
+            style={{ width: isMobile ? '100%' : 130 }}
             value={statusFilter}
             onChange={(v) => {
               setStatusFilter(v);
@@ -317,7 +329,7 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
               <Select
                 allowClear
                 placeholder={t('tickets.filter_category', '问题分类')}
-                style={{ width: 150 }}
+                style={{ width: isMobile ? '100%' : 150 }}
                 value={categoryFilter}
                 onChange={(v) => {
                   setCategoryFilter(v);
@@ -329,7 +341,7 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
               <Input.Search
                 allowClear
                 placeholder="工单号 / 主题 / 请求ID / 用户邮箱或UID"
-                style={{ width: 290 }}
+                style={{ width: isMobile ? '100%' : 290 }}
                 value={keyword}
                 onChange={(e) => setKeyword(e.target.value)}
                 onSearch={(v) => {
@@ -339,24 +351,75 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
               />
             </>
           )}
-        </Space>
+        </div>
 
-        <Table
-          loading={loading}
-          rowKey="id"
-          dataSource={tickets}
-          scroll={{ x: 960 }}
-          pagination={{
-            current: page,
-            pageSize: 20,
-            total,
-            onChange: (p) => {
-              setPage(p);
-              void fetchTickets(p, statusFilter, categoryFilter, keyword);
-            },
-          }}
-          columns={columns}
-        />
+        {isMobile ? (
+          <MobileCardList
+            loading={loading}
+            rowKey="id"
+            dataSource={tickets}
+            pagination={{
+              current: page,
+              pageSize: 20,
+              total,
+              onChange: (p) => {
+                setPage(p);
+                void fetchTickets(p, statusFilter, categoryFilter, keyword);
+              },
+            }}
+            renderCard={(row: TicketItem) => {
+              const meta = STATUS_META[row.status] || { color: 'default', label: row.status };
+              return (
+                <MobileCard
+                  title={<Typography.Text code style={{ fontSize: 12 }}>{row.ticket_no}</Typography.Text>}
+                  extra={<Tag color={meta.color}>{meta.label}</Tag>}
+                >
+                  <CardRow label={t('tickets.subject', '主题')}>
+                    <span style={{ wordBreak: 'break-word' }}>{row.subject}</span>
+                  </CardRow>
+                  <CardRow label={t('tickets.category', '分类')}>
+                    <Tag style={{ margin: 0 }}>{CATEGORY_LABELS[row.category] || row.category || 'general'}</Tag>
+                  </CardRow>
+                  {isAdminMode && (
+                    <CardRow label={t('tickets.submitter', '提交用户')}>
+                      <span style={{ wordBreak: 'break-all' }}>
+                        {row.user_email || `UID:${row.user_id}`}
+                        {row.org_name ? ` · ${row.org_name}` : ''}
+                      </span>
+                    </CardRow>
+                  )}
+                  <CardRow label={t('common.updated_at', '更新时间')}>{formatApiDateTime(row.updated_at)}</CardRow>
+                  <CardActions>
+                    <Button
+                      size="small"
+                      icon={canReply ? <MessageOutlined /> : <EyeOutlined />}
+                      onClick={() => openDetail(row)}
+                    >
+                      {canReply ? t('tickets.handle', '查看 / 回复') : t('tickets.view', '查看')}
+                    </Button>
+                  </CardActions>
+                </MobileCard>
+              );
+            }}
+          />
+        ) : (
+          <Table
+            loading={loading}
+            rowKey="id"
+            dataSource={tickets}
+            scroll={{ x: 960 }}
+            pagination={{
+              current: page,
+              pageSize: 20,
+              total,
+              onChange: (p) => {
+                setPage(p);
+                void fetchTickets(p, statusFilter, categoryFilter, keyword);
+              },
+            }}
+            columns={columns}
+          />
+        )}
       </Card>
 
       <Modal
@@ -385,7 +448,7 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
       <Modal
         title={detailTicket ? `${detailTicket.ticket_no} · ${detailTicket.subject}` : '工单详情'}
         open={Boolean(detailTicket)}
-        width={680}
+        width={isMobile ? 'calc(100vw - 24px)' : 680}
         onCancel={() => setDetailTicket(null)}
         footer={
           canReply && detailTicket ? (
@@ -407,7 +470,7 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
       >
         {detailTicket && (
           <Space direction="vertical" size={14} style={{ width: '100%' }}>
-            <Descriptions size="small" bordered column={2}>
+            <Descriptions size="small" bordered column={isMobile ? 1 : 2}>
               <Descriptions.Item label="工单号">{detailTicket.ticket_no}</Descriptions.Item>
               <Descriptions.Item label="状态">
                 <Tag color={(STATUS_META[detailTicket.status] || { color: 'default' }).color}>
@@ -428,7 +491,7 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
                   </Descriptions.Item>
                 </>
               )}
-              <Descriptions.Item label="关联请求/任务 ID" span={2}>
+              <Descriptions.Item label="关联请求/任务 ID" span={isMobile ? 1 : 2}>
                 {detailTicket.related_log_id ? (
                   <Space>
                     <Typography.Text copyable style={{ fontFamily: 'monospace' }}>

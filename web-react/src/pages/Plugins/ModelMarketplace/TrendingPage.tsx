@@ -152,7 +152,7 @@ const HorizontalCarousel: React.FC<HorizontalCarouselProps> = ({ children, isLig
         width: 80,
         zIndex: 15,
         pointerEvents: 'none',
-        background: `linear-gradient(to right, ${isLight ? 'rgba(249, 250, 251, 0.9)' : 'rgba(9, 9, 11, 0.9)'}, transparent)`,
+        background: `linear-gradient(to right, ${isLight ? 'rgba(250, 249, 245, 0.94)' : 'rgba(27, 26, 24, 0.94)'}, transparent)`,
         opacity: showLeftArrow ? 1 : 0,
         transition: 'opacity 0.25s ease'
       }} />
@@ -171,12 +171,12 @@ const HorizontalCarousel: React.FC<HorizontalCarouselProps> = ({ children, isLig
           width: 38,
           height: 76,
           borderRadius: 8,
-          background: isLight ? 'rgba(255, 255, 255, 0.65)' : 'rgba(26, 26, 32, 0.65)',
+          background: isLight ? 'rgba(253, 252, 249, 0.85)' : 'rgba(36, 35, 32, 0.85)',
           backdropFilter: 'blur(12px)',
           WebkitBackdropFilter: 'blur(12px)',
-          color: isLight ? '#334155' : '#a1a1aa',
-          border: 'none',
-          boxShadow: isLight ? '0 6px 20px rgba(0,0,0,0.08)' : '0 8px 24px rgba(0,0,0,0.4)',
+          color: isLight ? '#141413' : '#F9F8F4',
+          border: `1px solid ${isLight ? '#E7E3DA' : 'rgba(255,255,255,0.10)'}`,
+          boxShadow: isLight ? '0 6px 20px rgba(20, 20, 19, 0.08)' : '0 8px 24px rgba(0, 0, 0, 0.4)',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
@@ -218,7 +218,7 @@ const HorizontalCarousel: React.FC<HorizontalCarouselProps> = ({ children, isLig
         width: 80,
         zIndex: 15,
         pointerEvents: 'none',
-        background: `linear-gradient(to left, ${isLight ? 'rgba(249, 250, 251, 0.9)' : 'rgba(9, 9, 11, 0.9)'}, transparent)`,
+        background: `linear-gradient(to left, ${isLight ? 'rgba(250, 249, 245, 0.94)' : 'rgba(27, 26, 24, 0.94)'}, transparent)`,
         opacity: showRightArrow ? 1 : 0,
         transition: 'opacity 0.25s ease'
       }} />
@@ -237,12 +237,12 @@ const HorizontalCarousel: React.FC<HorizontalCarouselProps> = ({ children, isLig
           width: 38,
           height: 76,
           borderRadius: 8,
-          background: isLight ? 'rgba(255, 255, 255, 0.65)' : 'rgba(26, 26, 32, 0.65)',
+          background: isLight ? 'rgba(253, 252, 249, 0.85)' : 'rgba(36, 35, 32, 0.85)',
           backdropFilter: 'blur(12px)',
           WebkitBackdropFilter: 'blur(12px)',
-          color: isLight ? '#334155' : '#a1a1aa',
-          border: 'none',
-          boxShadow: isLight ? '0 6px 20px rgba(0,0,0,0.08)' : '0 8px 24px rgba(0,0,0,0.4)',
+          color: isLight ? '#141413' : '#F9F8F4',
+          border: `1px solid ${isLight ? '#E7E3DA' : 'rgba(255,255,255,0.10)'}`,
+          boxShadow: isLight ? '0 6px 20px rgba(20, 20, 19, 0.08)' : '0 8px 24px rgba(0, 0, 0, 0.4)',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
@@ -737,7 +737,7 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
           <div>
             {/* Model Name */}
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
-              <Text style={{ fontSize: 14, fontWeight: 400, color: isLight ? '#0f172a' : '#fafafa', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              <Text style={{ fontSize: 14, fontWeight: 400, color: isLight ? '#141413' : '#F9F8F4', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {model.name || model.original_id}
               </Text>
             </div>
@@ -747,7 +747,7 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
               ellipsis={{ rows: 2 }} 
               style={{ 
                 fontSize: 14, 
-                color: isLight ? '#475569' : '#a1a1aa', 
+                color: isLight ? 'rgba(20, 20, 19, 0.68)' : 'rgba(249, 248, 244, 0.7)', 
                 marginBottom: 16, 
                 height: 42, 
                 lineHeight: '21px',
@@ -767,9 +767,9 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
                 fontSize: 11,
                 padding: '3px 8px',
                 borderRadius: 5,
-                border: `1px solid ${isLight ? '#e2e8f0' : 'rgba(255,255,255,0.12)'}`,
-                background: isLight ? '#f8fafc' : 'rgba(255,255,255,0.06)',
-                color: isLight ? '#475569' : '#a1a1aa',
+                border: `1px solid ${isLight ? '#E7E3DA' : 'rgba(255,255,255,0.12)'}`,
+                background: isLight ? '#F0EDE6' : 'rgba(255,255,255,0.06)',
+                color: isLight ? 'rgba(20, 20, 19, 0.72)' : 'rgba(249, 248, 244, 0.72)',
                 fontWeight: 500,
                 display: 'inline-flex',
                 alignItems: 'center'
@@ -783,9 +783,9 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
               fontSize: 11,
               padding: '3px 8px',
               borderRadius: 5,
-              border: `1px solid ${isLight ? '#cbd5e1' : 'rgba(255,255,255,0.1)'}`,
+              border: `1px solid ${isLight ? '#E7E3DA' : 'rgba(255,255,255,0.10)'}`,
               background: 'transparent',
-              color: isLight ? '#64748b' : '#a1a1aa',
+              color: isLight ? 'rgba(20, 20, 19, 0.56)' : 'rgba(249, 248, 244, 0.56)',
               fontWeight: 500,
               display: 'inline-flex',
               alignItems: 'center',
@@ -867,8 +867,8 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
                 fontSize: 12, 
                 padding: '3px 10px', 
                 borderRadius: 12, 
-                background: isLight ? '#e0f2fe' : 'rgba(56, 189, 248, 0.15)', 
-                color: isLight ? '#0284c7' : '#38bdf8',
+                background: isLight ? 'rgba(201, 100, 66, 0.11)' : 'rgba(220, 122, 84, 0.16)', 
+                color: isLight ? '#B5502E' : '#E69A78',
                 fontWeight: 600
               }}>
                 {tp('items_count', { count: displayItems.length })}
@@ -907,8 +907,8 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
                 fontSize: 12, 
                 padding: '3px 10px', 
                 borderRadius: 12, 
-                background: isLight ? '#f1f5f9' : 'rgba(255,255,255,0.1)', 
-                color: isLight ? '#475569' : '#a1a1aa',
+                background: isLight ? '#F0EDE6' : 'rgba(255,255,255,0.08)', 
+                color: isLight ? 'rgba(20, 20, 19, 0.72)' : 'rgba(249, 248, 244, 0.74)',
                 fontWeight: 600
               }}>
                 {tp('providers_count', { count: providersToRender.length })}
@@ -932,8 +932,8 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
                   width: 84,
                   height: 96,
                   borderRadius: 5,
-                  background: isLight ? '#ffffff' : '#141417',
-                  border: `1px solid ${isLight ? '#e5e7eb' : '#222226'}`,
+                  background: isLight ? '#FDFCF9' : '#242320',
+                  border: `1px solid ${isLight ? '#E7E3DA' : 'rgba(255,255,255,0.10)'}`,
                   display: 'flex',
                   flexDirection: 'column',
                   alignItems: 'center',
@@ -1006,52 +1006,53 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
         .hero-stagger-3 { animation: heroSlideEnter 0.6s cubic-bezier(0.16, 1, 0.3, 1) 0.16s both; }
         .hero-stagger-4 { animation: heroButtonSlideUp 0.65s cubic-bezier(0.16, 1, 0.3, 1) 0.22s both; }
         .mp-trending-card {
-          border: 1px solid ${isLight ? '#e5e7eb' : 'rgba(255,255,255,0.06)'} !important;
-          background: ${isLight ? '#ffffff' : '#0f0f12'} !important;
+          border: 1px solid ${isLight ? '#E7E3DA' : 'rgba(255,255,255,0.10)'} !important;
+          background: ${isLight ? '#FDFCF9' : '#242320'} !important;
           border-radius: 5px !important;
-          transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+          transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1), border-color 0.2s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.2s cubic-bezier(0.4, 0, 0.2, 1);
           overflow: hidden;
         }
         .mp-trending-card:hover {
           transform: translateY(-4px);
-          box-shadow: 0 16px 40px -8px ${isLight ? 'rgba(0,0,0,0.1)' : 'rgba(0, 0, 0, 0.8)'} !important;
+          border-color: ${isLight ? 'rgba(201, 100, 66, 0.45)' : 'rgba(220, 122, 84, 0.48)'} !important;
+          box-shadow: 0 16px 40px -8px ${isLight ? 'rgba(20, 20, 19, 0.09)' : 'rgba(0, 0, 0, 0.7)'} !important;
         }
         .mp-quick-tag {
-          transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+          transition: border-color 0.2s cubic-bezier(0.4, 0, 0.2, 1), color 0.2s cubic-bezier(0.4, 0, 0.2, 1), background-color 0.2s cubic-bezier(0.4, 0, 0.2, 1);
           cursor: pointer;
         }
         .mp-quick-tag:hover {
-          border-color: ${isLight ? '#2563eb' : 'rgba(255,255,255,0.3)'} !important;
-          color: ${isLight ? '#2563eb' : '#ffffff'} !important;
-          background: ${isLight ? '#eff6ff' : 'rgba(255,255,255,0.05)'} !important;
+          border-color: ${isLight ? 'rgba(201, 100, 66, 0.5)' : 'rgba(220, 122, 84, 0.5)'} !important;
+          color: ${isLight ? '#B5502E' : '#E69A78'} !important;
+          background: ${isLight ? 'rgba(201, 100, 66, 0.10)' : 'rgba(220, 122, 84, 0.16)'} !important;
         }
         .mp-lab-tile {
-          transition: all 0.2s ease;
+          transition: transform 0.2s ease, border-color 0.2s ease, background-color 0.2s ease;
           cursor: pointer;
-          border: 1px solid ${isLight ? '#e5e7eb' : 'rgba(255,255,255,0.06)'} !important;
+          border: 1px solid ${isLight ? '#E7E3DA' : 'rgba(255,255,255,0.10)'} !important;
           border-radius: 5px !important;
-          background: ${isLight ? '#ffffff' : '#0f0f12'} !important;
+          background: ${isLight ? '#FDFCF9' : '#242320'} !important;
         }
         .mp-lab-tile:hover {
           transform: translateY(-2px);
-          border-color: ${isLight ? '#cbd5e1' : 'rgba(255,255,255,0.2)'} !important;
-          background: ${isLight ? '#ffffff' : '#18181b'} !important;
+          border-color: ${isLight ? 'rgba(201, 100, 66, 0.45)' : 'rgba(220, 122, 84, 0.48)'} !important;
+          background: ${isLight ? '#FAF9F5' : '#2B2925'} !important;
         }
         .mp-lab-tile-card {
-          transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+          transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1), border-color 0.2s cubic-bezier(0.4, 0, 0.2, 1), background-color 0.2s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.2s cubic-bezier(0.4, 0, 0.2, 1);
           cursor: pointer;
-          border: 1px solid ${isLight ? '#e5e7eb' : 'rgba(255,255,255,0.08)'} !important;
+          border: 1px solid ${isLight ? '#E7E3DA' : 'rgba(255,255,255,0.10)'} !important;
           border-radius: 5px !important;
-          background: ${isLight ? '#ffffff' : '#141417'} !important;
+          background: ${isLight ? '#FDFCF9' : '#242320'} !important;
         }
         .mp-lab-tile-card:hover {
           transform: translateY(-3px);
-          border-color: ${isLight ? '#cbd5e1' : 'rgba(255,255,255,0.25)'} !important;
-          background: ${isLight ? '#ffffff' : '#1c1c20'} !important;
-          box-shadow: 0 8px 24px ${isLight ? 'rgba(0,0,0,0.06)' : 'rgba(0,0,0,0.5)'} !important;
+          border-color: ${isLight ? 'rgba(201, 100, 66, 0.48)' : 'rgba(220, 122, 84, 0.5)'} !important;
+          background: ${isLight ? '#FAF9F5' : '#2B2925'} !important;
+          box-shadow: 0 8px 24px ${isLight ? 'rgba(20, 20, 19, 0.06)' : 'rgba(0,0,0,0.45)'} !important;
         }
         .mp-lab-tile-card:hover span {
-          color: ${isLight ? '#0f172a' : '#ffffff'} !important;
+          color: ${isLight ? '#B5502E' : '#E69A78'} !important;
         }
         .mp-search-container .ant-input,
         .mp-search-container .ant-input:focus,
@@ -1087,12 +1088,12 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
           minHeight: '420px',
           padding: '44px 48px 32px 48px',
           background: isLight 
-            ? 'linear-gradient(180deg, #f8fafc 0%, #ffffff 100%)' 
-            : 'radial-gradient(ellipse at top, #1c1c24 0%, #000000 70%)',
+            ? 'linear-gradient(180deg, #FAF9F5 0%, #FDFCF9 100%)' 
+            : 'radial-gradient(ellipse at top, #282420 0%, #1B1A18 70%)',
           display: 'flex',
           flexDirection: 'column',
           justifyContent: 'space-between',
-          borderBottom: `1px solid ${isLight ? '#e2e8f0' : 'rgba(255,255,255,0.05)'}`,
+          borderBottom: `1px solid ${isLight ? '#E7E3DA' : 'rgba(255,255,255,0.10)'}`,
           overflow: 'hidden',
           boxSizing: 'border-box'
         }}
@@ -1105,8 +1106,8 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
 
           // Opaque base background so previous slide background images NEVER leak through
           const opaqueBaseBg = isLight 
-            ? 'linear-gradient(180deg, #f8fafc 0%, #ffffff 100%)' 
-            : 'linear-gradient(180deg, #111116 0%, #09090b 100%)';
+            ? 'linear-gradient(180deg, #FAF9F5 0%, #FDFCF9 100%)' 
+            : 'linear-gradient(180deg, #24221F 0%, #1B1A18 100%)';
 
           // Rich themed gradient overlay per slide (6 distinct themes)
           const themeGradients = [
@@ -1231,9 +1232,9 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
                   fontSize: 11,
                   padding: '3px 10px',
                   borderRadius: 5,
-                  background: isLight ? '#f1f5f9' : 'rgba(255,255,255,0.1)',
-                  border: `1px solid ${isLight ? '#e2e8f0' : 'rgba(255,255,255,0.05)'}`,
-                  color: isLight ? '#0f172a' : '#ffffff',
+                  background: isLight ? '#F0EDE6' : 'rgba(255,255,255,0.08)',
+                  border: `1px solid ${isLight ? '#E7E3DA' : 'rgba(255,255,255,0.10)'}`,
+                  color: isLight ? '#141413' : '#F9F8F4',
                   fontWeight: 500,
                   display: 'inline-flex',
                   alignItems: 'center',
@@ -1243,7 +1244,7 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
                   {badgeCategory}
                 </span>
                 {modelDisplayName && (
-                  <Text style={{ fontSize: 13, color: isLight ? '#64748b' : '#a1a1aa', fontWeight: 500 }}>{modelDisplayName}</Text>
+                  <Text style={{ fontSize: 13, color: isLight ? 'rgba(20, 20, 19, 0.58)' : 'rgba(249, 248, 244, 0.6)', fontWeight: 500 }}>{modelDisplayName}</Text>
                 )}
               </div>
             );
@@ -1252,7 +1253,7 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
           {/* Large Title */}
           <div className="hero-stagger-2" style={{ marginBottom: 12, display: 'flex', alignItems: 'flex-start' }}>
             <Title level={1} style={{ 
-              color: isLight ? '#0f172a' : '#ffffff', 
+              color: isLight ? '#141413' : '#F9F8F4', 
               fontSize: '38px', 
               fontWeight: 700, 
               margin: 0, 
@@ -1271,7 +1272,7 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
           {/* Subtitle */}
           <div className="hero-stagger-3" style={{ marginBottom: 32, display: 'flex', alignItems: 'flex-start' }}>
             <Paragraph style={{ 
-              color: isLight ? '#475569' : '#a1a1aa', 
+              color: isLight ? 'rgba(20, 20, 19, 0.7)' : 'rgba(249, 248, 244, 0.7)', 
               fontSize: '15px', 
               lineHeight: '1.5', 
               margin: 0,
@@ -1304,11 +1305,11 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
                   padding: '0 24px', 
                   fontSize: 14, 
                   fontWeight: 600, 
-                  borderRadius: 5,
-                  background: isLight ? '#0f172a' : '#ffffff',
-                  color: isLight ? '#ffffff' : '#000000',
+                  borderRadius: 9999,
+                  background: isLight ? '#C96442' : '#DC7A54',
+                  color: '#ffffff',
                   border: 'none',
-                  boxShadow: '0 4px 14px 0 rgba(0,0,0,0.1)'
+                  boxShadow: '0 4px 14px 0 rgba(201, 100, 66, 0.25)'
                 }}
               >
                 {tp('try_now', '立即体验')}
@@ -1322,10 +1323,10 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
                     padding: '0 20px', 
                     fontSize: 14, 
                     fontWeight: 500, 
-                    borderRadius: 5, 
-                    background: isLight ? 'transparent' : 'rgba(255,255,255,0.05)', 
-                    color: isLight ? '#475569' : '#e2e8f0', 
-                    border: `1px solid ${isLight ? '#cbd5e1' : 'rgba(255,255,255,0.15)'}` 
+                    borderRadius: 9999, 
+                    background: isLight ? '#F0EDE6' : 'rgba(255,255,255,0.06)', 
+                    color: isLight ? '#141413' : '#F9F8F4', 
+                    border: `1px solid ${isLight ? '#E7E3DA' : 'rgba(255,255,255,0.14)'}` 
                   }}
                 >
                   {tp('view_docs', '查看文档')}
@@ -1462,14 +1463,14 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
               alignItems: 'center', 
               gap: 12, 
               padding: '6px 8px 6px 16px', 
-              background: isLight ? '#ffffff' : '#0e0e11', 
-              border: `1px solid ${isLight ? '#cbd5e1' : 'rgba(255,255,255,0.08)'}`, 
-              borderRadius: 5,
-              boxShadow: isLight ? '0 2px 8px rgba(0,0,0,0.02)' : '0 4px 20px rgba(0,0,0,0.3)',
-              transition: 'all 0.2s ease'
+              background: isLight ? '#FDFCF9' : '#242320', 
+              border: `1px solid ${isLight ? '#E7E3DA' : 'rgba(255,255,255,0.10)'}`, 
+              borderRadius: 8,
+              boxShadow: isLight ? '0 2px 8px rgba(20,20,19,0.03)' : '0 4px 20px rgba(0,0,0,0.3)',
+              transition: 'border-color 0.2s ease, background-color 0.2s ease'
             }}
           >
-            <SearchOutlined style={{ color: isLight ? '#94a3b8' : '#71717a', fontSize: 18 }} />
+            <SearchOutlined style={{ color: isLight ? 'rgba(20,20,19,0.45)' : 'rgba(249,248,244,0.45)', fontSize: 18 }} />
             <Input 
               placeholder={tp('search_placeholder_trending')}
               value={searchQuery}
@@ -1495,10 +1496,10 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
               style={{
                 height: 38,
                 padding: '0 20px',
-                borderRadius: 5,
-                background: isLight ? '#f1f5f9' : 'rgba(255,255,255,0.05)',
-                color: isLight ? '#0f172a' : '#ffffff',
-                border: `1px solid ${isLight ? '#cbd5e1' : 'rgba(255,255,255,0.12)'}`,
+                borderRadius: 6,
+                background: isLight ? '#F0EDE6' : 'rgba(255,255,255,0.06)',
+                color: isLight ? '#141413' : '#F9F8F4',
+                border: `1px solid ${isLight ? '#E7E3DA' : 'rgba(255,255,255,0.12)'}`,
                 fontWeight: 500,
                 fontSize: 13,
                 whiteSpace: 'nowrap'
@@ -1602,8 +1603,8 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
                   width: 80,
                   height: 102,
                   borderRadius: 5,
-                  background: isLight ? '#ffffff' : '#141417',
-                  border: `1px solid ${isLight ? '#e5e7eb' : 'rgba(255,255,255,0.08)'}`,
+                  background: isLight ? '#FDFCF9' : '#242320',
+                  border: `1px solid ${isLight ? '#E7E3DA' : 'rgba(255,255,255,0.10)'}`,
                   display: 'flex',
                   flexDirection: 'column',
                   alignItems: 'center',
@@ -1637,7 +1638,7 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
                 <Text style={{
                   fontSize: 11,
                   fontWeight: 500,
-                  color: isLight ? '#334155' : '#a1a1aa',
+                  color: isLight ? 'rgba(20, 20, 19, 0.72)' : 'rgba(249, 248, 244, 0.72)',
                   textAlign: 'center',
                   maxWidth: 74,
                   overflow: 'hidden',
@@ -1662,9 +1663,9 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
                 <span style={{ 
                   fontSize: 13, 
                   padding: '2px 10px', 
-                  borderRadius: 5, 
-                  background: isLight ? '#e0f2fe' : 'rgba(56, 189, 248, 0.15)', 
-                  color: isLight ? '#0284c7' : '#38bdf8',
+                  borderRadius: 12, 
+                  background: isLight ? 'rgba(201, 100, 66, 0.11)' : 'rgba(220, 122, 84, 0.16)', 
+                  color: isLight ? '#B5502E' : '#E69A78',
                   fontWeight: 600
                 }}>
                   {tp('items_count', { count: searchResults.length })}
@@ -1693,9 +1694,9 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
               <div style={{
                 padding: '48px 24px',
                 textAlign: 'center',
-                background: isLight ? '#f8fafc' : '#141416',
-                borderRadius: 5,
-                border: `1px solid ${isLight ? '#e2e8f0' : '#222226'}`
+                background: isLight ? '#FDFCF9' : '#242320',
+                borderRadius: 8,
+                border: `1px solid ${isLight ? '#E7E3DA' : 'rgba(255,255,255,0.10)'}`
               }}>
                 <div style={{ fontSize: 40, marginBottom: 12, opacity: 0.6 }}>🔍</div>
                 <Text strong style={{ fontSize: 16, display: 'block', color: c.text1, marginBottom: 8 }}>
@@ -1723,9 +1724,9 @@ const TrendingPage: React.FC<TrendingPageProps> = ({
                   <span style={{ 
                     fontSize: 12, 
                     padding: '3px 10px', 
-                    borderRadius: 5, 
-                    background: isLight ? '#e0f2fe' : 'rgba(56, 189, 248, 0.15)', 
-                    color: isLight ? '#0284c7' : '#38bdf8',
+                    borderRadius: 12, 
+                    background: isLight ? 'rgba(201, 100, 66, 0.11)' : 'rgba(220, 122, 84, 0.16)', 
+                    color: isLight ? '#B5502E' : '#E69A78',
                     fontWeight: 600
                   }}>
                     {tp('items_count', { count: trendingModels.length })}

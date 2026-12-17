@@ -760,7 +760,7 @@ const SystemAbout: React.FC = () => {
     <div className="max-w-6xl mx-auto space-y-4 pb-8 text-foreground">
       <div className="flex flex-wrap items-center justify-between gap-3 pb-3 mb-1 border-b border-border">
         <div className="flex flex-col gap-0.5">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-[13px] font-bold text-foreground leading-tight">系统关于与多角色容器监听</span>
             <Badge variant={isMultiRole ? 'info' : 'outline'}>
               {isMultiRole ? '多角色编排模式' : '全角色单实例 (all)'}

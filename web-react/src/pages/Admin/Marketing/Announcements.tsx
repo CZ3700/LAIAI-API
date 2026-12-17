@@ -22,6 +22,7 @@ import {
   Tooltip,
   Checkbox,
   ColorPicker,
+  Grid,
 } from 'antd';
 import {
   PlusOutlined,
@@ -94,7 +95,7 @@ const FlagExpireRow: React.FC<FlagExpireRowProps> = ({
   const form = Form.useFormInstance();
   const mode = Form.useWatch(modeName, form) as 'permanent' | 'date' | undefined;
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 16, minHeight: 32 }}>
+    <div style={{ display: 'flex', alignItems: 'center', gap: 12, minHeight: 32, flexWrap: 'wrap' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, width: 124, flexShrink: 0 }}>
         <span style={{ fontSize: 13, color: 'var(--ant-color-text)', userSelect: 'none' }}>{label}</span>
         <Form.Item name={switchName} valuePropName="checked" style={{ margin: 0 }}>
@@ -699,6 +700,8 @@ function bannerHex(color?: { cleared?: boolean; toHexString: () => string } | nu
 }
 
 const Announcements: React.FC = () => {
+  const screens = Grid.useBreakpoint();
+  const isMobile = Boolean(screens.xs);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [loading, setLoading] = useState(false);
   const [modalVisible, setModalVisible] = useState(false);
@@ -1093,8 +1096,8 @@ const Announcements: React.FC = () => {
         open={modalVisible}
         onOk={handleSave}
         onCancel={() => setModalVisible(false)}
-        width={1080}
-        destroyOnClose
+        width={isMobile ? 'calc(100vw - 24px)' : 1080}
+        destroyOnHidden
       >
         <Form form={form} layout="vertical">
           <Form.Item name="title" label="通知标题" rules={[{ required: true, message: '请输入标题' }]} style={{ marginBottom: 14 }}>
@@ -1115,7 +1118,7 @@ const Announcements: React.FC = () => {
             style={{ marginBottom: 16 }}
           >
             <Checkbox.Group style={{ width: '100%' }}>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 10 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : 'repeat(2, 1fr)', gap: 10 }}>
                 {availableNoticeModules.map((item) => {
                   const isChecked = selectedModules.includes(item.value);
                   return (

@@ -219,6 +219,8 @@
   "unknown_provider": "Provider",
   "upstream": "Upstream",
   "default_group": "Default Group",
+  "group": "Route Group",
+  "all_groups": "All Groups",
   "more": "more",
   "text_completion_short": "Text Out",
   "image_completion_short": "Image Out",

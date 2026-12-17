@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useParams, useNavigate, useLocation, useSearchParams } from 'react-router-dom';
-import { Card, Table, Typography, Tag, Button, Space, message, Row, Col, Divider, Select, Tooltip, Modal, Input } from 'antd';
+import { Card, Table, Typography, Tag, Button, Space, message, Row, Col, Divider, Select, Tooltip, Modal, Input, Grid } from 'antd';
 import { SyncOutlined, ArrowLeftOutlined, CalculatorOutlined, SettingOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import request from '../../utils/request';
@@ -161,6 +161,8 @@ const getDefaultPayloadTemplate = (category: string, targetType?: string, modelI
 
 const ChannelTest: React.FC = () => {
     const { t } = useTranslation();
+    const screens = Grid.useBreakpoint();
+    const isMobile = !screens.lg;
     const params = useParams<{ id: string }>();
     const id = params.id;
     const navigate = useNavigate();
@@ -473,9 +475,9 @@ const ChannelTest: React.FC = () => {
     };
 
     return (
-        <Card bordered={false} styles={{ body: { padding: 24 } }}>
-            <div style={{ marginBottom: 24, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 16 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <Card bordered={false} styles={{ body: { padding: isMobile ? 12 : 24 } }}>
+            <div style={{ marginBottom: isMobile ? 16 : 24, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                     <Button icon={<ArrowLeftOutlined />} onClick={handleBackAction}>
                         {fromEdit ? '返回编辑' : '返回列表'}
                     </Button>
@@ -786,7 +788,7 @@ const ChannelTest: React.FC = () => {
                 <Col xs={24} lg={12} xl={10}>
                     <Card size="small" title={activeModelLog ? `链路解包跟踪 - ${globalModels[String(displayLogTarget)]?.model_id || displayLogTarget}${displaySubChannelName}` : '链路解包跟踪'}>
                         {!activeModelLog ? (
-                            <div style={{ padding: 40, textAlign: 'center', color: '#666', display: 'flex', flexDirection: 'column', justifyContent: 'center', height: 'calc(100vh - 350px)' }}>
+                            <div style={{ padding: isMobile ? 24 : 40, textAlign: 'center', color: '#666', display: 'flex', flexDirection: 'column', justifyContent: 'center', height: isMobile ? 240 : 'calc(100vh - 350px)' }}>
                                 <div style={{ fontSize: 16, marginBottom: 12 }}>等待查看底层链路</div>
                                 <div>请点击左侧任一模型，或发起拨测，<br/>即可实时显示底层发出与接收的真实 Payload。</div>
                             </div>
@@ -794,10 +796,10 @@ const ChannelTest: React.FC = () => {
                             <div style={{
                                 backgroundColor: '#1e1e1e',
                                 color: '#d4d4d4',
-                                padding: 16,
+                                padding: isMobile ? 12 : 16,
                                 borderRadius: 8,
-                                minHeight: 'calc(100vh - 310px)',
-                                maxHeight: 'calc(100vh - 310px)',
+                                minHeight: isMobile ? 280 : 'calc(100vh - 310px)',
+                                maxHeight: isMobile ? 460 : 'calc(100vh - 310px)',
                                 overflowY: 'auto',
                                 fontFamily: 'monospace',
                                 fontSize: 13,

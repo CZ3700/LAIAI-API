@@ -7,6 +7,7 @@ import {
   Divider,
   Drawer,
   Dropdown,
+  Grid,
   Layout,
   List,
   Menu,
@@ -76,9 +77,11 @@ import {
   resolvePlatformRole,
 } from '../utils/roles';
 import { getSiderMenuTokens, solidAccent } from '../theme/tokens';
+import LaiaiBrandMark from '../components/LaiaiBrandMark';
 import type { Announcement } from '../types';
 
 const { Header, Sider, Content } = Layout;
+const { useBreakpoint } = Grid;
 
 interface OrgOption {
   id: number;
@@ -98,16 +101,33 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
+  const screens = useBreakpoint();
+  const isMobile =
+    typeof screens.md === 'boolean'
+      ? !screens.md
+      : typeof window !== 'undefined' && window.innerWidth < 768;
 
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false,
+  );
   const [orgs, setOrgs] = useState<OrgOption[]>([]);
+
+  useEffect(() => {
+    if (isMobile) {
+      setCollapsed(true);
+    }
+  }, [isMobile, location.pathname]);
+
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [location.pathname, location.search]);
   const [switchingOrg, setSwitchingOrg] = useState(false);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [announceOpen, setAnnounceOpen] = useState(false);
   const [userPopoverOpen, setUserPopoverOpen] = useState(false);
 
   const adminPath = settings?.site?.admin_path || localStorage.getItem('laiai_admin_path') || 'admin';
-  const siteTitle = settings?.site?.title || settings?.site?.name || 'LAIAI';
+  const siteName = settings?.site?.name || 'LAIAI';
   const platRole = resolvePlatformRole(user);
   const isFullAdmin = isFullAdminUser(user);
   const isSupportOnly = isSupportOnlyUser(user);
@@ -386,88 +406,123 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
   );
 
   return (
-    <Layout style={{ minHeight: '100vh', background: antdToken.colorBgLayout }}>
+    <Layout className="laiai-console-shell" style={{ minHeight: '100dvh', background: antdToken.colorBgLayout }}>
       <Sider
+        className="custom-sider"
+        theme={isLight ? 'light' : 'dark'}
         collapsible
         collapsed={collapsed}
         onCollapse={setCollapsed}
         trigger={null}
         width={244}
-        collapsedWidth={68}
+        collapsedWidth={isMobile ? 0 : 68}
         style={{
           background: antdToken.colorBgContainer,
-          borderRight: `1px solid ${antdToken.colorBorderSecondary}`,
-          position: 'sticky',
+          borderRight: isMobile && collapsed ? 'none' : `1px solid ${antdToken.colorBorderSecondary}`,
+          position: isMobile ? 'fixed' : 'sticky',
+          left: 0,
           top: 0,
-          height: '100vh',
-          overflowY: 'auto',
+          bottom: isMobile ? 0 : undefined,
+          height: isMobile ? '100dvh' : '100vh',
+          overflowY: isMobile && collapsed ? 'hidden' : 'auto',
+          zIndex: isMobile ? 1050 : 10,
+          boxShadow: isMobile && !collapsed ? '4px 0 24px rgba(0, 0, 0, 0.22)' : 'none',
         }}
       >
         <div
-          onClick={() => navigate(mode === 'admin' ? `${adminBase}/dashboard` : '/dashboard')}
+          onClick={() => {
+            navigate(mode === 'admin' ? `${adminBase}/dashboard` : '/dashboard');
+            if (isMobile) setCollapsed(true);
+          }}
           style={{
-            height: 60,
+            height: isMobile ? 48 : 60,
             padding: collapsed ? '0 14px' : '0 18px',
             display: 'flex',
             alignItems: 'center',
+            justifyContent: collapsed ? 'center' : 'flex-start',
             gap: 10,
             cursor: 'pointer',
             borderBottom: `1px solid ${antdToken.colorBorderSecondary}`,
           }}
         >
-          <div
-            style={{
-              width: 32,
-              height: 32,
-              borderRadius: 9,
-              background: accent.background,
-              color: accent.color,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontWeight: 700,
-              fontSize: 15,
-              flexShrink: 0,
-            }}
-          >
-            L
-          </div>
+          {settings?.site?.logo ? (
+            <img
+              src={settings.site.logo}
+              alt={siteName}
+              style={{ width: 24, height: 24, objectFit: 'contain', borderRadius: 6, flexShrink: 0 }}
+            />
+          ) : (
+            <LaiaiBrandMark size={24} />
+          )}
           {!collapsed && (
-            <div style={{ minWidth: 0, display: 'flex', alignItems: 'center', gap: 6 }}>
-              <Typography.Text strong ellipsis style={{ fontSize: 15 }}>
-                {siteTitle}
-              </Typography.Text>
-              <Tag color={mode === 'admin' ? 'indigo' : 'default'} style={{ margin: 0, fontSize: 11 }}>
-                {mode === 'admin' ? t('menu.badge_admin', '管理端') : t('menu.badge_console', '控制台')}
-              </Tag>
-            </div>
+            <Typography.Text strong ellipsis style={{ fontSize: 16, fontWeight: 700, letterSpacing: '-0.02em', minWidth: 0 }}>
+              {siteName}
+            </Typography.Text>
           )}
         </div>
 
-        <ConfigProvider theme={{ components: { Menu: siderMenuTokens } }}>
-          <Menu
-            mode="inline"
-            selectedKeys={[selectedKey]}
-            openKeys={collapsed ? undefined : openKeys}
-            onOpenChange={(keys) => setOpenKeys(keys)}
-            items={items}
-            onClick={({ key }) => {
-              if (typeof key === 'string' && key.startsWith('/')) {
-                navigate(key);
-              }
-            }}
-            style={{ borderInlineEnd: 'none', padding: '8px 4px' }}
-          />
-        </ConfigProvider>
+        {isMobile && !collapsed && orgs.length > 1 && (
+          <div style={{ padding: '10px 12px', borderBottom: `1px solid ${antdToken.colorBorderSecondary}` }}>
+            <Select
+              size="small"
+              loading={switchingOrg}
+              value={user?.org_id}
+              onChange={(val) => {
+                void handleSwitchOrg(val);
+              }}
+              style={{ width: '100%' }}
+              suffixIcon={<SwapOutlined />}
+              options={orgs.map((o: any) => ({
+                value: o.org_id ?? o.id,
+                label: o.name,
+              }))}
+            />
+          </div>
+        )}
+
+        <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden' }}>
+          <ConfigProvider theme={{ components: { Menu: siderMenuTokens } }}>
+            <Menu
+              theme={isLight ? 'light' : 'dark'}
+              mode="inline"
+              selectedKeys={[selectedKey]}
+              openKeys={collapsed ? undefined : openKeys}
+              onOpenChange={(keys) => setOpenKeys(keys)}
+              items={items}
+              onClick={({ key }) => {
+                if (typeof key === 'string' && key.startsWith('/')) {
+                  navigate(key);
+                  if (isMobile) setCollapsed(true);
+                }
+              }}
+              style={{ borderInlineEnd: 'none', padding: '8px 4px', background: 'transparent' }}
+            />
+          </ConfigProvider>
+        </div>
       </Sider>
+
+      {isMobile && !collapsed && (
+        <div
+          aria-hidden="true"
+          onClick={() => setCollapsed(true)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0, 0, 0, 0.45)',
+            zIndex: 1040,
+          }}
+        />
+      )}
 
       <Layout style={{ background: antdToken.colorBgLayout, minWidth: 0 }}>
         <Header
+          className="dashboard-top-nav-glass"
           style={{
-            height: 60,
+            height: isMobile ? 48 : 60,
             lineHeight: 'normal',
-            padding: '0 20px',
-            background: antdToken.colorBgContainer,
+            padding: isMobile ? '0 8px 0 10px' : '0 20px',
+            gap: isMobile ? 6 : 12,
+            background: isLight ? 'rgba(255, 255, 255, 0.88)' : 'rgba(18, 18, 20, 0.84)',
             borderBottom: `1px solid ${antdToken.colorBorderSecondary}`,
             display: 'flex',
             alignItems: 'center',
@@ -477,41 +532,101 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
             zIndex: 40,
           }}
         >
-          <Space size={12}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: isMobile ? 6 : 10, minWidth: 0, flexShrink: 1, overflow: 'hidden' }}>
             <Button
               type="text"
+              aria-label={t('menu.toggle_sidebar', '切换侧栏')}
               icon={collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
               onClick={() => setCollapsed((v) => !v)}
+              style={isMobile ? { width: 32, height: 32, padding: 0, flexShrink: 0 } : { flexShrink: 0 }}
             />
-            <Button type="text" icon={<HomeOutlined />} onClick={() => navigate('/home')}>
-              {t('menu.portal_home', '首页')}
-            </Button>
-            <Button type="text" icon={<ShopOutlined />} onClick={() => navigate('/home/models')}>
-              {t('menu.marketplace', '模型广场')}
-            </Button>
-            <Button type="text" icon={<BookOutlined />} onClick={() => navigate('/docs/quickstart/doc0003')}>
-              {t('menu.docs', '接口文档')}
-            </Button>
-            {canAccessAdmin && (
-              <Button
-                type="default"
-                size="small"
-                icon={<ControlOutlined />}
-                onClick={() =>
-                  navigate(mode === 'admin' ? '/dashboard' : defaultAdminEntryPath(adminPath, user))
-                }
+            {isMobile ? (
+              <div
+                role="button"
+                tabIndex={0}
+                onClick={() => navigate(mode === 'admin' ? `${adminBase}/dashboard` : '/dashboard')}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    navigate(mode === 'admin' ? `${adminBase}/dashboard` : '/dashboard');
+                  }
+                }}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  minWidth: 0,
+                  overflow: 'hidden',
+                  cursor: 'pointer',
+                }}
               >
-                {mode === 'admin'
-                  ? t('menu.back_user_console', '用户控制台')
-                  : isSupportOnly
-                    ? t('menu.enter_support_admin', '客服工作台')
-                    : t('menu.enter_admin', '管理后台')}
-              </Button>
+                {settings?.site?.logo ? (
+                  <img
+                    src={settings.site.logo}
+                    alt={siteName}
+                    style={{ width: 20, height: 20, objectFit: 'contain', borderRadius: 4, flexShrink: 0 }}
+                  />
+                ) : (
+                  <LaiaiBrandMark size={20} />
+                )}
+                <Typography.Text strong ellipsis style={{ fontSize: 15, fontWeight: 700, letterSpacing: '-0.02em', minWidth: 0 }}>
+                  {siteName}
+                </Typography.Text>
+              </div>
+            ) : (
+              <Space size={8}>
+                <Button type="text" icon={<HomeOutlined />} onClick={() => navigate('/home')}>
+                  {t('menu.portal_home', '首页')}
+                </Button>
+                <Button type="text" icon={<ShopOutlined />} onClick={() => navigate('/home/models')}>
+                  {t('menu.marketplace', '模型广场')}
+                </Button>
+                <Button type="text" icon={<BookOutlined />} onClick={() => navigate('/docs/quickstart/doc0003')}>
+                  {t('menu.docs', '接口文档')}
+                </Button>
+                {canAccessAdmin && (
+                  <Button
+                    type="default"
+                    size="small"
+                    icon={<ControlOutlined />}
+                    onClick={() =>
+                      navigate(mode === 'admin' ? '/dashboard' : defaultAdminEntryPath(adminPath, user))
+                    }
+                  >
+                    {mode === 'admin'
+                      ? t('menu.back_user_console', '用户控制台')
+                      : isSupportOnly
+                        ? t('menu.enter_support_admin', '客服工作台')
+                        : t('menu.enter_admin', '管理后台')}
+                  </Button>
+                )}
+              </Space>
             )}
-          </Space>
+          </div>
 
-          <Space size={10}>
-            {orgs.length > 1 && (
+          <Space size={isMobile ? 2 : 10} style={{ flexShrink: 0 }}>
+            {isMobile && (
+              <>
+                <Button
+                  type="text"
+                  aria-label={t('menu.marketplace', '模型广场')}
+                  title={t('menu.marketplace', '模型广场')}
+                  icon={<ShopOutlined />}
+                  onClick={() => navigate('/home/models')}
+                  style={{ width: 32, height: 32, padding: 0 }}
+                />
+                <Button
+                  type="text"
+                  aria-label={t('menu.docs', '接口文档')}
+                  title={t('menu.docs', '接口文档')}
+                  icon={<BookOutlined />}
+                  onClick={() => navigate('/docs/quickstart/doc0003')}
+                  style={{ width: 32, height: 32, padding: 0 }}
+                />
+              </>
+            )}
+
+            {!isMobile && orgs.length > 1 && (
               <Select
                 size="small"
                 loading={switchingOrg}
@@ -528,16 +643,33 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
 
             <Tooltip title={t('menu.announcements', '系统公告')}>
               <Badge count={announcements.length} size="small" offset={[-4, 4]}>
-                <Button type="text" icon={<BellOutlined />} onClick={() => setAnnounceOpen(true)} />
+                <Button
+                  type="text"
+                  aria-label={t('menu.announcements', '系统公告')}
+                  icon={<BellOutlined />}
+                  onClick={() => setAnnounceOpen(true)}
+                  style={isMobile ? { width: 32, height: 32, padding: 0 } : undefined}
+                />
               </Badge>
             </Tooltip>
 
             <Tooltip title={isLight ? t('theme.dark', '深色模式') : t('theme.light', '浅色模式')}>
-              <Button type="text" icon={isLight ? <MoonOutlined /> : <SunOutlined />} onClick={toggleTheme} />
+              <Button
+                type="text"
+                aria-label={isLight ? t('theme.dark', '深色模式') : t('theme.light', '浅色模式')}
+                icon={isLight ? <MoonOutlined /> : <SunOutlined />}
+                onClick={toggleTheme}
+                style={isMobile ? { width: 32, height: 32, padding: 0 } : undefined}
+              />
             </Tooltip>
 
             <Dropdown menu={{ items: langMenu, selectable: true, selectedKeys: [activeLangCode] }} placement="bottomRight">
-              <Button type="text" icon={<GlobalOutlined />} />
+              <Button
+                type="text"
+                aria-label={t('header.language', '切换语言')}
+                icon={<GlobalOutlined />}
+                style={isMobile ? { width: 32, height: 32, padding: 0 } : undefined}
+              />
             </Dropdown>
 
             <Popover
@@ -547,7 +679,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
               placement="bottomRight"
               arrow={false}
               content={
-                <div style={{ width: 260, padding: 4 }}>
+                <div style={{ width: 'min(268px, calc(100vw - 24px))', padding: 4 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 12, paddingBottom: 10 }}>
                     <Avatar
                       size={44}
@@ -576,8 +708,47 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
                       </Typography.Text>
                     </div>
                   </div>
+                  {isMobile && orgs.length > 1 && (
+                    <>
+                      <Divider style={{ margin: '4px 0 8px' }} />
+                      <div style={{ padding: '0 4px 6px' }}>
+                        <Typography.Text type="secondary" style={{ fontSize: 11, display: 'block', marginBottom: 4 }}>
+                          {t('menu.current_org', '当前组织')}
+                        </Typography.Text>
+                        <Select
+                          size="small"
+                          loading={switchingOrg}
+                          value={user?.org_id}
+                          onChange={(val) => {
+                            setUserPopoverOpen(false);
+                            void handleSwitchOrg(val);
+                          }}
+                          style={{ width: '100%' }}
+                          suffixIcon={<SwapOutlined />}
+                          options={orgs.map((o: any) => ({
+                            value: o.org_id ?? o.id,
+                            label: o.name,
+                          }))}
+                        />
+                      </div>
+                    </>
+                  )}
                   <Divider style={{ margin: '4px 0 6px' }} />
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    {isMobile && (
+                      <Button
+                        type="text"
+                        block
+                        icon={<HomeOutlined />}
+                        style={{ justifyContent: 'flex-start' }}
+                        onClick={() => {
+                          setUserPopoverOpen(false);
+                          navigate('/home');
+                        }}
+                      >
+                        {t('menu.portal_home', '返回官网首页')}
+                      </Button>
+                    )}
                     <Button
                       type="text"
                       block
@@ -648,13 +819,13 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
                   display: 'inline-flex',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  padding: 3,
+                  padding: isMobile ? 2 : 3,
                   borderRadius: '50%',
                   cursor: 'pointer',
                 }}
               >
                 <Avatar
-                  size={32}
+                  size={isMobile ? 28 : 32}
                   src={user?.avatar || undefined}
                   style={{ backgroundColor: accent.background, color: accent.color, fontWeight: 600, flexShrink: 0 }}
                 >
@@ -665,7 +836,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
           </Space>
         </Header>
 
-        <Content style={{ padding: 20, maxWidth: 1640, width: '100%', margin: '0 auto' }}>
+        <Content style={{ padding: isMobile ? 12 : 20, maxWidth: 1640, width: '100%', minWidth: 0, margin: '0 auto', overflowX: 'hidden' }}>
           <Outlet context={outletCtx} />
         </Content>
       </Layout>
@@ -674,7 +845,8 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
         title={t('menu.announcements', '系统公告')}
         open={announceOpen}
         onClose={() => setAnnounceOpen(false)}
-        width={420}
+        size={420}
+        styles={isMobile ? { wrapper: { width: '100vw', maxWidth: '100vw' } } : undefined}
       >
         <List
           dataSource={announcements}

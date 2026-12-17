@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { Button, Card, Form, Input, InputNumber, Modal, Radio, Select, Space, Switch, Table, Tabs, Tag, Typography, message } from 'antd';
+import { Button, Card, Form, Grid, Input, InputNumber, Modal, Radio, Select, Space, Switch, Table, Tabs, Tag, Typography, message } from 'antd';
 import { DollarOutlined, PlusOutlined, SafetyOutlined, SettingOutlined, TeamOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { coreApi } from '../../utils/request';
 import { useAuthStore } from '../../store/auth';
+import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
 
 const ROLE_COLORS: Record<string, string> = {
   superadmin: 'purple',
@@ -21,6 +22,8 @@ const ROLE_LABELS: Record<string, string> = {
 
 export const UsersOrgsPage: React.FC = () => {
   const { t } = useTranslation();
+  const screens = Grid.useBreakpoint();
+  const isMobile = Boolean(screens.xs);
   const currentUser = useAuthStore((s) => s.user);
   const currentUserId = Number(currentUser?.id || 0);
   const isSuperAdmin =
@@ -228,59 +231,106 @@ export const UsersOrgsPage: React.FC = () => {
           key: 'users', label: t('admin.users', '用户'),
           children: (
             <Space direction="vertical" style={{ width: '100%' }}>
-              <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-                <Input.Search allowClear placeholder={t('admin.search_user_placeholder', '邮箱 / 昵称 / ID')} style={{ width: 280 }} value={kw}
+              <div style={{ display: 'flex', flexDirection: isMobile ? 'column' : 'row', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: isMobile ? 'stretch' : 'center', gap: 10 }}>
+                <Input.Search allowClear placeholder={t('admin.search_user_placeholder', '邮箱 / 昵称 / ID')} style={{ width: isMobile ? '100%' : 280 }} value={kw}
                   onChange={(e) => setKw(e.target.value)} onSearch={(v) => { setPage(1); void loadUsers(1, v); }} />
-                <Button type="primary" icon={<PlusOutlined />} onClick={openCreateModal}>
+                <Button type="primary" icon={<PlusOutlined />} onClick={openCreateModal} block={isMobile}>
                   {t('admin.create_user', '新增用户')}
                 </Button>
               </div>
-              <Table loading={loading} rowKey="id" dataSource={users} scroll={{ x: 1020 }}
-                pagination={{ current: page, pageSize: 30, total, showSizeChanger: false, onChange: (p) => { setPage(p); void loadUsers(p); } }}
-                columns={[
-                  { title: 'ID', dataIndex: 'id', width: 70 },
-                  {
-                    title: t('auth.email', '邮箱 / 昵称'),
-                    dataIndex: 'email',
-                    render: (v: string, r: any) => (
-                      <div style={{ lineHeight: 1.35 }}>
-                        <div style={{ fontWeight: 500 }}>{v}</div>
-                        {(r.display_name || r.admin_remark) && (
-                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                            {[r.display_name, r.admin_remark].filter(Boolean).join(' · ')}
-                          </Typography.Text>
-                        )}
-                      </div>
-                    ),
-                  },
-                  {
-                    title: t('common.role', '角色'),
-                    dataIndex: 'role',
-                    width: 115,
-                    render: (v: string) => <Tag color={ROLE_COLORS[v] || 'default'}>{v || 'user'}</Tag>,
-                  },
-                  { title: t('admin.group', '分组'), dataIndex: 'group', width: 100, render: (v: string) => <Tag>{v || 'default'}</Tag> },
-                  { title: t('wallet.balance', '余额 ($)'), dataIndex: 'balance', width: 110, render: (v: any) => Number(v || 0).toFixed(4) },
-                  { title: t('common.status', '状态'), dataIndex: 'status', width: 90, render: (v: number) => <Tag color={v === 1 ? 'green' : 'red'}>{v === 1 ? t('common.active', 'active') : t('admin.banned', 'banned')}</Tag> },
-                  { title: t('common.actions', '操作'), width: 250, fixed: 'right', render: (_: unknown, r: any) => (
-                    <Space size={4}>
-                      <Button size="small" icon={<DollarOutlined />} disabled={!r.org_id}
-                        onClick={() => setCreditOrg({ id: r.org_id, label: r.email })}>{t('admin.adjust', '调账')}</Button>
-                      <Button
-                        size="small"
-                        icon={<SafetyOutlined />}
-                        disabled={!isSuperAdmin || (currentUserId > 0 && Number(r.id) === currentUserId)}
-                        onClick={() => openRoleModal(r)}
-                      >
-                        {t('admin.assign_role', '角色')}
-                      </Button>
-                      <Button size="small" danger={r.status === 1} onClick={async () => {
-                        await coreApi.post(`/admin/users/${r.id}/manage`, { action: r.status === 1 ? 'ban' : 'unban' });
-                        await loadUsers();
-                      }}>{r.status === 1 ? t('admin.ban', '封禁') : t('admin.unban', '解封')}</Button>
-                    </Space>
-                  ) },
-                ]} />
+              {isMobile ? (
+                <MobileCardList
+                  loading={loading}
+                  rowKey="id"
+                  dataSource={users}
+                  pagination={{ current: page, pageSize: 30, total, onChange: (p) => { setPage(p); void loadUsers(p); } }}
+                  renderCard={(r: any) => (
+                    <MobileCard
+                      title={<span style={{ wordBreak: 'break-all' }}>{r.email}</span>}
+                      extra={<Tag color={r.status === 1 ? 'green' : 'red'}>{r.status === 1 ? t('common.active', 'active') : t('admin.banned', 'banned')}</Tag>}
+                    >
+                      <CardRow label="ID">{r.id}</CardRow>
+                      {(r.display_name || r.admin_remark) && (
+                        <CardRow label={t('admin.display_name', '昵称 / 备注')}>
+                          <span style={{ wordBreak: 'break-word' }}>{[r.display_name, r.admin_remark].filter(Boolean).join(' · ')}</span>
+                        </CardRow>
+                      )}
+                      <CardRow label={t('common.role', '角色')}>
+                        <Tag color={ROLE_COLORS[r.role] || 'default'} style={{ margin: 0 }}>{r.role || 'user'}</Tag>
+                      </CardRow>
+                      <CardRow label={t('admin.group', '分组')}>
+                        <Tag style={{ margin: 0 }}>{r.group || 'default'}</Tag>
+                      </CardRow>
+                      <CardRow label={t('wallet.balance', '余额 ($)')}>${Number(r.balance || 0).toFixed(4)}</CardRow>
+                      <CardActions>
+                        <Space wrap size={6} style={{ justifyContent: 'flex-end' }}>
+                          <Button size="small" icon={<DollarOutlined />} disabled={!r.org_id}
+                            onClick={() => setCreditOrg({ id: r.org_id, label: r.email })}>{t('admin.adjust', '调账')}</Button>
+                          <Button
+                            size="small"
+                            icon={<SafetyOutlined />}
+                            disabled={!isSuperAdmin || (currentUserId > 0 && Number(r.id) === currentUserId)}
+                            onClick={() => openRoleModal(r)}
+                          >
+                            {t('admin.assign_role', '角色')}
+                          </Button>
+                          <Button size="small" danger={r.status === 1} onClick={async () => {
+                            await coreApi.post(`/admin/users/${r.id}/manage`, { action: r.status === 1 ? 'ban' : 'unban' });
+                            await loadUsers();
+                          }}>{r.status === 1 ? t('admin.ban', '封禁') : t('admin.unban', '解封')}</Button>
+                        </Space>
+                      </CardActions>
+                    </MobileCard>
+                  )}
+                />
+              ) : (
+                <Table loading={loading} rowKey="id" dataSource={users} scroll={{ x: 1020 }}
+                  pagination={{ current: page, pageSize: 30, total, showSizeChanger: false, onChange: (p) => { setPage(p); void loadUsers(p); } }}
+                  columns={[
+                    { title: 'ID', dataIndex: 'id', width: 70 },
+                    {
+                      title: t('auth.email', '邮箱 / 昵称'),
+                      dataIndex: 'email',
+                      render: (v: string, r: any) => (
+                        <div style={{ lineHeight: 1.35 }}>
+                          <div style={{ fontWeight: 500 }}>{v}</div>
+                          {(r.display_name || r.admin_remark) && (
+                            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                              {[r.display_name, r.admin_remark].filter(Boolean).join(' · ')}
+                            </Typography.Text>
+                          )}
+                        </div>
+                      ),
+                    },
+                    {
+                      title: t('common.role', '角色'),
+                      dataIndex: 'role',
+                      width: 115,
+                      render: (v: string) => <Tag color={ROLE_COLORS[v] || 'default'}>{v || 'user'}</Tag>,
+                    },
+                    { title: t('admin.group', '分组'), dataIndex: 'group', width: 100, render: (v: string) => <Tag>{v || 'default'}</Tag> },
+                    { title: t('wallet.balance', '余额 ($)'), dataIndex: 'balance', width: 110, render: (v: any) => Number(v || 0).toFixed(4) },
+                    { title: t('common.status', '状态'), dataIndex: 'status', width: 90, render: (v: number) => <Tag color={v === 1 ? 'green' : 'red'}>{v === 1 ? t('common.active', 'active') : t('admin.banned', 'banned')}</Tag> },
+                    { title: t('common.actions', '操作'), width: 250, fixed: 'right', render: (_: unknown, r: any) => (
+                      <Space size={4}>
+                        <Button size="small" icon={<DollarOutlined />} disabled={!r.org_id}
+                          onClick={() => setCreditOrg({ id: r.org_id, label: r.email })}>{t('admin.adjust', '调账')}</Button>
+                        <Button
+                          size="small"
+                          icon={<SafetyOutlined />}
+                          disabled={!isSuperAdmin || (currentUserId > 0 && Number(r.id) === currentUserId)}
+                          onClick={() => openRoleModal(r)}
+                        >
+                          {t('admin.assign_role', '角色')}
+                        </Button>
+                        <Button size="small" danger={r.status === 1} onClick={async () => {
+                          await coreApi.post(`/admin/users/${r.id}/manage`, { action: r.status === 1 ? 'ban' : 'unban' });
+                          await loadUsers();
+                        }}>{r.status === 1 ? t('admin.ban', '封禁') : t('admin.unban', '解封')}</Button>
+                      </Space>
+                    ) },
+                  ]} />
+              )}
             </Space>
           ),
         },
@@ -288,60 +338,108 @@ export const UsersOrgsPage: React.FC = () => {
           key: 'orgs', label: t('admin.orgs', '组织'),
           children: (
             <Space direction="vertical" style={{ width: '100%' }}>
-              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                <Button type="primary" icon={<PlusOutlined />} onClick={openCreateOrgModal}>
+              <div style={{ display: 'flex', justifyContent: isMobile ? 'stretch' : 'flex-end' }}>
+                <Button type="primary" icon={<PlusOutlined />} onClick={openCreateOrgModal} block={isMobile}>
                   新建团队组织
                 </Button>
               </div>
-              <Table rowKey="id" dataSource={orgs} scroll={{ x: 1120 }}
-                columns={[
-                  { title: 'ID', dataIndex: 'id', width: 70 },
-                  { title: t('common.name', '名称'), dataIndex: 'name' },
-                  {
-                    title: '类型',
-                    dataIndex: 'kind',
-                    width: 90,
-                    render: (v: number) => <Tag color={v === 1 ? 'indigo' : 'default'}>{v === 1 ? '团队' : '个人'}</Tag>,
-                  },
-                  { title: t('admin.owner', '拥有者 (superadmin)'), dataIndex: 'owner_email' },
-                  { title: t('admin.group', 'Group'), dataIndex: 'group', width: 100, render: (v: string) => <Tag>{v}</Tag> },
-                  {
-                    title: '注册用户加入',
-                    width: 210,
-                    render: (_: unknown, r: any) => {
-                      if (r.kind !== 1) return <Typography.Text type="secondary">-</Typography.Text>;
-                      if (!r.allow_join) return <Tag>禁止自助加入</Tag>;
-                      return (
-                        <Space direction="vertical" size={2}>
-                          <Tag color={r.join_public ? 'green' : 'blue'}>
-                            {r.join_public ? '公开开放' : '凭加入码'} · {r.join_default_role || 'user'}
-                          </Tag>
-                          {r.join_code && (
-                            <Typography.Text copyable style={{ fontSize: 11, fontFamily: 'monospace' }}>
-                              {r.join_code}
-                            </Typography.Text>
+              {isMobile ? (
+                <MobileCardList
+                  rowKey="id"
+                  dataSource={orgs}
+                  renderCard={(r: any) => (
+                    <MobileCard
+                      title={r.name}
+                      extra={<Tag color={r.kind === 1 ? 'indigo' : 'default'}>{r.kind === 1 ? '团队' : '个人'}</Tag>}
+                    >
+                      <CardRow label="ID">{r.id}</CardRow>
+                      <CardRow label={t('admin.owner', '拥有者')}>
+                        <span style={{ wordBreak: 'break-all' }}>{r.owner_email || '-'}</span>
+                      </CardRow>
+                      <CardRow label={t('admin.group', 'Group')}>
+                        <Tag style={{ margin: 0 }}>{r.group}</Tag>
+                      </CardRow>
+                      {r.kind === 1 && (
+                        <CardRow label="注册加入">
+                          {!r.allow_join ? (
+                            <Tag style={{ margin: 0 }}>禁止自助加入</Tag>
+                          ) : (
+                            <Space direction="vertical" size={2} align="end">
+                              <Tag color={r.join_public ? 'green' : 'blue'} style={{ margin: 0 }}>
+                                {r.join_public ? '公开开放' : '凭加入码'} · {r.join_default_role || 'user'}
+                              </Tag>
+                              {r.join_code && (
+                                <Typography.Text copyable style={{ fontSize: 11, fontFamily: 'monospace' }}>
+                                  {r.join_code}
+                                </Typography.Text>
+                              )}
+                            </Space>
                           )}
-                        </Space>
-                      );
-                    },
-                  },
-                  { title: t('wallet.balance', '余额 ($)'), dataIndex: 'balance', width: 110, render: (v: any) => Number(v || 0).toFixed(4) },
-                  { title: t('admin.spend', '累计消耗 ($)'), dataIndex: 'spend', width: 120, render: (v: any) => Number(v || 0).toFixed(4) },
-                  { title: t('admin.calls', '调用数'), dataIndex: 'calls', width: 90 },
-                  {
-                    title: t('common.actions', '操作'),
-                    width: 190,
-                    fixed: 'right',
-                    render: (_: unknown, r: any) => (
-                      <Space size={4}>
+                        </CardRow>
+                      )}
+                      <CardRow label={t('wallet.balance', '余额 ($)')}>${Number(r.balance || 0).toFixed(4)}</CardRow>
+                      <CardRow label={t('admin.spend', '累计消耗 ($)')}>${Number(r.spend || 0).toFixed(4)}</CardRow>
+                      <CardRow label={t('admin.calls', '调用数')}>{r.calls ?? 0}</CardRow>
+                      <CardActions>
                         <Button size="small" icon={<DollarOutlined />} onClick={() => setCreditOrg({ id: r.id, label: r.name })}>{t('admin.adjust', '调账')}</Button>
                         {r.kind === 1 && (
                           <Button size="small" icon={<SettingOutlined />} onClick={() => openJoinModal(r)}>加入设置</Button>
                         )}
-                      </Space>
-                    ),
-                  },
-                ]} />
+                      </CardActions>
+                    </MobileCard>
+                  )}
+                />
+              ) : (
+                <Table rowKey="id" dataSource={orgs} scroll={{ x: 1120 }}
+                  columns={[
+                    { title: 'ID', dataIndex: 'id', width: 70 },
+                    { title: t('common.name', '名称'), dataIndex: 'name' },
+                    {
+                      title: '类型',
+                      dataIndex: 'kind',
+                      width: 90,
+                      render: (v: number) => <Tag color={v === 1 ? 'indigo' : 'default'}>{v === 1 ? '团队' : '个人'}</Tag>,
+                    },
+                    { title: t('admin.owner', '拥有者 (superadmin)'), dataIndex: 'owner_email' },
+                    { title: t('admin.group', 'Group'), dataIndex: 'group', width: 100, render: (v: string) => <Tag>{v}</Tag> },
+                    {
+                      title: '注册用户加入',
+                      width: 210,
+                      render: (_: unknown, r: any) => {
+                        if (r.kind !== 1) return <Typography.Text type="secondary">-</Typography.Text>;
+                        if (!r.allow_join) return <Tag>禁止自助加入</Tag>;
+                        return (
+                          <Space direction="vertical" size={2}>
+                            <Tag color={r.join_public ? 'green' : 'blue'}>
+                              {r.join_public ? '公开开放' : '凭加入码'} · {r.join_default_role || 'user'}
+                            </Tag>
+                            {r.join_code && (
+                              <Typography.Text copyable style={{ fontSize: 11, fontFamily: 'monospace' }}>
+                                {r.join_code}
+                              </Typography.Text>
+                            )}
+                          </Space>
+                        );
+                      },
+                    },
+                    { title: t('wallet.balance', '余额 ($)'), dataIndex: 'balance', width: 110, render: (v: any) => Number(v || 0).toFixed(4) },
+                    { title: t('admin.spend', '累计消耗 ($)'), dataIndex: 'spend', width: 120, render: (v: any) => Number(v || 0).toFixed(4) },
+                    { title: t('admin.calls', '调用数'), dataIndex: 'calls', width: 90 },
+                    {
+                      title: t('common.actions', '操作'),
+                      width: 190,
+                      fixed: 'right',
+                      render: (_: unknown, r: any) => (
+                        <Space size={4}>
+                          <Button size="small" icon={<DollarOutlined />} onClick={() => setCreditOrg({ id: r.id, label: r.name })}>{t('admin.adjust', '调账')}</Button>
+                          {r.kind === 1 && (
+                            <Button size="small" icon={<SettingOutlined />} onClick={() => openJoinModal(r)}>加入设置</Button>
+                          )}
+                        </Space>
+                      ),
+                    },
+                  ]} />
+              )}
             </Space>
           ),
         },
@@ -467,11 +565,14 @@ export const UsersOrgsPage: React.FC = () => {
         onCancel={() => setCreditOrg(null)} onOk={onCredit}>
         <Form form={form} layout="vertical" initialValues={{ mode: 'add' }}>
           <Form.Item name="mode" label={t('admin.adjust_mode', '模式')}>
-            <Radio.Group options={[
-              { value: 'add', label: t('admin.adjust_add', '授信 (+)') },
-              { value: 'subtract', label: t('admin.adjust_subtract', '扣减 (-)') },
-              { value: 'override', label: t('admin.adjust_override', '订正为目标值') },
-            ]} />
+            <Radio.Group
+              style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}
+              options={[
+                { value: 'add', label: t('admin.adjust_add', '授信 (+)') },
+                { value: 'subtract', label: t('admin.adjust_subtract', '扣减 (-)') },
+                { value: 'override', label: t('admin.adjust_override', '订正为目标值') },
+              ]}
+            />
           </Form.Item>
           <Form.Item name="amount_usd" label={t('admin.amount_usd', '金额 ($)')} rules={[{ required: true }]}><InputNumber min={0} step={0.01} style={{ width: '100%' }} /></Form.Item>
           <Form.Item name="reason" label={t('admin.adjust_reason', '原因（写入审计）')} rules={[{ required: true }]}><Input /></Form.Item>

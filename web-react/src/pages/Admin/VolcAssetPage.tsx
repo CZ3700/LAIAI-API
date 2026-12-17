@@ -4,6 +4,7 @@ import {
   Button,
   Card,
   Form,
+  Grid,
   Input,
   Modal,
   Popconfirm,
@@ -25,6 +26,7 @@ import {
 } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import request from '../../utils/request';
+import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
 
 const { Title, Text } = Typography;
 
@@ -69,6 +71,8 @@ interface PluginAssetRow {
 
 const VolcAssetPage: React.FC = () => {
   const { t } = useTranslation();
+  const screens = Grid.useBreakpoint();
+  const isMobile = Boolean(screens.xs);
   const [loading, setLoading] = useState(false);
   const [uarBindings, setUarBindings] = useState<UarBindingRow[]>([]);
   const [channelConfigs, setChannelConfigs] = useState<ChannelCfgOption[]>([]);
@@ -169,46 +173,41 @@ const VolcAssetPage: React.FC = () => {
               label: `${t('volc_assets.tab_bindings', '火山视频转素材ID')} (${uarBindings.length})`,
               children: (
                 <>
-                  <Space style={{ marginBottom: 12 }}>
-                    <Button type="primary" icon={<PlusOutlined />} onClick={() => setUarModalOpen(true)}>
+                  <div style={{ marginBottom: 12 }}>
+                    <Button type="primary" icon={<PlusOutlined />} onClick={() => setUarModalOpen(true)} block={isMobile}>
                       {t('volc_assets.add_binding', '新增上游素材绑定')}
                     </Button>
-                  </Space>
-                  <Table
-                    rowKey="id"
-                    loading={loading}
-                    dataSource={uarBindings}
-                    pagination={{ pageSize: 20 }}
-                    columns={[
-                      { title: 'ID', dataIndex: 'id', width: 65 },
-                      { title: t('common.name', '名称'), dataIndex: 'name' },
-                      {
-                        title: t('volc_assets.col_rid', '代理端点 (RID)'),
-                        dataIndex: 'rid',
-                        render: (v: string) => <Text copyable code>{`/v1/plugin/${v}/assets`}</Text>,
-                      },
-                      {
-                        title: t('volc_assets.col_source_mode', '来源模式'),
-                        dataIndex: 'source_type',
-                        render: (v: string, r: UarBindingRow) =>
-                          v === 'volc_account' ? (
-                            <Tag color="blue">{t('volc_assets.source_volc_ak', '直连官方AK')}</Tag>
-                          ) : (
-                            <Tag color="purple">{t('volc_assets.source_channel_cfg', { id: r.channel_config_id, defaultValue: `渠道配置 #${r.channel_config_id}` })}</Tag>
-                          ),
-                      },
-                      { title: t('volc_assets.col_protocol', '协议'), dataIndex: 'asset_protocol' },
-                      { title: t('volc_assets.col_group_id', '素材组 GroupId'), dataIndex: 'group_id', render: (v: string) => v || t('volc_assets.auto_create', '自动创建') },
-                      {
-                        title: t('volc_assets.col_forward_rule', '生成转发规则'),
-                        dataIndex: 'forward_rule_id',
-                        render: (v: number) => (v > 0 ? <Tag color="green">{t('volc_assets.rule_tag', { id: v, defaultValue: `规则 #${v}` })}</Tag> : <Tag>{t('volc_assets.rule_not_generated', '未生成')}</Tag>),
-                      },
-                      {
-                        title: t('common.actions', '操作'),
-                        width: 210,
-                        render: (_: any, row: UarBindingRow) => (
-                          <Space>
+                  </div>
+                  {isMobile ? (
+                    <MobileCardList
+                      rowKey="id"
+                      loading={loading}
+                      dataSource={uarBindings}
+                      pagination={{ pageSize: 20 }}
+                      renderCard={(row: UarBindingRow) => (
+                        <MobileCard
+                          title={`${row.name} (#${row.id})`}
+                          extra={
+                            row.forward_rule_id > 0 ? (
+                              <Tag color="green" style={{ margin: 0 }}>{t('volc_assets.rule_tag', { id: row.forward_rule_id, defaultValue: `规则 #${row.forward_rule_id}` })}</Tag>
+                            ) : (
+                              <Tag style={{ margin: 0 }}>{t('volc_assets.rule_not_generated', '未生成')}</Tag>
+                            )
+                          }
+                        >
+                          <CardRow label={t('volc_assets.col_rid', '代理端点')}>
+                            <Text copyable code style={{ fontSize: 11 }}>{`/v1/plugin/${row.rid}/assets`}</Text>
+                          </CardRow>
+                          <CardRow label={t('volc_assets.col_source_mode', '来源模式')}>
+                            {row.source_type === 'volc_account' ? (
+                              <Tag color="blue" style={{ margin: 0 }}>{t('volc_assets.source_volc_ak', '直连官方AK')}</Tag>
+                            ) : (
+                              <Tag color="purple" style={{ margin: 0 }}>{t('volc_assets.source_channel_cfg', { id: row.channel_config_id, defaultValue: `渠道配置 #${row.channel_config_id}` })}</Tag>
+                            )}
+                          </CardRow>
+                          <CardRow label={t('volc_assets.col_protocol', '协议')}>{row.asset_protocol}</CardRow>
+                          <CardRow label={t('volc_assets.col_group_id', '素材组 GroupId')}>{row.group_id || t('volc_assets.auto_create', '自动创建')}</CardRow>
+                          <CardActions>
                             <Button
                               size="small"
                               type="primary"
@@ -228,11 +227,72 @@ const VolcAssetPage: React.FC = () => {
                             >
                               <Button size="small" danger icon={<DeleteOutlined />} />
                             </Popconfirm>
-                          </Space>
-                        ),
-                      },
-                    ]}
-                  />
+                          </CardActions>
+                        </MobileCard>
+                      )}
+                    />
+                  ) : (
+                    <Table
+                      rowKey="id"
+                      loading={loading}
+                      dataSource={uarBindings}
+                      pagination={{ pageSize: 20 }}
+                      scroll={{ x: 'max-content' }}
+                      columns={[
+                        { title: 'ID', dataIndex: 'id', width: 65 },
+                        { title: t('common.name', '名称'), dataIndex: 'name' },
+                        {
+                          title: t('volc_assets.col_rid', '代理端点 (RID)'),
+                          dataIndex: 'rid',
+                          render: (v: string) => <Text copyable code>{`/v1/plugin/${v}/assets`}</Text>,
+                        },
+                        {
+                          title: t('volc_assets.col_source_mode', '来源模式'),
+                          dataIndex: 'source_type',
+                          render: (v: string, r: UarBindingRow) =>
+                            v === 'volc_account' ? (
+                              <Tag color="blue">{t('volc_assets.source_volc_ak', '直连官方AK')}</Tag>
+                            ) : (
+                              <Tag color="purple">{t('volc_assets.source_channel_cfg', { id: r.channel_config_id, defaultValue: `渠道配置 #${r.channel_config_id}` })}</Tag>
+                            ),
+                        },
+                        { title: t('volc_assets.col_protocol', '协议'), dataIndex: 'asset_protocol' },
+                        { title: t('volc_assets.col_group_id', '素材组 GroupId'), dataIndex: 'group_id', render: (v: string) => v || t('volc_assets.auto_create', '自动创建') },
+                        {
+                          title: t('volc_assets.col_forward_rule', '生成转发规则'),
+                          dataIndex: 'forward_rule_id',
+                          render: (v: number) => (v > 0 ? <Tag color="green">{t('volc_assets.rule_tag', { id: v, defaultValue: `规则 #${v}` })}</Tag> : <Tag>{t('volc_assets.rule_not_generated', '未生成')}</Tag>),
+                        },
+                        {
+                          title: t('common.actions', '操作'),
+                          width: 210,
+                          render: (_: any, row: UarBindingRow) => (
+                            <Space>
+                              <Button
+                                size="small"
+                                type="primary"
+                                ghost
+                                icon={<ThunderboltOutlined />}
+                                onClick={() => void handleGenerateRule(row.id)}
+                              >
+                                {t('volc_assets.btn_generate_rule', '生成规则')}
+                              </Button>
+                              <Popconfirm
+                                title={t('volc_assets.confirm_delete_binding', '确认删除该上游绑定?')}
+                                onConfirm={async () => {
+                                  await request.delete(`/plugins/upstream_asset_relay/bindings/${row.id}`);
+                                  message.success(t('volc_assets.binding_deleted', '已删除绑定'));
+                                  await loadAll();
+                                }}
+                              >
+                                <Button size="small" danger icon={<DeleteOutlined />} />
+                              </Popconfirm>
+                            </Space>
+                          ),
+                        },
+                      ]}
+                    />
+                  )}
                 </>
               ),
             },
@@ -246,12 +306,12 @@ const VolcAssetPage: React.FC = () => {
                     showIcon
                     message={t('volc_assets.config_alert', '转发规则开启 asset_convert=true 时使用此凭证调用 CreateAsset / GetAsset，支持标准国内版 (cn-beijing) 与国际版 (ap-southeast-1)。')}
                   />
-                  <Space>
+                  <Space wrap style={{ width: '100%' }}>
                     <Text strong>{t('volc_assets.namespace_label', '命名空间：')}</Text>
                     <Select
                       value={assetNS}
                       onChange={(v) => setAssetNS(v)}
-                      style={{ width: 260 }}
+                      style={{ width: isMobile ? '100%' : 260, minWidth: isMobile ? 220 : 260 }}
                       options={[
                         { value: 'asset_manager', label: t('volc_assets.ns_cn', '国内版 (asset_manager)') },
                         { value: 'asset_manager_intl', label: t('volc_assets.ns_intl', '国际版 (asset_manager_intl)') },
@@ -286,11 +346,11 @@ const VolcAssetPage: React.FC = () => {
               label: `${t('volc_assets.tab_cache', '素材缓存记录')} (${assets.length})`,
               children: (
                 <>
-                  <Space style={{ marginBottom: 12 }}>
+                  <div style={{ marginBottom: 12 }}>
                     <Select
                       allowClear
                       placeholder={t('volc_assets.filter_source_placeholder', '按来源过滤')}
-                      style={{ width: 240 }}
+                      style={{ width: isMobile ? '100%' : 240 }}
                       value={sourceFilter || undefined}
                       onChange={(v) => setSourceFilter(v || '')}
                       options={[
@@ -299,42 +359,79 @@ const VolcAssetPage: React.FC = () => {
                         { value: 'api_proxy', label: t('volc_assets.src_api_proxy', 'API 透传创建 (api_proxy)') },
                       ]}
                     />
-                  </Space>
-                  <Table
-                    rowKey="id"
-                    loading={loading}
-                    dataSource={assets}
-                    pagination={{ pageSize: 20 }}
-                    columns={[
-                      { title: 'ID', dataIndex: 'id', width: 65 },
-                      { title: t('volc_assets.col_org', '组织'), dataIndex: 'org_id', width: 70 },
-                      { title: t('volc_assets.col_ns', '命名空间'), dataIndex: 'plugin_ns', width: 140 },
-                      { title: t('volc_assets.col_source', '来源'), dataIndex: 'source', width: 170 },
-                      { title: t('common.type', '类型'), dataIndex: 'asset_type', width: 80 },
-                      {
-                        title: t('volc_assets.col_asset_id', '方舟素材 ID'),
-                        dataIndex: 'asset_id',
-                        render: (v: string) => <Text copyable code>{`asset://${v}`}</Text>,
-                      },
-                      { title: t('volc_assets.col_file_url', '原媒体 URL'), dataIndex: 'file_url', ellipsis: true },
-                      {
-                        title: t('common.actions', '操作'),
-                        width: 80,
-                        render: (_: any, row: PluginAssetRow) => (
-                          <Popconfirm
-                            title={t('volc_assets.confirm_delete_cache', '确认删除缓存记录?')}
-                            onConfirm={async () => {
-                              await request.delete(`/assets/admin/${row.id}`);
-                              message.success(t('common.success', '已删除'));
-                              await loadAll();
-                            }}
-                          >
-                            <Button size="small" danger icon={<DeleteOutlined />} />
-                          </Popconfirm>
-                        ),
-                      },
-                    ]}
-                  />
+                  </div>
+                  {isMobile ? (
+                    <MobileCardList
+                      rowKey="id"
+                      loading={loading}
+                      dataSource={assets}
+                      pagination={{ pageSize: 20 }}
+                      renderCard={(row: PluginAssetRow) => (
+                        <MobileCard
+                          title={`#${row.id} · ${row.asset_type}`}
+                          extra={<Tag style={{ margin: 0 }}>{row.plugin_ns}</Tag>}
+                        >
+                          <CardRow label={t('volc_assets.col_org', '组织')}>{row.org_id}</CardRow>
+                          <CardRow label={t('volc_assets.col_source', '来源')}>{row.source}</CardRow>
+                          <CardRow label={t('volc_assets.col_asset_id', '方舟素材 ID')}>
+                            <Text copyable code style={{ fontSize: 11 }}>{`asset://${row.asset_id}`}</Text>
+                          </CardRow>
+                          <CardRow label={t('volc_assets.col_file_url', '原媒体 URL')}>
+                            <span style={{ wordBreak: 'break-all' }}>{row.file_url || '-'}</span>
+                          </CardRow>
+                          <CardActions>
+                            <Popconfirm
+                              title={t('volc_assets.confirm_delete_cache', '确认删除缓存记录?')}
+                              onConfirm={async () => {
+                                await request.delete(`/assets/admin/${row.id}`);
+                                message.success(t('common.success', '已删除'));
+                                await loadAll();
+                              }}
+                            >
+                              <Button size="small" danger icon={<DeleteOutlined />} />
+                            </Popconfirm>
+                          </CardActions>
+                        </MobileCard>
+                      )}
+                    />
+                  ) : (
+                    <Table
+                      rowKey="id"
+                      loading={loading}
+                      dataSource={assets}
+                      pagination={{ pageSize: 20 }}
+                      scroll={{ x: 'max-content' }}
+                      columns={[
+                        { title: 'ID', dataIndex: 'id', width: 65 },
+                        { title: t('volc_assets.col_org', '组织'), dataIndex: 'org_id', width: 70 },
+                        { title: t('volc_assets.col_ns', '命名空间'), dataIndex: 'plugin_ns', width: 140 },
+                        { title: t('volc_assets.col_source', '来源'), dataIndex: 'source', width: 170 },
+                        { title: t('common.type', '类型'), dataIndex: 'asset_type', width: 80 },
+                        {
+                          title: t('volc_assets.col_asset_id', '方舟素材 ID'),
+                          dataIndex: 'asset_id',
+                          render: (v: string) => <Text copyable code>{`asset://${v}`}</Text>,
+                        },
+                        { title: t('volc_assets.col_file_url', '原媒体 URL'), dataIndex: 'file_url', ellipsis: true },
+                        {
+                          title: t('common.actions', '操作'),
+                          width: 80,
+                          render: (_: any, row: PluginAssetRow) => (
+                            <Popconfirm
+                              title={t('volc_assets.confirm_delete_cache', '确认删除缓存记录?')}
+                              onConfirm={async () => {
+                                await request.delete(`/assets/admin/${row.id}`);
+                                message.success(t('common.success', '已删除'));
+                                await loadAll();
+                              }}
+                            >
+                              <Button size="small" danger icon={<DeleteOutlined />} />
+                            </Popconfirm>
+                          ),
+                        },
+                      ]}
+                    />
+                  )}
                 </>
               ),
             },
