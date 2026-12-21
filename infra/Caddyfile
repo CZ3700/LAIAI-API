@@ -23,6 +23,13 @@
 # ⚠️ 动态 upstream 只支持「被动」健康检查（fail_duration/unhealthy_status），不支持主动 health_uri
 #    （Caddy 限制，对抗评审命中点）——故用被动：连续 5xx/拨号失败的副本临时摘除一段时间。
 
+# Docker 默认仅映射 TCP 80/443（未映射 443/udp），显式关闭 HTTP/3 防止向手机浏览器下发无效 Alt-Svc: h3 导致 QUIC 超时卡顿。
+{
+	servers {
+		protocols h1 h2
+	}
+}
+
 # gateway 数据面反代（支持长耗流 SSE 零缓冲 + least_conn 动态负载均衡 + 大空闲连接池）。
 (gateway_proxy) {
 	reverse_proxy {
@@ -109,14 +116,22 @@
 		import control_proxy
 	}
 
+	# 哈希静态资源单独处理：存在则永久缓存，缺失则返回 404 + no-store（绝不回退 index.html，防止手机缓存 200 text/html 导致长期白屏）。
+	handle /assets/* {
+		root * /srv/console
+		@asset_exists file
+		header @asset_exists Cache-Control "public, max-age=31536000, immutable"
+		@asset_missing not file
+		header @asset_missing Cache-Control "no-store"
+		file_server
+	}
+
 	# Console SPA（产物烤在镜像内 /srv/console）
 	handle {
 		root * /srv/console
-		# 哈希命名资源永久缓存；index.html 永不缓存（发版即生效）
-		@assets path /assets/*
-		header @assets Cache-Control "public, max-age=31536000, immutable"
-		@index path / /index.html
-		header @index Cache-Control "no-cache"
+		# 所有 SPA HTML 入口（/、/home、/login、/models 等）均强制协商缓存，避免手机/微信缓存旧 HTML 引用已删分片
+		@spa_html not path /favicon.svg /legal/*
+		header @spa_html Cache-Control "no-cache"
 		try_files {path} /index.html
 		file_server
 	}

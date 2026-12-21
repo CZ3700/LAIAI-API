@@ -32,14 +32,18 @@ export class ErrorBoundary extends Component<Props, State> {
       msg.includes('Outdated Optimize Dep') ||
       msg.includes('Failed to fetch dynamically imported module')
     ) {
-      const key = '__tb_vite_dep_auto_reload__';
-      const last = sessionStorage.getItem(key);
-      const now = Date.now();
-      if (!last || now - parseInt(last, 10) > 4000) {
-        sessionStorage.setItem(key, String(now));
-        const url = new URL(window.location.href);
-        url.searchParams.set('_tb_ts', String(now));
-        window.location.replace(url.toString());
+      try {
+        const key = '__tb_vite_dep_auto_reload__';
+        const last = sessionStorage.getItem(key);
+        const now = Date.now();
+        if (!last || now - parseInt(last, 10) > 4000) {
+          sessionStorage.setItem(key, String(now));
+          const url = new URL(window.location.href);
+          url.searchParams.set('_tb_ts', String(now));
+          window.location.replace(url.toString());
+        }
+      } catch {
+        // Ignore storage errors in restricted mobile WebViews
       }
     }
   }
