@@ -8,7 +8,7 @@ import { localizeClassificationName, localizeFeatureTag } from '../../utils/lang
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import request from '../../utils/request';
 import { QueryGuard, isRequestAborted } from '../../utils/queryGuard';
-import { modelMatchesKeyword } from '../../utils/modelKeywordMatch';
+import { getModelGmid, modelMatchesKeyword, normalizeGmidQuery } from '../../utils/modelKeywordMatch';
 import { buildClassificationParams, unclassifiedChip, type ModelSourceFilter } from '../../utils/classificationParams';
 import useSettingsStore from '../../store/settings';
 import { type ModelModel } from '../../types';
@@ -156,24 +156,35 @@ const renderModelLogo = (logo?: string | null, fallbackName?: string) => {
   );
 };
 
-// ===== 生成模型组 GMID (6位数字，以5开头) =====
-const getGmid = (originalId: string): string => {
-  if (!originalId || originalId.trim() === '') return '';
-  let hash = 0;
-  for (let i = 0; i < originalId.length; i++) {
-    hash = (hash << 5) - hash + originalId.charCodeAt(i);
-    hash |= 0;
-  }
-  const suffix = (Math.abs(hash) % 100000).toString().padStart(5, '0');
-  return `5${suffix}`;
-};
-
 // ===== 分组展示组件 =====
-const GroupedModelTable: React.FC<{ group: { key: string; model_id: string; children: ModelModel[]; count: number }; columns: any[]; isLight: boolean; forceCollapsed?: boolean; onRefresh?: () => void; setModels?: React.Dispatch<React.SetStateAction<ModelModel[]>>; isBatchEditMode?: boolean; selectedRowKeys?: React.Key[]; setSelectedRowKeys?: React.Dispatch<React.SetStateAction<React.Key[]>>; isLibrary?: boolean }> = ({ group, columns, isLight, forceCollapsed, onRefresh, setModels, isBatchEditMode, selectedRowKeys = [], setSelectedRowKeys, isLibrary }) => {
+type ModelGroupInfo = { key: string; model_id: string; children: ModelModel[]; count: number };
+
+const GroupedModelTable: React.FC<{
+  group: ModelGroupInfo;
+  columns: any[];
+  isLight: boolean;
+  forceCollapsed?: boolean;
+  onRefresh?: () => void;
+  setModels?: React.Dispatch<React.SetStateAction<ModelModel[]>>;
+  isBatchEditMode?: boolean;
+  selectedRowKeys?: React.Key[];
+  setSelectedRowKeys?: React.Dispatch<React.SetStateAction<React.Key[]>>;
+  isLibrary?: boolean;
+  onOpenGroupSettings?: (group: ModelGroupInfo) => void;
+}> = ({
+  group,
+  columns,
+  isLight,
+  forceCollapsed,
+  onRefresh,
+  setModels,
+  isBatchEditMode,
+  selectedRowKeys = [],
+  setSelectedRowKeys,
+  isLibrary,
+  onOpenGroupSettings,
+}) => {
   const [expanded, setExpanded] = useState(true);
-  const [modalVisible, setModalVisible] = useState(false);
-  const [desc, setDesc] = useState('');
-  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (forceCollapsed) {
@@ -183,45 +194,8 @@ const GroupedModelTable: React.FC<{ group: { key: string; model_id: string; chil
     }
   }, [forceCollapsed]);
 
-
   const firstChild = group.children[0];
-  const [groupDesc, setGroupDesc] = useState(firstChild?.description || '');
-
-  useEffect(() => {
-    setGroupDesc(firstChild?.description || '');
-  }, [firstChild?.description]);
-
-  const handleOpenModal = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    setDesc(firstChild?.description || '');
-    setModalVisible(true);
-  };
-
-  const handleSaveDescription = async () => {
-    // 1. 立即关闭弹窗并更新前端本地简介和父状态，提供即时无感响应
-    setGroupDesc(desc);
-    setModalVisible(false);
-    if (setModels) {
-      const childrenIds = new Set(group.children.map(c => c.id));
-      setModels(prev => prev.map(m => {
-        if (childrenIds.has(m.id)) {
-          return { ...m, description: desc };
-        }
-        return m;
-      }));
-    }
-
-    // 2. 后台异步调用 API 进行持久化，不让页面刷新或闪烁
-    try {
-      await Promise.all(
-        group.children.map(m =>
-          request.put(`/models/${m.id}`, { description: desc })
-        )
-      );
-    } catch (err: any) {
-      console.error('更新模型组简介失败:', err);
-    }
-  };
+  const groupDesc = firstChild?.description || '';
 
   const applyGroupPatch = async (patch: { is_active?: number; enable_log_content?: number }) => {
     const ids = group.children.map(c => c.id);
@@ -262,39 +236,6 @@ const GroupedModelTable: React.FC<{ group: { key: string; model_id: string; chil
         }
       }}
     >
-      <Modal
-        title="设置模型组简介说明"
-        open={modalVisible}
-        onCancel={(e) => {
-          e.stopPropagation();
-          setModalVisible(false);
-        }}
-        footer={[
-          <Button key="cancel" onClick={(e) => { e.stopPropagation(); setModalVisible(false); }}>
-            取消
-          </Button>,
-          <Button key="submit" type="primary" loading={saving} onClick={(e) => { e.stopPropagation(); handleSaveDescription(); }}>
-            保存
-          </Button>
-        ]}
-        destroyOnClose
-        centered
-        width={500}
-      >
-        <div style={{ padding: '12px 0' }} onClick={(e) => e.stopPropagation()}>
-          <div style={{ marginBottom: 8 }}>
-            <Text type="secondary">此说明将同步应用到模型组 {group.model_id} 下的所有模型变体 ({group.count} 个)：</Text>
-          </div>
-          <Input.TextArea
-            rows={4}
-            value={desc}
-            onChange={(e) => setDesc(e.target.value)}
-            placeholder="请输入模型组的简介说明..."
-            maxLength={1000}
-            showCount
-          />
-        </div>
-      </Modal>
 
       {/* 组头 */}
       <div
@@ -349,7 +290,7 @@ const GroupedModelTable: React.FC<{ group: { key: string; model_id: string; chil
                 color: isLight ? '#595959' : '#a6a6a6',
                 border: isLight ? '1px solid #e8e8e8' : '1px solid #303030'
               }}>
-                GMID: {getGmid(group.model_id)}
+                GMID: {getModelGmid(group.model_id)}
               </span>
               <span style={{
                 fontSize: 12, fontWeight: 500, lineHeight: '20px',
@@ -386,8 +327,13 @@ const GroupedModelTable: React.FC<{ group: { key: string; model_id: string; chil
           <Tooltip title="设置模型组简介说明">
             <Button
               type="text"
+              aria-label="设置模型组简介说明"
               icon={<SettingOutlined style={{ fontSize: 16 }} />}
-              onClick={handleOpenModal}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onOpenGroupSettings?.(group);
+              }}
               style={{ 
                 display: 'flex', 
                 alignItems: 'center', 
@@ -616,11 +562,15 @@ const Models: React.FC = () => {
   const [syncModalOpen, setSyncModalOpen] = useState(false);
   const [syncingMarketplace, setSyncingMarketplace] = useState(false);
   const [syncSourceUrl, setSyncSourceUrl] = useState('https://ai.artsapi.com/models');
+  const [syncSourceFormat, setSyncSourceFormat] = useState<'auto' | 'marketplace' | 'newapi'>('auto');
   const [syncExcludeArts, setSyncExcludeArts] = useState(true);
   const [syncIconsEnabled, setSyncIconsEnabled] = useState(true);
   const [syncBillingEnabled, setSyncBillingEnabled] = useState(true);
   const [syncForwardEnabled, setSyncForwardEnabled] = useState(true);
   const [syncOverwriteExisting, setSyncOverwriteExisting] = useState(true);
+  const [groupDescModal, setGroupDescModal] = useState<ModelGroupInfo | null>(null);
+  const [groupDescValue, setGroupDescValue] = useState('');
+  const [groupDescSaving, setGroupDescSaving] = useState(false);
   const isLibrary = sourceFilter === 'library';
   type ActiveRightPanel = 'billing' | 'forwarding' | 'provider' | 'api_provider' | 'type' | 'billing_rule' | 'forward_rules';
   const [activeRightPanel, setActiveRightPanel] = useState<ActiveRightPanel | null>('provider');
@@ -2026,9 +1976,9 @@ const Models: React.FC = () => {
 
     const keyword = searchKeyword.trim();
     if (keyword) {
-      const isGmid = keyword.length === 6 && keyword.startsWith('5') && /^\d+$/.test(keyword);
-      if (isGmid) {
-        list = list.filter(m => getGmid(m.original_id || '') === keyword);
+      const normGmid = normalizeGmidQuery(keyword);
+      if (normGmid) {
+        list = list.filter(m => getModelGmid(m.original_id || '') === normGmid);
       } else {
         list = list.filter(m => modelMatchesKeyword(m, keyword));
       }
@@ -2868,6 +2818,10 @@ const Models: React.FC = () => {
                         selectedRowKeys={selectedRowKeys}
                         setSelectedRowKeys={setSelectedRowKeys}
                         isLibrary={isLibrary}
+                        onOpenGroupSettings={(grp) => {
+                          setGroupDescModal(grp);
+                          setGroupDescValue(grp.children[0]?.description || '');
+                        }}
                       />
                     );
                   })}
@@ -3863,6 +3817,65 @@ const Models: React.FC = () => {
       )}
 
       <Modal
+        title="设置模型组简介说明"
+        open={Boolean(groupDescModal)}
+        onCancel={() => {
+          if (!groupDescSaving) setGroupDescModal(null);
+        }}
+        confirmLoading={groupDescSaving}
+        okText="保存"
+        cancelText="取消"
+        onOk={async () => {
+          if (!groupDescModal) return;
+          setGroupDescSaving(true);
+          const targetGroup = groupDescModal;
+          const nextDesc = groupDescValue;
+          const childrenKeys = new Set(targetGroup.children.map((c) => modelRowKey(c)));
+          setModels((prev) =>
+            prev.map((m) => (childrenKeys.has(modelRowKey(m)) ? { ...m, description: nextDesc } : m)),
+          );
+          try {
+            await Promise.all(
+              targetGroup.children.map((m) =>
+                request.put(m.library_kind === 'catalog' ? `/models/library/${m.id}` : `/models/${m.id}`, {
+                  description: nextDesc,
+                }),
+              ),
+            );
+            message.success('模型组简介已更新');
+            setGroupDescModal(null);
+          } catch (err) {
+            console.error('更新模型组简介失败:', err);
+            message.error('更新模型组简介失败');
+            await fetchModels();
+          } finally {
+            setGroupDescSaving(false);
+          }
+        }}
+        destroyOnHidden
+        centered
+        width={500}
+      >
+        {groupDescModal && (
+          <div style={{ padding: '12px 0' }}>
+            <div style={{ marginBottom: 8 }}>
+              <Text type="secondary">
+                此说明将同步应用到模型组 {groupDescModal.model_id}（GMID: {getModelGmid(groupDescModal.model_id)}）下的所有模型变体 ({groupDescModal.count} 个)：
+              </Text>
+            </div>
+            <Input.TextArea
+              rows={4}
+              value={groupDescValue}
+              onChange={(e) => setGroupDescValue(e.target.value)}
+              placeholder="请输入模型组的简介说明..."
+              maxLength={1000}
+              showCount
+            />
+          </div>
+        )}
+      </Modal>
+
+      <Modal
         title="同步采集模型广场"
         open={syncModalOpen}
         onCancel={() => { if (!syncingMarketplace) setSyncModalOpen(false); }}
@@ -3876,6 +3889,7 @@ const Models: React.FC = () => {
           try {
             const resp: any = await request.post('/models/sync-marketplace', {
               source_url: url,
+              source_format: syncSourceFormat,
               exclude_self_developed: syncExcludeArts,
               sync_icons: syncIconsEnabled,
               sync_billing_rules: syncBillingEnabled,
@@ -3906,15 +3920,29 @@ const Models: React.FC = () => {
           <Alert
             type="info"
             showIcon
-            message="采集的模型默认入库至「模型仓库」（未上架，不在模型广场展示）；待渠道实际接入并启用对应模型后，将自动投入使用并展示。"
+            message="支持 LAIAI 广场与 NewAPI/mux.la 价格页（按源站原始货币采集基础价位与分档价格表，自动忽略分组定价）；采集的模型默认入库至「模型仓库」（未上架），待渠道接入对应模型后自动投入使用。"
           />
           <div>
             <Text strong style={{ display: 'block', marginBottom: 6 }}>采集源地址</Text>
             <Input
               value={syncSourceUrl}
               onChange={(e) => setSyncSourceUrl(e.target.value)}
-              placeholder="https://ai.artsapi.com/models"
+              placeholder="https://ai.artsapi.com/models 或 https://mux.la/pricing"
               disabled={syncingMarketplace}
+            />
+          </div>
+          <div>
+            <Text strong style={{ display: 'block', marginBottom: 6 }}>采集源协议</Text>
+            <Select
+              value={syncSourceFormat}
+              onChange={setSyncSourceFormat}
+              disabled={syncingMarketplace}
+              style={{ width: '100%' }}
+              options={[
+                { value: 'auto', label: '自动识别（推荐：/pricing 优先按 NewAPI，其余按 LAIAI 广场）' },
+                { value: 'marketplace', label: 'LAIAI / TKEAPI 广场 (/api/v1/marketplace/public)' },
+                { value: 'newapi', label: 'NewAPI / mux.la 价格页 (/api/pricing 基础分档)' },
+              ]}
             />
           </div>
           <Checkbox checked={syncExcludeArts} onChange={(e) => setSyncExcludeArts(e.target.checked)} disabled={syncingMarketplace}>
@@ -3922,6 +3950,9 @@ const Models: React.FC = () => {
           </Checkbox>
           <Checkbox checked={syncIconsEnabled} onChange={(e) => setSyncIconsEnabled(e.target.checked)} disabled={syncingMarketplace}>
             同步品牌、类型与模型 SVG 图标
+            {(syncSourceFormat === 'newapi' || syncSourceUrl.toLowerCase().includes('/pricing')) && (
+              <Text type="secondary" style={{ fontSize: 12, marginLeft: 6 }}>(NewAPI 源自动复用本地内置图标)</Text>
+            )}
           </Checkbox>
           <Checkbox checked={syncBillingEnabled} onChange={(e) => setSyncBillingEnabled(e.target.checked)} disabled={syncingMarketplace}>
             同步去重计价规则（自动映射阶梯/按次/按秒计费）

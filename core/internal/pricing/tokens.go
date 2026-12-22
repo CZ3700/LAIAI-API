@@ -128,27 +128,27 @@ func computeTokensCost(
 	cachedR := rule.CachedRate
 	isCachedRateSet := cachedR.IsPositive()
 	var cacheWriteR decimal.Decimal
+	var tierCacheWrite1hR decimal.Decimal
 	isCacheWriteRateSet := false
 
-	if !isOverridden && rule.BillingRule == "tiered" {
+	if !isOverridden && (rule.BillingRule == "" || rule.BillingRule == "standard") {
+		if w5m, ok := extDecimal(ext, "cache_write_rate"); ok && w5m.IsPositive() {
+			cacheWriteR = w5m
+			isCacheWriteRateSet = true
+		}
+	} else if !isOverridden && rule.BillingRule == "tiered" {
 		var tiers []PricingTier
 		_ = json.Unmarshal([]byte(rule.PricingTiers), &tiers)
-		slices.SortStableFunc(tiers, func(a, b PricingTier) int {
-			return a.MaxPromptTokens.Cmp(b.MaxPromptTokens)
-		})
+		sortPricingTiers(tiers)
 		pK := decimal.NewFromInt(promptTokens).Div(oneThousand)
 		cK := decimal.NewFromInt(completionTokens).Div(oneThousand)
 		var matched *PricingTier
 		var desc string
 		for i := range tiers {
 			t := &tiers[i]
-			if pK.LessThanOrEqual(t.MaxPromptTokens) && (t.MaxCompletionTokens == nil || cK.LessThanOrEqual(*t.MaxCompletionTokens)) {
+			if tierMatchesTokens(*t, pK, cK) {
 				matched = t
-				if t.MaxCompletionTokens != nil {
-					desc = fmt.Sprintf("阶梯(≤%sK输入|≤%sK输出)", fmtRate(t.MaxPromptTokens), fmtRate(*t.MaxCompletionTokens))
-				} else {
-					desc = fmt.Sprintf("阶梯(≤%sK输入)", fmtRate(t.MaxPromptTokens))
-				}
+				desc = formatTierDesc(*t)
 				break
 			}
 		}
@@ -167,20 +167,21 @@ func computeTokensCost(
 			if isCacheWriteRateSet {
 				cacheWriteR = matched.CacheWriteRate
 			}
+			if matched.CacheWrite1hRate.IsPositive() {
+				tierCacheWrite1hR = matched.CacheWrite1hRate
+			}
 			detailDesc = desc
 		}
 	} else if !isOverridden && rule.BillingRule == "doubao_chat" {
 		var tiers []PricingTier
 		_ = json.Unmarshal([]byte(rule.PricingTiers), &tiers)
-		slices.SortStableFunc(tiers, func(a, b PricingTier) int {
-			return a.MaxPromptTokens.Cmp(b.MaxPromptTokens)
-		})
+		sortPricingTiers(tiers)
 		pK := decimal.NewFromInt(promptTokens).Div(oneThousand)
 		cK := decimal.NewFromInt(completionTokens).Div(oneThousand)
 		var matched *PricingTier
 		for i := range tiers {
 			t := &tiers[i]
-			if pK.LessThanOrEqual(t.MaxPromptTokens) && (t.MaxCompletionTokens == nil || cK.LessThanOrEqual(*t.MaxCompletionTokens)) {
+			if tierMatchesTokens(*t, pK, cK) {
 				matched = t
 				break
 			}
@@ -382,11 +383,24 @@ func computeTokensCost(
 	billCR := !isGLM53 && cachedTokens > 0 && crRate.IsPositive()
 	isClaude := isClaudeRule || billCC || billCR
 
-	if is1hTTL && isCacheWriteRateSet && rule.BillingRule != "kimi_chat" && !isClaudeRule {
-		if r1h, ok := extDecimal(ext, "cache_write_1h_rate"); ok && r1h.IsPositive() {
-			cacheWriteR = r1h
-		} else if cacheWriteR.IsPositive() {
+	extWrite1hRate, hasExtWrite1h := extDecimal(ext, "cache_write_1h_rate")
+	use1hWrite := is1hTTL || usage.CacheCreation1h > 0
+	if use1hWrite && rule.BillingRule != "kimi_chat" && !isClaudeRule {
+		if tierCacheWrite1hR.IsPositive() {
+			cacheWriteR = tierCacheWrite1hR
+			isCacheWriteRateSet = true
+		} else if hasExtWrite1h && extWrite1hRate.IsPositive() {
+			cacheWriteR = extWrite1hRate
+			isCacheWriteRateSet = true
+		} else if is1hTTL && isCacheWriteRateSet && cacheWriteR.IsPositive() {
 			cacheWriteR = cacheWriteR.Mul(twoDec)
+		}
+	}
+	if !isClaude && !billCC && cacheWriteTokens == 0 && (isCacheWriteRateSet || tierCacheWrite1hR.IsPositive() || (hasExtWrite1h && extWrite1hRate.IsPositive())) {
+		if usage.CacheCreation > 0 {
+			cacheWriteTokens = usage.CacheCreation
+		} else if usage.CacheCreation1h > 0 {
+			cacheWriteTokens = usage.CacheCreation1h
 		}
 	}
 
@@ -452,7 +466,7 @@ func computeTokensCost(
 		}
 		if billWrite > 0 {
 			tag := "缓存写"
-			if is1hTTL {
+			if is1hTTL || usage.CacheCreation1h > 0 {
 				tag = "缓存写(1h)"
 			}
 			fmt.Fprintf(&sb, " + %d%s*%s", billWrite, tag, fmtRate(cacheWriteR))
@@ -471,6 +485,37 @@ func computeTokensCost(
 		return cost.Mul(discount), fmt.Sprintf("%s * %s倍率", detailStr, fmtDiscount(discount))
 	}
 	return applyWebSearch(cost, detailStr)
+}
+
+func sortPricingTiers(tiers []PricingTier) {
+	slices.SortStableFunc(tiers, func(a, b PricingTier) int {
+		aBounded := a.MaxPromptTokens.IsPositive()
+		bBounded := b.MaxPromptTokens.IsPositive()
+		if aBounded != bBounded {
+			if aBounded {
+				return -1
+			}
+			return 1
+		}
+		return a.MaxPromptTokens.Cmp(b.MaxPromptTokens)
+	})
+}
+
+func tierMatchesTokens(t PricingTier, pK, cK decimal.Decimal) bool {
+	promptOK := !t.MaxPromptTokens.IsPositive() || pK.LessThanOrEqual(t.MaxPromptTokens)
+	compOK := t.MaxCompletionTokens == nil || !t.MaxCompletionTokens.IsPositive() || cK.LessThanOrEqual(*t.MaxCompletionTokens)
+	return promptOK && compOK
+}
+
+func formatTierDesc(t PricingTier) string {
+	pLabel := "不限输入"
+	if t.MaxPromptTokens.IsPositive() {
+		pLabel = fmt.Sprintf("≤%sK输入", fmtRate(t.MaxPromptTokens))
+	}
+	if t.MaxCompletionTokens != nil && t.MaxCompletionTokens.IsPositive() {
+		return fmt.Sprintf("阶梯(%s|≤%sK输出)", pLabel, fmtRate(*t.MaxCompletionTokens))
+	}
+	return fmt.Sprintf("阶梯(%s)", pLabel)
 }
 
 func max0(v int64) int64 {

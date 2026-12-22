@@ -1,9 +1,11 @@
 package server
 
 import (
+	"cmp"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -11,7 +13,9 @@ import (
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/pricing"
+	"github.com/laiai/laiai-next/core/internal/relay"
 	"github.com/laiai/laiai-next/core/internal/server/v1compat"
+	"github.com/shopspring/decimal"
 )
 
 func TestSyncMarketplaceExcludesArtsSyncsIconsBillingAndForwardRules(t *testing.T) {
@@ -463,5 +467,556 @@ func TestProbeModelsAutoMatchesBrandAndTypeForwardProtocol(t *testing.T) {
 	}
 	if fwdEIDByID[audio15Fwd] != "15885" {
 		t.Fatalf("expected doubao-seed-audio-1-5-261128 forward EID 15885, got %q", fwdEIDByID[audio15Fwd])
+	}
+}
+
+func TestParseTieredBillingExpr(t *testing.T) {
+	cases := []struct {
+		name      string
+		expr      string
+		wantOK    bool
+		wantCount int
+		wantCap0  string
+	}{
+		{
+			name:      "single tier linear claude",
+			expr:      `tier("standard", p * 3 + cr * 0.3 + cc * 3.75 + cc1h * 6 + c * 15)`,
+			wantOK:    true,
+			wantCount: 1,
+			wantCap0:  "0",
+		},
+		{
+			name:      "two tiers <= 272k",
+			expr:      `len <= 272000 ? tier("standard", p * 0.2 + c * 1.2 + cr * 0.02 + cc * 0.25) : tier("long_context", p * 0.4 + c * 1.8 + cr * 0.04 + cc * 0.5)`,
+			wantOK:    true,
+			wantCount: 2,
+			wantCap0:  "272",
+		},
+		{
+			name:      "flipped > threshold with leading dot and reversed product",
+			expr:      `len > 100000 ? tier("100k_plus", .8 * p + 4 * c) : tier("0_100k", 0.4 * p + 2 * c + cc1h * 0.5)`,
+			wantOK:    true,
+			wantCount: 2,
+			wantCap0:  "100",
+		},
+		{
+			name:      "three nested tiers",
+			expr:      `(len <= 100000 ? tier("t1", p * 1 + c * 2) : (len <= 200000 ? tier("t2", p * 2 + c * 4) : tier("t3", p * 3 + c * 6)))`,
+			wantOK:    true,
+			wantCount: 3,
+			wantCap0:  "100",
+		},
+		{
+			name:      "multimodal image and video variables",
+			expr:      `tier("standard", img * 5 + img_cr * 1.25 + img_o * 40 + ai * 2 + ao * 8 + vo * 17.5 + cc12h * 9)`,
+			wantOK:    true,
+			wantCount: 1,
+			wantCap0:  "0",
+		},
+		{
+			name:   "invalid expression rejected cleanly",
+			expr:   `unsupported_fn(x) - 5`,
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tiers, ok := parseTieredBillingExpr(tc.expr)
+			if ok != tc.wantOK {
+				t.Fatalf("parseTieredBillingExpr ok = %v, want %v (tiers=%+v)", ok, tc.wantOK, tiers)
+			}
+			if !tc.wantOK {
+				return
+			}
+			if len(tiers) != tc.wantCount {
+				t.Fatalf("len(tiers) = %d, want %d", len(tiers), tc.wantCount)
+			}
+			if !tiers[0].MaxPromptTokens.Equal(decimal.RequireFromString(tc.wantCap0)) {
+				t.Fatalf("tiers[0].MaxPromptTokens = %s, want %s", tiers[0].MaxPromptTokens, tc.wantCap0)
+			}
+			if len(tiers) > 1 && !tiers[len(tiers)-1].MaxPromptTokens.IsZero() {
+				t.Fatalf("last tier should be unlimited (0), got %s", tiers[len(tiers)-1].MaxPromptTokens)
+			}
+		})
+	}
+}
+
+func TestSyncMarketplaceNewAPIMuxPricingIgnoresGroupPricing(t *testing.T) {
+	f, db, _, _, _ := setupStage2Server(t)
+	_ = db.Exec(`
+		CREATE TABLE IF NOT EXISTS model_meta (
+			model TEXT PRIMARY KEY,
+			vendor TEXT NOT NULL DEFAULT '',
+			category TEXT NOT NULL DEFAULT '',
+			tags TEXT NOT NULL DEFAULT '',
+			description TEXT NOT NULL DEFAULT '',
+			context_length INTEGER NOT NULL DEFAULT 0,
+			icon TEXT NOT NULL DEFAULT '',
+			updated_at INTEGER NOT NULL DEFAULT 0
+		);
+	`).Error
+
+	f.do(t, http.MethodPost, "/api/auth/register", "", map[string]string{"email": "muxsync@test.com", "password": "longenough1"})
+	if err := db.Model(&identity.User{}).Where("email_canonical = ?", "muxsync@test.com").Update("role", identity.PlatRoleSuperadmin).Error; err != nil {
+		t.Fatalf("promote superadmin: %v", err)
+	}
+	_, adminLogin := f.do(t, http.MethodPost, "/api/auth/login", "", map[string]string{"email": "muxsync@test.com", "password": "longenough1"})
+	adminTok, _ := adminLogin["token"].(string)
+	if adminTok == "" {
+		t.Fatal("missing admin token")
+	}
+
+	mockMux := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/status":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"success":true,"quota_per_unit":500000,"usd_exchange_rate":7.3}`))
+		case "/api/pricing":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"success": true,
+				"vendors": [
+					{"id": 1, "name": "Anthropic", "icon": "Claude.Color"},
+					{"id": 6, "name": "OpenAI", "icon": "OpenAI"},
+					{"id": 7, "name": "讯飞", "icon": "Spark.Color"},
+					{"id": 8, "name": "Google", "icon": "Gemini.Color"},
+					{"id": 99, "name": "UnusedVendor", "icon": "DeepSeek.Color"}
+				],
+				"group_ratio": {"default": 2, "VIP": 5, "Claude-Mix": 3.5},
+				"usable_group": {"default": "默认高倍", "VIP": "高倍VIP", "Claude-Mix": "分组定价"},
+				"auto_groups": ["VIP", "default"],
+				"data": [
+					{
+						"model_name": "gpt-5-pro",
+						"quota_type": 0,
+						"model_ratio": 7.5,
+						"model_price": 0,
+						"completion_ratio": 8,
+						"enable_groups": ["VIP"],
+						"supported_endpoint_types": ["openai"],
+						"vendor_id": 6
+					},
+					{
+						"model_name": "o4-mini",
+						"quota_type": 0,
+						"model_ratio": 0.55,
+						"model_price": 0,
+						"completion_ratio": 4,
+						"cache_ratio": 0.25,
+						"enable_groups": ["VIP"],
+						"supported_endpoint_types": ["openai"]
+					},
+					{
+						"model_name": "gpt-image-1",
+						"quota_type": 0,
+						"model_ratio": 2.5,
+						"model_price": 0,
+						"completion_ratio": 8,
+						"cache_ratio": 0.25,
+						"image_ratio": 2,
+						"enable_groups": ["VIP"],
+						"supported_endpoint_types": ["image-generation", "openai"],
+						"vendor_id": 6
+					},
+					{
+						"model_name": "claude-sonnet-4-5-20250929",
+						"quota_type": 0,
+						"model_ratio": 37.5,
+						"model_price": 0,
+						"completion_ratio": 5,
+						"billing_mode": "tiered_expr",
+						"billing_expr": "tier(\"standard\", p * 3 + cr * 0.3 + cc * 3.75 + cc1h * 6 + c * 15)",
+						"enable_groups": ["Claude-Mix", "default"],
+						"supported_endpoint_types": ["anthropic", "openai"],
+						"vendor_id": 1
+					},
+					{
+						"model_name": "gpt-5.6-luna",
+						"quota_type": 0,
+						"model_ratio": 37.5,
+						"model_price": 0,
+						"completion_ratio": 6,
+						"cache_ratio": 0.1,
+						"create_cache_ratio": 1.25,
+						"billing_mode": "tiered_expr",
+						"billing_expr": "len <= 272000 ? tier(\"standard\", p * 0.2 + c * 1.2 + cr * 0.02 + cc * 0.25) : tier(\"long_context\", p * 0.4 + c * 1.8 + cr * 0.04 + cc * 0.5)",
+						"enable_groups": ["VIP"],
+						"supported_endpoint_types": ["openai"],
+						"vendor_id": 6
+					},
+					{
+						"model_name": "claude-haiku-5-5",
+						"quota_type": 0,
+						"model_ratio": 37.5,
+						"billing_mode": "tiered_expr",
+						"billing_expr": "len <= 100000 ? tier(\"0_100k\", p * 0.1 + c * 0.5 + cr * 0.01 + cc * 0.125 + cc1h * 0.2) : tier(\"100k_plus\", p * 0.2 + c * 1 + cr * 0.02 + cc * 0.25 + cc1h * 0.4)",
+						"enable_groups": ["Claude-Mix"],
+						"supported_endpoint_types": ["anthropic"],
+						"vendor_id": 1
+					},
+					{
+						"model_name": "gpt-image-1.5",
+						"quota_type": 0,
+						"model_ratio": 37.5,
+						"billing_mode": "tiered_expr",
+						"billing_expr": "tier(\"standard\", p * 5 + cr * 1.25 + img * 8 + img_cr * 2 + img_o * 32)",
+						"enable_groups": ["VIP"],
+						"supported_endpoint_types": ["image-generation"],
+						"vendor_id": 6
+					},
+					{
+						"model_name": "gemini-omni-flash-preview",
+						"quota_type": 1,
+						"model_ratio": 0,
+						"model_price": 0.1,
+						"billing_mode": "tiered_expr",
+						"billing_expr": "tier(\"standard\", p * 1.5 + c * 9 + vo * 17.5)",
+						"billing_plugin_variants": [{"plugin_key": "vertex-ai", "billing_expr": ""}],
+						"enable_groups": ["VIP"],
+						"supported_endpoint_types": ["gemini", "openai"],
+						"vendor_id": 8
+					},
+					{
+						"model_name": "fixed-request-image",
+						"quota_type": 1,
+						"model_ratio": 0,
+						"model_price": 0.05,
+						"enable_groups": ["VIP"],
+						"supported_endpoint_types": ["image-generation"],
+						"vendor_id": 7
+					}
+				]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockMux.Close()
+
+	f.srv.upstreamHTTP = mockMux.Client()
+
+	wSync, syncOut := f.do(t, http.MethodPost, "/api/v1/models/sync-marketplace", adminTok, map[string]any{
+		"source_url": mockMux.URL + "/pricing",
+	})
+	if wSync.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/models/sync-marketplace = %d body=%s", wSync.Code, wSync.Body.String())
+	}
+	dataMap, _ := syncOut["data"].(map[string]any)
+	if gotFmt, _ := dataMap["detected_format"].(string); gotFmt != "newapi" {
+		t.Fatalf("detected_format = %q, want newapi", gotFmt)
+	}
+	if created, _ := dataMap["created_models"].(float64); int(created) != 9 {
+		t.Fatalf("created_models = %v, want 9 (body=%s)", created, wSync.Body.String())
+	}
+	if tieredCnt, _ := dataMap["tiered_models"].(float64); int(tieredCnt) != 2 {
+		t.Fatalf("tiered_models = %v, want 2", tieredCnt)
+	}
+
+	// Group pricing must NOT be synced at all.
+	var grCount int64
+	if err := db.Model(&GroupRatio{}).Where("name IN ?", []string{"VIP", "Claude-Mix"}).Count(&grCount).Error; err != nil {
+		t.Fatalf("count group_ratios: %v", err)
+	}
+	if grCount != 0 {
+		t.Fatalf("expected 0 upstream groups in group_ratios, got %d", grCount)
+	}
+
+	var bindings []pricing.ModelRuleBinding
+	if err := db.Find(&bindings).Error; err != nil {
+		t.Fatalf("find bindings: %v", err)
+	}
+	bindingMap := make(map[string]pricing.ModelRuleBinding, len(bindings))
+	for _, b := range bindings {
+		bindingMap[b.Model] = b
+		if b.GroupRatiosJSON != "{}" {
+			t.Fatalf("model %s unexpectedly got group_ratios_json=%q", b.Model, b.GroupRatiosJSON)
+		}
+		if b.IsListed != 0 {
+			t.Fatalf("model %s must land unlisted in library (is_listed=0), got %d", b.Model, b.IsListed)
+		}
+	}
+
+	ruleByID := make(map[uint64]pricing.BillingRule)
+	var allRules []pricing.BillingRule
+	if err := db.Find(&allRules).Error; err != nil {
+		t.Fatalf("find billing rules: %v", err)
+	}
+	for _, r := range allRules {
+		ruleByID[r.ID] = r
+	}
+
+	// Verify exact base & tiered rates in fetched upstream USD (NOT multiplied by 5x VIP or 7.3x CNY).
+	checkDec := func(label string, got, want string) {
+		t.Helper()
+		if !decimal.RequireFromString(got).Equal(decimal.RequireFromString(want)) {
+			t.Fatalf("%s: got %s, want %s", label, got, want)
+		}
+	}
+
+	gpt5Rule := ruleByID[bindingMap["gpt-5-pro"].BillingRuleID]
+	if gpt5Rule.BillingRule != "standard" {
+		t.Fatalf("gpt-5-pro billing_rule = %q, want standard", gpt5Rule.BillingRule)
+	}
+	checkDec("gpt-5-pro prompt", gpt5Rule.PromptRate.String(), "15")
+	checkDec("gpt-5-pro completion", gpt5Rule.CompletionRate.String(), "120")
+
+	o4Rule := ruleByID[bindingMap["o4-mini"].BillingRuleID]
+	checkDec("o4-mini prompt", o4Rule.PromptRate.String(), "1.1")
+	checkDec("o4-mini completion", o4Rule.CompletionRate.String(), "4.4")
+	checkDec("o4-mini cached", o4Rule.CachedRate.String(), "0.275")
+
+	gptImg1Rule := ruleByID[bindingMap["gpt-image-1"].BillingRuleID]
+	if gptImg1Rule.BillingRule != "gpt_billing" || !strings.Contains(gptImg1Rule.ExtendedConfig, `"input_image"`) {
+		t.Fatalf("gpt-image-1 unexpected rule=%q ext=%s", gptImg1Rule.BillingRule, gptImg1Rule.ExtendedConfig)
+	}
+
+	claude45Rule := ruleByID[bindingMap["claude-sonnet-4-5-20250929"].BillingRuleID]
+	if claude45Rule.BillingRule != "claude" {
+		t.Fatalf("claude-sonnet-4-5-20250929 billing_rule = %q, want claude", claude45Rule.BillingRule)
+	}
+	checkDec("claude-sonnet-4-5 prompt (not placeholder 37.5)", claude45Rule.PromptRate.String(), "3")
+	checkDec("claude-sonnet-4-5 completion", claude45Rule.CompletionRate.String(), "15")
+	checkDec("claude-sonnet-4-5 cache creation 5m", claude45Rule.ClaudeCacheCreationRate.String(), "3.75")
+	checkDec("claude-sonnet-4-5 cache read", claude45Rule.ClaudeCacheReadRate.String(), "0.3")
+	if !strings.Contains(claude45Rule.ExtendedConfig, `"claude_cache_creation_1h_rate":"6"`) {
+		t.Fatalf("claude-sonnet-4-5 missing 1h cache write rate in ext=%s", claude45Rule.ExtendedConfig)
+	}
+
+	lunaRule := ruleByID[bindingMap["gpt-5.6-luna"].BillingRuleID]
+	if lunaRule.BillingRule != "tiered" {
+		t.Fatalf("gpt-5.6-luna billing_rule = %q, want tiered", lunaRule.BillingRule)
+	}
+	var lunaTiers []pricing.PricingTier
+	if err := json.Unmarshal([]byte(lunaRule.PricingTiers), &lunaTiers); err != nil || len(lunaTiers) != 2 {
+		t.Fatalf("gpt-5.6-luna tiers decode err=%v tiers=%s", err, lunaRule.PricingTiers)
+	}
+	checkDec("luna tier1 cap", lunaTiers[0].MaxPromptTokens.String(), "272")
+	checkDec("luna tier1 prompt", lunaTiers[0].PromptRate.String(), "0.2")
+	checkDec("luna tier1 cache write", lunaTiers[0].CacheWriteRate.String(), "0.25")
+	checkDec("luna tier2 cap (unlimited=0)", lunaTiers[1].MaxPromptTokens.String(), "0")
+	checkDec("luna tier2 prompt", lunaTiers[1].PromptRate.String(), "0.4")
+	checkDec("luna tier2 completion", lunaTiers[1].CompletionRate.String(), "1.8")
+
+	omniRule := ruleByID[bindingMap["gemini-omni-flash-preview"].BillingRuleID]
+	if omniRule.BillingRule != "standard" || !strings.Contains(omniRule.ExtendedConfig, `"video_output_rate":"17.5"`) {
+		t.Fatalf("gemini-omni-flash-preview unexpected rule=%q ext=%s", omniRule.BillingRule, omniRule.ExtendedConfig)
+	}
+	checkDec("omni prompt", omniRule.PromptRate.String(), "1.5")
+	checkDec("omni completion", omniRule.CompletionRate.String(), "9")
+
+	fixedRule := ruleByID[bindingMap["fixed-request-image"].BillingRuleID]
+	if fixedRule.BillingType != pricing.BillingTypeRequests || fixedRule.BillingRule != "per_image" {
+		t.Fatalf("fixed-request-image unexpected type=%q rule=%q", fixedRule.BillingType, fixedRule.BillingRule)
+	}
+	checkDec("fixed-request-image rate", fixedRule.FixedRate.String(), "0.05")
+}
+
+func TestLiveMuxLaPricingSync(t *testing.T) {
+	if os.Getenv("LAIAI_LIVE_MUX_TEST") != "1" {
+		t.Skip("set LAIAI_LIVE_MUX_TEST=1 to run live mux.la sync verification")
+	}
+
+	f, db, _, _, _ := setupStage2Server(t)
+	_ = db.Exec(`
+		CREATE TABLE IF NOT EXISTS model_meta (
+			model TEXT PRIMARY KEY,
+			vendor TEXT NOT NULL DEFAULT '',
+			category TEXT NOT NULL DEFAULT '',
+			tags TEXT NOT NULL DEFAULT '',
+			description TEXT NOT NULL DEFAULT '',
+			context_length INTEGER NOT NULL DEFAULT 0,
+			icon TEXT NOT NULL DEFAULT '',
+			updated_at INTEGER NOT NULL DEFAULT 0
+		);
+	`).Error
+
+	f.do(t, http.MethodPost, "/api/auth/register", "", map[string]string{"email": "livemux@test.com", "password": "longenough1"})
+	if err := db.Model(&identity.User{}).Where("email_canonical = ?", "livemux@test.com").Update("role", identity.PlatRoleSuperadmin).Error; err != nil {
+		t.Fatalf("promote superadmin: %v", err)
+	}
+	_, adminLogin := f.do(t, http.MethodPost, "/api/auth/login", "", map[string]string{"email": "livemux@test.com", "password": "longenough1"})
+	adminTok, _ := adminLogin["token"].(string)
+	if adminTok == "" {
+		t.Fatal("missing admin token")
+	}
+
+	var beforeGRCount int64
+	_ = db.Model(&GroupRatio{}).Count(&beforeGRCount).Error
+
+	// Use real outbound HTTP client (including validateUpstreamTargetURL).
+	f.srv.upstreamHTTP = nil
+
+	wSync, syncOut := f.do(t, http.MethodPost, "/api/v1/models/sync-marketplace", adminTok, map[string]any{
+		"source_url": "https://mux.la/pricing",
+	})
+	if wSync.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/models/sync-marketplace = %d body=%s", wSync.Code, wSync.Body.String())
+	}
+	t.Logf("API message: %v", syncOut["message"])
+	t.Logf("API data: %+v", syncOut["data"])
+
+	dataMap, _ := syncOut["data"].(map[string]any)
+	if gotFmt, _ := dataMap["detected_format"].(string); gotFmt != "newapi" {
+		t.Fatalf("detected_format = %q, want newapi", gotFmt)
+	}
+	if created, _ := dataMap["created_models"].(float64); int(created) < 50 {
+		t.Fatalf("unexpectedly low created_models=%v", created)
+	}
+	if fallbackLegacy, _ := dataMap["fallback_legacy"].(float64); int(fallbackLegacy) > 0 {
+		t.Errorf("fallback_legacy = %v (some tiered_expr failed to parse!)", fallbackLegacy)
+	}
+
+	var afterGRCount int64
+	_ = db.Model(&GroupRatio{}).Count(&afterGRCount).Error
+	if afterGRCount != beforeGRCount {
+		t.Fatalf("group_ratios count changed (%d -> %d); must ignore upstream group pricing", beforeGRCount, afterGRCount)
+	}
+
+	var bindings []pricing.ModelRuleBinding
+	if err := db.Find(&bindings).Error; err != nil {
+		t.Fatalf("find bindings: %v", err)
+	}
+	var allRules []pricing.BillingRule
+	if err := db.Find(&allRules).Error; err != nil {
+		t.Fatalf("find rules: %v", err)
+	}
+	ruleByID := make(map[uint64]pricing.BillingRule, len(allRules))
+	for _, r := range allRules {
+		ruleByID[r.ID] = r
+	}
+
+	byRuleKind := map[string]int{}
+	bindingMap := make(map[string]pricing.ModelRuleBinding, len(bindings))
+	zeroRateModels := []string{}
+	for _, b := range bindings {
+		bindingMap[b.Model] = b
+		if b.GroupRatiosJSON != "{}" {
+			t.Fatalf("model %s unexpectedly got group_ratios_json=%q", b.Model, b.GroupRatiosJSON)
+		}
+		if b.IsListed != 0 {
+			t.Fatalf("model %s must land unlisted in library, got is_listed=%d", b.Model, b.IsListed)
+		}
+		r, ok := ruleByID[b.BillingRuleID]
+		if !ok {
+			t.Fatalf("model %s has missing billing_rule_id=%d", b.Model, b.BillingRuleID)
+		}
+		key := r.BillingType + "/" + r.BillingRule
+		byRuleKind[key]++
+		if r.BillingType == pricing.BillingTypeTokens &&
+			r.BillingRule != "gpt_billing" &&
+			r.BillingRule != "tiered" &&
+			!r.PromptRate.IsPositive() &&
+			!r.CompletionRate.IsPositive() {
+			zeroRateModels = append(zeroRateModels, b.Model)
+		}
+		// Spot-check placeholder 37.5*2=75 leak on Claude models.
+		if strings.Contains(strings.ToLower(b.Model), "claude") && r.PromptRate.Equal(decimal.RequireFromString("75")) {
+			t.Errorf("model %s leaked placeholder ratio 75! rule=%+v", b.Model, r)
+		}
+	}
+	t.Logf("Synced %d models, %d billing_rules. Breakdown by rule: %+v", len(bindings), len(allRules), byRuleKind)
+	if len(zeroRateModels) > 0 {
+		t.Logf("Models with 0 prompt & completion rate: %v", zeroRateModels)
+	}
+
+	// Print sample models' exact synced rules
+	typesMap := map[uint64]string{}
+	for _, tp := range f.srv.listModelTypesData() {
+		typesMap[tp.ID] = tp.Name
+	}
+	byType := map[string]int{}
+	for _, b := range bindings {
+		byType[cmp.Or(typesMap[b.TypeID], strconv.FormatUint(b.TypeID, 10))]++
+	}
+	t.Logf("Breakdown by model type: %+v", byType)
+
+	samples := []string{
+		"gpt-5-pro",
+		"o4-mini",
+		"gpt-image-1",
+		"gpt-image-1.5",
+		"claude-sonnet-4-5-20250929",
+		"claude-haiku-5-5",
+		"gpt-5.6-luna",
+		"gpt-6.3-astra",
+		"gemini-omni-flash-preview",
+		"gemini-2.5-flash-preview-tts",
+		"text-embedding-3-small",
+	}
+	for _, name := range samples {
+		b, ok := bindingMap[name]
+		if !ok {
+			t.Logf("SAMPLE %-28s NOT FOUND", name)
+			continue
+		}
+		r := ruleByID[b.BillingRuleID]
+		t.Logf("SAMPLE %-28s type=%s rule=%s/%s prompt=%s comp=%s cached=%s claude_cc=%s claude_cr=%s fixed=%s tiers=%s ext=%s",
+			name, typesMap[b.TypeID], r.BillingType, r.BillingRule, r.PromptRate, r.CompletionRate, r.CachedRate,
+			r.ClaudeCacheCreationRate, r.ClaudeCacheReadRate, r.FixedRate, r.PricingTiers, r.ExtendedConfig)
+	}
+
+	// Log synced providers
+	providers := f.srv.listModelProvidersData()
+	provNames := make([]string, 0, len(providers))
+	for _, p := range providers {
+		provNames = append(provNames, p.Name+"("+p.Logo+")")
+	}
+	t.Logf("Providers (%d): %s", len(provNames), strings.Join(provNames, ", "))
+}
+
+func TestWarehouseModelBindByMIDPromotesToListed(t *testing.T) {
+	f, db, _, _, _ := setupStage2Server(t)
+
+	f.do(t, http.MethodPost, "/api/auth/register", "", map[string]string{"email": "whbind@test.com", "password": "longenough1"})
+	if err := db.Model(&identity.User{}).Where("email_canonical = ?", "whbind@test.com").Update("role", identity.PlatRoleSuperadmin).Error; err != nil {
+		t.Fatalf("promote superadmin: %v", err)
+	}
+	_, adminLogin := f.do(t, http.MethodPost, "/api/auth/login", "", map[string]string{"email": "whbind@test.com", "password": "longenough1"})
+	adminTok, _ := adminLogin["token"].(string)
+
+	const (
+		modelID = "deepseek-v4-flash-ga-260731"
+		mid     = "m-118"
+		uid     = uint64(118)
+	)
+	if err := db.Create(&pricing.ModelRuleBinding{
+		Model:       modelID,
+		DisplayName: modelID,
+		Mid:         mid,
+		UID:         uid,
+		OriginalID:  "deepseek-v4-flash",
+		IsListed:    0,
+		IsActive:    1,
+	}).Error; err != nil {
+		t.Fatalf("seed warehouse model: %v", err)
+	}
+
+	wCh, _ := f.do(t, http.MethodPost, "/api/v1/channels", adminTok, map[string]any{
+		"name":          "ark-warehouse-bind",
+		"provider_type": "volcengine",
+		"base_url":      "https://ark.cn-beijing.volces.com/api/v3",
+		"api_key":       "sk-test-warehouse",
+		"status":        1,
+		"models":        []string{mid},
+	})
+	if wCh.Code != http.StatusOK && wCh.Code != http.StatusCreated {
+		t.Fatalf("create channel failed: %d %s", wCh.Code, wCh.Body.String())
+	}
+
+	var ch relay.Channel
+	if err := db.Where("name = ?", "ark-warehouse-bind").First(&ch).Error; err != nil {
+		t.Fatalf("load channel: %v", err)
+	}
+	if !strings.Contains(ch.Models, modelID) {
+		t.Fatalf("expected channel models to resolve %s -> %s, got %q", mid, modelID, ch.Models)
+	}
+
+	var b pricing.ModelRuleBinding
+	if err := db.Where("model = ?", modelID).First(&b).Error; err != nil {
+		t.Fatalf("reload binding: %v", err)
+	}
+	if b.IsListed != 1 || b.IsActive != 1 {
+		t.Fatalf("expected warehouse model promoted (is_listed=1, is_active=1), got is_listed=%d is_active=%d", b.IsListed, b.IsActive)
 	}
 }

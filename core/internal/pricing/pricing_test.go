@@ -533,3 +533,77 @@ func TestVolcAudioGenPricing(t *testing.T) {
 		t.Fatalf("expected disabled fallback description to include 多模态参考(含视频), got %q", descDisabled)
 	}
 }
+
+func TestTokensTieredUnlimitedAndExtendedCacheWrite(t *testing.T) {
+	one := dec("1")
+	// Deliberately place unlimited tier (max_prompt_tokens=0) before 272K tier in JSON to verify sortPricingTiers ordering.
+	tieredRule := &BillingRule{
+		BillingType: BillingTypeTokens,
+		BillingRule: "tiered",
+		PricingTiers: `[
+			{"max_prompt_tokens": 0, "prompt_rate": "0.4", "completion_rate": "1.8", "cached_rate": "0.04", "cache_write_rate": "0.5", "cache_write_1h_rate": "1.0"},
+			{"max_prompt_tokens": 272, "prompt_rate": "0.2", "completion_rate": "1.2", "cached_rate": "0.02", "cache_write_rate": "0.25", "cache_write_1h_rate": "0.5"}
+		]`,
+	}
+
+	cases := []struct {
+		name  string
+		rule  *BillingRule
+		usage UsageTokens
+		feat  ExtractedFeatures
+		want  string
+	}{
+		{
+			name:  "100k hits 272k tier with 5m cache write",
+			rule:  tieredRule,
+			usage: UsageTokens{Prompt: 100_000, Completion: 10_000, Cached: 50_000, CacheCreation: 20_000},
+			want:  "0.038",
+		},
+		{
+			name:  "272k boundary hits 272k tier",
+			rule:  tieredRule,
+			usage: UsageTokens{Prompt: 272_000, Completion: 10_000},
+			want:  "0.0664",
+		},
+		{
+			name:  "300k overflows to unlimited tier with 1h cache write",
+			rule:  tieredRule,
+			usage: UsageTokens{Prompt: 300_000, Completion: 10_000, CacheCreation: 50_000, CacheCreation1h: 50_000},
+			want:  "0.188",
+		},
+		{
+			name: "standard rule uses extended 5m cache write rate",
+			rule: &BillingRule{
+				BillingType:    BillingTypeTokens,
+				BillingRule:    "standard",
+				PromptRate:     dec("1.5"),
+				CompletionRate: dec("6"),
+				CachedRate:     dec("0.15"),
+				ExtendedConfig: `{"cache_write_rate":"1.875","cache_write_1h_rate":"3"}`,
+			},
+			usage: UsageTokens{Prompt: 200_000, Completion: 10_000, CacheCreation: 100_000},
+			want:  "0.5475",
+		},
+		{
+			name: "standard rule uses extended 1h cache write rate",
+			rule: &BillingRule{
+				BillingType:    BillingTypeTokens,
+				BillingRule:    "standard",
+				PromptRate:     dec("1.5"),
+				CompletionRate: dec("6"),
+				CachedRate:     dec("0.15"),
+				ExtendedConfig: `{"cache_write_rate":"1.875","cache_write_1h_rate":"3"}`,
+			},
+			usage: UsageTokens{Prompt: 200_000, Completion: 10_000, CacheWrite: 100_000},
+			feat:  ExtractedFeatures{CacheTTL: "1h"},
+			want:  "0.66",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _ := ComputeCost(tc.rule, tc.usage, one, tc.feat)
+			assertDecEq(t, tc.name, got, dec(tc.want))
+		})
+	}
+}

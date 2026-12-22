@@ -3,7 +3,7 @@ import { Typography, List, Spin, Button, Space, Tooltip, Input, Dropdown, Popcon
 import { useNavigate } from 'react-router-dom';
 import request from '../../utils/request';
 import type { Channel, ModelModel } from '../../types';
-import { modelMatchesKeyword } from '../../utils/modelKeywordMatch';
+import { getModelGmid, modelMatchesKeyword, normalizeGmidQuery } from '../../utils/modelKeywordMatch';
 import { channelEditPath } from './channelPaths';
 import { copyToClipboard } from '../../utils/clipboard';
 import SmartSvgIcon from '../../components/SmartSvgIcon';
@@ -36,6 +36,9 @@ interface ModelChannelGroup {
   model: string;
   modelName: string;
   modelId: string;
+  originalId?: string;
+  gmid?: string;
+  isListed?: boolean;
   modelIdAlias?: string;
   remark?: string;
   channels: Channel[];
@@ -584,6 +587,7 @@ const ModelChannelsDisplay: React.FC = () => {
   const [allChannels, setAllChannels] = useState<Channel[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchMode, setSearchMode] = useState<SearchMode>('fuzzy');
+  const [showUnbound, setShowUnbound] = useState(false);
   const [sortOption, setSortOption] = useState<SortOption>('name_asc');
   const [copiedMid, setCopiedMid] = useState<string | null>(null);
 
@@ -593,14 +597,18 @@ const ModelChannelsDisplay: React.FC = () => {
   const fetchData = useCallback(async () => {
     setLoading(true);
     try {
-      const [channelsResp, modelsResp, typesResp] = await Promise.all([
+      const [channelsResp, modelsResp, libResp, typesResp] = await Promise.all([
         request.get('/channels') as unknown as Promise<{ data: Channel[] }>,
         request.get('/models') as unknown as Promise<{ data: ModelModel[] }>,
+        (request.get('/models', { params: { source: 'library' } }) as unknown as Promise<{ data: ModelModel[] }>).catch(() => ({ data: [] })),
         request.get('/model-types') as Promise<any>
       ]);
       
       const channels = channelsResp.data || [];
-      const models = modelsResp.data || [];
+      const listedModels = modelsResp.data || [];
+      const listedMidSet = new Set(listedModels.map(m => String(m.mid)));
+      const libModels = (libResp?.data || []).filter(m => m.library_kind === 'unlisted' && !listedMidSet.has(String(m.mid)));
+      const models = [...listedModels, ...libModels];
       const types = Array.isArray(typesResp) ? typesResp : (typesResp as any)?.data || [];
       
       setAllChannels(channels);
@@ -643,10 +651,14 @@ const ModelChannelsDisplay: React.FC = () => {
       const groupedData: ModelChannelGroup[] = Object.keys(modelMap).map(model => {
         const rec = resolveModel(model);
         const typeInfo = rec ? modelTypeMap[rec.mid] : modelTypeMap[model];
+        const origId = rec?.original_id || '';
         return {
           model,
           modelName: rec?.name || model,
           modelId: rec?.model_id || '',
+          originalId: origId,
+          gmid: getModelGmid(origId),
+          isListed: rec ? (rec.library_kind !== 'unlisted' && rec.is_listed !== 0) : false,
           modelIdAlias: rec?.model_id_alias || '',
           remark: rec?.remark,
           channels: modelMap[model].sort((a, b) => {
@@ -675,34 +687,47 @@ const ModelChannelsDisplay: React.FC = () => {
     fetchData();
   }, [fetchData]);
 
+  const gmidGroupCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of data) {
+      if (item.gmid) counts.set(item.gmid, (counts.get(item.gmid) || 0) + 1);
+    }
+    return counts;
+  }, [data]);
+
+  const matchSearchItem = useCallback((item: ModelChannelGroup, q: string) => {
+    const qLower = q.toLowerCase();
+    if (searchMode === 'exact') {
+      const normGmid = normalizeGmidQuery(q);
+      if (normGmid && item.gmid === normGmid) return true;
+      return [item.model, item.modelName, item.modelId, item.modelIdAlias, item.originalId].some(
+        v => (v || '').toLowerCase() === qLower
+      );
+    }
+    return (
+      modelMatchesKeyword(
+        {
+          name: item.modelName,
+          model_id: item.modelId,
+          mid: item.model,
+          model_id_alias: item.modelIdAlias,
+          remark: item.remark,
+          original_id: item.originalId,
+          gmid: item.gmid,
+        },
+        q,
+      ) || item.channels.some(c => c.name.toLowerCase().includes(qLower))
+    );
+  }, [searchMode]);
+
   // Filter and sort data
   const filteredData = useMemo(() => {
     const q = searchQuery.trim();
     if (!q) return [];
 
     let result = data.filter(item => {
-      if (item.channels.length === 0) return false;
-
-      if (searchMode === 'exact') {
-        const qLower = q.toLowerCase();
-        return [item.model, item.modelName, item.modelId, item.modelIdAlias].some(
-          v => (v || '').toLowerCase() === qLower
-        );
-      }
-
-      const qLower = q.toLowerCase();
-      return (
-        modelMatchesKeyword(
-          {
-            name: item.modelName,
-            model_id: item.modelId,
-            mid: item.model,
-            model_id_alias: item.modelIdAlias,
-            remark: item.remark,
-          },
-          q,
-        ) || item.channels.some(c => c.name.toLowerCase().includes(qLower))
-      );
+      if (!showUnbound && item.channels.length === 0) return false;
+      return matchSearchItem(item, q);
     });
 
     // Sorting
@@ -718,7 +743,13 @@ const ModelChannelsDisplay: React.FC = () => {
     });
 
     return result;
-  }, [data, searchQuery, searchMode, sortOption]);
+  }, [data, searchQuery, showUnbound, matchSearchItem, sortOption]);
+
+  const unboundMatchCount = useMemo(() => {
+    const q = searchQuery.trim();
+    if (!q || showUnbound) return 0;
+    return data.filter(item => item.channels.length === 0 && matchSearchItem(item, q)).length;
+  }, [data, searchQuery, showUnbound, matchSearchItem]);
 
   const handleCopyModelId = (mid: string, e?: React.MouseEvent) => {
     e?.stopPropagation();
@@ -877,13 +908,22 @@ const ModelChannelsDisplay: React.FC = () => {
             ]}
           />
 
+          <Button
+            size="small"
+            type={showUnbound ? 'primary' : 'default'}
+            onClick={() => setShowUnbound((prev) => !prev)}
+            style={{ borderRadius: 6 }}
+          >
+            {showUnbound ? '含未绑定/仓库' : '仅已绑定'}
+          </Button>
+
           <Input
-            placeholder={searchMode === 'exact' ? '精确匹配名称或 ID...' : '搜索名称、ID 或关联渠道...'}
+            placeholder={searchMode === 'exact' ? '精确匹配名称、ID 或 GMID...' : '搜索名称、ID、MID 或 GMID...'}
             allowClear
             size="small"
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
-            style={{ width: 220, borderRadius: 6 }}
+            style={{ width: 240, borderRadius: 6 }}
             prefix={<Search style={{ width: 14, height: 14, opacity: 0.45 }} />}
           />
 
@@ -908,30 +948,39 @@ const ModelChannelsDisplay: React.FC = () => {
               description={
                 searchQuery.trim() ? (
                   <div>
-                    <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 6 }}>未找到匹配的模型</div>
+                    <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 6 }}>未找到已绑定渠道的匹配模型</div>
                     <Text type="secondary" style={{ fontSize: 13 }}>
-                      请尝试清空搜索词
+                      {unboundMatchCount > 0
+                        ? `另有 ${unboundMatchCount} 个未绑定渠道的匹配模型（含模型仓库），可点击下方按钮展示并快速绑定`
+                        : '请尝试清空搜索词或切换模糊/精准模式'}
                     </Text>
                   </div>
                 ) : (
                   <div>
                     <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 6 }}>搜索后展示可用渠道</div>
                     <Text type="secondary" style={{ fontSize: 13 }}>
-                      输入模型名称、模型ID或MID
+                      输入模型名称、模型ID、MID 或 GMID
                     </Text>
                   </div>
                 )
               }
             >
               {searchQuery.trim() ? (
-                <Button 
-                  size="small" 
-                  onClick={() => {
-                    setSearchQuery('');
-                  }}
-                >
-                  清空搜索
-                </Button>
+                <Space>
+                  {unboundMatchCount > 0 && (
+                    <Button type="primary" size="small" onClick={() => setShowUnbound(true)}>
+                      展示未绑定/仓库模型 ({unboundMatchCount})
+                    </Button>
+                  )}
+                  <Button
+                    size="small"
+                    onClick={() => {
+                      setSearchQuery('');
+                    }}
+                  >
+                    清空搜索
+                  </Button>
+                </Space>
               ) : null}
             </Empty>
           </div>
@@ -995,6 +1044,37 @@ const ModelChannelsDisplay: React.FC = () => {
                                 }}>
                                   {item.typeName}
                                 </span>
+                              )}
+
+                              {item.gmid && ((gmidGroupCounts.get(item.gmid) || 0) > 1 || Boolean(normalizeGmidQuery(searchQuery))) && (
+                                <span style={{
+                                  fontSize: 9.5,
+                                  fontWeight: 600,
+                                  padding: '1px 5px',
+                                  borderRadius: 4,
+                                  background: 'var(--ant-color-fill-alter, #f4f4f5)',
+                                  border: '1px solid var(--ant-color-border-secondary, #e4e4e7)',
+                                  color: 'var(--ant-color-text-secondary, #71717a)',
+                                  whiteSpace: 'nowrap'
+                                }}>
+                                  GMID: {item.gmid}
+                                </span>
+                              )}
+
+                              {item.isListed === false && (
+                                <Tooltip title="来自模型仓库，绑定渠道后将自动上架至运营模型">
+                                  <span style={{
+                                    fontSize: 9.5,
+                                    fontWeight: 600,
+                                    padding: '1px 5px',
+                                    borderRadius: 4,
+                                    background: 'rgba(22, 119, 255, 0.12)',
+                                    color: '#1677ff',
+                                    whiteSpace: 'nowrap'
+                                  }}>
+                                    模型仓库
+                                  </span>
+                                </Tooltip>
                               )}
 
                               {item.remark && (

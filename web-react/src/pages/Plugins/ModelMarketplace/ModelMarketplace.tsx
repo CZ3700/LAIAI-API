@@ -3247,7 +3247,8 @@ const ModelMarketplace: React.FC = () => {
               items.push({ label: tp('text_output'), price: tier.completion_rate, unit: '/ 1M' });
               if (tier.audio_prompt_rate > 0) items.push({ label: tp('audio_input'), price: tier.audio_prompt_rate, unit: '/ 1M' });
               if (tier.cached_rate > 0) items.push({ label: tp('cache_read'), price: tier.cached_rate, unit: '/ 1M' });
-              if (tier.cache_write_rate > 0) items.push({ label: tp('cache_write'), price: tier.cache_write_rate, unit: '/ 1M' });
+              if (tier.cache_write_rate > 0) items.push({ label: tier.cache_write_1h_rate > 0 ? tp('cache_write_5m_short', '写缓(5m)') : tp('cache_write'), price: tier.cache_write_rate, unit: '/ 1M' });
+              if (tier.cache_write_1h_rate > 0) items.push({ label: tp('cache_write_1h_short', '写缓(1h)'), price: tier.cache_write_1h_rate, unit: '/ 1M' });
               if (tier.audio_cached_rate > 0) items.push({ label: tp('audio_cache'), price: tier.audio_cached_rate, unit: '/ 1M' });
               if (hasFast) {
                 if (tier.fast_prompt_rate > 0) items.push({ label: tp('low_latency_prompt'), price: tier.fast_prompt_rate || tier.prompt_rate, unit: '/ 1M' });
@@ -3491,17 +3492,19 @@ const ModelMarketplace: React.FC = () => {
     const fRate = billing.fixed_rate ? Number(billing.fixed_rate) : 0;
     const dRate = billing.duration_rate ? Number(billing.duration_rate) : 0;
     const cacheVal = Number(billing.cached_rate) || 0;
-    const ccCreate = Number(billing.claude_cache_creation_rate) || Number(ext.claude_cache_creation_rate) || 0;
-    const ccCreate1h = Number(ext.claude_cache_creation_1h_rate) || 0;
+    const ccCreate = Number(billing.claude_cache_creation_rate) || Number(ext.claude_cache_creation_rate) || Number(ext.cache_write_rate) || 0;
+    const ccCreate1h = Number(ext.claude_cache_creation_1h_rate) || Number(ext.cache_write_1h_rate) || 0;
     const ccRead = Number(billing.claude_cache_read_rate) || Number(ext.claude_cache_read_rate) || 0;
+    const videoOutRate = Number(ext.video_output_rate) || 0;
 
-    if (pRate > 0 || cRate > 0 || cacheVal > 0 || ccCreate > 0 || ccCreate1h > 0 || ccRead > 0) {
+    if (pRate > 0 || cRate > 0 || cacheVal > 0 || ccCreate > 0 || ccCreate1h > 0 || ccRead > 0 || videoOutRate > 0) {
       if (pRate > 0) items.push({ label: tp('input', '输入'), price: pRate, unit: '/ 1M' });
       if (cRate > 0) items.push({ label: tp('output', '输出'), price: cRate, unit: '/ 1M' });
       const effRead = cacheVal > 0 ? cacheVal : ccRead;
       if (effRead > 0) items.push({ label: tp('cache_read_short', '读缓'), price: effRead, unit: '/ 1M' });
       if (ccCreate > 0) items.push({ label: ccCreate1h > 0 ? tp('cache_write_5m_short', '写缓(5m)') : tp('cache_write_short', '写缓'), price: ccCreate, unit: '/ 1M' });
       if (ccCreate1h > 0) items.push({ label: tp('cache_write_1h_short', '写缓(1h)'), price: ccCreate1h, unit: '/ 1M' });
+      if (videoOutRate > 0) items.push({ label: tp('video_generation', '视频输出'), price: videoOutRate, unit: '/ 1M' });
     } else if (fRate > 0) {
       const isImageRule = ['per_image', 'vidu_image', 'image_resolution', 'image_size_pixel', 'volc_seedream_pro'].includes(br || '') ||
         (br || '').includes('image') ||

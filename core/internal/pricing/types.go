@@ -164,6 +164,7 @@ type PricingTier struct {
 	CompletionRate      decimal.Decimal  `json:"completion_rate"`
 	CachedRate          decimal.Decimal  `json:"cached_rate"`
 	CacheWriteRate      decimal.Decimal  `json:"cache_write_rate"`
+	CacheWrite1hRate    decimal.Decimal  `json:"cache_write_1h_rate,omitempty"`
 	AudioPromptRate     decimal.Decimal  `json:"audio_prompt_rate"`
 	AudioCachedRate     decimal.Decimal  `json:"audio_cached_rate"`
 	FastPromptRate      decimal.Decimal  `json:"fast_prompt_rate"`

@@ -1292,8 +1292,16 @@ const ChannelConfigs: React.FC = () => {
     );
   };
 
+  const statusScopedConfigs = useMemo(
+    () =>
+      statusFilter === 'all'
+        ? configs
+        : configs.filter((config) => (statusFilter === 1 ? Number(config.status ?? 1) === 1 : Number(config.status ?? 1) !== 1)),
+    [configs, statusFilter],
+  );
+
   const filteredConfigs = configs.filter(config => {
-    if (statusFilter !== 'all' && (config.status ?? 1) !== statusFilter) {
+    if (statusFilter !== 'all' && (statusFilter === 1 ? Number(config.status ?? 1) !== 1 : Number(config.status ?? 1) === 1)) {
       return false;
     }
     const catIds = resolveRecordCategoryIds(config);
@@ -1965,8 +1973,8 @@ const ChannelConfigs: React.FC = () => {
           <Segmented
             options={[
               { label: `全部 (${configs.length})`, value: 'all' },
-              { label: `激活 (${configs.filter(c => (c.status ?? 1) === 1).length})`, value: '1' },
-              { label: `已禁用 (${configs.filter(c => (c.status ?? 1) === 0).length})`, value: '0' },
+              { label: `激活 (${configs.filter(c => Number(c.status ?? 1) === 1).length})`, value: '1' },
+              { label: `已禁用 (${configs.filter(c => Number(c.status ?? 1) !== 1).length})`, value: '0' },
             ]}
             value={statusFilter === 'all' ? 'all' : statusFilter.toString()}
             onChange={(val) => setStatusFilter(val === 'all' ? 'all' : parseInt(val as string, 10))}
@@ -2007,16 +2015,16 @@ const ChannelConfigs: React.FC = () => {
           <Text type="secondary" style={{ width: 80, flexShrink: 0, fontSize: 13 }}>上游分类</Text>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, flexGrow: 1 }}>
             {([
-              { key: 'all' as const, label: '全部', count: configs.length },
+              { key: 'all' as const, label: '全部', count: statusScopedConfigs.length },
               ...categories.map(c => ({
                 key: c.id,
                 label: c.name,
-                count: configs.filter(ch => resolveRecordCategoryIds(ch).includes(c.id)).length,
+                count: statusScopedConfigs.filter(ch => resolveRecordCategoryIds(ch).includes(c.id)).length,
               })),
               {
                 key: 'unclassified' as const,
                 label: '未分类',
-                count: configs.filter(ch => resolveRecordCategoryIds(ch).length === 0).length,
+                count: statusScopedConfigs.filter(ch => resolveRecordCategoryIds(ch).length === 0).length,
               },
             ] as { key: number | 'all' | 'unclassified'; label: string; count: number }[]).map(item => {
               const selected = categoryFilter === item.key;

@@ -530,6 +530,8 @@
     "probe_imported_only": "Imported to model library ({{imported}} new, {{existing}} existing)",
     "probe_key_placeholder": "API Key (leave blank to reuse selected upstream key via /v1/models)",
     "probe_modal_title": "Probe & Import Models from Upstream",
+    "probe_ready_hint": "Verify the target URL and API Key, then click Probe (leave API Key blank if reusing a configured upstream channel key).",
+    "probe_require_key": "Please enter an API Key (or select an upstream channel with a saved key) before probing",
     "probe_require_source": "Select an upstream channel or enter Base URL first",
     "probe_select_at_least_one": "Please select at least one model",
     "probe_select_current": "Select Visible",

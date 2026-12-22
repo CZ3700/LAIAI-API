@@ -47,6 +47,7 @@ var (
 // SyncMarketplaceRequest configures manual/API model marketplace collection and sync.
 type SyncMarketplaceRequest struct {
 	SourceURL            string `json:"source_url"`
+	SourceFormat         string `json:"source_format"` // auto (default) | marketplace | newapi
 	ExcludeSelfDeveloped *bool  `json:"exclude_self_developed"`
 	SyncIcons            *bool  `json:"sync_icons"`
 	SyncBillingRules     *bool  `json:"sync_billing_rules"`
@@ -57,6 +58,7 @@ type SyncMarketplaceRequest struct {
 // SyncMarketplaceResult summarizes synchronized brands, SVGs, billing rules, and models.
 type SyncMarketplaceResult struct {
 	SourceOrigin        string   `json:"source_origin"`
+	DetectedFormat      string   `json:"detected_format,omitempty"`
 	TotalUpstream       int      `json:"total_upstream"`
 	SkippedArtsModels   int      `json:"skipped_arts_models"`
 	DeduplicatedModels  int      `json:"deduplicated_models"`
@@ -66,6 +68,8 @@ type SyncMarketplaceResult struct {
 	SyncedIcons         int      `json:"synced_icons"`
 	CreatedBillingRules int      `json:"created_billing_rules"`
 	ReusedBillingRules  int      `json:"reused_billing_rules"`
+	TieredModels        int      `json:"tiered_models,omitempty"`
+	FallbackLegacy      int      `json:"fallback_legacy,omitempty"`
 	MatchedForwardRules int      `json:"matched_forward_rules"`
 	SampleModels        []string `json:"sample_models,omitempty"`
 }
@@ -186,7 +190,7 @@ func isPromoPseudoBrand(name, nameEn string) bool {
 func canonicalBrandKey(name, nameEn, logo string) string {
 	combined := strings.ToLower(strings.TrimSpace(name + " " + nameEn + " " + logo))
 	switch {
-	case strings.Contains(combined, "火山") || strings.Contains(combined, "volcengine") || strings.Contains(combined, "doubao"):
+	case strings.Contains(combined, "火山") || strings.Contains(combined, "volcengine") || strings.Contains(combined, "doubao") || strings.Contains(combined, "字节") || strings.Contains(combined, "bytedance"):
 		return "volcengine"
 	case strings.Contains(combined, "阿里") || strings.Contains(combined, "百炼") || strings.Contains(combined, "aliyun") || strings.Contains(combined, "alibabacloud") || strings.Contains(combined, "qwen"):
 		return "aliyun"
@@ -196,6 +200,8 @@ func canonicalBrandKey(name, nameEn, logo string) string {
 		return "kimi"
 	case strings.Contains(combined, "智谱") || strings.Contains(combined, "glm") || strings.Contains(combined, "zai"):
 		return "glm"
+	case strings.Contains(combined, "讯飞") || strings.Contains(combined, "spark") || strings.Contains(combined, "iflytek"):
+		return "xfyun"
 	case strings.Contains(combined, "midjourney") || strings.TrimSpace(strings.ToLower(name)) == "mj":
 		return "midjourney"
 	case strings.Contains(combined, "腾讯") || strings.Contains(combined, "qcloud") || strings.Contains(combined, "tencent"):
@@ -358,6 +364,8 @@ func normalizeUpstreamBillingRule(b *upstreamMarketplaceBilling) (pricing.Billin
 		pt = "standard"
 	} else if strings.EqualFold(br, "fixed") {
 		pt = "fixed"
+	} else if strings.EqualFold(br, "tiered") {
+		pt = "tiered"
 	}
 	tiers := normalizeEmbeddedJSON(b.PricingTiers, "[]")
 	extCfg := normalizeEmbeddedJSON(b.ExtendedConfig, "{}")
@@ -598,7 +606,73 @@ func truncateText(s string, maxRunes int) string {
 	return string(runes[:maxRunes])
 }
 
-// SyncMarketplaceCatalog collects models, brands, SVG icons, billing rules, and brand forward protocols from a compatible marketplace source.
+func (s *Server) fetchMarketplaceCatalogPayload(ctx context.Context, cl *http.Client, rawSourceURL, origin, sourceFormat string) (upstreamMarketplaceResponse, string, int, int, error) {
+	format := normalizeSyncSourceFormat(sourceFormat)
+
+	fetchMarketplace := func() (upstreamMarketplaceResponse, error) {
+		payloadBytes, status, err := s.fetchHTTPBytes(ctx, cl, origin+"/api/v1/marketplace/public", "application/json", maxMarketplacePayloadBytes)
+		if err != nil {
+			return upstreamMarketplaceResponse{}, fmt.Errorf("采集模型广场失败: %w", err)
+		}
+		if status < 200 || status >= 300 {
+			return upstreamMarketplaceResponse{}, fmt.Errorf("上游模型广场返回 HTTP %d", status)
+		}
+		var payload upstreamMarketplaceResponse
+		if err := json.Unmarshal(payloadBytes, &payload); err != nil {
+			return upstreamMarketplaceResponse{}, fmt.Errorf("解析模型广场响应失败: %w", err)
+		}
+		return payload, nil
+	}
+
+	fetchNewAPI := func() (upstreamMarketplaceResponse, int, int, error) {
+		payloadBytes, status, err := s.fetchHTTPBytes(ctx, cl, origin+"/api/pricing", "application/json", maxMarketplacePayloadBytes)
+		if err != nil {
+			return upstreamMarketplaceResponse{}, 0, 0, fmt.Errorf("采集 NewAPI 价格表失败: %w", err)
+		}
+		if status < 200 || status >= 300 {
+			return upstreamMarketplaceResponse{}, 0, 0, fmt.Errorf("上游 /api/pricing 返回 HTTP %d", status)
+		}
+		quotaPerUnit := s.fetchNewAPIQuotaPerUnit(ctx, cl, origin)
+		payload, tieredCount, fallbackLegacyCount, err := convertNewAPIPricingToMarketplace(payloadBytes, quotaPerUnit)
+		if err != nil {
+			return upstreamMarketplaceResponse{}, 0, 0, fmt.Errorf("解析 /api/pricing 响应失败: %w", err)
+		}
+		return payload, tieredCount, fallbackLegacyCount, nil
+	}
+
+	switch format {
+	case marketplaceFormatMarketplace:
+		payload, err := fetchMarketplace()
+		return payload, marketplaceFormatMarketplace, 0, 0, err
+	case marketplaceFormatNewAPI:
+		payload, tieredCount, fallbackLegacyCount, err := fetchNewAPI()
+		return payload, marketplaceFormatNewAPI, tieredCount, fallbackLegacyCount, err
+	default:
+		if urlPathHintsNewAPI(rawSourceURL) {
+			payload, tieredCount, fallbackLegacyCount, newAPIErr := fetchNewAPI()
+			if newAPIErr == nil {
+				return payload, marketplaceFormatNewAPI, tieredCount, fallbackLegacyCount, nil
+			}
+			if mktPayload, mktErr := fetchMarketplace(); mktErr == nil && len(mktPayload.Models) > 0 {
+				return mktPayload, marketplaceFormatMarketplace, 0, 0, nil
+			}
+			return upstreamMarketplaceResponse{}, "", 0, 0, newAPIErr
+		}
+		mktPayload, mktErr := fetchMarketplace()
+		if mktErr == nil && len(mktPayload.Models) > 0 {
+			return mktPayload, marketplaceFormatMarketplace, 0, 0, nil
+		}
+		if newAPIPayload, tieredCount, fallbackLegacyCount, newAPIErr := fetchNewAPI(); newAPIErr == nil {
+			return newAPIPayload, marketplaceFormatNewAPI, tieredCount, fallbackLegacyCount, nil
+		}
+		if mktErr == nil {
+			return mktPayload, marketplaceFormatMarketplace, 0, 0, nil
+		}
+		return upstreamMarketplaceResponse{}, "", 0, 0, mktErr
+	}
+}
+
+// SyncMarketplaceCatalog collects models, brands, SVG icons, billing rules, and brand forward protocols from a compatible marketplace or NewAPI pricing source.
 func (s *Server) SyncMarketplaceCatalog(ctx context.Context, opts SyncMarketplaceRequest) (*SyncMarketplaceResult, error) {
 	origin, err := parseMarketplaceOrigin(opts.SourceURL)
 	if err != nil {
@@ -619,16 +693,9 @@ func (s *Server) SyncMarketplaceCatalog(ctx context.Context, opts SyncMarketplac
 	cl := s.upstreamHTTPClient()
 	fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	payloadBytes, status, err := s.fetchHTTPBytes(fetchCtx, cl, origin+"/api/v1/marketplace/public", "application/json", maxMarketplacePayloadBytes)
+	payload, detectedFormat, tieredCount, fallbackLegacyCount, err := s.fetchMarketplaceCatalogPayload(fetchCtx, cl, opts.SourceURL, origin, opts.SourceFormat)
 	if err != nil {
-		return nil, fmt.Errorf("采集模型广场失败: %w", err)
-	}
-	if status < 200 || status >= 300 {
-		return nil, fmt.Errorf("上游模型广场返回 HTTP %d", status)
-	}
-	var payload upstreamMarketplaceResponse
-	if err := json.Unmarshal(payloadBytes, &payload); err != nil {
-		return nil, fmt.Errorf("解析模型广场响应失败: %w", err)
+		return nil, err
 	}
 
 	excludedProvIDs := make(map[uint64]bool)
@@ -645,8 +712,11 @@ func (s *Server) SyncMarketplaceCatalog(ctx context.Context, opts SyncMarketplac
 	}
 
 	res := &SyncMarketplaceResult{
-		SourceOrigin:  origin,
-		TotalUpstream: len(payload.Models),
+		SourceOrigin:   origin,
+		DetectedFormat: detectedFormat,
+		TotalUpstream:  len(payload.Models),
+		TieredModels:   tieredCount,
+		FallbackLegacy: fallbackLegacyCount,
 	}
 
 	// Filter and deduplicate upstream models cleanly by model_id.
@@ -758,8 +828,8 @@ func (s *Server) SyncMarketplaceCatalog(ctx context.Context, opts SyncMarketplac
 		provByCanonical[canonicalBrandKey(pv.Name, pv.NameEn, pv.Logo)] = pv
 	}
 
-	// Collect SVG icons from kept providers, types, and models.
-	if syncIcons {
+	// Collect SVG icons from kept providers, types, and models (LAIAI marketplace sources only; NewAPI maps to local built-in icons).
+	if syncIcons && detectedFormat != marketplaceFormatNewAPI {
 		slugSet := make(map[string]bool)
 		addSlug := func(raw string) {
 			if slug := safeIconSlug(raw); slug != "" {
@@ -1183,12 +1253,17 @@ func (s *Server) v1AdminSyncMarketplace(c *gin.Context) {
 		return
 	}
 	s.writeAudit(c, "v1_marketplace_sync", res.SourceOrigin,
-		fmt.Sprintf("created=%d updated=%d skipped_arts=%d icons=%d", res.CreatedModels, res.UpdatedModels, res.SkippedArtsModels, res.SyncedIcons))
+		fmt.Sprintf("format=%s created=%d updated=%d tiered=%d skipped_arts=%d icons=%d",
+			cmp.Or(res.DetectedFormat, marketplaceFormatMarketplace), res.CreatedModels, res.UpdatedModels, res.TieredModels, res.SkippedArtsModels, res.SyncedIcons))
+	formatNote := ""
+	if res.DetectedFormat == marketplaceFormatNewAPI {
+		formatNote = fmt.Sprintf("（NewAPI 基础价/分档模式，含分档 %d 个，已忽略分组定价）", res.TieredModels)
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data":    res,
-		"message": fmt.Sprintf("已采集 %d 个模型至模型仓库（新增 %d / 更新 %d，剔除自研 %d 个，待渠道接入后自动投入使用）、品牌 %d 个、图标 %d 个、计费规则 %d/%d",
-			res.DeduplicatedModels, res.CreatedModels, res.UpdatedModels, res.SkippedArtsModels,
+		"message": fmt.Sprintf("已采集 %d 个模型至模型仓库%s（新增 %d / 更新 %d，剔除自研 %d 个，待渠道接入后自动投入使用）、品牌 %d 个、图标 %d 个、计费规则 %d/%d",
+			res.DeduplicatedModels, formatNote, res.CreatedModels, res.UpdatedModels, res.SkippedArtsModels,
 			res.SyncedProviders, res.SyncedIcons, res.CreatedBillingRules, res.CreatedBillingRules+res.ReusedBillingRules),
 	})
 }

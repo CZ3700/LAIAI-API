@@ -836,7 +836,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
           </Space>
         </Header>
 
-        <Content style={{ padding: isMobile ? 12 : 20, maxWidth: 1640, width: '100%', minWidth: 0, margin: '0 auto', overflowX: 'hidden' }}>
+        <Content style={{ padding: isMobile ? 12 : 16, width: '100%', minWidth: 0, overflowX: 'hidden' }}>
           <Outlet context={outletCtx} />
         </Content>
       </Layout>

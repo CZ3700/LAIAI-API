@@ -1517,6 +1517,7 @@ const BillingRules: React.FC = () => {
             ...tier,
             cached_rate: tier.cached_rate || 0,
             cache_write_rate: tier.cache_write_rate || 0,
+            cache_write_1h_rate: tier.cache_write_1h_rate || 0,
           };
           t.enabled ??= true;
           if (values.billing_rule === 'image_size_pixel') {
@@ -2649,14 +2650,14 @@ const BillingRules: React.FC = () => {
                           <RuleContainer
                             isLight={_isLight}
                             title={t('models.pricing_tiers')}
-                            description="上限单位 K（如 272 代表 ≤272K）。读写缓存选填，留空则按输入价计。"
+                            description="上限单位 K（如 272 代表 ≤272K，0 代表不限输入）。读写缓存选填，留空则按输入价计。"
                           >
                             <Form.List name="pricing_tiers" initialValue={[]}>
                               {(fields, { add, remove }) => (
                                 <>
                                   {fields.map(({ key, name, ...restField }) => (
                                     <Row key={key} gutter={[8, 8]} align="middle" style={{ marginBottom: 12 }}>
-                                      <Col span={6}>
+                                      <Col xs={24} md={5}>
                                         <Space.Compact style={{ width: '100%' }}>
                                           <Form.Item {...restField} name={[name, 'max_prompt_tokens']} rules={[{ required: true, message: '' }]} noStyle>
                                             <InputNumber placeholder="输入上限(K)" style={{ width: '50%' }} />
@@ -2666,27 +2667,32 @@ const BillingRules: React.FC = () => {
                                           </Form.Item>
                                         </Space.Compact>
                                       </Col>
-                                      <Col span={4}>
+                                      <Col xs={12} md={3}>
                                         <Form.Item {...restField} name={[name, 'prompt_rate']} rules={[{ required: true }]} noStyle>
                                           <InputNumber placeholder={t('models.input_rate')} style={{ width: '100%' }} precision={6} />
                                         </Form.Item>
                                       </Col>
-                                      <Col span={4}>
+                                      <Col xs={12} md={3}>
                                         <Form.Item {...restField} name={[name, 'completion_rate']} rules={[{ required: true }]} noStyle>
                                           <InputNumber placeholder={t('models.output_rate')} style={{ width: '100%' }} precision={6} />
                                         </Form.Item>
                                       </Col>
-                                      <Col span={4}>
+                                      <Col xs={8} md={3}>
                                         <Form.Item {...restField} name={[name, 'cached_rate']} noStyle>
                                           <InputNumber placeholder="读缓存" style={{ width: '100%' }} precision={6} />
                                         </Form.Item>
                                       </Col>
-                                      <Col span={4}>
+                                      <Col xs={8} md={4}>
                                         <Form.Item {...restField} name={[name, 'cache_write_rate']} noStyle>
-                                          <InputNumber placeholder="写缓存" style={{ width: '100%' }} precision={6} />
+                                          <InputNumber placeholder="写缓存(5m)" style={{ width: '100%' }} precision={6} />
                                         </Form.Item>
                                       </Col>
-                                      <Col span={2} style={{ textAlign: 'right' }}>
+                                      <Col xs={8} md={4}>
+                                        <Form.Item {...restField} name={[name, 'cache_write_1h_rate']} noStyle>
+                                          <InputNumber placeholder="写缓存(1h)" style={{ width: '100%' }} precision={6} />
+                                        </Form.Item>
+                                      </Col>
+                                      <Col xs={24} md={2} style={{ textAlign: 'right' }}>
                                         <Button type="text" danger icon={<DeleteOutlined />} onClick={() => remove(name)} />
                                       </Col>
                                     </Row>

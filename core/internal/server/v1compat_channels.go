@@ -107,8 +107,14 @@ func (s *Server) resolveCanonicalChannelModels(ctx context.Context, raw []string
 		midToModel["m-"+strconv.FormatUint(modelNumericID(modelName), 10)] = modelName
 	}
 	var bindings []pricing.ModelRuleBinding
-	if err := s.readOnly().WithContext(ctx).Select("model").Find(&bindings).Error; err == nil {
+	if err := s.readOnly().WithContext(ctx).Select("model, mid, uid").Find(&bindings).Error; err == nil {
 		for _, b := range bindings {
+			if m := strings.TrimSpace(b.Mid); m != "" {
+				midToModel[m] = b.Model
+			}
+			if b.UID > 0 {
+				midToModel["m-"+strconv.FormatUint(b.UID, 10)] = b.Model
+			}
 			midToModel["m-"+strconv.FormatUint(modelNumericID(b.Model), 10)] = b.Model
 		}
 	}

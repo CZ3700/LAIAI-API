@@ -9,6 +9,7 @@ import { useTranslation } from 'react-i18next';
 import { useNavigate, useLocation, useParams, useSearchParams, Navigate } from 'react-router-dom';
 import request from '../../utils/request';
 import { localizeFeatureTag } from '../../utils/language';
+import { modelMatchesKeyword } from '../../utils/modelKeywordMatch';
 import useSettingsStore from '../../store/settings';
 import type { Channel, ChannelCategory, ServiceGroup } from '../../types';
 import { useThemeStore } from '../../store/theme';
@@ -243,7 +244,7 @@ function channelBoundModels(record: Channel): string[] {
   return record.models.filter((m) => !!m && String(m).trim());
 }
 
-/** 按模型名称 / 模型 ID / MID（含模型 ID 别名）找出「选择模型」里绑定了它的渠道分组 */
+/** 按模型名称 / 模型 ID / MID / 别名 / GMID 找出「选择模型」里绑定了它的渠道分组 */
 function locateChannelIdsByModel(
   query: string,
   listed: any[],
@@ -253,7 +254,7 @@ function locateChannelIdsByModel(
   const q = query.trim().toLowerCase();
   if (!q) return null;
 
-  const catalog = new Map<string, { name: string; modelId: string; mid: string; alias: string }>();
+  const catalog = new Map<string, { name: string; modelId: string; mid: string; alias: string; originalId: string }>();
   const put = (m: any) => {
     const mid = String(m?.mid || '').trim();
     const modelId = String(m?.model_id || '').trim();
@@ -264,13 +265,14 @@ function locateChannelIdsByModel(
       modelId,
       mid,
       alias: String(m?.model_id_alias || '').trim(),
+      originalId: String(m?.original_id || '').trim(),
     });
   };
   for (const m of listed) put(m);
   for (const m of unlisted) put(m);
 
-  const hit = (name: string, modelId: string, mid: string, alias: string) =>
-    [name, modelId, mid, alias].some((v) => v && v.toLowerCase().includes(q));
+  const hit = (name: string, modelId: string, mid: string, alias: string, originalId: string) =>
+    modelMatchesKeyword({ name, model_id: modelId, mid, model_id_alias: alias, original_id: originalId }, query);
 
   const byKey = new Map<string, Channel[]>();
   for (const c of channels) {
@@ -285,7 +287,7 @@ function locateChannelIdsByModel(
   const consumed = new Set<string>();
 
   for (const model of catalog.values()) {
-    if (!hit(model.name, model.modelId, model.mid, model.alias)) continue;
+    if (!hit(model.name, model.modelId, model.mid, model.alias, model.originalId)) continue;
     for (const k of [model.mid, model.modelId]) {
       if (!k) continue;
       consumed.add(k);
@@ -631,7 +633,7 @@ const Channels: React.FC = () => {
   const saveIntentRef = useRef<'stay' | 'exit'>('exit');
   const keepEditorIdRef = useRef<string | null>(null);
 
-  const [statusFilter, setStatusFilter] = useState<number | 'all'>(1);
+  const [statusFilter, setStatusFilter] = useState<number | 'all'>('all');
   const [categoryFilter, setCategoryFilter] = useState<number | 'all' | 'unclassified'>('all');
   const [typeFilter, setTypeFilter] = useState<'all' | 'default' | 'volcengine' | 'ha' | 'comfyui'>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -679,12 +681,30 @@ const Channels: React.FC = () => {
     [modelLocateQuery, availableModels, unlistedModels, channels],
   );
 
+  const isChannelActive = (c: Channel) => Number(c.status ?? 1) === 1;
+
+  const statusScopedChannels = useMemo(
+    () =>
+      statusFilter === 'all'
+        ? channels
+        : channels.filter((c) => (statusFilter === 1 ? isChannelActive(c) : !isChannelActive(c))),
+    [channels, statusFilter],
+  );
+
+  const categoryScopedChannels = useMemo(() => {
+    if (categoryFilter === 'all') return statusScopedChannels;
+    if (categoryFilter === 'unclassified') {
+      return statusScopedChannels.filter((c) => !c.category_id || Number(c.category_id) === 0);
+    }
+    return statusScopedChannels.filter((c) => Number(c.category_id) === Number(categoryFilter));
+  }, [statusScopedChannels, categoryFilter]);
+
   const filteredChannels = channels.filter(c => {
     if (modelLocateIds && !modelLocateIds.has(c.id)) return false;
 
     let matchStatus = true;
     if (statusFilter !== 'all') {
-      matchStatus = c.status === statusFilter;
+      matchStatus = statusFilter === 1 ? isChannelActive(c) : !isChannelActive(c);
     }
     
     let matchSearch = true;
@@ -697,9 +717,9 @@ const Channels: React.FC = () => {
     let matchCategory = true;
     if (categoryFilter !== 'all') {
       if (categoryFilter === 'unclassified') {
-        matchCategory = !c.category_id;
+        matchCategory = !c.category_id || Number(c.category_id) === 0;
       } else {
-        matchCategory = c.category_id === categoryFilter;
+        matchCategory = Number(c.category_id) === Number(categoryFilter);
       }
     }
 
@@ -1347,12 +1367,12 @@ const Channels: React.FC = () => {
     return () => clearInterval(timer);
   }, [editingChannel?.id, editingChannel?.provider_type]);
 
-  // 选中的渠道类型在列表中已不存在时，回退到「全部」
+  // 选中的渠道类型在当前状态/分类下已不存在时，回退到「全部」
   useEffect(() => {
     if (typeFilter === 'all') return;
-    const stillExists = channels.some((ch) => getChannelTypeKey(ch) === typeFilter);
+    const stillExists = categoryScopedChannels.some((ch) => getChannelTypeKey(ch) === typeFilter);
     if (!stillExists) setTypeFilter('all');
-  }, [channels, typeFilter]);
+  }, [categoryScopedChannels, typeFilter]);
 
   const loadSiteStorage = async () => {
     try {
@@ -1808,14 +1828,54 @@ const Channels: React.FC = () => {
       return;
     }
 
+    const extractOrigin = (raw?: string) => {
+      const s = String(raw || '').trim();
+      if (!s) return '';
+      try {
+        return new URL(s.includes('://') ? s : `https://${s}`).origin.toLowerCase();
+      } catch {
+        return s.replace(/\/+$/, '').toLowerCase();
+      }
+    };
+
+    const matchedPreset = validPresetId ? presets.find((p: any) => p.id === validPresetId) : null;
+    const customOrigin = extractOrigin(customUrl);
+    const presetOrigin = extractOrigin(matchedPreset?.base_url);
+    const sameOriginAsPreset = !customOrigin || !presetOrigin || customOrigin === presetOrigin;
+    const presetHasKey = Boolean(
+      matchedPreset &&
+        sameOriginAsPreset &&
+        (matchedPreset.has_api_key || (matchedPreset.api_key && !String(matchedPreset.api_key).includes('*')))
+    );
+    const haHasKey =
+      subIds.length > 0 &&
+      !customUrl &&
+      subIds.some((id: number) => {
+        const p = presets.find((x: any) => x.id === id);
+        return Boolean(p && (p.has_api_key || (p.api_key && !String(p.api_key).includes('*'))));
+      });
+    const existingOrigin = extractOrigin(editingChannel?.base_url);
+    const sameOriginAsExisting = !customOrigin || !existingOrigin || customOrigin === existingOrigin;
+    const existingChannelCanReuse = Boolean(editingChannel?.id) && sameOriginAsExisting;
+    const rawFormKey = String(form.getFieldValue('api_key') || '').trim();
+    const formKey = rawFormKey && !rawFormKey.includes('*') && rawFormKey !== 'placeholder-key' ? rawFormKey : '';
+    const effectiveKey = customKey || (sameOriginAsPreset ? formKey : '');
+
+    if (!effectiveKey && !presetHasKey && !haHasKey && !existingChannelCanReuse) {
+      message.warning(t('channels.probe_require_key', '请先填写 API Key（或选择已配置密钥的上游渠道）后再开始探测'));
+      return;
+    }
+
+    const isCustomDifferentTarget = Boolean(customUrl && customKey && (!validPresetId || !sameOriginAsPreset));
+
     setProbingModels(true);
     try {
       const resp: any = await request.post('/channels/probe-models', {
-        channel_id: editingChannel?.id || 0,
-        preset_id: validPresetId,
-        sub_channel_ids: subIds,
+        channel_id: isCustomDifferentTarget ? 0 : (editingChannel?.id || 0),
+        preset_id: isCustomDifferentTarget ? undefined : validPresetId,
+        sub_channel_ids: isCustomDifferentTarget ? [] : subIds,
         base_url: subIds.length > 0 ? customUrl : (customUrl || form.getFieldValue('base_url') || ''),
-        api_key: customKey || form.getFieldValue('api_key') || '',
+        api_key: effectiveKey,
         provider_type: providerType || '',
       });
       const list = Array.isArray(resp?.data) ? resp.data : [];
@@ -1855,12 +1915,10 @@ const Channels: React.FC = () => {
     setProbeCustomKey('');
     setProbedModels([]);
     setSelectedProbedIds([]);
+    setProbeSourceInfo({});
     setProbeFilterStatus('all');
     setProbeKeyword('');
     setProbeModalOpen(true);
-    if (initialUrl || (typeof presetId === 'number' && presetId > 0) || selectedSubChannelAids.length > 0 || editingChannel?.id) {
-      void handleRunProbeModels(initialUrl, '');
-    }
   };
 
   const handleImportProbedModels = async (bindToChannel: boolean) => {
@@ -2201,6 +2259,9 @@ const Channels: React.FC = () => {
         handleCloseModal();
         fetchChannels();
       }
+      fetchModels();
+      fetchUnlistedModels();
+      setModelSelectorRefreshKey((k) => k + 1);
     } finally {
       setSubmitting(false);
     }
@@ -3068,8 +3129,8 @@ const Channels: React.FC = () => {
               <Segmented
                 options={[
                   { label: `全部 (${channels.length})`, value: 'all' },
-                  { label: `激活 (${channels.filter(c => c.status === 1).length})`, value: '1' },
-                  { label: `已禁用 (${channels.filter(c => c.status === 0).length})`, value: '0' },
+                  { label: `激活 (${channels.filter(isChannelActive).length})`, value: '1' },
+                  { label: `已禁用 (${channels.filter(c => !isChannelActive(c)).length})`, value: '0' },
                 ]}
                 value={statusFilter === 'all' ? 'all' : statusFilter.toString()}
                 onChange={(val) => setStatusFilter(val === 'all' ? 'all' : parseInt(val as string, 10))}
@@ -3132,16 +3193,16 @@ const Channels: React.FC = () => {
               <Text type="secondary" style={{ width: 80, flexShrink: 0, fontSize: 13 }}>渠道分类</Text>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, flexGrow: 1 }}>
                 {([
-                  { key: 'all' as const, label: '全部', count: channels.length },
+                  { key: 'all' as const, label: '全部', count: statusScopedChannels.length },
                   ...categories.map(c => ({
                     key: c.id,
                     label: c.name,
-                    count: channels.filter(ch => ch.category_id === c.id).length,
+                    count: statusScopedChannels.filter(ch => Number(ch.category_id) === Number(c.id)).length,
                   })),
                   {
                     key: 'unclassified' as const,
                     label: '未分类',
-                    count: channels.filter(ch => !ch.category_id).length,
+                    count: statusScopedChannels.filter(ch => !ch.category_id || Number(ch.category_id) === 0).length,
                   },
                 ] as { key: number | 'all' | 'unclassified'; label: string; count: number }[]).map(item => {
                   const selected = categoryFilter === item.key;
@@ -3183,14 +3244,14 @@ const Channels: React.FC = () => {
 
             {(() => {
               const typeCounts = {
-                default: channels.filter(ch => getChannelTypeKey(ch) === 'default').length,
-                volcengine: channels.filter(ch => getChannelTypeKey(ch) === 'volcengine').length,
-                ha: channels.filter(ch => getChannelTypeKey(ch) === 'ha').length,
-                comfyui: channels.filter(ch => getChannelTypeKey(ch) === 'comfyui').length,
+                default: categoryScopedChannels.filter(ch => getChannelTypeKey(ch) === 'default').length,
+                volcengine: categoryScopedChannels.filter(ch => getChannelTypeKey(ch) === 'volcengine').length,
+                ha: categoryScopedChannels.filter(ch => getChannelTypeKey(ch) === 'ha').length,
+                comfyui: categoryScopedChannels.filter(ch => getChannelTypeKey(ch) === 'comfyui').length,
               };
               const typeOptions = (
                 [
-                  { key: 'all' as const, label: '全部', count: channels.length },
+                  { key: 'all' as const, label: '全部', count: categoryScopedChannels.length },
                   { key: 'default' as const, label: '预设', count: typeCounts.default },
                   { key: 'volcengine' as const, label: '封装', count: typeCounts.volcengine },
                   { key: 'comfyui' as const, label: 'ComfyUI', count: typeCounts.comfyui },
@@ -5009,6 +5070,7 @@ const Channels: React.FC = () => {
                             onSelectionChange={handleModelsChange}
                             onModelsLoaded={(models) => setAvailableModels(models)}
                             allowDuplicateModelId={false}
+                            enableLibrarySource={true}
                             isLightTheme={isLight}
                             title={t('channels.select_models', '选择模型')}
                             refreshKey={modelSelectorRefreshKey}
@@ -6635,6 +6697,7 @@ const Channels: React.FC = () => {
                 placeholder={t('channels.probe_key_placeholder', 'API Key（留空则复用所选上游渠道密钥，探测 /v1/models）')}
                 value={probeCustomKey}
                 onChange={(e) => setProbeCustomKey(e.target.value)}
+                onPressEnter={() => handleRunProbeModels()}
               />
             </Col>
             <Col xs={24} md={4}>
@@ -6649,6 +6712,17 @@ const Channels: React.FC = () => {
               </Button>
             </Col>
           </Row>
+
+          {!probeSourceInfo.baseUrl && probedModels.length === 0 && !probingModels && (
+            <Alert
+              type="info"
+              showIcon
+              message={t(
+                'channels.probe_ready_hint',
+                '请确认探测地址与 API Key 后点击「开始探测」（如已选择带密钥的上游渠道可留空 Key 直接探测）。'
+              )}
+            />
+          )}
 
           {probeSourceInfo.baseUrl && (
             <Alert

@@ -530,6 +530,8 @@
     "probe_imported_only": "已放入模型库（新增 {{imported}} 个，已存在 {{existing}} 个）",
     "probe_key_placeholder": "API Key（留空则复用所选上游渠道密钥，探测 /v1/models）",
     "probe_modal_title": "从上游探测并导入模型",
+    "probe_ready_hint": "请确认探测地址与 API Key 后点击「开始探测」（如已选择带密钥的上游渠道可留空 Key 直接探测）。",
+    "probe_require_key": "请先填写 API Key（或选择已配置密钥的上游渠道）后再开始探测",
     "probe_require_source": "请先选择上游渠道或填写探测地址 (Base URL)",
     "probe_select_at_least_one": "请先勾选至少一个模型",
     "probe_select_current": "全选当前",
