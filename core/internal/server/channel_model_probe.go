@@ -918,12 +918,10 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 		if upstreamID != modelKey {
 			channelUpstreamMap[modelKey] = upstreamID
 		}
-		if req.ChannelID != nil && *req.ChannelID > 0 {
-			if cand.ForwardRuleID > 0 && hasExisting && len(existingFwds) > 0 && !slices.Contains(existingFwds, cand.ForwardRuleID) {
-				channelFwdOverrides[modelKey] = cand.ForwardRuleID
-			} else if cand.ForwardRuleID == 0 && isOpenAIAggregatorChannel && tName == "聊天" && openAIChatRuleID > 0 && hasExisting && len(existingFwds) > 0 && !slices.Contains(existingFwds, openAIChatRuleID) {
-				channelFwdOverrides[modelKey] = openAIChatRuleID
-			}
+		if cand.ForwardRuleID > 0 && hasExisting && len(existingFwds) > 0 && existingFwds[0] != cand.ForwardRuleID {
+			channelFwdOverrides[modelKey] = cand.ForwardRuleID
+		} else if req.ChannelID != nil && *req.ChannelID > 0 && cand.ForwardRuleID == 0 && isOpenAIAggregatorChannel && tName == "聊天" && openAIChatRuleID > 0 && hasExisting && len(existingFwds) > 0 && existingFwds[0] != openAIChatRuleID {
+			channelFwdOverrides[modelKey] = openAIChatRuleID
 		}
 
 		if !hasExisting {

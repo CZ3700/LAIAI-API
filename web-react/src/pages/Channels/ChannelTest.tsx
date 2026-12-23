@@ -133,6 +133,53 @@ const resolveTestCategory = (gModel?: any, rawKey?: string, ruleCategory?: strin
   return cat === '封装' && isImageToolModel(gModel, rawKey) ? '图片' : cat;
 };
 
+const parseForwardRuleIds = (raw: unknown): number[] => {
+  let list: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      list = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((x) => Number(x))
+    .filter((n) => Number.isFinite(n) && n > 0);
+};
+
+const isRuleCategoryCompatible = (rule: any, modelCat?: string): boolean => {
+  if (!rule) return false;
+  return !modelCat || !rule.category || rule.category === modelCat || rule.category === '封装';
+};
+
+const resolveEffectiveChannelRule = (
+  target: Channel | null,
+  modelKey: string,
+  gModel: any,
+  rMap: Record<number, any>,
+) => {
+  const actualModelId = gModel?.model_id ? String(gModel.model_id) : String(modelKey);
+  const rawModelRuleId = Number(
+    target?.model_forward_rules?.[actualModelId] ||
+      target?.model_forward_rules?.[String(modelKey)] ||
+      0,
+  );
+  const chModelRuleId = rawModelRuleId > 0 && rMap[rawModelRuleId] ? rawModelRuleId : 0;
+
+  const rawDefaultRuleId = Number(target?.default_forward_rule_id || 0);
+  const chDefaultRuleId =
+    rawDefaultRuleId > 0 &&
+    rMap[rawDefaultRuleId] &&
+    isRuleCategoryCompatible(rMap[rawDefaultRuleId], gModel?.type_name)
+      ? rawDefaultRuleId
+      : 0;
+
+  const globalRuleIds = parseForwardRuleIds(gModel?.forward_rule_ids).filter((rid) => Boolean(rMap[rid]));
+  const defaultRuleId = chModelRuleId || chDefaultRuleId || globalRuleIds[0] || 0;
+  return { chModelRuleId, chDefaultRuleId, globalRuleIds, defaultRuleId };
+};
+
 const PAYLOAD_PLACEHOLDERS: Record<string, string> = {
   图片: '{\n  "prompt": "一只可爱的小猫，高清画质",\n  "size": "1024x1024"\n}',
   视频: '{\n  "prompt": "海浪拍打沙滩，夕阳西下",\n  "resolution": "480p",\n  "duration": 5\n}',
@@ -271,13 +318,9 @@ const ChannelTest: React.FC = () => {
                         }
 
                         const gModel = modMap[String(m)];
-                        if (gModel && gModel.forward_rule_ids) {
-                            try {
-                                const rIds = JSON.parse(gModel.forward_rule_ids);
-                                if (Array.isArray(rIds) && rIds.length > 0) {
-                                    initSelRules[m] = rIds[0];
-                                }
-                            } catch(e) {}
+                        const { defaultRuleId } = resolveEffectiveChannelRule(target, m, gModel, rMap);
+                        if (defaultRuleId > 0) {
+                            initSelRules[m] = defaultRuleId;
                         }
                     });
                     setTestStatuses(initialStatuses);
@@ -692,16 +735,29 @@ const ChannelTest: React.FC = () => {
                                         const category = resolveTestCategory(gModel, record.model, curRuleId ? forwardRules[curRuleId]?.category : undefined);
                                         const scenarioOptions = getAvailableScenarios(category);
 
-                                        let ruleOptions: {label: string, value: number}[] = [];
-                                        if (gModel && gModel.forward_rule_ids) {
-                                            try {
-                                                const rIds = typeof gModel.forward_rule_ids === 'string' ? JSON.parse(gModel.forward_rule_ids) : gModel.forward_rule_ids;
-                                                ruleOptions = (Array.isArray(rIds) ? rIds : []).map((rid: number) => {
-                                                    const r = forwardRules[rid];
-                                                    return r ? { label: `${r.category}: ${r.name}`, value: rid } : null;
-                                                }).filter(Boolean) as {label: string, value: number}[];
-                                            } catch(e) {}
-                                        }
+                                        const { chModelRuleId, chDefaultRuleId, globalRuleIds } = resolveEffectiveChannelRule(
+                                            channel,
+                                            record.model,
+                                            gModel,
+                                            forwardRules,
+                                        );
+                                        const ruleOptions: {label: string, value: number}[] = [];
+                                        const addedRuleIds = new Set<number>();
+                                        const pushRuleOption = (rid: number, suffix = '') => {
+                                            if (!rid || addedRuleIds.has(rid)) return;
+                                            const r = forwardRules[rid];
+                                            if (!r) return;
+                                            addedRuleIds.add(rid);
+                                            ruleOptions.push({ label: `${r.category}: ${r.name}${suffix}`, value: rid });
+                                        };
+                                        pushRuleOption(chModelRuleId, ' (渠道覆写)');
+                                        pushRuleOption(chDefaultRuleId, ' (渠道默认)');
+                                        globalRuleIds.forEach((rid) => pushRuleOption(rid));
+                                        if (curRuleId) pushRuleOption(curRuleId);
+                                        const compatOpenAIRule = Object.values(forwardRules).find(
+                                            (r: any) => r && r.is_active !== 0 && r.rule_type === 'openai' && r.category === category,
+                                        );
+                                        if (compatOpenAIRule) pushRuleOption(Number(compatOpenAIRule.id));
 
                                         const isAnySubTesting = isHaMode 
                                             ? subChannels.some(sc => testStatuses[`${record.model}_${sc.id}`]?.status === 'testing') 

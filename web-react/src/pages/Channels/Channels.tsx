@@ -1815,6 +1815,29 @@ const Channels: React.FC = () => {
     setExpandedResScopes(prev => prev.filter(k => !removed.has(k.split(':')[0])));
   };
 
+  const getCurrentChannelOwnedModelKeys = () => {
+    const owned = new Set<string>();
+    const currentKeys = [...(modelsRef.current || []), ...(channelModelMids || [])];
+    for (const rawVal of currentKeys) {
+      const raw = String(rawVal || '').trim();
+      if (!raw) continue;
+      owned.add(raw);
+      const matchListed = availableModels.find((m: any) => String(m.mid) === raw || String(m.model_id) === raw);
+      if (matchListed) {
+        if (matchListed.model_id) owned.add(String(matchListed.model_id).trim());
+        if (matchListed.mid) owned.add(String(matchListed.mid).trim());
+      }
+      const matchUnlisted =
+        unlistedByKey.get(raw) ||
+        unlistedModels.find((m: any) => String(m.mid) === raw || String(m.model_id) === raw);
+      if (matchUnlisted) {
+        if (matchUnlisted.model_id) owned.add(String(matchUnlisted.model_id).trim());
+        if (matchUnlisted.mid) owned.add(String(matchUnlisted.mid).trim());
+      }
+    }
+    return owned;
+  };
+
   const handleRunProbeModels = async (overrideUrl?: string, overrideKey?: string) => {
     const presetId = form.getFieldValue('preset_id');
     const providerType = form.getFieldValue('provider_type');
@@ -1879,19 +1902,28 @@ const Channels: React.FC = () => {
         provider_type: providerType || '',
       });
       const list = Array.isArray(resp?.data) ? resp.data : [];
+      const ownedKeys = getCurrentChannelOwnedModelKeys();
       setProbedModels(list);
       const nextOverrides: Record<string, { forward_rule_id?: number; target_model_id?: string }> = {};
       for (const m of list) {
         if (m?.model_id) {
+          const existingOverride = Number(modelForwardRulesState[m.model_id] || 0);
           nextOverrides[m.model_id] = {
-            forward_rule_id: m.suggested_forward_rule_id || undefined,
+            forward_rule_id: existingOverride > 0 ? existingOverride : (m.suggested_forward_rule_id || undefined),
             target_model_id: '',
           };
         }
       }
       setProbedOverrides(nextOverrides);
       setProbeSourceInfo({ baseUrl: resp?.detected_base_url, source: resp?.source });
-      setSelectedProbedIds(list.filter((m: any) => !m.exists).map((m: any) => m.model_id));
+      const ownedIds = list
+        .filter((m: any) => {
+          const id = String(m?.model_id || '').trim();
+          const mid = String(m?.existing_mid || '').trim();
+          return (id && ownedKeys.has(id)) || (mid && ownedKeys.has(mid));
+        })
+        .map((m: any) => String(m.model_id));
+      setSelectedProbedIds(ownedIds);
       if (list.length === 0) {
         message.warning(resp?.message || t('channels.probe_empty', '未探测到可用模型'));
       } else {
@@ -1962,7 +1994,7 @@ const Channels: React.FC = () => {
         });
       }
       setModelSelectorRefreshKey((k) => k + 1);
-      await fetchModels();
+      await Promise.all([fetchModels(), fetchUnlistedModels()]);
       if (bindToChannel && returnedModels.length > 0) {
         const addedMids = returnedModels.map((m: any) => String(m.mid)).filter(Boolean);
         const merged = Array.from(new Set([...channelModelMids.map(String), ...addedMids]));
@@ -2150,12 +2182,15 @@ const Channels: React.FC = () => {
 
     const finalModelForwardRules: Record<string, number> = {};
     const finalModelBillingRules: Record<string, number> = {};
-    const selectedModelIds = new Set(
-      reliableModels.map((val: string) => {
-        const m = availableModels.find((item) => String(item.mid) === String(val) || String(item.model_id) === String(val));
-        return String(m?.model_id || val);
-      }),
-    );
+    const selectedModelIds = new Set<string>();
+    for (const val of reliableModels) {
+      const key = String(val);
+      selectedModelIds.add(key);
+      const m =
+        availableModels.find((item) => String(item.mid) === key || String(item.model_id) === key) ||
+        unlistedByKey.get(key);
+      if (m?.model_id) selectedModelIds.add(String(m.model_id));
+    }
     for (const [mKey, ruleId] of Object.entries(modelForwardRulesState)) {
       const numRule = Number(ruleId || 0);
       if (numRule > 0 && selectedModelIds.has(mKey)) {
@@ -6738,6 +6773,7 @@ const Channels: React.FC = () => {
           )}
 
           {(() => {
+            const ownedKeys = getCurrentChannelOwnedModelKeys();
             const kw = probeKeyword.trim().toLowerCase();
             const filtered = probedModels.filter((m) => {
               if (probeFilterStatus === 'new' && m.exists) return false;
@@ -6773,9 +6809,11 @@ const Channels: React.FC = () => {
                     />
                   </Space>
                   <Space>
-                    <Button size="small" onClick={() => setSelectedProbedIds(newOnly)} disabled={newOnly.length === 0}>{t('channels.probe_select_new', '全选未入库')}</Button>
-                    <Button size="small" onClick={() => setSelectedProbedIds(allFilteredIds)} disabled={allFilteredIds.length === 0}>{t('channels.probe_select_current', '全选当前')}</Button>
-                    <Button size="small" onClick={() => setSelectedProbedIds([])} disabled={selectedProbedIds.length === 0}>{t('common.clear', '清空')}</Button>
+                    <Button size="small" onClick={() => setSelectedProbedIds((prev) => Array.from(new Set([...prev, ...newOnly])))} disabled={newOnly.length === 0}>{t('channels.probe_select_new', '全选未入库')}</Button>
+                    <Button size="small" onClick={() => setSelectedProbedIds((prev) => Array.from(new Set([...prev, ...allFilteredIds])))} disabled={allFilteredIds.length === 0}>{t('channels.probe_select_current', '全选当前')}</Button>
+                    <Button size="small" onClick={() => setSelectedProbedIds([])} disabled={selectedProbedIds.length === 0}>
+                      {`${t('common.clear', '清空')}${selectedProbedIds.length > 0 ? ` (${selectedProbedIds.length})` : ''}`}
+                    </Button>
                   </Space>
                 </div>
 
@@ -6787,6 +6825,7 @@ const Channels: React.FC = () => {
                   scroll={{ y: 360 }}
                   pagination={{ pageSize: 50, size: 'small', showSizeChanger: false }}
                   rowSelection={{
+                    preserveSelectedRowKeys: true,
                     selectedRowKeys: selectedProbedIds,
                     onChange: (keys) => setSelectedProbedIds(keys.map(String)),
                   }}
@@ -6798,12 +6837,16 @@ const Channels: React.FC = () => {
                       ellipsis: true,
                       render: (v: string, rec: any) => {
                         const ov = probedOverrides[v] || {};
+                        const isOwned =
+                          ownedKeys.has(String(v).trim()) ||
+                          Boolean(rec.existing_mid && ownedKeys.has(String(rec.existing_mid).trim()));
                         return (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                             <div>
                               <Text strong style={{ fontSize: 13 }}>{v}</Text>
                               {rec.exists && <Tag color="green" style={{ marginLeft: 6, fontSize: 11 }}>{t('channels.probe_tag_exists', '已入库')}</Tag>}
                               {!rec.exists && <Tag color="blue" style={{ marginLeft: 6, fontSize: 11 }}>{t('channels.probe_tag_new', '新模型')}</Tag>}
+                              {isOwned && <Tag color="cyan" style={{ marginLeft: 4, fontSize: 11 }}>已绑定</Tag>}
                               {rec.protocol_conflict && (
                                 <Tooltip title="该模型在模型库中已存在不同的转发协议规则；若留空另存为，将仅为本渠道绑定独立协议规则，不覆盖全局模型库。">
                                   <Tag color="warning" style={{ marginLeft: 4, fontSize: 11 }}>协议冲突</Tag>

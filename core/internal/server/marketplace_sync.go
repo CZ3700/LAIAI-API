@@ -51,8 +51,9 @@ type SyncMarketplaceRequest struct {
 	ExcludeSelfDeveloped *bool  `json:"exclude_self_developed"`
 	SyncIcons            *bool  `json:"sync_icons"`
 	SyncBillingRules     *bool  `json:"sync_billing_rules"`
-	SyncForwardRules     *bool  `json:"sync_forward_rules"`
-	OverwriteExisting    *bool  `json:"overwrite_existing"`
+	SyncForwardRules       *bool  `json:"sync_forward_rules"`
+	OverwriteExisting      *bool  `json:"overwrite_existing"`
+	ResetExistingDiscounts *bool  `json:"reset_existing_discounts"`
 }
 
 // SyncMarketplaceResult summarizes synchronized brands, SVGs, billing rules, and models.
@@ -689,6 +690,7 @@ func (s *Server) SyncMarketplaceCatalog(ctx context.Context, opts SyncMarketplac
 	syncBilling := boolOrDefault(opts.SyncBillingRules, true)
 	syncForward := boolOrDefault(opts.SyncForwardRules, true)
 	overwrite := boolOrDefault(opts.OverwriteExisting, true)
+	resetDiscounts := boolOrDefault(opts.ResetExistingDiscounts, false)
 
 	cl := s.upstreamHTTPClient()
 	fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -1094,44 +1096,24 @@ func (s *Server) SyncMarketplaceCatalog(ctx context.Context, opts SyncMarketplac
 			origID := cmp.Or(strings.TrimSpace(m.OriginalID), strings.TrimSpace(existingB.OriginalID), modelKey)
 			displayName := cmp.Or(strings.TrimSpace(m.Name), strings.TrimSpace(existingB.DisplayName), modelKey)
 
+			// 不同步上游模型折扣与限时/分时折扣计划，统一保留本地自设值（新模型默认原价 1.0 且关闭）。
 			globalDisc := existingB.GlobalDiscount
 			if !globalDisc.IsPositive() {
 				globalDisc = decimal.NewFromInt(1)
 			}
 			globalEn := existingB.GlobalDiscountEnabled
-			if !hasExisting || overwrite {
-				if m.BaseGlobalDiscount != nil && m.BaseGlobalDiscount.IsPositive() {
-					globalDisc = *m.BaseGlobalDiscount
-					globalEn = m.GlobalDiscountEnabled
-				} else if m.GlobalDiscount.IsPositive() {
-					globalDisc = m.GlobalDiscount
-					globalEn = m.GlobalDiscountEnabled
-				}
-			}
 			siteDisc := existingB.SiteDiscount
 			if !siteDisc.IsPositive() {
 				siteDisc = decimal.NewFromInt(1)
 			}
 			siteEn := existingB.SiteDiscountEnabled
-			if !hasExisting || overwrite {
-				if m.BaseSiteDiscount != nil && m.BaseSiteDiscount.IsPositive() {
-					siteDisc = *m.BaseSiteDiscount
-				} else if m.SiteDiscount.IsPositive() {
-					siteDisc = m.SiteDiscount
-				}
-				if m.SiteDiscountEnabled != nil {
-					siteEn = *m.SiteDiscountEnabled
-				} else if !hasExisting {
-					siteEn = 0
-				}
-			}
-			oneDisc := decimal.NewFromInt(1)
-			if globalEn == 1 && globalDisc.LessThan(oneDisc) && siteEn == 1 && siteDisc.GreaterThan(globalDisc) {
-				if siteDisc.LessThan(oneDisc) {
-					siteDisc = globalDisc
-				} else {
-					siteEn = 0
-				}
+			discountSchedule := existingB.DiscountSchedule
+			if !hasExisting || resetDiscounts {
+				globalDisc = decimal.NewFromInt(1)
+				globalEn = 0
+				siteDisc = decimal.NewFromInt(1)
+				siteEn = 0
+				discountSchedule = ""
 			}
 			preDed := existingB.PreDeduction
 			if !hasExisting && !preDed.IsPositive() {
@@ -1158,7 +1140,7 @@ func (s *Server) SyncMarketplaceCatalog(ctx context.Context, opts SyncMarketplac
 				SiteDiscountEnabled:   siteEn,
 				GlobalDiscount:        globalDisc,
 				GlobalDiscountEnabled: globalEn,
-				DiscountSchedule:      cmp.Or(m.DiscountSchedule, existingB.DiscountSchedule),
+				DiscountSchedule:      discountSchedule,
 				IsListed:              0,
 				IsActive:              1,
 				SortOrder:             sortOrd,

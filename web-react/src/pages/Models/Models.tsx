@@ -568,6 +568,7 @@ const Models: React.FC = () => {
   const [syncBillingEnabled, setSyncBillingEnabled] = useState(true);
   const [syncForwardEnabled, setSyncForwardEnabled] = useState(true);
   const [syncOverwriteExisting, setSyncOverwriteExisting] = useState(true);
+  const [syncResetDiscounts, setSyncResetDiscounts] = useState(false);
   const [groupDescModal, setGroupDescModal] = useState<ModelGroupInfo | null>(null);
   const [groupDescValue, setGroupDescValue] = useState('');
   const [groupDescSaving, setGroupDescSaving] = useState(false);
@@ -3895,6 +3896,7 @@ const Models: React.FC = () => {
               sync_billing_rules: syncBillingEnabled,
               sync_forward_rules: syncForwardEnabled,
               overwrite_existing: syncOverwriteExisting,
+              reset_existing_discounts: syncResetDiscounts,
             }, { timeout: 60000 });
             const d = resp?.data || {};
             message.success(
@@ -3920,7 +3922,7 @@ const Models: React.FC = () => {
           <Alert
             type="info"
             showIcon
-            message="支持 LAIAI 广场与 NewAPI/mux.la 价格页（按源站原始货币采集基础价位与分档价格表，自动忽略分组定价）；采集的模型默认入库至「模型仓库」（未上架），待渠道接入对应模型后自动投入使用。"
+            message="支持 LAIAI 广场与 NewAPI/mux.la 价格页（按源站原始货币采集基础价位与分档价格表，自动忽略分组定价，不同步模型折扣、折扣由本地自行设置）；采集的模型默认入库至「模型仓库」（未上架），待渠道接入对应模型后自动投入使用。"
           />
           <div>
             <Text strong style={{ display: 'block', marginBottom: 6 }}>采集源地址</Text>
@@ -3962,6 +3964,9 @@ const Models: React.FC = () => {
           </Checkbox>
           <Checkbox checked={syncOverwriteExisting} onChange={(e) => setSyncOverwriteExisting(e.target.checked)} disabled={syncingMarketplace}>
             更新已存在模型的计费规则、协议绑定与展示元数据
+          </Checkbox>
+          <Checkbox checked={syncResetDiscounts} onChange={(e) => setSyncResetDiscounts(e.target.checked)} disabled={syncingMarketplace}>
+            重置已存在模型的全站/统一折扣与折扣计划为原价 1.0 / 关闭（清理此前同步的上游折扣）
           </Checkbox>
         </Space>
       </Modal>

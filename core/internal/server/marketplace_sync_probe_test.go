@@ -2,6 +2,7 @@ package server
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -102,7 +103,9 @@ func TestSyncMarketplaceExcludesArtsSyncsIconsBillingAndForwardRules(t *testing.
 						"provider_id": 1, "provider_name": "火山引擎", "provider_logo": "volcengine",
 						"type_id": 3, "type_name": "视频", "logo": "doubao", "sort_order": 99,
 						"feature_attributes": "[\"文生视频\",\"图生视频\"]",
+						"site_discount": 0.7, "site_discount_enabled": 1,
 						"global_discount": 0.8, "global_discount_enabled": 1,
+						"discount_schedule": "{\"enabled\":true}",
 						"billing": {"billing_type": "tokens", "billing_rule": "seedance2.0", "extended_config": "{\"resolution_rates\":{\"720p\":{\"with_video\":42,\"without_video\":70}}}"}
 					},
 					{
@@ -256,6 +259,13 @@ func TestSyncMarketplaceExcludesArtsSyncsIconsBillingAndForwardRules(t *testing.
 				return ""
 			}(), wantEID)
 		}
+		if modelID == "doubao-seedance-2-5-260628" {
+			one := decimal.NewFromInt(1)
+			if !b.SiteDiscount.Equal(one) || b.SiteDiscountEnabled != 0 || !b.GlobalDiscount.Equal(one) || b.GlobalDiscountEnabled != 0 || b.DiscountSchedule != "" {
+				t.Fatalf("expected marketplace sync to skip upstream discounts for %s, got site=%s(%d) global=%s(%d) schedule=%q",
+					modelID, b.SiteDiscount, b.SiteDiscountEnabled, b.GlobalDiscount, b.GlobalDiscountEnabled, b.DiscountSchedule)
+			}
+		}
 		if modelID == "kling-3.0-omni" {
 			// Must resolve to 可灵 provider (not 特价).
 			if b.ProviderID != 7 {
@@ -346,7 +356,18 @@ func TestSyncMarketplaceExcludesArtsSyncsIconsBillingAndForwardRules(t *testing.
 	if pm, _ := pubEnOut["models"].([]any); len(pm) != 3 {
 		t.Fatalf("expected 3 public marketplace models after enabling second channel, got %d", len(pm))
 	}
-	// Re-syncing marketplace must preserve active promotion for bound models and keep unbound models unlisted.
+	// Re-syncing marketplace must preserve active promotion for bound models, keep unbound models unlisted,
+	// and preserve locally configured model discounts even when overwrite_existing is true.
+	const localSchedule = `{"enabled":true,"slots":[]}`
+	if err := db.Model(&pricing.ModelRuleBinding{}).Where("model = ?", "doubao-seedance-2-5-260628").Updates(map[string]any{
+		"site_discount":           decimal.RequireFromString("0.65"),
+		"site_discount_enabled":   1,
+		"global_discount":         decimal.RequireFromString("0.75"),
+		"global_discount_enabled": 1,
+		"discount_schedule":       localSchedule,
+	}).Error; err != nil {
+		t.Fatalf("set local custom discounts: %v", err)
+	}
 	wReSync, _ := f.do(t, http.MethodPost, "/api/v1/models/sync-marketplace", adminTok, map[string]any{
 		"source_url":         mockMkt.URL + "/models",
 		"overwrite_existing": true,
@@ -357,6 +378,40 @@ func TestSyncMarketplaceExcludesArtsSyncsIconsBillingAndForwardRules(t *testing.
 	_, pubReSync := f.do(t, http.MethodGet, "/api/v1/marketplace/public", "", nil)
 	if pm, _ := pubReSync["models"].([]any); len(pm) != 3 {
 		t.Fatalf("expected 3 public marketplace models after re-sync, got %d", len(pm))
+	}
+	var reSyncedB pricing.ModelRuleBinding
+	if err := db.Where("model = ?", "doubao-seedance-2-5-260628").First(&reSyncedB).Error; err != nil {
+		t.Fatalf("reload doubao-seedance-2-5-260628 after re-sync: %v", err)
+	}
+	if !reSyncedB.SiteDiscount.Equal(decimal.RequireFromString("0.65")) ||
+		reSyncedB.SiteDiscountEnabled != 1 ||
+		!reSyncedB.GlobalDiscount.Equal(decimal.RequireFromString("0.75")) ||
+		reSyncedB.GlobalDiscountEnabled != 1 ||
+		reSyncedB.DiscountSchedule != localSchedule {
+		t.Fatalf("expected local discounts preserved on overwrite re-sync, got site=%s(%d) global=%s(%d) schedule=%q",
+			reSyncedB.SiteDiscount, reSyncedB.SiteDiscountEnabled, reSyncedB.GlobalDiscount, reSyncedB.GlobalDiscountEnabled, reSyncedB.DiscountSchedule)
+	}
+
+	// Opt-in reset_existing_discounts clears previously synced upstream discounts back to 1.0 / disabled.
+	wResetSync, _ := f.do(t, http.MethodPost, "/api/v1/models/sync-marketplace", adminTok, map[string]any{
+		"source_url":               mockMkt.URL + "/models",
+		"overwrite_existing":       true,
+		"reset_existing_discounts": true,
+	})
+	if wResetSync.Code != http.StatusOK {
+		t.Fatalf("reset-discount re-sync marketplace = %d", wResetSync.Code)
+	}
+	if err := db.Where("model = ?", "doubao-seedance-2-5-260628").First(&reSyncedB).Error; err != nil {
+		t.Fatalf("reload doubao-seedance-2-5-260628 after reset re-sync: %v", err)
+	}
+	one := decimal.NewFromInt(1)
+	if !reSyncedB.SiteDiscount.Equal(one) ||
+		reSyncedB.SiteDiscountEnabled != 0 ||
+		!reSyncedB.GlobalDiscount.Equal(one) ||
+		reSyncedB.GlobalDiscountEnabled != 0 ||
+		reSyncedB.DiscountSchedule != "" {
+		t.Fatalf("expected discounts reset to 1.0/disabled with reset_existing_discounts=true, got site=%s(%d) global=%s(%d) schedule=%q",
+			reSyncedB.SiteDiscount, reSyncedB.SiteDiscountEnabled, reSyncedB.GlobalDiscount, reSyncedB.GlobalDiscountEnabled, reSyncedB.DiscountSchedule)
 	}
 }
 
@@ -1018,5 +1073,181 @@ func TestWarehouseModelBindByMIDPromotesToListed(t *testing.T) {
 	}
 	if b.IsListed != 1 || b.IsActive != 1 {
 		t.Fatalf("expected warehouse model promoted (is_listed=1, is_active=1), got is_listed=%d is_active=%d", b.IsListed, b.IsActive)
+	}
+}
+
+func TestImportProbedQwenOpenAICompatOverrideAndChannelTest(t *testing.T) {
+	f, db, _, _, _ := setupStage2Server(t)
+
+	f.do(t, http.MethodPost, "/api/auth/register", "", map[string]string{"email": "qwenoverride@test.com", "password": "longenough1"})
+	if err := db.Model(&identity.User{}).Where("email_canonical = ?", "qwenoverride@test.com").Update("role", identity.PlatRoleSuperadmin).Error; err != nil {
+		t.Fatalf("promote superadmin: %v", err)
+	}
+	_, adminLogin := f.do(t, http.MethodPost, "/api/auth/login", "", map[string]string{"email": "qwenoverride@test.com", "password": "longenough1"})
+	adminTok, _ := adminLogin["token"].(string)
+
+	if err := f.srv.EnsureForwardRulePresetsAndMigrations(context.Background()); err != nil {
+		t.Fatalf("ensure forward rules: %v", err)
+	}
+	var dashRule, openAIRule forward.ForwardRule
+	if err := db.Where("eid = ?", "11659").First(&dashRule).Error; err != nil {
+		t.Fatalf("load DashScope chat rule 11659: %v", err)
+	}
+	if err := db.Where("eid = ?", "18992").First(&openAIRule).Error; err != nil {
+		t.Fatalf("load OpenAI compat chat rule 18992: %v", err)
+	}
+
+	const modelID = "qwen-max"
+	globalFwds := "[" + strconv.FormatUint(dashRule.ID, 10) + "]"
+	if err := db.Create(&pricing.ModelRuleBinding{
+		Model:          modelID,
+		DisplayName:    modelID,
+		Mid:            "m-9901",
+		UID:            9901,
+		OriginalID:     modelID,
+		ForwardRuleIDs: globalFwds,
+		IsListed:       1,
+		IsActive:       1,
+	}).Error; err != nil {
+		t.Fatalf("seed qwen-max binding: %v", err)
+	}
+
+	var hitPath string
+	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitPath = r.URL.Path
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-test","object":"chat.completion","model":"qwen-max","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+	}))
+	defer mockUp.Close()
+	f.srv.upstreamHTTP = mockUp.Client()
+
+	// 1. Without channel_id (new-channel probe & bind), response still reports forward_rule_id override.
+	wNew, newOut := f.do(t, http.MethodPost, "/api/v1/channels/import-probed-models", adminTok, map[string]any{
+		"models": []map[string]any{{
+			"model_id":        modelID,
+			"name":            modelID,
+			"forward_rule_id": openAIRule.ID,
+		}},
+	})
+	if wNew.Code != http.StatusOK {
+		t.Fatalf("import without channel_id failed: %d %s", wNew.Code, wNew.Body.String())
+	}
+	modelsSlice, _ := newOut["models"].([]any)
+	if len(modelsSlice) != 1 {
+		t.Fatalf("expected 1 imported model result, got %v", newOut)
+	}
+	firstModel, _ := modelsSlice[0].(map[string]any)
+	if got := uint64(firstModel["forward_rule_id"].(float64)); got != openAIRule.ID {
+		t.Fatalf("new-channel import forward_rule_id = %d, want %d", got, openAIRule.ID)
+	}
+
+	// 2. With channel_id, channel_models persists override while global model_rule_bindings stays [11659].
+	wCh, chOut := f.do(t, http.MethodPost, "/api/v1/channels", adminTok, map[string]any{
+		"name":          "qwen-openai-compat",
+		"provider_type": "openai",
+		"base_url":      mockUp.URL + "/v1",
+		"api_key":       "sk-qwen-compat",
+		"status":        1,
+		"models":        []string{},
+	})
+	if wCh.Code != http.StatusOK && wCh.Code != http.StatusCreated {
+		t.Fatalf("create channel failed: %d %s", wCh.Code, wCh.Body.String())
+	}
+	chData, _ := chOut["data"].(map[string]any)
+	chID := uint64(chData["id"].(float64))
+
+	wImp, _ := f.do(t, http.MethodPost, "/api/v1/channels/import-probed-models", adminTok, map[string]any{
+		"channel_id": chID,
+		"models": []map[string]any{{
+			"model_id":        modelID,
+			"name":            modelID,
+			"forward_rule_id": openAIRule.ID,
+		}},
+	})
+	if wImp.Code != http.StatusOK {
+		t.Fatalf("import with channel_id failed: %d %s", wImp.Code, wImp.Body.String())
+	}
+
+	var cm relay.ChannelModelMeta
+	if err := db.Where("channel_id = ? AND model = ?", chID, modelID).First(&cm).Error; err != nil {
+		t.Fatalf("load channel_models: %v", err)
+	}
+	if cm.ForwardRuleID != openAIRule.ID {
+		t.Fatalf("channel_models.forward_rule_id = %d, want %d", cm.ForwardRuleID, openAIRule.ID)
+	}
+
+	var globalB pricing.ModelRuleBinding
+	if err := db.Where("model = ?", modelID).First(&globalB).Error; err != nil {
+		t.Fatalf("reload global binding: %v", err)
+	}
+	if globalB.ForwardRuleIDs != globalFwds {
+		t.Fatalf("global forward_rule_ids clobbered: got %q, want %q", globalB.ForwardRuleIDs, globalFwds)
+	}
+
+	wList, listOut := f.do(t, http.MethodGet, "/api/v1/channels", adminTok, nil)
+	if wList.Code != http.StatusOK {
+		t.Fatalf("list channels failed: %d %s", wList.Code, wList.Body.String())
+	}
+	var listedFwd uint64
+	if arr, ok := listOut["data"].([]any); ok {
+		for _, item := range arr {
+			row, _ := item.(map[string]any)
+			if uint64(row["id"].(float64)) == chID {
+				mf, _ := row["model_forward_rules"].(map[string]any)
+				if v, ok := mf[modelID].(float64); ok {
+					listedFwd = uint64(v)
+				}
+			}
+		}
+	}
+	if listedFwd != openAIRule.ID {
+		t.Fatalf("GET /api/v1/channels model_forward_rules[%s] = %d, want %d", modelID, listedFwd, openAIRule.ID)
+	}
+
+	wTest, testOut := f.do(t, http.MethodPost, "/api/v1/channels/"+strconv.FormatUint(chID, 10)+"/test", adminTok, map[string]any{
+		"model": modelID,
+	})
+	if wTest.Code != http.StatusOK {
+		t.Fatalf("channel test failed: %d %s", wTest.Code, wTest.Body.String())
+	}
+	if ok, _ := testOut["success"].(bool); !ok {
+		t.Fatalf("expected channel test success=true, body=%s", wTest.Body.String())
+	}
+	mr, _ := testOut["matched_rule"].(map[string]any)
+	if gotEID, _ := mr["eid"].(string); gotEID != "18992" {
+		t.Fatalf("channel test matched_rule.eid = %q, want 18992 (body=%s)", gotEID, wTest.Body.String())
+	}
+	if hitPath != "/v1/chat/completions" {
+		t.Fatalf("upstream hit path = %q, want /v1/chat/completions", hitPath)
+	}
+
+	// 3. Multi-rule global list [11659, 18992]: overriding to 18992 still records channel_models.forward_rule_id.
+	multiFwds := "[" + strconv.FormatUint(dashRule.ID, 10) + "," + strconv.FormatUint(openAIRule.ID, 10) + "]"
+	if err := db.Model(&pricing.ModelRuleBinding{}).Where("model = ?", modelID).Update("forward_rule_ids", multiFwds).Error; err != nil {
+		t.Fatalf("update multi forward rules: %v", err)
+	}
+	if err := db.Model(&relay.ChannelModelMeta{}).Where("channel_id = ? AND model = ?", chID, modelID).Update("forward_rule_id", 0).Error; err != nil {
+		t.Fatalf("reset channel_models.forward_rule_id: %v", err)
+	}
+	wImp2, _ := f.do(t, http.MethodPost, "/api/v1/channels/import-probed-models", adminTok, map[string]any{
+		"channel_id": chID,
+		"models": []map[string]any{{
+			"model_id":        modelID,
+			"name":            modelID,
+			"forward_rule_id": openAIRule.ID,
+		}},
+	})
+	if wImp2.Code != http.StatusOK {
+		t.Fatalf("multi-rule import failed: %d %s", wImp2.Code, wImp2.Body.String())
+	}
+	if err := db.Where("channel_id = ? AND model = ?", chID, modelID).First(&cm).Error; err != nil {
+		t.Fatalf("reload channel_models: %v", err)
+	}
+	if cm.ForwardRuleID != openAIRule.ID {
+		t.Fatalf("multi-rule channel_models.forward_rule_id = %d, want %d", cm.ForwardRuleID, openAIRule.ID)
 	}
 }
