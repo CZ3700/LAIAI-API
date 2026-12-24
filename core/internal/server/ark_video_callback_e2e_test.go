@@ -474,15 +474,23 @@ func TestArkVideoAmbiguousSubmitCallbackBindAndTimeoutSweep(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	// Add 2 channels to verify ambiguous submit does NOT failover/duplicate charge upstream.
-	for _, name := range []string{"ark-primary", "ark-backup"} {
+	// Add 2 tiered channels (primary priority 100, backup priority 10) to verify
+	// ambiguous submit does NOT failover/duplicate charge upstream while keeping
+	// normal submits deterministically on the same channel for collision checks.
+	for _, chSpec := range []struct {
+		name     string
+		priority int
+	}{
+		{name: "ark-primary", priority: 100},
+		{name: "ark-backup", priority: 10},
+	} {
 		wCh, outCh := f.doAdmin(t, "POST", "/api/admin/channels", map[string]any{
-			"name": name, "provider": "volcengine", "base_url": upstream.URL,
+			"name": chSpec.name, "provider": "volcengine", "base_url": upstream.URL,
 			"api_key": "sk-ark-secret", "models": []string{"seedance-bind"},
-			"max_concurrent_tasks": 20,
+			"priority": chSpec.priority, "max_concurrent_tasks": 20,
 		})
 		if wCh.Code != http.StatusCreated {
-			t.Fatalf("create channel %s: %d %v", name, wCh.Code, outCh)
+			t.Fatalf("create channel %s: %d %v", chSpec.name, wCh.Code, outCh)
 		}
 	}
 	arkRuleCfg := `{
