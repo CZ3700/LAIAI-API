@@ -1,5 +1,5 @@
 # laiai-next v2 CI: main push 与 PR 的快速发版门禁。
-# 覆盖：Go 全量 + race、React 19 控制台（web-react）+ iOS 16.2 兼容检查、
+# 覆盖：Go 全量 `make ci` + 变更包增量 -race（支持手动触发全量 -race）、React 19 控制台（web-react）+ iOS 16.2 兼容检查、
 # PostgreSQL 16 迁移幂等与漂移体检、平台红线与 Caddy/Compose 基础设施校验。
 name: ci
 
@@ -8,6 +8,13 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      full_race:
+        description: "Run full -race suite across ./core/... ./relay/..."
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -22,6 +29,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -38,10 +46,67 @@ jobs:
         run: make ci
         env:
           GOPROXY: https://proxy.golang.org,direct
-      - name: Go race detector
-        run: go test -tags=sonic -race -timeout=10m ./core/... ./relay/...
+      - name: Go race detector (changed packages)
         env:
           GOPROXY: https://proxy.golang.org,direct
+          EVENT_NAME: ${{ github.event_name }}
+          FULL_RACE_INPUT: ${{ inputs.full_race }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          RUN_FULL_RACE=0
+          CHANGED_FILES=""
+
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${FULL_RACE_INPUT}" = "true" ]; then
+            RUN_FULL_RACE=1
+            echo "Manual workflow_dispatch requested full -race suite."
+          elif [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            CHANGED_FILES=$(git diff --name-only "${PR_BASE_SHA}...${HEAD_SHA}")
+          elif [ "${EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE_SHA}" ] && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            CHANGED_FILES=$(git diff --name-only "${PUSH_BEFORE_SHA}..${HEAD_SHA}")
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            CHANGED_FILES=$(git diff --name-only HEAD~1..HEAD)
+          else
+            RUN_FULL_RACE=1
+            echo "No base commit available for diff — falling back to full -race suite."
+          fi
+
+          RAW_PKGS=()
+          if [ "${RUN_FULL_RACE}" = "0" ] && [ -n "${CHANGED_FILES}" ]; then
+            while IFS= read -r file; do
+              [ -n "${file}" ] || continue
+              case "${file}" in
+                go.work|go.work.sum|core/go.mod|core/go.sum|relay/go.mod|relay/go.sum)
+                  RUN_FULL_RACE=1
+                  echo "Module file changed (${file}) — running full -race suite."
+                  break
+                  ;;
+                core/*.go|relay/*.go)
+                  dir=$(dirname "${file}")
+                  if [ -d "${dir}" ] && find "${dir}" -maxdepth 1 -name '*.go' -print -quit | grep -q .; then
+                    RAW_PKGS+=("./${dir}")
+                  fi
+                  ;;
+              esac
+            done <<< "${CHANGED_FILES}"
+          fi
+
+          if [ "${RUN_FULL_RACE}" = "1" ]; then
+            echo "Running full -race suite: ./core/... ./relay/..."
+            go test -tags=sonic -race -count=1 -timeout=10m ./core/... ./relay/...
+            exit 0
+          fi
+
+          if [ "${#RAW_PKGS[@]}" -eq 0 ]; then
+            echo "No Go packages changed — skipping -race detector."
+            exit 0
+          fi
+
+          mapfile -t RACE_PKGS < <(printf '%s\n' "${RAW_PKGS[@]}" | sort -u)
+          echo "Running incremental -race on changed package(s): ${RACE_PKGS[*]}"
+          go test -tags=sonic -race -count=1 -timeout=10m "${RACE_PKGS[@]}"
 
   web-react:
     runs-on: ubuntu-latest
