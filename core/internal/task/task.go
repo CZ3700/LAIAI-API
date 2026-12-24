@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -40,8 +41,9 @@ const (
 	StatusFailed    = "failed"
 	StatusCancelled = "cancelled"
 
-	pollBatch          = 50
-	defaultTaskTimeout = 30 * time.Minute
+	pollBatch                  = 50
+	defaultTaskTimeout         = 30 * time.Minute
+	defaultCallbackBindTimeout = 15 * time.Minute
 )
 
 type Task struct {
@@ -144,13 +146,16 @@ type Service struct {
 	Keyring        *crypto.Keyring
 	Client         *http.Client
 	Log            *slog.Logger
-	Now            func() time.Time
-	TaskTimeout    time.Duration        // 超过此时长未终态 → failed + 全退（陷阱 8：可配置，不硬编码）
-	Gate           Gate                 // 准入（P0-1）：server 装配时注入 relay 实例；HandleCreate 缺装配即拒绝
+	Now                 func() time.Time
+	TaskTimeout         time.Duration        // 超过此时长未终态 → failed + 全退（陷阱 8：可配置，不硬编码）
+	CallbackBindTimeout time.Duration        // 未回填 upstream_task_id 任务专属超时（防资金久冻）
+	Gate                Gate                 // 准入（P0-1）：server 装配时注入 relay 实例；HandleCreate 缺装配即拒绝
 	Rec            *invocation.Recorder // 任务终态落 Invocation Store（请求日志可见视频消费）；nil=不记录
 	Notify         Notifier             // 终态通知（§4.9）；nil=不通知（best-effort，绝不影响结算）
 	Forward        *forward.Resolver    // 数据驱动转发规则解析器；nil=按默认 provider adaptor
 	AssetConverter  AssetConverter       // 前置火山素材转换回调（asset_convert / upstream_asset_convert）
+	CallbackSecret  []byte               // HMAC secret for vendor callback URL signing & safety_identifier derivation
+	CallbackClient  *http.Client         // Outbound client for client callback_url delivery; nil = SSRF-guarded default
 	PollConcurrency int                  // 并发轮询协程数（PostgreSQL 默认 16）
 	pollCursor      uint64               // 轮询游标（SQLite 兼容路径）：上次轮询到的最大 task id，回绕轮转。
 	wakeCh          chan struct{}        // 提交新任务即时唤醒信号，消除空转
@@ -192,9 +197,10 @@ func NewService(db *gorm.DB, kr *crypto.Keyring, log *slog.Logger) *Service {
 		Keyring:     kr,
 		Client:      relay.NewUpstreamClient(2 * time.Minute),
 		Log:         log,
-		Now:         time.Now,
-		TaskTimeout: defaultTaskTimeout,
-		wakeCh:      make(chan struct{}, 1),
+		Now:                 time.Now,
+		TaskTimeout:         defaultTaskTimeout,
+		CallbackBindTimeout: defaultCallbackBindTimeout,
+		wakeCh:              make(chan struct{}, 1),
 	}
 }
 
@@ -213,12 +219,16 @@ type SubmitInput struct {
 	RawBody map[string]any
 	// PinChannelID：引用类动作（MJ change/modal 或 Seedance draft_task_id）钉回原任务渠道。
 	PinChannelID uint64
+	// PinChannelConfigID：引用类动作（Seedance draft_task_id）钉回原任务子渠道配置 ID。
+	PinChannelConfigID uint64
 	// PinCredentialID：引用类动作（Seedance draft_task_id）钉回原任务提交使用的凭证 ID。
 	PinCredentialID uint64
 	// RequestPath：入站路由路径（如 /api/v3/contents/generations/tasks），供 forward_rules 匹配。
 	RequestPath string
 	// InboundPath：触发本次创建的原始 HTTP 路由路径（用于按入站协议包装响应）。
 	InboundPath string
+	// RequestBaseURL：当前请求推断出的可公网回源根地址，用于改写上游 callback_url。
+	RequestBaseURL string
 }
 
 var (
@@ -242,8 +252,41 @@ func (e *UpstreamRejectedError) Error() string {
 // Submit：计费快照 → 并发闸 → hold → 上游提交 → 落任务行。
 // 上游提交失败 → release，不留任务行。
 func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
-	// Seedance 样片转正片（draft_task_id）：强制钉回原任务渠道 + 凭证并改写为上游 draft task ID。
-	in = s.resolveDraftTaskPinning(ctx, in)
+	// Seedance 样片转正片（draft_task_id）：强制钉回原任务渠道 + 配置 + 凭证并改写为上游 draft task ID。
+	var draftHasVideo bool
+	var derr error
+	in, draftHasVideo, derr = s.resolveDraftTaskPinning(ctx, in)
+	if derr != nil {
+		return nil, derr
+	}
+	// Validate caller-supplied safety_identifier and callback_url before selecting channels or holding balance.
+	clientSID := ""
+	if v, ok := in.RawBody["safety_identifier"].(string); ok {
+		clientSID = strings.TrimSpace(v)
+	}
+	if clientSID == "" {
+		if v, ok := in.Params["safety_identifier"].(string); ok {
+			clientSID = strings.TrimSpace(v)
+		}
+	}
+	if clientSID != "" && !ValidateSafetyIdentifier(clientSID) {
+		return nil, &UpstreamRejectedError{
+			StatusCode: http.StatusBadRequest,
+			Message:    "invalid safety_identifier: must be 1-64 printable ASCII characters without whitespace",
+		}
+	}
+	clientCB := ExtractClientCallbackURL(in.RawBody)
+	if clientCB == "" {
+		clientCB = ExtractClientCallbackURL(in.Params)
+	}
+	if clientCB != "" {
+		if verr := relay.ValidateAdvancedUpstreamURL(clientCB, relay.AllowPrivateFromDB(s.DB)); verr != nil {
+			return nil, &UpstreamRejectedError{
+				StatusCode: http.StatusBadRequest,
+				Message:    "invalid callback_url: " + verr.Error(),
+			}
+		}
+	}
 	rawIn := cloneSubmitInput(in)
 
 	reqPath := in.RequestPath
@@ -259,6 +302,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		ch, lerr = relay.LoadChannelForID(s.DB, in.PinChannelID)
 		if lerr != nil || ch.Status != 1 {
 			return nil, relay.ErrNoChannel
+		}
+		if in.PinChannelConfigID != 0 {
+			relay.HydrateChannelConfig(s.DB, ch, in.PinChannelConfigID)
 		}
 	} else {
 		var err error
@@ -280,6 +326,23 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	ad, err := adaptorForTask(ch.Provider, fwd)
 	if err != nil {
 		return nil, err
+	}
+	taskID := "task_" + randHex(12)
+	_, isVolc := ad.(volcengineTask)
+	effectiveSID := clientSID
+	autoSID := false
+	if effectiveSID == "" && isVolc && len(s.CallbackSecret) > 0 {
+		effectiveSID = DeriveSafetyIdentifier(s.CallbackSecret, in.OrgID, in.UserID, in.APIKeyID, taskID)
+		autoSID = true
+	}
+	if effectiveSID != "" {
+		if rawIn.Params == nil {
+			rawIn.Params = make(map[string]any, 1)
+		}
+		rawIn.Params["safety_identifier"] = effectiveSID
+		if rawIn.RawBody != nil {
+			rawIn.RawBody["safety_identifier"] = effectiveSID
+		}
 	}
 
 	// 选 key（0034 Multi-key）：若 draft_task_id 钉住了 CredentialID 则优先复用，保证同账号可查到样片。
@@ -339,6 +402,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	ratio := relay.EffectiveRatioForGroup(s.DB, in.OrgID, billingGroup, in.Model)
 	timeMult := pricing.ResolveTimeMultiplierAt(bRule, s.Now(), taskCSTZone)
 	features := extractTaskVideoFeatures(currentConvertedIn.Content, rawIn.Params, timeMult)
+	features.HasVideo = features.HasVideo || draftHasVideo
 	if cascadeState != nil && cascadeState.TargetResolution != "" {
 		features.Resolution = cascadeState.TargetResolution
 	}
@@ -376,7 +440,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		effectiveGroup = "default"
 	}
 	t := &Task{
-		TaskID: "task_" + randHex(12),
+		TaskID: taskID,
 		OrgID:  in.OrgID, UserID: in.UserID, APIKeyID: in.APIKeyID,
 		Model: in.Model, UpstreamModel: resolveTaskUpstreamModel(ch, binding, in.Model),
 		Modality: modality, Action: "generate",
@@ -390,7 +454,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		ForwardRuleEID:  fRuleEID,
 		BillingRulePID:  bRulePID,
 		FeaturesJSON:    featuresJSON,
-		RequestMetaJSON: encodeRequestMetaFull(rawIn, cascadeMeta),
+		RequestMetaJSON: encodeRequestMetaFullWithCallback(rawIn, cascadeMeta, clientCB, effectiveSID, autoSID),
 		TimeMultiplier:  timeMult,
 		BillingDetail:   assetConvertDetail,
 		GroupName:       effectiveGroup,
@@ -474,12 +538,53 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 			ch, ad, fwd, credential = next, nextAd, nextFwd, nextCred
 			currentConvertedIn = candIn
 			assetConvertDetail = candDetail
+			if effectiveSID == "" && len(s.CallbackSecret) > 0 {
+				if _, nextIsVolc := nextAd.(volcengineTask); nextIsVolc {
+					effectiveSID = DeriveSafetyIdentifier(s.CallbackSecret, in.OrgID, in.UserID, in.APIKeyID, t.TaskID)
+					autoSID = true
+					if currentConvertedIn.Params == nil {
+						currentConvertedIn.Params = make(map[string]any, 1)
+					}
+					currentConvertedIn.Params["safety_identifier"] = effectiveSID
+					if currentConvertedIn.RawBody != nil {
+						currentConvertedIn.RawBody["safety_identifier"] = effectiveSID
+					}
+					meta := parseTaskRequestMeta(t.RequestMetaJSON)
+					meta.SafetyIdentifier = effectiveSID
+					meta.SafetyIdentifierAuto = true
+					s.persistCascadeMeta(t, meta)
+				}
+			}
 			// prev_err 只落合成摘要：*url.Error 会回显完整上游 URL，未来 adapter 若在
 			// query 携凭证即泄漏（红线 7，与 handlers 的 StreamResult 同款纪律）。
 			s.Log.Warn("task submit failover to another channel",
 				"task", t.TaskID, "channel", ch.ID, "attempt", attempt, "prev_err", summarizeSubmitErr(lastErr))
 		}
 		attemptIn := applyTaskUpstreamModel(ch, binding, currentConvertedIn)
+		_, attemptIsVolc := ad.(volcengineTask)
+		sysCB := ""
+		if clientCB != "" {
+			attemptIn = cloneSubmitInput(attemptIn)
+			if len(s.CallbackSecret) > 0 && strings.TrimSpace(in.RequestBaseURL) != "" {
+				sysCB = BuildSystemCallbackURL(in.RequestBaseURL, t.TaskID, effectiveSID, s.CallbackSecret)
+			}
+			if attemptIn.Params != nil {
+				RewriteUpstreamCallbackURL(attemptIn.Params, sysCB)
+			}
+			if attemptIn.RawBody != nil {
+				RewriteUpstreamCallbackURL(attemptIn.RawBody, sysCB)
+			}
+		} else if attemptIsVolc && len(s.CallbackSecret) > 0 && isPublicCallbackBaseURL(in.RequestBaseURL) {
+			attemptIn = cloneSubmitInput(attemptIn)
+			sysCB = BuildSystemCallbackURL(in.RequestBaseURL, t.TaskID, effectiveSID, s.CallbackSecret)
+			if attemptIn.Params == nil {
+				attemptIn.Params = make(map[string]any, 1)
+			}
+			attemptIn.Params["callback_url"] = sysCB
+			if attemptIn.RawBody != nil {
+				attemptIn.RawBody["callback_url"] = sysCB
+			}
+		}
 
 		upReq, err := buildTaskSubmitRequest(ctx, ad, ch, fwd, credential, attemptIn)
 		if err != nil {
@@ -489,6 +594,14 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		}
 		resp, err := s.Client.Do(upReq)
 		if err != nil {
+			if attemptIsVolc && sysCB != "" {
+				if amb, ambReason := isAmbiguousArkSubmitErr(err, nil); amb {
+					s.markAwaitingCallbackBind(t, ambReason)
+					s.Log.Warn("ark submit ambiguous; holding task for callback bind",
+						"task", t.TaskID, "channel", ch.ID, "reason", ambReason, "safety_identifier", effectiveSID)
+					return t, nil
+				}
+			}
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			lastErr = fmt.Errorf("task: upstream unreachable: %w", err)
 			continue // 网络不可达：换渠道
@@ -502,6 +615,14 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 				// 日志/invocation 用合成摘要（红线 7）。确定性客户端错误，换渠道无意义。
 				s.settleFailure(t, "submit rejected: "+rej.Message, true)
 				return nil, err
+			}
+			if attemptIsVolc && sysCB != "" {
+				if amb, ambReason := isAmbiguousArkSubmitErr(nil, err); amb {
+					s.markAwaitingCallbackBind(t, ambReason)
+					s.Log.Warn("ark submit ambiguous; holding task for callback bind",
+						"task", t.TaskID, "channel", ch.ID, "reason", ambReason, "safety_identifier", effectiveSID)
+					return t, nil
+				}
 			}
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			lastErr = err
@@ -548,6 +669,31 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	}
 	s.abortSubmit(t, fmt.Sprintf("submit failed after %d channel(s): %s", len(tried), summarizeSubmitErr(lastErr)))
 	return nil, lastErr
+}
+
+// markAwaitingCallbackBind atomically flags an unbound task as awaiting vendor callback binding.
+// If a fast callback already bound upstream_task_id or settled the task before Submit returned,
+// it reloads the latest row instead of clobbering callback-merged metadata.
+func (s *Service) markAwaitingCallbackBind(t *Task, reason string) {
+	meta := parseTaskRequestMeta(t.RequestMetaJSON)
+	meta.AwaitingCallbackBind = true
+	meta.SubmitAmbiguousReason = reason
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return
+	}
+	raw := string(b)
+	upd := s.DB.Model(&Task{}).
+		Where("id = ? AND upstream_task_id = '' AND status IN ?", t.ID, []string{StatusQueued, StatusRunning}).
+		Update("request_meta_json", raw)
+	if upd.Error == nil && upd.RowsAffected == 1 {
+		t.RequestMetaJSON = raw
+		return
+	}
+	var fresh Task
+	if err := s.DB.First(&fresh, t.ID).Error; err == nil {
+		*t = fresh
+	}
 }
 
 type assetConvertKey struct {
@@ -1143,12 +1289,11 @@ func (s *Service) settleSuccess(t *Task, result QueryResult) {
 		actual = t.HoldAmountUSD
 	}
 	won := false
-	reqMetaJSON := t.RequestMetaJSON
-	if result.LastFrameURL != "" {
-		reqMetaJSON = updateRequestMetaLastFrame(reqMetaJSON, result.LastFrameURL)
-	}
+	reqMetaJSON := mergeQueryResultMeta(t.RequestMetaJSON, result)
+	var finishedAt time.Time
 	err := s.DB.Transaction(func(tx *gorm.DB) error {
 		now := s.Now()
+		finishedAt = now
 		updMap := map[string]any{
 			"status": StatusSucceeded, "result_url": result.ResultURL,
 			"result_ref":    result.ResultRef, // 代理下发厂商的内部引用（0038；其余厂商为空/审计留痕）
@@ -1184,8 +1329,10 @@ func (s *Service) settleSuccess(t *Task, result QueryResult) {
 		_ = identity.AddKeyUsageSigned(s.DB, t.APIKeyID, actual.Sub(t.HoldAmountUSD))
 	}
 	t.Status, t.CostUSD, t.BillingDetail = StatusSucceeded, actual, billingDetail
+	t.ResultURL, t.ActualTokens, t.RequestMetaJSON, t.FinishedAt = result.ResultURL, result.CompletionTokens, reqMetaJSON, &finishedAt
 	s.recordInvocation(t, invocation.StatusSuccess, http.StatusOK, result.CompletionTokens, actual, usageSource, "")
 	s.emitNotify(t, eventTaskCompleted) // 终态通知（§4.9）：CAS 赢者唯一 emit 点，天然不重
+	s.deliverClientCallback(t)
 	s.Log.Info("task succeeded", "task", t.TaskID, "cost", actual)
 }
 
@@ -1214,8 +1361,10 @@ func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, up
 		brief = "upstream reported failure"
 	}
 	won := false
+	var finishedAt time.Time
 	err := s.DB.Transaction(func(tx *gorm.DB) error {
 		now := s.Now()
+		finishedAt = now
 		res := tx.Model(&Task{}).
 			Where("id = ? AND status IN ?", t.ID, []string{StatusQueued, StatusRunning}).
 			Updates(map[string]any{"status": targetStatus, "fail_reason": reason, "finished_at": now})
@@ -1239,8 +1388,11 @@ func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, up
 		_ = identity.AddKeyUsageSigned(s.DB, t.APIKeyID, t.HoldAmountUSD.Neg()) // 预留全退（与 ledger Release 同向）
 	}
 	t.Status = targetStatus
+	t.FailReason = reason
+	t.FinishedAt = &finishedAt
 	s.recordInvocation(t, invocation.StatusUpstreamError, invCode, 0, decimal.Zero, "", brief)
 	s.emitNotify(t, eventTaskFailed) // 终态通知（§4.9）：CAS 赢者唯一 emit 点
+	s.deliverClientCallback(t)
 	s.Log.Warn("task ended without charge", "status", targetStatus, "task", t.TaskID, "reason", brief)
 }
 
@@ -1325,7 +1477,24 @@ func clipReason(sv string, maxBytes int) string {
 
 // sweepTimedOut：僵尸任务清扫（CAS + 全退；上限每轮 100，知识库 §6.2）。
 func (s *Service) sweepTimedOut() {
-	cutoff := s.Now().Add(-s.TaskTimeout)
+	now := s.Now()
+	bindTimeout := s.CallbackBindTimeout
+	if bindTimeout <= 0 {
+		bindTimeout = defaultCallbackBindTimeout
+	}
+	if s.TaskTimeout > 0 && s.TaskTimeout < bindTimeout {
+		bindTimeout = s.TaskTimeout
+	}
+	bindCutoff := now.Add(-bindTimeout)
+	var unbound []Task
+	if err := s.DB.Where("status IN ? AND upstream_task_id = '' AND submitted_at < ?",
+		[]string{StatusQueued, StatusRunning}, bindCutoff).Limit(100).Find(&unbound).Error; err == nil {
+		for i := range unbound {
+			s.settleFailure(&unbound[i], fmt.Sprintf("callback bind timeout (%s): upstream task id not received", bindTimeout), false)
+		}
+	}
+
+	cutoff := now.Add(-s.TaskTimeout)
 	var tasks []Task
 	if err := s.DB.Where("status IN ? AND submitted_at < ?",
 		[]string{StatusQueued, StatusRunning}, cutoff).Limit(100).Find(&tasks).Error; err != nil {

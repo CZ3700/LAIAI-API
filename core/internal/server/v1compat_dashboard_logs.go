@@ -922,6 +922,20 @@ func (s *Server) v1LogDetail(c *gin.Context) {
 	out["client_ip"] = inv.ClientIP
 	out["user_agent"] = inv.UserAgent
 	out["upstream_error_code"] = inv.UpstreamErrorCode
+	if content, _ := invocation.LoadInvocationContent(c.Request.Context(), s.readOnly(), inv.ID); content != nil {
+		if content.RequestContent != "" {
+			out["request_content"] = content.RequestContent
+		}
+		if content.ResponseContent != "" {
+			out["response_content"] = content.ResponseContent
+		}
+		if content.BillingDetail != "" {
+			out["billing_detail"] = content.BillingDetail
+		}
+		if s.callerIsAdmin(c) && content.UpstreamReqContent != "" {
+			out["upstream_req_content"] = content.UpstreamReqContent
+		}
+	}
 	c.JSON(http.StatusOK, out)
 }
 

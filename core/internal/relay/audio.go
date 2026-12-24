@@ -92,6 +92,11 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	inv.Model = req.Model
 
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, req.Model)
+	logContentEnabled := binding != nil && binding.EnableLogContent == 1
+	var capturedReqContent, capturedUpstreamReqContent string
+	if logContentEnabled {
+		capturedReqContent = invocation.SanitizeLogContent(string(body), invocation.DefaultMaxLogContentBytes)
+	}
 	reqCat := inferInboundCategory(c.Request.URL.Path)
 	reqPath := c.Request.URL.Path
 
@@ -223,6 +228,9 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		}
 		// 渠道级 header override（contract v2 作用域扩展）
 		applyHeaderOverrideForMode(hr, ch.HeaderOverride, cred, ModeAudioSpeech)
+		if logContentEnabled {
+			capturedUpstreamReqContent = snapshotUpstreamRequestBody(hr)
+		}
 		return hr, nil
 	}
 	var attBudget time.Duration
@@ -316,6 +324,14 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	quotaSettled = true
 	inv.PromptTokens = chars // 字符数记入 prompt 槽（语义：计价单位量）
 	inv.CostUSD = actual
+	if logContentEnabled {
+		ctLower := strings.ToLower(ct)
+		respForLog := fmt.Sprintf(`{"content_type":%q,"bytes":%d}`, ct, len(raw))
+		if strings.Contains(ctLower, "json") || strings.Contains(ctLower, "text/") {
+			respForLog = string(raw)
+		}
+		attachInvocationContent(inv, true, capturedReqContent, capturedUpstreamReqContent, respForLog, false, fmt.Sprintf("tts model=%s chars=%d ×%s", req.Model, chars, groupRatio))
+	}
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }
 
@@ -357,6 +373,11 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	}
 	inv.Model = model
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, model)
+	logContentEnabled := binding != nil && binding.EnableLogContent == 1
+	var capturedReqContent string
+	if logContentEnabled {
+		capturedReqContent = fmt.Sprintf(`{"model":%q,"content_type":%q,"bytes":%d}`, model, ctHeader, len(body))
+	}
 	reqCat := inferInboundCategory(c.Request.URL.Path)
 	reqPath := c.Request.URL.Path
 
@@ -472,6 +493,9 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	r.settleKeyQuota(context.Background(), key, cost, actual)
 	quotaSettled = true
 	inv.CostUSD = actual
+	if logContentEnabled {
+		attachInvocationContent(inv, true, capturedReqContent, capturedReqContent, string(raw), false, fmt.Sprintf("%s model=%s ×%s", suffix, model, groupRatio))
+	}
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }
 

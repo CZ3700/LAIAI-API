@@ -25,13 +25,19 @@ type OfficialTaskView struct {
 	SubmittedAt      time.Time
 	StartedAt        *time.Time
 	FinishedAt       *time.Time
-	Resolution       string
-	Ratio            string
-	Duration         int64
-	Draft            bool
-	GenerateAudio    bool
-	ServiceTier      string
-	ViduType         string
+	Resolution            string
+	Ratio                 string
+	Duration              int64
+	Draft                 bool
+	GenerateAudio         bool
+	ServiceTier           string
+	OutputFormat          string
+	ExecutionExpiresAfter int64
+	SafetyIdentifier      string
+	FramesPerSecond       float64
+	Seed                  *int64
+	OmniReferenceTaskType string
+	ViduType              string
 }
 
 // InferViduType 从请求路径推断 Vidu 官方任务类型。
@@ -55,7 +61,7 @@ func WrapVolcengineCreate(v OfficialTaskView) map[string]any {
 	if created <= 0 {
 		created = time.Now().Unix()
 	}
-	return map[string]any{
+	out := map[string]any{
 		"id":               v.TaskID,
 		"model":            v.Model,
 		"status":           cmp.Or(v.Status, "queued"),
@@ -63,6 +69,10 @@ func WrapVolcengineCreate(v OfficialTaskView) map[string]any {
 		"forward_rule_eid": v.ForwardRuleEID,
 		"billing_rule_pid": v.BillingRulePID,
 	}
+	if v.SafetyIdentifier != "" {
+		out["safety_identifier"] = v.SafetyIdentifier
+	}
+	return out
 }
 
 // WrapVolcengineQuery 构造火山方舟 / Seedance 查询任务响应。
@@ -84,14 +94,30 @@ func WrapVolcengineQuery(v OfficialTaskView) map[string]any {
 		"created_at":              created,
 		"updated_at":              updated,
 		"service_tier":            cmp.Or(v.ServiceTier, "default"),
-		"execution_expires_after": int64(3600),
+		"execution_expires_after": cmp.Or(v.ExecutionExpiresAfter, int64(3600)),
 		"generate_audio":          v.GenerateAudio,
 		"draft":                   v.Draft,
-		"output_format":           "mp4",
+		"output_format":           cmp.Or(v.OutputFormat, "mp4"),
 		"cost_usd":                v.CostUSD,
 		"billing_detail":          v.BillingDetail,
 		"forward_rule_eid":        v.ForwardRuleEID,
 		"billing_rule_pid":        v.BillingRulePID,
+	}
+	if v.SafetyIdentifier != "" {
+		out["safety_identifier"] = v.SafetyIdentifier
+	}
+	if v.FramesPerSecond > 0 {
+		if v.FramesPerSecond == float64(int64(v.FramesPerSecond)) {
+			out["framespersecond"] = int64(v.FramesPerSecond)
+		} else {
+			out["framespersecond"] = v.FramesPerSecond
+		}
+	}
+	if v.Seed != nil {
+		out["seed"] = *v.Seed
+	}
+	if v.OmniReferenceTaskType != "" {
+		out["omni_reference_task_type"] = v.OmniReferenceTaskType
 	}
 	if v.Resolution != "" {
 		out["resolution"] = v.Resolution

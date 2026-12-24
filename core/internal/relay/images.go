@@ -89,6 +89,21 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		relayErr(c, http.StatusBadRequest, "model and prompt are required")
 		return
 	}
+	allowPrivate := AllowPrivateFromDB(r.DB)
+	if cb := strFromMap(rawMap, "callback_url"); cb != "" {
+		if verr := ValidateAdvancedUpstreamURL(cb, allowPrivate); verr != nil {
+			relayErr(c, http.StatusBadRequest, "invalid callback_url: "+verr.Error())
+			return
+		}
+	}
+	if opts, ok := rawMap["options"].(map[string]any); ok {
+		if cb := strFromMap(opts, "callback_url"); cb != "" {
+			if verr := ValidateAdvancedUpstreamURL(cb, allowPrivate); verr != nil {
+				relayErr(c, http.StatusBadRequest, "invalid callback_url: "+verr.Error())
+				return
+			}
+		}
+	}
 	model := strFromMap(rawMap, "model")
 	prompt := strFromMap(rawMap, "prompt")
 	inpMap, _ := rawMap["input"].(map[string]any)
@@ -131,6 +146,11 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	inv.Model = model
 
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, model)
+	logContentEnabled := binding != nil && binding.EnableLogContent == 1
+	var capturedReqContent, capturedUpstreamReqContent string
+	if logContentEnabled {
+		capturedReqContent = invocation.SanitizeLogContent(string(body), invocation.DefaultMaxLogContentBytes)
+	}
 	reqCat := inferInboundCategory(c.Request.URL.Path)
 	reqPath := c.Request.URL.Path
 	peekFwd := r.resolveForwardRule(c.Request.Context(), model, reqCat, reqPath)
@@ -264,6 +284,9 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		}
 		// 渠道级 header override（contract v2 作用域扩展）
 		applyHeaderOverrideForMode(upReq, ch.HeaderOverride, reqCred, ModeImagesGenerations)
+		if logContentEnabled {
+			capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
+		}
 		return upReq, nil
 	}
 	resp, ch, aborted := r.forwardWithFailover(c, inv, finish, forwardOpts{
@@ -393,5 +416,6 @@ func (r *Relay) HandleImages(c *gin.Context) {
 
 	inv.CompletionTokens = int64(actualN) // 调用记录里张数记入 completion 槽位（语义：产出单位数）
 	inv.CostUSD = actual
+	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, reason)
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }

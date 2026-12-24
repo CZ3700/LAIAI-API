@@ -171,6 +171,12 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	r.Use(gin.Recovery())
+	r.Use(func(c *gin.Context) {
+		if c.Request.Header.Get("Origin") != "" || c.Request.Header.Get("Referer") != "" {
+			task.NoteBrowserOrigin(c.Request)
+		}
+		c.Next()
+	})
 	// 可信反代（指令 P1-2）：gin 默认信任一切来源的 X-Forwarded-For——直连 core 的请求可伪造
 	// 客户端 IP，绕过 keyGate IP 白名单/认证限流/审计口径。显式收窄：
 	//   未配置 → 私网段默认（容器拓扑：core 仅经同网 Caddy 可达，Caddy 会重写不可信 XFF）；
@@ -564,6 +570,12 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		s.taskService = ts
 	}
 	s.wireTaskAssetConverter(s.taskService)
+	if len(s.taskService.CallbackSecret) == 0 && len(opts.AuthSecret) > 0 {
+		s.taskService.CallbackSecret = opts.AuthSecret
+	}
+	// Public vendor callback webhook (HMAC-verified against task_id + safety_identifier).
+	r.POST("/api/v1/relay/vendor-callback", bodyLimit(1<<20), s.taskService.HandleVendorCallback)
+	r.POST("/api/v1/relay/vendor-callback/:id", bodyLimit(1<<20), s.taskService.HandleVendorCallback)
 
 	if servesAdmin {
 		s.registerV1CompatRoutes(r)

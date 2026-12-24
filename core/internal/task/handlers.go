@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/relay"
@@ -62,26 +63,11 @@ func bindCreateReq(c *gin.Context) (*createReq, error) {
 			delete(all, k)
 		}
 	}
-	// 兼容 OpenAI 扁平风格（prompt + images/videos/audios/video_url/files/links/draft_task_id，无 content 数组）
+	// 兼容 OpenAI 扁平风格（prompt + images/videos/audios/first_frame_image/last_frame_image/draft_task_id/files/links）
 	fromFlat := false
 	if len(req.Content) == 0 {
-		if p, ok := all["prompt"].(string); ok && strings.TrimSpace(p) != "" {
-			req.Content = []any{map[string]any{"type": "text", "text": strings.TrimSpace(p)}}
-			fromFlat = true
-		} else if did, ok := all["draft_task_id"].(string); ok && strings.TrimSpace(did) != "" {
-			req.Content = []any{map[string]any{"type": "draft_task", "draft_task": map[string]any{"id": strings.TrimSpace(did)}}}
-			fromFlat = true
-		} else if vu, ok := all["video_url"].(string); ok && strings.TrimSpace(vu) != "" {
-			req.Content = []any{map[string]any{"type": "video_url", "video_url": map[string]any{"url": strings.TrimSpace(vu)}}}
-			fromFlat = true
-		} else if _, hasImgs := all["images"]; hasImgs {
-			req.Content = []any{map[string]any{"type": "text", "text": ""}}
-			fromFlat = true
-		} else if _, hasImgURLs := all["image_urls"]; hasImgURLs {
-			req.Content = []any{map[string]any{"type": "text", "text": ""}}
-			fromFlat = true
-		} else if _, hasVids := all["videos"]; hasVids {
-			req.Content = []any{map[string]any{"type": "text", "text": ""}}
+		if built := forward.BuildVolcengineContentArray(all); len(built) > 0 {
+			req.Content = built
 			fromFlat = true
 		} else if _, hasFiles := all["files"]; hasFiles {
 			req.Content = []any{map[string]any{"type": "text", "text": ""}}
@@ -149,6 +135,7 @@ func (s *Service) HandleCreate(c *gin.Context) {
 		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, GroupName: key.GroupName,
 		Model: req.Model, Content: req.Content, Params: req.Params, RawBody: req.RawBody,
 		RequestPath: c.Request.URL.Path, InboundPath: c.Request.URL.Path,
+		RequestBaseURL: InferPublicBaseURL(c.Request, s.DB),
 	})
 	var rejected *UpstreamRejectedError
 	var assetErr *AssetConvertError
@@ -177,20 +164,17 @@ func (s *Service) HandleCreate(c *gin.Context) {
 	}
 }
 
-func writeOpenAITask(c *gin.Context, statusCode int, t *Task) {
+func buildOpenAITaskMap(t *Task) map[string]any {
 	if t == nil {
-		c.JSON(statusCode, gin.H{})
-		return
+		return map[string]any{}
 	}
 	b, err := json.Marshal(t)
 	if err != nil {
-		c.JSON(statusCode, t)
-		return
+		return map[string]any{"id": t.TaskID, "status": t.Status}
 	}
 	var out map[string]any
 	if err := json.Unmarshal(b, &out); err != nil || out == nil {
-		c.JSON(statusCode, t)
-		return
+		return map[string]any{"id": t.TaskID, "status": t.Status}
 	}
 	if _, exists := out["task_id"]; !exists && t.TaskID != "" {
 		out["task_id"] = t.TaskID
@@ -200,6 +184,9 @@ func writeOpenAITask(c *gin.Context, statusCode int, t *Task) {
 	}
 	if _, exists := out["created"]; !exists && !t.SubmittedAt.IsZero() {
 		out["created"] = t.SubmittedAt.Unix()
+	}
+	if meta := parseTaskRequestMeta(t.RequestMetaJSON); meta != nil && meta.SafetyIdentifier != "" {
+		out["safety_identifier"] = meta.SafetyIdentifier
 	}
 	if t.ResultURL != "" {
 		if _, exists := out["data"]; !exists {
@@ -215,7 +202,15 @@ func writeOpenAITask(c *gin.Context, statusCode int, t *Task) {
 			}
 		}
 	}
-	c.JSON(statusCode, out)
+	return out
+}
+
+func writeOpenAITask(c *gin.Context, statusCode int, t *Task) {
+	if t == nil {
+		c.JSON(statusCode, gin.H{})
+		return
+	}
+	c.JSON(statusCode, buildOpenAITaskMap(t))
 }
 
 func (s *Service) HandleGet(c *gin.Context) {

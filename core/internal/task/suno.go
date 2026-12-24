@@ -140,23 +140,73 @@ func (sunoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return QueryResult{}, fmt.Errorf("suno: query status %d", resp.StatusCode)
 	}
-	// 批量 fetch 响应：{code, data:[ {task_id, status, fail_reason, data:[clips]} ]}——取第一条。
-	var parsed struct {
-		Data []struct {
-			Status     string `json:"status"`
-			FailReason string `json:"fail_reason"`
-			Data       []struct {
-				AudioURL string `json:"audio_url"`
-			} `json:"data"`
-		} `json:"data"`
+	// 兼容批量 fetch ({code, data:[{status, fail_reason, data:[clips]}]})、
+	// 单对象 callback ({code, data:{status, ...}}) 与平铺顶层对象 ({status, data:[clips]/audio_url})。
+	type sunoClip struct {
+		AudioURL string `json:"audio_url"`
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
+	type sunoItem struct {
+		Status     string     `json:"status"`
+		FailReason string     `json:"fail_reason"`
+		AudioURL   string     `json:"audio_url"`
+		Data       []sunoClip `json:"data"`
+	}
+	var root struct {
+		Status     string          `json:"status"`
+		FailReason string          `json:"fail_reason"`
+		AudioURL   string          `json:"audio_url"`
+		Data       json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &root); err != nil {
 		return QueryResult{}, fmt.Errorf("suno: query parse: %w", err)
 	}
-	if len(parsed.Data) == 0 {
+	var item sunoItem
+	trimmedData := bytes.TrimSpace(root.Data)
+	switch {
+	case len(trimmedData) > 0 && trimmedData[0] == '{':
+		if err := json.Unmarshal(trimmedData, &item); err != nil {
+			return QueryResult{}, fmt.Errorf("suno: query parse: %w", err)
+		}
+		if item.Status == "" {
+			item.Status = root.Status
+		}
+		if item.FailReason == "" {
+			item.FailReason = root.FailReason
+		}
+		if item.AudioURL == "" {
+			item.AudioURL = root.AudioURL
+		}
+	case len(trimmedData) > 0 && trimmedData[0] == '[':
+		if root.Status != "" || root.FailReason != "" {
+			var clips []sunoClip
+			if err := json.Unmarshal(trimmedData, &clips); err != nil {
+				return QueryResult{}, fmt.Errorf("suno: query parse: %w", err)
+			}
+			item = sunoItem{
+				Status:     root.Status,
+				FailReason: root.FailReason,
+				AudioURL:   root.AudioURL,
+				Data:       clips,
+			}
+		} else {
+			var items []sunoItem
+			if err := json.Unmarshal(trimmedData, &items); err != nil {
+				return QueryResult{}, fmt.Errorf("suno: query parse: %w", err)
+			}
+			if len(items) == 0 {
+				return QueryResult{Status: StatusRunning}, nil // 本轮无回执，下轮重试
+			}
+			item = items[0]
+		}
+	case root.Status != "" || root.FailReason != "" || root.AudioURL != "":
+		item = sunoItem{
+			Status:     root.Status,
+			FailReason: root.FailReason,
+			AudioURL:   root.AudioURL,
+		}
+	default:
 		return QueryResult{Status: StatusRunning}, nil // 本轮无回执，下轮重试
 	}
-	item := parsed.Data[0]
 	out := QueryResult{FailReason: item.FailReason}
 	// 失败判定是 OR：fail_reason 非空即失败（即使 status 未到失败态）。
 	if item.FailReason != "" {
@@ -164,8 +214,16 @@ func (sunoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 		return out, nil
 	}
 	out.Status = sunoNormalizeStatus(item.Status)
-	if out.Status == StatusSucceeded && len(item.Data) > 0 {
-		out.ResultURL = item.Data[0].AudioURL // 多首取第一首为主产物
+	if out.Status == StatusSucceeded {
+		for _, clip := range item.Data {
+			if clip.AudioURL != "" {
+				out.ResultURL = clip.AudioURL // 多首取第一首为主产物
+				break
+			}
+		}
+		if out.ResultURL == "" && item.AudioURL != "" {
+			out.ResultURL = item.AudioURL
+		}
 	}
 	return out, nil
 }

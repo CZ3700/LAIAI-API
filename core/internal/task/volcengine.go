@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -35,7 +36,15 @@ type QueryResult struct {
 	FailReason       string
 	// ResultRef：产物二跳取件的中间引用（如 hailuo 的 file_id）——succeeded 时若 ResultURL 为空
 	// 而 ResultRef 非空且 adaptor 实现 ResultFetcher，pollOne 会二跳换取真实 ResultURL（接口缺口②）。
-	ResultRef string
+	ResultRef        string
+	Resolution       string
+	Ratio            string
+	Duration         float64
+	FramesPerSecond  float64
+	Seed             *int64
+	OutputFormat     string
+	ServiceTier      string
+	SafetyIdentifier string
 }
 
 // ResultFetcher：可选扩展——产物 URL 需二跳取回的厂商（hailuo file_id→download_url 等）实现它。
@@ -233,6 +242,21 @@ func (volcengineTask) SubmitRequest(ctx context.Context, ch *relay.Channel, cred
 	return (volcengineTask{}).SubmitRequestWithForward(ctx, ch, nil, credential, in)
 }
 
+func hasFlatMediaKeys(body map[string]any) bool {
+	for _, key := range []string{
+		"images", "image_urls", "image_url", "image",
+		"first_frame_image", "last_frame_image",
+		"videos", "video_urls", "video_url",
+		"audios", "audio_urls", "audio_url",
+		"draft_task_id",
+	} {
+		if v, exists := body[key]; exists && v != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (volcengineTask) SubmitRequestWithForward(
 	ctx context.Context,
 	ch *relay.Channel,
@@ -241,32 +265,23 @@ func (volcengineTask) SubmitRequestWithForward(
 	in SubmitInput,
 ) (*http.Request, error) {
 	upstreamModel := ch.UpstreamModel(in.Model)
-	var payload map[string]any
-	if len(in.RawBody) > 0 || (len(in.Content) == 0 && len(in.Params) > 0) {
-		raw := maps.Clone(in.RawBody)
-		if raw == nil {
-			raw = maps.Clone(in.Params)
+	raw := make(map[string]any, len(in.RawBody)+len(in.Params)+2)
+	maps.Copy(raw, in.RawBody)
+	for k, v := range in.Params {
+		if _, exists := raw[k]; !exists {
+			raw[k] = v
 		}
-		if raw == nil {
-			raw = map[string]any{}
-		}
-		if len(in.Content) > 0 {
-			if _, ok := raw["content"]; !ok {
-				raw["content"] = in.Content
-			}
-		}
-		if r, ok := in.Params["resolution"]; ok {
-			raw["resolution"] = r
-		}
-		payload = forward.BuildVolcengineVideoBody(upstreamModel, raw)
-	} else {
-		payload = make(map[string]any, len(in.Params)+2)
-		for k, v := range in.Params {
-			payload[k] = v
-		}
-		payload["model"] = upstreamModel
-		payload["content"] = forward.EnsureImageRolesForMultimodal(in.Content)
 	}
+	// Authority overrides from in.Params (cascade base resolution, rewritten callback_url, derived safety_identifier).
+	for _, authKey := range []string{"resolution", "callback_url", "safety_identifier", "options"} {
+		if v, exists := in.Params[authKey]; exists {
+			raw[authKey] = v
+		}
+	}
+	if _, hasContent := raw["content"]; !hasContent && len(in.Content) > 0 && !hasFlatMediaKeys(raw) {
+		raw["content"] = in.Content
+	}
+	payload := forward.BuildVolcengineVideoBody(upstreamModel, raw)
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -319,6 +334,18 @@ func (volcengineTask) QueryRequestWithForward(
 	return req, nil
 }
 
+// ErrMissingUpstreamTaskID indicates an HTTP 2xx submit response lacked a non-empty task id.
+var ErrMissingUpstreamTaskID = errors.New("task: upstream submit response missing task id")
+
+// UpstreamStatusError reports a non-2xx (and non-400) HTTP status returned during task submission.
+type UpstreamStatusError struct {
+	StatusCode int
+}
+
+func (e *UpstreamStatusError) Error() string {
+	return fmt.Sprintf("task: upstream submit status %d", e.StatusCode)
+}
+
 func (volcengineTask) ParseSubmit(resp *http.Response) (string, error) {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
@@ -331,15 +358,15 @@ func (volcengineTask) ParseSubmit(resp *http.Response) (string, error) {
 		if resp.StatusCode == http.StatusBadRequest {
 			return "", &UpstreamRejectedError{StatusCode: resp.StatusCode, Message: arkErrMsg(raw)}
 		}
-		return "", fmt.Errorf("task: upstream submit status %d", resp.StatusCode)
+		return "", &UpstreamStatusError{StatusCode: resp.StatusCode}
 	}
 	var parsed struct {
 		ID string `json:"id"`
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.ID == "" {
-		return "", fmt.Errorf("task: upstream submit response missing task id")
+	if err := json.Unmarshal(raw, &parsed); err != nil || strings.TrimSpace(parsed.ID) == "" {
+		return "", ErrMissingUpstreamTaskID
 	}
-	return parsed.ID, nil
+	return strings.TrimSpace(parsed.ID), nil
 }
 
 // arkErrMsg：提取上游错误解释，兼容两种信封（真实案例：MaaS 类 ark 兼容网关）——
@@ -402,6 +429,14 @@ func (volcengineTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 		Error struct {
 			Message string `json:"message"`
 		} `json:"error"`
+		Resolution       string  `json:"resolution"`
+		Ratio            string  `json:"ratio"`
+		Duration         float64 `json:"duration"`
+		FramesPerSecond  float64 `json:"framespersecond"`
+		Seed             *int64  `json:"seed"`
+		OutputFormat     string  `json:"output_format"`
+		ServiceTier      string  `json:"service_tier"`
+		SafetyIdentifier string  `json:"safety_identifier"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("task: upstream query parse: %w", err)
@@ -415,6 +450,14 @@ func (volcengineTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 		LastFrameURL:     parsed.Content.LastFrameURL,
 		CompletionTokens: completionTokens,
 		FailReason:       parsed.Error.Message,
+		Resolution:       strings.TrimSpace(parsed.Resolution),
+		Ratio:            strings.TrimSpace(parsed.Ratio),
+		Duration:         parsed.Duration,
+		FramesPerSecond:  parsed.FramesPerSecond,
+		Seed:             parsed.Seed,
+		OutputFormat:     strings.TrimSpace(parsed.OutputFormat),
+		ServiceTier:      strings.TrimSpace(parsed.ServiceTier),
+		SafetyIdentifier: strings.TrimSpace(parsed.SafetyIdentifier),
 	}
 	switch parsed.Status {
 	case "queued":

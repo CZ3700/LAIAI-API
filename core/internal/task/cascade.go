@@ -43,19 +43,31 @@ type cascadeTaskMeta struct {
 
 // taskRequestMeta 封装 tasks.request_meta_json 的完整内部状态（向后兼容旧平铺 KV 字段）。
 type taskRequestMeta struct {
-	Duration      float64          `json:"duration,omitempty"`
-	Resolution    string           `json:"resolution,omitempty"`
-	Ratio         string           `json:"ratio,omitempty"`
-	Size          string           `json:"size,omitempty"`
-	FPS           float64          `json:"fps,omitempty"`
-	GenerateAudio bool             `json:"generate_audio,omitempty"`
-	Watermark     bool             `json:"watermark,omitempty"`
-	ServiceTier   string           `json:"service_tier,omitempty"`
-	Draft         bool             `json:"draft,omitempty"`
-	LastFrameURL  string           `json:"last_frame_url,omitempty"`
-	ViduType      string           `json:"vidu_type,omitempty"`
-	InboundPath   string           `json:"inbound_path,omitempty"`
-	Cascade       *cascadeTaskMeta `json:"cascade,omitempty"`
+	Duration              float64          `json:"duration,omitempty"`
+	Resolution            string           `json:"resolution,omitempty"`
+	Ratio                 string           `json:"ratio,omitempty"`
+	Size                  string           `json:"size,omitempty"`
+	FPS                   float64          `json:"fps,omitempty"`
+	GenerateAudio         bool             `json:"generate_audio,omitempty"`
+	Watermark             bool             `json:"watermark,omitempty"`
+	ServiceTier           string           `json:"service_tier,omitempty"`
+	Draft                 bool             `json:"draft,omitempty"`
+	OutputFormat          string           `json:"output_format,omitempty"`
+	ExecutionExpiresAfter int64            `json:"execution_expires_after,omitempty"`
+	SafetyIdentifier      string           `json:"safety_identifier,omitempty"`
+	SafetyIdentifierAuto  bool             `json:"safety_identifier_auto,omitempty"`
+	OmniReferenceTaskType string           `json:"omni_reference_task_type,omitempty"`
+	Seed                  *int64           `json:"seed,omitempty"`
+	CameraFixed           *bool            `json:"camera_fixed,omitempty"`
+	ReturnLastFrame       bool             `json:"return_last_frame,omitempty"`
+	ClientCallbackURL     string           `json:"client_callback_url,omitempty"`
+	AwaitingCallbackBind  bool             `json:"awaiting_callback_bind,omitempty"`
+	SubmitAmbiguousReason string           `json:"submit_ambiguous_reason,omitempty"`
+	CallbackBoundAt       int64            `json:"callback_bound_at,omitempty"`
+	LastFrameURL          string           `json:"last_frame_url,omitempty"`
+	ViduType              string           `json:"vidu_type,omitempty"`
+	InboundPath           string           `json:"inbound_path,omitempty"`
+	Cascade               *cascadeTaskMeta `json:"cascade,omitempty"`
 }
 
 func parseTaskRequestMeta(raw string) *taskRequestMeta {
@@ -71,37 +83,89 @@ func parseTaskRequestMeta(raw string) *taskRequestMeta {
 }
 
 func encodeRequestMetaFull(in SubmitInput, cascade *cascadeTaskMeta) string {
+	return encodeRequestMetaFullWithCallback(in, cascade, "", "", false)
+}
+
+func encodeRequestMetaFullWithCallback(
+	in SubmitInput,
+	cascade *cascadeTaskMeta,
+	clientCallbackURL string,
+	effectiveSafetyID string,
+	safetyAuto bool,
+) string {
 	meta := taskRequestMeta{
-		InboundPath: strings.TrimSpace(in.InboundPath),
-		Cascade:     cascade,
+		InboundPath:          strings.TrimSpace(in.InboundPath),
+		Cascade:              cascade,
+		ClientCallbackURL:    strings.TrimSpace(clientCallbackURL),
+		SafetyIdentifier:     strings.TrimSpace(effectiveSafetyID),
+		SafetyIdentifierAuto: safetyAuto && strings.TrimSpace(effectiveSafetyID) != "",
 	}
 	if strings.Contains(strings.ToLower(in.InboundPath), "/ent/v2/") {
 		meta.ViduType = forward.InferViduType(in.InboundPath)
 	}
-	if in.Params != nil {
-		if d, ok := anyFloat64(in.Params["duration"]); ok && d > 0 {
-			meta.Duration = d
+	pick := func(key string) any {
+		if in.Params != nil {
+			if v, ok := in.Params[key]; ok && v != nil {
+				return v
+			}
 		}
-		if r, ok := in.Params["resolution"].(string); ok {
-			meta.Resolution = r
+		if in.RawBody != nil {
+			if v, ok := in.RawBody[key]; ok && v != nil {
+				return v
+			}
 		}
-		if rat, ok := in.Params["ratio"].(string); ok {
-			meta.Ratio = rat
-		} else if ar, ok := in.Params["aspect_ratio"].(string); ok {
-			meta.Ratio = ar
+		return nil
+	}
+	if d, ok := anyFloat64(pick("duration")); ok && d > 0 {
+		meta.Duration = d
+	}
+	if r, ok := pick("resolution").(string); ok {
+		meta.Resolution = strings.TrimSpace(r)
+	}
+	if rat, ok := pick("ratio").(string); ok && strings.TrimSpace(rat) != "" {
+		meta.Ratio = strings.TrimSpace(rat)
+	} else if ar, ok := pick("aspect_ratio").(string); ok && strings.TrimSpace(ar) != "" {
+		meta.Ratio = strings.TrimSpace(ar)
+	}
+	if sz, ok := pick("size").(string); ok {
+		meta.Size = strings.TrimSpace(sz)
+	}
+	if fps, ok := anyFloat64(firstAnyNonNil(pick("fps"), pick("framespersecond"))); ok && fps > 0 {
+		meta.FPS = fps
+	}
+	meta.GenerateAudio = forward.JSONTruthy(pick("generate_audio"))
+	meta.Watermark = forward.JSONTruthy(pick("watermark"))
+	meta.ReturnLastFrame = forward.JSONTruthy(pick("return_last_frame"))
+	if st, ok := pick("service_tier").(string); ok {
+		meta.ServiceTier = strings.TrimSpace(st)
+	}
+	meta.Draft = forward.JSONTruthy(pick("draft"))
+	if of, ok := pick("output_format").(string); ok {
+		meta.OutputFormat = strings.TrimSpace(of)
+	}
+	if exp, ok := anyFloat64(pick("execution_expires_after")); ok && exp > 0 {
+		meta.ExecutionExpiresAfter = int64(exp)
+	}
+	if meta.SafetyIdentifier == "" {
+		if sid, ok := pick("safety_identifier").(string); ok {
+			meta.SafetyIdentifier = strings.TrimSpace(sid)
 		}
-		if sz, ok := in.Params["size"].(string); ok {
-			meta.Size = sz
+	}
+	if ot, ok := pick("omni_reference_task_type").(string); ok {
+		meta.OmniReferenceTaskType = strings.TrimSpace(ot)
+	}
+	if seedF, ok := anyFloat64(pick("seed")); ok {
+		seedV := int64(seedF)
+		meta.Seed = &seedV
+	}
+	if cf, ok := pick("camera_fixed").(bool); ok {
+		meta.CameraFixed = &cf
+	}
+	if meta.ClientCallbackURL == "" {
+		meta.ClientCallbackURL = ExtractClientCallbackURL(in.RawBody)
+		if meta.ClientCallbackURL == "" {
+			meta.ClientCallbackURL = ExtractClientCallbackURL(in.Params)
 		}
-		if fps, ok := anyFloat64(firstAnyNonNil(in.Params["fps"], in.Params["framespersecond"])); ok && fps > 0 {
-			meta.FPS = fps
-		}
-		meta.GenerateAudio = forward.JSONTruthy(in.Params["generate_audio"])
-		meta.Watermark = forward.JSONTruthy(in.Params["watermark"])
-		if st, ok := in.Params["service_tier"].(string); ok {
-			meta.ServiceTier = st
-		}
-		meta.Draft = forward.JSONTruthy(in.Params["draft"])
 	}
 	if cascade != nil && cascade.TargetResolution != "" {
 		meta.Resolution = cascade.TargetResolution
@@ -109,6 +173,57 @@ func encodeRequestMetaFull(in SubmitInput, cascade *cascadeTaskMeta) string {
 	b, err := json.Marshal(meta)
 	if err != nil {
 		return "{}"
+	}
+	return string(b)
+}
+
+func mergeQueryResultMeta(raw string, res QueryResult) string {
+	meta := parseTaskRequestMeta(raw)
+	changed := false
+	if s := strings.TrimSpace(res.LastFrameURL); s != "" && meta.LastFrameURL != s {
+		meta.LastFrameURL = s
+		changed = true
+	}
+	if s := strings.TrimSpace(res.Resolution); s != "" && meta.Resolution != s {
+		meta.Resolution = s
+		changed = true
+	}
+	if s := strings.TrimSpace(res.Ratio); s != "" && meta.Ratio != s {
+		meta.Ratio = s
+		changed = true
+	}
+	if res.Duration > 0 && meta.Duration != res.Duration {
+		meta.Duration = res.Duration
+		changed = true
+	}
+	if res.FramesPerSecond > 0 && meta.FPS != res.FramesPerSecond {
+		meta.FPS = res.FramesPerSecond
+		changed = true
+	}
+	if res.Seed != nil && (meta.Seed == nil || *meta.Seed != *res.Seed) {
+		v := *res.Seed
+		meta.Seed = &v
+		changed = true
+	}
+	if s := strings.TrimSpace(res.OutputFormat); s != "" && meta.OutputFormat != s {
+		meta.OutputFormat = s
+		changed = true
+	}
+	if s := strings.TrimSpace(res.ServiceTier); s != "" && meta.ServiceTier != s {
+		meta.ServiceTier = s
+		changed = true
+	}
+	// Preserve existing bound safety_identifier; only backfill when absent.
+	if s := strings.TrimSpace(res.SafetyIdentifier); s != "" && meta.SafetyIdentifier == "" {
+		meta.SafetyIdentifier = s
+		changed = true
+	}
+	if !changed {
+		return raw
+	}
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return raw
 	}
 	return string(b)
 }
@@ -135,37 +250,88 @@ func firstAnyNonNil(vals ...any) any {
 	return nil
 }
 
-// resolveDraftTaskPinning 处理 Seedance 2.5 draft_task_id：将平台 task_id 映射并钉回原任务渠道+凭证，替换上游 id。
-func (s *Service) resolveDraftTaskPinning(ctx context.Context, in SubmitInput) SubmitInput {
-	draftID, _ := in.Params["draft_task_id"].(string)
-	draftID = strings.TrimSpace(draftID)
-	if draftID == "" {
-		for _, raw := range in.Content {
-			m, ok := raw.(map[string]any)
-			if !ok {
-				continue
-			}
-			if ty, _ := m["type"].(string); ty == "draft_task" {
-				if dt, ok := m["draft_task"].(map[string]any); ok {
-					if idStr, ok := dt["id"].(string); ok && strings.TrimSpace(idStr) != "" {
-						draftID = strings.TrimSpace(idStr)
-						break
-					}
+func findDraftTaskIDInContent(content []any) string {
+	for _, raw := range content {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if ty, _ := m["type"].(string); ty == "draft_task" {
+			if dt, ok := m["draft_task"].(map[string]any); ok {
+				if idStr, ok := dt["id"].(string); ok && strings.TrimSpace(idStr) != "" {
+					return strings.TrimSpace(idStr)
 				}
 			}
 		}
 	}
+	return ""
+}
+
+func rewriteDraftTaskIDInContent(content []any, upstreamID string) []any {
+	newContent := make([]any, len(content))
+	for i, item := range content {
+		m, ok := item.(map[string]any)
+		if !ok {
+			newContent[i] = item
+			continue
+		}
+		if ty, _ := m["type"].(string); ty == "draft_task" {
+			cm := maps.Clone(m)
+			if dt, ok := cm["draft_task"].(map[string]any); ok {
+				dtCopy := maps.Clone(dt)
+				dtCopy["id"] = upstreamID
+				cm["draft_task"] = dtCopy
+			}
+			newContent[i] = cm
+		} else {
+			newContent[i] = m
+		}
+	}
+	return newContent
+}
+
+// resolveDraftTaskPinning 处理 Seedance 2.5 draft_task_id：将平台 task_id 映射并钉回原任务渠道+配置+凭证，
+// 同步改写 Params/RawBody/Content/RawBody.content 中的上游 id，并继承阶段一的 HasVideo 计费特征。
+func (s *Service) resolveDraftTaskPinning(ctx context.Context, in SubmitInput) (SubmitInput, bool, error) {
+	draftID, _ := in.Params["draft_task_id"].(string)
+	draftID = strings.TrimSpace(draftID)
+	if draftID == "" && in.RawBody != nil {
+		if rawID, ok := in.RawBody["draft_task_id"].(string); ok {
+			draftID = strings.TrimSpace(rawID)
+		}
+	}
+	if draftID == "" {
+		draftID = findDraftTaskIDInContent(in.Content)
+	}
+	if draftID == "" && in.RawBody != nil {
+		if rawContent, ok := in.RawBody["content"].([]any); ok {
+			draftID = findDraftTaskIDInContent(rawContent)
+		}
+	}
 	if draftID == "" || s.DB == nil {
-		return in
+		return in, false, nil
 	}
 	var src Task
 	if err := s.DB.WithContext(ctx).
 		Where("org_id = ? AND task_id = ?", in.OrgID, draftID).
 		First(&src).Error; err != nil || src.UpstreamTaskID == "" {
-		return in
+		if strings.HasPrefix(draftID, "task_") {
+			return in, false, &UpstreamRejectedError{
+				StatusCode: 400,
+				Message:    "referenced draft task not found",
+			}
+		}
+		return in, false, nil
+	}
+	var srcFeat struct {
+		HasVideo bool `json:"has_video"`
+	}
+	if strings.TrimSpace(src.FeaturesJSON) != "" {
+		_ = json.Unmarshal([]byte(src.FeaturesJSON), &srcFeat)
 	}
 	out := in
 	out.PinChannelID = src.ChannelID
+	out.PinChannelConfigID = src.ChannelConfigID
 	out.PinCredentialID = src.CredentialID
 	if out.Params != nil {
 		cp := maps.Clone(out.Params)
@@ -179,31 +345,15 @@ func (s *Service) resolveDraftTaskPinning(ctx context.Context, in SubmitInput) S
 		if _, exists := cp["draft_task_id"]; exists {
 			cp["draft_task_id"] = src.UpstreamTaskID
 		}
+		if rawContent, ok := cp["content"].([]any); ok && len(rawContent) > 0 {
+			cp["content"] = rewriteDraftTaskIDInContent(rawContent, src.UpstreamTaskID)
+		}
 		out.RawBody = cp
 	}
 	if len(out.Content) > 0 {
-		newContent := make([]any, len(out.Content))
-		for i, item := range out.Content {
-			m, ok := item.(map[string]any)
-			if !ok {
-				newContent[i] = item
-				continue
-			}
-			if ty, _ := m["type"].(string); ty == "draft_task" {
-				cm := maps.Clone(m)
-				if dt, ok := cm["draft_task"].(map[string]any); ok {
-					dtCopy := maps.Clone(dt)
-					dtCopy["id"] = src.UpstreamTaskID
-					cm["draft_task"] = dtCopy
-				}
-				newContent[i] = cm
-			} else {
-				newContent[i] = m
-			}
-		}
-		out.Content = newContent
+		out.Content = rewriteDraftTaskIDInContent(out.Content, src.UpstreamTaskID)
 	}
-	return out
+	return out, srcFeat.HasVideo, nil
 }
 
 type cascadePrepareResult struct {
@@ -219,6 +369,19 @@ func (s *Service) prepareCascadeSubmit(
 	in SubmitInput,
 ) (*cascadePrepareResult, SubmitInput, error) {
 	isDraft := forward.JSONTruthy(in.Params["draft"])
+	hasDraftTask := findDraftTaskIDInContent(in.Content) != ""
+	if !hasDraftTask {
+		if did, ok := in.Params["draft_task_id"].(string); ok && strings.TrimSpace(did) != "" {
+			hasDraftTask = true
+		}
+	}
+	if !hasDraftTask && in.RawBody != nil {
+		if did, ok := in.RawBody["draft_task_id"].(string); ok && strings.TrimSpace(did) != "" {
+			hasDraftTask = true
+		} else if rawContent, ok := in.RawBody["content"].([]any); ok {
+			hasDraftTask = findDraftTaskIDInContent(rawContent) != ""
+		}
+	}
 	targetRes := ""
 	if r, ok := in.Params["resolution"].(string); ok {
 		targetRes = strings.ToLower(strings.TrimSpace(r))
@@ -251,7 +414,7 @@ func (s *Service) prepareCascadeSubmit(
 
 	baseRes := fwd.CascadeResolveBase(targetRes)
 	resMul := fwd.LookupResMul(targetRes)
-	skipS2 := isDraft || !fwd.IsResEnhanceEnabled(targetRes) || strings.EqualFold(baseRes, targetRes)
+	skipS2 := isDraft || hasDraftTask || !fwd.IsResEnhanceEnabled(targetRes) || strings.EqualFold(baseRes, targetRes)
 
 	if !skipS2 && fwd.CascadeEngine == "tencent" {
 		return nil, in, errors.New("Tencent MPS cascade enhancement is unavailable")

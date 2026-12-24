@@ -131,6 +131,11 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	inv.Model = req.Model
 
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, req.Model)
+	logContentEnabled := binding != nil && binding.EnableLogContent == 1
+	var capturedReqContent, capturedUpstreamReqContent string
+	if logContentEnabled {
+		capturedReqContent = invocation.SanitizeLogContent(string(body), invocation.DefaultMaxLogContentBytes)
+	}
 	reqCat := inferInboundCategory(c.Request.URL.Path)
 	reqPath := c.Request.URL.Path
 
@@ -205,6 +210,9 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 		}
 		// 渠道级 header override（contract v2 作用域扩展）：自定义认证渠道可服务 embeddings
 		applyHeaderOverrideForMode(upReq, ch.HeaderOverride, credential, ModeEmbeddings)
+		if logContentEnabled {
+			capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
+		}
 		return upReq, nil
 	}
 	resp, ch, aborted := r.forwardWithFailover(c, inv, finish, forwardOpts{
@@ -281,5 +289,6 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	}
 
 	inv.PromptTokens, inv.CostUSD = inTokens, actual
+	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, reason)
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }

@@ -429,15 +429,13 @@ func bindArkNativeCreate(c *gin.Context) (*createReq, error) {
 			delete(all, k)
 		}
 	}
-	// 兼容仅传顶层 prompt / draft_task_id / images 的客户端请求
+	// 兼容仅传顶层 prompt / draft_task_id / images / videos / audios / first_frame_image / last_frame_image 的客户端请求
 	if len(req.Content) == 0 {
-		if p, ok := all["prompt"].(string); ok && strings.TrimSpace(p) != "" {
-			req.Content = []any{map[string]any{"type": "text", "text": p}}
-		} else if did, ok := all["draft_task_id"].(string); ok && strings.TrimSpace(did) != "" {
-			req.Content = []any{map[string]any{"type": "draft_task", "draft_task": map[string]any{"id": strings.TrimSpace(did)}}}
-		} else if _, hasImgs := all["images"]; hasImgs {
+		if built := forward.BuildVolcengineContentArray(all); len(built) > 0 {
+			req.Content = built
+		} else if _, hasFiles := all["files"]; hasFiles {
 			req.Content = []any{map[string]any{"type": "text", "text": ""}}
-		} else if _, hasVids := all["videos"]; hasVids {
+		} else if _, hasLinks := all["links"]; hasLinks {
 			req.Content = []any{map[string]any{"type": "text", "text": ""}}
 		}
 	}
@@ -487,17 +485,22 @@ func (s *Service) HandleArkNativeCreate(c *gin.Context) {
 		return
 	}
 	t, err := s.Submit(c.Request.Context(), SubmitInput{
-		OrgID:       key.OrgID,
-		UserID:      key.UserID,
-		APIKeyID:    key.ID,
-		GroupName:   key.GroupName,
-		Model:       req.Model,
-		Content:     req.Content,
-		Params:      req.Params,
-		RawBody:     req.RawBody,
-		RequestPath: c.Request.URL.Path,
-		InboundPath: c.Request.URL.Path,
+		OrgID:          key.OrgID,
+		UserID:         key.UserID,
+		APIKeyID:       key.ID,
+		GroupName:      key.GroupName,
+		Model:          req.Model,
+		Content:        req.Content,
+		Params:         req.Params,
+		RawBody:        req.RawBody,
+		RequestPath:    c.Request.URL.Path,
+		InboundPath:    c.Request.URL.Path,
+		RequestBaseURL: InferPublicBaseURL(c.Request, s.DB),
 	})
+	if assetErr, ok := errors.AsType[*AssetConvertError](err); ok {
+		taskErr(c, http.StatusBadRequest, clipReason(assetErr.Message, 300))
+		return
+	}
 	if rejected, ok := errors.AsType[*UpstreamRejectedError](err); ok {
 		taskErr(c, http.StatusBadRequest, clipReason("upstream rejected task parameters: "+rejected.Message, 300))
 		return
@@ -516,14 +519,7 @@ func (s *Service) HandleArkNativeCreate(c *gin.Context) {
 		s.Log.Error("ark native task submit failed", "err", summarizeSubmitErr(err))
 		taskErr(c, http.StatusBadGateway, "task submit failed")
 	default:
-		c.JSON(http.StatusOK, gin.H{
-			"id":               t.TaskID,
-			"model":            t.Model,
-			"status":           t.Status,
-			"created_at":       t.SubmittedAt.Unix(),
-			"forward_rule_eid": t.ForwardRuleEID,
-			"billing_rule_pid": t.BillingRulePID,
-		})
+		c.JSON(http.StatusOK, forward.WrapVolcengineCreate(taskToOfficialView(t)))
 	}
 }
 

@@ -1222,6 +1222,11 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 
 	// 3. 定价与规则解析（优先按路由预测渠道单模型 billing_rule_id 覆盖 → model_rule_bindings + billing_rules → legacy model_prices）
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, model)
+	logContentEnabled := binding != nil && binding.EnableLogContent == 1
+	var capturedReqContent, capturedUpstreamReqContent string
+	if logContentEnabled {
+		capturedReqContent = invocation.SanitizeLogContent(string(body), invocation.DefaultMaxLogContentBytes)
+	}
 	timeMult := decimal.NewFromInt(1)
 	if bRule != nil {
 		timeMult = pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
@@ -1481,6 +1486,9 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		// 渠道级 header override（0033）：adapter 默认头之后应用（运营优先级最高），
 		// {{credential}} 占位符注入解密凭证——自定义认证头不需要明文 key 进配置。
 		applyHeaderOverrideChannel(upReq, ch, credential)
+		if logContentEnabled {
+			capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
+		}
 		resp, err = r.clientFor(ch).Do(upReq)
 		if stream {
 			if !headersDone.CompareAndSwap(false, true) || firstByteTimedOut.Load() {
@@ -1584,6 +1592,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			return chatNextModel
 		}
 		// error_brief 只存状态摘要，不存上游错误体（红线 8：禁 payload 回流元数据）
+		attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(lastBody), false, "")
 		finish(invocation.StatusUpstreamError, lastStatus, fmt.Sprintf("upstream status %d after %d attempts", lastStatus, inv.Attempts))
 		c.Data(lastStatus, "application/json", lastBody)
 		return chatDone
@@ -1646,9 +1655,18 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	var outBytes int
 	var streamErr error
 	var ttc *thinkingToContentWriter
+	var capW *logCaptureWriter
 	origWriter := c.Writer
+	if logContentEnabled {
+		capLimit := logCaptureJSONLimitBytes
+		if stream {
+			capLimit = logCaptureSSELimitBytes
+		}
+		capW = newLogCaptureWriter(origWriter, capLimit)
+		c.Writer = capW
+	}
 	if ch.ThinkingToContent == 1 {
-		ttc = &thinkingToContentWriter{ResponseWriter: origWriter, stream: stream}
+		ttc = &thinkingToContentWriter{ResponseWriter: c.Writer, stream: stream}
 		c.Writer = ttc
 	}
 	if stream {
@@ -1677,6 +1695,11 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			ttc.finalize()
 		}
 		c.Writer = origWriter
+	} else if capW != nil {
+		c.Writer = origWriter
+	}
+	if logContentEnabled {
+		attachInvocationContent(inv, true, capturedReqContent, capturedUpstreamReqContent, capW.String(), stream, "")
 	}
 	if !stream && streamErr != nil && !c.Writer.Written() {
 		r.release(hold.ID)
@@ -1757,6 +1780,9 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	tpmSettled = true
 	// P1-5：流中途 stall/读错误/600s 会话上限断开 → 已发 200 头的截断流，照实计费但**不可记为 success**。
 	// 已开始写响应，绝不换模型（设计 §4.4）。
+	if inv.PendingContent != nil && reason != "" {
+		inv.PendingContent.BillingDetail = reason
+	}
 	if streamErr != nil {
 		if errors.Is(streamErr, errStreamMaxDuration) {
 			inv.UpstreamErrorCode = "stream_max_duration"

@@ -187,7 +187,34 @@ const PAYLOAD_PLACEHOLDERS: Record<string, string> = {
   音频: '{\n  "input": "欢迎使用laiai系统",\n  "voice": "alloy"\n}',
 };
 
-const getDefaultPayloadTemplate = (category: string, targetType?: string, modelId?: string) => {
+const videoScenarioToResolution = (scenario?: string): string | undefined => {
+  switch (scenario) {
+    case 'video_720p':
+      return '720p';
+    case 'video_1080p':
+      return '1080p';
+    case 'video_i2v':
+      return undefined;
+    default:
+      return '480p';
+  }
+};
+
+const videoResolutionToScenario = (resolution?: unknown): string | undefined => {
+  if (typeof resolution !== 'string') return undefined;
+  switch (resolution.trim().toLowerCase()) {
+    case '720p':
+      return 'video_720p';
+    case '1080p':
+      return 'video_1080p';
+    case '480p':
+      return 'default';
+    default:
+      return undefined;
+  }
+};
+
+const getDefaultPayloadTemplate = (category: string, targetType?: string, modelId?: string, scenario?: string) => {
   if (category === '音频' && (targetType === 'volcengine_ark_audio' || /seed-audio-(?!1[.-]0)/i.test(modelId || ''))) {
     return JSON.stringify({
       content: [
@@ -201,6 +228,13 @@ const getDefaultPayloadTemplate = (category: string, targetType?: string, modelI
         sample_rate: 44100,
       },
       watermark: false,
+    }, null, 2);
+  }
+  if (category === '视频' || category === '封装') {
+    return JSON.stringify({
+      prompt: '海浪拍打沙滩，夕阳西下',
+      resolution: videoScenarioToResolution(scenario) || '480p',
+      duration: 5,
     }, null, 2);
   }
   return PAYLOAD_PLACEHOLDERS[category] || '{\n  "messages": [\n    {"role": "user", "content": "你好"}\n  ],\n  "temperature": 0.7\n}';
@@ -793,7 +827,30 @@ const ChannelTest: React.FC = () => {
                                                         style={{ minWidth: 140 }}
                                                         placeholder="场景预设"
                                                         value={selectedScenarios[record.model] || 'default'}
-                                                        onChange={(val) => setSelectedScenarios(prev => ({ ...prev, [record.model]: val }))}
+                                                        onChange={(val) => {
+                                                            setSelectedScenarios(prev => ({ ...prev, [record.model]: val }));
+                                                            if (category === '视频' || category === '封装') {
+                                                                const nextRes = videoScenarioToResolution(val);
+                                                                if (nextRes) {
+                                                                    setCustomPayloads(prev => {
+                                                                        const raw = prev[record.model];
+                                                                        if (!raw || !raw.trim()) return prev;
+                                                                        try {
+                                                                            const parsed = JSON.parse(raw);
+                                                                            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                                                                                return {
+                                                                                    ...prev,
+                                                                                    [record.model]: JSON.stringify({ ...parsed, resolution: nextRes }, null, 2),
+                                                                                };
+                                                                            }
+                                                                        } catch {
+                                                                            // Keep unparsable draft untouched for manual edit
+                                                                        }
+                                                                        return prev;
+                                                                    });
+                                                                }
+                                                            }
+                                                        }}
                                                         options={scenarioOptions}
                                                         onClick={(e) => e.stopPropagation()}
                                                     />
@@ -808,7 +865,7 @@ const ChannelTest: React.FC = () => {
                                                             e.stopPropagation();
                                                             const existing = customPayloads[record.model];
                                                             const selectedTargetType = curRuleId ? forwardRules[curRuleId]?.parsedConfig?.target_type : undefined;
-                                                            setEditingPayloadDraft(existing && existing.trim() ? existing : getDefaultPayloadTemplate(category, selectedTargetType, gModel?.model_id || record.model));
+                                                            setEditingPayloadDraft(existing && existing.trim() ? existing : getDefaultPayloadTemplate(category, selectedTargetType, gModel?.model_id || record.model, selectedScenarios[record.model]));
                                                             setEditingPayloadModel(record.model);
                                                         }}
                                                     />
@@ -1042,30 +1099,62 @@ const ChannelTest: React.FC = () => {
             <Modal
                 title={`微调测试报文 - ${editingPayloadModel || ''}`}
                 open={!!editingPayloadModel}
-                onOk={() => {
-                    if (editingPayloadModel) {
-                        const val = editingPayloadDraft.trim();
-                        if (val) {
-                            try {
-                                JSON.parse(val);
-                            } catch {
-                                message.error('请输入合法的 JSON 格式字符串');
-                                return;
-                            }
-                            setCustomPayloads(prev => ({ ...prev, [editingPayloadModel]: editingPayloadDraft }));
-                        } else {
-                            setCustomPayloads(prev => {
-                                const next = { ...prev };
-                                delete next[editingPayloadModel];
-                                return next;
-                            });
-                        }
-                    }
-                    setEditingPayloadModel(null);
-                }}
                 onCancel={() => setEditingPayloadModel(null)}
-                okText="确定并保存"
-                cancelText="取消"
+                footer={[
+                    <Button
+                        key="reset"
+                        disabled={!editingPayloadModel || !customPayloads[editingPayloadModel]}
+                        onClick={() => {
+                            if (editingPayloadModel) {
+                                setCustomPayloads(prev => {
+                                    const next = { ...prev };
+                                    delete next[editingPayloadModel];
+                                    return next;
+                                });
+                            }
+                            setEditingPayloadModel(null);
+                        }}
+                    >
+                        恢复默认
+                    </Button>,
+                    <Button key="cancel" onClick={() => setEditingPayloadModel(null)}>
+                        取消
+                    </Button>,
+                    <Button
+                        key="ok"
+                        type="primary"
+                        onClick={() => {
+                            if (editingPayloadModel) {
+                                const val = editingPayloadDraft.trim();
+                                if (val) {
+                                    let parsed: any;
+                                    try {
+                                        parsed = JSON.parse(val);
+                                    } catch {
+                                        message.error('请输入合法的 JSON 格式字符串');
+                                        return;
+                                    }
+                                    setCustomPayloads(prev => ({ ...prev, [editingPayloadModel]: editingPayloadDraft }));
+                                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                                        const mappedScenario = videoResolutionToScenario(parsed.resolution);
+                                        if (mappedScenario && selectedScenarios[editingPayloadModel] !== 'video_i2v') {
+                                            setSelectedScenarios(prev => ({ ...prev, [editingPayloadModel]: mappedScenario }));
+                                        }
+                                    }
+                                } else {
+                                    setCustomPayloads(prev => {
+                                        const next = { ...prev };
+                                        delete next[editingPayloadModel];
+                                        return next;
+                                    });
+                                }
+                            }
+                            setEditingPayloadModel(null);
+                        }}
+                    >
+                        确定并保存
+                    </Button>,
+                ]}
                 destroyOnClose
             >
                 <div style={{ marginBottom: 8, fontSize: 12, color: 'var(--text-secondary)' }}>

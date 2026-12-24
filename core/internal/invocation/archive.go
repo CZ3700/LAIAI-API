@@ -128,7 +128,7 @@ func CleanupInvocationContent(ctx context.Context, db *gorm.DB, cutoff time.Time
 			return total, fmt.Errorf("invocation: query stale detail rows: %w", err)
 		}
 		if len(ids) == 0 {
-			return total, nil
+			break
 		}
 		res := db.WithContext(ctx).Model(&Invocation{}).
 			Where("id IN ?", ids).
@@ -143,6 +143,38 @@ func CleanupInvocationContent(ctx context.Context, db *gorm.DB, cutoff time.Time
 		}
 		total += res.RowsAffected
 		if len(ids) < batch {
+			break
+		}
+		if err := sleepWithContext(ctx, 20*time.Millisecond); err != nil {
+			return total, err
+		}
+	}
+	// Also purge expired rows from the optional invocation_contents table in batches.
+	for {
+		if ctx.Err() != nil {
+			return total, ctx.Err()
+		}
+		var contentIDs []uint64
+		if err := db.WithContext(ctx).Model(&InvocationContent{}).
+			Where("created_at < ?", cutoff).
+			Order("invocation_id ASC").Limit(batch).Pluck("invocation_id", &contentIDs).Error; err != nil {
+			if isMissingContentTableErr(err) {
+				return total, nil
+			}
+			return total, fmt.Errorf("invocation: query stale content rows: %w", err)
+		}
+		if len(contentIDs) == 0 {
+			return total, nil
+		}
+		res := db.WithContext(ctx).Where("invocation_id IN ?", contentIDs).Delete(&InvocationContent{})
+		if res.Error != nil {
+			if isMissingContentTableErr(res.Error) {
+				return total, nil
+			}
+			return total, fmt.Errorf("invocation: delete stale content rows: %w", res.Error)
+		}
+		total += res.RowsAffected
+		if len(contentIDs) < batch {
 			return total, nil
 		}
 		if err := sleepWithContext(ctx, 20*time.Millisecond); err != nil {

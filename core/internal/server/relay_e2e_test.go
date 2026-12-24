@@ -277,6 +277,15 @@ CREATE TABLE invocations_archive (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     archived_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS invocation_contents (
+    invocation_id INTEGER PRIMARY KEY,
+    request_id TEXT NOT NULL DEFAULT '',
+    request_content TEXT NOT NULL DEFAULT '',
+    response_content TEXT NOT NULL DEFAULT '',
+    upstream_req_content TEXT NOT NULL DEFAULT '',
+    billing_detail TEXT NOT NULL DEFAULT '',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
 CREATE TABLE usage_daily_stats (
     stat_date TEXT NOT NULL,
     org_id INTEGER NOT NULL,

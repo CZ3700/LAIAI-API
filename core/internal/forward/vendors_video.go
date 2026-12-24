@@ -56,10 +56,12 @@ func BuildVolcengineContentArray(body map[string]any) []any {
 
 	imgItems := CollectMediaValues(body, []string{"images", "image_urls", "image_url", "image"})
 	if len(imgItems) > 0 {
+		omniType := strings.ToLower(firstNonEmptyString(body["omni_reference_task_type"]))
+		forceRefDefault := omniType == "reference" || omniType == "edit" || omniType == "extend"
 		defaults := InferImageDefaultRoles(len(imgItems))
 		for i, item := range imgItems {
 			defRole := "reference_image"
-			if i < len(defaults) {
+			if !forceRefDefault && i < len(defaults) {
 				defRole = defaults[i]
 			}
 			u, role := ParseMediaItem(item, defRole)
@@ -1079,7 +1081,59 @@ func extractResolutionFromBody(body map[string]any) string {
 	if r := firstNonEmptyString(body["resolution"]); r != "" {
 		return r
 	}
+	if p := firstNonEmptyString(body["prompt"]); p != "" {
+		if r := extractResolutionFromText(p); r != "" {
+			return r
+		}
+	}
+	if arr, ok := body["content"].([]any); ok {
+		for _, raw := range arr {
+			if m, ok := raw.(map[string]any); ok {
+				if t := firstNonEmptyString(m["text"]); t != "" {
+					if r := extractResolutionFromText(t); r != "" {
+						return r
+					}
+				}
+			}
+		}
+	}
 	return ""
+}
+
+func extractResolutionFromText(text string) string {
+	fields := strings.Fields(strings.ToLower(text))
+	for i := 0; i < len(fields); i++ {
+		tok := strings.ReplaceAll(fields[i], "－－", "--")
+		if tok == "--rs" || tok == "--resolution" {
+			if i+1 < len(fields) {
+				if r := normalizeArkResolutionToken(fields[i+1]); r != "" {
+					return r
+				}
+			}
+			continue
+		}
+		if rest, ok := strings.CutPrefix(tok, "--rs="); ok {
+			if r := normalizeArkResolutionToken(rest); r != "" {
+				return r
+			}
+			continue
+		}
+		if rest, ok := strings.CutPrefix(tok, "--resolution="); ok {
+			if r := normalizeArkResolutionToken(rest); r != "" {
+				return r
+			}
+		}
+	}
+	return ""
+}
+
+func normalizeArkResolutionToken(raw string) string {
+	switch strings.Trim(strings.ToLower(strings.TrimSpace(raw)), `"'.,;:`) {
+	case "480p", "720p", "1080p", "2k", "4k":
+		return strings.Trim(strings.ToLower(strings.TrimSpace(raw)), `"'.,;:`)
+	default:
+		return ""
+	}
 }
 
 func anyToFloat64(v any) (float64, bool) {

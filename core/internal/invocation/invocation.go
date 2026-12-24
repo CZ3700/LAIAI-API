@@ -87,10 +87,11 @@ type Invocation struct {
 	Referer           string          `gorm:"column:referer" json:"referer,omitempty"`
 	ForwardRuleEID    string          `gorm:"column:forward_rule_eid" json:"forward_rule_eid,omitempty"`
 	BillingRulePID    string          `gorm:"column:billing_rule_pid" json:"billing_rule_pid,omitempty"`
-	UpstreamCostRatio decimal.Decimal `gorm:"column:upstream_cost_ratio" json:"-"`
-	GroupName         string          `gorm:"column:group_name" json:"group_name,omitempty"`
-	ChannelConfigID   uint64          `gorm:"column:channel_config_id" json:"-"`
-	CreatedAt         time.Time       `gorm:"column:created_at;autoCreateTime:milli" json:"created_at"`
+	UpstreamCostRatio decimal.Decimal    `gorm:"column:upstream_cost_ratio" json:"-"`
+	GroupName         string             `gorm:"column:group_name" json:"group_name,omitempty"`
+	ChannelConfigID   uint64             `gorm:"column:channel_config_id" json:"-"`
+	CreatedAt         time.Time          `gorm:"column:created_at;autoCreateTime:milli" json:"created_at"`
+	PendingContent    *InvocationContent `gorm:"-" json:"-"`
 }
 
 func (Invocation) TableName() string { return "invocations" }
@@ -259,6 +260,27 @@ func (r *Recorder) worker(sh *recorderShard) {
 			r.log.Error("invocation batch insert failed", "count", len(batch), "err", err)
 		} else {
 			r.accumulateDailyStats(batch)
+			var contents []*InvocationContent
+			for _, inv := range batch {
+				if inv.PendingContent != nil && inv.ID > 0 {
+					pc := inv.PendingContent
+					pc.InvocationID = inv.ID
+					pc.RequestID = inv.RequestID
+					if pc.CreatedAt.IsZero() {
+						if !inv.CreatedAt.IsZero() {
+							pc.CreatedAt = inv.CreatedAt
+						} else {
+							pc.CreatedAt = time.Now().UTC()
+						}
+					}
+					contents = append(contents, pc)
+				}
+			}
+			if len(contents) > 0 {
+				if cerr := r.db.CreateInBatches(contents, r.batchSz).Error; cerr != nil && !isMissingContentTableErr(cerr) {
+					r.log.Warn("invocation_contents batch insert failed", "count", len(contents), "err", cerr)
+				}
+			}
 		}
 		batch = batch[:0]
 	}
@@ -294,6 +316,9 @@ func PurgeOlderThan(db *gorm.DB, cutoff time.Time, batch int) (int64, error) {
 		}
 		if len(ids) == 0 {
 			return total, nil
+		}
+		if cerr := db.Where("invocation_id IN ?", ids).Delete(&InvocationContent{}).Error; cerr != nil && !isMissingContentTableErr(cerr) {
+			return total, cerr
 		}
 		res := db.Where("id IN ?", ids).Delete(&Invocation{})
 		if res.Error != nil {

@@ -1003,3 +1003,343 @@ func cmpStr(v any, fallback string) string {
 	}
 	return fallback
 }
+
+func TestEnableLogContentRecordsOnProbeAndRelayAndDetailPermissions(t *testing.T) {
+	f, db, _, sessionToken, apiKey := setupStage2Server(t)
+	db.Exec("INSERT OR REPLACE INTO ext_settings (name, value) VALUES ('advanced_custom_allow_private', 'true')")
+
+	f.do(t, http.MethodPost, "/api/auth/register", "", map[string]string{"email": "logctx@test.com", "password": "longenough1"})
+	if err := db.Model(&identity.User{}).Where("email_canonical = ?", "logctx@test.com").Update("role", identity.PlatRoleSuperadmin).Error; err != nil {
+		t.Fatalf("promote superadmin: %v", err)
+	}
+	_, adminLogin := f.do(t, http.MethodPost, "/api/auth/login", "", map[string]string{"email": "logctx@test.com", "password": "longenough1"})
+	adminTok, _ := adminLogin["token"].(string)
+
+	bRule := pricing.BillingRule{
+		PID:            "bill-logctx-chat",
+		Name:           "Log Context Chat",
+		BillingType:    pricing.BillingTypeTokens,
+		BillingRule:    "standard",
+		PromptRate:     decimal.NewFromInt(1),
+		CompletionRate: decimal.NewFromInt(2),
+		IsActive:       1,
+	}
+	if err := db.Create(&bRule).Error; err != nil {
+		t.Fatalf("create billing rule: %v", err)
+	}
+	const modelID = "kimi-k3-ctx-test"
+	binding := pricing.ModelRuleBinding{
+		Model:            modelID,
+		DisplayName:      modelID,
+		Mid:              "m-ctx-1",
+		UID:              9910,
+		BillingRuleID:    bRule.ID,
+		EnableLogContent: 0,
+		IsListed:         1,
+		IsActive:         1,
+		SiteDiscount:     decimal.NewFromInt(1),
+		GlobalDiscount:   decimal.NewFromInt(1),
+	}
+	if err := db.Create(&binding).Error; err != nil {
+		t.Fatalf("create binding: %v", err)
+	}
+
+	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req["stream"] == true {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"id\":\"cmpl-s1\",\"model\":\"" + modelID + "\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"id\":\"cmpl-s1\",\"model\":\"" + modelID + "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"stream-hello\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"cmpl-1","object":"chat.completion","model":"` + modelID + `","choices":[{"index":0,"message":{"role":"assistant","content":"sync-hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":6,"total_tokens":18}}`))
+	}))
+	defer mockUp.Close()
+	f.srv.upstreamHTTP = mockUp.Client()
+
+	wCh, chOut := f.do(t, http.MethodPost, "/api/v1/channels", adminTok, map[string]any{
+		"name":          "logctx-ch",
+		"provider_type": "openai",
+		"base_url":      mockUp.URL + "/v1",
+		"api_key":       "sk-logctx",
+		"models":        []string{modelID},
+		"status":        1,
+	})
+	if wCh.Code != http.StatusCreated {
+		t.Fatalf("create channel = %d body=%v", wCh.Code, chOut)
+	}
+	chID := strconv.FormatUint(uint64(chOut["data"].(map[string]any)["id"].(float64)), 10)
+	f.srv.relay.InvalidateCache(relay.KindChannel, "")
+
+	// 1. enable_log_content=0: probe and relay store NO content.
+	wProbeOff, probeOffOut := f.do(t, http.MethodPost, "/api/v1/channels/"+chID+"/test", adminTok, map[string]any{
+		"model": modelID,
+	})
+	if wProbeOff.Code != http.StatusOK || probeOffOut["success"] != true {
+		t.Fatalf("probe(off) = %d body=%v", wProbeOff.Code, probeOffOut)
+	}
+	probeOffID := strconv.FormatUint(uint64(probeOffOut["invocation_id"].(float64)), 10)
+	wDetOff, detOffOut := f.do(t, http.MethodGet, "/api/v1/logs/"+probeOffID+"/detail", adminTok, nil)
+	if wDetOff.Code != http.StatusOK {
+		t.Fatalf("detail(off) = %d body=%v", wDetOff.Code, detOffOut)
+	}
+	for _, k := range []string{"request_content", "response_content", "upstream_req_content"} {
+		if v, exists := detOffOut[k]; exists && v != "" {
+			t.Fatalf("expected %s empty when enable_log_content=0, got %v", k, v)
+		}
+	}
+
+	// 2. Toggle enable_log_content=1 and invalidate relay billing rule cache.
+	if err := db.Model(&pricing.ModelRuleBinding{}).Where("model = ?", modelID).Update("enable_log_content", 1).Error; err != nil {
+		t.Fatalf("enable_log_content update: %v", err)
+	}
+	f.srv.relay.InvalidateCache(relay.KindBillingRule, modelID)
+
+	b64 := strings.Repeat("A", 140)
+	wProbeOn, probeOnOut := f.do(t, http.MethodPost, "/api/v1/channels/"+chID+"/test", adminTok, map[string]any{
+		"model": modelID,
+		"custom_body": map[string]any{
+			"messages": []map[string]any{
+				{"role": "user", "content": "data:image/png;base64," + b64},
+			},
+		},
+	})
+	if wProbeOn.Code != http.StatusOK || probeOnOut["success"] != true {
+		t.Fatalf("probe(on) = %d body=%v", wProbeOn.Code, probeOnOut)
+	}
+	probeOnID := strconv.FormatUint(uint64(probeOnOut["invocation_id"].(float64)), 10)
+	wDetOn, detOnOut := f.do(t, http.MethodGet, "/api/v1/logs/"+probeOnID+"/detail", adminTok, nil)
+	if wDetOn.Code != http.StatusOK {
+		t.Fatalf("detail(probe on) = %d body=%v", wDetOn.Code, detOnOut)
+	}
+	reqCtxStr, _ := detOnOut["request_content"].(string)
+	if !strings.Contains(reqCtxStr, "base64数据") || strings.Contains(reqCtxStr, b64[:30]) {
+		t.Fatalf("expected base64 masked in probe request_content, got %q", reqCtxStr)
+	}
+	if respCtxStr, _ := detOnOut["response_content"].(string); !strings.Contains(respCtxStr, "sync-hello") {
+		t.Fatalf("expected sync-hello in probe response_content, got %q", respCtxStr)
+	}
+	if upCtxStr, _ := detOnOut["upstream_req_content"].(string); !strings.Contains(upCtxStr, modelID) {
+		t.Fatalf("expected model in probe upstream_req_content, got %q", upCtxStr)
+	}
+	if billStr, _ := detOnOut["billing_detail"].(string); billStr == "" {
+		t.Fatalf("expected non-empty billing_detail in probe detail, got %v", detOnOut)
+	}
+
+	// 3. Formal relay non-stream & stream calls (tenant owner + admin).
+	wSync := doAPIKeyReq(t, f, http.MethodPost, "/v1/chat/completions", "Authorization", "Bearer "+apiKey, map[string]any{
+		"model":    modelID,
+		"messages": []map[string]any{{"role": "user", "content": "relay-sync-msg"}},
+	})
+	if wSync.Code != http.StatusOK {
+		t.Fatalf("relay sync = %d body=%s", wSync.Code, wSync.Body.String())
+	}
+	syncReqID := wSync.Header().Get("X-Request-Id")
+
+	wStream := doAPIKeyReq(t, f, http.MethodPost, "/v1/chat/completions", "Authorization", "Bearer "+apiKey, map[string]any{
+		"model":    modelID,
+		"stream":   true,
+		"messages": []map[string]any{{"role": "user", "content": "relay-stream-msg"}},
+	})
+	if wStream.Code != http.StatusOK {
+		t.Fatalf("relay stream = %d body=%s", wStream.Code, wStream.Body.String())
+	}
+	streamReqID := wStream.Header().Get("X-Request-Id")
+
+	// Flush async recorder so invocations & invocation_contents are committed.
+	f.srv.relay.Rec.Close()
+
+	var syncInv, streamInv invocation.Invocation
+	if err := db.Where("request_id = ?", syncReqID).First(&syncInv).Error; err != nil {
+		t.Fatalf("query sync inv: %v", err)
+	}
+	if err := db.Where("request_id = ?", streamReqID).First(&streamInv).Error; err != nil {
+		t.Fatalf("query stream inv: %v", err)
+	}
+
+	// List endpoint must stay slim (no content fields).
+	wList, listOut := f.do(t, http.MethodGet, "/api/v1/logs?log_id="+syncReqID, adminTok, nil)
+	if wList.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/logs = %d body=%v", wList.Code, listOut)
+	}
+	listRows, _ := listOut["data"].([]any)
+	if len(listRows) != 1 {
+		t.Fatalf("expected 1 list row, got %v", listRows)
+	}
+	for _, k := range []string{"request_content", "response_content", "upstream_req_content"} {
+		if _, exists := listRows[0].(map[string]any)[k]; exists {
+			t.Fatalf("list endpoint must not expose %s", k)
+		}
+	}
+
+	// Admin detail sees request_content, response_content (aggregated SSE), upstream_req_content.
+	_, admSyncDet := f.do(t, http.MethodGet, "/api/v1/logs/"+strconv.FormatUint(syncInv.ID, 10)+"/detail", adminTok, nil)
+	if !strings.Contains(admSyncDet["request_content"].(string), "relay-sync-msg") ||
+		!strings.Contains(admSyncDet["response_content"].(string), "sync-hello") ||
+		!strings.Contains(admSyncDet["upstream_req_content"].(string), "relay-sync-msg") {
+		t.Fatalf("unexpected admin sync detail: %+v", admSyncDet)
+	}
+	_, admStreamDet := f.do(t, http.MethodGet, "/api/v1/logs/"+strconv.FormatUint(streamInv.ID, 10)+"/detail", adminTok, nil)
+	if !strings.Contains(admStreamDet["request_content"].(string), "relay-stream-msg") ||
+		!strings.Contains(admStreamDet["response_content"].(string), "stream-hello") ||
+		!strings.Contains(admStreamDet["response_content"].(string), "think") ||
+		!strings.Contains(admStreamDet["upstream_req_content"].(string), "relay-stream-msg") {
+		t.Fatalf("unexpected admin stream detail: %+v", admStreamDet)
+	}
+
+	// Tenant owner sees request_content & response_content, but NOT upstream_req_content.
+	wTenantDet, tenantDet := f.do(t, http.MethodGet, "/api/v1/logs/"+strconv.FormatUint(syncInv.ID, 10)+"/detail", sessionToken, nil)
+	if wTenantDet.Code != http.StatusOK {
+		t.Fatalf("tenant detail = %d body=%v", wTenantDet.Code, tenantDet)
+	}
+	if !strings.Contains(tenantDet["request_content"].(string), "relay-sync-msg") ||
+		!strings.Contains(tenantDet["response_content"].(string), "sync-hello") {
+		t.Fatalf("expected tenant request/response content, got %+v", tenantDet)
+	}
+	if _, hasUp := tenantDet["upstream_req_content"]; hasUp {
+		t.Fatalf("tenant owner must NOT see upstream_req_content: %+v", tenantDet)
+	}
+}
+
+func TestVideoProbe720pAndArkCustomBodyNormalization(t *testing.T) {
+	f, db, _, _, _ := setupStage2Server(t)
+	db.Exec("INSERT OR REPLACE INTO ext_settings (name, value) VALUES ('advanced_custom_allow_private', 'true')")
+
+	f.do(t, http.MethodPost, "/api/auth/register", "", map[string]string{"email": "vidprobe@test.com", "password": "longenough1"})
+	if err := db.Model(&identity.User{}).Where("email_canonical = ?", "vidprobe@test.com").Update("role", identity.PlatRoleSuperadmin).Error; err != nil {
+		t.Fatalf("promote superadmin: %v", err)
+	}
+	_, adminLogin := f.do(t, http.MethodPost, "/api/auth/login", "", map[string]string{"email": "vidprobe@test.com", "password": "longenough1"})
+	adminTok, _ := adminLogin["token"].(string)
+
+	if err := v1compat.EnsurePresetRules(t.Context(), db); err != nil {
+		t.Fatalf("EnsurePresetRules: %v", err)
+	}
+	var videoRule forward.ForwardRule
+	if err := db.Where("eid = ?", "13712").First(&videoRule).Error; err != nil {
+		t.Fatalf("find preset 13712: %v", err)
+	}
+
+	const modelID = "doubao-seedance-2-6-261215"
+	if err := db.Create(&pricing.ModelRuleBinding{
+		Model:          modelID,
+		DisplayName:    modelID,
+		Mid:            "m-vid-26",
+		UID:            9926,
+		TypeID:         2,
+		ForwardRuleIDs: "[" + strconv.FormatUint(videoRule.ID, 10) + "]",
+		IsListed:       1,
+		IsActive:       1,
+		SiteDiscount:   decimal.NewFromInt(1),
+		GlobalDiscount: decimal.NewFromInt(1),
+	}).Error; err != nil {
+		t.Fatalf("seed seedance binding: %v", err)
+	}
+
+	var lastPath string
+	var lastBody map[string]any
+	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastPath = r.URL.Path
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		lastBody = body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"cgt-test-26","status":"succeeded","content":{"video_url":"https://example.com/v.mp4"}}`))
+	}))
+	defer mockUp.Close()
+	f.srv.upstreamHTTP = mockUp.Client()
+
+	wCh, chOut := f.do(t, http.MethodPost, "/api/v1/channels", adminTok, map[string]any{
+		"name":                "ark-vid-26-ch",
+		"provider_type":       "volcengine",
+		"base_url":            mockUp.URL,
+		"api_key":             "sk-vid-26",
+		"models":              []string{modelID},
+		"model_forward_rules": map[string]uint64{modelID: videoRule.ID},
+		"status":              1,
+	})
+	if wCh.Code != http.StatusCreated {
+		t.Fatalf("create channel = %d body=%v", wCh.Code, chOut)
+	}
+	chID := strconv.FormatUint(uint64(chOut["data"].(map[string]any)["id"].(float64)), 10)
+
+	// 1. video_720p without custom_body sends resolution=720p and Ark content[] to /api/v3/contents/generations/tasks.
+	w720, out720 := f.do(t, http.MethodPost, "/api/v1/channels/"+chID+"/test", adminTok, map[string]any{
+		"model":    modelID,
+		"scenario": "video_720p",
+	})
+	if w720.Code != http.StatusOK || out720["success"] != true {
+		t.Fatalf("video_720p probe = %d body=%v", w720.Code, out720)
+	}
+	if lastPath != "/api/v3/contents/generations/tasks" {
+		t.Fatalf("path = %q, want /api/v3/contents/generations/tasks", lastPath)
+	}
+	if lastBody["resolution"] != "720p" {
+		t.Fatalf("video_720p resolution = %v, want 720p (body=%v)", lastBody["resolution"], lastBody)
+	}
+	if _, hasPrompt := lastBody["prompt"]; hasPrompt {
+		t.Fatalf("Ark video payload must not leak top-level prompt: %v", lastBody)
+	}
+	if content, ok := lastBody["content"].([]any); !ok || len(content) == 0 {
+		t.Fatalf("expected non-empty Ark content[], got %v", lastBody["content"])
+	}
+
+	// 2. video_720p with OpenAI-style custom_body maps prompt into content[0].text without leaking top-level prompt.
+	wCustom, outCustom := f.do(t, http.MethodPost, "/api/v1/channels/"+chID+"/test", adminTok, map[string]any{
+		"model":    modelID,
+		"scenario": "video_720p",
+		"custom_body": map[string]any{
+			"prompt":   "海浪拍打沙滩",
+			"duration": 5,
+		},
+	})
+	if wCustom.Code != http.StatusOK || outCustom["success"] != true {
+		t.Fatalf("video_720p custom_body probe = %d body=%v", wCustom.Code, outCustom)
+	}
+	if lastBody["resolution"] != "720p" {
+		t.Fatalf("custom_body video_720p resolution = %v, want 720p", lastBody["resolution"])
+	}
+	if _, hasPrompt := lastBody["prompt"]; hasPrompt {
+		t.Fatalf("Ark video payload must not leak top-level prompt with custom_body: %v", lastBody)
+	}
+	contentArr, _ := lastBody["content"].([]any)
+	if len(contentArr) == 0 {
+		t.Fatalf("expected content[0] from custom prompt, got %v", lastBody)
+	}
+	firstPart, _ := contentArr[0].(map[string]any)
+	if firstPart["type"] != "text" || firstPart["text"] != "海浪拍打沙滩" {
+		t.Fatalf("expected content[0]={type:text,text:海浪拍打沙滩}, got %v", firstPart)
+	}
+
+	// 3. video_720p with blank resolution in custom_body keeps 720p.
+	wBlank, outBlank := f.do(t, http.MethodPost, "/api/v1/channels/"+chID+"/test", adminTok, map[string]any{
+		"model":       modelID,
+		"scenario":    "video_720p",
+		"custom_body": map[string]any{"resolution": ""},
+	})
+	if wBlank.Code != http.StatusOK || outBlank["success"] != true {
+		t.Fatalf("video_720p blank resolution probe = %d body=%v", wBlank.Code, outBlank)
+	}
+	if lastBody["resolution"] != "720p" {
+		t.Fatalf("blank resolution override clobbered scenario: got %v, want 720p", lastBody["resolution"])
+	}
+
+	// 4. video_1080p sends resolution=1080p.
+	w1080, out1080 := f.do(t, http.MethodPost, "/api/v1/channels/"+chID+"/test", adminTok, map[string]any{
+		"model":    modelID,
+		"scenario": "video_1080p",
+	})
+	if w1080.Code != http.StatusOK || out1080["success"] != true {
+		t.Fatalf("video_1080p probe = %d body=%v", w1080.Code, out1080)
+	}
+	if lastBody["resolution"] != "1080p" {
+		t.Fatalf("video_1080p resolution = %v, want 1080p", lastBody["resolution"])
+	}
+}

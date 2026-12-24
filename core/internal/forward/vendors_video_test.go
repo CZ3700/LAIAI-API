@@ -197,3 +197,87 @@ func TestSignersAndCascadeHelpers(t *testing.T) {
 		}
 	})
 }
+
+func TestSeedanceFullModeBuilders(t *testing.T) {
+	t.Run("first and last frame with generate_audio", func(t *testing.T) {
+		built := BuildVolcengineVideoBody("doubao-seedance-2-5-260628", map[string]any{
+			"prompt":            "sunrise to sunset",
+			"images":            []any{"https://img.test/f.png", "https://img.test/l.png"},
+			"generate_audio":    true,
+			"return_last_frame": true,
+			"ratio":             "adaptive",
+		})
+		content := built["content"].([]any)
+		if len(content) != 3 {
+			t.Fatalf("expected 3 content parts, got %d: %+v", len(content), content)
+		}
+		if content[1].(map[string]any)["role"] != "first_frame" || content[2].(map[string]any)["role"] != "last_frame" {
+			t.Fatalf("expected first_frame + last_frame roles, got %+v", content)
+		}
+		if built["generate_audio"] != true || built["return_last_frame"] != true {
+			t.Fatalf("audio/last_frame flags missing: %+v", built)
+		}
+	})
+
+	t.Run("edit extend reference image roles and output_format", func(t *testing.T) {
+		for _, mode := range []string{"reference", "edit", "extend"} {
+			built := BuildVolcengineVideoBody("doubao-seedance-2-5-260628", map[string]any{
+				"prompt":                   "update jacket color",
+				"images":                   []any{"https://img.test/ref.png"},
+				"videos":                   []any{"https://vid.test/src.mp4"},
+				"omni_reference_task_type": mode,
+				"ratio":                    "adaptive",
+				"duration":                 -1,
+				"output_format":            "mov",
+				"safety_identifier":        "usr_abc123",
+				"callback_url":             "https://gw.example.com/cb",
+			})
+			content := built["content"].([]any)
+			if len(content) != 3 {
+				t.Fatalf("mode %s expected 3 parts, got %d", mode, len(content))
+			}
+			if content[1].(map[string]any)["role"] != "reference_image" {
+				t.Fatalf("mode %s image role = %v, want reference_image", mode, content[1].(map[string]any)["role"])
+			}
+			if built["output_format"] != "mov" || built["safety_identifier"] != "usr_abc123" || built["callback_url"] != "https://gw.example.com/cb" {
+				t.Fatalf("mode %s missing passthrough keys: %+v", mode, built)
+			}
+		}
+		// Single image without video/audio still defaults to reference_image for edit/extend/reference.
+		editImgOnly := BuildVolcengineVideoBody("doubao-seedance-2-5-260628", map[string]any{
+			"prompt":                   "ref style",
+			"images":                   []any{"https://img.test/only.png"},
+			"omni_reference_task_type": "reference",
+		})
+		if editImgOnly["content"].([]any)[1].(map[string]any)["role"] != "reference_image" {
+			t.Fatalf("reference mode single image must default to reference_image: %+v", editImgOnly["content"])
+		}
+	})
+
+	t.Run("audio-only reference", func(t *testing.T) {
+		built := BuildVolcengineVideoBody("doubao-seedance-2-5-260628", map[string]any{
+			"prompt": "beat sync abstract visuals",
+			"audios": []any{"https://audio.test/bgm.mp3"},
+		})
+		content := built["content"].([]any)
+		if len(content) != 2 || content[1].(map[string]any)["type"] != "audio_url" || content[1].(map[string]any)["role"] != "reference_audio" {
+			t.Fatalf("audio-only content mismatch: %+v", content)
+		}
+	})
+
+	t.Run("draft mode defaults to 480p and inline --rs extraction", func(t *testing.T) {
+		draftBuilt := BuildVolcengineVideoBody("doubao-seedance-2-5-260628", map[string]any{
+			"prompt": "preview",
+			"draft":  true,
+		})
+		if draftBuilt["resolution"] != "480p" {
+			t.Fatalf("draft default resolution = %v, want 480p", draftBuilt["resolution"])
+		}
+		rsBuilt := BuildVolcengineVideoBody("doubao-seedance-2-5-260628", map[string]any{
+			"prompt": "mountain dawn --rs 1080p",
+		})
+		if rsBuilt["resolution"] != "1080p" {
+			t.Fatalf("inline --rs resolution = %v, want 1080p", rsBuilt["resolution"])
+		}
+	})
+}

@@ -119,13 +119,19 @@ func taskToOfficialView(t *Task) forward.OfficialTaskView {
 		SubmittedAt:      t.SubmittedAt,
 		StartedAt:        t.StartedAt,
 		FinishedAt:       t.FinishedAt,
-		Resolution:       meta.Resolution,
-		Ratio:            meta.Ratio,
-		Duration:         int64(meta.Duration),
-		Draft:            meta.Draft,
-		GenerateAudio:    meta.GenerateAudio,
-		ServiceTier:      meta.ServiceTier,
-		ViduType:         meta.ViduType,
+		Resolution:            meta.Resolution,
+		Ratio:                 meta.Ratio,
+		Duration:              int64(meta.Duration),
+		Draft:                 meta.Draft,
+		GenerateAudio:         meta.GenerateAudio,
+		ServiceTier:           meta.ServiceTier,
+		OutputFormat:          meta.OutputFormat,
+		ExecutionExpiresAfter: meta.ExecutionExpiresAfter,
+		SafetyIdentifier:      meta.SafetyIdentifier,
+		FramesPerSecond:       meta.FPS,
+		Seed:                  meta.Seed,
+		OmniReferenceTaskType: meta.OmniReferenceTaskType,
+		ViduType:              meta.ViduType,
 	}
 }
 
@@ -253,8 +259,9 @@ func (s *Service) HandleViduNativeCreate(c *gin.Context) {
 		Content:     contentFromAnyMap(all),
 		Params:      all,
 		RawBody:     rawCopy,
-		RequestPath: c.Request.URL.Path,
-		InboundPath: c.Request.URL.Path,
+		RequestPath:    c.Request.URL.Path,
+		InboundPath:    c.Request.URL.Path,
+		RequestBaseURL: InferPublicBaseURL(c.Request, s.DB),
 	})
 	if err != nil {
 		s.writeSubmitError(c, err)
@@ -317,8 +324,9 @@ func (s *Service) HandleMiniMaxV2NativeCreate(c *gin.Context) {
 		Content:     contentFromAnyMap(all),
 		Params:      all,
 		RawBody:     rawCopy,
-		RequestPath: c.Request.URL.Path,
-		InboundPath: c.Request.URL.Path,
+		RequestPath:    c.Request.URL.Path,
+		InboundPath:    c.Request.URL.Path,
+		RequestBaseURL: InferPublicBaseURL(c.Request, s.DB),
 	})
 	if err != nil {
 		s.writeSubmitError(c, err)
@@ -379,8 +387,9 @@ func (s *Service) HandleKlingV3NativeCreate(c *gin.Context) {
 		Content:     contentFromAnyMap(all),
 		Params:      all,
 		RawBody:     rawCopy,
-		RequestPath: c.Request.URL.Path,
-		InboundPath: c.Request.URL.Path,
+		RequestPath:    c.Request.URL.Path,
+		InboundPath:    c.Request.URL.Path,
+		RequestBaseURL: InferPublicBaseURL(c.Request, s.DB),
 	})
 	if err != nil {
 		s.writeSubmitError(c, err)
@@ -467,8 +476,9 @@ func (s *Service) HandleDashScopeNativeCreate(c *gin.Context) {
 		Content:     contentFromAnyMap(all),
 		Params:      params,
 		RawBody:     rawCopy,
-		RequestPath: c.Request.URL.Path,
-		InboundPath: c.Request.URL.Path,
+		RequestPath:    c.Request.URL.Path,
+		InboundPath:    c.Request.URL.Path,
+		RequestBaseURL: InferPublicBaseURL(c.Request, s.DB),
 	})
 	if err != nil {
 		s.writeSubmitError(c, err)
@@ -560,8 +570,9 @@ func (s *Service) HandleMediaKitNativeCreate(c *gin.Context) {
 		Content:     contentFromAnyMap(all),
 		Params:      all,
 		RawBody:     rawCopy,
-		RequestPath: c.Request.URL.Path,
-		InboundPath: c.Request.URL.Path,
+		RequestPath:    c.Request.URL.Path,
+		InboundPath:    c.Request.URL.Path,
+		RequestBaseURL: InferPublicBaseURL(c.Request, s.DB),
 	})
 	if err != nil {
 		s.writeSubmitError(c, err)

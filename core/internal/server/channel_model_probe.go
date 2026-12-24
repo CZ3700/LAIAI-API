@@ -1221,6 +1221,91 @@ func deepMergeProbeMap(base, patch map[string]any) map[string]any {
 	return out
 }
 
+func isVolcengineArkVideoProbe(category, upstreamModel, scenario, baseURL string, fwd *forward.ResolvedForward) bool {
+	if category != "视频" && category != "封装" {
+		return false
+	}
+	switch scenario {
+	case "anthropic_messages", "gemini_native", "openai_responses", "stt":
+		return false
+	}
+	lowerBase := strings.ToLower(baseURL)
+	lowerModel := strings.ToLower(upstreamModel)
+	targetType := ""
+	if fwd != nil {
+		targetType = strings.ToLower(strings.TrimSpace(fwd.TargetType))
+	}
+	return strings.Contains(lowerBase, "volces") ||
+		strings.Contains(lowerModel, "seedance") ||
+		strings.Contains(targetType, "volc") ||
+		strings.Contains(targetType, "ark")
+}
+
+func probeCustomBodyWithoutBlankResolution(base, patch map[string]any) map[string]any {
+	if len(patch) == 0 {
+		return nil
+	}
+	baseRes, _ := base["resolution"].(string)
+	if strings.TrimSpace(baseRes) == "" {
+		return patch
+	}
+	rawRes, hasRes := patch["resolution"]
+	if !hasRes {
+		return patch
+	}
+	if resStr, ok := rawRes.(string); ok && strings.TrimSpace(resStr) == "" {
+		cleaned := make(map[string]any, len(patch)-1)
+		for k, v := range patch {
+			if k == "resolution" {
+				continue
+			}
+			cleaned[k] = v
+		}
+		return cleaned
+	}
+	return patch
+}
+
+func buildAndMergeProbePayload(category, upstreamModel, scenario, baseURL string, fwd *forward.ResolvedForward, customBody map[string]any) (relPath, authKind string, payload map[string]any) {
+	relPath, authKind, payload = buildProbePayloadAndRoute(category, upstreamModel, scenario, baseURL, fwd)
+	cleanedCustom := probeCustomBodyWithoutBlankResolution(payload, customBody)
+	if isVolcengineArkVideoProbe(category, upstreamModel, scenario, baseURL, fwd) {
+		const tinyPNGDataURI = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+		res := "480p"
+		switch scenario {
+		case "video_720p":
+			res = "720p"
+		case "video_1080p":
+			res = "1080p"
+		}
+		base := map[string]any{
+			"model":      upstreamModel,
+			"prompt":     "calm ocean waves",
+			"resolution": res,
+			"duration":   5,
+		}
+		if scenario == "video_i2v" {
+			base["image_url"] = tinyPNGDataURI
+		}
+		merged := deepMergeProbeMap(base, cleanedCustom)
+		if _, exists := merged["model"]; !exists {
+			merged["model"] = upstreamModel
+		}
+		payload = forward.BuildVolcengineVideoBody(upstreamModel, merged)
+		if _, exists := payload["model"]; !exists {
+			payload["model"] = upstreamModel
+		}
+		return relPath, authKind, payload
+	}
+	if len(cleanedCustom) > 0 {
+		payload = deepMergeProbeMap(payload, cleanedCustom)
+		if _, exists := payload["model"]; !exists && scenario != "gemini_native" {
+			payload["model"] = upstreamModel
+		}
+	}
+	return relPath, authKind, payload
+}
+
 func buildProbePayloadAndRoute(category, upstreamModel, scenario, baseURL string, fwd *forward.ResolvedForward) (relPath, authKind string, payload map[string]any) {
 	relPath = categoryProbeEndpoint(category)
 	authKind = "bearer"
@@ -2030,13 +2115,7 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 		resolvedFwd = forward.InferVideoForwardFromBaseURL(chCopy.BaseURL)
 	}
 
-	relPath, authKind, payload := buildProbePayloadAndRoute(typeName, upstreamModel, scenario, chCopy.BaseURL, resolvedFwd)
-	if len(req.CustomBody) > 0 {
-		payload = deepMergeProbeMap(payload, req.CustomBody)
-		if _, exists := payload["model"]; !exists && scenario != "gemini_native" {
-			payload["model"] = upstreamModel
-		}
-	}
+	relPath, authKind, payload := buildAndMergeProbePayload(typeName, upstreamModel, scenario, chCopy.BaseURL, resolvedFwd, req.CustomBody)
 
 	var matchedRule gin.H
 	var cascadePreflight gin.H
@@ -2187,7 +2266,21 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 		})
 		usage, feat, usageSrc := extractProbeUsageAndFeatures(typeName, scenario, payload, nil, false)
 		costUSD, billPID, billDetail := s.computeProbeCost(ctx, &ch, targetModel, &binding, usage, feat, false)
-		invID, logID := s.recordProbeInvocation(c, &chCopy, activeSubID, targetModel, typeName, scenario, authKind, resolvedFwd, billPID, costUSD, usage, usageSrc, 0, scenario == "stream", 1, int(frtMs), int(latency), "", "probe_network_error", false)
+		var probeContent *invocation.InvocationContent
+		if binding.EnableLogContent == 1 {
+			reqJSON, _ := json.Marshal(payload)
+			errJSON, _ := json.Marshal(gin.H{
+				"_upstream_status": 0,
+				"_upstream_error":  gin.H{"connection_error": doErr.Error()},
+			})
+			probeContent = &invocation.InvocationContent{
+				RequestContent:     invocation.SanitizeLogContent(string(reqJSON), invocation.DefaultMaxLogContentBytes),
+				UpstreamReqContent: invocation.SanitizeLogContent(string(bodyBytes), invocation.DefaultMaxLogContentBytes),
+				ResponseContent:    invocation.SanitizeLogContent(string(errJSON), invocation.DefaultMaxLogContentBytes),
+				BillingDetail:      billDetail,
+			}
+		}
+		invID, logID := s.recordProbeInvocation(c, &chCopy, activeSubID, targetModel, typeName, scenario, authKind, resolvedFwd, billPID, costUSD, usage, usageSrc, 0, scenario == "stream", 1, int(frtMs), int(latency), "", "probe_network_error", false, probeContent)
 		traceSteps = append(traceSteps, gin.H{
 			"step":   6,
 			"stage":  "billing_log",
@@ -2355,10 +2448,21 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 	if !okResp {
 		errBrief = cmp.Or(truncateRunes(errMsg, 200), fmt.Sprintf("http_%d", resp.StatusCode))
 	}
+	var probeContent *invocation.InvocationContent
+	if binding.EnableLogContent == 1 {
+		reqJSON, _ := json.Marshal(payload)
+		respJSON, _ := json.Marshal(parsedResp)
+		probeContent = &invocation.InvocationContent{
+			RequestContent:     invocation.SanitizeLogContent(string(reqJSON), invocation.DefaultMaxLogContentBytes),
+			UpstreamReqContent: invocation.SanitizeLogContent(string(bodyBytes), invocation.DefaultMaxLogContentBytes),
+			ResponseContent:    invocation.SanitizeLogContent(string(respJSON), invocation.DefaultMaxLogContentBytes),
+			BillingDetail:      billDetail,
+		}
+	}
 	invID, logID := s.recordProbeInvocation(
 		c, &chCopy, activeSubID, targetModel, typeName, scenario, authKind, resolvedFwd,
 		billPID, costUSD, usage, usageSrc, resp.StatusCode, isStreamResp,
-		1+pollAttempts, int(frtMs), int(latency), upstreamReqID, errBrief, okResp,
+		1+pollAttempts, int(frtMs), int(latency), upstreamReqID, errBrief, okResp, probeContent,
 	)
 	traceSteps = append(traceSteps, gin.H{
 		"step":   len(traceSteps) + 1,
@@ -2925,6 +3029,7 @@ func (s *Server) recordProbeInvocation(
 	attempts, frtMs, durationMs int,
 	upstreamReqID, errBrief string,
 	okResp bool,
+	content *invocation.InvocationContent,
 ) (uint64, string) {
 	if s.db == nil || ch == nil {
 		return 0, ""
@@ -3001,6 +3106,14 @@ func (s *Server) recordProbeInvocation(
 	if err := s.db.WithContext(c.Request.Context()).Create(&inv).Error; err != nil {
 		s.Log().Warn("record probe invocation failed", "model", modelName, "err", err)
 		return 0, ""
+	}
+	if content != nil {
+		content.InvocationID = inv.ID
+		content.RequestID = inv.RequestID
+		content.CreatedAt = inv.CreatedAt
+		if cerr := invocation.SaveInvocationContent(c.Request.Context(), s.db, content); cerr != nil {
+			s.Log().Warn("save probe invocation content failed", "model", modelName, "err", cerr)
+		}
 	}
 	return inv.ID, inv.RequestID
 }

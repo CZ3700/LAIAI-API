@@ -96,6 +96,9 @@ func (s *Service) HandleMJSubmit(c *gin.Context) {
 	t, err := s.Submit(c.Request.Context(), SubmitInput{
 		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, GroupName: key.GroupName,
 		Model: model, Params: params, PinChannelID: pinChannel,
+		RequestPath:    c.Request.URL.Path,
+		InboundPath:    c.Request.URL.Path,
+		RequestBaseURL: InferPublicBaseURL(c.Request, s.DB),
 	})
 	var rejected *UpstreamRejectedError
 	switch {

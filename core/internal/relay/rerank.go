@@ -121,6 +121,11 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 	inv.Model = req.Model
 
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, req.Model)
+	logContentEnabled := binding != nil && binding.EnableLogContent == 1
+	var capturedReqContent, capturedUpstreamReqContent string
+	if logContentEnabled {
+		capturedReqContent = invocation.SanitizeLogContent(string(body), invocation.DefaultMaxLogContentBytes)
+	}
 	reqCat := inferInboundCategory(c.Request.URL.Path)
 	reqPath := c.Request.URL.Path
 
@@ -204,6 +209,9 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		}
 		// 渠道级 header override（contract v2 作用域扩展）
 		applyHeaderOverrideForMode(upReq, ch.HeaderOverride, credential, ModeRerank)
+		if logContentEnabled {
+			capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
+		}
 		return upReq, nil
 	}
 	resp, ch, aborted := r.forwardWithFailover(c, inv, finish, forwardOpts{
@@ -277,5 +285,6 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		r.Log.Error("RERANK SETTLE FAILED — manual reconcile needed", "hold", hold.ID, "err", err)
 	}
 	inv.PromptTokens, inv.CostUSD = inTokens, actual
+	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, reason)
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }

@@ -130,6 +130,15 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	inv.Model = model
 
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, model)
+	logContentEnabled := binding != nil && binding.EnableLogContent == 1
+	var capturedReqContent, capturedUpstreamReqContent string
+	if logContentEnabled {
+		if isJSONEdit {
+			capturedReqContent = invocation.SanitizeLogContent(string(body), invocation.DefaultMaxLogContentBytes)
+		} else {
+			capturedReqContent = fmt.Sprintf(`{"model":%q,"content_type":%q,"bytes":%d}`, model, ctHeader, len(body))
+		}
+	}
 	reqPath := c.Request.URL.Path
 	peekFwd := r.resolveForwardRule(c.Request.Context(), model, "图片", reqPath)
 	if peekFwd != nil {
@@ -235,6 +244,13 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		}
 		// 渠道级 header override（contract v2 作用域扩展）：multipart 模态 Content-Type 防御性跳过
 		applyHeaderOverrideForMode(upReq, ch.HeaderOverride, cred, hoMode)
+		if logContentEnabled {
+			if isJSONEdit {
+				capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
+			} else {
+				capturedUpstreamReqContent = capturedReqContent
+			}
+		}
 		return upReq, nil
 	}
 	resp, ch, aborted := r.forwardWithFailover(c, inv, finish, forwardOpts{
@@ -305,5 +321,6 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	}
 	inv.CompletionTokens = int64(actualN)
 	inv.CostUSD = actual
+	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, reason)
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }
