@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gin-gonic/gin"
 )
 
 func TestLongStreamMaxDurationCutoff(t *testing.T) {
@@ -68,11 +70,45 @@ func TestLongStreamMaxDurationCutoff(t *testing.T) {
 	}
 }
 
+type syncGinResponseWriter struct {
+	gin.ResponseWriter
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (w *syncGinResponseWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf.Write(p)
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *syncGinResponseWriter) WriteString(s string) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf.WriteString(s)
+	return w.ResponseWriter.WriteString(s)
+}
+
+func (w *syncGinResponseWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.ResponseWriter.Flush()
+}
+
+func (w *syncGinResponseWriter) snapshot() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
 func TestSSEHeartbeatAndClientDisconnectEarlyAbort(t *testing.T) {
 	pr, pw := io.Pipe()
 	defer pw.Close()
 
-	c, rec := newSSECtx()
+	c, _ := newSSECtx()
+	sw := &syncGinResponseWriter{ResponseWriter: c.Writer}
+	c.Writer = sw
 	clientCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -93,13 +129,13 @@ func TestSSEHeartbeatAndClientDisconnectEarlyAbort(t *testing.T) {
 
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		if strings.Contains(rec.Body.String(), ": keep-alive\n\n") {
+		if strings.Contains(sw.snapshot(), ": keep-alive\n\n") {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !strings.Contains(rec.Body.String(), ": keep-alive\n\n") {
-		t.Fatalf("expected SSE keep-alive heartbeat comment, got %q", rec.Body.String())
+	if !strings.Contains(sw.snapshot(), ": keep-alive\n\n") {
+		t.Fatalf("expected SSE keep-alive heartbeat comment, got %q", sw.snapshot())
 	}
 
 	cancelStart := time.Now()
