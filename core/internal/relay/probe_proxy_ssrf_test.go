@@ -51,6 +51,8 @@ func TestNewUpstreamTransportIgnoresAmbientHTTPProxy(t *testing.T) {
 
 	t.Setenv("HTTP_PROXY", proxySrv.URL)
 	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
 
 	if _, err := NewGuardedClient(2*time.Second, true).Get("http://169.254.169.254/latest/meta-data/"); err == nil {
 		t.Fatal("metadata request must fail even with allowPrivate=true and live HTTP_PROXY")
@@ -80,6 +82,8 @@ func TestEnvProxyClientForProbeSSRFGuards(t *testing.T) {
 
 	t.Setenv("HTTP_PROXY", proxySrv.URL)
 	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
 
 	for _, blocked := range []string{
 		"http://127.0.0.1:8080/v1",

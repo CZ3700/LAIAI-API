@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"golang.org/x/net/http/httpproxy"
 )
 
 // ProbeResult：渠道探测结果（admin 上货前自检）。
@@ -197,11 +199,12 @@ func classifyProbeTransportErr(err error) error {
 // envProxyClientForProbe builds a one-shot env-proxy probe client only after
 // verifying the target URL and all resolved IPs pass SSRF validation.
 func envProxyClientForProbe(ctx context.Context, targetURL string, guarded, allowPrivate bool) (*http.Client, func()) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
+	u, err := url.Parse(strings.TrimSpace(targetURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
 		return nil, nil
 	}
-	pu, err := http.ProxyFromEnvironment(req)
+	// Avoid http.ProxyFromEnvironment's process-wide sync.Once cache so dynamic proxy env changes take effect.
+	pu, err := httpproxy.FromEnvironment().ProxyFunc()(u)
 	if err != nil || pu == nil {
 		return nil, nil
 	}
@@ -210,10 +213,6 @@ func envProxyClientForProbe(ctx context.Context, targetURL string, guarded, allo
 	}
 	if guarded {
 		if err := ValidateAdvancedUpstreamURL(targetURL, allowPrivate); err != nil {
-			return nil, nil
-		}
-		u, err := url.Parse(strings.TrimSpace(targetURL))
-		if err != nil {
 			return nil, nil
 		}
 		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))

@@ -27,6 +27,9 @@ jobs:
         with:
           go-version-file: go.work
           cache: true
+          cache-dependency-path: |
+            core/go.sum
+            relay/go.sum
       - name: Verify installed Go security baseline
         run: |
           sh scripts/tests/test-go-toolchain.sh
@@ -125,6 +128,9 @@ jobs:
         with:
           go-version-file: go.work
           cache: true
+          cache-dependency-path: |
+            core/go.sum
+            relay/go.sum
       - name: PostgreSQL 16 migration idempotency & drift check
         run: make pg-migrate-smoke
         env:
