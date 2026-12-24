@@ -1,6 +1,6 @@
-# laiai-next CI: main push 与 PR 的快速发版门禁。
-# Go 全量、前端回归和红线机检保持自动运行。
-# MySQL 全量集成回归移至 ark-mysql.yml，按需手动触发；其状态不代表本工作流的结论。
+# laiai-next v2 CI: main push 与 PR 的快速发版门禁。
+# 覆盖：Go 全量 + race、React 19 控制台（web-react）+ iOS 16.2 兼容检查、
+# PostgreSQL 16 迁移幂等与漂移体检、平台红线与 Caddy/Compose 基础设施校验。
 name: ci
 
 on:
@@ -16,14 +16,14 @@ env:
   GOTOOLCHAIN: local
 
 jobs:
-  ci:
+  go:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.work
           cache: true
@@ -31,51 +31,111 @@ jobs:
         run: |
           sh scripts/tests/test-go-toolchain.sh
           sh scripts/check-go-toolchain.sh
-      - name: CI workflow and MySQL selector structure
-        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_ark_s2_consumer_ci.py
       - name: make ci (vet + migrate-lint + test + build)
         run: make ci
         env:
           GOPROXY: https://proxy.golang.org,direct
-
       - name: Go race detector
-        if: ${{ !cancelled() }}
-        run: go test -tags=sonic -race ./core/... ./relay/...
+        run: go test -tags=sonic -race -timeout=10m ./core/... ./relay/...
+        env:
+          GOPROXY: https://proxy.golang.org,direct
 
-  web:
+  web-react:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: Install console dependencies
-        run: npm ci --prefix web
-      - name: Console regressions (money, isolation, catalog, pricing, docs, assets)
-        # 金额精度/会话隔离/模型目录/Key 权限/调用查询/定价编辑器/API 文档契约/素材管理。
+          cache-dependency-path: web-react/package-lock.json
+      - name: Install React console dependencies
+        run: npm ci --prefix web-react
+      - name: Typecheck & build React console
+        run: npm run build --prefix web-react
+      - name: Verify iOS 16.2 compatibility & bundle hygiene
         run: |
-          npm run test:money --prefix web
-          npm run test:playground --prefix web
-          npm run test:models --prefix web
-          npm run test:keys --prefix web
-          npm run test:invocation --prefix web
-          npm --prefix web run test:video-pricing
-          npm --prefix web run test:pricing-editor
-          npm --prefix web run test:api-docs
-          npm --prefix web run test:video-assets
-      - name: Console 类型检查 + 构建
-        run: make web
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import { createRequire } from 'node:module';
 
-  redline:
-    # CLAUDE.md 平台红线中可机检项
+          const require = createRequire(import.meta.url);
+          const ts = require('./web-react/node_modules/typescript/lib/typescript.js');
+
+          const distDir = path.resolve('web-react/dist');
+          const assetsDir = path.join(distDir, 'assets');
+          const indexHtml = fs.readFileSync(path.join(distDir, 'index.html'), 'utf8');
+
+          for (const banned of ['markdown-vendor', 'recharts-vendor']) {
+            if (indexHtml.includes(banned)) {
+              console.error(`index.html unexpectedly references removed chunk: ${banned}`);
+              process.exit(1);
+            }
+          }
+
+          const files = fs.readdirSync(assetsDir).filter((f) => f.endsWith('.js'));
+          const hits = [];
+          for (const file of files) {
+            const full = path.join(assetsDir, file);
+            const src = fs.readFileSync(full, 'utf8');
+            const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
+            const visit = (node) => {
+              if (ts.isRegularExpressionLiteral(node)) {
+                const text = node.getText(sf);
+                if (text.includes('(?<=') || text.includes('(?<!')) {
+                  hits.push({ file, text: text.slice(0, 120) });
+                }
+              }
+              ts.forEachChild(node, visit);
+            };
+            visit(sf);
+          }
+
+          if (hits.length > 0) {
+            console.error('Found RegExp lookbehind literals unsupported on iOS < 16.4:', hits);
+            process.exit(1);
+          }
+          console.log(`OK: scanned ${files.length} JS chunks, 0 RegExp lookbehind literals, index.html clean`);
+          EOF
+
+  pg-migrate:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: laiai
+          POSTGRES_PASSWORD: laiai-ci-password
+          POSTGRES_DB: laiai_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U laiai -d laiai_ci"
+          --health-interval=5s --health-timeout=5s --health-retries=10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
+          cache: true
+      - name: PostgreSQL 16 migration idempotency & drift check
+        run: make pg-migrate-smoke
+        env:
+          LAIAI_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_ci?sslmode=disable
+          GOPROXY: https://proxy.golang.org,direct
+
+  redline-and-infra:
+    # CLAUDE.md 平台红线与基础设施静态校验
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -108,3 +168,31 @@ jobs:
             echo "::error::数据面出现裸 http.DefaultClient —— 上游请求必须走带超时的框架 client / GuardedClient"
             exit 1
           fi
+      - name: Shell script syntax check
+        run: bash -n infra/deploy.sh infra/backup.sh infra/release-manifest.sh infra/entrypoint.sh
+      - name: Caddyfile offline validation
+        run: |
+          docker run --rm -v "$PWD/infra/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            -e LAIAI_DOMAIN=:80 \
+            -e LAIAI_GATEWAY_UPSTREAM=core \
+            -e LAIAI_ADMIN_UPSTREAM=core \
+            caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+          docker run --rm -v "$PWD/infra/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            -e LAIAI_DOMAIN=laiai.example.com \
+            -e LAIAI_GATEWAY_UPSTREAM=core-gateway \
+            -e LAIAI_ADMIN_UPSTREAM=core-admin \
+            caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+      - name: Docker Compose config validation
+        env:
+          POSTGRES_PASSWORD: ci
+          REDIS_PASSWORD: ci
+          LAIAI_AUTH_SECRET: 0123456789abcdef0123456789abcdef
+          LAIAI_DSN: postgres://laiai:ci@postgres:5432/laiai?sslmode=disable
+          POSTGRES_IMAGE: postgres:16-alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          REDIS_IMAGE: redis:7-alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+        run: |
+          docker compose -f infra/docker-compose.yml config -q
+          docker compose -f infra/docker-compose.yml -f infra/docker-compose.prod.yml config -q
+          docker compose -f infra/docker-compose.yml -f infra/docker-compose.roles.yml config -q
+          docker compose -f infra/docker-compose.yml -f infra/docker-compose.external-pg.yml config -q
+          docker compose -f infra/docker-compose.yml -f infra/docker-compose.roles.yml -f infra/docker-compose.external-pg.yml -f infra/docker-compose.roles-external-pg.yml config -q
