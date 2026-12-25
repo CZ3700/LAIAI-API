@@ -343,9 +343,7 @@ body[data-theme='dark'] .ant-tag-checkable:active {
 }
 
 /* 侧栏菜单选中：仅叶子项有背景；上级 submenu-title 无背景 */
-body[data-theme='light'] .custom-sider .ant-menu-light .ant-menu-item-selected,
-html[data-theme='light'] .custom-sider .ant-menu-light .ant-menu-item-selected,
-body:not([data-theme='dark']) .custom-sider .ant-menu-light .ant-menu-item-selected {
+html:not([data-theme='dark']) body:not([data-theme='dark']) .custom-sider .ant-menu-light .ant-menu-item-selected {
   background-color: rgba(0, 0, 0, 0.06) !important;
   color: #18181b !important;
 }
@@ -371,9 +369,7 @@ body:not([data-theme='dark']) .custom-sider .ant-menu-light .ant-menu-item-selec
   background-color: transparent !important;
 }
 
-body[data-theme='light'] .custom-sider .ant-menu-light .ant-menu-submenu-selected > .ant-menu-submenu-title,
-html[data-theme='light'] .custom-sider .ant-menu-light .ant-menu-submenu-selected > .ant-menu-submenu-title,
-body:not([data-theme='dark']) .custom-sider .ant-menu-light .ant-menu-submenu-selected > .ant-menu-submenu-title {
+html:not([data-theme='dark']) body:not([data-theme='dark']) .custom-sider .ant-menu-light .ant-menu-submenu-selected > .ant-menu-submenu-title {
   color: #18181b !important;
 }
 
@@ -875,6 +871,20 @@ body[data-theme='light'] .ant-switch.ant-switch-checked .ant-switch-handle::befo
   color: #ff4d4f !important;
   border-radius: 8px !important;
   box-shadow: none !important;
+}
+
+/* 标准 AntD v6 Modal 不透明实色背景（排除自定义毛玻璃与透明预览弹窗） */
+[data-theme='light'] .ant-modal-root:not(.custom-premium-announcement-modal-root):not(.task-preview-modal-root) .ant-modal:not(.custom-premium-bind-modal):not(.custom-premium-bind-modal-shell):not(.task-preview-modal) .ant-modal-container,
+[data-theme='light'] .ant-modal-root:not(.custom-premium-announcement-modal-root):not(.task-preview-modal-root) .ant-modal:not(.custom-premium-bind-modal):not(.custom-premium-bind-modal-shell):not(.task-preview-modal) .ant-modal-content,
+:root:not([data-theme='dark']) .ant-modal-root:not(.custom-premium-announcement-modal-root):not(.task-preview-modal-root) .ant-modal:not(.custom-premium-bind-modal):not(.custom-premium-bind-modal-shell):not(.task-preview-modal) .ant-modal-container,
+:root:not([data-theme='dark']) .ant-modal-root:not(.custom-premium-announcement-modal-root):not(.task-preview-modal-root) .ant-modal:not(.custom-premium-bind-modal):not(.custom-premium-bind-modal-shell):not(.task-preview-modal) .ant-modal-content {
+  background-color: #ffffff !important;
+}
+
+[data-theme='dark'] .ant-modal-root:not(.custom-premium-announcement-modal-root):not(.task-preview-modal-root) .ant-modal:not(.custom-premium-bind-modal):not(.custom-premium-bind-modal-shell):not(.task-preview-modal) .ant-modal-container,
+[data-theme='dark'] .ant-modal-root:not(.custom-premium-announcement-modal-root):not(.task-preview-modal-root) .ant-modal:not(.custom-premium-bind-modal):not(.custom-premium-bind-modal-shell):not(.task-preview-modal) .ant-modal-content {
+  background-color: #1c1c20 !important;
+  border: 1px solid #27272a;
 }
 
 /* Typography Inline Edit Smooth Transition */
@@ -1482,12 +1492,25 @@ tr.ant-table-measure-row .ant-table-cell {
     max-width: calc(100vw - 24px) !important;
     margin: 12px auto !important;
   }
+  .ant-drawer-content-wrapper {
+    max-width: 100vw !important;
+  }
   .ant-picker-dropdown {
     max-width: calc(100vw - 16px) !important;
   }
   .ant-picker-dropdown .ant-picker-panel-container {
     max-width: calc(100vw - 16px) !important;
     overflow-x: auto !important;
+  }
+  .laiai-console-shell .ant-table-wrapper {
+    max-width: 100% !important;
+    overflow-x: auto !important;
+  }
+  .laiai-console-shell .ant-card-body {
+    min-width: 0;
+  }
+  .laiai-console-shell .ant-tabs-nav {
+    max-width: 100%;
   }
 }
 

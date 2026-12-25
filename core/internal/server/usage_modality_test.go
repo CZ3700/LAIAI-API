@@ -93,7 +93,7 @@ func TestUsageSummaryHourGranularity(t *testing.T) {
 	if err := db.Create(&old).Error; err != nil {
 		t.Fatalf("seed old: %v", err)
 	}
-	db.Exec("UPDATE invocations SET created_at = ? WHERE request_id = 'r-h-old'",
+	db.Exec("UPDATE logs SET created_at = ? WHERE request_id = 'r-h-old'",
 		time.Now().UTC().Add(-30*time.Hour).Format("2006-01-02 15:04:05"))
 
 	w, out := srv.do(t, "GET", "/api/usage/summary?granularity=hour", token, nil)

@@ -313,25 +313,34 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	byok := r.byokFactor(winCh, key.OrgID)
 	winBinding, winRule, winPrice, winTM := r.settleBillingContext(winCh, req.Model, bRule, timeMult, price, inv)
 	settleCost := cost
+	var ruleDetail string
+	effDisc := winBinding.EffectiveDiscount().Mul(groupRatio).Mul(byok)
 	if winRule != nil {
-		settleCost, _ = computeAudioRuleCostWithFeatures(winBinding, winRule, chars, arkFeat, groupRatio, winTM)
+		settleCost, ruleDetail = computeAudioRuleCostWithFeatures(winBinding, winRule, chars, arkFeat, groupRatio, winTM)
 	} else if winPrice != nil && winPrice.TTSPer1KChars.IsPositive() {
 		settleCost = winPrice.SpeechCost(chars).Mul(groupRatio)
+		ruleDetail = fmt.Sprintf("语音计费 -> (%d字符 * %s/千字符 * %s倍率)", chars, winPrice.TTSPer1KChars.String(), effDisc.StringFixed(2))
 	}
 	actual := settleCost.Mul(byok).Round(8)
+	billingDetail := pricing.FormatBillingDetail(ruleDetail, effDisc, pricing.DiscountSourceLabel(winBinding, groupRatio, byok), cost, actual, pricing.CurrencyUnit(r.DB))
 	r.audioSettle(c, key, req.Model, hold, actual, fmt.Sprintf("tts model=%s chars=%d ×%s", req.Model, chars, groupRatio))
 	r.settleKeyQuota(context.Background(), key, cost, actual)
 	quotaSettled = true
 	inv.PromptTokens = chars // 字符数记入 prompt 槽（语义：计价单位量）
 	inv.CostUSD = actual
+	inv.StatusCode = http.StatusOK
+	respForLog := ""
+	ctLower := strings.ToLower(ct)
+	isTextOrJSON := strings.Contains(ctLower, "json") || strings.Contains(ctLower, "text/")
 	if logContentEnabled {
-		ctLower := strings.ToLower(ct)
-		respForLog := fmt.Sprintf(`{"content_type":%q,"bytes":%d}`, ct, len(raw))
-		if strings.Contains(ctLower, "json") || strings.Contains(ctLower, "text/") {
+		respForLog = fmt.Sprintf(`{"content_type":%q,"bytes":%d}`, ct, len(raw))
+		if isTextOrJSON {
 			respForLog = string(raw)
 		}
-		attachInvocationContent(inv, true, capturedReqContent, capturedUpstreamReqContent, respForLog, false, fmt.Sprintf("tts model=%s chars=%d ×%s", req.Model, chars, groupRatio))
+	} else if isTextOrJSON {
+		respForLog = string(raw)
 	}
+	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, respForLog, false, billingDetail, buildCountUsageJSON(chars, 0))
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }
 
@@ -483,19 +492,22 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	byok := r.byokFactor(winCh, key.OrgID)
 	winBinding, winRule, winPrice, winTM := r.settleBillingContext(winCh, model, bRule, timeMult, price, inv)
 	settleCost := cost
+	var ruleDetail string
+	effDisc := winBinding.EffectiveDiscount().Mul(groupRatio).Mul(byok)
 	if winRule != nil {
-		settleCost, _ = computeAudioRuleCost(winBinding, winRule, 0, groupRatio, winTM)
+		settleCost, ruleDetail = computeAudioRuleCost(winBinding, winRule, 0, groupRatio, winTM)
 	} else if winPrice != nil && winPrice.TranscriptionPerCall.IsPositive() {
 		settleCost = winPrice.TranscriptionPerCall.Mul(groupRatio)
+		ruleDetail = fmt.Sprintf("按次计费 -> (1次 * %s单价 * %s倍率)", winPrice.TranscriptionPerCall.String(), effDisc.StringFixed(2))
 	}
 	actual := settleCost.Mul(byok).Round(8)
+	billingDetail := pricing.FormatBillingDetail(ruleDetail, effDisc, pricing.DiscountSourceLabel(winBinding, groupRatio, byok), cost, actual, pricing.CurrencyUnit(r.DB))
 	r.audioSettle(c, key, model, hold, actual, fmt.Sprintf("%s model=%s ×%s", suffix, model, groupRatio))
 	r.settleKeyQuota(context.Background(), key, cost, actual)
 	quotaSettled = true
 	inv.CostUSD = actual
-	if logContentEnabled {
-		attachInvocationContent(inv, true, capturedReqContent, capturedReqContent, string(raw), false, fmt.Sprintf("%s model=%s ×%s", suffix, model, groupRatio))
-	}
+	inv.StatusCode = http.StatusOK
+	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedReqContent, string(raw), false, billingDetail, buildCountUsageJSON(inv.PromptTokens, inv.CompletionTokens))
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }
 
@@ -513,7 +525,7 @@ func (r *Relay) audioPreamble(c *gin.Context, t0 time.Time) (*identity.APIKey, *
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return nil, nil, nil, false
 	}
-	inv := &invocation.Invocation{OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, RequestID: newRequestID()}
+	inv := &invocation.Invocation{OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, RequestID: newTaskRequestID()}
 	setClientMeta(inv, c)
 	c.Header("X-Request-Id", inv.RequestID)
 	finish := func(status string, code int, brief string) {

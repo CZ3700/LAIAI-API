@@ -179,6 +179,7 @@ func runCore(log *slog.Logger) (code int) {
 		},
 	})
 	apiSrv = srvInst
+	rec.SetLocation(apiSrv.SiteLocation)
 	jobs.goRun(apiSrv.RunClusterHeartbeat)
 	if cfg.ServesGateway() || cfg.ServesAdmin() {
 		apiSrv.EnableUsageCoalescing(200 * time.Millisecond)

@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/rand"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +23,7 @@ import (
 	"github.com/laiai/laiai-next/core/internal/crypto"
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/idgen"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/pricing"
@@ -805,13 +804,14 @@ func requestedMaxOutput(req map[string]any) int64 {
 	return m
 }
 
-// newRequestID：平台级请求 id（16 hex），回传 X-Request-Id 给客户端作支持工单锚点。
+// newRequestID：平台级聊天/同步请求 id（log_<26位小写ULID>，对齐 tkeapi）。
 func newRequestID() string {
-	b := make([]byte, 8)
-	if _, err := rand.Read(b); err != nil {
-		return fmt.Sprintf("t%x", time.Now().UnixNano())
-	}
-	return hex.EncodeToString(b)
+	return idgen.NewLogID()
+}
+
+// newTaskRequestID：非聊天类（图片/音频/任务）请求 id（tsk_<26位小写ULID>，对齐 tkeapi）。
+func newTaskRequestID() string {
+	return idgen.NewTaskLogID()
 }
 
 // firstByteReader 记录首字节到达时刻（frt，NewAPI logs 表的黄金指标），adapter 无感知。
@@ -1592,6 +1592,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			return chatNextModel
 		}
 		// error_brief 只存状态摘要，不存上游错误体（红线 8：禁 payload 回流元数据）
+		inv.StatusCode = lastStatus
 		attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(lastBody), false, "")
 		finish(invocation.StatusUpstreamError, lastStatus, fmt.Sprintf("upstream status %d after %d attempts", lastStatus, inv.Attempts))
 		c.Data(lastStatus, "application/json", lastBody)
@@ -1657,14 +1658,12 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	var ttc *thinkingToContentWriter
 	var capW *logCaptureWriter
 	origWriter := c.Writer
-	if logContentEnabled {
-		capLimit := logCaptureJSONLimitBytes
-		if stream {
-			capLimit = logCaptureSSELimitBytes
-		}
-		capW = newLogCaptureWriter(origWriter, capLimit)
-		c.Writer = capW
+	capLimit := logCaptureJSONLimitBytes
+	if stream {
+		capLimit = logCaptureSSELimitBytes
 	}
+	capW = newLogCaptureWriter(origWriter, capLimit, stream, true)
+	c.Writer = capW
 	if ch.ThinkingToContent == 1 {
 		ttc = &thinkingToContentWriter{ResponseWriter: c.Writer, stream: stream}
 		c.Writer = ttc
@@ -1698,8 +1697,11 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	} else if capW != nil {
 		c.Writer = origWriter
 	}
-	if logContentEnabled {
-		attachInvocationContent(inv, true, capturedReqContent, capturedUpstreamReqContent, capW.String(), stream, "")
+	rawResp := ""
+	rawUsageResp := ""
+	if capW != nil {
+		rawResp = capW.String()
+		rawUsageResp = capW.UsageString()
 	}
 	if !stream && streamErr != nil && !c.Writer.Written() {
 		r.release(hold.ID)
@@ -1780,22 +1782,42 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	tpmSettled = true
 	// P1-5：流中途 stall/读错误/600s 会话上限断开 → 已发 200 头的截断流，照实计费但**不可记为 success**。
 	// 已开始写响应，绝不换模型（设计 §4.4）。
-	if inv.PendingContent != nil && reason != "" {
-		inv.PendingContent.BillingDetail = reason
+	effDisc := groupRatio.Mul(binding.EffectiveDiscount()).Mul(byok)
+	srcLabel := pricing.DiscountSourceLabel(binding, groupRatio, byok)
+	unit := pricing.CurrencyUnit(r.DB)
+	var billingDetail string
+	if bRule != nil {
+		billingDetail = pricing.FormatBillingDetail(reason, effDisc, srcLabel, holdAmount, actual, unit)
+	} else {
+		billingDetail = pricing.FormatFallbackTokenDetail(
+			u.PromptTokens, u.Cached(), u.CompletionTokens, cw5m, cw1h, aIn, aOut,
+			price.InputUSDPer1M, price.CachedInputUSDPer1M, price.OutputUSDPer1M,
+			effDisc, srcLabel, holdAmount, actual, unit,
+		)
+	}
+	usageFallback := invocation.ExtractUsageJSON(rawUsageResp, stream)
+	if usageFallback == "" {
+		usageFallback = buildUsageOnlyJSON(u)
 	}
 	if streamErr != nil {
 		if errors.Is(streamErr, errStreamMaxDuration) {
 			inv.UpstreamErrorCode = "stream_max_duration"
+			inv.StatusCode = http.StatusGatewayTimeout
+			attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, rawResp, stream, billingDetail, usageFallback)
 			r.Log.Warn("upstream stream exceeded max duration — partial usage billed",
 				"channel", ch.ID, "model", model, "max_duration", ch.EffectiveStreamMaxDuration(cmp.Or(r.streamMaxDuration, StreamMaxDuration)))
 			finish(invocation.StatusUpstreamError, http.StatusGatewayTimeout, "stream exceeded max duration")
 			return chatDone
 		}
+		inv.StatusCode = http.StatusBadGateway
+		attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, rawResp, stream, billingDetail, usageFallback)
 		r.Log.Warn("upstream stream ended abnormally — recording as upstream_error",
 			"channel", ch.ID, "model", model, "err", streamErr)
 		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream stream ended abnormally")
 		return chatDone
 	}
+	inv.StatusCode = http.StatusOK
+	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, rawResp, stream, billingDetail, usageFallback)
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 	return chatDone
 }

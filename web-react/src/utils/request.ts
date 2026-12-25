@@ -41,6 +41,10 @@ function clearStoredAuth() {
   sessionStorage.removeItem('token');
   sessionStorage.removeItem('user');
   sessionStorage.removeItem('laiai_auth');
+  if (sessionStorage.getItem('laiai_session_only') === '1') {
+    sessionStorage.removeItem('laiai_session_only');
+    return;
+  }
   localStorage.removeItem('token');
   localStorage.removeItem('user');
   localStorage.removeItem('laiai_auth');

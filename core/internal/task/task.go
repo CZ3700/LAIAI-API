@@ -24,6 +24,7 @@ import (
 	"github.com/laiai/laiai-next/core/internal/crypto"
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/idgen"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/pricing"
@@ -327,7 +328,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if err != nil {
 		return nil, err
 	}
-	taskID := "task_" + randHex(12)
+	taskID := idgen.NewTaskLogID()
 	_, isVolc := ad.(volcengineTask)
 	effectiveSID := clientSID
 	autoSID := false
@@ -1252,8 +1253,15 @@ func (s *Service) settleSuccess(t *Task, result QueryResult) {
 	usageSource := invocation.UsageSourceUpstream
 	billingDetail := ""
 	ledgerReason := fmt.Sprintf("task model=%s tokens=%d", t.Model, result.CompletionTokens)
+	effDisc := ratio
+	srcLabel := pricing.DiscountSourceLabel(nil, ratio, decimal.NewFromInt(1))
+	unit := pricing.CurrencyUnit(s.DB)
+	usedFallbackToken := false
+	var fallbackTokens int64
 	if t.BillingRulePID != "" {
 		if b, bRule := s.resolveTaskBillingRuleForSettle(context.Background(), t.Model, t.BillingRulePID); bRule != nil {
+			effDisc = ratio.Mul(b.EffectiveDiscount())
+			srcLabel = pricing.DiscountSourceLabel(b, ratio, decimal.NewFromInt(1))
 			billTokens := result.CompletionTokens
 			if billTokens <= 0 {
 				billTokens = t.EstTokens
@@ -1270,11 +1278,16 @@ func (s *Service) settleSuccess(t *Task, result QueryResult) {
 		case price.PerCallUSD.IsPositive():
 			// 按次固定价：usage 与金额无关（MJ 等不报 token），无需"缺 usage"告警
 			actual = price.PerCallUSD.Mul(ratio)
+			billingDetail = fmt.Sprintf("按次计费 -> (1次 * %s单价 * %s倍率)", price.PerCallUSD.String(), effDisc.StringFixed(2))
 		case result.CompletionTokens > 0:
 			actual = price.Cost(0, 0, result.CompletionTokens).Mul(ratio)
+			usedFallbackToken = true
+			fallbackTokens = result.CompletionTokens
 		default:
 			// 上游没给 usage：按预估收（保守；上游 usage 缺失会在日志可见）
 			actual = price.Cost(0, 0, t.EstTokens).Mul(ratio)
+			usedFallbackToken = true
+			fallbackTokens = t.EstTokens
 			usageSource = invocation.UsageSourceEstimated
 			s.Log.Warn("task usage missing from upstream, charged by estimate", "task", t.TaskID)
 		}
@@ -1287,6 +1300,11 @@ func (s *Service) settleSuccess(t *Task, result QueryResult) {
 		s.Log.Warn("task actual exceeds hold — capping at hold (platform absorbs excess, estimate needs calibration)",
 			"task", t.TaskID, "model", t.Model, "actual", actual.String(), "hold", t.HoldAmountUSD.String())
 		actual = t.HoldAmountUSD
+	}
+	if usedFallbackToken {
+		billingDetail = pricing.FormatFallbackTokenDetail(0, 0, fallbackTokens, 0, 0, 0, 0, decimal.Zero, decimal.Zero, price.OutputUSDPer1M, effDisc, srcLabel, t.HoldAmountUSD, actual, unit)
+	} else {
+		billingDetail = pricing.FormatBillingDetail(billingDetail, effDisc, srcLabel, t.HoldAmountUSD, actual, unit)
 	}
 	won := false
 	reqMetaJSON := mergeQueryResultMeta(t.RequestMetaJSON, result)
@@ -1330,7 +1348,7 @@ func (s *Service) settleSuccess(t *Task, result QueryResult) {
 	}
 	t.Status, t.CostUSD, t.BillingDetail = StatusSucceeded, actual, billingDetail
 	t.ResultURL, t.ActualTokens, t.RequestMetaJSON, t.FinishedAt = result.ResultURL, result.CompletionTokens, reqMetaJSON, &finishedAt
-	s.recordInvocation(t, invocation.StatusSuccess, http.StatusOK, result.CompletionTokens, actual, usageSource, "")
+	s.recordInvocation(t, invocation.StatusSuccess, http.StatusOK, result.CompletionTokens, actual, usageSource, "", result.RawUsage)
 	s.emitNotify(t, eventTaskCompleted) // 终态通知（§4.9）：CAS 赢者唯一 emit 点，天然不重
 	s.deliverClientCallback(t)
 	s.Log.Info("task succeeded", "task", t.TaskID, "cost", actual)
@@ -1390,7 +1408,7 @@ func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, up
 	t.Status = targetStatus
 	t.FailReason = reason
 	t.FinishedAt = &finishedAt
-	s.recordInvocation(t, invocation.StatusUpstreamError, invCode, 0, decimal.Zero, "", brief)
+	s.recordInvocation(t, invocation.StatusUpstreamError, invCode, 0, decimal.Zero, "", brief, nil)
 	s.emitNotify(t, eventTaskFailed) // 终态通知（§4.9）：CAS 赢者唯一 emit 点
 	s.deliverClientCallback(t)
 	s.Log.Warn("task ended without charge", "status", targetStatus, "task", t.TaskID, "reason", brief)
@@ -1398,7 +1416,7 @@ func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, up
 
 // recordInvocation：任务终态落 Invocation Store（视频消费进请求日志/用量口径，P0-1 配套）。
 // request_id 复用对外 task_id（uk_inv_request 唯一键 + CAS 赢者唯一，天然不重）。
-func (s *Service) recordInvocation(t *Task, status string, code int, tokens int64, cost decimal.Decimal, usageSource, brief string) {
+func (s *Service) recordInvocation(t *Task, status string, code int, tokens int64, cost decimal.Decimal, usageSource, brief string, rawUsage json.RawMessage) {
 	if s.Rec == nil {
 		return
 	}
@@ -1408,6 +1426,34 @@ func (s *Service) recordInvocation(t *Task, status string, code int, tokens int6
 		modality = invocation.ModalityMusic
 	case "midjourney":
 		modality = invocation.ModalityImage
+	}
+	respMap := map[string]any{
+		"status":  t.Status,
+		"task_id": t.TaskID,
+	}
+	if t.ResultURL != "" {
+		respMap["result_url"] = t.ResultURL
+	}
+	if t.FailReason != "" {
+		respMap["error"] = t.FailReason
+	}
+	if cleaned := cloneNonEmptyJSONObject(rawUsage); len(cleaned) > 0 {
+		respMap["usage"] = cleaned
+	} else if tokens > 0 || t.Status == StatusSucceeded {
+		respMap["usage"] = map[string]any{
+			"prompt_tokens":     int64(0),
+			"completion_tokens": tokens,
+			"total_tokens":      tokens,
+		}
+	}
+	respBytes, _ := json.Marshal(respMap)
+	var pending *invocation.InvocationContent
+	if t.BillingDetail != "" || len(respBytes) > 0 {
+		pending = &invocation.InvocationContent{
+			RequestID:       t.TaskID,
+			BillingDetail:   t.BillingDetail,
+			ResponseContent: string(respBytes),
+		}
 	}
 	s.Rec.Record(&invocation.Invocation{
 		OrgID: t.OrgID, UserID: t.UserID, APIKeyID: t.APIKeyID,
@@ -1422,6 +1468,7 @@ func (s *Service) recordInvocation(t *Task, status string, code int, tokens int6
 		ChannelConfigID:   t.ChannelConfigID,
 		DurationMs:        int(s.Now().Sub(t.SubmittedAt).Milliseconds()),
 		ErrorBrief:        brief,
+		PendingContent:    pending,
 	})
 }
 

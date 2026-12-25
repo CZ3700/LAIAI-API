@@ -165,7 +165,7 @@ func (s *Server) getUserBalance(c *gin.Context) {
 	availF, _ := avail.Float64()
 	var totalSpent float64
 	_ = s.db.WithContext(ctx).
-		Table("invocations").
+		Table("logs").
 		Where("org_id = ?", key.OrgID).
 		Select("COALESCE(SUM(cost_usd), 0)").
 		Scan(&totalSpent).Error

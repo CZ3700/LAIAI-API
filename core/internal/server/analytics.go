@@ -145,7 +145,7 @@ func (s *Server) adminAnalytics(c *gin.Context) {
 	var topOrgs []orgSpend
 	rdb.Raw(`SELECT i.org_id AS org_id, o.name AS name,
 	                COUNT(*) AS calls, COALESCE(SUM(i.cost_usd), 0) AS cost
-	         FROM invocations i LEFT JOIN organizations o ON o.id = i.org_id
+	         FROM logs i LEFT JOIN organizations o ON o.id = i.org_id
 	         WHERE i.created_at >= ?
 	         GROUP BY i.org_id, o.name ORDER BY cost DESC LIMIT 10`, sinceDate).Scan(&topOrgs)
 	if topOrgs == nil {
@@ -161,7 +161,7 @@ func (s *Server) adminAnalytics(c *gin.Context) {
 	var callRows []dayAgg
 	dayExpr := sqlDateExpr(rdb, "created_at")
 	rdb.Raw(`SELECT `+dayExpr+` AS day, COUNT(*) AS calls, COALESCE(SUM(cost_usd), 0) AS cost
-	         FROM invocations WHERE created_at >= ? GROUP BY `+dayExpr+` ORDER BY day`, sinceDate).Scan(&callRows)
+	         FROM logs WHERE created_at >= ? GROUP BY `+dayExpr+` ORDER BY day`, sinceDate).Scan(&callRows)
 	callsByDay := map[string]dayAgg{}
 	for _, r := range callRows {
 		callsByDay[r.Day] = r
@@ -268,7 +268,7 @@ func (s *Server) adminChannelHealth(c *gin.Context) {
 		       COALESCE(AVG(i.frt_ms), 0) AS avg_frt_ms,
 		       COALESCE(CAST(MAX(i.created_at) AS TEXT), '') AS last_active
 		FROM channels c
-		LEFT JOIN invocations i ON i.channel_id = c.id AND i.created_at >= ?
+		LEFT JOIN logs i ON i.channel_id = c.id AND i.created_at >= ?
 		GROUP BY c.id, c.name, c.provider, c.status
 		ORDER BY c.status DESC, calls DESC, c.id`, hourAgo, since).Scan(&rows)
 
@@ -306,7 +306,7 @@ func (s *Server) adminModelChannelStats(c *gin.Context) {
 		DurationMs int    `gorm:"column:duration_ms"`
 		FRTMs      int    `gorm:"column:frt_ms"`
 	}
-	if err := rdb.Table("invocations").
+	if err := rdb.Table("logs").
 		Select("model, channel_id, status, duration_ms, frt_ms").
 		Where("created_at >= ? AND channel_id > 0", since).
 		Order("id DESC").Limit(maxRows).Find(&raw).Error; err != nil {

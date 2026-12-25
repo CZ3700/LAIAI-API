@@ -87,14 +87,24 @@ type Invocation struct {
 	Referer           string          `gorm:"column:referer" json:"referer,omitempty"`
 	ForwardRuleEID    string          `gorm:"column:forward_rule_eid" json:"forward_rule_eid,omitempty"`
 	BillingRulePID    string          `gorm:"column:billing_rule_pid" json:"billing_rule_pid,omitempty"`
-	UpstreamCostRatio decimal.Decimal    `gorm:"column:upstream_cost_ratio" json:"-"`
-	GroupName         string             `gorm:"column:group_name" json:"group_name,omitempty"`
-	ChannelConfigID   uint64             `gorm:"column:channel_config_id" json:"-"`
-	CreatedAt         time.Time          `gorm:"column:created_at;autoCreateTime:milli" json:"created_at"`
-	PendingContent    *InvocationContent `gorm:"-" json:"-"`
+	UpstreamCostRatio  decimal.Decimal    `gorm:"column:upstream_cost_ratio" json:"-"`
+	GroupName          string             `gorm:"column:group_name" json:"group_name,omitempty"`
+	ChannelConfigID    uint64             `gorm:"column:channel_config_id" json:"-"`
+	Endpoint           string             `gorm:"column:endpoint" json:"endpoint,omitempty"`
+	UpstreamURL        string             `gorm:"column:upstream_url" json:"-"`
+	ActionType         string             `gorm:"column:action_type" json:"action_type,omitempty"`
+	ModelMID           string             `gorm:"column:model_mid" json:"model_mid,omitempty"`
+	ChannelYID         string             `gorm:"column:channel_yid" json:"channel_yid,omitempty"`
+	ChannelGroupAID    string             `gorm:"column:channel_group_aid" json:"channel_group_aid,omitempty"`
+	RequestContent     string             `gorm:"column:request_content" json:"-"`
+	ResponseContent    string             `gorm:"column:response_content" json:"-"`
+	UpstreamReqContent string             `gorm:"column:upstream_req_content" json:"-"`
+	BillingDetail      string             `gorm:"column:billing_detail" json:"-"`
+	CreatedAt          time.Time          `gorm:"column:created_at;autoCreateTime:milli" json:"created_at"`
+	PendingContent     *InvocationContent `gorm:"-" json:"-"`
 }
 
-func (Invocation) TableName() string { return "invocations" }
+func (Invocation) TableName() string { return "logs" }
 
 const (
 	defaultBuffer           = 4096
@@ -128,6 +138,31 @@ type Recorder struct {
 	dailyStop     chan struct{}
 	dailyStopOnce sync.Once
 	dailyWG       sync.WaitGroup
+	locMu         sync.RWMutex
+	locFn         func() *time.Location
+}
+
+// SetLocation configures the site operational timezone provider used for real-time usage_daily_stats rollups.
+func (r *Recorder) SetLocation(fn func() *time.Location) {
+	if r == nil {
+		return
+	}
+	r.locMu.Lock()
+	r.locFn = fn
+	r.locMu.Unlock()
+}
+
+func (r *Recorder) location() *time.Location {
+	if r == nil {
+		return resolveSyncLoc(nil)
+	}
+	r.locMu.RLock()
+	fn := r.locFn
+	r.locMu.RUnlock()
+	if fn != nil {
+		return resolveSyncLoc(fn())
+	}
+	return resolveSyncLoc(nil)
 }
 
 func NewRecorder(db *gorm.DB, log *slog.Logger) *Recorder {
@@ -210,7 +245,7 @@ func (r *Recorder) accumulateDailyStats(batch []*Invocation) {
 	if r.dailyPending == nil {
 		r.dailyPending = make(map[dailyStatKey]*UsageDailyStat, len(batch))
 	}
-	foldDailyStatsInto(r.dailyPending, batch)
+	foldDailyStatsInto(r.dailyPending, batch, r.location())
 	r.dailyMu.Unlock()
 }
 
@@ -256,31 +291,29 @@ func (r *Recorder) worker(sh *recorderShard) {
 		if len(batch) == 0 {
 			return
 		}
+		for _, inv := range batch {
+			if inv.ActionType == "" {
+				inv.ActionType = ActionTypeFor(inv.Modality, "")
+			}
+			if inv.PendingContent != nil {
+				if inv.RequestContent == "" {
+					inv.RequestContent = inv.PendingContent.RequestContent
+				}
+				if inv.ResponseContent == "" {
+					inv.ResponseContent = inv.PendingContent.ResponseContent
+				}
+				if inv.UpstreamReqContent == "" {
+					inv.UpstreamReqContent = inv.PendingContent.UpstreamReqContent
+				}
+				if inv.BillingDetail == "" {
+					inv.BillingDetail = inv.PendingContent.BillingDetail
+				}
+			}
+		}
 		if err := r.db.CreateInBatches(batch, r.batchSz).Error; err != nil {
-			r.log.Error("invocation batch insert failed", "count", len(batch), "err", err)
+			r.log.Error("log batch insert failed", "count", len(batch), "err", err)
 		} else {
 			r.accumulateDailyStats(batch)
-			var contents []*InvocationContent
-			for _, inv := range batch {
-				if inv.PendingContent != nil && inv.ID > 0 {
-					pc := inv.PendingContent
-					pc.InvocationID = inv.ID
-					pc.RequestID = inv.RequestID
-					if pc.CreatedAt.IsZero() {
-						if !inv.CreatedAt.IsZero() {
-							pc.CreatedAt = inv.CreatedAt
-						} else {
-							pc.CreatedAt = time.Now().UTC()
-						}
-					}
-					contents = append(contents, pc)
-				}
-			}
-			if len(contents) > 0 {
-				if cerr := r.db.CreateInBatches(contents, r.batchSz).Error; cerr != nil && !isMissingContentTableErr(cerr) {
-					r.log.Warn("invocation_contents batch insert failed", "count", len(contents), "err", cerr)
-				}
-			}
 		}
 		batch = batch[:0]
 	}

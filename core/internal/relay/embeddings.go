@@ -265,10 +265,17 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	byok := r.byokFactor(ch, key.OrgID)
 	binding, bRule, price, timeMult = r.settleBillingContext(ch, req.Model, bRule, timeMult, price, inv)
 	var actual decimal.Decimal
+	var billingDetail string
+	effDisc := binding.EffectiveDiscount().Mul(groupRatio).Mul(byok)
+	srcLabel := pricing.DiscountSourceLabel(binding, groupRatio, byok)
+	unit := pricing.CurrencyUnit(r.DB)
 	if bRule != nil {
-		actual, _ = computeInputTokenRuleActual(binding, bRule, inTokens, groupRatio, byok, timeMult)
+		var ruleDetail string
+		actual, ruleDetail = computeInputTokenRuleActual(binding, bRule, inTokens, groupRatio, byok, timeMult)
+		billingDetail = pricing.FormatBillingDetail(ruleDetail, effDisc, srcLabel, holdAmount, actual, unit)
 	} else {
 		actual = price.ChatCost(inTokens, 0, 0).Mul(groupRatio).Mul(byok).Round(8) // BYOK 费率（0044，非 BYOK=1）
+		billingDetail = pricing.FormatFallbackTokenDetail(inTokens, 0, 0, 0, 0, 0, 0, price.InputUSDPer1M, decimal.Zero, decimal.Zero, effDisc, srcLabel, holdAmount, actual, unit)
 	}
 	// 预留→实际对账（P0-3）：+(actual-hold) 落到真实 actual 并标记 settled（LIFO 先于退还 defer）
 	defer func() {
@@ -289,6 +296,8 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	}
 
 	inv.PromptTokens, inv.CostUSD = inTokens, actual
-	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, reason)
+	inv.StatusCode = http.StatusOK
+	fallbackUsage := fmt.Sprintf(`{"usage":{"prompt_tokens":%d,"total_tokens":%d}}`, inTokens, inTokens)
+	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, fallbackUsage)
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }

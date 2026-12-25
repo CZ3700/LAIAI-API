@@ -21,7 +21,7 @@ func decf(t *testing.T, v any) float64 {
 // 直插一条 invocation（绕开异步 recorder，精确控制 created_at）
 func insertInvocation(t *testing.T, db *gorm.DB, orgID float64, reqID, status, provider string, cost float64, createdAt time.Time) {
 	t.Helper()
-	if err := db.Exec(`INSERT INTO invocations
+	if err := db.Exec(`INSERT INTO logs
 		(org_id, api_key_id, request_id, model, provider, status, status_code,
 		 prompt_tokens, completion_tokens, cost_usd, frt_ms, duration_ms, created_at)
 		VALUES (?, 0, ?, 'gpt-4o', ?, ?, 200, 100, 50, ?, 120, 800, ?)`,

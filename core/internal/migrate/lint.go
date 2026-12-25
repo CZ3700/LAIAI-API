@@ -90,9 +90,10 @@ func HasDanger(findings []LintFinding) bool {
 var (
 	reCreateTable = regexp.MustCompile("(?i)^CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?`?([A-Za-z0-9_]+)`?")
 	reDropTable   = regexp.MustCompile("(?i)^DROP\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?`?([A-Za-z0-9_]+)`?")
+	reRenameTable = regexp.MustCompile("(?i)^ALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(?:[A-Za-z0-9_\"]+\\.)?[\"`]?([A-Za-z0-9_]+)[\"`]?\\s+RENAME\\s+TO\\s+[\"`]?([A-Za-z0-9_]+)[\"`]?")
 )
 
-// CreatedTables 解析所有迁移里最终应存在的表名（CREATE TABLE 加入、DROP TABLE 移除），
+// CreatedTables 解析所有迁移里最终应存在的表名（CREATE TABLE 加入、DROP TABLE 移除、ALTER TABLE ... RENAME TO 更新），
 // 去重、按名排序。schema-doctor 据此探测线上是否被迁移外手段删表（漂移）。
 func CreatedTables(fsys fs.FS) ([]string, error) {
 	files, err := fs.Glob(fsys, "*.sql")
@@ -111,6 +112,9 @@ func CreatedTables(fsys fs.FS) ([]string, error) {
 				present[m[1]] = true
 			} else if m := reDropTable.FindStringSubmatch(s); m != nil {
 				delete(present, m[1])
+			} else if m := reRenameTable.FindStringSubmatch(s); m != nil {
+				delete(present, m[1])
+				present[m[2]] = true
 			}
 		}
 	}

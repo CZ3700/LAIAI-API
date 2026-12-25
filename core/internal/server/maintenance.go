@@ -55,7 +55,7 @@ func defaultLogCleanupSettings(invDefault int) LogCleanupSettings {
 	}
 	return LogCleanupSettings{
 		LogRetentionDays:      ret,
-		LogRowRetentionDays:   0,
+		LogRowRetentionDays:   90,
 		ErrorLogRetentionDays: 0,
 		DailyStatsHour:        1,
 		DailyStatsMinute:      0,
@@ -255,7 +255,7 @@ func cleanupArkRawResponses(ctx context.Context, db *gorm.DB, cutoff time.Time) 
 	return res.RowsAffected, nil
 }
 
-// CleanupErrorLogs deletes settled expired error rows across invocations, invocations_archive, and tasks.
+// CleanupErrorLogs deletes settled expired error rows across logs, logs_archive, and tasks.
 func (s *Server) CleanupErrorLogs(ctx context.Context, days int) (invHot, invArch, taskErr int64, err error) {
 	if days <= 0 {
 		return 0, 0, 0, nil
@@ -282,7 +282,7 @@ func (s *Server) CleanupErrorLogs(ctx context.Context, days int) (invHot, invArc
 	return invHot, invArch, taskErr, nil
 }
 
-// ArchiveOldLogs moves cold invocations older than (rowDays + 2) days into invocations_archive.
+// ArchiveOldLogs moves cold rows older than (rowDays + 2) days from logs into logs_archive.
 func (s *Server) ArchiveOldLogs(ctx context.Context, rowDays int) (int64, error) {
 	return invocation.ArchiveOldInvocations(ctx, s.db, s.siteLocation(), s.now(), rowDays, 2000)
 }

@@ -2,8 +2,6 @@ package server
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/idgen"
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/payment"
 	"github.com/shopspring/decimal"
@@ -102,30 +101,47 @@ func (s *Server) engineFor(provider string) payment.Engine {
 	return nil
 }
 
+func (s *Server) userPayEnabled(ctx context.Context, userID uint64) bool {
+	if userID == 0 || s.db == nil {
+		return true
+	}
+	var payEnabled int8 = 1
+	if err := s.readOnly().WithContext(ctx).Table("users").
+		Select("pay_enabled").Where("id = ?", userID).Scan(&payEnabled).Error; err != nil {
+		return true
+	}
+	return payEnabled != 0
+}
+
 // getPaymentMethods：GET /api/payment/methods —— 可用支付方式 + 充值档位（前端钱包页）。
 // 有启用的表渠道则列表渠道；否则退回设置里的 stripe/epay（向后兼容）。
 func (s *Server) getPaymentMethods(c *gin.Context) {
+	claims := mustClaims(c)
+	payEnabled := s.userPayEnabled(c.Request.Context(), claims.UserID)
 	_, cnyRate := s.effectiveCNYPerUSD()
 	methods := []gin.H{}
-	chs := s.enabledPaymentChannels()
-	if len(chs) > 0 {
-		for _, ch := range chs {
-			if s.engineFor(ch.Code) != nil {
-				methods = append(methods, gin.H{
-					"provider": ch.Code, "currency": ch.Currency,
-					"label": ch.DisplayName, "pay_methods": ch.PayMethods,
-				})
+	if payEnabled {
+		chs := s.enabledPaymentChannels()
+		if len(chs) > 0 {
+			for _, ch := range chs {
+				if s.engineFor(ch.Code) != nil {
+					methods = append(methods, gin.H{
+						"provider": ch.Code, "currency": ch.Currency,
+						"label": ch.DisplayName, "pay_methods": ch.PayMethods,
+					})
+				}
 			}
-		}
-	} else {
-		if s.engineFor("stripe") != nil {
-			methods = append(methods, gin.H{"provider": "stripe", "currency": "USD", "label": "Card (Stripe)"})
-		}
-		if s.engineFor("epay") != nil {
-			methods = append(methods, gin.H{"provider": "epay", "currency": "CNY", "label": "支付宝/微信 (EPay)"})
+		} else {
+			if s.engineFor("stripe") != nil {
+				methods = append(methods, gin.H{"provider": "stripe", "currency": "USD", "label": "Card (Stripe)"})
+			}
+			if s.engineFor("epay") != nil {
+				methods = append(methods, gin.H{"provider": "epay", "currency": "CNY", "label": "支付宝/微信 (EPay)"})
+			}
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{
+		"pay_enabled":    payEnabled,
 		"methods":        methods,
 		"amount_options": []int{10, 20, 50, 100, 200, 500},     // USD 档位
 		"cny_rate":       cnyRate,                              // EPay 用：1 USD = ? CNY（空=默认 7.3）
@@ -136,6 +152,10 @@ func (s *Server) getPaymentMethods(c *gin.Context) {
 // createTopup：POST /api/payment/create {provider, amount_usd} —— 建订单 + 返回支付 URL。
 func (s *Server) createTopup(c *gin.Context) {
 	claims := mustClaims(c)
+	if !s.userPayEnabled(c.Request.Context(), claims.UserID) {
+		fail(c, http.StatusForbidden, "online payment is disabled for this account")
+		return
+	}
 	var req struct {
 		Provider  string `json:"provider" binding:"required"`
 		AmountUSD string `json:"amount_usd" binding:"required"`
@@ -558,11 +578,9 @@ func (s *Server) getRechargeStats(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"month_usd": out.MonthUSD, "last7_usd": out.Last7USD})
 }
 
-// newOrderNo：订单号 = USR{org}NO{rand}{ts}（移植旧平台格式）。
-func newOrderNo(orgID uint64) string {
-	b := make([]byte, 4)
-	_, _ = rand.Read(b)
-	return fmt.Sprintf("USR%dNO%s", orgID, hex.EncodeToString(b))
+// newOrderNo：系统充值订单号（T{YYYYMMDDHHMMSS}R{8hex}，对齐 tkeapi）。
+func newOrderNo(_ uint64) string {
+	return idgen.NewSystemOrderNo(time.Now())
 }
 
 // readAllLimited：读请求体（限长）。

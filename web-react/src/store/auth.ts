@@ -5,6 +5,15 @@ export type { User } from '../types';
 
 const AUTH_STORAGE_KEY = 'laiai_auth';
 const SESSION_TAB_KEY = 'laiai_session_tab_id';
+const SESSION_ONLY_KEY = 'laiai_session_only';
+
+function isSessionOnlyTab(): boolean {
+  try {
+    return sessionStorage.getItem(SESSION_ONLY_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 function ensureTabId(): string {
   try {
@@ -45,15 +54,20 @@ export function getAuthFromStorage(): { user: User | null; token: string | null 
 function saveAuthToStorage(user: User | null, token: string | null) {
   try {
     ensureTabId();
+    const sessionOnly = isSessionOnlyTab();
     if (!token) {
       sessionStorage.removeItem(AUTH_STORAGE_KEY);
-      localStorage.removeItem(AUTH_STORAGE_KEY);
       sessionStorage.removeItem('token');
       sessionStorage.removeItem('user');
-      localStorage.removeItem('token');
-      localStorage.removeItem('user');
+      sessionStorage.removeItem(SESSION_ONLY_KEY);
+      if (!sessionOnly) {
+        localStorage.removeItem(AUTH_STORAGE_KEY);
+        localStorage.removeItem('token');
+        localStorage.removeItem('user');
+      }
       return;
     }
+    sessionStorage.removeItem(SESSION_ONLY_KEY);
     const payload = JSON.stringify({ user, token });
     sessionStorage.setItem(AUTH_STORAGE_KEY, payload);
     localStorage.setItem(AUTH_STORAGE_KEY, payload);
@@ -86,8 +100,16 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   isLoggedIn: Boolean(initial.token),
   setUser: (user, useSession = false) => {
     const token = get().token;
-    if (useSession && user) {
-      sessionStorage.setItem('user', JSON.stringify(user));
+    const sessionOnly = useSession || isSessionOnlyTab();
+    if (sessionOnly) {
+      if (user) {
+        sessionStorage.setItem('user', JSON.stringify(user));
+      } else {
+        sessionStorage.removeItem('user');
+      }
+      if (token) {
+        sessionStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ user, token }));
+      }
     } else {
       saveAuthToStorage(user, token);
     }
@@ -95,24 +117,52 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
   setToken: (token, useSession = false) => {
     const user = get().user;
-    if (useSession && token) {
-      sessionStorage.setItem('token', token);
+    const sessionOnly = useSession || isSessionOnlyTab();
+    if (sessionOnly) {
+      if (token) {
+        sessionStorage.setItem('token', token);
+        sessionStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ user, token }));
+      } else {
+        sessionStorage.removeItem('token');
+        sessionStorage.removeItem(AUTH_STORAGE_KEY);
+      }
     } else {
       saveAuthToStorage(user, token);
     }
     set({ token, isLoggedIn: Boolean(token) });
   },
   setAuth: (user, token, useSession = false) => {
-    if (useSession && token) {
-      sessionStorage.setItem('token', token);
-      if (user) sessionStorage.setItem('user', JSON.stringify(user));
+    const sessionOnly = useSession || isSessionOnlyTab();
+    if (sessionOnly) {
+      if (token) {
+        sessionStorage.setItem(SESSION_ONLY_KEY, '1');
+        sessionStorage.setItem('token', token);
+        if (user) {
+          sessionStorage.setItem('user', JSON.stringify(user));
+        } else {
+          sessionStorage.removeItem('user');
+        }
+        sessionStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ user, token }));
+      } else {
+        sessionStorage.removeItem('token');
+        sessionStorage.removeItem('user');
+        sessionStorage.removeItem(AUTH_STORAGE_KEY);
+        sessionStorage.removeItem(SESSION_ONLY_KEY);
+      }
     } else {
       saveAuthToStorage(user, token);
     }
     set({ user, token, isLoggedIn: Boolean(token) });
   },
   logout: () => {
-    saveAuthToStorage(null, null);
+    if (isSessionOnlyTab()) {
+      sessionStorage.removeItem('token');
+      sessionStorage.removeItem('user');
+      sessionStorage.removeItem(AUTH_STORAGE_KEY);
+      sessionStorage.removeItem(SESSION_ONLY_KEY);
+    } else {
+      saveAuthToStorage(null, null);
+    }
     set({ user: null, token: null, isLoggedIn: false });
   },
 }));

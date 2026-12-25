@@ -181,7 +181,7 @@ func (s *Server) getUsageByModel(c *gin.Context) {
 		       COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
 		       COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
 		       COALESCE(SUM(cost_usd), 0) AS cost_usd
-		FROM invocations
+		FROM logs
 		WHERE org_id = ? AND created_at >= ?`+keyPred+`
 		GROUP BY model
 		ORDER BY calls DESC`, args...).Scan(&rows).Error
@@ -217,7 +217,7 @@ func (s *Server) getUsageByKey(c *gin.Context) {
 		       COALESCE(SUM(i.prompt_tokens), 0) AS prompt_tokens,
 		       COALESCE(SUM(i.completion_tokens), 0) AS completion_tokens,
 		       COALESCE(SUM(i.cost_usd), 0) AS cost_usd
-		FROM invocations i
+		FROM logs i
 		LEFT JOIN api_keys k ON k.id = i.api_key_id
 		WHERE i.org_id = ? AND i.created_at >= ?
 		GROUP BY i.api_key_id
@@ -275,7 +275,7 @@ func (s *Server) getUsageSummary(c *gin.Context) {
 		       COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
 		       COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
 		       COALESCE(SUM(cost_usd), 0) AS cost_usd
-		FROM invocations
+		FROM logs
 		WHERE org_id = ? AND created_at >= ?`+keyPred+`
 		GROUP BY `+bucket+`
 		ORDER BY day`, args...).Scan(&rows).Error

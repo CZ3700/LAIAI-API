@@ -56,13 +56,64 @@ func TestSanitizeLogContentAndAggregateSSE(t *testing.T) {
 	}
 }
 
+func TestExtractUsageJSONAndMerge(t *testing.T) {
+	// Non-stream JSON preserves usage without leaking message text.
+	rawJSON := `{"id":"c1","choices":[{"message":{"content":"secret"}}],"usage":{"prompt_tokens":86,"completion_tokens":16,"total_tokens":102}}`
+	usageOnly := ExtractUsageJSON(rawJSON, false)
+	if !strings.Contains(usageOnly, `"prompt_tokens":86`) || !strings.Contains(usageOnly, `"completion_tokens":16`) || strings.Contains(usageOnly, "secret") {
+		t.Fatalf("unexpected non-stream usage extract: %s", usageOnly)
+	}
+
+	// Anthropic split SSE usage merges message_start + message_delta usage objects.
+	anthropicSSE := strings.Join([]string{
+		`data: {"type":"message_start","message":{"id":"msg_1","model":"claude-3","usage":{"input_tokens":50,"cache_read_input_tokens":20}}}`,
+		`data: {"type":"content_block_delta","delta":{"text":"private answer"}}`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}`,
+	}, "\n\n")
+	antUsage := ExtractUsageJSON(anthropicSSE, true)
+	var antParsed map[string]any
+	if err := json.Unmarshal([]byte(antUsage), &antParsed); err != nil {
+		t.Fatalf("unmarshal anthropic usage: %v raw=%s", err, antUsage)
+	}
+	uMap := antParsed["usage"].(map[string]any)
+	if uMap["input_tokens"].(float64) != 50 || uMap["cache_read_input_tokens"].(float64) != 20 || uMap["output_tokens"].(float64) != 12 {
+		t.Fatalf("anthropic split usage not merged: %+v", uMap)
+	}
+	if strings.Contains(antUsage, "private answer") {
+		t.Fatalf("usage extract must not leak content: %s", antUsage)
+	}
+
+	// AggregateSSEResponse also preserves merged Anthropic usage.
+	antAgg := AggregateSSEResponse(anthropicSSE, DefaultMaxLogContentBytes)
+	if !strings.Contains(antAgg, `"input_tokens":50`) || !strings.Contains(antAgg, `"output_tokens":12`) {
+		t.Fatalf("AggregateSSEResponse dropped merged anthropic usage: %s", antAgg)
+	}
+
+	// Responses SSE nested response.usage extraction.
+	responsesSSE := `data: {"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":33,"output_tokens":7}}}`
+	respUsage := ExtractUsageJSON(responsesSSE, true)
+	if !strings.Contains(respUsage, `"input_tokens":33`) || !strings.Contains(respUsage, `"output_tokens":7`) {
+		t.Fatalf("unexpected responses SSE usage: %s", respUsage)
+	}
+
+	// EnsureUsageInJSON injects fallback only when missing.
+	injected := EnsureUsageInJSON(`{"content":"hi"}`, `{"usage":{"prompt_tokens":10,"completion_tokens":5}}`)
+	if !strings.Contains(injected, `"prompt_tokens":10`) || !strings.Contains(injected, `"content":"hi"`) {
+		t.Fatalf("EnsureUsageInJSON failed: %s", injected)
+	}
+	kept := EnsureUsageInJSON(`{"content":"hi","usage":{"prompt_tokens":99}}`, `{"usage":{"prompt_tokens":10}}`)
+	if !strings.Contains(kept, `"prompt_tokens":99`) {
+		t.Fatalf("EnsureUsageInJSON overwrote existing usage: %s", kept)
+	}
+}
+
 func TestRecorderPersistsPendingContentAndCleanup(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Discard})
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
 	schema := `
-CREATE TABLE invocations (
+CREATE TABLE logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     org_id INTEGER NOT NULL, user_id INTEGER, api_key_id INTEGER NOT NULL DEFAULT 0,
     request_id TEXT NOT NULL UNIQUE, model TEXT NOT NULL,
@@ -82,6 +133,11 @@ CREATE TABLE invocations (
     forward_rule_eid TEXT NOT NULL DEFAULT '', billing_rule_pid TEXT NOT NULL DEFAULT '',
     upstream_cost_ratio NUMERIC NOT NULL DEFAULT 1,
     group_name TEXT NOT NULL DEFAULT '', channel_config_id INTEGER NOT NULL DEFAULT 0,
+    endpoint TEXT NOT NULL DEFAULT '', upstream_url TEXT NOT NULL DEFAULT '',
+    action_type TEXT NOT NULL DEFAULT '', model_mid TEXT NOT NULL DEFAULT '',
+    channel_yid TEXT NOT NULL DEFAULT '', channel_group_aid TEXT NOT NULL DEFAULT '',
+    request_content TEXT NOT NULL DEFAULT '', response_content TEXT NOT NULL DEFAULT '',
+    upstream_req_content TEXT NOT NULL DEFAULT '', billing_detail TEXT NOT NULL DEFAULT '',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE invocation_contents (
@@ -133,20 +189,25 @@ CREATE TABLE invocation_contents (
 	if err := db.Where("request_id = ?", "new-req-1").First(&newInv).Error; err != nil {
 		t.Fatalf("load newInv: %v", err)
 	}
-	loaded, err := LoadInvocationContent(context.Background(), db, newInv.ID)
-	if err != nil || loaded == nil || loaded.RequestContent != `{"q":"new"}` || loaded.BillingDetail != "new-bill" {
-		t.Fatalf("LoadInvocationContent(new) = (%+v, %v)", loaded, err)
+	if newInv.RequestContent != `{"q":"new"}` || newInv.ResponseContent != `{"a":"new"}` || newInv.BillingDetail != "new-bill" {
+		t.Fatalf("logs inline content(new) = (%q, %q, %q)", newInv.RequestContent, newInv.ResponseContent, newInv.BillingDetail)
 	}
 
 	if _, err := CleanupInvocationContent(context.Background(), db, time.Now().UTC().AddDate(0, 0, -30), 10); err != nil {
 		t.Fatalf("CleanupInvocationContent: %v", err)
 	}
-	oldContent, err := LoadInvocationContent(context.Background(), db, oldInv.ID)
-	if err != nil || oldContent != nil {
-		t.Fatalf("expected old content cleaned up, got (%+v, %v)", oldContent, err)
+	var cleanedOld Invocation
+	if err := db.Where("request_id = ?", "old-req-1").First(&cleanedOld).Error; err != nil {
+		t.Fatalf("reload oldInv: %v", err)
 	}
-	newContent, err := LoadInvocationContent(context.Background(), db, newInv.ID)
-	if err != nil || newContent == nil {
-		t.Fatalf("expected fresh content preserved, got (%+v, %v)", newContent, err)
+	if cleanedOld.RequestContent != "" || cleanedOld.ResponseContent != "" || cleanedOld.BillingDetail != "" {
+		t.Fatalf("expected old content cleaned up, got (%q, %q, %q)", cleanedOld.RequestContent, cleanedOld.ResponseContent, cleanedOld.BillingDetail)
+	}
+	var preservedNew Invocation
+	if err := db.Where("request_id = ?", "new-req-1").First(&preservedNew).Error; err != nil {
+		t.Fatalf("reload newInv after cleanup: %v", err)
+	}
+	if preservedNew.RequestContent != `{"q":"new"}` || preservedNew.ResponseContent != `{"a":"new"}` || preservedNew.BillingDetail != "new-bill" {
+		t.Fatalf("expected fresh inline content preserved, got (%q, %q, %q)", preservedNew.RequestContent, preservedNew.ResponseContent, preservedNew.BillingDetail)
 	}
 }

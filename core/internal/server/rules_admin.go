@@ -4,11 +4,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"net/http"
 	"slices"
 	"strconv"
@@ -16,10 +14,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/forward"
+	"github.com/laiai/laiai-next/core/internal/idgen"
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"github.com/shopspring/decimal"
-	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -42,24 +40,6 @@ func isAllDigits(s string) bool {
 		}
 	}
 	return true
-}
-
-func generateUniqueCode5(ctx context.Context, db *gorm.DB, table, col, prefix string) (string, error) {
-	for range 25 {
-		n, err := rand.Int(rand.Reader, big.NewInt(10000))
-		if err != nil {
-			return "", fmt.Errorf("read crypto/rand: %w", err)
-		}
-		code := fmt.Sprintf("%s%04d", prefix, n.Int64())
-		var cnt int64
-		if err := db.WithContext(ctx).Table(table).Where(col+" = ?", code).Count(&cnt).Error; err != nil {
-			return "", fmt.Errorf("check unique %s.%s: %w", table, col, err)
-		}
-		if cnt == 0 {
-			return code, nil
-		}
-	}
-	return "", errors.New("failed to allocate unique 5-digit code")
 }
 
 func deduplicateUint64s(in []uint64) []uint64 {
@@ -394,7 +374,7 @@ func (s *Server) adminCreateBillingRule(c *gin.Context) {
 	pid := strings.TrimSpace(req.PID)
 	if pid == "" {
 		var err error
-		pid, err = generateUniqueCode5(ctx, s.db, "billing_rules", "pid", "6")
+		pid, err = idgen.AllocateBillingPID(s.db.WithContext(ctx))
 		if err != nil {
 			fail(c, http.StatusInternalServerError, "generate pid failed")
 			return
@@ -657,7 +637,7 @@ func (s *Server) adminCreateForwardRule(c *gin.Context) {
 	eid := strings.TrimSpace(req.EID)
 	if eid == "" {
 		var err error
-		eid, err = generateUniqueCode5(ctx, s.db, "forward_rules", "eid", "1")
+		eid, err = idgen.AllocateForwardEID(s.db.WithContext(ctx))
 		if err != nil {
 			fail(c, http.StatusInternalServerError, "generate eid failed")
 			return

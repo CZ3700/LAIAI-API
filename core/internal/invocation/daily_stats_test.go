@@ -20,23 +20,32 @@ func TestUpsertDailyStatsAccumulatesAcrossFlushes(t *testing.T) {
 		t.Fatalf("open sqlite: %v", err)
 	}
 	err = db.Exec(`CREATE TABLE usage_daily_stats (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		stat_date TEXT NOT NULL,
-		org_id INTEGER NOT NULL,
-		model TEXT NOT NULL,
+		org_id INTEGER NOT NULL DEFAULT 0,
+		user_id INTEGER NOT NULL DEFAULT 0,
+		model TEXT NOT NULL DEFAULT '',
+		api_key_id INTEGER NOT NULL DEFAULT 0,
+		channel_id INTEGER NOT NULL DEFAULT 0,
+		action_type TEXT NOT NULL DEFAULT '聊天',
 		request_count INTEGER NOT NULL DEFAULT 0,
 		success_count INTEGER NOT NULL DEFAULT 0,
+		fail_count INTEGER NOT NULL DEFAULT 0,
 		prompt_tokens INTEGER NOT NULL DEFAULT 0,
 		completion_tokens INTEGER NOT NULL DEFAULT 0,
 		cached_tokens INTEGER NOT NULL DEFAULT 0,
 		reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+		total_tokens INTEGER NOT NULL DEFAULT 0,
 		cost_usd NUMERIC NOT NULL DEFAULT 0,
-		PRIMARY KEY (stat_date, org_id, model)
+		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		UNIQUE (stat_date, org_id, user_id, model, api_key_id, channel_id, action_type)
 	)`).Error
 	if err != nil {
 		t.Fatalf("create table: %v", err)
 	}
 
-	ts := time.Date(2026, 11, 25, 14, 30, 0, 0, time.UTC)
+	// 10:00 UTC == 18:00 Asia/Shanghai; +2h == 20:00 Asia/Shanghai (same operational day).
+	ts := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
 	batch1 := []*Invocation{
 		{
 			OrgID:            1,
@@ -88,6 +97,29 @@ func TestUpsertDailyStatsAccumulatesAcrossFlushes(t *testing.T) {
 	}
 	if got.CostUSD.StringFixed(4) != "0.0200" {
 		t.Fatalf("cost_usd = %s, want 0.0200", got.CostUSD.String())
+	}
+
+	// 2026-11-25 16:30 UTC == 2026-11-26 00:30 Asia/Shanghai: must roll up to next CST day.
+	cstNextDayBatch := []*Invocation{
+		{
+			OrgID:            1,
+			Model:            "gpt-5",
+			Status:           StatusSuccess,
+			PromptTokens:     15,
+			CompletionTokens: 5,
+			CostUSD:          decimal.RequireFromString("0.0025"),
+			CreatedAt:        time.Date(2026, 11, 25, 16, 30, 0, 0, time.UTC),
+		},
+	}
+	if err := UpsertDailyStats(db, cstNextDayBatch); err != nil {
+		t.Fatalf("cst next-day upsert: %v", err)
+	}
+	var nextDay UsageDailyStat
+	if err := db.Where("stat_date = ? AND org_id = ? AND model = ?", "2026-11-26", 1, "gpt-5").Take(&nextDay).Error; err != nil {
+		t.Fatalf("query 2026-11-26 CST stat: %v", err)
+	}
+	if nextDay.RequestCount != 1 || nextDay.PromptTokens != 15 || nextDay.CompletionTokens != 5 {
+		t.Fatalf("unexpected 2026-11-26 CST stat: %+v", nextDay)
 	}
 }
 

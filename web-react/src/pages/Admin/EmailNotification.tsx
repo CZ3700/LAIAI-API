@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { Form, Input, InputNumber, Button, message, Typography, Space } from 'antd';
+import { Form, Input, InputNumber, Button, message, Typography, Space, Grid } from 'antd';
 import { useTranslation } from 'react-i18next';
 import request from '../../utils/request';
 import useSettingsStore from '../../store/settings';
 
 const EmailNotification: React.FC = () => {
   const { t } = useTranslation();
+  const screens = Grid.useBreakpoint();
+  const isMobile = Boolean(screens.xs);
   const { updateStoreSettings } = useSettingsStore();
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
@@ -62,8 +64,8 @@ const EmailNotification: React.FC = () => {
         </Space>
 
         <Typography.Title level={5} style={{ marginTop: 16 }}>{t('settings.test_email')}</Typography.Title>
-        <Space>
-          <Input placeholder={t('settings.test_email_placeholder')} value={testEmail} onChange={e => setTestEmail(e.target.value)} style={{ width: 300 }} />
+        <Space wrap style={{ width: '100%' }}>
+          <Input placeholder={t('settings.test_email_placeholder')} value={testEmail} onChange={e => setTestEmail(e.target.value)} style={{ width: isMobile ? '100%' : 300, maxWidth: '100%' }} />
           <Button onClick={handleTest} loading={testLoading}>{t('settings.test_email')}</Button>
         </Space>
       </Form>

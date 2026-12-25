@@ -232,7 +232,7 @@ CREATE TABLE model_meta (
     tags TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
     context_length INTEGER NOT NULL DEFAULT 0, icon TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE invocations (
+CREATE TABLE logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     org_id INTEGER NOT NULL, user_id INTEGER, api_key_id INTEGER NOT NULL,
     request_id TEXT NOT NULL UNIQUE, model TEXT NOT NULL,
@@ -252,9 +252,14 @@ CREATE TABLE invocations (
     forward_rule_eid TEXT NOT NULL DEFAULT '', billing_rule_pid TEXT NOT NULL DEFAULT '',
     upstream_cost_ratio NUMERIC NOT NULL DEFAULT 1,
     group_name TEXT NOT NULL DEFAULT '', channel_config_id INTEGER NOT NULL DEFAULT 0,
+    endpoint TEXT NOT NULL DEFAULT '', upstream_url TEXT NOT NULL DEFAULT '',
+    action_type TEXT NOT NULL DEFAULT '', model_mid TEXT NOT NULL DEFAULT '',
+    channel_yid TEXT NOT NULL DEFAULT '', channel_group_aid TEXT NOT NULL DEFAULT '',
+    request_content TEXT NOT NULL DEFAULT '', response_content TEXT NOT NULL DEFAULT '',
+    upstream_req_content TEXT NOT NULL DEFAULT '', billing_detail TEXT NOT NULL DEFAULT '',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
-CREATE TABLE invocations_archive (
+CREATE TABLE logs_archive (
     id INTEGER PRIMARY KEY,
     org_id INTEGER NOT NULL, user_id INTEGER, api_key_id INTEGER NOT NULL DEFAULT 0,
     request_id TEXT NOT NULL UNIQUE, model TEXT NOT NULL,
@@ -274,6 +279,11 @@ CREATE TABLE invocations_archive (
     forward_rule_eid TEXT NOT NULL DEFAULT '', billing_rule_pid TEXT NOT NULL DEFAULT '',
     upstream_cost_ratio NUMERIC NOT NULL DEFAULT 1,
     group_name TEXT NOT NULL DEFAULT '', channel_config_id INTEGER NOT NULL DEFAULT 0,
+    endpoint TEXT NOT NULL DEFAULT '', upstream_url TEXT NOT NULL DEFAULT '',
+    action_type TEXT NOT NULL DEFAULT '', model_mid TEXT NOT NULL DEFAULT '',
+    channel_yid TEXT NOT NULL DEFAULT '', channel_group_aid TEXT NOT NULL DEFAULT '',
+    request_content TEXT NOT NULL DEFAULT '', response_content TEXT NOT NULL DEFAULT '',
+    upstream_req_content TEXT NOT NULL DEFAULT '', billing_detail TEXT NOT NULL DEFAULT '',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     archived_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
@@ -287,17 +297,25 @@ CREATE TABLE IF NOT EXISTS invocation_contents (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE usage_daily_stats (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     stat_date TEXT NOT NULL,
     org_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL DEFAULT 0,
     model TEXT NOT NULL DEFAULT '',
+    api_key_id INTEGER NOT NULL DEFAULT 0,
+    channel_id INTEGER NOT NULL DEFAULT 0,
+    action_type TEXT NOT NULL DEFAULT '',
     request_count INTEGER NOT NULL DEFAULT 0,
     success_count INTEGER NOT NULL DEFAULT 0,
+    fail_count INTEGER NOT NULL DEFAULT 0,
     prompt_tokens INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     cached_tokens INTEGER NOT NULL DEFAULT 0,
     reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
     cost_usd NUMERIC NOT NULL DEFAULT 0,
-    PRIMARY KEY (stat_date, org_id, model)
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (stat_date, org_id, user_id, model, api_key_id, channel_id, action_type)
 );
 `
 

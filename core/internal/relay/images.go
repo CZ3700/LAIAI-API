@@ -59,7 +59,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 
 	inv := &invocation.Invocation{
 		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID,
-		RequestID: newRequestID(), Modality: invocation.ModalityImage,
+		RequestID: newTaskRequestID(), Modality: invocation.ModalityImage,
 	}
 	setClientMeta(inv, c)
 	c.Header("X-Request-Id", inv.RequestID)
@@ -391,10 +391,13 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		inv.BillingRulePID = holdRule.PID
 	}
 	var actual decimal.Decimal
+	var ruleDetail string
+	effDisc := binding.EffectiveDiscount().Mul(groupRatio).Mul(byok)
 	if bRule != nil {
-		actual, _ = computeImageRuleActual(binding, bRule, rawMap, int64(actualN), groupRatio, byok, timeMult)
+		actual, ruleDetail = computeImageRuleActual(binding, bRule, rawMap, int64(actualN), groupRatio, byok, timeMult)
 	} else {
 		actual = price.ImageUSD.Mul(decimal.NewFromInt(int64(actualN))).Mul(groupRatio).Mul(byok).Round(8) // BYOK 费率（0044）
+		ruleDetail = fmt.Sprintf("按张计费 -> (%d张 * %s单价 * %s倍率)", actualN, price.ImageUSD.String(), effDisc.StringFixed(2))
 	}
 	// 预留→实际对账（P0-3）：+(actual-hold) 落到真实 actual 并标记 settled
 	defer func() {
@@ -402,6 +405,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		quotaSettled = true
 	}()
 	reason := fmt.Sprintf("images model=%s n=%d ×%s", model, actualN, groupRatio)
+	billingDetail := pricing.FormatBillingDetail(ruleDetail, effDisc, pricing.DiscountSourceLabel(binding, groupRatio, byok), holdAmount, actual, pricing.CurrencyUnit(r.DB))
 	var overage = decimal.Zero
 	if err := r.DB.Transaction(func(tx *gorm.DB) error {
 		var err error
@@ -416,6 +420,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 
 	inv.CompletionTokens = int64(actualN) // 调用记录里张数记入 completion 槽位（语义：产出单位数）
 	inv.CostUSD = actual
-	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, reason)
+	inv.StatusCode = http.StatusOK
+	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, buildCountUsageJSON(0, int64(actualN)))
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }

@@ -227,7 +227,7 @@ func TestInvocationAcceptanceHTTPFixedRateAndFailureAreExplicit(t *testing.T) {
 	// and every error releases both query slots for later healthy requests.
 	queryName := "test:ui1-aggregate-failure"
 	if err := h.db.Callback().Query().After("gorm:query").Register(queryName, func(tx *gorm.DB) {
-		if strings.Contains(strings.ToUpper(tx.Statement.SQL.String()), "COUNT(*)") && tx.Statement.Table == "invocations" {
+		if strings.Contains(strings.ToUpper(tx.Statement.SQL.String()), "COUNT(*)") && tx.Statement.Table == "logs" {
 			tx.AddError(errors.New("synthetic aggregate read failure"))
 		}
 	}); err != nil {

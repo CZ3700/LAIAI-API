@@ -371,10 +371,7 @@ func (minimaxV2Task) ParseQuery(resp *http.Response) (QueryResult, error) {
 				VideoURL     string `json:"video_url"`
 				LastFrameURL string `json:"last_frame_url"`
 			} `json:"content"`
-			Usage struct {
-				CompletionTokens int64 `json:"completion_tokens"`
-				TotalTokens      int64 `json:"total_tokens"`
-			} `json:"usage"`
+			Usage json.RawMessage `json:"usage"`
 			Error struct {
 				Message string `json:"message"`
 			} `json:"error"`
@@ -401,10 +398,12 @@ func (minimaxV2Task) ParseQuery(resp *http.Response) (QueryResult, error) {
 		case "succeeded", "completed", "success":
 			out.Status = StatusSucceeded
 			out.ResultURL = firstNonEmptyStr(parsed.Task.Content.URL, parsed.Task.Content.VideoURL)
-			out.CompletionTokens = parsed.Task.Usage.CompletionTokens
+			completionTokens, totalTokens := parseTaskUsageCounts(parsed.Task.Usage)
+			out.CompletionTokens = completionTokens
 			if out.CompletionTokens <= 0 {
-				out.CompletionTokens = parsed.Task.Usage.TotalTokens
+				out.CompletionTokens = totalTokens
 			}
+			out.RawUsage = cloneNonEmptyJSONObject(parsed.Task.Usage)
 		case "failed", "cancelled", "canceled", "fail":
 			out.Status = StatusFailed
 		default:
@@ -1062,10 +1061,7 @@ func (openaiVideoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 		Content struct {
 			VideoURL string `json:"video_url"`
 		} `json:"content"`
-		Usage struct {
-			CompletionTokens int64 `json:"completion_tokens"`
-			TotalTokens      int64 `json:"total_tokens"`
-		} `json:"usage"`
+		Usage json.RawMessage `json:"usage"`
 		Error struct {
 			Message string `json:"message"`
 		} `json:"error"`
@@ -1074,12 +1070,14 @@ func (openaiVideoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("openai_video: query parse: %w", err)
 	}
+	completionTokens, totalTokens := parseTaskUsageCounts(parsed.Usage)
 	out := QueryResult{
 		FailReason:       firstNonEmptyStr(parsed.FailReason, parsed.Error.Message),
-		CompletionTokens: parsed.Usage.CompletionTokens,
+		CompletionTokens: completionTokens,
+		RawUsage:         cloneNonEmptyJSONObject(parsed.Usage),
 	}
 	if out.CompletionTokens <= 0 {
-		out.CompletionTokens = parsed.Usage.TotalTokens
+		out.CompletionTokens = totalTokens
 	}
 	switch strings.ToLower(parsed.Status) {
 	case "queued", "pending":

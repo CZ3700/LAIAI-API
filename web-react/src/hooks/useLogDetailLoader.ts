@@ -11,25 +11,40 @@ export type LogDetailFields = {
   plugin_tag?: string | null;
 };
 
+export type LogDetailKey = string | number;
+
+export type LogDetailLoaderOptions = {
+  keyFn?: (record: any) => LogDetailKey;
+  urlFn?: (record: any) => string;
+};
+
 /** 列表展开详情：缓存/去重；刷新清空后对仍展开行自动重拉 detail。 */
-export function useLogDetailLoader(rowIds: number[], detailBasePath = '/logs') {
-  const [detailCache, setDetailCache] = useState<Record<number, LogDetailFields>>({});
-  const [detailLoadingIds, setDetailLoadingIds] = useState<Record<number, boolean>>({});
+export function useLogDetailLoader(rowIds: LogDetailKey[], detailBasePath = '/logs', options?: LogDetailLoaderOptions) {
+  const [detailCache, setDetailCache] = useState<Record<string, LogDetailFields>>({});
+  const [detailLoadingIds, setDetailLoadingIds] = useState<Record<string, boolean>>({});
   const [expandedRowKeys, setExpandedRowKeys] = useState<Key[]>([]);
+
+  const keyFnRef = useRef(options?.keyFn);
+  keyFnRef.current = options?.keyFn;
+  const urlFnRef = useRef(options?.urlFn);
+  urlFnRef.current = options?.urlFn;
+  const urlMapRef = useRef<Record<string, string>>({});
 
   const cacheRef = useRef(detailCache);
   cacheRef.current = detailCache;
-  const inflightRef = useRef(new Set<number>());
+  const inflightRef = useRef(new Set<string>());
   const generationRef = useRef(0);
 
-  const loadLogDetail = useCallback(async (id: number): Promise<LogDetailFields | null> => {
-    if (cacheRef.current[id]) return cacheRef.current[id];
-    if (inflightRef.current.has(id)) return null;
+  const loadLogDetail = useCallback(async (id: LogDetailKey, overrideUrl?: string): Promise<LogDetailFields | null> => {
+    const k = String(id);
+    if (cacheRef.current[k]) return cacheRef.current[k];
+    if (inflightRef.current.has(k)) return null;
     const generation = generationRef.current;
-    inflightRef.current.add(id);
-    setDetailLoadingIds((prev) => ({ ...prev, [id]: true }));
+    inflightRef.current.add(k);
+    setDetailLoadingIds((prev) => ({ ...prev, [k]: true }));
     try {
-      const detail = (await request.get(`${detailBasePath}/${id}/detail`)) as LogDetailFields;
+      const targetUrl = overrideUrl || urlMapRef.current[k] || `${detailBasePath}/${id}/detail`;
+      const detail = (await request.get(targetUrl)) as LogDetailFields;
       if (generation !== generationRef.current) return null;
       const mapped: LogDetailFields = {
         request_content: detail.request_content ?? null,
@@ -40,18 +55,18 @@ export function useLogDetailLoader(rowIds: number[], detailBasePath = '/logs') {
         upstream_request_id: detail.upstream_request_id ?? null,
         plugin_tag: detail.plugin_tag ?? null,
       };
-      cacheRef.current = { ...cacheRef.current, [id]: mapped };
-      setDetailCache((prev) => ({ ...prev, [id]: mapped }));
+      cacheRef.current = { ...cacheRef.current, [k]: mapped };
+      setDetailCache((prev) => ({ ...prev, [k]: mapped }));
       return mapped;
     } catch (e) {
       console.error(e);
       return null;
     } finally {
-      inflightRef.current.delete(id);
+      inflightRef.current.delete(k);
       if (generation === generationRef.current) {
         setDetailLoadingIds((prev) => {
           const next = { ...prev };
-          delete next[id];
+          delete next[k];
           return next;
         });
       }
@@ -67,32 +82,38 @@ export function useLogDetailLoader(rowIds: number[], detailBasePath = '/logs') {
   }, []);
 
   const handleExpand = useCallback(
-    (expanded: boolean, record: { id: number }) => {
+    (expanded: boolean, record: any) => {
+      const rawKey = keyFnRef.current ? keyFnRef.current(record) : record.id;
+      const k = String(rawKey);
+      const url = urlFnRef.current ? urlFnRef.current(record) : undefined;
+      if (url) {
+        urlMapRef.current[k] = url;
+      }
       setExpandedRowKeys((keys) =>
         expanded
-          ? Array.from(new Set([...keys, record.id]))
-          : keys.filter((k) => Number(k) !== record.id),
+          ? Array.from(new Set([...keys, rawKey]))
+          : keys.filter((item) => String(item) !== k),
       );
-      if (expanded) void loadLogDetail(record.id);
+      if (expanded) void loadLogDetail(rawKey, url);
     },
     [loadLogDetail],
   );
 
   useEffect(() => {
-    const idSet = new Set(rowIds);
+    const idSet = new Set(rowIds.map(String));
     setExpandedRowKeys((prev) => {
-      const next = prev.filter((k) => idSet.has(Number(k)));
+      const next = prev.filter((k) => idSet.has(String(k)));
       return next.length === prev.length ? prev : next;
     });
   }, [rowIds]);
 
   useEffect(() => {
-    const idSet = new Set(rowIds);
+    const idSet = new Set(rowIds.map(String));
     for (const key of expandedRowKeys) {
-      const id = Number(key);
-      if (!idSet.has(id)) continue;
-      if (cacheRef.current[id] || inflightRef.current.has(id)) continue;
-      void loadLogDetail(id);
+      const k = String(key);
+      if (!idSet.has(k)) continue;
+      if (cacheRef.current[k] || inflightRef.current.has(k)) continue;
+      void loadLogDetail(k);
     }
   }, [expandedRowKeys, rowIds, loadLogDetail]);
 

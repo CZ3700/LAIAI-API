@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Button, Form, Input, Space, message } from 'antd';
 import { LockOutlined, MailOutlined, SafetyCertificateOutlined } from '@ant-design/icons';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
@@ -18,6 +18,51 @@ export const Login: React.FC = () => {
   const [totpCode, setTotpCode] = useState('');
 
   const from = (location.state as { from?: string } | null)?.from || '/dashboard';
+
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    if (params.get('impersonate') !== '1') return;
+    const handoffKey = params.get('handoff');
+    if (!handoffKey) return;
+    let tok = sessionStorage.getItem(handoffKey);
+    if (!tok) {
+      tok = localStorage.getItem(handoffKey);
+      if (tok) {
+        sessionStorage.setItem(handoffKey, tok);
+        localStorage.removeItem(handoffKey);
+      }
+    }
+    if (!tok) {
+      message.error(t('auth.impersonate_expired', '模拟登录凭证已失效，请重新从后台发起'));
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    setAuth(null, tok, true);
+    request
+      .get('/console/bootstrap')
+      .then((boot: any) => {
+        if (cancelled) return;
+        sessionStorage.removeItem(handoffKey);
+        if (boot?.user) {
+          setAuth(boot.user, tok, true);
+        }
+        message.success(t('auth.impersonate_success', '已切换至模拟登录用户视图（仅当前标签页有效）'));
+        navigate('/dashboard', { replace: true });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          sessionStorage.removeItem(handoffKey);
+          message.error(t('auth.impersonate_failed', '模拟登录会话加载失败'));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [location.search, navigate, setAuth, t]);
 
   const onFinish = async (values: { email: string; password: string }) => {
     setLoading(true);

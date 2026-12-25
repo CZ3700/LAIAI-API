@@ -87,3 +87,18 @@ func TestCreatedTablesTracksDropTable(t *testing.T) {
 		t.Fatalf("CreatedTables = %v, want [b]", got)
 	}
 }
+
+func TestCreatedTablesTracksRenameTable(t *testing.T) {
+	fsys := fstest.MapFS{
+		"0001_init.sql":   {Data: []byte("CREATE TABLE invocations (id INT); CREATE TABLE invocations_archive (id INT); CREATE TABLE temp_old (id INT);")},
+		"0002_rename.sql": {Data: []byte("ALTER TABLE IF EXISTS invocations RENAME TO logs; ALTER TABLE public.invocations_archive RENAME TO logs_archive;")},
+		"0003_drop.sql":   {Data: []byte("DROP TABLE IF EXISTS temp_old;")},
+	}
+	got, err := CreatedTables(fsys)
+	if err != nil {
+		t.Fatalf("CreatedTables: %v", err)
+	}
+	if len(got) != 2 || got[0] != "logs" || got[1] != "logs_archive" {
+		t.Fatalf("CreatedTables = %v, want [logs logs_archive]", got)
+	}
+}

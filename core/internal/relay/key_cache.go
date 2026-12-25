@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -107,5 +108,47 @@ func (r *Relay) prepareGroupRatio(key *identity.APIKey, inv *invocation.Invocati
 	if key == nil {
 		return decimal.NewFromInt(1)
 	}
-	return r.cachedRatioForGroup(key.OrgID, billingGroup, model)
+	baseRatio := r.cachedRatioForGroup(key.OrgID, billingGroup, model)
+	return r.applyUserModelDiscount(key, model, baseRatio)
+}
+
+func (r *Relay) applyUserModelDiscount(key *identity.APIKey, model string, baseRatio decimal.Decimal) decimal.Decimal {
+	if r == nil || r.DB == nil || key == nil || key.UserID == nil || *key.UserID == 0 || model == "" {
+		return baseRatio
+	}
+	var raw string
+	if err := r.DB.Table("users").Select("model_discounts").Where("id = ?", *key.UserID).Scan(&raw).Error; err != nil {
+		return baseRatio
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "{}" {
+		return baseRatio
+	}
+	var discounts map[string]float64
+	if err := json.Unmarshal([]byte(raw), &discounts); err != nil || len(discounts) == 0 {
+		return baseRatio
+	}
+	var b struct {
+		Mid                 string          `gorm:"column:mid"`
+		SiteDiscount        decimal.Decimal `gorm:"column:site_discount"`
+		SiteDiscountEnabled int8            `gorm:"column:site_discount_enabled"`
+	}
+	_ = r.DB.Table("model_rule_bindings").
+		Select("mid, site_discount, site_discount_enabled").
+		Where("model = ?", model).Limit(1).Scan(&b).Error
+	userVal, ok := discounts[model]
+	if !ok && b.Mid != "" {
+		userVal, ok = discounts[b.Mid]
+	}
+	if !ok || userVal <= 0 || userVal > 2 {
+		return baseRatio
+	}
+	eff := decimal.NewFromFloat(userVal)
+	if eff.GreaterThanOrEqual(baseRatio) {
+		eff = baseRatio
+	}
+	if b.SiteDiscountEnabled == 1 && b.SiteDiscount.IsPositive() && eff.LessThan(b.SiteDiscount) {
+		eff = b.SiteDiscount
+	}
+	return eff
 }

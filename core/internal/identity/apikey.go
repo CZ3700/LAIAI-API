@@ -70,6 +70,29 @@ func (APIKey) TableName() string { return "api_keys" }
 // MakeTokenKID 生成 6 位短编号（UID 后 3 位 + 3 位随机数字，对齐 tkeapi make_token_kid）。
 func MakeTokenKID(uid uint64) string {
 	suffix := fmt.Sprintf("%03d", uid%1000)
+	return makeTokenKIDWithSuffix(suffix)
+}
+
+// MakeTokenKIDFromUID derives the 6-digit KID from a string UID (last 3 digits) when present.
+func MakeTokenKIDFromUID(uid string, fallbackID uint64) string {
+	s := strings.TrimSpace(uid)
+	if len(s) >= 3 {
+		tail := s[len(s)-3:]
+		allDigits := true
+		for i := range len(tail) {
+			if tail[i] < '0' || tail[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			return makeTokenKIDWithSuffix(tail)
+		}
+	}
+	return MakeTokenKID(fallbackID)
+}
+
+func makeTokenKIDWithSuffix(suffix string) string {
 	n, err := rand.Int(rand.Reader, big.NewInt(1000))
 	rnd := 0
 	if err == nil {
@@ -275,8 +298,13 @@ func issueKeyTx(tx *gorm.DB, in IssueKeyInput) (string, *APIKey, error) {
 	sum := sha256.Sum256([]byte(plaintext))
 
 	kidOwner := in.OrgID
+	kidOwnerUID := ""
 	if in.UserID != nil && *in.UserID > 0 {
 		kidOwner = *in.UserID
+		var uidRow string
+		if err := tx.Table("users").Select("uid").Where("id = ?", *in.UserID).Scan(&uidRow).Error; err == nil {
+			kidOwnerUID = uidRow
+		}
 	}
 	ha := int8(1)
 	if in.HighAvailability != nil {
@@ -290,7 +318,7 @@ func issueKeyTx(tx *gorm.DB, in IssueKeyInput) (string, *APIKey, error) {
 		UserID:            in.UserID,
 		Name:              cmp.Or(strings.TrimSpace(in.Name), "default"),
 		Prefix:            plaintext[:len(keyPrefix)+7], // 展示用 "sk-laiai-Ab3dEf9"
-		KID:               MakeTokenKID(kidOwner),
+		KID:               MakeTokenKIDFromUID(kidOwnerUID, kidOwner),
 		KeyHash:           hex.EncodeToString(sum[:]),
 		Scopes:            in.Scopes,
 		Status:            StatusActive,
