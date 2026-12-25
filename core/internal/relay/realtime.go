@@ -184,15 +184,36 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 	r.enableChannelIfDisabled(ch)
 	r.resetKeyFailures(credID)
 	if r.Rec != nil {
+		rtPrompt := sess.total.TextInput + sess.total.AudioInput
+		rtCompletion := sess.total.TextOutput + sess.total.AudioOutput
+		rtUsagePayload := map[string]any{
+			"prompt_tokens":     rtPrompt,
+			"completion_tokens": rtCompletion,
+			"total_tokens":      rtPrompt + rtCompletion,
+		}
+		if sess.total.AudioInput > 0 {
+			rtUsagePayload["prompt_tokens_details"] = map[string]any{"audio_tokens": sess.total.AudioInput}
+		}
+		if sess.total.AudioOutput > 0 {
+			rtUsagePayload["completion_tokens_details"] = map[string]any{"audio_tokens": sess.total.AudioOutput}
+		}
+		var rtPending *invocation.InvocationContent
+		if b, err := json.Marshal(map[string]any{"usage": rtUsagePayload}); err == nil {
+			rtPending = &invocation.InvocationContent{
+				RequestID:       sess.reqID,
+				ResponseContent: string(b),
+			}
+		}
 		r.Rec.Record(&invocation.Invocation{
 			OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID,
 			RequestID: sess.reqID, Model: model, Modality: invocation.ModalityRealtime,
 			ChannelID: ch.ID, Provider: ch.Provider,
 			Status: invocation.StatusSuccess, StatusCode: http.StatusOK,
-			PromptTokens:     sess.total.TextInput + sess.total.AudioInput,
-			CompletionTokens: sess.total.TextOutput + sess.total.AudioOutput,
+			PromptTokens:     rtPrompt,
+			CompletionTokens: rtCompletion,
 			CostUSD:          sess.cost, UsageSource: invocation.UsageSourceUpstream,
-			DurationMs: int(r.Now().Sub(t0).Milliseconds()),
+			DurationMs:     int(r.Now().Sub(t0).Milliseconds()),
+			PendingContent: rtPending,
 		})
 	}
 	r.Log.Info("realtime session closed", "req", sess.reqID, "cause", cause,

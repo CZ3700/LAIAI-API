@@ -30,6 +30,8 @@ const { useBreakpoint } = Grid;
 
 interface TaskLog {
   id: number;
+  row_key?: string;
+  record_source?: 'task' | 'invocation';
   log_id?: string;
   user_id: string;
   user_uid?: string;
@@ -39,12 +41,14 @@ interface TaskLog {
   prompt_tokens: number;
   completion_tokens: number;
   cached_tokens: number;
+  reasoning_tokens?: number;
   cost: number;
   latency_ms: number;
   status_code: number;
   error_message: string | null;
   request_content: string | null;
   response_content: string | null;
+  usage_content?: string | null;
   post_response?: string | null;
   billing_detail?: string | null;
   billing_failed?: boolean;
@@ -157,6 +161,45 @@ const fmtJson = (raw: string | null): string => {
   try { return JSON.stringify(JSON.parse(raw), null, 2); } catch { return raw; }
 };
 
+const extractTaskUsageOnlyJson = (raw?: string | null): string | null => {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && parsed.usage && typeof parsed.usage === 'object') {
+      return JSON.stringify({ usage: parsed.usage }, null, 2);
+    }
+    if (parsed && typeof parsed === 'object' && parsed.stage2 && typeof parsed.stage2 === 'object' && parsed.stage2.usage) {
+      return JSON.stringify({ usage: parsed.stage2.usage }, null, 2);
+    }
+  } catch {
+    // ignore malformed JSON
+  }
+  return null;
+};
+
+const buildTaskFallbackUsageJson = (record: TaskLog): string | null => {
+  const promptTokens = Number(record.prompt_tokens ?? 0);
+  const completionTokens = Number(record.completion_tokens ?? 0);
+  const cachedTokens = Number(record.cached_tokens ?? 0);
+  const reasoningTokens = Number(record.reasoning_tokens ?? 0);
+  const isOk = record.status_code >= 200 && record.status_code < 300;
+  if (promptTokens <= 0 && completionTokens <= 0 && cachedTokens <= 0 && reasoningTokens <= 0 && !isOk) {
+    return null;
+  }
+  const usage: Record<string, any> = {
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    total_tokens: promptTokens + completionTokens,
+  };
+  if (cachedTokens > 0) {
+    usage.prompt_tokens_details = { cached_tokens: cachedTokens };
+  }
+  if (reasoningTokens > 0) {
+    usage.completion_tokens_details = { reasoning_tokens: reasoningTokens };
+  }
+  return JSON.stringify({ usage }, null, 2);
+};
+
 // ── 工具函数：提取文本/JSON中的链接 ─────────────────────────────
 const extractUrls = (content: string | null): string[] => {
   if (!content) return [];
@@ -225,7 +268,29 @@ const TaskLogs: React.FC = () => {
   const queryGuardRef = useRef(new QueryGuard());
   const skipNextEffectFetchRef = useRef(false);
   const dragScrollRef = useDragScroll<HTMLDivElement>();
-  const rowIds = useMemo(() => data.map((l) => l.id), [data]);
+  const getTaskRowKey = useCallback((r: TaskLog) => r.row_key || (r.record_source === 'task' ? `task:${r.id}` : `inv:${r.id}`), []);
+  const getTaskDetailUrl = useCallback((r: TaskLog) => {
+    const taskBase = isReadOnlySupport ? '/support/task_logs' : '/task_logs';
+    const invBase = isReadOnlySupport ? '/support/logs' : '/logs';
+    if (r.record_source === 'task' || (!!r.task_id && r.record_source !== 'invocation')) {
+      return `${taskBase}/${encodeURIComponent(r.task_id || String(r.id))}/detail`;
+    }
+    return `${invBase}/${r.id}/detail`;
+  }, [isReadOnlySupport]);
+  const mapTaskActionTypeParam = (raw: string): string => {
+    switch (raw) {
+      case '视觉': return 'vision';
+      case '图片': return 'image';
+      case '视频': return 'video';
+      case '聊天': return 'chat';
+      case '音频': return 'audio';
+      case '向量': return 'embedding';
+      case '排序': return 'rerank';
+      case '其它': return 'other';
+      default: return raw;
+    }
+  };
+  const rowIds = useMemo(() => data.map((l) => getTaskRowKey(l)), [data, getTaskRowKey]);
   const {
     detailCache,
     detailLoadingIds,
@@ -233,7 +298,10 @@ const TaskLogs: React.FC = () => {
     loadLogDetail,
     handleExpand,
     resetDetailCache,
-  } = useLogDetailLoader(rowIds, isReadOnlySupport ? '/support/logs' : '/logs');
+  } = useLogDetailLoader(rowIds, isReadOnlySupport ? '/support/logs' : '/logs', {
+    keyFn: getTaskRowKey,
+    urlFn: getTaskDetailUrl,
+  });
 
   useEffect(() => {
     const guard = queryGuardRef.current;
@@ -260,7 +328,7 @@ const TaskLogs: React.FC = () => {
 
   const handlePreview = async (record: TaskLog) => {
     let urls = (record.preview_urls || []).filter((u) => !!u?.trim());
-    let currentRecord: TaskLog = { ...record, ...detailCache[record.id] };
+    let currentRecord: TaskLog = { ...record, ...detailCache[getTaskRowKey(record)] };
     const resolvedType =
       record.action_type === '图片' || record.action_type === '图像' || record.action_type === 'image' || record.endpoint?.includes('image')
         ? '图片'
@@ -274,9 +342,9 @@ const TaskLogs: React.FC = () => {
       setPreviewOpen(true);
 
       if (!currentRecord.request_content && allowDetails) {
-        void loadLogDetail(record.id).then((detail) => {
+        void loadLogDetail(getTaskRowKey(record), getTaskDetailUrl(record)).then((detail) => {
           if (detail) {
-            setPreviewRecord((prev) => (prev && prev.id === record.id ? { ...prev, ...detail } : prev));
+            setPreviewRecord((prev) => (prev && getTaskRowKey(prev) === getTaskRowKey(record) ? { ...prev, ...detail } : prev));
           }
         });
       }
@@ -284,7 +352,7 @@ const TaskLogs: React.FC = () => {
     }
 
     if (allowDetails) {
-      const detail = await loadLogDetail(record.id);
+      const detail = await loadLogDetail(getTaskRowKey(record), getTaskDetailUrl(record));
       if (detail) {
         currentRecord = { ...record, ...detail };
       }
@@ -316,16 +384,9 @@ const TaskLogs: React.FC = () => {
       const v = form.getFieldsValue();
       const params: any = { page: current, per_page: size };
       if (subTypeFilter) {
-        if (subTypeFilter === '图片') params.action_type = 'image';
-        else if (subTypeFilter === '视频') params.action_type = 'video';
-        else if (subTypeFilter === '聊天') params.action_type = 'chat';
-        else if (subTypeFilter === '其它') params.action_type = 'other';
-        else params.action_type = subTypeFilter;
+        params.action_type = mapTaskActionTypeParam(subTypeFilter);
       } else if (actionTypeFilter && actionTypeFilter !== '全部') {
-        if (actionTypeFilter === '视觉') params.action_type = 'vision';
-        else if (actionTypeFilter === '聊天') params.action_type = 'chat';
-        else if (actionTypeFilter === '其它') params.action_type = 'other';
-        else params.action_type = actionTypeFilter;
+        params.action_type = mapTaskActionTypeParam(actionTypeFilter);
       }
       if (v.model && v.model.trim()) params.model = v.model.trim();
       if (v.search_keyword && v.search_keyword.trim()) params.search_keyword = v.search_keyword.trim();
@@ -392,16 +453,9 @@ const TaskLogs: React.FC = () => {
       const v = form.getFieldsValue();
       const params: any = {};
       if (subTypeFilter) {
-        if (subTypeFilter === '图片') params.action_type = 'image';
-        else if (subTypeFilter === '视频') params.action_type = 'video';
-        else if (subTypeFilter === '聊天') params.action_type = 'chat';
-        else if (subTypeFilter === '其它') params.action_type = 'other';
-        else params.action_type = subTypeFilter;
+        params.action_type = mapTaskActionTypeParam(subTypeFilter);
       } else if (actionTypeFilter && actionTypeFilter !== '全部') {
-        if (actionTypeFilter === '视觉') params.action_type = 'vision';
-        else if (actionTypeFilter === '聊天') params.action_type = 'chat';
-        else if (actionTypeFilter === '其它') params.action_type = 'other';
-        else params.action_type = actionTypeFilter;
+        params.action_type = mapTaskActionTypeParam(actionTypeFilter);
       }
       if (v.model && v.model.trim()) params.model = v.model.trim();
       if (v.search_keyword && v.search_keyword.trim()) params.search_keyword = v.search_keyword.trim();
@@ -446,8 +500,9 @@ const TaskLogs: React.FC = () => {
 
   // ── 展开行：详细信息 ─────────────────────────────────────────
   const expandedRowRender = (record: TaskLog) => {
-    const merged = { ...record, ...detailCache[record.id] };
-    const loadingDetail = !!detailLoadingIds[record.id] && !detailCache[record.id];
+    const rowKey = getTaskRowKey(record);
+    const merged = { ...record, ...detailCache[rowKey] };
+    const loadingDetail = !!detailLoadingIds[rowKey] && !detailCache[rowKey];
     if (loadingDetail) {
       return (
         <div style={{ padding: 24, textAlign: 'center' }}>
@@ -456,6 +511,11 @@ const TaskLogs: React.FC = () => {
       );
     }
     const { cascadeS1TaskId, upstreamTaskId } = parsePluginTagMeta(merged.plugin_tag);
+    const fullRespContent = merged.response_content ? fmtJson(merged.response_content) : null;
+    const extractedUsageContent = merged.usage_content
+      ? fmtJson(merged.usage_content)
+      : (extractTaskUsageOnlyJson(merged.response_content) || buildTaskFallbackUsageJson(merged));
+    const resolvedRespContent = isSuperAdmin ? (fullRespContent || extractedUsageContent) : extractedUsageContent;
     return (
       <div style={{ padding: '8px 0' }}>
         <Descriptions size="small" column={1} bordered
@@ -509,18 +569,22 @@ const TaskLogs: React.FC = () => {
             {record.cost > 0 ? Number(Number(record.cost).toFixed(6)) : '0'}
           </Descriptions.Item>
           {merged.billing_detail && (
-            <Descriptions.Item label={t('logs.billing_detail', '计费明细')}>{fmtJson(merged.billing_detail)}</Descriptions.Item>
+            <Descriptions.Item label={t('logs.billing_detail', '计费明细')}>{merged.billing_detail}</Descriptions.Item>
           )}
           {merged.request_content && (
             <Descriptions.Item label={t('logs.req_params', '请求参数')}>{fmtJson(merged.request_content)}</Descriptions.Item>
           )}
-          {merged.response_content && (
-            <Descriptions.Item label={t('logs.resp_content', '响应内容')}>{fmtJson(merged.response_content)}</Descriptions.Item>
+          {resolvedRespContent && (
+            <Descriptions.Item label={t('logs.resp_content', '响应结果')}>
+              <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-all', fontFamily: 'monospace', fontSize: 12 }}>
+                {resolvedRespContent}
+              </pre>
+            </Descriptions.Item>
           )}
           {merged.post_response && (
             <Descriptions.Item label={t('logs.post_resp_content', 'POST 提交响应')}>{fmtJson(merged.post_response)}</Descriptions.Item>
           )}
-          {!merged.request_content && !merged.response_content && !merged.post_response && (
+          {!merged.request_content && !resolvedRespContent && !merged.post_response && (
             <Descriptions.Item label={t('logs.detail', '详情')}>
               <Text type="secondary">{t('logs.no_context', '该模型未开启「记录上下文」或内容为空')}</Text>
             </Descriptions.Item>
@@ -1039,7 +1103,7 @@ const TaskLogs: React.FC = () => {
         <MobileCardList
           dataSource={data}
           loading={loading}
-          rowKey="id"
+          rowKey={getTaskRowKey}
           compact={true}
           gap={4}
           pagination={listPagination({ current: page, pageSize, total, onChange })}
@@ -1068,7 +1132,7 @@ const TaskLogs: React.FC = () => {
             className="compact-table task-logs-table"
             columns={columns.map((c: any) => c ? { ...c, align: 'center' } : null).filter(Boolean) as any}
             dataSource={data}
-            rowKey="id"
+            rowKey={getTaskRowKey}
             loading={loading}
             expandable={
               allowDetails 

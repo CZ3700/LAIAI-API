@@ -923,7 +923,7 @@ const ModelChannelsDisplay: React.FC = () => {
             size="small"
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
-            style={{ width: 240, borderRadius: 6 }}
+            style={{ width: 240, maxWidth: '100%', borderRadius: 6 }}
             prefix={<Search style={{ width: 14, height: 14, opacity: 0.45 }} />}
           />
 

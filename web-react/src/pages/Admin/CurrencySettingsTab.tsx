@@ -1,12 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Alert, Button, Divider, Form, Input, InputNumber, Radio, Select, Space, Switch, Table, Tag,
+  Alert, Button, Checkbox, Divider, Form, Grid, Input, InputNumber, Radio, Select, Space, Switch, Table, Tag,
   Tooltip, Typography, message,
 } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { useTranslation } from 'react-i18next';
 import request from '../../utils/request';
+import MobileCardList, { MobileCard, CardRow } from '../../components/MobileCardList';
 import type { FxCurrencyConfig } from '../../types';
 
 const { Text } = Typography;
@@ -504,6 +505,8 @@ const CurrencySettingsTab: React.FC<Props> = ({
   };
 
   const savedDefault = String(currency?.default_currency || 'CNY').toUpperCase();
+  const screens = Grid.useBreakpoint();
+  const isMobile = Boolean(screens.xs);
   const watchedDefault: string = Form.useWatch('default_currency', form) || savedDefault;
   const watchedMode: string = Form.useWatch('fx_mode', form) || 'auto';
   const watchedLive: boolean = Form.useWatch('fx_live_enabled', form) === true;
@@ -948,12 +951,12 @@ const CurrencySettingsTab: React.FC<Props> = ({
               message="切换默认货币不会换算现有用户余额与模型价格。保存后会清空手填汇率和加数值，百分比折算保留。"
             />
           )}
-          <Space size={16} style={{ marginBottom: 16 }}>
+          <Space size={16} wrap style={{ marginBottom: 16 }}>
             <Form.Item label={t('settings.currency_symbol', '货币符号')} style={{ margin: 0 }}>
-              <Input value={symbol} disabled style={{ width: 120 }} />
+              <Input value={symbol} disabled style={{ width: isMobile ? 104 : 120 }} />
             </Form.Item>
             <Form.Item label={t('settings.currency_unit', '货币单位')} style={{ margin: 0 }}>
-              <Input value={unit} disabled style={{ width: 120 }} />
+              <Input value={unit} disabled style={{ width: isMobile ? 104 : 120 }} />
             </Form.Item>
           </Space>
           <Form.Item
@@ -1134,6 +1137,85 @@ const CurrencySettingsTab: React.FC<Props> = ({
             </Button>
           </Space>
         </div>
+        {isMobile ? (
+          <div style={{ marginBottom: 24 }}>
+            <MobileCardList
+              rowKey="code"
+              dataSource={rateRows}
+              compact
+              pagination={false}
+              renderCard={(c: FxCatalogItem) => {
+                const mode: RateMode = watchedMap[c.code]?.mode || 'live';
+                const online = onlineRateOf(c.code);
+                const step = rateStep(mode === 'manual' ? (watchedMap[c.code]?.value ?? online) : online);
+                const saved = rateByCode.get(c.code);
+                const siteRate = saved?.site_rate ?? saved?.payment_rate ?? null;
+                const checked = selectedRowKeys.includes(c.code);
+                return (
+                  <MobileCard
+                    compact
+                    title={
+                      <Space size={6}>
+                        <Checkbox
+                          checked={checked}
+                          disabled={defaultChanged}
+                          onChange={(e) => {
+                            setSelectedRowKeys((prev) =>
+                              e.target.checked ? [...prev, c.code] : prev.filter((k) => k !== c.code),
+                            );
+                          }}
+                        />
+                        <CurrencyFlag flag={c.flag} code={c.code} />
+                        <Text strong>{c.code}</Text>
+                        <Text type="secondary" style={{ fontSize: 11 }}>{c.name_zh}</Text>
+                      </Space>
+                    }
+                    extra={
+                      <Form.Item name={['fx_map', c.code, 'display']} valuePropName="checked" noStyle>
+                        <Switch size="small" />
+                      </Form.Item>
+                    }
+                  >
+                    <CardRow compact label="在线汇率">{defaultChanged ? '—' : formatRate(online)}</CardRow>
+                    <CardRow compact label="站点汇率">{defaultChanged ? '—' : formatRate(siteRate)}</CardRow>
+                    <CardRow compact label="汇率规则">
+                      <Form.Item name={['fx_map', c.code, 'mode']} noStyle>
+                        <Select
+                          size="small"
+                          style={{ width: 112 }}
+                          disabled={defaultChanged}
+                          options={RATE_MODE_OPTIONS}
+                          onChange={(next: RateMode) => {
+                            if (next === 'manual') form.setFieldValue(['fx_map', c.code, 'value'], online ?? null);
+                            else if (next === 'percent') form.setFieldValue(['fx_map', c.code, 'value'], 100);
+                            else if (next === 'live') form.setFieldValue(['fx_map', c.code, 'value'], null);
+                            else form.setFieldValue(['fx_map', c.code, 'value'], 0);
+                          }}
+                        />
+                      </Form.Item>
+                    </CardRow>
+                    {mode !== 'live' && (
+                      <CardRow compact label="规则数值">
+                        <Form.Item name={['fx_map', c.code, 'value']} noStyle>
+                          <InputNumber
+                            size="small"
+                            style={{ width: 120 }}
+                            min={mode === 'percent' ? 0.01 : 0}
+                            max={mode === 'percent' ? 1000 : undefined}
+                            step={mode === 'percent' ? 1 : step}
+                            precision={mode === 'percent' ? 2 : stepDecimals(step) + 1}
+                            disabled={defaultChanged}
+                            suffix={mode === 'percent' ? '%' : undefined}
+                          />
+                        </Form.Item>
+                      </CardRow>
+                    )}
+                  </MobileCard>
+                );
+              }}
+            />
+          </div>
+        ) : (
         <Table
           className="fx-rate-table"
           size="small"
@@ -1149,6 +1231,7 @@ const CurrencySettingsTab: React.FC<Props> = ({
           scroll={{ x: 940 }}
           style={{ marginBottom: 24 }}
         />
+        )}
         </>
         ) : (
           <Alert

@@ -39,9 +39,11 @@ func (s *Server) v1FinanceRecharges(c *gin.Context) {
 		Reason        string          `gorm:"column:reason"`
 		CreatedAt     time.Time       `gorm:"column:created_at"`
 		OwnerID       uint64          `gorm:"column:owner_id"`
+		OwnerUID      string          `gorm:"column:owner_uid"`
 		OwnerEmail    string          `gorm:"column:owner_email"`
 		OwnerName     string          `gorm:"column:owner_name"`
 		ReferrerID    uint64          `gorm:"column:referrer_id"`
+		ReferrerUID   string          `gorm:"column:referrer_uid"`
 		ReferrerEmail string          `gorm:"column:referrer_email"`
 		ReferrerName  string          `gorm:"column:referrer_name"`
 	}
@@ -59,13 +61,13 @@ func (s *Server) v1FinanceRecharges(c *gin.Context) {
 	var args []any
 	if kw := strings.TrimSpace(cmp.Or(c.Query("user_id"), c.Query("search"))); kw != "" {
 		pat := "%" + escapeSQLLike(strings.ToLower(kw)) + "%"
-		baseSQL += ` AND (LOWER(COALESCE(u.email, '')) LIKE ? ESCAPE '\' OR LOWER(COALESCE(u.display_name, '')) LIKE ? ESCAPE '\' OR CAST(COALESCE(u.id, 0) AS TEXT) = ? OR LOWER(COALESCE(j.ref_id, '')) LIKE ? ESCAPE '\')`
-		args = append(args, pat, pat, kw, pat)
+		baseSQL += ` AND (LOWER(COALESCE(u.email, '')) LIKE ? ESCAPE '\' OR LOWER(COALESCE(u.display_name, '')) LIKE ? ESCAPE '\' OR COALESCE(u.uid, '') = ? OR CAST(COALESCE(u.id, 0) AS TEXT) = ? OR LOWER(COALESCE(j.ref_id, '')) LIKE ? ESCAPE '\')`
+		args = append(args, pat, pat, kw, kw, pat)
 	}
 	if refKw := strings.TrimSpace(c.Query("referrer")); refKw != "" {
 		refPat := "%" + escapeSQLLike(strings.ToLower(refKw)) + "%"
-		baseSQL += ` AND (LOWER(COALESCE(ref_u.email, '')) LIKE ? ESCAPE '\' OR LOWER(COALESCE(ref_u.display_name, '')) LIKE ? ESCAPE '\' OR CAST(COALESCE(ref_u.id, 0) AS TEXT) = ?)`
-		args = append(args, refPat, refPat, refKw)
+		baseSQL += ` AND (LOWER(COALESCE(ref_u.email, '')) LIKE ? ESCAPE '\' OR LOWER(COALESCE(ref_u.display_name, '')) LIKE ? ESCAPE '\' OR COALESCE(ref_u.uid, '') = ? OR CAST(COALESCE(ref_u.id, 0) AS TEXT) = ?)`
+		args = append(args, refPat, refPat, refKw, refKw)
 	}
 	if rt := strings.TrimSpace(c.Query("recharge_type")); rt != "" {
 		switch rt {
@@ -76,7 +78,7 @@ func (s *Server) v1FinanceRecharges(c *gin.Context) {
 		case "admin_deduct", "admin_override":
 			baseSQL += " AND j.kind = 'debit' AND j.ref_type IN ('admin_debit', 'admin_override')"
 		case "gift":
-			baseSQL += " AND j.kind = 'grant' AND j.ref_type IN ('topup_bonus', 'welcome_grant', 'invite_grant')"
+			baseSQL += " AND j.kind = 'grant' AND j.ref_type IN ('admin_gift', 'topup_bonus', 'welcome_grant', 'invite_grant', 'redemption')"
 		case "ark_video_consume":
 			baseSQL += " AND j.ref_type = 'ark_video_consume'"
 		case "ark_video_refund":
@@ -105,8 +107,8 @@ func (s *Server) v1FinanceRecharges(c *gin.Context) {
 	pageArgs := append(append([]any{}, args...), pageSize, (page-1)*pageSize)
 	rows := make([]ledgerJoinRow, 0)
 	if err := rdb.Raw(`SELECT j.id, a.org_id, j.kind, j.delta, j.ref_type, j.ref_id, j.reason, j.created_at,
-		COALESCE(u.id, 0) AS owner_id, COALESCE(u.email, '') AS owner_email, COALESCE(u.display_name, '') AS owner_name,
-		COALESCE(ref_u.id, 0) AS referrer_id, COALESCE(ref_u.email, '') AS referrer_email, COALESCE(ref_u.display_name, '') AS referrer_name `+
+		COALESCE(u.id, 0) AS owner_id, COALESCE(u.uid, '') AS owner_uid, COALESCE(u.email, '') AS owner_email, COALESCE(u.display_name, '') AS owner_name,
+		COALESCE(ref_u.id, 0) AS referrer_id, COALESCE(ref_u.uid, '') AS referrer_uid, COALESCE(ref_u.email, '') AS referrer_email, COALESCE(ref_u.display_name, '') AS referrer_name `+
 		baseSQL+` ORDER BY j.id DESC LIMIT ? OFFSET ?`, pageArgs...).Scan(&rows).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "query finance recharges failed")
 		return
@@ -120,7 +122,7 @@ func (s *Server) v1FinanceRecharges(c *gin.Context) {
 			"id":            r.ID,
 			"user_id":       strconv.FormatUint(cmp.Or(r.OwnerID, r.OrgID), 10),
 			"username":      cmp.Or(r.OwnerName, r.OwnerEmail, "org#"+strconv.FormatUint(r.OrgID, 10)),
-			"uid":           strconv.FormatUint(cmp.Or(r.OwnerID, r.OrgID), 10),
+			"uid":           cmp.Or(strings.TrimSpace(r.OwnerUID), strconv.FormatUint(cmp.Or(r.OwnerID, r.OrgID), 10)),
 			"amount":        amt,
 			"recharge_type": rt,
 			"order_no":      r.RefID,
@@ -130,7 +132,7 @@ func (s *Server) v1FinanceRecharges(c *gin.Context) {
 			"created_at":    r.CreatedAt.UTC().Format(time.RFC3339),
 		}
 		if r.ReferrerID > 0 {
-			entry["referrer_uid"] = strconv.FormatUint(r.ReferrerID, 10)
+			entry["referrer_uid"] = cmp.Or(strings.TrimSpace(r.ReferrerUID), strconv.FormatUint(r.ReferrerID, 10))
 			entry["referrer_username"] = cmp.Or(r.ReferrerName, r.ReferrerEmail)
 		}
 		out = append(out, entry)
@@ -151,6 +153,12 @@ func mapLedgerKindToRechargeType(kind, refType string, delta decimal.Decimal) st
 		return "ark_video_consume"
 	case "ark_video_refund":
 		return "ark_video_refund"
+	case "redemption":
+		return "redemption"
+	case "redemption_refund":
+		return "redemption_refund"
+	case "admin_gift":
+		return "gift"
 	}
 	switch kind {
 	case ledger.KindCredit:
@@ -192,8 +200,8 @@ func (s *Server) v1FinanceOrders(c *gin.Context) {
 	var args []any
 	if kw := strings.TrimSpace(cmp.Or(c.Query("search"), c.Query("user_id"))); kw != "" {
 		pat := "%" + escapeSQLLike(strings.ToLower(kw)) + "%"
-		baseSQL += ` AND (LOWER(t.order_no) LIKE ? ESCAPE '\' OR LOWER(COALESCE(t.trade_no, '')) LIKE ? ESCAPE '\' OR LOWER(COALESCE(u.email, '')) LIKE ? ESCAPE '\' OR LOWER(COALESCE(u.display_name, '')) LIKE ? ESCAPE '\' OR CAST(COALESCE(u.id, 0) AS TEXT) = ? OR CAST(t.org_id AS TEXT) = ?)`
-		args = append(args, pat, pat, pat, pat, kw, kw)
+		baseSQL += ` AND (LOWER(t.order_no) LIKE ? ESCAPE '\' OR LOWER(COALESCE(t.trade_no, '')) LIKE ? ESCAPE '\' OR LOWER(COALESCE(u.email, '')) LIKE ? ESCAPE '\' OR LOWER(COALESCE(u.display_name, '')) LIKE ? ESCAPE '\' OR COALESCE(u.uid, '') = ? OR CAST(COALESCE(u.id, 0) AS TEXT) = ? OR CAST(t.org_id AS TEXT) = ?)`
+		args = append(args, pat, pat, pat, pat, kw, kw, kw)
 	}
 	if st := strings.TrimSpace(c.Query("status")); st != "" {
 		switch st {
@@ -249,6 +257,7 @@ func (s *Server) v1FinanceOrders(c *gin.Context) {
 		CreatedAt   int64           `gorm:"column:created_at"`
 		PaidAt      int64           `gorm:"column:paid_at"`
 		OwnerID     uint64          `gorm:"column:owner_id"`
+		OwnerUID    string          `gorm:"column:owner_uid"`
 		OwnerEmail  string          `gorm:"column:owner_email"`
 		OwnerName   string          `gorm:"column:owner_name"`
 	}
@@ -256,7 +265,7 @@ func (s *Server) v1FinanceOrders(c *gin.Context) {
 	var rows []orderJoinRow
 	if err := rdb.Raw(`SELECT t.id, t.order_no, t.org_id, t.provider, t.amount_usd, t.pay_amount, t.pay_currency,
 		t.status, t.trade_no, t.created_at, t.paid_at,
-		COALESCE(u.id, 0) AS owner_id, COALESCE(u.email, '') AS owner_email, COALESCE(u.display_name, '') AS owner_name `+
+		COALESCE(u.id, 0) AS owner_id, COALESCE(u.uid, '') AS owner_uid, COALESCE(u.email, '') AS owner_email, COALESCE(u.display_name, '') AS owner_name `+
 		baseSQL+` ORDER BY t.id DESC LIMIT ? OFFSET ?`, pageArgs...).Scan(&rows).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "query orders failed")
 		return
@@ -288,7 +297,7 @@ func (s *Server) v1FinanceOrders(c *gin.Context) {
 			"out_trade_no":   r.OrderNo,
 			"user_id":        strconv.FormatUint(cmp.Or(r.OwnerID, r.OrgID), 10),
 			"username":       cmp.Or(r.OwnerName, r.OwnerEmail, "org#"+strconv.FormatUint(r.OrgID, 10)),
-			"uid":            strconv.FormatUint(cmp.Or(r.OwnerID, r.OrgID), 10),
+			"uid":            cmp.Or(strings.TrimSpace(r.OwnerUID), strconv.FormatUint(cmp.Or(r.OwnerID, r.OrgID), 10)),
 			"payment_method": r.Provider,
 			"amount":         amtF,
 			"fee_amount":     0.0,
@@ -352,18 +361,137 @@ func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 		days = 180
 	}
 
+	today := todayStart
+	todayStr := today.Format("2006-01-02")
 	rangeStartUTC := startDay.UTC()
 	rangeEndUTC := endDay.AddDate(0, 0, 1).UTC()
-	var invRows []invocation.Invocation
-	_ = invocation.WithArchive(rdb).
-		Select("model, api_key_id, org_id, prompt_tokens, completion_tokens, cost_usd, created_at").
-		Where("created_at >= ? AND created_at < ?", rangeStartUTC, rangeEndUTC).
-		Find(&invRows).Error
+
+	type dayAgg struct {
+		requests int64
+		tokens   int64
+		cost     decimal.Decimal
+		recharge decimal.Decimal
+		actTok   int64
+		actUsr   int64
+	}
+	byDay := make(map[string]*dayAgg, days)
+	ensureDay := func(d string) *dayAgg {
+		if g, ok := byDay[d]; ok {
+			return g
+		}
+		g := &dayAgg{}
+		byDay[d] = g
+		return g
+	}
+	modelCount := map[string]int64{}
+	modelCost := map[string]decimal.Decimal{}
+
+	// Dual-track SQL aggregation (never load raw log rows into Go RAM):
+	//   1) Historical days (< today): query usage_daily_stats
+	if startDay.Before(today) {
+		histEnd := endDay.AddDate(0, 0, 1)
+		if today.Before(histEnd) {
+			histEnd = today
+		}
+		histStartStr := startDay.Format("2006-01-02")
+		histEndStr := histEnd.Format("2006-01-02")
+		var histDays []struct {
+			StatDate string          `gorm:"column:stat_date"`
+			Reqs     int64           `gorm:"column:reqs"`
+			Toks     int64           `gorm:"column:toks"`
+			Cost     decimal.Decimal `gorm:"column:cost"`
+			ActTok   int64           `gorm:"column:act_tok"`
+			ActUsr   int64           `gorm:"column:act_usr"`
+		}
+		_ = rdb.Model(&invocation.UsageDailyStat{}).
+			Select(`stat_date, COALESCE(SUM(request_count), 0) AS reqs,
+				COALESCE(SUM(COALESCE(NULLIF(total_tokens, 0), prompt_tokens + completion_tokens)), 0) AS toks,
+				COALESCE(SUM(cost_usd), 0) AS cost,
+				COUNT(DISTINCT NULLIF(api_key_id, 0)) AS act_tok,
+				COUNT(DISTINCT org_id) AS act_usr`).
+			Where("stat_date >= ? AND stat_date < ?", histStartStr, histEndStr).
+			Group("stat_date").
+			Scan(&histDays).Error
+		for _, hd := range histDays {
+			g := ensureDay(hd.StatDate)
+			g.requests += hd.Reqs
+			g.tokens += hd.Toks
+			g.cost = g.cost.Add(hd.Cost)
+			g.actTok = hd.ActTok
+			g.actUsr = hd.ActUsr
+		}
+		if hasDateFilter {
+			var histModels []struct {
+				Model string          `gorm:"column:model"`
+				Cnt   int64           `gorm:"column:cnt"`
+				Cost  decimal.Decimal `gorm:"column:cost"`
+			}
+			_ = rdb.Model(&invocation.UsageDailyStat{}).
+				Select("model, COALESCE(SUM(request_count), 0) AS cnt, COALESCE(SUM(cost_usd), 0) AS cost").
+				Where("stat_date >= ? AND stat_date < ?", histStartStr, histEndStr).
+				Group("model").
+				Scan(&histModels).Error
+			for _, hm := range histModels {
+				modelCount[hm.Model] += hm.Cnt
+				modelCost[hm.Model] = modelCost[hm.Model].Add(hm.Cost)
+			}
+		}
+	}
+
+	//   2) Today (>= today): query hot logs table ONLY
+	if !endDay.Before(today) {
+		var todayRow struct {
+			Reqs   int64           `gorm:"column:reqs"`
+			Toks   int64           `gorm:"column:toks"`
+			Cost   decimal.Decimal `gorm:"column:cost"`
+			ActTok int64           `gorm:"column:act_tok"`
+			ActUsr int64           `gorm:"column:act_usr"`
+		}
+		tEndUTC := today.AddDate(0, 0, 1).UTC()
+		_ = invocation.HotTable(rdb).
+			Select(`COUNT(*) AS reqs,
+				COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS toks,
+				COALESCE(SUM(cost_usd), 0) AS cost,
+				COUNT(DISTINCT NULLIF(api_key_id, 0)) AS act_tok,
+				COUNT(DISTINCT org_id) AS act_usr`).
+			Where("created_at >= ? AND created_at < ?", today.UTC(), tEndUTC).
+			Scan(&todayRow).Error
+		if todayRow.Reqs > 0 {
+			g := ensureDay(todayStr)
+			g.requests += todayRow.Reqs
+			g.tokens += todayRow.Toks
+			g.cost = g.cost.Add(todayRow.Cost)
+			g.actTok = todayRow.ActTok
+			g.actUsr = todayRow.ActUsr
+		}
+		if hasDateFilter {
+			var tModels []struct {
+				Model string          `gorm:"column:model"`
+				Cnt   int64           `gorm:"column:cnt"`
+				Cost  decimal.Decimal `gorm:"column:cost"`
+			}
+			_ = invocation.HotTable(rdb).
+				Select("model, COUNT(*) AS cnt, COALESCE(SUM(cost_usd), 0) AS cost").
+				Where("created_at >= ? AND created_at < ?", today.UTC(), tEndUTC).
+				Group("model").
+				Scan(&tModels).Error
+			for _, tm := range tModels {
+				modelCount[tm.Model] += tm.Cnt
+				modelCost[tm.Model] = modelCost[tm.Model].Add(tm.Cost)
+			}
+		}
+	}
 
 	var topups []TopupOrder
 	_ = rdb.Model(&TopupOrder{}).
+		Select("paid_at, amount_usd").
 		Where("status = ? AND paid_at >= ? AND paid_at < ?", topupPaid, rangeStartUTC.Unix(), rangeEndUTC.Unix()).
 		Find(&topups).Error
+	for _, tp := range topups {
+		d := time.Unix(tp.PaidAt, 0).In(loc).Format("2006-01-02")
+		g := ensureDay(d)
+		g.recharge = g.recharge.Add(tp.AmountUSD)
+	}
 
 	var totalUsers int64
 	_ = rdb.Model(&identity.User{}).Count(&totalUsers).Error
@@ -371,59 +499,34 @@ func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 	_ = rdb.Model(&ledger.Account{}).Where("type = ?", ledger.AccountUserCredit).
 		Select("COALESCE(SUM(posted_balance), 0)").Scan(&retainedTotal).Error
 
-	type dayAgg struct {
-		requests  int64
-		tokens    int64
-		cost      decimal.Decimal
-		recharge  decimal.Decimal
-		tokensSet map[uint64]struct{}
-		orgsSet   map[uint64]struct{}
-	}
-	byDay := make(map[string]*dayAgg, days)
-	ensureDay := func(d string) *dayAgg {
-		if g, ok := byDay[d]; ok {
-			return g
-		}
-		g := &dayAgg{tokensSet: map[uint64]struct{}{}, orgsSet: map[uint64]struct{}{}}
-		byDay[d] = g
-		return g
-	}
-	modelCount := map[string]int64{}
-	modelCost := map[string]decimal.Decimal{}
-	for _, inv := range invRows {
-		d := inv.CreatedAt.In(loc).Format("2006-01-02")
-		g := ensureDay(d)
-		g.requests++
-		g.tokens += inv.PromptTokens + inv.CompletionTokens
-		g.cost = g.cost.Add(inv.CostUSD)
-		if inv.APIKeyID > 0 {
-			g.tokensSet[inv.APIKeyID] = struct{}{}
-		}
-		g.orgsSet[inv.OrgID] = struct{}{}
-		modelCount[inv.Model]++
-		modelCost[inv.Model] = modelCost[inv.Model].Add(inv.CostUSD)
-	}
-	for _, tp := range topups {
-		d := time.Unix(tp.PaidAt, 0).In(loc).Format("2006-01-02")
-		g := ensureDay(d)
-		g.recharge = g.recharge.Add(tp.AmountUSD)
-	}
-
 	if !hasDateFilter {
-		var allRows []struct {
-			Model     string
-			Count     int64
-			TotalCost decimal.Decimal
+		var allHist []struct {
+			Model     string          `gorm:"column:model"`
+			Count     int64           `gorm:"column:count"`
+			TotalCost decimal.Decimal `gorm:"column:total_cost"`
 		}
-		_ = invocation.WithArchive(rdb).
-			Select("model, COUNT(*) AS count, COALESCE(SUM(cost_usd), 0) AS total_cost").
+		_ = rdb.Model(&invocation.UsageDailyStat{}).
+			Select("model, COALESCE(SUM(request_count), 0) AS count, COALESCE(SUM(cost_usd), 0) AS total_cost").
+			Where("stat_date < ?", todayStr).
 			Group("model").
-			Scan(&allRows).Error
-		modelCount = make(map[string]int64, len(allRows))
-		modelCost = make(map[string]decimal.Decimal, len(allRows))
-		for _, r := range allRows {
-			modelCount[r.Model] = r.Count
-			modelCost[r.Model] = r.TotalCost
+			Scan(&allHist).Error
+		for _, r := range allHist {
+			modelCount[r.Model] += r.Count
+			modelCost[r.Model] = modelCost[r.Model].Add(r.TotalCost)
+		}
+		var allToday []struct {
+			Model     string          `gorm:"column:model"`
+			Count     int64           `gorm:"column:count"`
+			TotalCost decimal.Decimal `gorm:"column:total_cost"`
+		}
+		_ = invocation.HotTable(rdb).
+			Select("model, COUNT(*) AS count, COALESCE(SUM(cost_usd), 0) AS total_cost").
+			Where("created_at >= ?", today.UTC()).
+			Group("model").
+			Scan(&allToday).Error
+		for _, r := range allToday {
+			modelCount[r.Model] += r.Count
+			modelCost[r.Model] = modelCost[r.Model].Add(r.TotalCost)
 		}
 	}
 
@@ -437,8 +540,8 @@ func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 		if g != nil {
 			reqs = g.requests
 			toks = g.tokens
-			actTok = int64(len(g.tokensSet))
-			actUsr = int64(len(g.orgsSet))
+			actTok = g.actTok
+			actUsr = g.actUsr
 			costF, _ = g.cost.Float64()
 			rechF, _ = g.recharge.Float64()
 		}

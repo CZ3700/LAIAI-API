@@ -9,7 +9,7 @@ import { useTranslation } from 'react-i18next';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import ReactQuill from 'react-quill-new';
 import 'react-quill-new/dist/quill.snow.css';
-import request from '../../utils/request';
+import request, { coreApi } from '../../utils/request';
 import useSettingsStore from '../../store/settings';
 import { enterFreshSetup } from '../../utils/freshSetup';
 import { toCalendarDateParam } from '../../utils/dateRangeParams';
@@ -318,6 +318,8 @@ const Settings: React.FC = () => {
   const [dbInfo, setDbInfo] = useState<any>(null);
   const [dbInfoLoading, setDbInfoLoading] = useState(false);
   const [dbInfoError, setDbInfoError] = useState<string | null>(null);
+  const [logStats, setLogStats] = useState<any>(null);
+  const [logStatsLoading, setLogStatsLoading] = useState(false);
 
   const [securityIpModalConfig, setSecurityIpModalConfig] = useState<{
     open: boolean;
@@ -396,11 +398,33 @@ const Settings: React.FC = () => {
       setMaintaining(true);
       const res = await (request.post('/settings/cron/trigger-maintenance') as any);
       message.success(res?.message || '系统日常维护任务已在后台触发执行');
+      void fetchLogStats();
     } catch (err: any) {
       message.error(err?.message || '触发系统日常维护任务失败');
     } finally {
       setMaintaining(false);
     }
+  };
+
+  const fetchLogStats = async () => {
+    setLogStatsLoading(true);
+    try {
+      const r = await (coreApi.get('/admin/log-stats') as any);
+      setLogStats(r);
+    } catch {
+      setLogStats(null);
+    } finally {
+      setLogStatsLoading(false);
+    }
+  };
+
+  const formatBytes = (bytes?: number) => {
+    const n = Number(bytes || 0);
+    if (n <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const idx = Math.min(Math.floor(Math.log(n) / Math.log(1024)), units.length - 1);
+    const val = n / Math.pow(1024, idx);
+    return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(2)} ${units[idx]}`;
   };
 
   const closeResetModal = () => {
@@ -500,6 +524,9 @@ const Settings: React.FC = () => {
   useEffect(() => {
     if (tab === 'database' && dbSubTab === 'db') {
       void fetchDbInfo();
+    }
+    if (tab === 'database' && dbSubTab === 'cleanup') {
+      void fetchLogStats();
     }
   }, [tab, dbSubTab]);
 
@@ -637,7 +664,7 @@ const Settings: React.FC = () => {
         },
         log_cleanup: {
           log_retention_days: log_cleanup?.log_retention_days ?? 30,
-          log_row_retention_days: log_cleanup?.log_row_retention_days ?? 0,
+          log_row_retention_days: log_cleanup?.log_row_retention_days ?? 90,
           error_log_retention_days: log_cleanup?.error_log_retention_days ?? 0,
           daily_stats_hour: log_cleanup?.daily_stats_hour ?? 1,
           daily_stats_minute: log_cleanup?.daily_stats_minute ?? 0,
@@ -1036,7 +1063,7 @@ const Settings: React.FC = () => {
             )}
             <Form.Item label="默认语言" name="default_language" style={{ marginBottom: 0 }}>
               <Select
-                style={{ width: 220 }}
+                style={{ width: 220, maxWidth: '100%' }}
                 options={defaultLangOptions}
                 onChange={(code: string) => {
                   if (!enableMultilingual) {
@@ -1068,7 +1095,7 @@ const Settings: React.FC = () => {
         }
       >
         <Select
-          style={{ width: 320 }}
+          style={{ width: 320, maxWidth: '100%' }}
           showSearch
           placeholder="请选择站点运营时区（IANA）"
           options={timezoneOptions}
@@ -1095,7 +1122,7 @@ const Settings: React.FC = () => {
         }
       >
         <Select
-          style={{ width: 320 }}
+          style={{ width: 320, maxWidth: '100%' }}
           showSearch
           placeholder="请选择管理后台展示时区（IANA）"
           options={timezoneOptions}
@@ -1633,18 +1660,18 @@ const Settings: React.FC = () => {
             {(fields, { add, remove }) => (
               <>
                 <div style={{ display: 'flex', gap: 8, marginBottom: 4, paddingRight: 32 }}>
-                  <Text type="secondary" style={{ fontSize: 12, width: 160 }}>可用额低于（{currencyUnit}）</Text>
-                  <Text type="secondary" style={{ fontSize: 12, width: 180 }}>最大未完成路数</Text>
+                  <Text type="secondary" style={{ fontSize: 12, flex: '1 1 0', maxWidth: 160 }}>可用额低于（{currencyUnit}）</Text>
+                  <Text type="secondary" style={{ fontSize: 12, flex: '1 1 0', maxWidth: 180 }}>最大未完成路数</Text>
                 </div>
                 {fields.map((field) => (
                   <div key={field.key} style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginBottom: 6 }}>
-                    <Form.Item {...field} name={[field.name, 'max_available']} style={{ marginBottom: 0, width: 160 }}>
+                    <Form.Item {...field} name={[field.name, 'max_available']} style={{ marginBottom: 0, flex: '1 1 0', maxWidth: 160, minWidth: 0 }}>
                       <InputNumber min={0} step={1} style={{ width: '100%' }} placeholder="其余则留空" />
                     </Form.Item>
                     <Form.Item
                       {...field}
                       name={[field.name, 'max_inflight']}
-                      style={{ marginBottom: 0, width: 180 }}
+                      style={{ marginBottom: 0, flex: '1 1 0', maxWidth: 180, minWidth: 0 }}
                       rules={[{ required: true, message: '必填' }]}
                     >
                       <InputNumber min={0} step={1} style={{ width: '100%' }} placeholder="0=不限制" />
@@ -2279,6 +2306,39 @@ const Settings: React.FC = () => {
         message="日志清理只清空请求/响应大字段；行归档将超期行迁入 logs_archive；错误日志清理彻底删除超期已结案的错误记录（排除进行中 0 与正常 200 记录）。定时任务执行时间与巡检周期可在下方按业务高峰期自定义与错峰调度。"
       />
 
+      <div style={{ marginBottom: 16 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+          <Text strong style={{ fontSize: 13 }}>日志表容量与行数概览</Text>
+          <Button size="small" loading={logStatsLoading} onClick={() => void fetchLogStats()}>
+            刷新统计
+          </Button>
+        </div>
+        <Spin spinning={logStatsLoading && !logStats}>
+          <Row gutter={[12, 12]}>
+            {[
+              { key: 'logs', title: '在线日志 (logs)', item: logStats?.logs },
+              { key: 'logs_archive', title: '冷归档 (logs_archive)', item: logStats?.logs_archive },
+              { key: 'usage_daily_stats', title: '7维日汇总 (usage_daily_stats)', item: logStats?.usage_daily_stats },
+              { key: 'invocation_contents', title: '历史大文本 (invocation_contents)', item: logStats?.invocation_contents },
+            ].map((card) => (
+              <Col key={card.key} xs={12} sm={6}>
+                <Card size="small" style={{ borderRadius: 8 }} styles={{ body: { padding: '10px 12px' } }}>
+                  <Text type="secondary" style={{ fontSize: 11, display: 'block' }} ellipsis>
+                    {card.title}
+                  </Text>
+                  <div style={{ fontSize: 18, fontWeight: 600, fontFamily: 'ui-monospace, monospace', marginTop: 2 }}>
+                    {card.item ? Number(card.item.total || 0).toLocaleString() : '—'}
+                  </div>
+                  <Text type="secondary" style={{ fontSize: 11 }}>
+                    占用 {card.item ? formatBytes(card.item.size_bytes) : '—'}
+                  </Text>
+                </Card>
+              </Col>
+            ))}
+          </Row>
+        </Spin>
+      </div>
+
       <div style={{ marginBottom: 12 }}>
         <Text strong style={{ fontSize: 13, display: 'block', marginBottom: 4 }}>数据与日志保留策略</Text>
         <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
@@ -2300,9 +2360,9 @@ const Settings: React.FC = () => {
           <Form.Item
             label="日志行归档天数"
             name={['log_cleanup', 'log_row_retention_days']}
-            extra={<Text type="secondary">0 不归档，建议 90</Text>}
+            extra={<Text type="secondary">0 不归档，默认 90</Text>}
           >
-            <InputNumber min={0} max={3650} style={{ width: '100%' }} addonAfter="天" placeholder="0" />
+            <InputNumber min={0} max={3650} style={{ width: '100%' }} addonAfter="天" placeholder="90" />
           </Form.Item>
         </Col>
         <Col xs={24} sm={8}>
@@ -2392,7 +2452,7 @@ const Settings: React.FC = () => {
         </Text>
         <Space wrap>
           <DatePicker.RangePicker
-            style={{ width: 260 }}
+            style={{ width: 260, maxWidth: '100%' }}
             value={syncDates}
             onChange={(val) => setSyncDates(val ? [val[0], val[1]] : [null, null])}
             disabledDate={(current) => current && current > dayjs().endOf('day')}

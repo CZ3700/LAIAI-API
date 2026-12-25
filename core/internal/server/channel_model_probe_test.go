@@ -16,6 +16,7 @@ import (
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"github.com/laiai/laiai-next/core/internal/server/v1compat"
+	"github.com/laiai/laiai-next/core/internal/task"
 	"github.com/shopspring/decimal"
 )
 
@@ -1090,14 +1091,25 @@ func TestEnableLogContentRecordsOnProbeAndRelayAndDetailPermissions(t *testing.T
 	if wDetOff.Code != http.StatusOK {
 		t.Fatalf("detail(off) = %d body=%v", wDetOff.Code, detOffOut)
 	}
-	for _, k := range []string{"request_content", "response_content", "upstream_req_content"} {
+	for _, k := range []string{"request_content", "upstream_req_content"} {
 		if v, exists := detOffOut[k]; exists && v != "" {
 			t.Fatalf("expected %s empty when enable_log_content=0, got %v", k, v)
 		}
 	}
+	if respOff, _ := detOffOut["response_content"].(string); !strings.Contains(respOff, `"usage"`) || strings.Contains(respOff, "sync-hello") {
+		t.Fatalf("expected usage-only response_content when enable_log_content=0, got %q", respOff)
+	}
+	if billOff, _ := detOffOut["billing_detail"].(string); !strings.Contains(billOff, "计算过程:") {
+		t.Fatalf("expected billing_detail formula when enable_log_content=0, got %q", billOff)
+	}
 
-	// 2. Toggle enable_log_content=1 and invalidate relay billing rule cache.
-	if err := db.Model(&pricing.ModelRuleBinding{}).Where("model = ?", modelID).Update("enable_log_content", 1).Error; err != nil {
+	// 2. Toggle enable_log_content=1 + global_discount=0.68 and invalidate relay billing rule cache.
+	db.Exec("INSERT OR REPLACE INTO ext_settings (name, value) VALUES ('currency_display_enabled', 'true')")
+	if err := db.Model(&pricing.ModelRuleBinding{}).Where("model = ?", modelID).Updates(map[string]any{
+		"enable_log_content":      1,
+		"global_discount_enabled": 1,
+		"global_discount":         decimal.RequireFromString("0.68"),
+	}).Error; err != nil {
 		t.Fatalf("enable_log_content update: %v", err)
 	}
 	f.srv.relay.InvalidateCache(relay.KindBillingRule, modelID)
@@ -1186,6 +1198,13 @@ func TestEnableLogContentRecordsOnProbeAndRelayAndDetailPermissions(t *testing.T
 		!strings.Contains(admSyncDet["upstream_req_content"].(string), "relay-sync-msg") {
 		t.Fatalf("unexpected admin sync detail: %+v", admSyncDet)
 	}
+	syncBill, _ := admSyncDet["billing_detail"].(string)
+	if !strings.Contains(syncBill, "计算过程: Token 计费 ->") ||
+		!strings.Contains(syncBill, "0.68倍率(全站折扣)") ||
+		!strings.Contains(syncBill, "[预扣结算] 已预扣 ") ||
+		!strings.Contains(syncBill, "实际消费 ") {
+		t.Fatalf("unexpected formal relay billing_detail: %q", syncBill)
+	}
 	_, admStreamDet := f.do(t, http.MethodGet, "/api/v1/logs/"+strconv.FormatUint(streamInv.ID, 10)+"/detail", adminTok, nil)
 	if !strings.Contains(admStreamDet["request_content"].(string), "relay-stream-msg") ||
 		!strings.Contains(admStreamDet["response_content"].(string), "stream-hello") ||
@@ -1194,14 +1213,15 @@ func TestEnableLogContentRecordsOnProbeAndRelayAndDetailPermissions(t *testing.T
 		t.Fatalf("unexpected admin stream detail: %+v", admStreamDet)
 	}
 
-	// Tenant owner sees request_content & response_content, but NOT upstream_req_content.
+	// Tenant owner (non-superadmin) sees request_content and usage-only response_content, NOT raw upstream body or upstream_req_content.
 	wTenantDet, tenantDet := f.do(t, http.MethodGet, "/api/v1/logs/"+strconv.FormatUint(syncInv.ID, 10)+"/detail", sessionToken, nil)
 	if wTenantDet.Code != http.StatusOK {
 		t.Fatalf("tenant detail = %d body=%v", wTenantDet.Code, tenantDet)
 	}
 	if !strings.Contains(tenantDet["request_content"].(string), "relay-sync-msg") ||
-		!strings.Contains(tenantDet["response_content"].(string), "sync-hello") {
-		t.Fatalf("expected tenant request/response content, got %+v", tenantDet)
+		!strings.Contains(tenantDet["response_content"].(string), `"usage"`) ||
+		strings.Contains(tenantDet["response_content"].(string), "sync-hello") {
+		t.Fatalf("expected tenant request_content and usage-only response_content, got %+v", tenantDet)
 	}
 	if _, hasUp := tenantDet["upstream_req_content"]; hasUp {
 		t.Fatalf("tenant owner must NOT see upstream_req_content: %+v", tenantDet)
@@ -1341,5 +1361,285 @@ func TestVideoProbe720pAndArkCustomBodyNormalization(t *testing.T) {
 	}
 	if lastBody["resolution"] != "1080p" {
 		t.Fatalf("video_1080p resolution = %v, want 1080p", lastBody["resolution"])
+	}
+}
+
+func TestUsageAlwaysVisibleInLogsAndTaskLogsWhenLogContentDisabled(t *testing.T) {
+	f, db, _, sessionToken, apiKey := setupStage2Server(t)
+	db.Exec("INSERT OR REPLACE INTO ext_settings (name, value) VALUES ('advanced_custom_allow_private', 'true')")
+
+	f.do(t, http.MethodPost, "/api/auth/register", "", map[string]string{"email": "usageonly@test.com", "password": "longenough1"})
+	if err := db.Model(&identity.User{}).Where("email_canonical = ?", "usageonly@test.com").Update("role", identity.PlatRoleSuperadmin).Error; err != nil {
+		t.Fatalf("promote superadmin: %v", err)
+	}
+	_, adminLogin := f.do(t, http.MethodPost, "/api/auth/login", "", map[string]string{"email": "usageonly@test.com", "password": "longenough1"})
+	adminTok, _ := adminLogin["token"].(string)
+
+	bRule := pricing.BillingRule{
+		PID:            "bill-usage-only",
+		Name:           "Usage Only Chat",
+		BillingType:    pricing.BillingTypeTokens,
+		BillingRule:    "standard",
+		PromptRate:     decimal.NewFromInt(1),
+		CompletionRate: decimal.NewFromInt(2),
+		IsActive:       1,
+	}
+	if err := db.Create(&bRule).Error; err != nil {
+		t.Fatalf("create billing rule: %v", err)
+	}
+	const modelID = "usage-only-test-model"
+	binding := pricing.ModelRuleBinding{
+		Model:            modelID,
+		DisplayName:      modelID,
+		Mid:              "m-usage-only-1",
+		UID:              9920,
+		BillingRuleID:    bRule.ID,
+		EnableLogContent: 0,
+		IsListed:         1,
+		IsActive:         1,
+		SiteDiscount:     decimal.NewFromInt(1),
+		GlobalDiscount:   decimal.NewFromInt(1),
+	}
+	if err := db.Create(&binding).Error; err != nil {
+		t.Fatalf("create binding: %v", err)
+	}
+
+	largePadding := strings.Repeat("p", 300*1024)
+	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req["stream"] == true {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"id\":\"cmpl-s-off\",\"model\":\"" + modelID + "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"stream-secret-" + largePadding + "\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"id\":\"cmpl-s-off\",\"model\":\"" + modelID + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"cmpl-off","object":"chat.completion","model":"` + modelID + `","choices":[{"index":0,"message":{"role":"assistant","content":"sync-secret"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":6,"total_tokens":18}}`))
+	}))
+	defer mockUp.Close()
+	f.srv.upstreamHTTP = mockUp.Client()
+
+	wCh, chOut := f.do(t, http.MethodPost, "/api/v1/channels", adminTok, map[string]any{
+		"name":          "usageonly-ch",
+		"provider_type": "openai",
+		"base_url":      mockUp.URL + "/v1",
+		"api_key":       "sk-usageonly",
+		"models":        []string{modelID},
+		"status":        1,
+	})
+	if wCh.Code != http.StatusCreated {
+		t.Fatalf("create channel = %d body=%v", wCh.Code, chOut)
+	}
+	f.srv.relay.InvalidateCache(relay.KindChannel, "")
+
+	wSync := doAPIKeyReq(t, f, http.MethodPost, "/v1/chat/completions", "Authorization", "Bearer "+apiKey, map[string]any{
+		"model":    modelID,
+		"messages": []map[string]any{{"role": "user", "content": "hidden-sync-prompt"}},
+	})
+	if wSync.Code != http.StatusOK {
+		t.Fatalf("relay sync = %d body=%s", wSync.Code, wSync.Body.String())
+	}
+	syncReqID := wSync.Header().Get("X-Request-Id")
+
+	wStream := doAPIKeyReq(t, f, http.MethodPost, "/v1/chat/completions", "Authorization", "Bearer "+apiKey, map[string]any{
+		"model":    modelID,
+		"stream":   true,
+		"messages": []map[string]any{{"role": "user", "content": "hidden-stream-prompt"}},
+	})
+	if wStream.Code != http.StatusOK {
+		t.Fatalf("relay stream = %d body=%s", wStream.Code, wStream.Body.String())
+	}
+	streamReqID := wStream.Header().Get("X-Request-Id")
+
+	f.srv.relay.Rec.Close()
+
+	var syncInv, streamInv invocation.Invocation
+	if err := db.Where("request_id = ?", syncReqID).First(&syncInv).Error; err != nil {
+		t.Fatalf("query sync inv: %v", err)
+	}
+	if err := db.Where("request_id = ?", streamReqID).First(&streamInv).Error; err != nil {
+		t.Fatalf("query stream inv: %v", err)
+	}
+
+	// List endpoint remains slim.
+	wList, listOut := f.do(t, http.MethodGet, "/api/v1/logs?log_id="+syncReqID, adminTok, nil)
+	if wList.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/logs = %d body=%v", wList.Code, listOut)
+	}
+	row0 := listOut["data"].([]any)[0].(map[string]any)
+	for _, k := range []string{"request_content", "response_content", "upstream_req_content"} {
+		if _, exists := row0[k]; exists {
+			t.Fatalf("list endpoint must not expose %s", k)
+		}
+	}
+
+	// Sync & >256KiB stream detail: request/upstream_req remain empty when enable_log_content=0;
+	// superadmin receives full sanitized upstream response_content, non-superadmin receives usage only.
+	for _, tc := range []struct {
+		name             string
+		inv              invocation.Invocation
+		tok              string
+		want             string
+		deny             string
+		isSuperAdmin     bool
+		expectUsageInRaw bool
+	}{
+		{"sync-admin", syncInv, adminTok, `"prompt_tokens":12`, "sync-secret", true, true},
+		{"sync-tenant", syncInv, sessionToken, `"completion_tokens":6`, "sync-secret", false, true},
+		{"stream-admin", streamInv, adminTok, `"prompt_tokens":10`, "stream-secret", true, false},
+		{"stream-tenant", streamInv, sessionToken, `"completion_tokens":4`, "stream-secret", false, true},
+	} {
+		wDet, detOut := f.do(t, http.MethodGet, "/api/v1/logs/"+strconv.FormatUint(tc.inv.ID, 10)+"/detail", tc.tok, nil)
+		if wDet.Code != http.StatusOK {
+			t.Fatalf("%s detail = %d body=%v", tc.name, wDet.Code, detOut)
+		}
+		for _, k := range []string{"request_content", "upstream_req_content"} {
+			if v, exists := detOut[k]; exists && v != "" {
+				t.Fatalf("%s expected %s empty, got %v", tc.name, k, v)
+			}
+		}
+		respStr, _ := detOut["response_content"].(string)
+		if tc.isSuperAdmin {
+			if !strings.Contains(respStr, tc.deny) || (tc.expectUsageInRaw && (!strings.Contains(respStr, `"usage"`) || !strings.Contains(respStr, tc.want))) {
+				t.Fatalf("%s superadmin response_content should keep actual upstream body: %q", tc.name, respStr)
+			}
+		} else {
+			if !strings.Contains(respStr, `"usage"`) || !strings.Contains(respStr, tc.want) || strings.Contains(respStr, tc.deny) {
+				t.Fatalf("%s non-superadmin response_content should expose usage only: %q", tc.name, respStr)
+			}
+		}
+		usageStr, _ := detOut["usage_content"].(string)
+		if !strings.Contains(usageStr, `"usage"`) || !strings.Contains(usageStr, tc.want) || strings.Contains(usageStr, tc.deny) {
+			t.Fatalf("%s unexpected usage_content: %q", tc.name, usageStr)
+		}
+	}
+
+	// Historical invocation row with NO invocation_contents row still exposes fallback usage.
+	histInv := invocation.Invocation{
+		OrgID:            syncInv.OrgID,
+		UserID:           syncInv.UserID,
+		APIKeyID:         syncInv.APIKeyID,
+		RequestID:        "hist-no-content-1",
+		Model:            modelID,
+		Modality:         invocation.ModalityChat,
+		Status:           invocation.StatusSuccess,
+		StatusCode:       http.StatusOK,
+		PromptTokens:     100,
+		CompletionTokens: 25,
+		CachedTokens:     40,
+		ReasoningTokens:  10,
+	}
+	if err := db.Create(&histInv).Error; err != nil {
+		t.Fatalf("create hist inv: %v", err)
+	}
+	wHist, histOut := f.do(t, http.MethodGet, "/api/v1/logs/"+strconv.FormatUint(histInv.ID, 10)+"/detail", adminTok, nil)
+	if wHist.Code != http.StatusOK {
+		t.Fatalf("hist detail = %d body=%v", wHist.Code, histOut)
+	}
+	histResp, _ := histOut["response_content"].(string)
+	for _, needle := range []string{`"usage"`, `"prompt_tokens":100`, `"completion_tokens":25`, `"total_tokens":125`, `"cached_tokens":40`, `"reasoning_tokens":10`} {
+		if !strings.Contains(histResp, needle) {
+			t.Fatalf("hist detail missing %s in response_content=%q", needle, histResp)
+		}
+	}
+
+	// Async task rows expose usage in both list and detail (with or without invocation_contents).
+	now := time.Now().UTC()
+	taskNoContent := task.Task{
+		TaskID:       "tsk-no-content-1",
+		OrgID:        syncInv.OrgID,
+		UserID:       syncInv.UserID,
+		APIKeyID:     syncInv.APIKeyID,
+		Model:        "seedance-test",
+		Modality:     "video",
+		Provider:     "volcengine",
+		Status:       task.StatusSucceeded,
+		ResultURL:    "https://example.com/v1.mp4",
+		EstTokens:    500,
+		ActualTokens: 320,
+		SubmittedAt:  now,
+		FinishedAt:   &now,
+	}
+	taskWithoutUsageContent := task.Task{
+		TaskID:       "tsk-partial-content-1",
+		OrgID:        syncInv.OrgID,
+		UserID:       syncInv.UserID,
+		APIKeyID:     syncInv.APIKeyID,
+		Model:        "seedance-test",
+		Modality:     "video",
+		Provider:     "volcengine",
+		Status:       task.StatusSucceeded,
+		ResultURL:    "https://example.com/v2.mp4",
+		EstTokens:    600,
+		ActualTokens: 410,
+		SubmittedAt:  now,
+		FinishedAt:   &now,
+	}
+	if err := db.Create(&taskNoContent).Error; err != nil {
+		t.Fatalf("create taskNoContent: %v", err)
+	}
+	if err := db.Create(&taskWithoutUsageContent).Error; err != nil {
+		t.Fatalf("create taskWithoutUsageContent: %v", err)
+	}
+	if err := db.Create(&invocation.InvocationContent{
+		InvocationID:    999001,
+		RequestID:       taskWithoutUsageContent.TaskID,
+		ResponseContent: `{"status":"succeeded","task_id":"tsk-partial-content-1","result_url":"https://example.com/v2.mp4"}`,
+		CreatedAt:       now,
+	}).Error; err != nil {
+		t.Fatalf("create task content: %v", err)
+	}
+
+	wTaskList, taskListOut := f.do(t, http.MethodGet, "/api/v1/task_logs?task_id=tsk-no-content-1", adminTok, nil)
+	if wTaskList.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/task_logs = %d body=%v", wTaskList.Code, taskListOut)
+	}
+	taskRows := taskListOut["data"].([]any)
+	if len(taskRows) != 1 {
+		t.Fatalf("expected 1 task row, got %v", taskRows)
+	}
+	taskListResp, _ := taskRows[0].(map[string]any)["response_content"].(string)
+	if !strings.Contains(taskListResp, `"usage"`) || !strings.Contains(taskListResp, `"completion_tokens":320`) {
+		t.Fatalf("task list response_content missing usage: %q", taskListResp)
+	}
+
+	for _, tc := range []struct {
+		id   string
+		want string
+	}{
+		{taskNoContent.TaskID, `"completion_tokens":320`},
+		{taskWithoutUsageContent.TaskID, `"completion_tokens":410`},
+	} {
+		wTaskDet, taskDetOut := f.do(t, http.MethodGet, "/api/v1/task_logs/"+tc.id+"/detail", adminTok, nil)
+		if wTaskDet.Code != http.StatusOK {
+			t.Fatalf("task detail %s = %d body=%v", tc.id, wTaskDet.Code, taskDetOut)
+		}
+		detResp, _ := taskDetOut["response_content"].(string)
+		if !strings.Contains(detResp, `"usage"`) || !strings.Contains(detResp, tc.want) {
+			t.Fatalf("task detail %s missing %s in response_content=%q", tc.id, tc.want, detResp)
+		}
+	}
+
+	// Non-superadmin task detail returns ONLY usage in response_content (no result_url/extra upstream fields),
+	// while superadmin receives full response_content.
+	wFullTask, fullTaskOut := f.do(t, http.MethodGet, "/api/v1/task_logs/"+taskWithoutUsageContent.TaskID+"/detail", adminTok, nil)
+	if wFullTask.Code != http.StatusOK {
+		t.Fatalf("superadmin task detail = %d body=%v", wFullTask.Code, fullTaskOut)
+	}
+	if s, _ := fullTaskOut["response_content"].(string); !strings.Contains(s, "result_url") || !strings.Contains(s, `"completion_tokens":410`) {
+		t.Fatalf("superadmin task detail expected full response_content, got %q", s)
+	}
+	wUserTask, userTaskOut := f.do(t, http.MethodGet, "/api/v1/task_logs/"+taskWithoutUsageContent.TaskID+"/detail", sessionToken, nil)
+	if wUserTask.Code != http.StatusOK {
+		t.Fatalf("non-superadmin task detail = %d body=%v", wUserTask.Code, userTaskOut)
+	}
+	if s, _ := userTaskOut["response_content"].(string); !strings.Contains(s, `"usage"`) || !strings.Contains(s, `"completion_tokens":410`) || strings.Contains(s, "result_url") {
+		t.Fatalf("non-superadmin task detail should expose usage only, got %q", s)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/idgen"
 )
 
 // OpenAI Responses API 入站端点（POST /v1/responses）——让 OpenAI Responses SDK / Codex 类客户端
@@ -534,13 +535,13 @@ func openaiRespToResponses(raw []byte) ([]byte, bool) {
 	// 无 signature 往返问题。放在 message 前（reasoning 先于答案，符合 Responses 语义）。
 	if ch.Message.ReasoningContent != "" {
 		output = append(output, map[string]any{
-			"type": "reasoning", "id": "rs_" + newRequestID(),
+			"type": "reasoning", "id": "rs_" + idgen.NewULID(),
 			"summary": []any{map[string]any{"type": "summary_text", "text": ch.Message.ReasoningContent}},
 		})
 	}
 	if ch.Message.Content != "" {
 		output = append(output, map[string]any{
-			"type": "message", "id": "msg_" + newRequestID(), "status": "completed", "role": "assistant",
+			"type": "message", "id": "msg_" + idgen.NewULID(), "status": "completed", "role": "assistant",
 			"content": []any{map[string]any{"type": "output_text", "text": ch.Message.Content, "annotations": []any{}}},
 		})
 	}
@@ -550,7 +551,7 @@ func openaiRespToResponses(raw []byte) ([]byte, bool) {
 			args = "{}"
 		}
 		output = append(output, map[string]any{
-			"type": "function_call", "id": "fc_" + newRequestID(), "status": "completed",
+			"type": "function_call", "id": "fc_" + idgen.NewULID(), "status": "completed",
 			"call_id": tc.ID, "name": tc.Function.Name, "arguments": args,
 		})
 	}
@@ -634,7 +635,7 @@ func (s *responsesSSE) nextSeq() int {
 
 func (s *responsesSSE) respID() string {
 	if s.id == "" {
-		s.id = "resp_" + newRequestID()
+		s.id = "resp_" + idgen.NewULID()
 	}
 	return s.id
 }
@@ -743,7 +744,7 @@ func (s *responsesSSE) emitCreated(w sseFlusher) {
 func (s *responsesSSE) appendText(w sseFlusher, delta string) {
 	if !s.msgOpen {
 		s.msgOpen = true
-		s.msgID = "msg_" + newRequestID()
+		s.msgID = "msg_" + idgen.NewULID()
 		s.msgIndex = s.nextIndex
 		s.nextIndex++
 		writeResponsesEvent(w, "response.output_item.added", map[string]any{
@@ -767,7 +768,7 @@ func (s *responsesSSE) appendText(w sseFlusher, delta string) {
 func (s *responsesSSE) appendToolCall(w sseFlusher, idx int, id, name, args string) {
 	it, exists := s.toolItems[idx]
 	if !exists {
-		it = &respToolItem{itemIndex: s.nextIndex, id: "fc_" + newRequestID(), callID: id, name: name}
+		it = &respToolItem{itemIndex: s.nextIndex, id: "fc_" + idgen.NewULID(), callID: id, name: name}
 		s.nextIndex++
 		s.toolItems[idx] = it
 		s.toolOrder = append(s.toolOrder, idx)

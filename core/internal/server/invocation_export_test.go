@@ -262,7 +262,7 @@ func TestInvocationExportHTTPRowLimitIsExplicitAndReleasesSlots(t *testing.T) {
 	h, _ := invocationAcceptanceSmall(t)
 	// This SQLite DB belongs only to this test. Money values remain exactly
 	// representable here; >MaxInt64 aggregates are accepted on true MySQL.
-	if err := h.db.Exec("DELETE FROM invocations").Error; err != nil {
+	if err := h.db.Exec("DELETE FROM logs").Error; err != nil {
 		t.Fatal(err)
 	}
 	rows := make([]invocation.Invocation, 5001)
@@ -291,7 +291,7 @@ func TestInvocationExportHTTPNoPartialCSVOnDatabaseOrSizeFailure(t *testing.T) {
 	name := "test:export-row-read-failure"
 	var failed atomic.Bool
 	if err := h.db.Callback().Query().After("gorm:query").Register(name, func(tx *gorm.DB) {
-		if tx.Statement.Table == "invocations" && !strings.Contains(tx.Statement.SQL.String(), "COUNT(*)") && failed.CompareAndSwap(false, true) {
+		if tx.Statement.Table == "logs" && !strings.Contains(tx.Statement.SQL.String(), "COUNT(*)") && failed.CompareAndSwap(false, true) {
 			tx.AddError(errors.New("private-driver-secret SELECT raw-filter"))
 		}
 	}); err != nil {
@@ -405,7 +405,7 @@ func TestInvocationExportSharedReadAndPrincipalExportLimits(t *testing.T) {
 }
 
 func TestInvocationExportCancellationDeadlineAndEncodingBound(t *testing.T) {
-	for _, where := range []string{"ext_settings", "invocations"} {
+	for _, where := range []string{"ext_settings", "logs"} {
 		t.Run(where, func(t *testing.T) {
 			h := invocationExportCancellationHarness(t)
 			name := "test:export-cancel"

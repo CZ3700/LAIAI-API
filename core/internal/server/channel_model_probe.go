@@ -19,6 +19,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/forward"
+	"github.com/laiai/laiai-next/core/internal/idgen"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/laiai/laiai-next/core/internal/relay"
@@ -912,7 +913,11 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 		} else {
 			uidVal = nextUID
 			nextUID++
-			mid = fmt.Sprintf("m-%d", uidVal)
+			if alloc, aerr := idgen.AllocateModelMID(s.db.WithContext(ctx), false); aerr == nil && alloc != "" {
+				mid = alloc
+			} else {
+				mid = fmt.Sprintf("m-%d", uidVal)
+			}
 		}
 		channelModelUIDs[modelKey] = uidVal
 		if upstreamID != modelKey {
@@ -2266,20 +2271,12 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 		})
 		usage, feat, usageSrc := extractProbeUsageAndFeatures(typeName, scenario, payload, nil, false)
 		costUSD, billPID, billDetail := s.computeProbeCost(ctx, &ch, targetModel, &binding, usage, feat, false)
-		var probeContent *invocation.InvocationContent
-		if binding.EnableLogContent == 1 {
-			reqJSON, _ := json.Marshal(payload)
-			errJSON, _ := json.Marshal(gin.H{
-				"_upstream_status": 0,
-				"_upstream_error":  gin.H{"connection_error": doErr.Error()},
-			})
-			probeContent = &invocation.InvocationContent{
-				RequestContent:     invocation.SanitizeLogContent(string(reqJSON), invocation.DefaultMaxLogContentBytes),
-				UpstreamReqContent: invocation.SanitizeLogContent(string(bodyBytes), invocation.DefaultMaxLogContentBytes),
-				ResponseContent:    invocation.SanitizeLogContent(string(errJSON), invocation.DefaultMaxLogContentBytes),
-				BillingDetail:      billDetail,
-			}
-		}
+		reqJSON, _ := json.Marshal(payload)
+		errJSON, _ := json.Marshal(gin.H{
+			"_upstream_status": 0,
+			"_upstream_error":  gin.H{"connection_error": doErr.Error()},
+		})
+		probeContent := buildProbeInvocationContent(binding.EnableLogContent == 1, reqJSON, bodyBytes, errJSON, usage, false, billDetail)
 		invID, logID := s.recordProbeInvocation(c, &chCopy, activeSubID, targetModel, typeName, scenario, authKind, resolvedFwd, billPID, costUSD, usage, usageSrc, 0, scenario == "stream", 1, int(frtMs), int(latency), "", "probe_network_error", false, probeContent)
 		traceSteps = append(traceSteps, gin.H{
 			"step":   6,
@@ -2448,17 +2445,9 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 	if !okResp {
 		errBrief = cmp.Or(truncateRunes(errMsg, 200), fmt.Sprintf("http_%d", resp.StatusCode))
 	}
-	var probeContent *invocation.InvocationContent
-	if binding.EnableLogContent == 1 {
-		reqJSON, _ := json.Marshal(payload)
-		respJSON, _ := json.Marshal(parsedResp)
-		probeContent = &invocation.InvocationContent{
-			RequestContent:     invocation.SanitizeLogContent(string(reqJSON), invocation.DefaultMaxLogContentBytes),
-			UpstreamReqContent: invocation.SanitizeLogContent(string(bodyBytes), invocation.DefaultMaxLogContentBytes),
-			ResponseContent:    invocation.SanitizeLogContent(string(respJSON), invocation.DefaultMaxLogContentBytes),
-			BillingDetail:      billDetail,
-		}
-	}
+	reqJSON, _ := json.Marshal(payload)
+	respJSON, _ := json.Marshal(parsedResp)
+	probeContent := buildProbeInvocationContent(binding.EnableLogContent == 1, reqJSON, bodyBytes, respJSON, usage, okResp, billDetail)
 	invID, logID := s.recordProbeInvocation(
 		c, &chCopy, activeSubID, targetModel, typeName, scenario, authKind, resolvedFwd,
 		billPID, costUSD, usage, usageSrc, resp.StatusCode, isStreamResp,
@@ -2969,6 +2958,8 @@ func (s *Server) computeProbeCost(
 			effectiveDisc = binding.SiteDiscount
 		}
 	}
+	srcLabel := pricing.DiscountSourceLabel(binding, decimal.NewFromInt(1), decimal.NewFromInt(1))
+	unit := pricing.CurrencyUnit(s.db)
 
 	if rule != nil {
 		cstLoc := time.FixedZone("CST", 8*3600)
@@ -2976,19 +2967,24 @@ func (s *Server) computeProbeCost(
 		featWithTime := feat
 		featWithTime.TimeMultiplier = &timeMult
 		costUSD, detail := pricing.ComputeCost(rule, usage, effectiveDisc, featWithTime)
-		return costUSD, rule.PID, detail
+		return costUSD, rule.PID, pricing.FormatBillingDetail(detail, effectiveDisc, srcLabel, decimal.Zero, costUSD, unit)
 	}
 
 	if modelPrice != nil {
 		oneMil := decimal.NewFromInt(1_000_000)
 		var cost decimal.Decimal
+		var rawFormula string
+		useFallbackToken := false
 		switch {
 		case feat.ImageCount != nil && *feat.ImageCount > 0 && modelPrice.ImageUSD.IsPositive():
 			cost = modelPrice.ImageUSD.Mul(decimal.NewFromInt(*feat.ImageCount))
+			rawFormula = fmt.Sprintf("按张计费 -> (%d张 * %s单价 * %s倍率)", *feat.ImageCount, modelPrice.ImageUSD.String(), effectiveDisc.StringFixed(2))
 		case modelPrice.PerCallUSD.IsPositive():
 			cost = modelPrice.PerCallUSD
+			rawFormula = fmt.Sprintf("按次计费 -> (1次 * %s单价 * %s倍率)", modelPrice.PerCallUSD.String(), effectiveDisc.StringFixed(2))
 		case feat.TextCharacters != nil && *feat.TextCharacters > 0 && modelPrice.TTSPer1KChars.IsPositive():
 			cost = decimal.NewFromInt(*feat.TextCharacters).Div(decimal.NewFromInt(1000)).Mul(modelPrice.TTSPer1KChars)
+			rawFormula = fmt.Sprintf("语音计费 -> (%d字符 * %s/千字符 * %s倍率)", *feat.TextCharacters, modelPrice.TTSPer1KChars.String(), effectiveDisc.StringFixed(2))
 		default:
 			billablePrompt := max(0, usage.Prompt-usage.Cached)
 			cost = decimal.NewFromInt(billablePrompt).Div(oneMil).Mul(modelPrice.InputUSDPer1M).
@@ -3000,12 +2996,60 @@ func (s *Server) computeProbeCost(
 				}
 				cost = cost.Add(decimal.NewFromInt(usage.Cached).Div(oneMil).Mul(cp))
 			}
+			useFallbackToken = true
 		}
 		cost = pricing.RoundMoney(cost.Mul(effectiveDisc))
-		return cost, "", fmt.Sprintf("model_prices 价目计费 (倍率 %s)", effectiveDisc.String())
+		if useFallbackToken {
+			return cost, "", pricing.FormatFallbackTokenDetail(
+				usage.Prompt, usage.Cached, usage.Completion, 0, 0, 0, 0,
+				modelPrice.InputUSDPer1M, modelPrice.CachedInputUSDPer1M, modelPrice.OutputUSDPer1M,
+				effectiveDisc, srcLabel, decimal.Zero, cost, unit,
+			)
+		}
+		return cost, "", pricing.FormatBillingDetail(rawFormula, effectiveDisc, srcLabel, decimal.Zero, cost, unit)
 	}
 
 	return decimal.Zero, "", "未配置计费规则或价目，按 0 计费"
+}
+
+func buildProbeInvocationContent(enableLog bool, reqJSON, upstreamReqBytes, respBytes []byte, usage pricing.UsageTokens, okResp bool, billDetail string) *invocation.InvocationContent {
+	usageJSON := invocation.ExtractUsageJSON(string(respBytes), false)
+	if usageJSON == "" && okResp && (usage.Prompt > 0 || usage.Completion > 0 || usage.Total > 0) {
+		uMap := map[string]any{
+			"prompt_tokens":     usage.Prompt,
+			"completion_tokens": usage.Completion,
+			"total_tokens":      max(usage.Total, usage.Prompt+usage.Completion),
+		}
+		if usage.Cached > 0 {
+			uMap["prompt_tokens_details"] = map[string]any{"cached_tokens": usage.Cached}
+		}
+		if usage.ReasoningTokens > 0 {
+			uMap["completion_tokens_details"] = map[string]any{"reasoning_tokens": usage.ReasoningTokens}
+		}
+		if b, err := json.Marshal(map[string]any{"usage": uMap}); err == nil {
+			usageJSON = string(b)
+		}
+	}
+	if enableLog {
+		respOut := invocation.EnsureUsageInJSON(invocation.SanitizeLogContent(string(respBytes), invocation.DefaultMaxLogContentBytes), usageJSON)
+		return &invocation.InvocationContent{
+			RequestContent:     invocation.SanitizeLogContent(string(reqJSON), invocation.DefaultMaxLogContentBytes),
+			UpstreamReqContent: invocation.SanitizeLogContent(string(upstreamReqBytes), invocation.DefaultMaxLogContentBytes),
+			ResponseContent:    respOut,
+			BillingDetail:      billDetail,
+		}
+	}
+	respOut := usageJSON
+	if respOut == "" && !okResp && len(respBytes) > 0 {
+		respOut = invocation.SanitizeLogContent(string(respBytes), invocation.DefaultMaxLogContentBytes)
+	}
+	if respOut == "" && billDetail == "" {
+		return nil
+	}
+	return &invocation.InvocationContent{
+		ResponseContent: respOut,
+		BillingDetail:   billDetail,
+	}
 }
 
 func newProbeRequestID(prefix string) string {

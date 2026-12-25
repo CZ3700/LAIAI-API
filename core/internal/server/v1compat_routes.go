@@ -85,6 +85,7 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 
 			org.GET("/user/wallet", s.v1UserWallet)
 			org.GET("/user/recharge_records", s.v1UserRechargeRecords)
+			org.POST("/redemptions/redeem", s.v1UserRedeemCode)
 			org.POST("/user/affiliate/transfer", s.v1TransferAffiliateCommission)
 			org.GET("/ark-monitor/overview", s.v1ArkUserOverview)
 			org.GET("/assets/user/list", s.v1AssetsUserList)
@@ -165,6 +166,25 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 		admin.DELETE("/channel-configs/providers/:id", s.v1SaveChannelConfigProvider)
 		admin.GET("/upstreams", s.v1ListUpstreams)
 		admin.PUT("/user_levels/:id", s.v1UpdateUserLevel)
+		admin.GET("/users/analytics", s.v1AdminUserAnalytics)
+		admin.GET("/users/:id/kyc", s.v1AdminListUserKYC)
+		admin.POST("/users/:id/kyc", s.v1AdminCreateUserKYC)
+		admin.PUT("/users/:id/kyc/:kycId", s.v1AdminUpdateUserKYC)
+		admin.DELETE("/users/:id/kyc/:kycId", s.v1AdminDeleteUserKYC)
+		admin.POST("/users/:id/kyc/:kycId/default", s.v1AdminSetDefaultUserKYC)
+		admin.GET("/users/:id/coupons", s.v1AdminListUserCoupons)
+		admin.POST("/users/:id/coupons/redeem", s.v1AdminRedeemForUser)
+		admin.GET("/redemptions/settings", s.v1AdminGetRedemptionSettings)
+		admin.PUT("/redemptions/settings", s.v1AdminSetRedemptionSettings)
+		admin.GET("/redemptions/groups", s.v1AdminListRedemptionGroups)
+		admin.PUT("/redemptions/groups/remark", s.v1AdminUpdateRedemptionGroupRemark)
+		admin.DELETE("/redemptions/groups", s.v1AdminDeleteRedemptionGroup)
+		admin.GET("/redemptions", s.v1AdminListRedemptions)
+		admin.POST("/redemptions", s.v1AdminGenerateRedemptions)
+		admin.PUT("/redemptions/:id/status", s.v1AdminUpdateRedemptionStatus)
+		admin.DELETE("/redemptions/:id", s.v1AdminDeleteRedemption)
+		admin.POST("/redemptions/:id/refund-balance", s.v1AdminRefundRedemptionBalance)
+		admin.POST("/redemptions/:id/revoke-voucher", s.v1AdminRevokeRedemptionVoucher)
 		admin.POST("/tickets/:id/reply", s.adminReplyTicket)
 		admin.PATCH("/tickets/:id/status", s.adminUpdateTicketStatus)
 
@@ -288,7 +308,7 @@ func (s *Server) buildV1UserDTO(user *identity.User, orgID uint64, fallbackRole 
 	return gin.H{
 		"id":                         user.ID,
 		"user_id":                    user.ID,
-		"uid":                        strconv.FormatUint(user.ID, 10),
+		"uid":                        cmp.Or(strings.TrimSpace(user.UID), strconv.FormatUint(user.ID, 10)),
 		"username":                   displayName,
 		"display_name":               user.DisplayName,
 		"email":                      user.Email,
@@ -1314,6 +1334,8 @@ func (s *Server) v1UserWallet(c *gin.Context) {
 		"affiliate_commission": availComm,
 		"user_level":           "default",
 		"discount_rate":        1.0,
+		"pay_enabled":          s.userPayEnabled(ctx, claims.UserID),
+		"redemption_enabled":   strings.EqualFold(s.getSetting("redemption_enabled"), "true"),
 	})
 }
 

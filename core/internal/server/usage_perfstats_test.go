@@ -10,7 +10,7 @@ import (
 // insertInvocationPerf：可指定 model/status/frt_ms/duration_ms/created_at 的调用插入（perf-stats 与窗口/过滤测试用）。
 func insertInvocationPerf(t *testing.T, db *gorm.DB, orgID float64, reqID, model, status string, frtMs, durMs int, createdAt time.Time) {
 	t.Helper()
-	if err := db.Exec(`INSERT INTO invocations
+	if err := db.Exec(`INSERT INTO logs
 		(org_id, api_key_id, request_id, model, provider, status, status_code,
 		 prompt_tokens, completion_tokens, cost_usd, frt_ms, duration_ms, created_at)
 		VALUES (?, 0, ?, ?, 'openai', ?, 200, 100, 50, 0, ?, ?, ?)`,
@@ -154,7 +154,7 @@ func TestUsageClientMeta(t *testing.T) {
 	tok := registerAndLogin(t, srv, "cm@example.com")
 	_, me := srv.do(t, "GET", "/api/me", tok, nil)
 	orgID := me["org_id"].(float64)
-	if err := db.Exec(`INSERT INTO invocations
+	if err := db.Exec(`INSERT INTO logs
 		(org_id, api_key_id, request_id, model, status, status_code, client_ip, user_agent, referer, created_at)
 		VALUES (?, 0, 'cm1', 'gpt-4o', 'success', 200, '203.0.113.7', 'curl/8.5', 'https://app.example/', ?)`,
 		orgID, time.Now().UTC().Format("2006-01-02 15:04:05")).Error; err != nil {

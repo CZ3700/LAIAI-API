@@ -5,6 +5,7 @@ import {
   Col,
   Form,
   Grid,
+  Input,
   InputNumber,
   Modal,
   Row,
@@ -15,9 +16,10 @@ import {
   Tabs,
   Tag,
   Typography,
+  Alert,
   message,
 } from 'antd';
-import { DollarOutlined, PlusOutlined, WalletOutlined } from '@ant-design/icons';
+import { DollarOutlined, GiftOutlined, PlusOutlined, WalletOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import request, { coreApi } from '../../utils/request';
 import { formatApiDateTime } from '../../utils/timedisplay';
@@ -34,6 +36,8 @@ export const WalletPage: React.FC = () => {
   const [methods, setMethods] = useState<any[]>([]);
   const [topupOpen, setTopupOpen] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [redeemCode, setRedeemCode] = useState('');
+  const [redeeming, setRedeeming] = useState(false);
   const [form] = Form.useForm();
 
   const loadData = async () => {
@@ -84,6 +88,28 @@ export const WalletPage: React.FC = () => {
     }
   };
 
+  const handleRedeem = async () => {
+    const code = redeemCode.trim();
+    if (!code) {
+      message.warning(t('wallet.redeem_empty', '请输入兑换码'));
+      return;
+    }
+    setRedeeming(true);
+    try {
+      const res: any = await request.post('/redemptions/redeem', { code });
+      message.success(t('wallet.redeem_success', `兑换成功，已到账 $${Number(res?.amount || 0).toFixed(4)}`));
+      setRedeemCode('');
+      await loadData();
+    } catch {
+      // handled by interceptor
+    } finally {
+      setRedeeming(false);
+    }
+  };
+
+  const payEnabled = wallet.pay_enabled !== false;
+  const redemptionEnabled = Boolean(wallet.redemption_enabled);
+
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       <Row gutter={isMobile ? [10, 10] : [16, 16]}>
@@ -130,6 +156,39 @@ export const WalletPage: React.FC = () => {
         </Col>
       </Row>
 
+      {!payEnabled && (
+        <Alert
+          type="warning"
+          showIcon
+          message={t('wallet.pay_disabled_notice', '当前账户已禁止在线充值，如需充值请联系管理员处理。')}
+        />
+      )}
+
+      {redemptionEnabled && (
+        <Card
+          size="small"
+          title={
+            <Space>
+              <GiftOutlined />
+              <span>{t('wallet.redeem_title', '兑换码充值')}</span>
+            </Space>
+          }
+        >
+          <Space.Compact style={{ width: '100%', maxWidth: 460 }}>
+            <Input
+              placeholder={t('wallet.redeem_placeholder', '请输入兑换码（如 LAIAI-XXXX-XXXX-XXXX）')}
+              value={redeemCode}
+              onChange={(e) => setRedeemCode(e.target.value)}
+              onPressEnter={handleRedeem}
+              allowClear
+            />
+            <Button type="primary" loading={redeeming} onClick={handleRedeem}>
+              {t('wallet.redeem_btn', '立即兑换')}
+            </Button>
+          </Space.Compact>
+        </Card>
+      )}
+
       <Card
         title={
           <Space>
@@ -138,9 +197,11 @@ export const WalletPage: React.FC = () => {
           </Space>
         }
         extra={
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => setTopupOpen(true)}>
-            {t('wallet.topup', '在线充值')}
-          </Button>
+          payEnabled ? (
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => setTopupOpen(true)}>
+              {t('wallet.topup', '在线充值')}
+            </Button>
+          ) : null
         }
       >
         <Tabs

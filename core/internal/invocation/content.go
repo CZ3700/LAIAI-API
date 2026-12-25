@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"regexp"
 	"strings"
 	"time"
@@ -65,7 +66,158 @@ func SanitizeLogContent(text string, maxBytes int) string {
 	return out[:cut] + truncatedLogSuffix
 }
 
-// AggregateSSEResponse folds OpenAI / Anthropic / Gemini SSE data frames into a compact JSON summary
+func extractUsageFromFrame(frame map[string]any) (any, string) {
+	if frame == nil {
+		return nil, ""
+	}
+	if u, ok := frame["usage"]; ok && u != nil {
+		return u, "usage"
+	}
+	if u, ok := frame["tokenhub_usage"]; ok && u != nil {
+		return u, "usage"
+	}
+	for _, nested := range []string{"response", "interaction", "data"} {
+		if m, ok := frame[nested].(map[string]any); ok {
+			if u, ok := m["usage"]; ok && u != nil {
+				return u, "usage"
+			}
+		}
+	}
+	if um, ok := frame["usageMetadata"]; ok && um != nil {
+		return um, "usageMetadata"
+	}
+	return nil, ""
+}
+
+func mergeUsageValue(prev, next any) any {
+	nextMap, nextIsMap := next.(map[string]any)
+	prevMap, prevIsMap := prev.(map[string]any)
+	if !nextIsMap {
+		return next
+	}
+	var merged map[string]any
+	if prevIsMap {
+		merged = maps.Clone(prevMap)
+	} else {
+		merged = make(map[string]any, len(nextMap))
+	}
+	for k, v := range nextMap {
+		if v == nil {
+			continue
+		}
+		if existing, exists := merged[k]; exists {
+			if _, emOk := existing.(map[string]any); emOk {
+				if _, nmOk := v.(map[string]any); nmOk {
+					merged[k] = mergeUsageValue(existing, v)
+					continue
+				}
+			}
+		}
+		merged[k] = v
+	}
+	return merged
+}
+
+// ExtractUsageJSON extracts only the model usage envelope ({"usage":...} or {"usageMetadata":...})
+// from a JSON or SSE response so token stats remain visible when enable_log_content=0.
+func ExtractUsageJSON(raw string, isStream bool) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if !isStream {
+		var obj map[string]any
+		if json.Unmarshal([]byte(trimmed), &obj) == nil && obj != nil {
+			if u, key := extractUsageFromFrame(obj); u != nil {
+				if b, err := json.Marshal(map[string]any{key: u}); err == nil {
+					return string(b)
+				}
+			}
+		}
+	}
+	var (
+		usageObj any
+		usageKey string
+	)
+	for line := range strings.SplitSeq(trimmed, "\n") {
+		lt := strings.TrimSpace(line)
+		data, ok := strings.CutPrefix(lt, "data:")
+		if !ok {
+			if !strings.HasPrefix(lt, "{") {
+				continue
+			}
+			data = lt
+		}
+		data = strings.TrimSpace(data)
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var frame map[string]any
+		if json.Unmarshal([]byte(data), &frame) != nil || frame == nil {
+			continue
+		}
+		if u, key := extractUsageFromFrame(frame); u != nil {
+			usageObj = mergeUsageValue(usageObj, u)
+			if usageKey == "" {
+				usageKey = key
+			}
+		}
+		if evType, _ := frame["type"].(string); evType == "message_start" {
+			if msg, ok := frame["message"].(map[string]any); ok {
+				if u, ok := msg["usage"]; ok && u != nil {
+					usageObj = mergeUsageValue(usageObj, u)
+					if usageKey == "" {
+						usageKey = "usage"
+					}
+				}
+			}
+		}
+	}
+	if usageObj == nil || usageKey == "" {
+		return ""
+	}
+	b, err := json.Marshal(map[string]any{usageKey: usageObj})
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// EnsureUsageInJSON injects a fallback {"usage": ...} field into a JSON object response
+// when neither "usage" nor "usageMetadata" is already present.
+func EnsureUsageInJSON(contentJSON, fallbackUsageJSON string) string {
+	if strings.TrimSpace(fallbackUsageJSON) == "" || strings.TrimSpace(contentJSON) == "" {
+		return contentJSON
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(contentJSON), &obj) != nil || obj == nil {
+		return contentJSON
+	}
+	if _, hasUsage := obj["usage"]; hasUsage {
+		return contentJSON
+	}
+	if _, hasMeta := obj["usageMetadata"]; hasMeta {
+		return contentJSON
+	}
+	var fb map[string]any
+	if json.Unmarshal([]byte(fallbackUsageJSON), &fb) != nil || fb == nil {
+		return contentJSON
+	}
+	if u, ok := fb["usage"]; ok && u != nil {
+		obj["usage"] = u
+	} else if um, ok := fb["usageMetadata"]; ok && um != nil {
+		obj["usageMetadata"] = um
+	} else {
+		return contentJSON
+	}
+	b, err := json.Marshal(obj)
+	if err != nil {
+		return contentJSON
+	}
+	return string(b)
+}
+
+// AggregateSSEResponse folds OpenAI / Anthropic / Gemini / Responses SSE data frames into a compact JSON summary
 // suitable for prettyJson display in the logs UI. Falls back to rawSSE if no JSON frames are parsed.
 func AggregateSSEResponse(rawSSE string, maxBytes int) string {
 	if rawSSE == "" {
@@ -82,6 +234,7 @@ func AggregateSSEResponse(rawSSE string, maxBytes int) string {
 		reasoningBuf strings.Builder
 		toolCalls    []any
 		usageObj     any
+		usageKey     string
 		chunkCount   int
 	)
 	for line := range strings.SplitSeq(rawSSE, "\n") {
@@ -109,11 +262,11 @@ func AggregateSSEResponse(rawSSE string, maxBytes int) string {
 				model = v
 			}
 		}
-		if u, ok := frame["usage"]; ok && u != nil {
-			usageObj = u
-		}
-		if um, ok := frame["usageMetadata"]; ok && um != nil {
-			usageObj = um
+		if u, key := extractUsageFromFrame(frame); u != nil {
+			usageObj = mergeUsageValue(usageObj, u)
+			if usageKey == "" {
+				usageKey = key
+			}
 		}
 		// OpenAI Chat Completions SSE
 		if choices, ok := frame["choices"].([]any); ok {
@@ -154,7 +307,10 @@ func AggregateSSEResponse(rawSSE string, maxBytes int) string {
 						}
 					}
 					if u, ok := msg["usage"]; ok && u != nil {
-						usageObj = u
+						usageObj = mergeUsageValue(usageObj, u)
+						if usageKey == "" {
+							usageKey = "usage"
+						}
 					}
 				}
 			case "content_block_delta":
@@ -230,7 +386,10 @@ func AggregateSSEResponse(rawSSE string, maxBytes int) string {
 		summary["finish_reason"] = finishReason
 	}
 	if usageObj != nil {
-		summary["usage"] = usageObj
+		if usageKey == "" {
+			usageKey = "usage"
+		}
+		summary[usageKey] = usageObj
 	}
 	b, err := json.Marshal(summary)
 	if err != nil {

@@ -89,7 +89,7 @@ func TestMJTaskE2E(t *testing.T) {
 		Result string `json:"result"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &sub)
-	if sub.Code != 1 || !strings.HasPrefix(sub.Result, "task_") {
+	if sub.Code != 1 || (!strings.HasPrefix(sub.Result, "tsk_") && !strings.HasPrefix(sub.Result, "task_")) {
 		t.Fatalf("submit resp = %s (want code=1 + 平台 task id)", w.Body.String())
 	}
 	if gotSecret.Load() != "gw-secret" {

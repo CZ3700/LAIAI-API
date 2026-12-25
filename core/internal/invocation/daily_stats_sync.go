@@ -10,7 +10,6 @@ import (
 
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // DailySyncTracker prevents duplicate automatic daily stats runs on the same local date.
@@ -143,7 +142,12 @@ func SyncDailyStatsRange(ctx context.Context, db *gorm.DB, loc *time.Location, s
 func syncSingleDayStats(ctx context.Context, db *gorm.DB, localDay time.Time, startUTC, endUTC time.Time) (int64, error) {
 	type aggRow struct {
 		OrgID            uint64          `gorm:"column:org_id"`
+		UserID           uint64          `gorm:"column:user_id"`
 		Model            string          `gorm:"column:model"`
+		APIKeyID         uint64          `gorm:"column:api_key_id"`
+		ChannelID        uint64          `gorm:"column:channel_id"`
+		Modality         string          `gorm:"column:modality"`
+		ActionType       string          `gorm:"column:action_type"`
 		RequestCount     int64           `gorm:"column:request_count"`
 		SuccessCount     int64           `gorm:"column:success_count"`
 		PromptTokens     int64           `gorm:"column:prompt_tokens"`
@@ -154,7 +158,8 @@ func syncSingleDayStats(ctx context.Context, db *gorm.DB, localDay time.Time, st
 	}
 	var aggs []aggRow
 	err := WithArchive(db.WithContext(ctx)).
-		Select(`org_id, model, COUNT(*) AS request_count,
+		Select(`org_id, COALESCE(user_id, 0) AS user_id, model, api_key_id, channel_id, modality, action_type,
+			COUNT(*) AS request_count,
 			SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS success_count,
 			COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
 			COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
@@ -162,7 +167,7 @@ func syncSingleDayStats(ctx context.Context, db *gorm.DB, localDay time.Time, st
 			COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
 			COALESCE(SUM(cost_usd), 0) AS cost_usd`, StatusSuccess).
 		Where("created_at >= ? AND created_at < ?", startUTC, endUTC).
-		Group("org_id, model").
+		Group("org_id, COALESCE(user_id, 0), model, api_key_id, channel_id, modality, action_type").
 		Scan(&aggs).Error
 	if err != nil {
 		return 0, fmt.Errorf("invocation: aggregate day %s: %w", localDay.Format("2006-01-02"), err)
@@ -171,37 +176,77 @@ func syncSingleDayStats(ctx context.Context, db *gorm.DB, localDay time.Time, st
 		return 0, nil
 	}
 	statDate := localDay.Format("2006-01-02")
-	stats := make([]UsageDailyStat, 0, len(aggs))
+	merged := make(map[dailyStatKey]*UsageDailyStat, len(aggs))
+	var sourceReqTotal int64
+	nowTS := time.Now().UTC()
 	for _, r := range aggs {
-		stats = append(stats, UsageDailyStat{
-			StatDate:         statDate,
-			OrgID:            r.OrgID,
-			Model:            r.Model,
-			RequestCount:     r.RequestCount,
-			SuccessCount:     r.SuccessCount,
-			PromptTokens:     r.PromptTokens,
-			CompletionTokens: r.CompletionTokens,
-			CachedTokens:     r.CachedTokens,
-			ReasoningTokens:  r.ReasoningTokens,
-			CostUSD:          r.CostUSD,
-		})
+		act := ActionTypeFor(r.Modality, r.ActionType)
+		key := dailyStatKey{
+			date:       statDate,
+			orgID:      r.OrgID,
+			userID:     r.UserID,
+			model:      r.Model,
+			apiKeyID:   r.APIKeyID,
+			channelID:  r.ChannelID,
+			actionType: act,
+		}
+		sourceReqTotal += r.RequestCount
+		failCnt := max(int64(0), r.RequestCount-r.SuccessCount)
+		totTok := r.PromptTokens + r.CompletionTokens
+		if cur, ok := merged[key]; ok {
+			cur.RequestCount += r.RequestCount
+			cur.SuccessCount += r.SuccessCount
+			cur.FailCount += failCnt
+			cur.PromptTokens += r.PromptTokens
+			cur.CompletionTokens += r.CompletionTokens
+			cur.CachedTokens += r.CachedTokens
+			cur.ReasoningTokens += r.ReasoningTokens
+			cur.TotalTokens += totTok
+			cur.CostUSD = cur.CostUSD.Add(r.CostUSD)
+		} else {
+			merged[key] = &UsageDailyStat{
+				StatDate:         statDate,
+				OrgID:            r.OrgID,
+				UserID:           r.UserID,
+				Model:            r.Model,
+				APIKeyID:         r.APIKeyID,
+				ChannelID:        r.ChannelID,
+				ActionType:       act,
+				RequestCount:     r.RequestCount,
+				SuccessCount:     r.SuccessCount,
+				FailCount:        failCnt,
+				PromptTokens:     r.PromptTokens,
+				CompletionTokens: r.CompletionTokens,
+				CachedTokens:     r.CachedTokens,
+				ReasoningTokens:  r.ReasoningTokens,
+				TotalTokens:      totTok,
+				CostUSD:          r.CostUSD,
+				CreatedAt:        nowTS,
+			}
+		}
 	}
-	conflict := clause.OnConflict{
-		Columns: []clause.Column{{Name: "stat_date"}, {Name: "org_id"}, {Name: "model"}},
-		DoUpdates: clause.AssignmentColumns([]string{
-			"request_count", "success_count", "prompt_tokens",
-			"completion_tokens", "cached_tokens", "reasoning_tokens", "cost_usd",
-		}),
-	}
-	// Retention can remove expired error rows after rollup. A partial source
-	// must not replace the complete historical rollup.
-	if db.Dialector.Name() != "mysql" {
-		conflict.Where = clause.Where{Exprs: []clause.Expression{clause.Expr{
-			SQL: "excluded.request_count >= usage_daily_stats.request_count",
-		}}}
-	}
-	if err := db.WithContext(ctx).Clauses(conflict).Create(&stats).Error; err != nil {
-		return 0, fmt.Errorf("invocation: sync upsert day %s: %w", statDate, err)
+	stats := sortDailyStatMap(merged)
+
+	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var existingReqTotal int64
+		if err := tx.Model(&UsageDailyStat{}).
+			Where("stat_date = ?", statDate).
+			Select("COALESCE(SUM(request_count), 0)").
+			Scan(&existingReqTotal).Error; err != nil {
+			return err
+		}
+		// Retention can remove expired error rows after rollup. Only replace the day
+		// when source rows are >= the previously recorded total.
+		if existingReqTotal > sourceReqTotal {
+			return nil
+		}
+		if err := tx.Where("stat_date = ?", statDate).Delete(&UsageDailyStat{}).Error; err != nil {
+			return err
+		}
+		return tx.CreateInBatches(&stats, 500).Error
+	})
+	if err != nil {
+		return 0, fmt.Errorf("invocation: sync replace day %s: %w", statDate, err)
 	}
 	return int64(len(stats)), nil
 }

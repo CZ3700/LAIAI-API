@@ -365,7 +365,12 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 			admin.GET("/model-channel-stats", s.adminModelChannelStats) // (model×channel) 交叉看板（§5）
 			admin.GET("/audit-logs", s.adminListAuditLogs)
 			admin.GET("/users", s.adminListUsers)
+			admin.GET("/users/:id", s.adminGetUser)
+			admin.GET("/users/:id/wallet-details", s.adminGetUserWalletDetails)
 			admin.POST("/users", s.adminCreateUser)
+			admin.PUT("/users/:id", s.adminUpdateUser)
+			admin.DELETE("/users/:id", s.adminDeleteUser)
+			admin.POST("/users/:id/impersonate", s.adminImpersonateUser)
 			admin.POST("/users/:id/manage", s.adminManageUser)           // 含 targetRole 守卫（不能动同级/更高）
 			admin.POST("/users/:id/remark", s.adminSetUserRemark)        // 运营备注（gap P2-B，含等级守卫）
 			admin.GET("/usage/by-user", s.adminUsageByUser)              // 全平台按用户聚合用量（gap P2-B）

@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/idgen"
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/laiai/laiai-next/core/internal/relay"
@@ -509,14 +510,19 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 		RawProviderType:   strings.TrimSpace(req.ProviderType),
 		PresetID:          req.PresetID,
 		ModelMids:         rawModelMids,
-		GroupAID:          "A" + strconv.FormatUint(ch.ID, 10),
 		SortOrder:         req.SortOrder,
 		UserGroups:        effGroups,
 		ExcludeUserGroups: effExcludes,
 		Config:            req.Config,
 	}
 	if err := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
-		_ = tx.Model(&relay.Channel{}).Where("id = ?", ch.ID).Update("group_aid", meta.GroupAID).Error
+		aid, aerr := idgen.AllocateChannelAID(tx)
+		if aerr != nil || aid == "" {
+			aid = "A" + strconv.FormatUint(ch.ID, 10)
+		}
+		meta.GroupAID = aid
+		ch.GroupAID = aid
+		_ = tx.Model(&relay.Channel{}).Where("id = ?", ch.ID).Update("group_aid", aid).Error
 		if err := updateV1ChannelMeta(tx, ch.ID, func(current *v1ChannelMeta) { *current = meta }); err != nil {
 			return err
 		}
@@ -1179,7 +1185,11 @@ func (s *Server) v1CreateChannelConfig(c *gin.Context) {
 		return
 	}
 	if row.YID == "" {
-		row.YID = "Y" + strconv.FormatUint(1000+row.ID, 10)
+		yid, yerr := idgen.AllocateChannelConfigYID(s.db.WithContext(ctx))
+		if yerr != nil || yid == "" {
+			yid = "Y" + strconv.FormatUint(1000+row.ID, 10)
+		}
+		row.YID = yid
 		_ = s.db.WithContext(ctx).Model(&row).Update("yid", row.YID).Error
 	}
 	if strings.EqualFold(row.UpstreamSystem, "newapi") && row.UpstreamGroup != "" {
@@ -1445,7 +1455,11 @@ func (s *Server) v1CopyChannelConfig(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "copy channel config failed")
 		return
 	}
-	copyRow.YID = "Y" + strconv.FormatUint(1000+copyRow.ID, 10)
+	yid, yerr := idgen.AllocateChannelConfigYID(s.db.WithContext(ctx))
+	if yerr != nil || yid == "" {
+		yid = "Y" + strconv.FormatUint(1000+copyRow.ID, 10)
+	}
+	copyRow.YID = yid
 	_ = s.db.WithContext(ctx).Model(&copyRow).Update("yid", copyRow.YID).Error
 	out := copyRow.toV1()
 	out.APIKeyEnc = ""

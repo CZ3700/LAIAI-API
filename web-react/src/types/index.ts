@@ -580,6 +580,7 @@ export interface RequestLog {
   completion_tokens: number;
   /** 缓存命中的 Token 数量（属于输入的子集） */
   cached_tokens?: number;
+  reasoning_tokens?: number;
   cost: number;
   latency_ms: number;
   status_code: number;
@@ -612,6 +613,7 @@ export interface RequestLog {
   token_pg?: number;
   request_content?: string;
   response_content?: string;
+  usage_content?: string;
   post_response?: string;
   upstream_req_content?: string;
   is_stream?: number;
@@ -633,6 +635,8 @@ export interface RequestLog {
   created_at: string;
   /** 归档时间（仅 logs_archive 冷表包含） */
   archived_at?: string;
+  /** 是否来自冷归档表 */
+  is_archived?: boolean;
 }
 
 export interface DashboardStats {

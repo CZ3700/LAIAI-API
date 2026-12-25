@@ -1,14 +1,17 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/laiai/laiai-next/core/internal/invocation"
 	"gorm.io/gorm"
 )
 
@@ -169,7 +172,7 @@ func TestV1LogsFiltersAndRPM(t *testing.T) {
 	twoDaysAgoTS := nowUTC.AddDate(0, 0, -2).Format("2006-01-02 15:04:05")
 
 	// 6 recent logs across different groups, modalities, statuses, and keys + 1 old archived log
-	dbExec(`INSERT INTO invocations (org_id, user_id, api_key_id, request_id, model, modality, channel_id, provider, status, status_code, prompt_tokens, completion_tokens, cost_usd, group_name, created_at)
+	dbExec(`INSERT INTO logs (org_id, user_id, api_key_id, request_id, model, modality, channel_id, provider, status, status_code, prompt_tokens, completion_tokens, cost_usd, group_name, created_at)
 		VALUES
 		(?, ?, ?, 'req-vip-1', 'gpt-4o', 'chat', 1, 'openai', 'success', 200, 100, 50, 0.01, 'vip', ?),
 		(?, ?, ?, 'req-vip-2', 'doubao-video', 'video', 1, 'doubao', 'success', 200, 10, 20, 0.02, 'vip', ?),
@@ -184,7 +187,7 @@ func TestV1LogsFiltersAndRPM(t *testing.T) {
 		adminOrg, adminUID, vipKeyID, recentTS,
 		adminOrg, adminUID, vipKeyID, recentTS,
 	)
-	dbExec(`INSERT INTO invocations_archive (id, org_id, user_id, api_key_id, request_id, model, modality, channel_id, provider, status, status_code, prompt_tokens, completion_tokens, cost_usd, group_name, created_at)
+	dbExec(`INSERT INTO logs_archive (id, org_id, user_id, api_key_id, request_id, model, modality, channel_id, provider, status, status_code, prompt_tokens, completion_tokens, cost_usd, group_name, created_at)
 		VALUES (9001, ?, ?, ?, 'req-old-vip', 'gpt-4o', 'chat', 1, 'openai', 'success', 200, 50, 25, 0.01, 'vip', ?)`,
 		adminOrg, adminUID, vipKeyID, twoDaysAgoTS)
 
@@ -240,13 +243,41 @@ func TestV1LogsFiltersAndRPM(t *testing.T) {
 		})
 	}
 
-	// Archive inclusion check without 15m time restriction
-	w, allVIP := doWithTimezone(t, srv, "GET", "/api/v1/logs?page=1&per_page=20&user_group=vip", adminTok, "Asia/Shanghai")
+	// Hot/cold separation check without 15m time restriction:
+	// default list queries hot table only (4), explicit scope=archive queries cold table (1),
+	// and detail endpoint transparently falls back to logs_archive.
+	w, hotVIP := doWithTimezone(t, srv, "GET", "/api/v1/logs?page=1&per_page=20&user_group=vip", adminTok, "Asia/Shanghai")
 	if w.Code != http.StatusOK {
-		t.Fatalf("all vip status = %d", w.Code)
+		t.Fatalf("hot vip status = %d", w.Code)
 	}
-	if got := int(allVIP["total"].(float64)); got != 5 {
-		t.Fatalf("all vip total (hot + archive) = %d, want 5", got)
+	if got := int(hotVIP["total"].(float64)); got != 4 {
+		t.Fatalf("hot vip total = %d, want 4", got)
+	}
+	if ds, _ := hotVIP["data_source"].(string); ds != "hot" {
+		t.Fatalf("hot vip data_source = %q, want hot", ds)
+	}
+
+	w, archVIP := doWithTimezone(t, srv, "GET", "/api/v1/logs?page=1&per_page=20&user_group=vip&scope=archive", adminTok, "Asia/Shanghai")
+	if w.Code != http.StatusOK {
+		t.Fatalf("archive vip status = %d", w.Code)
+	}
+	if got := int(archVIP["total"].(float64)); got != 1 {
+		t.Fatalf("archive vip total = %d, want 1", got)
+	}
+	if ds, _ := archVIP["data_source"].(string); ds != "archive" {
+		t.Fatalf("archive vip data_source = %q, want archive", ds)
+	}
+	archData := archVIP["data"].([]any)
+	if len(archData) != 1 || archData[0].(map[string]any)["log_id"] != "req-old-vip" {
+		t.Fatalf("archive vip unexpected row: %+v", archData)
+	}
+
+	wDet, archDet := doWithTimezone(t, srv, "GET", "/api/v1/logs/9001/detail", adminTok, "Asia/Shanghai")
+	if wDet.Code != http.StatusOK {
+		t.Fatalf("archive detail fallback status = %d: %v", wDet.Code, archDet)
+	}
+	if isArch, _ := archDet["is_archived"].(bool); !isArch {
+		t.Fatalf("expected is_archived=true on cold detail fallback, got %+v", archDet)
 	}
 }
 
@@ -305,6 +336,127 @@ func TestV1TaskLogsFilters(t *testing.T) {
 				t.Fatalf("query %q total = %d, want %d", tc.extra, got, tc.wantTotal)
 			}
 		})
+	}
+}
+
+func TestV1TaskLogsAllActionTypesAndDedup(t *testing.T) {
+	srv, db := setupRelayServer(t)
+	dbExec := func(sql string, args ...any) {
+		if err := db.Exec(sql, args...).Error; err != nil {
+			t.Fatalf("exec %q: %v", sql, err)
+		}
+	}
+
+	adminTok, adminUID, adminOrg := registerAdminWithOrg(t, srv, db, "admin-all-tasks@example.com", "AdminAllTask")
+	nowUTC := time.Now().UTC()
+	ts := nowUTC.Add(-2 * time.Minute).Format("2006-01-02 15:04:05")
+
+	// Seed tasks (including one video task that also has an invocation row sharing task_id/request_id).
+	dbExec(`INSERT INTO tasks (task_id, org_id, user_id, api_key_id, model, modality, channel_id, provider, status, hold_id, billing_detail, submitted_at)
+		VALUES
+		('t-dedup-1', ?, ?, 0, 'seedance-v', 'video', 1, 'volcengine', 'succeeded', 1, '计算过程: Seedance2 -> 100', ?),
+		('t-img-1', ?, ?, 0, 'mj-img', 'image', 1, 'midjourney', 'succeeded', 2, '计算过程: 按次计费 -> 1次', ?)`,
+		adminOrg, adminUID, ts,
+		adminOrg, adminUID, ts,
+	)
+
+	// Seed invocations across chat, audio, embedding, rerank, image, other, failed, and duplicate of t-dedup-1.
+	dbExec(`INSERT INTO logs (org_id, user_id, api_key_id, request_id, model, modality, channel_id, provider, status, status_code, cost_usd, prompt_tokens, completion_tokens, created_at)
+		VALUES
+		(?, ?, 0, 't-dedup-1', 'seedance-v', 'video', 1, 'volcengine', 'success', 200, 0.5, 0, 100, ?),
+		(?, ?, 0, 'inv-chat-1', 'gpt-4o', 'chat', 1, 'openai', 'success', 200, 0.01, 20, 10, ?),
+		(?, ?, 0, 'inv-audio-1', 'tts-1', 'audio_speech', 1, 'openai', 'success', 200, 0.02, 50, 0, ?),
+		(?, ?, 0, 'inv-emb-1', 'text-embedding-3-small', 'embedding', 1, 'openai', 'success', 200, 0.001, 100, 0, ?),
+		(?, ?, 0, 'inv-rerank-1', 'bge-reranker', 'rerank', 1, 'openai', 'success', 200, 0.002, 80, 0, ?),
+		(?, ?, 0, 'inv-img-1', 'gpt-image-1', 'image', 1, 'openai', 'success', 200, 0.04, 0, 1, ?),
+		(?, ?, 0, 'inv-other-1', 'custom-mod', 'moderation', 1, 'openai', 'success', 200, 0.003, 12, 0, ?),
+		(?, ?, 0, 'inv-fail-chat', 'gpt-4o', 'chat', 1, 'openai', 'upstream_error', 502, 0, 10, 0, ?)`,
+		adminOrg, adminUID, ts,
+		adminOrg, adminUID, ts,
+		adminOrg, adminUID, ts,
+		adminOrg, adminUID, ts,
+		adminOrg, adminUID, ts,
+		adminOrg, adminUID, ts,
+		adminOrg, adminUID, ts,
+		adminOrg, adminUID, ts,
+	)
+
+	var invChatID, invImgID uint64
+	db.Raw("SELECT id FROM logs WHERE request_id = 'inv-chat-1'").Scan(&invChatID)
+	db.Raw("SELECT id FROM logs WHERE request_id = 'inv-img-1'").Scan(&invImgID)
+	dbExec(`INSERT INTO invocation_contents (invocation_id, request_id, request_content, response_content, billing_detail)
+		VALUES
+		(?, 'inv-chat-1', '{"messages":[]}', '{"usage":{"prompt_tokens":20,"completion_tokens":10}}', '计算过程: Token 计费 -> (20输入*1 + 10输出*2)/1M * 1.00倍率(原价)'),
+		(?, 'inv-img-1', '{"prompt":"cat"}', '{"data":[{"url":"https://cdn.example.com/cat.png"}]}', '计算过程: 按张计费 -> (1张 * 0.04单价 * 1.00倍率(原价))'),
+		(99999, 't-dedup-1', '{"prompt":"vid"}', '{"status":"succeeded","usage":{"completion_tokens":100}}', '计算过程: Seedance2 -> 100 | [预扣结算] 已预扣 1元，实际消费 0.5元，退还差额 0.5元')`,
+		invChatID, invImgID,
+	)
+
+	// Verify all types (default omits failed invocation rows while showing tasks + successful invocations deduplicated).
+	cases := []struct {
+		name      string
+		query     string
+		wantTotal int
+	}{
+		{name: "all deduplicated", query: "/api/v1/task_logs?page=1&per_page=50", wantTotal: 8},
+		{name: "chat", query: "/api/v1/task_logs?action_type=chat", wantTotal: 1},
+		{name: "audio", query: "/api/v1/task_logs?action_type=audio", wantTotal: 1},
+		{name: "embedding", query: "/api/v1/task_logs?action_type=embedding", wantTotal: 1},
+		{name: "rerank", query: "/api/v1/task_logs?action_type=rerank", wantTotal: 1},
+		{name: "vision", query: "/api/v1/task_logs?action_type=vision", wantTotal: 3},
+		{name: "image", query: "/api/v1/task_logs?action_type=image", wantTotal: 2},
+		{name: "video", query: "/api/v1/task_logs?action_type=video", wantTotal: 1},
+		{name: "other includes non-chat/image/video invocations", query: "/api/v1/task_logs?action_type=other", wantTotal: 4},
+		{name: "explicit fail status includes failed chat", query: "/api/v1/task_logs?status=fail", wantTotal: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, resp := doWithTimezone(t, srv, "GET", tc.query, adminTok, "Asia/Shanghai")
+			if w.Code != http.StatusOK {
+				t.Fatalf("status=%d resp=%v", w.Code, resp)
+			}
+			if got := int(resp["total"].(float64)); got != tc.wantTotal {
+				t.Fatalf("query %s total=%d, want %d (data=%v)", tc.query, got, tc.wantTotal, resp["data"])
+			}
+		})
+	}
+
+	// Verify image preview_urls & row_key/record_source on invocation row.
+	_, imgResp := doWithTimezone(t, srv, "GET", "/api/v1/task_logs?action_type=image", adminTok, "Asia/Shanghai")
+	foundInvImg := false
+	for _, raw := range imgResp["data"].([]any) {
+		row := raw.(map[string]any)
+		if row["log_id"] == "inv-img-1" {
+			foundInvImg = true
+			if row["record_source"] != "invocation" || !strings.HasPrefix(row["row_key"].(string), "inv:") {
+				t.Fatalf("unexpected row metadata: %+v", row)
+			}
+			urls, _ := row["preview_urls"].([]any)
+			if len(urls) != 1 || urls[0] != "https://cdn.example.com/cat.png" {
+				t.Fatalf("expected preview_urls extracted for image invocation, got %+v", row["preview_urls"])
+			}
+		}
+	}
+	if !foundInvImg {
+		t.Fatal("inv-img-1 missing from image task logs")
+	}
+
+	// Verify task detail enriches from invocation_contents by request_id.
+	wDet, detResp := doWithTimezone(t, srv, "GET", "/api/v1/task_logs/t-dedup-1/detail", adminTok, "Asia/Shanghai")
+	if wDet.Code != http.StatusOK {
+		t.Fatalf("task detail status=%d resp=%v", wDet.Code, detResp)
+	}
+	if !strings.Contains(detResp["billing_detail"].(string), "[预扣结算]") || !strings.Contains(detResp["request_content"].(string), `"vid"`) {
+		t.Fatalf("task detail did not enrich from invocation_contents: %+v", detResp)
+	}
+
+	// Verify invocation detail works via /api/v1/logs/:id/detail.
+	wInvDet, invDetResp := doWithTimezone(t, srv, "GET", fmt.Sprintf("/api/v1/logs/%d/detail", invChatID), adminTok, "Asia/Shanghai")
+	if wInvDet.Code != http.StatusOK {
+		t.Fatalf("inv detail status=%d resp=%v", wInvDet.Code, invDetResp)
+	}
+	if !strings.Contains(invDetResp["billing_detail"].(string), "计算过程: Token 计费") {
+		t.Fatalf("unexpected inv detail billing_detail: %+v", invDetResp)
 	}
 }
 
@@ -391,7 +543,7 @@ func TestV1FinanceAdminAndArkFilters(t *testing.T) {
 	}
 
 	// Finance daily-stats upper bound & all-time model_stats
-	dbExec(`INSERT INTO invocations (org_id, user_id, api_key_id, request_id, model, modality, channel_id, provider, status, status_code, prompt_tokens, completion_tokens, cost_usd, group_name, created_at)
+	dbExec(`INSERT INTO logs (org_id, user_id, api_key_id, request_id, model, modality, channel_id, provider, status, status_code, prompt_tokens, completion_tokens, cost_usd, group_name, created_at)
 		VALUES
 		(?, ?, 0, 'fin-old', 'model-old', 'chat', 1, 'openai', 'success', 200, 10, 10, 1.5, 'default', ?),
 		(?, ?, 0, 'fin-new', 'model-new', 'chat', 1, 'openai', 'success', 200, 10, 10, 2.5, 'default', ?)`,
@@ -399,6 +551,10 @@ func TestV1FinanceAdminAndArkFilters(t *testing.T) {
 		adminOrg, adminUID, recentTS,
 	)
 	oldDay := nowUTC.AddDate(0, 0, -5).In(shanghai).Format("2006-01-02")
+	oldStart, _ := time.ParseInLocation("2006-01-02", oldDay, shanghai)
+	if _, err := invocation.SyncDailyStatsRange(context.Background(), db, shanghai, oldStart, oldStart.AddDate(0, 0, 1)); err != nil {
+		t.Fatalf("sync daily stats for oldDay: %v", err)
+	}
 	histPath := fmt.Sprintf("/api/v1/finance/daily-stats?start_date=%s&end_date=%s", oldDay, oldDay)
 	w, histOut := doWithTimezone(t, srv, "GET", histPath, adminTok, "Asia/Shanghai")
 	if w.Code != http.StatusOK {

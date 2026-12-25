@@ -73,7 +73,7 @@ func TestAdminSetUserRemark(t *testing.T) {
 func TestAdminUsageByUser(t *testing.T) {
 	srv, db := setupRelayServer(t)
 	// 直插调用记录：user 7 烧 $3（2 次，1 成功），user 9 烧 $1（1 次成功）
-	db.Exec(`INSERT INTO invocations (org_id,user_id,api_key_id,request_id,model,status,prompt_tokens,completion_tokens,cost_usd,created_at)
+	db.Exec(`INSERT INTO logs (org_id,user_id,api_key_id,request_id,model,status,prompt_tokens,completion_tokens,cost_usd,created_at)
 		VALUES (7,7,1,'r1','gpt','success',100,50,'2.0',CURRENT_TIMESTAMP),
 		       (7,7,1,'r2','gpt','upstream_error',10,0,'1.0',CURRENT_TIMESTAMP),
 		       (9,9,1,'r3','gpt','success',200,80,'1.0',CURRENT_TIMESTAMP)`)

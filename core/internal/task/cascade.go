@@ -315,7 +315,7 @@ func (s *Service) resolveDraftTaskPinning(ctx context.Context, in SubmitInput) (
 	if err := s.DB.WithContext(ctx).
 		Where("org_id = ? AND task_id = ?", in.OrgID, draftID).
 		First(&src).Error; err != nil || src.UpstreamTaskID == "" {
-		if strings.HasPrefix(draftID, "task_") {
+		if strings.HasPrefix(draftID, "tsk_") || strings.HasPrefix(draftID, "task_") {
 			return in, false, &UpstreamRejectedError{
 				StatusCode: 400,
 				Message:    "referenced draft task not found",

@@ -33,6 +33,7 @@ import {
   DollarOutlined,
   FileTextOutlined,
   FundOutlined,
+  GiftOutlined,
   GlobalOutlined,
   HomeOutlined,
   InfoCircleOutlined,
@@ -283,6 +284,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
         label: t('menu.marketing_group', '营销通知'),
         children: [
           { key: `${adminBase}/marketing/announcements`, icon: <NotificationOutlined />, label: t('menu.announcements', '系统公告') },
+          { key: `${adminBase}/marketing/redemptions`, icon: <GiftOutlined />, label: t('menu.redemptions', '兑换券管理') },
         ],
       },
       {
@@ -290,8 +292,10 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
         icon: <TeamOutlined />,
         label: t('menu.user_management', '用户管理'),
         children: [
-          { key: `${adminBase}/users`, icon: <TeamOutlined />, label: t('admin.users', '用户与组织') },
+          { key: `${adminBase}/users`, icon: <UserOutlined />, label: t('menu.user_list', '普通用户列表') },
+          { key: `${adminBase}/admins`, icon: <SafetyCertificateOutlined />, label: t('menu.admin_list', '管理员列表') },
           { key: `${adminBase}/group-ratios`, icon: <DollarOutlined />, label: t('admin.group_ratios', '分组倍率') },
+          { key: `${adminBase}/user-analytics`, icon: <LineChartOutlined />, label: t('menu.user_analytics', '用户数据分析') },
         ],
       },
       {
@@ -341,6 +345,11 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
       if (p.includes('/forward-rules')) return `${adminBase}/forward-rules`;
       if (p.includes('/models')) return `${adminBase}/models`;
       if (p.includes('/announcements')) return `${adminBase}/marketing/announcements`;
+      if (p.includes('/marketing/redemptions')) return `${adminBase}/marketing/redemptions`;
+      if (p.includes('/admins')) return `${adminBase}/admins`;
+      if (p.includes('/user-analytics')) return `${adminBase}/user-analytics`;
+      if (p.includes('/users')) return `${adminBase}/users`;
+      if (p.includes('/group-ratios')) return `${adminBase}/group-ratios`;
       if (p.includes('/recharges') || p.includes('/finance/recharges')) return `${adminBase}/finance/recharges`;
       if (p.includes('/finance/orders')) return `${adminBase}/finance/orders`;
       if (p.includes('/finance/analysis')) return `${adminBase}/finance/analysis`;
@@ -363,7 +372,12 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
       return 'sub-models';
     }
     if (selectedKey.includes('/marketing/')) return 'sub-marketing';
-    if (selectedKey.includes('/users') || selectedKey.includes('/group-ratios')) return 'sub-users';
+    if (
+      selectedKey.includes('/users') ||
+      selectedKey.includes('/admins') ||
+      selectedKey.includes('/group-ratios') ||
+      selectedKey.includes('/user-analytics')
+    ) return 'sub-users';
     if (selectedKey.includes('/finance/')) return 'sub-finance';
     if (
       selectedKey.includes('/settings') ||
@@ -406,7 +420,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
   );
 
   return (
-    <Layout className="laiai-console-shell" style={{ minHeight: '100dvh', background: antdToken.colorBgLayout }}>
+    <Layout className="laiai-console-shell" style={{ minHeight: '100dvh', background: antdToken.colorBgLayout, overflowX: 'hidden' }}>
       <Sider
         className="custom-sider"
         theme={isLight ? 'light' : 'dark'}
@@ -836,7 +850,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
           </Space>
         </Header>
 
-        <Content style={{ padding: isMobile ? 12 : 16, width: '100%', minWidth: 0, overflowX: 'hidden' }}>
+        <Content style={{ padding: isMobile ? '8px 10px 16px' : 16, width: '100%', minWidth: 0, overflowX: 'hidden' }}>
           <Outlet context={outletCtx} />
         </Content>
       </Layout>

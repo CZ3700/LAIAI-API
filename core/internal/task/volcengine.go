@@ -33,6 +33,7 @@ type QueryResult struct {
 	ResultURL        string
 	LastFrameURL     string
 	CompletionTokens int64
+	RawUsage         json.RawMessage
 	FailReason       string
 	// ResultRef：产物二跳取件的中间引用（如 hailuo 的 file_id）——succeeded 时若 ResultURL 为空
 	// 而 ResultRef 非空且 adaptor 实现 ResultFetcher，pollOne 会二跳换取真实 ResultURL（接口缺口②）。
@@ -408,6 +409,32 @@ func (volcengineTask) QueryRequest(ctx context.Context, ch *relay.Channel, crede
 	return req, nil
 }
 
+func cloneNonEmptyJSONObject(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("{}")) {
+		return nil
+	}
+	var obj map[string]any
+	if json.Unmarshal(trimmed, &obj) != nil || len(obj) == 0 {
+		return nil
+	}
+	return append(json.RawMessage(nil), trimmed...)
+}
+
+func parseTaskUsageCounts(raw json.RawMessage) (completionTokens, totalTokens int64) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return 0, 0
+	}
+	var u struct {
+		CompletionTokens int64 `json:"completion_tokens"`
+		TotalTokens      int64 `json:"total_tokens"`
+	}
+	if json.Unmarshal(raw, &u) != nil {
+		return 0, 0
+	}
+	return u.CompletionTokens, u.TotalTokens
+}
+
 func (volcengineTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
@@ -422,10 +449,7 @@ func (volcengineTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 			VideoURL     string `json:"video_url"`
 			LastFrameURL string `json:"last_frame_url"`
 		} `json:"content"`
-		Usage struct {
-			CompletionTokens int64 `json:"completion_tokens"`
-			TotalTokens      int64 `json:"total_tokens"`
-		} `json:"usage"`
+		Usage json.RawMessage `json:"usage"`
 		Error struct {
 			Message string `json:"message"`
 		} `json:"error"`
@@ -441,14 +465,15 @@ func (volcengineTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("task: upstream query parse: %w", err)
 	}
-	completionTokens := parsed.Usage.CompletionTokens
-	if completionTokens <= 0 && parsed.Usage.TotalTokens > 0 {
-		completionTokens = parsed.Usage.TotalTokens
+	completionTokens, totalTokens := parseTaskUsageCounts(parsed.Usage)
+	if completionTokens <= 0 && totalTokens > 0 {
+		completionTokens = totalTokens
 	}
 	out := QueryResult{
 		ResultURL:        parsed.Content.VideoURL,
 		LastFrameURL:     parsed.Content.LastFrameURL,
 		CompletionTokens: completionTokens,
+		RawUsage:         cloneNonEmptyJSONObject(parsed.Usage),
 		FailReason:       parsed.Error.Message,
 		Resolution:       strings.TrimSpace(parsed.Resolution),
 		Ratio:            strings.TrimSpace(parsed.Ratio),

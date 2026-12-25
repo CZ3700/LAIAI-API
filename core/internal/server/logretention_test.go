@@ -7,21 +7,21 @@ import (
 
 func TestLogContentRetentionPreservesInvocationRow(t *testing.T) {
 	fixture, db := setupRelayServer(t)
-	if err := db.Exec("INSERT INTO invocations (org_id, api_key_id, request_id, model, status, created_at) VALUES (1, 1, 'retained', 'm', 'success', '2000-01-01 00:00:00')").Error; err != nil {
+	if err := db.Exec("INSERT INTO logs (org_id, api_key_id, request_id, model, status, created_at) VALUES (1, 1, 'retained', 'm', 'success', '2000-01-01 00:00:00')").Error; err != nil {
 		t.Fatal(err)
 	}
 	if _, err := fixture.srv.CleanupLogContent(context.Background(), 7); err != nil {
 		t.Fatal(err)
 	}
 	var n int64
-	if err := db.Raw("SELECT COUNT(*) FROM invocations WHERE request_id = 'retained'").Scan(&n).Error; err != nil || n != 1 {
+	if err := db.Raw("SELECT COUNT(*) FROM logs WHERE request_id = 'retained'").Scan(&n).Error; err != nil || n != 1 {
 		t.Fatalf("retained invocation count = %d, err = %v", n, err)
 	}
 }
 
 func TestAdminLogStats(t *testing.T) {
 	srv, db := setupRelayServer(t)
-	db.Exec(`INSERT INTO invocations (org_id,api_key_id,request_id,model,status,created_at) VALUES
+	db.Exec(`INSERT INTO logs (org_id,api_key_id,request_id,model,status,created_at) VALUES
 		(1,1,'s1','m','success','2020-06-01 00:00:00'),
 		(1,1,'s2','m','success', CURRENT_TIMESTAMP)`)
 	db.Exec(`INSERT INTO ext_settings (name,value) VALUES ('audit_log_retention_days','30')`)

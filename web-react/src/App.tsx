@@ -45,6 +45,9 @@ const MessageNotification = lazy(() => import('./pages/Admin/MessageNotification
 const OAuthSettings = lazy(() => import('./pages/Admin/OAuthSettings'));
 const SystemAbout = lazy(() => import('./pages/Admin/SystemAbout'));
 const Announcements = lazy(() => import('./pages/Admin/Marketing/Announcements'));
+const Redemptions = lazy(() => import('./pages/Admin/Marketing/Redemptions'));
+const RedemptionGenerate = lazy(() => import('./pages/Admin/Marketing/RedemptionGenerate'));
+const UserAnalytics = lazy(() => import('./pages/Admin/UserAnalytics'));
 
 // Retained laiai-specific Admin Modules
 const UsersOrgsPage = lazy(() => import('./pages/Admin/UsersOrgsPage'));
@@ -167,9 +170,13 @@ const App: React.FC = () => {
             <Route path={`/${adminPath}/forward-rules/edit/:id`} element={<ForwardRules />} />
 
             <Route path={`/${adminPath}/marketing/announcements`} element={<Announcements />} />
+            <Route path={`/${adminPath}/marketing/redemptions`} element={<Redemptions />} />
+            <Route path={`/${adminPath}/marketing/redemptions/new`} element={<RedemptionGenerate />} />
             <Route path={`/${adminPath}/announcements`} element={<Navigate to={`/${adminPath}/marketing/announcements`} replace />} />
 
             <Route path={`/${adminPath}/users`} element={<UsersOrgsPage />} />
+            <Route path={`/${adminPath}/admins`} element={<UsersOrgsPage />} />
+            <Route path={`/${adminPath}/user-analytics`} element={<UserAnalytics />} />
             <Route path={`/${adminPath}/group-ratios`} element={<GroupRatiosPage />} />
 
             <Route path={`/${adminPath}/finance/recharges`} element={<RechargeRecords />} />

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/idgen"
 )
 
 // Anthropic 原生入站端点（POST /anthropic/v1/messages）——让 Claude Code / Anthropic SDK
@@ -901,7 +902,7 @@ func (s *anthropicSSE) start(w sseFlusher) {
 	s.started = true
 	s.toolBlock = map[int]int{}
 	if s.id == "" {
-		s.id = "msg_" + newRequestID()
+		s.id = "msg_" + idgen.NewULID()
 	}
 	writeSSE(w, "message_start", map[string]any{
 		"type": "message_start",

@@ -15,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/idgen"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/relay"
@@ -92,7 +93,8 @@ func (s *Server) requireSuperadmin() gin.HandlerFunc {
 
 type grantReq struct {
 	OrgID          uint64 `json:"org_id" binding:"required"`
-	Mode           string `json:"mode"` // add | subtract | override；空=add（向后兼容）
+	Mode           string `json:"mode"`            // add | subtract | override；空=add（向后兼容）
+	CreditCategory string `json:"credit_category"` // system | gift；仅 add 时区分 admin_grant vs admin_gift
 	AmountUSD      string `json:"amount_usd" binding:"required"`
 	Reason         string `json:"reason" binding:"required"`
 	IdempotencyKey string `json:"idempotency_key" binding:"required"`
@@ -131,16 +133,21 @@ func (s *Server) adminGrantCredit(c *gin.Context) {
 			return err
 		}
 		var delta decimal.Decimal
-		var kind, refType string
+		var kind, refType, orderNo string
 		switch mode {
 		case "add":
-			delta, kind, refType = amount, ledger.KindGrant, "admin_grant"
+			refType = "admin_grant"
+			if strings.EqualFold(strings.TrimSpace(req.CreditCategory), "gift") {
+				refType = "admin_gift"
+				orderNo = idgen.NewGiftOrderNo(s.now())
+			} else {
+				orderNo = idgen.NewSystemOrderNo(s.now())
+			}
+			delta, kind = amount, ledger.KindGrant
 		case "subtract":
 			delta, kind, refType = amount.Neg(), ledger.KindDebit, "admin_debit"
+			orderNo = idgen.NewSystemOrderNo(s.now())
 		case "override":
-			// P2-12 严格：跨**所有分片**行锁读 Σposted，再算 delta=目标-org总额，持锁到事务结束，
-			// 确保订正精确落到目标。未分片(n=1)时 LockOrgPosted==LockAccount(shard0)，逐字一致；
-			// 分片后必须按 org 总额算 delta（旧的单账户读会忽略其余分片→订偏）。
 			total, lerr := ledger.LockOrgPosted(tx, req.OrgID, ledger.AccountUserCredit)
 			if lerr != nil {
 				return lerr
@@ -148,24 +155,24 @@ func (s *Server) adminGrantCredit(c *gin.Context) {
 			delta = amount.Sub(total)
 			if delta.IsZero() {
 				noop, balanceAfter = true, total
-				return nil // 已等于目标，无需过账
+				return nil
 			}
 			if delta.IsNegative() {
 				kind, refType = ledger.KindDebit, "admin_override"
 			} else {
 				kind, refType = ledger.KindGrant, "admin_override"
 			}
+			orderNo = idgen.NewSystemOrderNo(s.now())
 		default:
 			return errBadAdjustMode
 		}
-		// 调账落主分片（shard 0）。⚠ 分片 org 的负向调账（subtract / override-down）若 shard 0 可用
-		// 不足会 409 失败（安全失败，不动其余分片）——运营需先 RebalanceShards 归集到主分片再调。
 		_, applied, err = ledger.Post(tx, ledger.PostInput{
 			IdempotencyKey: "admin_adjust:" + req.IdempotencyKey,
 			AccountID:      acc.ID,
 			Kind:           kind,
 			Delta:          delta,
 			RefType:        refType,
+			RefID:          orderNo,
 			Reason:         req.Reason,
 		})
 		if err != nil {
@@ -937,7 +944,7 @@ func (s *Server) adminListOrgs(c *gin.Context) {
 		LEFT JOIN (
 		    SELECT org_id, COUNT(*) AS calls,
 		           COALESCE(SUM(cost_usd), 0) AS spend, MAX(created_at) AS last_active
-		    FROM invocations GROUP BY org_id
+		    FROM logs GROUP BY org_id
 		) iv ON iv.org_id = o.id
 		ORDER BY o.id`).Scan(&rows).Error
 	if err != nil {
@@ -1569,6 +1576,7 @@ func (s *Server) adminCreateUser(c *gin.Context) {
 	s.writeAudit(c, "user_create", strconv.FormatUint(user.ID, 10), "created user role="+role)
 	c.JSON(http.StatusCreated, gin.H{
 		"id":           user.ID,
+		"uid":          cmp.Or(strings.TrimSpace(user.UID), strconv.FormatUint(user.ID, 10)),
 		"email":        user.Email,
 		"display_name": user.DisplayName,
 		"role":         role,
@@ -1579,42 +1587,177 @@ func (s *Server) adminCreateUser(c *gin.Context) {
 	})
 }
 
-// adminListUsers：GET /api/admin/users?page=&q= —— 用户清单（含状态/注册时间，运营视图）。
-func (s *Server) adminListUsers(c *gin.Context) {
-	page := 1
-	if n, err := strconv.Atoi(c.Query("page")); err == nil && n > 0 {
-		page = n
-	}
-	const pageSize = 30
-	rdb := s.db.WithContext(c.Request.Context())
+var giftCreditRefTypes = []string{
+	"admin_gift",
+	"topup_bonus",
+	"welcome_grant",
+	"invite_grant",
+	"redemption",
+}
 
-	where, args := "", []any{}
-	if kw := strings.TrimSpace(c.Query("q")); kw != "" {
-		pat := "%" + escapeSQLLike(strings.ToLower(kw)) + "%"
-		where = ` WHERE LOWER(u.email) LIKE ? ESCAPE '\' OR LOWER(u.display_name) LIKE ? ESCAPE '\' OR CAST(u.id AS TEXT) = ?`
-		args = append(args, pat, pat, kw)
-	}
-	var total int64
-	rdb.Raw("SELECT COUNT(*) FROM users u"+where, args...).Scan(&total)
+var giftLedgerRefTypes = []string{
+	"admin_gift",
+	"topup_bonus",
+	"welcome_grant",
+	"invite_grant",
+	"redemption",
+	"redemption_refund",
+}
 
-	// 每个用户带出其个人组织(kind=0)与余额——授信入账（加余额）的 ledger 目标。
-	// 相关子查询锁定唯一个人组织，避免 owner 多组织 JOIN 扇出导致行重复/分页错乱。
-	rows := make([]struct {
-		ID           uint64          `json:"id"`
-		Email        string          `json:"email"`
-		DisplayName  string          `json:"display_name"`
-		Status       int8            `json:"status"`
-		Role         string          `json:"role"` // 平台角色（0020 RBAC）
-		OrgID        uint64          `json:"org_id"`
-		Balance      decimal.Decimal `json:"balance"`
-		Group        string          `json:"group"`          // 个人组织计费分组（=层级/tier）
-		Invited      int64           `json:"invited"`        // 该用户邀请的组织数
-		InviterOrgID uint64          `json:"inviter_org_id"` // 邀请来源组织（0=无）
-		AdminRemark  string          `json:"admin_remark"`   // 运营备注（0025，gap P2-B）
-	}, 0)
-	pageArgs := append(append([]any{}, args...), pageSize, (page-1)*pageSize)
-	rdb.Raw(`
-		SELECT u.id, u.email, u.display_name, u.status, u.role, u.admin_remark,
+type adminUserRow struct {
+	ID                uint64          `gorm:"column:id" json:"id"`
+	UID               string          `gorm:"column:uid" json:"uid"`
+	Email             string          `gorm:"column:email" json:"email"`
+	DisplayName       string          `gorm:"column:display_name" json:"display_name"`
+	Status            int8            `gorm:"column:status" json:"status"`
+	Role              string          `gorm:"column:role" json:"role"`
+	OrgID             uint64          `gorm:"column:org_id" json:"org_id"`
+	Balance           decimal.Decimal `gorm:"column:balance" json:"balance"`
+	CommissionBalance decimal.Decimal `gorm:"-" json:"commission_balance"`
+	GiftReceived      decimal.Decimal `gorm:"-" json:"gift_received"`
+	MonthSpend        decimal.Decimal `gorm:"-" json:"month_spend"`
+	Spend             decimal.Decimal `gorm:"-" json:"spend"`
+	Calls             int64           `gorm:"-" json:"calls"`
+	Group             string          `gorm:"column:group" json:"group"`
+	Invited           int64           `gorm:"column:invited" json:"invited"`
+	InviterOrgID      uint64          `gorm:"column:inviter_org_id" json:"inviter_org_id"`
+	AdminRemark       string          `gorm:"column:admin_remark" json:"admin_remark"`
+	Mobile            string          `gorm:"column:mobile" json:"mobile"`
+	WechatID          string          `gorm:"column:wechat_id" json:"wechat_id"`
+	WechatName        string          `gorm:"column:wechat_name" json:"wechat_name"`
+	PayEnabled        int8            `gorm:"column:pay_enabled" json:"pay_enabled"`
+	ModelDiscounts    string          `gorm:"column:model_discounts" json:"model_discounts"`
+	TOTPEnabled       int8            `gorm:"column:totp_enabled" json:"totp_enabled"`
+	KYCCount          int64           `gorm:"-" json:"kyc_count"`
+	CreatedAt         time.Time       `gorm:"column:created_at" json:"created_at"`
+	UpdatedAt         time.Time       `gorm:"column:updated_at" json:"updated_at"`
+}
+
+func (s *Server) hydrateAdminUserRows(ctx context.Context, rows []adminUserRow) {
+	if len(rows) == 0 {
+		return
+	}
+	userIDs := make([]uint64, 0, len(rows))
+	orgIDs := make([]uint64, 0, len(rows))
+	for _, r := range rows {
+		userIDs = append(userIDs, r.ID)
+		if r.OrgID > 0 {
+			orgIDs = append(orgIDs, r.OrgID)
+		}
+	}
+	rdb := s.db.WithContext(ctx)
+	if len(orgIDs) > 0 {
+		var stats []struct {
+			OrgID uint64
+			Calls int64
+			Spend decimal.Decimal
+		}
+		_ = rdb.Table("logs").
+			Select("org_id, COUNT(*) AS calls, COALESCE(SUM(cost_usd), 0) AS spend").
+			Where("org_id IN ?", orgIDs).
+			Group("org_id").
+			Scan(&stats).Error
+		statMap := make(map[uint64]struct {
+			calls int64
+			spend decimal.Decimal
+		}, len(stats))
+		for _, st := range stats {
+			statMap[st.OrgID] = struct {
+				calls int64
+				spend decimal.Decimal
+			}{calls: st.Calls, spend: st.Spend}
+		}
+		for i := range rows {
+			if st, ok := statMap[rows[i].OrgID]; ok {
+				rows[i].Calls = st.calls
+				rows[i].Spend = st.spend
+			}
+		}
+
+		now := s.now().UTC()
+		monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+		var mStats []struct {
+			OrgID uint64
+			Spend decimal.Decimal
+		}
+		_ = rdb.Table("logs").
+			Select("org_id, COALESCE(SUM(cost_usd), 0) AS spend").
+			Where("org_id IN ? AND created_at >= ?", orgIDs, monthStart).
+			Group("org_id").
+			Scan(&mStats).Error
+		mMap := make(map[uint64]decimal.Decimal, len(mStats))
+		for _, ms := range mStats {
+			mMap[ms.OrgID] = ms.Spend
+		}
+
+		var commRows []struct {
+			OrgID   uint64
+			Balance decimal.Decimal
+		}
+		_ = rdb.Model(&ledger.Account{}).
+			Select("org_id, COALESCE(SUM(posted_balance), 0) AS balance").
+			Where("org_id IN ? AND type = ?", orgIDs, ledger.AccountUserCommission).
+			Group("org_id").
+			Scan(&commRows).Error
+		commMap := make(map[uint64]decimal.Decimal, len(commRows))
+		for _, cr := range commRows {
+			commMap[cr.OrgID] = cr.Balance
+		}
+
+		var giftRows []struct {
+			OrgID uint64
+			Total decimal.Decimal
+		}
+		_ = rdb.Table("ledger_journal j").
+			Joins("JOIN ledger_accounts a ON a.id = j.account_id").
+			Select("a.org_id, COALESCE(SUM(j.delta), 0) AS total").
+			Where("a.org_id IN ? AND a.type = ? AND j.delta > 0 AND j.ref_type IN ?", orgIDs, ledger.AccountUserCredit, giftCreditRefTypes).
+			Group("a.org_id").
+			Scan(&giftRows).Error
+		giftMap := make(map[uint64]decimal.Decimal, len(giftRows))
+		for _, gr := range giftRows {
+			giftMap[gr.OrgID] = gr.Total
+		}
+
+		for i := range rows {
+			rows[i].MonthSpend = mMap[rows[i].OrgID]
+			rows[i].CommissionBalance = commMap[rows[i].OrgID]
+			rows[i].GiftReceived = giftMap[rows[i].OrgID]
+		}
+	}
+	var kycStats []struct {
+		UserID uint64
+		Cnt    int64
+	}
+	if err := rdb.Table("user_kyc").
+		Select("user_id, COUNT(*) AS cnt").
+		Where("user_id IN ?", userIDs).
+		Group("user_id").
+		Scan(&kycStats).Error; err == nil {
+		kycMap := make(map[uint64]int64, len(kycStats))
+		for _, ks := range kycStats {
+			kycMap[ks.UserID] = ks.Cnt
+		}
+		for i := range rows {
+			rows[i].KYCCount = kycMap[rows[i].ID]
+		}
+	}
+	for i := range rows {
+		if strings.TrimSpace(rows[i].UID) == "" {
+			rows[i].UID = strconv.FormatUint(rows[i].ID, 10)
+		}
+		if strings.TrimSpace(rows[i].ModelDiscounts) == "" {
+			rows[i].ModelDiscounts = "{}"
+		}
+	}
+}
+
+func (s *Server) queryAdminUserRowByID(ctx context.Context, id uint64) (*adminUserRow, error) {
+	rows := make([]adminUserRow, 0, 1)
+	err := s.db.WithContext(ctx).Raw(`
+		SELECT u.id, COALESCE(u.uid, '') AS uid, u.email, u.display_name, u.status, u.role, u.admin_remark,
+		       u.mobile, u.wechat_id, u.wechat_name, u.pay_enabled, u.model_discounts,
+		       u.totp_enabled, u.created_at, u.updated_at,
 		       COALESCE(o.id, 0) AS org_id,
 		       (SELECT COALESCE(SUM(la.posted_balance), 0) FROM ledger_accounts la
 		           WHERE la.org_id = o.id AND la.type = 'user_credit') AS balance,
@@ -1626,10 +1769,719 @@ func (s *Server) adminListUsers(c *gin.Context) {
 		    SELECT om.org_id FROM org_members om
 		    JOIN organizations oo ON oo.id = om.org_id
 		    WHERE om.user_id = u.id AND om.role IN ('superadmin', 'owner') AND oo.kind = 0
-		    ORDER BY om.org_id LIMIT 1)`+
-		where+` ORDER BY u.id DESC LIMIT ? OFFSET ?`, pageArgs...).Scan(&rows)
+		    ORDER BY om.org_id LIMIT 1)
+		WHERE u.id = ? LIMIT 1`, id).Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	s.hydrateAdminUserRows(ctx, rows)
+	return &rows[0], nil
+}
+
+// adminListUsers：GET /api/admin/users?page=&page_size=&scope=&role=&status=&group=&q=
+func (s *Server) adminListUsers(c *gin.Context) {
+	page := 1
+	if n, err := strconv.Atoi(c.Query("page")); err == nil && n > 0 {
+		page = n
+	}
+	pageSize := 30
+	if n, err := strconv.Atoi(c.Query("page_size")); err == nil && n > 0 {
+		pageSize = min(100, n)
+	}
+	ctx := c.Request.Context()
+	rdb := s.db.WithContext(ctx)
+
+	conds := make([]string, 0, 5)
+	args := make([]any, 0, 8)
+	switch strings.ToLower(strings.TrimSpace(c.Query("scope"))) {
+	case "users":
+		conds = append(conds, "(u.role = 'user' OR u.role = '' OR u.role IS NULL)")
+	case "admins":
+		conds = append(conds, "u.role IN ('superadmin', 'admin', 'support')")
+	}
+	if role := strings.ToLower(strings.TrimSpace(c.Query("role"))); role != "" && role != "all" {
+		if identity.ValidRole(role) {
+			conds = append(conds, "u.role = ?")
+			args = append(args, role)
+		}
+	}
+	if st := strings.TrimSpace(c.Query("status")); st != "" && st != "all" {
+		if parsed, err := strconv.Atoi(st); err == nil && (parsed == 0 || parsed == 1 || parsed == 2) {
+			conds = append(conds, "u.status = ?")
+			args = append(args, parsed)
+		}
+	}
+	if grp := strings.TrimSpace(c.Query("group")); grp != "" && grp != "all" {
+		conds = append(conds, "COALESCE(o.group_name, 'default') = ?")
+		args = append(args, grp)
+	}
+	if kw := strings.TrimSpace(c.Query("q")); kw != "" {
+		pat := "%" + escapeSQLLike(strings.ToLower(kw)) + "%"
+		if len(kw) >= 4 {
+			conds = append(conds, `(LOWER(u.email) LIKE ? ESCAPE '\' OR LOWER(u.display_name) LIKE ? ESCAPE '\' OR LOWER(u.admin_remark) LIKE ? ESCAPE '\' OR LOWER(u.mobile) LIKE ? ESCAPE '\' OR LOWER(COALESCE(u.uid, '')) LIKE ? ESCAPE '\' OR CAST(u.id AS TEXT) = ?)`)
+			args = append(args, pat, pat, pat, pat, pat, kw)
+		} else {
+			conds = append(conds, `(LOWER(u.email) LIKE ? ESCAPE '\' OR LOWER(u.display_name) LIKE ? ESCAPE '\' OR LOWER(u.admin_remark) LIKE ? ESCAPE '\' OR LOWER(u.mobile) LIKE ? ESCAPE '\' OR COALESCE(u.uid, '') = ? OR CAST(u.id AS TEXT) = ?)`)
+			args = append(args, pat, pat, pat, pat, kw, kw)
+		}
+	}
+
+	baseJoin := `
+		FROM users u
+		LEFT JOIN organizations o ON o.id = (
+		    SELECT om.org_id FROM org_members om
+		    JOIN organizations oo ON oo.id = om.org_id
+		    WHERE om.user_id = u.id AND om.role IN ('superadmin', 'owner') AND oo.kind = 0
+		    ORDER BY om.org_id LIMIT 1)`
+	where := ""
+	if len(conds) > 0 {
+		where = " WHERE " + strings.Join(conds, " AND ")
+	}
+	var total int64
+	if err := rdb.Raw("SELECT COUNT(*)"+baseJoin+where, args...).Scan(&total).Error; err != nil {
+		s.Log().Error("adminListUsers count failed", "err", err)
+		fail(c, http.StatusInternalServerError, "query users failed")
+		return
+	}
+
+	rows := make([]adminUserRow, 0, pageSize)
+	pageArgs := append(append([]any{}, args...), pageSize, (page-1)*pageSize)
+	if err := rdb.Raw(`
+		SELECT u.id, COALESCE(u.uid, '') AS uid, u.email, u.display_name, u.status, u.role, u.admin_remark,
+		       u.mobile, u.wechat_id, u.wechat_name, u.pay_enabled, u.model_discounts,
+		       u.totp_enabled, u.created_at, u.updated_at,
+		       COALESCE(o.id, 0) AS org_id,
+		       (SELECT COALESCE(SUM(la.posted_balance), 0) FROM ledger_accounts la
+		           WHERE la.org_id = o.id AND la.type = 'user_credit') AS balance,
+		       COALESCE(o.group_name, 'default') AS "group",
+		       COALESCE(o.inviter_org_id, 0) AS inviter_org_id,
+		       (SELECT COUNT(*) FROM organizations oi WHERE oi.inviter_org_id = o.id) AS invited`+
+		baseJoin+where+` ORDER BY u.id DESC LIMIT ? OFFSET ?`, pageArgs...).Scan(&rows).Error; err != nil {
+		s.Log().Error("adminListUsers scan failed", "err", err)
+		fail(c, http.StatusInternalServerError, "query users failed")
+		return
+	}
+	s.hydrateAdminUserRows(ctx, rows)
 
 	c.JSON(http.StatusOK, gin.H{"total": total, "page": page, "page_size": pageSize, "items": rows})
+}
+
+// adminGetUser：GET /api/admin/users/:id —— 单用户详情 + 关联操作审计时间线。
+func (s *Server) adminGetUser(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil || id == 0 {
+		fail(c, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	row, err := s.queryAdminUserRowByID(c.Request.Context(), id)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		fail(c, http.StatusNotFound, "user not found")
+		return
+	}
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "query user failed")
+		return
+	}
+	auditLogs := make([]struct {
+		ID        uint64    `json:"id"`
+		Action    string    `json:"action"`
+		ActorRole string    `json:"actor_role"`
+		Detail    string    `json:"detail"`
+		CreatedAt time.Time `json:"created_at"`
+	}, 0)
+	_ = s.db.WithContext(c.Request.Context()).Table("audit_logs").
+		Select("id, action, actor_role, detail, created_at").
+		Where("target = ? AND action LIKE 'user_%'", strconv.FormatUint(id, 10)).
+		Order("id DESC").Limit(30).Scan(&auditLogs).Error
+
+	c.JSON(http.StatusOK, gin.H{
+		"user":       row,
+		"audit_logs": auditLogs,
+	})
+}
+
+// adminGetUserWalletDetails：GET /api/admin/users/:id/wallet-details?start_date=&end_date=
+// 方案一：单一高并发消费账本 + 流水口径隔离（账户钱包 / 赠额与活动 / 独立佣金账本）。
+func (s *Server) adminGetUserWalletDetails(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil || id == 0 {
+		fail(c, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	ctx := c.Request.Context()
+	row, err := s.queryAdminUserRowByID(ctx, id)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		fail(c, http.StatusNotFound, "user not found")
+		return
+	}
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "query user failed")
+		return
+	}
+
+	startUTC, hasStart, endUTC, hasEnd := s.parseFinanceTimeRange(c)
+	rdb := s.readOnly().WithContext(ctx)
+
+	type journalRow struct {
+		ID        uint64          `gorm:"column:id"`
+		Kind      string          `gorm:"column:kind"`
+		Delta     decimal.Decimal `gorm:"column:delta"`
+		RefType   string          `gorm:"column:ref_type"`
+		RefID     string          `gorm:"column:ref_id"`
+		Reason    string          `gorm:"column:reason"`
+		CreatedAt time.Time       `gorm:"column:created_at"`
+	}
+
+	queryEntries := func(accType string, whereExtra string, extraArgs ...any) []journalRow {
+		if row.OrgID == 0 {
+			return []journalRow{}
+		}
+		conds := []string{"a.org_id = ?", "a.type = ?"}
+		args := []any{row.OrgID, accType}
+		if whereExtra != "" {
+			conds = append(conds, whereExtra)
+			args = append(args, extraArgs...)
+		}
+		if hasStart {
+			conds = append(conds, "j.created_at >= ?")
+			args = append(args, startUTC)
+		}
+		if hasEnd {
+			conds = append(conds, "j.created_at < ?")
+			args = append(args, endUTC)
+		}
+		out := make([]journalRow, 0)
+		_ = rdb.Table("ledger_journal j").
+			Joins("JOIN ledger_accounts a ON a.id = j.account_id").
+			Select("j.id, j.kind, j.delta, j.ref_type, j.ref_id, j.reason, j.created_at").
+			Where(strings.Join(conds, " AND "), args...).
+			Order("j.id DESC").
+			Limit(200).
+			Scan(&out).Error
+		return out
+	}
+
+	toItems := func(rows []journalRow) []gin.H {
+		items := make([]gin.H, 0, len(rows))
+		for _, jr := range rows {
+			amt, _ := jr.Delta.Float64()
+			items = append(items, gin.H{
+				"id":            jr.ID,
+				"order_no":      jr.RefID,
+				"recharge_type": mapLedgerKindToRechargeType(jr.Kind, jr.RefType, jr.Delta),
+				"amount":        amt,
+				"created_at":    jr.CreatedAt.UTC().Format(time.RFC3339),
+				"remark":        jr.Reason,
+				"ref_type":      jr.RefType,
+			})
+		}
+		return items
+	}
+
+	sysRows := queryEntries(
+		ledger.AccountUserCredit,
+		"j.kind IN ('credit', 'grant', 'debit') AND COALESCE(j.ref_type, '') NOT IN ('video', 'task', 'rebalance', 'admin_gift', 'topup_bonus', 'welcome_grant', 'invite_grant', 'redemption', 'redemption_refund')",
+	)
+	giftRows := queryEntries(
+		ledger.AccountUserCredit,
+		"COALESCE(j.ref_type, '') IN ?",
+		giftLedgerRefTypes,
+	)
+	commRows := queryEntries(ledger.AccountUserCommission, "")
+
+	periodSpend := decimal.Zero
+	if row.OrgID > 0 {
+		q := rdb.Table("logs").Select("COALESCE(SUM(cost_usd), 0)").Where("org_id = ?", row.OrgID)
+		if hasStart {
+			q = q.Where("created_at >= ?", startUTC)
+		}
+		if hasEnd {
+			q = q.Where("created_at < ?", endUTC)
+		}
+		_ = q.Scan(&periodSpend).Error
+	}
+
+	periodRecharge := decimal.Zero
+	for _, sr := range sysRows {
+		if sr.RefType == "ark_video_consume" || sr.RefType == "ark_video_refund" {
+			continue
+		}
+		periodRecharge = periodRecharge.Add(sr.Delta)
+	}
+	periodGift := decimal.Zero
+	periodRedemption := decimal.Zero
+	periodAdminGift := decimal.Zero
+	for _, gr := range giftRows {
+		periodGift = periodGift.Add(gr.Delta)
+		if gr.RefType == "redemption" || gr.RefType == "redemption_refund" {
+			periodRedemption = periodRedemption.Add(gr.Delta)
+		} else {
+			periodAdminGift = periodAdminGift.Add(gr.Delta)
+		}
+	}
+	commEarned := decimal.Zero
+	commClawback := decimal.Zero
+	commTransfer := decimal.Zero
+	for _, cr := range commRows {
+		if cr.Delta.IsPositive() {
+			commEarned = commEarned.Add(cr.Delta)
+		} else if cr.Delta.IsNegative() {
+			if strings.Contains(strings.ToLower(cr.RefType), "transfer") {
+				commTransfer = commTransfer.Add(cr.Delta.Abs())
+			} else {
+				commClawback = commClawback.Add(cr.Delta.Abs())
+			}
+		}
+	}
+
+	balF, _ := row.Balance.Float64()
+	commBalF, _ := row.CommissionBalance.Float64()
+	totSpendF, _ := row.Spend.Float64()
+	perSpendF, _ := periodSpend.Float64()
+	perRechF, _ := periodRecharge.Float64()
+	perGiftF, _ := periodGift.Float64()
+	totGiftF, _ := row.GiftReceived.Float64()
+	perRedF, _ := periodRedemption.Float64()
+	perAdmGiftF, _ := periodAdminGift.Float64()
+	commEarnedF, _ := commEarned.Float64()
+	commClawF, _ := commClawback.Float64()
+	commTransF, _ := commTransfer.Float64()
+
+	c.JSON(http.StatusOK, gin.H{
+		"user": row,
+		"summary": gin.H{
+			"balance":                  balF,
+			"commission_balance":       commBalF,
+			"total_spend":              totSpendF,
+			"period_spend":             perSpendF,
+			"period_recharge":          perRechF,
+			"period_gift":              perGiftF,
+			"total_gift":               totGiftF,
+			"period_redemption":        perRedF,
+			"period_admin_gift":        perAdmGiftF,
+			"period_commission_earned": commEarnedF,
+			"period_commission_clawback": commClawF,
+			"period_commission_transfer": commTransF,
+		},
+		"system_entries":     toItems(sysRows),
+		"gift_entries":       toItems(giftRows),
+		"commission_entries": toItems(commRows),
+	})
+}
+
+func normalizeModelDiscountsJSON(raw json.RawMessage) (string, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return "{}", nil
+	}
+	var parsed map[string]float64
+	if strings.HasPrefix(trimmed, `"`) {
+		var inner string
+		if err := json.Unmarshal([]byte(trimmed), &inner); err != nil {
+			return "", errors.New("invalid model_discounts string")
+		}
+		inner = strings.TrimSpace(inner)
+		if inner == "" || inner == "{}" {
+			return "{}", nil
+		}
+		if err := json.Unmarshal([]byte(inner), &parsed); err != nil {
+			return "", errors.New("model_discounts must be a JSON object")
+		}
+	} else {
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+			return "", errors.New("model_discounts must be a JSON object")
+		}
+	}
+	clean := make(map[string]float64, len(parsed))
+	for k, v := range parsed {
+		key := strings.TrimSpace(k)
+		if key == "" {
+			continue
+		}
+		if v <= 0 || v > 2 {
+			return "", fmt.Errorf("discount for %s must be within (0, 2]", key)
+		}
+		clean[key] = v
+	}
+	b, err := json.Marshal(clean)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// adminUpdateUser：PUT /api/admin/users/:id —— 统一编辑用户信息、账号绑定、支付开关、模型折扣、分组、角色与状态。
+func (s *Server) adminUpdateUser(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil || id == 0 {
+		fail(c, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	var req struct {
+		Email          *string         `json:"email"`
+		DisplayName    *string         `json:"display_name"`
+		AdminRemark    *string         `json:"admin_remark"`
+		Mobile         *string         `json:"mobile"`
+		WechatID       *string         `json:"wechat_id"`
+		WechatName     *string         `json:"wechat_name"`
+		Password       *string         `json:"password"`
+		Status         *int8           `json:"status"`
+		Role           *string         `json:"role"`
+		Group          *string         `json:"group"`
+		PayEnabled     *int8           `json:"pay_enabled"`
+		ModelDiscounts json.RawMessage `json:"model_discounts"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		fail(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	ctx := c.Request.Context()
+	var target identity.User
+	if err := s.db.WithContext(ctx).First(&target, id).Error; err != nil {
+		fail(c, http.StatusNotFound, "user not found")
+		return
+	}
+
+	actorRole := c.GetString("actor_role")
+	var actorID uint64
+	if aid, ok := c.Get("actor_id"); ok {
+		actorID, _ = aid.(uint64)
+	}
+	isSelf := actorID != 0 && actorID == id
+	isSuper := identity.RoleRank(actorRole) >= identity.RoleRank(identity.PlatRoleSuperadmin)
+	if !isSelf && !identity.CanManageUser(actorRole, target.Role) {
+		fail(c, http.StatusForbidden, "cannot manage a user of equal or higher role")
+		return
+	}
+
+	updates := map[string]any{}
+	changedFields := make([]string, 0, 8)
+	invalidateKeys := false
+	invalidateRatios := false
+
+	if req.Email != nil {
+		trimmed := strings.TrimSpace(*req.Email)
+		if trimmed != "" && !strings.EqualFold(trimmed, target.Email) {
+			if isReservedSyntheticEmail(trimmed) {
+				fail(c, http.StatusBadRequest, "this email domain is reserved")
+				return
+			}
+			canonical, cerr := identity.CanonicalizeEmail(trimmed)
+			if cerr != nil {
+				fail(c, http.StatusBadRequest, "invalid email address")
+				return
+			}
+			updates["email"] = trimmed
+			updates["email_canonical"] = canonical
+			changedFields = append(changedFields, "email")
+		}
+	}
+	if req.DisplayName != nil {
+		dn := strings.TrimSpace(*req.DisplayName)
+		if len([]rune(dn)) > 128 {
+			fail(c, http.StatusBadRequest, "display_name too long (max 128 chars)")
+			return
+		}
+		updates["display_name"] = dn
+		changedFields = append(changedFields, "display_name")
+	}
+	if req.AdminRemark != nil {
+		rm := strings.TrimSpace(*req.AdminRemark)
+		if len([]rune(rm)) > 500 {
+			fail(c, http.StatusBadRequest, "remark too long (max 500 chars)")
+			return
+		}
+		updates["admin_remark"] = rm
+		changedFields = append(changedFields, "admin_remark")
+	}
+	if req.Mobile != nil {
+		mb := strings.TrimSpace(*req.Mobile)
+		if len([]rune(mb)) > 32 {
+			fail(c, http.StatusBadRequest, "mobile too long (max 32 chars)")
+			return
+		}
+		updates["mobile"] = mb
+		changedFields = append(changedFields, "mobile")
+	}
+	if req.WechatID != nil {
+		wid := strings.TrimSpace(*req.WechatID)
+		if len([]rune(wid)) > 128 {
+			fail(c, http.StatusBadRequest, "wechat_id too long (max 128 chars)")
+			return
+		}
+		updates["wechat_id"] = wid
+		changedFields = append(changedFields, "wechat_id")
+	}
+	if req.WechatName != nil {
+		wn := strings.TrimSpace(*req.WechatName)
+		if len([]rune(wn)) > 128 {
+			fail(c, http.StatusBadRequest, "wechat_name too long (max 128 chars)")
+			return
+		}
+		updates["wechat_name"] = wn
+		changedFields = append(changedFields, "wechat_name")
+	}
+	if req.Password != nil && strings.TrimSpace(*req.Password) != "" {
+		pw := *req.Password
+		if len(pw) < 8 {
+			fail(c, http.StatusBadRequest, "password must be at least 8 characters")
+			return
+		}
+		hash, herr := identity.HashPassword(pw)
+		if herr != nil {
+			fail(c, http.StatusInternalServerError, "hash password failed")
+			return
+		}
+		updates["password_hash"] = hash
+		changedFields = append(changedFields, "password")
+		invalidateKeys = true
+	}
+	if req.Status != nil {
+		st := *req.Status
+		if st != identity.StatusDisabled && st != identity.StatusActive {
+			fail(c, http.StatusBadRequest, "status must be 0 or 1")
+			return
+		}
+		if isSelf && st != identity.StatusActive {
+			fail(c, http.StatusBadRequest, "cannot disable yourself")
+			return
+		}
+		if st != target.Status {
+			updates["status"] = st
+			changedFields = append(changedFields, "status")
+			invalidateKeys = true
+		}
+	}
+	if req.Role != nil {
+		newRole := strings.ToLower(strings.TrimSpace(*req.Role))
+		if !identity.ValidRole(newRole) {
+			fail(c, http.StatusBadRequest, "invalid role (user|support|admin|superadmin)")
+			return
+		}
+		if newRole != identity.NormalizeRole(target.Role) {
+			if !isSuper {
+				fail(c, http.StatusForbidden, "superadmin role required to change user role")
+				return
+			}
+			if isSelf {
+				fail(c, http.StatusBadRequest, "cannot change your own role")
+				return
+			}
+			updates["role"] = newRole
+			changedFields = append(changedFields, "role")
+			invalidateKeys = true
+		}
+	}
+	if req.PayEnabled != nil {
+		pe := int8(1)
+		if *req.PayEnabled == 0 {
+			pe = 0
+		}
+		updates["pay_enabled"] = pe
+		changedFields = append(changedFields, "pay_enabled")
+	}
+	if len(req.ModelDiscounts) > 0 {
+		normalized, nerr := normalizeModelDiscountsJSON(req.ModelDiscounts)
+		if nerr != nil {
+			fail(c, http.StatusBadRequest, nerr.Error())
+			return
+		}
+		updates["model_discounts"] = normalized
+		changedFields = append(changedFields, "model_discounts")
+		invalidateRatios = true
+	}
+
+	var targetGroup *string
+	if req.Group != nil {
+		grp := cmp.Or(strings.TrimSpace(*req.Group), "default")
+		if len([]rune(grp)) > 64 {
+			fail(c, http.StatusBadRequest, "group too long (max 64 chars)")
+			return
+		}
+		if !isSuper {
+			var curGroup string
+			_ = s.db.WithContext(ctx).Raw(`
+				SELECT COALESCE(oo.group_name, 'default') FROM org_members om
+				JOIN organizations oo ON oo.id = om.org_id
+				WHERE om.user_id = ? AND om.role IN ('superadmin', 'owner') AND oo.kind = 0
+				ORDER BY om.org_id LIMIT 1`, id).Scan(&curGroup).Error
+			if curGroup != "" && grp != curGroup {
+				fail(c, http.StatusForbidden, "superadmin role required to change billing group")
+				return
+			}
+		} else {
+			targetGroup = &grp
+			changedFields = append(changedFields, "group")
+			invalidateRatios = true
+		}
+	}
+
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if len(updates) > 0 {
+			updates["updated_at"] = s.now().UTC()
+			if err := tx.Model(&identity.User{}).Where("id = ?", id).Updates(updates).Error; err != nil {
+				return err
+			}
+		}
+		if targetGroup != nil {
+			var orgID uint64
+			_ = tx.Raw(`
+				SELECT om.org_id FROM org_members om
+				JOIN organizations oo ON oo.id = om.org_id
+				WHERE om.user_id = ? AND om.role IN ('superadmin', 'owner') AND oo.kind = 0
+				ORDER BY om.org_id LIMIT 1`, id).Scan(&orgID).Error
+			if orgID > 0 {
+				if err := tx.Model(&identity.Organization{}).Where("id = ?", orgID).Update("group_name", *targetGroup).Error; err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		low := strings.ToLower(err.Error())
+		if strings.Contains(low, "unique") || strings.Contains(low, "duplicate") {
+			fail(c, http.StatusConflict, "email already registered")
+			return
+		}
+		fail(c, http.StatusInternalServerError, "update user failed")
+		return
+	}
+	if invalidateKeys {
+		s.invalidateCache(relay.KindAPIKey, "")
+	}
+	if invalidateRatios {
+		s.invalidateCache(relay.KindRatio, "")
+	}
+	s.writeAudit(c, "user_update", strconv.FormatUint(id, 10), "updated fields="+strings.Join(changedFields, ","))
+	row, _ := s.queryAdminUserRowByID(ctx, id)
+	c.JSON(http.StatusOK, gin.H{"user": row})
+}
+
+// adminDeleteUser：DELETE /api/admin/users/:id —— 删除用户并回收其 API Key 与成员关系（保留账务审计流水）。
+func (s *Server) adminDeleteUser(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil || id == 0 {
+		fail(c, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	ctx := c.Request.Context()
+	var target identity.User
+	if err := s.db.WithContext(ctx).Select("id, role").First(&target, id).Error; err != nil {
+		fail(c, http.StatusNotFound, "user not found")
+		return
+	}
+	if identity.NormalizeRole(target.Role) == identity.PlatRoleSuperadmin {
+		fail(c, http.StatusForbidden, "cannot delete superadmin account")
+		return
+	}
+	if aid, ok := c.Get("actor_id"); ok {
+		if v, _ := aid.(uint64); v != 0 && v == id {
+			fail(c, http.StatusBadRequest, "cannot delete yourself")
+			return
+		}
+	}
+	if !identity.CanManageUser(c.GetString("actor_role"), target.Role) {
+		fail(c, http.StatusForbidden, "cannot delete a user of equal or higher role")
+		return
+	}
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var personalOrgIDs []uint64
+		_ = tx.Raw(`
+			SELECT om.org_id FROM org_members om
+			JOIN organizations oo ON oo.id = om.org_id
+			WHERE om.user_id = ? AND om.role IN ('superadmin', 'owner') AND oo.kind = 0`, id).Scan(&personalOrgIDs).Error
+		if len(personalOrgIDs) > 0 {
+			if err := tx.Where("org_id IN ?", personalOrgIDs).Delete(&identity.APIKey{}).Error; err != nil {
+				return err
+			}
+		}
+		if err := tx.Where("user_id = ?", id).Delete(&identity.APIKey{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Table("org_invitations").Where("inviter_user_id = ? OR invitee_user_id = ?", id, id).Delete(nil).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", id).Delete(&identity.OrgMember{}).Error; err != nil {
+			return err
+		}
+		_ = tx.Table("user_kyc").Where("user_id = ?", id).Delete(nil).Error
+		res := tx.Where("id = ?", id).Delete(&identity.User{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		fail(c, http.StatusNotFound, "user not found")
+		return
+	}
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "delete user failed")
+		return
+	}
+	s.invalidateCache(relay.KindAPIKey, "")
+	s.writeAudit(c, "user_delete", strconv.FormatUint(id, 10), "deleted user role="+identity.NormalizeRole(target.Role))
+	c.JSON(http.StatusOK, gin.H{"ok": true, "id": id})
+}
+
+// adminImpersonateUser：POST /api/admin/users/:id/impersonate —— 为正常状态的普通用户签发 2h 模拟登录会话令牌。
+func (s *Server) adminImpersonateUser(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil || id == 0 {
+		fail(c, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	ctx := c.Request.Context()
+	var target identity.User
+	if err := s.db.WithContext(ctx).First(&target, id).Error; err != nil {
+		fail(c, http.StatusNotFound, "user not found")
+		return
+	}
+	normRole := identity.NormalizeRole(target.Role)
+	if normRole != identity.PlatRoleUser {
+		fail(c, http.StatusForbidden, "can only impersonate normal user accounts")
+		return
+	}
+	if target.Status != identity.StatusActive {
+		fail(c, http.StatusBadRequest, "cannot impersonate disabled user")
+		return
+	}
+	if !identity.CanManageUser(c.GetString("actor_role"), target.Role) {
+		fail(c, http.StatusForbidden, "cannot impersonate a user of equal or higher role")
+		return
+	}
+	var m identity.OrgMember
+	if err := s.db.WithContext(ctx).
+		Where("user_id = ? AND role IN ?", target.ID, identity.OwnerRoleValues()).
+		Order("id ASC").First(&m).Error; err != nil {
+		fail(c, http.StatusInternalServerError, "user has no organization")
+		return
+	}
+	token, claims, err := identity.IssueSessionToken(s.secret, target.ID, m.OrgID, 2*time.Hour, s.now())
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "token issue failed")
+		return
+	}
+	s.writeAudit(c, "user_impersonate", strconv.FormatUint(target.ID, 10), "issued 2h impersonation token")
+	c.JSON(http.StatusOK, gin.H{
+		"token":      token,
+		"expires_at": claims.Exp,
+		"org_id":     m.OrgID,
+		"user": gin.H{
+			"id":           target.ID,
+			"email":        target.Email,
+			"display_name": target.DisplayName,
+			"role":         normRole,
+			"org_id":       m.OrgID,
+		},
+	})
 }
 
 // adminManageUser：POST /api/admin/users/:id/manage {action: ban|unban}
@@ -1761,7 +2613,7 @@ func (s *Server) usageByUserRows(c *gin.Context, days, limit int) []usageByUserR
 		       COALESCE(SUM(i.prompt_tokens), 0) AS prompt_tokens,
 		       COALESCE(SUM(i.completion_tokens), 0) AS completion_tokens,
 		       COALESCE(SUM(i.cost_usd), 0) AS cost_usd
-		FROM invocations i
+		FROM logs i
 		LEFT JOIN users u ON u.id = i.user_id
 		WHERE i.created_at >= ?
 		GROUP BY COALESCE(i.user_id, 0), COALESCE(u.email, '')

@@ -33,6 +33,10 @@ func (s *Server) callerIsAdmin(c *gin.Context) bool {
 	return identity.RoleRank(s.callerRole(c)) >= identity.RoleRank(identity.PlatRoleAdmin)
 }
 
+func (s *Server) callerIsSuperAdmin(c *gin.Context) bool {
+	return identity.RoleRank(s.callerRole(c)) >= identity.RoleRank(identity.PlatRoleSuperadmin)
+}
+
 func (s *Server) callerIsSupportOrAbove(c *gin.Context) bool {
 	return identity.RoleRank(s.callerRole(c)) >= identity.RoleRank(identity.PlatRoleSupport)
 }
@@ -88,14 +92,35 @@ func (s *Server) v1TkeDashboard(c *gin.Context) {
 		Cost                         decimal.Decimal
 	}
 	var todayUsage, yesterdayUsage dayTotal
-	for _, day := range []struct {
-		start time.Time
-		total *dayTotal
-	}{{today, &todayUsage}, {today.AddDate(0, 0, -1), &yesterdayUsage}} {
+	// Today reads hot logs table ONLY (never UNION ALL cold archive).
+	if err := dashboardLogScope(rdb, isAdmin, claims.OrgID).
+		Where("created_at >= ? AND created_at < ?", today.UTC(), today.AddDate(0, 0, 1).UTC()).
+		Select("COUNT(*) AS requests, COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS tokens, COALESCE(SUM(cost_usd), 0) AS cost, COUNT(DISTINCT NULLIF(api_key_id, 0)) AS active_keys").
+		Scan(&todayUsage).Error; err != nil {
+		fail(c, http.StatusInternalServerError, "query dashboard usage failed")
+		return
+	}
+	// Yesterday reads usage_daily_stats first; falls back to hot logs only if unsynced.
+	yDate := today.AddDate(0, 0, -1).Format("2006-01-02")
+	var yStatRows int64
+	yStatQ := rdb.Model(&invocation.UsageDailyStat{}).Where("stat_date = ?", yDate)
+	if !isAdmin {
+		yStatQ = yStatQ.Where("org_id = ?", claims.OrgID)
+	}
+	_ = yStatQ.Count(&yStatRows).Error
+	if yStatRows > 0 {
+		yq := rdb.Model(&invocation.UsageDailyStat{}).Where("stat_date = ?", yDate)
+		if !isAdmin {
+			yq = yq.Where("org_id = ?", claims.OrgID)
+		}
+		_ = yq.Select("COALESCE(SUM(request_count), 0) AS requests, COALESCE(SUM(total_tokens), 0) AS tokens, COALESCE(SUM(cost_usd), 0) AS cost, COUNT(DISTINCT NULLIF(api_key_id, 0)) AS active_keys").
+			Scan(&yesterdayUsage).Error
+	} else {
+		yStart := today.AddDate(0, 0, -1)
 		if err := dashboardLogScope(rdb, isAdmin, claims.OrgID).
-			Where("created_at >= ? AND created_at < ?", day.start.UTC(), day.start.AddDate(0, 0, 1).UTC()).
+			Where("created_at >= ? AND created_at < ?", yStart.UTC(), today.UTC()).
 			Select("COUNT(*) AS requests, COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS tokens, COALESCE(SUM(cost_usd), 0) AS cost, COUNT(DISTINCT NULLIF(api_key_id, 0)) AS active_keys").
-			Scan(day.total).Error; err != nil {
+			Scan(&yesterdayUsage).Error; err != nil {
 			fail(c, http.StatusInternalServerError, "query dashboard usage failed")
 			return
 		}
@@ -193,7 +218,7 @@ type dashboardUsageSample struct {
 }
 
 func dashboardLogScope(db *gorm.DB, isAdmin bool, orgID uint64) *gorm.DB {
-	q := invocation.WithArchive(db)
+	q := invocation.HotTable(db)
 	if !isAdmin {
 		q = q.Where("org_id = ?", orgID)
 	}
@@ -211,7 +236,7 @@ func dashboardUsage(db *gorm.DB, isAdmin bool, orgID uint64, start, end, today t
 		if !isAdmin {
 			q = q.Where("org_id = ?", orgID)
 		}
-		if err := q.Select("CAST(stat_date AS TEXT) AS day, model, SUM(request_count) AS requests, SUM(prompt_tokens + completion_tokens) AS tokens, SUM(cost_usd) AS cost").
+		if err := q.Select("CAST(stat_date AS TEXT) AS day, model, SUM(request_count) AS requests, SUM(COALESCE(NULLIF(total_tokens, 0), prompt_tokens + completion_tokens)) AS tokens, SUM(cost_usd) AS cost").
 			Group("stat_date, model").Scan(&samples).Error; err != nil {
 			return nil, err
 		}
@@ -508,19 +533,86 @@ func (s *Server) v1ListLogs(c *gin.Context) {
 	pageSize, _ := strconv.Atoi(cmp.Or(c.Query("per_page"), c.Query("page_size"), "20"))
 	pageSize = min(100, max(1, pageSize))
 
+	isArchive := isStaff && strings.EqualFold(strings.TrimSpace(c.Query("scope")), "archive")
+	dataSource := "hot"
+	if isArchive {
+		dataSource = "archive"
+	}
+
 	q := s.applyV1LogFilters(c, isStaff, callerOrgID)
 	var total int64
 	if err := q.Session(&gorm.Session{}).Count(&total).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "query logs failed")
 		return
 	}
-	var rows []invocation.Invocation
-	if err := q.Order("id DESC").Limit(pageSize).Offset((page - 1) * pageSize).Find(&rows).Error; err != nil {
+	// Deferred Join: fetch page IDs via covering index first, then hydrate full rows.
+	var pageIDs []uint64
+	if err := q.Session(&gorm.Session{}).
+		Select("id").
+		Order("created_at DESC, id DESC").
+		Limit(pageSize).
+		Offset((page - 1) * pageSize).
+		Pluck("id", &pageIDs).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "query logs failed")
 		return
 	}
+	var rows []invocation.Invocation
+	archivedAtMap := map[uint64]time.Time{}
+	if len(pageIDs) > 0 {
+		if isArchive {
+			var archRows []invocation.InvocationArchive
+			if err := invocation.ArchiveTable(s.readOnly().WithContext(c.Request.Context())).
+				Where("id IN ?", pageIDs).
+				Order("created_at DESC, id DESC").
+				Find(&archRows).Error; err != nil {
+				fail(c, http.StatusInternalServerError, "query logs failed")
+				return
+			}
+			rows = make([]invocation.Invocation, 0, len(archRows))
+			for _, ar := range archRows {
+				archivedAtMap[ar.ID] = ar.ArchivedAt
+				rows = append(rows, invocation.Invocation{
+					ID: ar.ID, OrgID: ar.OrgID, UserID: ar.UserID, APIKeyID: ar.APIKeyID,
+					RequestID: ar.RequestID, Model: ar.Model, Modality: ar.Modality,
+					ChannelID: ar.ChannelID, Provider: ar.Provider, Status: ar.Status,
+					StatusCode: ar.StatusCode, IsStream: ar.IsStream, Attempts: ar.Attempts,
+					PromptTokens: ar.PromptTokens, CompletionTokens: ar.CompletionTokens,
+					CostUSD: ar.CostUSD, UsageSource: ar.UsageSource, FRTMs: ar.FRTMs,
+					DurationMs: ar.DurationMs, UpstreamRequestID: ar.UpstreamRequestID,
+					ErrorBrief: ar.ErrorBrief, FinishReason: ar.FinishReason, Protocol: ar.Protocol,
+					CachedTokens: ar.CachedTokens, ReasoningTokens: ar.ReasoningTokens,
+					UpstreamErrorCode: ar.UpstreamErrorCode, ClientIP: ar.ClientIP,
+					UserAgent: ar.UserAgent, Referer: ar.Referer,
+					ForwardRuleEID: ar.ForwardRuleEID, BillingRulePID: ar.BillingRulePID,
+					UpstreamCostRatio: ar.UpstreamCostRatio, GroupName: ar.GroupName,
+					ChannelConfigID: ar.ChannelConfigID, Endpoint: ar.Endpoint,
+					ActionType: ar.ActionType, ModelMID: ar.ModelMID,
+					ChannelYID: ar.ChannelYID, ChannelGroupAID: ar.ChannelGroupAID,
+					CreatedAt: ar.CreatedAt,
+				})
+			}
+		} else {
+			if err := invocation.HotTable(s.readOnly().WithContext(c.Request.Context())).
+				Where("id IN ?", pageIDs).
+				Order("created_at DESC, id DESC").
+				Find(&rows).Error; err != nil {
+				fail(c, http.StatusInternalServerError, "query logs failed")
+				return
+			}
+		}
+	}
 
 	out := s.formatInvocationRowsForV1(c, rows, isStaff)
+	if isArchive {
+		for i := range out {
+			if id, ok := out[i]["id"].(uint64); ok {
+				if ts, exists := archivedAtMap[id]; exists && !ts.IsZero() {
+					out[i]["archived_at"] = ts
+					out[i]["is_archived"] = true
+				}
+			}
+		}
+	}
 
 	var totalCost decimal.Decimal
 	var okCnt, failCnt, pTok, cTok int64
@@ -545,6 +637,7 @@ func (s *Server) v1ListLogs(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"data":                    out,
+		"data_source":             dataSource,
 		"total":                   total,
 		"page":                    page,
 		"per_page":                pageSize,
@@ -560,10 +653,14 @@ func (s *Server) v1ListLogs(c *gin.Context) {
 }
 
 func (s *Server) resolveFilterUserTargets(ctx context.Context, raw string) ([]uint64, []uint64) {
-	pat := "%" + escapeSQLLike(strings.ToLower(strings.TrimSpace(raw))) + "%"
+	trimmed := strings.TrimSpace(raw)
+	pat := "%" + escapeSQLLike(strings.ToLower(trimmed)) + "%"
 	rdb := s.readOnly().WithContext(ctx)
 	uq := rdb.Model(&identity.User{}).Where(`LOWER(email) LIKE ? ESCAPE '\' OR LOWER(display_name) LIKE ? ESCAPE '\'`, pat, pat)
-	if numID, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64); err == nil && numID > 0 {
+	if trimmed != "" {
+		uq = uq.Or("uid = ?", trimmed)
+	}
+	if numID, err := strconv.ParseUint(trimmed, 10, 64); err == nil && numID > 0 {
 		uq = uq.Or("id = ?", numID)
 	}
 	userIDs := make([]uint64, 0)
@@ -621,7 +718,12 @@ func (s *Server) applyV1LogFilters(c *gin.Context, isAdmin bool, orgID uint64) *
 func (s *Server) applyV1LogFiltersBase(c *gin.Context, isAdmin bool, orgID uint64, includeTime bool) *gorm.DB {
 	ctx := c.Request.Context()
 	rdb := s.readOnly().WithContext(ctx)
-	q := invocation.WithArchive(rdb)
+	var q *gorm.DB
+	if isAdmin && strings.EqualFold(strings.TrimSpace(c.Query("scope")), "archive") {
+		q = invocation.ArchiveTable(rdb)
+	} else {
+		q = invocation.HotTable(rdb)
+	}
 	if !isAdmin {
 		q = q.Where("org_id = ?", orgID)
 	} else if rawOrg := strings.TrimSpace(c.Query("org_id")); rawOrg != "" {
@@ -795,7 +897,7 @@ func (s *Server) formatInvocationRowsForV1(c *gin.Context, rows []invocation.Inv
 		}
 		if len(userIDs) > 0 {
 			var us []identity.User
-			_ = rdb.Select("id, email, display_name, admin_remark").Where("id IN ?", userIDs).Find(&us).Error
+			_ = rdb.Select("id, uid, email, display_name, admin_remark").Where("id IN ?", userIDs).Find(&us).Error
 			for _, u := range us {
 				userMap[u.ID] = u
 			}
@@ -865,7 +967,7 @@ func (s *Server) formatInvocationRowsForV1(c *gin.Context, rows []invocation.Inv
 		if inv.UserID != nil {
 			u := userMap[*inv.UserID]
 			entry["user_id"] = strconv.FormatUint(*inv.UserID, 10)
-			entry["user_uid"] = strconv.FormatUint(*inv.UserID, 10)
+			entry["user_uid"] = cmp.Or(strings.TrimSpace(u.UID), strconv.FormatUint(*inv.UserID, 10))
 			entry["user_nickname"] = cmp.Or(u.DisplayName, u.Email)
 			if isAdmin {
 				entry["user_admin_remark"] = u.AdminRemark
@@ -891,6 +993,67 @@ func (s *Server) formatInvocationRowsForV1(c *gin.Context, rows []invocation.Inv
 	return out
 }
 
+func buildInvocationUsageFallbackJSON(inv invocation.Invocation) string {
+	if inv.PromptTokens == 0 && inv.CompletionTokens == 0 && inv.CachedTokens == 0 && inv.ReasoningTokens == 0 &&
+		inv.Status != invocation.StatusSuccess && (inv.StatusCode == 0 || inv.StatusCode >= http.StatusBadRequest) {
+		return ""
+	}
+	payload := map[string]any{
+		"prompt_tokens":     inv.PromptTokens,
+		"completion_tokens": inv.CompletionTokens,
+		"total_tokens":      inv.PromptTokens + inv.CompletionTokens,
+	}
+	if inv.CachedTokens > 0 {
+		payload["prompt_tokens_details"] = map[string]any{"cached_tokens": inv.CachedTokens}
+	}
+	if inv.ReasoningTokens > 0 {
+		payload["completion_tokens_details"] = map[string]any{"reasoning_tokens": inv.ReasoningTokens}
+	}
+	b, err := json.Marshal(map[string]any{"usage": payload})
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func buildTaskUsageMap(t task.Task) map[string]any {
+	if t.ActualTokens > 0 {
+		return map[string]any{
+			"prompt_tokens":     int64(0),
+			"completion_tokens": t.ActualTokens,
+			"total_tokens":      t.ActualTokens,
+		}
+	}
+	if t.Status == task.StatusSucceeded {
+		return map[string]any{
+			"prompt_tokens":     int64(0),
+			"completion_tokens": int64(0),
+			"total_tokens":      int64(0),
+		}
+	}
+	if t.EstTokens > 0 {
+		return map[string]any{
+			"prompt_tokens":     int64(0),
+			"completion_tokens": int64(0),
+			"total_tokens":      int64(0),
+			"estimated_tokens":  t.EstTokens,
+		}
+	}
+	return nil
+}
+
+func buildTaskUsageFallbackJSON(t task.Task) string {
+	u := buildTaskUsageMap(t)
+	if u == nil {
+		return ""
+	}
+	b, err := json.Marshal(map[string]any{"usage": u})
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
 func (s *Server) v1LogDetail(c *gin.Context) {
 	var callerOrgID uint64
 	if cl, ok := optionalClaims(c); ok {
@@ -906,13 +1069,54 @@ func (s *Server) v1LogDetail(c *gin.Context) {
 		return
 	}
 	var inv invocation.Invocation
-	q := invocation.WithArchive(s.readOnly().WithContext(c.Request.Context())).Where("id = ?", id)
+	var archivedAt *time.Time
+	isArchived := false
+	ctx := c.Request.Context()
+	rdb := s.readOnly().WithContext(ctx)
+	hotQ := invocation.HotTable(rdb).Where("id = ?", id)
 	if !isStaff {
-		q = q.Where("org_id = ?", callerOrgID)
+		hotQ = hotQ.Where("org_id = ?", callerOrgID)
 	}
-	if err := q.First(&inv).Error; err != nil {
-		fail(c, http.StatusNotFound, "log not found")
-		return
+	if err := hotQ.First(&inv).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			fail(c, http.StatusNotFound, "log not found")
+			return
+		}
+		var ar invocation.InvocationArchive
+		archQ := invocation.ArchiveTable(rdb).Where("id = ?", id)
+		if !isStaff {
+			archQ = archQ.Where("org_id = ?", callerOrgID)
+		}
+		if aerr := archQ.First(&ar).Error; aerr != nil {
+			fail(c, http.StatusNotFound, "log not found")
+			return
+		}
+		isArchived = true
+		if !ar.ArchivedAt.IsZero() {
+			ts := ar.ArchivedAt
+			archivedAt = &ts
+		}
+		inv = invocation.Invocation{
+			ID: ar.ID, OrgID: ar.OrgID, UserID: ar.UserID, APIKeyID: ar.APIKeyID,
+			RequestID: ar.RequestID, Model: ar.Model, Modality: ar.Modality,
+			ChannelID: ar.ChannelID, Provider: ar.Provider, Status: ar.Status,
+			StatusCode: ar.StatusCode, IsStream: ar.IsStream, Attempts: ar.Attempts,
+			PromptTokens: ar.PromptTokens, CompletionTokens: ar.CompletionTokens,
+			CostUSD: ar.CostUSD, UsageSource: ar.UsageSource, FRTMs: ar.FRTMs,
+			DurationMs: ar.DurationMs, UpstreamRequestID: ar.UpstreamRequestID,
+			ErrorBrief: ar.ErrorBrief, FinishReason: ar.FinishReason, Protocol: ar.Protocol,
+			CachedTokens: ar.CachedTokens, ReasoningTokens: ar.ReasoningTokens,
+			UpstreamErrorCode: ar.UpstreamErrorCode, ClientIP: ar.ClientIP,
+			UserAgent: ar.UserAgent, Referer: ar.Referer,
+			ForwardRuleEID: ar.ForwardRuleEID, BillingRulePID: ar.BillingRulePID,
+			UpstreamCostRatio: ar.UpstreamCostRatio, GroupName: ar.GroupName,
+			ChannelConfigID: ar.ChannelConfigID, Endpoint: ar.Endpoint,
+			UpstreamURL: ar.UpstreamURL, ActionType: ar.ActionType,
+			ModelMID: ar.ModelMID, ChannelYID: ar.ChannelYID, ChannelGroupAID: ar.ChannelGroupAID,
+			RequestContent: ar.RequestContent, ResponseContent: ar.ResponseContent,
+			UpstreamReqContent: ar.UpstreamReqContent, BillingDetail: ar.BillingDetail,
+			CreatedAt: ar.CreatedAt,
+		}
 	}
 	if isStaff {
 		s.writeAudit(c, "invocation_detail_read", strconv.FormatUint(inv.ID, 10), "viewed log metadata "+inv.RequestID)
@@ -922,18 +1126,62 @@ func (s *Server) v1LogDetail(c *gin.Context) {
 	out["client_ip"] = inv.ClientIP
 	out["user_agent"] = inv.UserAgent
 	out["upstream_error_code"] = inv.UpstreamErrorCode
-	if content, _ := invocation.LoadInvocationContent(c.Request.Context(), s.readOnly(), inv.ID); content != nil {
-		if content.RequestContent != "" {
-			out["request_content"] = content.RequestContent
+	out["is_archived"] = isArchived
+	if archivedAt != nil {
+		out["archived_at"] = archivedAt
+	}
+	if isStaff && inv.UpstreamURL != "" {
+		out["upstream_url"] = inv.UpstreamURL
+	}
+	reqContent := inv.RequestContent
+	respContent := inv.ResponseContent
+	upReqContent := inv.UpstreamReqContent
+	billingDetail := inv.BillingDetail
+	if reqContent == "" || respContent == "" || billingDetail == "" || (s.callerIsAdmin(c) && upReqContent == "") {
+		if content, _ := invocation.LoadInvocationContent(ctx, rdb, inv.ID); content != nil {
+			if reqContent == "" {
+				reqContent = content.RequestContent
+			}
+			if respContent == "" {
+				respContent = content.ResponseContent
+			}
+			if billingDetail == "" {
+				billingDetail = content.BillingDetail
+			}
+			if upReqContent == "" {
+				upReqContent = content.UpstreamReqContent
+			}
 		}
-		if content.ResponseContent != "" {
-			out["response_content"] = content.ResponseContent
+	}
+	if reqContent != "" {
+		out["request_content"] = reqContent
+	}
+	if billingDetail != "" {
+		out["billing_detail"] = billingDetail
+	}
+	if s.callerIsAdmin(c) && upReqContent != "" {
+		out["upstream_req_content"] = upReqContent
+	}
+	isSuperAdmin := s.callerIsSuperAdmin(c)
+	fallbackUsage := buildInvocationUsageFallbackJSON(inv)
+	usageContent := invocation.ExtractUsageJSON(respContent, false)
+	if usageContent == "" {
+		usageContent = fallbackUsage
+	}
+	if usageContent != "" {
+		out["usage_content"] = usageContent
+	}
+	if isSuperAdmin {
+		if strings.TrimSpace(respContent) != "" {
+			out["response_content"] = invocation.EnsureUsageInJSON(respContent, fallbackUsage)
+		} else if fallbackUsage != "" {
+			out["response_content"] = fallbackUsage
 		}
-		if content.BillingDetail != "" {
-			out["billing_detail"] = content.BillingDetail
-		}
-		if s.callerIsAdmin(c) && content.UpstreamReqContent != "" {
-			out["upstream_req_content"] = content.UpstreamReqContent
+	} else {
+		if usageContent != "" {
+			out["response_content"] = usageContent
+		} else {
+			delete(out, "response_content")
 		}
 	}
 	c.JSON(http.StatusOK, out)
@@ -998,7 +1246,7 @@ func (s *Server) formatV1TaskRows(db *gorm.DB, rows []task.Task, isAdmin bool) [
 		}
 		if len(userIDs) > 0 {
 			var us []identity.User
-			_ = db.Select("id, email, display_name, admin_remark").Where("id IN ?", userIDs).Find(&us).Error
+			_ = db.Select("id, uid, email, display_name, admin_remark").Where("id IN ?", userIDs).Find(&us).Error
 			for _, u := range us {
 				userMap[u.ID] = u
 			}
@@ -1031,12 +1279,16 @@ func (s *Server) formatV1TaskRows(db *gorm.DB, rows []task.Task, isAdmin bool) [
 		case task.StatusCancelled, "canceled":
 			statusCode = 499
 		}
-		respPayload, _ := json.Marshal(gin.H{
+		respMap := gin.H{
 			"status":     t.Status,
 			"task_id":    t.TaskID,
 			"result_url": t.ResultURL,
 			"error":      t.FailReason,
-		})
+		}
+		if u := buildTaskUsageMap(t); u != nil {
+			respMap["usage"] = u
+		}
+		respPayload, _ := json.Marshal(respMap)
 		k := keyMap[t.APIKeyID]
 		isCompleted := t.FinishedAt != nil
 		hasVideo := strings.TrimSpace(t.ResultURL) != ""
@@ -1054,6 +1306,8 @@ func (s *Server) formatV1TaskRows(db *gorm.DB, rows []task.Task, isAdmin bool) [
 		}
 		actionType := modalityToCN(modality)
 		entry := gin.H{
+			"record_source":     "task",
+			"row_key":           "task:" + strconv.FormatUint(t.ID, 10),
 			"id":                t.ID,
 			"log_id":            t.TaskID,
 			"task_id":           t.TaskID,
@@ -1100,9 +1354,10 @@ func (s *Server) formatV1TaskRows(db *gorm.DB, rows []task.Task, isAdmin bool) [
 			"created_at":        t.SubmittedAt,
 		}
 		if t.UserID != nil {
+			u := userMap[*t.UserID]
 			entry["user_id"] = strconv.FormatUint(*t.UserID, 10)
-			entry["user_uid"] = strconv.FormatUint(*t.UserID, 10)
-			if u, ok := userMap[*t.UserID]; ok {
+			entry["user_uid"] = cmp.Or(strings.TrimSpace(u.UID), strconv.FormatUint(*t.UserID, 10))
+			if u.ID > 0 {
 				entry["user_nickname"] = cmp.Or(u.DisplayName, u.Email)
 				if isAdmin && strings.TrimSpace(u.AdminRemark) != "" {
 					entry["user_remark"] = u.AdminRemark
@@ -1133,6 +1388,120 @@ func (s *Server) formatV1TaskRows(db *gorm.DB, rows []task.Task, isAdmin bool) [
 	return out
 }
 
+func (s *Server) applyV1TaskInvocationFilters(c *gin.Context, isAdmin bool, orgID uint64) *gorm.DB {
+	q := s.applyV1LogFilters(c, isAdmin, orgID)
+	st := strings.ToLower(strings.TrimSpace(c.Query("status")))
+	switch st {
+	case "":
+		q = q.Where("(status = ? OR status_code = ?)", invocation.StatusSuccess, http.StatusOK)
+	case "cancelled", "canceled":
+		q = q.Where("status_code = ?", 499)
+	}
+	if tid := strings.TrimSpace(c.Query("task_id")); tid != "" {
+		pat := "%" + escapeSQLLike(strings.ToLower(tid)) + "%"
+		q = q.Where(`LOWER(request_id) LIKE ? ESCAPE '\' OR LOWER(upstream_request_id) LIKE ? ESCAPE '\'`, pat, pat)
+	}
+	// Exclude invocation rows already represented by an async tasks row.
+	q = q.Where("NOT EXISTS (SELECT 1 FROM tasks tk WHERE tk.task_id = logs.request_id)")
+	return q
+}
+
+func extractHTTPURLsFromJSON(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return []string{}
+	}
+	var root any
+	if json.Unmarshal([]byte(trimmed), &root) != nil {
+		return []string{}
+	}
+	if m, ok := root.(map[string]any); ok {
+		if _, hasS1 := m["stage1"]; hasS1 {
+			if s2, hasS2 := m["stage2"]; hasS2 && s2 != nil {
+				root = s2
+			}
+		}
+	}
+	seen := map[string]struct{}{}
+	out := make([]string, 0, 4)
+	var walk func(v any)
+	walk = func(v any) {
+		if len(out) >= 12 {
+			return
+		}
+		switch x := v.(type) {
+		case string:
+			u := strings.TrimSpace(x)
+			if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
+				if _, dup := seen[u]; !dup {
+					seen[u] = struct{}{}
+					out = append(out, u)
+				}
+			}
+		case []any:
+			for _, item := range x {
+				walk(item)
+			}
+		case map[string]any:
+			for _, item := range x {
+				walk(item)
+			}
+		}
+	}
+	walk(root)
+	return out
+}
+
+func (s *Server) formatInvocationRowsForTaskLogs(c *gin.Context, rows []invocation.Invocation, isAdmin bool) []gin.H {
+	base := s.formatInvocationRowsForV1(c, rows, isAdmin)
+	mediaIDs := make([]uint64, 0)
+	for _, inv := range rows {
+		if inv.Modality == "image" || inv.Modality == "video" {
+			mediaIDs = append(mediaIDs, inv.ID)
+		}
+	}
+	previewMap := map[uint64][]string{}
+	if len(mediaIDs) > 0 {
+		var contents []struct {
+			InvocationID    uint64 `gorm:"column:invocation_id"`
+			ResponseContent string `gorm:"column:response_content"`
+		}
+		if err := s.readOnly().WithContext(c.Request.Context()).
+			Table("invocation_contents").
+			Select("invocation_id, response_content").
+			Where("invocation_id IN ?", mediaIDs).
+			Find(&contents).Error; err == nil {
+			for _, ct := range contents {
+				if urls := extractHTTPURLsFromJSON(ct.ResponseContent); len(urls) > 0 {
+					previewMap[ct.InvocationID] = urls
+				}
+			}
+		}
+	}
+	for i, inv := range rows {
+		entry := base[i]
+		entry["record_source"] = "invocation"
+		entry["row_key"] = "inv:" + strconv.FormatUint(inv.ID, 10)
+		entry["task_id"] = ""
+		entry["is_completed"] = inv.Status != "processing" && inv.Status != "pending"
+		entry["billing_present"] = inv.CostUSD.IsPositive() || inv.BillingRulePID != ""
+		entry["billing_failed"] = inv.Status != invocation.StatusSuccess && inv.StatusCode >= 400
+		entry["billing_frozen"] = false
+		if urls, ok := previewMap[inv.ID]; ok {
+			entry["preview_urls"] = urls
+		} else {
+			entry["preview_urls"] = []string{}
+		}
+	}
+	return base
+}
+
+type mergedTaskLogItem struct {
+	ts  time.Time
+	id  uint64
+	row gin.H
+}
+
 func (s *Server) v1ListTaskLogs(c *gin.Context) {
 	var callerOrgID uint64
 	if cl, ok := optionalClaims(c); ok {
@@ -1149,18 +1518,64 @@ func (s *Server) v1ListTaskLogs(c *gin.Context) {
 	pageSize, _ := strconv.Atoi(cmp.Or(c.Query("per_page"), c.Query("page_size"), "20"))
 	pageSize = min(100, max(1, pageSize))
 
-	q := s.applyV1TaskFilters(c, isStaff, callerOrgID)
-	var total int64
-	if err := q.Count(&total).Error; err != nil {
+	taskQ := s.applyV1TaskFilters(c, isStaff, callerOrgID)
+	var taskTotal int64
+	if err := taskQ.Count(&taskTotal).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "query task logs failed")
 		return
 	}
-	var rows []task.Task
-	if err := q.Order("submitted_at DESC, id DESC").Limit(pageSize).Offset((page - 1) * pageSize).Find(&rows).Error; err != nil {
+	invQ := s.applyV1TaskInvocationFilters(c, isStaff, callerOrgID)
+	var invTotal int64
+	if err := invQ.Count(&invTotal).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "query task logs failed")
 		return
 	}
-	out := s.formatV1TaskRows(s.readOnly().WithContext(c.Request.Context()), rows, isStaff)
+	total := taskTotal + invTotal
+	offset := (page - 1) * pageSize
+	fetchLimit := min(5000, page*pageSize)
+
+	merged := make([]mergedTaskLogItem, 0, min(fetchLimit, int(total)))
+	if taskTotal > 0 && offset < int(total) {
+		var taskRows []task.Task
+		if err := taskQ.Order("submitted_at DESC, id DESC").Limit(fetchLimit).Find(&taskRows).Error; err != nil {
+			fail(c, http.StatusInternalServerError, "query task logs failed")
+			return
+		}
+		formatted := s.formatV1TaskRows(s.readOnly().WithContext(c.Request.Context()), taskRows, isStaff)
+		for i, t := range taskRows {
+			merged = append(merged, mergedTaskLogItem{ts: t.SubmittedAt, id: t.ID, row: formatted[i]})
+		}
+	}
+	if invTotal > 0 && offset < int(total) {
+		var invRows []invocation.Invocation
+		if err := invQ.Order("created_at DESC, id DESC").Limit(fetchLimit).Find(&invRows).Error; err != nil {
+			fail(c, http.StatusInternalServerError, "query task logs failed")
+			return
+		}
+		formatted := s.formatInvocationRowsForTaskLogs(c, invRows, isStaff)
+		for i, inv := range invRows {
+			merged = append(merged, mergedTaskLogItem{ts: inv.CreatedAt, id: inv.ID, row: formatted[i]})
+		}
+	}
+	slices.SortFunc(merged, func(a, b mergedTaskLogItem) int {
+		if c := b.ts.Compare(a.ts); c != 0 {
+			return c
+		}
+		if b.id > a.id {
+			return 1
+		}
+		if b.id < a.id {
+			return -1
+		}
+		return 0
+	})
+	out := make([]gin.H, 0, pageSize)
+	if offset < len(merged) {
+		end := min(offset+pageSize, len(merged))
+		for _, item := range merged[offset:end] {
+			out = append(out, item.row)
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"data":          out,
 		"total":         total,
@@ -1317,7 +1732,68 @@ func (s *Server) v1TaskLogDetail(c *gin.Context) {
 		fail(c, http.StatusNotFound, "task not found")
 		return
 	}
-	c.JSON(http.StatusOK, s.formatV1TaskRow(t, isStaff))
+	isSuperAdmin := s.callerIsSuperAdmin(c)
+	out := s.formatV1TaskRow(t, isStaff)
+	fbUsage := buildTaskUsageFallbackJSON(t)
+	rawContentResp := ""
+	var content invocation.InvocationContent
+	if err := s.readOnly().WithContext(c.Request.Context()).Where("request_id = ?", t.TaskID).First(&content).Error; err == nil {
+		if content.RequestContent != "" {
+			out["request_content"] = content.RequestContent
+		}
+		if content.ResponseContent != "" {
+			rawContentResp = content.ResponseContent
+			out["response_content"] = invocation.EnsureUsageInJSON(content.ResponseContent, fbUsage)
+			if urls := extractHTTPURLsFromJSON(content.ResponseContent); len(urls) > 0 {
+				existing, _ := out["preview_urls"].([]string)
+				seen := make(map[string]struct{}, len(existing)+len(urls))
+				merged := make([]string, 0, len(existing)+len(urls))
+				for _, u := range existing {
+					if u != "" {
+						if _, ok := seen[u]; !ok {
+							seen[u] = struct{}{}
+							merged = append(merged, u)
+						}
+					}
+				}
+				for _, u := range urls {
+					if _, ok := seen[u]; !ok {
+						seen[u] = struct{}{}
+						merged = append(merged, u)
+					}
+				}
+				out["preview_urls"] = merged
+			}
+		}
+		if content.BillingDetail != "" && (t.BillingDetail == "" || len(content.BillingDetail) > len(t.BillingDetail)) {
+			out["billing_detail"] = content.BillingDetail
+		}
+	}
+	usageSource := rawContentResp
+	if strings.TrimSpace(usageSource) == "" {
+		usageSource, _ = out["response_content"].(string)
+	}
+	usageContent := invocation.ExtractUsageJSON(usageSource, false)
+	if usageContent == "" {
+		usageContent = fbUsage
+	}
+	if usageContent != "" {
+		out["usage_content"] = usageContent
+	}
+	if isSuperAdmin {
+		if strings.TrimSpace(rawContentResp) != "" {
+			out["response_content"] = invocation.EnsureUsageInJSON(rawContentResp, fbUsage)
+		} else if existingResp, _ := out["response_content"].(string); strings.TrimSpace(existingResp) == "" && fbUsage != "" {
+			out["response_content"] = fbUsage
+		}
+	} else {
+		if usageContent != "" {
+			out["response_content"] = usageContent
+		} else {
+			delete(out, "response_content")
+		}
+	}
+	c.JSON(http.StatusOK, out)
 }
 
 func (s *Server) v1SyncTaskLog(c *gin.Context) {
@@ -1368,17 +1844,47 @@ func (s *Server) v1CancelTaskLog(c *gin.Context) {
 func (s *Server) v1ExportTaskLogs(c *gin.Context) {
 	claims := mustClaims(c)
 	isAdmin := s.callerIsAdmin(c) && !strings.EqualFold(c.Query("scope"), "self")
-	var rows []task.Task
-	_ = s.applyV1TaskFilters(c, isAdmin, claims.OrgID).Order("submitted_at DESC, id DESC").Limit(5000).Find(&rows).Error
+	type exportItem struct {
+		ts     time.Time
+		id     string
+		model  string
+		status string
+		est    int64
+		actual int64
+		cost   string
+	}
+	items := make([]exportItem, 0, 256)
+	var taskRows []task.Task
+	_ = s.applyV1TaskFilters(c, isAdmin, claims.OrgID).Order("submitted_at DESC, id DESC").Limit(5000).Find(&taskRows).Error
+	for _, r := range taskRows {
+		items = append(items, exportItem{
+			ts: r.SubmittedAt, id: r.TaskID, model: r.Model, status: r.Status,
+			est: r.EstTokens, actual: r.ActualTokens, cost: r.CostUSD.String(),
+		})
+	}
+	var invRows []invocation.Invocation
+	_ = s.applyV1TaskInvocationFilters(c, isAdmin, claims.OrgID).Order("created_at DESC, id DESC").Limit(5000).Find(&invRows).Error
+	for _, r := range invRows {
+		items = append(items, exportItem{
+			ts: r.CreatedAt, id: r.RequestID, model: r.Model, status: r.Status,
+			est: r.PromptTokens, actual: r.CompletionTokens, cost: r.CostUSD.String(),
+		})
+	}
+	slices.SortFunc(items, func(a, b exportItem) int {
+		return b.ts.Compare(a.ts)
+	})
+	if len(items) > 5000 {
+		items = items[:5000]
+	}
 
 	c.Header("Content-Type", "text/csv; charset=utf-8")
 	c.Header("Content-Disposition", `attachment; filename="task_logs.csv"`)
 	w := csv.NewWriter(c.Writer)
 	_ = w.Write([]string{"submitted_at", "task_id", "model", "status", "est_tokens", "actual_tokens", "cost_usd"})
-	for _, r := range rows {
+	for _, r := range items {
 		_ = w.Write([]string{
-			r.SubmittedAt.UTC().Format(time.RFC3339), r.TaskID, r.Model, r.Status,
-			strconv.FormatInt(r.EstTokens, 10), strconv.FormatInt(r.ActualTokens, 10), r.CostUSD.String(),
+			r.ts.UTC().Format(time.RFC3339), r.id, r.model, r.status,
+			strconv.FormatInt(r.est, 10), strconv.FormatInt(r.actual, 10), r.cost,
 		})
 	}
 	w.Flush()

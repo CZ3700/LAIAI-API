@@ -116,6 +116,11 @@ export function getAntdComponentTokens(mode: ThemeMode) {
     Card: {
       colorBorderSecondary: isLight ? PALETTE.zinc200 : '#2b2b30',
     },
+    Modal: {
+      contentBg: isLight ? '#ffffff' : '#1c1c20',
+      headerBg: isLight ? '#ffffff' : '#1c1c20',
+      footerBg: 'transparent',
+    },
     Select: {
       optionSelectedBg: isLight ? 'rgba(79, 70, 229, 0.07)' : 'rgba(255, 255, 255, 0.12)',
       optionSelectedColor: isLight ? PALETTE.zinc900 : '#ffffff',

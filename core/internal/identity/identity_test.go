@@ -34,6 +34,7 @@ CREATE TABLE organizations (
 CREATE TABLE users (
     display_currency TEXT NOT NULL DEFAULT 'USD',
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid TEXT UNIQUE,
     email TEXT NOT NULL,
     email_canonical TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL DEFAULT '',
@@ -43,6 +44,11 @@ CREATE TABLE users (
     status INTEGER NOT NULL DEFAULT 1,
     role TEXT NOT NULL DEFAULT 'user', admin_remark TEXT NOT NULL DEFAULT '',
     email_verified INTEGER NOT NULL DEFAULT 0,
+    mobile TEXT NOT NULL DEFAULT '',
+    wechat_id TEXT NOT NULL DEFAULT '',
+    wechat_name TEXT NOT NULL DEFAULT '',
+    pay_enabled INTEGER NOT NULL DEFAULT 1,
+    model_discounts TEXT NOT NULL DEFAULT '{}',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );

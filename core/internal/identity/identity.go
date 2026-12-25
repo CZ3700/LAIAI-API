@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/laiai/laiai-next/core/internal/dberr"
+	"github.com/laiai/laiai-next/core/internal/idgen"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
@@ -77,6 +78,7 @@ const (
 type User struct {
 	DisplayCurrency     string `gorm:"column:display_currency;default:USD"`
 	ID                  uint64 `gorm:"primaryKey"`
+	UID                 string `gorm:"column:uid" json:"uid"`
 	Email               string `gorm:"column:email"`
 	EmailCanonical      string `gorm:"column:email_canonical"`
 	PasswordHash        string `gorm:"column:password_hash"`
@@ -86,8 +88,15 @@ type User struct {
 	TOTPBackupCodesJSON string `gorm:"column:totp_backup_codes_json" json:"-"`
 	Role                string `gorm:"column:role"` // 统一角色（0020/0009）：user|support|admin|superadmin
 	Status              int8   `gorm:"column:status"`
-	EmailVerified       int8   `gorm:"column:email_verified"`        // 0030：邮箱是否已验证（注册时过验证码即 1，供邮件推送/未验证门控）
-	AdminRemark         string `gorm:"column:admin_remark" json:"-"` // 运营备注（0025，gap P2-B）：仅后台可见可改，json:"-" 防原样返回时外露给用户
+	EmailVerified       int8      `gorm:"column:email_verified"`                        // 0030：邮箱是否已验证（注册时过验证码即 1，供邮件推送/未验证门控）
+	AdminRemark         string    `gorm:"column:admin_remark" json:"-"`                 // 运营备注（0025，gap P2-B）：仅后台可见可改，json:"-" 防原样返回时外露给用户
+	Mobile              string    `gorm:"column:mobile;default:''" json:"mobile"`
+	WechatID            string    `gorm:"column:wechat_id;default:''" json:"wechat_id"`
+	WechatName          string    `gorm:"column:wechat_name;default:''" json:"wechat_name"`
+	PayEnabled          int8      `gorm:"column:pay_enabled;default:1" json:"pay_enabled"`
+	ModelDiscounts      string    `gorm:"column:model_discounts;default:'{}'" json:"model_discounts"`
+	CreatedAt           time.Time `gorm:"column:created_at;autoCreateTime" json:"created_at"`
+	UpdatedAt           time.Time `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
 }
 
 // 统一 4 级角色体系（0009 合并平台角色与组织成员角色，不再分两套名称）。
@@ -259,11 +268,17 @@ func Register(tx *gorm.DB, in RegisterInput) (*User, *Organization, error) {
 		name = strings.SplitN(canonical, "@", 2)[0]
 	}
 
+	uid, err := idgen.AllocateUserUID(tx)
+	if err != nil {
+		return nil, nil, err
+	}
 	u := &User{
+		UID:                 uid,
 		Email:               strings.TrimSpace(in.Email),
 		EmailCanonical:      canonical,
 		PasswordHash:        hash,
 		DisplayName:         name,
+		Role:                PlatRoleUser,
 		Status:              StatusActive,
 		EmailVerified:       b2i8(in.EmailVerified),
 		TOTPBackupCodesJSON: "[]",

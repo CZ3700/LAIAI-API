@@ -86,7 +86,7 @@ func aggregateChanStats(r *Relay, now time.Time) (map[string]map[uint64]*ChanSta
 		FRTMs      int    `gorm:"column:frt_ms"`
 	}
 	since := now.Add(-chanStatsWindow)
-	if err := r.DB.Table("invocations").
+	if err := r.DB.Table("logs").
 		Select("model, channel_id, status, duration_ms, frt_ms").
 		Where("created_at >= ? AND channel_id > 0", since).
 		Order("id DESC").Limit(chanStatsMaxRows).

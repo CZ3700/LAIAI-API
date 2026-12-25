@@ -79,7 +79,7 @@ func ParseTaskIDFromSafetyIdentifier(sid string) string {
 		return ""
 	}
 	tid = strings.TrimSpace(tid)
-	if !strings.HasPrefix(tid, "task_") || !ValidateSafetyIdentifier(tid) {
+	if (!strings.HasPrefix(tid, "tsk_") && !strings.HasPrefix(tid, "task_")) || !ValidateSafetyIdentifier(tid) {
 		return ""
 	}
 	return tid

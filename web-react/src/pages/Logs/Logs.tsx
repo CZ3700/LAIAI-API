@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Navigate, useLocation, useSearchParams } from 'react-router-dom';
-import { Table, Tag, Card, Typography, Space, Input, Button, Row, Col, Descriptions, theme, Grid, Tooltip, message, Modal, Spin, Select, Checkbox, Segmented, Dropdown } from 'antd';
+import { Table, Tag, Card, Typography, Space, Input, Button, Row, Col, Descriptions, theme, Grid, Tooltip, message, Modal, Spin, Select, Checkbox, Segmented, Dropdown, Alert } from 'antd';
 import { QuestionCircleOutlined } from '@ant-design/icons';
 import MobileCardList, { MobileCard, CardRow } from '../../components/MobileCardList';
 import { listPagination, useListPager } from '../../components/ListPagination';
@@ -198,6 +198,47 @@ function prettyJson(raw?: string | null): string | null | undefined {
   }
 }
 
+function extractUsageOnlyFromJson(raw?: string | null): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && parsed.usage && typeof parsed.usage === 'object') {
+      return JSON.stringify({ usage: parsed.usage }, null, 2);
+    }
+    if (parsed && typeof parsed === 'object' && parsed.stage2 && typeof parsed.stage2 === 'object' && parsed.stage2.usage) {
+      return JSON.stringify({ usage: parsed.stage2.usage }, null, 2);
+    }
+  } catch {
+    // ignore malformed JSON
+  }
+  return null;
+}
+
+function buildFallbackUsageJson(
+  record: Pick<RequestLog, 'prompt_tokens' | 'completion_tokens' | 'cached_tokens' | 'reasoning_tokens' | 'status_code'>
+): string | null {
+  const promptTokens = Number(record.prompt_tokens ?? 0);
+  const completionTokens = Number(record.completion_tokens ?? 0);
+  const cachedTokens = Number(record.cached_tokens ?? 0);
+  const reasoningTokens = Number(record.reasoning_tokens ?? 0);
+  const isOk = record.status_code >= 200 && record.status_code < 300;
+  if (promptTokens <= 0 && completionTokens <= 0 && cachedTokens <= 0 && reasoningTokens <= 0 && !isOk) {
+    return null;
+  }
+  const usage: Record<string, any> = {
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    total_tokens: promptTokens + completionTokens,
+  };
+  if (cachedTokens > 0) {
+    usage.prompt_tokens_details = { cached_tokens: cachedTokens };
+  }
+  if (reasoningTokens > 0) {
+    usage.completion_tokens_details = { reasoning_tokens: reasoningTokens };
+  }
+  return JSON.stringify({ usage }, null, 2);
+}
+
 function clientCtColor(ct: string) {
   return ct.includes('multipart') ? 'orange' : 'blue';
 }
@@ -270,6 +311,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
     live_rpm: 0,
   });
   const [tokenUnit, setTokenUnit] = useState<TokenUnit>(readTokenUnit);
+  const [logScope, setLogScope] = useState<'hot' | 'archive'>('hot');
   const { user } = useAuthStore();
   const location = useLocation();
   const adminPath = settings?.site?.admin_path || localStorage.getItem('laiai_admin_path') || 'admin';
@@ -339,6 +381,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
     actionTypeFilter?: string;
     subTypeFilter?: string | undefined;
     userGroupFilter?: string | undefined;
+    logScope?: 'hot' | 'archive';
   }) => {
     const signal = queryGuardRef.current.begin();
     setLoading(true);
@@ -373,9 +416,8 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
       if (isPaging && total > 0) {
         params.known_total = total;
       }
-      if (!isAdminRoute) {
-        params.scope = 'self';
-      }
+      const targetScope = overrides?.logScope ?? logScope;
+      params.scope = isAdminRoute ? targetScope : 'self';
 
       const logsEndpoint = isReadOnlySupport ? '/support/logs' : '/logs';
       const resp = await (request.get(logsEndpoint, { params, signal }) as unknown as Promise<{
@@ -421,7 +463,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
         setLoading(false);
       }
     }
-  }, [page, pageSize, total, modelFilter, searchKeyword, userFilter, statusFilter, tokenTypeFilter, statusCodeFilter, dateRange, routerEp, actionTypeFilter, subTypeFilter, userGroupFilter, resetDetailCache]);
+  }, [page, pageSize, total, modelFilter, searchKeyword, userFilter, statusFilter, tokenTypeFilter, statusCodeFilter, dateRange, routerEp, actionTypeFilter, subTypeFilter, userGroupFilter, logScope, isAdminRoute, resetDetailCache]);
 
   const openExportModal = () => {
     setExportFieldKeys(LOG_EXPORT_ALL_KEYS);
@@ -485,7 +527,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
     }
     fetchLogs();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pageSize, actionTypeFilter, subTypeFilter, statusFilter, tokenTypeFilter, userGroupFilter, statusCodeFilter, dateRange, redirectTo]);
+  }, [page, pageSize, actionTypeFilter, subTypeFilter, statusFilter, tokenTypeFilter, userGroupFilter, statusCodeFilter, dateRange, logScope, redirectTo]);
 
   const columns = ([
     {
@@ -515,6 +557,11 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
               copyable={{ text: record.task_id, tooltips: [t('logs.copy', '复制'), t('logs.copy_success', '已复制')] }}
             >
               {record.task_id}
+            </Text>
+          )}
+          {record.archived_at && (
+            <Text type="secondary" style={{ fontSize: 10 }}>
+              归档于 {formatApiDateTime(record.archived_at)}
             </Text>
           )}
         </Space>
@@ -711,10 +758,10 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
     const merged = { ...record, ...detailCache[record.id] };
     const loadingDetail = !!detailLoadingIds[record.id] && !detailCache[record.id];
     const reqJson = prettyJson(merged.request_content);
-    const respJson = prettyJson(merged.response_content);
+    const fullRespJson = prettyJson(merged.response_content);
+    const extractedUsageJson = prettyJson(merged.usage_content) || extractUsageOnlyFromJson(merged.response_content) || buildFallbackUsageJson(merged);
+    const respJson = isSuperAdmin ? (fullRespJson || extractedUsageJson) : extractedUsageJson;
     const postRespJson = prettyJson(merged.post_response);
-    // 上游出参仅超管展示；用户端 API 已不返回该字段
-    const upstreamReqJson = isAdmin ? prettyJson(merged.upstream_req_content) : null;
 
     const costFormula = t('logs.cost_formula_dynamic', '由绑定的计费模板动态结算');
     const { clientCt, cascadeS1TaskId, upstreamTaskId } = parsePluginTagMeta(merged.plugin_tag);
@@ -834,18 +881,14 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
               }
             })()}
           </Descriptions.Item>
-          {isAdmin && (
-          <Descriptions.Item label={t('logs.match_rule', '匹配规则')}>
-            <Space size={16} wrap>
-              <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.billing_rule', '计费规则 (PID)')}: {record.billing_pid ? <Typography.Text keyboard>{record.billing_pid}</Typography.Text> : '-'}</Text>
-              <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.forward_rule', '转发规则 (EID)')}: {record.forward_eid ? <Typography.Text keyboard>{record.forward_eid}</Typography.Text> : '-'}</Text>
-            </Space>
-          </Descriptions.Item>
-          )}
           <Descriptions.Item label={t('logs.billing_detail', '计费明细')}>
             <div>
               {merged.billing_detail ? (
-                <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.calc_basis', '计算依据')}: {merged.billing_detail}</Text>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  {merged.billing_detail.startsWith('计算过程:') || merged.billing_detail.startsWith('计算依据:')
+                    ? merged.billing_detail
+                    : `${t('logs.calc_basis', '计算依据')}: ${merged.billing_detail}`}
+                </Text>
               ) : (
                 <Text type="secondary" style={{ fontSize: 12 }}>
                   {loadingDetail ? t('logs.loading_detail', '加载详情中...') : costFormula}
@@ -880,23 +923,6 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
               </pre>
             </div>
           </Col>
-          {isAdmin && (
-          <Col span={24} style={{ maxWidth: '100%', overflow: 'hidden' }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <Text strong style={{ fontSize: 13 }}>{t('logs.upstream_req_params', '真实转发给上游的请求参数（出参）')}</Text>
-              {upstreamReqJson && <CopyButton text={upstreamReqJson} color={themeToken.colorTextSecondary} />}
-            </div>
-            <div style={{
-              marginTop: 8, maxHeight: 300, overflow: 'auto',
-              background: codeBg, border: `1px solid ${codeBorder}`,
-              padding: 12, borderRadius: 6,
-            }}>
-              <pre style={{ margin: 0, fontSize: 11, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
-                {upstreamReqJson || t('logs.same_as_req', '同【请求参数】或未记录。')}
-              </pre>
-            </div>
-          </Col>
-          )}
           <Col span={24} style={{ maxWidth: '100%', overflow: 'hidden' }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <Text strong style={{ fontSize: 13 }}>{t('logs.resp_content', '响应结果')}</Text>
@@ -958,6 +984,21 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
               {t('menu.usage_logs', '使用日志')}
             </Typography.Title>
             {isReadOnlySupport && <Tag color="cyan">客服只读模式</Tag>}
+            {isAdminRoute && (
+              <Segmented
+                size="small"
+                value={logScope}
+                onChange={(val) => {
+                  const next = val as 'hot' | 'archive';
+                  setLogScope(next);
+                  setPage(1);
+                }}
+                options={[
+                  { label: '在线日志 (热表)', value: 'hot' },
+                  { label: '历史归档 (冷表)', value: 'archive' },
+                ]}
+              />
+            )}
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <LogTypeTabs
                 value={actionTypeFilter}
@@ -1056,6 +1097,15 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
           </Space>
         </div>
       </div>
+
+      {isAdminRoute && logScope === 'archive' && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 10 }}
+          message="当前正在查询历史冷归档表（logs_archive），默认仅展示超期归档数据；在线实时日志请切换回「在线日志 (热表)」。"
+        />
+      )}
 
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginBottom: 12, width: '100%' }}>
           {isAdmin && (
@@ -1220,6 +1270,11 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
                         {record.log_id}
                       </Text>
                     )}
+                    {record.archived_at && (
+                      <Text type="secondary" style={{ fontSize: 10 }}>
+                        归档于 {formatApiDateTime(record.archived_at)}
+                      </Text>
+                    )}
                   </Space>
                 </CardRow>
                 {isAdmin && (
@@ -1252,15 +1307,6 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
                     <Space size={4} align="center" wrap>
                       {record.sub_channel_name && <Text style={{ fontSize: 11 }}>{record.sub_channel_name}</Text>}
                       {record.yid && <Tag color="cyan" style={{ fontSize: 10, margin: 0, padding: '0 4px', lineHeight: '16px' }}>{record.yid}</Tag>}
-                    </Space>
-                  </CardRow>
-                )}
-                {isAdmin && (record.mid || record.billing_pid || record.forward_eid) && (
-                  <CardRow label={t('logs.match_rule', '匹配规则')}>
-                    <Space size={8}>
-                      {record.mid && <Text type="secondary" style={{ fontSize: 11 }}>MID:<Typography.Text keyboard style={{ fontSize: 10 }}>{record.mid}</Typography.Text></Text>}
-                      {record.billing_pid && <Text type="secondary" style={{ fontSize: 11 }}>PID:<Typography.Text keyboard style={{ fontSize: 10 }}>{record.billing_pid}</Typography.Text></Text>}
-                      {record.forward_eid && <Text type="secondary" style={{ fontSize: 11 }}>EID:<Typography.Text keyboard style={{ fontSize: 10 }}>{record.forward_eid}</Typography.Text></Text>}
                     </Space>
                   </CardRow>
                 )}

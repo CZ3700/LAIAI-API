@@ -17,6 +17,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/forward"
+	"github.com/laiai/laiai-next/core/internal/idgen"
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"github.com/laiai/laiai-next/core/internal/server/v1compat"
@@ -1248,7 +1249,14 @@ func (s *Server) v1AdminUpsertModel(c *gin.Context) {
 		if uidVal == 0 {
 			uidVal = s.nextModelUID(ctx, tx)
 		}
-		midVal := cmp.Or(strings.TrimSpace(existingB.Mid), strings.TrimSpace(curExt.Mid), fmt.Sprintf("m-%d", uidVal))
+		midVal := cmp.Or(strings.TrimSpace(existingB.Mid), strings.TrimSpace(curExt.Mid))
+		if midVal == "" {
+			if alloc, aerr := idgen.AllocateModelMID(tx, isListed == 0); aerr == nil && alloc != "" {
+				midVal = alloc
+			} else {
+				midVal = fmt.Sprintf("m-%d", uidVal)
+			}
+		}
 		origIDVal := cmp.Or(strings.TrimSpace(existingB.OriginalID), strings.TrimSpace(curExt.OriginalID), model)
 		if req.OriginalID != nil {
 			origIDVal = cmp.Or(strings.TrimSpace(*req.OriginalID), model)
@@ -1417,7 +1425,11 @@ func (s *Server) v1ModelCopy(c *gin.Context) {
 	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		uidVal := s.nextModelUID(ctx, tx)
 		src.UID = uidVal
-		src.Mid = fmt.Sprintf("m-%d", uidVal)
+		if alloc, aerr := idgen.AllocateModelMID(tx, true); aerr == nil && alloc != "" {
+			src.Mid = alloc
+		} else {
+			src.Mid = fmt.Sprintf("m-%d", uidVal)
+		}
 		if err := tx.Create(&src).Error; err != nil {
 			return err
 		}

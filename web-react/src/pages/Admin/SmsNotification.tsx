@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Form, Input, Button, message, Typography, Space, Radio } from 'antd';
+import { Form, Input, Button, message, Typography, Space, Radio, Grid } from 'antd';
 import { useTranslation } from 'react-i18next';
 import request from '../../utils/request';
 import useSettingsStore from '../../store/settings';
@@ -10,6 +10,8 @@ type SmsProvider = 'tencent' | 'volcengine';
 
 const SmsNotification: React.FC = () => {
   const { t } = useTranslation();
+  const screens = Grid.useBreakpoint();
+  const isMobile = Boolean(screens.xs);
   const { updateStoreSettings } = useSettingsStore();
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
@@ -179,12 +181,12 @@ const SmsNotification: React.FC = () => {
         <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12, marginBottom: 8 }}>
           请先保存。测试使用已保存配置发送验证码（变量值 666666）
         </Typography.Text>
-        <Space>
+        <Space wrap style={{ width: '100%' }}>
           <Input
             placeholder={t('settings.test_mobile_placeholder')}
             value={testMobile}
             onChange={(e) => setTestMobile(e.target.value)}
-            style={{ width: 300 }}
+            style={{ width: isMobile ? '100%' : 300, maxWidth: '100%' }}
           />
           <Button htmlType="button" onClick={handleTest} loading={testLoading}>
             {t('settings.test_sms')}
