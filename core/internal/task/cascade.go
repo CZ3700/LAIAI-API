@@ -64,6 +64,7 @@ type taskRequestMeta struct {
 	RejectedSubmissionID  *string          `json:"rejected_submission_id,omitempty"`
 	ConflictHash          string           `json:"conflict_hash,omitempty"`
 	DurationSource        string           `json:"duration_source,omitempty"`
+	DashScopeNative       bool             `json:"dashscope_native,omitempty"`
 	AdapterVersion        string           `json:"adapter_version,omitempty"`
 	ProtocolAction        string           `json:"protocol_action,omitempty"`
 	ExpectedOutputs       int              `json:"expected_outputs,omitempty"`
@@ -119,9 +120,10 @@ func encodeRequestMetaFullWithCallback(
 	safetyAuto bool,
 ) string {
 	meta := taskRequestMeta{
-		CreatedWithKey: in.IdempotencyKey != "",
-		InboundPath:    strings.TrimSpace(in.InboundPath),
-		AdapterVersion: in.protocol.Version, ProtocolAction: in.protocol.Action,
+		CreatedWithKey:  in.IdempotencyKey != "",
+		DashScopeNative: in.dashScopeNative,
+		InboundPath:     strings.TrimSpace(in.InboundPath),
+		AdapterVersion:  in.protocol.Version, ProtocolAction: in.protocol.Action,
 		Cascade:              cascade,
 		ClientCallbackURL:    strings.TrimSpace(clientCallbackURL),
 		SafetyIdentifier:     strings.TrimSpace(effectiveSafetyID),

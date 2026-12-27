@@ -112,9 +112,6 @@ func (t *Task) dashScopeImageCost(b *pricing.ModelRuleBinding, rule *pricing.Bil
 }
 
 func (t *Task) repinImagePrice(price *relay.ModelPrice, b *pricing.ModelRuleBinding, rule *pricing.BillingRule, tm decimal.Decimal) bool {
-	if !relay.AllowsDashScopeImagePrice(rule, price) {
-		return false
-	}
 	var f pricing.ExtractedFeatures
 	if json.Unmarshal([]byte(t.FeaturesJSON), &f) != nil {
 		return false

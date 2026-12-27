@@ -318,10 +318,14 @@ func computeTaskRuleHold(b *pricing.ModelRuleBinding, rule *pricing.BillingRule,
 	return cost
 }
 
-func computeTaskRuleActual(b *pricing.ModelRuleBinding, rule *pricing.BillingRule, completionTokens int64, ratio decimal.Decimal, featuresJSON string, timeMult decimal.Decimal) (decimal.Decimal, string) {
+func computeTaskRuleActual(b *pricing.ModelRuleBinding, rule *pricing.BillingRule, completionTokens int64, ratio decimal.Decimal, featuresJSON string, timeMult decimal.Decimal, measuredSeconds float64) (decimal.Decimal, string) {
 	var feat pricing.ExtractedFeatures
 	if strings.TrimSpace(featuresJSON) != "" {
 		_ = json.Unmarshal([]byte(featuresJSON), &feat)
+	}
+	if measuredSeconds > 0 {
+		seconds := decimal.NewFromFloat(measuredSeconds)
+		feat.DurationSeconds = &seconds
 	}
 	if timeMult.IsPositive() {
 		feat.TimeMultiplier = &timeMult

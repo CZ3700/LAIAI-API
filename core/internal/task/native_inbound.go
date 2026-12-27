@@ -499,13 +499,7 @@ func (s *Service) HandleDashScopeNativeCreate(c *gin.Context) {
 		return
 	}
 	rawCopy := maps.Clone(all)
-	params := maps.Clone(all)
-	if dsParams, ok := all["parameters"].(map[string]any); ok {
-		for k, v := range dsParams {
-			params[k] = v
-		}
-	}
-	delete(params, "model")
+	params := dashScopeLegacyParams(all)
 	t, err := s.submitHTTP(c, key, SubmitInput{
 		Model:   model,
 		Content: contentFromAnyMap(all),
@@ -546,7 +540,7 @@ func (s *Service) HandleDashScopeNativeGet(c *gin.Context) {
 		return
 	}
 	view := taskToOfficialView(t)
-	if relay.VendorFamily(c.Request.Context()) == "alibaba" {
+	if meta.DashScopeNative || relay.VendorFamily(c.Request.Context()) == "alibaba" {
 		// v1 persisted the vendor URL itself. The existing authenticated
 		// content handler can stream it without disclosing its signature.
 		if !view.Versioned && view.ResultURL != "" {

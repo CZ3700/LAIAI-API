@@ -9,8 +9,81 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/forward"
+	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/laiai/laiai-next/core/internal/relay"
 )
+
+// Keep the original endpoint's idempotency material stable across rollout.
+// Derived resolution and audio metadata are not separate client parameters.
+func dashScopeLegacyParams(raw map[string]any) map[string]any {
+	params := maps.Clone(raw)
+	nested, _ := raw["parameters"].(map[string]any)
+	maps.Copy(params, nested)
+	delete(params, "model")
+	return params
+}
+
+func dashScopeSizeTier(size string) string {
+	if len(size) > 32 || strings.ContainsAny(size, "eEkK") {
+		return ""
+	}
+	switch pricing.NormalizePixelSize(size) {
+	case "832x480", "480x832", "624x624":
+		return "480P"
+	case "720x1280", "1280x720", "960x960", "1088x832", "832x1088":
+		return "720P"
+	case "1080x1920", "1920x1080", "1440x1440", "1632x1248", "1248x1632":
+		return "1080P"
+	}
+	return ""
+}
+
+func allowsDashScopeTaskPrice(image bool, rule *pricing.BillingRule, price *relay.ModelPrice) bool {
+	if image {
+		return relay.AllowsDashScopeImagePrice(rule, price)
+	}
+	if rule == nil {
+		return price != nil && (price.OutputUSDPer1M.IsPositive() || price.PerCallUSD.IsPositive())
+	}
+	switch rule.BillingType {
+	case pricing.BillingTypeDuration, pricing.BillingTypeTokens:
+		return true
+	case pricing.BillingTypeRequests:
+		return rule.BillingRule == "fixed" || rule.BillingRule == "standard"
+	}
+	return false
+}
+
+func dashScopeVideoFeatures(features *pricing.ExtractedFeatures, raw map[string]any) {
+	input, _ := raw["input"].(map[string]any)
+	features.HasAudio = features.HasAudio || input["audio_url"] != nil
+	features.HasVideo = features.HasVideo || input["video_url"] != nil
+	images := int64(0)
+	if features.ImageRefCount != nil {
+		images = *features.ImageRefCount
+	}
+	for _, key := range []string{"first_frame_url", "last_frame_url"} {
+		if input[key] != nil {
+			images++
+		}
+	}
+	media, _ := input["media"].([]any)
+	for _, entry := range media {
+		item, _ := entry.(map[string]any)
+		switch item["type"] {
+		case "first_frame", "last_frame", "reference_image", "image":
+			images++
+		case "video", "reference_video":
+			features.HasVideo = true
+		case "audio", "reference_audio":
+			features.HasAudio = true
+		}
+	}
+	if images > 0 {
+		features.ImageRefCount = &images
+		features.HasImageRef = true
+	}
+}
 
 // Normalize only the derived pricing inputs, never the native request.
 func dashScopeVideoParams(raw map[string]any) (map[string]any, bool) {
@@ -29,6 +102,15 @@ func dashScopeVideoParams(raw map[string]any) (map[string]any, bool) {
 		if _, known := aliResolutionUnits[strings.ToLower(res)]; !ok || !known {
 			return nil, false
 		}
+	}
+	if v, present := src["size"]; present {
+		size, _ := v.(string)
+		tier := dashScopeSizeTier(size)
+		res, _ := src["resolution"].(string)
+		if tier == "" || res != "" && !strings.EqualFold(res, tier) {
+			return nil, false
+		}
+		params["resolution"] = tier
 	}
 	if v, present := src["audio"]; present {
 		audio, ok := v.(bool)
@@ -81,9 +163,14 @@ func (s *Service) HandleAlibabaCreate(c *gin.Context) {
 	t, err := s.submitHTTP(c, key, SubmitInput{
 		Model: model, RawBody: obj, Params: params, Content: contentFromAnyMap(obj),
 		requireWorkflow: c.FullPath() != relay.DashScopeVideo,
+		dashScopeNative: true,
 	})
 	if err != nil {
 		s.writeSubmitError(c, err)
+		return
+	}
+	if t.Status == StatusFailed && t.ReasonCode == submitRejected {
+		taskErr(c, http.StatusBadRequest, "DashScope rejected request parameters")
 		return
 	}
 	if t.dashScopeImage() && t.Phase == phaseTerminal {

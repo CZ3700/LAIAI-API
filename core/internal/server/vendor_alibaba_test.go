@@ -258,8 +258,8 @@ func TestE05VendorAlibabaTaskPrivacy(t *testing.T) {
 	legacy, _ := aliOutput(t, w.Body.Bytes(), "PENDING")
 	r.other.srv.taskService.PollOnce(t.Context())
 	w, _ = mediaReq(r.app, "GET", aliQuery+legacy, r.key, "", nil)
-	if w.Code != 200 {
-		t.Errorf("legacy poll status=%d", w.Code)
+	if w.Code != 200 || strings.Contains(w.Body.String(), "private-") || !strings.Contains(w.Body.String(), "/v1/videos/"+legacy+"/content") {
+		t.Errorf("opt-in legacy receipt disclosed its origin, status=%d", w.Code)
 	}
 	w, _ = mediaReq(app, "GET", "/ali"+aliQuery+legacy, r.key, "", nil)
 	if w.Code != 200 || strings.Contains(w.Body.String(), "private-") || !strings.Contains(w.Body.String(), "/v1/videos/"+legacy+"/content") {

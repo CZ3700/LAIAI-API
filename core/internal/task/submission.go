@@ -77,6 +77,9 @@ func submissionHash(in SubmitInput) (string, error) {
 	// aliases of a generic create have no additional action component.
 	path := strings.TrimPrefix(in.InboundPath, "/v1/")
 	route := ""
+	if in.InboundPath == relay.DashScopeVideo && in.dashScopeNative {
+		in.Params = dashScopeLegacyParams(in.RawBody)
+	}
 	if relay.IsDashScopeImage(in.InboundPath) {
 		route = in.InboundPath
 	}

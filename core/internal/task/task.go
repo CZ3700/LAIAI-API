@@ -259,6 +259,7 @@ type SubmitInput struct {
 	RequestBaseURL string
 	// Only v2 can deliver encrypted, scoped task artifacts.
 	requireWorkflow bool
+	dashScopeNative bool
 }
 
 var (
@@ -402,8 +403,8 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if err != nil {
 		return nil, err
 	}
-	image := relay.VendorFamily(ctx) == "alibaba" && relay.IsDashScopeImage(reqPath)
-	if image && !relay.AllowsDashScopeImagePrice(bRule, price) {
+	image := in.dashScopeNative && relay.IsDashScopeImage(reqPath)
+	if in.dashScopeNative && !allowsDashScopeTaskPrice(image, bRule, price) {
 		return nil, relay.ErrModelNotPriced
 	}
 	if err := planNativeProtocol(&rawIn, ad, ch.Provider, resolveTaskUpstreamModel(ch, binding, in.Model), policy); err != nil {
@@ -521,6 +522,8 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if image {
 		features = relay.DashScopeImageFeatures(rawIn.RawBody, estTokens)
 		features.TimeMultiplier = &timeMult
+	} else if in.dashScopeNative {
+		dashScopeVideoFeatures(&features, rawIn.RawBody)
 	}
 	featuresJSON := encodeFeaturesSnapshot(features)
 
@@ -1237,6 +1240,9 @@ func (s *Service) repinTask(ctx context.Context, t *Task, candidate *submitCandi
 		if err := s.pinTaskRule(&priced, binding, nextBRule); err != nil {
 			return repinTaskGone
 		}
+		if parseTaskRequestMeta(t.RequestMetaJSON).DashScopeNative && !allowsDashScopeTaskPrice(t.dashScopeImage(), nextBRule, fallbackPrice) {
+			return repinTaskGone
+		}
 		if t.dashScopeImage() && !priced.repinImagePrice(fallbackPrice, binding, nextBRule, tm) {
 			return repinTaskGone
 		}
@@ -1590,7 +1596,12 @@ func (s *Service) settleSuccessWithMeta(t *Task, meta string, result QueryResult
 			billTokens = t.EstTokens
 			usageSource = invocation.UsageSourceEstimated
 		}
-		actual, billingDetail = computeTaskRuleActual(b, bRule, billTokens, ratio, t.FeaturesJSON, t.TimeMultiplier)
+		var measuredSeconds float64
+		if bRule.BillingType == pricing.BillingTypeDuration && result.DurationSource == "provider" && result.Duration > 0 && parseTaskRequestMeta(t.RequestMetaJSON).DashScopeNative {
+			measuredSeconds = result.Duration
+			usageSource = invocation.UsageSourceUpstream
+		}
+		actual, billingDetail = computeTaskRuleActual(b, bRule, billTokens, ratio, t.FeaturesJSON, t.TimeMultiplier, measuredSeconds)
 		if billingDetail != "" {
 			ledgerReason = billingDetail
 		}
