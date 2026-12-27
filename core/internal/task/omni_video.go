@@ -114,7 +114,12 @@ func (a *nativeVeoTask) interactionResult(body map[string]any) (QueryResult, str
 		return QueryResult{}, "", errRemoteConflict
 	}
 	status, _ := body["status"].(string)
-	if status != "failed" && !cleanOmniResult(body) || status == "completed" && !completeOmniOutput(body) {
+	// Only a declared failure may carry the provider's error list.
+	if status == "completed" {
+		if !completeOmniOutput(body) {
+			return QueryResult{}, "", errRemoteConflict
+		}
+	} else if status != "failed" && !cleanOmniResult(body) {
 		return QueryResult{}, "", errRemoteConflict
 	}
 	steps, valid := body["steps"].([]any)

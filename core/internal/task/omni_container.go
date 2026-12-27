@@ -40,37 +40,43 @@ func decodeOmniVideo(dst io.Writer, encoded string) bool {
 	return ok && ftyp && moov && mdat && n == 0 && err == io.EOF
 }
 
-type mp4Scan struct{ boxesLeft int }
+type mp4Scan struct {
+	boxesLeft    int
+	videoHandler bool
+}
 
 // Only descend into the known hierarchy moov/trak/mdia. A track must
 // advertise its own video handler, not an arbitrary "vide" byte sequence.
 func (s *mp4Scan) movie(movie *io.LimitedReader) bool {
-	var header, video bool
+	var header bool
 	ok := s.boxes(movie, movie.N, func(kind string, body *io.LimitedReader) bool {
 		switch kind {
 		case "mvhd":
 			header = body.N >= 100
 		case "trak":
-			return s.boxes(body, body.N, func(kind string, track *io.LimitedReader) bool {
-				if kind != "mdia" {
-					return true
-				}
-				return s.boxes(track, track.N, func(kind string, media *io.LimitedReader) bool {
-					if kind != "hdlr" {
-						return true
-					}
-					var h [24]byte // version + flags, pre-defined, handler type, reserved
-					if _, err := io.ReadFull(media, h[:]); err != nil {
-						return false
-					}
-					video = video || string(h[8:12]) == "vide"
-					return true
-				})
-			})
+			return s.boxes(body, body.N, s.trackBox)
 		}
 		return true
 	})
-	return ok && header && video
+	return ok && header && s.videoHandler
+}
+
+func (s *mp4Scan) trackBox(kind string, body *io.LimitedReader) bool {
+	return kind != "mdia" || s.boxes(body, body.N, s.mediaBox)
+}
+
+func (s *mp4Scan) mediaBox(kind string, body *io.LimitedReader) bool {
+	if kind != "hdlr" {
+		return true
+	}
+	var h [24]byte // version + flags, pre-defined, handler type, reserved
+	if _, err := io.ReadFull(body, h[:]); err != nil {
+		return false
+	}
+	if string(h[8:12]) == "vide" {
+		s.videoHandler = true
+	}
+	return true
 }
 
 func (s *mp4Scan) boxes(r io.Reader, remaining int64, visit func(string, *io.LimitedReader) bool) bool {
