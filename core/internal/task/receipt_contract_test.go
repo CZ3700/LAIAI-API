@@ -98,3 +98,30 @@ func TestM02DefinitiveReceiptControls(t *testing.T) {
 		}
 	}
 }
+
+func TestM02ViduRefusalEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, header, extra string
+		rejected            bool
+	}{
+		{"failed with id", "", "", true},
+		{"confirmed refusal", "false", "", true},
+		{"opposite header", "true", "", false},
+		{"opposite status", "", `,"status":"processing"`, false},
+		{"opposite task status", "", `,"task_status":"processing"`, false},
+		{"accepted", "", `,"accepted":true`, false},
+		{"two ids", "", `,"id":"other"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := fixtureResp(200, `{"task_id":"job","state":"failed","err_code":"invalid_input"`+tc.extra+`}`)
+			if tc.header != "" {
+				resp.Header = http.Header{"X-Task-Accepted": []string{tc.header}}
+			}
+			id, duplicate, err := parseCreateResponse(viduTask{}, resp)
+			_, rejected := errors.AsType[*UpstreamRejectedError](err)
+			if err == nil || duplicate || rejected != tc.rejected || tc.rejected && id != "job" || !tc.rejected && id != "" || retryDeclined(resp, err) {
+				t.Fatalf("id=%q rejection=%t err=%v", id, rejected, err)
+			}
+		})
+	}
+}

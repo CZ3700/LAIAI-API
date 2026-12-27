@@ -241,10 +241,12 @@ func (viduTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential
 
 // viduSubmitResp：提交响应（task_id + state；state=="failed" 是同步失败）。
 type viduSubmitResp struct {
-	TaskID  string `json:"task_id"`
-	State   string `json:"state"`
-	Status  string `json:"status"`
-	ErrCode string `json:"err_code"`
+	TaskStatus string `json:"task_status"`
+	Accepted   *bool  `json:"accepted"`
+	TaskID     string `json:"task_id"`
+	State      string `json:"state"`
+	Status     string `json:"status"`
+	ErrCode    string `json:"err_code"`
 }
 
 func (viduTask) ParseSubmit(resp *http.Response) (string, error) {
@@ -264,7 +266,10 @@ func (viduTask) ParseSubmit(resp *http.Response) (string, error) {
 	}
 	// 时序陷阱：提交响应自带 state，failed 即同步失败——ParseSubmit 阶段拦截触发 release，不等轮询。
 	if parsed.State == "failed" {
-		if parsed.Status != "" && parsed.Status != parsed.State || parsed.TaskID != "" && !validRemoteID(parsed.TaskID) {
+		if parsed.Status != "" && parsed.Status != parsed.State ||
+			parsed.TaskStatus != "" && parsed.TaskStatus != parsed.State ||
+			parsed.Accepted != nil && *parsed.Accepted ||
+			parsed.TaskID != "" && !validRemoteID(parsed.TaskID) {
 			return "", ErrMissingUpstreamTaskID
 		}
 		// A failed receipt may include a job number. Retain it as rejection

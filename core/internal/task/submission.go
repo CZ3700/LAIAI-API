@@ -945,8 +945,17 @@ func parseCreateResponse(ad Adaptor, resp *http.Response) (string, bool, error) 
 		return "", false, err
 	}
 	id, err := ad.ParseSubmit(checked)
-	if !consistentCreateHeader(resp, err) || err != nil && id != "" {
+	if !consistentCreateHeader(resp, err) {
 		return "", false, errReceiptConflict
+	}
+	if err != nil && id != "" {
+		// Vidu's typed "failed" response contains a rejection receipt ID.
+		// Retain it for reconciliation only. It cannot be polled or replayed.
+		_, vidu := ad.(viduTask)
+		_, rejected := errors.AsType[*UpstreamRejectedError](err)
+		if !vidu || !rejected || resp.StatusCode < 200 || resp.StatusCode >= 300 || !validRemoteID(id) {
+			return "", false, errReceiptConflict
+		}
 	}
 	if err == nil && !validRemoteID(id) {
 		err = ErrMissingUpstreamTaskID
