@@ -25,7 +25,7 @@ func audioText(m map[string]any, keys ...string) string {
 // Every supplied TTS alias must agree with the exact text used for the
 // hold, including whitespace. A mapping may not change the charged text.
 func matchesSpeechText(m map[string]any, billed string) bool {
-	if billed == "" || extractInboundAudioText(m) != billed {
+	if extractInboundAudioText(m) != billed || (hasNonEmptyContentArray(m) && speechContentText(m) != billed) {
 		return false
 	}
 	params, _ := m["req_params"].(map[string]any)

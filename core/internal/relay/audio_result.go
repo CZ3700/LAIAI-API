@@ -153,29 +153,36 @@ func (r *Relay) deliverSpeech(c *gin.Context, resp *http.Response, ch *Channel, 
 	return s, s.finish()
 }
 
-func validGeneratedMedia(raw []byte) bool {
-	var env struct {
-		URL     string `json:"url"`
-		Content struct {
-			Video  string `json:"video_url"`
-			Audios []struct {
-				URL string `json:"url"`
-			} `json:"audios"`
-		} `json:"content"`
+func generationUnfinished(obj map[string]json.RawMessage) bool {
+	switch strings.ToLower(strings.TrimSpace(rawString(obj, "status"))) {
+	case "accepted", "submitted", "pending", "queued", "processing", "starting", "running", "in_progress":
+		return true
 	}
-	var envelope map[string]json.RawMessage
-	if json.Unmarshal(raw, &envelope) != nil || mediaBusinessError(envelope) || json.Unmarshal(raw, &env) != nil {
+	return mediaBusinessError(obj)
+}
+
+func validGeneratedMedia(raw []byte) bool {
+	var envelope, content map[string]json.RawMessage
+	if json.Unmarshal(raw, &envelope) != nil || generationUnfinished(envelope) {
 		return false
 	}
-	for _, a := range env.Content.Audios {
-		if !validMediaURL(a.URL) {
+	if presentJSON(envelope["content"]) && (json.Unmarshal(envelope["content"], &content) != nil || generationUnfinished(content)) {
+		return false
+	}
+	var audios []map[string]json.RawMessage
+	if presentJSON(content["audios"]) && json.Unmarshal(content["audios"], &audios) != nil {
+		return false
+	}
+	for _, item := range audios {
+		if generationUnfinished(item) || !validMediaURL(rawString(item, "url")) {
 			return false
 		}
 	}
-	if env.Content.Video != "" && !validMediaURL(env.Content.Video) {
+	video := rawString(content, "video_url")
+	if video != "" && !validMediaURL(video) {
 		return false
 	}
-	return len(env.Content.Audios) > 0 || env.Content.Video != "" || validMediaURL(env.URL)
+	return len(audios) > 0 || video != "" || validMediaURL(rawString(envelope, "url"))
 }
 
 // Buffered legacy JSON and SSE use the same decoder as the live stream.

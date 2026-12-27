@@ -82,6 +82,9 @@ func consumeAudioSSE(ctx context.Context, src io.Reader, nativeFormat string, em
 	var events audioEvents
 	var native nativeAudioFrames
 	err := pumpProtocol(ctx, src, nil, func(event *protocolEvent) error {
+		if event.implicitEnd {
+			return errMissingTerminal
+		}
 		if bytes.Equal(event.name, []byte("error")) {
 			return errUpstreamReported
 		}
