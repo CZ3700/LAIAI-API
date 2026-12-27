@@ -224,3 +224,67 @@ func TestE06ResponseLateUsage(t *testing.T) {
 		t.Fatalf("duplicate final or invented usage %s/%s", rows[1].Terminal, rows[2].Terminal)
 	}
 }
+
+func TestE06ResponseConcurrentRecovery(t *testing.T) {
+	var cancels, gets atomic.Int32
+	r, id, posts := traceBackground(t, func(w http.ResponseWriter, req *http.Request) {
+		switch req.Method + " " + req.URL.Path {
+		case "POST /responses/resp_a/cancel":
+			cancels.Add(1)
+			w.WriteHeader(503)
+			fmt.Fprint(w, `{"error":"trace-private"}`)
+		case "GET /responses/resp_a":
+			gets.Add(1)
+			fmt.Fprint(w, protocolResponseOK)
+		default:
+			t.Error("unexpected provider call")
+			w.WriteHeader(404)
+		}
+	})
+	r.app.srv.relay.Rec.Close()
+	const path = "/v1/responses/resp_a/cancel"
+	if w, _ := mediaReq(r.other, "POST", path, r.key, "", nil); w.Code != 502 {
+		t.Fatalf("cancel status=%d", w.Code)
+	}
+	mediaSQL(t, r.db, "ALTER TABLE logs ADD CONSTRAINT block_trace_commit CHECK(status<>'success') NOT VALID")
+	// An ambiguous cancel is never repeated. The follow-up GET can deliver
+	// a final observation while the aggregate still rolls back.
+	if w, _ := mediaReq(r.other, "POST", path, r.key, "", nil); w.Code != 503 {
+		t.Fatalf("rollback status=%d", w.Code)
+	}
+	r.other.srv.relay.Rec.Close()
+	mediaSQL(t, r.db, "ALTER TABLE logs DROP CONSTRAINT block_trace_commit")
+	workers := []*gin999{mediaServer(t, r.db, "worker"), mediaServer(t, r.peer, "worker")}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, worker := range workers {
+		wg.Go(func() {
+			<-start
+			if _, err := worker.srv.relay.PollResponsesOnce(t.Context(), 1); err != nil {
+				t.Errorf("concurrent reconciliation: %v", err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	for _, worker := range workers {
+		if n, err := worker.srv.relay.PollResponsesOnce(t.Context(), 1); err != nil || n != 0 {
+			t.Fatalf("replayed reconciliation n=%d err=%v", n, err)
+		}
+		worker.srv.relay.Rec.Close()
+	}
+	rows, err := invocation.LoadAttempts(t.Context(), r.db, r.org, id)
+	if err != nil || len(rows) != 3 || posts.Load() != 1 || gets.Load() != 1 || cancels.Load() != 1 {
+		t.Fatalf("events=%d submit=%d cancel=%d poll=%d err=%v", len(rows), posts.Load(), cancels.Load(), gets.Load(), err)
+	}
+	if a := rows[1]; a.Terminal != "unknown" || a.Operation != "task_cancel" || a.StatusCode != 502 || a.ErrorFamily == "" {
+		t.Errorf("lost cancel response was treated as a final result, terminal=%s operation=%s code=%d family=%s", a.Terminal, a.Operation, a.StatusCode, a.ErrorFamily)
+	}
+	if a := rows[2]; a.Terminal != "completed" || a.Operation != "task_poll" || a.EventSeq != 3 || a.DispatchUs <= 0 || a.FirstByteUs < a.DispatchUs || a.ReleasedUs < a.FirstByteUs {
+		t.Error("recovery replaced the winning observation")
+	}
+	var aggregates int
+	if err := r.db.Raw("SELECT sum(request_count) FROM usage_daily_stats WHERE org_id=?", r.org).Scan(&aggregates).Error; err != nil || aggregates != 1 || strings.Contains(fmt.Sprint(rows), "trace-private") {
+		t.Fatalf("aggregate=%d err=%v or unsafe details", aggregates, err)
+	}
+}

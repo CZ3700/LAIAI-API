@@ -328,7 +328,7 @@ func (t *attemptTrace) release() {
 		if t.feedback != nil {
 			t.feedback.record(observedFact(t.clock(), t.key, *a))
 		}
-		t.recorder.RecordAttempt(*a)
+		t.recorder.RecordAttempt(responseAttemptDetail(*a))
 	})
 }
 

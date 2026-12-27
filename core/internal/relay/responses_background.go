@@ -399,6 +399,16 @@ func (r *Relay) retrieveResponse(ctx context.Context, t *responseTarget, j *resp
 	return result
 }
 
+// A failed lookup or cancel describes the HTTP exchange, not a final
+// generation outcome. Keep the physical status, error and feedback intact.
+// Apply this only to a copy after route and transport metrics were recorded.
+func responseAttemptDetail(a invocation.Attempt) invocation.Attempt {
+	if a.Protocol == "responses" && a.EventSeq > 1 && (a.Operation == "task_poll" || a.Operation == "task_cancel") && a.Effect != "accepted" {
+		a.Terminal = "unknown"
+	}
+	return a
+}
+
 // Only an accepted observation may claim a terminal on the original chain.
 // The client still gets the provider's validated response, including a final
 // result whose usage may need to be retrieved by another worker.
