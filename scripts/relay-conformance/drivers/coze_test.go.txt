@@ -24,6 +24,7 @@ func g2CozeOrigin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Reques
 		case p.endpoint(row.Kind):
 			c.Path = path
 			user, _ := got["user_id"].(string)
+			row.appUser = user
 			if got["bot_id"] == g2CozeBot {
 				c.Model = p.Model
 			}

@@ -36,6 +36,7 @@ type g2Call struct {
 	Post    bool   `json:"post"`
 }
 type g2Row struct {
+	appUser         string
 	repeatAssistant bool     // Only the native Ollama fixture accepts repeated, identical roles.
 	ID              int      `json:"id"`
 	Kind            string   `json:"kind"`
@@ -61,6 +62,9 @@ func g2Body(p g2Channel, kind string) g2Value {
 	}}
 	if p.native() && !p.app() {
 		body["max_tokens"] = 64
+	}
+	if p.scoped() {
+		body["user"] = p.appClient(kind)
 	}
 	return body
 }
@@ -356,6 +360,7 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 	var facts []g2Row
 	var retrieval []g2RetrievalRow
 	for _, entry := range cases {
+		var firstUser string
 		kinds := []string{"json", "stream", "unauthorized", "unrouted", "refused"}
 		if entry.Operation != "" {
 			kinds = g2RetrievalCases(entry)
@@ -415,6 +420,9 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 			active = nil
 			mu.Unlock()
 			row.Status = res.StatusCode
+			if entry.scoped() {
+				row.checkAppUser(&firstUser)
+			}
 			row.MIME, _, _ = strings.Cut(res.Header.Get("Content-Type"), ";")
 			if entry.Operation != "" {
 				retrieval = append(retrieval, g2ReadRetrieval(row, entry, data))

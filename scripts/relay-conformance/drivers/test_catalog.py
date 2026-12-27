@@ -26,10 +26,12 @@ class DriverCoverage(unittest.TestCase):
         text, summary = catalog.render(self.names, self.samples)
         self.assertEqual(60, summary["labels"])
         self.assertEqual(43, summary["observed_labels"])
-        self.assertEqual(45, summary["operations"])
+        self.assertEqual(47, summary["operations"])
         self.assertEqual(17, len(summary["outside"]))
         self.assertEqual(43, summary["fully_met_for_tested_operations"]["candidate"])
         self.assertIn("coze_chat", text)
+        self.assertIn("scoped/coze_chat", text)
+        self.assertIn("scoped/dify_chat", text)
         self.assertIn("dify_chat", text)
         self.assertIn("bedrock_bearer", text)
         self.assertIn("vertex_express", text)
@@ -48,6 +50,9 @@ class DriverCoverage(unittest.TestCase):
         self.assertNotIn(4, summary["outside"])
 
     def test_missing_registration_or_bad_control(self):
+        dropped = self.samples.copy()
+        del dropped[49,"scoped"]
+        self.assertRaises(ValueError, catalog.render, self.names, dropped)
         self.assertRaises(ValueError, catalog.render, self.names, dict(list(self.samples.items())[1:]))
         self.samples[4, "ollama"][1]["direct"] = (2, 3)
         self.assertRaises(ValueError, catalog.render, self.names, self.samples)

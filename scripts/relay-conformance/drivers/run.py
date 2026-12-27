@@ -263,6 +263,14 @@ class Apps:
         return index(rows, direct, providers=(37, 49))
 
 
+class ScopedApps(Apps):
+    SCOPE = "G2 synthetic app Chat with the same explicit application user, single-turn text"
+
+    @staticmethod
+    def profiles():
+        return [dict(p, dialect="scoped_app") for p in Apps.profiles()]
+
+
 class Cloud:
     """Explicit cloud identities. Only the local test transport can reach the origin."""
 
@@ -500,7 +508,8 @@ def main():
     p.add_argument("--inventory", type=Path)
     p.add_argument("--commit")
     p.add_argument("--verify", action="store_true")
-    suites = {"chat": sys.modules[__name__], "retrieval": retrieval, "ollama": Ollama, "cloud": Cloud, "apps": Apps}
+    suites = {"chat": sys.modules[__name__], "retrieval": retrieval, "ollama": Ollama, "cloud": Cloud,
+              "apps": Apps, "scoped": ScopedApps}
     p.add_argument("--matrix", choices=suites, default="chat")
     args = p.parse_args()
     suite = suites[args.matrix]

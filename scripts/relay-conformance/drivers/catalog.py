@@ -10,7 +10,8 @@ import retrieval
 import run
 
 ARMS = (run.DIRECT, *run.ARMS)
-SUITES = {"chat": run, "retrieval": retrieval, "ollama": run.Ollama, "cloud": run.Cloud, "apps": run.Apps}
+SUITES = {"chat": run, "retrieval": retrieval, "ollama": run.Ollama, "cloud": run.Cloud,
+          "apps": run.Apps, "scoped": run.ScopedApps}
 # Absence from these gateway comparisons says nothing about a different
 # operation, one-sided fixtures, a plugin, or live availability.
 OUTSIDE = {

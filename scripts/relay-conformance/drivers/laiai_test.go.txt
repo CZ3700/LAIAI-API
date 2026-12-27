@@ -34,6 +34,9 @@ func TestG2Channels(t *testing.T) {
 			if p.ID == 49 {
 				input["model_mapping"] = g2Value{p.Model: g2CozeBot}
 			}
+			if p.scoped() {
+				input["app_user_mode"] = "scoped"
+			}
 			if p.Override != "" {
 				input["converter"], input["upstream_path"] = "none", p.Override
 			}

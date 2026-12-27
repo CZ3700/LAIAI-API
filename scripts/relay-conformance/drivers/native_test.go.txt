@@ -32,7 +32,7 @@ func (p g2Channel) setNativeAuth(h http.Header, key string) {
 func (p g2Channel) nativeInput(kind string) g2Value {
 	text := "海风 \n" + p.Model + " " + kind
 	if p.ID == 49 {
-		return g2Value{"bot_id": g2CozeBot, "user_id": "fixture-user-" + kind, "stream": true, "auto_save_history": false,
+		return g2Value{"bot_id": g2CozeBot, "user_id": p.appClient(kind), "stream": true, "auto_save_history": false,
 			"additional_messages": []any{g2Value{"role": "user", "content_type": "text", "content": text}}}
 	}
 	if p.app() {
@@ -40,7 +40,7 @@ func (p g2Channel) nativeInput(kind string) g2Value {
 		if kind == "stream" {
 			mode = "streaming"
 		}
-		return g2Value{"inputs": g2Value{}, "query": text, "user": "fixture-user-" + kind, "auto_generate_name": false, "response_mode": mode}
+		return g2Value{"inputs": g2Value{}, "query": text, "user": p.appClient(kind), "auto_generate_name": false, "response_mode": mode}
 	}
 	if p.ID == 33 {
 		return g2Value{

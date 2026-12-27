@@ -12,7 +12,27 @@ import (
 	"testing"
 )
 
-func (p g2Channel) app() bool { return p.Dialect == "app" && (p.ID == 37 || p.ID == 49) }
+func (p g2Channel) scoped() bool { return p.Dialect == "scoped_app" && (p.ID == 37 || p.ID == 49) }
+func (p g2Channel) app() bool    { return p.scoped() || p.Dialect == "app" && (p.ID == 37 || p.ID == 49) }
+
+func (p g2Channel) appClient(kind string) string {
+	if p.scoped() {
+		return "fixture-app-user"
+	}
+	return "fixture-user-" + kind
+}
+
+// Compare the identity in memory, never add it to a captured row.
+func (row *g2Row) checkAppUser(first *string) {
+	if len(row.Calls) == 0 {
+		return
+	}
+	if row.appUser == "" || *first != "" && row.appUser != *first {
+		row.Calls[0].Matches = false
+		return
+	}
+	*first = row.appUser
+}
 
 func g2DifyOrigin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Request, got g2Value, call g2Call, ok bool) {
 	if r.Host != "api.dify.ai" {
@@ -24,6 +44,7 @@ func g2DifyOrigin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Reques
 	mode, _ := got["response_mode"].(string)
 	call.Stream = mode == "streaming"
 	user, _ := got["user"].(string)
+	row.appUser = user
 	inputs, objects := got["inputs"].(g2Value)
 	files, array := got["files"].([]any)
 	query := p.nativeInput(row.Kind)["query"].(string)
@@ -138,7 +159,25 @@ func (row *g2Row) decodeDify(p g2Channel, data []byte) bool {
 }
 
 func TestG2AppObserver(t *testing.T) {
+	for _, id := range []int{37, 49} {
+		trial := g2Channel{ID: id, Dialect: "scoped_app", Model: "fixture"}
+		if !trial.app() || !trial.scoped() || g2Body(trial, "json")["user"] != "fixture-app-user" || g2Body(trial, "stream")["user"] != "fixture-app-user" {
+			t.Fatal("missing stable client identity")
+		}
+		var first string
+		for _, val := range []string{"stable", "stable", "changed", ""} {
+			item := g2Row{appUser: val, Calls: []g2Call{{Matches: true}}}
+			item.checkAppUser(&first)
+			encoded, _ := json.Marshal(item)
+			if item.Calls[0].Matches != (val == "stable") || strings.Contains(string(encoded), "stable") || strings.Contains(string(encoded), "changed") {
+				t.Fatal("incorrect scope check or exported identity")
+			}
+		}
+	}
 	p := g2Channel{ID: 37, Dialect: "app", Model: "dify"}
+	if _, ok := g2Body(p, "json")["user"]; ok {
+		t.Fatal("changed anonymous control")
+	}
 	r := httptest.NewRequest("POST", p.endpoint("stream"), nil)
 	r.Host = "api.dify.ai"
 	r.Header.Set("Content-Type", "application/json")

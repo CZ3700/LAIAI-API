@@ -5,6 +5,14 @@ import run as probe
 
 
 class DriverTest(unittest.TestCase):
+    def test_scoped_app_is_a_separate_control_for_the_same_models(self):
+        anon = probe.Apps.profiles()
+        scoped = probe.ScopedApps.profiles()
+        self.assertEqual([p["id"] for p in scoped], [37, 49])
+        self.assertEqual([dict(p, dialect="scoped_app") for p in anon], scoped)
+        self.assertNotEqual(probe.Apps.SCOPE, probe.ScopedApps.SCOPE)
+        self.assertEqual(anon, probe.Apps.profiles())
+
     def test_coze_preserves_own_blocking_transport_and_checks_final_reply(self):
         _, p = probe.Apps.profiles()
         self.assertEqual((49, "https://api.coze.com"), (p["id"], p["target"]))
