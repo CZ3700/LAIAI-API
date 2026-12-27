@@ -596,6 +596,29 @@ func CreateHold(tx *gorm.DB, in HoldInput) (*Hold, bool, error) {
 
 var errStaleAccountHint = errors.New("ledger: account hint no longer resolves")
 
+func reserveHoldBalance(tx *gorm.DB, h *Hold, binding *Account) (bool, error) {
+	// A warm credit-account hint can be checked in the insert. Only use the
+	// stored amount for the delta when it is exactly representable at scale 8.
+	if binding != nil && h.RefType == "usage" && binding.Type == AccountUserCredit &&
+		tx.Dialector.Name() == "postgres" && h.Amount.Equal(h.Amount.Round(8)) {
+		n, _, err := applyBalanceDeltaInternal(tx, balanceDelta{reserve: &usageReservation{hold: h, binding: binding}})
+		return n != 0, err
+	}
+	inserted, err := insertHold(tx, h, binding)
+	if err != nil || !inserted {
+		return false, err
+	}
+	n, err := applyBalanceDelta(tx, h.AccountID, decimal.Zero, h.Amount,
+		"ROUND(posted_balance - held_amount - ?, 8) >= 0", h.Amount)
+	if err != nil {
+		return false, err
+	}
+	if n == 0 {
+		return false, ErrInsufficientBalance
+	}
+	return true, nil
+}
+
 func insertHold(tx *gorm.DB, h *Hold, binding *Account) (bool, error) {
 	if binding == nil {
 		res := tx.Clauses(clause.OnConflict{
@@ -639,7 +662,7 @@ func createHold(tx *gorm.DB, in HoldInput, binding *Account) (*Hold, bool, error
 		RefType:        in.RefType,
 		RefID:          in.RefID,
 	}
-	inserted, err := insertHold(tx, h, binding)
+	inserted, err := reserveHoldBalance(tx, h, binding)
 	if err != nil {
 		return nil, false, err
 	}
@@ -650,16 +673,6 @@ func createHold(tx *gorm.DB, in HoldInput, binding *Account) (*Hold, bool, error
 			return nil, false, errStaleAccountHint
 		}
 		return prior, true, ferr
-	}
-	// 条件冻结：held += amount，守卫 available(=posted-held) >= amount。
-	// 守卫把 amount 折进算术（- ? >= 0）而非直接比较（>= ?）——见 applyBalanceDelta 注释（SQLite 方言）。
-	n, err := applyBalanceDelta(tx, in.AccountID, decimal.Zero, in.Amount,
-		"ROUND(posted_balance - held_amount - ?, 8) >= 0", in.Amount)
-	if err != nil {
-		return nil, false, err
-	}
-	if n == 0 {
-		return nil, false, ErrInsufficientBalance // 余额不足 → 上层回滚，hold 行随之撤销
 	}
 	return h, false, nil
 }
@@ -974,7 +987,13 @@ type usageCapture struct {
 	refID, reason string
 }
 
+type usageReservation struct {
+	hold    *Hold
+	binding *Account
+}
+
 type balanceDelta struct {
+	reserve      *usageReservation
 	accountID    uint64
 	posted, held decimal.Decimal
 	guard        string
@@ -984,6 +1003,39 @@ type balanceDelta struct {
 }
 
 func applyBalanceDeltaInternal(tx *gorm.DB, d balanceDelta) (int64, decimal.Decimal, error) {
+	if v := d.reserve; v != nil {
+		h, b := v.hold, v.binding
+		row := tx.Raw(`WITH inserted AS (
+   INSERT INTO ledger_holds (idempotency_key, account_id, amount, status, ref_type, ref_id)
+   SELECT ?, id, ?, ?, ?, ? FROM ledger_accounts
+   WHERE id=? AND org_id=? AND type=? AND shard=?
+   ON CONFLICT (idempotency_key) DO NOTHING
+   RETURNING id,account_id,amount
+ ), frozen AS (
+   UPDATE ledger_accounts a SET held_amount=ROUND(a.held_amount+h.amount,8)
+   FROM inserted h WHERE a.id=h.account_id AND a.org_id=? AND a.type=? AND a.shard=?
+     AND ROUND(a.posted_balance-a.held_amount-h.amount,8)>=0
+   RETURNING a.id
+ )
+ SELECT id,EXISTS(SELECT 1 FROM frozen) FROM inserted`, h.IdempotencyKey, h.Amount, h.Status, h.RefType, h.RefID, h.AccountID, b.OrgID, b.Type, b.Shard,
+			b.OrgID, b.Type, b.Shard).Row()
+		if row == nil {
+			return 0, decimal.Zero, errors.New("ledger: no result for usage reservation")
+		}
+		var frozen bool
+		err := row.Scan(&h.ID, &frozen)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return 0, decimal.Zero, nil
+		case err != nil:
+			return 0, decimal.Zero, err
+		case !frozen:
+			// As in the general path the outer transaction (or shard savepoint)
+			// must roll back the inserted hold before retrying a different shard.
+			return 0, decimal.Zero, ErrInsufficientBalance
+		}
+		return 1, decimal.Zero, nil
+	}
 	if c := d.usage; c != nil {
 		row := tx.Raw(`WITH claimed AS (
 			UPDATE ledger_holds SET status=?, captured_amount=?
