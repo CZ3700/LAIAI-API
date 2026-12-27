@@ -57,6 +57,7 @@ const (
 var StreamDisconnectGrace = 3 * time.Second
 
 type Relay struct {
+	MediaResponses MediaResponseHandler
 	protocol      protocolState
 	draining      atomic.Bool
 	metrics       relayMetrics
@@ -1074,6 +1075,24 @@ func (r *Relay) handleProtocol(c *gin.Context, envelope *protocolEnvelope) {
 	envelope.orgID, envelope.keyID = key.OrgID, key.ID
 	envelope.relay, envelope.requestID = r, id
 	envelope.policy = r.protocolPolicy()
+	if r.MediaResponses != nil && inv.Protocol == "responses" && c.Request.URL.Path == "/v1/responses" {
+		model, _ := parsedReq["model"].(string)
+		if r.MediaResponses.HostsResponse(model) {
+			defer releaseBodyBuffer(bodyBuf)
+			inv.Model = model
+			c.Header("Cache-Control", "private, no-store")
+			if envelope.operation != ModeResponses || envelope.ws != nil || envelope.policy.DisableNative || envelope.policy.StopNewBindings {
+				unavailableFeature("media_responses").write(c)
+				return
+			}
+			if c.Request.URL.RawQuery != "" {
+				invalidField("query").write(c)
+				return
+			}
+			envelope.managed = r.MediaResponses.CreateMediaResponse(c, key, model, rawBody)
+			return
+		}
+	}
 	scrubbed := scrubInternalFields(parsedReq, inv.Protocol == "anthropic")
 	payload := &chatPayload{started: t0, raw: rawBody, buf: bodyBuf, req: parsedReq, rawPassthroughOK: !scrubbed && inv.Protocol == "openai", protocol: envelope}
 	rawBody = nil

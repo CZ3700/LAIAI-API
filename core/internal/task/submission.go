@@ -90,7 +90,12 @@ func submissionHash(in SubmitInput) (string, error) {
 			break
 		}
 	}
-	body, err := json.Marshal([]any{in.Model, in.Action, route, in.ParentID, in.Content, in.Params, in.RawBody, uploadIdentity(in.parts)})
+	projection := []any{in.Model, in.Action, route, in.ParentID, in.Content, in.Params, in.RawBody, uploadIdentity(in.parts)}
+	// Keep every pre-existing idempotency digest byte-for-byte stable.
+	if in.host != nil {
+		projection = append(projection, in.host)
+	}
+	body, err := json.Marshal(projection)
 	if err != nil {
 		return "", err
 	}

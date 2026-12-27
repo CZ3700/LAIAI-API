@@ -498,6 +498,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 	// Relay 数据面：仅 servesGateway 时挂载（gateway / all）
 
 	if servesGateway && rl != nil {
+		rl.MediaResponses = ts
 		// 客户端可观测性头透传（DevEx 承诺）：x-trace-id / x-user-id / x-agent-name 原样回显到响应头，
 		// 客户端据此把自己的 trace 与我方 X-Request-Id 对齐。中间件挂在 relay 路由组，不动各 handler。
 		vendors := vendorIngress{enabled: opts.VendorIngress, rl: rl, ts: ts}

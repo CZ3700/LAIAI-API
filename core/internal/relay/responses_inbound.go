@@ -10,8 +10,33 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/idgen"
 )
+
+// MediaResponseHandler is wired to the durable task service before serving.
+// It owns admission and settlement exactly once. A create returns true when
+// the task owns the terminal log, even if the client later disconnects.
+type MediaResponseHandler interface {
+	HostsResponse(model string) bool
+	CreateMediaResponse(*gin.Context, *identity.APIKey, string, []byte) bool
+	LookupMediaResponse(*gin.Context, *identity.APIKey, string) bool
+}
+
+// WriteHostedFrame uses the same downstream timeout and short-write check
+// as ordinary streaming. Clear the deadline before the next worker wait.
+func WriteHostedFrame(c *gin.Context, frame []byte) bool {
+	if c.Request.Context().Err() != nil {
+		return false
+	}
+	w := trackWire(c)
+	defer w.idle()
+	if _, err := w.Write(frame); err != nil {
+		return false
+	}
+	w.Flush()
+	return w.writeErr == nil
+}
 
 // Responses and Chat share one authentication, admission, attempt and settlement
 // pipeline. Only the selected endpoint determines whether conversion is needed.

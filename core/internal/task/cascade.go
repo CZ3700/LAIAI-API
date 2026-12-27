@@ -56,6 +56,7 @@ type cascadeTaskMeta struct {
 
 // taskRequestMeta 封装 tasks.request_meta_json 的完整内部状态（向后兼容旧平铺 KV 字段）。
 type taskRequestMeta struct {
+	Host                  *hostProjection  `json:"media_host,omitempty"`
 	VendorCostTicks       int64            `json:"vendor_cost_ticks,omitempty"`
 	BillingVersion        int              `json:"billing_snapshot_version,omitempty"`
 	CreatedWithKey        bool             `json:"created_with_key,omitempty"`
@@ -124,6 +125,7 @@ func encodeRequestMetaFullWithCallback(
 		CreatedWithKey:  in.IdempotencyKey != "",
 		DashScopeNative: in.dashScopeNative,
 		InboundPath:     strings.TrimSpace(in.InboundPath),
+		Host:            in.host,
 		AdapterVersion:  in.protocol.Version, ProtocolAction: in.protocol.Action,
 		Cascade:              cascade,
 		ClientCallbackURL:    strings.TrimSpace(clientCallbackURL),

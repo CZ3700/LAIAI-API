@@ -185,6 +185,12 @@ func (s *Service) handleVideo(c *gin.Context, action string) {
 		return
 	}
 	req.Model = strings.TrimSpace(req.Model)
+	if action == "generate" && c.Request.URL.Path == "/v1/videos" && relay.VendorFamily(c.Request.Context()) == "" {
+		if vendor := s.MediaHosts.vendor(req.Model, "video"); vendor != "" {
+			s.createHostedVideo(c, key, vendor, req, parts)
+			return
+		}
+	}
 	if !s.gateVideoCreate(c, key, req.Model) {
 		return
 	}

@@ -155,9 +155,15 @@ func runCore(log *slog.Logger) (code int) {
 		jobs.goRun(leaderLease.Run)
 	}
 
+	mediaHosts, err := task.ParseMediaHosts(os.Getenv("LAIAI_MEDIA_HOSTS"))
+	if err != nil {
+		log.Error("media host configuration invalid", "err", err)
+		return 1
+	}
 	var taskSvc *task.Service
 	if cfg.Keyring != nil && (cfg.ServesGateway() || cfg.RunsWorker()) {
 		taskSvc = task.NewService(db, cfg.Keyring, log.With("component", "task"))
+		taskSvc.MediaHosts = mediaHosts
 	}
 
 	handler, srvInst := server.NewWithServer(db, server.Options{

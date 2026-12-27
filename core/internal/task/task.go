@@ -156,6 +156,7 @@ const (
 
 // Service：任务编排服务。M1 驻 core 进程，与 relay 同享 DB/Keyring。
 type Service struct {
+	MediaHosts          MediaHosts
 	Extensions          *relay.ExtensionStore
 	draining            atomic.Bool
 	PollLease           time.Duration
@@ -224,6 +225,7 @@ func NewService(db *gorm.DB, kr *crypto.Keyring, log *slog.Logger) *Service {
 }
 
 type SubmitInput struct {
+	host           *hostProjection
 	resolvedModel  string
 	modelLimits    string
 	parts          []videoPart
@@ -1050,6 +1052,9 @@ func (s *Service) pickTaskChannel(
 // its input copy. Only the selected route can pin extension or parent state.
 func (s *Service) configureTaskRoute(ctx context.Context, policy mediaPolicy, in *SubmitInput, route *submitCandidate, reqPath, taskID string) (*relay.ModelPrice, error) {
 	ch := route.channel
+	if in.host != nil && (!in.versioned || policy.DisableArtifactAPI || !relay.AllowsVendor(ctx, ch.Provider) || relay.VendorFamily(ctx) != in.host.Vendor) {
+		return nil, errUnsupportedAction
+	}
 	binding, bRule := s.resolveTaskBillingRuleForChannel(ctx, ch, in.Model)
 	var price *relay.ModelPrice
 	if bRule == nil {

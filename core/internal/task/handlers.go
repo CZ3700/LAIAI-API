@@ -190,6 +190,10 @@ func (s *Service) HandleGet(c *gin.Context) {
 		taskLookupError(c, err)
 		return
 	}
+	if hostedVideoLookup(c, t) {
+		writeHostedVideo(c, t)
+		return
+	}
 	if relay.VendorFamily(c.Request.Context()) == "xai" || c.GetBool(xaiAlias) && t.Provider == xaiProvider {
 		xaiTaskView(c, t)
 		return

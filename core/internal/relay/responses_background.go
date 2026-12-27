@@ -461,6 +461,18 @@ func (r *Relay) HandleResponseLookup(c *gin.Context) {
 		}
 	}
 	id := c.Param("id")
+	if r.MediaResponses != nil && strings.HasPrefix(id, "resp_media_") {
+		// A pre-existing native binding keeps precedence over the media
+		// namespace. Missing media IDs never require a Redis text cache.
+		owner, err := responseOwner(r.DB.WithContext(ctx), key.OrgID, key.ID, id)
+		if err != nil {
+			bindingUnavailable().write(c)
+			return
+		}
+		if owner == nil && r.MediaResponses.LookupMediaResponse(c, key, id) {
+			return
+		}
+	}
 	binding, j, problem := r.authorizedResponse(ctx, key, "", id)
 	if problem != nil {
 		problem.write(c)
