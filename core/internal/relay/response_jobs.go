@@ -197,6 +197,9 @@ func responseChanged(q *gorm.DB) error {
 // Persist the unique cancel intent before doing I/O. A lost cancel ACK may
 // cause a later GET, never a second POST, even after a gateway restart.
 func (r *Relay) claimResponse(ctx context.Context, j *responseJob, sendCancel bool) error {
+	if r.draining.Load() {
+		return errResponseLease
+	}
 	db := r.DB.WithContext(ctx)
 	clock := responseClock(db)
 	owner := newRequestID()

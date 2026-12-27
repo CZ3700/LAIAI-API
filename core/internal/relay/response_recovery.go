@@ -40,7 +40,7 @@ func (r *Relay) recoveryIdentity(ctx context.Context, j *responseJob) (*identity
 // owner/epoch/revision may accept a provider observation. Settling from a
 // durable terminal observation never requires another network call.
 func (r *Relay) PollResponsesOnce(ctx context.Context, limit int) (int, error) {
-	if limit <= 0 || r.Keyring == nil {
+	if limit <= 0 || r.Keyring == nil || r.draining.Load() {
 		return 0, nil
 	}
 	limit = min(limit, 100)
@@ -65,6 +65,9 @@ func (r *Relay) PollResponsesOnce(ctx context.Context, limit int) (int, error) {
 	}
 	var first error
 	for i := range jobs {
+		if r.draining.Load() {
+			return i, first
+		}
 		if ctx.Err() != nil {
 			return i, ctx.Err()
 		}
@@ -72,6 +75,11 @@ func (r *Relay) PollResponsesOnce(ctx context.Context, limit int) (int, error) {
 		err := r.recoverResponse(ctx, j)
 		if err == nil || errors.Is(err, errResponseLease) {
 			continue
+		}
+		// An admission refusal while draining is local. Leave a due job
+		// immediately available to the next healthy peer.
+		if r.draining.Load() {
+			return i, first
 		}
 		// A stale owner cannot even overwrite a newer retry schedule.
 		_ = j.cas(db).Where("lease_until <= " + clock).Updates(map[string]any{

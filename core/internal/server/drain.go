@@ -55,7 +55,10 @@ func (s *Server) notReady(ctx context.Context) string {
 	if s.coordinationRequired && (s.redisClient == nil || s.redisClient.Ping(ctx).Err() != nil) {
 		return "coordinator"
 	}
-	if s.db.Dialector.Name() == "postgres" && s.keyring != nil {
+	if s.role != "admin" && (s.keyring == nil || s.relay == nil) {
+		return "routing_dependencies"
+	}
+	if s.db.Dialector.Name() == "postgres" {
 		if s.role == "all" || s.role == "gateway" {
 			if s.relay == nil || !s.relay.RouteReady(ctx) {
 				return "snapshot"

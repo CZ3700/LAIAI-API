@@ -227,3 +227,46 @@ func drainInFlight(t *testing.T, proxy cutover) {
 		t.Fatalf("peer status %v, upstream count %d", err, dispatched.Load())
 	}
 }
+
+func TestE09RoleWithoutKeyring(t *testing.T) {
+	db := setupRelayDBForTB(t)
+	for _, role := range []string{"gateway", "worker", "all", "admin"} {
+		t.Run(role, func(t *testing.T) {
+			engine, s := NewWithServer(db, Options{Role: role, AuthSecret: testSecret, AdminToken: []byte(testAdminToken)})
+			app := &gin999{engine: engine, srv: s}
+			probeStatus(t, app, "/healthz", 200)
+			want := 503
+			if role == "admin" {
+				want = 200
+			}
+			probeStatus(t, app, "/readyz", want)
+		})
+	}
+}
+
+func TestE09NoResponsePollingAfterDrain(t *testing.T) {
+	var posts, gets atomic.Int32
+	f := setupBackground(t, false, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "POST /responses":
+			posts.Add(1)
+			fmt.Fprint(w, backgroundQueued)
+		case "GET /responses/resp_a":
+			gets.Add(1)
+			fmt.Fprint(w, protocolResponseOK)
+		default:
+			t.Errorf("unexpected operation %s %s", r.Method, r.URL.Path)
+		}
+	})
+	f.submit(t, 200)
+	f.execute(t, "UPDATE relay_response_jobs SET next_poll=0")
+	f.a.srv.BeginDrain()
+	if n, err := f.a.srv.relay.PollResponsesOnce(t.Context(), 10); n != 0 || err != nil || gets.Load() != 0 {
+		t.Errorf("draining poll %d %v calls %d", n, err, gets.Load())
+	}
+	if n, err := f.b.srv.relay.PollResponsesOnce(t.Context(), 10); n != 1 || err != nil || posts.Load() != 1 || gets.Load() != 1 {
+		t.Fatalf("peer recovery %d %v posts %d gets %d", n, err, posts.Load(), gets.Load())
+	}
+	f.check(t, "completed", true, false)
+}
