@@ -99,18 +99,29 @@ func TestM04QuotaLedgerOrder(t *testing.T) {
 }
 
 func TestM02QuotaStorageError(t *testing.T) {
-	ark := newMockArk(t)
-	r := newMediaRig(t, ark.srv.URL, 0)
-	mediaSQL(t, r.db, `ALTER TABLE api_keys ADD CONSTRAINT reject_test_usage CHECK(used_amount=0)`)
-	code, _ := createMedia(r, "quota-error", mediaBody)
-	var empty bool
-	err := r.peer.Raw(`SELECT NOT EXISTS(SELECT 1 FROM tasks) AND NOT EXISTS(SELECT 1 FROM ledger_holds WHERE ref_type='task')`).Scan(&empty).Error
-	if err != nil || code.Code != 503 || !empty || ark.submits.Load() != 0 {
-		t.Fatalf("storage error mapped to %d, empty=%v calls=%d err=%v", code.Code, empty, ark.submits.Load(), err)
-	}
-	mediaSQL(t, r.db, `ALTER TABLE api_keys DROP CONSTRAINT reject_test_usage`)
-	retried, _ := createMedia(r, "quota-error", mediaBody)
-	if retried.Code != 202 || ark.submits.Load() != 1 {
-		t.Fatalf("corrected storage: retry=%d creates=%d", retried.Code, ark.submits.Load())
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			ark := newMockArk(t)
+			r := newMediaRig(t, ark.srv.URL, 0)
+			key := "quota-error"
+			if version == 1 {
+				key = ""
+				delete(r.policy, "org_ids")
+				r.configure(t)
+			}
+			mediaSQL(t, r.db, `ALTER TABLE api_keys ADD CONSTRAINT reject_test_usage CHECK(used_amount=0)`)
+			code, _ := createMedia(r, key, mediaBody)
+			var empty bool
+			err := r.peer.Raw(`SELECT NOT EXISTS(SELECT 1 FROM tasks) AND NOT EXISTS(SELECT 1 FROM ledger_holds WHERE ref_type='task')`).Scan(&empty).Error
+			if err != nil || code.Code != 503 || !empty || ark.submits.Load() != 0 {
+				t.Fatalf("storage error mapped to %d, empty=%v calls=%d err=%v", code.Code, empty, ark.submits.Load(), err)
+			}
+			mediaSQL(t, r.db, `ALTER TABLE api_keys DROP CONSTRAINT reject_test_usage`)
+			retried, _ := createMedia(r, key, mediaBody)
+			if retried.Code != 202 || ark.submits.Load() != 1 {
+				t.Fatalf("corrected storage: retry=%d creates=%d", retried.Code, ark.submits.Load())
+			}
+
+		})
 	}
 }

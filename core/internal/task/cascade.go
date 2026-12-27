@@ -56,6 +56,7 @@ type cascadeTaskMeta struct {
 
 // taskRequestMeta 封装 tasks.request_meta_json 的完整内部状态（向后兼容旧平铺 KV 字段）。
 type taskRequestMeta struct {
+	BillingVersion        int              `json:"billing_snapshot_version,omitempty"`
 	CreatedWithKey        bool             `json:"created_with_key,omitempty"`
 	RequestHash           string           `json:"request_hash,omitempty"`
 	AccountScope          string           `json:"account_scope,omitempty"`

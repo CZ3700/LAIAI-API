@@ -1,0 +1,175 @@
+package server
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func mediaBillingRule(t *testing.T, r *mediaRig) uint64 {
+	t.Helper()
+	rule := createTestBillingRule(t, r.app, "locked rate", 2, 6)
+	mediaSQL(t, r.db, `INSERT INTO model_rule_bindings(model,billing_rule_id,site_discount_enabled,site_discount,global_discount_enabled,global_discount)
+        VALUES ('seedance-test',?,1,0.50,1,0.80) ON CONFLICT(model) DO UPDATE SET billing_rule_id=excluded.billing_rule_id,
+        site_discount_enabled=1, site_discount=0.50, global_discount_enabled=1, global_discount=0.80`, rule)
+	r.app = mediaServer(t, r.db, "all")
+	return rule
+}
+
+func assertMediaCharge(t *testing.T, r *mediaRig, id, amount string, version int) {
+	t.Helper()
+	var row struct {
+		Status         string
+		Cost, Captured string
+		Version        int
+	}
+	if err := r.peer.Raw(`SELECT t.status,t.workflow_version version,t.cost_usd::text cost,h.captured_amount::text captured
+         FROM tasks t JOIN ledger_holds h ON t.hold_id=h.id WHERE t.task_id=?`, id).Scan(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	if row.Status != "succeeded" || row.Version != version || row.Cost != amount || row.Captured != amount {
+		t.Fatalf("task or ledger used a different price: %+v expected=%s", row, amount)
+	}
+	if version == 2 {
+		var exact int
+		if err := r.db.Raw(`SELECT count(*) FROM logs WHERE request_id=? AND cost_usd=?`, id, amount).Scan(&exact).Error; err != nil || exact != 1 {
+			t.Fatalf("wrong invocation cost or count: %d %v", exact, err)
+		}
+		assertTerminal(t, r, id, "succeeded")
+	}
+}
+
+func TestM05BillingSnapshot(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			ark := newMockArk(t)
+			r := newMediaRig(t, ark.srv.URL, 0)
+			if version == 1 {
+				delete(r.policy, "org_ids")
+				r.configure(t)
+			}
+			rule := mediaBillingRule(t, r)
+			first := submitVideoTask(t, r.app, r.key)
+			second := submitVideoTask(t, r.app, r.key)
+			mediaSQL(t, r.db, "UPDATE billing_rules SET completion_rate=60 WHERE id=?", rule)
+			mediaSQL(t, r.db, "UPDATE model_rule_bindings SET site_discount_enabled=0,global_discount_enabled=0 WHERE model='seedance-test'")
+			for i, id := range []string{first, second} {
+				if i == 1 {
+					mediaSQL(t, r.db, "UPDATE billing_rules SET pid='obsolete',is_active=0 WHERE id=?", rule)
+				}
+				path, raw := reviewCallback(t, r, version == 1, id, fmt.Sprintf("cgt-%d", i+1))
+				body := strings.Replace(raw, `"status":"running"`, `"status":"succeeded","content":{"video_url":"https://media.invalid/clip.mp4"},"usage":{"completion_tokens":1000}`, 1)
+				fresh := mediaServer(t, r.peer, "all")
+				w, _ := mediaReq(fresh, "POST", path, "", body, nil)
+				if w.Code != 200 {
+					t.Fatalf("callback after pricing change: %d", w.Code)
+				}
+				// 1000 tokens * 6 per million * 0.5 * 0.8
+				assertMediaCharge(t, r, id, "0.00240000", version)
+			}
+		})
+	}
+}
+
+func TestM05BillingSnapshotWrongTask(t *testing.T) {
+	ark := newMockArk(t)
+	r := newMediaRig(t, ark.srv.URL, 0)
+	mediaBillingRule(t, r)
+	first := submitVideoTask(t, r.app, r.key)
+	second := submitVideoTask(t, r.app, r.key)
+	var original string
+	if err := r.db.Raw("SELECT features_json FROM tasks WHERE task_id=?", first).Scan(&original).Error; err != nil {
+		t.Fatal(err)
+	}
+	path, sid := signedMediaEvent(t, r, first)
+	body := fmt.Sprintf(`{"id":"cgt-1","event_id":"e1","safety_identifier":%q,"status":"succeeded","content":{"video_url":"https://media.invalid/clip.mp4"},"usage":{"completion_tokens":1000}}`, sid)
+	mediaSQL(t, r.db, `UPDATE tasks SET features_json=(SELECT features_json FROM tasks WHERE task_id=?) WHERE task_id=?`, second, first)
+	for _, damage := range []string{"swapped", "missing", "mutated"} {
+		switch damage {
+		case "missing":
+			mediaSQL(t, r.db, `UPDATE tasks SET features_json='{}' WHERE task_id=?`, first)
+		case "mutated":
+			mediaSQL(t, r.db, `UPDATE tasks SET features_json=jsonb_set(?::jsonb,'{has_video}','true')::text WHERE task_id=?`, original, first)
+		}
+		w, _ := mediaReq(r.other, "POST", path, "", body, nil)
+		var pending bool
+		if err := r.peer.Raw(`SELECT h.status=0 AND t.cost_usd=0 AND r.reason_code='billing_snapshot_invalid'
+            AND NOT EXISTS(SELECT 1 FROM task_events WHERE task_id=t.task_id AND kind='terminal')
+            AND NOT EXISTS(SELECT 1 FROM task_artifacts WHERE task_id=t.task_id)
+            FROM tasks t JOIN task_runs r USING(task_id) JOIN ledger_holds h ON h.id=t.hold_id WHERE t.task_id=?`, first).Scan(&pending).Error; err != nil || !pending || w.Code != 503 {
+			t.Fatalf("%s snapshot: callback=%d pending=%t err=%v", damage, w.Code, pending, err)
+		}
+	}
+	mediaSQL(t, r.db, "UPDATE tasks SET features_json=? WHERE task_id=?", original, first)
+	retry, _ := mediaReq(r.other, "POST", path, "", body, nil)
+	if retry.Code != 200 || ark.submits.Load() != 2 {
+		t.Fatalf("recovery returned %d, sends=%d", retry.Code, ark.submits.Load())
+	}
+	assertMediaCharge(t, r, first, "0.00240000", 2)
+}
+
+func TestM05BillingSnapshotOnFailover(t *testing.T) {
+	ark := newMockArk(t)
+	r := newMediaRig(t, ark.srv.URL, 0)
+	mediaBillingRule(t, r)
+	declined := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("X-Task-Accepted", "false")
+		w.WriteHeader(503)
+	}))
+	t.Cleanup(declined.Close)
+	w, _ := r.app.doAdmin(t, "POST", "/api/admin/channels", map[string]any{"name": "declined", "provider": "volcengine", "base_url": declined.URL, "api_key": "first-secret", "models": []string{"seedance-test"}})
+	if w.Code != 201 {
+		t.Fatalf("declined route: %d", w.Code)
+	}
+	override := createTestBillingRule(t, r.app, "receiving channel", 2, 9)
+	mediaSQL(t, r.db, `INSERT INTO channel_models(channel_id,model,billing_rule_id)
+             SELECT id,'seedance-test',? FROM channels WHERE name='ark'
+             ON CONFLICT(channel_id,model) DO UPDATE SET billing_rule_id=excluded.billing_rule_id`, override)
+	r.app = mediaServer(t, r.db, "all")
+	r.forceOrder(t, "declined", "ark")
+	id := submitVideoTask(t, r.app, r.key)
+	var selected bool
+	if err := r.peer.Raw(`SELECT t.billing_rule_pid=b.pid FROM tasks t CROSS JOIN billing_rules b WHERE t.task_id=? AND b.id=?`, id, override).Scan(&selected).Error; err != nil || !selected {
+		t.Fatalf("receiving channel override not selected: %v", err)
+	}
+	mediaSQL(t, r.db, "UPDATE billing_rules SET completion_rate=99 WHERE id=?", override)
+	ark.queryState.Store(`{"id":"cgt-1","status":"succeeded","content":{"video_url":"https://media.invalid/poll.mp4"},"usage":{"completion_tokens":1000}}`)
+	worker := mediaServer(t, r.peer, "worker")
+	worker.srv.taskService.PollOnce(t.Context())
+	if ark.submits.Load() != 1 {
+		t.Fatalf("accepted submissions=%d", ark.submits.Load())
+	}
+	assertMediaCharge(t, r, id, "0.00360000", 2)
+}
+
+func TestM05BillingSnapshotLegacyPID(t *testing.T) {
+	ark := newMockArk(t)
+	r := newMediaRig(t, ark.srv.URL, 0)
+	delete(r.policy, "org_ids")
+	r.configure(t)
+	mediaBillingRule(t, r)
+	id := submitVideoTask(t, r.app, r.key)
+	mediaSQL(t, r.db, `UPDATE tasks SET features_json=(features_json::jsonb-'billing_snapshot_enc')::text, request_meta_json=(request_meta_json::jsonb-'billing_snapshot_version')::text WHERE task_id=?`, id)
+	ark.queryState.Store(`{"id":"cgt-1","status":"succeeded","content":{"video_url":"https://media.invalid/old.mp4"},"usage":{"completion_tokens":1000}}`)
+	worker := mediaServer(t, r.peer, "worker")
+	worker.srv.taskService.PollOnce(t.Context())
+	assertMediaCharge(t, r, id, "0.00240000", 1)
+}
+
+func TestM05BillingSnapshotCascade(t *testing.T) {
+	r := setupMediaCascade(t, 1)
+	rule := mediaBillingRule(t, r.mediaRig)
+	id := r.create(t)
+	r.other.srv.taskService.PollOnce(t.Context())
+	if run := readRun(t, r.db, id); run.Stage != 2 || run.Phase != "reserved" {
+		t.Fatalf("stage 2 not reserved: %+v", run)
+	}
+	mediaSQL(t, r.db, "UPDATE billing_rules SET completion_rate=60 WHERE id=?", rule)
+	worker := mediaServer(t, r.peer, "worker")
+	worker.srv.taskService.PollOnce(t.Context())
+	worker.srv.taskService.PollOnce(t.Context())
+	// The requested 1080p output multiplies 100 draft tokens by 2.25.
+	assertMediaCharge(t, r.mediaRig, id, "0.00054000", 2)
+}

@@ -517,11 +517,6 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		priceOutUSD = price.OutputUSDPer1M
 		pricePerCallUSD = price.PerCallUSD
 	}
-	// API Key 额度原子预留（P0-1，chat 的 P0-3 同款）：防并发提交超 key quota。
-	// 退还全覆盖：下方事务失败立即退；任务行落地后由 settle 终态按 hold_amount_usd 快照对账/退还。
-	if run == nil && !identity.ReserveKeyQuota(s.DB, in.APIKeyID, holdAmount) {
-		return nil, ErrKeyQuotaExceeded
-	}
 	modality := ModalityForProvider(ch.Provider)
 	var cascadeMeta *cascadeTaskMeta
 	if cascadeState != nil {
@@ -566,6 +561,11 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if run == nil {
 		t.RequestMetaJSON = pinLegacyIdentity(t.RequestMetaJSON, legacyHash, accountScope(policy, ch, credential))
 	}
+	if bRule != nil {
+		if err := s.pinTaskRule(t, binding, bRule); err != nil {
+			return nil, errUnavailable
+		}
+	}
 	t.attachRun(run)
 	t.owned = run != nil
 	if err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -597,14 +597,13 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 				return err
 			}
 		}
-		if run != nil {
-			reserved, err := identity.ReserveKeyQuotaForOrg(tx, in.OrgID, in.APIKeyID, holdAmount, s.Now())
-			if err != nil {
-				return errUnavailable
-			}
-			if !reserved {
-				return ErrKeyQuotaExceeded
-			}
+		// 两代任务都先准备好计费快照，再按组织预留 Key。预留、冻结与创建任务同事务回滚。
+		reserved, err := identity.ReserveKeyQuotaForOrg(tx, in.OrgID, in.APIKeyID, holdAmount, s.Now())
+		if err != nil {
+			return errUnavailable
+		}
+		if !reserved {
+			return ErrKeyQuotaExceeded
 		}
 		// 分片感知 hold：org 未分片(n≤1)时与 CreateHold 逐字一致（零回归），分片后按 TaskID 散列打散写热点。
 		h, _, err := ledger.CreateHoldSharded(tx, in.OrgID, ledger.AccountUserCredit, t.TaskID, ledger.HoldInput{
@@ -621,10 +620,6 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		}
 		return s.attachReservation(tx, t)
 	}); err != nil {
-		// 任务行未落地：这里是 key quota 预留退还的唯一同步出口（落地后统一由 settle 终态退/调）
-		if run == nil {
-			_ = identity.AddKeyUsageSigned(s.DB, in.APIKeyID, holdAmount.Neg())
-		}
 		return nil, err
 	}
 
@@ -1173,7 +1168,7 @@ const (
 )
 
 // repinTask：换渠道重试前把任务行改钉到新渠道。并发闸在**新渠道**上重新过闸（锁渠道行 +
-// 事务内重数，与 Submit 首次过闸同款纪律）；hold/额度预留不动（同模型同价，估算快照沿用）。
+// 事务内重数，与 Submit 首次过闸同款纪律）；沿用首次预留和冻结，结算按实际接单渠道的计费快照。
 // CAS 守卫 status=queued：任务若已被清扫器/并发轮询结算，绝不复活。
 func (s *Service) repinTask(ctx context.Context, t *Task, candidate *submitCandidate) repinResult {
 	next, credID, nextFwd, nextBRule, binding := candidate.channel, candidate.credentialID, candidate.forward, candidate.rule, candidate.binding
@@ -1190,9 +1185,21 @@ func (s *Service) repinTask(ctx context.Context, t *Task, candidate *submitCandi
 		tm = pricing.ResolveTimeMultiplierAt(nextBRule, s.Now(), taskCSTZone)
 	}
 	var fallbackPrice *relay.ModelPrice
-	if nextBRule == nil && !t.PriceOutUSDPer1M.IsPositive() && !t.PricePerCallUSD.IsPositive() {
-		if p, perr := s.taskPrice(ctx, t.Model); perr == nil {
-			fallbackPrice = p
+	if nextBRule == nil && t.BillingRulePID != "" {
+		var err error
+		fallbackPrice, err = s.taskPrice(ctx, t.Model)
+		if err != nil || fallbackPrice == nil {
+			return repinTaskGone
+		}
+	}
+	// Only a confirmed rejection permits a new route. Replace its price
+	// quote, PID and task metadata in the same guarded transaction.
+	priced := *t
+	priced.RequestMetaJSON = candidate.meta
+	if nextBRule != nil || fallbackPrice != nil {
+		priced.BillingRulePID = bPID
+		if err := s.pinTaskRule(&priced, binding, nextBRule); err != nil {
+			return repinTaskGone
 		}
 	}
 	upModel := resolveTaskUpstreamModel(next, binding, t.Model)
@@ -1247,7 +1254,8 @@ func (s *Service) repinTask(ctx context.Context, t *Task, candidate *submitCandi
 			pinned = r
 		}
 		updates := map[string]any{
-			"request_meta_json":   candidate.meta,
+			"request_meta_json":   priced.RequestMetaJSON,
+			"features_json":       priced.FeaturesJSON,
 			"channel_id":          next.ID,
 			"provider":            next.Provider,
 			"credential_id":       credID,
@@ -1285,7 +1293,7 @@ func (s *Service) repinTask(ctx context.Context, t *Task, candidate *submitCandi
 		return repinTaskGone
 	}
 	if res == repinOK {
-		t.RequestMetaJSON = candidate.meta
+		t.RequestMetaJSON, t.FeaturesJSON = priced.RequestMetaJSON, priced.FeaturesJSON
 		t.attachRun(pinned)
 		t.ChannelID, t.Provider, t.CredentialID = next.ID, next.Provider, credID
 		t.ChannelConfigID = next.SelectedConfigID
@@ -1519,22 +1527,24 @@ func (s *Service) settleSuccessWithMeta(t *Task, meta string, result QueryResult
 	unit := pricing.CurrencyUnit(s.DB)
 	usedFallbackToken := false
 	var fallbackTokens int64
-	if t.BillingRulePID != "" {
-		if b, bRule := s.resolveTaskBillingRuleForSettle(context.Background(), t.Model, t.BillingRulePID); bRule != nil {
-			effDisc = ratio.Mul(b.EffectiveDiscount())
-			srcLabel = pricing.DiscountSourceLabel(b, ratio, decimal.NewFromInt(1))
-			billTokens := result.CompletionTokens
-			if billTokens <= 0 {
-				billTokens = t.EstTokens
-				usageSource = invocation.UsageSourceEstimated
-			}
-			actual, billingDetail = computeTaskRuleActual(b, bRule, billTokens, ratio, t.FeaturesJSON, t.TimeMultiplier)
-			if billingDetail != "" {
-				ledgerReason = billingDetail
-			}
-		}
+	b, bRule, quoteErr := s.settlementRule(t)
+	if quoteErr != nil {
+		s.deferInvalidQuote(t)
+		return
 	}
-	if billingDetail == "" {
+	if bRule != nil {
+		effDisc = ratio.Mul(b.EffectiveDiscount())
+		srcLabel = pricing.DiscountSourceLabel(b, ratio, decimal.NewFromInt(1))
+		billTokens := result.CompletionTokens
+		if billTokens <= 0 {
+			billTokens = t.EstTokens
+			usageSource = invocation.UsageSourceEstimated
+		}
+		actual, billingDetail = computeTaskRuleActual(b, bRule, billTokens, ratio, t.FeaturesJSON, t.TimeMultiplier)
+		if billingDetail != "" {
+			ledgerReason = billingDetail
+		}
+	} else {
 		switch {
 		case price.PerCallUSD.IsPositive():
 			// 按次固定价：usage 与金额无关（MJ 等不报 token），无需"缺 usage"告警
