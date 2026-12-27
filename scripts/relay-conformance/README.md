@@ -29,6 +29,8 @@ python3 -B scripts/relay-conformance/benchmark_gate.py --self-test
 
 [同一提交的跨网关对照](workflows/README.md)复算七组渠道与各项任务的原始观测。区分同一编号下不同配置、默认与启用行为、部分交付和未确认结果。
 
+[插件渠道的声明式文本响应](choice/README.md)单独对照参考编号 61 的转发声明。用连续及每项独立运行分别检查故障后的行为与单一响应的判定。
+
 ## 进程扩展长尾
 
 [双流进程对照](adapters/README.md)固定 1,000 轮，每轮两个独立进程各 500 次变换。保留超预算中断和启动失败。

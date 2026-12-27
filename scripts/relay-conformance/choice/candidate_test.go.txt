@@ -1,0 +1,45 @@
+package server
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestG2Choice(t *testing.T) {
+	capture := &choiceRun{}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error("fixture body read failed")
+			return
+		}
+		capture.answer(w, r.Method, r.URL.RequestURI(), r.Header, string(raw))
+	}))
+	defer up.Close()
+	f := startExtensionFixture(t, up.URL, false)
+	status, channel := f.srv.doAdmin(t, "POST", "/api/admin/channels", map[string]any{
+		"name": "choice", "provider": "fixture", "models": []string{choiceModel}, "base_url": up.URL, "api_key": choiceCredential})
+	if status.Code != 201 {
+		t.Fatalf("setup channel %d", status.Code)
+	}
+	status, _ = f.srv.doAdmin(t, "POST", "/api/admin/model-prices", map[string]any{"model": choiceModel, "input_usd_per_1m": "1", "output_usd_per_1m": "1"})
+	if status.Code != 200 {
+		t.Fatalf("setup price %d", status.Code)
+	}
+	p := f.singleChoicePackage(t, false, func(m map[string]any) {
+		m["input"] = map[string]any{"model": "model", "messages": "messages", "temperature": map[string]any{"type": "number", "path": "temperature", "optional": true}, "max_tokens": map[string]any{"type": "integer", "path": "max_tokens", "optional": true}}
+	})
+	id := f.publish(t, p, "")
+	f.post(t, id, "activate", map[string]any{"org_id": f.org, "channel_id": channel["id"], "model": choiceModel, "expected_revision": 0, "rollout_bps": 10000}, 200)
+	capture.play(t, func(body string) (int, string) {
+		var in map[string]any
+		if err := json.Unmarshal([]byte(body), &in); err != nil {
+			t.Fatal(err)
+		}
+		r := f.chat(t, "", in)
+		return r.Code, r.Body.String()
+	})
+}

@@ -1,0 +1,105 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+)
+
+const choiceCredential = "fixture-choice-upstream"
+const choiceModel = "gpt-4o-mini"
+const choiceRequest = `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"sample"}],"temperature":0,"max_tokens":32}`
+
+type choiceRun struct {
+	mu      sync.Mutex
+	body    string
+	current choiceObservation
+}
+type choiceObservation struct {
+	Case      string `json:"case"`
+	Sends     int    `json:"sends"`
+	Route     bool   `json:"route"`
+	Payload   bool   `json:"payload"`
+	Status    int    `json:"status"`
+	Delivered bool   `json:"delivered"`
+	Rejected  bool   `json:"rejected"`
+	Clean     bool   `json:"clean"`
+}
+
+func (r *choiceRun) answer(w http.ResponseWriter, method, path string, h http.Header, body string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.current.Sends++
+	r.current.Route = r.current.Route && method == "POST" && path == "/v1/generate" && h.Get("Authorization") == "Bearer "+choiceCredential
+	var got, want map[string]any
+	ok := json.Unmarshal([]byte(choiceRequest), &want) == nil && json.Unmarshal([]byte(body), &got) == nil
+	// An implicit false stream flag is equivalent to an explicit false.
+	if got["stream"] == false {
+		delete(got, "stream")
+	}
+	r.current.Payload = r.current.Payload && ok && reflect.DeepEqual(got, want)
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(r.body))
+}
+
+func (r *choiceRun) play(t *testing.T, send func(string) (int, string)) {
+	t.Helper()
+	data, err := os.ReadFile("cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Name, Body, Expected string
+		Out                  int
+	}
+	if json.Unmarshal(data, &cases) != nil || len(cases) == 0 {
+		t.Fatal("invalid cases")
+	}
+	var rows []choiceObservation
+	for _, tc := range cases {
+		r.mu.Lock()
+		if len(rows) == 0 && r.current.Sends != 0 {
+			t.Fatal("unexpected setup dispatch")
+		}
+		r.current = choiceObservation{Case: tc.Name, Payload: true, Route: true}
+		r.body = tc.Body
+		r.mu.Unlock()
+		status, reply := send(choiceRequest)
+		r.mu.Lock()
+		row := r.current
+		r.mu.Unlock()
+		row.Status = status
+		row.Clean = !strings.Contains(reply, choiceCredential) && !strings.Contains(reply, "fixture-choice-internal")
+		var out struct {
+			Choices []struct {
+				Index        *int
+				Message      struct{ Content, Role string }
+				FinishReason string `json:"finish_reason"`
+			}
+			Model, Object string
+			Error         json.RawMessage
+			Usage         struct {
+				Prompt     *int `json:"prompt_tokens"`
+				Completion *int `json:"completion_tokens"`
+				Total      *int `json:"total_tokens"`
+			}
+		}
+		valid := json.Unmarshal([]byte(reply), &out) == nil
+		if valid && status == 200 && len(out.Choices) == 1 && out.Object == "chat.completion" && out.Model == choiceModel && len(out.Error) == 0 && tc.Expected != "" {
+			choice := out.Choices[0]
+			u := out.Usage
+			row.Delivered = choice.Index != nil && *choice.Index == 0 && choice.Message.Role == "assistant" && choice.Message.Content == tc.Expected && choice.FinishReason == "stop" &&
+				u.Prompt != nil && *u.Prompt == 3 && u.Completion != nil && *u.Completion == tc.Out && u.Total != nil && *u.Total == 3+tc.Out
+		}
+		row.Rejected = valid && status >= 400 && status < 600 && len(out.Choices) == 0 && len(out.Error) > 0 && string(out.Error) != "null" && !strings.Contains(reply, "never-deliver")
+		rows = append(rows, row)
+	}
+	encoded, err := json.Marshal(rows)
+	if err != nil || os.WriteFile("observed.json", encoded, 0600) != nil {
+		t.Fatal("observation write failed")
+	}
+}
