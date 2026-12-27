@@ -77,6 +77,7 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 			org.GET("/logs", s.v1ListLogs)
 			org.GET("/logs/export", s.v1ExportLogs)
 			org.GET("/logs/:id/detail", s.v1LogDetail)
+			org.DELETE("/logs/:id/content", s.deleteLogContent)
 			org.GET("/task_logs", s.v1ListTaskLogs)
 			org.GET("/task_logs/export", s.v1ExportTaskLogs)
 			org.GET("/task_logs/:id/detail", s.v1TaskLogDetail)

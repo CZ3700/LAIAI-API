@@ -2443,7 +2443,7 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 	upstreamReqID := cmp.Or(taskID, extractProbeResponseID(parsedResp), strings.TrimSpace(resp.Header.Get("X-Request-Id")))
 	errBrief := ""
 	if !okResp {
-		errBrief = cmp.Or(truncateRunes(errMsg, 200), fmt.Sprintf("http_%d", resp.StatusCode))
+		errBrief = fmt.Sprintf("http_%d", resp.StatusCode)
 	}
 	reqJSON, _ := json.Marshal(payload)
 	respJSON, _ := json.Marshal(parsedResp)
@@ -3040,9 +3040,6 @@ func buildProbeInvocationContent(enableLog bool, reqJSON, upstreamReqBytes, resp
 		}
 	}
 	respOut := usageJSON
-	if respOut == "" && !okResp && len(respBytes) > 0 {
-		respOut = invocation.SanitizeLogContent(string(respBytes), invocation.DefaultMaxLogContentBytes)
-	}
 	if respOut == "" && billDetail == "" {
 		return nil
 	}
@@ -3152,6 +3149,11 @@ func (s *Server) recordProbeInvocation(
 		return 0, ""
 	}
 	if content != nil {
+		if content.RequestContent != "" || content.UpstreamReqContent != "" {
+			content.RequestContent = invocation.SealDiagnostic(s.keyring, inv.OrgID, inv.RequestID, "request", content.RequestContent, inv.CreatedAt)
+			content.UpstreamReqContent = invocation.SealDiagnostic(s.keyring, inv.OrgID, inv.RequestID, "upstream", content.UpstreamReqContent, inv.CreatedAt)
+			content.ResponseContent = invocation.SealDiagnostic(s.keyring, inv.OrgID, inv.RequestID, "response", content.ResponseContent, inv.CreatedAt)
+		}
 		content.InvocationID = inv.ID
 		content.RequestID = inv.RequestID
 		content.CreatedAt = inv.CreatedAt

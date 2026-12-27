@@ -14,38 +14,38 @@ import (
 
 // InvocationArchive stores cold-archived invocation metadata moved out of the hot table.
 type InvocationArchive struct {
-	ID                uint64          `gorm:"primaryKey;autoIncrement:false;column:id" json:"id"`
-	OrgID             uint64          `gorm:"column:org_id" json:"-"`
-	UserID            *uint64         `gorm:"column:user_id" json:"user_id,omitempty"`
-	APIKeyID          uint64          `gorm:"column:api_key_id" json:"api_key_id"`
-	RequestID         string          `gorm:"column:request_id" json:"request_id"`
-	Model             string          `gorm:"column:model" json:"model"`
-	Modality          string          `gorm:"column:modality" json:"modality,omitempty"`
-	ChannelID         uint64          `gorm:"column:channel_id" json:"-"`
-	Provider          string          `gorm:"column:provider" json:"-"`
-	Status            string          `gorm:"column:status" json:"status"`
-	StatusCode        int             `gorm:"column:status_code" json:"status_code"`
-	IsStream          bool            `gorm:"column:is_stream" json:"is_stream"`
-	Attempts          int             `gorm:"column:attempts" json:"-"`
-	PromptTokens      int64           `gorm:"column:prompt_tokens" json:"prompt_tokens"`
-	CompletionTokens  int64           `gorm:"column:completion_tokens" json:"completion_tokens"`
-	CostUSD           decimal.Decimal `gorm:"column:cost_usd" json:"cost_usd"`
-	UsageSource       string          `gorm:"column:usage_source" json:"usage_source,omitempty"`
-	FRTMs             int             `gorm:"column:frt_ms" json:"frt_ms"`
-	DurationMs        int             `gorm:"column:duration_ms" json:"duration_ms"`
-	UpstreamRequestID string          `gorm:"column:upstream_request_id" json:"upstream_request_id,omitempty"`
-	ErrorBrief        string          `gorm:"column:error_brief" json:"error_brief,omitempty"`
-	PayloadObjectKey  string          `gorm:"column:payload_object_key" json:"-"`
-	FinishReason      string          `gorm:"column:finish_reason" json:"finish_reason,omitempty"`
-	Protocol          string          `gorm:"column:protocol" json:"protocol,omitempty"`
-	CachedTokens      int64           `gorm:"column:cached_tokens" json:"cached_tokens"`
-	ReasoningTokens   int64           `gorm:"column:reasoning_tokens" json:"reasoning_tokens"`
-	UpstreamErrorCode string          `gorm:"column:upstream_error_code" json:"upstream_error_code,omitempty"`
-	ClientIP          string          `gorm:"column:client_ip" json:"client_ip,omitempty"`
-	UserAgent         string          `gorm:"column:user_agent" json:"user_agent,omitempty"`
-	Referer           string          `gorm:"column:referer" json:"referer,omitempty"`
-	ForwardRuleEID    string          `gorm:"column:forward_rule_eid" json:"forward_rule_eid,omitempty"`
-	BillingRulePID    string          `gorm:"column:billing_rule_pid" json:"billing_rule_pid,omitempty"`
+	ID                 uint64          `gorm:"primaryKey;autoIncrement:false;column:id" json:"id"`
+	OrgID              uint64          `gorm:"column:org_id" json:"-"`
+	UserID             *uint64         `gorm:"column:user_id" json:"user_id,omitempty"`
+	APIKeyID           uint64          `gorm:"column:api_key_id" json:"api_key_id"`
+	RequestID          string          `gorm:"column:request_id" json:"request_id"`
+	Model              string          `gorm:"column:model" json:"model"`
+	Modality           string          `gorm:"column:modality" json:"modality,omitempty"`
+	ChannelID          uint64          `gorm:"column:channel_id" json:"-"`
+	Provider           string          `gorm:"column:provider" json:"-"`
+	Status             string          `gorm:"column:status" json:"status"`
+	StatusCode         int             `gorm:"column:status_code" json:"status_code"`
+	IsStream           bool            `gorm:"column:is_stream" json:"is_stream"`
+	Attempts           int             `gorm:"column:attempts" json:"-"`
+	PromptTokens       int64           `gorm:"column:prompt_tokens" json:"prompt_tokens"`
+	CompletionTokens   int64           `gorm:"column:completion_tokens" json:"completion_tokens"`
+	CostUSD            decimal.Decimal `gorm:"column:cost_usd" json:"cost_usd"`
+	UsageSource        string          `gorm:"column:usage_source" json:"usage_source,omitempty"`
+	FRTMs              int             `gorm:"column:frt_ms" json:"frt_ms"`
+	DurationMs         int             `gorm:"column:duration_ms" json:"duration_ms"`
+	UpstreamRequestID  string          `gorm:"column:upstream_request_id" json:"upstream_request_id,omitempty"`
+	ErrorBrief         string          `gorm:"column:error_brief" json:"error_brief,omitempty"`
+	PayloadObjectKey   string          `gorm:"column:payload_object_key" json:"-"`
+	FinishReason       string          `gorm:"column:finish_reason" json:"finish_reason,omitempty"`
+	Protocol           string          `gorm:"column:protocol" json:"protocol,omitempty"`
+	CachedTokens       int64           `gorm:"column:cached_tokens" json:"cached_tokens"`
+	ReasoningTokens    int64           `gorm:"column:reasoning_tokens" json:"reasoning_tokens"`
+	UpstreamErrorCode  string          `gorm:"column:upstream_error_code" json:"upstream_error_code,omitempty"`
+	ClientIP           string          `gorm:"column:client_ip" json:"client_ip,omitempty"`
+	UserAgent          string          `gorm:"column:user_agent" json:"user_agent,omitempty"`
+	Referer            string          `gorm:"column:referer" json:"referer,omitempty"`
+	ForwardRuleEID     string          `gorm:"column:forward_rule_eid" json:"forward_rule_eid,omitempty"`
+	BillingRulePID     string          `gorm:"column:billing_rule_pid" json:"billing_rule_pid,omitempty"`
 	UpstreamCostRatio  decimal.Decimal `gorm:"column:upstream_cost_ratio" json:"-"`
 	GroupName          string          `gorm:"column:group_name" json:"group_name,omitempty"`
 	ChannelConfigID    uint64          `gorm:"column:channel_config_id" json:"-"`
@@ -147,40 +147,46 @@ func CleanupInvocationContent(ctx context.Context, db *gorm.DB, cutoff time.Time
 		batch = 5000
 	}
 	var total int64
-	for {
-		if ctx.Err() != nil {
-			return total, ctx.Err()
-		}
-		var ids []uint64
-		if err := db.WithContext(ctx).Model(&Invocation{}).
-			Where("created_at < ? AND (error_brief <> '' OR user_agent <> '' OR referer <> '' OR payload_object_key <> '' OR request_content <> '' OR response_content <> '' OR upstream_req_content <> '' OR billing_detail <> '')", cutoff).
-			Order("id ASC").Limit(batch).Pluck("id", &ids).Error; err != nil {
-			return total, fmt.Errorf("invocation: query stale detail rows: %w", err)
-		}
-		if len(ids) == 0 {
-			break
-		}
-		res := db.WithContext(ctx).Model(&Invocation{}).
-			Where("id IN ?", ids).
-			Updates(map[string]any{
-				"error_brief":          "",
-				"user_agent":           "",
-				"referer":              "",
-				"payload_object_key":   "",
-				"request_content":      "",
-				"response_content":     "",
-				"upstream_req_content": "",
-				"billing_detail":       "",
-			})
-		if res.Error != nil {
-			return total, fmt.Errorf("invocation: clear detail rows: %w", res.Error)
-		}
-		total += res.RowsAffected
-		if len(ids) < batch {
-			break
-		}
-		if err := sleepWithContext(ctx, 20*time.Millisecond); err != nil {
-			return total, err
+	// Retention follows the request even when the archive job runs first.
+	for _, model := range []any{&Invocation{}, &InvocationArchive{}} {
+		for {
+			if ctx.Err() != nil {
+				return total, ctx.Err()
+			}
+			var ids []uint64
+			if err := db.WithContext(ctx).Model(model).
+				Where("created_at < ? AND (error_brief <> '' OR user_agent <> '' OR referer <> '' OR payload_object_key <> '' OR request_content <> '' OR response_content <> '' OR upstream_req_content <> '' OR billing_detail <> '')", cutoff).
+				Order("id ASC").Limit(batch).Pluck("id", &ids).Error; err != nil {
+				if _, cold := model.(*InvocationArchive); cold && isMissingArchiveTable(err) {
+					break
+				}
+				return total, fmt.Errorf("invocation: query stale detail rows: %w", err)
+			}
+			if len(ids) == 0 {
+				break
+			}
+			res := db.WithContext(ctx).Model(model).
+				Where("id IN ?", ids).
+				Updates(map[string]any{
+					"error_brief":          "",
+					"user_agent":           "",
+					"referer":              "",
+					"payload_object_key":   "",
+					"request_content":      "",
+					"response_content":     "",
+					"upstream_req_content": "",
+					"billing_detail":       "",
+				})
+			if res.Error != nil {
+				return total, fmt.Errorf("invocation: clear detail rows: %w", res.Error)
+			}
+			total += res.RowsAffected
+			if len(ids) < batch {
+				break
+			}
+			if err := sleepWithContext(ctx, 20*time.Millisecond); err != nil {
+				return total, err
+			}
 		}
 	}
 	// Also purge expired rows from the optional invocation_contents table in batches.
@@ -294,7 +300,7 @@ func ArchiveOldInvocations(ctx context.Context, db *gorm.DB, loc *time.Location,
 		var moved int
 		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			var rows []Invocation
-			if err := tx.Where("created_at < ?", cutoff).
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("created_at < ?", cutoff).
 				Order("created_at ASC, id ASC").Limit(batch).Find(&rows).Error; err != nil {
 				return err
 			}

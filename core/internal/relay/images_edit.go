@@ -326,6 +326,6 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	inv.CompletionTokens = int64(actualN)
 	inv.CostUSD = actual
 	inv.StatusCode = http.StatusOK
-	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, buildCountUsageJSON(0, int64(actualN)))
+	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, buildCountUsageJSON(0, int64(actualN)))
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }

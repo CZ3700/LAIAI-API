@@ -421,6 +421,6 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	inv.CompletionTokens = int64(actualN) // 调用记录里张数记入 completion 槽位（语义：产出单位数）
 	inv.CostUSD = actual
 	inv.StatusCode = http.StatusOK
-	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, buildCountUsageJSON(0, int64(actualN)))
+	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, buildCountUsageJSON(0, int64(actualN)))
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }

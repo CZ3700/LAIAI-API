@@ -298,6 +298,6 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	inv.PromptTokens, inv.CostUSD = inTokens, actual
 	inv.StatusCode = http.StatusOK
 	fallbackUsage := fmt.Sprintf(`{"usage":{"prompt_tokens":%d,"total_tokens":%d}}`, inTokens, inTokens)
-	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, fallbackUsage)
+	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, fallbackUsage)
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }

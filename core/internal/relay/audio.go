@@ -340,7 +340,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	} else if isTextOrJSON {
 		respForLog = string(raw)
 	}
-	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, respForLog, false, billingDetail, buildCountUsageJSON(chars, 0))
+	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, respForLog, false, billingDetail, buildCountUsageJSON(chars, 0))
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }
 
@@ -507,7 +507,7 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	quotaSettled = true
 	inv.CostUSD = actual
 	inv.StatusCode = http.StatusOK
-	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedReqContent, string(raw), false, billingDetail, buildCountUsageJSON(inv.PromptTokens, inv.CompletionTokens))
+	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedReqContent, string(raw), false, billingDetail, buildCountUsageJSON(inv.PromptTokens, inv.CompletionTokens))
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }
 

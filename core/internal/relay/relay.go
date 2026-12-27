@@ -277,12 +277,12 @@ func New(db *gorm.DB, kr *crypto.Keyring, rec *invocation.Recorder, log *slog.Lo
 		rateWindows:   map[string]*rateWindow{},
 		tpmWindows:    map[string]*tpmWindow{},
 		// 热读缓存 TTL：渠道快照短(8s，禁用/重启用要较快跟随)；价目/倍率长(45s，纯运营低频改)。
-		channels:                 newSnapCache[[]Channel](8*time.Second, now),
-		routeSnap:                newSnapCache[*routeSnapshot](8*time.Second, now),
-		prices:                   newTTLCacheWithHash[string, *ModelPrice](45*time.Second, now, fnv1aString, nil),
-		billingRules:             newTTLCacheWithHash[string, *resolvedBillingRule](45*time.Second, now, fnv1aString, nil),
-		billingRulesByID:         newTTLCacheWithHash[uint64, *pricing.BillingRule](45*time.Second, now, hashUint64Key, sfUint64Key),
-		ratios:                   newTTLCacheWithHash[ratioKey, decimal.Decimal](45*time.Second, now, hashRatioKey, sfRatioKey),
+		channels:         newSnapCache[[]Channel](8*time.Second, now),
+		routeSnap:        newSnapCache[*routeSnapshot](8*time.Second, now),
+		prices:           newTTLCacheWithHash[string, *ModelPrice](45*time.Second, now, fnv1aString, nil),
+		billingRules:     newTTLCacheWithHash[string, *resolvedBillingRule](45*time.Second, now, fnv1aString, nil),
+		billingRulesByID: newTTLCacheWithHash[uint64, *pricing.BillingRule](45*time.Second, now, hashUint64Key, sfUint64Key),
+		ratios:           newTTLCacheWithHash[ratioKey, decimal.Decimal](45*time.Second, now, hashRatioKey, sfRatioKey),
 		keyAuth:          newTTLCacheWithHash[[32]byte, *identity.APIKey](5*time.Second, now, hashDigest32, sfDigest32),
 		Forward:          forward.NewResolver(15 * time.Second),
 	}
@@ -856,6 +856,7 @@ func (c *cancelOnCloseReadCloser) Close() error {
 }
 
 type usage struct {
+	Present          bool  `json:"-"` // Explicit zero counts are valid reports.
 	PromptTokens     int64 `json:"prompt_tokens"`
 	CompletionTokens int64 `json:"completion_tokens"`
 	// 缓存命中输入（OpenAI 兼容：prompt_tokens 的子集，按缓存价折扣计费）+ 音频输入
@@ -938,7 +939,7 @@ func (u usage) CacheWrites() (int64, int64) {
 func setClientMeta(inv *invocation.Invocation, c *gin.Context) {
 	inv.ClientIP = clipMeta(c.ClientIP(), 64)
 	inv.UserAgent = clipMeta(c.GetHeader("User-Agent"), 256)
-	inv.Referer = clipMeta(c.GetHeader("Referer"), 256)
+	inv.Referer = clipMeta(invocation.DiagnosticURL(c.GetHeader("Referer")), 256)
 }
 
 // clipMeta 按字节截断并去除尾部半个 rune（防 utf8mb4 列存进非法 UTF-8）。
@@ -1593,7 +1594,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 		// error_brief 只存状态摘要，不存上游错误体（红线 8：禁 payload 回流元数据）
 		inv.StatusCode = lastStatus
-		attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(lastBody), false, "")
+		r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, "", false, "")
 		finish(invocation.StatusUpstreamError, lastStatus, fmt.Sprintf("upstream status %d after %d attempts", lastStatus, inv.Attempts))
 		c.Data(lastStatus, "application/json", lastBody)
 		return chatDone
@@ -1662,8 +1663,10 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	if stream {
 		capLimit = logCaptureSSELimitBytes
 	}
-	capW = newLogCaptureWriter(origWriter, capLimit, stream, true)
-	c.Writer = capW
+	if logContentEnabled {
+		capW = newLogCaptureWriter(origWriter, capLimit, stream, logContentEnabled)
+		c.Writer = capW
+	}
 	if ch.ThinkingToContent == 1 {
 		ttc = &thinkingToContentWriter{ResponseWriter: c.Writer, stream: stream}
 		c.Writer = ttc
@@ -1698,10 +1701,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		c.Writer = origWriter
 	}
 	rawResp := ""
-	rawUsageResp := ""
 	if capW != nil {
 		rawResp = capW.String()
-		rawUsageResp = capW.UsageString()
 	}
 	if !stream && streamErr != nil && !c.Writer.Written() {
 		r.release(hold.ID)
@@ -1795,29 +1796,26 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			effDisc, srcLabel, holdAmount, actual, unit,
 		)
 	}
-	usageFallback := invocation.ExtractUsageJSON(rawUsageResp, stream)
-	if usageFallback == "" {
-		usageFallback = buildUsageOnlyJSON(u)
-	}
+	usageFallback := buildUsageOnlyJSON(u)
 	if streamErr != nil {
 		if errors.Is(streamErr, errStreamMaxDuration) {
 			inv.UpstreamErrorCode = "stream_max_duration"
 			inv.StatusCode = http.StatusGatewayTimeout
-			attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, rawResp, stream, billingDetail, usageFallback)
+			r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, rawResp, stream, billingDetail, usageFallback)
 			r.Log.Warn("upstream stream exceeded max duration — partial usage billed",
 				"channel", ch.ID, "model", model, "max_duration", ch.EffectiveStreamMaxDuration(cmp.Or(r.streamMaxDuration, StreamMaxDuration)))
 			finish(invocation.StatusUpstreamError, http.StatusGatewayTimeout, "stream exceeded max duration")
 			return chatDone
 		}
 		inv.StatusCode = http.StatusBadGateway
-		attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, rawResp, stream, billingDetail, usageFallback)
+		r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, rawResp, stream, billingDetail, usageFallback)
 		r.Log.Warn("upstream stream ended abnormally — recording as upstream_error",
 			"channel", ch.ID, "model", model, "err", streamErr)
 		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream stream ended abnormally")
 		return chatDone
 	}
 	inv.StatusCode = http.StatusOK
-	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, rawResp, stream, billingDetail, usageFallback)
+	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, rawResp, stream, billingDetail, usageFallback)
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 	return chatDone
 }

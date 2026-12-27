@@ -551,7 +551,7 @@ func (s *Server) v1ListLogs(c *gin.Context) {
 		Select("id").
 		Order("created_at DESC, id DESC").
 		Limit(pageSize).
-		Offset((page - 1) * pageSize).
+		Offset((page-1)*pageSize).
 		Pluck("id", &pageIDs).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "query logs failed")
 		return
@@ -1138,7 +1138,7 @@ func (s *Server) v1LogDetail(c *gin.Context) {
 	upReqContent := inv.UpstreamReqContent
 	billingDetail := inv.BillingDetail
 	if reqContent == "" || respContent == "" || billingDetail == "" || (s.callerIsAdmin(c) && upReqContent == "") {
-		if content, _ := invocation.LoadInvocationContent(ctx, rdb, inv.ID); content != nil {
+		if content, _ := invocation.LoadInvocationContent(ctx, rdb, inv.ID); content != nil && content.RequestID == inv.RequestID {
 			if reqContent == "" {
 				reqContent = content.RequestContent
 			}
@@ -1153,6 +1153,7 @@ func (s *Server) v1LogDetail(c *gin.Context) {
 			}
 		}
 	}
+	reqContent, upReqContent, respContent = s.readDiagnostics(c, &inv, reqContent, upReqContent, respContent)
 	if reqContent != "" {
 		out["request_content"] = reqContent
 	}

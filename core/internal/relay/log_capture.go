@@ -11,11 +11,9 @@ import (
 )
 
 const (
-	logCaptureJSONLimitBytes  = 64 << 10
-	logCaptureSSELimitBytes   = 256 << 10
-	logCaptureUsageLimitBytes = 16 << 10
-	logCaptureLineMaxBytes    = 32 << 10
-	logUpstreamReqReadLimit   = 128 << 10
+	logCaptureJSONLimitBytes = 64 << 10
+	logCaptureSSELimitBytes  = 256 << 10
+	logUpstreamReqReadLimit  = 128 << 10
 )
 
 // logCaptureWriter tees client-facing response bytes into a bounded buffer
@@ -26,8 +24,6 @@ type logCaptureWriter struct {
 	isStream    bool
 	captureBody bool
 	buf         bytes.Buffer
-	usageBuf    bytes.Buffer
-	linePending bytes.Buffer
 }
 
 func newLogCaptureWriter(inner gin.ResponseWriter, limit int, isStream, captureBody bool) *logCaptureWriter {
@@ -42,66 +38,9 @@ func newLogCaptureWriter(inner gin.ResponseWriter, limit int, isStream, captureB
 	}
 }
 
-func lineHasUsageMarker(line []byte) bool {
-	return bytes.Contains(line, []byte(`"usage"`)) ||
-		bytes.Contains(line, []byte(`"usageMetadata"`)) ||
-		bytes.Contains(line, []byte(`"tokenhub_usage"`))
-}
-
-func (w *logCaptureWriter) appendUsageLine(line []byte) {
-	if len(line) == 0 || !lineHasUsageMarker(line) || w.usageBuf.Len() >= logCaptureUsageLimitBytes {
-		return
-	}
-	remain := logCaptureUsageLimitBytes - w.usageBuf.Len()
-	if len(line) > remain {
-		line = line[:remain]
-	}
-	_, _ = w.usageBuf.Write(line)
-	if w.usageBuf.Len() < logCaptureUsageLimitBytes {
-		_ = w.usageBuf.WriteByte('\n')
-	}
-}
-
-func (w *logCaptureWriter) scanUsageLines(b []byte) {
-	for len(b) > 0 {
-		idx := bytes.IndexByte(b, '\n')
-		if idx < 0 {
-			if w.linePending.Len() < logCaptureLineMaxBytes {
-				remain := logCaptureLineMaxBytes - w.linePending.Len()
-				if len(b) > remain {
-					b = b[:remain]
-				}
-				_, _ = w.linePending.Write(b)
-			}
-			return
-		}
-		chunk := b[:idx]
-		if w.linePending.Len() > 0 {
-			if w.linePending.Len() < logCaptureLineMaxBytes {
-				remain := logCaptureLineMaxBytes - w.linePending.Len()
-				if len(chunk) > remain {
-					chunk = chunk[:remain]
-				}
-				_, _ = w.linePending.Write(chunk)
-			}
-			w.appendUsageLine(w.linePending.Bytes())
-			w.linePending.Reset()
-		} else {
-			w.appendUsageLine(chunk)
-		}
-		b = b[idx+1:]
-	}
-}
-
 func (w *logCaptureWriter) capture(b []byte) {
-	if w == nil || len(b) == 0 {
+	if w == nil || !w.captureBody || len(b) == 0 {
 		return
-	}
-	if w.isStream {
-		w.scanUsageLines(b)
-		if !w.captureBody {
-			return
-		}
 	}
 	if w.buf.Len() >= w.limit {
 		return
@@ -134,22 +73,6 @@ func (w *logCaptureWriter) String() string {
 	return w.buf.String()
 }
 
-func (w *logCaptureWriter) UsageString() string {
-	if w == nil {
-		return ""
-	}
-	if !w.isStream {
-		return w.buf.String()
-	}
-	if w.linePending.Len() > 0 && lineHasUsageMarker(w.linePending.Bytes()) {
-		var out bytes.Buffer
-		out.Write(w.usageBuf.Bytes())
-		out.Write(w.linePending.Bytes())
-		return out.String()
-	}
-	return w.usageBuf.String()
-}
-
 func snapshotUpstreamRequestBody(upReq *http.Request) string {
 	if upReq == nil || upReq.GetBody == nil {
 		return ""
@@ -170,7 +93,7 @@ func buildUsageOnlyJSON(u usage) string {
 	cached := u.Cached()
 	reasoning := u.CompletionTokensDetails.ReasoningTokens
 	cw5m, cw1h := u.CacheWrites()
-	if u.PromptTokens == 0 && u.CompletionTokens == 0 && cached == 0 && reasoning == 0 && cw5m == 0 && cw1h == 0 {
+	if !u.Present && u.PromptTokens == 0 && u.CompletionTokens == 0 && cached == 0 && reasoning == 0 && cw5m == 0 && cw1h == 0 {
 		return ""
 	}
 	payload := map[string]any{
@@ -230,7 +153,7 @@ func buildCountUsageJSON(promptTokens, completionTokens int64) string {
 	return string(b)
 }
 
-func attachInvocationContent(
+func (r *Relay) attachInvocationContent(
 	inv *invocation.Invocation,
 	enabled bool,
 	reqContent, upstreamReqContent, respContent string,
@@ -243,16 +166,15 @@ func attachInvocationContent(
 	}
 	fallbackUsage := ""
 	if len(fallbackUsageJSON) > 0 {
-		fallbackUsage = fallbackUsageJSON[0]
+		fallbackUsage = invocation.ExtractUsageJSON(fallbackUsageJSON[0], false)
 	}
 	var reqOut, upReqOut, respOut string
 	if enabled {
 		reqOut = invocation.SanitizeLogContent(reqContent, invocation.DefaultMaxLogContentBytes)
 		upReqOut = invocation.SanitizeLogContent(upstreamReqContent, invocation.DefaultMaxLogContentBytes)
 	}
-	// Always persist the sanitized actual upstream response body in logs.response_content
-	// (default UI view shows only the extracted usage envelope unless toggled to raw response).
-	if respContent != "" {
+	// Explicit opt-in applies equally to requests, responses and error samples.
+	if enabled && respContent != "" {
 		if isStream {
 			respOut = invocation.AggregateSSEResponse(respContent, invocation.DefaultMaxLogContentBytes)
 			if respOut == "" {
@@ -268,6 +190,15 @@ func attachInvocationContent(
 	}
 	if reqOut == "" && upReqOut == "" && respOut == "" && billingDetail == "" {
 		return
+	}
+	if enabled {
+		now := r.Now()
+		reqOut = invocation.SealDiagnostic(r.Keyring, inv.OrgID, inv.RequestID, "request", reqOut, now)
+		upReqOut = invocation.SealDiagnostic(r.Keyring, inv.OrgID, inv.RequestID, "upstream", upReqOut, now)
+		respOut = invocation.SealDiagnostic(r.Keyring, inv.OrgID, inv.RequestID, "response", respOut, now)
+		if respOut == "" {
+			respOut = fallbackUsage
+		}
 	}
 	inv.RequestContent = reqOut
 	inv.ResponseContent = respOut
