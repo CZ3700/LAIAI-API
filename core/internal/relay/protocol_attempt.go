@@ -36,7 +36,12 @@ func (e *protocolEnvelope) prepareAttempt(base map[string]any, ch *Channel, mode
 		}
 		delete(req, "provider")
 		delete(req, "models")
+		_, direct := adapterForChannel(ch).(openaiAdapter)
+		legacy := direct && e.decisions[endpointOf(ch)].profile.Operation == ""
 		for _, name := range []string{"tools", "tool_choice", "parallel_tool_calls", "functions", "function_call", "response_format", "reasoning_effort", "modalities", "audio", "stream_options", "store", "metadata", "previous_response_id", "background", "input", "instructions", "prompt", "conversation", "context_management", "text", "reasoning", "web_search_options"} {
+			if legacy && keepChatDefault(base, req, name) {
+				continue
+			}
 			if v, ok := base[name]; ok {
 				req[name] = v
 			} else {
@@ -45,6 +50,38 @@ func (e *protocolEnvelope) prepareAttempt(base map[string]any, ch *Channel, mode
 		}
 	}
 	return req, changed
+}
+
+// Legacy Chat dialects can omit unsupported opt-ins and supply harmless
+// scalar defaults. A configured channel must stick to its verified profile.
+// Never turn an absent or explicitly disabled control into an enabled one.
+func keepChatDefault(base, merged map[string]any, name string) bool {
+	switch name {
+	case "store", "parallel_tool_calls":
+		_, present := merged[name]
+		return base[name] == true && !present
+	case "reasoning":
+		if base[name] != nil || base["reasoning_effort"] != nil {
+			return false
+		}
+		options, _ := merged[name].(map[string]any)
+		effort := stringValue(options["effort"])
+		switch effort {
+		case "none", "minimal", "low", "medium", "high", "xhigh":
+			merged[name] = map[string]any{"effort": effort}
+			return true
+		}
+	case "stream_options":
+		before, _ := base[name].(map[string]any)
+		options, _ := merged[name].(map[string]any)
+		if v, ok := options["include_obfuscation"].(bool); ok && before["include_obfuscation"] == nil {
+			fields := map[string]any{"include_obfuscation": v}
+			maps.Copy(fields, before)
+			merged[name] = fields
+			return true
+		}
+	}
+	return false
 }
 
 // Re-inspect the final, attempt-local wire semantics after model resolution,

@@ -167,7 +167,10 @@ func (v probeVector) request(p ProtocolProfile) map[string]any {
 }
 
 func (t *probeTarget) build(ctx context.Context, credential string, body map[string]any) (*http.Request, error) {
-	env := protocolEnvelope{operation: t.profile.Operation}
+	env := protocolEnvelope{
+		operation: t.profile.Operation,
+		decisions: map[protocolEndpoint]protocolDecision{endpointOf(t.ch): {profile: t.profile}},
+	}
 	if t.chat || t.profile.Operation == ModeChat {
 		raw, _ := json.Marshal(body)
 		converted, stream, err := responsesToOpenAIRequest(raw)
