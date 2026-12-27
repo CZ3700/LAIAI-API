@@ -80,10 +80,12 @@ type metricSeries struct {
 	phases                                                            [len(phaseNames)]histogram
 }
 type relayMetrics struct {
-	values       sync.Map
-	countersOnly atomic.Bool
-	rejected     [3]atomic.Int64
-	active       atomic.Int64
+	values                               sync.Map
+	countersOnly                         atomic.Bool
+	rejected                             [3]atomic.Int64
+	active                               atomic.Int64
+	requests, clientErrors, serverErrors atomic.Int64
+	missingLogs, missingAttempts         atomic.Int64
 }
 type seriesView struct {
 	metricKey
@@ -156,6 +158,19 @@ func (m *relayMetrics) view() []seriesView {
 }
 
 func (r *Relay) CountersOnly(on bool) { r.metrics.countersOnly.Store(on) }
+
+// BeginIngress counts at entry, including requests that cannot acquire a
+// permit or produce a log. HTTP status and upstream terminal are independent.
+func (r *Relay) BeginIngress() { r.metrics.requests.Add(1) }
+func (r *Relay) EndIngress(status int) {
+	switch {
+	case status >= 500:
+		r.metrics.serverErrors.Add(1)
+	case status >= 400:
+		r.metrics.clientErrors.Add(1)
+	}
+}
+
 func (r *Relay) ObserveRejection(status int) {
 	switch status {
 	case 429:
@@ -169,12 +184,30 @@ func (r *Relay) ObserveRejection(status int) {
 
 // Pull-only snapshot. An unavailable collector never blocks a handler.
 func (r *Relay) Metrics() map[string]any {
-	var drops int64
+	drops := r.metrics.missingLogs.Load()
 	if r.Rec != nil {
-		drops = r.Rec.Dropped()
+		drops += r.Rec.Dropped()
 	}
 	active, queued := r.Entrance.Snapshot()
-	out := map[string]any{"bucket_upper_bounds_us": boundsUs, "series": r.metrics.view(), "attempt_drops": r.Rec.AttemptDrops(), "log_drops": drops, "active": active, "dispatches_in_flight": r.metrics.active.Load(), "queued": queued, "rejected": map[string]int64{"capacity_or_rate": r.metrics.rejected[0].Load(), "unavailable": r.metrics.rejected[1].Load(), "other": r.metrics.rejected[2].Load()}}
+	out := map[string]any{
+		"bucket_upper_bounds_us": boundsUs,
+		"series":                 r.metrics.view(),
+		"attempt_drops":          r.metrics.missingAttempts.Load() + r.Rec.AttemptDrops(),
+		"log_drops":              drops,
+		"active":                 active,
+		"dispatches_in_flight":   r.metrics.active.Load(),
+		"queued":                 queued,
+		"ingress": map[string]int64{
+			"requests":      r.metrics.requests.Load(),
+			"client_errors": r.metrics.clientErrors.Load(),
+			"server_errors": r.metrics.serverErrors.Load(),
+		},
+		"rejected": map[string]int64{
+			"capacity_or_rate": r.metrics.rejected[0].Load(),
+			"unavailable":      r.metrics.rejected[1].Load(),
+			"other":            r.metrics.rejected[2].Load(),
+		},
+	}
 	if b := r.feedback.Load(); b != nil {
 		out["adaptive"] = map[string]any{"mode": b.mode, "shadow_compared": b.compared.Load(), "shadow_different": b.different.Load(), "plan_miss": b.stale.Load(), "chosen": b.chose.Load(), "dropped": b.dropped.Load()}
 	}

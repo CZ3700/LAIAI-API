@@ -25,21 +25,44 @@ func ingressClass(c *gin.Context) string {
 	}
 }
 
+// Count new calls, including failed handshakes, but never count polling,
+// downloads, control operations or a model directory read as a new call.
+func invocationIngress(c *gin.Context, class string) bool {
+	if c.Request.Method != http.MethodPost {
+		return class == "ws"
+	}
+	switch c.FullPath() {
+	case "/v1/responses/:id/cancel", "/mj/task/list-by-condition", "/api", "/v1/plugin/:rid/assets":
+		return false
+	}
+	return true
+}
+
 func maxInflightMiddleware(r *relay.Relay) gin.HandlerFunc {
-	if r == nil || r.Entrance == nil {
+	if r == nil {
 		return nil
 	}
 	return func(c *gin.Context) {
-		release, ok := r.EnterRequest(c, ingressClass(c))
-		if !ok {
-			r.ObserveRejection(429)
-			c.Header("Retry-After", "1")
-			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": gin.H{"message": "server busy: max inflight requests exceeded", "type": "rate_limit_error"}})
-			return
+		class := ingressClass(c)
+		status := http.StatusInternalServerError // Gin recovery is outside this handler.
+		if invocationIngress(c, class) {
+			r.BeginIngress()
+			defer func() { r.EndIngress(status) }()
 		}
-		defer release()
+		if r.Entrance != nil {
+			release, ok := r.EnterRequest(c, class)
+			if !ok {
+				status = http.StatusTooManyRequests
+				r.ObserveRejection(status)
+				c.Header("Retry-After", "1")
+				c.AbortWithStatusJSON(status, gin.H{"error": gin.H{"message": "server busy: max inflight requests exceeded", "type": "rate_limit_error"}})
+				return
+			}
+			defer release()
+		}
 		c.Next()
-		if status := c.Writer.Status(); status == 429 || status == 503 {
+		status = c.Writer.Status()
+		if status == 429 || status == 503 {
 			r.ObserveRejection(status)
 		}
 	}

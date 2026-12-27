@@ -253,7 +253,9 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 			r.observe(ch.ID, false)
 		}
 	}
-	if r.Rec != nil {
+	if r.Rec == nil {
+		r.metrics.missingLogs.Add(1)
+	} else {
 		rtPrompt := sess.total.TextInput + sess.total.AudioInput
 		rtCompletion := sess.total.TextOutput + sess.total.AudioOutput
 		rtUsagePayload := map[string]any{

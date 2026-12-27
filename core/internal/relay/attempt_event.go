@@ -268,6 +268,9 @@ func (t *attemptTrace) release() {
 				t.metrics.active.Add(-1)
 			}
 			t.metrics.record(*a)
+			if t.recorder == nil && !t.metrics.countersOnly.Load() {
+				t.metrics.missingAttempts.Add(1)
+			}
 		}
 		if t.feedback != nil {
 			t.feedback.record(observedFact(t.clock(), t.key, *a))

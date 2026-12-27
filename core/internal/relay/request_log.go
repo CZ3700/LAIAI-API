@@ -39,7 +39,17 @@ func (l *requestLog) finish(status string, code int, brief string) {
 	l.r.finishForward(l.c, inv, status, code)
 	inv.Status, inv.StatusCode, inv.ErrorBrief = status, code, brief
 	inv.DurationMs = int(l.r.Now().Sub(l.start).Milliseconds())
-	l.r.Rec.Record(inv)
+	l.r.recordInvocation(inv)
+}
+
+// Account for an unavailable sink at the same ownership boundary as a
+// normal enqueue. Authentication failures have no aggregate to lose.
+func (r *Relay) recordInvocation(inv *invocation.Invocation) {
+	if r.Rec == nil {
+		r.metrics.missingLogs.Add(1)
+		return
+	}
+	r.Rec.Record(inv)
 }
 
 // Only authenticated HTTP failures that have not already settled. Do not
