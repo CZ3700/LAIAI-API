@@ -25,6 +25,10 @@ python3 -B scripts/relay-conformance/benchmark_gate.py --self-test
 
 [mj-proxy 创建与首次查询](midjourney/README.md)包含 17 个场景。新旧入口、上游受理证据、首次查询和两种身份的结果分别记录。核对拒绝与待确认时保留上游实际派发次数。
 
+## 进程扩展长尾
+
+[双流进程对照](adapters/README.md)固定 1,000 轮，每轮两个独立进程各 500 次变换。保留超预算中断和启动失败。
+
 ## 历史行为
 
 [原始断言对照](history/README.md)在两套独立临时库中使用旧版 798 项清单复核。按原断言、旧常量预热和已移除的内部接口分别报告。成功采集不等于兼容性通过。
