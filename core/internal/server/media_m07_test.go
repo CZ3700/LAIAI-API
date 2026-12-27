@@ -22,7 +22,7 @@ type mediaAssetRig struct {
 	backing                                             *httptest.Server
 	groups, assets, creates, deletes                    atomic.Int64
 	failDeletion, failSecond, dropResponse, failedQuery atomic.Bool
-	consumeUnknown, decline                             atomic.Bool
+	consumeUnknown, decline, dropGroup                  atomic.Bool
 	version                                             atomic.Int64
 	seen                                                sync.Map
 	refs                                                sync.Map
@@ -49,7 +49,17 @@ func setupAssetRig(t *testing.T) *mediaAssetRig {
 		}
 		switch req.URL.Query().Get("Action") {
 		case "CreateAssetGroup":
-			fmt.Fprintf(w, `{"Result":{"Id":"group-%d"}}`, r.groups.Add(1))
+			n := r.groups.Add(1)
+			if r.dropGroup.Swap(false) {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_ = conn.Close()
+				return
+			}
+			fmt.Fprintf(w, `{"Result":{"Id":"group-%d"}}`, n)
 		case "CreateAsset":
 			n := r.assets.Add(1)
 			url, _ := body["URL"].(string)

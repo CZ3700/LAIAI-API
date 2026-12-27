@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS task_runs (
     unknown_status_hash varchar(64) NOT NULL DEFAULT '',
     unknown_status_count integer NOT NULL DEFAULT 0,
     admitted boolean NOT NULL DEFAULT FALSE,
+    asset_reuse_disabled boolean NOT NULL DEFAULT FALSE,
     callback_enc text NOT NULL DEFAULT '',
     route_enc text NOT NULL DEFAULT '',
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),

@@ -70,7 +70,7 @@ func (s *Service) terminalTx(tx *gorm.DB, t *Task, r *taskRun, status, source st
 			return err
 		}
 	}
-	if t.terminalReason != "remote_unknown" {
+	if t.terminalReason != "remote_unknown" && t.terminalReason != "asset_confirmation_pending" {
 		if err := tx.Exec(`UPDATE task_asset_refs SET released_at=clock_timestamp() WHERE task_id=? AND released_at IS NULL`, t.TaskID).Error; err != nil {
 			return err
 		}
@@ -82,6 +82,18 @@ func (s *Service) terminalTx(tx *gorm.DB, t *Task, r *taskRun, status, source st
 	}
 	updates := clearLease()
 	updates["retain_until"] = gorm.Expr("clock_timestamp()+interval '24 hours'")
+	// Before the first POST, capacity refusal permits a later keyed retry.
+	// Release only the key, atomically with the existing hold/quota release;
+	// any generation intent or actual media-side effect retains its evidence.
+	if t.terminalReason == "admission_limited" && r.IdempotencyKey != nil && r.Phase == phaseReserved && r.Stage == 1 && r.Attempt == 0 {
+		effects, err := assetDispatches(tx, t.TaskID)
+		if err != nil {
+			return err
+		}
+		if !effects.Unknown && !effects.Accepted {
+			updates["idempotency_key"] = gorm.Expr("CASE WHEN NOT EXISTS(SELECT 1 FROM task_steps WHERE task_id=?) THEN NULL ELSE idempotency_key END", t.TaskID)
+		}
+	}
 	if err := advanceRun(tx, r, phaseTerminal, t.terminalReason, updates); err != nil {
 		return err
 	}
@@ -136,10 +148,10 @@ func (s *Service) sweepVersioned(ctx context.Context) {
 	db.Exec(`WITH expired AS (
         SELECT r.task_id FROM task_runs r WHERE r.phase='reserved' AND r.stage=1
           AND r.bind_deadline<=clock_timestamp() AND r.lease_until<=clock_timestamp()
+          AND (r.retain_until IS NULL OR r.retain_until<=clock_timestamp())
           AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.task_id=r.task_id)
           AND NOT EXISTS(SELECT 1 FROM task_steps s WHERE s.task_id=r.task_id)
-          AND NOT EXISTS(SELECT 1 FROM task_asset_refs a JOIN asset_claims c ON c.id=a.claim_id
-              WHERE a.task_id=r.task_id AND c.state IN ('dispatching','confirming'))
+          AND NOT EXISTS(SELECT 1 FROM asset_claims c WHERE c.dispatch_task_id=r.task_id AND c.state IN ('dispatching','confirming'))
         ORDER BY r.bind_deadline LIMIT 100 FOR UPDATE OF r SKIP LOCKED
     ) DELETE FROM task_runs r USING expired e WHERE r.task_id=e.task_id`)
 	// Erasure is a conditional key release, not a deletion of the job or its audit.
@@ -149,6 +161,7 @@ func (s *Service) sweepVersioned(ctx context.Context) {
         WHERE t.workflow_version=2 AND t.status IN ('failed','cancelled','succeeded')
           AND r.phase='terminal' AND r.retain_until<=clock_timestamp() AND r.idempotency_key IS NOT NULL
           AND r.reason_code<>'remote_unknown'
+          AND NOT EXISTS(SELECT 1 FROM asset_claims c WHERE c.dispatch_task_id=r.task_id AND c.state IN ('dispatching','confirming'))
           AND NOT EXISTS(SELECT 1 FROM task_steps s WHERE s.task_id=t.task_id AND s.confirmation IN ('intent','unknown'))
           AND NOT EXISTS(SELECT 1 FROM task_vendor_events v WHERE v.task_id=t.task_id AND v.disposition IN ('pending','conflict'))
         ORDER BY r.retain_until,r.task_id LIMIT 100 FOR UPDATE OF t,r SKIP LOCKED

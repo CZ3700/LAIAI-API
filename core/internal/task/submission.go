@@ -46,7 +46,7 @@ type taskRun struct {
 	PollCount                       int
 	UnknownStatusHash               string
 	UnknownStatusCount              int
-	Admitted                        bool
+	Admitted, AssetReuseDisabled    bool
 	CallbackEnc, RouteEnc           string
 }
 type taskStep struct {
@@ -122,6 +122,9 @@ func (s *Service) readSubmission(ctx context.Context, r *taskRun) (*Task, error)
 	if err := s.loadRun(ctx, &t); err != nil {
 		return nil, err
 	}
+	if t.ReasonCode == "asset_confirmation_pending" {
+		return nil, errUnavailable
+	}
 	if t.ReasonCode == "upstream_conflict" {
 		return nil, errRemoteConflict
 	}
@@ -184,8 +187,13 @@ func (s *Service) claimSubmission(ctx context.Context, in SubmitInput, p mediaPo
 	retry := time.NewTicker(20 * time.Millisecond)
 	defer retry.Stop()
 	for {
-		var r taskRun
-		err := db.Where("org_id=? AND api_key_id=? AND action=? AND idempotency_key=?", in.OrgID, in.APIKeyID, in.Action, key).Take(&r).Error
+		type Reservation taskRun
+		var snapshot struct {
+			Reservation `gorm:"embedded"`
+			Expired     bool
+		}
+		err := db.Table("task_runs").Select("task_runs.*,lease_until<=clock_timestamp() AS expired").Where("org_id=? AND api_key_id=? AND action=? AND idempotency_key=?", in.OrgID, in.APIKeyID, in.Action, key).Take(&snapshot).Error
+		r := taskRun(snapshot.Reservation)
 		if errors.Is(err, gorm.ErrRecordNotFound) && !enabled {
 			return nil, nil, errIdempotencyDisabled
 		}
@@ -202,15 +210,29 @@ func (s *Service) claimSubmission(ctx context.Context, in SubmitInput, p mediaPo
 			}
 			return nil, existing, err
 		}
+		// An expired generation lease is not permission to repeat an
+		// unacknowledged group or upload. Check again under the takeover CAS.
+		if r.ReasonCode == "asset_confirmation_pending" || snapshot.Expired {
+			effects, err := assetDispatches(db, r.TaskID)
+			if err != nil || effects.Unknown {
+				return nil, nil, errUnavailable
+			}
+		}
 		// Recover a pre-dispatch process loss on explicit resubmission only.
 		// A row coupled to a task already owns a hold and must not be recreated.
-		if enabled {
+		if enabled && snapshot.Expired {
 			var taken taskRun
-			res := db.Raw(`UPDATE task_runs SET lease_owner=?,lease_epoch=lease_epoch+1,
+			res := db.Raw(`WITH candidate AS MATERIALIZED (
+                SELECT task_id FROM task_runs WHERE task_id=? AND phase='reserved'
+                  AND lease_until<=clock_timestamp() AND bind_deadline>clock_timestamp()
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE task_runs r SET lease_owner=?,lease_epoch=lease_epoch+1,reason_code='',
                 lease_until=clock_timestamp()+interval '3 minutes',revision=revision+1
-                WHERE task_id=? AND phase='reserved' AND lease_until<clock_timestamp()
-                AND bind_deadline>clock_timestamp() AND NOT EXISTS (SELECT 1 FROM tasks WHERE task_id=?)
-                RETURNING *`, randHex(16), r.TaskID, r.TaskID).Scan(&taken)
+            FROM candidate w WHERE w.task_id=r.task_id
+              AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.task_id=r.task_id)
+              AND NOT EXISTS(SELECT 1 FROM asset_claims c WHERE c.dispatch_task_id=r.task_id AND c.state IN ('dispatching','confirming'))
+            RETURNING r.*`, r.TaskID, randHex(16)).Scan(&taken)
 			if res.Error != nil {
 				return nil, nil, errUnavailable
 			}
@@ -236,10 +258,48 @@ func (s *Service) abandonReservation(r *taskRun) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	// Neither a committed hold nor a durable intent may be discarded here.
-	ownedReservation(s.DB.WithContext(ctx), r).
-		Where("NOT EXISTS(SELECT 1 FROM tasks WHERE task_id=?) AND NOT EXISTS(SELECT 1 FROM task_steps WHERE task_id=?)", r.TaskID, r.TaskID).
-		Delete(&taskRun{})
+	// The owner's row lock fences any concurrent asset dispatch. Preserve
+	// the exact task ID and its pinned reuse mode for a safe, keyed resume.
+	_ = s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var current taskRun
+		locked := ownedReservation(tx, r).Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("NOT EXISTS(SELECT 1 FROM tasks WHERE task_id=?) AND NOT EXISTS(SELECT 1 FROM task_steps WHERE task_id=?)", r.TaskID, r.TaskID)
+		if err := locked.Take(&current).Error; err != nil {
+			return err
+		}
+		effects, err := assetDispatches(tx, r.TaskID)
+		if err != nil {
+			return err
+		}
+		if effects.Unknown || current.IdempotencyKey != nil && effects.Accepted {
+			reason := "asset_retry_pending"
+			if effects.Unknown {
+				reason = "asset_confirmation_pending"
+			}
+			return requireChange(ownedReservation(tx, r).Updates(map[string]any{"reason_code": reason, "lease_until": gorm.Expr("clock_timestamp()"), "retain_until": gorm.Expr("clock_timestamp()+interval '24 hours'")}))
+		}
+		return ownedReservation(tx, r).Delete(&taskRun{}).Error
+	})
+}
+
+type assetEffects struct{ Unknown, Accepted bool }
+
+func assetDispatches(tx *gorm.DB, id string) (assetEffects, error) {
+	var effects assetEffects
+	err := tx.Raw(`SELECT COALESCE(bool_or(c.state IN ('dispatching','confirming')),false) AS unknown,
+        COALESCE(bool_or(c.state IN ('ready','checking')),false) AS accepted
+    FROM asset_claims c WHERE c.dispatch_task_id=?`, id).Scan(&effects).Error
+	return effects, err
+}
+
+func (s *Service) unconfirmedAsset(r *taskRun) bool {
+	if r == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	effects, err := assetDispatches(s.DB.WithContext(ctx), r.TaskID)
+	return err != nil || effects.Unknown
 }
 
 func (s *Service) attachReservation(tx *gorm.DB, t *Task) error {
@@ -660,6 +720,9 @@ func (s *Service) prepareClaim(ctx context.Context, in SubmitInput) (mediaPolicy
 	r, previous, err := s.claimSubmission(ctx, in, p)
 	if err != nil || previous != nil {
 		return p, nil, previous, err
+	}
+	if r != nil && !r.Admitted {
+		r.AssetReuseDisabled = p.DisableAssetReuse
 	}
 	if err := s.checkCreateWindow(ctx, in, r, cfg.CreateRPM); err != nil {
 		s.abandonReservation(r)

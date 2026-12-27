@@ -144,8 +144,10 @@ func (c *assetConversion) dispatch(ctx context.Context, row *assetClaim, t Media
 		if err := c.lockOwner(tx); err != nil {
 			return err
 		}
+		// Persist the task that owns this POST alongside the intent. Shared
+		// consumers acquire a ready reference without inheriting this intent.
 		return assetChanged(ownedAsset(tx, row).Where("state='reserved'").
-			Updates(map[string]any{"state": "dispatching", "dispatch_id": row.DispatchID}))
+			Updates(map[string]any{"state": "dispatching", "dispatch_id": row.DispatchID, "dispatch_task_id": c.opts.TaskID}))
 	})
 	if err != nil {
 		return err
@@ -168,7 +170,7 @@ func (c *assetConversion) dispatch(ctx context.Context, row *assetClaim, t Media
 	if state != "checking" {
 		updates["lease_until"] = nil
 	}
-	res := ownedAsset(c.db.WithContext(backfill), row).Where("state='dispatching' AND dispatch_id=?", row.DispatchID).Updates(updates)
+	res := ownedAsset(c.db.WithContext(backfill), row).Where("state='dispatching' AND dispatch_id=? AND dispatch_task_id=?", row.DispatchID, c.opts.TaskID).Updates(updates)
 	if err := assetChanged(res); err != nil {
 		return errAssetUnknown
 	}

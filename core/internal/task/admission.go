@@ -170,7 +170,7 @@ func (s *Service) checkCreateWindow(ctx context.Context, in SubmitInput, run *ta
 		}
 		rpm = cap
 	}
-	if run == nil {
+	if s.DB.Dialector.Name() != "postgres" {
 		return nil
 	}
 	// Redis can be unavailable or local-only. PG is the shared backstop. Updating
@@ -196,9 +196,12 @@ func (s *Service) checkCreateWindow(ctx context.Context, in SubmitInput, run *ta
 				return errCreateWindow
 			}
 		}
-		return requireChange(ownedReservation(tx, run).Update("admitted", true))
+		if run == nil {
+			return nil
+		}
+		return requireChange(ownedReservation(tx, run).Updates(map[string]any{"admitted": true, "asset_reuse_disabled": run.AssetReuseDisabled}))
 	})
-	if err == nil {
+	if err == nil && run != nil {
 		run.Admitted = true
 	}
 	return err

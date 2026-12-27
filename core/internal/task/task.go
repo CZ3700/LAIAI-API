@@ -472,6 +472,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	convCache := make(map[assetConvertKey]assetConvertResult, 2)
 	currentConvertedIn, assetConvertDetail, acErr := s.convertAssetsForAttempt(assetContext(ctx, run, policy, ch, credential), attempt0Base, fwd, convCache)
 	if acErr != nil {
+		if s.unconfirmedAsset(run) {
+			return nil, errUnavailable
+		}
 		return nil, acErr
 	}
 
@@ -641,6 +644,11 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 			}
 			candIn, candDetail, acErr := s.convertAssetsForAttempt(assetContext(ctx, t.run, policy, ch, credential), next.input, fwd, convCache)
 			if acErr != nil {
+				if s.unconfirmedAsset(t.run) {
+					t.terminalReason = "asset_confirmation_pending"
+					s.abortSubmit(t, t.terminalReason)
+					return nil, errUnavailable
+				}
 				relay.MarkAttemptFailed(ch, tried, failedSubs)
 				lastErr = acErr
 				continue
@@ -746,6 +754,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	}
 	if lastErr == nil {
 		lastErr = relay.ErrNoChannel
+	}
+	if errors.Is(lastErr, ErrConcurrencyLimit) || errors.Is(lastErr, errCreateWindow) {
+		t.terminalReason = "admission_limited"
 	}
 	s.abortSubmit(t, fmt.Sprintf("submit failed after %d channel(s): %s", len(tried), summarizeSubmitErr(lastErr)))
 	return nil, lastErr

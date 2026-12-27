@@ -17,6 +17,9 @@ CREATE TABLE IF NOT EXISTS asset_claims (
     mapping_id bigint,
     state varchar(24) NOT NULL CHECK (state IN ('reserved','dispatching','confirming','checking','ready','rejected','deleting','delete_pending','deleted')),
     dispatch_id varchar(64) NOT NULL DEFAULT '',
+    -- Set with the intent, before the HTTP send, and retain for audit after
+    -- detached reservations expire. Ready references have their own lifetime.
+    dispatch_task_id varchar(128) NOT NULL DEFAULT '',
     reason_code varchar(48) NOT NULL DEFAULT '',
     lease_epoch bigint NOT NULL DEFAULT 1,
     lease_until timestamptz,
@@ -32,6 +35,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS uk_asset_remote ON asset_claims(target_scope,k
 CREATE INDEX IF NOT EXISTS idx_asset_collect ON asset_claims(next_due,expires_at,id)
     WHERE kind='asset' AND state IN ('ready','delete_pending','deleting');
 CREATE UNIQUE INDEX IF NOT EXISTS uk_asset_mapping ON asset_claims(mapping_id) WHERE mapping_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_asset_dispatch_task ON asset_claims(dispatch_task_id)
+    WHERE dispatch_task_id<>'';
 CREATE TABLE IF NOT EXISTS task_asset_refs (
     task_id varchar(128) NOT NULL REFERENCES task_runs(task_id) ON DELETE CASCADE,
     claim_id bigint NOT NULL REFERENCES asset_claims(id),
