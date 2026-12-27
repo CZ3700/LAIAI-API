@@ -17,4 +17,14 @@ python3 -B "$D/join.py" "${args[@]}" --verify
 - [Midjourney](../midjourney/README.md)使用 `mj`。两个参考标签分别与候选的默认和显式配置比较。候选侧复用同一份观察，不能累加为四份独立样本。
 - [Suno](../native-tasks/README.md)的两种动作各包含一次未确认建单，保留原判定，不纳入交付通过率。
 
+同时具备 [61 号渠道](../choice/README.md)的同版记录时，可保留原报告，再以 `workflows-$TAG`、`suno-$TAG`、`choice-$TAG` 三个目录复算。扩展结果写入 `observations-$TAG`，不会更改初始报告。
+
+```sh
+args=(--evidence "$A" --tag "$TAG" --candidate "$REV")
+python3 -B "$D/expand.py" "${args[@]}"
+python3 -B "$D/expand.py" "${args[@]}" --verify
+```
+
+只在两端、两种模式都观测到实际外发时补记编号 61。`choice.sequence` 和 `choice.isolated` 共享一组测试内容，各自计算。识别错误输入是通过条件之一，未派发按未满足保留。不能将编号总数解释为通过数。
+
 `operations.tsv` 按编号列出操作和样本内的结果，未纳入项附原因。`pairs.tsv` 对照同一场景的逐项结果。`report.json` 分组统计双方满足、仅候选满足、仅参考满足及均未满足，并记录输入摘要。全程使用各套实验自身的成功条件，拒绝场景满足预期也可通过。`partial`、`pending`、`unconfirmed`、`status_missing` 等不能视为核验成功。报告验证成功表示可复算。不同配置、相同请求的重复对照、有意拒绝与完整交付不合成单一比率。
