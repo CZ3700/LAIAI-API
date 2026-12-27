@@ -153,6 +153,80 @@ func TestR01RoutingMaintenanceKeepsDisabledGroup(t *testing.T) {
 	}
 }
 
+func TestR01RoutingMaintenanceUsesEffectiveRelations(t *testing.T) {
+	db := routingMaintenanceDB(t)
+	for _, statement := range []string{
+		`INSERT INTO channel_configs(id,name) VALUES (9711,'old-target')`,
+		`INSERT INTO channels(id,name,provider,base_url,models,user_groups_csv,config_json,sub_channels_json)
+		  VALUES (9701,'current','openai','https://one.invalid','disabled,removed','partner','{"sub_channels":[]}','[9711]'),
+		         (9702,'legacy','openai','https://two.invalid','fresh,fresh','','{}','[]'),
+		         (9703,'bounded','openai','https://three.invalid','live,deleted','fallback','{}','[]')`,
+		`INSERT INTO channel_models(channel_id,model,enabled,weight_override)
+		  VALUES (9701,'disabled',0,17),(9703,'live',1,19)`,
+		`INSERT INTO channel_groups(channel_id,group_name,status,priority_override)
+		  VALUES (9703,'keep',0,7)`,
+		`INSERT INTO ext_settings(name,value) VALUES ('v1_channel_meta_json',
+		  '{"9701":{"user_groups":["default"],"config":{"sub_channels":[9711]}},
+		    "9702":{"user_groups":["legacy"],"config":{"sub_channels":[9711]}}}')`,
+	} {
+		if err := db.Exec(statement).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for round := 0; round <= 2; round++ {
+		if round > 0 {
+			if err := RunRoutingMaintenance(t.Context(), db); err != nil {
+				t.Fatal(err)
+			}
+		}
+		models, err := loadActivePublicChannelModelsTx(db)
+		if err != nil || models["disabled"] || models["removed"] || models["deleted"] || !models["fresh"] || !models["live"] {
+			t.Errorf("round %d: model relation precedence changed: %v err=%v", round, models, err)
+		}
+		if round == 0 {
+			continue
+		}
+		for _, check := range []struct {
+			name, table, predicate string
+			want                   int64
+		}{
+			{"CSV before settings", "channel_groups", "channel_id=9701 AND group_name='partner' AND status=1", 1},
+			{"old group stays absent", "channel_groups", "channel_id=9701 AND group_name='default'", 0},
+			{"explicit empty children", "channel_sub_targets", "channel_id=9701", 0},
+			{"disabled override retained", "channel_models", "channel_id=9701 AND model='disabled' AND enabled=0 AND weight_override=17", 1},
+			{"absent stays absent", "channel_models", "channel_id IN (9701,9703) AND model IN ('removed','deleted')", 0},
+			{"legacy model still imported", "channel_models", "channel_id=9702 AND model='fresh' AND enabled=1", 1},
+			{"legacy group still imported", "channel_groups", "channel_id=9702 AND group_name='legacy' AND status=1", 1},
+			{"legacy child still imported", "channel_sub_targets", "channel_id=9702 AND config_id=9711", 1},
+			{"disabled group retained", "channel_groups", "channel_id=9703 AND group_name='keep' AND status=0 AND priority_override=7", 1},
+			{"no alternate group", "channel_groups", "channel_id=9703 AND group_name!='keep'", 0},
+		} {
+			var got int64
+			if err := db.Table(check.table).Where(check.predicate).Count(&got).Error; err != nil || got != check.want {
+				t.Errorf("round %d %s: got %d want %d err=%v", round, check.name, got, check.want, err)
+			}
+		}
+	}
+}
+
+func TestR01RoutingMaintenanceInvalidLegacyMetadata(t *testing.T) {
+	db := routingMaintenanceDB(t)
+	if err := db.Exec(`INSERT INTO ext_settings(name,value) VALUES ('v1_channel_meta_json','{"1":{"user_groups":"private-sample"}}')`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`UPDATE group_ratios SET display_name='' WHERE name='default'`).Error; err != nil {
+		t.Fatal(err)
+	}
+	err := RunRoutingMaintenance(t.Context(), db)
+	if err == nil || strings.Contains(err.Error(), "private-sample") {
+		t.Fatal("malformed channel metadata must abort without reporting its value")
+	}
+	var group ServiceGroup
+	if err := db.First(&group, "name = ?", "default").Error; err != nil || group.DisplayName != "" {
+		t.Fatal("metadata failure committed an earlier write")
+	}
+}
+
 func TestR01RoutingMaintenanceReservesExistingIDs(t *testing.T) {
 	db := routingMaintenanceDB(t)
 	if err := db.Exec(`INSERT INTO model_rule_bindings (model,uid,mid) VALUES
@@ -191,6 +265,9 @@ func TestR01RoutingMaintenanceRejectsAmbiguousMID(t *testing.T) {
 	s := &Server{db: db}
 	if err := s.updateV1ModelExt(db, "orphan", func(ext *v1ModelExt) { ext.Mid = "300071" }); err != nil {
 		t.Fatal(err)
+	}
+	if preview, err := InspectRoutingMaintenance(t.Context(), db); err != nil || !preview.Blocked() || preview.MIDConflicts != 1 {
+		t.Fatalf("missed legacy MID conflict: %+v err=%v", preview, err)
 	}
 	if err := RunRoutingMaintenance(t.Context(), db); err == nil || !strings.Contains(err.Error(), "legacy MID conflict") {
 		t.Fatalf("expected explicit legacy conflict, got %v", err)

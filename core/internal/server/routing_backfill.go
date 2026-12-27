@@ -243,21 +243,25 @@ func loadActivePublicChannelModelsTx(tx *gorm.DB) (map[string]bool, error) {
 	for _, ch := range channels {
 		chIDs = append(chIDs, ch.ID)
 	}
-	cmByChannel := make(map[uint64][]string, len(channels))
+	normalized := make(map[uint64]bool, len(channels))
 	var cmRows []relay.ChannelModelMeta
-	if err := tx.Table("channel_models").Select("channel_id, model").Where("enabled = 1 AND channel_id IN ?", chIDs).Find(&cmRows).Error; err == nil {
-		for _, cm := range cmRows {
-			if m := strings.TrimSpace(cm.Model); m != "" {
-				cmByChannel[cm.ChannelID] = append(cmByChannel[cm.ChannelID], m)
-			}
+	if err := tx.Table("channel_models").Select("channel_id, model, enabled").
+		Where("channel_id IN ?", chIDs).Find(&cmRows).Error; err != nil && (tx.Dialector.Name() != "sqlite" || !isMissingSchemaErr(err)) {
+		return nil, fmt.Errorf("load public channel model states: %w", err)
+	}
+	for _, cm := range cmRows {
+		normalized[cm.ChannelID] = true
+		if m := strings.TrimSpace(cm.Model); cm.Enabled == 1 && m != "" {
+			out[m] = true
 		}
 	}
 	for _, ch := range channels {
-		models := cmByChannel[ch.ID]
-		if len(models) == 0 {
-			models = splitCSVUnique(ch.Models)
+		// The routing index uses the CSV only if there are no relation
+		// rows at all. A fully disabled set is an explicit decision.
+		if normalized[ch.ID] {
+			continue
 		}
-		for _, m := range models {
+		for _, m := range legacyChannelModels(ch.Models) {
 			out[m] = true
 		}
 	}
@@ -303,6 +307,94 @@ func RunRoutingMaintenance(ctx context.Context, db *gorm.DB) error {
 	})
 }
 
+// Only the absence of a relation set permits legacy fallback. Counting
+// enabled rows would silently restore disabled groups, models or targets.
+func channelsWithRelations(tx *gorm.DB, table string) (map[uint64]bool, error) {
+	return routingIDSet(tx, table, "channel_id")
+}
+
+func routingIDSet(tx *gorm.DB, table, column string) (map[uint64]bool, error) {
+	var ids []uint64
+	if err := tx.Table(table).Distinct(column).Pluck(column, &ids).Error; err != nil {
+		if tx.Dialector.Name() == "sqlite" && isMissingSchemaErr(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("load %s membership: %w", table, err)
+	}
+	set := make(map[uint64]bool, len(ids))
+	for _, id := range ids {
+		set[id] = true
+	}
+	return set, nil
+}
+
+func legacyChannelGroups(ch relay.Channel, meta v1ChannelMeta) []string {
+	if direct := splitCSVUnique(ch.UserGroupsCSV); len(direct) > 0 {
+		return direct
+	}
+	if old := normalizeGroupList(meta.UserGroups); len(old) > 0 {
+		return old
+	}
+	return []string{"default"}
+}
+
+func legacyChannelModels(raw string) []string {
+	var names []string
+	seen := make(map[string]bool)
+	for part := range strings.SplitSeq(raw, ",") {
+		if name := strings.TrimSpace(part); name != "" && !seen[name] {
+			names = append(names, name)
+			seen[name] = true
+		}
+	}
+	return names
+}
+
+func legacyChannelTargets(ch relay.Channel, meta v1ChannelMeta) ([]uint64, error) {
+	for _, source := range []string{ch.ConfigJSON, string(meta.Config), ch.SubChannelsJSON} {
+		raw := strings.TrimSpace(source)
+		if raw == "" || raw == "null" {
+			continue
+		}
+		if raw[0] == '{' {
+			var config struct {
+				Targets json.RawMessage `json:"sub_channels"`
+			}
+			if json.Unmarshal([]byte(raw), &config) != nil {
+				return nil, errChannelConfig
+			}
+			if config.Targets == nil {
+				continue
+			}
+			raw = string(config.Targets)
+		}
+		var ids []uint64
+		if json.Unmarshal([]byte(raw), &ids) != nil {
+			return nil, errChannelConfig
+		}
+		// An explicit [] or null must not revive a previous configuration.
+		return compactUintIDs(ids), nil
+	}
+	return nil, nil
+}
+
+// A partial decode could silently activate defaults for the remaining rows.
+func routingMaintenanceMeta[K comparable, V any](db *gorm.DB, key string) (map[K]V, error) {
+	var raw string
+	if err := db.Table("ext_settings").Select("value").Where("name = ?", key).
+		Scan(&raw).Error; err != nil {
+		if db.Dialector.Name() == "sqlite" && isMissingSchemaErr(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read legacy routing metadata %s: %w", key, err)
+	}
+	var meta map[K]V
+	if strings.TrimSpace(raw) != "" && json.Unmarshal([]byte(raw), &meta) != nil {
+		return nil, fmt.Errorf("invalid legacy routing metadata %s", key)
+	}
+	return meta, nil
+}
+
 func (s *Server) nextModelUID(ctx context.Context, tx *gorm.DB) uint64 {
 	var maxUID uint64
 	if err := tx.WithContext(ctx).Table("model_rule_bindings").Select("COALESCE(MAX(uid), 0)").Scan(&maxUID).Error; err != nil {
@@ -335,67 +427,45 @@ func (s *Server) EnsureRoutingNormalizedBackfill(ctx context.Context) error {
 	}
 
 	// 2. Backfill channels extended columns, channel_groups, channel_models, and channel_sub_targets.
-	metaMap := s.loadV1ChannelMetaMap()
+	metaMap, err := routingMaintenanceMeta[uint64, v1ChannelMeta](db, v1SettingChannelMeta)
+	if err != nil {
+		return err
+	}
 	var channels []relay.Channel
 	if err := db.Order("id ASC").Find(&channels).Error; err != nil {
 		if !isMissingSchemaErr(err) {
 			return fmt.Errorf("load channels for backfill: %w", err)
 		}
 	} else if len(channels) > 0 {
-		existingGroups := make(map[uint64]int)
-		var grpCounts []struct {
-			ChannelID uint64 `gorm:"column:channel_id"`
-			Cnt       int    `gorm:"column:cnt"`
+		existingGroups, err := channelsWithRelations(db, "channel_groups")
+		if err != nil {
+			return err
 		}
-		groupsTableOK := true
-		if err := db.Table("channel_groups").Select("channel_id, COUNT(*) AS cnt").Group("channel_id").Scan(&grpCounts).Error; err != nil {
-			if isMissingSchemaErr(err) {
-				groupsTableOK = false
-			} else {
-				return fmt.Errorf("count channel_groups: %w", err)
-			}
-		} else {
-			for _, row := range grpCounts {
-				existingGroups[row.ChannelID] = row.Cnt
-			}
+		existingModels, err := channelsWithRelations(db, "channel_models")
+		if err != nil {
+			return err
 		}
-
-		existingSubTargets := make(map[uint64]int)
-		var subCounts []struct {
-			ChannelID uint64 `gorm:"column:channel_id"`
-			Cnt       int    `gorm:"column:cnt"`
-		}
-		subTargetsTableOK := true
-		if err := db.Table("channel_sub_targets").Select("channel_id, COUNT(*) AS cnt").Group("channel_id").Scan(&subCounts).Error; err != nil {
-			if isMissingSchemaErr(err) {
-				subTargetsTableOK = false
-			} else {
-				return fmt.Errorf("count channel_sub_targets: %w", err)
-			}
-		} else {
-			for _, row := range subCounts {
-				existingSubTargets[row.ChannelID] = row.Cnt
-			}
+		existingSubTargets, err := channelsWithRelations(db, "channel_sub_targets")
+		if err != nil {
+			return err
 		}
 
 		existingModelUID := make(map[string]uint64)
 		var bindingUIDs []pricing.ModelRuleBinding
-		if err := db.Select("model, uid").Find(&bindingUIDs).Error; err == nil {
-			for _, b := range bindingUIDs {
-				if b.UID > 0 {
-					existingModelUID[b.Model] = b.UID
-				}
+		if err := db.Select("model, uid").Find(&bindingUIDs).Error; err != nil && (db.Dialector.Name() != "sqlite" || !isMissingSchemaErr(err)) {
+			return fmt.Errorf("read model binding identifiers: %w", err)
+		}
+		for _, b := range bindingUIDs {
+			if b.UID > 0 {
+				existingModelUID[b.Model] = b.UID
 			}
 		}
 
 		var validCfgIDs map[uint64]bool
-		if subTargetsTableOK {
-			var cfgIDs []uint64
-			if err := db.Table("channel_configs").Pluck("id", &cfgIDs).Error; err == nil && len(cfgIDs) > 0 {
-				validCfgIDs = make(map[uint64]bool, len(cfgIDs))
-				for _, cid := range cfgIDs {
-					validCfgIDs[cid] = true
-				}
+		if existingSubTargets != nil {
+			validCfgIDs, err = routingIDSet(db, "channel_configs", "id")
+			if err != nil {
+				return err
 			}
 		}
 
@@ -433,14 +503,8 @@ func (s *Server) EnsureRoutingNormalizedBackfill(ctx context.Context) error {
 			}
 
 			// Channel groups backfill.
-			if groupsTableOK && ch.OwnerOrgID == 0 && existingGroups[ch.ID] == 0 {
-				groups := normalizeGroupList(meta.UserGroups)
-				if len(groups) == 0 {
-					groups = splitCSVUnique(ch.UserGroupsCSV)
-				}
-				if len(groups) == 0 {
-					groups = []string{"default"}
-				}
+			if existingGroups != nil && ch.OwnerOrgID == 0 && !existingGroups[ch.ID] {
+				groups := legacyChannelGroups(ch, meta)
 				if err := ensureGroupsExistTx(db, groups); err != nil {
 					return err
 				}
@@ -454,24 +518,12 @@ func (s *Server) EnsureRoutingNormalizedBackfill(ctx context.Context) error {
 				changed = true
 			}
 
-			// Channel models backfill (idempotent ON CONFLICT DO NOTHING).
+			// Existing rows are authoritative, even when only a subset of
+			// the legacy names remains.
 			var models []string
-			for item := range strings.SplitSeq(ch.Models, ",") {
-				if m := strings.TrimSpace(item); m != "" {
-					models = append(models, m)
-				}
+			if existingModels != nil && !existingModels[ch.ID] {
+				models = legacyChannelModels(ch.Models)
 			}
-			models = slices.Compact(func(in []string) []string {
-				out := make([]string, 0, len(in))
-				seen := make(map[string]struct{}, len(in))
-				for _, v := range in {
-					if _, ok := seen[v]; !ok {
-						seen[v] = struct{}{}
-						out = append(out, v)
-					}
-				}
-				return out
-			}(models))
 			if len(models) > 0 {
 				mapping := map[string]string{}
 				if strings.TrimSpace(ch.ModelMapping) != "" {
@@ -494,19 +546,16 @@ func (s *Server) EnsureRoutingNormalizedBackfill(ctx context.Context) error {
 			}
 
 			// Channel sub-targets backfill.
-			if subTargetsTableOK && existingSubTargets[ch.ID] == 0 && len(validCfgIDs) > 0 {
-				subIDs := parseSubChannelIDsJSON(ch.ConfigJSON)
-				if len(subIDs) == 0 && len(meta.Config) > 0 {
-					subIDs = parseSubChannelIDsJSON(string(meta.Config))
-				}
-				if len(subIDs) == 0 && strings.TrimSpace(ch.SubChannelsJSON) != "" {
-					subIDs = parseSubChannelIDsJSON(ch.SubChannelsJSON)
+			if existingSubTargets != nil && !existingSubTargets[ch.ID] && validCfgIDs != nil {
+				subIDs, err := legacyChannelTargets(ch, meta)
+				if err != nil {
+					return fmt.Errorf("read channel %d target configuration: %w", ch.ID, err)
 				}
 				if len(subIDs) > 0 {
 					rows := make([]ChannelSubTargetRow, 0, len(subIDs))
 					for _, sid := range subIDs {
 						if !validCfgIDs[sid] {
-							continue
+							return fmt.Errorf("missing channel configuration %d for channel %d", sid, ch.ID)
 						}
 						rows = append(rows, ChannelSubTargetRow{
 							ChannelID:        ch.ID,
@@ -574,7 +623,10 @@ func (s *Server) EnsureRoutingNormalizedBackfill(ctx context.Context) error {
 			return fmt.Errorf("load model_rule_bindings for backfill: %w", err)
 		}
 	} else if len(bindings) > 0 {
-		extMap := s.loadV1ModelExtMap()
+		extMap, err := routingMaintenanceMeta[string, v1ModelExt](db, v1KeyModelExt)
+		if err != nil {
+			return err
+		}
 		var metas []ModelMeta
 		metaByModel := map[string]ModelMeta{}
 		if err := db.Find(&metas).Error; err == nil {
