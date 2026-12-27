@@ -26,6 +26,11 @@ import (
 // storage and all fixture traffic are private to this test process.
 func testCaddy(t *testing.T, first, second string) (string, func()) {
 	t.Helper()
+	return testCaddyPlanes(t, first, second, "")
+}
+
+func testCaddyPlanes(t *testing.T, first, second, control string) (string, func()) {
+	t.Helper()
 	bin, err := exec.LookPath("caddy")
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +59,7 @@ func testCaddy(t *testing.T, first, second string) (string, func()) {
 	if n := len(resolve.FindAllString(text, -1)); n != 2 {
 		t.Fatalf("expected two dynamic resolver blocks, got %d", n)
 	}
-	write := func(up string) {
+	dynamic := func(up string) string {
 		if !strings.HasPrefix(up, "http://127.0.0.1:") {
 			t.Fatal("loopback required")
 		}
@@ -62,7 +67,15 @@ func testCaddy(t *testing.T, first, second string) (string, func()) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		body := resolve.ReplaceAllString(text, fmt.Sprintf("\t\tdynamic a {\n\t\t\tname %s\n\t\t\tport %s\n\t\t\trefresh 5s\n\t\t}", host, port))
+		return fmt.Sprintf("\t\tdynamic a {\n\t\t\tname %s\n\t\t\tport %s\n\t\t\trefresh 5s\n\t\t}", host, port)
+	}
+	write := func(up string) {
+		body := resolve.ReplaceAllStringFunc(text, func(block string) string {
+			if control != "" && strings.Contains(block, "LAIAI_ADMIN_UPSTREAM") {
+				return dynamic(control)
+			}
+			return dynamic(up)
+		})
 		if err := os.WriteFile(cfg, []byte(body), 0600); err != nil {
 			t.Fatal(err)
 		}

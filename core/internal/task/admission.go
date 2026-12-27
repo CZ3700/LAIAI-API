@@ -223,7 +223,19 @@ func (s *Service) taskScope(ctx context.Context, key *identity.APIKey, allowShar
 		}
 		q = q.Where("model IN ?", models)
 	}
+	if providers := relay.VendorProviders(ctx); providers != nil {
+		q = filterTaskProviders(q, providers)
+	}
 	return q, cfg, nil
+}
+
+func filterTaskProviders(q *gorm.DB, providers []string) *gorm.DB {
+	if q.Dialector.Name() == "postgres" {
+		q = q.Where("(workflow_version=1 AND provider IN ?) OR (workflow_version=2 AND EXISTS(SELECT 1 FROM task_runs r WHERE r.task_id=tasks.task_id AND r.org_id=tasks.org_id AND r.api_key_id=tasks.api_key_id AND r.origin_provider IN ?))", providers, providers)
+	} else {
+		q = q.Where("provider IN ?", providers)
+	}
+	return q
 }
 
 func (s *Service) getForKey(ctx context.Context, key *identity.APIKey, id string, allowShare bool) (*Task, error) {
@@ -250,11 +262,7 @@ func (s *Service) listForKey(c *gin.Context, key *identity.APIKey, providers []s
 		denyUnavailable(c)
 		return nil, false
 	}
-	if s.DB.Dialector.Name() == "postgres" {
-		q = q.Where("(workflow_version=1 AND provider IN ?) OR (workflow_version=2 AND EXISTS(SELECT 1 FROM task_runs r WHERE r.task_id=tasks.task_id AND r.origin_provider IN ?))", providers, providers)
-	} else {
-		q = q.Where("provider IN ?", providers)
-	}
+	q = filterTaskProviders(q, providers)
 	if cursor := c.Query("cursor"); cursor != "" {
 		id, err := strconv.ParseUint(cursor, 10, 63)
 		if err != nil || id == 0 {

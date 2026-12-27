@@ -41,6 +41,11 @@ func mediaSQL(t *testing.T, db *gorm.DB, stmt string, args ...any) {
 
 func mediaServer(t *testing.T, db *gorm.DB, role string) *gin999 {
 	t.Helper()
+	return vendorServer(t, db, role, nil)
+}
+
+func vendorServer(t *testing.T, db *gorm.DB, role string, vendors VendorIngress) *gin999 {
+	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	kr := testKeyring(t)
 	svc := task.NewService(db, kr, log)
@@ -49,6 +54,7 @@ func mediaServer(t *testing.T, db *gorm.DB, role string) *gin999 {
 	rec := invocation.NewRecorder(db, log)
 	t.Cleanup(rec.Close)
 	engine, srv := NewWithServer(db, Options{
+		VendorIngress: vendors,
 		Role: role, AuthSecret: testSecret, AdminToken: []byte(testAdminToken),
 		Keyring: kr, AuthRateBurst: 100000, Mailer: &captureMailer{},
 		Recorder: rec, TaskService: svc, Log: log,

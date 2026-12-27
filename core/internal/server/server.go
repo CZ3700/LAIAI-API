@@ -27,6 +27,7 @@ import (
 )
 
 type Options struct {
+	VendorIngress  VendorIngress
 	ProtocolPolicy relay.ProtocolPolicy
 	AuthSecret  []byte               // session token HMAC（必填）
 	AdminToken  []byte               // X-Admin-Token；空 = admin API 整组禁用
@@ -625,6 +626,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		vg.GET("/mj/task/:id/fetch", ts.HandleMJFetch)
 		vg.POST("/mj/task/list-by-condition", ts.HandleMJList)
 		vg.GET("/mj/image/:id", ts.HandleMJImage)
+		vendorIngress{opts.VendorIngress, rg, vg, rl, ts}.register()
 	}
 	// Public vendor callback webhook (HMAC-verified against task_id + safety_identifier).
 	r.POST("/api/v1/relay/vendor-callback", bodyLimit(1<<20), s.taskService.HandleVendorCallback)

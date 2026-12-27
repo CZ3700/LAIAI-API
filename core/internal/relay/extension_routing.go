@@ -160,6 +160,9 @@ func (s *ExtensionStore) PickTaskChannel(ctx context.Context, r *Relay, key *ide
 		return nil, err
 	}
 	allowed := func(ch *Channel, configID uint64, provider string) bool {
+		if !AllowsVendor(ctx, provider) {
+			return false
+		}
 		if native(provider, ch.Converter) {
 			return true
 		}

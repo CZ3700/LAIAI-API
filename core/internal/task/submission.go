@@ -143,6 +143,9 @@ func (s *Service) readSubmission(ctx context.Context, r *taskRun) (*Task, error)
 	if err := s.loadRun(ctx, &t); err != nil {
 		return nil, err
 	}
+	if !relay.AllowsVendor(ctx, t.run.OriginProvider) {
+		return nil, errIdempotencyConflict
+	}
 	if t.ReasonCode == "asset_confirmation_pending" {
 		return nil, errUnavailable
 	}
@@ -225,12 +228,12 @@ func (s *Service) claimSubmission(ctx context.Context, in SubmitInput, p mediaPo
 		if err != nil {
 			return nil, nil, errUnavailable
 		}
-		if r.RequestHash != hash {
+		if r.RequestHash != hash || (r.OriginProvider != "" && !relay.AllowsVendor(ctx, r.OriginProvider)) {
 			return nil, nil, errIdempotencyConflict
 		}
 		if r.Phase != phaseReserved || r.Stage > 1 {
 			existing, err := s.readSubmission(ctx, &r)
-			if err != nil && !errors.Is(err, errRemoteConflict) {
+			if err != nil && !errors.Is(err, errRemoteConflict) && !errors.Is(err, errIdempotencyConflict) {
 				err = errUnavailable
 			}
 			return nil, existing, err

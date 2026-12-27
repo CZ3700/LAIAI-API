@@ -6,6 +6,7 @@ import (
 	"maps"
 	"mime"
 	"net/http"
+	"reflect"
 	"time"
 
 	"github.com/laiai/laiai-next/core/internal/forward"
@@ -31,14 +32,21 @@ func usesNativeTask(provider, converter string) bool {
 // An extension is resolved by the authenticated task identity, never a
 // provider name from the request body. Native task adaptors remain first.
 func (s *Service) taskAdaptor(ctx context.Context, ch *relay.Channel, fwd *forward.ResolvedForward, orgID, keyID uint64, model, taskID string, continuation bool) (Adaptor, error) {
-	if ch == nil {
+	if ch == nil || (!continuation && !relay.AllowsVendor(ctx, ch.Provider)) {
 		return nil, ErrNoTaskAdaptor
 	}
 	if usesNativeTask(ch.Provider, ch.Converter) {
 		if continuation && !s.acceptsNativeTask(ctx, orgID, keyID, taskID) {
 			return nil, relay.ErrAdapterUnavailable
 		}
-		return adaptorForTask(ch.Provider, fwd)
+		ad, err := adaptorForTask(ch.Provider, fwd)
+		if !continuation && fwd != nil && relay.VendorFamily(ctx) != "" {
+			original, e := adaptorFor(ch.Provider)
+			if e != nil || reflect.TypeOf(ad) != reflect.TypeOf(original) {
+				return nil, ErrNoTaskAdaptor
+			}
+		}
+		return ad, err
 	}
 	if fwd != nil {
 		return nil, ErrNoTaskAdaptor

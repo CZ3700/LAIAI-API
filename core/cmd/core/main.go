@@ -56,6 +56,11 @@ func runCore(log *slog.Logger) (code int) {
 		log.Error("protocol configuration invalid", "err", err)
 		return 1
 	}
+	vendors, err := server.ParseVendorIngress(os.Getenv("LAIAI_VENDOR_INGRESS"))
+	if err != nil {
+		log.Error("vendor ingress configuration invalid", "err", err)
+		return 1
+	}
 	cfg.ApplyRuntimeTuning(log)
 
 	gormCfg := &gorm.Config{Logger: gormlogger.Default.LogMode(gormlogger.Warn)}
@@ -157,6 +162,7 @@ func runCore(log *slog.Logger) (code int) {
 
 	handler, srvInst := server.NewWithServer(db, server.Options{
 		ProtocolPolicy: protocolPolicy,
+		VendorIngress:  vendors,
 		AuthSecret:  cfg.AuthSecret,
 		AdminToken:  cfg.AdminToken,
 		Keyring:     cfg.Keyring,
