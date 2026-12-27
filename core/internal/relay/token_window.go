@@ -71,11 +71,25 @@ func boundedTokens(ch *Channel, req *http.Request) (int64, bool) {
 	dec.UseNumber()
 	value, valid := strictJSONValue(dec, 0)
 	obj, object := value.(map[string]any)
-	if !valid || !object || dec.Decode(new(any)) != io.EOF || !tokenTextOnly(obj, 0) {
+	if !valid || !object || dec.Decode(new(any)) != io.EOF {
 		return 0, false
 	}
 	// Explicitly support only dialects whose external upper bound we know.
 	path := strings.ToLower(req.URL.Path)
+	// For legacy completions, each batched prompt fans out separately.
+	// Exclude prompt references on all other endpoints as before.
+	inputs := int64(1)
+	legacy := strings.HasSuffix(path, "/completions") && !strings.HasSuffix(path, "/chat/completions")
+	if legacy {
+		inputs = int64(operationInputs(obj["prompt"], false))
+		if inputs < 1 || inputs > maxChoiceCount {
+			return 0, false
+		}
+		delete(obj, "prompt")
+	}
+	if !tokenTextOnly(obj, 0) {
+		return 0, false
+	}
 	cfg := obj
 	field := "max_tokens"
 	var extra int64
@@ -85,6 +99,10 @@ func boundedTokens(ch *Channel, req *http.Request) (int64, bool) {
 			return 0, false
 		}
 		return req.ContentLength + 32, true
+	case legacy:
+		if _, ok := obj["max_tokens"]; !ok {
+			return 0, false
+		}
 	case strings.HasSuffix(path, "/chat/completions"):
 		if _, ok := obj["max_completion_tokens"]; ok {
 			if _, ambiguous := obj["max_tokens"]; ambiguous {
@@ -128,7 +146,7 @@ func boundedTokens(ch *Channel, req *http.Request) (int64, bool) {
 	}
 	// Conservative byte bound for text plus message framing. Never treat a
 	// provider reference, media attachment or hosted tool as a short string.
-	return req.ContentLength + 32 + (maxOut+extra)*n, true
+	return req.ContentLength + (32+(maxOut+extra)*n)*inputs, true
 }
 
 func intBound(obj map[string]any, key string, lo, hi int64) (int64, bool) {

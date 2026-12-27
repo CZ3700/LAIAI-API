@@ -1,0 +1,54 @@
+// This test-only overlay reads registered routes and embedded descriptors.
+// It opens no production database, HTTP listener or upstream account.
+package router
+
+import (
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/pluginkit"
+	_ "github.com/QuantumNous/new-api/plugins"
+	"github.com/gin-gonic/gin"
+)
+
+func TestOfflineRelayInventory(t *testing.T) {
+	gin.SetMode(gin.ReleaseMode)
+	engine := gin.New()
+	SetRelayRouter(engine)
+	SetTaskPluginProtocolRouter(engine)
+	_ = SetPluginRouter(engine)
+	type row struct {
+		Method, Path, Handler, Plugin, Action, Decode, Render string
+		Models                                                []string
+	}
+	var routes []row
+	for _, r := range engine.Routes() {
+		routes = append(routes, row{Method: r.Method, Path: r.Path, Handler: r.Handler[strings.LastIndex(r.Handler, "/")+1:]})
+	}
+	current := jsplugin.DefaultRegistry.Generation()
+	for _, group := range current.RouteGroups() {
+		for _, b := range group.Bindings {
+			route := b.Route
+			routes = append(routes, row{Method: route.Method, Path: route.Path, Handler: string(route.Type), Plugin: b.Plugin.Meta.Key, Action: route.Action, Decode: route.Decode, Render: route.Render, Models: route.Models})
+		}
+	}
+	providers := map[string]any{}
+	for _, p := range current.Plugins() {
+		m := p.Meta
+		providers[m.Key] = map[string]any{"version": m.Version, "models": m.Models, "protocols": m.Protocols, "types": m.ChannelTypes}
+	}
+	if len(providers) == 0 || len(routes) < 20 {
+		t.Fatal("missing registrations")
+	}
+	out, err := json.MarshalIndent(map[string]any{"routes": routes, "plugins": providers, "types": constant.ChannelTypeNames, "protocols": pluginkit.HostProtocols(), "excluded": current.SkippedRoutes()}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(os.Getenv("OUT_INVENTORY"), out, 0600); err != nil {
+		t.Fatal(err)
+	}
+}

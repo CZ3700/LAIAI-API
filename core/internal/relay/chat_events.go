@@ -59,6 +59,8 @@ type choiceProgress struct {
 	tools       map[int]*toolProgress
 }
 type chatProgress struct {
+	textOnly  bool
+	textBytes int64
 	first     choiceProgress
 	seenFirst bool
 	others    map[int]*choiceProgress
@@ -178,10 +180,19 @@ func (p *chatProgress) parse(raw []byte, stream bool) (eventKind, error) {
 		}
 		kind = eventUsage
 	}
+	if p.textOnly && len(f.Choices) == 0 && !presentJSON(f.Usage) {
+		return eventFailed, errInvalidOutput
+	}
 	if len(f.Choices) > maxChoiceCount {
 		return eventFailed, errInvalidOutput
 	}
 	for _, ch := range f.Choices {
+		if p.textOnly {
+			if ch.Message != nil || ch.Delta != nil || ch.Text == nil || ch.Index >= p.expected {
+				return eventFailed, errInvalidOutput
+			}
+			p.textBytes += int64(len(*ch.Text))
+		}
 		state := p.choice(ch.Index)
 		if state == nil || state.finished {
 			return eventFailed, errInvalidOutput

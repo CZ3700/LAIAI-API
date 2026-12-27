@@ -7,6 +7,7 @@ package relay
 // exclude 换渠道 + 全失败释放 hold/透传上游错误。
 //
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -27,6 +28,9 @@ func (e *relayInputError) Error() string { return e.message }
 
 // forwardOpts：一次非 chat 换渠道转发的模态参数。
 type forwardOpts struct {
+	dispatchClass  string
+	eligible       func(*Channel) bool
+	boundInput     int64
 	model          string // 选路模型名（对外名）
 	key            *identity.APIKey
 	hold           *ledger.Hold // 提交时冻结的 hold（全失败时 release）
@@ -51,7 +55,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 	wire := trackWire(c)
 	var budget retryBudget
 	budget.spec = attemptSpec{operation: o.modality, protocol: inv.Protocol, stream: inv.IsStream, model: o.model}
-	if r.windows.Policy.StrictTPM || o.modality == "embeddings" || o.modality == "rerank" {
+	if r.windows.Policy.StrictTPM || o.boundInput > 0 || o.modality == "embeddings" || o.modality == "rerank" {
 		budget.tokens = &tokenWindow{key: o.key, model: o.model}
 	}
 	total := o.attemptTimeout
@@ -65,6 +69,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 	if effects {
 		class = "media"
 	}
+	class = cmp.Or(o.dispatchClass, class)
 	handedOff := false
 	defer func() {
 		if !handedOff && budget.lease != nil {
@@ -88,6 +93,10 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		budget.spec.routeTime = time.Now()
 		if pickErr != nil {
 			break
+		}
+		if o.eligible != nil && !o.eligible(ch) {
+			cursor.fail(ch, 0, false)
+			continue
 		}
 		if !budget.prepare(ctx, wire) {
 			if lastStatus == 0 {
@@ -135,7 +144,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			return nil, nil, true
 		}
 		if budget.tokens != nil && !r.windows.Policy.StrictTPM {
-			budget.tokens.estimate = max(1, (upReq.ContentLength+3)/4)
+			budget.tokens.estimate = cmp.Or(o.boundInput, max(1, (upReq.ContentLength+3)/4))
 		}
 		if allowed, skip := r.admitAttempt(ctx, o.key, ch, &budget, wire, upReq, inv.RequestID, class); !allowed {
 			if upReq.Body != nil {

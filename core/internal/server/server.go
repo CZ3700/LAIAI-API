@@ -247,9 +247,14 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 	if servesGateway {
 		r.GET("/v1/balance", echoTraceHeaders(), s.getTokenBalance)
 		r.GET("/v1/user/balance", echoTraceHeaders(), s.getUserBalance)
-		r.GET("/v1/models", echoTraceHeaders(), s.listPricedModels)
-		r.GET("/v1beta/models", echoTraceHeaders(), s.listPricedModels)
-		r.GET("/api/v3/models", echoTraceHeaders(), s.listPricedModels)
+		models := r.Group("", echoTraceHeaders())
+		if inflightGuard != nil {
+			models.Use(inflightGuard)
+		}
+		for _, path := range []string{"/v1/models", "/v1beta/models", "/v1beta/openai/models", "/api/v3/models"} {
+			models.GET(path, s.listPricedModels)
+			models.GET(path+"/:id", s.listPricedModels)
+		}
 	}
 
 	if servesAdmin {
@@ -485,6 +490,9 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 			rg.Use(inflightGuard)
 		}
 		rg.POST("/v1/chat/completions", rl.HandleChatCompletions)
+		for _, path := range []string{"/v1/completions", "/v1/edits", "/v1/moderations", "/v1/alpha/search", "/v1/tools/search", "/v1/tools/fetch"} {
+			rg.POST(path, rl.HandleNativeOperation)
+		}
 		// 国内与各厂商原生兼容入站端点：火山方舟 /api/v3、Anthropic /v1/messages、Google Gemini /v1 & /v1beta
 		rg.POST("/api/v3/chat/completions", rl.HandleChatCompletions)
 		rg.POST("/api/v3/responses", rl.HandleResponses)
@@ -504,6 +512,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		// ingress 转 OpenAI canonical → 复用未改动 HandleChatCompletions → egress 转回 Responses 形态（§3.2）。
 		rg.POST("/v1/responses", rl.HandleResponses)
 		rg.POST("/v1/embeddings", rl.HandleEmbeddings)
+		rg.POST("/v1/engines/:engine/embeddings", rl.HandleEmbeddings)
 		rg.POST("/compatible-mode/v1/embeddings", rl.HandleEmbeddings)
 		rg.POST("/v1/rerank", rl.HandleRerank) // 重排序（WS-1，RAG；Jina/SiliconFlow/Cohere/Qwen）
 		rg.POST("/compatible-api/v1/reranks", rl.HandleRerank)

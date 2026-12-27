@@ -108,10 +108,24 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 		r.Rec.Record(inv)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize+1))
 	if err != nil {
 		relayErr(c, http.StatusBadRequest, "cannot read request body")
 		return
+	}
+	if len(body) > maxRequestBodySize {
+		relayErr(c, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	if engine := c.Param("engine"); engine != "" {
+		obj, ok := strictObject(body)
+		model, provided := obj["model"]
+		if !ok || !nonblank(engine) || provided && model != engine {
+			relayErr(c, http.StatusBadRequest, "engine and model must agree")
+			return
+		}
+		obj["model"] = engine
+		body, _ = json.Marshal(obj)
 	}
 	var req embeddingRequest
 	if err := json.Unmarshal(body, &req); err != nil || req.Model == "" || req.Input == nil {

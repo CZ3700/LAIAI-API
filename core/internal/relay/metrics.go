@@ -14,7 +14,7 @@ import (
 // No raw provider name, model, endpoint, user or request ID reaches a label.
 func protocolName(s string) string {
 	switch s {
-	case "openai", "responses", "anthropic", "gemini", "realtime", "ark", "native", "ws":
+	case "openai", "deepseek", "responses", "anthropic", "gemini", "realtime", "ark", "native", "ws":
 		return s
 	case "":
 		return "openai"
@@ -23,7 +23,7 @@ func protocolName(s string) string {
 }
 func operationName(s string) string {
 	switch s {
-	case "chat", "responses", "compact", "messages", "embeddings", "rerank", "audio", "realtime", "image", "image_edit", "task_create", "task_poll", "task_cancel", "download", "asset", "socket", "turn", "interactions", "files", "batch", "moderation", "probe":
+	case "chat", "completion", "edit", "alpha_search", "search", "fetch", "count_tokens", "responses", "compact", "messages", "embeddings", "rerank", "audio", "realtime", "image", "image_edit", "task_create", "task_poll", "task_cancel", "download", "asset", "socket", "turn", "interactions", "files", "batch", "moderation", "probe":
 		return s
 	case "image generation":
 		return "image"

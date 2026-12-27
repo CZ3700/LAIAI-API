@@ -201,6 +201,14 @@ func (s *Server) listPricedModels(c *gin.Context) {
 		reject(http.StatusUnauthorized, "invalid api key")
 		return
 	}
+	if !key.AllowsIP(c.ClientIP()) {
+		reject(http.StatusForbidden, "ip not allowed")
+		return
+	}
+	if s.relay != nil && s.relay.CheckReader(ctx, key) != nil {
+		reject(http.StatusServiceUnavailable, "model catalog unavailable")
+		return
+	}
 	var prices []relay.ModelPrice
 	if err := s.readOnly().WithContext(ctx).Find(&prices).Error; err != nil {
 		reject(503, "model catalog unavailable")
@@ -264,27 +272,30 @@ func (s *Server) listPricedModels(c *gin.Context) {
 		return cmp.Compare(a.ID, b.ID)
 	})
 
-	isGeminiFormat := strings.HasPrefix(c.Request.URL.Path, "/v1beta/") ||
-		c.GetHeader("x-goog-api-key") != "" ||
-		(c.GetHeader("Authorization") == "" && c.Query("key") != "")
-	if isGeminiFormat {
-		models := make([]gin.H, 0, len(entries))
-		for _, item := range entries {
-			models = append(models, gin.H{
-				"name":                       "models/" + item.ID,
-				"baseModelId":                item.ID,
-				"displayName":                cmp.Or(displayNames[item.ID], item.ID),
-				"description":                item.OwnedBy + " model",
-				"supportedGenerationMethods": []string{"generateContent", "streamGenerateContent"},
-			})
-		}
-		c.JSON(http.StatusOK, gin.H{"models": models})
-		return
-	}
-
+	gemini := !strings.HasPrefix(c.Request.URL.Path, "/v1beta/openai/") && (strings.HasPrefix(c.Request.URL.Path, "/v1beta/") || c.GetHeader("x-goog-api-key") != "" || (c.GetHeader("Authorization") == "" && c.Query("key") != ""))
+	id := c.Param("id")
 	data := make([]gin.H, 0, len(entries))
 	for _, item := range entries {
-		data = append(data, gin.H{"id": item.ID, "object": "model", "created": 1719441600, "owned_by": item.OwnedBy})
+		if id != "" && item.ID != id {
+			continue
+		}
+		entry := gin.H{"id": item.ID, "object": "model", "created": 1719441600, "owned_by": item.OwnedBy}
+		if gemini {
+			entry = gin.H{"name": "models/" + item.ID, "baseModelId": item.ID, "displayName": cmp.Or(displayNames[item.ID], item.ID), "description": item.OwnedBy + " model", "supportedGenerationMethods": []string{"generateContent", "streamGenerateContent"}}
+		}
+		if id != "" {
+			c.JSON(http.StatusOK, entry)
+			return
+		}
+		data = append(data, entry)
+	}
+	if id != "" {
+		reject(http.StatusNotFound, "model not found")
+		return
+	}
+	if gemini {
+		c.JSON(http.StatusOK, gin.H{"models": data})
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{"object": "list", "data": data})
 }

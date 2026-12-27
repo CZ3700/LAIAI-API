@@ -1,0 +1,25 @@
+package server
+
+import (
+	"encoding/json"
+	"os"
+	"testing"
+
+	"github.com/laiai/laiai-next/core/internal/relay"
+)
+
+func TestOfflineRelayInventory(t *testing.T) {
+	engine := New(setupRelayDBForTB(t), Options{Role: "gateway", Keyring: testKeyring(t), AuthSecret: testSecret, AdminToken: []byte(testAdminToken)})
+	type route struct{ Method, Path string }
+	var rows []route
+	for _, r := range engine.Routes() {
+		rows = append(rows, route{r.Method, r.Path})
+	}
+	out, err := json.MarshalIndent(map[string]any{"routes": rows, "providers": relay.SupportedProviders()}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(os.Getenv("OUT_INVENTORY"), out, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
