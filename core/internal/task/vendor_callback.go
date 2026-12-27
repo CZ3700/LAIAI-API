@@ -776,7 +776,7 @@ func (s *Service) HandleVendorCallback(c *gin.Context) {
 	case StatusFailed:
 		s.settleFailure(&t, res.FailReason, true)
 	case StatusCancelled:
-		s.settleCancel(&t, res.FailReason)
+		s.settleCancel(&t, "cancelled upstream")
 	}
 	if t.transitionErr != nil && !errors.Is(t.transitionErr, errStaleRun) {
 		// Only acknowledge a durable terminal transition. The same receipt
