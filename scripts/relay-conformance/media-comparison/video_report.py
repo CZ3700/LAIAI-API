@@ -110,6 +110,10 @@ def expected_calls(case, step, direct, count):
     if step in ("file", "head") and calls[-1]["role"] == "file":
         if case == "expired" and step == "file" and count > 1:
             # One re-resolution through the exact same job, never another create.
+            if count == 3 and calls[-2]["role"] == "resolve":
+                # A previously bound file_id is a valid refresh key. Match
+                # that exact file and its response, not an arbitrary GET.
+                return calls[-1:] + calls[-2:]
             return calls[-1:] + calls[1:]
         return calls[-1:]
     return []
@@ -285,6 +289,7 @@ def judge(name, product, case, observations, direct, media, previous):
         http=[r["client"]["http"] if r["client"] else None for r in observations],
         creates=len(sends),
         file_reads=sum(x["role"] == "file" for x in calls),
+        refresh=[x["role"] for x in rows.get("file", {}).get("origin", []) if x["role"] != "file"],
         accepted=sum(x["accepted"] for x in sends),
         tasks=len(saved),
     )

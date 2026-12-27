@@ -45,7 +45,7 @@ def evaluate(name, product, arm, direct, media):
 def table(matrix):
     buf = io.StringIO()
     writer = csv.writer(buf, delimiter="\t", lineterminator="\n")
-    fields = ("result", "creates", "accepted", "file_reads", "tasks", "http", "issues", "missing")
+    fields = ("result", "creates", "accepted", "file_reads", "refresh", "tasks", "http", "issues", "missing")
     writer.writerow(["code", "plugin", "model", "product", "case", *fields])
     for name, profile in wire.PROFILES.items():
         for case in capture.CASES:

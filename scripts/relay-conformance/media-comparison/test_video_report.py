@@ -126,6 +126,15 @@ class Judgment(TestCase):
 
             self.assertFalse(verify(first, 1, []))
             self.assertFalse(verify(full, len(full), attempts))
+            if name == "hailuo":
+                # The original terminal poll saved a stable file_id. A gateway
+                # may use that reference without a fresh generation query.
+                direct_file = first + refresh[-1:] + first
+                self.assertFalse(verify(direct_file, 3, attempts[-1:]))
+                self.assertTrue(verify(first + refresh[:1] + first, 3, attempts[:1]))
+                broken = deepcopy(direct_file)
+                broken[1]["matches"] = False
+                self.assertTrue(verify(broken, 3, attempts[-1:]))
             self.assertTrue(verify(full, len(full) - 1, attempts))
             self.assertTrue(verify(full, len(full), []))
             altered = deepcopy(full)

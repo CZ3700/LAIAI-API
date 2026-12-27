@@ -50,6 +50,8 @@ done
 
 每个步骤核对请求摘要、网关入口、出站尝试、模拟源记录与数据库快照。非 Sora 存储读取不允许携带渠道认证。HEAD 可使用同一产物的 GET 取元数据，不能标为已下载。v2 的终态事件、产物和已读字节是候选自身要额外满足的断言。缺少链路观察、过载或前序任务发生意外改变单列 `unverified`。不补造远端号，不改用原生入口代替标准提交。
 
+海螺轮询成功时已同时保存原 `file_id`，所以过期时也允许按这个文件号直接执行一次 `resolve` 并重读。对应实现见 `core/internal/task/artifacts.go` 的 `refreshArtifact`。`refresh` 一列区分 `poll`、`poll,resolve` 和 `resolve`。前一版 `22948a71` 只认同时查询任务和文件的顺序，对这一个分支报差异，原结果保留。新口径仍要求同一文件号、响应摘要、读写次数和最终失败全部吻合。
+
 ## Replicate 单图地址
 
 采用 [Replicate 创建预测说明](https://replicate.com/docs/topics/predictions/create-a-prediction)、[FLUX 1.1 Pro 输入定义](https://replicate.com/black-forest-labs/flux-1.1-pro/api/schema)和[参考适配器](https://github.com/QuantumNous/new-api/blob/0143253591179419b6a1a374ee8e350018dd6c66/relay/channel/replicate/adaptor.go)。参考渠道 56，候选渠道 `replicate`。锁定 `black-forest-labs/flux-1.1-pro`，`response_format=url`，一个输出。允许模拟源把显式默认 `num_outputs=1` 视作一张，不代表真实模型会接收此字段。
