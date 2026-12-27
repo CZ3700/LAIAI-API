@@ -79,6 +79,7 @@ type wireWriter struct {
 	timeout     time.Duration
 	deadline    time.Time
 	unsupported bool
+	tlsDeadline func(time.Time) error
 }
 
 const defaultWriteTimeout = 15 * time.Second
@@ -87,6 +88,55 @@ func newWireWriter(w gin.ResponseWriter, timeout time.Duration) *wireWriter {
 	return &wireWriter{ResponseWriter: w, timeout: timeout, committed: w.Written()}
 }
 func (w *wireWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// When an HTTP/1.x write times out, net/http closes its TLS connection
+// inside the same Write. The TLS close alert can install a new five-second
+// deadline. Keep the original deadline on that single transport only.
+// Never cancel a multiplexed connection or call Gin from the timer.
+func (w *wireWriter) bindTransport(req *http.Request) {
+	if w == nil || req == nil || req.ProtoMajor != 1 || req.TLS == nil || w.tlsDeadline != nil {
+		return
+	}
+	var raw http.ResponseWriter = w.ResponseWriter
+	for range 12 {
+		u, ok := raw.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		raw = u.Unwrap()
+	}
+	if d, ok := raw.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		w.tlsDeadline = d.SetWriteDeadline
+	}
+}
+
+// Only a still-blocked operation can trigger this callback. Join it before
+// resetting deadlines or letting net/http recycle the response object.
+func (w *wireWriter) guardTLSClose() func() {
+	deadline, set := w.deadline, w.tlsDeadline
+	stop, done := make(chan struct{}), make(chan struct{})
+	timer := time.AfterFunc(time.Until(deadline)+10*time.Millisecond, func() {
+		defer close(done)
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			if set(deadline) != nil {
+				return
+			}
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+			}
+		}
+	})
+	return func() {
+		if !timer.Stop() {
+			close(stop)
+			<-done
+		}
+	}
+}
 
 func (w *wireWriter) before() error {
 	if w.writeErr != nil {
@@ -136,6 +186,9 @@ func (w *wireWriter) wrote(n, want int, err error) (int, error) {
 }
 func (w *wireWriter) WriteHeaderNow() {
 	if w.before() == nil {
+		if w.tlsDeadline != nil && !w.unsupported && !w.deadline.IsZero() {
+			defer w.guardTLSClose()()
+		}
 		w.ResponseWriter.WriteHeaderNow()
 	}
 }
@@ -145,6 +198,9 @@ func (w *wireWriter) Write(p []byte) (int, error) {
 	}
 	if w.trace != nil && len(p) > 0 && w.trace.firstWriteAt == 0 {
 		w.trace.firstWriteAt = w.trace.elapsed()
+	}
+	if w.tlsDeadline != nil && !w.unsupported && !w.deadline.IsZero() {
+		defer w.guardTLSClose()()
 	}
 	n, err := w.ResponseWriter.Write(p)
 	return w.wrote(n, len(p), err)
@@ -156,12 +212,18 @@ func (w *wireWriter) WriteString(s string) (int, error) {
 	if w.trace != nil && len(s) > 0 && w.trace.firstWriteAt == 0 {
 		w.trace.firstWriteAt = w.trace.elapsed()
 	}
+	if w.tlsDeadline != nil && !w.unsupported && !w.deadline.IsZero() {
+		defer w.guardTLSClose()()
+	}
 	n, err := w.ResponseWriter.WriteString(s)
 	return w.wrote(n, len(s), err)
 }
 func (w *wireWriter) Flush() {
 	if w.before() != nil {
 		return
+	}
+	if w.tlsDeadline != nil && !w.unsupported && !w.deadline.IsZero() {
+		defer w.guardTLSClose()()
 	}
 	if inner, ok := w.ResponseWriter.(interface{ Unwrap() http.ResponseWriter }); ok {
 		w.ResponseWriter.WriteHeaderNow()
@@ -183,9 +245,11 @@ func trackWire(c *gin.Context) *wireWriter {
 		target = &w.ResponseWriter
 	}
 	if w, ok := (*target).(*wireWriter); ok {
+		w.bindTransport(c.Request)
 		return w
 	}
 	w := newWireWriter(*target, defaultWriteTimeout)
+	w.bindTransport(c.Request)
 	*target = w
 	return w
 }

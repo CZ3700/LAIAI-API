@@ -193,6 +193,9 @@ func adapterFor(provider string) adapter {
 }
 
 func sseHeaders(c *gin.Context) {
+	if c.Request != nil && c.Request.TLS != nil && c.Request.ProtoMajor == 1 {
+		streamRuntimeFrom(c.Request.Context()).wire.bindTransport(c.Request)
+	}
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Status(http.StatusOK)

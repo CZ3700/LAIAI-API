@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -113,11 +114,17 @@ func TestR07SlowConsumerIsolation(t *testing.T) {
 }
 
 func TestR07WireTimeoutOnRealTCP(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { checkStalledTransport(t, false) })
+	t.Run("TLS", func(t *testing.T) { checkStalledTransport(t, true) })
+}
+
+func checkStalledTransport(t *testing.T, secure bool) {
 	gin.SetMode(gin.TestMode)
 	server := gin.New()
 	done := make(chan error, 1)
 	server.GET("/stream", func(c *gin.Context) {
-		wire := newWireWriter(c.Writer, 150*time.Millisecond)
+		wire := trackWire(c)
+		wire.timeout = 150 * time.Millisecond
 		defer wire.idle()
 		payload := make([]byte, 64<<10)
 		for range 512 {
@@ -138,12 +145,19 @@ func TestR07WireTimeoutOnRealTCP(t *testing.T) {
 	srv := httptest.NewUnstartedServer(server)
 	srv.Config.ConnState = func(conn net.Conn, state http.ConnState) {
 		if state == http.StateNew {
+			if tc, ok := conn.(*tls.Conn); ok {
+				conn = tc.NetConn()
+			}
 			if tcp, ok := conn.(*net.TCPConn); ok {
 				_ = tcp.SetWriteBuffer(4096)
 			}
 		}
 	}
-	srv.Start()
+	if secure {
+		srv.StartTLS()
+	} else {
+		srv.Start()
+	}
 	defer srv.Close()
 	slow, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
 	if err != nil {
@@ -151,6 +165,11 @@ func TestR07WireTimeoutOnRealTCP(t *testing.T) {
 	}
 	defer slow.Close()
 	_ = slow.(*net.TCPConn).SetReadBuffer(1024)
+	if secure {
+		cfg := srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+		cfg.ServerName = "example.com"
+		slow = tls.Client(slow, cfg)
+	}
 	if _, err := io.WriteString(slow, "GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
 		t.Fatal(err)
 	}
