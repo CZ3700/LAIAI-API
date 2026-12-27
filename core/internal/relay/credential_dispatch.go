@@ -2,6 +2,8 @@ package relay
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -64,11 +66,74 @@ func PreviousContinuationCredential(ctx context.Context, db *gorm.DB, ch *Channe
 	return lease.PreviousEnc, true
 }
 
+// directSlot is one read of the current, unmanaged single-account case.
+// Selection and final validation intentionally perform separate primary
+// reads. The value must not be cached or reused across that boundary.
+type directSlot struct {
+	parentStatus      int8
+	provider, baseURL string
+	id                uint64
+	status            int8
+	enc               string
+}
+
+func readDirectSlot(db *gorm.DB, ch *Channel) (directSlot, bool, error) {
+	var slot directSlot
+	if db.Dialector.Name() != "postgres" || ch.SelectedConfigID != 0 || ch.inheritedCredential || len(ch.Credentials) > 1 {
+		return slot, false, nil
+	}
+	// Include disabled entries when testing cardinality. A revoked lease,
+	// another owner's lease or even an inactive child forbids the mirror.
+	// Complex authorities keep the complete lease and rotation protocol.
+	row := db.Raw(`SELECT c.status,c.provider,c.base_url,COALESCE(k.id,0),
+            CASE WHEN k.id IS NULL THEN 1 ELSE k.status END,
+            CASE WHEN k.id IS NULL THEN c.credential_enc ELSE k.credential_enc END
+        FROM channels c LEFT JOIN channel_credentials k ON k.channel_id=c.id
+        WHERE c.id=? AND c.owner_org_id=? AND (k.id IS NULL OR k.id>0)
+          AND NOT EXISTS (SELECT 1 FROM credential_leases WHERE channel_id=c.id)
+          AND NOT EXISTS (SELECT 1 FROM channel_credentials WHERE channel_id=c.id OFFSET 1)`, ch.ID, ch.OwnerOrgID).Row()
+	if row == nil {
+		return slot, false, ErrCredentialUnavailable
+	}
+	err := row.Scan(&slot.parentStatus, &slot.provider, &slot.baseURL, &slot.id, &slot.status, &slot.enc)
+	if errors.Is(err, sql.ErrNoRows) {
+		return slot, false, nil
+	}
+	if err != nil {
+		return slot, false, ErrCredentialUnavailable
+	}
+	return slot, true, nil
+}
+
+func (s directSlot) selectKey(ch *Channel, pin uint64) (uint64, string, bool) {
+	if s.status != CredentialActive || pin != 0 && pin != s.id {
+		return 0, "", false
+	}
+	if len(ch.Credentials) > 0 {
+		requested := ch.Credentials[0]
+		if s.id == 0 || requested.ID != s.id || requested.ChannelID != ch.ID || requested.Status != CredentialActive {
+			return 0, "", false
+		}
+	}
+	if s.id == 0 {
+		// A legacy channel's key belongs to the pinned routing snapshot.
+		if ch.CredentialEnc == "" || ch.CredentialEnc != s.enc {
+			return 0, "", false
+		}
+	}
+	return s.id, s.enc, true
+}
+
 func (m *CredentialManager) selectForDispatch(ctx context.Context, ch *Channel, orgID, pin uint64, model string) (uint64, string, bool) {
 	if ch == nil || ch.credentialUnavailable || ch.SelectedConfigID != 0 && strings.TrimSpace(ch.CredentialEnc) == "" || ch.ID == 0 || ch.OwnerOrgID != 0 && ch.OwnerOrgID != orgID || ctx.Err() != nil {
 		return 0, "", false
 	}
 	db := m.db.WithContext(ctx)
+	if slot, direct, err := readDirectSlot(db, ch); err != nil {
+		return 0, "", false
+	} else if direct {
+		return slot.selectKey(ch, pin)
+	}
 	var choices []ChannelCredential
 	if ch.SelectedConfigID != 0 {
 		if pin != 0 || ch.CredentialEnc == "" || ch.OwnerOrgID != 0 {
@@ -188,6 +253,16 @@ func (m *CredentialManager) validateSource(ctx context.Context, ch *Channel, org
 		return ErrCredentialUnavailable
 	}
 	tx := m.db.WithContext(ctx)
+	if slot, direct, err := readDirectSlot(tx, ch); err != nil {
+		return err
+	} else if direct {
+		if slot.id != id || slot.status != CredentialActive || slot.enc != enc ||
+			slot.parentStatus == 0 && !(diagnostic && ch.OwnerOrgID == 0) ||
+			slot.provider != ch.Provider || slot.baseURL != ch.BaseURL {
+			return ErrCredentialUnavailable
+		}
+		return nil
+	}
 	target := credentialTarget(ch, id)
 	lease, managed, err := loadLease(tx, target)
 	if err != nil {
