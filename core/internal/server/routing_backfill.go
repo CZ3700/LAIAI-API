@@ -323,15 +323,16 @@ func (s *Server) EnsureRoutingNormalizedBackfill(ctx context.Context) error {
 	if err := ensureGroupsExistTx(db, []string{"default"}); err != nil {
 		return err
 	}
-	_ = db.Model(&ServiceGroup{}).
+	// A missing display label carries no information about grants, status,
+	// order or operator-owned text. Match the fill-only policy in 0008.
+	if err := db.Model(&ServiceGroup{}).
 		Where("name = ? AND display_name = ''", "default").
 		Updates(map[string]any{
 			"display_name": "默认分组",
-			"description":  "平台标准默认路由分组",
-			"is_public":    1,
-			"status":       1,
-			"sort_order":   100,
-		}).Error
+			"description":  gorm.Expr("CASE WHEN description = '' THEN ? ELSE description END", "平台标准默认路由分组"),
+		}).Error; err != nil && !isMissingSchemaErr(err) {
+		return fmt.Errorf("backfill default group display: %w", err)
+	}
 
 	// 2. Backfill channels extended columns, channel_groups, channel_models, and channel_sub_targets.
 	metaMap := s.loadV1ChannelMetaMap()
@@ -586,9 +587,13 @@ func (s *Server) EnsureRoutingNormalizedBackfill(ctx context.Context) error {
 		_, validType := activeClassifications(s.listModelTypesData())
 
 		var maxUID uint64
+		usedMIDs := make(map[string]bool, len(bindings))
 		for _, b := range bindings {
 			if b.UID > maxUID {
 				maxUID = b.UID
+			}
+			if mid := strings.TrimSpace(b.Mid); mid != "" {
+				usedMIDs[mid] = true
 			}
 		}
 		nextUID := maxUID + 1
@@ -616,10 +621,19 @@ func (s *Server) EnsureRoutingNormalizedBackfill(ctx context.Context) error {
 				up["uid"] = uidVal
 			}
 			if strings.TrimSpace(b.Mid) == "" {
+				// Resolve generated identifiers before writing. A unique violation
+				// would already have aborted the PostgreSQL transaction.
 				mid := strings.TrimSpace(ext.Mid)
 				if mid == "" || strings.HasPrefix(mid, "m-") {
-					mid = fmt.Sprintf("m-%d", uidVal)
+					base := fmt.Sprintf("m-%d", uidVal)
+					mid = base
+					for suffix := 1; usedMIDs[mid]; suffix++ {
+						mid = fmt.Sprintf("%s-%d", base, suffix)
+					}
+				} else if usedMIDs[mid] {
+					return fmt.Errorf("legacy MID conflict at binding UID %d", uidVal)
 				}
+				usedMIDs[mid] = true
 				up["mid"] = mid
 			}
 			if strings.TrimSpace(b.OriginalID) == "" {
@@ -648,18 +662,10 @@ func (s *Server) EnsureRoutingNormalizedBackfill(ctx context.Context) error {
 				}
 			}
 			if len(up) > 0 {
-				if err := db.Model(&pricing.ModelRuleBinding{}).Where("model = ?", b.Model).Updates(up).Error; err != nil {
-					if errors.Is(err, gorm.ErrDuplicatedKey) {
-						// Mid conflict safeguard: fall back cleanly to model-unique mid.
-						if _, hasMid := up["mid"]; hasMid {
-							up["mid"] = fmt.Sprintf("m-%d-%d", uidVal, modelNumericID(b.Model))
-							_ = db.Model(&pricing.ModelRuleBinding{}).Where("model = ?", b.Model).Updates(up).Error
-						}
-					} else if !isMissingSchemaErr(err) {
-						return fmt.Errorf("backfill model_rule_bindings %s: %w", b.Model, err)
-					}
-				} else {
+				if err := db.Model(&pricing.ModelRuleBinding{}).Where("model = ?", b.Model).Updates(up).Error; err == nil {
 					changed = true
+				} else if !isMissingSchemaErr(err) {
+					return fmt.Errorf("backfill binding UID %d: %w", uidVal, err)
 				}
 			}
 		}
@@ -679,9 +685,11 @@ func (s *Server) EnsureRoutingNormalizedBackfill(ctx context.Context) error {
 			if err := db.Where("model_uid = 0").Find(&cmRows).Error; err == nil {
 				for _, cm := range cmRows {
 					if uid := uidMap[cm.Model]; uid > 0 {
-						_ = db.Model(&relay.ChannelModelMeta{}).
-							Where("channel_id = ? AND model = ?", cm.ChannelID, cm.Model).
-							Update("model_uid", uid).Error
+						if err := db.Model(&relay.ChannelModelMeta{}).
+							Where("channel_id = ? AND model = ? AND model_uid = 0", cm.ChannelID, cm.Model).
+							Update("model_uid", uid).Error; err != nil {
+							return fmt.Errorf("backfill channel %d model UID: %w", cm.ChannelID, err)
+						}
 					}
 				}
 			}

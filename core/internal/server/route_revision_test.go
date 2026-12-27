@@ -101,11 +101,17 @@ func TestR01ConfigReadOnly(t *testing.T) {
 	}
 }
 
-func TestR01RoutingMaintenance(t *testing.T) {
+func routingMaintenanceDB(t *testing.T) *gorm.DB {
+	t.Helper()
 	db := openIsolatedPGTestDB(t)
 	if _, err := migrate.Up(db, os.DirFS(filepath.Join("..", "..", "..", "migrations"))); err != nil {
 		t.Fatal(err)
 	}
+	return db
+}
+
+func TestR01RoutingMaintenance(t *testing.T) {
+	db := routingMaintenanceDB(t)
 	if err := RunRoutingMaintenance(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
@@ -123,6 +129,76 @@ func TestR01RoutingMaintenance(t *testing.T) {
 	var rule forward.ForwardRule
 	if db.Table("forward_rules").Count(&after).Error != nil || after != count || db.First(&rule, "eid=?", "18992").Error != nil || rule.Name != "operator owned" || !strings.Contains(rule.ConfigJSON, "manual") {
 		t.Fatalf("destructive re-run %d -> %d", count, after)
+	}
+}
+
+func TestR01RoutingMaintenanceKeepsDisabledGroup(t *testing.T) {
+	db := routingMaintenanceDB(t)
+	if err := db.Exec(`UPDATE group_ratios SET display_name='', description='private group',
+		is_public=0, status=0, sort_order=7, ratio=1.25, allowed_levels_json='[3]' WHERE name='default'`).Error; err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2; i++ {
+		if err := RunRoutingMaintenance(t.Context(), db); err != nil {
+			t.Fatal(err)
+		}
+		var group ServiceGroup
+		if err := db.First(&group, "name = ?", "default").Error; err != nil {
+			t.Fatal(err)
+		}
+		if group.DisplayName != "默认分组" || group.Description != "private group" || group.IsPublic != 0 ||
+			group.Status != 0 || group.SortOrder != 7 || group.Ratio.String() != "1.25" || group.AllowedLevelsJSON != "[3]" {
+			t.Fatalf("round %d changed an existing group: %+v", i, group)
+		}
+	}
+}
+
+func TestR01RoutingMaintenanceReservesExistingIDs(t *testing.T) {
+	db := routingMaintenanceDB(t)
+	if err := db.Exec(`INSERT INTO model_rule_bindings (model,uid,mid) VALUES
+		('orphan',0,''), ('owner',41,'m-42'), ('second',40,'m-42-1')`).Error; err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2; i++ {
+		if err := RunRoutingMaintenance(t.Context(), db); err != nil {
+			t.Fatal(err)
+		}
+		var rows []struct {
+			Model string
+			UID   uint64
+			Mid   string
+		}
+		if err := db.Table("model_rule_bindings").Select("model,uid,mid").
+			Where("model IN ?", []string{"owner", "orphan", "second"}).Order("model").Scan(&rows).Error; err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 3 || rows[0].UID != 42 || rows[0].Mid != "m-42-2" ||
+			rows[1].UID != 41 || rows[1].Mid != "m-42" || rows[2].UID != 40 || rows[2].Mid != "m-42-1" {
+			t.Fatalf("round %d drifted from reserved identifiers: %+v", i, rows)
+		}
+	}
+}
+
+func TestR01RoutingMaintenanceRejectsAmbiguousMID(t *testing.T) {
+	db := routingMaintenanceDB(t)
+	if err := db.Exec(`UPDATE group_ratios SET display_name='' WHERE name='default'`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO model_rule_bindings (model,uid,mid) VALUES
+		('orphan',0,''), ('owner',41,'300071')`).Error; err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{db: db}
+	if err := s.updateV1ModelExt(db, "orphan", func(ext *v1ModelExt) { ext.Mid = "300071" }); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunRoutingMaintenance(t.Context(), db); err == nil || !strings.Contains(err.Error(), "legacy MID conflict") {
+		t.Fatalf("expected explicit legacy conflict, got %v", err)
+	}
+	var unchanged int64
+	if err := db.Raw(`SELECT COUNT(*) FROM group_ratios g, model_rule_bindings b
+		WHERE g.name='default' AND g.display_name='' AND b.model='orphan' AND b.uid=0 AND b.mid=''`).Scan(&unchanged).Error; err != nil || unchanged != 1 {
+		t.Fatalf("conflict leaked a partial write: %d %v", unchanged, err)
 	}
 }
 
