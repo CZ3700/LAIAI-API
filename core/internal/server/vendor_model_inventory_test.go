@@ -56,29 +56,35 @@ func TestE05ModelDeclarations(t *testing.T) {
 	}
 	marker, _ := json.Marshal(binding)
 	t.Logf("BINDING %s", marker)
-	var cases []modelCase
+	var cases, regional, global []modelCase
 	for _, row := range rows[1:] {
-		if row[0] == "vertex-ai" && strings.HasPrefix(row[1], "gemini-omni-") {
-			// Vertex background interactions are not Veo tasks.
-			continue
-		}
 		c := exampleModel(t, row[0], row[1])
 		if !slices.Contains(strings.Split(row[2], ","), c.provider) {
 			t.Fatal("wrong upstream family for " + c.model)
 		}
 		cases = append(cases, c)
+		if c.omni() {
+			global = append(global, c)
+		} else {
+			regional = append(regional, c)
+		}
 	}
-	if len(cases) != 118 {
+	if len(regional) != 118 || len(global) != 3 {
 		t.Fatal("unclassified model")
 	}
 	origin := &modelOrigin{t: t}
 	up := httptest.NewServer(origin)
 	t.Cleanup(up.Close)
-	m := newModelGateway(t, up.URL, cases)
+	m := newModelGateway(t, up.URL, regional)
+	omni := newModelGateway(t, up.URL, global)
 	for i, c := range cases {
 		// Never carry a failed attempt or open hold into a new case.
 		if !t.Run(c.family+"/"+c.model, func(t *testing.T) {
-			c.check(t, m, origin, fmt.Sprintf("private-model-%d", i+1))
+			target := m
+			if c.omni() {
+				target = omni
+			}
+			c.check(t, target, origin, fmt.Sprintf("private-model-%d", i+1))
 		}) {
 			return
 		}
@@ -90,8 +96,12 @@ func newModelGateway(t *testing.T, base string, cases []modelCase) *proofVideoMa
 	r := newMediaRig(t, base, 300)
 	mediaSQL(t, r.db, `INSERT INTO ext_settings(name,value) VALUES ('advanced_custom_allow_private','true') ON CONFLICT(name) DO UPDATE SET value=excluded.value`)
 	groups := map[string][]string{}
+	var hosted []map[string]any
 	for _, c := range cases {
 		groups[c.provider] = append(groups[c.provider], c.model)
+		if c.omni() {
+			hosted = append(hosted, map[string]any{"vendor": "vertex-ai", "model": c.model, "operations": []string{"video"}})
+		}
 	}
 	for _, provider := range slices.Sorted(maps.Keys(groups)) {
 		models := groups[provider]
@@ -100,6 +110,9 @@ func newModelGateway(t *testing.T, base string, cases []modelCase) *proofVideoMa
 		key := "synthetic-" + provider
 		if provider == "vertex" {
 			key = cloudServiceAccount(t, base+"/token")
+			if len(hosted) > 0 {
+				key = strings.Replace(key, "us-east5|", "global|", 1)
+			}
 		}
 		replaceMediaAccount(t, r, provider, key)
 		if provider == "xai_video" {
@@ -124,6 +137,13 @@ func newModelGateway(t *testing.T, base string, cases []modelCase) *proofVideoMa
 	}
 	r.configure(t)
 	gateway := creativeApp(t, r, "alibaba,doubao,google,hailuo,jimeng,kling,sunoapi,vertex-ai,vidu,xai")
+	if len(hosted) > 0 {
+		config, err := json.Marshal(hosted)
+		if err != nil {
+			t.Fatal(err)
+		}
+		enableHostMedia(t, gateway, string(config))
+	}
 	gw := httptest.NewServer(gateway.engine)
 	t.Cleanup(gw.Close)
 	foreign, _ := seedUserWithCredit(t, r.app, "model-proof@example.invalid", "1")
@@ -183,6 +203,14 @@ func (c modelCase) accepted(t *testing.T, raw []byte) string {
 		id, _ := aliOutput(t, raw, "PENDING")
 		return id
 	case "veo", "vertex":
+		if c.omni() {
+			obj := creativeJSON(t, raw)
+			id, _ := obj["id"].(string)
+			if obj["object"] != "video" || obj["model"] != c.model || obj["status"] != "queued" {
+				t.Fatal("wrong Omni receipt")
+			}
+			return id
+		}
 		return googleStatus(t, c.google, raw, "pending")
 	case "sora":
 		obj := creativeJSON(t, raw)
@@ -251,6 +279,17 @@ func (c modelCase) delivered(t *testing.T, m *proofVideoMatrix, id string) {
 			t.Fatal("wrong DashScope result")
 		}
 	case "veo", "vertex":
+		if c.omni() {
+			path := mediaPath + "/" + id
+			obj := creativeJSON(t, m.json(t, "GET", path, m.key, "", "", 200))
+			if obj["object"] != "video" || obj["status"] != "completed" || obj["id"] != id || obj["model"] != c.model || obj["result_url"] != path+"/content" {
+				t.Fatal("wrong Omni result")
+			}
+			if got := m.request(t, "GET", path+"/content", m.key, "", "", 200, "video/mp4"); string(got) != googleVideo {
+				t.Fatal("wrong Omni bytes")
+			}
+			break
+		}
 		method, route, body := c.google.read(id)
 		if googleStatus(t, c.google, m.json(t, method, route, m.key, body, "", 200), "success") != id {
 			t.Fatal("wrong cloud operation")

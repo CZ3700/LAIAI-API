@@ -40,11 +40,25 @@ class Models(unittest.TestCase):
         self.assertEqual(len(rows), 4)
         self.assertEqual(rows[0]["provider"], "veo")
         self.assertEqual(rows[1]["provider"], "vertex")
-        self.assertIn("interactions", rows[2]["reason"])
-        self.assertEqual(rows[2]["status"], "未测")
+        self.assertEqual(rows[2]["ingress"], "/v1/videos")
+        self.assertEqual(rows[2]["upstream"], "/v1beta1/projects/lab-vertex/locations/global/interactions")
+        self.assertEqual(rows[2]["selector"], "model")
+        self.assertEqual(rows[2]["status"], "合成回放通过")
+        self.assertEqual(rows[2]["polls"], 1)
         self.assertEqual(rows[3]["selector"], "action")
         self.assertEqual(rows[3]["value"], "MUSIC")
         self.assertTrue(all(r["live"] == "未测" for r in rows))
+
+    def test_omni_must_not_claim_veo(self):
+        for model in run.OMNI:
+            observed = run.expected("vertex-ai", model)
+            self.assertEqual(observed["value"], model)
+            self.assertTrue(observed["upstream"].endswith("/global/interactions"))
+        for event in self.events:
+            if event["Action"] == "output" and "gemini-omni" in event["Test"]:
+                event["Output"] = event["Output"].replace("/global/interactions", "/global/fetchPredictOperation")
+        with self.assertRaises(ValueError):
+            self.check(self.events)
 
     def test_completeness_and_order(self):
         for i, e in enumerate(self.events):

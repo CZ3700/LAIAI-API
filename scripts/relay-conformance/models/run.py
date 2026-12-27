@@ -19,7 +19,6 @@ TEST = "TestE05ModelDeclarations"
 PIN = "0143253591179419b6a1a374ee8e350018dd6c66"
 SHA = "9f8b20db6c1040b148cb74d2141a056d49841a89bdb6da2cd785b747456ac256"
 OMNI = {"gemini-omni-1.1-flash-preview", "gemini-omni-1.2-flash", "gemini-omni-flash-preview"}
-GAP = "需 Vertex v1beta1 /interactions 异步视频和 background=true。现有 Veo 仅接受 veo-*，同步交互不接后台任务。"
 COMMAND = ["go", "test", "-p", "1", "-tags=sonic", "-race", "-count=1", "-timeout=5m",
            "-json", "-run", f"^{TEST}$", "./core/internal/server"]
 
@@ -52,8 +51,6 @@ def inventory(folder):
 
 def expected(plugin, model):
     """Independent checks for the public operation, model selector and physical service."""
-    if plugin == "vertex-ai" and model in OMNI:
-        return None
     provider, selector, value, product, polls = plugin, "model", model, "video", 1
     target = None
     if plugin == "alibaba":
@@ -74,6 +71,9 @@ def expected(plugin, model):
         path = "/api/v3/contents/generations/tasks"
         if model.startswith("doubao-seedream-"):
             path, product, polls = "/api/v3/images/generations", "image", 0
+    elif plugin == "vertex-ai" and model in OMNI:
+        provider, path = "vertex", "/v1/videos"
+        target = "/v1beta1/projects/lab-vertex/locations/global/interactions"
     elif plugin in ("google", "vertex-ai"):
         selector = "path"
         suffix = f"models/{model}:predictLongRunning"
@@ -113,7 +113,8 @@ def expected(plugin, model):
         provider, path = "xai_video", "/v1/videos/generations"
     else:
         raise ValueError(f"unknown plugin {plugin}")
-    public = path if plugin in {"sunoapi", "sora"} else "/" + plugin + path
+    hosted = plugin == "vertex-ai" and model in OMNI
+    public = path if hosted or plugin in {"sunoapi", "sora"} else "/" + plugin + path
     return dict(plugin=plugin, model=model, provider=provider, ingress=public, upstream=target or path,
                 selector=selector, value=value, product=product, missing=401, denied=403,
                 http=202 if plugin == "sora" else 200, submits=1, polls=polls, captures=1,
@@ -146,9 +147,6 @@ def report(cases, binding, events):
     rows = []
     for plugin, model in cases:
         want = expected(plugin, model)
-        if want is None:
-            rows.append(dict(plugin=plugin, model=model, status="未测", live="未测", reason=GAP))
-            continue
         name = f"{TEST}/{plugin}/{model}"
         take("run", name)
         observed = take("output", name, "MODEL", want)

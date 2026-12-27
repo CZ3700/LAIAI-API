@@ -1,6 +1,6 @@
 # G2 · 模型声明逐条回放
 
-按固定 E05 清单的 `(插件, 模型)` 计数。121 条声明共 117 个名称，Google 与 Vertex 的 4 个同名 Veo 模型分别走各自的鉴权、路由和轮询。每条已测声明选取一种匹配的原生任务。预期分布为 77 条视频、39 条图像、1 条音频和 1 条文本，另有 3 条未测。
+按固定 E05 清单的 `(插件, 模型)` 计数。121 条声明共 117 个名称，Google 与 Vertex 的 4 个同名 Veo 模型分别走各自的鉴权、路由和轮询。每条声明选取一种匹配的任务。预期分布为 80 条视频、39 条图像、1 条音频和 1 条文本。
 
 ## 运行与复算
 
@@ -26,6 +26,6 @@ python3 -B scripts/relay-conformance/models/run.py --verify "$inventory" "$out"
 
 配置合成渠道和价格，每条声明签发只允许该模型的密钥。先断言无密钥为 401、越权模型为 403，且未发送或冻结资金。授权提交必须到达指定上游，匹配方法、完整路径、鉴权和 JSON 内容。模型可能由请求字段、路径或 Suno 动作选择。核对结果响应、单次调用尝试、单次结算和账本平衡。
 
-31 个同步图像用例核对 URL 和 `delivered`。其余 87 个异步用例还核对受理、轮询、平台任务归属、加密产物引用和 `available`。同组织的其他密钥及外组织密钥查询产物列表均须返回 404。本项不下载或解码媒体，不测厂商真实开通、价格、效果、生产部署或全部参数组合，也不执行对照项目。
+31 个同步图像用例核对 URL 和 `delivered`。其余 90 个异步用例还核对受理、轮询、平台任务归属、加密产物引用和 `available`。同组织的其他密钥及外组织密钥查询产物列表均须返回 404。三条 Omni 用例还需通过已鉴权取件验证合成字节。本项不测厂商真实开通、价格、效果、生产部署或全部参数组合，也不执行对照项目。
 
-任务选择参考固定 New API 提交 `0143253591179419b6a1a374ee8e350018dd6c66` 的 `plugins/alibaba_responses_test.go`、`plugins/tasks/vidu/plugin.js` 等。按其 `plugins/vertex_ai_responses_test.go` 中的 `TestVertexAIOmniBuildSubmitRequest`，三个 Vertex `gemini-omni-*` 声明需要 `POST /v1beta1/projects/{project}/locations/global/interactions` 及 `background=true` 的异步视频流程。当前 `core/internal/relay/veo_target.go` 要求 `veo-` 前缀，`core/internal/relay/gemini_interactions.go` 排除后台任务，故这三行明确保留为未测。
+任务选择参考固定 New API 提交 `0143253591179419b6a1a374ee8e350018dd6c66` 的 `plugins/alibaba_responses_test.go`、`plugins/tasks/vidu/plugin.js` 和 `plugins/vertex_ai_responses_test.go`。三个 Vertex `gemini-omni-*` 声明走单独的全局区域测试项目，显式将 `/v1/videos` 绑定到 `vertex-ai`，核对 `POST /v1beta1/projects/{project}/locations/global/interactions` 和 `background=true`。只测试文生视频、按次单价与内联结果。账户必须接受上游保存任务。根据 [Google 视频生成说明](https://docs.cloud.google.com/gemini/platform/models/video/generate-videos-from-text)，异步交互最长可保留 7 天，预览模型支持 3–10 秒，1.2 Flash 支持 3–15 秒。本地合成用例不向云端传输数据。

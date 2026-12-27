@@ -82,7 +82,7 @@ func (o *modelOrigin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case "poll":
 		o.polls++
-	case "read": // Hailuo v1 resolves the remote file ID after polling.
+	case "read": // Hailuo file resolution or verified inline Omni download.
 	default:
 		o.t.Error("unknown exchange")
 	}
@@ -144,6 +144,13 @@ func (c modelCase) exchanges(remote, base string) []proofVideoExchange {
 			result, usage = `"results":[{"url":"https://cdn.invalid/private-image"}]`, `{"image_count":1}`
 		}
 		poll.reply = fmt.Sprintf(`{"output":{"task_id":%q,"task_status":"SUCCEEDED",%s},"usage":%s}`, remote, result, usage)
+	case c.omni():
+		create.reply = fmt.Sprintf(`{"id":%q,"model":%q,"status":"in_progress"}`, remote, c.model)
+		poll.target = c.endpoint + "/" + remote
+		poll.reply = fmt.Sprintf(`{"id":%q,"model":%q,"status":"completed","steps":[{"type":"model_output","content":[{"type":"video","mime_type":"video/mp4","data":"c3ludGhldGljLXZpZGVv"}]}]}`, remote, c.model)
+		download := poll
+		download.kind = "read"
+		return []proofVideoExchange{create, poll, download}
 	case c.provider == "vertex" || c.provider == "veo":
 		path := strings.TrimSuffix(c.endpoint, ":predictLongRunning")
 		op := strings.TrimPrefix(path, "/"+c.google.version+"/") + "/operations/" + remote

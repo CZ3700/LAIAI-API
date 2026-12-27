@@ -14,8 +14,12 @@ type modelCase struct {
 	google            googleRoute
 }
 
+func (c modelCase) omni() bool {
+	return c.family == "vertex-ai" && strings.HasPrefix(c.model, "gemini-omni-")
+}
+
 func (c modelCase) publicPath() string {
-	if c.family == "sora" || c.family == "sunoapi" {
+	if c.family == "sora" || c.family == "sunoapi" || c.omni() {
 		return c.create
 	}
 	return "/" + c.family + c.create
@@ -54,6 +58,12 @@ func exampleModel(t *testing.T, family, model string) modelCase {
 		}
 		c.input = fmt.Sprintf(`{"model":%q,"content":[%s],"duration":5,"resolution":"720p","return_last_frame":true,"execution_expires_after":3600,"safety_identifier":"synthetic-test"}`, model, content)
 	case "google", "vertex-ai":
+		if c.omni() {
+			c.provider, c.create, c.endpoint = "vertex", mediaPath, "/v1beta1/projects/lab-vertex/locations/global/interactions"
+			c.input = fmt.Sprintf(`{"model":%q,"prompt":"blue sky","seconds":"8","size":"1280x720"}`, model)
+			c.wire = fmt.Sprintf(`{"model":%q,"store":true,"background":true,"input":[{"type":"text","text":"blue sky"}],"generation_config":{"video_config":{"task":"text_to_video"}},"response_format":[{"type":"video","duration":"8s","resolution":"720p","aspect_ratio":"16:9","delivery":"inline"}]}`, model)
+			break
+		}
 		c.selector = "path"
 		c.google = googleRoutes(family)[0]
 		c.google.model = model
