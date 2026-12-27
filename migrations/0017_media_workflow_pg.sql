@@ -84,6 +84,8 @@ CREATE TABLE IF NOT EXISTS task_remote_owners (
 );
 CREATE INDEX IF NOT EXISTS idx_task_historical_remote ON tasks(upstream_task_id)
     WHERE workflow_version=1 AND upstream_task_id<>'';
+CREATE INDEX IF NOT EXISTS idx_task_historical_enhancer ON tasks(task_id)
+    WHERE workflow_version=1 AND request_meta_json LIKE '%"s2_task_id"%';
 
 -- Authoritative platform creation window shared across PG-backed gateway processes.
 CREATE TABLE IF NOT EXISTS task_create_windows (

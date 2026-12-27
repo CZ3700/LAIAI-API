@@ -26,6 +26,10 @@ type cascadeTaskMeta struct {
 	ShortEdgePX        int     `json:"short_edge_px,omitempty"`
 	MaxConcurrent      int     `json:"max_concurrent,omitempty"`
 	S2ConfigID         uint64  `json:"s2_config_id,omitempty"`
+	S2Provider         string  `json:"s2_provider,omitempty"`
+	S2DispatchID       string  `json:"s2_dispatch_id,omitempty"`
+	S2CancelPending    bool    `json:"s2_cancel_pending,omitempty"`
+	S2Declined         bool    `json:"s2_declined,omitempty"`
 	S2RouteEnc         string  `json:"s2_route_enc,omitempty"`
 	S2CallbackBaseEnc  string  `json:"s2_callback_base_enc,omitempty"`
 	Stage              int     `json:"stage"` // 1 = 一阶段生成底稿，2 = 二阶段超分增强
@@ -606,16 +610,6 @@ func scaleTokensByMul(tokens int64, mul float64) int64 {
 	return int64(math.Round(float64(tokens) * mul))
 }
 
-func (s *Service) persistCascadeMeta(t *Task, meta *taskRequestMeta) {
-	b, err := json.Marshal(meta)
-	if err != nil {
-		return
-	}
-	raw := string(b)
-	_ = s.DB.Model(&Task{}).Where("id = ?", t.ID).Update("request_meta_json", raw).Error
-	t.RequestMetaJSON = raw
-}
-
 func (s *Service) pollCascadeTask(
 	ctx context.Context,
 	t *Task,
@@ -629,7 +623,11 @@ func (s *Service) pollCascadeTask(
 	}
 	if cm.Stage <= 1 {
 		if cm.S1VideoURL != "" {
-			s.submitCascadeStage2(ctx, t, fwd, meta)
+			if cm.S2CancelPending {
+				s.settleCancel(t, "cancelled before enhancement")
+				return
+			}
+			s.submitCascadeStage2(ctx, t, meta)
 			return
 		}
 		ad, err := adaptorForTask(t.Provider, fwd)
@@ -651,7 +649,13 @@ func (s *Service) pollCascadeTask(
 			}
 		case StatusFailed:
 			s.settleFailure(t, res.FailReason, true)
+		case StatusCancelled:
+			s.settleCancel(t, "cancelled upstream")
 		case StatusSucceeded:
+			if cm.S2CancelPending {
+				s.settleCancel(t, "cancelled before enhancement")
+				return
+			}
 			if res.ResultURL == "" && res.ResultRef != "" {
 				if fetcher, ok := ad.(ResultFetcher); ok {
 					u, ferr := s.fetchArtifactURL(ctx, t, s1Channel, fetcher, res.ResultRef)
@@ -688,8 +692,10 @@ func (s *Service) pollCascadeTask(
 					Updates(map[string]any{"status": StatusRunning, "started_at": now}).Error
 				t.Status = StatusRunning
 			}
-			s.persistCascadeMeta(t, meta)
-			s.submitCascadeStage2(ctx, t, fwd, meta)
+			if err := saveLegacyCascade(s.DB.WithContext(ctx), t, meta); err != nil {
+				return
+			}
+			s.submitCascadeStage2(ctx, t, meta)
 		}
 		return
 	}
@@ -699,27 +705,34 @@ func (s *Service) pollCascadeTask(
 		return
 	}
 
-	// Stage 2: 轮询超分通道
-	timeoutSecs := int64(cmp.Or(cm.S2TimeoutMins, uint64(10))) * 60
-	if cm.S2SubmittedAt > 0 && s.Now().Unix()-cm.S2SubmittedAt > timeoutSecs {
-		if cm.S2ResubmitCount < maxCascadeS2Resubmit {
-			cm.S2ResubmitCount++
-			cm.Stage = 1
-			cm.S2TaskID = ""
-			cm.S2ChannelID = 0
-			cm.S2CredentialID = 0
-			s.persistCascadeMeta(t, meta)
-			s.Log.Warn("cascade stage2 timeout, resubmitting", "task", t.TaskID, "attempt", cm.S2ResubmitCount)
-			s.submitCascadeStage2(ctx, t, fwd, meta)
+	if meta.ConflictHash != "" {
+		s.settleFailure(t, errRemoteConflict.Error(), false)
+		return
+	}
+	if cm.S2Declined {
+		s.settleLegacyDecline(t, cm)
+		return
+	}
+	// The per-provider timeout is not a negative acknowledgement. Keep the
+	// receipt and reconcile until completion or the task-wide deadline.
+	if cm.S2TaskID == "" || cm.S2DispatchID == "" {
+		if err := s.bindLegacyEnhancement(ctx, t, meta, cm.S2TaskID); err != nil {
+			if errors.Is(err, errRemoteConflict) {
+				s.settleFailure(t, errRemoteConflict.Error(), false)
+			}
 			return
 		}
-		s.settleFailure(t, "cascade stage2 super-resolution timeout", false)
-		return
 	}
 
 	s2Ch := &relay.Channel{}
 	if err := s.DB.First(s2Ch, cm.S2ChannelID).Error; err != nil {
 		s.settleFailure(t, "cascade stage2 channel missing", false)
+		return
+	}
+	if cm.S2ConfigID != 0 {
+		relay.HydrateChannelConfig(s.DB.WithContext(ctx), s2Ch, cm.S2ConfigID)
+	}
+	if s2Ch.Status != 1 || cm.S2Provider != "" && cm.S2Provider != s2Ch.Provider {
 		return
 	}
 	s2Res, err := s.queryLegacy(ctx, t, volcMediaEnhanceTask{}, s2Ch, buildCascadeS2Forward(cm), cm.S2CredentialID, cm.S2Model, cm.S2TaskID)
@@ -735,19 +748,16 @@ func (s *Service) pollCascadeTask(
 		}
 		scaled := scaleTokensByMul(cm.S1CompletionTokens, cm.ResMul)
 		s.scrubCascadeAndSettleSuccess(t, meta, s2Res.ResultURL, cm.S1LastFrameURL, scaled)
+	case StatusCancelled:
+		s.settleCancel(t, "enhancement cancelled upstream")
 	case StatusFailed:
 		s.settleFailure(t, "cascade stage2 failed: "+s2Res.FailReason, true)
 	}
 }
 
-func (s *Service) submitCascadeStage2(
-	ctx context.Context,
-	t *Task,
-	fwd *forward.ResolvedForward,
-	meta *taskRequestMeta,
-) {
+func (s *Service) submitCascadeStage2(ctx context.Context, t *Task, meta *taskRequestMeta) {
 	cm := meta.Cascade
-	if cm == nil || cm.S1VideoURL == "" {
+	if cm == nil || cm.Stage > 1 || cm.S2DispatchID != "" || cm.S2CancelPending || cm.S1VideoURL == "" {
 		return
 	}
 	if cm.Engine == "tencent" {
@@ -791,43 +801,45 @@ func (s *Service) submitCascadeStage2(
 		s.settleFailure(t, "cascade stage2 build request failed", false)
 		return
 	}
-	slot, err := s.acquireDispatch(ctx, s2Ch, t, 0, "media")
+	target := *t
+	target.Stage, target.CredentialID = 2, credID
+	slot, err := s.acquireDispatch(ctx, s2Ch, &target, cm.S2ResubmitCount, "media")
 	if err != nil {
 		return
 	}
 	defer slot.Close()
-	if s.validateDispatchCredential(slot.Context, s2Ch, t.OrgID, credID, s2Model, credEnc) != nil {
+	if err := s.startLegacyEnhancement(slot.Context, t, meta, s2Ch, credID, cred); err != nil {
+		return
+	}
+	if !s.canSend(slot.Context, s2Ch, t) || s.validateDispatchCredential(slot.Context, s2Ch, t.OrgID, credID, s2Model, credEnc) != nil {
+		s.rejectLegacyEnhancement(t, cm.S2DispatchID, true)
 		return
 	}
 	slot.sent = true
-	resp, err := s.Client.Do(upReq.WithContext(slot.Context))
+	resp, err := s.createRequest(upReq.WithContext(slot.Context), s2Ch, &target, ad, credEnc)
 	if err != nil {
 		slot.outcome(nil, err)
-	}
-	if err != nil {
-		s.Log.Warn("cascade stage2 submit unreachable, will retry", "task", t.TaskID)
+		if failedBeforeConnect(err) {
+			s.rejectLegacyEnhancement(t, cm.S2DispatchID, true)
+		}
 		return
 	}
 	defer resp.Body.Close()
-	s.recordCredentialResponse(ctx, s2Ch, credID, s2Model, credEnc, resp)
-	s2TaskID, err := ad.ParseSubmit(resp)
+	id, _, err := parseCreateResponse(ad, resp)
 	slot.outcome(resp, err)
 	if err != nil {
-		var rej *UpstreamRejectedError
-		if errors.As(err, &rej) {
-			s.settleFailure(t, "cascade stage2 rejected: "+rej.Message, true)
-			return
+		var rejection *UpstreamRejectedError
+		switch {
+		case errors.As(err, &rejection):
+			s.rejectLegacyEnhancement(t, cm.S2DispatchID, false)
+		case resp.Header.Get("X-Task-Accepted") == "false":
+			s.rejectLegacyEnhancement(t, cm.S2DispatchID, true)
 		}
-		s.Log.Warn("cascade stage2 submit failed, will retry", "task", t.TaskID)
 		return
 	}
-	cm.Stage = 2
-	cm.S2ChannelID = s2Ch.ID
-	cm.S2CredentialID = credID
-	cm.S2TaskID = s2TaskID
-	cm.S2SubmittedAt = s.Now().Unix()
-	s.persistCascadeMeta(t, meta)
-	_ = fwd
+	if err := s.bindLegacyEnhancement(context.Background(), t, meta, id); errors.Is(err, errRemoteConflict) {
+		s.settleFailure(t, errRemoteConflict.Error(), false)
+	}
 }
 
 func (s *Service) pickStage2Channel(s2Model string) (*relay.Channel, error) {
@@ -880,18 +892,17 @@ func (s *Service) scrubCascadeAndSettleSuccess(
 	// 终态落库前清空内部 S1 临时链接与 S2 渠道信息，只保留对外安全字段（target_resolution/res_mul/last_frame_url）。
 	if meta.Cascade != nil {
 		meta.Cascade.S1VideoURL = ""
-		meta.Cascade.S2ChannelID = 0
-		meta.Cascade.S2CredentialID = 0
-		meta.Cascade.S2TaskID = ""
+		meta.Cascade.S1LastFrameURL = ""
+		meta.Cascade.clearEnhancer()
 	}
 	if lastFrameURL != "" {
 		meta.LastFrameURL = lastFrameURL
 	}
-	if b, err := json.Marshal(meta); err == nil {
-		_ = s.DB.Model(&Task{}).Where("id = ?", t.ID).Update("request_meta_json", string(b)).Error
-		t.RequestMetaJSON = string(b)
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return
 	}
-	s.settleSuccess(t, QueryResult{
+	s.settleSuccessWithMeta(t, string(b), QueryResult{
 		Status:           StatusSucceeded,
 		ResultURL:        finalVideoURL,
 		LastFrameURL:     lastFrameURL,

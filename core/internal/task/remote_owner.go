@@ -152,7 +152,7 @@ func (s *Service) claimRemote(tx *gorm.DB, t *Task, key taskRemoteOwner) error {
 			return &remoteConflict{prior}
 		}
 	}
-	return nil
+	return s.checkHistoricalEnhancers(tx, t, key)
 }
 
 func (s *Service) duplicateTask(t *Task, id string, marked bool, cause error) *Task {
