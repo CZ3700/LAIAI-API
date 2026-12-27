@@ -298,6 +298,17 @@ func (r *Relay) protocolDecisionFor(ch *Channel, model string, key *identity.API
 	if level == "" {
 		return protocolDecision{level: levelUnknown, missing: "operation"}
 	}
+	// A previous response is scoped to the original storage grant. Draining
+	// new bindings leaves existing ones readable, revocation never does.
+	if env.parent != nil && op != ModeResponsesWS {
+		original := p
+		if op == ModeResponsesCompact {
+			original, _ = lookupProfile(ch, env.parent.UpstreamModel, ModeResponses)
+		}
+		if original.Features["store"].Level != levelNative || !slices.Contains(original.StoreOrgs, key.OrgID) || original.Suspended {
+			return protocolDecision{level: levelUnsupported, missing: "previous_response_id"}
+		}
+	}
 	result := protocolDecision{level: level, profile: p}
 	if op == ModeResponsesCompact && env.policy.DisableCompact || op == ModeResponsesWS && env.policy.DisableWebSocket {
 		return protocolDecision{level: levelUnsupported, missing: "operation"}

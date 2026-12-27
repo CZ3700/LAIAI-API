@@ -39,6 +39,9 @@ func (r *Relay) PollResponsesOnce(ctx context.Context, limit int) (int, error) {
 	limit = min(limit, 100)
 	db := r.DB.WithContext(ctx)
 	clock := responseClock(db)
+	if err := expireResponseReferences(db, limit); err != nil {
+		return 0, err
+	}
 	// Drop the encrypted locator at the retention boundary. An unsettled
 	// operation without usage remains quarantined for reconciliation.
 	expired := db.Model(&responseJob{}).Select("request_id").Where("reference IS NOT NULL AND expires_at <= " + clock + " AND lease_until <= " + clock).Order("expires_at").Limit(limit)

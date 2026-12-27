@@ -20,6 +20,7 @@ type protocolEnvelope struct {
 	ws                                  *responseTurn
 	relay                               *Relay
 	requestID                           string
+	referenceExpiry                     int64
 	parent                              *responseBinding
 	target                              responseBinding
 	targetProfile                       ProtocolProfile

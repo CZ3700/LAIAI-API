@@ -21,17 +21,19 @@ import (
 func protocolNodes(t *testing.T) (*gin999, *gin999, *redis.Client) {
 	t.Helper()
 	a, db := setupRelayServer(t)
-	filenames, err := filepath.Glob("../../../migrations/*_response_jobs_pg.sql")
-	if err != nil || len(filenames) != 1 {
-		t.Fatalf("response job migration: %v %v", filenames, err)
-	}
-	schema, err := os.ReadFile(filenames[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	ddl, _, _ := strings.Cut(string(schema), "COMMENT ON TABLE")
-	if err := db.Exec(ddl).Error; err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"response_jobs", "response_references"} {
+		filenames, err := filepath.Glob("../../../migrations/*_" + name + "_pg.sql")
+		if err != nil || len(filenames) != 1 {
+			t.Fatalf("response migration: %v %v", filenames, err)
+		}
+		schema, err := os.ReadFile(filenames[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		ddl, _, _ := strings.Cut(string(schema), "COMMENT ON TABLE")
+		if err := db.Exec(ddl).Error; err != nil {
+			t.Fatal(err)
+		}
 	}
 	cli := testredis.Start(t)
 	a.srv.relay.UseRedisRateLimiter(cli)

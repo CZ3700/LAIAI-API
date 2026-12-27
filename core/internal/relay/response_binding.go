@@ -85,13 +85,21 @@ func (r *Relay) putResponseBinding(ctx context.Context, e *protocolEnvelope, id 
 	if !e.store || !validResponseID(id) {
 		return nil
 	}
+	storageCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	ttl, err := r.reserveResponseReference(storageCtx, e, id)
+	if err != nil {
+		if errors.Is(err, errBindingConflict) {
+			r.Log.Warn("response reference conflict", "request_id", e.requestID)
+		}
+		return err
+	}
 	cli := r.bindingRedis()
 	if cli == nil {
+		if e.background {
+			return nil
+		}
 		return errors.New("relay: response store unavailable")
-	}
-	ttl := min(time.Duration(e.targetProfile.RetentionSeconds)*time.Second, localResponseRetention)
-	if ttl <= 0 {
-		return errBindingConflict
 	}
 	b := e.target
 	b.Ready = false
@@ -99,10 +107,11 @@ func (r *Relay) putResponseBinding(ctx context.Context, e *protocolEnvelope, id 
 	b.Ready = ready
 	value, _ := json.Marshal(b)
 	keys := responseBindingKeys(e.orgID, e.keyID, e.publicModel, id)
-	storageCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-	defer cancel()
 	result, err := registerResponseScript.Run(storageCtx, cli, keys, e.publicModel, pending, value, ttl.Milliseconds()).Int()
 	if err != nil {
+		if e.background {
+			return nil
+		}
 		return err
 	}
 	if result != 1 {
@@ -229,32 +238,39 @@ func (a *nativeResponsesAdapter) recordBinding(c context.Context, res *nativeRes
 	return a.env.relay.putResponseBinding(c, a.env, res.ID, res.Status == "completed")
 }
 
-// A Redis hit on a background binding is only a hint. A confirmed job also
-// survives cache eviction or a Redis outage. All other references require the
-// original pair of live Redis keys, including the reverse index for retrieval.
+// The durable registration decides which source is authoritative. A missing
+// synchronous cache entry is not permission to recreate the binding. A
+// background reference never relies on the availability or contents of Redis.
 func (r *Relay) authorizedResponse(ctx context.Context, key *identity.APIKey, model, id string) (*responseBinding, *responseJob, *protocolProblem) {
 	if !validResponseID(id) {
 		return nil, nil, bindingNotFound()
 	}
-	b, problem := r.lookupResponseBinding(ctx, key, model, id)
-	if b != nil && !b.Background {
+	owner, err := responseOwner(r.DB.WithContext(ctx), key.OrgID, key.ID, id)
+	if err != nil {
+		return nil, nil, bindingUnavailable()
+	}
+	if owner == nil || !owner.Background {
+		b, issue := r.lookupResponseBinding(ctx, key, model, id)
+		if issue != nil {
+			return nil, nil, issue
+		}
+		if owner == nil || b.Background || b.Registration != owner.Registration {
+			return nil, nil, bindingNotFound()
+		}
 		return b, nil, nil
 	}
 	job, err := r.findResponse(ctx, key, id)
 	if err != nil {
 		return nil, nil, bindingUnavailable()
 	}
-	if job == nil {
-		if problem != nil {
-			return nil, nil, problem
-		}
+	if job == nil || owner.Registration != job.RequestID {
 		return nil, nil, bindingNotFound()
 	}
 	bound, err := job.binding()
 	if err != nil {
 		return nil, nil, bindingUnavailable()
 	}
-	if model != "" && bound.Model != model || b != nil && b.Registration != bound.Registration {
+	if model != "" && bound.Model != model {
 		return nil, nil, bindingNotFound()
 	}
 	return bound, job, nil

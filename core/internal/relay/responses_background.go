@@ -245,11 +245,12 @@ func (r *Relay) submitResponse(c *gin.Context, key *identity.APIKey, inv *invoca
 	result := r.doResponseControl(target, up, "")
 	saveCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
 	defer stop()
-	if result.response != nil && r.bindingRedis() != nil {
+	if result.response != nil {
+		e.referenceExpiry = j.ExpiresAt
 		// Pre-register only pending. The database, not the cache, decides
 		// whether this background response can be continued.
-		if err := r.putResponseBinding(saveCtx, e, result.response.ID, false); errors.Is(err, errBindingConflict) {
-			result = responseResult{status: 502, err: errBindingConflict}
+		if err := r.putResponseBinding(saveCtx, e, result.response.ID, false); err != nil {
+			result = responseResult{status: 502, err: err}
 		}
 	}
 	unknown := result.response == nil && !errors.Is(result.err, errResponseRejected)
