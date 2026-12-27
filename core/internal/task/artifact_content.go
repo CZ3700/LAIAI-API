@@ -1,0 +1,348 @@
+package task
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/relay"
+)
+
+// ContentRequester is optional. The host owns HTTP, redirects, Range and headers.
+type ContentRequester interface {
+	ContentRequest(context.Context, *relay.Channel, string, string) (*http.Request, error)
+}
+
+func (veoTask) ContentRequest(ctx context.Context, ch *relay.Channel, credential, uri string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
+	if err != nil {
+		return nil, errUnavailable
+	}
+	origin, err := url.Parse(ch.BaseURL)
+	if err != nil {
+		return nil, errUnavailable
+	}
+	// A pre-signed CDN URL may be used without the vendor's API header.
+	if strings.EqualFold(origin.Scheme, req.URL.Scheme) && strings.EqualFold(origin.Host, req.URL.Host) {
+		req.Header.Set("X-Goog-Api-Key", credential)
+	}
+	return req, nil
+}
+func (soraTask) ContentRequest(ctx context.Context, ch *relay.Channel, credential, videoID string) (*http.Request, error) {
+	if videoID == "" || strings.ContainsAny(videoID, "/\\?#") || videoID == "." || videoID == ".." {
+		return nil, errUnavailable
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(ch.BaseURL, "/")+"/videos/"+url.PathEscape(videoID)+"/content", nil)
+	if err != nil {
+		return nil, errUnavailable
+	}
+	req.Header.Set("Authorization", "Bearer "+credential)
+	return req, nil
+}
+
+func (s *Service) artifactTask(c *gin.Context) *Task {
+	key, ok := s.authKey(c)
+	if !ok {
+		return nil
+	}
+	if !key.AllowsIP(c.ClientIP()) {
+		taskErr(c, 403, "this api key is not allowed from your ip address")
+		return nil
+	}
+	t, err := s.getForKey(c.Request.Context(), key, c.Param("id"), true)
+	if err != nil {
+		taskLookupError(c, err)
+		return nil
+	}
+	if t.WorkflowVersion != 2 || t.hideArtifacts {
+		taskErr(c, 404, "task not found")
+		return nil
+	}
+	return t
+}
+
+func (s *Service) HandleArtifacts(c *gin.Context) {
+	t := s.artifactTask(c)
+	if t == nil {
+		return
+	}
+	if t.Artifacts == nil {
+		t.Artifacts = []ArtifactView{}
+	}
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(200, gin.H{"id": t.TaskID, "artifacts": t.Artifacts, "status": t.Status, "phase": t.Phase})
+}
+func (s *Service) HandleArtifactContent(c *gin.Context) {
+	t := s.artifactTask(c)
+	if t == nil {
+		return
+	}
+	ordinal, err := strconv.Atoi(c.Param("ordinal"))
+	if err != nil || ordinal < 1 {
+		taskErr(c, 404, "artifact not found")
+		return
+	}
+	s.serveArtifact(c, t, ordinal)
+}
+
+// Only a single byte interval is supported. Avoid forwarding ambiguous values,
+// multiple Range lines and multi-part range requests.
+func singleRange(h http.Header) bool {
+	values := h.Values("Range")
+	if len(values) == 0 {
+		return true
+	}
+	if len(values) != 1 {
+		return false
+	}
+	interval, ok := strings.CutPrefix(values[0], "bytes=")
+	if !ok {
+		return false
+	}
+	left, right, ok := strings.Cut(interval, "-")
+	if !ok || left == "" && right == "" {
+		return false
+	}
+	number := func(s string) (uint64, bool) {
+		if s == "" {
+			return 0, true
+		}
+		value, err := strconv.ParseUint(s, 10, 63)
+		return value, err == nil
+	}
+	start, sok := number(left)
+	end, eok := number(right)
+	return sok && eok && (left != "" || end > 0) && (right == "" || end >= start)
+}
+
+func copyValidators(dst, src http.Header) {
+	for _, name := range []string{"Range", "If-Range", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since"} {
+		if v := src.Get(name); v != "" {
+			dst.Set(name, v)
+		}
+	}
+	dst.Set("Accept-Encoding", "identity")
+}
+func safeContentType(raw, kind string) string {
+	typ, _, _ := mime.ParseMediaType(raw)
+	if strings.HasPrefix(typ, "video/") || strings.HasPrefix(typ, "audio/") || typ == "image/jpeg" || typ == "image/png" || typ == "image/webp" || typ == "image/gif" || typ == "image/avif" {
+		return typ
+	}
+	switch kind {
+	case "video":
+		return "video/mp4"
+	case "audio":
+		return "audio/mpeg"
+	case "image", "cover", "last_frame":
+		return "image/jpeg"
+	}
+	return "application/octet-stream"
+}
+
+func guardedDownload(allowPrivate bool, headers http.Header) *http.Client {
+	client := relay.NewGuardedMediaClient(2*time.Minute, allowPrivate)
+	policy := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := policy(req, via); err != nil {
+			return err
+		}
+		if relay.ValidateAdvancedUpstreamURL(req.URL.String(), allowPrivate) != nil {
+			return http.ErrUseLastResponse
+		}
+		req.Header.Del("Referer")
+		copyValidators(req.Header, headers)
+		return nil
+	}
+	return client
+}
+
+func (s *Service) openArtifact(req *http.Request, t *Task, a Artifact, client *http.Client, allowPrivate bool) (*http.Response, error) {
+	ctx := req.Context()
+	client, err := s.downloadClient(ctx, t, client)
+	if err != nil {
+		return nil, err
+	}
+	var out *http.Request
+	if a.URL != "" {
+		out, err = http.NewRequestWithContext(ctx, req.Method, a.URL, nil)
+	} else {
+		ch, credID, key, enc, chErr := s.continuationChannel(ctx, t)
+		if chErr != nil {
+			return nil, errUnavailable
+		}
+		fwd, fwdErr := s.fixedRoute(t, ch)
+		if fwdErr != nil {
+			return nil, errUnavailable
+		}
+		ad, adErr := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.dispatchModel(), t.TaskID, true)
+		if adErr != nil || s.validateDispatchCredential(ctx, ch, t.OrgID, credID, t.dispatchModel(), enc) != nil {
+			return nil, errUnavailable
+		}
+		switch impl := ad.(type) {
+		case ContentRequester:
+			out, err = impl.ContentRequest(ctx, ch, key, a.Ref)
+		case ContentStreamer:
+			// Legacy plugins may not support range. A full response remains 200.
+			stream, ct, streamErr := impl.StreamResult(ctx, client, ch, key, a.Ref)
+			if streamErr != nil {
+				return nil, streamErr
+			}
+			return &http.Response{StatusCode: 200, Body: stream, ContentLength: -1, Header: http.Header{"Content-Type": []string{ct}}}, nil
+		default:
+			return nil, errUnavailable
+		}
+	}
+	if err != nil || out == nil || relay.ValidateAdvancedUpstreamURL(out.URL.String(), allowPrivate) != nil {
+		return nil, errUnavailable
+	}
+	out.Method = req.Method
+	copyValidators(out.Header, req.Header)
+	return client.Do(out)
+}
+
+// A syntactically valid 206 for another interval would silently splice
+// different bytes into a resumed file. Match the requested interval, including
+// suffix and clipped ranges, and confirm the strong validator if supplied.
+func validContentRange(resp *http.Response, request http.Header) bool {
+	var start, end, total int64
+	value := resp.Header.Get("Content-Range")
+	n, err := fmt.Sscanf(value, "bytes %d-%d/%d", &start, &end, &total)
+	if n != 3 || err != nil || len(resp.Header.Values("Content-Range")) != 1 || start < 0 || end < start || total <= end || value != fmt.Sprintf("bytes %d-%d/%d", start, end, total) {
+		return false
+	}
+	if resp.ContentLength >= 0 && resp.ContentLength != end-start+1 {
+		return false
+	}
+	if validator := request.Get("If-Range"); validator != "" {
+		if strings.HasPrefix(validator, `"`) {
+			if validator != resp.Header.Get("ETag") {
+				return false
+			}
+		} else {
+			date, err := http.ParseTime(validator)
+			if err != nil || date.UTC().Format(http.TimeFormat) != resp.Header.Get("Last-Modified") {
+				return false
+			}
+		}
+	}
+	interval, ok := strings.CutPrefix(request.Get("Range"), "bytes=")
+	if !ok || !singleRange(request) {
+		return false
+	}
+	left, right, _ := strings.Cut(interval, "-")
+	first, _ := strconv.ParseInt(left, 10, 64)
+	last, _ := strconv.ParseInt(right, 10, 64)
+	if left == "" {
+		first = max(0, total-last)
+	}
+	if left == "" || right == "" {
+		last = total - 1
+	}
+	if start != first || end != min(last, total-1) {
+		return false
+	}
+	// Bound chunked responses by the interval the client was promised.
+	resp.ContentLength = end - start + 1
+	return true
+}
+
+func (s *Service) serveArtifact(c *gin.Context, t *Task, ordinal int) {
+	ctx := c.Request.Context()
+	row, a, err := s.loadArtifact(ctx, t, ordinal)
+	if err != nil {
+		taskLookupError(c, err)
+		return
+	}
+	c.Header("Cache-Control", "private, no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
+	if !singleRange(c.Request.Header) {
+		c.Status(416)
+		return
+	}
+	if a.Kind == "text" {
+		c.Header("Content-Type", "text/plain; charset=utf-8")
+		http.ServeContent(c.Writer, c.Request, "result.txt", t.SubmittedAt, strings.NewReader(a.Text))
+		if c.Request.Method == "GET" && c.Writer.Status() == 200 && c.Writer.Size() == len(a.Text) {
+			s.markDownloaded(ctx, t, ordinal, int64(len(a.Text)), "text/plain")
+		}
+		return
+	}
+	private := relay.AllowPrivateFromDB(s.DB.WithContext(ctx))
+	client := guardedDownload(private, c.Request.Header)
+	defer client.CloseIdleConnections()
+	resp, err := s.openArtifact(c.Request, t, a, client, private)
+	if err == nil && (resp.StatusCode == 403 || resp.StatusCode == 404 || resp.StatusCode == 410) {
+		resp.Body.Close()
+		if a, err = s.refreshArtifact(ctx, t, row, a); err == nil {
+			resp, err = s.openArtifact(c.Request, t, a, client, private)
+		}
+	}
+	if err != nil {
+		if downloadLimited(c, err) {
+			return
+		}
+		taskErr(c, 502, "content unavailable, retry later")
+		return
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case 200, 304, 412, 416:
+	case 206:
+		if !validContentRange(resp, c.Request.Header) {
+			taskErr(c, 502, "invalid content range")
+			return
+		}
+	default:
+		taskErr(c, 502, "content unavailable, retry later")
+		return
+	}
+	for _, key := range []string{"ETag", "Last-Modified", "Accept-Ranges"} {
+		if v := resp.Header.Get(key); v != "" {
+			c.Header(key, v)
+		}
+	}
+	if resp.StatusCode == 206 || resp.StatusCode == 416 {
+		if v := resp.Header.Get("Content-Range"); v != "" {
+			c.Header("Content-Range", v)
+		}
+	}
+	if resp.StatusCode != 200 && resp.StatusCode != 206 {
+		c.Status(resp.StatusCode)
+		return
+	}
+	ct := safeContentType(resp.Header.Get("Content-Type"), a.Kind)
+	c.Header("Content-Type", ct)
+	if resp.ContentLength >= 0 {
+		c.Header("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
+	}
+	c.Status(resp.StatusCode)
+	if c.Request.Method == http.MethodHead {
+		return
+	}
+	var src io.Reader = resp.Body
+	if resp.StatusCode == 206 {
+		src = io.LimitReader(resp.Body, resp.ContentLength)
+	}
+	n, err := io.Copy(c.Writer, src)
+	if err != nil || resp.ContentLength >= 0 && resp.ContentLength != n {
+		s.Log.Warn("artifact download interrupted", "task", t.TaskID, "ordinal", ordinal)
+		return
+	}
+	if resp.StatusCode == 200 && n > 0 {
+		s.markDownloaded(ctx, t, ordinal, n, ct)
+	}
+}
+
+func (s *Service) markDownloaded(ctx context.Context, t *Task, ordinal int, n int64, mediaType string) {
+	if err := s.customerArtifacts(ctx, t).Where("ordinal=?", ordinal).
+		Updates(map[string]any{"byte_size": n, "state": "downloaded", "media_type": mediaType}).Error; err != nil {
+		s.Log.Warn("artifact download receipt unavailable", "task", t.TaskID, "ordinal", ordinal)
+	}
+}

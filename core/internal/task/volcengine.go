@@ -29,12 +29,16 @@ type Adaptor interface {
 }
 
 type QueryResult struct {
-	Status           string // 归一化到本包 Status* 常量
-	ResultURL        string
-	LastFrameURL     string
-	CompletionTokens int64
-	RawUsage         json.RawMessage
-	FailReason       string
+	UnknownStatusHash string
+	ProviderCancelled bool
+	Artifacts         []Artifact
+	DurationSource    string
+	Status            string // 归一化到本包 Status* 常量
+	ResultURL         string
+	LastFrameURL      string
+	CompletionTokens  int64
+	RawUsage          json.RawMessage
+	FailReason        string
 	// ResultRef：产物二跳取件的中间引用（如 hailuo 的 file_id）——succeeded 时若 ResultURL 为空
 	// 而 ResultRef 非空且 adaptor 实现 ResultFetcher，pollOne 会二跳换取真实 ResultURL（接口缺口②）。
 	ResultRef        string
@@ -283,6 +287,16 @@ func (volcengineTask) SubmitRequestWithForward(
 		raw["content"] = in.Content
 	}
 	payload := forward.BuildVolcengineVideoBody(upstreamModel, raw)
+	if in.protocol.Native && in.ParentID == "" && in.RawBody["content"] != nil {
+		native := rawNativeBody(in, upstreamModel)
+		maps.Copy(native, payload)
+		payload = native
+	}
+	if in.protocol.Version != "" {
+		if fps, ok := anyFloat64(firstAnyNonNil(raw["framespersecond"], raw["fps"])); ok && fps > 0 {
+			payload["framespersecond"] = fps
+		}
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -484,6 +498,7 @@ func (volcengineTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 		ServiceTier:      strings.TrimSpace(parsed.ServiceTier),
 		SafetyIdentifier: strings.TrimSpace(parsed.SafetyIdentifier),
 	}
+	out.Duration, out.DurationSource = trustedDuration(parsed.Duration, nil)
 	switch parsed.Status {
 	case "queued":
 		out.Status = StatusQueued
@@ -496,8 +511,7 @@ func (volcengineTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	case "failed":
 		out.Status = StatusFailed
 	default:
-		// 未知状态保守按 running 处理（下轮再看），不误杀任务
-		out.Status = StatusRunning
+		out.unknown(parsed.Status)
 	}
 	return out, nil
 }

@@ -331,7 +331,7 @@ func (c *Client) CallAPI(
 		}
 
 		if status < 200 || status >= 300 {
-			if service == "ark" && attempt < MaxRateLimitRetries && IsAPIRateLimited(status, string(respBytes)) {
+			if service == "ark" && !durableAssetDispatch(ctx) && attempt < MaxRateLimitRetries && IsAPIRateLimited(status, string(respBytes)) {
 				ActivateRateLimitThrottle(scope, action)
 				if jerr := c.sleepRateLimitJitter(ctx, attempt+1); jerr != nil {
 					return respBytes, status, jerr

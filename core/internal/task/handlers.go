@@ -14,7 +14,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
-	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"gorm.io/gorm"
 )
@@ -39,8 +38,12 @@ type createReq struct {
 // （{"Model":...} 曾被受理）——这里保持兼容：精确键优先，变体键回退；且**所有**大小写变体
 // 从 Params 剔除（否则 "Model" 变体键随透传进上游体，first-wins 解析器会用它顶掉平台权威值）。
 func bindCreateReq(c *gin.Context) (*createReq, error) {
-	var all map[string]any
-	if err := c.ShouldBindJSON(&all); err != nil {
+	return bindVideoJSON(c, "")
+}
+
+func bindVideoJSON(c *gin.Context, modelHint string) (*createReq, error) {
+	all, err := readJSONBodyMap(c)
+	if err != nil {
 		return nil, err
 	}
 	rawCopy := make(map[string]any, len(all))
@@ -77,6 +80,9 @@ func bindCreateReq(c *gin.Context) (*createReq, error) {
 			fromFlat = true
 		}
 	}
+	if req.Model == "" {
+		req.Model = modelHint
+	}
 	if req.Model == "" || len(req.Content) == 0 {
 		return nil, errMissingModelContent
 	}
@@ -94,75 +100,7 @@ func bindCreateReq(c *gin.Context) (*createReq, error) {
 
 var errMissingModelContent = errors.New("task: model and content are required")
 
-func (s *Service) HandleCreate(c *gin.Context) {
-	key, ok := s.authKey(c)
-	if !ok {
-		return
-	}
-	// Entitlements 功能门（P0-2）：超管可按 org 关闭视频生成。
-	if ent, eerr := identity.LoadEntitlements(s.DB, key.OrgID); eerr == nil && !ent.FeatureVideo {
-		taskErr(c, http.StatusForbidden, "video generation is not enabled for this organization")
-		return
-	}
-	req, err := bindCreateReq(c)
-	if err != nil {
-		// 路由挂 MaxBytesReader（指令 P0-2）：超限读中断 → 413 诚实错误，不做大内存分配
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			taskErr(c, http.StatusRequestEntityTooLarge, "request body too large")
-			return
-		}
-		taskErr(c, http.StatusBadRequest, "model and content are required")
-		return
-	}
-	// 准入统一（指令 P0-1）：与 chat 同一套 Key 精细管控（IP 白名单/累计额度/模型白名单）
-	// + (org,model) 模型级限流。Gate 未装配 = 部署错误，fail-closed 拒绝而非放行。
-	if s.Gate == nil {
-		s.Log.Error("task admission gate not wired — refusing request")
-		taskErr(c, http.StatusInternalServerError, "server misconfigured")
-		return
-	}
-	if code, msg, allowed := s.Gate.GateKey(key, c.ClientIP(), req.Model); !allowed {
-		taskErr(c, code, msg)
-		return
-	}
-	if allowed, _ := s.Gate.AllowModelRate(key.OrgID, req.Model); !allowed {
-		c.Header("Retry-After", "60")
-		taskErr(c, http.StatusTooManyRequests, "model rate limit exceeded, slow down")
-		return
-	}
-	t, err := s.Submit(c.Request.Context(), SubmitInput{
-		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, GroupName: key.GroupName,
-		Model: req.Model, Content: req.Content, Params: req.Params, RawBody: req.RawBody,
-		RequestPath: c.Request.URL.Path, InboundPath: c.Request.URL.Path,
-		RequestBaseURL: InferPublicBaseURL(c.Request, s.DB),
-	})
-	var rejected *UpstreamRejectedError
-	var assetErr *AssetConvertError
-	switch {
-	case errors.As(err, &assetErr):
-		taskErr(c, http.StatusBadRequest, clipReason(assetErr.Message, 300))
-	case errors.As(err, &rejected):
-		// 上游 400 = 客户端任务参数问题（透传后常态错误面）：带上游解释转 400——
-		// 只进客户端响应（与透传上游错误体同性质），不进日志（红线 7）。
-		taskErr(c, http.StatusBadRequest, clipReason("upstream rejected task parameters: "+rejected.Message, 300))
-	case errors.Is(err, relay.ErrModelNotPriced) || errors.Is(err, relay.ErrNoChannel):
-		taskErr(c, http.StatusBadRequest, "model not available")
-	case errors.Is(err, ErrConcurrencyLimit):
-		c.Header("Retry-After", "10")
-		taskErr(c, http.StatusTooManyRequests, "concurrency limit reached, retry later")
-	case errors.Is(err, ErrKeyQuotaExceeded):
-		taskErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit") // chat 同文案
-	case errors.Is(err, ledger.ErrInsufficientBalance):
-		taskErr(c, http.StatusPaymentRequired, "insufficient balance")
-	case err != nil:
-		// err 只落合成摘要：*url.Error 回显完整上游 URL（红线 7，与 failover 日志同款纪律）
-		s.Log.Error("task submit failed", "err", summarizeSubmitErr(err))
-		taskErr(c, http.StatusBadGateway, "task submit failed")
-	default:
-		writeOpenAITask(c, http.StatusAccepted, t)
-	}
-}
+func (s *Service) HandleCreate(c *gin.Context) { s.handleVideo(c, "generate") }
 
 func buildOpenAITaskMap(t *Task) map[string]any {
 	if t == nil {
@@ -187,6 +125,20 @@ func buildOpenAITaskMap(t *Task) map[string]any {
 	}
 	if meta := parseTaskRequestMeta(t.RequestMetaJSON); meta != nil && meta.SafetyIdentifier != "" {
 		out["safety_identifier"] = meta.SafetyIdentifier
+	}
+	if t.WorkflowVersion == 2 {
+		if t.hideArtifacts {
+			delete(out, "artifacts")
+		}
+		view := taskToOfficialView(t)
+		view.WriteDuration(out)
+		if len(view.Results) > 0 {
+			list := make([]map[string]any, 0, len(view.Results))
+			for _, a := range view.Results {
+				list = append(list, map[string]any{"url": a.URL})
+			}
+			out["data"] = list
+		}
 	}
 	if t.ResultURL != "" {
 		if _, exists := out["data"]; !exists {
@@ -214,7 +166,7 @@ func writeOpenAITask(c *gin.Context, statusCode int, t *Task) {
 }
 
 func (s *Service) HandleGet(c *gin.Context) {
-	key, ok := s.authKeyFresh(c)
+	key, ok := s.authKey(c)
 	if !ok {
 		return
 	}
@@ -224,13 +176,9 @@ func (s *Service) HandleGet(c *gin.Context) {
 		taskErr(c, http.StatusForbidden, "this api key is not allowed from your ip address")
 		return
 	}
-	t, err := s.Get(key.OrgID, c.Param("id"))
+	t, err := s.getForKey(c.Request.Context(), key, c.Param("id"), true)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			taskErr(c, http.StatusNotFound, "task not found")
-			return
-		}
-		taskErr(c, http.StatusInternalServerError, "task query failed")
+		taskLookupError(c, err)
 		return
 	}
 	writeOpenAITask(c, http.StatusOK, t)
@@ -238,7 +186,7 @@ func (s *Service) HandleGet(c *gin.Context) {
 
 // HandleCancel handles DELETE /v1/video/generations/:id to cancel queued or running tasks.
 func (s *Service) HandleCancel(c *gin.Context) {
-	key, ok := s.authKeyFresh(c)
+	key, ok := s.authKey(c)
 	if !ok {
 		return
 	}
@@ -246,7 +194,10 @@ func (s *Service) HandleCancel(c *gin.Context) {
 		taskErr(c, http.StatusForbidden, "this api key is not allowed from your ip address")
 		return
 	}
-	t, err := s.CancelTask(c.Request.Context(), key.OrgID, c.Param("id"), false)
+	t, err := s.getForKey(c.Request.Context(), key, c.Param("id"), false)
+	if err == nil {
+		t, err = s.CancelTask(c.Request.Context(), key.OrgID, t.TaskID, false)
+	}
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			taskErr(c, http.StatusNotFound, "task not found")
@@ -256,7 +207,7 @@ func (s *Service) HandleCancel(c *gin.Context) {
 			taskErr(c, http.StatusConflict, "task cannot be cancelled in current state")
 			return
 		}
-		taskErr(c, http.StatusInternalServerError, "task cancel failed")
+		denyUnavailable(c)
 		return
 	}
 	writeOpenAITask(c, http.StatusOK, t)
@@ -266,7 +217,7 @@ func (s *Service) HandleCancel(c *gin.Context) {
 // sora 的产物是上游二进制流、veo 的产物 URI 带渠道 key（直接吐给用户=泄露凭证），
 // 平台用任务钉住的渠道凭证实时取流转发。鉴权/org 隔离与 HandleGet 同款；产物下发不额外计费。
 func (s *Service) HandleContent(c *gin.Context) {
-	key, ok := s.authKeyFresh(c)
+	key, ok := s.authKey(c)
 	if !ok {
 		return
 	}
@@ -274,13 +225,17 @@ func (s *Service) HandleContent(c *gin.Context) {
 		taskErr(c, http.StatusForbidden, "this api key is not allowed from your ip address")
 		return
 	}
-	t, err := s.Get(key.OrgID, c.Param("id")) // org 隔离谓词（红线 6）
+	t, err := s.getForKey(c.Request.Context(), key, c.Param("id"), true) // org 隔离谓词（红线 6）
 	if err != nil {
-		taskErr(c, http.StatusNotFound, "task not found")
+		taskLookupError(c, err)
 		return
 	}
 	if t.Status != StatusSucceeded {
 		taskErr(c, http.StatusNotFound, "no content for this task")
+		return
+	}
+	if t.WorkflowVersion == 2 {
+		s.serveArtifact(c, t, 1)
 		return
 	}
 	// SSRF 守卫（对抗 review CONFIRMED HIGH）：产物 URI 可能是上游返回的不可信绝对 URL——
@@ -308,7 +263,8 @@ func (s *Service) HandleContent(c *gin.Context) {
 	if t.ChannelConfigID != 0 {
 		relay.HydrateChannelConfig(s.DB, ch, t.ChannelConfigID)
 	}
-	ad, err := adaptorFor(t.Provider)
+	ch.Provider = t.Provider
+	ad, err := s.taskAdaptor(c.Request.Context(), ch, nil, t.OrgID, t.APIKeyID, t.Model, t.TaskID, true)
 	if err != nil {
 		taskErr(c, http.StatusBadGateway, "provider unavailable")
 		return
@@ -318,22 +274,22 @@ func (s *Service) HandleContent(c *gin.Context) {
 		taskErr(c, http.StatusNotFound, "no proxied content for this task")
 		return
 	}
-	// 凭证：任务钉住的 key（与轮询同口径，0035）
-	credEnc, credOK := ch.CredentialEnc, ch.CredentialEnc != ""
-	if t.CredentialID != 0 {
-		credEnc, credOK = relay.CredentialByID(s.DB, t.CredentialID)
-	}
-	if !credOK {
-		taskErr(c, http.StatusBadGateway, "channel credential unavailable")
+	ctx := c.Request.Context()
+	id, enc, ok := s.credentialForContinuation(ctx, ch, t.OrgID, t.CredentialID, t.Model)
+	credential, err := s.Keyring.Decrypt(enc)
+	if err != nil || !ok || t.CredentialID != 0 && id != t.CredentialID || s.validateDispatchCredential(ctx, ch, t.OrgID, id, t.Model, enc) != nil {
+		taskErr(c, 502, "channel credential unavailable")
 		return
 	}
-	credential, err := s.Keyring.Decrypt(credEnc)
-	if err != nil {
-		taskErr(c, http.StatusBadGateway, "channel credential unavailable")
+	guarded, err = s.downloadClient(ctx, t, guarded)
+	if downloadLimited(c, err) {
 		return
 	}
 	rc, contentType, err := streamer.StreamResult(c.Request.Context(), guarded, ch, credential, t.ResultRef)
 	if err != nil {
+		if downloadLimited(c, err) {
+			return
+		}
 		// err 不进日志（veo URI 带渠道 key，*url.Error 会回显完整 URL——红线 7，对抗 review CONFIRMED）
 		s.Log.Warn("task content stream failed", "task", t.TaskID)
 		taskErr(c, http.StatusBadGateway, "content fetch failed, retry later")
@@ -347,7 +303,7 @@ func (s *Service) HandleContent(c *gin.Context) {
 	c.Header("Cache-Control", "private, max-age=3600") // 产物含租户数据：private（对标 New API 的 public 有意收紧）
 	c.Status(http.StatusOK)
 	if _, err := io.Copy(c.Writer, rc); err != nil {
-		s.Log.Warn("task content stream interrupted", "task", t.TaskID, "err", err)
+		s.Log.Warn("task content stream interrupted", "task", t.TaskID)
 	}
 }
 
@@ -360,8 +316,15 @@ func (s *Service) proxyDirectContent(c *gin.Context, t *Task, guarded *http.Clie
 		taskErr(c, http.StatusBadGateway, "content fetch failed")
 		return
 	}
+	guarded, err = s.downloadClient(c.Request.Context(), t, guarded)
+	if downloadLimited(c, err) {
+		return
+	}
 	resp, err := guarded.Do(req)
 	if err != nil {
+		if downloadLimited(c, err) {
+			return
+		}
 		// 错误分类进日志（红线 7：绝不记 err 本身/URL——直链含签名；只记语义类别）。
 		// 常见根因：海外部署拉国内对象存储超时（timeout）、拨号守卫拒绝或 DNS 失败（unreachable）。
 		reason := "unreachable"
@@ -388,37 +351,29 @@ func (s *Service) proxyDirectContent(c *gin.Context, t *Task, guarded *http.Clie
 	c.Header("Cache-Control", "private, max-age=3600")
 	c.Status(http.StatusOK)
 	if _, err := io.Copy(c.Writer, resp.Body); err != nil {
-		s.Log.Warn("task direct content stream interrupted", "task", t.TaskID, "err", err)
+		s.Log.Warn("task direct content stream interrupted", "task", t.TaskID)
 	}
 }
 
-func (s *Service) authRawKey(c *gin.Context, raw string, fresh bool) (*identity.APIKey, bool) {
+func (s *Service) authRawKey(c *gin.Context, raw string) (*identity.APIKey, bool) {
 	if raw == "" {
 		taskErr(c, http.StatusUnauthorized, "missing api key")
 		return nil, false
 	}
-	var (
-		key *identity.APIKey
-		err error
-	)
-	if fresh {
-		key, err = identity.VerifyKey(s.DB.WithContext(c.Request.Context()), raw, s.Now())
-	} else {
-		key, err = s.verifyKey(c.Request.Context(), raw)
-	}
+	key, err := identity.VerifyKey(s.DB.WithContext(c.Request.Context()), raw, s.Now())
 	if err != nil {
-		taskErr(c, http.StatusUnauthorized, "invalid api key")
+		if errors.Is(err, identity.ErrKeyInvalid) || errors.Is(err, identity.ErrKeyRevoked) || errors.Is(err, identity.ErrKeyExpired) || errors.Is(err, identity.ErrNotActiveMember) {
+			taskErr(c, 401, "invalid api key")
+		} else {
+			denyUnavailable(c)
+		}
 		return nil, false
 	}
 	return key, true
 }
 
 func (s *Service) authKey(c *gin.Context) (*identity.APIKey, bool) {
-	return s.authRawKey(c, relay.ExtractAPIKey(c), false)
-}
-
-func (s *Service) authKeyFresh(c *gin.Context) (*identity.APIKey, bool) {
-	return s.authRawKey(c, relay.ExtractAPIKey(c), true)
+	return s.authRawKey(c, relay.ExtractAPIKey(c))
 }
 
 func taskErr(c *gin.Context, code int, msg string) {

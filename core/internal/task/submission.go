@@ -1,0 +1,727 @@
+package task
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/laiai/laiai-next/core/internal/forward"
+	"github.com/laiai/laiai-next/core/internal/idgen"
+	"github.com/laiai/laiai-next/core/internal/relay"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+const (
+	phaseReserved      = "reserved"
+	phaseDispatching   = "dispatching"
+	phaseConfirming    = "confirming"
+	phaseBound         = "bound"
+	phaseRunning       = "running"
+	phaseMaterializing = "materializing"
+	phaseCancelPending = "cancel_pending"
+	phaseTerminal      = "terminal"
+)
+
+type taskRun struct {
+	TaskID                          string `gorm:"primaryKey"`
+	OrgID, APIKeyID                 uint64
+	Model, Action, ParentID         string
+	OriginProvider, CascadeBucket   string
+	RequestHash                     string
+	IdempotencyKey                  *string
+	RetainUntil                     *time.Time
+	Phase, ReasonCode               string
+	Stage, Attempt                  int
+	Revision                        uint64
+	BindDeadline, Deadline, NextDue time.Time
+	LeaseOwner                      string
+	LeaseEpoch                      uint64
+	LeaseUntil                      *time.Time
+	PollCount                       int
+	UnknownStatusHash               string
+	UnknownStatusCount              int
+	Admitted                        bool
+	CallbackEnc, RouteEnc           string
+}
+type taskStep struct {
+	TaskID                                             string `gorm:"primaryKey"`
+	Stage                                              int    `gorm:"primaryKey"`
+	Attempt                                            int    `gorm:"primaryKey"`
+	DispatchID, Provider, AccountScope, Operation      string
+	ChannelID, ChannelConfigID, CredentialID           uint64
+	RouteVersion, Confirmation, UpstreamID, ObservedID string
+}
+
+func requireChange(res *gorm.DB) error {
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return errStaleRun
+	}
+	return nil
+}
+func digest(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
+
+func submissionHash(in SubmitInput) (string, error) {
+	// Only client semantics. JSON encoding sorts object keys and preserves array order.
+	// Some native APIs encode the action exclusively in the URL. Equivalent
+	// aliases of a generic create have no additional action component.
+	path := strings.TrimPrefix(in.InboundPath, "/v1/")
+	route := ""
+	for _, prefix := range []string{"/api/v1/tools/", "/ent/v2/", "text-to-video/", "image-to-video/", "omni-video/"} {
+		if strings.HasPrefix(strings.TrimPrefix(path, "/"), strings.TrimPrefix(prefix, "/")) {
+			route = strings.TrimPrefix(path, "/")
+			break
+		}
+	}
+	body, err := json.Marshal([]any{in.Model, in.Action, route, in.ParentID, in.Content, in.Params, in.RawBody, uploadIdentity(in.parts)})
+	if err != nil {
+		return "", err
+	}
+	return digest(string(body)), nil
+}
+
+func (t *Task) attachRun(r *taskRun) {
+	if r == nil {
+		return
+	}
+	t.run = r
+	t.WorkflowVersion = 2
+	t.Phase, t.Stage, t.Revision, t.ReasonCode = r.Phase, r.Stage, r.Revision, r.ReasonCode
+	if r.Phase != phaseTerminal {
+		t.NextPollMS = max(int64(1000), time.Until(r.NextDue).Milliseconds())
+	} else {
+		t.NextPollMS = 0
+	}
+}
+
+func (s *Service) loadRun(ctx context.Context, t *Task) error {
+	if t.WorkflowVersion != 2 {
+		return nil
+	}
+	var r taskRun
+	if err := s.DB.WithContext(ctx).Where("task_id=? AND org_id=? AND api_key_id=?", t.TaskID, t.OrgID, t.APIKeyID).First(&r).Error; err != nil {
+		return err
+	}
+	t.attachRun(&r)
+	return nil
+}
+func (s *Service) readSubmission(ctx context.Context, r *taskRun) (*Task, error) {
+	var t Task
+	err := s.DB.WithContext(ctx).Where("task_id=? AND org_id=? AND api_key_id=? AND workflow_version=2", r.TaskID, r.OrgID, r.APIKeyID).Take(&t).Error
+	if err != nil {
+		return nil, err
+	}
+	if err := s.loadRun(ctx, &t); err != nil {
+		return nil, err
+	}
+	if t.ReasonCode == "upstream_conflict" {
+		return nil, errRemoteConflict
+	}
+	return &t, nil
+}
+
+func (s *Service) deadlines(cfg modelPolicy) (time.Duration, time.Duration) {
+	total, bind := s.TaskTimeout, s.CallbackBindTimeout
+	if total <= 0 {
+		total = defaultTaskTimeout
+	}
+	if bind <= 0 {
+		bind = defaultCallbackBindTimeout
+	}
+	if cfg.TimeoutSec > 0 {
+		total = time.Duration(cfg.TimeoutSec) * time.Second
+	}
+	if cfg.BindSec > 0 {
+		bind = time.Duration(cfg.BindSec) * time.Second
+	}
+	return total, min(total, bind)
+}
+
+func (s *Service) claimSubmission(ctx context.Context, in SubmitInput, p mediaPolicy) (*taskRun, *Task, error) {
+	enabled := p.enabled(in.OrgID, in.Model)
+	if !enabled && (in.IdempotencyKey == "" || s.DB.Dialector.Name() != "postgres") {
+		return nil, nil, nil
+	}
+	hash, err := submissionHash(in)
+	if err != nil {
+		return nil, nil, err
+	}
+	var key *string
+	if in.IdempotencyKey != "" {
+		h := digest(in.IdempotencyKey)
+		key = &h
+	}
+	total, bind := s.deadlines(p.Models[in.Model])
+	db := s.DB.WithContext(ctx)
+	// The unique insert is the only ownership election. The loser waits for
+	// commit visibility, never selecting a channel or converting an asset.
+	if enabled {
+		var r taskRun
+		res := db.Raw(`INSERT INTO task_runs(task_id,org_id,api_key_id,model,action,parent_id,request_hash,idempotency_key,
+            phase,bind_deadline,deadline,lease_owner,lease_until)
+            VALUES(?,?,?,?,?,?,?,?, 'reserved',transaction_timestamp()+? * interval '1 ms',
+            transaction_timestamp()+? * interval '1 ms',?,clock_timestamp()+interval '3 minutes')
+            ON CONFLICT DO NOTHING RETURNING *`,
+			idgen.NewTaskLogID(), in.OrgID, in.APIKeyID, in.Model, in.Action, in.ParentID, hash, key,
+			bind.Milliseconds(), total.Milliseconds(), randHex(16)).Scan(&r)
+		if res.Error != nil {
+			return nil, nil, errUnavailable
+		}
+		if res.RowsAffected == 1 {
+			return &r, nil, nil
+		}
+	}
+	timeout := time.NewTimer(8 * time.Second)
+	defer timeout.Stop()
+	retry := time.NewTicker(20 * time.Millisecond)
+	defer retry.Stop()
+	for {
+		var r taskRun
+		err := db.Where("org_id=? AND api_key_id=? AND action=? AND idempotency_key=?", in.OrgID, in.APIKeyID, in.Action, key).Take(&r).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) && !enabled {
+			return nil, nil, errUnavailable
+		}
+		if err != nil {
+			return nil, nil, errUnavailable
+		}
+		if r.RequestHash != hash {
+			return nil, nil, errIdempotencyConflict
+		}
+		if r.Phase != phaseReserved || r.Stage > 1 {
+			existing, err := s.readSubmission(ctx, &r)
+			if err != nil && !errors.Is(err, errRemoteConflict) {
+				err = errUnavailable
+			}
+			return nil, existing, err
+		}
+		// Recover a pre-dispatch process loss on explicit resubmission only.
+		// A row coupled to a task already owns a hold and must not be recreated.
+		if enabled {
+			var taken taskRun
+			res := db.Raw(`UPDATE task_runs SET lease_owner=?,lease_epoch=lease_epoch+1,
+                lease_until=clock_timestamp()+interval '3 minutes',revision=revision+1
+                WHERE task_id=? AND phase='reserved' AND lease_until<clock_timestamp()
+                AND bind_deadline>clock_timestamp() AND NOT EXISTS (SELECT 1 FROM tasks WHERE task_id=?)
+                RETURNING *`, randHex(16), r.TaskID, r.TaskID).Scan(&taken)
+			if res.Error != nil {
+				return nil, nil, errUnavailable
+			}
+			if res.RowsAffected == 1 {
+				return &taken, nil, nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-timeout.C:
+			return nil, nil, errUnavailable
+		case <-retry.C:
+		}
+	}
+}
+func ownedReservation(tx *gorm.DB, r *taskRun) *gorm.DB {
+	return tx.Model(&taskRun{}).Where("task_id=? AND phase=? AND lease_owner=? AND lease_epoch=? AND lease_until>clock_timestamp()", r.TaskID, phaseReserved, r.LeaseOwner, r.LeaseEpoch)
+}
+func (s *Service) abandonReservation(r *taskRun) {
+	if r == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	// Neither a committed hold nor a durable intent may be discarded here.
+	ownedReservation(s.DB.WithContext(ctx), r).
+		Where("NOT EXISTS(SELECT 1 FROM tasks WHERE task_id=?) AND NOT EXISTS(SELECT 1 FROM task_steps WHERE task_id=?)", r.TaskID, r.TaskID).
+		Delete(&taskRun{})
+}
+
+func (s *Service) attachReservation(tx *gorm.DB, t *Task) error {
+	if t.run == nil {
+		return nil
+	}
+	if err := requireChange(tx.Exec("UPDATE tasks SET workflow_version=2 WHERE id=? AND workflow_version=1", t.ID)); err != nil {
+		return err
+	}
+	return requireChange(ownedReservation(tx, t.run).Where("admitted AND bind_deadline>clock_timestamp()").Updates(map[string]any{
+		"callback_enc":    t.run.CallbackEnc,
+		"cascade_bucket":  t.run.CascadeBucket,
+		"origin_provider": t.Provider,
+	}))
+}
+
+// Every transition locks the local task first. The current epoch, revision and
+// pinned route are read *after* the lock, never trusted from the worker snapshot.
+func lockRun(tx *gorm.DB, t *Task, owner bool) (*taskRun, error) {
+	var current Task
+	lock := clause.Locking{Strength: "UPDATE"}
+	if err := tx.Clauses(lock).Where("task_id=? AND org_id=? AND workflow_version=2", t.TaskID, t.OrgID).First(&current).Error; err != nil {
+		return nil, err
+	}
+	if current.APIKeyID != t.APIKeyID || current.ChannelID != t.ChannelID || current.ChannelConfigID != t.ChannelConfigID ||
+		current.CredentialID != t.CredentialID || current.UpstreamTaskID != t.UpstreamTaskID ||
+		(current.Status != StatusRunning && current.Status != StatusQueued) {
+		return nil, errStaleRun
+	}
+	var r taskRun
+	q := tx.Clauses(lock).Where("task_id=? AND revision=? AND stage=? AND phase<>?", t.TaskID, t.Revision, t.Stage, phaseTerminal)
+	if !t.expiry {
+		// A callback may still bind after an unbound candidate was read, but
+		// no observer can advance a task past its absolute total deadline.
+		q = q.Where("deadline>clock_timestamp()")
+	}
+	if owner {
+		if t.Phase == phaseReserved {
+			q = q.Where("bind_deadline>clock_timestamp()")
+		}
+		if t.run == nil || t.run.LeaseOwner == "" {
+			return nil, errStaleRun
+		}
+		q = q.Where("lease_owner=? AND lease_epoch=? AND lease_until>clock_timestamp()", t.run.LeaseOwner, t.run.LeaseEpoch)
+	}
+	if err := q.Take(&r).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, errStaleRun
+		}
+		return nil, err
+	}
+	return &r, nil
+}
+
+func advanceRun(tx *gorm.DB, r *taskRun, phase, reason string, updates map[string]any) error {
+	if updates == nil {
+		updates = map[string]any{}
+	}
+	updates["phase"], updates["reason_code"], updates["revision"] = phase, reason, r.Revision+1
+	res := tx.Model(&taskRun{}).Where("task_id=? AND revision=? AND phase<>?", r.TaskID, r.Revision, phaseTerminal).Updates(updates)
+	if err := requireChange(res); err != nil {
+		return err
+	}
+	return tx.Where("task_id=?", r.TaskID).Take(r).Error
+}
+
+type routeSnapshot struct {
+	Forward        *forward.ResolvedForward
+	BaseHash       string
+	AccountScope   string
+	AdapterVersion string
+	CredentialHash string
+}
+
+func accountScope(p mediaPolicy, ch *relay.Channel, credential string) string {
+	if ns := p.AccountScopes[ch.SelectedConfigID]; ns != "" && ch.SelectedConfigID != 0 {
+		return digest("account:" + ns)
+	}
+	return digest("credential:" + credential)
+}
+func (s *Service) snapshotRoute(ch *relay.Channel, fwd *forward.ResolvedForward, account, credential string) (string, string, error) {
+	b, err := json.Marshal(routeSnapshot{fwd, digest(ch.BaseURL), account, "media-v2", digest(credential)})
+	if err != nil {
+		return "", "", err
+	}
+	enc, err := s.Keyring.Encrypt(string(b))
+	return enc, digest(string(b)), err
+}
+func (s *Service) fixedRoute(t *Task, ch *relay.Channel) (*forward.ResolvedForward, error) {
+	if t.run == nil || t.run.RouteEnc == "" {
+		return nil, errUnavailable
+	}
+	raw, err := s.Keyring.Decrypt(t.run.RouteEnc)
+	var snap routeSnapshot
+	if err != nil || json.Unmarshal([]byte(raw), &snap) != nil || snap.BaseHash != digest(ch.BaseURL) || snap.AdapterVersion != "media-v2" {
+		return nil, errUnavailable
+	}
+	return snap.Forward, nil
+}
+
+func (s *Service) beginDispatch(ctx context.Context, t *Task, ch *relay.Channel, credID uint64, credential string, fwd *forward.ResolvedForward, p mediaPolicy, dispatchID string) (*taskStep, error) {
+	scope := accountScope(p, ch, credential)
+	if t.Stage == 2 {
+		cm := parseTaskRequestMeta(t.RequestMetaJSON).Cascade
+		if cm == nil {
+			return nil, errUnavailable
+		}
+		raw, err := s.Keyring.Decrypt(cm.S2RouteEnc)
+		var pin routeSnapshot
+		if err != nil || json.Unmarshal([]byte(raw), &pin) != nil || !s.matchesSnapshot(cm.S2RouteEnc, ch, credential) {
+			return nil, errUnavailable
+		}
+		scope = pin.AccountScope
+	}
+	route, version, err := s.snapshotRoute(ch, fwd, scope, credential)
+	if err != nil {
+		return nil, err
+	}
+	var run *taskRun
+	step := &taskStep{TaskID: t.TaskID, Stage: t.Stage, DispatchID: dispatchID, Provider: ch.Provider,
+		AccountScope: scope, Operation: "tasks", ChannelID: ch.ID, ChannelConfigID: ch.SelectedConfigID,
+		CredentialID: credID, RouteVersion: version, Confirmation: "intent"}
+	err = s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if t.Stage == 2 {
+			if err := lockEnhanceCapacity(tx, ch, t); err != nil {
+				return err
+			}
+		}
+		var err error
+		run, err = lockRun(tx, t, true)
+		if err != nil {
+			return err
+		}
+		if run.Phase != phaseReserved {
+			return errStaleRun
+		}
+		if t.Stage == 2 {
+			if err := updateActiveTask(tx, t, map[string]any{"channel_id": ch.ID, "channel_config_id": ch.SelectedConfigID, "credential_id": credID,
+				"provider": ch.Provider, "upstream_model": ch.UpstreamModel(t.dispatchModel())}); err != nil {
+				return err
+			}
+		}
+		step.Attempt = run.Attempt + 1
+		if err := tx.Create(step).Error; err != nil {
+			return err
+		}
+		return advanceRun(tx, run, phaseDispatching, "", map[string]any{"attempt": step.Attempt, "route_enc": route, "lease_until": gorm.Expr("clock_timestamp()+interval '3 minutes'")})
+	})
+	if err != nil {
+		return nil, err
+	}
+	if t.Stage == 2 {
+		t.ChannelID, t.ChannelConfigID, t.Provider, t.CredentialID = ch.ID, ch.SelectedConfigID, ch.Provider, credID
+		t.UpstreamModel = ch.UpstreamModel(t.dispatchModel())
+	}
+	t.attachRun(run)
+	return step, nil
+}
+func stepQuery(tx *gorm.DB, r *taskRun) *gorm.DB {
+	return tx.Model(&taskStep{}).Where("task_id=? AND stage=? AND attempt=?", r.TaskID, r.Stage, r.Attempt)
+}
+func clearLease() map[string]any {
+	return map[string]any{"lease_owner": "", "lease_until": nil, "next_due": gorm.Expr("clock_timestamp()")}
+}
+func (s *Service) unconfirmed(t *Task, reason, observed string) (*Task, error) {
+	var updated *taskRun
+	err := s.DB.Transaction(func(tx *gorm.DB) error {
+		r, err := lockRun(tx, t, true)
+		if err != nil {
+			return err
+		}
+		if r.Phase != phaseDispatching {
+			return errStaleRun
+		}
+		if err := requireChange(stepQuery(tx, r).Where("confirmation='intent'").Updates(map[string]any{
+			"confirmation": "unknown", "observed_id": observed})); err != nil {
+			return err
+		}
+		updated = r
+		return advanceRun(tx, r, phaseConfirming, reason, clearLease())
+	})
+	if err == nil {
+		t.attachRun(updated)
+		return t, nil
+	}
+	// The intent is already durable. If a callback won the race return its state.
+	if latest, e := s.readSubmission(context.Background(), t.run); e == nil && latest.Phase != phaseDispatching {
+		return latest, nil
+	}
+	t.Phase, t.ReasonCode = phaseConfirming, "acceptance_unknown"
+	return t, nil
+}
+func (s *Service) rejectedAttempt(t *Task) error {
+	var updated *taskRun
+	err := s.DB.Transaction(func(tx *gorm.DB) error {
+		r, err := lockRun(tx, t, true)
+		if err != nil {
+			return err
+		}
+		if r.Phase != phaseDispatching {
+			return errStaleRun
+		}
+		if err := requireChange(stepQuery(tx, r).Where("confirmation='intent'").Update("confirmation", "rejected")); err != nil {
+			return err
+		}
+		updated = r
+		return advanceRun(tx, r, phaseReserved, "not_accepted", nil)
+	})
+	if err == nil {
+		t.attachRun(updated)
+	}
+	return err
+}
+
+// A SQL uniqueness conflict is resolved outside the failed transaction.
+// Never expose the conflicting task outside the exact authorization boundary.
+func (s *Service) accepted(t *Task, step *taskStep, upstreamID, detail string, duplicate bool) (*Task, error) {
+	var updated *taskRun
+	err := s.DB.Transaction(func(tx *gorm.DB) error {
+		r, err := lockRun(tx, t, true)
+		if err != nil {
+			return err
+		}
+		if r.Phase != phaseDispatching && r.Phase != phaseConfirming {
+			return errStaleRun
+		}
+		if err := bindStep(tx, t, r, upstreamID, detail); err != nil {
+			return err
+		}
+		updated = r
+		return advanceRun(tx, r, phaseBound, "", clearLease())
+	})
+	if err == nil {
+		t.UpstreamTaskID, t.BillingDetail = upstreamID, detail
+		t.attachRun(updated)
+		s.Wake()
+		return t, nil
+	}
+	if errors.Is(err, errStaleRun) {
+		if latest, e := s.readSubmission(context.Background(), t.run); e == nil {
+			if latest.UpstreamTaskID == upstreamID {
+				return latest, nil
+			}
+			// A concurrent cancel revokes the active lease but must not discard
+			// the acknowledgement of this exact POST. Record its remote ID on
+			// the new cancellation revision and keep waiting for a real outcome.
+			if latest.Phase == phaseCancelPending && latest.UpstreamTaskID == "" && latest.run.LeaseEpoch == t.run.LeaseEpoch {
+				if s.bindCancelledDispatch(latest, step, upstreamID, detail) == nil {
+					s.Wake()
+					return latest, nil
+				}
+			}
+		}
+	}
+	var other taskRun
+	conflict := s.DB.Table("task_runs AS r").Select("r.*").Joins("JOIN task_steps s ON s.task_id=r.task_id").
+		Where("s.provider=? AND s.account_scope=? AND s.operation=? AND s.upstream_id=? AND r.task_id<>?", step.Provider, step.AccountScope, step.Operation, upstreamID, t.TaskID).
+		Take(&other).Error
+	if conflict == nil {
+		if duplicate && other.OrgID == t.OrgID && other.APIKeyID == t.APIKeyID && other.Action == t.Action && other.RequestHash == t.run.RequestHash &&
+			other.IdempotencyKey == nil && t.run.IdempotencyKey == nil {
+			original, err := s.readSubmission(context.Background(), &other)
+			if err == nil && original.UpstreamTaskID == upstreamID && original.Status != StatusFailed {
+				if err := s.rejectedAttempt(t); err != nil {
+					return nil, errUnavailable
+				}
+				s.settleFailure(t, "duplicate upstream request", false)
+				return original, nil
+			}
+		}
+		_, _ = s.unconfirmed(t, "upstream_conflict", upstreamID)
+		return nil, errRemoteConflict
+	}
+	// A separate transaction keeps the verified receipt if the task update was
+	// rejected by the DB. Workers only bind that receipt, they never POST again.
+	return s.unconfirmed(t, "bind_pending", upstreamID)
+}
+func (s *Service) bindCancelledDispatch(t *Task, step *taskStep, id, detail string) error {
+	var bound *taskRun
+	var awaitingBind bool
+	err := s.DB.Transaction(func(tx *gorm.DB) error {
+		r, err := lockRun(tx, t, false)
+		if err != nil {
+			return err
+		}
+		if r.Phase != phaseCancelPending || r.LeaseEpoch != t.run.LeaseEpoch ||
+			r.Stage != step.Stage || r.Attempt != step.Attempt ||
+			step.ChannelID != t.ChannelID || step.ChannelConfigID != t.ChannelConfigID ||
+			step.CredentialID != t.CredentialID || step.Provider != t.Provider {
+			return errStaleRun
+		}
+		var current taskStep
+		if err := stepQuery(tx, r).Clauses(clause.Locking{Strength: "UPDATE"}).Where("dispatch_id=?", step.DispatchID).Take(&current).Error; err != nil {
+			return err
+		}
+		bound = r
+		// The cancellation revision owns this receipt. Use a savepoint so a
+		// failed task backfill cannot discard the verified response as well.
+		err = tx.Transaction(func(inner *gorm.DB) error {
+			return bindStep(inner, t, r, id, detail)
+		})
+		if err != nil {
+			if errors.Is(err, errRemoteConflict) || current.Confirmation != "intent" {
+				return err
+			}
+			if err := requireChange(stepQuery(tx, r).Where("confirmation='intent' AND upstream_id=''").Updates(map[string]any{
+				"confirmation": "unknown", "observed_id": id,
+			})); err != nil {
+				return err
+			}
+			awaitingBind = true
+			return advanceRun(tx, r, phaseCancelPending, "bind_pending", clearLease())
+		}
+		return advanceRun(tx, r, phaseCancelPending, "cancellation_unconfirmed", clearLease())
+	})
+	if err == nil {
+		if !awaitingBind {
+			t.UpstreamTaskID, t.BillingDetail = id, detail
+		}
+		t.attachRun(bound)
+	}
+	return err
+}
+func bindStep(tx *gorm.DB, t *Task, r *taskRun, id, detail string) error {
+	if id == "" || len(id) > 512 || strings.ContainsAny(id, "\r\n") {
+		return errRemoteConflict
+	}
+	if err := requireChange(stepQuery(tx, r).Where("upstream_id='' AND confirmation IN ('intent','unknown')").
+		Updates(map[string]any{"confirmation": "accepted", "upstream_id": id, "observed_id": id})); err != nil {
+		return err
+	}
+	return requireChange(tx.Model(&Task{}).Where("id=? AND workflow_version=2 AND upstream_task_id='' AND channel_id=? AND status IN ?", t.ID, t.ChannelID, []string{StatusQueued, StatusRunning}).
+		Updates(map[string]any{"upstream_task_id": id, "billing_detail": clipReason(detail, 500)}))
+}
+
+// No redirects or implicit retries on creation. In particular an HTTP 5xx
+// without an explicit negative acknowledgement is not evidence of rejection.
+func (s *Service) createRequest(req *http.Request, ch *relay.Channel, t *Task, ad Adaptor, enc string) (*http.Response, error) {
+	client := *s.adapterClient(ad)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	req.GetBody = nil
+	resp, err := client.Do(req)
+	if resp != nil {
+		s.recordCredentialResponse(req.Context(), ch, t.CredentialID, t.dispatchModel(), enc, resp)
+	}
+	return resp, err
+}
+
+func (s *Service) recoverDispatches(ctx context.Context) {
+	db := s.DB.WithContext(ctx)
+	var candidates []Task
+	err := db.Raw(`SELECT t.* FROM tasks t JOIN task_runs r USING(task_id)
+      WHERE t.workflow_version=2 AND t.status IN ('queued','running') AND r.next_due<=clock_timestamp()
+      AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
+      AND (r.phase='dispatching' OR (r.phase IN ('confirming','cancel_pending') AND r.reason_code='bind_pending'))
+      ORDER BY r.next_due,r.task_id LIMIT 50`).Scan(&candidates).Error
+	if err != nil {
+		return
+	}
+	for i := range candidates {
+		t := &candidates[i]
+		if s.loadRun(ctx, t) != nil {
+			continue
+		}
+		_ = db.Transaction(func(tx *gorm.DB) error {
+			r, err := lockRun(tx, t, false)
+			if err != nil {
+				return err
+			}
+			var step taskStep
+			if err := stepQuery(tx, r).Clauses(clause.Locking{Strength: "UPDATE"}).Take(&step).Error; err != nil {
+				return err
+			}
+			if r.Phase == phaseDispatching {
+				res := stepQuery(tx, r).Where("confirmation='intent' AND EXISTS (SELECT 1 FROM task_runs WHERE task_id=? AND lease_until<=clock_timestamp())", r.TaskID).Update("confirmation", "unknown")
+				if err := requireChange(res); err != nil {
+					return err
+				}
+				return advanceRun(tx, r, phaseConfirming, "acceptance_unknown", clearLease())
+			}
+			if (r.Phase == phaseConfirming || r.Phase == phaseCancelPending) && r.ReasonCode == "bind_pending" && step.ObservedID != "" {
+				if err := bindStep(tx, t, r, step.ObservedID, t.BillingDetail); err != nil {
+					return err
+				}
+				if r.Phase == phaseCancelPending {
+					return advanceRun(tx, r, phaseCancelPending, "cancellation_unconfirmed", clearLease())
+				}
+				return advanceRun(tx, r, phaseBound, "", clearLease())
+			}
+			return nil
+		})
+	}
+}
+
+func (s *Service) adapterClient(ad Adaptor) *http.Client {
+	if isolated, ok := ad.(interface{ AdapterClient() *http.Client }); ok {
+		return isolated.AdapterClient()
+	}
+	return s.Client
+}
+
+func retryUnsupported(ad Adaptor) bool {
+	plugin, ok := ad.(interface{ DisableCreateReplay() bool })
+	return ok && plugin.DisableCreateReplay()
+}
+
+func (s *Service) prepareClaim(ctx context.Context, in SubmitInput) (mediaPolicy, *taskRun, *Task, error) {
+	p, err := s.policy(ctx)
+	if err != nil {
+		return p, nil, nil, err
+	}
+	cfg := p.Models[in.Model]
+	if cfg.CreateRPM < 0 || cfg.TimeoutSec < 0 || cfg.BindSec < 0 || cfg.TimeoutSec > 7*86400 || cfg.BindSec > 7*86400 {
+		return p, nil, nil, errUnavailable
+	}
+	r, previous, err := s.claimSubmission(ctx, in, p)
+	if err != nil || previous != nil {
+		return p, nil, previous, err
+	}
+	if err := s.checkCreateWindow(ctx, in, r, cfg.CreateRPM); err != nil {
+		s.abandonReservation(r)
+		return p, nil, nil, err
+	}
+	return p, r, nil, nil
+}
+
+func (s *Service) dispatchCreate(ctx context.Context, t *Task, ch *relay.Channel, ad Adaptor, fwd *forward.ResolvedForward,
+	req *http.Request, policy mediaPolicy, credentialID uint64, credential, enc, detail, dispatchID string, attempt int) (*Task, error, bool) {
+	if err := s.validateDispatchCredential(ctx, ch, t.OrgID, credentialID, t.dispatchModel(), enc); err != nil {
+		return nil, err, true
+	}
+	slot, err := s.acquireDispatch(ctx, ch, t, attempt, "media")
+	if err != nil {
+		return nil, err, true
+	}
+	defer slot.Close()
+	step, err := s.beginDispatch(slot.Context, t, ch, credentialID, credential, fwd, policy, dispatchID)
+	if errors.Is(err, ErrConcurrencyLimit) {
+		return nil, err, false
+	}
+	if err != nil {
+		return nil, errUnavailable, false
+	}
+	if !s.canSend(slot.Context, ch, t) || s.validateDispatchCredential(slot.Context, ch, t.OrgID, credentialID, t.dispatchModel(), enc) != nil {
+		if err := s.rejectedAttempt(t); err == nil {
+			s.abortSubmit(t, "authorization changed before dispatch")
+		}
+		return nil, errUnavailable, false
+	}
+	slot.sent = true
+	resp, err := s.createRequest(req.WithContext(slot.Context), ch, t, ad, enc)
+	if err != nil {
+		slot.outcome(nil, err)
+		out, e := s.unconfirmed(t, "acceptance_unknown", "")
+		return out, e, false
+	}
+	defer resp.Body.Close()
+	resp.Header.Del("X-Internal-MJ-Duplicate")
+	id, err := ad.ParseSubmit(resp)
+	if err == nil && id == "" {
+		err = errUnavailable
+	}
+	slot.outcome(resp, err)
+	if err != nil || id == "" {
+		var rejected *UpstreamRejectedError
+		clientFault := errors.As(err, &rejected)
+		// Only a trusted adapter's parameter rejection or an explicit negative
+		// acknowledgement from the configured endpoint permits release/retry.
+		if clientFault || resp.Header.Get("X-Task-Accepted") == "false" {
+			if err := s.rejectedAttempt(t); err != nil {
+				return nil, errUnavailable, false
+			}
+			if clientFault {
+				s.settleFailure(t, "submit rejected: "+rejected.Message, true)
+				return nil, err, false
+			}
+			return nil, errors.New("upstream declined dispatch"), true
+		}
+		out, e := s.unconfirmed(t, "acceptance_unknown", "")
+		return out, e, false
+	}
+	_, mj := ad.(midjourneyTask)
+	out, e := s.accepted(t, step, id, detail, mj && resp.Header.Get("X-Internal-MJ-Duplicate") == "1")
+	return out, e, false
+}

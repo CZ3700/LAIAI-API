@@ -162,6 +162,10 @@ func buildResolvedForward(
 		AutoDowngrade:          bool(cfg.AutoDowngrade),
 		Step:                   cfg.Step,
 		MaxAspectRatio:         cfg.MaxAspectRatio,
+		CascadeVersion:         cfg.CascadeVersion,
+		ResShortEdgePX:         cloneLowerIntMap(cfg.ResShortEdgePX),
+		ResConcurrency:         cloneLowerIntMap(cfg.ResConcurrency),
+		ResBaseDefault:         strings.ToLower(strings.TrimSpace(cfg.ResBaseDefault)),
 		IsCascade:              bool(cfg.IsCascade),
 		CascadeEngine:          strings.ToLower(strings.TrimSpace(cfg.CascadeEngine)),
 		CascadeS2Model:         strings.TrimSpace(cfg.CascadeS2Model),
@@ -200,6 +204,9 @@ func ParseForwardConfig(
 	if err := json.Unmarshal([]byte(trimmed), &raw); err != nil {
 		raw = map[string]json.RawMessage{}
 	}
+	if err := validateCascadeConfig(&cfg); err != nil {
+		return ResolvedForward{}, err
+	}
 	out := buildResolvedForward(cfg, raw, categoryPath, requestPath, eid, ruleID, ruleName, model)
 	if out.UpstreamPath == "" && requestPath != "" {
 		return ResolvedForward{}, ErrUnmatchedPath
@@ -216,6 +223,9 @@ func ValidateConfigJSON(configJSON string) error {
 	var cfg ForwardConfig
 	if err := json.Unmarshal([]byte(trimmed), &cfg); err != nil {
 		return fmt.Errorf("invalid config_json syntax: %w", err)
+	}
+	if err := validateCascadeConfig(&cfg); err != nil {
+		return err
 	}
 	if err := ValidateAuthType(cfg.AuthType); err != nil {
 		return err

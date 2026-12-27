@@ -353,6 +353,9 @@ func newMockTaskServer(t *testing.T, handler func(body map[string]any) (int, str
 		var body map[string]any
 		_ = json.Unmarshal(raw, &body)
 		code, resp := handler(body)
+		if code == http.StatusServiceUnavailable {
+			w.Header().Set("X-Task-Accepted", "false") // explicit decline, no remote side effect
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
 		_, _ = w.Write([]byte(resp))

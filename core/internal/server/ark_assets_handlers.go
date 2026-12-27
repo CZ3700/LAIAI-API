@@ -177,12 +177,12 @@ func (s *Server) handleArkAssetProxy(c *gin.Context) {
 		switch action {
 		case "GetAsset", "UpdateAsset", "DeleteAsset":
 			if oerr := ark.EnsureOwnedOrClaimAssetOrGroup(requestDB, "asset", bodyID, key.OrgID, userID, pluginNS); oerr != nil {
-				fail(c, http.StatusForbidden, oerr.Error())
+				fail(c, http.StatusForbidden, "asset or group is outside this organization")
 				return
 			}
 		case "GetAssetGroup", "UpdateAssetGroup", "DeleteAssetGroup":
 			if oerr := ark.EnsureOwnedOrClaimAssetOrGroup(requestDB, "group", bodyID, key.OrgID, userID, pluginNS); oerr != nil {
-				fail(c, http.StatusForbidden, oerr.Error())
+				fail(c, http.StatusForbidden, "asset or group is outside this organization")
 				return
 			}
 		case "CreateAsset":
@@ -191,7 +191,7 @@ func (s *Server) handleArkAssetProxy(c *gin.Context) {
 				return
 			}
 			if oerr := ark.EnsureOwnedOrClaimAssetOrGroup(requestDB, "group", bodyGroupID, key.OrgID, userID, pluginNS); oerr != nil {
-				fail(c, http.StatusForbidden, oerr.Error())
+				fail(c, http.StatusForbidden, "asset or group is outside this organization")
 				return
 			}
 		case "ListAssets":
@@ -207,10 +207,13 @@ func (s *Server) handleArkAssetProxy(c *gin.Context) {
 				return
 			}
 		}
-		if action == "DeleteAsset" {
-			if handled, ok := s.handleSharedAssetDeleteGuard(c, requestDB, pluginNS, key.OrgID, bodyID, version); !ok || handled {
-				return
-			}
+	}
+	if !s.guardManagedAssetMutation(c, requestDB, pluginNS, action, bodyID) {
+		return
+	}
+	if !isAdmin && action == "DeleteAsset" {
+		if handled, ok := s.handleSharedAssetDeleteGuard(c, requestDB, pluginNS, key.OrgID, bodyID, version); !ok || handled {
+			return
 		}
 	}
 
@@ -297,6 +300,28 @@ func (s *Server) loadOwnedIDs(ctx context.Context, table, col string, orgID uint
 		out[v] = struct{}{}
 	}
 	return out
+}
+
+func (s *Server) guardManagedAssetMutation(c *gin.Context, db *gorm.DB, pluginNS, action, id string) bool {
+	var kind string
+	switch action {
+	case "DeleteAsset", "UpdateAsset":
+		kind = "asset"
+	case "DeleteAssetGroup", "UpdateAssetGroup":
+		kind = "group"
+	default:
+		return true
+	}
+	managed, err := ark.ManagedAsset(db, pluginNS, kind, id)
+	if err != nil {
+		fail(c, 503, "asset reference check unavailable")
+		return false
+	}
+	if managed {
+		fail(c, 409, "asset is managed by the task service")
+		return false
+	}
+	return true
 }
 
 func (s *Server) handleSharedAssetDeleteGuard(c *gin.Context, requestDB *gorm.DB, pluginNS string, orgID uint64, assetID, version string) (handled bool, ok bool) {
@@ -459,10 +484,13 @@ func (s *Server) handleUpstreamAssetProxy(c *gin.Context) {
 			c.JSON(http.StatusOK, emptyArkListEnvelope(action, version))
 			return
 		}
-		if action == "DeleteAsset" {
-			if handled, ok := s.handleSharedAssetDeleteGuard(c, requestDB, pluginNS, key.OrgID, bodyID, version); !ok || handled {
-				return
-			}
+	}
+	if !s.guardManagedAssetMutation(c, requestDB, pluginNS, action, bodyID) {
+		return
+	}
+	if !isAdmin && action == "DeleteAsset" {
+		if handled, ok := s.handleSharedAssetDeleteGuard(c, requestDB, pluginNS, key.OrgID, bodyID, version); !ok || handled {
+			return
 		}
 	}
 

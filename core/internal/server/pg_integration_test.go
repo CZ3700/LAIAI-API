@@ -27,6 +27,12 @@ import (
 
 func openIsolatedPGTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
+	return openPGTestPool(t, createIsolatedPGSchema(t))
+}
+
+// Pools registered after the schema are closed first by testing.T.Cleanup.
+func createIsolatedPGSchema(t *testing.T) string {
+	t.Helper()
 	baseDSN := os.Getenv("LAIAI_PG_TEST_DSN")
 	if baseDSN == "" {
 		t.Skip("LAIAI_PG_TEST_DSN not set")
@@ -55,7 +61,11 @@ func openIsolatedPGTestDB(t *testing.T) *gorm.DB {
 	if strings.Contains(baseDSN, "?") {
 		sep = "&"
 	}
-	scopedDSN := baseDSN + sep + "search_path=" + schemaName
+	return baseDSN + sep + "search_path=" + schemaName
+}
+
+func openPGTestPool(t *testing.T, scopedDSN string) *gorm.DB {
+	t.Helper()
 	db, err := dbopen.Open(scopedDSN, &gorm.Config{Logger: gormlogger.Default.LogMode(gormlogger.Silent)})
 	if err != nil {
 		t.Fatalf("open scoped pg: %v", err)

@@ -2,7 +2,9 @@ package forward
 
 import (
 	"cmp"
+	"fmt"
 	"maps"
+	"strconv"
 	"strings"
 )
 
@@ -172,4 +174,178 @@ func (f *ResolvedForward) ResolveVolcEnhanceTarget(targetRes string) (mode, upst
 // DefaultCascadeResMulCopy 返回默认级联倍率表副本。
 func DefaultCascadeResMulCopy() map[string]float64 {
 	return maps.Clone(defaultCascadeResMul)
+}
+
+// Version 1 res_limit values are left untouched until an operator has chosen
+// pixels or concurrency. The version 2 schema accepts each meaning separately.
+type CascadeMigrationPreview struct {
+	Version         int               `json:"version"`
+	AmbiguousLimits map[string]int    `json:"ambiguous_limits,omitempty"`
+	LegacyFallback  string            `json:"legacy_fallback,omitempty"`
+	ShortEdgePX     map[string]int    `json:"res_short_edge_px,omitempty"`
+	Concurrency     map[string]int    `json:"res_concurrency,omitempty"`
+	Base            map[string]string `json:"res_base,omitempty"`
+	BaseDefault     string            `json:"res_base_default,omitempty"`
+	Enhance         map[string]string `json:"res_enhance,omitempty"`
+	Scene           string            `json:"res_scene,omitempty"`
+	Crop480p        *[4]uint32        `json:"crop_coords_480p,omitempty"`
+}
+
+func (f ResolvedForward) CascadePreview() CascadeMigrationPreview {
+	view := CascadeMigrationPreview{
+		Version: 1, Scene: f.ResScene, Crop480p: f.CropCoords480p,
+		Base: maps.Clone(f.ResBase), Enhance: maps.Clone(f.ResEnhance),
+	}
+	if f.CascadeVersion == 2 {
+		view.Version = 2
+		view.ShortEdgePX = maps.Clone(f.ResShortEdgePX)
+		view.Concurrency = maps.Clone(f.ResConcurrency)
+		view.BaseDefault = f.ResBaseDefault
+	} else {
+		view.AmbiguousLimits = maps.Clone(f.ResLimit)
+		view.LegacyFallback = f.ResLimitFallback
+	}
+	return view
+}
+
+func ResolutionPixels(res string) int {
+	switch strings.ToLower(strings.TrimSpace(res)) {
+	case "480p":
+		return 480
+	case "720p":
+		return 720
+	case "1080p":
+		return 1080
+	case "2k":
+		return 1440
+	case "4k":
+		return 2160
+	}
+	return 0
+}
+
+// CascadeRatio is a lookup key. The original vendor spelling is preserved
+// on the wire, but equivalent ratios cannot allocate separate capacity slots.
+func CascadeRatio(value string) string {
+	w, h, ok := strings.Cut(strings.TrimSpace(value), ":")
+	x, ex := strconv.ParseUint(w, 10, 16)
+	y, ey := strconv.ParseUint(h, 10, 16)
+	if !ok || ex != nil || ey != nil || x == 0 || y == 0 {
+		return ""
+	}
+	a, b := x, y
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return fmt.Sprintf("%d:%d", x/a, y/a)
+}
+
+func normalizeCascadeKeys[V any](table *map[string]V) bool {
+	if len(*table) == 0 {
+		return true
+	}
+	out := make(map[string]V, len(*table))
+	for key, value := range *table {
+		res, raw, hasRatio := strings.Cut(strings.ToLower(strings.TrimSpace(key)), "@")
+		if ResolutionPixels(res) == 0 {
+			return false
+		}
+		res = strings.TrimSpace(res)
+		if hasRatio {
+			ratio := CascadeRatio(raw)
+			if ratio == "" {
+				return false
+			}
+			res += "@" + ratio
+		}
+		if _, exists := out[res]; exists {
+			return false
+		}
+		out[res] = value
+	}
+	*table = out
+	return true
+}
+func validateCascadeConfig(cfg *ForwardConfig) error {
+	if cfg.CascadeVersion == 0 || cfg.CascadeVersion == 1 {
+		if len(cfg.ResShortEdgePX) > 0 || len(cfg.ResConcurrency) > 0 || cfg.ResBaseDefault != "" {
+			return fmt.Errorf("typed cascade settings require cascade_version 2")
+		}
+		return nil
+	}
+	if cfg.CascadeVersion != 2 || !cfg.IsCascade || len(cfg.ResLimit) > 0 || cfg.ResLimitFallback != "" {
+		return fmt.Errorf("invalid or ambiguous cascade_version 2 settings")
+	}
+	if cfg.ResBaseDefault != "" && ResolutionPixels(cfg.ResBaseDefault) == 0 {
+		return fmt.Errorf("invalid res_base_default")
+	}
+	if cfg.S2TimeoutMins > 7*24*60 {
+		return fmt.Errorf("invalid s2_timeout_mins")
+	}
+	if !normalizeCascadeKeys(&cfg.ResShortEdgePX) || !normalizeCascadeKeys(&cfg.ResConcurrency) ||
+		!normalizeCascadeKeys(&cfg.ResBase) || !normalizeCascadeKeys(&cfg.ResEnhance) ||
+		!normalizeCascadeKeys(&cfg.ResEnhanceEnabled) || !normalizeCascadeKeys(&cfg.ResMul) {
+		return fmt.Errorf("invalid or conflicting cascade resolution and ratio")
+	}
+	for _, n := range cfg.ResShortEdgePX {
+		if n < 1 || n > 16384 {
+			return fmt.Errorf("invalid res_short_edge_px")
+		}
+	}
+	for _, n := range cfg.ResConcurrency {
+		if n < 1 {
+			return fmt.Errorf("invalid res_concurrency")
+		}
+	}
+	for _, res := range cfg.ResBase {
+		if ResolutionPixels(res) == 0 {
+			return fmt.Errorf("invalid res_base")
+		}
+	}
+	for _, mode := range cfg.ResEnhance {
+		switch strings.ToLower(strings.TrimSpace(mode)) {
+		case "standard", "fast", "pro", "professional", "ai", "generative", "vve-ft", "vve-sd", "vve-pf", "vve-gt":
+		default:
+			return fmt.Errorf("invalid res_enhance mode")
+		}
+	}
+	for _, mul := range cfg.ResMul {
+		if mul <= 0 {
+			return fmt.Errorf("invalid res_mul")
+		}
+	}
+	return nil
+}
+
+func ratioOverride[T any](table map[string]T, key, ratio string) map[string]T {
+	v, ok := table[key+"@"+ratio]
+	if !ok || ratio == "" {
+		return table
+	}
+	out := maps.Clone(table)
+	out[key] = v
+	return out
+}
+
+// Return a per-request copy so concurrent aspect ratios cannot alter one
+// another's base resolution, enhancement profile, multiplier or slot budget.
+func (f ResolvedForward) CascadeFor(res, ratio string) ResolvedForward {
+	if f.CascadeVersion != 2 {
+		return f
+	}
+	ratio = CascadeRatio(ratio)
+	f.ResBase = ratioOverride(f.ResBase, res, ratio)
+	f.ResEnhance = ratioOverride(f.ResEnhance, res, ratio)
+	f.ResEnhanceEnabled = ratioOverride(f.ResEnhanceEnabled, res, ratio)
+	f.ResMul = ratioOverride(f.ResMul, res, ratio)
+	f.ResConcurrency = ratioOverride(f.ResConcurrency, res, ratio)
+	f.ResShortEdgePX = ratioOverride(f.ResShortEdgePX, res, ratio)
+	if f.ResBase[res] == "" && f.ResBaseDefault != "" {
+		f.ResBase = maps.Clone(f.ResBase)
+		if f.ResBase == nil {
+			f.ResBase = map[string]string{}
+		}
+		f.ResBase[res] = f.ResBaseDefault
+	}
+	return f
 }

@@ -1,0 +1,366 @@
+package task
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/relay"
+	"gorm.io/gorm"
+)
+
+// Artifact only exists inside the adapter boundary or encrypted at rest.
+// A customer sees an ArtifactView and a scoped platform URL.
+type Artifact struct {
+	PrimaryOrdinal        int
+	Kind                  string
+	URL, Ref, Text        string
+	MediaType, Resolution string
+	DurationMS            int64
+	DurationSource        string
+	ExpiresAt             *time.Time
+}
+
+type ArtifactView struct {
+	PrimaryOrdinal int        `json:"primary_ordinal,omitempty"`
+	Kind           string     `json:"kind"`
+	Ordinal        int        `json:"ordinal"`
+	URL            string     `json:"url" gorm:"-"`
+	State          string     `json:"state"`
+	ByteSize       int64      `json:"byte_size,omitempty"`
+	MediaType      string     `json:"media_type,omitempty"`
+	Resolution     string     `json:"resolution,omitempty"`
+	DurationMS     int64      `json:"duration_ms,omitempty"`
+	DurationSource string     `json:"duration_source"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+}
+
+type taskArtifact struct {
+	TaskID                             string
+	Stage                              int
+	OrgID                              uint64
+	ParentID, Visibility, ReferenceEnc string
+	ArtifactView
+}
+
+type correlatedQuery interface {
+	ParseQueryFor(resp *http.Response, remote string) (QueryResult, error)
+}
+
+func parseTaskQuery(ad Adaptor, resp *http.Response, remote string) (QueryResult, error) {
+	if scoped, ok := ad.(correlatedQuery); ok {
+		return scoped.ParseQueryFor(resp, remote)
+	}
+	return ad.ParseQuery(resp)
+}
+
+func durationMS(v float64) int64 {
+	if !(v > 0) || v >= float64(math.MaxInt64)/1000 {
+		return 0
+	}
+	return int64(math.Round(v * 1000))
+}
+
+func (r *QueryResult) addArtifact(kind, raw string, duration any) {
+	if strings.TrimSpace(raw) == "" {
+		return
+	}
+	a := Artifact{Kind: kind, URL: strings.TrimSpace(raw)}
+	switch kind {
+	case "video", "audio", "image":
+		if n, ok := anyFloat64(duration); ok && durationMS(n) > 0 {
+			a.DurationMS = durationMS(n)
+			a.DurationSource = "provider"
+		}
+		if r.ResultURL == "" {
+			r.ResultURL = a.URL
+			if a.DurationMS > 0 {
+				r.Duration = float64(a.DurationMS) / 1000
+				r.DurationSource = a.DurationSource
+			}
+		}
+	case "last_frame":
+		if r.LastFrameURL == "" {
+			r.LastFrameURL = a.URL
+		}
+	}
+	r.Artifacts = append(r.Artifacts, a)
+}
+
+func (r *QueryResult) addSecondary(kind, raw string, primary int) {
+	before := len(r.Artifacts)
+	r.addArtifact(kind, raw, nil)
+	if len(r.Artifacts) > before {
+		r.Artifacts[before].PrimaryOrdinal = primary
+	}
+}
+
+func artifactPath(taskID string, ordinal int) string {
+	return fmt.Sprintf("/v1/tasks/%s/artifacts/%d/content", taskID, ordinal)
+}
+
+func expectedKind(t *Task) string {
+	switch {
+	case t.Provider == "midjourney" && (t.Action == "describe" || t.Action == "shorten"):
+		return "text"
+	case t.Provider == "midjourney" || t.Modality == "image":
+		return "image"
+	case t.Provider == "suno" || t.Modality == "audio":
+		return "audio"
+	}
+	return "video"
+}
+
+// Resolve file IDs outside any transaction. A temporary failure is still an
+// incomplete delivery. The original ID remains available for link renewal.
+func (s *Service) resolveArtifact(ctx context.Context, t *Task, a *Artifact, allowPrivate bool) bool {
+	if a.Kind == "text" {
+		return a.Text != "" && a.URL == "" && a.Ref == ""
+	}
+	if a.Ref != "" && a.URL == "" {
+		ch, credID, credential, enc, err := s.continuationChannel(ctx, t)
+		if err != nil {
+			return false
+		}
+		fwd, err := s.fixedRoute(t, ch)
+		if err != nil {
+			return false
+		}
+		ad, err := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.dispatchModel(), t.TaskID, true)
+		if err != nil {
+			return false
+		}
+		switch impl := ad.(type) {
+		case ResultFetcher:
+			if s.validateDispatchCredential(ctx, ch, t.OrgID, credID, t.dispatchModel(), enc) != nil {
+				return false
+			}
+			slot, err := s.continuationSlot(ctx, t, ch, t.run.PollCount, credID, t.dispatchModel(), enc)
+			if err != nil {
+				return false
+			}
+			defer slot.Close()
+			slot.sent = true
+			a.URL, err = impl.FetchResultURL(slot.Context, s.Client, ch, credential, a.Ref)
+			slot.outcome(nil, err)
+			if err != nil {
+				return false
+			}
+		case veoTask:
+			return relay.ValidateAdvancedUpstreamURL(a.Ref, allowPrivate) == nil
+		case soraTask:
+			return a.Ref == t.UpstreamTaskID
+		case ContentStreamer:
+			return true
+		default:
+			return false
+		}
+	}
+	return a.URL != "" && relay.ValidateAdvancedUpstreamURL(a.URL, allowPrivate) == nil
+}
+
+// Keep provider order within each type, with the first principal result at 1.
+// The main task, progress events and callback metadata never contain the raw URI.
+func (s *Service) prepareArtifacts(ctx context.Context, t *Task, result *QueryResult) bool {
+	expected := expectedKind(t)
+	meta := parseTaskRequestMeta(t.RequestMetaJSON)
+	artifacts := result.Artifacts
+	if len(artifacts) == 0 && (result.ResultURL != "" || result.ResultRef != "") {
+		artifacts = []Artifact{{Kind: expected, URL: result.ResultURL, Ref: result.ResultRef}}
+		if result.LastFrameURL != "" {
+			artifacts = append(artifacts, Artifact{Kind: "last_frame", URL: result.LastFrameURL, PrimaryOrdinal: 1})
+		}
+	}
+	if len(artifacts) == 0 || len(artifacts) > 256 || artifacts[0].Kind != expected {
+		return false
+	}
+	allowPrivate := relay.AllowPrivateFromDB(s.DB.WithContext(ctx))
+	main, last := 0, 0
+	for i := range artifacts {
+		a := &artifacts[i]
+		switch a.Kind {
+		case expected:
+			main++
+			if a.Resolution == "" {
+				a.Resolution = result.Resolution
+			}
+			if a.DurationMS == 0 && (a.Kind == "video" || a.Kind == "audio") {
+				if ms := durationMS(result.Duration); ms > 0 && main == 1 {
+					a.DurationMS = ms
+					a.DurationSource = firstNonEmptyStr(result.DurationSource, "provider")
+				} else if ms := durationMS(meta.Duration); ms > 0 {
+					a.DurationMS = ms
+					a.DurationSource = "request"
+				}
+			}
+		case "cover":
+		case "last_frame":
+			if last == 0 {
+				last = i + 1
+			}
+		default:
+			return false
+		}
+		if a.PrimaryOrdinal > main {
+			return false
+		}
+		if !s.resolveArtifact(ctx, t, a, allowPrivate) {
+			return false
+		}
+	}
+	if main < max(1, meta.ExpectedOutputs) || meta.ReturnLastFrame && last == 0 {
+		return false
+	}
+	result.Artifacts = artifacts
+	result.ResultURL = artifactPath(t.TaskID, 1)
+	result.ResultRef, result.LastFrameURL = "", ""
+	if last != 0 {
+		result.LastFrameURL = artifactPath(t.TaskID, last)
+	}
+	return true
+}
+
+func (s *Service) sealArtifact(a Artifact) (string, error) {
+	b, err := json.Marshal(a)
+	if err != nil {
+		return "", err
+	}
+	return s.Keyring.Encrypt(string(b))
+}
+func (s *Service) persistArtifacts(tx *gorm.DB, t *Task, r *taskRun, items []Artifact, visibility string) error {
+	if len(items) == 0 {
+		return errUnavailable
+	}
+	rows := make([]taskArtifact, 0, len(items))
+	for i, a := range items {
+		enc, err := s.sealArtifact(a)
+		if err != nil {
+			return err
+		}
+		view := ArtifactView{Ordinal: i + 1, PrimaryOrdinal: a.PrimaryOrdinal, Kind: a.Kind, State: "reference_ready", MediaType: a.MediaType, Resolution: a.Resolution,
+			DurationMS: a.DurationMS, DurationSource: firstNonEmptyStr(a.DurationSource, "unknown"), ExpiresAt: a.ExpiresAt}
+		if a.Kind == "text" {
+			view.ByteSize = int64(len(a.Text))
+			view.MediaType = "text/plain"
+		}
+		rows = append(rows, taskArtifact{TaskID: t.TaskID, Stage: r.Stage, OrgID: t.OrgID, ParentID: r.ParentID, Visibility: visibility, ReferenceEnc: enc, ArtifactView: view})
+	}
+	return tx.Create(&rows).Error
+}
+
+func (s *Service) customerArtifacts(ctx context.Context, t *Task) *gorm.DB {
+	return s.DB.WithContext(ctx).Model(&taskArtifact{}).Where("task_id=? AND org_id=? AND stage=? AND visibility='customer'", t.TaskID, t.OrgID, t.Stage)
+}
+
+// The IDs are taken from the already-authorized page, never directly from
+// task_ids. Restrict all rows to the same organization, stage and visibility.
+func (s *Service) loadListArtifacts(ctx context.Context, orgID uint64, tasks []Task) error {
+	ids := make([]string, 0, len(tasks))
+	byID := make(map[string]*Task)
+	for i := range tasks {
+		t := &tasks[i]
+		if t.WorkflowVersion == 2 && t.Status == StatusSucceeded && t.OrgID == orgID {
+			ids = append(ids, t.TaskID)
+			byID[t.TaskID] = t
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	cfg, err := s.policy(ctx)
+	if err != nil {
+		return err
+	}
+	if cfg.DisableArtifactAPI {
+		for id, t := range byID {
+			t.hideArtifacts = true
+			t.ResultURL = "/v1/videos/" + id + "/content"
+		}
+	}
+	var rows []struct {
+		TaskID string
+		ArtifactView
+	}
+	if err := s.DB.WithContext(ctx).Raw(`SELECT a.task_id,a.ordinal,a.primary_ordinal,a.kind,a.duration_ms,a.duration_source
+		FROM task_artifacts a JOIN task_runs r ON r.task_id=a.task_id AND r.stage=a.stage AND r.org_id=a.org_id
+		WHERE a.org_id=? AND a.task_id IN ? AND a.visibility='customer' ORDER BY a.task_id,a.ordinal`, orgID, ids).Scan(&rows).Error; err != nil {
+		return err
+	}
+	for _, row := range rows {
+		t := byID[row.TaskID]
+		row.URL = artifactPath(t.TaskID, row.Ordinal)
+		t.Artifacts = append(t.Artifacts, row.ArtifactView)
+	}
+	return nil
+}
+
+func (s *Service) loadArtifactViews(ctx context.Context, t *Task) error {
+	err := s.customerArtifacts(ctx, t).Order("ordinal").Find(&t.Artifacts).Error
+	if err != nil {
+		return err
+	}
+	for i := range t.Artifacts {
+		t.Artifacts[i].URL = artifactPath(t.TaskID, t.Artifacts[i].Ordinal)
+	}
+	return nil
+}
+func (s *Service) loadArtifact(ctx context.Context, t *Task, ordinal int) (taskArtifact, Artifact, error) {
+	var row taskArtifact
+	var a Artifact
+	if t.Status != StatusSucceeded || t.WorkflowVersion != 2 || ordinal < 1 {
+		return row, a, gorm.ErrRecordNotFound
+	}
+	if err := s.customerArtifacts(ctx, t).Where("ordinal=?", ordinal).Take(&row).Error; err != nil {
+		return row, a, err
+	}
+	raw, err := s.Keyring.Decrypt(row.ReferenceEnc)
+	if err != nil || json.Unmarshal([]byte(raw), &a) != nil || a.Kind != row.Kind {
+		return row, a, errUnavailable
+	}
+	return row, a, nil
+}
+func (s *Service) refreshArtifact(ctx context.Context, t *Task, old taskArtifact, a Artifact) (Artifact, error) {
+	if a.Ref != "" && a.URL != "" {
+		a.URL = ""
+		if !s.resolveArtifact(ctx, t, &a, relay.AllowPrivateFromDB(s.DB.WithContext(ctx))) {
+			return Artifact{}, errUnavailable
+		}
+	} else {
+		qr, _, _ := s.readRemote(ctx, t)
+		if qr.Status != StatusSucceeded || !s.prepareArtifacts(ctx, t, &qr) || len(qr.Artifacts) != len(t.Artifacts) || old.Ordinal > len(qr.Artifacts) {
+			return Artifact{}, errUnavailable
+		}
+		a = qr.Artifacts[old.Ordinal-1]
+		if a.Kind != old.Kind {
+			return Artifact{}, errUnavailable
+		}
+	}
+	enc, err := s.sealArtifact(a)
+	if err != nil {
+		return Artifact{}, err
+	}
+	res := s.customerArtifacts(ctx, t).Where("ordinal=? AND kind=? AND reference_enc=?", old.Ordinal, old.Kind, old.ReferenceEnc).
+		Updates(map[string]any{"reference_enc": enc, "expires_at": a.ExpiresAt})
+	if res.Error != nil {
+		return Artifact{}, res.Error
+	}
+	if res.RowsAffected == 0 {
+		_, fresh, err := s.loadArtifact(ctx, t, old.Ordinal)
+		return fresh, err
+	}
+	return a, nil
+}
+
+func taskLookupError(c *gin.Context, err error) {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		taskErr(c, 404, "task not found")
+		return
+	}
+	denyUnavailable(c)
+}

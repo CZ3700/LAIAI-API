@@ -76,6 +76,9 @@ func (soraTask) EstimateOutputTokens(model string, content []any, params map[str
 }
 
 func (soraTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential string, in SubmitInput) (*http.Request, error) {
+	if needsVideoCapability(in) {
+		return videoActionRequest(ctx, ch, credential, in)
+	}
 	prompt, images := taskContentParts(in.Content)
 	payload := map[string]any{}
 	if prompt != "" {

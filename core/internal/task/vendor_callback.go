@@ -330,7 +330,7 @@ func inferBaseURLFromRequest(req *http.Request) string {
 				originOK = false
 			}
 			if originOK {
-				if fp := hdr("x-forwarded-port"); (fp == "80" || fp == "443") {
+				if fp := hdr("x-forwarded-port"); fp == "80" || fp == "443" {
 					if _, originHP, ok := strings.Cut(origin, "://"); ok && strings.Contains(originHP, ":") {
 						originOK = false
 					}
@@ -559,6 +559,10 @@ func (s *Service) HandleVendorCallback(c *gin.Context) {
 		return
 	}
 
+	if t.WorkflowVersion == 2 {
+		s.handleWorkflowCallback(c, &t, raw, body)
+		return
+	}
 	meta := parseTaskRequestMeta(t.RequestMetaJSON)
 	if !VerifyVendorCallbackSig(t.TaskID, meta.SafetyIdentifier, s.CallbackSecret, sig) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "invalid callback signature"})
@@ -633,7 +637,7 @@ func (s *Service) HandleVendorCallback(c *gin.Context) {
 			t.UpstreamTaskID = upstreamID
 			t.RequestMetaJSON = newMetaJSON
 			if s.Log != nil {
-				s.Log.Info("ark callback bound upstream task id", "task", t.TaskID, "upstream_id", upstreamID, "safety_identifier", meta.SafetyIdentifier)
+				s.Log.Info("ark callback bound upstream task id", "task", t.TaskID)
 			}
 		} else {
 			if err := s.DB.WithContext(c.Request.Context()).First(&t, t.ID).Error; err != nil {
@@ -740,10 +744,8 @@ func (s *Service) HandleVendorCallback(c *gin.Context) {
 		if res.ResultURL == "" && res.ResultRef != "" {
 			if fetcher, ok := ad.(ResultFetcher); ok {
 				if ch := loadChannel(); ch != nil {
-					if cred, cok := s.resolveChannelCredential(ch, t.CredentialID); cok {
-						if fetchedURL, ferr := fetcher.FetchResultURL(c.Request.Context(), s.Client, ch, cred, res.ResultRef); ferr == nil && fetchedURL != "" {
-							res.ResultURL = fetchedURL
-						}
+					if fetchedURL, ferr := s.fetchArtifactURL(c.Request.Context(), &t, ch, fetcher, res.ResultRef); ferr == nil && fetchedURL != "" {
+						res.ResultURL = fetchedURL
 					}
 				}
 			}

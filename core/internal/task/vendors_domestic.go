@@ -78,8 +78,25 @@ func (klingV3Task) SubmitRequestWithForward(
 	if fwd != nil && fwd.UpstreamPath != "" {
 		upPath = fwd.UpstreamPath
 	}
-	built := forward.BuildKlingV3VideoBody(raw, upPath)
-	dynPath := forward.ResolveKlingDynamicPath(upPath, upstreamModel, built)
+	var built map[string]any
+	dynPath := upPath
+	if in.protocol.Version != "" {
+		if fwd == nil || fwd.UpstreamPath == "" || strings.Contains(upPath, "/text-to-video/") {
+			dynPath = "/" + in.protocol.Action + "/${model}"
+		}
+		if in.protocol.Native {
+			built = rawNativeBody(in, "")
+		} else {
+			raw = conversionInput(in)
+			built = forward.BuildKlingV3VideoBody(raw, dynPath)
+			if settings, ok := built["settings"].(map[string]any); ok && raw["seed"] != nil {
+				settings["seed"] = raw["seed"]
+			}
+		}
+	} else {
+		built = forward.BuildKlingV3VideoBody(raw, upPath)
+		dynPath = forward.ResolveKlingDynamicPath(upPath, upstreamModel, built)
+	}
 	expanded := forward.ExpandUpstreamPath(dynPath, upstreamModel, "")
 	parsedURL, err := forward.JoinUpstreamURL(ch.BaseURL, expanded)
 	if err != nil {
@@ -168,7 +185,11 @@ func (klingV3Task) QueryRequestWithForward(
 	return req, nil
 }
 
-func (klingV3Task) ParseQuery(resp *http.Response) (QueryResult, error) {
+func (a klingV3Task) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (klingV3Task) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return QueryResult{}, err
@@ -181,20 +202,36 @@ func (klingV3Task) ParseQuery(resp *http.Response) (QueryResult, error) {
 		return QueryResult{}, fmt.Errorf("kling_video: query parse: %w", err)
 	}
 
-	var item map[string]any
-	if dataArr, ok := root["data"].([]any); ok && len(dataArr) > 0 {
-		item, _ = dataArr[0].(map[string]any)
-	} else if tasksArr, ok := root["tasks"].([]any); ok && len(tasksArr) > 0 {
-		item, _ = tasksArr[0].(map[string]any)
-	} else if dataObj, ok := root["data"].(map[string]any); ok {
+	item := root
+	if dataObj, ok := root["data"].(map[string]any); ok {
 		item = dataObj
-	} else {
-		item = root
 	}
-	if item == nil {
-		return QueryResult{Status: StatusRunning}, nil
+	for _, key := range []string{"data", "tasks"} {
+		if batch, ok := root[key].([]any); ok {
+			var match map[string]any
+			for _, entry := range batch {
+				row, _ := entry.(map[string]any)
+				id := firstNonEmptyStr(strField(row, "task_id"), strField(row, "id"))
+				if remote != "" && remote == id || len(batch) == 1 && (remote == "" || id == "") {
+					if match != nil {
+						return QueryResult{}, errRemoteConflict
+					}
+					match = row
+				}
+			}
+			if len(batch) == 0 {
+				return QueryResult{Status: StatusRunning}, nil
+			}
+			if match == nil {
+				return QueryResult{}, errRemoteConflict
+			}
+			item = match
+			break
+		}
 	}
-
+	if id := firstNonEmptyStr(strField(item, "task_id"), strField(item, "id")); id != "" && remote != "" && id != remote {
+		return QueryResult{}, errRemoteConflict
+	}
 	rawStatus := strings.ToLower(firstNonEmptyStr(strField(item, "status"), strField(item, "task_status")))
 	msg := firstNonEmptyStr(strField(item, "message"), strField(item, "task_status_msg"))
 	out := QueryResult{FailReason: msg}
@@ -205,19 +242,22 @@ func (klingV3Task) ParseQuery(resp *http.Response) (QueryResult, error) {
 		out.Status = StatusRunning
 	case "succeed", "succeeded", "completed", "success":
 		out.Status = StatusSucceeded
-		if outputs, ok := item["outputs"].([]any); ok && len(outputs) > 0 {
-			if first, ok := outputs[0].(map[string]any); ok {
-				out.ResultURL = strField(first, "url")
-			}
+		videos, _ := item["outputs"].([]any)
+		if len(videos) == 0 {
+			tr, _ := item["task_result"].(map[string]any)
+			videos, _ = tr["videos"].([]any)
 		}
-		if out.ResultURL == "" {
-			if tr, ok := item["task_result"].(map[string]any); ok {
-				if vids, ok := tr["videos"].([]any); ok && len(vids) > 0 {
-					if v0, ok := vids[0].(map[string]any); ok {
-						out.ResultURL = strField(v0, "url")
-					}
-				}
-			}
+		for _, v := range videos {
+			fields, _ := v.(map[string]any)
+			out.addArtifact("video", strField(fields, "url"), fields["duration"])
+		}
+		for i, v := range videos {
+			fields, _ := v.(map[string]any)
+			out.addSecondary("cover", strField(fields, "cover_url"), i+1)
+		}
+		for i, v := range videos {
+			fields, _ := v.(map[string]any)
+			out.addSecondary("last_frame", strField(fields, "last_frame_url"), i+1)
 		}
 		if fStr := strField(item, "final_unit_deduction"); fStr != "" {
 			if f, err := strconv.ParseFloat(fStr, 64); err == nil && f > 0 {
@@ -226,8 +266,9 @@ func (klingV3Task) ParseQuery(resp *http.Response) (QueryResult, error) {
 		}
 	case "failed", "cancelled", "canceled":
 		out.Status = StatusFailed
+		out.ProviderCancelled = rawStatus != "failed"
 	default:
-		out.Status = StatusRunning
+		out.unknown(rawStatus)
 	}
 	return out, nil
 }
@@ -259,6 +300,15 @@ func (minimaxV2Task) SubmitRequestWithForward(
 	upstreamModel := ch.UpstreamModel(in.Model)
 	raw := buildAdapterInputMap(in)
 	payload := forward.BuildMiniMaxVideoBody(upstreamModel, raw)
+	if in.protocol.Native {
+		payload = rawNativeBody(in, upstreamModel)
+	} else if in.protocol.Version != "" {
+		for _, key := range []string{"seed", "generate_audio"} {
+			if raw[key] != nil {
+				payload[key] = raw[key]
+			}
+		}
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -365,8 +415,9 @@ func (minimaxV2Task) ParseQuery(resp *http.Response) (QueryResult, error) {
 		FileID   string         `json:"file_id"`
 		BaseResp hailuoBaseResp `json:"base_resp"`
 		Task     *struct {
-			Status  string `json:"status"`
-			Content struct {
+			Status   string `json:"status"`
+			Duration any    `json:"duration"`
+			Content  struct {
 				URL          string `json:"url"`
 				VideoURL     string `json:"video_url"`
 				LastFrameURL string `json:"last_frame_url"`
@@ -398,6 +449,7 @@ func (minimaxV2Task) ParseQuery(resp *http.Response) (QueryResult, error) {
 		case "succeeded", "completed", "success":
 			out.Status = StatusSucceeded
 			out.ResultURL = firstNonEmptyStr(parsed.Task.Content.URL, parsed.Task.Content.VideoURL)
+			out.Duration, out.DurationSource = trustedDuration(parsed.Task.Duration, nil)
 			completionTokens, totalTokens := parseTaskUsageCounts(parsed.Task.Usage)
 			out.CompletionTokens = completionTokens
 			if out.CompletionTokens <= 0 {
@@ -406,8 +458,9 @@ func (minimaxV2Task) ParseQuery(resp *http.Response) (QueryResult, error) {
 			out.RawUsage = cloneNonEmptyJSONObject(parsed.Task.Usage)
 		case "failed", "cancelled", "canceled", "fail":
 			out.Status = StatusFailed
+			out.ProviderCancelled = st == "cancelled" || st == "canceled"
 		default:
-			out.Status = StatusRunning
+			out.unknown(parsed.Task.Status)
 		}
 		return out, nil
 	}
@@ -423,8 +476,10 @@ func (minimaxV2Task) ParseQuery(resp *http.Response) (QueryResult, error) {
 	case "Fail":
 		out.Status = StatusFailed
 		out.FailReason = "task failed"
+	case "Canceled", "Cancelled":
+		out.Status = StatusCancelled
 	default:
-		out.Status = StatusRunning
+		out.unknown(parsed.Status)
 	}
 	return out, nil
 }
@@ -834,11 +889,26 @@ func (volcMediaEnhanceTask) SubmitRequestWithForward(
 	upstreamModel := ch.UpstreamModel(in.Model)
 	raw := buildAdapterInputMap(in)
 	payload := forward.BuildVolcMediaEnhanceBody(upstreamModel, raw)
+	if in.protocol.Native {
+		payload = rawNativeBody(in, upstreamModel)
+	} else if strings.HasPrefix(in.protocol.Action, "erase-video-subtitle") {
+		for _, k := range []string{"scene", "resolution", "mode"} {
+			if raw[k] == nil {
+				delete(payload, k)
+			}
+		}
+		if raw["area"] != nil {
+			payload["area"] = raw["area"]
+		}
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
 	upPath := "/api/v1/tools/enhance-video"
+	if in.protocol.Version != "" {
+		upPath = "/api/v1/tools/" + in.protocol.Action
+	}
 	if fwd != nil && fwd.UpstreamPath != "" {
 		upPath = forward.ExpandUpstreamPath(fwd.UpstreamPath, upstreamModel, "")
 	}
@@ -924,11 +994,21 @@ func (volcMediaEnhanceTask) ParseQuery(resp *http.Response) (QueryResult, error)
 		return QueryResult{}, fmt.Errorf("volc_enhance: query status %d", resp.StatusCode)
 	}
 	var parsed struct {
-		Status   string `json:"status"`
-		VideoURL string `json:"video_url"`
-		Error    string `json:"error"`
-		Result   struct {
-			VideoURL string `json:"video_url"`
+		Status     string `json:"status"`
+		Resolution string `json:"resolution"`
+		Ratio      string `json:"ratio"`
+		FPS        any    `json:"fps"`
+		VideoURL   string `json:"video_url"`
+		Error      string `json:"error"`
+		Result     struct {
+			Duration        any    `json:"duration"`
+			DurationMS      any    `json:"duration_ms"`
+			Resolution      string `json:"resolution"`
+			Ratio           string `json:"ratio"`
+			FPS             any    `json:"fps"`
+			FramesPerSecond any    `json:"framespersecond"`
+			LastFrameURL    string `json:"last_frame_url"`
+			VideoURL        string `json:"video_url"`
 		} `json:"result"`
 		Content struct {
 			VideoURL string `json:"video_url"`
@@ -945,14 +1025,20 @@ func (volcMediaEnhanceTask) ParseQuery(resp *http.Response) (QueryResult, error)
 		out.Status = StatusRunning
 	case "success", "succeeded", "completed":
 		out.Status = StatusSucceeded
+		out.Duration, out.DurationSource = trustedDuration(parsed.Result.Duration, parsed.Result.DurationMS)
+		out.Resolution = firstNonEmptyStr(parsed.Result.Resolution, parsed.Resolution)
+		out.Ratio = firstNonEmptyStr(parsed.Result.Ratio, parsed.Ratio)
+		out.FramesPerSecond, _ = anyFloat64(firstAnyNonNil(parsed.Result.FPS, parsed.Result.FramesPerSecond, parsed.FPS))
+		out.LastFrameURL = parsed.Result.LastFrameURL
 		out.ResultURL = firstNonEmptyStr(parsed.Result.VideoURL, parsed.Content.VideoURL, parsed.VideoURL)
 	case "failed", "cancelled", "canceled":
 		out.Status = StatusFailed
 		if out.FailReason == "" {
 			out.FailReason = "media enhance failed"
 		}
+		out.ProviderCancelled = strings.ToLower(parsed.Status) != "failed"
 	default:
-		out.Status = StatusRunning
+		out.unknown(parsed.Status)
 	}
 	return out, nil
 }

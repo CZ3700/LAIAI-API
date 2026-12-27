@@ -259,8 +259,10 @@ type klingQueryResp struct {
 		TaskStatusMsg string `json:"task_status_msg"`
 		TaskResult    struct {
 			Videos []struct {
-				URL      string `json:"url"`
-				Duration string `json:"duration"`
+				URL          string `json:"url"`
+				Duration     any    `json:"duration"`
+				CoverURL     string `json:"cover_url"`
+				LastFrameURL string `json:"last_frame_url"`
 			} `json:"videos"`
 		} `json:"task_result"`
 		FinalUnitDeduction string `json:"final_unit_deduction"` // 字符串浮点，上游实耗单位数
@@ -288,8 +290,14 @@ func (klingTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 		out.Status = StatusRunning
 	case "succeed":
 		out.Status = StatusSucceeded
-		if len(parsed.Data.TaskResult.Videos) > 0 {
-			out.ResultURL = parsed.Data.TaskResult.Videos[0].URL // 多产物只取 [0]
+		for _, v := range parsed.Data.TaskResult.Videos {
+			out.addArtifact("video", v.URL, v.Duration)
+		}
+		for _, v := range parsed.Data.TaskResult.Videos {
+			out.addArtifact("cover", v.CoverURL, nil)
+		}
+		for _, v := range parsed.Data.TaskResult.Videos {
+			out.addArtifact("last_frame", v.LastFrameURL, nil)
 		}
 		// A 类结算：final_unit_deduction（字符串浮点）→ ceil → ×1M 伪 token；解析失败回 0 走估算
 		if f, e := strconv.ParseFloat(parsed.Data.FinalUnitDeduction, 64); e == nil && f > 0 {

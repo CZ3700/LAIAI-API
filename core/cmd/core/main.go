@@ -146,17 +146,6 @@ func runCore(log *slog.Logger) (code int) {
 	var taskSvc *task.Service
 	if cfg.Keyring != nil && (cfg.ServesGateway() || cfg.RunsWorker()) {
 		taskSvc = task.NewService(db, cfg.Keyring, log.With("component", "task"))
-		if cfg.RunsWorker() {
-			isPG := db.Dialector.Name() == "postgres"
-			jobs.goRun(func(ctx context.Context) {
-				runWakeLoop(ctx, taskSvc.WakeChan(), 20*time.Second, 2*time.Second, func(ctx context.Context) bool {
-					if !isPG && !leaderLease.IsLeader() {
-						return false
-					}
-					return taskSvc.PollOnce(ctx) > 0
-				})
-			})
-		}
 	}
 
 	handler, srvInst := server.NewWithServer(db, server.Options{
@@ -191,6 +180,25 @@ func runCore(log *slog.Logger) (code int) {
 	})
 	apiSrv = srvInst
 	rec.SetLocation(apiSrv.SiteLocation)
+	if cfg.RunsWorker() && taskSvc != nil {
+		if !taskSvc.WorkerReady() {
+			log.Error("worker task dependencies unavailable")
+			return 1
+		}
+		isPG := db.Dialector.Name() == "postgres"
+		jobs.goRun(func(ctx context.Context) {
+			runTaskLoop(ctx, taskSvc.WakeChan(), func(ctx context.Context) {
+				if isPG || leaderLease.IsLeader() {
+					taskSvc.PollOnce(ctx)
+				}
+			})
+		})
+		if isPG {
+			jobs.goRun(func(ctx context.Context) {
+				runTaskLoop(ctx, nil, func(ctx context.Context) { taskSvc.DeliverOnce(ctx, 32) })
+			})
+		}
+	}
 	jobs.goRun(apiSrv.RunClusterHeartbeat)
 	jobs.goRun(apiSrv.RunRouteSync)
 	if cfg.ServesGateway() || cfg.ServesAdmin() {
@@ -440,6 +448,21 @@ func runHourlyMaintenance(ctx context.Context, db *gorm.DB, apiSrv *server.Serve
 		log.Warn("ark asset retention cleanup failed", "err", err)
 	} else if deleted > 0 {
 		log.Info("ark expired assets cleaned", "deleted", deleted)
+	}
+}
+
+// Wake-ups are optional. A fixed idle scan always recovers due jobs.
+func runTaskLoop(ctx context.Context, wake <-chan struct{}, step func(context.Context)) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		step(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-wake:
+		case <-ticker.C:
+		}
 	}
 }
 

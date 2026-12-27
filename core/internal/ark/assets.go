@@ -231,7 +231,7 @@ func contentRangeTotal(cr string) string {
 }
 
 // FetchMetaFingerprint 通过 Range=bytes=0-0 获取对象元数据指纹（SHA256(bareURL|len|ETag|Last-Modified)）。
-// 仅对公网安全 URL（或显式 allowPrivate 场景）发探测，失败时返回空串降级到 L2 URL 匹配。
+// 仅对公网安全 URL（或显式 allowPrivate 场景）发探测，没有可靠验证器时返回空串，不信任仅有 URL 的历史缓存。
 var publicMediaProbeClient = relay.NewGuardedMediaClient(10*time.Second, false)
 
 func FetchMetaFingerprint(ctx context.Context, httpClient *http.Client, rawURL string, allowPrivate bool) string {
@@ -268,7 +268,7 @@ func FetchMetaFingerprint(ctx context.Context, httpClient *http.Client, rawURL s
 	if fullLen == "" && resp.StatusCode == http.StatusOK {
 		fullLen = resp.Header.Get("Content-Length")
 	}
-	if fullLen == "" && etag == "" && lastMod == "" {
+	if etag == "" || strings.HasPrefix(etag, "W/") {
 		return ""
 	}
 
@@ -287,28 +287,18 @@ func FetchMetaFingerprint(ctx context.Context, httpClient *http.Client, rawURL s
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// LookupCachedConvertedAsset 按 tkeapi L1/L2 规则查找缓存的方舟素材 ID：
-// 1. 若 metaFP 非空且命中则返回；若 metaFP 非空但未命中，**跳过** URL 匹配（防止同 URL 内容被覆盖误复用）；
-// 2. 仅当 metaFP 为空时降级按 file_url 精确匹配。
+// LookupCachedConvertedAsset never trusts file names, lengths, or URL-only
+// identities. Workflow mappings live exclusively behind the lease-based lookup.
 func LookupCachedConvertedAsset(db *gorm.DB, orgID uint64, rawURL, pluginNS, source, metaFP string) string {
-	var row PluginAsset
-	db = db.Where("org_id = ?", orgID)
-	if metaFP != "" {
-		if err := db.Select("asset_id").
-			Where("meta_fingerprint = ? AND source = ? AND plugin_ns = ? AND asset_id <> ''", metaFP, source, pluginNS).
-			Order("id DESC").
-			First(&row).Error; err == nil {
-			return row.AssetID
-		}
+	if metaFP == "" {
 		return ""
 	}
-	if err := db.Select("asset_id").
-		Where("file_url = ? AND source = ? AND plugin_ns = ? AND asset_id <> ''", rawURL, source, pluginNS).
-		Order("id DESC").
-		First(&row).Error; err == nil {
-		return row.AssetID
+	var row PluginAsset
+	if err := db.Select("asset_id").Where("org_id=? AND meta_fingerprint=? AND source=? AND plugin_ns=? AND asset_id<>'' AND status='approved'", orgID, metaFP, source, pluginNS).
+		Order("id DESC").Take(&row).Error; err != nil {
+		return ""
 	}
-	return ""
+	return row.AssetID
 }
 
 // MediaConvertTarget 描述请求体中的一个待转换媒体引用。
@@ -412,6 +402,10 @@ func applyConvertedAssetToTarget(body map[string]any, tgt MediaConvertTarget, as
 
 // ConvertRequestOptions 控制媒体转 asset:// 的凭证、协议与测试开关。
 type ConvertRequestOptions struct {
+	TaskID                 string
+	TaskEpoch              uint64
+	DispatchScope          string
+	DisableReuse           bool
 	OrgID                  uint64
 	UserID                 uint64
 	AssetConvert           bool
@@ -434,6 +428,9 @@ func ConvertBodyAssets(
 	body map[string]any,
 ) ([]string, error) {
 	targets := CollectMediaConvertTargets(body)
+	if opts.TaskID != "" && db.Dialector.Name() == "postgres" && (opts.UpstreamAssetConvert || opts.AssetConvert) {
+		return convertClaimedAssets(ctx, db, httpClient, keyring, opts, targets, body)
+	}
 	if len(targets) == 0 {
 		return nil, nil
 	}
@@ -809,7 +806,7 @@ func convertTargetsConcurrent(
 		if r.cached {
 			tag = " [命中缓存]"
 		}
-		logs = append(logs, fmt.Sprintf("[%s] %s ✓ asset://%s%s", r.tgt.AssetType, r.tgt.URL, NormalizeArkAssetID(r.assetID), tag))
+		logs = append(logs, fmt.Sprintf("[%s] ✓ asset://%s%s", r.tgt.AssetType, NormalizeArkAssetID(r.assetID), tag))
 	}
 	return logs, nil
 }
@@ -867,6 +864,9 @@ func CleanupExpiredAssets(
 	if retentionHours <= 0 {
 		retentionHours = 168 // 默认 7 天（匹配 Volc Asset Retention）
 	}
+	if db.Dialector.Name() == "postgres" {
+		return cleanupClaimedAssets(ctx, db, keyring, retentionHours, httpClient)
+	}
 	cutoff := time.Now().UTC().Add(-time.Duration(retentionHours) * time.Hour)
 	var expired []PluginAsset
 	if err := db.WithContext(ctx).
@@ -909,56 +909,32 @@ func CleanupExpiredAssets(
 	return deleted, nil
 }
 
-// EnsureOwnedOrClaimAssetOrGroup 实现多租户资产与素材组归属隔离校验（非 admin 不可越权操作他人素材）。
+// EnsureOwnedOrClaimAssetOrGroup no longer assigns an unknown historical object
+// to the first tenant that happens to know its provider identifier.
 func EnsureOwnedOrClaimAssetOrGroup(db *gorm.DB, kind, id string, orgID, userID uint64, pluginNS string) error {
 	cleanID := strings.TrimSpace(id)
-	if cleanID == "" {
-		return fmt.Errorf("缺少必需参数 %s ID", kind)
+	if cleanID == "" || orgID == 0 || pluginNS == "" {
+		return errors.New("missing asset owner")
 	}
-	if kind == "asset" {
-		var ownedCount int64
-		_ = db.Model(&PluginAsset{}).Where("asset_id = ? AND org_id = ? AND plugin_ns = ?", cleanID, orgID, pluginNS).Count(&ownedCount).Error
-		if ownedCount > 0 {
-			return nil
+	q := db.Where("org_id=? AND plugin_ns=?", orgID, pluginNS)
+	switch kind {
+	case "asset":
+		q = q.Model(&PluginAsset{}).Where("asset_id=?", cleanID)
+		if db.Dialector.Name() == "postgres" {
+			q = q.Where("NOT EXISTS (SELECT 1 FROM asset_claims a WHERE a.mapping_id=plugin_assets.id AND a.state<>'ready')")
 		}
-		var anyCount int64
-		_ = db.Model(&PluginAsset{}).Where("asset_id = ? AND plugin_ns = ?", cleanID, pluginNS).Count(&anyCount).Error
-		if anyCount > 0 {
-			return errors.New("无权操作此素材，仅可操作本组织创建的素材")
-		}
-		_ = db.Create(&PluginAsset{
-			OrgID:           orgID,
-			UserID:          userID,
-			AssetType:       "unknown",
-			Source:          SourceAPIProxy,
-			Status:          "approved",
-			FileName:        "unknown",
-			FileURL:         "",
-			AssetID:         cleanID,
-			Category:        "API素材",
-			PluginNS:        pluginNS,
-			StorageProvider: "tos",
-		}).Error
-		return nil
+	case "group":
+		q = q.Model(&PluginAssetGroup{}).Where("group_id=?", cleanID)
+	default:
+		return errors.New("invalid asset kind")
 	}
-
-	var ownedCount int64
-	_ = db.Model(&PluginAssetGroup{}).Where("group_id = ? AND org_id = ? AND plugin_ns = ?", cleanID, orgID, pluginNS).Count(&ownedCount).Error
-	if ownedCount > 0 {
-		return nil
+	var n int64
+	if err := q.Count(&n).Error; err != nil {
+		return err
 	}
-	var anyCount int64
-	_ = db.Model(&PluginAssetGroup{}).Where("group_id = ? AND plugin_ns = ?", cleanID, pluginNS).Count(&anyCount).Error
-	if anyCount > 0 {
-		return errors.New("无权操作此素材组，仅可操作本组织创建的素材组")
+	if n < 1 {
+		return errors.New("无权操作此素材或素材组，仅可操作本组织创建的素材")
 	}
-	_ = db.Create(&PluginAssetGroup{
-		OrgID:    orgID,
-		UserID:   userID,
-		GroupID:  cleanID,
-		Name:     "历史数据",
-		PluginNS: pluginNS,
-	}).Error
 	return nil
 }
 

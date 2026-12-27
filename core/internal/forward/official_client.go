@@ -2,6 +2,7 @@ package forward
 
 import (
 	"cmp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -10,21 +11,25 @@ import (
 
 // OfficialTaskView 描述平台异步任务在构造厂商原生响应时的归一化视图（已剥离内部渠道/密钥敏感信息）。
 type OfficialTaskView struct {
-	TaskID           string
-	Model            string
-	Status           string // queued | running | succeeded | failed | cancelled
-	Progress         int
-	ResultURL        string
-	LastFrameURL     string
-	CompletionTokens int64
-	CostUSD          decimal.Decimal
-	BillingDetail    string
-	ForwardRuleEID   string
-	BillingRulePID   string
-	FailReason       string
-	SubmittedAt      time.Time
-	StartedAt        *time.Time
-	FinishedAt       *time.Time
+	Versioned             bool
+	DurationMS            int64
+	DurationSource        string
+	Results               []OfficialVideoResult
+	TaskID                string
+	Model                 string
+	Status                string // queued | running | succeeded | failed | cancelled
+	Progress              int
+	ResultURL             string
+	LastFrameURL          string
+	CompletionTokens      int64
+	CostUSD               decimal.Decimal
+	BillingDetail         string
+	ForwardRuleEID        string
+	BillingRulePID        string
+	FailReason            string
+	SubmittedAt           time.Time
+	StartedAt             *time.Time
+	FinishedAt            *time.Time
 	Resolution            string
 	Ratio                 string
 	Duration              int64
@@ -38,6 +43,54 @@ type OfficialTaskView struct {
 	Seed                  *int64
 	OmniReferenceTaskType string
 	ViduType              string
+}
+
+// OfficialVideoResult contains platform paths only. The ordinal association is
+// resolved in the task layer before constructing a provider's result list.
+type OfficialVideoResult struct {
+	URL, CoverURL, LastFrameURL string
+	DurationMS                  int64
+	DurationSource              string
+}
+
+func setDuration(out map[string]any, ms int64, source string) {
+	out["duration_source"] = cmp.Or(source, "unknown")
+	if ms <= 0 {
+		return
+	}
+	out["duration"] = float64(ms) / 1000
+	out["duration_ms"] = ms
+	if source == "provider" || source == "probe" {
+		out["actual_duration_ms"] = ms
+	}
+}
+func (v OfficialTaskView) WriteDuration(out map[string]any) {
+	if v.Versioned {
+		setDuration(out, v.DurationMS, v.DurationSource)
+	} else if v.Duration > 0 {
+		out["duration"] = v.Duration
+	}
+}
+func (v OfficialTaskView) videoResults(kling bool) []map[string]any {
+	rows := make([]map[string]any, 0, len(v.Results))
+	for i, result := range v.Results {
+		row := map[string]any{"id": v.TaskID + "_" + strconv.Itoa(i), "url": result.URL}
+		if result.CoverURL != "" {
+			row["cover_url"] = result.CoverURL
+		}
+		if result.LastFrameURL != "" {
+			row["last_frame_url"] = result.LastFrameURL
+		}
+		setDuration(row, result.DurationMS, result.DurationSource)
+		if kling {
+			row["type"] = "video"
+			if result.DurationMS > 0 {
+				row["duration"] = strconv.FormatFloat(float64(result.DurationMS)/1000, 'f', -1, 64)
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 // InferViduType 从请求路径推断 Vidu 官方任务类型。
@@ -125,9 +178,7 @@ func WrapVolcengineQuery(v OfficialTaskView) map[string]any {
 	if v.Ratio != "" {
 		out["ratio"] = v.Ratio
 	}
-	if v.Duration > 0 {
-		out["duration"] = v.Duration
-	}
+	v.WriteDuration(out)
 	if v.Status == "succeeded" && v.ResultURL != "" {
 		content := map[string]any{"video_url": v.ResultURL}
 		if v.LastFrameURL != "" {
@@ -178,8 +229,8 @@ func WrapViduQuery(v OfficialTaskView) map[string]any {
 	vType := cmp.Or(v.ViduType, "img2video")
 	switch v.Status {
 	case "succeeded":
-		creations := []map[string]any{}
-		if v.ResultURL != "" {
+		creations := v.videoResults(false)
+		if len(creations) == 0 && v.ResultURL != "" {
 			item := map[string]any{
 				"id":  v.TaskID + "_0",
 				"url": v.ResultURL,
@@ -271,9 +322,7 @@ func WrapMiniMaxV2Query(v OfficialTaskView) map[string]any {
 	if v.Resolution != "" {
 		taskObj["resolution"] = v.Resolution
 	}
-	if v.Duration > 0 {
-		taskObj["duration"] = v.Duration
-	}
+	v.WriteDuration(taskObj)
 	if v.Ratio != "" {
 		taskObj["ratio"] = v.Ratio
 	}
@@ -286,15 +335,19 @@ func WrapMiniMaxV2Query(v OfficialTaskView) map[string]any {
 			}
 			taskObj["content"] = c
 		}
-		dur := v.Duration
-		taskObj["usage"] = map[string]any{
+		usage := map[string]any{
 			"prompt_tokens":     int64(0),
 			"completion_tokens": v.CompletionTokens,
 			"total_tokens":      v.CompletionTokens,
 			"input_seconds":     int64(0),
-			"output_seconds":    dur,
-			"total_seconds":     dur,
 		}
+		if !v.Versioned {
+			usage["output_seconds"], usage["total_seconds"] = v.Duration, v.Duration
+		} else if v.DurationMS > 0 && (v.DurationSource == "provider" || v.DurationSource == "probe") {
+			secs := float64(v.DurationMS) / 1000
+			usage["output_seconds"], usage["total_seconds"] = secs, secs
+		}
+		taskObj["usage"] = usage
 	case "failed", "cancelled":
 		taskObj["error"] = map[string]any{
 			"code":    "1026",
@@ -369,7 +422,9 @@ func WrapKlingV3Query(views []OfficialTaskView) map[string]any {
 			"create_time": createMS,
 			"update_time": updateMS,
 		}
-		if status == "succeeded" && v.ResultURL != "" {
+		if status == "succeeded" && v.Versioned {
+			item["outputs"] = v.videoResults(true)
+		} else if status == "succeeded" && v.ResultURL != "" {
 			item["outputs"] = []map[string]any{
 				{
 					"type":     "video",
@@ -429,7 +484,19 @@ func WrapDashScopeQuery(v OfficialTaskView) map[string]any {
 		"request_id": v.TaskID,
 		"output":     output,
 	}
-	if taskStatus == "SUCCEEDED" && (v.Duration > 0 || v.CompletionTokens > 0) {
+	if taskStatus == "SUCCEEDED" && v.Versioned {
+		v.WriteDuration(output)
+		usage := map[string]any{}
+		if v.CompletionTokens > 0 {
+			usage["completion_tokens"] = v.CompletionTokens
+		}
+		if v.DurationMS > 0 && (v.DurationSource == "provider" || v.DurationSource == "probe") {
+			usage["video_duration"] = float64(v.DurationMS) / 1000
+		}
+		if len(usage) > 0 {
+			resp["usage"] = usage
+		}
+	} else if taskStatus == "SUCCEEDED" && (v.Duration > 0 || v.CompletionTokens > 0) {
 		resp["usage"] = map[string]any{
 			"video_duration":    max(int64(5), v.Duration),
 			"completion_tokens": v.CompletionTokens,

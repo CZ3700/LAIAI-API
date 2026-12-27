@@ -1,0 +1,269 @@
+package task
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/relay"
+	"gorm.io/gorm"
+)
+
+var (
+	errPinnedCredential    = errors.New("original task account is unavailable")
+	errParentPending       = errors.New("parent task has not completed successfully")
+	errUnavailable         = errors.New("task admission temporarily unavailable")
+	errCreateWindow        = errors.New("model creation rate limit exceeded")
+	errIdempotencyConflict = errors.New("idempotency key already used for a different request")
+	errRemoteConflict      = errors.New("upstream task identity conflict")
+	errStaleRun            = errors.New("task has a newer owner or revision")
+)
+
+// Admission and dispatch have different charging points. A replay checks GateKey,
+// a new claim consumes the creation window, each actual attempt takes a dispatch slot.
+type DispatchGate interface {
+	AcquireDispatch(ctx context.Context, ch *relay.Channel, requestID string, attempt int, class string) (release func(), code int)
+}
+
+// media.workflow is an opt-in policy. No writer is enabled by migration alone.
+// Shared readers are granted explicitly per organization and API key.
+type mediaPolicy struct {
+	PauseEnhancement     bool `json:"pause_enhancement"`
+	PauseWorkflowCleanup bool `json:"pause_workflow_cleanup"`
+	RawMediaInputs       []struct {
+		ChannelID uint64  `json:"channel_id"`
+		ConfigID  *uint64 `json:"channel_config_id"`
+	} `json:"raw_media_inputs"`
+	DisableArtifactAPI bool                   `json:"disable_artifact_api"`
+	DisabledAdapters   []string               `json:"disabled_adapters"`
+	Capabilities       []videoCapability      `json:"capabilities"`
+	DisableAssetReuse  bool                   `json:"disable_asset_reuse"`
+	PauseDelivery      bool                   `json:"pause_delivery"`
+	OrgIDs             []uint64               `json:"org_ids"`
+	Models             map[string]modelPolicy `json:"models"`
+	SharedReaders      map[uint64][]uint64    `json:"shared_readers"`
+	AccountScopes      map[uint64]string      `json:"account_scopes"`
+}
+type modelPolicy struct {
+	CreateRPM  int `json:"create_rpm"`
+	TimeoutSec int `json:"timeout_seconds"`
+	BindSec    int `json:"bind_seconds"`
+}
+
+func (s *Service) policy(ctx context.Context) (mediaPolicy, error) {
+	var cfg mediaPolicy
+	if s.DB.Dialector.Name() != "postgres" {
+		return cfg, nil
+	}
+	var row struct{ Value string }
+	err := s.DB.WithContext(ctx).Table("ext_settings").Select("value").Where("name=?", "media.workflow").Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return cfg, nil
+	}
+	if err != nil || json.Unmarshal([]byte(row.Value), &cfg) != nil {
+		return cfg, errUnavailable
+	}
+	return cfg, nil
+}
+func (p mediaPolicy) enabled(org uint64, model string) bool {
+	_, ok := p.Models[model]
+	return ok && slices.Contains(p.OrgIDs, org)
+}
+func denyUnavailable(c *gin.Context) {
+	c.Header("Retry-After", "2")
+	taskErr(c, http.StatusServiceUnavailable, errUnavailable.Error())
+}
+
+func (s *Service) gateVideoCreate(c *gin.Context, key *identity.APIKey, model string) bool {
+	if !s.checkFeature(c, key, false) {
+		return false
+	}
+	if s.Gate == nil {
+		denyUnavailable(c)
+		return false
+	}
+	if code, msg, ok := s.Gate.GateKey(key, c.ClientIP(), model); !ok {
+		if code == 429 {
+			c.Header("Retry-After", "60")
+		}
+		taskErr(c, code, msg)
+		return false
+	}
+	return true
+}
+
+func (s *Service) checkFeature(c *gin.Context, key *identity.APIKey, image bool) bool {
+	ent, err := identity.LoadEntitlements(s.DB.WithContext(c.Request.Context()), key.OrgID)
+	if err != nil {
+		denyUnavailable(c)
+		return false
+	}
+	if image && !ent.FeatureImages {
+		mjResp(c, 4, "image generation is not enabled for this organization", "")
+		return false
+	}
+	if !image && !ent.FeatureVideo {
+		taskErr(c, 403, "video generation is not enabled for this organization")
+		return false
+	}
+	return true
+}
+
+// Bind the authenticated caller once, including the model allowlist used
+// when a draft points to another task. Never accept identity from the body.
+func (s *Service) submitHTTP(c *gin.Context, key *identity.APIKey, in SubmitInput) (*Task, error) {
+	in.OrgID, in.UserID, in.APIKeyID = key.OrgID, key.UserID, key.ID
+	in.GroupName, in.modelLimits = key.GroupName, key.ModelLimits
+	in.RequestPath, in.InboundPath = c.Request.URL.Path, c.Request.URL.Path
+	in.RequestBaseURL = InferPublicBaseURL(c.Request, s.DB)
+	in.IdempotencyKey = strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+	if len(in.IdempotencyKey) > 256 || len(c.Request.Header.Values("Idempotency-Key")) > 1 {
+		return nil, &UpstreamRejectedError{400, "invalid Idempotency-Key"}
+	}
+	ctx := context.WithValue(c.Request.Context(), submitterKey{}, key)
+	if rl, ok := s.routeAuthority(); ok {
+		pinned, err := rl.PinRoute(ctx)
+		if err != nil {
+			return nil, errUnavailable
+		}
+		ctx = pinned
+	}
+	t, err := s.Submit(ctx, in)
+	if t != nil && t.WorkflowVersion == 2 && in.IdempotencyKey != "" {
+		c.Header("Idempotency-Retention", "86400")
+	}
+	return t, err
+}
+
+func (s *Service) checkCreateWindow(ctx context.Context, in SubmitInput, run *taskRun, limit int) error {
+	if run != nil && run.Admitted {
+		return nil
+	}
+	if s.Gate == nil {
+		if run != nil {
+			return errUnavailable
+		}
+		return nil // Internal legacy callers have no HTTP admission pipeline.
+	}
+	var rpm int
+	if rl, ok := s.routeAuthority(); ok {
+		status, cap := rl.CreationWindow(ctx, in.OrgID, in.Model, limit)
+		if status == 429 {
+			return errCreateWindow
+		}
+		if status != 0 {
+			return errUnavailable
+		}
+		rpm = cap
+	} else {
+		allowed, cap := s.Gate.AllowModelRate(in.OrgID, in.Model)
+		if !allowed || !s.Gate.AllowModelCreateRPM(in.Model, limit) {
+			return errCreateWindow
+		}
+		rpm = cap
+	}
+	if run == nil {
+		return nil
+	}
+	// Redis can be unavailable or local-only. PG is the shared backstop. Updating
+	// both counters and the admitted bit together makes reservation recovery safe.
+	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for _, window := range []struct {
+			bucket string
+			limit  int
+		}{
+			{"model:" + in.Model, limit}, {fmt.Sprintf("org:%d:%s", in.OrgID, in.Model), rpm},
+		} {
+			if window.limit <= 0 {
+				continue
+			}
+			res := tx.Exec(`INSERT INTO task_create_windows(bucket,minute,used)
+                VALUES(?,floor(extract(epoch FROM transaction_timestamp())/60)::bigint,1)
+                ON CONFLICT (bucket,minute) DO UPDATE SET used=task_create_windows.used+1
+                WHERE task_create_windows.used < ?`, window.bucket, window.limit)
+			if res.Error != nil {
+				return errUnavailable
+			}
+			if res.RowsAffected != 1 {
+				return errCreateWindow
+			}
+		}
+		return requireChange(ownedReservation(tx, run).Update("admitted", true))
+	})
+	if err == nil {
+		run.Admitted = true
+	}
+	return err
+}
+
+func (s *Service) taskScope(ctx context.Context, key *identity.APIKey, allowShare bool) (*gorm.DB, mediaPolicy, error) {
+	cfg, err := s.policy(ctx)
+	if err != nil {
+		return nil, cfg, err
+	}
+	q := s.DB.WithContext(ctx).Model(&Task{}).Where("org_id=?", key.OrgID)
+	if !allowShare || !slices.Contains(cfg.SharedReaders[key.OrgID], key.ID) {
+		q = q.Where("api_key_id=?", key.ID)
+	}
+	if strings.TrimSpace(key.ModelLimits) != "" {
+		models := strings.Split(key.ModelLimits, ",")
+		for i := range models {
+			models[i] = strings.TrimSpace(models[i])
+		}
+		q = q.Where("model IN ?", models)
+	}
+	return q, cfg, nil
+}
+
+func (s *Service) getForKey(ctx context.Context, key *identity.APIKey, id string, allowShare bool) (*Task, error) {
+	q, cfg, err := s.taskScope(ctx, key, allowShare)
+	if err != nil {
+		return nil, err
+	}
+	var t Task
+	if err := q.Where("task_id=?", id).First(&t).Error; err != nil {
+		return nil, err
+	}
+	if err := s.loadRun(ctx, &t); err != nil {
+		return nil, err
+	}
+	t.hideArtifacts = cfg.DisableArtifactAPI
+	if t.WorkflowVersion == 2 && t.Status == StatusSucceeded {
+		if t.hideArtifacts {
+			t.ResultURL = "/v1/videos/" + t.TaskID + "/content"
+		}
+		if err := s.loadArtifactViews(ctx, &t); err != nil {
+			return nil, err
+		}
+	}
+	return &t, nil
+}
+
+func (s *Service) listForKey(c *gin.Context, key *identity.APIKey, providers []string) (*gorm.DB, bool) {
+	q, _, err := s.taskScope(c.Request.Context(), key, true)
+	if err != nil {
+		denyUnavailable(c)
+		return nil, false
+	}
+	if s.DB.Dialector.Name() == "postgres" {
+		q = q.Where("(workflow_version=1 AND provider IN ?) OR (workflow_version=2 AND EXISTS(SELECT 1 FROM task_runs r WHERE r.task_id=tasks.task_id AND r.origin_provider IN ?))", providers, providers)
+	} else {
+		q = q.Where("provider IN ?", providers)
+	}
+	if cursor := c.Query("cursor"); cursor != "" {
+		id, err := strconv.ParseUint(cursor, 10, 63)
+		if err != nil || id == 0 {
+			taskErr(c, 400, "invalid task cursor")
+			return nil, false
+		}
+		q = q.Where("id < ?", id)
+	}
+	return q, true
+}

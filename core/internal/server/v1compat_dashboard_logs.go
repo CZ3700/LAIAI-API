@@ -1813,6 +1813,9 @@ func (s *Server) v1SyncTaskLog(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "sync task failed")
 		return
 	}
+	if isAdmin {
+		s.writeAudit(c, "task_sync", t.TaskID, "synced task")
+	}
 	c.JSON(http.StatusOK, gin.H{"message": "task synced", "task": s.formatV1TaskRow(*t, isAdmin)})
 }
 
@@ -1836,10 +1839,14 @@ func (s *Server) v1CancelTaskLog(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "cancel task failed")
 		return
 	}
-	if isAdmin {
-		s.writeAudit(c, "task_cancel", t.TaskID, "cancelled task and refunded hold")
+	message := "task cancellation requested"
+	if t.Status == task.StatusCancelled {
+		message = "task cancelled and hold refunded"
 	}
-	c.JSON(http.StatusOK, gin.H{"message": "task cancelled and hold refunded", "task": s.formatV1TaskRow(*t, isAdmin)})
+	if isAdmin {
+		s.writeAudit(c, "task_cancel", t.TaskID, message)
+	}
+	c.JSON(http.StatusOK, gin.H{"message": message, "task": s.formatV1TaskRow(*t, isAdmin)})
 }
 
 func (s *Server) v1ExportTaskLogs(c *gin.Context) {

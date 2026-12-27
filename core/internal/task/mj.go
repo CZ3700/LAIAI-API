@@ -94,6 +94,12 @@ func (midjourneyTask) ParseSubmit(resp *http.Response) (string, error) {
 		if id == "" {
 			return "", fmt.Errorf("midjourney: submit ok but empty result id")
 		}
+		if r.Code == 21 {
+			if resp.Header == nil {
+				resp.Header = make(http.Header)
+			}
+			resp.Header.Set("X-Internal-MJ-Duplicate", "1")
+		}
 		return id, nil
 	case 4, 24:
 		// 参数错/敏感词 = 确定性客户端问题：UpstreamRejectedError 短路故障转移（换网关也一样拒），
@@ -143,7 +149,11 @@ func (midjourneyTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	case "SUCCESS":
 		// describe/shorten 无图（产出在 properties/prompt 文本）：ResultURL 允许为空，
 		// 客户端从 /mj/task/:id/fetch 的透传体拿全量字段。
-		return QueryResult{Status: StatusSucceeded, ResultURL: r.ImageURL}, nil
+		result := QueryResult{Status: StatusSucceeded, ResultURL: r.ImageURL}
+		if r.ImageURL == "" && strings.TrimSpace(r.Properties.FinalPrompt) != "" {
+			result.Artifacts = []Artifact{{Kind: "text", Text: r.Properties.FinalPrompt}}
+		}
+		return result, nil
 	case "FAILURE", "CANCEL":
 		return QueryResult{Status: StatusFailed, FailReason: clipReason(r.FailReason, 300)}, nil
 	default: // NOT_START/SUBMITTED/MODAL/IN_PROGRESS/空——继续轮询

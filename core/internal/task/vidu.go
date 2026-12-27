@@ -104,7 +104,7 @@ func (viduTask) SubmitRequestWithForward(
 	credential string,
 	in SubmitInput,
 ) (*http.Request, error) {
-	if fwd == nil && len(in.RawBody) == 0 {
+	if fwd == nil && len(in.RawBody) == 0 && in.protocol.Version == "" {
 		return (viduTask{}).SubmitRequest(ctx, ch, credential, in)
 	}
 	raw := maps.Clone(in.RawBody)
@@ -129,7 +129,22 @@ func (viduTask) SubmitRequestWithForward(
 	if strings.HasSuffix(dynPath, "/reference2video") && strings.Contains(upstreamModel, "viduq2") {
 		upstreamModel = "viduq2"
 	}
+	if in.protocol.Version != "" {
+		dynPath = "/ent/v2/" + in.protocol.Action
+		raw = conversionInput(in)
+		if raw["audio"] == nil && raw["generate_audio"] != nil {
+			raw["audio"] = raw["generate_audio"]
+		}
+	}
 	payload := forward.BuildViduVideoBody(upstreamModel, raw)
+	if in.protocol.Native {
+		payload = rawNativeBody(in, upstreamModel)
+	} else if in.protocol.Version != "" {
+		payload["model"] = upstreamModel
+		if raw["n"] != nil {
+			payload["n"] = raw["n"]
+		}
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -273,7 +288,10 @@ type viduQueryResp struct {
 	ErrCode   string `json:"err_code"`
 	Credits   int64  `json:"credits"` // 上游实耗点数（New API 弃用，我们用于 A 类结算）
 	Creations []struct {
-		URL string `json:"url"`
+		URL          string `json:"url"`
+		CoverURL     string `json:"cover_url"`
+		LastFrameURL string `json:"last_frame_url"`
+		Duration     any    `json:"duration"`
 	} `json:"creations"`
 }
 
@@ -298,8 +316,14 @@ func (viduTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 		out.Status = StatusRunning
 	case "success":
 		out.Status = StatusSucceeded
-		if len(parsed.Creations) > 0 {
-			out.ResultURL = parsed.Creations[0].URL // 多产物只取 [0]（cover_url 丢弃）
+		for _, c := range parsed.Creations {
+			out.addArtifact("video", c.URL, c.Duration)
+		}
+		for i, c := range parsed.Creations {
+			out.addSecondary("cover", c.CoverURL, i+1)
+		}
+		for i, c := range parsed.Creations {
+			out.addSecondary("last_frame", c.LastFrameURL, i+1)
 		}
 		if parsed.Credits > 0 { // A 类结算：credits × 1M 伪 token
 			out.CompletionTokens = parsed.Credits * 1_000_000
@@ -307,8 +331,10 @@ func (viduTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	case "failed":
 		out.Status = StatusFailed
 		out.FailReason = parsed.ErrCode // 失败只有 err_code 码，无 message
+	case "cancelled", "canceled":
+		out.Status = StatusCancelled
 	default:
-		out.Status = StatusRunning // 未知状态兜底，绝不误杀
+		out.unknown(parsed.State)
 	}
 	return out, nil
 }

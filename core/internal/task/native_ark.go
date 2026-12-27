@@ -1,11 +1,9 @@
 package task
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"maps"
 	"net/http"
 	"strconv"
@@ -14,12 +12,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/forward"
-	"github.com/laiai/laiai-next/core/internal/identity"
-	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"github.com/shopspring/decimal"
-	"gorm.io/gorm"
 )
 
 var taskCSTZone = time.FixedZone("CST", 8*3600)
@@ -38,7 +33,7 @@ func (s *Service) resolveTaskBillingRule(ctx context.Context, model string) (*pr
 	b, rule, err := pricing.ResolveModelRuleContext(ctx, s.DB, model)
 	if err != nil {
 		if !isMissingRuleTable(err) && s.Log != nil {
-			s.Log.Warn("task billing rule lookup failed, falling back to model_prices", "model", model, "err", err)
+			s.Log.Warn("task billing rule lookup failed, falling back to model_prices", "model", model)
 		}
 		return nil, nil
 	}
@@ -46,13 +41,16 @@ func (s *Service) resolveTaskBillingRule(ctx context.Context, model string) (*pr
 }
 
 func (s *Service) resolveTaskBillingRuleForChannel(ctx context.Context, ch *relay.Channel, model string) (*pricing.ModelRuleBinding, *pricing.BillingRule) {
+	if b, rule, pinned := ch.RouteBilling(model); pinned {
+		return b, rule
+	}
 	b, baseRule := s.resolveTaskBillingRule(ctx, model)
 	if ch != nil {
 		if overID := ch.ModelBillingRuleID(model); overID > 0 {
 			overRule, err := pricing.ResolveBillingRuleByIDContext(ctx, s.DB, overID)
 			if err != nil {
 				if !isMissingRuleTable(err) && s.Log != nil {
-					s.Log.Warn("task channel billing rule lookup failed", "channel", ch.ID, "model", model, "rule_id", overID, "err", err)
+					s.Log.Warn("task channel billing rule lookup failed", "channel", ch.ID, "model", model, "rule_id", overID)
 				}
 			} else if overRule != nil {
 				return b, overRule
@@ -74,7 +72,7 @@ func (s *Service) resolveTaskBillingRuleForSettle(ctx context.Context, model, sn
 	overRule, err := pricing.ResolveBillingRuleByPIDContext(ctx, s.DB, pid)
 	if err != nil {
 		if !isMissingRuleTable(err) && s.Log != nil {
-			s.Log.Warn("task snapped billing rule lookup failed", "model", model, "pid", pid, "err", err)
+			s.Log.Warn("task snapped billing rule lookup failed", "model", model, "pid", pid)
 		}
 		return b, baseRule
 	}
@@ -90,29 +88,40 @@ func (s *Service) resolveTaskForward(ctx context.Context, model, reqPath string)
 	}
 	fwd, err := s.Forward.ResolveForModel(ctx, s.DB, model, "视频", reqPath)
 	if err != nil && !isMissingRuleTable(err) && s.Log != nil {
-		s.Log.Warn("task forward rule resolve failed", "model", model, "err", err)
+		s.Log.Warn("task forward rule resolve failed", "model", model)
 	}
 	return fwd
 }
 
-func (s *Service) resolveTaskForwardForChannel(ctx context.Context, ch *relay.Channel, model, reqPath string) *forward.ResolvedForward {
-	var fwd *forward.ResolvedForward
-	if s.Forward != nil && model != "" {
+func (s *Service) resolveTaskForwardForChannel(ctx context.Context, ch *relay.Channel, model, path string) (*forward.ResolvedForward, error) {
+	var rule *forward.ResolvedForward
+	var err error
+	if rl, ok := s.routeAuthority(); ok {
+		rule, err = rl.ResolveChannelRule(ctx, ch, model, "视频", path)
+	} else if s.Forward != nil && model != "" {
 		var cmID, chID uint64
 		if ch != nil {
 			cmID = ch.ModelForwardRuleID(model)
 			chID = ch.DefaultForwardRuleID
 		}
-		var err error
-		fwd, err = s.Forward.ResolveForChannelModel(ctx, s.DB, cmID, chID, model, "视频", reqPath)
-		if err != nil && !isMissingRuleTable(err) && s.Log != nil {
-			s.Log.Warn("task channel forward rule resolve failed", "model", model, "err", err)
-		}
+		rule, err = s.Forward.ResolveForChannelModel(ctx, s.DB, cmID, chID, model, "视频", path)
 	}
-	if fwd == nil && ch != nil {
-		fwd = forward.InferVideoForwardFromBaseURL(ch.BaseURL)
+	// Absent rules may use a legacy adapter. An explicit disabled or mismatched
+	// route must never silently dispatch via the inferred fallback.
+	if err != nil && !isMissingRuleTable(err) {
+		return nil, errUnavailable
 	}
-	return fwd
+	if rule == nil && ch != nil {
+		rule = forward.InferVideoForwardFromBaseURL(ch.BaseURL)
+	}
+	return rule, nil
+}
+
+func (s *Service) taskPrice(ctx context.Context, model string) (*relay.ModelPrice, error) {
+	if rl, ok := s.routeAuthority(); ok {
+		return rl.RoutePrice(ctx, model)
+	}
+	return relay.GetPrice(s.DB, model)
 }
 
 func resolveTaskUpstreamModel(ch *relay.Channel, binding *pricing.ModelRuleBinding, model string) string {
@@ -137,13 +146,6 @@ func applyTaskUpstreamModel(ch *relay.Channel, binding *pricing.ModelRuleBinding
 	return in
 }
 
-func (s *Service) verifyKey(ctx context.Context, raw string) (*identity.APIKey, error) {
-	if verifier, ok := s.Gate.(RoutedKeyVerifier); ok {
-		return verifier.VerifyAPIKey(ctx, raw)
-	}
-	return identity.VerifyKey(s.DB.WithContext(ctx), raw, s.Now())
-}
-
 func (s *Service) resolveTaskForwardByEID(ctx context.Context, eid, model string) *forward.ResolvedForward {
 	eid = strings.TrimSpace(eid)
 	if eid == "" || s.DB == nil {
@@ -156,7 +158,7 @@ func (s *Service) resolveTaskForwardByEID(ctx context.Context, eid, model string
 			return fwd
 		}
 		if !isMissingRuleTable(err) && s.Log != nil {
-			s.Log.Warn("task forward EID cache lookup failed", "eid", eid, "err", err)
+			s.Log.Warn("task forward EID cache lookup failed", "eid", eid)
 		}
 	}
 	var row forward.ForwardRule
@@ -400,13 +402,8 @@ func buildTaskQueryRequest(ctx context.Context, ad Adaptor, ch *relay.Channel, f
 // ── Seedance / Volcengine Ark 原生视频任务入站端点（/api/v3/contents/generations/tasks） ──────
 
 func bindArkNativeCreate(c *gin.Context) (*createReq, error) {
-	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, relay.MaxRequestBodySize))
+	all, err := readJSONBodyMap(c)
 	if err != nil {
-		return nil, err
-	}
-	c.Request.Body = io.NopCloser(bytes.NewReader(raw))
-	var all map[string]any
-	if err := json.Unmarshal(raw, &all); err != nil {
 		return nil, err
 	}
 	rawCopy := make(map[string]any, len(all))
@@ -458,10 +455,6 @@ func (s *Service) HandleArkNativeCreate(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if ent, eerr := identity.LoadEntitlements(s.DB, key.OrgID); eerr == nil && !ent.FeatureVideo {
-		taskErr(c, http.StatusForbidden, "video generation is not enabled for this organization")
-		return
-	}
 	req, err := bindArkNativeCreate(c)
 	if err != nil {
 		if _, isTooLarge := errors.AsType[*http.MaxBytesError](err); isTooLarge {
@@ -471,61 +464,26 @@ func (s *Service) HandleArkNativeCreate(c *gin.Context) {
 		taskErr(c, http.StatusBadRequest, "model and content are required")
 		return
 	}
-	if s.Gate == nil {
-		taskErr(c, http.StatusInternalServerError, "server misconfigured")
+	req.Model = strings.TrimSpace(req.Model)
+	if !s.gateVideoCreate(c, key, req.Model) {
 		return
 	}
-	if code, msg, allowed := s.Gate.GateKey(key, c.ClientIP(), req.Model); !allowed {
-		taskErr(c, code, msg)
-		return
-	}
-	if allowed, _ := s.Gate.AllowModelRate(key.OrgID, req.Model); !allowed {
-		c.Header("Retry-After", "60")
-		taskErr(c, http.StatusTooManyRequests, "model rate limit exceeded, slow down")
-		return
-	}
-	t, err := s.Submit(c.Request.Context(), SubmitInput{
-		OrgID:          key.OrgID,
-		UserID:         key.UserID,
-		APIKeyID:       key.ID,
-		GroupName:      key.GroupName,
-		Model:          req.Model,
-		Content:        req.Content,
-		Params:         req.Params,
-		RawBody:        req.RawBody,
-		RequestPath:    c.Request.URL.Path,
-		InboundPath:    c.Request.URL.Path,
-		RequestBaseURL: InferPublicBaseURL(c.Request, s.DB),
+	t, err := s.submitHTTP(c, key, SubmitInput{
+		Model:   req.Model,
+		Content: req.Content,
+		Params:  req.Params,
+		RawBody: req.RawBody,
 	})
-	if assetErr, ok := errors.AsType[*AssetConvertError](err); ok {
-		taskErr(c, http.StatusBadRequest, clipReason(assetErr.Message, 300))
+	if err != nil {
+		s.writeSubmitError(c, err)
 		return
 	}
-	if rejected, ok := errors.AsType[*UpstreamRejectedError](err); ok {
-		taskErr(c, http.StatusBadRequest, clipReason("upstream rejected task parameters: "+rejected.Message, 300))
-		return
-	}
-	switch {
-	case errors.Is(err, relay.ErrModelNotPriced) || errors.Is(err, relay.ErrNoChannel):
-		taskErr(c, http.StatusBadRequest, "model not available")
-	case errors.Is(err, ErrConcurrencyLimit):
-		c.Header("Retry-After", "10")
-		taskErr(c, http.StatusTooManyRequests, "concurrency limit reached, retry later")
-	case errors.Is(err, ErrKeyQuotaExceeded):
-		taskErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
-	case errors.Is(err, ledger.ErrInsufficientBalance):
-		taskErr(c, http.StatusPaymentRequired, "insufficient balance")
-	case err != nil:
-		s.Log.Error("ark native task submit failed", "err", summarizeSubmitErr(err))
-		taskErr(c, http.StatusBadGateway, "task submit failed")
-	default:
-		c.JSON(http.StatusOK, forward.WrapVolcengineCreate(taskToOfficialView(t)))
-	}
+	c.JSON(http.StatusOK, forward.WrapVolcengineCreate(taskToOfficialView(t)))
 }
 
 // HandleArkNativeGet 处理 GET /api/v3/contents/generations/tasks/:id。
 func (s *Service) HandleArkNativeGet(c *gin.Context) {
-	key, ok := s.authKeyFresh(c)
+	key, ok := s.authKey(c)
 	if !ok {
 		return
 	}
@@ -533,13 +491,9 @@ func (s *Service) HandleArkNativeGet(c *gin.Context) {
 		taskErr(c, http.StatusForbidden, "this api key is not allowed from your ip address")
 		return
 	}
-	t, err := s.Get(key.OrgID, c.Param("id"))
+	t, err := s.getForKey(c.Request.Context(), key, c.Param("id"), true)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			taskErr(c, http.StatusNotFound, "task not found")
-			return
-		}
-		taskErr(c, http.StatusInternalServerError, "task query failed")
+		taskLookupError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, forward.WrapVolcengineQuery(taskToOfficialView(t)))
@@ -548,7 +502,7 @@ func (s *Service) HandleArkNativeGet(c *gin.Context) {
 // HandleArkNativeCancel 处理 DELETE /api/v3/contents/generations/tasks/:id。
 // queued 态直接取消退款；running 态对 Volcengine/Ark 等支持上游 DELETE 的渠道先调用上游取消后再结算退款。
 func (s *Service) HandleArkNativeCancel(c *gin.Context) {
-	key, ok := s.authKeyFresh(c)
+	key, ok := s.authKey(c)
 	if !ok {
 		return
 	}
@@ -556,13 +510,9 @@ func (s *Service) HandleArkNativeCancel(c *gin.Context) {
 		taskErr(c, http.StatusForbidden, "this api key is not allowed from your ip address")
 		return
 	}
-	t, err := s.Get(key.OrgID, c.Param("id"))
+	t, err := s.getForKey(c.Request.Context(), key, c.Param("id"), false)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			taskErr(c, http.StatusNotFound, "task not found")
-			return
-		}
-		taskErr(c, http.StatusInternalServerError, "task query failed")
+		taskLookupError(c, err)
 		return
 	}
 	if t.Status != StatusQueued && t.Status != StatusRunning {
@@ -585,7 +535,7 @@ func (s *Service) HandleArkNativeCancel(c *gin.Context) {
 			})
 			return
 		}
-		taskErr(c, http.StatusInternalServerError, "task cancel failed")
+		denyUnavailable(c)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"id": cancelled.TaskID, "status": cancelled.Status})

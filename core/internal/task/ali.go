@@ -54,7 +54,7 @@ func (aliTask) SubmitRequestWithForward(
 	credential string,
 	in SubmitInput,
 ) (*http.Request, error) {
-	if fwd == nil && len(in.RawBody) == 0 {
+	if fwd == nil && len(in.RawBody) == 0 && in.protocol.Version == "" {
 		return (aliTask{}).SubmitRequest(ctx, ch, credential, in)
 	}
 	raw := maps.Clone(in.RawBody)
@@ -78,7 +78,15 @@ func (aliTask) SubmitRequestWithForward(
 		}
 	}
 	upstreamModel := ch.UpstreamModel(in.Model)
+	if in.protocol.Version != "" && raw["input"] == nil {
+		raw = conversionInput(in)
+	}
 	payload := forward.BuildDashScopeVideoBody(upstreamModel, raw)
+	if in.protocol.Native {
+		payload = rawNativeBody(in, upstreamModel)
+	} else if in.protocol.Version != "" && raw["callback_url"] != nil {
+		payload["callback_url"] = raw["callback_url"]
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -175,6 +183,9 @@ func (aliTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential 
 
 // aliResp：提交/查询共用外壳。顶层 code 非空=请求级错误；output.task_status=任务态。
 type aliResp struct {
+	Usage struct {
+		VideoDuration any `json:"video_duration"`
+	} `json:"usage"`
 	Code    string `json:"code"`
 	Message string `json:"message"`
 	Output  struct {
@@ -246,8 +257,10 @@ func (aliTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 		out.Status = StatusRunning
 	case "SUCCEEDED":
 		out.Status = StatusSucceeded
+		out.Duration, out.DurationSource = trustedDuration(parsed.Usage.VideoDuration, nil)
 		out.ResultURL = parsed.Output.VideoURL // OSS 直链，无需二跳
 	case "FAILED", "CANCELED", "UNKNOWN":
+		out.ProviderCancelled = parsed.Output.TaskStatus == "CANCELED"
 		out.Status = StatusFailed
 		// 失败原因：顶层 message 优先于 output.message
 		if parsed.Message != "" {
@@ -256,7 +269,7 @@ func (aliTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 			out.FailReason = parsed.Output.Message
 		}
 	default:
-		out.Status = StatusRunning // 未识别状态兜底（与 New API 防御性归入进行中同哲学）
+		out.unknown(parsed.Output.TaskStatus)
 	}
 	return out, nil
 }

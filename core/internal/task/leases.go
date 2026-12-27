@@ -1,0 +1,325 @@
+package task
+
+import (
+	"context"
+	"errors"
+	"math/rand/v2"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/laiai/laiai-next/core/internal/relay"
+	"gorm.io/gorm"
+)
+
+func (s *Service) leaseDuration() time.Duration {
+	if s.PollLease > 0 {
+		return s.PollLease
+	}
+	return 30 * time.Second
+}
+
+// All candidates and expirations use the same database clock. The ranked CTE
+// gives each tenant one turn before taking a second row from any tenant.
+// Lock tasks before task_runs, and never give waiting work an early lease.
+func (s *Service) claimDue(ctx context.Context, slots int, cutoff time.Time, taskID string) ([]Task, error) {
+	if slots <= 0 {
+		return nil, nil
+	}
+	var rows []Task
+	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var claims []taskRun
+		err := tx.Raw(`WITH ordered AS MATERIALIZED (
+            SELECT task_id,next_due,stage,phase,
+                   row_number() OVER (PARTITION BY org_id ORDER BY next_due,task_id) AS turn
+            FROM task_runs WHERE phase != 'terminal' AND (phase IN ('bound','running','materializing','cancel_pending') OR (phase='reserved' AND stage=2))
+              AND unknown_status_count<? AND ((?='' AND next_due<=?) OR task_id=?)
+              AND deadline>clock_timestamp()
+              AND (lease_until IS NULL OR lease_until<=clock_timestamp())
+        ), due AS MATERIALIZED (
+            SELECT * FROM ordered ORDER BY turn,next_due,task_id LIMIT ?
+        ), picked AS (
+            SELECT t.task_id FROM due JOIN tasks t USING(task_id)
+            WHERE t.workflow_version=2 AND t.status IN ('queued','running') AND (t.upstream_task_id<>'' OR (due.stage=2 AND due.phase='reserved'))
+            ORDER BY due.turn,due.next_due,t.task_id
+            LIMIT ? FOR UPDATE OF t SKIP LOCKED
+        )
+        UPDATE task_runs r SET lease_owner=?,lease_epoch=r.lease_epoch+1,
+            lease_until=clock_timestamp()+? * interval '1 ms'
+        FROM picked WHERE picked.task_id=r.task_id
+            AND (r.phase IN ('bound','running','materializing','cancel_pending') OR (r.stage=2 AND r.phase='reserved'))
+            AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
+            AND r.unknown_status_count<? AND r.deadline>clock_timestamp()
+        RETURNING r.*`, maxUnknownPolls, taskID, cutoff, taskID, slots*4, slots, randHex(16), s.leaseDuration().Milliseconds(), maxUnknownPolls).Scan(&claims).Error
+		if err != nil || len(claims) == 0 {
+			return err
+		}
+		ids := make([]string, 0, len(claims))
+		byID := make(map[string]*taskRun, len(claims))
+		for i := range claims {
+			r := &claims[i]
+			byID[r.TaskID] = r
+			ids = append(ids, r.TaskID)
+		}
+		if err := tx.Where("task_id IN ? AND workflow_version=2", ids).Find(&rows).Error; err != nil {
+			return err
+		}
+		for i := range rows {
+			rows[i].attachRun(byID[rows[i].TaskID])
+			rows[i].owned = true
+		}
+		return nil
+	})
+	return rows, err
+}
+
+func (s *Service) pollDue(ctx context.Context, id string) int {
+	var cutoff time.Time
+	if err := s.DB.WithContext(ctx).Raw("SELECT clock_timestamp()").Scan(&cutoff).Error; err != nil {
+		return 0
+	}
+	slots := s.PollConcurrency
+	if slots <= 0 {
+		slots = 16
+	}
+	if id != "" {
+		slots = 1
+	}
+	total := 0
+	for ctx.Err() == nil {
+		rows, err := s.claimDue(ctx, slots, cutoff, id)
+		if err != nil {
+			if ctx.Err() == nil {
+				s.Log.Warn("task lease claim failed")
+			}
+			break
+		}
+		if len(rows) == 0 {
+			break
+		}
+		total += len(rows)
+		var group sync.WaitGroup
+		for i := range rows {
+			group.Go(func() { s.pollLeased(ctx, &rows[i]) })
+		}
+		group.Wait()
+		if len(rows) < slots || id != "" {
+			break
+		}
+	}
+	return total
+}
+
+func ownedRun(db *gorm.DB, r *taskRun) *gorm.DB {
+	return db.Model(&taskRun{}).Where(`task_id=? AND lease_owner=? AND lease_epoch=? AND revision=?
+        AND phase<>'terminal' AND lease_until>clock_timestamp()`, r.TaskID, r.LeaseOwner, r.LeaseEpoch, r.Revision)
+}
+
+func (s *Service) pollLeased(parent context.Context, t *Task) {
+	if t.Stage == 2 && t.Phase == phaseReserved {
+		s.runEnhancement(parent, t)
+		return
+	}
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	// Use an immutable copy for the renewal goroutine. A callback or a newer
+	// owner invalidates the revision, and loss of authority cancels HTTP.
+	lease := *t.run
+	go func() {
+		defer close(done)
+		renewal := time.NewTicker(max(time.Millisecond, s.leaseDuration()/3))
+		defer renewal.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-renewal.C:
+				res := ownedRun(s.DB.WithContext(ctx), &lease).Where("deadline>clock_timestamp()").
+					Update("lease_until", gorm.Expr("clock_timestamp()+? * interval '1 ms'", s.leaseDuration().Milliseconds()))
+				if requireChange(res) != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	defer func() { cancel(); <-done }()
+	result, after, reason := s.readRemote(ctx, t)
+	if ctx.Err() != nil {
+		return
+	}
+	switch result.Status {
+	case StatusSucceeded:
+		if handled, err := s.applySuccess(ctx, t, result); handled {
+			if err != nil && !errors.Is(err, errStaleRun) {
+				s.Log.Warn("task completion unavailable", "task", t.TaskID)
+			}
+			return
+		}
+		reason = "artifact_pending"
+	case StatusFailed:
+		s.settleFailure(t, result.FailReason, true)
+		return
+	case StatusCancelled:
+		s.settleCancel(t, "cancelled upstream")
+		return
+	}
+	if err := s.finishPoll(ctx, t, result, after, reason); err != nil && !errors.Is(err, errStaleRun) && ctx.Err() == nil {
+		s.Log.Warn("task poll progress commit failed", "task", t.TaskID)
+	}
+}
+
+func (s *Service) continuationChannel(ctx context.Context, t *Task) (*relay.Channel, uint64, string, string, error) {
+	ch, err := relay.LoadChannelForID(s.DB.WithContext(ctx), t.ChannelID)
+	if err != nil {
+		return nil, 0, "", "", errUnavailable
+	}
+	if t.ChannelConfigID != 0 {
+		relay.HydrateChannelConfig(s.DB.WithContext(ctx), ch, t.ChannelConfigID)
+		if ch.SelectedConfigID != t.ChannelConfigID {
+			return nil, 0, "", "", errUnavailable
+		}
+	}
+	ch.Provider = t.Provider
+	id, enc, ok := s.credentialForContinuation(ctx, ch, t.OrgID, t.CredentialID, t.dispatchModel())
+	if !ok || t.CredentialID != 0 && id != t.CredentialID {
+		return nil, 0, "", "", errUnavailable
+	}
+	credential, err := s.Keyring.Decrypt(enc)
+	if err != nil {
+		return nil, 0, "", "", errUnavailable
+	}
+	if t.WorkflowVersion == 2 && !s.matchesSnapshot(t.run.RouteEnc, ch, credential) {
+		return nil, 0, "", "", errUnavailable
+	}
+	return ch, id, credential, enc, nil
+}
+
+func (s *Service) readRemote(ctx context.Context, t *Task) (QueryResult, time.Duration, string) {
+	ch, credID, credential, enc, err := s.continuationChannel(ctx, t)
+	if err != nil {
+		return QueryResult{}, 0, "credential_unavailable"
+	}
+	fwd, err := s.fixedRoute(t, ch)
+	if err != nil {
+		return QueryResult{}, 0, "route_unavailable"
+	}
+	ad, err := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.dispatchModel(), t.TaskID, true)
+	if err != nil {
+		return QueryResult{}, 0, "adapter_unavailable"
+	}
+	req, err := buildTaskQueryRequest(ctx, ad, ch, fwd, credential, t.UpstreamTaskID)
+	if err != nil {
+		return QueryResult{}, 0, "query_invalid"
+	}
+	if s.validateDispatchCredential(ctx, ch, t.OrgID, credID, t.dispatchModel(), enc) != nil {
+		return QueryResult{}, 0, "credential_unavailable"
+	}
+	slot, err := s.continuationSlot(ctx, t, ch, t.run.PollCount, credID, t.dispatchModel(), enc)
+	if err != nil {
+		return QueryResult{}, 0, "dispatch_unavailable"
+	}
+	defer slot.Close()
+	slot.sent = true
+	resp, err := s.adapterClient(ad).Do(req.WithContext(slot.Context))
+	if err != nil {
+		slot.outcome(nil, err)
+		return QueryResult{}, 0, "query_unavailable"
+	}
+	defer resp.Body.Close()
+	s.recordCredentialResponse(ctx, ch, credID, t.dispatchModel(), enc, resp)
+	after := retryAfter(resp.Header)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		slot.outcome(resp, nil)
+		return QueryResult{}, after, "query_unavailable"
+	}
+	result, err := parseTaskQuery(ad, resp, t.UpstreamTaskID)
+	slot.outcome(resp, err)
+	if err != nil {
+		return QueryResult{}, after, "query_unrecognized"
+	}
+	return result.normalized(), after, ""
+}
+
+func retryAfter(h http.Header) time.Duration {
+	raw := strings.TrimSpace(h.Get("Retry-After"))
+	if n, err := strconv.ParseInt(raw, 10, 32); err == nil && n > 0 {
+		return time.Duration(n) * time.Second
+	}
+	if next, err := http.ParseTime(raw); err == nil {
+		return max(0, time.Until(next))
+	}
+	return 0
+}
+
+func pollDelay(r *taskRun, after time.Duration) time.Duration {
+	base := time.Second
+	if r.Phase == phaseRunning {
+		base = 2 * time.Second
+	}
+	backoff := min(30*time.Second, base<<min(r.PollCount/3, 5))
+	return max(after, backoff+time.Duration(rand.Int64N(int64(backoff/4))))
+}
+
+// Unknown dialects must not silently look like progress. Cap consecutive
+// automatic reads, retain the hash for diagnostics, and continue accepting
+// signed callbacks until the original deadline.
+const maxUnknownPolls = 3
+
+func noteVendorStatus(updates map[string]any, r *taskRun, result QueryResult, poll bool, reason string) string {
+	if result.UnknownStatusHash != "" {
+		updates["unknown_status_hash"] = result.UnknownStatusHash
+		if poll {
+			updates["unknown_status_count"] = r.UnknownStatusCount + 1
+			if r.UnknownStatusCount+1 >= maxUnknownPolls {
+				updates["next_due"] = r.Deadline
+			}
+		}
+		return "unknown_status"
+	}
+	if result.Status != "" && r.UnknownStatusCount != 0 {
+		updates["unknown_status_count"] = 0
+	}
+	return reason
+}
+
+func (s *Service) finishPoll(ctx context.Context, t *Task, result QueryResult, after time.Duration, reason string) error {
+	r := t.run
+	phase := r.Phase
+	running := result.Status == StatusRunning && t.Status == StatusQueued
+	if phase != phaseCancelPending {
+		if result.Status == StatusRunning {
+			phase = phaseRunning
+		}
+		if reason == "artifact_pending" {
+			phase = phaseMaterializing
+		}
+	}
+	delay := pollDelay(r, after)
+	return s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		updates := map[string]any{"poll_attempts": gorm.Expr("poll_attempts+1")}
+		if running {
+			updates["status"] = StatusRunning
+			updates["started_at"] = gorm.Expr("clock_timestamp()")
+		}
+		res := tx.Model(&Task{}).Where("id=? AND workflow_version=2 AND status=? AND channel_id=? AND upstream_task_id=?", t.ID, t.Status, t.ChannelID, t.UpstreamTaskID).Updates(updates)
+		if err := requireChange(res); err != nil {
+			return err
+		}
+		progress := map[string]any{
+			"phase": phase, "reason_code": reason, "poll_count": r.PollCount + 1, "revision": r.Revision + 1,
+			"next_due":    gorm.Expr("LEAST(deadline,clock_timestamp()+? * interval '1 ms')", delay.Milliseconds()),
+			"lease_owner": "", "lease_until": nil,
+		}
+		progress["reason_code"] = noteVendorStatus(progress, r, result, true, reason)
+		if err := requireChange(ownedRun(tx, r).Where("deadline>clock_timestamp()").Updates(progress)); err != nil {
+			return err
+		}
+		if running {
+			return queueProgress(tx, r, r.Revision+1)
+		}
+		return nil
+	})
+}

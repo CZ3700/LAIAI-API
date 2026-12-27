@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/crypto"
 	"github.com/laiai/laiai-next/core/internal/forward"
+	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"gorm.io/gorm"
@@ -223,4 +224,46 @@ func (s *routeSnapshot) binding(model string, override uint64) (*pricing.ModelRu
 // dispatchers. Route lookup never opens a second transaction for this channel.
 func (r *Relay) ResolveChannelRule(ctx context.Context, ch *Channel, model, category, path string) (*forward.ResolvedForward, error) {
 	return r.resolveForwardRuleForChannel(ctx, ch, model, category, path)
+}
+
+// PinnedTarget resolves a draft or follow-up against the same authorized
+// candidate set as a fresh request. Never fall back to a raw channel lookup.
+func (r *Relay) PinnedTarget(ctx context.Context, key *identity.APIKey, model string, parent, config uint64) (*Channel, error) {
+	view, err := r.requestRoute(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c := newRouteCursor(r, key, view, model, nil, nil, "", nil, 0)
+	for _, tier := range c.tiers {
+		for _, entry := range tier {
+			if entry.ch.ID != parent {
+				continue
+			}
+			if len(entry.ch.subTargets) == 0 {
+				if config == 0 || entry.ch.PresetID == config {
+					return materializeCandidate(entry, nil), nil
+				}
+				continue
+			}
+			for _, sub := range entry.ch.subTargets {
+				if sub.ConfigID == config {
+					if target := hydrateSubTarget(entry.ch, sub, entry); target != nil {
+						return target, nil
+					}
+				}
+			}
+		}
+	}
+	return nil, ErrNoChannel
+}
+
+func (ch *Channel) RouteBilling(model string) (*pricing.ModelRuleBinding, *pricing.BillingRule, bool) {
+	if ch == nil || ch.routeView == nil {
+		return nil, nil, false
+	}
+	b, r := ch.routeView.binding(model, ch.ModelBillingRuleID(model))
+	return b, r, true
+}
+func (r *Relay) RoutePrice(ctx context.Context, model string) (*ModelPrice, error) {
+	return r.routePrice(ctx, model)
 }

@@ -14,3 +14,5 @@
 0014_logs_archive_and_stats_alignment_pg
 0015_full_db_comments_pg
 0016_route_revisions_pg
+0017_media_workflow_pg
+0018_media_assets_pg
