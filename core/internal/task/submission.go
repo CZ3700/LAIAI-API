@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -879,30 +878,6 @@ func (s *Service) dispatchCreate(ctx context.Context, t *Task, ch *relay.Channel
 	}
 	out, e := s.accepted(t, step, id, detail, duplicate)
 	return out, e, false
-}
-
-// HTTP 2xx receipts for these task dialects can carry multiple ID aliases.
-// Validate the entire bounded envelope before the adapter selects any one ID.
-// An ambiguous success must be reconciled, never treated as a refusal.
-func readCreateReceipt(resp *http.Response) ([]byte, error) {
-	const limit = 1 << 20
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		if len(raw) > limit {
-			return nil, ErrMissingUpstreamTaskID
-		}
-		body, err := decodeTaskObject(raw)
-		if err != nil {
-			return nil, ErrMissingUpstreamTaskID
-		}
-		if _, ok := receiptTaskID(body, ""); !ok {
-			return nil, ErrMissingUpstreamTaskID
-		}
-	}
-	return raw, nil
 }
 
 // Only an adapter parsing a documented vendor marker can attest that this

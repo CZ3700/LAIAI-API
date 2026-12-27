@@ -8,7 +8,7 @@
 
 | 现象 | 核对与恢复 |
 | --- | --- |
-| 创建返回 `confirming` | 连接中断、损坏回执或矛盾编号不能证明拒绝。保留原冻结，等待原任务的有效回执、补查或既有截止时间。禁止另发创建请求来核实状态。 |
+| 创建返回 `confirming` | 连接中断、损坏回执或矛盾编号不能证明拒绝。内置适配器也会拒绝在嵌套对象重复同名字段的 JSON 回执。保留原冻结，等待原任务的有效回执、补查或既有截止时间。禁止另发创建请求来核实状态。 |
 | 供应商同步拒绝 | Vidu 明确的 `failed` 会终止创建。拒绝编号只作内部证据，不能用来轮询、下载或认领其他任务。v2 核对 `task_steps.confirmation=rejected`，v1 核对内部拒绝标记。退款写入失败会返回 503。存储恢复后由 worker 继续释放，第二阶段同样不得重发。 |
 | 回调被拒或仍为 `cancel_pending` | 检查原阶段、签名与各任务号字段是否一致。矛盾回调不得占用绑定或消费事件。用同一事件的正确回执重试。v2 仅在 DELETE 返回 204 或 200 明确确认取消且编号无冲突时释放。v1 保留既有队列与管理端本地取消策略，两代遇到编号冲突都要保留冻结并核查最终结果。迟到的第一阶段回执只与原步骤比较。 |
 | 轮询、取件或派生被阻止 | 核对原渠道、子配置、凭证和服务地址。沿用原账号，恢复后继续原任务。凭证记录的 ID 不变也可能发生账号替换。旧行只有账号范围时仅能按所存范围核验。没有范围快照的更早历史行沿用原渠道与凭证选择规则，无法据此证明当时的密钥内容。 |
@@ -23,7 +23,7 @@
 
 ```sh
 go test -tags=sonic -count=1 -timeout=12m -v ./core/internal/server ./core/internal/task -run '^TestM(0[1-9]|10)'
-go test -race -tags=sonic -count=1 -timeout=12m -v ./core/internal/server ./core/internal/task -run '^TestM(02(Vidu|Legacy|Quota|Ambiguous)|03Legacy|04(Quota|Receipt|Cancel|Confirmed)|05(Terminal|Billing|Task|Cancel)|06(MJ|Vidu|Provider)|08(Rejected|Late|Draft))'
+go test -race -tags=sonic -count=1 -timeout=12m -v ./core/internal/server ./core/internal/task -run '^TestM(02(Vidu|Legacy|Quota|Ambiguous)|03Legacy|04(Quota|Receipt|Cancel|Confirmed|Duplicate|Jimeng)|05(Terminal|Billing|Task|Cancel)|06(MJ|Vidu|Provider)|08(Rejected|Late|Draft))'
 go test -race -tags=sonic -count=1 -timeout=12m ./core/internal/task
 git diff --check
 make vet

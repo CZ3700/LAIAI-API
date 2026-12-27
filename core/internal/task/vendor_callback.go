@@ -446,6 +446,10 @@ func extractCallbackUpstreamID(body map[string]any) string {
 // identity, deduplicating an event or acting on a DELETE acknowledgement.
 // Product IDs in creations, outputs and media clips are not task identities.
 func receiptTaskID(body map[string]any, provider string) (string, bool) {
+	return checkReceiptID(body, provider, false)
+}
+
+func checkReceiptID(body map[string]any, provider string, allowEmpty bool) (string, bool) {
 	for key := range body {
 		switch strings.ToLower(key) {
 		case "task", "data", "output":
@@ -462,6 +466,9 @@ func receiptTaskID(body map[string]any, provider string) (string, bool) {
 				continue
 			}
 			alias, ok := value.(string)
+			if allowEmpty && ok && key == field && alias == "" {
+				continue
+			}
 			if !ok || key != field || !validRemoteID(alias) || strings.TrimSpace(alias) != alias || id != "" && alias != id {
 				return false
 			}

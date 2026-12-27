@@ -454,7 +454,7 @@ func (a volcengineTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 }
 
 func (volcengineTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readQueryReceipt(resp, remote)
 	if err != nil {
 		return QueryResult{}, err
 	}

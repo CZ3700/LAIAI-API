@@ -120,7 +120,7 @@ func (veoTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential 
 }
 
 func (veoTask) ParseSubmit(resp *http.Response) (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, _, err := readTaskReceipt(resp, 1<<20)
 	if err != nil {
 		return "", err
 	}
@@ -216,7 +216,7 @@ func (a veoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 }
 
 func (veoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, _, err := readTaskReceipt(resp, 1<<20)
 	if err != nil {
 		return QueryResult{}, err
 	}

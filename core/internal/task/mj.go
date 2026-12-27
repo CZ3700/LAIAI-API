@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -70,7 +69,7 @@ type mjSubmitResp struct {
 }
 
 func (midjourneyTask) ParseSubmit(resp *http.Response) (string, error) {
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, _, err := readTaskReceipt(resp, 1<<20)
 	if err != nil {
 		return "", fmt.Errorf("midjourney: read submit response: %w", err)
 	}
@@ -162,7 +161,7 @@ func (a midjourneyTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 }
 
 func (midjourneyTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, _, err := readTaskReceipt(resp, 4<<20)
 	if err != nil {
 		return QueryResult{}, fmt.Errorf("midjourney: read fetch response: %w", err)
 	}

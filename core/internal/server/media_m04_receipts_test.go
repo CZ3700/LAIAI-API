@@ -42,6 +42,8 @@ func TestM04ReceiptIdentityBeforeBinding(t *testing.T) {
 				`"id":"wrong","content":[]`,
 				`"id":"wrong","data":[{"task_id":"real"}]`,
 				`"id":"wrong","Task":{"task_id":"real"}`,
+				`"data":{"task_id":"wrong","task_id":"real"}`,
+				`"id":"real","data":[{"id":"wrong","\u0069d":"real"}]`,
 			} {
 				w, _ := mediaReq(r.other, "POST", path, "", payload(fields), nil)
 				var got struct {
@@ -96,6 +98,7 @@ func TestM04CancelReceiptIdentity(t *testing.T) {
 				`{"task":{"id":"other"},"status":"canceled"}`,
 				`{"id":"first","task_id":123,"status":"cancelled"}`,
 				`{"id":"other","id":"first","status":"cancelled"}`,
+				`{"task":{"id":"other","id":"first"},"status":"cancelled"}`,
 				`{"task_id":"first","status":"canceled"}{}`,
 			} {
 				ack.Store(bad)

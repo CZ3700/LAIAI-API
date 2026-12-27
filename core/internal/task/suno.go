@@ -14,7 +14,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -74,7 +73,7 @@ func (s sunoTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credenti
 
 // sunoEnvelope：提交/查询共用外壳 {code:string, message, data:T}。成功码是小写 "success"。
 func (sunoTask) ParseSubmit(resp *http.Response) (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, _, err := readTaskReceipt(resp, 1<<20)
 	if err != nil {
 		return "", err
 	}
@@ -136,7 +135,7 @@ func (a sunoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	return a.ParseQueryFor(resp, "")
 }
 func (sunoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, _, err := readTaskReceipt(resp, 1<<20)
 	if err != nil {
 		return QueryResult{}, err
 	}
