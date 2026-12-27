@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 )
@@ -89,6 +90,13 @@ func (r *Relay) pinMode(c *gin.Context, key *identity.APIKey, finish func(string
 		if err != nil {
 			configFailure = true
 			return false
+		}
+		// A native image transform names the wire dialect, not a channel
+		// provider. The vendor filter above already constrained the latter.
+		if VendorFamily(ctx) == "doubao" && demand.mode == ModeImagesGenerations && fwd != nil {
+			return !fwd.IsCascade && fwd.UpstreamPath == "/api/v3/images/generations" &&
+				(fwd.AuthType == "" || fwd.AuthType == forward.AuthBearer) &&
+				(fwd.TargetType == "volcengine_image" || fwd.TargetType == "" || fwd.TargetType == "openai")
 		}
 		if fwd != nil && fwd.TargetType != "" && fwd.TargetType != "openai" && !AllowsVendor(ctx, fwd.TargetType) {
 			return false

@@ -540,6 +540,11 @@ const submitRejected = "submit_rejected"
 // never become an accepted task ID. A transient refund failure is retryable
 // by the sweep, without reissuing the request.
 func (s *Service) rejectSubmit(t *Task, observedID string, cause *UpstreamRejectedError) error {
+	// The adapter has classified a definitive rejection. Its free-form
+	// message can contain an entire response body. Neither the public
+	// error nor the task record should echo it. Local validation errors
+	// (raised before sending) retain their actionable field descriptions.
+	cause = &UpstreamRejectedError{StatusCode: cause.StatusCode, Message: "invalid_input"}
 	t.terminalReason, t.rejectedID = submitRejected, observedID
 	if t.WorkflowVersion == 2 {
 		err := s.rejectedAttempt(t)

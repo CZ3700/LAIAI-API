@@ -266,7 +266,7 @@ var (
 )
 
 // UpstreamRejectedError：上游同步拒绝提交（400 参数类错误——参数透传后客户端自己的问题）。
-// handler 转 400 + 上游解释文本给客户端（与向客户端透传上游错误体同性质，非日志面）。
+// 本地校验保留字段说明。上游确认拒绝后由 rejectSubmit 返回固定错误码，避免带出私有正文。
 type UpstreamRejectedError struct {
 	StatusCode int
 	Message    string
