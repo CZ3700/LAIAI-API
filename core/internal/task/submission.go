@@ -866,8 +866,12 @@ func (s *Service) prepareClaim(ctx context.Context, in SubmitInput) (mediaPolicy
 	if r != nil && !r.Admitted {
 		r.AssetReuseDisabled = p.DisableAssetReuse
 	}
-	if err := s.checkCreateWindow(ctx, in, r, cfg.CreateRPM); err != nil {
-		s.abandonReservation(r)
+	if keepClaim, err := s.checkCreateWindow(ctx, in, r, cfg.CreateRPM); err != nil {
+		if keepClaim {
+			s.releaseAdmissionLease(r)
+		} else {
+			s.abandonReservation(r)
+		}
 		return p, nil, nil, err
 	}
 	return p, r, nil, nil

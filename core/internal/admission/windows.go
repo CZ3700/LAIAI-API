@@ -113,6 +113,10 @@ func hashScope(s string) string {
 	return hex.EncodeToString(h[:16])
 }
 
+func rateCounterKey(scope string, epoch int64) string {
+	return "laiai:{rate}:v2:" + hashScope(scope) + ":" + strconv.FormatInt(epoch, 10)
+}
+
 // A single Lua operation owns every related counter. Every key, including
 // the operation receipt, has the same Redis Cluster slot. Never forward a
 // raw key, user label or model payload into the Redis key space.
@@ -176,7 +180,7 @@ func (w *Windows) Reserve(ctx context.Context, id string, limits []Limit, units 
 			return nil, http.StatusServiceUnavailable
 		}
 		ep := at.Unix() / v.Seconds
-		key := "laiai:{rate}:v2:" + hashScope(v.Scope) + ":" + strconv.FormatInt(ep, 10)
+		key := rateCounterKey(v.Scope, ep)
 		receipt.keys = append(receipt.keys, key)
 		minGrant = min(minGrant, v.Max)
 		if batch {

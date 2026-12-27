@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/identity"
@@ -153,39 +154,47 @@ func (s *Service) submitHTTP(c *gin.Context, key *identity.APIKey, in SubmitInpu
 	return t, err
 }
 
-func (s *Service) checkCreateWindow(ctx context.Context, in SubmitInput, run *taskRun, limit int) error {
+// keepClaim is true on a failed keyed admission that may already have spent
+// a window. Only an explicit first-attempt refusal can rule out a prior debit.
+func (s *Service) checkCreateWindow(ctx context.Context, in SubmitInput, run *taskRun, limit int) (keepClaim bool, err error) {
 	if run != nil && run.Admitted {
-		return nil
+		return false, nil
 	}
+	keyed := run != nil && run.IdempotencyKey != nil
+	resuming := keyed && run.LeaseEpoch > 1
 	if s.Gate == nil {
 		if run != nil {
-			return errUnavailable
+			return resuming, errUnavailable
 		}
-		return nil // Internal legacy callers have no HTTP admission pipeline.
+		return false, nil // Internal legacy callers have no HTTP admission pipeline.
 	}
 	var rpm int
 	if rl, ok := s.routeAuthority(); ok {
-		status, cap := rl.CreationWindow(ctx, in.OrgID, in.Model, limit)
+		var taskID string
+		if keyed {
+			taskID = run.TaskID
+		}
+		status, cap := rl.TaskCreationWindow(ctx, in.OrgID, in.Model, limit, taskID)
 		if status == 429 {
-			return errCreateWindow
+			return resuming, errCreateWindow
 		}
 		if status != 0 {
-			return errUnavailable
+			return keyed, errUnavailable
 		}
 		rpm = cap
 	} else {
 		allowed, cap := s.Gate.AllowModelRate(in.OrgID, in.Model)
 		if !allowed || !s.Gate.AllowModelCreateRPM(in.Model, limit) {
-			return errCreateWindow
+			return resuming, errCreateWindow
 		}
 		rpm = cap
 	}
 	if s.DB.Dialector.Name() != "postgres" {
-		return nil
+		return false, nil
 	}
 	// Redis can be unavailable or local-only. PG is the shared backstop. Updating
 	// both counters and the admitted bit together makes reservation recovery safe.
-	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, window := range []struct {
 			bucket string
 			limit  int
@@ -214,7 +223,24 @@ func (s *Service) checkCreateWindow(ctx context.Context, in SubmitInput, run *ta
 	if err == nil && run != nil {
 		run.Admitted = true
 	}
-	return err
+	// Even a definite PG refusal happens after the coordinator's debit.
+	if err != nil && keyed {
+		if errors.Is(err, errCreateWindow) {
+			return true, errCreateWindow
+		}
+		return true, errUnavailable
+	}
+	return false, err
+}
+
+// A missing Redis or PG acknowledgement can mean a committed operation.
+// Drop only the lease. A new owner reads admitted from PG and reuses the
+// original task ID if it still has to confirm the window. If PG is offline,
+// the existing lease and detached-reservation deadlines remain the fallback.
+func (s *Service) releaseAdmissionLease(run *taskRun) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = ownedReservation(s.DB.WithContext(ctx), run).UpdateColumn("lease_until", gorm.Expr("clock_timestamp()")).Error
 }
 
 func (s *Service) taskScope(ctx context.Context, key *identity.APIKey, allowShare bool) (*gorm.DB, mediaPolicy, error) {
