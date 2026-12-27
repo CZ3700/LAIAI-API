@@ -129,6 +129,40 @@ func TestClosedUpstreamAndRejection(t *testing.T) {
 	}
 }
 
+func TestWindowClosure(t *testing.T) {
+	jobs := schedule("json", "steady", 118, 1, time.Second)
+	o := newOrigin(jobs, 1, 0)
+	o.mu.Lock()
+	o.active["A"] = 1
+	if o.outsideWindow() != "in flight" {
+		t.Fatal("window started before completion")
+	}
+	o.active["A"] = 0
+	if o.outsideWindow() != "" {
+		t.Fatal("empty window")
+	}
+	o.mu.Unlock()
+	for _, tc := range []struct {
+		payload, auth, classification string
+	}{
+		{string(jobs[0].request()), "Bearer synthetic-A", "known operation"},
+		{string(schedule("json", "steady", 99, 1, time.Second)[0].request()), "Bearer synthetic-A", "foreign operation"},
+		{"{}", "Bearer synthetic-A", "authenticated request"},
+		{"{}", "", "unidentified request"},
+	} {
+		w := httptest.NewRecorder()
+		q := httptest.NewRequest(http.MethodPost, jobs[0].path(), strings.NewReader(tc.payload))
+		q.Header.Set("Authorization", tc.auth)
+		o.handler("A").ServeHTTP(w, q)
+		o.mu.Lock()
+		if got := o.outsideWindow(); got != tc.classification {
+			t.Fatalf("late activity classified as %q", got)
+		}
+		o.events = nil
+		o.mu.Unlock()
+	}
+}
+
 func TestSemanticAlterationAndFalseTerminal(t *testing.T) {
 	j := schedule("tools", "steady", 17, 1, time.Second)[0]
 	for _, mutation := range [][2]string{

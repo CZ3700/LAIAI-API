@@ -88,21 +88,32 @@ func loadBlock(i int) (Block, string, bool) {
 
 func serve(capD int, delay time.Duration) {
 	origin := newOrigin(nil, capD, delay)
+	var servers []*httptest.Server
 	urls := map[string]string{}
 	for _, id := range []string{"A", "B", "C", "D"} {
 		s := httptest.NewServer(origin.handler(id))
-		defer s.Close()
+		servers = append(servers, s)
 		urls[id] = s.URL
 	}
 	write("upstreams.json", urls)
 	for i := 0; ; i++ {
 		block, signature, ok := loadBlock(i)
 		if !ok {
+			for _, s := range servers {
+				s.Close()
+			}
+			origin.mu.Lock()
+			reason := origin.outsideWindow()
+			origin.mu.Unlock()
+			if reason != "" {
+				panic("late upstream activity at stop " + reason)
+			}
 			return
 		}
 		origin.mu.Lock()
-		if len(origin.events) != 0 {
-			panic("late upstream activity between windows")
+		if reason := origin.outsideWindow(); reason != "" {
+			origin.mu.Unlock()
+			panic("late upstream activity between windows " + reason)
 		}
 		origin.jobs = map[string]Job{}
 		for _, j := range append(block.Warm, block.Jobs...) {
