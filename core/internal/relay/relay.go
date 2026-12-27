@@ -1117,7 +1117,7 @@ func (r *Relay) handleProtocol(c *gin.Context, envelope *protocolEnvelope) {
 	if envelope.operation == ModeResponsesWS {
 		stream = true
 	}
-	if envelope.previousID != "" || envelope.operation == ModeResponsesWS || envelope.background {
+	if envelope.previousID != "" || envelope.operation == ModeResponsesWS || envelope.background || envelope.store {
 		chain = chain[:1]
 	}
 	for i, m := range chain {
@@ -1212,8 +1212,9 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	}
 	var suffixBudget int64
 	if suffixEffort != "" {
-		applyReasoningEffort(req, suffixEffort)
-		suffixBudget = reasoningEffortBudget(suffixEffort)
+		required := payload.protocol.required
+		defer func() { payload.protocol.required = required }()
+		suffixBudget = reasoningEffortBudget(payload.protocol.applyEffort(req, suffixEffort))
 		modelRawClean = false
 	}
 	// 扩展思考（Anthropic thinking）：thinking token 计入 output 计费，anthropic 适配器会把上游

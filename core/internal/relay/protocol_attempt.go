@@ -70,3 +70,26 @@ func (e *protocolEnvelope) checkEffective(req map[string]any, wire []byte) error
 	}
 	return nil
 }
+
+// A model suffix is an attempt-local default. Never flatten Responses
+// reasoning, replace an explicit effort or carry this default to a fallback.
+func (e *protocolEnvelope) applyEffort(req map[string]any, effort string) string {
+	if e.operation == ModeChat {
+		applyReasoningEffort(req, effort)
+		return stringValue(req["reasoning_effort"])
+	}
+	options, _ := req["reasoning"].(map[string]any)
+	if explicit := stringValue(options["effort"]); explicit != "" {
+		return explicit
+	}
+	options = maps.Clone(options)
+	if options == nil {
+		options = make(map[string]any)
+	}
+	options["effort"] = effort
+	req["reasoning"] = options
+	if len(options) == 1 {
+		e.require("reasoning_effort", "reasoning.effort")
+	}
+	return effort
+}

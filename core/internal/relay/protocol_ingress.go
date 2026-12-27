@@ -172,10 +172,10 @@ func (r *Relay) planProtocol(c *gin.Context, key *identity.APIKey, e *protocolEn
 	if d.missing == "availability" {
 		return nil, &protocolProblem{503, "service_unavailable", "", "requested feature temporarily unavailable"}
 	}
-	if d.missing == "" && len(e.required) > 0 {
-		d.missing = e.required[0].param
-	}
-	if d.missing != "" || e.operation != ModeResponses && e.operation != ModeChat {
+	// No candidate for this model is a routing miss. Allow the existing
+	// authorized fallback chain to continue. A concrete capability rejection
+	// still fails immediately without dispatching a degraded request.
+	if d.missing != "" || e.operation != ModeResponses && e.operation != ModeArkResponses && e.operation != ModeChat {
 		return nil, unavailableFeature(d.missing)
 	}
 	return snap, nil

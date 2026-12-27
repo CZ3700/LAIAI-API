@@ -227,7 +227,11 @@ func (e *protocolEnvelope) inspect(req map[string]any, raw []byte) *protocolProb
 		if !ok {
 			return invalidField("reasoning")
 		}
-		if len(rz) == 1 && stringValue(rz["effort"]) != "" {
+		if rz["effort"] != nil && strings.TrimSpace(stringValue(rz["effort"])) == "" {
+			return invalidField("reasoning.effort")
+		}
+		_, hasEffort := rz["effort"]
+		if len(rz) == 0 || len(rz) == 1 && hasEffort {
 			e.require("reasoning_effort", "reasoning.effort")
 		} else {
 			e.require("reasoning", "reasoning")
