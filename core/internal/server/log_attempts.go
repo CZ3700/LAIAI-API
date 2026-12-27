@@ -3,6 +3,8 @@ package server
 import (
 	"errors"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/invocation"
@@ -17,41 +19,133 @@ func (s *Server) logAttempts(c *gin.Context) {
 		fail(c, 401, "session required")
 		return
 	}
+	s.readAttemptPage(c, cl.OrgID, false)
+}
+
+// Registered only behind the platform admin middleware. Support and
+// organization membership alone never grant access to routing details.
+func (s *Server) adminLogAttempts(c *gin.Context) {
+	s.readAttemptPage(c, 0, true)
+}
+
+func parseAttemptCursor(c *gin.Context) (invocation.AttemptCursor, bool) {
+	var cursor invocation.AttemptCursor
+	values, found := c.GetQueryArray("cursor")
+	if !found {
+		return cursor, true
+	}
+	if len(values) != 1 || len(values[0]) > 21 {
+		return cursor, false
+	}
+	a, b, ok := strings.Cut(values[0], ".")
+	if !ok || !isAllDigits(a) || !isAllDigits(b) {
+		return cursor, false
+	}
+	attempt, errA := strconv.ParseUint(a, 10, 31)
+	seq, errB := strconv.ParseUint(b, 10, 31)
+	if errA != nil || errB != nil || attempt == 0 || seq == 0 {
+		return cursor, false
+	}
+	return invocation.AttemptCursor{Attempt: int(attempt), EventSeq: int(seq)}, true
+}
+
+func (s *Server) readAttemptPage(c *gin.Context, org uint64, admin bool) {
+	c.Header("Cache-Control", "private, no-store")
 	id, ok := parseUintIDParam(c, "id")
 	if !ok {
 		return
 	}
-	ctx := c.Request.Context()
-	db := s.readOnly().WithContext(ctx)
-	var rec struct {
-		RequestID string
-		Attempts  int
+	after, ok := parseAttemptCursor(c)
+	if !ok {
+		fail(c, http.StatusBadRequest, "invalid cursor")
+		return
 	}
-	q := func(db *gorm.DB) error {
-		return db.Select("request_id,attempts").Where("org_id=? AND id=?", cl.OrgID, id).Take(&rec).Error
-	}
-	err := q(invocation.HotTable(db))
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		err = q(invocation.ArchiveTable(db))
+	ctx, db := c.Request.Context(), s.readOnly()
+	var rec invocation.AttemptLog
+	var err error
+	if admin {
+		rec, err = invocation.LoadAdminAttemptLog(ctx, db, id)
+	} else {
+		rec, err = invocation.LoadAttemptLog(ctx, db, org, id)
 	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		fail(c, http.StatusNotFound, "log not found")
 		return
 	}
 	if err != nil {
-		fail(c, 503, "trace unavailable")
+		fail(c, http.StatusServiceUnavailable, "trace unavailable")
 		return
 	}
-	rows, err := invocation.LoadAttempts(ctx, db, cl.OrgID, rec.RequestID)
+	page, err := invocation.LoadAttemptPage(ctx, db, rec, after)
 	if err != nil {
-		fail(c, 503, "trace unavailable")
+		fail(c, http.StatusServiceUnavailable, "trace unavailable")
 		return
 	}
-	if rows == nil {
-		rows = []invocation.Attempt{}
+	out := gin.H{
+		"request_id": rec.RequestID, "model": rec.Model,
+		"recorded": page.Recorded, "expected": page.Expected,
+		"complete": page.Complete, "has_more": page.HasMore,
 	}
-	c.Header("Cache-Control", "private, no-store")
-	c.JSON(200, gin.H{"request_id": rec.RequestID, "attempts": rows, "recorded": len(rows), "expected": rec.Attempts, "complete": rec.Attempts > 0 && len(rows) == rec.Attempts})
+	if page.HasMore {
+		last := page.Rows[len(page.Rows)-1]
+		out["next_cursor"] = strconv.Itoa(last.Attempt) + "." + strconv.Itoa(last.EventSeq)
+	}
+	if admin {
+		s.writeAudit(c, "invocation_attempts_read", strconv.FormatUint(id, 10), "viewed attempt metadata")
+		out["attempts"] = page.Rows
+	} else {
+		items := make([]attemptSummary, len(page.Rows))
+		for i, a := range page.Rows {
+			items[i] = publicAttempt(a, page.SafeToRetry && !page.HasMore && i == len(page.Rows)-1)
+		}
+		out["attempts"] = items
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+// Use an explicit projection so future internal fields and provider error
+// strings are private by default.
+type attemptSummary struct {
+	Attempt   int    `json:"attempt"`
+	EventSeq  int    `json:"event_seq"`
+	Terminal  string `json:"terminal"`
+	Delivery  string `json:"delivery"`
+	Reason    string `json:"reason"`
+	Retryable bool   `json:"retryable"`
+}
+
+func publicAttempt(a invocation.Attempt, safe bool) attemptSummary {
+	out := attemptSummary{Attempt: a.Attempt, EventSeq: a.EventSeq, Terminal: "unknown", Delivery: "unknown"}
+	switch a.Terminal {
+	case "completed", "incomplete", "failed", "timeout", "truncated", "refused", "pending":
+		out.Terminal = a.Terminal
+	case "pending_usage", "draft_ready":
+		out.Terminal = "pending"
+	case "canceled", "cancelled":
+		out.Terminal = "canceled"
+	case "billing_error":
+		out.Terminal = "failed"
+	}
+	switch a.Delivery {
+	case "none", "partial", "delivered", "failed", "canceled", "pending", "available":
+		out.Delivery = a.Delivery
+	}
+	out.Reason = out.Terminal
+	switch {
+	case out.Delivery == "failed":
+		out.Reason = "delivery_failed"
+	case out.Delivery == "canceled":
+		out.Reason = "canceled"
+	case out.Delivery == "partial":
+		out.Reason = "partial_delivery"
+	case a.StatusCode == http.StatusTooManyRequests:
+		out.Reason = "rate_limited"
+	}
+	// A historical failure is not an invitation to repeat a successful
+	// call. Require a complete, effect-free chain and a safe last attempt.
+	out.Retryable = safe && (out.Terminal == "failed" || out.Terminal == "timeout") &&
+		(a.Effect == "not_sent" || a.Effect == "rejected" && a.StatusCode == http.StatusTooManyRequests)
+	return out
 }
 
 func (s *Server) internalRelayMetrics(c *gin.Context) {

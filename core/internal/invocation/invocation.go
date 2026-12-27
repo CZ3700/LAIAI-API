@@ -200,12 +200,13 @@ func NewRecorder(db *gorm.DB, log *slog.Logger) *Recorder {
 
 // Record 无锁非阻塞投递。队列满 → 丢弃 + 计数告警（绝不阻塞 relay 热路径）。
 func (r *Recorder) Record(inv *Invocation) {
-	if r == nil || inv == nil || len(r.shards) == 0 || r.closing.Load() {
+	if r == nil || inv == nil {
 		return
 	}
 	r.inFlight.Add(1)
 	defer r.inFlight.Add(-1)
-	if r.closing.Load() {
+	if r.closing.Load() || len(r.shards) == 0 || r.db == nil {
+		r.dropped.Add(1)
 		return
 	}
 	idx := r.seq.Add(1) % uint64(len(r.shards))
@@ -320,10 +321,12 @@ func (r *Recorder) worker(sh *recorderShard) {
 			}
 		}
 		if err := r.db.CreateInBatches(batch, r.batchSz).Error; err != nil {
-			r.log.Error("log batch insert failed", "count", len(batch), "err", err)
+			total := r.dropped.Add(int64(len(batch)))
+			r.log.Error("log batch insert failed", "count", len(batch), "total_dropped", total)
 		} else {
 			r.accumulateDailyStats(batch)
 		}
+		clear(batch)
 		batch = batch[:0]
 	}
 	for {

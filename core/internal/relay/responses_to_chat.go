@@ -353,6 +353,7 @@ func (s *responseChatStream) snapshot(ev *nativeEvent) error {
 			return errStreamReadFail
 		}
 		s.terminal, s.parts, s.usage, s.outcome = true, parts, u, outcome
+		s.finalSize = res.outputSize
 	default:
 		if res.Status != "" && res.Status != "in_progress" && res.Status != "queued" || res.Incomplete != nil || res.Object != "" && res.Object != "response" {
 			return errStreamReadFail
@@ -472,11 +473,13 @@ func (openaiResponsesAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, in
 	}
 	if err == nil {
 		s.usage.completed = true
+		before := s.sent
 		for _, part := range s.parts {
 			if err = s.part(part); err != nil {
 				break
 			}
 		}
+		publishHeldFrames(c.Request.Context(), err == nil && s.sent > before)
 	}
 	if err != nil {
 		s.usage.metadataOnly = !s.emitted

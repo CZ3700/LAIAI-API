@@ -1019,13 +1019,13 @@ func (r *Relay) handleProtocol(c *gin.Context, envelope *protocolEnvelope) {
 	setClientMeta(inv, c)
 	recorded := false
 	finish := func(status string, code int, brief string) {
-		if recorded || r.Rec == nil {
+		if recorded {
 			return
 		}
 		recorded = true
 		inv.Status, inv.StatusCode, inv.ErrorBrief = status, code, brief
 		inv.DurationMs = int(r.Now().Sub(t0).Milliseconds())
-		r.Rec.Record(inv)
+		r.recordInvocation(inv)
 	}
 
 	// Keep pre-dispatch failures searchable and never double-record a terminal call.
@@ -1734,6 +1734,9 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			break
 		}
 		activeSlotRelease = budget.lease.Close
+		if extension != nil {
+			budget.trace.row.AdapterVersion = extension.traceVersion()
+		}
 		inv.Attempts = budget.calls
 		defer budget.circuit.Finish(CircuitCanceled)
 		payload.retainUpload(upReq)

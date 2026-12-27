@@ -149,12 +149,14 @@ func (r *Recorder) attemptWorker() {
 	}
 }
 
+// LoadAttempts reads the first bounded page for short internal traces.
+// Interactive callers should use LoadAttemptPage to traverse longer histories.
 func LoadAttempts(ctx context.Context, db *gorm.DB, org uint64, id string) ([]Attempt, error) {
 	var rows []Attempt
 	if org == 0 || id == "" {
 		return nil, gorm.ErrRecordNotFound
 	}
-	err := db.WithContext(ctx).Where("org_id=? AND request_id=?", org, id).Order("attempt,event_seq").Limit(128).Find(&rows).Error
+	err := db.WithContext(ctx).Where("org_id=? AND request_id=?", org, id).Order("attempt,event_seq").Limit(attemptPageSize).Find(&rows).Error
 	return rows, err
 }
 

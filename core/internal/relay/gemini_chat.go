@@ -192,6 +192,7 @@ func (geminiAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error)
 			if err != nil {
 				return errInvalidOutput
 			}
+			e.held = true
 			for _, p := range [][]byte{sseDataPrefixBytes, data, []byte("\n\n")} {
 				if err := g.pending.append(p); err != nil {
 					return err
@@ -214,6 +215,7 @@ func (geminiAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error)
 	}
 	if len(g.pending.raw) > 0 {
 		sink.write(g.pending.raw)
+		publishHeldFrames(c.Request.Context(), sink.err == nil)
 	}
 	final := make([]gin.H, 0, g.expected)
 	if g.blocked {

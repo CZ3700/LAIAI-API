@@ -14,7 +14,7 @@ import (
 // No raw provider name, model, endpoint, user or request ID reaches a label.
 func protocolName(s string) string {
 	switch s {
-	case "openai", "deepseek", "responses", "anthropic", "gemini", "realtime", "ark", "native", "ws":
+	case "openai", "deepseek", "responses", "anthropic", "gemini", "realtime", "ark", "native", "ws", "media":
 		return s
 	case "":
 		return "openai"
@@ -23,8 +23,18 @@ func protocolName(s string) string {
 }
 func operationName(s string) string {
 	switch s {
-	case "chat", "completion", "edit", "alpha_search", "search", "fetch", "count_tokens", "responses", "compact", "messages", "embeddings", "rerank", "audio", "realtime", "image", "image_edit", "task_create", "task_poll", "task_cancel", "download", "asset", "socket", "turn", "interactions", "files", "batch", "moderation", "probe":
+	case "chat", "completion", "edit", "alpha_search", "search", "fetch", "count_tokens", "responses", "compact", "messages", "embeddings", "rerank", "audio", "realtime", "image", "image_edit", "task_create", "task_enhance", "task_poll", "task_cancel", "download", "asset", "socket", "turn", "interactions", "files", "batch", "moderation", "probe":
 		return s
+	case "generate_content", string(ModeGeminiGenerate):
+		return "generate_content"
+	case string(ModeGeminiCount), string(ModeMessagesCount):
+		return "count_tokens"
+	case string(ModeResponsesCompact):
+		return "compact"
+	case string(ModeResponsesWS):
+		return "socket"
+	case string(ModeArkResponses):
+		return "responses"
 	case "image generation":
 		return "image"
 	case "image editing":
@@ -36,14 +46,14 @@ func errorName(s string) string {
 	switch s {
 	case "":
 		return "none"
-	case "capacity", "rate", "upstream", "connect", "transport", "client", "rejected", "timeout", "invalid", "truncated", "refused", "plugin_timeout", "unavailable", "empty":
+	case "capacity", "rate", "upstream", "connect", "transport", "client", "rejected", "timeout", "invalid", "truncated", "refused", "plugin_timeout", "unavailable", "empty", "billing":
 		return s
 	}
 	return "other"
 }
 func driverName(version string) string {
 	switch {
-	case strings.HasPrefix(version, "native-"):
+	case strings.HasPrefix(version, "native-"), version == "media-v2":
 		return "native"
 	case strings.HasPrefix(version, "plugin-"):
 		return "plugin"
@@ -80,10 +90,12 @@ type metricSeries struct {
 	phases                                                            [len(phaseNames)]histogram
 }
 type relayMetrics struct {
-	values       sync.Map
-	countersOnly atomic.Bool
-	rejected     [3]atomic.Int64
-	active       atomic.Int64
+	values                               sync.Map
+	countersOnly                         atomic.Bool
+	rejected                             [3]atomic.Int64
+	active                               atomic.Int64
+	requests, clientErrors, serverErrors atomic.Int64
+	missingLogs, missingAttempts         atomic.Int64
 }
 type seriesView struct {
 	metricKey
@@ -97,7 +109,7 @@ type seriesView struct {
 	Phases        map[string][]int64 `json:"histograms,omitempty"`
 }
 
-func (m *relayMetrics) record(a invocation.Attempt) {
+func (m *relayMetrics) record(a invocation.Attempt, retried bool) {
 	k := metricKey{Protocol: protocolName(a.Protocol), Operation: operationName(a.Operation), Region: "unspecified", Family: errorName(a.ErrorFamily), Driver: driverName(a.AdapterVersion)}
 	v, ok := m.values.Load(k)
 	if !ok {
@@ -105,7 +117,7 @@ func (m *relayMetrics) record(a invocation.Attempt) {
 	}
 	s := v.(*metricSeries)
 	s.total.Add(1)
-	if a.Attempt > 1 {
+	if retried {
 		s.retries.Add(1)
 	}
 	if a.Effect == "unknown" {
@@ -156,6 +168,19 @@ func (m *relayMetrics) view() []seriesView {
 }
 
 func (r *Relay) CountersOnly(on bool) { r.metrics.countersOnly.Store(on) }
+
+// BeginIngress counts at entry, including requests that cannot acquire a
+// permit or produce a log. HTTP status and upstream terminal are independent.
+func (r *Relay) BeginIngress() { r.metrics.requests.Add(1) }
+func (r *Relay) EndIngress(status int) {
+	switch {
+	case status >= 500:
+		r.metrics.serverErrors.Add(1)
+	case status >= 400:
+		r.metrics.clientErrors.Add(1)
+	}
+}
+
 func (r *Relay) ObserveRejection(status int) {
 	switch status {
 	case 429:
@@ -169,12 +194,30 @@ func (r *Relay) ObserveRejection(status int) {
 
 // Pull-only snapshot. An unavailable collector never blocks a handler.
 func (r *Relay) Metrics() map[string]any {
-	var drops int64
+	drops := r.metrics.missingLogs.Load()
 	if r.Rec != nil {
-		drops = r.Rec.Dropped()
+		drops += r.Rec.Dropped()
 	}
 	active, queued := r.Entrance.Snapshot()
-	out := map[string]any{"bucket_upper_bounds_us": boundsUs, "series": r.metrics.view(), "attempt_drops": r.Rec.AttemptDrops(), "log_drops": drops, "active": active, "dispatches_in_flight": r.metrics.active.Load(), "queued": queued, "rejected": map[string]int64{"capacity_or_rate": r.metrics.rejected[0].Load(), "unavailable": r.metrics.rejected[1].Load(), "other": r.metrics.rejected[2].Load()}}
+	out := map[string]any{
+		"bucket_upper_bounds_us": boundsUs,
+		"series":                 r.metrics.view(),
+		"attempt_drops":          r.metrics.missingAttempts.Load() + r.Rec.AttemptDrops(),
+		"log_drops":              drops,
+		"active":                 active,
+		"dispatches_in_flight":   r.metrics.active.Load(),
+		"queued":                 queued,
+		"ingress": map[string]int64{
+			"requests":      r.metrics.requests.Load(),
+			"client_errors": r.metrics.clientErrors.Load(),
+			"server_errors": r.metrics.serverErrors.Load(),
+		},
+		"rejected": map[string]int64{
+			"capacity_or_rate": r.metrics.rejected[0].Load(),
+			"unavailable":      r.metrics.rejected[1].Load(),
+			"other":            r.metrics.rejected[2].Load(),
+		},
+	}
 	if b := r.feedback.Load(); b != nil {
 		out["adaptive"] = map[string]any{"mode": b.mode, "shadow_compared": b.compared.Load(), "shadow_different": b.different.Load(), "plan_miss": b.stale.Load(), "chosen": b.chose.Load(), "dropped": b.dropped.Load()}
 	}

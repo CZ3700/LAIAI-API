@@ -404,6 +404,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 				admin.GET("/analytics", s.adminAnalytics)
 				admin.GET("/channel-health", s.adminChannelHealth)          // M2 渠道健康看板
 				admin.GET("/model-channel-stats", s.adminModelChannelStats) // (model×channel) 交叉看板（§5）
+				admin.GET("/logs/:id/attempts", s.adminLogAttempts)
 				admin.GET("/audit-logs", s.adminListAuditLogs)
 				admin.GET("/users", s.adminListUsers)
 				admin.GET("/users/:id", s.adminGetUser)

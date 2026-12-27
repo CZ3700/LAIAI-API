@@ -37,8 +37,10 @@ const (
 	eventFailed
 )
 
+func (k eventKind) hasContent() bool { return k == eventDelta || k == eventTool }
+
 func (k eventKind) progresses() bool {
-	return k == eventDelta || k == eventTool || k == eventCompleted || k == eventIncomplete
+	return k.hasContent() || k == eventCompleted || k == eventIncomplete
 }
 
 type protocolEvent struct {
@@ -47,6 +49,9 @@ type protocolEvent struct {
 	multiline       bool
 	legacy          bool
 	implicitEnd     bool
+	// Telemetry is independent of the progress/terminal classification.
+	// A terminal may carry output, and some parsers hold it until EOF.
+	content, held bool
 }
 
 // next returns one complete event. Acknowledgement from the single writer is

@@ -369,6 +369,7 @@ func (s *googleOutput) interaction(obj map[string]any, e *protocolEvent, public 
 		if !validInteractionSteps(steps, calls) || stream && len(s.seenSteps) > 0 && !maps.Equal(calls, s.toolCalls) {
 			return errInvalidOutput
 		}
+		e.content = stream && !s.stepOutput
 		s.toolCalls = calls
 	} else if !stream || !s.stepOutput {
 		return errInvalidOutput
