@@ -518,12 +518,32 @@ func RecordUnlimitedKeyUsage(db *gorm.DB, keyID uint64, delta decimal.Decimal, n
 // ReserveKeyQuota 在请求受理前原子预留总额度与日/周/月周期额度（P0-3：消解 quota 并发超支）。
 // 软上限语义：仅当累计及各已启用周期额度均未触顶时才原子增量放行；无限额度（总 <=0、周期 <0）不拦。
 func ReserveKeyQuota(db *gorm.DB, keyID uint64, amount decimal.Decimal) bool {
-	if !amount.IsPositive() {
-		return true
+	ok, err := reserveKeyQuota(db, 0, keyID, amount, time.Now().UTC())
+	return err == nil && ok
+}
+
+// ReserveKeyQuotaForOrg applies the same soft limits inside a caller-owned
+// settlement transaction. An unavailable database is distinct from refusal.
+func ReserveKeyQuotaForOrg(tx *gorm.DB, orgID, keyID uint64, amount decimal.Decimal, now time.Time) (bool, error) {
+	if tx == nil || orgID == 0 || keyID == 0 {
+		return false, ErrKeyInvalid
 	}
-	day, week, month := QuotaPeriodKeys(time.Now().UTC(), defaultCSTZone)
-	res := db.Exec(
-		`UPDATE api_keys
+	ok, err := reserveKeyQuota(tx, orgID, keyID, amount, now)
+	if err != nil || ok {
+		return ok, err
+	}
+	// No matching key must never look like a confirmed quota refusal.
+	var key APIKey
+	err = tx.Select("id").Where("id = ? AND org_id = ?", keyID, orgID).Take(&key).Error
+	return false, err
+}
+
+func reserveKeyQuota(db *gorm.DB, orgID, keyID uint64, amount decimal.Decimal, now time.Time) (bool, error) {
+	if !amount.IsPositive() {
+		return true, nil
+	}
+	day, week, month := QuotaPeriodKeys(now, defaultCSTZone)
+	query := `UPDATE api_keys
 		 SET used_amount = used_amount + ?,
 		     daily_quota_used = CASE WHEN last_reset_day = ? THEN daily_quota_used + ? ELSE ? END,
 		     weekly_quota_used = CASE WHEN last_reset_week = ? THEN weekly_quota_used + ? ELSE ? END,
@@ -537,7 +557,8 @@ func ReserveKeyQuota(db *gorm.DB, keyID uint64, amount decimal.Decimal) bool {
 		   AND (quota_limit <= 0 OR used_amount < quota_limit)
 		   AND (daily_quota_limit < 0 OR (CASE WHEN last_reset_day = ? THEN daily_quota_used ELSE 0 END) < daily_quota_limit)
 		   AND (weekly_quota_limit < 0 OR (CASE WHEN last_reset_week = ? THEN weekly_quota_used ELSE 0 END) < weekly_quota_limit)
-		   AND (monthly_quota_limit < 0 OR (CASE WHEN last_reset_month = ? THEN monthly_quota_used ELSE 0 END) < monthly_quota_limit)`,
+		   AND (monthly_quota_limit < 0 OR (CASE WHEN last_reset_month = ? THEN monthly_quota_used ELSE 0 END) < monthly_quota_limit)`
+	args := []any{
 		amount,
 		day, amount, amount,
 		week, amount, amount,
@@ -545,6 +566,11 @@ func ReserveKeyQuota(db *gorm.DB, keyID uint64, amount decimal.Decimal) bool {
 		day, week, month,
 		keyID,
 		day, week, month,
-	)
-	return res.Error == nil && res.RowsAffected == 1
+	}
+	if orgID != 0 {
+		query += " AND org_id = ?"
+		args = append(args, orgID)
+	}
+	res := db.Exec(query, args...)
+	return res.RowsAffected == 1, res.Error
 }

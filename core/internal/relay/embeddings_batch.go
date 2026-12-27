@@ -93,7 +93,7 @@ func (req *embeddingRequest) validate(path string) bool {
 type embeddingPlan struct {
 	model, version, encoding, dialect string
 	count, size, dimensions           int
-	native                            bool
+	native, estimated                 bool
 	template                          retrievalObject
 	inputs                            []any
 }
@@ -154,7 +154,7 @@ func (r *Relay) dispatchEmbeddingChunk(a *forwardAttempt, key *identity.APIKey, 
 	// The previous chunk has already been verified. A local refusal is
 	// neither another dispatch nor an upstream error.
 	a.done = true
-	if err := r.CheckDispatch(ctx, key, ch); err != nil {
+	if r.CheckDispatch(ctx, key, ch) != nil || ValidateDispatchCredential(ctx, r.DB, ch, key.OrgID, a.credID, inv.Model, a.credentialEnc) != nil {
 		return nil, http.StatusServiceUnavailable
 	}
 	a.tokens = &tokenWindow{key: key, model: inv.Model, estimate: max(1, (req.ContentLength+3)/4)}
@@ -171,6 +171,7 @@ func (r *Relay) dispatchEmbeddingChunk(a *forwardAttempt, key *identity.APIKey, 
 	r.startAttempt(ctx, req, key.OrgID, ch, &b, a.wire, inv.RequestID)
 	a.trace = b.trace
 	resp, sent, err := sendOnce(r.clientFor(ch), req)
+	RecordCredentialResponse(ctx, r.DB, ch, a.credID, inv.Model, a.credentialEnc, resp)
 	if err != nil {
 		r.settleTokens(ctx, a.tokens, 0, !sent)
 		a.trace.fail(sent, 0, ctx.Err() == context.DeadlineExceeded, false)
@@ -236,23 +237,33 @@ func (r *Relay) collectEmbeddings(p *embeddingPlan, key *identity.APIKey, a *for
 			return nil, 0, http.StatusBadGateway
 		}
 		u := result.usage
-		tokens := cmp.Or(u.Prompt, u.Total, u.Input)
-		if p.split() && tokens == 0 {
-			return nil, 0, http.StatusBadGateway
+		reported := cmp.Or(u.Prompt, u.Input, u.Total)
+		var tokens int64
+		if reported != nil {
+			tokens = *reported
+		} else {
+			p.estimated = true
+			if p.split() {
+				slice := p.inputs[offset : offset+n]
+				body, _ := json.Marshal(slice)
+				tokens = countEmbeddingsTokens(slice, len(body))
+			}
 		}
 		if p.split() {
-			r.settleTokens(a.dispatch, a.tokens, tokens, true)
+			// A prior estimate can make the aggregate estimated even if the
+			// final upstream response explicitly supplied its own count.
+			a.chunkUsage = offset+n == p.count && reported != nil
+			r.settleTokens(a.dispatch, a.tokens, tokens, reported != nil)
 			a.tokens = nil
 			if offset+n < p.count {
-				// Intermediate vectors are never written to the downstream
-				// socket. Only the final chunk can own the aggregate write.
-				a.trace.complete(attemptResult{terminal: "completed", delivery: "none"}, http.StatusOK, 0, true)
+				// Intermediate vectors are never written to the downstream socket.
+				a.trace.complete(attemptResult{terminal: "completed", delivery: "none"}, http.StatusOK, 0, reported != nil)
 				a.trace.release()
 				a.trace = nil
 			}
 		}
 		inputTokens += tokens
-		totalTokens += cmp.Or(u.Total, tokens)
+		totalTokens += *cmp.Or(u.Total, &tokens)
 		if p.native || !p.split() && !result.changed {
 			return raw, inputTokens, 0
 		}
@@ -262,7 +273,9 @@ func (r *Relay) collectEmbeddings(p *embeddingPlan, key *identity.APIKey, a *for
 		all = append(all, result.rows...)
 	}
 	root["data"], _ = json.Marshal(all)
-	if p.split() {
+	if p.split() && p.estimated {
+		delete(root, "usage")
+	} else if p.split() {
 		root["usage"], _ = json.Marshal(map[string]int64{"prompt_tokens": inputTokens, "total_tokens": totalTokens})
 	}
 	result, err := json.Marshal(root)

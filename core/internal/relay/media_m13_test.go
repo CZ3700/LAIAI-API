@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/testredis"
+	"github.com/shopspring/decimal"
 )
 
 // Both peers are real WebSocket clients of the production relay. The test
@@ -379,4 +381,200 @@ func TestM13Realtime(t *testing.T) {
 		}
 		g.checkCost(t, "0")
 	})
+}
+
+func TestM13AuthoritativeUsage(t *testing.T) {
+	for _, tc := range []struct{ name, usage, status, cost string }{
+		{"empty", `{}`, "unknown", "0"},
+		{"empty-detail", `{"input_token_details":{}}`, "unknown", "0"},
+		{"no-modalities", `{"input_tokens":10,"output_tokens":12,"total_tokens":22}`, "unknown", "0"},
+		{"wrong-input", `{"input_tokens":10,"input_token_details":{"text_tokens":9}}`, "unknown", "0"},
+		{"wrong-output", `{"output_tokens":10,"output_token_details":{"audio_tokens":11}}`, "unknown", "0"},
+		{"wrong-total", `{"total_tokens":10,"input_token_details":{"text_tokens":8},"output_token_details":{"text_tokens":9}}`, "unknown", "0"},
+		{"cache-only", `{"input_token_details":{"cached_tokens":0}}`, "unknown", "0"},
+		{"cache-overflow", `{"input_token_details":{"text_tokens":1,"cached_tokens":2}}`, "unknown", "0"},
+		{"unsupported-detail", `{"input_token_details":{"text_tokens":8,"image_tokens":2}}`, "unknown", "0"},
+		{"untrusted-null", `{"input_token_details":{"text_tokens":8,"audio_tokens":null}}`, "unknown", "0"},
+		{"conflicting-count", `{"input_token_details":{"text_tokens":10,"text_tokens":20}}`, "unknown", "0"},
+		{"reported-zero", `{"input_token_details":{"text_tokens":0}}`, "completed", "0"},
+		{"zero-total", `{"total_tokens":0}`, "completed", "0"},
+		{"all-counts", `{"input_tokens":150000,"output_tokens":10000,"total_tokens":160000,"input_token_details":{"text_tokens":125000,"audio_tokens":25000},"output_token_details":{"audio_tokens":10000}}`, "completed", "0.35"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := rtPeers(t)
+			cli, up := g.pair(t)
+			rtSend(t, cli, up, `{"type":"response.create"}`)
+			done := fmt.Sprintf(`{"type":"response.done","response":{"id":"private-id","status":"completed","usage":%s}}`, tc.usage)
+			rtSend(t, up, cli, done)
+			rtSend(t, up, cli, done)
+			rtNormal(cli)
+			turns, s := g.records(t)
+			if len(turns) != 1 || turns[0]["status"] != tc.status || s["status"] != tc.status || s["duplicates"] != 1.0 {
+				t.Errorf("turns=%v session=%v", turns, s)
+			}
+			g.checkCost(t, tc.cost)
+		})
+	}
+}
+
+func TestM13ErrorCorrelation(t *testing.T) {
+	for _, tc := range []struct{ name, event, status, cost string }{
+		{"business_error", strings.Replace(rtDone("private-r", "completed"), `"response":`, `"error":{"message":"private-detail"},"response":`, 1), "failed", "0"},
+		{"success_false", strings.Replace(rtDone("private-r", "completed"), `"response":`, `"success":false,"response":`, 1), "failed", "0"},
+		{"other_event", `{"type":"error","error":{"event_id":"private-settings","message":"private-error"}}`, "completed", "0.125"},
+		{"own_event", `{"type":"error","error":{"event_id":"private-create","message":"private-error"}}`, "failed", "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := rtPeers(t)
+			cli, up := g.pair(t)
+			rtSend(t, cli, up, `{"type":"response.create","event_id":"private-create"}`)
+			rtSend(t, up, cli, `{"type":"response.created","response":{"id":"private-r"}}`)
+			rtSend(t, cli, up, `{"type":"session.update","event_id":"private-settings"}`)
+			rtSend(t, up, cli, tc.event)
+			rtSend(t, up, cli, rtDone("private-r", "completed"))
+			rtNormal(cli)
+			turns, s := g.records(t)
+			if len(turns) != 1 || turns[0]["status"] != tc.status {
+				t.Errorf("turns=%v session=%v", turns, s)
+			}
+			g.checkCost(t, tc.cost)
+		})
+	}
+}
+
+func TestM13ConcurrentUnboundCreates(t *testing.T) {
+	g := rtPeers(t)
+	cli, up := g.pair(t)
+	for _, id := range []string{"private-a", "private-b"} {
+		rtSend(t, cli, up, fmt.Sprintf(`{"type":"response.create","event_id":%q}`, id))
+	}
+	for _, id := range []string{"private-x", "private-y"} {
+		rtSend(t, up, cli, fmt.Sprintf(`{"type":"response.created","response":{"id":%q}}`, id))
+		rtSend(t, up, cli, rtDone(id, "completed"))
+	}
+	rtNormal(cli)
+	turns, s := g.records(t)
+	if len(turns) != 2 || s["status"] != "unknown" || turns[0]["status"] != "unknown" || turns[1]["status"] != "unknown" {
+		t.Errorf("ambiguous responses were paired: turns=%v session=%v", turns, s)
+	}
+	g.checkCost(t, "0")
+}
+
+func TestM13SettlementPoolWait(t *testing.T) {
+	g := rtPeers(t)
+	cli, up := g.pair(t)
+	rtSend(t, cli, up, `{"type":"response.create"}`)
+	rtSend(t, up, cli, `{"type":"response.created","response":{"id":"private-x"}}`)
+	pool, err := g.DB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := pool.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	previous := pool.Stats().WaitCount
+	if err = up.WriteMessage(websocket.TextMessage, []byte(rtDone("private-x", "completed"))); err != nil {
+		t.Fatal(err)
+	}
+	end := time.Now().Add(time.Second)
+	for pool.Stats().WaitCount == previous && time.Now().Before(end) {
+		time.Sleep(time.Millisecond)
+	}
+	if pool.Stats().WaitCount == previous {
+		t.Fatal("expected a real ledger pool wait")
+	}
+	rtNormal(cli)
+	_ = cli.Close()
+	// Keep the only connection unavailable until the handler has returned.
+	g.drained(t)
+	_ = conn.Close()
+	turns, s := g.records(t)
+	if len(turns) != 1 || turns[0]["status"] != "unknown" || s["code"] != 503.0 || s["status"] != "unknown" || g.failCounts[1] != 1 {
+		t.Errorf("local settlement fault confused with user or provider failure: turns=%v session=%v health=%d", turns, s, g.failCounts[1])
+	}
+	g.checkCost(t, "0")
+}
+
+func TestM13QuotaAtSettlement(t *testing.T) {
+	g := rtPeers(t)
+	cli, up := g.pair(t)
+	rtSend(t, cli, up, `{"type":"response.create"}`)
+	if err := g.DB.Exec("UPDATE api_keys SET daily_quota_limit=0").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := up.WriteMessage(websocket.TextMessage, []byte(rtDone("private-x", "completed"))); err != nil {
+		t.Fatal(err)
+	}
+	_ = cli.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, data, err := cli.ReadMessage()
+	if err != nil || !bytes.Contains(data, []byte(`"type":"error"`)) {
+		t.Errorf("missing quota rejection: %s %v", data, err)
+	}
+	rtNormal(cli)
+	turns, s := g.records(t)
+	if len(turns) != 1 || turns[0]["status"] != "billing_error" || s["code"] != 402.0 {
+		t.Errorf("turn=%v session=%v", turns, s)
+	}
+	g.checkCost(t, "0")
+	var holds int64
+	if err := g.DB.Table("ledger_holds").Count(&holds).Error; err != nil || holds != 0 {
+		t.Errorf("quota rejection left %d holds: %v", holds, err)
+	}
+}
+
+func TestM13SettlementReplay(t *testing.T) {
+	g := rtPeers(t)
+	charge := func(tokens int64, wantKnown bool) {
+		t.Helper()
+		sess := &realtimeSession{
+			orgID: 1, keyID: 1, reqID: "test-rt-idempotent", ratio: decimal.NewFromInt(1),
+			price: &ModelPrice{InputUSDPer1M: decimal.NewFromInt(1)},
+		}
+		err := g.chargeRealtimeTurn(t.Context(), sess, 1, RealtimeUsage{TextInput: tokens})
+		if (err == nil) != wantKnown || (sess.pending == nil) != wantKnown {
+			t.Errorf("known=%v error=%v pending=%v", wantKnown, err, sess.pending)
+		}
+	}
+	charge(125000, true)
+	charge(125000, true)
+	charge(250000, false)
+	g.checkCost(t, "0.125")
+	var key identity.APIKey
+	if err := g.DB.First(&key).Error; err != nil || !key.UsedAmount.Equal(decimal.RequireFromString("0.125")) {
+		t.Fatalf("replayed key usage=%s err=%v", key.UsedAmount, err)
+	}
+	var holds int64
+	if err := g.DB.Table("ledger_holds").Count(&holds).Error; err != nil || holds != 1 {
+		t.Fatalf("holds=%d err=%v", holds, err)
+	}
+}
+
+func TestM13ExhaustedKeyStopsNextTurn(t *testing.T) {
+	for _, field := range []string{"quota_limit", "daily_quota_limit", "weekly_quota_limit", "monthly_quota_limit"} {
+		t.Run(field, func(t *testing.T) {
+			g := rtPeers(t)
+			if err := g.DB.Exec("UPDATE api_keys SET " + field + "=0.125").Error; err != nil {
+				t.Fatal(err)
+			}
+			cli, up := g.pair(t)
+			const create = `{"type":"response.create"}`
+			rtSend(t, cli, up, create)
+			rtSend(t, up, cli, rtDone("private-x", "completed"))
+			if err := cli.WriteMessage(websocket.TextMessage, []byte(create)); err != nil {
+				t.Fatal(err)
+			}
+			_ = up.SetReadDeadline(time.Now().Add(time.Second))
+			if _, _, err := up.ReadMessage(); err == nil {
+				t.Error("dispatched after the key reached its limit")
+			}
+			_ = cli.Close()
+			turns, s := g.records(t)
+			if len(turns) != 1 || turns[0]["status"] != "completed" || s["code"] != 402.0 {
+				t.Errorf("turns=%v session=%v", turns, s)
+			}
+			g.checkCost(t, "0.125")
+		})
+	}
 }

@@ -129,7 +129,12 @@ func (p *replicatePrediction) outputURLs() []string {
 // 瞬时轮询失败（网络错/429/5xx/坏体）在预算内容错重试（对抗 review MEDIUM——180s ~90 次
 // GET 零容错会让一次抖动击杀已付费的成功生成）；仅确定性 4xx 与预算耗尽终止。
 // 返回错误 = 上游失败：调用方释放 hold、不收费。
-func replicateFinalizeImages(ctx context.Context, pollClient, dlClient *http.Client, base, credential string, raw []byte, wantB64 bool, maxImages int, now func() time.Time) ([]byte, error) {
+type predictionPoll struct {
+	allow  func(context.Context) bool
+	record func(context.Context, *http.Response)
+}
+
+func replicateFinalizeImages(ctx context.Context, pollClient, dlClient *http.Client, base, credential string, raw []byte, wantB64 bool, maxImages int, now func() time.Time, poll ...predictionPoll) ([]byte, error) {
 	var p replicatePrediction
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, fmt.Errorf("replicate: response not a prediction object")
@@ -157,7 +162,18 @@ func replicateFinalizeImages(ctx context.Context, pollClient, dlClient *http.Cli
 			return nil, err
 		}
 		pollReq.Header.Set("Authorization", "Bearer "+credential)
-		resp, err := pollClient.Do(pollReq)
+		if len(poll) > 0 && !poll[0].allow(ctx) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			// A blocked lookup leaves the already-created prediction intact.
+			// Return only the validated ID, never re-enter the creation path.
+			return json.Marshal(map[string]string{"id": predictionID, "status": "processing"})
+		}
+		resp, _, err := sendOnce(pollClient, pollReq)
+		if len(poll) > 0 && resp != nil && poll[0].record != nil {
+			poll[0].record(ctx, resp)
+		}
 		if err != nil {
 			lastPollErr = err // 瞬时网络错误：预算内下一轮再试
 			continue
@@ -195,7 +211,13 @@ func replicateFinalizeImages(ctx context.Context, pollClient, dlClient *http.Cli
 		maxImages = len(urls)
 	}
 	data := make([]map[string]any, 0, min(len(urls), maxImages))
-	for _, u := range urls[:min(len(urls), maxImages)] {
+	// Bound candidate work, but cap delivery only after validation. A
+	// corrupt or unreachable entry cannot displace a later usable image.
+	const maxCandidates = 64
+	for _, u := range urls[:min(len(urls), maxCandidates)] {
+		if len(data) >= maxImages {
+			break
+		}
 		if !validMediaURL(u) {
 			continue
 		}

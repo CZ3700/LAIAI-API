@@ -205,7 +205,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			continue
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			c.Set(forwardKey, &forwardAttempt{dispatch: budget.lease.Context, trace: budget.trace, tokens: budget.tokens, ch: ch, credID: credID, wire: wire, circuit: budget.circuit, release: budget.lease.Close})
+			c.Set(forwardKey, &forwardAttempt{dispatch: budget.lease.Context, trace: budget.trace, tokens: budget.tokens, ch: ch, credID: credID, credentialEnc: credEnc, wire: wire, circuit: budget.circuit, release: budget.lease.Close})
 			handedOff = true
 			inv.UpstreamErrorCode = "" // 成功清前次失败尝试的错误码（对抗 review，同 chat 主循环）
 			resp.Body = wrapBodyCancel(resp.Body, attCancel)
@@ -270,15 +270,22 @@ func closeForward(c *gin.Context) {
 }
 
 type forwardAttempt struct {
-	dispatch context.Context
-	trace    *attemptTrace
-	tokens   *tokenWindow
-	release  func()
-	circuit  *CircuitPermit
-	ch       *Channel
-	credID   uint64
-	wire     *wireWriter
-	done     bool
+	dispatch      context.Context
+	trace         *attemptTrace
+	tokens        *tokenWindow
+	release       func()
+	circuit       *CircuitPermit
+	ch            *Channel
+	credID        uint64
+	credentialEnc string
+	wire          *wireWriter
+	done          bool
+
+	// The protocol handler knows whether a committed byte was valid media
+	// or an error envelope. Preserve this distinction at the common exit.
+	delivery   string
+	mediaErr   error
+	chunkUsage bool
 }
 
 // The caller validates the actual modality response, after the headers.
@@ -308,14 +315,21 @@ func (r *Relay) finishForward(c *gin.Context, inv *invocation.Invocation, status
 	}
 	var err error
 	if status != invocation.StatusSuccess {
-		err = errInvalidOutput
+		err = a.mediaErr
+		if err == nil {
+			err = errInvalidOutput
+		}
 		if code == 499 || c.Request.Context().Err() != nil {
 			err = context.Canceled
 		}
 	}
 	result := resolveAttempt(usage{}, err, a.wire, c.Request.Context().Err())
-	if inv != nil {
-		a.trace.complete(result, code, inv.CompletionTokens, inv.UsageSource == invocation.UsageSourceUpstream)
+	if a.delivery != "" && result.delivery != "failed" && result.delivery != "canceled" {
+		result.delivery = a.delivery
+	}
+	if inv != nil && a.trace != nil {
+		a.trace.row.Stream = inv.IsStream
+		a.trace.complete(result, code, inv.CompletionTokens, a.chunkUsage || inv.UsageSource == invocation.UsageSourceUpstream)
 	}
 	if result.healthy() {
 		r.enableChannelIfDisabled(a.ch)

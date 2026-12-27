@@ -219,6 +219,9 @@ func (t *attemptTrace) complete(result attemptResult, status int, output int64, 
 		a.ErrorFamily = "truncated"
 	case result.terminal == "refused":
 		a.ErrorFamily = "refused"
+	case result.terminal == "pending":
+		// Accepted asynchronous work has no failure to report.
+		a.ErrorFamily = ""
 	case !result.healthy():
 		a.ErrorFamily = "invalid"
 	}
@@ -245,9 +248,9 @@ func (t *attemptTrace) release() {
 					a.FirstContentUs, a.LastContentUs = t.firstWriteAt, t.firstWriteAt
 					a.FirstWriteUs = t.writeAt
 				}
-				if t.writeDone != 0 {
-					a.LastWriteUs = t.writeDone
-				}
+				// A stream frame is complete after Flush. The writer can finish
+				// a few microseconds earlier, so don't move its timestamp back.
+				a.LastWriteUs = max(a.LastWriteUs, t.writeDone)
 			}
 		}
 		if a.Terminal == "" {

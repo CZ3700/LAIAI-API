@@ -40,30 +40,28 @@ func (r *Relay) retrievalParsed(inv *invocation.Invocation, t *retrievalTimer, c
 
 type retrievalObject = map[string]json.RawMessage
 
+// Pointers preserve explicit zero, including when a provider supplies
+// search units and no token measurements or reports the two independently.
 type retrievalUsage struct {
-	Prompt      int64 `json:"prompt_tokens"`
-	Total       int64 `json:"total_tokens"`
-	Input       int64 `json:"input_tokens"`
-	SearchUnits int64 `json:"search_units"`
+	Prompt      *int64 `json:"prompt_tokens"`
+	Total       *int64 `json:"total_tokens"`
+	Input       *int64 `json:"input_tokens"`
+	SearchUnits *int64 `json:"search_units"`
 }
 
 func (u retrievalUsage) valid() bool {
-	for _, n := range []int64{u.Prompt, u.Total, u.Input, u.SearchUnits} {
-		if n < 0 || n > math.MaxInt64/maxEmbeddingChunks {
+	for _, n := range []*int64{u.Prompt, u.Total, u.Input, u.SearchUnits} {
+		if n != nil && (*n < 0 || *n > math.MaxInt64/maxEmbeddingChunks) {
 			return false
 		}
 	}
-	return u.Total == 0 || u.Total >= max(u.Prompt, u.Input)
+	return u.Total == nil || (u.Prompt == nil || *u.Total >= *u.Prompt) && (u.Input == nil || *u.Total >= *u.Input)
 }
 
 func parseRetrievalObject(raw []byte) (retrievalObject, retrievalUsage, bool) {
 	var obj retrievalObject
 	var usage retrievalUsage
 	if json.Unmarshal(raw, &obj) != nil || obj == nil || mediaBusinessError(obj) {
-		return nil, usage, false
-	}
-	switch strings.ToLower(rawString(obj, "status")) {
-	case "error", "failed", "cancelled", "incomplete":
 		return nil, usage, false
 	}
 	if presentJSON(obj["usage"]) && json.Unmarshal(obj["usage"], &usage) != nil {
@@ -77,12 +75,12 @@ func parseRetrievalObject(raw []byte) (retrievalObject, retrievalUsage, bool) {
 		if json.Unmarshal(obj["meta"], &meta) != nil || !meta.BilledUnits.valid() || !meta.Tokens.valid() {
 			return nil, usage, false
 		}
-		if usage.SearchUnits != 0 && meta.BilledUnits.SearchUnits != 0 && usage.SearchUnits != meta.BilledUnits.SearchUnits {
+		if usage.SearchUnits != nil && meta.BilledUnits.SearchUnits != nil && *usage.SearchUnits != *meta.BilledUnits.SearchUnits {
 			return nil, usage, false
 		}
 		usage.SearchUnits = cmp.Or(usage.SearchUnits, meta.BilledUnits.SearchUnits)
-		if usage.Prompt == 0 && usage.Total == 0 && usage.Input == 0 {
-			usage.Input = cmp.Or(meta.Tokens.Input, meta.Tokens.Total, meta.BilledUnits.Input, meta.BilledUnits.Total)
+		if usage.Prompt == nil && usage.Total == nil && usage.Input == nil {
+			usage.Input = cmp.Or(meta.Tokens.Input, meta.Tokens.Prompt, meta.Tokens.Total, meta.BilledUnits.Input, meta.BilledUnits.Prompt, meta.BilledUnits.Total)
 		}
 	}
 	if !usage.valid() {

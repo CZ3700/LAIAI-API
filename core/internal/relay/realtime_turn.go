@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/laiai/laiai-next/core/internal/admission"
 	"github.com/laiai/laiai-next/core/internal/identity"
@@ -39,15 +40,16 @@ type realtimeEvent struct {
 		} `json:"status_details"`
 		Error *struct{} `json:"error"`
 	} `json:"response"`
-	Error struct {
-		Event string `json:"event_id"`
-	} `json:"error"`
+	Error   json.RawMessage `json:"error"`
+	Success *bool           `json:"success"`
 }
 type rtItemID struct {
 	ID string `json:"id"`
 }
 
 type realtimeTurn struct {
+	ambiguous                                              bool
+	usage                                                  *RealtimeUsage
 	trace                                                  *attemptTrace
 	terminal                                               string
 	tokens                                                 *tokenWindow
@@ -64,18 +66,18 @@ type realtimeTurn struct {
 type realtimeTurns struct {
 	// Only the upstream pump can set or drain this reference. It is
 	// independent of the client pump, which can submit the next request.
-	pending                          *realtimeTurn
-	stop                             func(string)
-	mu                               sync.Mutex
-	relay                            *Relay
-	session                          *realtimeSession
-	key                              *identity.APIKey
-	channel                          *Channel
-	active                           map[int]*realtimeTurn
-	responses, items, requests       map[string]*realtimeTurn
-	terminals                        map[string]bool
-	next, event, duplicates, unknown int
-	failed, incomplete, cancelled    bool
+	pending                                      *realtimeTurn
+	stop                                         func(string)
+	mu                                           sync.Mutex
+	relay                                        *Relay
+	session                                      *realtimeSession
+	key                                          *identity.APIKey
+	channel                                      *Channel
+	active                                       map[int]*realtimeTurn
+	responses, items, requests                   map[string]*realtimeTurn
+	terminals                                    map[string]bool
+	next, event, duplicates, unknown             int
+	failed, incomplete, cancelled, billingFailed bool
 }
 
 func newRealtimeTurns(r *Relay, s *realtimeSession, key *identity.APIKey, ch *Channel) *realtimeTurns {
@@ -111,6 +113,11 @@ func (a *realtimeTurns) beginRealtimeTurn(ctx context.Context, attempt int, toke
 	if err := r.CheckDispatch(ctx, key, ch); err != nil {
 		return nil, http.StatusServiceUnavailable
 	}
+	// The upstream socket may outlive a credential lease, its model budget,
+	// or its approval. Never switch accounts on an established session.
+	if a.session.recheck != nil && a.session.recheck(ctx) != nil {
+		return nil, http.StatusServiceUnavailable
+	}
 	if code := r.checkRealtimeRate(ctx, key, model); code != 0 {
 		return nil, code
 	}
@@ -137,6 +144,9 @@ func (a *realtimeTurns) begin(ctx context.Context) (*realtimeTurn, string) {
 	tokens := &tokenWindow{key: a.key, model: a.session.model, estimate: 1}
 	release, code := a.beginRealtimeTurn(ctx, a.next+1, tokens)
 	if code != 0 {
+		if code == http.StatusPaymentRequired {
+			return nil, "quota_exhausted"
+		}
 		if code == http.StatusTooManyRequests {
 			return nil, "turn_rate_limited"
 		}
@@ -173,10 +183,16 @@ func (a *realtimeTurns) anomaly() {
 }
 
 func (a *realtimeTurns) finish(t *realtimeTurn, status string) {
-	a.relay.settleTokens(context.Background(), t.tokens, t.used, status == "completed" || status == "billing_error")
+	if t.tokens != nil && t.tokens.receipt != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		a.relay.settleTokens(ctx, t.tokens, t.used, t.usage != nil)
+		cancel()
+	}
 	t.terminal = status
 	delete(a.active, t.number)
 	switch status {
+	case "billing_error":
+		a.billingFailed = true
 	case "failed":
 		a.failed = true
 	case "incomplete":
@@ -184,7 +200,11 @@ func (a *realtimeTurns) finish(t *realtimeTurn, status string) {
 	case "cancelled":
 		a.cancelled = true
 	case "unknown":
-		a.anomaly()
+		if t.usage != nil {
+			a.unknown++
+		} else {
+			a.anomaly()
+		}
 	}
 	a.relay.Log.Info("realtime turn", "req", a.session.reqID, "turn", t.number, "status", status,
 		"first_event", t.first, "last_event", t.last, "items", t.items,
@@ -221,8 +241,22 @@ func (a *realtimeTurns) lookup(ev *realtimeEvent, id, item string) (*realtimeTur
 		owner = candidate
 		return true
 	}
-	if !match(a.items[item]) || !match(a.requests[ev.Error.Event]) {
+	if !match(a.items[item]) {
 		return nil, false
+	}
+	if presentJSON(ev.Error) {
+		var ref struct {
+			Event string `json:"event_id"`
+		}
+		_ = json.Unmarshal(ev.Error, &ref)
+		// An explicit error reference can belong to session.update or
+		// another client action. Never fall back to an unrelated turn.
+		if ref.Event != "" {
+			t := a.requests[ref.Event]
+			if t == nil || !match(t) {
+				return nil, false
+			}
+		}
 	}
 	for _, out := range ev.Response.Output {
 		if !match(a.items[out.ID]) {
@@ -255,7 +289,34 @@ func (a *realtimeTurns) accept(ctx context.Context, b []byte, upstream bool) str
 	}
 
 	a.mu.Lock()
+	cause := a.applyEvent(ctx, ev, b, upstream)
+	a.mu.Unlock()
+	if !upstream || cause != "" || a.pending == nil || a.pending.terminal != "settling" {
+		return cause
+	}
+	// Only the upstream reader can schedule or settle a completed turn.
+	// Its IDs are already marked terminal. A database wait must not block
+	// the other reader from processing a close or cancel.
+	t := a.pending
+	err := a.relay.chargeRealtimeTurn(ctx, a.session, t.number, *t.usage)
+	a.mu.Lock()
 	defer a.mu.Unlock()
+	switch {
+	case err == nil:
+		a.finish(t, "completed")
+		return ""
+	case a.session.pending != nil:
+		a.finish(t, "unknown")
+		return "billing_unknown"
+	default:
+		a.finish(t, "billing_error")
+		return "billing_insufficient"
+	}
+}
+
+// applyEvent runs with the association lock held. It never waits on a
+// financial transaction or writes to either socket.
+func (a *realtimeTurns) applyEvent(ctx context.Context, ev realtimeEvent, b []byte, upstream bool) string {
 	a.event++
 	if len(ev.Event) > rtMaxID || len(ev.Response.ID) > rtMaxID || len(ev.ResponseID) > rtMaxID || len(ev.ItemID) > rtMaxID || len(ev.Item.ID) > rtMaxID || len(ev.Response.Output) > rtMaxItems {
 		return "session_limit"
@@ -263,7 +324,12 @@ func (a *realtimeTurns) accept(ctx context.Context, b []byte, upstream bool) str
 	if !upstream && ev.Type == "response.create" {
 		t, cause := a.begin(ctx)
 		if t != nil && ev.Event != "" {
-			a.requests[ev.Event] = t
+			if _, reused := a.requests[ev.Event]; reused {
+				// A reused event ID can no longer establish a unique owner.
+				a.requests[ev.Event] = nil
+			} else {
+				a.requests[ev.Event] = t
+			}
 		}
 		return cause
 	}
@@ -286,6 +352,15 @@ func (a *realtimeTurns) accept(ctx context.Context, b []byte, upstream bool) str
 	}
 	t, unique := a.lookup(&ev, id, item)
 	if !unique {
+		if ev.Type == "response.done" {
+			// A later disconnect is not evidence of cancellation if a
+			// terminal was observed but its owner could not be proven.
+			for _, active := range a.active {
+				if id == "" || active.id == "" || active.id == id {
+					active.ambiguous = true
+				}
+			}
+		}
 		a.anomaly()
 		return ""
 	}
@@ -363,7 +438,7 @@ func (a *realtimeTurns) complete(t *realtimeTurn, ev realtimeEvent, b []byte) st
 	case "response.cancelled":
 		status = "cancelled"
 	}
-	if ev.Response.Details.Error != nil || ev.Response.Error != nil {
+	if presentJSON(ev.Error) || ev.Success != nil && !*ev.Success || ev.Response.Details.Error != nil || ev.Response.Error != nil {
 		status = "failed"
 	}
 	switch status {
@@ -375,11 +450,10 @@ func (a *realtimeTurns) complete(t *realtimeTurn, ev realtimeEvent, b []byte) st
 		}
 		t.output = u.TextOutput + u.AudioOutput
 		t.used = u.TextInput + u.AudioInput + t.output
-		if err := a.relay.chargeRealtimeTurn(a.session, u); err != nil {
-			a.finish(t, "billing_error")
-			return "billing_insufficient"
-		}
-		status = "completed"
+		t.usage = &u
+		t.terminal = "settling"
+		delete(a.active, t.number)
+		return ""
 	case "failed":
 		t.errors++
 	case "incomplete":
@@ -397,7 +471,7 @@ func (a *realtimeTurns) complete(t *realtimeTurn, ev realtimeEvent, b []byte) st
 func (a *realtimeTurns) close(cause string) (result, status string, code int) {
 	a.written(false)
 	for _, t := range a.active {
-		if t.cancels > 0 || strings.HasPrefix(cause, "client_") {
+		if !t.ambiguous && (t.cancels > 0 || strings.HasPrefix(cause, "client_")) {
 			a.finish(t, "cancelled")
 		} else {
 			a.finish(t, "unknown")
@@ -405,7 +479,9 @@ func (a *realtimeTurns) close(cause string) (result, status string, code int) {
 		t.finalize("canceled")
 	}
 	switch {
-	case cause == "billing_insufficient":
+	case a.session.pending != nil:
+		return "unknown", invocation.StatusUpstreamError, http.StatusServiceUnavailable
+	case a.billingFailed, cause == "billing_insufficient", cause == "quota_exhausted":
 		return "billing_error", invocation.StatusInsufficientBalance, http.StatusPaymentRequired
 	case cause == "turn_rate_limited", cause == "session_limit":
 		return "limited", invocation.StatusUpstreamError, http.StatusTooManyRequests
@@ -454,6 +530,21 @@ func (r *Relay) checkRealtimeRate(ctx context.Context, key *identity.APIKey, mod
 	if code := r.checkRealtimePolicy(key); code != 0 {
 		return code
 	}
+	if key.HasAnyQuotaLimit() {
+		// The handshake snapshot may predate a prior turn or period reset.
+		// The settlement UPDATE rechecks the limits atomically for races.
+		readCtx, cancel := context.WithTimeout(ctx, realtimeSettlementTimeout)
+		defer cancel()
+		var current identity.APIKey
+		if err := r.DB.WithContext(readCtx).
+			Select("quota_limit", "used_amount", "daily_quota_limit", "daily_quota_used", "weekly_quota_limit", "weekly_quota_used", "monthly_quota_limit", "monthly_quota_used", "last_reset_day", "last_reset_week", "last_reset_month").
+			Where("id = ? AND org_id = ?", key.ID, key.OrgID).Take(&current).Error; err != nil {
+			return http.StatusServiceUnavailable
+		}
+		if current.QuotaExhaustedAt(r.Now(), nil) {
+			return http.StatusPaymentRequired
+		}
+	}
 	if code, _, ok := r.keyWindow(ctx, key); !ok {
 		return code
 	}
@@ -494,7 +585,20 @@ func (t *realtimeTurn) finalize(delivery string) {
 	case "billing_error":
 		code = http.StatusPaymentRequired
 	}
-	t.trace.complete(attemptResult{terminal: t.terminal, delivery: delivery, committed: t.trace.row.Committed}, code, t.output, t.terminal == "completed" || t.terminal == "billing_error")
+	billingUnknown := t.terminal == "unknown" && t.usage != nil
+	if billingUnknown {
+		code = http.StatusServiceUnavailable
+	}
+	if billingUnknown || t.terminal == "billing_error" {
+		delivery = "none"
+		if t.trace.row.FirstWriteUs > 0 {
+			delivery = "partial"
+		}
+	}
+	t.trace.complete(attemptResult{terminal: t.terminal, delivery: delivery, committed: t.trace.row.Committed}, code, t.output, t.usage != nil)
+	if billingUnknown || t.terminal == "billing_error" {
+		t.trace.row.ErrorFamily = "billing"
+	}
 	t.release()
 	t.release = nil
 	t.trace.release()

@@ -145,7 +145,7 @@ func imageTask(obj map[string]json.RawMessage) (id string, failed bool) {
 // Validate before committing any headers. Keep the original bytes and
 // extensions when no conversion/filtering is necessary, including native
 // responses. A partial batch never returns to the dispatch loop.
-func classifyImages(raw []byte, want int, native bool, now time.Time) imageDelivery {
+func classifyImages(raw []byte, want int, native bool, now time.Time, format string) imageDelivery {
 	bad := imageDelivery{state: "image_invalid"}
 	var obj, output, dataObject map[string]json.RawMessage
 	if want < 1 || json.Unmarshal(raw, &obj) != nil || obj == nil {
@@ -198,12 +198,12 @@ func classifyImages(raw []byte, want int, native bool, now time.Time) imageDeliv
 		}
 		ref, b64 := rawString(asset, "url"), rawString(asset, "b64_json")
 		switch {
-		case ref != "" && b64 == "":
+		case ref != "" && b64 == "" && format != "b64_json":
 			if !validMediaURL(ref) {
 				continue
 			}
 			references++
-		case b64 != "" && ref == "":
+		case b64 != "" && ref == "" && format != "url":
 			if !validImageBase64(b64, rawString(asset, "mime_type")) {
 				continue
 			}
@@ -227,7 +227,7 @@ func classifyImages(raw []byte, want int, native bool, now time.Time) imageDeliv
 			}
 			raw, _ = json.Marshal(obj)
 		}
-	} else if candidates := obj["candidates"]; presentJSON(candidates) {
+	} else if candidates := obj["candidates"]; presentJSON(candidates) && format != "url" {
 		var list []json.RawMessage
 		if json.Unmarshal(candidates, &list) != nil {
 			return bad
@@ -257,17 +257,22 @@ func classifyImages(raw []byte, want int, native bool, now time.Time) imageDeliv
 	return imageDelivery{state: state, count: count, refs: references, raw: raw}
 }
 
-func (r *Relay) deliverImages(c *gin.Context, inv *invocation.Invocation, holdID uint64, finish func(string, int, string), raw []byte, want int) imageDelivery {
+func (r *Relay) deliverImages(c *gin.Context, inv *invocation.Invocation, holdID uint64, finish func(string, int, string), raw []byte, want int, format string) imageDelivery {
 	path := c.Request.URL.Path
 	native := path != "/v1/images/generations" && path != "/v1/images/edits" && path != "/v1/images/variations"
-	result := classifyImages(raw, want, native, r.Now())
+	result := classifyImages(raw, want, native, r.Now(), strings.ToLower(format))
+	attempt := c.MustGet(forwardKey).(*forwardAttempt)
 	if result.count > 0 {
+		if result.state == "partial" {
+			attempt.delivery = "partial"
+		}
 		inv.UsageSource = invocation.UsageSourceUpstream
 		c.Header("X-LAIAI-Delivery", result.state)
 		c.Header("X-LAIAI-Image-References", strconv.Itoa(result.refs))
 		c.Data(http.StatusOK, "application/json", result.raw)
 		return result
 	}
+	attempt.delivery = "none"
 	r.release(holdID)
 	inv.UpstreamErrorCode = result.state
 	code := http.StatusBadGateway

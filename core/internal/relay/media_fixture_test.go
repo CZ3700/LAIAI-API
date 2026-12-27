@@ -29,7 +29,7 @@ const mediaTestKey = "sk-laiai-test-only-media"
 const mediaTestDDL = `
 CREATE TABLE organizations(id INTEGER PRIMARY KEY, status INTEGER, group_name TEXT, credit_shards INTEGER);
 INSERT INTO organizations VALUES(1,1,'default',1);
-CREATE TABLE api_keys(id INTEGER PRIMARY KEY,org_id INTEGER,user_id INTEGER,status INTEGER,key_hash TEXT,tpm_limit INTEGER DEFAULT 0,used_amount NUMERIC DEFAULT 0,
+CREATE TABLE api_keys(id INTEGER PRIMARY KEY,org_id INTEGER,user_id INTEGER,status INTEGER,key_hash TEXT,tpm_limit INTEGER DEFAULT 0,quota_limit NUMERIC DEFAULT 0,used_amount NUMERIC DEFAULT 0,
  daily_quota_limit NUMERIC DEFAULT -1,weekly_quota_limit NUMERIC DEFAULT -1,monthly_quota_limit NUMERIC DEFAULT -1,
  daily_quota_used NUMERIC DEFAULT 0,weekly_quota_used NUMERIC DEFAULT 0,monthly_quota_used NUMERIC DEFAULT 0,
  last_reset_day TEXT,last_reset_week TEXT,last_reset_month TEXT,last_used_at DATETIME,updated_at DATETIME);
@@ -38,8 +38,8 @@ CREATE TABLE org_members(id INTEGER PRIMARY KEY,user_id INTEGER,org_id INTEGER);
 CREATE TABLE ext_settings(name TEXT,value TEXT);
 CREATE TABLE channels(id INTEGER PRIMARY KEY, name TEXT, provider TEXT, base_url TEXT, credential_enc TEXT, models TEXT,
  weight INTEGER DEFAULT 1, priority INTEGER DEFAULT 0, status INTEGER DEFAULT 1, model_mapping TEXT,
- strict_response INTEGER DEFAULT 1, config_json TEXT,suggest_disable_reason TEXT);
-CREATE TABLE channel_credentials(id INTEGER PRIMARY KEY, channel_id INTEGER);
+ owner_org_id INTEGER DEFAULT 0, strict_response INTEGER DEFAULT 1, config_json TEXT,suggest_disable_reason TEXT);
+CREATE TABLE channel_credentials(id INTEGER PRIMARY KEY, channel_id INTEGER, status INTEGER DEFAULT 1, credential_enc TEXT);
 CREATE TABLE model_prices(id INTEGER PRIMARY KEY,model TEXT,input_usd_per_1m NUMERIC, output_usd_per_1m NUMERIC,
  image_usd NUMERIC,tts_usd_per_1k_chars NUMERIC, transcription_usd_per_call NUMERIC,audio_input_usd_per_1m NUMERIC,audio_output_usd_per_1m NUMERIC);
 INSERT INTO model_prices VALUES(1,'alias',1,2,0.04,0.015,0.006,5,10);

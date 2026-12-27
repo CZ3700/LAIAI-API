@@ -552,3 +552,128 @@ func testM12Payloads(t *testing.T) {
 		g.checkCost(t, "0")
 	})
 }
+
+func TestM12SpeechTextMatchesCharge(t *testing.T) {
+	for _, tc := range []struct{ name, fields, want string }{
+		{"nested", `"req_params":{"text":" 你好 x"}`, " 你好 x"},
+		{"alias", `"prompt":" 你好 x"`, " 你好 x"},
+		{"speaker", `"input":" 你好 x","req_params":{"speaker":"demo"}`, " 你好 x"},
+		{"same", `"input":" 你好 x","req_params":{"text":" 你好 x"}`, " 你好 x"},
+		{"conflict", `"input":"x","req_params":{"text":" 你好 x"}`, ""},
+		{"conflicting_aliases", `"prompt":"y","input":"x"`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			g := newMediaGateway(t, "openai", "fixture-tts", "{}", func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				var req struct {
+					Params struct{ Text, Speaker string } `json:"req_params"`
+				}
+				if json.NewDecoder(r.Body).Decode(&req) != nil || req.Params.Text != tc.want || tc.name == "speaker" && req.Params.Speaker != "demo" {
+					t.Error("outbound text or speaker changed")
+				}
+				w.Header().Set("Content-Type", "audio/mpeg")
+				_, _ = w.Write(silentFrames(1))
+			})
+			g.audioRule(t, "volcengine_tts")
+			resp := g.post(t, t.Context(), mediaSpeechPath, "application/json", []byte(`{"model":"alias",`+tc.fields+"}"))
+			_, _ = io.Copy(io.Discard, resp.Body)
+			if tc.want == "" {
+				if resp.StatusCode != 400 || calls.Load() != 0 {
+					t.Fatalf("ambiguous text status=%d calls=%d", resp.StatusCode, calls.Load())
+				}
+				g.checkCost(t, "0")
+			} else {
+				if resp.StatusCode != 200 || calls.Load() != 1 {
+					t.Fatalf("known text status=%d calls=%d", resp.StatusCode, calls.Load())
+				}
+				g.checkCost(t, "0.000075")
+			}
+		})
+	}
+}
+
+func TestM12InvalidSpeechMedia(t *testing.T) {
+	for _, tc := range []struct{ name, path, ct, body string }{
+		{"json", mediaSpeechPath, "application/json", `{"success":false,"code":0,"data":"%s"}`},
+		{"events", mediaSpeechPath, "text/event-stream", "data: {\"success\":false,\"data\":\"%s\"}\n\ndata: [DONE]\n\n"},
+		{"cancelled", mediaSpeechPath, "text/event-stream", "data: {\"status\":\"cancelled\",\"data\":\"%s\"}\n\ndata: [DONE]\n\n"},
+		{"native-junk", nativeSpeechPath, "text/event-stream", "data: {\"data\":\"%s\"}\n\ndata: [DONE]\n\n"},
+		{"native-buffered", nativeSpeechPath, "application/json", `{"code":0,"data":"%s"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			media := silentFrames(1)
+			if tc.path == nativeSpeechPath {
+				media = []byte("not a valid frame")
+			}
+			g := newMediaGateway(t, "openai", "fixture-tts", speechGrant("sse"), func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.ct)
+				_, _ = fmt.Fprintf(w, tc.body, base64.StdEncoding.EncodeToString(media))
+			})
+			g.audioRule(t, "volcengine_tts")
+			resp := g.post(t, t.Context(), tc.path, "application/json", []byte(mediaSpeechBody))
+			got, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != 502 || bytes.Contains(got, []byte("[DONE]")) {
+				t.Errorf("invalid media escaped status=%d", resp.StatusCode)
+			}
+			g.checkCost(t, "0")
+		})
+	}
+}
+
+func TestM12WAVChunks(t *testing.T) {
+	for _, name := range []string{"ancillary", "truncated", "no-data", "no-fmt", "zero-align", "missing-padding"} {
+		t.Run(name, func(t *testing.T) {
+			media := sampleWAV()
+			switch name {
+			case "ancillary", "missing-padding":
+				junk := []byte("JUNK\x01\x00\x00\x00z\x00")
+				if name == "missing-padding" {
+					junk = junk[:9]
+				}
+				media = append(media[:36:36], append(junk, media[36:]...)...)
+				binary.LittleEndian.PutUint32(media[4:], uint32(len(media)-8))
+			case "truncated":
+				binary.LittleEndian.PutUint32(media[40:], 192)
+			case "no-data":
+				copy(media[36:], "JUNK")
+			case "no-fmt":
+				copy(media[12:], "JUNK")
+			case "zero-align":
+				binary.LittleEndian.PutUint16(media[32:], 0)
+			}
+			g := newMediaGateway(t, "openai", "fixture-tts", speechGrant("wav"), func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "audio/wav")
+				_, _ = w.Write(media)
+			})
+			resp := g.post(t, t.Context(), mediaSpeechPath, "application/json", []byte(`{"model":"alias","input":"ok","response_format":"wav"}`))
+			got, _ := io.ReadAll(resp.Body)
+			if name == "ancillary" {
+				if resp.StatusCode != 200 || !bytes.Equal(got, media) {
+					t.Error("valid padded ancillary chunk lost")
+				}
+				g.checkCost(t, "0.00003")
+				return
+			}
+			if resp.StatusCode != 502 {
+				t.Errorf("invalid audio status=%d", resp.StatusCode)
+			}
+			g.checkCost(t, "0")
+		})
+	}
+}
+
+func TestM12NativeCodec(t *testing.T) {
+	split := base64.StdEncoding.EncodeToString(sampleWAV())
+	reply := fmt.Sprintf("data: {\"data\":%q}\n\ndata: {\"data\":%q}\n\ndata: [DONE]\n\n", split[:11], split[11:])
+	g := newMediaGateway(t, "openai", "fixture-tts", speechGrant("sse"), func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, reply)
+	})
+	resp := g.post(t, t.Context(), nativeSpeechPath, "application/json", []byte(`{"model":"alias","req_params":{"text":"ok","audio_params":{"format":"wav"}}}`))
+	got, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 || string(got) != reply {
+		t.Fatalf("native WAV not preserved status=%d", resp.StatusCode)
+	}
+	g.checkCost(t, "0.00003")
+}
