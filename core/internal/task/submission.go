@@ -542,6 +542,8 @@ func (s *Service) rejectSubmit(t *Task, observedID string, cause *UpstreamReject
 			return errUnavailable
 		}
 		t.owned = false
+	} else if err := s.recordLegacyRejection(t); err != nil {
+		return errUnavailable
 	}
 	s.settleFailure(t, "submit rejected: "+cause.Message, true)
 	if t.transitionErr != nil {

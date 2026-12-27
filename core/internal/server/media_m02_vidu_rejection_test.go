@@ -102,29 +102,43 @@ func TestM02ViduAmbiguousReceipt(t *testing.T) {
 }
 
 func TestM02ViduRejectedRestart(t *testing.T) {
-	var calls atomic.Int32
-	r := reviewRig(t, func(w http.ResponseWriter, req *http.Request) {
-		calls.Add(1)
-		fmt.Fprint(w, `{"task_id":"retained","state":"failed","err_code":"invalid_input"}`)
-	})
-	setupMediaProvider(t, r, "vidu")
-	mediaSQL(t, r.db, "ALTER TABLE ledger_holds ADD CONSTRAINT block_refund CHECK (status<>2)")
-	w, _ := createMedia(r, "outage", mediaBody)
-	if w.Code != 503 {
-		t.Fatalf("cannot confirm the rejected task's refund: %d", w.Code)
-	}
-	var id string
-	if err := r.peer.Raw(`SELECT t.task_id FROM tasks t JOIN task_steps s USING(task_id) JOIN ledger_holds h ON t.hold_id=h.id JOIN api_keys k ON t.api_key_id=k.id
-    WHERE h.status=0 AND k.used_amount=t.hold_amount_usd AND s.confirmation='rejected' AND s.observed_id='retained'`).Scan(&id).Error; err != nil || id == "" {
-		t.Fatalf("rejection not durable: %v", err)
-	}
-	mediaSQL(t, r.db, "ALTER TABLE ledger_holds DROP CONSTRAINT block_refund")
-	worker := mediaServer(t, r.peer, "worker")
-	worker.srv.taskService.PollOnce(t.Context())
-	assertTerminal(t, r, id, "failed")
-	var refunded bool
-	if err := r.db.Raw(`SELECT h.status=2 AND k.used_amount=0 FROM tasks t JOIN ledger_holds h ON t.hold_id=h.id JOIN api_keys k ON t.api_key_id=k.id WHERE t.task_id=?`, id).Scan(&refunded).Error; err != nil || !refunded || calls.Load() != 1 {
-		t.Fatalf("recovery refunded=%v calls=%d err=%v", refunded, calls.Load(), err)
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			var calls atomic.Int32
+			r := reviewRig(t, func(w http.ResponseWriter, req *http.Request) {
+				calls.Add(1)
+				fmt.Fprint(w, `{"task_id":"retained","state":"failed","err_code":"invalid_input"}`)
+			})
+			setupMediaProvider(t, r, "vidu")
+			key := "outage"
+			if version == 1 {
+				key = ""
+				delete(r.policy, "org_ids")
+				r.configure(t)
+			}
+			mediaSQL(t, r.db, "ALTER TABLE ledger_holds ADD CONSTRAINT block_refund CHECK (status<>2)")
+			w, _ := createMedia(r, key, mediaBody)
+			if w.Code != 503 {
+				t.Fatalf("cannot confirm the rejected task's refund: %d", w.Code)
+			}
+			var id string
+			if err := r.peer.Raw(`SELECT t.task_id FROM tasks t LEFT JOIN task_steps s USING(task_id) JOIN ledger_holds h ON t.hold_id=h.id JOIN api_keys k ON t.api_key_id=k.id
+    WHERE h.status=0 AND k.used_amount=t.hold_amount_usd AND (s.confirmation IS NULL OR s.confirmation='rejected')
+      AND COALESCE(s.observed_id,t.request_meta_json::jsonb->>'rejected_submission_id')='retained'`).Scan(&id).Error; err != nil || id == "" {
+				t.Fatalf("rejection not durable: %v", err)
+			}
+			mediaSQL(t, r.db, "ALTER TABLE ledger_holds DROP CONSTRAINT block_refund")
+			worker := mediaServer(t, r.peer, "worker")
+			worker.srv.taskService.PollOnce(t.Context())
+			if version == 2 {
+				assertTerminal(t, r, id, "failed")
+			}
+			var refunded bool
+			if err := r.db.Raw(`SELECT h.status=2 AND k.used_amount=0 AND t.status='failed' FROM tasks t JOIN ledger_holds h ON t.hold_id=h.id JOIN api_keys k ON t.api_key_id=k.id WHERE t.task_id=?`, id).Scan(&refunded).Error; err != nil || !refunded || calls.Load() != 1 {
+				t.Fatalf("recovery refunded=%v calls=%d err=%v", refunded, calls.Load(), err)
+			}
+
+		})
 	}
 }
 
@@ -185,5 +199,36 @@ func TestM08RejectedEnhancementRestart(t *testing.T) {
 	assertTerminal(t, r.mediaRig, id, "failed")
 	if calls.Load() != 1 || r.stage1.Load() != 1 {
 		t.Fatalf("replayed generation: drafts=%d enhancements=%d", r.stage1.Load(), calls.Load())
+	}
+}
+
+func TestM02LegacyRefusalBlocksLateBinding(t *testing.T) {
+	r := reviewRig(t, func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(400)
+		fmt.Fprint(w, `{"error":{"message":"invalid input"}}`)
+	})
+	delete(r.policy, "org_ids")
+	r.configure(t)
+	mediaSQL(t, r.db, "ALTER TABLE ledger_holds ADD CONSTRAINT block_legacy_refund CHECK(status<>2)")
+	w, _ := createMedia(r, "", mediaBody)
+	if w.Code != 503 {
+		t.Fatalf("refund rollback: %d", w.Code)
+	}
+	var id string
+	if err := r.peer.Raw("SELECT task_id FROM tasks WHERE workflow_version=1").Scan(&id).Error; err != nil || id == "" {
+		t.Fatalf("missing legacy task: %v", err)
+	}
+	path, body := reviewCallback(t, r, true, id, "contradiction")
+	w, _ = mediaReq(r.other, "POST", path, "", body, nil)
+	if w.Code != 409 {
+		t.Fatalf("rejected intent accepted a later binding: %d", w.Code)
+	}
+	mediaSQL(t, r.db, "ALTER TABLE ledger_holds DROP CONSTRAINT block_legacy_refund")
+	r.other.srv.taskService.PollOnce(t.Context())
+	var settled bool
+	if err := r.db.Raw(`SELECT t.status='failed' AND t.upstream_task_id='' AND h.status=2 AND k.used_amount=0
+    AND NOT EXISTS(SELECT 1 FROM task_remote_owners WHERE task_id=t.task_id)
+    FROM tasks t JOIN api_keys k ON t.api_key_id=k.id JOIN ledger_holds h ON t.hold_id=h.id WHERE t.task_id=?`, id).Scan(&settled).Error; err != nil || !settled {
+		t.Fatalf("unbound refusal was not recovered: %v", err)
 	}
 }

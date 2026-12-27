@@ -1691,17 +1691,8 @@ func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, up
 		updates := map[string]any{"status": targetStatus, "fail_reason": reason, "finished_at": now}
 		if t.terminalReason == submitRejected {
 			query = query.Where("upstream_task_id=''")
-			if r == nil && t.rejectedID != "" {
-				// Legacy jobs have no task_steps. Preserve the rejected receipt
-				// privately without claiming a remote owner or racing a callback.
-				m := parseTaskRequestMeta(t.RequestMetaJSON)
-				m.RejectedSubmissionID = t.rejectedID
-				raw, err := json.Marshal(m)
-				if err != nil {
-					return err
-				}
+			if r == nil {
 				query = query.Where("request_meta_json=?", t.RequestMetaJSON)
-				updates["request_meta_json"] = string(raw)
 			}
 		}
 		res := query.Updates(updates)
@@ -1858,10 +1849,19 @@ func (s *Service) sweepTimedOut() {
 	if s.DB.Dialector.Name() == "postgres" {
 		legacy = legacy.Where("workflow_version=1").Session(&gorm.Session{})
 	}
-	if err := legacy.Where("status IN ? AND upstream_task_id = '' AND submitted_at < ?",
-		[]string{StatusQueued, StatusRunning}, bindCutoff).Limit(100).Find(&unbound).Error; err == nil {
+	// A rejected receipt needs no binding timeout. Filter by marker only
+	// among unbound legacy rows, then verify the decoded evidence before
+	// releasing a hold. A coincidental substring must not cause a refund.
+	if err := legacy.Where(`status IN ? AND upstream_task_id='' AND (submitted_at < ? OR request_meta_json LIKE ?)`,
+		[]string{StatusQueued, StatusRunning}, bindCutoff, `%"rejected_submission_id"%`).Limit(100).Find(&unbound).Error; err == nil {
 		for i := range unbound {
-			s.settleFailure(&unbound[i], fmt.Sprintf("callback bind timeout (%s): upstream task id not received", bindTimeout), false)
+			t := &unbound[i]
+			if parseTaskRequestMeta(t.RequestMetaJSON).RejectedSubmissionID != nil {
+				t.terminalReason = submitRejected
+				s.settleFailure(t, submitRejected, false)
+			} else if t.SubmittedAt.Before(bindCutoff) {
+				s.settleFailure(t, fmt.Sprintf("callback bind timeout (%s): upstream task id not received", bindTimeout), false)
+			}
 		}
 	}
 

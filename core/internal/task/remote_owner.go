@@ -216,6 +216,43 @@ func (s *Service) duplicateTask(t *Task, id string, marked bool, cause error) *T
 	return owner
 }
 
+// A legacy refusal must outlive a failed refund, even when the vendor
+// supplied no ID. The pointer distinguishes an omitted ID in a definitive
+// refusal from an ordinary unbound submission. Never displace a verified
+// owner awaiting local backfill.
+func (s *Service) recordLegacyRejection(t *Task) error {
+	var updated string
+	err := s.DB.Transaction(func(tx *gorm.DB) error {
+		current, err := lockLegacyTask(tx, t)
+		if err != nil {
+			return err
+		}
+		if current.WorkflowVersion == 2 || current.UpstreamTaskID != "" || current.RequestMetaJSON != t.RequestMetaJSON {
+			return errStaleRun
+		}
+		if tx.Dialector.Name() == "postgres" {
+			var owners int64
+			if err := tx.Model(&taskRemoteOwner{}).Where("task_id=? AND stage=1", t.TaskID).Count(&owners).Error; err != nil {
+				return err
+			}
+			if owners != 0 {
+				return errRemoteConflict
+			}
+		}
+		m := parseTaskRequestMeta(current.RequestMetaJSON)
+		m.RejectedSubmissionID = &t.rejectedID
+		if err := saveLegacyTaskMeta(tx, current, m); err != nil {
+			return err
+		}
+		updated = current.RequestMetaJSON
+		return nil
+	})
+	if err == nil {
+		t.RequestMetaJSON = updated
+	}
+	return err
+}
+
 // bindLegacy is the only v1 binding write, including callbacks. Lock and
 // re-read first so an early callback cannot be overwritten by a late POST.
 func (s *Service) bindLegacy(ctx context.Context, t *Task, id, detail string, callback bool) error {
@@ -225,7 +262,8 @@ func (s *Service) bindLegacy(ctx context.Context, t *Task, id, detail string, ca
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND task_id=?", t.ID, t.TaskID).Take(&current).Error; err != nil {
 			return err
 		}
-		if parseTaskRequestMeta(current.RequestMetaJSON).ConflictHash != "" || current.WorkflowVersion == 2 || current.ChannelID != t.ChannelID || current.ChannelConfigID != t.ChannelConfigID || current.CredentialID != t.CredentialID || current.Provider != t.Provider {
+		meta := parseTaskRequestMeta(current.RequestMetaJSON)
+		if meta.RejectedSubmissionID != nil || meta.ConflictHash != "" || current.WorkflowVersion == 2 || current.ChannelID != t.ChannelID || current.ChannelConfigID != t.ChannelConfigID || current.CredentialID != t.CredentialID || current.Provider != t.Provider {
 			return errRemoteConflict
 		}
 		if current.UpstreamTaskID != "" {
@@ -245,7 +283,6 @@ func (s *Service) bindLegacy(ctx context.Context, t *Task, id, detail string, ca
 		if err := s.claimRemote(tx, &current, key); err != nil {
 			return err
 		}
-		meta := parseTaskRequestMeta(current.RequestMetaJSON)
 		meta.AccountScope, meta.AwaitingCallbackBind = scope, false
 		if callback {
 			meta.CallbackBoundAt = s.Now().Unix()

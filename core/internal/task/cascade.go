@@ -61,7 +61,7 @@ type taskRequestMeta struct {
 	RequestHash           string           `json:"request_hash,omitempty"`
 	AccountScope          string           `json:"account_scope,omitempty"`
 	LegacyRouteEnc        string           `json:"legacy_route_enc,omitempty"`
-	RejectedSubmissionID  string           `json:"rejected_submission_id,omitempty"`
+	RejectedSubmissionID  *string          `json:"rejected_submission_id,omitempty"`
 	ConflictHash          string           `json:"conflict_hash,omitempty"`
 	DurationSource        string           `json:"duration_source,omitempty"`
 	AdapterVersion        string           `json:"adapter_version,omitempty"`
@@ -700,7 +700,7 @@ func (s *Service) pollCascadeTask(
 					Updates(map[string]any{"status": StatusRunning, "started_at": now}).Error
 				t.Status = StatusRunning
 			}
-			if err := saveLegacyCascade(s.DB.WithContext(ctx), t, meta); err != nil {
+			if err := saveLegacyTaskMeta(s.DB.WithContext(ctx), t, meta); err != nil {
 				return
 			}
 			s.submitCascadeStage2(ctx, t, meta)

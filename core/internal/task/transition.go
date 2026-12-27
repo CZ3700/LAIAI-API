@@ -34,7 +34,7 @@ type taskVendorEvent struct {
 func (s *Service) terminalGuard(tx *gorm.DB, t *Task) (*taskRun, error) {
 	if t.WorkflowVersion != 2 {
 		if parseTaskRequestMeta(t.RequestMetaJSON).Cascade != nil {
-			current, err := lockLegacyCascade(tx, t)
+			current, err := lockLegacyTask(tx, t)
 			if err != nil {
 				return nil, err
 			}
