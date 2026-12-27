@@ -71,6 +71,8 @@ const realtimeSettlementTimeout = 500 * time.Millisecond
 var errRealtimeQuota = errors.New("realtime: quota exhausted")
 
 type pendingRealtimeSettlement struct {
+	Stage       string          `json:"stage"`
+	Cause       string          `json:"cause"`
 	Turn        int             `json:"turn"`
 	Sequence    int             `json:"sequence"`
 	TextIn      int64           `json:"text_in"`
@@ -450,29 +452,37 @@ func (r *Relay) chargeRealtimeTurn(parent context.Context, sess *realtimeSession
 	idem := "rt:" + sess.reqID + ":" + itoa(sess.seq)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), realtimeSettlementTimeout)
 	defer cancel()
+	stage := "begin"
+	var receipt *ledger.Hold
 	err := r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Lock first, charge only after the idempotency check. A replay may
 		// arrive after the original charge exhausted the key's allowance.
+		stage = "key_lock"
 		exists, err := identity.LockKeyQuotaForOrg(tx, sess.orgID, sess.keyID)
 		if err != nil {
 			return err
 		}
+		stage = "hold"
 		h, already, err := ledger.CreateHoldSharded(tx, sess.orgID, ledger.AccountUserCredit, sess.reqID, ledger.HoldInput{
 			IdempotencyKey: idem, Amount: cost, RefType: "realtime", RefID: sess.reqID,
 		})
 		if err != nil {
 			return err
 		}
+		stage = "account"
 		if err := checkCreditAccount(tx, sess.orgID, h.AccountID); err != nil {
 			return err
 		}
 		if already {
+			stage = "replay"
 			if h.Status != ledger.HoldCaptured || !h.CapturedAmount.Equal(cost) || h.RefType != "realtime" || h.RefID != sess.reqID {
 				return errors.New("realtime: inconsistent prior settlement")
 			}
 			// A replay cannot consume either the balance or key quota twice.
+			stage, receipt = "commit", h
 			return nil
 		}
+		stage = "quota"
 		if !exists {
 			return identity.ErrKeyInvalid
 		}
@@ -485,21 +495,52 @@ func (r *Relay) chargeRealtimeTurn(parent context.Context, sess *realtimeSession
 		if !ok {
 			return errRealtimeQuota
 		}
-		_, err = ledger.SettleHoldExact(tx, h.ID, cost, "realtime", sess.reqID, "realtime turn "+itoa(sess.seq))
-		return err
+		stage = "capture"
+		if _, err = ledger.SettleHoldExact(tx, h.ID, cost, "realtime", sess.reqID, "realtime turn "+itoa(sess.seq)); err != nil {
+			return err
+		}
+		stage, receipt = "commit", h
+		return nil
 	})
+	cause := "storage"
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		cause = "timeout"
+	}
+	if err != nil && receipt != nil && r.confirmRealtimeCommit(parent, sess, receipt, idem, cost) {
+		err = nil
+	}
 	if err == nil {
 		sess.cost = sess.cost.Add(cost)
 	} else if !errors.Is(err, ledger.ErrInsufficientBalance) && !errors.Is(err, errRealtimeQuota) {
 		sess.pending = &pendingRealtimeSettlement{
+			Stage: stage, Cause: cause,
 			Turn: turn, Sequence: sess.seq, ExpectedUSD: cost,
 			TextIn: u.TextInput, TextOut: u.TextOutput, AudioIn: u.AudioInput, AudioOut: u.AudioOutput, Cached: u.CachedInput,
 		}
 		r.Log.Warn("realtime settlement pending reconciliation", "req", sess.reqID, "turn", turn, "sequence", sess.seq,
+			"stage", stage, "cause", cause,
 			"text_in", u.TextInput, "text_out", u.TextOutput, "audio_in", u.AudioInput, "audio_out", u.AudioOutput, "cached", u.CachedInput,
 			"expected_usd", cost.String())
 	}
 	return err
+}
+
+// The transaction body finished but its COMMIT reply was lost. Only the
+// original hold and matching capture entry on the primary are affirmative
+// evidence. Failure to read them is never permission to send or charge again.
+func (r *Relay) confirmRealtimeCommit(parent context.Context, sess *realtimeSession, h *ledger.Hold, idem string, cost decimal.Decimal) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 100*time.Millisecond)
+	defer cancel()
+	var n int64
+	err := r.DB.WithContext(ctx).Table("ledger_holds AS h").
+		Joins("JOIN ledger_accounts AS a ON a.id=h.account_id").
+		Joins("JOIN ledger_journal AS j ON j.hold_id=h.id AND j.account_id=a.id AND j.ref_type=h.ref_type AND j.ref_id=h.ref_id").
+		Where("a.org_id=? AND a.type=? AND a.id=?", sess.orgID, ledger.AccountUserCredit, h.AccountID).
+		Where("h.id=? AND h.idempotency_key=? AND h.ref_type='realtime' AND h.ref_id=?", h.ID, idem, sess.reqID).
+		Where("h.status=? AND h.amount=? AND h.captured_amount=?", ledger.HoldCaptured, cost, cost).
+		Where("j.idempotency_key=? AND j.kind=? AND j.delta=?", "capture:"+strconv.FormatUint(h.ID, 10), ledger.KindCapture, cost.Neg()).
+		Count(&n).Error
+	return err == nil && n == 1
 }
 
 // A count of zero is a report. Null, duplicate or malformed counts must

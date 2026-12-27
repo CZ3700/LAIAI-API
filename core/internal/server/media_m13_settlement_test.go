@@ -126,6 +126,9 @@ func TestM13PendingSettlement(t *testing.T) {
 	if !strings.Contains(inv.ResponseContent, `"pending_settlement"`) || !strings.Contains(inv.ResponseContent, `"turn":1`) || !strings.Contains(inv.ResponseContent, `"sequence":1`) || strings.Contains(inv.ResponseContent, "private-") || strings.Contains(inv.ResponseContent, r.key) {
 		t.Error("missing numeric reconciliation details or unsafe content")
 	}
+	if !strings.Contains(inv.ResponseContent, `"stage":"key_lock"`) || !strings.Contains(inv.ResponseContent, `"cause":"timeout"`) {
+		t.Error("missing bounded lock timeout classification")
+	}
 	if len(turns) != 1 || turns[0].Terminal != "unknown" || turns[0].StatusCode != 503 || turns[0].ErrorFamily != "billing" || !turns[0].UsagePresent || turns[0].OutputTokens != 11000 || turns[0].ReleasedUs == 0 {
 		t.Errorf("attempts=%+v", turns)
 	}

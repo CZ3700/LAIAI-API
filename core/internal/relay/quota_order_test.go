@@ -88,3 +88,51 @@ func TestM13SettlementRollback(t *testing.T) {
 		})
 	}
 }
+
+func TestM13CommitReadback(t *testing.T) {
+	g := rtPeers(t)
+	s, err := fixtureRealtimeCharge(t, g, "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hold ledger.Hold
+	if err := g.DB.Where("ref_type='realtime'").Take(&hold).Error; err != nil {
+		t.Fatal(err)
+	}
+	ok := func() bool {
+		return g.confirmRealtimeCommit(t.Context(), s, &hold, "rt:first:1", decimal.RequireFromString("0.125"))
+	}
+	if !ok() {
+		t.Fatal("valid receipt rejected")
+	}
+	for _, fault := range []string{
+		"UPDATE ledger_journal SET delta=-0.25 WHERE ref_type='realtime'",
+		"UPDATE ledger_journal SET ref_id='other' WHERE ref_type='realtime'",
+		"UPDATE ledger_journal SET idempotency_key='other' WHERE ref_type='realtime'",
+		"DELETE FROM ledger_journal WHERE ref_type='realtime'",
+		"UPDATE ledger_holds SET status=0 WHERE ref_type='realtime'",
+		"UPDATE ledger_holds SET idempotency_key='rt:first:2' WHERE ref_type='realtime'",
+		"UPDATE ledger_holds SET captured_amount=0.10 WHERE ref_type='realtime'",
+		"UPDATE ledger_accounts SET org_id=2",
+	} {
+		if err := g.DB.Exec("SAVEPOINT disturb").Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := g.DB.Exec(fault).Error; err != nil {
+			t.Fatal(err)
+		}
+		if ok() {
+			t.Errorf("accepted contradictory state: %s", fault)
+		}
+		if err := g.DB.Exec("ROLLBACK TO disturb").Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := g.DB.Exec("RELEASE disturb").Error; err != nil {
+			t.Fatal(err)
+		}
+		if !ok() {
+			t.Fatal("proof did not recover after fixture rollback")
+		}
+	}
+	g.checkCost(t, "0.125")
+}
