@@ -1,0 +1,133 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// Compiled as a test overlay ONLY by capacity.py. Never run on a shared server.
+// Keep the application independent of the dedicated observer pool.
+func TestR14CapacityBoundary(t *testing.T) {
+	cfg, err := pgx.ParseConfig(os.Getenv("LAIAI_PG_TEST_DSN"))
+	if err != nil {
+		t.Fatal("private connection configuration")
+	}
+	work, err := os.Getwd()
+	root := filepath.Clean(filepath.Join(work, "../../.."))
+	if err != nil || !strings.HasPrefix(filepath.Base(root), "pgr14-") ||
+		cfg.Host != filepath.Join(root, "sock") || len(cfg.Fallbacks) != 0 ||
+		cfg.User != "cutover" || cfg.Database != "postgres" || cfg.Port != 55432 {
+		t.Fatal("refuse outside disposable cluster")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	observer, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal("missing observer")
+	}
+	defer observer.Close(ctx)
+	var local bool
+	if err := observer.QueryRow(ctx, `SELECT current_setting('data_directory')=$1 AND
+        current_setting('max_connections')='16' AND current_setting('listen_addresses')=''
+        AND inet_server_addr() IS NULL`, filepath.Join(root, "pg")).Scan(&local); err != nil || !local {
+		t.Fatal("refuse nonfixture database")
+	}
+
+	var calls atomic.Int32
+	type overload struct {
+		Busy  int
+		State string
+	}
+	done := make(chan overload, 1)
+	disconnect := make(chan func(), 1)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if calls.Add(1) != 1 {
+			w.WriteHeader(500)
+			return
+		}
+		(<-disconnect)()
+		held := make([]*pgx.Conn, 0, 16)
+		outcome := overload{}
+		for len(held) < 16 {
+			c, e := pgx.ConnectConfig(ctx, cfg)
+			if e != nil {
+				var p *pgconn.PgError
+				if errors.As(e, &p) {
+					outcome.State = p.Code
+				}
+				break
+			}
+			held = append(held, c)
+		}
+		outcome.Busy = len(held)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"reply","object":"chat.completion","model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"delivered"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500}}`)
+		w.(http.Flusher).Flush()
+		go func() {
+			time.Sleep(175 * time.Millisecond)
+			for _, c := range held {
+				c.Close(ctx)
+			}
+			done <- outcome
+		}()
+	}))
+	defer up.Close()
+	f := newMediaRig(t, up.URL, 60)
+	setupChannelAndPrice(t, f.app, up.URL+"/v1")
+	pool, e := f.db.DB()
+	if e != nil {
+		t.Fatal(e)
+	}
+	disconnect <- func() { pool.SetMaxIdleConns(0) }
+	w, _ := mediaReq(f.app, "POST", "/v1/chat/completions", f.key, `{"model":"test-model","messages":[{"role":"user","content":"fixture"}],"max_tokens":2048}`, nil)
+	rec := f.app.srv.relay.Rec
+	rec.Close()
+	id := w.Header().Get("X-Request-Id")
+	if id == "" || calls.Load() == 0 {
+		t.Fatal("did not reach local responder")
+	}
+	pressure := <-done
+	if pressure.State != "53300" || pressure.Busy < 1 {
+		t.Fatal("did not reach connection limit")
+	}
+	var out struct {
+		Status, Sends, Busy                              int
+		State                                            string
+		Delivered, Paid, Used                            bool
+		Holds, Active, Captured, Journal, Logs, Attempts int
+		Dropped, AttemptDrops                            int64
+	}
+	err = f.peer.Raw(`SELECT
+        (SELECT count(*) FROM ledger_holds WHERE idempotency_key='relay:'||?) AS holds,
+        (SELECT count(*) FROM ledger_holds WHERE idempotency_key='relay:'||? AND status=0) AS active,
+        (SELECT count(*) FROM ledger_holds WHERE idempotency_key='relay:'||? AND status=1 AND captured_amount=0.005) AS captured,
+        (SELECT count(*) FROM ledger_journal j JOIN ledger_holds h ON h.id=j.hold_id WHERE h.idempotency_key='relay:'||? AND j.kind='capture' AND j.delta=-0.005) AS journal,
+        (SELECT count(*) FROM logs WHERE request_id=? AND cost_usd=0.005 AND status_code=200) AS logs,
+        (SELECT count(*) FROM invocation_attempts WHERE request_id=?) AS attempts,
+        EXISTS(SELECT 1 FROM ledger_accounts WHERE org_id=? AND posted_balance=4999.995 AND held_amount=0) AS paid,
+        EXISTS(SELECT 1 FROM api_keys WHERE org_id=? AND used_amount=0.005) AS used`, id, id, id, id, id, id, f.org, f.org).Scan(&out).Error
+	if err != nil {
+		t.Fatal("missing settlement snapshot")
+	}
+	out.Status, out.Sends, out.Busy, out.State = w.Code, int(calls.Load()), pressure.Busy, pressure.State
+	out.Delivered = strings.Contains(w.Body.String(), "delivered")
+	out.Dropped, out.AttemptDrops = int64(rec.Dropped()), int64(rec.AttemptDrops())
+	raw, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("R14_CAPACITY %s", raw)
+}

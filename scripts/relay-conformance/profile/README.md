@@ -56,6 +56,19 @@ python3 -B -m unittest discover -s "$P"
 
 本项统计驱动查询事件，不含连接建立、隐式准备和所有网络包。记录调用栈本身也有成本。用它定位额外读取和事务，不能拿两组微秒数比较产品速度。
 
+## PostgreSQL 拒绝新连接时的结算
+
+[capacity.py](capacity.py) 只支持创建全新的临时集群，自动限制为本机 Unix 套接字及 16 个连接槽。运行的是[临时测试覆盖层](capacity_test.go.txt)。它先核对目录、端口、集群配置和独占目录，再于本地模型收到请求后释放被测池的空闲连接，用测试连接填满剩余槽位。确认数据库实际返回 `53300`，模型返回有效内容后 175 ms 再释放。独立观察连接核对冻结、扣款、流水、密钥用量和两类记录。只保留汇总，测试断言不会检查真实业务库。
+
+```sh
+python3 -I -B scripts/relay-conformance/profile/capacity.py \
+  --candidate "$CHECKOUT" --pg-bin "$PG_BIN" --out "$RESULT"
+python3 -I -B scripts/relay-conformance/profile/capacity.py \
+  --candidate "$CHECKOUT" --out "$RESULT" --verify
+```
+
+三轮均要求同一个回复只派发一次，累计消费 0.005、冻结归零，扣款流水、调用记录、尝试各恰好一条，两种丢弃计数均为零。复核已知故障版时可额外传 `--diagnose` 保存失败快照，该选项下的退出码不能用于判定通过。该实验既不能归因历史压测，也没有覆盖超过重试预算的持续故障。
+
 ## R14 单次派发分段诊断
 
 已完成的 [三方对照](../replay/README.md) 窗口可以离线拆分。传入有 `registration.json` 和 `gate.json` 的目录。对分档实验逐个子目录运行，首轮与预登记复测分别保留。
