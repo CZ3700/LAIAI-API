@@ -309,7 +309,10 @@ func (t *attemptTrace) release() {
 		if a.Terminal == "" {
 			a.Terminal = "unknown"
 		}
-		if t.client != nil && t.client.Err() != nil && a.CanceledUs == 0 {
+		// After a checked final flush the client may close the connection
+		// while the handler is still recording a successful operation.
+		delivered := t.wire != nil && t.wire.jsonFlushed && a.Delivery == "delivered"
+		if !delivered && t.client != nil && t.client.Err() != nil && a.CanceledUs == 0 {
 			a.CanceledUs = t.elapsed()
 		}
 		t.mu.Lock()

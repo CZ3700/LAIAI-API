@@ -58,12 +58,12 @@ var StreamDisconnectGrace = 3 * time.Second
 
 type Relay struct {
 	MediaResponses MediaResponseHandler
-	protocol      protocolState
-	draining      atomic.Bool
-	metrics       relayMetrics
-	circuits      circuitStore
-	retries       retryPool
-	dispatchLimit int
+	protocol       protocolState
+	draining       atomic.Bool
+	metrics        relayMetrics
+	circuits       circuitStore
+	retries        retryPool
+	dispatchLimit  int
 
 	Extensions       *ExtensionStore
 	CredentialLeases *CredentialManager
@@ -1995,6 +1995,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	var u usage
 	var outBytes int
 	var streamErr error
+	var pending pendingChatJSON
 	var ttc *thinkingToContentWriter
 	var capW *logCaptureWriter
 	origWriter := c.Writer
@@ -2044,7 +2045,9 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		u, outBytes, streamErr = ad.pipeSSE(c, respBody)
 		c.Request = origReq
 	} else {
+		wire.pendingChat = &pending
 		u, outBytes, streamErr = ad.pipeJSON(c, respBody)
+		wire.pendingChat = nil
 	}
 	if ttc != nil {
 		if stream || streamErr == nil {
@@ -2053,10 +2056,6 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		c.Writer = origWriter
 	} else if capW != nil {
 		c.Writer = origWriter
-	}
-	rawResp := ""
-	if capW != nil {
-		rawResp = capW.String()
 	}
 	if origReqCtx.Err() != nil && !u.completed {
 		streamErr = context.Canceled
@@ -2123,7 +2122,10 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		terminalErr = nil
 	}
 	result := resolveAttempt(u, terminalErr, wire, origReqCtx.Err())
-	budget.trace.complete(result, resp.StatusCode, u.CompletionTokens, u.Present && !u.missingOutput)
+	reportedOut, reportedUsage := u.CompletionTokens, u.Present && !u.missingOutput
+	if pending.out == nil {
+		budget.trace.complete(result, resp.StatusCode, reportedOut, reportedUsage)
+	}
 	if stream && budget.trace != nil {
 		inv.FRTMs = int(budget.trace.row.FirstContentUs / 1000)
 	}
@@ -2237,6 +2239,16 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	// 标记 settled 让上面的退还 defer 不再触发。已交付的部分 token 照实计费（actual），不退。
 	r.settleKeyQuota(settleCtx, key, holdAmount, actual)
 	quotaSettled = true
+	if pending.out != nil {
+		result = pending.deliver(origReqCtx, wire, u)
+		budget.trace.complete(result, resp.StatusCode, reportedOut, reportedUsage)
+		if result.delivery != "delivered" {
+			streamErr = errClientDelivery
+		} else if observed.valid {
+			r.aff.save(origReqCtx, observed, affinityWinner)
+		}
+	}
+	rawResp := capW.String()
 	// P1-5：流中途 stall/读错误/600s 会话上限断开 → 已发 200 头的截断流，照实计费但**不可记为 success**。
 	// 已开始写响应，绝不换模型（设计 §4.4）。
 	effDisc := groupRatio.Mul(binding.EffectiveDiscount()).Mul(byok)

@@ -1,12 +1,22 @@
 package relay
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
 )
+
+// Hold only a small, already validated body while accounting runs. A
+// subslice of a large upstream buffer must not pin it for the whole wait.
+const maxPendingChatJSON = 64 << 10
+
+type pendingChatJSON struct {
+	out  gin.ResponseWriter
+	body []byte
+}
 
 // Only a single final JSON document passing through known byte-preserving
 // writers can declare its length. Dialect and reasoning writers own their
@@ -36,20 +46,42 @@ func completeJSONWire(out gin.ResponseWriter) *wireWriter {
 
 func writeCompleteJSON(c *gin.Context, raw []byte) (int, error) {
 	wire := completeJSONWire(c.Writer)
-	c.Header("Content-Type", "application/json")
-	if wire != nil {
-		c.Header("Content-Length", strconv.Itoa(len(raw)))
+	if wire != nil && wire.pendingChat != nil {
+		if len(raw) <= maxPendingChatJSON && cap(raw) <= 2*maxPendingChatJSON {
+			*wire.pendingChat = pendingChatJSON{out: c.Writer, body: raw}
+			return len(raw), nil
+		}
+		// Keep ordinary HTTP framing on the large-response path.
+		wire = nil
 	}
-	c.Status(http.StatusOK)
-	n, err := c.Writer.Write(raw)
+	return emitJSON(c.Writer, raw, wire)
+}
+
+func emitJSON(out gin.ResponseWriter, raw []byte, wire *wireWriter) (int, error) {
+	out.Header().Set("Content-Type", "application/json")
+	if wire != nil {
+		out.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+	}
+	out.WriteHeader(http.StatusOK)
+	n, err := out.Write(raw)
 	if err == nil && n != len(raw) {
 		err = io.ErrShortWrite
 	}
 	if err == nil && wire != nil {
 		wire.Flush()
 		err = wire.writeErr
+		wire.jsonFlushed = err == nil && n > 0 && wire.bytes == int64(n)
 	}
 	return n, err
+}
+
+func (p *pendingChatJSON) deliver(ctx context.Context, wire *wireWriter, u usage) attemptResult {
+	if ctx.Err() == nil {
+		if _, err := emitJSON(p.out, p.body, wire); err != nil {
+			wire.writeErr = err
+		}
+	}
+	return resolveAttempt(u, nil, wire, ctx.Err())
 }
 
 // The ledger and key quota have already been reconciled. A client closing

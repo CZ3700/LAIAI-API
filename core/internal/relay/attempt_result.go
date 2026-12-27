@@ -73,6 +73,8 @@ func resolveAttempt(u usage, upstream error, w *wireWriter, clientErr error) att
 type wireWriter struct {
 	trace *attemptTrace
 	gin.ResponseWriter
+	pendingChat *pendingChatJSON
+	jsonFlushed bool
 	committed   bool
 	bytes       int64
 	writeErr    error

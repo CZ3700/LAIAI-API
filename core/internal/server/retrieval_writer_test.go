@@ -16,13 +16,17 @@ import (
 
 type retrievalWriteSink struct {
 	*httptest.ResponseRecorder
-	fault  string
-	cancel context.CancelFunc
-	writes int
+	fault       string
+	cancel      context.CancelFunc
+	writes      int
+	beforeWrite func()
 }
 
 func (w *retrievalWriteSink) Write(p []byte) (int, error) {
 	w.writes++
+	if w.beforeWrite != nil {
+		w.beforeWrite()
+	}
 	if w.fault == "short" {
 		return w.ResponseRecorder.Write(p[:len(p)/2])
 	}
@@ -44,6 +48,7 @@ func TestM14ClientWriteFailure(t *testing.T) {
 	for _, tc := range []struct{ path, query, answer string }{
 		{"embeddings", `"input":"one"`, `"data":[{"index":0,"embedding":[1,2]}]`},
 		{"rerank", `"query":"q","documents":["test"]`, `"results":[{"index":0,"relevance_score":0.9}]`},
+		{"chat/completions", `"messages":[{"role":"user","content":"q"}]`, `"id":"ok","choices":[{"index":0,"message":{"role":"assistant","content":"test"},"finish_reason":"stop"}]`},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			var calls atomic.Int32
@@ -74,6 +79,12 @@ func TestM14ClientWriteFailure(t *testing.T) {
 					req.Header.Set("Content-Type", "application/json")
 					req.Header.Set("Authorization", "Bearer "+key)
 					w := &retrievalWriteSink{ResponseRecorder: httptest.NewRecorder(), fault: fault, cancel: cancel}
+					w.beforeWrite = func() {
+						current := account(t)
+						if !current.HeldAmount.Round(8).IsZero() || !current.PostedBalance.LessThan(before.PostedBalance) {
+							t.Errorf("body before ledger reconciliation: held=%s, debit=%s", current.HeldAmount, before.PostedBalance.Sub(current.PostedBalance))
+						}
+					}
 					srv.engine.ServeHTTP(w, req)
 					inv := waitInvocation(t, db, "request_id=?", w.Header().Get("X-Request-Id"))
 					after := account(t)
