@@ -19,7 +19,8 @@ var errBillingSnapshot = errors.New("task billing snapshot unavailable")
 // submitted by older writers that only recorded a PID.
 type taskBillingFeatures struct {
 	pricing.ExtractedFeatures
-	QuoteEnc string `json:"billing_snapshot_enc,omitempty"`
+	ImageUSD *decimal.Decimal `json:"image_usd,omitempty"`
+	QuoteEnc string           `json:"billing_snapshot_enc,omitempty"`
 }
 
 // Preserve the pricing engine's complete rule, including tiers, channel

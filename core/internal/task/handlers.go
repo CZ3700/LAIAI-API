@@ -130,7 +130,8 @@ func buildOpenAITaskMap(t *Task) map[string]any {
 	if _, exists := out["created"]; !exists && !t.SubmittedAt.IsZero() {
 		out["created"] = t.SubmittedAt.Unix()
 	}
-	if meta := parseTaskRequestMeta(t.RequestMetaJSON); meta != nil && meta.SafetyIdentifier != "" {
+	meta := parseTaskRequestMeta(t.RequestMetaJSON)
+	if meta.SafetyIdentifier != "" {
 		out["safety_identifier"] = meta.SafetyIdentifier
 	}
 	if t.WorkflowVersion == 2 {
@@ -147,9 +148,10 @@ func buildOpenAITaskMap(t *Task) map[string]any {
 			out["data"] = list
 		}
 	}
-	if t.ResultURL != "" {
+	if url := t.publicResultURL(meta); url != "" {
+		out["result_url"] = url
 		if _, exists := out["data"]; !exists {
-			out["data"] = []map[string]any{{"url": t.ResultURL}}
+			out["data"] = []map[string]any{{"url": url}}
 		}
 	}
 	if t.ActualTokens > 0 {

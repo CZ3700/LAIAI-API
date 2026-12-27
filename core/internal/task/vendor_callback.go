@@ -806,7 +806,9 @@ func buildClientCallbackPayload(t *Task, meta *taskRequestMeta) map[string]any {
 		return forward.WrapMiniMaxV2Query(taskToOfficialView(t))
 	case strings.HasPrefix(lowPath, "/api/v1/tools/"):
 		return mediaKitResponse(t, meta)
-	case strings.Contains(lowPath, "/services/aigc/video-generation/video-synthesis"):
+	case t.dashScopeImage():
+		return dashScopeImageQuery(t)
+	case lowPath == relay.DashScopeVideo || lowPath == relay.DashScopeImageVideo:
 		return forward.WrapDashScopeQuery(taskToOfficialView(t))
 	case strings.Contains(lowPath, "/text-to-video/") || strings.Contains(lowPath, "/image-to-video/") || strings.Contains(lowPath, "/omni-video/"):
 		return forward.WrapKlingV3Query([]forward.OfficialTaskView{taskToOfficialView(t)})

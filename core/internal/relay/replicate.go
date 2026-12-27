@@ -249,30 +249,44 @@ type transientImageRead struct{ error }
 // replicateDownloadB64：下载产物图转 base64（response_format=b64_json 保真——replicate.delivery
 // 链接会过期，b64 语义是"给我字节"）。单图 32MB 上限；client 必须带 SSRF 守卫。
 func replicateDownloadB64(ctx context.Context, client *http.Client, imgURL string) (string, error) {
+	b, err := downloadImageBytes(ctx, client, imgURL)
+	if err != nil {
+		wrapped := fmt.Errorf("replicate: %w", err)
+		if _, ok := err.(transientImageRead); ok {
+			return "", transientImageRead{wrapped}
+		}
+		return "", wrapped
+	}
+	return base64.StdEncoding.EncodeToString(b), nil
+}
+
+// downloadImageBytes accepts only decoded, size-bounded image formats.
+// Callers provide a guarded, credential-free HTTP client.
+func downloadImageBytes(ctx context.Context, client *http.Client, imgURL string) ([]byte, error) {
 	if !validMediaURL(imgURL) {
-		return "", fmt.Errorf("replicate: non-http output url")
+		return nil, fmt.Errorf("non-http output url")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imgURL, nil)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", transientImageRead{fmt.Errorf("replicate: image download failed")}
+		return nil, transientImageRead{fmt.Errorf("image download failed")}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
-		return "", transientImageRead{fmt.Errorf("replicate: HTTP %d", resp.StatusCode)}
+		return nil, transientImageRead{fmt.Errorf("HTTP %d", resp.StatusCode)}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("replicate: image download HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("image download HTTP %d", resp.StatusCode)
 	}
 	if resp.ContentLength > maxImageBytes || resp.ContentLength == 0 {
-		return "", fmt.Errorf("replicate: invalid image length")
+		return nil, fmt.Errorf("invalid image length")
 	}
 	b, err := readResponseBody(resp.Body, maxImageBytes)
 	if err != nil || resp.ContentLength > 0 && int64(len(b)) != resp.ContentLength || !validImageBytes(b, resp.Header.Get("Content-Type")) {
-		return "", fmt.Errorf("replicate: invalid or incomplete image")
+		return nil, fmt.Errorf("invalid or incomplete image")
 	}
-	return base64.StdEncoding.EncodeToString(b), nil
+	return b, nil
 }

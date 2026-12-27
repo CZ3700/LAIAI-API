@@ -18,7 +18,8 @@ import (
 // Artifact only exists inside the adapter boundary or encrypted at rest.
 // A customer sees an ArtifactView and a scoped platform URL.
 type Artifact struct {
-	ItemID                string `json:"item_id,omitempty"` // private provider identity, never an ArtifactView field
+	DashScope             *relay.DashScopeImages `json:"dashscope,omitempty"`
+	ItemID                string                 `json:"item_id,omitempty"` // private provider identity, never an ArtifactView field
 	PrimaryOrdinal        int
 	Kind                  string
 	URL, Ref, Text        string
@@ -286,6 +287,9 @@ func (s *Service) prepareArtifacts(ctx context.Context, t *Task, result *QueryRe
 			return false
 		}
 	}
+	if t.dashScopeImage() && (main != len(artifacts) || int64(main) != result.CompletionTokens || int64(main) > t.EstTokens || artifacts[0].DashScope == nil) {
+		return false
+	}
 	if main < max(1, meta.ExpectedOutputs) || meta.ReturnLastFrame && last == 0 {
 		return false
 	}
@@ -431,6 +435,9 @@ func (s *Service) loadArtifactViews(ctx context.Context, t *Task) error {
 	}
 	for i := range t.Artifacts {
 		t.Artifacts[i].URL = artifactPath(t.TaskID, t.Artifacts[i].Ordinal)
+	}
+	if t.dashScopeImage() && !t.hideArtifacts {
+		return s.loadDashScopeImages(ctx, t)
 	}
 	return nil
 }

@@ -49,6 +49,7 @@ const (
 )
 
 type Task struct {
+	dashScopeImages   *relay.DashScopeImages
 	hideArtifacts     bool
 	Artifacts         []ArtifactView `gorm:"-" json:"artifacts,omitempty"`
 	expiry            bool
@@ -256,6 +257,9 @@ type SubmitInput struct {
 	InboundPath string
 	// RequestBaseURL：当前请求推断出的可公网回源根地址，用于改写上游 callback_url。
 	RequestBaseURL string
+	// Only v2 can deliver encrypted, scoped task artifacts.
+	requireWorkflow bool
+	dashScopeNative bool
 }
 
 var (
@@ -404,6 +408,10 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if _, xai := ad.(xaiVideoTask); xai && (bRule != nil || price == nil || !price.PerCallUSD.IsPositive()) {
 		return nil, errUnsupportedAction
 	}
+	image := in.dashScopeNative && relay.IsDashScopeImage(reqPath)
+	if in.dashScopeNative && !allowsDashScopeTaskPrice(image, bRule, price) {
+		return nil, relay.ErrModelNotPriced
+	}
 	if err := planNativeProtocol(&rawIn, ad, ch.Provider, resolveTaskUpstreamModel(ch, binding, in.Model), policy); err != nil {
 		return nil, err
 	}
@@ -492,6 +500,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	// 同事务内重新计数 → hold + 插入 queued 任务行（即"占住槽位"，下一个 Submit 数得到它）。
 	// 消灭 count-then-act 竞态：N 个并发不会全部过闸。
 	estTokens := ad.EstimateOutputTokens(rawIn.Model, currentConvertedIn.Content, rawIn.Params)
+	if image {
+		estTokens = relay.DashScopeImageReservation(rawIn.RawBody, resolveTaskUpstreamModel(ch, binding, in.Model), estTokens)
+	}
 	if cascadeState != nil && cascadeState.ResMul > 0 {
 		estTokens = scaleTokensByMul(estTokens, cascadeState.ResMul)
 	}
@@ -509,6 +520,12 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if cascadeState != nil && cascadeState.TargetResolution != "" {
 		features.Resolution = cascadeState.TargetResolution
 	}
+	if image {
+		features = relay.DashScopeImageFeatures(rawIn.RawBody, estTokens)
+		features.TimeMultiplier = &timeMult
+	} else if in.dashScopeNative {
+		dashScopeVideoFeatures(&features, rawIn.RawBody)
+	}
 	featuresJSON := encodeFeaturesSnapshot(features)
 
 	var holdAmount decimal.Decimal
@@ -520,6 +537,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if bRule != nil {
 		bRulePID = bRule.PID
 		holdAmount = computeTaskRuleHold(binding, bRule, estTokens, ratio, features)
+	} else if image {
+		holdAmount = price.ImageUSD.Mul(decimal.NewFromInt(estTokens)).Mul(ratio)
+		featuresJSON = staticImageFeatures(features, price.ImageUSD)
 	} else {
 		holdAmount = price.ChatCost(0, 0, estTokens).Mul(ratio)
 		priceOutUSD = price.OutputUSDPer1M
@@ -529,6 +549,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	// 必须按实际预留的金额退还，不能沿用未舍入的内存值。
 	holdAmount = holdAmount.Round(8)
 	modality := ModalityForProvider(ch.Provider)
+	if image {
+		modality = "image"
+	}
 	var cascadeMeta *cascadeTaskMeta
 	if cascadeState != nil {
 		cascadeMeta = cascadeState.Meta
@@ -1110,6 +1133,9 @@ func (p mediaPolicy) allowsRawMedia(ch *relay.Channel) bool {
 // sending asset URLs to another account, or skipping the new capacity limit.
 func (s *Service) prepareReplacement(ctx context.Context, key *identity.APIKey, t *Task, next *submitCandidate, raw SubmitInput, policy mediaPolicy, requireAssetPlan bool) error {
 	ch, ad, fwd := next.channel, next.adaptor, next.forward
+	if t.dashScopeImage() && relay.DashScopeImageReservation(raw.RawBody, resolveTaskUpstreamModel(ch, next.binding, t.Model), t.EstTokens) > t.EstTokens {
+		return errUnsupportedAction
+	}
 	if requireAssetPlan && !convertsMedia(fwd) && !policy.allowsRawMedia(ch) {
 		return errUnsupportedAction
 	}
@@ -1243,6 +1269,12 @@ func (s *Service) repinTask(ctx context.Context, t *Task, candidate *submitCandi
 	if nextBRule != nil || fallbackPrice != nil {
 		priced.BillingRulePID = bPID
 		if err := s.pinTaskRule(&priced, binding, nextBRule); err != nil {
+			return repinTaskGone
+		}
+		if parseTaskRequestMeta(t.RequestMetaJSON).DashScopeNative && !allowsDashScopeTaskPrice(t.dashScopeImage(), nextBRule, fallbackPrice) {
+			return repinTaskGone
+		}
+		if t.dashScopeImage() && !priced.repinImagePrice(fallbackPrice, binding, nextBRule, tm) {
 			return repinTaskGone
 		}
 	}
@@ -1576,7 +1608,18 @@ func (s *Service) settleSuccessWithMeta(t *Task, meta string, result QueryResult
 		s.deferInvalidQuote(t)
 		return
 	}
-	if bRule != nil {
+	if t.dashScopeImage() {
+		actual, billingDetail, quoteErr = t.dashScopeImageCost(b, bRule, result.CompletionTokens, ratio)
+		if quoteErr != nil {
+			s.deferInvalidQuote(t)
+			return
+		}
+		if bRule != nil {
+			effDisc = ratio.Mul(b.EffectiveDiscount())
+			srcLabel = pricing.DiscountSourceLabel(b, ratio, decimal.NewFromInt(1))
+		}
+		ledgerReason = billingDetail
+	} else if bRule != nil {
 		effDisc = ratio.Mul(b.EffectiveDiscount())
 		srcLabel = pricing.DiscountSourceLabel(b, ratio, decimal.NewFromInt(1))
 		billTokens := result.CompletionTokens
@@ -1584,7 +1627,12 @@ func (s *Service) settleSuccessWithMeta(t *Task, meta string, result QueryResult
 			billTokens = t.EstTokens
 			usageSource = invocation.UsageSourceEstimated
 		}
-		actual, billingDetail = computeTaskRuleActual(b, bRule, billTokens, ratio, t.FeaturesJSON, t.TimeMultiplier)
+		var measuredSeconds float64
+		if bRule.BillingType == pricing.BillingTypeDuration && result.DurationSource == "provider" && result.Duration > 0 && parseTaskRequestMeta(t.RequestMetaJSON).DashScopeNative {
+			measuredSeconds = result.Duration
+			usageSource = invocation.UsageSourceUpstream
+		}
+		actual, billingDetail = computeTaskRuleActual(b, bRule, billTokens, ratio, t.FeaturesJSON, t.TimeMultiplier, measuredSeconds)
 		if billingDetail != "" {
 			ledgerReason = billingDetail
 		}
@@ -1699,6 +1747,11 @@ func (s *Service) settleCancel(t *Task, reason string) {
 // （org 隔离、用户可见的 API 数据，与向客户端转发上游错误同性质）；invocation error_brief
 // 与 stdout 日志一律用合成摘要——上游可控文本不进操作日志/请求日志（红线 7，对抗 review）。
 func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, upstreamOrigin bool, invCode int, result QueryResult) {
+	if upstreamOrigin && remoteProvider(t.Provider) == "dashscope" && parseTaskRequestMeta(t.RequestMetaJSON).DashScopeNative {
+		// A DashScope failure may echo the account's task ID or a signed URL.
+		// Store only a public reason so other query and callback views are safe.
+		reason = "DashScope task failed"
+	}
 	reason = clipReason(reason, 1024) // fail_reason VARCHAR(1024) 上限（0156；按字节截断比字符限制更保守）
 	brief := "task failed"
 	if targetStatus == StatusCancelled {

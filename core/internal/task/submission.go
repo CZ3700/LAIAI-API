@@ -78,7 +78,13 @@ func submissionHash(in SubmitInput) (string, error) {
 	// aliases of a generic create have no additional action component.
 	path := strings.TrimPrefix(in.InboundPath, "/v1/")
 	route := ""
-	for _, prefix := range []string{"video_generation", "videos/text2video", "videos/image2video", "/api/v1/tools/", "/ent/v2/", "text-to-video/", "image-to-video/", "omni-video/", "projects/", "v1beta1/projects/", "v1beta/models/"} {
+	if in.InboundPath == relay.DashScopeVideo && in.dashScopeNative {
+		in.Params = dashScopeLegacyParams(in.RawBody)
+	}
+	if relay.IsDashScopeImage(in.InboundPath) {
+		route = in.InboundPath
+	}
+	for _, prefix := range []string{"video_generation", "videos/text2video", "videos/image2video", "/api/v1/tools/", "/api/v1/services/aigc/image2video/", "/ent/v2/", "text-to-video/", "image-to-video/", "omni-video/", "projects/", "v1beta1/projects/", "v1beta/models/"} {
 		if strings.HasPrefix(strings.TrimPrefix(path, "/"), strings.TrimPrefix(prefix, "/")) {
 			route = strings.TrimPrefix(path, "/")
 			break
@@ -846,6 +852,9 @@ func (s *Service) prepareClaim(ctx context.Context, in SubmitInput) (mediaPolicy
 	r, previous, err := s.claimSubmission(ctx, in, p)
 	if err != nil || previous != nil {
 		return p, nil, previous, err
+	}
+	if in.requireWorkflow && r == nil {
+		return p, nil, nil, errUnsupportedAction
 	}
 	if r != nil && !r.Admitted {
 		r.AssetReuseDisabled = p.DisableAssetReuse

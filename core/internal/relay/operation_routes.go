@@ -79,7 +79,7 @@ func (r *Relay) pinMode(c *gin.Context, key *identity.APIKey, finish func(string
 	var configFailure bool
 	var parameterError string
 	view, hadRoutes := s.operationRoutes(key, demand.model, func(ch *Channel) bool {
-		if usesExtension(ch) || !AllowsVendor(ctx, ch.Provider) {
+		if usesOperationExtension(c, ch) || !AllowsVendor(ctx, ch.Provider) {
 			return false
 		}
 		upstream := r.ResolveUpstreamModel(ch, demand.model)
@@ -90,6 +90,10 @@ func (r *Relay) pinMode(c *gin.Context, key *identity.APIKey, finish func(string
 		if err != nil {
 			configFailure = true
 			return false
+		}
+		if path == DashScopeMultimodal && VendorFamily(ctx) == "alibaba" {
+			_, rule := r.resolveBillingRuleForChannel(ch, demand.model)
+			return AllowsDashScopeRoute(path, fwd) && AllowsDashScopeImagePrice(rule, s.catalog.prices[demand.model])
 		}
 		// A native image transform names the wire dialect, not a channel
 		// provider. The vendor filter above already constrained the latter.

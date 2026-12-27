@@ -546,7 +546,6 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		rg.POST("/v1/images/multi-image2image", rl.HandleImages)
 		rg.POST("/v1/wand/hunyuan-image/v3-generation", rl.HandleImages)
 		rg.POST("/v1/wand/hunyuan-image/v35-generation", rl.HandleImages)
-		rg.POST("/api/v1/services/aigc/multimodal-generation/generation", rl.HandleImages)
 		rg.POST("/api/v1/tools-sync/enhance-image", rl.HandleImages)
 		rg.POST("/api/v1/tools-sync/remove-image-background", rl.HandleImages)
 		rg.POST("/v1/images/edits", rl.HandleImageEdits)                 // 图生图编辑（D1，multipart，按张计价）
@@ -594,7 +593,6 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		vg.POST("/v1/omni-video/:model_id", ts.HandleKlingV3NativeCreate)
 		vg.GET("/v1/tasks", ts.HandleKlingV3NativeList)
 		// 阿里百炼 DashScope 原生 + 火山 MediaKit 视频增强入口
-		vg.POST("/api/v1/services/aigc/video-generation/video-synthesis", ts.HandleDashScopeNativeCreate)
 		vg.GET("/api/v1/tasks/:id", ts.HandleDashScopeNativeGet)
 		vg.POST("/api/v1/tools/enhance-video", ts.HandleMediaKitNativeCreate)
 		vg.POST("/api/v1/tools/enhance-video-fast", ts.HandleMediaKitNativeCreate)

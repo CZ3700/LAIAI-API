@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/laiai/laiai-next/core/internal/forward"
+	"github.com/laiai/laiai-next/core/internal/relay"
 )
 
 // Resolve the action once, before choosing an encoder. Only a request in the
@@ -216,7 +217,16 @@ func planNativeProtocol(in *SubmitInput, ad Adaptor, provider, model string, pol
 		plan.Version, fields = "kling-v3", klingFields
 		plan.Action, plan.Native, err = supportedAction(strings.TrimPrefix(strings.TrimPrefix(path, "/v1"), "/"), action, chooseKlingAction(*in, model), "text-to-video", "image-to-video", "omni-video")
 	case aliTask:
-		plan = nativeProtocol{"dashscope-v1", "synthesis", path == "/api/v1/services/aigc/video-generation/video-synthesis"}
+		plan = nativeProtocol{"dashscope-v1", "synthesis", path == relay.DashScopeVideo}
+		if ad.(aliTask).image {
+			if !relay.IsDashScopeImage(path) || !in.requireWorkflow {
+				return errUnsupportedAction
+			}
+			action, _, _ := strings.Cut(strings.TrimPrefix(path, "/api/v1/services/aigc/"), "/")
+			plan = nativeProtocol{"dashscope-image-v1", action, true}
+		} else if path == relay.DashScopeImageVideo {
+			plan.Action, plan.Native = "image2video", true
+		}
 		fields = dashFields
 	case volcMediaEnhanceTask:
 		plan.Version, fields = "mediakit-v1", kitFields

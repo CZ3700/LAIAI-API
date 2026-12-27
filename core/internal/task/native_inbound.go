@@ -141,7 +141,7 @@ func taskToOfficialView(t *Task) forward.OfficialTaskView {
 		Model:                 t.Model,
 		Status:                t.Status,
 		Progress:              t.Progress,
-		ResultURL:             t.ResultURL,
+		ResultURL:             t.publicResultURL(meta),
 		LastFrameURL:          meta.LastFrameURL,
 		CompletionTokens:      t.ActualTokens,
 		CostUSD:               t.CostUSD,
@@ -504,13 +504,7 @@ func (s *Service) HandleDashScopeNativeCreate(c *gin.Context) {
 		return
 	}
 	rawCopy := maps.Clone(all)
-	params := maps.Clone(all)
-	if dsParams, ok := all["parameters"].(map[string]any); ok {
-		for k, v := range dsParams {
-			params[k] = v
-		}
-	}
-	delete(params, "model")
+	params := dashScopeLegacyParams(all)
 	t, err := s.submitHTTP(c, key, SubmitInput{
 		Model:   model,
 		Content: contentFromAnyMap(all),
@@ -540,13 +534,28 @@ func (s *Service) HandleDashScopeNativeGet(c *gin.Context) {
 		return
 	}
 	meta := parseTaskRequestMeta(t.RequestMetaJSON)
+	if t.dashScopeImage() {
+		c.JSON(http.StatusOK, dashScopeImageQuery(t))
+		return
+	}
 	if t.Provider == "volcengine_media_enhance" || strings.HasPrefix(meta.InboundPath, "/api/v1/tools/") ||
 		strings.HasPrefix(strings.ToLower(t.Model), "vve-") ||
 		strings.HasPrefix(strings.ToLower(t.Model), "vvs-") {
 		c.JSON(http.StatusOK, mediaKitResponse(t, meta))
 		return
 	}
-	c.JSON(http.StatusOK, forward.WrapDashScopeQuery(taskToOfficialView(t)))
+	view := taskToOfficialView(t)
+	if meta.DashScopeNative || relay.VendorFamily(c.Request.Context()) == "alibaba" {
+		// v1 persisted the vendor URL itself. The existing authenticated
+		// content handler can stream it without disclosing its signature.
+		if !view.Versioned && view.ResultURL != "" {
+			view.ResultURL = "/v1/videos/" + t.TaskID + "/content"
+		}
+		if view.FailReason != "" {
+			view.FailReason = "DashScope task failed"
+		}
+	}
+	c.JSON(http.StatusOK, forward.WrapDashScopeQuery(view))
 }
 
 func mediaKitResponse(t *Task, meta *taskRequestMeta) map[string]any {
@@ -566,8 +575,8 @@ func mediaKitResponse(t *Task, meta *taskRequestMeta) map[string]any {
 		"task_id": t.TaskID,
 		"status":  mkStatus,
 	}
-	if mkStatus == "success" && t.ResultURL != "" {
-		resultObj := gin.H{"video_url": t.ResultURL}
+	if mkStatus == "success" && view.ResultURL != "" {
+		resultObj := gin.H{"video_url": view.ResultURL}
 		if t.WorkflowVersion == 2 {
 			view.WriteDuration(resultObj)
 		} else if meta.Duration > 0 {

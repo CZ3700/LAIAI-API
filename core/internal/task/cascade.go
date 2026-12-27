@@ -65,6 +65,7 @@ type taskRequestMeta struct {
 	RejectedSubmissionID  *string          `json:"rejected_submission_id,omitempty"`
 	ConflictHash          string           `json:"conflict_hash,omitempty"`
 	DurationSource        string           `json:"duration_source,omitempty"`
+	DashScopeNative       bool             `json:"dashscope_native,omitempty"`
 	AdapterVersion        string           `json:"adapter_version,omitempty"`
 	ProtocolAction        string           `json:"protocol_action,omitempty"`
 	ExpectedOutputs       int              `json:"expected_outputs,omitempty"`
@@ -120,9 +121,10 @@ func encodeRequestMetaFullWithCallback(
 	safetyAuto bool,
 ) string {
 	meta := taskRequestMeta{
-		CreatedWithKey: in.IdempotencyKey != "",
-		InboundPath:    strings.TrimSpace(in.InboundPath),
-		AdapterVersion: in.protocol.Version, ProtocolAction: in.protocol.Action,
+		CreatedWithKey:  in.IdempotencyKey != "",
+		DashScopeNative: in.dashScopeNative,
+		InboundPath:     strings.TrimSpace(in.InboundPath),
+		AdapterVersion:  in.protocol.Version, ProtocolAction: in.protocol.Action,
 		Cascade:              cascade,
 		ClientCallbackURL:    strings.TrimSpace(clientCallbackURL),
 		SafetyIdentifier:     strings.TrimSpace(effectiveSafetyID),
@@ -175,7 +177,10 @@ func encodeRequestMetaFullWithCallback(
 	meta.Watermark = forward.JSONTruthy(pick("watermark"))
 	meta.ReturnLastFrame = forward.JSONTruthy(pick("return_last_frame"))
 	if n, ok := anyFloat64(firstAnyNonNil(pick("n"), pick("sampleCount"), pick("num_videos"))); ok && n > 1 && n <= 256 {
-		meta.ExpectedOutputs = int(n)
+		// A DashScope image batch can include filtered items. n is a maximum.
+		if in.protocol.Version != "dashscope-image-v1" {
+			meta.ExpectedOutputs = int(n)
+		}
 	}
 	if st, ok := pick("service_tier").(string); ok {
 		meta.ServiceTier = strings.TrimSpace(st)
