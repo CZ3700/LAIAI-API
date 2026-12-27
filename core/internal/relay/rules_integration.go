@@ -340,44 +340,20 @@ func numFromAny(v any) int {
 }
 
 func countImageRefs(m map[string]any) int64 {
-	if m == nil {
-		return 0
-	}
+	var files int64
 	seen := make(map[string]struct{})
-	var total int64
-	addVal := func(v any) {
-		switch x := v.(type) {
-		case string:
-			if s := strings.TrimSpace(x); s != "" {
-				if _, ok := seen[s]; !ok {
-					seen[s] = struct{}{}
-					total++
-				}
-			}
-		case []any:
-			for _, item := range x {
-				if u, _ := forward.ParseMediaItem(item, ""); u != "" {
-					if _, ok := seen[u]; !ok {
-						seen[u] = struct{}{}
-						total++
-					}
-				}
-			}
+	visitImageRefs(m, func(item any, mask bool) bool {
+		if mask {
+			return true
 		}
-	}
-	for _, k := range []string{"image", "images", "image_urls", "image_url", "image[]"} {
-		if v, exists := m[k]; exists {
-			addVal(v)
+		if n, ok := item.(uploadedImages); ok {
+			files += int64(n)
+		} else if url, _ := forward.ParseMediaItem(item, ""); url != "" {
+			seen[url] = struct{}{}
 		}
-	}
-	if inp, ok := m["input"].(map[string]any); ok {
-		for _, k := range []string{"img_url", "image", "images"} {
-			if v, exists := inp[k]; exists {
-				addVal(v)
-			}
-		}
-	}
-	return total
+		return true
+	})
+	return files + int64(len(seen))
 }
 
 func isResolutionTierLike(s string) bool {
@@ -389,8 +365,8 @@ func isResolutionTierLike(s string) bool {
 }
 
 func extractImageFeaturesFromMap(m map[string]any, count int64) pricing.ExtractedFeatures {
-	sz := strFromMap(m, "size")
-	res := strFromMap(m, "resolution")
+	sz := imageOption(m, "size")
+	res := imageOption(m, "resolution")
 	if res == "" && isResolutionTierLike(sz) {
 		res = sz
 	}
@@ -398,7 +374,7 @@ func extractImageFeaturesFromMap(m map[string]any, count int64) pricing.Extracte
 		ImageCount:         &count,
 		Size:               sz,
 		Resolution:         res,
-		Quality:            strFromMap(m, "quality"),
+		Quality:            imageOption(m, "quality"),
 		LayerDecomposition: m != nil && forward.JSONTruthy(m["layer_decomposition"]),
 		PromptExtend:       m != nil && forward.JSONTruthy(m["prompt_extend"]),
 	}

@@ -30,45 +30,106 @@ func requestedImageCount(obj map[string]any) (int, bool) {
 	return max(1, count), true
 }
 
-// Tagged references may be strings, {url: ...} or {image_url: ...}.
-// Do not flatten, sort or deduplicate the request's original array.
-func imageInputEncoding(obj map[string]any) (string, bool) {
-	encoding := ""
-	for _, key := range []string{"image", "images", "image_url", "image_urls", "image[]", "mask"} {
-		v, exists := obj[key]
-		if !exists || v == nil {
-			continue
-		}
-		list, ok := v.([]any)
-		if !ok {
-			list = []any{v}
-		}
-		if len(list) == 0 || key == "mask" && len(list) != 1 {
-			return "", false
-		}
-		for _, item := range list {
-			ref, _ := forward.ParseMediaItem(item, "")
-			kind := "json-url"
-			if strings.HasPrefix(ref, "data:") {
-				mimeType, data, found := strings.Cut(strings.TrimPrefix(ref, "data:"), ";base64,")
-				if !found || !strings.HasPrefix(mimeType, "image/") || !validImageBase64(data, mimeType) {
-					return "", false
-				}
-				kind = "json-inline"
-			} else if !validMediaURL(ref) {
-				if !validImageBase64(ref, "") {
-					return "", false
-				}
-				kind = "json-base64"
-			}
-			if encoding == "" {
-				encoding = kind
-			} else if encoding != kind {
-				encoding = "json-mixed"
+// An internal type keeps the multipart reference count separate from
+// untrusted JSON fields. Only the actual file parts contribute to this count.
+type uploadedImages int64
+
+// Validation and feature extraction must see the same nested reference
+// fields. Traverse the original request in place, without rewriting it.
+func imageSources(obj map[string]any) []map[string]any {
+	sources := []map[string]any{obj}
+	input, ok := obj["input"].(map[string]any)
+	if !ok {
+		return sources
+	}
+	sources = append(sources, input)
+	messages, _ := input["messages"].([]any)
+	for _, v := range messages {
+		msg, _ := v.(map[string]any)
+		parts, _ := msg["content"].([]any)
+		for _, part := range parts {
+			if source, ok := part.(map[string]any); ok {
+				sources = append(sources, source)
 			}
 		}
 	}
-	return encoding, true
+	return sources
+}
+
+func visitImageRefs(obj map[string]any, visit func(any, bool) bool) bool {
+	masks := 0
+	for _, source := range imageSources(obj) {
+		for _, key := range []string{"image", "images", "image_url", "image_urls", "img_url", "image[]", "mask"} {
+			v := source[key]
+			if v == nil {
+				continue
+			}
+			list, ok := v.([]any)
+			if !ok {
+				list = []any{v}
+			}
+			if len(list) == 0 {
+				return false
+			}
+			if key == "mask" {
+				masks += len(list)
+				if masks > 1 {
+					return false
+				}
+			}
+			for _, ref := range list {
+				if !visit(ref, key == "mask") {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func imageInputEncoding(obj map[string]any) (string, bool) {
+	encoding := ""
+	valid := visitImageRefs(obj, func(item any, mask bool) bool {
+		ref, _ := forward.ParseMediaItem(item, "")
+		kind := "json-url"
+		if strings.HasPrefix(ref, "data:") {
+			typ, data, found := strings.Cut(strings.TrimPrefix(ref, "data:"), ";base64,")
+			if !found || !strings.HasPrefix(typ, "image/") || !validImageBase64(data, typ) {
+				return false
+			}
+			kind = "json-inline"
+		} else if !validMediaURL(ref) {
+			if !validImageBase64(ref, "") {
+				return false
+			}
+			kind = "json-base64"
+		}
+		if encoding == "" {
+			encoding = kind
+		} else if encoding != kind {
+			encoding = "json-mixed"
+		}
+		return true
+	})
+	return encoding, valid
+}
+
+func imageHasMask(obj map[string]any) bool {
+	for _, source := range imageSources(obj) {
+		if source["mask"] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func imageOption(obj map[string]any, key string) string {
+	if params, ok := obj["parameters"].(map[string]any); ok {
+		if s := strFromMap(params, key); s != "" {
+			return s
+		}
+	}
+	return strFromMap(obj, key)
 }
 
 func parseImageForm(body []byte, ct string) (map[string]any, int, bool) {
@@ -115,5 +176,6 @@ func parseImageForm(body []byte, ct string) (map[string]any, int, bool) {
 			}
 		}
 	}
+	fields["image"] = uploadedImages(images)
 	return fields, n, images > 0 && masks <= 1 && strFromMap(fields, "model") != ""
 }

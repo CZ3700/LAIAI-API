@@ -108,6 +108,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 			relayErr(c, http.StatusBadRequest, "invalid multipart image, mask, model or count")
 			return
 		}
+		rawMap = fields
 		model, n = strFromMap(fields, "model"), count
 	}
 	if n > 10 { // 同生成：防按张 hold 被恶意撑爆
@@ -222,7 +223,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		if isJSONEdit {
 			actualModel := r.ResolveUpstreamModel(ch, model)
 			if suffix == "variations" {
-				format := strFromMap(rawMap, "response_format")
+				format := imageOption(rawMap, "response_format")
 				if format == "" {
 					format = "url"
 				}
@@ -291,7 +292,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	}
 	inv.FRTMs = int(r.Now().Sub(t0).Milliseconds())
 
-	delivery := r.deliverImages(c, inv, hold.ID, finish, raw, n)
+	delivery := r.deliverImages(c, inv, hold.ID, finish, raw, n, imageOption(rawMap, "response_format"))
 	if delivery.count == 0 {
 		return
 	}

@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/laiai/laiai-next/core/internal/admission"
 )
 
 func tinyPNG(shade uint8) []byte {
@@ -396,4 +398,152 @@ func testM11NativeIntegrity(t *testing.T) {
 		}
 		g.checkCost(t, "0.08")
 	})
+}
+
+func TestM11EquivalentImageCharges(t *testing.T) {
+	const native = "/api/v1/services/aigc/multimodal-generation/generation"
+	const edit = "/v1/images/edits"
+	for _, form := range []string{"json", "multipart", "native", "message"} {
+		t.Run(form, func(t *testing.T) {
+			g := newMediaGateway(t, "openai", "fixture-image", "{}", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"data":[{"url":"https://fixture.invalid/1"},{"url":"https://fixture.invalid/2"}]}`)
+			})
+			const sql = `CREATE TABLE model_rule_bindings(model TEXT,billing_rule_id INTEGER,forward_rule_ids TEXT,is_active INTEGER);
+            INSERT INTO model_rule_bindings VALUES('alias',1,'[]',1);
+            CREATE TABLE billing_rules(id INTEGER PRIMARY KEY,pid TEXT,billing_type TEXT,billing_rule TEXT,pricing_tiers TEXT,is_active INTEGER);
+            INSERT INTO billing_rules VALUES(1,'00001','requests','image_size_pixel','[{"size":"1024x1024","quality_pricing":true,"rate_low":"0.1","rate_medium":"0.2","rate_high":"0.4","image_ref_multiplier":"1.5"}]',1);`
+			if err := g.DB.Exec(sql).Error; err != nil {
+				t.Fatal(err)
+			}
+			path, ct := edit, "application/json"
+			body := []byte(`{"model":"alias","image":["https://fixture.invalid/1","https://fixture.invalid/2"],"mask":"https://fixture.invalid/mask","size":"1024x1024","quality":"high","n":2}`)
+			switch form {
+			case "multipart":
+				body, ct = imageEditForm(t, true)
+			case "native", "message":
+				path = native
+				input := `{"prompt":"mix","images":["https://fixture.invalid/1","https://fixture.invalid/2"]}`
+				if form == "message" {
+					input = `{"messages":[{"role":"user","content":[{"image":"https://fixture.invalid/1"},{"image":"https://fixture.invalid/2"},{"text":"mix"}]}]}`
+				}
+				body = []byte(`{"model":"alias","input":` + input + `,"parameters":{"n":2,"quality":"high","size":"1024*1024"}}`)
+			}
+			resp := g.post(t, t.Context(), path, ct, body)
+			_, _ = io.Copy(io.Discard, resp.Body)
+			if resp.StatusCode != 200 {
+				t.Fatalf("status=%d", resp.StatusCode)
+			}
+			g.checkCost(t, "1.2")
+			var hold struct{ Amount, CapturedAmount string }
+			if err := g.DB.Table("ledger_holds").First(&hold).Error; err != nil || hold.Amount != "1.2" || hold.CapturedAmount != "1.2" {
+				t.Fatalf("hold and capture differ: %+v err=%v", hold, err)
+			}
+			if form == "multipart" {
+				fields, _, _ := parseImageForm(body, ct)
+				if countImageRefs(fields) != 2 {
+					t.Fatal("multipart references omitted or mask counted")
+				}
+			}
+		})
+	}
+}
+
+func TestM11PreserveInputsAndEncoding(t *testing.T) {
+	const native = "/api/v1/services/aigc/multimodal-generation/generation"
+	const edit = "/v1/images/edits"
+	const gen = "/v1/images/generations"
+	const in = `{"model":"alias","image":["https://fixture.invalid/2","https://fixture.invalid/1"],"mask":"https://fixture.invalid/mask","prompt":"mix"}`
+	const bad = `{"model":"alias","input":{"prompt":"mix","images":["not-a-url"]}}`
+	for _, tc := range []struct {
+		name, path, target, body string
+		want                     int
+	}{
+		{"gpt_mask", gen, "gpt", in, 200}, {"kling_mask", gen, "kling", in, 400}, {"dashscope_mask", gen, "dashscope_image", in, 400},
+		{"invalid_nested_native", native, "", bad, 400}, {"invalid_nested_edit", edit, "", bad, 400},
+		{"invalid_message", native, "", `{"model":"alias","input":{"messages":[{"content":[{"image":"bad"}]}]}}`, 400},
+		{"edit_requires_bytes", edit, "", strings.TrimSuffix(in, "}") + `,"response_format":"b64_json"}`, 502},
+		{"generation_requires_bytes", gen, "", strings.TrimSuffix(in, "}") + `,"response_format":"b64_json"}`, 502},
+		{"partial_encoding", gen, "", strings.TrimSuffix(in, "}") + `,"n":2,"response_format":"b64_json"}`, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			g := newMediaGateway(t, "openai", "fixture-image", "{}", func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				raw, _ := io.ReadAll(r.Body)
+				if tc.target != "" && !bytes.Contains(raw, []byte("https://fixture.invalid/mask")) {
+					t.Error("mask silently dropped")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				reply := `{"data":[{"url":"https://fixture.invalid/asset"}]}`
+				if tc.name == "partial_encoding" {
+					reply = strings.Replace(reply, "]}", `,{"b64_json":"`+base64.StdEncoding.EncodeToString(tinyPNG(1))+`"}]}`, 1)
+				}
+				_, _ = io.WriteString(w, reply)
+			})
+			if tc.target != "" {
+				q := `CREATE TABLE model_rule_bindings(model TEXT,forward_rule_ids TEXT,is_active INTEGER);
+                INSERT INTO model_rule_bindings VALUES('alias','[1]',1);
+                CREATE TABLE forward_rules(id INTEGER PRIMARY KEY,eid TEXT,category TEXT,config_json TEXT,is_active INTEGER,sort_order INTEGER);
+                INSERT INTO forward_rules VALUES(1,'00001','图片','{"target_type":"` + tc.target + `","path_rewrite":{"old":"/v1/images/generations","new":"/images/generations"},"auth_type":"bearer"}',1,0);`
+				if err := g.DB.Exec(q).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			resp := g.post(t, t.Context(), tc.path, "application/json", []byte(tc.body))
+			data, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != tc.want || tc.want == 400 && calls.Load() != 0 {
+				t.Fatalf("status=%d calls=%d", resp.StatusCode, calls.Load())
+			}
+			if tc.want != 200 {
+				g.checkCost(t, "0")
+			}
+			if tc.name == "partial_encoding" {
+				if resp.Header.Get("X-LAIAI-Delivery") != "partial" || bytes.Contains(data, []byte("asset")) || !bytes.Contains(data, []byte("b64_json")) {
+					t.Fatalf("wrong encoding counted: %s", data)
+				}
+				g.checkCost(t, "0.04")
+			}
+		})
+	}
+}
+
+func TestM11PollAndSelection(t *testing.T) {
+	got, err := replicateFinalizeImages(t.Context(), nil, nil, "", "", []byte(`{"id":"ref","status":"succeeded","output":["bad-url","https://fixture.invalid/1","https://fixture.invalid/2","https://fixture.invalid/3"]}`), false, 2, time.Now)
+	if err != nil || bytes.Count(got, []byte(`"url"`)) != 2 || bytes.Contains(got, []byte("invalid/3")) {
+		t.Errorf("invalid output displaced valid one: %s err=%v", got, err)
+	}
+	old := replicatePollInterval
+	replicatePollInterval = time.Millisecond
+	t.Cleanup(func() { replicatePollInterval = old })
+	for _, limit := range []int{1, 2} {
+		t.Run(fmt.Sprintf("rpm_%d", limit), func(t *testing.T) {
+			var posts, gets atomic.Int32
+			g := newMediaGateway(t, "replicate", "mock/image", "{}", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == "POST" {
+					posts.Add(1)
+					_, _ = io.WriteString(w, `{"id":"pred-1","status":"processing"}`)
+				} else {
+					gets.Add(1)
+					_, _ = io.WriteString(w, `{"id":"pred-1","status":"succeeded","output":"https://fixture.invalid/1"}`)
+				}
+			})
+			g.windows.Now = func() time.Time { return time.Unix(1800000000, 0) }
+			g.ConfigureRates(admission.RatePolicy{ProviderRPM: map[string]int{"replicate": limit}}, nil)
+			resp := g.post(t, t.Context(), "/v1/images/generations", "application/json", []byte(`{"model":"alias","prompt":"hello"}`))
+			body, _ := io.ReadAll(resp.Body)
+			if posts.Load() != 1 || int(gets.Load()) != limit-1 {
+				t.Fatalf("post=%d get=%d", posts.Load(), gets.Load())
+			}
+			if limit == 1 {
+				if resp.StatusCode != 202 || !bytes.Contains(body, []byte("pred-1")) {
+					t.Fatal("lost pending prediction")
+				}
+				g.checkCost(t, "0")
+			} else if resp.StatusCode != 200 {
+				t.Fatalf("status=%d", resp.StatusCode)
+			}
+		})
+	}
 }

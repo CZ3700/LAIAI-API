@@ -129,7 +129,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		relayErr(c, http.StatusBadRequest, "model and prompt are required")
 		return
 	}
-	respFormat := strFromMap(rawMap, "response_format")
+	respFormat := strings.ToLower(imageOption(rawMap, "response_format"))
 
 	if code, msg, ok := r.gateRelayKey(c.Request.Context(), key, c.ClientIP(), model); !ok { // Key 精细管控（0012）
 		relayErr(c, code, msg)
@@ -239,7 +239,13 @@ func (r *Relay) HandleImages(c *gin.Context) {
 			inv.ForwardRuleEID = ""
 		}
 		if reqFwd != nil {
-			switch strings.ToLower(strings.TrimSpace(reqFwd.TargetType)) {
+			target := strings.ToLower(strings.TrimSpace(reqFwd.TargetType))
+			// These converters rebuild the request and have no lossless
+			// mask representation. Refuse before sending an unmasked edit.
+			if imageHasMask(rawMap) && (target == "dashscope_image" || target == "kling" || target == "gemini_image") {
+				return nil, &relayInputError{"this image adapter does not support masks"}
+			}
+			switch target {
 			case "volcengine_image":
 				upBody = buildVolcengineImageBody(upModel, rawMap, upBody, n)
 			case "dashscope_image":
@@ -330,8 +336,17 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	// Replicate 方言收尾：prediction → OpenAI images 形态（超窗轮询兜底 + b64 保真下载）。
 	// 失败 = 上游错误：释放 hold 不收费（图像按张计费，失败 = 0 张，绝不按请求张数收）。
 	if channelAdapterFamily(ch) == "replicate" {
+		pollNumber := inv.Attempts
+		allowPoll := func(ctx context.Context) bool {
+			if r.CheckDispatch(ctx, key, ch) != nil {
+				return false
+			}
+			pollNumber++
+			_, status := r.DispatchWindow(ctx, ch, inv.RequestID, pollNumber)
+			return status == 0
+		}
 		fixed, ferr := replicateFinalizeImages(resp.Request.Context(), r.clientFor(ch), r.guardedMediaClient(false),
-			strings.TrimRight(ch.BaseURL, "/"), upCred, raw, respFormat == "b64_json", n, r.Now)
+			strings.TrimRight(ch.BaseURL, "/"), upCred, raw, respFormat == "b64_json", n, r.Now, allowPoll)
 		if ferr != nil {
 			r.release(hold.ID)
 			r.Log.Warn("replicate prediction failed", "channel", ch.ID)
@@ -342,7 +357,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		raw = fixed
 	}
 
-	delivery := r.deliverImages(c, inv, hold.ID, finish, raw, n)
+	delivery := r.deliverImages(c, inv, hold.ID, finish, raw, n, respFormat)
 	if delivery.count == 0 {
 		return
 	}
