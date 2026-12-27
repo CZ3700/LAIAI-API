@@ -1751,7 +1751,7 @@ func (s *Service) recordInvocation(t *Task, status string, code int, tokens int6
 		"status":  t.Status,
 		"task_id": t.TaskID,
 	}
-	if cleaned := cloneNonEmptyJSONObject(rawUsage); len(cleaned) > 0 {
+	if cleaned := invocation.UsageCounts(rawUsage); len(cleaned) > 0 {
 		respMap["usage"] = cleaned
 	} else if tokens > 0 || t.Status == StatusSucceeded {
 		respMap["usage"] = map[string]any{

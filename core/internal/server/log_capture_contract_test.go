@@ -88,3 +88,26 @@ func TestE08UntrustedMetadata(t *testing.T) {
 		t.Error("untrusted header in operational logs")
 	}
 }
+
+func TestE08TaskUsage(t *testing.T) {
+	f, db := setupRelayServer(t)
+	ark := newMockArk(t)
+	svc := setupTaskEnv(t, f, db, ark.srv.URL)
+	svc.Rec = f.srv.relay.Rec
+	key, _ := seedUserWithCredit(t, f, "usage@capture.invalid", "10")
+	id := submitVideoTask(t, f, key)
+	ark.queryState.Store(`{"id":"cgt-1","status":"succeeded","content":{"video_url":"https://cdn.invalid/example.mp4"},
+		"usage":{"completion_tokens":50000,"completion_tokens_details":{"reasoning_tokens":42,"arguments":"private-args"},
+		"vendor":{"url":"https://example.invalid/p?sig=private-url"},"prompt_tokens":"private-prompt"}}`)
+	if n := svc.PollOnce(t.Context()); n != 1 {
+		t.Fatalf("claims=%d", n)
+	}
+	svc.Rec.Close()
+	inv := waitInvocation(t, db, "request_id=?", id)
+	if inv.CompletionTokens != 50000 || inv.Status != invocation.StatusSuccess || inv.CostUSD.String() != "0.5" {
+		t.Fatal("task accounting changed")
+	}
+	if strings.Contains(inv.ResponseContent, "private-") || !strings.Contains(inv.ResponseContent, `"completion_tokens":50000`) || !strings.Contains(inv.ResponseContent, `"reasoning_tokens":42`) || !strings.Contains(inv.ResponseContent, id) {
+		t.Error("expected only structured usage and task metadata")
+	}
+}

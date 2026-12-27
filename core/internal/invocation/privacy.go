@@ -38,6 +38,17 @@ func countFields(src any, depth int) map[string]any {
 	return dst
 }
 
+// UsageCounts projects a bare provider usage object onto the same numeric
+// fields retained by JSON and streaming diagnostics. Empty means use the
+// settled token counts instead.
+func UsageCounts(raw json.RawMessage) map[string]any {
+	var fields map[string]any
+	if len(raw) == 0 || json.Unmarshal(raw, &fields) != nil {
+		return nil
+	}
+	return countFields(fields, 0)
+}
+
 func usageEnvelope(key string, value any) string {
 	fields := countFields(value, 0)
 	if len(fields) == 0 {
