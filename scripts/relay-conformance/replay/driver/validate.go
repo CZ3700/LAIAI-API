@@ -17,6 +17,9 @@ type Result struct {
 	Started    bool    `json:"started"`
 	Written    int     `json:"written"`
 	LagNS      int64   `json:"lag_ns"`
+	ReadyNS    int64   `json:"ready_ns"`
+	WakeNS     int64   `json:"wake_ns"`
+	WorkerNS   int64   `json:"worker_ns"`
 	Status     int     `json:"status"`
 	HeadersNS  int64   `json:"headers_ns"`
 	ByteNS     int64   `json:"first_byte_ns"`

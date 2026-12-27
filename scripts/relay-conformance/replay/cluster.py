@@ -364,7 +364,7 @@ def launch(arm, args, info):
                 str(args.nodes),
                 "-fixed=" + str(args.mode == "study").lower(),
             ],
-            extra={"GOMAXPROCS": "4"},
+            extra={"GOMAXPROCS": "2" if args.cpu_partition else "4"},
         )
         services = [pg, redis, origin, *[p for _, p in nodes], caddy, drive]
         yield Session(arm, root, nodes, services, args.compress, masks is not None)

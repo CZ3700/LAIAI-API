@@ -79,6 +79,7 @@ func (l *streamLog) requestIDs() []string {
 }
 
 type replayEnv struct {
+	flushUsage                       func() error
 	root, node, profile, dsn, socket string
 	first                            bool
 	urls                             map[string]string
@@ -313,7 +314,7 @@ func (r *replayEnv) run(t *testing.T, handler http.Handler, client *http.Client,
 	defer tick.Stop()
 	next := time.Now().Add(time.Second)
 	i, step := 0, 0
-	stage := [...]string{"pre", "begin", "end", "save"}
+	stage := [...]string{"pre", "begin", "end", "flush", "save"}
 	for range tick.C {
 		if _, err := os.Stat("stop"); err == nil {
 			if step != 0 || r.inflight.Load() != 0 {
@@ -348,6 +349,12 @@ func (r *replayEnv) run(t *testing.T, handler http.Handler, client *http.Client,
 			r.sample(marker)
 			observe(marker)
 			next = time.Now().Add(time.Second)
+		case "flush":
+			// After the driver closed the gateway clock. No node queries
+			// cumulative usage until all nodes acknowledge this barrier.
+			if r.flushUsage != nil && r.flushUsage() != nil {
+				t.Fatal("key usage did not drain")
+			}
 		case "save":
 			// Allow the recorder's 250 ms tick outside the load window.
 			// Missing or dropped rows invalidate the sample in the join.

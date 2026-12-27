@@ -40,7 +40,10 @@ class Reconciliation(unittest.TestCase):
         self.nodes = [
             [
                 dict(kind="config", max_sends=3, redis=True),
-                dict(kind="summary", active=0, drops=0),
+                dict(kind="summary", active=0, drops=0, settlement=dict(
+                    keys=1, accounts=1, active=0, held=0, captured=3, entries=3,
+                    reserved_spent=930, journal_spent=930, overage=70, key_spent=1000, balance_spent=1000,
+                )),
                 dict(kind="attempt_summary", drops=0),
                 dict(
                     kind="budget",
@@ -154,6 +157,31 @@ class Reconciliation(unittest.TestCase):
     def measure(self):
         return collect("candidate", self.block, 0, 1, self.clients, self.nodes, self.receipts, 25)
 
+    def test_key_hold_and_credit_must_agree(self):
+        summary = self.nodes[0][1]
+        proof = summary.pop("settlement")
+        self.assertIn("unreconciled key or credit usage", self.measure()["missing"])
+        for k, v in proof.items():
+            with self.subTest(field=k):
+                summary["settlement"] = dict(proof, **{k: v + 1})
+                self.assertIn("unreconciled key or credit usage", self.measure()["missing"])
+                summary["settlement"] = dict(proof, **{k: float(v)})
+                self.assertIn("unreconciled key or credit usage", self.measure()["missing"])
+        summary["settlement"] = proof
+        self.assertEqual(proof, self.measure()["stats"]["settlement"])
+        summary["settlement"] = dict.fromkeys(proof, 0) | {"keys": 1, "accounts": 1}
+        self.assertIn("unreconciled key or credit usage", self.measure()["missing"])
+
+    def test_nodes_agree_after_drain(self):
+        from evidence import reconcile_usage
+        second = deepcopy(self.nodes[0])
+        self.assertEqual(reconcile_usage(self.nodes), reconcile_usage([self.nodes[0], second]))
+        second[1]["settlement"].update(key_spent=1001, balance_spent=1001, overage=71)
+        self.assertIsNone(reconcile_usage([self.nodes[0], second]))
+        second[1]["settlement"].update(key_spent=929, balance_spent=929, overage=-1)
+        self.assertIsNone(reconcile_usage([second]))
+        self.assertIsNone(reconcile_usage([self.nodes[0] + self.nodes[0]]))
+
     def test_pools_and_rejection(self):
         data = self.measure()
         self.assertEqual(data["missing"], [])
@@ -256,6 +284,21 @@ if __name__ == "__main__":
 
 
 class Attribution(unittest.TestCase):
+    def test_injection_decomposition_keeps_late_offers(self):
+        from evidence import arrival_breakdown
+        first = dict(started=True, ref="a", ready_ns=-7000, wake_ns=27_000_000,
+                     worker_ns=28_000_000, lag_ns=30_000_000)
+        second = dict(started=True, ref="b", ready_ns=11_000_000, wake_ns=12_000_000,
+                      worker_ns=12_000_000, lag_ns=12_000_000)
+        missed = dict(started=False, ref="c")
+        data = arrival_breakdown([first, second, missed], 25)
+        self.assertEqual((3, 2, 1), (data["offered"], data["started"], len(data["late"])))
+        self.assertEqual(data["late"][0], dict(ref="a", ready=0, sleep=27, worker=1, build=2, lag=30))
+        self.assertEqual(data["ms"]["ready"]["95"], 11)
+        for patch in (dict(ready_ns=29_000_000), dict(worker_ns=31_000_000), dict(wake_ns=-1),
+                      dict(ready_ns=None), dict(lag_ns=True)):
+            self.assertRaises(ValueError, arrival_breakdown, [dict(first, **patch)], 25)
+
     def test_newapi_consumption_is_not_delivery(self):
         from evidence import native_outcome
         entry = dict(status=2, stream=True, stream_status="ok", decision="request_completed",

@@ -198,6 +198,9 @@ func TestOpenLoopSaturationAndGrace(t *testing.T) {
 	defer s.Close()
 	d := driver{url: s.URL, limit: 1, client: *s.Client()}
 	rows, _, elapsed := d.drive(jobs, 5*time.Millisecond, 5*time.Millisecond, time.Second)
+	if r := rows[0]; r.ReadyNS > r.WakeNS || r.WakeNS < 0 || r.WakeNS > r.WorkerNS || r.WorkerNS > r.LagNS {
+		t.Fatalf("inconsistent scheduled send timestamps: %+v", r)
+	}
 	if !rows[0].Valid || rows[0].InWindow || elapsed < 30*time.Millisecond {
 		t.Fatalf("late valid result was lost: %+v, %s", rows[0], elapsed)
 	}

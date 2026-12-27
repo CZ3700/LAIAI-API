@@ -16,6 +16,7 @@ import (
 	"net/http/httptrace"
 	"os"
 	"regexp"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -247,12 +248,17 @@ func (d *driver) drive(jobs []Job, inject, grace, drain time.Duration) ([]Result
 		slot := i % len(bodies)
 		body := bodies[slot]
 		at := start.Add(time.Duration(j.AtNS))
+		// Record the controller, sleep, worker and request build independently.
+		// The actual offer time is still taken immediately before client.Do.
+		rows[i].ReadyNS = time.Since(at).Nanoseconds()
 		time.Sleep(time.Until(at))
+		rows[i].WakeNS = time.Since(at).Nanoseconds()
 		rows[i].Ref = j.Ref
 		select {
 		case slots <- struct{}{}:
 			wg.Go(func() {
 				defer func() { <-slots }()
+				rows[i].WorkerNS = time.Since(at).Nanoseconds()
 				d.execute(ctx, j, body, at, end, &rows[i])
 			})
 		default:
@@ -303,8 +309,10 @@ func (d *driver) run() {
 		write(fmt.Sprintf("delivered-%d", i), true)
 		jsonl(fmt.Sprintf("client-%d.jsonl", i), measure)
 		wait(fmt.Sprintf("captured-%d", i), 40*time.Second)
+		d.marker(i, "flush")
 		d.marker(i, "save")
 		write(fmt.Sprintf("window-%d.json", i), object{"workload_id": signature, "clock": "monotonic", "started_utc": start.UTC(),
+			"driver_procs":   runtime.GOMAXPROCS(0),
 			"warm_actual_ns": int64(warmTime), "client_elapsed_ns": int64(actual), "gateway_elapsed_ns": int64(gatewayElapsed),
 			"drain_actual_ns": max(0, int64(actual)-b.InjectNS), "cutoff_ns": b.InjectNS + b.GraceNS, "controller_ns": int64(time.Since(start))})
 	}

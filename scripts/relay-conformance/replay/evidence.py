@@ -191,6 +191,49 @@ def check_runtime(arm, nodes, index, stats):
     return sorted(problems)
 
 
+def arrival_breakdown(clients, max_lag_ms):
+    """Preserve total generator delay. Negative ready times are unused lead."""
+    parts = {k: [] for k in ("ready", "sleep", "worker", "build")}
+    late = []
+    for c in clients:
+        if not c["started"]:
+            continue
+        times = [c.get(k) for k in ("ready_ns", "wake_ns", "worker_ns", "lag_ns")]
+        if any(type(v) is not int for v in times) or times[1] < 0 or times != sorted(times):
+            raise ValueError("invalid arrival clocks")
+        times[0] = max(0, times[0])
+        values = dict(zip(parts, (end - start for start, end in zip([0] + times, times))))
+        for k, v in values.items():
+            parts[k].append(v)
+        if times[-1] > max_lag_ms * 1e6:
+            late.append(dict(ref=c["ref"], lag=times[-1] / 1e6, **{k: v / 1e6 for k, v in values.items()}))
+    return dict(offered=len(clients), started=len(parts["ready"]), late=late,
+                ms={k: distribution(v) for k, v in parts.items()})
+
+
+def reconcile_usage(nodes):
+    """Compare independent cumulative snapshots in integer units of 10^-8 USD."""
+    first = None
+    fields = {"keys", "accounts", "active", "held", "captured", "entries",
+              "reserved_spent", "journal_spent", "overage", "key_spent", "balance_spent"}
+    for events in nodes:
+        summaries = [event.get("settlement") for event in events if event["kind"] == "summary"]
+        if len(summaries) != 1 or not isinstance(summaries[0], dict):
+            return None
+        p = summaries[0]
+        if (set(p) != fields or any(type(v) is not int or v < 0 for v in p.values())
+                or p["keys"] != 1 or p["accounts"] != 1 or p["active"] or p["held"]
+                or p["captured"] != p["entries"]
+                or bool(p["captured"]) != bool(p["reserved_spent"])
+                or p["reserved_spent"] != p["journal_spent"]
+                or p["journal_spent"] + p["overage"] != p["balance_spent"]
+                or p["key_spent"] != p["balance_spent"]
+                or first is not None and first != p):
+            return None
+        first = p
+    return first
+
+
 def collect(arm, block, index, round_no, clients, nodes, receipts, max_lag_ms):
     issues = set()
     planned = {j["ref"]: j["at_ns"] for j in block["jobs"]}
@@ -386,6 +429,11 @@ def collect(arm, block, index, round_no, clients, nodes, receipts, max_lag_ms):
         pools=pools,
         **(seen_guards if not issues else dict.fromkeys(seen_guards)),
     )
+    if arm in ("candidate", "laiai_base"):
+        proof = reconcile_usage(nodes)
+        if proof is None or proof["captured"] < row["successes"]:
+            issues.add("unreconciled key or credit usage")
+        summary["settlement"] = proof
     return {"row": row, "stats": summary, "missing": sorted(issues), "settings": all_events["config"]}
 
 
@@ -418,6 +466,7 @@ def validate_pair(peers, conditions):
             or (name == "new_api" and (not config["log_consume"] or not config["monitor"]["Enabled"]
                                       or config["log_error"] != (profile == "tuned")))
             or (name == "candidate" and config["telemetry"] != "full")
+            or (name != "new_api" and (config.get("usage_window_ms") != 200 or config.get("settings_warmed") is not True))
             or (config["mode"], config.get("policy")) != expected[name]
             or config["runtime_procs"] * conditions["nodes"] != conditions["cpu_runtime_threads"]
             or config["memory_bytes"] * conditions["nodes"] != conditions["go_memory_mib"] * 1024 * 1024
@@ -449,6 +498,8 @@ def validate_sessions(peers, order, conditions, previous):
         window = item["stats"]["window"]
         processes = window["processes"]
         placement = conditions.get("cpu_partition")
+        if type(window.get("driver_procs")) is not int or window["driver_procs"] != (2 if placement else 4):
+            item["missing"].append("load-generator concurrency changed")
         if placement is not None:
             masks = service_masks(placement, conditions["nodes"])
             if conditions.get("cpu_runtime_threads") != 2 or canonical(window.get("affinity")) != canonical(
@@ -511,6 +562,7 @@ def read_arm(folder, arm, block, round_no, nodes, max_lag_ms, faults):
         raise ValueError("unregistered requests in captures")
     clients = lines(folder / "client.jsonl")
     row = collect(arm, block, window["sequence"], round_no, clients, gw, upstream, max_lag_ms)
+    row["stats"]["arrival"] = arrival_breakdown(clients, max_lag_ms)
     if (
         window["clock"] != "monotonic"
         or window["warm_actual_ns"] < block["warm_ns"]
@@ -542,6 +594,7 @@ def read_arm(folder, arm, block, round_no, nodes, max_lag_ms, faults):
     ]
     if block["warm"]:
         warm = lines(folder / "warm.jsonl")
+        row["stats"]["warm_arrival"] = arrival_breakdown(warm, max_lag_ms)
         row["stats"]["warm_bad_writes"] = sum(not c["started"] or c["written"] != 1 for c in warm)
         row["stats"]["warm_successes"] = sum(c["valid"] for c in warm)
         row["stats"]["warm_lag_max_ms"] = max((c["lag_ns"] / 1e6 for c in warm), default=None)

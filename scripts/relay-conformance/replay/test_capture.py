@@ -43,13 +43,16 @@ class SessionControls(unittest.TestCase):
         mask = service_masks("linux-8", 1)
         settings = {"mode": "short-study", "nodes": 1, "cpu_partition": "linux-8", "cpu_runtime_threads": 2}
         for when in ("before", "after"):
-            for variant in ("ok", "missing", "shared", "unregistered", "type", "budget"):
+            for variant in ("ok", "missing", "shared", "unregistered", "type", "budget", "driver"):
                 p = self.pair(0, 100)
                 for peer in p.values():
+                    peer["stats"]["window"]["driver_procs"] = 2
                     peer["stats"]["window"]["affinity"] = {"before": deepcopy(mask), "after": deepcopy(mask)}
                 sample = p["new_api"]["stats"]["window"]["affinity"]
                 config = dict(settings)
-                if variant == "missing":
+                if variant == "driver":
+                    p["new_api"]["stats"]["window"]["driver_procs"] = 4
+                elif variant == "missing":
                     del sample[when]
                 elif variant == "shared":
                     sample[when][3] = [6, 7]
@@ -89,6 +92,7 @@ class SessionControls(unittest.TestCase):
                     warm_offers=0,
                     balances=[marker(stage) for stage in ("pre", "begin", "end")],
                     window=dict(
+                        driver_procs=4,
                         sequence=seq,
                         open_ns=start,
                         closed_ns=start + 10,
