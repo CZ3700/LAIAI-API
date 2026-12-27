@@ -2,7 +2,6 @@ package server
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -20,7 +19,11 @@ func TestChatNClampedInForwardedBody(t *testing.T) {
 			gotN = v
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"id":"x","choices":[{"message":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":5,"completion_tokens":5}}`)
+		choices := make([]map[string]any, 128)
+		for i := range choices {
+			choices[i] = map[string]any{"index": i, "message": map[string]string{"role": "assistant", "content": "hi"}, "finish_reason": "stop"}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "x", "choices": choices, "usage": map[string]int{"prompt_tokens": 5, "completion_tokens": 5}})
 	}))
 	defer up.Close()
 	setupChannelAndPrice(t, srv, up.URL)

@@ -95,7 +95,9 @@ func (r *Relay) HandleGeminiNative(c *gin.Context) {
 	c.Set(ingressProtocolKey, "gemini")
 	r.HandleChatCompletions(c)
 	c.Writer = orig
-	gw.finalize()
+	if c.Request.Context().Err() == nil {
+		gw.finalize()
+	}
 }
 
 func geminiErr(c *gin.Context, status int, grpcStatus, msg string) {
@@ -442,7 +444,7 @@ func (w *geminiInboundWriter) WriteHeaderNow() {
 }
 
 func (w *geminiInboundWriter) WriteHeader(code int) {
-	if w.status == 0 {
+	if !w.ResponseWriter.Written() {
 		w.status = code
 	}
 	if w.stream && code == http.StatusOK && !w.sseStarted {
@@ -489,6 +491,10 @@ func (w *geminiInboundWriter) drainSSE() {
 		trimmed := strings.TrimSpace(line)
 		data, ok := strings.CutPrefix(trimmed, "data: ")
 		if !ok || data == "[DONE]" || data == "" {
+			continue
+		}
+		if _, ok := openaiErrorFrame(data); ok {
+			_, _ = w.ResponseWriter.WriteString("data: {\"error\":{\"code\":502,\"status\":\"UNAVAILABLE\",\"message\":\"upstream stream ended abnormally\"}}\n\n")
 			continue
 		}
 		var chunk struct {

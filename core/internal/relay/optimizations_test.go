@@ -208,12 +208,15 @@ func TestAnthropicThinkingSignatureAndRedactedRoundtrip(t *testing.T) {
 			`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
 			`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step"}}`,
 			`data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_stream"}}`,
+			`data: {"type":"content_block_stop","index":0}`,
 			`data: {"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"sec_blob"}}`,
+			`data: {"type":"content_block_stop","index":1}`,
 			`data: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}`,
 			`data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"done"}}`,
+			`data: {"type":"content_block_stop","index":2}`,
 			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}`,
 			`data: {"type":"message_stop"}`,
-		}, "\n") + "\n"
+		}, "\n\n") + "\n\n"
 
 		recPipe := httptest.NewRecorder()
 		cPipe, _ := gin.CreateTestContext(recPipe)

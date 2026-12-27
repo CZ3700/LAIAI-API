@@ -529,6 +529,7 @@ func (r *Relay) audioPreamble(c *gin.Context, t0 time.Time) (*identity.APIKey, *
 	setClientMeta(inv, c)
 	c.Header("X-Request-Id", inv.RequestID)
 	finish := func(status string, code int, brief string) {
+		r.finishForward(c, inv, status, code)
 		if r.Rec == nil {
 			return
 		}

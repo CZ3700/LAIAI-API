@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -410,8 +409,9 @@ func (anthropicAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, er
 		return usage{}, 0, fmt.Errorf("%w: %v", errStreamReadFail, err)
 	}
 	var resp struct {
-		ID      string `json:"id"`
-		Model   string `json:"model"`
+		Error   json.RawMessage `json:"error"`
+		ID      string          `json:"id"`
+		Model   string          `json:"model"`
 		Content []struct {
 			Type      string          `json:"type"`
 			Text      string          `json:"text"`
@@ -425,10 +425,8 @@ func (anthropicAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, er
 		StopReason string         `json:"stop_reason"`
 		Usage      anthropicUsage `json:"usage"`
 	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		// 解析失败原样透传（不丢上游信息），usage 走兜底估算
-		c.Data(http.StatusOK, "application/json", raw)
-		return usage{}, len(raw), nil
+	if json.Unmarshal(raw, &resp) != nil || len(resp.Content) == 0 || presentJSON(resp.Error) {
+		return usage{}, 0, errInvalidOutput
 	}
 	var text strings.Builder
 	var reasoning strings.Builder // 扩展思考内容 → reasoning_content（A-2）
@@ -450,10 +448,10 @@ func (anthropicAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, er
 				redactedThinking = append(redactedThinking, block.Data)
 			}
 		case "tool_use":
-			args := string(block.Input)
-			if args == "" {
-				args = "{}"
+			if block.ID == "" || block.Name == "" || !validJSONObject(block.Input) {
+				return usage{}, 0, errInvalidOutput
 			}
+			args := string(block.Input)
 			if block.Name == anthropicJSONEmuTool {
 				// response_format json_schema 模拟：哨兵工具的 input 就是结构化输出本体，
 				// 重写回 content（客户端并没有要工具，它要的是 JSON 内容）。
@@ -517,7 +515,7 @@ func (anthropicAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, er
 		},
 	}
 	c.JSON(http.StatusOK, converted)
-	u := usage{PromptTokens: resp.Usage.promptTotal(), CompletionTokens: resp.Usage.OutputTokens, FinishReason: finishReason}
+	u := usage{completed: true, Present: bytes.Contains(raw, []byte(`"usage"`)), PromptTokens: resp.Usage.promptTotal(), CompletionTokens: resp.Usage.OutputTokens, FinishReason: finishReason}
 	u.PromptTokensDetails.CachedTokens = resp.Usage.CacheReadInputTokens // 缓存读按折扣价计费（P2-9）
 	u.CacheWrite5m, u.CacheWrite1h = cw5m, cw1h                          // 写缓存溢价补收
 	return u, len(raw), nil
@@ -528,19 +526,9 @@ func (anthropicAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 	w := c.Writer
 
 	var u usage
-	outBytes := 0
-	emit := func(payload any) {
-		raw, err := marshalJSON(payload)
-		if err != nil {
-			return
-		}
-		outBytes += len(raw)
-		_, _ = w.Write(sseDataPrefixBytes)
-		_, _ = w.Write(raw)
-		_, _ = w.WriteString("\n\n")
-		w.Flush()
-	}
-
+	sink := chunkSink{w: w}
+	emit := sink.emit
+	var progress messagesProgress
 	finishReason := "stop"
 	// 并发 tool calls 状态机（知识库 §5 边角 1，NewAPI rc.10 同款问题）：
 	// Claude 的 content block index 含 text 块，OpenAI 的 tool_calls index 只数工具——
@@ -549,38 +537,19 @@ func (anthropicAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 	toolCount := 0
 	jsonEmuBlocks := map[int]bool{} // response_format json_schema 模拟：哨兵工具块 → 重写为 content 流
 	isAnthropicIngress := ingressProtocol(c) == "anthropic"
-	err := pumpLineBytes(c.Request.Context(), body, w, func(rawLine []byte) error {
-		data, ok := bytes.CutPrefix(rawLine, sseDataPrefixBytes)
-		if !ok {
-			return nil // event: 行与空行不需要（data JSON 自带 type）
-		}
-		var ev struct {
-			Type    string `json:"type"`
-			Index   int    `json:"index"`
-			Message struct {
-				Usage anthropicUsage `json:"usage"`
-			} `json:"message"`
-			ContentBlock struct {
-				Type string `json:"type"`
-				ID   string `json:"id"`
-				Name string `json:"name"`
-				Data string `json:"data"` // redacted_thinking 密文块
-			} `json:"content_block"`
-			Delta struct {
-				Type        string `json:"type"`
-				Text        string `json:"text"`
-				Thinking    string `json:"thinking"`  // thinking_delta 增量（A-2）
-				Signature   string `json:"signature"` // signature_delta 签名
-				PartialJSON string `json:"partial_json"`
-				StopReason  string `json:"stop_reason"`
-			} `json:"delta"`
-			Usage anthropicUsage `json:"usage"`
-		}
-		if unmarshalJSON(data, &ev) != nil {
+	err := pumpProtocol(c.Request.Context(), body, w, func(event *protocolEvent) error {
+		if len(event.data) == 0 {
 			return nil
+		}
+		var ev messagesEvent
+		if err := progress.accept(event, &ev); err != nil {
+			return err
 		}
 		switch ev.Type {
 		case "message_start":
+			u.Present = bytes.Contains(event.data, []byte(`"input_tokens"`))
+			u.missingInput = !u.Present
+			u.missingOutput = true
 			u.PromptTokens = ev.Message.Usage.promptTotal()
 			u.PromptTokensDetails.CachedTokens = ev.Message.Usage.CacheReadInputTokens // 缓存读折扣计费（P2-9）
 			u.CacheWrite5m, u.CacheWrite1h = ev.Message.Usage.cacheWrites()            // 写缓存溢价补收
@@ -645,8 +614,10 @@ func (anthropicAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 				}
 			}
 		case "message_delta":
-			if ev.Usage.OutputTokens > 0 {
-				u.CompletionTokens = ev.Usage.OutputTokens
+			if bytes.Contains(event.data, []byte(`"output_tokens"`)) {
+				u.Present = true
+				u.missingOutput = false
+				u.CompletionTokens = max(0, ev.Usage.OutputTokens)
 			}
 			if ev.Delta.StopReason != "" {
 				finishReason = mapStopReason(ev.Delta.StopReason)
@@ -662,19 +633,18 @@ func (anthropicAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 					// 缓存读/写随末帧带出（对抗 review：此前流式丢 cached_tokens，inbound 回显失真）
 					"prompt_tokens_details":       gin.H{"cached_tokens": u.PromptTokensDetails.CachedTokens},
 					"cache_creation_input_tokens": u.CacheWrite5m + u.CacheWrite1h}})
-			_, _ = w.WriteString("data: [DONE]\n\n")
-			w.Flush()
+			u.completed = true
+			u.FinishReason = finishReason
+			sink.done()
+			if sink.err != nil {
+				return sink.err
+			}
+			return errTerminalRead
 		}
-		return nil
+		return sink.err
 	})
-	// 排障闭环（0045）：只在真收到过上游 stop_reason 时记 finish_reason；截断/断连（err!=nil，
-	// 从未走到 message_delta）留空，不把默认 "stop" 伪造成真实收尾（对抗 review，对齐 openai/gemini 口径）。
-	if err == nil {
-		u.FinishReason = finishReason
-	} else if errors.Is(err, errStreamMaxDuration) {
-		emitStreamError(w, "stream exceeded max duration")
-	} else { // 截断流（无 message_stop）：补 error 帧，不可计 success
-		emitStreamError(w, "upstream stream ended abnormally")
+	if err == nil && !progress.stopped {
+		err = errMissingTerminal
 	}
-	return u, outBytes, err
+	return u, sink.n, endStream(c, err)
 }

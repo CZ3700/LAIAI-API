@@ -52,7 +52,9 @@ func (r *Relay) HandleResponses(c *gin.Context) {
 	c.Set(ingressProtocolKey, "responses") // 请求日志真实入站方言（排障闭环 0045）
 	r.HandleChatCompletions(c)
 	c.Writer = orig
-	rw.finalize()
+	if c.Request.Context().Err() == nil {
+		rw.finalize()
+	}
 }
 
 // responsesErr 写 Responses 形态错误包络（{error:{type,message,code,param}}）。
@@ -365,6 +367,7 @@ func responsesTextFormatToResponseFormat(format any) map[string]any {
 
 // responsesWriter 包住真实 gin.ResponseWriter，把适配器写出的 OpenAI 响应实时转成 Responses 格式。
 type responsesWriter struct {
+	finalized bool
 	gin.ResponseWriter
 	stream     bool
 	status     int
@@ -444,6 +447,10 @@ func (w *responsesWriter) pumpSSE() {
 
 // finalize：HandleChatCompletions 返回后收尾。
 func (w *responsesWriter) finalize() {
+	if w.finalized {
+		return
+	}
+	w.finalized = true
 	switch {
 	case w.Status() >= 400:
 		w.writeErrorEnvelope()

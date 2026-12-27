@@ -67,7 +67,9 @@ func (r *Relay) HandleAnthropicMessages(c *gin.Context) {
 	c.Set(ingressProtocolKey, "anthropic") // 请求日志真实入站方言（排障闭环 0045）
 	r.HandleChatCompletions(c)
 	c.Writer = orig
-	aw.finalize()
+	if c.Request.Context().Err() == nil {
+		aw.finalize()
+	}
 }
 
 // anthropicErr 写 Anthropic 形态错误包络（type/error.type/message）。
@@ -445,6 +447,7 @@ func toInt(v any) (int, bool) {
 // anthropicWriter 包住真实 gin.ResponseWriter，把适配器写出的 OpenAI 响应实时转成 Anthropic 格式。
 // 嵌入原 writer：Header/Hijack/CloseNotify/Pusher 等直接透传；只覆写 body 写入与状态相关方法。
 type anthropicWriter struct {
+	finalized          bool
 	gin.ResponseWriter // orig
 	stream             bool
 	status             int
@@ -548,6 +551,10 @@ func openaiErrorFrame(data string) (string, bool) {
 
 // finalize：HandleChatCompletions 返回后收尾。
 func (w *anthropicWriter) finalize() {
+	if w.finalized {
+		return
+	}
+	w.finalized = true
 	switch {
 	case w.Status() >= 400:
 		w.writeErrorEnvelope()

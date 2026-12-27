@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -318,6 +317,7 @@ func (g geminiUsage) completionTotal() int64 {
 }
 
 type geminiCandidate struct {
+	Index   int `json:"index"`
 	Content struct {
 		Parts []geminiPart `json:"parts"`
 	} `json:"content"`
@@ -332,6 +332,7 @@ type geminiPart struct {
 	Text         string `json:"text"`
 	Thought      bool   `json:"thought"`
 	FunctionCall *struct {
+		ID   string          `json:"id"`
 		Name string          `json:"name"`
 		Args json.RawMessage `json:"args"`
 	} `json:"functionCall"`
@@ -373,167 +374,166 @@ func renderGeminiPart(p geminiPart, text, reasoning *strings.Builder) {
 func (geminiAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, error) {
 	raw, err := readResponseBody(body, maxJSONResponseBytes)
 	if err != nil {
-		return usage{}, 0, fmt.Errorf("%w: %v", errStreamReadFail, err)
+		return usage{}, 0, errStreamReadFail
 	}
-	var resp struct {
-		Candidates    []geminiCandidate `json:"candidates"`
-		UsageMetadata geminiUsage       `json:"usageMetadata"`
-		ModelVersion  string            `json:"modelVersion"`
+	var resp geminiResult
+	if unmarshalJSON(raw, &resp) != nil || presentJSON(resp.Error) {
+		return usage{}, 0, errInvalidOutput
 	}
-	if err := json.Unmarshal(raw, &resp); err != nil || len(resp.Candidates) == 0 {
-		c.Data(http.StatusOK, "application/json", raw)
-		return usage{}, len(raw), nil
+	u := geminiReport(resp.UsageMetadata)
+	blocked := resp.PromptFeedback != nil && resp.PromptFeedback.BlockReason != ""
+	if blocked {
+		resp.Candidates = []geminiCandidate{{FinishReason: "SAFETY"}}
 	}
-	cand := resp.Candidates[0]
-	var text, reasoning strings.Builder
-	var toolCalls []gin.H
-	toolIdx := 0 // 只数 tool_use（与 pipeSSE 的 toolCount 同口径），避免按 parts 下标编号致流/非流 id 不一致
-	for _, p := range cand.Content.Parts {
-		renderGeminiPart(p, &text, &reasoning) // text/reasoning/图像/代码（A-3/A-4）
-		if p.FunctionCall != nil {
-			args := string(p.FunctionCall.Args)
-			if args == "" {
-				args = "{}"
+	if len(resp.Candidates) == 0 || len(resp.Candidates) > maxChoiceCount || (!blocked && len(resp.Candidates) < c.GetInt(chatChoiceCountKey)) {
+		return usage{}, 0, errInvalidOutput
+	}
+	seen := make(map[int]bool)
+	choices := make([]gin.H, 0, len(resp.Candidates))
+	for _, cand := range resp.Candidates {
+		if cand.Index < 0 || cand.Index >= len(resp.Candidates) || seen[cand.Index] {
+			return usage{}, 0, errInvalidOutput
+		}
+		seen[cand.Index] = true
+		var text, reasoning strings.Builder
+		var tools []gin.H
+		for _, part := range cand.Content.Parts {
+			renderGeminiPart(part, &text, &reasoning)
+			if part.FunctionCall != nil {
+				if part.FunctionCall.Name == "" || len(part.FunctionCall.Args) > 0 && !validJSONObject(part.FunctionCall.Args) {
+					return usage{}, 0, errInvalidOutput
+				}
+				tools = append(tools, mapGeminiPart(part, cand.Index, len(tools), false))
 			}
-			toolCalls = append(toolCalls, gin.H{
-				"id":       fmt.Sprintf("call_gemini_%d", toolIdx), // Gemini 无 call id，合成稳定 id
-				"type":     "function",
-				"function": gin.H{"name": p.FunctionCall.Name, "arguments": args},
-			})
-			toolIdx++
 		}
-	}
-	message := gin.H{"role": "assistant", "content": text.String()}
-	if reasoning.Len() > 0 {
-		message["reasoning_content"] = reasoning.String() // 思考摘要分离（A-4）
-	}
-	if len(toolCalls) > 0 {
-		message["tool_calls"] = toolCalls
-		if text.Len() == 0 {
-			message["content"] = nil
+		finish := mapGeminiFinishReason(cand.FinishReason, len(tools) > 0)
+		if text.Len() == 0 && reasoning.Len() == 0 && len(tools) == 0 && finish == "stop" {
+			return usage{}, 0, errInvalidOutput
 		}
+		msg := gin.H{"role": "assistant", "content": text.String()}
+		if reasoning.Len() > 0 {
+			msg["reasoning_content"] = reasoning.String()
+		}
+		if len(tools) > 0 {
+			msg["tool_calls"] = tools
+			if text.Len() == 0 {
+				msg["content"] = nil
+			}
+		}
+		if cand.Index == 0 {
+			u.FinishReason = finish
+		}
+		choices = append(choices, gin.H{"index": cand.Index, "message": msg, "finish_reason": finish})
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"id":     "chatcmpl-gemini",
-		"object": "chat.completion",
-		"model":  resp.ModelVersion,
-		"choices": []gin.H{{
-			"index":         0,
-			"message":       message,
-			"finish_reason": mapGeminiFinishReason(cand.FinishReason, len(toolCalls) > 0),
-		}},
-		"usage": gin.H{
-			"prompt_tokens":             resp.UsageMetadata.PromptTokenCount,
-			"completion_tokens":         resp.UsageMetadata.completionTotal(),
-			"total_tokens":              resp.UsageMetadata.PromptTokenCount + resp.UsageMetadata.completionTotal(),
-			"prompt_tokens_details":     gin.H{"cached_tokens": resp.UsageMetadata.CachedContentTokenCount},
-			"completion_tokens_details": gin.H{"reasoning_tokens": resp.UsageMetadata.ThoughtsTokenCount},
-		},
-	})
-	u := usage{PromptTokens: resp.UsageMetadata.PromptTokenCount, CompletionTokens: resp.UsageMetadata.completionTotal(),
-		FinishReason: mapGeminiFinishReason(cand.FinishReason, len(toolCalls) > 0)}
-	u.PromptTokensDetails.CachedTokens = resp.UsageMetadata.CachedContentTokenCount // 缓存折扣计费（P2-9）
-	u.CompletionTokensDetails.ReasoningTokens = resp.UsageMetadata.ThoughtsTokenCount
+	result := gin.H{"id": "chatcmpl-gemini", "object": "chat.completion", "model": resp.ModelVersion, "choices": choices}
+	if u.Present {
+		result["usage"] = chatTokenReport(u)
+	}
+	if blocked {
+		result["promptFeedback"] = resp.PromptFeedback
+	}
+	c.JSON(http.StatusOK, result)
+	u.completed = true
 	return u, len(raw), nil
+}
+
+func chatTokenReport(u usage) gin.H {
+	return gin.H{
+		"prompt_tokens": u.PromptTokens, "completion_tokens": u.CompletionTokens, "total_tokens": u.PromptTokens + u.CompletionTokens,
+		"prompt_tokens_details":     gin.H{"cached_tokens": u.Cached()},
+		"completion_tokens_details": gin.H{"reasoning_tokens": u.CompletionTokensDetails.ReasoningTokens},
+	}
 }
 
 func (geminiAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error) {
 	sseHeaders(c)
-	w := c.Writer
-
+	sink := chunkSink{w: c.Writer}
 	var u usage
-	outBytes := 0
-	emit := func(payload any) {
-		raw, err := marshalJSON(payload)
-		if err != nil {
-			return
-		}
-		outBytes += len(raw)
-		_, _ = w.Write(sseDataPrefixBytes)
-		_, _ = w.Write(raw)
-		_, _ = w.WriteString("\n\n")
-		w.Flush()
+	progress := geminiProgress{expected: c.GetInt(chatChoiceCountKey)}
+	type output struct {
+		tools     int
+		finish    string
+		delivered bool
 	}
-
-	finishReason := "stop"
-	sentRole := false
-	toolCount := 0
-	err := pumpLineBytes(c.Request.Context(), body, w, func(rawLine []byte) error {
-		data, ok := bytes.CutPrefix(rawLine, sseDataPrefixBytes)
-		if !ok {
+	choices := map[int]*output{}
+	emit := func(i int, delta gin.H) {
+		sink.emit(gin.H{"object": "chat.completion.chunk", "choices": []gin.H{{"index": i, "delta": delta}}})
+	}
+	err := pumpProtocol(c.Request.Context(), body, c.Writer, func(e *protocolEvent) error {
+		if len(e.data) == 0 {
 			return nil
 		}
-		var chunk struct {
-			Candidates    []geminiCandidate `json:"candidates"`
-			UsageMetadata *geminiUsage      `json:"usageMetadata"`
-		}
-		if unmarshalJSON(data, &chunk) != nil {
-			return nil
+		var chunk geminiResult
+		if err := progress.accept(e, &chunk); err != nil {
+			return err
 		}
 		if chunk.UsageMetadata != nil {
-			u.PromptTokens = chunk.UsageMetadata.PromptTokenCount
-			u.CompletionTokens = chunk.UsageMetadata.completionTotal()                       // 累计值，取最后一次；含 thoughts（思考 token 计费）
-			u.PromptTokensDetails.CachedTokens = chunk.UsageMetadata.CachedContentTokenCount // 缓存折扣（P2-9）
-			u.CompletionTokensDetails.ReasoningTokens = chunk.UsageMetadata.ThoughtsTokenCount
+			u = geminiReport(chunk.UsageMetadata)
 		}
-		if len(chunk.Candidates) == 0 {
+		if progress.blocked {
+			choices[0] = &output{finish: "content_filter"}
 			return nil
 		}
-		if !sentRole {
-			sentRole = true
-			emit(gin.H{"object": "chat.completion.chunk",
-				"choices": []gin.H{{"index": 0, "delta": gin.H{"role": "assistant"}}}})
-		}
-		cand := chunk.Candidates[0]
-		for _, p := range cand.Content.Parts {
-			// text/thought/图像/代码渲染到临时 builder 再逐项 emit（与非流 renderGeminiPart 同口径，A-3/A-4）
-			var t, r strings.Builder
-			renderGeminiPart(p, &t, &r)
-			if r.Len() > 0 {
-				emit(gin.H{"object": "chat.completion.chunk",
-					"choices": []gin.H{{"index": 0, "delta": gin.H{"reasoning_content": r.String()}}}})
+		for _, cand := range chunk.Candidates {
+			state := choices[cand.Index]
+			if state == nil {
+				state = &output{}
+				choices[cand.Index] = state
 			}
-			if t.Len() > 0 {
-				emit(gin.H{"object": "chat.completion.chunk",
-					"choices": []gin.H{{"index": 0, "delta": gin.H{"content": t.String()}}}})
-			}
-			if p.FunctionCall != nil {
-				args := string(p.FunctionCall.Args)
-				if args == "" {
-					args = "{}"
+			for _, part := range cand.Content.Parts {
+				var text, reason strings.Builder
+				renderGeminiPart(part, &text, &reason)
+				if text.Len() == 0 && reason.Len() == 0 && part.FunctionCall == nil {
+					continue
 				}
-				emit(gin.H{"object": "chat.completion.chunk",
-					"choices": []gin.H{{"index": 0, "delta": gin.H{"tool_calls": []gin.H{{
-						"index": toolCount, "id": fmt.Sprintf("call_gemini_%d", toolCount),
-						"type": "function", "function": gin.H{"name": p.FunctionCall.Name, "arguments": args},
-					}}}}}})
-				toolCount++
-				finishReason = "tool_calls"
+				if !state.delivered {
+					emit(cand.Index, gin.H{"role": "assistant"})
+					state.delivered = true
+				}
+				if reason.Len() > 0 {
+					emit(cand.Index, gin.H{"reasoning_content": reason.String()})
+				}
+				if text.Len() > 0 {
+					emit(cand.Index, gin.H{"content": text.String()})
+				}
+				if part.FunctionCall != nil {
+					if part.FunctionCall.Name == "" || len(part.FunctionCall.Args) > 0 && !validJSONObject(part.FunctionCall.Args) {
+						return errInvalidOutput
+					}
+					emit(cand.Index, gin.H{"tool_calls": []gin.H{mapGeminiPart(part, cand.Index, state.tools, true)}})
+					state.tools++
+					e.kind = eventTool
+				}
+			}
+			if cand.FinishReason != "" {
+				state.finish = mapGeminiFinishReason(cand.FinishReason, state.tools > 0)
+				if !state.delivered && state.finish == "stop" {
+					return errInvalidOutput
+				}
 			}
 		}
-		if cand.FinishReason != "" && finishReason != "tool_calls" {
-			finishReason = mapGeminiFinishReason(cand.FinishReason, false)
-		}
-		return nil
+		return sink.err
 	})
-	if err != nil { // 截断流：发 error 帧而非合成"正常收尾"帧，不可计 success
-		if errors.Is(err, errStreamMaxDuration) {
-			emitStreamError(w, "stream exceeded max duration")
-		} else {
-			emitStreamError(w, "upstream stream ended abnormally")
-		}
-		return u, outBytes, err
+	if err == nil && !progress.complete() {
+		err = errMissingTerminal
 	}
-
-	// Gemini 流无 [DONE]：上游 EOF 后由我们合成收尾帧（OpenAI 客户端依赖它）
-	emit(gin.H{"object": "chat.completion.chunk",
-		"choices": []gin.H{{"index": 0, "delta": gin.H{}, "finish_reason": finishReason}},
-		"usage": gin.H{"prompt_tokens": u.PromptTokens, "completion_tokens": u.CompletionTokens,
-			"total_tokens":              u.PromptTokens + u.CompletionTokens,
-			"prompt_tokens_details":     gin.H{"cached_tokens": u.PromptTokensDetails.CachedTokens},
-			"completion_tokens_details": gin.H{"reasoning_tokens": u.CompletionTokensDetails.ReasoningTokens}}})
-	_, _ = w.WriteString("data: [DONE]\n\n")
-	w.Flush()
-	u.FinishReason = finishReason // 排障闭环（0045）
-	return u, outBytes, nil
+	if err != nil {
+		return u, sink.n, endStream(c, err)
+	}
+	final := make([]gin.H, 0, len(choices))
+	for i := range len(choices) {
+		if choices[i] == nil || choices[i].finish == "" {
+			return u, sink.n, endStream(c, errMissingTerminal)
+		}
+		final = append(final, gin.H{"index": i, "delta": gin.H{}, "finish_reason": choices[i].finish})
+	}
+	u.completed = true
+	u.FinishReason = choices[0].finish
+	last := gin.H{"object": "chat.completion.chunk", "choices": final}
+	if u.Present {
+		last["usage"] = chatTokenReport(u)
+	}
+	sink.emit(last)
+	sink.done()
+	return u, sink.n, sink.err
 }

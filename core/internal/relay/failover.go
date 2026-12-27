@@ -26,11 +26,11 @@ import (
 
 // forwardOpts：一次非 chat 换渠道转发的模态参数。
 type forwardOpts struct {
-	model       string // 选路模型名（对外名）
-	key         *identity.APIKey
-	hold        *ledger.Hold // 提交时冻结的 hold（全失败时 release）
-	unsupported error        // build 返回它（==）→ 该 provider 不支持本模态，400 终止不换渠道
-	modality    string       // 400 消息/finish brief 用："embeddings"/"rerank"/"audio"/"image generation"/"image editing"
+	model          string // 选路模型名（对外名）
+	key            *identity.APIKey
+	hold           *ledger.Hold // 提交时冻结的 hold（全失败时 release）
+	unsupported    error        // build 返回它（==）→ 该 provider 不支持本模态，400 终止不换渠道
+	modality       string       // 400 消息/finish brief 用："embeddings"/"rerank"/"audio"/"image generation"/"image editing"
 	logLabel       string       // 日志前缀："embeddings"/"rerank"/"audio"/"images"/"image-edit"
 	policy         string       // 路由策略（0043，resolveRoutePolicy 求解；空=order 默认加权随机）
 	attemptTimeout time.Duration
@@ -47,7 +47,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 	exclude := map[uint64]bool{}
 	failedSubs := map[uint64]bool{}
 	var lastStatus int
-	var lastBody []byte
+
 	snap, snapErr := r.cachedRouteSnapshot() // 取一次预编译路由快照，maxAttempts 次重试复用（WS-2）
 	breaker := r.newBreakerPicker()          // 熔断闸（breaker.go）：与 chat 主循环同款
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -78,14 +78,14 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		if !credOK {
 			r.Log.Error("channel has no usable credential", "channel", ch.ID)
 			MarkAttemptFailed(ch, exclude, failedSubs)
-			lastStatus, lastBody = http.StatusServiceUnavailable, []byte(`{"error":{"message":"upstream configuration error"}}`)
+			lastStatus = http.StatusServiceUnavailable
 			continue
 		}
 		credential, e := r.decryptChannelCredential(credEnc, prePlain)
 		if e != nil {
 			r.Log.Error("channel credential decrypt failed", "channel", ch.ID, "cred", credID, "err", e)
 			MarkAttemptFailed(ch, exclude, failedSubs)
-			lastStatus, lastBody = http.StatusServiceUnavailable, []byte(`{"error":{"message":"upstream configuration error"}}`)
+			lastStatus = http.StatusServiceUnavailable
 			continue
 		}
 		attBudget := o.attemptTimeout
@@ -120,14 +120,12 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			r.observe(ch.ID, false)     // 健康分：网络不可达
 			r.breakerNote(ch.ID, false) // 熔断：不可达计一次
 			MarkAttemptFailed(ch, exclude, failedSubs)
-			lastStatus, lastBody = http.StatusBadGateway, []byte(`{"error":{"message":"upstream unreachable"}}`)
+			lastStatus = http.StatusBadGateway
 			resp = nil
 			continue
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			r.enableChannelIfDisabled(ch)
-			r.resetKeyFailures(credID)
-			r.breakerNote(ch.ID, true) // 熔断：成功即闭合
+			c.Set(forwardKey, &forwardAttempt{ch: ch, credID: credID, wire: trackWire(c)})
 			inv.UpstreamErrorCode = "" // 成功清前次失败尝试的错误码（对抗 review，同 chat 主循环）
 			resp.Body = wrapBodyCancel(resp.Body, attCancel)
 			return resp, ch, false // 成功：winCh=ch，hold 留给调用方 settle
@@ -148,7 +146,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			r.noteSuggestDisable(ch.ID, disp.Reason)     // 硬故障 → 禁用建议（B-2，不自动禁）
 			r.noteKeyFailure(credID, ch.ID, disp.Reason) // 多 key：禁 key 而非渠道（0034）
 		}
-		lastStatus, lastBody = resp.StatusCode, errBody
+		lastStatus = resp.StatusCode
 		resp = nil
 		if !disp.Retryable {
 			break
@@ -163,6 +161,49 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		return nil, nil, true
 	}
 	finish(invocation.StatusUpstreamError, lastStatus, fmt.Sprintf("upstream status %d after %d attempts", lastStatus, inv.Attempts))
-	c.Data(lastStatus, "application/json", lastBody)
+	writeUpstreamRejection(c, lastStatus, inv.UpstreamErrorCode)
 	return nil, nil, true
+}
+
+const forwardKey = "relay.forward"
+
+type forwardAttempt struct {
+	ch     *Channel
+	credID uint64
+	wire   *wireWriter
+	done   bool
+}
+
+// The caller validates the actual modality response, after the headers.
+// A downstream write fault never contributes to upstream failure streaks.
+func (r *Relay) finishForward(c *gin.Context, inv *invocation.Invocation, status string, code int) {
+	v, ok := c.Get(forwardKey)
+	if !ok {
+		return
+	}
+	a := v.(*forwardAttempt)
+	if a.done {
+		return
+	}
+	a.done = true
+	a.wire.idle()
+	var err error
+	if status != invocation.StatusSuccess {
+		err = errInvalidOutput
+		if code == 499 || c.Request.Context().Err() != nil {
+			err = context.Canceled
+		}
+	}
+	result := resolveAttempt(usage{}, err, a.wire, c.Request.Context().Err())
+	if result.healthy() {
+		r.enableChannelIfDisabled(a.ch)
+		r.resetKeyFailures(a.credID)
+		r.breakerNote(a.ch.ID, true)
+		if inv.FRTMs > 0 {
+			r.observeFRT(a.ch.ID, float64(inv.FRTMs))
+		}
+	} else if result.terminal != "unknown" {
+		r.observe(a.ch.ID, false)
+		r.breakerNote(a.ch.ID, false)
+	}
 }

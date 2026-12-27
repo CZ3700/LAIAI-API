@@ -428,8 +428,8 @@ func (b *blockingStreamReader) Close() error {
 func TestConcurrent2000SlowStreamsHeapAndGoroutineBudget(t *testing.T) {
 	const numStreams = 2000
 
-	// Warm up all 8 shared SSE watchdog shards so baseline includes fixed hub goroutines.
-	for range sseWatchdogShards * 2 {
+	// Warm reader and cancellation pools before measuring idle streams.
+	for range 16 {
 		br := newBlockingStreamReader()
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -483,7 +483,7 @@ func TestConcurrent2000SlowStreamsHeapAndGoroutineBudget(t *testing.T) {
 	}
 
 	readyWG.Wait()
-	// Give newly spawned goroutines a short beat to enter br.ReadSlice('\n') and register on watchdog shards.
+	// Give newly spawned goroutines a short beat to enter br.ReadSlice('\n').
 	time.Sleep(80 * time.Millisecond)
 	runtime.GC()
 	runtime.GC()

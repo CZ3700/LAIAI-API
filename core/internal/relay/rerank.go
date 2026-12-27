@@ -77,6 +77,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 	setClientMeta(inv, c)
 	c.Header("X-Request-Id", inv.RequestID)
 	finish := func(status string, code int, brief string) {
+		r.finishForward(c, inv, status, code)
 		if r.Rec == nil {
 			return
 		}

@@ -856,9 +856,11 @@ func (c *cancelOnCloseReadCloser) Close() error {
 }
 
 type usage struct {
-	Present          bool  `json:"-"` // Explicit zero counts are valid reports.
-	PromptTokens     int64 `json:"prompt_tokens"`
-	CompletionTokens int64 `json:"completion_tokens"`
+	missingInput, missingOutput bool
+	completed                   bool
+	Present                     bool  `json:"-"` // Explicit zero counts are valid reports.
+	PromptTokens                int64 `json:"prompt_tokens"`
+	CompletionTokens            int64 `json:"completion_tokens"`
 	// 缓存命中输入（OpenAI 兼容：prompt_tokens 的子集，按缓存价折扣计费）+ 音频输入
 	// （prompt_tokens 的子集，gpt-4o-audio 等；≈16× 文本价，按 audio 价补收差额，见 AudioSurcharge）
 	PromptTokensDetails struct {
@@ -951,6 +953,7 @@ func clipMeta(s string, maxBytes int) string {
 }
 
 type chatPayload struct {
+	started          time.Time
 	storage          *requestStorage
 	raw              []byte
 	buf              *bytes.Buffer
@@ -1020,7 +1023,7 @@ func (r *Relay) HandleChatCompletions(c *gin.Context) {
 		relayErr(c, http.StatusBadRequest, "invalid json")
 		return
 	}
-	payload := &chatPayload{raw: rawBody, buf: bodyBuf, req: parsedReq, rawPassthroughOK: true}
+	payload := &chatPayload{started: t0, raw: rawBody, buf: bodyBuf, req: parsedReq, rawPassthroughOK: true}
 	rawBody = nil
 	parsedReq = nil
 	defer payload.release()
@@ -1132,6 +1135,8 @@ const (
 // 由 HandleChatCompletions 提取（模型级 fallback 链按模型重入）。last=false 时"此路不通"
 // 类失败不写响应、返回 chatNextModel——返回前 hold 已释放、quota 预留由 defer 退还。
 func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invocation.Invocation, finish func(string, int, string), payload *chatPayload, model string, stream bool, routePolicy string, pref *providerPref, chainIdx int, last bool, sessionID, suffixEffort string) chatOutcome {
+	wire := trackWire(c)
+	defer wire.idle()
 	req := payload.req
 	body := payload.raw
 	maxTokens := int64(defaultMaxTokens)
@@ -1349,7 +1354,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	exclude := map[uint64]bool{}
 	failedSubs := map[uint64]bool{}
 	var lastStatus int
-	var lastBody []byte
+
 	// 路由快照取一次（8s 缓存），3 次重试复用同一份；exclude 走内存（WS-2 #1 读瓶颈消除）。
 	routeSnap, snapErr := r.cachedRouteSnapshot()
 	breaker := r.newBreakerPicker() // 熔断闸（breaker.go）：open 渠道硬摘除；全被挡则降级放行
@@ -1360,6 +1365,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		stickyID, _ = r.aff.get(origReqCtx, affKey)
 	}
 	var streamGraceCtx context.Context
+	var streamCancel context.CancelFunc
 	cleanupStreamGrace := func() {}
 	activeSlotRelease := func() {}
 	activeCancelNonStream := func() {}
@@ -1418,7 +1424,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			activeSlotRelease = func() {}
 			r.Log.Error("channel has no usable credential", "channel", ch.ID)
 			MarkAttemptFailed(ch, exclude, failedSubs)
-			lastStatus, lastBody = http.StatusServiceUnavailable, []byte(`{"error":{"message":"upstream configuration error"}}`)
+			lastStatus = http.StatusServiceUnavailable
 			continue
 		}
 		credential, err := r.decryptChannelCredential(credEnc, prePlain)
@@ -1427,7 +1433,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			activeSlotRelease = func() {}
 			r.Log.Error("channel credential decrypt failed", "channel", ch.ID, "cred", credID, "err", err)
 			MarkAttemptFailed(ch, exclude, failedSubs)
-			lastStatus, lastBody = http.StatusServiceUnavailable, []byte(`{"error":{"message":"upstream configuration error"}}`)
+			lastStatus = http.StatusServiceUnavailable
 			continue // 我方配置错误（知识库 channel: 前缀类）→ 换渠道
 		}
 		// 模型映射（0009）：channel_models/model_mapping > model_rule_bindings.model_alias > 原名；
@@ -1446,9 +1452,14 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		var firstByteTimedOut atomic.Bool
 		if stream {
 			cleanupStreamGrace()
-			gCtx, gCancel := context.WithCancel(context.Background())
+			gCtx, gCancel := context.WithCancel(context.WithoutCancel(origReqCtx))
+			grace := min(StreamDisconnectGrace, 250*time.Millisecond)
 			stopWatch := context.AfterFunc(origReqCtx, func() {
-				time.AfterFunc(StreamDisconnectGrace, gCancel)
+				if !headersDone.Load() || grace <= 0 {
+					gCancel()
+					return
+				}
+				time.AfterFunc(grace, gCancel)
 			})
 			attCtx, attCancel := context.WithCancel(gCtx)
 			fbTimeout := ch.EffectiveFirstByteTimeout(cmp.Or(r.upstreamFirstByteTimeout, UpstreamFirstByteTimeout))
@@ -1459,6 +1470,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 				}
 			})
 			streamGraceCtx = attCtx
+			streamCancel = attCancel
 			cleanupStreamGrace = func() {
 				fbTimer.Stop()
 				headersDone.Store(true)
@@ -1526,7 +1538,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			r.breakerNote(ch.ID, false) // 熔断：不可达计一次
 			r.aff.evictChannel(context.Background(), ch.ID)
 			MarkAttemptFailed(ch, exclude, failedSubs)
-			lastStatus, lastBody = http.StatusBadGateway, []byte(`{"error":{"message":"upstream unreachable"}}`)
+			lastStatus = http.StatusBadGateway
 			resp = nil
 			continue // 网络不可达 → 换渠道
 		}
@@ -1559,7 +1571,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			// 禁到渠道无 active key 才连带禁渠道（受 channel_auto_disable 开关，默认关=不自动禁）。
 			r.noteKeyFailure(credID, ch.ID, disp.Reason)
 		}
-		lastStatus, lastBody = resp.StatusCode, errBody
+		lastStatus = resp.StatusCode
 		resp = nil
 		if origReqCtx.Err() != nil {
 			r.release(hold.ID)
@@ -1601,7 +1613,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		inv.StatusCode = lastStatus
 		r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, "", false, "")
 		finish(invocation.StatusUpstreamError, lastStatus, fmt.Sprintf("upstream status %d after %d attempts", lastStatus, inv.Attempts))
-		c.Data(lastStatus, "application/json", lastBody)
+		writeUpstreamRejection(c, lastStatus, inv.UpstreamErrorCode)
 		return chatDone
 	}
 	rawBody := wrapCompressedBody(resp)
@@ -1634,15 +1646,12 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	}
 	respBody := &firstByteReader{inner: rawBody, onFirst: func() {
 		inv.FRTMs = int(r.Now().Sub(attemptStart).Milliseconds())
-		r.observeFRT(ch.ID, float64(inv.FRTMs))
 	}}
 
-	// 成功响应：若渠道曾被 auto-disabled，自动重启用（知识库 §2.2）
-	r.enableChannelIfDisabled(ch) // 内含 clearSuggestDisable（B-2 撤销建议）
-	r.resetKeyFailures(credID)    // 该 key 一次成功 → 清其失败计数（0034 Multi-key）
-	r.breakerNote(ch.ID, true)    // 熔断：成功即闭合（半开探活成功走这里恢复全量）
-	if affKey != "" {
-		r.aff.bind(origReqCtx, affKey, ch.ID)
+	// HTTP 2xx is provisional. Only a validated protocol terminal may
+	// re-enable a target, clear failures or establish affinity.
+	if count, ok := req["n"].(float64); ok && count > 0 {
+		c.Set(chatChoiceCountKey, int(count))
 	}
 
 	// 7. 响应回传（adapter 转换）+ usage 抽取 + capture
@@ -1683,12 +1692,21 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		if baseStreamCtx == nil {
 			baseStreamCtx = c.Request.Context()
 		}
+		first := ch.EffectiveFirstByteTimeout(cmp.Or(r.upstreamFirstByteTimeout, UpstreamFirstByteTimeout))
+		first = max(time.Nanosecond, first-r.Now().Sub(attemptStart))
+		if !payload.started.IsZero() {
+			streamMax = max(time.Nanosecond, streamMax-r.Now().Sub(payload.started))
+		}
 		runtimeStreamCtx := withStreamRuntime(baseStreamCtx, streamRuntimeCfg{
+			firstProgress:  first,
+			wire:           wire,
+			cancelUpstream: streamCancel,
+			grace:          StreamDisconnectGrace,
 			maxDuration:    streamMax,
 			chunkIdle:      streamIdle,
 			heartbeatEvery: StreamHeartbeatInterval,
 			origClientCtx:  origReqCtx,
-			hbWriter:       origWriter,
+			hbWriter:       wire,
 		})
 		origReq := c.Request
 		c.Request = origReq.WithContext(runtimeStreamCtx)
@@ -1709,23 +1727,69 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	if capW != nil {
 		rawResp = capW.String()
 	}
-	if !stream && streamErr != nil && !c.Writer.Written() {
+	if origReqCtx.Err() != nil && !u.completed {
+		streamErr = context.Canceled
+	}
+	if streamErr != nil && !errors.Is(streamErr, errResponseIncomplete) && !wire.committed && origReqCtx.Err() == nil {
+		code := upstreamFailureStatus(streamErr)
 		r.release(hold.ID)
-		r.Log.Warn("upstream response body read failed", "channel", ch.ID, "model", model, "err", streamErr)
-		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream response body unreadable")
-		relayErr(c, http.StatusBadGateway, "upstream read failed")
+		r.observe(ch.ID, false)
+		r.breakerNote(ch.ID, false)
+		r.aff.evictChannel(context.Background(), ch.ID)
+		c.Header("Content-Type", "application/json")
+		msg := "upstream did not return a valid response"
+		if errors.Is(streamErr, errStreamReadFail) {
+			msg = "upstream read failed"
+		}
+		relayErr(c, code, msg)
+		finalizeBridge(origWriter)
+		finish(invocation.StatusUpstreamError, code, "invalid upstream response")
 		return chatDone
+	}
+	if origReqCtx.Err() == nil && wire.writeErr == nil {
+		finalizeBridge(origWriter)
+	}
+	terminalErr := streamErr
+	if errors.Is(streamErr, errClientDelivery) && u.completed {
+		terminalErr = nil
+	}
+	result := resolveAttempt(u, terminalErr, wire, origReqCtx.Err())
+	if result.healthy() {
+		r.enableChannelIfDisabled(ch)
+		r.resetKeyFailures(credID)
+		r.breakerNote(ch.ID, true)
+		if inv.FRTMs > 0 {
+			r.observeFRT(ch.ID, float64(inv.FRTMs))
+		}
+		if affKey != "" && result.delivery == "delivered" {
+			r.aff.bind(origReqCtx, affKey, ch.ID)
+		}
+	} else if result.terminal != "unknown" {
+		r.observe(ch.ID, false)
+		r.breakerNote(ch.ID, false)
+		r.aff.evictChannel(context.Background(), ch.ID)
+	}
+	if errors.Is(streamErr, errResponseIncomplete) {
+		streamErr = nil
+	}
+	if result.delivery == "failed" || result.delivery == "canceled" {
+		streamErr = errClientDelivery
+		if result.bytes == 0 && !u.Present && !u.completed {
+			r.release(hold.ID)
+			finish(invocation.StatusUpstreamError, 499, "client disconnected")
+			return chatDone
+		}
 	}
 	inv.UsageSource = invocation.UsageSourceUpstream
 	// 第三档兜底（**按字段独立判定**）：上游缺某项 usage 就按估算补（宁可少收不多收）。
 	// 必须分字段而非 &&：Anthropic 流式 message_start 早置 prompt、completion 仅末帧给，
 	// 客户端中途断连会留下 prompt>0 & completion=0；若合并判定会用 completion=0 结算，
 	// 把已下发的输出近乎免费计费（BUG-H2 收入泄漏）。
-	if u.PromptTokens == 0 {
+	if u.PromptTokens == 0 && (!u.Present || u.missingInput) {
 		u.PromptTokens = estIn
 		inv.UsageSource = invocation.UsageSourceEstimated
 	}
-	if u.CompletionTokens == 0 {
+	if u.CompletionTokens == 0 && (!u.Present || u.missingOutput) {
 		u.CompletionTokens = EstimateTokens(outBytes)
 		inv.UsageSource = invocation.UsageSourceEstimated
 	}
@@ -1803,7 +1867,13 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	}
 	usageFallback := buildUsageOnlyJSON(u)
 	if streamErr != nil {
-		if errors.Is(streamErr, errStreamMaxDuration) {
+		if errors.Is(streamErr, errClientDelivery) {
+			inv.UpstreamErrorCode = "client_disconnected"
+			r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, rawResp, stream, billingDetail, usageFallback)
+			finish(invocation.StatusUpstreamError, 499, "client disconnected")
+			return chatDone
+		}
+		if upstreamFailureStatus(streamErr) == http.StatusGatewayTimeout {
 			inv.UpstreamErrorCode = "stream_max_duration"
 			inv.StatusCode = http.StatusGatewayTimeout
 			r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, rawResp, stream, billingDetail, usageFallback)
@@ -1821,6 +1891,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	}
 	inv.StatusCode = http.StatusOK
 	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, rawResp, stream, billingDetail, usageFallback)
+	// The legacy aggregate counts a valid length-limited response as
+	// delivered. Attempt telemetry records incomplete and refused separately.
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 	return chatDone
 }
@@ -1851,12 +1923,12 @@ func (r *Relay) disableChannel(channelID uint64, reason string) {
 
 // enableChannelIfDisabled：成功请求后清零失败计数；仅当渠道被标记为 auto-disabled 时才异步写库恢复。
 func (r *Relay) enableChannelIfDisabled(ch *Channel) {
-	r.resetFailures(ch.ID)
-	r.observe(ch.ID, true)       // 健康分：一次成功（三类 relay 共用此成功钩子）
-	r.clearSuggestDisable(ch.ID) // 渠道又好了 → 撤销禁用建议（B-2，共用钩子覆盖 chat/failover/realtime）
 	if ch == nil {
 		return
 	}
+	r.resetFailures(ch.ID)
+	r.observe(ch.ID, true)       // 健康分：一次成功（三类 relay 共用此成功钩子）
+	r.clearSuggestDisable(ch.ID) // 渠道又好了 → 撤销禁用建议（B-2，共用钩子覆盖 chat/failover/realtime）
 	_, tracked := r.autoDisabled.LoadAndDelete(ch.ID)
 	if !tracked && ch.Status != 2 {
 		return
@@ -1942,8 +2014,13 @@ func (r *Relay) cachedRatioForGroup(org uint64, group, model string) decimal.Dec
 }
 
 func relayErr(c *gin.Context, code int, msg string) {
-	if code == http.StatusTooManyRequests {
+	if code == http.StatusTooManyRequests && c.Writer.Header().Get("Retry-After") == "" {
 		c.Header("Retry-After", "60") // 限流窗口 60s 固定，统一出口设置（文档承诺 429 带 Retry-After）
 	}
-	c.AbortWithStatusJSON(code, gin.H{"error": gin.H{"message": msg, "type": "laiai_relay_error"}})
+	id := c.Writer.Header().Get("X-Request-Id")
+	if id == "" {
+		id = newRequestID()
+		c.Header("X-Request-Id", id)
+	}
+	c.AbortWithStatusJSON(code, gin.H{"error": gin.H{"message": msg, "type": "laiai_relay_error", "request_id": id}})
 }
