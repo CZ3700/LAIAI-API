@@ -28,6 +28,26 @@ git diff --check
 
 临时库必须关闭 TCP，套接字目录由当前用户持有，权限为 0700，路径符合 `/tmp/laiai-relay-test.字母数字后缀`。只接受上例参数形式的无密码 Unix 套接字 DSN。父测试使用仓库已有的 PG schema 和顺序迁移助手。子进程只连接本次生成的 `laiai_pg_test_数字`，确认当前数据库、搜索路径、表可见性与独立后端。只对当前任务的租约、到期时刻和绑定期限做定向时钟模拟。测试正常结束会清理 schema。示例退出时停库并保留用户刚创建的临时目录，便于按需复核。
 
+## 三项贯通验证
+
+在上面的可丢弃 PostgreSQL 16 套接字环境内，另行运行下列命令。把 `RUNTIME` 设为已完成[客户端准备](../clients/README.md)的本机绝对路径。保留 Python 虚拟环境路径，不对解释器执行 `realpath`。开测前核对 Redis 在 PATH 中。所有账号、媒体内容、受理回执和模型结果都是临时夹具。
+
+```sh
+export LAIAI_JOURNEY_PYTHON="$RUNTIME/venv/bin/python"
+command -v redis-server
+"$LAIAI_JOURNEY_PYTHON" -IB -c 'import openai, httpx2; assert openai.__version__ == "3.76.1"'
+go test -tags=sonic,g4restart -count=3 -v \
+  -run '^TestG4(Cascade|Stream|SDK)Journey$' ./core/internal/server
+go test -tags=sonic,g4restart -race -count=3 -v \
+  -run '^TestG4(Cascade|Stream|SDK)Journey$' ./core/internal/server
+```
+
+- [流式交付](../../../core/internal/server/g4_stream_journey_test.go)要求 HTTP 客户端实际读到首个完整 SSE 事件才让主路断流。主路已写出时不能切换。发送前连接失败的对照必须切换一次。沿请求号复核终态、交付、尝试和记录详情。
+- [编程会话](../../../core/internal/server/g4_sdk_journey_test.go)用固定的 OpenAI Python SDK、两个 HTTP 入口、两组数据库连接及同一 Redis。先读取临时目录内指定样本，再回传工具结果、压缩 65,536 字节的输入并换节点追问。另一组织复用引用必须得到 404 且无派发。对账四笔成功记录、账户、实扣、密钥用量和冻结余额。两个节点在同一测试进程内。
+- [视频订单](../../../core/internal/server/media_g4_cascade_test.go)在同一单上丢弃已受理的草稿回执。两个网关各阶段合计并发重试 24 次，中途杀死一个测试子进程并重建。让已发出的轮询晚于签名回调返回，再重复回调、执行增强、重放取件及核账。只允许一次草稿、一次增强、一个完成事件、一次实扣，其他组织取件返回 404。接收端正常确认。通知响应丢失后的重复投递另由单阶段重启矩阵覆盖。
+
+每轮须逐个看到三个顶层测试以及流式两个分支的 PASS，不能接受跳过。上述三项使用独立测试入口，不写入下方 1,000 次进程中断的报告。
+
 ## 矩阵和判定
 
 每十条按种子重排一次，每组使用不同案例号。默认小样十条，`--full` 固定 1,000 条。每个案例在重启后重发同一幂等请求，终态后再次重发。已派发的任务还要用供应商实际收到的签名路径重放成功回调，再送入乱序的运行中回调。接收端核对签名、平台任务、产物路径及事件 ID。每件产物比对独立的案例字节和 SHA-256，并以另一组织复验拒读。
