@@ -62,7 +62,7 @@ func (s *Service) pinEnhancer(ctx context.Context, key *identity.APIKey, cm *cas
 	if policy.PauseEnhancement || cm.Engine != "volc" || cm.S2Model == "" || cm.ShortEdgePX <= 0 {
 		return errUnavailable
 	}
-	ch, err := s.pickTaskChannel(ctx, key, cm.S2Model, 0, nil, nil)
+	ch, err := s.pickTaskChannel(ctx, key, cm.S2Model, 0, nil, nil, nil)
 	if err != nil || ch.Provider != "volcengine_media_enhance" {
 		return errUnavailable
 	}

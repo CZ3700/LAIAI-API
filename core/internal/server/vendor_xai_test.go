@@ -292,3 +292,41 @@ func TestE05XAIScopeAndProgress(t *testing.T) {
 		t.Fatalf("alias key scope %d", w.Code)
 	}
 }
+
+func TestE05XAIDispatchGrant(t *testing.T) {
+	var sends atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := sends.Add(1)
+		if r.Header.Get("Authorization") != "Bearer sk-fake-xai" || r.URL.Path != "/v1/videos/generations" {
+			t.Errorf("dispatched to ungranted target path=%s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"request_id":"job-%d"}`, n)
+	}))
+	defer up.Close()
+	rig := newMediaRig(t, up.URL, 100)
+	addXAIVideo(t, rig, up.URL)
+	allowXAIVideo(t, rig)
+	w, obj := rig.app.doAdmin(t, "POST", "/api/admin/channels", map[string]any{"name": "xai-other", "provider": "xai_video", "base_url": up.URL + "/ungranted/v1", "api_key": "sk-fake-other", "models": []string{xaModel}, "priority": 100})
+	if w.Code != 201 {
+		t.Fatalf("ungranted channel setup %d %v", w.Code, obj)
+	}
+	mediaSQL(t, rig.db, `UPDATE channels SET priority=2000 WHERE name='xai-other'`)
+	app := vendorServer(t, rig.peer, "gateway", VendorIngress{"xai": true})
+	const path = "/v1/videos/generations"
+	const body = `{"model":"grok-imagine-video","prompt":"a mountain"}`
+	for _, prefix := range []string{"", "/xai"} {
+		before := sends.Load()
+		w, out := mediaReq(app, "POST", prefix+path, rig.key, body, nil)
+		if w.Code != 200 || out["request_id"] == nil || sends.Load() != before+1 {
+			t.Fatalf("eligible channel was hidden %d %v sent=%d", w.Code, out, sends.Load()-before)
+		}
+	}
+	rig.policy["capabilities"] = []any{}
+	rig.configure(t)
+	app = vendorServer(t, rig.db, "gateway", VendorIngress{"xai": true})
+	w, _ = mediaReq(app, "POST", "/xai"+path, rig.key, body, nil)
+	if w.Code != 422 || sends.Load() != 2 {
+		t.Fatalf("revoked grant %d sends=%d", w.Code, sends.Load())
+	}
+}

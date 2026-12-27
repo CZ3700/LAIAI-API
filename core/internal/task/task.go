@@ -373,7 +373,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		}
 	} else {
 		var err error
-		ch, err = s.pickTaskChannel(ctx, routeKey, in.Model, 0, nil, failedSubs)
+		ch, err = s.pickTaskChannel(ctx, routeKey, in.Model, 0, nil, failedSubs, nativeTaskFilter(ctx, policy, rawIn))
 		if err != nil {
 			return nil, err
 		}
@@ -1017,10 +1017,11 @@ func (s *Service) pickTaskChannel(
 	model string,
 	attempt int,
 	exclude, failedSubs map[uint64]bool,
+	eligible func(*relay.Channel) error,
 ) (*relay.Channel, error) {
 	if picker, ok := s.Gate.(RoutedPicker); ok {
 		if rl, standard := picker.(*relay.Relay); standard {
-			return s.extensionStore().PickTaskChannel(ctx, rl, key, model, exclude, failedSubs, usesNativeTask)
+			return s.extensionStore().PickTaskChannel(ctx, rl, key, model, exclude, failedSubs, usesNativeTask, eligible)
 		}
 		ch, err := picker.PickRoutedChannel(ctx, key, model, attempt, exclude, failedSubs)
 		if err != nil || ch == nil {
@@ -1034,7 +1035,7 @@ func (s *Service) pickTaskChannel(
 		}
 		return ch, nil
 	}
-	return s.extensionStore().PickTaskChannel(ctx, nil, key, model, exclude, failedSubs, usesNativeTask)
+	return s.extensionStore().PickTaskChannel(ctx, nil, key, model, exclude, failedSubs, usesNativeTask, eligible)
 }
 
 type submitCandidate struct {
@@ -1133,7 +1134,7 @@ func (s *Service) nextSubmitCandidate(ctx context.Context, key *identity.APIKey,
 	t *Task, raw SubmitInput, policy mediaPolicy, requireAssetPlan bool) (*submitCandidate, error) {
 	var lastErr error
 	for {
-		ch, err := s.pickTaskChannel(ctx, key, t.Model, attempt, tried, failedSubs)
+		ch, err := s.pickTaskChannel(ctx, key, t.Model, attempt, tried, failedSubs, nativeTaskFilter(ctx, policy, raw))
 		if err != nil {
 			if lastErr != nil {
 				return nil, lastErr

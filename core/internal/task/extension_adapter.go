@@ -24,6 +24,20 @@ func (s *Service) acceptsNativeTask(ctx context.Context, orgID, keyID uint64, ta
 	return s.extensionStore().AcceptsBuiltinTask(ctx, orgID, keyID, taskID)
 }
 
+// Preselection can only narrow the candidates. Pinned routes and the
+// selected channel are still checked again by prepareVideoAction.
+func nativeTaskFilter(ctx context.Context, p mediaPolicy, in SubmitInput) func(*relay.Channel) error {
+	switch relay.VendorFamily(ctx) {
+	case "xai":
+		return func(ch *relay.Channel) error {
+			probe := in
+			return planXAI(ctx, p, &probe, ch, ch.UpstreamModel(in.Model))
+		}
+	default:
+		return nil
+	}
+}
+
 func usesNativeTask(provider, converter string) bool {
 	_, native := relay.ProfileFor(provider)
 	return native || taskAdaptors[provider] != nil || converter != ""

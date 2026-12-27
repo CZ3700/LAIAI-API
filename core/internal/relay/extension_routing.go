@@ -144,7 +144,7 @@ func projectCandidate(cand *routedCandidate, allowed func(*Channel, uint64, stri
 // PickTaskChannel keeps the task package authoritative for built-in drivers.
 // Restrict ordinary, unpinned submissions before priority and weight selection.
 // Existing tasks still load their exact channel and reference directly.
-func (s *ExtensionStore) PickTaskChannel(ctx context.Context, r *Relay, key *identity.APIKey, model string, exclude, failedSubs map[uint64]bool, native func(provider, converter string) bool) (*Channel, error) {
+func (s *ExtensionStore) PickTaskChannel(ctx context.Context, r *Relay, key *identity.APIKey, model string, exclude, failedSubs map[uint64]bool, native func(provider, converter string) bool, eligible func(*Channel) error) (*Channel, error) {
 	if s == nil || s.db == nil || key == nil || native == nil {
 		return nil, ErrNoChannel
 	}
@@ -158,6 +158,30 @@ func (s *ExtensionStore) PickTaskChannel(ctx context.Context, r *Relay, key *ide
 	}
 	if err != nil {
 		return nil, err
+	}
+	// Filter fully mapped child targets before ordering them. A visible
+	// model on its own does not authorize the requested operation.
+	if eligible != nil {
+		var mismatch error
+		view, _ := snap.operationRoutes(key, model, func(ch *Channel) bool {
+			if !AllowsVendor(ctx, ch.Provider) || !native(ch.Provider, ch.Converter) {
+				return false
+			}
+			if err := eligible(ch); err != nil {
+				if mismatch == nil {
+					mismatch = err
+				}
+				return false
+			}
+			return true
+		})
+		if view == nil {
+			if mismatch != nil {
+				return nil, mismatch
+			}
+			return nil, ErrNoChannel
+		}
+		return newRouteCursor(r, key, view, model, exclude, failedSubs, "", nil, 0).next(ctx)
 	}
 	allowed := func(ch *Channel, configID uint64, provider string) bool {
 		if !AllowsVendor(ctx, provider) {
