@@ -31,6 +31,10 @@ func (p g2Channel) setNativeAuth(h http.Header, key string) {
 
 func (p g2Channel) nativeInput(kind string) g2Value {
 	text := "海风 \n" + p.Model + " " + kind
+	if p.ID == 49 {
+		return g2Value{"bot_id": g2CozeBot, "user_id": "fixture-user-" + kind, "stream": true, "auto_save_history": false,
+			"additional_messages": []any{g2Value{"role": "user", "content_type": "text", "content": text}}}
+	}
 	if p.app() {
 		mode := "blocking"
 		if kind == "stream" {
@@ -54,6 +58,10 @@ func (p g2Channel) nativeInput(kind string) g2Value {
 }
 
 func g2NativeOrigin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Request, got g2Value, ok bool) {
+	if p.ID == 49 {
+		g2CozeOrigin(row, p, w, r, got, ok)
+		return
+	}
 	requestPath := r.URL.RequestURI()
 	if requestPath != p.endpoint(row.Kind) {
 		requestPath = "unexpected"

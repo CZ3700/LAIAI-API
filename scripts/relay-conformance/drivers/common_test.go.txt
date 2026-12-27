@@ -126,6 +126,8 @@ func (p g2Channel) endpoint(kind string) string {
 	switch p.ID {
 	case 37:
 		return "/v1/chat-messages"
+	case 49:
+		return "/v3/chat"
 	case 33:
 		op := "converse"
 		if kind == "stream" {
@@ -317,7 +319,7 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 	count := 36
 	switch {
 	case cases[0].app():
-		count = 1
+		count = 2
 	case cases[0].cloud():
 		count = 2
 	case cases[0].Operation != "":
@@ -418,7 +420,9 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 				retrieval = append(retrieval, g2ReadRetrieval(row, entry, data))
 				continue
 			}
-			if arm == "direct" && entry.app() {
+			if arm == "direct" && entry.ID == 49 {
+				row.Valid = row.decodeCoze(entry, data)
+			} else if arm == "direct" && entry.app() {
 				row.Valid = row.decodeDify(entry, data)
 			} else if arm == "direct" && entry.ID == 33 {
 				row.Valid = row.decodeBedrock(entry, data)

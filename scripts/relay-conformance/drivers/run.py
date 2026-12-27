@@ -111,6 +111,8 @@ def answer(p):
 
 
 def endpoint(p, kind, arm=None):
+    if p["id"] == 49:
+        return "/v3/chat"
     if p["id"] == 37:
         return "/v1/chat-messages"
     if p["id"] == 33:
@@ -156,6 +158,15 @@ def failures(p, row, direct=False, arm=None):
                 matches=True,
             )
         ]
+        if p["id"] == 49:
+            # The reference submits once, then reads an immediately completed
+            # job and its answer. Direct and LAIAI consume one physical stream.
+            if arm == "new_api" and kind == "json":
+                for op in ("retrieve", "message/list"):
+                    path = "/v3/chat/" + op + "?conversation_id=100&chat_id=200"
+                    calls.append(dict(calls[0], post=False, path=path))
+            else:
+                calls[0]["stream"] = kind == "stream" or arm != "new_api"
     if fingerprint(calls) != fingerprint(row["calls"]):
         faults.append("wire")
     status = row["status"]
@@ -172,6 +183,8 @@ def failures(p, row, direct=False, arm=None):
             mime = "application/vnd.amazon.eventstream"
         if direct and p["id"] == 37:
             finish = "message_end" if kind == "stream" else "message"
+        if direct and p["id"] == 49:
+            mime, finish, done = "text/event-stream", "completed", 1
         if direct and p["id"] in (24, 41):
             role, finish, done = "model", "STOP", 0
         if status != 200 or row["error"] is not False:
@@ -241,13 +254,13 @@ class Apps:
 
     @staticmethod
     def profiles():
-        root = "https://api.dify.ai"
-        return [dict(id=37, provider="dify_chat", dialect="app", target=root, reference=root,
-                     model="dify", override="")]
+        return [dict(id=identifier, provider=model + "_chat", dialect="app", target=root, reference=root,
+                     model=model, override="") for identifier, model, root in (
+                     (37, "dify", "https://api.dify.ai"), (49, "coze", "https://api.coze.com"))]
 
     @staticmethod
     def index(rows, direct=False):
-        return index(rows, direct, providers=(37,))
+        return index(rows, direct, providers=(37, 49))
 
 
 class Cloud:
@@ -343,6 +356,7 @@ def manifest(root, commit, binaries, suite):
             "common_test.go.txt",
             "cloud_test.go.txt",
             "app_test.go.txt",
+            "coze_test.go.txt",
             "native_test.go.txt",
             "retrieval_test.go.txt",
             "retrieval.py",
@@ -405,7 +419,7 @@ def capture(arm, checkout, commit, suite):
         files = {
             checkout / folder / "g2_channels_test.go": HERE / (base + "_test.go.txt"),
         }
-        for part in ("common", "native", "retrieval", "cloud", "app"):
+        for part in ("common", "native", "retrieval", "cloud", "app", "coze"):
             shared = (HERE / (part + "_test.go.txt")).read_bytes()
             fixture = root / (part + ".go")
             fixture.write_bytes(shared.replace(b"package main\n", b"package " + package + b"\n", 1))
@@ -425,7 +439,7 @@ def capture(arm, checkout, commit, suite):
         cmd = [
             *isolation(root, root, root),
             exe,
-            "-test.run=^TestG2(Channels|Observer|NativeObserver|RetrievalObserver|CloudObserver|AppObserver)$",
+            "-test.run=^TestG2(Channels|Observer|NativeObserver|RetrievalObserver|CloudObserver|AppObserver|CozeObserver)$",
             "-test.count=1",
             "-test.timeout=180s",
         ]

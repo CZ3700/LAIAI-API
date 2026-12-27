@@ -5,8 +5,30 @@ import run as probe
 
 
 class DriverTest(unittest.TestCase):
+    def test_coze_preserves_own_blocking_transport_and_checks_final_reply(self):
+        _, p = probe.Apps.profiles()
+        self.assertEqual((49, "https://api.coze.com"), (p["id"], p["target"]))
+        self.assertEqual("/v3/chat", probe.endpoint(p, "json"))
+        row = copy.deepcopy(self.row)
+        row.update(id=p["id"], model=p["model"], text=probe.answer(p))
+        call = row["calls"][0]
+        call.update(model=p["model"], path="/v3/chat", auth="bearer")
+        self.assertEqual([], probe.failures(p, row))
+        self.assertEqual([], probe.failures(p, dict(row, finish=["completed"]), direct=True))
+        self.assertIn("terminal", probe.failures(p, dict(row, done=0)))
+        plain = dict(row, kind="json", mime="application/json", done=0)
+        self.assertEqual([], probe.failures(p, plain, arm="candidate"))
+        self.assertIn("wire", probe.failures(p, dict(plain, calls=[call, call]), arm="candidate"))
+        post = dict(call, stream=False)
+        gets = [dict(post, post=False, path="/v3/chat/" + suffix + "?conversation_id=100&chat_id=200")
+                for suffix in ("retrieve", "message/list")]
+        self.assertIn("wire", probe.failures(p, dict(plain, calls=[post]), arm="new_api"))
+        self.assertEqual([], probe.failures(p, dict(plain, calls=[post, *gets]), arm="new_api"))
+        self.assertIn("wire", probe.failures(p, dict(plain, calls=[post, *gets[::-1]]), arm="new_api"))
+        self.assertIn("wire", probe.failures(p, dict(plain, calls=[post, gets[0], dict(gets[1], auth="invalid")]), arm="new_api"))
+
     def test_dify_requires_one_message_application_and_client_termination(self):
-        app, = probe.Apps.profiles()
+        app, _ = probe.Apps.profiles()
         self.assertEqual(37, app["id"])
         self.assertEqual("https://api.dify.ai", app["target"])
         self.assertEqual("/v1/chat-messages", probe.endpoint(app, "stream"))

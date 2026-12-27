@@ -1,5 +1,5 @@
-// G2 compares single-turn text against one synthetic Dify application. An
-// app key selects the upstream model. No uploaded files or external actions.
+// G2 compares single-turn text against synthetic application conversations.
+// No uploaded files or external actions.
 package main
 
 import (
@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-func (p g2Channel) app() bool { return p.Dialect == "app" && p.ID == 37 }
+func (p g2Channel) app() bool { return p.Dialect == "app" && (p.ID == 37 || p.ID == 49) }
 
 func g2DifyOrigin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Request, got g2Value, call g2Call, ok bool) {
 	if r.Host != "api.dify.ai" {

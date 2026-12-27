@@ -31,6 +31,9 @@ func TestG2Channels(t *testing.T) {
 			if p.cloud() {
 				input["base_url"] = p.Target
 			}
+			if p.ID == 49 {
+				input["model_mapping"] = g2Value{p.Model: g2CozeBot}
+			}
 			if p.Override != "" {
 				input["converter"], input["upstream_path"] = "none", p.Override
 			}

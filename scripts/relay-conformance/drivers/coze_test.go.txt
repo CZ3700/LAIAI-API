@@ -1,0 +1,191 @@
+// The synthetic bot returns a single text message. One POST is allowed.
+// A polling client can read an already completed chat and list its answer.
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+const g2CozeBot = "7300000000000000001"
+const g2CozeQuery = "?conversation_id=100&chat_id=200"
+
+func g2CozeOrigin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Request, got g2Value, valid bool) {
+	path := r.URL.RequestURI()
+	c := g2Call{Path: "unexpected", Model: "unexpected", Auth: p.auth(r.Header), Post: r.Method == "POST"}
+	if r.Host == "api.coze.com" {
+		switch path {
+		case p.endpoint(row.Kind):
+			c.Path = path
+			user, _ := got["user_id"].(string)
+			if got["bot_id"] == g2CozeBot {
+				c.Model = p.Model
+			}
+			stream, boolean := got["stream"].(bool)
+			c.Stream = stream
+			_, hasStream := got["stream"]
+			c.Matches = valid && c.Post && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") &&
+				strings.TrimSpace(user) != "" && (!hasStream || boolean) &&
+				reflect.DeepEqual(got["additional_messages"], p.nativeInput(row.Kind)["additional_messages"])
+			for key, value := range got {
+				switch key {
+				case "bot_id", "user_id", "stream", "additional_messages":
+				case "auto_save_history":
+					if _, ok := value.(bool); !ok {
+						c.Matches = false
+					}
+				default:
+					c.Matches = false
+				}
+			}
+		case "/v3/chat/retrieve" + g2CozeQuery, "/v3/chat/message/list" + g2CozeQuery:
+			c.Path, c.Model = path, p.Model
+			c.Matches = r.Method == "GET" && r.ContentLength == 0
+		}
+	}
+	row.Calls = append(row.Calls, c)
+	w.Header().Set("Content-Type", "application/json")
+	if row.Kind == "refused" || c.Path == "unexpected" {
+		w.WriteHeader(400)
+		io.WriteString(w, `{"code":4000,"msg":"synthetic invalid request"}`)
+		return
+	}
+	chat := func(status string) g2Value {
+		v := g2Value{"id": "200", "conversation_id": "100", "bot_id": g2CozeBot, "status": status, "last_error": g2Value{"code": 0, "msg": ""}}
+		if status == "completed" {
+			v["usage"] = g2Value{"input_count": 13, "output_count": 2, "token_count": 15}
+		}
+		return v
+	}
+	message := func(content string) g2Value {
+		return g2Value{"id": "300", "conversation_id": "100", "chat_id": "200", "bot_id": g2CozeBot, "role": "assistant", "type": "answer", "content_type": "text", "content": content, "created_at": 1710000000}
+	}
+	text := "海风/" + p.Model
+	if !c.Stream {
+		var data any = chat("created")
+		switch r.URL.Path {
+		case "/v3/chat/retrieve":
+			data = chat("completed")
+		case "/v3/chat/message/list":
+			data = []g2Value{message(text)}
+		}
+		json.NewEncoder(w).Encode(g2Value{"code": 0, "msg": "", "data": data})
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	emit := func(kind string, data any) {
+		raw, _ := json.Marshal(data)
+		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, raw)
+		w.(http.Flusher).Flush()
+	}
+	emit("conversation.chat.created", chat("created"))
+	emit("conversation.chat.in_progress", chat("in_progress"))
+	emit("conversation.message.delta", message("海风/"))
+	emit("conversation.message.delta", message(p.Model))
+	emit("conversation.message.completed", message(text))
+	emit("conversation.chat.completed", chat("completed"))
+	emit("done", "[DONE]")
+}
+
+func (row *g2Row) decodeCoze(p g2Channel, raw []byte) bool {
+	if row.Kind == "refused" {
+		var obj g2Value
+		row.Error = json.Unmarshal(raw, &obj) == nil && obj["code"] == float64(4000) && obj["msg"] == "synthetic invalid request"
+		return row.Error
+	}
+	events := strings.Split(string(raw), "\n\n")
+	kinds := []string{"chat.created", "chat.in_progress", "message.delta", "message.delta", "message.completed", "chat.completed"}
+	if len(events) != len(kinds)+2 || events[7] != "" || events[6] != "event: done\ndata: \"[DONE]\"" {
+		return false
+	}
+	for i, kind := range kinds {
+		payload, ok := strings.CutPrefix(events[i], "event: conversation."+kind+"\ndata: ")
+		var v g2Value
+		if !ok || json.Unmarshal([]byte(payload), &v) != nil || v["conversation_id"] != "100" || v["bot_id"] != g2CozeBot {
+			return false
+		}
+		if strings.HasPrefix(kind, "chat.") {
+			if v["id"] != "200" || v["status"] != strings.TrimPrefix(kind, "chat.") {
+				return false
+			}
+			if kind == "chat.completed" {
+				usage, _ := v["usage"].(g2Value)
+				if usage["input_count"] != float64(13) || usage["output_count"] != float64(2) || usage["token_count"] != float64(15) {
+					return false
+				}
+				row.Finish = append(row.Finish, "completed")
+			}
+			continue
+		}
+		content, ok := v["content"].(string)
+		if !ok || content == "" || v["id"] != "300" || v["chat_id"] != "200" || v["role"] != "assistant" || v["type"] != "answer" || v["content_type"] != "text" {
+			return false
+		}
+		if kind == "message.delta" {
+			row.Text += content
+		} else if row.Text != content {
+			return false
+		}
+	}
+	row.Done, row.Model, row.Role = 1, p.Model, "assistant"
+	return row.Text == "海风/"+p.Model
+}
+
+func TestG2CozeObserver(t *testing.T) {
+	p := g2Channel{ID: 49, Model: "coze", Dialect: "app"}
+	req := func(method, path string) *http.Request {
+		r := httptest.NewRequest(method, path, nil)
+		r.Host = "api.coze.com"
+		r.Header.Set("Content-Type", "application/json")
+		p.setNativeAuth(r.Header, g2Credential+p.Model)
+		return r
+	}
+	r := req("POST", "/v3/chat")
+	w := httptest.NewRecorder()
+	row := g2Row{Kind: "stream"}
+	g2OriginInput := p.nativeInput(row.Kind)
+	g2NativeOrigin(&row, p, w, r, g2OriginInput, true)
+	raw := w.Body.String()
+	if len(row.Calls) != 1 || !row.Calls[0].Matches || !row.Calls[0].Stream || row.Calls[0].Model != p.Model || !row.decodeCoze(p, []byte(raw)) {
+		t.Fatal("Coze fixture")
+	}
+	for _, bad := range []string{raw + raw, strings.Replace(raw, "[DONE]", "end", 1), strings.Replace(raw, "海风/", "other", 1), strings.Replace(raw, `"token_count":15`, `"token_count":0`, 1), strings.Replace(raw, `"conversation_id":"100"`, `"conversation_id":"101"`, 1)} {
+		if (&g2Row{Kind: "stream"}).decodeCoze(p, []byte(bad)) {
+			t.Fatal("bad event accepted")
+		}
+	}
+	for field, v := range (g2Value{"user_id": "", "additional_messages": []any{}, "conversation_id": "100", "stream": "yes", "bot_id": "777"}) {
+		data := p.nativeInput("stream")
+		data[field] = v
+		test := g2Row{Kind: "stream"}
+		g2NativeOrigin(&test, p, httptest.NewRecorder(), r, data, true)
+		if test.Calls[0].Matches && test.Calls[0].Model == p.Model {
+			t.Fatal("invalid " + field)
+		}
+	}
+	poll := g2Row{Kind: "json"}
+	data := p.nativeInput("json")
+	delete(data, "stream")
+	delete(data, "auto_save_history")
+	g2NativeOrigin(&poll, p, httptest.NewRecorder(), r, data, true)
+	for _, op := range []string{"retrieve", "message/list"} {
+		next := req("GET", "/v3/chat/"+op+g2CozeQuery)
+		w := httptest.NewRecorder()
+		g2Origin(&poll, p, w, next)
+		var response g2Value
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || response["data"] == nil {
+			t.Fatal("polling response")
+		}
+	}
+	for i, c := range poll.Calls {
+		if !c.Matches || c.Stream || c.Post != (i == 0) || c.Auth != "bearer" || c.Model != p.Model {
+			t.Fatal("polling fixture")
+		}
+	}
+}

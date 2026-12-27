@@ -34,6 +34,8 @@ func TestG2Channels(t *testing.T) {
 			row.Models = p.Model
 			row.BaseURL = &base
 			switch p.ID {
+			case 49:
+				row.Other = g2CozeBot
 			case 41:
 				row.Other = "global"
 				row.OtherSettings = `{"vertex_key_type":"api_key","vertex_api_version":"v1"}`
