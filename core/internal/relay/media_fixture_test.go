@@ -29,7 +29,7 @@ const mediaTestKey = "sk-laiai-test-only-media"
 const mediaTestDDL = `
 CREATE TABLE organizations(id INTEGER PRIMARY KEY, status INTEGER, group_name TEXT, credit_shards INTEGER);
 INSERT INTO organizations VALUES(1,1,'default',1);
-CREATE TABLE api_keys(id INTEGER PRIMARY KEY,org_id INTEGER,user_id INTEGER,status INTEGER,key_hash TEXT,tpm_limit INTEGER DEFAULT 0,used_amount NUMERIC DEFAULT 0,
+CREATE TABLE api_keys(id INTEGER PRIMARY KEY,org_id INTEGER,user_id INTEGER,status INTEGER,key_hash TEXT,tpm_limit INTEGER DEFAULT 0,quota_limit NUMERIC DEFAULT 0,used_amount NUMERIC DEFAULT 0,
  daily_quota_limit NUMERIC DEFAULT -1,weekly_quota_limit NUMERIC DEFAULT -1,monthly_quota_limit NUMERIC DEFAULT -1,
  daily_quota_used NUMERIC DEFAULT 0,weekly_quota_used NUMERIC DEFAULT 0,monthly_quota_used NUMERIC DEFAULT 0,
  last_reset_day TEXT,last_reset_week TEXT,last_reset_month TEXT,last_used_at DATETIME,updated_at DATETIME);

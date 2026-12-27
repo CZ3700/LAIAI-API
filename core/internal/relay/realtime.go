@@ -26,6 +26,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/shopspring/decimal"
@@ -63,9 +64,28 @@ var realtimeUpgrader = websocket.Upgrader{
 	CheckOrigin: func(*http.Request) bool { return true },
 }
 
+// A verified terminal can arrive just before a disconnect. Allow one short
+// independent settlement attempt and retain numeric evidence if it times out.
+const realtimeSettlementTimeout = 500 * time.Millisecond
+
+var errRealtimeQuota = errors.New("realtime: quota exhausted")
+
+type pendingRealtimeSettlement struct {
+	Turn        int             `json:"turn"`
+	Sequence    int             `json:"sequence"`
+	TextIn      int64           `json:"text_in"`
+	TextOut     int64           `json:"text_out"`
+	AudioIn     int64           `json:"audio_in"`
+	AudioOut    int64           `json:"audio_out"`
+	Cached      int64           `json:"cached"`
+	ExpectedUSD decimal.Decimal `json:"expected_usd"`
+}
+
 // realtimeSession：一次会话的计费/记录上下文。
 type realtimeSession struct {
 	orgID    uint64
+	keyID    uint64
+	pending  *pendingRealtimeSettlement
 	reqID    string
 	model    string
 	upstream string // 上游模型名（映射后）
@@ -158,7 +178,7 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 	}
 
 	sess := &realtimeSession{
-		orgID: key.OrgID, reqID: requestID(c, false), model: model,
+		orgID: key.OrgID, keyID: key.ID, reqID: requestID(c, false), model: model,
 		upstream: r.ResolveUpstreamModel(ch, model), price: price,
 		ratio: r.prepareGroupRatio(key, nil, model), cost: decimal.Zero,
 	}
@@ -215,8 +235,10 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		r.enableChannelIfDisabled(ch)
 		r.resetKeyFailures(credID)
 	case "failed", "unknown":
-		permit.Finish(CircuitFailure)
-		r.observe(ch.ID, false)
+		if sess.pending == nil {
+			permit.Finish(CircuitFailure)
+			r.observe(ch.ID, false)
+		}
 	}
 	if r.Rec != nil {
 		rtPrompt := sess.total.TextInput + sess.total.AudioInput
@@ -232,8 +254,17 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		if sess.total.AudioOutput > 0 {
 			rtUsagePayload["completion_tokens_details"] = map[string]any{"audio_tokens": sess.total.AudioOutput}
 		}
+		content := map[string]any{"usage": rtUsagePayload}
+		brief, source := "", ""
+		if sess.seq > 0 {
+			source = invocation.UsageSourceUpstream
+		}
+		if sess.pending != nil {
+			brief = "billing_unknown"
+			content["pending_settlement"] = sess.pending
+		}
 		var rtPending *invocation.InvocationContent
-		if b, err := json.Marshal(map[string]any{"usage": rtUsagePayload}); err == nil {
+		if b, err := json.Marshal(content); err == nil {
 			rtPending = &invocation.InvocationContent{
 				RequestID:       sess.reqID,
 				ResponseContent: string(b),
@@ -243,11 +274,11 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 			OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID,
 			RequestID: sess.reqID, Model: model, Modality: invocation.ModalityRealtime,
 			ChannelID: ch.ID, Provider: ch.Provider,
-			Status: invStatus, StatusCode: invCode, Attempts: turns.next,
+			Status: invStatus, StatusCode: invCode, Attempts: turns.next, ErrorBrief: brief,
 			IsStream: true, FinishReason: result, Protocol: "realtime", CachedTokens: sess.total.CachedInput,
 			PromptTokens:     rtPrompt,
 			CompletionTokens: rtCompletion,
-			CostUSD:          sess.cost, UsageSource: invocation.UsageSourceUpstream,
+			CostUSD:          sess.cost, UsageSource: source,
 			DurationMs:     int(r.Now().Sub(t0).Milliseconds()),
 			PendingContent: rtPending,
 		})
@@ -322,9 +353,13 @@ func (r *Relay) pumpRealtime(parent context.Context, client, upstream *websocket
 				if reason != "" {
 					// Only upstream→client may write data to the client. A
 					// concurrent admission rejection uses a control frame.
-					if reason == "billing_insufficient" {
-						writeRealtimeError(client, "insufficient balance or billing error")
-					} else {
+					switch reason {
+					case "billing_insufficient":
+						writeRealtimeError(client, "insufficient balance or key quota")
+					case "billing_unknown":
+						deadline := time.Now().Add(min(RealtimeWriteWait, 100*time.Millisecond))
+						_ = client.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseInternalServerErr, reason), deadline)
+					default:
 						_ = client.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, reason), time.Now().Add(RealtimeWriteWait))
 					}
 					stop(reason)
@@ -377,7 +412,7 @@ func (r *Relay) pumpRealtime(parent context.Context, client, upstream *websocket
 // chargeRealtimeTurn：一轮 response.done 的 capture。CreateHoldSharded+SettleHoldExact 同事务
 // （走唯一写余额点 applyBalanceDelta，红线1；幂等键 rt:<reqID>:<seq> 是这里的幂等闸，红线2）。
 // 余额不足冒泡 ErrInsufficientBalance。
-func (r *Relay) chargeRealtimeTurn(sess *realtimeSession, u RealtimeUsage) error {
+func (r *Relay) chargeRealtimeTurn(parent context.Context, sess *realtimeSession, turn int, u RealtimeUsage) error {
 	sess.seq++
 	// 累计（日志/记录）
 	sess.total.TextInput += u.TextInput
@@ -393,7 +428,9 @@ func (r *Relay) chargeRealtimeTurn(sess *realtimeSession, u RealtimeUsage) error
 		return nil // 该轮无计费 token（如纯 session.update 触发的空 done）
 	}
 	idem := "rt:" + sess.reqID + ":" + itoa(sess.seq)
-	err := r.DB.Transaction(func(tx *gorm.DB) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), realtimeSettlementTimeout)
+	defer cancel()
+	err := r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		h, already, herr := ledger.CreateHoldSharded(tx, sess.orgID, ledger.AccountUserCredit, sess.reqID, ledger.HoldInput{
 			IdempotencyKey: idem, Amount: cost, RefType: "realtime", RefID: sess.reqID,
 		})
@@ -401,14 +438,37 @@ func (r *Relay) chargeRealtimeTurn(sess *realtimeSession, u RealtimeUsage) error
 			return herr
 		}
 		if already {
-			return nil // 幂等命中：本轮已扣（含 settle），不重复
+			if h.Status != ledger.HoldCaptured || !h.CapturedAmount.Equal(cost) || h.RefType != "realtime" || h.RefID != sess.reqID {
+				return errors.New("realtime: inconsistent prior settlement")
+			}
+			// A replay cannot consume either the balance or key quota twice.
+			var owner ledger.Account
+			return tx.Select("id").Where("id = ? AND org_id = ? AND type = ?", h.AccountID, sess.orgID, ledger.AccountUserCredit).Take(&owner).Error
 		}
-		_, serr := ledger.SettleHoldExact(tx, h.ID, cost, "realtime", sess.reqID,
-			"realtime turn "+itoa(sess.seq))
-		return serr
+		if _, err := ledger.SettleHoldExact(tx, h.ID, cost, "realtime", sess.reqID, "realtime turn "+itoa(sess.seq)); err != nil {
+			return err
+		}
+		// No deferred write-behind for realtime, even for unrestricted keys.
+		// Key quota and the journal must commit or roll back together.
+		ok, err := identity.ReserveKeyQuotaForOrg(tx, sess.orgID, sess.keyID, cost, r.Now())
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errRealtimeQuota
+		}
+		return nil
 	})
 	if err == nil {
 		sess.cost = sess.cost.Add(cost)
+	} else if !errors.Is(err, ledger.ErrInsufficientBalance) && !errors.Is(err, errRealtimeQuota) {
+		sess.pending = &pendingRealtimeSettlement{
+			Turn: turn, Sequence: sess.seq, ExpectedUSD: cost,
+			TextIn: u.TextInput, TextOut: u.TextOutput, AudioIn: u.AudioInput, AudioOut: u.AudioOutput, Cached: u.CachedInput,
+		}
+		r.Log.Warn("realtime settlement pending reconciliation", "req", sess.reqID, "turn", turn, "sequence", sess.seq,
+			"text_in", u.TextInput, "text_out", u.TextOutput, "audio_in", u.AudioInput, "audio_out", u.AudioOutput, "cached", u.CachedInput,
+			"expected_usd", cost.String())
 	}
 	return err
 }

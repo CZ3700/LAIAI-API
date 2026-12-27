@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/testredis"
+	"github.com/shopspring/decimal"
 )
 
 // Both peers are real WebSocket clients of the production relay. The test
@@ -452,8 +454,127 @@ func TestM13ConcurrentUnboundCreates(t *testing.T) {
 	}
 	rtNormal(cli)
 	turns, s := g.records(t)
-	if len(turns) != 2 || s["status"] != "unknown" {
+	if len(turns) != 2 || s["status"] != "unknown" || turns[0]["status"] != "unknown" || turns[1]["status"] != "unknown" {
 		t.Errorf("ambiguous responses were paired: turns=%v session=%v", turns, s)
 	}
 	g.checkCost(t, "0")
+}
+
+func TestM13SettlementPoolWait(t *testing.T) {
+	g := rtPeers(t)
+	cli, up := g.pair(t)
+	rtSend(t, cli, up, `{"type":"response.create"}`)
+	rtSend(t, up, cli, `{"type":"response.created","response":{"id":"private-x"}}`)
+	pool, err := g.DB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := pool.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	previous := pool.Stats().WaitCount
+	if err = up.WriteMessage(websocket.TextMessage, []byte(rtDone("private-x", "completed"))); err != nil {
+		t.Fatal(err)
+	}
+	end := time.Now().Add(time.Second)
+	for pool.Stats().WaitCount == previous && time.Now().Before(end) {
+		time.Sleep(time.Millisecond)
+	}
+	if pool.Stats().WaitCount == previous {
+		t.Fatal("expected a real ledger pool wait")
+	}
+	rtNormal(cli)
+	_ = cli.Close()
+	// Keep the only connection unavailable until the handler has returned.
+	g.drained(t)
+	_ = conn.Close()
+	turns, s := g.records(t)
+	if len(turns) != 1 || turns[0]["status"] != "unknown" || s["code"] != 503.0 || s["status"] != "unknown" || g.failCounts[1] != 1 {
+		t.Errorf("local settlement fault confused with user or provider failure: turns=%v session=%v health=%d", turns, s, g.failCounts[1])
+	}
+	g.checkCost(t, "0")
+}
+
+func TestM13QuotaAtSettlement(t *testing.T) {
+	g := rtPeers(t)
+	cli, up := g.pair(t)
+	rtSend(t, cli, up, `{"type":"response.create"}`)
+	if err := g.DB.Exec("UPDATE api_keys SET daily_quota_limit=0").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := up.WriteMessage(websocket.TextMessage, []byte(rtDone("private-x", "completed"))); err != nil {
+		t.Fatal(err)
+	}
+	_ = cli.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, data, err := cli.ReadMessage()
+	if err != nil || !bytes.Contains(data, []byte(`"type":"error"`)) {
+		t.Errorf("missing quota rejection: %s %v", data, err)
+	}
+	rtNormal(cli)
+	turns, s := g.records(t)
+	if len(turns) != 1 || turns[0]["status"] != "billing_error" || s["code"] != 402.0 {
+		t.Errorf("turn=%v session=%v", turns, s)
+	}
+	g.checkCost(t, "0")
+	var holds int64
+	if err := g.DB.Table("ledger_holds").Count(&holds).Error; err != nil || holds != 0 {
+		t.Errorf("quota rejection left %d holds: %v", holds, err)
+	}
+}
+
+func TestM13SettlementReplay(t *testing.T) {
+	g := rtPeers(t)
+	charge := func(tokens int64, wantKnown bool) {
+		t.Helper()
+		sess := &realtimeSession{
+			orgID: 1, keyID: 1, reqID: "test-rt-idempotent", ratio: decimal.NewFromInt(1),
+			price: &ModelPrice{InputUSDPer1M: decimal.NewFromInt(1)},
+		}
+		err := g.chargeRealtimeTurn(t.Context(), sess, 1, RealtimeUsage{TextInput: tokens})
+		if (err == nil) != wantKnown || (sess.pending == nil) != wantKnown {
+			t.Errorf("known=%v error=%v pending=%v", wantKnown, err, sess.pending)
+		}
+	}
+	charge(125000, true)
+	charge(125000, true)
+	charge(250000, false)
+	g.checkCost(t, "0.125")
+	var key identity.APIKey
+	if err := g.DB.First(&key).Error; err != nil || !key.UsedAmount.Equal(decimal.RequireFromString("0.125")) {
+		t.Fatalf("replayed key usage=%s err=%v", key.UsedAmount, err)
+	}
+	var holds int64
+	if err := g.DB.Table("ledger_holds").Count(&holds).Error; err != nil || holds != 1 {
+		t.Fatalf("holds=%d err=%v", holds, err)
+	}
+}
+
+func TestM13ExhaustedKeyStopsNextTurn(t *testing.T) {
+	for _, field := range []string{"quota_limit", "daily_quota_limit", "weekly_quota_limit", "monthly_quota_limit"} {
+		t.Run(field, func(t *testing.T) {
+			g := rtPeers(t)
+			if err := g.DB.Exec("UPDATE api_keys SET " + field + "=0.125").Error; err != nil {
+				t.Fatal(err)
+			}
+			cli, up := g.pair(t)
+			const create = `{"type":"response.create"}`
+			rtSend(t, cli, up, create)
+			rtSend(t, up, cli, rtDone("private-x", "completed"))
+			if err := cli.WriteMessage(websocket.TextMessage, []byte(create)); err != nil {
+				t.Fatal(err)
+			}
+			_ = up.SetReadDeadline(time.Now().Add(time.Second))
+			if _, _, err := up.ReadMessage(); err == nil {
+				t.Error("dispatched after the key reached its limit")
+			}
+			_ = cli.Close()
+			turns, s := g.records(t)
+			if len(turns) != 1 || turns[0]["status"] != "completed" || s["code"] != 402.0 {
+				t.Errorf("turns=%v session=%v", turns, s)
+			}
+			g.checkCost(t, "0.125")
+		})
+	}
 }
