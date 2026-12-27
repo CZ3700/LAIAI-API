@@ -1379,6 +1379,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	cursor := newRouteCursor(r, key, routeSnap, model, exclude, failedSubs, routePolicy, pref, 0)
 	if observed.hit {
 		cursor.pinAffinity(observed.target, choice.strict)
+		cursor.prefixHint = strings.HasPrefix(choice.key, "p:") && !choice.strict
 	}
 	// Admission skips are bounded by unique candidates, independent of the
 	// transport retry budget. Reselect only from this frozen request view.

@@ -16,6 +16,7 @@ import (
 )
 
 type submitterKey struct{}
+type readerKey struct{}
 
 // Each slot spans one HTTP operation, never the lifetime of a video.
 // In-progress jobs retain their durable account and credential checks even
@@ -72,6 +73,10 @@ func (s *Service) routeAuthority() (*relay.Relay, bool) {
 }
 
 func (s *Service) acquireDispatch(ctx context.Context, ch *relay.Channel, t *Task, attempt int, class string) (slot *dispatchSlot, err error) {
+	download := class == "download"
+	if download {
+		class = "media"
+	}
 	guard, standard := s.Dispatch.(*relay.Relay)
 	l := &dispatchSlot{Context: ctx}
 	complete := false
@@ -103,7 +108,13 @@ func (s *Service) acquireDispatch(ctx context.Context, ch *relay.Channel, t *Tas
 			return nil, errUnavailable
 		}
 		l.Context = l.lease.Context
-		if class == "media" {
+		if download {
+			if key, _ := ctx.Value(readerKey{}).(*identity.APIKey); key != nil {
+				if key.OrgID != t.OrgID || !key.AllowsModel(t.Model) || guard.CheckReader(l.Context, key) != nil {
+					return nil, errUnavailable
+				}
+			}
+		} else if class == "media" {
 			if key, _ := ctx.Value(submitterKey{}).(*identity.APIKey); key != nil {
 				if key.ID != t.APIKeyID || key.OrgID != t.OrgID || guard.CheckDispatch(l.Context, key, ch) != nil {
 					return nil, errUnavailable
@@ -168,7 +179,7 @@ func (b *downloadBody) Close() error {
 	return b.ReadCloser.Close()
 }
 func (d downloadTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	slot, err := d.service.acquireDispatch(req.Context(), d.target, d.task, 0, "media")
+	slot, err := d.service.acquireDispatch(req.Context(), d.target, d.task, 0, "download")
 	if err != nil {
 		if req.Body != nil {
 			req.Body.Close()

@@ -204,7 +204,11 @@ func (c *routeCursor) matchAffinity(cand *routedCandidate) *routedCandidate {
 	if len(view.Credentials) > 0 {
 		for _, cred := range view.Credentials {
 			if cred.Status == CredentialActive && affinityTargetFor(&view, cred.ID, cred.CredentialEnc, c.model) == c.affinity {
-				view.Credentials = []ChannelCredential{cred}
+				// Prefix matches are channel hints. They must not collapse a
+				// polling or weighted credential pool to a single account.
+				if !c.prefixHint {
+					view.Credentials = []ChannelCredential{cred}
+				}
 				return &selected
 			}
 		}

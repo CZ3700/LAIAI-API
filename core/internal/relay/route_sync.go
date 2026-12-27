@@ -70,6 +70,16 @@ func (r *Relay) CheckDispatch(ctx context.Context, key *identity.APIKey, ch *Cha
 	return r.checkViewAccess(ctx, key, ch.routeView)
 }
 
+// CheckReader verifies a caller already authorized to read a durable
+// resource. It must not re-route the old task through today's model pool.
+func (r *Relay) CheckReader(ctx context.Context, key *identity.APIKey) error {
+	view, err := r.requestRoute(ctx)
+	if err != nil {
+		return ErrRouteUnavailable
+	}
+	return r.checkViewAccess(ctx, key, view)
+}
+
 func (r *Relay) checkViewAccess(ctx context.Context, key *identity.APIKey, view *routeSnapshot) error {
 	if ctx.Err() != nil || r == nil || r.DB == nil {
 		return ErrRouteUnavailable

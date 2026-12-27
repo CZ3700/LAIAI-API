@@ -21,6 +21,7 @@ type routeCursor struct {
 	sticky            uint64
 	affinity          affinityTarget
 	strict            bool
+	prefixHint        bool
 	tiers             [][]*routedCandidate
 	parents, targets  map[uint64]bool
 	failedCredentials map[uint64]bool

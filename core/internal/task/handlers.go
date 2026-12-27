@@ -369,6 +369,7 @@ func (s *Service) authRawKey(c *gin.Context, raw string) (*identity.APIKey, bool
 		}
 		return nil, false
 	}
+	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), readerKey{}, key))
 	return key, true
 }
 
