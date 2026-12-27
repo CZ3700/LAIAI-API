@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/dberr"
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
@@ -157,10 +158,8 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		return
 	}
 	// API Key 额度原子预留（P0-3）；无限额 key 跳过预锁
-	if !r.reserveKeyQuota(key, cost) {
-		r.release(hold.ID)
-		finish(invocation.StatusInsufficientBalance, http.StatusPaymentRequired, "api key quota exceeded")
-		relayErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
+	if code := r.reserveKeyQuota(key, hold.ID, cost); code != 0 {
+		rejectKeyQuota(c, code, finish)
 		return
 	}
 	quotaSettled := false
@@ -433,10 +432,8 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 		return
 	}
 	// API Key 额度原子预留（P0-3）；无限额 key 跳过预锁
-	if !r.reserveKeyQuota(key, cost) {
-		r.release(hold.ID)
-		finish(invocation.StatusInsufficientBalance, http.StatusPaymentRequired, "api key quota exceeded")
-		relayErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
+	if code := r.reserveKeyQuota(key, hold.ID, cost); code != 0 {
+		rejectKeyQuota(c, code, finish)
 		return
 	}
 	quotaSettled := false
@@ -558,7 +555,7 @@ func (r *Relay) audioPreamble(c *gin.Context, t0 time.Time) (*identity.APIKey, *
 // audioHold：建 hold（余额不足/失败已转译响应）。
 func (r *Relay) audioHold(c *gin.Context, key *identity.APIKey, model string, amount decimal.Decimal, finish func(string, int, string)) (*ledger.Hold, bool) {
 	var hold *ledger.Hold
-	err := r.DB.Transaction(func(tx *gorm.DB) error {
+	err := dberr.RetryTransaction(r.DB, func(tx *gorm.DB) error {
 		reqID := c.Writer.Header().Get("X-Request-Id")
 		// 分片感知 hold：org 未分片(n≤1)时与 CreateHold 逐字一致（零回归），分片后按 RequestID 散列打散写热点。
 		h, _, e := ledger.CreateHoldSharded(tx, key.OrgID, ledger.AccountUserCredit, reqID, ledger.HoldInput{
@@ -585,7 +582,7 @@ func (r *Relay) audioHold(c *gin.Context, key *identity.APIKey, model string, am
 // 注意：per-key 额度统计不在此处——调用方用 P0-3 的 reserve(cost)+quotaSettled 记账，避免双计。
 func (r *Relay) audioSettle(c *gin.Context, key *identity.APIKey, model string, hold *ledger.Hold, cost decimal.Decimal, reason string) {
 	_ = c
-	if err := r.DB.Transaction(func(tx *gorm.DB) error {
+	if err := dberr.RetryTransaction(r.DB, func(tx *gorm.DB) error {
 		_, e := ledger.SettleHoldExact(tx, hold.ID, cost, "usage", model, reason)
 		return e
 	}); err != nil {

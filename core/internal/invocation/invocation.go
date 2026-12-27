@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/laiai/laiai-next/core/internal/dberr"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
@@ -320,7 +321,10 @@ func (r *Recorder) worker(sh *recorderShard) {
 				}
 			}
 		}
-		if err := r.db.CreateInBatches(batch, r.batchSz).Error; err != nil {
+		// The worker drains at batchSz, so this is one atomic insert.
+		if err := dberr.RetryRejected(r.db, func() error {
+			return r.db.CreateInBatches(batch, r.batchSz).Error
+		}); err != nil {
 			total := r.dropped.Add(int64(len(batch)))
 			r.log.Error("log batch insert failed", "count", len(batch), "total_dropped", total)
 		} else {

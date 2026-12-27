@@ -11,6 +11,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/dberr"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/pricing"
@@ -153,7 +154,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		holdAmount = price.ChatCost(estIn, 0, 0).Mul(groupRatio)
 	}
 	var hold *ledger.Hold
-	err = r.DB.Transaction(func(tx *gorm.DB) error {
+	err = dberr.RetryTransaction(r.DB, func(tx *gorm.DB) error {
 		// 分片感知 hold：org 未分片(n≤1)时与 CreateHold 逐字一致（零回归），分片后按 RequestID 散列打散写热点。
 		h, _, err := ledger.CreateHoldSharded(tx, key.OrgID, ledger.AccountUserCredit, inv.RequestID, ledger.HoldInput{
 			IdempotencyKey: "rerank:" + inv.RequestID,
@@ -172,10 +173,8 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		relayErr(c, http.StatusInternalServerError, "billing error")
 		return
 	}
-	if !r.reserveKeyQuota(key, holdAmount) {
-		r.release(hold.ID)
-		finish(invocation.StatusInsufficientBalance, http.StatusPaymentRequired, "api key quota exceeded")
-		relayErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
+	if code := r.reserveKeyQuota(key, hold.ID, holdAmount); code != 0 {
+		rejectKeyQuota(c, code, finish)
 		return
 	}
 	quotaSettled := false
@@ -282,7 +281,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		billingDetail = pricing.FormatFallbackTokenDetail(inTokens, 0, 0, 0, 0, 0, 0, price.InputUSDPer1M, decimal.Zero, decimal.Zero, effDisc, srcLabel, holdAmount, actual, unit)
 	}
 	reason := fmt.Sprintf("rerank model=%s in=%d ×%s", req.Model, inTokens, groupRatio)
-	if err := r.DB.Transaction(func(tx *gorm.DB) error {
+	if err := dberr.RetryTransaction(r.DB, func(tx *gorm.DB) error {
 		_, e := ledger.SettleHoldExact(tx, hold.ID, actual, "usage", req.Model, reason)
 		return e
 	}); err != nil {

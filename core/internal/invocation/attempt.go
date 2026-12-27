@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/laiai/laiai-next/core/internal/dberr"
 	"github.com/laiai/laiai-next/core/internal/idgen"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -123,9 +124,12 @@ func (r *Recorder) attemptWorker() {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		res := r.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&batch)
+		db := r.db.WithContext(ctx)
+		err := dberr.RetryRejected(db, func() error {
+			return db.Clauses(clause.OnConflict{DoNothing: true}).Create(&batch).Error
+		})
 		cancel()
-		if res.Error != nil {
+		if err != nil {
 			total := r.attempts.dropped.Add(int64(len(batch)))
 			r.log.Warn("attempt detail batch unavailable", "dropped", len(batch), "total", total)
 		}

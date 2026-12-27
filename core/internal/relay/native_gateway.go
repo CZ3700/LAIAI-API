@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/dberr"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
@@ -58,7 +59,7 @@ func (r *Relay) serveNativeOperation(c *gin.Context, key *identity.APIKey, op *n
 		return
 	}
 	var hold *ledger.Hold
-	err := r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := dberr.RetryTransaction(r.DB.WithContext(ctx), func(tx *gorm.DB) error {
 		var e error
 		hold, _, e = ledger.CreateHoldSharded(tx, key.OrgID, ledger.AccountUserCredit, inv.RequestID, ledger.HoldInput{
 			IdempotencyKey: "op:" + inv.RequestID, Amount: reserve, RefType: "usage", RefID: op.model,
@@ -73,9 +74,12 @@ func (r *Relay) serveNativeOperation(c *gin.Context, key *identity.APIKey, op *n
 		}
 		return
 	}
-	if !r.reserveKeyQuota(key, reserve) {
-		r.release(hold.ID)
-		fail(402, "key quota exhausted")
+	if code := r.reserveKeyQuota(key, hold.ID, reserve); code != 0 {
+		if code == http.StatusPaymentRequired {
+			fail(code, "key quota exhausted")
+		} else {
+			fail(code, "quota storage unavailable")
+		}
 		return
 	}
 	settled := false
@@ -142,7 +146,7 @@ func (r *Relay) serveNativeOperation(c *gin.Context, key *identity.APIKey, op *n
 	inv.CostUSD, inv.PromptTokens, inv.CachedTokens, inv.CompletionTokens, inv.FinishReason = actual, u.PromptTokens, u.Cached(), u.CompletionTokens, u.FinishReason
 	feeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	err = r.DB.WithContext(feeCtx).Transaction(func(tx *gorm.DB) error {
+	err = dberr.RetryTransaction(r.DB.WithContext(feeCtx), func(tx *gorm.DB) error {
 		_, err := ledger.SettleHoldExact(tx, hold.ID, actual, "usage", op.model, op.name)
 		return err
 	})

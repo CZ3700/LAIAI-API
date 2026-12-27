@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/dberr"
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
@@ -222,7 +223,7 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 	}
 
 	var hold *ledger.Hold
-	err = r.DB.Transaction(func(tx *gorm.DB) error {
+	err = dberr.RetryTransaction(r.DB, func(tx *gorm.DB) error {
 		// 分片感知 hold：org 未分片(n≤1)时与 CreateHold 逐字一致（零回归），分片后按 RequestID 散列打散写热点。
 		h, _, err := ledger.CreateHoldSharded(tx, key.OrgID, ledger.AccountUserCredit, inv.RequestID, ledger.HoldInput{
 			IdempotencyKey: "img:" + inv.RequestID, // 每请求唯一 16-hex（非时间戳，杜绝纳秒碰撞共用 hold）
@@ -244,10 +245,8 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 		return
 	}
 	// API Key 额度原子预留（P0-3）；无限额 key 跳过预锁
-	if !r.reserveKeyQuota(key, holdAmount) {
-		r.release(hold.ID)
-		finish(invocation.StatusInsufficientBalance, http.StatusPaymentRequired, "api key quota exceeded")
-		relayErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
+	if code := r.reserveKeyQuota(key, hold.ID, holdAmount); code != 0 {
+		rejectKeyQuota(c, code, finish)
 		return
 	}
 	settlementStarted := false
@@ -498,7 +497,7 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 func (r *Relay) settleImageCharge(key *identity.APIKey, holdID uint64, reserved, actual decimal.Decimal, model, reason string) (decimal.Decimal, error) {
 	defer r.settleKeyQuota(context.Background(), key, reserved, actual)
 	overage := decimal.Zero
-	err := r.DB.Transaction(func(tx *gorm.DB) error {
+	err := dberr.RetryTransaction(r.DB, func(tx *gorm.DB) error {
 		var err error
 		overage, err = ledger.SettleHoldExact(tx, holdID, actual, "usage", model, reason)
 		return err

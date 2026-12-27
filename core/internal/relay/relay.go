@@ -22,6 +22,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/admission"
 	"github.com/laiai/laiai-next/core/internal/crypto"
+	"github.com/laiai/laiai-next/core/internal/dberr"
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/idgen"
@@ -1453,7 +1454,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		idem = fmt.Sprintf("relay:%s#%d", inv.RequestID, chainIdx)
 	}
 	var hold *ledger.Hold
-	err := r.DB.Transaction(func(tx *gorm.DB) error {
+	err := dberr.RetryTransaction(r.DB, func(tx *gorm.DB) error {
 		// 分片感知 hold（CreateHoldSharded）：org 未分片(n≤1)时与 CreateHold 逐字一致（零回归），
 		// 巨客户配 shardCount>1 后按 RequestID 散列打散写热点、不足跨片回退——届时只升级配置即可。
 		h, _, err := ledger.CreateHoldSharded(tx, key.OrgID, ledger.AccountUserCredit, inv.RequestID, ledger.HoldInput{
@@ -1486,13 +1487,11 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	}
 
 	// 4b. API Key 额度原子预留（P0-3：限额 key 并发锁预扣；无限额 key 免除热行锁，结算单写/合并落库）。
-	if !r.reserveKeyQuota(key, holdAmount) {
-		r.release(hold.ID)
-		if !last {
+	if code := r.reserveKeyQuota(key, hold.ID, holdAmount); code != 0 {
+		if !last && code == http.StatusPaymentRequired {
 			return chatNextModel // quota 预留是金额维度，备选模型可能更便宜 → 降级
 		}
-		finish(invocation.StatusInsufficientBalance, http.StatusPaymentRequired, "api key quota exceeded")
-		relayErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
+		rejectKeyQuota(c, code, finish)
 		return chatDone
 	}
 	quotaSettled := false
@@ -2227,7 +2226,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	settleCtx, cancelSettle := context.WithTimeout(context.WithoutCancel(origReqCtx), 15*time.Second)
 	defer cancelSettle()
 	var overage = decimal.Zero
-	if err := r.DB.WithContext(settleCtx).Transaction(func(tx *gorm.DB) error {
+	if err := dberr.RetryTransaction(r.DB.WithContext(settleCtx), func(tx *gorm.DB) error {
 		var err error
 		overage, err = ledger.SettleHoldExact(tx, hold.ID, actual, "usage", model, reason)
 		return err
@@ -2306,7 +2305,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 }
 
 func (r *Relay) release(holdID uint64) {
-	if err := r.DB.Transaction(func(tx *gorm.DB) error {
+	if err := dberr.RetryTransaction(r.DB, func(tx *gorm.DB) error {
 		return ledger.Release(tx, holdID)
 	}); err != nil {
 		r.Log.Error("RELEASE FAILED — funds stuck in hold", "hold", holdID, "err", err)

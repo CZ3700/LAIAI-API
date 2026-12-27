@@ -5,9 +5,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"time"
 
+	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/dberr"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/shopspring/decimal"
@@ -68,21 +71,49 @@ func (r *Relay) CloseUsageCoalescer() {
 	r.usageCoalescer.Close()
 }
 
-func (r *Relay) reserveKeyQuota(key *identity.APIKey, amount decimal.Decimal) bool {
+// A storage error is not evidence that a cheaper model can be admitted.
+// On failure the caller no longer owns the unspent balance reservation.
+func (r *Relay) reserveKeyQuota(key *identity.APIKey, holdID uint64, amount decimal.Decimal) int {
 	if key != nil && !key.HasAnyQuotaLimit() {
-		return true
+		return 0
 	}
 	if key == nil {
-		return false
+		r.release(holdID)
+		return http.StatusServiceUnavailable
 	}
-	return identity.ReserveKeyQuota(r.DB, key.ID, amount)
+	var ok bool
+	now := r.Now()
+	err := dberr.RetryRejected(r.DB, func() error {
+		var err error
+		ok, err = identity.ReserveKeyQuotaForOrg(r.DB, key.OrgID, key.ID, amount, now)
+		return err
+	})
+	if err == nil && ok {
+		return 0
+	}
+	r.release(holdID)
+	if err != nil {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusPaymentRequired
+}
+
+func rejectKeyQuota(c *gin.Context, code int, finish func(string, int, string)) {
+	if code == http.StatusPaymentRequired {
+		finish(invocation.StatusInsufficientBalance, code, "api key quota exceeded")
+		relayErr(c, code, "this api key has reached its quota limit")
+		return
+	}
+	finish(invocation.StatusUpstreamError, code, "quota storage unavailable")
+	relayErr(c, code, "quota storage unavailable")
 }
 
 func (r *Relay) releaseKeyQuotaReservation(key *identity.APIKey, amount decimal.Decimal) {
 	if key == nil || !key.HasAnyQuotaLimit() {
 		return
 	}
-	_ = identity.AddKeyUsageSigned(r.DB, key.ID, amount.Neg())
+	delta := amount.Neg()
+	_ = dberr.RetryRejected(r.DB, func() error { return identity.AddKeyUsageSigned(r.DB, key.ID, delta) })
 }
 
 func (r *Relay) settleKeyQuota(ctx context.Context, key *identity.APIKey, holdAmount, actual decimal.Decimal) {
@@ -94,10 +125,12 @@ func (r *Relay) settleKeyQuota(ctx context.Context, key *identity.APIKey, holdAm
 			r.usageCoalescer.Record(key.ID, actual)
 			return
 		}
-		_ = identity.RecordUnlimitedKeyUsage(r.DB.WithContext(ctx), key.ID, actual, r.Now())
+		db, now := r.DB.WithContext(ctx), r.Now()
+		_ = dberr.RetryRejected(db, func() error { return identity.RecordUnlimitedKeyUsage(db, key.ID, actual, now) })
 		return
 	}
-	_ = identity.AddKeyUsageSigned(r.DB.WithContext(ctx), key.ID, actual.Sub(holdAmount))
+	db, delta := r.DB.WithContext(ctx), actual.Sub(holdAmount)
+	_ = dberr.RetryRejected(db, func() error { return identity.AddKeyUsageSigned(db, key.ID, delta) })
 }
 
 func (r *Relay) prepareGroupRatio(ctx context.Context, view *routeSnapshot, key *identity.APIKey, inv *invocation.Invocation, model string) decimal.Decimal {
