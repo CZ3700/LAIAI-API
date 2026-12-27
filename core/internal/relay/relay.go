@@ -1320,7 +1320,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	// 3. 定价与规则解析（优先按路由预测渠道单模型 billing_rule_id 覆盖 → model_rule_bindings + billing_rules → legacy model_prices）
 	payload.protocol.demand.body = req
 	payload.protocol.demand.output = requestedMaxOutput(req)
- payload.protocol.demand.suffix=suffixBudget
+	payload.protocol.demand.suffix = suffixBudget
 	routeSnap, problem := r.planProtocol(c, key, payload.protocol, model, pref)
 	if problem != nil {
 		if !last && payload.protocol.sessionRef == nil && (problem.status == 503 || problem.code == "context_length_exceeded") {
@@ -1929,7 +1929,9 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		inv.UpstreamRequestID = rid
 	}
 	respBody := &firstByteReader{inner: rawBody, onFirst: func() {
-		inv.FRTMs = int(r.Now().Sub(attemptStart).Milliseconds())
+		if !stream {
+			inv.FRTMs = int(r.Now().Sub(attemptStart).Milliseconds())
+		}
 	}}
 
 	// HTTP 2xx is provisional. Only a validated protocol terminal may
@@ -2023,6 +2025,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	if origReqCtx.Err() != nil && !u.completed {
 		streamErr = context.Canceled
 	}
+	diagnostic, brief := streamDiagnostic(streamErr)
+	inv.UpstreamErrorCode = diagnostic
 	if streamErr != nil && !errors.Is(streamErr, errResponseIncomplete) && !wire.committed && origReqCtx.Err() == nil {
 		code := upstreamFailureStatus(streamErr)
 		// Record the uncommitted upstream outcome before writing a gateway
@@ -2030,17 +2034,21 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		result := resolveAttempt(u, streamErr, wire, nil)
 		budget.trace.complete(result, resp.StatusCode, u.CompletionTokens, u.Present && !u.missingOutput)
 		r.release(hold.ID)
-		r.observe(ch.ID, false)
-		budget.circuit.Finish(CircuitFailure)
-		r.aff.evictChannel(context.Background(), ch.ID)
+		if result.capacity {
+			budget.circuit.Finish(CircuitCanceled)
+		} else {
+			r.observe(ch.ID, false)
+			budget.circuit.Finish(CircuitFailure)
+			r.aff.evictChannel(context.Background(), ch.ID)
+		}
 		c.Header("Content-Type", "application/json")
 		msg := "upstream did not return a valid response"
 		if errors.Is(streamErr, errStreamReadFail) {
 			msg = "upstream read failed"
 		}
-		relayErr(c, code, msg)
+		relayErr(c, code, cmp.Or(brief, msg))
 		finalizeBridge(origWriter)
-		finish(invocation.StatusUpstreamError, code, "invalid upstream response")
+		finish(invocation.StatusUpstreamError, code, cmp.Or(brief, "invalid upstream response"))
 		return chatDone
 	}
 	if origReqCtx.Err() == nil && wire.writeErr == nil {
@@ -2123,7 +2131,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		if errors.Is(streamErr, errClientDelivery) {
 			code = 499
 		}
-		finish(invocation.StatusUpstreamError, code, "stream ended before model output")
+		finish(invocation.StatusUpstreamError, code, cmp.Or(brief, "stream ended before model output"))
 		return chatDone
 	}
 	inv.UsageSource = invocation.UsageSourceUpstream
@@ -2189,7 +2197,6 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	// 换渠道重试成功后不该携带前次失败尝试的错误码（对抗 review：与胜出渠道 request_id 错配）。
 	inv.FinishReason = clipMeta(u.FinishReason, 31)
 	inv.CachedTokens, inv.ReasoningTokens = u.Cached(), u.CompletionTokensDetails.ReasoningTokens
-	inv.UpstreamErrorCode = ""
 	// 预留→实际对账（P0-3）：used_amount 已 +holdAmount，这里 +(actual-hold) 使其落到真实 actual；
 	// 标记 settled 让上面的退还 defer 不再触发。已交付的部分 token 照实计费（actual），不退。
 	r.settleKeyQuota(settleCtx, key, holdAmount, actual)
@@ -2217,13 +2224,11 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			finish(invocation.StatusUpstreamError, 499, "client disconnected")
 			return chatDone
 		}
-		if upstreamFailureStatus(streamErr) == http.StatusGatewayTimeout {
-			inv.UpstreamErrorCode = "stream_max_duration"
-			inv.StatusCode = http.StatusGatewayTimeout
+		if diagnostic != "" {
+			inv.StatusCode = upstreamFailureStatus(streamErr)
 			r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, rawResp, stream, billingDetail, usageFallback)
-			r.Log.Warn("upstream stream exceeded max duration — partial usage billed",
-				"channel", ch.ID, "model", model, "max_duration", ch.EffectiveStreamMaxDuration(cmp.Or(r.streamMaxDuration, StreamMaxDuration)))
-			finish(invocation.StatusUpstreamError, http.StatusGatewayTimeout, "stream exceeded max duration")
+			r.Log.Warn("stream interrupted after partial output", "channel", ch.ID, "model", model, "code", diagnostic)
+			finish(invocation.StatusUpstreamError, inv.StatusCode, brief)
 			return chatDone
 		}
 		inv.StatusCode = http.StatusBadGateway

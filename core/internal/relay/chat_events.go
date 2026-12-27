@@ -507,8 +507,8 @@ func endStream(c *gin.Context, err error) error {
 	}
 	if committed && !errors.Is(err, errClientDelivery) {
 		msg := "upstream stream ended abnormally"
-		if errors.Is(err, errStreamMaxDuration) {
-			msg = "stream exceeded max duration"
+		if _, brief := streamDiagnostic(err); brief != "" {
+			msg = brief
 		}
 		emitStreamError(c.Writer, msg)
 	}

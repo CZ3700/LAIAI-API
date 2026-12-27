@@ -75,6 +75,8 @@ func pumpFrames(ctx context.Context, body io.Reader, w gin.ResponseWriter, d pro
 	next := make(chan struct{})
 	stop := make(chan struct{})
 	done := make(chan struct{})
+	admission := &frameAdmission{ctx: ctx, client: cfg.origClientCtx, stop: stop}
+	admission.attach(d)
 	go func() {
 		defer close(done)
 		for {
@@ -139,6 +141,9 @@ func pumpFrames(ctx context.Context, body io.Reader, w gin.ResponseWriter, d pro
 		case <-timer.C:
 			return errStreamMaxDuration
 		case <-idle.C:
+			if admission.waiting.Load() {
+				return errEventCapacity
+			}
 			if first {
 				return errFirstProgress
 			}
@@ -205,6 +210,8 @@ func pumpSynchronous(ctx context.Context, cfg streamRuntimeCfg, d protocolFrameR
 	start := time.Now()
 	first := cfg.firstProgress > 0
 	last := start
+	admission := &frameAdmission{ctx: ctx, client: cfg.origClientCtx}
+	admission.attach(d)
 	var watch *time.Timer
 	if closer != nil {
 		abort := func() {
@@ -223,12 +230,19 @@ func pumpSynchronous(ctx context.Context, cfg streamRuntimeCfg, d protocolFrameR
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		admission.until = last.Add(progressWindow(cfg, first))
+		if limit := start.Add(cfg.maxDuration); limit.Before(admission.until) {
+			admission.until = limit
+		}
 		ev, err := d.next()
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if time.Since(start) >= cfg.maxDuration {
 			return errStreamMaxDuration
+		}
+		if errors.Is(err, errEventCapacity) {
+			return err
 		}
 		if time.Since(last) >= progressWindow(cfg, first) {
 			if first {

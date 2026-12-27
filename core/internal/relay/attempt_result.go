@@ -21,6 +21,7 @@ type attemptResult struct {
 	terminal                string
 	delivery                string
 	committed, usagePresent bool
+	capacity                bool
 	bytes                   int64
 }
 
@@ -50,6 +51,8 @@ func resolveAttempt(u usage, upstream error, w *wireWriter, clientErr error) att
 		r.terminal = "incomplete"
 	case errors.Is(upstream, errClientDelivery), errors.Is(upstream, context.Canceled):
 		r.terminal = "unknown"
+	case errors.Is(upstream, errEventCapacity):
+		r.terminal, r.capacity = "unknown", true
 	case errors.Is(upstream, errMissingTerminal), errors.Is(upstream, errStreamReadFail):
 		r.terminal = "truncated"
 	case errors.Is(upstream, errStreamStalled), errors.Is(upstream, errFirstProgress), errors.Is(upstream, errStreamMaxDuration), errors.Is(upstream, context.DeadlineExceeded):
@@ -225,4 +228,22 @@ func writeUpstreamRejection(c *gin.Context, status int, code string) {
 		msg = "context length exceeded, reduce input or output tokens"
 	}
 	relayErr(c, status, msg)
+}
+
+// Separate the deadline governing progress from the end-to-end request
+// budget. Gateway capacity failures must not invalidate a healthy channel.
+func streamDiagnostic(err error) (code, brief string) {
+	switch {
+	case errors.Is(err, errEventCapacity):
+		return "stream_frame_capacity", "gateway stream buffer capacity exhausted"
+	case errors.Is(err, errFirstProgress):
+		return "stream_first_progress_timeout", "stream exceeded first progress deadline"
+	case errors.Is(err, errStreamStalled):
+		return "stream_idle_timeout", "stream stalled between events"
+	case errors.Is(err, errStreamMaxDuration):
+		return "stream_max_duration", "stream exceeded max duration"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "stream_deadline", "stream deadline exceeded"
+	}
+	return "", ""
 }

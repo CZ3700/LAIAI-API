@@ -36,7 +36,7 @@ func errorName(s string) string {
 	switch s {
 	case "":
 		return "none"
-	case "rate", "upstream", "connect", "transport", "client", "rejected", "timeout", "invalid", "truncated", "refused", "plugin_timeout", "unavailable", "empty":
+	case "capacity", "rate", "upstream", "connect", "transport", "client", "rejected", "timeout", "invalid", "truncated", "refused", "plugin_timeout", "unavailable", "empty":
 		return s
 	}
 	return "other"

@@ -61,6 +61,7 @@ type eventDecoder struct {
 // Pending terminal/tool frames use the same per-stream cap and global
 // large-buffer budget as incoming events.
 type eventBuffer struct {
+	frameGate
 	raw, joined []byte
 	large       bool
 }
@@ -69,7 +70,7 @@ func (d *eventBuffer) release() {
 	if d.large {
 		d.raw, d.joined = nil, nil
 		d.large = false
-		largeEventsInUse.Add(-1)
+		releaseLarge()
 	}
 }
 func (d *eventBuffer) append(part []byte) error {
@@ -78,9 +79,8 @@ func (d *eventBuffer) append(part []byte) error {
 		return errEventTooLarge
 	}
 	if n > ordinaryEventBytes && !d.large {
-		if largeEventsInUse.Add(1) > maxLargeEvents {
-			largeEventsInUse.Add(-1)
-			return errEventCapacity
+		if err := d.takeLarge(); err != nil {
+			return err
 		}
 		d.large = true
 	}

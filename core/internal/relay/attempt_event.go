@@ -213,6 +213,8 @@ func (t *attemptTrace) complete(result attemptResult, status int, output int64, 
 		if result.delivery == "canceled" {
 			a.CanceledUs = t.elapsed()
 		}
+	case result.capacity:
+		a.ErrorFamily = "capacity"
 	case result.terminal == "timeout":
 		a.ErrorFamily = "timeout"
 	case result.terminal == "truncated":

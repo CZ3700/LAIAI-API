@@ -12,6 +12,7 @@ import (
 // A frame occupies the same bounded large-event pool as SSE. The consumer
 // acknowledges the last frame before next can reuse any payload memory.
 type awsFrameReader struct {
+	frameGate
 	src   io.Reader
 	buf   []byte
 	large bool
@@ -20,7 +21,7 @@ type awsFrameReader struct {
 func (r *awsFrameReader) release() {
 	if r.large {
 		r.large = false
-		largeEventsInUse.Add(-1)
+		releaseLarge()
 		r.buf = nil
 	}
 }
@@ -44,9 +45,8 @@ func (r *awsFrameReader) next() (protocolEvent, error) {
 		return empty, errEventTooLarge
 	}
 	if length > ordinaryEventBytes {
-		if largeEventsInUse.Add(1) > maxLargeEvents {
-			largeEventsInUse.Add(-1)
-			return empty, errEventCapacity
+		if err := r.takeLarge(); err != nil {
+			return empty, err
 		}
 		r.large = true
 	}
