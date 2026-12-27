@@ -36,6 +36,8 @@ POST 子路径 `/test` 执行本地校验。`/rotate`、`/rollback`、`/pause`�
 
 ## 本地验证
 
+每个实例按会话复用一个监控协程和计时器。宿主在写入前重新检查预算，监控超时或取消会中断阻塞读写。正常变换为 50 毫秒，单个流事件为 10 毫秒。两条受控并发流各 500 个有序事件是集成验证。`go test -tags=sonic -run '^$' -bench '^BenchmarkSessionFrameWatch$' -benchmem ./internal/adapterhost` 仅测宿主监控和合成握手，不能用于推断脚本执行时间或网关吞吐。遇到超时应同时核对宿主调度、管道和实际解码，保留被拒绝的轮次。
+
 在 `core` 目录执行以下命令。测试会自行构建 worker，使用内存数据库和本机合成 HTTP 服务。`TestPG` 测试只应搭配私有测试实例运行，它们读取 `LAIAI_PG_TEST_DSN` 并创建独立 schema。没有该变量时 PostgreSQL 测试会跳过。
 
 ```sh

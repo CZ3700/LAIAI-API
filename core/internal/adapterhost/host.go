@@ -45,12 +45,32 @@ type Session struct {
 	mu               sync.Mutex
 	cmd              *exec.Cmd
 	input            io.WriteCloser
+	writer           frameWriter
+	watch            *frameWatch
 	encoder          *json.Encoder
 	scanner          *bufio.Scanner
 	digest, stream   string
 	seq              uint64
 	state            json.RawMessage
 	isolated, closed bool
+}
+
+// The encoder builds a complete JSON frame before its Write. Recheck the
+// budget at that boundary so time spent encoding cannot admit a late send.
+type frameWriter struct {
+	dst      io.Writer
+	ctx      context.Context
+	deadline time.Time
+}
+
+func (w *frameWriter) Write(b []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if !time.Now().Before(w.deadline) {
+		return 0, ErrTimeout
+	}
+	return w.dst.Write(b)
 }
 
 // HasTrustedExecutable checks only the installed binary. Route planning can
@@ -122,7 +142,10 @@ func Open(ctx context.Context, c Config, script, digest, operation string) (*Ses
 		return nil, ErrIsolation
 	}
 	started = true
-	s := &Session{cmd: cmd, input: input, encoder: json.NewEncoder(input), scanner: bufio.NewScanner(output), digest: digest, stream: rand.Text(), state: json.RawMessage("{}")}
+	s := &Session{cmd: cmd, input: input, scanner: bufio.NewScanner(output), digest: digest, stream: rand.Text(), state: json.RawMessage("{}")}
+	s.writer.dst = input
+	s.watch = newFrameWatch(cmd.Process)
+	s.encoder = json.NewEncoder(&s.writer)
 	s.encoder.SetEscapeHTML(false)
 	s.scanner.Buffer(make([]byte, 8192), wire.MaxFrame)
 	if s.exchange(ctx, nil, nil, 3*time.Second) != nil || !withinMemoryLimit(cmd.Process.Pid) {
@@ -152,6 +175,7 @@ func (s *Session) stop() {
 		return
 	}
 	s.closed = true
+	s.watch.close()
 	_ = s.cmd.Process.Kill()
 	_ = s.input.Close()
 	_ = s.cmd.Wait()
@@ -180,58 +204,29 @@ func (s *Session) exchange(ctx context.Context, in *wire.Request, out *wire.Repl
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Keep the hard wall budget around the complete exchange. A suspended
-	// waiter may see both channels ready. Decide by completion time, never by
-	// select's randomized choice between a reply and the expired timer.
+	// The caller is already running. Do not queue the frame behind another
+	// goroutine when there may be only 10 ms for the entire exchange.
 	deadline := time.Now().Add(budget)
-	timer := time.NewTimer(time.Until(deadline))
-	defer timer.Stop()
-	type completion struct {
-		at  time.Time
-		err error
+	s.watch.start <- frameWindow{ctx, deadline}
+	err := ctx.Err()
+	if err == nil && time.Now().Before(deadline) {
+		s.writer.ctx, s.writer.deadline = ctx, deadline
+		err = s.exchangeFrame(in, out)
+		s.writer.ctx = nil
 	}
-	done := make(chan completion, 1)
-	go func() {
-		err := s.exchangeFrame(in, out)
-		done <- completion{time.Now(), err}
-	}()
-	result := func(c completion) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !c.at.Before(deadline) {
-			return ErrTimeout
-		}
-		return c.err
+	at := time.Now()
+	s.watch.finished <- struct{}{}
+	// Wait for this frame's verdict before reusing the session.
+	if interrupted := <-s.watch.result; interrupted != nil {
+		return interrupted
 	}
-	ticker := time.NewTicker(2 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		var err error
-		select {
-		case c := <-done:
-			return result(c)
-		case <-timer.C:
-			select {
-			case c := <-done:
-				return result(c)
-			default:
-				err = ErrTimeout
-			}
-		case <-ctx.Done():
-			err = ctx.Err()
-		case <-ticker.C:
-			if withinMemoryLimit(s.cmd.Process.Pid) {
-				continue
-			}
-			err = ErrUnavailable
-		}
-		// Wake both blocked reads and blocked writes, join the IO goroutine before
-		// discarding the process. A timeout is terminal, never a request to retry.
-		_ = s.cmd.Process.Kill()
-		<-done
-		return err
+	if cancelled := ctx.Err(); cancelled != nil {
+		return cancelled
 	}
+	if !at.Before(deadline) {
+		return ErrTimeout
+	}
+	return err
 }
 
 // Call serializes by session. Only the host owns stream identity, next sequence
