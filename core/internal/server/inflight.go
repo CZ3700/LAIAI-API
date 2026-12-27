@@ -14,6 +14,9 @@ func mediaClass(c *gin.Context) string {
 		return "poll"
 	}
 	path := c.FullPath()
+	if strings.HasSuffix(c.Request.URL.Path, ":fetchPredictOperation") && strings.Contains(path, "/publishers/google/models/") {
+		return "poll"
+	}
 	if strings.HasPrefix(path, "/v2/query/") || strings.Contains(path, "/mj/task/") || strings.HasSuffix(path, "/api/common/v3/get_result_v2") {
 		return "poll"
 	}
@@ -32,6 +35,11 @@ func ingressClass(c *gin.Context) string {
 		strings.Contains(path, "/videos"), strings.Contains(path, "/video/"), strings.Contains(path, "/mj/"),
 		strings.Contains(path, "/tts/"), strings.Contains(path, "/tools-sync/"),
 		strings.Contains(path, "/multimodal-generation/"), path == "/api/v3/contents/generations", strings.Contains(path, "/wand/"):
+		return mediaClass(c)
+	case path == geminiBetaAction && relay.VendorFamily(c.Request.Context()) == "google",
+		strings.HasPrefix(c.FullPath(), "/google/v1beta/models/"),
+		strings.Contains(c.FullPath(), "/publishers/google/models/"),
+		strings.HasSuffix(c.FullPath(), "/models/:id/operations/:task_id"):
 		return mediaClass(c)
 	case strings.HasPrefix(path, "/v1/responses/:id"):
 		return "poll"

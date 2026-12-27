@@ -624,7 +624,7 @@ func (s *Service) handleWorkflowCallback(c *gin.Context, t *Task, raw []byte, bo
 		return
 	}
 	ch = ch.ForTaskContinuation(t.dispatchModel(), t.UpstreamModel)
-	ad, err := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.dispatchModel(), t.TaskID, true)
+	ad, err := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.dispatchModel(), t.TaskID, t)
 	if err != nil {
 		denyUnavailable(c)
 		return

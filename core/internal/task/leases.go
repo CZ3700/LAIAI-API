@@ -216,9 +216,13 @@ func (s *Service) readRemote(ctx context.Context, t *Task) (QueryResult, time.Du
 	if err != nil {
 		return QueryResult{}, 0, "route_unavailable"
 	}
-	ad, err := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.dispatchModel(), t.TaskID, true)
+	ad, err := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.dispatchModel(), t.TaskID, t)
 	if err != nil {
 		return QueryResult{}, 0, "adapter_unavailable"
+	}
+	ctx, err = s.authorizeVeo(ctx, ad, credID, credential)
+	if err != nil {
+		return QueryResult{}, 0, "credential_unavailable"
 	}
 	req, err := buildTaskQueryRequest(ctx, ad, ch, fwd, credential, t.UpstreamTaskID)
 	if err != nil {

@@ -184,8 +184,12 @@ func (s *Service) openArtifact(req *http.Request, t *Task, ordinal int, a Artifa
 		if fwdErr != nil {
 			return nil, errUnavailable
 		}
-		ad, adErr := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.dispatchModel(), t.TaskID, true)
-		if adErr != nil || s.validateDispatchCredential(ctx, ch, t.OrgID, credID, t.dispatchModel(), enc) != nil {
+		ad, adErr := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.dispatchModel(), t.TaskID, t)
+		if adErr != nil {
+			return nil, errUnavailable
+		}
+		ctx, err = s.authorizeVeo(ctx, ad, credID, key)
+		if err != nil || s.validateDispatchCredential(ctx, ch, t.OrgID, credID, t.dispatchModel(), enc) != nil {
 			return nil, errUnavailable
 		}
 		if ext, ok := ad.(*extensionTask); ok {

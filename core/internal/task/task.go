@@ -395,7 +395,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if run != nil {
 		taskID = run.TaskID
 	}
-	ad, err := s.taskAdaptor(ctx, ch, fwd, in.OrgID, in.APIKeyID, in.Model, taskID, false)
+	ad, err := s.taskAdaptor(ctx, ch, fwd, in.OrgID, in.APIKeyID, in.Model, taskID, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -715,6 +715,11 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 			}
 		}
 
+		ctx, err := s.authorizeVeo(ctx, ad, t.CredentialID, credential)
+		if err != nil {
+			lastErr = errUnavailable
+			break
+		}
 		upReq, err := buildTaskSubmitRequest(ctx, ad, ch, fwd, credential, attemptIn)
 		if err != nil {
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
@@ -1148,7 +1153,7 @@ func (s *Service) nextSubmitCandidate(ctx context.Context, key *identity.APIKey,
 			continue
 		}
 		next := &submitCandidate{channel: ch, forward: rule}
-		next.adaptor, err = s.taskAdaptor(ctx, ch, next.forward, t.OrgID, t.APIKeyID, t.Model, t.TaskID, false)
+		next.adaptor, err = s.taskAdaptor(ctx, ch, next.forward, t.OrgID, t.APIKeyID, t.Model, t.TaskID, nil)
 		if err != nil {
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			continue
@@ -1465,7 +1470,7 @@ func (s *Service) pollOne(ctx context.Context, t *Task) {
 		return
 	}
 	ch = ch.ForTaskContinuation(t.Model, t.UpstreamModel)
-	ad, err := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.Model, t.TaskID, true)
+	ad, err := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.Model, t.TaskID, t)
 	if err != nil {
 		s.Log.Error("task adaptor missing", "task", t.TaskID, "provider", t.Provider)
 		return
@@ -1954,7 +1959,14 @@ func (s *Service) CancelTask(ctx context.Context, orgID uint64, idOrTaskID strin
 	if t.WorkflowVersion == 2 {
 		return s.cancelWorkflow(ctx, t)
 	}
-	if cm := parseTaskRequestMeta(t.RequestMetaJSON).Cascade; cm != nil && !cm.SkipS2 {
+	// Native Veo has no cancellation receipt. The legacy queued state
+	// can already represent a dispatched operation, so a customer DELETE
+	// must not release its hold before the authoritative terminal result.
+	meta := parseTaskRequestMeta(t.RequestMetaJSON)
+	if version := nativeVeoVersion(t.Provider); !admin && version != "" && meta.AdapterVersion == version {
+		return nil, ErrTaskNotCancellable
+	}
+	if cm := meta.Cascade; cm != nil && !cm.SkipS2 {
 		active, err := s.markLegacyCascadeCancel(ctx, t)
 		if err != nil {
 			return nil, err
