@@ -36,7 +36,8 @@ type realtimeEvent struct {
 		Status  string     `json:"status"`
 		Output  []rtItemID `json:"output"`
 		Details struct {
-			Error *struct{} `json:"error"`
+			Error  *struct{} `json:"error"`
+			Reason string    `json:"reason"`
 		} `json:"status_details"`
 		Error *struct{} `json:"error"`
 	} `json:"response"`
@@ -45,6 +46,30 @@ type realtimeEvent struct {
 }
 type rtItemID struct {
 	ID string `json:"id"`
+}
+
+// Observed incomplete usage is never added to the session's capture total.
+// Only a known reason and numeric measurements enter the invocation record.
+type incompleteRealtimeTurn struct {
+	Turn   int              `json:"turn"`
+	Reason string           `json:"reason"`
+	Usage  map[string]int64 `json:"usage,omitempty"`
+}
+
+func (t *realtimeTurn) observeIncomplete(reason string) incompleteRealtimeTurn {
+	switch reason {
+	case "max_output_tokens", "max_tokens", "content_filter", "turn_detected", "client_cancelled", "timeout":
+	default:
+		reason = "unknown"
+	}
+	row := incompleteRealtimeTurn{Turn: t.number, Reason: reason}
+	if u := t.usage; u != nil {
+		row.Usage = map[string]int64{
+			"text_in": u.TextInput, "text_out": u.TextOutput, "audio_in": u.AudioInput,
+			"audio_out": u.AudioOutput, "cached": u.CachedInput,
+		}
+	}
+	return row
 }
 
 type realtimeTurn struct {
@@ -66,18 +91,19 @@ type realtimeTurn struct {
 type realtimeTurns struct {
 	// Only the upstream pump can set or drain this reference. It is
 	// independent of the client pump, which can submit the next request.
-	pending                                      *realtimeTurn
-	stop                                         func(string)
-	mu                                           sync.Mutex
-	relay                                        *Relay
-	session                                      *realtimeSession
-	key                                          *identity.APIKey
-	channel                                      *Channel
-	active                                       map[int]*realtimeTurn
-	responses, items, requests                   map[string]*realtimeTurn
-	terminals                                    map[string]bool
-	next, event, duplicates, unknown             int
-	failed, incomplete, cancelled, billingFailed bool
+	pending                          *realtimeTurn
+	stop                             func(string)
+	mu                               sync.Mutex
+	relay                            *Relay
+	session                          *realtimeSession
+	key                              *identity.APIKey
+	channel                          *Channel
+	active                           map[int]*realtimeTurn
+	responses, items, requests       map[string]*realtimeTurn
+	terminals                        map[string]bool
+	next, event, duplicates, unknown int
+	failed, cancelled, billingFailed bool
+	incomplete                       []incompleteRealtimeTurn
 }
 
 func newRealtimeTurns(r *Relay, s *realtimeSession, key *identity.APIKey, ch *Channel) *realtimeTurns {
@@ -195,8 +221,6 @@ func (a *realtimeTurns) finish(t *realtimeTurn, status string) {
 		a.billingFailed = true
 	case "failed":
 		a.failed = true
-	case "incomplete":
-		a.incomplete = true
 	case "cancelled":
 		a.cancelled = true
 	case "unknown":
@@ -352,7 +376,7 @@ func (a *realtimeTurns) applyEvent(ctx context.Context, ev realtimeEvent, b []by
 	}
 	t, unique := a.lookup(&ev, id, item)
 	if !unique {
-		if ev.Type == "response.done" {
+		if terminal && ev.Type != "error" {
 			// A later disconnect is not evidence of cancellation if a
 			// terminal was observed but its owner could not be proven.
 			for _, active := range a.active {
@@ -442,21 +466,25 @@ func (a *realtimeTurns) complete(t *realtimeTurn, ev realtimeEvent, b []byte) st
 		status = "failed"
 	}
 	switch status {
-	case "", "completed":
-		u, ok := parseRealtimeDone(b)
-		if !ok {
+	case "", "completed", "incomplete":
+		if u, ok := parseRealtimeDone(b); ok {
+			t.output = u.TextOutput + u.AudioOutput
+			t.used = u.TextInput + u.AudioInput + t.output
+			t.usage = &u
+		}
+		if status == "incomplete" {
+			a.incomplete = append(a.incomplete, t.observeIncomplete(ev.Response.Details.Reason))
+			break
+		}
+		if t.usage == nil {
 			status = "unknown"
 			break
 		}
-		t.output = u.TextOutput + u.AudioOutput
-		t.used = u.TextInput + u.AudioInput + t.output
-		t.usage = &u
 		t.terminal = "settling"
 		delete(a.active, t.number)
 		return ""
 	case "failed":
 		t.errors++
-	case "incomplete":
 	case "cancelled", "canceled":
 		status = "cancelled"
 	default:
@@ -491,7 +519,7 @@ func (a *realtimeTurns) close(cause string) (result, status string, code int) {
 		return "failed", invocation.StatusUpstreamError, http.StatusBadGateway
 	case a.unknown > 0:
 		return "unknown", invocation.StatusUpstreamError, http.StatusBadGateway
-	case a.incomplete:
+	case len(a.incomplete) > 0:
 		return "incomplete", invocation.StatusUpstreamError, http.StatusBadGateway
 	case a.cancelled || cause != "client_closed" && cause != "upstream_closed":
 		return "cancelled", invocation.StatusUpstreamError, 499
