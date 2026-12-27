@@ -14,69 +14,141 @@ const creationReceiptTTL = 2 * time.Minute
 // The receipt is a set of charged counter keys, in the same Redis slot.
 // A peer may have refreshed its policy between attempts. Check every newly
 // enabled bucket before charging any, and never refund a disabled bucket.
+// Only an initial debit can allocate a group. A replay charges one unit
+// for each missing bucket and cannot reissue spare units to another node.
 var countTaskCreation = redis.NewScript(`
 local minute=tonumber(ARGV[1])
 local now=tonumber(ARGV[2])
 local ttl=tonumber(ARGV[3])
+local n=tonumber(ARGV[4])
 if now<0 then now=tonumber(redis.call('TIME')[1]) end
 if math.floor(now/60)~=minute then return -1 end
+if redis.call('SCARD',KEYS[1])>0 then n=1 end
 for i=2,#KEYS do
  if redis.call('SISMEMBER',KEYS[1],KEYS[i])==0 then
   local used=tonumber(redis.call('GET',KEYS[i]) or '0')
   if not used or used<0 or used~=math.floor(used) then return -1 end
-  if used>=tonumber(ARGV[i+2]) then return 0 end
+  local cap=tonumber(ARGV[i+3])
+  if used>=cap then return 0 end
+  if used+n>cap then n=1 end
  end
 end
 for i=2,#KEYS do
  if redis.call('SADD',KEYS[1],KEYS[i])==1 then
-  redis.call('INCR',KEYS[i])
+  redis.call('INCRBY',KEYS[i],n)
   if redis.call('PTTL',KEYS[i])<ttl then redis.call('PEXPIRE',KEYS[i],ttl) end
  end
 end
 redis.call('PEXPIRE',KEYS[1],ttl)
-return 1`)
+return n`)
 
-// CountTaskCreation requires a durable, server-issued task ID. A batch cannot
-// identify which task spent a local grant. Replaying a batch on another node
-// could also give out the remaining grants twice.
+func (w *Windows) creationCounters(minute int64, limits []Limit) ([]string, int64) {
+	keys := make([]string, 0, len(limits))
+	n := int64(max(1, w.Policy.LocalBatch))
+	for _, v := range limits {
+		if v.Seconds != 60 || v.Max <= 0 || v.Max > 1<<51 {
+			return nil, 0
+		}
+		n = min(n, v.Max)
+		keys = append(keys, rateCounterKey(v.Scope, minute))
+	}
+	return keys, n
+}
+
+func (w *Windows) creationGrant(minute int64, keys []string, limits []Limit) *Receipt {
+	return &Receipt{
+		windows: w, units: 1, Window: minute,
+		batchKey: grantScope(keys, limits), expires: time.Unix((minute+1)*60, 0),
+	}
+}
+
+// LocalTaskCreationGrant only checks availability. Its callback makes a
+// final in-memory withdrawal under the PG owner's admission transaction.
+// A race or rollover means the transaction must roll back before Redis.
+func (w *Windows) LocalTaskCreationGrant(limits []Limit) func() *Receipt {
+	if w.Policy.LocalBatch <= 0 || len(limits) == 0 {
+		return nil
+	}
+	now := w.clock()
+	minute := now.Unix() / 60
+	keys, _ := w.creationCounters(minute, limits)
+	if keys == nil {
+		return nil
+	}
+	r := w.creationGrant(minute, keys, limits)
+	w.mu.Lock()
+	w.cleanup(now)
+	b := w.grants[r.batchKey]
+	w.mu.Unlock()
+	if b.n <= 0 || !b.until.After(now) {
+		return nil
+	}
+	return func() *Receipt {
+		if !w.takeLocalGrant(r.batchKey, w.clock()) || w.clock().Unix()/60 != minute {
+			return nil
+		}
+		return r
+	}
+}
+
+// CountTaskCreation returns the status for callers that do not own a PG claim.
 func (w *Windows) CountTaskCreation(ctx context.Context, taskID string, limits []Limit) int {
+	status, _ := w.ReserveTaskCreation(ctx, taskID, limits)
+	return status
+}
+
+// ReserveTaskCreation uses the durable, server-issued task ID. If the
+// coordinator may have committed, keep the PG claim even on a batch 429.
+// Only the original acknowledged reply can feed this minute's local pool.
+func (w *Windows) ReserveTaskCreation(ctx context.Context, taskID string, limits []Limit) (status int, uncertain bool) {
 	if len(limits) == 0 {
-		return 0
+		return 0, false
 	}
 	if taskID == "" || ctx.Err() != nil {
-		return http.StatusServiceUnavailable
+		return http.StatusServiceUnavailable, false
 	}
 	at := w.clock()
 	minute := at.Unix() / 60
 	op := opPrefix + "task:" + hashScope(taskID) + ":" + strconv.FormatInt(minute, 10)
-	keys := []string{op}
-	for _, v := range limits {
-		if v.Seconds != 60 || v.Max <= 0 || v.Max > 1<<51 {
-			return http.StatusServiceUnavailable
-		}
-		keys = append(keys, rateCounterKey(v.Scope, minute))
+	counters, n := w.creationCounters(minute, limits)
+	if counters == nil {
+		return http.StatusServiceUnavailable, false
 	}
+	batch := w.Policy.LocalBatch > 0
 	if w.Redis == nil {
-		return w.countLocalCreation(at, op, keys[1:], limits)
+		if batch {
+			return http.StatusTooManyRequests, true
+		}
+		return w.countLocalCreation(at, op, counters, limits), false
 	}
 	now := int64(-1)
 	if w.Now != nil {
 		now = at.Unix()
 	}
-	args := []any{minute, now, creationReceiptTTL.Milliseconds()}
+	keys := append([]string{op}, counters...)
+	args := []any{minute, now, creationReceiptTTL.Milliseconds(), n}
 	for _, v := range limits {
 		args = append(args, v.Max)
 	}
 	bounded, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
 	defer cancel()
-	res, err := countTaskCreation.Run(bounded, w.Redis, keys, args...).Int()
-	if err != nil || bounded.Err() != nil || res < 0 {
-		return http.StatusServiceUnavailable
+	res, err := countTaskCreation.Run(bounded, w.Redis, keys, args...).Int64()
+	if err != nil || bounded.Err() != nil || res < 0 || res > n {
+		if batch {
+			return http.StatusTooManyRequests, true
+		}
+		return http.StatusServiceUnavailable, true
 	}
 	if res == 0 {
-		return http.StatusTooManyRequests
+		return http.StatusTooManyRequests, false
 	}
-	return 0
+	if batch && w.clock().Unix()/60 != minute {
+		return http.StatusTooManyRequests, true
+	}
+	if res > 1 {
+		w.giveLocalGrant(w.creationGrant(minute, counters, limits), res-1)
+	}
+	return 0, false
 }
 
 func (w *Windows) countLocalCreation(at time.Time, op string, keys []string, limits []Limit) int {

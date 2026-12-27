@@ -12,9 +12,11 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/admission"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var (
@@ -22,6 +24,7 @@ var (
 	errParentPending       = errors.New("parent task has not completed successfully")
 	errUnavailable         = errors.New("task admission temporarily unavailable")
 	errCreateWindow        = errors.New("model creation rate limit exceeded")
+	errNoCreationGrant     = errors.New("local task creation grant expired or spent")
 	errIdempotencyDisabled = errors.New("Idempotency-Key is not enabled for this model and organization")
 	errIdempotencyConflict = errors.New("idempotency key already used for a different request")
 	errRemoteConflict      = errors.New("upstream task identity conflict")
@@ -155,7 +158,7 @@ func (s *Service) submitHTTP(c *gin.Context, key *identity.APIKey, in SubmitInpu
 }
 
 // keepClaim is true on a failed keyed admission that may already have spent
-// a window. Only an explicit first-attempt refusal can rule out a prior debit.
+// a window. Only the initial owner can rule out a debit before a takeover.
 func (s *Service) checkCreateWindow(ctx context.Context, in SubmitInput, run *taskRun, limit int) (keepClaim bool, err error) {
 	if run != nil && run.Admitted {
 		return false, nil
@@ -170,18 +173,32 @@ func (s *Service) checkCreateWindow(ctx context.Context, in SubmitInput, run *ta
 	}
 	var rpm int
 	if rl, ok := s.routeAuthority(); ok {
+		rates, ok := rl.PlanCreationRates(in.OrgID, in.Model, limit)
+		if !ok {
+			return keyed, errUnavailable
+		}
+		rpm = rates.OrgRPM
 		var taskID string
 		if keyed {
 			taskID = run.TaskID
 		}
-		status, cap := rl.TaskCreationWindow(ctx, in.OrgID, in.Model, limit, taskID)
-		if status == 429 {
-			return resuming, errCreateWindow
+		// Only the first owner knows there cannot already be a Redis
+		// receipt. A takeover must confirm that receipt before proceeding.
+		if keyed && run.LeaseEpoch == 1 {
+			if take := rates.LocalGrant(); take != nil {
+				keep, localErr := s.tryLocalCreation(ctx, in, run, limit, rpm, take)
+				if !errors.Is(localErr, errNoCreationGrant) {
+					return keep, localErr
+				}
+			}
+		}
+		status, uncertain := rates.Reserve(ctx, taskID)
+		if status == http.StatusTooManyRequests {
+			return resuming || uncertain, errCreateWindow
 		}
 		if status != 0 {
 			return keyed, errUnavailable
 		}
-		rpm = cap
 	} else {
 		allowed, cap := s.Gate.AllowModelRate(in.OrgID, in.Model)
 		if !allowed || !s.Gate.AllowModelCreateRPM(in.Model, limit) {
@@ -192,9 +209,43 @@ func (s *Service) checkCreateWindow(ctx context.Context, in SubmitInput, run *ta
 	if s.DB.Dialector.Name() != "postgres" {
 		return false, nil
 	}
-	// Redis can be unavailable or local-only. PG is the shared backstop. Updating
-	// both counters and the admitted bit together makes reservation recovery safe.
-	err = s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	_, err = s.commitCreation(ctx, in, run, limit, rpm, nil)
+	// Even a definite PG refusal happens after the coordinator's debit.
+	if err != nil && keyed {
+		if errors.Is(err, errCreateWindow) {
+			return true, errCreateWindow
+		}
+		return true, errUnavailable
+	}
+	return false, err
+}
+
+func (s *Service) tryLocalCreation(ctx context.Context, in SubmitInput, run *taskRun, limit, rpm int, take func() *admission.Receipt) (bool, error) {
+	grant, err := s.commitCreation(ctx, in, run, limit, rpm, take)
+	if err == nil || errors.Is(err, errNoCreationGrant) || errors.Is(err, errCreateWindow) {
+		return false, err
+	}
+	if grant == nil {
+		return false, errUnavailable // failed before the local withdrawal
+	}
+	// COMMIT may have succeeded. A locking read waits for its outcome,
+	// whereas a snapshot could still see the uncommitted owner's old row.
+	check, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	q := ownedReservation(s.DB.WithContext(check), run).Where("NOT admitted").
+		Clauses(clause.Locking{Strength: "UPDATE"}).Select("task_id")
+	if q.Take(&taskRun{}).Error != nil {
+		return true, errUnavailable
+	}
+	_ = grant.Settle(check, 0, true)
+	return false, errUnavailable
+}
+
+// Only the in-memory grant callback is allowed inside the PG transaction.
+// Spend it last, after both buckets and the lease-fenced admitted bit.
+func (s *Service) commitCreation(ctx context.Context, in SubmitInput, run *taskRun, limit, rpm int, take func() *admission.Receipt) (*admission.Receipt, error) {
+	var grant *admission.Receipt
+	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, window := range []struct {
 			bucket string
 			limit  int
@@ -218,19 +269,27 @@ func (s *Service) checkCreateWindow(ctx context.Context, in SubmitInput, run *ta
 		if run == nil {
 			return nil
 		}
-		return requireChange(ownedReservation(tx, run).Updates(map[string]any{"admitted": true, "asset_reuse_disabled": run.AssetReuseDisabled}))
+		owner := ownedReservation(tx, run)
+		if take != nil {
+			owner = owner.Where("NOT admitted")
+		}
+		if err := requireChange(owner.Updates(map[string]any{
+			"admitted": true, "asset_reuse_disabled": run.AssetReuseDisabled,
+		})); err != nil {
+			return err
+		}
+		if take != nil {
+			grant = take()
+			if grant == nil {
+				return errNoCreationGrant
+			}
+		}
+		return nil
 	})
 	if err == nil && run != nil {
 		run.Admitted = true
 	}
-	// Even a definite PG refusal happens after the coordinator's debit.
-	if err != nil && keyed {
-		if errors.Is(err, errCreateWindow) {
-			return true, errCreateWindow
-		}
-		return true, errUnavailable
-	}
-	return false, err
+	return grant, err
 }
 
 // A missing Redis or PG acknowledgement can mean a committed operation.

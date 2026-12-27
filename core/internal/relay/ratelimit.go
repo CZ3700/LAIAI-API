@@ -131,12 +131,29 @@ func (r *Relay) CreationWindow(ctx context.Context, org uint64, model string, li
 	return r.TaskCreationWindow(ctx, org, model, limit, "")
 }
 
-// TaskCreationWindow accepts only the durable task ID elected by the host.
-// An unkeyed request always gets a fresh operation, even for an identical body.
+// Keyed calls here can only use the coordinator. The task service uses
+// PlanCreationRates to spend local grants under the elected PG claim.
 func (r *Relay) TaskCreationWindow(ctx context.Context, org uint64, model string, limit int, taskID string) (int, int) {
+	rates, ok := r.PlanCreationRates(org, model, limit)
+	if !ok {
+		return http.StatusServiceUnavailable, 0
+	}
+	code, _ := rates.Reserve(ctx, taskID)
+	return code, rates.OrgRPM
+}
+
+// CreationRates fixes the policy before PG takes a lock. A local grant and
+// its Redis fallback must cover the same counters and limits.
+type CreationRates struct {
+	OrgRPM  int
+	windows *admission.Windows
+	rules   []admission.Limit
+}
+
+func (r *Relay) PlanCreationRates(org uint64, model string, limit int) (CreationRates, bool) {
 	enabled, rpm, _ := r.modelRatePolicy()
 	if rpm < 0 {
-		return 503, 0
+		return CreationRates{}, false
 	}
 	if !enabled {
 		rpm = 0
@@ -148,14 +165,25 @@ func (r *Relay) TaskCreationWindow(ctx context.Context, org uint64, model string
 	if limit > 0 {
 		rules = append(rules, countLimit("vm:"+model, limit))
 	}
-	if len(rules) == 0 {
-		return 0, rpm
+	return CreationRates{OrgRPM: rpm, windows: &r.windows, rules: rules}, true
+}
+
+func (p CreationRates) LocalGrant() func() *admission.Receipt {
+	return p.windows.LocalTaskCreationGrant(p.rules)
+}
+
+// Reserve accepts a server-elected task ID, or an empty ID for a fresh
+// unkeyed operation. A degraded batch rejection is externally a 429, but
+// the coordinator may have committed and the claim must survive a retry.
+func (p CreationRates) Reserve(ctx context.Context, taskID string) (status int, uncertain bool) {
+	if len(p.rules) == 0 {
+		return 0, false
 	}
 	if taskID != "" {
-		return r.windows.CountTaskCreation(ctx, taskID, rules), rpm
+		return p.windows.ReserveTaskCreation(ctx, taskID, p.rules)
 	}
-	_, code := r.windows.Reserve(ctx, newRequestID(), rules, 1, false)
-	return code, rpm
+	_, code := p.windows.Reserve(ctx, newRequestID(), p.rules, 1, false)
+	return code, false
 }
 
 func (r *Relay) AllowModelCreateRPM(model string, limit int) bool {

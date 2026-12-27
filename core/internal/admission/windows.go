@@ -117,6 +117,15 @@ func rateCounterKey(scope string, epoch int64) string {
 	return "laiai:{rate}:v2:" + hashScope(scope) + ":" + strconv.FormatInt(epoch, 10)
 }
 
+// Only grants for the same ordered counters, window and caps can be pooled.
+func grantScope(keys []string, limits []Limit) string {
+	var scope strings.Builder
+	for i, key := range keys {
+		fmt.Fprintf(&scope, "%s=%d;", key, limits[i].Max)
+	}
+	return scope.String()
+}
+
 // A single Lua operation owns every related counter. Every key, including
 // the operation receipt, has the same Redis Cluster slot. Never forward a
 // raw key, user label or model payload into the Redis key space.
@@ -173,7 +182,6 @@ func (w *Windows) Reserve(ctx context.Context, id string, limits []Limit, units 
 		ttl = max(30*time.Minute, w.Lifetime+5*time.Minute)
 	}
 	receipt := &Receipt{windows: w, owner: id, Window: at.Unix() / max(int64(1), limits[0].Seconds), units: units}
-	var scope strings.Builder
 	minGrant := int64(w.Policy.LocalBatch)
 	for _, v := range limits {
 		if v.Max <= 0 || v.Max > 1<<51 || v.Seconds != 60 && v.Seconds != 1 {
@@ -184,7 +192,6 @@ func (w *Windows) Reserve(ctx context.Context, id string, limits []Limit, units 
 		receipt.keys = append(receipt.keys, key)
 		minGrant = min(minGrant, v.Max)
 		if batch {
-			fmt.Fprintf(&scope, "%s=%d;", key, v.Max)
 			end := time.Unix((ep+1)*v.Seconds, 0)
 			if receipt.expires.IsZero() || end.Before(receipt.expires) {
 				receipt.expires = end
@@ -195,7 +202,7 @@ func (w *Windows) Reserve(ctx context.Context, id string, limits []Limit, units 
 		return w.reserveLocal(at, receipt, limits, ttl)
 	}
 	if batch {
-		receipt.batchKey = scope.String()
+		receipt.batchKey = grantScope(receipt.keys, limits)
 		if w.takeLocalGrant(receipt.batchKey, at) {
 			return receipt, 0
 		}
