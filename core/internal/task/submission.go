@@ -879,6 +879,9 @@ func (s *Service) dispatchCreate(ctx context.Context, t *Task, ch *relay.Channel
 		out, e := s.unconfirmed(t, "acceptance_unknown", "")
 		return out, e, false
 	}
+	if _, ok := ad.(sunoTask); ok && relay.VendorFamily(ctx) == "sunoapi" {
+		ad = sunoTask{ack: &t.nativeAck}
+	}
 	id, duplicate, err := observation.readReceipt(ad, resp)
 	slot.outcome(resp, err)
 	if err != nil || id == "" {

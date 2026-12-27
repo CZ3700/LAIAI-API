@@ -54,6 +54,7 @@ type Task struct {
 	expiry            bool
 	terminalReason    string
 	rejectedID        string
+	nativeAck         string
 	transitionErr     error
 	receipt           *taskVendorEvent
 	owned             bool
@@ -256,6 +257,8 @@ type SubmitInput struct {
 	InboundPath string
 	// RequestBaseURL：当前请求推断出的可公网回源根地址，用于改写上游 callback_url。
 	RequestBaseURL string
+	// Only the static MJ and Suno ingress sets this opt-in workflow version.
+	creativeVersion string
 }
 
 var (
@@ -399,6 +402,11 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if err != nil {
 		return nil, err
 	}
+	if in.creativeVersion != "" && fwd != nil {
+		// This ingress only accepts the built-in adapter's fixed operation,
+		// never an operator path, second stage or callback substitution.
+		return nil, errUnsupportedAction
+	}
 	if err := planNativeProtocol(&rawIn, ad, ch.Provider, resolveTaskUpstreamModel(ch, binding, in.Model), policy); err != nil {
 		return nil, err
 	}
@@ -530,6 +538,17 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	// 与余额、冻结、任务、Key 的 NUMERIC(20,8) 同口径。尤其是同步拒绝时
 	// 必须按实际预留的金额退还，不能沿用未舍入的内存值。
 	holdAmount = holdAmount.Round(8)
+	if in.creativeVersion != "" {
+		if !holdAmount.IsPositive() {
+			return nil, relay.ErrModelNotPriced
+		}
+		if bRule != nil {
+			actual, _ := computeTaskRuleActual(binding, bRule, estTokens, ratio, featuresJSON, timeMult)
+			if bRule.BillingType != pricing.BillingTypeRequests || !actual.Round(8).IsPositive() || actual.Round(8).GreaterThan(holdAmount) {
+				return nil, relay.ErrModelNotPriced
+			}
+		}
+	}
 	modality := ModalityForProvider(ch.Provider)
 	var cascadeMeta *cascadeTaskMeta
 	if cascadeState != nil {
@@ -649,7 +668,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	var lastErr error
 	for attempt := 0; attempt < maxSubmitAttempts; attempt++ {
 		if attempt > 0 {
-			if in.PinChannelID != 0 || retryUnsupported(ad) || needsVideoCapability(in) {
+			if in.PinChannelID != 0 || in.creativeVersion != "" || retryUnsupported(ad) || needsVideoCapability(in) {
 				break // 钉渠道（MJ 引用类动作）：换渠道无意义——目标网关不持有该任务
 			}
 			next, err := s.nextSubmitCandidate(ctx, routeKey, reqPath, attempt, tried, failedSubs, t, rawIn, policy, requireAssetPlan)

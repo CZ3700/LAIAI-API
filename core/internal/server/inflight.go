@@ -14,7 +14,7 @@ func mediaClass(c *gin.Context) string {
 		return "poll"
 	}
 	path := c.FullPath()
-	if strings.HasPrefix(path, "/v2/query/") || strings.HasPrefix(path, "/mj/task/") {
+	if strings.HasPrefix(path, "/v2/query/") || strings.HasPrefix(path, "/mj/task/") || path == "/suno/fetch" {
 		return "poll"
 	}
 	return "media"
@@ -29,7 +29,7 @@ func ingressClass(c *gin.Context) string {
 	case path == "/v1/realtime" || path == "/v1/responses" && c.Request.Method == http.MethodGet:
 		return "ws"
 	case strings.Contains(path, "/images/"), strings.Contains(path, "/audio/"),
-		strings.Contains(path, "/videos"), strings.Contains(path, "/video/"), strings.Contains(path, "/mj/"),
+		strings.Contains(path, "/videos"), strings.Contains(path, "/video/"), strings.Contains(path, "/mj/"), strings.HasPrefix(path, "/suno/"),
 		strings.Contains(path, "/tts/"), strings.Contains(path, "/tools-sync/"),
 		strings.Contains(path, "/multimodal-generation/"), path == "/api/v3/contents/generations", strings.Contains(path, "/wand/"):
 		return mediaClass(c)
@@ -53,7 +53,7 @@ func invocationIngress(c *gin.Context, class string) bool {
 		return class == "ws"
 	}
 	switch c.FullPath() {
-	case "/v1/responses/:id/cancel", "/mj/task/list-by-condition", "/api", "/v1/plugin/:rid/assets":
+	case "/v1/responses/:id/cancel", "/mj/task/list-by-condition", "/suno/fetch", "/api", "/v1/plugin/:rid/assets":
 		return false
 	}
 	return true

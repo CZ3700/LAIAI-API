@@ -163,6 +163,13 @@ func validateConvertedContent(content []any, allowed []string) error {
 
 func planNativeProtocol(in *SubmitInput, ad Adaptor, provider, model string, policy mediaPolicy) error {
 	in.protocol = nativeProtocol{}
+	if in.creativeVersion != "" {
+		if !in.versioned || policy.DisableArtifactAPI || model != in.Model || slices.Contains(policy.DisabledAdapters, provider+"/"+in.Action+"/"+in.creativeVersion) {
+			return errUnsupportedAction
+		}
+		in.protocol = nativeProtocol{Version: in.creativeVersion, Action: in.Action, Native: true}
+		return nil
+	}
 	if _, ok := ad.(klingTask); ok {
 		_, action := klingSubmitFields(*in)
 		native := in.InboundPath == "/v1/videos/text2video" || in.InboundPath == "/v1/videos/image2video"

@@ -22,6 +22,7 @@ type Artifact struct {
 	PrimaryOrdinal        int
 	Kind                  string
 	URL, Ref, Text        string
+	Title                 string `json:"title,omitempty"`
 	MediaType, Resolution string
 	DurationMS            int64
 	DurationSource        string
@@ -178,6 +179,8 @@ func expectedKind(t *Task) string {
 		return "text"
 	case t.Provider == "midjourney" || t.Modality == "image":
 		return "image"
+	case t.Provider == "suno" && t.Model == "suno_lyrics":
+		return "text"
 	case t.Provider == "suno" || t.Modality == "audio":
 		return "audio"
 	}

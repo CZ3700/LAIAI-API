@@ -114,7 +114,7 @@
 	}
 
 	@gateway_plane {
-		path /api /api/v3/* /api/compatible/* /api/v1/services/* /api/v1/tools/* /api/v1/tools-sync/* /api/v1/tasks/* /v1/* /v1beta/* /anthropic/* /compatible-mode/* /compatible-api/* /mj/* /ent/v2/* /v2/* /text-to-video/* /image-to-video/* /omni-video/* /tasks /doubao/api/v3/* /vidu/ent/v2/* /hailuo/v2/* /hailuo/v1/* /kling/v1/* /kling/tasks /kling/text-to-video/* /kling/image-to-video/* /kling/omni-video/* /ali/api/v1/* /alibaba/api/v1/*
+		path /api /api/v3/* /api/compatible/* /api/v1/services/* /api/v1/tools/* /api/v1/tools-sync/* /api/v1/tasks/* /v1/* /v1beta/* /anthropic/* /compatible-mode/* /compatible-api/* /mj/* /ent/v2/* /v2/* /text-to-video/* /image-to-video/* /omni-video/* /tasks /doubao/api/v3/* /vidu/ent/v2/* /hailuo/v2/* /hailuo/v1/* /kling/v1/* /kling/tasks /kling/text-to-video/* /kling/image-to-video/* /kling/omni-video/* /ali/api/v1/* /alibaba/api/v1/* /suno/*
 	}
 	handle @gateway_plane {
 		import gateway_proxy

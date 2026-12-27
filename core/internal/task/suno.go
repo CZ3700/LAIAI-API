@@ -4,10 +4,7 @@ package task
 // 知识移植自 New API 参考实现 relay/channel/task/suno/adaptor.go（字段/状态双方言/批量查询
 // 按其生产解析结构体移植——非我方真机捕获，真机验证走 env 门控 smoke）。
 // 鉴权：trivial bearer。计费体制：B 类——纯按次固定价（模型名 suno_music/suno_lyrics 承载价）。
-// 产物：查询响应 data 内 clip 数组的 audio_url（多产物取第一首为主产物）。
-// ⚠️ 本批完整支持 suno_music（音频 URL 产物）；suno_lyrics 的产物是**文本歌词**不是可下载 URL，
-// 当前 ParseQuery 只抽 audio_url → LYRICS 任务会走 pollOne 的"空 URL 重试"直到 30min 超时退款
-// （资金安全：退款不多收）。歌词文本落地/结算需 result 模型支持文本产物，留后续。
+// v2 的音频、封面引用和文本结果均使用原有的加密产物存储。未启用 v2 的旧入口沿用主 URL。
 
 import (
 	"bytes"
@@ -20,7 +17,10 @@ import (
 	"github.com/laiai/laiai-next/core/internal/relay"
 )
 
-type sunoTask struct{}
+type sunoTask struct {
+	// Optional, request-local. Acknowledgement text is not a task payload.
+	ack *string
+}
 
 // EstimateOutputTokens：按次固定价（B 类）。1,000,000 伪 token = 1 次调用；模型名承载价差。
 func (sunoTask) EstimateOutputTokens(model string, content []any, params map[string]any) int64 {
@@ -72,15 +72,22 @@ func (s sunoTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credenti
 }
 
 // sunoEnvelope：提交/查询共用外壳 {code:string, message, data:T}。成功码是小写 "success"。
-func (sunoTask) ParseSubmit(resp *http.Response) (string, error) {
+func (a sunoTask) ParseSubmit(resp *http.Response) (string, error) {
 	raw, _, err := readTaskReceipt(resp, 1<<20)
 	if err != nil {
 		return "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("suno: submit status %d", resp.StatusCode)
+		if resp.StatusCode != 400 && resp.StatusCode != 422 {
+			return "", fmt.Errorf("suno: submit status %d", resp.StatusCode)
+		}
+		if _, err := decodeTaskObject(raw); err != nil {
+			return "", ErrMissingUpstreamTaskID
+		}
 	}
 	var parsed struct {
+		ID      string `json:"id"`
+		TaskID  string `json:"task_id"`
 		Code    string `json:"code"`
 		Message string `json:"message"`
 		Data    string `json:"data"` // 提交 data = 裸 task id 字符串
@@ -90,13 +97,19 @@ func (sunoTask) ParseSubmit(resp *http.Response) (string, error) {
 	}
 	// 仅参数/内容类判客户端短路 failover；聚合上游侧故障走换渠道（对抗 review 修）。
 	if parsed.Code != "success" {
-		if submitErrorIsClientFault(parsed.Code + " " + parsed.Message) {
-			return "", &UpstreamRejectedError{StatusCode: http.StatusBadRequest, Message: parsed.Message}
+		if parsed.Data != "" || parsed.ID != "" || parsed.TaskID != "" {
+			return "", ErrMissingUpstreamTaskID
+		}
+		if parsed.Code != "" && submitErrorIsClientFault(parsed.Code+" "+parsed.Message) {
+			return "", &UpstreamRejectedError{StatusCode: http.StatusBadRequest, Message: "invalid Suno task parameters"}
 		}
 		return "", fmt.Errorf("suno: submit failed upstream (code=%s)", parsed.Code)
 	}
-	if parsed.Data == "" {
-		return "", fmt.Errorf("suno: submit response missing task id")
+	if resp.StatusCode >= 300 || !validRemoteID(parsed.Data) || !matchesQueryID(parsed.Data, parsed.TaskID, parsed.ID) {
+		return "", ErrMissingUpstreamTaskID
+	}
+	if a.ack != nil && (parsed.Message == "ok" || parsed.Message == "success" || parsed.Message == "提交成功") {
+		*a.ack = parsed.Message
 	}
 	return parsed.Data, nil
 }
@@ -131,6 +144,29 @@ func sunoNormalizeStatus(s string) string {
 	}
 }
 
+type sunoClip struct {
+	Title    string          `json:"title"`
+	Text     string          `json:"text"`
+	ID       json.RawMessage `json:"id"`
+	ImageURL string          `json:"image_url"`
+	CoverURL string          `json:"cover_url"`
+	AudioURL string          `json:"audio_url"`
+}
+
+type sunoClips []sunoClip
+
+func (items *sunoClips) UnmarshalJSON(raw []byte) error {
+	if len(raw) > 0 && raw[0] == '{' {
+		var one sunoClip
+		if err := json.Unmarshal(raw, &one); err != nil {
+			return err
+		}
+		*items = sunoClips{one}
+		return nil
+	}
+	return json.Unmarshal(raw, (*[]sunoClip)(items))
+}
+
 func (a sunoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	return a.ParseQueryFor(resp, "")
 }
@@ -144,22 +180,18 @@ func (sunoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, 
 	}
 	// 兼容批量 fetch ({code, data:[{status, fail_reason, data:[clips]}]})、
 	// 单对象 callback ({code, data:{status, ...}}) 与平铺顶层对象 ({status, data:[clips]/audio_url})。
-	type sunoClip struct {
-		ID       json.RawMessage `json:"id"`
-		ImageURL string          `json:"image_url"`
-		CoverURL string          `json:"cover_url"`
-		AudioURL string          `json:"audio_url"`
-	}
 	type sunoItem struct {
-		TaskID     string     `json:"task_id"`
-		ParentID   string     `json:"parent_id"`
-		ID         string     `json:"id"`
-		Status     string     `json:"status"`
-		FailReason string     `json:"fail_reason"`
-		AudioURL   string     `json:"audio_url"`
-		Data       []sunoClip `json:"data"`
+		TaskID     string    `json:"task_id"`
+		ParentID   string    `json:"parent_id"`
+		ID         string    `json:"id"`
+		Status     string    `json:"status"`
+		FailReason string    `json:"fail_reason"`
+		AudioURL   string    `json:"audio_url"`
+		Data       sunoClips `json:"data"`
 	}
 	var root struct {
+		Code       string          `json:"code"`
+		ID         string          `json:"id"`
 		TaskID     string          `json:"task_id"`
 		ParentID   string          `json:"parent_id"`
 		Status     string          `json:"status"`
@@ -169,6 +201,9 @@ func (sunoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, 
 	}
 	if err := json.Unmarshal(raw, &root); err != nil {
 		return QueryResult{}, fmt.Errorf("suno: query parse: %w", err)
+	}
+	if root.Code != "" && root.Code != "success" {
+		return QueryResult{}, errUnavailable
 	}
 	var item sunoItem
 	trimmedData := bytes.TrimSpace(root.Data)
@@ -230,8 +265,8 @@ func (sunoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, 
 	default:
 		return QueryResult{Status: StatusRunning}, nil // 本轮无回执，下轮重试
 	}
-	id := firstNonEmptyStr(item.ParentID, item.TaskID, item.ID, root.ParentID, root.TaskID)
-	if id != "" && remote != "" && id != remote {
+	id := firstNonEmptyStr(remote, item.ParentID, item.TaskID, item.ID, root.ParentID, root.TaskID, root.ID)
+	if !matchesQueryID(id, item.ParentID, item.TaskID, item.ID, root.ParentID, root.TaskID, root.ID) {
 		return QueryResult{}, errRemoteConflict
 	}
 	out := QueryResult{FailReason: item.FailReason}
@@ -258,6 +293,18 @@ func (sunoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, 
 		}
 		if out.ResultURL == "" {
 			out.addArtifact("audio", item.AudioURL, nil)
+		}
+		if out.ResultURL == "" {
+			for _, clip := range item.Data {
+				if strings.TrimSpace(clip.Text) != "" {
+					id, err := seen.parse(clip.ID)
+					if err != nil {
+						return QueryResult{}, err
+					}
+					out.Artifacts = append(out.Artifacts, Artifact{Kind: "text", ItemID: id, Text: clip.Text, Title: clip.Title})
+				}
+			}
+			return out, nil
 		}
 		for i, clip := range item.Data {
 			out.addSecondary("cover", firstNonEmptyStr(clip.ImageURL, clip.CoverURL), primary[i])

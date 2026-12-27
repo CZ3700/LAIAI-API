@@ -21,7 +21,7 @@ func ParseVendorIngress(raw string) (VendorIngress, error) {
 	for _, entry := range strings.Split(raw, ",") {
 		family := strings.TrimSpace(entry)
 		switch family {
-		case "doubao", "vidu", "hailuo", "kling", "alibaba":
+		case "doubao", "vidu", "hailuo", "kling", "alibaba", "sunoapi":
 			enabled[family] = true
 		default:
 			return nil, fmt.Errorf("unknown vendor ingress %q", family)
@@ -71,6 +71,7 @@ func (v vendorIngress) model(method, path, family string, providers []string, pr
 
 func (v vendorIngress) register() {
 	v.registerVideoV1()
+	v.registerCreative()
 	ark := []string{"volcengine", "modelark", "atp_video"}
 	v.task("POST", "/api/v3/contents/generations/tasks", "doubao", ark, "/doubao", v.ts.HandleArkNativeCreate)
 	v.task("GET", "/api/v3/contents/generations/tasks/:id", "doubao", ark, "/doubao", v.ts.HandleArkNativeGet)
