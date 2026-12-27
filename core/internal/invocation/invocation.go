@@ -82,11 +82,11 @@ type Invocation struct {
 	ReasoningTokens   int64  `gorm:"column:reasoning_tokens" json:"reasoning_tokens"`
 	UpstreamErrorCode string `gorm:"column:upstream_error_code" json:"upstream_error_code,omitempty"`
 	// 访客侧元数据（请求日志详情 CLIENT 栏）：真实 IP 经 Caddy XFF；UA/Referer 截断。属请求元数据非 payload。
-	ClientIP          string          `gorm:"column:client_ip" json:"client_ip,omitempty"`
-	UserAgent         string          `gorm:"column:user_agent" json:"user_agent,omitempty"`
-	Referer           string          `gorm:"column:referer" json:"referer,omitempty"`
-	ForwardRuleEID    string          `gorm:"column:forward_rule_eid" json:"forward_rule_eid,omitempty"`
-	BillingRulePID    string          `gorm:"column:billing_rule_pid" json:"billing_rule_pid,omitempty"`
+	ClientIP           string             `gorm:"column:client_ip" json:"client_ip,omitempty"`
+	UserAgent          string             `gorm:"column:user_agent" json:"user_agent,omitempty"`
+	Referer            string             `gorm:"column:referer" json:"referer,omitempty"`
+	ForwardRuleEID     string             `gorm:"column:forward_rule_eid" json:"forward_rule_eid,omitempty"`
+	BillingRulePID     string             `gorm:"column:billing_rule_pid" json:"billing_rule_pid,omitempty"`
 	UpstreamCostRatio  decimal.Decimal    `gorm:"column:upstream_cost_ratio" json:"-"`
 	GroupName          string             `gorm:"column:group_name" json:"group_name,omitempty"`
 	ChannelConfigID    uint64             `gorm:"column:channel_config_id" json:"-"`
@@ -123,6 +123,7 @@ type recorderShard struct {
 // usage_daily_stats 在内存中合并后由独立聚合协程每 1s 批量 Upsert，避免多分片行锁争用。
 // 写库失败只告警不重试（元数据尽力而为；计费事实源是 journal，不依赖本表）。
 type Recorder struct {
+	attempts attemptQueue
 	db       *gorm.DB
 	log      *slog.Logger
 	shards   []recorderShard
@@ -182,6 +183,11 @@ func NewRecorder(db *gorm.DB, log *slog.Logger) *Recorder {
 		dailyPending: make(map[dailyStatKey]*UsageDailyStat, 64),
 		dailyStop:    make(chan struct{}),
 	}
+	if db != nil && db.Dialector.Name() == "postgres" {
+		r.attempts.input = make(chan Attempt, 4096)
+		r.wg.Add(1)
+		go r.attemptWorker()
+	}
 	r.dailyWG.Add(1)
 	go r.dailyWorker(r.dailyStop)
 	for i := range r.shards {
@@ -223,6 +229,9 @@ func (r *Recorder) Close() {
 	if r.closing.CompareAndSwap(false, true) {
 		for r.inFlight.Load() > 0 {
 			runtime.Gosched()
+		}
+		if r.attempts.input != nil {
+			close(r.attempts.input)
 		}
 		for i := range r.shards {
 			close(r.shards[i].ch)

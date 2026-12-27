@@ -3,7 +3,9 @@ package server
 import (
 	"context"
 	"fmt"
+	"github.com/laiai/laiai-next/core/internal/relay"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -108,17 +110,22 @@ func bodyLimit(maxBytes int64) gin.HandlerFunc {
 	}
 }
 
-// echoTraceHeaders：把客户端可观测性头（x-trace-id / x-user-id / x-agent-name）原样回显到响应头，
-// 让调用方把自己的 trace 与我方 X-Request-Id 对齐（DevEx「请求头」承诺）。在 handler 前设置，
-// 首次写响应时随头一起刷出。值由 Go net/http 自动剔除非法字符，无注入面。
+// Echo only bounded correlation metadata. A platform ID always comes from
+// the host and is fixed before the first write, even for admission errors.
 func echoTraceHeaders() gin.HandlerFunc {
-	keys := []string{"X-Trace-Id", "X-User-Id", "X-Agent-Name"}
 	return func(c *gin.Context) {
-		for _, k := range keys {
-			if v := c.GetHeader(k); v != "" {
-				c.Header(k, v)
+		for _, k := range []string{"X-Trace-Id", "X-User-Id", "X-Agent-Name"} {
+			values := c.Request.Header.Values(k)
+			if len(values) != 1 || values[0] == "" || len(values[0]) > 128 {
+				continue
+			}
+			if strings.IndexFunc(values[0], func(r rune) bool { return r < ' ' || r > '~' }) < 0 {
+				c.Header(k, values[0])
 			}
 		}
+		path := c.FullPath()
+		media := ingressClass(c) == "media" || strings.Contains(path, "/tts/") || strings.Contains(path, "/tools-sync/") || strings.Contains(path, "/multimodal-generation/") || path == "/api/v3/contents/generations" || strings.Contains(path, "/wand/")
+		relay.StartRequest(c, media)
 		c.Next()
 	}
 }

@@ -32,11 +32,15 @@ func maxInflightMiddleware(r *relay.Relay) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		release, ok := r.EnterRequest(c, ingressClass(c))
 		if !ok {
+			r.ObserveRejection(429)
 			c.Header("Retry-After", "1")
 			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": gin.H{"message": "server busy: max inflight requests exceeded", "type": "rate_limit_error"}})
 			return
 		}
 		defer release()
 		c.Next()
+		if status := c.Writer.Status(); status == 429 || status == 503 {
+			r.ObserveRejection(status)
+		}
 	}
 }

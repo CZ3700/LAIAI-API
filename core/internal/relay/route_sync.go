@@ -170,6 +170,7 @@ func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Chan
 	} else {
 		budget.circuit = permit
 		budget.lease = lease
+		r.startAttempt(ctx, req, key.OrgID, ch, budget, wire, requestID)
 		admitted = true
 	}
 	return allowed, skip

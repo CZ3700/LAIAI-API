@@ -59,7 +59,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 
 	inv := &invocation.Invocation{
 		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID,
-		RequestID: newTaskRequestID(), Modality: invocation.ModalityImage,
+		RequestID: requestID(c, true), Modality: invocation.ModalityImage,
 	}
 	setClientMeta(inv, c)
 	c.Header("X-Request-Id", inv.RequestID)

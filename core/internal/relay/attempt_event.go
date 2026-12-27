@@ -1,0 +1,267 @@
+package relay
+
+import (
+	"context"
+	"crypto/tls"
+	"net/http"
+	"net/http/httptrace"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/invocation"
+)
+
+// All phase offsets refer to this request's local monotonic clock. They are
+// never calculated by subtracting a client or a remote worker's wall time.
+type phaseKey struct{}
+type requestPhases struct {
+	start           time.Time
+	admitted, queue int64
+}
+
+func StartRequest(c *gin.Context, media bool) {
+	ctx, id := invocation.WithRequestID(c.Request.Context(), media)
+	if _, ok := ctx.Value(phaseKey{}).(*requestPhases); !ok {
+		ctx = context.WithValue(ctx, phaseKey{}, &requestPhases{start: time.Now()})
+	}
+	c.Request = c.Request.WithContext(ctx)
+	c.Header("X-Request-Id", id)
+}
+
+func requestID(c *gin.Context, media bool) string {
+	if id := invocation.RequestID(c.Request.Context()); id != "" {
+		return id
+	}
+	StartRequest(c, media)
+	return invocation.RequestID(c.Request.Context())
+}
+
+type attemptSpec struct {
+	operation, protocol, model string
+	stream                     bool
+	input, output              int64
+	routeTime                  time.Time
+}
+
+type attemptTrace struct {
+	start    time.Time
+	clock    func() time.Time
+	client   context.Context
+	row      invocation.Attempt
+	wire     *wireWriter
+	metrics  *relayMetrics
+	recorder *invocation.Recorder
+	once     sync.Once
+	// HTTP callbacks may outlive RoundTrip or run concurrently. Only the
+	// hooks below write these fields. Snapshot them once, under the lock.
+	mu                               sync.Mutex
+	dns, connect, tls, firstByte     int64
+	dnsAt, connectAt, tlsAt          int64
+	reused                           bool
+	firstWriteAt, writeAt, writeDone int64
+	model                            string
+	input                            int64
+}
+
+func (t *attemptTrace) elapsed() int64 {
+	if t == nil {
+		return 0
+	}
+	return max(1, t.clock().Sub(t.start).Microseconds())
+}
+func (t *attemptTrace) httpTrace() *httptrace.ClientTrace {
+	start := func(dest *int64) {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if *dest == 0 {
+			*dest = t.elapsed()
+		}
+	}
+	end := func(begin, dest *int64) {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if *begin != 0 && *dest == 0 {
+			*dest = max(1, t.elapsed()-*begin)
+		}
+	}
+	return &httptrace.ClientTrace{
+		DNSStart:             func(httptrace.DNSStartInfo) { start(&t.dnsAt) },
+		DNSDone:              func(httptrace.DNSDoneInfo) { end(&t.dnsAt, &t.dns) },
+		ConnectStart:         func(string, string) { start(&t.connectAt) },
+		ConnectDone:          func(string, string, error) { end(&t.connectAt, &t.connect) },
+		TLSHandshakeStart:    func() { start(&t.tlsAt) },
+		TLSHandshakeDone:     func(tls.ConnectionState, error) { end(&t.tlsAt, &t.tls) },
+		GotConn:              func(info httptrace.GotConnInfo) { t.mu.Lock(); t.reused = info.Reused; t.mu.Unlock() },
+		GotFirstResponseByte: func() { start(&t.firstByte) },
+	}
+}
+
+func (r *Relay) startAttempt(ctx context.Context, req *http.Request, keyOrg uint64, ch *Channel, b *retryBudget, w *wireWriter, id string) {
+	b.trace.release()
+	spec := b.spec
+	t := &attemptTrace{client: ctx, start: time.Now(), clock: time.Now, metrics: &r.metrics, recorder: r.Rec, wire: w, model: spec.model, input: spec.input}
+	a := &t.row
+	if req, ok := ctx.Value(phaseKey{}).(*requestPhases); ok {
+		t.start = req.start
+		a.AdmittedUs, a.QueueUs = req.admitted, req.queue
+	}
+	a.RequestID, a.OrgID, a.ChannelID, a.ConfigID = id, keyOrg, ch.ID, ch.SelectedConfigID
+	if ch.routeView != nil {
+		a.RouteRevision = ch.routeView.revision
+	}
+	a.Attempt, a.EventSeq = b.calls, 1
+	a.AdapterVersion = "native-v1"
+	a.Protocol, a.Operation, a.Stream = protocolName(spec.protocol), operationName(spec.operation), spec.stream
+	if !spec.routeTime.IsZero() {
+		a.RoutedUs = max(1, spec.routeTime.Sub(t.start).Microseconds())
+	}
+	a.Terminal, a.Delivery, a.Effect = "unknown", "none", "unknown"
+	a.CreatedAt = time.Now().UTC()
+	a.DispatchUs = t.elapsed()
+	if w != nil {
+		w.trace = t
+	}
+	b.trace = t
+	r.metrics.active.Add(1)
+	*req = *req.WithContext(httptrace.WithClientTrace(req.Context(), t.httpTrace()))
+}
+
+// Only an event that the protocol parser recognizes as content or a tool
+// delta can advance content time. Client write time is observed separately.
+func (t *attemptTrace) frame(k eventKind, arrival int64, delivered bool) {
+	if t == nil || (k != eventDelta && k != eventTool) {
+		return
+	}
+	t.row.Frames++
+	if t.row.FirstContentUs == 0 {
+		t.row.FirstContentUs = arrival
+	}
+	t.row.LastContentUs = arrival
+	if delivered {
+		t.row.LastWriteUs = t.elapsed()
+		if t.row.FirstWriteUs == 0 {
+			t.row.FirstWriteUs = t.row.LastWriteUs
+		}
+	}
+}
+
+func (w *wireWriter) timedFrame(ev protocolEvent, consume eventConsumer) (eventKind, error) {
+	if w == nil || w.trace == nil {
+		return consumeFrame(ev, consume)
+	}
+	arrival, before := w.trace.elapsed(), w.bytes
+	k, err := consumeFrame(ev, consume)
+	w.trace.frame(k, arrival, w.writeErr == nil && w.bytes > before)
+	return k, err
+}
+
+func (t *attemptTrace) fail(sent bool, status int, timeout, retry bool) {
+	if t == nil {
+		return
+	}
+	a := &t.row
+	a.StatusCode = status
+	a.Terminal = "failed"
+	switch {
+	case !sent:
+		a.Effect = "not_sent"
+	case status >= 400 && status < 500 && status != 408:
+		a.Effect = "rejected"
+	default:
+		a.Effect = "unknown"
+	}
+	switch {
+	case t.client != nil && t.client.Err() != nil:
+		a.Terminal, a.Delivery, a.ErrorFamily = "unknown", "canceled", "client"
+		a.CanceledUs = t.elapsed()
+	case timeout || status == 504 || status == 408 || status == 524:
+		a.Terminal, a.ErrorFamily = "timeout", "timeout"
+	case status == 429:
+		a.ErrorFamily = "rate"
+	case status >= 400 && status < 500:
+		a.ErrorFamily = "rejected"
+	case status != 0:
+		a.ErrorFamily = "upstream"
+	case !sent:
+		a.ErrorFamily = "connect"
+	default:
+		a.ErrorFamily = "transport"
+	}
+	if retry && a.ErrorFamily != "client" {
+		a.RetryReason = a.ErrorFamily
+	}
+}
+
+func (t *attemptTrace) complete(result attemptResult, status int, output int64, usage bool) {
+	if t == nil {
+		return
+	}
+	a := &t.row
+	a.StatusCode, a.OutputTokens, a.UsagePresent = status, output, usage
+	a.Terminal, a.Delivery, a.Committed = result.terminal, result.delivery, result.committed
+	a.Effect = "accepted"
+	switch {
+	case result.delivery == "canceled" || result.delivery == "failed":
+		a.ErrorFamily = "client"
+		if result.delivery == "canceled" {
+			a.CanceledUs = t.elapsed()
+		}
+	case result.terminal == "timeout":
+		a.ErrorFamily = "timeout"
+	case result.terminal == "truncated":
+		a.ErrorFamily = "truncated"
+	case result.terminal == "refused":
+		a.ErrorFamily = "refused"
+	case !result.healthy():
+		a.ErrorFamily = "invalid"
+	}
+}
+
+func (t *attemptTrace) release() {
+	if t == nil {
+		return
+	}
+	t.once.Do(func() {
+		a := &t.row
+		if w := t.wire; w != nil && w.trace == t {
+			w.trace = nil
+			// Some modality handlers finish accounting before serializing
+			// their response. Delivery is only final at resource release.
+			if a.Effect == "accepted" {
+				a.Committed = w.committed
+				if w.writeErr != nil {
+					a.Delivery, a.ErrorFamily = "failed", "client"
+				} else if a.Delivery == "none" && w.bytes > 0 && a.Terminal == "completed" {
+					a.Delivery = "delivered"
+				}
+				if !a.Stream && (a.Terminal == "completed" || a.Terminal == "incomplete") && t.firstWriteAt > 0 {
+					a.FirstContentUs, a.LastContentUs = t.firstWriteAt, t.firstWriteAt
+					a.FirstWriteUs = t.writeAt
+				}
+				if t.writeDone != 0 {
+					a.LastWriteUs = t.writeDone
+				}
+			}
+		}
+		if a.Terminal == "" {
+			a.Terminal = "unknown"
+		}
+		if t.client != nil && t.client.Err() != nil && a.CanceledUs == 0 {
+			a.CanceledUs = t.elapsed()
+		}
+		t.mu.Lock()
+		a.DNSUs, a.ConnectUs, a.TLSUs, a.Reused, a.FirstByteUs = t.dns, t.connect, t.tls, t.reused, t.firstByte
+		t.mu.Unlock()
+		a.ReleasedUs = t.elapsed()
+		if t.metrics != nil {
+			if t.client != nil {
+				t.metrics.active.Add(-1)
+			}
+			t.metrics.record(*a)
+		}
+		t.recorder.RecordAttempt(*a)
+	})
+}
+
+func (b *retryBudget) finishTrace() { b.trace.release() }

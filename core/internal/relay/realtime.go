@@ -154,7 +154,7 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 	}
 
 	sess := &realtimeSession{
-		orgID: key.OrgID, reqID: newRequestID(), model: model,
+		orgID: key.OrgID, reqID: requestID(c, false), model: model,
 		upstream: r.ResolveUpstreamModel(ch, model), price: price,
 		ratio: r.prepareGroupRatio(key, nil, model), cost: decimal.Zero,
 	}

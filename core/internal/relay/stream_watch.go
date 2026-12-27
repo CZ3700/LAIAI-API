@@ -158,7 +158,7 @@ func pumpProtocol(ctx context.Context, body io.Reader, w gin.ResponseWriter, con
 			if it.err != nil {
 				return it.err
 			}
-			kind, err := consumeFrame(it.ev, consume)
+			kind, err := cfg.wire.timedFrame(it.ev, consume)
 			if cfg.wire != nil && cfg.wire.writeErr != nil {
 				return errors.Join(errClientDelivery, cfg.wire.writeErr)
 			}
@@ -232,7 +232,7 @@ func pumpSynchronous(ctx context.Context, cfg streamRuntimeCfg, d *eventDecoder,
 		if err != nil {
 			return err
 		}
-		kind, err := consumeFrame(ev, consume)
+		kind, err := cfg.wire.timedFrame(ev, consume)
 		if errors.Is(err, errTerminalRead) {
 			return nil
 		}

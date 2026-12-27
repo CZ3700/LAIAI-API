@@ -32,6 +32,7 @@ type Config struct {
 	StreamMaxDuration        time.Duration // LAIAI_STREAM_MAX_DURATION，默认 600s
 	UpstreamFirstByteTimeout time.Duration // LAIAI_UPSTREAM_FIRST_BYTE_TIMEOUT，默认 120s
 	StreamChunkIdleTimeout   time.Duration // LAIAI_STREAM_CHUNK_IDLE_TIMEOUT，默认 120s
+	Telemetry                string               // LAIAI_RELAY_TELEMETRY
 	Rates                    admission.RatePolicy // LAIAI_RATE_POLICY_JSON
 	Capacity                 admission.Policy // LAIAI_ADMISSION_JSON
 	MaxInflightRequests      int           // LAIAI_MAX_INFLIGHT_REQUESTS，0=不限
@@ -92,6 +93,12 @@ func Load() (*Config, error) {
 	}
 	if c.StreamChunkIdleTimeout, perr = getenvDuration("LAIAI_STREAM_CHUNK_IDLE_TIMEOUT", 120*time.Second, time.Second); perr != nil {
 		return nil, perr
+	}
+	c.Telemetry = getenvDefault("LAIAI_RELAY_TELEMETRY", "full")
+	switch c.Telemetry {
+	case "full", "private", "counters":
+	default:
+		return nil, fmt.Errorf("LAIAI_RELAY_TELEMETRY must be full, private or counters")
 	}
 	if c.Rates, perr = admission.ParseRates(os.Getenv("LAIAI_RATE_POLICY_JSON"), c.RedisAddr != ""); perr != nil {
 		return nil, fmt.Errorf("LAIAI_RATE_POLICY_JSON: %w", perr)

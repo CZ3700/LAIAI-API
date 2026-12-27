@@ -535,7 +535,7 @@ func (r *Relay) audioPreamble(c *gin.Context, t0 time.Time) (*identity.APIKey, *
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return nil, nil, nil, false
 	}
-	inv := &invocation.Invocation{OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, RequestID: newTaskRequestID()}
+	inv := &invocation.Invocation{OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, RequestID: requestID(c, true)}
 	setClientMeta(inv, c)
 	c.Header("X-Request-Id", inv.RequestID)
 	finish := func(status string, code int, brief string) {

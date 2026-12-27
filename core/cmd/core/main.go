@@ -166,6 +166,7 @@ func runCore(log *slog.Logger) (code int) {
 		ListenAddr:               cfg.ListenAddr,
 		Role:                     cfg.Role,
 		AffinityRules:            affinityRules,
+		Telemetry:                cfg.Telemetry,
 		Rates:                    cfg.Rates,
 		Capacity:                 cfg.Capacity,
 		MaxInflightRequests:      cfg.MaxInflightRequests,

@@ -58,7 +58,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
 	}
-	inv := &invocation.Invocation{OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, RequestID: newTaskRequestID(), Modality: invocation.ModalityImage}
+	inv := &invocation.Invocation{OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, RequestID: requestID(c, true), Modality: invocation.ModalityImage}
 	setClientMeta(inv, c)
 	c.Header("X-Request-Id", inv.RequestID)
 	finish := func(status string, code int, brief string) {

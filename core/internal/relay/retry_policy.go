@@ -57,6 +57,8 @@ func policyReplay(status int, code string, sent, effects, retryable bool) bool {
 // retryBudget is owned by one logical request, including every model in the
 // fallback chain. Local admission failures never spend transport attempts.
 type retryBudget struct {
+	spec         attemptSpec
+	trace        *attemptTrace
 	tokens       *tokenWindow
 	lease        *admission.Lease
 	circuit      *CircuitPermit

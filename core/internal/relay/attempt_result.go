@@ -68,6 +68,7 @@ func resolveAttempt(u usage, upstream error, w *wireWriter, clientErr error) att
 // header. Every operation that can put bytes on the wire is irreversible,
 // including a failed first write, an empty flush and WriteHeaderNow.
 type wireWriter struct {
+	trace *attemptTrace
 	gin.ResponseWriter
 	committed   bool
 	bytes       int64
@@ -118,6 +119,12 @@ func (w *wireWriter) wrote(n, want int, err error) (int, error) {
 	if err == nil && n != want {
 		err = io.ErrShortWrite
 	}
+	if w.trace != nil && n > 0 && err == nil {
+		w.trace.writeDone = w.trace.elapsed()
+		if w.trace.writeAt == 0 {
+			w.trace.writeAt = w.trace.writeDone
+		}
+	}
 	w.bytes += int64(n)
 	if err != nil {
 		w.writeErr = err
@@ -133,12 +140,18 @@ func (w *wireWriter) Write(p []byte) (int, error) {
 	if err := w.before(); err != nil {
 		return 0, err
 	}
+	if w.trace != nil && len(p) > 0 && w.trace.firstWriteAt == 0 {
+		w.trace.firstWriteAt = w.trace.elapsed()
+	}
 	n, err := w.ResponseWriter.Write(p)
 	return w.wrote(n, len(p), err)
 }
 func (w *wireWriter) WriteString(s string) (int, error) {
 	if err := w.before(); err != nil {
 		return 0, err
+	}
+	if w.trace != nil && len(s) > 0 && w.trace.firstWriteAt == 0 {
+		w.trace.firstWriteAt = w.trace.elapsed()
 	}
 	n, err := w.ResponseWriter.WriteString(s)
 	return w.wrote(n, len(s), err)

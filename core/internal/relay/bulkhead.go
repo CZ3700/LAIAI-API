@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/admission"
@@ -92,7 +93,12 @@ func (r *Relay) EnterRequest(c *gin.Context, class string) (func(), bool) {
 			org = key.OrgID
 		}
 	}
+	begin := time.Now()
 	release, ok := r.Entrance.Take(ctx, org, class)
+	if p, _ := ctx.Value(phaseKey{}).(*requestPhases); p != nil {
+		p.admitted = max(1, time.Since(p.start).Microseconds())
+		p.queue = time.Since(begin).Microseconds()
+	}
 	if ok && class == "ws" {
 		c.Set("relay.handshake.release", release)
 	}

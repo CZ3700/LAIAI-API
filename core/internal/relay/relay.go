@@ -57,6 +57,7 @@ const (
 var StreamDisconnectGrace = 3 * time.Second
 
 type Relay struct {
+	metrics       relayMetrics
 	circuits      circuitStore
 	retries       retryPool
 	dispatchLimit int
@@ -987,7 +988,7 @@ func (r *Relay) HandleChatCompletions(c *gin.Context) {
 		OrgID:     key.OrgID,
 		UserID:    key.UserID,
 		APIKeyID:  key.ID,
-		RequestID: newRequestID(),
+		RequestID: requestID(c, false),
 		Modality:  invocation.ModalityChat, // anthropic/responses 入站方言同走本链路，同标 chat
 		Protocol:  ingressProtocol(c),      // 入站方言真实记录（排障闭环 0045）：openai|anthropic|responses
 	}
@@ -1359,6 +1360,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	exclude := map[uint64]bool{}
 	failedSubs := map[uint64]bool{}
 	budget := &payload.budget
+	budget.spec = attemptSpec{operation: "chat", protocol: inv.Protocol, stream: stream, model: model, input: estIn, output: holdOutput}
+	defer budget.finishTrace()
 	lastStatus := budget.status
 	effects := hasManagedEffect(req)
 
@@ -1390,6 +1393,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 		var pickErr error
 		ch, pickErr = cursor.next(origReqCtx)
+		budget.spec.routeTime = time.Now()
 		if pickErr != nil {
 			break
 		}
@@ -1581,6 +1585,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			}
 		}
 		if err != nil {
+			timedOut := firstByteTimedOut.Load() || errors.Is(err, context.DeadlineExceeded)
+			budget.trace.fail(sent, 0, timedOut, !sent && !timedOut && budget.calls < budget.limit)
 			activeCancelNonStream()
 			activeCancelNonStream = func() {}
 			activeSlotRelease()
@@ -1628,6 +1634,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			inv.UpstreamErrorCode = "upstream_error_body_truncated"
 		}
 		budget.reject(origReqCtx, r, resp, inv.UpstreamErrorCode, disp, effects)
+		budget.trace.fail(true, resp.StatusCode, false, budget.eligible(origReqCtx, wire, 0))
 		if healthPenalty(disp, resp.StatusCode) {
 			r.observe(ch.ID, false) // 健康分：仅渠道整体可靠性失败（5xx/429/硬故障）；渠道特有 4xx 不计
 		}
@@ -1824,6 +1831,10 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		terminalErr = nil
 	}
 	result := resolveAttempt(u, terminalErr, wire, origReqCtx.Err())
+	budget.trace.complete(result, resp.StatusCode, u.CompletionTokens, u.Present && !u.missingOutput)
+	if stream && budget.trace != nil {
+		inv.FRTMs = int(budget.trace.row.FirstContentUs / 1000)
+	}
 	if result.healthy() {
 		r.enableChannelIfDisabled(ch)
 		r.resetKeyFailures(credID)

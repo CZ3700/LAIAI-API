@@ -8,6 +8,7 @@ package relay
 //
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -43,6 +44,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 	var lastStatus int
 	wire := trackWire(c)
 	var budget retryBudget
+	budget.spec = attemptSpec{operation: o.modality, protocol: inv.Protocol, stream: inv.IsStream, model: o.model}
 	if r.windows.Policy.StrictTPM {
 		budget.tokens = &tokenWindow{key: o.key, model: o.model}
 	}
@@ -61,6 +63,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 	defer func() {
 		if !handedOff && budget.lease != nil {
 			budget.lease.Close()
+			budget.finishTrace()
 			budget.circuit.Finish(CircuitCanceled)
 		}
 	}()
@@ -75,6 +78,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			break
 		}
 		ch, pickErr := cursor.next(ctx)
+		budget.spec.routeTime = time.Now()
 		if pickErr != nil {
 			break
 		}
@@ -139,6 +143,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		}
 		if e != nil {
 			firstTimedOut := context.Cause(upReq.Context()) == errFirstProgress
+			budget.trace.fail(sent, 0, firstTimedOut || errors.Is(e, context.DeadlineExceeded), !sent && !firstTimedOut && budget.calls < budget.limit)
 			budget.lease.Close()
 			if firstTimedOut {
 				attCancel()
@@ -169,7 +174,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			continue
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			c.Set(forwardKey, &forwardAttempt{tokens: budget.tokens, ch: ch, credID: credID, wire: wire, circuit: budget.circuit, release: budget.lease.Close})
+			c.Set(forwardKey, &forwardAttempt{trace: budget.trace, tokens: budget.tokens, ch: ch, credID: credID, wire: wire, circuit: budget.circuit, release: budget.lease.Close})
 			handedOff = true
 			inv.UpstreamErrorCode = "" // 成功清前次失败尝试的错误码（对抗 review，同 chat 主循环）
 			resp.Body = wrapBodyCancel(resp.Body, attCancel)
@@ -187,6 +192,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			inv.UpstreamErrorCode = "upstream_error_body_truncated"
 		}
 		budget.reject(ctx, r, resp, inv.UpstreamErrorCode, disp, effects)
+		budget.trace.fail(true, resp.StatusCode, false, budget.eligible(ctx, wire, 0))
 		if healthPenalty(disp, resp.StatusCode) {
 			r.observe(ch.ID, false) // 健康分：仅渠道整体可靠性失败（5xx/429/硬故障）；渠道特有 4xx 不计
 		}
@@ -229,10 +235,12 @@ func closeForward(c *gin.Context) {
 		a := v.(*forwardAttempt)
 		a.circuit.Finish(CircuitCanceled)
 		a.release()
+		a.trace.release()
 	}
 }
 
 type forwardAttempt struct {
+	trace   *attemptTrace
 	tokens  *tokenWindow
 	release func()
 	circuit *CircuitPermit
@@ -260,6 +268,11 @@ func (r *Relay) finishForward(c *gin.Context, inv *invocation.Invocation, status
 	a.wire.idle()
 	defer a.circuit.Finish(CircuitCanceled)
 	if inv != nil && (inv.UpstreamErrorCode == "image_refused" || inv.UpstreamErrorCode == "image_pending") {
+		state := "refused"
+		if inv.UpstreamErrorCode == "image_pending" {
+			state = "pending"
+		}
+		a.trace.complete(attemptResult{terminal: state, delivery: "none"}, code, 0, false)
 		return
 	}
 	var err error
@@ -270,6 +283,9 @@ func (r *Relay) finishForward(c *gin.Context, inv *invocation.Invocation, status
 		}
 	}
 	result := resolveAttempt(usage{}, err, a.wire, c.Request.Context().Err())
+	if inv != nil {
+		a.trace.complete(result, code, inv.CompletionTokens, inv.UsageSource == invocation.UsageSourceUpstream)
+	}
 	if result.healthy() {
 		r.enableChannelIfDisabled(a.ch)
 		r.resetKeyFailures(a.credID)

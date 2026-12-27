@@ -12,6 +12,7 @@ import (
 
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/idgen"
+	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -29,6 +30,7 @@ const (
 )
 
 type taskRun struct {
+	InitialRequestID                string
 	TaskID                          string `gorm:"primaryKey"`
 	OrgID, APIKeyID                 uint64
 	Model, Action, ParentID         string
@@ -165,12 +167,13 @@ func (s *Service) claimSubmission(ctx context.Context, in SubmitInput, p mediaPo
 	// commit visibility, never selecting a channel or converting an asset.
 	if enabled {
 		var r taskRun
-		res := db.Raw(`INSERT INTO task_runs(task_id,org_id,api_key_id,model,action,parent_id,request_hash,idempotency_key,
+		_, origin := invocation.WithRequestID(ctx, true)
+		res := db.Raw(`INSERT INTO task_runs(task_id,initial_request_id,org_id,api_key_id,model,action,parent_id,request_hash,idempotency_key,
             phase,bind_deadline,deadline,lease_owner,lease_until)
-            VALUES(?,?,?,?,?,?,?,?, 'reserved',transaction_timestamp()+? * interval '1 ms',
+            VALUES(?,?,?,?,?,?,?,?,?, 'reserved',transaction_timestamp()+? * interval '1 ms',
             transaction_timestamp()+? * interval '1 ms',?,clock_timestamp()+interval '3 minutes')
             ON CONFLICT DO NOTHING RETURNING *`,
-			idgen.NewTaskLogID(), in.OrgID, in.APIKeyID, in.Model, in.Action, in.ParentID, hash, key,
+			idgen.NewTaskLogID(), origin, in.OrgID, in.APIKeyID, in.Model, in.Action, in.ParentID, hash, key,
 			bind.Milliseconds(), total.Milliseconds(), randHex(16)).Scan(&r)
 		if res.Error != nil {
 			return nil, nil, errUnavailable

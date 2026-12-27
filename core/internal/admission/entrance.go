@@ -151,3 +151,15 @@ func (g *Entrance) Take(ctx context.Context, org uint64, class string) (func(), 
 	}
 	return g.release(class), true
 }
+
+func (g *Entrance) Snapshot() (active, queued int) {
+	if g == nil {
+		return 0, 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, n := range g.waiting {
+		queued += n
+	}
+	return g.active, queued
+}

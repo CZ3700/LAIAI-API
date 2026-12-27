@@ -93,7 +93,7 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 
 	inv := &invocation.Invocation{
 		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID,
-		RequestID: newRequestID(), Modality: invocation.ModalityEmbeddings,
+		RequestID: requestID(c, false), Modality: invocation.ModalityEmbeddings,
 	}
 	setClientMeta(inv, c)
 	c.Header("X-Request-Id", inv.RequestID)

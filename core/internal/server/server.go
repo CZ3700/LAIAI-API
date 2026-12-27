@@ -52,6 +52,7 @@ type Options struct {
 	// 多服务角色与长流并发治理（性能优化方案）：Role 空值等效 "all"（零回归兼容现有调用方）。
 	Role                     string
 	AffinityRules            []relay.AffinityRule
+	Telemetry                string
 	Rates                    admission.RatePolicy
 	Capacity                 admission.Policy
 	MaxInflightRequests      int
@@ -211,6 +212,10 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		rl.ConfigureTimeouts(opts.StreamMaxDuration, opts.UpstreamFirstByteTimeout, opts.StreamChunkIdleTimeout)
 		rl.ConfigureAffinity(opts.AffinityRules, opts.AuthSecret)
 		rl.ConfigureRates(opts.Rates, opts.RedisRateLimiter)
+		rl.CountersOnly(opts.Telemetry == "counters")
+		if opts.Recorder != nil && opts.Telemetry == "counters" {
+			opts.Recorder.PauseAttempts(true)
+		}
 		rl.UseRedisRateLimiter(opts.RedisRateLimiter)    // 非 nil 才接入；nil 退化进程内限流
 		rl.SubscribeInvalidations(opts.RedisRateLimiter) // 跨实例热读缓存失效（同一 Redis 客户端复用）
 		s.relay = rl
@@ -232,6 +237,9 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 
 	r.GET("/healthz", s.healthz)
 	r.GET("/readyz", s.readyz)
+	if rl != nil && opts.Telemetry != "private" {
+		r.GET("/internal/relay/metrics", s.adminRequired(identity.PlatRoleAdmin), s.internalRelayMetrics)
+	}
 	r.GET("/assets/icons/lobe/:file", s.handleServeLobeIcon)
 	inflightGuard := maxInflightMiddleware(rl)
 	if servesGateway {
@@ -519,7 +527,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 
 		// 异步任务（Seedance 类视频生成，设计 §4.4 Task API）
 		// 数据面体上限（P0-2）：与 relay 各端点 io.LimitReader 同一上限，超限 413
-		vg := r.Group("", bodyLimit(relay.MaxRequestBodySize))
+		vg := r.Group("", echoTraceHeaders(), bodyLimit(relay.MaxRequestBodySize))
 		if inflightGuard != nil {
 			vg.Use(inflightGuard)
 		}
