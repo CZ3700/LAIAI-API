@@ -10,14 +10,14 @@ import (
 
 // Retain the client family and version, never comments, arbitrary SDK
 // extensions, user data or URLs embedded in the User-Agent header.
-var clientProduct = regexp.MustCompile(`(?i)^(?:curl|wget|go-http-client|mozilla|okhttp|axios|python-requests|python-httpx|openai|openai-python|openai-node|anthropic|anthropic-python|postmanruntime)/[0-9]{1,5}(?:\.[0-9]{1,5}){0,4}$`)
+var clientProduct = regexp.MustCompile(`^(?:[a-zA-Z]+|[a-zA-Z][a-zA-Z0-9._-]{0,63}/[0-9]{1,5}(?:\.[0-9]{1,5}){0,4})$`)
 
 func diagnosticUserAgent(value string) string {
 	product, _, _ := strings.Cut(value, " ")
-	if !clientProduct.MatchString(product) {
+	if !clientProduct.MatchString(product) || strings.HasPrefix(strings.ToLower(product), "sk-") {
 		return ""
 	}
-	return product
+	return clipMeta(product, 256)
 }
 
 func diagnosticReferer(value string) string {
@@ -26,6 +26,9 @@ func diagnosticReferer(value string) string {
 		return ""
 	}
 	origin := u.Scheme + "://" + u.Host
+	if u.Path != "" {
+		origin += "/"
+	}
 	if len(origin) > 256 {
 		return ""
 	}

@@ -138,7 +138,7 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 		return
 	}
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, req.Model)
-	logContentEnabled := binding != nil && binding.EnableLogContent == 1
+	logContentEnabled := r.beginCapture(c.Request.Context(), key, binding)
 	var capturedReqContent, capturedUpstreamReqContent string
 	if logContentEnabled {
 		capturedReqContent = invocation.SanitizeLogContent(string(body), invocation.DefaultMaxLogContentBytes)

@@ -111,3 +111,33 @@ func TestE08TaskUsage(t *testing.T) {
 		t.Error("expected only structured usage and task metadata")
 	}
 }
+
+// A broad billing hint can flag a channel for review. A fallback display
+// label must never grant replay of an ambiguous 400 rejection.
+func TestE08DiagnosticLabelsCannotAuthorizeReplay(t *testing.T) {
+	f, db := setupRelayServer(t)
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":{"code":"private-opaque-marker","type":"invalid_api_key","message":"billing argument malformed"}}`)
+	}))
+	defer up.Close()
+	setupTwoChannels(t, f, up.URL, up.URL)
+	key, _ := seedUserWithCredit(t, f, "replay@capture.invalid", "10")
+	for _, tc := range []struct{ path, body string }{
+		{"/v1/chat/completions", captureChatBody},
+		{"/v1/embeddings", `{"model":"test-model","input":"hello"}`},
+	} {
+		before := calls.Load()
+		w, _ := mediaReq(f, "POST", tc.path, key, tc.body, nil)
+		if w.Code != 400 || calls.Load() != before+1 {
+			t.Errorf("%s: HTTP %d, attempts %d", tc.path, w.Code, calls.Load()-before)
+		}
+		inv := waitInvocation(t, db, "request_id=?", w.Header().Get("X-Request-ID"))
+		if inv.UpstreamErrorCode != "invalid_api_key" || inv.Attempts != 1 {
+			t.Errorf("diagnostic=%q attempts=%d", inv.UpstreamErrorCode, inv.Attempts)
+		}
+	}
+}

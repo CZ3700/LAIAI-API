@@ -1025,7 +1025,7 @@ func (r *Relay) handleProtocol(c *gin.Context, envelope *protocolEnvelope) {
 		recorded = true
 		inv.Status, inv.StatusCode, inv.ErrorBrief = status, code, brief
 		inv.DurationMs = int(r.Now().Sub(t0).Milliseconds())
-		projectLogMetadata(inv)
+		r.prepareInvocation(c.Request.Context(), key, inv)
 		r.Rec.Record(inv)
 	}
 
@@ -1343,7 +1343,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 		binding, bRule = r.resolveBillingRuleForChannel(first, model)
 	}
-	logContentEnabled := binding != nil && binding.EnableLogContent == 1 && !payload.protocol.sensitive
+	logContentEnabled := !payload.protocol.sensitive && r.beginCapture(c.Request.Context(), key, binding)
 	var capturedReqContent, capturedUpstreamReqContent string
 	if logContentEnabled {
 		capturedReqContent = invocation.SanitizeLogContent(string(body), invocation.DefaultMaxLogContentBytes)

@@ -104,7 +104,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		return
 	}
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, req.Model)
-	logContentEnabled := binding != nil && binding.EnableLogContent == 1
+	logContentEnabled := r.beginCapture(c.Request.Context(), key, binding)
 	var capturedReqContent, capturedUpstreamReqContent string
 	if logContentEnabled {
 		capturedReqContent = invocation.SanitizeLogContent(string(body), invocation.DefaultMaxLogContentBytes)
@@ -373,7 +373,7 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 		return
 	}
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, model)
-	logContentEnabled := binding != nil && binding.EnableLogContent == 1
+	logContentEnabled := r.beginCapture(c.Request.Context(), key, binding)
 	var capturedReqContent string
 	if logContentEnabled {
 		capturedReqContent = fmt.Sprintf(`{"model":%q,"content_type":%q,"bytes":%d}`, model, ctHeader, len(body))

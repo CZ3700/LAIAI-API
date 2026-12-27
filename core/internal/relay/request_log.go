@@ -18,6 +18,7 @@ import (
 type requestLog struct {
 	r     *Relay
 	c     *gin.Context
+	key   *identity.APIKey
 	inv   *invocation.Invocation
 	start time.Time
 	done  bool
@@ -27,7 +28,7 @@ func (r *Relay) authenticatedLog(c *gin.Context, key *identity.APIKey, modality,
 	inv := &invocation.Invocation{OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, RequestID: requestID(c, media), Modality: modality, Protocol: protocol}
 	setClientMeta(inv, c)
 	c.Header("X-Request-Id", inv.RequestID)
-	return &requestLog{r: r, c: c, inv: inv, start: start}
+	return &requestLog{r: r, c: c, key: key, inv: inv, start: start}
 }
 
 func (l *requestLog) finish(status string, code int, brief string) {
@@ -39,7 +40,7 @@ func (l *requestLog) finish(status string, code int, brief string) {
 	l.r.finishForward(l.c, inv, status, code)
 	inv.Status, inv.StatusCode, inv.ErrorBrief = status, code, brief
 	inv.DurationMs = int(l.r.Now().Sub(l.start).Milliseconds())
-	projectLogMetadata(inv)
+	l.r.prepareInvocation(l.c.Request.Context(), l.key, inv)
 	l.r.Rec.Record(inv)
 }
 

@@ -2,12 +2,19 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
+	"github.com/laiai/laiai-next/core/internal/pricing"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -15,6 +22,58 @@ const (
 	logCaptureSSELimitBytes  = 256 << 10
 	logUpstreamReqReadLimit  = 128 << 10
 )
+
+// DiagnosticCaptureEnabled checks a current model grant on the primary.
+// Detail reads and probe writes pass their transaction to hold the grant
+// through the audit or insert. Missing/inactive bindings never authorize.
+func DiagnosticCaptureEnabled(db *gorm.DB, model string) bool {
+	if db == nil || strings.TrimSpace(model) == "" {
+		return false
+	}
+	var binding pricing.ModelRuleBinding
+	result := db.Clauses(clause.Locking{Strength: "SHARE"}).Select("enable_log_content").
+		Where("model = ? AND is_active = 1", strings.TrimSpace(model)).Limit(1).Find(&binding)
+	return result.Error == nil && result.RowsAffected == 1 && binding.EnableLogContent == 1
+}
+
+func (r *Relay) beginCapture(ctx context.Context, key *identity.APIKey, binding *pricing.ModelRuleBinding) bool {
+	return binding != nil && binding.EnableLogContent == 1 && r.captureAuthorized(ctx, key, binding.Model)
+}
+
+// A cached grant is only a candidate. PostgreSQL ties changes in the model
+// opt-in and key permissions to the pinned access revision. Rechecking that
+// revision also catches a disable/re-enable while the upstream is in flight.
+func (r *Relay) captureAuthorized(ctx context.Context, key *identity.APIKey, model string) bool {
+	if r == nil || r.DB == nil || key == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 250*time.Millisecond)
+	defer cancel()
+	if !r.revisioned() {
+		return DiagnosticCaptureEnabled(r.DB.WithContext(ctx), model)
+	}
+	view, _ := ctx.Value(routeContextKey{r}).(*routeSnapshot)
+	if view == nil {
+		return false
+	}
+	binding, _ := view.binding(model, 0)
+	return binding != nil && binding.EnableLogContent == 1 && r.checkViewAccess(ctx, key, view) == nil
+}
+
+// The handoff to the asynchronous recorder closes this request. A later
+// change must not retroactively change an already completed call. Never
+// enqueue a retired grant or leave a copy of the body in PendingContent.
+func (r *Relay) prepareInvocation(ctx context.Context, key *identity.APIKey, inv *invocation.Invocation) {
+	projectLogMetadata(inv)
+	if inv.PendingContent == nil {
+		return
+	}
+	if !r.captureAuthorized(ctx, key, inv.Model) {
+		inv.RequestContent, inv.UpstreamReqContent = "", ""
+		inv.ResponseContent = inv.PendingContent.ResponseContent
+	}
+	inv.PendingContent = nil
+}
 
 // logCaptureWriter tees client-facing response bytes into a bounded buffer
 // without ever blocking streaming writes or allocating past limit.
@@ -197,11 +256,10 @@ func (r *Relay) attachInvocationContent(
 	inv.ResponseContent = respOut
 	inv.UpstreamReqContent = upReqOut
 	inv.BillingDetail = billingDetail
-	inv.PendingContent = &invocation.InvocationContent{
-		RequestID:          inv.RequestID,
-		RequestContent:     reqOut,
-		ResponseContent:    respOut,
-		UpstreamReqContent: upReqOut,
-		BillingDetail:      billingDetail,
+	// The only alternate payload is the strictly numeric usage fallback.
+	// It stays local until the final authorization decision.
+	inv.PendingContent = nil
+	if enabled {
+		inv.PendingContent = &invocation.InvocationContent{ResponseContent: fallbackUsage}
 	}
 }
