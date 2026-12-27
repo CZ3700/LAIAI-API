@@ -16,6 +16,10 @@ python3 -B scripts/relay-conformance/benchmark_gate.py --self-test
 
 `benchmark_gate.py` 分析成对场景结果。自测仅验证统计程序。缺少相同配置、足够轮数、请求数、池预算或正确性数据时，不能据此宣布性能达标。功能测试也不能替代真实供应商、长时间稳定性和受控负载验收。
 
+## 历史行为
+
+[原始断言对照](history/README.md)在两套独立临时库中使用旧版 798 项清单复核。按原断言、旧常量预热和已移除的内部接口分别报告。成功采集不等于兼容性通过。
+
 ## 本地摘流演练
 
 安装 Caddy 并将命令置于 `PATH`。`LAIAI_TEST_CADDY=1 go test -tags=sonic -count=1 ./core/cmd/core ./core/internal/server -run '^Test(E09|E05|Shutdown)'` 会使用临时环回端口及私有管理套接字加载项目代理配置，只替换地址解析目标。覆盖存量 SSE、升级连接、提交回填、客户端取消、传输、热加载及不可重放请求。独立运行 `TestE09Drain` 只表示直连演练。
