@@ -38,6 +38,10 @@ def expected(name):
         fields.update(late_ready=[503, 503])
     else:
         fields.update(live_poll=1, stale_writes=0, revision_delta=0)
+    if name.startswith("redis"):
+        fields.update(reservation_epochs=[2, 4] if sustained else [2],
+                      reservation_live=0, reservation_admitted=0, reservation_view=404,
+                      reservation_resolution="expired" if sustained else "reused")
     if name == "postgres":
         pending = ["queued", "confirming", "acceptance_unknown"]
         fields.update(receipt_phase="confirming", receipt_reason="acceptance_unknown",

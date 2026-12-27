@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/testredis"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
@@ -186,6 +187,53 @@ func (nodes depNodes) rejectNew(t *testing.T, c *g4Case) [2]int {
 	return blocked
 }
 
+// A lost window reply may have consumed the Redis allowance. M02 retains
+// only the idempotency claim in that case. It cannot own a live lease, a
+// charge, an upstream attempt or a customer-visible task.
+func depReservation(t *testing.T, c *g4Case, row map[string]any, previous string, epoch int) string {
+	t.Helper()
+	if row["reason"] == "database" {
+		if g4One[int](t, c.db, "SELECT count(*) FROM task_runs") != 1 {
+			t.Fatal("G4_ERROR unavailable PG admitted a reservation")
+		}
+		return ""
+	}
+	type claim struct {
+		TaskID string
+		Epoch  int
+		Live   int
+		Spent  int
+	}
+	r := g4One[claim](t, c.db, `SELECT r.task_id,r.lease_epoch AS epoch,
+            (r.lease_until>clock_timestamp())::int AS live,r.admitted::int AS spent
+        FROM task_runs r JOIN api_keys k ON k.id=r.api_key_id AND k.org_id=r.org_id
+        WHERE r.org_id=? AND k.key_hash=? AND r.idempotency_key=? AND k.used_amount=0
+          AND r.phase='reserved' AND r.stage=1 AND r.attempt=0 AND r.poll_count=0
+          AND r.lease_until IS NOT NULL AND r.bind_deadline>clock_timestamp()
+          AND NOT EXISTS(SELECT 1 FROM tasks WHERE task_id=r.task_id)
+          AND NOT EXISTS(SELECT 1 FROM task_steps WHERE task_id=r.task_id)
+          AND NOT EXISTS(SELECT 1 FROM asset_claims WHERE dispatch_task_id=r.task_id)
+          AND (SELECT count(*) FROM task_runs)=2 AND (SELECT count(*) FROM tasks)=1
+          AND (SELECT count(*) FROM ledger_holds)=1`, c.owner.org, identity.KeyHash(c.owner.key),
+		fmt.Sprintf("%x", sha256.Sum256([]byte(c.name))))
+	if r.TaskID == "" || previous != "" && r.TaskID != previous || r.Epoch != epoch || r.Live != 0 || r.Spent != 0 {
+		t.Fatal("G4_ERROR invalid pre-admission reservation, lease or debit")
+	}
+	epochs, _ := row["reservation_epochs"].([]int)
+	row["reservation_epochs"] = append(epochs, r.Epoch)
+	row["reservation_live"], row["reservation_admitted"] = r.Live, r.Spent
+	return r.TaskID
+}
+
+func (nodes depNodes) checkDetached(t *testing.T, c *g4Case, id string, row map[string]any) {
+	t.Helper()
+	if id != "" {
+		view := nodes[1].request("GET", mediaPath+"/"+id, c.owner.key, "", "")
+		view.check(t, 404)
+		row["reservation_view"] = view.status
+	}
+}
+
 func depAccept(t *testing.T, c *g4Case, nodes depNodes) int {
 	t.Helper()
 	result := c.create(nodes[0])
@@ -280,6 +328,11 @@ func depCases(t *testing.T, dir, name, base string) (depNodes, *g4Case, *g4Case)
 	setupMediaProvider(t, rig, "volcengine")
 	other, org := seedUserWithCredit(t, rig.app, "deps-b@example.invalid", "5000")
 	rig.policy["org_ids"] = []uint64{rig.org, uint64(org)}
+	if name == "redis-renewal" {
+		// This is a binding deadline for the unaccepted request. The live
+		// worker's PG and Redis leases still use the production TTLs.
+		rig.policy["models"] = map[string]any{"seedance-test": map[string]any{"create_rpm": 2, "bind_seconds": 22}}
+	}
 	rig.configure(t)
 	db := rig.peer
 	secrets := map[uint64]string{rig.org: rand.Text(), uint64(org): rand.Text()}
@@ -372,7 +425,8 @@ func depOutage(t *testing.T, name, pg string) {
 	row["live"] = nodes.probe(t, "/healthz", 200, "")
 	row["ready"] = nodes.probe(t, "/readyz", 503, reason)
 	row["blocked"] = nodes.rejectNew(t, b)
-	if !g4One[bool](t, db, `SELECT (SELECT count(*) FROM task_runs)=1 AND (SELECT count(*) FROM tasks)=1
+	detached := depReservation(t, b, row, "", 2)
+	if !g4One[bool](t, db, `SELECT (SELECT count(*) FROM tasks)=1
         AND (SELECT count(*) FROM ledger_holds)=1 AND NOT EXISTS(SELECT 1 FROM task_events WHERE kind='terminal')`) ||
 		readRun(t, db, a.id) != before {
 		t.Fatal("G4_ERROR outage mutated durable state")
@@ -381,6 +435,7 @@ func depOutage(t *testing.T, name, pg string) {
 	restored := time.Now()
 	row["cut_ms"] = restored.Sub(cut).Milliseconds()
 	row["recovered"] = nodes.probe(t, "/readyz", 200, "")
+	nodes.checkDetached(t, b, detached, row)
 	depReplay(t, a, nodes[1])
 	pgAfter, redisAfter := depUsage(t, db, cli, 1)
 
@@ -421,6 +476,10 @@ func depOutage(t *testing.T, name, pg string) {
 		second, resultB = depReceipt(t, b, reversed, link, row)
 	} else {
 		second = depAccept(t, b, reversed)
+		if b.id != detached || !g4One[bool](t, db, "SELECT admitted AND lease_epoch=3 FROM task_runs WHERE task_id=?", b.id) {
+			t.Fatal("G4_ERROR recovered creation did not reuse the reserved ID")
+		}
+		row["reservation_resolution"] = "reused"
 		resultB = depFinish(t, b, reversed)
 	}
 	committedB := b.evidence(t)

@@ -126,6 +126,7 @@ func depRenewal(t *testing.T, name, pg string) {
 	row["sockets"] = link.cut()
 	row["ready"] = nodes.probe(t, "/readyz", 503, reason)
 	early := nodes.rejectNew(t, b)
+	detached := depReservation(t, b, row, "", 2)
 	// Bracket the Redis renewal at t=5s and the PG renewal at t=10s.
 	// The original Redis key has a 1s cleanup grace after its slot expires.
 	var observations []depObservation
@@ -163,12 +164,14 @@ func depRenewal(t *testing.T, name, pg string) {
 	row["live"] = nodes.probe(t, "/healthz", 200, "")
 	row["late_ready"] = nodes.probe(t, "/readyz", 503, reason)
 	late := nodes.rejectNew(t, b)
+	depReservation(t, b, row, detached, 4)
 	row["blocked"] = append(early[:], late[:]...)
 	depPending(t, a)
 	row["refused"] = link.restore()
 	recovered := time.Now()
 	row["cut_ms"] = recovered.Sub(cut).Milliseconds()
 	row["recovered"] = nodes.probe(t, "/readyz", 200, "")
+	nodes.checkDetached(t, b, detached, row)
 	depReplay(t, a, nodes[1])
 	pgAfter, redisAfter := depUsage(t, a.db, cli, 1)
 	if reason == "database" {
@@ -186,6 +189,25 @@ func depRenewal(t *testing.T, name, pg string) {
 	result := depFinish(t, a, nodes)
 	if result["polls"] != 2 {
 		t.Fatal("G4_ERROR wrong query count")
+	}
+	if detached != "" {
+		// No resubmission. Observe the real cleanup path on either side
+		// of the bind deadline without editing the reservation or clock.
+		left := g4One[int64](t, a.db, `SELECT ceil(extract(epoch FROM (bind_deadline-clock_timestamp()))*1000)::bigint
+			FROM task_runs WHERE task_id=? AND phase='reserved' AND NOT admitted`, detached)
+		if left <= 0 || left > 22000 {
+			t.Fatal("G4_ERROR lost pending claim before its binding deadline")
+		}
+		select {
+		case <-time.After(time.Duration(left+100) * time.Millisecond):
+		case <-t.Context().Done():
+			t.Fatal("G4_ERROR interrupted cleanup")
+		}
+		nodes[1].step(t, "poll")
+		if g4One[int](t, a.db, "SELECT count(*) FROM task_runs WHERE task_id=?", detached) != 0 {
+			t.Fatal("G4_ERROR expired reservation not collected")
+		}
+		row["reservation_resolution"] = "expired"
 	}
 	pgFinal, redisFinal := depUsage(t, a.db, cli, 1)
 	row["pg_usage"] = []int{pgBefore, pgAfter, pgFinal}

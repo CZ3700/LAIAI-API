@@ -38,6 +38,26 @@ class DependencyTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run.audit(damaged)
 
+    def test_keyed_reservations_require_ownership_and_final_disposition(self):
+        for i, epochs, resolution in ((0, [2], "reused"), (2, [2, 4], "expired")):
+            sample = self.rows[i]
+            self.assertEqual(sample.get("reservation_epochs"), epochs)
+            self.assertEqual(sample.get("reservation_resolution"), resolution)
+            for key, value in (("reservation_epochs", [1]), ("reservation_epochs", [2, 2]),
+                               ("reservation_resolution", "unresolved"), ("reservation_view", 200),
+                               ("reservation_live", 1), ("reservation_admitted", 1)):
+                with self.subTest(case=sample["name"], key=key):
+                    damaged = copy.deepcopy(self.rows)
+                    damaged[i][key] = value
+                    with self.assertRaises(ValueError):
+                        run.audit(damaged)
+            for key in ("reservation_resolution", "reservation_epochs", "reservation_view",
+                        "reservation_live", "reservation_admitted"):
+                damaged = copy.deepcopy(self.rows)
+                del damaged[i][key]
+                with self.assertRaises(ValueError):
+                    run.audit(damaged)
+
     def test_faults_are_independent_and_non_repeating(self):
         for key, wrong in (("reason", "database"), ("sockets", 0), ("refused", 0),
                            ("blocked", [503, 202]), ("ready", [200, 200]),
