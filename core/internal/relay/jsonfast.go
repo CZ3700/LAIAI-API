@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"io"
+	"net/http"
 	"sync"
 
 	"github.com/bytedance/sonic"
@@ -54,10 +55,14 @@ func readBodyPooled(r io.Reader, limit int64) ([]byte, *bytes.Buffer, error) {
 		return nil, nil, io.EOF
 	}
 	buf := acquireBodyBuffer()
-	lr := io.LimitReader(r, limit)
+	lr := io.LimitReader(r, limit+1)
 	if _, err := buf.ReadFrom(lr); err != nil {
 		releaseBodyBuffer(buf)
 		return nil, nil, err
+	}
+	if int64(buf.Len()) > limit {
+		releaseBodyBuffer(buf)
+		return nil, nil, &http.MaxBytesError{Limit: limit}
 	}
 	return buf.Bytes(), buf, nil
 }

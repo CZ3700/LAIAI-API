@@ -189,6 +189,7 @@ func runCore(log *slog.Logger) (code int) {
 	}
 
 	if cfg.RunsWorker() {
+		jobs.goRun(apiSrv.RunResponseRecovery)
 		jobs.goRun(func(ctx context.Context) {
 			runWakeLoop(ctx, apiSrv.NotifyWakeChan(), 60*time.Second, 5*time.Second, func(ctx context.Context) bool {
 				if !leaderLease.IsLeader() {

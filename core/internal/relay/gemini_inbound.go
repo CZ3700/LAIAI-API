@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,6 +18,11 @@ var _ gin.ResponseWriter = (*geminiInboundWriter)(nil)
 // 及 POST /v1/interactions、POST /v1beta/interactions。
 // 认证支持 x-goog-api-key、?key=、x-api-key 或 Authorization: Bearer，均验证平台 API Key 后走统一 Relay 主链路。
 func (r *Relay) HandleGeminiNative(c *gin.Context) {
+	c.Set(ingressProtocolKey, "gemini")
+	r.handleProtocol(c, &protocolEnvelope{decode: decodeGeminiNative})
+}
+
+func decodeGeminiNative(c *gin.Context, raw []byte) ([]byte, func()) {
 	reqPath := c.Request.URL.Path
 	var (
 		model      string
@@ -26,16 +30,11 @@ func (r *Relay) HandleGeminiNative(c *gin.Context) {
 		openaiBody []byte
 	)
 	if reqPath == "/v1/interactions" || reqPath == "/v1beta/interactions" {
-		raw, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
-		if err != nil {
-			geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", "cannot read request body")
-			return
-		}
 		var cerr error
 		model, stream, openaiBody, cerr = geminiInteractionsToOpenAIRequest(raw)
 		if cerr != nil {
 			geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", cerr.Error())
-			return
+			return nil, nil
 		}
 	} else {
 		action := strings.TrimPrefix(c.Param("action"), "/")
@@ -53,7 +52,7 @@ func (r *Relay) HandleGeminiNative(c *gin.Context) {
 		model = strings.TrimSpace(model)
 		if !ok || model == "" {
 			geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", "expected /v1/models/{model}:generateContent or :streamGenerateContent")
-			return
+			return nil, nil
 		}
 		switch op {
 		case "generateContent":
@@ -62,40 +61,21 @@ func (r *Relay) HandleGeminiNative(c *gin.Context) {
 			stream = true
 		default:
 			geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", "unsupported Gemini action :"+op)
-			return
+			return nil, nil
 		}
 
-		raw, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
-		if err != nil {
-			geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", "cannot read request body")
-			return
-		}
 		var cerr error
 		openaiBody, cerr = geminiToOpenAIRequest(model, stream, raw)
 		if cerr != nil {
 			geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", cerr.Error())
-			return
+			return nil, nil
 		}
 	}
-
-	// 桥接鉴权头到标准 Authorization: Bearer，复用 HandleChatCompletions 全套校验/计费/路由/记录。
-	if c.GetHeader("Authorization") == "" {
-		if apiKey := ExtractAPIKey(c); apiKey != "" {
-			c.Request.Header.Set("Authorization", "Bearer "+apiKey)
-		}
-	}
-
-	c.Request.Body = io.NopCloser(bytes.NewReader(openaiBody))
-	c.Request.ContentLength = int64(len(openaiBody))
-	c.Request.Header.Set("Content-Type", "application/json")
 
 	orig := c.Writer
 	gw := &geminiInboundWriter{ResponseWriter: orig, stream: stream, model: model}
 	c.Writer = gw
-	c.Set(ingressProtocolKey, "gemini")
-	r.HandleChatCompletions(c)
-	c.Writer = orig
-	gw.finalize()
+	return openaiBody, func() { c.Writer = orig; gw.finalize() }
 }
 
 func geminiErr(c *gin.Context, status int, grpcStatus, msg string) {

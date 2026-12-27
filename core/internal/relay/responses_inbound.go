@@ -13,46 +13,18 @@ import (
 	"github.com/laiai/laiai-next/core/internal/idgen"
 )
 
-// OpenAI Responses API 入站端点（POST /v1/responses）——让 OpenAI Responses SDK / Codex 类客户端
-// 把 base 指到本网关即可用任意 chat 上游（商用迭代指令 §3.2）。
-//
-// 架构与 anthropic_inbound.go 同款（零资金红线风险、经对抗评审）：
-//   - 复用**完全不改动**的 HandleChatCompletions（auth/admission/定价/hold/quota/换渠道重试/capture 全套）。
-//   - ingress：Responses 请求体 → OpenAI canonical chat 请求体，替换 c.Request.Body。
-//   - egress：同步转换 ResponseWriter 把 chat 输出实时转成 Responses 形态（非流式 JSON / 流式事件序列）。
-//   - 计费只依赖上游 usage（适配器 pipe 抽取），与本包装器写什么给客户端**无关**——转换 bug 只影响展示。
-//
-// 无状态边界（诚实拒绝，不静默降级）：
-//   - previous_response_id / conversation：本平台不存 Responses 会话状态 → 400（无法续接）。
-//   - store：忽略（我们从不持久化；响应不可事后 GET，但单次调用正常——软降级，不拒绝默认调用）。
-//   - 托管内建工具（web_search 等）：ingress 丢弃 tools 中的非 function 项（chat 上游不支持），不伪造调用。
-//
-// 参考库（new-api）已知 bug，本实现规避：incomplete_details 官方字段是 reason 非 reasoning；
-// Responses usage 有独立的 output_tokens_details.reasoning_tokens（不与 chat 共享 struct）。
-
-// HandleResponses 处理 POST /v1/responses。
+// Responses and Chat share one authentication, admission, attempt and settlement
+// pipeline. Only the selected endpoint determines whether conversion is needed.
 func (r *Relay) HandleResponses(c *gin.Context) {
-	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
-	if err != nil {
-		responsesErr(c, http.StatusBadRequest, "invalid_request_error", "cannot read request body")
-		return
+	op := ModeResponses
+	if c.Request.URL.Path == "/api/v3/responses" {
+		op = ModeArkResponses
 	}
-	openaiBody, stream, cerr := responsesToOpenAIRequest(raw)
-	if cerr != nil {
-		responsesErr(c, http.StatusBadRequest, "invalid_request_error", cerr.Error())
-		return
-	}
-	c.Request.Body = io.NopCloser(bytes.NewReader(openaiBody))
-	c.Request.ContentLength = int64(len(openaiBody))
-	c.Request.Header.Set("Content-Type", "application/json")
-
-	orig := c.Writer
-	rw := &responsesWriter{ResponseWriter: orig, stream: stream}
-	c.Writer = rw
-	c.Set(ingressProtocolKey, "responses") // 请求日志真实入站方言（排障闭环 0045）
-	r.HandleChatCompletions(c)
-	c.Writer = orig
-	rw.finalize()
+	r.handleResponsesOperation(c, &protocolEnvelope{operation: op})
+}
+func (r *Relay) handleResponsesOperation(c *gin.Context, e *protocolEnvelope) {
+	c.Set(ingressProtocolKey, "responses")
+	r.handleProtocol(c, e)
 }
 
 // responsesErr 写 Responses 形态错误包络（{error:{type,message,code,param}}）。
@@ -115,7 +87,7 @@ func responsesToOpenAIRequest(raw []byte) ([]byte, bool, error) {
 	if mt, ok := toInt(in["max_output_tokens"]); ok && mt > 0 {
 		out["max_tokens"] = mt
 	}
-	for _, k := range []string{"temperature", "top_p"} {
+	for _, k := range []string{"temperature", "top_p", "parallel_tool_calls", "service_tier", "metadata", "user"} {
 		if v, ok := in[k]; ok {
 			out[k] = v
 		}
@@ -143,15 +115,18 @@ func responsesToOpenAIRequest(raw []byte) ([]byte, bool, error) {
 	out["messages"] = messages
 
 	// tools：Responses 扁平 {type:function,name,description,parameters} → chat 嵌套 {type:function,function:{...}}。
-	// 非 function 项（web_search_preview/file_search 等托管工具）chat 上游不支持 → 丢弃（不伪造）。
+	// Only the lossless function subset is expressible by Chat.
 	if tools, ok := in["tools"].([]any); ok && len(tools) > 0 {
 		var ots []map[string]any
-		for _, rt := range tools {
+		for i, rt := range tools {
 			t, ok := rt.(map[string]any)
 			if !ok || t["type"] != "function" || t["name"] == nil {
-				continue
+				return nil, false, fmt.Errorf("tools[%d].type is not supported by the chat bridge", i)
 			}
 			fn := map[string]any{"name": t["name"]}
+			if v, ok := t["strict"]; ok {
+				fn["strict"] = v
+			}
 			if p, ok := t["parameters"]; ok {
 				fn["parameters"] = p
 			}
@@ -235,8 +210,8 @@ func responsesInputToMessages(input any) ([]map[string]any, error) {
 				callID, _ := item["call_id"].(string)
 				name, _ := item["name"].(string)
 				args, _ := item["arguments"].(string)
-				if args == "" {
-					args = "{}"
+				if name == "" || callID == "" || !validToolArguments(args) {
+					return nil, fmt.Errorf("invalid function call")
 				}
 				pendingTools = append(pendingTools, map[string]any{
 					"id": callID, "type": "function",
@@ -426,7 +401,8 @@ func (w *responsesWriter) pumpSSE() {
 			w.pending.WriteString(line)
 			return
 		}
-		data, ok := strings.CutPrefix(strings.TrimRight(line, "\r\n"), "data: ")
+		data, ok := strings.CutPrefix(strings.TrimRight(line, "\r\n"), "data:")
+		data = strings.TrimPrefix(data, " ")
 		if !ok || data == "" {
 			continue
 		}
@@ -479,9 +455,13 @@ func (w *responsesWriter) writeErrorEnvelope() {
 
 func (w *responsesWriter) writeNonStreamJSON() {
 	out, ok := openaiRespToResponses(w.body.Bytes())
+	if ok && w.st.model != "" {
+		out, _ = publicResponse(out, w.st.model)
+	}
 	h := w.ResponseWriter.Header()
 	h.Set("Content-Type", "application/json")
 	if !ok {
+		w.st.failed = true
 		errBody, _ := json.Marshal(gin.H{"error": gin.H{
 			"type": "api_error", "message": "upstream returned an unparseable response", "code": nil, "param": nil}})
 		h.Set("Content-Length", strconv.Itoa(len(errBody)))
@@ -503,6 +483,7 @@ func openaiRespToResponses(raw []byte) ([]byte, bool) {
 		Choices []struct {
 			Message struct {
 				Content          string `json:"content"`
+				Refusal          string `json:"refusal"`
 				ReasoningContent string `json:"reasoning_content"` // 思考内容（批 A 保真闭环）
 				ToolCalls        []struct {
 					ID       string `json:"id"`
@@ -525,7 +506,7 @@ func openaiRespToResponses(raw []byte) ([]byte, bool) {
 			} `json:"completion_tokens_details"`
 		} `json:"usage"`
 	}
-	if json.Unmarshal(raw, &resp) != nil || len(resp.Choices) == 0 {
+	if json.Unmarshal(raw, &resp) != nil || len(resp.Choices) != 1 {
 		return nil, false
 	}
 	ch := resp.Choices[0]
@@ -545,10 +526,13 @@ func openaiRespToResponses(raw []byte) ([]byte, bool) {
 			"content": []any{map[string]any{"type": "output_text", "text": ch.Message.Content, "annotations": []any{}}},
 		})
 	}
+	if ch.Message.Refusal != "" {
+		output = append(output, gin.H{"type": "message", "id": "msg_" + idgen.NewULID(), "status": "completed", "role": "assistant", "content": []any{gin.H{"type": "refusal", "refusal": ch.Message.Refusal}}})
+	}
 	for _, tc := range ch.Message.ToolCalls {
 		args := tc.Function.Arguments
-		if args == "" {
-			args = "{}"
+		if tc.ID == "" || tc.Function.Name == "" || !validToolArguments(args) {
+			return nil, false
 		}
 		output = append(output, map[string]any{
 			"type": "function_call", "id": "fc_" + idgen.NewULID(), "status": "completed",
@@ -556,6 +540,9 @@ func openaiRespToResponses(raw []byte) ([]byte, bool) {
 		})
 	}
 	status, incompleteDetails := responsesStatusFor(ch.FinishReason)
+	if status == "completed" && len(output) == 0 {
+		return nil, false
+	}
 	out := map[string]any{
 		"id": respID, "object": "response", "created_at": resp.Created,
 		"status": status, "model": resp.Model,
@@ -600,11 +587,9 @@ type responsesSSE struct {
 	model    string
 	created0 int64
 
-	// message 块
-	msgOpen  bool
-	msgID    string
-	msgIndex int
-	text     strings.Builder
+	parts     map[string]*responseBridgePart
+	partOrder []*responseBridgePart
+	failed    bool
 
 	// 工具调用：OpenAI tool index → 状态
 	toolItems map[int]*respToolItem
@@ -652,6 +637,7 @@ func (s *responsesSSE) handleChunk(w sseFlusher, data string) {
 		Choices []struct {
 			Delta struct {
 				Content          string `json:"content"`
+				Refusal          string `json:"refusal"`
 				ReasoningContent string `json:"reasoning_content"` // 思考增量（批 A 保真闭环）
 				ToolCalls        []struct {
 					Index    int    `json:"index"`
@@ -681,7 +667,7 @@ func (s *responsesSSE) handleChunk(w sseFlusher, data string) {
 	if ck.ID != "" && s.id == "" {
 		s.id = "resp_" + strings.TrimPrefix(ck.ID, "chatcmpl-")
 	}
-	if ck.Model != "" {
+	if ck.Model != "" && s.model == "" {
 		s.model = ck.Model
 	}
 	if ck.Created > 0 {
@@ -705,14 +691,9 @@ func (s *responsesSSE) handleChunk(w sseFlusher, data string) {
 		}
 	}
 	for _, choice := range ck.Choices {
-		// 思考增量还原（批 A 保真闭环）：拼进可见文本流（流式 reasoning summary item 序列复杂，
-		// 降级为可见文本保证不丢；非流路径用标准 reasoning item）。
-		if choice.Delta.ReasoningContent != "" {
-			s.appendText(w, choice.Delta.ReasoningContent)
-		}
-		if choice.Delta.Content != "" {
-			s.appendText(w, choice.Delta.Content)
-		}
+		s.appendPart(w, "summary_text", choice.Delta.ReasoningContent)
+		s.appendPart(w, "output_text", choice.Delta.Content)
+		s.appendPart(w, "refusal", choice.Delta.Refusal)
 		for _, tc := range choice.Delta.ToolCalls {
 			s.appendToolCall(w, tc.Index, tc.ID, tc.Function.Name, tc.Function.Arguments)
 		}
@@ -737,30 +718,6 @@ func (s *responsesSSE) emitCreated(w sseFlusher) {
 	writeResponsesEvent(w, "response.in_progress", map[string]any{
 		"type": "response.in_progress", "sequence_number": s.nextSeq(),
 		"response": map[string]any{"id": s.respID(), "object": "response", "status": "in_progress", "model": s.model},
-	})
-}
-
-// appendText：文本增量 → 首次开 message item + content_part，随后 output_text.delta。
-func (s *responsesSSE) appendText(w sseFlusher, delta string) {
-	if !s.msgOpen {
-		s.msgOpen = true
-		s.msgID = "msg_" + idgen.NewULID()
-		s.msgIndex = s.nextIndex
-		s.nextIndex++
-		writeResponsesEvent(w, "response.output_item.added", map[string]any{
-			"type": "response.output_item.added", "sequence_number": s.nextSeq(), "output_index": s.msgIndex,
-			"item": map[string]any{"type": "message", "id": s.msgID, "status": "in_progress", "role": "assistant", "content": []any{}},
-		})
-		writeResponsesEvent(w, "response.content_part.added", map[string]any{
-			"type": "response.content_part.added", "sequence_number": s.nextSeq(),
-			"item_id": s.msgID, "output_index": s.msgIndex, "content_index": 0,
-			"part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
-		})
-	}
-	s.text.WriteString(delta)
-	writeResponsesEvent(w, "response.output_text.delta", map[string]any{
-		"type": "response.output_text.delta", "sequence_number": s.nextSeq(),
-		"item_id": s.msgID, "output_index": s.msgIndex, "content_index": 0, "delta": delta,
 	})
 }
 
@@ -799,37 +756,25 @@ func (s *responsesSSE) finishStream(w sseFlusher) {
 	if s.stopped {
 		return
 	}
-	if !s.created {
-		s.emitCreated(w) // 空流兜底：至少发 created，客户端才认这是一个响应
+	if !s.created || s.finish == "" || s.nextIndex == 0 {
+		s.emitError(w, "upstream response missing terminal data")
+		return
 	}
-	output := make([]any, 0, 2)
-	// 闭合 message 块
-	if s.msgOpen {
-		full := s.text.String()
-		writeResponsesEvent(w, "response.output_text.done", map[string]any{
-			"type": "response.output_text.done", "sequence_number": s.nextSeq(),
-			"item_id": s.msgID, "output_index": s.msgIndex, "content_index": 0, "text": full,
-		})
-		writeResponsesEvent(w, "response.content_part.done", map[string]any{
-			"type": "response.content_part.done", "sequence_number": s.nextSeq(),
-			"item_id": s.msgID, "output_index": s.msgIndex, "content_index": 0,
-			"part": map[string]any{"type": "output_text", "text": full, "annotations": []any{}},
-		})
-		msgItem := map[string]any{"type": "message", "id": s.msgID, "status": "completed", "role": "assistant",
-			"content": []any{map[string]any{"type": "output_text", "text": full, "annotations": []any{}}}}
-		writeResponsesEvent(w, "response.output_item.done", map[string]any{
-			"type": "response.output_item.done", "sequence_number": s.nextSeq(),
-			"output_index": s.msgIndex, "item": msgItem,
-		})
-		output = append(output, msgItem)
+	for _, it := range s.toolItems {
+		if it.callID == "" || it.name == "" || !validToolArguments(it.args.String()) {
+			s.emitError(w, "incomplete tool arguments")
+			return
+		}
+	}
+	output := make([]any, s.nextIndex)
+	for _, p := range s.partOrder {
+		output[p.index] = s.finishPart(w, p)
 	}
 	// 闭合各 function_call 块（按首见顺序）
 	for _, idx := range s.toolOrder {
 		it := s.toolItems[idx]
 		args := it.args.String()
-		if args == "" {
-			args = "{}"
-		}
+
 		writeResponsesEvent(w, "response.function_call_arguments.done", map[string]any{
 			"type": "response.function_call_arguments.done", "sequence_number": s.nextSeq(),
 			"item_id": it.id, "output_index": it.itemIndex, "arguments": args,
@@ -840,7 +785,7 @@ func (s *responsesSSE) finishStream(w sseFlusher) {
 			"type": "response.output_item.done", "sequence_number": s.nextSeq(),
 			"output_index": it.itemIndex, "item": fcItem,
 		})
-		output = append(output, fcItem)
+		output[it.itemIndex] = fcItem
 	}
 	inputTokens := s.inTok
 	// length/content_filter 终态 → 发 response.incomplete（而非 completed）+ incomplete_details（协议正确性）。
@@ -865,6 +810,7 @@ func (s *responsesSSE) finishStream(w sseFlusher) {
 
 // emitError：流中途上游错误 → response.failed（或流未开始时的 error 事件），标记 stopped。
 func (s *responsesSSE) emitError(w sseFlusher, msg string) {
+	s.failed = true
 	if s.stopped {
 		return
 	}

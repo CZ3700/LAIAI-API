@@ -28,6 +28,10 @@ type RelayMode string
 
 const (
 	ModeChat                RelayMode = "chat"
+	ModeResponses           RelayMode = "responses"
+	ModeResponsesCompact    RelayMode = "responses.compact"
+	ModeResponsesWS         RelayMode = "responses.ws"
+	ModeArkResponses        RelayMode = "ark.responses"
 	ModeEmbeddings          RelayMode = "embeddings"
 	ModeRerank              RelayMode = "rerank"
 	ModeImagesGenerations   RelayMode = "images_generations"
@@ -119,6 +123,17 @@ func modeUpstreamSpec(ch *Channel, mode RelayMode, upModel string) (upstreamSpec
 // ConverterNone 的兜底 adapter，URL 形态由 adapter 身份决定，不回查渠道 provider）。
 func formatModeSpec(format string, ch *Channel, mode RelayMode, upModel string) (upstreamSpec, error) {
 	base := strings.TrimRight(ch.BaseURL, "/")
+	switch mode {
+	case ModeResponses, ModeResponsesCompact, ModeResponsesWS, ModeArkResponses:
+		if mode == ModeArkResponses && format != "volcengine" || mode != ModeArkResponses && format != "openai" && format != "openai-responses" {
+			return upstreamSpec{}, modeUnsupportedErr(mode)
+		}
+		path := "/responses"
+		if mode == ModeResponsesCompact {
+			path += "/compact"
+		}
+		return upstreamSpec{URL: base + path, AuthHeader: "Authorization", AuthPrefix: "Bearer "}, nil
+	}
 	switch format {
 	case "anthropic", "gemini":
 		// chat 由各自 adapter 原生转换（不经本表）；非 chat 无 OpenAI 兼容端点。

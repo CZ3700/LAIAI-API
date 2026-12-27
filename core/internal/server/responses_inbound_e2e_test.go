@@ -102,7 +102,6 @@ func TestResponsesInboundIngressConversion(t *testing.T) {
 		},
 		"tools": []map[string]any{
 			{"type": "function", "name": "get_weather", "description": "w", "parameters": map[string]any{"type": "object"}},
-			{"type": "web_search_preview"}, // 托管工具 → 应被丢弃
 		},
 		"tool_choice":       map[string]any{"type": "function", "name": "get_weather"},
 		"max_output_tokens": 100,
@@ -127,10 +126,10 @@ func TestResponsesInboundIngressConversion(t *testing.T) {
 	if m3 := msgs[3].(map[string]any); m3["role"] != "tool" || m3["tool_call_id"] != "call_1" || m3["content"] != "sunny" {
 		t.Fatalf("tool result msg = %v", m3)
 	}
-	// tools：扁平 function → chat 嵌套；web_search_preview 丢弃（只剩 1 个）
+	// tools：保留唯一的函数工具。混合工具由 TestP03NativeJSON / TestP03NoSilentManagedTool 单独验证。
 	tools := got["tools"].([]any)
 	if len(tools) != 1 {
-		t.Fatalf("tools = %v, want 1 (managed tool dropped)", tools)
+		t.Fatalf("tools = %v, want 1 function", tools)
 	}
 	fn := tools[0].(map[string]any)["function"].(map[string]any)
 	if fn["name"] != "get_weather" {

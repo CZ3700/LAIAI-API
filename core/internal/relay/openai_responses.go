@@ -54,7 +54,7 @@ func chatToResponsesRequest(req map[string]any, stream bool) map[string]any {
 	if maxOut > 0 {
 		out["max_output_tokens"] = maxOut
 	}
-	for _, k := range []string{"temperature", "top_p"} {
+	for _, k := range []string{"temperature", "top_p", "parallel_tool_calls", "service_tier", "metadata", "user"} {
 		if v, ok := req[k]; ok {
 			out[k] = v
 		}
@@ -140,6 +140,9 @@ func chatToResponsesRequest(req map[string]any, stream bool) map[string]any {
 				continue
 			}
 			flat := map[string]any{"type": "function", "name": fn["name"]}
+			if v, ok := fn["strict"]; ok {
+				flat["strict"] = v
+			}
 			if d, ok := fn["description"]; ok {
 				flat["description"] = d
 			}

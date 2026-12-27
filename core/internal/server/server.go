@@ -195,9 +195,9 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		_ = r.SetTrustedProxies(nil)
 	}
 
-	// relay 实例先建（admin 渠道测试与 gateway 数据面共用）；worker-only 角色无需实例化
+	// relay 实例先建（admin 渠道测试与 gateway 数据面共用）；worker 仅用其恢复后台 Responses，不挂载数据面
 	var rl *relay.Relay
-	if opts.Keyring != nil && (servesGateway || servesAdmin) {
+	if opts.Keyring != nil && (servesGateway || servesAdmin || role == "worker") {
 		rl = relay.New(db, opts.Keyring, opts.Recorder, log.With("component", "relay"))
 		rl.ConfigureConcurrency(opts.ChannelMaxConcurrent)
 		rl.ConfigureTimeouts(opts.StreamMaxDuration, opts.UpstreamFirstByteTimeout, opts.StreamChunkIdleTimeout)
@@ -448,9 +448,13 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		rg.POST("/v1beta/models/*action", rl.HandleGeminiNative)
 		rg.POST("/v1/interactions", rl.HandleGeminiNative)
 		rg.POST("/v1beta/interactions", rl.HandleGeminiNative)
-		// OpenAI Responses 原生入站（Responses SDK / Codex 把 base 指到本网关即用任意 chat 上游）：
-		// ingress 转 OpenAI canonical → 复用未改动 HandleChatCompletions → egress 转回 Responses 形态（§3.2）。
+		// 按实际终端和动作分流，原生与兼容路径共用治理。
+		rg.GET("/v1/capabilities", rl.HandleCapabilities)
+		rg.GET("/v1/responses", rl.HandleResponsesWS)
 		rg.POST("/v1/responses", rl.HandleResponses)
+		rg.GET("/v1/responses/:id", rl.HandleResponseLookup)
+		rg.POST("/v1/responses/:id/cancel", rl.HandleResponseLookup)
+		rg.POST("/v1/responses/compact", rl.HandleResponsesCompact)
 		rg.POST("/v1/embeddings", rl.HandleEmbeddings)
 		rg.POST("/compatible-mode/v1/embeddings", rl.HandleEmbeddings)
 		rg.POST("/v1/rerank", rl.HandleRerank) // 重排序（WS-1，RAG；Jina/SiliconFlow/Cohere/Qwen）
