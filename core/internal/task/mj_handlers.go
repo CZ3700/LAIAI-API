@@ -33,6 +33,9 @@ func mjResp(c *gin.Context, code int, description, result string) {
 
 // authKeyMJ：mj-api-secret 头优先（方言标准），回退 Bearer。
 func (s *Service) authKeyMJ(c *gin.Context) (*identity.APIKey, bool) {
+	if relay.VendorFamily(c.Request.Context()) == "" {
+		c.Request = c.Request.WithContext(relay.WithVendorIngress(c.Request.Context(), "midjourney", "midjourney"))
+	}
 	if secret := c.GetHeader("mj-api-secret"); secret != "" {
 		return s.authRawKey(c, secret)
 	}
@@ -54,12 +57,31 @@ func (s *Service) HandleMJSubmit(c *gin.Context) {
 	if !s.checkFeature(c, key, true) {
 		return
 	}
-	var params map[string]any
-	if err := c.ShouldBindJSON(&params); err != nil {
+	params, err := readJSONBodyMap(c)
+	if err != nil {
+		if _, large := errors.AsType[*http.MaxBytesError](err); large {
+			nativeBodyError(c, err)
+			return
+		}
 		mjResp(c, 4, "request body must be a json object", "")
 		return
 	}
-	model := mjModelPrefix + action
+	parentID := strField(params, "taskId")
+	for field := range params {
+		if field != "taskId" && strings.EqualFold(strings.ReplaceAll(field, "_", ""), "taskid") {
+			mjResp(c, 4, "invalid taskId", "")
+			return
+		}
+	}
+	if _, specified := params["taskId"]; specified && parentID == "" || parentID == "" && (action == "change" || action == "modal") {
+		mjResp(c, 4, "invalid taskId", "")
+		return
+	}
+	s.submitMJ(c, key, SubmitInput{Action: action, Model: mjModelPrefix + action, Params: params, ParentID: parentID})
+}
+
+func (s *Service) submitMJ(c *gin.Context, key *identity.APIKey, in SubmitInput) {
+	model := in.Model
 	if s.Gate == nil {
 		s.Log.Error("task admission gate not wired — refusing request")
 		mjResp(c, 4, "server misconfigured", "")
@@ -69,30 +91,17 @@ func (s *Service) HandleMJSubmit(c *gin.Context) {
 		mjResp(c, 4, msg, "")
 		return
 	}
-	// change/modal 引用既有任务：客户端带的是平台 task id，换成上游 MJ id 再透传
-	// （org 隔离谓词内查询——不能拿别家 org 的任务续操作，红线 6）。
-	// 同时钉回原任务渠道（对抗 review CONFIRMED）：上游任务 id 是单个 mjproxy 网关本地的，
-	// 多渠道部署下独立选路会把续操作投给不持有该任务的网关。
-	var pinChannel, pinConfig, pinCred uint64
-	var parent *Task
-	var parentID string
-	if tid, ok := params["taskId"].(string); ok && tid != "" {
-		ref, err := s.getForKey(c.Request.Context(), key, tid, false)
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			denyUnavailable(c)
+	if in.ParentID != "" {
+		if err := s.pinMJReference(c, key, &in); err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				mjResp(c, 4, "referenced task not found", "")
+			} else {
+				denyUnavailable(c)
+			}
 			return
 		}
-		if err != nil || ref.Provider != "midjourney" || ref.UpstreamTaskID == "" {
-			mjResp(c, 4, "referenced task not found", "")
-			return
-		}
-		params["taskId"] = ref.UpstreamTaskID
-		pinChannel, pinConfig, pinCred = ref.ChannelID, ref.ChannelConfigID, ref.CredentialID
-		parent, parentID = ref, ref.TaskID
 	}
-	t, err := s.submitHTTP(c, key, SubmitInput{
-		Model: model, Params: params, Action: action, parent: parent, ParentID: parentID, PinChannelID: pinChannel, PinChannelConfigID: pinConfig, PinCredentialID: pinCred,
-	})
+	t, err := s.submitHTTP(c, key, in)
 	var rejected *UpstreamRejectedError
 	switch {
 	case errors.Is(err, errIdempotencyDisabled), errors.Is(err, errIdempotencyConflict), errors.Is(err, errRemoteConflict), errors.Is(err, errUnavailable):
@@ -111,12 +120,29 @@ func (s *Service) HandleMJSubmit(c *gin.Context) {
 		s.Log.Error("mj submit failed", "err", summarizeSubmitErr(err))
 		mjResp(c, 4, "submit failed", "")
 	default:
+		if t.isMJUpload() && t.Status == StatusSucceeded {
+			items := make([]string, 0, len(t.Artifacts))
+			for _, a := range t.Artifacts {
+				items = append(items, a.URL)
+			}
+			if t.hideArtifacts || len(items) == 0 {
+				denyUnavailable(c)
+				return
+			}
+			c.JSON(200, gin.H{"code": 1, "description": "上传成功", "taskId": t.TaskID, "result": items})
+			return
+		}
 		// code=1 acknowledges the local task ID clients need to poll. It
 		// cannot also claim provider acceptance when the POST outcome is unknown.
 		description := "提交成功"
 		switch t.Phase {
 		case phaseConfirming, phaseDispatching, phaseReserved:
 			description = "提交确认中"
+			if in.creativeVersion != "" {
+				c.Header("Retry-After", "5")
+				c.JSON(202, taskToOfficialView(t).WithState(gin.H{"code": 22, "description": description, "result": t.TaskID}))
+				return
+			}
 		case phaseCancelPending:
 			description = "取消确认中"
 		case phaseTerminal:
@@ -144,7 +170,7 @@ func (s *Service) HandleMJFetch(c *gin.Context) {
 		taskErr(c, http.StatusForbidden, "this api key is not allowed from your ip address")
 		return
 	}
-	t, err := s.getForKey(c.Request.Context(), key, c.Param("id"), true) // org 隔离谓词（红线 6）
+	t, err := s.getMJForKey(c, key, c.Param("id"), true) // org 隔离谓词（红线 6）
 	if err != nil {
 		taskLookupError(c, err)
 		return
@@ -160,6 +186,17 @@ func (s *Service) HandleMJFetch(c *gin.Context) {
 				return
 			}
 		}
+		if t.Status == StatusSucceeded && expectedKind(t) == "image" && !t.hideArtifacts {
+			_, a, err := s.loadArtifact(c.Request.Context(), t, 1)
+			if err != nil {
+				denyUnavailable(c)
+				return
+			}
+			if buttons := mjPublicButtons(t, a); len(buttons) > 0 {
+				shape["buttons"] = buttons
+			}
+		}
+		c.Header("Cache-Control", "private, no-store")
 		c.JSON(200, shape)
 		return
 	}
@@ -219,7 +256,7 @@ func (s *Service) mjProxyFetch(c *gin.Context, t *Task) ([]byte, bool) {
 	}
 	obj["id"] = t.TaskID // 对外恒平台 id（客户端拿它继续 change/modal，绝不泄上游 id 命名域）
 	for field := range obj {
-		if strings.EqualFold(field, "id") || strings.EqualFold(field, "task_id") {
+		if strings.EqualFold(field, "id") || strings.EqualFold(field, "task_id") || strings.EqualFold(field, "taskId") {
 			obj[field] = t.TaskID
 		}
 	}
@@ -244,6 +281,18 @@ func mjTaskShape(t *Task) map[string]any {
 		"id": t.TaskID, "status": status, "progress": progress,
 		"imageUrl": t.ResultURL, "failReason": t.FailReason,
 		"submitTime": t.SubmittedAt.UnixMilli(),
+	}
+	if t.WorkflowVersion == 2 && t.FailReason != "" {
+		shape["failReason"] = "task failed"
+	}
+	if t.Action == "video" {
+		delete(shape, "imageUrl")
+		var videos []gin.H
+		for _, v := range taskToOfficialView(t).Results {
+			videos = append(videos, gin.H{"url": v.URL})
+		}
+		shape["videoUrl"] = t.ResultURL
+		shape["videoUrls"] = videos
 	}
 	if t.FinishedAt != nil {
 		shape["finishTime"] = t.FinishedAt.UnixMilli()
@@ -273,7 +322,7 @@ func (s *Service) HandleMJList(c *gin.Context) {
 	}
 	out := make([]map[string]any, 0, len(req.IDs))
 	for _, id := range req.IDs {
-		t, err := s.getForKey(c.Request.Context(), key, id, true)
+		t, err := s.getMJForKey(c, key, id, true)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			continue
 		}
@@ -299,7 +348,7 @@ func (s *Service) HandleMJImage(c *gin.Context) {
 		taskErr(c, http.StatusForbidden, "this api key is not allowed from your ip address")
 		return
 	}
-	t, err := s.getForKey(c.Request.Context(), key, c.Param("id"), true)
+	t, err := s.getMJForKey(c, key, c.Param("id"), true)
 	if err != nil {
 		taskLookupError(c, err)
 		return

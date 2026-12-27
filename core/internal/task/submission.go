@@ -78,6 +78,9 @@ func submissionHash(in SubmitInput) (string, error) {
 	// aliases of a generic create have no additional action component.
 	path := strings.TrimPrefix(in.InboundPath, "/v1/")
 	route := ""
+	if in.creativeVersion == "mjproxy-v1" {
+		route = in.InboundPath
+	}
 	for _, prefix := range []string{"video_generation", "videos/text2video", "videos/image2video", "/api/v1/tools/", "/ent/v2/", "text-to-video/", "image-to-video/", "omni-video/"} {
 		if strings.HasPrefix(strings.TrimPrefix(path, "/"), strings.TrimPrefix(prefix, "/")) {
 			route = strings.TrimPrefix(path, "/")
@@ -878,6 +881,10 @@ func (s *Service) dispatchCreate(ctx context.Context, t *Task, ch *relay.Channel
 		slot.outcome(nil, err)
 		out, e := s.unconfirmed(t, "acceptance_unknown", "")
 		return out, e, false
+	}
+	if mj, ok := ad.(midjourneyTask); ok && mj.uploads > 0 {
+		out, err := s.finishMJUpload(slot, t, resp, mj.uploads)
+		return out, err, false
 	}
 	if _, ok := ad.(sunoTask); ok && relay.VendorFamily(ctx) == "sunoapi" {
 		ad = sunoTask{ack: &t.nativeAck}

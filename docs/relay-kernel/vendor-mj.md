@@ -14,3 +14,33 @@
 - `POST /suno/submit/:action` 接受 MUSIC 或 LYRICS，大小写不敏感。自动选择 `suno_music` 或 `suno_lyrics`，固定大写出站。两者都接受 `prompt` 和布尔 `make_instrumental`，未指定时取 false。MUSIC 也接受 `gpt_description_prompt`、`title`、`tags`、`negative_tags`、`mv`，缺省版本为 `chirp-v3-0`。必须提供非空文本。拒绝客户指定模型、远端引用、回调地址和未知字段。
 - `GET /suno/fetch/:task_id` 和 `POST /suno/fetch` 使用平台任务号。批查的 `ids` 最多 30 项，忽略不可见项。查询只读本地任务与产物。文本与标题来自加密产物。音频与封面只呈现平台路径，保留主副顺序，普通响应没有上游任务号或片段 ID。
 - 使用 `suno` 渠道，沿用原任务的功能权限和按次估价。每个任务只计一次，沿用原有 `per_call_usd`、Suno 约定的每百万输出单价折算或 requests 规则。没有按片段新设价格。提交消息只回显明确的成功短语，重放可能为空。无法证明接收的 POST 返回 202 和平台任务号，不重发。
+
+## Midjourney-proxy
+
+仅支持 `/mj`、`/fast/mj`、`/relax/mj`、`/turbo/mj`。以下均为后缀。带速度的路径提交、后台查询和取种子时向原渠道发送相同前缀。幂等键不能跨速度复用。撤下 `midjourney` 后仅保留旧的无速度入口，旧的未知动作仍按原方言返回业务错误。
+
+| 方法和后缀 | 模型或读取范围 |
+| --- | --- |
+| POST `/submit/imagine`、`/submit/blend`、`/submit/describe`、`/submit/shorten` | 原 `mj_imagine`、`mj_blend`、`mj_describe`、`mj_shorten`。描述和缩写读取文本产物 |
+| POST `/submit/change`、`/submit/modal` | 原 `mj_change`、`mj_modal`。只接受本地成功图片任务的 `taskId` |
+| POST `/submit/simple-change` | `content` 为平台任务号、空格和命令。U1 至 U4、V1 至 V4、R 分别用 `mj_upscale`、`mj_variation`、`mj_reroll` |
+| POST `/submit/action` | `taskId` 和本地查询返回的 `customId` 必须匹配。上述三种模型外还支持 `mj_low_variation`、`mj_high_variation`、`mj_pan`、`mj_zoom`、`mj_custom_zoom`、`mj_inpaint`。只回送父任务授权的唯一原始按钮 |
+| POST `/submit/edits` | `mj_edits` 需要 `prompt` 及 `base64` 或 `taskId` 之一，可带 `maskBase64` |
+| POST `/submit/video` | `mj_video` 需要成功图片的 `taskId` 和视频权限。可带 `motion`、`index`、`loop`、`prompt`。只用视频产物确认成功 |
+| POST `/insight-face/swap` | `swap_face` 需要 `sourceBase64` 和 `targetBase64` |
+| POST `/submit/upload-discord-images` | `mj_upload` 收到 `base64Array`。仅接收同步返回且数量与输入一致的 URL 数组。返回平台 `taskId` 和本平台受鉴权保护的产物路径 |
+| GET `/task/:id/fetch`、POST `/task/list-by-condition` | 单查和批查平台任务号。批查最多 30 个。v2 读取本地产物，不为列表发起上游请求 |
+| GET `/task/:id/image-seed`、GET `/image/:id` | 读取原任务数字种子、图片。种子使用原任务渠道凭据。图片走受控下载客户端，拒绝过大响应，不将客户或渠道凭据交给文件服务 |
+
+仅使用 `midjourney` 渠道。新动作沿用 `per_call_usd` 或按请求的计费规则。每次提交计一次，不按输出个数新增收费，也不根据模式自动改价。批查、单查、种子和下载不新建付费任务。原始按钮只存于加密产物。无原始按钮、非成功父任务、跨组织、跨密钥、跨模式和凭据变更均不能派生。暂不支持用等待交互中的任务作为 modal 来源。
+
+新增入口拒绝自定义取址、未支持字段和跨厂商转发。请求体上限为 10 MiB，新动作上传字段按严格 Base64 验证，单项解码后最多 4 MiB。数组最多 5 项，blend 至少 2 项。同步上传及种子响应最多 64 KiB，MJ 图片下载最多 16 MiB。同步上传没有厂商任务号，确认、加密产物、扣款和终态在同一事务提交。部分回执、不可判定的失败和不合规地址保持待确认，绝不重投。明确的参数拒绝释放冻结。待确认任务仍占渠道并发。相同幂等键只重放已有平台结果。
+
+## 本地复验
+
+使用项目测试专用 PostgreSQL 及本机 Caddy。测试只用回环 HTTP 夹具、占位文本、合成标识和无效域名，不生成或下载真实媒体。
+
+```sh
+LAIAI_TEST_CADDY=1 go test -tags=sonic -count=1 -race ./core/internal/task ./core/internal/server -run '^Test(E05MJ|E05Suno|MJ|Suno|M03MJ|M06)'
+make vet
+```

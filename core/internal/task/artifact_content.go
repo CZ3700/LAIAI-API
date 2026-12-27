@@ -313,6 +313,9 @@ func (s *Service) serveArtifact(c *gin.Context, t *Task, ordinal int) {
 		taskErr(c, 502, "content unavailable, retry later")
 		return
 	}
+	if t.Provider == "midjourney" && a.Kind == "image" && !boundedMJImage(c, resp) {
+		return
+	}
 	for _, key := range []string{"ETag", "Last-Modified", "Accept-Ranges"} {
 		if v := resp.Header.Get(key); v != "" {
 			c.Header(key, v)

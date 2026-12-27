@@ -14,7 +14,7 @@ func mediaClass(c *gin.Context) string {
 		return "poll"
 	}
 	path := c.FullPath()
-	if strings.HasPrefix(path, "/v2/query/") || strings.HasPrefix(path, "/mj/task/") || path == "/suno/fetch" {
+	if strings.HasPrefix(path, "/v2/query/") || strings.HasSuffix(path, "/mj/task/list-by-condition") || path == "/suno/fetch" {
 		return "poll"
 	}
 	return "media"
@@ -52,8 +52,11 @@ func invocationIngress(c *gin.Context, class string) bool {
 	if c.Request.Method != http.MethodPost {
 		return class == "ws"
 	}
+	if strings.HasSuffix(c.FullPath(), "/mj/task/list-by-condition") {
+		return false
+	}
 	switch c.FullPath() {
-	case "/v1/responses/:id/cancel", "/mj/task/list-by-condition", "/suno/fetch", "/api", "/v1/plugin/:rid/assets":
+	case "/v1/responses/:id/cancel", "/suno/fetch", "/api", "/v1/plugin/:rid/assets":
 		return false
 	}
 	return true

@@ -402,6 +402,20 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if err != nil {
 		return nil, err
 	}
+	if in.creativeVersion == "mjproxy-v1" {
+		if _, ok := ad.(midjourneyTask); !ok {
+			return nil, errUnsupportedAction
+		}
+		mj := midjourneyTask{mode: mjMode(in.InboundPath), native: true}
+		if in.Action == "upload-discord-images" {
+			items, _ := in.Params["base64Array"].([]any)
+			mj.uploads = len(items)
+			if mj.uploads == 0 || mj.uploads > 5 {
+				return nil, errUnsupportedAction
+			}
+		}
+		ad = mj
+	}
 	if in.creativeVersion != "" && fwd != nil {
 		// This ingress only accepts the built-in adapter's fixed operation,
 		// never an operator path, second stage or callback substitution.
@@ -550,6 +564,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		}
 	}
 	modality := ModalityForProvider(ch.Provider)
+	if in.creativeVersion == "mjproxy-v1" && in.Action == "video" {
+		modality = "video"
+	}
 	var cascadeMeta *cascadeTaskMeta
 	if cascadeState != nil {
 		cascadeMeta = cascadeState.Meta

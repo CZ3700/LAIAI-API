@@ -215,6 +215,9 @@ func (s *Service) readRemote(ctx context.Context, t *Task) (QueryResult, time.Du
 	if err != nil {
 		return QueryResult{}, 0, "adapter_unavailable"
 	}
+	if _, ok := ad.(midjourneyTask); ok {
+		ad = midjourneyTask{mode: mjMode(parseTaskRequestMeta(t.RequestMetaJSON).InboundPath)}
+	}
 	req, err := buildTaskQueryRequest(ctx, ad, ch, fwd, credential, t.UpstreamTaskID)
 	if err != nil {
 		return QueryResult{}, 0, "query_invalid"

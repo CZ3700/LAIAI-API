@@ -21,7 +21,7 @@ func ParseVendorIngress(raw string) (VendorIngress, error) {
 	for _, entry := range strings.Split(raw, ",") {
 		family := strings.TrimSpace(entry)
 		switch family {
-		case "doubao", "vidu", "hailuo", "kling", "alibaba", "sunoapi":
+		case "doubao", "vidu", "hailuo", "kling", "alibaba", "sunoapi", "midjourney":
 			enabled[family] = true
 		default:
 			return nil, fmt.Errorf("unknown vendor ingress %q", family)
