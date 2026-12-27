@@ -35,3 +35,13 @@ func TestE05SunoReceiptIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestM04SunoConfirmedCancellation(t *testing.T) {
+	for _, state := range []string{"cancel", "CANCELED", "CANCELLED"} {
+		raw := `{"data":[{"task_id":"job","status":"` + state + `","fail_reason":"cancel requested"}]}`
+		result, err := parseTaskQuery(sunoTask{}, fixtureResp(200, raw), "job")
+		if err != nil || result.Status != StatusFailed || result.normalized().Status != StatusCancelled {
+			t.Fatalf("%s: %+v %v", state, result, err)
+		}
+	}
+}

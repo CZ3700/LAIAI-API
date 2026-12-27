@@ -127,7 +127,7 @@ func (a sunoTask) ParseSubmit(resp *http.Response) (string, error) {
 		}
 		return "", fmt.Errorf("suno: submit failed upstream (code=%s)", parsed.Code)
 	}
-	if !successStatus || !validRemoteID(parsed.Data) || !consistent || status == StatusFailed ||
+	if !successStatus || !validRemoteID(parsed.Data) || !consistent || status == StatusFailed || status == StatusCancelled ||
 		parsed.FailReason != "" || parsed.CamelReason != "" || parsed.Status != "" && status == "" {
 		return "", ErrMissingUpstreamTaskID
 	}
@@ -160,7 +160,9 @@ func sunoNormalizeStatus(s string) string {
 		return StatusRunning
 	case "success", "complete":
 		return StatusSucceeded
-	case "failure", "failed", "error", "cancel", "cancelled", "canceled":
+	case "cancel", "cancelled", "canceled":
+		return StatusCancelled
+	case "failure", "failed", "error":
 		return StatusFailed
 	default:
 		return ""
@@ -314,6 +316,12 @@ func (sunoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, 
 		}
 	}
 	out := QueryResult{FailReason: item.FailReason}
+	if sunoNormalizeStatus(item.Status) == StatusCancelled {
+		// Existing legacy readers expect a failed task, while the workflow
+		// tracks a confirmed vendor cancellation as its own terminal state.
+		out.Status, out.ProviderCancelled = StatusFailed, true
+		return out, nil
+	}
 	// 未终态但已有失败原因时沿用原有失败判定。成功与失败证据冲突时继续确认。
 	if item.FailReason != "" {
 		if sunoNormalizeStatus(item.Status) == StatusSucceeded {
