@@ -31,15 +31,21 @@ func canSendAgain(g retryGate) bool {
 		g.waitMs >= 0 && g.minWorkMs > 0 && g.leftMs > g.waitMs && g.leftMs-g.waitMs >= g.minWorkMs
 }
 
+// Body diagnostics and replay decisions have different consumers. A numeric
+// diagnostic code must never mask a typed request error in another field.
+func terminalClientCode(code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "context_length_exceeded", "max_tokens_exceeded", "invalid_request_error", "invalid_argument", "content_filter", "content_policy_violation", "prompt_too_long", "request_too_large":
+		return true
+	}
+	return false
+}
+
 // A disconnect after upload is an unknown outcome even if the client has
 // received nothing. Only an explicit rejection or a confirmed pre-send
 // failure can be retried for requests with external effects.
 func policyReplay(status int, code string, sent, effects, retryable bool) bool {
-	if !retryable {
-		return false
-	}
-	switch strings.ToLower(code) {
-	case "context_length_exceeded", "max_tokens_exceeded", "invalid_request_error", "invalid_argument", "content_filter", "content_policy_violation", "prompt_too_long", "request_too_large":
+	if !retryable || terminalClientCode(code) {
 		return false
 	}
 	switch status {

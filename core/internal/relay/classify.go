@@ -29,6 +29,7 @@ func classifyUpstreamError(provider string, statusCode int, body []byte) upstrea
 	var parsed struct {
 		Error struct {
 			Type    string `json:"type"`
+			Status  string `json:"status"`
 			Code    any    `json:"code"`
 			Message string `json:"message"`
 		} `json:"error"`
@@ -40,7 +41,7 @@ func classifyUpstreamError(provider string, statusCode int, body []byte) upstrea
 	if json.Valid(body) {
 		_ = dec.Decode(&parsed)
 	}
-	errType := strings.ToLower(parsed.Error.Type)
+	errType := strings.ToLower(strings.TrimSpace(parsed.Error.Type))
 	errCode := strings.ToLower(toStr(parsed.Error.Code))
 	msg := strings.ToLower(parsed.Error.Message)
 	if msg == "" {
@@ -95,7 +96,12 @@ func classifyUpstreamError(provider string, statusCode int, body []byte) upstrea
 		errType == "billing_error" || errType == "authentication_error" ||
 		strings.Contains(msg, "credit balance is too low") || strings.Contains(msg, "insufficient balance") ||
 		strings.Contains(msg, "insufficient credit") || strings.Contains(msg, "余额不足"))
-	if errCode == "context_length_exceeded" || errCode == "invalid_argument" || strings.Contains(msg, "maximum context length") {
+	// Explicit content and validation failures supersede generic HTTP and
+	// account hints. Anthropic also uses the generic invalid_request_error
+	// type for a definitive 400 balance rejection.
+	account400 := statusCode == 400 && d.AccountRejected && errType == "invalid_request_error"
+	if terminalClientCode(errCode) || terminalClientCode(parsed.Error.Status) ||
+		(terminalClientCode(errType) && !account400) || strings.Contains(msg, "maximum context length") {
 		return upstreamDisposition{}
 	}
 	// —— 可重试性（知识库 §2.1 ShouldRetry）——

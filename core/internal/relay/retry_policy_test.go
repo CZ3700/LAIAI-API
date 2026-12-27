@@ -239,3 +239,32 @@ func TestR06ReceivingPool(t *testing.T) {
 		})
 	}
 }
+
+// Diagnostic codes are independent of replay eligibility. A provider may use
+// an HTTP number, an opaque value, or a Google status alongside the actual
+// client fault. None of those combinations authorizes a second dispatch.
+func TestR06TypedRejectionOutranksDiagnosticCode(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		again  bool
+	}{
+		{422, `{"error":{"type":"invalid_request_error","code":422}}`, false},
+		{422, `{"error":{"code":"422","type":"INVALID_REQUEST_ERROR"}}`, false},
+		{409, `{"error":{"type":"content_filter","code":"policy"}}`, false},
+		{503, `{"error":{"code":503,"status":"INVALID_ARGUMENT"}}`, false},
+		{503, `{"error":{"code":"context_length_exceeded","type":"upstream_error"}}`, false},
+		{400, `{"error":{"type":"invalid_request_error","message":"Your credit balance is too low","code":400}}`, true},
+		{400, `{"error":{"type":"content_policy_violation","code":"insufficient_quota"}}`, false},
+		{422, `{"error":{"message":"channel cannot serve this model"}}`, true},
+		{503, `{"error":{"type":"service_unavailable","code":503}}`, true},
+	} {
+		body := []byte(tc.body)
+		d := classifyUpstreamError("openai", tc.status, body)
+		var b retryBudget
+		b.reject(t.Context(), &Relay{}, &http.Response{StatusCode: tc.status}, upstreamErrorCode("", body), d, false)
+		if b.again != tc.again {
+			t.Errorf("status=%d replay=%v body=%s", tc.status, b.again, tc.body)
+		}
+	}
+}
