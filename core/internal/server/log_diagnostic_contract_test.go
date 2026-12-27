@@ -14,6 +14,7 @@ import (
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/laiai/laiai-next/core/internal/relay"
+	"github.com/laiai/laiai-next/core/internal/task"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
@@ -122,7 +123,7 @@ func TestE08LegacyDiagnosticGrantAndClear(t *testing.T) {
 func TestE08ProbeAtomicContent(t *testing.T) {
 	r := newMediaRig(t, "http://127.0.0.1:1", 10)
 	setCaptureBinding(t, r, 1)
-	var visibleBeforeContent bool
+	var observed, visibleBeforeContent bool
 	if err := r.db.Callback().Create().After("gorm:commit_or_rollback_transaction").Register("test:probe_visibility", func(tx *gorm.DB) {
 		row, ok := tx.Statement.Dest.(*invocation.Invocation)
 		if !ok || row.Model != "test-model" {
@@ -132,7 +133,7 @@ func TestE08ProbeAtomicContent(t *testing.T) {
 		if err := r.peer.Table("logs").Where("id=? AND request_content=''", row.ID).Count(&n).Error; err != nil {
 			t.Error(err)
 		}
-		visibleBeforeContent = n > 0
+		observed, visibleBeforeContent = true, n > 0
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -159,14 +160,155 @@ func TestE08ProbeAtomicContent(t *testing.T) {
 		if secondary != nil {
 			stored += secondary.RequestContent
 		}
-		if strings.HasPrefix(stored, "enc:v1:") != want || strings.Contains(stored, "private-") {
+		if strings.HasPrefix(stored, "enc:v1:") != want || strings.Contains(stored, "private-") ||
+			strings.HasPrefix(row.UpstreamReqContent, "enc:v1:") != want || strings.HasPrefix(row.ResponseContent, "enc:v1:") != want {
 			t.Errorf("probe capture disagrees with grant %v", want)
+		}
+		if row.BillingDetail != "billing" || !want && !strings.Contains(row.ResponseContent, `"completion_tokens":1`) {
+			t.Error("probe lost structured usage or billing")
 		}
 	}
 	probe(true)
-	if visibleBeforeContent {
-		t.Error("probe metadata published ahead of diagnostics")
+	if !observed || visibleBeforeContent {
+		t.Error("probe metadata and body were not published atomically")
 	}
 	setCaptureBinding(t, r, 0)
 	probe(false)
+}
+
+// Historical task bodies are looked up by task_id/request_id. Their separate
+// invocation_id may not equal the logs ID (see TestV1TaskLogsAllActionTypesAndDedup).
+func TestE08LegacyTaskClear(t *testing.T) {
+	r := newMediaRig(t, "http://127.0.0.1:1", 10)
+	setCaptureBinding(t, r, 1)
+	var key identity.APIKey
+	if err := r.db.Where("org_id=?", r.org).First(&key).Error; err != nil || key.UserID == nil {
+		t.Fatal("fixture key", err)
+	}
+	now := time.Now().UTC()
+	job := task.Task{TaskID: "tsk_legacy_clear", OrgID: r.org, UserID: key.UserID, APIKeyID: key.ID, Model: "test-model", Provider: "volcengine", Modality: "video", Status: task.StatusSucceeded, ResultURL: "https://cdn.invalid/delivered-output", ActualTokens: 73, FinishedAt: &now}
+	if err := r.db.Create(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	log := invocation.Invocation{OrgID: r.org, UserID: key.UserID, APIKeyID: key.ID, RequestID: job.TaskID, Model: job.Model, Modality: "video", Status: "success", StatusCode: 200}
+	other := log
+	other.RequestID, other.Modality = "log_other_request", "image"
+	for _, row := range []*invocation.Invocation{&log, &other} {
+		if err := r.db.Create(row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	body := invocation.InvocationContent{InvocationID: other.ID, RequestID: job.TaskID, BillingDetail: "legacy billing", RequestContent: captureChatBody, ResponseContent: `{"result_url":"https://cdn.invalid/legacy-task-private-marker"}`}
+	if err := r.db.Create(&body).Error; err != nil {
+		t.Fatal(err)
+	}
+	detail := func(want bool) {
+		t.Helper()
+		w, detail := r.other.do(t, "GET", "/api/v1/task_logs/"+job.TaskID+"/detail", r.token, nil)
+		usage, _ := detail["usage_content"].(string)
+		if w.Code != 200 || strings.Contains(w.Body.String(), "private-request-marker") != want || strings.Contains(w.Body.String(), "legacy-task-private-marker") != want || detail["result_url"] != job.ResultURL || detail["billing_detail"] != "legacy billing" || !strings.Contains(usage, `"completion_tokens":73`) {
+			t.Errorf("legacy task detail HTTP %d, want body=%v and usage", w.Code, want)
+		}
+	}
+	clear := func(id uint64) {
+		t.Helper()
+		w, _ := r.app.do(t, "DELETE", fmt.Sprintf("/api/v1/logs/%d/content", id), r.token, nil)
+		if w.Code != 200 {
+			t.Fatalf("clear HTTP %d", w.Code)
+		}
+	}
+	w, _ := r.app.do(t, "GET", "/api/v1/task_logs?action_type=image", r.token, nil)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), other.RequestID) || strings.Contains(w.Body.String(), "legacy-task-private-marker") {
+		t.Errorf("preview matched unrelated task content, HTTP %d", w.Code)
+	}
+	clear(other.ID)
+	detail(true)
+	setCaptureBinding(t, r, 0)
+	detail(false)
+	setCaptureBinding(t, r, 1)
+	detail(true)
+	mediaSQL(t, r.db, "ALTER TABLE audit_logs RENAME TO temporary_unavailable_audit")
+	detail(false)
+	mediaSQL(t, r.db, "ALTER TABLE temporary_unavailable_audit RENAME TO audit_logs")
+	stale := r.peer.Begin(&sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if stale.Error != nil {
+		t.Fatal(stale.Error)
+	}
+	defer stale.Rollback()
+	var n int64
+	if err := stale.Table("invocation_contents").Where("request_id=?", job.TaskID).Count(&n).Error; err != nil || n != 1 {
+		t.Fatal("legacy side row", n, err)
+	}
+	clear(log.ID)
+	r.other.srv.readDB = stale
+	defer func() { r.other.srv.readDB = nil }()
+	detail(false)
+	if err := r.db.Table("invocation_contents").Where("request_id=? AND (request_content<>'' OR response_content<>'' OR upstream_req_content<>'')", job.TaskID).Count(&n).Error; err != nil || n != 0 {
+		t.Errorf("legacy task body survived confirmation, rows=%d err=%v", n, err)
+	}
+}
+
+func TestE08LegacyPreviewGrantAndClear(t *testing.T) {
+	r := newMediaRig(t, "http://127.0.0.1:1", 10)
+	setCaptureBinding(t, r, 1)
+	var key identity.APIKey
+	if err := r.db.Where("org_id=?", r.org).First(&key).Error; err != nil || key.UserID == nil {
+		t.Fatal("fixture key", err)
+	}
+	row := invocation.Invocation{OrgID: r.org, UserID: key.UserID, APIKeyID: key.ID, RequestID: "log_legacy_preview", Model: "test-model", Modality: "image", Status: "success", StatusCode: 200}
+	if err := r.db.Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	content := invocation.InvocationContent{InvocationID: row.ID, RequestID: row.RequestID, ResponseContent: `{"data":[{"url":"https://cdn.invalid/legacy-preview?sig=private-signature"}]}`}
+	if err := r.db.Create(&content).Error; err != nil {
+		t.Fatal(err)
+	}
+	offPage := row
+	offPage.ID, offPage.RequestID, offPage.CreatedAt = 0, "log_older_preview", time.Now().Add(-time.Hour)
+	if err := r.db.Create(&offPage).Error; err != nil {
+		t.Fatal(err)
+	}
+	older := content
+	older.InvocationID, older.RequestID = offPage.ID, offPage.RequestID
+	if err := r.db.Create(&older).Error; err != nil {
+		t.Fatal(err)
+	}
+	preview := func(want bool) {
+		t.Helper()
+		w, _ := r.other.do(t, "GET", "/api/v1/task_logs?action_type=image&per_page=1", r.token, nil)
+		out := w.Body.String()
+		if w.Code != 200 || !strings.Contains(out, row.RequestID) || strings.Contains(out, "legacy-preview") != want || strings.Contains(out, "private-signature") {
+			t.Errorf("preview HTTP %d visible=%t signed=%t, want visible=%t", w.Code, strings.Contains(out, "legacy-preview"), strings.Contains(out, "private-signature"), want)
+		}
+	}
+	preview(true)
+	mediaSQL(t, r.db, "ALTER TABLE audit_logs RENAME TO temporary_unavailable_audit")
+	preview(false)
+	mediaSQL(t, r.db, "ALTER TABLE temporary_unavailable_audit RENAME TO audit_logs")
+	mediaSQL(t, r.db, "UPDATE invocation_contents SET created_at=? WHERE invocation_id=?", time.Now().Add(-31*24*time.Hour), row.ID)
+	preview(false)
+	mediaSQL(t, r.db, "UPDATE invocation_contents SET created_at=? WHERE invocation_id=?", time.Now(), row.ID)
+	stale := r.peer.Begin(&sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if stale.Error != nil {
+		t.Fatal(stale.Error)
+	}
+	defer stale.Rollback()
+	var n int64
+	if err := stale.Table("invocation_contents").Where("request_id=?", row.RequestID).Count(&n).Error; err != nil || n != 1 {
+		t.Fatal("legacy image", n, err)
+	}
+	r.other.srv.readDB = stale
+	defer func() { r.other.srv.readDB = nil }()
+	setCaptureBinding(t, r, 0)
+	preview(false)
+	setCaptureBinding(t, r, 1)
+	preview(true)
+	w, _ := r.app.do(t, "DELETE", fmt.Sprintf("/api/v1/logs/%d/content", row.ID), r.token, nil)
+	if w.Code != 200 {
+		t.Fatalf("clear HTTP %d", w.Code)
+	}
+	preview(false)
+	if err := r.db.Table("audit_logs").Where("action = 'invocation_preview_read'").Count(&n).Error; err != nil || n != 2 {
+		t.Errorf("preview audits=%d err=%v", n, err)
+	}
 }

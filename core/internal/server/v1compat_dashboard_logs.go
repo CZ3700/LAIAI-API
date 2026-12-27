@@ -1369,8 +1369,7 @@ func extractHTTPURLsFromJSON(raw string) []string {
 		}
 		switch x := v.(type) {
 		case string:
-			u := strings.TrimSpace(x)
-			if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
+			if u := invocation.DiagnosticURL(strings.TrimSpace(x)); u != "" {
 				if _, dup := seen[u]; !dup {
 					seen[u] = struct{}{}
 					out = append(out, u)
@@ -1390,32 +1389,8 @@ func extractHTTPURLsFromJSON(raw string) []string {
 	return out
 }
 
-func (s *Server) formatInvocationRowsForTaskLogs(c *gin.Context, rows []invocation.Invocation, isAdmin bool) []gin.H {
-	base := s.formatInvocationRowsForV1(c, rows, isAdmin)
-	mediaIDs := make([]uint64, 0)
-	for _, inv := range rows {
-		if inv.Modality == "image" || inv.Modality == "video" {
-			mediaIDs = append(mediaIDs, inv.ID)
-		}
-	}
-	previewMap := map[uint64][]string{}
-	if len(mediaIDs) > 0 {
-		var contents []struct {
-			InvocationID    uint64 `gorm:"column:invocation_id"`
-			ResponseContent string `gorm:"column:response_content"`
-		}
-		if err := s.db.WithContext(c.Request.Context()).
-			Table("invocation_contents").
-			Select("invocation_id, response_content").
-			Where("invocation_id IN ?", mediaIDs).
-			Find(&contents).Error; err == nil {
-			for _, ct := range contents {
-				if urls := extractHTTPURLsFromJSON(ct.ResponseContent); len(urls) > 0 {
-					previewMap[ct.InvocationID] = urls
-				}
-			}
-		}
-	}
+func (s *Server) formatInvocationRowsForTaskLogs(c *gin.Context, rows []invocation.Invocation, isStaff bool) []gin.H {
+	base := s.formatInvocationRowsForV1(c, rows, isStaff)
 	for i, inv := range rows {
 		entry := base[i]
 		entry["record_source"] = "invocation"
@@ -1425,16 +1400,13 @@ func (s *Server) formatInvocationRowsForTaskLogs(c *gin.Context, rows []invocati
 		entry["billing_present"] = inv.CostUSD.IsPositive() || inv.BillingRulePID != ""
 		entry["billing_failed"] = inv.Status != invocation.StatusSuccess && inv.StatusCode >= 400
 		entry["billing_frozen"] = false
-		if urls, ok := previewMap[inv.ID]; ok {
-			entry["preview_urls"] = urls
-		} else {
-			entry["preview_urls"] = []string{}
-		}
+		entry["preview_urls"] = []string{}
 	}
 	return base
 }
 
 type mergedTaskLogItem struct {
+	inv *invocation.Invocation
 	ts  time.Time
 	id  uint64
 	row gin.H
@@ -1445,7 +1417,11 @@ func (s *Server) v1ListTaskLogs(c *gin.Context) {
 	if cl, ok := optionalClaims(c); ok {
 		callerOrgID = cl.OrgID
 	}
-	isStaff := s.callerIsSupportOrAbove(c) && !strings.EqualFold(c.Query("scope"), "self")
+	rank := identity.RoleRank(s.callerRole(c))
+	if strings.EqualFold(c.Query("scope"), "self") {
+		rank = 0
+	}
+	isStaff := rank >= identity.RoleRank(identity.PlatRoleSupport)
 	if !isStaff && callerOrgID == 0 {
 		fail(c, http.StatusUnauthorized, "session required")
 		return
@@ -1492,7 +1468,7 @@ func (s *Server) v1ListTaskLogs(c *gin.Context) {
 		}
 		formatted := s.formatInvocationRowsForTaskLogs(c, invRows, isStaff)
 		for i, inv := range invRows {
-			merged = append(merged, mergedTaskLogItem{ts: inv.CreatedAt, id: inv.ID, row: formatted[i]})
+			merged = append(merged, mergedTaskLogItem{inv: &invRows[i], ts: inv.CreatedAt, id: inv.ID, row: formatted[i]})
 		}
 	}
 	slices.SortFunc(merged, func(a, b mergedTaskLogItem) int {
@@ -1510,6 +1486,7 @@ func (s *Server) v1ListTaskLogs(c *gin.Context) {
 	out := make([]gin.H, 0, pageSize)
 	if offset < len(merged) {
 		end := min(offset+pageSize, len(merged))
+		s.attachLegacyPreviews(c, merged[offset:end], rank)
 		for _, item := range merged[offset:end] {
 			out = append(out, item.row)
 		}
@@ -1645,13 +1622,14 @@ func (s *Server) v1TaskLogDetail(c *gin.Context) {
 	if cl, ok := optionalClaims(c); ok {
 		callerOrgID = cl.OrgID
 	}
-	isStaff := s.callerIsSupportOrAbove(c)
+	rank := identity.RoleRank(s.callerRole(c))
+	isStaff := rank >= identity.RoleRank(identity.PlatRoleSupport)
 	if !isStaff && callerOrgID == 0 {
 		fail(c, http.StatusUnauthorized, "session required")
 		return
 	}
 	ref := strings.TrimSpace(c.Param("id"))
-	q := s.readOnly().WithContext(c.Request.Context()).Where("task_id = ?", ref)
+	q := s.db.WithContext(c.Request.Context()).Where("task_id = ?", ref)
 	if !isStaff {
 		q = q.Where("org_id = ?", callerOrgID)
 	}
@@ -1659,7 +1637,7 @@ func (s *Server) v1TaskLogDetail(c *gin.Context) {
 	err := q.First(&t).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		if numID, perr := strconv.ParseUint(ref, 10, 64); perr == nil && numID > 0 {
-			qNum := s.readOnly().WithContext(c.Request.Context()).Where("id = ?", numID)
+			qNum := s.db.WithContext(c.Request.Context()).Where("id = ?", numID)
 			if !isStaff {
 				qNum = qNum.Where("org_id = ?", callerOrgID)
 			}
@@ -1670,12 +1648,11 @@ func (s *Server) v1TaskLogDetail(c *gin.Context) {
 		fail(c, http.StatusNotFound, "task not found")
 		return
 	}
-	isSuperAdmin := s.callerIsSuperAdmin(c)
+	isSuperAdmin := rank >= identity.RoleRank(identity.PlatRoleSuperadmin)
 	out := s.formatV1TaskRow(t, isStaff)
 	fbUsage := buildTaskUsageFallbackJSON(t)
 	rawContentResp := ""
-	var content invocation.InvocationContent
-	if err := s.db.WithContext(c.Request.Context()).Where("request_id = ?", t.TaskID).First(&content).Error; err == nil {
+	if content := s.readLegacyTaskContent(c, &t, rank); content.InvocationID != 0 {
 		if content.RequestContent != "" {
 			out["request_content"] = content.RequestContent
 		}
