@@ -269,6 +269,7 @@ func TestRelayWriterRamp(t *testing.T) {
 		t.Logf("RAMP_PHASE_%d_%d", step, s.seq)
 	}
 	s.other.srv.taskService.PollOnce(t.Context())
+	upstream.Close()
 	origin.archive(t, dir)
 	rampAudit(t, s.db, dir, s.seq)
 	if soakRevision(t) != os.Getenv("RAMP_COMMIT") {

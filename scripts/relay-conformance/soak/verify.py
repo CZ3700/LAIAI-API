@@ -206,6 +206,9 @@ def verify(root, expected_commit=None):
         return json.loads(raw, object_pairs_hook=unique_fields)
 
     manifest, load, drain = (document(name) for name in ("manifest", "load", "drain"))
+    unexpected = document("unexpected")
+    integers(unexpected, "count")
+    require(unexpected == {"count": 0, "samples": []}, "unexpected origin activity")
     mode, seconds = manifest["mode"], manifest["seconds"]
     long = clocks(manifest, load, drain)
     check_manifest(manifest, load, expected_commit)

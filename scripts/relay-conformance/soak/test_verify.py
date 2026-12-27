@@ -156,10 +156,11 @@ class EvidenceTests(unittest.TestCase):
                                           org_id=1 + i//2 % 2, operation="task_create", stream=False,
                                           model="seedance-test", remote=f"remote-g4-{i:06d}", attempt=1,
                                           attempts=1, terminal="completed", delivery="available"))
+        self.unexpected = {"count": 0, "samples": []}
         self.write()
 
     def write(self):
-        for name in ("manifest", "load", "drain"):
+        for name in ("manifest", "load", "drain", "unexpected"):
             (self.root / (name + ".json")).write_text(json.dumps(getattr(self, name)))
         for name in ("client", "upstream", "samples", "attempts"):
             lines = "".join(json.dumps(row) + "\n" for row in getattr(self, name))
@@ -181,7 +182,7 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "interrupted"):
             verify.verify(self.root, "a" * 40)
 
-    def test_seven_raw_digests_and_commit(self):
+    def test_raw_digests_and_commit(self):
         result = verify.verify(self.root, "a" * 40)
         self.assertEqual(result["status"], "SHORT_ONLY")
         self.assertFalse(result["long_soak_passed"])
@@ -190,6 +191,13 @@ class EvidenceTests(unittest.TestCase):
             p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.root.iterdir()})
         with self.assertRaises(ValueError):
             verify.verify(self.root, "c" * 40)
+
+    def test_reject_activity_outside_cycle_snapshots(self):
+        for change in (dict(count=1), dict(count=False), dict(samples=[{}]), dict(extra=0)):
+            self.reject(self.unexpected, **change)
+        (self.root / "unexpected.json").unlink()
+        with self.assertRaises(FileNotFoundError):
+            verify.verify(self.root, "a" * 40)
 
     def test_reject_manifest_drift(self):
         for key, value in [("dirty", True), ("dirty", 0), ("go", "go1.19"), ("platform", "x"),

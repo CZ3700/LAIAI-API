@@ -171,6 +171,14 @@ class TestRollout(unittest.TestCase):
             views = dict(stages=stages, upstream=suppliers, attempts=attempts, tasks=tasks, client=client)
             for name, rows in views.items():
                 save(name, rows)
+            alerts = out / "unexpected.json"
+            with self.assertRaises(FileNotFoundError):
+                rollout.audit(out, "smoke")
+            for count, samples in ((1, []), (0, [{}]), (False, [])):
+                alerts.write_text(rollout.canon(dict(count=count, samples=samples)))
+                with self.assertRaises(ValueError):
+                    rollout.audit(out, "smoke")
+            alerts.write_text(rollout.canon(dict(count=0, samples=[])))
             self.assertEqual(rollout.audit(out, "smoke")["tasks"], 80)
             for name, change in (
                 ("upstream", dict(creates=2)),

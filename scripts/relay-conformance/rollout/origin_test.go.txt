@@ -21,10 +21,10 @@ type rampEffect struct {
 }
 
 type rampOrigin struct {
-	mu    sync.Mutex
-	url   string
-	items map[string]*rampEffect
-	bad   int
+	mu     sync.Mutex
+	url    string
+	items  map[string]*rampEffect
+	issues g4OriginIssues
 }
 
 var rampTag = regexp.MustCompile("^item-[0-9]{5}$")
@@ -57,7 +57,7 @@ func (o *rampOrigin) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	defer o.mu.Unlock()
 	item := o.items[tag]
 	if !rampTag.MatchString(tag) || (item == nil && action != "create") {
-		o.bad++
+		o.issues.add(req, "invalid")
 		w.WriteHeader(400)
 		return
 	}
@@ -84,8 +84,8 @@ func (o *rampOrigin) archive(t *testing.T, dir string) {
 	t.Helper()
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.bad != 0 {
-		t.Fatal("RAMP_BAD_CALL")
+	if n := o.issues.save(t, dir); n > 0 {
+		t.Errorf("RAMP_BAD_CALL_%d", n)
 	}
 	tags := make([]string, 0, len(o.items))
 	for k := range o.items {

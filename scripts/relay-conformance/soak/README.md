@@ -15,7 +15,7 @@ echo "$expected_commit $runs"
 export GOMAXPROCS=2 GIN_MODE=release
 python3 -B -m unittest discover -s "$suite"
 go vet -tags=sonic,g4restart ./core/internal/server
-go test -tags=sonic,g4restart -count=1 -run '^TestG4Soak(Settings|Stream|TaskRequestID)$' ./core/internal/server
+go test -tags=sonic,g4restart -count=1 -run '^TestG4(Origin(Classifications|AcrossCycles)|Soak(Settings|Stream|TaskRequestID))$' ./core/internal/server
 
 run_soak_profile() {
   G4_SOAK_MODE="$1" G4_SOAK_MINUTES="${3:-}" G4_SOAK_OUT="$runs/$1" \
@@ -37,7 +37,7 @@ run_soak_profile smoke 5m
 
 短档固定输出 `SHORT_ONLY` 和 `long_soak_passed=false`。长档的资源异常输出 `REVIEW_AND_RERUN` 并非零退出，需分析和复跑。其他失败、中断、证据缺失或摘要不一致均拒判。独立复核时用 `python3 -I -B "$suite/verify.py" /绝对路径/某次运行 --expected-commit "$expected_commit"`。使用在运行前独立留存的完整 40 位 Git SHA。省略该参数时采用核验脚本所在工作树的 HEAD。不要从待验材料中读取预期版本。
 
-核验器要求干净提交、Go 1.26.10、GOMAXPROCS=2、Linux 或 macOS（amd64 或 arm64）、固定采样范围及完整容量策略。服务启动时间需与负载开始时间相符，间隔小于一个 5 秒周期。墙钟与单调时钟各自达到规定时长，超出部分均须少于 5 秒。摘要记录提交号及其余七份原始文件的逐字节 SHA-256。它能发现意外漂移，不提供数字签名，不能证明原始文件与摘要未被同步改写。请单独留存摘要。旧证据缺少原始任务请求号和文件摘要时无法用新规则验收，保留原件并另起目录重跑。
+核验器要求干净提交、Go 1.26.10、GOMAXPROCS=2、Linux 或 macOS（amd64 或 arm64）、固定采样范围及完整容量策略。服务启动时间需与负载开始时间相符，间隔小于一个 5 秒周期。墙钟与单调时钟各自达到规定时长，超出部分均须少于 5 秒。摘要记录提交号及其余八份原始文件的逐字节 SHA-256。它能发现意外漂移，不提供数字签名，不能证明原始文件与摘要未被同步改写。请单独留存摘要。旧证据缺少原始任务请求号、文件摘要或全程异常记录时无法用新规则验收，保留原件并另起目录重跑。
 
 ## 负载和证据
 
@@ -46,7 +46,7 @@ run_soak_profile smoke 5m
 - 模拟厂商的聊天并发槽在总周期的 20%–30%、45%–55%、70%–80% 三段从 2 降至 1，其他时段保持 2。固定请求节奏，降容段须实际排队，恢复段须重新观测到并发 2。长档首尾一小时均为相同的完整容量和负载。覆盖本机上游降容，不代表主机缩容、多节点故障、吞吐上限或全协议结论。
 - 长档每 30 秒在同一负载相位执行一次 GC，采集 Go `/gc/heap/live:bytes`、协程数、真实打开的 FD 和 Redis 活动租约。比较首尾一小时各 120 点均值。阈值判断使用等长窗口的整数总量，避免恰好增长 10% 时的舍入误差。任一增长超过 10%，或逐小时均值全程非递减且终值高于初值，需分析复跑。短档每 5 秒采样并分六个等长窗口，仅作诊断。
 - 停压后正常关闭 WebSocket，校验就绪，调用 BeginDrain，等待轮询、请求、记录器退出。核对 Redis 共享租约、PG 任务与投递租约、预留冻结、密钥用量与日志、实收流水、任务归属和最终产物。无清账或改时钟步骤。
-- 产物包含 `manifest.json`、`load.json`、`samples.jsonl`、`client.jsonl`、`upstream.jsonl`、`attempts.jsonl`、`drain.json` 及 `summary.json`。客户端逐轮校验帧、终态、响应身份，保留请求号、任务号及文件摘要。模拟厂商按周期记录实际动作次数、槽位和等待。离线核验器独立关联数据库尝试、调用日志、组织、任务和上游编号。
+- 产物包含 `manifest.json`、`load.json`、`samples.jsonl`、`client.jsonl`、`upstream.jsonl`、`attempts.jsonl`、`unexpected.json`、`drain.json` 及 `summary.json`。客户端逐轮校验帧、终态、响应身份，保留请求号、任务号及文件摘要。模拟厂商按周期记录实际动作次数、槽位和等待。离线核验器独立关联数据库尝试、调用日志、组织、任务和上游编号。
 
 ### 身份与交付复核
 
@@ -55,3 +55,8 @@ run_soak_profile smoke 5m
 ## 载荷进程中断
 
 若驱动提前退出，先写入 `failed.json`，随后执行正常排空，尝试保留 `drain.json`、`attempts.jsonl` 和 `reconciliation.json`。最后一份汇总实时会话待核对的数量、阶段、超时或存储错误、已扣轮次和连接池等待。阶段统计依赖聚合记录已经写入。数据库不可读时可能只有中断标记。离线复核遇到中断标记必须拒绝，即使其他统计看起来完整。独立重新采集请使用新目录，保留中断样本。
+
+
+## 跨周期异常核对
+
+模拟厂商在第一个周期开始前、周期切换间隙和连接排空时也保留异常。每个动作先自增再检查当轮是否已经发布，发布后到来的有效格式重复动作单独计入。异常总数不截断，最多保留 64 份分类样本，只写固定方法、路径类别、正文及授权头是否存在、发生时间等。结束时先关闭客户端和模拟服务，等待升级连接结束，再写 `unexpected.json`。该文件缺失、计数非整数零、样本非空或任一周期出现意外调用均失败。保留失败目录，用原提交复核，不能补造旧版缺失的记录。持续验收优先使用独立的 Linux 网络命名空间，仅开启回环接口。

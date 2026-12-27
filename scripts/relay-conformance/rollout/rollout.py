@@ -19,6 +19,7 @@ FILES = (
     "stages.jsonl",
     "client.jsonl",
     "upstream.jsonl",
+    "unexpected.json",
     "tasks.jsonl",
     "attempts.jsonl",
     "drain.json",
@@ -126,6 +127,11 @@ def audit(out, mode):
             return [parse(line) for line in f]
 
     people = parse((out / "roster.json").read_bytes())
+    equal(
+        parse((out / "unexpected.json").read_bytes()),
+        dict(count=0, samples=[]),
+        "unexpected origin activity",
+    )
     planned = plan(mode, people)
     stages = records("stages")
     windows(planned, stages)

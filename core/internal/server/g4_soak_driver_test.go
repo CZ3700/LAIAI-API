@@ -27,12 +27,24 @@ const soakPeriod = 5 * time.Second
 const soakTurns = 120 // reconnect after ten minutes, well inside the relay's session limit
 
 type soakRound struct {
+	issues                                                             *g4OriginIssues
+	published                                                          atomic.Bool
 	tag                                                                string
 	slots                                                              chan struct{}
 	peak, waited, requests, streams, turns, creates, polls, files, bad atomic.Int32
 }
 
+// Sequencing the increment before the flag check ensures a concurrent
+// event is in the cycle snapshot or the independent end-of-run audit.
+func (r *soakRound) hit(n *atomic.Int32) {
+	n.Add(1)
+	if r.published.Load() {
+		r.issues.add(nil, "late_action")
+	}
+}
+
 func (r *soakRound) evidence(seq int) map[string]any {
+	r.published.Store(true)
 	return map[string]any{"seq": seq, "limit": cap(r.slots), "peak": r.peak.Load(), "waited": r.waited.Load(),
 		"json": r.requests.Load(), "sse": r.streams.Load(), "ws": r.turns.Load(), "creates": r.creates.Load(),
 		"polls": r.polls.Load(), "downloads": r.files.Load(), "unexpected": r.bad.Load()}
@@ -40,12 +52,17 @@ func (r *soakRound) evidence(seq int) map[string]any {
 
 type soakVendor struct {
 	current atomic.Pointer[soakRound]
+	issues  g4OriginIssues
+	sockets atomic.Int32
 	base    string
 }
 
 func (v *soakVendor) realtime(w http.ResponseWriter, r *http.Request) {
+	v.sockets.Add(1)
+	defer v.sockets.Add(-1)
 	conn, err := (&ws.Upgrader{}).Upgrade(w, r, nil)
 	if err != nil {
+		v.issues.add(r, "upgrade")
 		return
 	}
 	defer conn.Close()
@@ -61,9 +78,10 @@ func (v *soakVendor) realtime(w http.ResponseWriter, r *http.Request) {
 		round := v.current.Load()
 		if ev.Type != "response.create" || ev.ID != round.tag {
 			round.bad.Add(1)
+			v.issues.add(r, "realtime_event")
 			return
 		}
-		round.turns.Add(1)
+		round.hit(&round.turns)
 		body := fmt.Sprintf(`{"type":"response.done","response":{"id":%q,"status":"completed","usage":{"input_token_details":{"text_tokens":8},"output_token_details":{"text_tokens":4}}}}`, ev.ID)
 		if conn.WriteMessage(ws.TextMessage, []byte(body)) != nil {
 			return
@@ -86,12 +104,12 @@ func (r *soakRound) chat(w http.ResponseWriter, stream bool) {
 	time.Sleep(150 * time.Millisecond)
 	const usage = `"usage":{"prompt_tokens":8,"completion_tokens":4,"total_tokens":12}`
 	if !stream {
-		r.requests.Add(1)
+		r.hit(&r.requests)
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"id":"chat-%s","model":"test-model","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"json-%s"},"finish_reason":"stop"}],%s}`, r.tag, r.tag, usage)
 		return
 	}
-	r.streams.Add(1)
+	r.hit(&r.streams)
 	w.Header().Set("Content-Type", "text/event-stream")
 	for i := 0; i < 3; i++ {
 		fmt.Fprintf(w, `data: {"id":"stream-%s","object":"chat.completion.chunk","model":"test-model","choices":[{"index":0,"delta":{"content":"%s/%d"},"finish_reason":null}]}`+"\n\n", r.tag, r.tag, i)
@@ -104,6 +122,7 @@ func (r *soakRound) chat(w http.ResponseWriter, stream bool) {
 func (v *soakVendor) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r := v.current.Load()
 	if r == nil {
+		v.issues.add(req, "before_first_cycle")
 		w.WriteHeader(404)
 		return
 	}
@@ -127,22 +146,23 @@ func (v *soakVendor) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	case req.Method == "POST" && strings.HasSuffix(path, media) && auth == "Bearer sk-upstream-secret":
 		var body struct{ Content []struct{ Text string } }
 		if json.NewDecoder(io.LimitReader(req.Body, 8192)).Decode(&body) == nil && len(body.Content) == 1 && body.Content[0].Text == r.tag {
-			r.creates.Add(1)
+			r.hit(&r.creates)
 			fmt.Fprintf(w, `{"id":"remote-%s"}`, r.tag)
 			return
 		}
 	case req.Method == "GET" && strings.HasSuffix(path, media+"/remote-"+r.tag) && auth == "Bearer sk-upstream-secret":
-		r.polls.Add(1)
+		r.hit(&r.polls)
 		time.Sleep(350 * time.Millisecond)
 		fmt.Fprintf(w, `{"id":"remote-%s","status":"succeeded","content":{"video_url":"%s/file/%s"},"usage":{"completion_tokens":1000}}`, r.tag, v.base, r.tag)
 		return
 	case req.Method == "GET" && path == "/file/"+r.tag && auth == "":
-		r.files.Add(1)
+		r.hit(&r.files)
 		w.Header().Set("Content-Type", "application/octet-stream")
 		_, _ = io.WriteString(w, strings.Repeat("synthetic/"+r.tag+"\n", 32))
 		return
 	}
 	r.bad.Add(1)
+	v.issues.add(req, "invalid")
 	w.WriteHeader(400)
 }
 
@@ -389,6 +409,19 @@ func soakDrive(t *testing.T) {
 	if !soakLoopback(cfg.URL) || !filepath.IsAbs(cfg.Out) {
 		t.Fatal("invalid loopback driver config")
 	}
+	defer func() {
+		up.Close()
+		// Upgraded sockets are no longer owned by the HTTP server.
+		for end := time.Now().Add(5 * time.Second); vendor.sockets.Load() > 0 && time.Now().Before(end); {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if vendor.sockets.Load() > 0 {
+			vendor.issues.add(nil, "socket_not_drained")
+		}
+		if n := vendor.issues.save(t, cfg.Out); n > 0 {
+			t.Errorf("G4_UNEXPECTED_%d", n)
+		}
+	}()
 	client := soakClient{soakConfig: cfg, http: &http.Client{
 		Transport:     &http.Transport{MaxConnsPerHost: 6},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -406,7 +439,7 @@ func soakDrive(t *testing.T) {
 		if (pct >= 20 && pct < 30) || (pct >= 45 && pct < 55) || (pct >= 70 && pct < 80) {
 			limit = 1
 		}
-		round := &soakRound{tag: fmt.Sprintf("g4-%06d", seq), slots: make(chan struct{}, limit)}
+		round := &soakRound{tag: fmt.Sprintf("g4-%06d", seq), slots: make(chan struct{}, limit), issues: &vendor.issues}
 		vendor.current.Store(round)
 		row := map[string]any{"seq": seq, "at_ms": time.Since(start).Milliseconds()}
 		ctx, cancel := context.WithDeadline(t.Context(), due.Add(4500*time.Millisecond))
