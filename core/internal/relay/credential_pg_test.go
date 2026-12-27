@@ -18,7 +18,8 @@ import (
 
 // Each gateway has its own connection pool and singleflight group. The
 // election may coordinate only through the isolated PostgreSQL schema.
-func TestPGCredentialRefreshLease(t *testing.T) {
+func credentialTestPools(t *testing.T) (*gorm.DB, *gorm.DB) {
+	t.Helper()
 	dsn := os.Getenv("LAIAI_PG_TEST_DSN")
 	if dsn == "" {
 		t.Skip("LAIAI_PG_TEST_DSN not set")
@@ -51,6 +52,11 @@ func TestPGCredentialRefreshLease(t *testing.T) {
 	if _, err := migrate.Up(first, os.DirFS("../../../migrations")); err != nil {
 		t.Fatal(err)
 	}
+	return first, second
+}
+
+func TestPGCredentialRefreshLease(t *testing.T) {
+	first, second := credentialTestPools(t)
 	kr, err := crypto.NewKeyring("test:"+base64.StdEncoding.EncodeToString(make([]byte, 32)), "test")
 	if err != nil {
 		t.Fatal(err)

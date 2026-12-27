@@ -95,7 +95,7 @@ type directSlot struct {
 	enc               string
 }
 
-func readDirectSlot(db *gorm.DB, ch *Channel) (directSlot, bool, error) {
+func readDirectSlot(db *gorm.DB, ch *Channel, generation *routeGeneration) (directSlot, bool, error) {
 	var slot directSlot
 	if db.Dialector.Name() != "postgres" || ch.SelectedConfigID != 0 || ch.inheritedCredential || len(ch.Credentials) > 1 {
 		return slot, false, nil
@@ -103,17 +103,26 @@ func readDirectSlot(db *gorm.DB, ch *Channel) (directSlot, bool, error) {
 	// Include disabled entries when testing cardinality. A revoked lease,
 	// another owner's lease or even an inactive child forbids the mirror.
 	// Complex authorities keep the complete lease and rotation protocol.
-	row := db.Raw(`SELECT c.status,c.provider,c.base_url,COALESCE(k.id,0),
+	const columns = `SELECT c.status,c.provider,c.base_url,COALESCE(k.id,0),
             CASE WHEN k.id IS NULL THEN 1 ELSE k.status END,
-            CASE WHEN k.id IS NULL THEN c.credential_enc ELSE k.credential_enc END
-        FROM channels c LEFT JOIN channel_credentials k ON k.channel_id=c.id
+            CASE WHEN k.id IS NULL THEN c.credential_enc ELSE k.credential_enc END`
+	const sources = ` channels c LEFT JOIN channel_credentials k ON k.channel_id=c.id
         WHERE c.id=? AND c.owner_org_id=? AND (k.id IS NULL OR k.id>0)
           AND NOT EXISTS (SELECT 1 FROM credential_leases WHERE channel_id=c.id)
-          AND NOT EXISTS (SELECT 1 FROM channel_credentials WHERE channel_id=c.id OFFSET 1)`, ch.ID, ch.OwnerOrgID).Row()
+          AND NOT EXISTS (SELECT 1 FROM channel_credentials WHERE channel_id=c.id OFFSET 1)`
+	query := columns + " FROM" + sources
+	if generation != nil {
+		query = columns + ",g.revision,g.access_revision FROM route_generation g CROSS JOIN" + sources + " AND g.singleton=1"
+	}
+	row := db.Raw(query, ch.ID, ch.OwnerOrgID).Row()
 	if row == nil {
 		return slot, false, ErrCredentialUnavailable
 	}
-	err := row.Scan(&slot.parentStatus, &slot.provider, &slot.baseURL, &slot.id, &slot.status, &slot.enc)
+	fields := []any{&slot.parentStatus, &slot.provider, &slot.baseURL, &slot.id, &slot.status, &slot.enc}
+	if generation != nil {
+		fields = append(fields, &generation.Revision, &generation.AccessRevision)
+	}
+	err := row.Scan(fields...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return slot, false, nil
 	}
@@ -151,7 +160,7 @@ func (m *CredentialManager) selectEligible(ctx context.Context, ch *Channel, org
 		return 0, "", false
 	}
 	db := m.db.WithContext(ctx)
-	if slot, direct, err := readDirectSlot(db, ch); err != nil {
+	if slot, direct, err := readDirectSlot(db, ch, nil); err != nil {
 		return 0, "", false
 	} else if direct {
 		id, enc, ok := slot.selectKey(ch, pin)
@@ -281,22 +290,30 @@ func (m *CredentialManager) validate(ctx context.Context, ch *Channel, orgID, id
 	return m.validateSource(ctx, ch, orgID, id, model, enc, false)
 }
 
+func validCredentialInput(ctx context.Context, ch *Channel, orgID uint64, enc string) bool {
+	return ctx.Err() == nil && ch != nil && ch.ID != 0 && enc != "" && (ch.OwnerOrgID == 0 || ch.OwnerOrgID == orgID)
+}
+
+func (s directSlot) validate(ch *Channel, id uint64, enc string, diagnostic bool) error {
+	if s.id != id || s.status != CredentialActive || s.enc != enc ||
+		s.parentStatus == 0 && !(diagnostic && ch.OwnerOrgID == 0) ||
+		s.provider != ch.Provider || s.baseURL != ch.BaseURL {
+		return ErrCredentialUnavailable
+	}
+	return nil
+}
+
 // The existing admin diagnostic may reach a disabled platform channel with
 // unmanaged credentials. Production, BYOK and managed slots never opt in.
 func (m *CredentialManager) validateSource(ctx context.Context, ch *Channel, orgID, id uint64, model, enc string, diagnostic bool) error {
-	if ctx.Err() != nil || ch == nil || ch.ID == 0 || enc == "" || ch.OwnerOrgID != 0 && ch.OwnerOrgID != orgID {
+	if !validCredentialInput(ctx, ch, orgID, enc) {
 		return ErrCredentialUnavailable
 	}
 	tx := m.db.WithContext(ctx)
-	if slot, direct, err := readDirectSlot(tx, ch); err != nil {
+	if slot, direct, err := readDirectSlot(tx, ch, nil); err != nil {
 		return err
 	} else if direct {
-		if slot.id != id || slot.status != CredentialActive || slot.enc != enc ||
-			slot.parentStatus == 0 && !(diagnostic && ch.OwnerOrgID == 0) ||
-			slot.provider != ch.Provider || slot.baseURL != ch.BaseURL {
-			return ErrCredentialUnavailable
-		}
-		return nil
+		return slot.validate(ch, id, enc, diagnostic)
 	}
 	target := credentialTarget(ch, id)
 	lease, managed, err := loadLease(tx, target)

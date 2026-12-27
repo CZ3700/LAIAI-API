@@ -91,11 +91,8 @@ func (r *Relay) checkViewAccess(ctx context.Context, key *identity.APIKey, view 
 	if err != nil {
 		return ErrRouteUnavailable
 	}
-	if view == nil || key == nil || key.ExpiresAt != nil && !r.Now().Before(*key.ExpiresAt) {
-		return ErrRouteRevoked
-	}
-	if key.VerifiedAccessRevision == g.AccessRevision && view.accessRevision == g.AccessRevision {
-		return nil
+	if current, err := r.currentGrant(key, view, g); current || err != nil {
+		return err
 	}
 	// Move new callers to the latest view before deciding whether THIS
 	// already-authorized request can finish on its original plan.
@@ -104,6 +101,16 @@ func (r *Relay) checkViewAccess(ctx context.Context, key *identity.APIKey, view 
 		r.keyAuth.invalidateAll()
 	}
 	return r.checkUnrelatedGrantChanges(ctx, key, view, g)
+}
+
+func (r *Relay) currentGrant(key *identity.APIKey, view *routeSnapshot, g routeGeneration) (bool, error) {
+	if !g.valid() {
+		return false, ErrRouteUnavailable
+	}
+	if view == nil || key == nil || key.ExpiresAt != nil && !r.Now().Before(*key.ExpiresAt) {
+		return false, ErrRouteRevoked
+	}
+	return key.VerifiedAccessRevision == g.AccessRevision && view.accessRevision == g.AccessRevision, nil
 }
 
 // On the cold path only, require a complete and bounded primary outbox
@@ -147,6 +154,47 @@ type attemptCredential struct {
 	model, enc string
 }
 
+// A local source veto is not a transport attempt. Check the built request's
+// exact credential before reserving TPM, provider RPM or retry credit.
+func (r *Relay) checkAttemptSource(ctx, send context.Context, key *identity.APIKey, ch *Channel, credential attemptCredential) error {
+	if key == nil {
+		return ErrRouteRevoked
+	}
+	if r == nil || r.DB == nil || r.draining.Load() || ch == nil || ctx.Err() != nil {
+		return ErrRouteUnavailable
+	}
+	// This is a new primary read after request construction. Only accept
+	// the slot if the same statement also proves both grant versions.
+	if r.revisioned() {
+		var g routeGeneration
+		slot, direct, err := readDirectSlot(r.DB.WithContext(ctx), ch, &g)
+		if err != nil || ctx.Err() != nil || r.draining.Load() {
+			return ErrRouteUnavailable
+		}
+		if direct {
+			current, err := r.currentGrant(key, ch.routeView, g)
+			if err != nil {
+				return err
+			}
+			if current {
+				if !validCredentialInput(send, ch, key.OrgID, credential.enc) {
+					return ErrCredentialUnavailable
+				}
+				return slot.validate(ch, credential.id, credential.enc, false)
+			}
+		}
+	}
+	// A changed grant requires the complete revocation check, followed by
+	// another fresh credential read. Never reuse an earlier slot here.
+	if err := r.CheckDispatch(ctx, key, ch); err != nil {
+		return err
+	}
+	if err := ValidateDispatchCredential(send, r.DB, ch, key.OrgID, credential.id, credential.model, credential.enc); err != nil {
+		return ErrCredentialUnavailable
+	}
+	return nil
+}
+
 func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Channel, credential attemptCredential, budget *retryBudget, wire *wireWriter, req *http.Request, requestID, class string) (bool, bool) {
 	budget.credentialDenied = false
 	lease, code := r.AcquireDispatchLease(req.Context(), ch, key.OrgID, requestID, budget.calls+1, class)
@@ -181,20 +229,15 @@ func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Chan
 		}
 		return false, err == nil
 	}
-	if err := r.CheckDispatch(ctx, key, ch); err != nil {
+	if err := r.checkAttemptSource(ctx, req.Context(), key, ch, credential); err != nil {
 		permit.Finish(CircuitCanceled)
 		budget.status = http.StatusServiceUnavailable
+		if errors.Is(err, ErrCredentialUnavailable) {
+			budget.credentialDenied = true
+			return false, ctx.Err() == nil
+		}
 		budget.again = false
 		return false, false
-	}
-	// A local source veto is not a transport attempt. Check the built
-	// request's exact credential (including a Vertex grant) before reserving
-	// TPM, provider RPM, retry credit or emitting an upstream attempt.
-	if err := ValidateDispatchCredential(req.Context(), r.DB, ch, key.OrgID, credential.id, credential.model, credential.enc); err != nil {
-		permit.Finish(CircuitCanceled)
-		budget.status = http.StatusServiceUnavailable
-		budget.credentialDenied = true
-		return false, ctx.Err() == nil
 	}
 	if code := r.prepareTokens(ctx, budget.tokens, ch, req); code != 0 {
 		permit.Finish(CircuitCanceled)

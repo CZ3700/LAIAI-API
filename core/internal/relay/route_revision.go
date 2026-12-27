@@ -33,6 +33,10 @@ type routeGeneration struct{ Revision, AccessRevision uint64 }
 
 var ErrRouteUnavailable = errors.New("route generation unavailable")
 
+func (g routeGeneration) valid() bool {
+	return g.AccessRevision > 0 && g.AccessRevision <= g.Revision
+}
+
 func readRouteGeneration(db *gorm.DB) (routeGeneration, error) {
 	if db.Dialector.Name() != "postgres" {
 		return routeGeneration{}, nil
@@ -41,7 +45,7 @@ func readRouteGeneration(db *gorm.DB) (routeGeneration, error) {
 	if err := db.Table("route_generation").Where("singleton=1").Take(&g).Error; err != nil {
 		return g, err
 	}
-	if g.Revision == 0 || g.AccessRevision == 0 || g.AccessRevision > g.Revision {
+	if !g.valid() {
 		return g, ErrRouteUnavailable
 	}
 	return g, nil
