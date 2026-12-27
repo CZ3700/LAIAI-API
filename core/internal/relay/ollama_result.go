@@ -196,7 +196,6 @@ func (a *ollamaAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, er
 }
 
 func (a *ollamaAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error) {
-	sseHeaders(c)
 	s := a.reply(c)
 	d := chatLineDecoder{br: acquireSSEReader4K(body)}
 	defer releaseSSEReader4K(d.br)

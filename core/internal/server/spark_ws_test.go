@@ -218,6 +218,9 @@ func TestE05SparkGateway(t *testing.T) {
 		stream, hide := i > 0, i == 2
 		w := send(stream, hide, false)
 		body := w.Body.String()
+		if stream && (w.Result().Header.Get("Content-Type") != "text/event-stream" || w.Result().Header.Get("Cache-Control") != "no-cache") {
+			t.Errorf("missing event stream headers %q", w.Result().Header.Get("Content-Type"))
+		}
 		if w.Code != 200 || !strings.Contains(body, `"model":"public-chat"`) || !strings.Contains(body, "前") || !strings.Contains(body, "中") || !strings.Contains(body, "后") ||
 			strings.Count(body, "[DONE]") != min(i, 1) || strings.Contains(body, `"prompt_tokens":11`) == hide || !strings.Contains(body, `"finish_reason":"stop"`) ||
 			strings.Contains(body, "vendor-hidden-id") || strings.Contains(body, "fixture") || writes.Load() != int32(i+1) {

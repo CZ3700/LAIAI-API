@@ -101,6 +101,7 @@ func projectedChatEvent(data []byte) protocolEvent {
 // and delivery checks. A late usage observation may use a copy of state but
 // cannot write client data or advance a partially delivered response.
 func pipeProjectedChat(c *gin.Context, body io.Reader, d protocolFrameReader, suppressUsage bool, project func(*protocolEvent, bool) (projectedChatChunk, error)) (usage, int, error) {
+	sseHeaders(c)
 	p := chatProgress{expected: 1}
 	ctx := c.Request.Context()
 	cfg := streamRuntimeFrom(ctx)

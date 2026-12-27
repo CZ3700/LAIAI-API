@@ -198,7 +198,6 @@ func (a *cozeChatAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, 
 }
 
 func (a *cozeChatAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error) {
-	sseHeaders(c)
 	state := a.reply(c)
 	d := eventDecoder{br: acquireSSEReader4K(body)}
 	defer releaseSSEReader4K(d.br)

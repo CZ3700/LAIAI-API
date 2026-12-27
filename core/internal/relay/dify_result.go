@@ -181,7 +181,6 @@ func (a *difyChatAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, 
 	return u, result.textBytes, err
 }
 func (a *difyChatAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error) {
-	sseHeaders(c)
 	s := a.reply(c)
 	d := eventDecoder{br: acquireSSEReader4K(body)}
 	defer releaseSSEReader4K(d.br)
