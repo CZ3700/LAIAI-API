@@ -266,7 +266,7 @@ func (s *Service) HandleContent(c *gin.Context) {
 	}
 	// SSRF 守卫（对抗 review CONFIRMED HIGH）：产物 URI 可能是上游返回的不可信绝对 URL——
 	// 媒体客户端跨 origin 后每跳重建空头；绝不用 API s.Client。metadata 恒拦。
-	guarded := relay.NewGuardedMediaClient(2*time.Minute, relay.AllowPrivateFromDB(s.DB))
+	private := relay.AllowPrivateFromDB(s.DB)
 
 	// 直链产物（seedance/hailuo/wan 等：ResultRef 空、ResultURL 是上游签名直链）——
 	// 服务端代理取流 + 修正 Content-Type。修复 Playground 黑屏：TOS/对象存储签名 URL 常返
@@ -281,7 +281,25 @@ func (s *Service) HandleContent(c *gin.Context) {
 			taskErr(c, http.StatusNotFound, "no content for this task")
 			return
 		}
-		s.proxyDirectContent(c, t, guarded)
+		if expectedKind(t) == "video" && conditionalDownload(c.Request) {
+			client := legacyDownloadClient(c, private)
+			if client == nil {
+				return
+			}
+			defer client.CloseIdleConnections()
+			guarded, err := s.downloadClient(c.Request.Context(), t, client)
+			if downloadLimited(c, err) {
+				return
+			}
+			req, err := http.NewRequestWithContext(c.Request.Context(), c.Request.Method, t.ResultURL, nil)
+			if err != nil {
+				taskErr(c, 502, "content fetch failed")
+				return
+			}
+			s.legacyVideoResponse(c, t, guarded, private, req)
+			return
+		}
+		s.proxyDirectContent(c, t, relay.NewGuardedMediaClient(2*time.Minute, private))
 		return
 	}
 
@@ -317,8 +335,29 @@ func (s *Service) HandleContent(c *gin.Context) {
 		taskErr(c, 502, "channel credential unavailable")
 		return
 	}
-	guarded, err = s.resultClient(ctx,t,ad,guarded,ch,id,t.Model,enc)
+	requester, ok := ad.(ContentRequester)
+	conditional := ok && expectedKind(t) == "video" && conditionalDownload(c.Request)
+	var client *http.Client
+	if conditional {
+		client = legacyDownloadClient(c, private)
+		if client == nil {
+			return
+		}
+	} else {
+		client = relay.NewGuardedMediaClient(2*time.Minute, private)
+	}
+	defer client.CloseIdleConnections()
+	guarded, err := s.resultClient(ctx, t, ad, client, ch, id, t.Model, enc)
 	if downloadLimited(c, err) {
+		return
+	}
+	if conditional {
+		req, err := requester.ContentRequest(ctx, ch, credential, t.ResultRef)
+		if err != nil {
+			taskErr(c, 502, "content fetch failed")
+			return
+		}
+		s.legacyVideoResponse(c, t, guarded, private, req)
 		return
 	}
 	rc, contentType, err := streamer.StreamResult(ctx, guarded, ch, credential, t.ResultRef)

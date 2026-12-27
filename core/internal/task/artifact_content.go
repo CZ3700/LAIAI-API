@@ -124,8 +124,30 @@ func singleRange(h http.Header) bool {
 	return sok && eok && (left != "" || end > 0) && (right == "" || end >= start)
 }
 
+var downloadHeaders = [...]string{"Range", "If-Range", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since"}
+
+func conditionalDownload(req *http.Request) bool {
+	if req.Method == http.MethodHead {
+		return true
+	}
+	for _, name := range downloadHeaders {
+		if len(req.Header.Values(name)) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func legacyDownloadClient(c *gin.Context, private bool) *http.Client {
+	if !singleRange(c.Request.Header) {
+		c.Status(http.StatusRequestedRangeNotSatisfiable)
+		return nil
+	}
+	return guardedDownload(private, c.Request.Header)
+}
+
 func copyValidators(dst, src http.Header) {
-	for _, name := range []string{"Range", "If-Range", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since"} {
+	for _, name := range downloadHeaders {
 		if v := src.Get(name); v != "" {
 			dst.Set(name, v)
 		}
@@ -275,7 +297,14 @@ func (s *Service) openArtifact(req *http.Request, t *Task, ordinal int, a Artifa
 			return nil, errUnavailable
 		}
 	}
-	if err != nil || out == nil || relay.ValidateAdvancedUpstreamURL(out.URL.String(), allowPrivate) != nil {
+	if err != nil {
+		return nil, errUnavailable
+	}
+	return requestArtifact(req, out, client, allowPrivate)
+}
+
+func requestArtifact(req, out *http.Request, client *http.Client, allowPrivate bool) (*http.Response, error) {
+	if out == nil || out.URL == nil || relay.ValidateAdvancedUpstreamURL(out.URL.String(), allowPrivate) != nil {
 		return nil, errUnavailable
 	}
 	out.Method = req.Method
@@ -368,6 +397,35 @@ func (s *Service) serveArtifact(c *gin.Context, t *Task, ordinal int) {
 		return
 	}
 	defer resp.Body.Close()
+	s.writeArtifactResponse(c, t, ordinal, a.Kind, resp)
+}
+
+// The legacy caller supplies the authorized, capacity-limited client. Read
+// only the original artifact. No route reconstruction or link renewal here.
+func (s *Service) legacyVideoResponse(c *gin.Context, t *Task, client *http.Client, private bool, out *http.Request) {
+	resp, err := requestArtifact(c.Request, out, client, private)
+	// Preserve the old GET-backed HEAD only when the origin explicitly
+	// lacks HEAD. Re-enter the same transport and close GET without copying.
+	if err == nil && c.Request.Method == http.MethodHead &&
+		(resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented) {
+		resp.Body.Close()
+		get := out.Clone(out.Context())
+		get.Method = http.MethodGet
+		resp, err = client.Do(get)
+	}
+	if err != nil {
+		if !downloadLimited(c, err) {
+			taskErr(c, 502, "content unavailable, retry later")
+		}
+		return
+	}
+	defer resp.Body.Close()
+	c.Header("Cache-Control", "private, max-age=3600")
+	c.Header("X-Content-Type-Options", "nosniff")
+	s.writeArtifactResponse(c, t, 0, "video", resp)
+}
+
+func (s *Service) writeArtifactResponse(c *gin.Context, t *Task, ordinal int, kind string, resp *http.Response) {
 	switch resp.StatusCode {
 	case 200, 304, 412, 416:
 	case 206:
@@ -379,13 +437,14 @@ func (s *Service) serveArtifact(c *gin.Context, t *Task, ordinal int) {
 		taskErr(c, 502, "content unavailable, retry later")
 		return
 	}
-	if !boundedCreativeContent(c, t, a.Kind, resp) {
+	if !boundedCreativeContent(c, t, kind, resp) {
 		return
 	}
 	var ct string
 	var src io.Reader
 	if resp.StatusCode == 200 || resp.StatusCode == 206 {
-		ct, src, err = checkedArtifactStream(resp, a.Kind, c.Request.Method == http.MethodHead)
+		var err error
+		ct, src, err = checkedArtifactStream(resp, kind, c.Request.Method == http.MethodHead)
 		if err != nil {
 			taskErr(c, 502, "invalid artifact response")
 			return
@@ -421,8 +480,8 @@ func (s *Service) serveArtifact(c *gin.Context, t *Task, ordinal int) {
 		s.Log.Warn("artifact download interrupted", "task", t.TaskID, "ordinal", ordinal)
 		return
 	}
-	if resp.StatusCode == 200 && n > 0 {
-		s.markDownloaded(ctx, t, ordinal, n, ct)
+	if ordinal > 0 && resp.StatusCode == 200 && n > 0 {
+		s.markDownloaded(c.Request.Context(), t, ordinal, n, ct)
 	}
 }
 
