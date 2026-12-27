@@ -951,6 +951,7 @@ func clipMeta(s string, maxBytes int) string {
 }
 
 type chatPayload struct {
+	storage          *requestStorage
 	raw              []byte
 	buf              *bytes.Buffer
 	req              map[string]any
@@ -963,10 +964,13 @@ func (p *chatPayload) release() {
 	}
 	p.raw = nil
 	p.req = nil
-	if p.buf != nil {
+	if p.storage != nil {
+		p.storage.release()
+		p.storage = nil
+	} else if p.buf != nil {
 		releaseBodyBuffer(p.buf)
-		p.buf = nil
 	}
+	p.buf = nil
 }
 
 func (r *Relay) HandleChatCompletions(c *gin.Context) {
@@ -1490,6 +1494,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		if logContentEnabled {
 			capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
 		}
+		payload.retainUpload(upReq)
 		resp, err = r.clientFor(ch).Do(upReq)
 		if stream {
 			if !headersDone.CompareAndSwap(false, true) || firstByteTimedOut.Load() {

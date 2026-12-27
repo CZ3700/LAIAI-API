@@ -65,7 +65,8 @@ func (a openaiAdapter) buildRequestRaw(ctx context.Context, ch *Channel, credent
 	if len(rawBody) == 0 {
 		return a.buildRequest(ctx, ch, credential, req, stream)
 	}
-	body := rawBody
+	head := rawBody
+	var tail []byte
 	if stream && !hasIncludeUsageTrue(req) {
 		if req != nil && req["stream_options"] != nil {
 			return a.buildRequest(ctx, ch, credential, req, stream)
@@ -78,19 +79,19 @@ func (a openaiAdapter) buildRequestRaw(ctx context.Context, ch *Channel, credent
 		if len(inner) == 0 {
 			return a.buildRequest(ctx, ch, credential, req, stream)
 		}
-		spliced := make([]byte, 0, len(trimmed)-1+len(sseIncludeUsageSuffix))
-		spliced = append(spliced, trimmed[:len(trimmed)-1]...)
-		spliced = append(spliced, sseIncludeUsageSuffix...)
-		body = spliced
+		head, tail = trimmed[:len(trimmed)-1], sseIncludeUsageSuffix
 	}
 	spec, err := formatModeSpec("openai", ch, ModeChat, "")
 	if err != nil {
 		return nil, err
 	}
-	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, spec.URL, bytes.NewReader(body))
+	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, spec.URL, nil)
 	if err != nil {
 		return nil, err
 	}
+	upReq.ContentLength = int64(len(head) + len(tail))
+	upReq.Body = &rawUpload{head: head, tail: tail}
+	upReq.GetBody = func() (io.ReadCloser, error) { return &rawUpload{head: head, tail: tail}, nil }
 	upReq.Header.Set("Content-Type", "application/json")
 	spec.applyAuth(upReq, credential)
 	return upReq, nil
