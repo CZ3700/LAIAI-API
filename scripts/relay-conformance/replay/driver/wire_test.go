@@ -173,3 +173,22 @@ func TestOpenLoopSaturationAndGrace(t *testing.T) {
 		}
 	}
 }
+
+func TestRegisteredPromptCorpus(t *testing.T) {
+	for _, scene := range []string{"json", "sse", "tools", "long"} {
+		n := 1024
+		if scene == "long" {
+			n = 128 << 10
+		}
+		sample := schedule(scene, "steady", 73, 3, time.Second)
+		repeat := scheduleCorpus(scene, "steady", "repeat", 73, 3, time.Second)
+		for i, j := range sample {
+			if j.Corpus != "mixed" || repeat[i].Corpus != "repeat" || j.Ref != repeat[i].Ref || j.Digest == repeat[i].Digest ||
+				!strings.HasPrefix(j.prompt(), j.Ref) || len(j.prompt()) != n || !strings.Contains(j.prompt(), "记录") || !j.accepts(j.request()) ||
+				strings.Contains(j.prompt(), strings.Repeat("x", 64)) || j.accepts(repeat[i].request()) ||
+				repeat[i].prompt() != j.Ref+strings.Repeat("x", n-len(j.Ref)) {
+				t.Fatalf("wrong delivery contract for %s sample %d", scene, i)
+			}
+		}
+	}
+}

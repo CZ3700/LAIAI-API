@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/laiai/laiai-next/core/internal/relay/testdata/routing"
 )
@@ -19,6 +20,7 @@ import (
 var scenes = []string{"json", "sse", "tools", "long", "embeddings"}
 
 type Job struct {
+	Corpus      string `json:"corpus"`
 	Scene       string `json:"scene"`
 	Ref         string `json:"ref"`
 	AtNS        int64  `json:"at_ns"`
@@ -30,10 +32,15 @@ type Job struct {
 }
 
 func schedule(scene, phase string, seed, count int, duration time.Duration) []Job {
+	return scheduleCorpus(scene, phase, "mixed", seed, count, duration)
+}
+
+func scheduleCorpus(scene, phase, corpus string, seed, count int, duration time.Duration) []Job {
 	jobs := make([]Job, count)
 	var middle []int
 	for i := range jobs {
 		j := &jobs[i]
+		j.Corpus = corpus
 		j.Scene = scene
 		j.Constrained = phase == "congested"
 		j.Ref = routing.Reference(seed, i, phase+"/"+scene)
@@ -68,12 +75,33 @@ func (j Job) model() string {
 	}
 	return "gpt-4o-mini"
 }
+
+// Keep a repetitive input as a stress control. The comparison corpus
+// instead has bounded words and separators so a single huge tokenization
+// run does not dominate the cost of an otherwise normal document.
+var mixedDocument = func() string {
+	var b strings.Builder
+	b.Grow((128 << 10) + 256)
+	verbs := []string{"sort the records by date", "report the median duration", "summarize the lagging requests", "list the unresolved orders"}
+	for i := 1; b.Len() < 128<<10; i++ {
+		fmt.Fprintf(&b, " 记录 %05d。区域 %d 的样本用时 %d ms，计数 %d。Group %d, row %d. Please %s. ", i, i%7, 12+i*11%979, 3+i%421, i%13, 3*i+2, verbs[i%len(verbs)])
+	}
+	return b.String()
+}()
+
 func (j Job) prompt() string {
 	n := 1024
 	if j.Scene == "long" {
 		n = 128 << 10
 	}
-	return j.Ref + strings.Repeat("x", n-len(j.Ref))
+	if j.Corpus == "repeat" {
+		return j.Ref + strings.Repeat("x", n-len(j.Ref))
+	}
+	end := n - len(j.Ref)
+	for end > 0 && !utf8.RuneStart(mixedDocument[end]) {
+		end--
+	}
+	return j.Ref + mixedDocument[:end] + strings.Repeat(" ", n-len(j.Ref)-end)
 }
 func (j Job) inputs() []string {
 	items := make([]string, 32)

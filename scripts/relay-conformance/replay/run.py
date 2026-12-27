@@ -57,6 +57,7 @@ def plan_for(a, rates, scene, phase, round_no):
     seed = int(fingerprint([a.seed, scene, phase, round_no])[:14], 16)
     return dict(
         scene=scene,
+        corpus=a.corpus,
         phase=phase,
         round=round_no,
         seed=seed,
@@ -94,6 +95,8 @@ def materialize(binary, plan, home):
     cmd = [
         binary,
         "-mode=plan",
+        "-corpus",
+        plan["corpus"],
         "-scene",
         plan["scene"],
         "-phase",
@@ -113,6 +116,9 @@ def materialize(binary, plan, home):
 
 
 def check_plan(plan, block):
+    # The pilot before the corpus split used only repeated x characters.
+    corpus = plan.get("corpus", "repeat")
+    require(corpus in ("mixed", "repeat"), "unknown corpus")
     for key in ("scene", "phase", "seed", "inject_ns", "warm_ns", "grace_ns", "drain_ns"):
         require(block[key] == plan[key], "unregistered workload condition")
     for phase, count, duration in (("jobs", "count", "inject_ns"), ("warm", "warm_n", "warm_ns")):
@@ -129,6 +135,7 @@ def check_plan(plan, block):
                 j.get("ref") == want
                 and j["at_ns"] == n * plan[duration] // len(jobs)
                 and j["scene"] == plan["scene"]
+                and j.get("corpus", "repeat") == corpus
                 and j["a_slow"] == slow
                 and j["d_limited"] == congested
                 and (slow or not j["a_reject"])
@@ -170,6 +177,7 @@ def conditions(a, info, rates):
     pg = a.pg_bin / "postgres"
     return dict(
         mode=a.mode,
+        corpus=a.corpus,
         profile=a.profile,
         nodes=a.nodes,
         host=host(),
@@ -330,6 +338,7 @@ def verify(folder):
     rows = []
     previous = {}
     for i, plan in enumerate(registration["plans"]):
+        require(plan.get("corpus") == settings.get("corpus"), "input corpus changed")
         location = folder / "blocks" / f"{i:04d}"
         block = json.loads((location / "workload.json").read_bytes())
         check_plan(plan, block)
@@ -364,6 +373,7 @@ def cli():
     p.add_argument("--cpu", type=int, default=2)
     p.add_argument("--memory-mib", type=int, default=2048)
     p.add_argument("--seed", type=int, default=17)
+    p.add_argument("--corpus", choices=("mixed", "repeat"), default="mixed")
     p.add_argument("--scenes", nargs="+", choices=SCENES, default=SCENES)
     p.add_argument("--phases", nargs="+", choices=PHASES)
     p.add_argument("--rounds", type=int)

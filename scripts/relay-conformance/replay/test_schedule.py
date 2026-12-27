@@ -16,6 +16,7 @@ class Schedule(unittest.TestCase):
             inject_s=0,
             grace_ms=1000,
             seed=17,
+            corpus="mixed",
         )
         self.rates = rates_for(SCENES, {k: 100 for k in SCENES})
 
@@ -74,6 +75,23 @@ class Schedule(unittest.TestCase):
         p.update(count=1)
         b = dict(p, jobs=[{"at_ns": 0, "scene": "json", "ref": "foreign"}], warm=[])
         self.assertRaises((ValueError, RuntimeError), check_plan, p, b)
+
+    def test_corpus_is_preregistered(self):
+        p = plan_for(self.args, self.rates, "long", "steady", 2)
+        self.assertEqual(p["corpus"], "mixed")
+        self.args.corpus = "repeat"
+        p2 = plan_for(self.args, self.rates, "long", "steady", 2)
+        self.assertEqual(p2, dict(p, corpus="repeat"))
+        from hashlib import sha256
+        ref = f"r14/{p['seed']}/steady/long/0"
+        row = dict(ref="r14_" + sha256(ref.encode()).hexdigest()[:24], scene="long",
+                   at_ns=0, a_slow=False, a_reject=False, d_limited=False,
+                   input_sha256="1"*64, expect="text_64x64_done", corpus="mixed")
+        b = dict(p, jobs=[row], warm=[])
+        p["count"] = 1
+        check_plan(p, b)
+        row["corpus"] = "repeat"
+        self.assertRaises(RuntimeError, check_plan, p, b)
 
     def test_no_cutoff_drift(self):
         p = plan_for(self.args, self.rates, "json", "steady", 1)

@@ -285,6 +285,7 @@ func (d *driver) run() {
 func main() {
 	mode := flag.String("mode", "", "plan|matrix|origin|drive")
 	scene := flag.String("scene", "json", "workload")
+	corpus := flag.String("corpus", "mixed", "mixed|repeat")
 	phase := flag.String("phase", "steady", "phase")
 	seed := flag.Int("seed", 17, "external block seed")
 	count := flag.Int("n", 10, "offers")
@@ -308,10 +309,10 @@ func main() {
 		check(json.NewEncoder(os.Stdout).Encode(all))
 		return
 	case "plan":
-		if !slices.Contains(scenes, *scene) || (*phase != "steady" && *phase != "congested") || *count < 1 || *warmCount < 0 || *inject <= 0 || *drain < *grace || *grace < 0 || *warm < 0 {
+		if (*corpus != "mixed" && *corpus != "repeat") || !slices.Contains(scenes, *scene) || (*phase != "steady" && *phase != "congested") || *count < 1 || *warmCount < 0 || *inject <= 0 || *drain < *grace || *grace < 0 || *warm < 0 {
 			panic("invalid plan")
 		}
-		b := Block{*scene, *phase, *seed, int64(*warm), int64(*inject), int64(*grace), int64(*drain), schedule(*scene, "warm", *seed, *warmCount, *warm), schedule(*scene, *phase, *seed, *count, *inject)}
+		b := Block{*scene, *phase, *seed, int64(*warm), int64(*inject), int64(*grace), int64(*drain), scheduleCorpus(*scene, "warm", *corpus, *seed, *warmCount, *warm), scheduleCorpus(*scene, *phase, *corpus, *seed, *count, *inject)}
 		check(json.NewEncoder(os.Stdout).Encode(b))
 		return
 	}
