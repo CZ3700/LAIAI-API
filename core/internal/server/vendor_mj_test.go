@@ -291,6 +291,7 @@ func TestE05MJTasks(t *testing.T) {
 			}
 		}
 	})
+	creativeBalance(t, r, int(m.created.Load()), 0)
 	if m.created.Load() != m.polls.Load() || m.downloads.Load() != m.seeds.Load() || m.created.Load() != int32(len(mjOperations))*m.seeds.Load() {
 		t.Fatalf("counts %d/%d/%d/%d", m.created.Load(), m.polls.Load(), m.downloads.Load(), m.seeds.Load())
 	}
@@ -435,6 +436,7 @@ func TestE05MJErrors(t *testing.T) {
 			}
 		}
 	}
+	creativeBalance(t, r, 0, 2)
 	var totals struct{ Pending, Released int }
 	if err := r.db.Raw(`SELECT count(*) FILTER(WHERE h.status=0 AND h.amount=0.03123456 AND r.phase='confirming') pending,
 		count(*) FILTER(WHERE h.status=2 AND r.phase='terminal' AND t.status='failed' AND coalesce(t.cost_usd,0)=0) released

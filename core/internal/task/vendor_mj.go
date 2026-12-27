@@ -14,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/relay"
 	"gorm.io/gorm"
 )
 
@@ -163,11 +164,21 @@ func mjButtonCommand(raw, local string) (model, public string) {
 }
 
 func mjPublicButtons(t *Task, a Artifact) []mjButton {
-	out := make([]mjButton, 0, len(a.MJButtons))
+	// Different opaque suffixes can collapse onto the same public verb.
+	// Never offer a button the client cannot address unambiguously.
+	counts := make(map[string]int)
+	buttons := make([]mjButton, 0, len(a.MJButtons))
 	for _, btn := range a.MJButtons {
 		_, public := mjButtonCommand(btn.CustomID, t.TaskID)
 		if public != "" {
+			counts[public]++
 			btn.CustomID = public
+			buttons = append(buttons, btn)
+		}
+	}
+	out := buttons[:0]
+	for _, btn := range buttons {
+		if counts[btn.CustomID] == 1 {
 			out = append(out, btn)
 		}
 	}
@@ -337,7 +348,7 @@ func (s *Service) HandleMJNativeSubmit(c *gin.Context) {
 		return
 	}
 	in, ok := mjNativeInput(mjOperation(c.Request.URL.Path), params)
-	if !ok {
+	if !ok || !mjPromptMatches(mjMode(c.Request.URL.Path), strField(params, "prompt")) {
 		mjResp(c, 4, "invalid MJ action or fields", "")
 		return
 	}
@@ -348,6 +359,9 @@ func (s *Service) HandleMJNativeSubmit(c *gin.Context) {
 }
 
 func (s *Service) getMJForKey(c *gin.Context, key *identity.APIKey, id string, shared bool) (*Task, error) {
+	if id == "" || len(id) > 128 {
+		return nil, gorm.ErrRecordNotFound
+	}
 	t, err := s.getForKey(c.Request.Context(), key, id, shared)
 	if err != nil {
 		return nil, err
@@ -358,24 +372,52 @@ func (s *Service) getMJForKey(c *gin.Context, key *identity.APIKey, id string, s
 	return t, nil
 }
 
+func mjCompletedImage(t *Task) bool {
+	if t.Status != StatusSucceeded || expectedKind(t) != "image" || !validMJID(t.UpstreamTaskID) || t.hideArtifacts {
+		return false
+	}
+	return t.WorkflowVersion != 2 || len(t.Artifacts) > 0 && t.Artifacts[0].Kind == "image"
+}
+
+// The parent and child must be authorized by the same routing revision.
+// Changing model mapping in-place is a change of target even if the channel,
+// configuration and credential IDs have all stayed the same.
+func (s *Service) mjBoundTarget(c *gin.Context, key *identity.APIKey, t *Task) (*relay.Channel, error) {
+	rl, ok := s.routeAuthority()
+	if !ok {
+		return nil, errUnavailable
+	}
+	ctx, err := rl.PinRoute(c.Request.Context())
+	if err != nil || rl.CheckReader(ctx, key) != nil {
+		return nil, errUnavailable
+	}
+	c.Request = c.Request.WithContext(ctx)
+	if t.ChannelID == 0 || !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
+		return nil, gorm.ErrRecordNotFound
+	}
+	target, err := rl.PinnedTarget(ctx, key, t.Model, t.ChannelID, t.ChannelConfigID)
+	if err != nil || !taskTargetMatches(t, target) {
+		return nil, gorm.ErrRecordNotFound
+	}
+	binding, _ := s.resolveTaskBillingRuleForChannel(ctx, target, t.Model)
+	if t.UpstreamModel != "" && resolveTaskUpstreamModel(target, binding, t.Model) != t.UpstreamModel {
+		return nil, gorm.ErrRecordNotFound
+	}
+	return target, nil
+}
+
 func (s *Service) pinMJReference(c *gin.Context, key *identity.APIKey, in *SubmitInput) error {
 	ref, err := s.getMJForKey(c, key, in.ParentID, false)
 	if err != nil {
 		return err
 	}
-	if ref.Status != StatusSucceeded || expectedKind(ref) != "image" || !validMJID(ref.UpstreamTaskID) || ref.ChannelID == 0 || ref.hideArtifacts {
+	if !mjCompletedImage(ref) {
 		return gorm.ErrRecordNotFound
+	}
+	if _, err := s.mjBoundTarget(c, key, ref); err != nil {
+		return err
 	}
 	ctx := c.Request.Context()
-	if !s.acceptsNativeTask(ctx, ref.OrgID, ref.APIKeyID, ref.TaskID) {
-		return gorm.ErrRecordNotFound
-	}
-	if rl, ok := s.routeAuthority(); ok {
-		target, err := rl.PinnedTarget(ctx, key, ref.Model, ref.ChannelID, ref.ChannelConfigID)
-		if err != nil || !taskTargetMatches(ref, target) {
-			return gorm.ErrRecordNotFound
-		}
-	}
 	switch in.Action {
 	case "action":
 		custom, ok := s.resolveMJButton(ctx, ref, strField(in.Params, "customId"))
@@ -408,21 +450,16 @@ func (s *Service) HandleMJSeed(c *gin.Context) {
 		taskLookupError(c, err)
 		return
 	}
-	if t.Status != StatusSucceeded || expectedKind(t) != "image" || !validMJID(t.UpstreamTaskID) {
+	if !mjCompletedImage(t) {
 		taskErr(c, 404, "image seed not available")
 		return
 	}
+	ch, err := s.mjBoundTarget(c, key, t)
+	if err != nil {
+		taskLookupError(c, err)
+		return
+	}
 	ctx := c.Request.Context()
-	rl, ok := s.routeAuthority()
-	if !ok || rl.CheckReader(ctx, key) != nil || !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
-		denyUnavailable(c)
-		return
-	}
-	ch, err := rl.PinnedTarget(ctx, key, t.Model, t.ChannelID, t.ChannelConfigID)
-	if err != nil || !taskTargetMatches(t, ch) {
-		taskErr(c, 404, "task not found")
-		return
-	}
 	id, plain, enc, err := s.taskCredential(ctx, t, ch)
 	if err != nil {
 		denyUnavailable(c)
@@ -460,12 +497,12 @@ func (s *Service) HandleMJSeed(c *gin.Context) {
 }
 
 func mjSeed(resp *http.Response, remote string) (string, error) {
-	raw, _, err := readTaskReceipt(resp, 64<<10)
+	raw, err := readCreativeReceipt(resp, 64<<10)
 	if err != nil || resp.StatusCode != 200 {
 		return "", errUnavailable
 	}
 	var out mjSubmitResp
-	if json.Unmarshal(raw, &out) != nil || out.Code != 1 {
+	if json.Unmarshal(raw, &out) != nil || out.Code != 1 || !out.consistentStatus() {
 		return "", errUnavailable
 	}
 	if _, _, ok := out.resolve(remote); !ok {

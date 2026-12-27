@@ -157,6 +157,9 @@ func (s *Service) sunoData(ctx context.Context, t *Task) (any, error) {
 }
 
 func (s *Service) sunoView(ctx context.Context, key *identity.APIKey, id string) (gin.H, error) {
+	if id == "" || len(id) > 128 {
+		return nil, gorm.ErrRecordNotFound
+	}
 	t, err := s.getForKey(ctx, key, id, true)
 	if err != nil {
 		return nil, err

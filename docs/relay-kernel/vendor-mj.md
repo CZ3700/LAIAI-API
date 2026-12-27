@@ -13,7 +13,7 @@
 
 - `POST /suno/submit/:action` 接受 MUSIC 或 LYRICS，大小写不敏感。自动选择 `suno_music` 或 `suno_lyrics`，固定大写出站。两者都接受 `prompt` 和布尔 `make_instrumental`，未指定时取 false。MUSIC 也接受 `gpt_description_prompt`、`title`、`tags`、`negative_tags`、`mv`，缺省版本为 `chirp-v3-0`。必须提供非空文本。拒绝客户指定模型、远端引用、回调地址和未知字段。
 - `GET /suno/fetch/:task_id` 和 `POST /suno/fetch` 使用平台任务号。批查的 `ids` 最多 30 项，忽略不可见项。查询只读本地任务与产物。文本与标题来自加密产物。音频与封面只呈现平台路径，保留主副顺序，普通响应没有上游任务号或片段 ID。
-- 使用 `suno` 渠道，沿用原任务的功能权限和按次估价。每个任务只计一次，沿用原有 `per_call_usd`、Suno 约定的每百万输出单价折算或 requests 规则。没有按片段新设价格。提交消息只回显明确的成功短语，重放可能为空。无法证明接收的 POST 返回 202 和平台任务号，不重发。
+- 使用 `suno` 渠道，沿用原任务的功能权限和按次估价。每个成功任务只计一次，沿用原有 `per_call_usd`、Suno 约定的每百万输出单价折算或 requests 规则。没有按片段新设价格。提交消息只回显明确的成功短语，重放可能为空。无法证明接收的 POST 返回 202 和平台任务号，不重发。
 
 ## Midjourney-proxy
 
@@ -32,15 +32,19 @@
 | GET `/task/:id/fetch`、POST `/task/list-by-condition` | 单查和批查平台任务号。批查最多 30 个。v2 读取本地产物，不为列表发起上游请求 |
 | GET `/task/:id/image-seed`、GET `/image/:id` | 读取原任务数字种子、图片。种子使用原任务渠道凭据。图片走受控下载客户端，拒绝过大响应，不将客户或渠道凭据交给文件服务 |
 
-仅使用 `midjourney` 渠道。新动作沿用 `per_call_usd` 或按请求的计费规则。每次提交计一次，不按输出个数新增收费，也不根据模式自动改价。批查、单查、种子和下载不新建付费任务。原始按钮只存于加密产物。无原始按钮、非成功父任务、跨组织、跨密钥、跨模式和凭据变更均不能派生。暂不支持用等待交互中的任务作为 modal 来源。
+仅使用 `midjourney` 渠道。新动作沿用 `per_call_usd` 或按请求的计费规则。每个成功任务计一次，不按输出个数新增收费，也不根据模式自动改价。批查、单查、种子和下载不新建付费任务。原始按钮只存于加密产物。无原始按钮、非成功父任务、跨组织、跨密钥、跨模式和凭据变更均不能派生。暂不支持用等待交互中的任务作为 modal 来源。
 
-新增入口拒绝自定义取址、未支持字段和跨厂商转发。请求体上限为 10 MiB，新动作上传字段按严格 Base64 验证，单项解码后最多 4 MiB。数组最多 5 项，blend 至少 2 项。同步上传及种子响应最多 64 KiB，MJ 图片下载最多 16 MiB。同步上传没有厂商任务号，确认、加密产物、扣款和终态在同一事务提交。部分回执、不可判定的失败和不合规地址保持待确认，绝不重投。明确的参数拒绝释放冻结。待确认任务仍占渠道并发。相同幂等键只重放已有平台结果。
+新增入口拒绝自定义取址、未支持字段、与前缀冲突的速度参数和跨厂商转发。通用任务入口同样不能用调用者填写的厂商号续接任务。请求体上限为 10 MiB，新动作上传字段按严格 Base64 验证，单项解码后最多 4 MiB。数组最多 5 项，blend 至少 2 项。同步上传及种子响应最多 64 KiB。图片和封面下载最多 16 MiB，新增音频和视频产物下载分别最多 64 MiB、256 MiB。音视频必须有明确长度，范围请求以完整文件大小为准。同步上传没有厂商任务号，确认、加密产物、扣款和终态在同一事务提交。部分回执、不可判定的失败和不合规地址保持待确认，绝不重投。明确的参数拒绝释放冻结。待确认任务仍占渠道并发。相同幂等键只重放已有平台结果。
+
+## 逐操作回退与异常处理
+
+在现有 `media.workflow.disabled_adapters` 中追加 `midjourney/<action>/mjproxy-v1` 或 `suno/<ACTION>/sunoapi-v1` 即可拒绝相应的新创建。MJ 的动作名为末段小写，换脸使用 `swap`。Suno 的动作名为 `MUSIC` 或 `LYRICS`。关闭扩展操作不改变原有六个无模式动作的开关。回执含冲突的任务号、状态或重复字段时保持待确认。同步上传的第二条产物写入失败也不会部分扣款。检索任务号核对 `task_runs.phase`、`task_steps.confirmation` 和 `ledger_holds`，不得凭未知回执再次投递。
 
 ## 本地复验
 
 使用项目测试专用 PostgreSQL 及本机 Caddy。测试只用回环 HTTP 夹具、占位文本、合成标识和无效域名，不生成或下载真实媒体。
 
 ```sh
-LAIAI_TEST_CADDY=1 go test -tags=sonic -count=1 -race ./core/internal/task ./core/internal/server -run '^Test(E05MJ|E05Suno|MJ|Suno|M03MJ|M06)'
+LAIAI_TEST_CADDY=1 go test -tags=sonic -count=1 -race ./core/internal/task ./core/internal/server -run '^Test(E05Creative|E05MJ|E05Suno|MJ|MediaMJ|Suno|M06|TaskSucceededEmptyURLRetries)'
 make vet
 ```

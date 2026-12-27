@@ -78,6 +78,7 @@ func (midjourneyTask) SubmitRequest(ctx context.Context, ch *relay.Channel, cred
 // mjSubmitResp：mjproxy 提交响应。
 type mjSubmitResp struct {
 	mjQueryIdentity
+	Status     string `json:"status"`
 	Properties struct {
 		Status string `json:"status"`
 	} `json:"properties"`
@@ -86,12 +87,29 @@ type mjSubmitResp struct {
 	Result      json.RawMessage `json:"result"` // 通常 string 的 MJ 任务 id；describe/shorten 也同形
 }
 
+func (r *mjSubmitResp) consistentStatus() bool {
+	for _, status := range []string{r.Status, r.Properties.Status} {
+		switch strings.ToUpper(strings.TrimSpace(status)) {
+		case "":
+		case "FAILURE", "FAILED", "ERROR", "CANCEL", "CANCELLED", "CANCELED":
+			if r.Code == 1 || r.Code == 21 || r.Code == 22 {
+				return false
+			}
+		default:
+			if r.Code == 4 || r.Code == 24 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (a midjourneyTask) ParseSubmit(resp *http.Response) (string, error) {
-	body, _, err := readTaskReceipt(resp, 1<<20)
+	body, err := readCreativeReceipt(resp, 1<<20)
 	if err != nil {
 		return "", fmt.Errorf("midjourney: read submit response: %w", err)
 	}
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK && !(a.native && (resp.StatusCode == 400 || resp.StatusCode == 422)) {
 		return "", fmt.Errorf("midjourney: submit HTTP %d", resp.StatusCode)
 	}
 	var r mjSubmitResp
@@ -99,7 +117,7 @@ func (a midjourneyTask) ParseSubmit(resp *http.Response) (string, error) {
 		return "", fmt.Errorf("midjourney: submit response not json")
 	}
 	id, ok := providerScalarID(r.Result)
-	if !ok || id != "" && !validMJID(id) {
+	if !r.consistentStatus() || !ok || id != "" && !validMJID(id) {
 		return "", ErrMissingUpstreamTaskID
 	}
 	first, second, ok := r.resolve(id)
@@ -108,7 +126,7 @@ func (a midjourneyTask) ParseSubmit(resp *http.Response) (string, error) {
 	}
 	switch r.Code {
 	case 1, 21, 22: // 成功/已存在/排队中——都有任务在跑
-		if id == "" || r.Properties.Status == "FAILURE" || r.Properties.Status == "CANCEL" {
+		if resp.StatusCode != 200 || id == "" {
 			return "", fmt.Errorf("midjourney: submit ok but empty result id")
 		}
 		if r.Code == 21 {
@@ -206,7 +224,7 @@ func (a midjourneyTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 }
 
 func (midjourneyTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
-	body, _, err := readTaskReceipt(resp, 4<<20)
+	body, err := readCreativeReceipt(resp, 4<<20)
 	if err != nil {
 		return QueryResult{}, fmt.Errorf("midjourney: read fetch response: %w", err)
 	}

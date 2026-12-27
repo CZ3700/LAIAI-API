@@ -71,23 +71,40 @@ func (s sunoTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credenti
 	return req, nil
 }
 
-// sunoEnvelope：提交/查询共用外壳 {code:string, message, data:T}。成功码是小写 "success"。
+// Clip IDs belong to a different namespace. Their task references must
+// agree with the requested job but their own IDs need only be unique.
+type sunoTaskRefs struct {
+	TaskID      string `json:"task_id"`
+	CamelTask   string `json:"taskId"`
+	ParentID    string `json:"parent_id"`
+	CamelParent string `json:"parentId"`
+}
+
+func (r sunoTaskRefs) matches(id string) bool {
+	return matchesQueryID(id, r.TaskID, r.CamelTask, r.ParentID, r.CamelParent)
+}
+
+type sunoTaskIdentity struct {
+	sunoTaskRefs
+	ID string `json:"id"`
+}
+
+func (r sunoTaskIdentity) resolve(remote string) (string, bool) {
+	id := firstNonEmptyStr(remote, r.TaskID, r.CamelTask, r.ParentID, r.CamelParent, r.ID)
+	return id, r.matches(id) && matchesQueryID(id, r.ID)
+}
+
 func (a sunoTask) ParseSubmit(resp *http.Response) (string, error) {
-	raw, _, err := readTaskReceipt(resp, 1<<20)
+	raw, err := readCreativeReceipt(resp, 1<<20)
 	if err != nil {
 		return "", err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if resp.StatusCode != 400 && resp.StatusCode != 422 {
-			return "", fmt.Errorf("suno: submit status %d", resp.StatusCode)
-		}
-		if _, err := decodeTaskObject(raw); err != nil {
-			return "", ErrMissingUpstreamTaskID
-		}
+	successStatus := resp.StatusCode >= 200 && resp.StatusCode < 300
+	if !successStatus && resp.StatusCode != 400 && resp.StatusCode != 422 {
+		return "", fmt.Errorf("suno: submit status %d", resp.StatusCode)
 	}
 	var parsed struct {
-		ID      string `json:"id"`
-		TaskID  string `json:"task_id"`
+		sunoTaskIdentity
 		Code    string `json:"code"`
 		Message string `json:"message"`
 		Data    string `json:"data"` // 提交 data = 裸 task id 字符串
@@ -96,8 +113,9 @@ func (a sunoTask) ParseSubmit(resp *http.Response) (string, error) {
 		return "", fmt.Errorf("suno: submit parse: %w", err)
 	}
 	// 仅参数/内容类判客户端短路 failover；聚合上游侧故障走换渠道（对抗 review 修）。
+	observed, consistent := parsed.resolve(parsed.Data)
 	if parsed.Code != "success" {
-		if parsed.Data != "" || parsed.ID != "" || parsed.TaskID != "" {
+		if !consistent || observed != "" {
 			return "", ErrMissingUpstreamTaskID
 		}
 		if parsed.Code != "" && submitErrorIsClientFault(parsed.Code+" "+parsed.Message) {
@@ -105,7 +123,7 @@ func (a sunoTask) ParseSubmit(resp *http.Response) (string, error) {
 		}
 		return "", fmt.Errorf("suno: submit failed upstream (code=%s)", parsed.Code)
 	}
-	if resp.StatusCode >= 300 || !validRemoteID(parsed.Data) || !matchesQueryID(parsed.Data, parsed.TaskID, parsed.ID) {
+	if !successStatus || !validRemoteID(parsed.Data) || !consistent {
 		return "", ErrMissingUpstreamTaskID
 	}
 	if a.ack != nil && (parsed.Message == "ok" || parsed.Message == "success" || parsed.Message == "提交成功") {
@@ -145,6 +163,7 @@ func sunoNormalizeStatus(s string) string {
 }
 
 type sunoClip struct {
+	sunoTaskRefs
 	Title    string          `json:"title"`
 	Text     string          `json:"text"`
 	ID       json.RawMessage `json:"id"`
@@ -171,7 +190,7 @@ func (a sunoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	return a.ParseQueryFor(resp, "")
 }
 func (sunoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
-	raw, _, err := readTaskReceipt(resp, 1<<20)
+	raw, err := readCreativeReceipt(resp, 1<<20)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -181,19 +200,15 @@ func (sunoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, 
 	// 兼容批量 fetch ({code, data:[{status, fail_reason, data:[clips]}]})、
 	// 单对象 callback ({code, data:{status, ...}}) 与平铺顶层对象 ({status, data:[clips]/audio_url})。
 	type sunoItem struct {
-		TaskID     string    `json:"task_id"`
-		ParentID   string    `json:"parent_id"`
-		ID         string    `json:"id"`
+		sunoTaskIdentity
 		Status     string    `json:"status"`
 		FailReason string    `json:"fail_reason"`
 		AudioURL   string    `json:"audio_url"`
 		Data       sunoClips `json:"data"`
 	}
 	var root struct {
-		Code       string          `json:"code"`
-		ID         string          `json:"id"`
-		TaskID     string          `json:"task_id"`
-		ParentID   string          `json:"parent_id"`
+		Code string `json:"code"`
+		sunoTaskIdentity
 		Status     string          `json:"status"`
 		FailReason string          `json:"fail_reason"`
 		AudioURL   string          `json:"audio_url"`
@@ -204,6 +219,10 @@ func (sunoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, 
 	}
 	if root.Code != "" && root.Code != "success" {
 		return QueryResult{}, errUnavailable
+	}
+	wanted, ok := root.resolve(remote)
+	if !ok {
+		return QueryResult{}, errRemoteConflict
 	}
 	var item sunoItem
 	trimmedData := bytes.TrimSpace(root.Data)
@@ -243,8 +262,11 @@ func (sunoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, 
 			}
 			found := false
 			for _, candidate := range items {
-				id := firstNonEmptyStr(candidate.ParentID, candidate.TaskID, candidate.ID)
-				if (remote != "" && remote == id) || (len(items) == 1 && (id == "" || remote == "")) {
+				id, ok := candidate.resolve("")
+				if !ok {
+					return QueryResult{}, errRemoteConflict
+				}
+				if (wanted != "" && wanted == id) || (len(items) == 1 && (id == "" || wanted == "")) {
 					if found {
 						return QueryResult{}, errRemoteConflict
 					}
@@ -265,13 +287,21 @@ func (sunoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, 
 	default:
 		return QueryResult{Status: StatusRunning}, nil // 本轮无回执，下轮重试
 	}
-	id := firstNonEmptyStr(remote, item.ParentID, item.TaskID, item.ID, root.ParentID, root.TaskID, root.ID)
-	if !matchesQueryID(id, item.ParentID, item.TaskID, item.ID, root.ParentID, root.TaskID, root.ID) {
+	id, ok := item.resolve(wanted)
+	if !ok || root.Status != "" && sunoNormalizeStatus(root.Status) != sunoNormalizeStatus(item.Status) {
 		return QueryResult{}, errRemoteConflict
 	}
+	for _, clip := range item.Data {
+		if !clip.matches(id) {
+			return QueryResult{}, errRemoteConflict
+		}
+	}
 	out := QueryResult{FailReason: item.FailReason}
-	// 失败判定是 OR：fail_reason 非空即失败（即使 status 未到失败态）。
+	// 未终态但已有失败原因时沿用原有失败判定。成功与失败证据冲突时继续确认。
 	if item.FailReason != "" {
+		if sunoNormalizeStatus(item.Status) == StatusSucceeded {
+			return QueryResult{}, errRemoteConflict
+		}
 		out.Status = StatusFailed
 		return out, nil
 	}

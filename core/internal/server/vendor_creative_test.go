@@ -205,6 +205,7 @@ func TestE05Suno(t *testing.T) {
 		}
 		prev = id
 	}
+	creativeBalance(t, r, int(polls.Load()), 1)
 	if sends.Load() != before+1 {
 		t.Fatal("unconfirmed receipt replayed")
 	}

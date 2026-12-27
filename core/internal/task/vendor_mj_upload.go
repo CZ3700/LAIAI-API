@@ -1,17 +1,11 @@
 package task
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
-	"strconv"
-	"strings"
 	"time"
-
-	"github.com/gin-gonic/gin"
 )
 
 func (t *Task) isMJUpload() bool {
@@ -21,12 +15,12 @@ func (t *Task) isMJUpload() bool {
 // An upload returns one URL per input in the same POST. Do not invent an
 // upstream ID, retry the upload or declare a partial result successful.
 func parseMJUpload(resp *http.Response, count int) (QueryResult, error) {
-	raw, _, err := readTaskReceipt(resp, 64<<10)
-	if err != nil || resp.StatusCode != 200 {
+	raw, err := readCreativeReceipt(resp, 64<<10)
+	if err != nil || (resp.StatusCode != 200 && resp.StatusCode != 400 && resp.StatusCode != 422) {
 		return QueryResult{}, errUnavailable
 	}
 	var ack mjSubmitResp
-	if json.Unmarshal(raw, &ack) != nil {
+	if json.Unmarshal(raw, &ack) != nil || !ack.consistentStatus() {
 		return QueryResult{}, errUnavailable
 	}
 	if id, alias, ok := ack.resolve(""); !ok || id != "" || alias != "" {
@@ -38,7 +32,7 @@ func parseMJUpload(resp *http.Response, count int) (QueryResult, error) {
 		}
 	}
 	var refs []string
-	if ack.Code != 1 || ack.Properties.Status == "FAILURE" || ack.Properties.Status == "CANCEL" || json.Unmarshal(ack.Result, &refs) != nil || len(refs) != count {
+	if resp.StatusCode != 200 || ack.Code != 1 || json.Unmarshal(ack.Result, &refs) != nil || len(refs) != count {
 		return QueryResult{}, errUnavailable
 	}
 	result := QueryResult{Status: StatusSucceeded}
@@ -68,36 +62,4 @@ func (s *Service) finishMJUpload(slot *dispatchSlot, t *Task, resp *http.Respons
 		}
 	}
 	return s.unconfirmed(t, "acceptance_unknown", "")
-}
-
-// Check the response before writing a successful status or any bytes. The
-// same ceiling applies to the original image URL and the artifact endpoint.
-func boundedMJImage(c *gin.Context, resp *http.Response) bool {
-	if resp.StatusCode != 200 && resp.StatusCode != 206 {
-		return true
-	}
-	const limit int64 = 16 << 20
-	if resp.ContentLength > limit {
-		taskErr(c, 502, "image too large")
-		return false
-	}
-	if resp.StatusCode == 206 {
-		_, full, ok := strings.Cut(resp.Header.Get("Content-Range"), "/")
-		n, err := strconv.ParseInt(full, 10, 64)
-		if !ok || err != nil || n < 1 || n > limit {
-			taskErr(c, 502, "invalid image size")
-			return false
-		}
-	}
-	if c.Request.Method == http.MethodHead || resp.ContentLength >= 0 {
-		return true
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil || int64(len(body)) > limit {
-		taskErr(c, 502, "invalid image size")
-		return false
-	}
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	resp.ContentLength = int64(len(body))
-	return true
 }

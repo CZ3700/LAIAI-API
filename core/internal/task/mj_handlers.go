@@ -14,7 +14,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -108,7 +107,11 @@ func (s *Service) submitMJ(c *gin.Context, key *identity.APIKey, in SubmitInput)
 		s.writeSubmitError(c, err)
 	case errors.As(err, &rejected):
 		mjResp(c, 4, clipReason("upstream rejected: "+rejected.Message, 300), "")
-	case errors.Is(err, relay.ErrModelNotPriced) || errors.Is(err, relay.ErrNoChannel):
+	case errors.Is(err, errUnsupportedAction), errors.Is(err, ErrNoTaskAdaptor):
+		mjResp(c, 4, "action not supported on this route", "")
+	case errors.Is(err, errPinnedCredential):
+		mjResp(c, 4, "referenced task not available", "")
+	case errors.Is(err, relay.ErrModelNotPriced), errors.Is(err, relay.ErrNoChannel):
 		mjResp(c, 4, "action not available (model "+model+" not priced or no channel)", "")
 	case errors.Is(err, errCreateWindow), errors.Is(err, ErrConcurrencyLimit):
 		mjResp(c, 23, "concurrency limit reached, retry later", "")
@@ -212,17 +215,33 @@ func (s *Service) mjProxyFetch(c *gin.Context, t *Task) ([]byte, bool) {
 	if t.UpstreamTaskID == "" {
 		return nil, false
 	}
-	ch := &relay.Channel{}
-	if err := s.DB.First(ch, t.ChannelID).Error; err != nil {
-		return nil, false
+	var ch *relay.Channel
+	if _, configured := s.routeAuthority(); configured {
+		reader, ok := c.Request.Context().Value(readerKey{}).(*identity.APIKey)
+		if !ok {
+			return nil, false
+		}
+		var err error
+		ch, err = s.mjBoundTarget(c, reader, t)
+		if err != nil {
+			return nil, false
+		}
+	} else {
+		// Preserve continuation on legacy internal services without an HTTP
+		// route authority. Public gateways always have one.
+		ctx := c.Request.Context()
+		ch = &relay.Channel{}
+		if err := s.DB.WithContext(ctx).First(ch, t.ChannelID).Error; err != nil {
+			return nil, false
+		}
+		if t.ChannelConfigID != 0 {
+			relay.HydrateChannelConfig(s.DB.WithContext(ctx), ch, t.ChannelConfigID)
+		}
+		if !taskTargetMatches(t, ch) || !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
+			return nil, false
+		}
 	}
 	ctx := c.Request.Context()
-	if t.ChannelConfigID != 0 {
-		relay.HydrateChannelConfig(s.DB.WithContext(ctx), ch, t.ChannelConfigID)
-	}
-	if !taskTargetMatches(t, ch) || !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
-		return nil, false
-	}
 	id, credential, enc, err := s.taskCredential(ctx, t, ch)
 	if err != nil || s.validateDispatchCredential(ctx, ch, t.OrgID, id, t.Model, enc) != nil {
 		return nil, false
@@ -244,7 +263,7 @@ func (s *Service) mjProxyFetch(c *gin.Context, t *Task) ([]byte, bool) {
 	}
 	defer resp.Body.Close()
 	s.recordCredentialResponse(ctx, ch, id, t.Model, enc, resp)
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	raw, err := readCreativeReceipt(resp, 4<<20)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		return nil, false
 	}
@@ -310,18 +329,30 @@ func (s *Service) HandleMJList(c *gin.Context) {
 		taskErr(c, http.StatusForbidden, "this api key is not allowed from your ip address")
 		return
 	}
-	var req struct {
-		IDs []string `json:"ids"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil || len(req.IDs) == 0 {
-		c.JSON(http.StatusOK, []any{})
+	body, err := readJSONBodyMap(c)
+	if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+		nativeBodyError(c, err)
 		return
 	}
-	if len(req.IDs) > 30 {
-		req.IDs = req.IDs[:30]
+	var ids []any
+	for name, value := range body {
+		if strings.EqualFold(name, "ids") {
+			items, valid := value.([]any)
+			if !valid || ids != nil {
+				c.JSON(http.StatusOK, []any{})
+				return
+			}
+			ids = items
+		}
 	}
-	out := make([]map[string]any, 0, len(req.IDs))
-	for _, id := range req.IDs {
+	ids = ids[:min(len(ids), 30)]
+	out := make([]map[string]any, 0, len(ids))
+	for _, item := range ids {
+		id, ok := item.(string)
+		if !ok {
+			c.JSON(http.StatusOK, []any{})
+			return
+		}
 		t, err := s.getMJForKey(c, key, id, true)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			continue
@@ -330,10 +361,9 @@ func (s *Service) HandleMJList(c *gin.Context) {
 			denyUnavailable(c)
 			return
 		}
-		if t.Provider == "midjourney" {
-			out = append(out, mjTaskShape(t))
-		}
+		out = append(out, mjTaskShape(t))
 	}
+	c.Header("Cache-Control", "private, no-store")
 	c.JSON(http.StatusOK, out)
 }
 

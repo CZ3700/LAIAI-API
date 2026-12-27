@@ -13,6 +13,10 @@ func TestE05SunoReceiptIdentity(t *testing.T) {
 		`{"code":"success","task_id":"another","data":[{"task_id":"job","status":"SUCCESS"}]}`,
 		`{"code":"success","data":[{"parent_id":"job","task_id":"another","status":"SUCCESS"}]}`,
 		`{"code":"success","data":[{"task_id":"job","id":"another","status":"SUCCESS"}]}`,
+		`{"code":"success","data":[{"task_id":"job","parentId":"another","status":"SUCCESS"}]}`,
+		`{"code":"success","data":[{"task_id":"job","status":"SUCCESS","fail_reason":"not ready"}]}`,
+		`{"code":"success","status":"FAILURE","data":{"task_id":"job","status":"SUCCESS"}}`,
+		`{"code":"success","status":"SUCCESS","data":[{"task_id":"another","audio_url":"https://example.invalid/a"}]}`,
 		`{"code":"success","data":[{"task_id":"job","status":"SUCCESS"},{"task_id":"job","status":"FAILURE"}]}`,
 		`{"code":"success","data":[{"task_id":"job","status":"SUCCESS","data":[{"id":"one","audio_url":"https://example.invalid/a"},{"id":"one","audio_url":"https://example.invalid/b"}]}]}`,
 	} {
@@ -23,6 +27,7 @@ func TestE05SunoReceiptIdentity(t *testing.T) {
 	for _, raw := range []string{
 		`{"code":"invalid_action","message":"invalid","data":"job"}`,
 		`{"code":"invalid_action","message":"invalid","task_id":"job"}`,
+		`{"code":"invalid_action","message":"invalid","parent_id":"job"}`,
 	} {
 		id, err := (sunoTask{}).ParseSubmit(fixtureResp(200, raw))
 		if _, rejected := errors.AsType[*UpstreamRejectedError](err); rejected || id != "" || err == nil {

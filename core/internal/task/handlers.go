@@ -357,7 +357,7 @@ func (s *Service) proxyDirectContent(c *gin.Context, t *Task, guarded *http.Clie
 	}
 	ct := resp.Header.Get("Content-Type")
 	if t.Provider == "midjourney" {
-		if !boundedMJImage(c, resp) {
+		if !boundedCreativeContent(c, t, "image", resp) {
 			return
 		}
 		ct = safeContentType(ct, "image")

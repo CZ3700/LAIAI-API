@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // Synthetic JSON only. Neither the proxy nor the test retrieves any of the
@@ -129,6 +131,7 @@ func TestE05MJUpload(t *testing.T) {
 	if sends.Load() != before+6 {
 		t.Fatalf("upload was repeated or polled %d", sends.Load()-before)
 	}
+	creativeBalance(t, r, int(before/2)+1, 5)
 	var totals struct{ Paid, Released, Pending, Remote int }
 	if err := r.peer.Raw(`SELECT count(*) FILTER (WHERE t.status='succeeded' AND h.status=1 AND h.captured_amount=0.03123456) paid,
 		count(*) FILTER (WHERE t.status='failed' AND h.status=2 AND coalesce(t.cost_usd,0)=0) released,
@@ -192,5 +195,78 @@ func TestE05MJDownloadLimit(t *testing.T) {
 	}
 	if readCount.Load() != 4 {
 		t.Fatalf("unexpected repeats %d", readCount.Load())
+	}
+}
+
+func TestE05MJUploadAtomic(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("artifact_failure=%v", fail), func(t *testing.T) {
+			entered, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			var sends atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if sends.Add(1) == 1 {
+					close(entered)
+					<-resume
+				}
+				fmt.Fprint(w, `{"code":1,"result":["https://example.invalid/private-one","https://example.invalid/private-two"]}`)
+			}))
+			defer up.Close()
+			defer release()
+			r := newMediaRig(t, up.URL, 300)
+			enableCreative(t, r, up.URL, "midjourney", "mj_upload")
+			app := creativeApp(t, r, "midjourney")
+			if fail {
+				mediaSQL(t, r.db, `CREATE FUNCTION stop_upload() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN RAISE EXCEPTION 'test-artifact-write'; END $$`)
+				mediaSQL(t, r.db, `CREATE TRIGGER stop_upload BEFORE INSERT ON task_artifacts FOR EACH ROW WHEN (NEW.ordinal=2) EXECUTE FUNCTION stop_upload()`)
+			}
+			type reply struct {
+				code int
+				out  map[string]any
+			}
+			submit := func() reply {
+				w, out := mediaReq(app, "POST", "/fast/mj/submit/upload-discord-images", r.key, mjUpload, map[string]string{"Idempotency-Key": "same-upload"})
+				return reply{w.Code, out}
+			}
+			done := make(chan reply, 1)
+			go func() { done <- submit() }()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no upload dispatch")
+			}
+			second := submit()
+			release()
+			first := <-done
+			id, _ := second.out["result"].(string)
+			if second.code != 202 || second.out["phase"] != "dispatching" || id == "" || sends.Load() != 1 {
+				t.Fatalf("in-flight replay %+v, %d sends", second, sends.Load())
+			}
+			replay := submit()
+			if sends.Load() != 1 {
+				t.Fatal("duplicate upload")
+			}
+			if !fail {
+				if first.code != 200 || first.out["taskId"] != id || replay.out["taskId"] != id {
+					t.Fatalf("commit lost %+v %+v", first, replay)
+				}
+				creativeCharge(t, r, id, "mjproxy-v1")
+				creativeBalance(t, r, 1, 0)
+				return
+			}
+			for _, item := range []reply{first, replay} {
+				if item.code != 202 || item.out["phase"] != "confirming" || item.out["result"] != id {
+					t.Fatalf("false success %+v", item)
+				}
+			}
+			creativeBalance(t, r, 0, 1)
+			var n int
+			if err := r.peer.Raw(`SELECT count(*) FROM task_steps s WHERE s.task_id=? AND s.confirmation='unknown'
+				AND NOT EXISTS(SELECT 1 FROM task_artifacts WHERE task_id=s.task_id)
+				AND NOT EXISTS(SELECT 1 FROM task_events WHERE task_id=s.task_id AND kind='terminal')`, id).Scan(&n).Error; err != nil || n != 1 {
+				t.Fatalf("partial settlement %d %v", n, err)
+			}
+		})
 	}
 }
