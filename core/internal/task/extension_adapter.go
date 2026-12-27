@@ -24,24 +24,20 @@ func (s *Service) acceptsNativeTask(ctx context.Context, orgID, keyID uint64, ta
 	return s.extensionStore().AcceptsBuiltinTask(ctx, orgID, keyID, taskID)
 }
 
-// Preselection can only narrow the candidates. Pinned routes and the
-// selected channel are still checked again by prepareVideoAction.
-func nativeTaskFilter(ctx context.Context, p mediaPolicy, in SubmitInput) func(*relay.Channel) error {
-	switch relay.VendorFamily(ctx) {
-	case "google", "vertex-ai":
-		return func(ch *relay.Channel) error {
-			if !ch.AllowsVeo(ch.UpstreamModel(in.Model)) {
-				return relay.ErrNoChannel
-			}
-			return nil
-		}
-	case "xai":
-		return func(ch *relay.Channel) error {
-			probe := in
-			return planXAI(ctx, p, &probe, ch, ch.UpstreamModel(in.Model))
-		}
-	default:
+// Filter each hydrated subtarget before ordering or selecting credentials.
+// Parent actions use their pinned route. Unscoped, generic creation keeps
+// the ordinary picker, including signed extensions.
+func (s *Service) nativeTaskFilter(ctx context.Context, p mediaPolicy, in SubmitInput, path string) func(*relay.Channel) error {
+	if in.parent != nil || in.PinChannelID != 0 || (relay.VendorFamily(ctx) == "" && in.creativeVersion == "" && !needsVideoCapability(in)) {
 		return nil
+	}
+	return func(ch *relay.Channel) error {
+		if ch == nil || !usesNativeTask(ch.Provider, ch.Converter) {
+			return relay.ErrNoChannel
+		}
+		probe := cloneSubmitInput(in)
+		_, err := s.configureTaskRoute(ctx, p, &probe, &submitCandidate{channel: ch}, path, "")
+		return err
 	}
 }
 

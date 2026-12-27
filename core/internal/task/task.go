@@ -381,79 +381,24 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 			}
 		}
 	} else {
-		picked, err := s.pickAvailableTaskChannel(ctx, routeKey, in.Model, 0, map[uint64]bool{}, failedSubs, nativeTaskFilter(ctx, policy, rawIn))
+		picked, err := s.pickAvailableTaskChannel(ctx, routeKey, in.Model, 0, map[uint64]bool{}, failedSubs, s.nativeTaskFilter(ctx, policy, rawIn, reqPath))
 		if err != nil {
 			return nil, err
 		}
 		ch, credID, credEnc, credential = picked.channel, picked.credentialID, picked.encrypted, picked.credential
 	}
-	binding, bRule := s.resolveTaskBillingRuleForChannel(ctx, ch, in.Model)
-	var price *relay.ModelPrice
-	if bRule == nil {
-		var perr error
-		price, perr = s.taskPrice(ctx, in.Model)
-		if perr != nil {
-			return nil, perr
-		}
-	}
-	fwd, routeErr := s.resolveTaskForwardForChannel(ctx, ch, in.Model, reqPath)
-	if routeErr != nil {
-		return nil, routeErr
-	}
 	taskID := idgen.NewTaskLogID()
 	if run != nil {
 		taskID = run.TaskID
 	}
-	ad, err := s.taskAdaptor(ctx, ch, fwd, in.OrgID, in.APIKeyID, in.Model, taskID, nil)
+	selected := submitCandidate{channel: ch}
+	price, err := s.configureTaskRoute(ctx, policy, &rawIn, &selected, reqPath, taskID)
 	if err != nil {
 		return nil, err
 	}
-	if _, xai := ad.(xaiVideoTask); xai && (bRule != nil || price == nil || !price.PerCallUSD.IsPositive()) {
-		return nil, errUnsupportedAction
-	}
+	ad, fwd := selected.adaptor, selected.forward
+	binding, bRule := selected.binding, selected.rule
 	image := in.dashScopeNative && relay.IsDashScopeImage(reqPath)
-	if in.dashScopeNative && !allowsDashScopeTaskPrice(image, bRule, price) {
-		return nil, relay.ErrModelNotPriced
-	}
-	if in.creativeVersion == "mjproxy-v1" {
-		if _, ok := ad.(midjourneyTask); !ok {
-			return nil, errUnsupportedAction
-		}
-		mj := midjourneyTask{mode: mjMode(in.InboundPath), native: true}
-		if in.Action == "upload-discord-images" {
-			items, _ := in.Params["base64Array"].([]any)
-			mj.uploads = len(items)
-			if mj.uploads == 0 || mj.uploads > 5 {
-				return nil, errUnsupportedAction
-			}
-		}
-		ad = mj
-	}
-	if in.creativeVersion != "" && fwd != nil {
-		// This ingress only accepts the built-in adapter's fixed operation,
-		// never an operator path, second stage or callback substitution.
-		return nil, errUnsupportedAction
-	}
-	if err := planNativeProtocol(&rawIn, ad, ch.Provider, resolveTaskUpstreamModel(ch, binding, in.Model), policy); err != nil {
-		return nil, err
-	}
-	if err := s.prepareVideoAction(ctx, policy, &rawIn, ch, resolveTaskUpstreamModel(ch, binding, in.Model), ad); err != nil {
-		return nil, err
-	}
-	if run != nil {
-		if _, isVeo := ad.(veoTask); isVeo {
-			for _, fields := range []map[string]any{in.Params, in.RawBody} {
-				parameters, _ := fields["parameters"].(map[string]any)
-				for _, value := range []any{fields["sampleCount"], fields["n"], parameters["sampleCount"]} {
-					if value != nil {
-						if v, ok := anyFloat64(value); !ok || v != 1 {
-							return nil, &UpstreamRejectedError{400, "sampleCount: this route supports one sample"}
-						}
-					}
-				}
-			}
-		}
-	}
 	_, isVolc := ad.(volcengineTask)
 	effectiveSID := clientSID
 	autoSID := false
@@ -1100,6 +1045,83 @@ func (s *Service) pickTaskChannel(
 	return s.extensionStore().PickTaskChannel(ctx, nil, key, model, exclude, failedSubs, usesNativeTask, eligible)
 }
 
+// configureTaskRoute applies the same constraints when qualifying a
+// built-in candidate and when binding the selected task. The caller owns
+// its input copy. Only the selected route can pin extension or parent state.
+func (s *Service) configureTaskRoute(ctx context.Context, policy mediaPolicy, in *SubmitInput, route *submitCandidate, reqPath, taskID string) (*relay.ModelPrice, error) {
+	ch := route.channel
+	binding, bRule := s.resolveTaskBillingRuleForChannel(ctx, ch, in.Model)
+	var price *relay.ModelPrice
+	if bRule == nil {
+		var perr error
+		price, perr = s.taskPrice(ctx, in.Model)
+		if perr != nil {
+			return nil, perr
+		}
+	}
+	fwd, routeErr := s.resolveTaskForwardForChannel(ctx, ch, in.Model, reqPath)
+	if routeErr != nil {
+		return nil, routeErr
+	}
+	ad, err := s.taskAdaptor(ctx, ch, fwd, in.OrgID, in.APIKeyID, in.Model, taskID, nil)
+	if err != nil {
+		return nil, err
+	}
+	if _, xai := ad.(xaiVideoTask); xai && (bRule != nil || price == nil || !price.PerCallUSD.IsPositive()) {
+		return nil, errUnsupportedAction
+	}
+	image := in.dashScopeNative && relay.IsDashScopeImage(reqPath)
+	if in.dashScopeNative && !allowsDashScopeTaskPrice(image, bRule, price) {
+		return nil, relay.ErrModelNotPriced
+	}
+	if in.creativeVersion == "mjproxy-v1" {
+		if _, ok := ad.(midjourneyTask); !ok {
+			return nil, errUnsupportedAction
+		}
+		mj := midjourneyTask{mode: mjMode(in.InboundPath), native: true}
+		if in.Action == "upload-discord-images" {
+			items, _ := in.Params["base64Array"].([]any)
+			mj.uploads = len(items)
+			if mj.uploads == 0 || mj.uploads > 5 {
+				return nil, errUnsupportedAction
+			}
+		}
+		ad = mj
+	}
+	if in.creativeVersion != "" && bRule != nil && bRule.BillingType != pricing.BillingTypeRequests {
+		return nil, relay.ErrModelNotPriced
+	}
+	if in.creativeVersion != "" && fwd != nil {
+		// This ingress only accepts the built-in adapter's fixed operation,
+		// never an operator path, second stage or callback substitution.
+		return nil, errUnsupportedAction
+	}
+	upstream := resolveTaskUpstreamModel(ch, binding, in.Model)
+	if err := planNativeProtocol(in, ad, ch.Provider, upstream, policy); err != nil {
+		return nil, err
+	}
+	if err := s.prepareVideoAction(ctx, policy, in, ch, upstream, ad); err != nil {
+		return nil, err
+	}
+	if in.versioned {
+		if _, isVeo := ad.(veoTask); isVeo {
+			for _, fields := range []map[string]any{in.Params, in.RawBody} {
+				parameters, _ := fields["parameters"].(map[string]any)
+				for _, value := range []any{fields["sampleCount"], fields["n"], parameters["sampleCount"]} {
+					if value != nil {
+						if v, ok := anyFloat64(value); !ok || v != 1 {
+							return nil, &UpstreamRejectedError{400, "sampleCount: this route supports one sample"}
+						}
+					}
+				}
+			}
+		}
+	}
+	route.adaptor, route.forward = ad, fwd
+	route.binding, route.rule = binding, bRule
+	return price, nil
+}
+
 type submitCandidate struct {
 	channel                    *relay.Channel
 	adaptor                    Adaptor
@@ -1227,7 +1249,7 @@ func (s *Service) nextSubmitCandidate(ctx context.Context, key *identity.APIKey,
 	t *Task, raw SubmitInput, policy mediaPolicy, requireAssetPlan bool) (*submitCandidate, error) {
 	var lastErr error
 	for {
-		next, err := s.pickAvailableTaskChannel(ctx, key, t.Model, attempt, tried, failedSubs, nativeTaskFilter(ctx, policy, raw))
+		next, err := s.pickAvailableTaskChannel(ctx, key, t.Model, attempt, tried, failedSubs, s.nativeTaskFilter(ctx, policy, raw, path))
 		if err != nil {
 			if lastErr != nil {
 				return nil, lastErr
