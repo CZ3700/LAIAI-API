@@ -282,7 +282,39 @@ func (cursor *routeCursor) remainingCandidate(c *routedCandidate) *routedCandida
 	return &selected
 }
 
-func (s *routeSnapshot) visibleModels(key *identity.APIKey) map[string]string {
+// Directory lookups cannot start a worker or pick a random backend. Walk
+// accessible tiers in order and project each parent onto authorized children.
+func (s *routeSnapshot) directoryCandidate(key *identity.APIKey, model string, store *ExtensionStore) *Channel {
+	allowed := func(ch *Channel, configID uint64, provider string) bool {
+		if ch.Converter != "" {
+			return ValidConverter(ch.Converter)
+		}
+		if nativeProvider(provider) {
+			return true
+		}
+		if !validExtensionConfig(ch) {
+			return false
+		}
+		scope := ExtensionScope{OrgID: key.OrgID, ChannelID: ch.ID, ConfigID: configID, Model: model}
+		for _, op := range []string{"chat.text", "video.task"} {
+			if _, ok := s.extensions.route(store, extensionTarget{ExtensionScope: scope, Operation: op}, provider); ok {
+				return true
+			}
+		}
+		return false
+	}
+	cursor := newRouteCursor(nil, key, s, model, nil, nil, "", nil, 0)
+	for _, tier := range cursor.tiers {
+		for _, candidate := range tier {
+			if target := projectCandidate(candidate, allowed); target != nil {
+				return target.ch
+			}
+		}
+	}
+	return nil
+}
+
+func (s *routeSnapshot) visibleModels(key *identity.APIKey, store *ExtensionStore) map[string]string {
 	out := make(map[string]string)
 	if key == nil {
 		return out
@@ -302,11 +334,10 @@ func (s *routeSnapshot) visibleModels(key *identity.APIKey) map[string]string {
 		}
 	}
 	for m := range models {
-		cursor := newRouteCursor(nil, key, s, m, nil, nil, "", nil, 0)
-		if len(cursor.tiers) == 0 {
+		ch := s.directoryCandidate(key, m, store)
+		if ch == nil {
 			continue
 		}
-		ch := cursor.tiers[0][0].ch
 		provider := ch.Provider
 		if len(ch.subTargets) > 0 {
 			best := ch.subTargets[0]

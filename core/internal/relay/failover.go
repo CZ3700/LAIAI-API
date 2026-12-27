@@ -159,7 +159,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		}
 		inv.Attempts = budget.calls
 		var sent bool
-		resp, sent, e = r.sendChatRequest(ch, nil, credID, upReq)
+		resp, sent, e = r.sendChatRequest(ch, nil, credID, credEnc, upReq)
 		RecordCredentialResponse(ctx, r.DB, ch, credID, o.model, credEnc, resp)
 		if e != nil || resp != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 			rejected := resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408

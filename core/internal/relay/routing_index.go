@@ -909,7 +909,7 @@ func (r *Relay) VisibleModelsForKey(key *identity.APIKey) (map[string]string, er
 	if err != nil {
 		return nil, err
 	}
-	return snap.visibleModels(key), nil
+	return snap.visibleModels(key,r.Extensions), nil
 }
 
 // HydrateChannelConfig hydrates a Channel with a specific channel_configs target ID (used when polling tasks).

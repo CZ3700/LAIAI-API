@@ -81,12 +81,12 @@ func TestR03ChildScopes(t *testing.T) {
 			t.Fatal("untried sibling was lost")
 		}
 	}
-	if owned := s.visibleModels(key)["m"]; owned != "anthropic" {
+	if owned := s.visibleModels(key, nil)["m"]; owned != "anthropic" {
 		t.Errorf("reported parent instead of selected provider: %q", owned)
 	}
 	base.subTargets = nil
 	base.hasSubRelations = true
-	if _, found := s.visibleModels(key)["m"]; found {
+	if _, found := s.visibleModels(key, nil)["m"]; found {
 		t.Error("disabled children restored the parent")
 	}
 }

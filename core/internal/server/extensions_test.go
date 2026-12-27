@@ -66,6 +66,11 @@ func startExtensionFixture(t *testing.T, base string, worker bool) *extensionFix
 	if err = db.Exec(tables).Error; err != nil {
 		t.Fatal(err)
 	}
+	// Apply the additive column from migration 0026. PostgreSQL renewals
+	// are covered separately with the actual migration and two gateways.
+	if err = db.Exec("ALTER TABLE adapter_references ADD COLUMN account_hash varchar(64) NOT NULL DEFAULT ''").Error; err != nil {
+		t.Fatal(err)
+	}
 	if err = db.Exec("INSERT INTO ext_settings (name,value) VALUES ('advanced_custom_allow_private','true')").Error; err != nil {
 		t.Fatal(err)
 	}

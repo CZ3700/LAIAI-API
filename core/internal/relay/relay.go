@@ -1747,7 +1747,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			sent = true
 			resp, err = socket.exchange(payload.protocol, ch, upReq)
 		} else {
-			resp, sent, err = r.sendChatRequest(ch, extension, credID, upReq)
+			resp, sent, err = r.sendChatRequest(ch, extension, credID, credEnc, upReq)
 		}
 		RecordCredentialResponse(origReqCtx, r.DB, ch, credID, model, credEnc, resp)
 		if err != nil || resp != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {

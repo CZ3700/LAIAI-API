@@ -27,7 +27,7 @@ func (r *Relay) HandleListModels(c *gin.Context) {
 		relayErr(c, http.StatusServiceUnavailable, "model list unavailable")
 		return
 	}
-	served := snap.visibleModels(key)
+	served := snap.visibleModels(key, r.Extensions)
 	models := make([]string, 0, len(served))
 	for model := range served {
 		if snap.catalog.prices[model] != nil {

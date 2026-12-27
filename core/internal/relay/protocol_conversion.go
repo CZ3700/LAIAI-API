@@ -115,6 +115,7 @@ func (e *protocolEnvelope) conversionMissing(ad adapter, level string) string {
 }
 
 func (e *protocolEnvelope) inspectChat(req map[string]any, raw []byte) *protocolProblem {
+	e.chatInput = req
 	if req["stream"] == true {
 		e.require("stream", "stream")
 	}

@@ -323,7 +323,7 @@ func (r *Relay) PricedModelsForKey(ctx context.Context, key *identity.APIKey) (m
 	if err := r.checkViewAccess(ctx, key, s); err != nil {
 		return nil, err
 	}
-	visible := s.visibleModels(key)
+	visible := s.visibleModels(key, r.Extensions)
 	out := make(map[string]CatalogModel, len(visible))
 	for name, provider := range visible {
 		b := s.catalog.bindings[name]

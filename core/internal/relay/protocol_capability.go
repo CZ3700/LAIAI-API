@@ -583,7 +583,7 @@ func (r *Relay) HandleCapabilities(c *gin.Context) {
 		return
 	}
 	if (snap.catalog.prices[model] == nil && snap.catalog.bindings[model] == nil) ||
-		len(newRouteCursor(nil, key, snap, model, nil, nil, "", nil, 0).tiers) == 0 {
+		snap.directoryCandidate(key, model, r.Extensions) == nil {
 		relayErr(c, 404, "model not found")
 		return
 	}

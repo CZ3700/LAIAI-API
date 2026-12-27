@@ -142,6 +142,13 @@ func (pkg SignedAdapter) signedBy(keys map[string]ed25519.PublicKey) bool {
 	return err == nil && len(key) == ed25519.PublicKeySize && ed25519.Verify(key, msg, pkg.Signature)
 }
 
+// Two legacy video aliases are resolved by task drivers without a chat
+// profile. Neither can be taken over by a released extension.
+func nativeProvider(provider string) bool {
+	_, known := ProfileFor(provider)
+	return known || provider == "ali" || provider == "atp_video"
+}
+
 func compileAdapter(keys map[string]ed25519.PublicKey, pkg SignedAdapter, now time.Time) (*compiledAdapter, error) {
 	if pkg.ExpiresAt <= now.Unix() || !pkg.signedBy(keys) {
 		return nil, ErrAdapterUnavailable
@@ -150,7 +157,7 @@ func compileAdapter(keys map[string]ed25519.PublicKey, pkg SignedAdapter, now ti
 	if forward.DecodeAdapterJSON(pkg.Manifest, &m) != nil || m.Schema != 1 || !providerName.MatchString(m.Provider) || !releaseName.MatchString(m.Version) {
 		return nil, ErrAdapterUnavailable
 	}
-	if _, builtIn := ProfileFor(m.Provider); builtIn || m.Provider == "ali" || m.Provider == "atp_video" {
+	if nativeProvider(m.Provider) {
 		return nil, ErrAdapterConflict
 	}
 	if m.HostMin == 0 && m.HostMax == 0 {

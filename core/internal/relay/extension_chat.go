@@ -47,6 +47,22 @@ func (r *Relay) acceptsChatCandidate(snap *routeSnapshot, key *identity.APIKey, 
 			return false
 		}
 	}
+	if e.chatInput != nil && !e.directory {
+		upstream := r.ResolveUpstreamModel(ch, model)
+		input := cloneProtocolValue(e.chatInput).(map[string]any)
+		input["model"] = upstream
+		input, _ = e.prepareAttempt(input, ch, upstream, 0)
+		stream, _ := e.chatInput["stream"].(bool)
+		if s, _ := input["stream"].(bool); s != stream || input["model"] != upstream {
+			return false
+		}
+		if route.input.Accepts("stream") {
+			input["stream"] = stream
+		}
+		if _, err := projectExtensionInput(route.input, "chat.text", input); err != nil {
+			return false
+		}
+	}
 	return true
 }
 
@@ -63,7 +79,7 @@ func (r *Relay) pinChat(ctx context.Context, snap *routeSnapshot, ch *Channel, k
 		return nil, ErrAdapterUnavailable
 	}
 	call, err := r.Extensions.Pin(ctx, snapshot, ch, key.OrgID, key.ID, model, "chat.text", session, stream, prior != nil)
-	if err == nil && prior != nil && (call.ref.Digest != prior.Digest || call.ref.CredentialID != prior.CredentialID) {
+	if err == nil && prior != nil && (call.ref.Digest != prior.Digest || call.ref.CredentialID != prior.CredentialID || call.ref.AccountHash != prior.AccountHash) {
 		return nil, ErrAdapterUnavailable
 	}
 	return call, err
@@ -77,6 +93,9 @@ func (e *ExtensionCall) buildRequest(ctx context.Context, ch *Channel, credentia
 		req["stream"] = stream
 	}
 	body, err := e.encode(ctx, req)
+	if errors.Is(err, forward.ErrMapping) {
+		return nil, &protocolProblem{http.StatusBadRequest, "invalid_request_error", "", "input not supported by selected adapter"}
+	}
 	if errors.Is(err, adapterhost.ErrIsolation) || errors.Is(err, adapterhost.ErrUnavailable) {
 		return nil, &protocolProblem{http.StatusServiceUnavailable, "service_unavailable", "", "adapter unavailable"}
 	}
@@ -190,11 +209,11 @@ func (e *ExtensionCall) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 
 // The host owns the dialer. No redirect or retry is permitted for an
 // extension: a transport error does not prove that the upstream rejected it.
-func (r *Relay) sendChatRequest(ch *Channel, ext *ExtensionCall, credID uint64, req *http.Request) (*http.Response, bool, error) {
+func (r *Relay) sendChatRequest(ch *Channel, ext *ExtensionCall, credID uint64, enc string, req *http.Request) (*http.Response, bool, error) {
 	if ext == nil {
 		return sendOnce(r.clientFor(ch), req)
 	}
-	if err := ext.Check(req.Context(), ch, credID); err != nil {
+	if err := ext.check(req.Context(), ch, credID, enc); err != nil {
 		return nil, false, err
 	}
 	client := *r.guardedClient(ch.OwnerOrgID == 0 && r.advancedAllowPrivate())

@@ -40,6 +40,7 @@ type protocolEnvelope struct {
 	store, background, prewarm, managed bool
 	orgID, keyID                        uint64
 	sessionRef                          *extensionReference
+	chatInput                           map[string]any
 	publicModel                         string
 	objects                             []protocolObject
 	sensitive, directory                bool

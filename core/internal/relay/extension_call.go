@@ -28,6 +28,7 @@ type extensionReference struct {
 	ConfigID     uint64
 	Model        string
 	ScopeHash    string
+	AccountHash  string
 	CredentialID uint64
 	ExpiresAt    int64
 }
@@ -130,7 +131,7 @@ func (s *ExtensionStore) Pin(ctx context.Context, snapshot *ExtensionSnapshot, c
 			if prior.ExpiresAt <= now.Unix() || prior.ChannelID != ref.ChannelID || prior.ConfigID != ref.ConfigID || prior.Model != ref.Model || prior.ScopeHash != ref.ScopeHash {
 				return nil, ErrAdapterUnavailable
 			}
-			ref.Digest, ref.CredentialID, pinned = prior.Digest, prior.CredentialID, true
+			ref.Digest, ref.CredentialID, ref.AccountHash, pinned = prior.Digest, prior.CredentialID, prior.AccountHash, true
 		}
 	}
 	if !pinned {
@@ -174,7 +175,42 @@ func (s *ExtensionStore) Pin(ctx context.Context, snapshot *ExtensionSnapshot, c
 	return &ExtensionCall{adapter: ad, store: s, ref: ref, pinned: pinned, transient: transient}, nil
 }
 
+// A slot ID is reusable. Account identity must survive legitimate managed
+// rotation, but must change on replacement, transfer or loss of management.
+func adapterAccount(db *gorm.DB, ch *Channel, id uint64, selected string) (string, error) {
+	manager := NewCredentialManager(db, nil)
+	target := credentialTarget(ch, id)
+	lease, managed, err := loadLease(db, target)
+	if err != nil {
+		return "", ErrAdapterUnavailable
+	}
+	source, enc, err := manager.dispatchSource(db, ch, id)
+	if err != nil || enc == "" || credentialScope(source) != leaseScope(ch) {
+		return "", ErrAdapterUnavailable
+	}
+	if !managed {
+		if selected != "" && selected != enc {
+			return "", ErrAdapterUnavailable
+		}
+		return protocolDigest("adapter-key-v1", target, enc), nil
+	}
+	if lease.CredentialEnc != enc || lease.Provider != ch.Provider || lease.ScopeHash != leaseScope(ch) || lease.AccountRef == "" {
+		return "", ErrAdapterUnavailable
+	}
+	if selected != "" && selected != enc {
+		now, err := manager.clock(db)
+		if err != nil || lease.PreviousEnc != selected || lease.PreviousUntil <= now {
+			return "", ErrAdapterUnavailable
+		}
+	}
+	return protocolDigest("adapter-account-v1", target, lease.Provider, lease.Kind, lease.Project, lease.AccountRef), nil
+}
+
 func (e *ExtensionCall) Check(ctx context.Context, ch *Channel, credID uint64) error {
+	return e.check(ctx, ch, credID, "")
+}
+
+func (e *ExtensionCall) check(ctx context.Context, ch *Channel, credID uint64, selected string) error {
 	scope := ExtensionScope{OrgID: e.ref.OrgID, ChannelID: e.ref.ChannelID, ConfigID: e.ref.ConfigID, Model: e.ref.Model}
 	db := e.store.db.WithContext(ctx)
 	current, err := loadExtensionChannel(db, scope)
@@ -185,13 +221,18 @@ func (e *ExtensionCall) Check(ctx context.Context, ch *Channel, credID uint64) e
 	// by this call. A later alias publication cannot retarget an in-flight job.
 	current.routeView, current.taskDeployment = ch.routeView, ch.taskDeployment
 	if e.ref.ChannelID != ch.ID || e.ref.ConfigID != ch.SelectedConfigID || e.ref.ScopeHash != extensionScopeHash(ch, e.ref.Model) || e.ref.ScopeHash != extensionScopeHash(current, e.ref.Model) ||
-		e.pinned && e.ref.CredentialID != credID {
+		(e.pinned || e.held) && e.ref.CredentialID != credID {
 		return ErrAdapterUnavailable
 	}
 	if _, ad, err := e.store.load(db, e.ref.Digest, true); err != nil || ad.manifest.Provider != current.Provider {
 		return ErrAdapterUnavailable
 	}
+	account, err := adapterAccount(db, ch, credID, selected)
+	if err != nil || (e.pinned || e.held) && e.ref.AccountHash != account {
+		return ErrAdapterUnavailable
+	}
 	if !e.held {
+		e.ref.AccountHash = account
 		e.ref.CredentialID = credID
 		if !e.pinned {
 			res := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&e.ref)
@@ -204,7 +245,7 @@ func (e *ExtensionCall) Check(ctx context.Context, ch *Channel, credID uint64) e
 		}
 		if e.pinned {
 			res := e.ref.query(db.Model(&extensionReference{})).
-				Where("digest = ? AND credential_id = ? AND scope_hash = ? AND model = ? AND channel_id = ? AND config_id = ? AND expires_at > ?", e.ref.Digest, credID, e.ref.ScopeHash, e.ref.Model, ch.ID, ch.SelectedConfigID, e.store.now().Unix()).
+				Where("account_hash = ? AND digest = ? AND credential_id = ? AND scope_hash = ? AND model = ? AND channel_id = ? AND config_id = ? AND expires_at > ?", e.ref.AccountHash, e.ref.Digest, credID, e.ref.ScopeHash, e.ref.Model, ch.ID, ch.SelectedConfigID, e.store.now().Unix()).
 				Update("expires_at", e.ref.ExpiresAt)
 			if res.Error != nil || res.RowsAffected != 1 {
 				return ErrAdapterConflict
@@ -279,8 +320,9 @@ func chatMessages(v any) bool {
 	return true
 }
 
-func (e *ExtensionCall) encode(ctx context.Context, input map[string]any) ([]byte, error) {
-	plan := e.adapter.input
+// Project the same input at candidate selection and dispatch. Mapping is
+// declarative and bounded. No worker is started for an unselected route.
+func projectExtensionInput(plan *forward.Mapping, operation string, input map[string]any) (map[string]any, error) {
 	model, ok := input["model"].(string)
 	if !ok || model == "" {
 		return nil, forward.ErrMapping
@@ -293,7 +335,7 @@ func (e *ExtensionCall) encode(ctx context.Context, input map[string]any) ([]byt
 			return nil, forward.ErrMapping
 		}
 	}
-	if e.adapter.manifest.Operation == "chat.text" {
+	if operation == "chat.text" {
 		if !chatMessages(input["messages"]) {
 			return nil, forward.ErrMapping
 		}
@@ -303,7 +345,13 @@ func (e *ExtensionCall) encode(ctx context.Context, input map[string]any) ([]byt
 			}
 		}
 	}
-	mapped, err := plan.Apply(input)
+	return plan.Apply(input)
+}
+
+func (e *ExtensionCall) encode(ctx context.Context, input map[string]any) ([]byte, error) {
+	plan := e.adapter.input
+	model, _ := input["model"].(string)
+	mapped, err := projectExtensionInput(plan, e.adapter.manifest.Operation, input)
 	if err != nil {
 		return nil, err
 	}
@@ -448,8 +496,17 @@ func (ad *compiledAdapter) trialModes() []string {
 func (s *ExtensionStore) synthetic(ctx context.Context, ad *compiledAdapter) (ExtensionTrial, error) {
 	proof := ExtensionTrial{Digest: ad.digest, Modes: ad.trialModes()}
 	encoded, decoded := sha256.New(), sha256.New()
-	paths := []string{ad.manifest.Path, ad.endpoint.PollPath, ad.endpoint.DownloadPath}
-	if err := json.NewEncoder(encoded).Encode(paths); err != nil {
+	// Canonicalize object order and exclude publication metadata. Optional
+	// fields, error policies and script changes may be invisible on examples.
+	var input, output map[string]any
+	if forward.DecodeAdapterJSON(ad.manifest.Input, &input) != nil || forward.DecodeAdapterJSON(ad.manifest.Output, &output) != nil {
+		return ExtensionTrial{}, ErrAdapterOutput
+	}
+	m := ad.manifest
+	if err := json.NewEncoder(encoded).Encode([]any{m.Schema, m.Provider, m.Operation, m.Protocol, m.Transport, m.Driver, m.Path, ad.endpoint.PollPath, ad.endpoint.DownloadPath, m.Features, input, sha256.Sum256([]byte(ad.script))}); err != nil {
+		return ExtensionTrial{}, err
+	}
+	if err := json.NewEncoder(decoded).Encode([]any{output, m.Errors}); err != nil {
 		return ExtensionTrial{}, err
 	}
 	for _, method := range proof.Modes {
@@ -497,15 +554,27 @@ func (s *ExtensionStore) trialPair(ctx context.Context, ad *compiledAdapter, met
 	if err != nil {
 		return nil, nil, err
 	}
-	sample, err := ad.output.Fixture(output)
-	if err != nil {
-		return nil, nil, err
+	decode := func() (map[string]any, error) {
+		sample, err := ad.output.Fixture(output)
+		if err != nil {
+			return nil, err
+		}
+		raw, err := json.Marshal(sample)
+		if err != nil {
+			return nil, err
+		}
+		return call.decode(ctx, method, raw)
 	}
-	raw, err := json.Marshal(sample)
-	if err != nil {
-		return nil, nil, err
+	var delta map[string]any
+	if method == "decodeEvent" {
+		output["finish_reason"] = ""
+		delta, err = decode()
+		if err != nil || delta["finish_reason"] != "" {
+			return nil, nil, ErrAdapterOutput
+		}
+		output["finish_reason"], output["text"] = "stop", ""
 	}
-	canonical, err := call.decode(ctx, method, raw)
+	canonical, err := decode()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -515,6 +584,9 @@ func (s *ExtensionStore) trialPair(ctx context.Context, ad *compiledAdapter, met
 		}
 	} else if canonical["finish_reason"] == "" {
 		return nil, nil, ErrAdapterOutput
+	}
+	if delta != nil {
+		return body, map[string]any{"delta": delta, "terminal": canonical}, nil
 	}
 	return body, canonical, nil
 }

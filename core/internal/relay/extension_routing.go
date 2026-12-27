@@ -13,6 +13,7 @@ import (
 // Neither this snapshot nor a positive eligibility check can authorize a send.
 type extensionRoute struct {
 	key                       forward.AdapterKey
+	input                     *forward.Mapping
 	digest, signer, publicKey string
 	workerDigest              string
 	approvedUntil             int64
@@ -64,7 +65,7 @@ func (s *ExtensionStore) snapshot(tx *gorm.DB) (*ExtensionSnapshot, error) {
 			continue
 		}
 		versions[v.Digest] = extensionRoute{
-			key: ad.manifest.AdapterKey, digest: v.Digest, stream: ad.manifest.Features.Stream,
+			key: ad.manifest.AdapterKey, input: ad.input, digest: v.Digest, stream: ad.manifest.Features.Stream,
 			signer: v.SigningKey, publicKey: string(s.keys[v.SigningKey]), approvedUntil: v.ApprovedUntil,
 			needsWorker: ad.manifest.Driver == "js",
 		}
@@ -74,12 +75,20 @@ func (s *ExtensionStore) snapshot(tx *gorm.DB) (*ExtensionSnapshot, error) {
 	}
 	for _, binding := range bindings {
 		snapshot.bindings[binding.Target] = binding
-		current, ok := versions[binding.Digest]
-		if !ok || current.key.Operation != binding.Target.Operation {
+		current, active := versions[binding.Digest]
+		previous, prior := versions[binding.PreviousDigest]
+		// Cohort selection only depends on provider and tenant. When the
+		// unselected release expires, a cold snapshot must agree with a warm
+		// one. An empty digest still rejects the expired release's own cohort.
+		key := current.key
+		if !active {
+			key = previous.key
+		}
+		if key.Operation != binding.Target.Operation {
 			continue
 		}
-		selection := forward.AdapterSelection{Key: current.key, Digest: current.digest, RolloutBPS: binding.RolloutBPS}
-		if previous, ok := versions[binding.PreviousDigest]; ok && previous.key.Provider == current.key.Provider && previous.key.Operation == current.key.Operation {
+		selection := forward.AdapterSelection{Key: key, Digest: current.digest, RolloutBPS: binding.RolloutBPS}
+		if prior && previous.key.Provider == key.Provider && previous.key.Operation == key.Operation {
 			selection.PreviousVersion, selection.PreviousDigest = previous.key.Version, previous.digest
 		}
 		_, digest, err := (*forward.Resolver)(nil).ResolveAdapter(binding.Target.OrgID, selection)
