@@ -1987,7 +1987,13 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		capW = newLogCaptureWriter(origWriter, capLimit, stream, logContentEnabled)
 		c.Writer = capW
 	}
-	if ch.ThinkingToContent == 1 && payload.protocol.operation == ModeChat && !nativeVendor {
+	claude, projectingMessages := origWriter.(*anthropicWriter)
+	if projectingMessages {
+		_, fromClaude := ad.(anthropicAdapter)
+		_, fromVertex := ad.(vertexAdapter)
+		claude.st.external = !(fromClaude || fromVertex && vertexClaudeFromCtx(c))
+	}
+	if ch.ThinkingToContent == 1 && payload.protocol.operation == ModeChat && !nativeVendor && !projectingMessages {
 		ttc = &thinkingToContentWriter{ResponseWriter: c.Writer, stream: stream}
 		c.Writer = ttc
 	}
@@ -2054,9 +2060,25 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	}
 	if origReqCtx.Err() == nil && wire.writeErr == nil {
 		finalizeBridge(origWriter)
-		// A syntactically valid Chat call can still fail projection to
-		// Gemini (for example, scalar arguments). Terminal state, delivery
-		// and billing must use the result the client actually received.
+		// A valid Chat response may not project to the requested dialect.
+		// Delivery, terminal status and billing follow the actual projection.
+		if projectingMessages {
+			if stream {
+				outBytes = claude.st.modelBytes
+			}
+			if claude.st.failed {
+				if streamErr == nil {
+					streamErr = errInvalidOutput
+				}
+				u.completed = false
+				u.FinishReason = ""
+				if claude.st.modelBytes == 0 {
+					u = usage{metadataOnly: true}
+				}
+			} else if claude.st.finish != "" {
+				u.FinishReason = claude.st.finish
+			}
+		}
 		if g, ok := origWriter.(*geminiInboundWriter); ok && g.bridge.failed && wire.writeErr == nil {
 			if streamErr == nil {
 				streamErr = errInvalidOutput

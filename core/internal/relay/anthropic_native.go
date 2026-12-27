@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -63,6 +65,69 @@ func messagesHeaders(h http.Header) (string, bool) {
 	return strings.Join(values, ","), true
 }
 
+// Use native routing for extensions the Chat encoder cannot represent.
+// Only inspect protocol fields, never user-defined tool argument names.
+func (v *vendorIngress) messagesFields(path string, obj map[string]any, allowed ...string) {
+	for field := range obj {
+		if !slices.Contains(allowed, field) {
+			v.nativeOnly(path)
+			return
+		}
+	}
+}
+
+func (v *vendorIngress) inspectMessagesTools() bool {
+	if raw, present := v.input["tools"]; present {
+		tools, ok := raw.([]any)
+		if !ok {
+			return false
+		}
+		for i, value := range tools {
+			tool, ok := value.(map[string]any)
+			if !ok || !nonblank(tool["name"]) {
+				return false
+			}
+			path := fmt.Sprintf("tools[%d]", i)
+			if tool["type"] != nil && tool["type"] != "custom" {
+				v.nativeOnly(path + ".type")
+				v.managed = true
+				continue
+			}
+			if _, ok := tool["input_schema"].(map[string]any); !ok {
+				return false
+			}
+			if strict, present := tool["strict"]; present {
+				if _, ok := strict.(bool); !ok {
+					return false
+				}
+			}
+			v.messagesFields(path, tool, "type", "name", "description", "strict", "input_schema")
+		}
+	}
+	if raw, present := v.input["tool_choice"]; present {
+		choice, ok := raw.(map[string]any)
+		if !ok {
+			return false
+		}
+		v.messagesFields("tool_choice", choice, "type", "name", "disable_parallel_tool_use")
+		switch choice["type"] {
+		case "auto", "any", "none":
+		case "tool":
+			if !nonblank(choice["name"]) {
+				return false
+			}
+		default:
+			v.nativeOnly("tool_choice.type")
+		}
+		if value, exists := choice["disable_parallel_tool_use"]; exists {
+			if _, valid := value.(bool); !valid {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (v *vendorIngress) inspectMessages(c *gin.Context, count bool) bool {
 	var ok bool
 	v.version = anthropicVersion
@@ -95,8 +160,26 @@ func (v *vendorIngress) inspectMessages(c *gin.Context, count bool) bool {
 	} else if v.input["stream"] != nil || v.input["max_tokens"] != nil {
 		return false
 	}
-	if sys, yes := v.input["system"].([]any); yes && len(sys) > 1 {
-		v.nativeOnly("system")
+	if !v.inspectMessagesTools() {
+		return false
+	}
+	if raw, has := v.input["system"]; has {
+		switch sys := raw.(type) {
+		case string:
+		case []any:
+			if len(sys) != 1 {
+				v.nativeOnly("system")
+			}
+			for _, value := range sys {
+				b, _ := value.(map[string]any)
+				if b["type"] != "text" || !nonblank(b["text"]) {
+					v.nativeOnly("system")
+				}
+				v.messagesFields("system", b, "type", "text")
+			}
+		default:
+			return false
+		}
 	}
 	for field := range v.input {
 		if strings.HasPrefix(field, "_") {
@@ -114,41 +197,96 @@ func (v *vendorIngress) inspectMessages(c *gin.Context, count bool) bool {
 	if !ok || len(messages) == 0 {
 		return false
 	}
-	for _, entry := range messages {
+	for i, entry := range messages {
 		msg, valid := entry.(map[string]any)
 		if !valid || msg["role"] != "assistant" && msg["role"] != "user" {
 			return false
 		}
+		v.messagesFields(fmt.Sprintf("messages[%d]", i), msg, "role", "content")
 		switch body := msg["content"].(type) {
 		case string:
 		case []any:
-			if len(body) == 0 {
+			if !v.inspectMessageBlocks(i, stringValue(msg["role"]), body) {
 				return false
-			}
-			for _, block := range body {
-				b, valid := block.(map[string]any)
-				if !valid || !nonblank(b["type"]) {
-					return false
-				}
-				if v.version == anthropicModernVersion && (msg["role"] == "assistant" && b["type"] == "document" || msg["role"] == "user" && userCitations(b)) {
-					return false
-				}
-				switch b["type"] {
-				case "thinking":
-					if !nonblank(b["signature"]) {
-						return false
-					}
-					v.nativeOnly("thinking")
-				case "text", "tool_result", "tool_use", "image":
-				default:
-					v.nativeOnly("content")
-				}
 			}
 		default:
 			return false
 		}
 	}
 	v.scanControls(v.input)
+	return true
+}
+
+func (v *vendorIngress) inspectMessageBlocks(i int, role string, body []any) bool {
+	if len(body) == 0 {
+		return false
+	}
+	callIDs := map[string]bool{}
+	for j, block := range body {
+		path := fmt.Sprintf("messages[%d].content[%d]", i, j)
+		b, valid := block.(map[string]any)
+		if !valid || !nonblank(b["type"]) {
+			return false
+		}
+		if v.version == anthropicModernVersion && (role == "assistant" && b["type"] == "document" || role == "user" && userCitations(b)) {
+			return false
+		}
+		switch b["type"] {
+		case "thinking":
+			if !nonblank(b["signature"]) {
+				return false
+			}
+			v.nativeOnly(path)
+		case "text":
+			if _, ok := b["text"].(string); !ok {
+				return false
+			}
+			if len(callIDs) > 0 {
+				v.nativeOnly(path)
+			}
+			v.messagesFields(path, b, "type", "text")
+		case "image":
+			src, _ := b["source"].(map[string]any)
+			inline := src["type"] == "base64" && nonblank(src["media_type"]) && nonblank(src["data"])
+			remote := src["type"] == "url" && nonblank(src["url"])
+			if len(callIDs) > 0 || !inline && !remote {
+				v.nativeOnly(path)
+			}
+			v.messagesFields(path, b, "type", "source")
+			v.messagesFields(path+".source", src, "type", "data", "url", "media_type")
+		case "tool_use":
+			if _, ok := b["input"].(map[string]any); !ok || role != "assistant" || !nonblank(b["id"]) || !nonblank(b["name"]) {
+				return false
+			}
+			id := stringValue(b["id"])
+			if callIDs[id] {
+				return false
+			}
+			callIDs[id] = true
+			v.messagesFields(path, b, "type", "name", "id", "input")
+		case "tool_result":
+			if role != "user" || !nonblank(b["tool_use_id"]) {
+				return false
+			}
+			v.messagesFields(path, b, "type", "tool_use_id", "content")
+			switch content := b["content"].(type) {
+			case string:
+			case []any:
+				for k, value := range content {
+					part, _ := value.(map[string]any)
+					loc := fmt.Sprintf("%s.content[%d]", path, k)
+					if part["type"] != "text" || !nonblank(part["text"]) {
+						v.nativeOnly(loc)
+					}
+					v.messagesFields(loc, part, "type", "text")
+				}
+			default:
+				v.nativeOnly(path + ".content")
+			}
+		default:
+			v.nativeOnly(path)
+		}
+	}
 	return true
 }
 
@@ -179,6 +317,51 @@ func (v *vendorIngress) messagesRequest(ctx context.Context, ch *Channel, creden
 	return req, nil
 }
 
+// message_start and message_delta contain cumulative, sometimes sparse
+// snapshots. Keep the raw counters until the TTL breakdown and legacy total
+// can be reconciled together. Only an explicitly reported zero resets a field.
+func (p *messagesProgress) readMessagesUsage(raw any, start bool) error {
+	if raw == nil {
+		return nil
+	}
+	obj, ok := raw.(map[string]any)
+	if !ok {
+		return errInvalidOutput
+	}
+	if p.snapshot == nil {
+		p.snapshot = make(map[string]any)
+	}
+	for _, k := range []string{"input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"} {
+		if value, has := obj[k]; has {
+			// A zero at start is a placeholder, not final output usage.
+			if start && k == "output_tokens" && value == json.Number("0") {
+				continue
+			}
+			p.snapshot[k] = value
+		}
+	}
+	if raw := obj["cache_creation"]; raw != nil {
+		details, ok := raw.(map[string]any)
+		if !ok {
+			return errInvalidOutput
+		}
+		ttl, _ := p.snapshot["cache_creation"].(map[string]any)
+		if ttl == nil {
+			ttl = make(map[string]any)
+			p.snapshot["cache_creation"] = ttl
+		}
+		for _, k := range []string{"ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"} {
+			if value, has := details[k]; has {
+				if _, ok := vendorInteger(details, k, 0, 1<<42); !ok {
+					return errInvalidOutput
+				}
+				ttl[k] = value
+			}
+		}
+	}
+	return mergeMessagesUsage(&p.u, p.snapshot)
+}
+
 func mergeMessagesUsage(u *usage, obj map[string]any) error {
 	if obj == nil {
 		return nil
@@ -190,15 +373,16 @@ func mergeMessagesUsage(u *usage, obj map[string]any) error {
 			}
 		}
 	}
-	if _, has := obj["input_tokens"]; has {
+	_, hasInput := obj["input_tokens"]
+	if hasInput || obj["cache_read_input_tokens"] != nil || obj["cache_creation_input_tokens"] != nil || obj["cache_creation"] != nil {
 		raw, err := json.Marshal(obj)
 		var report anthropicUsage
 		if err != nil || json.Unmarshal(raw, &report) != nil {
 			return errInvalidOutput
 		}
 		report.setPrompt(u)
-		u.missingInput = false
-		u.Present = true
+		u.missingInput = !hasInput
+		u.Present = u.Present || hasInput || u.PromptTokens > 0
 	}
 	if n, ok := vendorInteger(obj, "output_tokens", 0, 1<<42); ok {
 		u.CompletionTokens = n
@@ -222,9 +406,10 @@ func validNativeMessage(obj map[string]any) bool {
 		return false
 	}
 	parts, ok := obj["content"].([]any)
-	if !ok || len(parts) == 0 && reason != "refusal" && reason != "max_tokens" {
+	if !ok {
 		return false
 	}
+	semantic := reason == "refusal" || mapStopReason(reason) == "length"
 	ids := map[string]bool{}
 	for _, raw := range parts {
 		block, ok := raw.(map[string]any)
@@ -233,20 +418,24 @@ func validNativeMessage(obj map[string]any) bool {
 		}
 		switch block["type"] {
 		case "thinking":
+			semantic = true
 			if !nonblank(block["signature"]) {
 				return false
 			}
 		case "text":
-			if _, ok := block["text"].(string); !ok {
+			text, ok := block["text"].(string)
+			if !ok {
 				return false
 			}
+			semantic = semantic || text != ""
 		case "redacted_thinking":
+			semantic = true
 			if !nonblank(block["data"]) {
 				return false
 			}
 		case "tool_use", "server_tool_use":
 			id := stringValue(block["id"])
-			if _, ok := block["input"].(map[string]any); !ok || id == "" || ids[id] || !nonblank(block["name"]) {
+			if _, ok := block["input"].(map[string]any); !ok || !nonblank(id) || ids[id] || !nonblank(block["name"]) {
 				return false
 			}
 			ids[id] = true
@@ -254,7 +443,7 @@ func validNativeMessage(obj map[string]any) bool {
 			return false
 		}
 	}
-	return reason != "tool_use" || len(ids) > 0
+	return len(ids) > 0 || semantic && reason != "tool_use"
 }
 
 func (claudeMessagesAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, error) {
@@ -279,7 +468,10 @@ func (claudeMessagesAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, in
 		return usage{}, 0, errInvalidOutput
 	}
 	u := usage{missingInput: true, missingOutput: true, FinishReason: mapStopReason(stringValue(obj["stop_reason"]))}
-	report, _ := obj["usage"].(map[string]any)
+	report, ok := obj["usage"].(map[string]any)
+	if !ok && obj["usage"] != nil {
+		return usage{}, 0, errInvalidOutput
+	}
 	if err := mergeMessagesUsage(&u, report); err != nil {
 		return usage{}, 0, err
 	}
@@ -295,99 +487,34 @@ func (claudeMessagesAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, in
 
 // This stream exposes the original event structure; the shared validator
 // used for the converted Chat route owns framing and interleaved tool state.
-type nativeMessageStream struct {
-	progress  messagesProgress
-	signature map[int]bool
-	ids       map[string]bool
-	id        string
-	reason    string
-	u         usage
-}
-
-func (s *nativeMessageStream) event(c *gin.Context, e *protocolEvent) ([]byte, error) {
-	obj, ok := strictObject(e.data)
-	if !ok {
-		return nil, errInvalidOutput
-	}
+func (p *messagesProgress) nativeEvent(c *gin.Context, e *protocolEvent) ([]byte, error) {
 	var ev messagesEvent
-	if err := s.progress.accept(e, &ev); err != nil {
+	if err := p.accept(e, &ev); err != nil {
 		return nil, err
 	}
-	if id, ok := obj["message_id"]; ok && id != s.id {
-		return nil, errInvalidOutput
-	}
-	if strings.HasPrefix(ev.Type, "content_block_") {
-		if _, ok := vendorInteger(obj, "index", 0, 1023); !ok {
-			return nil, errInvalidOutput
-		}
-	}
-	switch ev.Type {
-	case "message_start":
-		msg, _ := obj["message"].(map[string]any)
-		if !nonblank(msg["id"]) || msg["role"] != nil && msg["role"] != "assistant" || msg["error"] != nil {
-			return nil, errInvalidOutput
-		}
-		s.id = ev.Message.ID
-		report, _ := msg["usage"].(map[string]any)
-		if err := mergeMessagesUsage(&s.u, report); err != nil {
-			return nil, err
-		}
-		// A start count of zero is not authoritative for the final output.
-		s.u.missingOutput = true
+	if ev.Type == "message_start" {
 		if alias := publicModel(c, ""); alias != "" {
+			msg := ev.raw["message"].(map[string]any)
 			msg["model"] = alias
 		}
-	case "content_block_start":
-		switch ev.ContentBlock.Type {
-		case "tool_use", "server_tool_use":
-			if s.ids[ev.ContentBlock.ID] {
-				return nil, errInvalidOutput
-			}
-			s.ids[ev.ContentBlock.ID] = true
-			if len(ev.ContentBlock.Input) > 0 && !validJSONObject(ev.ContentBlock.Input) {
-				return nil, errInvalidOutput
-			}
-		case "thinking":
-			s.signature[ev.Index] = false
-		}
-	case "content_block_delta":
-		if ev.Delta.Type == "signature_delta" {
-			if ev.Delta.Signature == "" || s.signature[ev.Index] {
-				return nil, errInvalidOutput
-			}
-			s.signature[ev.Index] = true
-		} else if s.signature[ev.Index] {
-			return nil, errInvalidOutput
-		}
-	case "content_block_stop":
-		if signed, thinking := s.signature[ev.Index]; thinking && !signed {
-			return nil, errInvalidOutput
-		}
-	case "message_delta":
-		s.reason = ev.Delta.StopReason
-		if !validMessageStop(s.reason) || s.reason == "tool_use" && len(s.ids) == 0 {
-			return nil, errInvalidOutput
-		}
-		s.u.FinishReason = mapStopReason(s.reason)
-		report, _ := obj["usage"].(map[string]any)
-		if err := mergeMessagesUsage(&s.u, report); err != nil {
-			return nil, err
-		}
-	case "message_stop":
-		if len(s.progress.seen) == 0 && s.reason != "refusal" && s.reason != "max_tokens" {
-			return nil, errInvalidOutput
-		}
-	case "ping":
-	default:
-		return nil, errInvalidOutput
 	}
-	// Encode a strict object, never raw SSE lines, so newlines in strings
-	// cannot introduce a second event.
-	payload, err := json.Marshal(obj)
+	// Forward unknown metadata as a single safe event. The validator
+	// never lets it stand in for a content block or a terminal.
+	payload, err := json.Marshal(ev.raw)
 	if err != nil {
 		return nil, errInvalidOutput
 	}
 	return append(append([]byte("event: "+ev.Type+"\ndata: "), payload...), '\n', '\n'), nil
+}
+
+func (p *messagesProgress) streamUsage() usage {
+	u := p.u
+	u.metadataOnly = p.modelBytes == 0
+	if u.metadataOnly && u.Present {
+		// An input-only report is no reason to estimate output from framing.
+		u.missingOutput = false
+	}
+	return u
 }
 
 func nativeStreamFailure(c *gin.Context, err error, data string) error {
@@ -404,27 +531,30 @@ func nativeStreamFailure(c *gin.Context, err error, data string) error {
 
 func (claudeMessagesAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error) {
 	sseHeaders(c)
-	s := nativeMessageStream{signature: map[int]bool{}, ids: map[string]bool{}, u: usage{missingInput: true, missingOutput: true}}
+	s := messagesProgress{native: true}
 	var terminal []byte
-	count := 0
+	var delivered int
 	write := func(data []byte) error {
 		n, err := c.Writer.Write(data)
-		count += n
+		if err == nil && n != len(data) {
+			err = io.ErrShortWrite
+		}
 		if err != nil {
 			return errors.Join(errClientDelivery, err)
 		}
 		c.Writer.Flush()
+		delivered = s.modelBytes
 		return nil
 	}
 	err := pumpProtocol(c.Request.Context(), body, c.Writer, func(e *protocolEvent) error {
 		if len(e.data) == 0 {
 			return nil
 		}
-		data, err := s.event(c, e)
+		data, err := s.nativeEvent(c, e)
 		if err != nil {
 			return err
 		}
-		if s.progress.stopped {
+		if s.stopped {
 			terminal = data
 			return nil
 		}
@@ -434,9 +564,11 @@ func (claudeMessagesAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int
 		err = errMissingTerminal
 	}
 	if err != nil {
-		return s.u, count, nativeStreamFailure(c, err, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"upstream stream ended abnormally\"}}\n\n")
+		// The parsed event might have failed its first actual write.
+		s.modelBytes = delivered
+		return s.streamUsage(), delivered, nativeStreamFailure(c, err, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"upstream stream ended abnormally\"}}\n\n")
 	}
 	s.u.completed = true
 	err = write(terminal)
-	return s.u, count, err
+	return s.streamUsage(), s.modelBytes, err
 }

@@ -102,6 +102,10 @@ func (v *vendorIngress) scanControls(x any) {
 	case map[string]any:
 		for k, value := range item {
 			switch k {
+			case "input_schema", "input":
+				// Tool schemas and argument objects are application data.
+				// A property called signature or cache_control is not a block control.
+				continue
 			case "cache_control":
 				v.cache = true
 				v.nativeOnly(k)
