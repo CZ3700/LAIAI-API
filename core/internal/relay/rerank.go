@@ -73,18 +73,9 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
 	}
-	inv := &invocation.Invocation{OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, RequestID: requestID(c, false), Modality: invocation.ModalityRerank}
-	setClientMeta(inv, c)
-	c.Header("X-Request-Id", inv.RequestID)
-	finish := func(status string, code int, brief string) {
-		r.finishForward(c, inv, status, code)
-		if r.Rec == nil {
-			return
-		}
-		inv.Status, inv.StatusCode, inv.ErrorBrief = status, code, brief
-		inv.DurationMs = int(r.Now().Sub(t0).Milliseconds())
-		r.Rec.Record(inv)
-	}
+	entry := r.authenticatedLog(c, key, invocation.ModalityRerank, "", false, t0)
+	defer entry.rejected()
+	inv, finish := entry.inv, entry.finish
 
 	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize+1))
 	if err != nil {
@@ -121,6 +112,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		relayErr(c, http.StatusBadRequest, "model, query and documents are required")
 		return
 	}
+	inv.Model = req.Model
 	if code, msg, ok := r.gateRelayKey(c.Request.Context(), key, c.ClientIP(), req.Model); !ok {
 		relayErr(c, code, msg)
 		return
@@ -128,7 +120,6 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 	if !r.modelAdmission(c, key, req.Model) {
 		return
 	}
-	inv.Model = req.Model
 
 	if !r.pinInbound(c, finish) {
 		return

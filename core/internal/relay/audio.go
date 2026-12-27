@@ -54,10 +54,12 @@ func audioUpstreamURL(ch *Channel, model, suffix string) (string, string, string
 // HandleAudioSpeech：POST /v1/audio/speech —— TTS。按输入字符数计价，响应为二进制音频透传。
 func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	t0 := r.Now()
-	key, inv, finish, ok := r.audioPreamble(c, t0)
+	key, entry, ok := r.audioPreamble(c, t0)
 	if !ok {
 		return
 	}
+	defer entry.rejected()
+	inv, finish := entry.inv, entry.finish
 	inv.Modality = invocation.ModalityAudioSpeech
 
 	body, err := readResponseBody(c.Request.Body, maxRequestBodySize)
@@ -88,6 +90,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		relayErr(c, http.StatusBadRequest, "model and input or content are required")
 		return
 	}
+	inv.Model = req.Model
 	if code, msg, gok := r.gateRelayKey(c.Request.Context(), key, c.ClientIP(), req.Model); !gok {
 		relayErr(c, code, msg)
 		return
@@ -95,7 +98,6 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	if !r.modelAdmission(c, key, req.Model) {
 		return
 	}
-	inv.Model = req.Model
 
 	if !r.pinInbound(c, finish) {
 		return
@@ -334,10 +336,12 @@ func (r *Relay) HandleAudioTranslation(c *gin.Context) { r.sttHandler(c, "transl
 // sttHandler：STT 共用实现。multipart(file+model)，按次固定价（时长不可靠，按次最稳妥），响应透传。
 func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	t0 := r.Now()
-	key, inv, finish, ok := r.audioPreamble(c, t0)
+	key, entry, ok := r.audioPreamble(c, t0)
 	if !ok {
 		return
 	}
+	defer entry.rejected()
+	inv, finish := entry.inv, entry.finish
 	inv.Modality = invocation.ModalityAudioSTT
 
 	body, err := readResponseBody(c.Request.Body, maxRequestBodySize)
@@ -351,6 +355,7 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 		relayErr(c, http.StatusBadRequest, "multipart form with a model field is required")
 		return
 	}
+	inv.Model = model
 	if code, msg, gok := r.gateRelayKey(c.Request.Context(), key, c.ClientIP(), model); !gok {
 		relayErr(c, code, msg)
 		return
@@ -358,7 +363,6 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	if !r.modelAdmission(c, key, model) {
 		return
 	}
-	inv.Model = model
 	if !r.pinInbound(c, finish) {
 		return
 	}
@@ -509,30 +513,18 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 // —— 音频处理共用件 ——
 
 // audioPreamble：auth + invocation 初始化 + finish 闭包（与 images 同构）。
-func (r *Relay) audioPreamble(c *gin.Context, t0 time.Time) (*identity.APIKey, *invocation.Invocation, func(string, int, string), bool) {
+func (r *Relay) audioPreamble(c *gin.Context, t0 time.Time) (*identity.APIKey, *requestLog, bool) {
 	rawKey := ExtractAPIKey(c)
 	if rawKey == "" {
 		relayErr(c, http.StatusUnauthorized, "missing api key")
-		return nil, nil, nil, false
+		return nil, nil, false
 	}
 	key, err := r.VerifyAPIKey(c.Request.Context(), rawKey)
 	if err != nil {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
-		return nil, nil, nil, false
+		return nil, nil, false
 	}
-	inv := &invocation.Invocation{OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, RequestID: requestID(c, true)}
-	setClientMeta(inv, c)
-	c.Header("X-Request-Id", inv.RequestID)
-	finish := func(status string, code int, brief string) {
-		r.finishForward(c, inv, status, code)
-		if r.Rec == nil {
-			return
-		}
-		inv.Status, inv.StatusCode, inv.ErrorBrief = status, code, brief
-		inv.DurationMs = int(r.Now().Sub(t0).Milliseconds())
-		r.Rec.Record(inv)
-	}
-	return key, inv, finish, true
+	return key, r.authenticatedLog(c, key, "", "", true, t0), true
 }
 
 // audioHold：建 hold（余额不足/失败已转译响应）。

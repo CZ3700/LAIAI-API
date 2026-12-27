@@ -99,6 +99,8 @@ func (r *Relay) handleNativeCount(c *gin.Context, op RelayMode, model string) {
 		protocolIngressError(c, 401, "invalid api key")
 		return
 	}
+	entry := r.authenticatedLog(c, key, "count_tokens", countFamily(op), false, r.Now())
+	defer entry.rejected()
 	body, buf, ok := readProtocolBody(c)
 	if !ok {
 		return
@@ -118,6 +120,7 @@ func (r *Relay) handleNativeCount(c *gin.Context, op RelayMode, model string) {
 		protocolIngressError(c, 400, "invalid count request")
 		return
 	}
+	entry.inv.Model = model
 	if code, msg, allowed := r.gateRelayKey(ctx, key, c.ClientIP(), model); !allowed {
 		protocolIngressError(c, code, msg)
 		return
@@ -149,8 +152,12 @@ func (r *Relay) handleNativeCount(c *gin.Context, op RelayMode, model string) {
 		return
 	}
 	e := &protocolEnvelope{version: v.version, inboundPath: c.Request.URL.Path, operation: op, policy: policy, orgID: key.OrgID, keyID: key.ID, publicModel: model}
-	view, _ := r.protocolRoutes(snap, key, model, nil, e)
+	view, available := r.protocolRoutes(snap, key, model, nil, e)
 	if len(e.decisions) == 0 {
+		if available.missing == "availability" {
+			protocolIngressError(c, 503, "counter unavailable")
+			return
+		}
 		protocolIngressError(c, 400, "native token counting unavailable for this model")
 		return
 	}
@@ -203,13 +210,18 @@ func (r *Relay) handleNativeCount(c *gin.Context, op RelayMode, model string) {
 		protocolIngressError(c, 503, "counter unavailable")
 		return
 	}
-	started := time.Now()
-	inv := &invocation.Invocation{RequestID: id, OrgID: key.OrgID, APIKeyID: key.ID, UserID: key.UserID, Model: model, ChannelID: ch.ID, ChannelConfigID: ch.SelectedConfigID, Provider: ch.Provider, Attempts: 1, Modality: "count_tokens", Protocol: v.family, Status: invocation.StatusUpstreamError}
+	inv := entry.inv
+	inv.ChannelID, inv.ChannelConfigID, inv.Provider, inv.Attempts = ch.ID, ch.SelectedConfigID, ch.Provider, 1
 	defer func() {
-		inv.DurationMs = int(time.Since(started).Milliseconds())
-		inv.StatusCode = c.Writer.Status()
-		if r.Rec != nil {
-			r.Rec.Record(inv)
+		if !entry.done {
+			code := c.Writer.Status()
+			if code < 400 {
+				code = 502
+				if c.Request.Context().Err() != nil {
+					code = 499
+				}
+			}
+			entry.finish(invocation.StatusUpstreamError, code, "token count failed")
 		}
 	}()
 	resp, sent, err := sendOnce(r.clientFor(ch), req)
@@ -246,6 +258,6 @@ func (r *Relay) handleNativeCount(c *gin.Context, op RelayMode, model string) {
 	result := resolveAttempt(usage{completed: true}, nil, wire, c.Request.Context().Err())
 	b.trace.complete(result, 200, 0, false)
 	if result.delivery == "delivered" {
-		inv.Status = invocation.StatusSuccess
+		entry.finish(invocation.StatusSuccess, http.StatusOK, "")
 	}
 }

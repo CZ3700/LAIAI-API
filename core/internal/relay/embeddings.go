@@ -92,21 +92,9 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 		return
 	}
 
-	inv := &invocation.Invocation{
-		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID,
-		RequestID: requestID(c, false), Modality: invocation.ModalityEmbeddings,
-	}
-	setClientMeta(inv, c)
-	c.Header("X-Request-Id", inv.RequestID)
-	finish := func(status string, code int, brief string) {
-		r.finishForward(c, inv, status, code)
-		if r.Rec == nil {
-			return
-		}
-		inv.Status, inv.StatusCode, inv.ErrorBrief = status, code, brief
-		inv.DurationMs = int(r.Now().Sub(t0).Milliseconds())
-		r.Rec.Record(inv)
-	}
+	entry := r.authenticatedLog(c, key, invocation.ModalityEmbeddings, "", false, t0)
+	defer entry.rejected()
+	inv, finish := entry.inv, entry.finish
 
 	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize+1))
 	if err != nil {
@@ -136,6 +124,7 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 		relayErr(c, http.StatusBadRequest, "invalid embedding input, dimensions or encoding")
 		return
 	}
+	inv.Model = req.Model
 	if code, msg, ok := r.gateRelayKey(c.Request.Context(), key, c.ClientIP(), req.Model); !ok { // Key 精细管控（0012）
 		relayErr(c, code, msg)
 		return
@@ -143,7 +132,6 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	if !r.modelAdmission(c, key, req.Model) {
 		return
 	}
-	inv.Model = req.Model
 
 	if !r.pinInbound(c, finish) {
 		return

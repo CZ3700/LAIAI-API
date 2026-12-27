@@ -56,21 +56,9 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		return
 	}
 
-	inv := &invocation.Invocation{
-		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID,
-		RequestID: requestID(c, true), Modality: invocation.ModalityImage,
-	}
-	setClientMeta(inv, c)
-	c.Header("X-Request-Id", inv.RequestID)
-	finish := func(status string, code int, brief string) {
-		r.finishForward(c, inv, status, code)
-		if r.Rec == nil {
-			return
-		}
-		inv.Status, inv.StatusCode, inv.ErrorBrief = status, code, brief
-		inv.DurationMs = int(r.Now().Sub(t0).Milliseconds())
-		r.Rec.Record(inv)
-	}
+	entry := r.authenticatedLog(c, key, invocation.ModalityImage, "", true, t0)
+	defer entry.rejected()
+	inv, finish := entry.inv, entry.finish
 
 	// Entitlements 功能门（P0-2）：超管可按 org 关闭图像生成。
 	if ent, eerr := identity.LoadEntitlements(rdb, key.OrgID); eerr == nil && !ent.FeatureImages {
@@ -131,6 +119,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	}
 	respFormat := strings.ToLower(imageOption(rawMap, "response_format"))
 
+	inv.Model = model
 	if code, msg, ok := r.gateRelayKey(c.Request.Context(), key, c.ClientIP(), model); !ok { // Key 精细管控（0012）
 		relayErr(c, code, msg)
 		return
@@ -138,7 +127,6 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	if !r.modelAdmission(c, key, model) {
 		return
 	}
-	inv.Model = model
 
 	if !r.pinInbound(c, finish) {
 		return

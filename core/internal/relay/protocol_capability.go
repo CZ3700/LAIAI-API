@@ -560,7 +560,10 @@ func (r *Relay) HandleCapabilities(c *gin.Context) {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
 	}
+	entry := r.authenticatedLog(c, key, "capabilities", "openai", false, r.Now())
+	defer entry.rejected()
 	model := strings.TrimSpace(c.Query("model"))
+	entry.inv.Model = model
 	op := RelayMode(c.Query("operation"))
 	if model == "" || len(model) > 256 || len(op) > 64 || len(c.Query("requires")) > 1024 {
 		relayErr(c, 400, "invalid capability query")

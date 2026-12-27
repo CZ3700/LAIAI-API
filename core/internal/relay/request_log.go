@@ -1,0 +1,64 @@
+package relay
+
+import (
+	"net/http"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/invocation"
+)
+
+// requestLog is owned by the request goroutine. Mark ownership transferred
+// before passing the row to the asynchronous recorder. A deferred rejection
+// must never inspect or change a row that the recorder already owns.
+type requestLog struct {
+	r     *Relay
+	c     *gin.Context
+	inv   *invocation.Invocation
+	start time.Time
+	done  bool
+}
+
+func (r *Relay) authenticatedLog(c *gin.Context, key *identity.APIKey, modality, protocol string, media bool, start time.Time) *requestLog {
+	inv := &invocation.Invocation{OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, RequestID: requestID(c, media), Modality: modality, Protocol: protocol}
+	setClientMeta(inv, c)
+	c.Header("X-Request-Id", inv.RequestID)
+	return &requestLog{r: r, c: c, inv: inv, start: start}
+}
+
+func (l *requestLog) finish(status string, code int, brief string) {
+	if l.done {
+		return
+	}
+	l.done = true
+	inv := l.inv
+	l.r.finishForward(l.c, inv, status, code)
+	inv.Status, inv.StatusCode, inv.ErrorBrief = status, code, brief
+	inv.DurationMs = int(l.r.Now().Sub(l.start).Milliseconds())
+	l.r.Rec.Record(inv)
+}
+
+// Only authenticated HTTP failures that have not already settled. Do not
+// write the original payload, query, vendor details or authentication data.
+func (l *requestLog) rejected() {
+	if l.done {
+		return
+	}
+	code := l.c.Writer.Status()
+	if code < 400 {
+		return
+	}
+	inv := l.inv
+	if len(inv.Model) > 255 || !utf8.ValidString(inv.Model) || strings.IndexFunc(inv.Model, unicode.IsControl) >= 0 {
+		inv.Model = ""
+	}
+	status := invocation.StatusUpstreamError
+	if code == http.StatusPaymentRequired {
+		status = invocation.StatusInsufficientBalance
+	}
+	l.finish(status, code, "request rejected")
+}

@@ -125,7 +125,10 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
 	}
+	entry := r.authenticatedLog(c, key, invocation.ModalityRealtime, "realtime", false, t0)
+	defer entry.rejected()
 	model := c.Query("model")
+	entry.inv.IsStream, entry.inv.Model = true, model
 	if model == "" {
 		relayErr(c, http.StatusBadRequest, "model query param is required")
 		return
@@ -182,7 +185,7 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		recheck: func(ctx context.Context) error {
 			return ValidateDispatchCredential(ctx, r.DB, ch, key.OrgID, credID, model, credEnc)
 		},
-		orgID: key.OrgID, keyID: key.ID, reqID: requestID(c, false), model: model,
+		orgID: key.OrgID, keyID: key.ID, reqID: entry.inv.RequestID, model: model,
 		upstream: r.ResolveUpstreamModel(ch, model), price: price,
 		ratio: r.prepareGroupRatio(key, nil, model), cost: decimal.Zero,
 	}
@@ -205,6 +208,7 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		return
 	}
 	defer permit.Finish(CircuitCanceled)
+	entry.inv.ChannelID, entry.inv.Provider, entry.inv.ChannelConfigID, entry.inv.Attempts = ch.ID, ch.Provider, ch.SelectedConfigID, 1
 	upConn, handshake, err := r.dialRealtimeUpstream(lease.Context, ch, credential, sess.upstream)
 	if handshake != nil {
 		RecordCredentialResponse(c.Request.Context(), r.DB, ch, credID, model, credEnc, handshake)
@@ -228,6 +232,7 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		r.Log.Warn("realtime handshake failed", "req", sess.reqID, "channel", ch.ID, "side", "client")
 		return // Upgrade 已写错误响应
 	}
+	entry.done = true // The session emits its own aggregate, including every turn.
 	defer clientConn.Close()
 	releaseHandshake(c)
 

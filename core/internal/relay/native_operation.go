@@ -283,6 +283,8 @@ func (r *Relay) HandleNativeOperation(c *gin.Context) {
 		relayErr(c, 401, "invalid api key")
 		return
 	}
+	entry := r.authenticatedLog(c, key, "native", "openai", false, r.Now())
+	defer entry.rejected()
 	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize+1))
 	if len(body) > maxRequestBodySize {
 		relayErr(c, 413, "body too large")
@@ -293,6 +295,7 @@ func (r *Relay) HandleNativeOperation(c *gin.Context) {
 		relayErr(c, 400, "invalid operation request")
 		return
 	}
+	entry.inv.Modality, entry.inv.Protocol, entry.inv.Model, entry.inv.IsStream = op.name, op.protocol, op.model, op.stream
 	if code, msg, ok := r.gateRelayKey(ctx, key, c.ClientIP(), op.model); !ok {
 		relayErr(c, code, msg)
 		return
@@ -300,5 +303,5 @@ func (r *Relay) HandleNativeOperation(c *gin.Context) {
 	if !r.modelAdmission(c, key, op.model) || !r.pinInbound(c, nil) {
 		return
 	}
-	r.serveNativeOperation(c, key, op)
+	r.serveNativeOperation(c, key, op, entry)
 }

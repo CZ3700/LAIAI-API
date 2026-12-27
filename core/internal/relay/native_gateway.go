@@ -17,19 +17,9 @@ import (
 
 // The public model owns the price and quota; only the selected account's
 // model is placed on the wire. No operation here registers a new tariff.
-func (r *Relay) serveNativeOperation(c *gin.Context, key *identity.APIKey, op *nativeOperation) {
-	start := time.Now()
+func (r *Relay) serveNativeOperation(c *gin.Context, key *identity.APIKey, op *nativeOperation, entry *requestLog) {
 	ctx := c.Request.Context()
-	inv := &invocation.Invocation{RequestID: requestID(c, false), OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, Model: op.model, Protocol: op.protocol, Modality: op.name, IsStream: op.stream}
-	setClientMeta(inv, c)
-	finish := func(status string, code int, brief string) {
-		r.finishForward(c, inv, status, code)
-		inv.Status, inv.StatusCode, inv.ErrorBrief = status, code, brief
-		inv.DurationMs = int(time.Since(start).Milliseconds())
-		if r.Rec != nil {
-			r.Rec.Record(inv)
-		}
-	}
+	inv, finish := entry.inv, entry.finish
 	fail := func(code int, text string) {
 		status := invocation.StatusUpstreamError
 		if code == 402 {
@@ -120,7 +110,7 @@ func (r *Relay) serveNativeOperation(c *gin.Context, key *identity.APIKey, op *n
 	if aborted {
 		return
 	}
-	u, bytes, data, err := r.nativeReply(c, ch, op, resp, start)
+	u, bytes, data, err := r.nativeReply(c, ch, op, resp, entry.start)
 	if err != nil && !u.completed {
 		r.release(hold.ID)
 		if ctx.Err() != nil || errors.Is(err, errClientDelivery) {
