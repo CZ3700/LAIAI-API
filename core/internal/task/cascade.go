@@ -82,6 +82,7 @@ type taskRequestMeta struct {
 	CameraFixed           *bool            `json:"camera_fixed,omitempty"`
 	ReturnLastFrame       bool             `json:"return_last_frame,omitempty"`
 	ClientCallbackURL     string           `json:"client_callback_url,omitempty"`
+	CancelPending         bool             `json:"cancel_pending,omitempty"`
 	AwaitingCallbackBind  bool             `json:"awaiting_callback_bind,omitempty"`
 	SubmitAmbiguousReason string           `json:"submit_ambiguous_reason,omitempty"`
 	CallbackBoundAt       int64            `json:"callback_bound_at,omitempty"`

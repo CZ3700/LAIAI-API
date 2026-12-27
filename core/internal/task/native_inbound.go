@@ -92,6 +92,12 @@ func readJSONBodyMap(c *gin.Context) (map[string]any, error) {
 	if len(raw) > relay.MaxRequestBodySize {
 		return nil, &http.MaxBytesError{Limit: relay.MaxRequestBodySize}
 	}
+	return decodeTaskObject(raw)
+}
+
+// Require a single complete object. A second copy of a top-level field
+// must not silently override the value used for authorization or identity.
+func decodeTaskObject(raw []byte) (map[string]any, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	if tok, err := decoder.Token(); err != nil || tok != json.Delim('{') {
 		return nil, errMissingModelContent

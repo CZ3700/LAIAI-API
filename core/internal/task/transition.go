@@ -1,7 +1,6 @@
 package task
 
 import (
-	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -280,17 +279,38 @@ func (s *Service) cancelWorkflow(ctx context.Context, t *Task) (*Task, error) {
 	s.recordCredentialResponse(ctx, ch, credID, t.dispatchModel(), enc, resp)
 	// Only an explicit cancellation response or a completed DELETE (204)
 	// confirms the terminal. 202, 404, 503 and transport ambiguity keep polling.
-	confirmed := resp.StatusCode == http.StatusNoContent
-	if resp.StatusCode == http.StatusOK {
-		var ack struct{ ID, Status string }
-		if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&ack) == nil {
-			confirmed = (ack.ID == "" || ack.ID == t.UpstreamTaskID) && (ack.Status == "cancelled" || ack.Status == "canceled")
-		}
-	}
+	confirmed, _ := cancellationReceipt(resp, t.UpstreamTaskID)
 	if confirmed {
 		s.settleCancel(t, "cancelled upstream")
 	}
 	return s.readSubmission(ctx, t.run)
+}
+
+// Keep confirmation separate from identity. Legacy queued jobs can allow
+// local cancellation, but neither workflow may act on another job's receipt.
+func cancellationReceipt(resp *http.Response, upstreamID string) (bool, error) {
+	switch resp.StatusCode {
+	case http.StatusNoContent:
+		return true, nil
+	case http.StatusOK:
+		const limit = 64 << 10
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		if err != nil || len(raw) > limit {
+			return false, errRemoteConflict
+		}
+		ack, err := decodeTaskObject(raw)
+		if err != nil {
+			return false, errRemoteConflict
+		}
+		id, ok := receiptTaskID(ack, "")
+		if !ok || id != "" && !upstreamTaskIDMatches(upstreamID, id) {
+			return false, errRemoteConflict
+		}
+		status := extractJSONString(ack, "status")
+		return status == "cancelled" || status == "canceled", nil
+	default:
+		return false, nil
+	}
 }
 
 // Bind a callback URL to the exact dispatch, so a rejected, superseded
@@ -324,7 +344,27 @@ func vendorReceipt(t *Task, dispatch string, body map[string]any) *taskVendorEve
 	return &taskVendorEvent{TaskID: t.TaskID, DispatchID: dispatch, EventHash: eventHash, PayloadHash: payload, ObservedHash: digest(extractCallbackUpstreamID(body)), Disposition: "pending"}
 }
 
-func (s *Service) registerReceipt(ctx context.Context, t *Task, receipt *taskVendorEvent, remote string) (bool, error) {
+var errCallbackPayload = errors.New("unrecognized callback")
+
+// The route was sealed by the exact dispatch. Only run the local parser
+// here: no credentials, plugins, network I/O or nested service reads.
+func (s *Service) validateBindingReceipt(r *taskRun, step *taskStep, raw []byte, remote string) error {
+	encoded, err := s.Keyring.Decrypt(r.RouteEnc)
+	var route routeSnapshot
+	if err != nil || digest(encoded) != step.RouteVersion || json.Unmarshal([]byte(encoded), &route) != nil || route.AdapterVersion != "media-v2" || route.AccountScope != step.AccountScope {
+		return errUnavailable
+	}
+	ad, err := adaptorForTask(step.Provider, route.Forward)
+	if err != nil {
+		return errUnavailable
+	}
+	if _, err := parseCallbackResult(ad, raw, remote); err != nil {
+		return errCallbackPayload
+	}
+	return nil
+}
+
+func (s *Service) registerReceipt(ctx context.Context, t *Task, receipt *taskVendorEvent, remote string, raw []byte) (bool, error) {
 	var process, conflict, pendingBind bool
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Always lock in task -> run -> step -> receipt order.
@@ -382,6 +422,9 @@ func (s *Service) registerReceipt(ctx context.Context, t *Task, receipt *taskVen
 		case t.UpstreamTaskID == "":
 			if remote == "" || r.Phase != phaseDispatching && r.Phase != phaseConfirming && r.Phase != phaseCancelPending {
 				return errRemoteConflict
+			}
+			if err := s.validateBindingReceipt(&r, &step, raw, remote); err != nil {
+				return err
 			}
 			err := tx.Transaction(func(inner *gorm.DB) error {
 				return s.bindStep(inner, t, &r, remote, t.BillingDetail)
@@ -495,7 +538,11 @@ func (s *Service) handleWorkflowCallback(c *gin.Context, t *Task, raw []byte, bo
 		taskErr(c, http.StatusBadRequest, "invalid upstream task id")
 		return
 	}
-	remote := extractCallbackUpstreamID(body)
+	remote, valid := receiptTaskID(body, t.Provider)
+	if !valid {
+		taskErr(c, http.StatusBadRequest, "invalid upstream task id")
+		return
+	}
 	if t.UpstreamTaskID == "" {
 		remote = callbackTaskID(meta, remote)
 	}
@@ -516,7 +563,11 @@ func (s *Service) handleWorkflowCallback(c *gin.Context, t *Task, raw []byte, bo
 		return
 	}
 	receipt := vendorReceipt(t, dispatch, body)
-	process, err := s.registerReceipt(ctx, t, receipt, remote)
+	process, err := s.registerReceipt(ctx, t, receipt, remote, raw)
+	if errors.Is(err, errCallbackPayload) {
+		taskErr(c, 400, errCallbackPayload.Error())
+		return
+	}
 	if errors.Is(err, errRemoteConflict) {
 		taskErr(c, 409, errRemoteConflict.Error())
 		return
@@ -552,7 +603,7 @@ func (s *Service) handleWorkflowCallback(c *gin.Context, t *Task, raw []byte, bo
 		denyUnavailable(c)
 		return
 	}
-	result, err := parseTaskQuery(ad, &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(raw))}, t.UpstreamTaskID)
+	result, err := parseCallbackResult(ad, raw, t.UpstreamTaskID)
 	if err != nil {
 		taskErr(c, 400, "unrecognized callback")
 		return
@@ -576,7 +627,7 @@ func (s *Service) handleWorkflowCallback(c *gin.Context, t *Task, raw []byte, bo
 		// A concurrent winner can already have committed the terminal. Record
 		// the late receipt before acknowledging. Other failures are retryable.
 		if errors.Is(err, errStaleRun) || errors.Is(t.transitionErr, errStaleRun) {
-			if process, retryErr := s.registerReceipt(ctx, t, receipt, remote); retryErr == nil && !process {
+			if process, retryErr := s.registerReceipt(ctx, t, receipt, remote, raw); retryErr == nil && !process {
 				c.JSON(200, gin.H{"status": "ok"})
 				return
 			}

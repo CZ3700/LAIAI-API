@@ -117,7 +117,7 @@ func (klingV3Task) SubmitRequestWithForward(
 }
 
 func (klingV3Task) ParseSubmit(resp *http.Response) (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readCreateReceipt(resp)
 	if err != nil {
 		return "", err
 	}
@@ -336,7 +336,7 @@ func (minimaxV2Task) SubmitRequestWithForward(
 }
 
 func (minimaxV2Task) ParseSubmit(resp *http.Response) (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readCreateReceipt(resp)
 	if err != nil {
 		return "", err
 	}
@@ -956,7 +956,7 @@ func (volcMediaEnhanceTask) SubmitRequestWithForward(
 }
 
 func (volcMediaEnhanceTask) ParseSubmit(resp *http.Response) (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readCreateReceipt(resp)
 	if err != nil {
 		return "", err
 	}

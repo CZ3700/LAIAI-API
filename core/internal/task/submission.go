@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -111,6 +112,8 @@ func (t *Task) restoreLegacyPhase() {
 	meta := parseTaskRequestMeta(t.RequestMetaJSON)
 	cm := meta.Cascade
 	switch {
+	case meta.CancelPending:
+		t.Phase, t.ReasonCode = phaseCancelPending, "cancellation_unconfirmed"
 	case cm != nil && cm.S2CancelPending:
 		t.Phase, t.Stage, t.ReasonCode = phaseCancelPending, cm.Stage, "cancellation_unconfirmed"
 	case cm != nil && cm.Stage == 2 && cm.S2TaskID == "" && cm.S2DispatchID != "":
@@ -562,6 +565,21 @@ func (s *Service) accepted(t *Task, step *taskStep, upstreamID, detail string, d
 	}
 	if errors.Is(err, errStaleRun) {
 		if latest, e := s.readSubmission(context.Background(), t.run); e == nil {
+			// A signed callback can advance the entire cascade while this
+			// POST is in flight. Only the matching, immutable step can attest
+			// to the draft ID. The current task may already hold a final ID.
+			if latest.Stage != step.Stage || latest.run.Attempt != step.Attempt {
+				var original taskStep
+				err := s.DB.Where("task_id=? AND stage=? AND attempt=? AND dispatch_id=? AND confirmation='accepted'",
+					t.TaskID, step.Stage, step.Attempt, step.DispatchID).Take(&original).Error
+				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+					return nil, errUnavailable
+				}
+				if err != nil || original.UpstreamID != upstreamID {
+					return nil, errRemoteConflict
+				}
+				return latest, nil
+			}
 			if latest.UpstreamTaskID == upstreamID {
 				return latest, nil
 			}
@@ -813,6 +831,30 @@ func (s *Service) dispatchCreate(ctx context.Context, t *Task, ch *relay.Channel
 	}
 	out, e := s.accepted(t, step, id, detail, duplicate)
 	return out, e, false
+}
+
+// HTTP 2xx receipts for these task dialects can carry multiple ID aliases.
+// Validate the entire bounded envelope before the adapter selects any one ID.
+// An ambiguous success must be reconciled, never treated as a refusal.
+func readCreateReceipt(resp *http.Response) ([]byte, error) {
+	const limit = 1 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if len(raw) > limit {
+			return nil, ErrMissingUpstreamTaskID
+		}
+		body, err := decodeTaskObject(raw)
+		if err != nil {
+			return nil, ErrMissingUpstreamTaskID
+		}
+		if _, ok := receiptTaskID(body, ""); !ok {
+			return nil, ErrMissingUpstreamTaskID
+		}
+	}
+	return raw, nil
 }
 
 // Only an adapter parsing a documented vendor marker can attest that this

@@ -1921,15 +1921,31 @@ func (s *Service) CancelTask(ctx context.Context, orgID uint64, idOrTaskID strin
 	if cancelPath == "" && (t.Provider == "volcengine" || t.Provider == "ark") {
 		cancelPath = "/api/v3/contents/generations/tasks/${task_id}"
 	}
-	if !admin && t.Status == StatusRunning {
-		if cancelPath == "" {
-			return nil, ErrTaskNotCancellable
+	mustConfirm := !admin && t.Status == StatusRunning
+	if mustConfirm && cancelPath == "" {
+		return nil, ErrTaskNotCancellable
+	}
+	if mustConfirm || t.UpstreamTaskID != "" && s.Keyring != nil && cancelPath != "" {
+		err := s.sendUpstreamCancel(ctx, t, cancelPath, authType)
+		if errors.Is(err, errRemoteConflict) {
+			// Preserve pending on reload without overwriting a concurrent
+			// completion or a newer cascade stage.
+			meta := parseTaskRequestMeta(t.RequestMetaJSON)
+			meta.CancelPending = true
+			raw, encodeErr := json.Marshal(meta)
+			if encodeErr != nil {
+				return nil, encodeErr
+			}
+			if updateErr := s.DB.WithContext(ctx).Model(&Task{}).
+				Where("id=? AND org_id=? AND upstream_task_id=? AND request_meta_json=? AND status IN ?", t.ID, t.OrgID, t.UpstreamTaskID, t.RequestMetaJSON, []string{StatusQueued, StatusRunning}).
+				Update("request_meta_json", string(raw)).Error; updateErr != nil {
+				return nil, updateErr
+			}
+			return s.Get(t.OrgID, t.TaskID)
 		}
-		if err := s.sendUpstreamCancel(ctx, t, cancelPath, authType); err != nil {
+		if mustConfirm && err != nil {
 			return nil, err
 		}
-	} else if t.UpstreamTaskID != "" && s.Keyring != nil && cancelPath != "" {
-		_ = s.sendUpstreamCancel(ctx, t, cancelPath, authType)
 	}
 	s.settleCancel(t, "cancelled via console")
 	reloaded := &Task{}
@@ -1994,7 +2010,8 @@ func (s *Service) sendUpstreamCancel(ctx context.Context, t *Task, cancelPath, a
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("upstream cancel returned HTTP %d", resp.StatusCode)
 	}
-	return nil
+	_, err = cancellationReceipt(resp, t.UpstreamTaskID)
+	return err
 }
 
 // BeginDrain stops worker admissions. Already leased operations have a
