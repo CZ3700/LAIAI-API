@@ -1,4 +1,4 @@
-"""Snapshot actual pre-upgrade driver selections and check sanitized platform pages offline."""
+"""Compare driver selections and review sanitized channel projections offline."""
 
 import argparse
 from collections import Counter
@@ -14,6 +14,8 @@ import history as h
 
 OBSERVER = h.HERE / "providers_test.go.txt"
 PLATFORM = h.HERE / "platform_test.go.txt"
+SNAPSHOT = h.HERE / "channel_snapshot.sql"
+STABLE = ("registered", "explicit", "compatible_alias")
 COMMON = ("", "none", "openai_chat_to_anthropic_messages",
           "openai_chat_to_gemini_generate_content", "openai_chat_to_openai_responses")
 OLLAMA = "openai_chat_to_ollama_chat"
@@ -75,12 +77,17 @@ def compare(before, after):
                 controls=(1+len(ALIASES))*len(COMMON))
 
 
-def action(scan, channel):
-    check(type(channel) is dict and set(channel) == {"id", "provider", "converter", "resolution"},
+def fields(channel, source):
+    check(type(channel) is dict and set(channel) == {"id", "provider", "converter", source},
           "only sanitized compatibility fields are accepted")
     name, converter = channel["provider"], channel["converter"]
     check(all(type(x) is str and len(x) <= 1024 for x in (name, converter)), "invalid channel values")
     check(name and name.strip() == name, "blank or ambiguous provider")
+    return name, converter
+
+
+def action(scan, channel):
+    name, converter = fields(channel, "resolution")
     if converter == "none":
         resolution = "explicit_compatibility"
     elif converter in (*COMMON[2:], OLLAMA):
@@ -92,6 +99,10 @@ def action(scan, channel):
     else:
         resolution = "signed_or_explicit_protocol"
     check(channel["resolution"] == resolution, "inventory resolution does not match this candidate")
+    return classify(scan, name, converter)
+
+
+def classify(scan, name, converter):
     if name in scan["added"]:
         return "name_collision"
     if converter == OLLAMA:
@@ -128,8 +139,32 @@ def review(scan, pages):
             check(cursor == 0, "incomplete inventory")
         else:
             check(len(channels) == LIMIT and cursor == previous, "broken cursor chain")
-    needs_review = sum(r["action"] not in ("registered", "explicit", "compatible_alias") for r in result)
+    needs_review = sum(r["action"] not in STABLE for r in result)
     return {"rows": result, "review": needs_review, "counts": dict(Counter(r["action"] for r in result))}
+
+
+def review_snapshot(scan, doc):
+    """Review both platform and BYOK rows without exporting owner identifiers."""
+    check(scan["preserved"], "legacy registry changed")
+    scopes = ("platform", "organization")
+    check(type(doc) is dict and set(doc) == {"version", "rows", *scopes}, "unexpected snapshot")
+    check(type(doc["version"]) is int and doc["version"] == 1 and type(doc["rows"]) is list, "invalid format")
+    counts = dict.fromkeys(scopes, 0)
+    review = dict.fromkeys(scopes, 0)
+    result, previous = [], 0
+    for row in doc["rows"]:
+        name, converter = fields(row, "scope")
+        key, scope = row["id"], row["scope"]
+        check(type(key) is int and previous < key < 2**63, "invalid channel order")
+        previous = key
+        check(scope in scopes, "invalid channel scope")
+        counts[scope] += 1
+        state = classify(scan, name, converter)
+        review[scope] += int(state not in STABLE)
+        result.append(dict(id=key, scope=scope, action=state))
+    check(all(type(doc[k]) is int and doc[k] == counts[k] for k in scopes), "incomplete snapshot")
+    return dict(rows=result, review=sum(review.values()), review_by_scope=review, channels=counts,
+                counts=dict(Counter(r["action"] for r in result)))
 
 
 def capture(tree, platform=False):
@@ -173,15 +208,19 @@ def main():
     p.add_argument("--candidate", type=Path, default=h.ROOT)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--verify", action="store_true")
-    p.add_argument("--inventory", type=Path)
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--inventory", type=Path)
+    mode.add_argument("--snapshot", type=Path)
     args = p.parse_args()
     os.umask(0o077)
     out = args.out.resolve()
-    check(args.verify or not args.inventory, "review requires previously captured evidence")
+    source = args.inventory or args.snapshot
+    check(args.verify or not source, "review requires previously captured evidence")
     trees = {"laiai_base": args.base.resolve(), "candidate": args.candidate.resolve()}
     revisions = {k: h.revision(tree, k) for k, tree in trees.items()}
     check(revisions["candidate"] != h.BASE, "expected a separate candidate")
-    collector = {"script": h.digest(Path(__file__)), "observer": h.digest(OBSERVER), "platform": h.digest(PLATFORM)}
+    collector = {"script": h.digest(Path(__file__)), "observer": h.digest(OBSERVER),
+                 "platform": h.digest(PLATFORM), "snapshot": h.digest(SNAPSHOT)}
     files = {}
     go = h.run("go", "version")
     check(go.split()[2] == "go1.26.10", "use Go 1.26.10 for legacy replay")
@@ -211,11 +250,11 @@ def main():
             check(h.fingerprint(data) == h.fingerprint(parse((out / file).read_bytes())), "evidence differs")
         else:
             h.write_json(out / file, data)
-    if args.inventory:
-        with args.inventory.open("rb") as f:
+    if source:
+        with source.open("rb") as f:
             raw = f.read((8 << 20)+1)
         check(len(raw) <= 8 << 20, "inventory too large")
-        report = review(scan, parse(raw))
+        report = (review_snapshot if args.snapshot else review)(scan, parse(raw))
         print(json.dumps(report, sort_keys=True))
         return int(report["review"] != 0)
     print(json.dumps({**scan, "original": len(scan["original"])}, sort_keys=True))

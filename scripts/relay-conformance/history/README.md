@@ -22,6 +22,22 @@ python3 -B "$P" --base "$BASE" --out "$PROFILES" --verify --inventory "$PROFILES
 
 退出 0 只表示该层检查通过。清单仍有待确认项、版本漂移、缺页、重复 ID、来源不符或数据异常都返回非零。按原版和候选分开保留证据。编号可以有缺口，离线工具无法证明导出者没有删掉行、起始游标正确或导出期间没有修改。对照隔离副本中的平台总数和构建标识后再复核。组织自有渠道不在此接口内。
 
+### 升级副本中的平台与组织渠道
+
+管理员接口只列平台渠道。需要覆盖组织渠道时，使用隔离 PostgreSQL 副本和只读事务执行[清单投影](channel_snapshot.sql)。该 SQL 在一条语句内分开计数，按渠道编号排序，包括停用行。只读 `id`、`owner_org_id`、`provider`、`converter` 四列。导出时将归属转换为平台或组织，不包含组织编号、地址、凭据、显示名称和配置。若渠道自定义名称仍含敏感信息，按受限文件保管。以下占位符只适用于一次性隔离副本。将 `COPY_SOCKET` 和 `COPY_PORT` 绑定到临时 Unix 套接字和该副本端口，`COPY_USER` 仅能读取上述四列。不要连接业务数据库。
+
+```sh
+set -eu
+umask 077
+snapdir=$(mktemp -d)
+psql -X -Atq -v ON_ERROR_STOP=1 -h "$COPY_SOCKET" -p "$COPY_PORT" -U "$COPY_USER" -d "$COPY_DB" \
+  -c 'BEGIN READ ONLY' -f scripts/relay-conformance/history/channel_snapshot.sql -c 'COMMIT' \
+  > "$snapdir/channels.json"
+python3 -B "$P" --base "$BASE" --out "$PROFILES" --verify --snapshot "$snapdir/channels.json"
+```
+
+离线工具拒绝不完整的分组计数、缺失或多余字段、顺序异常和大于 8 MiB 的输入。不能截断后复核。仅输出渠道号、归属类型、判断与计数。`--snapshot` 与 `--inventory` 分别核对数据库配置与候选接口的判定，两者独立运行。快照并非签名，需另核原始摘要和来源。升级前后分别导出同一批数据。出现任何待确认项都不得据此批准放量。`TestPGChannelUpgradeProjection` 在临时库里对同一批 201 个平台渠道和 6 个停用的组织渠道执行两次投影，要求升级前后逐字节一致。
+
 ## 历史回放
 
 使用 `be8e318` 的整个测试清单，对照旧版与当前内核。在本地普通用户、干净的候选工作树中运行。需要 Go 1.26.10、已有模块缓存、Git 对象和 PostgreSQL 16 工具。macOS 使用本机回环沙盒，Linux 需预先进入只有回环设备的独立网络命名空间。不要传入生产环境变量或真实密钥。

@@ -38,6 +38,37 @@ class ProviderPreflight(unittest.TestCase):
         self.assertFalse(p.compare(self.before, self.after[1:])["preserved"])
         self.assertRaises(ValueError, p.compare, self.before, self.after + self.after[:1])
 
+    def test_whole_channel_snapshot(self):
+        rows = [
+            dict(id=4, scope="platform", provider="openai", converter=""),
+            dict(id=8, scope="organization", provider="coze_chat", converter="none"),
+            dict(id=11, scope="organization", provider="custom-company", converter=""),
+            dict(id=21, scope="organization", provider="unlisted-explicit", converter="none"),
+        ]
+        doc = dict(version=1, platform=1, organization=3, rows=rows)
+        report = p.review_snapshot(self.scan, doc)
+        self.assertEqual(2, report["review"])
+        self.assertEqual({"platform": 0, "organization": 2}, report["review_by_scope"])
+        self.assertEqual({"registered": 1, "name_collision": 1, "declare_protocol": 1, "explicit": 1},
+                         report["counts"])
+        self.assertNotIn("company", json.dumps(report))
+        self.assertEqual({"id": 8, "scope": "organization", "action": "name_collision"}, report["rows"][1])
+        self.assertEqual(0, p.review_snapshot(self.scan, dict(version=1, platform=0, organization=0, rows=[]))["review"])
+        for changed in (
+            dict(rows=rows[:-1]), dict(rows=list(reversed(rows))), dict(platform=True), dict(version=True),
+            dict(organization=False), dict(platform=4, organization=0), dict(extra="unknown"),
+            dict(rows=[dict(rows[0], id=True), *rows[1:]]), dict(rows=[rows[0], rows[0], *rows[2:]]),
+            dict(rows=[dict(rows[0], owner_org_id=31), *rows[1:]]),
+            dict(rows=[dict(rows[0], scope="unknown"), *rows[1:]]),
+            dict(rows=[dict(rows[0], credential="placeholder"), *rows[1:]]),
+            dict(rows=[dict(rows[0], provider=""), *rows[1:]]),
+            dict(rows=[dict(rows[0], converter=False), *rows[1:]]),
+        ):
+            with self.assertRaises(ValueError):
+                p.review_snapshot(self.scan, dict(doc, **changed))
+        with self.assertRaises(ValueError):
+            p.review_snapshot(dict(self.scan, preserved=False), doc)
+
     def test_unknown_and_compatibility_aliases(self):
         for index in (1, 3):
             changed = copy.deepcopy(self.after)
