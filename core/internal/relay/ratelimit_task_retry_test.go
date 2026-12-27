@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -19,37 +20,151 @@ func TestR10TaskCreationWindow(t *testing.T) {
 		r.ConfigureRates(admission.RatePolicy{LocalBatch: batch}, shared)
 		return r
 	}
-	t.Run("batch grants cannot be replayed or spent as an idempotent receipt", func(t *testing.T) {
-		a, b := gateway(cli, 3, 5), gateway(cli, 0, 5)
+	// R10 shares spare units, but only the original script reply grants them.
+	t.Run("only the first reply issues local grants", func(t *testing.T) {
+		a, b := gateway(cli, 3, 3), gateway(cli, 3, 3)
 		check := func(r *Relay, id string, want int) {
 			t.Helper()
-			status, _ := r.TaskCreationWindow(t.Context(), 1, "mixed", 5, id)
+			status, _ := r.TaskCreationWindow(t.Context(), 1, "mixed", 3, id)
 			if status != want {
 				t.Fatalf("operation %q got %d, want %d", id, status, want)
 			}
 		}
-		check(a, "", 0) // 1 ordinary request plus 2 grants
 		check(a, "first", 0)
 		check(b, "first", 0)
 		check(a, "first", 0)
-		check(b, "second", 0)
-		check(a, "third", 429)
+		check(b, "", 429)
 		offline := redis.NewClient(cli.Options())
 		_ = offline.Close()
 		a.windows.Redis = offline
-		check(a, "third", 503)
 		check(a, "", 0)
 		check(a, "", 0)
 		check(a, "", 429)
+		check(a, "third", 429)
 		a.windows.Redis = cli
-		check(b, "third", 429)
-		now = now.Add(time.Minute)
 		check(a, "first", 0)
+		check(a, "", 429)
+		now = now.Add(time.Minute)
 		check(b, "first", 0)
-		for _, id := range []string{"2", "third", "4", "5"} {
-			check(b, id, 0)
+		check(a, "first", 0)
+		check(a, "", 429)
+		check(b, "", 0)
+		now = now.Add(time.Minute)
+		b.windows.Redis = offline
+		check(b, "", 429) // the unused grant belonged to the preceding minute
+	})
+	t.Run("batch falls back to one when a complete group will not fit", func(t *testing.T) {
+		a, b := gateway(cli, 3, 5), gateway(cli, 3, 5)
+		for i, tc := range []struct {
+			node *Relay
+			id   string
+			want int
+		}{
+			{a, "first", 0}, {b, "second", 0}, {b, "third", 0},
+			{b, "fourth", 429}, {a, "", 0}, {a, "", 0}, {a, "", 429},
+		} {
+			if code, _ := tc.node.TaskCreationWindow(t.Context(), 1, "partial", 5, tc.id); code != tc.want {
+				t.Errorf("request %d got %d, want %d", i, code, tc.want)
+			}
 		}
-		check(b, "6", 429)
+	})
+	t.Run("a late batch reply cannot create next-minute credit", func(t *testing.T) {
+		a := gateway(cli, 3, 3)
+		start := now
+		a.windows.Now = func() time.Time {
+			at := now
+			now = start.Add(time.Minute)
+			return at
+		}
+		if code, _ := a.TaskCreationWindow(t.Context(), 1, "late", 3, "late-reply"); code != 429 {
+			t.Fatalf("expired batch status=%d", code)
+		}
+		offline := redis.NewClient(cli.Options())
+		_ = offline.Close()
+		a.windows.Redis = offline
+		if code, _ := a.CreationWindow(t.Context(), 1, "late", 3); code != 429 {
+			t.Fatalf("late split issued credit in a new minute: %d", code)
+		}
+	})
+	t.Run("replay adds one newly enabled bucket without issuing grants", func(t *testing.T) {
+		a, b := gateway(cli, 3, 0), gateway(cli, 3, 3)
+		if code, _ := a.TaskCreationWindow(t.Context(), 1, "added", 3, "same"); code != 0 {
+			t.Fatalf("initial platform debit %d", code)
+		}
+		if code, _ := b.TaskCreationWindow(t.Context(), 1, "added", 3, "same"); code != 0 {
+			t.Fatalf("new org bucket %d", code)
+		}
+		if code, _ := b.CreationWindow(t.Context(), 1, "added", 3); code != 429 {
+			t.Fatalf("peer minted a joint grant during replay %d", code)
+		}
+		strict := gateway(cli, 0, 3)
+		for _, want := range []int{0, 0, 429} {
+			if code, _ := strict.ModelWindow(t.Context(), 1, "added"); code != want {
+				t.Fatalf("new bucket got %d, want %d", code, want)
+			}
+		}
+	})
+	t.Run("grants follow the limiting bucket and exact policy", func(t *testing.T) {
+		a := gateway(cli, 3, 2)
+		if code, _ := a.TaskCreationWindow(t.Context(), 1, "bounds", 4, "first"); code != 0 {
+			t.Fatalf("initial joint debit %d", code)
+		}
+		offline := redis.NewClient(cli.Options())
+		_ = offline.Close()
+		a.windows.Redis = offline
+		for _, tc := range []struct{ org, limit, want int }{
+			{1, 3, 429}, {2, 4, 429}, {1, 4, 0}, {1, 4, 429},
+		} {
+			if code, _ := a.CreationWindow(t.Context(), uint64(tc.org), "bounds", tc.limit); code != tc.want {
+				t.Errorf("org %d limit %d got %d, want %d", tc.org, tc.limit, code, tc.want)
+			}
+		}
+	})
+	t.Run("pending local grant and refund expire with the original minute", func(t *testing.T) {
+		a := gateway(cli, 3, 3)
+		if code, _ := a.CreationWindow(t.Context(), 1, "rollover", 3); code != 0 {
+			t.Fatalf("initial batch %d", code)
+		}
+		rates, ok := a.PlanCreationRates(1, "rollover", 3)
+		if !ok {
+			t.Fatal("missing production policy")
+		}
+		first, second := rates.LocalGrant(), rates.LocalGrant()
+		if first == nil || second == nil {
+			t.Fatal("missing local grants")
+		}
+		grant := first()
+		if grant == nil {
+			t.Fatal("missing withdrawal")
+		}
+		now = now.Add(time.Minute)
+		if second() != nil {
+			t.Fatal("spent an expired local grant")
+		}
+		if err := grant.Settle(t.Context(), 0, true); err != nil {
+			t.Fatal(err)
+		}
+		if rates.LocalGrant() != nil {
+			t.Fatal("restored an expired local grant")
+		}
+		if code, uncertain := rates.Reserve(t.Context(), "fresh-minute"); code != 0 || uncertain {
+			t.Fatalf("next minute refused status=%d uncertain=%v", code, uncertain)
+		}
+		for _, want := range []int{0, 0, 429} {
+			if code, _ := a.CreationWindow(t.Context(), 1, "rollover", 3); code != want {
+				t.Fatalf("new minute got %d want %d", code, want)
+			}
+		}
+	})
+	t.Run("a canceled request is not capacity exhaustion", func(t *testing.T) {
+		r := gateway(cli, 3, 3)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		for _, id := range []string{"", "canceled"} {
+			if code, _ := r.TaskCreationWindow(ctx, 1, "cancel", 3, id); code != 503 {
+				t.Errorf("preflight status=%d, want 503", code)
+			}
+		}
 	})
 	t.Run("an old random receipt cannot be attributed to a claim", func(t *testing.T) {
 		r := gateway(cli, 0, 1)

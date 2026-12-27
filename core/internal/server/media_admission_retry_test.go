@@ -18,39 +18,44 @@ import (
 	"gorm.io/gorm"
 )
 
-// Drop just the first creation script, either before the server sees it or
-// after Redis actually committed. No synthetic counters or stubbed replies.
-type dropCreationReply struct {
-	before  bool
-	dropped atomic.Bool
-}
+type creationScriptHook func(context.Context, redis.Cmder, redis.ProcessHook) error
 
-func (*dropCreationReply) DialHook(next redis.DialHook) redis.DialHook { return next }
-func (*dropCreationReply) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+func (creationScriptHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (creationScriptHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
 	return next
 }
-func (h *dropCreationReply) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+func (h creationScriptHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		if (cmd.Name() != "eval" && cmd.Name() != "evalsha") || len(cmd.Args()) < 4 || !strings.HasPrefix(fmt.Sprint(cmd.Args()[3]), "laiai:{rate}:v2:op:") {
 			return next(ctx, cmd)
 		}
-		if h.before && h.dropped.CompareAndSwap(false, true) {
+		return h(ctx, cmd, next)
+	}
+}
+
+// Drop just the first creation script, either before the server sees it or
+// after Redis actually committed. No synthetic counters or stubbed replies.
+func dropCreationReply(before bool) creationScriptHook {
+	var dropped atomic.Bool
+	return func(ctx context.Context, cmd redis.Cmder, next redis.ProcessHook) error {
+		if before && dropped.CompareAndSwap(false, true) {
 			return io.ErrUnexpectedEOF
 		}
 		if err := next(ctx, cmd); err != nil { // includes EVALSHA's cold script cache miss
 			return err
 		}
-		if h.dropped.CompareAndSwap(false, true) {
+		if dropped.CompareAndSwap(false, true) {
 			return io.ErrUnexpectedEOF
 		}
 		return nil
 	}
 }
 
-// Return an error to GORM after the real PG admission transaction commits.
+// Hide the real transaction outcome from GORM, on either side of COMMIT.
 type loseAdmissionCommit struct {
 	*sql.DB
-	dropped atomic.Bool
+	dropped  atomic.Bool
+	rollback bool
 }
 type admissionTx struct {
 	*sql.Tx
@@ -72,23 +77,30 @@ func (tx *admissionTx) ExecContext(ctx context.Context, q string, args ...any) (
 	return tx.Tx.ExecContext(ctx, q, args...)
 }
 func (tx *admissionTx) Commit() error {
+	drop := tx.window && tx.pool.dropped.CompareAndSwap(false, true)
+	if drop && tx.pool.rollback {
+		if err := tx.Tx.Rollback(); err != nil {
+			return err
+		}
+		return io.ErrUnexpectedEOF
+	}
 	if err := tx.Tx.Commit(); err != nil {
 		return err
 	}
-	if tx.window && tx.pool.dropped.CompareAndSwap(false, true) {
+	if drop {
 		return io.ErrUnexpectedEOF
 	}
 	return nil
 }
 
-func dropAdmissionCommit(t *testing.T, r *mediaRig) {
+func dropAdmissionCommit(t *testing.T, r *mediaRig, rollback bool) {
 	t.Helper()
 	pool, err := r.db.DB()
 	if err != nil {
 		t.Fatal(err)
 	}
 	db := r.db.Session(&gorm.Session{Context: t.Context()})
-	db.Statement.ConnPool = &loseAdmissionCommit{DB: pool}
+	db.Statement.ConnPool = &loseAdmissionCommit{DB: pool, rollback: rollback}
 	r.app.srv.taskService.DB = db
 }
 
@@ -154,6 +166,10 @@ func TestM02CreationReceiptRetry(t *testing.T) {
 		{"pg committed", "commit", 0, 0, 1},
 		{"batch to strict", "after", 3, 0, 3},
 		{"strict to batch", "rollback", 0, 3, 3},
+		{"batch never reached Redis", "before", 3, 3, 3},
+		{"batch reply lost", "after", 3, 3, 3},
+		{"batch PG rollback", "rollback", 3, 3, 3},
+		{"batch PG commit unknown", "commit", 3, 3, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ark := newMockArk(t)
@@ -165,11 +181,11 @@ func TestM02CreationReceiptRetry(t *testing.T) {
 			r.other.srv.relay.ConfigureRates(admission.RatePolicy{LocalBatch: tc.nextBatch}, red)
 			switch tc.fault {
 			case "before", "after":
-				red.AddHook(&dropCreationReply{before: tc.fault == "before"})
+				red.AddHook(dropCreationReply(tc.fault == "before"))
 			case "rollback":
 				mediaSQL(t, r.db, "ALTER TABLE task_create_windows ADD CONSTRAINT reject_admission CHECK(false)")
 			case "commit":
-				dropAdmissionCommit(t, r)
+				dropAdmissionCommit(t, r, false)
 			}
 
 			creationMinute(t)
@@ -193,17 +209,23 @@ func TestM02CreationReceiptRetry(t *testing.T) {
 			}
 			before, ops := creationUsage(t, red)
 			t.Logf("first=%d Redis bucket sum=%d receipts=%d PG admitted=%v sum=%d retained=%v effects=%d", first.Code, before, ops, state.Admitted, state.Used, state.ID != "", state.Effects)
-			wantOps, wantPG := 1, 0
+			wantOps, wantPG, wantStatus := 1, 0, 503
 			if tc.fault == "before" {
 				wantOps = 0
 			}
 			if tc.fault == "commit" {
 				wantPG = 2
 			}
-			if first.Code != 503 || first.Header().Get("Retry-After") == "" || state.ID == "" || !state.Released {
+			if tc.firstBatch > 0 && (tc.fault == "before" || tc.fault == "after") {
+				wantStatus = 429
+			}
+			// Each bucket contains the preallocated group. A replay may
+			// confirm the initial unit, but cannot claim the group again.
+			debit := 2 * max(1, tc.firstBatch)
+			if first.Code != wantStatus || first.Header().Get("Retry-After") == "" || state.ID == "" || !state.Released {
 				t.Errorf("uncertain admission must allow immediate takeover of the same task")
 			}
-			if before != 2*wantOps || ops != wantOps || state.Admitted != (tc.fault == "commit") || state.Used != wantPG {
+			if before != debit*wantOps || ops != wantOps || state.Admitted != (tc.fault == "commit") || state.Used != wantPG {
 				t.Errorf("unexpected coordinator or PG debit after injected fault")
 			}
 			if state.Effects != 0 || ark.submits.Load() != 0 {
@@ -216,47 +238,94 @@ func TestM02CreationReceiptRetry(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Logf("retry=%d Redis bucket sum=%d receipts=%d PG sum=%d upstream POSTs=%d", retry.Code, after, ops, pg, ark.submits.Load())
-			if retry.Code != 202 || out["id"] != state.ID || after != 2 || ops != 1 || pg != 2 || ark.submits.Load() != 1 {
-				t.Fatalf("retry must consume one model and one org slot in each store and create exactly once")
+			if retry.Code != 202 || out["id"] != state.ID || after != debit || ops != 1 || pg != 2 || ark.submits.Load() != 1 {
+				t.Fatalf("retry must use only the original grant and create exactly once")
+			}
+			if tc.firstBatch > 0 && tc.fault == "after" {
+				for _, app := range []*gin999{r.app, r.other} {
+					w, _ := mediaReq(app, "POST", mediaPath, r.key, mediaBody, nil)
+					if w.Code != 429 || ark.submits.Load() != 1 {
+						t.Fatalf("unknown batch was reissued status=%d creates=%d", w.Code, ark.submits.Load())
+					}
+				}
 			}
 		})
 	}
 }
 
 func TestM02CreationRetryBoundaries(t *testing.T) {
-	t.Run("concurrent takeover", func(t *testing.T) {
-		ark := newMockArk(t)
-		r := newMediaRig(t, ark.srv.URL, 1)
-		red := testredis.Start(t)
-		red.AddHook(&dropCreationReply{})
-		nodes := []*gin999{r.app, r.other}
-		for _, app := range nodes {
-			app.srv.relay.ConfigureRates(admission.RatePolicy{}, red)
-		}
-		creationMinute(t)
-		first, _ := createMedia(r, "retry-private", mediaBody)
-		var id string
-		if err := r.peer.Raw("SELECT task_id FROM task_runs").Scan(&id).Error; err != nil || first.Code != 503 || id == "" {
-			t.Fatalf("setup status=%d err=%v", first.Code, err)
-		}
-		var wg sync.WaitGroup
-		start := make(chan struct{})
-		for i := range 8 {
-			wg.Go(func() {
-				<-start
-				w, body := mediaReq(nodes[i%2], "POST", mediaPath, r.key, mediaBody, map[string]string{"Idempotency-Key": "retry-private"})
-				if w.Code != 202 || body["id"] != id {
-					t.Errorf("retry %d status=%d same task=%v", i, w.Code, body["id"] == id)
+	for _, tc := range []struct {
+		name          string
+		batch, status int
+		pg, rollback  bool
+	}{
+		{"strict lost Redis receipt", 0, 503, false, false},
+		{"batch lost Redis receipt", 3, 429, false, false},
+		{"batch committed", 3, 503, true, false},
+		{"batch rolled back", 3, 503, true, true},
+	} {
+		t.Run("concurrent takeover/"+tc.name, func(t *testing.T) {
+			ark := newMockArk(t)
+			limit := max(1, tc.batch)
+			r := newMediaRig(t, ark.srv.URL, limit)
+			red := testredis.Start(t)
+			if tc.pg {
+				dropAdmissionCommit(t, r, tc.rollback)
+			} else {
+				red.AddHook(dropCreationReply(false))
+			}
+			nodes := []*gin999{r.app, r.other}
+			for _, app := range nodes {
+				app.srv.relay.ConfigureRates(admission.RatePolicy{LocalBatch: tc.batch}, red)
+			}
+			creationMinute(t)
+			first, _ := createMedia(r, "retry-private", mediaBody)
+			var id string
+			if err := r.peer.Raw("SELECT task_id FROM task_runs").Scan(&id).Error; err != nil || first.Code != tc.status || id == "" {
+				t.Fatalf("setup status=%d err=%v", first.Code, err)
+			}
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			for i := range 8 {
+				wg.Go(func() {
+					<-start
+					w, body := mediaReq(nodes[i%2], "POST", mediaPath, r.key, mediaBody, map[string]string{"Idempotency-Key": "retry-private"})
+					if w.Code != 202 || body["id"] != id {
+						t.Errorf("retry %d status=%d same task=%v", i, w.Code, body["id"] == id)
+					}
+				})
+			}
+			close(start)
+			wg.Wait()
+			if ark.submits.Load() != 1 {
+				t.Fatalf("takeover submitted %d tasks", ark.submits.Load())
+			}
+			// Only the node which received the original batch may still
+			// have local grants. An unacknowledged batch has none.
+			want := 1
+			if tc.pg {
+				for _, key := range []string{"", "spare"} {
+					if w, _ := createMedia(r, key, mediaBody); w.Code != 202 {
+						t.Fatalf("lost original spare grant %q: %d", key, w.Code)
+					}
 				}
-			})
-		}
-		close(start)
-		wg.Wait()
-		used, ops := creationUsage(t, red)
-		if used != 1 || ops != 1 || ark.submits.Load() != 1 {
-			t.Fatalf("used=%d receipts=%d upstream=%d", used, ops, ark.submits.Load())
-		}
-	})
+				want = 3
+			}
+			for i, node := range nodes {
+				if status, _ := node.srv.relay.CreationWindow(t.Context(), r.org, "seedance-test", limit); status != 429 {
+					t.Fatalf("node %d reissued a grant: %d", i, status)
+				}
+			}
+			var pg int
+			if err := r.peer.Raw("SELECT sum(used) FROM task_create_windows").Scan(&pg).Error; err != nil {
+				t.Fatal(err)
+			}
+			used, ops := creationUsage(t, red)
+			if used != limit || ops != 1 || pg != want || int(ark.submits.Load()) != want {
+				t.Fatalf("used=%d receipts=%d PG=%d upstream=%d want=%d", used, ops, pg, ark.submits.Load(), want)
+			}
+		})
+	}
 	t.Run("ingress still charges every attempt", func(t *testing.T) {
 		ark := newMockArk(t)
 		r := newMediaRig(t, ark.srv.URL, 1)
@@ -281,7 +350,7 @@ func TestM02CreationRetryBoundaries(t *testing.T) {
 		ark := newMockArk(t)
 		r := newMediaRig(t, ark.srv.URL, 2)
 		red := testredis.Start(t)
-		red.AddHook(&dropCreationReply{})
+		red.AddHook(dropCreationReply(false))
 		r.app.srv.relay.ConfigureRates(admission.RatePolicy{}, red)
 		creationMinute(t)
 		first, _ := createMedia(r, "", mediaBody)
@@ -301,9 +370,9 @@ func TestM02CreationRetryBoundaries(t *testing.T) {
 			r := newMediaRig(t, ark.srv.URL, 1)
 			red := testredis.Start(t)
 			if committed {
-				dropAdmissionCommit(t, r)
+				dropAdmissionCommit(t, r, false)
 			} else {
-				red.AddHook(&dropCreationReply{})
+				red.AddHook(dropCreationReply(false))
 			}
 			r.app.srv.relay.ConfigureRates(admission.RatePolicy{}, red)
 			creationMinute(t)
@@ -412,7 +481,7 @@ func TestM02CreationVetoAfterCharge(t *testing.T) {
                     ON CONFLICT(name) DO UPDATE SET value=excluded.value`)
 				r.app.srv.relay.ConfigureRates(admission.RatePolicy{}, red)
 				setLimit(0)
-				red.AddHook(&dropCreationReply{})
+				red.AddHook(dropCreationReply(false))
 				if w, _ := createMedia(r, "retry-private", mediaBody); w.Code != 503 {
 					t.Fatalf("missing fault %d", w.Code)
 				}
