@@ -1,17 +1,13 @@
 package relay
 
 import (
-	"bytes"
 	"cmp"
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"math"
 	"net/http"
 	"net/http/httptrace"
 	"reflect"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -119,37 +115,6 @@ func retrievalIndex(row retrievalObject, limit int) (int, bool) {
 		return 0, false
 	}
 	return i, true
-}
-
-// A Base64 embedding is a sequence of little-endian float32s. The decoded
-// byte count alone cannot detect NaN and infinity. JSON null would silently
-// decode as float32(0), so reject it explicitly as well.
-func vectorDimension(raw json.RawMessage, encoding string) int {
-	if len(raw) == 0 {
-		return 0
-	}
-	if encoding == "base64" {
-		var s string
-		if json.Unmarshal(raw, &s) != nil || len(s) == 0 || strings.ContainsAny(s, "\r\n") {
-			return 0
-		}
-		b, err := base64.StdEncoding.Strict().DecodeString(s)
-		if err != nil || len(b)%4 != 0 {
-			return 0
-		}
-		for i := 0; i < len(b); i += 4 {
-			bits := binary.LittleEndian.Uint32(b[i:])
-			if bits&0x7f800000 == 0x7f800000 {
-				return 0
-			}
-		}
-		return len(b) / 4
-	}
-	var v []float32
-	if raw[0] != '[' || bytes.Contains(raw, []byte("null")) || json.Unmarshal(raw, &v) != nil {
-		return 0
-	}
-	return len(v)
 }
 
 type embeddingResult struct {

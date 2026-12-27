@@ -43,7 +43,12 @@ func TestE10VocabularyCounts(t *testing.T) {
 	if encoder() == nil || len(cl100kRanks) != 100256 {
 		t.Fatal("offline dictionary or dependency changed")
 	}
-	for word := range cl100kRanks {
+	seen := make([]bool, len(cl100kRanks))
+	for word, rank := range cl100kRanks {
+		if rank < 0 || rank >= len(seen) || seen[rank] {
+			t.Fatal("unexpected cl100k merge priority")
+		}
+		seen[rank] = true
 		compareTextCount(t, word)
 	}
 }
