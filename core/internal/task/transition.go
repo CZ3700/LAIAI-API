@@ -33,6 +33,15 @@ type taskVendorEvent struct {
 
 func (s *Service) terminalGuard(tx *gorm.DB, t *Task) (*taskRun, error) {
 	if t.WorkflowVersion != 2 {
+		if parseTaskRequestMeta(t.RequestMetaJSON).Cascade != nil {
+			current, err := lockLegacyCascade(tx, t)
+			if err != nil {
+				return nil, err
+			}
+			if current.RequestMetaJSON != t.RequestMetaJSON {
+				return nil, errStaleRun
+			}
+		}
 		return nil, nil
 	}
 	r, err := lockRun(tx, t, t.owned)
@@ -482,6 +491,10 @@ func (s *Service) handleWorkflowCallback(c *gin.Context, t *Task, raw []byte, bo
 		return
 	}
 	bodySID, headerSID := extractJSONString(body, "safety_identifier"), strings.TrimSpace(c.GetHeader("X-Safety-Identifier"))
+	if t.Provider == "midjourney" && !normalizeMJIdentity(raw, body, "") {
+		taskErr(c, http.StatusBadRequest, "invalid upstream task id")
+		return
+	}
 	remote := extractCallbackUpstreamID(body)
 	if t.UpstreamTaskID == "" {
 		remote = callbackTaskID(meta, remote)

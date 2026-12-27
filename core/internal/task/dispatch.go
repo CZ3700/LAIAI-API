@@ -271,6 +271,12 @@ func (s *Service) queryLegacy(ctx context.Context, t *Task, ad Adaptor, ch *rela
 	if err != nil {
 		return QueryResult{}, errPinnedCredential
 	}
+	if _, enhancer := ad.(volcMediaEnhanceTask); enhancer {
+		cm := parseTaskRequestMeta(t.RequestMetaJSON).Cascade
+		if cm != nil && cm.Stage == 2 && cm.S2RouteEnc != "" && !s.matchesSnapshot(cm.S2RouteEnc, ch, credential) {
+			return QueryResult{}, errPinnedCredential
+		}
+	}
 	req, err := buildTaskQueryRequest(ctx, ad, ch, fwd, credential, remote)
 	if err != nil {
 		return QueryResult{}, errUnavailable

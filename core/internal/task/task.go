@@ -1488,6 +1488,12 @@ func (s *Service) pollOne(ctx context.Context, t *Task) {
 
 // settleSuccess：CAS 终态转移 + 资金结算在同一事务（赢者结算，输者无操作）。
 func (s *Service) settleSuccess(t *Task, result QueryResult) {
+	s.settleSuccessWithMeta(t, t.RequestMetaJSON, result)
+}
+
+// A legacy cascade must not discard its private receipt before accounting
+// and the public result commit together.
+func (s *Service) settleSuccessWithMeta(t *Task, meta string, result QueryResult) {
 	// 计费快照，不读实时价。0048：快照含 PerCallUSD——按次模型（MJ）此前重建价缺该字段，
 	// Cost 走 token 路径算出 0（成功却收 0，资金 bug）。
 	price := &relay.ModelPrice{OutputUSDPer1M: t.PriceOutUSDPer1M, PerCallUSD: t.PricePerCallUSD}
@@ -1553,7 +1559,7 @@ func (s *Service) settleSuccess(t *Task, result QueryResult) {
 		billingDetail = pricing.FormatBillingDetail(billingDetail, effDisc, srcLabel, t.HoldAmountUSD, actual, unit)
 	}
 	won := false
-	reqMetaJSON := mergeQueryResultMeta(t.RequestMetaJSON, result)
+	reqMetaJSON := mergeQueryResultMeta(meta, result)
 	var finishedAt time.Time
 	err := s.DB.Transaction(func(tx *gorm.DB) error {
 		r, guardErr := s.terminalGuard(tx, t)
@@ -1892,6 +1898,15 @@ func (s *Service) CancelTask(ctx context.Context, orgID uint64, idOrTaskID strin
 	}
 	if t.WorkflowVersion == 2 {
 		return s.cancelWorkflow(ctx, t)
+	}
+	if cm := parseTaskRequestMeta(t.RequestMetaJSON).Cascade; cm != nil && !cm.SkipS2 {
+		active, err := s.markLegacyCascadeCancel(ctx, t)
+		if err != nil {
+			return nil, err
+		}
+		if active {
+			return t, nil
+		}
 	}
 	fwd := s.resolveTaskForwardByEID(ctx, t.ForwardRuleEID, t.Model)
 	cancelPath := ""

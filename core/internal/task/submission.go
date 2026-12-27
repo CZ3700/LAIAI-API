@@ -105,7 +105,17 @@ func (t *Task) attachRun(r *taskRun) {
 }
 
 func (t *Task) restoreLegacyPhase() {
-	if t.UpstreamTaskID == "" && (t.Status == StatusQueued || t.Status == StatusRunning) && parseTaskRequestMeta(t.RequestMetaJSON).AwaitingCallbackBind {
+	if t.Status != StatusQueued && t.Status != StatusRunning {
+		return
+	}
+	meta := parseTaskRequestMeta(t.RequestMetaJSON)
+	cm := meta.Cascade
+	switch {
+	case cm != nil && cm.S2CancelPending:
+		t.Phase, t.Stage, t.ReasonCode = phaseCancelPending, cm.Stage, "cancellation_unconfirmed"
+	case cm != nil && cm.Stage == 2 && cm.S2TaskID == "" && cm.S2DispatchID != "":
+		t.Phase, t.Stage, t.ReasonCode = phaseConfirming, 2, "acceptance_unknown"
+	case t.UpstreamTaskID == "" && meta.AwaitingCallbackBind:
 		t.Phase, t.ReasonCode = phaseConfirming, "acceptance_unknown"
 	}
 }

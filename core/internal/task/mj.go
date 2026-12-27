@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/laiai/laiai-next/core/internal/relay"
@@ -65,9 +64,9 @@ func (midjourneyTask) SubmitRequest(ctx context.Context, ch *relay.Channel, cred
 
 // mjSubmitResp：mjproxy 提交响应。
 type mjSubmitResp struct {
-	Code        int    `json:"code"`
-	Description string `json:"description"`
-	Result      any    `json:"result"` // 通常 string 的 MJ 任务 id；describe/shorten 也同形
+	Code        int             `json:"code"`
+	Description string          `json:"description"`
+	Result      json.RawMessage `json:"result"` // 通常 string 的 MJ 任务 id；describe/shorten 也同形
 }
 
 func (midjourneyTask) ParseSubmit(resp *http.Response) (string, error) {
@@ -84,14 +83,8 @@ func (midjourneyTask) ParseSubmit(resp *http.Response) (string, error) {
 	}
 	switch r.Code {
 	case 1, 21, 22: // 成功/已存在/排队中——都有任务在跑
-		var id string
-		switch v := r.Result.(type) {
-		case string:
-			id = v
-		case float64: // 部分 mjproxy 实现回数字 id——不能走 %v（科学计数法毁 id）
-			id = strconv.FormatFloat(v, 'f', -1, 64)
-		}
-		if id == "" {
+		id, ok := mjRemoteID(r.Result)
+		if !ok || id == "" {
 			return "", fmt.Errorf("midjourney: submit ok but empty result id")
 		}
 		if r.Code == 21 {
@@ -123,9 +116,59 @@ func (midjourneyTask) QueryRequest(ctx context.Context, ch *relay.Channel, crede
 	return req, nil
 }
 
+// 一些 MJ 网关用整数表示 ID。按十进制原文读取，避免相邻大整数在 float64 中变成同一任务。
+func mjRemoteID(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", true
+	}
+	if raw[0] == '"' {
+		var value string
+		if json.Unmarshal(raw, &value) != nil {
+			return "", false
+		}
+		return value, true
+	}
+	for _, b := range raw {
+		if b < '0' || b > '9' {
+			return "", false
+		}
+	}
+	return string(raw), true
+}
+
+type mjQueryIdentity struct {
+	ID     json.RawMessage `json:"id"`
+	TaskID json.RawMessage `json:"task_id"`
+}
+
+func (q mjQueryIdentity) resolve(remote string) (string, string, bool) {
+	id, validID := mjRemoteID(q.ID)
+	taskID, validTaskID := mjRemoteID(q.TaskID)
+	return id, taskID, validID && validTaskID && matchesQueryID(remote, id, taskID) && matchesQueryID(id, taskID)
+}
+
+// 签名回调及旧版 fetch 的通用 JSON 对象不能用于大整数身份比对，重新从原文提取。
+func normalizeMJIdentity(raw []byte, obj map[string]any, remote string) bool {
+	var q mjQueryIdentity
+	if obj == nil || json.Unmarshal(raw, &q) != nil {
+		return false
+	}
+	id, taskID, ok := q.resolve(remote)
+	if !ok {
+		return false
+	}
+	if len(q.ID) > 0 {
+		obj["id"] = id
+	}
+	if len(q.TaskID) > 0 {
+		obj["task_id"] = taskID
+	}
+	return true
+}
+
 // mjFetchResp：mjproxy 任务对象子集（轮询判终态用；对外 fetch 透传完整体，见 mj_handlers）。
 type mjFetchResp struct {
-	queryIdentity
+	mjQueryIdentity
 	Status     string `json:"status"` // NOT_START|SUBMITTED|MODAL|IN_PROGRESS|FAILURE|SUCCESS|CANCEL
 	ImageURL   string `json:"imageUrl"`
 	FailReason string `json:"failReason"`
@@ -150,7 +193,7 @@ func (midjourneyTask) ParseQueryFor(resp *http.Response, remote string) (QueryRe
 	if err := json.Unmarshal(body, &r); err != nil {
 		return QueryResult{}, fmt.Errorf("midjourney: fetch response not json")
 	}
-	if !r.matches(remote) {
+	if _, _, ok := r.resolve(remote); !ok {
 		return QueryResult{}, errRemoteConflict
 	}
 	switch r.Status {

@@ -567,6 +567,10 @@ func (s *Service) HandleVendorCallback(c *gin.Context) {
 		return
 	}
 
+	if t.Provider == "midjourney" && !normalizeMJIdentity(raw, body, "") {
+		taskErr(c, http.StatusBadRequest, "invalid upstream task id")
+		return
+	}
 	upstreamID := extractCallbackUpstreamID(body)
 	if t.UpstreamTaskID == "" {
 		upstreamID = callbackTaskID(meta, upstreamID)

@@ -11,6 +11,7 @@ package task
 // 生态判 code===1，非 200 处理不一）。资金语义与任务骨架一致：提交失败无任务不收费。
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -214,10 +215,17 @@ func (s *Service) mjProxyFetch(c *gin.Context, t *Task) ([]byte, bool) {
 		return nil, false
 	}
 	var obj map[string]any
-	if json.Unmarshal(raw, &obj) != nil || !matchesQueryID(t.UpstreamTaskID, strField(obj, "id"), strField(obj, "task_id")) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if decoder.Decode(&obj) != nil || !normalizeMJIdentity(raw, obj, t.UpstreamTaskID) {
 		return nil, false
 	}
 	obj["id"] = t.TaskID // 对外恒平台 id（客户端拿它继续 change/modal，绝不泄上游 id 命名域）
+	for field := range obj {
+		if strings.EqualFold(field, "id") || strings.EqualFold(field, "task_id") {
+			obj[field] = t.TaskID
+		}
+	}
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return nil, false

@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -200,12 +201,14 @@ func TestAssetConvertAndUpstreamRelayE2E(t *testing.T) {
 		if r.URL.Path == "/api/v3/contents/generations/tasks" && r.Method == http.MethodPost {
 			mu.Lock()
 			submittedBodies = append(submittedBodies, bodyMap)
+			taskNo := len(submittedBodies)
 			mu.Unlock()
-			_, _ = w.Write([]byte(`{"id":"up-seedance-asset-1","status":"queued"}`))
+			_, _ = fmt.Fprintf(w, `{"id":"up-seedance-asset-%d","status":"queued"}`, taskNo)
 			return
 		}
 		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v3/contents/generations/tasks/") {
-			_, _ = w.Write([]byte(`{"id":"up-seedance-asset-1","status":"succeeded","content":{"video_url":"https://cdn.example.com/res.mp4"},"usage":{"completion_tokens":1000}}`))
+			taskID := strings.TrimPrefix(r.URL.Path, "/api/v3/contents/generations/tasks/")
+			_, _ = fmt.Fprintf(w, `{"id":%q,"status":"succeeded","content":{"video_url":"https://cdn.example.com/res.mp4"},"usage":{"completion_tokens":1000}}`, taskID)
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -338,6 +341,12 @@ func TestAssetConvertAndUpstreamRelayE2E(t *testing.T) {
 	})
 	if wVid2.Code != http.StatusAccepted {
 		t.Fatalf("video submit #2 expected 202, got %d %s", wVid2.Code, wVid2.Body.String())
+	}
+	var first, second struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(wVid1.Body.Bytes(), &first) != nil || json.Unmarshal(wVid2.Body.Bytes(), &second) != nil || first.ID == "" || second.ID == "" || first.ID == second.ID {
+		t.Fatalf("two video generations sharing an asset must have distinct tasks: %s / %s", wVid1.Body, wVid2.Body)
 	}
 	if assetCreateCalls.Load() != beforeCalls+1 {
 		t.Fatalf("expected 1 CreateAsset call then cache hit, got before=%d after=%d", beforeCalls, assetCreateCalls.Load())
