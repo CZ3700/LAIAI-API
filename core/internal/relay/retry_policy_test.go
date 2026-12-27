@@ -181,3 +181,61 @@ func TestR06AccountRejection(t *testing.T) {
 		}
 	}
 }
+
+// Retry pressure belongs to the receiving pool. A collection of unhealthy
+// origins cannot each transfer their full burst allowance to one backup.
+func TestR06ReceivingPool(t *testing.T) {
+	for _, distributed := range []bool{false, true} {
+		t.Run(fmt.Sprint(distributed), func(t *testing.T) {
+			a, b := &Relay{}, &Relay{}
+			if distributed {
+				a.invRedis = testredis.Start(t)
+				b.invRedis = a.invRedis
+			} else {
+				b = a
+			}
+			ctx := t.Context()
+			backup, err := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:30201/complete", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dest := poolID(backup)
+			n := 0
+			for i := range 30 {
+				src, err := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("http://127.0.0.1:%d/complete", 30300+i), nil)
+				if err != nil || poolID(src) == dest {
+					t.Fatal("pool identity")
+				}
+				r := []*Relay{a, b}[i%2]
+				budget := retryBudget{}
+				budget.start(ctx, 3*time.Second, 3)
+				if ok, _ := budget.take(ctx, r, nil, src); !ok {
+					t.Fatal("initial attempt denied")
+				}
+				budget.again = true
+				if ok, _ := budget.take(ctx, r, nil, backup); ok {
+					n++
+				}
+			}
+			if n != 10 {
+				t.Errorf("30 failing pools transferred %d retries to one backup, want 10", n)
+			}
+			for range 10 {
+				if ok, _ := b.retryTokens(ctx, dest, retryCredit, 0); !ok {
+					t.Fatal("credit")
+				}
+			}
+			if ok, _ := a.retryTokens(ctx, dest, retrySpend, 0); !ok {
+				t.Error("missing refill")
+			}
+			if ok, _ := b.retryTokens(ctx, dest, retrySpend, 0); ok {
+				t.Error("extra refill")
+			}
+			a.retryTokens(ctx, dest, retryCool, 30*time.Second)
+			b.retryTokens(ctx, dest, retryRefund, 0)
+			if ok, wait := a.retryTokens(ctx, dest, retrySpend, 0); ok || wait <= 0 {
+				t.Error("spend must atomically check cooldown")
+			}
+		})
+	}
+}
