@@ -655,6 +655,11 @@ func captureLocked(tx *gorm.DB, h *Hold, actual decimal.Decimal, reason string) 
 	if res.RowsAffected == 0 {
 		return nil, ErrHoldNotActive // 并发已抢走该 hold
 	}
+	return postCaptured(tx, h, actual, reason)
+}
+
+// postCaptured runs only after claiming an active hold in this transaction.
+func postCaptured(tx *gorm.DB, h *Hold, actual decimal.Decimal, reason string) (*JournalEntry, error) {
 	var (
 		n      int64
 		posted decimal.Decimal
@@ -707,6 +712,28 @@ func captureLocked(tx *gorm.DB, h *Hold, actual decimal.Decimal, reason string) 
 //
 // 返回 overage 金额（零值表示未发生超额），调用方据此告警。
 func SettleHoldExact(tx *gorm.DB, holdID uint64, actual decimal.Decimal, refType, refID, reason string) (decimal.Decimal, error) {
+	// For a positive synchronous model charge covered by the hold, PostgreSQL
+	// can claim it and read the ledger fields in one call. A missed predicate
+	// goes through the original lock path, including overage and replay.
+	_, inTx := tx.Statement.ConnPool.(*sql.Tx)
+	if inTx && tx.Error == nil && !tx.DryRun && refType == "usage" && refID != "" && actual.IsPositive() && actual.Exponent() >= -8 && tx.Dialector.Name() == "postgres" {
+		row := tx.Raw(`UPDATE ledger_holds SET status=?, captured_amount=?
+			WHERE id=? AND status=? AND ref_type='usage' AND ref_id=? AND amount>=?
+			RETURNING account_id, amount, ref_type, ref_id`,
+			HoldCaptured, actual, holdID, HoldActive, refID, actual).Row()
+		if row == nil {
+			return decimal.Zero, errors.New("ledger: no result for usage hold claim")
+		}
+		h := &Hold{ID: holdID}
+		err := row.Scan(&h.AccountID, &h.Amount, &h.RefType, &h.RefID)
+		if err == nil {
+			_, err = postCaptured(tx, h, actual, reason)
+			return decimal.Zero, err
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return decimal.Zero, err
+		}
+	}
 	h, err := lockHold(tx, holdID)
 	if err != nil {
 		return decimal.Zero, err
