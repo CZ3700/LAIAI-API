@@ -133,13 +133,14 @@ const (
 	ConverterToAnthropic   = "openai_chat_to_anthropic_messages"
 	ConverterToGemini      = "openai_chat_to_gemini_generate_content"
 	ConverterToOpenAIResp  = "openai_chat_to_openai_responses"
+	ConverterToOllama      = "openai_chat_to_ollama_chat"
 	ProviderAdvancedCustom = "advanced_custom"
 )
 
 // ValidConverter：converter 是否合法（空 = 不用 converter，按 provider）。
 func ValidConverter(c string) bool {
 	switch c {
-	case "", ConverterNone, ConverterToAnthropic, ConverterToGemini, ConverterToOpenAIResp:
+	case "", ConverterNone, ConverterToAnthropic, ConverterToGemini, ConverterToOpenAIResp, ConverterToOllama:
 		return true
 	}
 	return false
@@ -160,6 +161,8 @@ func adapterForChannel(ch *Channel) adapter {
 		return geminiAdapter{}
 	case ConverterToOpenAIResp:
 		return openaiResponsesAdapter{}
+	case ConverterToOllama:
+		return &ollamaAdapter{}
 	default:
 		return unavailableAdapter{}
 	}

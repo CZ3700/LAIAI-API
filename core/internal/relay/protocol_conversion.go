@@ -73,6 +73,13 @@ func (e *protocolEnvelope) conversionMissing(ad adapter, level string) string {
 	if missing := e.cacheMissing(ad, level); missing != "" {
 		return missing
 	}
+	if _, ok := ad.(*ollamaAdapter); ok {
+		if e.operation != ModeChat || e.vendor != nil || level != levelConverted || e.directory {
+			return "operation"
+		}
+		_, missing := projectOllama(e.chatInput)
+		return missing
+	}
 	if level != levelConverted || e.directory {
 		return ""
 	}

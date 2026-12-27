@@ -530,6 +530,9 @@ func buildForwardAwareRequestWithRaw(
 		return upReq, ad, err
 	}
 
+	if ch.Converter == ConverterToOllama {
+		return nil, nil, unavailableFeature("operation")
+	}
 	ad := adapterForTarget(fwd.TargetType, ch)
 	// 浅拷贝渠道视图（绝不原地修改共享渠道快照）
 	chCopy := *ch

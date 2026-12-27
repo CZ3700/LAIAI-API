@@ -66,6 +66,9 @@ func (r *Relay) directProtocolTarget(ch *Channel, public string, p ProtocolProfi
 }
 
 func newProbeTarget(ch *Channel, p ProtocolProfile, mode string) (*probeTarget, error) {
+	if ch.Converter == ConverterToOllama {
+		return nil, ErrProbeTarget
+	}
 	op := p.Operation
 	if op == ModeInteractions || op == ModeGeminiGenerate {
 		return googleProbeTarget(ch, p, mode)

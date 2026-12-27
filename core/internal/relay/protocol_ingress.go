@@ -211,6 +211,9 @@ func (r *Relay) planProtocol(c *gin.Context, key *identity.APIKey, e *protocolEn
 
 func (p *chatPayload) build(ctx context.Context, ch *Channel, fwd *forward.ResolvedForward, credential string, req map[string]any, raw []byte, stream bool) (*http.Request, adapter, error) {
 	e := p.protocol
+	if ch.Converter == ConverterToOllama && (fwd != nil || e != nil && (e.vendor != nil || e.operation != ModeChat)) {
+		return nil, nil, unavailableFeature("operation")
+	}
 	if fwd != nil && e != nil && e.decisions[endpointOf(ch)].profile.Evidence.Fingerprint != "" {
 		return nil, nil, unavailableFeature("operation")
 	}

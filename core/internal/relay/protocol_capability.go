@@ -317,6 +317,9 @@ type protocolEndpoint struct{ channel, config uint64 }
 func endpointOf(ch *Channel) protocolEndpoint { return protocolEndpoint{ch.ID, ch.SelectedConfigID} }
 
 func (r *Relay) protocolDecisionFor(ch *Channel, model string, key *identity.APIKey, env *protocolEnvelope) protocolDecision {
+	if ch.Converter == ConverterToOllama && (env.operation != ModeChat || env.vendor != nil || !ollamaRoute(ch) || ch.ModelForwardRuleID(model) != 0) {
+		return protocolDecision{level: levelUnsupported, missing: "operation"}
+	}
 	if v := env.vendor; v != nil {
 		if v.interactions {
 			return r.interactionDecision(ch, model, key, env)

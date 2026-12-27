@@ -232,12 +232,15 @@ type channelReq struct {
 // provider=advanced_custom 或 converter 非空视为 advanced，需过 SSRF。
 func (s *Server) validateAdvancedFields(provider, converter, upstreamPath, baseURL string) error {
 	if !relay.ValidConverter(converter) {
-		return errBadRequest("converter must be none|openai_chat_to_anthropic_messages|openai_chat_to_gemini_generate_content|openai_chat_to_openai_responses")
+		return errBadRequest("converter must be none|openai_chat_to_anthropic_messages|openai_chat_to_gemini_generate_content|openai_chat_to_openai_responses|openai_chat_to_ollama_chat")
+	}
+	if converter == relay.ConverterToOllama && !relay.ValidOllamaTarget(provider, baseURL) {
+		return errBadRequest("native Ollama chat requires an ollama or advanced_custom service root")
 	}
 	// upstream_path 仅 openai 系 adapter（converter 空/none）生效；配非 openai converter 会被静默丢弃
 	// → fail-loud 拒绝（对抗 review）。
 	if strings.TrimSpace(upstreamPath) != "" && converter != "" && converter != relay.ConverterNone {
-		return errBadRequest("upstream_path only applies to the OpenAI-compatible converter (none); it is ignored by anthropic/gemini/responses converters")
+		return errBadRequest("upstream_path only applies to the OpenAI-compatible converter (none)")
 	}
 	if provider == relay.ProviderAdvancedCustom || converter != "" {
 		allowPrivate := s.getSetting("advanced_custom_allow_private") == "true"

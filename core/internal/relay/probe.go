@@ -287,6 +287,8 @@ func (r *Relay) probeExisting(ctx context.Context, ch *Channel, guarded bool) *P
 		provider = "anthropic"
 	case ConverterToGemini:
 		provider = "gemini"
+	case ConverterToOllama:
+		provider = "ollama"
 	}
 	return r.ProbeChannel(ctx, cred, ch.BaseURL, provider, guarded)
 }
