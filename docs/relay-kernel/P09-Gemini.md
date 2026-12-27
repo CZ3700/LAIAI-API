@@ -34,3 +34,11 @@ go test -tags=sonic -race -count=2 -timeout=12m ./core/internal/{relay,server} -
 按 [Google 官方并行工具示例](https://docs.cloud.google.com/gemini/platform/models/capabilities/thinking/thought-signatures?hl=en) 传递 `tool_calls[i].extra_content.google.thought_signature`。在 JSON 和 SSE 中都只把签名带回它所属的那次调用。下一轮恢复为相同 `functionCall` 所在 Part 的 `thoughtSignature`，不解码、不改写、不复制到并行的其他调用中。多次调用同名工具的返回按调用 ID 对应。原生透传保留原本的字节路径。无法传递该字段的跨协议转换在发送前失败。
 
 `TestP09SignedGeminiChat` 和 `TestP09SignedCallRouting` 以本地模拟网关核对跨轮映射、同名工具逆序返回、整数精度、冲突字段和不可转换的目标。原生 GenerateContent 保留独立 Part 及非工具签名。需要这些原生字段的调用应保留原生协议。
+
+## 流式函数参数
+
+依据 [Google 的分片参数说明](https://docs.cloud.google.com/gemini/platform/models/tools/function-calling?hl=en) 处理原生 SSE 的 `partialArgs` 和两层 `willContinue`。按候选分别维护当前调用。支持一个候选顺序返回多个工具、不同候选交错、对象字段、连续数组下标、字符串续写和仅有路径的空结尾。数值保留原始十进制精度。原生出口按原始分片结构交付，Chat 出口按调用合并参数。最后一帧工具完成并且整个响应正常结束后才交付。
+
+- 只支持具体字段和从 0 起连续数组下标，不执行 JSONPath 表达式。路径最多 1024 字节、32 层。整个响应最多 8192 次路径节点处理。参数重复、类型冲突、函数 ID 或名称变化、未结束的字符串都终止交付。只支持规范驼峰分片字段。
+- 参与重组的帧共用 2 MiB 输入预算，超过 256 KiB 时借用大帧名额。出站待交付帧仍独立受同一进程级池限制。非流式入口不接受分片参数，也不占用拼接名额。
+- `TestP09GoogleStreamedArguments`、`TestP09GoogleStreamedBudget`、`TestP09GoogleStreamedIsolation` 与 `TestP09StreamedArgumentGateway` 覆盖工具顺序、不同候选、超限、断流、迟到错误、真实网关路径、费用与用量。都是隔离合成请求。

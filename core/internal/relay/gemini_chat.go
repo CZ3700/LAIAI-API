@@ -47,6 +47,9 @@ func (g *googleChat) project(e *protocolEvent, stream bool) (map[string]any, []g
 		var calls []gin.H
 		for _, raw := range parts {
 			p, _ := raw.(map[string]any)
+			if p == nil {
+				continue
+			} // incomplete tool part held by generate
 			if fn, ok := p["functionCall"].(map[string]any); ok {
 				seq := g.sequence[idx]
 				id := stringValue(fn["id"])
@@ -178,6 +181,8 @@ func (geminiAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error)
 	sseHeaders(c)
 	sink := chunkSink{w: c.Writer}
 	g := newGoogleChat(c)
+	g.fragments.stream, g.fragments.project = true, true
+	defer g.fragments.release()
 	defer g.pending.release()
 	err := pumpProtocol(c.Request.Context(), body, c.Writer, func(e *protocolEvent) error {
 		if len(e.data) == 0 {
@@ -196,7 +201,7 @@ func (geminiAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error)
 			return nil
 		}
 		chunk := gin.H{"object": "chat.completion.chunk", "choices": choices}
-		if len(g.calls) > 0 {
+		if len(g.calls) > 0 || len(g.fragments.active) > 0 {
 			data, err := marshalJSON(chunk)
 			if err != nil {
 				return errInvalidOutput

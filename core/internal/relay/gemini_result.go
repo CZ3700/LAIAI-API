@@ -16,6 +16,7 @@ type googleNativeAdapter struct {
 }
 
 type googleOutput struct {
+	fragments                 googleFragments
 	id                        string
 	expected                  int
 	content                   map[int]bool
@@ -172,7 +173,12 @@ func googleOutputPart(p map[string]any) (bool, bool, error) {
 				return false, false, errInvalidOutput
 			}
 		}
-		if f["partialArgs"] != nil || f["willContinue"] == true {
+		for _, k := range []string{"partialArgs", "partial_args", "will_continue"} {
+			if _, present := f[k]; present {
+				return false, false, errInvalidOutput
+			}
+		}
+		if more, present := f["willContinue"]; present && more != false {
 			return false, false, errInvalidOutput
 		}
 		return true, true, nil
@@ -224,7 +230,7 @@ func (s *googleOutput) generate(obj map[string]any, e *protocolEvent) error {
 		return err
 	}
 	if feedback, _ := obj["promptFeedback"].(map[string]any); feedback != nil && nonblank(feedback["blockReason"]) {
-		if len(candidates) > 0 || len(s.content) > 0 || len(s.finished) > 0 {
+		if len(candidates) > 0 || len(s.content) > 0 || len(s.finished) > 0 || len(s.fragments.active) > 0 {
 			return errInvalidOutput
 		}
 		s.blocked, s.final = true, true
@@ -236,6 +242,7 @@ func (s *googleOutput) generate(obj map[string]any, e *protocolEvent) error {
 		return errInvalidOutput
 	}
 	seen := map[int]bool{}
+	charged := false
 	for _, raw := range candidates {
 		cand, ok := raw.(map[string]any)
 		if !ok || cand["error"] != nil {
@@ -267,8 +274,30 @@ func (s *googleOutput) generate(obj map[string]any, e *protocolEvent) error {
 			if !ok && content["parts"] != nil {
 				return errInvalidOutput
 			}
-			for _, raw := range parts {
+			for i, raw := range parts {
 				p, _ := raw.(map[string]any)
+				fn, _ := p["functionCall"].(map[string]any)
+				_, partial := fn["partialArgs"]
+				if partial || fn["willContinue"] == true || s.fragments.active[idx] != nil {
+					if !charged {
+						if err := s.fragments.charge(len(e.data)); err != nil {
+							return err
+						}
+						charged = true
+					}
+					completed, err := s.fragments.fold(idx, p, fn)
+					if err != nil {
+						return err
+					}
+					if s.fragments.project {
+						parts[i] = completed
+					}
+					if completed == nil {
+						e.kind, e.held = eventTool, true
+						continue
+					}
+					p = completed
+				}
 				visible, tool, err := googleOutputPart(p)
 				if err != nil {
 					return err
@@ -288,6 +317,9 @@ func (s *googleOutput) generate(obj map[string]any, e *protocolEvent) error {
 		rawReason, present := cand["finishReason"]
 		if !present {
 			continue
+		}
+		if s.fragments.active[idx] != nil {
+			return errInvalidOutput
 		}
 		reason := stringValue(rawReason)
 		finish := mapGeminiFinishReason(reason, len(s.calls[idx]) > 0)
@@ -370,6 +402,8 @@ func (a *googleNativeAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, i
 func (a *googleNativeAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error) {
 	sseHeaders(c)
 	s := newGoogleOutput(c)
+	s.fragments.stream = true
+	defer s.fragments.release()
 	count := 0
 	write := func(frame []byte) error {
 		n, err := c.Writer.Write(frame)
@@ -404,7 +438,7 @@ func (a *googleNativeAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, in
 		frame = append(frame, "data: "...)
 		frame = append(frame, data...)
 		frame = append(frame, '\n', '\n')
-		if s.final || len(s.calls) > 0 || len(pending.raw) > 0 || len(s.toolCalls) > 0 {
+		if s.final || len(s.calls) > 0 || len(s.fragments.active) > 0 || len(pending.raw) > 0 || len(s.toolCalls) > 0 {
 			e.held = true
 			return pending.append(frame)
 		}
