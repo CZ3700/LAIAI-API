@@ -19,12 +19,14 @@ import (
 func TestE06MediaDelivery(t *testing.T) {
 	const (
 		images = "/v1/images/generations"
+		edits  = "/v1/images/edits"
 		speech = "/v1/audio/speech"
 		embed  = "/v1/embeddings"
 		rerank = "/v1/rerank"
 	)
 	inputs := map[string]string{
 		images: `{"model":"test-model","prompt":"mix","n":2}`,
+		edits:  `{"model":"test-model","prompt":"mix","image":["https://asset.invalid/src"],"n":2}`,
 		speech: `{"model":"test-model","input":"hello"}`,
 		embed:  `{"model":"test-model","input":"hi","dimensions":2}`,
 		rerank: `{"model":"test-model","query":"q","documents":["hello"]}`,
@@ -36,6 +38,8 @@ func TestE06MediaDelivery(t *testing.T) {
 		status                           int
 		terminal, delivery, family, cost string
 	}{
+		{"edit_complete", edits, `{"data":[{"url":"https://asset.invalid/one"},{"url":"https://asset.invalid/two"}]}`, 200, "completed", "delivered", "", "0.08"},
+		{"edit_partial", edits, `{"data":[{"url":"https://asset.invalid/one"}]}`, 200, "completed", "partial", "", "0.04"},
 		{"one_of_two", images, `{"data":[{"url":"https://asset.invalid/one"}]}`, 200, "completed", "partial", "", "0.04"},
 		{"no_images", images, `{"error":{"message":"bad"}}`, 502, "failed", "none", "invalid", "0"},
 		{"pending", images, `{"output":{"task_id":"pending-1","task_status":"PENDING"}}`, 202, "pending", "none", "", "0"},

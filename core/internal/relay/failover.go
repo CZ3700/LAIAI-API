@@ -276,9 +276,10 @@ type forwardAttempt struct {
 
 	// The protocol handler knows whether a committed byte was valid media
 	// or an error envelope. Preserve this distinction at the common exit.
-	delivery   string
-	mediaErr   error
-	chunkUsage bool
+	delivery         string
+	imageBodyWritten bool
+	mediaErr         error
+	chunkUsage       bool
 }
 
 // The caller validates the actual modality response, after the headers.
@@ -306,17 +307,20 @@ func (r *Relay) finishForward(c *gin.Context, inv *invocation.Invocation, status
 		a.trace.complete(attemptResult{terminal: state, delivery: "none"}, code, 0, false)
 		return
 	}
+	clientErr := c.Request.Context().Err()
 	var err error
 	if status != invocation.StatusSuccess {
 		err = a.mediaErr
 		if err == nil {
 			err = errInvalidOutput
 		}
-		if code == 499 || c.Request.Context().Err() != nil {
+		if code == 499 || clientErr != nil {
 			err = context.Canceled
 		}
+	} else if a.imageBodyWritten {
+		clientErr = nil
 	}
-	result := resolveAttempt(usage{}, err, a.wire, c.Request.Context().Err())
+	result := resolveAttempt(usage{}, err, a.wire, clientErr)
 	if a.delivery != "" && result.delivery != "failed" && result.delivery != "canceled" {
 		result.delivery = a.delivery
 	}

@@ -431,6 +431,17 @@ def report(data, media):
             row.update(native_status=[x["status"] for x in native_rows],
                        native_delivery=[x["delivery"] for x in native_rows if x["delivery"]],
                        native_terminal=[x["terminal"] for x in native_rows if x["terminal"]])
+            if (arm.endswith(".laiai") and case in ("image.ok", "edit.ok", "image.partial")
+                    and row["result"] in ("met", "partial")):
+                expected = "partial" if case == "image.partial" else "delivered"
+                final = native_rows[-1] if native_rows else {}
+                outcome = tuple(final.get(k) for k in ("status", "terminal", "delivery"))
+                if not all(outcome):
+                    row["missing"].append("native_image_delivery")
+                    row["result"] = "unverified"
+                elif outcome != ("success", "completed", expected):
+                    row["issues"].append("native_image_delivery")
+                    row["result"] = "difference"
             if native["drops"] or native["attempt_drops"]:
                 row["missing"].append("native_observer_drops")
                 row["result"] = "unverified"

@@ -1,5 +1,6 @@
 import copy
 import unittest
+from unittest.mock import patch
 
 import evidence as e
 import probe
@@ -61,6 +62,33 @@ class Evidence(unittest.TestCase):
         self.assertEqual(self.judge("speech.ok", row)["result"], "unverified")
         row[0]["gateway"]["overloaded"] = True
         self.assertEqual(self.judge("speech.ok", row)["result"], "unverified")
+
+    @patch.object(w, "CASES", ("edit.ok",))
+    def test_image_delivery_must_agree_with_native_attempt(self):
+        captures = {"direct": {"edit.ok": self.direct["edit.ok"]}}
+        for arm in e.ARMS:
+            profile, product = arm.split(".")
+            rows = self.routed("edit.ok")
+            settings = dict(profile=profile, redis=True, driver="sora", max_sends=1, channel_type="sora")
+            log = dict(request=rows[0]["gateway"]["ingress"][0]["request"],
+                       status="success", terminal="completed", delivery="delivered")
+            if product == "laiai":
+                settings.update(workflow=1 if profile == "default" else 2)
+            else:
+                settings.update(workflow=0, monitor=True, disk_limit=95, disk_pct=93.0,
+                                channel_type="openai" if profile == "default" else "sora")
+                log.update(status="consume", terminal="", delivery="")
+            captures[arm] = dict(settings=settings, trace={"edit.ok": rows},
+                                 native=dict(logs=[log], drops=0, attempt_drops=0))
+        logs = captures["configured.laiai"]["native"]["logs"]
+        logs[0]["delivery"] = "canceled"
+        result = e.report(captures, self.media)["matrix"]
+        for arm in e.ARMS:
+            expected = "difference" if arm == "configured.laiai" else "met"
+            self.assertEqual(result[arm]["edit.ok"]["result"], expected)
+        logs.clear()
+        self.assertEqual(e.report(captures, self.media)["matrix"]["configured.laiai"]["edit.ok"]["result"],
+                         "unverified")
 
     def test_fault_forwarded_and_error_body_are_distinct(self):
         for case in ("image.empty", "image.invalid", "speech.empty", "speech.invalid"):
