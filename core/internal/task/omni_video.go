@@ -67,7 +67,7 @@ func omniVideoInput(model, prompt string, fields map[string]any) (SubmitInput, e
 	params := map[string]any{"duration": float64(duration), "resolution": res, "ratio": ratio}
 	config := map[string]any{"video_config": map[string]any{"task": omniVideoAction}}
 	if v, ok := fields["seed"]; ok {
-		n, valid := jsonFloat(v)
+		n, valid := hostedExactNumber(v)
 		if !valid || n < 0 || n > math.MaxUint32 || n != math.Trunc(n) || model != "gemini-omni-1.2-flash" {
 			return empty, unsupportedField("seed")
 		}

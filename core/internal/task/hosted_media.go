@@ -53,6 +53,9 @@ func ParseMediaHosts(raw string) (MediaHosts, error) {
 		if err != nil || len(config) != 3 || !hostModelName.MatchString(model) || len(mediaProviders[vendor]) == 0 || len(operations) == 0 {
 			return MediaHosts{}, bad
 		}
+		if relay.IsVertexOmni(model) && vendor != "vertex-ai" {
+			return MediaHosts{}, bad
+		}
 		for _, item := range operations {
 			op, _ := item.(string)
 			pair := hostModel{model, op}

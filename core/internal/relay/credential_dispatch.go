@@ -20,6 +20,24 @@ func CredentialForDispatch(ctx context.Context, db *gorm.DB, ch *Channel, orgID,
 	return NewCredentialManager(db, nil).selectForDispatch(ctx, ch, orgID, pinnedCredentialID, model)
 }
 
+// CredentialForVertexOmni narrows only new, unpinned jobs. Apply the region
+// check to current authorized slots before weighting or advancing the cursor.
+// No token is requested. AuthorizeVeo still verifies the selected account.
+func CredentialForVertexOmni(ctx context.Context, db *gorm.DB, ch *Channel, orgID uint64, model string, open func(string) (string, error)) (uint64, string, bool) {
+	if ch == nil || !ch.AllowsVertexOmni(model) || open == nil {
+		return 0, "", false
+	}
+	global := func(enc string) bool {
+		plain, err := open(enc)
+		if err != nil {
+			return false
+		}
+		region, sa, err := parseVertexCred(plain)
+		return err == nil && region == "global" && cloudProject.MatchString(sa.ProjectID)
+	}
+	return NewCredentialManager(db, nil).selectEligible(ctx, ch, orgID, 0, model, global)
+}
+
 // CredentialForContinuation pins a historical single-key task to the
 // original channel mirror. If a migration created child keys, exactly one
 // must have the same encrypted value. Never sample a new account to resume.
@@ -125,6 +143,10 @@ func (s directSlot) selectKey(ch *Channel, pin uint64) (uint64, string, bool) {
 }
 
 func (m *CredentialManager) selectForDispatch(ctx context.Context, ch *Channel, orgID, pin uint64, model string) (uint64, string, bool) {
+	return m.selectEligible(ctx, ch, orgID, pin, model, nil)
+}
+
+func (m *CredentialManager) selectEligible(ctx context.Context, ch *Channel, orgID, pin uint64, model string, accepts func(string) bool) (uint64, string, bool) {
 	if ch == nil || ch.credentialUnavailable || ch.SelectedConfigID != 0 && strings.TrimSpace(ch.CredentialEnc) == "" || ch.ID == 0 || ch.OwnerOrgID != 0 && ch.OwnerOrgID != orgID || ctx.Err() != nil {
 		return 0, "", false
 	}
@@ -132,7 +154,11 @@ func (m *CredentialManager) selectForDispatch(ctx context.Context, ch *Channel, 
 	if slot, direct, err := readDirectSlot(db, ch); err != nil {
 		return 0, "", false
 	} else if direct {
-		return slot.selectKey(ch, pin)
+		id, enc, ok := slot.selectKey(ch, pin)
+		if ok && accepts != nil && !accepts(enc) {
+			return 0, "", false
+		}
+		return id, enc, ok
 	}
 	var choices []ChannelCredential
 	if ch.SelectedConfigID != 0 {
@@ -213,6 +239,15 @@ func (m *CredentialManager) selectForDispatch(ctx context.Context, ch *Channel, 
 			}
 			choices = eligible
 		}
+	}
+	if accepts != nil {
+		suitable := choices[:0]
+		for _, entry := range choices {
+			if accepts(entry.CredentialEnc) {
+				suitable = append(suitable, entry)
+			}
+		}
+		choices = suitable
 	}
 	return selectCredentialFrom(ch, choices)
 }

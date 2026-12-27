@@ -85,6 +85,12 @@ func (s *Service) taskAdaptor(ctx context.Context, ch *relay.Channel, fwd *forwa
 }
 
 func (s *Service) credentialForDispatch(ctx context.Context, ch *relay.Channel, orgID, pinnedCredentialID uint64, model string) (uint64, string, bool) {
+	if pinnedCredentialID == 0 && relay.IsVertexOmni(model) && relay.VendorFamily(ctx) == "vertex-ai" {
+		if s.Keyring == nil {
+			return 0, "", false
+		}
+		return relay.CredentialForVertexOmni(ctx, s.DB, ch, orgID, model, s.Keyring.Decrypt)
+	}
 	return relay.CredentialForDispatch(ctx, s.DB, ch, orgID, pinnedCredentialID, model)
 }
 
