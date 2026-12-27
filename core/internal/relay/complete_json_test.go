@@ -224,7 +224,7 @@ func TestM14RetrievalDeliveryTiming(t *testing.T) {
 			if tc.before {
 				cancel()
 			}
-			writeRetrievalJSON(c, []byte(`{"data":[{"index":0,"embedding":[1,2]}]}`))
+			writeForwardJSON(c, []byte(`{"data":[{"index":0,"embedding":[1,2]}]}`))
 			if !tc.rejected {
 				cancel()
 			}

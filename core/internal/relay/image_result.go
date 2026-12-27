@@ -257,14 +257,16 @@ func classifyImages(raw []byte, want int, native bool, now time.Time, format str
 	return imageDelivery{state: state, count: count, refs: references, raw: raw}
 }
 
-func (r *Relay) deliverImages(c *gin.Context, inv *invocation.Invocation, holdID uint64, finish func(string, int, string), raw []byte, want int, format string) imageDelivery {
+func (r *Relay) prepareImages(c *gin.Context, inv *invocation.Invocation, holdID uint64, finish func(string, int, string), raw []byte, want int, format string) imageDelivery {
 	path := c.Request.URL.Path
 	native := path != "/v1/images/generations" && path != "/v1/images/edits" && path != "/v1/images/variations"
 	result := classifyImages(raw, want, native, r.Now(), strings.ToLower(format))
-	return r.writeImageDelivery(c, inv, holdID, finish, result, native)
+	return r.prepareImageDelivery(c, inv, holdID, finish, result, native)
 }
 
-func (r *Relay) writeImageDelivery(c *gin.Context, inv *invocation.Invocation, holdID uint64, finish func(string, int, string), result imageDelivery, native bool) imageDelivery {
+// Rejected or empty batches release their hold immediately. A verified
+// batch remains in the handler until the charge has been reconciled.
+func (r *Relay) prepareImageDelivery(c *gin.Context, inv *invocation.Invocation, holdID uint64, finish func(string, int, string), result imageDelivery, native bool) imageDelivery {
 	attempt := c.MustGet(forwardKey).(*forwardAttempt)
 	if result.count > 0 {
 		if result.state == "partial" {
@@ -273,11 +275,6 @@ func (r *Relay) writeImageDelivery(c *gin.Context, inv *invocation.Invocation, h
 		inv.UsageSource = invocation.UsageSourceUpstream
 		c.Header("X-LAIAI-Delivery", result.state)
 		c.Header("X-LAIAI-Image-References", strconv.Itoa(result.refs))
-		c.Data(http.StatusOK, "application/json", result.raw)
-		// A client may close as soon as it receives the Content-Length
-		// bytes. Observe cancellation here, before settlement can delay us.
-		attempt.bodyWritten = attempt.wire.writeErr == nil && c.Request.Context().Err() == nil &&
-			len(result.raw) > 0 && attempt.wire.bytes == int64(len(result.raw))
 		return result
 	}
 	attempt.delivery = "none"
@@ -307,6 +304,18 @@ func (r *Relay) writeImageDelivery(c *gin.Context, inv *invocation.Invocation, h
 	}
 	finish(invocation.StatusUpstreamError, code, result.state)
 	return result
+}
+
+func (d imageDelivery) writeJSON(c *gin.Context) {
+	if completeJSONWire(c.Writer) != nil {
+		writeForwardJSON(c, d.raw)
+		return
+	}
+	// A custom writer owns its framing. Never force its final flush.
+	attempt := c.MustGet(forwardKey).(*forwardAttempt)
+	c.Data(http.StatusOK, "application/json", d.raw)
+	attempt.bodyWritten = attempt.wire.writeErr == nil && c.Request.Context().Err() == nil &&
+		len(d.raw) > 0 && attempt.wire.bytes == int64(len(d.raw))
 }
 
 func (d imageDelivery) brief() string {

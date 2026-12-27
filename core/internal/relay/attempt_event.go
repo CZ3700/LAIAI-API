@@ -311,8 +311,10 @@ func (t *attemptTrace) release() {
 		}
 		// After a checked final flush the client may close the connection
 		// while the handler is still recording a successful operation.
-		delivered := t.wire != nil && t.wire.jsonFlushed && a.Delivery == "delivered"
-		if !delivered && t.client != nil && t.client.Err() != nil && a.CanceledUs == 0 {
+		// A partial image batch can also have a complete JSON document.
+		flushed := t.wire != nil && t.wire.jsonFlushed &&
+			(a.Delivery == "delivered" || a.Delivery == "partial" && a.Terminal == "completed")
+		if !flushed && t.client != nil && t.client.Err() != nil && a.CanceledUs == 0 {
 			a.CanceledUs = t.elapsed()
 		}
 		t.mu.Lock()

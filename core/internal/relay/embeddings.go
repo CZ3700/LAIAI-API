@@ -316,7 +316,7 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	// Keep the balance and key quota visible when the client finishes reading.
 	r.settleKeyQuota(context.Background(), key, holdAmount, actual)
 	quotaSettled = true
-	writeRetrievalJSON(c, raw)
+	writeForwardJSON(c, raw)
 	inv.PromptTokens, inv.CostUSD = inTokens, actual
 	inv.StatusCode = http.StatusOK
 	fallbackUsage := retrievalUsageJSON(inTokens, plan.reportedTotal, plan.searchUnits)

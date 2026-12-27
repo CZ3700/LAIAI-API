@@ -205,9 +205,9 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		relayErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
 		return
 	}
-	quotaSettled := false
+	settlementStarted := false
 	defer func() {
-		if !quotaSettled {
+		if !settlementStarted {
 			r.releaseKeyQuotaReservation(key, holdAmount)
 		}
 	}()
@@ -310,9 +310,9 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	var delivery imageDelivery
 	if hosted != nil {
 		result := r.hostedImageResult(resp.Request.Context(), hosted, raw, ch.OwnerOrgID == 0 && r.advancedAllowPrivate())
-		delivery = r.writeImageDelivery(c, inv, hold.ID, finish, result, false)
+		delivery = r.prepareImageDelivery(c, inv, hold.ID, finish, result, false)
 	} else {
-		delivery = r.deliverImages(c, inv, hold.ID, finish, raw, n, imageOption(rawMap, "response_format"))
+		delivery = r.prepareImages(c, inv, hold.ID, finish, raw, n, imageOption(rawMap, "response_format"))
 	}
 	if delivery.count == 0 {
 		return
@@ -338,18 +338,13 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		actual = price.ImageUSD.Mul(decimal.NewFromInt(int64(actualN))).Mul(groupRatio).Mul(byok).Round(8) // BYOK 费率（0044）
 		ruleDetail = fmt.Sprintf("按张计费 -> (%d张 * %s单价 * %s倍率)", actualN, price.ImageUSD.String(), effDisc.StringFixed(2))
 	}
-	defer func() {
-		r.settleKeyQuota(context.Background(), key, holdAmount, actual)
-		quotaSettled = true
-	}()
 	reason := fmt.Sprintf("images-%s model=%s n=%d ×%s", suffix, model, actualN, groupRatio)
 	billingDetail := pricing.FormatBillingDetail(ruleDetail, effDisc, pricing.DiscountSourceLabel(binding, groupRatio, byok), holdAmount, actual, pricing.CurrencyUnit(r.DB))
-	if err := r.DB.Transaction(func(tx *gorm.DB) error {
-		_, e := ledger.SettleHoldExact(tx, hold.ID, actual, "usage", model, reason)
-		return e
-	}); err != nil {
+	settlementStarted = true
+	if _, err := r.settleImageCharge(key, hold.ID, holdAmount, actual, model, reason); err != nil {
 		r.Log.Error("IMAGE-EDIT SETTLE FAILED — manual reconcile needed", "hold", hold.ID, "err", err)
 	}
+	delivery.writeJSON(c)
 	inv.CompletionTokens = int64(actualN)
 	inv.CostUSD = actual
 	inv.StatusCode = http.StatusOK

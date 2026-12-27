@@ -250,9 +250,9 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 		relayErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
 		return
 	}
-	quotaSettled := false
+	settlementStarted := false
 	defer func() {
-		if !quotaSettled {
+		if !settlementStarted {
 			r.releaseKeyQuotaReservation(key, holdAmount)
 		}
 	}()
@@ -436,12 +436,12 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 	if !stream {
 		if hosted != nil {
 			result := r.hostedImageResult(resp.Request.Context(), hosted, raw, ch.OwnerOrgID == 0 && allowPrivate)
-			delivery = r.writeImageDelivery(c, inv, hold.ID, finish, result, false)
+			delivery = r.prepareImageDelivery(c, inv, hold.ID, finish, result, false)
 		} else if nativeDelivery && (dashScopeAlias || bytes.Contains(raw, []byte(`"choices"`))) {
 			result := r.classifyDashScopeSync(c.Request.Context(), inv.RequestID, raw, n, ch.OwnerOrgID == 0 && allowPrivate)
-			delivery = r.writeImageDelivery(c, inv, hold.ID, finish, result, true)
+			delivery = r.prepareImageDelivery(c, inv, hold.ID, finish, result, true)
 		} else {
-			delivery = r.deliverImages(c, inv, hold.ID, finish, raw, n, respFormat)
+			delivery = r.prepareImages(c, inv, hold.ID, finish, raw, n, respFormat)
 		}
 	}
 	if delivery.count == 0 {
@@ -472,23 +472,18 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 		actual = price.ImageUSD.Mul(decimal.NewFromInt(int64(actualN))).Mul(groupRatio).Mul(byok).Round(8) // BYOK 费率（0044）
 		ruleDetail = fmt.Sprintf("按张计费 -> (%d张 * %s单价 * %s倍率)", actualN, price.ImageUSD.String(), effDisc.StringFixed(2))
 	}
-	// 预留→实际对账（P0-3）：+(actual-hold) 落到真实 actual 并标记 settled
-	defer func() {
-		r.settleKeyQuota(context.Background(), key, holdAmount, actual)
-		quotaSettled = true
-	}()
 	reason := fmt.Sprintf("images model=%s n=%d ×%s", model, actualN, groupRatio)
 	billingDetail := pricing.FormatBillingDetail(ruleDetail, effDisc, pricing.DiscountSourceLabel(binding, groupRatio, byok), holdAmount, actual, pricing.CurrencyUnit(r.DB))
-	var overage = decimal.Zero
-	if err := r.DB.Transaction(func(tx *gorm.DB) error {
-		var err error
-		overage, err = ledger.SettleHoldExact(tx, hold.ID, actual, "usage", model, reason)
-		return err
-	}); err != nil {
+	settlementStarted = true
+	overage, err := r.settleImageCharge(key, hold.ID, holdAmount, actual, model, reason)
+	if err != nil {
 		r.Log.Error("IMAGES SETTLE FAILED — manual reconcile needed", "hold", hold.ID, "err", err)
 	}
 	if overage.IsPositive() {
 		r.Log.Warn("images overage beyond hold", "overage", overage)
+	}
+	if !stream {
+		delivery.writeJSON(c)
 	}
 
 	inv.CompletionTokens = int64(actualN) // 调用记录里张数记入 completion 槽位（语义：产出单位数）
@@ -496,4 +491,17 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 	inv.StatusCode = http.StatusOK
 	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, buildCountUsageJSON(0, int64(actualN)))
 	finish(invocation.StatusSuccess, http.StatusOK, delivery.brief())
+}
+
+// Once a verified batch enters settlement, quota reconciliation owns
+// the reservation even on a ledger error or a subsequent write failure.
+func (r *Relay) settleImageCharge(key *identity.APIKey, holdID uint64, reserved, actual decimal.Decimal, model, reason string) (decimal.Decimal, error) {
+	defer r.settleKeyQuota(context.Background(), key, reserved, actual)
+	overage := decimal.Zero
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
+		var err error
+		overage, err = ledger.SettleHoldExact(tx, holdID, actual, "usage", model, reason)
+		return err
+	})
+	return overage, err
 }

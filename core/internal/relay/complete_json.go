@@ -67,7 +67,7 @@ func emitJSON(ctx context.Context, out gin.ResponseWriter, raw []byte, wire *wir
 		out.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 	}
 	out.WriteHeader(http.StatusOK)
-	n, err := out.Write(raw)
+	n, err := writeJSONDocument(ctx, out, raw, wire != nil)
 	if err == nil && n != len(raw) {
 		err = io.ErrShortWrite
 	}
@@ -83,10 +83,33 @@ func emitJSON(ctx context.Context, out gin.ResponseWriter, raw []byte, wire *wir
 	return n, err
 }
 
+func writeJSONDocument(ctx context.Context, out gin.ResponseWriter, raw []byte, framed bool) (int, error) {
+	// net/http may send a large Write directly to the socket. Retain
+	// the last byte for the buffered write and explicit flush, so the
+	// client cannot read the full Content-Length during that first Write.
+	if !framed || len(raw) <= 2048 {
+		return out.Write(raw)
+	}
+	n, err := out.Write(raw[:len(raw)-1])
+	if err != nil {
+		return n, err
+	}
+	if n != len(raw)-1 {
+		return n, io.ErrShortWrite
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return n, ctx.Err()
+	}
+	last, err := out.Write(raw[n:])
+	return n + last, err
+}
+
 func (p *pendingChatJSON) deliver(ctx context.Context, wire *wireWriter, u usage) attemptResult {
 	if ctx.Err() == nil {
 		if _, err := emitJSON(ctx, p.out, p.body, wire); err != nil {
-			wire.writeErr = err
+			if err != ctx.Err() {
+				wire.writeErr = err
+			}
 		} else if wire.jsonFlushed {
 			return resolveAttempt(u, nil, wire, nil)
 		}
@@ -94,9 +117,9 @@ func (p *pendingChatJSON) deliver(ctx context.Context, wire *wireWriter, u usage
 	return resolveAttempt(u, nil, wire, ctx.Err())
 }
 
-// The ledger and key quota have already been reconciled. A client closing
-// after the full body should not retroactively cancel a completed write.
-func writeRetrievalJSON(c *gin.Context, raw []byte) {
+// Write a verified image or retrieval document. Each handler still
+// controls when to settle usage and key quota.
+func writeForwardJSON(c *gin.Context, raw []byte) {
 	a := c.MustGet(forwardKey).(*forwardAttempt)
 	ctx := c.Request.Context()
 	if ctx.Err() != nil {
@@ -104,7 +127,9 @@ func writeRetrievalJSON(c *gin.Context, raw []byte) {
 	}
 	n, err := writeCompleteJSON(c, raw)
 	if err != nil {
-		a.wire.writeErr = err
+		if err != ctx.Err() {
+			a.wire.writeErr = err
+		}
 		return
 	}
 	a.bodyWritten = (a.wire.jsonFlushed || ctx.Err() == nil) && n == len(raw) && n > 0 && a.wire.bytes == int64(n)
