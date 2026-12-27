@@ -34,6 +34,8 @@ func ParseProtocolPolicy(disabled, probeMode string) (ProtocolPolicy, error) {
 	for raw := range strings.SplitSeq(disabled, ",") {
 		switch strings.TrimSpace(raw) {
 		case "":
+		case "count_tokens":
+			p.DisableCount = true
 		case "directory":
 			p.DisableDirectory = true
 		case "native":

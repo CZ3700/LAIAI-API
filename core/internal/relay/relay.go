@@ -972,6 +972,9 @@ func (p *chatPayload) release() {
 	p.req = nil
 	if p.protocol != nil {
 		p.protocol.blocks = nil
+		if p.protocol.vendor != nil {
+			p.protocol.vendor.input = nil
+		}
 	}
 	if p.storage != nil {
 		p.storage.release()
@@ -1372,6 +1375,9 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 
 	// 4. Hold：小报文 tiktoken / 大报文零分配启发式估算输入 + max_tokens 上限 冻结（整个重试周期只 hold 一次）
 	estIn := CountChatTokensFast(req, body)
+	if v := payload.protocol.vendor; v != nil {
+		estIn = max(estIn, v.estimated)
+	}
 	tokens := &tokenWindow{key: key, model: model, estimate: estIn}
 	payload.budget.tokens = tokens
 	defer func() { r.settleTokens(context.Background(), tokens, 0, !tokens.uncertain) }()
@@ -1380,7 +1386,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	// CONFIRMED，与 thinking budget 同类红线）。检测走原始 body 字节（覆盖块/工具/system 任何形态；
 	// 正文里恰好出现该字符串只是多冻结——保守方向，settle 退差）。
 	holdIn := estIn
-	if bytes.Contains(body, []byte(`"cache_control"`)) {
+	if bytes.Contains(body, []byte(`"cache_control"`)) || payload.protocol.vendor != nil && payload.protocol.vendor.cache {
 		holdIn = estIn * 2 // 最坏情形：全部输入按 1h 写缓存 2x
 	}
 	// 计费倍率（0011 一层 + 0027 二层 (分组,模型)）：hold/capture 取同一次值，避免中途改配置导致 release 算错
@@ -1461,6 +1467,9 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	failedSubs := map[uint64]bool{}
 	budget := &payload.budget
 	budget.spec = attemptSpec{operation: string(payload.protocol.operation), protocol: inv.Protocol, stream: stream, model: model, input: estIn, output: holdOutput}
+	if v := payload.protocol.vendor; v != nil {
+		budget.spec.operation = "messages"
+	}
 	defer budget.finishTrace()
 	lastStatus := budget.status
 	effects := hasManagedEffect(req) || payload.protocol.previousID != "" || payload.protocol.ws != nil || payload.protocol.background || payload.protocol.store
@@ -1921,6 +1930,11 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	c.Set(respUpstreamModelKey, selectedUpstream)
 	// 请求体大对象堆内存即时解钉：收到 2xx 响应头、进入长达 600s 的流传输之前彻底释放 req map 与 rawBody，
 	// 防止数万条长连接把数百 KB~MB 的请求 AST 钉死在 Go 存活堆上。
+	vendor := payload.protocol.vendor
+	nativeVendor := vendor != nil && payload.protocol.decisions[endpointOf(ch)].level == levelNative
+	if nativeVendor {
+		vendor.selectNativeWriter(c, wire)
+	}
 	payload.release()
 	req = nil
 	body = nil
@@ -1939,7 +1953,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		capW = newLogCaptureWriter(origWriter, capLimit, stream, logContentEnabled)
 		c.Writer = capW
 	}
-	if ch.ThinkingToContent == 1 && payload.protocol.operation == ModeChat {
+	if ch.ThinkingToContent == 1 && payload.protocol.operation == ModeChat && !nativeVendor {
 		ttc = &thinkingToContentWriter{ResponseWriter: c.Writer, stream: stream}
 		c.Writer = ttc
 	}
@@ -2275,6 +2289,10 @@ func (r *Relay) cachedRatioForGroup(org uint64, group, model string) decimal.Dec
 }
 
 func relayErr(c *gin.Context, code int, msg string) {
+	if _, native := c.Writer.(*wireWriter); native && (ingressProtocol(c) == "anthropic" || ingressProtocol(c) == "gemini") {
+		protocolIngressError(c, code, msg)
+		return
+	}
 	if ingressProtocol(c) == "responses" {
 		if code == 429 && c.Writer.Header().Get("Retry-After") == "" {
 			c.Header("Retry-After", "60")

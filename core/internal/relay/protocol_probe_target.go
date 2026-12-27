@@ -24,6 +24,9 @@ type probeTarget struct {
 
 func newProbeTarget(ch *Channel, p ProtocolProfile, mode string) (*probeTarget, error) {
 	op := p.Operation
+	if op == ModeMessagesCount {
+		return countProbeTarget(ch, p, mode)
+	}
 	level := p.Features["text"].Level
 	wire := op
 	if level == levelConverted {
@@ -243,6 +246,9 @@ func (t *probeTarget) fetch(req *http.Request, stream bool) ([]byte, error) {
 }
 
 func (t *probeTarget) check(ctx context.Context, credential, feature string) error {
+	if t.profile.Operation == ModeMessagesCount {
+		return t.checkCount(ctx, credential)
+	}
 	v := probeVector{feature: feature, challenge: "probe_" + newRequestID()}
 	if feature == "compaction" && t.profile.Operation != ModeResponsesCompact {
 		switch {

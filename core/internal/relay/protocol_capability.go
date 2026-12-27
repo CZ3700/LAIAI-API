@@ -59,6 +59,7 @@ const (
 // ProtocolPolicy only narrows a verified configuration. Store is always opt-in
 // per project, per organization, and per request.
 type ProtocolPolicy struct {
+	DisableCount       bool
 	ProbeMode          string
 	DisableDirectory   bool
 	DisableNative      bool
@@ -87,6 +88,8 @@ func (r *Relay) protocolPolicy() ProtocolPolicy {
 
 func protocolVersion(op RelayMode) string {
 	switch op {
+	case ModeMessagesCount:
+		return anthropicVersion
 	case ModeChat, ModeResponses, ModeResponsesCompact, ModeResponsesWS:
 		return "v1"
 	case ModeArkResponses:
@@ -118,7 +121,11 @@ func (p ProtocolProfile) validate(ch *Channel) error {
 	if p.Operation == ModeArkResponses && profile.Adapter != "volcengine" {
 		return errors.New("wrong Ark provider")
 	}
-	if p.Operation != ModeChat && p.Operation != ModeArkResponses && profile.Adapter != "openai-responses" && profile.Adapter != "openai" {
+	if p.Operation == ModeMessagesCount {
+		if profile.Adapter != "anthropic" || len(p.Features) != 1 || p.Features["text"].Level != levelNative {
+			return errors.New("invalid token counting profile")
+		}
+	} else if p.Operation != ModeChat && p.Operation != ModeArkResponses && profile.Adapter != "openai-responses" && profile.Adapter != "openai" {
 		return errors.New("wrong Responses provider")
 	}
 	if len(p.ObjectGrants) > 4096 {
@@ -283,7 +290,13 @@ type protocolEndpoint struct{ channel, config uint64 }
 func endpointOf(ch *Channel) protocolEndpoint { return protocolEndpoint{ch.ID, ch.SelectedConfigID} }
 
 func (r *Relay) protocolDecisionFor(ch *Channel, model string, key *identity.APIKey, env *protocolEnvelope) protocolDecision {
+	if env.vendor != nil {
+		return env.vendor.decision(ch, env)
+	}
 	op := env.operation
+	if op == ModeMessagesCount && env.policy.DisableCount {
+		return protocolDecision{level: levelUnsupported, missing: "operation"}
+	}
 	p, configured := lookupProfile(ch, r.ResolveUpstreamModel(ch, model), op)
 	level := p.Features["text"].Level
 	if env.policy.DisableNative && op != ModeChat {
@@ -428,7 +441,7 @@ func (r *Relay) protocolRoutes(s *routeSnapshot, key *identity.APIKey, model str
 	for _, cand := range byok {
 		evaluate(cand)
 	}
-	if (e.operation == ModeResponses || e.operation == ModeArkResponses) && best.level == levelNative {
+	if (e.operation == ModeResponses || e.operation == ModeArkResponses || e.vendor != nil) && best.level == levelNative {
 		for endpoint, d := range e.decisions {
 			if d.level != levelNative {
 				delete(e.decisions, endpoint)

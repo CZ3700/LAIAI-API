@@ -46,6 +46,12 @@ func clientChannel(t *testing.T, srv *gin999, provider, model, base string) {
 	if w.Code != 200 {
 		t.Fatalf("price for %s: %d", model, w.Code)
 	}
+	if provider == "anthropic" {
+		srv.srv.relay.SetProtocolPolicy(relay.ProtocolPolicy{ProbeMode: "loopback"})
+		defer srv.srv.relay.SetProtocolPolicy(relay.ProtocolPolicy{})
+		enrollClientModel(t, srv, uint64(channel["id"].(float64)), vendorProfile(provider, model, "messages.count_tokens", "2023-06-01"))
+		return
+	}
 	if provider != "openai-responses" {
 		return
 	}

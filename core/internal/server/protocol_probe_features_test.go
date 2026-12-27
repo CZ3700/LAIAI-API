@@ -36,6 +36,11 @@ func (f *enrollmentFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.downstream.ServeHTTP(w, r)
 		return
 	}
+	if strings.HasSuffix(r.URL.Path, "/messages/count_tokens") && r.Header.Get("X-Api-Key") == f.auth && r.Header.Get("Anthropic-Version") == "2023-06-01" {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"input_tokens":14}`)
+		return
+	}
 	if r.Header.Get("Authorization") != "Bearer "+f.auth || r.Header.Get("X-Admin-Token") != "" {
 		w.WriteHeader(401)
 		return

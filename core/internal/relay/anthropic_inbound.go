@@ -13,35 +13,19 @@ import (
 	"github.com/laiai/laiai-next/core/internal/idgen"
 )
 
-// Anthropic 原生入站端点（POST /anthropic/v1/messages）——让 Claude Code / Anthropic SDK
-// 把 base 指到 /anthropic 即可用本网关。
-//
-// 设计（双 agent 对抗后定，零资金红线风险）：
-//   - 复用**完全不改动**的 HandleChatCompletions（auth/定价/hold/quota/换渠道重试/capture 全套）。
-//   - ingress：Anthropic Messages 请求体 → OpenAI canonical 请求体，替换 c.Request.Body。
-//   - egress：用同步转换的 ResponseWriter 包住 c.Writer——适配器照常把 OpenAI 输出写给"客户端"，
-//     包装器在**同一 goroutine 内**实时把它转成 Anthropic 格式写给真实客户端（无 goroutine/无 io.Pipe，
-//     capture 仍内联在 HandleChatCompletions 末尾跑）。
-//   - 关键安全性质：计费只依赖上游 usage（适配器 pipe 抽取），与本包装器写什么给客户端**无关**——
-//     即便转换有 bug 也只是客户端展示问题，绝不影响入金/扣费（fund-path 一字未改）。
-//
-// 字段映射是 anthropic.go（出站 OpenAI↔Anthropic 适配器）的精确逆向，common 字段往返无损。
-//
-// 已知有损（OpenAI canonical 表达不了，或上游适配器本身会丢——非本端点 bug）：
-//   - system 块上的 cache_control：出站适配器把 system 折叠成纯字符串（anthropic.go:105-107），
-//     故系统提示的 prompt-caching 标记无法透到上游。消息级（user/assistant）text/image 的 cache_control 已保留。
-//   - stop_sequence（具体命中的停止串）：OpenAI 不回报，egress 恒为 null。
-//   - metadata / top_k / service_tier 等 Anthropic 专属字段：ingress 丢弃（管道不读）。
-// 以上均不影响计费（计费只认上游 usage），仅是 Anthropic 专属语义的取舍。
-
-// HandleAnthropicMessages 处理 /anthropic/v1/messages。
+// Native Messages preserve the ordered input. The legacy writer continues
+// to handle pre-dispatch errors and compatible Chat-only destinations.
 func (r *Relay) HandleAnthropicMessages(c *gin.Context) {
 	c.Set(ingressProtocolKey, "anthropic")
-	r.handleProtocol(c, &protocolEnvelope{decode: decodeAnthropicMessages})
+	v := &vendorIngress{family: "anthropic"}
+	r.handleProtocol(c, &protocolEnvelope{vendor: v, decode: v.prepare, sensitive: true})
 }
 
-func decodeAnthropicMessages(c *gin.Context, raw []byte) ([]byte, func()) {
-
+func (v *vendorIngress) decodeMessages(c *gin.Context, raw []byte) ([]byte, func()) {
+	if !v.inspectMessages(c, false) {
+		protocolIngressError(c, 400, "invalid Messages body, version or beta")
+		return nil, nil
+	}
 	body, stream, err := anthropicToOpenAIRequest(raw)
 	if err != nil {
 		anthropicErr(c, http.StatusBadRequest, "invalid_request_error", err.Error())

@@ -17,6 +17,7 @@ import (
 // Every dialect enters handleProtocol once. Only conversions may replace the
 // normalized payload. Credentials and request IDs never come from the payload.
 type protocolEnvelope struct {
+	vendor                              *vendorIngress
 	limits                              conversionLimits
 	ws                                  *responseTurn
 	relay                               *Relay
@@ -187,6 +188,9 @@ func (r *Relay) planProtocol(c *gin.Context, key *identity.APIKey, e *protocolEn
 
 func (p *chatPayload) build(ctx context.Context, ch *Channel, fwd *forward.ResolvedForward, credential string, req map[string]any, raw []byte, stream bool) (*http.Request, adapter, error) {
 	e := p.protocol
+	if e != nil && e.vendor != nil && e.decisions[endpointOf(ch)].level == levelNative {
+		return e.vendor.build(ctx, ch, fwd, credential, req)
+	}
 	if e != nil {
 		ad := adapterForChannel(ch)
 		if fwd != nil {

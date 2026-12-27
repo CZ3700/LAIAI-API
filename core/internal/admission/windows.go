@@ -20,6 +20,7 @@ import (
 // RatePolicy is independent of maximum concurrency. Preallocation applies to
 // request counts only. A TPM reservation always talks to its window owner.
 type RatePolicy struct {
+	CountRPM    int            `json:"count_rpm"`
 	ProviderRPM map[string]int `json:"provider_rpm"`
 	LocalBatch  int            `json:"local_batch"`
 	StrictTPM   bool           `json:"strict_tpm"`
@@ -34,6 +35,9 @@ func ParseRates(raw string, shared bool) (RatePolicy, error) {
 	d.DisallowUnknownFields()
 	if !strings.HasPrefix(strings.TrimSpace(raw), "{") || d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF {
 		return RatePolicy{}, errors.New("invalid window policy")
+	}
+	if p.CountRPM < 0 || p.CountRPM > 1_000_000_000 {
+		return RatePolicy{}, errors.New("invalid count_rpm")
 	}
 	if p.LocalBatch < 0 || p.LocalBatch > 1000 || p.LocalBatch > 0 && !shared {
 		return RatePolicy{}, errors.New("local_batch requires Redis and 1..1000")

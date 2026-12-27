@@ -70,6 +70,10 @@ func (p *protocolProblem) write(c *gin.Context) {
 	if c.Writer.Written() {
 		return
 	}
+	if proto := ingressProtocol(c); proto == "anthropic" || proto == "gemini" {
+		relayErr(c, p.status, p.message)
+		return
+	}
 	var param any
 	if p.param != "" {
 		param = p.param
@@ -127,6 +131,9 @@ func parseProtocolRequest(raw []byte, out *map[string]any, e *protocolEnvelope) 
 func stringValue(v any) string { s, _ := v.(string); return s }
 
 func (e *protocolEnvelope) inspect(req map[string]any, raw []byte) *protocolProblem {
+	if e.vendor != nil && e.vendor.requireNative != "" {
+		return nil
+	}
 	if e.operation == ModeChat {
 		return e.inspectChat(req, raw)
 	}
