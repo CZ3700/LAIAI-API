@@ -1592,21 +1592,21 @@ func (s *Service) settleFailure(t *Task, reason string, upstreamOrigin bool) {
 	if reason == "" {
 		reason = "upstream reported failure"
 	}
-	s.settleTerminalRelease(t, StatusFailed, reason, upstreamOrigin, http.StatusBadGateway)
+	s.settleTerminalRelease(t, StatusFailed, reason, upstreamOrigin, http.StatusBadGateway, QueryResult{})
 }
 
 func (s *Service) settleCancel(t *Task, reason string) {
 	if reason == "" {
 		reason = "cancelled"
 	}
-	s.settleTerminalRelease(t, StatusCancelled, reason, false, 499)
+	s.settleTerminalRelease(t, StatusCancelled, reason, false, 499, QueryResult{})
 }
 
 // settleTerminalRelease：failed/cancelled 共用 CAS 终态转移 + 全额退款。upstreamOrigin=true 表示 reason 是上游原文
 // （审核类失败 message 可能回显 prompt 片段）：完整 clipped 原文只落 tasks.fail_reason
 // （org 隔离、用户可见的 API 数据，与向客户端转发上游错误同性质）；invocation error_brief
 // 与 stdout 日志一律用合成摘要——上游可控文本不进操作日志/请求日志（红线 7，对抗 review）。
-func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, upstreamOrigin bool, invCode int) {
+func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, upstreamOrigin bool, invCode int, result QueryResult) {
 	reason = clipReason(reason, 1024) // fail_reason VARCHAR(1024) 上限（0156；按字节截断比字符限制更保守）
 	brief := "task failed"
 	if targetStatus == StatusCancelled {
@@ -1636,7 +1636,7 @@ func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, up
 		if err := ledger.Release(tx, t.HoldID); err != nil {
 			return err
 		}
-		return s.terminalTx(tx, t, r, targetStatus, "", decimal.Zero, QueryResult{})
+		return s.terminalTx(tx, t, r, targetStatus, "", decimal.Zero, result)
 	})
 	if err != nil {
 		t.transitionErr = err

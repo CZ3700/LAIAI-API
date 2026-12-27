@@ -32,12 +32,15 @@ func (s *Service) claimDue(ctx context.Context, slots int, cutoff time.Time, tas
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var claims []taskRun
 		err := tx.Raw(`WITH ordered AS MATERIALIZED (
-            SELECT task_id,next_due,stage,phase,
-                   row_number() OVER (PARTITION BY org_id ORDER BY next_due,task_id) AS turn
-            FROM task_runs WHERE phase != 'terminal' AND (phase IN ('bound','running','materializing','cancel_pending') OR (phase='reserved' AND stage=2))
-              AND unknown_status_count<? AND ((?='' AND next_due<=?) OR task_id=?)
-              AND deadline>clock_timestamp()
-              AND (lease_until IS NULL OR lease_until<=clock_timestamp())
+            SELECT r.task_id,r.next_due,r.stage,r.phase,
+                   row_number() OVER (PARTITION BY r.org_id ORDER BY r.next_due,r.task_id) AS turn
+            FROM task_runs r JOIN tasks t ON t.task_id=r.task_id
+            WHERE t.workflow_version=2 AND t.status IN ('queued','running')
+              AND ((r.phase IN ('bound','running','materializing','cancel_pending') AND t.upstream_task_id<>'')
+                OR (r.phase='reserved' AND r.stage=2))
+              AND r.unknown_status_count<? AND ((?='' AND r.next_due<=?) OR r.task_id=?)
+              AND r.deadline>clock_timestamp()
+              AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
         ), due AS MATERIALIZED (
             SELECT * FROM ordered ORDER BY turn,next_due,task_id LIMIT ?
         ), picked AS (

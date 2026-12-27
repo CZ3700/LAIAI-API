@@ -65,6 +65,11 @@ func (s *Service) terminalTx(tx *gorm.DB, t *Task, r *taskRun, status, source st
 			return err
 		}
 	}
+	if status == StatusCancelled && r.Stage == 1 && r.Phase == phaseCancelPending && t.terminalReason == "enhancement_cancelled_before_dispatch" && len(result.Artifacts) > 0 {
+		if err := s.persistArtifacts(tx, t, r, result.Artifacts, "internal"); err != nil {
+			return err
+		}
+	}
 	if t.terminalReason != "remote_unknown" {
 		if err := tx.Exec(`UPDATE task_asset_refs SET released_at=clock_timestamp() WHERE task_id=? AND released_at IS NULL`, t.TaskID).Error; err != nil {
 			return err
@@ -156,31 +161,51 @@ func (s *Service) cancelWorkflow(ctx context.Context, t *Task) (*Task, error) {
 	if err := s.loadRun(ctx, t); err != nil {
 		return nil, err
 	}
-	if t.Phase == phaseReserved && t.run.Attempt == 0 && t.UpstreamTaskID == "" {
-		s.settleCancel(t, "cancelled before dispatch")
-		return s.readSubmission(ctx, t.run)
-	}
-	if t.Phase != phaseCancelPending {
-		var pending *taskRun
-		err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			r, err := lockRun(tx, t, false)
-			if err != nil {
-				return err
-			}
-			pending = r
-			reason := "cancellation_unconfirmed"
-			if r.ReasonCode == "bind_pending" || r.ReasonCode == "upstream_conflict" {
-				reason = r.ReasonCode
-			}
-			return advanceRun(tx, r, phaseCancelPending, reason, clearLease())
-		})
-		if errors.Is(err, errStaleRun) {
-			return s.readSubmission(ctx, t.run)
+	// A draft can finish between authorization and the first lock. A newer
+	// revision is not proof of cancellation. Re-read it and stop the currently
+	// undispatched stage, or durably request cancellation of a live one.
+	for retries := 0; t.Phase != phaseCancelPending; retries++ {
+		if t.Phase == phaseTerminal {
+			return t, nil
 		}
+		if retries >= 4 {
+			return nil, errUnavailable
+		}
+		var err error
+		if t.Phase == phaseReserved && t.UpstreamTaskID == "" {
+			// All earlier attempts, if any, were explicitly refused. An accepted
+			// attempt or an unresolved intent cannot be in the reserved phase.
+			s.settleCancel(t, "cancelled before dispatch")
+			err = t.transitionErr
+			if err == nil {
+				return s.readSubmission(ctx, t.run)
+			}
+		} else {
+			var pending *taskRun
+			err = s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+				r, err := lockRun(tx, t, false)
+				if err != nil {
+					return err
+				}
+				pending = r
+				reason := "cancellation_unconfirmed"
+				if r.ReasonCode == "bind_pending" || r.ReasonCode == "upstream_conflict" {
+					reason = r.ReasonCode
+				}
+				return advanceRun(tx, r, phaseCancelPending, reason, clearLease())
+			})
+			if err == nil {
+				t.attachRun(pending)
+				break
+			}
+		}
+		if !errors.Is(err, errStaleRun) {
+			return nil, err
+		}
+		t, err = s.readSubmission(ctx, t.run)
 		if err != nil {
 			return nil, err
 		}
-		t.attachRun(pending)
 	}
 	if t.UpstreamTaskID == "" {
 		return t, nil
