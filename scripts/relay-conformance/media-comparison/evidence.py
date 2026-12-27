@@ -387,6 +387,18 @@ def check_settings(arm, settings):
               type(settings.get("max_sends")) is int and settings["max_sends"] > 0, "unexpected gateway configuration")
 
 
+def check_observer(trace, native):
+    w.require(set(native) == {"logs", "drops", "attempt_drops"} and isinstance(native["logs"], list),
+              "missing native diagnostics")
+    for item in native["logs"]:
+        w.require(set(item) == {"request", "status", "terminal", "delivery"} and
+                  (not item["request"] or DIGEST.fullmatch(item["request"])), "invalid invocation projection")
+    requests_seen = [item["request"] for records in trace.values() for row in records
+                     for item in row["gateway"]["ingress"]]
+    w.require(len(requests_seen) == len(set(requests_seen)) and all(DIGEST.fullmatch(x) for x in requests_seen),
+              "missing or duplicated gateway request identifier")
+
+
 def report(data, media):
     w.require(set(data) == {"direct", *ARMS}, "asymmetric arms")
     check_controls(data["direct"], media)
@@ -398,15 +410,7 @@ def report(data, media):
         trace = capture["trace"]
         w.require(set(trace) == set(w.CASES), "unregistered or missing case")
         native = capture["native"]
-        w.require(set(native) == {"logs", "drops", "attempt_drops"} and isinstance(native["logs"], list),
-                  "missing native diagnostics")
-        for item in native["logs"]:
-            w.require(set(item) == {"request", "status", "terminal", "delivery"} and
-                      (not item["request"] or DIGEST.fullmatch(item["request"])), "invalid invocation projection")
-        requests_seen = [item["request"] for records in trace.values() for row in records
-                         for item in row["gateway"]["ingress"]]
-        w.require(len(requests_seen) == len(set(requests_seen)) and all(DIGEST.fullmatch(x) for x in requests_seen),
-                  "missing or duplicated gateway request identifier")
+        check_observer(trace, native)
         rows, previous = {}, set()
         version = capture["settings"]["workflow"]
         for case in w.CASES:

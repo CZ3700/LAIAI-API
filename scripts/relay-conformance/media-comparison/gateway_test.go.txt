@@ -20,11 +20,41 @@ import (
 )
 
 const mediaSynthetic = "synthetic-media-origin"
+const mediaReplicate = "black-forest-labs/flux-1.1-pro"
 
 type mediaEntry map[string]any
 
+// Only the video supplement sets these fields. The original media fixtures
+// still register the same Sora driver, controls and models.
+type videoBinding struct {
+	Code                  int
+	Provider, Model, Base string
+}
+
+func profileVideo(t *testing.T, profile string) (videoBinding, string) {
+	raw := os.Getenv("G2_VIDEO_BINDING")
+	if profile == "default" || profile == "configured" || profile == "replicate" {
+		if raw != "" {
+			t.Fatal("unexpected binding for core media comparison")
+		}
+		return videoBinding{55, "sora", "sora-2", "/v1"}, ""
+	}
+	name, video := strings.CutPrefix(profile, "video_")
+	codes := map[string]int{"alibaba": 17, "hailuo": 35, "xai": 48, "kling": 50, "jimeng": 51, "vidu": 52, "doubao": 54, "sora": 55}
+	var v videoBinding
+	word := regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,96}$`)
+	if !video || codes[name] == 0 || json.Unmarshal([]byte(raw), &v) != nil || v.Code != codes[name] ||
+		!word.MatchString(v.Model) || !word.MatchString(v.Provider) ||
+		(v.Base != "" && v.Base != "/v1" && v.Base != "/api/v3") {
+		t.Fatal("invalid video comparison profile")
+	}
+	return v, name
+}
+
 type mediaFixture struct {
 	dsn, redis, origin, profile string
+	video                       videoBinding
+	plugin                      string
 	control                     *json.Encoder
 	t                           *testing.T
 	mu                          sync.Mutex
@@ -54,9 +84,7 @@ func newMediaFixture(t *testing.T) *mediaFixture {
 		t.Fatal("unexpected origin port")
 	}
 	profile := os.Getenv("G2_PROFILE")
-	if profile != "configured" && profile != "default" {
-		t.Fatal("unknown comparison profile")
-	}
+	video, plugin := profileVideo(t, profile)
 	fd, err := strconv.Atoi(os.Getenv("G2_CONTROL_FD"))
 	if err != nil || fd < 3 {
 		t.Fatal("missing control pipe")
@@ -64,7 +92,7 @@ func newMediaFixture(t *testing.T) *mediaFixture {
 	control := os.NewFile(uintptr(fd), "control")
 	t.Cleanup(func() { _ = control.Close() })
 	return &mediaFixture{
-		t: t, control: json.NewEncoder(control), profile: profile, origin: origin,
+		t: t, control: json.NewEncoder(control), profile: profile, origin: origin, video: video, plugin: plugin,
 		redis:   filepath.Join(sock, "redis.sock"),
 		dsn:     "postgres://g2media@/postgres?host=" + url.QueryEscape(sock) + "&port=55432&sslmode=disable",
 		ingress: []mediaEntry{}, attempts: []mediaEntry{},

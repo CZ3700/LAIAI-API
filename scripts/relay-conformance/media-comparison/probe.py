@@ -225,8 +225,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def origin(clip):
-    with Origin(clip) as server:
+def origin(clip, factory=Origin):
+    with factory(clip) as server:
         thread = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         try:
@@ -243,7 +243,7 @@ STATES = {"queued": "queued", "submitted": "queued", "pending": "queued",
           "cancelled": "cancelled", "canceled": "cancelled"}
 
 
-def project(case, code, headers, body):
+def project(case, code, headers, body, model="sora-2"):
     data = {}
     if body.startswith((b"{", b" ", b"\r", b"\n", b"\t")):
         try:
@@ -266,7 +266,7 @@ def project(case, code, headers, body):
                error=bool(data.get("error") or (code >= 400 and (data.get("message") or data.get("code")))),
                state=STATES.get(str(data.get("status")), ""),
                phase=phase if phase in ("confirming", "bound", "running", "terminal", "cancel_pending") else "",
-               model_ok=data.get("model") == "sora-2", text_ok=data.get("text") == w.TEXT,
+               model_ok=data.get("model") == model, text_ok=data.get("text") == w.TEXT,
                images=[], has_data=bool(data.get("data") or data.get("text") or data.get("result_url")))
     if case.startswith(("image.", "edit.")) and isinstance(data.get("data"), list):
         out["images"] = w.image_hashes(data["data"])

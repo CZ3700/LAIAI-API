@@ -71,20 +71,27 @@ func TestG2MediaComparison(t *testing.T) {
 	for _, ch := range []struct {
 		provider string
 		models   []string
+		base     string
 	}{
-		{"openai", []string{"gpt-image-1", "tts-1", "whisper-1"}}, {"sora", []string{"sora-2"}},
+		{"openai", []string{"gpt-image-1", "tts-1", "whisper-1"}, "/v1"}, {f.video.Provider, []string{f.video.Model}, f.video.Base},
 	} {
+		if f.profile == "replicate" && ch.provider == "openai" {
+			ch.provider, ch.base, ch.models = "replicate", "", []string{mediaReplicate}
+		}
 		w, _ := app.doAdmin(t, "POST", "/api/admin/channels", mediaEntry{
 			"name": ch.provider, "provider": ch.provider, "api_key": mediaSynthetic,
-			"base_url": f.origin + "/v1", "models": ch.models,
+			"base_url": f.origin + ch.base, "models": ch.models,
 		})
 		if w.Code != 201 {
 			t.Fatalf("synthetic channel returned %d", w.Code)
 		}
 		for _, model := range ch.models {
 			input := mediaEntry{"model": model, "input_usd_per_1m": "1", "output_usd_per_1m": "1"}
+			if f.plugin != "" && model == f.video.Model {
+				input["per_call_usd"] = "0.03123456"
+			}
 			switch model {
-			case "gpt-image-1":
+			case "gpt-image-1", mediaReplicate:
 				input["image_usd"] = "0.04"
 			case "tts-1":
 				input["tts_usd_per_1k_chars"] = "0.015"
@@ -98,18 +105,35 @@ func TestG2MediaComparison(t *testing.T) {
 		}
 	}
 	var channel uint64
-	if err := sql.QueryRow("SELECT id FROM channels WHERE provider='sora'").Scan(&channel); err != nil {
-		t.Fatal("Sora channel missing")
+	if err := sql.QueryRow("SELECT id FROM channels WHERE provider=$1", f.video.Provider).Scan(&channel); err != nil {
+		t.Fatal("video channel missing")
 	}
 	version := 1
-	if f.profile == "configured" {
+	if f.profile == "configured" || f.plugin != "" {
 		version = 2
 		grant := func(action, encoding, ref string) mediaEntry {
-			return mediaEntry{"provider": "sora", "model": "sora-2", "channel_id": channel, "channel_config_id": 0,
+			return mediaEntry{"provider": f.video.Provider, "model": f.video.Model, "channel_id": channel, "channel_config_id": 0,
 				"adapter_version": "sora-v1", "action": action, "input": encoding, "output": encoding, "reference": ref}
 		}
-		policy, err := json.Marshal(mediaEntry{"org_ids": []uint64{owner.OrgID}, "models": mediaEntry{"sora-2": mediaEntry{}},
-			"capabilities": []mediaEntry{grant("generate", "multipart", "file"), grant("remix", "json", "parent_id")}})
+		grants := []mediaEntry{grant("generate", "multipart", "file"), grant("remix", "json", "parent_id")}
+		if f.plugin != "" {
+			rules, err := json.Marshal([]mediaEntry{{"vendor": f.plugin, "model": f.video.Model, "operations": []string{"video"}}})
+			if err != nil {
+				t.Fatal("video binding")
+			}
+			enableHostMedia(t, app, string(rules))
+			grants = []mediaEntry{}
+			switch f.plugin {
+			case "sora":
+				grants = append(grants, grant("generate", "multipart", "none"))
+			case "xai":
+				item := grant("generate", "json", "none")
+				item["adapter_version"] = "xai-v1"
+				grants = append(grants, item)
+			}
+		}
+		policy, err := json.Marshal(mediaEntry{"org_ids": []uint64{owner.OrgID}, "models": mediaEntry{f.video.Model: mediaEntry{}},
+			"capabilities": grants})
 		if err != nil {
 			t.Fatal("invalid media workflow policy")
 		}
@@ -119,12 +143,18 @@ func TestG2MediaComparison(t *testing.T) {
 
 	f.observe(srv.relay.Client, srv.taskService.Client)
 	settings := mediaEntry{"workflow": version, "profile": f.profile, "max_sends": cfg.DispatchLimit,
-		"redis": true, "driver": "sora", "channel_type": "sora"}
+		"redis": true, "driver": f.video.Provider, "channel_type": f.video.Provider}
+	if f.plugin != "" {
+		settings["model"], settings["code"] = f.video.Model, f.video.Code
+	}
+	if f.profile == "replicate" {
+		settings["model"], settings["channel_type"], settings["driver"] = mediaReplicate, "replicate", "replicate"
+	}
 	f.run(engine, "X-Request-ID", []string{key, other}, settings,
 		func() { srv.taskService.PollOnce(t.Context()) },
 		func() []mediaEntry {
 			return f.tasks(sql, `SELECT t.task_id,coalesce(t.upstream_task_id,''),t.status,coalesce(r.phase,''),
-				(t.org_id=$1 AND t.api_key_id=$2),(t.provider='sora' AND t.model='sora-2' AND t.channel_id=$3),
+				(t.org_id=$1 AND t.api_key_id=$2),(t.provider=$4 AND t.model=$5 AND t.channel_id=$3),
 				t.workflow_version,
 				CASE WHEN t.workflow_version=2 THEN (SELECT count(*) FROM task_events e
 					WHERE e.task_id=t.task_id AND e.kind='terminal') END,
@@ -132,7 +162,7 @@ func TestG2MediaComparison(t *testing.T) {
 					WHERE a.task_id=t.task_id AND a.visibility='customer') END,
 				CASE WHEN t.workflow_version=2 THEN coalesce((SELECT max(a.byte_size) FROM task_artifacts a
 					WHERE a.task_id=t.task_id AND a.visibility='customer' AND a.state='downloaded'),0) END
-				FROM tasks t LEFT JOIN task_runs r ON r.task_id=t.task_id ORDER BY t.id`, owner.OrgID, owner.ID, channel)
+				FROM tasks t LEFT JOIN task_runs r ON r.task_id=t.task_id ORDER BY t.id`, owner.OrgID, owner.ID, channel, f.video.Provider, f.video.Model)
 		},
 		nil, // No rc.53 system overload monitor in this gateway.
 		func() mediaEntry {

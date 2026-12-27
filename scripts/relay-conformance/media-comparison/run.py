@@ -19,14 +19,15 @@ from threading import Thread
 
 import evidence
 import probe
+import video_wire
 import workload as w
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 REPLAY = HERE.parent / "replay"
 sys.path.insert(0, str(REPLAY))
-import build
-import cluster
+import build  # noqa: E402 -- use the pinned sibling replay harness
+import cluster  # noqa: E402
 sys.path.pop(0)
 
 BUILD_ENV = dict(build.ENV, GOMAXPROCS="2", GOVCS="*:off")
@@ -88,9 +89,14 @@ def check_inputs(meta):
 
 def gateway_env(root, origin, profile, fd):
     w.port(origin)
-    w.require(profile in ("default", "configured") and fd >= 3, "invalid control parameters")
+    extra = {}
+    if profile not in ("default", "configured", "replicate"):
+        plan = video_wire.PROFILES.get(profile.removeprefix("video_"))
+        w.require(profile.startswith("video_") and plan is not None, "unknown media profile")
+        extra["G2_VIDEO_BINDING"] = w.encode(plan.binding()).decode()
+    w.require(fd >= 3, "invalid control parameters")
     return dict(cluster.clean_env(root), G2_ORIGIN=origin, G2_PROFILE=profile, G2_CONTROL_FD=str(fd),
-                G2_MIGRATIONS=str(ROOT / "migrations"), GIN_MODE="release")
+                G2_MIGRATIONS=str(ROOT / "migrations"), GIN_MODE="release", **extra)
 
 
 def safe_markers(line):
@@ -223,29 +229,68 @@ def table(report):
     return buf.getvalue().encode()
 
 
-def summarize(bundle):
-    check_inputs(bundle["inputs"])
-    media = bundle["media"]
+def check_media(media):
     w.require(media["images"] == list(map(w.sha, w.IMAGES)) and media["wave"] == w.sha(w.WAVE)
               and 200 < media["size"] < w.LIMIT and evidence.DIGEST.fullmatch(media["clip"])
               and evidence.DIGEST.fullmatch(media["range"]), "invalid fixture metadata")
+
+
+def summarize(bundle):
+    check_inputs(bundle["inputs"])
+    media = bundle["media"]
+    check_media(media)
     comparison = evidence.report(bundle["observations"], media)
     matrix = table(comparison)
     comparison.update(observations_sha256=w.sha(w.encode(bundle)), matrix_sha256=w.sha(matrix))
     return comparison, matrix
 
 
-def verify(out):
+def verify(out, summarize_capture=summarize):
     bundle = w.parse((out / "observations.json").read_bytes())
-    comparison, matrix = summarize(bundle)
+    comparison, matrix = summarize_capture(bundle)
     w.require((out / "matrix.tsv").read_bytes() == matrix and
               w.encode(w.parse((out / "summary.json").read_bytes())) == w.encode(comparison),
               "saved summary or matrix differs from observations")
     return comparison
 
 
+def build_comparison(args, dest):
+    cluster.isolation(dest, dest, ROOT / "migrations")
+    meta = build_gateways(dest, args.new_api)
+    meta.update(host=platform.system() + "/" + platform.machine(), python=platform.python_version(),
+                tools={k: build.digest(p) for k, p in {
+                    "postgres": args.pg_bin / "postgres", "initdb": args.pg_bin / "initdb",
+                    "redis": args.redis, "ffmpeg": args.ffmpeg}.items()})
+    return meta
+
+
+@contextmanager
+def gateway_builds(args):
+    """Bind all captures to a clean pair of sources and two immutable test executables."""
+    with tempfile.TemporaryDirectory(prefix="g2build-", dir="/tmp") as temp:
+        dest = Path(temp).resolve()
+        meta = build_comparison(args, dest)
+
+        def binary_for(product):
+            binary = dest / (product + ".test")
+            w.require(build.digest(binary) == meta["binaries"][product], "gateway binary changed")
+            return binary
+
+        yield meta, binary_for
+        w.require(build.revision(ROOT, "candidate") == meta["candidate"]
+                  and build.revision(args.new_api, "new_api") == meta["reference"], "source changed during comparison")
+
+
+def save_capture(out, bundle, summarize_capture):
+    comparison, matrix = summarize_capture(bundle)
+    out.mkdir(mode=0o700, parents=True)
+    build.write_json(out / "observations.json", bundle)
+    build.write_json(out / "summary.json", comparison)
+    (out / "matrix.tsv").write_bytes(matrix)
+    return verify(out, summarize_capture)
+
+
 def collect(args):
-    ref = args.new_api
     out = args.out
     w.require(not out.exists(), "output directory must not exist")
     clip = w.make_clip(args.ffmpeg)
@@ -254,37 +299,21 @@ def collect(args):
         direct = probe.exercise(origin)
     evidence.check_controls(direct, media)
     print(f"Direct controls checked ({len(direct)} workflows)", flush=True)
-    with tempfile.TemporaryDirectory(prefix="g2build-", dir="/tmp") as temp:
-        dest = Path(temp).resolve()
-        cluster.isolation(dest, dest, ROOT / "migrations")  # fail closed on unsupported hosts
-        meta = build_gateways(dest, ref)
-        meta.update(host=platform.system() + "/" + platform.machine(), python=platform.python_version(),
-                    tools={k: build.digest(p) for k, p in {
-                        "postgres": args.pg_bin / "postgres", "initdb": args.pg_bin / "initdb",
-                        "redis": args.redis, "ffmpeg": args.ffmpeg}.items()})
+    with gateway_builds(args) as (meta, binary_for):
         observations = {"direct": direct}
         for arm in evidence.ARMS:
             profile, product = arm.split(".")
-            binary = dest / (product + ".test")
-            w.require(build.digest(binary) == meta["binaries"][product], "gateway binary changed")
+            binary = binary_for(product)
             print(f"Recording {arm}", flush=True)
             with probe.origin(clip) as origin, isolated_arm(args, binary, profile, origin.url) as gateway:
                 evidence.check_settings(arm, gateway.settings)
                 trace = probe.exercise(origin, gateway)
                 observations[arm] = dict(settings=gateway.settings, trace=trace, native=gateway.finish())
-        w.require(build.revision(ROOT, "candidate") == meta["candidate"]
-                  and build.revision(ref, "new_api") == meta["reference"], "source changed during comparison")
-    bundle = dict(inputs=meta, media=media, observations=observations)
-    comparison, matrix = summarize(bundle)
-    out.mkdir(mode=0o700, parents=True)
-    build.write_json(out / "observations.json", bundle)
-    build.write_json(out / "summary.json", comparison)
-    (out / "matrix.tsv").write_bytes(matrix)
-    return verify(out)
+    return save_capture(out, dict(inputs=meta, media=media, observations=observations), summarize)
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
+def arguments(description):
+    p = argparse.ArgumentParser(description=description)
     p.add_argument("out", type=Path)
     p.add_argument("--verify", action="store_true", help="check recorded projections without starting services")
     p.add_argument("--new-api", type=Path)
@@ -300,6 +329,11 @@ def main():
             path = Path(getattr(args, key))
             # Ubuntu's redis-server is a symlink. Resolving it selects redis-check-rdb via argv[0].
             setattr(args, key, path.absolute() if key == "redis" else path.resolve())
+    return args
+
+
+def main():
+    args = arguments(__doc__)
     summary = verify(args.out) if args.verify else collect(args)
     print("Capture integrity verified. Workflow outcomes follow.")
     for arm, counts in summary["counts"].items():

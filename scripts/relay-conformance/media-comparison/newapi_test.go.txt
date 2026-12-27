@@ -59,18 +59,25 @@ func TestG2MediaComparison(t *testing.T) {
 	if f.profile == "configured" {
 		videoType, videoDriver = constant.ChannelTypeSora, "sora"
 	}
+	plugin := "sora"
+	if f.plugin != "" {
+		plugin, videoType, videoDriver = f.plugin, f.video.Code, f.plugin
+	}
 	var channel int
 	for _, ch := range []struct {
 		name, models string
 		kind         int
 	}{
-		{"openai", "gpt-image-1,tts-1,whisper-1", constant.ChannelTypeOpenAI}, {"sora", "sora-2", videoType},
+		{"openai", "gpt-image-1,tts-1,whisper-1", constant.ChannelTypeOpenAI}, {plugin, f.video.Model, videoType},
 	} {
 		base := f.origin
+		if f.profile == "replicate" && ch.name == "openai" {
+			ch.kind, ch.name, ch.models = constant.ChannelTypeReplicate, "replicate", mediaReplicate
+		}
 		row := &model.Channel{Type: ch.kind, Name: ch.name, Group: "default", Models: ch.models,
 			Status: common.ChannelStatusEnabled, Key: mediaSynthetic, BaseURL: &base}
 		require.NoError(t, row.Insert())
-		if ch.name == "sora" {
+		if ch.name == plugin {
 			channel = row.Id
 		}
 	}
@@ -102,18 +109,24 @@ func TestG2MediaComparison(t *testing.T) {
 	SetVideoRouter(engine)
 	SetTaskRouter(engine)
 	engine.NoRoute(SetPluginRouter(engine))
-	require.NotNil(t, relay.GetTaskAdaptor(constant.TaskPlatform("sora")))
+	require.NotNil(t, relay.GetTaskAdaptor(constant.TaskPlatform(plugin)))
 	f.observe(service.GetHttpClient())
-	settings := mediaEntry{"profile": f.profile, "workflow": 0, "driver": "sora", "channel_type": videoDriver,
+	settings := mediaEntry{"profile": f.profile, "workflow": 0, "driver": plugin, "channel_type": videoDriver,
 		"max_sends": 1 + common.RetryTimes, "redis": common.RedisEnabled, "monitor": monitor.Enabled,
 		"disk_limit": monitor.DiskThreshold, "disk_pct": common.GetSystemStatus().DiskUsage}
+	if f.plugin != "" {
+		settings["model"], settings["code"] = f.video.Model, videoType
+	}
+	if f.profile == "replicate" {
+		settings["model"], settings["channel_type"], settings["driver"], settings["code"] = mediaReplicate, "replicate", "replicate", constant.ChannelTypeReplicate
+	}
 	f.run(engine, common.RequestIdKey, keys, settings,
 		func() { service.RunTaskPollingOnce(t.Context(), nil) },
 		func() []mediaEntry {
 			return f.tasks(sql, `SELECT task_id,coalesce(private_data->>'upstream_task_id',''),status,'',
 				(user_id=$1 AND coalesce(private_data->>'token_id','0')::bigint=$3),
-					(channel_id=$2 AND properties->>'origin_model_name'='sora-2'),
-				0,NULL::int,NULL::int,NULL::bigint FROM tasks ORDER BY id`, owner, channel, ownerToken)
+					(channel_id=$2 AND properties->>'origin_model_name'=$4),
+				0,NULL::int,NULL::int,NULL::bigint FROM tasks ORDER BY id`, owner, channel, ownerToken, f.video.Model)
 		},
 		func() bool { return common.CheckSystemOverload(common.GetSystemStatus(), monitor, time.Now()) != nil },
 		func() mediaEntry {
