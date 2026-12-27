@@ -17,7 +17,7 @@ import sys
 import time
 
 from build import ARMS, HERE, check_build, digest, fingerprint, require, write_json
-from cluster import clean_env, launch, proxy_config
+from cluster import PG_WAL_MB, clean_env, launch, proxy_config
 from evidence import evaluate, read_arm, validate_pair, validate_sessions
 
 SCENES = ("json", "sse", "tools", "long", "embeddings")
@@ -199,6 +199,7 @@ def conditions(a, info, rates):
             redis_sha256=digest(a.redis),
             endpoints="private unix sockets",
             max_connections=160,
+            pg_max_wal_mib=PG_WAL_MB,
         ),
         proxy=dict(
             version=read_system([a.caddy, "version"]),
@@ -207,6 +208,9 @@ def conditions(a, info, rates):
         ),
         network="HTTP/1.1 loopback; no client retry",
         client_limit=a.limit,
+        client_runtime_threads=4,
+        client_lookahead=16,
+        primary_clock="validated content arrival; excludes verifier CPU",
         max_lag_ms=a.max_lag_ms,
         seed=a.seed,
         archive="gzip-jsonl" if a.compress else "jsonl",
@@ -230,7 +234,7 @@ def conditions(a, info, rates):
 
 def pair_summary(location, plan, block, settings, previous):
     peers = {
-        arm: read_arm(location / arm, arm, block, plan["round"], settings["nodes"], settings["max_lag_ms"])
+        arm: read_arm(location / arm, arm, block, plan["round"], settings["nodes"], settings["max_lag_ms"], settings["faults"])
         for arm in ARMS
     }
     validate_sessions(peers, plan["arms"], settings, previous)
@@ -290,13 +294,18 @@ def progress_line(arm, item):
     )
 
 
-def snapshot(out, registration, pairs, finished):
+def progress(registration, pairs, finished):
     rows = []
     missing = []
+    violations = []
     for i, pair in enumerate(pairs):
         for arm in ARMS:
             item = pair["arms"][arm]
             rows.append(item["row"])
+            for phase, key in (("timed", "observed_guard_lower_bounds"), ("warm", "warm_guard_lower_bounds")):
+                facts = item["stats"].get(key, {})
+                if any(facts.values()):
+                    violations.append(dict(slot=i, arm=arm, phase=phase, minimum=facts))
             if item["missing"]:
                 missing.append(dict(slot=i, arm=arm, issues=item["missing"]))
     status = dict(
@@ -304,8 +313,14 @@ def snapshot(out, registration, pairs, finished):
         expected_blocks=len(registration["plans"]),
         completed=finished,
         insufficient_blocks=missing,
+        observed_violations=violations,
         delivery_scope=registration["scope"],
     )
+    return rows, status
+
+
+def snapshot(out, registration, pairs, finished):
+    rows, status = progress(registration, pairs, finished)
     if finished:
         require(len(pairs) == len(registration["plans"]), "incomplete registration")
         result = evaluate(out, registration["revisions"], rows)
@@ -335,7 +350,7 @@ def verify(folder):
     require(digest(folder / "routing-matrix.json") == settings["routing_matrix_sha256"], "matrix changed")
     for arm, h in settings["dependencies"].items():
         require(digest(folder / (arm + ".modules.txt")) == h, "module record changed")
-    rows = []
+    pairs = []
     previous = {}
     for i, plan in enumerate(registration["plans"]):
         require(plan.get("corpus") == settings.get("corpus"), "input corpus changed")
@@ -347,7 +362,8 @@ def verify(folder):
         require(
             pair == json.loads((location / "pair.json").read_bytes()), f"raw capture mismatch in block {i}"
         )
-        rows.extend(pair["arms"][a]["row"] for a in ARMS)
+        pairs.append(pair)
+    rows, status = progress(registration, pairs, True)
     payload = {"schema": "laiai-r14-v1", "revisions": registration["revisions"], "rows": rows}
     gate_path = folder / "gate-input.json"
     require(payload == json.loads(gate_path.read_bytes()), "gate rows differ from captures")
@@ -357,6 +373,10 @@ def verify(folder):
     require(
         json.loads(result.stdout) == json.loads((folder / "gate.json").read_bytes()), "gate report changed"
     )
+    verdict = json.loads(result.stdout)
+    status.update(gate=verdict["status"], gate_input_sha256=verdict["input_sha256"])
+    require(status == json.loads((folder / "progress.json").read_bytes()),
+            "progress or observed violations changed")
     print("Verified", len(rows), "rows against raw observations and the original gate")
 
 
@@ -495,6 +515,8 @@ def main():
                 progress_line(arm, x)
     status = snapshot(a.out, reg, pairs, True)
     print("Results", a.out)
+    if status["observed_violations"] and a.mode in STUDIES:
+        raise SystemExit(1)
     if status["insufficient_blocks"] or (a.mode in STUDIES and status["gate"] == "insufficient"):
         raise SystemExit(2)
     if a.mode == "smoke" and any(not smoke_passed(item) for p in pairs for item in p["arms"].values()):

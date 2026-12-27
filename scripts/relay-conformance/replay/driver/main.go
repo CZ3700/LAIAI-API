@@ -159,11 +159,15 @@ type driver struct {
 	fixed        bool
 }
 
-func (d *driver) execute(ctx context.Context, j Job, at, end time.Time, result *Result) {
+func checkedBody(j Job) []byte {
 	body := j.request()
 	if fmt.Sprintf("%x", sha256.Sum256(body)) != j.Digest {
 		panic("workload digest mismatch")
 	}
+	return body
+}
+
+func (d *driver) execute(ctx context.Context, j Job, body []byte, at, end time.Time, result *Result) {
 	var writes atomic.Int32
 	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
 		if info.Err == nil {
@@ -216,11 +220,21 @@ func (d *driver) drive(jobs []Job, inject, grace, drain time.Duration) ([]Result
 	rows := make([]Result, len(jobs))
 	slots := make(chan struct{}, d.limit)
 	var wg sync.WaitGroup
+	// Prepare a small, fixed lookahead. Rendering a 128 KiB prompt and
+	// computing its digest at the deadline adds artificial generator lag.
+	// No request starts before its registered timestamp. Client saturation
+	// and a missed target remain visible; slot acquisition never blocks.
+	bodies := make([][]byte, min(16, len(jobs)))
+	for i := range bodies {
+		bodies[i] = checkedBody(jobs[i])
+	}
 	start := time.Now()
 	end := start.Add(inject + grace)
 	ctx, cancel := context.WithDeadline(context.Background(), start.Add(inject+drain))
 	defer cancel()
 	for i, j := range jobs {
+		slot := i % len(bodies)
+		body := bodies[slot]
 		at := start.Add(time.Duration(j.AtNS))
 		time.Sleep(time.Until(at))
 		rows[i].Ref = j.Ref
@@ -228,10 +242,13 @@ func (d *driver) drive(jobs []Job, inject, grace, drain time.Duration) ([]Result
 		case slots <- struct{}{}:
 			wg.Go(func() {
 				defer func() { <-slots }()
-				d.execute(ctx, j, at, end, &rows[i])
+				d.execute(ctx, j, body, at, end, &rows[i])
 			})
 		default:
 			rows[i].Error = "driver_saturated"
+		}
+		if next := i + len(bodies); next < len(jobs) {
+			bodies[slot] = checkedBody(jobs[next])
 		}
 	}
 	wg.Wait()

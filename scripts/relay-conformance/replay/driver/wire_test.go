@@ -192,3 +192,25 @@ func TestRegisteredPromptCorpus(t *testing.T) {
 		}
 	}
 }
+
+func TestErrorEnvelopeIsNotASuccessClaim(t *testing.T) {
+	j := schedule("json", "steady", 17, 1, time.Second)[0]
+	for _, tc := range []struct {
+		payload string
+		claim   bool
+	}{
+		{`{"error":{"type":"upstream_error"}}`, false},
+		{`{"error":"explicit"}`, false},
+		{`{"error":null,"choices":[{}]}`, true},
+		{`{"error":{"type":"upstream_error"},"choices":[{"finish_reason":"stop"}]}`, true},
+		{`{"object":"chat.completion","choices":[]}`, true},
+		{"", false},
+		{"{", false},
+	} {
+		var r Result
+		r.decode(j, strings.NewReader(tc.payload), time.Now())
+		if r.Valid || r.Claimed != tc.claim || r.FirstNS != 0 {
+			t.Errorf("incorrect success claim for %q: %+v", tc.payload, r)
+		}
+	}
+}

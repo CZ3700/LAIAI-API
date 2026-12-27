@@ -16,6 +16,8 @@ import time
 
 from build import require, write_json, fingerprint
 
+PG_WAL_MB = 256
+
 
 def clean_env(home):
     # Never pass a user's session, credential, proxy, cloud or DB environment.
@@ -253,6 +255,8 @@ def launch(arm, args, info):
                 "-c",
                 "max_connections=160",
                 "-c",
+                f"max_wal_size={PG_WAL_MB}MB",
+                "-c",
                 "log_min_error_statement=panic",
                 "-c",
                 "log_statement=none",
@@ -352,6 +356,7 @@ def launch(arm, args, info):
                 str(args.nodes),
                 "-fixed=" + str(args.mode == "study").lower(),
             ],
+            extra={"GOMAXPROCS": "4"},
         )
         services = [pg, redis, origin, *[p for _, p in nodes], caddy, drive]
         yield Session(arm, root, nodes, services, args.compress)

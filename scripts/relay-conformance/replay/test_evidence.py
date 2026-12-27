@@ -253,3 +253,66 @@ class Reconciliation(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Attribution(unittest.TestCase):
+    def test_newapi_consumption_is_not_delivery(self):
+        from evidence import native_outcome
+        entry = dict(status=2, stream=True, stream_status="ok", decision="request_completed",
+                     response_status="", empty_failure=False)
+        self.assertIs(native_outcome("new_api", entry), True)
+        for patch in (dict(decision="stream_not_successful"), dict(stream_status="error"),
+                      dict(empty_failure=True), dict(response_status="incomplete"), dict(status=5)):
+            self.assertIs(native_outcome("new_api", {**entry, **patch}), False)
+        self.assertIsNone(native_outcome("new_api", {**entry, "stream_status": ""}))
+        self.assertIsNone(native_outcome("new_api", {"status": 2}))
+        self.assertIsNone(native_outcome("new_api", {**entry, "status": 32}))
+        self.assertIs(native_outcome("new_api", {**entry, "stream": False, "stream_status": ""}), True)
+        self.assertIsNone(native_outcome("new_api", {**entry, "stream": False, "decision": ""}))
+
+    def test_terminal_and_delivery_are_independent(self):
+        case = Reconciliation()
+        case.setUp()
+        case.clients[0].update(valid=False, claimed=False, error="truncated")
+        case.nodes[0][-1]["success"] = False
+        attempt = case.nodes[0][-2]["event"]
+        attempt["delivery"] = "failed"
+        self.assertEqual(case.measure()["row"]["false_successes"], 0)
+        attempt["delivery"] = "delivered"
+        self.assertEqual(case.measure()["row"]["false_successes"], 1)
+
+    def test_transmission_fault_matching(self):
+        from evidence import fault_summary
+        job = dict(ref="one", a_slow=True, a_reject=True, d_limited=True)
+        rejected = dict(ref="one", pool="A", status=429, accepted=False, delay_ns=0,
+                        active=1, input_ok=True, at_ns=0, end_ns=100, canceled=False)
+        good = dict(rejected, pool="C", status=200, accepted=True, delay_ns=5000000, at_ns=200, end_ns=5000230)
+        faults = dict(base_delay_ms=5, d_congested_concurrency=4, a_middle_third_extra_ms=800)
+        counts, issues = fault_summary([job], [rejected, good], faults)
+        self.assertEqual(issues, [])
+        self.assertEqual(counts["a_rejected"], 1)
+        self.assertEqual(counts["recovered_after_reject"], 1)
+        self.assertTrue(fault_summary([job], [dict(good, pool="A")], faults)[1])
+        self.assertTrue(fault_summary([job], [dict(good, pool="D", active=5)], faults)[1])
+        self.assertTrue(fault_summary([job], [dict(good, end_ns=10)], faults)[1])
+
+    def test_adaptive_mode_alone_is_not_a_decision(self):
+        from evidence import check_runtime
+        counters = dict(mode="active", chosen=1, plan_miss=5, shadow_compared=0, shadow_different=0, dropped=0)
+        node = [dict(kind="budget", marker=marker, metrics=dict(adaptive=dict(counters, plan_miss=value)))
+                for marker, value in (("begin-1", 5), ("end-1", 99))]
+        stats = {}
+        self.assertFalse(check_runtime("candidate", [node], 1, stats))
+        self.assertEqual(stats["adaptive"][0]["chosen"], 0)
+        self.assertEqual(stats["adaptive"][0]["plan_miss"], 94)
+        self.assertTrue(check_runtime("candidate", [node[:1]], 1, {}))
+        node[1]["metrics"]["adaptive"]["chosen"] = 0
+        self.assertTrue(check_runtime("candidate", [node], 1, {}))
+
+    def test_reference_monitor_must_run(self):
+        from evidence import check_runtime
+        samples = [dict(kind="monitor", marker=x + "-1", sample_age_ms=300) for x in ("pre", "begin", "end")]
+        self.assertFalse(check_runtime("new_api", [samples], 1, {}))
+        self.assertTrue(check_runtime("new_api", [samples, []], 1, {}))
+        samples[0]["sample_age_ms"] = 31000
+        self.assertTrue(check_runtime("new_api", [samples], 1, {}))

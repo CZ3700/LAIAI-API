@@ -197,6 +197,8 @@ def build(base, new_api, out):
             "./" + target,
             cwd=path,
         )
+        if new:
+            run(binary, "-test.run=^TestReplayLogProjection$", "-test.count=1", cwd=path)
         version_info = run("go", "version", "-m", binary)
         require(TOOLCHAIN in version_info and "-race=true" not in version_info, "invalid benchmark build")
         modules = run(

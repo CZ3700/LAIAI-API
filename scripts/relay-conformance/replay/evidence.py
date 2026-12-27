@@ -94,6 +94,102 @@ def balances(arm, nodes, i):
     return {k: [0, 0, n // 10] for k, n in values[0].items()}
 
 
+def native_outcome(arm, record):
+    """True/False are explicit native results. None is not evidence of either."""
+    if arm != "new_api":
+        value = record.get("success")
+        return value if type(value) is bool else None
+    # Constant values and policy event schema pinned to rc.53. A consume
+    # record can coexist with a documented stream failure or partial bill.
+    if record.get("status") == 5:  # LogTypeError
+        return False
+    if record.get("status") != 2:  # LogTypeConsume
+        return None
+    status, response = record.get("stream_status"), record.get("response_status")
+    decision = record.get("decision")
+    if (decision == "stream_not_successful" or record.get("empty_failure") is True
+            or status == "error" or response in ("failed", "incomplete", "cancelled", "canceled")):
+        return False
+    if (decision != "request_completed" or response not in ("", "completed")
+            or record.get("empty_failure") is not False or type(record.get("stream")) is not bool
+            or status != ("ok" if record["stream"] else "")):
+        return None
+    return True
+
+
+def fault_summary(jobs, receipts, faults):
+    """Validate the script at the pool actually reached. Never force a route."""
+    planned = {j["ref"]: j for j in jobs}
+    counts = dict(planned_a_slow=sum(j["a_slow"] for j in jobs),
+                  planned_a_reject=sum(j["a_reject"] for j in jobs), a_offers=0, a_delayed=0,
+                  a_rejected=0, d_offers=0, d_peak=0, d_rejected=0, canceled=0)
+    rejected, accepted, issues = {}, {}, set()
+    for event in receipts:
+        ref, pool = event["ref"], event["pool"]
+        if ref not in planned:
+            continue
+        if not event["input_ok"] or pool not in POOLS or event["active"] <= 0:
+            issues.add("invalid request at fault injector")
+            continue
+        plan = planned[ref]
+        if pool == "A":
+            counts["a_offers"] += 1
+        if pool == "D":
+            counts["d_offers"] += 1
+            counts["d_peak"] = max(counts["d_peak"], event["active"])
+        reject = (pool == "A" and plan["a_reject"]) or (
+            pool == "D" and plan["d_limited"] and event["active"] > faults["d_congested_concurrency"])
+        if reject:
+            if event["status"] != 429 or event["accepted"] or event["delay_ns"] != 0:
+                issues.add("upstream rejection script mismatch")
+            else:
+                counts[pool.lower() + "_rejected"] += 1
+                rejected[ref] = min(event["at_ns"], rejected.get(ref, math.inf))
+            continue
+        slow = pool == "A" and plan["a_slow"]
+        wait = (faults["base_delay_ms"] + int(slow) * faults["a_middle_third_extra_ms"]) * 1_000_000
+        counts["a_delayed"] += int(slow)
+        counts["canceled"] += int(event["canceled"])
+        if (not event["accepted"] or event["delay_ns"] != wait
+                or event["end_ns"] < event["at_ns"]
+                or event["status"] not in ((0, 200) if event["canceled"] else (200,))
+                or event["status"] == 200 and event["end_ns"] - event["at_ns"] < wait):
+            issues.add("upstream delay or acceptance script mismatch")
+        if event["accepted"]:
+            accepted[ref] = max(event["at_ns"], accepted.get(ref, -1))
+    counts["recovered_after_reject"] = sum(accepted.get(k, -1) > at for k, at in rejected.items())
+    return counts, sorted(issues)
+
+
+def check_runtime(arm, nodes, index, stats):
+    problems, observed = set(), []
+    for node in nodes:
+        if arm == "candidate":
+            records = {e["marker"]: e.get("metrics", {}).get("adaptive")
+                       for e in node if e["kind"] == "budget"}
+            start, end = (records.get(f"{m}-{index}") for m in ("begin", "end"))
+            if not start or not end or start["mode"] != end["mode"]:
+                problems.add("adaptive sampling incomplete")
+                continue
+            delta = {k: end[k] - start[k] for k in
+                     ("chosen", "plan_miss", "shadow_compared", "shadow_different", "dropped")}
+            if min(delta.values()) < 0:
+                problems.add("adaptive counters regressed")
+            observed.append(dict(delta, mode=end["mode"]))
+        elif arm == "new_api":
+            samples = [e for e in node if e["kind"] == "monitor"]
+            required = {f"{m}-{index}" for m in ("pre", "begin", "end")}
+            if (len(samples) != 3 or {e["marker"] for e in samples} != required
+                    or any(not 0 <= e["sample_age_ms"] < 30_000 for e in samples)):
+                problems.add("reference monitor sample stale or missing")
+            observed.append(samples)
+    if arm == "candidate":
+        stats["adaptive"] = observed
+    if arm == "new_api":
+        stats["monitor"] = observed
+    return sorted(problems)
+
+
 def collect(arm, block, index, round_no, clients, nodes, receipts, max_lag_ms):
     issues = set()
     planned = {j["ref"]: j["at_ns"] for j in block["jobs"]}
@@ -139,6 +235,7 @@ def collect(arm, block, index, round_no, clients, nodes, receipts, max_lag_ms):
     duplicate = false_success = post_commit = 0
     valid_targets = arrived = transmission_count = 0
     counters = Counter()
+    ledger = Counter()
     for c in clients:
         ref = c["ref"]
         if c["valid"] and c["in_window"]:
@@ -170,7 +267,17 @@ def collect(arm, block, index, round_no, clients, nodes, receipts, max_lag_ms):
         logs = by_id[rid]
         physical = sorted(transports[ref], key=lambda x: x["at_ns"])
         native = sorted(attempts[rid], key=lambda x: x["event"]["attempt"])
-        if c["valid"] and sum(record["success"] for record in logs) != 1:
+        outcomes = [native_outcome(arm, record) for record in logs]
+        if None in outcomes:
+            issues.add("unknown native outcome")
+        ledger["consumption_records"] += sum(log.get("consumed") is True for log in logs)
+        ledger["successful_records"] += outcomes.count(True)
+        ledger["failed_records"] += outcomes.count(False)
+        ledger["unknown_records"] += outcomes.count(None)
+        ledger["upstream_completed_delivery_failed"] += sum(
+            a["event"]["terminal"] == "completed" and a["event"].get("delivery") in ("failed", "partial")
+            for a in native)
+        if c["valid"] and outcomes.count(True) != 1:
             issues.add("successful operation without one native success")
         if c["valid"] and not physical:
             issues.add("successful operation missing dispatch")
@@ -187,8 +294,9 @@ def collect(arm, block, index, round_no, clients, nodes, receipts, max_lag_ms):
                 issues.add("candidate aggregate and transport count disagree")
         if not c["valid"] and (
             c["claimed"]
-            or any(log["success"] for log in logs)
-            or any(a["event"]["terminal"] == "completed" for a in native)
+            or any(outcomes)
+            or any(a["event"]["terminal"] == "completed" and a["event"].get("delivery") == "delivered"
+                   for a in native)
         ):
             false_success += 1
         delivered = Counter()
@@ -239,6 +347,10 @@ def collect(arm, block, index, round_no, clients, nodes, receipts, max_lag_ms):
         successes=len(complete),
         first_ms=first,
         errors=dict(counters),
+        recorded_outcomes=dict(ledger),
+        verification_end_ms=distribution(c["verified_ns"] for c in complete if c.get("verified_ns")),
+        verification_after_last_byte_ms=distribution(c["verified_ns"] - c["last_byte_ns"]
+                                                     for c in complete if c.get("verified_ns")),
         completed_ms=distribution(c["elapsed_ns"] for c in complete),
         first_byte_ms=distribution(c["first_byte_ns"] for c in complete),
         last_byte_ms=distribution(c["last_byte_ns"] for c in complete),
@@ -247,6 +359,7 @@ def collect(arm, block, index, round_no, clients, nodes, receipts, max_lag_ms):
         resources=stats,
         lag_max_ms=max((c["lag_ns"] / 1e6 for c in clients), default=None),
         lag_violations=lag_violations,
+        bad_writes=sum(not c["started"] or c["written"] != 1 for c in clients),
         last_offer_ns=last_offer,
         observed_guard_lower_bounds=seen_guards,
         http=dict(Counter(str(c["status"]) for c in clients)),
@@ -301,7 +414,8 @@ def validate_pair(peers, conditions):
         if (
             config["max_sends"] != want
             or not config["redis"]
-            or (name == "new_api" and not config["log_consume"])
+            or (name == "new_api" and (not config["log_consume"] or not config["monitor"]["Enabled"]
+                                      or config["log_error"] != (profile == "tuned")))
             or (name == "candidate" and config["telemetry"] != "full")
             or (config["mode"], config.get("policy")) != expected[name]
             or config["runtime_procs"] * conditions["nodes"] != conditions["cpu_runtime_threads"]
@@ -369,7 +483,7 @@ def validate_sessions(peers, order, conditions, previous):
             item["missing"].append("retry balance changed outside a registered window")
 
 
-def read_arm(folder, arm, block, round_no, nodes, max_lag_ms):
+def read_arm(folder, arm, block, round_no, nodes, max_lag_ms, faults):
     window = json.loads((folder / "window.json").read_bytes())
     if (
         window["workload_id"] != fingerprint(block)
@@ -395,6 +509,15 @@ def read_arm(folder, arm, block, round_no, nodes, max_lag_ms):
         or not window["client_elapsed_ns"] <= window["gateway_elapsed_ns"] <= window["controller_ns"]
     ):
         row["missing"].append("inconsistent observation clocks")
+    counts, errors = fault_summary(block["jobs"], upstream, faults)
+    row["missing"].extend(errors)
+    row["missing"].extend(check_runtime(arm, gw, window["sequence"], row["stats"]))
+    row["stats"]["faults"] = counts
+    recovered = {e["ref"] for e in upstream if e["status"] == 429}
+    counts["delivered_after_reject"] = sum(c["ref"] in recovered and c["valid"] and c["in_window"]
+                                            for c in clients)
+    if any(c["valid"] and not c["last_byte_ns"] <= c["verified_ns"] <= c["elapsed_ns"] for c in clients):
+        row["missing"].append("invalid verification clock")
     row["stats"]["window"] = window
     row["stats"]["window_difference_ms"] = (window["client_elapsed_ns"] - window["cutoff_ns"]) / 1e6
     row["stats"]["goodput_per_second"] = row["row"]["successes"] / row["row"]["seconds"]
@@ -409,12 +532,21 @@ def read_arm(folder, arm, block, round_no, nodes, max_lag_ms):
     ]
     if block["warm"]:
         warm = lines(folder / "warm.jsonl")
+        row["stats"]["warm_bad_writes"] = sum(not c["started"] or c["written"] != 1 for c in warm)
         row["stats"]["warm_successes"] = sum(c["valid"] for c in warm)
         row["stats"]["warm_lag_max_ms"] = max((c["lag_ns"] / 1e6 for c in warm), default=None)
-        if Counter(c["ref"] for c in warm) != Counter(j["ref"] for j in block["warm"]) or any(
-            not c["started"] or c["written"] != 1 or not 0 <= c["lag_ns"] <= max_lag_ms * 1e6 for c in warm
-        ):
-            row["missing"].append("warm-up schedule not met")
+        # Reconcile warm-up using precisely the same observers. Exclude
+        # its latency, resource and throughput data from timed measurements.
+        pre = dict(block, jobs=block["warm"], warm=[], inject_ns=block["warm_ns"],
+                   phase="warm", warm_ns=0, grace_ns=0)
+        result = collect(arm, pre, window["sequence"], round_no, warm, gw, upstream, max_lag_ms)
+        warm_faults, problems = fault_summary(pre["jobs"], upstream, faults)
+        failures = result["stats"]["observed_guard_lower_bounds"]
+        row["stats"]["warm_faults"] = warm_faults
+        row["stats"]["warm_guard_lower_bounds"] = failures
+        row["missing"].extend("warm-up: " + item for item in result["missing"] + problems)
+        if any(failures.values()):
+            row["missing"].append("warm-up safety violation")
     return row
 
 

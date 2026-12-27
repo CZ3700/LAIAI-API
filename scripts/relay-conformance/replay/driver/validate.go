@@ -27,6 +27,7 @@ type Result struct {
 	ElapsedNS  int64   `json:"elapsed_ns"`
 	CanceledNS int64   `json:"canceled_ns,omitempty"`
 	Error      string  `json:"error,omitempty"`
+	VerifiedNS int64   `json:"verified_ns"`
 	Claimed    bool    `json:"claimed"`
 	Valid      bool    `json:"valid"`
 	InWindow   bool    `json:"in_window"`
@@ -208,15 +209,29 @@ func (s *sequence) accept(data []byte) (content, valid bool) {
 }
 
 func (r *Result) decode(j Job, body io.Reader, start time.Time) {
+	defer func() { r.VerifiedNS = time.Since(start).Nanoseconds() }()
 	r.Error = "invalid_json"
 	if !j.stream() {
 		b, err := io.ReadAll(io.LimitReader(body, 2<<20))
-		r.Claimed = err == nil
-		if err == nil && j.verifyJSON(b) {
-			r.Valid = true
-			r.FirstNS = time.Since(start).Nanoseconds()
-			r.TerminalNS = r.FirstNS
+		// Compare arrival of the first semantically valid unit in every mode.
+		// A non-stream response needs the entire body. Keep verifier CPU time
+		// out of that timestamp, but never count a body that fails validation.
+		arrived := time.Since(start).Nanoseconds()
+		if err != nil {
+			return
+		}
+		if j.verifyJSON(b) {
+			r.Valid, r.Claimed = true, true
+			r.FirstNS, r.TerminalNS = arrived, arrived
 			r.Error = ""
+		} else {
+			var envelope struct{ Choices, Data, Error json.RawMessage }
+			if json.Unmarshal(b, &envelope) == nil {
+				r.Claimed = envelope.Choices != nil || envelope.Data != nil
+				if !r.Claimed && envelope.Error != nil && !bytes.Equal(envelope.Error, []byte("null")) {
+					r.Error = "explicit_error"
+				}
+			}
 		}
 		return
 	}

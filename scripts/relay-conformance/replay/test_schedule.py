@@ -104,3 +104,18 @@ class Schedule(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ResultIntegrity(unittest.TestCase):
+    def test_truncated_capture_cannot_suppress_observed_violation(self):
+        from run import ARMS, progress
+        arms = {k: dict(row={}, stats={}, missing=[]) for k in ARMS}
+        arms["candidate"].update(
+            missing=["missing trace"],
+            stats=dict(observed_guard_lower_bounds=dict(duplicate_effects=1),
+                       warm_guard_lower_bounds=dict(post_commit_replays=2)))
+        rows, state = progress({"plans": [None], "scope": "test"}, [{"arms": arms}], True)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(state["insufficient_blocks"]), 1)
+        self.assertEqual([v["phase"] for v in state["observed_violations"]], ["timed", "warm"])
+        self.assertEqual(state["observed_violations"][1]["minimum"]["post_commit_replays"], 2)
