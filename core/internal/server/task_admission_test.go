@@ -385,8 +385,9 @@ func TestTaskCredentialPinnedAcrossPoll(t *testing.T) {
 		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodPost {
-			id := "cgt-" + key // 任务 id 编码提交 key
 			mu.Lock()
+			// 同一把 key 的不同创建必须有独立远端任务号。
+			id := fmt.Sprintf("cgt-%d", len(submitKeyByTask)+1)
 			submitKeyByTask[id] = key
 			mu.Unlock()
 			fmt.Fprintf(w, `{"id":%q}`, id)
@@ -433,12 +434,17 @@ func TestTaskCredentialPinnedAcrossPoll(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		taskIDs = append(taskIDs, submitVideoTask(t, srv, apiKey))
 	}
+	seen := map[uint64]bool{}
 	for _, tid := range taskIDs {
 		var credID uint64
 		db.Raw("SELECT credential_id FROM tasks WHERE task_id = ?", tid).Scan(&credID)
 		if credID == 0 {
 			t.Fatalf("task %s credential_id not pinned", tid)
 		}
+		seen[credID] = true
+	}
+	if len(seen) != 2 {
+		t.Fatalf("polling used %d distinct credentials, want both", len(seen))
 	}
 	svc.PollOnce(context.Background())
 	for _, tid := range taskIDs {

@@ -153,6 +153,7 @@ const (
 
 // Service：任务编排服务。M1 驻 core 进程，与 relay 同享 DB/Keyring。
 type Service struct {
+	Extensions          *relay.ExtensionStore
 	draining            atomic.Bool
 	PollLease           time.Duration
 	Dispatch            DispatchGate
@@ -207,6 +208,7 @@ func (s *Service) emitNotify(t *Task, event string) {
 
 func NewService(db *gorm.DB, kr *crypto.Keyring, log *slog.Logger) *Service {
 	return &Service{
+		Extensions:          relay.NewExtensionStore(db),
 		DB:                  db,
 		Keyring:             kr,
 		Client:              relay.NewUpstreamClient(2 * time.Minute),
@@ -1419,7 +1421,10 @@ func (s *Service) pollOne(ctx context.Context, t *Task) {
 		s.pollCascadeTask(ctx, t, ch, fwd, meta)
 		return
 	}
-	ch.Provider = t.Provider
+	if !taskTargetMatches(t, ch) {
+		s.Log.Error("task target unavailable", "task", t.TaskID)
+		return
+	}
 	ad, err := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.Model, t.TaskID, true)
 	if err != nil {
 		s.Log.Error("task adaptor missing", "task", t.TaskID, "provider", t.Provider)
@@ -1927,7 +1932,9 @@ func (s *Service) sendUpstreamCancel(ctx context.Context, t *Task, cancelPath, a
 	if t.ChannelConfigID != 0 {
 		relay.HydrateChannelConfig(s.DB.WithContext(ctx), ch, t.ChannelConfigID)
 	}
-	ch.Provider = t.Provider
+	if !taskTargetMatches(t, ch) || !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
+		return ErrTaskNotCancellable
+	}
 	credID, enc, ok := s.credentialForContinuation(ctx, ch, t.OrgID, t.CredentialID, t.Model)
 	if !ok || t.CredentialID != 0 && credID != t.CredentialID {
 		return ErrTaskNotCancellable

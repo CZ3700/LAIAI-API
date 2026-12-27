@@ -1,11 +1,14 @@
 package forward
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"strings"
 )
 
@@ -144,4 +147,107 @@ func ApplyAuth(req *http.Request, authType, credential string) {
 		tok := strings.TrimPrefix(strings.TrimSpace(credential), "Bearer ")
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
+}
+
+// AdapterEndpoint describes upstream paths only. Methods, authentication,
+// addresses and transport are owned by the gateway, never by plugin output.
+type AdapterEndpoint struct {
+	Key                          AdapterKey
+	Path, PollPath, DownloadPath string
+}
+
+type AdapterAction int
+
+const (
+	AdapterSubmit AdapterAction = iota
+	AdapterPoll
+	AdapterDownload
+)
+
+var adapterSegment = regexp.MustCompile(`^[a-zA-Z0-9_~-][a-zA-Z0-9_.~-]{0,191}$`)
+
+func ValidAdapterRef(ref string) bool { return adapterSegment.MatchString(ref) }
+
+func validAdapterPath(p string, needsRef bool) bool {
+	if !strings.HasPrefix(p, "/") || len(p) > 512 {
+		return false
+	}
+	refs := 0
+	for _, part := range strings.Split(p[1:], "/") {
+		if part == "{task_id}" {
+			refs++
+			continue
+		}
+		if !adapterSegment.MatchString(part) {
+			return false
+		}
+		switch strings.ToLower(part) {
+		case "admin", "auth", "login", "oauth", "management", "internal":
+			return false
+		}
+	}
+	return needsRef && refs == 1 || !needsRef && refs == 0
+}
+
+func (ep AdapterEndpoint) Validate() error {
+	if !validAdapterPath(ep.Path, false) {
+		return ErrMapping
+	}
+	switch ep.Key.Operation {
+	case "chat.text":
+		if ep.PollPath != "" || ep.DownloadPath != "" {
+			return ErrMapping
+		}
+	case "video.task":
+		if !validAdapterPath(ep.PollPath, true) || !validAdapterPath(ep.DownloadPath, true) || ep.PollPath == ep.DownloadPath {
+			return ErrMapping
+		}
+	default:
+		return ErrMapping
+	}
+	return nil
+}
+
+func (ep AdapterEndpoint) Request(ctx context.Context, base, auth, secret string, action AdapterAction, ref string, body []byte) (*http.Request, error) {
+	if ep.Validate() != nil || secret == "" || strings.ContainsAny(secret, "\r\n") {
+		return nil, ErrMapping
+	}
+	switch auth {
+	case "", AuthBearer, AuthToken, AuthXAPIKey, AuthXGoogAPIKey, AuthKey:
+	default:
+		return nil, ErrMapping
+	}
+	method, relative := http.MethodPost, ep.Path
+	switch action {
+	case AdapterSubmit:
+		if ref != "" || len(body) == 0 || len(body) > MaxAdapterMetadata {
+			return nil, ErrMapping
+		}
+	case AdapterPoll, AdapterDownload:
+		if ep.Key.Operation != "video.task" || !ValidAdapterRef(ref) || len(body) != 0 {
+			return nil, ErrMapping
+		}
+		method, relative = http.MethodGet, ep.PollPath
+		if action == AdapterDownload {
+			relative = ep.DownloadPath
+		}
+		relative = strings.Replace(relative, "{task_id}", ref, 1)
+	default:
+		return nil, ErrMapping
+	}
+	target, err := JoinUpstreamURL(base, relative)
+	if err != nil || target.User != nil || target.Hostname() == "" || target.RawQuery != "" || target.ForceQuery || target.Fragment != "" || (target.Scheme != "https" && target.Scheme != "http") {
+		return nil, ErrMapping
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target.String(), bytes.NewReader(body))
+	if err != nil {
+		return nil, ErrMapping
+	}
+	if method == http.MethodPost {
+		// Never let net/http rewind a potentially accepted submission.
+		req.GetBody = nil
+		req.Header.Set("Content-Type", "application/json")
+	}
+	ApplyAuth(req, auth, secret)
+	return req, nil
 }

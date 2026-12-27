@@ -181,7 +181,9 @@ func (s *Service) mjProxyFetch(c *gin.Context, t *Task) ([]byte, bool) {
 	if t.ChannelConfigID != 0 {
 		relay.HydrateChannelConfig(s.DB.WithContext(ctx), ch, t.ChannelConfigID)
 	}
-	ch.Provider = t.Provider
+	if !taskTargetMatches(t, ch) || !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
+		return nil, false
+	}
 	id, enc, ok := s.credentialForContinuation(ctx, ch, t.OrgID, t.CredentialID, t.Model)
 	if !ok || t.CredentialID != 0 && id != t.CredentialID {
 		return nil, false

@@ -521,7 +521,10 @@ func (s *Service) handleWorkflowCallback(c *gin.Context, t *Task, raw []byte, bo
 	if t.ChannelConfigID != 0 {
 		relay.HydrateChannelConfig(s.DB.WithContext(ctx), ch, t.ChannelConfigID)
 	}
-	ch.Provider = t.Provider
+	if !taskTargetMatches(t, ch) {
+		denyUnavailable(c)
+		return
+	}
 	fwd, err := s.fixedRoute(t, ch)
 	if err != nil {
 		denyUnavailable(c)

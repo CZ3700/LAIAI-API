@@ -63,6 +63,9 @@ type Relay struct {
 	retries       retryPool
 	dispatchLimit int
 
+	Extensions       *ExtensionStore
+	CredentialLeases *CredentialManager
+
 	DB      *gorm.DB
 	Keyring *crypto.Keyring
 	Client  *http.Client
@@ -280,6 +283,8 @@ func New(db *gorm.DB, kr *crypto.Keyring, rec *invocation.Recorder, log *slog.Lo
 		keyAuth:          newTTLCacheWithHash[[32]byte, *identity.APIKey](5*time.Second, now, hashDigest32, sfDigest32),
 		Forward:          forward.NewResolver(15 * time.Second),
 	}
+	r.Extensions = NewExtensionStore(db)
+	r.CredentialLeases = NewCredentialManager(db, kr)
 	r.aff.init(now)
 	r.rehydrateSuggested() // 启动回填禁用建议与自动禁用集合（对抗 review）
 	return r
@@ -1438,9 +1443,29 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			inv.ForwardRuleEID = ""
 		}
 		attemptStart = r.Now()
+		extension, extensionErr := r.pinChat(origReqCtx, routeSnap, ch, key, model, strings.TrimSpace(c.GetHeader("X-Session-Id")), stream)
+		if extensionErr != nil {
+			r.release(hold.ID)
+			finish(invocation.StatusNoChannel, http.StatusServiceUnavailable, "adapter unavailable")
+			relayErr(c, http.StatusServiceUnavailable, "adapter unavailable")
+			return chatDone
+		}
+		if extension != nil {
+			defer extension.Close()
+		}
 		// 选 key（0034 Multi-key）：按渠道模式从启用 key 挑一个（优先用快照预解密凭证）；无 key → 换渠道。
 		credEnc, prePlain, credOK := "", "", false
-		credID, credEnc, prePlain, credOK = r.selectCredentialResolved(ch)
+		var pin uint64
+		if extension != nil && extension.pinned {
+			pin = extension.ref.CredentialID
+		}
+		credID, credEnc, prePlain, credOK = r.dispatchCredential(origReqCtx, ch, key.OrgID, pin, model)
+		if !credOK && extension != nil {
+			r.release(hold.ID)
+			finish(invocation.StatusNoChannel, http.StatusServiceUnavailable, "adapter credential unavailable")
+			relayErr(c, http.StatusServiceUnavailable, "adapter credential unavailable")
+			return chatDone
+		}
 		if !credOK {
 			activeSlotRelease()
 			activeSlotRelease = func() {}
@@ -1525,7 +1550,15 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 		// 渠道级 param override（0033，指令 §3.4）：在**本 attempt 的副本**上深合并（无 override
 		// 零拷贝返回原 map）——换渠道重试各用各的 override，绝不残留。资金钳制键受保护（overrides.go）。
-		upReq, ad, err := buildForwardAwareRequestWithRaw(reqCtx, ch, attemptFwd, credential, attemptReq, passthroughRaw, stream)
+		reqCtx = r.credentialContext(reqCtx, ch, credID)
+		var upReq *http.Request
+		var ad adapter
+		if extension != nil {
+			ad = extension
+			upReq, err = extension.buildRequest(reqCtx, ch, credential, attemptReq, stream)
+		} else {
+			upReq, ad, err = buildForwardAwareRequestWithRaw(reqCtx, ch, attemptFwd, credential, attemptReq, passthroughRaw, stream)
+		}
 		lastAd = ad
 		if err != nil {
 			if fbTimer != nil {
@@ -1541,7 +1574,9 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 		// 渠道级 header override（0033）：adapter 默认头之后应用（运营优先级最高），
 		// {{credential}} 占位符注入解密凭证——自定义认证头不需要明文 key 进配置。
-		applyHeaderOverrideChannel(upReq, ch, credential)
+		if extension == nil {
+			applyHeaderOverrideChannel(upReq, ch, credential)
+		}
 		if logContentEnabled {
 			capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
 		}
@@ -1572,7 +1607,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		payload.retainUpload(upReq)
 		var sent bool
 		tokens.uncertain = true
-		resp, sent, err = sendOnce(r.clientFor(ch), upReq)
+		resp, sent, err = r.sendChatRequest(ch, extension, key.OrgID, credID, model, credEnc, upReq)
+		RecordCredentialResponse(origReqCtx, r.DB, ch, credID, model, credEnc, resp)
 		if err != nil || resp != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 			rejected := resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408
 			r.settleTokens(origReqCtx, tokens, 0, !sent || rejected)
@@ -1589,6 +1625,27 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			} else {
 				fbTimer.Stop()
 			}
+		}
+		if extension != nil && (err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300) {
+			status := 0
+			if resp != nil {
+				status = resp.StatusCode
+			}
+			budget.trace.fail(sent, status, errors.Is(err, context.DeadlineExceeded), false)
+			if sent && origReqCtx.Err() == nil && (status == 0 || status >= 500) {
+				budget.circuit.Finish(CircuitFailure)
+				r.observe(ch.ID, false)
+			} else {
+				budget.circuit.Finish(CircuitCanceled)
+			}
+			if resp != nil {
+				_ = resp.Body.Close()
+				inv.UpstreamErrorCode = extension.ErrorCategory(resp.StatusCode)
+			}
+			r.release(hold.ID)
+			finish(invocation.StatusUpstreamError, http.StatusBadGateway, "adapter dispatch failed")
+			relayErr(c, http.StatusBadGateway, "adapter dispatch failed")
+			return chatDone
 		}
 		if err != nil {
 			timedOut := firstByteTimedOut.Load() || errors.Is(err, context.DeadlineExceeded)
@@ -1652,11 +1709,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		r.Log.Warn("upstream error", "channel", ch.ID, "attempt", attempt, "status", resp.StatusCode,
 			"disable", disp.DisableChannel, "retryable", disp.Retryable, "reason", disp.Reason)
 		if disp.DisableChannel {
-			// 硬故障 → 记禁用建议（B-2，不自动禁用，运营手动决定）
-			r.noteSuggestDisable(ch.ID, disp.Reason)
-			// 多 key（0034）：鉴权/配额硬故障是 key 级问题，禁当前 key 而非整个渠道；
-			// 禁到渠道无 active key 才连带禁渠道（受 channel_auto_disable 开关，默认关=不自动禁）。
-			r.noteKeyFailure(credID, ch.ID, disp.Reason)
+			r.noteCredentialFailure(origReqCtx, ch, credID, disp.Reason)
 		}
 		lastStatus = budget.status
 		resp = nil
@@ -1714,6 +1767,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	if ch.EnforcesStrictResponse() && !IsLLMContentType(resp.Header.Get("Content-Type")) {
 		r.aff.evictChannel(context.Background(), ch.ID)
 		r.release(hold.ID)
+		budget.trace.fail(true, resp.StatusCode, false, false)
 		r.Log.Warn("upstream returned non-LLM content-type, rejecting",
 			"channel", ch.ID, "content_type", resp.Header.Get("Content-Type"))
 		r.observe(ch.ID, false)

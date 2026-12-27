@@ -25,6 +25,7 @@ type cascadeTaskMeta struct {
 	Ratio              string  `json:"ratio,omitempty"`
 	ShortEdgePX        int     `json:"short_edge_px,omitempty"`
 	MaxConcurrent      int     `json:"max_concurrent,omitempty"`
+	S2Provider         string  `json:"s2_provider,omitempty"`
 	S2ConfigID         uint64  `json:"s2_config_id,omitempty"`
 	S2RouteEnc         string  `json:"s2_route_enc,omitempty"`
 	S2CallbackBaseEnc  string  `json:"s2_callback_base_enc,omitempty"`
@@ -632,6 +633,9 @@ func (s *Service) pollCascadeTask(
 			s.submitCascadeStage2(ctx, t, fwd, meta)
 			return
 		}
+		if !taskTargetMatches(t, s1Channel) || !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
+			return
+		}
 		ad, err := adaptorForTask(t.Provider, fwd)
 		if err != nil {
 			s.Log.Error("cascade stage1 adaptor missing", "task", t.TaskID, "provider", t.Provider)
@@ -706,7 +710,7 @@ func (s *Service) pollCascadeTask(
 			cm.S2ResubmitCount++
 			cm.Stage = 1
 			cm.S2TaskID = ""
-			cm.S2ChannelID = 0
+			cm.S2ChannelID, cm.S2ConfigID, cm.S2Provider = 0, 0, ""
 			cm.S2CredentialID = 0
 			s.persistCascadeMeta(t, meta)
 			s.Log.Warn("cascade stage2 timeout, resubmitting", "task", t.TaskID, "attempt", cm.S2ResubmitCount)
@@ -720,6 +724,12 @@ func (s *Service) pollCascadeTask(
 	s2Ch := &relay.Channel{}
 	if err := s.DB.First(s2Ch, cm.S2ChannelID).Error; err != nil {
 		s.settleFailure(t, "cascade stage2 channel missing", false)
+		return
+	}
+	if cm.S2ConfigID != 0 {
+		relay.HydrateChannelConfig(s.DB.WithContext(ctx), s2Ch, cm.S2ConfigID)
+	}
+	if s2Ch.SelectedConfigID != cm.S2ConfigID || cm.S2Provider != "" && cm.S2Provider != s2Ch.Provider || !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
 		return
 	}
 	s2Res, err := s.queryLegacy(ctx, t, volcMediaEnhanceTask{}, s2Ch, buildCascadeS2Forward(cm), cm.S2CredentialID, cm.S2Model, cm.S2TaskID)
@@ -822,7 +832,7 @@ func (s *Service) submitCascadeStage2(
 		return
 	}
 	cm.Stage = 2
-	cm.S2ChannelID = s2Ch.ID
+	cm.S2ChannelID, cm.S2ConfigID, cm.S2Provider = s2Ch.ID, s2Ch.SelectedConfigID, s2Ch.Provider
 	cm.S2CredentialID = credID
 	cm.S2TaskID = s2TaskID
 	cm.S2SubmittedAt = s.Now().Unix()
@@ -880,7 +890,7 @@ func (s *Service) scrubCascadeAndSettleSuccess(
 	// 终态落库前清空内部 S1 临时链接与 S2 渠道信息，只保留对外安全字段（target_resolution/res_mul/last_frame_url）。
 	if meta.Cascade != nil {
 		meta.Cascade.S1VideoURL = ""
-		meta.Cascade.S2ChannelID = 0
+		meta.Cascade.S2ChannelID, meta.Cascade.S2ConfigID, meta.Cascade.S2Provider = 0, 0, ""
 		meta.Cascade.S2CredentialID = 0
 		meta.Cascade.S2TaskID = ""
 	}

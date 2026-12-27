@@ -71,6 +71,10 @@ func loadRouteSnapshotWithKeyring(db *gorm.DB, kr *crypto.Keyring) (*routeSnapsh
 		if err := next.loadCatalog(tx); err != nil {
 			return err
 		}
+		next.extensions, err = LoadExtensionSnapshot(tx)
+		if err != nil {
+			return err
+		}
 		for i := range next.channels {
 			next.channels[i].routeView = next
 		}

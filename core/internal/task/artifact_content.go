@@ -163,7 +163,7 @@ func guardedDownload(allowPrivate bool, headers http.Header) *http.Client {
 	return client
 }
 
-func (s *Service) openArtifact(req *http.Request, t *Task, a Artifact, client *http.Client, allowPrivate bool) (*http.Response, error) {
+func (s *Service) openArtifact(req *http.Request, t *Task, ordinal int, a Artifact, client *http.Client, allowPrivate bool) (*http.Response, error) {
 	ctx := req.Context()
 	client, err := s.downloadClient(ctx, t, client)
 	if err != nil {
@@ -171,6 +171,9 @@ func (s *Service) openArtifact(req *http.Request, t *Task, a Artifact, client *h
 	}
 	var out *http.Request
 	if a.URL != "" {
+		if !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
+			return nil, errUnavailable
+		}
 		out, err = http.NewRequestWithContext(ctx, req.Method, a.URL, nil)
 	} else {
 		ch, credID, key, enc, chErr := s.continuationChannel(ctx, t)
@@ -184,6 +187,13 @@ func (s *Service) openArtifact(req *http.Request, t *Task, a Artifact, client *h
 		ad, adErr := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.dispatchModel(), t.TaskID, true)
 		if adErr != nil || s.validateDispatchCredential(ctx, ch, t.OrgID, credID, t.dispatchModel(), enc) != nil {
 			return nil, errUnavailable
+		}
+		if ext, ok := ad.(*extensionTask); ok {
+			ext.customerTask, ext.ordinal = t, ordinal
+		} else {
+			clone := *client
+			s.guardTaskClient(&clone, ch, t.OrgID, credID, t.dispatchModel(), enc, true)
+			client = &clone
 		}
 		switch impl := ad.(type) {
 		case ContentRequester:
@@ -277,11 +287,11 @@ func (s *Service) serveArtifact(c *gin.Context, t *Task, ordinal int) {
 	private := relay.AllowPrivateFromDB(s.DB.WithContext(ctx))
 	client := guardedDownload(private, c.Request.Header)
 	defer client.CloseIdleConnections()
-	resp, err := s.openArtifact(c.Request, t, a, client, private)
+	resp, err := s.openArtifact(c.Request, t, row.Ordinal, a, client, private)
 	if err == nil && (resp.StatusCode == 403 || resp.StatusCode == 404 || resp.StatusCode == 410) {
 		resp.Body.Close()
 		if a, err = s.refreshArtifact(ctx, t, row, a); err == nil {
-			resp, err = s.openArtifact(c.Request, t, a, client, private)
+			resp, err = s.openArtifact(c.Request, t, row.Ordinal, a, client, private)
 		}
 	}
 	if err != nil {

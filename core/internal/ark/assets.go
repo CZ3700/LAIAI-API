@@ -662,6 +662,9 @@ func buildBindingCreateAssetFn(
 	if cfgRow.Status != 1 {
 		return nil, fmt.Errorf("上游渠道配置 #%d 已停用", binding.ChannelConfigID)
 	}
+	if !relay.NewCredentialManager(db, nil).AllowsUnmanagedAccess(ctx, 0, binding.ChannelConfigID) {
+		return nil, relay.ErrCredentialUnavailable
+	}
 	bearerKey, err := decryptIfSealed(keyring, cfgRow.APIKeyEnc)
 	if err != nil {
 		return nil, err

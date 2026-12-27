@@ -6,6 +6,7 @@ package relay
 // 资金零改动：多 key 只决定"用哪把 key 打上游"，hold/capture/quota 全不碰。
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"math/rand"
@@ -137,60 +138,69 @@ func legacyCredential(db *gorm.DB, ch *Channel) (uint64, string, bool) {
 
 // SelectCredential：导出的选 key（供 task/probe 等非 relay-cache 路径）。每次查 DB（低 QPS）。
 func SelectCredential(db *gorm.DB, ch *Channel) (uint64, string, bool) {
-	if ch == nil || ch.credentialUnavailable || ch.SelectedConfigID != 0 && strings.TrimSpace(ch.CredentialEnc) == "" {
+	if ch == nil {
 		return 0, "", false
 	}
-	if ch != nil && ch.SelectedConfigID != 0 && strings.TrimSpace(ch.CredentialEnc) != "" {
-		return 0, ch.CredentialEnc, true
-	}
-	if id, enc, ok := selectCredentialFrom(ch, loadActiveCredentials(db, ch.ID)); ok {
-		return id, enc, ok
-	}
-	return legacyCredential(db, ch)
+	return CredentialForDispatch(context.Background(), db, ch, ch.OwnerOrgID, 0, "")
 }
 
-// CredentialByID：按 id 取某 key 的密文（任务轮询用——固定用提交时那把 key，不受后续禁用影响）。
-// 返回该 key 密文；不存在返回 ok=false。
+// CredentialByID retains the legacy internal signature. A disabled, revoked
+// or unbound credential is never a valid pin, even for historical tasks.
 func CredentialByID(db *gorm.DB, id uint64) (string, bool) {
 	var cred ChannelCredential
-	if err := db.Select("credential_enc").First(&cred, id).Error; err != nil {
+	if id == 0 || db.Where("id = ? AND status = ?", id, CredentialActive).Take(&cred).Error != nil {
 		return "", false
 	}
-	return cred.CredentialEnc, true
+	var ch Channel
+	if db.Where("id = ? AND owner_org_id = 0", cred.ChannelID).Take(&ch).Error != nil {
+		return "", false
+	}
+	_, enc, ok := CredentialForDispatch(context.Background(), db, &ch, 0, id, "")
+	return enc, ok
 }
 
-// selectCredential：relay 热路径选 key。快照已填 ch.Credentials 则零查询；否则回退查库。
 func (r *Relay) selectCredential(ch *Channel) (uint64, string, bool) {
 	id, enc, _, ok := r.selectCredentialResolved(ch)
 	return id, enc, ok
 }
 
 func (r *Relay) selectCredentialResolved(ch *Channel) (uint64, string, string, bool) {
-	if ch == nil || ch.credentialUnavailable || ch.SelectedConfigID != 0 && strings.TrimSpace(ch.CredentialEnc) == "" {
+	if ch == nil {
 		return 0, "", "", false
 	}
-	if ch != nil && ch.SelectedConfigID != 0 && strings.TrimSpace(ch.CredentialEnc) != "" {
-		plain := ""
-		if ch.compiled != nil {
-			plain = ch.compiled.plainCred
-		}
-		return 0, ch.CredentialEnc, plain, true
+	return r.dispatchCredential(context.Background(), ch, ch.OwnerOrgID, 0, "")
+}
+
+// Only reuse a pre-decrypted snapshot when its ciphertext and slot still
+// exactly match the current credential. Old keys cannot outlive revocation.
+func (r *Relay) dispatchCredential(ctx context.Context, ch *Channel, orgID, pin uint64, model string) (uint64, string, string, bool) {
+	id, enc, ok := CredentialForDispatch(ctx, r.DB, ch, orgID, pin, model)
+	if !ok {
+		return 0, "", "", false
 	}
-	creds := ch.Credentials
-	if creds == nil {
-		creds = loadActiveCredentials(r.DB, ch.ID)
-	}
-	if c := pickCredential(ch.CredentialMode, creds); c != nil {
-		return c.ID, c.CredentialEnc, c.plainCred, true
-	}
-	id, enc, ok := legacyCredential(r.DB, ch)
-	if ok && ch != nil && ch.compiled != nil {
+	if id == 0 && ch.compiled != nil && enc == ch.CredentialEnc {
 		return id, enc, ch.compiled.plainCred, true
 	}
-	return id, enc, "", ok
+	for _, key := range ch.Credentials {
+		if id == key.ID && enc == key.CredentialEnc {
+			return id, enc, key.plainCred, true
+		}
+	}
+	return id, enc, "", true
 }
 
 // ---- key 级失败计数与自动禁用（对齐 channel auto-disable 的开关+阈值）----
+
+// The managed lease has already handled this response with version and
+// scope checks. A second, legacy auto-disable would also disable a rotated
+// replacement, or even its whole channel.
+func (r *Relay) noteCredentialFailure(ctx context.Context, ch *Channel, id uint64, reason string) {
+	if _, managed, err := loadLease(r.DB.WithContext(ctx), credentialTarget(ch, id)); err != nil || managed {
+		return
+	}
+	r.noteSuggestDisable(ch.ID, reason)
+	r.noteKeyFailure(id, ch.ID, reason)
+}
 
 // noteKeyFailure：一次"应禁用"级失败路由。credID=0（legacy 单 key）→ 退化为 channel 级禁用；
 // 否则累加该 key 的失败计数，达阈值禁 key，禁后若渠道无 active key 再禁 channel。受总开关约束。

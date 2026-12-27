@@ -68,6 +68,8 @@ type Options struct {
 type Server struct {
 	draining             atomic.Bool
 	coordinationRequired bool
+	extensions           *relay.ExtensionStore
+	credentialLeases     *relay.CredentialManager
 	db                   *gorm.DB
 	readDB               *gorm.DB // 只读副本（规模化）；nil 时 readOnly() 回退主 db。仅非金钱分析读用。
 	role                 string
@@ -171,6 +173,8 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		scheduleCh:          make(chan struct{}),
 	}
 	s.initRuntimeIdentity(role, opts)
+	s.extensions = relay.NewExtensionStore(db)
+	s.credentialLeases = relay.NewCredentialManager(db, opts.Keyring)
 	// 邮件走「settings 热配优先 + env 回退」包装：admin 后台填 SMTP 即生效，无需重启/改 env。
 	s.mailer = &settingsMailer{s: s, env: opts.Mailer}
 	s.authLimiter.useRedis(opts.RedisRateLimiter)  // 多实例：auth 限流跨副本聚合（nil 退化进程内）
@@ -207,6 +211,8 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 	var rl *relay.Relay
 	if opts.Keyring != nil {
 		rl = relay.New(db, opts.Keyring, opts.Recorder, log.With("component", "relay"))
+		rl.Extensions = s.extensions
+		rl.CredentialLeases = s.credentialLeases
 		rl.ConfigureConcurrency(opts.ChannelMaxConcurrent)
 		rl.ConfigureCapacity(opts.Capacity, opts.RedisRateLimiter)
 		rl.Entrance = admission.NewEntrance(opts.MaxInflightRequests, opts.Capacity)
@@ -303,6 +309,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 				// —— org-scoped（P0-1：还需 org active + 当前会话用户仍是该 org 成员）——
 				org := authed.Group("", s.requireActiveMembership())
 				{
+					s.registerCredentialLeases(org, true)
 					org.POST("/keys", s.requireStepUpForKeys(), s.createKey) // 受开关保护：开启则需 step-up
 					org.GET("/keys", s.listKeys)
 					org.DELETE("/keys/:id", s.revokeKey)
@@ -353,6 +360,8 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 			admin := api.Group("/admin", s.adminRequired(identity.PlatRoleAdmin))
 			{
 				// —— admin 级（运营）：渠道 / 模型定价 / 查看 ——（对标 NewAPI AdminAuth）
+				s.registerExtensions(admin)
+				s.registerCredentialLeases(admin, false)
 				admin.GET("/task-access-impact", s.adminTaskAccessImpact)
 				admin.GET("/forward-rules/:id/cascade-preview", s.adminCascadePreview)
 				admin.POST("/task-deliveries/:id/replay", s.adminReplayTaskDelivery)

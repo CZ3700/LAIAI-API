@@ -145,8 +145,8 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		relayErr(c, http.StatusServiceUnavailable, "no upstream available for this model")
 		return
 	}
-	credID, credEnc, ok := r.selectCredential(ch)
-	if !ok {
+	credID, credEnc, _, ok := r.dispatchCredential(c.Request.Context(), ch, key.OrgID, 0, model)
+	if !ok || usesExtension(ch) || ValidateDispatchCredential(c.Request.Context(), r.DB, ch, key.OrgID, credID, model, credEnc) != nil {
 		relayErr(c, http.StatusServiceUnavailable, "upstream configuration error")
 		return
 	}
@@ -181,7 +181,13 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		return
 	}
 	defer permit.Finish(CircuitCanceled)
-	upConn, err := r.dialRealtimeUpstream(lease.Context, ch, credential, sess.upstream)
+	upConn, handshake, err := r.dialRealtimeUpstream(lease.Context, ch, credential, sess.upstream)
+	if handshake != nil {
+		RecordCredentialResponse(c.Request.Context(), r.DB, ch, credID, model, credEnc, handshake)
+		if handshake.Body != nil {
+			_ = handshake.Body.Close()
+		}
+	}
 	if err != nil {
 		if lease.Context.Err() == nil {
 			permit.Finish(CircuitFailure)
@@ -257,7 +263,7 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 }
 
 // dialRealtimeUpstream：按 (OpenAI|Azure) 分叉构 wss URL + 鉴权头，带超时 + 渠道 proxy 拨号。
-func (r *Relay) dialRealtimeUpstream(ctx context.Context, ch *Channel, credential, upModel string) (*websocket.Conn, error) {
+func (r *Relay) dialRealtimeUpstream(ctx context.Context, ch *Channel, credential, upModel string) (*websocket.Conn, *http.Response, error) {
 	base := strings.TrimRight(ch.BaseURL, "/")
 	wsURL := strings.Replace(strings.Replace(base, "https://", "wss://", 1), "http://", "ws://", 1)
 	header := http.Header{}
@@ -282,8 +288,7 @@ func (r *Relay) dialRealtimeUpstream(ctx context.Context, ch *Channel, credentia
 	}
 	dctx, cancel := context.WithTimeout(ctx, RealtimeDialTimeout)
 	defer cancel()
-	conn, _, err := dialer.DialContext(dctx, wsURL, header)
-	return conn, err
+	return dialer.DialContext(dctx, wsURL, header)
 }
 
 // Both sockets have exactly one data writer. Cancel before closing either

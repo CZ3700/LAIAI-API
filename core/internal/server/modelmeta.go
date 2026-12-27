@@ -103,7 +103,7 @@ func (s *Server) adminFetchChannelModels(c *gin.Context) {
 		return
 	}
 	var ch relay.Channel
-	if e := s.db.First(&ch, id).Error; e != nil {
+	if e := s.db.Where("owner_org_id = 0").First(&ch, id).Error; e != nil {
 		fail(c, http.StatusNotFound, "channel not found")
 		return
 	}

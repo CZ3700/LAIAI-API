@@ -221,7 +221,9 @@ func (s *Service) downloadClient(ctx context.Context, t *Task, client *http.Clie
 			return nil, errUnavailable
 		}
 	}
-	ch.Provider = t.Provider
+	if !taskTargetMatches(t, ch) {
+		return nil, errUnavailable
+	}
 	transport := client.Transport
 	if transport == nil {
 		transport = http.DefaultTransport
@@ -305,7 +307,11 @@ func (s *Service) fetchArtifactURL(ctx context.Context, t *Task, ch *relay.Chann
 	}
 	defer slot.Close()
 	slot.sent = true
-	url, err := fetcher.FetchResultURL(slot.Context, s.Client, ch, key, ref)
+	if !taskTargetMatches(t, ch) || !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
+		return "", errPinnedCredential
+	}
+	client := s.credentialClient(ch, t.OrgID, id, t.dispatchModel(), enc)
+	url, err := fetcher.FetchResultURL(slot.Context, client, ch, key, ref)
 	slot.outcome(nil, err)
 	return url, err
 }

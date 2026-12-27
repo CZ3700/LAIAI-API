@@ -71,6 +71,9 @@ func loadAssetEndpoint(db *gorm.DB, client *http.Client, kr *crypto.Keyring, o C
 				cfg.BaseURLOverride = b.AssetBasePath
 			}
 		case "channel", "":
+			if !relay.NewCredentialManager(db, nil).AllowsUnmanagedAccess(db.Statement.Context, 0, b.ChannelConfigID) {
+				return nil, relay.ErrCredentialUnavailable
+			}
 			var row struct{ BaseURL, APIKeyEnc string }
 			if db.Table("channel_configs").Select("base_url,api_key_enc").Where("id=? AND status=1", b.ChannelConfigID).Take(&row).Error != nil {
 				return nil, errAssetUnavailable

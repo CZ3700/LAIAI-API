@@ -24,7 +24,7 @@ func (s *Server) adminListChannelKeys(c *gin.Context) {
 	}
 	var creds []relay.ChannelCredential
 	if e := s.db.WithContext(c.Request.Context()).
-		Where("channel_id = ?", id).Order("id").Find(&creds).Error; e != nil {
+		Where("channel_id = ? AND EXISTS (SELECT 1 FROM channels WHERE id = ? AND owner_org_id = 0)", id, id).Order("id").Find(&creds).Error; e != nil {
 		fail(c, http.StatusInternalServerError, "list failed")
 		return
 	}
@@ -61,7 +61,7 @@ func (s *Server) adminAddChannelKey(c *gin.Context) {
 		return
 	}
 	var ch relay.Channel
-	if e := s.db.First(&ch, id).Error; e != nil {
+	if e := s.db.Where("owner_org_id = 0").First(&ch, id).Error; e != nil {
 		fail(c, http.StatusNotFound, "channel not found")
 		return
 	}
@@ -106,7 +106,7 @@ func (s *Server) adminSetChannelKeyStatus(c *gin.Context, enable bool) {
 		action = "channel_key_enable"
 	}
 	res := s.db.Model(&relay.ChannelCredential{}).
-		Where("id = ? AND channel_id = ?", cid, channelID).Updates(updates)
+		Where("id = ? AND channel_id = ? AND EXISTS (SELECT 1 FROM channels WHERE id = ? AND owner_org_id = 0)", cid, channelID, channelID).Updates(updates)
 	if res.Error != nil {
 		fail(c, http.StatusInternalServerError, "update failed")
 		return
@@ -149,7 +149,7 @@ func (s *Server) adminDeleteChannelKey(c *gin.Context) {
 			lockTx = tx.Clauses(clause.Locking{Strength: "UPDATE"})
 		}
 		var ch relay.Channel
-		if err := lockTx.First(&ch, channelID).Error; err != nil {
+		if err := lockTx.Where("owner_org_id = 0").First(&ch, channelID).Error; err != nil {
 			return errNotFound
 		}
 		var cred relay.ChannelCredential
@@ -163,7 +163,10 @@ func (s *Server) adminDeleteChannelKey(c *gin.Context) {
 				return errLastKey
 			}
 		}
-		return tx.Delete(&relay.ChannelCredential{}, cid).Error
+		if err := relay.EraseCredentialLeases(tx, relay.CredentialTarget{ChannelID: channelID, CredentialID: cid}); err != nil {
+			return err
+		}
+		return tx.Where("channel_id = ?", channelID).Delete(&relay.ChannelCredential{}, cid).Error
 	}); e != nil {
 		switch e {
 		case errNotFound:

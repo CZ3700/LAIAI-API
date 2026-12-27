@@ -350,7 +350,22 @@ func (s *Server) resolveProbeTargets(ctx context.Context, req struct {
 	ProviderType  string   `json:"provider_type"`
 }) []probeTargetSpec {
 	savedTargets := make([]probeTargetSpec, 0, 4)
+	// Raw-key diagnostics must not revive a managed lease or borrow a
+	// customer's credential, even if an admin changes the probe URL.
+	if req.ChannelID != 0 {
+		var n int64
+		if s.db.WithContext(ctx).Model(&relay.Channel{}).Where("id = ? AND owner_org_id = 0", req.ChannelID).Count(&n).Error != nil ||
+			n != 1 || !s.credentialLeases.AllowsUnmanagedAccess(ctx, req.ChannelID, 0) {
+			return nil
+		}
+	}
+	allowed := func(configID uint64) bool {
+		return s.credentialLeases.AllowsUnmanagedAccess(ctx, req.ChannelID, configID)
+	}
 	if req.PresetID != nil && *req.PresetID > 0 {
+		if !allowed(*req.PresetID) {
+			return nil
+		}
 		var row channelConfigRow
 		if err := s.db.WithContext(ctx).First(&row, *req.PresetID).Error; err == nil && strings.TrimSpace(row.BaseURL) != "" {
 			savedTargets = append(savedTargets, probeTargetSpec{
@@ -365,6 +380,9 @@ func (s *Server) resolveProbeTargets(ctx context.Context, req struct {
 		var rows []channelConfigRow
 		if err := s.db.WithContext(ctx).Where("id IN ?", req.SubChannelIDs).Order("priority DESC, id ASC").Find(&rows).Error; err == nil {
 			for _, row := range rows {
+				if !allowed(row.ID) {
+					return nil
+				}
 				if strings.TrimSpace(row.BaseURL) != "" {
 					savedTargets = append(savedTargets, probeTargetSpec{
 						BaseURL:      row.BaseURL,
@@ -378,7 +396,7 @@ func (s *Server) resolveProbeTargets(ctx context.Context, req struct {
 	}
 	if len(savedTargets) == 0 && req.ChannelID > 0 {
 		var ch relay.Channel
-		if err := s.db.WithContext(ctx).First(&ch, req.ChannelID).Error; err == nil {
+		if err := s.db.WithContext(ctx).Where("owner_org_id = 0").First(&ch, req.ChannelID).Error; err == nil {
 			meta := s.loadV1ChannelMetaMap()[ch.ID]
 			presetID := meta.PresetID
 			if presetID == nil && ch.PresetID > 0 {
@@ -391,6 +409,9 @@ func (s *Server) resolveProbeTargets(ctx context.Context, req struct {
 			}
 			primary, subs := s.resolveV1SubChannels(presetID, rawCfg)
 			for _, sub := range subs {
+				if !allowed(sub.ID) {
+					return nil
+				}
 				if strings.TrimSpace(sub.BaseURL) != "" {
 					savedTargets = append(savedTargets, probeTargetSpec{
 						BaseURL:      sub.BaseURL,
@@ -401,6 +422,9 @@ func (s *Server) resolveProbeTargets(ctx context.Context, req struct {
 				}
 			}
 			if len(savedTargets) == 0 && primary != nil && strings.TrimSpace(primary.BaseURL) != "" {
+				if !allowed(primary.ID) {
+					return nil
+				}
 				savedTargets = append(savedTargets, probeTargetSpec{
 					BaseURL:      primary.BaseURL,
 					APIKey:       s.decryptConfigSecret(primary.APIKeyEnc),
@@ -446,8 +470,8 @@ func (s *Server) resolveProbeTargets(ctx context.Context, req struct {
 		}
 	}
 	if len(savedTargets) > 0 {
-		if customBase != "" && (len(savedTargets) == 1 || NormalizeNewAPIOrigin(customBase) != NormalizeNewAPIOrigin(savedTargets[0].BaseURL)) {
-			savedTargets[0].BaseURL = customBase
+		if customBase != "" && NormalizeNewAPIOrigin(customBase) != NormalizeNewAPIOrigin(savedTargets[0].BaseURL) {
+			return nil
 		}
 		return savedTargets
 	}
@@ -557,7 +581,13 @@ func (s *Server) v1ProbeChannelModels(c *gin.Context) {
 		if probeKey == "placeholder-key" {
 			probeKey = ""
 		}
-		pr := s.relay.ProbeChannel(ctx, probeKey, target.BaseURL, mapTkeProviderToRelay(target.ProviderType), s.upstreamHTTP == nil)
+		provider := mapTkeProviderToRelay(target.ProviderType)
+		// A saved New API gateway declares its OpenAI model discovery
+		// endpoint in the preset. This is local to discovery, not routing.
+		if provider == "newapi" && strings.EqualFold(strings.TrimSpace(target.System), "newapi") {
+			provider = "openai"
+		}
+		pr := s.relay.ProbeChannel(ctx, probeKey, target.BaseURL, provider, s.upstreamHTTP == nil)
 		if pr != nil && pr.OK && len(pr.Models) > 0 {
 			if detectedURL == "" {
 				detectedURL = pr.DetectedBaseURL + "/models"
@@ -1968,7 +1998,7 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	var ch relay.Channel
-	if err := s.readOnly().WithContext(ctx).First(&ch, id).Error; err != nil {
+	if err := s.db.WithContext(ctx).Where("owner_org_id = 0").First(&ch, id).Error; err != nil {
 		fail(c, http.StatusNotFound, "channel not found")
 		return
 	}
@@ -2212,6 +2242,14 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 		return fmt.Sprintf(`curl -X POST %q -H "Content-Type: application/json" %s -d '%s'`, targetURL, authHdr, string(bodyBytes))
 	}
 
+	var configID uint64
+	if activeSubID != nil {
+		configID = *activeSubID
+	}
+	if !s.credentialLeases.AllowsUnmanagedAccess(ctx, ch.ID, configID) {
+		fail(c, http.StatusConflict, "请使用托管凭据的独立测试入口")
+		return
+	}
 	credPlain := s.decryptConfigSecret(chCopy.CredentialEnc)
 	if credPlain == "" || credPlain == "placeholder-key" {
 		traceSteps = append(traceSteps, gin.H{

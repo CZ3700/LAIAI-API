@@ -547,6 +547,10 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 	}
 	var syncCredEnc, syncFingerprint string
 	if req.APIKey != nil && *req.APIKey != "" {
+		if !s.credentialLeases.AllowsUnmanagedAccess(c.Request.Context(), id, 0) {
+			fail(c, http.StatusConflict, "use credential rotation")
+			return
+		}
 		// 单 key 渠道：api_key 编辑同步到唯一子表行（多 key 渠道请用凭证管理端点，避免歧义）。
 		var active int64
 		s.db.Model(&relay.ChannelCredential{}).Where("channel_id = ? AND status = ?", id, relay.CredentialActive).Count(&active)
@@ -569,7 +573,7 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 	// 渠道行更新 + api_key 子表同步同事务（对抗 review：否则一方失败会让 legacy mirror 与子表分裂）。
 	notFound := false
 	if err := s.db.Transaction(func(tx *gorm.DB) error {
-		res := tx.Model(&relay.Channel{}).Where("id = ?", id).Updates(updates)
+		res := tx.Model(&relay.Channel{}).Where("id = ? AND owner_org_id = 0", id).Updates(updates)
 		if res.Error != nil {
 			return res.Error
 		}
@@ -681,7 +685,7 @@ func (s *Server) adminDisableChannel(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "invalid channel id")
 		return
 	}
-	res := s.db.Model(&relay.Channel{}).Where("id = ?", id).Update("status", 0)
+	res := s.db.Model(&relay.Channel{}).Where("id = ? AND owner_org_id = 0", id).Update("status", 0)
 	if res.Error != nil || res.RowsAffected == 0 {
 		fail(c, http.StatusNotFound, "channel not found")
 		return
@@ -710,7 +714,7 @@ func (s *Server) adminEnableChannel(c *gin.Context) {
 			return
 		}
 	}
-	res := s.db.Model(&relay.Channel{}).Where("id = ?", id).Update("status", 1)
+	res := s.db.Model(&relay.Channel{}).Where("id = ? AND owner_org_id = 0", id).Update("status", 1)
 	if res.Error != nil || res.RowsAffected == 0 {
 		fail(c, http.StatusNotFound, "channel not found")
 		return
@@ -733,13 +737,35 @@ func (s *Server) adminDeleteChannel(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "invalid channel id")
 		return
 	}
-	res := s.db.Where("id = ?", id).Delete(&relay.Channel{})
-	if res.Error != nil {
-		fail(c, http.StatusInternalServerError, "delete failed")
+	err = s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		if err := relay.EraseCredentialLeases(tx, relay.CredentialTarget{ChannelID: id}); err != nil {
+			return err
+		}
+		if err := tx.Where("channel_id = ?", id).Delete(&relay.ChannelCredential{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("channel_id = ?", id).Delete(&ChannelSubTargetRow{}).Error; err != nil && !isMissingSchemaErr(err) {
+			return err
+		}
+		res := tx.Where("id = ? AND owner_org_id = 0", id).Delete(&relay.Channel{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
+	if errors.Is(err, relay.ErrCredentialReferenced) {
+		fail(c, http.StatusConflict, "detach references to the managed configuration first")
 		return
 	}
-	if res.RowsAffected == 0 {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		fail(c, http.StatusNotFound, "channel not found")
+		return
+	}
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "delete failed")
 		return
 	}
 	s.writeAudit(c, "channel_delete", strconv.FormatUint(id, 10), "channel deleted")
@@ -869,7 +895,7 @@ func (s *Server) adminTestChannel(c *gin.Context) {
 		return
 	}
 	ch := &relay.Channel{}
-	if err := s.db.First(ch, id).Error; err != nil {
+	if err := s.db.Where("owner_org_id = 0").First(ch, id).Error; err != nil {
 		fail(c, http.StatusNotFound, "channel not found")
 		return
 	}
@@ -1213,6 +1239,10 @@ func (s *Server) adminProbeChannel(c *gin.Context) {
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		fail(c, http.StatusBadRequest, "api_key and base_url required")
+		return
+	}
+	if !relay.SupportsModelProbe(req.Provider) {
+		fail(c, http.StatusBadRequest, "provider does not support model discovery")
 		return
 	}
 	// SSRF（对抗 review）：probe 曾用裸客户端可打内网/metadata 并回显响应。

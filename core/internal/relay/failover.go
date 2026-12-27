@@ -109,7 +109,13 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		if ch.SelectedGroup != "" {
 			inv.GroupName = ch.SelectedGroup
 		}
-		credID, credEnc, prePlain, credOK := r.selectCredentialResolved(ch) // 选 key（0034 Multi-key）
+		if usesExtension(ch) {
+			r.release(o.hold.ID)
+			finish(invocation.StatusUpstreamError, http.StatusBadRequest, "unsupported adapter operation")
+			relayErr(c, http.StatusBadRequest, "unsupported adapter operation")
+			return nil, nil, true
+		}
+		credID, credEnc, prePlain, credOK := r.dispatchCredential(c.Request.Context(), ch, o.key.OrgID, 0, o.model) // 选 key（0034 Multi-key）
 		if !credOK {
 			r.Log.Error("channel has no usable credential", "channel", ch.ID)
 			cursor.fail(ch, 0, false)
@@ -124,7 +130,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			continue
 		}
 		attCtx, attCancel := context.WithDeadline(ctx, budget.deadline)
-		upReq, e := o.build(attCtx, ch, credential)
+		upReq, e := o.build(r.credentialContext(attCtx, ch, credID), ch, credential)
 		if e != nil {
 			attCancel()
 			// build 失败 = 请求不合法，不换渠道：释放 hold + 转译（unsupported→400，其余→500）。
@@ -160,7 +166,8 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		}
 		inv.Attempts = budget.calls
 		var sent bool
-		resp, sent, e = sendOnce(r.clientFor(ch), upReq)
+		resp, sent, e = r.sendChatRequest(ch, nil, o.key.OrgID, credID, o.model, credEnc, upReq)
+		RecordCredentialResponse(ctx, r.DB, ch, credID, o.model, credEnc, resp)
 		if e != nil || resp != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 			rejected := resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408
 			r.settleTokens(ctx, budget.tokens, 0, !sent || rejected)
@@ -223,8 +230,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		r.Log.Warn(o.logLabel+" upstream error", "channel", ch.ID, "status", resp.StatusCode,
 			"disable", disp.DisableChannel, "retryable", disp.Retryable)
 		if disp.DisableChannel {
-			r.noteSuggestDisable(ch.ID, disp.Reason)     // 硬故障 → 禁用建议（B-2，不自动禁）
-			r.noteKeyFailure(credID, ch.ID, disp.Reason) // 多 key：禁 key 而非渠道（0034）
+			r.noteCredentialFailure(c.Request.Context(), ch, credID, disp.Reason)
 		}
 		lastStatus = budget.status
 		resp = nil

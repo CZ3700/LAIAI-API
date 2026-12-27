@@ -377,11 +377,11 @@ func (s *Service) parentVideo(ctx context.Context, t *Task) ([]byte, string, err
 	}
 	client := guardedDownload(allowPrivate, req.Header)
 	defer client.CloseIdleConnections()
-	resp, err := s.openArtifact(req, t, a, client, allowPrivate)
+	resp, err := s.openArtifact(req, t, row.Ordinal, a, client, allowPrivate)
 	if err == nil && (resp.StatusCode == 403 || resp.StatusCode == 404 || resp.StatusCode == 410) {
 		resp.Body.Close()
 		if a, err = s.refreshArtifact(ctx, t, row, a); err == nil {
-			resp, err = s.openArtifact(req, t, a, client, allowPrivate)
+			resp, err = s.openArtifact(req, t, row.Ordinal, a, client, allowPrivate)
 		}
 	}
 	if err != nil {

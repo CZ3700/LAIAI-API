@@ -254,6 +254,10 @@ func (s *Service) HandleContent(c *gin.Context) {
 			taskErr(c, http.StatusNotFound, "no content for this task")
 			return
 		}
+		if !s.acceptsNativeTask(c.Request.Context(), t.OrgID, t.APIKeyID, t.TaskID) {
+			taskErr(c, http.StatusNotFound, "no content for this task")
+			return
+		}
 		s.proxyDirectContent(c, t, guarded)
 		return
 	}
@@ -266,7 +270,10 @@ func (s *Service) HandleContent(c *gin.Context) {
 	if t.ChannelConfigID != 0 {
 		relay.HydrateChannelConfig(s.DB, ch, t.ChannelConfigID)
 	}
-	ch.Provider = t.Provider
+	if !taskTargetMatches(t, ch) {
+		taskErr(c, http.StatusBadGateway, "task target unavailable")
+		return
+	}
 	ad, err := s.taskAdaptor(c.Request.Context(), ch, nil, t.OrgID, t.APIKeyID, t.Model, t.TaskID, true)
 	if err != nil {
 		taskErr(c, http.StatusBadGateway, "provider unavailable")
@@ -287,6 +294,9 @@ func (s *Service) HandleContent(c *gin.Context) {
 	guarded, err = s.downloadClient(ctx, t, guarded)
 	if downloadLimited(c, err) {
 		return
+	}
+	if _, ext := ad.(*extensionTask); !ext {
+		s.guardTaskClient(guarded, ch, t.OrgID, id, t.Model, enc, true)
 	}
 	rc, contentType, err := streamer.StreamResult(c.Request.Context(), guarded, ch, credential, t.ResultRef)
 	if err != nil {

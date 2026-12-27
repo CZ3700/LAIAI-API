@@ -672,6 +672,11 @@ func (s *Service) HandleVendorCallback(c *gin.Context) {
 			fwd = forward.InferVideoForwardFromBaseURL(ch.BaseURL)
 		}
 	}
+	if !s.acceptsNativeTask(c.Request.Context(), t.OrgID, t.APIKeyID, t.TaskID) {
+		s.Wake()
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+		return
+	}
 	ad, aerr := adaptorForTask(t.Provider, fwd)
 	if aerr != nil {
 		s.Wake()

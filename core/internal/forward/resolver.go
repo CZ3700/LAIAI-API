@@ -3,6 +3,8 @@ package forward
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -611,4 +613,37 @@ func InferVideoForwardFromBaseURL(baseURL string) *ResolvedForward {
 	default:
 		return nil
 	}
+}
+
+// AdapterKey is the complete identity of a signed extension. An operation is
+// never inferred from an inbound URL or from a model name.
+type AdapterKey struct {
+	Provider  string `json:"provider"`
+	Version   string `json:"adapterVersion"`
+	Operation string `json:"operation"`
+}
+
+type AdapterSelection struct {
+	Key                             AdapterKey
+	Digest                          string
+	PreviousVersion, PreviousDigest string
+	RolloutBPS                      int
+}
+
+// ResolveAdapter selects only an immutable version. It cannot build, send or
+// authorize a request. Bindings that have no matching previous rollout fail
+// closed outside their cohort.
+func (r *Resolver) ResolveAdapter(orgID uint64, binding AdapterSelection) (AdapterKey, string, error) {
+	key, digest := binding.Key, binding.Digest
+	if orgID == 0 || binding.RolloutBPS < 1 || binding.RolloutBPS > 10000 {
+		return AdapterKey{}, "", ErrMapping
+	}
+	h := sha256.Sum256([]byte(fmt.Sprintf("%s/%d", key.Provider, orgID)))
+	if int(binary.BigEndian.Uint32(h[:4])%10000) >= binding.RolloutBPS {
+		key.Version, digest = binding.PreviousVersion, binding.PreviousDigest
+	}
+	if key.Provider == "" || key.Version == "" || key.Operation == "" || len(digest) != 64 {
+		return AdapterKey{}, "", ErrMapping
+	}
+	return key, digest, nil
 }

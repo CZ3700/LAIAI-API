@@ -458,6 +458,9 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 		if err != nil {
 			return err
 		}
+		if !unmanagedChannelTargets(tx, primary, subs) {
+			return relay.ErrCredentialUnavailable
+		}
 		if primary != nil {
 			ch.BaseURL = cmp.Or(ch.BaseURL, primary.BaseURL)
 			ch.CredentialEnc = cmp.Or(ch.CredentialEnc, primary.APIKeyEnc)
@@ -492,6 +495,10 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 		}
 		return s.patchChannelRelations(tx, &ch, channelPatch{groups: effGroups, models: canonicalModels, mapping: req.ModelMapping, forward: req.ModelForwardRules, billing: req.ModelBillingRules, subs: subs})
 	}); err != nil {
+		if errors.Is(err, relay.ErrCredentialUnavailable) {
+			fail(c, http.StatusConflict, "managed credential cannot be copied")
+			return
+		}
 		if errors.Is(err, errRuleConflict) {
 			fail(c, http.StatusConflict, err.Error())
 			return
@@ -518,7 +525,7 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		return
 	}
 	var ch relay.Channel
-	if err := s.db.WithContext(c.Request.Context()).Where("id = ?", id).First(&ch).Error; err != nil {
+	if err := s.db.WithContext(c.Request.Context()).Where("id = ? AND owner_org_id = 0", id).First(&ch).Error; err != nil {
 		fail(c, http.StatusNotFound, "channel not found")
 		return
 	}
@@ -551,6 +558,7 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		return
 	}
 
+	unmanaged := s.credentialLeases.AllowsUnmanagedAccess(c.Request.Context(), id, 0)
 	updates := map[string]any{}
 	if req.Remark != nil {
 		updates["remark"] = *req.Remark
@@ -566,6 +574,10 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		updates["base_url"] = strings.TrimSpace(*req.BaseURL)
 	}
 	if req.APIKey != nil && strings.TrimSpace(*req.APIKey) != "" && !strings.HasPrefix(*req.APIKey, "••••") {
+		if !unmanaged {
+			fail(c, http.StatusConflict, "use credential rotation")
+			return
+		}
 		if s.keyring == nil {
 			fail(c, http.StatusServiceUnavailable, "keyring unavailable")
 			return
@@ -670,6 +682,13 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=?", id).First(&ch).Error; err != nil {
 			return err
 		}
+		if ch.OwnerOrgID != 0 {
+			return gorm.ErrRecordNotFound
+		}
+		unmanaged = relay.NewCredentialManager(tx, nil).AllowsUnmanagedAccess(ctx, id, 0)
+		if _, changed := updates["credential_enc"]; changed && !unmanaged {
+			return relay.ErrCredentialUnavailable
+		}
 		enabling := req.Status != nil && *req.Status == 1 && ch.Status != 1
 		patch := channelPatch{groups: updatedGroups, models: canonicalModels}
 		if req.ModelMapping != nil {
@@ -703,6 +722,9 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 			primary, subs, err := loadChannelTargets(tx, preset, cfg)
 			if err != nil {
 				return err
+			}
+			if !unmanaged || !unmanagedChannelTargets(tx, primary, subs) {
+				return relay.ErrCredentialUnavailable
 			}
 			if hasSubs {
 				patch.subs = subs
@@ -773,6 +795,10 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		}
 		return nil
 	}); err != nil {
+		if errors.Is(err, relay.ErrCredentialUnavailable) {
+			fail(c, http.StatusConflict, "managed credential cannot be copied")
+			return
+		}
 		if errors.Is(err, errRuleConflict) {
 			fail(c, http.StatusConflict, err.Error())
 			return
@@ -827,6 +853,13 @@ func (s *Server) v1DeleteChannel(c *gin.Context) {
 		return
 	}
 	if err := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		var ch relay.Channel
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").Where("id = ? AND owner_org_id = 0", id).Take(&ch).Error; err != nil {
+			return err
+		}
+		if err := relay.EraseCredentialLeases(tx, relay.CredentialTarget{ChannelID: id}); err != nil {
+			return err
+		}
 		if err := tx.Where("channel_id = ?", id).Delete(&relay.ChannelCredential{}).Error; err != nil {
 			return err
 		}
@@ -839,7 +872,7 @@ func (s *Server) v1DeleteChannel(c *gin.Context) {
 		if err := tx.Where("channel_id = ?", id).Delete(&ChannelSubTargetRow{}).Error; err != nil && !isMissingSchemaErr(err) {
 			return err
 		}
-		if err := tx.Delete(&relay.Channel{}, id).Error; err != nil {
+		if err := tx.Where("owner_org_id = 0").Delete(&relay.Channel{}, id).Error; err != nil {
 			return err
 		}
 		return updateSettingJSON(tx, v1SettingChannelMeta, map[uint64]v1ChannelMeta{}, func(m *map[uint64]v1ChannelMeta) error {
@@ -847,6 +880,14 @@ func (s *Server) v1DeleteChannel(c *gin.Context) {
 			return nil
 		})
 	}); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			fail(c, http.StatusNotFound, "channel not found")
+			return
+		}
+		if errors.Is(err, relay.ErrCredentialReferenced) {
+			fail(c, http.StatusConflict, "detach references to the managed configuration first")
+			return
+		}
 		s.Log().Error("delete channel", "channel", id, "err", err)
 		fail(c, http.StatusInternalServerError, "delete channel failed")
 		return
@@ -1324,6 +1365,10 @@ func (s *Server) v1UpdateChannelConfig(c *gin.Context) {
 		}
 	}
 	if err := updateChannelConfig(s.db.WithContext(ctx), id, updates); err != nil {
+		if errors.Is(err, relay.ErrCredentialUnavailable) {
+			fail(c, http.StatusConflict, "use credential rotation")
+			return
+		}
 		fail(c, http.StatusInternalServerError, "update channel config failed")
 		return
 	}
@@ -1344,6 +1389,15 @@ func (s *Server) v1UpdateChannelConfig(c *gin.Context) {
 // and historical JSON cannot resurrect a removed relationship.
 func updateChannelConfig(db *gorm.DB, id uint64, up map[string]any) error {
 	return db.Transaction(func(tx *gorm.DB) error {
+		mgr := relay.NewCredentialManager(tx, nil)
+		if _, changed := up["api_key_enc"]; changed {
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").Take(&channelConfigRow{}, id).Error; err != nil {
+				return err
+			}
+			if !mgr.AllowsUnmanagedAccess(tx.Statement.Context, 0, id) {
+				return relay.ErrCredentialUnavailable
+			}
+		}
 		res := tx.Model(&channelConfigRow{}).Where("id=?", id).Updates(up)
 		if res.Error != nil {
 			return res.Error
@@ -1368,7 +1422,20 @@ func updateChannelConfig(db *gorm.DB, id uint64, up map[string]any) error {
 		if len(fields) == 0 {
 			return nil
 		}
-		return tx.Model(&relay.Channel{}).Where("preset_id=? AND (raw_provider_type IS NULL OR raw_provider_type<>?)", id, "high_availability_group").Updates(fields).Error
+		parents := tx.Model(&relay.Channel{}).Where("owner_org_id=0 AND preset_id=? AND (raw_provider_type IS NULL OR raw_provider_type<>?)", id, "high_availability_group")
+		if _, changed := fields["credential_enc"]; changed {
+			var ids []uint64
+			if err := parents.Session(&gorm.Session{}).Clauses(clause.Locking{Strength: "UPDATE"}).Order("id").Pluck("id", &ids).Error; err != nil {
+				return err
+			}
+			for _, cid := range ids {
+				if !mgr.AllowsUnmanagedAccess(tx.Statement.Context, cid, id) {
+					return relay.ErrCredentialUnavailable
+				}
+			}
+			parents = parents.Where("id IN ?", ids)
+		}
+		return parents.Updates(fields).Error
 	})
 }
 
@@ -1378,13 +1445,25 @@ func (s *Server) v1DeleteChannelConfig(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	res := s.db.WithContext(ctx).Delete(&channelConfigRow{}, id)
-	if res.Error != nil {
-		fail(c, http.StatusInternalServerError, "delete channel config failed")
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := relay.EraseCredentialLeases(tx, relay.CredentialTarget{ConfigID: id}); err != nil {
+			return err
+		}
+		res := tx.Delete(&channelConfigRow{}, id)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		fail(c, http.StatusNotFound, "channel config not found")
 		return
 	}
-	if res.RowsAffected == 0 {
-		fail(c, http.StatusNotFound, "channel config not found")
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "delete channel config failed")
 		return
 	}
 	_ = s.db.WithContext(ctx).Where("config_id = ?", id).Delete(&channelConfigSyncLogRow{}).Error

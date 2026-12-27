@@ -81,6 +81,7 @@ type routedCandidate struct {
 }
 
 type routeSnapshot struct {
+	extensions               *ExtensionSnapshot
 	revision, accessRevision uint64
 	catalog                  routeCatalog
 	channels                 []Channel

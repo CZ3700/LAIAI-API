@@ -17,3 +17,4 @@
 0017_media_workflow_pg
 0018_media_assets_pg
 0019_attempts_pg
+0020_adapter_drivers_pg

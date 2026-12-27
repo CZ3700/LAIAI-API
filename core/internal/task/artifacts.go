@@ -166,7 +166,7 @@ func (s *Service) resolveArtifact(ctx context.Context, t *Task, a *Artifact, all
 			}
 			defer slot.Close()
 			slot.sent = true
-			a.URL, err = impl.FetchResultURL(slot.Context, s.Client, ch, credential, a.Ref)
+			a.URL, err = impl.FetchResultURL(slot.Context, s.credentialClient(ch, t.OrgID, credID, t.dispatchModel(), enc), ch, credential, a.Ref)
 			slot.outcome(nil, err)
 			if err != nil {
 				return false
