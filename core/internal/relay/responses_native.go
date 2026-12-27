@@ -117,6 +117,9 @@ func hasResponseError(v json.RawMessage) bool {
 }
 
 func (res *nativeResponse) validate(env *protocolEnvelope) error {
+	if env.prewarm && res.Status != "completed" {
+		return errStreamReadFail
+	}
 	if res.Incomplete != nil && res.Status != "incomplete" {
 		return errStreamReadFail
 	}
@@ -326,6 +329,15 @@ func (a *nativeResponsesAdapter) event(ctx context.Context, s *nativeStream, nam
 	if err != nil {
 		return "", nil, err
 	}
+	// A non-generating turn cannot emit any model content, even before
+	// the terminal snapshot. Reject it before writing a downstream delta.
+	if a.env.prewarm {
+		switch ev.Type {
+		case "response.created", "response.in_progress", "response.queued", "response.completed":
+		default:
+			return "", nil, errStreamReadFail
+		}
+	}
 	if err := s.validateMessage(ev); err != nil {
 		return "", nil, err
 	}
@@ -336,6 +348,12 @@ func (a *nativeResponsesAdapter) event(ctx context.Context, s *nativeStream, nam
 		var response nativeResponse
 		if json.Unmarshal(ev.Response, &response) != nil || s.identify(response.ID) != nil {
 			return "", nil, errStreamReadFail
+		}
+		if a.env.prewarm && ev.Type != "response.completed" {
+			u, err := response.usage()
+			if err != nil || u.PromptTokens != 0 || u.CompletionTokens != 0 || len(response.Output) > 0 {
+				return "", nil, errStreamReadFail
+			}
 		}
 		if ev.Type == "response.completed" || ev.Type == "response.incomplete" {
 			if response.Status != strings.TrimPrefix(ev.Type, "response.") {

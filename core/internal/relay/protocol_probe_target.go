@@ -63,7 +63,15 @@ func newProbeTarget(ch *Channel, p ProtocolProfile, mode string) (*probeTarget, 
 		switch name {
 		case "text", "tools":
 		case "compaction":
-			if op != ModeResponsesCompact {
+			if op != ModeResponsesCompact && op != ModeResponses && op != ModeResponsesWS {
+				return nil, ErrProbeTarget
+			}
+		case "image", "image_detail", "include", "tool_output_parts", "text.verbosity", "prompt_cache_key", "tools.namespace", "ext.client_metadata", "item.compaction_trigger", "context_management", "compact_threshold":
+			if op != ModeResponses && op != ModeResponsesWS || level != levelNative {
+				return nil, ErrProbeTarget
+			}
+		case "stream_options":
+			if op != ModeResponses || level != levelNative {
 				return nil, ErrProbeTarget
 			}
 		case "stream":
@@ -97,9 +105,11 @@ func newProbeTarget(ch *Channel, p ProtocolProfile, mode string) (*probeTarget, 
 }
 
 type probeVector struct {
+	obfuscate bool
 	challenge string
 	feature   string
 	stream    string
+	window    []json.RawMessage
 }
 
 func (v probeVector) request(p ProtocolProfile) map[string]any {
@@ -119,11 +129,15 @@ func (v probeVector) request(p ProtocolProfile) map[string]any {
 		"required": []string{"challenge"}, "additionalProperties": false,
 	}
 	switch v.feature {
-	case "tools", "parallel_tool_calls":
+	case "tools", "tools.namespace", "parallel_tool_calls":
 		m["instructions"] = "Call protocol_check with the supplied synthetic challenge."
 		m["tools"] = []any{map[string]any{"type": "function", "name": "protocol_check", "parameters": schema, "strict": true}}
 		if p.Operation != ModeResponsesCompact {
 			m["tool_choice"] = map[string]any{"type": "function", "name": "protocol_check"}
+		}
+		if v.feature == "tools.namespace" {
+			m["tools"] = []any{map[string]any{"type": "namespace", "name": probeNamespace, "description": "Synthetic tool group", "tools": m["tools"]}}
+			m["tool_choice"] = "required"
 		}
 		if v.feature == "parallel_tool_calls" {
 			m["parallel_tool_calls"] = true
@@ -162,6 +176,8 @@ func (v probeVector) request(p ProtocolProfile) map[string]any {
 	case "prewarm":
 		m["generate"] = false
 		m["input"] = []any{}
+	default:
+		v.nativeFeatures(m)
 	}
 	return m
 }
@@ -227,6 +243,13 @@ func (t *probeTarget) fetch(req *http.Request, stream bool) ([]byte, error) {
 
 func (t *probeTarget) check(ctx context.Context, credential, feature string) error {
 	v := probeVector{feature: feature, challenge: "probe_" + newRequestID()}
+	if feature == "compaction" && t.profile.Operation != ModeResponsesCompact {
+		window, err := t.compactWindow(ctx, credential, v)
+		if err != nil {
+			return err
+		}
+		v.window = window
+	}
 	if t.profile.Operation == ModeResponsesWS {
 		return t.checkSocket(ctx, credential, v)
 	}
@@ -234,14 +257,31 @@ func (t *probeTarget) check(ctx context.Context, credential, feature string) err
 	if err != nil {
 		return err
 	}
-	raw, err := t.fetch(req, feature == "stream")
+	stream := feature == "stream" || feature == "stream_options"
+	raw, err := t.fetch(req, stream)
 	if err != nil {
 		return err
 	}
 	if t.chat {
 		return v.verifyChat(raw)
 	}
-	if feature == "stream" {
+	if stream {
+		if err := t.verifyStream(ctx, v, raw); err != nil {
+			return err
+		}
+		if feature != "stream_options" {
+			return nil
+		}
+		v.obfuscate = true
+		v.challenge = "probe_" + newRequestID()
+		next, err := t.build(ctx, credential, v.request(t.profile))
+		if err != nil {
+			return err
+		}
+		raw, err = t.fetch(next, true)
+		if err != nil {
+			return err
+		}
 		return t.verifyStream(ctx, v, raw)
 	}
 	if feature == "store" || feature == "background" || feature == "previous_response_id" {

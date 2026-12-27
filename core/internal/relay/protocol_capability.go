@@ -53,7 +53,7 @@ const (
 	levelConverted       = "converted"
 	levelUnsupported     = "unsupported"
 	levelUnknown         = "unknown"
-	protocolProbeVersion = "relay-synthetic-v2"
+	protocolProbeVersion = "relay-synthetic-v3"
 )
 
 // ProtocolPolicy only narrows a verified configuration. Store is always opt-in

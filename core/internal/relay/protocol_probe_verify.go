@@ -9,6 +9,17 @@ import (
 )
 
 type probeResult struct {
+	messages           int
+	encrypted, compact bool
+	CacheKey           string            `json:"prompt_cache_key"`
+	ClientMetadata     map[string]string `json:"client_metadata"`
+	Text               struct {
+		Verbosity string `json:"verbosity"`
+	} `json:"text"`
+	Context []struct {
+		Kind      string `json:"type"`
+		Threshold *int   `json:"compact_threshold"`
+	} `json:"context_management"`
 	Metadata    map[string]string `json:"metadata"`
 	ServiceTier string            `json:"service_tier"`
 	Reasoning   struct {
@@ -26,14 +37,35 @@ func (v probeVector) matchesJSON(text string) bool {
 func (v probeVector) verify(text string, calls, hosted int, proof *probeResult) error {
 	passed := strings.TrimSpace(text) == v.challenge
 	switch v.feature {
-	case "tools":
+	case "tools", "tools.custom", "tools.namespace":
 		passed = calls == 1
 	case "parallel_tool_calls":
 		passed = calls == 2 && proof.Parallel
 	case "tools.web_search", "tools.web_search_preview":
 		passed = passed && hosted > 0
-	case "tools.custom":
-		passed = calls == 1
+	case "image", "image_detail":
+		passed = strings.TrimSpace(text) == probeImageBits(v.challenge)
+	case "include":
+		passed = passed && proof.encrypted
+	case "prompt_cache_key":
+		passed = passed && proof.CacheKey == v.challenge
+	case "ext.client_metadata":
+		passed = passed && proof.ClientMetadata["challenge"] == v.challenge
+	case "text.verbosity":
+		passed = passed && proof.Text.Verbosity == "low"
+	case "item.compaction_trigger":
+		passed = proof.compact
+	case "context_management", "compact_threshold":
+		passed = len(proof.Context) == 1 && proof.Context[0].Kind == "compaction"
+		if v.feature == "compact_threshold" {
+			passed = passed && proof.Context[0].Threshold != nil && *proof.Context[0].Threshold == probeThreshold && proof.compact
+		} else {
+			passed = passed && strings.TrimSpace(text) == v.challenge
+		}
+	case "compaction":
+		// Replay proves acceptance of the exact opaque window and a valid
+		// assistant response. The independent text probe proves generation.
+		passed = len(v.window) > 0 && proof.messages > 0
 	case "metadata":
 		passed = passed && proof.Metadata["challenge"] == v.challenge
 	case "json_schema":
@@ -45,7 +77,7 @@ func (v probeVector) verify(text string, calls, hosted int, proof *probeResult) 
 	case "reasoning":
 		passed = passed && proof.Reasoning.Effort == "low" && proof.Reasoning.Summary == "auto"
 	}
-	if !passed {
+	if !passed || calls != 0 && v.feature != "tools" && v.feature != "tools.custom" && v.feature != "tools.namespace" && v.feature != "parallel_tool_calls" {
 		return ErrProbeFailed
 	}
 	return nil
@@ -84,6 +116,7 @@ func (v probeVector) verifyResponse(raw []byte, op RelayMode) error {
 		}
 		switch item.Kind {
 		case "message":
+			proof.messages++
 			parts, err := item.messageParts()
 			if err != nil {
 				return err
@@ -94,30 +127,68 @@ func (v probeVector) verifyResponse(raw []byte, op RelayMode) error {
 				}
 				text.WriteString(*part.Text)
 			}
-		case "function_call":
-			if item.Name != "protocol_check" || !v.matchesJSON(item.Arguments) {
-				return ErrProbeFailed
+		case "function_call", "custom_tool_call":
+			if err := v.verifyCall(rawItem, &item); err != nil {
+				return err
 			}
 			calls++
 		case "web_search_call":
-			if item.Status != "completed" || item.ID == "" {
+			if v.feature != "tools.web_search" && v.feature != "tools.web_search_preview" || item.Status != "completed" || item.ID == "" {
 				return ErrProbeFailed
 			}
 			hosted++
-		case "custom_tool_call":
-			var call struct {
-				Input string `json:"input"`
+		case "reasoning", "compaction":
+			var encrypted struct {
+				Data string `json:"encrypted_content"`
 			}
-			if item.Name != "protocol_check" || item.CallID == "" || json.Unmarshal(rawItem, &call) != nil || call.Input != v.challenge {
+			if json.Unmarshal(rawItem, &encrypted) != nil {
 				return ErrProbeFailed
 			}
-			calls++
-		case "reasoning":
+			present := strings.TrimSpace(encrypted.Data) != ""
+			if item.Kind == "reasoning" {
+				proof.encrypted = proof.encrypted || present
+			} else {
+				if !present || v.feature != "item.compaction_trigger" && v.feature != "context_management" && v.feature != "compact_threshold" {
+					return ErrProbeFailed
+				}
+				proof.compact = true
+			}
 		default:
 			return ErrProbeFailed
 		}
 	}
 	return v.verify(text.String(), calls, hosted, &proof)
+}
+
+func (v probeVector) verifyCall(raw json.RawMessage, item *responseItem) error {
+	if item.ID == "" || item.Name != "protocol_check" || !item.validToolIdentity() {
+		return ErrProbeFailed
+	}
+	var meta struct {
+		Namespace string `json:"namespace"`
+	}
+	if json.Unmarshal(raw, &meta) != nil {
+		return ErrProbeFailed
+	}
+	if v.feature == "tools.custom" {
+		input, err := customToolInput(item.Input)
+		if err != nil || item.Kind != "custom_tool_call" || meta.Namespace != "" || input != v.challenge {
+			return ErrProbeFailed
+		}
+		return nil
+	}
+	namespace := ""
+	switch v.feature {
+	case "tools.namespace":
+		namespace = probeNamespace
+	case "tools", "parallel_tool_calls":
+	default:
+		return ErrProbeFailed
+	}
+	if item.Kind != "function_call" || meta.Namespace != namespace || !v.matchesJSON(item.Arguments) {
+		return ErrProbeFailed
+	}
+	return nil
 }
 
 // The probe is bounded in bytes and time. Reject unterminated frames, trailing
@@ -160,6 +231,14 @@ func (t *probeTarget) verifyStream(ctx context.Context, v probeVector, raw []byt
 		}
 		if event == "response.output_text.delta" {
 			delta = true
+			if v.feature == "stream_options" {
+				var frame struct {
+					Obfuscation string `json:"obfuscation"`
+				}
+				if json.Unmarshal(payload, &frame) != nil || (frame.Obfuscation != "") != v.obfuscate {
+					return ErrProbeFailed
+				}
+			}
 		}
 		if stream.terminal {
 			var ev nativeEvent
