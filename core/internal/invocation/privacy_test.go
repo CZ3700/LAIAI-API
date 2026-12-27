@@ -72,3 +72,16 @@ func TestArchivedDebugDataExpiresBeforeUsage(t *testing.T) {
 		t.Fatal("expiry must also apply to cold storage, retaining token counts")
 	}
 }
+
+func TestE08VendorRequestID(t *testing.T) {
+	for _, id := range []string{"up-req-42", "req_01JAWXQF3H4N2", "cgt-20261214-001", "12345678-1234-1234-1234-123456789abc", "01JAWXQF3H4N20GNYR04MXAV0B", "5379981123"} {
+		if got := DiagnosticRequestID(id); got != id {
+			t.Errorf("lost vendor reference %q", id)
+		}
+	}
+	for _, id := range []string{"arbitrary-text", "https://example.invalid/p?sig=private", "req_a?token=private", "Bearer private", "sk-untrusted-key", "req_" + strings.Repeat("a", 252)} {
+		if got := DiagnosticRequestID(id); got != "" {
+			t.Error("unexpected vendor metadata retained")
+		}
+	}
+}

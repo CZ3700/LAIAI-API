@@ -2068,7 +2068,8 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 
 	ext := s.loadV1ModelExtMap()[targetModel]
 	var binding pricing.ModelRuleBinding
-	_ = s.readOnly().WithContext(ctx).Where("model = ?", targetModel).First(&binding).Error
+	_ = s.db.WithContext(ctx).Where("model = ?", targetModel).First(&binding).Error
+	captureEnabled := binding.IsActive == 1 && binding.EnableLogContent == 1
 	targetMid := cmp.Or(binding.Mid, ext.Mid, rawInputModel)
 	upstreamModel := resolveChannelUpstreamModelWithMeta(meta, &chCopy, activeSubID, targetModel, targetMid)
 
@@ -2304,7 +2305,7 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 			"_upstream_status": 0,
 			"_upstream_error":  gin.H{"connection_error": doErr.Error()},
 		})
-		probeContent := buildProbeInvocationContent(binding.EnableLogContent == 1, reqJSON, bodyBytes, errJSON, usage, false, billDetail)
+		probeContent := buildProbeInvocationContent(captureEnabled, reqJSON, bodyBytes, errJSON, usage, false, billDetail)
 		invID, logID := s.recordProbeInvocation(c, &chCopy, activeSubID, targetModel, typeName, scenario, authKind, resolvedFwd, billPID, costUSD, usage, usageSrc, 0, scenario == "stream", 1, int(frtMs), int(latency), "", "probe_network_error", false, probeContent)
 		traceSteps = append(traceSteps, gin.H{
 			"step":   6,
@@ -2475,7 +2476,7 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 	}
 	reqJSON, _ := json.Marshal(payload)
 	respJSON, _ := json.Marshal(parsedResp)
-	probeContent := buildProbeInvocationContent(binding.EnableLogContent == 1, reqJSON, bodyBytes, respJSON, usage, okResp, billDetail)
+	probeContent := buildProbeInvocationContent(captureEnabled, reqJSON, bodyBytes, respJSON, usage, okResp, billDetail)
 	invID, logID := s.recordProbeInvocation(
 		c, &chCopy, activeSubID, targetModel, typeName, scenario, authKind, resolvedFwd,
 		billPID, costUSD, usage, usageSrc, resp.StatusCode, isStreamResp,
@@ -3157,7 +3158,7 @@ func (s *Server) recordProbeInvocation(
 		UsageSource:       usageSrc,
 		FRTMs:             frtMs,
 		DurationMs:        durationMs,
-		UpstreamRequestID: truncateRunes(upstreamReqID, 128),
+		UpstreamRequestID: invocation.DiagnosticRequestID(upstreamReqID),
 		ErrorBrief:        truncateRunes(errBrief, 200),
 		FinishReason:      "channel_probe",
 		Protocol:          protocolForProbeScenario(scenario, authKind, fwd),
@@ -3172,22 +3173,25 @@ func (s *Server) recordProbeInvocation(
 		ChannelConfigID:   cfgID,
 		CreatedAt:         s.now().UTC(),
 	}
-	if err := s.db.WithContext(c.Request.Context()).Create(&inv).Error; err != nil {
-		s.Log().Warn("record probe invocation failed", "model", modelName, "err", err)
-		return 0, ""
-	}
+	// Publish metadata and sealed content in one row, just like the relay.
+	// A second write after a successful clear could resurrect a probe body.
 	if content != nil {
-		if content.RequestContent != "" || content.UpstreamReqContent != "" {
-			content.RequestContent = invocation.SealDiagnostic(s.keyring, inv.OrgID, inv.RequestID, "request", content.RequestContent, inv.CreatedAt)
-			content.UpstreamReqContent = invocation.SealDiagnostic(s.keyring, inv.OrgID, inv.RequestID, "upstream", content.UpstreamReqContent, inv.CreatedAt)
-			content.ResponseContent = invocation.SealDiagnostic(s.keyring, inv.OrgID, inv.RequestID, "response", content.ResponseContent, inv.CreatedAt)
+		inv.BillingDetail = content.BillingDetail
+		inv.ResponseContent = invocation.ExtractUsageJSON(content.ResponseContent, false)
+	}
+	err := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		if content != nil && (content.RequestContent != "" || content.UpstreamReqContent != "") && relay.DiagnosticCaptureEnabled(tx, modelName) {
+			inv.RequestContent = invocation.SealDiagnostic(s.keyring, inv.OrgID, inv.RequestID, "request", content.RequestContent, inv.CreatedAt)
+			inv.UpstreamReqContent = invocation.SealDiagnostic(s.keyring, inv.OrgID, inv.RequestID, "upstream", content.UpstreamReqContent, inv.CreatedAt)
+			if sealed := invocation.SealDiagnostic(s.keyring, inv.OrgID, inv.RequestID, "response", content.ResponseContent, inv.CreatedAt); sealed != "" {
+				inv.ResponseContent = sealed
+			}
 		}
-		content.InvocationID = inv.ID
-		content.RequestID = inv.RequestID
-		content.CreatedAt = inv.CreatedAt
-		if cerr := invocation.SaveInvocationContent(c.Request.Context(), s.db, content); cerr != nil {
-			s.Log().Warn("save probe invocation content failed", "model", modelName, "err", cerr)
-		}
+		return tx.Create(&inv).Error
+	})
+	if err != nil {
+		s.Log().Warn("record probe invocation failed", "model", modelName)
+		return 0, ""
 	}
 	return inv.ID, inv.RequestID
 }

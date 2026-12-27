@@ -1063,61 +1063,18 @@ func (s *Server) v1LogDetail(c *gin.Context) {
 	if !ok {
 		return
 	}
-	isStaff := s.callerIsSupportOrAbove(c)
+	rank := identity.RoleRank(s.callerRole(c))
+	isStaff := rank >= identity.RoleRank(identity.PlatRoleSupport)
 	if !isStaff && callerOrgID == 0 {
 		fail(c, http.StatusUnauthorized, "session required")
 		return
 	}
-	var inv invocation.Invocation
-	var archivedAt *time.Time
-	isArchived := false
-	ctx := c.Request.Context()
-	rdb := s.readOnly().WithContext(ctx)
-	hotQ := invocation.HotTable(rdb).Where("id = ?", id)
-	if !isStaff {
-		hotQ = hotQ.Where("org_id = ?", callerOrgID)
+	detail, found := s.readLogDetail(c, id, callerOrgID, rank)
+	if !found {
+		fail(c, http.StatusNotFound, "log not found")
+		return
 	}
-	if err := hotQ.First(&inv).Error; err != nil {
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			fail(c, http.StatusNotFound, "log not found")
-			return
-		}
-		var ar invocation.InvocationArchive
-		archQ := invocation.ArchiveTable(rdb).Where("id = ?", id)
-		if !isStaff {
-			archQ = archQ.Where("org_id = ?", callerOrgID)
-		}
-		if aerr := archQ.First(&ar).Error; aerr != nil {
-			fail(c, http.StatusNotFound, "log not found")
-			return
-		}
-		isArchived = true
-		if !ar.ArchivedAt.IsZero() {
-			ts := ar.ArchivedAt
-			archivedAt = &ts
-		}
-		inv = invocation.Invocation{
-			ID: ar.ID, OrgID: ar.OrgID, UserID: ar.UserID, APIKeyID: ar.APIKeyID,
-			RequestID: ar.RequestID, Model: ar.Model, Modality: ar.Modality,
-			ChannelID: ar.ChannelID, Provider: ar.Provider, Status: ar.Status,
-			StatusCode: ar.StatusCode, IsStream: ar.IsStream, Attempts: ar.Attempts,
-			PromptTokens: ar.PromptTokens, CompletionTokens: ar.CompletionTokens,
-			CostUSD: ar.CostUSD, UsageSource: ar.UsageSource, FRTMs: ar.FRTMs,
-			DurationMs: ar.DurationMs, UpstreamRequestID: ar.UpstreamRequestID,
-			ErrorBrief: ar.ErrorBrief, FinishReason: ar.FinishReason, Protocol: ar.Protocol,
-			CachedTokens: ar.CachedTokens, ReasoningTokens: ar.ReasoningTokens,
-			UpstreamErrorCode: ar.UpstreamErrorCode, ClientIP: ar.ClientIP,
-			UserAgent: ar.UserAgent, Referer: ar.Referer,
-			ForwardRuleEID: ar.ForwardRuleEID, BillingRulePID: ar.BillingRulePID,
-			UpstreamCostRatio: ar.UpstreamCostRatio, GroupName: ar.GroupName,
-			ChannelConfigID: ar.ChannelConfigID, Endpoint: ar.Endpoint,
-			UpstreamURL: ar.UpstreamURL, ActionType: ar.ActionType,
-			ModelMID: ar.ModelMID, ChannelYID: ar.ChannelYID, ChannelGroupAID: ar.ChannelGroupAID,
-			RequestContent: ar.RequestContent, ResponseContent: ar.ResponseContent,
-			UpstreamReqContent: ar.UpstreamReqContent, BillingDetail: ar.BillingDetail,
-			CreatedAt: ar.CreatedAt,
-		}
-	}
+	inv := detail.Invocation
 	if isStaff {
 		s.writeAudit(c, "invocation_detail_read", strconv.FormatUint(inv.ID, 10), "viewed log metadata "+inv.RequestID)
 	}
@@ -1126,44 +1083,24 @@ func (s *Server) v1LogDetail(c *gin.Context) {
 	out["client_ip"] = inv.ClientIP
 	out["user_agent"] = inv.UserAgent
 	out["upstream_error_code"] = inv.UpstreamErrorCode
-	out["is_archived"] = isArchived
-	if archivedAt != nil {
-		out["archived_at"] = archivedAt
+	out["is_archived"] = detail.archived
+	if detail.ArchivedAt != nil {
+		out["archived_at"] = detail.ArchivedAt
 	}
 	if isStaff && inv.UpstreamURL != "" {
 		out["upstream_url"] = inv.UpstreamURL
 	}
-	reqContent := inv.RequestContent
+	if inv.RequestContent != "" {
+		out["request_content"] = inv.RequestContent
+	}
+	if inv.BillingDetail != "" {
+		out["billing_detail"] = inv.BillingDetail
+	}
+	if inv.UpstreamReqContent != "" {
+		out["upstream_req_content"] = inv.UpstreamReqContent
+	}
 	respContent := inv.ResponseContent
-	upReqContent := inv.UpstreamReqContent
-	billingDetail := inv.BillingDetail
-	if reqContent == "" || respContent == "" || billingDetail == "" || (s.callerIsAdmin(c) && upReqContent == "") {
-		if content, _ := invocation.LoadInvocationContent(ctx, rdb, inv.ID); content != nil && content.RequestID == inv.RequestID {
-			if reqContent == "" {
-				reqContent = content.RequestContent
-			}
-			if respContent == "" {
-				respContent = content.ResponseContent
-			}
-			if billingDetail == "" {
-				billingDetail = content.BillingDetail
-			}
-			if upReqContent == "" {
-				upReqContent = content.UpstreamReqContent
-			}
-		}
-	}
-	reqContent, upReqContent, respContent = s.readDiagnostics(c, &inv, reqContent, upReqContent, respContent)
-	if reqContent != "" {
-		out["request_content"] = reqContent
-	}
-	if billingDetail != "" {
-		out["billing_detail"] = billingDetail
-	}
-	if s.callerIsAdmin(c) && upReqContent != "" {
-		out["upstream_req_content"] = upReqContent
-	}
-	isSuperAdmin := s.callerIsSuperAdmin(c)
+	isSuperAdmin := rank >= identity.RoleRank(identity.PlatRoleSuperadmin)
 	fallbackUsage := buildInvocationUsageFallbackJSON(inv)
 	usageContent := invocation.ExtractUsageJSON(respContent, false)
 	if usageContent == "" {
@@ -1432,8 +1369,7 @@ func extractHTTPURLsFromJSON(raw string) []string {
 		}
 		switch x := v.(type) {
 		case string:
-			u := strings.TrimSpace(x)
-			if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
+			if u := invocation.DiagnosticURL(strings.TrimSpace(x)); u != "" {
 				if _, dup := seen[u]; !dup {
 					seen[u] = struct{}{}
 					out = append(out, u)
@@ -1453,32 +1389,8 @@ func extractHTTPURLsFromJSON(raw string) []string {
 	return out
 }
 
-func (s *Server) formatInvocationRowsForTaskLogs(c *gin.Context, rows []invocation.Invocation, isAdmin bool) []gin.H {
-	base := s.formatInvocationRowsForV1(c, rows, isAdmin)
-	mediaIDs := make([]uint64, 0)
-	for _, inv := range rows {
-		if inv.Modality == "image" || inv.Modality == "video" {
-			mediaIDs = append(mediaIDs, inv.ID)
-		}
-	}
-	previewMap := map[uint64][]string{}
-	if len(mediaIDs) > 0 {
-		var contents []struct {
-			InvocationID    uint64 `gorm:"column:invocation_id"`
-			ResponseContent string `gorm:"column:response_content"`
-		}
-		if err := s.readOnly().WithContext(c.Request.Context()).
-			Table("invocation_contents").
-			Select("invocation_id, response_content").
-			Where("invocation_id IN ?", mediaIDs).
-			Find(&contents).Error; err == nil {
-			for _, ct := range contents {
-				if urls := extractHTTPURLsFromJSON(ct.ResponseContent); len(urls) > 0 {
-					previewMap[ct.InvocationID] = urls
-				}
-			}
-		}
-	}
+func (s *Server) formatInvocationRowsForTaskLogs(c *gin.Context, rows []invocation.Invocation, isStaff bool) []gin.H {
+	base := s.formatInvocationRowsForV1(c, rows, isStaff)
 	for i, inv := range rows {
 		entry := base[i]
 		entry["record_source"] = "invocation"
@@ -1488,16 +1400,13 @@ func (s *Server) formatInvocationRowsForTaskLogs(c *gin.Context, rows []invocati
 		entry["billing_present"] = inv.CostUSD.IsPositive() || inv.BillingRulePID != ""
 		entry["billing_failed"] = inv.Status != invocation.StatusSuccess && inv.StatusCode >= 400
 		entry["billing_frozen"] = false
-		if urls, ok := previewMap[inv.ID]; ok {
-			entry["preview_urls"] = urls
-		} else {
-			entry["preview_urls"] = []string{}
-		}
+		entry["preview_urls"] = []string{}
 	}
 	return base
 }
 
 type mergedTaskLogItem struct {
+	inv *invocation.Invocation
 	ts  time.Time
 	id  uint64
 	row gin.H
@@ -1508,7 +1417,11 @@ func (s *Server) v1ListTaskLogs(c *gin.Context) {
 	if cl, ok := optionalClaims(c); ok {
 		callerOrgID = cl.OrgID
 	}
-	isStaff := s.callerIsSupportOrAbove(c) && !strings.EqualFold(c.Query("scope"), "self")
+	rank := identity.RoleRank(s.callerRole(c))
+	if strings.EqualFold(c.Query("scope"), "self") {
+		rank = 0
+	}
+	isStaff := rank >= identity.RoleRank(identity.PlatRoleSupport)
 	if !isStaff && callerOrgID == 0 {
 		fail(c, http.StatusUnauthorized, "session required")
 		return
@@ -1555,7 +1468,7 @@ func (s *Server) v1ListTaskLogs(c *gin.Context) {
 		}
 		formatted := s.formatInvocationRowsForTaskLogs(c, invRows, isStaff)
 		for i, inv := range invRows {
-			merged = append(merged, mergedTaskLogItem{ts: inv.CreatedAt, id: inv.ID, row: formatted[i]})
+			merged = append(merged, mergedTaskLogItem{inv: &invRows[i], ts: inv.CreatedAt, id: inv.ID, row: formatted[i]})
 		}
 	}
 	slices.SortFunc(merged, func(a, b mergedTaskLogItem) int {
@@ -1573,6 +1486,7 @@ func (s *Server) v1ListTaskLogs(c *gin.Context) {
 	out := make([]gin.H, 0, pageSize)
 	if offset < len(merged) {
 		end := min(offset+pageSize, len(merged))
+		s.attachLegacyPreviews(c, merged[offset:end], rank)
 		for _, item := range merged[offset:end] {
 			out = append(out, item.row)
 		}
@@ -1708,13 +1622,14 @@ func (s *Server) v1TaskLogDetail(c *gin.Context) {
 	if cl, ok := optionalClaims(c); ok {
 		callerOrgID = cl.OrgID
 	}
-	isStaff := s.callerIsSupportOrAbove(c)
+	rank := identity.RoleRank(s.callerRole(c))
+	isStaff := rank >= identity.RoleRank(identity.PlatRoleSupport)
 	if !isStaff && callerOrgID == 0 {
 		fail(c, http.StatusUnauthorized, "session required")
 		return
 	}
 	ref := strings.TrimSpace(c.Param("id"))
-	q := s.readOnly().WithContext(c.Request.Context()).Where("task_id = ?", ref)
+	q := s.db.WithContext(c.Request.Context()).Where("task_id = ?", ref)
 	if !isStaff {
 		q = q.Where("org_id = ?", callerOrgID)
 	}
@@ -1722,7 +1637,7 @@ func (s *Server) v1TaskLogDetail(c *gin.Context) {
 	err := q.First(&t).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		if numID, perr := strconv.ParseUint(ref, 10, 64); perr == nil && numID > 0 {
-			qNum := s.readOnly().WithContext(c.Request.Context()).Where("id = ?", numID)
+			qNum := s.db.WithContext(c.Request.Context()).Where("id = ?", numID)
 			if !isStaff {
 				qNum = qNum.Where("org_id = ?", callerOrgID)
 			}
@@ -1733,12 +1648,11 @@ func (s *Server) v1TaskLogDetail(c *gin.Context) {
 		fail(c, http.StatusNotFound, "task not found")
 		return
 	}
-	isSuperAdmin := s.callerIsSuperAdmin(c)
+	isSuperAdmin := rank >= identity.RoleRank(identity.PlatRoleSuperadmin)
 	out := s.formatV1TaskRow(t, isStaff)
 	fbUsage := buildTaskUsageFallbackJSON(t)
 	rawContentResp := ""
-	var content invocation.InvocationContent
-	if err := s.readOnly().WithContext(c.Request.Context()).Where("request_id = ?", t.TaskID).First(&content).Error; err == nil {
+	if content := s.readLegacyTaskContent(c, &t, rank); content.InvocationID != 0 {
 		if content.RequestContent != "" {
 			out["request_content"] = content.RequestContent
 		}
