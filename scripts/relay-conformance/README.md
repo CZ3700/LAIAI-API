@@ -2,6 +2,8 @@
 
 仅在本地可丢弃环境使用，测试自建数据与临时账号。不要填生产库或真实上游凭据。默认从仓库根目录运行，需 Go 1.26.10 及 Python 3.9 以上。查阅 [路由盘点](inventory/README.md) 可复验参考仓库注册表。
 
+`make relay-evidence-test` 单独运行离线反例和统计门禁自测。`make relay-conformance` 在此前提下执行 113 项清单，要求 `LAIAI_PG_TEST_DSN` 指向可丢弃的独立 PostgreSQL。现有 CI 的 PostgreSQL 16 迁移冒烟完成后运行同一目标。清单固定原 24 项与计划 89 项的组别、包名和测试名称，改名要同步复核原断言及清单摘要。Go 事件必须出现且先运行后通过，任何包失败、提前结束、子项跳过或重复执行均不接受。这个目标不接真实厂商，SDK、代理、长稳和三方性能试验分开运行。
+
 ```sh
 python3 -B scripts/relay-conformance/gate.py --items G1 R01 R02 --out /tmp/relay-smoke.json
 python3 -B scripts/relay-conformance/gate.py --items E05 E06 E07 E08 E09 E10 --race

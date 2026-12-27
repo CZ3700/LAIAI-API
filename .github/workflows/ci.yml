@@ -202,6 +202,12 @@ jobs:
           LAIAI_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_ci?sslmode=disable
           GOPROXY: https://proxy.golang.org,direct
 
+      - name: Check relay kernel inventory on the disposable PostgreSQL service
+        run: make relay-conformance
+        env:
+          LAIAI_PG_TEST_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_ci?sslmode=disable
+          GOPROXY: https://proxy.golang.org,direct
+
   redline-and-infra:
     # CLAUDE.md 平台红线与基础设施静态校验
     runs-on: ubuntu-latest

@@ -6,7 +6,7 @@ export GOTOOLCHAIN := local
 
 .PHONY: ci test vet build migrate-lint pg-migrate-smoke help
 .PHONY: web-react ci-all
-.PHONY: release-check toolchain-check
+.PHONY: release-check toolchain-check relay-conformance relay-evidence-test
 
 ci: vet migrate-lint test build ## 完整本地 CI gate（提交前必跑）
 
@@ -25,6 +25,16 @@ pg-migrate-smoke: toolchain-check ## 真 PostgreSQL 迁移冒烟（需 LAIAI_DSN
 	cd core && go run ./cmd/migrate -dir ../migrations
 	cd core && go run ./cmd/migrate -dir ../migrations
 	cd core && go run ./cmd/schema-doctor -dir ../migrations
+
+relay-evidence-test: ## 离线复核中转门禁和各组观测脚本
+	@set -e; for suite in scripts/relay-conformance scripts/relay-conformance/*/; do \
+		(cd "$$suite" && python3 -B -m unittest discover); \
+	done
+	python3 -B scripts/relay-conformance/benchmark_gate.py --self-test
+
+relay-conformance: toolchain-check relay-evidence-test ## 中转基线与内核清单（仅隔离 PG）
+	@test -n "$$LAIAI_PG_TEST_DSN"
+	python3 -B scripts/relay-conformance/gate.py
 
 test: toolchain-check ## 全部测试（纯 Go sqlite，无 CGO，启用 sonic JSON）
 	cd core && go test -tags=sonic ./... -count=1

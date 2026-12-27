@@ -4,6 +4,7 @@ import argparse
 import csv
 from collections import Counter
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,9 @@ import sys
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 MODULE = "github.com/laiai/laiai-next/core/internal/"
+# Fixed 24 baseline selectors plus 89 kernel selectors. A renamed case
+# requires review of the original assertion, even if its group size matches.
+CASESET = "61783191863b4ed5d25456caecac6005ee7bbd1d92ca507edf42e9d8d383c33d"
 GROUPS = {f"{prefix}{n:02}" for prefix, count in (("P", 13), ("R", 14), ("M", 14), ("E", 10))
           for n in range(1, count + 1)} | {"G1"}
 
@@ -29,6 +33,9 @@ def inventory():
         if (not re.fullmatch("[a-z]+", package) or not re.fullmatch("Test[A-Za-z0-9_]+", test)
                 or (group != "G1" and not test.startswith("Test" + group))):
             raise ValueError(f"invalid selector {group}/{package}/{test}")
+    canonical = "".join("\t".join(row) + "\n" for row in sorted(rows))
+    if sha256(canonical.encode()).hexdigest() != CASESET:
+        raise ValueError("relay case inventory changed")
     return rows
 
 
@@ -51,9 +58,13 @@ def report(rows, events):
         key = p, test.split("/", 1)[0]
         if key not in wanted:
             continue
+        if action in {"run", "pass"} and (packages[p] or passes[key]):
+            blocked.add(key)
         if action == "run":
             runs[p, test] += 1
         elif action == "pass":
+            if runs[p, test] != 1 or runs[key] != 1:
+                blocked.add(key)
             passes[p, test] += 1
         elif action in ("skip", "fail"):
             blocked.add(key)
@@ -97,7 +108,7 @@ def main():
         results = report(cases, (json.loads(line) for line in proc.stdout))
     results["passed"] = results["passed"] and proc.returncode == 0
     results.update(scope="selected" if args.items else "full",
-                   time=datetime.now(timezone.utc).isoformat(), race=args.race,
+                   inventory_sha256=CASESET, time=datetime.now(timezone.utc).isoformat(), race=args.race,
                    go=subprocess.check_output(["go", "version"], cwd=ROOT, text=True).strip())
     if (ROOT / ".git").exists():
         results["revision"] = subprocess.check_output(
