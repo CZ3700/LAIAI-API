@@ -174,3 +174,65 @@ func TestM13ObservedIncompleteUsage(t *testing.T) {
 		t.Error("unrecognized upstream detail persisted")
 	}
 }
+
+// A terminal from the upstream may report valid partial usage even when a
+// customer cancels. It can be observed independently of pricing.
+func TestM13ObserveCancelledUsage(t *testing.T) {
+	events := []struct{ send, reply string }{
+		{`{"type":"response.create"}`, strings.Replace(rtDoneFixture, `"usage"`, `"status":"completed","id":"ok","usage"`, 1)},
+		{`{"type":"response.create"}`, `{"type":"response.created","response":{"id":"part"}}`},
+		{`{"type":"response.cancel","response_id":"part"}`, `{"type":"response.done","response":{"id":"part","status":"cancelled","status_details":{"reason":"client_cancelled"},"usage":{"input_tokens":14,"output_tokens":8,"total_tokens":22,"input_token_details":{"text_tokens":14},"output_token_details":{"audio_tokens":8}}}}`},
+		{`{"type":"response.create"}`, `{"type":"response.created","response":{"id":"zero"}}`},
+		{`{"type":"response.cancel","response_id":"zero"}`, `{"type":"response.done","response":{"id":"zero","status":"cancelled","status_details":{"reason":"client_cancelled"},"usage":{"total_tokens":0}}}`},
+		{`{"type":"response.create"}`, `{"type":"response.created","response":{"id":"missing"}}`},
+		{`{"type":"response.cancel","response_id":"missing"}`, `{"type":"response.done","response":{"id":"missing","status":"cancelled","status_details":{"reason":"client_cancelled"}}}`},
+		{`{"type":"response.create"}`, `{"type":"response.created","response":{"id":"bad"}}`},
+		{`{"type":"response.cancel","response_id":"bad"}`, `{"type":"response.done","response":{"id":"bad","status":"canceled","status_details":{"reason":"private-cancel-detail"},"usage":{"total_tokens":1,"output_token_details":{"audio_tokens":8}}}}`},
+	}
+	var n atomic.Int32
+	up := newMockRealtimeUpstream(t, func(b []byte) (string, bool) {
+		i := int(n.Add(1)) - 1
+		if i >= len(events) || string(b) != events[i].send {
+			t.Error("unexpected event or replay")
+			return "", true
+		}
+		return events[i].reply, i == len(events)-1
+	})
+	r := newMediaRig(t, up.URL, 20)
+	setupRealtimeChannel(t, r.app, up.URL, "gpt-realtime")
+	server := newRealtimeTestServer(t, r.app.engine)
+	cli, _, err := websocket.DefaultDialer.Dial(wsURL(server.URL, "/v1/realtime?model=gpt-realtime"), http.Header{"Authorization": {"Bearer " + r.key}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	_ = cli.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for _, e := range events {
+		if err := cli.WriteMessage(websocket.TextMessage, []byte(e.send)); err != nil {
+			t.Fatal(err)
+		}
+		if _, got, err := cli.ReadMessage(); err != nil || string(got) != e.reply {
+			t.Fatalf("response changed: %v", err)
+		}
+	}
+	inv, rows, account, key := realtimeKeyResult(t, r)
+	if len(rows) != 5 || n.Load() != int32(len(events)) {
+		t.Fatalf("turns=%d frames=%d", len(rows), n.Load())
+	}
+	if inv.FinishReason != "cancelled" || inv.PromptTokens != 11000 || inv.CompletionTokens != 11000 || !inv.CostUSD.Equal(decimal.RequireFromString("3.04")) || !key.UsedAmount.Equal(inv.CostUSD) || !account.PostedBalance.Equal(decimal.RequireFromString("4996.96")) || !account.HeldAmount.IsZero() {
+		t.Error("cost or session mismatch")
+	}
+	for i, row := range rows {
+		if (i == 0 && row.Terminal != "completed") || (i > 0 && row.Terminal != "cancelled") || row.ReleasedUs == 0 || row.UsagePresent != (i < 3) || row.OutputTokens != []int64{11000, 8, 0, 0, 0}[i] {
+			t.Errorf("turn %d terminal, release or observed usage differs", i+1)
+		}
+	}
+	for _, want := range []string{`"cancelled_turns"`, `"text_in":14`, `"audio_out":8`, `"reason":"client_cancelled"`} {
+		if !strings.Contains(inv.ResponseContent, want) {
+			t.Errorf("missing %s in observed cancellation record", want)
+		}
+	}
+	if strings.Contains(inv.ResponseContent, "private-") || strings.Count(inv.ResponseContent, `"audio_out"`) != 2 {
+		t.Error("cancel reason or invalid counters persisted")
+	}
+}

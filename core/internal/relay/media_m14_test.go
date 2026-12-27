@@ -625,3 +625,36 @@ func TestM14SearchUnitsAcrossChunks(t *testing.T) {
 		})
 	}
 }
+
+func TestM14SeparateNativeMeters(t *testing.T) {
+	for _, tc := range []struct {
+		name, second, want string
+	}{
+		{"distinct", `"input_tokens":3,`, `"input_tokens":9`},
+		{"zero", `"input_tokens":0,`, `"input_tokens":6`},
+		{"missing", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			g := newMediaGateway(t, "openai", "retrieval-v1", retrievalGrant(`"allow_split":true,"batch_size":1,"model_version":"v1"`), func(w http.ResponseWriter, r *http.Request) {
+				i := calls.Add(1)
+				input := `"input_tokens":6,`
+				if i == 2 {
+					input = tc.second
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"model":"retrieval-v1","model_version":"v1","data":[{"index":0,"embedding":[1,2]}],"usage":{"input_tokens":%d,"total_tokens":%d},"meta":{"tokens":{"input_tokens":%d,"total_tokens":%d},"billed_units":{%s"search_units":%d,"version":"v1"}}}`, 20+i, 25+i, 7+i, 10+i, input, i)
+			})
+			data := retrievalCall(t, g, "/v1/embeddings", `{"model":"alias","input":["a","b"],"dimensions":2}`, 200)
+			meta := data["meta"].(map[string]any)
+			units, _ := json.Marshal(meta["billed_units"])
+			tokens, _ := json.Marshal(meta["tokens"])
+			usage := data["usage"].(map[string]any)
+			if (tc.want == "" && strings.Contains(string(units), "input_tokens")) || !strings.Contains(string(units), tc.want) ||
+				!strings.Contains(string(units), `"search_units":3`) || !strings.Contains(string(units), `"version":"v1"`) ||
+				string(tokens) != `{"input_tokens":17,"total_tokens":23}` || usage["prompt_tokens"] != 43.0 || usage["total_tokens"] != 53.0 || usage["search_units"] != 3.0 {
+				t.Errorf("usage=%v native=%s billed=%s", usage, tokens, units)
+			}
+		})
+	}
+}

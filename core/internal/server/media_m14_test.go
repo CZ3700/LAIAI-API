@@ -56,7 +56,7 @@ func TestM14StoredSearchUnits(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		i := calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"model":"test-model","model_version":"v1","data":[{"index":0,"embedding":[1,2]}],"usage":{"prompt_tokens":50,"search_units":%d}}`, i-1)
+		_, _ = fmt.Fprintf(w, `{"model":"test-model","model_version":"v1","data":[{"index":0,"embedding":[1,2]}],"usage":{"prompt_tokens":50,"total_tokens":%d,"search_units":%d}}`, 50+i, i-1)
 	}))
 	defer up.Close()
 	r := newMediaRig(t, up.URL, 30)
@@ -74,8 +74,31 @@ func TestM14StoredSearchUnits(t *testing.T) {
 	r.app.srv.relay.Rec.Close()
 	for i, id := range ids {
 		inv := waitInvocation(t, r.peer, "request_id=?", id)
-		if !strings.Contains(inv.ResponseContent, fmt.Sprintf(`"search_units":%d`, i*3)) || inv.PromptTokens != int64(50*(i+1)) || !inv.CostUSD.Equal(decimal.New(int64(i+1), -4)) {
+		wantTotal := []int{51, 105}[i]
+		if !strings.Contains(inv.ResponseContent, fmt.Sprintf(`"total_tokens":%d`, wantTotal)) ||
+			!strings.Contains(inv.ResponseContent, fmt.Sprintf(`"search_units":%d`, i*3)) || inv.PromptTokens != int64(50*(i+1)) || !inv.CostUSD.Equal(decimal.New(int64(i+1), -4)) {
 			t.Errorf("tokens=%d cost=%s usage=%s", inv.PromptTokens, inv.CostUSD, inv.ResponseContent)
 		}
+	}
+}
+
+func TestM14RerankReportedUsage(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"results":[{"index":0,"relevance_score":0.9}],"usage":{"prompt_tokens":17,"total_tokens":25},"meta":{"billed_units":{"search_units":2}}}`)
+	}))
+	defer up.Close()
+	srv, db := setupRelayServer(t)
+	setupEmbeddingsChannel(t, srv, up.URL)
+	key, _ := seedUserWithCredit(t, srv, "rerank-usage@example.com", "10")
+	w, _ := srv.do(t, "POST", "/v1/rerank", key, map[string]any{"model": "embed-test", "query": "q", "documents": []string{"test"}})
+	if w.Code != 200 {
+		t.Fatalf("rerank status %d", w.Code)
+	}
+	inv := waitInvocation(t, db, "request_id=?", w.Header().Get("X-Request-Id"))
+	// The existing tariff consumes total tokens. The audit record retains
+	// the reported prompt and search-unit values separately.
+	if inv.PromptTokens != 25 || !strings.Contains(inv.ResponseContent, `"prompt_tokens":17`) || !strings.Contains(inv.ResponseContent, `"total_tokens":25`) || !strings.Contains(inv.ResponseContent, `"search_units":2`) {
+		t.Errorf("metered=%d observed=%s", inv.PromptTokens, inv.ResponseContent)
 	}
 }

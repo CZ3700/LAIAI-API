@@ -322,7 +322,7 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 
 	inv.PromptTokens, inv.CostUSD = inTokens, actual
 	inv.StatusCode = http.StatusOK
-	fallbackUsage := retrievalUsageJSON(inTokens, plan.searchUnits)
+	fallbackUsage := retrievalUsageJSON(inTokens, plan.reportedTotal, plan.searchUnits)
 	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, fallbackUsage)
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }

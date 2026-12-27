@@ -273,6 +273,9 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		if len(turns.incomplete) > 0 {
 			content["incomplete_turns"] = turns.incomplete
 		}
+		if len(turns.cancelledTurns) > 0 {
+			content["cancelled_turns"] = turns.cancelledTurns
+		}
 		brief, source := "", ""
 		if sess.seq > 0 {
 			source = invocation.UsageSourceUpstream

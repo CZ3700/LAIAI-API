@@ -296,7 +296,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 	}
 	inv.PromptTokens, inv.CostUSD = inTokens, actual
 	inv.StatusCode = http.StatusOK
-	fallbackUsage := retrievalUsageJSON(inTokens, usage.SearchUnits)
+	fallbackUsage := retrievalUsageJSON(*cmp.Or(usage.Prompt, usage.Input, &inTokens), usage.observedTotal, usage.SearchUnits)
 	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, fallbackUsage)
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }

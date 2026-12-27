@@ -91,7 +91,8 @@ func (req *embeddingRequest) validate(path string) bool {
 // first response arrives, model, version, route, credentials and deadline
 // are pinned. Only input slices vary, and all chunks run serially.
 type embeddingPlan struct {
-	searchUnits                       *int64
+	searchUnits, reportedTotal        *int64
+	meta                              retrievalMeta
 	model, version, encoding, dialect string
 	count, size, dimensions           int
 	native, estimated                 bool
@@ -248,14 +249,12 @@ func (r *Relay) collectEmbeddings(p *embeddingPlan, key *identity.APIKey, a *for
 			return nil, 0, http.StatusBadGateway
 		}
 		u := result.usage
-		// Every chunk must report units for the logical request to have
-		// a known total. The per-chunk bound makes this sum overflow-safe.
 		if offset == 0 {
-			p.searchUnits = u.SearchUnits
-		} else if u.SearchUnits == nil {
-			p.searchUnits = nil
-		} else if p.searchUnits != nil {
-			*p.searchUnits += *u.SearchUnits
+			p.searchUnits, p.meta = u.SearchUnits, u.meta
+		} else {
+			p.searchUnits = sumReported(p.searchUnits, u.SearchUnits)
+			p.meta.Tokens.add(u.meta.Tokens)
+			p.meta.BilledUnits.add(u.meta.BilledUnits)
 		}
 		reported := cmp.Or(u.Prompt, u.Input, u.Total)
 		var tokens int64
@@ -283,7 +282,12 @@ func (r *Relay) collectEmbeddings(p *embeddingPlan, key *identity.APIKey, a *for
 			}
 		}
 		inputTokens += tokens
-		totalTokens += *cmp.Or(u.Total, &tokens)
+		totalTokens += *cmp.Or(u.observedTotal, &tokens)
+		if !p.estimated {
+			p.reportedTotal = &totalTokens
+		} else {
+			p.reportedTotal = nil
+		}
 		if p.native || !p.split() && !result.changed {
 			return raw, inputTokens, 0
 		}
@@ -303,9 +307,26 @@ func (r *Relay) collectEmbeddings(p *embeddingPlan, key *identity.APIKey, a *for
 	return result, inputTokens, 0
 }
 
-// Metadata from the first physical dispatch cannot describe the whole batch.
-// Copy the logical totals into usage and update only the declared counters
-// of the optional native meta envelope. Preserve unrelated metadata.
+// A missing reading in any chunk makes its aggregate unknown. Each
+// reading was bounded before addition. Never mutate provider pointers:
+// search units may also be referenced by the native billing envelope.
+func sumReported(a, b *int64) *int64 {
+	if a == nil || b == nil {
+		return nil
+	}
+	total := *a + *b
+	return &total
+}
+
+func (m *retrievalMeter) add(chunk retrievalMeter) {
+	m.Prompt = sumReported(m.Prompt, chunk.Prompt)
+	m.Input = sumReported(m.Input, chunk.Input)
+	m.Total = sumReported(m.Total, chunk.Total)
+	m.SearchUnits = sumReported(m.SearchUnits, chunk.SearchUnits)
+}
+
+// The logical input, native token counts, and billed units may all differ.
+// Update each independently, retaining unrelated native metadata.
 func (p *embeddingPlan) mergeUsage(root retrievalObject, input, total int64) {
 	counts := map[string]int64{}
 	if !p.estimated {
@@ -323,23 +344,22 @@ func (p *embeddingPlan) mergeUsage(root retrievalObject, input, total int64) {
 	if json.Unmarshal(root["meta"], &meta) != nil || meta == nil {
 		return
 	}
-	for _, path := range []string{"tokens", "billed_units"} {
+	for path, meter := range map[string]retrievalMeter{"tokens": p.meta.Tokens, "billed_units": p.meta.BilledUnits} {
 		var counters retrievalObject
 		if json.Unmarshal(meta[path], &counters) != nil || counters == nil {
 			continue
 		}
-		for _, key := range []string{"prompt_tokens", "input_tokens", "total_tokens", "search_units"} {
+		for key, value := range map[string]*int64{
+			"prompt_tokens": meter.Prompt, "input_tokens": meter.Input,
+			"total_tokens": meter.Total, "search_units": meter.SearchUnits,
+		} {
 			if _, present := counters[key]; !present {
 				continue
 			}
-			field := key
-			if field == "input_tokens" {
-				field = "prompt_tokens"
-			}
-			if value, known := counts[field]; known {
-				counters[key], _ = json.Marshal(value)
-			} else {
+			if value == nil {
 				delete(counters, key)
+			} else {
+				counters[key], _ = json.Marshal(*value)
 			}
 		}
 		meta[path], _ = json.Marshal(counters)

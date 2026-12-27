@@ -42,16 +42,27 @@ type retrievalObject = map[string]json.RawMessage
 
 // Pointers preserve explicit zero, including when a provider supplies
 // search units and no token measurements or reports the two independently.
-type retrievalUsage struct {
+type retrievalMeter struct {
 	Prompt      *int64 `json:"prompt_tokens"`
 	Total       *int64 `json:"total_tokens"`
 	Input       *int64 `json:"input_tokens"`
 	SearchUnits *int64 `json:"search_units"`
 }
 
+type retrievalMeta struct {
+	BilledUnits retrievalMeter `json:"billed_units"`
+	Tokens      retrievalMeter `json:"tokens"`
+}
+
+type retrievalUsage struct {
+	retrievalMeter
+	meta          retrievalMeta
+	observedTotal *int64 // independently reported total, never used as a billing override
+}
+
 // Keep units distinct from tokens even when the model has no token meter.
-func retrievalUsageJSON(tokens int64, units *int64) string {
-	counts := map[string]int64{"prompt_tokens": tokens, "total_tokens": tokens}
+func retrievalUsageJSON(tokens int64, total, units *int64) string {
+	counts := map[string]int64{"prompt_tokens": tokens, "total_tokens": *cmp.Or(total, &tokens)}
 	if units != nil {
 		counts["search_units"] = *units
 	}
@@ -59,7 +70,7 @@ func retrievalUsageJSON(tokens int64, units *int64) string {
 	return string(data)
 }
 
-func (u retrievalUsage) valid() bool {
+func (u retrievalMeter) valid() bool {
 	for _, n := range []*int64{u.Prompt, u.Total, u.Input, u.SearchUnits} {
 		if n != nil && (*n < 0 || *n > math.MaxInt64/maxEmbeddingChunks) {
 			return false
@@ -77,12 +88,10 @@ func parseRetrievalObject(raw []byte) (retrievalObject, retrievalUsage, bool) {
 	if presentJSON(obj["usage"]) && json.Unmarshal(obj["usage"], &usage) != nil {
 		return nil, usage, false
 	}
+	usage.observedTotal = usage.Total
 	if presentJSON(obj["meta"]) {
-		var meta struct {
-			BilledUnits retrievalUsage `json:"billed_units"`
-			Tokens      retrievalUsage `json:"tokens"`
-		}
-		if json.Unmarshal(obj["meta"], &meta) != nil || !meta.BilledUnits.valid() || !meta.Tokens.valid() {
+		meta := &usage.meta
+		if json.Unmarshal(obj["meta"], meta) != nil || !meta.BilledUnits.valid() || !meta.Tokens.valid() {
 			return nil, usage, false
 		}
 		if usage.SearchUnits != nil && meta.BilledUnits.SearchUnits != nil && *usage.SearchUnits != *meta.BilledUnits.SearchUnits {
@@ -90,6 +99,10 @@ func parseRetrievalObject(raw []byte) (retrievalObject, retrievalUsage, bool) {
 		}
 		usage.SearchUnits = cmp.Or(usage.SearchUnits, meta.BilledUnits.SearchUnits)
 		if usage.Prompt == nil && usage.Total == nil && usage.Input == nil {
+			usage.observedTotal = meta.Tokens.Total
+			if meta.Tokens.Input == nil && meta.Tokens.Prompt == nil && meta.Tokens.Total == nil {
+				usage.observedTotal = meta.BilledUnits.Total
+			}
 			usage.Input = cmp.Or(meta.Tokens.Input, meta.Tokens.Prompt, meta.Tokens.Total, meta.BilledUnits.Input, meta.BilledUnits.Prompt, meta.BilledUnits.Total)
 		}
 	}

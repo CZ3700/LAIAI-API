@@ -48,21 +48,21 @@ type rtItemID struct {
 	ID string `json:"id"`
 }
 
-// Observed incomplete usage is never added to the session's capture total.
+// Observed incomplete or cancelled usage is never added to the session's capture total.
 // Only a known reason and numeric measurements enter the invocation record.
-type incompleteRealtimeTurn struct {
+type unsettledRealtimeTurn struct {
 	Turn   int              `json:"turn"`
 	Reason string           `json:"reason"`
 	Usage  map[string]int64 `json:"usage,omitempty"`
 }
 
-func (t *realtimeTurn) observeIncomplete(reason string) incompleteRealtimeTurn {
+func (t *realtimeTurn) observeUnsettled(reason string) unsettledRealtimeTurn {
 	switch reason {
 	case "max_output_tokens", "max_tokens", "content_filter", "turn_detected", "client_cancelled", "timeout":
 	default:
 		reason = "unknown"
 	}
-	row := incompleteRealtimeTurn{Turn: t.number, Reason: reason}
+	row := unsettledRealtimeTurn{Turn: t.number, Reason: reason}
 	if u := t.usage; u != nil {
 		row.Usage = map[string]int64{
 			"text_in": u.TextInput, "text_out": u.TextOutput, "audio_in": u.AudioInput,
@@ -103,7 +103,7 @@ type realtimeTurns struct {
 	terminals                        map[string]bool
 	next, event, duplicates, unknown int
 	failed, cancelled, billingFailed bool
-	incomplete                       []incompleteRealtimeTurn
+	incomplete, cancelledTurns       []unsettledRealtimeTurn
 }
 
 func newRealtimeTurns(r *Relay, s *realtimeSession, key *identity.APIKey, ch *Channel) *realtimeTurns {
@@ -466,14 +466,21 @@ func (a *realtimeTurns) complete(t *realtimeTurn, ev realtimeEvent, b []byte) st
 		status = "failed"
 	}
 	switch status {
-	case "", "completed", "incomplete":
+	case "", "completed", "incomplete", "cancelled", "canceled":
 		if u, ok := parseRealtimeDone(b); ok {
 			t.output = u.TextOutput + u.AudioOutput
 			t.used = u.TextInput + u.AudioInput + t.output
 			t.usage = &u
 		}
+		if status == "cancelled" || status == "canceled" {
+			// A confirmed cancellation may carry final measured usage. Record
+			// it for capacity and tracing, never enter the settlement path.
+			status = "cancelled"
+			a.cancelledTurns = append(a.cancelledTurns, t.observeUnsettled(ev.Response.Details.Reason))
+			break
+		}
 		if status == "incomplete" {
-			a.incomplete = append(a.incomplete, t.observeIncomplete(ev.Response.Details.Reason))
+			a.incomplete = append(a.incomplete, t.observeUnsettled(ev.Response.Details.Reason))
 			break
 		}
 		if t.usage == nil {
@@ -485,8 +492,6 @@ func (a *realtimeTurns) complete(t *realtimeTurn, ev realtimeEvent, b []byte) st
 		return ""
 	case "failed":
 		t.errors++
-	case "cancelled", "canceled":
-		status = "cancelled"
 	default:
 		status = "unknown"
 	}
