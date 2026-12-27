@@ -122,6 +122,12 @@ func ownedRun(db *gorm.DB, r *taskRun) *gorm.DB {
 
 func (s *Service) pollLeased(parent context.Context, t *Task) {
 	if t.Stage == 2 && t.Phase == phaseReserved {
+		if t.ReasonCode == submitRejected {
+			// A known rejection authorizes only retrying the refund.
+			t.terminalReason = submitRejected
+			s.settleFailure(t, submitRejected, false)
+			return
+		}
 		s.runEnhancement(parent, t)
 		return
 	}

@@ -61,6 +61,7 @@ type taskRequestMeta struct {
 	RequestHash           string           `json:"request_hash,omitempty"`
 	AccountScope          string           `json:"account_scope,omitempty"`
 	LegacyRouteEnc        string           `json:"legacy_route_enc,omitempty"`
+	RejectedSubmissionID  string           `json:"rejected_submission_id,omitempty"`
 	ConflictHash          string           `json:"conflict_hash,omitempty"`
 	DurationSource        string           `json:"duration_source,omitempty"`
 	AdapterVersion        string           `json:"adapter_version,omitempty"`

@@ -518,21 +518,69 @@ func (s *Service) unconfirmed(t *Task, reason, observed string) (*Task, error) {
 	t.Phase, t.ReasonCode = phaseConfirming, "acceptance_unknown"
 	return t, nil
 }
+
+const submitRejected = "submit_rejected"
+
+// Record a definitive refusal before releasing funds. Its observed ID must
+// never become an accepted task ID. A transient refund failure is retryable
+// by the sweep, without reissuing the request.
+func (s *Service) rejectSubmit(t *Task, observedID string, cause *UpstreamRejectedError) error {
+	t.terminalReason, t.rejectedID = submitRejected, observedID
+	if t.WorkflowVersion == 2 {
+		err := s.rejectedAttempt(t)
+		if errors.Is(err, errStaleRun) {
+			// Cancellation can supersede the lease while the POST is in
+			// flight. Only reconcile the exact, still-unbound intent.
+			latest, readErr := s.readSubmission(context.Background(), t.run)
+			if readErr == nil && latest.Phase == phaseCancelPending && latest.UpstreamTaskID == "" &&
+				latest.Stage == t.Stage && latest.run.Attempt == t.run.Attempt && latest.run.LeaseEpoch == t.run.LeaseEpoch {
+				t.attachRun(latest.run)
+				err = s.rejectedAttempt(t)
+			}
+		}
+		if err != nil {
+			return errUnavailable
+		}
+		t.owned = false
+	}
+	s.settleFailure(t, "submit rejected: "+cause.Message, true)
+	if t.transitionErr != nil {
+		if t.run != nil && errors.Is(t.transitionErr, errStaleRun) {
+			latest, err := s.readSubmission(context.Background(), t.run)
+			if err == nil && latest.Status == StatusFailed && latest.ReasonCode == submitRejected {
+				return cause // The recovery worker already finished this refund.
+			}
+		}
+		return errUnavailable
+	}
+	return cause
+}
+
 func (s *Service) rejectedAttempt(t *Task) error {
 	var updated *taskRun
+	late := t.terminalReason == submitRejected && t.Phase == phaseCancelPending && t.UpstreamTaskID == ""
 	err := s.DB.Transaction(func(tx *gorm.DB) error {
-		r, err := lockRun(tx, t, true)
+		r, err := lockRun(tx, t, !late)
 		if err != nil {
 			return err
 		}
-		if r.Phase != phaseDispatching {
+		if r.Phase != phaseDispatching && !(late && r.Phase == phaseCancelPending) {
 			return errStaleRun
 		}
-		if err := requireChange(stepQuery(tx, r).Where("confirmation='intent'").Update("confirmation", "rejected")); err != nil {
+		receipt := map[string]any{"confirmation": "rejected"}
+		reason := "not_accepted"
+		var updates map[string]any
+		if t.terminalReason == submitRejected {
+			reason = submitRejected
+			receipt["observed_id"] = t.rejectedID
+			updates = clearLease()
+			updates["lease_until"] = gorm.Expr("clock_timestamp()")
+		}
+		if err := requireChange(stepQuery(tx, r).Where("confirmation='intent'").Updates(receipt)); err != nil {
 			return err
 		}
 		updated = r
-		return advanceRun(tx, r, phaseReserved, "not_accepted", nil)
+		return advanceRun(tx, r, phaseReserved, reason, updates)
 	})
 	if err == nil {
 		t.attachRun(updated)
@@ -813,16 +861,14 @@ func (s *Service) dispatchCreate(ctx context.Context, t *Task, ch *relay.Channel
 	slot.outcome(resp, err)
 	if err != nil || id == "" {
 		var rejected *UpstreamRejectedError
-		clientFault := errors.As(err, &rejected)
-		// Only a trusted adapter's parameter rejection or an explicit negative
-		// acknowledgement from the configured endpoint permits release/retry.
-		if clientFault || explicitlyDeclined(resp) {
+		if errors.As(err, &rejected) {
+			return nil, s.rejectSubmit(t, id, rejected), false
+		}
+		// A trusted parameter rejection is terminal. Only an explicit
+		// negative acknowledgement permits failover after a POST.
+		if explicitlyDeclined(resp) {
 			if err := s.rejectedAttempt(t); err != nil {
 				return nil, errUnavailable, false
-			}
-			if clientFault {
-				s.settleFailure(t, "submit rejected: "+rejected.Message, true)
-				return nil, err, false
 			}
 			return nil, errors.New("upstream declined dispatch"), true
 		}

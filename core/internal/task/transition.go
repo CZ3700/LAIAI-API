@@ -149,7 +149,9 @@ func (s *Service) sweepVersioned(ctx context.Context) {
 			continue
 		}
 		t.expiry, t.terminalReason = true, "remote_unknown"
-		if t.Phase == phaseReserved {
+		if t.Phase == phaseReserved && t.ReasonCode == submitRejected {
+			t.terminalReason = submitRejected
+		} else if t.Phase == phaseReserved {
 			// There is no possible remote creation in this stage. We only
 			// return to reserved after an explicit rejection.
 			t.terminalReason = "undispatched"

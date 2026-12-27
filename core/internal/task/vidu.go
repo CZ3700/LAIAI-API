@@ -242,8 +242,10 @@ func (viduTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential
 
 // viduSubmitResp：提交响应（task_id + state；state=="failed" 是同步失败）。
 type viduSubmitResp struct {
-	TaskID string `json:"task_id"`
-	State  string `json:"state"`
+	TaskID  string `json:"task_id"`
+	State   string `json:"state"`
+	Status  string `json:"status"`
+	ErrCode string `json:"err_code"`
 }
 
 func (viduTask) ParseSubmit(resp *http.Response) (string, error) {
@@ -263,7 +265,16 @@ func (viduTask) ParseSubmit(resp *http.Response) (string, error) {
 	}
 	// 时序陷阱：提交响应自带 state，failed 即同步失败——ParseSubmit 阶段拦截触发 release，不等轮询。
 	if parsed.State == "failed" {
-		return "", fmt.Errorf("vidu: upstream rejected submit (state=failed)")
+		if parsed.Status != "" && parsed.Status != parsed.State || parsed.TaskID != "" && !validRemoteID(parsed.TaskID) {
+			return "", ErrMissingUpstreamTaskID
+		}
+		// A failed receipt may include a job number. Retain it as rejection
+		// evidence, never as permission to issue another creation or poll.
+		message := "vidu: submit failed"
+		if parsed.ErrCode == "invalid_input" {
+			message += " (invalid_input)"
+		}
+		return parsed.TaskID, &UpstreamRejectedError{StatusCode: http.StatusBadRequest, Message: message}
 	}
 	if parsed.TaskID == "" {
 		return "", fmt.Errorf("vidu: submit response missing task id")

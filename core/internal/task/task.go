@@ -53,6 +53,7 @@ type Task struct {
 	Artifacts         []ArtifactView `gorm:"-" json:"artifacts,omitempty"`
 	expiry            bool
 	terminalReason    string
+	rejectedID        string
 	transitionErr     error
 	receipt           *taskVendorEvent
 	owned             bool
@@ -761,8 +762,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		}
 		var rej *UpstreamRejectedError
 		if errors.As(err, &rej) {
-			s.settleFailure(t, "submit rejected: "+rej.Message, true)
-			return nil, err
+			return nil, s.rejectSubmit(t, upstreamID, rej)
 		}
 		if explicitlyDeclined(resp) {
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
@@ -1691,9 +1691,24 @@ func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, up
 		}
 		now := s.Now()
 		finishedAt = now
-		res := tx.Model(&Task{}).
-			Where("id = ? AND status IN ?", t.ID, []string{StatusQueued, StatusRunning}).
-			Updates(map[string]any{"status": targetStatus, "fail_reason": reason, "finished_at": now})
+		query := tx.Model(&Task{}).Where("id = ? AND status IN ?", t.ID, []string{StatusQueued, StatusRunning})
+		updates := map[string]any{"status": targetStatus, "fail_reason": reason, "finished_at": now}
+		if t.terminalReason == submitRejected {
+			query = query.Where("upstream_task_id=''")
+			if r == nil && t.rejectedID != "" {
+				// Legacy jobs have no task_steps. Preserve the rejected receipt
+				// privately without claiming a remote owner or racing a callback.
+				m := parseTaskRequestMeta(t.RequestMetaJSON)
+				m.RejectedSubmissionID = t.rejectedID
+				raw, err := json.Marshal(m)
+				if err != nil {
+					return err
+				}
+				query = query.Where("request_meta_json=?", t.RequestMetaJSON)
+				updates["request_meta_json"] = string(raw)
+			}
+		}
+		res := query.Updates(updates)
 		if res.Error != nil {
 			return res.Error
 		}
