@@ -80,14 +80,26 @@ func (s *Service) legacyScope(tx *gorm.DB, t *Task) (string, error) {
 	return accountScope(policy, ch, key), nil
 }
 
+func validRemoteID(id string) bool {
+	return strings.TrimSpace(id) != "" && len(id) <= 512 && !strings.ContainsAny(id, "\x00\r\n")
+}
+
 // Call only while holding the submitting task's row lock. PostgreSQL serializes
 // contenders on the remote primary key (never on a preflight SELECT). The
 // second unique key fences a late, different ID for an already observed stage.
 func (s *Service) claimRemote(tx *gorm.DB, t *Task, key taskRemoteOwner) error {
-	if strings.TrimSpace(key.UpstreamID) == "" || len(key.UpstreamID) > 512 || strings.ContainsAny(key.UpstreamID, "\x00\r\n") {
+	if !validRemoteID(key.UpstreamID) {
 		return errRemoteConflict
 	}
 	key.Provider = remoteProvider(key.Provider)
+	if key.Provider == "kling" {
+		// Prefixes are local routing metadata, not part of the provider's ID.
+		// Historical callbacks may have been stored without a prefix.
+		key.UpstreamID = bareKlingID(key.UpstreamID)
+		if !validRemoteID(key.UpstreamID) {
+			return errRemoteConflict
+		}
+	}
 	pg := tx.Dialector.Name() == "postgres"
 	if pg {
 		insert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&key)
@@ -115,7 +127,11 @@ func (s *Service) claimRemote(tx *gorm.DB, t *Task, key taskRemoteOwner) error {
 	}
 	// All post-migration writers already participate in the unique insert.
 	// Include older v1 tasks for which no owner row could be backfilled in SQL.
-	q := tx.Where("upstream_task_id=? AND id<>?", key.UpstreamID, t.ID)
+	ids := []string{key.UpstreamID}
+	if key.Provider == "kling" {
+		ids = append(ids, klingEncodeTaskID(klingActionImage2Video, key.UpstreamID), klingEncodeTaskID(klingActionText2Video, key.UpstreamID))
+	}
+	q := tx.Where("upstream_task_id IN ? AND id<>?", ids, t.ID)
 	if pg {
 		q = q.Where("workflow_version=1 AND upstream_task_id<>''")
 	}
@@ -293,7 +309,8 @@ func (s *Service) recoverLegacyBindings(ctx context.Context) {
 	}
 	for i := range rows {
 		row := &rows[i]
-		if err := s.bindLegacy(ctx, &row.Task, row.ObservedID, row.BillingDetail, false); err != nil && s.Log != nil {
+		id := callbackTaskID(parseTaskRequestMeta(row.RequestMetaJSON), row.ObservedID)
+		if err := s.bindLegacy(ctx, &row.Task, id, row.BillingDetail, false); err != nil && s.Log != nil {
 			s.Log.Warn("legacy media receipt pending", "task", row.TaskID)
 		}
 	}

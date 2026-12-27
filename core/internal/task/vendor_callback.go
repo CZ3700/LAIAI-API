@@ -569,6 +569,7 @@ func (s *Service) HandleVendorCallback(c *gin.Context) {
 
 	upstreamID := extractCallbackUpstreamID(body)
 	if t.UpstreamTaskID == "" {
+		upstreamID = callbackTaskID(meta, upstreamID)
 		if t.Status == StatusSucceeded || t.Status == StatusFailed || t.Status == StatusCancelled {
 			c.JSON(http.StatusOK, gin.H{"status": "ok"})
 			return

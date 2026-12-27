@@ -163,6 +163,11 @@ func validateConvertedContent(content []any, allowed []string) error {
 
 func planNativeProtocol(in *SubmitInput, ad Adaptor, provider, model string, policy mediaPolicy) error {
 	in.protocol = nativeProtocol{}
+	if _, ok := ad.(klingTask); ok {
+		_, action := klingSubmitFields(*in)
+		in.protocol = nativeProtocol{Version: "kling-v1", Action: action}
+		return nil
+	}
 	if !in.versioned {
 		return nil
 	}
