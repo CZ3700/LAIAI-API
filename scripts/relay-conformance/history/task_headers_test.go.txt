@@ -1,0 +1,108 @@
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/laiai/laiai-next/core/internal/migrate"
+)
+
+// Compiled unchanged with both releases. The two binaries never share a
+// database. Only status, aggregate counts and equality flags leave the test.
+func TestHistoryTaskHeaderProbe(t *testing.T) {
+	const body = `{"model":"seedance-test","content":[{"type":"text","text":"a sunset"}]}`
+	const ark = "/api/v3/contents/generations/tasks"
+	type scenario struct{ name, path, body, field string }
+	for _, p := range []scenario{
+		{"mj", "/mj/submit/imagine", `{"prompt":"a sunset"}`, "result"},
+		{"ark", ark, body, "id"},
+		{"video", "/v1/video/generations", body, "id"},
+		{"videos", "/v1/videos", body, "id"},
+	} {
+		for _, mode := range strings.Split(os.Getenv("G2_TASK_HEADER_MODES"), ",") {
+			t.Run(p.name+"/"+mode, func(t *testing.T) {
+				var calls atomic.Int32
+				up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+					n := calls.Add(1)
+					length, err := io.Copy(io.Discard, q.Body)
+					if q.Method != "POST" || length == 0 || err != nil {
+						t.Error("unexpected upstream request")
+					}
+					w.Header().Set("Content-Type", "application/json")
+					if p.name == "mj" {
+						if q.URL.Path != p.path {
+							t.Error("unexpected MJ path")
+						}
+						fmt.Fprintf(w, `{"code":1,"description":"accepted","result":"mj-%d"}`, n)
+					} else {
+						if q.URL.Path != ark {
+							t.Error("unexpected video path")
+						}
+						fmt.Fprintf(w, `{"id":"ark-%d"}`, n)
+					}
+				}))
+				defer up.Close()
+				db := openIsolatedPGTestDB(t)
+				if _, err := migrate.Up(db, os.DirFS(filepath.Join("..", "..", "..", "migrations"))); err != nil {
+					t.Fatal("migrations")
+				}
+				set := func(key, value string) {
+					t.Helper()
+					if err := db.Exec("INSERT INTO ext_settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value", key, value).Error; err != nil {
+						t.Fatal("configure")
+					}
+				}
+				set("email_verification_enabled", "false")
+				log := slog.New(slog.NewTextHandler(io.Discard, nil))
+				engine, srv := NewWithServer(db, Options{AuthSecret: testSecret, AdminToken: []byte(testAdminToken), Keyring: testKeyring(t), AuthRateBurst: 100000, Log: log})
+				app := &gin999{engine: engine, srv: srv}
+				if p.name == "mj" {
+					setupMJEnv(t, app, db, up.URL)
+				} else {
+					setupTaskEnv(t, app, db, up.URL+"/api/v3")
+				}
+				key, org := seedUserWithCredit(t, app, "history-replay@example.test", "1000")
+				if mode == "enabled" {
+					set("media.workflow", fmt.Sprintf(`{"org_ids":[%d],"models":{"mj_imagine":{},"seedance-test":{}}}`, uint64(org)))
+				}
+				first := ""
+				for i := 0; i < 2; i++ {
+					q := httptest.NewRequest("POST", p.path, strings.NewReader(p.body))
+					q.Header.Set("Authorization", "Bearer "+key)
+					q.Header.Set("Content-Type", "application/json")
+					if mode != "plain" {
+						q.Header.Set("Idempotency-Key", "same-logical-submit")
+					}
+					w := httptest.NewRecorder()
+					engine.ServeHTTP(w, q)
+					var obj map[string]any
+					if json.Unmarshal(w.Body.Bytes(), &obj) != nil {
+						t.Fatal("non-JSON reply")
+					}
+					id, _ := obj[p.field].(string)
+					var counts struct{ Tasks, Holds, Active int }
+					if err := db.Raw(`SELECT (SELECT COUNT(*) FROM tasks) AS tasks,(SELECT COUNT(*) FROM ledger_holds) AS holds,(SELECT COUNT(*) FROM ledger_holds WHERE status=0) AS active`).Scan(&counts).Error; err != nil {
+						t.Fatal("task and hold counts")
+					}
+					row := map[string]any{"route": p.name, "mode": mode, "step": i + 1, "http": w.Code, "sends": calls.Load(),
+						"id": id != "", "repeat": first != "" && first == id, "tasks": counts.Tasks, "holds": counts.Holds, "active": counts.Active, "retention": w.Header().Get("Idempotency-Retention") == "86400"}
+					raw, err := json.Marshal(row)
+					if err != nil {
+						t.Fatal(err)
+					}
+					fmt.Printf("TASK_HEADER_OBS %s\n", raw)
+					first = id
+				}
+			})
+		}
+	}
+}

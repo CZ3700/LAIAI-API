@@ -1,5 +1,19 @@
 # 使用原始断言对照旧版业务
 
+## 四条任务入口的重复提交
+
+用相同[观察代码](task_headers_test.go.txt)比较带与不带 `Idempotency-Key` 的同体提交。使用两份隔离测试库，按场景另建 schema。每次上游创建给独立编号。新版本增加显式启用模型与组织的对照。每组仅计创建及一次重放，不包括故障恢复、终态、实际扣款与成片交付。
+
+```sh
+H=scripts/relay-conformance/history/task_headers.py
+args=(--base "$BASE" --candidate "$CANDIDATE" --pg-bin "$PG_BIN" --out "$OUT")
+python3 -B "$H" "${args[@]}"
+python3 -B "$H" "${args[@]}" --verify
+python3 -B -m unittest discover -s scripts/relay-conformance/history
+```
+
+原始归档、干净的候选工作树、原生 PostgreSQL 16 程序目录和未占用的输出目录分别传入。验证脚本只启动临时本地库，复算时检查版本、程序和原始记录摘要。报告不保留原文、凭据或订单编号。对照结果要求原版带相同键仍发起两次，新版默认带键被拒、显式启用只创建一次。将这些断言当成版本差异检查，不能计为两版功能没有变化。
+
 ## 对照注册表和平台渠道
 
 使用与下文历史回放相同的旧版归档 `BASE`、Go 1.26.10 和干净的候选工作树。`PROFILES` 指向尚不存在的输出目录。采集器只给两个版本叠加相同的测试，读编译后的注册表和真实适配器类型。管理接口只在候选版的隔离内存库中运行，内置验证导出两页共 215 条合成平台渠道，其中 7 条与新增的固定协议或任务渠道同名。
