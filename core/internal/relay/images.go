@@ -146,7 +146,15 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 	if !valid {
 		return
 	}
-	check := func(_ *Channel, _, target string) *relayInputError {
+	check := func(ch *Channel, upstream, target string) *relayInputError {
+		if wrappedFluxInput(rawMap, upstream) && channelAdapterFamily(ch) == "replicate" {
+			if n != 1 {
+				return &relayInputError{"FLUX input requires a single output"}
+			}
+			if _, problem := unpackFluxInput(body); problem != nil {
+				return problem
+			}
+		}
 		return checkImageConversion(rawMap, inputEncoding, target)
 	}
 	view := r.pinMode(c, key, finish, modeDemand{model: model, mode: ModeImagesGenerations, image: hosted, check: check})

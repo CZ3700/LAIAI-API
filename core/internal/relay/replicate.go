@@ -53,6 +53,13 @@ func buildReplicateImagesRequest(ctx context.Context, ch *Channel, credential st
 	if err := json.Unmarshal(rawBody, &req); err != nil {
 		return nil, fmt.Errorf("replicate: bad request body: %w", err)
 	}
+	if wrappedFluxInput(req, upModel) {
+		var problem *relayInputError
+		req, problem = unpackFluxInput(rawBody)
+		if problem != nil {
+			return nil, problem
+		}
+	}
 	input := map[string]any{}
 	for k, v := range req {
 		if !replicateExcludedKeys[k] {
