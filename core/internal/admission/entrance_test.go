@@ -109,3 +109,76 @@ func TestR09Limits(t *testing.T) {
 	}
 	i()
 }
+
+func TestR09ClassifyAfterDecode(t *testing.T) {
+	g := NewEntrance(2, Policy{Total: 2, ReserveInteractive: 1, Interactive: 1, Long: 2})
+	ctx := t.Context()
+	stream, ok := g.Begin(ctx, 5, "decode")
+	if !ok || !stream.Classify(ctx, "long") {
+		t.Fatal("long")
+	}
+	defer stream.Close()
+	overflow, ok := g.Begin(ctx, 6, "decode")
+	if !ok {
+		t.Fatal("expected parse slot")
+	}
+	if _, ok := g.Take(ctx, 7, "interactive"); ok {
+		t.Fatal("parse outside total limit")
+	}
+	if overflow.Classify(ctx, "long") {
+		t.Fatal("borrowed interactive reserve")
+	}
+	short, ok := g.Begin(ctx, 6, "decode")
+	if !ok || !short.Classify(ctx, "interactive") {
+		t.Fatal("lost interactive reserve")
+	}
+	overflow.Close()
+	if a, q := g.Snapshot(); a != 2 || q != 0 {
+		t.Fatalf("late close transferred slot %d/%d", a, q)
+	}
+	short.Close()
+	short.Close()
+	if !stream.Classify(ctx, "interactive") {
+		t.Fatal("fallback to shorter model")
+	}
+	if _, ok := g.Take(ctx, 7, "interactive"); ok {
+		t.Fatal("per-class cap skipped after fallback")
+	}
+	stream.Close()
+	if a, q := g.Snapshot(); a != 0 || q != 0 {
+		t.Fatalf("leak %d/%d", a, q)
+	}
+}
+
+func TestR09OnlyOneQueue(t *testing.T) {
+	g := NewEntrance(2, Policy{Total: 2, Interactive: 1, Long: 1, QueueMS: 100})
+	ctx := t.Context()
+	short, _ := g.Take(ctx, 1, "interactive")
+	defer short()
+	long, _ := g.Take(ctx, 2, "long")
+	defer long()
+	result := make(chan *Ticket, 1)
+	go func() { slot, _ := g.Begin(ctx, 3, "decode"); result <- slot }()
+	end := time.Now().Add(2 * time.Second)
+	for {
+		if _, q := g.Snapshot(); q == 1 {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("request did not enter queue")
+		}
+		runtime.Gosched()
+	}
+	long()
+	slot := <-result
+	if slot == nil {
+		t.Fatal("waiting request expired")
+	}
+	defer slot.Close()
+	if slot.Classify(ctx, "interactive") || !slot.waited {
+		t.Fatal("requeued request after waiting for decode slot")
+	}
+	if a, q := g.Snapshot(); a != 1 || q != 0 {
+		t.Errorf("leak %d/%d", a, q)
+	}
+}

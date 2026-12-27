@@ -559,8 +559,8 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		// 异步任务（Seedance 类视频生成，设计 §4.4 Task API）
 		// 数据面体上限（P0-2）：与 relay 各端点 io.LimitReader 同一上限，超限 413
 		vg := r.Group("", echoTraceHeaders(), bodyLimit(relay.MaxRequestBodySize))
-		if inflightGuard != nil {
-			vg.Use(inflightGuard)
+		if guard := inflightByClass(rl, mediaClass); guard != nil {
+			vg.Use(guard)
 		}
 		// Seedance / 火山方舟原生异步视频任务入站（/api/v3/contents/generations/tasks）
 		vg.POST("/api/v3/contents/generations/tasks", ts.HandleArkNativeCreate)

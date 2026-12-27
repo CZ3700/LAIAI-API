@@ -85,9 +85,8 @@ func (r *Relay) serveNativeOperation(c *gin.Context, key *identity.APIKey, op *n
 		}
 	}()
 	defer closeForward(c)
-	opts := forwardOpts{dispatchClass: "interactive", key: key, hold: hold, model: op.model, policy: resolveRoutePolicy(c, key), modality: op.name, logLabel: op.name, boundInput: op.estimated}
+	opts := forwardOpts{dispatchClass: generationClass(op.stream, op.output), key: key, hold: hold, model: op.model, policy: resolveRoutePolicy(c, key), modality: op.name, logLabel: op.name, boundInput: op.estimated}
 	if op.stream {
-		opts.dispatchClass = "long"
 		opts.attemptTimeout = r.streamMaxDuration
 	}
 	opts.eligible = func(ch *Channel) bool {

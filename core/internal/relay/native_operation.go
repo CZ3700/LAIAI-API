@@ -303,6 +303,9 @@ func (r *Relay) HandleNativeOperation(c *gin.Context) {
 	if !r.modelAdmission(c, key, op.model) {
 		return
 	}
+	if !classifyGeneration(c, generationClass(op.stream, op.output)) {
+		return
+	}
 	view := r.pinMode(c, key, nil, modeDemand{model: op.model, operation: op})
 	if view == nil {
 		return

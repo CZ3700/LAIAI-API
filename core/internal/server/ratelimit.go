@@ -123,8 +123,7 @@ func echoTraceHeaders() gin.HandlerFunc {
 				c.Header(k, values[0])
 			}
 		}
-		path := c.FullPath()
-		media := ingressClass(c) == "media" || strings.Contains(path, "/tts/") || strings.Contains(path, "/tools-sync/") || strings.Contains(path, "/multimodal-generation/") || path == "/api/v3/contents/generations" || strings.Contains(path, "/wand/")
+		media := ingressClass(c) == "media"
 		relay.StartRequest(c, media)
 		c.Next()
 	}

@@ -1201,6 +1201,12 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	defer wire.idle()
 	req := maps.Clone(payload.req)
 	req["model"] = model
+	// fallback 链重入（设计 §4.4）：inv 是跨模型共享的同一指针。重置上一模型可能写下的诊断字段，
+	// 否则本模型若在进入换渠道循环体前就终态失败（无渠道/余额不足/quota 不足），记录会残留上一模型的
+	// channel_id/provider/错误码（对抗 review：观测数据失真，误把 no_channel 归因到无关渠道）。
+	inv.ChannelID, inv.Provider, inv.UpstreamErrorCode = 0, "", ""
+	inv.ForwardRuleEID, inv.BillingRulePID, inv.UpstreamCostRatio = "", "", decimal.NewFromInt(1)
+
 	var choice affinityChoice
 	var choiceErr error
 	if payload.protocol.previousID == "" && payload.protocol.ws == nil && !payload.protocol.background && !payload.protocol.store {
@@ -1210,21 +1216,6 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		finish(invocation.StatusUpstreamError, 400, "explicit session required")
 		relayErr(c, 400, choiceErr.Error())
 		return chatDone
-	}
-	observed, creation, affStatus := r.aff.begin(c.Request.Context(), choice)
-	if affStatus != 0 {
-		finish(invocation.StatusNoChannel, affStatus, "session route unavailable")
-		c.Header("Retry-After", "1")
-		relayErr(c, affStatus, "session route unavailable")
-		return chatDone
-	}
-	if creation != nil {
-		original := c.Request
-		c.Request = c.Request.WithContext(creation.Context)
-		defer func() { c.Request = original; creation.Close() }()
-	}
-	if choice.strict && observed.hit {
-		last = true
 	}
 	body := payload.raw
 	maxTokens := int64(defaultMaxTokens)
@@ -1311,12 +1302,29 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		holdOutput = maxTokens * candidates
 	}
 	inv.Model, inv.IsStream = model, stream
-	// fallback 链重入（设计 §4.4）：inv 是跨模型共享的同一指针。重置上一模型可能写下的诊断字段，
-	// 否则本模型若在进入换渠道循环体前就终态失败（无渠道/余额不足/quota 不足），记录会残留上一模型的
-	// channel_id/provider/错误码（对抗 review：观测数据失真，误把 no_channel 归因到无关渠道）。
-	inv.ChannelID, inv.Provider, inv.UpstreamErrorCode = 0, "", ""
-	inv.ForwardRuleEID, inv.BillingRulePID, inv.UpstreamCostRatio = "", "", decimal.NewFromInt(1)
-
+	class := generationClass(stream, holdOutput)
+	if payload.protocol.ws != nil {
+		class = "ws_turn"
+	}
+	if !classifyGeneration(c, class) {
+		finish(invocation.StatusNoChannel, http.StatusTooManyRequests, "workload at capacity")
+		return chatDone
+	}
+	observed, creation, affStatus := r.aff.begin(c.Request.Context(), choice)
+	if affStatus != 0 {
+		finish(invocation.StatusNoChannel, affStatus, "session route unavailable")
+		c.Header("Retry-After", "1")
+		relayErr(c, affStatus, "session route unavailable")
+		return chatDone
+	}
+	if creation != nil {
+		original := c.Request
+		c.Request = c.Request.WithContext(creation.Context)
+		defer func() { c.Request = original; creation.Close() }()
+	}
+	if choice.strict && observed.hit {
+		last = true
+	}
 	// 3. 定价与规则解析（优先按路由预测渠道单模型 billing_rule_id 覆盖 → model_rule_bindings + billing_rules → legacy model_prices）
 	payload.protocol.demand.body = req
 	payload.protocol.demand.output = requestedMaxOutput(req)
@@ -1702,13 +1710,6 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 		if logContentEnabled {
 			capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
-		}
-		class := "interactive"
-		if stream || holdOutput >= 8192 {
-			class = "long"
-		}
-		if payload.protocol.ws != nil {
-			class = "ws_turn"
 		}
 		budget.adapterModelDenied = false
 		budget.adapterModelPool = ""

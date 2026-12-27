@@ -97,18 +97,50 @@ func (r *Relay) EnterRequest(c *gin.Context, class string) (func(), bool) {
 		}
 	}
 	begin := time.Now()
-	release, ok := r.Entrance.Take(ctx, org, class)
+	ticket, ok := r.Entrance.Begin(ctx, org, class)
 	if p, _ := ctx.Value(phaseKey{}).(*requestPhases); p != nil {
 		p.admitted = max(1, time.Since(p.start).Microseconds())
 		p.queue = time.Since(begin).Microseconds()
 	}
-	if ok && class == "ws" {
-		c.Set("relay.handshake.release", release)
+	if !ok {
+		return nil, false
 	}
-	return release, ok
+	if class == "ws" {
+		c.Set("relay.handshake.release", ticket.Close)
+	}
+	if class == "decode" {
+		c.Set("relay.ingress.ticket", ticket)
+	}
+	return ticket.Close, true
 }
 func releaseHandshake(c *gin.Context) {
 	if release, ok := c.Get("relay.handshake.release"); ok {
 		release.(func())()
 	}
+}
+
+func generationClass(stream bool, output int64) string {
+	if stream || output >= 8192 {
+		return "long"
+	}
+	return "interactive"
+}
+
+func classifyGeneration(c *gin.Context, class string) bool {
+	v, ok := c.Get("relay.ingress.ticket")
+	if !ok {
+		return true
+	}
+	ctx := c.Request.Context()
+	begin := time.Now()
+	allowed := v.(*admission.Ticket).Classify(ctx, class)
+	if p, _ := ctx.Value(phaseKey{}).(*requestPhases); p != nil {
+		p.queue += time.Since(begin).Microseconds()
+		p.admitted = max(1, time.Since(p.start).Microseconds())
+	}
+	if !allowed {
+		c.Header("Retry-After", "1")
+		protocolIngressError(c, http.StatusTooManyRequests, "server busy: workload capacity exceeded")
+	}
+	return allowed
 }

@@ -9,6 +9,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/laiai/laiai-next/core/internal/admission"
+	"github.com/laiai/laiai-next/core/internal/testredis"
 )
 
 // Exercise the real route table, auth, billing and transports. Hold the first
@@ -93,6 +96,93 @@ func TestR09LeaseLifetime(t *testing.T) {
 					t.Errorf("lease leaked: third status=%d upstream=%d before=%d %.160s", third.Code, calls.Load(), before, third.Body.String())
 				}
 			})
+		}
+	}
+}
+
+// Two active requests fit. Streaming and expensive work must leave the
+// one interactive slot available without adding another body reader.
+func TestR09GenerationReservation(t *testing.T) {
+	t.Run("local", func(t *testing.T) { verifyGenerationReservation(t, false) })
+	t.Run("two-gateways", func(t *testing.T) { verifyGenerationReservation(t, true) })
+}
+
+func verifyGenerationReservation(t *testing.T, shared bool) {
+	seed, db := setupRelayServer(t)
+	entered := make(chan struct{}, 3)
+	release := make(chan struct{}, 3)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(400)
+		_, _ = io.WriteString(w, `{"error":{"message":"bad input"}}`)
+	}))
+	defer up.Close()
+	defer close(release)
+	setupChannelAndPrice(t, seed, up.URL)
+	key, _ := seedUserWithCredit(t, seed, "reserve@example.com", "30")
+	opts := Options{AuthSecret: testSecret, AdminToken: []byte(testAdminToken), Keyring: testKeyring(t), Role: "gateway", Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	opts.Capacity = admission.Policy{Total: 2, Interactive: 1, Long: 1, ReserveInteractive: 1}
+	if shared {
+		opts.RedisRateLimiter = testredis.Start(t)
+		opts.Capacity.Shared = true
+	}
+	engine, s := NewWithServer(db, opts)
+	defer s.relay.StopInvalidations()
+	other, peer := engine, s
+	if shared {
+		other, peer = NewWithServer(db, opts)
+		defer peer.relay.StopInvalidations()
+	}
+	call := func(engine http.Handler, stream bool, output int) int {
+		w, _ := doReqHTTP(engine, http.MethodPost, "/v1/chat/completions", key, "", map[string]any{"model": "test-model", "messages": []any{map[string]any{"role": "user", "content": "hello"}}, "stream": stream, "max_tokens": output})
+		return w.Code
+	}
+	for _, tc := range []struct {
+		stream bool
+		budget int
+	}{{true, 8}, {false, 8192}} {
+		status := make(chan int, 3)
+		go func() { status <- call(engine, tc.stream, tc.budget) }()
+		await := func() {
+			t.Helper()
+			select {
+			case <-entered:
+			case code := <-status:
+				t.Fatalf("unexpected rejection %d", code)
+			case <-time.After(3 * time.Second):
+				t.Fatal("not dispatched")
+			}
+		}
+		await()
+		go func() { status <- call(other, true, 8) }()
+		select {
+		case <-entered:
+			t.Fatal("second expensive call consumed reserve")
+		case code := <-status:
+			if code != 429 {
+				t.Fatalf("expected 429, got %d", code)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("queued with queue disabled")
+		}
+		go func() { status <- call(other, false, 8) }()
+		await()
+		release <- struct{}{}
+		release <- struct{}{}
+		for range 2 {
+			if code := <-status; code != 400 {
+				t.Fatalf("expected upstream rejection, got %d", code)
+			}
+		}
+		if a, q := peer.relay.Entrance.Snapshot(); a+q != 0 {
+			t.Fatalf("peer leaked %d+%d", a, q)
+		}
+		if active, queued := s.relay.Entrance.Snapshot(); active+queued != 0 {
+			t.Fatalf("leaked %d+%d", active, queued)
 		}
 	}
 }
