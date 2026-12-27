@@ -34,8 +34,21 @@ func (t VeoTarget) Authorize(req *http.Request) {
 	}
 }
 
+// IsVertexOmni names deployments with a supported background video contract.
+// Do not infer this capability from a prefix or from text Interactions support.
+func IsVertexOmni(model string) bool {
+	switch model {
+	case "gemini-omni-1.2-flash", "gemini-omni-1.1-flash-preview", "gemini-omni-flash-preview":
+		return true
+	}
+	return false
+}
+
 func veoBase(ch *Channel, model string) (string, bool) {
-	if ch == nil || ch.OwnerOrgID != 0 || !validGoogleModel(model) || !strings.HasPrefix(model, "veo-") || len(model) <= 4 || len(model) > 255 {
+	if ch == nil || ch.OwnerOrgID != 0 || !validGoogleModel(model) || len(model) <= 4 || len(model) > 255 {
+		return "", false
+	}
+	if !strings.HasPrefix(model, "veo-") && !(ch.Provider == "vertex" && IsVertexOmni(model)) {
 		return "", false
 	}
 	if ch.Provider == "vertex" {
@@ -76,6 +89,14 @@ func veoBase(ch *Channel, model string) (string, bool) {
 // Use the resolved deployment, not the public alias or the text/chat adapter.
 // A configured cloud capability list may narrow the provider's default.
 func (ch *Channel) AllowsVeo(model string) bool {
+	return strings.HasPrefix(model, "veo-") && ch.allowsGoogleVideo(model)
+}
+
+func (ch *Channel) AllowsVertexOmni(model string) bool {
+	return IsVertexOmni(model) && ch.allowsGoogleVideo(model)
+}
+
+func (ch *Channel) allowsGoogleVideo(model string) bool {
 	if _, ok := veoBase(ch, model); !ok {
 		return false
 	}
@@ -97,7 +118,8 @@ func (m *CredentialManager) AuthorizeVeo(ctx context.Context, ch *Channel, id ui
 		return ctx, target, nil
 	}
 	region, sa, err := parseVertexCred(credential)
-	if err != nil || !cloudLocation.MatchString(region) || !cloudProject.MatchString(sa.ProjectID) || m == nil {
+	omni := IsVertexOmni(model)
+	if err != nil || !cloudLocation.MatchString(region) || omni && region != "global" || !cloudProject.MatchString(sa.ProjectID) || m == nil {
 		return ctx, target, ErrCredentialUnavailable
 	}
 	if base == "" {
@@ -114,6 +136,10 @@ func (m *CredentialManager) AuthorizeVeo(ctx context.Context, ch *Channel, id ui
 	target = VeoTarget{
 		BaseURL: base + "/v1", Resource: "projects/" + sa.ProjectID + "/locations/" + region + "/publishers/google/models/" + model,
 		project: sa.ProjectID, token: token,
+	}
+	if omni {
+		target.BaseURL = base + "/v1beta1"
+		target.Resource = "projects/" + sa.ProjectID + "/locations/global/interactions"
 	}
 	return ctx, target, nil
 }

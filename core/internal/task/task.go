@@ -1075,6 +1075,11 @@ func (s *Service) configureTaskRoute(ctx context.Context, policy mediaPolicy, in
 	if _, xai := ad.(xaiVideoTask); xai && (bRule != nil || price == nil || !price.PerCallUSD.IsPositive()) {
 		return nil, errUnsupportedAction
 	}
+	if in.host != nil && in.host.Vendor == "vertex-ai" && relay.IsVertexOmni(in.Model) {
+		if _, native := ad.(*nativeVeoTask); !native || fwd != nil || bRule != nil || price == nil || !price.PerCallUSD.IsPositive() {
+			return nil, errUnsupportedAction
+		}
+	}
 	image := in.dashScopeNative && relay.IsDashScopeImage(reqPath)
 	if in.dashScopeNative && !allowsDashScopeTaskPrice(image, bRule, price) {
 		return nil, relay.ErrModelNotPriced

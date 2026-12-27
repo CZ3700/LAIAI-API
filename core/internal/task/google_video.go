@@ -25,6 +25,7 @@ type nativeVeoTask struct {
 	client           *http.Client
 	model, operation string
 	target           relay.VeoTarget
+	omni             bool
 }
 
 func nativeVeoVersion(provider string) string {
@@ -39,6 +40,17 @@ func nativeVeoVersion(provider string) string {
 }
 
 func (a *nativeVeoTask) plan(in *SubmitInput, model string, policy mediaPolicy) error {
+	if relay.IsVertexOmni(model) || relay.IsVertexOmni(in.Model) {
+		if in.host == nil || in.host.Vendor != "vertex-ai" || !in.versioned || model != in.Model || !a.channel.AllowsVertexOmni(model) {
+			return relay.ErrNoChannel
+		}
+		if slices.Contains(policy.DisabledAdapters, "vertex/"+omniVideoAction+"/"+omniVideoVersion) {
+			return errUnsupportedAction
+		}
+		a.model, a.omni = model, true
+		in.protocol = nativeProtocol{Version: omniVideoVersion, Action: omniVideoAction, Native: true}
+		return nil
+	}
 	if !a.channel.AllowsVeo(model) {
 		return relay.ErrNoChannel
 	}
@@ -111,7 +123,16 @@ func (a *nativeVeoTask) request(ctx context.Context, path string, payload any) (
 }
 
 func (a *nativeVeoTask) SubmitRequest(ctx context.Context, ch *relay.Channel, _ string, in SubmitInput) (*http.Request, error) {
-	if a.model != in.wireModel(ch) || a.target.Resource == "" || !in.protocol.Native || in.protocol.Action != predictVideo {
+	if a.model != in.wireModel(ch) || a.target.Resource == "" || !in.protocol.Native {
+		return nil, errUnavailable
+	}
+	if a.omni {
+		if in.protocol.Version != omniVideoVersion || in.protocol.Action != omniVideoAction || in.RawBody["model"] != a.model {
+			return nil, errUnavailable
+		}
+		return a.request(ctx, a.target.Resource, in.RawBody)
+	}
+	if in.protocol.Action != predictVideo {
 		return nil, errUnavailable
 	}
 	return a.request(ctx, a.target.Resource+":"+predictVideo, in.RawBody)
@@ -120,7 +141,11 @@ func (a *nativeVeoTask) SubmitRequest(ctx context.Context, ch *relay.Channel, _ 
 var veoOperationID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,255}$`)
 
 func (a *nativeVeoTask) accepts(name string) bool {
-	id, ok := strings.CutPrefix(name, a.target.Resource+"/operations/")
+	prefix := a.target.Resource + "/operations/"
+	if a.omni {
+		prefix = a.target.Resource + "/"
+	}
+	id, ok := strings.CutPrefix(name, prefix)
 	return a.target.Resource != "" && ok && validRemoteID(name) && veoOperationID.MatchString(id)
 }
 
@@ -139,6 +164,9 @@ func (a *nativeVeoTask) ParseSubmit(resp *http.Response) (string, error) {
 		return "", ErrMissingUpstreamTaskID
 	}
 	name, _ := body["name"].(string)
+	if a.omni {
+		name = a.interactionName(body)
+	}
 	if !a.accepts(name) || body["error"] != nil {
 		return "", ErrMissingUpstreamTaskID
 	}
@@ -148,6 +176,9 @@ func (a *nativeVeoTask) ParseSubmit(resp *http.Response) (string, error) {
 func (a *nativeVeoTask) QueryRequest(ctx context.Context, _ *relay.Channel, _ string, name string) (*http.Request, error) {
 	if !a.accepts(name) || name != a.operation {
 		return nil, errRemoteConflict
+	}
+	if a.omni {
+		return a.request(ctx, name, nil)
 	}
 	if a.channel.Provider == "vertex" {
 		return a.request(ctx, a.target.Resource+":"+fetchVideo, map[string]string{"operationName": name})
@@ -205,6 +236,9 @@ func (a *nativeVeoTask) operationResult(resp *http.Response) (QueryResult, strin
 	if err != nil {
 		return QueryResult{}, "", err
 	}
+	if a.omni {
+		return a.interactionResult(body)
+	}
 	name, _ := body["name"].(string)
 	if name != a.operation || !a.accepts(name) {
 		return QueryResult{}, "", errRemoteConflict
@@ -245,15 +279,10 @@ func (a *nativeVeoTask) operationResult(resp *http.Response) (QueryResult, strin
 		video, _ := videos[0].(map[string]any)
 		data, _ := video["bytesBase64Encoded"].(string)
 		media, _ := video["mimeType"].(string)
-		sum := sha256.New()
-		if !videoMediaType(media) || video["gcsUri"] != nil || !decodeGoogleMedia(sum, data) {
+		if video["gcsUri"] != nil {
 			return QueryResult{}, "", errRemoteConflict
 		}
-		// Only the operation, type and digest survive settlement. A later
-		// fetch must deliver the same bytes even if the name is unchanged.
-		ref := name + "#" + media + "#" + hex.EncodeToString(sum.Sum(nil))
-		clip := Artifact{Kind: "video", Ref: ref, MediaType: media}
-		return QueryResult{Status: StatusSucceeded, ResultRef: ref, Artifacts: []Artifact{clip}}, data, nil
+		return inlineVertexVideo(name, media, data)
 	}
 	samples, _ := result["generatedSamples"].([]any)
 	if len(samples) != 1 {
@@ -267,6 +296,18 @@ func (a *nativeVeoTask) operationResult(resp *http.Response) (QueryResult, strin
 		return QueryResult{}, "", errRemoteConflict
 	}
 	return QueryResult{Status: StatusSucceeded, ResultRef: ref}, "", nil
+}
+
+// Only the operation, type and digest survive settlement. A later fetch
+// must deliver the same bytes even if the resource name is unchanged.
+func inlineVertexVideo(name, media, data string) (QueryResult, string, error) {
+	sum := sha256.New()
+	if !videoMediaType(media) || !decodeGoogleMedia(sum, data) {
+		return QueryResult{}, "", errRemoteConflict
+	}
+	ref := name + "#" + media + "#" + hex.EncodeToString(sum.Sum(nil))
+	clip := Artifact{Kind: "video", Ref: ref, MediaType: media}
+	return QueryResult{Status: StatusSucceeded, ResultRef: ref, Artifacts: []Artifact{clip}}, data, nil
 }
 
 // Files must belong to the selected channel. Normalize the public API file
@@ -347,7 +388,15 @@ func googleVideoAdapter(ctx context.Context, ch *relay.Channel, original *Task) 
 		return nil, false
 	}
 	if original != nil {
-		if parseTaskRequestMeta(original.RequestMetaJSON).AdapterVersion != version {
+		meta := parseTaskRequestMeta(original.RequestMetaJSON)
+		if meta.AdapterVersion == omniVideoVersion {
+			if ch.Provider != "vertex" || original.WorkflowVersion != 2 || !relay.IsVertexOmni(original.UpstreamModel) ||
+				meta.ProtocolAction != omniVideoAction || meta.Host == nil || meta.Host.Vendor != "vertex-ai" {
+				return nil, false
+			}
+			return &nativeVeoTask{channel: ch, model: original.UpstreamModel, operation: original.UpstreamTaskID, omni: true}, true
+		}
+		if meta.AdapterVersion != version || relay.IsVertexOmni(original.UpstreamModel) {
 			return nil, false
 		}
 		return &nativeVeoTask{channel: ch, model: original.UpstreamModel, operation: original.UpstreamTaskID}, true

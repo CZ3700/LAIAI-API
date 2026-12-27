@@ -5,6 +5,8 @@ import (
 	"math"
 	"strconv"
 	"strings"
+
+	"github.com/laiai/laiai-next/core/internal/relay"
 )
 
 // A media generation is a single prompt. Neither prior assistant output
@@ -121,6 +123,9 @@ func hostedInput(vendor, model, prompt string, fields map[string]any) (SubmitInp
 		}
 		return in, nil
 	case "google", "vertex-ai":
+		if vendor == "vertex-ai" && relay.IsVertexOmni(model) {
+			return omniVideoInput(model, prompt, fields)
+		}
 		names := map[string]string{"ratio": "aspectRatio", "duration": "durationSeconds", "resolution": "resolution", "seed": "seed", "negative_prompt": "negativePrompt", "generate_audio": "generateAudio"}
 		params := map[string]any{}
 		for k, v := range fields {
