@@ -491,6 +491,10 @@ func (s *Service) handleWorkflowCallback(c *gin.Context, t *Task, raw []byte, bo
 		return
 	}
 	bodySID, headerSID := extractJSONString(body, "safety_identifier"), strings.TrimSpace(c.GetHeader("X-Safety-Identifier"))
+	if t.Provider == "midjourney" && !normalizeMJIdentity(raw, body, "") {
+		taskErr(c, http.StatusBadRequest, "invalid upstream task id")
+		return
+	}
 	remote := extractCallbackUpstreamID(body)
 	if t.UpstreamTaskID == "" {
 		remote = callbackTaskID(meta, remote)

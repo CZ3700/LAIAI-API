@@ -339,3 +339,100 @@ func TestMJExplicitDuplicateScope(t *testing.T) {
 		})
 	}
 }
+
+// Adjacent numeric IDs above the IEEE-754 exact range must remain distinct
+// through create, poll, the legacy fetch proxy and signed callbacks.
+func TestMediaMJNumericIdentity(t *testing.T) {
+	const first = "9007199254740992"
+	const second = "9007199254740993"
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			var sends atomic.Int32
+			var spoof atomic.Bool
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method == "POST" {
+					fmt.Fprintf(w, `{"code":1,"result":%d}`, int64(9007199254740991)+int64(sends.Add(1)))
+					return
+				}
+				remote := strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, "/mj/task/"), "/fetch")
+				if remote != first && remote != second {
+					http.Error(w, "unexpected task", 404)
+					return
+				}
+				if spoof.Load() {
+					remote = first
+				}
+				fmt.Fprintf(w, `{"id":%s,"task_id":%s,"status":"IN_PROGRESS","buttons":[{"label":"action"}]}`, remote, remote)
+			}))
+			t.Cleanup(up.Close)
+			r := newMediaRig(t, up.URL, 100)
+			setupMJEnv(t, r.app, r.db, up.URL)
+			mediaSQL(t, r.db, "UPDATE channels SET max_concurrent_tasks=10 WHERE name='mj'")
+			if version == 2 {
+				r.policy["models"] = map[string]any{"mj_imagine": map[string]any{"create_rpm": 10}}
+				r.configure(t)
+			}
+			submit := func(remote string) string {
+				t.Helper()
+				w, o := mediaReq(r.other, "POST", "/mj/submit/imagine", r.key, fmt.Sprintf(`{"prompt":%q}`, "synthetic-"+remote), nil)
+				id, ok := o["result"].(string)
+				if w.Code != 200 || !ok || id == "" {
+					t.Fatalf("submit failed: %d %v", w.Code, o)
+				}
+				var actual string
+				if err := r.db.Raw("SELECT upstream_task_id FROM tasks WHERE task_id=?", id).Scan(&actual).Error; err != nil || actual != remote {
+					t.Fatalf("stored %q, want exact remote %q, err=%v", actual, remote, err)
+				}
+				return id
+			}
+			a, b := submit(first), submit(second)
+			if a == b || sends.Load() != 2 {
+				t.Fatalf("unexpected duplicate %s %s creates=%d", a, b, sends.Load())
+			}
+			assertStatus := func(id, status string) {
+				t.Helper()
+				var actual string
+				if err := r.db.Raw("SELECT status FROM tasks WHERE task_id=?", id).Scan(&actual).Error; err != nil || actual != status {
+					t.Fatalf("status %s = %s want %s, err=%v", id, actual, status, err)
+				}
+			}
+			r.other.srv.taskService.PollOnce(t.Context())
+			assertStatus(a, task.StatusRunning)
+			assertStatus(b, task.StatusRunning)
+			if version == 1 {
+				w, o := mediaReq(r.other, "GET", "/mj/task/"+b+"/fetch", r.key, "", nil)
+				if w.Code != 200 || o["id"] != b || o["task_id"] != b || o["buttons"] == nil || strings.Contains(w.Body.String(), second) {
+					t.Fatalf("proxy ID rewrite %d %v", w.Code, o)
+				}
+				spoof.Store(true)
+				w, o = mediaReq(r.other, "GET", "/mj/task/"+b+"/fetch", r.key, "", nil)
+				if w.Code != 200 || o["id"] != b || o["buttons"] != nil || strings.Contains(w.Body.String(), first) {
+					t.Fatalf("proxied mismatched task %d %v", w.Code, o)
+				}
+			}
+			var path, sid string
+			wantMismatch := 409
+			if version == 1 {
+				if err := r.db.Raw(`SELECT COALESCE(request_meta_json::jsonb->>'safety_identifier','') FROM tasks WHERE task_id=?`, b).Scan(&sid).Error; err != nil {
+					t.Fatal(err)
+				}
+				path = "/api/v1/relay/vendor-callback/" + b + "?sig=" + task.SignVendorCallback(b, sid, testSecret)
+				wantMismatch = 403
+			} else {
+				path, sid = signedMediaEvent(t, r, b)
+			}
+			event := func(remote string, expect int) {
+				t.Helper()
+				w, o := mediaReq(r.app, "POST", path, "", fmt.Sprintf(`{"id":%s,"status":"SUCCESS","imageUrl":"https://cdn.example.invalid/ok.png","safety_identifier":%q}`, remote, sid), nil)
+				if w.Code != expect {
+					t.Fatalf("callback %s code=%d want=%d %v", remote, w.Code, expect, o)
+				}
+			}
+			event(first, wantMismatch)
+			assertStatus(b, task.StatusRunning)
+			event(second, 200)
+			assertStatus(b, task.StatusSucceeded)
+			assertStatus(a, task.StatusRunning)
+		})
+	}
+}
