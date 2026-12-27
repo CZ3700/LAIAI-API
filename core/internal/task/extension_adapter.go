@@ -31,13 +31,20 @@ func usesNativeTask(provider, converter string) bool {
 
 // An extension is resolved by the authenticated task identity, never a
 // provider name from the request body. Native task adaptors remain first.
-func (s *Service) taskAdaptor(ctx context.Context, ch *relay.Channel, fwd *forward.ResolvedForward, orgID, keyID uint64, model, taskID string, continuation bool) (Adaptor, error) {
+func (s *Service) taskAdaptor(ctx context.Context, ch *relay.Channel, fwd *forward.ResolvedForward, orgID, keyID uint64, model, taskID string, original *Task) (Adaptor, error) {
+	continuation := original != nil
 	if ch == nil || (!continuation && !relay.AllowsVendor(ctx, ch.Provider)) {
 		return nil, ErrNoTaskAdaptor
 	}
 	if usesNativeTask(ch.Provider, ch.Converter) {
 		if continuation && !s.acceptsNativeTask(ctx, orgID, keyID, taskID) {
 			return nil, relay.ErrAdapterUnavailable
+		}
+		if native, ok := googleVideoAdapter(ctx, ch, original); ok {
+			if fwd != nil {
+				return nil, ErrNoTaskAdaptor
+			}
+			return native, nil
 		}
 		ad, err := adaptorForTask(ch.Provider, fwd)
 		if !continuation && fwd != nil && relay.VendorFamily(ctx) != "" {

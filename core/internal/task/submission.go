@@ -77,7 +77,7 @@ func submissionHash(in SubmitInput) (string, error) {
 	// aliases of a generic create have no additional action component.
 	path := strings.TrimPrefix(in.InboundPath, "/v1/")
 	route := ""
-	for _, prefix := range []string{"/api/v1/tools/", "/ent/v2/", "text-to-video/", "image-to-video/", "omni-video/"} {
+	for _, prefix := range []string{"/api/v1/tools/", "/ent/v2/", "text-to-video/", "image-to-video/", "omni-video/", "projects/", "v1beta1/projects/", "v1beta/models/"} {
 		if strings.HasPrefix(strings.TrimPrefix(path, "/"), strings.TrimPrefix(prefix, "/")) {
 			route = strings.TrimPrefix(path, "/")
 			break

@@ -275,7 +275,7 @@ func (s *Service) HandleContent(c *gin.Context) {
 		return
 	}
 	ch = ch.ForTaskContinuation(t.Model, t.UpstreamModel)
-	ad, err := s.taskAdaptor(c.Request.Context(), ch, nil, t.OrgID, t.APIKeyID, t.Model, t.TaskID, true)
+	ad, err := s.taskAdaptor(c.Request.Context(), ch, nil, t.OrgID, t.APIKeyID, t.Model, t.TaskID, t)
 	if err != nil {
 		taskErr(c, http.StatusBadGateway, "provider unavailable")
 		return
@@ -287,6 +287,9 @@ func (s *Service) HandleContent(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	id, credential, enc, err := s.taskCredential(ctx, t, ch)
+	if err == nil {
+		ctx, err = s.authorizeVeo(ctx, ad, id, credential)
+	}
 	if err != nil || s.validateDispatchCredential(ctx, ch, t.OrgID, id, t.Model, enc) != nil {
 		taskErr(c, 502, "channel credential unavailable")
 		return
@@ -298,7 +301,7 @@ func (s *Service) HandleContent(c *gin.Context) {
 	if _, ext := ad.(*extensionTask); !ext {
 		s.guardTaskClient(guarded, ch, t.OrgID, id, t.Model, enc, true)
 	}
-	rc, contentType, err := streamer.StreamResult(c.Request.Context(), guarded, ch, credential, t.ResultRef)
+	rc, contentType, err := streamer.StreamResult(ctx, guarded, ch, credential, t.ResultRef)
 	if err != nil {
 		if downloadLimited(c, err) {
 			return
@@ -391,5 +394,10 @@ func (s *Service) authKey(c *gin.Context) (*identity.APIKey, bool) {
 }
 
 func taskErr(c *gin.Context, code int, msg string) {
+	switch relay.VendorFamily(c.Request.Context()) {
+	case "google", "vertex-ai":
+		relay.GoogleVideoError(c, code, msg)
+		return
+	}
 	c.AbortWithStatusJSON(code, gin.H{"error": gin.H{"message": msg, "type": "laiai_task_error"}})
 }

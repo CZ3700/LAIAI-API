@@ -199,7 +199,7 @@ func (s *Service) resolveArtifact(ctx context.Context, t *Task, a *Artifact, all
 		if err != nil {
 			return false
 		}
-		ad, err := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.dispatchModel(), t.TaskID, true)
+		ad, err := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.dispatchModel(), t.TaskID, t)
 		if err != nil {
 			return false
 		}
@@ -219,6 +219,11 @@ func (s *Service) resolveArtifact(ctx context.Context, t *Task, a *Artifact, all
 			if err != nil {
 				return false
 			}
+		case *nativeVeoTask:
+			if ch.Provider == "vertex" {
+				return a.Ref == t.UpstreamTaskID
+			}
+			return relay.ValidateAdvancedUpstreamURL(a.Ref, allowPrivate) == nil
 		case veoTask:
 			return relay.ValidateAdvancedUpstreamURL(a.Ref, allowPrivate) == nil
 		case soraTask:

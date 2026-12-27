@@ -279,6 +279,10 @@ func (s *Service) queryLegacy(ctx context.Context, t *Task, ad Adaptor, ch *rela
 	} else if !s.matchesTaskAccount(ctx, t, ch, selected, credential) {
 		return QueryResult{}, errPinnedCredential
 	}
+	ctx, err = s.authorizeVeo(ctx, ad, selected, credential)
+	if err != nil {
+		return QueryResult{}, errPinnedCredential
+	}
 	req, err := buildTaskQueryRequest(ctx, ad, ch, fwd, credential, remote)
 	if err != nil {
 		return QueryResult{}, errUnavailable

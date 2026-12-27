@@ -14,6 +14,9 @@ func mediaClass(c *gin.Context) string {
 		return "poll"
 	}
 	path := c.FullPath()
+	if strings.HasSuffix(c.Request.URL.Path, ":fetchPredictOperation") && strings.Contains(path, "/publishers/google/models/") {
+		return "poll"
+	}
 	if strings.HasPrefix(path, "/v2/query/") || strings.HasPrefix(path, "/mj/task/") {
 		return "poll"
 	}
@@ -33,6 +36,11 @@ func ingressClass(c *gin.Context) string {
 		strings.Contains(path, "/tts/"), strings.Contains(path, "/tools-sync/"),
 		strings.Contains(path, "/multimodal-generation/"), path == "/api/v3/contents/generations", strings.Contains(path, "/wand/"):
 		return mediaClass(c)
+	case strings.HasSuffix(c.Request.URL.Path, ":predictLongRunning") && (strings.HasPrefix(path, "/v1beta/models/") ||
+		strings.HasPrefix(path, "/google/v1beta/models/") || strings.Contains(path, "/publishers/google/models/")):
+		return "media"
+	case strings.HasSuffix(c.Request.URL.Path, ":fetchPredictOperation") && strings.Contains(path, "/publishers/google/models/"):
+		return "poll"
 	case strings.HasPrefix(path, "/v1/responses/:id"):
 		return "poll"
 	case strings.HasSuffix(c.Request.URL.Path, ":streamGenerateContent"):

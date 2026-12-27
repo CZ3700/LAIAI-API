@@ -522,7 +522,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		rg.POST("/anthropic/v1/messages", rl.HandleAnthropicMessages)
 		rg.POST("/anthropic/v1/messages/count_tokens", rl.HandleMessagesCount)
 		rg.POST("/v1/models/*action", rl.HandleGeminiNative)
-		rg.POST("/v1beta/models/*action", rl.HandleGeminiNative)
+		rg.POST("/v1beta/models/*action", vendorIngress{enabled: opts.VendorIngress, rl: rl, ts: ts}.googleOrGemini())
 		rg.POST("/v1/interactions", rl.HandleGeminiNative)
 		rg.POST("/v1beta/interactions", rl.HandleGeminiNative)
 		// 按实际终端和动作分流，原生与兼容路径共用治理。
