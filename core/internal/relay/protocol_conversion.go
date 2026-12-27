@@ -77,7 +77,8 @@ func (e *protocolEnvelope) conversionMissing(ad adapter, level string) string {
 		if e.operation != ModeChat || e.vendor != nil || level != levelConverted || e.directory {
 			return "operation"
 		}
-		_, _, missing := appChatInput(e.chatInput)
+		// The per-target user policy is checked by protocolDecisionFor.
+		_, _, missing := appChatInput(e.chatInput, true)
 		return missing
 	}
 	if _, ok := ad.(*ollamaAdapter); ok {

@@ -77,10 +77,14 @@ func ValidAppChatParameters(raw string) bool {
 	return s == "" || s == "{}"
 }
 
-func appChatInput(req map[string]any) (query string, suppress bool, missing string) {
+func appChatInput(req map[string]any, scoped bool) (query string, suppress bool, missing string) {
 	for name, value := range req {
 		switch name {
 		case "model", "messages":
+		case "user":
+			if !scoped || !validAppUser(value) {
+				return "", false, name
+			}
 		case "n":
 			if _, ok := chatIntegerInRange(value, 1, 1); !ok {
 				return "", false, name

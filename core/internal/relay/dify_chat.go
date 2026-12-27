@@ -15,7 +15,7 @@ func (a *difyChatAdapter) buildRequest(ctx context.Context, ch *Channel, credent
 	if ch == nil || ch.Provider != ProviderDifyChat || !nonblank(req["model"]) || !ch.admitsFixedChat(stringValue(req["model"])) || !ValidCloudAPIKey(credential) {
 		return nil, unavailableFeature("deployment")
 	}
-	query, suppress, missing := appChatInput(req)
+	query, suppress, missing := appChatInput(req, ch.AppUserMode() == scopedAppUser)
 	if missing != "" {
 		return nil, unavailableFeature(missing)
 	}
@@ -27,9 +27,13 @@ func (a *difyChatAdapter) buildRequest(ctx context.Context, ch *Channel, credent
 	if stream {
 		mode = "streaming"
 	}
+	user, err := upstreamAppUser(ctx, ch, req)
+	if err != nil {
+		return nil, err
+	}
 	body, err := json.Marshal(map[string]any{
 		"query": query, "inputs": map[string]any{}, "response_mode": mode,
-		"user": newRequestID(), "auto_generate_name": false,
+		"user": user, "auto_generate_name": false,
 	})
 	if err != nil {
 		return nil, unavailableFeature("messages")

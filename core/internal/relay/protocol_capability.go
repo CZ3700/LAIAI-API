@@ -317,6 +317,11 @@ type protocolEndpoint struct{ channel, config uint64 }
 func endpointOf(ch *Channel) protocolEndpoint { return protocolEndpoint{ch.ID, ch.SelectedConfigID} }
 
 func (r *Relay) protocolDecisionFor(ch *Channel, model string, key *identity.APIKey, env *protocolEnvelope) protocolDecision {
+	if AppChatProvider(ch.Provider) {
+		if _, found := env.chatInput["user"]; found && (ch.AppUserMode() != scopedAppUser || key == nil || key.ID == 0 || key.OrgID == 0 || len(r.affinitySecret) == 0) {
+			return protocolDecision{level: levelUnsupported, missing: "user"}
+		}
+	}
 	if ch.fixedChatTarget() && (env.operation != ModeChat || env.vendor != nil || !ch.admitsFixedChat(model)) {
 		return protocolDecision{level: levelUnsupported, missing: "operation"}
 	}

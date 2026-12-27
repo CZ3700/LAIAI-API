@@ -62,7 +62,7 @@ func (a *cozeChatAdapter) buildRequest(ctx context.Context, ch *Channel, credent
 	if !ok || req["model"] != bot {
 		return nil, unavailableFeature("deployment")
 	}
-	query, suppress, missing := appChatInput(req)
+	query, suppress, missing := appChatInput(req, ch.AppUserMode() == scopedAppUser)
 	if missing != "" {
 		return nil, unavailableFeature(missing)
 	}
@@ -71,8 +71,12 @@ func (a *cozeChatAdapter) buildRequest(ctx context.Context, ch *Channel, credent
 	}
 	// One upstream streaming request also serves blocking clients. No historical
 	// conversation, status poll or follow-up request is necessary.
+	user, err := upstreamAppUser(ctx, ch, req)
+	if err != nil {
+		return nil, err
+	}
 	data, err := json.Marshal(map[string]any{
-		"bot_id": bot, "user_id": newRequestID(), "stream": true, "auto_save_history": false,
+		"bot_id": bot, "user_id": user, "stream": true, "auto_save_history": false,
 		"additional_messages": []any{map[string]any{"role": "user", "content_type": "text", "content": query}},
 	})
 	if err != nil {

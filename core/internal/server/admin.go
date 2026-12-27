@@ -226,6 +226,7 @@ type channelReq struct {
 	CategoryID         uint64            `json:"category_id"`          // 渠道分类 ID（0160，0=未分组）
 	UpstreamCostRatio  *decimal.Decimal  `json:"upstream_cost_ratio"`  // 上游进货成本倍率（0160，默认 1）
 	ThinkingToContent  bool              `json:"thinking_to_content"`  // 将 reasoning_content 折叠为 <think> 文本
+	AppUserMode        *string           `json:"app_user_mode"`
 }
 
 // validateAdvancedFields：converter 枚举 + upstream_path 组合 + advanced_custom 的 SSRF base_url 校验。
@@ -384,6 +385,14 @@ func (s *Server) adminCreateChannel(c *gin.Context) {
 		CategoryID:        req.CategoryID,
 		UpstreamCostRatio: upstreamRatio,
 	}
+	if req.AppUserMode != nil {
+		cfg, valid := ch.ConfigWithAppUserMode(*req.AppUserMode)
+		if !valid {
+			fail(c, http.StatusBadRequest, "invalid application user mode")
+			return
+		}
+		ch.ConfigJSON = cfg
+	}
 	// 渠道行 + 首个 key 子表行同事务落库（0034 Multi-key）：channels.credential_enc 保留作
 	// legacy mirror，子表行为选 key 的实际来源，与 0034 迁移回填的形态一致。
 	if err := s.db.Transaction(func(tx *gorm.DB) error {
@@ -422,6 +431,7 @@ type updateChannelReq struct {
 	Priority           *int               `json:"priority"`
 	StrictResponse     *bool              `json:"strict_response"`
 	ThinkingToContent  *bool              `json:"thinking_to_content"`
+	AppUserMode        *string            `json:"app_user_mode"`
 	ModelMapping       *map[string]string `json:"model_mapping"`        // 指针区分"不改"与"清空"
 	Proxy              *string            `json:"proxy"`                // 指针区分"不改"与"清空代理"
 	ParamOverride      *string            `json:"param_override"`       // 指针区分"不改"与"清空"（0033）
@@ -581,7 +591,7 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 	if key != nil {
 		updates["credential_enc"] = key.CredentialEnc
 	}
-	if len(updates) == 0 {
+	if len(updates) == 0 && req.AppUserMode == nil {
 		fail(c, http.StatusBadRequest, "nothing to update")
 		return
 	}
@@ -589,6 +599,13 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 		var ch relay.Channel
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND owner_org_id=0", id).Take(&ch).Error; err != nil {
 			return err
+		}
+		if req.AppUserMode != nil {
+			cfg, valid := ch.ConfigWithAppUserMode(*req.AppUserMode)
+			if !valid {
+				return errChannelConfig
+			}
+			updates["config_json"] = cfg
 		}
 		if ch.Provider == relay.ProviderCozeChat && (req.Models != nil || req.ModelMapping != nil) {
 			models, mapping := ch.Models, ch.ModelMapping
@@ -698,6 +715,9 @@ func (s *Server) adminListChannels(c *gin.Context) {
 			"suggest_disable_reason": ch.SuggestDisableReason, "suggest_disabled_at": ch.SuggestDisabledAt,
 			"category_id": ch.CategoryID, "upstream_cost_ratio": ch.UpstreamCostRatio,
 		})
+		if relay.AppChatProvider(ch.Provider) {
+			out[len(out)-1]["app_user_mode"] = ch.AppUserMode()
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"channels": out})
 }

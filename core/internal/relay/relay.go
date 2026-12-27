@@ -1709,6 +1709,9 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		// 渠道级 param override（0033，指令 §3.4）：在**本 attempt 的副本**上深合并（无 override
 		// 零拷贝返回原 map）——换渠道重试各用各的 override，绝不残留。资金钳制键受保护（overrides.go）。
 		reqCtx = r.credentialContext(reqCtx, ch, credID)
+		if AppChatProvider(ch.Provider) {
+			reqCtx = r.bindAppUser(reqCtx, key, ch, credID, attemptReq)
+		}
 		var upReq *http.Request
 		var ad adapter
 		if extension != nil {
