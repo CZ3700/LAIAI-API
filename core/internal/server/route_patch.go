@@ -133,6 +133,40 @@ func (s *Server) patchChannelRelations(tx *gorm.DB, ch *relay.Channel, p channel
 	return nil
 }
 
+// Incremental edits start from the same membership as dispatch. The CSV
+// supplies order and, only before normalization, the full legacy set. Keep
+// manually disabled names on the form without reattaching removed rows.
+func channelModelsForEdit(tx *gorm.DB, ch *relay.Channel) ([]string, error) {
+	var rows []relay.ChannelModelMeta
+	if err := tx.Select("model,enabled").Where("channel_id=?", ch.ID).Order("model").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	status := make(map[string]int8, len(rows))
+	for _, row := range rows {
+		status[row.Model] = row.Enabled
+	}
+	names := make([]string, 0, len(rows))
+	seen := map[string]bool{}
+	for item := range strings.SplitSeq(ch.Models, ",") {
+		name := strings.TrimSpace(item)
+		if name == "" || seen[name] {
+			continue
+		}
+		state, known := status[name]
+		if len(rows) > 0 && (!known || state == relationDetached) {
+			continue
+		}
+		names = append(names, name)
+		seen[name] = true
+	}
+	for _, row := range rows {
+		if row.Enabled == 1 && !seen[row.Model] {
+			names = append(names, row.Model)
+		}
+	}
+	return names, nil
+}
+
 func patchChannelModels(tx *gorm.DB, ch *relay.Channel, p channelPatch) error {
 	if p.models != nil {
 		q := tx.Model(&relay.ChannelModelMeta{}).Where("channel_id=? AND enabled=1", ch.ID)
@@ -145,7 +179,7 @@ func patchChannelModels(tx *gorm.DB, ch *relay.Channel, p channelPatch) error {
 	}
 	models := p.models
 	if models == nil {
-		models = splitCSVUnique(ch.Models)
+		models = sortedKeys(csvSet(ch.Models))
 	}
 	var existing []relay.ChannelModelMeta
 	if err := tx.Where("channel_id=?", ch.ID).Find(&existing).Error; err != nil {
@@ -154,6 +188,13 @@ func patchChannelModels(tx *gorm.DB, ch *relay.Channel, p channelPatch) error {
 	rows := map[string]relay.ChannelModelMeta{}
 	for _, row := range existing {
 		rows[row.Model] = row
+		// Mapping replacement also covers detached rows. Clearing a mapping
+		// while the model is detached must survive a later re-attachment.
+		if p.mapping != nil && row.UpstreamModel != p.mapping[row.Model] {
+			if err := tx.Model(&relay.ChannelModelMeta{}).Where("channel_id=? AND model=?", ch.ID, row.Model).Update("upstream_model", p.mapping[row.Model]).Error; err != nil {
+				return err
+			}
+		}
 	}
 	if p.models == nil && len(existing) > 0 {
 		models = nil
@@ -167,19 +208,23 @@ func patchChannelModels(tx *gorm.DB, ch *relay.Channel, p channelPatch) error {
 		return nil
 	}
 	var bindings []pricing.ModelRuleBinding
-	if err := tx.Select("model,uid").Where("model IN ?", models).Find(&bindings).Error; err != nil {
+	if err := tx.Select("model,uid").Where("model IN ?", models).Find(&bindings).Error; err != nil && !isMissingSchemaErr(err) {
 		return err
 	}
 	uids := map[string]uint64{}
 	for _, b := range bindings {
 		uids[b.Model] = b.UID
 	}
+	mapping := p.mapping
+	if mapping == nil {
+		mapping = ch.MappingPairs()
+	}
 	newRows := make([]relay.ChannelModelMeta, 0)
 	var promote []string
 	for _, m := range models {
 		row, present := rows[m]
 		if !present {
-			newRows = append(newRows, relay.ChannelModelMeta{ChannelID: ch.ID, Model: m, ModelUID: uids[m], Enabled: 1, ResMappingJSON: "{}", UpstreamModel: strings.TrimSpace(p.mapping[m]), ForwardRuleID: p.forward[m], BillingRuleID: p.billing[m]})
+			newRows = append(newRows, relay.ChannelModelMeta{ChannelID: ch.ID, Model: m, ModelUID: uids[m], Enabled: 1, ResMappingJSON: "{}", UpstreamModel: strings.TrimSpace(mapping[m]), ForwardRuleID: p.forward[m], BillingRuleID: p.billing[m]})
 			if p.models != nil {
 				promote = append(promote, m)
 			}
@@ -189,9 +234,6 @@ func patchChannelModels(tx *gorm.DB, ch *relay.Channel, p channelPatch) error {
 		if row.Enabled == relationDetached && p.models != nil {
 			up["enabled"] = 1
 			promote = append(promote, m)
-		}
-		if p.mapping != nil && row.UpstreamModel != p.mapping[m] {
-			up["upstream_model"] = p.mapping[m]
 		}
 		if p.forward != nil && row.ForwardRuleID != p.forward[m] {
 			up["forward_rule_id"] = p.forward[m]

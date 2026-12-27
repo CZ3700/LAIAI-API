@@ -3,7 +3,7 @@ package server
 // 上游模型自动发现闭环（商用迭代指令 §3.10；设计 §4.4）：
 // detect（fetch-models，只读）+ apply-models/mark-removed/ignore-models（改 channels.models/ignored）
 // + 后台 leader 周期自动检测（model_sync_enabled）。全在控制面，不碰 hold/capture/ledger。
-// 红线：apply 只改 channels.models（可路由），绝不自动写 model_prices（定价仍手动）。
+// 红线：apply 只维护渠道模型及其绑定，不自动写 model_prices（定价仍手动）。
 
 import (
 	"context"
@@ -158,17 +158,21 @@ func (s *Server) mutateChannelModels(c *gin.Context, action string, mutate func(
 	}
 	var newModelsCSV string
 	notFound := false
-	if e := s.db.Transaction(func(tx *gorm.DB) error {
+	if e := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		var ch relay.Channel
 		// FOR UPDATE 行锁（对抗 review CONFIRMED）：channels.models 是读-改-写，两个 admin 并发
 		// apply/mark-removed 同渠道时，非锁定快照读会丢更新（第二个提交覆盖第一个）。锁定读串行化。
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Select("id", "owner_org_id", "status", "models", "detected_models").First(&ch, id).Error; err != nil {
+			Select("id", "owner_org_id", "status", "models", "model_mapping", "detected_models").Where("owner_org_id=0").First(&ch, id).Error; err != nil {
 			notFound = true
 			return nil
 		}
-		cur := mutate(csvSet(ch.Models), sel)
-		newModelsCSV = setToCSV(cur)
+		current, err := channelModelsForEdit(tx, &ch)
+		if err != nil {
+			return err
+		}
+		models := sortedKeys(mutate(cleanModelList(current), sel))
+		newModelsCSV = strings.Join(models, ",")
 		// 应用/移除后，把这些模型从 detected_models 徽标里剔除（已处理）
 		det := csvSet(ch.DetectedModels)
 		for m := range sel {
@@ -178,10 +182,10 @@ func (s *Server) mutateChannelModels(c *gin.Context, action string, mutate func(
 			Updates(map[string]any{"models": newModelsCSV, "detected_models": setToCSV(det)}).Error; err != nil {
 			return err
 		}
-		if action == "channel_models_apply" {
-			return promoteChannelModelsToListedTx(tx, &ch, sortedKeys(sel))
+		if err := updateV1ChannelMeta(tx, id, func(meta *v1ChannelMeta) { meta.ModelMids = models }); err != nil {
+			return err
 		}
-		return nil
+		return s.patchChannelRelations(tx, &ch, channelPatch{models: models})
 	}); e != nil {
 		fail(c, http.StatusInternalServerError, "update failed")
 		return
@@ -190,6 +194,7 @@ func (s *Server) mutateChannelModels(c *gin.Context, action string, mutate func(
 		fail(c, http.StatusNotFound, "channel not found")
 		return
 	}
+	s.invalidateSettingsCache()
 	s.writeAudit(c, action, strconv.FormatUint(id, 10), action+": ["+strings.Join(sortedKeys(sel), " ")+"]")
 	s.invalidateCache(relay.KindChannel, "") // 刷新 8s 快照：路由即时跟随 models 变化
 	c.JSON(http.StatusOK, gin.H{"id": id, "models": newModelsCSV})

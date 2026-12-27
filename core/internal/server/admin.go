@@ -313,9 +313,12 @@ func (s *Server) adminCreateChannel(c *gin.Context) {
 			return
 		}
 	}
-	enc, err := s.keyring.Encrypt(req.APIKey)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "credential encrypt failed")
+	if !usableChannelKey(req.APIKey) {
+		fail(c, http.StatusBadRequest, "api_key required")
+		return
+	}
+	key, ok := s.channelKeyEdit(c, &req.APIKey)
+	if !ok {
 		return
 	}
 	weight := req.Weight
@@ -359,7 +362,7 @@ func (s *Server) adminCreateChannel(c *gin.Context) {
 	ch := &relay.Channel{
 		Name: req.Name, Provider: req.Provider,
 		BaseURL:       strings.TrimRight(req.BaseURL, "/"),
-		CredentialEnc: enc, Models: strings.Join(req.Models, ","),
+		CredentialEnc: key.CredentialEnc, Models: strings.Join(req.Models, ","),
 		Weight: weight, Priority: req.Priority,
 		MaxConcurrentTasks: maxTasks, StrictResponse: 1,
 		ModelMapping: mapping, Proxy: strings.TrimSpace(req.Proxy),
@@ -378,11 +381,8 @@ func (s *Server) adminCreateChannel(c *gin.Context) {
 		if e := tx.Create(ch).Error; e != nil {
 			return e
 		}
-		if e := tx.Create(&relay.ChannelCredential{
-			ChannelID: ch.ID, CredentialEnc: enc,
-			Fingerprint: relay.CredentialFingerprint(req.APIKey),
-			Status:      relay.CredentialActive, ModeWeight: 1,
-		}).Error; e != nil {
+		key.ChannelID = ch.ID
+		if e := tx.Create(key).Error; e != nil {
 			return e
 		}
 		return promoteChannelModelsToListedTx(tx, ch, req.Models)
@@ -447,8 +447,11 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 	if req.BaseURL != nil {
 		updates["base_url"] = strings.TrimRight(*req.BaseURL, "/")
 	}
-	if len(req.Models) > 0 {
-		updates["models"] = strings.Join(req.Models, ",")
+	var patch channelPatch
+	var modelMids []string
+	if req.Models != nil {
+		patch.models, modelMids = s.resolveCanonicalChannelModels(c.Request.Context(), req.Models)
+		updates["models"] = joinTrim(patch.models)
 	}
 	if req.Weight != nil {
 		updates["weight"] = *req.Weight
@@ -469,6 +472,7 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 			return
 		}
 		updates["model_mapping"] = mapping
+		patch.mapping = *req.ModelMapping
 	}
 	if req.Proxy != nil {
 		updates["proxy"] = strings.TrimSpace(*req.Proxy)
@@ -545,73 +549,53 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 		}
 		updates["credential_mode"] = cm
 	}
-	var syncCredEnc, syncFingerprint string
-	if req.APIKey != nil && *req.APIKey != "" {
-		if !s.credentialLeases.AllowsUnmanagedAccess(c.Request.Context(), id, 0) {
-			fail(c, http.StatusConflict, "use credential rotation")
-			return
-		}
-		// 单 key 渠道：api_key 编辑同步到唯一子表行（多 key 渠道请用凭证管理端点，避免歧义）。
-		var active int64
-		s.db.Model(&relay.ChannelCredential{}).Where("channel_id = ? AND status = ?", id, relay.CredentialActive).Count(&active)
-		if active > 1 {
-			fail(c, http.StatusBadRequest, "channel has multiple keys — edit via credential management, not the single api_key field")
-			return
-		}
-		enc, err := s.keyring.Encrypt(*req.APIKey)
-		if err != nil {
-			fail(c, http.StatusInternalServerError, "credential encrypt failed")
-			return
-		}
-		updates["credential_enc"] = enc // legacy mirror
-		syncCredEnc, syncFingerprint = enc, relay.CredentialFingerprint(*req.APIKey)
+	key, ok := s.channelKeyEdit(c, req.APIKey)
+	if !ok {
+		return
+	}
+	if key != nil {
+		updates["credential_enc"] = key.CredentialEnc
 	}
 	if len(updates) == 0 {
 		fail(c, http.StatusBadRequest, "nothing to update")
 		return
 	}
-	// 渠道行更新 + api_key 子表同步同事务（对抗 review：否则一方失败会让 legacy mirror 与子表分裂）。
-	notFound := false
-	if err := s.db.Transaction(func(tx *gorm.DB) error {
-		res := tx.Model(&relay.Channel{}).Where("id = ? AND owner_org_id = 0", id).Updates(updates)
-		if res.Error != nil {
-			return res.Error
+	err = s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		var ch relay.Channel
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND owner_org_id=0", id).Take(&ch).Error; err != nil {
+			return err
 		}
-		if res.RowsAffected == 0 {
-			notFound = true
-			return nil
-		}
-		if syncCredEnc != "" {
-			// api_key 编辑同步到子表：有子表行则更新唯一 active 行，无则插入（迁移未覆盖/首次）。
-			upd := tx.Model(&relay.ChannelCredential{}).
-				Where("channel_id = ? AND status = ?", id, relay.CredentialActive).
-				Updates(map[string]any{"credential_enc": syncCredEnc, "fingerprint": syncFingerprint})
-			if upd.Error != nil {
-				return upd.Error
-			}
-			if upd.RowsAffected == 0 {
-				if cerr := tx.Create(&relay.ChannelCredential{
-					ChannelID: id, CredentialEnc: syncCredEnc, Fingerprint: syncFingerprint,
-					Status: relay.CredentialActive, ModeWeight: 1,
-				}).Error; cerr != nil {
-					return cerr
-				}
+		if key != nil {
+			if err := syncSingleChannelKey(tx, &ch, key); err != nil {
+				return err
 			}
 		}
-		var updatedCh relay.Channel
-		if qerr := tx.Select("id, owner_org_id, status, models").First(&updatedCh, id).Error; qerr == nil {
-			if perr := promoteChannelModelsToListedTx(tx, &updatedCh, splitCSVUnique(updatedCh.Models)); perr != nil {
-				return perr
+		if err := tx.Model(&ch).Where("owner_org_id=0").Updates(updates).Error; err != nil {
+			return err
+		}
+		if patch.models != nil {
+			if err := updateV1ChannelMeta(tx, id, func(meta *v1ChannelMeta) { meta.ModelMids = modelMids }); err != nil {
+				return err
 			}
 		}
-		return nil
-	}); err != nil {
+		return s.patchChannelRelations(tx, &ch, patch)
+	})
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		fail(c, http.StatusNotFound, "channel not found")
+		return
+	case errors.Is(err, relay.ErrCredentialUnavailable):
+		fail(c, http.StatusConflict, "use credential rotation")
+		return
+	case errors.Is(err, errChannelKeyScope):
+		fail(c, http.StatusBadRequest, err.Error())
+		return
+	case err != nil:
 		fail(c, http.StatusInternalServerError, "channel update failed")
 		return
 	}
-	if notFound {
-		fail(c, http.StatusNotFound, "channel not found")
-		return
+	if patch.models != nil {
+		s.invalidateSettingsCache()
 	}
 	s.writeAudit(c, "channel_update", strconv.FormatUint(id, 10), auditDetail)
 	s.invalidateCache(relay.KindChannel, "")
@@ -777,35 +761,23 @@ type priceReq struct {
 	Model                string `json:"model" binding:"required"`
 	InputUSDPer1M        string `json:"input_usd_per_1m" binding:"required"`
 	OutputUSDPer1M       string `json:"output_usd_per_1m" binding:"required"`
-	ImageUSD             string `json:"image_usd"`                  // 每张图 USD；图像模型必填，其他模型省略
-	CachedInputUSDPer1M  string `json:"cached_input_usd_per_1m"`    // 缓存命中输入价（0010，省略=按 input 全价）
-	PerCallUSD           string `json:"per_call_usd"`               // 按次固定价（0027，gap P2-F）
-	TTSPer1KChars        string `json:"tts_usd_per_1k_chars"`       // TTS 每千字符 USD（0027）
-	TranscriptionPerCall string `json:"transcription_usd_per_call"` // 转录每次固定价 USD（0027）
-	AudioInputUSDPer1M   string `json:"audio_input_usd_per_1m"`     // Realtime 音频输入价（0039）
-	AudioOutputUSDPer1M  string `json:"audio_output_usd_per_1m"`    // Realtime 音频输出价（0039）
+	ImageUSD             *string `json:"image_usd"`                  // 每张图 USD；图像模型必填，其他模型省略
+	CachedInputUSDPer1M  *string `json:"cached_input_usd_per_1m"`    // 缓存命中输入价（0010，省略=按 input 全价）
+	PerCallUSD           *string `json:"per_call_usd"`               // 按次固定价（0027，gap P2-F）
+	TTSPer1KChars        *string `json:"tts_usd_per_1k_chars"`       // TTS 每千字符 USD（0027）
+	TranscriptionPerCall *string `json:"transcription_usd_per_call"` // 转录每次固定价 USD（0027）
+	AudioInputUSDPer1M   *string `json:"audio_input_usd_per_1m"`     // Realtime 音频输入价（0039）
+	AudioOutputUSDPer1M  *string `json:"audio_output_usd_per_1m"`    // Realtime 音频输出价（0039）
 }
 
-// firstErr：返回首个非 nil 错误。
-func firstErr(errs ...error) error {
-	for _, e := range errs {
-		if e != nil {
-			return e
-		}
+// Some deployments require non-null token rates on INSERT. On conflict,
+// update only the supplied rates, even when the caller supplied zero.
+func upsertPriceColumns(tx *gorm.DB, p *relay.ModelPrice, columns []string) error {
+	conflict := clause.OnConflict{Columns: []clause.Column{{Name: "model"}}, DoNothing: len(columns) == 0}
+	if len(columns) > 0 {
+		conflict.DoUpdates = clause.AssignmentColumns(columns)
 	}
-	return nil
-}
-
-// parseOptNonNegDecimal：解析可选的非负十进制串。空串 → 0；非法/负 → 报错。
-func parseOptNonNegDecimal(s, field string) (decimal.Decimal, error) {
-	if s == "" {
-		return decimal.Zero, nil
-	}
-	v, err := decimal.NewFromString(s)
-	if err != nil || v.IsNegative() {
-		return decimal.Zero, errors.New(field + " must be a non-negative decimal string")
-	}
-	return v, nil
+	return tx.Clauses(conflict).Create(p).Error
 }
 
 // adminUpsertPrice：模型定价 upsert（uk_model_prices_model 兜底）。
@@ -821,44 +793,35 @@ func (s *Server) adminUpsertPrice(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "prices must be non-negative decimal strings")
 		return
 	}
-	img := decimal.Zero
-	if req.ImageUSD != "" {
-		var err error
-		if img, err = decimal.NewFromString(req.ImageUSD); err != nil || img.IsNegative() {
-			fail(c, http.StatusBadRequest, "image_usd must be a non-negative decimal string")
-			return
+	p := &relay.ModelPrice{Model: req.Model, InputUSDPer1M: in, OutputUSDPer1M: out}
+	columns := []string{"input_usd_per_1m", "output_usd_per_1m"}
+	for _, rate := range []struct {
+		column string
+		raw    *string
+		dst    *decimal.Decimal
+	}{
+		{"image_usd", req.ImageUSD, &p.ImageUSD},
+		{"cached_input_usd_per_1m", req.CachedInputUSDPer1M, &p.CachedInputUSDPer1M},
+		{"per_call_usd", req.PerCallUSD, &p.PerCallUSD},
+		{"tts_usd_per_1k_chars", req.TTSPer1KChars, &p.TTSPer1KChars},
+		{"transcription_usd_per_call", req.TranscriptionPerCall, &p.TranscriptionPerCall},
+		{"audio_input_usd_per_1m", req.AudioInputUSDPer1M, &p.AudioInputUSDPer1M},
+		{"audio_output_usd_per_1m", req.AudioOutputUSDPer1M, &p.AudioOutputUSDPer1M},
+	} {
+		if rate.raw == nil {
+			continue
 		}
-	}
-	cachedIn := decimal.Zero
-	if req.CachedInputUSDPer1M != "" {
-		var err error
-		if cachedIn, err = decimal.NewFromString(req.CachedInputUSDPer1M); err != nil || cachedIn.IsNegative() {
-			fail(c, http.StatusBadRequest, "cached_input_usd_per_1m must be a non-negative decimal string")
-			return
+		if *rate.raw != "" {
+			v, err := decimal.NewFromString(*rate.raw)
+			if err != nil || v.IsNegative() {
+				fail(c, http.StatusBadRequest, rate.column+" must be a non-negative decimal string")
+				return
+			}
+			*rate.dst = v
 		}
+		columns = append(columns, rate.column)
 	}
-	perCall, e1 := parseOptNonNegDecimal(req.PerCallUSD, "per_call_usd")
-	tts, e2 := parseOptNonNegDecimal(req.TTSPer1KChars, "tts_usd_per_1k_chars")
-	transcribe, e3 := parseOptNonNegDecimal(req.TranscriptionPerCall, "transcription_usd_per_call")
-	audioIn, e4 := parseOptNonNegDecimal(req.AudioInputUSDPer1M, "audio_input_usd_per_1m")
-	audioOut, e5 := parseOptNonNegDecimal(req.AudioOutputUSDPer1M, "audio_output_usd_per_1m")
-	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil {
-		fail(c, http.StatusBadRequest, firstErr(e1, e2, e3, e4, e5).Error())
-		return
-	}
-	p := &relay.ModelPrice{
-		Model: req.Model, InputUSDPer1M: in, OutputUSDPer1M: out, ImageUSD: img, CachedInputUSDPer1M: cachedIn,
-		PerCallUSD: perCall, TTSPer1KChars: tts, TranscriptionPerCall: transcribe,
-		AudioInputUSDPer1M: audioIn, AudioOutputUSDPer1M: audioOut,
-	}
-	err := s.db.Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "model"}},
-		DoUpdates: clause.AssignmentColumns([]string{
-			"input_usd_per_1m", "output_usd_per_1m", "image_usd", "cached_input_usd_per_1m",
-			"per_call_usd", "tts_usd_per_1k_chars", "transcription_usd_per_call",
-			"audio_input_usd_per_1m", "audio_output_usd_per_1m",
-		}),
-	}).Create(p).Error
+	err := upsertPriceColumns(s.db.WithContext(c.Request.Context()), p, columns)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "price upsert failed")
 		return
@@ -1209,7 +1172,7 @@ func (s *Server) adminCheckKey(c *gin.Context) {
 	req.Provider = strings.TrimSpace(req.Provider)
 	req.APIKey = strings.TrimSpace(req.APIKey)
 	req.BaseURL = strings.TrimSpace(req.BaseURL)
-	if req.Provider == "" || req.APIKey == "" {
+	if req.Provider == "" || !usableChannelKey(req.APIKey) {
 		fail(c, http.StatusBadRequest, "provider and api_key are required")
 		return
 	}
@@ -1239,6 +1202,11 @@ func (s *Server) adminProbeChannel(c *gin.Context) {
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		fail(c, http.StatusBadRequest, "api_key and base_url required")
+		return
+	}
+	req.APIKey = strings.TrimSpace(req.APIKey)
+	if !usableChannelKey(req.APIKey) {
+		fail(c, http.StatusBadRequest, "api_key required")
 		return
 	}
 	if !relay.SupportsModelProbe(req.Provider) {
