@@ -1790,7 +1790,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		} else {
 			resp, sent, err = r.sendChatRequest(ch, extension, credID, credEnc, upReq)
 		}
-		budget.accountLimited = RecordCredentialResponse(origReqCtx, r.DB, ch, credID, model, credEnc, resp)
+		budget.accountLimited = budget.recordCredentialResponse(origReqCtx, r.DB, ch, credID, model, credEnc, resp)
 		if err != nil || resp != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 			rejected := resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408
 			r.settleTokens(origReqCtx, tokens, 0, !sent || rejected)

@@ -152,7 +152,7 @@ func (r *Relay) doResponseControl(t *responseTarget, req *http.Request, id strin
 		}
 		return bad
 	}
-	RecordCredentialResponse(req.Context(), r.DB, t.ch, t.binding.CredentialID, t.binding.Model, t.enc, resp)
+	b.recordCredentialResponse(req.Context(), r.DB, t.ch, t.binding.CredentialID, t.binding.Model, t.enc, resp)
 	if resp.StatusCode == 401 {
 		r.noteCredentialFailure(req.Context(), t.ch, t.binding.CredentialID, "response credential rejected", b.circuit)
 	}

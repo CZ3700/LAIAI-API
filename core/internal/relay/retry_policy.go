@@ -75,6 +75,7 @@ type retryBudget struct {
 	adapterModelPool   string
 	adapterModelDenied bool
 	accountLimited     bool
+	unmanaged          CredentialTarget
 	credentialDenied   bool
 	again              bool
 	waitUntil          time.Time

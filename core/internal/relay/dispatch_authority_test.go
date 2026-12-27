@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"errors"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ func TestE10DispatchPrimaryAuthority(t *testing.T) {
 	q := &primaryReadCount{Interface: logger.Discard}
 	r := &Relay{DB: db.Session(&gorm.Session{Logger: q}), Now: time.Now}
 	ctx := t.Context()
+	var budget retryBudget
 	pin := func(id uint64) (*Channel, *identity.APIKey, attemptCredential) {
 		t.Helper()
 		var ch Channel
@@ -59,36 +61,53 @@ func TestE10DispatchPrimaryAuthority(t *testing.T) {
 	for _, id := range []uint64{20, 21, 22} {
 		ch, key, cred := pin(id)
 		q.reads.Store(0)
-		if err := r.checkAttemptSource(ctx, ctx, key, ch, cred); err != nil || q.reads.Load() != 1 {
+		if err := r.checkAttemptSource(ctx, ctx, key, ch, cred, &budget); err != nil || q.reads.Load() != 1 {
 			t.Errorf("channel %d: expected one final read, got %d err=%v", id, q.reads.Load(), err)
 		}
+		if budget.unmanaged != credentialTarget(ch, cred.id) {
+			t.Fatal("missing exact dispatch target")
+		}
+		for _, item := range []struct {
+			id   uint64
+			code int
+			read bool
+		}{{cred.id, 200, false}, {cred.id, 204, false}, {cred.id + 1, 200, true}, {cred.id, 401, true}, {cred.id, 429, true}} {
+			q.reads.Store(0)
+			limited := budget.recordCredentialResponse(ctx, r.DB, ch, item.id, cred.model, cred.enc, &http.Response{StatusCode: item.code})
+			if limited || (q.reads.Load() != 0) != item.read {
+				t.Errorf("credential=%d status=%d limited=%t reads=%d", item.id, item.code, limited, q.reads.Load())
+			}
+		}
 		for _, bad := range []attemptCredential{{cred.id + 1, "m", cred.enc}, {cred.id, "m", "stale"}, {cred.id, "m", ""}} {
-			if !errors.Is(r.checkAttemptSource(ctx, ctx, key, ch, bad), ErrCredentialUnavailable) {
+			if !errors.Is(r.checkAttemptSource(ctx, ctx, key, ch, bad, &budget), ErrCredentialUnavailable) {
 				t.Fatal("changed credential was allowed")
+			}
+			if budget.unmanaged.ChannelID != 0 {
+				t.Fatal("rejected attempt retained the previous source")
 			}
 		}
 		if id == 22 {
 			key.OrgID++
-			if !errors.Is(r.checkAttemptSource(ctx, ctx, key, ch, cred), ErrCredentialUnavailable) {
+			if !errors.Is(r.checkAttemptSource(ctx, ctx, key, ch, cred, &budget), ErrCredentialUnavailable) {
 				t.Fatal("changed organization")
 			}
 			key.OrgID--
 		}
 		ch.BaseURL = "https://different.invalid"
-		if r.checkAttemptSource(ctx, ctx, key, ch, cred) == nil {
+		if r.checkAttemptSource(ctx, ctx, key, ch, cred, &budget) == nil {
 			t.Fatal("changed endpoint")
 		}
 	}
 	ch, key, cred := pin(21)
 	check := func(reason string) {
 		t.Helper()
-		if r.checkAttemptSource(ctx, ctx, key, ch, cred) == nil {
+		if r.checkAttemptSource(ctx, ctx, key, ch, cred, &budget) == nil {
 			t.Fatal("allowed " + reason)
 		}
 	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if r.checkAttemptSource(canceled, ctx, key, ch, cred) == nil || r.checkAttemptSource(ctx, canceled, key, ch, cred) == nil {
+	if r.checkAttemptSource(canceled, ctx, key, ch, cred, &budget) == nil || r.checkAttemptSource(ctx, canceled, key, ch, cred, &budget) == nil {
 		t.Fatal("ignored cancellation")
 	}
 	expired := time.Now().Add(-time.Minute)
@@ -124,8 +143,11 @@ func TestE10DispatchPrimaryAuthority(t *testing.T) {
 	exec(`INSERT INTO channel_credentials(id,channel_id,credential_enc,status) VALUES(423,21,'other',0)`)
 	ch, key, cred = pin(21)
 	q.reads.Store(0)
-	if err := r.checkAttemptSource(ctx, ctx, key, ch, cred); err != nil || q.reads.Load() <= 1 {
+	if err := r.checkAttemptSource(ctx, ctx, key, ch, cred, &budget); err != nil || q.reads.Load() <= 1 {
 		t.Fatalf("multiple rows did not take full path: %v reads=%d", err, q.reads.Load())
+	}
+	if budget.unmanaged.ChannelID != 0 {
+		t.Fatal("multiple slots marked unmanaged")
 	}
 	ch, key, cred = pin(20)
 	exec(`UPDATE channels SET status=0 WHERE id=20`)

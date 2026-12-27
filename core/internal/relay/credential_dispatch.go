@@ -385,6 +385,17 @@ func (ch *Channel) AuthorizesMediaResponse(req *http.Request) bool {
 	return ok && valid && origin == actual
 }
 
+// Only a final primary check can prove this attempt used an unmanaged slot.
+// A successful reply belongs to that dispatch, never to a lease created
+// while it was in flight. Rejections still use the normal enforcement path.
+func (b *retryBudget) recordCredentialResponse(ctx context.Context, db *gorm.DB, ch *Channel, id uint64, model, enc string, response *http.Response) bool {
+	if response != nil && response.StatusCode >= 200 && response.StatusCode < 300 &&
+		b.unmanaged.ChannelID != 0 && ch != nil && b.unmanaged == credentialTarget(ch, id) {
+		return false
+	}
+	return RecordCredentialResponse(ctx, db, ch, id, model, enc, response)
+}
+
 // RecordCredentialResponse consumes status and allowlisted headers only. No
 // caller should parse or log an upstream error body to infer quota scope.
 // RecordCredentialResponse returns true only when an explicit account

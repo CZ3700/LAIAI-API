@@ -225,7 +225,7 @@ func (r *Relay) handleNativeCount(c *gin.Context, op RelayMode, model string) {
 		return
 	}
 	defer resp.Body.Close()
-	RecordCredentialResponse(ctx, r.DB, ch, credID, model, enc, resp)
+	b.recordCredentialResponse(ctx, r.DB, ch, credID, model, enc, resp)
 	if resp.StatusCode != 200 {
 		b.trace.fail(true, resp.StatusCode, false, false)
 		if resp.StatusCode == http.StatusUnauthorized && ch.SelectedConfigID != 0 {
