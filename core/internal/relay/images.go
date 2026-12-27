@@ -128,7 +128,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		return
 	}
 
-	view := r.pinInbound(c, finish)
+	view := r.pinMode(c, key, finish, modeDemand{model: model, mode: ModeImagesGenerations})
 	if view == nil {
 		return
 	}

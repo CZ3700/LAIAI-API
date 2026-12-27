@@ -121,7 +121,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		return
 	}
 
-	view := r.pinInbound(c, finish)
+	view := r.pinMode(c, key, finish, modeDemand{model: req.Model, mode: ModeRerank})
 	if view == nil {
 		return
 	}

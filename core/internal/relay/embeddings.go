@@ -133,7 +133,7 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 		return
 	}
 
-	view := r.pinInbound(c, finish)
+	view := r.pinMode(c, key, finish, modeDemand{model: req.Model, mode: ModeEmbeddings, embedding: &req})
 	if view == nil {
 		return
 	}

@@ -99,7 +99,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		return
 	}
 
-	view := r.pinInbound(c, finish)
+	view := r.pinMode(c, key, finish, modeDemand{model: req.Model, mode: ModeAudioSpeech})
 	if view == nil {
 		return
 	}
@@ -364,7 +364,11 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	if !r.modelAdmission(c, key, model) {
 		return
 	}
-	view := r.pinInbound(c, finish)
+	hoMode := ModeAudioTranscriptions
+	if suffix == "translations" {
+		hoMode = ModeAudioTranslations
+	}
+	view := r.pinMode(c, key, finish, modeDemand{model: model, mode: hoMode})
 	if view == nil {
 		return
 	}
@@ -450,10 +454,6 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 			return nil, e
 		}
 		// 渠道级 header override（contract v2 作用域扩展）：multipart 模态 Content-Type 防御性跳过
-		hoMode := ModeAudioTranscriptions
-		if suffix == "translations" {
-			hoMode = ModeAudioTranslations
-		}
 		applyHeaderOverrideForMode(hr, ch.HeaderOverride, cred, hoMode)
 		return hr, nil
 	}

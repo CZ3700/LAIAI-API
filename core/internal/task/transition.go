@@ -68,7 +68,9 @@ func (s *Service) terminalGuard(tx *gorm.DB, t *Task) (*taskRun, error) {
 // The task CAS has already selected the sole winner. Pre-reservation
 // historical rows have a zero hold snapshot and never adjust Key usage.
 func settleTaskHold(tx *gorm.DB, t *Task, status string, cost decimal.Decimal, reason string) error {
-	if t.HoldAmountUSD.IsPositive() {
+	// Legacy imports may carry a ledger hold with no key reservation.
+	ledgerOnly := t.WorkflowVersion < 2 && t.APIKeyID == 0
+	if t.HoldAmountUSD.IsPositive() && !ledgerOnly {
 		exists, err := identity.LockKeyQuotaForOrg(tx, t.OrgID, t.APIKeyID)
 		if err != nil {
 			return err

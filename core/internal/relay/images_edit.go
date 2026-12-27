@@ -115,7 +115,11 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		return
 	}
 
-	view := r.pinInbound(c, finish)
+	hoMode := ModeImagesEdits
+	if suffix == "variations" {
+		hoMode = ModeImagesVariations
+	}
+	view := r.pinMode(c, key, finish, modeDemand{model: model, mode: hoMode})
 	if view == nil {
 		return
 	}
@@ -191,10 +195,6 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	}()
 
 	// 换渠道重试（Adapter contract v2 第二期：统一 forwardWithFailover）
-	hoMode := ModeImagesEdits
-	if suffix == "variations" {
-		hoMode = ModeImagesVariations
-	}
 	build := func(ctx context.Context, ch *Channel, cred string) (*http.Request, error) {
 		fwd, routeErr := r.resolveForwardRuleForChannel(ctx, ch, model, "图片", reqPath)
 		if routeErr != nil {

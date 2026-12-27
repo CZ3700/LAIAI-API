@@ -101,6 +101,19 @@ type embeddingPlan struct {
 
 func (p *embeddingPlan) split() bool { return p.size < p.count }
 
+func (req *embeddingRequest) checkGrant(grant *mediaCapability) *relayInputError {
+	if grant == nil {
+		return nil
+	}
+	if grant.Dimensions > 0 && req.Dimensions != nil && *req.Dimensions != grant.Dimensions {
+		return &relayInputError{"unsupported embedding dimensions for this model"}
+	}
+	if !req.native && (grant.Dialect == "" || grant.Dialect == "ordered" || grant.Dialect == "output_embeddings") && grant.AllowSplit && grant.BatchSize > 0 && grant.ModelVersion != "" && grant.Dimensions > 0 && 1+(req.count-1)/grant.BatchSize > maxEmbeddingChunks {
+		return &relayInputError{"too many embedding chunks"}
+	}
+	return nil
+}
+
 func (req *embeddingRequest) prepare(ch *Channel, org uint64, model string, body []byte) (embeddingPlan, []byte, error) {
 	p := embeddingPlan{model: model, encoding: req.Encoding, count: req.count, size: req.count, native: req.native}
 	if req.Dimensions != nil {
@@ -110,10 +123,10 @@ func (req *embeddingRequest) prepare(ch *Channel, org uint64, model string, body
 	if grant == nil {
 		return p, body, nil
 	}
+	if problem := req.checkGrant(grant); problem != nil {
+		return p, nil, problem
+	}
 	if grant.Dimensions > 0 {
-		if p.dimensions != 0 && p.dimensions != grant.Dimensions {
-			return p, nil, &relayInputError{"unsupported embedding dimensions for this model"}
-		}
 		p.dimensions = grant.Dimensions
 	}
 	if !p.native {
@@ -126,9 +139,6 @@ func (req *embeddingRequest) prepare(ch *Channel, org uint64, model string, body
 	}
 	if p.native || !grant.AllowSplit || grant.BatchSize <= 0 || grant.BatchSize >= p.count || grant.ModelVersion == "" || grant.Dimensions <= 0 {
 		return p, body, nil
-	}
-	if 1+(p.count-1)/grant.BatchSize > maxEmbeddingChunks {
-		return p, nil, &relayInputError{"too many embedding chunks"}
 	}
 	p.size, p.version = grant.BatchSize, grant.ModelVersion
 	p.inputs, _ = req.Input.([]any)

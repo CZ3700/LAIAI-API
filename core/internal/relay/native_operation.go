@@ -303,7 +303,7 @@ func (r *Relay) HandleNativeOperation(c *gin.Context) {
 	if !r.modelAdmission(c, key, op.model) {
 		return
 	}
-	view := r.pinInbound(c, nil)
+	view := r.pinMode(c, key, nil, modeDemand{model: op.model, operation: op})
 	if view == nil {
 		return
 	}

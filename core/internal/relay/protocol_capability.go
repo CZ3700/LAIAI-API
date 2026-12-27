@@ -573,24 +573,18 @@ func (r *Relay) HandleCapabilities(c *gin.Context) {
 		relayErr(c, 403, "model is not allowed")
 		return
 	}
-	models, err := r.VisibleModelsForKey(key)
-	if err != nil {
+	// A capability proof is bound to the live target, including its current
+	// credential. Check its price, reachability and evidence on one fresh
+	// primary snapshot, even during a missed invalidation.
+	ctx := c.Request.Context()
+	snap, err := loadRouteSnapshotFor(r.DB.WithContext(ctx), r.Keyring, r.Extensions)
+	if err != nil || r.checkViewAccess(ctx, key, snap) != nil {
 		relayErr(c, 503, "model catalog unavailable")
 		return
 	}
-	if _, ok := models[model]; !ok {
+	if (snap.catalog.prices[model] == nil && snap.catalog.bindings[model] == nil) ||
+		len(newRouteCursor(nil, key, snap, model, nil, nil, "", nil, 0).tiers) == 0 {
 		relayErr(c, 404, "model not found")
-		return
-	}
-	if _, err := r.cachedPrice(model); err != nil {
-		if b, _ := r.cachedBillingRule(model); b == nil || b.IsActive != 1 {
-			relayErr(c, 404, "model not found")
-			return
-		}
-	}
-	snap, err := loadRouteSnapshot(r.DB.WithContext(c.Request.Context()))
-	if err != nil {
-		relayErr(c, 503, "model catalog unavailable")
 		return
 	}
 	version := c.DefaultQuery("version", protocolVersion(op))
