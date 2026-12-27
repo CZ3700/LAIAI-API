@@ -1570,6 +1570,12 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			activeCancelNonStream()
 			activeCancelNonStream = func() {}
 			r.release(hold.ID)
+			var issue *protocolProblem
+			if errors.As(err, &issue) {
+				finish(invocation.StatusUpstreamError, issue.status, "unsupported protocol conversion")
+				issue.write(c)
+				return chatDone
+			}
 			finish(invocation.StatusUpstreamError, http.StatusInternalServerError, "upstream request build failed")
 			relayErr(c, http.StatusInternalServerError, "upstream request build failed")
 			return chatDone // 请求本身不合法，换渠道/换模型都无意义

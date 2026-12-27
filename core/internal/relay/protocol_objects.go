@@ -76,10 +76,12 @@ func (e *protocolEnvelope) inspectTools(raw any, path string, depth int) *protoc
 		e.require("tools", field+".type")
 		switch kind {
 		case "function":
+			e.requireKnownFields(field, tool, "type", "name", "parameters", "strict", "description")
 			if stringValue(tool["name"]) == "" {
 				return invalidField(field + ".name")
 			}
 			if strict := tool["strict"]; strict != nil {
+				e.noVendorBridge(field + ".strict")
 				if _, ok := strict.(bool); !ok {
 					return invalidField(field + ".strict")
 				}

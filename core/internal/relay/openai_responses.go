@@ -24,7 +24,11 @@ import (
 type openaiResponsesAdapter struct{}
 
 func (openaiResponsesAdapter) buildRequest(ctx context.Context, ch *Channel, credential string, req map[string]any, stream bool) (*http.Request, error) {
-	body, err := json.Marshal(chatToResponsesRequest(req, stream))
+	converted, err := chatToResponsesRequest(req, stream)
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(converted)
 	if err != nil {
 		return nil, err
 	}
@@ -39,7 +43,7 @@ func (openaiResponsesAdapter) buildRequest(ctx context.Context, ch *Channel, cre
 }
 
 // chatToResponsesRequest：OpenAI chat 请求 → Responses 请求。
-func chatToResponsesRequest(req map[string]any, stream bool) map[string]any {
+func chatToResponsesRequest(req map[string]any, stream bool) (map[string]any, error) {
 	out := map[string]any{"model": req["model"], "store": false}
 	if stream {
 		out["stream"] = true
@@ -67,77 +71,82 @@ func chatToResponsesRequest(req map[string]any, stream bool) map[string]any {
 	if rf, ok := req["response_format"].(map[string]any); ok {
 		if tf := chatResponseFormatToTextFormat(rf); tf != nil {
 			out["text"] = map[string]any{"format": tf}
+		} else {
+			return nil, unavailableFeature("response_format.type")
 		}
 	}
 
-	// messages → instructions（system/developer）+ input 数组
-	var instructions []string
+	// Only a leading plain system instruction can be lifted without
+	// changing role or order. Keep later instructions in the input sequence.
 	input := make([]any, 0, 4)
 	msgs, _ := req["messages"].([]any)
-	for _, rm := range msgs {
-		m, ok := rm.(map[string]any)
-		if !ok {
+	if len(msgs) == 0 {
+		return nil, invalidField("messages")
+	}
+	for i, rm := range msgs {
+		m, _ := rm.(map[string]any)
+		role := stringValue(m["role"])
+		path := fmt.Sprintf("messages[%d]", i)
+		if i == 0 && role == "system" && stringValue(m["content"]) != "" {
+			out["instructions"] = m["content"]
 			continue
 		}
-		role, _ := m["role"].(string)
 		switch role {
-		case "system", "developer":
-			if s := chatMessageText(m["content"]); s != "" {
-				instructions = append(instructions, s)
-			}
 		case "tool", "function":
-			callID, _ := m["tool_call_id"].(string)
-			input = append(input, map[string]any{
-				"type": "function_call_output", "call_id": callID,
-				"output": chatMessageText(m["content"]),
-			})
-		case "assistant":
-			if content := chatContentToResponsesParts(m["content"], "output_text"); content != nil {
-				input = append(input, map[string]any{"role": "assistant", "content": content})
+			callID := stringValue(m["tool_call_id"])
+			if callID == "" {
+				return nil, invalidField(path + ".tool_call_id")
 			}
-			// tool_calls → function_call items（紧跟 assistant 消息，保序）
-			if tcs, ok := m["tool_calls"].([]any); ok {
-				for _, rtc := range tcs {
-					tc, ok := rtc.(map[string]any)
-					if !ok {
-						continue
-					}
-					fn, _ := tc["function"].(map[string]any)
-					if fn == nil {
-						continue
-					}
-					args, _ := fn["arguments"].(string)
-					if args == "" {
-						args = "{}"
-					}
-					input = append(input, map[string]any{
-						"type": "function_call", "call_id": tc["id"],
-						"name": fn["name"], "arguments": args,
-					})
+			var result any = m["content"]
+			if _, ok := result.(string); !ok {
+				parts := chatContentToResponsesParts(result, "input_text")
+				if len(parts) == 0 {
+					return nil, unavailableFeature(path + ".content")
 				}
+				result = parts
 			}
-		default: // user
-			if content := chatContentToResponsesParts(m["content"], "input_text"); content != nil {
+			input = append(input, map[string]any{"type": "function_call_output", "call_id": callID, "output": result})
+		case "assistant", "system", "developer", "user":
+			textType := "input_text"
+			if role == "assistant" {
+				textType = "output_text"
+			}
+			if m["content"] != nil {
+				content := chatContentToResponsesParts(m["content"], textType)
+				if len(content) == 0 {
+					return nil, unavailableFeature(path + ".content")
+				}
 				input = append(input, map[string]any{"role": role, "content": content})
 			}
+			calls, _ := m["tool_calls"].([]any)
+			if m["content"] == nil && len(calls) == 0 {
+				return nil, invalidField(path + ".content")
+			}
+			for j, v := range calls {
+				tc, _ := v.(map[string]any)
+				fn, _ := tc["function"].(map[string]any)
+				if role != "assistant" || tc["type"] != "function" || stringValue(tc["id"]) == "" || stringValue(fn["name"]) == "" || !validToolArguments(stringValue(fn["arguments"])) {
+					return nil, unavailableFeature(fmt.Sprintf("%s.tool_calls[%d]", path, j))
+				}
+				input = append(input, map[string]any{
+					"type": "function_call", "call_id": tc["id"],
+					"name": fn["name"], "arguments": fn["arguments"],
+				})
+			}
+		default:
+			return nil, unavailableFeature(path + ".role")
 		}
-	}
-	if len(instructions) > 0 {
-		out["instructions"] = strings.Join(instructions, "\n\n")
 	}
 	out["input"] = input
 
 	// tools：chat 嵌套 → Responses 扁平
 	if tools, ok := req["tools"].([]any); ok && len(tools) > 0 {
 		var rts []map[string]any
-		for _, rt := range tools {
-			t, ok := rt.(map[string]any)
-			if !ok || t["type"] != "function" {
-				continue
-			}
+		for i, rt := range tools {
+			t, _ := rt.(map[string]any)
 			fn, _ := t["function"].(map[string]any)
-			if fn == nil {
-				continue
+			if t["type"] != "function" || stringValue(fn["name"]) == "" {
+				return nil, unavailableFeature(fmt.Sprintf("tools[%d].type", i))
 			}
 			flat := map[string]any{"type": "function", "name": fn["name"]}
 			if v, ok := fn["strict"]; ok {
@@ -160,15 +169,16 @@ func chatToResponsesRequest(req map[string]any, stream bool) map[string]any {
 	case string:
 		out["tool_choice"] = tc
 	case map[string]any:
-		if tc["type"] == "function" {
-			if fn, ok := tc["function"].(map[string]any); ok {
-				if name, ok := fn["name"].(string); ok && name != "" {
-					out["tool_choice"] = map[string]any{"type": "function", "name": name}
-				}
-			}
+		fn, _ := tc["function"].(map[string]any)
+		if tc["type"] != "function" || stringValue(fn["name"]) == "" {
+			return nil, unavailableFeature("tool_choice")
 		}
+		out["tool_choice"] = map[string]any{"type": "function", "name": fn["name"]}
+	case nil:
+	default:
+		return nil, invalidField("tool_choice")
 	}
-	return out
+	return out, nil
 }
 
 // chatResponseFormatToTextFormat：chat response_format → Responses text.format。
@@ -191,52 +201,37 @@ func chatResponseFormatToTextFormat(rf map[string]any) map[string]any {
 	return nil
 }
 
-// chatMessageText：chat message.content（string | parts）→ 纯文本（拼接 text parts）。
-func chatMessageText(content any) string {
-	switch c := content.(type) {
-	case string:
-		return c
-	case []any:
-		var parts []string
-		for _, raw := range c {
-			if p, ok := raw.(map[string]any); ok {
-				if t, ok := p["text"].(string); ok {
-					parts = append(parts, t)
-				}
-			}
-		}
-		return strings.Join(parts, "")
-	}
-	return ""
-}
-
 // chatContentToResponsesParts：chat message.content → Responses content parts（textType=input_text|output_text）。
 // 纯文本返回 [{type:textType,text}]；含图像返回混合 parts；nil content 返回 nil（跳过该消息）。
 func chatContentToResponsesParts(content any, textType string) []any {
 	switch c := content.(type) {
 	case string:
-		if c == "" {
-			return nil
-		}
 		return []any{map[string]any{"type": textType, "text": c}}
 	case []any:
 		var parts []any
 		for _, raw := range c {
 			p, ok := raw.(map[string]any)
 			if !ok {
-				continue
+				return nil
 			}
 			switch p["type"] {
 			case "text":
+				if _, ok := p["text"].(string); !ok {
+					return nil
+				}
 				parts = append(parts, map[string]any{"type": textType, "text": p["text"]})
 			case "image_url":
-				if iu, ok := p["image_url"].(map[string]any); ok {
+				if iu, ok := p["image_url"].(map[string]any); ok && stringValue(iu["url"]) != "" {
 					img := map[string]any{"type": "input_image", "image_url": iu["url"]}
 					if d, ok := iu["detail"].(string); ok && d != "" {
 						img["detail"] = d
 					}
 					parts = append(parts, img)
+				} else {
+					return nil
 				}
+			default:
+				return nil
 			}
 		}
 		if len(parts) == 0 {

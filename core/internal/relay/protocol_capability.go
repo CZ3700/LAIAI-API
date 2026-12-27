@@ -335,10 +335,13 @@ func (r *Relay) protocolDecisionFor(ch *Channel, model string, key *identity.API
 	if op == ModeResponsesCompact && env.policy.DisableCompact || op == ModeResponsesWS && env.policy.DisableWebSocket {
 		return protocolDecision{level: levelUnsupported, missing: "operation"}
 	}
+	if param := env.conversionMissing(adapterForChannel(ch), level); param != "" {
+		return protocolDecision{level: levelUnsupported, missing: param}
+	}
 	for _, req := range env.required {
 		supported := p.Features[req.feature].Level == level
 		if !configured {
-			supported = bridgeFeature(req.feature) || op == ModeChat && level == levelNative
+			supported = bridgeFeature(req.feature) || op == ModeChat && level == levelNative && isNativeChatFeature(req.feature)
 		}
 		if req.feature == "reasoning_effort" && p.Features["reasoning"].Level == level {
 			supported = true

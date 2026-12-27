@@ -180,7 +180,10 @@ func (t *probeTarget) build(ctx context.Context, credential string, body map[str
 		}
 		body = chat
 		if !t.chat {
-			body = chatToResponsesRequest(body, stream)
+			body, err = chatToResponsesRequest(body, stream)
+			if err != nil {
+				return nil, ErrProbeTarget
+			}
 		}
 	}
 	body, _ = env.prepareAttempt(body, t.ch, t.profile.Model, 0)

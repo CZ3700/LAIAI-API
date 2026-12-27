@@ -446,7 +446,8 @@ func (a *nativeResponsesAdapter) finishStream(c *gin.Context, s *nativeStream, p
 // shared relay decides whether this attempt completed and records its usage.
 type responsesBridge struct {
 	adapter
-	model string
+	model    string
+	controls responseControls
 }
 
 func (b responsesBridge) pipeJSON(c *gin.Context, body io.Reader) (usage, int, error) {
@@ -457,7 +458,15 @@ func (b responsesBridge) pipeSSE(c *gin.Context, body io.Reader) (usage, int, er
 }
 func (b responsesBridge) pipe(c *gin.Context, body io.Reader, stream bool) (usage, int, error) {
 	orig := c.Writer
-	bridge := &responsesWriter{ResponseWriter: orig, stream: stream}
+	ctx := c.Request.Context()
+	bridge := &responsesWriter{
+		ResponseWriter: orig, stream: stream,
+		sink: responseBridgeSink{ctx: ctx, origCtx: streamRuntimeFrom(ctx).origClientCtx, client: orig},
+	}
+	if err := bridge.sink.check(); err != nil {
+		return usage{}, 0, err
+	}
+	bridge.st.controls = b.controls
 	bridge.st.model = b.model
 	c.Writer = bridge
 	defer func() { c.Writer = orig }()
@@ -466,12 +475,26 @@ func (b responsesBridge) pipe(c *gin.Context, body io.Reader, stream bool) (usag
 		pipe = b.adapter.pipeSSE
 	}
 	u, n, err := pipe(c, body)
-	if err != nil && !bridge.sseStarted {
-		return u, n, err
+	if bridge.sink.check() == nil && (err == nil || bridge.sseStarted) {
+		bridge.finalize(err)
 	}
-	bridge.finalize()
-	if err == nil && bridge.st.failed {
+	// The bridge validates entire events, including multi-line usage fields
+	// not visible to a line-oriented adapter. Never settle an invalid frame.
+	if got := bridge.st.tokens; got.Present {
+		got.CacheWrite5m, got.CacheWrite1h = u.CacheWrite5m, u.CacheWrite1h
+		got.FinishReason = bridge.st.finish
+		u = got
+	} else if bridge.st.failed || err != nil {
+		u = usage{}
+	}
+	switch {
+	case bridge.sink.err != nil:
+		err = bridge.sink.err
+	case err != nil: // Preserve the transport error.
+	case bridge.st.failed:
 		err = errStreamReadFail
+	case bridge.st.finish == "length" || bridge.st.finish == "content_filter":
+		err = errResponseIncomplete
 	}
 	return u, n, err
 }

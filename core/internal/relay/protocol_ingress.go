@@ -17,6 +17,7 @@ import (
 // Every dialect enters handleProtocol once. Only conversions may replace the
 // normalized payload. Credentials and request IDs never come from the payload.
 type protocolEnvelope struct {
+	limits                              conversionLimits
 	ws                                  *responseTurn
 	relay                               *Relay
 	requestID                           string
@@ -169,6 +170,9 @@ func (r *Relay) planProtocol(c *gin.Context, key *identity.APIKey, e *protocolEn
 	if e.parent != nil && (e.ws == nil || d.missing == "") {
 		return nil, bindingNotFound()
 	}
+	if d.missing == "" && len(e.objects) > 0 {
+		return nil, unavailableFeature(e.objects[0].param)
+	}
 	if d.missing == "availability" {
 		return nil, &protocolProblem{503, "service_unavailable", "", "requested feature temporarily unavailable"}
 	}
@@ -183,6 +187,26 @@ func (r *Relay) planProtocol(c *gin.Context, key *identity.APIKey, e *protocolEn
 
 func (p *chatPayload) build(ctx context.Context, ch *Channel, fwd *forward.ResolvedForward, credential string, req map[string]any, raw []byte, stream bool) (*http.Request, adapter, error) {
 	e := p.protocol
+	if e != nil {
+		ad := adapterForChannel(ch)
+		if fwd != nil {
+			ad = adapterForTarget(fwd.TargetType, ch)
+		}
+		level := e.decisions[endpointOf(ch)].level
+		if e.operation == ModeChat {
+			if _, native := ad.(openaiAdapter); !native {
+				level = levelConverted
+			}
+		}
+		if param := e.conversionMissing(ad, level); param != "" {
+			return nil, nil, unavailableFeature(param)
+		}
+		if level == levelConverted {
+			if err := e.encodeOrderedBlocks(req); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
 	if e == nil || e.operation == ModeChat {
 		return buildForwardAwareRequestWithRaw(ctx, ch, fwd, credential, req, raw, stream)
 	}
@@ -217,9 +241,9 @@ func (p *chatPayload) build(ctx context.Context, ch *Channel, fwd *forward.Resol
 		return nil, nil, err
 	}
 	var chat map[string]any
-	if err := unmarshalJSON(normalized, &chat); err != nil {
+	if err := parseProtocolRequest(normalized, &chat, nil); err != nil {
 		return nil, nil, err
 	}
 	up, ad, err := buildForwardAwareRequestWithRaw(ctx, ch, fwd, credential, chat, nil, stream)
-	return up, responsesBridge{adapter: ad, model: e.publicModel}, err
+	return up, responsesBridge{adapter: ad, model: e.publicModel, controls: bridgeControls(req)}, err
 }

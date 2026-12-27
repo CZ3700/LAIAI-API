@@ -57,7 +57,7 @@ func responsesErrTypeFor(status int) string {
 // responsesToOpenAIRequest 把 Responses 请求转成 OpenAI chat 请求体。返回 (openaiBody, stream, err)。
 func responsesToOpenAIRequest(raw []byte) ([]byte, bool, error) {
 	var in map[string]any
-	if err := json.Unmarshal(raw, &in); err != nil {
+	if err := parseProtocolRequest(raw, &in, &protocolEnvelope{operation: ModeResponses}); err != nil {
 		return nil, false, fmt.Errorf("invalid json")
 	}
 	// 无状态边界：无法续接已存储会话/模板，诚实拒绝（不静默丢上下文）。
@@ -203,7 +203,7 @@ func responsesInputToMessages(input any) ([]map[string]any, error) {
 		for _, raw := range v {
 			item, ok := raw.(map[string]any)
 			if !ok {
-				continue
+				return nil, fmt.Errorf("invalid input item")
 			}
 			switch item["type"] {
 			case "function_call": // 助手侧工具调用 → 累积进当前 assistant.tool_calls
@@ -226,7 +226,7 @@ func responsesInputToMessages(input any) ([]map[string]any, error) {
 				})
 			case "item_reference": // 引用已存储的历史 item = 服务端状态 → 拒绝（无状态边界）
 				return nil, fmt.Errorf("input item_reference is not supported: this gateway is stateless, resend full input")
-			default: // message（含无 type 但有 role 的项）
+			case nil, "", "message": // message（含无 type 但有 role 的项）
 				flushTools()
 				role, _ := item["role"].(string)
 				if role == "" {
@@ -234,9 +234,11 @@ func responsesInputToMessages(input any) ([]map[string]any, error) {
 				}
 				content := responsesContentToOpenAI(item["content"])
 				if content == nil {
-					continue
+					return nil, fmt.Errorf("unsupported message content")
 				}
 				out = append(out, map[string]any{"role": role, "content": content})
+			default:
+				return nil, fmt.Errorf("unsupported input item")
 			}
 		}
 		flushTools()
@@ -254,8 +256,7 @@ func responsesContentToOpenAI(content any) any {
 		return c
 	case []any:
 		var parts []any
-		var textOnly []string
-		onlyText := true
+		var singleText string
 		for _, raw := range c {
 			p, ok := raw.(map[string]any)
 			if !ok {
@@ -264,12 +265,11 @@ func responsesContentToOpenAI(content any) any {
 			switch p["type"] {
 			case "input_text", "output_text", "text":
 				if t, ok := p["text"].(string); ok {
-					textOnly = append(textOnly, t)
+					singleText = t
 					parts = append(parts, map[string]any{"type": "text", "text": t})
 				}
 			case "input_image":
 				if url := responsesImageURL(p["image_url"]); url != "" {
-					onlyText = false
 					ip := map[string]any{"type": "image_url", "image_url": map[string]any{"url": url}}
 					if d, ok := p["detail"].(string); ok && d != "" {
 						ip["image_url"].(map[string]any)["detail"] = d
@@ -278,11 +278,11 @@ func responsesContentToOpenAI(content any) any {
 				}
 			}
 		}
-		if len(parts) == 0 {
+		if len(parts) == 0 || len(parts) != len(c) {
 			return nil
 		}
-		if onlyText { // 纯文本塌缩为字符串（与 OpenAI chat 惯例一致）
-			return strings.Join(textOnly, "")
+		if len(parts) == 1 && parts[0].(map[string]any)["type"] == "text" {
+			return singleText
 		}
 		return parts
 	}
@@ -346,6 +346,9 @@ type responsesWriter struct {
 	body       bytes.Buffer // error / 非流模式累积 OpenAI body
 	sseStarted bool
 	pending    bytes.Buffer
+	event      bytes.Buffer
+	sawDone    bool
+	sink       responseBridgeSink
 	st         responsesSSE
 }
 
@@ -363,98 +366,110 @@ func (w *responsesWriter) Write(b []byte) (int, error)       { return w.ingest(b
 func (w *responsesWriter) WriteString(s string) (int, error) { return w.ingest([]byte(s)) }
 
 func (w *responsesWriter) Flush() {
-	if w.isStreamSuccess() {
-		w.pumpSSE()
-		w.ResponseWriter.Flush()
+	if w.sseStarted {
+		w.sink.Flush()
 	}
 }
-
-func (w *responsesWriter) isStreamSuccess() bool { return w.stream && w.Status() < 400 }
 
 func (w *responsesWriter) ingest(b []byte) (int, error) {
-	if w.Status() >= 400 {
+	if err := w.sink.check(); err != nil {
+		return 0, err
+	}
+	if !w.stream || w.Status() >= 400 {
+		if len(b) > maxJSONResponseBytes-w.body.Len() {
+			w.st.failed = true
+			return 0, errStreamReadFail
+		}
 		return w.body.Write(b)
 	}
-	if w.isStreamSuccess() {
-		w.startSSE()
-		n, _ := w.pending.Write(b)
-		w.pumpSSE()
-		return n, nil
+	if w.st.failed {
+		return 0, errStreamReadFail
 	}
-	return w.body.Write(b)
+	if !w.sseStarted {
+		w.sseStarted = true
+		w.ResponseWriter.Header().Del("Content-Length")
+		w.ResponseWriter.WriteHeader(http.StatusOK)
+	}
+	n := len(b)
+	for len(b) > 0 {
+		line, rest, complete := bytes.Cut(b, []byte{'\n'})
+		if len(line) > maxRequestBodySize-w.pending.Len() {
+			w.st.emitError(&w.sink, "upstream event too large")
+			return 0, errStreamReadFail
+		}
+		w.pending.Write(line)
+		if !complete {
+			break
+		}
+		w.pumpLine(bytes.TrimSuffix(w.pending.Bytes(), []byte{'\r'}))
+		w.pending.Reset()
+		if err := w.sink.check(); err != nil {
+			return 0, err
+		}
+		if w.st.failed {
+			return 0, errStreamReadFail
+		}
+		b = rest
+	}
+	return n, nil
 }
 
-func (w *responsesWriter) startSSE() {
-	if w.sseStarted {
-		return
-	}
-	w.sseStarted = true
-	w.ResponseWriter.WriteHeader(http.StatusOK)
-}
-
-// pumpSSE：从 pending 提取完整行，逐个 OpenAI chunk 转 Responses 事件；留尾部不完整行。
-func (w *responsesWriter) pumpSSE() {
-	for {
-		line, err := w.pending.ReadString('\n')
-		if err != nil {
-			w.pending.Reset()
-			w.pending.WriteString(line)
+// A [DONE] marker is provisional until the upstream adapter exits normally.
+// Delay only the terminal event. Deltas are delivered as they arrive.
+func (w *responsesWriter) pumpLine(line []byte) {
+	if len(line) != 0 {
+		data, ok := bytes.CutPrefix(line, []byte("data:"))
+		if !ok {
 			return
 		}
-		data, ok := strings.CutPrefix(strings.TrimRight(line, "\r\n"), "data:")
-		data = strings.TrimPrefix(data, " ")
-		if !ok || data == "" {
-			continue
+		if w.sawDone || len(data) >= maxRequestBodySize-w.event.Len() {
+			w.st.emitError(&w.sink, "invalid upstream event")
+			return
 		}
-		if data == "[DONE]" {
-			w.st.finishStream(w.ResponseWriter)
-			continue
-		}
-		if msg, ok := openaiErrorFrame(data); ok { // 适配器截断注入的 OpenAI error 帧
-			w.st.emitError(w.ResponseWriter, msg)
-			continue
-		}
-		w.st.handleChunk(w.ResponseWriter, data)
+		w.event.Write(bytes.TrimPrefix(data, []byte(" ")))
+		w.event.WriteByte('\n')
+		return
 	}
+	if w.event.Len() == 0 {
+		return
+	}
+	data := bytes.TrimSuffix(w.event.Bytes(), []byte{'\n'})
+	if bytes.Equal(data, []byte("[DONE]")) {
+		w.sawDone = true
+	} else {
+		w.st.handleChunk(&w.sink, data)
+	}
+	w.event.Reset()
 }
 
-// finalize：HandleChatCompletions 返回后收尾。
-func (w *responsesWriter) finalize() {
+func (w *responsesWriter) finalize(upstreamErr error) {
 	switch {
 	case w.Status() >= 400:
+		w.st.failed = true
 		w.writeErrorEnvelope()
-	case w.stream:
-		w.startSSE()
-		w.pumpSSE()
-		if !w.st.stopped { // 流被截断（无 [DONE]）：补 response.failed，绝不伪造 completed
-			w.st.emitError(w.ResponseWriter, "upstream stream ended abnormally")
-		}
-	default:
+	case w.st.failed:
+	case !w.stream:
 		w.writeNonStreamJSON()
+	case upstreamErr != nil || !w.sawDone || w.pending.Len() != 0 || w.event.Len() != 0:
+		w.st.emitError(&w.sink, "upstream stream ended abnormally")
+	default:
+		w.st.finishStream(&w.sink)
 	}
 }
 
 func (w *responsesWriter) writeErrorEnvelope() {
 	msg := "request failed"
-	var parsed struct {
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(w.body.Bytes(), &parsed) == nil && parsed.Error.Message != "" {
-		msg = parsed.Error.Message
-	}
 	out, _ := json.Marshal(gin.H{"error": gin.H{
 		"type": responsesErrTypeFor(w.Status()), "message": msg, "code": nil, "param": nil}})
 	h := w.ResponseWriter.Header()
 	h.Set("Content-Type", "application/json")
 	h.Set("Content-Length", strconv.Itoa(len(out))) // 适配器钉的旧 OpenAI 长度会截断转换后 body（CRITICAL）
 	w.ResponseWriter.WriteHeader(w.Status())
-	_, _ = w.ResponseWriter.Write(out)
+	_, _ = w.sink.Write(out)
 }
 
 func (w *responsesWriter) writeNonStreamJSON() {
-	out, ok := openaiRespToResponses(w.body.Bytes())
+	out, ok := w.st.convertJSON(w.body.Bytes())
 	if ok && w.st.model != "" {
 		out, _ = publicResponse(out, w.st.model)
 	}
@@ -466,50 +481,30 @@ func (w *responsesWriter) writeNonStreamJSON() {
 			"type": "api_error", "message": "upstream returned an unparseable response", "code": nil, "param": nil}})
 		h.Set("Content-Length", strconv.Itoa(len(errBody)))
 		w.ResponseWriter.WriteHeader(http.StatusBadGateway)
-		_, _ = w.ResponseWriter.Write(errBody)
+		_, _ = w.sink.Write(errBody)
 		return
 	}
 	h.Set("Content-Length", strconv.Itoa(len(out)))
 	w.ResponseWriter.WriteHeader(http.StatusOK)
-	_, _ = w.ResponseWriter.Write(out)
+	_, _ = w.sink.Write(out)
 }
 
 // openaiRespToResponses：OpenAI chat-completion → Responses 响应 JSON。
 func openaiRespToResponses(raw []byte) ([]byte, bool) {
-	var resp struct {
-		ID      string `json:"id"`
-		Created int64  `json:"created"`
-		Model   string `json:"model"`
-		Choices []struct {
-			Message struct {
-				Content          string `json:"content"`
-				Refusal          string `json:"refusal"`
-				ReasoningContent string `json:"reasoning_content"` // 思考内容（批 A 保真闭环）
-				ToolCalls        []struct {
-					ID       string `json:"id"`
-					Function struct {
-						Name      string `json:"name"`
-						Arguments string `json:"arguments"`
-					} `json:"function"`
-				} `json:"tool_calls"`
-			} `json:"message"`
-			FinishReason string `json:"finish_reason"`
-		} `json:"choices"`
-		Usage struct {
-			PromptTokens        int64 `json:"prompt_tokens"`
-			CompletionTokens    int64 `json:"completion_tokens"`
-			PromptTokensDetails struct {
-				CachedTokens int64 `json:"cached_tokens"`
-			} `json:"prompt_tokens_details"`
-			CompletionTokensDetails struct {
-				ReasoningTokens int64 `json:"reasoning_tokens"`
-			} `json:"completion_tokens_details"`
-		} `json:"usage"`
-	}
-	if json.Unmarshal(raw, &resp) != nil || len(resp.Choices) != 1 {
+	return new(responsesSSE).convertJSON(raw)
+}
+
+func (s *responsesSSE) convertJSON(raw []byte) ([]byte, bool) {
+	var resp bridgeChat
+	u, valid := resp.decode(raw, false)
+	if !valid {
 		return nil, false
 	}
 	ch := resp.Choices[0]
+	if !finishMatchesTools(ch.FinishReason, len(ch.Message.ToolCalls)) {
+		return nil, false
+	}
+	s.finish, s.tokens = ch.FinishReason, u
 	respID := "resp_" + strings.TrimPrefix(resp.ID, "chatcmpl-")
 	output := make([]any, 0, 2)
 	// 思考内容还原（批 A 保真闭环）：Responses 原生 reasoning 输出项（summary_text），Codex 等预期它，
@@ -529,11 +524,13 @@ func openaiRespToResponses(raw []byte) ([]byte, bool) {
 	if ch.Message.Refusal != "" {
 		output = append(output, gin.H{"type": "message", "id": "msg_" + idgen.NewULID(), "status": "completed", "role": "assistant", "content": []any{gin.H{"type": "refusal", "refusal": ch.Message.Refusal}}})
 	}
-	for _, tc := range ch.Message.ToolCalls {
+	seen := make(map[string]bool)
+	for idx, tc := range ch.Message.ToolCalls {
 		args := tc.Function.Arguments
-		if tc.ID == "" || tc.Function.Name == "" || !validToolArguments(args) {
+		if tc.Index != nil && *tc.Index != idx || tc.Type != "" && tc.Type != "function" || tc.ID == "" || seen[tc.ID] || tc.Function.Name == "" || !validToolArguments(args) {
 			return nil, false
 		}
+		seen[tc.ID] = true
 		output = append(output, map[string]any{
 			"type": "function_call", "id": "fc_" + idgen.NewULID(), "status": "completed",
 			"call_id": tc.ID, "name": tc.Function.Name, "arguments": args,
@@ -546,12 +543,10 @@ func openaiRespToResponses(raw []byte) ([]byte, bool) {
 	out := map[string]any{
 		"id": respID, "object": "response", "created_at": resp.Created,
 		"status": status, "model": resp.Model,
-		"output": output, "usage": responsesUsage(resp.Usage.PromptTokens, resp.Usage.CompletionTokens,
-			resp.Usage.PromptTokensDetails.CachedTokens, resp.Usage.CompletionTokensDetails.ReasoningTokens),
-		"parallel_tool_calls": true, "tool_choice": "auto", "tools": []any{},
-		"error": nil, "incomplete_details": incompleteDetails, "metadata": map[string]any{},
+		"output": output, "usage": bridgeUsage(s.tokens),
+		"error": nil, "incomplete_details": incompleteDetails,
 	}
-	b, err := json.Marshal(out)
+	b, err := json.Marshal(s.controls.apply(out))
 	return b, err == nil
 }
 
@@ -581,11 +576,15 @@ func responsesUsage(prompt, completion, cached, reasoning int64) map[string]any 
 // ════════════════════════ EGRESS SSE 状态机：OpenAI chunk 流 → Responses 事件流 ════════════════════════
 
 type responsesSSE struct {
-	seq      int
-	created  bool
-	id       string
-	model    string
-	created0 int64
+	seq         int
+	created     bool
+	id          string
+	model       string
+	created0    int64
+	wireID      string
+	controls    responseControls
+	tokens      usage
+	outputBytes int
 
 	parts     map[string]*responseBridgePart
 	partOrder []*responseBridgePart
@@ -595,13 +594,9 @@ type responsesSSE struct {
 	toolItems map[int]*respToolItem
 	toolOrder []int
 
-	nextIndex    int
-	inTok        int64
-	cachedTok    int64
-	reasoningTok int64 // 思考 token 子集（末帧 usage 带出，回显进 output_tokens_details）
-	outTok       int64
-	finish       string
-	stopped      bool
+	nextIndex int
+	finish    string
+	stopped   bool
 }
 
 type respToolItem struct {
@@ -626,79 +621,58 @@ func (s *responsesSSE) respID() string {
 }
 
 // handleChunk：处理一个 OpenAI chunk。
-func (s *responsesSSE) handleChunk(w sseFlusher, data string) {
+func (s *responsesSSE) handleChunk(w sseFlusher, data []byte) {
 	if s.stopped {
 		return
 	}
-	var ck struct {
-		ID      string `json:"id"`
-		Created int64  `json:"created"`
-		Model   string `json:"model"`
-		Choices []struct {
-			Delta struct {
-				Content          string `json:"content"`
-				Refusal          string `json:"refusal"`
-				ReasoningContent string `json:"reasoning_content"` // 思考增量（批 A 保真闭环）
-				ToolCalls        []struct {
-					Index    int    `json:"index"`
-					ID       string `json:"id"`
-					Function struct {
-						Name      string `json:"name"`
-						Arguments string `json:"arguments"`
-					} `json:"function"`
-				} `json:"tool_calls"`
-			} `json:"delta"`
-			FinishReason string `json:"finish_reason"`
-		} `json:"choices"`
-		Usage *struct {
-			PromptTokens        int64 `json:"prompt_tokens"`
-			CompletionTokens    int64 `json:"completion_tokens"`
-			PromptTokensDetails struct {
-				CachedTokens int64 `json:"cached_tokens"`
-			} `json:"prompt_tokens_details"`
-			CompletionTokensDetails struct {
-				ReasoningTokens int64 `json:"reasoning_tokens"`
-			} `json:"completion_tokens_details"`
-		} `json:"usage"`
-	}
-	if json.Unmarshal([]byte(data), &ck) != nil {
+	var ck bridgeChat
+	u, valid := ck.decode(data, true)
+	if !valid || ck.ID != "" && s.wireID != "" && ck.ID != s.wireID || len(ck.Choices) > 0 && s.finish != "" {
+		s.emitError(w, "invalid upstream stream")
 		return
 	}
-	if ck.ID != "" && s.id == "" {
-		s.id = "resp_" + strings.TrimPrefix(ck.ID, "chatcmpl-")
+	if ck.ID != "" && s.wireID == "" {
+		s.wireID = ck.ID
+		if s.id == "" {
+			s.id = "resp_" + strings.TrimPrefix(ck.ID, "chatcmpl-")
+		}
 	}
 	if ck.Model != "" && s.model == "" {
 		s.model = ck.Model
 	}
-	if ck.Created > 0 {
+	if ck.Created > 0 && s.created0 == 0 {
 		s.created0 = ck.Created
 	}
 	if !s.created {
 		s.emitCreated(w)
 	}
-	if ck.Usage != nil {
-		if ck.Usage.PromptTokens > 0 {
-			s.inTok = ck.Usage.PromptTokens
-		}
-		if ck.Usage.CompletionTokens > 0 {
-			s.outTok = ck.Usage.CompletionTokens
-		}
-		if ck.Usage.PromptTokensDetails.CachedTokens > 0 {
-			s.cachedTok = ck.Usage.PromptTokensDetails.CachedTokens
-		}
-		if ck.Usage.CompletionTokensDetails.ReasoningTokens > 0 {
-			s.reasoningTok = ck.Usage.CompletionTokensDetails.ReasoningTokens
-		}
+	if u.Present {
+		s.tokens = u
 	}
 	for _, choice := range ck.Choices {
-		s.appendPart(w, "summary_text", choice.Delta.ReasoningContent)
-		s.appendPart(w, "output_text", choice.Delta.Content)
-		s.appendPart(w, "refusal", choice.Delta.Refusal)
-		for _, tc := range choice.Delta.ToolCalls {
-			s.appendToolCall(w, tc.Index, tc.ID, tc.Function.Name, tc.Function.Arguments)
+		s.finish = choice.FinishReason
+		d := choice.Delta
+		if d == nil {
+			continue
 		}
-		if choice.FinishReason != "" {
-			s.finish = choice.FinishReason
+		s.outputBytes += len(d.Content) + len(d.ReasoningContent) + len(d.Refusal)
+		if s.outputBytes > maxRequestBodySize {
+			s.emitError(w, "upstream output too large")
+			return
+		}
+		s.appendPart(w, "summary_text", d.ReasoningContent)
+		s.appendPart(w, "output_text", d.Content)
+		s.appendPart(w, "refusal", d.Refusal)
+		for _, tc := range d.ToolCalls {
+			s.outputBytes += len(tc.ID) + len(tc.Function.Name) + len(tc.Function.Arguments)
+			if tc.Index == nil || *tc.Index < 0 || *tc.Index >= 1024 || tc.Type != "" && tc.Type != "function" || s.outputBytes > maxRequestBodySize {
+				s.emitError(w, "invalid upstream tool call")
+				return
+			}
+			s.appendToolCall(w, *tc.Index, tc.ID, tc.Function.Name, tc.Function.Arguments)
+			if s.failed {
+				return
+			}
 		}
 	}
 	w.Flush()
@@ -709,15 +683,15 @@ func (s *responsesSSE) emitCreated(w sseFlusher) {
 	s.toolItems = map[int]*respToolItem{}
 	writeResponsesEvent(w, "response.created", map[string]any{
 		"type": "response.created", "sequence_number": s.nextSeq(),
-		"response": map[string]any{
+		"response": s.controls.apply(map[string]any{
 			"id": s.respID(), "object": "response", "created_at": s.created0,
 			"status": "in_progress", "model": s.model, "output": []any{}, "usage": nil,
 			"error": nil, "incomplete_details": nil,
-		},
+		}),
 	})
 	writeResponsesEvent(w, "response.in_progress", map[string]any{
 		"type": "response.in_progress", "sequence_number": s.nextSeq(),
-		"response": map[string]any{"id": s.respID(), "object": "response", "status": "in_progress", "model": s.model},
+		"response": s.controls.apply(map[string]any{"id": s.respID(), "object": "response", "status": "in_progress", "model": s.model}),
 	})
 }
 
@@ -725,6 +699,16 @@ func (s *responsesSSE) emitCreated(w sseFlusher) {
 func (s *responsesSSE) appendToolCall(w sseFlusher, idx int, id, name, args string) {
 	it, exists := s.toolItems[idx]
 	if !exists {
+		if id == "" || name == "" {
+			s.emitError(w, "missing tool identity")
+			return
+		}
+		for _, prior := range s.toolItems {
+			if prior.callID == id {
+				s.emitError(w, "duplicate call id")
+				return
+			}
+		}
 		it = &respToolItem{itemIndex: s.nextIndex, id: "fc_" + idgen.NewULID(), callID: id, name: name}
 		s.nextIndex++
 		s.toolItems[idx] = it
@@ -734,13 +718,9 @@ func (s *responsesSSE) appendToolCall(w sseFlusher, idx int, id, name, args stri
 			"item": map[string]any{"type": "function_call", "id": it.id, "status": "in_progress",
 				"call_id": it.callID, "name": it.name, "arguments": ""},
 		})
-	} else {
-		if it.callID == "" && id != "" {
-			it.callID = id
-		}
-		if it.name == "" && name != "" {
-			it.name = name
-		}
+	} else if id != "" && id != it.callID || name != "" && name != it.name {
+		s.emitError(w, "inconsistent tool identity")
+		return
 	}
 	if args != "" {
 		it.args.WriteString(args)
@@ -756,12 +736,12 @@ func (s *responsesSSE) finishStream(w sseFlusher) {
 	if s.stopped {
 		return
 	}
-	if !s.created || s.finish == "" || s.nextIndex == 0 {
+	if !s.created || s.finish == "" || s.nextIndex == 0 && s.finish != "length" && s.finish != "content_filter" || !finishMatchesTools(s.finish, len(s.toolItems)) {
 		s.emitError(w, "upstream response missing terminal data")
 		return
 	}
-	for _, it := range s.toolItems {
-		if it.callID == "" || it.name == "" || !validToolArguments(it.args.String()) {
+	for idx, it := range s.toolItems {
+		if idx >= len(s.toolItems) || it.callID == "" || it.name == "" || !validToolArguments(it.args.String()) {
 			s.emitError(w, "incomplete tool arguments")
 			return
 		}
@@ -787,7 +767,7 @@ func (s *responsesSSE) finishStream(w sseFlusher) {
 		})
 		output[it.itemIndex] = fcItem
 	}
-	inputTokens := s.inTok
+
 	// length/content_filter 终态 → 发 response.incomplete（而非 completed）+ incomplete_details（协议正确性）。
 	status, incompleteDetails := responsesStatusFor(s.finish)
 	eventType := "response.completed"
@@ -796,13 +776,12 @@ func (s *responsesSSE) finishStream(w sseFlusher) {
 	}
 	writeResponsesEvent(w, eventType, map[string]any{
 		"type": eventType, "sequence_number": s.nextSeq(),
-		"response": map[string]any{
+		"response": s.controls.apply(map[string]any{
 			"id": s.respID(), "object": "response", "created_at": s.created0,
 			"status": status, "model": s.model, "output": output,
-			"usage":               responsesUsage(inputTokens, s.outTok, s.cachedTok, s.reasoningTok),
-			"parallel_tool_calls": true, "tool_choice": "auto", "tools": []any{},
-			"error": nil, "incomplete_details": incompleteDetails, "metadata": map[string]any{},
-		},
+			"usage": bridgeUsage(s.tokens),
+			"error": nil, "incomplete_details": incompleteDetails,
+		}),
 	})
 	s.stopped = true
 	w.Flush()

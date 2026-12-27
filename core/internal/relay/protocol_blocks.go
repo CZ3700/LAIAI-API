@@ -14,9 +14,9 @@ import (
 // Raw is request-local. It includes vendor-specific attributes, opaque
 // signatures, cache markers and all unknown fields in their original order.
 type protocolBlock struct {
-	Role, Kind, ItemID, CallID     string
-	Candidate, Index, ContentIndex int
-	Raw                            json.RawMessage
+	Role, Kind, ItemID, CallID                string
+	Candidate, Index, ContentIndex, ToolIndex int
+	Raw                                       json.RawMessage
 }
 
 type protocolObject struct{ kind, digest, param string }
@@ -55,6 +55,8 @@ type protocolProblem struct {
 	code, param, message string
 }
 
+func (p *protocolProblem) Error() string { return p.message }
+
 func invalidField(param string) *protocolProblem {
 	return &protocolProblem{400, "invalid_value", param, "invalid or missing " + param}
 }
@@ -77,7 +79,29 @@ func (p *protocolProblem) write(c *gin.Context) {
 
 func parseProtocolRequest(raw []byte, out *map[string]any, e *protocolEnvelope) error {
 	if e == nil || e.operation == ModeChat || e.operation == "" {
-		return unmarshalJSON(raw, out)
+		if err := unmarshalJSON(raw, out); err != nil {
+			return err
+		}
+		// The fast Chat parser uses float64 for operational fields. Decode
+		// only opaque schemas again when present, preserving integer bounds.
+		if (*out)["tools"] != nil || (*out)["response_format"] != nil {
+			var exact struct {
+				Tools  any `json:"tools"`
+				Format any `json:"response_format"`
+			}
+			d := json.NewDecoder(bytes.NewReader(raw))
+			d.UseNumber()
+			if err := d.Decode(&exact); err != nil {
+				return err
+			}
+			if exact.Tools != nil {
+				(*out)["tools"] = exact.Tools
+			}
+			if exact.Format != nil {
+				(*out)["response_format"] = exact.Format
+			}
+		}
+		return nil
 	}
 	// Never pass opaque values or JSON Schema integer bounds through float64.
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -104,7 +128,7 @@ func stringValue(v any) string { s, _ := v.(string); return s }
 
 func (e *protocolEnvelope) inspect(req map[string]any, raw []byte) *protocolProblem {
 	if e.operation == ModeChat {
-		return e.inspectChat(req)
+		return e.inspectChat(req, raw)
 	}
 	if e.operation == ModeResponsesCompact {
 		for _, key := range []string{"stream", "background", "store", "context_management", "generate", "stream_id", "compact_threshold"} {
@@ -254,6 +278,12 @@ func (e *protocolEnvelope) inspect(req map[string]any, raw []byte) *protocolProb
 				if _, ok := f["schema"].(map[string]any); !ok || stringValue(f["name"]) == "" {
 					return invalidField("text.format.schema")
 				}
+				if strict := f["strict"]; strict != nil {
+					if _, ok := strict.(bool); !ok {
+						return invalidField("text.format.strict")
+					}
+				}
+				e.requireKnownFields("text.format", f, "type", "name", "schema", "strict", "description")
 				e.require("json_schema", "text.format")
 			case "json_object", "text":
 			default:
@@ -274,11 +304,17 @@ func (e *protocolEnvelope) inspect(req map[string]any, raw []byte) *protocolProb
 			}
 		}
 		if kind == "function" {
+			e.requireKnownFields("tool_choice", tc, "type", "name")
 			if stringValue(tc["name"]) == "" {
 				return invalidField("tool_choice.name")
 			}
 		} else {
 			e.require("tools."+kind, "tool_choice.type")
+		}
+		e.require("tools", "tool_choice")
+	} else if v := req["tool_choice"]; v != nil {
+		if !slices.Contains([]string{"auto", "none", "required"}, stringValue(v)) {
+			e.noBridge("tool_choice")
 		}
 		e.require("tools", "tool_choice")
 	}
@@ -323,15 +359,17 @@ func (e *protocolEnvelope) inspectInput(req map[string]any, raw []byte) *protoco
 		if json.Unmarshal(raw, &wire) != nil || json.Unmarshal(wire.Input, &originals) != nil || len(originals) != len(in) {
 			return invalidField("input")
 		}
+		calls := conversionCalls{}
 		for i, v := range in {
 			path := fmt.Sprintf("input[%d]", i)
 			item, ok := v.(map[string]any)
 			if !ok {
 				return invalidField(path)
 			}
-			b := protocolBlock{Role: stringValue(item["role"]), Kind: stringValue(item["type"]), ItemID: stringValue(item["id"]), CallID: stringValue(item["call_id"]), Index: i, ContentIndex: -1, Raw: originals[i]}
+			b := protocolBlock{Role: stringValue(item["role"]), Kind: stringValue(item["type"]), ItemID: stringValue(item["id"]), CallID: stringValue(item["call_id"]), Index: i, Candidate: e.candidate(item["index"], path+".index"), ContentIndex: -1, ToolIndex: -1, Raw: originals[i]}
 			switch b.Kind {
 			case "", "message":
+				e.requireKnownFields(path, item, "type", "role", "content", "index")
 				if !slices.Contains([]string{"user", "assistant", "system", "developer"}, b.Role) {
 					return invalidField(path + ".role")
 				}
@@ -362,7 +400,15 @@ func (e *protocolEnvelope) inspectInput(req map[string]any, raw []byte) *protoco
 				if b.CallID == "" {
 					return invalidField(path + ".call_id")
 				}
+				calls.track(e, b.CallID, path+".call_id", strings.HasSuffix(b.Kind, "_output"))
+				if b.Kind == "function_call_output" {
+					e.requireKnownFields(path, item, "type", "call_id", "output", "index")
+				}
 				if b.Kind == "function_call" {
+					e.requireKnownFields(path, item, "type", "call_id", "name", "arguments", "index")
+					if len(e.blocks) > 0 && e.blocks[len(e.blocks)-1].Role == "assistant" {
+						e.noVendorBridge(path + ".type")
+					}
 					if stringValue(item["name"]) == "" {
 						return invalidField(path + ".name")
 					}
@@ -411,10 +457,15 @@ func (e *protocolEnvelope) inspectInput(req map[string]any, raw []byte) *protoco
 func (e *protocolEnvelope) inspectPart(b *protocolBlock, part map[string]any, path string) *protocolProblem {
 	switch b.Kind {
 	case "input_text", "output_text", "text":
+		e.requireKnownFields(path, part, "type", "text")
 		if _, ok := part["text"].(string); !ok {
 			return invalidField(path + ".text")
 		}
 	case "input_image":
+		e.requireKnownFields(path, part, "type", "image_url", "file_id", "detail")
+		if nested, ok := part["image_url"].(map[string]any); ok {
+			e.requireKnownFields(path+".image_url", nested, "url")
+		}
 		if part["file_id"] != nil {
 			if part["image_url"] != nil {
 				return invalidField(path + ".image_url")
@@ -461,39 +512,6 @@ func (e *protocolEnvelope) inspectPart(b *protocolBlock, part map[string]any, pa
 func validToolArguments(s string) bool {
 	raw := bytes.TrimSpace([]byte(s))
 	return len(raw) > 0 && raw[0] == '{' && json.Valid(raw)
-}
-
-func (e *protocolEnvelope) inspectChat(req map[string]any) *protocolProblem {
-	if req["stream"] == true {
-		e.require("stream", "stream")
-	}
-	if req["tools"] != nil {
-		e.require("tools", "tools")
-	}
-	if req["parallel_tool_calls"] != nil {
-		e.require("parallel_tool_calls", "parallel_tool_calls")
-	}
-	if f, ok := req["response_format"].(map[string]any); ok && f["type"] == "json_schema" {
-		e.require("json_schema", "response_format")
-	}
-	msgs, _ := req["messages"].([]any)
-	for i, v := range msgs {
-		msg, _ := v.(map[string]any)
-		parts, _ := msg["content"].([]any)
-		for j, p := range parts {
-			part, _ := p.(map[string]any)
-			path := fmt.Sprintf("messages[%d].content[%d].type", i, j)
-			switch part["type"] {
-			case "image_url":
-				e.require("image", path)
-			case "input_audio":
-				e.require("audio", path)
-			case "file":
-				e.require("file", path)
-			}
-		}
-	}
-	return nil
 }
 
 func validResponseID(id string) bool {
