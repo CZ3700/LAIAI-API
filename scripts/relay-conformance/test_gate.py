@@ -33,6 +33,25 @@ class Results(unittest.TestCase):
         for text in ["hidden-value", "Authorization", "private", "0x15"]:
             self.assertNotIn(text, json.dumps(summary))
 
+    def test_failure_location_without_subtest_label_or_log(self):
+        pkg, name = gate.MODULE + "server", "TestM01Admission"
+        info = gate.TestEvents()
+        def e(action, suffix="", **fields):
+            return dict(Package=pkg, Test=name+suffix, Action=action, **fields)
+        list(info.read([
+            e("run"), e("run", "/ok"), e("pass", "/ok"),
+            e("run", "/private-label/one"),
+            e("output", "/private-label/one", Output="   media_m01_test.go:161: private-answer"),
+            e("output", "/private-label/one", Output="   private_label_test.go:10: message"),
+            e("fail", "/private-label/one"), e("fail"),
+        ]))
+        out = info.summary()
+        self.assertEqual(out["failures"], [
+            dict(package=pkg, test=name, child=2, sites=["media_m01_test.go:161"]),
+            dict(package=pkg, test=name, child=0, sites=[]),
+        ])
+        self.assertNotIn("private", json.dumps(out))
+
     def test_workspace_distinguishes_skips_children_and_failures(self):
         pkg = gate.MODULE + "server"
         info = gate.TestEvents()

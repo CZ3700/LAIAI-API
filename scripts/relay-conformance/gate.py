@@ -94,6 +94,34 @@ class TestEvents:
         self.signals = defaultdict(set)
         self.frames = defaultdict(list)
         self.tracing = set()
+        self.children = Counter()
+        self.orders = {}
+        self.sites = defaultdict(list)
+        self.failures = []
+
+    def _locations(self, pkg, test, action, output):
+        # Subtest names may contain inputs. Keep only a run ordinal and
+        # locations in real repository tests. Never copy an assertion body.
+        parent, _, child = test.partition("/")
+        if not re.fullmatch(r"Test[A-Za-z0-9_]+", parent):
+            return
+        key = (pkg, test)
+        if action == "run" and child:
+            self.children[pkg, parent] += 1
+            self.orders[key] = self.children[pkg, parent]
+        elif action == "output":
+            m = re.match(r"^\s*([A-Za-z0-9_]+_test\.go):([1-9][0-9]{0,6}):", output)
+            if not m or len(self.sites[key]) >= 8:
+                return
+            relative = pkg.removeprefix("github.com/laiai/laiai-next/")
+            location = f"{m[1]}:{m[2]}"
+            if ".." not in relative and location not in self.sites[key] and (ROOT / relative / m[1]).is_file():
+                self.sites[key].append(location)
+        elif action in ("fail", "pass", "skip"):
+            sites = self.sites.pop(key, [])
+            order = self.orders.pop(key, -1 if child else 0)
+            if action == "fail":
+                self.failures.append(dict(package=pkg, test=parent, child=order, sites=sites))
 
     def _output(self, pkg, text):
         line = text.strip()
@@ -123,6 +151,8 @@ class TestEvents:
             if not re.fullmatch(r"github\.com/laiai/laiai-next/(?:core|relay)(?:/[\w.-]+)*", pkg):
                 continue
             test, action = event.get("Test", ""), event.get("Action")
+            if test:
+                self._locations(pkg, test, action, event.get("Output", ""))
             if action == "output":
                 self._output(pkg, event.get("Output", ""))
                 continue
@@ -135,7 +165,7 @@ class TestEvents:
             yield event
 
     def summary(self):
-        return dict(counts=self.counts,
+        return dict(counts=self.counts, failures=self.failures,
                     packages_without_failed_test=sorted(self.failed_packages - self.failed_tests),
                     signals={k: sorted(v) for k, v in self.signals.items()},
                     race_frames=dict(self.frames))

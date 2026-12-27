@@ -138,6 +138,29 @@ func mediaReq(app *gin999, method, path, key, body string, headers map[string]st
 	return w, obj
 }
 
+// The durable counter is a fixed PostgreSQL minute, not a sliding 60 s
+// interval. Start the two-allow/one-deny assertion away from its reset.
+func mediaAdmissionMinute(t *testing.T, db *gorm.DB) int64 {
+	t.Helper()
+	for range 2 {
+		var ms int64
+		if err := db.WithContext(t.Context()).Raw("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint").Scan(&ms).Error; err != nil {
+			t.Fatal(err)
+		}
+		left := 60000 - ms%60000
+		if left >= 5000 {
+			return ms / 60000
+		}
+		select {
+		case <-time.After(time.Duration(left+50) * time.Millisecond):
+		case <-t.Context().Done():
+			t.Fatal("cancelled before the admission window")
+		}
+	}
+	t.Fatal("unable to start within a fresh admission window")
+	return 0
+}
+
 func TestM01Admission(t *testing.T) {
 	for _, path := range []string{mediaPath, mediaArkPath, "/ent/v2/text2video", "/text-to-video/seedance-test", "/api/v1/services/aigc/video-generation/video-synthesis", "/api/v1/tools/enhance-video"} {
 		t.Run(path, func(t *testing.T) {
@@ -146,6 +169,10 @@ func TestM01Admission(t *testing.T) {
 			other, org := seedUserWithCredit(t, r.app, "other@example.com", "10")
 			r.policy["org_ids"] = []uint64{r.org, uint64(org)}
 			r.configure(t)
+			minute := mediaAdmissionMinute(t, r.db)
+			const bucket = "model:seedance-test"
+			// An exhausted earlier minute must not block the current one.
+			mediaSQL(t, r.db, "INSERT INTO task_create_windows(bucket,minute,used) VALUES(?,?,2)", bucket, minute-1)
 			for i, test := range []struct {
 				app *gin999
 				key string
@@ -155,11 +182,18 @@ func TestM01Admission(t *testing.T) {
 					t.Fatalf("request %d: %d %s", i+1, w.Code, w.Body.String())
 				}
 				if i == 2 && (w.Code != 429 || w.Header().Get("Retry-After") == "") {
-					t.Fatalf("request 3: %d %s, want 429 with Retry-After", w.Code, w.Body.String())
+					t.Fatalf("request 3: %d, want 429 with Retry-After in minute %d", w.Code, minute)
 				}
 			}
 			if n := ark.submits.Load(); n != 2 {
 				t.Fatalf("submitted %d, want 2", n)
+			}
+			var counters []struct{ Minute, Used int64 }
+			if err := r.peer.Raw("SELECT minute,used FROM task_create_windows WHERE bucket=? ORDER BY minute", bucket).Scan(&counters).Error; err != nil {
+				t.Fatal(err)
+			}
+			if len(counters) != 2 || counters[0].Minute != minute-1 || counters[1].Minute != minute || counters[0].Used != 2 || counters[1].Used != 2 {
+				t.Fatalf("unexpected per-minute creation counters: %v", counters)
 			}
 		})
 	}
