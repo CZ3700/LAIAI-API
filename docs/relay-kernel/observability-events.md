@@ -43,3 +43,7 @@ make vet
 ```
 
 重点用例覆盖 `TestE08IngressWithoutRecorder`、`TestE06AggregateLoss`、`TestE07DispatchCounters`、`TestE07TerminalContent`、`TestE06RealtimeUpgradeID`、`TestE06AttemptPages` 和 `TestE08AttemptProjection`。回退可暂停尝试明细或仅导出计数。聚合记录、任务状态、计费和实际重试策略独立保留。
+
+### 本地限流与上游拒绝
+
+同为 HTTP 429，请结合实际尝试数与归属。认证后在准入阶段直接拒绝、尚无上游尝试的请求沿用 `no_channel`，原因为 `local capacity or rate limit`。有实际上游 429 的请求保留上游错误和尝试归属。两者的客户端状态码、限额和结算流程不变。旧记录没有回写，历史统计需结合 `attempts`、错误码和上游观测辨别。回归 `TestE06LocalAndUpstreamRejections` 覆盖聊天、向量和真实 HTTP 模拟上游。

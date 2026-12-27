@@ -68,9 +68,18 @@ func (l *requestLog) rejected() {
 	if len(inv.Model) > 255 || !utf8.ValidString(inv.Model) || strings.IndexFunc(inv.Model, unicode.IsControl) >= 0 {
 		inv.Model = ""
 	}
-	status := invocation.StatusUpstreamError
-	if code == http.StatusPaymentRequired {
-		status = invocation.StatusInsufficientBalance
+	status, brief := rejectionRecord(inv, code)
+	l.finish(status, code, brief)
+}
+
+// Preserve the upstream category for a real attempt. A local admission
+// failure carries neither a supplier failure nor an upstream retry signal.
+func rejectionRecord(inv *invocation.Invocation, code int) (string, string) {
+	if code == http.StatusTooManyRequests && inv.Attempts == 0 && inv.UpstreamErrorCode == "" {
+		return invocation.StatusNoChannel, "local capacity or rate limit"
 	}
-	l.finish(status, code, "request rejected")
+	if code == http.StatusPaymentRequired && inv.Attempts == 0 {
+		return invocation.StatusInsufficientBalance, "request rejected"
+	}
+	return invocation.StatusUpstreamError, "request rejected"
 }

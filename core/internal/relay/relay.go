@@ -1032,7 +1032,8 @@ func (r *Relay) handleProtocol(c *gin.Context, envelope *protocolEnvelope) {
 	// Keep pre-dispatch failures searchable and never double-record a terminal call.
 	defer func() {
 		if !recorded && c.Writer.Status() >= 400 && (envelope == nil || !envelope.managed) {
-			finish(invocation.StatusUpstreamError, c.Writer.Status(), "request rejected")
+			status, brief := rejectionRecord(inv, c.Writer.Status())
+			finish(status, c.Writer.Status(), brief)
 		}
 	}()
 
