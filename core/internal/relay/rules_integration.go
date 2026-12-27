@@ -168,27 +168,26 @@ func (r *Relay) settleBillingContext(
 
 // resolveForwardRuleForChannel resolves forward rules using 4-tier hierarchy:
 // channel_models.forward_rule_id > channels.default_forward_rule_id > model_rule_bindings.forward_rule_ids.
-func (r *Relay) resolveForwardRuleForChannel(ctx context.Context, ch *Channel, model, category, reqPath string) *forward.ResolvedForward {
+func (r *Relay) resolveForwardRuleForChannel(ctx context.Context, ch *Channel, model, category, reqPath string) (*forward.ResolvedForward, error) {
 	if r.Forward == nil || model == "" {
-		return nil
+		return nil, nil
 	}
-	if ch == nil {
-		return r.resolveForwardRule(ctx, model, category, reqPath)
+	q := forward.RouteRequest{Model: model, UpstreamModel: r.ResolveUpstreamModel(ch, model), Category: category, Path: reqPath}
+	if ch != nil {
+		q.ModelRule = ch.ModelForwardRuleID(model)
+		q.ChannelRule = ch.DefaultForwardRuleID
 	}
-	fwd, err := r.Forward.ResolveForChannelModel(ctx, r.DB, ch.ModelForwardRuleID(model), ch.DefaultForwardRuleID, model, category, reqPath)
-	if err != nil {
-		if !isMissingRuleTableErr(err) {
-			r.Log.Warn("channel forward rule resolve failed", "channel", ch.ID, "model", model, "err", err)
-		}
-		return nil
+	fwd, err := r.Forward.ResolveRoute(ctx, r.DB, q)
+	if isMissingRuleTableErr(err) && q.ModelRule == 0 && q.ChannelRule == 0 {
+		return nil, nil
 	}
-	return fwd
+	return fwd, err
 }
 
 // ResolveUpstreamModel applies precedence: channel model/sub mapping > model_rule_bindings.model_alias > model.
 func (r *Relay) ResolveUpstreamModel(ch *Channel, model string) string {
 	if ch != nil {
-		if up := ch.UpstreamModel(model); up != "" && up != model {
+		if up, ok := ch.mappedModel(model); ok {
 			return up
 		}
 	}

@@ -299,7 +299,7 @@ func (openaiResponsesAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, i
 	u := resp.Usage.counts()
 	u.FinishReason = resp.finishReason(len(toolCalls) > 0)
 	u.completed = true
-	result := gin.H{"id": "chatcmpl-" + strings.TrimPrefix(resp.ID, "resp_"), "model": resp.Model, "object": "chat.completion", "created": resp.Created, "choices": []gin.H{{"index": 0, "message": message, "finish_reason": u.FinishReason}}}
+	result := gin.H{"id": "chatcmpl-" + strings.TrimPrefix(resp.ID, "resp_"), "model": publicModel(c, resp.Model), "object": "chat.completion", "created": resp.Created, "choices": []gin.H{{"index": 0, "message": message, "finish_reason": u.FinishReason}}}
 	if u.Present {
 		result["usage"] = chatTokenReport(u)
 	}
@@ -511,7 +511,7 @@ func (openaiResponsesAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, in
 				streamID = id
 			}
 			if v.Response.Model != "" {
-				streamModel = v.Response.Model
+				streamModel = publicModel(c, v.Response.Model)
 			}
 		}
 		switch v.Type {

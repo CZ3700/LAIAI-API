@@ -62,13 +62,14 @@ func PathMatches(reqPath, candidate string) bool {
 	if cand == "" {
 		return false
 	}
-	if req == cand || strings.HasSuffix(req, cand) {
+	if req == cand || strings.HasSuffix(req, "/"+cand) {
 		return true
 	}
-	if prefix, suffix, ok := strings.Cut(cand, "${model}"); ok {
+	cand = strings.ReplaceAll(cand, "${model}", "{model}")
+	if prefix, suffix, ok := strings.Cut(cand, "{model}"); ok {
 		return strings.HasPrefix(req, prefix) &&
 			strings.HasSuffix(req, suffix) &&
-			len(req) >= len(prefix)+len(suffix)
+			len(req) > len(prefix)+len(suffix)
 	}
 	return false
 }
@@ -123,38 +124,7 @@ func buildResolvedForward(
 		defaultTT, defaultAuth = "anthropic", AuthXAPIKey
 	}
 
-	upstreamPath := categoryPath
-	if isPassthrough {
-		upstreamPath = requestPath
-	} else {
-		rewrites := CollectRewrites(cfg)
-		matched := false
-		for _, p := range rewrites {
-			if PathMatches(requestPath, p.New) || PathMatches(requestPath, p.Old) {
-				upstreamPath = p.New
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			for _, p := range rewrites {
-				if p.Old != "" && strings.Contains(categoryPath, p.Old) {
-					upstreamPath = strings.Replace(categoryPath, p.Old, p.New, 1)
-					matched = true
-					break
-				}
-			}
-		}
-		if !matched {
-			for _, p := range rewrites {
-				if p.New != "" {
-					upstreamPath = p.New
-					break
-				}
-			}
-		}
-	}
-
+	upstreamPath, _ := selectPath(cfg, categoryPath, requestPath)
 	expandedPath := ExpandUpstreamPath(upstreamPath, model, "")
 	lowerPath := strings.ToLower(strings.TrimSpace(expandedPath))
 	if qIdx := strings.IndexByte(lowerPath, '?'); qIdx >= 0 {
@@ -230,7 +200,11 @@ func ParseForwardConfig(
 	if err := json.Unmarshal([]byte(trimmed), &raw); err != nil {
 		raw = map[string]json.RawMessage{}
 	}
-	return buildResolvedForward(cfg, raw, categoryPath, requestPath, eid, ruleID, ruleName, model), nil
+	out := buildResolvedForward(cfg, raw, categoryPath, requestPath, eid, ruleID, ruleName, model)
+	if out.UpstreamPath == "" && requestPath != "" {
+		return ResolvedForward{}, ErrUnmatchedPath
+	}
+	return out, nil
 }
 
 // ValidateConfigJSON 校验转发规则 config_json 语法、鉴权白名单与路径安全性（防配置注入/SSRF）。
@@ -326,21 +300,11 @@ func SelectBestForwardRule(rules []ForwardRule, category, requestPath string) (*
 	}
 	cat := strings.TrimSpace(category)
 	candidates := make([]ForwardRule, 0, len(rules))
-	if cat != "" {
-		for _, r := range rules {
-			if r.IsActive == 1 && categoryMatches(r.Category, cat) {
-				candidates = append(candidates, r)
-			}
+	for _, r := range rules {
+		if r.IsActive == 1 && matchesCategory(r.Category, cat) {
+			candidates = append(candidates, r)
 		}
 	}
-	if len(candidates) == 0 {
-		for _, r := range rules {
-			if r.IsActive == 1 {
-				candidates = append(candidates, r)
-			}
-		}
-	}
-
 	openaiPath := CategoryEndpoint(cat)
 	openaiClean := strings.TrimLeft(openaiPath, "/")
 	reqClean := strings.TrimLeft(strings.TrimSpace(requestPath), "/")
@@ -354,6 +318,9 @@ func SelectBestForwardRule(rules []ForwardRule, category, requestPath string) (*
 		trimmed := cmp.Or(strings.TrimSpace(r.ConfigJSON), "{}")
 		var cfg ForwardConfig
 		if json.Unmarshal([]byte(trimmed), &cfg) != nil {
+			continue
+		}
+		if _, ok := selectPath(cfg, openaiPath, requestPath); !ok {
 			continue
 		}
 		score := scoreForwardConfig(cfg, openaiClean, requestPath, isOpenAIReq)
@@ -519,77 +486,7 @@ func (r *Resolver) ResolveForModel(
 	category string,
 	requestPath string,
 ) (*ResolvedForward, error) {
-	if r == nil || db == nil || strings.TrimSpace(model) == "" {
-		return nil, nil
-	}
-	if err := r.ensureLoaded(ctx, db); err != nil {
-		return nil, err
-	}
-
-	r.mu.RLock()
-	b, ok := r.bindingsByModel[model]
-	if !ok || !b.isActive || len(b.ruleIDs) == 0 {
-		r.mu.RUnlock()
-		return nil, nil
-	}
-	boundEntries := make([]cachedRuleEntry, 0, len(b.ruleIDs))
-	for _, id := range b.ruleIDs {
-		if entry, exists := r.rulesByID[id]; exists && entry.rule.IsActive == 1 {
-			boundEntries = append(boundEntries, entry)
-		}
-	}
-	r.mu.RUnlock()
-
-	if len(boundEntries) == 0 {
-		return nil, nil
-	}
-
-	cat := strings.TrimSpace(category)
-	candidates := make([]cachedRuleEntry, 0, len(boundEntries))
-	if cat != "" {
-		for _, e := range boundEntries {
-			if e.rule.Category == cat || e.rule.Category == "封装" {
-				candidates = append(candidates, e)
-			}
-		}
-	}
-	if len(candidates) == 0 {
-		candidates = boundEntries
-	}
-
-	openaiPath := CategoryEndpoint(cat)
-	openaiClean := strings.TrimLeft(openaiPath, "/")
-	reqClean := strings.TrimLeft(strings.TrimSpace(requestPath), "/")
-	isOpenAIReq := reqClean == openaiClean || strings.HasSuffix(reqClean, openaiClean) ||
-		(IsOpenAIVideoPath(openaiClean) && IsOpenAIVideoPath(requestPath))
-
-	var best *cachedRuleEntry
-	bestScore := 0
-	for i := range candidates {
-		score := scoreForwardConfig(candidates[i].cfg, openaiClean, requestPath, isOpenAIReq)
-		if score > bestScore {
-			bestScore = score
-			best = &candidates[i]
-			if bestScore == 3 {
-				break
-			}
-		}
-	}
-	if best == nil || bestScore == 0 {
-		return nil, nil
-	}
-
-	resolved := buildResolvedForward(
-		best.cfg,
-		best.raw,
-		openaiPath,
-		requestPath,
-		best.rule.EID,
-		best.rule.ID,
-		best.rule.Name,
-		model,
-	)
-	return &resolved, nil
+	return r.ResolveRoute(ctx, db, RouteRequest{Model: model, Category: category, Path: requestPath})
 }
 
 // ResolveForChannelModel resolves forwarding protocol using the 4-tier hierarchy:
@@ -603,51 +500,7 @@ func (r *Resolver) ResolveForChannelModel(
 	category string,
 	requestPath string,
 ) (*ResolvedForward, error) {
-	if r == nil || db == nil || strings.TrimSpace(model) == "" {
-		return nil, nil
-	}
-	if err := r.ensureLoaded(ctx, db); err != nil {
-		return nil, err
-	}
-	cat := strings.TrimSpace(category)
-	openaiPath := CategoryEndpoint(cat)
-	if channelModelRuleID > 0 {
-		r.mu.RLock()
-		entry, ok := r.rulesByID[channelModelRuleID]
-		r.mu.RUnlock()
-		if ok && entry.rule.IsActive == 1 && (cat == "" || entry.rule.Category == "" || entry.rule.Category == cat || entry.rule.Category == "封装") {
-			resolved := buildResolvedForward(
-				entry.cfg,
-				entry.raw,
-				openaiPath,
-				requestPath,
-				entry.rule.EID,
-				entry.rule.ID,
-				entry.rule.Name,
-				model,
-			)
-			return &resolved, nil
-		}
-	}
-	if channelDefaultRuleID > 0 {
-		r.mu.RLock()
-		entry, ok := r.rulesByID[channelDefaultRuleID]
-		r.mu.RUnlock()
-		if ok && entry.rule.IsActive == 1 && (cat == "" || entry.rule.Category == cat || entry.rule.Category == "封装") {
-			resolved := buildResolvedForward(
-				entry.cfg,
-				entry.raw,
-				openaiPath,
-				requestPath,
-				entry.rule.EID,
-				entry.rule.ID,
-				entry.rule.Name,
-				model,
-			)
-			return &resolved, nil
-		}
-	}
-	return r.ResolveForModel(ctx, db, model, category, requestPath)
+	return r.ResolveRoute(ctx, db, RouteRequest{Model: model, Category: category, Path: requestPath, ModelRule: channelModelRuleID, ChannelRule: channelDefaultRuleID})
 }
 
 // ResolveByEID 按转发规则 EID 从内存快照快速解析（用于异步任务轮询，免去每轮查库）。

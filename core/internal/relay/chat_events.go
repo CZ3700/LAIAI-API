@@ -263,6 +263,7 @@ func (openaiAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, error
 	p.u.completed = true
 	c.Header("Content-Type", "application/json")
 	c.Status(http.StatusOK)
+	raw, _ = rewriteResponseModel(c, raw)
 	n, err := c.Writer.Write(raw)
 	if err != nil {
 		return p.u, n, errors.Join(errClientDelivery, err)
@@ -304,6 +305,7 @@ func (p *chatProgress) consume(c *gin.Context, e *protocolEvent) error {
 			return err
 		}
 		e.kind = kind
+		rewriteEventModel(c, e)
 	}
 	raw := frameOutput(c, e)
 	if !p.output && !e.kind.progresses() {

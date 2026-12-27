@@ -425,7 +425,7 @@ func (geminiAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, error
 		}
 		choices = append(choices, gin.H{"index": cand.Index, "message": msg, "finish_reason": finish})
 	}
-	result := gin.H{"id": "chatcmpl-gemini", "object": "chat.completion", "model": resp.ModelVersion, "choices": choices}
+	result := gin.H{"id": "chatcmpl-gemini", "object": "chat.completion", "model": publicModel(c, resp.ModelVersion), "choices": choices}
 	if u.Present {
 		result["usage"] = chatTokenReport(u)
 	}

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -369,6 +370,14 @@ func loadRouteSnapshotWithKeyring(db *gorm.DB, kr *crypto.Keyring) (*routeSnapsh
 		ch.modelRuleMap = modelsByCh[ch.ID]
 		ch.subTargets = subTargetsByCh[ch.ID]
 		ch.compile()
+		if ch.compiled.mappingError != nil {
+			return nil, errInvalidMapping
+		}
+		for _, sub := range ch.subTargets {
+			if err := ValidateModelMapping(sub.ModelMappingJSON); err != nil {
+				return nil, err
+			}
+		}
 		if kr != nil && ch.CredentialEnc != "" && ch.compiled != nil {
 			if p, err := kr.Decrypt(ch.CredentialEnc); err == nil {
 				ch.compiled.plainCred = p
@@ -551,18 +560,22 @@ func hydrateSubTarget(base *Channel, sub ChannelSubTargetMeta, cand *routedCandi
 		clone.Weight = cand.effectiveWeight
 	}
 	if sub.ModelMappingJSON != "" && sub.ModelMappingJSON != "{}" {
-		merged := make(map[string]string)
-		if base.compiled != nil && base.compiled.rawMapping != nil {
-			for k, v := range base.compiled.rawMapping {
-				merged[k] = v
-			}
+		merged := base.MappingPairs()
+		if merged == nil {
+			merged = make(map[string]string)
 		}
-		var subMap map[string]string
-		if json.Unmarshal([]byte(sub.ModelMappingJSON), &subMap) == nil {
-			for k, v := range subMap {
-				if v != "" {
-					merged[k] = v
-				}
+		subMapping, err := parseModelMapping(sub.ModelMappingJSON)
+		if err != nil {
+			return nil
+		}
+		// Preserve relation IDs, price and priority while overriding only
+		// the model of this independent child.
+		clone.modelRuleMap = maps.Clone(base.modelRuleMap)
+		for k, v := range subMapping.rawMapping {
+			merged[k] = v
+			if meta, ok := clone.modelRuleMap[k]; ok {
+				meta.UpstreamModel = v
+				clone.modelRuleMap[k] = meta
 			}
 		}
 		if b, err := json.Marshal(merged); err == nil {

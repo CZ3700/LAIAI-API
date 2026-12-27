@@ -148,7 +148,10 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	preferMP3 := strings.HasSuffix(strings.TrimRight(strings.ToLower(reqPath), "/"), "/audio/speech")
 	isNativeArkInbound := strings.HasPrefix(reqPath, "/api/")
 	build := func(ctx context.Context, ch *Channel, cred string) (*http.Request, error) {
-		fwd := r.resolveForwardRuleForChannel(ctx, ch, req.Model, reqCat, reqPath)
+		fwd, routeErr := r.resolveForwardRuleForChannel(ctx, ch, req.Model, reqCat, reqPath)
+		if routeErr != nil {
+			return nil, routeErr
+		}
 		winningFwd = fwd
 		if fwd != nil {
 			inv.ForwardRuleEID = fwd.EID
@@ -432,7 +435,10 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	// P2-11：应用渠道模型映射——URL 用上游名（Azure deployment 形态），multipart 的 model
 	// 字段也重写为上游名（OpenAI 兼容 STT 模型在表单字段里）。无映射时原样透传。
 	build := func(ctx context.Context, ch *Channel, cred string) (*http.Request, error) {
-		fwd := r.resolveForwardRuleForChannel(ctx, ch, model, reqCat, reqPath)
+		fwd, routeErr := r.resolveForwardRuleForChannel(ctx, ch, model, reqCat, reqPath)
+		if routeErr != nil {
+			return nil, routeErr
+		}
 		if fwd != nil {
 			inv.ForwardRuleEID = fwd.EID
 		} else {

@@ -207,7 +207,10 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		hoMode = ModeImagesVariations
 	}
 	build := func(ctx context.Context, ch *Channel, cred string) (*http.Request, error) {
-		fwd := r.resolveForwardRuleForChannel(ctx, ch, model, "图片", reqPath)
+		fwd, routeErr := r.resolveForwardRuleForChannel(ctx, ch, model, "图片", reqPath)
+		if routeErr != nil {
+			return nil, routeErr
+		}
 		if fwd != nil && strings.HasSuffix(fwd.UpstreamPath, "/images/generations") {
 			fCopy := *fwd
 			fCopy.UpstreamPath = strings.TrimSuffix(fwd.UpstreamPath, "/images/generations") + "/images/" + suffix

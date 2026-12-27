@@ -5,6 +5,7 @@ package relay
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"regexp"
@@ -75,6 +76,8 @@ type Channel struct {
 }
 
 type patternMapping struct {
+	key    string
+	order  int
 	prefix string
 	re     *regexp.Regexp
 	target string
@@ -89,6 +92,7 @@ type headerOverrideOp struct {
 }
 
 type compiledChannel struct {
+	mappingError      error
 	modelSet          map[string]struct{}
 	exactMap          map[string]string
 	patternMaps       []patternMapping
@@ -116,27 +120,10 @@ func (c *Channel) compile() {
 			cc.modelSet[m] = struct{}{}
 		}
 	}
-	if strings.TrimSpace(c.ModelMapping) != "" {
-		var m map[string]string
-		if json.Unmarshal([]byte(c.ModelMapping), &m) == nil && len(m) > 0 {
-			cc.rawMapping = m
-			cc.exactMap = make(map[string]string, len(m))
-			for k, v := range m {
-				if v == "" {
-					continue
-				}
-				if expr, ok := strings.CutPrefix(k, "re:"); ok {
-					if re, err := regexp.Compile(expr); err == nil {
-						cc.patternMaps = append(cc.patternMaps, patternMapping{re: re, target: v})
-						continue
-					}
-				} else if prefix, ok := strings.CutSuffix(k, "*"); ok && prefix != "" {
-					cc.patternMaps = append(cc.patternMaps, patternMapping{prefix: prefix, target: v})
-					continue
-				}
-				cc.exactMap[k] = v
-			}
-		}
+	mapping, err := parseModelMapping(c.ModelMapping)
+	cc.mappingError = err
+	if err == nil {
+		cc.exactMap, cc.patternMaps, cc.rawMapping = mapping.exactMap, mapping.patternMaps, mapping.rawMapping
 	}
 	if strings.TrimSpace(c.ParamOverride) != "" {
 		var po map[string]any
@@ -299,39 +286,8 @@ func (c *Channel) upstreamURL(defaultPath string) string {
 // 优先级：channel_models.upstream_model / channel.model_mapping > 原名。
 // 计费、调用记录、对外响应一律用对外名；映射只影响上游请求体。
 func (c *Channel) UpstreamModel(model string) string {
-	if c == nil {
-		return model
-	}
-	if len(c.modelRuleMap) > 0 {
-		if cm, ok := c.modelRuleMap[model]; ok && cm.UpstreamModel != "" {
-			return cm.UpstreamModel
-		}
-	}
-	if c.compiled != nil {
-		if v, ok := c.compiled.exactMap[model]; ok && v != "" {
-			return v
-		}
-		for _, pm := range c.compiled.patternMaps {
-			if pm.prefix != "" && strings.HasPrefix(model, pm.prefix) {
-				return pm.target
-			}
-			if pm.re != nil && pm.re.MatchString(model) {
-				return pm.target
-			}
-		}
-		return model
-	}
-	if c.ModelMapping == "" {
-		return model
-	}
-	var m map[string]string
-	if err := json.Unmarshal([]byte(c.ModelMapping), &m); err != nil {
-		return model
-	}
-	if v, ok := m[model]; ok && v != "" {
-		return v
-	}
-	return model
+	v, _ := c.mappedModel(model)
+	return v
 }
 
 // ModelForwardRuleID returns any explicit per-channel per-model forward_rule_id override.
@@ -360,7 +316,7 @@ func (c *Channel) ModelBillingRuleID(model string) uint64 {
 // 模型同步 diff 用：channels.models 存对外名，上游 /models 返回上游原名，需按此表对齐两轴。
 func (c *Channel) MappingPairs() map[string]string {
 	if c.compiled != nil && c.compiled.rawMapping != nil {
-		return c.compiled.rawMapping
+		return maps.Clone(c.compiled.rawMapping)
 	}
 	if c.ModelMapping == "" {
 		return nil
@@ -382,11 +338,11 @@ func mappedBodyWithName(rawBody []byte, model, up string) ([]byte, string) {
 	if up == "" || up == model {
 		return rawBody, model
 	}
-	var m map[string]any
-	if err := json.Unmarshal(rawBody, &m); err != nil {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(rawBody, &m); err != nil || m == nil {
 		return rawBody, model
 	}
-	m["model"] = up
+	m["model"], _ = json.Marshal(up)
 	b, err := json.Marshal(m)
 	if err != nil {
 		return rawBody, model

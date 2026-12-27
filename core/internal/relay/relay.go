@@ -1354,6 +1354,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	var resp *http.Response
 	var ch *Channel
 	var lastAd adapter
+	var selectedUpstream string
 	var attemptStart time.Time
 	var credID uint64 // 本次终选的 credential id（0034 Multi-key）：成功清其失败计数，失败按 key 禁用
 	exclude := map[uint64]bool{}
@@ -1430,7 +1431,15 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			inv.GroupName = ch.SelectedGroup
 		}
 		inv.UpstreamCostRatio = ch.EffectiveUpstreamCostRatio()
-		attemptFwd := r.resolveForwardRuleForChannel(origReqCtx, ch, model, reqCat, reqPath)
+		attemptFwd, routeErr := r.resolveForwardRuleForChannel(origReqCtx, ch, model, reqCat, reqPath)
+		if routeErr != nil {
+			activeSlotRelease()
+			activeSlotRelease = func() {}
+			MarkAttemptFailed(ch, exclude, failedSubs)
+			lastStatus = http.StatusServiceUnavailable
+			inv.UpstreamErrorCode = "route_unavailable"
+			continue
+		}
 		if attemptFwd != nil {
 			inv.ForwardRuleEID = attemptFwd.EID
 		} else {
@@ -1460,8 +1469,17 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		// 模型映射（0009）：channel_models/model_mapping > model_rule_bindings.model_alias > 原名；
 		// 每次 attempt 按当前渠道覆盖写，计费/记录/对外响应仍用对外名（inv.Model / price 已定）。
 		upModel := r.ResolveUpstreamModel(ch, model)
-		req["model"] = upModel
-		attemptReq, attemptMutated := prepareAttemptRequestTracked(req, ch, upModel, suffixBudget)
+		selectedUpstream = upModel
+		attemptBase := maps.Clone(req)
+		attemptBase["model"] = upModel
+		attemptReq, attemptMutated := prepareAttemptRequestTracked(attemptBase, ch, upModel, suffixBudget)
+		effectiveStream, _ := attemptReq["stream"].(bool)
+		if attemptReq["model"] != upModel || effectiveStream != stream {
+			r.release(hold.ID)
+			finish(invocation.StatusUpstreamError, http.StatusBadRequest, "incompatible upstream override")
+			relayErr(c, http.StatusBadRequest, "request conflicts with model or protocol policy")
+			return chatDone
+		}
 		var passthroughRaw []byte
 		if modelRawClean && !attemptMutated && upModel == model {
 			passthroughRaw = body
@@ -1714,9 +1732,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	// 对外 model 名存 context：上游响应不含 model 名的 adapter（bedrock Converse）回显时读它，
 	// 避免回给客户端 {"model":""}（对抗 review）。其它 adapter 用上游 resp.Model，忽略此值。
 	c.Set(respModelKey, model)
-	if um, ok := req["model"].(string); ok { // 上游名（映射后）：Vertex 响应侧据此选 anthropic/gemini 解析器
-		c.Set(respUpstreamModelKey, um)
-	}
+	c.Set(respUpstreamModelKey, selectedUpstream)
 	// 请求体大对象堆内存即时解钉：收到 2xx 响应头、进入长达 600s 的流传输之前彻底释放 req map 与 rawBody，
 	// 防止数万条长连接把数百 KB~MB 的请求 AST 钉死在 Go 存活堆上。
 	payload.release()

@@ -196,7 +196,10 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 
 	// 换渠道重试（Adapter contract v2 第二期：统一 forwardWithFailover）
 	build := func(ctx context.Context, ch *Channel, credential string) (*http.Request, error) {
-		fwd := r.resolveForwardRuleForChannel(ctx, ch, req.Model, reqCat, reqPath)
+		fwd, routeErr := r.resolveForwardRuleForChannel(ctx, ch, req.Model, reqCat, reqPath)
+		if routeErr != nil {
+			return nil, routeErr
+		}
 		if fwd != nil {
 			inv.ForwardRuleEID = fwd.EID
 		} else {

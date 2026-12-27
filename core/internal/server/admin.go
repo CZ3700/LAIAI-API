@@ -279,7 +279,7 @@ func marshalMapping(m map[string]string) (string, bool) {
 		return "", true
 	}
 	b, err := json.Marshal(m)
-	if err != nil {
+	if err != nil || relay.ValidateModelMapping(string(b)) != nil {
 		return "", false
 	}
 	return string(b), true

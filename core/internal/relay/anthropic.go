@@ -498,7 +498,7 @@ func (anthropicAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, er
 	converted := gin.H{
 		"id":     resp.ID,
 		"object": "chat.completion",
-		"model":  resp.Model,
+		"model":  publicModel(c, resp.Model),
 		"choices": []gin.H{{
 			"index":         0,
 			"message":       message,

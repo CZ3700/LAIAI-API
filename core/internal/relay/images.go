@@ -232,7 +232,10 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		upCred = credential
 		reqCred := credential
 		upBody, upModel := r.mappedRawBodyFor(ch, body, model) // 模型映射（0009 + model_alias）
-		reqFwd := r.resolveForwardRuleForChannel(ctx, ch, model, reqCat, reqPath)
+		reqFwd, routeErr := r.resolveForwardRuleForChannel(ctx, ch, model, reqCat, reqPath)
+		if routeErr != nil {
+			return nil, routeErr
+		}
 		if reqFwd != nil {
 			inv.ForwardRuleEID = reqFwd.EID
 		} else {
