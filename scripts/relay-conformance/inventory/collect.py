@@ -71,22 +71,94 @@ def match(pattern, reference):
     return len(parts) == len(values)
 
 
+# A plugin implements its own wire protocol. Its name can coincide with a
+# text-only driver, so resolve plugin and channel candidates independently.
+PLUGINS = {
+    "alibaba": ("dashscope", "wan"),
+    "doubao": ("volcengine", "modelark", "atp_video"),
+    "google": ("veo",), "vertex-ai": ("vertex",),
+    "hailuo": ("hailuo", "minimax_video"), "kling": ("kling", "kling_video"),
+    "jimeng": ("jimeng_gateway",), "sora": ("sora",),
+    "sunoapi": ("suno",), "vidu": ("vidu",), "xai": ("xai_video",),
+}
+
+
+def plugin_mapping(providers, name):
+    return ",".join(providers[normalize(v)] for v in PLUGINS.get(name, ())
+                    if normalize(v) in providers)
+
+
+def driver_mapping(providers, label, driver):
+    key = normalize(label)
+    mapped = providers.get(key) or providers.get(normalize(PROVIDERS.get(key, "")), "")
+    if mapped:
+        return mapped, "待验证协议"
+    if label == "Unknown":
+        return "", "保留编号"
+    if label == "Task Plugin":
+        return "", "按插件核对"
+    if label == "ChatGPT Subscription (Codex)":
+        return "", "订阅渠道未映射，客户端兼容性单列"
+    if label == "MidjourneyPlus":
+        return "", "MJ 扩展方言待验证"
+    if not driver["explicit"] and driver["adapter"] == "openai":
+        return "", "参考驱动回落到 OpenAI，仍需核对特例"
+    return "", "未映射"
+
+
+def wildcard_allowed(pattern, path, owner):
+    if "*" not in pattern:
+        return True
+    if pattern == "/v1/videos/*rest":
+        if owner == "kling":
+            return re.fullmatch(r"/v1/videos/(?:text2video|image2video)/:\w+", path)
+        return re.fullmatch(r"/v1/videos/(?:generations/:\w+|:\w+(?:/content)?)", path)
+    if owner == "google":
+        return pattern == "/v1beta/models/*action" and path == "/v1beta/models/:model"
+    return "*" in path and pattern.split("*")[0] == path.split("*")[0]
+
+
+def shared_gate(local, method, path, owner):
+    # Shared handlers change behavior under an explicit switch without
+    # changing Gin registrations. Require a companion registration as well.
+    if owner == "xai" and path.startswith("/v1/videos/"):
+        gate, witness = "xai", (method, "/xai" + path)
+    elif owner == "kling" and method == "GET" and path.startswith("/v1/videos/"):
+        gate, witness = "kling", ("POST", path.rsplit("/", 1)[0])
+    elif owner == "google" and method == "POST" and path == "/v1beta/models/:model":
+        gate, witness = "google", (method, "/google" + path)
+    else:
+        return ""
+    if any(g == gate and m == witness[0] and match(p, witness[1]) for m, p, g in local):
+        return gate
+    return None
+
+
 def comparison(local, route, actions):
     path, owner = route["Path"], route["Plugin"]
     if PLACEHOLDER in route["Handler"]:
-        return "", "不参与", "上游明确占位"
+        return "", "不参与", "上游明确占位", ""
     if path.startswith("/pg/"):
-        return "", "不参与", "内部体验入口"
+        return "", "不参与", "内部体验入口", ""
+    if path.startswith("/:mode/mj/"):
+        modes = [comparison(local, dict(route, Path=path.replace(":mode", mode, 1)), actions)
+                 for mode in ("fast", "relax", "turbo")]
+        if any(row[1] == "未支持" for row in modes):
+            return "", "未支持", "未完整匹配 fast、relax、turbo 三个固定模式", ""
+        return (",".join(row[0] for row in modes), "未测",
+                "只覆盖三种具名速度，未推定任意前缀",
+                ",".join(sorted({row[3] for row in modes if row[3]})))
     method = route["Method"]
-    candidates = [p for m,p in local if m == method and match(p, path)]
-    if not candidates:
-        return "", "未支持", "未找到相同公开入口，不能由其他路径推定迁移兼容"
-    preferred = max(candidates, key=lambda p: (p == path, -p.count("*"), len(p)))
-    if preferred == "/mj/submit/:action" and path.rsplit("/",1)[1] not in actions:
-        return preferred, "未支持", "动作不在白名单"
-    if preferred in CHECKS and not owner:
-        return preferred, "条件支持", "TestE05Inventory 仅覆盖声明的本地合成样本"
-    return preferred, "未测", "有路径，待验证完整的请求格式、驱动及结果"
+    candidates = [(p, g) for m, p, g in local
+                  if m == method and match(p, path) and wildcard_allowed(p, path, owner)]
+    switched = shared_gate(local, method, path, owner)
+    if not candidates or switched is None:
+        return "", "未支持", "未匹配入口或对应分派，不能由其他路径推定兼容", ""
+    preferred, gate = max(candidates, key=lambda v: (v[0] == path, -v[0].count("*"),
+                                                     -v[0].count(":"), len(v[0])))
+    if preferred.endswith("/mj/submit/:action") and path.rsplit("/", 1)[1] not in actions:
+        return preferred, "未支持", "动作不在默认白名单", ""
+    return preferred, "未测", "仅结构匹配，需独立核实格式、驱动和交付", gate or switched
 
 
 def operation_kind(route):
@@ -100,27 +172,27 @@ def operation_kind(route):
 
 
 def emit(out, reference, candidate):
-    local = sorted((r["Method"],r["Path"]) for r in candidate["routes"])
+    local = sorted((r["Method"],r["Path"],r["Gate"]) for r in candidate["routes"])
     providers = {normalize(name): name for name in candidate["providers"]}
     actions = (ROOT/"core/internal/task/mj.go").read_text().split("var mjActions =",1)[1].split("\n}",1)[0]
     actions = set(re.findall(r'"([\w-]+)"\s*:\s*true', actions))
     routes = []
     for r in reference["routes"]:
-        target, state, note = comparison(local, r, actions)
+        target, state, note, gate = comparison(local, r, actions)
         name = r["Action"] or r["Decode"] or r["Render"] or r["Handler"]
         routes.append((r["Plugin"] or "host",r["Method"],r["Path"],name,
-                       operation_kind(r),",".join(r["Models"] or []),target,state,note))
-    dump(out/"routes.tsv",["来源","方法","公开路径","操作或处理器","输入","模型限制","本地入口","状态","依据"],routes)
+                       operation_kind(r),",".join(r["Models"] or []),target,state,note,gate, "TestE05Inventory" if target in CHECKS and not r["Plugin"] else ""))
+    dump(out/"routes.tsv",["来源","方法","公开路径","操作或处理器","输入","模型限制","本地入口","状态","依据","需启用入口","候选回归用例"],routes)
     table=[]
     for number, label in reference["types"].items():
-        key = normalize(label)
-        mapped = providers.get(key) or providers.get(normalize(PROVIDERS.get(key,"")),"")
-        table.append((int(number),label,mapped,"待验证协议" if mapped else "未映射"))
-    dump(out/"drivers.tsv",["类型","参考驱动","本地候选","状态"],table)
+        drv = reference["drivers"][number]
+        mapped, state = driver_mapping(providers, label, drv)
+        table.append((int(number), label, mapped, state, drv["adapter"], drv["api"],
+                      "显式" if drv["explicit"] else "其他", drv["plugin"]))
+    dump(out/"drivers.tsv",["类型","参考驱动","本地候选","状态","参考通用适配器","API 类型","映射来源","数字平台任务插件"],table)
     model_table, plugins, modes = [], [], []
     for name,p in reference["plugins"].items():
-        key=normalize(name)
-        mapped=providers.get(key) or providers.get(normalize(PROVIDERS.get(key,"")),"")
+        mapped = plugin_mapping(providers, name)
         count=sum(r["Plugin"]==name for r in reference["routes"])
         plugins.append((name,p["version"],count,len(p["models"] or []),mapped,
                         "驱动" if p["protocols"] or count else "请求处理插件"))
@@ -138,7 +210,7 @@ def emit(out, reference, candidate):
     dump(out/"plugins.tsv",["插件","版本","路由数","声明模型数","候选驱动","类型"],plugins)
     dump(out/"models.tsv",["插件","模型","候选驱动","状态","备注"],model_table)
     dump(out/"host-protocols.tsv",["插件","协议","操作","方法","路径","输入","模式","状态"],modes)
-    dump(out/"local.tsv",["方法","本地路由"],local)
+    dump(out/"local.tsv",["方法","本地路由","需要启用的额外入口"],local)
     print(f"registrations={len(routes)}, plugins={len(plugins)}, models={len(model_table)}, protocol operations={len(modes)}")
 
 
@@ -161,7 +233,7 @@ def main():
     hashes={p.name:hashlib.sha256(p.read_bytes()).hexdigest()
             for p in sorted(out.iterdir()) if p.is_file()}
     stamp={"reference":head,"candidate":subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip(),
-           "dirty":bool(subprocess.run(["git","diff","--quiet","HEAD","--"],cwd=ROOT).returncode),"files":hashes}
+           "dirty":bool(subprocess.check_output(["git","status","--porcelain","--untracked-files=normal"],cwd=ROOT)),"files":hashes}
     (out/"manifest.json").write_text(json.dumps(stamp,indent=2)+"\n")
 
 

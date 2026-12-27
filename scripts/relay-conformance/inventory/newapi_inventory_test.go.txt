@@ -5,13 +5,18 @@ package router
 import (
 	"encoding/json"
 	"os"
+	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/pluginkit"
 	_ "github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/relay"
 	"github.com/gin-gonic/gin"
 )
 
@@ -44,7 +49,24 @@ func TestOfflineRelayInventory(t *testing.T) {
 	if len(providers) == 0 || len(routes) < 20 {
 		t.Fatal("missing registrations")
 	}
-	out, err := json.MarshalIndent(map[string]any{"routes": routes, "plugins": providers, "types": constant.ChannelTypeNames, "protocols": pluginkit.HostProtocols(), "excluded": current.SkippedRoutes()}, "", "  ")
+	slices.SortFunc(routes, func(a, b row) int {
+		return strings.Compare(a.Plugin+" "+a.Method+" "+a.Path+" "+a.Action, b.Plugin+" "+b.Method+" "+b.Path+" "+b.Action)
+	})
+	drivers := map[int]any{}
+	for id := range constant.ChannelTypeNames {
+		api, ok := common.ChannelType2APIType(id)
+		var channel, plugin string
+		if api >= 0 {
+			if adaptor := relay.GetAdaptor(api); adaptor != nil {
+				channel = reflect.TypeOf(adaptor).Elem().PkgPath()
+			}
+		}
+		if p, found := relay.ResolveTaskPluginForPlatform(current, constant.TaskPlatform(strconv.Itoa(id))); found {
+			plugin = p.Meta.Key
+		}
+		drivers[id] = map[string]any{"explicit": ok, "api": api, "adapter": strings.TrimPrefix(channel, "github.com/QuantumNous/new-api/relay/channel/"), "plugin": plugin}
+	}
+	out, err := json.MarshalIndent(map[string]any{"routes": routes, "drivers": drivers, "plugins": providers, "types": constant.ChannelTypeNames, "protocols": pluginkit.HostProtocols(), "excluded": current.SkippedRoutes()}, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}

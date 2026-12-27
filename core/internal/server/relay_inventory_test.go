@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -62,6 +61,10 @@ func TestE05Inventory(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v1/embeddings":
+			if bad.Load() {
+				fmt.Fprint(w, `{"data":[{"index":0,"embedding":[]}]}`)
+				return
+			}
 			var obj map[string]any
 			if json.Unmarshal(raw, &obj) != nil || obj["model"] != "test-model" {
 				t.Errorf("engine model not applied")
@@ -85,6 +88,10 @@ func TestE05Inventory(t *testing.T) {
 			}
 			fmt.Fprint(w, legacyResult)
 		case "/v1/edits":
+			if bad.Load() {
+				fmt.Fprint(w, `{"choices":[{"message":{"content":"wrong"},"index":0}]}`)
+				return
+			}
 			fmt.Fprint(w, `{"object":"edit","choices":[{"index":0,"text":"edited"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`)
 		case "/v1/moderations":
 			if bad.Load() {
@@ -114,14 +121,15 @@ func TestE05Inventory(t *testing.T) {
 	}))
 	t.Cleanup(up.Close)
 	app, key := inventoryFixture(t, up.URL+"/v1", true)
-	gw := httptest.NewServer(app.engine)
-	t.Cleanup(gw.Close)
-	targets := []string{gw.URL}
-	if os.Getenv("LAIAI_TEST_CADDY") == "1" {
-		proxy, _ := testCaddy(t, gw.URL, gw.URL)
-		targets = append(targets, proxy)
+	cases := []struct{ path, body, result string }{
+		{"/v1/completions", legacyPrompt, `"text":"hello"`},
+		{"/v1/edits", `{"model":"test-model","input":"hi","instruction":"edit"}`, `"text":"edited"`},
+		{"/v1/moderations", `{"model":"test-model","input":["a","b"]}`, `"flagged":true`},
+		{"/v1/alpha/search", `{"model":"test-model","commands":{"search_query":[{"q":"news"}]}}`, `"future_field":9007199254740993`},
+		{"/v1/tools/search", `{"query":"sample","type":"text"}`, `https://source.invalid/z`},
+		{"/v1/tools/fetch", `{"url":"https://never-dial.invalid/private","model":"bypass"}`, `https://source.invalid/z`},
 	}
-	for _, target := range targets {
+	exerciseVendorIngress(t, app, func(t *testing.T, target string) {
 		call := func(method, path, body, k string, want int) string {
 			t.Helper()
 			req, err := http.NewRequest(method, target+path, strings.NewReader(body))
@@ -150,21 +158,27 @@ func TestE05Inventory(t *testing.T) {
 			t.Fatalf("visibility mismatch %.180s %.180s", list, detail)
 		}
 		call("GET", "/v1/models/hidden-model", "", key, 404)
+		call("GET", "/v1/models", "", "", 401)
 		call("GET", "/v1/models/test-model", "", "", 401)
 		call("GET", "/v1/models/unknown", "", key, 404)
-		call("POST", "/v1/engines/test-model/embeddings", `{"input":"example"}`, key, 200)
+		const embedURL = "/v1/engines/test-model/embeddings"
+		const embedPayload = `{"input":"example"}`
+		prior := calls.Load()
+		call("POST", embedURL, embedPayload, "", 401)
+		call("POST", "/v1/engines/hidden-model/embeddings", embedPayload, key, 403)
+		if prior != calls.Load() {
+			t.Fatal("unauthorized embedding dispatched")
+		}
+		if !strings.Contains(call("POST", embedURL, embedPayload, key, 200), `[0.5,0.25]`) {
+			t.Fatal("missing vector")
+		}
+		bad.Store(true)
+		call("POST", embedURL, embedPayload, key, 502)
+		bad.Store(false)
 		before := calls.Load()
 		call("POST", "/v1/engines/test-model/embeddings", `{"input":"example","model":"hidden-model"}`, key, 400)
 		if calls.Load() != before {
 			t.Error("mismatched engine was dispatched")
-		}
-		cases := []struct{ path, body, result string }{
-			{"/v1/completions", legacyPrompt, `"text":"hello"`},
-			{"/v1/edits", `{"model":"test-model","input":"hi","instruction":"edit"}`, `"text":"edited"`},
-			{"/v1/moderations", `{"model":"test-model","input":["a","b"]}`, `"flagged":true`},
-			{"/v1/alpha/search", `{"model":"test-model","commands":{"search_query":[{"q":"news"}]}}`, `"future_field":9007199254740993`},
-			{"/v1/tools/search", `{"query":"sample","type":"text"}`, `https://source.invalid/z`},
-			{"/v1/tools/fetch", `{"url":"https://never-dial.invalid/private","model":"bypass"}`, `https://source.invalid/z`},
 		}
 		for _, tc := range cases {
 			n := calls.Load()
@@ -176,11 +190,9 @@ func TestE05Inventory(t *testing.T) {
 			if calls.Load() != n+1 || !strings.Contains(got, tc.result) || strings.Contains(got, `"message":`) {
 				t.Fatalf("%s %.220s calls=%d", tc.path, got, calls.Load()-n)
 			}
-			if tc.path != "/v1/edits" {
-				bad.Store(true)
-				call("POST", tc.path, tc.body, key, 502)
-				bad.Store(false)
-			}
+			bad.Store(true)
+			call("POST", tc.path, tc.body, key, 502)
+			bad.Store(false)
 		}
 		stream := strings.TrimSuffix(legacyPrompt, "}") + `,"stream":true}`
 		wire := call("POST", "/v1/completions", stream, key, 200)
@@ -201,7 +213,7 @@ func TestE05Inventory(t *testing.T) {
 		if calls.Load() != n {
 			t.Fatal("invalid input dispatched")
 		}
-	}
+	})
 	admin := New(setupRelayDBForTB(t), Options{Role: "admin", Keyring: testKeyring(t), AuthSecret: testSecret, AdminToken: []byte(testAdminToken)})
 	for _, path := range []string{"/v1/completions", "/v1/edits", "/v1/moderations", "/v1/alpha/search", "/v1/tools/fetch", "/v1/tools/search", "/v1/engines/test-model/embeddings"} {
 		w, _ := doReqHTTP(admin, "POST", path, "", "", nil)
@@ -210,11 +222,29 @@ func TestE05Inventory(t *testing.T) {
 		}
 	}
 	app2, key2 := inventoryFixture(t, up.URL+"/v1", false)
-	n := calls.Load()
-	w, _ := mediaReq(app2, "POST", "/v1/completions", key2, legacyPrompt, nil)
-	if w.Code != 503 || calls.Load() != n {
-		t.Fatalf("disabled operation %d %d", w.Code, calls.Load()-n)
-	}
+	exerciseVendorIngress(t, app2, func(t *testing.T, target string) {
+		n := calls.Load()
+		for _, tc := range cases {
+			vendorHTTP(t, target, "POST", tc.path, key2, tc.body, 503)
+			if calls.Load() != n {
+				t.Fatalf("%s missing grants still dispatched", tc.path)
+			}
+		}
+	})
+
+	// A model visible to this key may still lack an embeddings-capable
+	// provider. Keep the no-candidate case distinct from a model-limit denial.
+	plain, db := setupRelayServer(t)
+	setupChannelAndPrice(t, plain, up.URL+"/v1")
+	plainKey, _ := seedUserWithCredit(t, plain, "noengine@example.com", "3")
+	mediaSQL(t, db, `UPDATE channels SET provider='anthropic' WHERE name='mock'`)
+	exerciseVendorIngress(t, vendorServer(t, db, "gateway", nil), func(t *testing.T, target string) {
+		n := calls.Load()
+		vendorHTTP(t, target, "POST", "/v1/engines/test-model/embeddings", plainKey, `{"input":"example"}`, 400)
+		if calls.Load() != n {
+			t.Fatal("unsupported embeddings were sent upstream")
+		}
+	})
 }
 
 func TestE05LedgerEvidence(t *testing.T) {

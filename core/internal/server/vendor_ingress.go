@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -13,6 +14,8 @@ import (
 // provider routes keep their previous registration, including when empty.
 type VendorIngress map[string]bool
 
+var vendorIngressNames = []string{"doubao", "vidu", "hailuo", "kling", "alibaba", "jimeng", "xai"}
+
 func ParseVendorIngress(raw string) (VendorIngress, error) {
 	enabled := VendorIngress{}
 	if strings.TrimSpace(raw) == "" {
@@ -20,12 +23,10 @@ func ParseVendorIngress(raw string) (VendorIngress, error) {
 	}
 	for _, entry := range strings.Split(raw, ",") {
 		family := strings.TrimSpace(entry)
-		switch family {
-		case "doubao", "vidu", "hailuo", "kling", "alibaba", "jimeng", "xai":
-			enabled[family] = true
-		default:
+		if !slices.Contains(vendorIngressNames, family) {
 			return nil, fmt.Errorf("unknown vendor ingress %q", family)
 		}
+		enabled[family] = true
 	}
 	return enabled, nil
 }

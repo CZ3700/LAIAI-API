@@ -22,3 +22,10 @@ python3 -B scripts/relay-conformance/inventory/collect.py /path/to/new-api /tmp/
 - `search` 与 `fetch` 按 [DeepSeek Search](https://api-docs.deepseek.com/api/search/) 和 [Fetch](https://api-docs.deepseek.com/api/fetch/) 的供应商操作处理。路由名固定为 `deepseek-search`、`deepseek-fetch`，只向渠道地址发送请求。搜索与抓取要求现有按次价格，未配置时拒绝。
 - `config_id` 必填，0 仅代表当前主配置。相同范围的重复授权、不同组织、不同已映射模型及未授权流式请求均不外发。撤销时停用对应条目，按现有渠道发布流程生效。不会改变既有 Chat、图像或音频规则。
 - 用隔离 PostgreSQL 和本地 Caddy 运行 `LAIAI_TEST_CADDY=1 go test -tags=sonic -count=1 ./core/internal/relay ./core/internal/server -run '^TestE05'`。本地测试结果只证明合成夹具覆盖的行为。
+
+## 如何解释盘点结果
+
+- `local.tsv` 先读默认网关，再逐一打开 `LAIAI_VENDOR_INGRESS` 注册的每个开关，最后加载全部开关。任意开关删除既有路由、两个开关声明相同新路由、组合后新增未归属路由均中断采集。已有 Gin 路径内部的条件分派另在 `routes.tsv` 核对。
+- `routes.tsv` 的“需启用入口”只代表额外入口或专用分派，留空仍需渠道、权限和模型能力。处理通配符时，视频查询限制到具体形状，Gemini 模型通配符不直接算作长任务创建，MJ 的模式必须有 fast、relax、turbo 三种明确路径。即使找到回归用例，也只写“未测”，必须另见同一提交下的成功、未授权、无能力、失败样本及交付证据。固定注册数量不能用作通过率分母。
+- `drivers.tsv` 的通用适配器和任务插件取自参考项目的 `ChannelType2APIType`、`GetAdaptor` 与 `ResolveTaskPluginForPlatform`。没有明确映射时，单纯落到 OpenAI 驱动不等于具备该产品全部能力。按字符串平台名解析的插件另见 `plugins.tsv`。`models.tsv` 保留原始模型声明，`host-protocols.tsv` 独立列出协议操作、输入与模式。官方客户端能接入和订阅类渠道接入分别记录。
+- `python3 -B -m unittest discover -s scripts/relay-conformance/inventory` 可单独回归规则。开发分支未提交或仍有未跟踪文件时，`manifest.json` 标记 `dirty`。变更后需在干净快照重新采集。

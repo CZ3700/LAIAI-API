@@ -3,19 +3,73 @@ package server
 import (
 	"encoding/json"
 	"os"
+	"slices"
+	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/relay"
 )
 
 func TestOfflineRelayInventory(t *testing.T) {
-	engine := New(setupRelayDBForTB(t), Options{Role: "gateway", Keyring: testKeyring(t), AuthSecret: testSecret, AdminToken: []byte(testAdminToken)})
-	type route struct{ Method, Path string }
-	var rows []route
-	for _, r := range engine.Routes() {
-		rows = append(rows, route{r.Method, r.Path})
+	gin.SetMode(gin.ReleaseMode)
+	db := setupRelayDBForTB(t)
+	opts := Options{Role: "gateway", Keyring: testKeyring(t), AuthSecret: testSecret, AdminToken: []byte(testAdminToken)}
+	type path struct{ Method, Path string }
+	type route struct {
+		path
+		Gate string
 	}
-	out, err := json.MarshalIndent(map[string]any{"routes": rows, "providers": relay.SupportedProviders()}, "", "  ")
+	collect := func(families string) map[path]bool {
+		var err error
+		opts.VendorIngress, err = ParseVendorIngress(families)
+		if err != nil {
+			t.Fatal(err)
+		}
+		routes := map[path]bool{}
+		for _, r := range New(db, opts).Routes() {
+			routes[path{r.Method, r.Path}] = true
+		}
+		return routes
+	}
+	baseline := collect("")
+	gates := map[path]string{}
+	for _, key := range vendorIngressNames {
+		enabled := collect(key)
+		for p := range baseline {
+			if !enabled[p] {
+				t.Fatalf("%s removed %v", key, p)
+			}
+		}
+		for p := range enabled {
+			if !baseline[p] {
+				if gates[p] != "" {
+					t.Fatalf("two owners for %v", p)
+				}
+				gates[p] = key
+			}
+		}
+	}
+	all := collect(strings.Join(vendorIngressNames, ","))
+	if len(all) != len(baseline)+len(gates) {
+		t.Fatal("combined routes differ")
+	}
+	var rows []route
+	for p := range all {
+		if !baseline[p] && gates[p] == "" {
+			t.Fatalf("unowned route %v", p)
+		}
+		rows = append(rows, route{p, gates[p]})
+	}
+	slices.SortFunc(rows, func(a, b route) int {
+		if a.Method != b.Method {
+			return strings.Compare(a.Method, b.Method)
+		}
+		return strings.Compare(a.Path, b.Path)
+	})
+	providers := relay.SupportedProviders()
+	slices.Sort(providers)
+	out, err := json.MarshalIndent(map[string]any{"routes": rows, "providers": providers, "families": vendorIngressNames}, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
