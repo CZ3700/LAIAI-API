@@ -1,0 +1,147 @@
+package relay
+
+import (
+	"context"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/laiai/laiai-next/core/internal/admission"
+	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/redis/go-redis/v9"
+)
+
+func computeAffinityKey(session string, id uint64, model string, obj map[string]any) string {
+	req := httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	if session != "" {
+		req.Header.Set("X-Session-ID", session)
+	}
+	choice, _ := (&Relay{}).affinityFor(req, &identity.APIKey{OrgID: 1, ID: id}, model, obj)
+	return choice.key
+}
+
+func (s *affinityStore) bind(ctx context.Context, key string, id uint64) {
+	obs, err := s.observe(ctx, affinityChoice{key: key, ttl: affinityTTL})
+	if err != nil || !s.commit(ctx, obs, affinityTarget{Parent: id, Digest: "synthetic"}) {
+		panic("affinity bind failed")
+	}
+}
+
+func (s *affinityStore) get(ctx context.Context, key string) (uint64, bool) {
+	o, err := s.observe(ctx, affinityChoice{key: key, ttl: affinityTTL})
+	if err != nil {
+		panic(err)
+	}
+	return o.target.Parent, o.hit
+}
+
+// The old tests notified a bare channel ID. Keep the current permit returned
+// by AdmitTarget between the admission and the corresponding outcome.
+type boundCircuit struct {
+	*Relay
+	pending map[uint64]*CircuitPermit
+}
+
+func bindCircuit(r *Relay) *boundCircuit {
+	r.circuits.clock = r.Now
+	return &boundCircuit{r, map[uint64]*CircuitPermit{}}
+}
+
+func (r *boundCircuit) breakerAllow(id uint64) bool {
+	permit, _, err := r.AdmitTarget(context.Background(), &Channel{ID: id})
+	if err != nil {
+		panic(err)
+	}
+	if permit == nil {
+		return false
+	}
+	r.pending[id] = permit
+	return true
+}
+
+func (r *boundCircuit) breakerNote(id uint64, ok bool) {
+	if r.pending[id] == nil && !r.breakerAllow(id) {
+		panic("cannot report a rejected target")
+	}
+	permit := r.pending[id]
+	delete(r.pending, id)
+	outcome := CircuitFailure
+	if ok {
+		outcome = CircuitSuccess
+	}
+	permit.Finish(outcome)
+}
+
+var nextDB atomic.Int32
+
+// One disposable instance, one database per case. A closed client stands
+// for the old counter's injected error. Never switch to a local counter.
+func bindRedis(t *testing.T, r *Relay, failure error) {
+	t.Helper()
+	r.windows.Now = r.Now
+	db := int(nextDB.Add(1))
+	r.windows.Redis = redis.NewClient(&redis.Options{
+		Network: "unix", Addr: filepath.Join(os.TempDir(), "sock", "r.sock"),
+		DB: db, MaxRetries: -1, DialTimeout: time.Second, ReadTimeout: time.Second, WriteTimeout: time.Second,
+	})
+	t.Cleanup(func() { _ = r.windows.Redis.Close() })
+	if r.windows.Redis.Ping(t.Context()).Err() != nil || currentKeys(t, r) != 0 {
+		t.Fatal("HISTORY_REDIS_START")
+	}
+	if failure != nil {
+		if err := r.windows.Redis.Close(); err != nil {
+			t.Fatal("HISTORY_REDIS_CLOSE")
+		}
+	}
+}
+
+func currentKeys(t *testing.T, r *Relay) int64 {
+	t.Helper()
+	n, err := r.windows.Redis.DBSize(t.Context()).Result()
+	if err != nil {
+		t.Fatal("HISTORY_REDIS_QUERY")
+	}
+	return n
+}
+
+// Each old scenario reconciles the latest successful reservation for a key,
+// org, model and minute. Check that relationship before converting a delta to
+// the absolute settled units required by Receipt.Settle.
+type boundTPM struct {
+	*Relay
+	receipt *admission.Receipt
+	key     identity.APIKey
+	model   string
+	units   int64
+}
+
+func bindTPM(r *Relay) *boundTPM {
+	r.windows.Now = r.Now
+	return &boundTPM{Relay: r}
+}
+
+func (r *boundTPM) reserveTPM(ctx context.Context, id uint64, max int, org uint64, model string, units int64) (int64, bool) {
+	key := identity.APIKey{ID: id, OrgID: org, TPMLimit: max}
+	rec, code := r.reserveTokens(ctx, newRequestID(), &key, model, units)
+	if code != 0 {
+		return 0, false
+	}
+	r.receipt, r.key, r.model, r.units = rec, key, model, units
+	return rec.Window, true
+}
+
+func (r *boundTPM) reconcileTPM(ctx context.Context, epoch int64, id uint64, max int, org uint64, model string, delta int64) {
+	if r.receipt == nil || r.receipt.Window != epoch || r.key.ID != id || r.key.OrgID != org ||
+		r.key.TPMLimit != max || r.model != model || r.units+delta < 0 {
+		panic("receipt mismatch")
+	}
+	if err := r.receipt.Settle(ctx, r.units+delta, true); err != nil {
+		panic(err)
+	}
+	r.receipt = nil
+}
+
+func historicalNow() time.Time { return time.Unix(1_700_000_040, 0) }

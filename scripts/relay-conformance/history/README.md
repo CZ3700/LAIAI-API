@@ -32,3 +32,18 @@ python3 -B "$H" --base "$BASE" --out "$VALID" --valid-inputs --verify
 ```
 
 该模式使用独立清单、修订摘要与 `controls_passed` 字段。两侧 24 项都通过且子用例一致才返回 0。与原始断言归档混用、样本变更、缺项或重复项会使复核失败。不能和 `--require-unchanged` 合用。
+
+## 单独复核已更换的内部接口
+
+需要可执行的 `redis-server`。每次只启一个不监听 TCP、没有持久化的测试实例，每个用例独占数据库编号。故障组先确认 Redis 可用，再关闭本用例的客户端。该场景只能代表计数器报错。不能替代网络抖动、提交回执丢失及恢复测试。
+
+```sh
+BOUND=$(mktemp -d)/bindings
+B=scripts/relay-conformance/history/bindings.py
+python3 -B "$B" --base "$BASE" --candidate "$CANDIDATE" --out "$BOUND"
+python3 -B "$B" --base "$BASE" --candidate "$CANDIDATE" --out "$BOUND" --verify
+```
+
+`CANDIDATE` 指向待测的干净工作树。省略 `--candidate` 时使用脚本所在工作树。旧侧单独编译五个原始文件共 16 项。候选侧用测试覆盖层映射 15 项的入口，条件和失败断言保留，旧的零上限计数器空表检查改读独占库的键数。熔断改用真实的目标许可，TPM 按键、组织、模型和分钟窗口对齐最新有效票据。旧 picker 在全熔断时无条件重开，没有同义入口，单列未编译。两边执行 `-race`。
+
+退出 0 表示采集和归因可复核。业务差异看 `summary.json` 的 `counts`、`rows` 和 `reasons`。绑定变更、断言清单、测试树、仓库版本、事件摘要、跳过、崩溃、竞态、私有实例故障和未归类失败均单独检查。日志只写测试名、终态和固定原因类别。这批结果不回填 798 项原样回放。
