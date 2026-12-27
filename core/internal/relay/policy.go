@@ -63,7 +63,10 @@ func (r *Relay) pickSnapshotPolicyWithAffinity(channels []Channel, model string,
 		return nil, err
 	}
 	if pref != nil && len(pref.order) > 0 {
-		if ch := pickByPrefOrder(tier, pref, r.healthFactor); ch != nil {
+		if attempt != 0 {
+			stickyChannelID = 0
+		}
+		if ch := choosePreferred(tier, pref, r.healthFactor, stickyChannelID); ch != nil {
 			return ch, nil
 		}
 	}

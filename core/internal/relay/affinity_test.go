@@ -332,3 +332,66 @@ func TestR11ConcurrentStrictFirstUse(t *testing.T) {
 		t.Fatalf("next %+v, %d", after, status)
 	}
 }
+
+func TestR11ScopedInvalidation(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		name := "local"
+		if shared {
+			name = "shared"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			first := new(affinityStore)
+			first.init(time.Now)
+			second := first
+			if shared {
+				cli := testredis.Start(t)
+				second = new(affinityStore)
+				second.init(time.Now)
+				first.useRedis(cli)
+				second.useRedis(cli)
+			}
+			a := affinityTarget{Parent: 9, Config: 11, Digest: "a"}
+			b := affinityTarget{Parent: 9, Config: 12, Digest: "b"}
+			session := affinityChoice{key: "s:one", ttl: 5 * time.Minute, strict: true}
+			start, err := first.observe(ctx, session)
+			if err != nil {
+				t.Fatal(err)
+			}
+			second.evictTarget(ctx, 9, 11)
+			if first.commit(ctx, start, a) {
+				t.Error("stale writer resurrected 11")
+			}
+			if !first.commit(ctx, start, b) {
+				t.Fatal("could not establish successful binding after 11 failed")
+			}
+			before, err := first.observe(ctx, session)
+			if err != nil || !before.hit || before.target != b {
+				t.Fatal("lost binding")
+			}
+			second.evictTarget(ctx, 9, 11)
+			if !first.commit(ctx, before, b) {
+				t.Fatal("sibling invalidated refresh")
+			}
+			stale, err := first.observe(ctx, session)
+			if err != nil || !stale.hit || stale.target != b {
+				t.Fatal("sibling invalidated lookup")
+			}
+			second.evictTarget(ctx, 8, 12)
+			if first.commit(ctx, stale, b) {
+				t.Error("shared final config resurrected by another parent")
+			}
+			if _, err := first.observe(ctx, session); err == nil {
+				t.Error("eviction silently unpinned strict session")
+			}
+			if !shared {
+				session.key = "s:two"
+				start, _ = first.observe(ctx, session)
+				first.clearLocal()
+				if first.commit(ctx, start, b) {
+					t.Error("old writer survived full reload")
+				}
+			}
+		})
+	}
+}

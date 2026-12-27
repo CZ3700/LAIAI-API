@@ -1810,7 +1810,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			r.Log.Warn("upstream unreachable", "channel", ch.ID, "attempt", inv.Attempts, "sent", sent)
 			r.observe(ch.ID, false)               // 健康分：网络不可达 = 渠道可靠性失败
 			budget.circuit.Finish(CircuitFailure) // 熔断：不可达计一次
-			r.aff.evictChannel(context.Background(), ch.ID)
+			r.aff.evictTarget(context.Background(), ch.ID, finalConfigID(ch))
 			cursor.fail(ch, 0, false)
 			budget.transportFailure(sent)
 			if firstByteTimedOut.Load() || errors.Is(err, context.DeadlineExceeded) {
@@ -1847,7 +1847,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			r.observe(ch.ID, false) // 健康分：仅渠道整体可靠性失败（5xx/429/硬故障）；渠道特有 4xx 不计
 		}
 		if disp.DisableChannel || resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
-			r.aff.evictChannel(context.Background(), ch.ID)
+			r.aff.evictTarget(context.Background(), ch.ID, finalConfigID(ch))
 		}
 		// 不记原始上游错误体（审查 M-5）：可能回显请求片段/org 标识/prompt 碎片，
 		// 违反"操作日志禁 payload/PII"红线。只记分类后的 reason。
@@ -1911,7 +1911,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	// 上游响应校验（部署冒烟暴露）：200 但 content-type 非 JSON/SSE（如中转站返回 HTML 首页）
 	// 判为上游异常——不透传垃圾、不误计费成 success。渠道级开关可放宽。
 	if ch.EnforcesStrictResponse() && !IsLLMContentType(resp.Header.Get("Content-Type")) {
-		r.aff.evictChannel(context.Background(), ch.ID)
+		r.aff.evictTarget(context.Background(), ch.ID, finalConfigID(ch))
 		r.release(hold.ID)
 		budget.trace.fail(true, resp.StatusCode, false, false)
 		r.Log.Warn("upstream returned non-LLM content-type, rejecting",
@@ -2040,7 +2040,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		} else {
 			r.observe(ch.ID, false)
 			budget.circuit.Finish(CircuitFailure)
-			r.aff.evictChannel(context.Background(), ch.ID)
+			r.aff.evictTarget(context.Background(), ch.ID, finalConfigID(ch))
 		}
 		c.Header("Content-Type", "application/json")
 		msg := "upstream did not return a valid response"
@@ -2105,7 +2105,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	} else if result.terminal != "unknown" {
 		r.observe(ch.ID, false)
 		budget.circuit.Finish(CircuitFailure)
-		r.aff.evictChannel(context.Background(), ch.ID)
+		r.aff.evictTarget(context.Background(), ch.ID, finalConfigID(ch))
 	}
 	if errors.Is(streamErr, errResponseIncomplete) {
 		streamErr = nil

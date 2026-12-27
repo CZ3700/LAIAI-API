@@ -269,7 +269,7 @@ func (p *CircuitPermit) finish(outcome CircuitOutcome, threshold int) {
 			p.r.Log.Warn("target circuit update unavailable", "channel", p.channelID, "config", p.config)
 		}
 		if !p.isCredential && status.Melted && outcome == CircuitFailure {
-			p.r.aff.evictChannel(ctx, p.channelID)
+			p.r.aff.evictTarget(ctx, p.channelID, p.config)
 		}
 	})
 }

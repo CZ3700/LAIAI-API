@@ -106,6 +106,10 @@ func (p *providerPref) rank(provider string) int {
 
 // pickByPrefOrder：层内按 order 秩取最优子集，同秩子集内健康分加权随机（保留负载均衡）。
 func pickByPrefOrder(tier []*Channel, pref *providerPref, health func(uint64) float64) *Channel {
+	return choosePreferred(tier, pref, health, 0)
+}
+
+func choosePreferred(tier []*Channel, pref *providerPref, health func(uint64) float64, sticky uint64) *Channel {
 	best := pref.rank("") + 1 // len(order)+1 = 比"未列出"更差的哨兵
 	var sub []*Channel
 	for _, ch := range tier {
@@ -119,6 +123,13 @@ func pickByPrefOrder(tier []*Channel, pref *providerPref, health func(uint64) fl
 	}
 	if len(sub) == 0 {
 		return nil
+	}
+	if sticky != 0 {
+		for _, ch := range sub {
+			if ch.ID == sticky {
+				return ch
+			}
+		}
 	}
 	return weightedPick(sub, health)
 }

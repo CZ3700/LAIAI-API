@@ -97,7 +97,8 @@ type affinityStore struct {
 
 	mu         sync.Mutex
 	entries    map[string]affinityEntry
-	evicted    map[uint64]uint64
+	evicted    map[string]uint64
+	reset      uint64
 	generation uint64
 	redis      *redis.Client
 	now        func() time.Time
@@ -118,7 +119,7 @@ func (s *affinityStore) init(now func() time.Time) {
 	}
 	if s.entries == nil {
 		s.entries = make(map[string]affinityEntry)
-		s.evicted = make(map[uint64]uint64)
+		s.evicted = make(map[string]uint64)
 	}
 }
 
@@ -195,16 +196,33 @@ func (s *affinityStore) save(ctx context.Context, seen affinityObservation, next
 
 func redisAffKey(k string) string { return "laiai:{affinity}:v2:session:" + k }
 
-var readAffinity = redis.NewScript(`
+// Compare decimal revision strings without converting 64-bit identifiers
+// or counters through Lua doubles. A parent revocation covers its children,
+// while a config revocation follows that config across all of its parents.
+const affinityWatermarkLua = `
+local function after(a,b)
+ return #a>#b or (#a==#b and a>b)
+end
+local function invalidated(parent,cfg)
+ local p=redis.call('HGET',KEYS[1],parent) or '0'
+ if cfg=='0' then return p end
+ local c=redis.call('HGET',KEYS[1],'cfg:'..cfg) or '0'
+ if after(c,p) then return c end
+ return p
+end
+`
+
+var readAffinity = redis.NewScript(affinityWatermarkLua + `
 local g=redis.call('HGET',KEYS[1],'global') or '0'
 local val=redis.call('GET',KEYS[2]) or ''
-local parent=string.match(val,'^(%d+)/')
+local parent,cfg=string.match(val,'^(%d+)/(%d+)/')
 local gone='0'
-if parent then gone=redis.call('HGET',KEYS[1],parent) or '0' end
+if parent then gone=invalidated(parent,cfg) end
 return {g,val,gone}`)
 
-var writeAffinity = redis.NewScript(`
-if (redis.call('HGET',KEYS[1],'global') or '0')~=ARGV[1] then return 0 end
+var writeAffinity = redis.NewScript(affinityWatermarkLua + `
+local g=redis.call('HGET',KEYS[1],'global') or '0'
+if after(ARGV[1],g) or after(invalidated(ARGV[5],ARGV[6]),ARGV[1]) then return 0 end
 if (redis.call('GET',KEYS[2]) or '')~=ARGV[2] then return 0 end
 redis.call('SET',KEYS[2],ARGV[3],'PX',ARGV[4])
 return 1`)
@@ -247,7 +265,7 @@ func (s *affinityStore) observe(ctx context.Context, choice affinityChoice) (aff
 		}
 		if o.current != "" {
 			target, _, _ := decodeAffinity(o.current)
-			removed = s.evicted[target.Parent]
+			removed = s.invalidated(target)
 		}
 	}
 	s.mu.Unlock()
@@ -302,7 +320,7 @@ func (s *affinityStore) commit(ctx context.Context, o affinityObservation, next 
 		if !old.expires.After(now) {
 			old.value = ""
 		}
-		if s.generation != o.generation || o.current != old.value {
+		if o.generation > s.generation || o.generation < max(s.reset, s.invalidated(next)) || o.current != old.value {
 			s.obsolete.Add(1)
 			return false
 		}
@@ -323,7 +341,7 @@ func (s *affinityStore) commit(ctx context.Context, o affinityObservation, next 
 	s.mu.Unlock()
 	bounded, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 	defer cancel()
-	ok, err := writeAffinity.Run(bounded, cli, []string{affinityRevisions, redisAffKey(o.key)}, o.generation, o.current, value, o.ttl.Milliseconds()).Int()
+	ok, err := writeAffinity.Run(bounded, cli, []string{affinityRevisions, redisAffKey(o.key)}, o.generation, o.current, value, o.ttl.Milliseconds(), next.Parent, next.Config).Int()
 	if err != nil {
 		s.errors.Add(1)
 		return false
@@ -341,6 +359,7 @@ func (s *affinityStore) clearLocal() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.generation++
+	s.reset = s.generation
 	for k, e := range s.entries {
 		if !e.strict {
 			delete(s.entries, k)
@@ -348,25 +367,41 @@ func (s *affinityStore) clearLocal() {
 	}
 }
 
+func (s *affinityStore) invalidated(t affinityTarget) uint64 {
+	rev := s.evicted[strconv.FormatUint(t.Parent, 10)]
+	if t.Config != 0 {
+		rev = max(rev, s.evicted["cfg:"+strconv.FormatUint(t.Config, 10)])
+	}
+	return rev
+}
+
 func (s *affinityStore) evictChannel(ctx context.Context, id uint64) {
+	s.evictTarget(ctx, id, 0)
+}
+
+func (s *affinityStore) evictTarget(ctx context.Context, id, cfg uint64) {
 	if id == 0 {
 		return
+	}
+	key := strconv.FormatUint(id, 10)
+	if cfg != 0 {
+		key = "cfg:" + strconv.FormatUint(cfg, 10)
 	}
 	s.evictions.Add(1)
 	s.mu.Lock()
 	cli := s.redis
 	if cli == nil {
 		if s.evicted == nil {
-			s.evicted = make(map[uint64]uint64)
+			s.evicted = make(map[string]uint64)
 		}
 		s.generation++
-		s.evicted[id] = s.generation
+		s.evicted[key] = s.generation
 	}
 	s.mu.Unlock()
 	if cli != nil {
 		bounded, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 		defer cancel()
-		if err := invalidateAffinity.Run(bounded, cli, []string{affinityRevisions}, id).Err(); err != nil {
+		if err := invalidateAffinity.Run(bounded, cli, []string{affinityRevisions}, key).Err(); err != nil {
 			s.errors.Add(1)
 		}
 	}

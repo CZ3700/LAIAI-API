@@ -744,7 +744,11 @@ func (r *Relay) pickCandidateWithPolicy(
 	}
 	var chosen *Channel
 	if pref != nil && len(pref.order) > 0 {
-		chosen = pickByPrefOrder(chs, pref, weightFn)
+		if attempt == 0 && stickyChannelID != 0 {
+			chosen = choosePreferred(chs, pref, weightFn, stickyChannelID)
+		} else {
+			chosen = pickByPrefOrder(chs, pref, weightFn)
+		}
 	}
 	if chosen == nil && attempt == 0 && stickyChannelID != 0 {
 		for _, ch := range chs {
