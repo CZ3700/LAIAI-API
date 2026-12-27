@@ -26,10 +26,10 @@ def events():
             event["Test"] = name
         rows.append(dict(event, **extra))
 
-    def observation(name, path, kind, scenario, code, result, posts=0, polls=0, lookup=0):
+    def observation(name, path, kind, scenario, code, result, posts=0, polls=0, lookup=0, released=0):
         plane = "gin" if name.endswith("/gateway") else "caddy"
         row = dict(transport=plane, method="POST", reference=path, input=kind, case=scenario, http=code,
-                   result=result, submits=posts, polls=polls, lookup_http=lookup, captured=posts, released=0)
+                   result=result, submits=posts, polls=polls, lookup_http=lookup, captured=posts-released, released=released)
         status("output", name, Output=" HOST_ENCODING " + json.dumps(row))
 
     status("run", PHOTO)
@@ -37,7 +37,10 @@ def events():
         test = PHOTO + "/" + boundary
         status("run", test)
         observation(test, IMAGE_PATH, "json", "missing-image", 400, "no_dispatch")
+        observation(test, IMAGE_PATH, "json", "unauthorized", 401, "no_dispatch")
+        observation(test, IMAGE_PATH, "json", "unsupported", 503, "no_dispatch")
         observation(test, IMAGE_PATH, "json", "success", 200, "decoded", 1)
+        observation(test, IMAGE_PATH, "json", "upstream_failure", 502, "invalid_upstream", 1, released=1)
         status("pass", test)
     status("pass", PHOTO)
     status("run", VIDEO)
@@ -48,7 +51,9 @@ def events():
             test = parent + "/" + boundary
             status("run", test)
             if scenario == "granted":
+                observation(test, VIDEO_PATH, "multipart", "unauthorized", 401, "no_dispatch")
                 observation(test, VIDEO_PATH, "multipart", scenario, 202, "succeeded", 1, 1, 200)
+                observation(test, VIDEO_PATH, "multipart", "upstream_failure", 400, "rejected", 1, released=1)
             else:
                 observation(test, VIDEO_PATH, "multipart", scenario, 422, "no_dispatch")
             status("pass", test)
@@ -93,14 +98,17 @@ class HostEncodings(unittest.TestCase):
         raw = events()
         files = join.encoding_files(raw, COMMIT, TOOLS)
         rows = join.read_table(files["host-encodings.tsv"])
-        self.assertEqual(len(rows), 8)
+        self.assertEqual(len(rows), 18)
         self.assertEqual({r["transport"] for r in rows}, {"gin", "caddy"})
         self.assertEqual(sum(int(r["captured"]) for r in rows), 4)
+        self.assertEqual(sum(int(r["released"]) for r in rows), 4)
         lines = raw.splitlines(keepends=True)
         for invalid in (lines[:-1], lines[:2] + lines[3:], lines[:3] + lines[2:],
                         [s for s in lines if b"/caddy" not in s],
                         [s for s in lines if join.decode(s).get("Test") != VIDEO + "/granted"],
-                        lines[:2] + lines[4:5] + lines[2:4] + lines[5:]):
+                        lines[:2] + lines[7:8] + lines[2:7] + lines[8:],
+                        [s for s in lines if b"unauthorized" not in s],
+                        [s for s in lines if b"upstream_failure" not in s]):
             with self.assertRaises(ValueError):
                 join.encoding_files(b"".join(invalid), COMMIT, TOOLS)
         for before, after in (("gateway", "renamed"), ('"run"', '"skip"'), ("no-capability", "granted"),
@@ -108,6 +116,8 @@ class HostEncodings(unittest.TestCase):
                               (join.PACKAGE, "other"), ("HOST_ENCODING", "HOST_CASE"), ("gin", "caddy"),
                               ("missing-image", "success"), ("POST", "GET"), (IMAGE_PATH, VIDEO_PATH),
                               ("multipart", "json"), ("no_dispatch", "succeeded"), ("400", "401"),
+                              ("unauthorized", "unsupported"), ("invalid_upstream", "decoded"),
+                              ('released\\": 1', 'released\\": 0'), ('http\\": 502', 'http\\": 200'),
                               ("202", "200"), ('polls\\": 1', 'polls\\": true'),
                               ('submits\\": 1', 'submits\\": 1.0'), ('lookup_http\\": 200', 'lookup_http\\": 0'),
                               ('captured\\": 0', 'captured\\": 1'), ('released\\": 0', 'released\\": 1'),
@@ -128,7 +138,7 @@ class HostEncodings(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     join.verify_encodings(folder, revision, tools)
             for field, value in [("dirty", True), ("dirty", 0), ("command", ["go", "test"]),
-                                 ("cases", 8.0), ("reference", COMMIT), ("caddy_enabled", False)]:
+                                 ("cases", 18.0), ("reference", COMMIT), ("caddy_enabled", False)]:
                 meta = join.decode(files["summary.json"])
                 meta[field] = value
                 (folder / "summary.json").write_bytes(join.json_bytes(meta))

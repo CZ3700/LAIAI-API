@@ -46,4 +46,4 @@ if __name__ == "__main__":
         join.verify_encodings(args.out, args.candidate)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.CalledProcessError) as exc:
         sys.exit(f"E05 补充编码拒判，{exc}")
-    print("E05 两种补充编码复核通过，Gin 和 Caddy 共 8 条观察。")
+    print("E05 两种补充编码复核通过，Gin 和 Caddy 共 18 条观察。")

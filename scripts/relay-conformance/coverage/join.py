@@ -357,20 +357,26 @@ def encoding_rows(events):
         nodes.update((image, denied, granted))
         for test, path, kind, case, code, result, posts, polls, lookup in (
             (image, IMAGE_PATH, "json", "missing-image", 400, "no_dispatch", 0, 0, 0),
+            (image, IMAGE_PATH, "json", "unauthorized", 401, "no_dispatch", 0, 0, 0),
+            (image, IMAGE_PATH, "json", "unsupported", 503, "no_dispatch", 0, 0, 0),
             (image, IMAGE_PATH, "json", "success", 200, "decoded", 1, 0, 0),
+            (image, IMAGE_PATH, "json", "upstream_failure", 502, "invalid_upstream", 1, 0, 0),
             (denied, VIDEO_PATH, "multipart", "no-capability", 422, "no_dispatch", 0, 0, 0),
+            (granted, VIDEO_PATH, "multipart", "unauthorized", 401, "no_dispatch", 0, 0, 0),
             (granted, VIDEO_PATH, "multipart", "granted", 202, "succeeded", 1, 1, 200),
+            (granted, VIDEO_PATH, "multipart", "upstream_failure", 400, "rejected", 1, 0, 0),
         ):
             expected[test, case] = dict(transport=plane, method="POST", reference=path, input=kind, case=case,
                                         http=code, result=result, submits=posts, polls=polls, lookup_http=lookup,
-                                        captured=posts, released=0)
+                                        captured=int(result in ("decoded", "succeeded")),
+                                        released=int(result in ("invalid_upstream", "rejected")))
     require(seen == nodes, "encoding test tree mismatch")
     rows = []
     for test, row in observations:
         want = expected.pop((test, row.get("case")), None)
         require(want and json_bytes(row) == json_bytes(want), "misassigned, duplicate or invalid encoding observation")
         rows.append(dict(test=test, **{field: row[field] for field in want}))
-    require(not expected and len(rows) == 8, "incomplete encoding observations")
+    require(not expected and len(rows) == 18, "incomplete encoding observations")
     return rows
 
 
@@ -407,7 +413,7 @@ def match_encodings(rows):
         require(row["分组"] == "host" and row["样本数"] == "8" and row["输入"] == "json|multipart"
                 and row["实测输入"] == main and row["未测输入"] == extra, f"unexpected host input {key}")
     for key, (main, extra, note) in expected.items():
-        detail = f"主矩阵仅 {main}，Gin 和 Caddy 各四类，见 matrix.tsv。{extra} 各两类，见 host-encodings.tsv"
+        detail = f"主矩阵仅 {main}，见 matrix.tsv。补测 {extra}，见 host-encodings.tsv。两种输入均经 Gin 和 Caddy 检查四类场景"
         index[key].update(实测输入="json|multipart", 未测输入="", 输入核对=note, 依据=detail)
 
 
@@ -456,10 +462,11 @@ def report(summary):
     host_note = ("本地 `POST /v1/images/edits` 只测了 multipart，JSON 未测。"
                  "`POST /v1/videos` 只测了 JSON，multipart 未测。")
     if "host_encodings" in summary:
-        host_note = ("[两种补充编码](host-encodings.tsv) 在 Gin 和 Caddy 各测一次成功和一次明确拒绝，共 8 条，"
-                     "不计入主矩阵及准备样本。图片编辑 JSON 成功，缺图返回 400。视频创建 multipart 为条件支持，"
-                     "仅在显式允许该能力时受理，轮询后查得成功。未开通该能力时返回 422。两类拒绝均无派发和实扣。"
-                     "补充编码未覆盖主矩阵的全部四类场景。\n\n")
+        host_note = ("[两种补充编码](host-encodings.tsv) 分别经 Gin 和 Caddy 核对成功、未认证、能力不可用及上游失败。"
+                     "另测图片编辑缺图。共 18 条，不计入主矩阵及准备样本。图片编辑 JSON 无路由返回 503，缺图返回 400。"
+                     "视频创建 multipart 为条件支持，未开通返回 422。显式允许后可提交，轮询后查得成功。"
+                     "两种输入未认证均返回 401。以上本地拒绝没有外发和实扣。上游返回无效图片结果或明确拒绝视频时，"
+                     "分别返回 502 和 400，均只提交一次、释放一次且未实扣。\n\n")
     lines = [
         "# E05 本地双入口复核",
         "",
