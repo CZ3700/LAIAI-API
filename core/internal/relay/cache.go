@@ -1,6 +1,8 @@
 package relay
 
 import (
+	"errors"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -92,70 +94,96 @@ func (c *ttlCache[K, V]) singleflightKey(key K) string {
 }
 
 // getOrLoad 命中且未过期 → 仅持分片读锁返回；否则 singleflight 合并回源并在锁外 load，按 generation 防 clobber。
+var errCacheSuperseded = errors.New("relay: configuration changed twice during load")
+var errColdLoadCapacity = errors.New("relay: configuration load capacity exhausted")
+
+// Cold queries are bounded across cache types. Never serve a stale credential
+// as fallback. Concurrent hits on a single key still share one slot.
+var coldLoads = make(chan struct{}, 64)
+
+func boundedLoad[V any](load func() (V, error)) (V, error) {
+	select {
+	case coldLoads <- struct{}{}:
+	default:
+		timer := time.NewTimer(100 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case coldLoads <- struct{}{}:
+		case <-timer.C:
+			var zero V
+			return zero, errColdLoadCapacity
+		}
+	}
+	defer func() { <-coldLoads }()
+	return load()
+}
+
 func (c *ttlCache[K, V]) getOrLoad(key K, load func() (V, error)) (V, error) {
 	if c == nil {
 		return load()
 	}
 	sh := c.shardFor(key)
-	now := c.now()
-
-	sh.mu.RLock()
-	if e, ok := sh.entries[key]; ok && now.Sub(e.at) < c.ttl {
-		v := e.val
-		sh.mu.RUnlock()
-		return v, nil
-	}
-	sh.mu.RUnlock()
-
-	sfk := c.singleflightKey(key)
-	if sfk == "" {
-		return c.loadIntoShard(sh, key, load)
-	}
-	res, err, _ := sh.sf.Do(sfk, func() (any, error) {
-		// Re-check under read lock in case a concurrent load populated it just before Do entered.
-		checkNow := c.now()
+	var zero V
+	for range 2 {
+		now := c.now()
 		sh.mu.RLock()
-		if e, ok := sh.entries[key]; ok && checkNow.Sub(e.at) < c.ttl {
-			v := e.val
-			sh.mu.RUnlock()
-			return v, nil
-		}
+		gen := sh.gen
+		hit, ok := sh.entries[key]
 		sh.mu.RUnlock()
-		return c.loadIntoShard(sh, key, load)
-	})
-	if err != nil {
-		var zero V
-		return zero, err
-	}
-	return res.(V), nil
-}
-
-func (c *ttlCache[K, V]) loadIntoShard(sh *ttlShard[K, V], key K, load func() (V, error)) (V, error) {
-	sh.mu.RLock()
-	genAtStart := sh.gen
-	sh.mu.RUnlock()
-
-	loadedAt := c.now()
-	v, err := load()
-	if err != nil {
-		var zero V
-		return zero, err
-	}
-
-	sh.mu.Lock()
-	if sh.gen == genAtStart {
-		sh.entries[key] = ttlEntry[V]{val: v, at: loadedAt}
-		if loadedAt.Sub(sh.lastEvic) > c.ttl*10 {
-			for k, e := range sh.entries {
-				if loadedAt.Sub(e.at) >= c.ttl {
-					delete(sh.entries, k)
+		if ok && now.Sub(hit.at) < c.ttl {
+			return hit.val, nil
+		}
+		fetch := func() (any, error) {
+			at := c.now()
+			sh.mu.RLock()
+			entry, hit := sh.entries[key]
+			current := gen == sh.gen
+			sh.mu.RUnlock()
+			if !current {
+				return nil, errCacheSuperseded
+			}
+			if hit && at.Sub(entry.at) < c.ttl {
+				return entry, nil
+			}
+			v, err := boundedLoad(load)
+			if err != nil {
+				return nil, err
+			}
+			entry = ttlEntry[V]{val: v, at: at}
+			sh.mu.Lock()
+			if sh.gen == gen {
+				sh.entries[key] = entry
+				if at.Sub(sh.lastEvic) > c.ttl*10 {
+					for k, old := range sh.entries {
+						if at.Sub(old.at) >= c.ttl {
+							delete(sh.entries, k)
+						}
+					}
+					sh.lastEvic = at
 				}
 			}
-			sh.lastEvic = loadedAt
+			sh.mu.Unlock()
+			return entry, nil
 		}
+		var res any
+		var err error
+		if sfk := c.singleflightKey(key); sfk != "" {
+			res, err, _ = sh.sf.Do(strconv.FormatUint(gen, 10)+"/"+sfk, fetch)
+		} else {
+			res, err = fetch()
+		}
+		sh.mu.RLock()
+		current := sh.gen == gen
+		sh.mu.RUnlock()
+		if !current {
+			continue
+		}
+		if err != nil {
+			return zero, err
+		}
+		return res.(ttlEntry[V]).val, nil
 	}
-	sh.mu.Unlock()
-	return v, nil
+	return zero, errCacheSuperseded
 }
 
 func (c *ttlCache[K, V]) invalidate(key K) {
@@ -167,9 +195,7 @@ func (c *ttlCache[K, V]) invalidate(key K) {
 	delete(sh.entries, key)
 	sh.gen++
 	sh.mu.Unlock()
-	if sfk := c.singleflightKey(key); sfk != "" {
-		sh.sf.Forget(sfk)
-	}
+
 }
 
 func (c *ttlCache[K, V]) invalidateAll() {
@@ -211,38 +237,44 @@ func (c *snapCache[V]) getOrLoad(load func() (V, error)) (V, error) {
 	if c == nil {
 		return load()
 	}
-	now := c.now()
-	if e := c.ptr.Load(); e != nil && now.Sub(e.at) < c.ttl {
-		return e.val, nil
-	}
-
-	res, err, _ := c.sf.Do("snap", func() (any, error) {
-		checkNow := c.now()
-		if e := c.ptr.Load(); e != nil && checkNow.Sub(e.at) < c.ttl {
+	var zero V
+	for range 2 {
+		now := c.now()
+		if e := c.ptr.Load(); e != nil && now.Sub(e.at) < c.ttl {
 			return e.val, nil
 		}
 		c.writeMu.Lock()
-		genAtStart := c.gen
+		gen := c.gen
 		c.writeMu.Unlock()
-
-		loadedAt := c.now()
-		v, err := load()
-		if err != nil {
-			return nil, err
-		}
-
+		res, err, _ := c.sf.Do(strconv.FormatUint(gen, 10), func() (any, error) {
+			at := c.now()
+			if e := c.ptr.Load(); e != nil && at.Sub(e.at) < c.ttl {
+				return e, nil
+			}
+			v, err := boundedLoad(load)
+			if err != nil {
+				return nil, err
+			}
+			entry := &snapEntry[V]{val: v, at: at}
+			c.writeMu.Lock()
+			if c.gen == gen {
+				c.ptr.Store(entry)
+			}
+			c.writeMu.Unlock()
+			return entry, nil
+		})
 		c.writeMu.Lock()
-		if c.gen == genAtStart {
-			c.ptr.Store(&snapEntry[V]{val: v, at: loadedAt})
-		}
+		current := c.gen == gen
 		c.writeMu.Unlock()
-		return v, nil
-	})
-	if err != nil {
-		var zero V
-		return zero, err
+		if !current {
+			continue
+		}
+		if err != nil {
+			return zero, err
+		}
+		return res.(*snapEntry[V]).val, nil
 	}
-	return res.(V), nil
+	return zero, errCacheSuperseded
 }
 
 func (c *snapCache[V]) invalidate() {
@@ -253,5 +285,4 @@ func (c *snapCache[V]) invalidate() {
 	c.gen++
 	c.ptr.Store(nil)
 	c.writeMu.Unlock()
-	c.sf.Forget("snap")
 }

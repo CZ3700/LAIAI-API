@@ -2,6 +2,7 @@ package relay
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -65,18 +66,18 @@ func TestTTLCacheClobberDefense(t *testing.T) {
 
 	loads := 0
 	// 第一次 load 时在返回前触发一次 invalidate（模拟 load 在锁外、期间有写失效）。
-	v, _ := c.getOrLoad("k", func() (int, error) {
+	v, staleErr := c.getOrLoad("k", func() (int, error) {
 		loads++
 		c.invalidate("k") // load 进行中失效
 		return 100, nil
 	})
-	if v != 100 {
-		t.Fatalf("caller still gets loaded value %d, want 100", v)
+	if v != 0 || !errors.Is(staleErr, errCacheSuperseded) {
+		t.Fatalf("repeated invalidation must fail closed: %d %v", v, staleErr)
 	}
 	// 因 clobber 防御，100 不应被缓存：下次 get 必须重新 load。
 	v2, _ := c.getOrLoad("k", func() (int, error) { loads++; return 200, nil })
-	if v2 != 200 || loads != 2 {
-		t.Fatalf("clobbered value leaked: get=%d loads=%d, want 200/2", v2, loads)
+	if v2 != 200 || loads != 3 {
+		t.Fatalf("clobbered value leaked: get=%d loads=%d, want 200/3", v2, loads)
 	}
 }
 
@@ -99,16 +100,16 @@ func TestSnapCacheClobberDefense(t *testing.T) {
 	now := time.Unix(0, 0)
 	c := newSnapCache[[]int](8*time.Second, func() time.Time { return now })
 	loads := 0
-	v, _ := c.getOrLoad(func() ([]int, error) {
+	v, staleErr := c.getOrLoad(func() ([]int, error) {
 		loads++
 		c.invalidate() // load 进行中失效
 		return []int{100}, nil
 	})
-	if len(v) != 1 || v[0] != 100 {
-		t.Fatalf("caller still gets loaded value, got %v", v)
+	if len(v) != 0 || !errors.Is(staleErr, errCacheSuperseded) {
+		t.Fatalf("repeated invalidation must fail closed: %v %v", v, staleErr)
 	}
 	v2, _ := c.getOrLoad(func() ([]int, error) { loads++; return []int{200}, nil })
-	if len(v2) != 1 || v2[0] != 200 || loads != 2 {
+	if len(v2) != 1 || v2[0] != 200 || loads != 3 {
 		t.Fatalf("clobbered snapshot leaked: %v loads=%d, want [200]/2", v2, loads)
 	}
 }
@@ -162,5 +163,57 @@ func TestPickFromSnapshotTierAndExclude(t *testing.T) {
 	// 模型不匹配 → ErrNoChannel
 	if _, err := pickFromSnapshot(snap, "other", 0, map[uint64]bool{}, nil); !errors.Is(err, ErrNoChannel) {
 		t.Fatalf("unknown model err = %v, want ErrNoChannel", err)
+	}
+}
+
+func TestR12InvalidateWhileLoading(t *testing.T) {
+	for _, kind := range []string{"ttl", "snapshot"} {
+		t.Run(kind, func(t *testing.T) {
+			ordinary := newTTLCache[string, int](time.Minute, time.Now)
+			snapshot := newSnapCache[int](time.Minute, time.Now)
+			get := func(load func() (int, error)) (int, error) {
+				if kind == "ttl" {
+					return ordinary.getOrLoad("account", load)
+				}
+				return snapshot.getOrLoad(load)
+			}
+			start, resume := make(chan struct{}), make(chan struct{})
+			var loads atomic.Int32
+			done := make(chan int, 1)
+			go func() {
+				v, err := get(func() (int, error) {
+					if loads.Add(1) == 1 {
+						close(start)
+						<-resume
+						return 8, nil
+					}
+					return 9, nil
+				})
+				if err != nil {
+					t.Errorf("superseded load: %v", err)
+				}
+				done <- v
+			}()
+			<-start
+			ordinary.invalidateAll()
+			snapshot.invalidate()
+			fresh := make(chan int, 1)
+			go func() { v, _ := get(func() (int, error) { loads.Add(1); return 9, nil }); fresh <- v }()
+			select {
+			case v := <-fresh:
+				if v != 9 {
+					t.Errorf("new request got %d", v)
+				}
+			case <-time.After(500 * time.Millisecond):
+				t.Error("old reload blocked new request")
+			}
+			close(resume)
+			if v := <-done; v != 9 {
+				t.Errorf("obsolete result escaped = %d", v)
+			}
+			if v, err := get(func() (int, error) { return 0, errors.New("missing new value") }); err != nil || v != 9 || loads.Load() != 2 {
+				t.Errorf("final cache=%d loads=%d err=%v", v, loads.Load(), err)
+			}
+		})
 	}
 }
