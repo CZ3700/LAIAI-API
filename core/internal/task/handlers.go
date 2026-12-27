@@ -319,13 +319,17 @@ func (s *Service) HandleContent(c *gin.Context) {
 		return
 	}
 	defer rc.Close()
-	if contentType == "" {
-		contentType = "video/mp4"
+	upstream := &http.Response{StatusCode: 200, Body: rc, ContentLength: -1, Header: http.Header{"Content-Type": {contentType}}}
+	ct, src, err := checkedArtifactStream(upstream, expectedKind(t), c.Request.Method == http.MethodHead)
+	if err != nil {
+		taskErr(c, 502, "invalid artifact response")
+		return
 	}
-	c.Header("Content-Type", contentType)
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Content-Type", ct)
 	c.Header("Cache-Control", "private, max-age=3600") // 产物含租户数据：private（对标 New API 的 public 有意收紧）
 	c.Status(http.StatusOK)
-	if _, err := io.Copy(c.Writer, rc); err != nil {
+	if _, err := io.Copy(c.Writer, src); err != nil {
 		s.Log.Warn("task content stream interrupted", "task", t.TaskID)
 	}
 }
@@ -365,22 +369,20 @@ func (s *Service) proxyDirectContent(c *gin.Context, t *Task, guarded *http.Clie
 		taskErr(c, http.StatusBadGateway, fmt.Sprintf("content unavailable (upstream returned %d; signed URL may have expired)", resp.StatusCode))
 		return
 	}
-	ct := resp.Header.Get("Content-Type")
-	if t.Provider == "midjourney" {
-		if !boundedCreativeContent(c, t, "image", resp) {
-			return
-		}
-		ct = safeContentType(ct, "image")
-		c.Header("X-Content-Type-Options", "nosniff")
+	kind := expectedKind(t)
+	if !boundedCreativeContent(c, t, kind, resp) {
+		return
 	}
-	// 对象存储签名 URL 常返 application/octet-stream/空 → 浏览器 <video> 认不出；强制为可播视频类型。
-	if ct == "" || strings.HasPrefix(ct, "application/octet-stream") || strings.HasPrefix(ct, "binary/") {
-		ct = "video/mp4"
+	ct, src, err := checkedArtifactStream(resp, kind, c.Request.Method == http.MethodHead)
+	if err != nil {
+		taskErr(c, 502, "invalid artifact response")
+		return
 	}
+	c.Header("X-Content-Type-Options", "nosniff")
 	c.Header("Content-Type", ct)
 	c.Header("Cache-Control", "private, max-age=3600")
 	c.Status(http.StatusOK)
-	if _, err := io.Copy(c.Writer, resp.Body); err != nil {
+	if _, err := io.Copy(c.Writer, src); err != nil {
 		s.Log.Warn("task direct content stream interrupted", "task", t.TaskID)
 	}
 }

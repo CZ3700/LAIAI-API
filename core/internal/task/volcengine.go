@@ -29,6 +29,9 @@ type Adaptor interface {
 }
 
 type QueryResult struct {
+	// A description may arrive alongside a preview. Select only the
+	// product matching the original action before persisting artifacts.
+	textProduct       *Artifact
 	VendorProgress    int
 	VendorCostTicks   int64 // Optional provider evidence. Never converted to tenant credit.
 	UnknownStatusHash string

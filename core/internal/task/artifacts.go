@@ -250,6 +250,9 @@ func (s *Service) prepareArtifacts(ctx context.Context, t *Task, result *QueryRe
 	expected := expectedKind(t)
 	meta := parseTaskRequestMeta(t.RequestMetaJSON)
 	artifacts := result.Artifacts
+	if expected == "text" && result.textProduct != nil {
+		artifacts = []Artifact{*result.textProduct}
+	}
 	if len(artifacts) == 0 && (result.ResultURL != "" || result.ResultRef != "") {
 		artifacts = []Artifact{{Kind: expected, URL: result.ResultURL, Ref: result.ResultRef}}
 		if result.LastFrameURL != "" {

@@ -350,3 +350,62 @@ func TestM06Artifacts(t *testing.T) {
 		}
 	})
 }
+
+func TestM06RejectNonMediaDownload(t *testing.T) {
+	var creates, polls, gets atomic.Int32
+	type reply struct{ contentType, body string }
+	var next atomic.Value
+	var up *httptest.Server
+	up = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/artifact":
+			gets.Add(1)
+			v := next.Load().(reply)
+			w.Header().Set("Content-Type", v.contentType)
+			w.Header().Set("ETag", `"provider-metadata"`)
+			io.WriteString(w, v.body)
+		case r.Method == "POST":
+			creates.Add(1)
+			io.WriteString(w, `{"task_id":"artifact-1","state":"created"}`)
+		default:
+			polls.Add(1)
+			fmt.Fprintf(w, `{"state":"success","creations":[{"url":"%s/artifact"}]}`, up.URL)
+		}
+	}))
+	defer up.Close()
+	r := newMediaRig(t, up.URL, 10)
+	setupMediaProvider(t, r, "vidu")
+	id := submitVideoTask(t, r.app, r.key)
+	r.other.srv.taskService.PollOnce(t.Context())
+	path := mediaArtifacts(t, r, id, "video")[0]
+	state := func() string {
+		t.Helper()
+		var status string
+		if err := r.db.Raw("SELECT state FROM task_artifacts WHERE task_id=?", id).Scan(&status).Error; err != nil {
+			t.Fatal(err)
+		}
+		return status
+	}
+	cases := []reply{
+		{"application/json", `{"error":"private-expired-link"}`},
+		{"text/html; charset=UTF-8", "<html>private-expired-link</html>"},
+		{"application/problem+json", `{"title":"private-expired-link"}`},
+		{"image/jpeg", "private-wrong-kind"},
+		{"application/octet-stream", " \n<Error>private-expired-link</Error>"},
+		{"video/mp4", `{"error":"private-expired-link"}`},
+		{"video/mp4", ""},
+	}
+	for _, v := range cases {
+		next.Store(v)
+		w, _ := mediaReq(r.app, "GET", path, r.key, "", nil)
+		if w.Code != 502 || state() == "downloaded" || strings.Contains(w.Body.String(), "private-") || w.Header().Get("ETag") != "" {
+			t.Errorf("content-type=%q status=%d state=%s", v.contentType, w.Code, state())
+		}
+	}
+	next.Store(reply{"application/octet-stream", "synthetic-video"})
+	w, _ := mediaReq(r.app, "GET", path, r.key, "", nil)
+	if w.Code != 200 || w.Body.String() != "synthetic-video" || w.Header().Get("Content-Type") != "video/mp4" || state() != "downloaded" ||
+		creates.Load() != 1 || polls.Load() != 1 || gets.Load() != int32(len(cases)+1) {
+		t.Errorf("retry status=%d state=%s creates=%d polls=%d gets=%d", w.Code, state(), creates.Load(), polls.Load(), gets.Load())
+	}
+}

@@ -279,10 +279,13 @@ func (midjourneyTask) ParseQueryFor(resp *http.Response, remote string) (QueryRe
 		// describe/shorten 无图（产出在 properties/prompt 文本）：ResultURL 允许为空，
 		// 客户端从 /mj/task/:id/fetch 的透传体拿全量字段。
 		result := QueryResult{Status: StatusSucceeded, ResultURL: r.ImageURL}
+		if strings.TrimSpace(r.Properties.FinalPrompt) != "" {
+			result.textProduct = &Artifact{Kind: "text", Text: r.Properties.FinalPrompt}
+		}
 		if r.ImageURL != "" {
 			result.Artifacts = []Artifact{{Kind: "image", URL: r.ImageURL, MJButtons: r.Buttons}}
-		} else if strings.TrimSpace(r.Properties.FinalPrompt) != "" {
-			result.Artifacts = []Artifact{{Kind: "text", Text: r.Properties.FinalPrompt}}
+		} else if result.textProduct != nil {
+			result.Artifacts = []Artifact{*result.textProduct}
 		}
 		return result, nil
 	case "FAILURE", "CANCEL":

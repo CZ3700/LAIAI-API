@@ -398,14 +398,18 @@ func (s *Service) parentVideo(ctx context.Context, t *Task) ([]byte, string, err
 	if resp.StatusCode != 200 {
 		return nil, "", errUnavailable
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, relay.MaxRequestBodySize+1))
+	ct, src, err := checkedArtifactStream(resp, "video", false)
+	if err != nil {
+		return nil, "", errUnavailable
+	}
+	data, err := io.ReadAll(io.LimitReader(src, relay.MaxRequestBodySize+1))
 	if err != nil || len(data) == 0 {
 		return nil, "", errUnavailable
 	}
 	if len(data) > relay.MaxRequestBodySize {
 		return nil, "", &http.MaxBytesError{Limit: relay.MaxRequestBodySize}
 	}
-	return data, safeContentType(resp.Header.Get("Content-Type"), "video"), nil
+	return data, ct, nil
 }
 
 func encodeUpload(parts []videoPart, model string, params map[string]any) (*bytes.Buffer, string, error) {

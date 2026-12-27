@@ -213,6 +213,8 @@ func (sunoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, 
 		FailReason string    `json:"fail_reason"`
 		AudioURL   string    `json:"audio_url"`
 		Data       sunoClips `json:"data"`
+		Text       string    `json:"text"`
+		Title      string    `json:"title"`
 	}
 	var root struct {
 		Code string `json:"code"`
@@ -298,6 +300,10 @@ func (sunoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, 
 	id, ok := item.resolve(wanted)
 	if !ok || root.Status != "" && sunoNormalizeStatus(root.Status) != sunoNormalizeStatus(item.Status) {
 		return QueryResult{}, errRemoteConflict
+	}
+	if len(item.Data) == 0 && strings.TrimSpace(item.Text) != "" && item.AudioURL == "" {
+		// A single text product may be the task object itself.
+		item.Data = sunoClips{{Text: item.Text, Title: item.Title}}
 	}
 	for _, clip := range item.Data {
 		// A top-level success must not expose or charge a failed, partial

@@ -263,3 +263,46 @@ func TestE05SunoAdmission(t *testing.T) {
 		t.Fatalf("refusals created %d holds, %d calls, err %v", n, hits.Load(), err)
 	}
 }
+
+func TestM06CreativeTextProducts(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/fast/mj/submit/describe":
+			fmt.Fprint(w, `{"code":1,"result":"describe-job"}`)
+		case "/suno/submit/LYRICS":
+			fmt.Fprint(w, `{"code":"success","data":"text-job"}`)
+		case "/fast/mj/task/describe-job/fetch":
+			fmt.Fprint(w, `{"id":"describe-job","status":"SUCCESS","imageUrl":"https://example.invalid/preview","properties":{"finalPrompt":"description-marker"}}`)
+		case "/suno/fetch":
+			fmt.Fprint(w, `{"status":"SUCCESS","task_id":"text-job","data":{"title":"marker","text":"object-marker"}}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer up.Close()
+	r := newMediaRig(t, up.URL, 30)
+	enableCreative(t, r, up.URL, "suno", "suno_lyrics")
+	enableCreative(t, r, up.URL, "midjourney", "mj_describe")
+	app := creativeApp(t, r, strings.Join(vendorIngressNames, ","))
+	for _, tc := range []struct{ path, body, key, version, text string }{
+		{"/fast/mj/submit/describe", `{"base64":"TUFSS0VS"}`, "result", "mjproxy-v1", "description-marker"},
+		{"/suno/submit/LYRICS", `{"prompt":"test-marker"}`, "data", "sunoapi-v1", "object-marker"},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			w, resp := mediaReq(app, "POST", tc.path, r.key, tc.body, nil)
+			id, _ := resp[tc.key].(string)
+			if w.Code != 200 || id == "" {
+				t.Fatalf("submission %d", w.Code)
+			}
+			r.other.srv.taskService.PollOnce(t.Context())
+			creativeCharge(t, r, id, tc.version)
+			path := mediaArtifacts(t, r, id, "text")[0]
+			w, _ = mediaReq(app, "GET", path, r.key, "", nil)
+			if w.Code != 200 || w.Body.String() != tc.text {
+				t.Fatalf("text product status=%d", w.Code)
+			}
+		})
+	}
+}

@@ -1,6 +1,8 @@
 package task
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -130,20 +132,79 @@ func copyValidators(dst, src http.Header) {
 	}
 	dst.Set("Accept-Encoding", "identity")
 }
+
+// Resolve a neutral storage MIME type only for the expected media kind.
+// Never promote an explicit error document or unrelated media to a file.
 func safeContentType(raw, kind string) string {
-	typ, _, _ := mime.ParseMediaType(raw)
-	if strings.HasPrefix(typ, "video/") || strings.HasPrefix(typ, "audio/") || typ == "image/jpeg" || typ == "image/png" || typ == "image/webp" || typ == "image/gif" || typ == "image/avif" {
-		return typ
+	typ, _, err := mime.ParseMediaType(raw)
+	if err != nil && raw != "" || strings.HasSuffix(typ, "+xml") || strings.HasSuffix(typ, "+json") {
+		return ""
 	}
+	defaultType := ""
 	switch kind {
 	case "video":
-		return "video/mp4"
+		if strings.HasPrefix(typ, "video/") {
+			return typ
+		}
+		defaultType = "video/mp4"
 	case "audio":
-		return "audio/mpeg"
+		if strings.HasPrefix(typ, "audio/") {
+			return typ
+		}
+		if typ == "application/ogg" {
+			return "audio/ogg"
+		}
+		defaultType = "audio/mpeg"
 	case "image", "cover", "last_frame":
-		return "image/jpeg"
+		switch typ {
+		case "image/jpeg", "image/png", "image/webp", "image/gif", "image/avif":
+			return typ
+		}
+		defaultType = "image/jpeg"
 	}
-	return "application/octet-stream"
+	switch typ {
+	case "", "application/octet-stream", "binary/octet-stream", "application/binary", "text/plain":
+		return defaultType
+	default:
+		return ""
+	}
+}
+
+// Some signed links return XML, HTML or JSON errors with HTTP 200 and a
+// generic binary MIME type. Check the beginning without draining the media.
+// A byte range inside a file has no signature. Only verify its envelope.
+func checkedArtifactStream(resp *http.Response, kind string, head bool) (string, io.Reader, error) {
+	ct := safeContentType(resp.Header.Get("Content-Type"), kind)
+	if ct == "" || len(resp.Header.Values("Content-Type")) > 1 || !head && resp.ContentLength == 0 {
+		return "", nil, errUnavailable
+	}
+	if head || resp.StatusCode == 206 && !strings.HasPrefix(resp.Header.Get("Content-Range"), "bytes 0-") {
+		return ct, resp.Body, nil
+	}
+	reader := bufio.NewReaderSize(resp.Body, 512)
+	// Probe only past a possible BOM and leading whitespace. The first
+	// ordinary binary byte releases the reader, including for live streams.
+	for n := 1; n <= reader.Size(); n++ {
+		b, err := reader.Peek(n)
+		if err != nil {
+			return "", nil, errUnavailable
+		}
+		if n < 3 && b[0] == 0xef {
+			continue
+		}
+		if n == 3 && bytes.Equal(b, []byte{0xef, 0xbb, 0xbf}) {
+			continue
+		}
+		switch b[n-1] {
+		case ' ', '\n', '\t', '\r':
+			continue
+		case '<', '{', '[':
+			return "", nil, errUnavailable
+		default:
+			return ct, reader, nil
+		}
+	}
+	return "", nil, errUnavailable
 }
 
 func guardedDownload(allowPrivate bool, headers http.Header) *http.Client {
@@ -171,8 +232,10 @@ func (s *Service) openArtifact(req *http.Request, t *Task, ordinal int, a Artifa
 		if !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
 			return nil, errUnavailable
 		}
-        client,err=s.downloadClient(ctx,t,client)
-        if err!=nil{return nil,err}
+		client, err = s.downloadClient(ctx, t, client)
+		if err != nil {
+			return nil, err
+		}
 		out, err = http.NewRequestWithContext(ctx, req.Method, a.URL, nil)
 	} else {
 		ch, credID, key, enc, chErr := s.continuationChannel(ctx, t)
@@ -193,9 +256,11 @@ func (s *Service) openArtifact(req *http.Request, t *Task, ordinal int, a Artifa
 		}
 		if ext, ok := ad.(*extensionTask); ok {
 			ext.customerTask, ext.ordinal = t, ordinal
-        }
-        client,err=s.resultClient(ctx,t,ad,client,ch,credID,t.dispatchModel(),enc)
-        if err!=nil{return nil,err}
+		}
+		client, err = s.resultClient(ctx, t, ad, client, ch, credID, t.dispatchModel(), enc)
+		if err != nil {
+			return nil, err
+		}
 		switch impl := ad.(type) {
 		case ContentRequester:
 			out, err = impl.ContentRequest(ctx, ch, key, a.Ref)
@@ -317,6 +382,15 @@ func (s *Service) serveArtifact(c *gin.Context, t *Task, ordinal int) {
 	if !boundedCreativeContent(c, t, a.Kind, resp) {
 		return
 	}
+	var ct string
+	var src io.Reader
+	if resp.StatusCode == 200 || resp.StatusCode == 206 {
+		ct, src, err = checkedArtifactStream(resp, a.Kind, c.Request.Method == http.MethodHead)
+		if err != nil {
+			taskErr(c, 502, "invalid artifact response")
+			return
+		}
+	}
 	for _, key := range []string{"ETag", "Last-Modified", "Accept-Ranges"} {
 		if v := resp.Header.Get(key); v != "" {
 			c.Header(key, v)
@@ -331,7 +405,6 @@ func (s *Service) serveArtifact(c *gin.Context, t *Task, ordinal int) {
 		c.Status(resp.StatusCode)
 		return
 	}
-	ct := safeContentType(resp.Header.Get("Content-Type"), a.Kind)
 	c.Header("Content-Type", ct)
 	if resp.ContentLength >= 0 {
 		c.Header("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
@@ -340,9 +413,8 @@ func (s *Service) serveArtifact(c *gin.Context, t *Task, ordinal int) {
 	if c.Request.Method == http.MethodHead {
 		return
 	}
-	var src io.Reader = resp.Body
 	if resp.StatusCode == 206 {
-		src = io.LimitReader(resp.Body, resp.ContentLength)
+		src = io.LimitReader(src, resp.ContentLength)
 	}
 	n, err := io.Copy(c.Writer, src)
 	if err != nil || resp.ContentLength >= 0 && resp.ContentLength != n {
