@@ -1,5 +1,29 @@
 # 使用原始断言对照旧版业务
 
+## 对照注册表和平台渠道
+
+使用与下文历史回放相同的旧版归档 `BASE`、Go 1.26.10 和干净的候选工作树。`PROFILES` 指向尚不存在的输出目录。采集器只给两个版本叠加相同的测试，读编译后的注册表和真实适配器类型。管理接口只在候选版的隔离内存库中运行，内置验证导出两页共 214 条合成平台渠道。
+
+```sh
+P=scripts/relay-conformance/history/providers.py
+python3 -B "$P" --base "$BASE" --out "$PROFILES"
+python3 -B "$P" --base "$BASE" --out "$PROFILES" --verify
+python3 -B "$P" --base "$BASE" --out "$PROFILES" --verify --inventory "$PROFILES/synthetic.json"
+```
+
+第三条是预期退出 1 的反例。`synthetic.json` 是合成数据。若另有经授权的隔离副本，使用与证据一致的候选构建，在配置静止时从 `GET /api/admin/extensions/compatibility?after=0` 开始，将各页完整返回对象依次放进一个本地 JSON 数组。按 `next_after` 取下一页，直到值为 0。每页最多 200 条。使用 `--inventory` 指定该文件，不要填管理令牌、原始渠道表、连接地址或密钥。不会访问任何服务器。该输入只允许 `channels` 与 `next_after`，行字段限 `id`、`provider`、`converter`、`resolution`。不得把真实清单提交进仓库。仅在本地输出编号、分类和计数。
+
+| 处理建议 | 判断范围 |
+| --- | --- |
+| `registered`、`explicit`、`compatible_alias` | 在两版注册档案与共同合法转换器的检查中保留原选择。仍需核对模型、转发规则、权限、计费与实际投递。 |
+| `declare_protocol` | 无明确内置协议。先核实上游，确认是 OpenAI Chat 兼容时才可显式声明 `none`，其他协议按实际转换器或已审核的签名版本处理。不得批量默认为兼容。 |
+| `name_collision` | 新内置名称可能和旧自定义渠道重名。先核实凭据形态、所属平台、地址和原业务协议。即使已填转换器仍复核。 |
+| `new_converter`、`invalid_converter` | 原版不认识该转换器，或候选也不支持。重新声明并用独立样本验证，不能带入原池。 |
+
+退出 0 只表示该层检查通过。清单仍有待确认项、版本漂移、缺页、重复 ID、来源不符或数据异常都返回非零。按原版和候选分开保留证据。编号可以有缺口，离线工具无法证明导出者没有删掉行、起始游标正确或导出期间没有修改。对照隔离副本中的平台总数和构建标识后再复核。组织自有渠道不在此接口内。
+
+## 历史回放
+
 使用 `be8e318` 的整个测试清单，对照旧版与当前内核。在本地普通用户、干净的候选工作树中运行。需要 Go 1.26.10、已有模块缓存、Git 对象和 PostgreSQL 16 工具。macOS 使用本机回环沙盒，Linux 需预先进入只有回环设备的独立网络命名空间。不要传入生产环境变量或真实密钥。
 
 ```sh

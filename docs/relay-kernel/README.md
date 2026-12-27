@@ -9,6 +9,8 @@
 
 ## 协议与客户端
 
+固定目标的新增路径只按显式配置启用。见 [Vertex / Bedrock](P11-cloud.md)、[Ollama](vendor-ollama.md)、[Dify](vendor-dify.md)、[扣子 / Coze](vendor-coze.md) 及[旧渠道选择预检](../../scripts/relay-conformance/history/README.md)。先处理新内置名称与历史自建渠道的同名风险。
+
 | 工单与入口 | 代码行为 | 验证边界 |
 | --- | --- | --- |
 | **P01　能力协商与真实模型目录**<br>[protocol_capability](../../core/internal/relay/protocol_capability.go) · [protocol_probe_verify](../../core/internal/relay/protocol_probe_verify.go) | 每个实际目标按操作、版本、依赖和证据指纹求交。目录只返回调用方可达的能力，切换配置后旧证据失效。 | 同一请求需要的两种能力分居两个目标时零派发。探针默认关闭，未核验的声明不升级为已验证。<br>用例　[CapabilityIntersection](../../core/internal/server/protocol_matrix_test.go) · [HiddenTarget](../../core/internal/server/protocol_matrix_test.go) |
