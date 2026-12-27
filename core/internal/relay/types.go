@@ -106,6 +106,7 @@ type compiledChannel struct {
 	contextWindows       map[string]contextWindow
 	inheritCredentialIDs []uint64
 	mappingError         error
+	mappingSource        string
 	modelSet             map[string]struct{}
 	exactMap             map[string]string
 	patternMaps          []patternMapping
@@ -134,6 +135,7 @@ func (c *Channel) compile() {
 		}
 	}
 	mapping, err := parseModelMapping(c.ModelMapping)
+	cc.mappingSource = c.ModelMapping
 	cc.mappingError = err
 	if err == nil {
 		cc.exactMap, cc.patternMaps, cc.rawMapping = mapping.exactMap, mapping.patternMaps, mapping.rawMapping

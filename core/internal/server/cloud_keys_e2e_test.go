@@ -17,9 +17,13 @@ func TestP11CloudKeyAdmission(t *testing.T) {
 		{"vertex_express", "https://aiplatform.googleapis.com"},
 		{"bedrock_bearer", "https://bedrock-runtime.eu-west-1.amazonaws.com"},
 		{"dify_chat", "https://api.dify.ai"},
+		{"coze_chat", "https://api.coze.com/v3"},
 	} {
 		makeChannel := func(tweak wireMap) (int, wireMap) {
 			input := wireMap{"name": fmt.Sprintf("test-cloud-%d", i), "provider": p.provider, "base_url": p.base, "models": []string{"public-chat"}, "api_key": "fixture-only"}
+			if p.provider == relay.ProviderCozeChat {
+				input["model_mapping"] = wireMap{"public-chat": cozeFixtureBot}
+			}
 			for k, v := range tweak {
 				input[k] = v
 			}
@@ -36,7 +40,7 @@ func TestP11CloudKeyAdmission(t *testing.T) {
 			{"header_override": `{"X-Override":"changed"}`},
 			{"api_key": "fixture|secret|us-east-1"},
 		}
-		if p.provider == "dify_chat" {
+		if relay.AppChatProvider(p.provider) {
 			invalid = append(invalid, wireMap{"param_override": `{"user":"not-a-session"}`})
 		}
 		for _, change := range invalid {
@@ -65,9 +69,14 @@ func TestP11CloudKeyLease(t *testing.T) {
 		{"vertex_express", "https://aiplatform.googleapis.com", "gemini-2.5-flash"},
 		{"bedrock_bearer", "https://bedrock-runtime.us-east-1.amazonaws.com", "amazon.nova-lite-v1:0"},
 		{"dify_chat", "https://api.dify.ai/v1", "fixture-app"},
+		{"coze_chat", "https://api.coze.cn", cozeFixtureBot},
 	} {
 		t.Run(tc.provider, func(t *testing.T) {
-			f := newCloudRig(t, tc.provider, tc.base, "fixture-old")
+			var mapping wireMap
+			if tc.provider == relay.ProviderCozeChat {
+				mapping = wireMap{"public-chat": tc.model}
+			}
+			f := newMappedCloudRig(t, tc.provider, tc.base, "fixture-old", mapping)
 			installAdapterAndLeaseTables(t, f.s.srv.db)
 			f.configure(t, tc.model, nil)
 			var key relay.ChannelCredential
@@ -107,6 +116,9 @@ func TestP11CloudKeyLease(t *testing.T) {
 					}
 					if tc.provider == "dify_chat" {
 						return cloudReply(r, "application/json", []byte(difyAnswer))
+					}
+					if tc.provider == relay.ProviderCozeChat {
+						return cloudReply(r, "text/event-stream", []byte(cozeSuccess))
 					}
 					return cloudReply(r, "application/json", []byte(`{"output":{"message":{"role":"assistant","content":[{"text":"ok"}]}},"stopReason":"end_turn","usage":{"inputTokens":11,"outputTokens":1,"totalTokens":12}}`))
 				}

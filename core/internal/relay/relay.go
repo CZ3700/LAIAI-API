@@ -1767,7 +1767,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			break
 		}
 		activeSlotRelease = budget.lease.Close
-		if _, app := ad.(*difyChatAdapter); app {
+		if appChatAdapter(ad) {
 			// One application can trigger work before returning headers. Seal
 			// the shared transport budget across targets and model fallbacks.
 			budget.limit = budget.calls

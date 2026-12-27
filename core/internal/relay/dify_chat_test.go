@@ -9,12 +9,12 @@ import (
 func TestE05DifyInput(t *testing.T) {
 	text := " 保留空白\n⛵"
 	req := map[string]any{"model": "public", "messages": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": text}}}}}
-	if v, _, field := difyInput(req); field != "" || v != text {
+	if v, _, field := appChatInput(req); field != "" || v != text {
 		t.Fatalf("answer=%q issue=%q", v, field)
 	}
 	for name, v := range map[string]any{"user": "client", "n": 1.2, "stream": 0, "stream_options": map[string]any{"include_usage": true}, "max_completion_tokens": 8, "seed": 1, "tools": []any{}, "tool_choice": "none", "response_format": "json", "modalities": []any{"audio"}} {
 		req[name] = v
-		if _, _, missing := difyInput(req); missing == "" {
+		if _, _, missing := appChatInput(req); missing == "" {
 			t.Error("accepted " + name)
 		}
 		delete(req, name)
@@ -52,7 +52,7 @@ func TestE05DifyReply(t *testing.T) {
 			t.Error("accepted invalid blocking answer")
 		}
 	}
-	s := difyReply{model: "alias", id: "public"}
+	s := difyReply{appChatReply: appChatReply{model: "alias", id: "public"}}
 	if _, err := s.project(frame(meta), true); err == nil {
 		t.Error("ended without content")
 	}

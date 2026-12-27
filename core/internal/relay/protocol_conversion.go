@@ -73,11 +73,11 @@ func (e *protocolEnvelope) conversionMissing(ad adapter, level string) string {
 	if missing := e.cacheMissing(ad, level); missing != "" {
 		return missing
 	}
-	if _, ok := ad.(*difyChatAdapter); ok {
+	if appChatAdapter(ad) {
 		if e.operation != ModeChat || e.vendor != nil || level != levelConverted || e.directory {
 			return "operation"
 		}
-		_, _, missing := difyInput(e.chatInput)
+		_, _, missing := appChatInput(e.chatInput)
 		return missing
 	}
 	if _, ok := ad.(*ollamaAdapter); ok {

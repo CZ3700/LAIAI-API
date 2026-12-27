@@ -5,25 +5,18 @@ import (
 	"encoding/json"
 	"io"
 	"math"
-	"strings"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/forward"
 )
 
 type difyReply struct {
-	id, model                   string
-	created                     int64
+	appChatReply
 	task, conversation, message string
-	started, visible, suppress  bool
 }
 
 func (a *difyChatAdapter) reply(c *gin.Context) difyReply {
-	return difyReply{
-		id: "chatcmpl-" + newRequestID(), model: publicModel(c, c.GetString(respModelKey)),
-		created: time.Now().Unix(), suppress: a.suppressUsage,
-	}
+	return difyReply{appChatReply: newAppChatReply(c, a.suppressUsage)}
 }
 
 // Do not forward prices, retrieval context or workflow outputs.
@@ -151,55 +144,27 @@ func (s *difyReply) project(ev *protocolEvent, stream bool) (projectedChatChunk,
 	if mode, exists := f["mode"]; exists && mode != "chat" && mode != "advanced-chat" {
 		return out, errInvalidOutput
 	}
-	part := gin.H{}
-	if !s.started {
-		part["role"] = "assistant"
-	}
+	text, typed := f["answer"].(string)
 	if kind == "message" {
-		text, ok := f["answer"].(string)
-		if !ok {
+		if !typed {
 			return out, errInvalidOutput
 		}
-		if text == "" && stream {
+		if stream && text == "" {
 			return out, nil
 		}
-		part["content"] = text
-		out.textBytes = len(text)
-		s.started = true
-		s.visible = s.visible || strings.TrimSpace(text) != ""
-	} else if answer := f["answer"]; answer != nil && answer != "" {
+	} else if f["answer"] != nil && (!typed || text != "") {
 		return out, errInvalidOutput
 	}
-	out.done = !stream || kind == "message_end"
-	choice := gin.H{"index": 0, "finish_reason": nil}
-	result := gin.H{"id": s.id, "model": s.model, "created": s.created, "choices": []gin.H{choice}}
-	if stream {
-		result["object"] = "chat.completion.chunk"
-		choice["delta"] = part
-	} else {
-		result["object"] = "chat.completion"
-		choice["message"] = part
-	}
-	if out.done {
-		if !s.visible {
-			return out, errInvalidOutput
-		}
-		counters, err := difyCounts(f)
+	done := !stream || kind == "message_end"
+	var counts []byte
+	if done {
+		var err error
+		counts, err = difyCounts(f)
 		if err != nil {
 			return out, err
 		}
-		out.usage = counters
-		if len(counters) > 0 && !s.suppress {
-			result["usage"] = json.RawMessage(counters)
-		}
-		choice["finish_reason"] = "stop"
 	}
-	encoded, err := json.Marshal(result)
-	if err != nil {
-		return out, errInvalidOutput
-	}
-	out.data = encoded
-	return out, nil
+	return s.render(text, stream, done, counts)
 }
 
 func (a *difyChatAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, error) {

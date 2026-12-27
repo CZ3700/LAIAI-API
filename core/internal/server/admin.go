@@ -321,7 +321,7 @@ func (s *Server) adminCreateChannel(c *gin.Context) {
 		return
 	}
 	if relay.CloudKeyProvider(req.Provider) && (!relay.ValidCloudKeyTarget(req.Provider, req.BaseURL, req.Converter, req.UpstreamPath, req.HeaderOverride) ||
-		req.Provider == relay.ProviderDifyChat && !relay.ValidDifyParameters(req.ParamOverride) ||
+		relay.AppChatProvider(req.Provider) && !relay.ValidAppChatParameters(req.ParamOverride) ||
 		!relay.ValidCloudAPIKey(strings.TrimSpace(req.APIKey)) || req.ModelSyncEnabled) {
 		fail(c, http.StatusBadRequest, "invalid cloud API key channel configuration")
 		return
@@ -339,7 +339,7 @@ func (s *Server) adminCreateChannel(c *gin.Context) {
 		maxTasks = 3 // Seedance 公测档默认
 	}
 	mapping, ok := marshalMapping(req.ModelMapping)
-	if !ok {
+	if !ok || req.Provider == relay.ProviderCozeChat && !relay.ValidCozeBinding(strings.Join(req.Models, ","), mapping) {
 		fail(c, http.StatusBadRequest, "invalid model_mapping")
 		return
 	}
@@ -535,7 +535,7 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 				headers = *req.HeaderOverride
 			}
 			if !relay.ValidCloudKeyTarget(cur.Provider, effBaseURL, effConverter, effUpstreamPath, headers) ||
-				cur.Provider == relay.ProviderDifyChat && req.ParamOverride != nil && !relay.ValidDifyParameters(*req.ParamOverride) ||
+				relay.AppChatProvider(cur.Provider) && req.ParamOverride != nil && !relay.ValidAppChatParameters(*req.ParamOverride) ||
 				req.APIKey != nil && usableChannelKey(*req.APIKey) && !relay.ValidCloudAPIKey(strings.TrimSpace(*req.APIKey)) ||
 				req.ModelSyncEnabled != nil && *req.ModelSyncEnabled {
 				fail(c, http.StatusBadRequest, "invalid cloud API key channel configuration")
@@ -590,6 +590,18 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND owner_org_id=0", id).Take(&ch).Error; err != nil {
 			return err
 		}
+		if ch.Provider == relay.ProviderCozeChat && (req.Models != nil || req.ModelMapping != nil) {
+			models, mapping := ch.Models, ch.ModelMapping
+			if next, ok := updates["models"].(string); ok {
+				models = next
+			}
+			if next, ok := updates["model_mapping"].(string); ok {
+				mapping = next
+			}
+			if !relay.ValidCozeBinding(models, mapping) {
+				return errChannelConfig
+			}
+		}
 		if key != nil {
 			if err := syncSingleChannelKey(tx, &ch, key); err != nil {
 				return err
@@ -614,6 +626,9 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 		return
 	case errors.Is(err, errChannelKeyScope):
 		fail(c, http.StatusBadRequest, err.Error())
+		return
+	case errors.Is(err, errChannelConfig):
+		fail(c, http.StatusBadRequest, "invalid channel binding")
 		return
 	case err != nil:
 		fail(c, http.StatusInternalServerError, "channel update failed")

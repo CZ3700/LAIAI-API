@@ -35,9 +35,17 @@ func cloudReply(req *http.Request, content string, b []byte) *http.Response {
 }
 func newCloudRig(t *testing.T, provider, base, secret string) *cloudRig {
 	t.Helper()
+	return newMappedCloudRig(t, provider, base, secret, nil)
+}
+func newMappedCloudRig(t *testing.T, provider, base, secret string, mapping wireMap) *cloudRig {
+	t.Helper()
 	s, _ := setupRelayServer(t)
 	key, _ := seedUserWithCredit(t, s, "p11-test@example.com", "200")
-	w, ch := s.doAdmin(t, "POST", "/api/admin/channels", wireMap{"name": "p11-test", "provider": provider, "base_url": base, "api_key": secret, "models": []string{"public-chat"}})
+	input := wireMap{"name": "p11-test", "provider": provider, "base_url": base, "api_key": secret, "models": []string{"public-chat"}}
+	if mapping != nil {
+		input["model_mapping"] = mapping
+	}
+	w, ch := s.doAdmin(t, "POST", "/api/admin/channels", input)
 	if w.Code != 201 {
 		t.Fatalf("create %s channel status=%d", provider, w.Code)
 	}

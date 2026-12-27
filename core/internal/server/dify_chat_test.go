@@ -10,8 +10,8 @@ import (
 	"github.com/laiai/laiai-next/core/internal/ledger"
 )
 
-const difyPrompt = `{"model":"public-chat","messages":[{"role":"user","content":" 原文 \n海风 "}]}`
-const difyPath = "/v1/chat/completions"
+const appChatPrompt = `{"model":"public-chat","messages":[{"role":"user","content":" 原文 \n海风 "}]}`
+const appChatPath = "/v1/chat/completions"
 const difyIdentity = `"message_id":"message-private","conversation_id":"conversation-private","task_id":"task-private"`
 const difyUsage = `"metadata":{"usage":{"prompt_tokens":11,"completion_tokens":18,"total_tokens":29,"total_price":"private"},"retriever_resources":[{"content":"private"}]}`
 const difyAnswer = `{"event":"message",` + difyIdentity + `,"answer":"答案"}`
@@ -39,17 +39,17 @@ func TestE05DifyChat(t *testing.T) {
 		return cloudReply(r, "text/event-stream", []byte(raw))
 	}
 	for _, extra := range []string{`"tools":[{"type":"function","function":{"name":"update"}}]`, `"max_tokens":64`, `"temperature":0`, `"n":2`, `"conversation_id":"old"`, `"workflow_id":"other"`, `"response_format":{"type":"json_object"}`} {
-		f.call(t, difyPath, strings.TrimSuffix(difyPrompt, "}")+","+extra+"}", 400)
+		f.call(t, appChatPath, strings.TrimSuffix(appChatPrompt, "}")+","+extra+"}", 400)
 	}
 	for _, body := range []string{
 		`{"model":"public-chat","messages":[{"role":"user","content":"a"},{"role":"user","content":"b"}]}`,
 		`{"model":"public-chat","messages":[{"role":"system","content":"system"},{"role":"user","content":"b"}]}`,
 		`{"model":"public-chat","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/a"}}]}]}`,
 	} {
-		f.call(t, difyPath, body, 400)
+		f.call(t, appChatPath, body, 400)
 	}
 	for _, extra := range []string{``, `,"stream":true,"stream_options":{"include_usage":true}`, `,"stream":true,"stream_options":{"include_usage":false}`} {
-		w := f.call(t, difyPath, strings.TrimSuffix(difyPrompt, "}")+extra+"}", 200)
+		w := f.call(t, appChatPath, strings.TrimSuffix(appChatPrompt, "}")+extra+"}", 200)
 		body := w.Body.String()
 		if strings.Contains(body, "private") || strings.Contains(body, "app-internal") || !strings.Contains(body, `"model":"public-chat"`) ||
 			!strings.Contains(body, "答案") || !strings.Contains(body, `"finish_reason":"stop"`) || strings.Contains(body, `"total_tokens":29`) == strings.Contains(extra, "false") ||
@@ -84,7 +84,7 @@ func TestE05DifyCannotReplay(t *testing.T) {
 				resp.Status = fmt.Sprintf("%d %s", status, http.StatusText(status))
 				return resp
 			}
-			w = vendorRequest(t, f.s, difyPath, f.key, difyPrompt, nil)
+			w = vendorRequest(t, f.s, appChatPath, f.key, appChatPrompt, nil)
 			if w.Code < 400 || f.hits.Load() != 1 || strings.Contains(w.Body.String(), "private") {
 				t.Fatalf("status %d calls %d", w.Code, f.hits.Load())
 			}
@@ -115,8 +115,8 @@ func TestE05DifyTerminal(t *testing.T) {
 				}
 				return cloudReply(r, "text/event-stream", []byte(body))
 			}
-			req := strings.TrimSuffix(difyPrompt, "}") + `,"stream":true}`
-			body := f.call(t, difyPath, req, 200).Body.String()
+			req := strings.TrimSuffix(appChatPrompt, "}") + `,"stream":true}`
+			body := f.call(t, appChatPath, req, 200).Body.String()
 			if !strings.Contains(body, "答案") || strings.Contains(body, "[DONE]") || strings.Contains(body, "private") || strings.Contains(body, `"finish_reason":"stop"`) {
 				t.Errorf("false success for %.66s: %.128s", suffix, body)
 			}
@@ -138,7 +138,7 @@ func TestE05DifyLostReceipt(t *testing.T) {
 		f.hits.Add(1)
 		return nil, io.ErrUnexpectedEOF
 	})
-	w = vendorRequest(t, f.s, difyPath, f.key, difyPrompt, nil)
+	w = vendorRequest(t, f.s, appChatPath, f.key, appChatPrompt, nil)
 	if w.Code < 400 || f.hits.Load() != 1 {
 		t.Fatalf("status %d dispatched %d", w.Code, f.hits.Load())
 	}

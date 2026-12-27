@@ -9,6 +9,7 @@ const (
 	ProviderVertexExpress = "vertex_express"
 	ProviderBedrockBearer = "bedrock_bearer"
 	ProviderDifyChat      = "dify_chat"
+	ProviderCozeChat      = "coze_chat"
 	difyChatRoot          = "https://api.dify.ai"
 	vertexExpressRoot     = "https://aiplatform.googleapis.com"
 )
@@ -18,7 +19,7 @@ const (
 var bedrockBearerRoot = regexp.MustCompile(`^https://bedrock-runtime\.([a-z]{2}(?:-[a-z0-9]+)+-[0-9]+)\.amazonaws\.com$`)
 
 func CloudKeyProvider(provider string) bool {
-	return provider == ProviderVertexExpress || provider == ProviderBedrockBearer || provider == ProviderDifyChat
+	return provider == ProviderVertexExpress || provider == ProviderBedrockBearer || AppChatProvider(provider)
 }
 
 func ValidCloudAPIKey(key string) bool {
@@ -42,6 +43,9 @@ func ValidCloudKeyTarget(provider, root, converter, upstreamPath, headers string
 	}
 	root = strings.TrimSuffix(root, "/")
 	switch provider {
+	case ProviderCozeChat:
+		host := strings.TrimSuffix(root, "/v3")
+		return host == "https://api.coze.cn" || host == "https://api.coze.com"
 	case ProviderDifyChat:
 		return root == difyChatRoot || root == difyChatRoot+"/v1"
 	case ProviderVertexExpress:
@@ -53,7 +57,12 @@ func ValidCloudKeyTarget(provider, root, converter, upstreamPath, headers string
 }
 
 func (ch *Channel) validCloudKeyRoute() bool {
-	if ch.Provider == ProviderDifyChat && !ValidDifyParameters(ch.ParamOverride) {
+	if ch.Provider == ProviderCozeChat {
+		if _, ok := ch.cozeBinding(); !ok {
+			return false
+		}
+	}
+	if AppChatProvider(ch.Provider) && !ValidAppChatParameters(ch.ParamOverride) {
 		return false
 	}
 	return ch.OwnerOrgID == 0 && ch.DefaultForwardRuleID == 0 &&
@@ -66,6 +75,9 @@ func (ch *Channel) fixedChatTarget() bool {
 
 func (ch *Channel) admitsFixedChat(model string) bool {
 	if ch.ModelForwardRuleID(model) != 0 {
+		return false
+	}
+	if ch.Provider == ProviderCozeChat && model != ch.Models {
 		return false
 	}
 	if CloudKeyProvider(ch.Provider) {
