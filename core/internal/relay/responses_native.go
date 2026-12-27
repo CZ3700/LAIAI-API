@@ -118,6 +118,19 @@ func hasResponseError(v json.RawMessage) bool {
 	return len(v) > 0 && !bytes.Equal(bytes.TrimSpace(v), []byte("null"))
 }
 
+// A partial item is valid only inside an incomplete terminal. The item
+// still has to match the ID, kind and payload of the streamed fragments.
+func (res *nativeResponse) terminalItem(raw json.RawMessage) (responseItem, error) {
+	var item responseItem
+	if json.Unmarshal(raw, &item) != nil || item.Kind == "" {
+		return item, errStreamReadFail
+	}
+	if res.Status == "incomplete" && item.Status == "incomplete" {
+		item.Status = ""
+	}
+	return item, nil
+}
+
 func (res *nativeResponse) validate(env *protocolEnvelope) error {
 	if env.prewarm && res.Status != "completed" {
 		return errStreamReadFail
@@ -155,7 +168,6 @@ func (res *nativeResponse) validate(env *protocolEnvelope) error {
 		if res.Incomplete == nil || res.Incomplete.Reason == "" {
 			return errStreamReadFail
 		}
-		return errResponseIncomplete
 	case "completed":
 		if env.prewarm {
 			u, err := res.usage()
@@ -171,9 +183,9 @@ func (res *nativeResponse) validate(env *protocolEnvelope) error {
 	seen := map[string]bool{}
 	callIDs := map[string]bool{}
 	for _, raw := range res.Output {
-		var item responseItem
-		if json.Unmarshal(raw, &item) != nil || item.Kind == "" {
-			return errStreamReadFail
+		item, err := res.terminalItem(raw)
+		if err != nil {
+			return err
 		}
 		if item.ID != "" && seen[item.ID] {
 			return errStreamReadFail
@@ -195,6 +207,9 @@ func (res *nativeResponse) validate(env *protocolEnvelope) error {
 				return err
 			}
 		}
+	}
+	if res.Status == "incomplete" {
+		return errResponseIncomplete
 	}
 	return nil
 }
@@ -348,13 +363,11 @@ func (a *nativeResponsesAdapter) event(ctx context.Context, s *nativeStream, nam
 			if outcome != nil && !errors.Is(outcome, errResponseIncomplete) {
 				return "", nil, outcome
 			}
-			if response.Status == "completed" {
-				if err := s.validateMessages(response.Output); err != nil {
-					return "", nil, err
-				}
-				if err := s.validateOutput(response.Output); err != nil {
-					return "", nil, err
-				}
+			if err := s.validateMessages(&response); err != nil {
+				return "", nil, err
+			}
+			if err := s.validateOutput(response.Output); err != nil {
+				return "", nil, err
 			}
 			u, err := response.usage()
 			if err != nil {

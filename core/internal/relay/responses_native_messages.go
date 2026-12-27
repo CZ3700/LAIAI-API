@@ -235,10 +235,13 @@ func (m *nativeMessages) validateMessage(ev *nativeEvent) error {
 	p.fragment = true
 	return nil
 }
-func (m *nativeMessages) validateMessages(output []json.RawMessage) error {
+func (m *nativeMessages) validateMessages(res *nativeResponse) error {
 	for index, msg := range m.messages {
-		var item responseItem
-		if index >= len(output) || json.Unmarshal(output[index], &item) != nil || m.verifySnapshot(msg, &item) != nil {
+		if index >= len(res.Output) {
+			return errStreamReadFail
+		}
+		item, err := res.terminalItem(res.Output[index])
+		if err != nil || m.verifySnapshot(msg, &item) != nil {
 			return errStreamReadFail
 		}
 	}

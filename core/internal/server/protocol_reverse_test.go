@@ -34,6 +34,10 @@ func reverseEnd(items ...string) string {
 	return `{"type":"response.completed","response":` + reverseResponse(items...) + `}`
 }
 
+func reverseIncomplete(items ...string) string {
+	return strings.NewReplacer("response.completed", "response.incomplete", `"status":"completed"`, `"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}`).Replace(reverseEnd(items...))
+}
+
 func TestP07InvalidResponsesToChat(t *testing.T) {
 	partial := reverseFrames(reverseCreated, reverseAdded, reverseFragment)
 	full := partial + reverseFrames(reverseRest)
@@ -49,6 +53,9 @@ func TestP07InvalidResponsesToChat(t *testing.T) {
 		{"duplicate_call", reverseResponse(reverseTool, strings.Replace(reverseTool, "item_a", "item_b", 1))},
 		{"invalid_usage", strings.Replace(reverseResponse(reverseTool), `"total_tokens":9`, `"total_tokens":6`, 1)},
 		{"truncated", partial},
+		{"incomplete_tool_changed", full + reverseFrames(reverseIncomplete(strings.Replace(reverseTool, "c1", "c2", 1)))},
+		{"incomplete_duplicate_call", full + reverseFrames(reverseIncomplete(reverseTool, strings.Replace(reverseTool, "item_a", "item_b", 1)))},
+		{"incomplete_text_changed", reverseFrames(reverseCreated, `{"type":"response.refusal.delta","item_id":"msg_a","output_index":0,"delta":"another_value"}`, reverseIncomplete(reverseRefusal))},
 		{"done_failed", full + reverseFrames(`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","name":"lookup","id":"item_a","call_id":"c1","arguments":"{}","status":"failed"}}`) + done},
 		{"added_mismatched_call", strings.Replace(full+done, `"item":`, `"call_id":"c2","item":`, 1)},
 		{"reasoning_id_changed", reverseFrames(reverseCreated, `{"type":"response.reasoning_summary_text.delta","item_id":"r1","output_index":0,"delta":"checked"}`, reverseEnd(`{"type":"reasoning","id":"r2","summary":[{"type":"summary_text","text":"checked"}]}`))},
@@ -186,5 +193,19 @@ func TestP07ResponsesToChatSemantics(t *testing.T) {
 				t.Errorf("usage=%v", u)
 			}
 		})
+	}
+}
+
+func TestP07PartialRefusalToChat(t *testing.T) {
+	s, _ := setupRelayServer(t)
+	item := strings.Replace(reverseRefusal, `"type":"message"`, `"type":"message","status":"incomplete"`, 1)
+	wire := reverseFrames(reverseCreated, `{"type":"response.refusal.delta","item_id":"msg_a","output_index":0,"delta":"do_not_answer"}`, reverseIncomplete(item))
+	up, _ := captureResponsesUpstream(t, wire, "text/event-stream")
+	setupResponsesChannel(t, s, up.URL)
+	key, _ := seedUserWithCredit(t, s, "reverse-partial@example.com", "20")
+	w, _ := s.do(t, "POST", "/v1/chat/completions", key, wireMap{"model": "test-model", "stream": true, "messages": []any{wireMap{"role": "user", "content": "go"}}})
+	body := w.Body.String()
+	if w.Code != 200 || strings.Count(body, `"refusal":"do_not_answer"`) != 1 || !strings.Contains(body, `"finish_reason":"length"`) || strings.Count(body, "data: [DONE]") != 1 || !strings.Contains(body, `"total_tokens":9`) {
+		t.Fatalf("truncated refusal lost its usage or terminal: %s", body)
 	}
 }
