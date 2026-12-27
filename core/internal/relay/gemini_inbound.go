@@ -2,7 +2,6 @@ package relay
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -19,68 +18,31 @@ var _ gin.ResponseWriter = (*geminiInboundWriter)(nil)
 // 认证支持 x-goog-api-key、?key=、x-api-key 或 Authorization: Bearer，均验证平台 API Key 后走统一 Relay 主链路。
 func (r *Relay) HandleGeminiNative(c *gin.Context) {
 	c.Set(ingressProtocolKey, "gemini")
-	r.handleProtocol(c, &protocolEnvelope{decode: decodeGeminiNative})
-}
-
-func decodeGeminiNative(c *gin.Context, raw []byte) ([]byte, func()) {
-	reqPath := c.Request.URL.Path
-	var (
-		model      string
-		stream     bool
-		openaiBody []byte
-	)
-	if reqPath == "/v1/interactions" || reqPath == "/v1beta/interactions" {
-		var cerr error
-		model, stream, openaiBody, cerr = geminiInteractionsToOpenAIRequest(raw)
-		if cerr != nil {
-			geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", cerr.Error())
-			return nil, nil
-		}
+	path := c.Request.URL.Path
+	v := &vendorIngress{family: "gemini", version: googleVersion(path)}
+	if path == "/"+v.version+"/interactions" {
+		v.interactions = true
 	} else {
-		action := strings.TrimPrefix(c.Param("action"), "/")
-		if action == "" {
-			switch {
-			case strings.HasPrefix(reqPath, "/v1/models/"):
-				action = strings.TrimPrefix(reqPath, "/v1/models/")
-			case strings.HasPrefix(reqPath, "/v1beta/models/"):
-				action = strings.TrimPrefix(reqPath, "/v1beta/models/")
-			}
-		}
+		action, ok := strings.CutPrefix(path, "/"+v.version+"/models/")
 		var op string
-		var ok bool
-		model, op, ok = strings.Cut(action, ":")
-		model = strings.TrimSpace(model)
-		if !ok || model == "" {
-			geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", "expected /v1/models/{model}:generateContent or :streamGenerateContent")
-			return nil, nil
+		v.model, op, _ = strings.Cut(action, ":")
+		if !ok || !validGoogleModel(v.model) {
+			geminiErr(c, 400, "INVALID_ARGUMENT", "invalid Gemini action or model")
+			return
 		}
 		switch op {
 		case "generateContent":
-			stream = false
 		case "streamGenerateContent":
-			stream = true
+			v.stream = true
+		case "countTokens":
+			r.handleNativeCount(c, ModeGeminiCount, v.model)
+			return
 		default:
-			geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", "unsupported Gemini action :"+op)
-			return nil, nil
-		}
-
-		var cerr error
-		openaiBody, cerr = geminiToOpenAIRequest(model, stream, raw)
-		if cerr != nil {
-			geminiErr(c, http.StatusBadRequest, "INVALID_ARGUMENT", cerr.Error())
-			return nil, nil
+			geminiErr(c, 400, "INVALID_ARGUMENT", "unsupported Gemini action")
+			return
 		}
 	}
-
-	orig := c.Writer
-	gw := &geminiInboundWriter{ResponseWriter: orig, stream: stream, model: model}
-	c.Writer = gw
-	return openaiBody, func() {
-		c.Writer = orig
-		if c.Request.Context().Err() == nil {
-			gw.finalize()
-		}
-	}
+	r.handleProtocol(c, &protocolEnvelope{vendor: v, decode: v.prepare, sensitive: true})
 }
 
 func geminiErr(c *gin.Context, status int, grpcStatus, msg string) {
@@ -115,72 +77,12 @@ func geminiGRPCStatusFor(httpStatus int) string {
 }
 
 func geminiToOpenAIRequest(model string, stream bool, raw []byte) ([]byte, error) {
-	var in map[string]any
-	if len(bytes.TrimSpace(raw)) > 0 {
-		if err := json.Unmarshal(raw, &in); err != nil {
-			return nil, err
-		}
+	in, ok := strictObject(raw)
+	if !ok {
+		return nil, geminiBadArgErr("invalid Gemini request")
 	}
-	if in == nil {
-		in = map[string]any{}
-	}
-
-	msgs := []map[string]any{}
-	if sys, ok := in["systemInstruction"].(map[string]any); ok {
-		if txt := joinGeminiPartsText(sys["parts"]); txt != "" {
-			msgs = append(msgs, map[string]any{"role": "system", "content": txt})
-		}
-	}
-	if contents, ok := in["contents"].([]any); ok {
-		for _, item := range contents {
-			cm, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			role, _ := cm["role"].(string)
-			switch role {
-			case "model":
-				role = "assistant"
-			case "":
-				role = "user"
-			}
-			parts, _ := cm["parts"].([]any)
-			if msg := convertGeminiPartsToOpenAIMessage(role, parts); msg != nil {
-				msgs = append(msgs, msg)
-			}
-		}
-	}
-
-	out := map[string]any{
-		"model":    model,
-		"messages": msgs,
-		"stream":   stream,
-	}
-	if gen, ok := in["generationConfig"].(map[string]any); ok {
-		if v, exists := gen["maxOutputTokens"]; exists {
-			out["max_tokens"] = v
-		}
-		if v, exists := gen["temperature"]; exists {
-			out["temperature"] = v
-		}
-		if v, exists := gen["topP"]; exists {
-			out["top_p"] = v
-		}
-		if tc, exists := gen["thinkingConfig"]; exists {
-			out["thinkingConfig"] = tc
-		}
-		if mime, _ := gen["responseMimeType"].(string); mime == "application/json" {
-			if schema, hasSchema := gen["responseSchema"]; hasSchema {
-				out["response_format"] = map[string]any{
-					"type":        "json_schema",
-					"json_schema": map[string]any{"name": "response", "schema": schema},
-				}
-			} else {
-				out["response_format"] = map[string]any{"type": "json_object"}
-			}
-		}
-	}
-	return json.Marshal(out)
+	v := vendorIngress{family: "gemini", input: in, model: model, stream: stream}
+	return v.projectGoogle()
 }
 
 func applyGeminiGenConfig(gen, out map[string]any) {
@@ -400,6 +302,7 @@ func convertGeminiPartsToOpenAIMessage(role string, parts []any) map[string]any 
 }
 
 type geminiInboundWriter struct {
+	bridge googleBridge
 	gin.ResponseWriter
 	stream     bool
 	model      string
@@ -460,77 +363,6 @@ func (w *geminiInboundWriter) Flush() {
 	w.ResponseWriter.Flush()
 }
 
-func (w *geminiInboundWriter) drainSSE() {
-	for {
-		line, err := w.sseBuf.ReadString('\n')
-		if err != nil {
-			if line != "" {
-				rest := line + w.sseBuf.String()
-				w.sseBuf.Reset()
-				w.sseBuf.WriteString(rest)
-			}
-			return
-		}
-		trimmed := strings.TrimSpace(line)
-		data, ok := strings.CutPrefix(trimmed, "data: ")
-		if !ok || data == "[DONE]" || data == "" {
-			continue
-		}
-		if _, ok := openaiErrorFrame(data); ok {
-			_, _ = w.ResponseWriter.WriteString("data: {\"error\":{\"code\":502,\"status\":\"UNAVAILABLE\",\"message\":\"upstream stream ended abnormally\"}}\n\n")
-			continue
-		}
-		var chunk struct {
-			Choices []struct {
-				Delta struct {
-					Content          string `json:"content"`
-					ReasoningContent string `json:"reasoning_content"`
-				} `json:"delta"`
-				FinishReason *string `json:"finish_reason"`
-			} `json:"choices"`
-			Usage *usage `json:"usage"`
-		}
-		if json.Unmarshal([]byte(data), &chunk) != nil {
-			continue
-		}
-		parts := []gin.H{}
-		var finishReason string
-		if len(chunk.Choices) > 0 {
-			ch := chunk.Choices[0]
-			if ch.Delta.ReasoningContent != "" {
-				parts = append(parts, gin.H{"text": ch.Delta.ReasoningContent, "thought": true})
-			}
-			if ch.Delta.Content != "" {
-				parts = append(parts, gin.H{"text": ch.Delta.Content})
-			}
-			if ch.FinishReason != nil && *ch.FinishReason != "" {
-				finishReason = mapOpenAIFinishToGemini(*ch.FinishReason)
-			}
-		}
-		// 跳过纯 role 宣告等无有效载荷帧，避免下发空 parts 触发严格 SDK 报错
-		if len(parts) == 0 && finishReason == "" && chunk.Usage == nil {
-			continue
-		}
-		cand := gin.H{
-			"index":   0,
-			"content": gin.H{"role": "model", "parts": parts},
-		}
-		if finishReason != "" {
-			cand["finishReason"] = finishReason
-		}
-		out := gin.H{
-			"modelVersion": w.model,
-			"candidates":   []gin.H{cand},
-		}
-		if chunk.Usage != nil {
-			out["usageMetadata"] = buildGeminiUsageMetadata(*chunk.Usage)
-		}
-		if b, err := json.Marshal(out); err == nil {
-			_, _ = w.ResponseWriter.Write([]byte("data: " + string(b) + "\n\n"))
-		}
-	}
-}
-
 func (w *geminiInboundWriter) finalize() {
 	if w.finalized {
 		return
@@ -563,68 +395,25 @@ func (w *geminiInboundWriter) finalize() {
 	}
 	if w.stream {
 		w.drainSSE()
+		if !w.bridge.failed {
+			calls, err := w.bridge.complete()
+			if err != nil {
+				w.googleError()
+			} else {
+				if w.bridge.finish == "" {
+					w.bridge.finish = "STOP"
+				}
+				if w.sendGoogle(calls, w.bridge.finish, nil) != nil {
+					w.bridge.failed = true
+				}
+			}
+		}
 		w.ResponseWriter.Flush()
 		return
 	}
-
-	raw := w.buf.Bytes()
-	var parsed struct {
-		Model   string `json:"model"`
-		Choices []struct {
-			FinishReason string `json:"finish_reason"`
-			Message      struct {
-				Content          string `json:"content"`
-				ReasoningContent string `json:"reasoning_content"`
-				ToolCalls        []struct {
-					Function struct {
-						Name      string `json:"name"`
-						Arguments string `json:"arguments"`
-					} `json:"function"`
-				} `json:"tool_calls"`
-			} `json:"message"`
-		} `json:"choices"`
-		Usage usage `json:"usage"`
+	if !w.consumeGoogle(w.buf.Bytes(), false) {
+		w.googleError()
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		w.ResponseWriter.Header().Set("Content-Type", "application/json")
-		w.ResponseWriter.WriteHeader(w.status)
-		_, _ = w.ResponseWriter.Write(raw)
-		return
-	}
-	parts := []gin.H{}
-	finishReason := "STOP"
-	if len(parsed.Choices) > 0 {
-		ch := parsed.Choices[0]
-		if ch.Message.ReasoningContent != "" {
-			parts = append(parts, gin.H{"text": ch.Message.ReasoningContent, "thought": true})
-		}
-		if ch.Message.Content != "" {
-			parts = append(parts, gin.H{"text": ch.Message.Content})
-		}
-		for _, tc := range ch.Message.ToolCalls {
-			var args any = map[string]any{}
-			_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-			parts = append(parts, gin.H{
-				"functionCall": gin.H{"name": tc.Function.Name, "args": args},
-			})
-		}
-		if ch.FinishReason != "" {
-			finishReason = mapOpenAIFinishToGemini(ch.FinishReason)
-		}
-	}
-	resp := gin.H{
-		"modelVersion": cmp.Or(parsed.Model, w.model),
-		"candidates": []gin.H{{
-			"index":        0,
-			"content":      gin.H{"role": "model", "parts": parts},
-			"finishReason": finishReason,
-		}},
-		"usageMetadata": buildGeminiUsageMetadata(parsed.Usage),
-	}
-	w.ResponseWriter.Header().Set("Content-Type", "application/json")
-	w.ResponseWriter.WriteHeader(http.StatusOK)
-	b, _ := json.Marshal(resp)
-	_, _ = w.ResponseWriter.Write(b)
 }
 
 func mapOpenAIFinishToGemini(reason string) string {
@@ -641,7 +430,7 @@ func mapOpenAIFinishToGemini(reason string) string {
 func buildGeminiUsageMetadata(u usage) gin.H {
 	return gin.H{
 		"promptTokenCount":        u.PromptTokens,
-		"candidatesTokenCount":    u.CompletionTokens,
+		"candidatesTokenCount":    max(0, u.CompletionTokens-u.CompletionTokensDetails.ReasoningTokens),
 		"totalTokenCount":         u.PromptTokens + u.CompletionTokens,
 		"cachedContentTokenCount": u.PromptTokensDetails.CachedTokens,
 		"thoughtsTokenCount":      u.CompletionTokensDetails.ReasoningTokens,

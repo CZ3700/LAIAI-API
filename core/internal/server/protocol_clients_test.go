@@ -49,7 +49,9 @@ func clientChannel(t *testing.T, srv *gin999, provider, model, base string) {
 	if provider == "anthropic" {
 		srv.srv.relay.SetProtocolPolicy(relay.ProtocolPolicy{ProbeMode: "loopback"})
 		defer srv.srv.relay.SetProtocolPolicy(relay.ProtocolPolicy{})
-		enrollClientModel(t, srv, uint64(channel["id"].(float64)), vendorProfile(provider, model, "messages.count_tokens", "2023-06-01"))
+		for _, version := range []string{"2023-06-01", "2026-10-21"} {
+			enrollClientModel(t, srv, uint64(channel["id"].(float64)), vendorProfile(provider, model, "messages.count_tokens", version))
+		}
 		return
 	}
 	if provider != "openai-responses" {

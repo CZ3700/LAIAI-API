@@ -59,16 +59,17 @@ const (
 // ProtocolPolicy only narrows a verified configuration. Store is always opt-in
 // per project, per organization, and per request.
 type ProtocolPolicy struct {
-	DisableCount       bool
-	ProbeMode          string
-	DisableDirectory   bool
-	DisableNative      bool
-	DisableCompact     bool
-	DisableAutoCompact bool
-	DisableWebSocket   bool
-	DisablePrewarm     bool
-	DisableMultiplex   bool
-	StopNewBindings    bool
+	DisableInteractions bool
+	DisableCount        bool
+	ProbeMode           string
+	DisableDirectory    bool
+	DisableNative       bool
+	DisableCompact      bool
+	DisableAutoCompact  bool
+	DisableWebSocket    bool
+	DisablePrewarm      bool
+	DisableMultiplex    bool
+	StopNewBindings     bool
 }
 
 type protocolState struct {
@@ -88,6 +89,8 @@ func (r *Relay) protocolPolicy() ProtocolPolicy {
 
 func protocolVersion(op RelayMode) string {
 	switch op {
+	case ModeGeminiCount, ModeInteractions:
+		return "v1beta"
 	case ModeMessagesCount:
 		return anthropicVersion
 	case ModeChat, ModeResponses, ModeResponsesCompact, ModeResponsesWS:
@@ -111,7 +114,7 @@ func (p ProtocolProfile) fingerprint(ch *Channel) string {
 }
 
 func (p ProtocolProfile) validate(ch *Channel) error {
-	if p.Provider != ch.Provider || p.ConfigID != ch.SelectedConfigID || strings.TrimSpace(p.Model) == "" || p.Version == "" || protocolVersion(p.Operation) != p.Version || p.Project == "" || p.Region == "" || p.Deployment == "" {
+	if p.Provider != ch.Provider || p.ConfigID != ch.SelectedConfigID || strings.TrimSpace(p.Model) == "" || p.Version == "" || !supportedProtocolVersion(p.Operation, p.Version) || p.Project == "" || p.Region == "" || p.Deployment == "" {
 		return errors.New("protocol profile does not identify an endpoint")
 	}
 	profile, known := ProfileFor(ch.Provider)
@@ -121,8 +124,15 @@ func (p ProtocolProfile) validate(ch *Channel) error {
 	if p.Operation == ModeArkResponses && profile.Adapter != "volcengine" {
 		return errors.New("wrong Ark provider")
 	}
-	if p.Operation == ModeMessagesCount {
-		if profile.Adapter != "anthropic" || len(p.Features) != 1 || p.Features["text"].Level != levelNative {
+	if p.Operation == ModeInteractions {
+		if profile.Adapter != "gemini" || p.Features["text"].Level != levelNative {
+			return errors.New("invalid Interactions profile")
+		}
+		if p.Features["previous_interaction_id"].Level == levelNative && p.Features["store"].Level != levelNative {
+			return errors.New("interaction continuation requires storage")
+		}
+	} else if isCounter(p.Operation) {
+		if profile.Adapter != countFamily(p.Operation) || len(p.Features) != 1 || p.Features["text"].Level != levelNative {
 			return errors.New("invalid token counting profile")
 		}
 	} else if p.Operation != ModeChat && p.Operation != ModeArkResponses && profile.Adapter != "openai-responses" && profile.Adapter != "openai" {
@@ -246,7 +256,14 @@ func bridgeFeature(feature string) bool {
 	return false
 }
 
+func supportedProtocolVersion(op RelayMode, version string) bool {
+	return version != "" && (version == protocolVersion(op) || version == anthropicModernVersion && op == ModeMessagesCount || version == "v1" && (op == ModeGeminiCount || op == ModeInteractions))
+}
+
 func lookupProfile(ch *Channel, model string, op RelayMode) (ProtocolProfile, bool) {
+	return lookupProfileVersion(ch, model, op, protocolVersion(op))
+}
+func lookupProfileVersion(ch *Channel, model string, op RelayMode, version string) (ProtocolProfile, bool) {
 	var cfg struct {
 		Protocols []ProtocolProfile `json:"protocols"`
 	}
@@ -259,7 +276,7 @@ func lookupProfile(ch *Channel, model string, op RelayMode) (ProtocolProfile, bo
 	var found *ProtocolProfile
 	for i := range cfg.Protocols {
 		p := &cfg.Protocols[i]
-		if p.ConfigID != ch.SelectedConfigID || p.Model != model || p.Operation != op {
+		if p.ConfigID != ch.SelectedConfigID || p.Model != model || p.Operation != op || p.Version != version && supportedProtocolVersion(op, p.Version) {
 			continue
 		}
 		if found != nil || p.validate(ch) != nil || p.Evidence.Version != protocolProbeVersion || p.fingerprint(ch) != p.Evidence.Fingerprint {
@@ -290,14 +307,21 @@ type protocolEndpoint struct{ channel, config uint64 }
 func endpointOf(ch *Channel) protocolEndpoint { return protocolEndpoint{ch.ID, ch.SelectedConfigID} }
 
 func (r *Relay) protocolDecisionFor(ch *Channel, model string, key *identity.APIKey, env *protocolEnvelope) protocolDecision {
-	if env.vendor != nil {
-		return env.vendor.decision(ch, env)
+	if v := env.vendor; v != nil {
+		if v.interactions {
+			return r.interactionDecision(ch, model, key, env)
+		}
+		return v.decision(ch, env)
 	}
 	op := env.operation
-	if op == ModeMessagesCount && env.policy.DisableCount {
+	if isCounter(op) && env.policy.DisableCount || op == ModeInteractions && env.policy.DisableInteractions {
 		return protocolDecision{level: levelUnsupported, missing: "operation"}
 	}
-	p, configured := lookupProfile(ch, r.ResolveUpstreamModel(ch, model), op)
+	version := env.version
+	if version == "" {
+		version = protocolVersion(op)
+	}
+	p, configured := lookupProfileVersion(ch, r.ResolveUpstreamModel(ch, model), op, version)
 	if configured && p.Evidence.Fingerprint != "" && !r.directProtocolTarget(ch, model, p, env.inboundPath) {
 		return protocolDecision{level: levelUnknown, missing: "operation"}
 	}
@@ -366,6 +390,8 @@ func (r *Relay) protocolDecisionFor(ch *Channel, model string, key *identity.API
 			supported = true
 		}
 		switch req.feature {
+		case "previous_interaction_id":
+			supported = supported && slices.Contains(p.StoreOrgs, key.OrgID)
 		case "store", "background":
 			supported = supported && slices.Contains(p.StoreOrgs, key.OrgID) && !env.policy.StopNewBindings
 		case "prewarm":
@@ -536,7 +562,12 @@ func (r *Relay) HandleCapabilities(c *gin.Context) {
 		relayErr(c, 503, "model catalog unavailable")
 		return
 	}
-	e := &protocolEnvelope{operation: op, policy: policy, directory: true}
+	version := c.DefaultQuery("version", protocolVersion(op))
+	if c.Query("version") != "" && !supportedProtocolVersion(op, version) {
+		relayErr(c, 400, "unsupported protocol version")
+		return
+	}
+	e := &protocolEnvelope{operation: op, policy: policy, directory: true, version: version}
 	for f := range strings.SplitSeq(c.Query("requires"), ",") {
 		if name := strings.TrimSpace(f); name != "" {
 			e.require(name, name)

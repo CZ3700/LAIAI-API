@@ -1002,7 +1002,7 @@ func (r *Relay) handleProtocol(c *gin.Context, envelope *protocolEnvelope) {
 	}
 	var key *identity.APIKey
 	var err error
-	if ingressProtocol(c) == "responses" {
+	if ingressProtocol(c) == "responses" || envelope != nil && envelope.vendor != nil && envelope.vendor.interactions {
 		key, err = identity.VerifyKey(r.DB.WithContext(c.Request.Context()), rawKey, t0)
 	} else {
 		key, err = r.VerifyAPIKey(c.Request.Context(), rawKey)
@@ -1469,11 +1469,11 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	budget := &payload.budget
 	budget.spec = attemptSpec{operation: string(payload.protocol.operation), protocol: inv.Protocol, stream: stream, model: model, input: estIn, output: holdOutput}
 	if v := payload.protocol.vendor; v != nil {
-		budget.spec.operation = "messages"
+		budget.spec.operation = v.operationName()
 	}
 	defer budget.finishTrace()
 	lastStatus := budget.status
-	effects := hasManagedEffect(req) || payload.protocol.previousID != "" || payload.protocol.ws != nil || payload.protocol.background || payload.protocol.store
+	effects := payload.protocol.vendor != nil && payload.protocol.vendor.managed || hasManagedEffect(req) || payload.protocol.previousID != "" || payload.protocol.ws != nil || payload.protocol.background || payload.protocol.store
 
 	// 路由快照取一次（8s 缓存），3 次重试复用同一份；exclude 走内存（WS-2 #1 读瓶颈消除）。
 	origReqCtx := c.Request.Context()
@@ -2021,6 +2021,18 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	}
 	if origReqCtx.Err() == nil && wire.writeErr == nil {
 		finalizeBridge(origWriter)
+		// A syntactically valid Chat call can still fail projection to
+		// Gemini (for example, scalar arguments). Terminal state, delivery
+		// and billing must use the result the client actually received.
+		if g, ok := origWriter.(*geminiInboundWriter); ok && g.bridge.failed && wire.writeErr == nil {
+			if streamErr == nil {
+				streamErr = errInvalidOutput
+			}
+			u.completed = false
+			if !g.bridge.delivered {
+				u = usage{metadataOnly: true}
+			}
+		}
 	}
 	terminalErr := streamErr
 	if errors.Is(streamErr, errClientDelivery) && u.completed {

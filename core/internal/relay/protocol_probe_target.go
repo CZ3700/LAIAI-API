@@ -30,6 +30,10 @@ func protocolIngressPath(op RelayMode, model, version string) string {
 		return "/v1/responses/compact"
 	case ModeArkResponses:
 		return "/api/v3/responses"
+	case ModeGeminiCount:
+		return "/" + version + "/models/" + model + ":countTokens"
+	case ModeInteractions:
+		return "/" + version + "/interactions"
 	case ModeMessagesCount:
 		return "/v1/messages/count_tokens"
 	default:
@@ -61,7 +65,10 @@ func (r *Relay) directProtocolTarget(ch *Channel, public string, p ProtocolProfi
 
 func newProbeTarget(ch *Channel, p ProtocolProfile, mode string) (*probeTarget, error) {
 	op := p.Operation
-	if op == ModeMessagesCount {
+	if op == ModeInteractions {
+		return interactionsProbeTarget(ch, p, mode)
+	}
+	if isCounter(op) {
 		return countProbeTarget(ch, p, mode)
 	}
 	level := p.Features["text"].Level
@@ -275,7 +282,10 @@ func (t *probeTarget) fetch(req *http.Request, stream bool) ([]byte, error) {
 }
 
 func (t *probeTarget) check(ctx context.Context, credential, feature string) error {
-	if t.profile.Operation == ModeMessagesCount {
+	if t.profile.Operation == ModeInteractions {
+		return t.checkInteraction(ctx, credential, feature)
+	}
+	if isCounter(t.profile.Operation) {
 		return t.checkCount(ctx, credential)
 	}
 	v := probeVector{feature: feature, challenge: "probe_" + newRequestID()}

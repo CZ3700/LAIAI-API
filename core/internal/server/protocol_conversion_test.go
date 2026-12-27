@@ -164,7 +164,7 @@ func TestP07RejectLossyVendorBridge(t *testing.T) {
 			var hits atomic.Int32
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1); w.WriteHeader(400) }))
 			defer up.Close()
-			clientChannel(t, s, provider, "test-model", up.URL)
+			vendorChannel(t, s, provider, "test-model", up.URL)
 			key, _ := seedUserWithCredit(t, s, "vendor-bridge@example.com", "20")
 			tool := wireMap{"type": "function", "name": "lookup", "strict": false, "parameters": wireMap{"type": "object"}}
 			for _, body := range []wireMap{
@@ -262,7 +262,7 @@ func TestP02LegacyChatFunctions(t *testing.T) {
 			case "openai-responses":
 				setupResponsesChannel(t, s, up.URL)
 			default:
-				clientChannel(t, s, provider, "test-model", up.URL)
+				vendorChannel(t, s, provider, "test-model", up.URL)
 			}
 			key, _ := seedUserWithCredit(t, s, "legacy-function@example.com", "20")
 			history := []any{
