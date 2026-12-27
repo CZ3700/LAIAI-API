@@ -1,10 +1,13 @@
 package task
 
 import (
+	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 
@@ -50,9 +53,16 @@ func TestVertexOmniReceipt(t *testing.T) {
 	response := func(s string) *http.Response {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(s))}
 	}
-	good := `{"type":"video","mime_type":"video/mp4","data":"YQ=="}`
+	sample, err := os.ReadFile("testdata/omni.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := base64.StdEncoding.EncodeToString(sample)
+	good := fmt.Sprintf(`{"type":"video","mime_type":"video/mp4","data":%q}`, encoded)
 	output := `{"type":"model_output","content":[` + good + `]}`
-	for _, raw := range []string{`{"id":"../other"}`, `{"id":"int_7","error":{}}`, `{"id":"int_7","object":"model"}`, `{"id":"int_7","model":"other"}`, `{"id":"int_7","id":"other"}`} {
+	for _, raw := range []string{`{"id":"../other"}`, `{"id":"int_7","error":{}}`, `{"id":"int_7","object":"model"}`, `{"id":"int_7","model":"other"}`, `{"id":"int_7","id":"other"}`,
+		`{"id":"int_7","status":"in_progress","errors":[{"message":"error"}]}`,
+		`{"id":"int_7","status":"failed"}`, `{"id":"int_7","status":"unknown"}`} {
 		if _, err := ad.ParseSubmit(response(raw)); err == nil {
 			t.Errorf("unexpected receipt %s", raw)
 		}
@@ -63,7 +73,11 @@ func TestVertexOmniReceipt(t *testing.T) {
 		{"completed", `,"steps":[` + output + `]`, StatusSucceeded},
 		{"completed", `,"steps":[` + output + "," + output + `]`, ""},
 		{"completed", `,"steps":[` + strings.Replace(output, "model_output", "user_input", 1) + `]`, ""},
-		{"completed", `,"steps":[` + strings.Replace(output, "YQ==", "*===", 1) + `]`, ""},
+		{"completed", `,"steps":[` + strings.Replace(output, encoded, "*===", 1) + `]`, ""},
+		{"completed", `,"steps":[` + strings.Replace(output, encoded, "YQ==", 1) + `]`, ""},
+		{"completed", `,"steps":[` + strings.Replace(output, `"type":"model_output"`, `"type":"model_output","status":"failed"`, 1) + `]`, ""},
+		{"completed", `,"steps":[` + strings.Replace(output, `"type":"video"`, `"type":"video","error":{}`, 1) + `]`, ""},
+		{"completed", `,"steps":[` + strings.Replace(output, `"type":"video"`, `"type":"video","errors":[{}]`, 1) + `]`, ""},
 		{"completed", `,"steps":[` + strings.Replace(output, `"type":"video"`, `"type":"video","uri":"gs://x"`, 1) + `]`, ""},
 		{"completed", `,"errors":[{}],"steps":[` + output + `]`, ""},
 		{"failed", `,"steps":[` + output + `]`, ""},
@@ -73,7 +87,24 @@ func TestVertexOmniReceipt(t *testing.T) {
 		raw := fmt.Sprintf(`{"id":"int_7","status":%q%s}`, tc.status, tc.more)
 		res, err := ad.ParseQuery(response(raw))
 		if tc.want == "" && !errors.Is(err, errRemoteConflict) || tc.want != "" && (err != nil || res.Status != tc.want || strings.Contains(res.FailReason, "private")) {
-			t.Errorf("raw %s status=%s err=%v", raw, res.Status, err)
+			t.Errorf("raw %s status=%s err=%v", strings.ReplaceAll(raw, encoded, "<MP4>"), res.Status, err)
+		}
+	}
+	for reason, invalid := range map[string][]byte{
+		"text":         []byte("synthetic-video"),
+		"ftyp only":    sample[:28],
+		"truncated":    sample[:len(sample)-1],
+		"audio":        bytes.ReplaceAll(sample, []byte("vide"), []byte("soun")),
+		"missing data": bytes.ReplaceAll(sample, []byte("mdat"), []byte("free")),
+		"no movie":     bytes.ReplaceAll(sample, []byte("moov"), []byte("free")),
+		"no track":     bytes.ReplaceAll(sample, []byte("trak"), []byte("free")),
+		"no file type": bytes.ReplaceAll(sample, []byte("ftyp"), []byte("free")),
+		"oversized":    append([]byte("\xff\xff\xff\xff"), sample[4:]...),
+		"overflow":     append([]byte("\x00\x00\x00\x01ftyp\xff\xff\xff\xff\xff\xff\xff\xff"), sample[16:]...),
+	} {
+		raw := strings.Replace(output, encoded, base64.StdEncoding.EncodeToString(invalid), 1)
+		if _, err := ad.ParseQuery(response(`{"id":"int_7","status":"completed","steps":[` + raw + `]}`)); !errors.Is(err, errRemoteConflict) {
+			t.Errorf("accepted %s err=%v", reason, err)
 		}
 	}
 }

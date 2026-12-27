@@ -330,10 +330,14 @@ func validMediaBase64(encoded string) bool {
 	return decodeGoogleMedia(io.Discard, encoded)
 }
 
-func decodeGoogleMedia(dst io.Writer, encoded string) bool {
+func googleMediaEncoding(encoded string) bool {
 	// A streaming decoder can accept a second padded value at a block
 	// boundary. Padding may occur only in the final two characters.
-	if len(encoded) < 4 || len(encoded)%4 != 0 || strings.ContainsAny(encoded, "\r\n") || strings.Contains(encoded[:len(encoded)-2], "=") {
+	return len(encoded) >= 4 && len(encoded)%4 == 0 && !strings.ContainsAny(encoded, "\r\n") && !strings.Contains(encoded[:len(encoded)-2], "=")
+}
+
+func decodeGoogleMedia(dst io.Writer, encoded string) bool {
+	if !googleMediaEncoding(encoded) {
 		return false
 	}
 	n, err := io.Copy(dst, base64.NewDecoder(base64.StdEncoding.Strict(), strings.NewReader(encoded)))

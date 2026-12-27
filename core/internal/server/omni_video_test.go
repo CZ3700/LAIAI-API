@@ -1,10 +1,13 @@
 package server
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,7 +20,20 @@ const omniVideos = `{"model":"gemini-omni-1.2-flash","prompt":"blue sky","second
 const omniResponses = `{"model":"gemini-omni-1.2-flash","input":"blue sky","duration":15,"aspect_ratio":"9:16","seed":0,"background":true}`
 const omniExpected = `{"model":"gemini-omni-1.2-flash","input":[{"type":"text","text":"blue sky"}],"response_format":[{"type":"video","duration":"15s","delivery":"inline","aspect_ratio":"9:16","resolution":"720p"}],"background":true,"store":true,"generation_config":{"seed":0,"video_config":{"task":"text_to_video"}}}`
 
+func omniVideoClip(t *testing.T) []byte {
+	t.Helper()
+	data, err := os.ReadFile("../task/testdata/omni.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
 func TestE05VertexOmni(t *testing.T) {
+	video := omniVideoClip(t)
+	first := base64.StdEncoding.EncodeToString(video)
+	// Valid but different MP4. Integrity must be checked after validation.
+	second := base64.StdEncoding.EncodeToString(append(video, "\x00\x00\x00\x08free"...))
 	var posts, gets, tokens atomic.Int32
 	var changed atomic.Bool
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -46,9 +62,9 @@ func TestE05VertexOmni(t *testing.T) {
 			return
 		}
 		gets.Add(1)
-		clip := "c3ludGhldGljLXZpZGVv"
+		clip := first
 		if changed.Load() {
-			clip = "YmFk"
+			clip = second
 		}
 		fmt.Fprintf(w, `{"id":%q,"status":"completed","steps":[{"type":"model_thought","summary":"secret"},{"type":"model_output","content":[{"type":"video","mime_type":"video/mp4","data":%q}]}]}`, id, clip)
 	}))
@@ -113,7 +129,7 @@ func TestE05VertexOmni(t *testing.T) {
 			path = mediaPath + "/" + id + "/content"
 		}
 		w, _ = mediaReq(r.other, "GET", path, r.key, "", nil)
-		if w.Code != 200 || w.Body.String() != googleVideo || w.Header().Get("Content-Type") != "video/mp4" {
+		if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), video) || w.Header().Get("Content-Type") != "video/mp4" {
 			t.Fatalf("content=%d %q", w.Code, w.Body.String())
 		}
 		changed.Store(true)

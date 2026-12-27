@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
@@ -125,7 +126,7 @@ func (c modelCase) syncImage() bool {
 	return c.product == "image" && (c.provider == "volcengine" || c.create == aliMulti)
 }
 
-func (c modelCase) exchanges(remote, base string) []proofVideoExchange {
+func (c modelCase) exchanges(t *testing.T, remote, base string) []proofVideoExchange {
 	create := proofVideoExchange{kind: "submit", method: "POST", target: c.endpoint, body: c.wire}
 	poll := proofVideoExchange{kind: "poll", method: "GET"}
 	switch {
@@ -147,7 +148,7 @@ func (c modelCase) exchanges(remote, base string) []proofVideoExchange {
 	case c.omni():
 		create.reply = fmt.Sprintf(`{"id":%q,"model":%q,"status":"in_progress"}`, remote, c.model)
 		poll.target = c.endpoint + "/" + remote
-		poll.reply = fmt.Sprintf(`{"id":%q,"model":%q,"status":"completed","steps":[{"type":"model_output","content":[{"type":"video","mime_type":"video/mp4","data":"c3ludGhldGljLXZpZGVv"}]}]}`, remote, c.model)
+		poll.reply = fmt.Sprintf(`{"id":%q,"model":%q,"status":"completed","steps":[{"type":"model_output","content":[{"type":"video","mime_type":"video/mp4","data":%q}]}]}`, remote, c.model, base64.StdEncoding.EncodeToString(omniVideoClip(t)))
 		download := poll
 		download.kind = "read"
 		return []proofVideoExchange{create, poll, download}

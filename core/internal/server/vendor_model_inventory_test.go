@@ -168,7 +168,7 @@ func (c modelCase) check(t *testing.T, m *proofVideoMatrix, o *modelOrigin, remo
 	if c.family == "sora" {
 		status = 202
 	}
-	o.expect(c, c.exchanges(remote, m.cdn)...)
+	o.expect(c, c.exchanges(t, remote, m.cdn)...)
 	raw := post(m.key, status)
 	var receipt modelReceipt
 	if c.syncImage() {
@@ -285,7 +285,7 @@ func (c modelCase) delivered(t *testing.T, m *proofVideoMatrix, id string) {
 			if obj["object"] != "video" || obj["status"] != "completed" || obj["id"] != id || obj["model"] != c.model || obj["result_url"] != path+"/content" {
 				t.Fatal("wrong Omni result")
 			}
-			if got := m.request(t, "GET", path+"/content", m.key, "", "", 200, "video/mp4"); string(got) != googleVideo {
+			if got := m.request(t, "GET", path+"/content", m.key, "", "", 200, "video/mp4"); string(got) != string(omniVideoClip(t)) {
 				t.Fatal("wrong Omni bytes")
 			}
 			break

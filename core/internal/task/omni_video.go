@@ -90,6 +90,22 @@ func (a *nativeVeoTask) interactionName(body map[string]any) string {
 	return a.target.Resource + "/" + id
 }
 
+func cleanOmniResult(obj map[string]any) bool {
+	if obj["error"] != nil || obj["success"] == false {
+		return false
+	}
+	if obj["errors"] == nil {
+		return true
+	}
+	list, ok := obj["errors"].([]any)
+	return ok && len(list) == 0
+}
+
+func completeOmniOutput(obj map[string]any) bool {
+	return cleanOmniResult(obj) && (obj["status"] == nil || obj["status"] == "completed") &&
+		(obj["finished"] == nil || obj["finished"] == true)
+}
+
 // Only a completed model output can supply an artifact. In particular an
 // echoed input, thought, foreign operation or partial result cannot settle it.
 func (a *nativeVeoTask) interactionResult(body map[string]any) (QueryResult, string, error) {
@@ -98,11 +114,8 @@ func (a *nativeVeoTask) interactionResult(body map[string]any) (QueryResult, str
 		return QueryResult{}, "", errRemoteConflict
 	}
 	status, _ := body["status"].(string)
-	if status != "failed" && body["errors"] != nil {
-		list, ok := body["errors"].([]any)
-		if !ok || len(list) > 0 {
-			return QueryResult{}, "", errRemoteConflict
-		}
+	if status != "failed" && !cleanOmniResult(body) || status == "completed" && !completeOmniOutput(body) {
+		return QueryResult{}, "", errRemoteConflict
 	}
 	steps, valid := body["steps"].([]any)
 	if !valid && body["steps"] != nil {
@@ -117,13 +130,16 @@ func (a *nativeVeoTask) interactionResult(body map[string]any) (QueryResult, str
 		if step["type"] != "model_output" {
 			continue
 		}
+		if !completeOmniOutput(step) {
+			return QueryResult{}, "", errRemoteConflict
+		}
 		content, ok := step["content"].([]any)
 		if !ok {
 			return QueryResult{}, "", errRemoteConflict
 		}
 		for _, v := range content {
 			part, ok := v.(map[string]any)
-			if !ok {
+			if !ok || !completeOmniOutput(part) {
 				return QueryResult{}, "", errRemoteConflict
 			}
 			if part["type"] != "video" {
@@ -144,7 +160,7 @@ func (a *nativeVeoTask) interactionResult(body map[string]any) (QueryResult, str
 	case "cancelled":
 		return QueryResult{Status: StatusCancelled, ProviderCancelled: true}, "", nil
 	case "completed":
-		return inlineVertexVideo(name, "video/mp4", data)
+		return inlineVertexVideo(name, "video/mp4", data, decodeOmniVideo)
 	default:
 		return QueryResult{}, "", errRemoteConflict
 	}

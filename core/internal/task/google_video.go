@@ -165,6 +165,14 @@ func (a *nativeVeoTask) ParseSubmit(resp *http.Response) (string, error) {
 	}
 	name, _ := body["name"].(string)
 	if a.omni {
+		switch body["status"] {
+		case "queued", "in_progress", "completed":
+		default:
+			return "", ErrMissingUpstreamTaskID
+		}
+		if !cleanOmniResult(body) {
+			return "", ErrMissingUpstreamTaskID
+		}
 		name = a.interactionName(body)
 	}
 	if !a.accepts(name) || body["error"] != nil {
@@ -282,7 +290,7 @@ func (a *nativeVeoTask) operationResult(resp *http.Response) (QueryResult, strin
 		if video["gcsUri"] != nil {
 			return QueryResult{}, "", errRemoteConflict
 		}
-		return inlineVertexVideo(name, media, data)
+		return inlineVertexVideo(name, media, data, decodeGoogleMedia)
 	}
 	samples, _ := result["generatedSamples"].([]any)
 	if len(samples) != 1 {
@@ -300,9 +308,9 @@ func (a *nativeVeoTask) operationResult(resp *http.Response) (QueryResult, strin
 
 // Only the operation, type and digest survive settlement. A later fetch
 // must deliver the same bytes even if the resource name is unchanged.
-func inlineVertexVideo(name, media, data string) (QueryResult, string, error) {
+func inlineVertexVideo(name, media, data string, decode func(io.Writer, string) bool) (QueryResult, string, error) {
 	sum := sha256.New()
-	if !videoMediaType(media) || !decodeGoogleMedia(sum, data) {
+	if !videoMediaType(media) || !decode(sum, data) {
 		return QueryResult{}, "", errRemoteConflict
 	}
 	ref := name + "#" + media + "#" + hex.EncodeToString(sum.Sum(nil))
