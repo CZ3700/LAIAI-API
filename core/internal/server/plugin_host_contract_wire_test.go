@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,7 +43,9 @@ func validPluginSubmit(v pluginHostVector, raw []byte) bool {
 			}
 			return reflect.DeepEqual(doc["input"], wireMap{"messages": []any{wireMap{"role": "user", "content": content}}})
 		}
-		return v.Plugin == "doubao" && doc["prompt"] == hostPrompt && ((v.Operation == "edit" && doc["image"] == hostFrame) || (v.Operation == "generate" && doc["image"] == nil))
+		single := doc["image"] == hostFrame || reflect.DeepEqual(doc["image"], []any{hostFrame})
+		return v.Plugin == "doubao" && doc["prompt"] == hostPrompt &&
+			(v.Operation == "edit" && single || v.Operation == "generate" && doc["image"] == nil)
 	}
 	switch v.Plugin {
 	case "alibaba":
@@ -56,7 +59,7 @@ func validPluginSubmit(v pluginHostVector, raw []byte) bool {
 	case "jimeng":
 		return doc["req_key"] == v.Model && doc["prompt"] == hostPrompt
 	case "sunoapi":
-		return v.Model == "suno_lyrics" && doc["prompt"] == hostPrompt
+		return v.Model == "suno_lyrics" && doc["prompt"] == hostPrompt && doc["make_instrumental"] == false
 	case "sora", "hailuo", "xai", "vidu":
 		return doc["model"] == v.Model && doc["prompt"] == hostPrompt
 	}
@@ -66,6 +69,7 @@ func validPluginSubmit(v pluginHostVector, raw []byte) bool {
 // Never log bodies, customer keys or provider URLs. Only canonicalized
 // hashes and sanitized, fixture-local action paths leave the HTTP peer.
 type pluginHostOrigin struct {
+	secondClip            []byte
 	mu                    sync.Mutex
 	t                     *testing.T
 	clip                  []byte
@@ -73,14 +77,17 @@ type pluginHostOrigin struct {
 	seq                   int
 	actions               []string
 	remote, wire, refusal string
+	rawSHA                string
 	origin                string
 	poll                  []proofVideoExchange
+	enabled               bool
+	shape                 any
 }
 
 func (o *pluginHostOrigin) begin(v pluginHostVector) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.v, o.actions, o.wire, o.refusal = v, []string{}, "", ""
+	o.v, o.actions, o.wire, o.refusal, o.shape, o.rawSHA = v, []string{}, "", "", nil, ""
 }
 
 func (o *pluginHostOrigin) dispatch(cdn string) string {
@@ -97,7 +104,11 @@ func (o *pluginHostOrigin) dispatch(cdn string) string {
 			resource = strings.TrimPrefix(resource, "/v1/")
 		}
 		name := resource + "/operations/" + id
-		poll := proofVideoExchange{method: "GET", target: "/v1beta/" + name, reply: fmt.Sprintf(`{"name":%q,"done":true,"response":{"generateVideoResponse":{"generatedVideos":[{"video":{"uri":%q}}]}}}`, name, cdn+"/"+id+"/1")}
+		resultURL := cdn + "/" + id + "/1"
+		if o.enabled {
+			resultURL = cdn + "/v1beta/files/" + id + ":download?alt=media"
+		}
+		poll := proofVideoExchange{method: "GET", target: "/v1beta/" + name, reply: fmt.Sprintf(`{"name":%q,"done":true,"response":{"generateVideoResponse":{"generatedSamples":[{"video":{"uri":%q}}]}}}`, name, resultURL)}
 		if v.Plugin == "vertex-ai" {
 			poll = proofVideoExchange{method: "POST", target: "/v1/" + resource + ":fetchPredictOperation", body: fmt.Sprintf(`{"operationName":%q}`, name),
 				reply: fmt.Sprintf(`{"name":%q,"done":true,"response":{"videos":[{"mimeType":"video/mp4","bytesBase64Encoded":%q}]}}`, name, base64.StdEncoding.EncodeToString(o.clip))}
@@ -160,6 +171,13 @@ func (o *pluginHostOrigin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if v.Plugin == "sora" {
 		filePath = mediaPath + "/" + o.remote + "/content"
 	}
+	if o.enabled && v.Plugin == "google" {
+		filePath = "/v1beta/files/" + o.remote + ":download?alt=media"
+	}
+	clip := o.clip
+	if o.enabled && v.Plugin == "vidu" && path == "/"+o.remote+"/2" && v.Protocol == "openai_responses" {
+		filePath, clip = path, o.secondClip
+	}
 	file := o.remote != "" && filePath == path && (r.Method == "GET" || r.Method == "HEAD")
 	auth, key := "Bearer synthetic-auth", ""
 	switch {
@@ -181,9 +199,9 @@ func (o *pluginHostOrigin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if file {
 		w.Header().Set("Content-Type", "video/mp4")
-		w.Header().Set("Content-Length", strconv.Itoa(len(o.clip)))
+		w.Header().Set("Content-Length", strconv.Itoa(len(clip)))
 		if r.Method == "GET" {
-			_, _ = w.Write(o.clip)
+			_, _ = w.Write(clip)
 		}
 		return
 	}
@@ -231,6 +249,16 @@ func (o *pluginHostOrigin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	o.wire = hostHash(canonical)
+	if o.enabled {
+		var ok bool
+		o.rawSHA = hostHash(raw)
+		o.shape, ok = pluginWireShape(v, doc)
+		if !ok {
+			o.t.Errorf("%s uncharacterized upstream payload", v.ID)
+			fail("unknown_payload")
+			return
+		}
+	}
 	if v.Protocol == "openai_image" {
 		if v.Plugin == "alibaba" {
 			fmt.Fprintf(w, `{"output":{"choices":[{"message":{"role":"assistant","content":[{"image":%q}]},"finish_reason":"stop"}]},"usage":{"image_count":1}}`, o.origin+"/frame.png")
@@ -240,4 +268,60 @@ func (o *pluginHostOrigin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fmt.Fprint(w, o.dispatch("http://"+r.Host))
+}
+
+// Preserve the observed JSON structure for the configured comparison. Only
+// constants and fixture placeholders leave the loopback peer. A separate
+// digest over the unmodified values lets the reader verify the projection.
+var pluginSetting = regexp.MustCompile(`^[0-9]{1,7}([pPkK]|[x*][0-9]{1,7})?$`)
+
+func pluginWireShape(v pluginHostVector, value any) (any, bool) {
+	switch x := value.(type) {
+	case wireMap:
+		out := make(wireMap, len(x))
+		for key, item := range x {
+			switch key {
+			case "model", "model_name", "req_key", "prompt", "input", "messages", "role",
+				"content", "text", "type", "image", "instances", "parameters", "duration",
+				"durationSeconds", "resolution", "size", "execution_expires_after", "frames",
+				"mode", "make_instrumental", "sampleCount", "numberOfVideos", "seconds",
+				"n", "prompt_extend", "response_format", "watermark", "stream":
+			default:
+				return nil, false
+			}
+			safe, ok := pluginWireShape(v, item)
+			if !ok {
+				return nil, false
+			}
+			out[key] = safe
+		}
+		return out, true
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			var ok bool
+			out[i], ok = pluginWireShape(v, item)
+			if !ok {
+				return nil, false
+			}
+		}
+		return out, true
+	case json.Number, bool:
+		return x, true
+	case string:
+		switch x {
+		case hostPrompt:
+			return "@text", true
+		case hostFrame:
+			return "@png", true
+		case v.Model:
+			return "@model", true
+		case "text", "user", "std", "url", "b64_json":
+			return x, true
+		}
+		if pluginSetting.MatchString(x) {
+			return x, true
+		}
+	}
+	return nil, false
 }

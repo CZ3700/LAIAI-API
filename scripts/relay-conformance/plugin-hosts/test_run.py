@@ -14,6 +14,14 @@ class ContractTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run.expand(change)
 
+    def test_long_go_test_event_must_remain_with_same_owner(self):
+        first = dict(Action="output", Package=run.PACKAGE, Test="x", Output=run.MARKER + '{"key":')
+        end = {**first, "Output": '3}\n'}
+        self.assertEqual(run.observations([first, end])[0]["Output"], run.MARKER + '{"key":3}\n')
+        for bad in ([], [dict(end, Test="y")], [dict(end, Action="pass")], [dict(end, Output=run.MARKER)]):
+            with self.assertRaises(ValueError):
+                run.observations([first] + bad)
+
     def test_partial_replay_cannot_pass(self):
         for events in ([], [{"Action": "pass"}], [{"Action": "skip"}]):
             with self.assertRaises(ValueError):
@@ -32,6 +40,60 @@ class ContractTest(unittest.TestCase):
         for data in ('{"http": 200, "http": 400}', '{"captured": NaN}'):
             with self.assertRaises(ValueError):
                 run.decode(data)
+
+    def test_uploads_and_json_have_explicit_image_semantics(self):
+        upload = dict(__fileRef="upload", encoding="dataUrl", maxBytes=4096, mimeType="image/png")
+        data = "data:image/png;base64," + run.PNG
+        ref = run.materialize({"image": [upload]})
+        self.assertEqual(ref, {"image": [data]})
+        for change in (dict(__fileRef="unknown"), dict(maxBytes=1), dict(mimeType="image/jpeg"),
+                       dict(encoding="raw"), dict(additional=True)):
+            with self.assertRaises(ValueError):
+                run.materialize({"image": [{**upload, **change}]})
+        v = dict(plugin="doubao", protocol="openai_image", operation="edit", model="fixture")
+        self.assertIn("单图", run.describe_difference(v, ref, {"image": data}))
+        for bad in ({"image": []}, {"image": [data, data]}, {"image": "wrong-image"}):
+            with self.assertRaises(ValueError):
+                run.describe_difference(v, ref, bad)
+
+    def test_configured_profile_isolated_by_plugin_and_operation(self):
+        v = run.expand(run.inventory())
+        config = run.configured.bindings(v)
+        self.assertEqual(len(config), 11)
+        self.assertEqual(config["sunoapi"][0]["operations"], ["responses"])
+        self.assertEqual(config["google"][0]["model"], config["vertex-ai"][0]["model"])
+        self.assertNotEqual(config["google"][0]["vendor"], config["vertex-ai"][0]["vendor"])
+        self.assertEqual(config["doubao"][0]["operations"], ["image_edit", "image_generate"])
+        self.assertEqual(config["doubao"][1]["operations"], ["responses", "video"])
+
+    def test_render_field_differences_are_separate_from_delivery(self):
+        self.assertEqual(run.configured.field_diff(["text", "type"], ["type", "text"]), "")
+        self.assertIn("logprobs", run.configured.field_diff(["text", "logprobs"], ["text"]))
+        self.assertIn("id", run.configured.field_diff(["text"], ["text", "id"]))
+        with self.assertRaises(ValueError):
+            run.configured.field_diff(["text"], ["text", "text"])
+
+    def test_multiple_artifacts_bind_bytes_to_each_ordinal(self):
+        primary = b"primary"
+        hashes = [run.workload.sha(primary), run.workload.sha(run.configured.second_clip(primary))]
+        run.configured.check_media("vidu", hashes, hashes)
+        for bad in (hashes[:1], hashes[::-1], [hashes[0]] * 2, hashes + [hashes[-1]]):
+            with self.assertRaises(ValueError):
+                run.configured.check_media("vidu", bad, hashes)
+
+    def test_split_deltas_keep_lifecycle_and_terminal_event(self):
+        one = run.configured.SSE
+        self.assertTrue(run.configured.valid_stream(one))
+        self.assertTrue(run.configured.valid_stream(one[:5] + one[4:]))
+        for bad in (one[:-1], one[1:], one[:4] + one[5:], one[:5] + one[5:6] + one[5:]):
+            self.assertFalse(run.configured.valid_stream(bad))
+
+    def test_optional_defaults_still_have_typed_meaning(self):
+        base = dict(plugin="google", protocol="openai_video", model="fixture")
+        left = {"parameters": {"numberOfVideos": 1}}
+        for bad in (True, 0, 2, "720p"):
+            with self.assertRaises(ValueError):
+                run.describe_difference(base, left, {"parameters": {"sampleCount": bad}})
 
     def test_200_alone_is_not_delivery(self):
         video = next(v for v in run.expand(run.inventory()) if v["id"] == "sora/openai_video/content/GET/none")

@@ -23,22 +23,26 @@ import (
 )
 
 type pluginHostRecord struct {
-	ID       string   `json:"id"`
-	Case     string   `json:"case"`
-	HTTP     int      `json:"http"`
-	Result   string   `json:"result"`
-	Actions  []string `json:"actions"`
-	Wire     string   `json:"wire"`
-	Refusal  string   `json:"refusal"`
-	Captured int      `json:"captured"`
-	Released int      `json:"released"`
-	Task     string   `json:"task"`
-	SHA      string   `json:"sha"`
-	Length   int64    `json:"length"`
-	MIME     string   `json:"mime"`
+	RawSHA     string       `json:"raw_sha,omitempty"`
+	ID         string       `json:"id"`
+	Case       string       `json:"case"`
+	HTTP       int          `json:"http"`
+	Result     string       `json:"result"`
+	Actions    []string     `json:"actions"`
+	Wire       string       `json:"wire"`
+	Refusal    string       `json:"refusal"`
+	Captured   int          `json:"captured"`
+	Released   int          `json:"released"`
+	Task       string       `json:"task"`
+	SHA        string       `json:"sha"`
+	Length     int64        `json:"length"`
+	MIME       string       `json:"mime"`
+	Shape      any          `json:"shape,omitempty"`
+	Reply      *pluginReply `json:"reply,omitempty"`
+	responseID string
 }
 
-func pluginHostSetup(t *testing.T, r *mediaRig, base string, vectors []pluginHostVector) *gin999 {
+func pluginHostSetup(t *testing.T, r *mediaRig, base string, vectors []pluginHostVector, rules json.RawMessage) *gin999 {
 	t.Helper()
 	// Each plugin owns its schema and physical channel. Google and Vertex
 	// deliberately use the same model name with different credentials.
@@ -91,6 +95,9 @@ func pluginHostSetup(t *testing.T, r *mediaRig, base string, vectors []pluginHos
 	}
 	app := vendorServer(t, r.peer, "gateway", VendorIngress{v.Plugin: true})
 	app.srv.relay.UseRedisRateLimiter(testredis.Start(t))
+	if rules != nil {
+		enableHostMedia(t, app, string(rules))
+	}
 	return app
 }
 
@@ -105,7 +112,7 @@ func (o *pluginHostOrigin) nativeReceipt(t *testing.T, r *mediaRig, base string,
 	if v.Plugin == "vertex-ai" {
 		v.Path = rt.submit()
 	}
-	row, data := pluginRequest(t, base, v, r.key, "")
+	row, data := pluginRequest(t, base, v, r.key, "", nil)
 	if row.HTTP != 200 {
 		t.Fatalf("%s native control status=%d", v.ID, row.HTTP)
 	}
@@ -172,7 +179,7 @@ func pluginInput(t *testing.T, v pluginHostVector) ([]byte, string) {
 	return data, "application/json"
 }
 
-func pluginRequest(t *testing.T, base string, v pluginHostVector, key, id string) (pluginHostRecord, []byte) {
+func pluginRequest(t *testing.T, base string, v pluginHostVector, key, id string, worker *mediaRig) (pluginHostRecord, []byte) {
 	t.Helper()
 	body, mime := pluginInput(t, v)
 	path := strings.NewReplacer(":task_id", id, ":response_id", id).Replace(v.Path)
@@ -187,13 +194,8 @@ func pluginRequest(t *testing.T, base string, v pluginHostVector, key, id string
 		req.Header.Set("Content-Type", mime)
 	}
 	req.Header.Set("Cookie", "private-client")
-	res, err := (&http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(res.Body, 2<<20))
-	if err != nil || len(data) >= 2<<20 || res.Header.Get("X-Request-ID") == "" || res.Header.Get("Location") != "" || (v.Method == "HEAD" && len(data) != 0) {
+	res, data := pluginExchange(t, req, worker, v)
+	if res.Header.Get("X-Request-ID") == "" || res.Header.Get("Location") != "" || (v.Method == "HEAD" && len(data) != 0) {
 		t.Fatal("malformed or untraceable client reply")
 	}
 	for _, secret := range []string{"private-", "synthetic-auth", "sk-fake-xai", "synthetic-channel-token", key} {
@@ -202,18 +204,22 @@ func pluginRequest(t *testing.T, base string, v pluginHostVector, key, id string
 		}
 	}
 	typ, _, _ := strings.Cut(res.Header.Get("Content-Type"), ";")
-	return pluginHostRecord{ID: v.ID, HTTP: res.StatusCode, MIME: typ, Length: res.ContentLength}, data
+	return pluginHostRecord{ID: v.ID, HTTP: res.StatusCode, MIME: typ, Length: res.ContentLength, responseID: res.Header.Get("X-LAIAI-Response-Id")}, data
 }
 
 func assertPluginTask(t *testing.T, r *mediaRig, v pluginHostVector, id string) {
 	t.Helper()
 	assertTerminal(t, r, id, "succeeded")
+	kind := "video"
+	if v.Plugin == "sunoapi" {
+		kind = "text"
+	}
 	var n int
 	if err := r.peer.Raw(`SELECT count(*) FROM tasks t JOIN task_steps s USING(task_id)
         WHERE t.task_id=? AND t.org_id=? AND t.model=? AND t.provider=? AND t.workflow_version=2
         AND s.confirmation='accepted' AND s.trace_status_code=200 AND EXISTS
-        (SELECT 1 FROM task_artifacts a WHERE a.task_id=t.task_id AND a.ordinal=1 AND a.kind='video')`, id, r.org, v.Model, v.Provider).Scan(&n).Error; err != nil || n != 1 {
-		t.Fatalf("missing task/dispatch/first video evidence count=%d err=%v", n, err)
+        (SELECT 1 FROM task_artifacts a WHERE a.task_id=t.task_id AND a.ordinal=1 AND a.kind=?)`, id, r.org, v.Model, v.Provider, kind).Scan(&n).Error; err != nil || n != 1 {
+		t.Fatalf("%s missing task/dispatch/first artifact evidence count=%d err=%v", v.ID, n, err)
 	}
 }
 
@@ -251,8 +257,22 @@ func pluginTaskReceipt(t *testing.T, r *mediaRig, v pluginHostVector, rec *plugi
 		if v.Operation == "retrieve" && doc["result_url"] != "/v1/tasks/"+id+"/artifacts/1/content" {
 			t.Fatal("missing bound delivery URL")
 		}
-	case doc["object"] == "video" && doc["task_id"] == nil && doc["status"] == phase && doc["progress"] != nil && doc["created_at"] != nil:
+	case doc["object"] == "video" && doc["status"] == phase:
+		_, internal := doc["task_id"]
+		if internal || !pluginVideoID.MatchString(id) || pluginTime(doc, "created_at") <= 0 {
+			t.Fatalf("%s invalid standard video identity", v.ID)
+		}
+		if v.Operation == "create" {
+			if doc["progress"] != json.Number("0") || doc["completed_at"] != nil || doc["result_url"] != nil {
+				t.Fatal("premature completion of standard video")
+			}
+		} else if doc["progress"] != json.Number("100") ||
+			pluginTime(doc, "completed_at") < pluginTime(doc, "created_at") ||
+			doc["result_url"] != "/v1/videos/"+id+"/content" {
+			t.Fatal("missing completed content URL or progress")
+		}
 		rec.Result = "video"
+		rec.Reply = &pluginReply{Object: doc["object"].(string), Status: doc["status"].(string), RootFields: pluginFields(doc)}
 	default:
 		t.Fatal("invalid video status or shape")
 	}
@@ -266,6 +286,7 @@ func (o *pluginHostOrigin) finish(t *testing.T, r *mediaRig, before hostTotals, 
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	rec.Actions, rec.Wire, rec.Refusal = o.actions, o.wire, o.refusal
+	rec.Shape, rec.RawSHA = o.shape, o.rawSHA
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		t.Fatal(err)
@@ -274,7 +295,7 @@ func (o *pluginHostOrigin) finish(t *testing.T, r *mediaRig, before hostTotals, 
 }
 
 // Check an exact fixture-owned URL before the independent client downloads it.
-func (o *pluginHostOrigin) checkImage(t *testing.T, data []byte) string {
+func (o *pluginHostOrigin) checkImage(t *testing.T, data []byte, rec *pluginHostRecord) string {
 	t.Helper()
 	doc, ok := hostObject(data)
 	items, _ := doc["data"].([]any)
@@ -282,6 +303,9 @@ func (o *pluginHostOrigin) checkImage(t *testing.T, data []byte) string {
 		t.Fatal("expected exactly one generated image")
 	}
 	entry, _ := items[0].(wireMap)
+	if o.enabled {
+		rec.Reply = &pluginReply{RootFields: pluginFields(doc), ItemFields: pluginFields(entry), Output: "image_url", Artifacts: len(items)}
+	}
 	ref := o.origin + "/frame.png"
 	if entry["url"] != ref || entry["b64_json"] != nil {
 		t.Fatal("wrong image identity")
@@ -314,14 +338,28 @@ func (o *pluginHostOrigin) probe(t *testing.T, r *mediaRig, base string, v plugi
 	}
 	before := hostLedger(t, r)
 	o.begin(v)
-	denied, data := pluginRequest(t, base, v, "", lookup)
+	denied, data := pluginRequest(t, base, v, "", lookup, nil)
 	if denied.HTTP != 401 || v.Method != "HEAD" && !hostError(data) {
 		t.Fatalf("invalid unauthorized result %s HTTP %d", v.ID, denied.HTTP)
 	}
 	denied.Case, denied.Result = "unauthorized", "denied"
 	o.finish(t, r, before, denied)
+	if o.enabled && v.Protocol == "openai_responses" && v.Method == "GET" {
+		o.begin(v)
+		unrelated := issueControlledKey(t, r.app, r.token, nil)
+		other, body := pluginRequest(t, base, v, unrelated, lookup, nil)
+		if other.HTTP != 404 || !hostError(body) || lookup != id {
+			t.Fatalf("%s receipt not isolated by key", v.ID)
+		}
+		other.Case, other.Result = "other_key", "denied"
+		o.finish(t, r, before, other)
+	}
 	o.begin(v)
-	rec, data := pluginRequest(t, base, v, r.key, lookup)
+	var worker *mediaRig
+	if o.enabled && v.Protocol == "openai_responses" && (v.Variant == "sync" || v.Variant == "stream") {
+		worker = r
+	}
+	rec, data := pluginRequest(t, base, v, r.key, lookup, worker)
 	rec.Case = "probe"
 	switch {
 	case rec.HTTP >= 400:
@@ -333,8 +371,9 @@ func (o *pluginHostOrigin) probe(t *testing.T, r *mediaRig, base string, v plugi
 			rec.Result = "no_receipt"
 		}
 	case v.Protocol == "openai_video" && v.Operation == "content":
-		if id == "" || rec.MIME != "video/mp4" || (rec.Length != int64(len(o.clip)) && !(v.Plugin == "vertex-ai" && rec.Length == -1)) {
-			t.Fatal("missing or incorrect media identity")
+		streamed := v.Plugin == "vertex-ai" || o.enabled && v.Plugin == "google"
+		if id == "" || rec.MIME != "video/mp4" || rec.Length != int64(len(o.clip)) && !(streamed && rec.Length == -1) {
+			t.Fatalf("%s incorrect media MIME %q or length %d", v.ID, rec.MIME, rec.Length)
 		}
 		rec.Task = "succeeded"
 		rec.Result = "headers"
@@ -346,8 +385,16 @@ func (o *pluginHostOrigin) probe(t *testing.T, r *mediaRig, base string, v plugi
 		}
 	case v.Protocol == "openai_video":
 		id = pluginTaskReceipt(t, r, v, &rec, data, id)
+	case o.enabled && v.Protocol == "openai_responses":
+		var path string
+		id, path = pluginResponseReceipt(t, r, v, &rec, data, id)
+		if path != "" {
+			for _, url := range strings.Split(path, "\n") {
+				o.downloadResponse(t, r, base, v, url, &rec)
+			}
+		}
 	case v.Protocol == "openai_image":
-		rec.SHA, rec.Result = o.checkImage(t, data), "image"
+		rec.SHA, rec.Result = o.checkImage(t, data, &rec), "image"
 	default:
 		t.Fatalf("%s unexpected success requires a bound media response", v.ID)
 	}
@@ -372,6 +419,11 @@ func TestE05PluginHostContracts(t *testing.T) {
 	if dir == "" {
 		t.Skip("opt in with scripts/relay-conformance/plugin-hosts/run.py")
 	}
+	profile := os.Getenv("LAIAI_TEST_PLUGIN_PROFILE")
+	if profile != "" && profile != "enabled" {
+		t.Fatal("unknown host profile")
+	}
+	enabled := profile == "enabled"
 	u, err := url.Parse(os.Getenv("LAIAI_PG_TEST_DSN"))
 	if err != nil || !pluginTestSocket(u) {
 		t.Fatal("dedicated local PostgreSQL test socket required")
@@ -396,31 +448,51 @@ func TestE05PluginHostContracts(t *testing.T) {
 	if len(names) != 11 {
 		t.Fatal("missing plugins")
 	}
+	var rules map[string]json.RawMessage
+	var secondClip []byte
+	if enabled {
+		secondClip, err = os.ReadFile(filepath.Join(dir, "second.mp4"))
+		if err != nil || len(secondClip) < 200 || !bytes.Equal(secondClip[4:8], []byte("ftyp")) || bytes.Equal(clip, secondClip) {
+			t.Fatal("missing or duplicate second video")
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "bindings.json"))
+		if err != nil || json.Unmarshal(data, &rules) != nil || len(rules) != len(names) {
+			t.Fatal("missing configured media bindings")
+		}
+	}
 	for _, name := range names {
 		t.Run(name, func(t *testing.T) {
-			o := &pluginHostOrigin{t: t, clip: clip}
+			o := &pluginHostOrigin{t: t, clip: clip, secondClip: secondClip, enabled: enabled}
 			up := httptest.NewServer(o)
 			o.origin = up.URL
 			defer up.Close()
 			r := newMediaRig(t, up.URL, 500)
-			app := pluginHostSetup(t, r, up.URL, groups[name])
+			if enabled && rules[name] == nil {
+				t.Fatal("missing plugin binding")
+			}
+			app := pluginHostSetup(t, r, up.URL, groups[name], rules[name])
 			gw := httptest.NewServer(app.engine)
 			defer gw.Close()
 			ids := map[string]string{}
-			for _, method := range []string{"POST", "GET", "HEAD"} {
-				if method == "GET" && ids["openai_video"] == "" && (name == "xai" || name == "vertex-ai") {
-					for _, v := range groups[name] {
-						if v.Protocol == "openai_video" && v.Variant == "json" {
-							ids[v.Protocol] = o.nativeReceipt(t, r, gw.URL, v)
+			// Read the configured background receipt before submitting another
+			// operation to the same vendor. Preserve the original baseline order.
+			cases := groups[name]
+			slices.SortStableFunc(cases, func(a, b pluginHostVector) int {
+				if enabled && a.Protocol != b.Protocol {
+					return strings.Compare(a.Protocol, b.Protocol)
+				}
+				const methods = "POST GET HEAD"
+				return strings.Index(methods, a.Method) - strings.Index(methods, b.Method)
+			})
+			for _, v := range cases {
+				if !enabled && v.Method == "GET" && ids["openai_video"] == "" && (name == "xai" || name == "vertex-ai") {
+					for _, setup := range cases {
+						if setup.Protocol == "openai_video" && setup.Variant == "json" {
+							ids[setup.Protocol] = o.nativeReceipt(t, r, gw.URL, setup)
 						}
 					}
 				}
-				for _, v := range groups[name] {
-					if v.Method != method {
-						continue
-					}
-					ids[v.Protocol] = o.probe(t, r, gw.URL, v, ids[v.Protocol])
-				}
+				ids[v.Protocol] = o.probe(t, r, gw.URL, v, ids[v.Protocol])
 			}
 		})
 	}

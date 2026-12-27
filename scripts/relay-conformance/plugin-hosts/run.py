@@ -19,6 +19,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent / "media-comparison"))
 import workload
+import configured
+from configured import PNG, materialize, describe_difference
 
 PIN = "0143253591179419b6a1a374ee8e350018dd6c66"
 INVENTORY = "064334fdd394602bb180a2ef5f538efc4833d1b2335527a34416da90add86a07"
@@ -39,7 +41,6 @@ IMAGE = {
     "alibaba": {"generate": "qwen-image-plus", "edit": "qwen-image-edit-plus"},
     "doubao": {"generate": "doubao-seedream-4-5-251128", "edit": "doubao-seedream-4-5-251128"},
 }
-PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGOoBwAAgQCA05RTSgAAAABJRU5ErkJggg=="
 TEST = "TestE05PluginHostContracts"
 PACKAGE = "github.com/laiai/laiai-next/core/internal/server"
 
@@ -72,12 +73,12 @@ def expand(rows):
     return vectors
 
 
-def reference(repository, vectors):
+def reference(repository, vectors, enabled=False):
     def blob(path):
         return subprocess.check_output(["git", "--no-replace-objects", "-C", repository,
                                         "show", PIN + ":" + path], timeout=10).decode()
     sources = {name: blob(f"plugins/tasks/{name}/plugin.js") for name in MODELS}
-    request = dict(sources=sources, vectors=vectors, png=PNG)
+    request = dict(sources=sources, vectors=vectors, png=PNG, enabled=enabled)
     out = subprocess.run(["node", HERE / "reference.mjs"], input=json.dumps(request).encode(),
                          stdout=subprocess.PIPE, timeout=15, check=True, env={"PATH": os.environ["PATH"]})
     result = decode(out.stdout)
@@ -102,19 +103,25 @@ def decode(data):
     return json.loads(data, object_pairs_hook=unique, parse_constant=invalid)
 
 
-def read_events(events, vectors):
+def read_events(events, vectors, enabled=False):
     """Check ownership and order before considering any candidate outcome."""
     steps = [("run", TEST, None)]
+    cases = {v["id"]: v for v in vectors}
+    methods = ("POST", "GET", "HEAD")
     for plugin in MODELS:
         name = TEST + "/" + plugin
         steps.append(("run", name, None))
-        for method in ("POST", "GET", "HEAD"):
-            if method == "GET" and plugin in NATIVE:
+        ordered = sorted((v for v in vectors if v["plugin"] == plugin),
+                         key=lambda v: (v["protocol"] if enabled else "", methods.index(v["method"])))
+        native = not enabled and plugin in NATIVE
+        for v in ordered:
+            if native and v["method"] == "GET":
                 steps.append(("output", name, (plugin + "/openai_video/create/POST/json", "native_setup")))
-            for v in vectors:
-                if v["plugin"] == plugin and v["method"] == method:
-                    for scenario in ("unauthorized", "probe"):
-                        steps.append(("output", name, (v["id"], scenario)))
+                native = False
+            steps.append(("output", name, (v["id"], "unauthorized")))
+            if enabled and v["protocol"] == "openai_responses" and v["method"] == "GET":
+                steps.append(("output", name, (v["id"], "other_key")))
+            steps.append(("output", name, (v["id"], "probe")))
         steps.append(("pass", name, None))
     steps.extend([("pass", TEST, None), ("pass", "", None)])
     require(len(events) == len(steps), f"incomplete replay, got {len(events)}/{len(steps)} events")
@@ -127,15 +134,25 @@ def read_events(events, vectors):
         _, marker, payload = e["Output"].partition(MARKER)
         require(marker and MARKER not in payload, f"missing or repeated marker on {key}")
         row = decode(payload)
-        require(row.keys() == FIELDS and key == (row["id"], row["case"]) and key not in rows,
+        extra = set()
+        if enabled and key[1] == "probe":
+            if cases[key[0]]["method"] == "POST":
+                extra.update({"shape", "raw_sha"})
+            if cases[key[0]]["operation"] != "content":
+                extra.add("reply")
+        require(isinstance(row, dict) and row.keys() == FIELDS | extra and
+                key == (row["id"], row["case"]) and key not in rows,
                 f"duplicate, misattributed or incomplete observation {key}")
         numbers = {"http", "captured", "released", "length"}
         require(all(type(row[field]) is int for field in numbers)
                 and all(type(row[field]) is str for field in FIELDS - numbers - {"actions"})
                 and type(row["actions"]) is list and all(type(a) is str for a in row["actions"]),
                 f"invalid fields {key}")
-        if key[1] == "unauthorized":
-            require((row["http"], row["result"], row["actions"]) == (401, "denied", [])
+        if extra:
+            require(all(type(row[k]) is (str if k == "raw_sha" else dict) for k in extra), f"invalid detail {key}")
+        if key[1] in {"unauthorized", "other_key"}:
+            denial = 401 if key[1] == "unauthorized" else 404
+            require((row["http"], row["result"], row["actions"]) == (denial, "denied", [])
                     and not any(row[f] for f in ("wire", "refusal", "captured", "released", "task", "sha")),
                     f"bad negative control {key}")
         rows[key] = row
@@ -309,30 +326,37 @@ def tsv(rows):
     return buf.getvalue().encode()
 
 
-def analyze(vectors, ref, events, clip):
-    rows = read_events(events, vectors)
+def analyze(vectors, ref, events, clip, enabled=False):
+    rows = read_events(events, vectors, enabled)
     annotated, by_route = [], {}
     clip_sha = workload.sha(clip)
+    hashes = [clip_sha, workload.sha(configured.second_clip(clip))] if enabled else []
     for v in vectors:
         key = v["id"]
         descriptor = ref[key]
         row = rows[key, "probe"]
-        state, note = judge(v, row, clip_sha, len(clip))
-        expected, comparison = "", "无请求体"
-        if v["method"] == "POST":
-            body = descriptor["wire"]
-            expected = workload.sha(workload.encode(body))
-            comparison = wire_difference(v, row["wire"], body)
-            if (key, "native_setup") in rows:
-                setup = rows[key, "native_setup"]
-                judge(v, setup, clip_sha, len(clip))
-                wire_difference(v, setup["wire"], body)
+        extra = {}
+        if enabled:
+            query = ref[v["plugin"] + "/openai_responses/create/POST/sync"]["query"]
+            note, expected, comparison, extra = configured.judge(v, row, descriptor, query, hashes, len(clip))
+            state = "条件支持"
+        else:
+            state, note = judge(v, row, clip_sha, len(clip))
+            expected, comparison = "", "无请求体"
+            if v["method"] == "POST":
+                body = descriptor["wire"]
+                expected = workload.sha(workload.encode(body))
+                comparison = wire_difference(v, row["wire"], body)
+                if (key, "native_setup") in rows:
+                    setup = rows[key, "native_setup"]
+                    judge(v, setup, clip_sha, len(clip))
+                    wire_difference(v, setup["wire"], body)
         annotated.append({"样本": key, "模型": v["model"], "驱动": v["provider"],
                           "参考版本": descriptor["version"], "参考动作": descriptor.get("action", ""),
                           "参考上游": v["target"], "参考提交摘要": expected, "候选提交摘要": row["wire"],
                           "候选提交差异": comparison, "候选上游动作": " → ".join(row["actions"]) or "无",
                           "HTTP": row["http"], "结果": row["result"], "扣款次数": row["captured"],
-                          "释放次数": row["released"], "状态": state, "依据": note})
+                          "释放次数": row["released"], "状态": state, "依据": note, **extra})
         by_route.setdefault(key.rsplit("/", 1)[0], []).append((v["variant"], state, note))
     matrix = []
     for row in inventory():
@@ -343,7 +367,13 @@ def analyze(vectors, ref, events, clip):
         matrix.append({**row, "状态": state, "实测": " | ".join(f"{var} {s} {note}" for var, s, note in cells)})
     require(len(matrix) == 66 and len(annotated) == 100, "incomplete host result")
     counts = dict(routes=Counter(r["状态"] for r in matrix), variants=Counter(r["状态"] for r in annotated),
-                  probes=len(annotated), controls=len(annotated), native_setup=len(NATIVE))
+                  probes=len(annotated), controls=len(annotated), native_setup=0 if enabled else len(NATIVE))
+    if enabled:
+        posts = [r for r in annotated if r["参考提交摘要"]]
+        counts.update(profile="enabled", other_key=len(MODELS), submits=len(posts),
+                      same_canonical=sum(r["候选提交差异"] == "相同" for r in posts),
+                      same_schema=sum(r["请求结构"] == "相同" for r in posts),
+                      raw_matches_reference_json=sum(r["原始字节与规范参考 JSON"] == "相同" for r in posts))
     return {"matrix.tsv": tsv(matrix), "variants.tsv": tsv(annotated)}, counts
 
 
@@ -369,27 +399,52 @@ def test_env(folder):
     return env
 
 
-def collect(vectors, clip):
+def observations(events):
+    """test2json may split a long log line across consecutive output events."""
+    result = []
+    stream = iter(events)
+    for e in stream:
+        if e["Action"] in {"run", "pass", "fail", "skip"}:
+            result.append(e)
+        elif MARKER in e.get("Output", ""):
+            text = e["Output"]
+            while not text.endswith("\n"):
+                tail = next(stream, None)
+                require(tail and e["Action"] == tail["Action"] == "output" and
+                        e["Package"] == tail["Package"] == PACKAGE and e["Test"] == tail.get("Test") and
+                        tail.get("Output") and MARKER not in tail["Output"] and len(text) < 8192,
+                        "incomplete or misattributed Go observation")
+                text += tail["Output"]
+            require(text.count("\n") == 1 and len(text) <= 8192, "unexpected multiline observation")
+            result.append({**e, "Output": text})
+    return result
+
+
+def collect(vectors, clip, enabled=False):
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         (tmp / "vectors.json").write_bytes(workload.encode(vectors))
         (tmp / "clip.mp4").write_bytes(clip)
-        proc = subprocess.run(GO, cwd=ROOT, env=test_env(tmp), stdout=subprocess.PIPE, timeout=360)
+        env = test_env(tmp)
+        if enabled:
+            env["LAIAI_TEST_PLUGIN_PROFILE"] = "enabled"
+            (tmp / "second.mp4").write_bytes(configured.second_clip(clip))
+            (tmp / "bindings.json").write_bytes(workload.encode(configured.bindings(vectors)))
+        proc = subprocess.run(GO, cwd=ROOT, env=env, stdout=subprocess.PIPE, timeout=360)
     events = [decode(line) for line in proc.stdout.splitlines()]
     if proc.returncode:
         failed = sorted({e.get("Test") or e.get("ImportPath") or e.get("Package")
                          for e in events if e["Action"] in {"fail", "build-fail"}})
         raise ValueError(f"targeted Go test failed {failed}")
     # Do not archive incidental output from PostgreSQL, Gin or the compiler.
-    return [e for e in events if e["Action"] in {"run", "pass", "fail", "skip"}
-            or MARKER in e.get("Output", "")]
+    return observations(events)
 
 
-def rejection_controls(vectors, ref, events, clip):
+def rejection_controls(vectors, ref, events, clip, enabled=False):
     """Corrupt the current run in memory, before any archive digest is considered."""
     def refuse(reason, altered):
         try:
-            analyze(vectors, ref, altered, clip)
+            analyze(vectors, ref, altered, clip, enabled)
         except ValueError:
             return
         raise ValueError(f"reader accepted {reason}")
@@ -408,12 +463,27 @@ def rejection_controls(vectors, ref, events, clip):
         (video, "probe", dict(wire="1" * 64)),
         (video, "probe", dict(task="queued")),
         (video, "probe", dict(actions=["POST /v1/videos"])),
-        ("xai/openai_video/create/POST/json", "native_setup",
-         dict(http=422, result="rejected", actions=[], captured=0, task="", wire="")),
         ("sora/openai_video/content/GET/none", "probe", dict(sha="1" * 64)),
         ("doubao/openai_image/generate/POST/json", "probe", dict(actions=[])),
-        ("alibaba/openai_responses/create/POST/stream", "probe", dict(http=200)),
+        ("alibaba/openai_responses/create/POST/stream", "probe", dict(http=200, result="accepted")),
     ]
+    if enabled:
+        stream = "google/openai_responses/create/POST/stream"
+        reply = index[stream, "probe"][1]["reply"]
+        vidu = "vidu/openai_responses/retrieve/GET/none"
+        media = index[vidu, "probe"][1]["reply"]
+        mutations.extend([
+            (vidu, "probe", dict(reply={**media, "media_hashes": media["media_hashes"][::-1]})),
+            ("xai/openai_responses/retrieve/GET/none", "other_key", dict(http=200)),
+            (stream, "probe", dict(reply={**reply, "events": reply["events"][:-1]})),
+            (stream, "probe", dict(reply={**reply, "vendor": "vertex"})),
+            ("vidu/openai_responses/retrieve/GET/none", "probe", dict(actions=["GET /@id/1"])),
+            ("sunoapi/openai_responses/create/POST/sync", "probe", dict(sha="")),
+            ("doubao/openai_image/edit/POST/multipart", "probe", dict(shape={})),
+        ])
+    else:
+        mutations.append(("xai/openai_video/create/POST/json", "native_setup",
+                          dict(http=422, result="rejected", actions=[], captured=0, task="", wire="")))
     for key, scenario, changes in mutations:
         i, original = index[key, scenario]
         altered = events.copy()
@@ -422,15 +492,17 @@ def rejection_controls(vectors, ref, events, clip):
     return len(mutations) + 2
 
 
-def execute(repository, out, verify, ffmpeg):
+def execute(repository, out, verify, ffmpeg, enabled=False):
     def version(*args):
         return subprocess.check_output(args, cwd=ROOT, text=True, timeout=10).strip()
 
     vectors = expand(inventory())
-    ref = reference(repository, vectors)
+    ref = reference(repository, vectors, enabled)
     for v in vectors:
         v["target"] = ref[v["id"]].get("target", "")
     clip = workload.make_clip(ffmpeg)
+    if enabled:
+        configured.check_second_clip(clip, ffmpeg)
     if verify:
         events = [decode(line) for line in (out / "events.jsonl").read_bytes().splitlines()]
         previous = decode((out / "summary.json").read_bytes())
@@ -442,11 +514,14 @@ def execute(repository, out, verify, ffmpeg):
         origin = dict(candidate=version("git", "rev-parse", "HEAD"),
                       dirty=bool(version("git", "status", "--porcelain")),
                       go=version("go", "version"), node=version("node", "--version"))
-        events = collect(vectors, clip)
+        events = collect(vectors, clip, enabled)
         require(origin["candidate"] == version("git", "rev-parse", "HEAD") and
                 origin["dirty"] == bool(version("git", "status", "--porcelain")), "candidate changed during test")
-    files, counts = analyze(vectors, ref, events, clip)
-    counts["rejected_mutations"] = rejection_controls(vectors, ref, events, clip)
+    files, counts = analyze(vectors, ref, events, clip, enabled)
+    counts["rejected_mutations"] = rejection_controls(vectors, ref, events, clip, enabled)
+    if enabled:
+        counts["second_clip_sha256"] = workload.sha(configured.second_clip(clip))
+        files["bindings.json"] = workload.encode(configured.bindings(vectors)) + b"\n"
     files.update({"events.jsonl": b"".join(workload.encode(e) + b"\n" for e in events),
                   "reference.json": workload.encode(ref) + b"\n",
                   "vectors.json": workload.encode(vectors) + b"\n",
@@ -471,10 +546,11 @@ if __name__ == "__main__":
     p.add_argument("--new-api", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--verify", action="store_true")
+    p.add_argument("--profile", choices=("baseline", "enabled"), default="baseline")
     p.add_argument("--ffmpeg", default=shutil.which("ffmpeg"), type=Path)
     args = p.parse_args()
     try:
         require(args.ffmpeg, "ffmpeg is required to generate and decode the clip")
-        execute(args.new_api, args.out, args.verify, args.ffmpeg)
-    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+        execute(args.new_api, args.out, args.verify, args.ffmpeg, args.profile == "enabled")
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
         raise SystemExit(f"unverified: {exc}")

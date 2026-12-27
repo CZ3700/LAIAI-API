@@ -3,7 +3,13 @@
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 
-const { sources, vectors, png } = JSON.parse(readFileSync(0, 'utf8'));
+const { sources, vectors, png, enabled } = JSON.parse(readFileSync(0, 'utf8'));
+// The two long-running operation plugins use the host's UTF-8 base64url
+// helper to store the operation resource as a task identifier.
+if (enabled) globalThis.utils = Object.freeze({
+  base64URL: text => Buffer.from(text).toString('base64url'),
+  base64URLDecode: encoded => Buffer.from(encoded, 'base64url').toString(),
+});
 const modules = {};
 for (const [key, source] of Object.entries(sources)) {
   const mod = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
@@ -29,6 +35,7 @@ function reference(v) {
     if (part.type !== 'output_text' || !part.text || !result.metadata.vendor || !events.done ||
         !events.events.some(event => event.type === 'output' && event.data === part.text))
       throw new Error('missing terminal render');
+    if (enabled) record.render = result;
     record.vendor = result.metadata.vendor;
     if (part.text.includes('/video/control')) record.output = 'artifact';
     else if (part.text.includes('test-marker')) record.output = 'text';
@@ -42,6 +49,7 @@ function reference(v) {
       : { data: [{ url }] };
     const result = hook.render({ model, operation }, { status: 'SUCCESS', data, created_at: 1700000000 });
     if (result.data.length !== 1 || result.data[0].url !== url) throw new Error('wrong image render');
+    if (enabled) record.render = result;
     record.output = 'image_url';
   }
   if (method !== 'POST') return record;
@@ -62,15 +70,28 @@ function reference(v) {
   const intent = hook.decodeRequest({ body, model, upstreamModel: model, operation, stream: variant === 'stream' });
   if (intent.kind !== 'submit' || intent.model !== model || !intent.action) throw new Error(v.id);
   const baseUrl = 'http://127.0.0.1';
-  const descriptor = mod.buildSubmitRequest({
+  const context = {
     ...intent, files, baseUrl, upstreamModel: model, apiKey: 'synthetic-auth',
     upstream: { kind: plugin === 'jimeng' ? 'new_api' : 'vendor' },
     channelOther: 'us-east5', auth: { projectId: 'lab-vertex' }, authHeader: 'Bearer synthetic-auth',
-  });
+  };
+  const descriptor = mod.buildSubmitRequest(context);
   if (descriptor.method !== 'POST' || !descriptor.url.startsWith(baseUrl + '/')) throw new Error(v.id);
   const wire = typeof descriptor.body === 'string' ? JSON.parse(descriptor.body) : descriptor.body;
   if (!wire || !JSON.stringify(wire).includes('a sunset')) throw new Error(v.id);
-  return { ...record, action: descriptor.action, target: descriptor.url.slice(baseUrl.length), wire };
+  const target = descriptor.url.slice(baseUrl.length);
+  if (enabled && protocol !== 'openai_image') {
+    const id = 'fixture123';
+    let taskId = id;
+    if (plugin === 'google' || plugin === 'vertex-ai') {
+      const resource = target.replace(/^\/v1(beta)?\//, '').replace(/:predictLongRunning$/, '');
+      taskId = utils.base64URL(resource + '/operations/' + id);
+    }
+    const query = mod.buildQueryRequest({ ...context, action: descriptor.action || intent.action, taskId });
+    if (!query.url.startsWith(baseUrl + '/')) throw new Error('wrong query origin');
+    record.query = query.method + ' ' + query.url.slice(baseUrl.length).replace(id, '@id');
+  }
+  return { ...record, action: descriptor.action, target, wire };
 }
 
 const result = {};
