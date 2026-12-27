@@ -318,7 +318,8 @@ func (r *Relay) observeResponse(ctx context.Context, j *responseJob, res *native
 	}
 	*j = next
 	if j.canSettle() {
-		return r.settleResponse(ctx, j)
+		// The live sender owns its measured observation.
+		return r.commitResponse(ctx, j)
 	}
 	return nil
 }
@@ -368,7 +369,44 @@ func (j *responseJob) lockResponseHold(tx *gorm.DB, amount decimal.Decimal) (*le
 	return &h, nil
 }
 
+// settleResponse resumes a durable observation without a network request.
+// A crashed observer may have lost its buffered detail. Replay the same event
+// key, never replacing a richer measurement which was already persisted.
 func (r *Relay) settleResponse(ctx context.Context, j *responseJob) error {
+	if err := r.commitResponse(ctx, j); err != nil {
+		return err
+	}
+	a := invocation.Attempt{
+		RequestID: j.RequestID, OrgID: j.OrgID, Attempt: 1, EventSeq: int(j.Epoch),
+		Protocol: "responses", Operation: "responses", AdapterVersion: "native-v1",
+		Terminal: j.State, Effect: "accepted", Delivery: "none", StatusCode: j.StatusCode,
+		CreatedAt: time.Unix(j.UpdatedUnix, 0).UTC(),
+	}
+	if b, err := j.binding(); err == nil {
+		a.ChannelID, a.ConfigID = b.ChannelID, b.ConfigID
+	}
+	// A prior cancel intent can be followed by an ordinary GET. In that
+	// case the job cannot prove the last verb, so keep the generic operation.
+	if j.Epoch > 1 && !j.CancelSent {
+		a.Operation = "task_poll"
+	}
+	switch j.State {
+	case "cancelled":
+		a.Terminal = "canceled"
+	case "rejected":
+		a.Terminal, a.Effect, a.ErrorFamily = "failed", "rejected", "rejected"
+	case "failed":
+		a.ErrorFamily = "upstream"
+	}
+	var u usage
+	if j.UsageJSON != "" && json.Unmarshal([]byte(j.UsageJSON), &u) == nil {
+		a.OutputTokens, a.UsagePresent = u.CompletionTokens, true
+	}
+	r.Rec.RecordAttempt(a)
+	return nil
+}
+
+func (r *Relay) commitResponse(ctx context.Context, j *responseJob) error {
 	var f responseFunds
 	if !j.canSettle() || json.Unmarshal([]byte(j.Funds), &f) != nil {
 		return errBindingConflict

@@ -166,7 +166,8 @@ func syncSingleDayStats(ctx context.Context, db *gorm.DB, localDay time.Time, st
 			COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
 			COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
 			COALESCE(SUM(cost_usd), 0) AS cost_usd`, StatusSuccess).
-		Where("created_at >= ? AND created_at < ?", startUTC, endUTC).
+		// Background Responses enter the rollup exactly once at settlement.
+		Where("created_at >= ? AND created_at < ? AND status <> 'pending'", startUTC, endUTC).
 		Group("org_id, COALESCE(user_id, 0), model, api_key_id, channel_id, modality, action_type").
 		Scan(&aggs).Error
 	if err != nil {
