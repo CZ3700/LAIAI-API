@@ -3,6 +3,8 @@
 package server
 
 import (
+	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -33,21 +35,41 @@ func TestG4Dependencies(t *testing.T) {
 	for _, name := range []string{"redis", "postgres"} {
 		t.Run(name, func(t *testing.T) { depOutage(t, name, pg) })
 	}
+	for _, name := range []string{"redis-renewal", "postgres-renewal"} {
+		t.Run(name, func(t *testing.T) { depRenewal(t, name, pg) })
+	}
 }
 
 type depOrigin struct {
-	active         atomic.Pointer[g4Fixture]
-	first, release chan struct{}
-	replied        chan bool
+	active          atomic.Pointer[g4Fixture]
+	other           map[string]string
+	rejected        atomic.Int32
+	canceled        chan time.Time
+	first, release  chan struct{}
+	second, advance chan struct{}
+	replied         chan bool
 }
 
-// The initial worker gets a late, contradictory failure only after another
-// worker has committed progress. The third query returns the real artifact.
+// The original poll fails after its successor wins ownership but before
+// that successor can commit any progress. The third query returns the file.
 func (o *depOrigin) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	f := o.active.Load()
 	if f == nil {
 		w.WriteHeader(404)
 		return
+	}
+	// Replay each genuine signed callback against the other tenant's
+	// receiver. Then pass the very same bytes to the intended receiver.
+	if req.Method == "POST" && req.URL.Path == "/hook/"+f.name {
+		raw, err := io.ReadAll(io.LimitReader(req.Body, 1<<20))
+		other := &g4Fixture{hookSecret: o.other[f.name]}
+		other.webhook(req, raw)
+		if err != nil || other.hookSecret == "" || other.hookSecret == f.hookSecret || !other.bad {
+			w.WriteHeader(400)
+			return
+		}
+		o.rejected.Add(1)
+		req.Body = io.NopCloser(bytes.NewReader(raw))
 	}
 	// Record the actual creation before letting the gateway read the ACK.
 	if f.name == "deps-postgres-b" && req.Method == "POST" && strings.HasSuffix(req.URL.Path, "/contents/generations/tasks") {
@@ -71,13 +93,18 @@ func (o *depOrigin) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if req.Method == "GET" && strings.HasSuffix(f.name, "-a") && strings.HasSuffix(req.URL.Path, "/contents/generations/tasks/remote-"+f.name) {
 		f.mu.Lock()
 		n := f.polls + 1
-		if n <= 2 {
+		if n == 1 || n == 2 && o.canceled == nil {
 			f.polls++
 		}
 		f.mu.Unlock()
 		switch n {
 		case 1:
 			close(o.first)
+			if o.canceled != nil {
+				<-req.Context().Done()
+				o.canceled <- time.Now()
+				return
+			}
 			select {
 			case <-o.release:
 				_, err := io.WriteString(w, f.result("failed", ""))
@@ -87,7 +114,16 @@ func (o *depOrigin) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			}
 			return
 		case 2:
-			io.WriteString(w, f.result("running", ""))
+			if o.canceled != nil {
+				f.serve(w, req)
+				return
+			}
+			close(o.second)
+			select {
+			case <-o.advance:
+				io.WriteString(w, f.result("running", ""))
+			case <-req.Context().Done():
+			}
 			return
 		}
 	}
@@ -159,6 +195,7 @@ func depAccept(t *testing.T, c *g4Case, nodes depNodes) int {
 		t.Fatal("G4_ERROR false initial acceptance")
 	}
 	c.checkCrashPoint(t, view)
+	c.checkView(t, view, c.before)
 	depReplay(t, c, nodes[1])
 	return result.status
 }
@@ -167,7 +204,8 @@ func depReplay(t *testing.T, c *g4Case, node *g4Child) {
 	t.Helper()
 	before := readRun(t, c.db, c.id)
 	replay := c.create(node).object(t, 202)
-	if replay["id"] != c.id || replay["phase"] != before.Phase || readRun(t, c.db, c.id) != before {
+	c.checkView(t, replay, before)
+	if readRun(t, c.db, c.id) != before {
 		t.Fatal("G4_ERROR replay changed task")
 	}
 	node.request("GET", mediaPath+"/"+c.id, c.foreign, "", "").check(t, 404)
@@ -221,6 +259,14 @@ func depReceipt(t *testing.T, c *g4Case, nodes depNodes, link *depLink, row map[
 	row["receipt_refused"] = link.restore()
 	row["receipt_ms"] = time.Since(start).Milliseconds()
 	row["receipt_recovered"] = nodes.probe(t, "/readyz", 200, "")
+	get := nodes[0].request("GET", mediaPath+"/"+c.id, c.owner.key, "", "").object(t, 200)
+	retry := c.create(nodes[1]).object(t, 202)
+	for _, view := range []map[string]any{data, get, retry} {
+		c.checkView(t, view, c.before)
+	}
+	depPending(t, c)
+	row["receipt_get"] = []any{get["status"], get["phase"], get["reason_code"]}
+	row["receipt_retry"] = []any{retry["status"], retry["phase"], retry["reason_code"]}
 	// Reuse the lifecycle checks for unknown intent, signed callback
 	// reconciliation, late events and final accounting on the other process.
 	c.resume(t, nodes[1])
@@ -235,17 +281,20 @@ func depCases(t *testing.T, dir, name, base string) (depNodes, *g4Case, *g4Case)
 	other, org := seedUserWithCredit(t, rig.app, "deps-b@example.invalid", "5000")
 	rig.policy["org_ids"] = []uint64{rig.org, uint64(org)}
 	rig.configure(t)
-	secret, err := testKeyring(t).Encrypt(g4HookSecret)
-	hotRequire(t, err)
 	db := rig.peer
-	mediaSQL(t, db, "UPDATE organizations SET notify_webhook_secret_enc=? WHERE id IN ?", secret, []uint64{rig.org, uint64(org)})
+	secrets := map[uint64]string{rig.org: rand.Text(), uint64(org): rand.Text()}
+	for owner, key := range secrets {
+		ciphertext, err := testKeyring(t).Encrypt(key)
+		hotRequire(t, err)
+		mediaSQL(t, db, "UPDATE organizations SET notify_webhook_secret_enc=? WHERE id=?", ciphertext, owner)
+	}
 	cfg := depConfig{Dir: dir, Schema: g4One[string](t, db, "SELECT current_schema()"), Parent: os.Getpid()}
 	nodes := depNodes{depStart(t, cfg), depStart(t, cfg)}
 	if nodes[0].Backend == nodes[1].Backend || nodes[0].cmd.Process.Pid == nodes[1].cmd.Process.Pid {
 		t.Fatal("G4_ERROR expected independent gateway processes and database sessions")
 	}
 	makeCase := func(suffix string, owner g4Owner, foreign string) *g4Case {
-		f := &g4Fixture{name: "deps-" + name + "-" + suffix, point: "bound", base: base, blocked: make(chan struct{}), drained: make(chan struct{})}
+		f := &g4Fixture{name: "deps-" + name + "-" + suffix, point: "bound", base: base, hookSecret: secrets[owner.org], blocked: make(chan struct{}), drained: make(chan struct{})}
 		c := &g4Case{g4Fixture: f, db: db, owner: owner, foreign: foreign}
 		c.body = fmt.Sprintf(`{"model":"seedance-test","content":[{"type":"text","text":%q}],"callback_url":%q}`, c.name, base+"/hook/"+c.name)
 		return c
@@ -255,7 +304,8 @@ func depCases(t *testing.T, dir, name, base string) (depNodes, *g4Case, *g4Case)
 	return nodes, a, b
 }
 
-func depOutage(t *testing.T, name, pg string) {
+func depSetup(t *testing.T, name, pg string, o *depOrigin) (*redis.Client, *depLink, string, depNodes, *g4Case, *g4Case) {
+	t.Helper()
 	cli := testredis.Start(t)
 	if cli.Options().Network != "unix" {
 		t.Fatal("G4_ERROR require redis-server on a private socket")
@@ -264,20 +314,44 @@ func depOutage(t *testing.T, name, pg string) {
 	database := depProxy(t, filepath.Join(dir, depPGSocket), pg)
 	cache := depProxy(t, filepath.Join(dir, "redis.sock"), cli.Options().Addr)
 	link, reason := cache, "coordinator"
-	if name == "postgres" {
+	if strings.HasPrefix(name, "postgres") {
 		link, reason = database, "database"
 	}
-	o := &depOrigin{first: make(chan struct{}), release: make(chan struct{}), replied: make(chan bool, 1)}
 	up := httptest.NewServer(o)
 	t.Cleanup(up.Close)
 	nodes, a, b := depCases(t, dir, name, up.URL)
+	o.other = map[string]string{a.name: b.hookSecret, b.name: a.hookSecret}
+	return cli, link, reason, nodes, a, b
+}
+
+// Key usage reserves the same amount as the ledger hold before capture.
+// The posted balance stays at the synthetic opening credit until delivery.
+func depPending(t *testing.T, c *g4Case) {
+	t.Helper()
+	if !g4One[bool](t, c.db, `SELECT t.status='queued'
+        AND h.status=0 AND h.amount>0 AND h.captured_amount=0 AND a.held_amount=h.amount
+        AND t.hold_amount_usd=h.amount AND a.posted_balance=5000 AND k.used_amount=h.amount
+        AND NOT EXISTS(SELECT 1 FROM ledger_journal WHERE hold_id=h.id AND delta<0)
+        AND NOT EXISTS(SELECT 1 FROM task_events WHERE task_id=t.task_id AND kind='terminal')
+        FROM tasks t JOIN ledger_holds h ON h.id=t.hold_id JOIN ledger_accounts a ON a.id=h.account_id
+        JOIN api_keys k ON k.id=t.api_key_id WHERE t.task_id=? AND t.org_id=?`, c.id, c.owner.org) {
+		t.Fatal("G4_ERROR unexpected pending state, quota reservation or ledger balance")
+	}
+}
+
+func depOutage(t *testing.T, name, pg string) {
+	o := &depOrigin{first: make(chan struct{}), release: make(chan struct{}), replied: make(chan bool, 1), second: make(chan struct{}), advance: make(chan struct{})}
+	cli, link, reason, nodes, a, b := depSetup(t, name, pg, o)
 	db := a.db
+	advance := sync.OnceFunc(func() { close(o.advance) })
+	defer advance()
 	release := sync.OnceFunc(func() { close(o.release) })
 	defer release()
 	row := map[string]any{"name": name, "reason": reason}
 	row["initial"] = nodes.probe(t, "/readyz", 200, "")
 	o.active.Store(a.g4Fixture)
 	first := depAccept(t, a, nodes)
+	depPending(t, a)
 	pgBefore, redisBefore := depUsage(t, db, cli, 1)
 	pending := make(chan g4Response, 1)
 	go func() { pending <- nodes[0].request("POST", "/_g4/poll", "", "", "") }()
@@ -312,58 +386,97 @@ func depOutage(t *testing.T, name, pg string) {
 
 	a.changeClock(t, `UPDATE task_runs SET lease_until=clock_timestamp()-interval '1 second',next_due=clock_timestamp()
         WHERE task_id=? AND lease_owner<>'' AND lease_until>clock_timestamp()`)
-	nodes[1].step(t, "poll")
-	current := readRun(t, db, a.id)
-	if current.Phase != "running" || current.LeaseOwner != "" || current.LeaseEpoch != before.LeaseEpoch+1 || current.PollCount != 1 {
-		t.Fatalf("G4_ERROR stale takeover: phase=%s polls=%d", current.Phase, current.PollCount)
+	secondPoll := make(chan g4Response, 1)
+	go func() { secondPoll <- nodes[1].request("POST", "/_g4/poll", "", "", "") }()
+	g4Wait(t, o.second)
+	takeover := readRun(t, db, a.id)
+	if takeover.LeaseEpoch != before.LeaseEpoch+1 || takeover.LeaseOwner == "" || takeover.LeaseOwner == before.LeaseOwner ||
+		takeover.Revision != before.Revision || takeover.PollCount != before.PollCount || takeover.Phase != before.Phase {
+		t.Fatal("G4_ERROR takeover must change only the lease before new progress")
 	}
-	row["epoch_delta"] = current.LeaseEpoch - before.LeaseEpoch
+	row["epoch_delta"] = takeover.LeaseEpoch - before.LeaseEpoch
+	row["revision_delta"] = takeover.Revision - before.Revision
 	release()
 	(<-pending).check(t, 204)
-	if !<-o.replied || readRun(t, db, a.id) != current {
-		t.Fatal("G4_ERROR missing stale reply or stale mutation")
+	if !<-o.replied || readRun(t, db, a.id) != takeover {
+		t.Fatal("G4_ERROR missing stale reply or stale mutation before new worker commit")
 	}
-	stale := g4One[int](t, db, "SELECT count(*) FROM task_events WHERE task_id=? AND kind='terminal'", a.id)
-	if stale != 0 {
-		t.Fatal("G4_ERROR stale worker committed a terminal event")
+	depPending(t, a)
+	row["stale_writes"] = g4One[int](t, db, "SELECT count(*) FROM task_events WHERE task_id=? AND kind='terminal'", a.id)
+	advance()
+	(<-secondPoll).check(t, 204)
+	current := readRun(t, db, a.id)
+	if current.Phase != "running" || current.LeaseOwner != "" || current.LeaseEpoch != takeover.LeaseEpoch ||
+		current.Revision != takeover.Revision+1 || current.PollCount != 1 {
+		t.Fatal("G4_ERROR new worker did not commit one progress update")
 	}
-	row["stale_writes"] = stale
 	a.changeClock(t, "UPDATE task_runs SET next_due=clock_timestamp() WHERE task_id=? AND phase='running'")
 	resultA := depFinish(t, a, nodes)
+	committedA := a.evidence(t)
 	o.active.Store(b.g4Fixture)
 	reversed := depNodes{nodes[1], nodes[0]}
 	var second int
 	var resultB map[string]any
 	if name == "postgres" {
-		second, resultB = depReceipt(t, b, reversed, database, row)
+		second, resultB = depReceipt(t, b, reversed, link, row)
 	} else {
 		second = depAccept(t, b, reversed)
 		resultB = depFinish(t, b, reversed)
 	}
-	row["accepted"] = []int{first, second}
-	for _, key := range []string{"posts", "polls", "attempts", "downloads", "events", "hooks", "captures", "status", "artifact"} {
-		row[key] = []any{resultA[key], resultB[key]}
+	committedB := b.evidence(t)
+	nodes[0].step(t, "poll")
+	nodes[1].step(t, "deliver")
+	if a.evidence(t) != committedA || b.evidence(t) != committedB {
+		t.Fatal("G4_ERROR final task evidence changed")
 	}
-	row["event_hashes"] = []any{resultA["event_hash"], resultB["event_hash"]}
+	row["accepted"] = []int{first, second}
 	pgFinal, redisFinal := depUsage(t, db, cli, 2)
 	row["pg_usage"] = []int{pgBefore, pgAfter, pgFinal}
 	row["redis_usage"] = []int{redisBefore, redisAfter, redisFinal}
-	depDrained(t, db, cli, row)
+	depReport(t, a, cli, o, row, restored, resultA, resultB)
+}
+
+// Re-read all attempts after the final delivery. A later request must not
+// change an earlier successful task's effect, ledger or notification state.
+func depReport(t *testing.T, a *g4Case, cli *redis.Client, o *depOrigin, row map[string]any, restored time.Time, results ...map[string]any) {
+	t.Helper()
+	for _, result := range results {
+		if result["effect"] != "accepted" || result["posts"] != 1 {
+			t.Fatal("G4_ERROR wrong creation effect or request count")
+		}
+	}
+	for _, key := range []string{"posts", "polls", "attempts", "downloads", "events", "hooks", "captures", "status", "artifact", "effect", "event_hash"} {
+		values := make([]any, len(results))
+		for i, result := range results {
+			values[i] = result[key]
+		}
+		if key == "event_hash" {
+			key = "event_hashes"
+		}
+		row[key] = values
+	}
+	depDrained(t, a.db, cli, o, row, len(results))
 	row["recovery_ms"] = time.Since(restored).Milliseconds()
 	data, err := json.Marshal(row)
 	hotRequire(t, err)
 	t.Logf("G4_DEP %s", data)
 }
 
-func depDrained(t *testing.T, db *gorm.DB, cli *redis.Client, row map[string]any) {
+func depDrained(t *testing.T, db *gorm.DB, cli *redis.Client, o *depOrigin, row map[string]any, want int) {
 	t.Helper()
+	rejected := o.rejected.Load()
+	if int(rejected) != want {
+		t.Fatal("G4_ERROR missing foreign signature rejection")
+	}
+	row["wrong_signatures_rejected"] = rejected
 	backlog := g4One[int](t, db, `SELECT
         (SELECT count(*) FROM task_runs WHERE phase<>'terminal' OR lease_until IS NOT NULL)
         +(SELECT count(*) FROM task_deliveries WHERE status NOT IN ('acknowledged','skipped') OR lease_until IS NOT NULL)
         +(SELECT count(*) FROM ledger_holds WHERE status=0)`)
-	if !g4One[bool](t, db, `SELECT (SELECT count(*) FROM tasks)=2 AND (SELECT count(*) FROM task_runs)=2
-        AND (SELECT count(*) FROM ledger_holds)=2 AND (SELECT count(*) FROM task_steps)=2
-        AND (SELECT count(*) FROM invocation_attempts)=2 AND (SELECT count(*) FROM logs)=2`) {
+	if !g4One[bool](t, db, `SELECT (SELECT count(*) FROM tasks)=? AND (SELECT count(*) FROM task_runs)=?
+        AND (SELECT count(*) FROM ledger_holds)=? AND (SELECT count(*) FROM task_steps)=?
+        AND (SELECT count(*) FROM invocation_attempts)=? AND (SELECT count(*) FROM logs)=?
+        AND NOT EXISTS(SELECT 1 FROM invocation_attempts WHERE effect IS DISTINCT FROM 'accepted')`, want, want, want, want, want, want) {
 		t.Fatal("G4_ERROR orphaned tasks, holds or attempts")
 	}
 	keys, err := cli.Keys(t.Context(), hotPrefix+"*").Result()
@@ -374,7 +487,9 @@ func depDrained(t *testing.T, db *gorm.DB, cli *redis.Client, row map[string]any
 		hotRequire(t, err)
 		leases += n
 	}
-	if backlog != 0 || leases != 0 {
+	vendorPending := g4One[int](t, db, "SELECT count(*) FROM task_vendor_events WHERE disposition IS NULL OR disposition NOT IN ('late','applied')")
+	row["vendor_pending"] = vendorPending
+	if backlog != 0 || leases != 0 || vendorPending != 0 {
 		t.Fatal("G4_ERROR unexpected backlog or live leases")
 	}
 	row["leases"], row["backlog"] = leases, backlog

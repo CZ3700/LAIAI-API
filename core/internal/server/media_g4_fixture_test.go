@@ -22,6 +22,7 @@ const g4HookSecret = "synthetic-g4-hook"
 
 type g4Fixture struct {
 	name, point, base string
+	hookSecret        string
 	blocked, drained  chan struct{}
 
 	mu                               sync.Mutex
@@ -59,7 +60,11 @@ func (f *g4Fixture) webhook(req *http.Request, raw []byte) {
 		Result     string `json:"result_url"`
 	}
 	stamp := req.Header.Get("X-LAIAI-Timestamp")
-	mac := hmac.New(sha256.New, []byte(g4HookSecret))
+	key := f.hookSecret
+	if key == "" {
+		key = g4HookSecret
+	}
+	mac := hmac.New(sha256.New, []byte(key))
 	mac.Write([]byte(stamp + "."))
 	mac.Write(raw)
 	expected := "t=" + stamp + ",v1=" + hex.EncodeToString(mac.Sum(nil))
