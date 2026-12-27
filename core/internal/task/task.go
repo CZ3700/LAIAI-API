@@ -143,6 +143,7 @@ const (
 
 // Service：任务编排服务。M1 驻 core 进程，与 relay 同享 DB/Keyring。
 type Service struct {
+	Extensions          *relay.ExtensionStore
 	DB             *gorm.DB
 	Keyring        *crypto.Keyring
 	Client         *http.Client
@@ -194,10 +195,11 @@ func (s *Service) emitNotify(t *Task, event string) {
 
 func NewService(db *gorm.DB, kr *crypto.Keyring, log *slog.Logger) *Service {
 	return &Service{
-		DB:          db,
-		Keyring:     kr,
-		Client:      relay.NewUpstreamClient(2 * time.Minute),
-		Log:         log,
+		Extensions:          relay.NewExtensionStore(db),
+		DB:                  db,
+		Keyring:             kr,
+		Client:              relay.NewUpstreamClient(2 * time.Minute),
+		Log:                 log,
 		Now:                 time.Now,
 		TaskTimeout:         defaultTaskTimeout,
 		CallbackBindTimeout: defaultCallbackBindTimeout,
@@ -324,11 +326,11 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		}
 	}
 	fwd := s.resolveTaskForwardForChannel(ctx, ch, in.Model, reqPath)
-	ad, err := adaptorForTask(ch.Provider, fwd)
+	taskID := idgen.NewTaskLogID()
+	ad, err := s.taskAdaptor(ctx, ch, fwd, in.OrgID, in.APIKeyID, in.Model, taskID, false)
 	if err != nil {
 		return nil, err
 	}
-	taskID := idgen.NewTaskLogID()
 	_, isVolc := ad.(volcengineTask)
 	effectiveSID := clientSID
 	autoSID := false
@@ -347,20 +349,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	}
 
 	// 选 key（0034 Multi-key）：若 draft_task_id 钉住了 CredentialID 则优先复用，保证同账号可查到样片。
-	var (
-		credID  uint64
-		credEnc string
-		credOK  bool
-	)
-	if in.PinCredentialID != 0 {
-		credEnc, credOK = relay.CredentialByID(s.DB, in.PinCredentialID)
-		if credOK {
-			credID = in.PinCredentialID
-		}
-	}
-	if !credOK {
-		credID, credEnc, credOK = relay.SelectCredential(s.DB, ch)
-	}
+	credID, credEnc, credOK := s.credentialForDispatch(ctx, ch, in.OrgID, in.PinCredentialID, in.Model)
 	if !credOK {
 		return nil, fmt.Errorf("task: channel has no usable credential")
 	}
@@ -513,7 +502,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 			if in.PinChannelID != 0 {
 				break // 钉渠道（MJ 引用类动作）：换渠道无意义——目标网关不持有该任务
 			}
-			next, nextAd, nextFwd, nextCred, nextBRule, ok := s.nextSubmitCandidate(ctx, routeKey, in.Model, reqPath, attempt, tried, failedSubs, t, binding)
+			next, nextAd, nextFwd, nextCred, nextEnc, nextBRule, ok := s.nextSubmitCandidate(ctx, routeKey, in.Model, reqPath, attempt, tried, failedSubs, t, binding)
 			if !ok {
 				break // 无更多可用候选（或任务已被并发结算）
 			}
@@ -536,7 +525,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 				lastErr = acErr
 				continue
 			}
-			ch, ad, fwd, credential = next, nextAd, nextFwd, nextCred
+			ch, ad, fwd, credential, credEnc = next, nextAd, nextFwd, nextCred, nextEnc
 			currentConvertedIn = candIn
 			assetConvertDetail = candDetail
 			if effectiveSID == "" && len(s.CallbackSecret) > 0 {
@@ -591,10 +580,22 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		if err != nil {
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			lastErr = err
+			if disablesCreateReplay(ad) {
+				break
+			}
 			continue // 构建失败：换渠道（不同 provider 构建路径不同）
 		}
-		resp, err := s.Client.Do(upReq)
+		if s.validateDispatchCredential(ctx, ch, t.OrgID, t.CredentialID, t.Model, credEnc) != nil {
+			lastErr = relay.ErrCredentialUnavailable
+			break
+		}
+		resp, err := s.adapterClient(ad).Do(upReq)
+		s.recordCredentialResponse(ctx, ch, t.CredentialID, t.Model, credEnc, resp)
 		if err != nil {
+			if disablesCreateReplay(ad) {
+				s.markAwaitingCallbackBind(t, "adapter_submit_unknown")
+				return t, nil
+			}
 			if attemptIsVolc && sysCB != "" {
 				if amb, ambReason := isAmbiguousArkSubmitErr(err, nil); amb {
 					s.markAwaitingCallbackBind(t, ambReason)
@@ -616,6 +617,10 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 				// 日志/invocation 用合成摘要（红线 7）。确定性客户端错误，换渠道无意义。
 				s.settleFailure(t, "submit rejected: "+rej.Message, true)
 				return nil, err
+			}
+			if disablesCreateReplay(ad) {
+				s.markAwaitingCallbackBind(t, "adapter_submit_unknown")
+				return t, nil
 			}
 			if attemptIsVolc && sysCB != "" {
 				if amb, ambReason := isAmbiguousArkSubmitErr(nil, err); amb {
@@ -902,19 +907,19 @@ func (s *Service) nextSubmitCandidate(
 	tried, failedSubs map[uint64]bool,
 	t *Task,
 	binding *pricing.ModelRuleBinding,
-) (*relay.Channel, Adaptor, *forward.ResolvedForward, string, *pricing.BillingRule, bool) {
+) (*relay.Channel, Adaptor, *forward.ResolvedForward, string, string, *pricing.BillingRule, bool) {
 	for {
 		ch, err := s.pickTaskChannel(ctx, routeKey, model, attempt, tried, failedSubs)
 		if err != nil {
-			return nil, nil, nil, "", nil, false // 无更多渠道
+			return nil, nil, nil, "", "", nil, false // 无更多渠道
 		}
 		nextFwd := s.resolveTaskForwardForChannel(ctx, ch, model, reqPath)
-		ad, err := adaptorForTask(ch.Provider, nextFwd)
+		ad, err := s.taskAdaptor(ctx, ch, nextFwd, t.OrgID, t.APIKeyID, t.Model, t.TaskID, false)
 		if err != nil {
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			continue
 		}
-		credID, credEnc, credOK := relay.SelectCredential(s.DB, ch)
+		credID, credEnc, credOK := s.credentialForDispatch(ctx, ch, t.OrgID, 0, t.Model)
 		if !credOK {
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			continue
@@ -927,12 +932,12 @@ func (s *Service) nextSubmitCandidate(
 		_, nextBRule := s.resolveTaskBillingRuleForChannel(ctx, ch, model)
 		switch s.repinTask(t, ch, credID, nextFwd, nextBRule, binding) {
 		case repinOK:
-			return ch, ad, nextFwd, credential, nextBRule, true
+			return ch, ad, nextFwd, credential, credEnc, nextBRule, true
 		case repinChannelFull:
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			continue
 		default: // repinTaskGone：任务已被并发结算（如超时清扫）——停止重试
-			return nil, nil, nil, "", nil, false
+			return nil, nil, nil, "", "", nil, false
 		}
 	}
 }
@@ -1153,18 +1158,12 @@ func (s *Service) pollOne(ctx context.Context, t *Task) {
 		s.pollCascadeTask(ctx, t, ch, fwd, meta)
 		return
 	}
-	ad, err := adaptorForTask(t.Provider, fwd)
+	ad, err := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.Model, t.TaskID, true)
 	if err != nil {
 		s.Log.Error("task adaptor missing", "task", t.TaskID, "provider", t.Provider)
 		return
 	}
-	// 轮询固定用提交时选定的 key（0035，对抗 review）：多 key 渠道下提交/轮询 key 不一致会
-	// 让上游查不到任务。按 credential_id 取那把 key（即使后来被禁也用它查在途任务，不孤儿化）；
-	// credID=0（legacy 单 key）回退 channels.credential_enc。
-	credEnc, credOK := ch.CredentialEnc, ch.CredentialEnc != ""
-	if t.CredentialID != 0 {
-		credEnc, credOK = relay.CredentialByID(s.DB, t.CredentialID)
-	}
+	activeID, credEnc, credOK := s.credentialForContinuation(ctx, ch, t.OrgID, t.CredentialID, t.Model)
 	if !credOK {
 		s.Log.Error("task channel has no usable credential", "task", t.TaskID)
 		return
@@ -1178,7 +1177,11 @@ func (s *Service) pollOne(ctx context.Context, t *Task) {
 	if err != nil {
 		return
 	}
-	resp, err := s.Client.Do(upReq)
+	if s.validateDispatchCredential(ctx, ch, t.OrgID, activeID, t.Model, credEnc) != nil {
+		return
+	}
+	resp, err := s.adapterClient(ad).Do(upReq)
+	s.recordCredentialResponse(ctx, ch, activeID, t.Model, credEnc, resp)
 	if err != nil {
 		s.Log.Warn("task upstream query unreachable", "task", t.TaskID, "err", err)
 		return // 下轮重试
@@ -1688,4 +1691,16 @@ func (s *Service) sendUpstreamCancel(ctx context.Context, t *Task, cancelPath, a
 		return fmt.Errorf("upstream cancel returned HTTP %d", resp.StatusCode)
 	}
 	return nil
+}
+
+func disablesCreateReplay(ad Adaptor) bool {
+	gate, ok := ad.(interface{ DisableCreateReplay() bool })
+	return ok && gate.DisableCreateReplay()
+}
+
+func (s *Service) adapterClient(ad Adaptor) *http.Client {
+	if a, ok := ad.(interface{ AdapterClient() *http.Client }); ok {
+		return a.AdapterClient()
+	}
+	return s.Client
 }

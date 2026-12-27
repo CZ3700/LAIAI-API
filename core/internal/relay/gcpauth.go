@@ -6,10 +6,10 @@ package relay
 // 流程（Google 服务账号 JWT-bearer 授权，标准算法）：
 //   SA JSON（client_email + RSA private_key）→ 签一个 RS256 JWT assertion
 //   → POST token_uri（grant_type=jwt-bearer）→ 拿短期 access_token（默认 1h）
-//   → Bearer 调 Vertex。access_token 按 SA 缓存，提前 60s 过期，避免每请求换 token。
+//   → Bearer 调 Vertex。access_token 按 SA 缓存，按有效期比例提前刷新，避免每请求换 token。
 //
 // 安全：private_key 是敏感凭证——只在内存签名，绝不入日志/错误消息；缓存 key 用
-// client_email+project（非 secret）；缓存的 access_token 短期、仅内存（与其它 provider 凭证同）。
+// 账户、项目、令牌端点与密钥摘要；缓存的 access_token 短期、仅内存（与其它 provider 凭证同）。
 
 import (
 	"context"
@@ -28,6 +28,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 const gcpDefaultTokenURI = "https://oauth2.googleapis.com/token"
@@ -58,12 +60,14 @@ func parseGCPServiceAccount(saJSON string) (*gcpServiceAccount, error) {
 }
 
 type gcpCachedToken struct {
-	token  string
-	expiry time.Time
+	token   string
+	expiry  time.Time
+	refresh time.Time
 }
 
 var (
 	gcpTokenMu    sync.Mutex
+	gcpFlights    singleflight.Group
 	gcpTokenCache = map[string]gcpCachedToken{}
 	// token_uri 由 admin 凭证提供，信任级别与渠道 base_url 同类，走裸 client。
 	// ⚠️ 若未来把 vertex 加进 BYOK 白名单（byok.go），此处必须换 NewGuardedClient
@@ -73,18 +77,46 @@ var (
 
 // gcpAccessToken 用 SA 换 access token（带缓存）。now 便于测试注入；生产传 time.Now()。
 func gcpAccessToken(ctx context.Context, sa *gcpServiceAccount, now time.Time) (string, error) {
-	cacheKey := sa.ClientEmail + "|" + sa.ProjectID
-	gcpTokenMu.Lock()
-	if c, ok := gcpTokenCache[cacheKey]; ok && now.Before(c.expiry) {
-		tok := c.token
-		gcpTokenMu.Unlock()
-		return tok, nil
+	if token, managed, err := managedVertexToken(ctx, sa); err != nil || managed {
+		return token, err
 	}
-	gcpTokenMu.Unlock()
-
-	assertion, err := signGCPJWT(sa, now)
+	cacheKey := fmt.Sprintf("%x", sha256.Sum256([]byte(sa.ClientEmail+"|"+sa.ProjectID+"|"+sa.TokenURI+"|"+sa.PrivateKey)))
+	started := time.Now()
+	result, err, _ := gcpFlights.Do(cacheKey, func() (any, error) {
+		gcpTokenMu.Lock()
+		prior, ok := gcpTokenCache[cacheKey]
+		gcpTokenMu.Unlock()
+		if ok && now.Before(prior.expiry) && now.Before(prior.refresh) {
+			return prior, nil
+		}
+		token, ttl, err := exchangeGCPToken(ctx, sa, now)
+		if err != nil {
+			if ok && now.Before(prior.expiry) {
+				return prior, nil
+			}
+			return nil, err
+		}
+		expiry := now.Add(time.Duration(ttl) * time.Second)
+		fresh := gcpCachedToken{token: token, expiry: expiry, refresh: time.Unix(refreshAt(now.Unix(), ttl, cacheKey), 0)}
+		gcpTokenMu.Lock()
+		gcpTokenCache[cacheKey] = fresh
+		gcpTokenMu.Unlock()
+		return fresh, nil
+	})
 	if err != nil {
 		return "", err
+	}
+	cached := result.(gcpCachedToken)
+	if !now.Add(time.Since(started)).Before(cached.expiry) {
+		return "", ErrCredentialUnavailable
+	}
+	return cached.token, nil
+}
+
+func exchangeGCPToken(ctx context.Context, sa *gcpServiceAccount, now time.Time) (string, int64, error) {
+	assertion, err := signGCPJWT(sa, now)
+	if err != nil {
+		return "", 0, ErrCredentialUnavailable
 	}
 	form := url.Values{
 		"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
@@ -92,37 +124,33 @@ func gcpAccessToken(ctx context.Context, sa *gcpServiceAccount, now time.Time) (
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, sa.TokenURI, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", err
+		return "", 0, ErrCredentialUnavailable
 	}
 	httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := gcpTokenHTTPClient.Do(httpReq)
 	if err != nil {
-		return "", fmt.Errorf("vertex: token 换取失败: %w", err)
+		return "", 0, ErrCredentialUnavailable
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	if err != nil || len(respBody) > 1<<20 {
+		return "", 0, ErrCredentialUnavailable
+	}
 	if resp.StatusCode != http.StatusOK {
-		// Google 的错误体不含我方凭证，可安全带出（截断防日志膨胀）
-		return "", fmt.Errorf("vertex: token 换取 HTTP %d: %s", resp.StatusCode, gcpTruncate(string(respBody), 200))
+		// Do not echo identity-provider payloads, assertions or request URLs.
+		return "", 0, fmt.Errorf("vertex: token exchange HTTP %d", resp.StatusCode)
 	}
 	var tr struct {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int64  `json:"expires_in"`
 	}
 	if err := json.Unmarshal(respBody, &tr); err != nil || tr.AccessToken == "" {
-		return "", fmt.Errorf("vertex: token 响应无 access_token")
+		return "", 0, ErrCredentialUnavailable
 	}
-	ttl := tr.ExpiresIn
-	if ttl <= 60 { // ≤60 会因提前 60s 过期缓存出生即死；Google 恒回 3600，异常值按默认处理
-		ttl = 3600
+	if tr.ExpiresIn <= 0 || tr.ExpiresIn > 86400 || len(tr.AccessToken) > 16384 || strings.ContainsAny(tr.AccessToken, "\r\n") {
+		return "", 0, ErrCredentialUnavailable
 	}
-	gcpTokenMu.Lock()
-	gcpTokenCache[cacheKey] = gcpCachedToken{
-		token:  tr.AccessToken,
-		expiry: now.Add(time.Duration(ttl-60) * time.Second), // 提前 60s 过期，留时钟裕度
-	}
-	gcpTokenMu.Unlock()
-	return tr.AccessToken, nil
+	return tr.AccessToken, tr.ExpiresIn, nil
 }
 
 // signGCPJWT 构造并 RS256 签名 JWT assertion（iss=SA 邮箱，scope=cloud-platform，aud=token_uri）。

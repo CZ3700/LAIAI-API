@@ -308,7 +308,7 @@ func (s *Service) HandleContent(c *gin.Context) {
 	if t.ChannelConfigID != 0 {
 		relay.HydrateChannelConfig(s.DB, ch, t.ChannelConfigID)
 	}
-	ad, err := adaptorFor(t.Provider)
+	ad, err := s.taskAdaptor(c.Request.Context(), ch, nil, t.OrgID, t.APIKeyID, t.Model, t.TaskID, true)
 	if err != nil {
 		taskErr(c, http.StatusBadGateway, "provider unavailable")
 		return
@@ -318,12 +318,8 @@ func (s *Service) HandleContent(c *gin.Context) {
 		taskErr(c, http.StatusNotFound, "no proxied content for this task")
 		return
 	}
-	// 凭证：任务钉住的 key（与轮询同口径，0035）
-	credEnc, credOK := ch.CredentialEnc, ch.CredentialEnc != ""
-	if t.CredentialID != 0 {
-		credEnc, credOK = relay.CredentialByID(s.DB, t.CredentialID)
-	}
-	if !credOK {
+	activeID, credEnc, credOK := s.credentialForContinuation(c.Request.Context(), ch, t.OrgID, t.CredentialID, t.Model)
+	if !credOK || s.validateDispatchCredential(c.Request.Context(), ch, t.OrgID, activeID, t.Model, credEnc) != nil {
 		taskErr(c, http.StatusBadGateway, "channel credential unavailable")
 		return
 	}

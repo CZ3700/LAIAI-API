@@ -165,18 +165,18 @@ func adapterForChannel(ch *Channel) adapter {
 	case ConverterToOpenAIResp:
 		return openaiResponsesAdapter{}
 	default:
-		return adapterFor(ch.Provider) // 未知 converter：保守回退 provider（admin 写入已校验）
+		return unavailableAdapter{}
 	}
 }
 
 // adapterFor 按渠道 provider 选择适配器：先查档案注册表（providers.go）的 Adapter 字段，
-// 未登记的 provider 按 OpenAI 兼容处理（自建/聚合上游大多说 OpenAI 方言）。
+// 未登记的 provider 必须有显式协议或经过验签的扩展。
 func adapterFor(provider string) adapter {
-	name := provider
-	if p, ok := ProfileFor(provider); ok {
-		name = p.Adapter
+	p, ok := ProfileFor(provider)
+	if !ok {
+		return unavailableAdapter{}
 	}
-	switch name {
+	switch p.Adapter {
 	case "anthropic":
 		return anthropicAdapter{}
 	case "gemini":

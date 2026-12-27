@@ -140,8 +140,8 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		relayErr(c, http.StatusServiceUnavailable, "no upstream available for this model")
 		return
 	}
-	credID, credEnc, ok := r.selectCredential(ch)
-	if !ok {
+	credID, credEnc, _, ok := r.dispatchCredential(c.Request.Context(), ch, key.OrgID, 0, model)
+	if !ok || usesExtension(ch) || ValidateDispatchCredential(c.Request.Context(), r.DB, ch, key.OrgID, credID, model, credEnc) != nil {
 		relayErr(c, http.StatusServiceUnavailable, "upstream configuration error")
 		return
 	}

@@ -106,9 +106,13 @@ var providerProfiles = map[string]providerProfile{
 	"oneapi": {DisplayName: "One/New API 上游", DefaultBaseURL: "", Adapter: "openai", Notes: "级联另一套 OpenAI 兼容网关，base_url 必填"},
 }
 
-// ProfileFor 返回厂商档案；未登记的 provider 按 OpenAI 兼容裸档案处理
-// （自建/聚合上游大多说 OpenAI 方言，base_url 必填即可工作）。
+// ProfileFor 返回内置只读档案。未登记渠道必须声明兼容协议或绑定已审核扩展。
 func ProfileFor(provider string) (providerProfile, bool) {
+	// Legacy explicit compatibility aliases require a caller-supplied base.
+	switch provider {
+	case "openai_compat", "openai_compatible", "openai-compatible", "兼容":
+		return providerProfile{DisplayName: "OpenAI compatible", Adapter: "openai"}, true
+	}
 	p, ok := providerProfiles[provider]
 	return p, ok
 }

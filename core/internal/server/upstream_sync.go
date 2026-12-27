@@ -426,14 +426,26 @@ func (s *Server) v1FetchChannelConfigUpstreamGroups(c *gin.Context) {
 			if baseURL == "" {
 				baseURL = row.BaseURL
 			}
-			if apiKey == "" || isMaskedSecret(apiKey) {
-				apiKey = s.decryptConfigSecret(row.APIKeyEnc)
+			useStoredToken := tok == "" || isMaskedSecret(tok)
+			useStoredKey := apiKey == "" || isMaskedSecret(apiKey)
+			if (useStoredToken && row.UpstreamAccessTokenEnc != "" || useStoredKey && row.APIKeyEnc != "") &&
+				NormalizeNewAPIOrigin(baseURL) != NormalizeNewAPIOrigin(row.BaseURL) {
+				fail(c, http.StatusBadRequest, "stored credentials are bound to the configured origin")
+				return
 			}
 			if uid == "" {
 				uid = row.UpstreamUserID
 			}
-			if tok == "" || isMaskedSecret(tok) {
+			if useStoredToken {
 				tok = s.decryptConfigSecret(row.UpstreamAccessTokenEnc)
+			}
+			if useStoredKey {
+				var ok bool
+				apiKey, ok = s.groupAPIKey(c.Request.Context(), row, tok)
+				if !ok {
+					fail(c, http.StatusConflict, "use a separate group access token")
+					return
+				}
 			}
 		}
 	}
@@ -501,8 +513,11 @@ func (s *Server) syncSingleChannelConfigRate(ctx context.Context, id uint64, tri
 		return &row, &logEntry, errors.New(errMsg)
 	}
 
-	apiKey := s.decryptConfigSecret(row.APIKeyEnc)
 	accessTok := s.decryptConfigSecret(row.UpstreamAccessTokenEnc)
+	apiKey, ok := s.groupAPIKey(ctx, row, accessTok)
+	if !ok {
+		return recordFailure("use a separate group access token")
+	}
 	groups, err := s.FetchNewAPIGroups(ctx, row.BaseURL, apiKey, row.UpstreamUserID, accessTok)
 	if err != nil {
 		return recordFailure(err.Error())

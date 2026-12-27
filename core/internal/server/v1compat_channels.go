@@ -397,6 +397,10 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 	baseURL := strings.TrimSpace(req.BaseURL)
 	apiKey := strings.TrimSpace(req.APIKey)
 	primary, subs := s.resolveV1SubChannels(req.PresetID, req.Config)
+	if !unmanagedChannelTargets(s.db.WithContext(c.Request.Context()), primary, subs) {
+		fail(c, http.StatusConflict, "managed credential cannot be copied")
+		return
+	}
 
 	var credEnc string
 	if primary != nil {
@@ -546,7 +550,7 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		return
 	}
 	var ch relay.Channel
-	if err := s.db.WithContext(c.Request.Context()).Where("id = ?", id).First(&ch).Error; err != nil {
+	if err := s.db.WithContext(c.Request.Context()).Where("id = ? AND owner_org_id = 0", id).First(&ch).Error; err != nil {
 		fail(c, http.StatusNotFound, "channel not found")
 		return
 	}
@@ -578,6 +582,7 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		return
 	}
 
+	unmanaged := s.credentialLeases.AllowsUnmanagedAccess(c.Request.Context(), id, 0)
 	updates := map[string]any{}
 	if req.Name != nil {
 		updates["name"] = strings.TrimSpace(*req.Name)
@@ -590,6 +595,10 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		updates["base_url"] = strings.TrimSpace(*req.BaseURL)
 	}
 	if req.APIKey != nil && strings.TrimSpace(*req.APIKey) != "" && !strings.HasPrefix(*req.APIKey, "••••") {
+		if !unmanaged {
+			fail(c, http.StatusConflict, "use credential rotation")
+			return
+		}
 		if s.keyring == nil {
 			fail(c, http.StatusServiceUnavailable, "keyring unavailable")
 			return
@@ -773,7 +782,8 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 	}
 	s.invalidateSettingsCache()
 	primary, subs := s.resolveV1SubChannels(meta.PresetID, meta.Config)
-	if len(subs) > 0 {
+	unmanaged = unmanaged && unmanagedChannelTargets(s.db.WithContext(ctx), primary, subs)
+	if unmanaged && len(subs) > 0 {
 		s.syncChannelSubCredentials(ctx, id, subs)
 	}
 	if primary != nil {
@@ -782,7 +792,7 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		if primary.BaseURL != "" && (isDirectPreset || req.BaseURL == nil || strings.TrimSpace(*req.BaseURL) == "") {
 			subUp["base_url"] = primary.BaseURL
 		}
-		if primary.APIKeyEnc != "" && (isDirectPreset || req.APIKey == nil || strings.TrimSpace(*req.APIKey) == "" || strings.HasPrefix(strings.TrimSpace(*req.APIKey), "••••")) {
+		if unmanaged && primary.APIKeyEnc != "" && (isDirectPreset || req.APIKey == nil || strings.TrimSpace(*req.APIKey) == "" || strings.HasPrefix(strings.TrimSpace(*req.APIKey), "••••")) {
 			subUp["credential_enc"] = primary.APIKeyEnc
 		}
 		if primary.ProviderType != "" && (isDirectPreset || meta.RawProviderType == "" || meta.RawProviderType == "high_availability_group") {
@@ -793,7 +803,7 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		}
 	}
 
-	_ = s.db.WithContext(ctx).Where("id = ?", id).First(&ch).Error
+	_ = s.db.WithContext(ctx).Where("id = ? AND owner_org_id = 0", id).First(&ch).Error
 	s.invalidateSettingsCache()
 	s.invalidateCache(relay.KindChannel, "")
 	s.invalidateCache(relay.KindForwardRule, "")
@@ -834,6 +844,13 @@ func (s *Server) v1DeleteChannel(c *gin.Context) {
 		return
 	}
 	if err := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		var ch relay.Channel
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").Where("id = ? AND owner_org_id = 0", id).Take(&ch).Error; err != nil {
+			return err
+		}
+		if err := relay.EraseCredentialLeases(tx, relay.CredentialTarget{ChannelID: id}); err != nil {
+			return err
+		}
 		if err := tx.Where("channel_id = ?", id).Delete(&relay.ChannelCredential{}).Error; err != nil {
 			return err
 		}
@@ -846,7 +863,7 @@ func (s *Server) v1DeleteChannel(c *gin.Context) {
 		if err := tx.Where("channel_id = ?", id).Delete(&ChannelSubTargetRow{}).Error; err != nil && !isMissingSchemaErr(err) {
 			return err
 		}
-		if err := tx.Delete(&relay.Channel{}, id).Error; err != nil {
+		if err := tx.Where("owner_org_id = 0").Delete(&relay.Channel{}, id).Error; err != nil {
 			return err
 		}
 		return updateSettingJSON(tx, v1SettingChannelMeta, map[uint64]v1ChannelMeta{}, func(m *map[uint64]v1ChannelMeta) error {
@@ -854,6 +871,10 @@ func (s *Server) v1DeleteChannel(c *gin.Context) {
 			return nil
 		})
 	}); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			fail(c, http.StatusNotFound, "channel not found")
+			return
+		}
 		s.Log().Error("delete channel", "channel", id, "err", err)
 		fail(c, http.StatusInternalServerError, "delete channel failed")
 		return
@@ -1342,6 +1363,10 @@ func (s *Server) v1UpdateChannelConfig(c *gin.Context) {
 			}
 		}
 	}
+	if _, changed := updates["api_key_enc"]; changed && !s.credentialLeases.AllowsUnmanagedAccess(ctx, 0, id) {
+		fail(c, http.StatusConflict, "use credential rotation")
+		return
+	}
 	if err := s.db.WithContext(ctx).Model(&row).Updates(updates).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "update channel config failed")
 		return
@@ -1398,9 +1423,11 @@ func (s *Server) syncBoundChannelsFromConfig(ctx context.Context, row channelCon
 		if len(idSet) > 0 {
 			ids := make([]uint64, 0, len(idSet))
 			for cid := range idSet {
-				ids = append(ids, cid)
+				if s.credentialLeases.AllowsUnmanagedAccess(ctx, cid, row.ID) {
+					ids = append(ids, cid)
+				}
 			}
-			_ = s.db.WithContext(ctx).Model(&relay.Channel{}).Where("id IN ?", ids).Updates(updates).Error
+			_ = s.db.WithContext(ctx).Model(&relay.Channel{}).Where("owner_org_id = 0 AND id IN ?", ids).Updates(updates).Error
 		}
 	}
 	s.invalidateCache(relay.KindChannel, "")
@@ -1412,13 +1439,25 @@ func (s *Server) v1DeleteChannelConfig(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	res := s.db.WithContext(ctx).Delete(&channelConfigRow{}, id)
-	if res.Error != nil {
-		fail(c, http.StatusInternalServerError, "delete channel config failed")
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := relay.EraseCredentialLeases(tx, relay.CredentialTarget{ConfigID: id}); err != nil {
+			return err
+		}
+		res := tx.Delete(&channelConfigRow{}, id)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		fail(c, http.StatusNotFound, "channel config not found")
 		return
 	}
-	if res.RowsAffected == 0 {
-		fail(c, http.StatusNotFound, "channel config not found")
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "delete channel config failed")
 		return
 	}
 	_ = s.db.WithContext(ctx).Where("config_id = ?", id).Delete(&channelConfigSyncLogRow{}).Error

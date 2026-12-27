@@ -18,6 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/relay"
+	"gorm.io/gorm"
 )
 
 const byokMaxChannels = 10
@@ -180,7 +181,12 @@ func (s *Server) deleteByokChannel(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := s.db.Where("id = ? AND owner_org_id = ?", ch.ID, orgID).Delete(&relay.Channel{}).Error; err != nil {
+	if err := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("id = ? AND owner_org_id = ?", ch.ID, orgID).Delete(&relay.Channel{}).Error; err != nil {
+			return err
+		}
+		return relay.EraseCredentialLeases(tx, relay.CredentialTarget{ChannelID: ch.ID, OwnerOrgID: orgID})
+	}); err != nil {
 		fail(c, http.StatusInternalServerError, "delete failed")
 		return
 	}

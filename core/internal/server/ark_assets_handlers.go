@@ -625,6 +625,10 @@ func (s *Server) buildUpstreamAssetInvoker(
 		fail(c, http.StatusBadRequest, "绑定关联的上游渠道配置不存在")
 		return nil, nil, false
 	}
+	if !s.credentialLeases.AllowsUnmanagedAccess(c.Request.Context(), 0, binding.ChannelConfigID) {
+		fail(c, http.StatusConflict, "managed credentials require an authorized dispatch")
+		return nil, nil, false
+	}
 	bearerKey := cfgRow.APIKeyEnc
 	if s.keyring != nil && strings.HasPrefix(bearerKey, "enc:v1:") {
 		dec, derr := s.keyring.Decrypt(bearerKey)

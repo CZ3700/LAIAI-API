@@ -74,7 +74,13 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		if ch.SelectedGroup != "" {
 			inv.GroupName = ch.SelectedGroup
 		}
-		credID, credEnc, prePlain, credOK := r.selectCredentialResolved(ch) // 选 key（0034 Multi-key）
+		if usesExtension(ch) {
+			r.release(o.hold.ID)
+			finish(invocation.StatusUpstreamError, http.StatusBadRequest, "unsupported adapter operation")
+			relayErr(c, http.StatusBadRequest, "unsupported adapter operation")
+			return nil, nil, true
+		}
+		credID, credEnc, prePlain, credOK := r.dispatchCredential(c.Request.Context(), ch, o.key.OrgID, 0, o.model) // 选 key（0034 Multi-key）
 		if !credOK {
 			r.Log.Error("channel has no usable credential", "channel", ch.ID)
 			MarkAttemptFailed(ch, exclude, failedSubs)
@@ -107,7 +113,10 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			relayErr(c, http.StatusInternalServerError, "upstream request build failed")
 			return nil, nil, true
 		}
-		resp, e = r.clientFor(ch).Do(upReq)
+		if e = ValidateDispatchCredential(attCtx, r.DB, ch, o.key.OrgID, credID, o.model, credEnc); e == nil {
+			resp, e = r.clientFor(ch).Do(upReq)
+			RecordCredentialResponse(attCtx, r.DB, ch, credID, o.model, credEnc, resp)
+		}
 		if e != nil {
 			attCancel()
 			// 下游 ctx 取消（客户端断连）不是渠道故障，不喂健康分/熔断并终止（对抗 review 修，同 chat 主循环）
@@ -145,8 +154,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		r.Log.Warn(o.logLabel+" upstream error", "channel", ch.ID, "status", resp.StatusCode,
 			"disable", disp.DisableChannel, "retryable", disp.Retryable)
 		if disp.DisableChannel {
-			r.noteSuggestDisable(ch.ID, disp.Reason)     // 硬故障 → 禁用建议（B-2，不自动禁）
-			r.noteKeyFailure(credID, ch.ID, disp.Reason) // 多 key：禁 key 而非渠道（0034）
+			r.noteCredentialFailure(c.Request.Context(), ch, credID, disp.Reason)
 		}
 		lastStatus, lastBody = resp.StatusCode, errBody
 		resp = nil

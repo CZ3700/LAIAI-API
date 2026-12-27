@@ -256,8 +256,11 @@ func (r *Relay) ProbeExistingChannelGuarded(ctx context.Context, ch *Channel) *P
 }
 
 func (r *Relay) probeExisting(ctx context.Context, ch *Channel, guarded bool) *ProbeResult {
-	_, credEnc, credOK := r.selectCredential(ch) // 选 key（0034 Multi-key；probe 诊断不禁用）
-	if !credOK {
+	if usesExtension(ch) || ch.Provider == "vertex" || ch.Provider == "bedrock" {
+		return &ProbeResult{Message: "provider does not support model discovery"}
+	}
+	id, credEnc, _, credOK := r.dispatchCredential(ctx, ch, ch.OwnerOrgID, 0, "")
+	if !credOK || ValidateDispatchCredential(ctx, r.DB, ch, ch.OwnerOrgID, id, "", credEnc) != nil {
 		return &ProbeResult{Message: "channel has no usable credential"}
 	}
 	cred, err := r.Keyring.Decrypt(credEnc)
