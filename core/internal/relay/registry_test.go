@@ -27,6 +27,15 @@ func TestE01Registry(t *testing.T) {
 	old := map[string]adapter{"anthropic": anthropicAdapter{}, "azure": azureAdapter{}, "gemini": geminiAdapter{}, "vertex": vertexAdapter{}, "bedrock": bedrockAdapter{}, "volcengine": volcengineChatAdapter{}, "openai-responses": openaiResponsesAdapter{}}
 	for _, p := range ListProviders() {
 		want := old[p.Adapter]
+		if p.Name == "spark" && (p.Adapter != "openai" || p.DefaultBaseURL != "https://spark-api-open.xf-yun.com/v1") {
+			t.Errorf("legacy Spark HTTP profile changed: %+v", p)
+		}
+		if p.Name == ProviderSparkWS {
+			if p.Adapter != "spark_ws" || p.DefaultBaseURL != "https://spark-api.xf-yun.com" {
+				t.Errorf("unexpected native Spark profile: %+v", p)
+			}
+			want = &sparkAdapter{}
+		}
 		if p.Name == ProviderCozeChat {
 			if p.Adapter != "coze" {
 				t.Errorf("Coze registration has family %q", p.Adapter)
