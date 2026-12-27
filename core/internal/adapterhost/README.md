@@ -16,6 +16,19 @@
 - 包使用 [relay.SignedAdapter](../relay/provider_registry.go) 格式。调用 `SigningBytes()` 生成待签名字节，将 Ed25519 签名写入 `signature`。签名覆盖紧凑 JSON 的字节序列，签名后不可改写清单字段顺序。`expires_at` 和审批的 `until` 均为 Unix 秒。
 - 参考 [TestE01Registry](../relay/registry_test.go) 的清单、[TestE02AdapterBoundary 和 TestE03VersionPin](../server/extensions_test.go) 的 JS、合成签发及任务样例。支持 `chat.text` 与 `video.task`。路径、上游身份、授权头、网络访问和结果交付由宿主管理。JS 只接收限定字段，排队任务与下载使用受校验的引用。
 
+## 单条文本结果
+
+纯文本上游返回标准 Chat 结果时，可在签名发布包中选用内置输出格式。仅适用于 `driver=mapping`、`protocol=openai.chat`、`operation=chat.text`。输入沿用字段映射，必须有直接的 `messages` 映射。两种输出均不执行 JS。
+
+| 完整的 output 声明 | transport | features.stream | 输入与返回 |
+| --- | --- | --- | --- |
+| `{"format":"chat.completion"}` | `json` | `false` | 只处理普通 JSON。 |
+| `{"format":"chat.completion.chunk"}` | `sse` | `true` | 输入必须直接映射 `stream`。非流式请求仍返回普通 JSON，流式请求按单条文本事件逐帧核对。 |
+
+完整回答要求 `choices` 只含索引 0 的助手文本。流式可先返回助手角色，再返回正文和 `stop`、`length` 或 `content_filter` 结束原因，最后发送 `[DONE]`。上游可在结束原因帧或其后的单独空选项帧报告用量，只能报告一次。可选的输入和输出数须为非负整数，显式合计要求两个分量齐全且相加一致。用量明细、工具、多个选项以及混合内容不在这个格式内。上游编号和模型只用于同一次流中的一致性校验。外发结果重建公开编号和模型。
+
+发布前先在本地验证 `TestE02DeclarativeChatChoice`、`TestE02SignedChatChunks`、`TestE02ChunkContract`、`TestE02ChunkIsolation`。原 JSON 版本保持原能力，需要流时另行签名、试跑和激活。撤回时恢复上一个已批准版本。已输出的流不能切换为另一条回答。
+
 ## 发布、回退与排查
 
 1. 将已签名包 POST 到管理接口根路径，保存返回的 `digest`。上传只验签和编译声明。`GET /:digest/history` 查看操作记录。

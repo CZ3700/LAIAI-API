@@ -124,7 +124,11 @@ func (e *ExtensionCall) chatResponse(ctx context.Context, raw []byte, model, id 
 	object := "chat.completion"
 	if stream {
 		object = "chat.completion.chunk"
-		choice["delta"] = gin.H{"content": text}
+		delta := gin.H{"content": text}
+		if e.chunks != nil && e.chunks.firstRole {
+			delta["role"] = "assistant"
+		}
+		choice["delta"] = delta
 		if decoded["finish_reason"] == "" {
 			choice["finish_reason"] = nil
 		}
@@ -132,6 +136,9 @@ func (e *ExtensionCall) chatResponse(ctx context.Context, raw []byte, model, id 
 		choice["message"] = gin.H{"role": "assistant", "content": text}
 	}
 	result := gin.H{"id": id, "object": object, "model": model, "choices": []gin.H{choice}}
+	if stream && e.chunks != nil && e.chunks.usageOnly {
+		result["choices"] = []gin.H{}
+	}
 	counters := gin.H{}
 	var total int64
 	for _, field := range []string{"prompt_tokens", "completion_tokens"} {
@@ -186,7 +193,11 @@ func (e *ExtensionCall) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 			return errEventTooLarge
 		}
 		data := sseDoneMarkerBytes
-		if !bytes.Equal(bytes.TrimSpace(ev.data), sseDoneMarkerBytes) {
+		if bytes.Equal(bytes.TrimSpace(ev.data), sseDoneMarkerBytes) {
+			if e.adapter.singleChoice && (e.chunks == nil || !e.chunks.finished) {
+				return errMissingTerminal
+			}
+		} else {
 			var err error
 			var n int
 			data, n, err = e.chatResponse(ctx, ev.data, model, id, true)

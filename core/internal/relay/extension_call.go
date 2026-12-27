@@ -85,6 +85,7 @@ type ExtensionCall struct {
 	ref                     extensionReference
 	pinned, held, transient bool
 	worker                  *adapterhost.Session
+	chunks                  *textStream
 	sequence                uint64
 }
 
@@ -386,14 +387,21 @@ func (e *ExtensionCall) decode(ctx context.Context, method string, raw []byte) (
 		return nil, errUpstreamReported
 	}
 	if e.adapter.singleChoice {
-		if method != "decode" {
+		var err error
+		switch {
+		case method == "decode":
+			source, err = singleTextChoice(source)
+		case method == "decodeEvent" && e.adapter.manifest.Features.Stream:
+			if e.chunks == nil {
+				e.chunks = &textStream{}
+			}
+			source, err = e.chunks.project(source)
+		default:
 			return nil, ErrAdapterOutput
 		}
-		choice, err := singleTextChoice(source)
 		if err != nil {
 			return nil, err
 		}
-		source = choice
 	}
 	projected, err := e.adapter.output.Apply(source)
 	if err != nil {
@@ -569,7 +577,9 @@ func (s *ExtensionStore) trialPair(ctx context.Context, ad *compiledAdapter, met
 		if err != nil {
 			return nil, err
 		}
-		if ad.singleChoice {
+		if ad.singleChoice && method == "decodeEvent" {
+			sample = singleChunkFixture(sample)
+		} else if ad.singleChoice {
 			sample = singleTextFixture(sample)
 		}
 		raw, err := json.Marshal(sample)

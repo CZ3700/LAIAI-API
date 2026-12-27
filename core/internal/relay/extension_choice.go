@@ -13,11 +13,14 @@ func compileAdapterOutput(m adapterManifest) (*forward.Mapping, bool, error) {
 	if forward.DecodeAdapterJSON(m.Output, &fields) != nil {
 		return nil, false, ErrAdapterUnavailable
 	}
-	if fields["format"] != "chat.completion" {
+	format := fields["format"]
+	if format != "chat.completion" && format != "chat.completion.chunk" {
 		plan, err := forward.CompileMapping(m.Output, true)
 		return plan, false, err
 	}
-	if len(fields) != 1 || m.Operation != "chat.text" || m.Protocol != "openai.chat" || m.Driver != "mapping" || m.Transport != "json" {
+	stream := format == "chat.completion.chunk"
+	if len(fields) != 1 || m.Operation != "chat.text" || m.Protocol != "openai.chat" || m.Driver != "mapping" ||
+		stream != m.Features.Stream || stream && m.Transport != "sse" || !stream && m.Transport != "json" {
 		return nil, false, ErrAdapterUnavailable
 	}
 	plan, err := forward.CompileMapping([]byte(`{
@@ -32,8 +35,23 @@ func compileAdapterOutput(m adapterManifest) (*forward.Mapping, bool, error) {
 // projection. No choice, incomplete output, or unrequested tool payload may
 // be represented as a successful text reply. Uses DecodeAdapterJSON numbers.
 func singleTextChoice(src map[string]any) (map[string]any, error) {
+	choices, err := textEnvelope(src, "chat.completion")
+	if err != nil || len(choices) != 1 {
+		return nil, ErrAdapterOutput
+	}
+	msg, reason, err := textPart(choices[0], "message")
+	if err != nil || msg["role"] != "assistant" {
+		return nil, ErrAdapterOutput
+	}
+	if _, ok := msg["content"].(string); !ok {
+		return nil, ErrAdapterOutput
+	}
+	return attachTextUsage(map[string]any{"message": msg, "finish_reason": reason}, src["usage"])
+}
+
+func textEnvelope(src map[string]any, object string) ([]any, error) {
 	choices, ok := src["choices"].([]any)
-	if src["object"] != "chat.completion" || !ok || len(choices) != 1 || src["error"] != nil {
+	if src["object"] != object || !ok || src["error"] != nil {
 		return nil, ErrAdapterOutput
 	}
 	for key, value := range src {
@@ -53,29 +71,33 @@ func singleTextChoice(src map[string]any) (map[string]any, error) {
 			}
 		}
 	}
-	choice, _ := choices[0].(map[string]any)
-	msg, _ := choice["message"].(map[string]any)
-	if choice["index"] != json.Number("0") || msg["role"] != "assistant" {
-		return nil, ErrAdapterOutput
+	return choices, nil
+}
+
+func textPart(v any, field string) (map[string]any, any, error) {
+	choice, _ := v.(map[string]any)
+	msg, ok := choice[field].(map[string]any)
+	if choice["index"] != json.Number("0") || !ok {
+		return nil, nil, ErrAdapterOutput
 	}
 	for k, v := range choice {
-		if k != "index" && k != "message" && k != "finish_reason" && v != nil {
-			return nil, ErrAdapterOutput
+		if k != "index" && k != field && k != "finish_reason" && v != nil {
+			return nil, nil, ErrAdapterOutput
 		}
-	}
-	if _, ok := msg["content"].(string); !ok {
-		return nil, ErrAdapterOutput
 	}
 	for k, v := range msg {
 		if k != "role" && k != "content" && v != nil {
-			return nil, ErrAdapterOutput
+			return nil, nil, ErrAdapterOutput
 		}
 	}
-	data := map[string]any{"message": msg, "finish_reason": choice["finish_reason"]}
-	if src["usage"] == nil {
+	return msg, choice["finish_reason"], nil
+}
+
+func attachTextUsage(data map[string]any, raw any) (map[string]any, error) {
+	if raw == nil {
 		return data, nil
 	}
-	counters, ok := src["usage"].(map[string]any)
+	counters, ok := raw.(map[string]any)
 	if !ok {
 		return nil, ErrAdapterOutput
 	}
