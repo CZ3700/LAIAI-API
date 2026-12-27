@@ -31,7 +31,7 @@ type g2Call struct {
 	Model   string `json:"model"`
 	Stream  bool   `json:"stream"`
 	Matches bool   `json:"matches"`
-	Bearer  bool   `json:"bearer"`
+	Auth    string `json:"auth"`
 	Post    bool   `json:"post"`
 }
 type g2Row struct {
@@ -72,6 +72,22 @@ func g2ChatMatches(got any, want g2Value) bool {
 
 func TestG2Observer(t *testing.T) {
 	p := g2Channel{Model: "g2-chat-42"}
+	key := g2Credential + p.Model
+	for _, tc := range []struct {
+		headers http.Header
+		want    string
+	}{
+		{http.Header{"Api-Key": {key}}, "api-key"},
+		{http.Header{"Authorization": {"Bearer " + key}}, "bearer"},
+		{http.Header{"Authorization": {"Bearer " + key}, "Api-Key": {key}}, "invalid"},
+		{http.Header{"Api-Key": {key, key}}, "invalid"},
+		{http.Header{"Api-Key": {"other"}}, "invalid"},
+		{http.Header{}, "invalid"},
+	} {
+		if p.auth(tc.headers) != tc.want {
+			t.Fatal("incorrect upstream credential observation")
+		}
+	}
 	want := g2Body(p, "json")
 	text := want["messages"].([]any)[0].(g2Value)["content"]
 	part := g2Value{"type": "text", "text": text}
@@ -91,6 +107,24 @@ func TestG2Observer(t *testing.T) {
 	}
 }
 
+func (p g2Channel) endpoint() string {
+	if p.ID == 3 {
+		return "/openai/deployments/" + p.Model + "/chat/completions?api-version=2024-08-01-preview"
+	}
+	return p.Target + "/chat/completions"
+}
+
+func (p g2Channel) auth(h http.Header) string {
+	key, token := h.Values("Api-Key"), h.Values("Authorization")
+	if len(key) == 1 && key[0] == g2Credential+p.Model && len(token) == 0 {
+		return "api-key"
+	}
+	if len(token) == 1 && token[0] == "Bearer "+g2Credential+p.Model && len(key) == 0 {
+		return "bearer"
+	}
+	return "invalid"
+}
+
 func g2Origin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Request) {
 	want := g2Body(p, row.Kind)
 	got := g2Value{}
@@ -98,11 +132,11 @@ func g2Origin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Request) {
 	ok := err == nil && json.Unmarshal(body, &got) == nil
 	model, _ := got["model"].(string)
 	stream, _ := got["stream"].(bool)
-	call := g2Call{Path: r.URL.Path, Model: model, Stream: stream,
-		Matches: ok && g2ChatMatches(got["messages"], want) && r.URL.RawQuery == "" && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json"),
-		Bearer:  r.Header.Get("Authorization") == "Bearer "+g2Credential+p.Model, Post: r.Method == "POST"}
+	call := g2Call{Path: r.URL.RequestURI(), Model: model, Stream: stream,
+		Matches: ok && g2ChatMatches(got["messages"], want) && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json"),
+		Auth:    p.auth(r.Header), Post: r.Method == "POST"}
 	// The fixture never records arbitrary URLs, headers or customer content.
-	if call.Path != p.Target+"/chat/completions" {
+	if call.Path != p.endpoint() {
 		call.Path = "unexpected"
 	}
 	if call.Model != p.Model {
@@ -223,7 +257,7 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 		t.Fatal(err)
 	}
 	var cases []g2Channel
-	if json.Unmarshal(raw, &cases) != nil || len(cases) != 29 {
+	if json.Unmarshal(raw, &cases) != nil || len(cases) != 31 {
 		t.Fatal("invalid G2 inventory")
 	}
 	var mu sync.Mutex
@@ -257,7 +291,7 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 				if kind == "unauthorized" || kind == "unrouted" {
 					continue
 				}
-				path, credential = entry.Target+"/chat/completions", g2Credential+entry.Model
+				path, credential = entry.endpoint(), g2Credential+entry.Model
 			}
 			row := g2Row{Kind: kind, ID: entry.ID, Finish: []string{}, Calls: []g2Call{}}
 			body, err := json.Marshal(g2Body(entry, kind))
@@ -269,7 +303,9 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 				t.Fatal(err)
 			}
 			req.GetBody = nil
-			if kind != "unauthorized" {
+			if arm == "direct" && entry.ID == 3 {
+				req.Header.Set("Api-Key", credential)
+			} else if kind != "unauthorized" {
 				req.Header.Set("Authorization", "Bearer "+credential)
 			}
 			req.Header.Set("Content-Type", "application/json")

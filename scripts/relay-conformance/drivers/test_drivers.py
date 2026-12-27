@@ -26,7 +26,7 @@ class DriverTest(unittest.TestCase):
                     model=self.p["model"],
                     stream=True,
                     matches=True,
-                    bearer=True,
+                    auth="bearer",
                     post=True,
                 )
             ],
@@ -84,14 +84,27 @@ class DriverTest(unittest.TestCase):
             ).items():
                 self.assertTrue(probe.failures(self.p, dict(row, **{k: v})))
 
+    def test_azure_requires_deployment_api_version_and_matching_key_header(self):
+        p = next(p for p in self.profiles if p["id"] == 3)
+        endpoint = "/openai/deployments/g2-chat-03/chat/completions?api-version=2024-08-01-preview"
+        row = dict(self.row, id=3, model=p["model"], text=probe.answer(p))
+        call = dict(row["calls"][0], model=p["model"], path=endpoint, auth="api-key")
+        self.assertEqual(probe.failures(p, dict(row, calls=[call])), [])
+        for change in [dict(auth="bearer"), dict(auth="invalid"),
+                       dict(path=endpoint.split("?")[0]), dict(path="/v1/chat/completions"),
+                       dict(path=endpoint.replace("-03", "-04"))]:
+            self.assertIn("wire", probe.failures(p, dict(row, calls=[dict(call, **change)])))
+
     def test_inventory_matrix_must_not_shrink(self):
-        self.assertEqual(len(self.profiles), 29)
-        self.assertEqual(len(set(p["model"] for p in self.profiles)), 29)
+        self.assertEqual(len(self.profiles), 31)
+        self.assertEqual(len(set(p["model"] for p in self.profiles)), 31)
+        self.assertEqual({p["id"]: p["provider"] for p in self.profiles if p["id"] in (3, 4)},
+                         {3: "azure", 4: "ollama"})
         self.assertEqual(len(probe.KINDS), 5)
         with self.assertRaises(ValueError):
             probe.index([self.row])
         with self.assertRaises(ValueError):
-            probe.index([self.row] * 145)
+            probe.index([self.row] * 155)
         self.assertEqual(
             {p["id"]: p["target"] for p in self.profiles if p["id"] in (17, 39, 46)},
             {17: "/compatible-mode/v1", 39: "/client/v4/accounts/g2local/ai/v1", 46: "/v2"},

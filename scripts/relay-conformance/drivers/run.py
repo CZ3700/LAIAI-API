@@ -24,6 +24,8 @@ SCOPE = "G2 synthetic Chat, explicit endpoint and synthetic model, no vendor cla
 DIRECT = "direct"
 PROVIDERS = {
     1: "openai",
+    3: "azure",
+    4: "ollama",
     6: "openai",
     7: "openai",
     8: "openai",
@@ -54,6 +56,7 @@ PROVIDERS = {
     63: "openai",
 }
 TARGETS = {
+    3: "",
     17: "/compatible-mode/v1",
     26: "/api/paas/v4",
     27: "",
@@ -62,7 +65,7 @@ TARGETS = {
     46: "/v2",
 }
 FIELDS = set("id kind status mime text role finish done valid error model calls".split())
-WIRE_FIELDS = set("path model stream matches bearer post".split())
+WIRE_FIELDS = set("path model stream matches auth post".split())
 
 
 def require(ok, why):
@@ -96,6 +99,12 @@ def answer(p):
     return "海风/" + p["model"]
 
 
+def endpoint(p):
+    if p["id"] == 3:
+        return f"/openai/deployments/{p['model']}/chat/completions?api-version=2024-08-01-preview"
+    return p["target"] + "/chat/completions"
+
+
 def failures(p, row):
     kind = row["kind"]
     faults = []
@@ -104,11 +113,11 @@ def failures(p, row):
     else:
         calls = [
             dict(
-                path=p["target"] + "/chat/completions",
+                path=endpoint(p),
                 model=p["model"],
                 stream=kind == "stream",
                 post=True,
-                bearer=True,
+                auth="api-key" if p["id"] == 3 else "bearer",
                 matches=True,
             )
         ]
@@ -170,7 +179,8 @@ def index(rows, direct=False):
                 set(call) == WIRE_FIELDS
                 and type(call["path"]) is str
                 and type(call["model"]) is str
-                and all(type(call[x]) is bool for x in WIRE_FIELDS - {"model", "path"}),
+                and call["auth"] in ("api-key", "bearer", "invalid")
+                and all(type(call[x]) is bool for x in ("stream", "matches", "post")),
                 "bad call",
             )
         key = row["id"], row["kind"]
@@ -213,7 +223,7 @@ def exports(folder):
                     complete[arm] = False
                 else:
                     correct[arm] += 1
-            writer.writerow([n, label, p["provider"], p["target"] + "/chat/completions", kind, *verdicts])
+            writer.writerow([n, label, p["provider"], endpoint(p), kind, *verdicts])
         for arm in arms:
             passed[arm] += int(complete[arm])
     require(passed[DIRECT] == len(PROVIDERS), "direct fixture control failed")
