@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -58,10 +59,7 @@ func TestLocalClientFixture(t *testing.T) {
 	clientChannel(t, gw, "anthropic", "claude-sonnet-4-5-20250929", upstream.URL+"/anthropic/v1")
 	clientChannel(t, gw, "gemini", "gemini-2.5-flash", upstream.URL+"/v1beta")
 	registration.business.Store(true)
-	server := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		stub.record(wireMap{"side": "gateway", "path": r.URL.Path, "ws": websocket.IsWebSocketUpgrade(r)})
-		gw.engine.ServeHTTP(w, r)
-	})}
+	server := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: fixtureGateway(t, gw, stub, key)}
 	stopped := make(chan error, 1)
 	go func() { stopped <- server.Serve(listener) }()
 	defer server.Close()
@@ -72,11 +70,18 @@ func TestLocalClientFixture(t *testing.T) {
 	defer os.Remove(ready)
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
+	ledgerRows := 0
 	for {
 		select {
 		case err := <-stopped:
 			t.Fatal(err)
 		case <-ticker.C:
+			if stub.gatewaySockets.Load() > 0 {
+				ledgerRows, err = publishClientLedger(dir, gw, ledgerRows)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			if _, err := os.Stat(filepath.Join(dir, "stop")); err == nil {
 				if err := server.Close(); err != nil {
 					t.Fatal(err)
@@ -93,9 +98,10 @@ func TestLocalClientFixture(t *testing.T) {
 // The journal contains shape, transitions and synthetic IDs only. No headers,
 // prompt, raw arguments, opaque content or document data are persisted.
 type protocolStub struct {
-	mu      sync.Mutex
-	trace   io.Writer
-	project string
+	upstreamSockets, gatewaySockets atomic.Uint64
+	mu                              sync.Mutex
+	trace                           io.Writer
+	project                         string
 }
 
 func (s *protocolStub) record(meta wireMap) {
@@ -119,6 +125,7 @@ func (s *protocolStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer c.Close()
 		c.SetReadLimit(8 << 20)
+		socket := s.upstreamSockets.Add(1)
 		for {
 			var m wireMap
 			_ = c.SetReadDeadline(time.Now().Add(60 * time.Second))
@@ -128,7 +135,7 @@ func (s *protocolStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if m["type"] != "response.create" {
 				return
 			}
-			events := s.response(m, "ws")
+			events := s.responseOnSocket(m, "ws", socket)
 			for _, event := range events {
 				if stream, ok := m["stream_id"]; ok {
 					event["stream_id"] = stream
@@ -230,6 +237,10 @@ func scanFixtureInput(m wireMap) ([]string, bool, bool) {
 }
 
 func (s *protocolStub) response(m wireMap, transport string) []wireMap {
+	return s.responseOnSocket(m, transport, 0)
+}
+
+func (s *protocolStub) responseOnSocket(m wireMap, transport string, socket uint64) []wireMap {
 	input, result, compact := scanFixtureInput(m)
 	tools, _ := m["tools"].([]any)
 	var names []string
@@ -271,7 +282,6 @@ func (s *protocolStub) response(m wireMap, transport string) []wireMap {
 	}
 	meta["response_id"] = id
 	meta["results"] = fixtureToolResults(m["input"])
-	s.record(meta)
 	var events []wireMap
 	emit := func(kind string, data wireMap) {
 		data["type"] = kind
@@ -354,7 +364,19 @@ func (s *protocolStub) response(m wireMap, transport string) []wireMap {
 		emit("response.output_item.done", wireMap{"output_index": 0, "item": completed})
 		output = append(output, completed)
 	}
-	emit("response.completed", wireMap{"response": response("completed", output, tokens)})
+	terminal := response("completed", output, tokens)
+	emit("response.completed", wireMap{"response": terminal})
+	meta["terminal"] = terminal["status"]
+	meta["output_items"] = len(output)
+	for _, name := range []string{"input_tokens", "output_tokens", "total_tokens"} {
+		meta[name] = tokens[name]
+	}
+	if socket > 0 {
+		meta["socket_id"] = socket
+		meta["generate"] = m["generate"]
+		meta["prewarm_supported"] = transport == "ws" && m["type"] == "response.create"
+	}
+	s.record(meta)
 	return events
 }
 

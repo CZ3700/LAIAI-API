@@ -17,7 +17,8 @@ from uuid import uuid4
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from evidence import compare, compatible, parse_replays
+from evidence import (WS_CONTROL, WS_FLOWS, compare, compare_generations, compatible, parse_replays,
+                      separate_generations, verify_compaction_flow)
 
 runtime, work = map(Path, sys.argv[1:3])
 gateway, node = sys.argv[3:]
@@ -44,7 +45,8 @@ openai_replays = ["TestP13ClientProvenProfiles", "TestP13SDKReplay/OpenAI", "Tes
                   "TestP13FixtureInterleavedTools", "TestP13FixtureCallIdentity"]
 replay_requirements = {
     "codex-http": ["TestP13CodexReplay/HTTP", "TestP13PinnedClientShapes", "TestP13ClientProvenProfiles"],
-    "codex-ws": ["TestP13CodexReplay/WS", "TestP13PinnedClientShapes", "TestP13ClientProvenProfiles"],
+    "codex-ws": ["TestP13CodexReplay/WS", "TestP13PinnedClientShapes", "TestP13ClientProvenProfiles",
+                 "TestP13CodexPrewarmLedger"],
     "claude-code": ["TestP13ClaudeCodeReplay", "TestP13FixtureProof"],
     "openai-python": openai_replays,
     "openai-js": openai_replays,
@@ -363,26 +365,8 @@ def verify_wire(client, target, rows):
     active = [r for r in rows if r.get("op") != "denied"]
     phases = [r.get("phase") for r in active]
     operations = [r.get("op") for r in active]
-    if client.startswith("codex"):
-        ws = client == "codex-ws"
-        # No HTTP failover is counted as WS. A local summary prompt also
-        # cannot satisfy the v2 contract. Inspect the actual tool result and
-        # the opaque compaction block on the following request.
-        if phases != ["read", "compact", "finish"]:
-            return False
-        first, compact, final = active
-        if not all(r["transport"] == ("ws" if ws else "sse") and not r["store"] for r in active):
-            return False
-        if ws and target == "candidate" and any("stream" in r["fields"] for r in active):
-            return False
-        blocked_tools = {"function.exec_command", "function.write_stdin", "function.view_image",
-                         "function.shell", "function.shell_command", "function.apply_patch"}
-        return (first.get("tool") in ("mcp__fixture", "mcp__fixture__read_sample")
-                and not any(blocked_tools.intersection(row.get("tools") or []) for row in active)
-                and compact["result"] and compact["results"] == ["call_sample"]
-                and "compaction_trigger" in compact["input_types"]
-                and (not ws or first["response_id"] == compact["previous"])
-                and final["compact"] and final["previous"] is None)
+    if client.startswith("codex") or client == WS_CONTROL:
+        return verify_compaction_flow(client, target, active)
     if client == "claude-code":
         return (phases == ["first", "second", "read", "finish", "long"]
                 and all(r["declared"] and r["tool"] == "mcp__fixture__read_sample" for r in active[2:4])
@@ -434,9 +418,9 @@ def activities(client, result, start, end):
     # each SDK call group. This attributes retries to the actual activity,
     # rather than slicing a fixed number of rows and hiding extra attempts.
     actions = result.get("scenarios", [])
-    if client.startswith("codex"):
+    if client.startswith("codex") or client == WS_CONTROL:
         actions = [{"scenario": "read_compact_continue", "passed": result["passed"],
-                    "terminal": "turn.completed", "wire_offset": [start, end]}]
+                    "terminal": result.get("terminal", "turn.completed"), "wire_offset": [start, end]}]
     evidence = []
     cursor = start
     with trace.open("rb") as journal:
@@ -460,13 +444,36 @@ def activities(client, result, start, end):
 
 
 
+def socket_ledger(ingress, count):
+    """Wait for the local recorder without changing recorded trace offsets."""
+    connections = {event["connection"] for event in ingress if event.get("connection")}
+    if not connections or count == 0:
+        return []
+    ledger = work / "candidate" / "ledger.json"
+    deadline = time.monotonic() + 5
+    rows = []
+    while time.monotonic() < deadline:
+        if ledger.is_file():
+            rows = [row for row in json.loads(ledger.read_text()) if row["connection"] in connections]
+            if len(rows) >= count:
+                break
+        time.sleep(.05)
+    return rows
+
+
 def scenario(codex, target, url, key, client, iteration):
     home = work / "runs" / target / client / str(iteration)
     home.mkdir(parents=True, mode=0o700)
     start = trace.stat().st_size
     ingress_file = work / target / "ingress.jsonl"
     offset = ingress_file.stat().st_size if ingress_file.exists() else 0
-    if client.startswith("codex"):
+    if client == WS_CONTROL:
+        env = isolated_env(home)
+        env.update(FIXTURE_TARGET=target, FIXTURE_URL=url, FIXTURE_TOKEN=key)
+        status, output = execute([python, "-IB", here / "ws_control.py"], env, url)
+        result = next(json_lines(output), {})
+        result.update(exit=status, passed=status == 0 and result.get("passed") is True)
+    elif client.startswith("codex"):
         result = codex_run(codex, url, key, home, client == "codex-ws")
     elif client == "claude-code":
         result = claude_run(url, key, home)
@@ -484,8 +491,8 @@ def scenario(codex, target, url, key, client, iteration):
     proof = activities(client, result, start, trace.stat().st_size)
     result["activities"] = proof
     assigned = sum(row["attempts"] for row in proof)
-    result["passed"] = bool(result["passed"] and valid and all(r["passed"] for r in proof)
-                            and assigned == sum(r["op"] != "denied" for r in wire))
+    client_ok = bool(result["passed"] and all(r["passed"] for r in proof)
+                     and assigned == sum(r["op"] != "denied" for r in wire))
     if target == "candidate":
         ingress = [r for r in entries if r["side"] == "gateway"]
     elif target == "direct":
@@ -495,19 +502,24 @@ def scenario(codex, target, url, key, client, iteration):
             journal.seek(offset)
             ingress = [json.loads(line) for line in journal]
     result["gateway"] = ingress
-    if client.startswith("codex") and target != "direct":
-        requested_ws = client == "codex-ws"
+    if (client.startswith("codex") or client == WS_CONTROL) and target != "direct":
+        requested_ws = client in WS_FLOWS
         transports = [event["ws"] for event in ingress if event["path"] == "/v1/responses"]
         valid_transport = bool(transports) and all(ws == requested_ws for ws in transports)
         result["verified_client_transport"] = valid_transport
-        result["passed"] = result["passed"] and valid_transport
+        client_ok = client_ok and valid_transport
+    if client in WS_FLOWS and target == "candidate":
+        result["ledger"] = socket_ledger(ingress, len(wire))
+    result["raw_passed"] = client_ok and valid
+    result.update(separate_generations(result))
+    result["passed"] = client_ok and result["verified_generation_wire"]
     return result
 
 
-def summarize(results):
+def summarize(results, field="passed"):
     summary = {}
     for name in ("direct", "newapi", "legacy", "candidate"):
-        summary[name] = {c: sum(1 for r in results if r["target"] == name and r["client"] == c and r["passed"])
+        summary[name] = {c: sum(1 for r in results if r["target"] == name and r["client"] == c and r[field])
                          for c in cases}
     return summary
 
@@ -542,22 +554,37 @@ def main():
                         direct[client] = row
                     else:
                         row["comparison"] = compare(direct[client], row)
+                        row["generation_comparison"] = compare_generations(direct[client], row)
                     results.append(row)
                     state = "PASS" if row["passed"] else "FAIL"
                     print(f"{name} {client} round={iteration} {state}", flush=True)
                     (work / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+        # The CLI can omit its speculative warmup. Exercise a deterministic
+        # 3-vs-4-request control with the official SDK, outside all 84 ranked rows.
+        baseline = scenario(codex, "direct", upstream, "synthetic-upstream", WS_CONTROL, 1)
+        observed = scenario(codex, "candidate", candidate, key, WS_CONTROL, 1)
+        raw = compare(baseline, observed)
+        generated = compare_generations(baseline, observed)
+        control_ok = (baseline["passed"] and observed["passed"] and generated["matches"]
+                      and any(d["field"] == "attempts" and d["direct"] == 3 and d["actual"] == 4
+                              for d in raw["differences"]))
+        report["prewarm_control"] = {"passed": control_ok, "direct": baseline, "candidate": observed,
+                                     "comparison": raw, "generation_comparison": generated}
     summary = summarize(results)
     report["passes"] = summary
+    report["raw_passes"] = summarize(results, "raw_passed")
     report["locally_compatible"] = compatible(results, replay_requirements, replays, rounds)
-    report["comparison_matches"] = {
-        target: {client: sum(row["comparison"]["matches"] for row in results
-                             if row["client"] == client and row["target"] == target) for client in cases}
-        for target in ("candidate", "newapi", "legacy")
-    }
+    for comparison in ("comparison", "generation_comparison"):
+        report[comparison + "_matches"] = {
+            target: {client: sum(row[comparison]["matches"] for row in results
+                                 if row["client"] == client and row["target"] == target) for client in cases}
+            for target in ("candidate", "newapi", "legacy")
+        }
     (work / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     print(json.dumps(summary, sort_keys=True))
     print("locally compatible", json.dumps(report["locally_compatible"]))
-    return 0 if len(report["locally_compatible"]) == len(cases) else 1
+    print("OpenAI Python WS prewarm control", "PASS" if control_ok else "FAIL")
+    return 0 if len(report["locally_compatible"]) == len(cases) and control_ok else 1
 
 
 if __name__ == "__main__":
