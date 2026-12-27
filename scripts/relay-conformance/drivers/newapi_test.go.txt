@@ -23,7 +23,9 @@ func TestG2Channels(t *testing.T) {
 			case 3:
 				row.Other = "2024-08-01-preview"
 			case 4:
-				row.OtherSettings = `{"ollama_openai_chat":true}`
+				if !p.ollama() {
+					row.OtherSettings = `{"ollama_openai_chat":true}`
+				}
 			case 39:
 				row.Other = "g2local"
 			case 58:

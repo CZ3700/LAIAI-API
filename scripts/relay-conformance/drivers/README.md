@@ -1,10 +1,29 @@
 # G2 渠道出站对照
 
+## 按参考标签合并
+
+三个目录分别由下文的 `chat`、`retrieval` 和 `ollama` 采集。使用同一干净提交和同一套夹具。`catalog.py` 按完整提交复核构建身份、原始观测、清单及直连结果。输出 `channels.tsv` 和 `summary.json`。候选有差异仍可查看分类和分母，命令返回非零。
+
+```bash
+d=scripts/relay-conformance/drivers
+args=(--chat "$CHAT" --retrieval "$RETRIEVAL" --ollama "$OLLAMA" --commit "$CANDIDATE" --out "$REPORT")
+python3 -B "$d/catalog.py" "${args[@]}"
+python3 -B "$d/catalog.py" "${args[@]}" --verify
+```
+
+60 个登记标签中，本组三方对照选取 39 个，合计 41 种操作与配置。4 号同时测兼容路径及原生路径，38 号同时测向量和重排，均只计一个标签。一个标签内所有登记样本都符合才计为该组满足。表中同一行的多组分数按操作列的顺序对应。其余 21 个逐项注明原因或待核验范围。该表不推断其他协议、插件、真实账户或生产可用性。同一参考驱动对应多个厂商品牌时，未独立验证的参数仍未覆盖。
+
 ## Chat
 
 从 E05 固定的 60 个渠道标签选出 36 种可显式配置的 Chat 组合，用相同版本的 Go 和相同合成任务构建三个真实网关。测试 overlay 只新增夹具，调用项目自己的路由、账号和数据库代码。参考端复用随源码提供的本地 SQLite 测试环境，连接寿命设为 1800 秒。两个 LAIAI 版本通过管理接口配置独立渠道、显式 base URL 和单独计价的测试模型。每次只访问本机临时端口。
 
 原有 29 种保留，另测 Azure 部署路径、版本参数 `2024-08-01-preview`、唯一的 `api-key` 头，以及 Ollama 的 OpenAI 兼容路径。参考端对后者显式设置 `ollama_openai_chat`。该样本不覆盖原生 `/api/chat` 或 NDJSON。发到上游的鉴权头只记录类型和匹配结果，多种头混用、重复头、错模型凭据和额外查询都不能计作通过。
+
+### 标签 4 的原生路径
+
+单独传 `--matrix ollama`，输出到独立目录，验证时使用相同参数。仍计作同一个渠道标签。候选在支持时配置 `openai_chat_to_ollama_chat`，LAIAI 原版没有此选项，沿用原版的 Ollama 档案。参考端使用默认原生行为。直连组独立构造 `POST /api/chat`、布尔流式标志、用户消息和 `options.num_predict=64`，核对 11 / 18 的原始计数、文本、模型和唯一正常终态。流为两条内容记录加一条 NDJSON 终态。上游拒绝使用 HTTP 400 和错误字符串，错误路径拒绝任何其他报文。
+
+两套网关以相同 Chat 请求进入，验证用户实际接收的 JSON / SSE、完整中文、身份、路径、一次成功结束和唯一 DONE。原生组允许 SSE 分片多次声明相同的 `assistant`，切换角色或终止后再输出一律失败，原兼容组判定保持不变。三方都跑未授权、无渠道和上游拒绝。用量和预留释放由 LAIAI 自有的 `TestE05OllamaIngress` 额外核验，未计入三方对照。协议参见 [Chat](https://docs.ollama.com/api/chat)、[流式交付](https://docs.ollama.com/api/streaming)、[错误](https://docs.ollama.com/api/errors)。
 
 ```bash
 d=scripts/relay-conformance/drivers

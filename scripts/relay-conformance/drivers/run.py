@@ -111,6 +111,8 @@ def answer(p):
 
 
 def endpoint(p, kind):
+    if p.get("dialect") == "ollama":
+        return "/api/chat"
     if p["override"]:
         return p["override"]
     if p["id"] == 3:
@@ -147,6 +149,8 @@ def failures(p, row, direct=False):
     if kind in ("json", "stream"):
         role, finish = "assistant", "stop"
         mime, done = ("text/event-stream", 1) if kind == "stream" else ("application/json", 0)
+        if direct and p.get("dialect") == "ollama" and kind == "stream":
+            mime = "application/x-ndjson"
         if direct and p["id"] == 14:
             finish = "end_turn"
         if direct and p["id"] == 24:
@@ -178,9 +182,9 @@ def failures(p, row, direct=False):
     return faults
 
 
-def index(rows, direct=False):
+def index(rows, direct=False, *, providers=PROVIDERS):
     expected = {
-        (n, k) for n in PROVIDERS for k in KINDS if not direct or k not in ("unauthorized", "unrouted")
+        (n, k) for n in providers for k in KINDS if not direct or k not in ("unauthorized", "unrouted")
     }
     observed = {}
     for row in rows:
@@ -213,6 +217,20 @@ def index(rows, direct=False):
     return observed
 
 
+class Ollama:
+    """An additional dialect of driver 4, separate from the 36-driver Chat matrix."""
+
+    SCOPE = "G2 synthetic Ollama /api/chat, JSON and NDJSON, same driver 4 as Chat"
+
+    @staticmethod
+    def profiles():
+        return [dict(p, dialect="ollama") for p in profiles() if p["id"] == 4]
+
+    @staticmethod
+    def index(rows, direct=False):
+        return index(rows, direct, providers=(4,))
+
+
 def exports(folder, suite):
     inv = folder / "drivers.tsv"
     require(digest(inv) == INVENTORY, "use the pinned E05 driver inventory")
@@ -227,7 +245,7 @@ def exports(folder, suite):
     }
     if suite is retrieval:
         return retrieval.exports(labels, results)
-    by_id = {p["id"]: p for p in profiles()}
+    by_id = {p["id"]: p for p in suite.profiles()}
     correct = dict.fromkeys(arms, 0)
     passed = dict.fromkeys(arms, 0)
     table = StringIO()
@@ -255,12 +273,12 @@ def exports(folder, suite):
             writer.writerow([n, label, p["provider"], endpoint(p, kind), kind, *verdicts])
         for arm in arms:
             passed[arm] += int(complete[arm])
-    require(passed[DIRECT] == len(PROVIDERS), "direct fixture control failed")
+    require(passed[DIRECT] == len(by_id), "direct fixture control failed")
     return table.getvalue().encode(), dict(
         passed=passed,
         correct=correct,
         labels=len(labels),
-        selected=len(PROVIDERS),
+        selected=len(by_id),
         samples={k: len(v) for k, v in results.items()},
     )
 
@@ -413,9 +431,10 @@ def main():
     p.add_argument("--inventory", type=Path)
     p.add_argument("--commit")
     p.add_argument("--verify", action="store_true")
-    p.add_argument("--matrix", choices=("chat", "retrieval"), default="chat")
+    suites = {"chat": sys.modules[__name__], "retrieval": retrieval, "ollama": Ollama}
+    p.add_argument("--matrix", choices=suites, default="chat")
     args = p.parse_args()
-    suite = retrieval if args.matrix == "retrieval" else sys.modules[__name__]
+    suite = suites[args.matrix]
     folder = args.out.resolve()
     os.umask(0o077)
     commit = args.commit or run("git", "rev-parse", "HEAD")

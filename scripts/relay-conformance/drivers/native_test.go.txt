@@ -1,4 +1,4 @@
-// These two direct controls speak the provider protocol. Only the gateway
+// The direct controls speak the provider protocol. Only the gateway
 // arms receive Chat input and must translate the terminal event into DONE.
 package main
 
@@ -13,9 +13,14 @@ import (
 	"testing"
 )
 
-func (p g2Channel) native() bool { return p.ID == 14 || p.ID == 24 }
+func (p g2Channel) ollama() bool { return p.ID == 4 && p.Dialect == "ollama" }
+func (p g2Channel) native() bool { return p.ID == 14 || p.ID == 24 || p.ollama() }
 
 func (p g2Channel) setNativeAuth(h http.Header, key string) {
+	if p.ollama() {
+		h.Set("Authorization", "Bearer "+key)
+		return
+	}
 	if p.ID == 14 {
 		h.Set("X-Api-Key", key)
 		h.Set("Anthropic-Version", "2023-06-01")
@@ -26,6 +31,9 @@ func (p g2Channel) setNativeAuth(h http.Header, key string) {
 
 func (p g2Channel) nativeInput(kind string) g2Value {
 	text := "海风 \n" + p.Model + " " + kind
+	if p.ollama() {
+		return g2Value{"model": p.Model, "messages": []any{g2Value{"role": "user", "content": text}}, "stream": kind == "stream", "options": g2Value{"num_predict": 64}}
+	}
 	if p.ID == 14 {
 		return g2Value{"model": p.Model, "max_tokens": 64, "stream": kind == "stream", "messages": []any{g2Value{"role": "user", "content": text}}}
 	}
@@ -40,6 +48,10 @@ func g2NativeOrigin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Requ
 	observed := g2Call{Path: requestPath, Auth: p.auth(r.Header), Post: r.Method == http.MethodPost, Model: "unexpected"}
 	want := g2Body(p, row.Kind)
 	ok = ok && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json")
+	if p.ollama() {
+		g2OllamaOrigin(row, p, w, got, observed, ok)
+		return
+	}
 	if p.ID == 14 {
 		if got["model"] == p.Model {
 			observed.Model = p.Model
@@ -237,7 +249,114 @@ func (row *g2Row) decodeNative(data []byte) bool {
 	return row.Done == 1
 }
 
+func g2OllamaOrigin(row *g2Row, p g2Channel, w http.ResponseWriter, got g2Value, call g2Call, ok bool) {
+	if got["model"] == p.Model {
+		call.Model = p.Model
+	}
+	stream, explicit := got["stream"].(bool)
+	options, _ := got["options"].(g2Value)
+	call.Stream = stream
+	call.Matches = ok && explicit && options["num_predict"] == float64(64) && g2ChatMatches(got["messages"], g2Body(p, row.Kind))
+	row.Calls = append(row.Calls, call)
+	w.Header().Set("Content-Type", "application/json")
+	if row.Kind == "refused" || call.Path == "unexpected" || !call.Matches {
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `{"error":"invalid synthetic request"}`)
+		return
+	}
+	emit := func(content string, done bool) {
+		obj := g2Value{"model": p.Model, "created_at": "2025-10-17T23:14:07Z", "message": g2Value{"role": "assistant", "content": content}, "done": done}
+		if done {
+			obj["done_reason"], obj["prompt_eval_count"], obj["eval_count"] = "stop", 11, 18
+		}
+		json.NewEncoder(w).Encode(obj)
+		if stream {
+			w.(http.Flusher).Flush()
+		}
+	}
+	if !stream {
+		emit("海风/"+p.Model, true)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	emit("海", false)
+	emit("风/"+p.Model, false)
+	emit("", true)
+}
+
+func (row *g2Row) decodeOllama(data []byte) bool {
+	if row.Kind == "refused" {
+		var obj g2Value
+		row.Error = json.Unmarshal(data, &obj) == nil && len(obj) == 1 && obj["error"] == "invalid synthetic request"
+		return row.Error
+	}
+	stream := row.Kind == "stream"
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	if len(lines) != 1 && !stream || len(lines) != 3 && stream {
+		return false
+	}
+	for i, s := range lines {
+		var frame struct {
+			Model   string
+			Message struct{ Role, Content string }
+			Done    *bool
+			Reason  string `json:"done_reason"`
+			Input   int    `json:"prompt_eval_count"`
+			Output  int    `json:"eval_count"`
+			Error   json.RawMessage
+		}
+		if json.Unmarshal([]byte(s), &frame) != nil || frame.Done == nil || frame.Error != nil || *frame.Done != (i == len(lines)-1) || frame.Message.Role != "assistant" || frame.Model == "" || i > 0 && frame.Model != row.Model {
+			return false
+		}
+		if *frame.Done {
+			if frame.Reason != "stop" || frame.Input != 11 || frame.Output != 18 {
+				return false
+			}
+			row.Finish = append(row.Finish, frame.Reason)
+			if stream {
+				row.Done++
+			}
+		} else if frame.Reason != "" || frame.Message.Content == "" {
+			return false
+		}
+		row.Role, row.Model = frame.Message.Role, frame.Model
+		row.Text += frame.Message.Content
+	}
+	return true
+}
+
 func TestG2NativeObserver(t *testing.T) {
+	t.Run("Ollama", func(t *testing.T) {
+		delta := []byte(`{"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"a"}}]}`)
+		chunk := g2Row{repeatAssistant: true}
+		if !chunk.parse(delta, true) || !chunk.parse(delta, true) || chunk.Text != "aa" || chunk.parse([]byte(strings.Replace(string(delta), "assistant", "user", 1)), true) {
+			t.Fatal("streamed role mismatch")
+		}
+		strict := g2Row{}
+		if !strict.parse(delta, true) || strict.parse(delta, true) {
+			t.Fatal("existing Chat oracle changed")
+		}
+		p := g2Channel{ID: 4, Model: "native-control", Dialect: "ollama"}
+		r := httptest.NewRequest("POST", p.endpoint("stream"), nil)
+		r.Header.Set("Content-Type", "application/json")
+		p.setNativeAuth(r.Header, g2Credential+p.Model)
+		w := httptest.NewRecorder()
+		row := g2Row{ID: 4, Kind: "stream"}
+		raw, _ := json.Marshal(p.nativeInput("stream"))
+		var obj g2Value
+		if json.Unmarshal(raw, &obj) != nil {
+			t.Fatal("fixture")
+		}
+		g2NativeOrigin(&row, p, w, r, obj, true)
+		if !row.Calls[0].Matches || row.Calls[0].Auth != "bearer" || !row.decodeOllama(w.Body.Bytes()) || row.Text != "海风/native-control" || row.Done != 1 {
+			t.Fatal("invalid native Ollama control")
+		}
+		for _, malformed := range []string{strings.Replace(w.Body.String(), `"done":true`, `"done":false`, 1), strings.Replace(w.Body.String(), `"eval_count":18`, `"eval_count":0`, 1), w.Body.String() + w.Body.String()} {
+			if (&g2Row{Kind: "stream"}).decodeOllama([]byte(malformed)) {
+				t.Fatal("invalid native terminal accepted")
+			}
+		}
+	})
 	for _, id := range []int{14, 24} {
 		p := g2Channel{ID: id, Model: "native-control"}
 		body, err := json.Marshal(p.nativeInput("stream"))

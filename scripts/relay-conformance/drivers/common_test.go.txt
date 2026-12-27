@@ -19,6 +19,7 @@ import (
 
 type g2Channel struct {
 	ID                                                      int
+	Dialect                                                 string
 	Provider, Model, Target, Reference, Operation, Override string
 }
 
@@ -35,18 +36,19 @@ type g2Call struct {
 	Post    bool   `json:"post"`
 }
 type g2Row struct {
-	ID     int      `json:"id"`
-	Kind   string   `json:"kind"`
-	Status int      `json:"status"`
-	MIME   string   `json:"mime"`
-	Role   string   `json:"role"`
-	Text   string   `json:"text"`
-	Model  string   `json:"model"`
-	Finish []string `json:"finish"`
-	Done   int      `json:"done"`
-	Valid  bool     `json:"valid"`
-	Error  bool     `json:"error"`
-	Calls  []g2Call `json:"calls"`
+	repeatAssistant bool     // Only the native Ollama fixture accepts repeated, identical roles.
+	ID              int      `json:"id"`
+	Kind            string   `json:"kind"`
+	Status          int      `json:"status"`
+	MIME            string   `json:"mime"`
+	Role            string   `json:"role"`
+	Text            string   `json:"text"`
+	Model           string   `json:"model"`
+	Finish          []string `json:"finish"`
+	Done            int      `json:"done"`
+	Valid           bool     `json:"valid"`
+	Error           bool     `json:"error"`
+	Calls           []g2Call `json:"calls"`
 }
 
 func g2Body(p g2Channel, kind string) g2Value {
@@ -112,6 +114,9 @@ func TestG2Observer(t *testing.T) {
 }
 
 func (p g2Channel) endpoint(kind string) string {
+	if p.ollama() {
+		return "/api/chat"
+	}
 	if p.Override != "" {
 		return p.Override
 	}
@@ -254,7 +259,7 @@ func (row *g2Row) parse(data []byte, stream bool) bool {
 		return false
 	}
 	if item.Role != "" {
-		if row.Role != "" {
+		if row.Role != "" && !(row.repeatAssistant && stream && item.Role == "assistant" && row.Role == item.Role) {
 			return false
 		}
 		row.Role = item.Role
@@ -295,8 +300,17 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 		t.Fatal(err)
 	}
 	var cases []g2Channel
-	if json.Unmarshal(raw, &cases) != nil || len(cases) == 0 ||
-		(cases[0].Operation == "" && len(cases) != 36) || (cases[0].Operation != "" && len(cases) != 4) {
+	if json.Unmarshal(raw, &cases) != nil || len(cases) == 0 {
+		t.Fatal("invalid G2 inventory")
+	}
+	count := 36
+	switch {
+	case cases[0].Operation != "":
+		count = 4
+	case cases[0].ollama():
+		count = 1
+	}
+	if len(cases) != count {
 		t.Fatal("invalid G2 inventory")
 	}
 	var mu sync.Mutex
@@ -340,7 +354,7 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 				}
 				path, credential = entry.endpoint(kind), g2Credential+entry.Model
 			}
-			row := g2Row{Kind: kind, ID: entry.ID, Finish: []string{}, Calls: []g2Call{}}
+			row := g2Row{Kind: kind, ID: entry.ID, Finish: []string{}, Calls: []g2Call{}, repeatAssistant: entry.ollama()}
 			input := g2Body(entry, kind)
 			if entry.Operation != "" {
 				input = g2RetrievalInput(entry, kind)
@@ -386,7 +400,9 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 				retrieval = append(retrieval, g2ReadRetrieval(row, entry, data))
 				continue
 			}
-			if arm == "direct" && entry.native() && kind != "refused" {
+			if arm == "direct" && entry.ollama() {
+				row.Valid = row.decodeOllama(data)
+			} else if arm == "direct" && entry.native() && kind != "refused" {
 				row.Valid = row.decodeNative(data)
 			} else {
 				row.Valid = row.decode(data)

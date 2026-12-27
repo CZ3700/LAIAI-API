@@ -5,6 +5,31 @@ import run as probe
 
 
 class DriverTest(unittest.TestCase):
+    def test_native_ollama_is_not_an_extra_driver(self):
+        native, = probe.Ollama.profiles()
+        compat = next(p for p in probe.profiles() if p["id"] == 4)
+        self.assertEqual(compat["model"], native["model"])
+        self.assertEqual("ollama", native["provider"])
+        self.assertEqual("/api/chat", probe.endpoint(native, "stream"))
+        self.assertEqual("/v1/chat/completions", probe.endpoint(compat, "stream"))
+        row = self.row
+        row.update(id=4, model=native["model"], text=probe.answer(native), mime="application/x-ndjson")
+        row["calls"][0].update(model=native["model"], path="/api/chat")
+        self.assertEqual([], probe.failures(native, row, direct=True))
+        self.assertIn("terminal", probe.failures(native, row))
+        row["mime"] = "text/event-stream"
+        self.assertEqual([], probe.failures(native, row))
+        self.assertIn("wire", probe.failures(compat, row))
+        row["done"] = 2
+        self.assertIn("terminal", probe.failures(native, row))
+
+    def test_native_ollama_isolated_manifest(self):
+        rows = [dict(self.row, kind=k, id=4) for k in probe.KINDS]
+        self.assertEqual(5, len(probe.Ollama.index(rows)))
+        self.assertRaises(ValueError, probe.index, rows)
+        self.assertRaises(ValueError, probe.Ollama.index, rows[:-1])
+        self.assertRaises(ValueError, probe.Ollama.index, rows + rows)
+
     def setUp(self):
         self.profiles = probe.profiles()
         self.p = self.profiles[0]

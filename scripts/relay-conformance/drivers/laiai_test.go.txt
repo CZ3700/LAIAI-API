@@ -3,6 +3,8 @@ package server
 import (
 	"net/http/httptest"
 	"testing"
+
+	"github.com/laiai/laiai-next/core/internal/relay"
 )
 
 func TestG2Channels(t *testing.T) {
@@ -23,6 +25,12 @@ func TestG2Channels(t *testing.T) {
 			}
 			if p.Override != "" {
 				input["converter"], input["upstream_path"] = "none", p.Override
+			}
+			// Baseline has the same provider but only OpenAI compatibility.
+			// Exercise its existing path, never add an adapter in the overlay.
+			const native = "openai_chat_to_ollama_chat"
+			if p.ollama() && relay.ValidConverter(native) {
+				input["converter"] = native
 			}
 			res, _ := srv.doAdmin(t, "POST", "/api/admin/channels", input)
 			if res.Code != 201 {
