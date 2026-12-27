@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -87,6 +88,14 @@ func waitForHostLedger(t *testing.T, r *mediaRig, minCaptures, minReleases int, 
 	}
 }
 
+func hostCheckType(t *testing.T, resp *http.Response, want string) {
+	t.Helper()
+	got, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || got != want {
+		t.Fatalf("HTTP %d response type %q, expected %q", resp.StatusCode, got, want)
+	}
+}
+
 func hostSend(t *testing.T, target, method, path, key, mime string, body []byte) (int, []byte) {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), method, target+path, bytes.NewReader(body))
@@ -106,39 +115,66 @@ func hostSend(t *testing.T, target, method, path, key, mime string, body []byte)
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	wantType := "application/json"
+	if resp.StatusCode == 200 {
+		switch {
+		case strings.HasSuffix(path, ":streamGenerateContent?alt=sse"):
+			wantType = "text/event-stream"
+		case path == "/v1/audio/speech":
+			wantType = "audio/mpeg"
+		}
+	}
+	hostCheckType(t, resp, wantType)
+	const limit = 2 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	prefix := "log_"
 	if strings.HasPrefix(path, "/v1/images/") || strings.HasPrefix(path, "/v1/audio/") || (method == "POST" && strings.HasPrefix(path, "/v1/videos")) {
 		prefix = "tsk_"
 	}
-	if err != nil || !strings.HasPrefix(resp.Header.Get("X-Request-ID"), prefix) || bytes.Contains(raw, []byte("private-")) || bytes.Contains(raw, []byte("sk-upstream-secret")) {
+	if err != nil || len(raw) > limit || !strings.HasPrefix(resp.Header.Get("X-Request-ID"), prefix) || bytes.Contains(raw, []byte("private-")) || bytes.Contains(raw, []byte("sk-upstream-secret")) {
 		t.Fatalf("untraceable or malformed reply %s http=%d err=%v", path, resp.StatusCode, err)
 	}
 	return resp.StatusCode, raw
 }
 
-type hostJSONCase struct{ ref, path, upstream, body, response, invalid, marker string }
+type hostJSONCase struct{ ref, path, upstream, body, response, invalid string }
+
+const hostInvalidResult = `{"error":{"message":"private-failure"}}`
+
+func inventoryJSONCases() []hostJSONCase {
+	return []hostJSONCase{
+		{"/v1/completions", "", "", legacyPrompt, legacyResult, `{"choices":[{"message":{"content":"wrong"},"index":0}]}`},
+		{"/v1/edits", "", "", `{"model":"test-model","input":"hi","instruction":"edit"}`, editResult, hostInvalidResult},
+		{"/v1/moderations", "", "", `{"model":"test-model","input":["a","b"]}`, modResult, `{"results":[{"flagged":false}]}`},
+		{"/v1/alpha/search", "", "", `{"model":"test-model","commands":{"search_query":[{"q":"news"}]}}`, toolSearch, hostInvalidResult},
+		{"/v1/tools/search", "", "", `{"query":"sample","type":"text"}`, toolSearch, hostInvalidResult},
+		{"/v1/tools/fetch", "", "", `{"url":"https://never-dial.invalid/private","model":"bypass"}`, fetchResult, `{}`},
+	}
+}
 
 func standardJSONCases() []hostJSONCase {
-	const embedding = `{"data":[{"index":0,"embedding":[0.5,0.25]}],"usage":{"prompt_tokens":2,"total_tokens":2}}`
 	const emptyVector = `{"data":[{"index":0,"embedding":[]}]}`
-	const bad = `{"error":{"message":"private-failure"}}`
-	return []hostJSONCase{
-		{"/v1/completions", "", "", legacyPrompt, legacyResult, `{"choices":[{"message":{"content":"wrong"},"index":0}]}`, `"text":"hello"`},
-		{"/v1/edits", "", "", `{"model":"test-model","input":"hi","instruction":"edit"}`, `{"object":"edit","choices":[{"index":0,"text":"edited"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`, bad, `"text":"edited"`},
-		{"/v1/moderations", "", "", `{"model":"test-model","input":["a","b"]}`, modResult, `{"results":[{"flagged":false}]}`, `"flagged":true`},
-		{"/v1/alpha/search", "", "", `{"model":"test-model","commands":{"search_query":[{"q":"news"}]}}`, toolSearch, bad, `"future_field":9007199254740993`},
-		{"/v1/tools/search", "", "", `{"query":"sample","type":"text"}`, toolSearch, bad, "https://source.invalid/z"},
-		{"/v1/tools/fetch", "", "", `{"url":"https://never-dial.invalid/private","model":"bypass"}`, `{"title":"Test","content":"# Example","source":"https://source.invalid/z"}`, `{}`, "https://source.invalid/z"},
-		{"/v1/embeddings", "", "", `{"model":"test-model","input":"example"}`, embedding, emptyVector, `[0.5,0.25]`},
-		{"/v1/engines/:model/embeddings", "/v1/engines/test-model/embeddings", "/v1/embeddings", `{"input":"example"}`, embedding, emptyVector, `[0.5,0.25]`},
-		{"/v1/rerank", "", "", `{"model":"test-model","query":"q","documents":["example"]}`, `{"results":[{"index":0,"relevance_score":0.7}],"usage":{"total_tokens":25}}`, `{"results":[{"index":1,"relevance_score":0.5}]}`, `"relevance_score":0.7`},
-		{"/v1/chat/completions", "", "", `{"model":"test-model","messages":[{"role":"user","content":"hello"}]}`, `{"id":"chatcmpl-x","object":"chat.completion","model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":2,"total_tokens":22}}`, bad, `"content":"done"`},
+	return append(inventoryJSONCases(), []hostJSONCase{
+		{"/v1/embeddings", "", "", `{"model":"test-model","input":"example"}`, embeddingResult, emptyVector},
+		{"/v1/engines/:model/embeddings", "/v1/engines/test-model/embeddings", "/v1/embeddings", `{"input":"example"}`, embeddingResult, emptyVector},
+		{"/v1/rerank", "", "", `{"model":"test-model","query":"q","documents":["example"]}`, `{"results":[{"index":0,"relevance_score":0.7}],"usage":{"total_tokens":25}}`, `{"results":[{"index":1,"relevance_score":0.5}]}`},
+		{"/v1/chat/completions", "", "", `{"model":"test-model","messages":[{"role":"user","content":"hello"}]}`, `{"id":"chatcmpl-x","object":"chat.completion","model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":2,"total_tokens":22}}`, hostInvalidResult},
+	}...)
+}
+
+func (tc hostJSONCase) upstreamBody() string {
+	switch tc.ref {
+	case "/v1/engines/:model/embeddings":
+		return `{"input":"example","model":"test-model"}`
+	case "/v1/tools/fetch":
+		return `{"url":"https://never-dial.invalid/private"}`
+	default:
+		return tc.body
 	}
 }
 
 type hostJSONWire struct {
-	target, response string
+	target, body, response string
 }
 
 func TestE05HostJSON(t *testing.T) {
@@ -148,17 +184,11 @@ func TestE05HostJSON(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
 		calls.Add(1)
 		fp := expected.Swap(nil)
-		var payload map[string]any
-		if fp == nil || q.Method != "POST" || fp.target != q.URL.Path || q.URL.RawQuery != "" || q.Header.Get("Authorization") != "Bearer sk-upstream-secret" || q.Header.Get("Cookie") != "" || json.NewDecoder(q.Body).Decode(&payload) != nil || len(payload) == 0 {
+		body, err := io.ReadAll(q.Body)
+		if fp == nil || q.Method != "POST" || fp.target != q.URL.Path || q.URL.RawQuery != "" || q.Header.Get("Authorization") != "Bearer sk-upstream-secret" || q.Header.Get("Cookie") != "" || q.Header.Get("X-Api-Key") != "" || err != nil || !hostJSONEqual(body, fp.body) {
 			t.Errorf("unexpected dispatch %s %s", q.Method, q.URL.Path)
 			w.WriteHeader(400)
 			return
-		}
-		if strings.Contains(q.URL.Path, "/tools/") && payload["model"] != nil {
-			t.Error("tool model must not escape routing")
-		}
-		if q.URL.Path == "/v1/embeddings" && payload["model"] != "test-model" {
-			t.Error("bad engine projection")
 		}
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, fp.response)
@@ -198,23 +228,22 @@ func TestE05HostJSON(t *testing.T) {
 							if scenario == "upstream_failure" {
 								reply = tc.invalid
 							}
-							expected.Store(&hostJSONWire{tc.upstream, reply})
+							expected.Store(&hostJSONWire{tc.upstream, tc.upstreamBody(), reply})
 						}
 						code, raw := hostSend(t, target, "POST", tc.path, key, "application/json", []byte(tc.body))
 						after := hostLedger(t, r)
 						row := hostProof{transport, "POST", tc.ref, "json", scenario, code, "", int(calls.Load() - before), after.Captures - total.Captures, after.Releases - total.Releases}
-						var doc map[string]any
-						if expected.Swap(nil) != nil || json.Unmarshal(raw, &doc) != nil {
-							t.Fatalf("missing transmission or JSON, code %d", code)
+						if expected.Swap(nil) != nil {
+							t.Fatalf("missing transmission, code %d", code)
 						}
 						switch scenario {
 						case "success":
-							if code != 200 || row.Calls != 1 || row.Captures != 1 || row.Releases != 0 || !bytes.Contains(raw, []byte(tc.marker)) || doc["error"] != nil {
+							if code != 200 || row.Calls != 1 || row.Captures != 1 || row.Releases != 0 || !tc.matches(raw) {
 								t.Fatalf("bad delivery %+v", row)
 							}
 							row.Result = "decoded"
 						case "upstream_failure":
-							if code != 502 || row.Calls != 1 || row.Captures != 0 || row.Releases != 1 || doc["error"] == nil {
+							if code != 502 || row.Calls != 1 || row.Captures != 0 || row.Releases != 1 || !hostError(raw) {
 								t.Fatalf("invalid upstream result not rejected %+v", row)
 							}
 							row.Result = "invalid_upstream"
@@ -228,7 +257,7 @@ func TestE05HostJSON(t *testing.T) {
 									releases = 1
 								}
 							}
-							if code != want || row.Calls != 0 || row.Captures != 0 || row.Releases != releases || doc["error"] == nil {
+							if code != want || row.Calls != 0 || row.Captures != 0 || row.Releases != releases || !hostError(raw) {
 								t.Fatalf("invalid denial %+v", row)
 							}
 							row.Result = "no_dispatch"

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -31,7 +32,7 @@ func (p *hostVideoPeer) serve(t *testing.T, w http.ResponseWriter, q *http.Reque
 	}
 	if q.URL.Path == "/bytes" {
 		p.reads.Add(1)
-		if q.Header.Get("Authorization") != "" || q.URL.RawQuery != "sig=private" {
+		if (q.Method != "GET" && q.Method != "HEAD") || q.Header.Get("Authorization") != "" || q.URL.RawQuery != "sig=private" {
 			t.Error("wrong content identity")
 		}
 		if p.expired.Load() {
@@ -51,8 +52,10 @@ func (p *hostVideoPeer) serve(t *testing.T, w http.ResponseWriter, q *http.Reque
 	}
 	if q.Method == "POST" {
 		n := p.submits.Add(1)
-		var m wireMap
-		if q.URL.Path != mediaArkPath || json.NewDecoder(q.Body).Decode(&m) != nil || m["model"] != "seedance-test" || m["content"] == nil {
+		raw, err := io.ReadAll(q.Body)
+		m, valid := hostObject(raw)
+		content := []any{wireMap{"type": "text", "text": "a sunset"}}
+		if q.URL.RequestURI() != mediaArkPath || err != nil || !valid || m["model"] != "seedance-test" || !reflect.DeepEqual(m["content"], content) {
 			t.Errorf("wrong task envelope %s", q.URL.Path)
 		}
 		if p.reject.Load() {
@@ -65,7 +68,7 @@ func (p *hostVideoPeer) serve(t *testing.T, w http.ResponseWriter, q *http.Reque
 	}
 	p.polls.Add(1)
 	id := strings.TrimPrefix(q.URL.Path, mediaArkPath+"/")
-	if q.Method != "GET" || id != fmt.Sprintf("private-job-%d", p.submits.Load()) {
+	if q.Method != "GET" || q.URL.RawQuery != "" || id != fmt.Sprintf("private-job-%d", p.submits.Load()) {
 		t.Errorf("wrong poll %s", q.URL.Path)
 	}
 	if p.failJob.Load() {
@@ -77,11 +80,28 @@ func (p *hostVideoPeer) serve(t *testing.T, w http.ResponseWriter, q *http.Reque
 
 func hostVideoDecode(t *testing.T, raw []byte) wireMap {
 	t.Helper()
-	var m wireMap
-	if json.Unmarshal(raw, &m) != nil || bytes.Contains(raw, []byte("private")) {
+	m, ok := hostObject(raw)
+	if !ok || bytes.Contains(raw, []byte("private")) {
 		t.Fatal("invalid local task envelope")
 	}
 	return m
+}
+
+func hostVideoMatches(m wireMap, id, status string) bool {
+	if !strings.HasPrefix(id, "tsk_") || m["id"] != id || m["task_id"] != id || m["object"] != "video.generation" ||
+		m["model"] != "seedance-test" || m["status"] != status || m["error"] != nil {
+		return false
+	}
+	if status != "succeeded" {
+		return m["data"] == nil && m["result_url"] == nil && m["artifacts"] == nil
+	}
+	path := "/v1/tasks/" + id + "/artifacts/1/content"
+	artifacts, _ := m["artifacts"].([]any)
+	if len(artifacts) != 1 || m["result_url"] != path || !reflect.DeepEqual(m["data"], []any{wireMap{"url": path}}) {
+		return false
+	}
+	first, _ := artifacts[0].(wireMap)
+	return first["kind"] == "video" && first["url"] == path && first["ordinal"] == json.Number("1") && first["state"] == "reference_ready"
 }
 
 func hostVideoFetch(t *testing.T, target, path, key, method string) (int, []byte) {
@@ -138,7 +158,7 @@ func TestE05HostVideo(t *testing.T) {
 			wantCode, calls, charged, returned, result := 401, 0, 0, 0, "no_dispatch"
 			switch scenario {
 			case "success", "prepare_failed_job":
-				if code != 202 || id == "" || m["status"] != "queued" {
+				if code != 202 || !hostVideoMatches(m, id, "queued") {
 					t.Fatalf("wrong accept status=%d task=%v", code, m["status"])
 				}
 				r.other.srv.taskService.PollOnce(t.Context())
@@ -159,7 +179,7 @@ func TestE05HostVideo(t *testing.T) {
 			}
 			after := hostLedger(t, r)
 			row := hostProof{plane, "POST", mediaPath, "create", scenario, code, result, int(p.calls.Load() - before), after.Captures - state.Captures, after.Releases - state.Releases}
-			if code != wantCode || row.Calls != calls || row.Captures != charged || row.Releases != returned || (code != 202 && m["error"] == nil) {
+			if code != wantCode || row.Calls != calls || row.Captures != charged || row.Releases != returned || (code != 202 && !hostError(raw)) {
 				t.Fatalf("wrong video submit %+v", row)
 			}
 			if !failed {
@@ -212,8 +232,10 @@ func TestE05HostVideo(t *testing.T) {
 									if m["fail_reason"] != "upstream reported failure" {
 										t.Error("missing public failure category")
 									}
+								} else if !reflect.DeepEqual(m["usage"], wireMap{"prompt_tokens": json.Number("0"), "completion_tokens": json.Number("100000"), "total_tokens": json.Number("100000")}) {
+									t.Error("video usage mismatch")
 								}
-								if m["id"] != taskID || m["status"] != status {
+								if !hostVideoMatches(m, taskID, status) {
 									t.Fatalf("wrong terminal code=%d state=%v", code, m["status"])
 								}
 							}
@@ -222,6 +244,9 @@ func TestE05HostVideo(t *testing.T) {
 						}
 						after := hostLedger(t, r)
 						row := hostProof{plane, op.method, ref, op.action, scenario, code, result, int(p.calls.Load() - before), after.Captures - state.Captures, after.Releases - state.Releases}
+						if code >= 400 && op.method != "HEAD" && !hostError(raw) {
+							t.Fatalf("invalid video error status %d", code)
+						}
 						if wantCode != code || row.Calls != calls || int(p.reads.Load()-reads) != calls || row.Captures != 0 || row.Releases != 0 {
 							t.Fatalf("wrong video fetch %+v", row)
 						}

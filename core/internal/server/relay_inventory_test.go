@@ -18,6 +18,10 @@ const legacyResult = `{"id":"cmpl-one","object":"text_completion","model":"test-
 const toolSearch = `{"results":[{"title":"fixture","url":"https://source.invalid/z","snippet":"a","rerank_score":1.25}],"future_field":9007199254740993}`
 const modResult = `{"id":"mod-1","model":"test-model","results":[{"flagged":false,"categories":{"hate":false},"category_scores":{"hate":0.001}},{"flagged":true,"categories":{"hate":true},"category_scores":{"hate":0.99}}]}`
 
+const editResult = `{"object":"edit","choices":[{"index":0,"text":"edited"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`
+const fetchResult = `{"title":"Test","content":"# Example","source":"https://source.invalid/z"}`
+const embeddingResult = `{"data":[{"index":0,"embedding":[0.5,0.25]}],"usage":{"prompt_tokens":2,"total_tokens":2}}`
+
 func inventoryFixture(t *testing.T, base string, enabled bool) (*gin999, string) {
 	t.Helper()
 	app, _ := setupRelayServer(t)
@@ -56,12 +60,14 @@ func configureInventory(t *testing.T, app *gin999, org uint64, base string, enab
 }
 
 func TestE05Inventory(t *testing.T) {
+	stream := strings.TrimSuffix(legacyPrompt, "}") + `,"stream":true}`
+	cases := inventoryJSONCases()
 	var calls atomic.Int32
 	bad := atomic.Bool{}
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		raw, _ := io.ReadAll(r.Body)
-		if r.Header.Get("Authorization") != "Bearer sk-upstream-secret" || r.Header.Get("X-Api-Key") != "" || r.Header.Get("Cookie") != "" || r.URL.RawQuery != "" {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil || r.Method != "POST" || r.Header.Get("Authorization") != "Bearer sk-upstream-secret" || r.Header.Get("X-Api-Key") != "" || r.Header.Get("Cookie") != "" || r.URL.RawQuery != "" {
 			t.Error("customer headers/URL escaped the boundary")
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -71,22 +77,21 @@ func TestE05Inventory(t *testing.T) {
 				fmt.Fprint(w, `{"data":[{"index":0,"embedding":[]}]}`)
 				return
 			}
-			var obj map[string]any
-			if json.Unmarshal(raw, &obj) != nil || obj["model"] != "test-model" {
+			if !hostJSONEqual(raw, `{"input":"example","model":"test-model"}`) {
 				t.Errorf("engine model not applied")
 			}
-			fmt.Fprint(w, `{"data":[{"index":0,"embedding":[0.5,0.25]}],"usage":{"prompt_tokens":2,"total_tokens":2}}`)
+			fmt.Fprint(w, embeddingResult)
 		case "/v1/completions":
-			if bytes.Contains(raw, []byte("messages")) || !bytes.Contains(raw, []byte("prompt")) {
-				t.Error("prompt rewritten as chat")
-			}
-			if bytes.Contains(raw, []byte(`"stream":true`)) {
+			if hostJSONEqual(raw, stream) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				fmt.Fprintf(w, "data: %s\n\n", legacyResult)
 				if !bad.Load() {
 					fmt.Fprint(w, "data: [DONE]\n\n")
 				}
 				return
+			}
+			if !hostJSONEqual(raw, legacyPrompt) {
+				t.Error("legacy prompt was changed")
 			}
 			if bad.Load() {
 				fmt.Fprint(w, `{"choices":[{"message":{"content":"wrong"},"index":0,"finish_reason":"stop"}]}`)
@@ -98,7 +103,7 @@ func TestE05Inventory(t *testing.T) {
 				fmt.Fprint(w, `{"choices":[{"message":{"content":"wrong"},"index":0}]}`)
 				return
 			}
-			fmt.Fprint(w, `{"object":"edit","choices":[{"index":0,"text":"edited"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`)
+			fmt.Fprint(w, editResult)
 		case "/v1/moderations":
 			if bad.Load() {
 				fmt.Fprint(w, `{"results":[{"flagged":false}]}`)
@@ -112,14 +117,14 @@ func TestE05Inventory(t *testing.T) {
 			}
 			fmt.Fprint(w, toolSearch)
 		case "/v1/tools/fetch":
-			if bytes.Contains(raw, []byte("model")) {
+			if !hostJSONEqual(raw, `{"url":"https://never-dial.invalid/private"}`) {
 				t.Error("caller overrode tool routing name")
 			}
 			if bad.Load() {
 				fmt.Fprint(w, `{}`)
 				return
 			}
-			fmt.Fprint(w, `{"title":"Test","content":"# Example","source":"https://source.invalid/z"}`)
+			fmt.Fprint(w, fetchResult)
 		default:
 			t.Errorf("unexpected up path %q", r.URL.Path)
 			w.WriteHeader(404)
@@ -127,14 +132,6 @@ func TestE05Inventory(t *testing.T) {
 	}))
 	t.Cleanup(up.Close)
 	app, key := inventoryFixture(t, up.URL+"/v1", true)
-	cases := []struct{ path, body, result string }{
-		{"/v1/completions", legacyPrompt, `"text":"hello"`},
-		{"/v1/edits", `{"model":"test-model","input":"hi","instruction":"edit"}`, `"text":"edited"`},
-		{"/v1/moderations", `{"model":"test-model","input":["a","b"]}`, `"flagged":true`},
-		{"/v1/alpha/search", `{"model":"test-model","commands":{"search_query":[{"q":"news"}]}}`, `"future_field":9007199254740993`},
-		{"/v1/tools/search", `{"query":"sample","type":"text"}`, `https://source.invalid/z`},
-		{"/v1/tools/fetch", `{"url":"https://never-dial.invalid/private","model":"bypass"}`, `https://source.invalid/z`},
-	}
 	exerciseVendorIngress(t, app, func(t *testing.T, target string) {
 		call := func(method, path, body, k string, want int) string {
 			t.Helper()
@@ -152,15 +149,20 @@ func TestE05Inventory(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer resp.Body.Close()
+			wantType := "application/json"
+			if body == stream && want == 200 {
+				wantType = "text/event-stream"
+			}
+			hostCheckType(t, resp, wantType)
 			b, err := io.ReadAll(resp.Body)
-			if err != nil || resp.StatusCode != want || !strings.HasPrefix(resp.Header.Get("X-Request-ID"), "log_") || bytes.Contains(b, []byte("private-")) {
+			if err != nil || resp.StatusCode != want || (want >= 400 && !hostError(b)) || !strings.HasPrefix(resp.Header.Get("X-Request-ID"), "log_") || bytes.Contains(b, []byte("private-")) {
 				t.Fatalf("%s got %d want %d %.180s err=%v", path, resp.StatusCode, want, b, err)
 			}
 			return string(b)
 		}
 		list := call("GET", "/v1/models", "", key, 200)
 		detail := call("GET", "/v1/models/test-model", "", key, 200)
-		if !strings.Contains(list, detail) || strings.Contains(list, "hidden-model") {
+		if !hostCatalogMatches([]byte(list), "/v1/models", true) || !hostCatalogMatches([]byte(detail), "/v1/models/:model", true) {
 			t.Fatalf("visibility mismatch %.180s %.180s", list, detail)
 		}
 		call("GET", "/v1/models/hidden-model", "", key, 404)
@@ -175,12 +177,15 @@ func TestE05Inventory(t *testing.T) {
 		if prior != calls.Load() {
 			t.Fatal("unauthorized embedding dispatched")
 		}
-		if !strings.Contains(call("POST", embedURL, embedPayload, key, 200), `[0.5,0.25]`) {
+		if !hostJSONEqual([]byte(call("POST", embedURL, embedPayload, key, 200)), embeddingResult) || calls.Load() != prior+1 {
 			t.Fatal("missing vector")
 		}
 		bad.Store(true)
 		call("POST", embedURL, embedPayload, key, 502)
 		bad.Store(false)
+		if calls.Load() != prior+2 {
+			t.Fatal("expected one malformed embedding dispatch")
+		}
 		before := calls.Load()
 		call("POST", "/v1/engines/test-model/embeddings", `{"input":"example","model":"hidden-model"}`, key, 400)
 		if calls.Load() != before {
@@ -188,26 +193,29 @@ func TestE05Inventory(t *testing.T) {
 		}
 		for _, tc := range cases {
 			n := calls.Load()
-			call("POST", tc.path, tc.body, "", 401)
+			call("POST", tc.ref, tc.body, "", 401)
 			if calls.Load() != n {
 				t.Fatal("unauthenticated dispatch")
 			}
-			got := call("POST", tc.path, tc.body, key, 200)
-			if calls.Load() != n+1 || !strings.Contains(got, tc.result) || strings.Contains(got, `"message":`) {
-				t.Fatalf("%s %.220s calls=%d", tc.path, got, calls.Load()-n)
+			got := call("POST", tc.ref, tc.body, key, 200)
+			if calls.Load() != n+1 || !tc.matches([]byte(got)) {
+				t.Fatalf("%s %.220s calls=%d", tc.ref, got, calls.Load()-n)
 			}
 			bad.Store(true)
-			call("POST", tc.path, tc.body, key, 502)
+			call("POST", tc.ref, tc.body, key, 502)
 			bad.Store(false)
+			if calls.Load() != n+2 {
+				t.Fatalf("%s expected one malformed result dispatch", tc.ref)
+			}
 		}
-		stream := strings.TrimSuffix(legacyPrompt, "}") + `,"stream":true}`
+		before = calls.Load()
 		wire := call("POST", "/v1/completions", stream, key, 200)
-		if strings.Count(wire, "[DONE]") != 1 || !strings.Contains(wire, `"text":"hello"`) {
+		if calls.Load() != before+1 || !hostCompletionStreamOK(wire, false) {
 			t.Fatalf("bad stream %.200s", wire)
 		}
 		bad.Store(true)
 		wire = call("POST", "/v1/completions", stream, key, 200)
-		if strings.Contains(wire, "[DONE]") || !strings.Contains(wire, "error") {
+		if calls.Load() != before+2 || !hostCompletionStreamOK(wire, true) {
 			t.Errorf("truncated wire %.260s", wire)
 		}
 		bad.Store(false)
@@ -231,9 +239,9 @@ func TestE05Inventory(t *testing.T) {
 	exerciseVendorIngress(t, app2, func(t *testing.T, target string) {
 		n := calls.Load()
 		for _, tc := range cases {
-			vendorHTTP(t, target, "POST", tc.path, key2, tc.body, 503)
-			if calls.Load() != n {
-				t.Fatalf("%s missing grants still dispatched", tc.path)
+			raw := vendorHTTP(t, target, "POST", tc.ref, key2, tc.body, 503)
+			if !hostError(raw) || calls.Load() != n {
+				t.Fatalf("%s missing grants still dispatched", tc.ref)
 			}
 		}
 	})

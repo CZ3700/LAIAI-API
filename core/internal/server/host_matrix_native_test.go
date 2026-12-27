@@ -2,8 +2,8 @@ package server
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,7 +16,7 @@ import (
 // A wildcard is a route, not an operation. Exercise both versions and each
 // supported action with a real downstream decoder and a separate HTTP peer.
 type hostNativeCase struct {
-	action, ref, path, upstream, body, response, marker string
+	action, ref, path, upstream, body, response string
 }
 
 func hostNativeCases(transport string) []hostNativeCase {
@@ -25,22 +25,22 @@ func hostNativeCases(transport string) []hostNativeCase {
 	id := "resp_" + transport
 	response := strings.Replace(protocolResponseOK, "resp_a", id, 1)
 	cases := []hostNativeCase{
-		{"messages", "/v1/messages", "/v1/messages", "/v1/messages", `{"model":"claude-a","max_tokens":64,"messages":[{"role":"user","content":"hello"}]}`, answer, `"text":"answer"`},
-		{"responses", "/v1/responses", "/v1/responses", "/responses", `{"model":"test-model","input":"hello","store":true}`, response, `"call_id":"c1"`},
-		{"retrieve", "/v1/responses/:response_id", "/v1/responses/" + id, "/responses/" + id, "", response, `"id":"` + id + `"`},
-		{"compact", "/v1/responses/compact", "/v1/responses/compact", "/responses/compact", `{"model":"test-model","input":"summarize"}`, compact, `"type":"compaction"`},
+		{"messages", "/v1/messages", "/v1/messages", "/v1/messages", `{"model":"claude-a","max_tokens":64,"messages":[{"role":"user","content":"hello"}]}`, answer},
+		{"responses", "/v1/responses", "/v1/responses", "/responses", `{"model":"test-model","input":"hello","store":true}`, response},
+		{"retrieve", "/v1/responses/:response_id", "/v1/responses/" + id, "/responses/" + id, "", response},
+		{"compact", "/v1/responses/compact", "/v1/responses/compact", "/responses/compact", `{"model":"test-model","input":"summarize"}`, compact},
 	}
 	for _, version := range []string{"v1", "v1beta"} {
 		for _, action := range []string{"generateContent", "streamGenerateContent", "countTokens"} {
 			path := "/" + version + "/models/g-model:" + action
-			response, marker := gemOne, `"text":"ok"`
+			response := gemOne
 			switch action {
 			case "streamGenerateContent":
 				path += "?alt=sse"
 			case "countTokens":
-				response, marker = `{"totalTokens":197,"private":"upstream-private"}`, `"totalTokens":197`
+				response = `{"totalTokens":197,"private":"upstream-private"}`
 			}
-			cases = append(cases, hostNativeCase{action, "/" + version + "/models/*path", path, path, gemPlain, response, marker})
+			cases = append(cases, hostNativeCase{action, "/" + version + "/models/*path", path, path, gemPlain, response})
 		}
 	}
 	return cases
@@ -55,22 +55,23 @@ type hostNativeExchange struct {
 func (x hostNativeExchange) serve(t *testing.T, w http.ResponseWriter, req *http.Request) {
 	t.Helper()
 	tc := x.tc
-	var in map[string]any
-	if req.Method != x.method || req.URL.RequestURI() != tc.upstream || req.Header.Get("Cookie") != "" || (x.method == "POST" && json.NewDecoder(req.Body).Decode(&in) != nil) {
+	body, err := io.ReadAll(req.Body)
+	if req.Method != x.method || req.URL.RequestURI() != tc.upstream || req.Header.Get("Cookie") != "" || err != nil ||
+		(x.method == "POST" && !hostJSONEqual(body, tc.body)) || (x.method == "GET" && len(body) != 0) {
 		t.Errorf("bad %s dispatch %s %s", tc.action, req.Method, req.URL.RequestURI())
 	}
 	auth := req.Header.Get("Authorization")
 	switch tc.action {
 	case "messages":
-		if req.Header.Get("x-api-key") != "synthetic-upstream" || auth != "" || req.Header.Get("anthropic-version") != "2023-06-01" || in["model"] != "claude-a" || in["max_tokens"] != float64(64) {
+		if req.Header.Get("x-api-key") != "synthetic-upstream" || auth != "" || req.Header.Get("anthropic-version") != "2023-06-01" {
 			t.Error("messages envelope changed")
 		}
 	case "countTokens", "generateContent", "streamGenerateContent":
-		if req.Header.Get("x-goog-api-key") != "synthetic-upstream" || auth != "" || in["contents"] == nil {
+		if req.Header.Get("x-goog-api-key") != "synthetic-upstream" || auth != "" {
 			t.Error("Gemini envelope changed")
 		}
 	default:
-		if auth != "Bearer sk-upstream-secret" || (x.method == "POST" && (in["model"] != "test-model" || in["input"] == nil)) {
+		if auth != "Bearer sk-upstream-secret" {
 			t.Error("Responses envelope changed")
 		}
 	}
@@ -117,7 +118,7 @@ func TestE05HostNative(t *testing.T) {
 					continue
 				}
 				code, raw := hostSend(t, target, "POST", tc.path, r.key, "application/json", []byte(tc.body))
-				if code != 503 || calls.Load() != 0 || hostLedger(t, r).Captures != 0 || !json.Valid(raw) {
+				if code != 503 || calls.Load() != 0 || hostLedger(t, r).Captures != 0 || !hostError(raw) {
 					t.Fatalf("unbound storage status=%d transmissions=%d", code, calls.Load())
 				}
 			}
@@ -156,13 +157,6 @@ func TestE05HostNative(t *testing.T) {
 						if expected.Swap(nil) != nil || bytes.Contains(raw, []byte("upstream-private")) {
 							t.Fatalf("unexpected upstream handling %+v", row)
 						}
-						var doc map[string]any
-						if tc.action == "streamGenerateContent" && code == 200 {
-							raw = bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("data: ")))
-						}
-						if json.Unmarshal(raw, &doc) != nil {
-							t.Fatalf("malformed envelope %+v", row)
-						}
 						wantCalls, wantCapture, wantRelease, wantCode := 0, 0, 0, 401
 						bill := 1
 						if tc.action == "retrieve" || tc.action == "countTokens" {
@@ -172,7 +166,7 @@ func TestE05HostNative(t *testing.T) {
 						case "success":
 							row.Result = "decoded"
 							wantCalls, wantCapture, wantCode = 1, bill, 200
-							if !strings.Contains(string(raw), tc.marker) || doc["error"] != nil {
+							if !tc.matches(raw) {
 								t.Fatalf("invalid result %+v", row)
 							}
 						case "upstream_failure":
@@ -191,7 +185,7 @@ func TestE05HostNative(t *testing.T) {
 								}
 							}
 						}
-						if (scenario != "success" && doc["error"] == nil) || row.Calls != wantCalls || row.Captures != wantCapture || row.Releases != wantRelease || code != wantCode {
+						if (scenario != "success" && !hostError(raw)) || row.Calls != wantCalls || row.Captures != wantCapture || row.Releases != wantRelease || code != wantCode {
 							t.Fatalf("wrong host result %+v", row)
 						}
 						row.emit(t)

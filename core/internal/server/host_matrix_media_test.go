@@ -2,12 +2,12 @@ package server
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -43,6 +43,20 @@ type hostMediaRequest struct {
 	fail                            bool
 }
 
+const hostImageResult = `{"created":1700000000,"data":[{"b64_json":"` + fixtureImageBase64 + `"}]}`
+const hostTranscript = `{"text":"verified"}`
+
+func (tc hostMediaRequest) matches(raw []byte) bool {
+	switch {
+	case tc.path == "/v1/audio/speech":
+		return bytes.Equal(raw, fixtureMP3())
+	case strings.HasPrefix(tc.path, "/v1/images/"):
+		return hostJSONEqual(raw, hostImageResult)
+	default:
+		return hostJSONEqual(raw, hostTranscript)
+	}
+}
+
 func TestE05HostMedia(t *testing.T) {
 	hostProofOptIn(t)
 	var pending atomic.Pointer[hostMediaRequest]
@@ -50,13 +64,13 @@ func TestE05HostMedia(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
 		calls.Add(1)
 		tc := pending.Swap(nil)
-		if tc == nil || q.Method != "POST" || q.URL.Path != tc.path || q.Header.Get("Authorization") != "Bearer sk-upstream-secret" || q.Header.Get("Cookie") != "" {
+		if tc == nil || q.Method != "POST" || q.URL.RequestURI() != tc.path || q.Header.Get("Authorization") != "Bearer sk-upstream-secret" || q.Header.Get("Cookie") != "" {
 			t.Errorf("unexpected transmission %s %s", q.Method, q.URL.Path)
 			w.WriteHeader(400)
 			return
 		}
 		if tc.field != "" {
-			f, _, err := q.FormFile(tc.field)
+			f, file, err := q.FormFile(tc.field)
 			if err != nil {
 				t.Error("lost media file")
 				w.WriteHeader(400)
@@ -64,12 +78,19 @@ func TestE05HostMedia(t *testing.T) {
 			}
 			defer f.Close()
 			blob, err := io.ReadAll(f)
-			if err != nil || !bytes.Equal(blob, tc.file) || q.FormValue("model") != tc.model {
+			fields := map[string][]string{"model": {tc.model}}
+			name := "audio.mp3"
+			if tc.field == "image" {
+				name = "sample.png"
+				fields["prompt"] = []string{"fixture"}
+			}
+			if err != nil || !bytes.Equal(blob, tc.file) || file.Filename != name || !reflect.DeepEqual(q.MultipartForm.Value, fields) ||
+				len(q.MultipartForm.File) != 1 || len(q.MultipartForm.File[tc.field]) != 1 {
 				t.Error("changed multipart payload")
 			}
 		} else {
-			var body struct{ Model string }
-			if json.NewDecoder(q.Body).Decode(&body) != nil || body.Model != tc.model {
+			body, err := io.ReadAll(q.Body)
+			if err != nil || !hostJSONEqual(body, string(tc.raw)) {
 				t.Error("changed JSON payload")
 			}
 		}
@@ -83,9 +104,9 @@ func TestE05HostMedia(t *testing.T) {
 			w.Header().Set("Content-Type", "audio/mpeg")
 			_, _ = w.Write(fixtureMP3())
 		case strings.HasPrefix(tc.path, "/v1/images/"):
-			fmt.Fprintf(w, `{"created":1700000000,"data":[{"b64_json":%q}]}`, fixtureImageBase64)
+			fmt.Fprint(w, hostImageResult)
 		default:
-			fmt.Fprint(w, `{"text":"verified"}`)
+			fmt.Fprint(w, hostTranscript)
 		}
 	}))
 	t.Cleanup(up.Close)
@@ -139,30 +160,8 @@ func TestE05HostMedia(t *testing.T) {
 						if pending.Swap(nil) != nil || code != expectedCode || row.Calls != posts || row.Captures != charges || row.Releases != releases {
 							t.Fatalf("transport/settlement %+v", row)
 						}
-						var obj struct {
-							Error json.RawMessage
-							Text  string
-							Data  []struct {
-								B64 string `json:"b64_json"`
-							}
-						}
-						switch {
-						case code != 200:
-							if json.Unmarshal(raw, &obj) != nil || len(obj.Error) == 0 {
-								t.Fatal("missing error")
-							}
-						case tc.path == "/v1/audio/speech":
-							if !bytes.Equal(raw, fixtureMP3()) {
-								t.Fatal("audio integrity")
-							}
-						case strings.HasPrefix(tc.path, "/v1/images/"):
-							if json.Unmarshal(raw, &obj) != nil || len(obj.Data) != 1 || obj.Data[0].B64 != fixtureImageBase64 {
-								t.Fatal("image integrity")
-							}
-						default:
-							if json.Unmarshal(raw, &obj) != nil || obj.Text != "verified" {
-								t.Fatal("transcript integrity")
-							}
+						if code == 200 && !tc.matches(raw) || code != 200 && !hostError(raw) {
+							t.Fatalf("invalid media response for %s", tc.path)
 						}
 						row.emit(t)
 					})
