@@ -175,29 +175,41 @@ func (s *Service) checkCreateWindow(ctx context.Context, in SubmitInput, run *ta
 	if rl, ok := s.routeAuthority(); ok {
 		rates, ok := rl.PlanCreationRates(in.OrgID, in.Model, limit)
 		if !ok {
-			return keyed, errUnavailable
+			return resuming, errUnavailable
 		}
 		rpm = rates.OrgRPM
 		var taskID string
 		if keyed {
 			taskID = run.TaskID
 		}
-		// Only the first owner knows there cannot already be a Redis
-		// receipt. A takeover must confirm that receipt before proceeding.
+		// A takeover must confirm any previous coordinator debit. A
+		// fresh owner can use local credit, including a concurrent refill.
+		var status int
+		var uncertain bool
 		if keyed && run.LeaseEpoch == 1 {
-			if take := rates.LocalGrant(); take != nil {
-				keep, localErr := s.tryLocalCreation(ctx, in, run, limit, rpm, take)
+			if hot := rates.LocalGrant(); hot != nil {
+				keep, localErr := s.tryLocalCreation(ctx, in, run, limit, rpm, hot)
 				if !errors.Is(localErr, errNoCreationGrant) {
 					return keep, localErr
 				}
 			}
+			var held *admission.TaskGrant
+			held, status, uncertain = rates.FreshCreation(ctx, taskID)
+			if held != nil {
+				keep, localErr := s.tryLocalCreation(ctx, in, run, limit, rpm, held)
+				if errors.Is(localErr, errNoCreationGrant) {
+					return false, errCreateWindow
+				}
+				return keep, localErr
+			}
+		} else {
+			status, uncertain = rates.Reserve(ctx, taskID)
 		}
-		status, uncertain := rates.Reserve(ctx, taskID)
 		if status == http.StatusTooManyRequests {
 			return resuming || uncertain, errCreateWindow
 		}
 		if status != 0 {
-			return keyed, errUnavailable
+			return resuming || uncertain, errUnavailable
 		}
 	} else {
 		allowed, cap := s.Gate.AllowModelRate(in.OrgID, in.Model)
@@ -220,24 +232,26 @@ func (s *Service) checkCreateWindow(ctx context.Context, in SubmitInput, run *ta
 	return false, err
 }
 
-func (s *Service) tryLocalCreation(ctx context.Context, in SubmitInput, run *taskRun, limit, rpm int, take func() *admission.Receipt) (bool, error) {
-	grant, err := s.commitCreation(ctx, in, run, limit, rpm, take)
-	if err == nil || errors.Is(err, errNoCreationGrant) || errors.Is(err, errCreateWindow) {
+func (s *Service) tryLocalCreation(ctx context.Context, in SubmitInput, run *taskRun, limit, rpm int, local *admission.TaskGrant) (bool, error) {
+	spent, err := s.commitCreation(ctx, in, run, limit, rpm, local.Take)
+	if err == nil {
+		return false, nil
+	}
+	if spent != nil {
+		// COMMIT may have succeeded. A locking read waits for its outcome,
+		// whereas a snapshot could still see the uncommitted owner's old row.
+		check, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		q := ownedReservation(s.DB.WithContext(check), run).Where("NOT admitted").
+			Clauses(clause.Locking{Strength: "UPDATE"}).Select("task_id")
+		if q.Take(&taskRun{}).Error != nil {
+			return true, errUnavailable
+		}
+	}
+	local.Refund(ctx)
+	if errors.Is(err, errNoCreationGrant) || errors.Is(err, errCreateWindow) {
 		return false, err
 	}
-	if grant == nil {
-		return false, errUnavailable // failed before the local withdrawal
-	}
-	// COMMIT may have succeeded. A locking read waits for its outcome,
-	// whereas a snapshot could still see the uncommitted owner's old row.
-	check, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	q := ownedReservation(s.DB.WithContext(check), run).Where("NOT admitted").
-		Clauses(clause.Locking{Strength: "UPDATE"}).Select("task_id")
-	if q.Take(&taskRun{}).Error != nil {
-		return true, errUnavailable
-	}
-	_ = grant.Settle(check, 0, true)
 	return false, errUnavailable
 }
 

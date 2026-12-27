@@ -168,8 +168,14 @@ func (r *Relay) PlanCreationRates(org uint64, model string, limit int) (Creation
 	return CreationRates{OrgRPM: rpm, windows: &r.windows, rules: rules}, true
 }
 
-func (p CreationRates) LocalGrant() func() *admission.Receipt {
+func (p CreationRates) LocalGrant() *admission.TaskGrant {
 	return p.windows.LocalTaskCreationGrant(p.rules)
+}
+
+// FreshCreation may discover that a concurrent refill just supplied
+// local credit. The task owner still has to fence its use in PG.
+func (p CreationRates) FreshCreation(ctx context.Context, taskID string) (*admission.TaskGrant, int, bool) {
+	return p.windows.AcquireTaskCreation(ctx, taskID, p.rules, true)
 }
 
 // Reserve accepts a server-elected task ID, or an empty ID for a fresh

@@ -71,10 +71,20 @@ func TestR10TaskCreationWindow(t *testing.T) {
 	t.Run("a late batch reply cannot create next-minute credit", func(t *testing.T) {
 		a := gateway(cli, 3, 3)
 		start := now
+		before, err := cli.DBSize(t.Context()).Result()
+		if err != nil {
+			t.Fatal(err)
+		}
 		a.windows.Now = func() time.Time {
-			at := now
-			now = start.Add(time.Minute)
-			return at
+			// Move forward only after the script created its counters.
+			n, err := cli.DBSize(t.Context()).Result()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n > before {
+				now = start.Add(time.Minute)
+			}
+			return now
 		}
 		if code, _ := a.TaskCreationWindow(t.Context(), 1, "late", 3, "late-reply"); code != 429 {
 			t.Fatalf("expired batch status=%d", code)
@@ -133,12 +143,12 @@ func TestR10TaskCreationWindow(t *testing.T) {
 		if first == nil || second == nil {
 			t.Fatal("missing local grants")
 		}
-		grant := first()
+		grant := first.Take()
 		if grant == nil {
 			t.Fatal("missing withdrawal")
 		}
 		now = now.Add(time.Minute)
-		if second() != nil {
+		if second.Take() != nil {
 			t.Fatal("spent an expired local grant")
 		}
 		if err := grant.Settle(t.Context(), 0, true); err != nil {
