@@ -771,6 +771,12 @@ func (s *Service) HandleVendorCallback(c *gin.Context) {
 	case StatusCancelled:
 		s.settleCancel(&t, res.FailReason)
 	}
+	if t.transitionErr != nil && !errors.Is(t.transitionErr, errStaleRun) {
+		// Only acknowledge a durable terminal transition. The same receipt
+		// can be retried after ledger, quota or billing evidence is restored.
+		denyUnavailable(c)
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }

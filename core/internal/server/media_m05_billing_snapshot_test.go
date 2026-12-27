@@ -225,3 +225,93 @@ func TestM05TaskAmountScale(t *testing.T) {
 		}
 	}
 }
+
+func TestM05TerminalRecovery(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		for _, scenario := range []string{"succeeded", "failed", "cancelled", "damaged-quote"} {
+			t.Run(fmt.Sprintf("v%d/%s", version, scenario), func(t *testing.T) {
+				ark := newMockArk(t)
+				r := newMediaRig(t, ark.srv.URL, 0)
+				if version == 1 {
+					delete(r.policy, "org_ids")
+					r.configure(t)
+				}
+				mediaBillingRule(t, r)
+				id := submitVideoTask(t, r.app, r.key)
+				status := scenario
+				var original string
+				if scenario == "damaged-quote" {
+					status = "succeeded"
+					if err := r.db.Raw("SELECT features_json FROM tasks WHERE task_id=?", id).Scan(&original).Error; err != nil {
+						t.Fatal(err)
+					}
+					mediaSQL(t, r.db, "UPDATE tasks SET features_json='{}' WHERE task_id=?", id)
+				} else {
+					mediaSQL(t, r.db, `ALTER TABLE api_keys ADD CONSTRAINT reject_settlement CHECK(used_amount>0.1) NOT VALID`)
+				}
+				path, raw := reviewCallback(t, r, version == 1, id, "cgt-1")
+				body := strings.Replace(raw, `"status":"running"`, fmt.Sprintf(`"event_id":"final","status":%q,"content":{"video_url":"https://media.invalid/clip.mp4"},"usage":{"completion_tokens":1000}`, status), 1)
+				w, _ := mediaReq(r.other, "POST", path, "", body, nil)
+				var pending bool
+				if err := r.db.Raw(`SELECT t.status='queued' AND t.cost_usd=0 AND h.status=0 AND h.amount=t.hold_amount_usd
+                   AND a.held_amount=h.amount AND k.used_amount=h.amount
+                   AND NOT EXISTS(SELECT 1 FROM task_events WHERE task_id=t.task_id AND kind='terminal')
+                   FROM tasks t JOIN ledger_holds h ON t.hold_id=h.id JOIN ledger_accounts a ON h.account_id=a.id JOIN api_keys k ON t.api_key_id=k.id WHERE t.task_id=?`, id).Scan(&pending).Error; err != nil || !pending || w.Code != 503 {
+					t.Fatalf("uncommitted receipt: HTTP %d intact=%t error=%v", w.Code, pending, err)
+				}
+				if scenario == "damaged-quote" {
+					mediaSQL(t, r.db, "UPDATE tasks SET features_json=? WHERE task_id=?", original, id)
+				} else {
+					mediaSQL(t, r.db, `ALTER TABLE api_keys DROP CONSTRAINT reject_settlement`)
+				}
+				w, _ = mediaReq(mediaServer(t, r.peer, "all"), "POST", path, "", body, nil)
+				var settled bool
+				if err := r.db.Raw(`SELECT t.status=? AND k.used_amount=t.cost_usd AND h.captured_amount=t.cost_usd AND a.held_amount=0
+                   AND h.status=CASE WHEN t.status='succeeded' THEN 1 ELSE 2 END
+                   AND t.cost_usd=CASE WHEN t.status='succeeded' THEN 0.0024 ELSE 0 END
+                   FROM tasks t JOIN ledger_holds h ON t.hold_id=h.id JOIN ledger_accounts a ON h.account_id=a.id JOIN api_keys k ON t.api_key_id=k.id WHERE t.task_id=?`, status, id).Scan(&settled).Error; err != nil || !settled || w.Code != 200 || ark.submits.Load() != 1 {
+					t.Fatalf("corrected receipt: HTTP %d settled=%t sends=%d err=%v", w.Code, settled, ark.submits.Load(), err)
+				}
+				if version == 2 {
+					assertTerminal(t, r, id, status)
+				}
+			})
+		}
+	}
+}
+
+func TestM05CancellationRecovery(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			r := reviewRig(t, func(w http.ResponseWriter, req *http.Request) {
+				switch req.Method {
+				case "POST":
+					fmt.Fprint(w, `{"id":"accepted"}`)
+				case "DELETE":
+					w.WriteHeader(204)
+				case "GET":
+					fmt.Fprint(w, `{"id":"accepted","status":"cancelled"}`)
+				}
+			})
+			if version == 1 {
+				delete(r.policy, "org_ids")
+				r.configure(t)
+			}
+			id := submitVideoTask(t, r.app, r.key)
+			mediaSQL(t, r.db, `ALTER TABLE api_keys ADD CONSTRAINT reject_cancellation CHECK(used_amount>0) NOT VALID`)
+			w, _ := mediaReq(r.other, "DELETE", mediaPath+"/"+id, r.key, "", nil)
+			var intact bool
+			if err := r.db.Raw(`SELECT t.status='queued' AND h.status=0 AND k.used_amount=t.hold_amount_usd AND a.held_amount=h.amount
+			  FROM tasks t JOIN ledger_holds h ON h.id=t.hold_id JOIN api_keys k ON k.id=t.api_key_id JOIN ledger_accounts a ON a.id=h.account_id WHERE t.task_id=?`, id).Scan(&intact).Error; err != nil || !intact || w.Code != 503 {
+				t.Fatalf("refund rolled back: DELETE HTTP %d intact=%v err=%v", w.Code, intact, err)
+			}
+			mediaSQL(t, r.db, `ALTER TABLE api_keys DROP CONSTRAINT reject_cancellation`)
+			mediaServer(t, r.peer, "worker").srv.taskService.PollOnce(t.Context())
+			var refunded bool
+			if err := r.db.Raw(`SELECT t.status='cancelled' AND k.used_amount=0 AND h.status=2 AND t.cost_usd=0
+        FROM tasks t JOIN ledger_holds h ON h.id=t.hold_id JOIN api_keys k ON k.id=t.api_key_id WHERE t.task_id=?`, id).Scan(&refunded).Error; err != nil || !refunded {
+				t.Fatalf("cancellation was not recovered: %v", err)
+			}
+		})
+	}
+}

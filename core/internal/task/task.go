@@ -1640,10 +1640,6 @@ func (s *Service) settleSuccessWithMeta(t *Task, meta string, result QueryResult
 	if !won {
 		return
 	}
-	// key 额度对账到实收（chat capture 同款，best-effort）：0032 前旧行（快照=0）无预留、不调整。
-	if t.WorkflowVersion != 2 && t.HoldAmountUSD.IsPositive() {
-		_ = identity.AddKeyUsageSigned(s.DB, t.APIKeyID, actual.Sub(t.HoldAmountUSD))
-	}
 	t.Status, t.CostUSD, t.BillingDetail = StatusSucceeded, actual, billingDetail
 	t.ResultURL, t.ActualTokens, t.RequestMetaJSON, t.FinishedAt = result.ResultURL, result.CompletionTokens, reqMetaJSON, &finishedAt
 	if t.WorkflowVersion == 2 {
@@ -1730,9 +1726,6 @@ func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, up
 	}
 	if !won {
 		return
-	}
-	if t.WorkflowVersion != 2 && t.HoldAmountUSD.IsPositive() {
-		_ = identity.AddKeyUsageSigned(s.DB, t.APIKeyID, t.HoldAmountUSD.Neg()) // 预留全退（与 ledger Release 同向）
 	}
 	t.Status = targetStatus
 	t.FailReason = reason
@@ -1997,6 +1990,9 @@ func (s *Service) CancelTask(ctx context.Context, orgID uint64, idOrTaskID strin
 		}
 	}
 	s.settleCancel(t, "cancelled via console")
+	if t.transitionErr != nil && !errors.Is(t.transitionErr, errStaleRun) {
+		return nil, errUnavailable
+	}
 	reloaded := &Task{}
 	if err := s.DB.WithContext(ctx).First(reloaded, t.ID).Error; err == nil {
 		return reloaded, nil

@@ -65,9 +65,10 @@ func (s *Service) terminalGuard(tx *gorm.DB, t *Task) (*taskRun, error) {
 
 // Match the creation transaction's lock order: update the Key before the
 // ledger. A hold, journal, artifact or event failure rolls this change back.
-// The task CAS has already selected the sole winner.
+// The task CAS has already selected the sole winner. Pre-reservation
+// historical rows have a zero hold snapshot and never adjust Key usage.
 func settleTaskHold(tx *gorm.DB, t *Task, status string, cost decimal.Decimal, reason string) error {
-	if t.WorkflowVersion == 2 && t.HoldAmountUSD.IsPositive() {
+	if t.HoldAmountUSD.IsPositive() {
 		if err := identity.AddKeyUsageSigned(tx, t.APIKeyID, cost.Sub(t.HoldAmountUSD)); err != nil {
 			return err
 		}
@@ -296,6 +297,9 @@ func (s *Service) cancelWorkflow(ctx context.Context, t *Task) (*Task, error) {
 	confirmed, _ := cancellationReceipt(resp, t.UpstreamTaskID)
 	if confirmed {
 		s.settleCancel(t, "cancelled upstream")
+		if t.transitionErr != nil && !errors.Is(t.transitionErr, errStaleRun) {
+			return nil, errUnavailable
+		}
 	}
 	return s.readSubmission(ctx, t.run)
 }
