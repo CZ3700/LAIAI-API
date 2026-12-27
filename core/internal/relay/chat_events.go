@@ -304,6 +304,11 @@ func (p *chatProgress) consume(c *gin.Context, e *protocolEvent) error {
 	if len(e.data) == 0 {
 		return nil
 	}
+	if p.finished {
+		// The bridge keeps the final response private until a clean end.
+		p.u.completed = false
+		return errInvalidOutput
+	}
 	done := bytes.Equal(bytes.TrimSpace(e.data), sseDoneMarkerBytes)
 	if done {
 		if !p.complete() {
@@ -342,6 +347,11 @@ func (p *chatProgress) consume(c *gin.Context, e *protocolEvent) error {
 	}
 	c.Writer.Flush()
 	if done {
+		// Raw Chat consumers finish on their first sentinel. Responses requires
+		// one unambiguous terminal before it can expose a stored response.
+		if _, bridged := c.Writer.(*responsesWriter); bridged {
+			return nil
+		}
 		return errTerminalRead
 	}
 	return nil

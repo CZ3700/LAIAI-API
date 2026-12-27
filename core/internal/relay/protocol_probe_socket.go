@@ -23,7 +23,11 @@ func (t *probeTarget) checkSocket(ctx context.Context, credential string, v prob
 	}
 	dialer := websocket.Dialer{HandshakeTimeout: 8 * time.Second, NetDialContext: transport.DialContext}
 	addr := "ws" + strings.TrimPrefix(t.spec.URL, "http")
-	req, err := t.build(ctx, credential, v.request(t.profile))
+	start := v
+	if v.windowSource != "" {
+		start = probeVector{feature: v.windowSource, challenge: "probe_" + newRequestID()}
+	}
+	req, err := t.build(ctx, credential, start.request(t.profile))
 	if err != nil {
 		return err
 	}
@@ -62,7 +66,7 @@ func (t *probeTarget) checkSocket(ctx context.Context, credential string, v prob
 				return err
 			}
 		}
-	} else if err := send(v, ""); err != nil {
+	} else if err := send(start, ""); err != nil {
 		return err
 	}
 	parent := ""
@@ -97,6 +101,18 @@ func (t *probeTarget) checkSocket(ctx context.Context, credential string, v prob
 		}
 		ids[id] = true
 		delete(lanes, ev.Stream)
+		if v.windowSource != "" && lane.vector.feature == v.windowSource {
+			// A trigger-only deployment need not expose /responses/compact.
+			// Obtain and replay its window on this same authenticated socket.
+			window, err := extractProbeWindow(ev.Response)
+			if err != nil {
+				return err
+			}
+			v.window = window
+			if err := send(v, ""); err != nil {
+				return err
+			}
+		}
 		if v.feature == "previous_response_id" && parent == "" {
 			parent = id
 			if err := send(v, parent); err != nil {

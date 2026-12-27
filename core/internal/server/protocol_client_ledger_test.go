@@ -26,7 +26,7 @@ func fixtureGateway(t *testing.T, s *gin999, stub *protocolStub, key string) htt
 		socket := websocket.IsWebSocketUpgrade(r)
 		event := wireMap{"side": "gateway", "path": r.URL.Path, "ws": socket}
 		if socket && r.URL.Path == "/v1/responses" {
-			connection := fmt.Sprintf("fixture-ws-%d", stub.gatewaySockets.Add(1))
+			connection := fmt.Sprintf("https://fixture-ws-%d.invalid", stub.gatewaySockets.Add(1))
 			r.Header.Set("Referer", connection)
 			event["connection"] = connection
 			event["prewarm_declared"] = verified
@@ -38,7 +38,7 @@ func fixtureGateway(t *testing.T, s *gin999, stub *protocolStub, key string) htt
 
 func clientLedger(s *gin999) ([]wireMap, error) {
 	var rows []invocation.Invocation
-	err := s.srv.db.Select("request_id,referer,model,status,usage_source,prompt_tokens,completion_tokens,cost_usd").Where("referer LIKE ?", "fixture-ws-%").Order("id ASC").Find(&rows).Error
+	err := s.srv.db.Select("request_id,referer,model,status,usage_source,prompt_tokens,completion_tokens,cost_usd").Where("referer LIKE ?", "https://fixture-ws-%.invalid").Order("id ASC").Find(&rows).Error
 	if err != nil {
 		return nil, err
 	}

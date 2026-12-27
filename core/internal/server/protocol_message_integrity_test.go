@@ -32,6 +32,7 @@ func TestP03MessageIntegrity(t *testing.T) {
 	testProfile(t, a, up.URL, p)
 	for i, fault := range []string{"missing-part", "failed-item", "empty-kind", "wrong-role", "wrong-text-type", "different-message", "different-output", "different-content", "changed-text", "wrong-done", "late-delta", "changed-snapshot", "refusal-in-text", "bad-refusal", "valid"} {
 		t.Run(fault, func(t *testing.T) {
+			isolateProtocolVector(t, a, up.URL)
 			id := fmt.Sprint("resp_", i)
 			part := wireMap{"type": "output_text", "text": "hello"}
 			refusal := wireMap{"type": "refusal", "refusal": "no"}

@@ -65,7 +65,7 @@ func (v probeVector) verify(text string, calls, hosted int, proof *probeResult) 
 	case "compaction":
 		// Replay proves acceptance of the exact opaque window and a valid
 		// assistant response. The independent text probe proves generation.
-		passed = len(v.window) > 0 && proof.messages > 0
+		passed = len(v.window) > 0 && proof.messages > 0 && (v.windowSource == "" || passed)
 	case "metadata":
 		passed = passed && proof.Metadata["challenge"] == v.challenge
 	case "json_schema":

@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/laiai/laiai-next/core/internal/relay"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,10 +11,30 @@ import (
 	"testing"
 )
 
+// Each negative parser vector must reach the synthetic upstream. An open
+// breaker is covered independently and cannot count as parser rejection.
+func isolateProtocolVector(t *testing.T, s *gin999, base string) {
+	t.Helper()
+	var ch relay.Channel
+	if err := s.srv.db.Where("base_url=?", base).Take(&ch).Error; err != nil {
+		t.Fatal(err)
+	}
+	status, err := s.srv.relay.ReadCircuit(t.Context(), &ch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Failures > 0 || status.Melted {
+		if _, _, err := s.srv.relay.ResetCircuit(t.Context(), &ch, status.Revision); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 func TestP07BridgeIdentityAndTerminal(t *testing.T) {
 	s, db := setupRelayServer(t)
 	var wire atomic.Value
+	var hits atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
 		data := wire.Load().(string)
 		if strings.HasPrefix(data, "data:") {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -27,6 +48,8 @@ func TestP07BridgeIdentityAndTerminal(t *testing.T) {
 	key, _ := seedUserWithCredit(t, s, "bridge-identity@example.com", "100")
 	for _, fault := range []string{"multiple-candidates", "second-candidate", "switched-id", "repeated-terminal", "bad-finish", "after-done", "second-done", "truncated", "invalid-json", "provider-error", "call-id", "call-name", "call-duplicate", "call-unindexed", "open-args", "wrong-tool-kind", "json-index", "json-error", "json-duplicate-call", "json-refusal"} {
 		t.Run(fault, func(t *testing.T) {
+			isolateProtocolVector(t, s, up.URL)
+			before := hits.Load()
 			stream := !strings.HasPrefix(fault, "json-")
 			tool := func(idx int, id, name, args string) wireMap {
 				return wireMap{"index": idx, "id": id, "type": "function", "function": wireMap{"name": name, "arguments": args}}
@@ -100,6 +123,9 @@ func TestP07BridgeIdentityAndTerminal(t *testing.T) {
 				wire.Store(string(body))
 			}
 			w, out := s.do(t, "POST", "/v1/responses", key, wireMap{"model": "test-model", "input": "go", "stream": stream})
+			if hits.Load() != before+1 {
+				t.Fatalf("vector dispatched %d times, status %d", hits.Load()-before, w.Code)
+			}
 			inv := waitInvocation(t, db, "request_id=?", w.Header().Get("X-Request-Id"))
 			if fault == "json-refusal" {
 				items, _ := out["output"].([]any)
