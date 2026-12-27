@@ -74,11 +74,11 @@ func (s *Service) legacyScope(tx *gorm.DB, t *Task) (string, error) {
 			return digest("account:" + ns), nil
 		}
 	}
-	_, enc, ok := legacy.credentialForContinuation(tx.Statement.Context, ch, t.OrgID, t.CredentialID, t.Model)
+	id, enc, ok := legacy.credentialForContinuation(tx.Statement.Context, ch, t.OrgID, t.CredentialID, t.Model)
 	if !ok || s.Keyring == nil {
 		return "", errUnavailable
 	}
-	key, err := s.Keyring.Decrypt(enc)
+	key, err := s.openTaskCredential(ch, id, enc)
 	if err != nil || key == "" {
 		return "", errUnavailable
 	}

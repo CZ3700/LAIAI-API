@@ -70,7 +70,7 @@ func (s *Service) pinEnhancer(ctx context.Context, key *identity.APIKey, cm *cas
 	if !ok {
 		return errPinnedCredential
 	}
-	credential, err := s.Keyring.Decrypt(enc)
+	credential, err := s.openTaskCredential(ch, id, enc)
 	if err != nil || s.validateDispatchCredential(ctx, ch, key.OrgID, id, cm.S2Model, enc) != nil {
 		return errPinnedCredential
 	}

@@ -63,6 +63,31 @@ func TestManagedTaskContinuation(t *testing.T) {
 	mgr := relay.NewCredentialManager(db, kr)
 	s := NewService(db, kr, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer s.Client.CloseIdleConnections()
+	t.Run("placeholder", func(t *testing.T) {
+		enc, e := kr.Encrypt("placeholder-key")
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = db.Exec("INSERT INTO channels(id,provider,base_url,credential_enc) VALUES(90,?,?,?)", "volcengine", up.URL, enc).Error; e != nil {
+			t.Fatal(e)
+		}
+		ch := new(relay.Channel)
+		if e = db.First(ch, 90).Error; e != nil {
+			t.Fatal(e)
+		}
+		job := &Task{ChannelID: 90, OrgID: 1, Provider: "volcengine", Model: "m", UpstreamTaskID: "job-1"}
+		if _, _, _, e = s.taskCredential(t.Context(), job, ch); e == nil {
+			t.Error("task accepted placeholder")
+		}
+		if _, ok := s.resolveChannelCredential(t.Context(), ch, 1, 0, "m"); ok {
+			t.Error("cascade accepted placeholder")
+		}
+		before := calls.Load()
+		_ = s.sendUpstreamCancel(t.Context(), job, "/v1/jobs/${task_id}", "")
+		if calls.Load() != before {
+			t.Error("cancel sent despite unavailable credentials")
+		}
+	})
 	for i, provider := range []string{"volcengine", "midjourney"} {
 		id := uint64(i + 1)
 		enc, err := kr.Encrypt("synthetic")

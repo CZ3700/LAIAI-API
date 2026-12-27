@@ -448,7 +448,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		}
 		return nil, fmt.Errorf("task: channel has no usable credential")
 	}
-	credential, err := s.Keyring.Decrypt(credEnc)
+	credential, err := s.openTaskCredential(ch, credID, credEnc)
 	if err != nil {
 		if in.PinChannelID != 0 {
 			return nil, errPinnedCredential
@@ -1155,7 +1155,7 @@ func (s *Service) nextSubmitCandidate(ctx context.Context, key *identity.APIKey,
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			continue
 		}
-		next.credential, err = s.Keyring.Decrypt(next.encrypted)
+		next.credential, err = s.openTaskCredential(ch, next.credentialID, next.encrypted)
 		if err != nil {
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			continue

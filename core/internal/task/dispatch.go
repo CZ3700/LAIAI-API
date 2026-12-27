@@ -267,7 +267,7 @@ func (s *Service) queryLegacy(ctx context.Context, t *Task, ad Adaptor, ch *rela
 	if !ok || credID != 0 && selected != credID {
 		return QueryResult{}, errPinnedCredential
 	}
-	credential, err := s.Keyring.Decrypt(enc)
+	credential, err := s.openTaskCredential(ch, selected, enc)
 	if err != nil {
 		return QueryResult{}, errPinnedCredential
 	}

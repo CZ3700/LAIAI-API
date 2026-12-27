@@ -788,7 +788,7 @@ func (s *Service) submitCascadeStage2(ctx context.Context, t *Task, meta *taskRe
 		s.settleFailure(t, "cascade stage2 channel has no credential", false)
 		return
 	}
-	cred, err := s.Keyring.Decrypt(credEnc)
+	cred, err := s.openTaskCredential(s2Ch, credID, credEnc)
 	if err != nil {
 		s.settleFailure(t, "cascade stage2 credential decrypt failed", false)
 		return
@@ -891,7 +891,7 @@ func (s *Service) resolveChannelCredential(ctx context.Context, ch *relay.Channe
 	if !ok || credID != 0 && selected != credID || s.validateDispatchCredential(ctx, ch, orgID, selected, model, enc) != nil {
 		return "", false
 	}
-	key, err := s.Keyring.Decrypt(enc)
+	key, err := s.openTaskCredential(ch, selected, enc)
 	return key, err == nil
 }
 

@@ -190,7 +190,7 @@ func (a *extensionTask) StreamResult(ctx context.Context, _ *http.Client, ch *re
 	if !ok || a.service.validateDispatchCredential(ctx, ch, a.orgID, id, a.model, enc) != nil {
 		return nil, "", relay.ErrCredentialUnavailable
 	}
-	current, err := a.service.Keyring.Decrypt(enc)
+	current, err := a.service.openTaskCredential(ch, id, enc)
 	if err != nil || current != credential {
 		return nil, "", relay.ErrCredentialUnavailable
 	}

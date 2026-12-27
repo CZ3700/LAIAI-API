@@ -81,13 +81,26 @@ func (s *Service) matchesTaskAccount(ctx context.Context, t *Task, ch *relay.Cha
 	return err == nil && m.AccountScope == accountScope(p, ch, credential)
 }
 
+// Apply the same target checks to initial dispatch, recovery, polling,
+// cancellation and secondary stages. Asynchronous jobs require an account.
+func (s *Service) openTaskCredential(ch *relay.Channel, id uint64, encrypted string) (string, error) {
+	if s.Keyring == nil || ch == nil || encrypted == "" {
+		return "", errPinnedCredential
+	}
+	value, err := s.Keyring.Decrypt(encrypted)
+	if err != nil || value == "" || !ch.AllowsCredentialValue(id, value) {
+		return "", errPinnedCredential
+	}
+	return value, nil
+}
+
 // Callers still check live revocation immediately before each network hop.
 func (s *Service) taskCredential(ctx context.Context, t *Task, ch *relay.Channel) (uint64, string, string, error) {
 	id, enc, ok := s.credentialForContinuation(ctx, ch, t.OrgID, t.CredentialID, t.dispatchModel())
 	if !ok || s.Keyring == nil {
 		return 0, "", "", errPinnedCredential
 	}
-	credential, err := s.Keyring.Decrypt(enc)
+	credential, err := s.openTaskCredential(ch, id, enc)
 	if err != nil || !s.matchesTaskAccount(ctx, t, ch, id, credential) {
 		return 0, "", "", errPinnedCredential
 	}
