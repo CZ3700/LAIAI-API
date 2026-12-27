@@ -13,6 +13,8 @@
 
 ## 用量校准
 
+[Interactions 事件规范](https://ai.google.dev/api/interactions-api) 中，`step.delta.total_usage`、`step.stop.usage` 和 `interaction.completed.interaction.usage` 可以分批上报。逐字段沿用最后一份累计值，拒绝同项倒退、负数、缓存超过输入和合计矛盾。即使末帧缺省用量，也保留前面已经确认的计数。`model_output` 内每个内容项都要校验，错误类型、非法签名和缺损媒体不能被邻近的有效文本覆盖。回归可跑 `TestP09InteractionStepAccounting` 和 `TestP09InteractionRejectMixedStep`。
+
 累计快照按字段更新，有值为零和没有上报分开处理。输入含工具调用新增的提示，缓存命中是输入子集。输出通常为候选加思考。当供应商给出的合计证明思考已经包含在候选中时，只加一次。缓存单独补报不能改变之前确定的口径。以下为本地构造的同一次响应，四个入口组合均须一致。
 
 |供应商输入|候选|思考|工具输入|合计|记录输入|记录输出|

@@ -89,6 +89,9 @@ func (s *googleOutput) report(raw any, interaction bool) error {
 		if n[i], ok = vendorInteger(obj, name, 0, 1<<42); !ok {
 			return errInvalidOutput
 		}
+		if interaction && s.meter.present[i] && n[i] < s.meter.values[i] {
+			return errInvalidOutput
+		}
 		given[i] = true
 	}
 	if given[2] && given[0] && n[2] > n[0] {

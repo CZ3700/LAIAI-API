@@ -215,6 +215,66 @@ func (s *googleOutput) stopCall(idx int) error {
 	return nil
 }
 
+// A malformed sibling cannot be hidden by a usable text part. Text
+// annotations and generated metadata can accompany content but never
+// constitute the first billable model output by themselves.
+func interactionModelPart(p map[string]any, delta bool) (generated, valid bool) {
+	if p == nil || p["error"] != nil || p["thoughtSignature"] != nil || p["thought_signature"] != nil {
+		return false, false
+	}
+	switch p["type"] {
+	case "text":
+		value, ok := p["text"].(string)
+		return value != "", ok
+	case "image", "audio", "video", "document":
+		for _, key := range []string{"data", "uri"} {
+			if v, ok := p[key]; ok {
+				if !nonblank(v) {
+					return false, false
+				}
+				generated = true
+			}
+		}
+		return generated, generated
+	case "text_annotation_delta":
+		return false, delta
+	case "image_metadata", "speech_metadata":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func interactionModelContent(raw any) (generated, valid bool) {
+	parts, ok := raw.([]any)
+	if !ok {
+		return false, false
+	}
+	for _, part := range parts {
+		p, _ := part.(map[string]any)
+		output, ok := interactionModelPart(p, false)
+		if !ok {
+			return false, false
+		}
+		generated = generated || output
+	}
+	return generated, true
+}
+
+func invalidInteractionStep(step map[string]any) bool {
+	if step == nil || !nonblank(step["type"]) || step["type"] == "error" || step["error"] != nil || step["thoughtSignature"] != nil || step["thought_signature"] != nil {
+		return true
+	}
+	switch step["status"] {
+	case "failed", "cancelled", "incomplete":
+		return true
+	}
+	if signature, exists := step["signature"]; exists && !nonblank(signature) {
+		return true
+	}
+	return false
+}
+
 func validInteractionSteps(raw any, calls map[string]string) bool {
 	steps, ok := raw.([]any)
 	if !ok || len(steps) == 0 || len(steps) > 4096 {
@@ -222,46 +282,25 @@ func validInteractionSteps(raw any, calls map[string]string) bool {
 	}
 	generated := false
 	for _, x := range steps {
-		step, ok := x.(map[string]any)
-		if !ok || step["error"] != nil || step["thoughtSignature"] != nil || step["thought_signature"] != nil || step["status"] == "failed" {
+		step, _ := x.(map[string]any)
+		if invalidInteractionStep(step) {
 			return false
 		}
 		switch step["type"] {
-		case "thought":
-			if sig, ok := step["signature"]; ok && !nonblank(sig) {
-				return false
-			}
 		case "model_output":
-			parts, ok := step["content"].([]any)
-			if !ok || len(parts) == 0 {
+			output, ok := interactionModelContent(step["content"])
+			if !ok || !output {
 				return false
 			}
-			for _, part := range parts {
-				p, ok := part.(map[string]any)
-				if !ok || !nonblank(p["type"]) || p["type"] == "error" || p["error"] != nil || p["thoughtSignature"] != nil {
-					return false
-				}
-				switch p["type"] {
-				case "text":
-					if stringValue(p["text"]) != "" {
-						generated = true
-					}
-				case "image", "audio", "video", "document":
-					if nonblank(p["data"]) || nonblank(p["uri"]) {
-						generated = true
-					}
-				}
-			}
+			generated = true
 		case "function_call":
 			id := stringValue(step["id"])
 			args, ok := step["arguments"].(map[string]any)
-			if !validGoogleCall(step) || !validInteractionID(id) || calls[id] != "" || !ok {
+			if !validGoogleCall(step) || !validInteractionID(id) || calls == nil || calls[id] != "" || !ok {
 				return false
 			}
 			calls[id] = protocolDigest(step["name"], args)
 			generated = true
-		case nil, "", "error":
-			return false
 		}
 	}
 	return generated
@@ -304,11 +343,14 @@ func (s *googleOutput) interaction(obj map[string]any, e *protocolEvent, public 
 			if !ok {
 				return errInvalidOutput
 			}
+			if obj["status"] == "failed" || obj["status"] == "cancelled" || obj["status"] == "incomplete" {
+				return errUpstreamReported
+			}
 			idx := int(num)
 			switch typ {
 			case "step.start":
-				step, ok := obj["step"].(map[string]any)
-				if !ok || s.seenSteps[idx] || !nonblank(step["type"]) || step["type"] == "error" || step["error"] != nil || step["thoughtSignature"] != nil {
+				step, _ := obj["step"].(map[string]any)
+				if s.seenSteps[idx] || invalidInteractionStep(step) {
 					return errInvalidOutput
 				}
 				s.steps[idx] = stringValue(step["type"])
@@ -318,18 +360,33 @@ func (s *googleOutput) interaction(obj map[string]any, e *protocolEvent, public 
 						return err
 					}
 					e.kind = eventTool
-				} else if validInteractionSteps([]any{step}, nil) {
-					s.stepOutput = true
-					e.kind = eventDelta
+				} else if step["type"] == "model_output" && step["content"] != nil {
+					output, valid := interactionModelContent(step["content"])
+					if !valid {
+						return errInvalidOutput
+					}
+					if output {
+						s.stepOutput = true
+						e.kind = eventDelta
+					}
 				}
 			case "step.delta":
-				delta, ok := obj["delta"].(map[string]any)
-				if !ok || s.steps[idx] == "" || delta["type"] == "error" || delta["error"] != nil || delta["thoughtSignature"] != nil {
+				delta, _ := obj["delta"].(map[string]any)
+				if s.steps[idx] == "" || invalidInteractionStep(delta) {
 					return errInvalidOutput
 				}
-				if s.steps[idx] == "model_output" && (stringValue(delta["text"]) != "" || nonblank(delta["data"])) {
-					s.stepOutput = true
-					e.kind = eventDelta
+				if err := s.report(obj["total_usage"], true); err != nil {
+					return err
+				}
+				if s.steps[idx] == "model_output" {
+					output, valid := interactionModelPart(delta, true)
+					if !valid {
+						return errInvalidOutput
+					}
+					if output {
+						s.stepOutput = true
+						e.kind = eventDelta
+					}
 				}
 				if s.steps[idx] == "function_call" {
 					if err := s.activeCalls[idx].update(delta); err != nil {
@@ -345,6 +402,9 @@ func (s *googleOutput) interaction(obj map[string]any, e *protocolEvent, public 
 					if err := s.stopCall(idx); err != nil {
 						return err
 					}
+				}
+				if err := s.report(obj["usage"], true); err != nil {
+					return err
 				}
 				delete(s.steps, idx)
 			}
