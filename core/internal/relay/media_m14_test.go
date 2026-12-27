@@ -551,3 +551,77 @@ func TestM14ReportedZeroAndEnvelope(t *testing.T) {
 		})
 	}
 }
+
+func TestM14NestedDeclarationsAndLimits(t *testing.T) {
+	const path = "/v1/embeddings"
+	for _, decl := range []string{`"dimensions":3`, `"encoding_format":"base64"`, `"dimensions":null`} {
+		t.Run(decl, func(t *testing.T) {
+			g := retrievalFixture(t, retrievalGrant(`"dialect":"output_embeddings"`), `{"output":{`+decl+`,"embeddings":[{"text_index":0,"embedding":[1,2]}]},"usage":{"prompt_tokens":125000}}`)
+			retrievalCall(t, g, path, `{"model":"alias","input":"a","dimensions":2}`, 502)
+		})
+	}
+	for _, tc := range []struct{ path, body string }{
+		{path, `{"model":"alias","input":"a"}`},
+		{"/v1/rerank", `{"model":"alias","query":"a","documents":["a"]}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			var calls atomic.Int32
+			g := newMediaGateway(t, "openai", "retrieval-v1", "{}", func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"results":[{"index":0,"relevance_score":1}],"data":[{"index":0,"embedding":[1,2]}],"usage":{"total_tokens":0}}`)
+			})
+			body := tc.body + strings.Repeat(" ", maxRequestBodySize-len(tc.body))
+			retrievalCall(t, g, tc.path, body, 200)
+			retrievalCall(t, g, tc.path, body+" ", 413)
+			if calls.Load() != 1 {
+				t.Errorf("dispatches=%d", calls.Load())
+			}
+			g.checkCost(t, "0")
+		})
+	}
+}
+func TestM14SearchUnitsAcrossChunks(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second string
+		want                int
+	}{
+		{"usage", `,"usage":{"prompt_tokens":0,"search_units":2}`, `,"usage":{"prompt_tokens":0,"search_units":1}`, 3},
+		{"meta", `,"usage":{"prompt_tokens":0},"meta":{"billed_units":{"search_units":0},"other":true}`, `,"usage":{"prompt_tokens":0},"meta":{"billed_units":{"search_units":1}}`, 1},
+		{"reported_zero", `,"usage":{"prompt_tokens":0,"search_units":0}`, `,"usage":{"prompt_tokens":0,"search_units":0}`, 0},
+		{"missing_last", `,"usage":{"prompt_tokens":0},"meta":{"billed_units":{"search_units":2}}`, `,"usage":{"prompt_tokens":0}`, -1},
+		{"missing_first", `,"usage":{"prompt_tokens":0}`, `,"usage":{"prompt_tokens":0,"search_units":4}`, -1},
+		{"estimated", `,"usage":{"search_units":2}`, `,"usage":{"search_units":3}`, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			g := newMediaGateway(t, "openai", "retrieval-v1", retrievalGrant(`"allow_split":true,"batch_size":1,"model_version":"v1"`), func(w http.ResponseWriter, r *http.Request) {
+				part := tc.first
+				if calls.Add(1) > 1 {
+					part = tc.second
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"model":"retrieval-v1","model_version":"v1","data":[{"index":0,"embedding":[1,2]}]`+part+"}")
+			})
+			data := retrievalCall(t, g, "/v1/embeddings", `{"model":"alias","input":["a","b"],"dimensions":2}`, 200)
+			raw, _ := json.Marshal(data)
+			usage, _ := data["usage"].(map[string]any)
+			if tc.want < 0 {
+				if strings.Contains(string(raw), "search_units") {
+					t.Errorf("incomplete total advertised: %s", raw)
+				}
+			} else if usage["search_units"] != float64(tc.want) {
+				t.Errorf("units=%s", raw)
+			}
+			if tc.name == "meta" && (!strings.Contains(string(raw), `"other":true`) || strings.Contains(string(raw), `"search_units":0`)) {
+				t.Errorf("incorrect metadata: %s", raw)
+			}
+			if tc.name == "estimated" && usage["prompt_tokens"] != nil {
+				t.Error("estimated tokens marked as reported")
+			}
+			if tc.name != "estimated" {
+				g.checkCost(t, "0")
+			}
+		})
+	}
+}

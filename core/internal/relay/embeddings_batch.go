@@ -91,6 +91,7 @@ func (req *embeddingRequest) validate(path string) bool {
 // first response arrives, model, version, route, credentials and deadline
 // are pinned. Only input slices vary, and all chunks run serially.
 type embeddingPlan struct {
+	searchUnits                       *int64
 	model, version, encoding, dialect string
 	count, size, dimensions           int
 	native, estimated                 bool
@@ -237,6 +238,15 @@ func (r *Relay) collectEmbeddings(p *embeddingPlan, key *identity.APIKey, a *for
 			return nil, 0, http.StatusBadGateway
 		}
 		u := result.usage
+		// Every chunk must report units for the logical request to have
+		// a known total. The per-chunk bound makes this sum overflow-safe.
+		if offset == 0 {
+			p.searchUnits = u.SearchUnits
+		} else if u.SearchUnits == nil {
+			p.searchUnits = nil
+		} else if p.searchUnits != nil {
+			*p.searchUnits += *u.SearchUnits
+		}
 		reported := cmp.Or(u.Prompt, u.Input, u.Total)
 		var tokens int64
 		if reported != nil {
@@ -273,14 +283,56 @@ func (r *Relay) collectEmbeddings(p *embeddingPlan, key *identity.APIKey, a *for
 		all = append(all, result.rows...)
 	}
 	root["data"], _ = json.Marshal(all)
-	if p.split() && p.estimated {
-		delete(root, "usage")
-	} else if p.split() {
-		root["usage"], _ = json.Marshal(map[string]int64{"prompt_tokens": inputTokens, "total_tokens": totalTokens})
+	if p.split() {
+		p.mergeUsage(root, inputTokens, totalTokens)
 	}
 	result, err := json.Marshal(root)
 	if err != nil || len(result) > maxJSONResponseBytes {
 		return nil, 0, http.StatusBadGateway
 	}
 	return result, inputTokens, 0
+}
+
+// Metadata from the first physical dispatch cannot describe the whole batch.
+// Copy the logical totals into usage and update only the declared counters
+// of the optional native meta envelope. Preserve unrelated metadata.
+func (p *embeddingPlan) mergeUsage(root retrievalObject, input, total int64) {
+	counts := map[string]int64{}
+	if !p.estimated {
+		counts["prompt_tokens"], counts["total_tokens"] = input, total
+	}
+	if p.searchUnits != nil {
+		counts["search_units"] = *p.searchUnits
+	}
+	if len(counts) == 0 {
+		delete(root, "usage")
+	} else {
+		root["usage"], _ = json.Marshal(counts)
+	}
+	var meta retrievalObject
+	if json.Unmarshal(root["meta"], &meta) != nil || meta == nil {
+		return
+	}
+	for _, path := range []string{"tokens", "billed_units"} {
+		var counters retrievalObject
+		if json.Unmarshal(meta[path], &counters) != nil || counters == nil {
+			continue
+		}
+		for _, key := range []string{"prompt_tokens", "input_tokens", "total_tokens", "search_units"} {
+			if _, present := counters[key]; !present {
+				continue
+			}
+			field := key
+			if field == "input_tokens" {
+				field = "prompt_tokens"
+			}
+			if value, known := counts[field]; known {
+				counters[key], _ = json.Marshal(value)
+			} else {
+				delete(counters, key)
+			}
+		}
+		meta[path], _ = json.Marshal(counters)
+	}
+	root["meta"], _ = json.Marshal(meta)
 }

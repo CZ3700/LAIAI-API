@@ -49,6 +49,16 @@ type retrievalUsage struct {
 	SearchUnits *int64 `json:"search_units"`
 }
 
+// Keep units distinct from tokens even when the model has no token meter.
+func retrievalUsageJSON(tokens int64, units *int64) string {
+	counts := map[string]int64{"prompt_tokens": tokens, "total_tokens": tokens}
+	if units != nil {
+		counts["search_units"] = *units
+	}
+	data, _ := json.Marshal(map[string]any{"usage": counts})
+	return string(data)
+}
+
 func (u retrievalUsage) valid() bool {
 	for _, n := range []*int64{u.Prompt, u.Total, u.Input, u.SearchUnits} {
 		if n != nil && (*n < 0 || *n > math.MaxInt64/maxEmbeddingChunks) {
@@ -149,7 +159,7 @@ func (p *embeddingPlan) rows(obj retrievalObject) ([]retrievalObject, bool) {
 	}
 	if p.dialect == "output_embeddings" {
 		var output retrievalObject
-		if data != nil || json.Unmarshal(obj["output"], &output) != nil || mediaBusinessError(output) {
+		if data != nil || json.Unmarshal(obj["output"], &output) != nil || mediaBusinessError(output) || !p.consistentDeclaration(output) {
 			return nil, false
 		}
 		data = output["embeddings"]

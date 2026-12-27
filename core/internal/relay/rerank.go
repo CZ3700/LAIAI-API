@@ -86,9 +86,13 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		r.Rec.Record(inv)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize+1))
 	if err != nil {
 		relayErr(c, http.StatusBadRequest, "cannot read request body")
+		return
+	}
+	if len(body) > maxRequestBodySize {
+		relayErr(c, http.StatusRequestEntityTooLarge, "request body too large")
 		return
 	}
 	var req struct {
@@ -300,12 +304,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 	}
 	inv.PromptTokens, inv.CostUSD = inTokens, actual
 	inv.StatusCode = http.StatusOK
-	counts := map[string]int64{"prompt_tokens": inTokens, "total_tokens": inTokens}
-	if usage.SearchUnits != nil {
-		counts["search_units"] = *usage.SearchUnits
-	}
-	data, _ := json.Marshal(map[string]any{"usage": counts})
-	fallbackUsage := string(data)
+	fallbackUsage := retrievalUsageJSON(inTokens, usage.SearchUnits)
 	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, fallbackUsage)
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }

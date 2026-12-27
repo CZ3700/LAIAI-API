@@ -5,10 +5,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/laiai/laiai-next/core/internal/invocation"
+	"github.com/shopspring/decimal"
 )
 
 func TestM14Retrieval(t *testing.T) {
@@ -46,5 +48,34 @@ func TestM14Retrieval(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestM14StoredSearchUnits(t *testing.T) {
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		i := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"model":"test-model","model_version":"v1","data":[{"index":0,"embedding":[1,2]}],"usage":{"prompt_tokens":50,"search_units":%d}}`, i-1)
+	}))
+	defer up.Close()
+	r := newMediaRig(t, up.URL, 30)
+	setupChannelAndPrice(t, r.app, up.URL)
+	cfg := fmt.Sprintf(`{"media_capabilities":[{"enabled":true,"provider":"openai","org_id":%d,"config_id":0,"model":"test-model","adapter":"retrieval-v1","action":"embeddings","input":"text","output":"float","dimensions":2,"allow_split":true,"batch_size":1,"model_version":"v1"}]}`, r.org)
+	mediaSQL(t, r.db, `UPDATE channels SET config_json=? WHERE name='mock'`, cfg)
+	var ids []string
+	for i, in := range []string{`"a"`, `["b","c"]`} {
+		w, _ := mediaReq(r.app, "POST", "/v1/embeddings", r.key, `{"model":"test-model","dimensions":2,"input":`+in+"}", nil)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), fmt.Sprintf(`"search_units":%d`, i*3)) {
+			t.Errorf("HTTP %d body=%s", w.Code, w.Body)
+		}
+		ids = append(ids, w.Header().Get("X-Request-Id"))
+	}
+	r.app.srv.relay.Rec.Close()
+	for i, id := range ids {
+		inv := waitInvocation(t, r.peer, "request_id=?", id)
+		if !strings.Contains(inv.ResponseContent, fmt.Sprintf(`"search_units":%d`, i*3)) || inv.PromptTokens != int64(50*(i+1)) || !inv.CostUSD.Equal(decimal.New(int64(i+1), -4)) {
+			t.Errorf("tokens=%d cost=%s usage=%s", inv.PromptTokens, inv.CostUSD, inv.ResponseContent)
+		}
 	}
 }
