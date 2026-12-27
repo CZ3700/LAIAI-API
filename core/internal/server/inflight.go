@@ -14,7 +14,7 @@ func mediaClass(c *gin.Context) string {
 		return "poll"
 	}
 	path := c.FullPath()
-	if strings.HasPrefix(path, "/v2/query/") || strings.HasPrefix(path, "/mj/task/") {
+	if strings.HasPrefix(path, "/v2/query/") || strings.Contains(path, "/mj/task/") || strings.HasSuffix(path, "/api/common/v3/get_result_v2") {
 		return "poll"
 	}
 	return "media"
@@ -49,6 +49,9 @@ func ingressClass(c *gin.Context) string {
 // Count new calls, including failed handshakes, but never count polling,
 // downloads, control operations or a model directory read as a new call.
 func invocationIngress(c *gin.Context, class string) bool {
+	if class == "poll" {
+		return false
+	}
 	if c.Request.Method != http.MethodPost {
 		return class == "ws"
 	}

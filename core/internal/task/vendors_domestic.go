@@ -538,32 +538,24 @@ func (jimengVideoTask) SubmitRequestWithForward(
 	credential string,
 	in SubmitInput,
 ) (*http.Request, error) {
-	ak, sk, _, ok := forward.SplitAKSK(credential)
-	if !ok {
-		return nil, fmt.Errorf("jimeng_video: credential must be access_key:secret_key")
-	}
 	upstreamModel := in.wireModel(ch)
-	raw := buildAdapterInputMap(in)
-	payload := forward.BuildJimengVideoBody(upstreamModel, raw)
+	if upstreamModel == "" || strings.ContainsAny(upstreamModel, ":\x00\r\n") {
+		return nil, errUnsupportedAction
+	}
+	payload := forward.BuildJimengVideoBody(upstreamModel, buildAdapterInputMap(in))
+	if in.protocol.Native && in.protocol.Version == "jimeng-v3" {
+		payload = maps.Clone(in.RawBody)
+		payload["req_key"] = upstreamModel
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
-	basePath := "/"
-	if fwd != nil && fwd.UpstreamPath != "" {
-		basePath = fwd.UpstreamPath
-	}
-	parsedURL, err := forward.JoinUpstreamURL(ch.BaseURL, basePath+"?Action=CVSync2AsyncSubmitTask&Version=2022-08-31")
+	req, err := jimengHTTP(ctx, ch, fwd, credential, body, true)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, parsedURL.String(), bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	if err := forward.SignVolcengineV4(req, ak, sk, "cv", "cn-north-1", body, time.Now()); err != nil {
-		return nil, err
-	}
+	req.Body = &jimengSubmission{ReadCloser: req.Body, key: upstreamModel}
 	return req, nil
 }
 
@@ -598,15 +590,9 @@ func (jimengVideoTask) ParseSubmit(resp *http.Response) (string, error) {
 		return "", fmt.Errorf("jimeng_video: submit response missing task_id")
 	}
 	reqKey := "dreamina_ic_generate_video_v2"
-	if resp.Request != nil && resp.Request.GetBody != nil {
-		if rc, gerr := resp.Request.GetBody(); gerr == nil {
-			defer rc.Close()
-			var reqObj map[string]any
-			if json.NewDecoder(rc).Decode(&reqObj) == nil {
-				if rk, ok := reqObj["req_key"].(string); ok && rk != "" {
-					reqKey = rk
-				}
-			}
+	if resp.Request != nil {
+		if sent, ok := resp.Request.Body.(*jimengSubmission); ok {
+			reqKey = sent.key
 		}
 	}
 	return encodeJimengTaskID(reqKey, parsed.Data.TaskID), nil
@@ -623,35 +609,11 @@ func (jimengVideoTask) QueryRequestWithForward(
 	credential string,
 	upstreamTaskID string,
 ) (*http.Request, error) {
-	ak, sk, _, ok := forward.SplitAKSK(credential)
-	if !ok {
-		return nil, fmt.Errorf("jimeng_video: credential must be access_key:secret_key")
-	}
-	reqKey, tid := decodeJimengTaskID(upstreamTaskID)
-	payload, err := json.Marshal(map[string]any{
-		"req_key":  reqKey,
-		"task_id":  tid,
-		"req_json": `{"return_url":true}`,
-	})
+	payload, err := jimengQueryBody(ch.Provider == "jimeng_gateway", upstreamTaskID)
 	if err != nil {
 		return nil, err
 	}
-	basePath := "/"
-	if fwd != nil && fwd.UpstreamPath != "" {
-		basePath = fwd.UpstreamPath
-	}
-	parsedURL, err := forward.JoinUpstreamURL(ch.BaseURL, basePath+"?Action=CVSync2AsyncGetResult&Version=2022-08-31")
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, parsedURL.String(), bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	if err := forward.SignVolcengineV4(req, ak, sk, "cv", "cn-north-1", payload, time.Now()); err != nil {
-		return nil, err
-	}
-	return req, nil
+	return jimengHTTP(ctx, ch, fwd, credential, payload, false)
 }
 
 func (a jimengVideoTask) ParseQuery(resp *http.Response) (QueryResult, error) {

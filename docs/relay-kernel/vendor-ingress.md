@@ -21,3 +21,11 @@
 - 海螺时长与分辨率按最终模型决定，参考 [文生视频](https://platform.minimax.io/docs/api-reference/video-generation-t2v)、[图生视频](https://platform.minimax.io/docs/api-reference/video-generation-i2v) 和 [首尾帧](https://platform.minimax.io/docs/api-reference/video-generation-fl2v)。可灵 v1 仅支持 5 / 10 秒 std 或 pro 的静音任务。新入口不透传客户端回调、外部任务号、未计价音轨及未知选项。仍沿用配置的原有计量规则，没有重新定价。用户要使用平台托管下载，应为对应组织和模型启用 v2 工作流。旧流程沿用原下载地址。
 - 新入口遇到明确拒绝时退回预留。相同幂等键重放仍返回 400。缺少可信回执时返回 HTTP 202、原任务号和 `phase=confirming`。应按原任务号查询，避免再次提交。v2 幂等键有效期与原通道一致。未开启的旧端点原始状态码不变。
 - `TestE05VideoV1` 使用独立网关、轮询实例和本地合成上游，覆盖两种路径、可灵两种动作、海螺二跳文件获取、查询隐藏、错误、确认中重放和 PostgreSQL 核账。`TestE05VideoFields` 与 `TestE05VideoAck` 验证字段、模型映射后的默认值、矛盾回执和拒绝条件。没有向真实厂商发请求。
+
+## 即梦视频
+
+`jimeng` 开放 `POST /api/common/v3/submit_task_v2` 和 `POST /api/common/v3/get_result_v2`，也支持 `/jimeng` 前缀。前者走媒体创建配额，后者只读本地、走查询容量。原始 `req_key` 用于平台模型授权与幂等身份，客户端使用同一个模型和平台任务号查询。真正发出的 `req_key` 从渠道映射取值，随受理回执持久化，轮询不重新套用新映射。
+
+- `jimeng_video` 沿用 CV 签名接口。`jimeng_gateway` 供另一个兼容网关使用，配置其根地址与独立 Bearer 凭据。两者不按请求参数切换，后者的查询不带 CV 专属的 `req_json`。
+- v30 文生、图片首帧、首尾帧、Pro 与 vgfm l20 按物理产品校验。121 和 241 帧分别按 5 与 10 秒计入已有计量参数，l20 限 5 秒。1080 档与 720 档按实际映射选择。交给原生 API 的图片字段、种子、比例和帧数保留，平台补充的计量字段不写进原生请求。接口暂不代办客户指定水印、实时查询参数或回调。
+- `TestE05JimengPinnedKey` 覆盖原有通用入口的非默认映射、禁止重读 POST 和独立 worker。`TestE05Jimeng` 同时验证直连和 Caddy、两套认证、创建和取回、请求错误及跨模型隔离。`TestE05JimengProducts` 按请求体逐项核对。全部使用合成凭据和本地上游。

@@ -46,6 +46,8 @@ var providerProfiles = map[string]providerProfile{
 		Notes: "MiniMax V2 原生 /v2/video_generation + /v2/query/video_generation/{task_id}"},
 	"jimeng_video": {DisplayName: "即梦 AI（火山 CV 视频任务）", DefaultBaseURL: "https://visual.volcengineapi.com", Adapter: "jimeng_video", TaskOnly: true,
 		Notes: "火山引擎 CV 视觉服务；AK:SK Signature V4 HMAC-SHA256"},
+	"jimeng_gateway": {DisplayName: "即梦兼容网关", Adapter: "jimeng_video", TaskOnly: true,
+		Notes: "级联即梦兼容 Bearer 网关，base_url 必填（网关根地址）"},
 	"tencent_vod_video": {DisplayName: "腾讯云 VOD AIGC（混元/多模型视频）", DefaultBaseURL: "https://vod.tencentcloudapi.com", Adapter: "tencent_vod_video", TaskOnly: true,
 		Notes: "腾讯云点播 AIGC CreateAigcVideoTask；SecretId:SecretKey:SubAppId TC3-HMAC-SHA256 签名"},
 	"volcengine_media_enhance": {DisplayName: "火山 MediaKit 画质增强（视频超分）", DefaultBaseURL: "https://ark.cn-beijing.volces.com", Adapter: "volcengine_media_enhance", TaskOnly: true,

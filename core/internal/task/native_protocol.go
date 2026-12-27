@@ -179,6 +179,12 @@ func planNativeProtocol(in *SubmitInput, ad Adaptor, provider, model string, pol
 		in.protocol = nativeProtocol{Version: "hailuo-v1", Action: "generation", Native: true}
 		return planHailuoV1(in, model)
 	}
+	if _, ok := ad.(jimengVideoTask); ok && in.InboundPath == jimengNativeCreate {
+		if slices.Contains(policy.DisabledAdapters, provider+"/generation/jimeng-v3") {
+			return errUnsupportedAction
+		}
+		return planJimeng(in, model)
+	}
 	if !in.versioned {
 		return nil
 	}
