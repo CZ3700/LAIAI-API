@@ -1808,6 +1808,7 @@ func publicTaskFailure(reason string) string {
 		"content filtered by safety system", "content policy violation", "content policy",
 		"content_policy", "content_policy_violation", "content_filter", "safety_violation",
 		"invalid_input", "quota exceeded", "rate_limit_exceeded", "insufficient_quota",
+		"cascade stage2 failed: enhance gpu oom", "cascade stage2 failed: media enhance failed",
 		"DashScope task failed", "media enhance failed", "submit rejected: invalid_input",
 		"submit rejected: " + mjBadInput, "submit rejected: " + mjSensitiveWords:
 		return reason
