@@ -421,3 +421,68 @@ func TestP04PendingStreamThenContinue(t *testing.T) {
 		t.Fatalf("confirmed branch status=%d code=%v", status, code)
 	}
 }
+
+func TestP03ContradictoryResponseCannotContinue(t *testing.T) {
+	const text = `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a"}]}`
+	const custom = `{"type":"custom_tool_call","id":"item_c","call_id":"c_1","name":"lookup","input":"echo a"}`
+	const added = `data: {"type":"response.output_item.added","output_index":0,"item":{"type":"custom_tool_call","id":"item_c","call_id":"c_1","name":"lookup","input":""}}
+
+`
+	const delta = `data: {"type":"response.custom_tool_call_input.delta","item_id":"item_c","output_index":0,"delta":"echo a"}
+
+`
+	for _, tc := range []struct {
+		name, item, fields, stream string
+		valid                      bool
+	}{
+		{"completed_with_incomplete_details", text, `,"incomplete_details":{"reason":"max_output_tokens"}`, "", false},
+		{"total_token_mismatch", text, `,"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":999}`, "", false},
+		{"total_zero_mismatch", text, `,"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":0}`, "", false},
+		{"missing_call_id", strings.Replace(custom, `"call_id":"c_1",`, "", 1), "", "", false},
+		{"missing_custom_name", strings.Replace(custom, `"name":"lookup",`, "", 1), "", "", false},
+		{"missing_custom_input", strings.Replace(custom, `,"input":"echo a"`, "", 1), "", "", false},
+		{"duplicate_across_tool_types", custom + `,{"type":"function_call","id":"item_f","name":"lookup","call_id":"c_1","arguments":"{}"}`, "", "", false},
+		{"custom_stream_wrong_id", custom, "", added + strings.Replace(delta, "item_c", "item_x", 1), false},
+		{"custom_stream_wrong_call", strings.Replace(custom, "c_1", "c_2", 1), "", added + delta, false},
+		{"custom_stream_wrong_payload", custom, "", added + strings.Replace(delta, "echo a", "echo b", 1), false},
+		{"custom_stream_wrong_kind", custom, "", added + strings.Replace(delta, "custom_tool_call_input", "function_call_arguments", 1), false},
+		{"custom_ok", custom, `,"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}`, added + delta, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b, _ := protocolNodes(t)
+			key, org := seedUserWithCredit(t, a, "invalid-proof@example.com", "20")
+			var hits atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if hits.Add(1) > 1 {
+					fmt.Fprint(w, strings.Replace(protocolResponseOK, "resp_a", "resp_b", 1))
+					return
+				}
+				answer := fmt.Sprintf(`{"id":"resp_a","object":"response","status":"completed","output":[%s]%s}`, tc.item, tc.fields)
+				if tc.stream != "" {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprintf(w, "data: {\"type\":\"response.created\",\"response\":{\"object\":\"response\",\"id\":\"resp_a\",\"status\":\"in_progress\"}}\n\n%sdata: {\"type\":\"response.completed\",\"response\":%s}\n\n", tc.stream, answer)
+					return
+				}
+				fmt.Fprint(w, answer)
+			}))
+			defer up.Close()
+			setupResponsesChannel(t, a, up.URL)
+			p := storedProfile(org)
+			for _, feature := range []string{"tools.custom", "stream"} {
+				p["features"].(wireMap)[feature] = wireMap{"level": "native"}
+			}
+			testProfile(t, a, up.URL, p)
+			w, _ := a.do(t, "POST", "/v1/responses", key, wireMap{"model": "test-model", "input": "go", "store": true, "stream": tc.stream != ""})
+			inv := waitInvocation(t, a.srv.db, "request_id=?", w.Header().Get("X-Request-Id"))
+			status, id := continueResponse(t, b, key, "resp_a")
+			if tc.valid {
+				if status != 200 || inv.Status != "success" || hits.Load() != 2 {
+					t.Errorf("valid custom rejected: status=%d log=%s child=%d id=%v hits=%d %s", w.Code, inv.Status, status, id, hits.Load(), w.Body)
+				}
+			} else if status != 404 || inv.Status == "success" || hits.Load() != 1 || strings.Contains(w.Body.String(), `"type":"response.completed"`) {
+				t.Errorf("invalid evidence accepted: status=%d log=%s child=%d id=%v hits=%d %s", w.Code, inv.Status, status, id, hits.Load(), w.Body)
+			}
+		})
+	}
+}

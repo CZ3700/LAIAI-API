@@ -98,6 +98,14 @@ func (e *protocolEnvelope) inspectChat(req map[string]any, raw []byte) *protocol
 	if count, ok := toInt(req["n"]); ok && count != 1 {
 		e.noBridge("n")
 	}
+	// Legacy Chat pairs function outputs by name. It has no stable call ID
+	// that a Responses or vendor adapter could use to reconstruct history.
+	for _, key := range []string{"functions", "function_call"} {
+		if req[key] != nil {
+			e.noBridge(key)
+			e.noVendorBridge(key)
+		}
+	}
 	if req["tools"] != nil {
 		tools, ok := req["tools"].([]any)
 		if !ok {
@@ -194,7 +202,10 @@ func (e *protocolEnvelope) inspectChat(req map[string]any, raw []byte) *protocol
 		candidate := e.candidate(msg["index"], path+".index")
 		b := protocolBlock{Role: stringValue(msg["role"]), Kind: "message", ItemID: stringValue(msg["id"]), CallID: stringValue(msg["tool_call_id"]), Index: i, Candidate: candidate, ContentIndex: -1, ToolIndex: -1, Raw: source.Messages[i]}
 		switch b.Role {
-		case "tool", "function":
+		case "function":
+			e.noBridge(path + ".role")
+			e.noVendorBridge(path + ".role")
+		case "tool":
 			if b.CallID == "" {
 				return invalidField(path + ".tool_call_id")
 			}
@@ -203,6 +214,9 @@ func (e *protocolEnvelope) inspectChat(req map[string]any, raw []byte) *protocol
 		case "assistant", "user", "system", "developer":
 		default:
 			e.noBridge(path + ".role")
+		}
+		if msg["function_call"] != nil {
+			e.noVendorBridge(path + ".function_call")
 		}
 		if msg["name"] != nil && b.Role != "tool" {
 			e.noBridge(path + ".name")

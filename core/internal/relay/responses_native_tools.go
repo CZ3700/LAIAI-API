@@ -9,7 +9,7 @@ import (
 // ID must agree for every fragment and for the terminal snapshot. Keep
 // complete arguments until then so a later event cannot replace a call.
 type nativeCall struct {
-	id, name, callID          string
+	id, name, callID, kind    string
 	args                      strings.Builder
 	added, argsDone, itemDone bool
 }
@@ -20,7 +20,7 @@ type nativeCalls struct {
 	bytes   int
 }
 
-func (calls *nativeCalls) call(index *int, id string) (*nativeCall, error) {
+func (calls *nativeCalls) call(index *int, id, kind string) (*nativeCall, error) {
 	if index == nil || *index < 0 || *index > 65535 || id == "" || len(id) > 256 {
 		return nil, errStreamReadFail
 	}
@@ -32,7 +32,7 @@ func (calls *nativeCalls) call(index *int, id string) (*nativeCall, error) {
 		return nil, errStreamReadFail
 	}
 	if call := calls.byIndex[*index]; call != nil {
-		if call.id != id {
+		if call.id != id || call.kind != kind {
 			return nil, errStreamReadFail
 		}
 		return call, nil
@@ -40,7 +40,7 @@ func (calls *nativeCalls) call(index *int, id string) (*nativeCall, error) {
 	if len(calls.byIndex) >= 1024 {
 		return nil, errStreamReadFail
 	}
-	call := &nativeCall{id: id}
+	call := &nativeCall{id: id, kind: kind}
 	calls.byIndex[*index] = call
 	calls.byItem[id] = *index
 	return call, nil
@@ -58,10 +58,10 @@ func (calls *nativeCalls) append(call *nativeCall, delta string) error {
 // If there were no deltas, the first complete event supplies the arguments.
 // Once any fragments arrive, require them to be a complete matching document.
 func (calls *nativeCalls) complete(call *nativeCall, arguments string) error {
-	if !validToolArguments(arguments) {
+	if call.kind == "function_call" && !validToolArguments(arguments) {
 		return errStreamReadFail
 	}
-	if call.args.Len() == 0 {
+	if call.args.Len() == 0 && !call.argsDone && !call.itemDone {
 		return calls.append(call, arguments)
 	}
 	if call.args.String() != arguments {
@@ -70,14 +70,43 @@ func (calls *nativeCalls) complete(call *nativeCall, arguments string) error {
 	return nil
 }
 
+func (item *responseItem) validToolIdentity() bool {
+	return strings.TrimSpace(item.CallID) != "" && strings.TrimSpace(item.Name) != ""
+}
+
+// Custom tools consume an arbitrary string. A function instead supplies a
+// JSON object encoded as a string. Never count one as proof of the other.
+func customToolInput(raw json.RawMessage) (string, error) {
+	var input string
+	if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &input) != nil {
+		return "", errStreamReadFail
+	}
+	return input, nil
+}
+
+func (item *responseItem) toolPayload() (string, error) {
+	if item.Kind == "custom_tool_call" {
+		return customToolInput(item.Input)
+	}
+	return item.Arguments, nil
+}
+
 func (calls *nativeCalls) validateTool(ev *nativeEvent) error {
 	switch ev.Type {
-	case "response.function_call_arguments.delta", "response.function_call_arguments.done":
-		call, err := calls.call(ev.Index, ev.ItemID)
-		if err != nil || call.itemDone || call.argsDone {
+	case "response.function_call_arguments.delta", "response.function_call_arguments.done",
+		"response.custom_tool_call_input.delta", "response.custom_tool_call_input.done":
+		kind := "function_call"
+		if strings.HasPrefix(ev.Type, "response.custom_tool_call_input.") {
+			kind = "custom_tool_call"
+		}
+		call, err := calls.call(ev.Index, ev.ItemID, kind)
+		if err != nil || call.itemDone || call.argsDone || ev.CallID != "" && call.callID != "" && ev.CallID != call.callID {
 			return errStreamReadFail
 		}
-		if ev.Type == "response.function_call_arguments.delta" {
+		if ev.CallID != "" {
+			call.callID = ev.CallID
+		}
+		if strings.HasSuffix(ev.Type, ".delta") {
 			var delta string
 			if len(ev.Delta) == 0 || ev.Delta[0] != '"' || json.Unmarshal(ev.Delta, &delta) != nil {
 				return errStreamReadFail
@@ -90,7 +119,14 @@ func (calls *nativeCalls) validateTool(ev *nativeEvent) error {
 		if call.name == "" {
 			call.name = ev.Name
 		}
-		if err := calls.complete(call, ev.Arguments); err != nil {
+		payload := ev.Arguments
+		if kind == "custom_tool_call" {
+			payload, err = customToolInput(ev.Input)
+			if err != nil {
+				return err
+			}
+		}
+		if err := calls.complete(call, payload); err != nil {
 			return err
 		}
 		call.argsDone = true
@@ -99,15 +135,25 @@ func (calls *nativeCalls) validateTool(ev *nativeEvent) error {
 		if json.Unmarshal(ev.Item, &item) != nil || item.Kind == "" {
 			return errStreamReadFail
 		}
-		if item.Kind != "function_call" {
+		if ev.ItemID != "" && ev.ItemID != item.ID || ev.CallID != "" && ev.CallID != item.CallID {
+			return errStreamReadFail
+		}
+		if item.Kind != "function_call" && item.Kind != "custom_tool_call" {
 			if ev.Index != nil && calls.byIndex[*ev.Index] != nil {
 				return errStreamReadFail
 			}
 			return nil
 		}
-		call, err := calls.call(ev.Index, item.ID)
-		if err != nil || call.itemDone || item.CallID == "" || item.Name == "" || !call.matches(&item) {
+		if item.Status != "" && item.Status != "completed" && !(ev.Type == "response.output_item.added" && item.Status == "in_progress") {
 			return errStreamReadFail
+		}
+		call, err := calls.call(ev.Index, item.ID, item.Kind)
+		if err != nil || call.itemDone || !item.validToolIdentity() || !call.matches(&item) {
+			return errStreamReadFail
+		}
+		payload, err := item.toolPayload()
+		if err != nil {
+			return err
 		}
 		call.callID, call.name = item.CallID, item.Name
 		if ev.Type == "response.output_item.added" {
@@ -115,9 +161,9 @@ func (calls *nativeCalls) validateTool(ev *nativeEvent) error {
 				return errStreamReadFail
 			}
 			call.added = true
-			return calls.append(call, item.Arguments)
+			return calls.append(call, payload)
 		}
-		if err := calls.complete(call, item.Arguments); err != nil {
+		if err := calls.complete(call, payload); err != nil {
 			return err
 		}
 		call.itemDone = true
@@ -126,7 +172,7 @@ func (calls *nativeCalls) validateTool(ev *nativeEvent) error {
 }
 
 func (call *nativeCall) matches(item *responseItem) bool {
-	return item.Kind == "function_call" && item.ID == call.id && (call.name == "" || item.Name == call.name) && (call.callID == "" || item.CallID == call.callID)
+	return item.Kind == call.kind && item.ID == call.id && (call.name == "" || item.Name == call.name) && (call.callID == "" || item.CallID == call.callID)
 }
 
 func (calls *nativeCalls) validateOutput(output []json.RawMessage) error {
@@ -135,7 +181,11 @@ func (calls *nativeCalls) validateOutput(output []json.RawMessage) error {
 		if index >= len(output) || json.Unmarshal(output[index], &item) != nil || !call.matches(&item) {
 			return errStreamReadFail
 		}
-		if err := calls.complete(call, item.Arguments); err != nil {
+		payload, err := item.toolPayload()
+		if err != nil {
+			return err
+		}
+		if err := calls.complete(call, payload); err != nil {
 			return err
 		}
 	}

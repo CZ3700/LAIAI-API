@@ -250,3 +250,54 @@ func TestP07OrderedItemConversion(t *testing.T) {
 		}
 	}
 }
+
+func TestP02LegacyChatFunctions(t *testing.T) {
+	for _, provider := range []string{"openai", "openai-responses", "anthropic", "gemini"} {
+		t.Run(provider, func(t *testing.T) {
+			s, _ := setupRelayServer(t)
+			up, last := captureUpstream(t, `{"id":"chatcmpl-f","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}`)
+			switch provider {
+			case "openai":
+				setupChannelAndPrice(t, s, up.URL)
+			case "openai-responses":
+				setupResponsesChannel(t, s, up.URL)
+			default:
+				clientChannel(t, s, provider, "test-model", up.URL)
+			}
+			key, _ := seedUserWithCredit(t, s, "legacy-function@example.com", "20")
+			history := []any{
+				wireMap{"role": "user", "content": "go"},
+				wireMap{"role": "assistant", "content": nil, "function_call": wireMap{"name": "lookup", "arguments": `{"msg":"a"}`}},
+				wireMap{"role": "function", "name": "lookup", "content": "done"},
+			}
+			for _, fields := range []wireMap{
+				{"functions": []any{wireMap{"name": "lookup", "parameters": wireMap{"type": "object"}}}, "function_call": "auto", "messages": history},
+				{"messages": history[0:1], "functions": []any{wireMap{"name": "lookup"}}},
+				{"messages": history[0:1], "function_call": "none"},
+				{"messages": history[1:2]},
+				{"messages": history[2:]},
+			} {
+				last.Store(wireMap{})
+				fields["model"] = "test-model"
+				w, out := s.do(t, "POST", "/v1/chat/completions", key, fields)
+				sent := last.Load().(wireMap)
+				if provider == "openai" {
+					if w.Code != 200 || !reflect.DeepEqual(fields, sent) {
+						t.Errorf("native status=%d output=%v sent=%v want=%v", w.Code, out, sent, fields)
+					}
+					continue
+				}
+				e, _ := out["error"].(wireMap)
+				if w.Code != 400 || len(sent) != 0 || e["param"] == nil {
+					t.Errorf("lossy conversion status=%d error=%v sent=%v", w.Code, e, sent)
+				}
+			}
+			last.Store(wireMap{})
+			w, out := s.do(t, "POST", "/v1/chat/completions", key, wireMap{"model": "test-model", "messages": []any{wireMap{"role": "tool", "name": "lookup", "content": "done"}}})
+			e, _ := out["error"].(wireMap)
+			if w.Code != 400 || e["param"] != "messages[0].tool_call_id" || len(last.Load().(wireMap)) != 0 {
+				t.Errorf("modern missing call ID status=%d output=%v", w.Code, out)
+			}
+		})
+	}
+}
