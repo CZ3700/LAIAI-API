@@ -613,3 +613,64 @@ func TestM11OutboundAliases(t *testing.T) {
 		})
 	}
 }
+
+func TestM11GeminiRequests(t *testing.T) {
+	png := base64.StdEncoding.EncodeToString(tinyPNG(3))
+	inline := "data:image/png;base64," + png
+	candidate := fmt.Sprintf(`{"finishReason":"STOP","content":{"parts":[{"inlineData":{"mimeType":"image/png","data":%q}}]}}`, png)
+	const native = `"prompt":"mix","contents":[{"parts":[{"text":"mix"}]}],`
+	for _, tc := range []struct {
+		name, opts string
+		want       []string
+	}{
+		{"native_supplement", native + `"n":2,"generationConfig":{"seed":175}`, []string{`"candidateCount":2`, `"seed":175`}},
+		{"native", native + `"generationConfig":{"responseModalities":["IMAGE"],"candidateCount":2}`, []string{`"candidateCount":2`}},
+		{"native_snake", native + `"generation_config":{"candidate_count":2}`, []string{`"candidate_count":2`}},
+		{"nested", fmt.Sprintf(`"n":2,"input":{"prompt":"mix","images":[%q]}`, inline), []string{png, `"candidateCount":2`}},
+		{"ratio", `"n":2,"prompt":"mix","size":"2K","aspect_ratio":"3:2"`, []string{`"imageSize":"2K"`, `"aspectRatio":"3:2"`}},
+		{"quality", `"n":2,"prompt":"mix","size":"1536x1024","quality":"high"`, nil},
+		{"pixel", `"n":2,"prompt":"mix","size":"1536x1024"`, nil},
+		{"conflict", native + `"n":1,"generationConfig":{"candidateCount":2}`, nil},
+		{"limit", native + `"generationConfig":{"candidateCount":11}`, nil},
+		{"ambiguous", native + `"generationConfig":{"candidateCount":2},"generation_config":{"candidate_count":2}`, nil},
+		{"text_conflict", `"n":2,"prompt":"mix","input":{"prompt":"other"}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			g := newMediaGateway(t, "openai", "fixture-image", "{}", func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				raw, _ := io.ReadAll(r.Body)
+				for _, s := range append(tc.want, `"text":"mix"`) {
+					if !bytes.Contains(raw, []byte(s)) {
+						t.Errorf("missing option %s", s)
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"candidates":[%s,%s]}`, candidate, candidate)
+			})
+			g.imageRule(t, "gemini_image")
+			resp := g.post(t, t.Context(), "/v1/images/generations", "application/json", []byte(`{"model":"alias",`+tc.opts+"}"))
+			b, _ := io.ReadAll(resp.Body)
+			if tc.want == nil {
+				checkNoMediaDispatch(t, g, resp.StatusCode, calls.Load())
+				return
+			}
+			if resp.StatusCode != 200 || calls.Load() != 1 || bytes.Count(b, []byte(png)) != 2 {
+				t.Fatalf("status=%d calls=%d delivered=%d", resp.StatusCode, calls.Load(), bytes.Count(b, []byte(png)))
+			}
+			g.checkCost(t, "0.08")
+		})
+	}
+}
+
+func checkNoMediaDispatch(t *testing.T, g *mediaGateway, code int, calls int32) {
+	t.Helper()
+	var holds int64
+	if err := g.DB.Table("ledger_holds").Count(&holds).Error; err != nil {
+		t.Fatal(err)
+	}
+	if code != 400 || calls != 0 || holds != 0 {
+		t.Fatalf("status=%d calls=%d holds=%d", code, calls, holds)
+	}
+	g.checkCost(t, "0")
+}

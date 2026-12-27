@@ -119,7 +119,20 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	if suffix == "variations" {
 		hoMode = ModeImagesVariations
 	}
-	view := r.pinMode(c, key, finish, modeDemand{model: model, mode: hoMode})
+	demand := modeDemand{model: model, mode: hoMode}
+	if isJSONEdit && suffix == "variations" {
+		format := imageOption(rawMap, "response_format")
+		if format == "" {
+			format = "url"
+		}
+		demand.check = func(ch *Channel, upstream, _ string) *relayInputError {
+			if mediaCapabilityFor(ch, key.OrgID, upstream, "images-v1", suffix, inputEncoding, format) == nil {
+				return &relayInputError{"unsupported image variation input or response_format for this model"}
+			}
+			return nil
+		}
+	}
+	view := r.pinMode(c, key, finish, demand)
 	if view == nil {
 		return
 	}
@@ -213,14 +226,9 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		var upBody []byte
 		var upCT string
 		if isJSONEdit {
-			actualModel := r.ResolveUpstreamModel(ch, model)
-			if suffix == "variations" {
-				format := imageOption(rawMap, "response_format")
-				if format == "" {
-					format = "url"
-				}
-				if mediaCapabilityFor(ch, key.OrgID, actualModel, "images-v1", suffix, inputEncoding, format) == nil {
-					return nil, errImagesUnsupported
+			if demand.check != nil {
+				if problem := demand.check(ch, r.ResolveUpstreamModel(ch, model), ""); problem != nil {
+					return nil, problem
 				}
 			}
 			upBody, _ = r.mappedRawBodyFor(ch, body, model)

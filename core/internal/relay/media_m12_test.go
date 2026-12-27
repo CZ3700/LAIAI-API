@@ -878,3 +878,124 @@ func TestM12ContainerDelivery(t *testing.T) {
 		}
 	}
 }
+
+func TestM12SpeechFormats(t *testing.T) {
+	for _, tc := range []struct {
+		name, params, format string
+		status               int
+	}{
+		{"partial", `"response_format":"wav","req_params":{"speaker":"test"}`, "wav", 200},
+		{"preserve", `"output_format":"wav","req_params":{"audio_params":{"sample_rate":16000}}`, "wav", 200},
+		{"conflict", `"response_format":"wav","req_params":{"audio_params":{"format":"mp3"}}`, "wav", 400},
+		{"top_conflict", `"response_format":"wav","output_format":"mp3"`, "wav", 400},
+		{"malformed", `"response_format":"wav","req_params":{"audio_params":"mp3"}`, "wav", 400},
+		{"missing_events", `"stream_format":"sse"`, "sse", 502},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			g := newMediaGateway(t, "openai", "fixture-tts", speechGrant(tc.format), func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				b, _ := io.ReadAll(r.Body)
+				if tc.status == 200 && (!bytes.Contains(b, []byte(`"format":"wav"`)) || !bytes.Contains(b, []byte(`"speaker":"test"`)) || tc.name == "preserve" && !bytes.Contains(b, []byte(`"sample_rate":16000`))) {
+					t.Error("missing native parameters")
+				}
+				audio := sampleWAV()
+				if tc.format == "sse" {
+					audio = silentFrames(1)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"code":0,"data":%q}`, base64.StdEncoding.EncodeToString(audio))
+			})
+			g.audioRule(t, "volcengine_tts")
+			resp := g.post(t, t.Context(), mediaSpeechPath, "application/json", []byte(`{"model":"alias","input":"hello","voice":"test",`+tc.params+"}"))
+			b, _ := io.ReadAll(resp.Body)
+			if tc.status == 400 {
+				checkNoMediaDispatch(t, g, resp.StatusCode, calls.Load())
+				return
+			}
+			if calls.Load() != 1 || resp.StatusCode != tc.status {
+				t.Fatalf("status=%d calls=%d", resp.StatusCode, calls.Load())
+			}
+			if tc.status == 502 {
+				g.checkCost(t, "0")
+				return
+			}
+			if !bytes.Equal(b, sampleWAV()) {
+				t.Fatal("audio altered")
+			}
+			g.checkCost(t, "0.000075")
+		})
+	}
+}
+
+func TestM12MediaRouteOptions(t *testing.T) {
+	for _, action := range []string{"variations", "translations"} {
+		for _, layout := range []string{"mixed", "unsupported_only"} {
+			t.Run(action+"/"+layout, func(t *testing.T) {
+				grant := `{"media_capabilities":[{"org_id":1,"provider":"openai","model":"supported","config_id":0,"adapter":"images-v1","action":"variations","input":"json-url","output":"url","enabled":true}]}`
+				url, ct, price := "/v1/images/variations", "application/json", "0.04"
+				body := []byte(`{"model":"alias","image":"https://assets.invalid/input"}`)
+				if action == "translations" {
+					grant = `{"media_capabilities":[{"org_id":1,"provider":"openai","model":"supported","config_id":0,"adapter":"stt-v1","action":"translations","input":"multipart","output":"vtt","enabled":true}]}`
+					url, price = "/v1/audio/translations", "0.006"
+					var buf bytes.Buffer
+					w := multipart.NewWriter(&buf)
+					if w.WriteField("model", "alias") != nil || w.WriteField("response_format", "vtt") != nil {
+						t.Fatal("multipart fields")
+					}
+					p, err := w.CreateFormFile("file", "source.wav")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err = p.Write(sampleWAV()); err != nil {
+						t.Fatal(err)
+					}
+					if err = w.Close(); err != nil {
+						t.Fatal(err)
+					}
+					ct, body = w.FormDataContentType(), buf.Bytes()
+				}
+				var n atomic.Int32
+				g := newMediaGateway(t, "openai", "plain", "{}", func(w http.ResponseWriter, r *http.Request) {
+					n.Add(1)
+					if action == "translations" {
+						if r.FormValue("model") != "supported" || r.FormValue("response_format") != "vtt" {
+							t.Error("wrong transcription route")
+						}
+						w.Header().Set("Content-Type", "text/vtt")
+						io.WriteString(w, "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHi\n")
+						return
+					}
+					var req struct{ Model string }
+					if json.NewDecoder(r.Body).Decode(&req) != nil || req.Model != "supported" {
+						t.Error("wrong image route")
+					}
+					w.Header().Set("Content-Type", "application/json")
+					io.WriteString(w, `{"data":[{"url":"https://assets.invalid/output"}]}`)
+				})
+				if layout != "unsupported_only" {
+					enc, err := g.Keyring.Encrypt("synthetic-second")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err = g.DB.Exec(`INSERT INTO channels(id,name,provider,base_url,credential_enc,models,priority,model_mapping,config_json) SELECT 2,'capable',provider,base_url,?,models,-1,'{"alias":"supported"}',? FROM channels WHERE id=1`, enc, grant).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+				resp := g.post(t, t.Context(), url, ct, body)
+				_, err := io.ReadAll(resp.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if layout == "unsupported_only" {
+					checkNoMediaDispatch(t, g, resp.StatusCode, n.Load())
+					return
+				}
+				if resp.StatusCode != 200 || n.Load() != 1 {
+					t.Fatalf("status=%d requests=%d", resp.StatusCode, n.Load())
+				}
+				g.checkCost(t, price)
+			})
+		}
+	}
+}

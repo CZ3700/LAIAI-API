@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -59,8 +60,13 @@ func (r *Relay) deliverSpeech(c *gin.Context, resp *http.Response, ch *Channel, 
 	ctx := resp.Request.Context()
 	ct := resp.Header.Get("Content-Type")
 	cfg := r.speechRuntime(ch, start, func() { a.cancel(errStreamStalled) })
+	mediaType, _, _ := mime.ParseMediaType(ct)
 	switch {
-	case strings.Contains(strings.ToLower(ct), "text/event-stream"):
+	case a.events && mediaType != "text/event-stream":
+		// The caller needs framed events. No JSON or raw audio fallback
+		// may commit a successful response for that contract.
+		return s, errInvalidOutput
+	case mediaType == "text/event-stream":
 		nativeFormat := ""
 		if a.native || a.events {
 			nativeFormat = a.format
@@ -132,9 +138,6 @@ func (r *Relay) deliverSpeech(c *gin.Context, resp *http.Response, ch *Channel, 
 		s.contentType = audioMIMEType(s.format)
 		err = s.push(decoded, true)
 	default:
-		if a.events {
-			return s, errInvalidOutput
-		}
 		var valid bool
 		s.contentType, valid = audioContentType(ct, a.format)
 		if !valid {

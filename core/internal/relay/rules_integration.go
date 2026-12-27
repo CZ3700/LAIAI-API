@@ -644,11 +644,42 @@ func computeBillingRuleActual(
 }
 
 func buildGeminiImageBody(rawMap map[string]any, orig []byte, n int) []byte {
-	if rawMap == nil || rawMap["contents"] != nil {
+	if rawMap == nil {
 		return orig
 	}
+	if rawMap["contents"] != nil {
+		// A compatible n alongside native contents must reach the upstream
+		// even when the caller provided only part of generationConfig.
+		if n <= 1 {
+			return orig
+		}
+		cfgKey, countKey := "generationConfig", "candidateCount"
+		if _, ok := rawMap["generation_config"]; ok {
+			cfgKey, countKey = "generation_config", "candidate_count"
+		}
+		cfg, _ := rawMap[cfgKey].(map[string]any)
+		if _, exists := firstMapAny(cfg, "candidateCount", "candidate_count"); exists {
+			return orig
+		}
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(orig, &obj) != nil || obj == nil {
+			return orig
+		}
+		gen := map[string]json.RawMessage{}
+		if v, exists := obj[cfgKey]; exists && (json.Unmarshal(v, &gen) != nil || gen == nil) {
+			return orig
+		}
+		gen[countKey], _ = json.Marshal(n)
+		obj[cfgKey], _ = json.Marshal(gen)
+		body, err := json.Marshal(obj)
+		if err != nil {
+			return orig
+		}
+		return body
+	}
 	parts := []map[string]any{}
-	if p := strFromMap(rawMap, "prompt"); p != "" {
+	input, _ := rawMap["input"].(map[string]any)
+	if p := cmp.Or(strFromMap(rawMap, "prompt"), strFromMap(input, "prompt")); p != "" {
 		parts = append(parts, map[string]any{"text": p})
 	}
 	addDataURI := func(s string) {
@@ -983,6 +1014,22 @@ func buildVolcengineTTSBody(rawMap map[string]any, orig []byte) ([]byte, string)
 		fwd := maps.Clone(rawMap)
 		params := maps.Clone(rp)
 		params["text"] = text
+		if voice := strFromMap(rawMap, "voice"); voice != "" && strFromMap(params, "speaker") == "" {
+			params["speaker"] = voice
+		}
+		audio, _ := params["audio_params"].(map[string]any)
+		audio = maps.Clone(audio)
+		if audio == nil {
+			audio = make(map[string]any)
+		}
+		audio["format"] = respFormat
+		if rate := numFromAny(rawMap["sample_rate"]); rate > 0 && audio["sample_rate"] == nil {
+			audio["sample_rate"] = rate
+		}
+		if speed := rawMap["speed"]; speed != nil && audio["speech_rate"] == nil {
+			audio["speech_rate"] = speed
+		}
+		params["audio_params"] = audio
 		fwd["req_params"] = params
 		if fwd["user"] == nil {
 			fwd["user"] = map[string]any{"uid": "laiai"}

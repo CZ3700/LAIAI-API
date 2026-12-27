@@ -99,7 +99,25 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		return
 	}
 
-	view := r.pinMode(c, key, finish, modeDemand{model: req.Model, mode: ModeAudioSpeech})
+	chars := int64(utf8.RuneCountInString(inputText))
+	events := strFromMap(reqMap, "stream_format") == "sse"
+	check := func(ch *Channel, upstream, target string) *relayInputError {
+		if target == "volcengine_tts" {
+			if problem := validateTTSOptions(reqMap); problem != nil {
+				return problem
+			}
+		}
+		output := strings.ToLower(speechOutputFormat(reqMap))
+		if events || strings.HasSuffix(c.Request.URL.Path, "/sse") {
+			output = "sse"
+		}
+		capability := mediaCapabilityFor(ch, key.OrgID, upstream, "audio-v1", "speech", "json", output)
+		if limit := speechCharacterLimit(target, upstream, capability); limit > 0 && chars > int64(limit) {
+			return audioLimitError(limit)
+		}
+		return nil
+	}
+	view := r.pinMode(c, key, finish, modeDemand{model: req.Model, mode: ModeAudioSpeech, check: check})
 	if view == nil {
 		return
 	}
@@ -112,7 +130,6 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	reqCat := inferInboundCategory(c.Request.URL.Path)
 	reqPath := c.Request.URL.Path
 
-	chars := int64(utf8.RuneCountInString(inputText))
 	arkFeat := extractArkAudioPreHoldFeatures(reqMap)
 	groupRatio := r.prepareGroupRatio(c.Request.Context(), view, key, inv, req.Model)
 	timeMult := decimal.NewFromInt(1)
@@ -164,7 +181,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 			return nil, routeErr
 		}
 		attempt.stop()
-		attempt = speechAttempt{native: isNativeArkInbound, events: strFromMap(reqMap, "stream_format") == "sse"}
+		attempt = speechAttempt{native: isNativeArkInbound, events: events}
 		respFormat := speechOutputFormat(reqMap)
 		if fwd != nil {
 			inv.ForwardRuleEID = fwd.EID
@@ -208,6 +225,9 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 				return nil, buildErr
 			}
 		case isVolcTTS:
+			if problem := validateTTSOptions(upMap); problem != nil {
+				return nil, problem
+			}
 			upBody, respFormat = buildVolcengineTTSBody(upMap, upBody)
 		}
 		attempt.format = strings.ToLower(respFormat)
@@ -368,7 +388,13 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	if suffix == "translations" {
 		hoMode = ModeAudioTranslations
 	}
-	view := r.pinMode(c, key, finish, modeDemand{model: model, mode: hoMode})
+	check := func(ch *Channel, actual, _ string) *relayInputError {
+		if !supportedTranscription(ch, key.OrgID, actual, suffix, format) {
+			return &relayInputError{message: "unsupported audio response_format for this model"}
+		}
+		return nil
+	}
+	view := r.pinMode(c, key, finish, modeDemand{model: model, mode: hoMode, check: check})
 	if view == nil {
 		return
 	}
@@ -433,8 +459,8 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 			inv.ForwardRuleEID = ""
 		}
 		actual := r.ResolveUpstreamModel(ch, model)
-		if !supportedTranscription(ch, key.OrgID, actual, suffix, format) {
-			return nil, &relayInputError{message: "unsupported audio response_format for this model"}
+		if problem := check(ch, actual, ""); problem != nil {
+			return nil, problem
 		}
 		upBody, upCT := mappedMultipartWithUpstream(body, ctHeader, model, actual)
 		hr, e := buildForwardModeRequest(ctx, ch, fwd, cred, upCT, upBody, func() (*http.Request, error) {

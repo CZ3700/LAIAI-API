@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/forward"
@@ -64,6 +65,9 @@ type modeDemand struct {
 	mode      RelayMode
 	embedding *embeddingRequest
 	operation *nativeOperation
+	// Validate the resolved route before selecting rates, freezing funds
+	// or consuming a dispatch attempt. A lower priority route may qualify.
+	check func(ch *Channel, upstream, target string) *relayInputError
 }
 
 func (r *Relay) pinMode(c *gin.Context, key *identity.APIKey, finish func(string, int, string), demand modeDemand) *routeSnapshot {
@@ -110,6 +114,16 @@ func (r *Relay) pinMode(c *gin.Context, key *identity.APIKey, finish func(string
 				if err != modeUnsupportedErr(demand.mode) {
 					configFailure = true
 				}
+				return false
+			}
+		}
+		if demand.check != nil {
+			target := ""
+			if fwd != nil {
+				target = strings.ToLower(strings.TrimSpace(fwd.TargetType))
+			}
+			if problem := demand.check(ch, upstream, target); problem != nil {
+				parameterError = problem.message
 				return false
 			}
 		}

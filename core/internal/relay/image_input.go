@@ -17,8 +17,23 @@ import (
 func requestedImageCount(obj map[string]any) (int, bool) {
 	params, _ := obj["parameters"].(map[string]any)
 	sequential, _ := obj["sequential_image_generation_options"].(map[string]any)
+	var candidates any
+	if raw, exists := firstMapAny(obj, "generationConfig", "generation_config"); exists {
+		config, ok := raw.(map[string]any)
+		_, camel := obj["generationConfig"]
+		_, snake := obj["generation_config"]
+		_, long := config["candidateCount"]
+		_, short := config["candidate_count"]
+		if !ok || camel && snake || long && short {
+			return 0, false
+		}
+		candidates, _ = firstMapAny(config, "candidateCount", "candidate_count")
+		if (long || short) && candidates == nil {
+			return 0, false
+		}
+	}
 	count := 0
-	for _, v := range []any{obj["n"], params["n"], sequential["max_images"]} {
+	for _, v := range []any{obj["n"], params["n"], sequential["max_images"], candidates} {
 		if v == nil {
 			continue
 		}
@@ -29,6 +44,47 @@ func requestedImageCount(obj map[string]any) (int, bool) {
 		count = int(n)
 	}
 	return max(1, count), true
+}
+
+// All image encoders see the same validated references. Only route to an
+// encoder that can express this particular request without losing a control.
+func checkImageConversion(m map[string]any, encoding, target string) *relayInputError {
+	nativeGemini := m["contents"] != nil
+	dropsMask := target == "kling" || target == "dashscope_image" && m["input"] == nil ||
+		target == "gemini_image" && !nativeGemini
+	if dropsMask && imageHasMask(m) {
+		return &relayInputError{"this image adapter does not support masks"}
+	}
+	if target != "gemini_image" || nativeGemini {
+		return nil
+	}
+	if encoding != "" && encoding != "json-inline" {
+		return &relayInputError{"this image adapter requires inline images"}
+	}
+	input, _ := m["input"].(map[string]any)
+	p, nested := strFromMap(m, "prompt"), strFromMap(input, "prompt")
+	if input["messages"] != nil || p == "" && nested == "" || p != "" && nested != "" && p != nested {
+		return &relayInputError{"missing or conflicting image prompt"}
+	}
+	size := imageOption(m, "size")
+	quality := imageOption(m, "quality")
+	if quality != "" && quality != "auto" || size != "" && size != "auto" && !isResolutionTierLike(size) && !strings.Contains(size, ":") {
+		return &relayInputError{"this image adapter cannot preserve the requested size or quality"}
+	}
+	ratio := strFromMap(m, "ratio", "aspect_ratio", "aspectRatio")
+	for _, key := range []string{"ratio", "aspect_ratio", "aspectRatio"} {
+		if v := strFromMap(m, key); v != "" && v != ratio {
+			return &relayInputError{"conflicting image aspect ratios"}
+		}
+	}
+	resolution := imageOption(m, "resolution")
+	if strings.Contains(size, ":") && ratio != "" && ratio != size || isResolutionTierLike(size) && resolution != "" && !strings.EqualFold(size, resolution) {
+		return &relayInputError{"conflicting image dimensions"}
+	}
+	if _, exists := firstMapAny(m, "generationConfig", "generation_config"); exists {
+		return &relayInputError{"generationConfig requires native image contents"}
+	}
+	return nil
 }
 
 // An internal type keeps the multipart reference count separate from

@@ -41,7 +41,34 @@ func speechOutputFormat(m map[string]any) string {
 	return cmp.Or(strFromMap(audio, "format"), strFromMap(m, "response_format", "output_format"), "mp3")
 }
 
-func audioLimitError(limit int) error {
+// Native and compatible selectors can coexist when they describe the same
+// request. A partially specified native envelope is completed by the encoder.
+func validateTTSOptions(m map[string]any) *relayInputError {
+	params, ok := m["req_params"].(map[string]any)
+	if !ok && m["req_params"] != nil {
+		return &relayInputError{"invalid req_params"}
+	}
+	audio, ok := params["audio_params"].(map[string]any)
+	if !ok && params["audio_params"] != nil {
+		return &relayInputError{"invalid audio_params"}
+	}
+	want := speechOutputFormat(m)
+	for _, value := range []any{m["response_format"], m["output_format"], audio["format"]} {
+		if value == nil {
+			continue
+		}
+		v, ok := value.(string)
+		if !ok || !strings.EqualFold(strings.TrimSpace(v), want) {
+			return &relayInputError{"conflicting speech output formats"}
+		}
+	}
+	if voice, speaker := strFromMap(m, "voice"), strFromMap(params, "speaker"); voice != "" && speaker != "" && voice != speaker {
+		return &relayInputError{"conflicting speech voices"}
+	}
+	return nil
+}
+
+func audioLimitError(limit int) *relayInputError {
 	return &relayInputError{message: fmt.Sprintf("audio input exceeds the limit of %d characters", limit)}
 }
 

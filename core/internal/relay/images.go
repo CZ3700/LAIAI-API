@@ -142,7 +142,10 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 		return
 	}
 
-	view := r.pinMode(c, key, finish, modeDemand{model: model, mode: ModeImagesGenerations})
+	check := func(_ *Channel, _, target string) *relayInputError {
+		return checkImageConversion(rawMap, inputEncoding, target)
+	}
+	view := r.pinMode(c, key, finish, modeDemand{model: model, mode: ModeImagesGenerations, check: check})
 	if view == nil {
 		return
 	}
@@ -267,13 +270,8 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 		}
 		if reqFwd != nil {
 			target := strings.ToLower(strings.TrimSpace(reqFwd.TargetType))
-			// Reject only conversions that rebuild the request without a
-			// mask. Native input and contents envelopes pass through intact.
-			dropsMask := target == "kling" ||
-				target == "dashscope_image" && rawMap["input"] == nil ||
-				target == "gemini_image" && rawMap["contents"] == nil
-			if dropsMask && imageHasMask(rawMap) {
-				return nil, &relayInputError{"this image adapter does not support masks"}
+			if problem := checkImageConversion(rawMap, inputEncoding, target); problem != nil {
+				return nil, problem
 			}
 			switch target {
 			case "volcengine_image":
@@ -308,10 +306,6 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 				}
 				upBody = buildGPTImageBody(upModel, rawMap, upBody)
 			case "gemini_image":
-				// The legacy Gemini image encoder only supports inline Data URIs.
-				if rawMap["contents"] == nil && ((inputEncoding != "" && inputEncoding != "json-inline") || rawMap["mask"] != nil) {
-					return nil, errImagesUnsupported
-				}
 				upBody = buildGeminiImageBody(rawMap, upBody, n)
 				if strings.HasSuffix(reqFwd.UpstreamPath, "/interactions") {
 					fCopy := *reqFwd
