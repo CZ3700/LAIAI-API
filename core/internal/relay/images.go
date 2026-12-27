@@ -254,6 +254,15 @@ func (r *Relay) HandleImages(c *gin.Context) {
 			case "dashscope_image":
 				upBody = buildDashScopeImageBody(upModel, rawMap, upBody, n)
 			case "kling":
+				if declared := rawMap["model_name"]; declared != nil {
+					name, ok := declared.(string)
+					if !ok || strings.TrimSpace(name) != "" && strings.TrimSpace(name) != model {
+						return nil, &relayInputError{"conflicting image model selectors"}
+					}
+				}
+				if hasImgRef && (rawMap["subject_image_list"] != nil || rawMap["image_list"] != nil) {
+					return nil, &relayInputError{"conflicting image reference lists"}
+				}
 				var nextPath string
 				upBody, nextPath = buildKlingImageBody(upModel, rawMap, upBody, reqFwd.UpstreamPath)
 				if nextPath != "" && nextPath != reqFwd.UpstreamPath {
