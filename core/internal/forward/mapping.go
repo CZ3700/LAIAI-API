@@ -20,10 +20,10 @@ var (
 	fieldName  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]{0,63}$`)
 )
 
-// DecodeAdapterJSON accepts exactly one bounded object. Rejecting duplicate
+// ValidateAdapterObject accepts exactly one bounded object. Rejecting duplicate
 // keys is important here: a signature, JS and Go must all refer to the same
 // operation, the same model and the same values.
-func DecodeAdapterJSON(raw []byte, dst any) error {
+func ValidateAdapterObject(raw []byte) error {
 	if len(raw) == 0 || len(raw) > MaxAdapterMetadata || !utf8.Valid(raw) {
 		return ErrMapping
 	}
@@ -36,7 +36,14 @@ func DecodeAdapterJSON(raw []byte, dst any) error {
 	if _, err := d.Token(); err != io.EOF {
 		return ErrMapping
 	}
-	d = json.NewDecoder(bytes.NewReader(raw))
+	return nil
+}
+
+func DecodeAdapterJSON(raw []byte, dst any) error {
+	if err := ValidateAdapterObject(raw); err != nil {
+		return err
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
 	d.UseNumber()
 	if d.Decode(dst) != nil {

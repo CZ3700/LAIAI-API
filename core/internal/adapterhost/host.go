@@ -4,6 +4,7 @@ package adapterhost
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -258,8 +259,7 @@ func (s *Session) Call(ctx context.Context, method string, seq uint64, input jso
 }
 
 func (s *Session) invoke(ctx context.Context, method string, seq uint64, input json.RawMessage, script string) (json.RawMessage, error) {
-	var object map[string]json.RawMessage
-	if forward.DecodeAdapterJSON(input, &object) != nil {
+	if forward.ValidateAdapterObject(input) != nil {
 		return nil, ErrInvalid
 	}
 	in := wire.Request{Digest: s.digest, Stream: s.stream, Sequence: seq, Method: method, Input: input, Script: script, State: json.RawMessage("{}")}
@@ -282,19 +282,27 @@ func (s *Session) invoke(ctx context.Context, method string, seq uint64, input j
 	default:
 		return nil, ErrInvalid
 	}
+	// exchangeFrame already validates the entire object tree for size, UTF-8,
+	// nesting and duplicate keys. RawMessage preserves each validated value
+	// without surrounding whitespace. Check the event schema and object shapes
+	// here without walking the contents again or building unused maps.
 	if method == "decodeEvent" {
 		var result struct {
 			Output json.RawMessage `json:"output"`
 			State  json.RawMessage `json:"state"`
 		}
-		if forward.DecodeAdapterJSON(reply.Output, &result) != nil || len(result.State) > wire.MaxState || forward.DecodeAdapterJSON(result.State, &object) != nil {
+		d := json.NewDecoder(bytes.NewReader(reply.Output))
+		d.DisallowUnknownFields()
+		if d.Decode(&result) != nil || len(result.State) > wire.MaxState || !replyObject(result.State) || !replyObject(result.Output) {
 			return nil, ErrInvalid
 		}
-		reply.Output = result.Output
 		s.seq, s.state = seq, result.State
+		return result.Output, nil
 	}
-	if forward.DecodeAdapterJSON(reply.Output, &object) != nil {
+	if !replyObject(reply.Output) {
 		return nil, ErrInvalid
 	}
 	return reply.Output, nil
 }
+
+func replyObject(raw json.RawMessage) bool { return len(raw) > 0 && raw[0] == '{' }
