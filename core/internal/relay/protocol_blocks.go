@@ -131,6 +131,9 @@ func parseProtocolRequest(raw []byte, out *map[string]any, e *protocolEnvelope) 
 func stringValue(v any) string { s, _ := v.(string); return s }
 
 func (e *protocolEnvelope) inspect(req map[string]any, raw []byte) *protocolProblem {
+	if issue := e.inspectCache(req); issue != nil {
+		return issue
+	}
 	if v := e.vendor; v != nil && v.interactions {
 		e.store = v.input["store"] == true
 		e.version = v.version

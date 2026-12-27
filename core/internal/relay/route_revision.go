@@ -19,6 +19,7 @@ import (
 // A snapshot contains routing metadata only. It never holds identities,
 // request/response bodies, prompts, tool results or generated assets.
 type routeCatalog struct {
+	windows  map[string]int64
 	rules    *forward.Snapshot
 	bindings map[string]*pricing.ModelRuleBinding
 	disabled map[string]bool
@@ -119,6 +120,19 @@ func (s *routeSnapshot) loadCatalog(tx *gorm.DB) error {
 		cat.billing = make(map[uint64]*pricing.BillingRule, len(rows))
 		for i := range rows {
 			cat.billing[rows[i].ID] = &rows[i]
+		}
+	}
+	if optionalRouteTable(tx, "model_meta") {
+		var rows []struct {
+			Model         string
+			ContextLength int64
+		}
+		if err := tx.Table("model_meta").Select("model, context_length").Where("context_length > 0").Scan(&rows).Error; err != nil {
+			return err
+		}
+		cat.windows = make(map[string]int64, len(rows))
+		for _, row := range rows {
+			cat.windows[row.Model] = row.ContextLength
 		}
 	}
 	if optionalRouteTable(tx, "model_prices") {

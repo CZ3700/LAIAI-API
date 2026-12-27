@@ -36,6 +36,8 @@ func ParseProtocolPolicy(disabled, probeMode string) (ProtocolPolicy, error) {
 		case "":
 		case "interactions":
 			p.DisableInteractions = true
+		case "cache_mapping":
+			p.DisableCacheMapping = true
 		case "count_tokens":
 			p.DisableCount = true
 		case "directory":

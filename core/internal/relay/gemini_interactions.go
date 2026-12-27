@@ -275,7 +275,7 @@ func (s *googleOutput) interaction(obj map[string]any, e *protocolEvent, public 
 	return nil
 }
 
-func interactionsProbeTarget(ch *Channel, p ProtocolProfile, mode string) (*probeTarget, error) {
+func googleProbeTarget(ch *Channel, p ProtocolProfile, mode string) (*probeTarget, error) {
 	for k, f := range p.Features {
 		if f.Level != levelNative {
 			continue
@@ -286,7 +286,7 @@ func interactionsProbeTarget(ch *Channel, p ProtocolProfile, mode string) (*prob
 			return nil, ErrProbeTarget
 		}
 	}
-	v := vendorIngress{family: "gemini", interactions: true, version: p.Version, input: map[string]any{}}
+	v := vendorIngress{family: "gemini", interactions: p.Operation == ModeInteractions, version: p.Version, input: map[string]any{}}
 	req, err := v.googleRequest(context.Background(), ch, "", p.Model, false)
 	if err != nil {
 		return nil, err

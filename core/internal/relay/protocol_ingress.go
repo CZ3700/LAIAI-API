@@ -17,6 +17,8 @@ import (
 // Every dialect enters handleProtocol once. Only conversions may replace the
 // normalized payload. Credentials and request IDs never come from the payload.
 type protocolEnvelope struct {
+	demand                              contextDemand
+	cache                               cacheRequirements
 	version                             string
 	inboundPath                         string
 	vendor                              *vendorIngress
@@ -153,6 +155,9 @@ func (r *Relay) planProtocol(c *gin.Context, key *identity.APIKey, e *protocolEn
 	}
 	snap, d := r.protocolRoutes(e.snapshot, key, model, pref, e)
 	if len(e.decisions) > 0 {
+		if e.demand.limited {
+			c.Header("X-LAIAI-Context-Check", "estimated")
+		}
 		if e.ws != nil {
 			if issue := e.ws.admit(d.profile); issue != nil {
 				return nil, issue
@@ -173,6 +178,9 @@ func (r *Relay) planProtocol(c *gin.Context, key *identity.APIKey, e *protocolEn
 	}
 	if e.parent != nil && (e.ws == nil || d.missing == "") {
 		return nil, bindingNotFound()
+	}
+	if e.demand.oversized && d.missing != "availability" {
+		return nil, windowExceeded()
 	}
 	if d.missing == "" && len(e.objects) > 0 {
 		return nil, unavailableFeature(e.objects[0].param)

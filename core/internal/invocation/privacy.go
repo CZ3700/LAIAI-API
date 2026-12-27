@@ -24,7 +24,7 @@ func countFields(src any, depth int) map[string]any {
 			}
 		case "prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "output_tokens",
 			"reasoning_tokens", "audio_tokens", "cached_tokens", "text_tokens", "image_tokens",
-			"cache_read_input_tokens", "cache_creation_input_tokens", "ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens",
+			"cache_read_input_tokens", "cache_creation_input_tokens", "ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens", "unknown_input_tokens",
 			"accepted_prediction_tokens", "rejected_prediction_tokens", "cache_hit_tokens", "cache_miss_tokens",
 			"prompt_cache_hit_tokens", "prompt_cache_miss_tokens", "web_search_requests", "web_fetch_requests",
 			"promptTokenCount", "candidatesTokenCount", "totalTokenCount", "cachedContentTokenCount", "thoughtsTokenCount", "toolUsePromptTokenCount",
@@ -93,7 +93,7 @@ func scrubDebugValue(value any, depth int) any {
 		}
 		for k, child := range v {
 			switch strings.ToLower(strings.ReplaceAll(k, "-", "_")) {
-			case "api_key", "apikey", "x_api_key", "x_goog_api_key", "authorization", "proxy_authorization", "headers", "cookie", "set_cookie",
+			case "cached_content", "api_key", "apikey", "x_api_key", "x_goog_api_key", "authorization", "proxy_authorization", "headers", "cookie", "set_cookie",
 				"secret", "access_token", "refresh_token", "token", "password", "key", "credentials", "signature", "thoughtsignature", "thought_signature",
 				"encrypted_content", "prompt_cache_key", "cachedcontent", "cache_key", "args", "arguments", "partial_json", "thinking", "functioncall", "functionresponse",
 				"file_data", "file_uri", "inline_data", "inlinedata", "b64_json", "input_audio", "audio", "image_url", "video_url", "tool_calls", "tool_result", "tools", "metadata":

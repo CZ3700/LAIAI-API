@@ -30,6 +30,8 @@ func protocolIngressPath(op RelayMode, model, version string) string {
 		return "/v1/responses/compact"
 	case ModeArkResponses:
 		return "/api/v3/responses"
+	case ModeGeminiGenerate:
+		return "/" + version + "/models/" + model + ":generateContent"
 	case ModeGeminiCount:
 		return "/" + version + "/models/" + model + ":countTokens"
 	case ModeInteractions:
@@ -65,8 +67,8 @@ func (r *Relay) directProtocolTarget(ch *Channel, public string, p ProtocolProfi
 
 func newProbeTarget(ch *Channel, p ProtocolProfile, mode string) (*probeTarget, error) {
 	op := p.Operation
-	if op == ModeInteractions {
-		return interactionsProbeTarget(ch, p, mode)
+	if op == ModeInteractions || op == ModeGeminiGenerate {
+		return googleProbeTarget(ch, p, mode)
 	}
 	if isCounter(op) {
 		return countProbeTarget(ch, p, mode)
@@ -282,6 +284,9 @@ func (t *probeTarget) fetch(req *http.Request, stream bool) ([]byte, error) {
 }
 
 func (t *probeTarget) check(ctx context.Context, credential, feature string) error {
+	if t.profile.Operation == ModeGeminiGenerate {
+		return t.checkGenerate(ctx, credential, feature)
+	}
 	if t.profile.Operation == ModeInteractions {
 		return t.checkInteraction(ctx, credential, feature)
 	}

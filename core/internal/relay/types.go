@@ -99,6 +99,7 @@ type headerOverrideOp struct {
 }
 
 type compiledChannel struct {
+	contextWindows       map[string]contextWindow
 	inheritCredentialIDs []uint64
 	mappingError         error
 	modelSet             map[string]struct{}
@@ -166,6 +167,12 @@ func (c *Channel) compile() {
 		}
 		if json.Unmarshal([]byte(rawCfg), &grant) == nil {
 			cc.inheritCredentialIDs = grant.Configs
+		}
+		var windows struct {
+			Values map[string]contextWindow `json:"context_windows"`
+		}
+		if json.Unmarshal([]byte(rawCfg), &windows) == nil {
+			cc.contextWindows = windows.Values
 		}
 		var cfg map[string]any
 		if json.Unmarshal([]byte(rawCfg), &cfg) == nil && len(cfg) > 0 {

@@ -196,17 +196,7 @@ func mergeMessagesUsage(u *usage, obj map[string]any) error {
 		if err != nil || json.Unmarshal(raw, &report) != nil {
 			return errInvalidOutput
 		}
-		if detail := report.CacheCreation; detail != nil {
-			if detail.Ephemeral5m < 0 || detail.Ephemeral1h < 0 || detail.Ephemeral5m > 1<<42 || detail.Ephemeral1h > 1<<42 {
-				return errInvalidOutput
-			}
-			if _, has := obj["cache_creation_input_tokens"]; !has {
-				report.CacheCreationInputTokens = detail.Ephemeral5m + detail.Ephemeral1h
-			}
-		}
-		u.PromptTokens = report.promptTotal()
-		u.PromptTokensDetails.CachedTokens = report.CacheReadInputTokens
-		u.CacheWrite5m, u.CacheWrite1h = report.cacheWrites()
+		report.setPrompt(u)
 		u.missingInput = false
 		u.Present = true
 	}

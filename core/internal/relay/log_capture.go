@@ -92,8 +92,8 @@ func snapshotUpstreamRequestBody(upReq *http.Request) string {
 func buildUsageOnlyJSON(u usage) string {
 	cached := u.Cached()
 	reasoning := u.CompletionTokensDetails.ReasoningTokens
-	cw5m, cw1h := u.CacheWrites()
-	if !u.Present && u.PromptTokens == 0 && u.CompletionTokens == 0 && cached == 0 && reasoning == 0 && cw5m == 0 && cw1h == 0 {
+	observation := u.cacheObservation()
+	if !u.Present && u.PromptTokens == 0 && u.CompletionTokens == 0 && cached == 0 && reasoning == 0 && observation.total() == 0 {
 		return ""
 	}
 	payload := map[string]any{
@@ -121,16 +121,9 @@ func buildUsageOnlyJSON(u usage) string {
 		}
 		payload["completion_tokens_details"] = cd
 	}
-	if cw5m > 0 || cw1h > 0 {
-		payload["cache_creation_input_tokens"] = cw5m + cw1h
-		cc := map[string]any{}
-		if cw5m > 0 {
-			cc["ephemeral_5m_input_tokens"] = cw5m
-		}
-		if cw1h > 0 {
-			cc["ephemeral_1h_input_tokens"] = cw1h
-		}
-		payload["cache_creation"] = cc
+	if observation.total() > 0 {
+		payload["cache_creation_input_tokens"] = observation.total()
+		payload["cache_creation"] = observation.fields()
 	}
 	b, err := json.Marshal(map[string]any{"usage": payload})
 	if err != nil {

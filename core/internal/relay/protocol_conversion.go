@@ -65,6 +65,9 @@ func (e *protocolEnvelope) candidate(value any, path string) int {
 }
 
 func (e *protocolEnvelope) conversionMissing(ad adapter, level string) string {
+	if missing := e.cacheMissing(ad, level); missing != "" {
+		return missing
+	}
 	if level != levelConverted || e.directory {
 		return ""
 	}
@@ -120,7 +123,13 @@ func (e *protocolEnvelope) inspectChat(req map[string]any, raw []byte) *protocol
 				e.noBridge(path + ".type")
 				continue
 			}
-			e.requireKnownFields(path, tool, "type", "function")
+			if _, has := tool["cache_control"]; has {
+				e.cache.control = path + ".cache_control"
+				if req["tool_choice"] == "none" {
+					return unavailableFeature(e.cache.control)
+				}
+			}
+			e.requireKnownFields(path, tool, "type", "function", "cache_control")
 			fn, _ := tool["function"].(map[string]any)
 			if stringValue(fn["name"]) == "" {
 				return invalidField(path + ".function.name")
@@ -215,6 +224,9 @@ func (e *protocolEnvelope) inspectChat(req map[string]any, raw []byte) *protocol
 		default:
 			e.noBridge(path + ".role")
 		}
+		if _, has := msg["cache_control"]; has {
+			return unavailableFeature(path + ".cache_control")
+		}
 		if msg["function_call"] != nil {
 			e.noVendorBridge(path + ".function_call")
 		}
@@ -283,7 +295,18 @@ func (e *protocolEnvelope) inspectChat(req map[string]any, raw []byte) *protocol
 					e.noBridge(loc + ".type")
 					e.noVendorBridge(loc + ".type")
 				}
-				if part["cache_control"] != nil {
+				if _, has := part["cache_control"]; has {
+					e.cache.control = loc + ".cache_control"
+					if sub.Kind == "image_url" {
+						image, _ := part["image_url"].(map[string]any)
+						u := stringValue(image["url"])
+						if _, _, valid := parseDataURI(u); !valid && !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+							return unavailableFeature(e.cache.control)
+						}
+					}
+					if b.Role != "user" && b.Role != "assistant" && b.Role != "system" || len(toolCalls) > 0 || b.Role == "system" && sub.Kind != "text" || sub.Kind != "text" && sub.Kind != "image_url" {
+						return unavailableFeature(e.cache.control)
+					}
 					e.noBridge(loc + ".cache_control")
 				}
 				e.blocks = append(e.blocks, sub)

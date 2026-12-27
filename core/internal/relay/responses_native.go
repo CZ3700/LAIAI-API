@@ -578,6 +578,7 @@ func (b responsesBridge) pipe(c *gin.Context, body io.Reader, stream bool) (usag
 	// not visible to a line-oriented adapter. Never settle an invalid frame.
 	if got := bridge.st.tokens; got.Present {
 		got.CacheWrite5m, got.CacheWrite1h = u.CacheWrite5m, u.CacheWrite1h
+		got.cacheObserved = u.cacheObserved
 		got.FinishReason = bridge.st.finish
 		got.completed = u.completed && !bridge.st.failed
 		u = got

@@ -10,9 +10,15 @@ import (
 // override is never a source of consent to add a tool, object, or storage.
 // Chat retains its legacy vendor parameters and internal converter metadata.
 func (e *protocolEnvelope) prepareAttempt(base map[string]any, ch *Channel, model string, budget int64) (map[string]any, bool) {
+	// Probe challenges have no tenant and must be compared verbatim.
+	scoped := false
+	if key, ok := base["prompt_cache_key"].(string); ok && e.orgID != 0 {
+		base["prompt_cache_key"] = protocolDigest("prompt-cache-v1", e.orgID, e.publicModel, model, key)
+		scoped = true
+	}
 	if e.operation != ModeChat {
 		if strings.TrimSpace(ch.ParamOverride) == "" {
-			return base, false
+			return base, scoped
 		}
 		merged := applyParamOverrideChannel(base, ch)
 		for _, name := range []string{"temperature", "top_p"} {
@@ -38,7 +44,7 @@ func (e *protocolEnvelope) prepareAttempt(base map[string]any, ch *Channel, mode
 		delete(req, "models")
 		_, direct := adapterForChannel(ch).(openaiAdapter)
 		legacy := direct && e.decisions[endpointOf(ch)].profile.Operation == ""
-		for _, name := range []string{"tools", "tool_choice", "parallel_tool_calls", "functions", "function_call", "response_format", "reasoning_effort", "modalities", "audio", "stream_options", "store", "metadata", "previous_response_id", "background", "input", "instructions", "prompt", "conversation", "context_management", "text", "reasoning", "web_search_options"} {
+		for _, name := range []string{"prompt_cache_key", "prompt_cache_retention", "cache_control", "cachedContent", "cached_content", "tools", "tool_choice", "parallel_tool_calls", "functions", "function_call", "response_format", "reasoning_effort", "modalities", "audio", "stream_options", "store", "metadata", "previous_response_id", "background", "input", "instructions", "prompt", "conversation", "context_management", "text", "reasoning", "web_search_options"} {
 			if legacy && keepChatDefault(base, req, name) {
 				continue
 			}
@@ -49,7 +55,7 @@ func (e *protocolEnvelope) prepareAttempt(base map[string]any, ch *Channel, mode
 			}
 		}
 	}
-	return req, changed
+	return req, changed || scoped
 }
 
 // Legacy Chat dialects can omit unsupported opt-ins and supply harmless

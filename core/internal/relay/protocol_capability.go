@@ -61,6 +61,7 @@ const (
 type ProtocolPolicy struct {
 	DisableInteractions bool
 	DisableCount        bool
+	DisableCacheMapping bool
 	ProbeMode           string
 	DisableDirectory    bool
 	DisableNative       bool
@@ -89,7 +90,7 @@ func (r *Relay) protocolPolicy() ProtocolPolicy {
 
 func protocolVersion(op RelayMode) string {
 	switch op {
-	case ModeGeminiCount, ModeInteractions:
+	case ModeGeminiCount, ModeGeminiGenerate, ModeInteractions:
 		return "v1beta"
 	case ModeMessagesCount:
 		return anthropicVersion
@@ -124,7 +125,16 @@ func (p ProtocolProfile) validate(ch *Channel) error {
 	if p.Operation == ModeArkResponses && profile.Adapter != "volcengine" {
 		return errors.New("wrong Ark provider")
 	}
-	if p.Operation == ModeInteractions {
+	if p.Operation == ModeGeminiGenerate {
+		if profile.Adapter != "gemini" || p.Features["text"].Level != levelNative || len(activeProtocolAccounts(ch)) != 1 {
+			return errors.New("invalid GenerateContent resource profile")
+		}
+		for k, f := range p.Features {
+			if f.Level == levelNative && k != "text" && k != "stream" {
+				return errors.New("invalid GenerateContent resource feature")
+			}
+		}
+	} else if p.Operation == ModeInteractions {
 		if profile.Adapter != "gemini" || p.Features["text"].Level != levelNative {
 			return errors.New("invalid Interactions profile")
 		}
@@ -257,7 +267,7 @@ func bridgeFeature(feature string) bool {
 }
 
 func supportedProtocolVersion(op RelayMode, version string) bool {
-	return version != "" && (version == protocolVersion(op) || version == anthropicModernVersion && op == ModeMessagesCount || version == "v1" && (op == ModeGeminiCount || op == ModeInteractions))
+	return version != "" && (version == protocolVersion(op) || version == anthropicModernVersion && op == ModeMessagesCount || version == "v1" && (op == ModeGeminiCount || op == ModeGeminiGenerate || op == ModeInteractions))
 }
 
 func lookupProfile(ch *Channel, model string, op RelayMode) (ProtocolProfile, bool) {
@@ -310,6 +320,9 @@ func (r *Relay) protocolDecisionFor(ch *Channel, model string, key *identity.API
 	if v := env.vendor; v != nil {
 		if v.interactions {
 			return r.interactionDecision(ch, model, key, env)
+		}
+		if v.family == "gemini" && len(env.objects) > 0 {
+			return r.googleResourceDecision(ch, model, key, env)
 		}
 		return v.decision(ch, env)
 	}
@@ -425,6 +438,8 @@ func (r *Relay) protocolRoutes(s *routeSnapshot, key *identity.APIKey, model str
 	e.decisions = make(map[protocolEndpoint]protocolDecision)
 	best := protocolDecision{level: levelUnknown}
 	var unavailable bool
+	e.demand.oversized = false
+	e.demand.limited = false
 	consider := func(ch *Channel) {
 		if ch == nil || pref != nil && !pref.allows(ch.Provider) {
 			return
@@ -441,6 +456,9 @@ func (r *Relay) protocolRoutes(s *routeSnapshot, key *identity.APIKey, model str
 		}
 		if d.profile.Suspended {
 			unavailable = true
+			return
+		}
+		if e.demand.body != nil && !e.demand.fits(s, ch, r.ResolveUpstreamModel(ch, model)) {
 			return
 		}
 		if best.level != levelNative || d.level == levelNative && best.profile.Evidence.Date < d.profile.Evidence.Date {

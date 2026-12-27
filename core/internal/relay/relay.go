@@ -877,8 +877,9 @@ type usage struct {
 	} `json:"completion_tokens_details"`
 	// Anthropic 写缓存 token（prompt_tokens 的子集，上游实收 1.25x/2x 输入价）。
 	// 内部计费字段，由 anthropic adapter 填充，不来自 OpenAI JSON（见 CacheWriteSurcharge）。
-	CacheWrite5m int64 `json:"-"`
-	CacheWrite1h int64 `json:"-"`
+	CacheWrite5m  int64 `json:"-"`
+	CacheWrite1h  int64 `json:"-"`
+	cacheObserved cacheObservation
 	// 真实 finish_reason（排障闭环 0045，观测用）：各 adapter pipe 显式赋值，不来自 usage JSON。
 	FinishReason string `json:"-"`
 }
@@ -1239,15 +1240,13 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			maxTokens = maxOutputTokensCeiling // 钳上限（审查 L-2）：防超大值把 hold 撑成误导性"余额不足"
 		}
 	}
-	// 把**转发体**的输出上限也钳到 ceiling：上面只钳了 hold 估算用的局部变量 maxTokens，转发体里客户端
-	// 原始的超大 max_tokens 仍会被各 adapter 原样转发；若上游真按其产出 >hold 口径，capture 的 actual 会
-	// 超 hold、走 overage 把 org 余额刷负（与下方 n 倍同类资金红线）。只钳「已存在且确超 ceiling」的字段——
-	// 不给未带该字段的请求平添字段，也不误抬小字段。方言别名同钳（outputCapAliases，对抗 review）。
+	// Preserve the original request. Accounting admission retains its historic
+	// ceiling. If admission succeeds reject oversized limits before dispatch.
 	modelRawClean := payload.rawPassthroughOK
+	exceeded := false
 	for _, f := range outputCapAliases {
-		if v, ok := req[f].(float64); ok && v > float64(maxOutputTokensCeiling) {
-			req[f] = float64(maxOutputTokensCeiling)
-			modelRawClean = false
+		if n, ok := req[f].(float64); ok && n > maxOutputTokensCeiling {
+			exceeded = true
 		}
 	}
 	var suffixBudget int64
@@ -1325,9 +1324,11 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	inv.ForwardRuleEID, inv.BillingRulePID, inv.UpstreamCostRatio = "", "", decimal.NewFromInt(1)
 
 	// 3. 定价与规则解析（优先按路由预测渠道单模型 billing_rule_id 覆盖 → model_rule_bindings + billing_rules → legacy model_prices）
+	payload.protocol.demand.body = req
+	payload.protocol.demand.output = requestedMaxOutput(req)
 	routeSnap, problem := r.planProtocol(c, key, payload.protocol, model, pref)
 	if problem != nil {
-		if !last && problem.status == 503 {
+		if !last && (problem.status == 503 || problem.code == "context_length_exceeded") {
 			return chatNextModel
 		}
 		problem.write(c)
@@ -1399,6 +1400,10 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		holdAmount = price.ChatCost(holdIn, 0, holdOutput).Mul(groupRatio) // holdOutput 含 n 倍；按次固定价时忽略 token（gap P2-F）
 	}
 	if payload.protocol.background {
+		if exceeded {
+			windowExceeded().write(c)
+			return chatDone
+		}
 		funds := responseFunds{Binding: binding, Rule: bRule, Price: price, Hold: holdAmount, Ratio: groupRatio, TimeMultiplier: timeMult, Tier: reqServiceTier,
 			QuotaReserved: key.HasAnyQuotaLimit()}
 		payload.budget.spec = attemptSpec{operation: string(payload.protocol.operation), protocol: inv.Protocol, model: model, input: estIn, output: holdOutput}
@@ -1435,6 +1440,12 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 		r.Log.Error("hold failed", "err", err)
 		relayErr(c, http.StatusInternalServerError, "billing error")
+		return chatDone
+	}
+
+	if exceeded {
+		r.release(hold.ID)
+		windowExceeded().write(c)
 		return chatDone
 	}
 

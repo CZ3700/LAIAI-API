@@ -57,6 +57,9 @@ func anthropicRequestBody(req map[string]any, stream bool) (map[string]any, erro
 		maxTokens = float64(v)
 	}
 	out["max_tokens"] = maxTokens
+	if marker, ok := req["cache_control"]; ok {
+		out["cache_control"] = marker
+	}
 
 	// 消息转换：system 提升；assistant tool_calls → tool_use 块；
 	// role=tool → tool_result 块，且必须附在 user 消息上（知识库 §5 边角 6：
@@ -180,6 +183,9 @@ func anthropicRequestBody(req map[string]any, stream bool) (map[string]any, erro
 				continue
 			}
 			ct := map[string]any{"name": fn["name"], "input_schema": fn["parameters"]}
+			if marker, ok := t["cache_control"]; ok {
+				ct["cache_control"] = marker
+			}
 			if d, ok := fn["description"]; ok {
 				ct["description"] = d
 			}
@@ -494,7 +500,7 @@ func (anthropicAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, er
 	if jsonEmu && len(toolCalls) == 0 && finishReason == "tool_calls" {
 		finishReason = "stop"
 	}
-	cw5m, cw1h := resp.Usage.cacheWrites() // 写缓存（对账后口径）：计费与回显同源
+	observed := resp.Usage.observation()
 	converted := gin.H{
 		"id":     resp.ID,
 		"object": "chat.completion",
@@ -511,13 +517,13 @@ func (anthropicAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, er
 			"prompt_tokens_details": gin.H{"cached_tokens": resp.Usage.CacheReadInputTokens},
 			// 扩展键（非 OpenAI 标准，标准客户端忽略）：anthropic_inbound 靠它把写缓存拆回
 			// 原生 usage（否则 native 客户端看到 cache_creation 恒 0、被并进 input——回显失真）。
-			"cache_creation_input_tokens": cw5m + cw1h,
+			"cache_creation_input_tokens": observed.total(),
+			"cache_creation":              observed.fields(),
 		},
 	}
 	c.JSON(http.StatusOK, converted)
 	u := usage{completed: true, Present: bytes.Contains(raw, []byte(`"usage"`)), PromptTokens: resp.Usage.promptTotal(), CompletionTokens: resp.Usage.OutputTokens, FinishReason: finishReason}
-	u.PromptTokensDetails.CachedTokens = resp.Usage.CacheReadInputTokens // 缓存读按折扣价计费（P2-9）
-	u.CacheWrite5m, u.CacheWrite1h = cw5m, cw1h                          // 写缓存溢价补收
+	resp.Usage.setPrompt(&u)
 	return u, len(raw), nil
 }
 
@@ -550,9 +556,7 @@ func (anthropicAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 			u.Present = bytes.Contains(event.data, []byte(`"input_tokens"`))
 			u.missingInput = !u.Present
 			u.missingOutput = true
-			u.PromptTokens = ev.Message.Usage.promptTotal()
-			u.PromptTokensDetails.CachedTokens = ev.Message.Usage.CacheReadInputTokens // 缓存读折扣计费（P2-9）
-			u.CacheWrite5m, u.CacheWrite1h = ev.Message.Usage.cacheWrites()            // 写缓存溢价补收
+			ev.Message.Usage.setPrompt(&u)
 			emit(gin.H{"object": "chat.completion.chunk",
 				"choices": []gin.H{{"index": 0, "delta": gin.H{"role": "assistant"}}}})
 		case "content_block_start":
@@ -632,7 +636,7 @@ func (anthropicAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 					"total_tokens": u.PromptTokens + u.CompletionTokens,
 					// 缓存读/写随末帧带出（对抗 review：此前流式丢 cached_tokens，inbound 回显失真）
 					"prompt_tokens_details":       gin.H{"cached_tokens": u.PromptTokensDetails.CachedTokens},
-					"cache_creation_input_tokens": u.CacheWrite5m + u.CacheWrite1h}})
+					"cache_creation_input_tokens": u.cacheObserved.total(), "cache_creation": u.cacheObserved.fields()}})
 			u.completed = true
 			u.FinishReason = finishReason
 			sink.done()
