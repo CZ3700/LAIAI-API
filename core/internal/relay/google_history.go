@@ -63,7 +63,15 @@ func googleHistory(req map[string]any) ([]map[string]any, []map[string]any, erro
 						return nil, nil, invalidField("tool_calls.function.arguments")
 					}
 				}
-				parts = append(parts, map[string]any{"functionCall": map[string]any{"name": name, "id": id, "args": args}})
+				part := map[string]any{"functionCall": map[string]any{"name": name, "id": id, "args": args}}
+				if extra, present := call["extra_content"]; present {
+					sig, valid := googleCallSignature(extra)
+					if !valid {
+						return nil, nil, unavailableFeature("tool_calls.extra_content")
+					}
+					part["thoughtSignature"] = sig
+				}
+				parts = append(parts, part)
 			}
 		case "user":
 		default:
@@ -114,4 +122,13 @@ func googleContentParts(content any) ([]map[string]any, error) {
 		return out, nil
 	}
 	return nil, invalidField("content")
+}
+
+// googleCallSignature accepts the OpenAI-compatible Google extension.
+// Signatures are opaque. Do not normalize or copy them between calls.
+func googleCallSignature(extra any) (string, bool) {
+	fields, _ := extra.(map[string]any)
+	google, _ := fields["google"].(map[string]any)
+	signature := stringValue(google["thought_signature"])
+	return signature, len(fields) == 1 && len(google) == 1 && nonblank(signature)
 }

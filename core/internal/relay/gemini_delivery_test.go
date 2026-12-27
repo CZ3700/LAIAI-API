@@ -160,3 +160,18 @@ func TestP09InteractionObjectTerminal(t *testing.T) {
 		}
 	}
 }
+
+func TestP09SignedCallRouting(t *testing.T) {
+	e := &protocolEnvelope{operation: ModeChat, limits: conversionLimits{signedGoogleCall: "extra_content"}}
+	for _, ad := range []adapter{anthropicAdapter{}, openaiResponsesAdapter{}, bedrockAdapter{}, azureAdapter{}, volcengineChatAdapter{}} {
+		if e.conversionMissing(ad, levelConverted) != "extra_content" {
+			t.Errorf("%T accepted unrepresentable extension", ad)
+		}
+	}
+	if e.conversionMissing(geminiAdapter{}, levelConverted) != "" || e.conversionMissing(vertexAdapter{}, levelConverted) != "" || e.conversionMissing(openaiAdapter{}, levelNative) != "" {
+		t.Fatal("blocked native or lossless path")
+	}
+	if e.cloudMissing(&Channel{Provider: "vertex"}, "claude-test", vertexAdapter{}) != "extra_content" {
+		t.Fatal("Vertex Anthropic dropped Google signature")
+	}
+}

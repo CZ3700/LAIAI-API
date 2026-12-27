@@ -12,6 +12,7 @@ import (
 // Keep dispatch-specific constraints separate from native validation. Native
 // endpoints may support blocks that cannot round-trip through a conversion.
 type conversionLimits struct {
+	signedGoogleCall    string
 	externalImage       string
 	mixedAssistant      string
 	bedrockChecked      bool
@@ -74,6 +75,13 @@ func (e *protocolEnvelope) conversionMissing(ad adapter, level string) string {
 	}
 	if level != levelConverted || e.directory {
 		return ""
+	}
+	if e.limits.signedGoogleCall != "" {
+		switch ad.(type) {
+		case geminiAdapter, vertexAdapter:
+		default:
+			return e.limits.signedGoogleCall
+		}
 	}
 	switch ad.(type) {
 	case azureAdapter, volcengineChatAdapter:
@@ -353,7 +361,15 @@ func (e *protocolEnvelope) inspectChat(req map[string]any, raw []byte) *protocol
 				e.require("tools."+stringValue(tc["type"]), loc+".type")
 				e.noBridge(loc + ".type")
 			} else {
-				e.requireKnownFields(loc, tc, "type", "function", "id")
+				if extra, ok := tc["extra_content"]; ok {
+					if _, valid := googleCallSignature(extra); valid {
+						e.limits.signedGoogleCall = loc + ".extra_content"
+					} else {
+						e.noBridge(loc + ".extra_content")
+						e.noVendorBridge(loc + ".extra_content")
+					}
+				}
+				e.requireKnownFields(loc, tc, "type", "function", "id", "extra_content")
 				fn, _ := tc["function"].(map[string]any)
 				e.requireKnownFields(loc+".function", fn, "name", "arguments")
 				if stringValue(fn["name"]) == "" {

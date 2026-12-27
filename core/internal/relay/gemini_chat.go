@@ -62,6 +62,15 @@ func (g *googleChat) project(e *protocolEvent, stream bool) (map[string]any, []g
 					args = string(data)
 				}
 				call := gin.H{"type": "function", "id": id, "function": gin.H{"name": fn["name"], "arguments": args}}
+				// Keep the opaque signature on its original call only. A
+				// parallel group can have just one signed call.
+				sig := stringValue(p["thoughtSignature"])
+				if sig == "" {
+					sig = stringValue(p["thought_signature"])
+				}
+				if sig != "" {
+					call["extra_content"] = gin.H{"google": gin.H{"thought_signature": sig}}
+				}
 				if stream {
 					call["index"] = seq
 				}

@@ -28,3 +28,9 @@ go test -tags=sonic -race -count=2 -timeout=12m ./core/internal/{relay,server} -
 ```
 
 重点回归为 `TestP09GoogleMeterParity`、`TestP09GooglePartialUsageLayout`、`TestP09GoogleToolCommit`、`TestP09InteractionToolCommit` 和 `TestP09InteractionObjectTerminal`。在独立本地 PostgreSQL 和 Redis 上检查两节点续接，不申请真实凭证。以上是本地合同测试范围，真实供应商上线前仍需按实际模型、账户和版本单独核验。
+
+## OpenAI 兼容接口上的工具签名
+
+按 [Google 官方并行工具示例](https://docs.cloud.google.com/gemini/platform/models/capabilities/thinking/thought-signatures?hl=en) 传递 `tool_calls[i].extra_content.google.thought_signature`。在 JSON 和 SSE 中都只把签名带回它所属的那次调用。下一轮恢复为相同 `functionCall` 所在 Part 的 `thoughtSignature`，不解码、不改写、不复制到并行的其他调用中。多次调用同名工具的返回按调用 ID 对应。原生透传保留原本的字节路径。无法传递该字段的跨协议转换在发送前失败。
+
+`TestP09SignedGeminiChat` 和 `TestP09SignedCallRouting` 以本地模拟网关核对跨轮映射、同名工具逆序返回、整数精度、冲突字段和不可转换的目标。原生 GenerateContent 保留独立 Part 及非工具签名。需要这些原生字段的调用应保留原生协议。
