@@ -422,7 +422,9 @@ def cli():
     for k in ("build", "pg_bin", "redis", "caddy"):
         if not getattr(a, k):
             p.error("missing " + k)
-        setattr(a, k, Path(getattr(a, k)).resolve())
+        path = Path(getattr(a, k))
+        # Ubuntu's redis-server is a symlink. Resolving it selects redis-check-rdb via argv[0].
+        setattr(a, k, path.absolute() if k == "redis" else path.resolve())
     formal = a.mode in STUDIES
     a.compress = formal or a.compress
     for field, default in dict(

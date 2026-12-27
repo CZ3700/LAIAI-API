@@ -1,10 +1,23 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 
-from run import SCENES, schedule, rates_for, plan_for, check_plan, smoke_passed
+from run import SCENES, schedule, rates_for, plan_for, check_plan, smoke_passed, cli
 
 
 class Schedule(unittest.TestCase):
+    def test_redis_multicall_keeps_server_name(self):
+        with TemporaryDirectory() as folder:
+            server = Path(folder, "redis-server")
+            check = server.with_name("redis-check-rdb")
+            check.touch()
+            server.symlink_to(check)
+            with patch("sys.argv", ["run.py", "--out", folder, "--build", folder,
+                                    "--pg-bin", folder, "--caddy", "caddy", "--redis", str(server)]):
+                self.assertEqual(cli().redis, server)
+
     def setUp(self):
         self.args = SimpleNamespace(
             mode="short-study",

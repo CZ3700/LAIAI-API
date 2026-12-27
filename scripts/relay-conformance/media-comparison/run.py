@@ -297,7 +297,9 @@ def main():
         for key in ("new_api", "pg_bin", "redis", "ffmpeg"):
             if not getattr(args, key):
                 p.error("missing --" + key.replace("_", "-"))
-            setattr(args, key, Path(getattr(args, key)).resolve())
+            path = Path(getattr(args, key))
+            # Ubuntu's redis-server is a symlink. Resolving it selects redis-check-rdb via argv[0].
+            setattr(args, key, path.absolute() if key == "redis" else path.resolve())
     summary = verify(args.out) if args.verify else collect(args)
     print("Capture integrity verified. Workflow outcomes follow.")
     for arm, counts in summary["counts"].items():

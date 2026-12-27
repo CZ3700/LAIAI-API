@@ -2,12 +2,28 @@
 import base64
 import copy
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+import run
 import workload as w
 
 
 class MediaVectors(unittest.TestCase):
+    def test_redis_multicall_keeps_server_name(self):
+        with TemporaryDirectory() as folder:
+            server = Path(folder, "redis-server")
+            check = server.with_name("redis-check-rdb")
+            check.touch()
+            server.symlink_to(check)
+            argv = ["run.py", folder, "--new-api", folder, "--pg-bin", folder,
+                    "--ffmpeg", "ffmpeg", "--redis", str(server)]
+            with patch("sys.argv", argv), patch.object(run, "collect", return_value={"counts": {}}) as collect:
+                run.main()
+                self.assertEqual(collect.call_args.args[0].redis, server)
+
     def test_no_targets_outside_ephemeral_loopback(self):
         self.assertEqual(w.port("http://127.0.0.1:32123"), 32123)
         for url in ("http://127.0.0.1:80", "https://127.0.0.1:1234", "http://127.0.0.1:65536",
