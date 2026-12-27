@@ -15,6 +15,19 @@
 3. 参考[百度千帆对话接口](https://cloud.baidu.com/doc/qianfan-api/s/xmwbl447z)与[智谱 API 说明](https://docs.bigmodel.cn/cn/api/introduction)分别核对 `/v2/chat/completions` 和 `/api/paas/v4/chat/completions`。目标账号、模型可见性、请求参数和计量口径分别验证。旧版 RPC 换票与 v3 的请求头不能直接搬用。
 4. 用具体客户端重放同一组脱敏输入，核对角色、最终正文、用量、流式结束和异常结果。验证失败保持旧选择。当前接口有文档不能证明旧接口已经关闭，也不能证明当前账号可用。
 
+## 跨清单复核
+
+先按[渠道迁移前复核](../workflows/README.md#渠道迁移前复核)生成 `migration-$TAG`。再在同一证据目录的 `dialects-$TAG` 完成下节的默认和显式对照。以下参数中的 `CANDIDATE`、`BASE`、`NEW_API` 都是对应源码的路径，`A` 为证据根目录。使用 Bash 执行。
+
+```bash
+D=scripts/relay-conformance/dialects
+options=(--evidence "$A" --tag "$TAG" --candidate "$CANDIDATE" --laiai-base "$BASE" --new-api "$NEW_API")
+python3 -I -B "$D/bindings.py" "${options[@]}"
+python3 -I -B "$D/bindings.py" "${options[@]}" --verify
+```
+
+复算会拒绝版本错配、已有配对的旧编号、与现行协议混用，以及不完整的对照。另存 `migration-legacy-$TAG/bindings.tsv` 和 `report.json`。候选默认、候选显式、原版和固定参考版分列。每个编号的三项交付与四项拒绝或异常分开计数。`paired_labels` 是至少有一个操作参与双方观测的编号数，含未通过的观测。不得据此直接选择渠道。原始迁移表与 489 条主样本均保留。
+
 ## 专用转换器的补充复验
 
 先运行本目录的 `run.py`，用同一版本、同一输出目录、同样的三个源码路径执行 `explicit.py`。仅增加[专用渠道配置](explicit/laiai_test.go.txt)。保留原有三个网关的 `results.json`、`逐项对照.md`。追加 `explicit.json` 和 `显式配置对照.md`，不覆盖默认行为。两个脚本各自支持 `--verify`。不要将两个版本的结果合并。
