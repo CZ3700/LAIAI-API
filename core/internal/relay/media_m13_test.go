@@ -380,3 +380,80 @@ func TestM13Realtime(t *testing.T) {
 		g.checkCost(t, "0")
 	})
 }
+
+func TestM13AuthoritativeUsage(t *testing.T) {
+	for _, tc := range []struct{ name, usage, status, cost string }{
+		{"empty", `{}`, "unknown", "0"},
+		{"empty-detail", `{"input_token_details":{}}`, "unknown", "0"},
+		{"no-modalities", `{"input_tokens":10,"output_tokens":12,"total_tokens":22}`, "unknown", "0"},
+		{"wrong-input", `{"input_tokens":10,"input_token_details":{"text_tokens":9}}`, "unknown", "0"},
+		{"wrong-output", `{"output_tokens":10,"output_token_details":{"audio_tokens":11}}`, "unknown", "0"},
+		{"wrong-total", `{"total_tokens":10,"input_token_details":{"text_tokens":8},"output_token_details":{"text_tokens":9}}`, "unknown", "0"},
+		{"cache-only", `{"input_token_details":{"cached_tokens":0}}`, "unknown", "0"},
+		{"cache-overflow", `{"input_token_details":{"text_tokens":1,"cached_tokens":2}}`, "unknown", "0"},
+		{"unsupported-detail", `{"input_token_details":{"text_tokens":8,"image_tokens":2}}`, "unknown", "0"},
+		{"untrusted-null", `{"input_token_details":{"text_tokens":8,"audio_tokens":null}}`, "unknown", "0"},
+		{"conflicting-count", `{"input_token_details":{"text_tokens":10,"text_tokens":20}}`, "unknown", "0"},
+		{"reported-zero", `{"input_token_details":{"text_tokens":0}}`, "completed", "0"},
+		{"zero-total", `{"total_tokens":0}`, "completed", "0"},
+		{"all-counts", `{"input_tokens":150000,"output_tokens":10000,"total_tokens":160000,"input_token_details":{"text_tokens":125000,"audio_tokens":25000},"output_token_details":{"audio_tokens":10000}}`, "completed", "0.35"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := rtPeers(t)
+			cli, up := g.pair(t)
+			rtSend(t, cli, up, `{"type":"response.create"}`)
+			done := fmt.Sprintf(`{"type":"response.done","response":{"id":"private-id","status":"completed","usage":%s}}`, tc.usage)
+			rtSend(t, up, cli, done)
+			rtSend(t, up, cli, done)
+			rtNormal(cli)
+			turns, s := g.records(t)
+			if len(turns) != 1 || turns[0]["status"] != tc.status || s["status"] != tc.status || s["duplicates"] != 1.0 {
+				t.Errorf("turns=%v session=%v", turns, s)
+			}
+			g.checkCost(t, tc.cost)
+		})
+	}
+}
+
+func TestM13ErrorCorrelation(t *testing.T) {
+	for _, tc := range []struct{ name, event, status, cost string }{
+		{"business_error", strings.Replace(rtDone("private-r", "completed"), `"response":`, `"error":{"message":"private-detail"},"response":`, 1), "failed", "0"},
+		{"success_false", strings.Replace(rtDone("private-r", "completed"), `"response":`, `"success":false,"response":`, 1), "failed", "0"},
+		{"other_event", `{"type":"error","error":{"event_id":"private-settings","message":"private-error"}}`, "completed", "0.125"},
+		{"own_event", `{"type":"error","error":{"event_id":"private-create","message":"private-error"}}`, "failed", "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := rtPeers(t)
+			cli, up := g.pair(t)
+			rtSend(t, cli, up, `{"type":"response.create","event_id":"private-create"}`)
+			rtSend(t, up, cli, `{"type":"response.created","response":{"id":"private-r"}}`)
+			rtSend(t, cli, up, `{"type":"session.update","event_id":"private-settings"}`)
+			rtSend(t, up, cli, tc.event)
+			rtSend(t, up, cli, rtDone("private-r", "completed"))
+			rtNormal(cli)
+			turns, s := g.records(t)
+			if len(turns) != 1 || turns[0]["status"] != tc.status {
+				t.Errorf("turns=%v session=%v", turns, s)
+			}
+			g.checkCost(t, tc.cost)
+		})
+	}
+}
+
+func TestM13ConcurrentUnboundCreates(t *testing.T) {
+	g := rtPeers(t)
+	cli, up := g.pair(t)
+	for _, id := range []string{"private-a", "private-b"} {
+		rtSend(t, cli, up, fmt.Sprintf(`{"type":"response.create","event_id":%q}`, id))
+	}
+	for _, id := range []string{"private-x", "private-y"} {
+		rtSend(t, up, cli, fmt.Sprintf(`{"type":"response.created","response":{"id":%q}}`, id))
+		rtSend(t, up, cli, rtDone(id, "completed"))
+	}
+	rtNormal(cli)
+	turns, s := g.records(t)
+	if len(turns) != 2 || s["status"] != "unknown" {
+		t.Errorf("ambiguous responses were paired: turns=%v session=%v", turns, s)
+	}
+	g.checkCost(t, "0")
+}

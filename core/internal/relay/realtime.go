@@ -413,21 +413,45 @@ func (r *Relay) chargeRealtimeTurn(sess *realtimeSession, u RealtimeUsage) error
 	return err
 }
 
-// parseRealtimeDone：从上游帧解析 response.done 的权威 usage。非 done / 无 usage → (,false)。
+// A count of zero is a report. Null, duplicate or malformed counts must
+// not be silently converted to a zero-valued integral field.
+type realtimeCount struct {
+	n   int64
+	set bool
+}
+
+func (v *realtimeCount) UnmarshalJSON(raw []byte) error {
+	if v.set {
+		return errInvalidOutput
+	}
+	n, err := strconv.ParseInt(string(raw), 10, 64)
+	if err != nil || n < 0 {
+		return errInvalidOutput
+	}
+	v.n, v.set = n, true
+	return nil
+}
+
+func (v realtimeCount) agrees(n int64) bool { return !v.set || v.n == n }
+
+// Only provider-reported modalities justify a text/audio price split. An
+// explicit aggregate zero also has exactly one possible allocation.
 func parseRealtimeDone(msg []byte) (RealtimeUsage, bool) {
+	type details struct {
+		Text   realtimeCount `json:"text_tokens"`
+		Audio  realtimeCount `json:"audio_tokens"`
+		Cached realtimeCount `json:"cached_tokens"`
+		Image  realtimeCount `json:"image_tokens"`
+	}
 	var ev struct {
 		Type     string `json:"type"`
 		Response struct {
 			Usage *struct {
-				InputTokenDetails struct {
-					TextTokens   int64 `json:"text_tokens"`
-					AudioTokens  int64 `json:"audio_tokens"`
-					CachedTokens int64 `json:"cached_tokens"`
-				} `json:"input_token_details"`
-				OutputTokenDetails struct {
-					TextTokens  int64 `json:"text_tokens"`
-					AudioTokens int64 `json:"audio_tokens"`
-				} `json:"output_token_details"`
+				Input  realtimeCount `json:"input_tokens"`
+				Output realtimeCount `json:"output_tokens"`
+				Total  realtimeCount `json:"total_tokens"`
+				In     details       `json:"input_token_details"`
+				Out    details       `json:"output_token_details"`
 			} `json:"usage"`
 		} `json:"response"`
 	}
@@ -435,14 +459,22 @@ func parseRealtimeDone(msg []byte) (RealtimeUsage, bool) {
 		return RealtimeUsage{}, false
 	}
 	d := ev.Response.Usage
-	u := RealtimeUsage{
-		TextInput:   d.InputTokenDetails.TextTokens,
-		AudioInput:  d.InputTokenDetails.AudioTokens,
-		CachedInput: d.InputTokenDetails.CachedTokens,
-		TextOutput:  d.OutputTokenDetails.TextTokens,
-		AudioOutput: d.OutputTokenDetails.AudioTokens,
+	if d.In.Image.n != 0 || d.Out.Image.n != 0 || d.Out.Cached.n != 0 {
+		return RealtimeUsage{}, false
 	}
-	return u, u.valid()
+	u := RealtimeUsage{
+		TextInput: d.In.Text.n, AudioInput: d.In.Audio.n, CachedInput: d.In.Cached.n,
+		TextOutput: d.Out.Text.n, AudioOutput: d.Out.Audio.n,
+	}
+	if !u.valid() {
+		return RealtimeUsage{}, false
+	}
+	input, output := u.TextInput+u.AudioInput, u.TextOutput+u.AudioOutput
+	if !d.Input.agrees(input) || !d.Output.agrees(output) || !d.Total.agrees(input+output) {
+		return RealtimeUsage{}, false
+	}
+	return u, d.In.Text.set || d.In.Audio.set || d.Out.Text.set || d.Out.Audio.set ||
+		d.Total.set || d.Input.set && d.Output.set
 }
 
 // writeRealtimeError：按 Realtime 协议回写 error 事件（补 New API 缺口——不静默关闭）。带写截止。

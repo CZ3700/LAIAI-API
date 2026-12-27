@@ -39,9 +39,8 @@ type realtimeEvent struct {
 		} `json:"status_details"`
 		Error *struct{} `json:"error"`
 	} `json:"response"`
-	Error struct {
-		Event string `json:"event_id"`
-	} `json:"error"`
+	Error   json.RawMessage `json:"error"`
+	Success *bool           `json:"success"`
 }
 type rtItemID struct {
 	ID string `json:"id"`
@@ -221,8 +220,22 @@ func (a *realtimeTurns) lookup(ev *realtimeEvent, id, item string) (*realtimeTur
 		owner = candidate
 		return true
 	}
-	if !match(a.items[item]) || !match(a.requests[ev.Error.Event]) {
+	if !match(a.items[item]) {
 		return nil, false
+	}
+	if presentJSON(ev.Error) {
+		var ref struct {
+			Event string `json:"event_id"`
+		}
+		_ = json.Unmarshal(ev.Error, &ref)
+		// An explicit error reference can belong to session.update or
+		// another client action. Never fall back to an unrelated turn.
+		if ref.Event != "" {
+			t := a.requests[ref.Event]
+			if t == nil || !match(t) {
+				return nil, false
+			}
+		}
 	}
 	for _, out := range ev.Response.Output {
 		if !match(a.items[out.ID]) {
@@ -263,7 +276,12 @@ func (a *realtimeTurns) accept(ctx context.Context, b []byte, upstream bool) str
 	if !upstream && ev.Type == "response.create" {
 		t, cause := a.begin(ctx)
 		if t != nil && ev.Event != "" {
-			a.requests[ev.Event] = t
+			if _, reused := a.requests[ev.Event]; reused {
+				// A reused event ID can no longer establish a unique owner.
+				a.requests[ev.Event] = nil
+			} else {
+				a.requests[ev.Event] = t
+			}
 		}
 		return cause
 	}
@@ -363,7 +381,7 @@ func (a *realtimeTurns) complete(t *realtimeTurn, ev realtimeEvent, b []byte) st
 	case "response.cancelled":
 		status = "cancelled"
 	}
-	if ev.Response.Details.Error != nil || ev.Response.Error != nil {
+	if presentJSON(ev.Error) || ev.Success != nil && !*ev.Success || ev.Response.Details.Error != nil || ev.Response.Error != nil {
 		status = "failed"
 	}
 	switch status {
