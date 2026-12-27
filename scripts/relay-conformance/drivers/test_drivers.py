@@ -95,16 +95,30 @@ class DriverTest(unittest.TestCase):
                        dict(path=endpoint.replace("-03", "-04"))]:
             self.assertIn("wire", probe.failures(p, dict(row, calls=[dict(call, **change)])))
 
+    def test_tokenhub_and_custom_paths(self):
+        by_id = {p["id"]: p for p in self.profiles}
+        for channel, provider, path in (
+            (23, "hunyuan", "/v1/chat/completions"),
+            (35, "advanced_custom", "/v1/text/chatcompletion_v2"),
+            (58, "advanced_custom", "/g2/custom/chat"),
+        ):
+            p = by_id[channel]
+            self.assertEqual(p["provider"], provider)
+            for kind in ("json", "stream"):
+                self.assertEqual(probe.endpoint(p, kind), path)
+        self.assertFalse(by_id[23]["override"])
+        self.assertEqual({p["id"] for p in self.profiles if p["override"]}, {35, 58})
+
     def test_inventory_matrix_must_not_shrink(self):
-        self.assertEqual(len(self.profiles), 33)
-        self.assertEqual(len(set(p["model"] for p in self.profiles)), 33)
+        self.assertEqual(len(self.profiles), 36)
+        self.assertEqual(len(set(p["model"] for p in self.profiles)), 36)
         self.assertEqual({p["id"]: p["provider"] for p in self.profiles if p["id"] in (3, 4)},
                          {3: "azure", 4: "ollama"})
         self.assertEqual(len(probe.KINDS), 5)
         with self.assertRaises(ValueError):
             probe.index([self.row])
         with self.assertRaises(ValueError):
-            probe.index([self.row] * 165)
+            probe.index([self.row] * 180)
         self.assertEqual(
             {p["id"]: p["target"] for p in self.profiles if p["id"] in (17, 39, 46)},
             {17: "/compatible-mode/v1", 39: "/client/v4/accounts/g2local/ai/v1", 46: "/v2"},

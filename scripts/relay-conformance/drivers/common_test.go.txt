@@ -18,8 +18,8 @@ import (
 )
 
 type g2Channel struct {
-	ID                                            int
-	Provider, Model, Target, Reference, Operation string
+	ID                                                      int
+	Provider, Model, Target, Reference, Operation, Override string
 }
 
 type g2Value = map[string]any
@@ -112,6 +112,9 @@ func TestG2Observer(t *testing.T) {
 }
 
 func (p g2Channel) endpoint(kind string) string {
+	if p.Override != "" {
+		return p.Override
+	}
 	if p.Operation != "" {
 		return "/v1/" + p.Operation
 	}
@@ -293,7 +296,7 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 	}
 	var cases []g2Channel
 	if json.Unmarshal(raw, &cases) != nil || len(cases) == 0 ||
-		(cases[0].Operation == "" && len(cases) != 33) || (cases[0].Operation != "" && len(cases) != 4) {
+		(cases[0].Operation == "" && len(cases) != 36) || (cases[0].Operation != "" && len(cases) != 4) {
 		t.Fatal("invalid G2 inventory")
 	}
 	var mu sync.Mutex

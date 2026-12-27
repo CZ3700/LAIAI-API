@@ -26,6 +26,12 @@ func TestG2Channels(t *testing.T) {
 				row.OtherSettings = `{"ollama_openai_chat":true}`
 			case 39:
 				row.Other = "g2local"
+			case 58:
+				route := g2Value{"incoming_path": "/v1/chat/completions", "upstream_path": p.Override, "converter": "none",
+					"auth": g2Value{"type": "header", "name": "Authorization", "value": "Bearer {api_key}"}}
+				cfg, err := json.Marshal(g2Value{"advanced_custom": g2Value{"advanced_routes": []g2Value{route}}})
+				require.NoError(t, err)
+				row.OtherSettings = string(cfg)
 			}
 			require.NoError(t, row.Insert())
 			rates[p.Model] = 1

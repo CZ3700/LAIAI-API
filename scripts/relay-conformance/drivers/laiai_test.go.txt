@@ -8,13 +8,23 @@ import (
 func TestG2Channels(t *testing.T) {
 	g2Probe(t, "direct", nil)
 	g2Probe(t, "observed", func(t *testing.T, cases []g2Channel, origin string) (string, string, func()) {
-		srv, _ := setupRelayServer(t)
+		srv, db := setupRelayServer(t)
+		// Permit the two custom fixtures to use the same private loopback origin.
+		if cases[0].Operation == "" {
+			if err := db.Exec("INSERT INTO ext_settings(name,value) VALUES('advanced_custom_allow_private','true') ON CONFLICT(name) DO UPDATE SET value=excluded.value").Error; err != nil {
+				t.Fatal("loopback fixture failed")
+			}
+		}
 		key, _ := seedUserWithCredit(t, srv, "gateway@example.invalid", "500")
 		for _, p := range cases {
-			res, _ := srv.doAdmin(t, "POST", "/api/admin/channels", g2Value{
+			input := g2Value{
 				"name": p.Model, "provider": p.Provider, "api_key": g2Credential + p.Model,
 				"models": []string{p.Model}, "base_url": origin + p.Target,
-			})
+			}
+			if p.Override != "" {
+				input["converter"], input["upstream_path"] = "none", p.Override
+			}
+			res, _ := srv.doAdmin(t, "POST", "/api/admin/channels", input)
 			if res.Code != 201 {
 				t.Fatalf("driver %d creation failed: %d", p.ID, res.Code)
 			}

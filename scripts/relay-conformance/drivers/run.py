@@ -40,11 +40,13 @@ PROVIDERS = {
     19: "ai360",
     20: "openrouter",
     22: "openai",
+    23: "hunyuan",
     24: "gemini",
     25: "moonshot",
     26: "zhipu",
     27: "perplexity",
     31: "lingyiwanwu",
+    35: "advanced_custom",
     39: "openai",
     40: "siliconflow",
     42: "mistral",
@@ -54,11 +56,13 @@ PROVIDERS = {
     47: "xinference",
     48: "xai",
     53: "submodel",
+    58: "advanced_custom",
     59: "oneapi",
     60: "oneapi",
     62: "vllm",
     63: "openai",
 }
+OVERRIDES = {35: "/v1/text/chatcompletion_v2", 58: "/g2/custom/chat"}
 TARGETS = {
     3: "",
     17: "/compatible-mode/v1",
@@ -94,7 +98,8 @@ def profiles():
             id=k,
             provider=provider,
             model=f"g2-chat-{k:02d}",
-            target=TARGETS.get(k, "/v1"),
+            target="" if k in OVERRIDES else TARGETS.get(k, "/v1"),
+            override=OVERRIDES.get(k, ""),
             reference=PATH if k == 8 else "",
         )
         for k, provider in PROVIDERS.items()
@@ -106,6 +111,8 @@ def answer(p):
 
 
 def endpoint(p, kind):
+    if p["override"]:
+        return p["override"]
     if p["id"] == 3:
         return f"/openai/deployments/{p['model']}/chat/completions?api-version=2024-08-01-preview"
     if p["id"] == 14:
