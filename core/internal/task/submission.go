@@ -865,12 +865,12 @@ func retryUnsupported(ad Adaptor) bool {
 }
 
 func (s *Service) prepareClaim(ctx context.Context, in SubmitInput) (mediaPolicy, *taskRun, *Task, error) {
-	p, err := s.policy(ctx)
+	p, err := s.loadPolicy(ctx, &in)
 	if err != nil {
 		return p, nil, nil, err
 	}
 	cfg := p.Models[in.Model]
-	if cfg.CreateRPM < 0 || cfg.TimeoutSec < 0 || cfg.BindSec < 0 || cfg.TimeoutSec > 7*86400 || cfg.BindSec > 7*86400 {
+	if !cfg.valid() {
 		return p, nil, nil, errUnavailable
 	}
 	r, previous, err := s.claimSubmission(ctx, in, p)

@@ -63,6 +63,10 @@ type modelPolicy struct {
 }
 
 func (s *Service) policy(ctx context.Context) (mediaPolicy, error) {
+	return s.loadPolicy(ctx, nil)
+}
+
+func (s *Service) loadPolicy(ctx context.Context, create *SubmitInput) (mediaPolicy, error) {
 	var cfg mediaPolicy
 	if s.DB.Dialector.Name() != "postgres" {
 		return cfg, nil
@@ -72,7 +76,13 @@ func (s *Service) policy(ctx context.Context) (mediaPolicy, error) {
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return cfg, nil
 	}
-	if err != nil || json.Unmarshal([]byte(row.Value), &cfg) != nil {
+	if err != nil {
+		return cfg, errUnavailable
+	}
+	if create != nil {
+		return policyForCreate([]byte(row.Value), create)
+	}
+	if json.Unmarshal([]byte(row.Value), &cfg) != nil {
 		return cfg, errUnavailable
 	}
 	return cfg, nil
