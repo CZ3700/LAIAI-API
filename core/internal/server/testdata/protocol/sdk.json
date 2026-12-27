@@ -1,0 +1,11 @@
+{
+  "version":"openai-python 3.76.1 / openai-node 7.82.1",
+  "path":"/v1/responses",
+  "request":{
+    "model":"gpt-4o-mini","input":"lookup","parallel_tool_calls":true,
+    "tools":[{"type":"function","name":"read_sample","parameters":{"type":"object","properties":{"slot":{"type":"integer"}},"required":["slot"],"additionalProperties":false},"strict":true}],
+    "text":{"format":{"type":"json_schema","name":"receipt","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false},"strict":true}}
+  },
+  "expect":{"path":"/v1/responses","fields":["parallel_tool_calls","tools","text"],"status":200},
+  "events":[{"id":"resp_sdk","object":"response","model":"gpt-4o-mini","status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"c1","name":"read_sample","arguments":"{\"slot\":1}"},{"type":"function_call","id":"fc_2","call_id":"c2","name":"read_sample","arguments":"{\"slot\":2}"}],"usage":{"input_tokens":24,"output_tokens":6,"total_tokens":30}}]
+}

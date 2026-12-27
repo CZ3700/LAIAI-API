@@ -1,0 +1,69 @@
+// Test-only overlay for LAIAI be8e318. Reuse the unmodified gateway handlers.
+package server
+
+import (
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestLocalProtocolBaseline(t *testing.T) {
+	root := os.Getenv("LOCAL_PROTOCOL_HOME")
+	raw := os.Getenv("LOCAL_PROTOCOL_UPSTREAM")
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.Path != "" || u.RawQuery != "" || !filepath.IsAbs(root) {
+		t.Fatal("invalid local fixture")
+	}
+	if host, _, err := net.SplitHostPort(u.Host); err != nil || host != "127.0.0.1" {
+		t.Fatal("loopback only")
+	}
+	srv, _ := setupRelayServer(t)
+	key, _ := seedUserWithCredit(t, srv, "fixture@example.com", "500")
+	for _, p := range []struct{ provider, model, path string }{
+		{"openai-responses", "gpt-4o-mini", "/v1"},
+		{"openai", "gpt-4o", "/chat/v1"},
+		{"anthropic", "claude-sonnet-4-5-20250929", "/anthropic/v1"},
+		{"gemini", "gemini-2.5-flash", "/v1beta"},
+	} {
+		w, _ := srv.doAdmin(t, "POST", "/api/admin/channels", map[string]any{
+			"name": "fixture-" + p.provider, "provider": p.provider, "base_url": raw + p.path,
+			"api_key": "synthetic-upstream", "models": []string{p.model},
+		})
+		if w.Code != 201 {
+			t.Fatalf("channel %s: %d", p.provider, w.Code)
+		}
+		w, _ = srv.doAdmin(t, "POST", "/api/admin/model-prices", map[string]any{"model": p.model, "input_usd_per_1m": "2", "output_usd_per_1m": "6"})
+		if w.Code != 200 {
+			t.Fatalf("test rate %s: %d", p.model, w.Code)
+		}
+	}
+	trace, err := os.OpenFile(filepath.Join(root, "ingress.jsonl"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer trace.Close()
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		meta, _ := json.Marshal(map[string]any{"path": r.URL.Path, "ws": strings.EqualFold(r.Header.Get("Upgrade"), "websocket")})
+		_, _ = trace.Write(append(meta, '\n'))
+		srv.engine.ServeHTTP(w, r)
+	}))
+	defer gw.Close()
+	ready := filepath.Join(root, "ready")
+	if err := os.WriteFile(ready, []byte(gw.URL+"\n"+key+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(ready)
+	for {
+		if _, err := os.Stat(filepath.Join(root, "stop")); err == nil {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}

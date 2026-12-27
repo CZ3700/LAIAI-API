@@ -1,0 +1,140 @@
+{
+  "version": "codex-cli 0.180.0",
+  "path": "/v1/responses",
+  "request": {
+    "model": "gpt-4o-mini",
+    "input": [
+      {
+        "type": "message",
+        "role": "developer",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Read sample.txt only."
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "LOCAL_CODEX"
+          }
+        ]
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_sample",
+        "name": "read_sample",
+        "arguments": "{}",
+        "namespace": "mcp__fixture"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_sample",
+        "output": "fixture-314159"
+      },
+      {
+        "type": "compaction_trigger"
+      }
+    ],
+    "tools": [
+      {
+        "type": "namespace",
+        "name": "mcp__fixture",
+        "description": "Read the fixed sample.",
+        "tools": [
+          {
+            "type": "function",
+            "name": "read_sample",
+            "strict": false,
+            "parameters": {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": false
+            }
+          }
+        ]
+      }
+    ],
+    "stream": true,
+    "store": false,
+    "parallel_tool_calls": false,
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "reasoning": {
+      "effort": "medium",
+      "summary": "auto"
+    }
+  },
+  "expect": {
+    "path": "/v1/responses",
+    "fields": [
+      "input",
+      "tools",
+      "parallel_tool_calls",
+      "include",
+      "reasoning",
+      "store"
+    ],
+    "status": 200
+  },
+  "events": [
+    {
+      "type": "response.created",
+      "sequence_number": 0,
+      "response": {
+        "id": "resp_codex",
+        "object": "response",
+        "model": "gpt-4o-mini",
+        "status": "in_progress",
+        "output": []
+      }
+    },
+    {
+      "type": "response.output_item.added",
+      "sequence_number": 1,
+      "output_index": 0,
+      "item": {
+        "type": "compaction",
+        "id": "cmp_fixture",
+        "encrypted_content": "opaque_fixture_314159"
+      }
+    },
+    {
+      "type": "response.output_item.done",
+      "sequence_number": 2,
+      "output_index": 0,
+      "item": {
+        "type": "compaction",
+        "id": "cmp_fixture",
+        "encrypted_content": "opaque_fixture_314159"
+      }
+    },
+    {
+      "type": "response.completed",
+      "sequence_number": 3,
+      "response": {
+        "id": "resp_codex",
+        "object": "response",
+        "model": "gpt-4o-mini",
+        "status": "completed",
+        "output": [
+          {
+            "type": "compaction",
+            "id": "cmp_fixture",
+            "encrypted_content": "opaque_fixture_314159"
+          }
+        ],
+        "usage": {
+          "input_tokens": 24,
+          "output_tokens": 2,
+          "total_tokens": 26
+        }
+      }
+    }
+  ]
+}

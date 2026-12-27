@@ -1,0 +1,78 @@
+// Test-only overlay for the unmodified QuantumNous/new-api v1.0.0-rc.53.
+// Its upstream provider fixture initializes the real token middleware,
+// SQLite account, channel cache, relay router and an ephemeral loopback TCP listener.
+package router
+
+import (
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/stretchr/testify/require"
+)
+
+func TestLocalProtocolBaseline(t *testing.T) {
+	raw := os.Getenv("LOCAL_PROTOCOL_UPSTREAM")
+	upstream, err := url.Parse(raw)
+	require.NoError(t, err)
+	require.Equal(t, "http", upstream.Scheme)
+	require.Nil(t, upstream.User)
+	require.Empty(t, upstream.Path)
+	require.Empty(t, upstream.RawQuery)
+	host, _, err := net.SplitHostPort(upstream.Host)
+	require.NoError(t, err)
+	require.Equal(t, "127.0.0.1", host)
+	root := os.Getenv("LOCAL_PROTOCOL_HOME")
+	require.True(t, filepath.IsAbs(root))
+
+	h := newRelayHarness(t)
+	for _, provider := range []struct {
+		kind   int
+		models string
+	}{
+		{constant.ChannelTypeOpenAI, "gpt-4o-mini,gpt-4o"},
+		{constant.ChannelTypeAnthropic, "claude-sonnet-4-5-20250929"},
+		{constant.ChannelTypeGemini, "gemini-2.5-flash"},
+	} {
+		channel := h.newChannel(provider.kind, "synthetic-upstream")
+		channel.BaseURL = &raw
+		channel.Models = provider.models
+		require.NoError(t, channel.Insert())
+	}
+	model.InitChannelCache()
+	trace, err := os.OpenFile(filepath.Join(root, "ingress.jsonl"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	require.NoError(t, err)
+	defer trace.Close()
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		meta, _ := common.Marshal(map[string]any{"path": r.URL.Path, "ws": strings.EqualFold(r.Header.Get("Upgrade"), "websocket")})
+		_, _ = trace.Write(append(meta, '\n'))
+		h.gateway.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer gw.Close()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "ready"), []byte(gw.URL+"\n"+relayTestToken+"\n"), 0600))
+	t.Cleanup(func() { _ = os.Remove(filepath.Join(root, "ready")) })
+	timeout := time.NewTimer(20 * time.Minute)
+	defer timeout.Stop()
+	stop := time.NewTicker(100 * time.Millisecond)
+	defer stop.Stop()
+	for {
+		select {
+		case <-timeout.C:
+			t.Fatal("test shutdown timed out")
+		case <-stop.C:
+			if _, err := os.Stat(filepath.Join(root, "stop")); err == nil {
+				h.waitIdle(t)
+				return
+			}
+		}
+	}
+}

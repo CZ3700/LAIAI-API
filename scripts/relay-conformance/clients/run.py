@@ -1,0 +1,449 @@
+"""Orchestrate owned loopback services. Store protocol evidence without credentials or raw messages."""
+from contextlib import ExitStack, contextmanager
+from hashlib import file_digest, sha256
+from importlib import metadata
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+runtime, work = map(Path, sys.argv[1:3])
+gateway, node = sys.argv[3:]
+here = Path(__file__).resolve().parent
+python = runtime / "venv/bin/python"
+modules = runtime / "js/node_modules"
+arch = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64"}.get(platform.machine())
+target_os = platform.system().lower()
+prefix = target_os + "-" + str(arch)
+codex_tree = modules / "@openai" / ("codex-" + prefix) / "vendor"
+claude = modules / "@anthropic-ai" / ("claude-code-" + prefix) / "claude"
+fixture = work / "build/fixture.test"
+trace = work / "candidate/trace.jsonl"
+sample = work / "candidate/project/sample.txt"
+expected = {"openai-python": 8, "openai-js": 8, "anthropic": 4, "google-genai": 3}
+cases = ["codex-http", "codex-ws", "claude-code", *expected]
+rounds = 3
+
+
+class Blocked(Exception):
+    pass
+
+
+def require(condition, reason):
+    if not condition:
+        raise Blocked(reason)
+
+
+def digest(path):
+    with path.open("rb") as src:
+        return file_digest(src, "sha256").hexdigest()
+
+
+def hash_config(value):
+    return sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def local(url):
+    require(re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", url), "invalid local address")
+    port = urlsplit(url).port
+    require(1024 <= port <= 65535, "invalid port")
+    return port
+
+
+def sandbox(target=None, *, server=False):
+    if target_os == "linux":
+        require({name for _, name in socket.if_nameindex()} == {"lo"},
+                "a private network namespace is required")
+        return []
+    require(target_os == "darwin", "no network isolation for this host")
+    # The gateway may create ephemeral localhost servers. Each client is
+    # restricted to a single test port. Explicitly deny user data, including
+    # any CLI configuration in the host account.
+    network = ""
+    if server:
+        network = ('(allow network-outbound (remote ip "localhost:*"))'
+                   '(allow network-bind (local ip "localhost:*"))'
+                   '(allow network-inbound (local ip "localhost:*"))')
+    elif target:
+        network = f'(allow network-outbound (remote ip "localhost:{local(target)}"))'
+    def subtree(path):
+        return f"(subpath {json.dumps(str(path.resolve()))})"
+    profile = ("(version 1)(allow default)(deny network*)" + network
+               + '(deny file-read-data (subpath "/Users"))'
+               + "(allow file-read-data " + subtree(runtime) + subtree(here) + subtree(work) + ")"
+               + "(deny file-write*)(allow file-write* " + subtree(work) + '(literal "/dev/null"))')
+    return ["/usr/bin/sandbox-exec", "-p", profile]
+
+
+def isolated_env(home):
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = home / "tmp"
+    tmp.mkdir(mode=0o700, exist_ok=True)
+    return {
+        "HOME": str(home), "TMPDIR": str(tmp), "PATH": os.environ["PATH"], "LANG": "en_US.UTF-8",
+        "SHELL": "/bin/sh", "NO_PROXY": "127.0.0.1,localhost", "NO_COLOR": "1",
+        "XDG_CONFIG_HOME": str(home), "XDG_CACHE_HOME": str(home), "XDG_DATA_HOME": str(home),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+
+def kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+
+def execute(cmd, env, url=None, timeout=30):
+    proc = subprocess.Popen([*sandbox(url), *map(str, cmd)], env=env, cwd=sample.parent,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+    try:
+        out = proc.communicate(timeout=timeout)[0]
+    except subprocess.TimeoutExpired:
+        kill_group(proc)
+        return 124, ""
+    finally:
+        if proc.poll() is None:
+            kill_group(proc)
+    return proc.returncode, out.decode(errors="replace")
+
+
+@contextmanager
+def service(name, upstream=""):
+    folder = work / name
+    env = isolated_env(folder / "home")
+    env["LOCAL_PROTOCOL_HOME"] = str(folder)
+    if name == "candidate":
+        env["LOCAL_PROTOCOL_GATEWAY"] = urlsplit(gateway).netloc
+        binary, test_name = fixture, "TestLocalClientFixture"
+    else:
+        local(upstream)
+        env["LOCAL_PROTOCOL_UPSTREAM"] = upstream
+        binary, test_name = runtime / (name + ".test"), "TestLocalProtocolBaseline"
+    proc = subprocess.Popen([*sandbox(server=True), binary, "-test.run", f"^{test_name}$",
+                             "-test.timeout", "20m"], env=env, cwd=folder, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    ready = folder / "ready"
+    started = False
+    try:
+        until = time.monotonic() + 20
+        while time.monotonic() < until and proc.poll() is None:
+            if ready.is_file():
+                lines = ready.read_text().splitlines()
+                if len(lines) == (3 if name == "candidate" else 2):
+                    local(lines[0])
+                    if name == "candidate":
+                        require(lines[0] == gateway, "unexpected gateway address")
+                        local(lines[2])
+                    started = True
+                    yield lines
+                    return
+            time.sleep(.05)
+        raise Blocked(name + " startup failed")
+    finally:
+        (folder / "stop").touch()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            kill_group(proc)
+        ready.unlink(missing_ok=True)
+        if started and proc.returncode:
+            raise Blocked(name + " did not shut down cleanly")
+
+
+def inventory():
+    require(sys.version_info[:2] == (3, 12), "Python 3.12 required")
+    require(arch is not None, "unsupported architecture")
+    binaries = list(codex_tree.glob("*/bin/codex"))
+    require(len(binaries) == 1 and claude.is_file(), "Codex CLI or Claude Code missing")
+    codex = binaries[0]
+    env = isolated_env(work / "versions")
+    info = {}
+    for name, binary, version in [
+        ("codex", codex, "codex-cli 0.180.0"), ("claude-code", claude, "2.1.358 (Claude Code)")]:
+        status, result = execute([binary, "--version"], env)
+        require(status == 0 and result.strip() == version, name + " version mismatch")
+        info[name] = {"version": version, "sha256": digest(binary)}
+    for dist in (here / "requirements.txt").read_text().splitlines():
+        pkg, version = dist.split("==")
+        require(metadata.version(pkg) == version, pkg + " version mismatch")
+    for pkg in ["openai", "anthropic", "google-genai"]:
+        record = metadata.distribution(pkg).read_text("RECORD")
+        require(record, pkg + " missing distribution record")
+        info["openai-python" if pkg == "openai" else pkg] = {
+            "version": metadata.version(pkg), "interpreter_sha256": digest(python),
+            "distribution_sha256": sha256(record.encode()).hexdigest(),
+        }
+    lock = json.loads((here / "package.json").read_text())["dependencies"]
+    for package, version in lock.items():
+        manifest = modules / package / "package.json"
+        require(manifest.is_file() and json.loads(manifest.read_text())["version"] == version,
+                package + " version mismatch")
+    info["openai-js"] = {"version": lock["openai"], "node_sha256": digest(Path(node)),
+                         "module_sha256": digest(modules / "openai/index.js")}
+    info["fixtures"] = {p.name: digest(p) for p in [
+        fixture, runtime / "legacy.test", runtime / "newapi.test", here / "package-lock.json",
+        here / "requirements.txt", here / "sdk.py", here / "sdk.cjs", here / "read_sample.py"]}
+    return codex, info
+
+
+def json_lines(output):
+    for line in output.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            yield row
+
+
+def codex_run(binary, url, key, home, ws):
+    config_dir = home / ".codex"
+    config_dir.mkdir(mode=0o700)
+    env = isolated_env(home)
+    env.update(CODEX_HOME=str(config_dir), FIXTURE_TOKEN=key)
+    # This CLI version supports the v2 compaction_trigger item. The standalone
+    # /responses/compact contract is also exercised by both OpenAI SDKs.
+    config = f'''model = "gpt-4o-mini"
+model_provider = "local"
+model_context_window = 40000
+model_auto_compact_token_limit = 25000
+sandbox_mode = "read-only"
+approval_policy = "never"
+cli_auth_credentials_store = "file"
+check_for_update_on_startup = false
+web_search = "disabled"
+[model_providers.local]
+name = "Local"
+wire_api = "responses"
+base_url = "{url}/v1"
+env_key = "FIXTURE_TOKEN"
+supports_websockets = {str(ws).lower()}
+request_max_retries = 0
+stream_max_retries = 0
+[model_providers.local.capabilities]
+remote_compaction = "v2"
+[mcp_servers.fixture]
+command = {json.dumps(str(python))}
+args = {json.dumps(["-I", str(here / "read_sample.py"), str(sample)])}
+enabled_tools = ["read_sample"]
+required = true
+default_tools_approval_mode = "writes"
+[projects.{json.dumps(str(sample.parent))}]
+trust_level = "trusted"
+'''
+    (config_dir / "config.toml").write_text(config)
+    status, output = execute([binary, "exec", "--skip-git-repo-check", "--no-subagents",
+                              "--no-read-memories", "--sandbox", "read-only", "--ephemeral", "--json",
+                              "LOCAL_CODEX read only sample.txt once and answer with its content."], env, url)
+    events = list(json_lines(output))
+    items = [e.get("item", {}) for e in events if e.get("type") == "item.completed"]
+    calls = [i for i in items if i.get("type") == "mcp_tool_call"]
+    answers = [i.get("text") for i in items if i.get("type") == "agent_message"]
+    ok = (status == 0 and len(calls) == 1 and calls[0].get("server") == "fixture"
+          and calls[0].get("tool") == "read_sample" and calls[0].get("status") == "completed"
+          and "fixture-314159" in str(calls[0].get("result"))
+          and answers == ["fixture-314159"] and events[-1].get("type") == "turn.completed")
+    flags = {"supports_websockets": ws, "remote_compaction": "v2", "wire_api": "responses",
+             "model": "gpt-4o-mini", "tools": ["fixture.read_sample"]}
+    return {"passed": ok, "exit": status, "tool_count": len(calls), "flags": flags,
+            "config_sha256": hash_config(config), "usage": events[-1].get("usage") if ok else None}
+
+
+def claude_run(url, key, home):
+    env = isolated_env(home)
+    env.update(ANTHROPIC_API_KEY=key, ANTHROPIC_BASE_URL=url, CLAUDE_CONFIG_DIR=str(home / ".claude"),
+               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1",
+               DISABLE_TELEMETRY="1", DISABLE_ERROR_REPORTING="1")
+    settings = ["--bare", "--print", "--output-format", "json", "--tools", "Read",
+                "--allowedTools", "Read", "--model", "claude-sonnet-4-5-20250929"]
+    session = str(uuid4())
+    runs = [
+        ("first", ["--session-id", session], "LOCAL_CLAUDE_MULTI_1 answer one", "fixture-turn-1"),
+        ("second", ["--resume", session], "LOCAL_CLAUDE_MULTI_2 answer two", "fixture-turn-2"),
+        ("read", ["--no-session-persistence"], "LOCAL_CLAUDE_READ read sample.txt once", "fixture-314159"),
+        ("long", ["--no-session-persistence"], "LOCAL_CLAUDE_LONG " + "long input " * 3200, "fixture-long"),
+    ]
+    results = []
+    for name, opts, prompt, answer in runs:
+        status, output = execute([claude, *settings, *opts, prompt], env, url)
+        event = next((row for row in json_lines(output) if row.get("type") == "result"), {})
+        ok = (not status and event.get("result") == answer and event.get("stop_reason") == "end_turn"
+              and not event.get("is_error"))
+        results.append({"scenario": name, "passed": ok, "exit": status, "usage": event.get("usage")})
+    return {"passed": all(r["passed"] for r in results), "scenarios": results,
+            "flags": {"tools": ["Read"], "model": "claude-sonnet-4-5-20250929", "bare": True},
+            "config_sha256": hash_config([url, settings])}
+
+
+def sdk_run(name, url, key, home):
+    env = isolated_env(home)
+    env.update(FIXTURE_TOKEN=key, FIXTURE_URL=url, FIXTURE_JS_PACKAGE=str(runtime / "js/package.json"))
+    cmd = [node, here / "sdk.cjs"] if name == "openai-js" else [python, "-I", here / "sdk.py", name]
+    status, output = execute(cmd, env, url, timeout=45)
+    results = [r for r in json_lines(output) if "scenario" in r]
+    ok = (status == 0 and len(results) == len({r["scenario"] for r in results}) == expected[name]
+          and all(r["passed"] for r in results))
+    flags = {"model": {"anthropic": "claude-sonnet-4-5-20250929", "google-genai": "gemini-2.5-flash"}.get(
+        name, ["gpt-4o", "gpt-4o-mini"]), "retries": 0, "stream": True}
+    return {"passed": ok, "exit": status, "scenarios": results, "flags": flags,
+            "config_sha256": hash_config([url, flags, digest(here / ("sdk.cjs" if name == "openai-js" else "sdk.py"))])}
+
+
+def verify_wire(client, target, rows):
+    denied = [r for r in rows if r.get("op") == "denied"]
+    if target == "direct" and client in expected:
+        if len(denied) != (2 if client.startswith("openai") else 1):
+            return False
+    elif denied:
+        return False
+    active = [r for r in rows if r.get("op") != "denied"]
+    phases = [r.get("phase") for r in active]
+    operations = [r.get("op") for r in active]
+    if client.startswith("codex"):
+        ws = client == "codex-ws"
+        # No HTTP failover is counted as WS. A local summary prompt also
+        # cannot satisfy the v2 contract. Inspect the actual tool result and
+        # the opaque compaction block on the following request.
+        if phases != ["read", "compact", "finish"]:
+            return False
+        first, compact, final = active
+        if not all(r["transport"] == ("ws" if ws else "sse") and not r["store"] for r in active):
+            return False
+        if ws and target == "candidate" and any("stream" in r["fields"] for r in active):
+            return False
+        return (first.get("tool") in ("mcp__fixture", "mcp__fixture__read_sample")
+                and compact["result"] and compact["results"] == ["call_sample"]
+                and "compaction_trigger" in compact["input_types"]
+                and (not ws or first["response_id"] == compact["previous"])
+                and final["compact"] and final["previous"] is None)
+    if client == "claude-code":
+        return (phases == ["first", "second", "read", "finish", "long"]
+                and active[3]["signature"] and active[3]["result"] and active[4]["length"] > 32000)
+    if client.startswith("openai"):
+        return (operations == ["chat"] * 4 + ["responses"] * 4 + ["compact", "responses"]
+                and all(active[i]["strict"] for i in [0, 1, 3, 4, 5, 7])
+                and active[2]["parallel"] and active[6]["parallel"]
+                and active[3]["results"] == active[7]["results"] == ["c2", "c1"]
+                and active[9]["compact"])
+    if client == "anthropic":
+        return (operations == ["messages", "messages", "count_tokens", "messages"]
+                and active[0]["phase"] == "read" and active[0]["image"]
+                and active[1]["phase"] == "finish" and active[1]["signature"] and active[1]["result"]
+                and active[-1]["phase"] == "blocked")
+    if client == "google-genai":
+        return (operations == ["gemini"] * 3 and active[0]["image"] and active[0]["tool"]
+                and active[1]["signature"] and active[1]["result"] and active[2]["blocked"])
+    return False
+
+
+def scenario(codex, target, url, key, client, iteration):
+    home = work / "runs" / target / client / str(iteration)
+    home.mkdir(parents=True, mode=0o700)
+    start = trace.stat().st_size
+    ingress_file = work / target / "ingress.jsonl"
+    offset = ingress_file.stat().st_size if ingress_file.exists() else 0
+    if client.startswith("codex"):
+        result = codex_run(codex, url, key, home, client == "codex-ws")
+    elif client == "claude-code":
+        result = claude_run(url, key, home)
+    else:
+        result = sdk_run(client, url, key, home)
+    with trace.open("rb") as journal:
+        journal.seek(start)
+        entries = [json.loads(line) for line in journal]
+    wire = [row for row in entries if row["side"] == "upstream"]
+    try:
+        valid = verify_wire(client, target, wire)
+    except (KeyError, TypeError, IndexError):
+        valid = False
+    result.update(client=client, target=target, round=iteration, wire=wire, verified_wire=valid)
+    result["passed"] = bool(result["passed"] and valid)
+    if target == "candidate":
+        ingress = [r for r in entries if r["side"] == "gateway"]
+    elif target == "direct":
+        ingress = []
+    else:
+        with ingress_file.open("rb") as journal:
+            journal.seek(offset)
+            ingress = [json.loads(line) for line in journal]
+    result["gateway"] = ingress
+    if client.startswith("codex") and target != "direct":
+        requested_ws = client == "codex-ws"
+        transports = [event["ws"] for event in ingress if event["path"] == "/v1/responses"]
+        valid_transport = bool(transports) and all(ws == requested_ws for ws in transports)
+        result["verified_client_transport"] = valid_transport
+        result["passed"] = result["passed"] and valid_transport
+    return result
+
+
+def summarize(results):
+    summary = {}
+    for name in ("direct", "newapi", "legacy", "candidate"):
+        summary[name] = {c: sum(1 for r in results if r["target"] == name and r["client"] == c and r["passed"])
+                         for c in cases}
+    return summary
+
+
+def main():
+    local(gateway)
+    sample.parent.mkdir(parents=True, mode=0o700)
+    sample.write_text("fixture-314159\n")
+    sample.chmod(0o400)
+    codex, versions = inventory()
+    results = []
+    report = {
+        "rounds": rounds, "versions": versions, "real_upstream": "未实测",
+        "baseline": {"legacy": "be8e3184b598534195252407383a43fe6a77b6ef",
+                     "newapi": "0143253591179419b6a1a374ee8e350018dd6c66"},
+        "results": results,
+    }
+    with ExitStack() as scope:
+        candidate, key, upstream = scope.enter_context(service("candidate"))
+        newapi = scope.enter_context(service("newapi", upstream))
+        legacy = scope.enter_context(service("legacy", upstream))
+        targets = [("direct", [upstream, "synthetic-upstream"]), ("newapi", newapi),
+                   ("legacy", legacy), ("candidate", [candidate, key])]
+        for iteration in range(1, rounds + 1):
+            for name, (url, token) in targets:
+                for client in cases:
+                    row = scenario(codex, name, url, token, client, iteration)
+                    results.append(row)
+                    state = "PASS" if row["passed"] else "FAIL"
+                    print(f"{name} {client} round={iteration} {state}", flush=True)
+                    (work / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    summary = summarize(results)
+    report["passes"] = summary
+    report["locally_compatible"] = [c for c in cases if all(summary[t][c] == rounds for t in ("candidate", "direct"))]
+    (work / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    print(json.dumps(summary, sort_keys=True))
+    return 0 if len(report["locally_compatible"]) == len(cases) else 1
+
+
+if __name__ == "__main__":
+    def stop(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        raise SystemExit(main())
+    except (Blocked, FileNotFoundError, metadata.PackageNotFoundError, PermissionError) as err:
+        print("BLOCKED:", err, file=sys.stderr)
+        raise SystemExit(2)
+    finally:
+        # Remove private per-client HOME directories (session histories, CLI
+        # configuration and socket files) and our own compiled fixture only.
+        import shutil
+        for transient in [work / "runs", work / "build"]:
+            if transient.exists():
+                shutil.rmtree(transient)
