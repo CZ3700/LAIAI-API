@@ -245,6 +245,30 @@ func (c *g4Case) changeClock(t *testing.T, stmt string) {
 	}
 }
 
+// A 202 replay is only a reference to the existing job. Until the PG
+// transaction commits success it must never carry a deliverable.
+func (c *g4Case) checkView(t *testing.T, view map[string]any, state runState) {
+	t.Helper()
+	phase, reason := state.Phase, state.ReasonCode
+	if phase == "dispatching" {
+		phase, reason = "confirming", "acceptance_unknown"
+	}
+	status := g4One[string](t, c.db, "SELECT status FROM tasks WHERE task_id=? AND org_id=?", c.id, c.owner.org)
+	if view["id"] != c.id || view["phase"] != phase || view["status"] != status || (reason != "" && view["reason_code"] != reason) {
+		t.Fatalf("G4_ERROR unexpected client view: status=%v phase=%v reason=%v; expected %s/%s/%s", view["status"], view["phase"], view["reason_code"], status, phase, reason)
+	}
+	if phase != "terminal" && status != "queued" && status != "running" {
+		t.Fatal("G4_ERROR nonterminal job exposed terminal status")
+	}
+	if status != "succeeded" {
+		for _, field := range []string{"data", "artifacts", "result_url"} {
+			if _, exists := view[field]; exists {
+				t.Fatalf("G4_ERROR premature %s", field)
+			}
+		}
+	}
+}
+
 func (c *g4Case) resume(t *testing.T, child *g4Child) {
 	if readRun(t, c.db, c.id) != c.before {
 		t.Fatal("G4_ERROR restart modified persisted task")
@@ -258,7 +282,8 @@ func (c *g4Case) resume(t *testing.T, child *g4Child) {
 	}
 	before := readRun(t, c.db, c.id)
 	replay := c.create(child).object(t, 202)
-	if replay["id"] != c.id || replay["phase"] != before.Phase || readRun(t, c.db, c.id) != before {
+	c.checkView(t, replay, before)
+	if readRun(t, c.db, c.id) != before {
 		t.Fatal("G4_ERROR idempotent retry changed task")
 	}
 	if slices.Contains([]string{"dispatching", "timeout", "unknown"}, c.point) {
@@ -299,7 +324,8 @@ func (c *g4Case) resume(t *testing.T, child *g4Child) {
 	// Late receipts, retries and a second delivery scan must not
 	// recreate a job, including after an unconfirmed remote timeout.
 	again := c.create(child).object(t, 202)
-	if again["id"] != c.id || again["phase"] != "terminal" || again["revision"] != float64(committed.Revision) {
+	c.checkView(t, again, committed)
+	if again["revision"] != float64(committed.Revision) {
 		t.Fatal("G4_ERROR terminal retry changed task or revision")
 	}
 	child.step(t, "deliver")
