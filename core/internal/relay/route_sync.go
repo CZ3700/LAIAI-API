@@ -91,7 +91,27 @@ func (r *Relay) checkViewAccess(ctx context.Context, key *identity.APIKey, view 
 	return nil
 }
 
-func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Channel, budget *retryBudget, wire *wireWriter, req *http.Request) (bool, bool) {
+func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Channel, budget *retryBudget, wire *wireWriter, req *http.Request, requestID, class string) (bool, bool) {
+	lease, code := r.AcquireDispatchLease(req.Context(), ch, key.OrgID, requestID, budget.calls+1, class)
+	if code != 0 {
+		budget.status = code
+		if code == http.StatusTooManyRequests {
+			until := time.Now().Add(time.Second)
+			if budget.waitUntil.IsZero() || until.Before(budget.waitUntil) {
+				budget.waitUntil = until
+			}
+			return false, true
+		}
+		budget.again = false
+		return false, false
+	}
+	admitted := false
+	defer func() {
+		if !admitted {
+			lease.Close()
+		}
+	}()
+	*req = *req.WithContext(lease.Context)
 	permit, status, err := r.AdmitTarget(ctx, ch)
 	if err != nil || permit == nil {
 		budget.status = http.StatusServiceUnavailable
@@ -114,6 +134,8 @@ func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Chan
 		permit.Finish(CircuitCanceled)
 	} else {
 		budget.circuit = permit
+		budget.lease = lease
+		admitted = true
 	}
 	return allowed, skip
 }

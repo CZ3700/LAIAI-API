@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/admission"
 	"github.com/laiai/laiai-next/core/internal/crypto"
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
@@ -50,6 +51,7 @@ type Options struct {
 
 	// 多服务角色与长流并发治理（性能优化方案）：Role 空值等效 "all"（零回归兼容现有调用方）。
 	Role                     string
+	Capacity                 admission.Policy
 	MaxInflightRequests      int
 	DispatchLimit            int
 	ChannelMaxConcurrent     int
@@ -201,6 +203,8 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 	if opts.Keyring != nil && (servesGateway || servesAdmin) {
 		rl = relay.New(db, opts.Keyring, opts.Recorder, log.With("component", "relay"))
 		rl.ConfigureConcurrency(opts.ChannelMaxConcurrent)
+		rl.ConfigureCapacity(opts.Capacity, opts.RedisRateLimiter)
+		rl.Entrance = admission.NewEntrance(opts.MaxInflightRequests, opts.Capacity)
 		rl.ConfigureDispatchLimit(opts.DispatchLimit)
 		rl.ConfigureTimeouts(opts.StreamMaxDuration, opts.UpstreamFirstByteTimeout, opts.StreamChunkIdleTimeout)
 		rl.UseRedisRateLimiter(opts.RedisRateLimiter)    // 非 nil 才接入；nil 退化进程内限流
@@ -225,7 +229,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 	r.GET("/healthz", s.healthz)
 	r.GET("/readyz", s.readyz)
 	r.GET("/assets/icons/lobe/:file", s.handleServeLobeIcon)
-	inflightGuard := maxInflightMiddleware(opts.MaxInflightRequests)
+	inflightGuard := maxInflightMiddleware(rl)
 	if servesGateway {
 		r.GET("/v1/balance", echoTraceHeaders(), s.getTokenBalance)
 		r.GET("/v1/user/balance", echoTraceHeaders(), s.getUserBalance)
@@ -447,6 +451,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		rg.POST("/v1/messages", rl.HandleAnthropicMessages)
 		rg.POST("/api/compatible/v1/messages", rl.HandleAnthropicMessages)
 		rg.POST("/anthropic/v1/messages", rl.HandleAnthropicMessages)
+		rg.POST("/v1/models/*action", rl.HandleGeminiNative)
 		rg.POST("/v1beta/models/*action", rl.HandleGeminiNative)
 		rg.POST("/v1/interactions", rl.HandleGeminiNative)
 		rg.POST("/v1beta/interactions", rl.HandleGeminiNative)
@@ -473,18 +478,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		rg.POST("/v1/audio/translations", rl.HandleAudioTranslation)     // STT 翻译到英文（D1，同转写计价）
 		rg.GET("/v1/realtime", rl.HandleRealtime)                        // Realtime WS 网关（§3.9；OpenAI/Azure，token 实时计费）
 
-		// Handle Google /v1/models/{model}:generateContent without colliding with static GET /v1/models
 		r.NoRoute(echoTraceHeaders(), func(c *gin.Context) {
-			if c.Request.Method == http.MethodPost && strings.HasPrefix(c.Request.URL.Path, "/v1/models/") {
-				if inflightGuard != nil {
-					inflightGuard(c)
-					if c.IsAborted() {
-						return
-					}
-				}
-				rl.HandleGeminiNative(c)
-				return
-			}
 			c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 		})
 
@@ -597,34 +591,6 @@ func normalizeServiceRole(role string) string {
 		return strings.ToLower(strings.TrimSpace(role))
 	default:
 		return "all"
-	}
-}
-
-func maxInflightMiddleware(limit int) gin.HandlerFunc {
-	if limit <= 0 {
-		return nil
-	}
-	var cur atomic.Int64
-	limit64 := int64(limit)
-	return func(c *gin.Context) {
-		for {
-			v := cur.Load()
-			if v >= limit64 {
-				c.Header("Retry-After", "1")
-				c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
-					"error": gin.H{
-						"message": "server busy: max inflight requests exceeded",
-						"type":    "rate_limit_error",
-					},
-				})
-				return
-			}
-			if cur.CompareAndSwap(v, v+1) {
-				defer cur.Add(-1)
-				c.Next()
-				return
-			}
-		}
 	}
 }
 

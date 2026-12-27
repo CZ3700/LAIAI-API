@@ -260,6 +260,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		}
 		return upReq, nil
 	}
+	defer closeForward(c)
 	resp, ch, aborted := r.forwardWithFailover(c, inv, finish, forwardOpts{
 		model: model, key: key, hold: hold, unsupported: errImagesUnsupported, modality: "image editing", logLabel: "image-edit", policy: resolveRoutePolicy(c, key), build: build,
 	})

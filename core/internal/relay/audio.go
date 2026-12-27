@@ -243,6 +243,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	if isNativeArkInbound || strings.Contains(strings.ToLower(req.Model), "seed-audio-1-5") || strings.Contains(strings.ToLower(req.Model), "seed-audio-1.5") {
 		attBudget = volcArkAudioAttemptTimeout
 	}
+	defer closeForward(c)
 	resp, winCh, ferr := r.forwardWithFailover(c, inv, finish, forwardOpts{
 		model: req.Model, key: key, hold: hold, unsupported: errAudioUnsupported, modality: "audio", logLabel: "audio", policy: resolveRoutePolicy(c, key), attemptTimeout: attBudget, build: build,
 	})
@@ -475,6 +476,7 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 		applyHeaderOverrideForMode(hr, ch.HeaderOverride, cred, hoMode)
 		return hr, nil
 	}
+	defer closeForward(c)
 	resp, winCh, ferr := r.forwardWithFailover(c, inv, finish, forwardOpts{
 		model: model, key: key, hold: hold, unsupported: errAudioUnsupported, modality: "audio", logLabel: "audio", policy: resolveRoutePolicy(c, key), build: build,
 	})

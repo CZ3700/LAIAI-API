@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/laiai/laiai-next/core/internal/admission"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -56,6 +57,7 @@ func policyReplay(status int, code string, sent, effects, retryable bool) bool {
 // retryBudget is owned by one logical request, including every model in the
 // fallback chain. Local admission failures never spend transport attempts.
 type retryBudget struct {
+	lease        *admission.Lease
 	circuit      *CircuitPermit
 	deadline     time.Time
 	calls, limit int

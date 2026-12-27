@@ -162,11 +162,18 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 	}
 
 	// 4. 先拨上游（失败则不 upgrade 客户端，直接 HTTP 502——比 upgrade 后再关体验好）
-	if err := r.CheckDispatch(c.Request.Context(), key, ch); err != nil {
+	lease, code := r.AcquireDispatchLease(c.Request.Context(), ch, key.OrgID, sess.reqID, 1, "ws")
+	if code != 0 {
+		c.Header("Retry-After", "1")
+		relayErr(c, code, "realtime capacity unavailable")
+		return
+	}
+	defer lease.Close()
+	if err := r.CheckDispatch(lease.Context, key, ch); err != nil {
 		relayErr(c, 503, "route unavailable")
 		return
 	}
-	upConn, err := r.dialRealtimeUpstream(c.Request.Context(), ch, credential, sess.upstream)
+	upConn, err := r.dialRealtimeUpstream(lease.Context, ch, credential, sess.upstream)
 	if err != nil {
 		r.Log.Warn("realtime upstream dial failed", "channel", ch.ID, "err", err)
 		relayErr(c, http.StatusBadGateway, "upstream realtime unavailable")
@@ -181,11 +188,12 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		return // Upgrade 已写错误响应
 	}
 	defer clientConn.Close()
+	releaseHandshake(c)
 
 	r.Log.Info("realtime session opened", "req", sess.reqID, "org", sess.orgID, "model", model, "channel", ch.ID)
 
 	// 6. 双向泵（含心跳/超时），阻塞至任一端关闭
-	cause := r.pumpRealtime(c.Request.Context(), clientConn, upConn, sess)
+	cause := r.pumpRealtime(lease.Context, clientConn, upConn, sess)
 
 	// 7. 会话终态：记 Invocation（脱敏，只 usage 数字）+ 日志（明确断连原因）
 	r.enableChannelIfDisabled(ch)

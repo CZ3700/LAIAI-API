@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/admission"
 	"github.com/laiai/laiai-next/core/internal/crypto"
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
@@ -85,6 +86,8 @@ type Relay struct {
 
 	// 自动禁用内存追踪与单渠道并发舱壁（消除每请求无效 UPDATE 写库，并隔离慢渠道堆积）。
 	autoDisabled                sync.Map // uint64 -> struct{}
+	Entrance                    *admission.Entrance
+	capacity                    admission.Pool
 	channelInflight             sync.Map // uint64 -> *atomic.Int64
 	defaultChannelMaxConcurrent int
 	streamMaxDuration           time.Duration
@@ -1376,7 +1379,6 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	cleanupStreamGrace := func() {}
 	activeSlotRelease := func() {}
 	activeCancelNonStream := func() {}
-	bulkheadSkipped := false
 	defer func() {
 		cleanupStreamGrace()
 		activeSlotRelease()
@@ -1409,14 +1411,6 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			}
 			break
 		}
-		slotRelease, slotOK := r.tryAcquireChannelSlot(ch)
-		if !slotOK {
-			exclude[ch.ID] = true
-			bulkheadSkipped = true
-			continue
-		}
-		activeSlotRelease = slotRelease
-
 		inv.ChannelID, inv.Provider = ch.ID, ch.Provider
 		inv.ChannelConfigID = ch.SelectedConfigID
 		if ch.SelectedGroup != "" {
@@ -1537,7 +1531,11 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		if logContentEnabled {
 			capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
 		}
-		allowed, skip := r.admitAttempt(origReqCtx, key, ch, budget, wire, upReq)
+		class := "interactive"
+		if stream || holdOutput >= 8192 {
+			class = "long"
+		}
+		allowed, skip := r.admitAttempt(origReqCtx, key, ch, budget, wire, upReq, inv.RequestID, class)
 		if !allowed {
 			if upReq.Body != nil {
 				_ = upReq.Body.Close()
@@ -1554,6 +1552,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			}
 			break
 		}
+		activeSlotRelease = budget.lease.Close
 		inv.Attempts = budget.calls
 		defer budget.circuit.Finish(CircuitCanceled)
 		payload.retainUpload(upReq)
@@ -1663,12 +1662,6 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		if lastStatus == 0 {
 			if !last {
 				return chatNextModel // 该模型无可用渠道或全满 → 降级下一模型
-			}
-			if bulkheadSkipped {
-				finish(invocation.StatusUpstreamError, http.StatusTooManyRequests, "channel concurrency limit exceeded")
-				c.Header("Retry-After", "1")
-				c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": gin.H{"message": "upstream channel busy, please retry shortly", "type": "rate_limit_error"}})
-				return chatDone
 			}
 			finish(invocation.StatusNoChannel, http.StatusServiceUnavailable, "no upstream available")
 			relayErr(c, http.StatusServiceUnavailable, "no upstream available for this model")

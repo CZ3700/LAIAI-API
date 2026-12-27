@@ -50,6 +50,17 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 	ctx := c.Request.Context()
 	budget.start(ctx, total, r.dispatchLimit)
 	effects := o.modality != "embeddings" && o.modality != "rerank"
+	class := "interactive"
+	if effects {
+		class = "media"
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff && budget.lease != nil {
+			budget.lease.Close()
+			budget.circuit.Finish(CircuitCanceled)
+		}
+	}()
 
 	snap, snapErr := r.requestRoute(c.Request.Context()) // 取一次预编译路由快照，maxAttempts 次重试复用（WS-2）
 	cursor := newRouteCursor(r, o.key, snap, o.model, exclude, failedSubs, o.policy, nil, 0)
@@ -104,7 +115,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			relayErr(c, http.StatusInternalServerError, "upstream request build failed")
 			return nil, nil, true
 		}
-		if allowed, skip := r.admitAttempt(ctx, o.key, ch, &budget, wire, upReq); !allowed {
+		if allowed, skip := r.admitAttempt(ctx, o.key, ch, &budget, wire, upReq, inv.RequestID, class); !allowed {
 			if upReq.Body != nil {
 				_ = upReq.Body.Close()
 			}
@@ -120,6 +131,16 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		var sent bool
 		resp, sent, e = sendOnce(r.clientFor(ch), upReq)
 		if e != nil {
+			firstTimedOut := context.Cause(upReq.Context()) == errFirstProgress
+			budget.lease.Close()
+			if firstTimedOut {
+				attCancel()
+				budget.circuit.Finish(CircuitFailure)
+				r.observe(ch.ID, false)
+				lastStatus = http.StatusGatewayTimeout
+				inv.UpstreamErrorCode = "first_progress_timeout"
+				break
+			}
 			attCancel()
 			// 下游 ctx 取消（客户端断连）不是渠道故障，不喂健康分/熔断并终止（对抗 review 修，同 chat 主循环）
 			if c.Request.Context().Err() != nil {
@@ -141,12 +162,14 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			continue
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			c.Set(forwardKey, &forwardAttempt{ch: ch, credID: credID, wire: wire, circuit: budget.circuit})
+			c.Set(forwardKey, &forwardAttempt{ch: ch, credID: credID, wire: wire, circuit: budget.circuit, release: budget.lease.Close})
+			handedOff = true
 			inv.UpstreamErrorCode = "" // 成功清前次失败尝试的错误码（对抗 review，同 chat 主循环）
 			resp.Body = wrapBodyCancel(resp.Body, attCancel)
 			return resp, ch, false // 成功：winCh=ch，hold 留给调用方 settle
 		}
 		errBody, truncated := readRejection(resp, attCancel)
+		budget.lease.Close()
 		budget.circuit.Rejected(resp.StatusCode)
 		if resp.StatusCode == 404 {
 			r.markModelForProbe(ctx, ch, o.model)
@@ -192,7 +215,18 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 
 const forwardKey = "relay.forward"
 
+// Called by the handler, after body close and downstream delivery. Also
+// handles a panic or early return between receiving 2xx and finishForward.
+func closeForward(c *gin.Context) {
+	if v, ok := c.Get(forwardKey); ok {
+		a := v.(*forwardAttempt)
+		a.circuit.Finish(CircuitCanceled)
+		a.release()
+	}
+}
+
 type forwardAttempt struct {
+	release func()
 	circuit *CircuitPermit
 	ch      *Channel
 	credID  uint64

@@ -222,6 +222,7 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 		}
 		return upReq, nil
 	}
+	defer closeForward(c)
 	resp, ch, aborted := r.forwardWithFailover(c, inv, finish, forwardOpts{
 		model: req.Model, key: key, hold: hold, unsupported: errEmbeddingsUnsupported, modality: "embeddings", logLabel: "embeddings", policy: resolveRoutePolicy(c, key), build: build,
 	})
