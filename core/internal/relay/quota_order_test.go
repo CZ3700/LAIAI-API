@@ -57,6 +57,29 @@ func TestM13ReplayAtQuotaLimit(t *testing.T) {
 	}
 }
 
+func TestM13MissingCreditAfterConnect(t *testing.T) {
+	g := rtPeers(t)
+	if err := g.DB.Exec("UPDATE ledger_accounts SET type='fixture_missing'").Error; err != nil {
+		t.Fatal(err)
+	}
+	ledger.InvalidateOrgMetaCache(g.DB, 1)
+	for _, id := range []string{"cold", "retry"} {
+		s, err := fixtureRealtimeCharge(t, g, id)
+		if err == nil || errors.Is(err, ledger.ErrInsufficientBalance) || s.pending == nil || s.pending.Stage != "account" || s.pending.Cause != "storage" {
+			t.Errorf("%s missing account not tracked for reconciliation: err=%v pending=%v", id, err, s.pending)
+		}
+	}
+	if err := g.DB.Exec("UPDATE ledger_accounts SET type='user_credit' WHERE type='fixture_missing'").Error; err != nil {
+		t.Fatal(err)
+	}
+	g.checkCost(t, "0")
+	s := &realtimeSession{orgID: 1, keyID: 1, reqID: "over", ratio: decimal.NewFromInt(1), price: &ModelPrice{InputUSDPer1M: decimal.NewFromInt(1)}}
+	if err := g.chargeRealtimeTurn(t.Context(), s, 1, RealtimeUsage{TextInput: 11000000}); !errors.Is(err, ledger.ErrInsufficientBalance) || s.pending != nil {
+		t.Errorf("ordinary balance shortfall changed: err=%v pending=%v", err, s.pending)
+	}
+	g.checkCost(t, "0")
+}
+
 func TestM13SettlementRollback(t *testing.T) {
 	for _, tc := range []struct{ name, fault, restore string }{
 		{"stale account", "UPDATE ledger_accounts SET org_id=2", "UPDATE ledger_accounts SET org_id=1"},

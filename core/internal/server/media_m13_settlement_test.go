@@ -96,6 +96,36 @@ func TestM13CommittedKeyUsage(t *testing.T) {
 	}
 }
 
+func TestM13CreditDisappearsMidSession(t *testing.T) {
+	r, cli, sent := realtimeKeyRig(t, false)
+	// Only the identity of the account changes between successful handshake
+	// and the first completed turn. Its balance must remain untouched.
+	mediaSQL(t, r.peer, "UPDATE ledger_accounts SET type='fixture_missing' WHERE org_id=? AND type=?", r.org, ledger.AccountUserCredit)
+	if err := cli.WriteJSON(map[string]any{"type": "response.create"}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := cli.ReadMessage()
+	if !websocket.IsCloseError(err, websocket.CloseInternalServerErr) || sent.Load() != 1 {
+		t.Errorf("unexpected terminal or repeat: err=%v sends=%d", err, sent.Load())
+	}
+	_ = cli.Close()
+	mediaSQL(t, r.peer, "UPDATE ledger_accounts SET type=? WHERE org_id=? AND type='fixture_missing'", ledger.AccountUserCredit, r.org)
+	inv, turns, acc, key := realtimeKeyResult(t, r)
+	if inv.StatusCode != 503 || inv.FinishReason != "unknown" || inv.ErrorBrief != "billing_unknown" || !inv.CostUSD.IsZero() || !strings.Contains(inv.ResponseContent, `"pending_settlement"`) || !strings.Contains(inv.ResponseContent, `"stage":"account"`) || !strings.Contains(inv.ResponseContent, `"cause":"storage"`) {
+		t.Errorf("missing account classified as %d %s %q", inv.StatusCode, inv.FinishReason, inv.ErrorBrief)
+	}
+	if len(turns) != 1 || turns[0].ErrorFamily != "billing" || turns[0].Terminal != "unknown" || !turns[0].UsagePresent || turns[0].ReleasedUs == 0 {
+		t.Errorf("unexpected attempt state: %+v", turns)
+	}
+	if !key.UsedAmount.IsZero() || !acc.PostedBalance.Equal(decimal.NewFromInt(5000)) || !acc.HeldAmount.IsZero() {
+		t.Errorf("unexpected charge: key=%s ledger=%s held=%s", key.UsedAmount, acc.PostedBalance, acc.HeldAmount)
+	}
+	var count int64
+	if err := r.peer.Table("ledger_holds").Where("ref_id=?", inv.RequestID).Count(&count).Error; err != nil || count != 0 {
+		t.Errorf("pending holds=%d err=%v", count, err)
+	}
+}
+
 func TestM13PendingSettlement(t *testing.T) {
 	r, cli, _ := realtimeKeyRig(t, false)
 	// Force a real PG row lock after the socket has already authenticated.

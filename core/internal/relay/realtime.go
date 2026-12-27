@@ -503,6 +503,20 @@ func (r *Relay) chargeRealtimeTurn(parent context.Context, sess *realtimeSession
 		stage, receipt = "commit", h
 		return nil
 	})
+	if stage == "hold" && errors.Is(err, ledger.ErrInsufficientBalance) {
+		// Opening this session required an existing, funded credit account.
+		// The reservation path may provision a zero row on a cache miss.
+		// Check after rollback, when that provisional row can no longer
+		// disguise a missing account as an ordinary balance shortfall.
+		var credit ledger.Account
+		check := r.DB.WithContext(ctx).Select("id").
+			Where("org_id = ? AND type = ?", sess.orgID, ledger.AccountUserCredit).
+			Take(&credit)
+		if check.Error != nil {
+			ledger.InvalidateOrgMetaCache(r.DB, sess.orgID)
+			stage, err = "account", check.Error
+		}
+	}
 	cause := "storage"
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		cause = "timeout"
