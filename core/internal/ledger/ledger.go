@@ -205,6 +205,7 @@ const (
 
 var (
 	ErrInsufficientBalance = errors.New("ledger: insufficient available balance")
+	ErrAccountBinding      = errors.New("ledger: account binding changed during reservation")
 	ErrHoldNotActive       = errors.New("ledger: hold is not active")
 	ErrCaptureExceedsHold  = errors.New("ledger: capture amount exceeds hold amount")
 	ErrInvalidInput        = errors.New("ledger: invalid input")
@@ -284,10 +285,12 @@ func ensureAccountAt(tx *gorm.DB, orgID uint64, accType string, shard int) (*Acc
 		if created.Error != nil {
 			return nil, created.Error
 		}
-		err = nil
-		if created.RowsAffected == 0 {
-			err = tx.Where("org_id = ? AND type = ? AND shard = ?", orgID, accType, shard).First(acc).Error
+		if created.RowsAffected != 0 {
+			// An enclosing transaction may still roll back the new ID. Only
+			// publish hints on a successful lookup of an existing account.
+			return acc, nil
 		}
+		err = tx.Where("org_id = ? AND type = ? AND shard = ?", orgID, accType, shard).First(acc).Error
 	}
 	if err != nil {
 		return nil, err
@@ -364,7 +367,7 @@ func CreateHoldSharded(tx *gorm.DB, orgID uint64, accType, shardKey string, in H
 		putOrgMetaCached(tx, orgID, accType, n, 0, 0)
 	}
 	if n <= 1 {
-		return reserveOnShard(tx, orgID, accType, 0, n, cachedAcc0, in)
+		return reserveOnShard(tx, orgID, accType, 0, cachedAcc0, in)
 	}
 	for attempt, shard := range shardOrder(shardForKey(shardKey, n), n) {
 		accID := getOrgShardAccountCached(tx, orgID, accType, shard)
@@ -374,13 +377,12 @@ func CreateHoldSharded(tx *gorm.DB, orgID uint64, accType, shardKey string, in H
 				return nil, false, e
 			}
 			accID = acc.ID
-			putOrgMetaCached(tx, orgID, accType, n, shard, accID)
 		}
 		sp := "sp_" + strconv.Itoa(attempt) // 受控字符（绝不拼 shardKey）
 		if e := tx.SavePoint(sp).Error; e != nil {
 			return nil, false, e
 		}
-		h, already, herr := reserveOnShard(tx, orgID, accType, shard, n, accID, in)
+		h, already, herr := reserveOnShard(tx, orgID, accType, shard, accID, in)
 		if herr == nil {
 			return h, already, nil // 成功 或 幂等命中：直接返回，不再换片
 		}
@@ -397,7 +399,7 @@ func CreateHoldSharded(tx *gorm.DB, orgID uint64, accType, shardKey string, in H
 // A cached row can have come from an uncommitted account creation. Treat
 // it as a hint only. A miss must leave no newly inserted hold in this
 // transaction before retrying the authoritative account lookup.
-func reserveOnShard(tx *gorm.DB, orgID uint64, accType string, shard, n int, cachedID uint64, in HoldInput) (*Hold, bool, error) {
+func reserveOnShard(tx *gorm.DB, orgID uint64, accType string, shard int, cachedID uint64, in HoldInput) (*Hold, bool, error) {
 	if cachedID != 0 && !tx.DryRun && (tx.Dialector.Name() == "postgres" || tx.Dialector.Name() == "sqlite") {
 		in.AccountID = cachedID
 		binding := &Account{OrgID: orgID, Type: accType, Shard: shard}
@@ -406,12 +408,21 @@ func reserveOnShard(tx *gorm.DB, orgID uint64, accType string, shard, n int, cac
 			return h, replay, err
 		}
 		InvalidateOrgMetaCache(tx, orgID)
+		// An ID that still exists but no longer authorizes the insert is
+		// not a missing account. Do not provision a new zero balance and
+		// turn an ownership conflict into an insufficient-funds response.
+		err = tx.Select("id").Where("id = ?", cachedID).Take(&Account{}).Error
+		if err == nil {
+			return nil, false, ErrAccountBinding
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, false, err
+		}
 	}
 	acc, err := ensureAccountAt(tx, orgID, accType, shard)
 	if err != nil {
 		return nil, false, err
 	}
-	putOrgMetaCached(tx, orgID, accType, n, shard, acc.ID)
 	in.AccountID = acc.ID
 	return CreateHold(tx, in)
 }

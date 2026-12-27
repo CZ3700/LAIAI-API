@@ -142,7 +142,9 @@ func (s *Service) writeHostedVideo(c *gin.Context, t *Task) {
 	if t.WorkflowVersion == 2 && t.Phase == phaseConfirming {
 		// Redact internal causes (including local rebinding) in this view.
 		out["phase"], out["reason_code"] = phaseConfirming, "acceptance_unknown"
-		if c.Request.Method == http.MethodPost {
+		// Omni has an existing HTTP 200 receipt contract even when a
+		// contradictory create reply cannot establish the remote binding.
+		if c.Request.Method == http.MethodPost && parseTaskRequestMeta(t.RequestMetaJSON).AdapterVersion != omniVideoVersion {
 			status = http.StatusAccepted
 		}
 	}

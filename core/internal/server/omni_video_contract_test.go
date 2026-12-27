@@ -121,7 +121,8 @@ func TestE05VertexOmniReceiptConflicts(t *testing.T) {
 				t.Fatalf("contradictory receipt settled %+v err=%v", state, err)
 			}
 			if tc.create != "" {
-				if state.Phase != "confirming" || state.Confirmation != "unknown" || w.Header().Get("Retry-After") == "" || polls.Load() != 0 {
+				if state.Phase != "confirming" || state.Confirmation != "unknown" || w.Header().Get("Retry-After") == "" || polls.Load() != 0 ||
+					out["phase"] != "confirming" || out["reason_code"] != "acceptance_unknown" {
 					t.Fatalf("ambiguous create bound %+v", state)
 				}
 				return

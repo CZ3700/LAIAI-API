@@ -503,7 +503,9 @@ func (r *Relay) chargeRealtimeTurn(parent context.Context, sess *realtimeSession
 		stage, receipt = "commit", h
 		return nil
 	})
-	if stage == "hold" && errors.Is(err, ledger.ErrInsufficientBalance) {
+	if errors.Is(err, ledger.ErrAccountBinding) {
+		stage = "account"
+	} else if stage == "hold" && errors.Is(err, ledger.ErrInsufficientBalance) {
 		// Opening this session required an existing, funded credit account.
 		// The reservation path may provision a zero row on a cache miss.
 		// Check after rollback, when that provisional row can no longer

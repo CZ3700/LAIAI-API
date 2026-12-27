@@ -143,9 +143,18 @@ func (b *quotaBody) Read(buf []byte) (int, error) {
 }
 
 func TestP04StageOwnership(t *testing.T) {
-	for _, tc := range []string{"limited", "unlimited", "replay", "stale account"} {
+	compareStageOwnership(t, false, "limited", "unlimited", "replay", "stale account")
+}
+
+func TestPGResponseStageOwnership(t *testing.T) {
+	compareStageOwnership(t, true, "stale account")
+}
+
+func compareStageOwnership(t *testing.T, pg bool, cases ...string) {
+	t.Helper()
+	for _, tc := range cases {
 		t.Run(tc, func(t *testing.T) {
-			f, sends := quotaBackgroundFixture(t, false)
+			f, sends := quotaBackgroundFixture(t, pg)
 			if tc != "unlimited" {
 				f.execute(t, "UPDATE api_keys SET quota_limit=100")
 			}
