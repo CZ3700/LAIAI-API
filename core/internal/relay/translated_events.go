@@ -51,8 +51,9 @@ func (s *chunkSink) emit(payload any) {
 func (s *chunkSink) done() { s.write([]byte("data: [DONE]\n\n")) }
 
 type messageBlockState struct {
-	kind string
-	args []byte
+	partial bool
+	kind    string
+	args    []byte
 }
 type messagesProgress struct {
 	started, delta, stopped bool
@@ -141,6 +142,7 @@ func (p *messagesProgress) accept(e *protocolEvent, v *messagesEvent) error {
 			if !strings.HasSuffix(block.kind, "tool_use") || len(v.Delta.PartialJSON) > maxToolArgumentBytes-p.bytes {
 				return errInvalidOutput
 			}
+			block.partial = true
 			p.bytes += len(v.Delta.PartialJSON)
 			block.args = append(block.args, v.Delta.PartialJSON...)
 			if v.Delta.PartialJSON != "" {
@@ -166,8 +168,12 @@ func (p *messagesProgress) accept(e *protocolEvent, v *messagesEvent) error {
 		if block == nil {
 			return errInvalidOutput
 		}
-		if len(block.args) > 0 && !json.Valid(block.args) {
-			return errInvalidOutput
+		if block.partial {
+			// A stream of empty deltas, a scalar or duplicate argument names
+			// cannot stand in for a completed tool input.
+			if _, ok := strictObject(block.args); !ok {
+				return errInvalidOutput
+			}
 		}
 		delete(p.open, v.Index)
 	case "message_delta":

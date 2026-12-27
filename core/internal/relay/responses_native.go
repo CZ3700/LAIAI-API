@@ -101,6 +101,7 @@ func (res *nativeResponse) usage() (usage, error) {
 }
 
 type responseItem struct {
+	Error     json.RawMessage `json:"error"`
 	Role      string          `json:"role"`
 	Kind      string          `json:"type"`
 	ID        string          `json:"id"`
@@ -122,6 +123,9 @@ func (res *nativeResponse) terminalItem(raw json.RawMessage) (responseItem, erro
 	var item responseItem
 	if json.Unmarshal(raw, &item) != nil || item.Kind == "" {
 		return item, errStreamReadFail
+	}
+	if hasResponseError(item.Error) || item.Kind == "error" || item.Kind == "response.failed" || item.Kind == "response.error" {
+		return item, errUpstreamReported
 	}
 	if res.Status == "incomplete" && item.Status == "incomplete" {
 		item.Status = ""
@@ -180,6 +184,7 @@ func (res *nativeResponse) validate(env *protocolEnvelope) error {
 	}
 	seen := map[string]bool{}
 	callIDs := map[string]bool{}
+	recognized := false
 	for _, raw := range res.Output {
 		item, err := res.terminalItem(raw)
 		if err != nil {
@@ -190,7 +195,7 @@ func (res *nativeResponse) validate(env *protocolEnvelope) error {
 		}
 		seen[item.ID] = true
 		switch item.Status {
-		case "failed", "incomplete", "cancelled", "canceled", "in_progress", "queued":
+		case "failed", "error", "incomplete", "cancelled", "canceled", "in_progress", "queued", "searching", "interpreting", "generating":
 			return errStreamReadFail
 		}
 		switch item.Kind {
@@ -200,7 +205,16 @@ func (res *nativeResponse) validate(env *protocolEnvelope) error {
 				return errStreamReadFail
 			}
 			callIDs[item.CallID] = true
+			recognized = true
+		case "reasoning", "compaction", "image_generation_call", "web_search_call", "file_search_call", "computer_call", "code_interpreter_call", "local_shell_call", "shell_call", "apply_patch_call", "mcp_call", "mcp_list_tools", "mcp_approval_request", "tool_search_call", "tool_search_output":
+			// Preserve future extension items next to a recognized output, but
+			// never let an opaque item alone authorize the next stored turn.
+			if item.ID == "" {
+				return errStreamReadFail
+			}
+			recognized = true
 		case "message":
+			recognized = true
 			if _, err := item.messageParts(); err != nil {
 				return err
 			}
@@ -208,6 +222,9 @@ func (res *nativeResponse) validate(env *protocolEnvelope) error {
 	}
 	if res.Status == "incomplete" {
 		return errResponseIncomplete
+	}
+	if !env.prewarm && !recognized {
+		return errStreamReadFail
 	}
 	return nil
 }
@@ -287,6 +304,7 @@ type nativeStream struct {
 	usage             usage
 	sent              int
 	created, terminal bool
+	emitted           bool
 	outcome           error
 	final             *nativeResponse
 	frame             []byte
@@ -470,6 +488,9 @@ func (a *nativeResponsesAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage,
 		}
 		n, err := c.Writer.Write(frame.Bytes())
 		s.sent += n
+		if n > 0 && (s.progress == eventDelta || s.progress == eventTool || kind == "response.output_item.done" || kind == "response.content_part.done" || kind == "response.output_text.done" || kind == "response.refusal.done") {
+			s.emitted = true
+		}
 		if err != nil {
 			return errors.Join(errClientDelivery, err)
 		}
@@ -487,6 +508,9 @@ func (a *nativeResponsesAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage,
 // the stream and leave any response.created registration pending.
 func (a *nativeResponsesAdapter) finishStream(c *gin.Context, s *nativeStream, parseErr error) (usage, int, error) {
 	ctx := c.Request.Context()
+	// Important for billing on failed SSE: IDs, queue notices and the
+	// generated error frame do not constitute model output.
+	s.usage.metadataOnly = !s.emitted
 	if err := ctx.Err(); err != nil {
 		return s.usage, s.sent, err
 	}
@@ -503,6 +527,7 @@ func (a *nativeResponsesAdapter) finishStream(c *gin.Context, s *nativeStream, p
 		}
 		return s.usage, s.sent, parseErr
 	}
+	s.usage.metadataOnly = false
 	s.usage.completed = true
 	n, err := c.Writer.Write(s.frame)
 	s.sent += n

@@ -55,7 +55,7 @@ func countProbeTarget(ch *Channel, p ProtocolProfile, mode string) (*probeTarget
 	if err != nil {
 		return nil, err
 	}
-	return &probeTarget{ch: ch, profile: p, path: "/v1/messages/count_tokens", client: cli}, nil
+	return &probeTarget{ch: ch, profile: p, path: protocolIngressPath(p.Operation, p.Model, p.Version), client: cli}, nil
 }
 
 func (t *probeTarget) checkCount(ctx context.Context, credential string) error {
@@ -126,7 +126,7 @@ func (r *Relay) handleNativeCount(c *gin.Context, op RelayMode, model string) {
 		protocolIngressError(c, 503, "counter configuration unavailable")
 		return
 	}
-	e := &protocolEnvelope{operation: op, policy: policy, orgID: key.OrgID, keyID: key.ID, publicModel: model}
+	e := &protocolEnvelope{inboundPath: c.Request.URL.Path, operation: op, policy: policy, orgID: key.OrgID, keyID: key.ID, publicModel: model}
 	view, _ := r.protocolRoutes(snap, key, model, nil, e)
 	if len(e.decisions) == 0 {
 		protocolIngressError(c, 400, "native token counting unavailable for this model")

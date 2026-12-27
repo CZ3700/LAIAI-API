@@ -190,9 +190,19 @@ func TestP08MessagesInterrupted(t *testing.T) {
 		}
 		send("content_block_stop", `,"index":0`)
 		send("content_block_start", `,"index":1,"content_block":{"type":"tool_use","id":"tool_3","name":"read","input":{}}`)
-		send("content_block_delta", `,"index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file\":"}`)
-		if mode.Load() != 1 {
-			send("content_block_delta", `,"index":1,"delta":{"type":"input_json_delta","partial_json":"\"a\"}"}`)
+		switch mode.Load() {
+		case 5:
+			send("content_block_delta", `,"index":1,"delta":{"type":"input_json_delta","partial_json":"42"}`)
+		case 6:
+			send("content_block_delta", `,"index":1,"delta":{"type":"input_json_delta","partial_json":""}`)
+		case 7:
+			send("content_block_delta", `,"index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\":1,\"command\":2}"}`)
+		default:
+			send("content_block_delta", `,"index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file\":"}`)
+			if mode.Load() != 1 {
+				send("content_block_delta", `,"index":1,"delta":{"type":"input_json_delta","partial_json":"\"a\"}"}`)
+			}
+
 		}
 		send("content_block_stop", `,"index":1`)
 		if mode.Load() == 3 {
@@ -207,7 +217,7 @@ func TestP08MessagesInterrupted(t *testing.T) {
 	vendorChannel(t, s, "anthropic", "claude-a", up.URL+"/v1")
 	m := signedHistory(t)
 	m["stream"] = true
-	for i := range 5 {
+	for i := range 8 {
 		mode.Store(int32(i))
 		w := vendorRequest(t, s, messagesAliases[0], key, m, nil)
 		inv := waitInvocation(t, db, "request_id=?", w.Header().Get("X-Request-Id"))

@@ -298,6 +298,9 @@ func (r *Relay) protocolDecisionFor(ch *Channel, model string, key *identity.API
 		return protocolDecision{level: levelUnsupported, missing: "operation"}
 	}
 	p, configured := lookupProfile(ch, r.ResolveUpstreamModel(ch, model), op)
+	if configured && p.Evidence.Fingerprint != "" && !r.directProtocolTarget(ch, model, p, env.inboundPath) {
+		return protocolDecision{level: levelUnknown, missing: "operation"}
+	}
 	level := p.Features["text"].Level
 	if env.policy.DisableNative && op != ModeChat {
 		configured = false
@@ -339,6 +342,9 @@ func (r *Relay) protocolDecisionFor(ch *Channel, model string, key *identity.API
 		original := p
 		if op == ModeResponsesCompact {
 			original, _ = lookupProfile(ch, env.parent.UpstreamModel, ModeResponses)
+			if !r.directProtocolTarget(ch, model, original, "") {
+				return protocolDecision{level: levelUnsupported, missing: "previous_response_id"}
+			}
 		}
 		if original.Features["store"].Level != levelNative || !slices.Contains(original.StoreOrgs, key.OrgID) || original.Suspended {
 			return protocolDecision{level: levelUnsupported, missing: "previous_response_id"}

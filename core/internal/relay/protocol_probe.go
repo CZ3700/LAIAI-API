@@ -134,7 +134,7 @@ func (r *Relay) ProbeChannelProtocol(ctx context.Context, id uint64, request Pro
 	if err != nil {
 		return ProtocolEvidence{}, err
 	}
-	if rule, err := r.resolveForwardRuleForChannel(ctx, ch, request.Model, inferInboundCategory(target.path), target.path); err != nil || rule != nil || usesExtension(ch) {
+	if !r.directProtocolTarget(ch, request.Model, p, target.path) {
 		return ProtocolEvidence{}, ErrProbeTarget
 	}
 	accounts := activeProtocolAccounts(ch)
@@ -170,7 +170,7 @@ func (r *Relay) ProbeChannelProtocol(ctx context.Context, id uint64, request Pro
 			return ErrProbeChanged
 		}
 		current, err := request.endpoint(tx, id)
-		if err != nil || verified.fingerprint(current) != verified.Evidence.Fingerprint {
+		if err != nil || !r.directProtocolTarget(current, request.Model, p, target.path) || verified.fingerprint(current) != verified.Evidence.Fingerprint {
 			return ErrProbeChanged
 		}
 		cfg, err := mergeProtocolProfile(locked.ConfigJSON, verified)
