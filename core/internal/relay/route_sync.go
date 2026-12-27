@@ -92,12 +92,30 @@ func (r *Relay) checkViewAccess(ctx context.Context, key *identity.APIKey, view 
 }
 
 func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Channel, budget *retryBudget, wire *wireWriter, req *http.Request) (bool, bool) {
+	permit, status, err := r.AdmitTarget(ctx, ch)
+	if err != nil || permit == nil {
+		budget.status = http.StatusServiceUnavailable
+		if status.Remaining > 0 {
+			until := time.Now().Add(time.Duration(status.Remaining) * time.Second)
+			if budget.waitUntil.IsZero() || until.Before(budget.waitUntil) {
+				budget.waitUntil = until
+			}
+		}
+		return false, err == nil
+	}
 	if err := r.CheckDispatch(ctx, key, ch); err != nil {
+		permit.Finish(CircuitCanceled)
 		budget.status = http.StatusServiceUnavailable
 		budget.again = false
 		return false, false
 	}
-	return budget.take(ctx, r, wire, req)
+	allowed, skip := budget.take(ctx, r, wire, req)
+	if !allowed {
+		permit.Finish(CircuitCanceled)
+	} else {
+		budget.circuit = permit
+	}
+	return allowed, skip
 }
 
 // Publish the newest watermark in a locked batch. A crash after publication

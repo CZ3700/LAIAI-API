@@ -94,9 +94,8 @@ func TestAffinityPickBYOKAndEviction(t *testing.T) {
 
 	now := time.Now
 	r := &Relay{
-		Now:           now,
-		Log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
-		breakerStates: map[uint64]*breakerState{},
+		Now: now,
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	r.aff.init(now)
 
@@ -146,7 +145,11 @@ func TestAffinityPickBYOKAndEviction(t *testing.T) {
 	// Evict via breaker opening or disableChannel helper also clears local entries.
 	r.aff.bind(ctx, affKey, ch2.ID)
 	for range breakerThreshold {
-		r.breakerNote(ch2.ID, false)
+		permit, _, err := r.AdmitTarget(ctx, &ch2)
+		if err != nil || permit == nil {
+			t.Fatalf("premature circuit denial %v", err)
+		}
+		permit.Finish(CircuitFailure)
 	}
 	if got, found := r.aff.get(ctx, affKey); found || got != 0 {
 		t.Fatalf("after breaker tripped, got=%d found=%v, want evicted", got, found)

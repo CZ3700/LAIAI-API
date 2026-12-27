@@ -81,6 +81,7 @@ func (c redisTPMCounter) reconcile(ctx context.Context, key string, delta int64,
 // UseRedisRateLimiter 接入 Redis 跨实例限流（cmd/core 在 LAIAI_REDIS_ADDR 配置时调用）。
 func (r *Relay) UseRedisRateLimiter(cli *redis.Client) {
 	if cli != nil {
+		r.circuits.redis = cli
 		r.rate = redisRateCounter{cli: cli}
 		r.tpm = redisTPMCounter{cli: cli}
 		r.aff.useRedis(cli)

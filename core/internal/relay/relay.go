@@ -56,6 +56,7 @@ const (
 var StreamDisconnectGrace = 3 * time.Second
 
 type Relay struct {
+	circuits      circuitStore
 	retries       retryPool
 	dispatchLimit int
 
@@ -89,11 +90,6 @@ type Relay struct {
 	streamMaxDuration           time.Duration
 	upstreamFirstByteTimeout    time.Duration
 	streamChunkIdleTimeout      time.Duration
-
-	// 渠道熔断器（内存态，breaker.go）：连续 5xx/不可达 → 选路硬摘除 + 半开探活自愈。
-	// 重启清零（乐观），与健康分同哲学；语义见 breaker.go 文件头。
-	breakerMu     sync.Mutex
-	breakerStates map[uint64]*breakerState
 
 	// 渠道禁用建议（B-2，内存 set 追踪"当前有建议"的渠道，避免健康渠道每次成功都多余 UPDATE）。
 	// 硬故障→记建议（落库+入 set），成功→清建议（出 set+清库）。不自动禁用，运营手动决定。
@@ -277,7 +273,6 @@ func New(db *gorm.DB, kr *crypto.Keyring, rec *invocation.Recorder, log *slog.Lo
 		Now:           now,
 		failCounts:    map[uint64]int{},
 		keyFailCounts: map[uint64]int{},
-		breakerStates: map[uint64]*breakerState{},
 		suggested:     map[uint64]bool{},
 		rateWindows:   map[string]*rateWindow{},
 		tpmWindows:    map[string]*tpmWindow{},
@@ -1370,7 +1365,6 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 
 	// 路由快照取一次（8s 缓存），3 次重试复用同一份；exclude 走内存（WS-2 #1 读瓶颈消除）。
 	routeSnap, snapErr := r.requestRoute(c.Request.Context())
-	breaker := r.newBreakerPicker() // 熔断闸（breaker.go）：open 渠道硬摘除；全被挡则降级放行
 	origReqCtx := c.Request.Context()
 	affKey := computeAffinityKey(sessionID, key.ID, model, req)
 	var stickyID uint64
@@ -1399,13 +1393,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		var pickErr error
 		ch, pickErr = cursor.next(origReqCtx)
 		if pickErr != nil {
-			if !breaker.reopen(exclude) {
-				break // 无渠道可用：落到循环后的失败处理
-			}
-			ch, pickErr = cursor.next(origReqCtx)
-			if pickErr != nil {
-				break
-			}
+			break
 		}
 		total := max(upstreamTimeout, ch.EffectiveFirstByteTimeout(0))
 		if stream {
@@ -1420,9 +1408,6 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 				lastStatus = http.StatusGatewayTimeout
 			}
 			break
-		}
-		if !breaker.admit(ch.ID, exclude) {
-			continue
 		}
 		slotRelease, slotOK := r.tryAcquireChannelSlot(ch)
 		if !slotOK {
@@ -1570,6 +1555,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			break
 		}
 		inv.Attempts = budget.calls
+		defer budget.circuit.Finish(CircuitCanceled)
 		payload.retainUpload(upReq)
 		var sent bool
 		resp, sent, err = sendOnce(r.clientFor(ch), upReq)
@@ -1599,8 +1585,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 				return chatDone
 			}
 			r.Log.Warn("upstream unreachable", "channel", ch.ID, "attempt", inv.Attempts, "sent", sent)
-			r.observe(ch.ID, false)     // 健康分：网络不可达 = 渠道可靠性失败
-			r.breakerNote(ch.ID, false) // 熔断：不可达计一次
+			r.observe(ch.ID, false)               // 健康分：网络不可达 = 渠道可靠性失败
+			budget.circuit.Finish(CircuitFailure) // 熔断：不可达计一次
 			r.aff.evictChannel(context.Background(), ch.ID)
 			cursor.fail(ch, 0, false)
 			budget.transportFailure(sent)
@@ -1624,7 +1610,10 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 		errBody, truncated := readRejection(resp, cancelRejection)
 		activeCancelNonStream = func() {}
-		r.breakerNote(ch.ID, resp.StatusCode < 500) // 熔断口径：仅 5xx 计失败（<500=渠道活着）
+		budget.circuit.Rejected(resp.StatusCode)
+		if resp.StatusCode == 404 {
+			r.markModelForProbe(origReqCtx, ch, model)
+		}
 		disp := classifyUpstreamError(ch.Provider, resp.StatusCode, errBody)
 		inv.UpstreamErrorCode = upstreamErrorCode(disp.Reason, errBody)
 		if truncated {
@@ -1713,7 +1702,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		r.Log.Warn("upstream returned non-LLM content-type, rejecting",
 			"channel", ch.ID, "content_type", resp.Header.Get("Content-Type"))
 		r.observe(ch.ID, false)
-		r.breakerNote(ch.ID, false)
+		budget.circuit.Finish(CircuitFailure)
 		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream returned invalid response type")
 		relayErr(c, http.StatusBadGateway, "upstream returned an invalid response (check channel base_url)")
 		return chatDone
@@ -1813,7 +1802,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		code := upstreamFailureStatus(streamErr)
 		r.release(hold.ID)
 		r.observe(ch.ID, false)
-		r.breakerNote(ch.ID, false)
+		budget.circuit.Finish(CircuitFailure)
 		r.aff.evictChannel(context.Background(), ch.ID)
 		c.Header("Content-Type", "application/json")
 		msg := "upstream did not return a valid response"
@@ -1836,7 +1825,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	if result.healthy() {
 		r.enableChannelIfDisabled(ch)
 		r.resetKeyFailures(credID)
-		r.breakerNote(ch.ID, true)
+		budget.circuit.Finish(CircuitSuccess)
 		if inv.FRTMs > 0 {
 			r.observeFRT(ch.ID, float64(inv.FRTMs))
 		}
@@ -1845,7 +1834,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 	} else if result.terminal != "unknown" {
 		r.observe(ch.ID, false)
-		r.breakerNote(ch.ID, false)
+		budget.circuit.Finish(CircuitFailure)
 		r.aff.evictChannel(context.Background(), ch.ID)
 	}
 	if errors.Is(streamErr, errResponseIncomplete) {

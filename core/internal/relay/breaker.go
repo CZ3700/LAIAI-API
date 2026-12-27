@@ -1,22 +1,14 @@
 package relay
 
-// 渠道熔断器（顶级审计修 2026-07 排名 2）：连续可靠性失败（网络不可达/5xx）达阈值 →
-// 熔断 open，选路硬摘除（此前只有健康分降权 floor 0.1，死渠道长期仍吃 ~10% 流量、
-// 每请求先在它身上烧一次重试）。冷却期满转半开：放行**一个**真实请求探活——成功即闭合
-// 恢复全量，失败重新 open。与 auto-disable（运营开关，鉴权/配额类硬故障禁 key/渠道，
-// 默认关=人工管理）职责互补：熔断是**自愈的临时**摘除，不落库、重启清零，不违背
-// "渠道由人工管理"的运营约定。
-//
-// 降级保证：若某模型的全部候选渠道都被熔断挡住，选路会清除熔断排除并绕过熔断继续
-// （breakerPicker.reopen）——熔断绝不把可用性降到比无熔断更差。
-//
-// 判定口径（与审计一致，只认渠道自身可靠性）：
-//   - 失败：网络不可达（Do 错误，含客户端超时）、上游 5xx（含 529/overloaded）
-//   - 成功：收到任何 <500 的上游响应（400/401/429 说明渠道活着，是分类器的事）
-
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"sync"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -25,104 +17,305 @@ const (
 	breakerProbeExpiry = 60 * time.Second // 半开探活无结果视为丢失，允许再探（防探活名额泄漏）
 )
 
-type breakerState struct {
-	fails     int       // 连续可靠性失败计数（closed 态累加）
-	openUntil time.Time // 零值=closed；未来=open；过去=可转半开
-	probing   bool      // 半开探活名额已被占用
-	probeAt   time.Time // 探活认领时间（超 breakerProbeExpiry 视为丢失）
+// The epoch fences in-flight results. Revision also changes on intermediate
+// failures and probe claims so a stale operator action cannot clear them.
+type circuitRecord struct {
+	Epoch      uint64 `json:"epoch"`
+	Revision   uint64 `json:"revision"`
+	Failures   int    `json:"failures"`
+	Until      int64  `json:"until"`
+	LeaseUntil int64  `json:"lease_until"`
+	Lease      string `json:"lease"`
 }
 
-// breakerAllow：选路前询问渠道是否放行。closed → true；open 冷却中 → false；
-// 冷却期满 → 认领半开探活名额（同一时刻只放一个），已被认领 → false。
-func (r *Relay) breakerAllow(channelID uint64) bool {
-	now := r.Now()
-	r.breakerMu.Lock()
-	defer r.breakerMu.Unlock()
-	st, ok := r.breakerStates[channelID]
-	if !ok || st.openUntil.IsZero() {
-		return true // closed（或从未失败）
-	}
-	if now.Before(st.openUntil) {
-		return false // open 冷却中
-	}
-	// 半开：认领探活名额
-	if st.probing && now.Sub(st.probeAt) < breakerProbeExpiry {
-		return false // 名额已被在途探活占用
-	}
-	st.probing, st.probeAt = true, now
-	return true
+type CircuitStatus struct {
+	ConfigID   uint64    `json:"config_id"`
+	Melted     bool      `json:"is_melted"`
+	Demoted    bool      `json:"is_demoted"`
+	Remaining  int       `json:"remaining_seconds"`
+	Failures   int       `json:"consecutive_failures"`
+	Revision   uint64    `json:"revision"`
+	ObservedAt time.Time `json:"observed_at"`
+	Source     string    `json:"source"`
+	Probing    bool      `json:"probing"`
 }
 
-// breakerNote：喂一次结果。ok=true（收到 <500 响应）→ 闭合清零；
-// ok=false（不可达/5xx）→ 计数，达阈值或半开探活失败 → open 进入/重回冷却。
-func (r *Relay) breakerNote(channelID uint64, ok bool) {
-	now := r.Now()
-	evict := false
-	r.breakerMu.Lock()
-	if r.breakerStates == nil {
-		r.breakerStates = map[uint64]*breakerState{} // 懒初始化（兼容不经 New 构造的测试实例）
+type circuitStore struct {
+	pending map[string]time.Time
+	redis   *redis.Client
+	clock   func() time.Time // deterministic tests; production uses the coordinator's clock
+	mu      sync.Mutex
+	local   map[string]circuitRecord
+}
+
+var (
+	ErrCircuitConflict = errors.New("circuit revision changed")
+	ErrCircuitUnknown  = errors.New("circuit state unavailable")
+	errCircuitOpen     = errors.New("circuit open")
+)
+
+type CircuitOutcome uint8
+
+const (
+	CircuitCanceled CircuitOutcome = iota
+	CircuitSuccess
+	CircuitFailure
+)
+
+type CircuitPermit struct {
+	r         *Relay
+	channelID uint64
+	key       string
+	config    uint64
+	epoch     uint64
+	lease     string
+	once      sync.Once
+}
+
+func circuitTarget(ch *Channel) (string, uint64) {
+	id := ch.SelectedConfigID
+	if id == 0 && ch.RawProviderType != "high_availability_group" {
+		id = ch.PresetID
 	}
-	if ok {
-		delete(r.breakerStates, channelID) // 任何一次成功 → 全清（closed）
-		r.breakerMu.Unlock()
+	if id != 0 {
+		return "laiai:circuit:v2:cfg:" + strconv.FormatUint(id, 10), id
+	}
+	return "laiai:circuit:v2:ch:" + strconv.FormatUint(ch.ID, 10), 0
+}
+
+func statusOf(state circuitRecord, cfg uint64, source string, now time.Time) CircuitStatus {
+	ms := now.UnixMilli()
+	until := max(state.Until, state.LeaseUntil)
+	return CircuitStatus{ConfigID: cfg, Source: source, ObservedAt: now.UTC(), Failures: state.Failures, Revision: state.Revision,
+		Melted: state.Until != 0, Demoted: state.Failures > 0, Remaining: int(max(int64(0), until-ms+999) / 1000), Probing: state.LeaseUntil > ms}
+}
+
+// A healthy, closed circuit is a read-only fast path. The compare-and-set
+// encompasses the entire record (including epoch), not just the failure
+// counter. Admission and administrative reset linearize at the same key.
+var circuitWrite = redis.NewScript(`
+local current = redis.call('GET',KEYS[1]) or ''
+if current~=ARGV[1] then return 0 end
+redis.call('SET',KEYS[1],ARGV[2],'EX',ARGV[3])
+return 1`)
+
+func (s *circuitStore) change(ctx context.Context, key string, cfg uint64, edit func(*circuitRecord, time.Time) error) (CircuitStatus, error) {
+	unavailable := CircuitStatus{Source: "unknown", ConfigID: cfg, ObservedAt: time.Now().UTC()}
+	if ctx.Err() != nil {
+		return unavailable, ErrCircuitUnknown
+	}
+	if s.redis == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		now := time.Now()
+		if s.clock != nil {
+			now = s.clock()
+		}
+		record := s.local[key]
+		prev := record
+		err := edit(&record, now)
+		if err == nil && record != prev {
+			record.Revision++
+			if s.local == nil {
+				s.local = map[string]circuitRecord{}
+			}
+			s.local[key] = record
+		}
+		return statusOf(record, cfg, "local", now), err
+	}
+	// The normal path needs one round trip. Read clock and state together,
+	// minimizing skew when one of the relay hosts has a bad wall clock.
+	for range 12 {
+		var raw *redis.StringCmd
+		var instant *redis.TimeCmd
+		_, err := s.redis.Pipelined(ctx, func(p redis.Pipeliner) error {
+			raw = p.Get(ctx, key)
+			instant = p.Time(ctx)
+			return nil
+		})
+		if err != nil && !errors.Is(err, redis.Nil) || instant.Err() != nil {
+			return unavailable, ErrCircuitUnknown
+		}
+		now := instant.Val()
+		if s.clock != nil {
+			now = s.clock()
+		}
+		var record circuitRecord
+		if raw.Err() == nil {
+			if json.Unmarshal([]byte(raw.Val()), &record) != nil || record.Revision == 0 || record.Failures < 0 {
+				return unavailable, ErrCircuitUnknown
+			}
+		} else if !errors.Is(raw.Err(), redis.Nil) {
+			return unavailable, ErrCircuitUnknown
+		}
+		prev := record
+		if err := edit(&record, now); err != nil {
+			return statusOf(prev, cfg, "redis", now), err
+		}
+		if record == prev {
+			return statusOf(record, cfg, "redis", now), nil
+		}
+		record.Revision++
+		body, _ := json.Marshal(record)
+		ok, err := circuitWrite.Run(ctx, s.redis, []string{key}, raw.Val(), body, 7*86400).Int()
+		if err != nil {
+			return unavailable, ErrCircuitUnknown
+		}
+		if ok == 1 {
+			// Retain the last negative observation for diagnosis. No relay
+			// may independently probe using local state during a partition.
+			s.mu.Lock()
+			if s.local == nil {
+				s.local = map[string]circuitRecord{}
+			}
+			if prev := s.local[key]; prev.Revision < record.Revision {
+				s.local[key] = record
+			}
+			s.mu.Unlock()
+			return statusOf(record, cfg, "redis", now), nil
+		}
+	}
+	return unavailable, ErrCircuitUnknown
+}
+
+func (r *Relay) AdmitTarget(ctx context.Context, ch *Channel) (*CircuitPermit, CircuitStatus, error) {
+	if ch == nil || ch.ID == 0 {
+		return nil, CircuitStatus{Source: "unknown"}, ErrCircuitUnknown
+	}
+	key, cfg := circuitTarget(ch)
+	permit := &CircuitPermit{r: r, key: key, channelID: ch.ID, config: cfg}
+	status, err := r.circuits.change(ctx, key, cfg, func(rec *circuitRecord, now time.Time) error {
+		permit.epoch, permit.lease = rec.Epoch, ""
+		if rec.Until == 0 {
+			return nil
+		}
+		if rec.Until > now.UnixMilli() || rec.LeaseUntil > now.UnixMilli() {
+			return errCircuitOpen
+		}
+		permit.lease = newRequestID()
+		rec.Lease, rec.LeaseUntil = permit.lease, now.Add(breakerProbeExpiry).UnixMilli()
+		return nil
+	})
+	if errors.Is(err, errCircuitOpen) {
+		return nil, status, nil
+	}
+	if err != nil {
+		return nil, status, err
+	}
+	return permit, status, nil
+}
+
+func (p *CircuitPermit) Finish(outcome CircuitOutcome) {
+	if p == nil {
 		return
 	}
-	st := r.breakerStates[channelID]
-	if st == nil {
-		st = &breakerState{}
-		r.breakerStates[channelID] = st
+	p.once.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+		defer cancel()
+		status, err := p.r.circuits.change(ctx, p.key, p.config, func(rec *circuitRecord, now time.Time) error {
+			if rec.Epoch != p.epoch || rec.Lease != p.lease || p.lease != "" && now.UnixMilli() >= rec.LeaseUntil {
+				return nil
+			}
+			rec.Lease, rec.LeaseUntil = "", 0
+			switch outcome {
+			case CircuitSuccess:
+				if rec.Until != 0 {
+					rec.Epoch++
+				}
+				rec.Until, rec.Failures = 0, 0
+			case CircuitFailure:
+				rec.Failures++
+				if rec.Failures >= breakerThreshold || rec.Until != 0 {
+					rec.Epoch++
+					rec.Until = now.Add(breakerCooldown).UnixMilli()
+				}
+			}
+			return nil
+		})
+		if err != nil && p.r.Log != nil {
+			p.r.Log.Warn("target circuit update unavailable", "channel", p.channelID, "config", p.config)
+		}
+		if status.Melted && outcome == CircuitFailure {
+			p.r.aff.evictChannel(ctx, p.channelID)
+		}
+	})
+}
+
+func (r *Relay) ReadCircuit(ctx context.Context, ch *Channel) (CircuitStatus, error) {
+	key, cfg := circuitTarget(ch)
+	return r.circuits.change(ctx, key, cfg, func(*circuitRecord, time.Time) error { return nil })
+}
+
+func (r *Relay) ResetCircuit(ctx context.Context, ch *Channel, expected uint64) (CircuitStatus, int, error) {
+	key, cfg := circuitTarget(ch)
+	count := 0
+	state, err := r.circuits.change(ctx, key, cfg, func(rec *circuitRecord, _ time.Time) error {
+		if rec.Revision != expected {
+			return ErrCircuitConflict
+		}
+		if rec.Failures > 0 || rec.Until != 0 {
+			count = 1
+		}
+		*rec = circuitRecord{Epoch: rec.Epoch + 1, Revision: rec.Revision}
+		return nil
+	})
+	if err != nil {
+		return state, 0, err
 	}
-	if !st.openUntil.IsZero() && !now.Before(st.openUntil.Add(-breakerCooldown)) {
-		// open/半开期间的失败（探活失败或残余在途请求失败）→ 重回冷却
-		st.openUntil, st.probing = now.Add(breakerCooldown), false
-		r.breakerMu.Unlock()
-		r.aff.evictChannel(context.Background(), channelID)
+	return state, count, nil
+}
+
+// ReadCircuits pipelines independent target keys, including keys on different
+// Redis slots. A failed read is an explicit unknown state, never green.
+func (r *Relay) ReadCircuits(ctx context.Context, targets []Channel) ([]CircuitStatus, error) {
+	result := make([]CircuitStatus, len(targets))
+	if r.circuits.redis == nil {
+		for i := range targets {
+			status, err := r.ReadCircuit(ctx, &targets[i])
+			if err != nil {
+				return nil, err
+			}
+			result[i] = status
+		}
+		return result, nil
+	}
+	keys := map[string]*redis.StringCmd{}
+	var clock *redis.TimeCmd
+	_, err := r.circuits.redis.Pipelined(ctx, func(p redis.Pipeliner) error {
+		for i := range targets {
+			key, _ := circuitTarget(&targets[i])
+			if keys[key] == nil {
+				keys[key] = p.Get(ctx, key)
+			}
+		}
+		clock = p.Time(ctx)
+		return nil
+	})
+	if err != nil && !errors.Is(err, redis.Nil) || clock.Err() != nil {
+		return nil, ErrCircuitUnknown
+	}
+	for i := range targets {
+		key, cfg := circuitTarget(&targets[i])
+		raw := keys[key]
+		var rec circuitRecord
+		if raw.Err() == nil {
+			if json.Unmarshal([]byte(raw.Val()), &rec) != nil || rec.Revision == 0 || rec.Failures < 0 {
+				return nil, ErrCircuitUnknown
+			}
+		} else if !errors.Is(raw.Err(), redis.Nil) {
+			return nil, ErrCircuitUnknown
+		}
+		result[i] = statusOf(rec, cfg, "redis", clock.Val())
+	}
+	return result, nil
+}
+
+// A user rejection or a credential / model-specific fault cannot reset
+// another request's target failure streak or count as a successful probe.
+func (p *CircuitPermit) Rejected(status int) {
+	if status >= 500 && status < 600 {
+		p.Finish(CircuitFailure)
 		return
 	}
-	st.fails++
-	if st.fails >= breakerThreshold {
-		st.openUntil, st.probing = now.Add(breakerCooldown), false
-		evict = true
-	}
-	r.breakerMu.Unlock()
-	if evict {
-		r.aff.evictChannel(context.Background(), channelID)
-	}
-}
-
-// breakerPicker：换渠道重试循环里的熔断闸封装（chat 主循环与 forwardWithFailover 共用）。
-// admit 拒绝时把渠道记入 exclude（调用方 attempt-- 后 continue，不烧重试预算）；
-// 当 pick 因排除耗尽失败且确有渠道是被熔断挡住的，reopen 清除这些排除并转入 bypass
-// （之后 admit 恒放行）——见文件头"降级保证"。
-type breakerPicker struct {
-	r       *Relay
-	bypass  bool
-	skipped []uint64
-}
-
-func (r *Relay) newBreakerPicker() *breakerPicker { return &breakerPicker{r: r} }
-
-// admit：ch 放行返回 true；被熔断挡住则记入 exclude 并返回 false。
-func (p *breakerPicker) admit(channelID uint64, exclude map[uint64]bool) bool {
-	if p.bypass || p.r.breakerAllow(channelID) {
-		return true
-	}
-	exclude[channelID] = true
-	p.skipped = append(p.skipped, channelID)
-	return false
-}
-
-// reopen：pick 失败时的降级出口。曾有渠道被熔断挡住 → 清除它们的排除、转 bypass，
-// 返回 true（调用方重试一次 pick）；否则 false（真的无渠道）。
-func (p *breakerPicker) reopen(exclude map[uint64]bool) bool {
-	if len(p.skipped) == 0 {
-		return false
-	}
-	for _, id := range p.skipped {
-		delete(exclude, id)
-	}
-	p.skipped = nil
-	p.bypass = true
-	p.r.Log.Warn("all candidate channels circuit-open — bypassing breaker (degraded)")
-	return true
+	p.Finish(CircuitCanceled)
 }

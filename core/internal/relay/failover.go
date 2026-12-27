@@ -52,7 +52,6 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 	effects := o.modality != "embeddings" && o.modality != "rerank"
 
 	snap, snapErr := r.requestRoute(c.Request.Context()) // 取一次预编译路由快照，maxAttempts 次重试复用（WS-2）
-	breaker := r.newBreakerPicker()                      // 熔断闸（breaker.go）：与 chat 主循环同款
 	cursor := newRouteCursor(r, o.key, snap, o.model, exclude, failedSubs, o.policy, nil, 0)
 	// Admission skips are bounded by unique candidates, independent of the
 	// transport retry budget. Reselect only from this frozen request view.
@@ -63,22 +62,13 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		}
 		ch, pickErr := cursor.next(ctx)
 		if pickErr != nil {
-			if !breaker.reopen(exclude) {
-				break
-			}
-			ch, pickErr = cursor.next(ctx)
-			if pickErr != nil {
-				break
-			}
+			break
 		}
 		if !budget.prepare(ctx, wire) {
 			if lastStatus == 0 {
 				lastStatus = http.StatusGatewayTimeout
 			}
 			break
-		}
-		if !breaker.admit(ch.ID, exclude) {
-			continue
 		}
 		inv.ChannelID, inv.Provider = ch.ID, ch.Provider
 		inv.ChannelConfigID = ch.SelectedConfigID
@@ -133,13 +123,14 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			attCancel()
 			// 下游 ctx 取消（客户端断连）不是渠道故障，不喂健康分/熔断并终止（对抗 review 修，同 chat 主循环）
 			if c.Request.Context().Err() != nil {
+				budget.circuit.Finish(CircuitCanceled)
 				r.release(o.hold.ID)
 				finish(invocation.StatusUpstreamError, 499, "client disconnected")
 				return nil, nil, true
 			}
 			r.Log.Warn(o.logLabel+" upstream unreachable", "channel", ch.ID, "sent", sent)
-			r.observe(ch.ID, false)     // 健康分：网络不可达
-			r.breakerNote(ch.ID, false) // 熔断：不可达计一次
+			r.observe(ch.ID, false)               // 健康分：网络不可达
+			budget.circuit.Finish(CircuitFailure) // 熔断：不可达计一次
 			cursor.fail(ch, 0, false)
 			budget.transportFailure(sent)
 			lastStatus = budget.status
@@ -150,13 +141,16 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			continue
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			c.Set(forwardKey, &forwardAttempt{ch: ch, credID: credID, wire: wire})
+			c.Set(forwardKey, &forwardAttempt{ch: ch, credID: credID, wire: wire, circuit: budget.circuit})
 			inv.UpstreamErrorCode = "" // 成功清前次失败尝试的错误码（对抗 review，同 chat 主循环）
 			resp.Body = wrapBodyCancel(resp.Body, attCancel)
 			return resp, ch, false // 成功：winCh=ch，hold 留给调用方 settle
 		}
 		errBody, truncated := readRejection(resp, attCancel)
-		r.breakerNote(ch.ID, resp.StatusCode < 500) // 熔断口径：仅 5xx 计失败
+		budget.circuit.Rejected(resp.StatusCode)
+		if resp.StatusCode == 404 {
+			r.markModelForProbe(ctx, ch, o.model)
+		}
 		disp := classifyUpstreamError(ch.Provider, resp.StatusCode, errBody)
 		inv.UpstreamErrorCode = upstreamErrorCode(disp.Reason, errBody) // 排障闭环（0045）
 		if truncated {
@@ -199,10 +193,11 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 const forwardKey = "relay.forward"
 
 type forwardAttempt struct {
-	ch     *Channel
-	credID uint64
-	wire   *wireWriter
-	done   bool
+	circuit *CircuitPermit
+	ch      *Channel
+	credID  uint64
+	wire    *wireWriter
+	done    bool
 }
 
 // The caller validates the actual modality response, after the headers.
@@ -218,6 +213,10 @@ func (r *Relay) finishForward(c *gin.Context, inv *invocation.Invocation, status
 	}
 	a.done = true
 	a.wire.idle()
+	defer a.circuit.Finish(CircuitCanceled)
+	if inv != nil && (inv.UpstreamErrorCode == "image_refused" || inv.UpstreamErrorCode == "image_pending") {
+		return
+	}
 	var err error
 	if status != invocation.StatusSuccess {
 		err = errInvalidOutput
@@ -229,12 +228,12 @@ func (r *Relay) finishForward(c *gin.Context, inv *invocation.Invocation, status
 	if result.healthy() {
 		r.enableChannelIfDisabled(a.ch)
 		r.resetKeyFailures(a.credID)
-		r.breakerNote(a.ch.ID, true)
+		a.circuit.Finish(CircuitSuccess)
 		if inv.FRTMs > 0 {
 			r.observeFRT(a.ch.ID, float64(inv.FRTMs))
 		}
 	} else if result.terminal != "unknown" {
 		r.observe(a.ch.ID, false)
-		r.breakerNote(a.ch.ID, false)
+		a.circuit.Finish(CircuitFailure)
 	}
 }

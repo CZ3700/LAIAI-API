@@ -856,18 +856,6 @@ func (s *Server) v1DeleteChannel(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"deleted": id})
 }
 
-func (s *Server) v1ChannelMeltdownStatus(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{"melted": false, "cooldown_remaining_sec": 0, "consecutive_failures": 0})
-}
-
-func (s *Server) v1ChannelMeltdownReset(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{"reset": true, "melted": false})
-}
-
-func (s *Server) v1ChannelQuotaReset(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{"reset": true})
-}
-
 func mapTkeProviderToRelay(p string) string {
 	switch strings.ToLower(strings.TrimSpace(p)) {
 	case "", "兼容", "custom", "high_availability_group":
@@ -1615,15 +1603,6 @@ func (s *Server) upsertRawSetting(name, val string) error {
 		s.invalidateSettingsCache()
 	}
 	return err
-}
-
-func (s *Server) v1ChannelConfigQuotaReset(c *gin.Context) {
-	id, ok := parseUintIDParam(c, "id")
-	if !ok {
-		return
-	}
-	s.writeAudit(c, "v1_channel_config_quota_reset", strconv.FormatUint(id, 10), "reset channel config quota")
-	c.JSON(http.StatusOK, gin.H{"ok": true, "id": id})
 }
 
 func (s *Server) v1SimulateChannelBilling(c *gin.Context) {

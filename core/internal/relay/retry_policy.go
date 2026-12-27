@@ -56,6 +56,7 @@ func policyReplay(status int, code string, sent, effects, retryable bool) bool {
 // retryBudget is owned by one logical request, including every model in the
 // fallback chain. Local admission failures never spend transport attempts.
 type retryBudget struct {
+	circuit      *CircuitPermit
 	deadline     time.Time
 	calls, limit int
 	status       int
@@ -186,7 +187,7 @@ func (b *retryBudget) transportFailure(sent bool) {
 }
 
 func (b *retryBudget) applyWait(h http.Header) {
-	if b.status == http.StatusTooManyRequests && !b.waitUntil.IsZero() {
+	if (b.status == http.StatusTooManyRequests || b.status == http.StatusServiceUnavailable) && !b.waitUntil.IsZero() {
 		h.Set("Retry-After", strconv.Itoa(max(1, int((time.Until(b.waitUntil)+time.Second-1)/time.Second))))
 	}
 }
