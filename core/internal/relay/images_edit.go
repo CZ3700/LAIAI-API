@@ -119,7 +119,11 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	if suffix == "variations" {
 		hoMode = ModeImagesVariations
 	}
-	demand := modeDemand{model: model, mode: hoMode}
+	hosted, valid := r.hostedImage(c, model, body, n)
+	if !valid {
+		return
+	}
+	demand := modeDemand{model: model, mode: hoMode, image: hosted}
 	if isJSONEdit && suffix == "variations" {
 		format := imageOption(rawMap, "response_format")
 		if format == "" {
@@ -152,6 +156,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		inv.ForwardRuleEID = peekFwd.EID
 	}
 
+	pricingMap := hosted.pricingInput(rawMap)
 	groupRatio := r.prepareGroupRatio(c.Request.Context(), view, key, inv, model)
 	timeMult := decimal.NewFromInt(1)
 	var price *ModelPrice
@@ -159,7 +164,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	if bRule != nil {
 		timeMult = pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
 		inv.BillingRulePID = bRule.PID
-		holdAmount = computeImageRuleHold(binding, bRule, rawMap, int64(n), groupRatio, timeMult)
+		holdAmount = computeImageRuleHold(binding, bRule, pricingMap, int64(n), groupRatio, timeMult)
 	} else {
 		var perr error
 		price, perr = r.routePrice(c.Request.Context(), model)
@@ -207,11 +212,27 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		}
 	}()
 
+	captureUpstream := func(req *http.Request) {
+		if !logContentEnabled || req == nil {
+			return
+		}
+		if isJSONEdit {
+			capturedUpstreamReqContent = snapshotUpstreamRequestBody(req)
+		} else {
+			capturedUpstreamReqContent = capturedReqContent
+		}
+	}
+
 	// 换渠道重试（Adapter contract v2 第二期：统一 forwardWithFailover）
 	build := func(ctx context.Context, ch *Channel, cred string) (*http.Request, error) {
 		fwd, routeErr := r.resolveForwardRuleForChannel(ctx, ch, model, "图片", reqPath)
 		if routeErr != nil {
 			return nil, routeErr
+		}
+		if hosted != nil {
+			req, err := hosted.request(ctx, ch, cred, r.ResolveUpstreamModel(ch, model), fwd, inv)
+			captureUpstream(req)
+			return req, err
 		}
 		if fwd != nil && strings.HasSuffix(fwd.UpstreamPath, "/images/generations") {
 			fCopy := *fwd
@@ -255,13 +276,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		}
 		// 渠道级 header override（contract v2 作用域扩展）：multipart 模态 Content-Type 防御性跳过
 		applyHeaderOverrideForMode(upReq, ch.HeaderOverride, cred, hoMode)
-		if logContentEnabled {
-			if isJSONEdit {
-				capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
-			} else {
-				capturedUpstreamReqContent = capturedReqContent
-			}
-		}
+		captureUpstream(upReq)
 		return upReq, nil
 	}
 	defer closeForward(c)
@@ -274,7 +289,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	responseBody := wrapCompressedBody(resp)
 	defer responseBody.Close()
 
-	if ch.EnforcesStrictResponse() && !IsLLMContentType(resp.Header.Get("Content-Type")) {
+	if !validImageResponse(ch, hosted, resp) {
 		r.release(hold.ID)
 		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream returned invalid response type")
 		relayErr(c, http.StatusBadGateway, "upstream returned an invalid response (check channel base_url)")
@@ -292,7 +307,13 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	}
 	inv.FRTMs = int(r.Now().Sub(t0).Milliseconds())
 
-	delivery := r.deliverImages(c, inv, hold.ID, finish, raw, n, imageOption(rawMap, "response_format"))
+	var delivery imageDelivery
+	if hosted != nil {
+		result := r.hostedImageResult(resp.Request.Context(), hosted, raw, ch.OwnerOrgID == 0 && r.advancedAllowPrivate())
+		delivery = r.writeImageDelivery(c, inv, hold.ID, finish, result, false)
+	} else {
+		delivery = r.deliverImages(c, inv, hold.ID, finish, raw, n, imageOption(rawMap, "response_format"))
+	}
 	if delivery.count == 0 {
 		return
 	}
@@ -309,7 +330,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	var ruleDetail string
 	effDisc := binding.EffectiveDiscount().Mul(groupRatio).Mul(byok)
 	if bRule != nil {
-		actual, ruleDetail = computeImageRuleActual(binding, bRule, rawMap, int64(actualN), groupRatio, byok, timeMult)
+		actual, ruleDetail = computeImageRuleActual(binding, bRule, pricingMap, int64(actualN), groupRatio, byok, timeMult)
 	} else {
 		actual = price.ImageUSD.Mul(decimal.NewFromInt(int64(actualN))).Mul(groupRatio).Mul(byok).Round(8) // BYOK 费率（0044）
 		ruleDetail = fmt.Sprintf("按张计费 -> (%d张 * %s单价 * %s倍率)", actualN, price.ImageUSD.String(), effDisc.StringFixed(2))

@@ -182,8 +182,15 @@ func ParseDashScopeImages(raw []byte) (*DashScopeImages, error) {
 
 func parseDashScopeImages(raw []byte, stream bool) (*DashScopeImages, error) {
 	top, ok := strictObject(raw)
+	if !ok {
+		return nil, errDashScopeImage
+	}
+	return decodeDashScopeImages(top, stream, false)
+}
+
+func decodeDashScopeImages(top map[string]any, stream, hosted bool) (*DashScopeImages, error) {
 	out, _ := top["output"].(map[string]any)
-	if !ok || out == nil || top["code"] != nil || top["error"] != nil || out["code"] != nil || out["error"] != nil || out["task_status"] != nil && out["task_status"] != "SUCCEEDED" {
+	if out == nil || top["code"] != nil || top["error"] != nil || out["code"] != nil || out["error"] != nil || out["task_status"] != nil && out["task_status"] != "SUCCEEDED" {
 		return nil, errDashScopeImage
 	}
 	usage, _ := top["usage"].(map[string]any)
@@ -219,6 +226,9 @@ func parseDashScopeImages(raw []byte, stream bool) (*DashScopeImages, error) {
 		var c dashScopeChoice
 		c.FinishReason, _ = choice["finish_reason"].(string)
 		msg, _ := choice["message"].(map[string]any)
+		if hosted && (!completeImageObject(choice) || !completeImageObject(msg) || msg["role"] != nil && msg["role"] != "assistant") {
+			return nil, errDashScopeImage
+		}
 		parts, _ := msg["content"].([]any)
 		if stream && c.FinishReason == "stop" && len(parts) == 0 {
 			c.Message.Content = []dashScopePart{}
@@ -231,6 +241,9 @@ func parseDashScopeImages(raw []byte, stream bool) (*DashScopeImages, error) {
 		c.Message.Role = "assistant"
 		for _, part := range parts {
 			block, _ := part.(map[string]any)
+			if hosted && !completeImageObject(block) {
+				return nil, errDashScopeImage
+			}
 			typ, _ := block["type"].(string)
 			ref, _ := block["image"].(string)
 			text, _ := block["text"].(string)

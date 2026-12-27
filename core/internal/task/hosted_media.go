@@ -56,7 +56,20 @@ func ParseMediaHosts(raw string) (MediaHosts, error) {
 		for _, item := range operations {
 			op, _ := item.(string)
 			pair := hostModel{model, op}
-			if m.targets[pair] != "" || op != "responses" && (op != "video" || vendor == "sunoapi") {
+			if m.targets[pair] != "" {
+				return MediaHosts{}, bad
+			}
+			switch op {
+			case "responses":
+			case "video":
+				if vendor == "sunoapi" {
+					return MediaHosts{}, bad
+				}
+			case "image_generate", "image_edit":
+				if vendor != "doubao" && vendor != "alibaba" {
+					return MediaHosts{}, bad
+				}
+			default:
 				return MediaHosts{}, bad
 			}
 			m.targets[pair] = vendor
@@ -78,6 +91,15 @@ type hostProjection struct {
 
 func (s *Service) HostsResponse(model string) bool {
 	return s.MediaHosts.vendor(model, "responses") != ""
+}
+
+// HostedImageVendor only selects the dialect. The image relay still owns
+// channel eligibility, dispatch and synchronous settlement.
+func (s *Service) HostedImageVendor(model, operation string) string {
+	if operation != "image_generate" && operation != "image_edit" {
+		return ""
+	}
+	return s.MediaHosts.vendor(model, operation)
 }
 
 func (s *Service) submitHost(c *gin.Context, key *identity.APIKey, in SubmitInput, host hostProjection) (*Task, error) {

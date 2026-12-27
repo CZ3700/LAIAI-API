@@ -142,10 +142,14 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 		return
 	}
 
+	hosted, valid := r.hostedImage(c, model, body, n)
+	if !valid {
+		return
+	}
 	check := func(_ *Channel, _, target string) *relayInputError {
 		return checkImageConversion(rawMap, inputEncoding, target)
 	}
-	view := r.pinMode(c, key, finish, modeDemand{model: model, mode: ModeImagesGenerations, check: check})
+	view := r.pinMode(c, key, finish, modeDemand{model: model, mode: ModeImagesGenerations, image: hosted, check: check})
 	if view == nil {
 		return
 	}
@@ -165,7 +169,7 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 	if strings.Contains(strings.ToLower(model), "seedream") || (peekFwd != nil && strings.Contains(strings.ToLower(peekFwd.TargetType), "volcengine")) {
 		maxN = 15
 	}
-	pricingMap := rawMap
+	pricingMap := hosted.pricingInput(rawMap)
 	nativeHold := dashScopeAlias
 	if dashScopeOptIn && !nativeHold && holdChannel != nil {
 		route, _ := r.resolveForwardRuleForChannel(c.Request.Context(), holdChannel, model, reqCat, reqPath)
@@ -251,11 +255,18 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 	build := func(ctx context.Context, ch *Channel, credential string) (*http.Request, error) {
 		upCred = credential
 		reqCred := credential
-		upBody, upModel := r.mappedRawBodyFor(ch, body, model) // 模型映射（0009 + model_alias）
 		reqFwd, routeErr := r.resolveForwardRuleForChannel(ctx, ch, model, reqCat, reqPath)
 		if routeErr != nil {
 			return nil, routeErr
 		}
+		if hosted != nil {
+			req, err := hosted.request(ctx, ch, credential, r.ResolveUpstreamModel(ch, model), reqFwd, inv)
+			if err == nil && logContentEnabled {
+				capturedUpstreamReqContent = snapshotUpstreamRequestBody(req)
+			}
+			return req, err
+		}
+		upBody, upModel := r.mappedRawBodyFor(ch, body, model) // 模型映射（0009 + model_alias）
 		nativeDelivery = dashScopeAlias || nativeHold && nativeDashScopeSync(ch, reqFwd)
 		if nativeDelivery {
 			if DashScopeImageReservation(rawMap, upModel, int64(n)) > int64(n) {
@@ -355,7 +366,7 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 	responseBody := wrapCompressedBody(resp)
 	defer responseBody.Close()
 
-	if ch.EnforcesStrictResponse() && !IsLLMContentType(resp.Header.Get("Content-Type")) {
+	if !validImageResponse(ch, hosted, resp) {
 		r.release(hold.ID)
 		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream returned invalid response type")
 		relayErr(c, http.StatusBadGateway, "upstream returned an invalid response (check channel base_url)")
@@ -414,7 +425,10 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 	}
 
 	if !stream {
-		if nativeDelivery && (dashScopeAlias || bytes.Contains(raw, []byte(`"choices"`))) {
+		if hosted != nil {
+			result := r.hostedImageResult(resp.Request.Context(), hosted, raw, ch.OwnerOrgID == 0 && allowPrivate)
+			delivery = r.writeImageDelivery(c, inv, hold.ID, finish, result, false)
+		} else if nativeDelivery && (dashScopeAlias || bytes.Contains(raw, []byte(`"choices"`))) {
 			result := r.classifyDashScopeSync(c.Request.Context(), inv.RequestID, raw, n, ch.OwnerOrgID == 0 && allowPrivate)
 			delivery = r.writeImageDelivery(c, inv, hold.ID, finish, result, true)
 		} else {
@@ -439,7 +453,7 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 	if bRule != nil {
 		if nativeDelivery {
 			pricingMap = dashScopeSyncPricing(rawMap)
-		} else {
+		} else if hosted == nil {
 			pricingMap = rawMap
 		}
 		actual, ruleDetail = computeImageRuleActual(binding, bRule, pricingMap, int64(actualN), groupRatio, byok, timeMult)

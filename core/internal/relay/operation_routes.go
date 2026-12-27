@@ -65,6 +65,7 @@ type modeDemand struct {
 	mode      RelayMode
 	embedding *embeddingRequest
 	operation *nativeOperation
+	image     *hostedImage
 	// Validate the resolved route before selecting rates, freezing funds
 	// or consuming a dispatch attempt. A lower priority route may qualify.
 	check func(ch *Channel, upstream, target string) *relayInputError
@@ -94,6 +95,10 @@ func (r *Relay) pinMode(c *gin.Context, key *identity.APIKey, finish func(string
 		if err != nil {
 			configFailure = true
 			return false
+		}
+		if demand.image != nil {
+			_, rule := r.resolveBillingRuleForChannel(ch, demand.model)
+			return demand.image.accepts(ch, upstream, fwd) && AllowsDashScopeImagePrice(rule, s.catalog.prices[demand.model])
 		}
 		if path == DashScopeMultimodal && VendorFamily(ctx) == "alibaba" {
 			_, rule := r.resolveBillingRuleForChannel(ch, demand.model)
