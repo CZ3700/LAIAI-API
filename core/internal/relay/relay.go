@@ -1090,11 +1090,15 @@ func (r *Relay) handleProtocol(c *gin.Context, envelope *protocolEnvelope) {
 				invalidField("query").write(c)
 				return
 			}
-			deliver := r.MediaResponses.CreateMediaResponse(c, key, model, rawBody)
+			if !classifyGeneration(c, "media") {
+				releaseBodyBuffer(bodyBuf)
+				return
+			}
+			deliver, managed := r.MediaResponses.CreateMediaResponse(c, key, model, rawBody, r.mediaDeadlines(t0))
 			releaseBodyBuffer(bodyBuf)
 			bodyBuf, rawBody, parsedReq = nil, nil, nil
+			envelope.managed = managed
 			if deliver != nil {
-				envelope.managed = true
 				deliver()
 			}
 			return

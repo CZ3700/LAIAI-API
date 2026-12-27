@@ -137,7 +137,10 @@ func TestE05HostedResponseDelivery(t *testing.T) {
 				if !strings.Contains(delta, public) || event("response.output_text.done")["text"] != delta {
 					t.Fatal("stream changed artifact")
 				}
-				event("response.content_part.done")
+				done := event("response.content_part.done")["part"].(map[string]any)
+				if fields, ok := done["logprobs"].([]any); !ok || len(fields) != 0 {
+					t.Fatal("missing empty output logprobs")
+				}
 				event("response.output_item.done")
 				final := event("response.completed")["response"].(map[string]any)
 				if final["status"] != "completed" || final["id"] != reference || final["metadata"].(map[string]any)["vendor"] != "doubao" {

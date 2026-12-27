@@ -52,6 +52,9 @@ func (s *Service) queueTerminal(tx *gorm.DB, t *Task, r *taskRun, event taskEven
 		return errStaleRun
 	}
 	status, code, brief, notifyEvent := invocation.StatusUpstreamError, 502, "task failed", eventTaskFailed
+	if event.ReasonCode == submitRejected && final.Status == StatusFailed && parseTaskRequestMeta(final.RequestMetaJSON).Host != nil {
+		code, brief = http.StatusBadRequest, "invalid_input"
+	}
 	if final.Status == StatusSucceeded {
 		status, code, brief, notifyEvent = invocation.StatusSuccess, 200, "", eventTaskCompleted
 	}

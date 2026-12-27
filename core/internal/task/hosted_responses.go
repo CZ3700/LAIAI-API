@@ -58,25 +58,42 @@ func mediaResponseInput(raw []byte, model, vendor string) (SubmitInput, hostProj
 	return in, h, err
 }
 
-func (s *Service) CreateMediaResponse(c *gin.Context, key *identity.APIKey, model string, raw []byte) func() {
+func (s *Service) CreateMediaResponse(c *gin.Context, key *identity.APIKey, model string, raw []byte, budget relay.MediaDeadlines) (func(), bool) {
 	in, host, err := mediaResponseInput(raw, model, s.MediaHosts.vendor(model, "responses"))
 	if err != nil {
 		taskErr(c, 400, "unsupported media response input")
-		return nil
+		return nil, false
+	}
+	// Only the initial POST waits on this receipt deadline. The worker
+	// owns any durable intent and has independent polling deadlines.
+	if host.Stream {
+		original := c.Request
+		ctx, cancel := context.WithDeadline(original.Context(), budget.First)
+		defer cancel()
+		c.Request = original.WithContext(ctx)
+		defer func() { c.Request = original }()
 	}
 	t, err := s.submitHost(c, key, in, host)
 	if err != nil {
-		s.writeSubmitError(c, err)
-		return nil
+		if errors.Is(c.Request.Context().Err(), context.DeadlineExceeded) && !errors.Is(err, errHostRejected) {
+			taskErr(c, 504, "media submission timed out")
+		} else {
+			s.writeSubmitError(c, err)
+		}
+		return nil, errors.Is(err, errHostRejected)
 	}
 	if t == nil {
-		return nil // gate already wrote the exact rejection
+		return nil, false // gate already wrote the exact rejection
 	}
 	c.Header("X-LAIAI-Response-Id", mediaResponseID(t))
 	if t.pendingReceipt() {
 		c.Header("Retry-After", "5")
 	}
-	return func() { s.deliverMediaResponse(c, key, t, host) }
+	if host.Stream && !time.Now().Before(budget.First) {
+		taskErr(c, 504, "media receipt timed out")
+		return nil, true
+	}
+	return func() { s.deliverMediaResponse(c, key, t, host, budget) }, true
 }
 
 // Only a local row with the original Responses projection may be read. A
@@ -107,7 +124,7 @@ func (s *Service) LookupMediaResponse(c *gin.Context, key *identity.APIKey, id s
 		denyUnavailable(c)
 		return true
 	}
-	c.JSON(200, view)
+	relay.WriteMediaJSON(c, view)
 	return true
 }
 
@@ -202,18 +219,23 @@ func mediaMessage(t *Task, status string, content []gin.H) gin.H {
 }
 
 func mediaText(text string) gin.H {
-	return gin.H{"type": "output_text", "text": text, "annotations": []any{}}
+	return gin.H{"type": "output_text", "text": text, "annotations": []any{}, "logprobs": []any{}}
 }
 
-func (s *Service) deliverMediaResponse(c *gin.Context, key *identity.APIKey, t *Task, h hostProjection) {
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Minute)
+func (s *Service) deliverMediaResponse(c *gin.Context, key *identity.APIKey, t *Task, h hostProjection, budget relay.MediaDeadlines) {
+	end := time.Now().Add(10 * time.Minute)
+	beat := 15 * time.Second
+	if h.Stream {
+		end, beat = budget.End, budget.Heartbeat
+	}
+	ctx, cancel := context.WithDeadline(c.Request.Context(), end)
 	defer cancel()
 	events := hostStream{c: c}
 	if h.Stream && !events.start(t, h) {
 		return
 	}
 	if !h.Background && (t.Status == StatusQueued || t.Status == StatusRunning) {
-		waited, err := s.awaitMedia(ctx, c, key, t, h)
+		waited, err := s.awaitMedia(ctx, c, key, t, h, beat)
 		if err != nil {
 			if c.Request.Context().Err() != nil {
 				return
@@ -247,15 +269,15 @@ func (s *Service) deliverMediaResponse(c *gin.Context, key *identity.APIKey, t *
 		events.finish(t, view)
 		return
 	}
-	c.JSON(200, view)
+	relay.WriteMediaJSON(c, view)
 }
 
 // The worker remains the sole poll owner. This waiter never contacts a
 // vendor, runs a worker, changes a lease or initiates a second submission.
-func (s *Service) awaitMedia(ctx context.Context, c *gin.Context, original *identity.APIKey, t *Task, h hostProjection) (*Task, error) {
-	tick := time.NewTimer(200 * time.Millisecond)
+func (s *Service) awaitMedia(ctx context.Context, c *gin.Context, original *identity.APIKey, t *Task, h hostProjection, beat time.Duration) (*Task, error) {
+	tick := time.NewTimer(min(200*time.Millisecond, beat))
 	defer tick.Stop()
-	nextBeat := time.Now().Add(15 * time.Second)
+	nextBeat := time.Now().Add(beat)
 	for {
 		select {
 		case <-ctx.Done():
@@ -274,6 +296,9 @@ func (s *Service) awaitMedia(ctx context.Context, c *gin.Context, original *iden
 		terminal := state.Status != StatusQueued && state.Status != StatusRunning
 		if terminal || time.Now().After(nextBeat) {
 			key, err := identity.VerifyKey(s.DB.WithContext(ctx), relay.ExtractAPIKey(c), s.Now())
+			if err != nil && !errors.Is(err, identity.ErrKeyInvalid) && !errors.Is(err, identity.ErrKeyExpired) && !errors.Is(err, identity.ErrKeyRevoked) && !errors.Is(err, identity.ErrNotActiveMember) {
+				return nil, err
+			}
 			if err != nil || key.ID != original.ID || key.OrgID != original.OrgID || !key.AllowsIP(c.ClientIP()) || !key.AllowsModel(t.Model) {
 				return nil, gorm.ErrRecordNotFound
 			}
@@ -283,8 +308,8 @@ func (s *Service) awaitMedia(ctx context.Context, c *gin.Context, original *iden
 			if h.Stream && !relay.WriteHostedFrame(c, []byte(": pending\n\n")) {
 				return nil, context.Canceled
 			}
-			nextBeat = time.Now().Add(15 * time.Second)
+			nextBeat = time.Now().Add(beat)
 		}
-		tick.Reset(time.Second)
+		tick.Reset(min(time.Second, time.Until(nextBeat)))
 	}
 }

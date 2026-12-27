@@ -232,6 +232,10 @@ func (s *Service) HandleCancel(c *gin.Context) {
 		denyUnavailable(c)
 		return
 	}
+	if hostedVideoLookup(c, t) {
+		s.writeHostedVideo(c, t)
+		return
+	}
 	writeOpenAITask(c, http.StatusOK, t)
 }
 
@@ -419,6 +423,10 @@ func (s *Service) authKey(c *gin.Context) (*identity.APIKey, bool) {
 }
 
 func taskErr(c *gin.Context, code int, msg string) {
+	if c.Request.URL.Path == "/v1/responses" || strings.HasPrefix(c.Request.URL.Path, "/v1/responses/"+mediaResponsePrefix) {
+		relay.MediaResponseError(c, code, msg)
+		return
+	}
 	switch relay.VendorFamily(c.Request.Context()) {
 	case "google", "vertex-ai":
 		relay.GoogleVideoError(c, code, msg)

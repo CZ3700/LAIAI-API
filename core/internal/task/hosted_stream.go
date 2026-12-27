@@ -50,7 +50,11 @@ func (s *hostStream) finish(t *Task, view gin.H) {
 		item := view["output"].([]gin.H)[0]
 		part := item["content"].([]gin.H)[0]
 		field := func(k string, v any) gin.H {
-			return gin.H{"output_index": 0, "item_id": item["id"], "content_index": 0, k: v}
+			info := gin.H{"output_index": 0, "item_id": item["id"], "content_index": 0, k: v}
+			if k == "delta" || k == "text" {
+				info["logprobs"] = []any{}
+			}
+			return info
 		}
 		if !s.send("response.output_item.added", gin.H{"output_index": 0, "item": mediaMessage(t, "in_progress", []gin.H{})}) ||
 			!s.send("response.content_part.added", field("part", mediaText(""))) ||

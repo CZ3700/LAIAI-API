@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/relay"
 )
 
 func (s *Service) createHostedVideo(c *gin.Context, key *identity.APIKey, vendor string, req *createReq, parts []videoPart) {
@@ -28,15 +29,33 @@ func (s *Service) createHostedVideo(c *gin.Context, key *identity.APIKey, vendor
 	}
 	// Text-only forms are equivalent to JSON. A file always takes the
 	// original upload path with the exact grant and every byte intact.
-	for _, p := range parts {
+	file, seconds, size := false, false, false
+	for i, p := range parts {
 		if p.Filename != "" {
-			if vendor != "sora" {
+			if vendor != "sora" || p.Name != "input_reference" || file {
 				s.writeSubmitError(c, errUnsupportedAction)
 				return
 			}
-			in.parts = parts
-			break
+			file = true
 		}
+		switch p.Name {
+		case "duration", "seconds":
+			parts[i].Name = "seconds"
+			seconds = true
+		case "size":
+			size = true
+		}
+	}
+	if file {
+		// Preserve uploaded bytes while forwarding the same effective
+		// settings used by the hold, including explicit gateway defaults.
+		if n, ok := hostedSeconds(in.Params["duration"]); !seconds && ok {
+			parts = append(parts, videoPart{Name: "seconds", Data: []byte(strconv.Itoa(n))})
+		}
+		if v, ok := in.Params["size"].(string); !size && ok {
+			parts = append(parts, videoPart{Name: "size", Data: []byte(v)})
+		}
+		in.parts = parts
 	}
 	t, err := s.submitHost(c, key, in, hostProjection{Vendor: vendor, Operation: "video"})
 	if err != nil {
@@ -119,7 +138,7 @@ func (s *Service) writeHostedVideo(c *gin.Context, t *Task) {
 		c.Header("Retry-After", "5")
 	}
 	c.Header("Cache-Control", "private, no-store")
-	c.JSON(200, out)
+	relay.WriteMediaJSON(c, out)
 }
 
 func hostedVideoLookup(c *gin.Context, t *Task) bool {

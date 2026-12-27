@@ -547,6 +547,10 @@ func (s *Service) unconfirmed(t *Task, reason, observed string) (*Task, error) {
 
 const submitRejected = "submit_rejected"
 
+// This specific error is returned only after a durable task has recorded a
+// rejection. Pre-dispatch validation errors still belong to the ingress.
+var errHostRejected = &UpstreamRejectedError{StatusCode: 400, Message: "invalid_input"}
+
 // Record a definitive refusal before releasing funds. Its observed ID must
 // never become an accepted task ID. A transient refund failure is retryable
 // by the sweep, without reissuing the request.
@@ -583,6 +587,9 @@ func (s *Service) rejectSubmit(t *Task, observedID string, cause *UpstreamReject
 		t.owned = false
 	} else if err := s.recordLegacyRejection(t); err != nil {
 		return errUnavailable
+	}
+	if parseTaskRequestMeta(t.RequestMetaJSON).Host != nil {
+		cause = errHostRejected
 	}
 	s.settleFailure(t, "submit rejected: "+cause.Message, true)
 	if t.transitionErr != nil {

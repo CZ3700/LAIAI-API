@@ -2,25 +2,57 @@ package relay
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/idgen"
 )
 
-// MediaResponseHandler is wired to the durable task service before serving.
-// A non-nil delivery function transfers terminal logging to the task. The
-// caller releases the input buffer before any long synchronous or SSE wait.
+// MediaResponseHandler separates submission from the long delivery wait.
+// A durable task owns the terminal log, including definitive rejections.
 type MediaResponseHandler interface {
 	HostsResponse(model string) bool
-	CreateMediaResponse(*gin.Context, *identity.APIKey, string, []byte) func()
+	CreateMediaResponse(*gin.Context, *identity.APIKey, string, []byte, MediaDeadlines) (deliver func(), recorded bool)
 	LookupMediaResponse(*gin.Context, *identity.APIKey, string) bool
+}
+
+type MediaDeadlines struct {
+	First, End time.Time
+	Heartbeat  time.Duration
+}
+
+func (r *Relay) mediaDeadlines(start time.Time) MediaDeadlines {
+	total := cmp.Or(r.streamMaxDuration, StreamMaxDuration)
+	first := cmp.Or(r.upstreamFirstByteTimeout, UpstreamFirstByteTimeout)
+	idle := cmp.Or(r.streamChunkIdleTimeout, StreamChunkTimeout)
+	return MediaDeadlines{First: start.Add(min(first, total)), End: start.Add(total), Heartbeat: max(10*time.Millisecond, min(15*time.Second, idle/2))}
+}
+
+func MediaResponseError(c *gin.Context, status int, message string) {
+	kind := responsesErrTypeFor(status)
+	if status == http.StatusConflict || status == http.StatusUnprocessableEntity {
+		kind = "invalid_request_error"
+	}
+	responsesErr(c, status, kind, message)
+}
+
+// Keep the write deadline through the actual HTTP flush, including small
+// JSON bodies that would otherwise sit in net/http's buffer until return.
+func WriteMediaJSON(c *gin.Context, out gin.H) {
+	w := trackWire(c)
+	defer w.idle()
+	c.JSON(http.StatusOK, out)
+	if w.writeErr == nil {
+		w.Flush()
+	}
 }
 
 // WriteHostedFrame uses the same downstream timeout and short-write check
