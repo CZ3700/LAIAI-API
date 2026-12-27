@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"image/png"
@@ -23,22 +24,23 @@ import (
 )
 
 type pluginHostRecord struct {
-	RawSHA     string       `json:"raw_sha,omitempty"`
-	ID         string       `json:"id"`
-	Case       string       `json:"case"`
-	HTTP       int          `json:"http"`
-	Result     string       `json:"result"`
-	Actions    []string     `json:"actions"`
-	Wire       string       `json:"wire"`
-	Refusal    string       `json:"refusal"`
-	Captured   int          `json:"captured"`
-	Released   int          `json:"released"`
-	Task       string       `json:"task"`
-	SHA        string       `json:"sha"`
-	Length     int64        `json:"length"`
-	MIME       string       `json:"mime"`
-	Shape      any          `json:"shape,omitempty"`
-	Reply      *pluginReply `json:"reply,omitempty"`
+	ImageFetch *pluginImageFetch `json:"image_fetch,omitempty"`
+	RawSHA     string            `json:"raw_sha,omitempty"`
+	ID         string            `json:"id"`
+	Case       string            `json:"case"`
+	HTTP       int               `json:"http"`
+	Result     string            `json:"result"`
+	Actions    []string          `json:"actions"`
+	Wire       string            `json:"wire"`
+	Refusal    string            `json:"refusal"`
+	Captured   int               `json:"captured"`
+	Released   int               `json:"released"`
+	Task       string            `json:"task"`
+	SHA        string            `json:"sha"`
+	Length     int64             `json:"length"`
+	MIME       string            `json:"mime"`
+	Shape      any               `json:"shape,omitempty"`
+	Reply      *pluginReply      `json:"reply,omitempty"`
 	responseID string
 }
 
@@ -286,7 +288,10 @@ func (o *pluginHostOrigin) finish(t *testing.T, r *mediaRig, before hostTotals, 
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	rec.Actions, rec.Wire, rec.Refusal = o.actions, o.wire, o.refusal
-	rec.Shape, rec.RawSHA = o.shape, o.rawSHA
+	rec.Shape, rec.RawSHA, rec.ImageFetch = o.shape, o.rawSHA, o.imageFetch
+	if o.enabled && rec.Result == "image" && (rec.ImageFetch == nil || rec.ImageFetch.SHA != rec.SHA) {
+		t.Fatal("missing gateway download or image differs from the downloaded bytes")
+	}
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		t.Fatal(err)
@@ -294,8 +299,29 @@ func (o *pluginHostOrigin) finish(t *testing.T, r *mediaRig, before hostTotals, 
 	t.Logf("PLUGIN_HOST %s", raw)
 }
 
-// Check an exact fixture-owned URL before the independent client downloads it.
-func (o *pluginHostOrigin) checkImage(t *testing.T, data []byte, rec *pluginHostRecord) string {
+func validPluginPNG(raw []byte) bool {
+	frame, err := png.Decode(bytes.NewReader(raw))
+	return err == nil && frame.Bounds().Dx() == 1 && frame.Bounds().Dy() == 1
+}
+
+func pluginInlineImage(entry wireMap, operation string) ([]byte, bool) {
+	// A present URL, including a null value, would fail the single-field
+	// requirement. Strict decoding alone still accepts embedded newlines.
+	expected := fixtureImageBase64
+	if operation == "edit" {
+		expected = pluginEditedPNG
+	}
+	encoded, ok := entry["b64_json"].(string)
+	if !ok || len(entry) != 1 || encoded != expected {
+		return nil, false
+	}
+	raw, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	return raw, err == nil && validPluginPNG(raw)
+}
+
+// Hosted gateways fetch private origins themselves. Only the legacy profile
+// lets this test client follow the fixture's exact loopback URL.
+func (o *pluginHostOrigin) checkImage(t *testing.T, data []byte, rec *pluginHostRecord, operation string) string {
 	t.Helper()
 	doc, ok := hostObject(data)
 	items, _ := doc["data"].([]any)
@@ -304,7 +330,12 @@ func (o *pluginHostOrigin) checkImage(t *testing.T, data []byte, rec *pluginHost
 	}
 	entry, _ := items[0].(wireMap)
 	if o.enabled {
-		rec.Reply = &pluginReply{RootFields: pluginFields(doc), ItemFields: pluginFields(entry), Output: "image_url", Artifacts: len(items)}
+		raw, valid := pluginInlineImage(entry, operation)
+		if !valid || len(doc) != 2 || pluginTime(doc, "created") <= 0 {
+			t.Fatal("expected a single inline PNG with no private URL")
+		}
+		rec.Reply = &pluginReply{RootFields: pluginFields(doc), ItemFields: pluginFields(entry), Output: "image_b64_json", Artifacts: len(items)}
+		return hostHash(raw)
 	}
 	ref := o.origin + "/frame.png"
 	if entry["url"] != ref || entry["b64_json"] != nil {
@@ -320,8 +351,7 @@ func (o *pluginHostOrigin) checkImage(t *testing.T, data []byte, rec *pluginHost
 	if err != nil || resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "image/png" || !bytes.Equal(raw, fixtureImageBytes(t)) {
 		t.Fatal("wrong image bytes")
 	}
-	frame, err := png.Decode(bytes.NewReader(raw))
-	if err != nil || frame.Bounds().Dx() != 1 || frame.Bounds().Dy() != 1 {
+	if !validPluginPNG(raw) {
 		t.Fatal("cannot decode image")
 	}
 	return hostHash(raw)
@@ -394,7 +424,7 @@ func (o *pluginHostOrigin) probe(t *testing.T, r *mediaRig, base string, v plugi
 			}
 		}
 	case v.Protocol == "openai_image":
-		rec.SHA, rec.Result = o.checkImage(t, data, &rec), "image"
+		rec.SHA, rec.Result = o.checkImage(t, data, &rec, v.Operation), "image"
 	default:
 		t.Fatalf("%s unexpected success requires a bound media response", v.ID)
 	}

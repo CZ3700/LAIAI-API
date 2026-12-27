@@ -95,6 +95,29 @@ class ContractTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run.describe_difference(base, left, {"parameters": {"sampleCount": bad}})
 
+    def test_hosted_image_is_anonymous_download_then_inline_png(self):
+        raw = run.configured.IMAGE_BYTES
+        digest = run.workload.sha(raw)
+        fetch = dict(headers=["Accept-Encoding", "User-Agent"], bytes=len(raw), sha=digest)
+        reply = dict(artifacts=1, output="image_b64_json", root_fields=["created", "data"],
+                     item_fields=["b64_json"])
+        row = dict(result="image", sha=digest, reply=reply, image_fetch=fetch)
+        ref = dict(output="image_url", render=dict(created=1, data=[{"url": "http://127.0.0.1/frame.png"}]))
+        check = run.configured.check_image
+        self.assertIn("b64_json", check(row, ref, "generate")[2])
+        with self.assertRaises(ValueError):
+            check(row, ref, "edit")  # upload bytes cannot be the provider's edit
+        for changed in (dict(output="image_url"), dict(artifacts=2), dict(item_fields=["url"]),
+                        dict(item_fields=["b64_json", "url"]), dict(root_fields=["created", "data", "url"])):
+            with self.subTest(change=changed), self.assertRaises(ValueError):
+                check({**row, "reply": {**reply, **changed}}, ref, "generate")
+        for changed in (dict(headers=["Authorization"]), dict(headers=["Cookie"]), dict(bytes=True),
+                        dict(headers=["User-Agent", "User-Agent"]), dict(bytes=0), dict(sha="a"*64)):
+            with self.subTest(change=changed), self.assertRaises(ValueError):
+                check({**row, "image_fetch": {**fetch, **changed}}, ref, "generate")
+        with self.assertRaises(ValueError):
+            check({**row, "sha": "a"*64}, ref, "generate")
+
     def test_200_alone_is_not_delivery(self):
         video = next(v for v in run.expand(run.inventory()) if v["id"] == "sora/openai_video/content/GET/none")
         row = dict(http=200, result="bytes", captured=0, released=0, task="succeeded",

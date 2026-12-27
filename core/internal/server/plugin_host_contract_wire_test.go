@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +20,9 @@ import (
 
 const hostPrompt = "a sunset"
 const hostFrame = "data:image/png;base64," + fixtureImageBase64
+
+// The 1x1 PNG from the channel probe differs from the edit upload.
+const pluginEditedPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
 
 type pluginHostVector struct {
 	ID, Plugin, Protocol, Model, Provider, Operation, Method, Path, Variant, Target string
@@ -66,9 +71,43 @@ func validPluginSubmit(v pluginHostVector, raw []byte) bool {
 	return false
 }
 
+type pluginImageFetch struct {
+	Headers []string `json:"headers"`
+	Bytes   int      `json:"bytes"`
+	SHA     string   `json:"sha"`
+}
+
+// A server-side fetch is independent of both client and channel credentials.
+// Permit only the standard transport's headers. Never archive header values.
+func anonymousPluginImageFetch(r *http.Request) bool {
+	if r.Method != http.MethodGet || r.URL.RequestURI() != "/frame.png" ||
+		r.ContentLength != 0 || r.URL.User != nil || len(r.TransferEncoding) != 0 {
+		return false
+	}
+	for name, values := range r.Header {
+		if len(values) != 1 {
+			return false
+		}
+		switch name {
+		case "Accept-Encoding":
+			if values[0] != "gzip" {
+				return false
+			}
+		case "User-Agent":
+			if values[0] != "Go-http-client/1.1" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // Never log bodies, customer keys or provider URLs. Only canonicalized
 // hashes and sanitized, fixture-local action paths leave the HTTP peer.
 type pluginHostOrigin struct {
+	imageFetch            *pluginImageFetch
 	secondClip            []byte
 	mu                    sync.Mutex
 	t                     *testing.T
@@ -87,7 +126,8 @@ type pluginHostOrigin struct {
 func (o *pluginHostOrigin) begin(v pluginHostVector) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.v, o.actions, o.wire, o.refusal, o.shape, o.rawSHA = v, []string{}, "", "", nil, ""
+	o.v, o.actions, o.wire, o.refusal = v, []string{}, "", ""
+	o.shape, o.rawSHA, o.imageFetch = nil, "", nil
 }
 
 func (o *pluginHostOrigin) dispatch(cdn string) string {
@@ -156,8 +196,31 @@ func (o *pluginHostOrigin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(400)
 			return
 		}
+		if o.enabled && (o.imageFetch != nil || o.wire == "" || len(o.actions) != 2 ||
+			o.actions[0] != "POST "+v.Target || !anonymousPluginImageFetch(r)) {
+			o.t.Error("unexpected image fetch, headers or dispatch order")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		raw := fixtureImageBytes(o.t)
+		if o.enabled && v.Operation == "edit" {
+			edited, err := base64.StdEncoding.Strict().DecodeString(pluginEditedPNG)
+			if err != nil || !validPluginPNG(edited) || bytes.Equal(raw, edited) {
+				o.t.Error("invalid edit fixture")
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			raw = edited
+		}
 		w.Header().Set("Content-Type", "image/png")
-		_, _ = w.Write(fixtureImageBytes(o.t))
+		n, err := w.Write(raw)
+		if err != nil || n != len(raw) {
+			o.t.Error("incomplete fixture image download")
+			return
+		}
+		if o.enabled {
+			o.imageFetch = &pluginImageFetch{Headers: slices.Sorted(maps.Keys(r.Header)), Bytes: n, SHA: hostHash(raw)}
+		}
 		return
 	}
 	if path == "/token" {

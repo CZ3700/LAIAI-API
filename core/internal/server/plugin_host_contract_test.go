@@ -1,6 +1,10 @@
 package server
 
 import (
+	"bytes"
+	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -51,6 +55,67 @@ func TestPluginHostShapeControls(t *testing.T) {
 	for _, bad := range []wireMap{{"prompt": "other prompt"}, {"token": "private-key"}, {"model": "fake-model"}} {
 		if _, ok := pluginWireShape(v, bad); ok {
 			t.Fatal("unknown data must not enter observation")
+		}
+	}
+}
+
+func TestPluginHostInlineImageControls(t *testing.T) {
+	raw := fixtureImageBytes(t)
+	good := wireMap{"b64_json": fixtureImageBase64}
+	if got, ok := pluginInlineImage(good, "generate"); !ok || !bytes.Equal(got, raw) {
+		t.Fatal("canonical PNG rejected")
+	}
+	for _, invalid := range []wireMap{
+		{}, {"url": "http://127.0.0.1/frame.png"}, {"url": nil, "b64_json": fixtureImageBase64},
+		{"url": "http://127.0.0.1/frame.png", "b64_json": fixtureImageBase64},
+		{"b64_json": nil}, {"b64_json": hostFrame}, {"b64_json": "not-a-png"},
+		{"b64_json": fixtureImageBase64[:4] + "\n" + fixtureImageBase64[4:]},
+		{"b64_json": base64.StdEncoding.EncodeToString(append(raw, 0))},
+		{"b64_json": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0}, len(raw)))},
+	} {
+		if _, ok := pluginInlineImage(invalid, "generate"); ok {
+			t.Fatal("ambiguous, noncanonical or invalid image accepted")
+		}
+	}
+}
+
+func TestPluginHostImageEditRequiresDistinctOutput(t *testing.T) {
+	uploaded := wireMap{"b64_json": fixtureImageBase64}
+	edited := wireMap{"b64_json": pluginEditedPNG}
+	if _, ok := pluginInlineImage(edited, "edit"); !ok {
+		t.Fatal("valid edit rejected")
+	}
+	if _, ok := pluginInlineImage(uploaded, "edit"); ok {
+		t.Fatal("echo of the upload accepted as an edit")
+	}
+	if _, ok := pluginInlineImage(edited, "generate"); ok {
+		t.Fatal("wrong generation result accepted")
+	}
+}
+
+func TestPluginHostAnonymousFetchControls(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/frame.png", nil)
+	req.Header.Set("User-Agent", "Go-http-client/1.1")
+	req.Header.Set("Accept-Encoding", "gzip")
+	if !anonymousPluginImageFetch(req) {
+		t.Fatal("anonymous GET rejected")
+	}
+	for _, header := range []string{"Authorization", "Proxy-Authorization", "Cookie", "X-API-Key", "X-Goog-Api-Key"} {
+		bad := req.Clone(t.Context())
+		bad.Header.Add(header, "")
+		bad.Header.Add(header, "test-marker")
+		if anonymousPluginImageFetch(bad) {
+			t.Fatal("credential-bearing download accepted")
+		}
+	}
+	for _, bad := range []*http.Request{
+		httptest.NewRequest(http.MethodGet, "/frame.png?key=fixture", nil),
+		httptest.NewRequest(http.MethodGet, "/other.png", nil),
+		httptest.NewRequest(http.MethodHead, "/frame.png", nil),
+		httptest.NewRequest(http.MethodGet, "/frame.png", strings.NewReader("data")),
+	} {
+		if anonymousPluginImageFetch(bad) {
+			t.Fatal("wrong image fetch accepted")
 		}
 	}
 }

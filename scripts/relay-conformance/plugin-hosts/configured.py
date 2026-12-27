@@ -8,6 +8,11 @@ from workload import encode, require, sha
 PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGOoBwAAgQCA05RTSgAAAABJRU5ErkJggg=="
 IMAGE_BYTES = base64.b64decode(PNG, validate=True)
 IMAGE_DATA = "data:image/png;base64," + PNG
+# A second valid PNG prevents an edit that merely echoes the upload from passing.
+EDIT_BYTES = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+    validate=True,
+)
 
 
 def second_clip(clip):
@@ -259,6 +264,31 @@ def check_response(v, row, ref, hashes):
     return delivered, "；".join(fields) or "相同", rendering
 
 
+def check_image(row, ref, operation):
+    """Both the origin write and the client's decoded bytes must be the original PNG."""
+    reply = row["reply"]
+    fetch = row["image_fetch"]
+    require(EDIT_BYTES != IMAGE_BYTES and operation in {"generate", "edit"}, "ambiguous image fixture")
+    expected = EDIT_BYTES if operation == "edit" else IMAGE_BYTES
+    digest = sha(expected)
+    require(fetch.keys() == {"headers", "bytes", "sha"} and type(fetch["bytes"]) is int
+            and fetch["bytes"] == len(expected) and fetch["sha"] == digest,
+            "missing or changed gateway image download")
+    headers = fetch["headers"]
+    require(type(headers) is list and all(h in ("Accept-Encoding", "User-Agent") for h in headers)
+            and headers == sorted(set(headers)), "unexpected image download headers")
+    require((row["result"], row["sha"], reply["artifacts"], reply["output"]) ==
+            ("image", digest, 1, "image_b64_json") and reply["item_fields"] == ["b64_json"]
+            and reply["root_fields"] == ["created", "data"], "expected inline PNG without URL")
+    render = ref["render"]
+    require(ref["output"] == "image_url" and render["data"] == [{"url": "http://127.0.0.1/frame.png"}],
+            "unexpected reference image projection")
+    root = field_diff(render, reply["root_fields"])
+    entry = field_diff(render["data"][0], reply["item_fields"])
+    note = f"网关无凭证下载 {fetch['bytes']} 字节，客户端解码 PNG 后逐字节相同"
+    return note, "；".join(filter(None, (root, entry))), "参考为图片 URL，候选仅返回 b64_json"
+
+
 def check_public(v, row, ref, hashes, length):
     reply = row.get("reply")
     if v["operation"] == "content":
@@ -278,12 +308,7 @@ def check_public(v, row, ref, hashes, length):
         return check_response(v, row, ref, hashes)
     require(reply["events"] is None and not reply["background"], "unexpected response mode")
     if v["protocol"] == "openai_image":
-        require((row["result"], row["sha"], reply["artifacts"], reply["output"]) ==
-                ("image", sha(IMAGE_BYTES), 1, "image_url") and "url" in reply["item_fields"] and
-                {"data", "created"} <= set(reply["root_fields"]), "wrong image identity")
-        root = field_diff(ref["render"], reply["root_fields"])
-        entry = field_diff(ref["render"]["data"][0], reply["item_fields"])
-        return "已取回并解码同一 PNG", "；".join(filter(None, (root, entry))) or "相同", "均为图片 URL"
+        return check_image(row, ref, v["operation"])
     fields = {"id", "object", "model", "created_at", "status", "progress"}
     status = "queued"
     if v["operation"] == "retrieve":

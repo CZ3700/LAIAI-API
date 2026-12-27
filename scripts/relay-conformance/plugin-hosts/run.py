@@ -140,6 +140,8 @@ def read_events(events, vectors, enabled=False):
                 extra.update({"shape", "raw_sha"})
             if cases[key[0]]["operation"] != "content":
                 extra.add("reply")
+            if cases[key[0]]["protocol"] == "openai_image":
+                extra.add("image_fetch")
         require(isinstance(row, dict) and row.keys() == FIELDS | extra and
                 key == (row["id"], row["case"]) and key not in rows,
                 f"duplicate, misattributed or incomplete observation {key}")
@@ -472,7 +474,20 @@ def rejection_controls(vectors, ref, events, clip, enabled=False):
         reply = index[stream, "probe"][1]["reply"]
         vidu = "vidu/openai_responses/retrieve/GET/none"
         media = index[vidu, "probe"][1]["reply"]
+        image = "alibaba/openai_image/edit/POST/json"
+        observation = index[image, "probe"][1]
+        fetch, item = observation["image_fetch"], observation["reply"]
+        uploaded = configured.IMAGE_BYTES
+        echo = {**fetch, "bytes": len(uploaded), "sha": workload.sha(uploaded)}
         mutations.extend([
+            (image, "probe", dict(sha=echo["sha"], image_fetch=echo)),
+            (image, "probe", dict(reply={**item, "item_fields": ["b64_json", "url"]})),
+            (image, "probe", dict(reply={**item, "output": "image_url"})),
+            (image, "probe", dict(image_fetch={**fetch, "headers": ["Authorization"]})),
+            (image, "probe", dict(image_fetch={**fetch, "bytes": fetch["bytes"] + 1})),
+            (image, "probe", dict(image_fetch={**fetch, "sha": "1" * 64})),
+            (image, "probe", dict(sha="1" * 64)),
+            (image, "probe", dict(actions=observation["actions"][:-1])),
             (vidu, "probe", dict(reply={**media, "media_hashes": media["media_hashes"][::-1]})),
             ("xai/openai_responses/retrieve/GET/none", "other_key", dict(http=200)),
             (stream, "probe", dict(reply={**reply, "events": reply["events"][:-1]})),
