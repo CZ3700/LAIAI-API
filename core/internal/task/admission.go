@@ -324,6 +324,15 @@ func (s *Service) taskScope(ctx context.Context, key *identity.APIKey, allowShar
 	q := s.DB.WithContext(ctx).Model(&Task{}).Where("org_id=?", key.OrgID)
 	if !allowShare || !slices.Contains(cfg.SharedReaders[key.OrgID], key.ID) {
 		q = q.Where("api_key_id=?", key.ID)
+	} else {
+		// All public aliases and paginated lists must apply the same owner
+		// rule before LIMIT. Historical rows don't need a JSON conversion.
+		operation := "request_meta_json::json -> 'media_host' ->> 'operation'"
+		if q.Dialector.Name() == "sqlite" {
+			operation = "json_extract(request_meta_json, '$.media_host.operation')"
+		}
+		q = q.Where(`api_key_id=? OR CASE WHEN workflow_version=2 AND request_meta_json LIKE ?
+			THEN (`+operation+`)='video' ELSE TRUE END`, key.ID, `%"media_host"%`)
 	}
 	if strings.TrimSpace(key.ModelLimits) != "" {
 		models := strings.Split(key.ModelLimits, ",")

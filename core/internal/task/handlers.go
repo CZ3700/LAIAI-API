@@ -24,6 +24,7 @@ import (
 
 type createReq struct {
 	xaiNative bool
+	nonstandardVideoFields bool
 	Model   string         `json:"model" binding:"required"`
 	Content []any          `json:"content" binding:"required"`
 	RawBody map[string]any `json:"-"`
@@ -58,6 +59,9 @@ func bindVideoJSON(c *gin.Context, modelHint string, strictModel bool) (*createR
 	req.Content, _ = all["content"].([]any)
 	for k, v := range all {
 		if strings.EqualFold(k, "model") {
+			if k != "model" || seenModel {
+				req.nonstandardVideoFields = true
+			}
 			model, _ := v.(string)
 			// 新动作允许单个旧拼写，不能把重复键或错误类型当成继承父模型。
 			if strictModel && (seenModel || strings.TrimSpace(model) == "") {
@@ -70,6 +74,7 @@ func bindVideoJSON(c *gin.Context, modelHint string, strictModel bool) (*createR
 			delete(all, k)
 			delete(rawCopy, k)
 		} else if strings.EqualFold(k, "content") {
+			req.nonstandardVideoFields = true
 			if req.Content == nil {
 				req.Content, _ = v.([]any)
 			}
@@ -191,7 +196,7 @@ func (s *Service) HandleGet(c *gin.Context) {
 		return
 	}
 	if hostedVideoLookup(c, t) {
-		writeHostedVideo(c, t)
+		s.writeHostedVideo(c, t)
 		return
 	}
 	if relay.VendorFamily(c.Request.Context()) == "xai" || c.GetBool(xaiAlias) && t.Provider == xaiProvider {

@@ -69,6 +69,15 @@ func TestE05HostMediaBackground(t *testing.T) {
 	mediaSQL(t, r.peer, "UPDATE task_runs SET next_due=clock_timestamp() WHERE task_id=?", taskID)
 	r.other.srv.taskService.PollOnce(t.Context())
 	assertTerminal(t, r, taskID, task.StatusSucceeded)
+	for _, alternate := range []string{mediaPath + "/" + taskID, mediaPath + "/" + taskID + "/content",
+		"/v1/tasks/" + taskID + "/artifacts", "/v1/tasks/" + taskID + "/artifacts/1/content", mediaArkPath + "/" + taskID} {
+		if other, _ := mediaReq(r.other, "GET", alternate, unrelated, "", nil); other.Code != 404 {
+			t.Errorf("shared reader saw a private Response at %s (%d)", alternate, other.Code)
+		}
+	}
+	if list, _ := mediaReq(r.other, "GET", mediaArkPath+"?page_size=1", unrelated, "", nil); list.Code != 200 || strings.Contains(list.Body.String(), taskID) {
+		t.Errorf("shared list %d %s", list.Code, list.Body.String())
+	}
 	enableHostMedia(t, r.other, "")
 	w, final := mediaReq(r.other, "GET", path+"/"+id, r.key, "", nil)
 	data, _ := json.Marshal(final["output"])

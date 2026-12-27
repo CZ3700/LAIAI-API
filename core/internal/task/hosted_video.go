@@ -2,6 +2,7 @@ package task
 
 import (
 	"maps"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -10,12 +11,16 @@ import (
 
 func (s *Service) createHostedVideo(c *gin.Context, key *identity.APIKey, vendor string, req *createReq, parts []videoPart) {
 	prompt, ok := req.Params["prompt"].(string)
-	if !ok || len(parts) == 0 && req.RawBody == nil || c.Request.URL.RawQuery != "" {
+	if !ok || req.nonstandardVideoFields || len(parts) == 0 && req.RawBody == nil || c.Request.URL.RawQuery != "" {
 		taskErr(c, 400, "expected one video prompt")
 		return
 	}
 	fields := maps.Clone(req.Params)
 	delete(fields, "prompt")
+	if len(parts) > 0 && !normalizeHostForm(fields) {
+		taskErr(c, 400, "invalid video form field")
+		return
+	}
 	in, err := hostedInput(vendor, req.Model, prompt, fields)
 	if err != nil {
 		s.writeSubmitError(c, err)
@@ -39,8 +44,33 @@ func (s *Service) createHostedVideo(c *gin.Context, key *identity.APIKey, vendor
 		return
 	}
 	if t != nil {
-		writeHostedVideo(c, t)
+		s.writeHostedVideo(c, t)
 	}
+}
+
+// Multipart has no scalar types. Only convert canonical wire spellings.
+// The vendor input parser applies the same bounds as for a JSON request.
+func normalizeHostForm(fields map[string]any) bool {
+	for field, item := range fields {
+		s, ok := item.(string)
+		if !ok {
+			return false
+		}
+		switch field {
+		case "generate_audio", "watermark":
+			if s != "true" && s != "false" {
+				return false
+			}
+			fields[field] = s == "true"
+		case "seed", "frames":
+			n, err := strconv.ParseInt(s, 10, 64)
+			if err != nil || strconv.FormatInt(n, 10) != s || n < -1 || n > 1<<32-1 {
+				return false
+			}
+			fields[field] = float64(n)
+		}
+	}
+	return true
 }
 
 func isHostedVideo(t *Task) bool {
@@ -51,7 +81,7 @@ func isHostedVideo(t *Task) bool {
 	return meta.InboundPath == "/v1/videos" && meta.Host != nil && meta.Host.Operation == "video"
 }
 
-func writeHostedVideo(c *gin.Context, t *Task) {
+func (s *Service) writeHostedVideo(c *gin.Context, t *Task) {
 	out := gin.H{"id": t.TaskID, "object": "video", "model": t.Model, "progress": min(99, max(0, t.Progress)), "created_at": t.SubmittedAt.Unix()}
 	switch t.Status {
 	case StatusQueued:
@@ -75,6 +105,10 @@ func writeHostedVideo(c *gin.Context, t *Task) {
 			denyUnavailable(c)
 			return
 		}
+		if _, err := s.mediaResponseText(c.Request.Context(), t); err != nil {
+			denyUnavailable(c)
+			return
+		}
 		out["status"], out["progress"], out["completed_at"] = "completed", 100, t.FinishedAt.Unix()
 		out["result_url"] = "/v1/videos/" + t.TaskID + "/content"
 	default:
@@ -83,7 +117,6 @@ func writeHostedVideo(c *gin.Context, t *Task) {
 	}
 	if t.pendingReceipt() {
 		c.Header("Retry-After", "5")
-		out["phase"] = t.Phase
 	}
 	c.Header("Cache-Control", "private, no-store")
 	c.JSON(200, out)

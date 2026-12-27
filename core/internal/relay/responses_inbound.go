@@ -15,11 +15,11 @@ import (
 )
 
 // MediaResponseHandler is wired to the durable task service before serving.
-// It owns admission and settlement exactly once. A create returns true when
-// the task owns the terminal log, even if the client later disconnects.
+// A non-nil delivery function transfers terminal logging to the task. The
+// caller releases the input buffer before any long synchronous or SSE wait.
 type MediaResponseHandler interface {
 	HostsResponse(model string) bool
-	CreateMediaResponse(*gin.Context, *identity.APIKey, string, []byte) bool
+	CreateMediaResponse(*gin.Context, *identity.APIKey, string, []byte) func()
 	LookupMediaResponse(*gin.Context, *identity.APIKey, string) bool
 }
 

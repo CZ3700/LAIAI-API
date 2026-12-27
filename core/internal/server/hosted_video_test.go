@@ -58,6 +58,60 @@ func TestE05HostedVideo(t *testing.T) {
 			if w.Code != 404 {
 				t.Fatalf("other endpoint %d", w.Code)
 			}
+			mediaSQL(t, r.db, `UPDATE task_artifacts SET reference_enc='unavailable' WHERE task_id=?`, id)
+			if w, _ := mediaReq(r.other, "GET", mediaPath+"/"+id, r.key, "", nil); w.Code != 503 {
+				t.Errorf("unreadable reference reported as %d", w.Code)
+			}
 		})
+	}
+}
+
+func TestE05HostedVideoInputs(t *testing.T) {
+	ark := newMockArk(t)
+	r := newMediaRig(t, ark.srv.URL, 60)
+	enableHostMedia(t, r.app, hostMediaMap)
+	before := hostLedger(t, r)
+	for _, extra := range []string{`"content":[]`, `"Content":null`, `"content":"lost"`, `"content":{"type":"image"}`, `"Model":"other"`} {
+		w, _ := mediaReq(r.app, "POST", mediaPath, r.key, `{"model":"seedance-test","prompt":"test",`+extra+`}`, nil)
+		if w.Code < 400 || w.Code >= 500 {
+			t.Errorf("ignored %s, status %d", extra, w.Code)
+		}
+	}
+	if ark.submits.Load() != 0 || hostLedger(t, r) != before {
+		t.Error("conflict reached dispatch or ledger")
+	}
+	const body = `{"model":"seedance-test","prompt":"test","seed":17,"watermark":false,"generate_audio":true,"seconds":"5"}`
+	hdr := map[string]string{"Idempotency-Key": "same-media-videos"}
+	w, out := mediaReq(r.app, "POST", mediaPath, r.key, body, hdr)
+	if w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	id := out["id"]
+	send := func(seed string) (int, any) {
+		var b bytes.Buffer
+		form := multipart.NewWriter(&b)
+		for k, v := range map[string]string{"model": "seedance-test", "prompt": "test", "seed": seed, "watermark": "false", "generate_audio": "true", "seconds": "5"} {
+			if err := form.WriteField(k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := form.Close(); err != nil {
+			t.Fatal(err)
+		}
+		hdr["Content-Type"] = form.FormDataContentType()
+		w, got := mediaReq(r.app, "POST", mediaPath, r.key, b.String(), hdr)
+		return w.Code, got["id"]
+	}
+	if code, got := send("17"); code != 200 || got != id {
+		t.Errorf("equivalent form %d %v", code, got)
+	}
+	if code, _ := send("18"); code != 409 {
+		t.Errorf("changed input %d", code)
+	}
+	if code, _ := send("17.4"); code != 400 && code != 422 {
+		t.Errorf("invalid input %d", code)
+	}
+	if ark.submits.Load() != 1 {
+		t.Errorf("submits %d", ark.submits.Load())
 	}
 }

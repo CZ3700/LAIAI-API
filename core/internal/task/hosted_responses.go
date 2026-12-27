@@ -58,23 +58,25 @@ func mediaResponseInput(raw []byte, model, vendor string) (SubmitInput, hostProj
 	return in, h, err
 }
 
-func (s *Service) CreateMediaResponse(c *gin.Context, key *identity.APIKey, model string, raw []byte) bool {
+func (s *Service) CreateMediaResponse(c *gin.Context, key *identity.APIKey, model string, raw []byte) func() {
 	in, host, err := mediaResponseInput(raw, model, s.MediaHosts.vendor(model, "responses"))
 	if err != nil {
 		taskErr(c, 400, "unsupported media response input")
-		return false
+		return nil
 	}
 	t, err := s.submitHost(c, key, in, host)
 	if err != nil {
 		s.writeSubmitError(c, err)
-		return false
+		return nil
 	}
 	if t == nil {
-		return false
-	} // gate already wrote the exact rejection
+		return nil // gate already wrote the exact rejection
+	}
 	c.Header("X-LAIAI-Response-Id", mediaResponseID(t))
-	s.deliverMediaResponse(c, key, t, host)
-	return true
+	if t.pendingReceipt() {
+		c.Header("Retry-After", "5")
+	}
+	return func() { s.deliverMediaResponse(c, key, t, host) }
 }
 
 // Only a local row with the original Responses projection may be read. A
@@ -96,6 +98,9 @@ func (s *Service) LookupMediaResponse(c *gin.Context, key *identity.APIKey, id s
 	if c.Request.Method != http.MethodGet {
 		taskErr(c, 422, "media cancellation requires a supported task operation")
 		return true
+	}
+	if t.pendingReceipt() {
+		c.Header("Retry-After", "5")
 	}
 	view, err := s.mediaResponseView(c.Request.Context(), t, *meta.Host)
 	if err != nil {
@@ -257,19 +262,25 @@ func (s *Service) awaitMedia(ctx context.Context, c *gin.Context, original *iden
 			return nil, ctx.Err()
 		case <-tick.C:
 		}
-		key, err := identity.VerifyKey(s.DB.WithContext(ctx), relay.ExtractAPIKey(c), s.Now())
-		if err != nil || key.ID != original.ID || key.OrgID != original.OrgID || !key.AllowsIP(c.ClientIP()) || !key.AllowsModel(t.Model) {
-			return nil, gorm.ErrRecordNotFound
-		}
-		current, err := s.getForKey(ctx, key, t.TaskID, false)
+		// A pending wait needs only the indexed task status. Before sending
+		// a heartbeat or an output, verify the current identity and grants.
+		var state struct{ Status string }
+		err := s.DB.WithContext(ctx).Model(&Task{}).Select("status").
+			Where("task_id=? AND org_id=? AND api_key_id=? AND model=? AND workflow_version=2", t.TaskID, original.OrgID, original.ID, t.Model).
+			Take(&state).Error
 		if err != nil {
 			return nil, err
 		}
-		if current.Status != StatusQueued && current.Status != StatusRunning {
-			return current, nil
-		}
-		if h.Stream && time.Now().After(nextBeat) {
-			if !relay.WriteHostedFrame(c, []byte(": pending\n\n")) {
+		terminal := state.Status != StatusQueued && state.Status != StatusRunning
+		if terminal || time.Now().After(nextBeat) {
+			key, err := identity.VerifyKey(s.DB.WithContext(ctx), relay.ExtractAPIKey(c), s.Now())
+			if err != nil || key.ID != original.ID || key.OrgID != original.OrgID || !key.AllowsIP(c.ClientIP()) || !key.AllowsModel(t.Model) {
+				return nil, gorm.ErrRecordNotFound
+			}
+			if terminal {
+				return s.getForKey(ctx, key, t.TaskID, false)
+			}
+			if h.Stream && !relay.WriteHostedFrame(c, []byte(": pending\n\n")) {
 				return nil, context.Canceled
 			}
 			nextBeat = time.Now().Add(15 * time.Second)
