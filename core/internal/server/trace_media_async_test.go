@@ -106,7 +106,9 @@ func TestE06MediaTraceRace(t *testing.T) {
 
 func TestE06MediaTraceCascade(t *testing.T) {
 	r := setupMediaCascade(t, 1)
+	revision := traceRouteRevision(t, r.mediaRig)
 	id := r.create(t)
+	mediaSQL(t, r.db, "UPDATE channels SET priority=priority+1 WHERE name='enhance'")
 	r.other.srv.taskService.PollOnce(t.Context())
 	worker := mediaServer(t, r.peer, "worker")
 	worker.srv.taskService.PollOnce(t.Context())
@@ -123,6 +125,8 @@ func TestE06MediaTraceCascade(t *testing.T) {
 	if err != nil || len(rows) != 2 || state.Attempts != 2 {
 		t.Fatalf("cascade attempts=%d projected=%d err=%v", state.Attempts, len(rows), err)
 	}
+	checkTraceWire(t, rows[0], revision, "ark-v3", 200)
+	checkTraceWire(t, rows[1], revision, "mediakit-v1", 200)
 	if rows[0].Attempt != 1 || rows[0].Operation != "task_create" || rows[0].Delivery != "none" || rows[0].Terminal != "draft_ready" || rows[1].Attempt != 2 || rows[1].Operation != "task_enhance" || rows[1].Terminal != "completed" || rows[1].Delivery != "available" || rows[1].ChannelID == rows[0].ChannelID || strings.Contains(fmt.Sprint(rows), "private") {
 		t.Error("lost the draft/enhancement boundary or exposed private data")
 	}

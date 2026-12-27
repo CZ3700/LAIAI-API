@@ -43,10 +43,14 @@ func TraceOrigin(ctx context.Context, db *gorm.DB, orgID uint64, taskID string) 
 }
 
 type traceStep struct {
-	Stage, Attempt             int
-	ChannelID, ChannelConfigID uint64
-	Confirmation               string
-	IntentAt                   time.Time
+	Stage, Attempt                                     int
+	ChannelID, ChannelConfigID                         uint64
+	Confirmation                                       string
+	IntentAt                                           time.Time
+	TraceRouteRevision                                 uint64
+	TraceAdapterVersion                                string
+	TraceDispatchUs, TraceFirstByteUs, TraceReleasedUs int64
+	TraceStatusCode                                    int
 }
 
 // A generation has one row per durable dispatch intent. The second stage
@@ -56,19 +60,26 @@ func terminalAttempts(tx *gorm.DB, r *taskRun, final *Task, event taskEvent) ([]
 	var steps []traceStep
 	err := tx.Table("task_steps s").Joins("JOIN task_runs r ON r.task_id=s.task_id").
 		Where("r.task_id=? AND r.org_id=? AND r.api_key_id=?", final.TaskID, final.OrgID, final.APIKeyID).
-		Select("s.stage,s.attempt,s.channel_id,s.channel_config_id,s.confirmation,s.intent_at").
+		Select(`s.stage,s.attempt,s.channel_id,s.channel_config_id,s.confirmation,s.intent_at,
+			s.trace_route_revision,s.trace_adapter_version,s.trace_status_code,
+			s.trace_dispatch_us,s.trace_first_byte_us,s.trace_released_us`).
 		Order("s.stage,s.attempt").Find(&steps).Error
 	if err != nil {
 		return nil, err
 	}
 
+	origin := r.traceID()
 	rows := make([]invocation.Attempt, len(steps))
 	for i, step := range steps {
 		a := invocation.Attempt{
-			RequestID: r.traceID(), OrgID: final.OrgID, Attempt: i + 1, EventSeq: 1,
+			RequestID: origin, OrgID: final.OrgID, Attempt: i + 1, EventSeq: 1,
 			ChannelID: step.ChannelID, ConfigID: step.ChannelConfigID, CreatedAt: step.IntentAt,
-			Protocol: "media", Operation: "task_create", AdapterVersion: "media-v2",
+			Protocol: "media", Operation: "task_create", RouteRevision: step.TraceRouteRevision,
+			StatusCode: step.TraceStatusCode, DispatchUs: step.TraceDispatchUs, FirstByteUs: step.TraceFirstByteUs, ReleasedUs: step.TraceReleasedUs,
 			Terminal: "unknown", Delivery: "none", Effect: "unknown",
+		}
+		if nativeTraceVersion.MatchString(step.TraceAdapterVersion) || extensionTraceVersion.MatchString(step.TraceAdapterVersion) {
+			a.AdapterVersion = step.TraceAdapterVersion
 		}
 		if step.Stage == 2 {
 			a.Operation = "task_enhance"
