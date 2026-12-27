@@ -4,6 +4,7 @@ package relay
 
 import (
 	"context"
+	"math"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -376,5 +377,49 @@ func TestR13LoopExit(t *testing.T) {
 	}
 	if r.feedback.Load() != nil {
 		t.Fatal("stale feedback remained after drain")
+	}
+}
+
+func TestR13WarmUpWithoutJump(t *testing.T) {
+	now := time.Now()
+	class := workClass{model: "warm", operation: "chat"}
+	for _, count := range []int{2, 3, 9} {
+		p := routePlan{class: class}
+		stats := map[sampleKey]routeSummary{}
+		for i := range count {
+			target := routeTarget{parent: uint64(1 + i)}
+			p.options = append(p.options, routeOption{target: target, weight: 1, verified: true})
+			successes := minSuccesses - 1
+			if i == 0 {
+				successes++
+			}
+			stats[sampleKey{class, target}] = routeSummary{long: routeStats{good: successes, p90: 100}}
+		}
+		last := buildDistribution(p, stats, nil, now)
+		for tick := 1; tick <= count+12; tick++ {
+			if tick < count {
+				stats[sampleKey{class, p.options[tick].target}] = routeSummary{long: routeStats{good: minSuccesses, p90: 100}}
+			}
+			next := buildDistribution(p, stats, last, now.Add(time.Duration(tick)*refreshInterval))
+			var mass, explore float64
+			for i, share := range next.share {
+				if math.Abs(share-last.share[i]) > .100001 || share < 0 || math.IsNaN(share) {
+					t.Fatalf("candidates %d tick %d jump %v -> %v", count, tick, last.share, next.share)
+				}
+				if next.cold[i] {
+					explore += share
+				}
+				mass += share
+			}
+			if explore > .020001 || math.Abs(mass-1) > 1e-8 {
+				t.Fatalf("mass %.8f cold %.8f", mass, explore)
+			}
+			last = next
+		}
+		for _, share := range last.share {
+			if math.Abs(share-1/float64(count)) > 1e-6 {
+				t.Fatalf("did not converge %v", last.share)
+			}
+		}
 	}
 }

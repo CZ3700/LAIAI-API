@@ -309,8 +309,27 @@ func buildDistribution(plan routePlan, data map[sampleKey]routeSummary, old *rou
 			d.share[i] *= (1 - explore) / sum
 		}
 	}
-	if old.fresh(now) && len(old.share) == n && slices.Equal(d.cold, old.cold) && (old.sequence == nil) == (d.sequence == nil) {
-		base = old.share
+	step := 0.1
+	// Rebase only the warm mass. A promotion must start from its actual
+	// exploration share, even if that promotion empties the cold pool.
+	if old.fresh(now) && len(old.share) == n {
+		var previous float64
+		for i, x := range old.share {
+			if !d.cold[i] {
+				previous += x
+			}
+		}
+		if previous > 0 {
+			for i, x := range old.share {
+				if d.cold[i] {
+					continue
+				}
+				base[i] = x * (1 - explore) / previous
+				// Rescaling after a membership change spends part of the
+				// same movement budget. Eligibility always takes precedence.
+				step = min(step, max(0, 0.1-math.Abs(base[i]-x)))
+			}
+		}
 	}
 	// Convex interpolation preserves the sum and bounds every change. Hard
 	// admission exclusions are handled before planning, never interpolated.
@@ -318,9 +337,9 @@ func buildDistribution(plan routePlan, data map[sampleKey]routeSummary, old *rou
 	for i, x := range d.share {
 		largest = math.Max(largest, math.Abs(x-base[i]))
 	}
-	if largest > 0.1 {
+	if largest > step {
 		for i, x := range d.share {
-			d.share[i] = base[i] + (x-base[i])*.1/largest
+			d.share[i] = base[i] + (x-base[i])*step/largest
 		}
 	}
 	return d
