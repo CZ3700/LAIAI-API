@@ -168,7 +168,11 @@ func (s *Service) cancelWorkflow(ctx context.Context, t *Task) (*Task, error) {
 				return err
 			}
 			pending = r
-			return advanceRun(tx, r, phaseCancelPending, "cancellation_unconfirmed", clearLease())
+			reason := "cancellation_unconfirmed"
+			if r.ReasonCode == "bind_pending" || r.ReasonCode == "upstream_conflict" {
+				reason = r.ReasonCode
+			}
+			return advanceRun(tx, r, phaseCancelPending, reason, clearLease())
 		})
 		if errors.Is(err, errStaleRun) {
 			return s.readSubmission(ctx, t.run)
@@ -274,7 +278,7 @@ func vendorReceipt(t *Task, dispatch string, body map[string]any) *taskVendorEve
 }
 
 func (s *Service) registerReceipt(ctx context.Context, t *Task, receipt *taskVendorEvent, remote string) (bool, error) {
-	var process, conflict bool
+	var process, conflict, pendingBind bool
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Always lock in task -> run -> step -> receipt order.
 		var current Task
@@ -332,15 +336,20 @@ func (s *Service) registerReceipt(ctx context.Context, t *Task, receipt *taskVen
 			if remote == "" || r.Phase != phaseDispatching && r.Phase != phaseConfirming && r.Phase != phaseCancelPending {
 				return errRemoteConflict
 			}
-			if err := bindStep(tx, t, &r, remote, t.BillingDetail); err != nil {
+			err := tx.Transaction(func(inner *gorm.DB) error {
+				return s.bindStep(inner, t, &r, remote, t.BillingDetail)
+			})
+			if errors.Is(err, errRemoteConflict) {
+				conflict = true
+				receipt.Disposition = "conflict"
+				break
+			}
+			if err != nil {
 				return err
 			}
-			phase := phaseBound
-			if r.Phase == phaseCancelPending {
-				phase = phaseCancelPending
-			}
-			if err := advanceRun(tx, &r, phase, "", clearLease()); err != nil {
-				return err
+			if r.ReasonCode == "bind_pending" {
+				pendingBind = true
+				break
 			}
 			t.UpstreamTaskID = remote
 			t.attachRun(&r)
@@ -375,6 +384,9 @@ func (s *Service) registerReceipt(ctx context.Context, t *Task, receipt *taskVen
 	}
 	if conflict {
 		return false, errRemoteConflict
+	}
+	if pendingBind {
+		return false, errUnavailable
 	}
 	if process {
 		t.receipt = receipt

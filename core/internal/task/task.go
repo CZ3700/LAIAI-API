@@ -282,6 +282,14 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		return existing, claimErr
 	}
 	in.versioned = run != nil
+	var legacyHash string
+	if run == nil {
+		var hashErr error
+		legacyHash, hashErr = submissionHash(in)
+		if hashErr != nil {
+			return nil, hashErr
+		}
+	}
 	attached := false
 	defer func() {
 		if !attached {
@@ -547,6 +555,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		GroupName:       effectiveGroup,
 		ChannelConfigID: ch.SelectedConfigID,
 	}
+	if run == nil {
+		t.RequestMetaJSON = pinLegacyIdentity(t.RequestMetaJSON, legacyHash, accountScope(policy, ch, credential))
+	}
 	t.attachRun(run)
 	t.owned = run != nil
 	if err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -605,7 +616,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 
 	attached = true
 	// 上游提交（槽位已占）+ 换渠道故障转移（顶级审计修 2026-07 排名 1）：
-	// 可重试失败（构建失败/不可达/5xx 解析失败）→ 换下一渠道重试（hold/任务行不动，只改钉渠道）；
+	// 确认未受理（构建失败/拨号失败/渠道明确拒绝）→ 换下一渠道重试（hold/任务行不动，只改钉渠道）；
 	// 上游 400 参数拒绝 → 终止不换渠道（换渠道也 400，客户端自己的问题）；
 	// 候选耗尽 → release hold + 任务 failed（与旧单渠道行为一致的收尾语义）。
 	tried := map[uint64]bool{}
@@ -707,93 +718,31 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		if err != nil {
 			slot.outcome(nil, err)
 			slot.Close()
-			if retryUnsupported(ad) {
-				s.markAwaitingCallbackBind(t, "acceptance_unknown")
-				t.Phase = phaseConfirming
-				return t, nil
+			if !retryUnsupported(ad) && failedBeforeConnect(err) {
+				relay.MarkAttemptFailed(ch, tried, failedSubs)
+				lastErr = fmt.Errorf("task: upstream unreachable: %w", err)
+				continue
 			}
-			if attemptIsVolc && sysCB != "" {
-				if amb, ambReason := isAmbiguousArkSubmitErr(err, nil); amb {
-					s.markAwaitingCallbackBind(t, ambReason)
-					s.Log.Warn("ark submit ambiguous; holding task for callback bind",
-						"task", t.TaskID, "channel", ch.ID, "reason", ambReason)
-					return t, nil
-				}
-			}
-			relay.MarkAttemptFailed(ch, tried, failedSubs)
-			lastErr = fmt.Errorf("task: upstream unreachable: %w", err)
-			continue // 网络不可达：换渠道
+			return s.unknownLegacyCreate(t, err, nil)
 		}
-		upstreamID, err := ad.ParseSubmit(resp)
+		upstreamID, duplicate, err := parseCreateResponse(ad, resp)
 		resp.Body.Close()
 		slot.outcome(resp, err)
 		slot.Close()
-		if err != nil {
-			var rej *UpstreamRejectedError
-			if errors.As(err, &rej) {
-				// 上游 400 参数拒绝：上游原文按 upstreamOrigin 纪律只进 fail_reason（org 隔离 API 数据），
-				// 日志/invocation 用合成摘要（红线 7）。确定性客户端错误，换渠道无意义。
-				s.settleFailure(t, "submit rejected: "+rej.Message, true)
-				return nil, err
-			}
-			if retryUnsupported(ad) {
-				s.markAwaitingCallbackBind(t, "acceptance_unknown")
-				t.Phase = phaseConfirming
-				return t, nil
-			}
-			if attemptIsVolc && sysCB != "" {
-				if amb, ambReason := isAmbiguousArkSubmitErr(nil, err); amb {
-					s.markAwaitingCallbackBind(t, ambReason)
-					s.Log.Warn("ark submit ambiguous; holding task for callback bind",
-						"task", t.TaskID, "channel", ch.ID, "reason", ambReason)
-					return t, nil
-				}
-			}
+		if err == nil {
+			return s.finishLegacyCreate(t, upstreamID, assetConvertDetail, duplicate)
+		}
+		var rej *UpstreamRejectedError
+		if errors.As(err, &rej) {
+			s.settleFailure(t, "submit rejected: "+rej.Message, true)
+			return nil, err
+		}
+		if !retryUnsupported(ad) && resp.Header.Get("X-Task-Accepted") == "false" {
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			lastErr = err
-			continue // 5xx/意外响应体：换渠道
+			continue
 		}
-		// 去重（对抗 review CONFIRMED：mjproxy code 21"任务已存在"返回旧任务 id，上游没起新生成）：
-		// 同 org+渠道+上游 id 已有非 failed 任务 → 本次是重复提交（客户端重试/重复点击），
-		// 释放本次 hold + 删本占位行 + 退 key quota，把已有任务返回给客户端——绝不对同一次生成收两次。
-		// 视频类厂商每次提交必发新 id，此查询恒空，零行为变化。
-		var dup Task
-		if err := s.DB.Where("channel_id = ? AND channel_config_id = ? AND credential_id = ? AND upstream_task_id = ? AND status <> ? AND id <> ?",
-			ch.ID, t.ChannelConfigID, t.CredentialID, upstreamID, StatusFailed, t.ID).First(&dup).Error; err == nil {
-			// Legacy submission can never grant an unauthorized alias, even
-			// when a provider unexpectedly reuses an existing remote ID.
-			if dup.OrgID != t.OrgID || dup.APIKeyID != t.APIKeyID || dup.Model != t.Model || dup.WorkflowVersion == 2 {
-				s.settleFailure(t, "upstream task identity conflict", false)
-				return nil, errRemoteConflict
-			}
-			if derr := s.DB.Transaction(func(tx *gorm.DB) error {
-				if err := ledger.Release(tx, t.HoldID); err != nil {
-					return err
-				}
-				return tx.Delete(&Task{}, t.ID).Error
-			}); derr != nil {
-				s.Log.Error("task dedup release failed — manual reconcile needed", "task", t.TaskID)
-				// release 失败时保留原任务行走正常轮询（宁可重复计费告警人工对账，不丢资金记录）
-			} else {
-				_ = identity.AddKeyUsageSigned(s.DB, in.APIKeyID, holdAmount.Neg())
-				s.Log.Info("task dedup: upstream returned existing task, reusing",
-					"task", dup.TaskID)
-				return &dup, nil
-			}
-		}
-		// 提交成功：回填上游 id 与胜出渠道对应的素材转换详情
-		if err := s.DB.Model(&Task{}).Where("id = ?", t.ID).
-			Updates(map[string]any{
-				"upstream_task_id": upstreamID,
-				"billing_detail":   clipReason(assetConvertDetail, 500),
-			}).Error; err != nil {
-			s.Log.Error("task upstream_task_id backfill failed (poller will not find it)",
-				"task", t.TaskID)
-		}
-		t.UpstreamTaskID = upstreamID
-		t.BillingDetail = assetConvertDetail
-		s.Wake()
-		return t, nil
+		return s.unknownLegacyCreate(t, nil, err)
 	}
 	if lastErr == nil {
 		lastErr = relay.ErrNoChannel
@@ -1133,6 +1082,9 @@ func (s *Service) prepareReplacement(ctx context.Context, key *identity.APIKey, 
 		}
 	}
 	next.meta = encodeRequestMetaFullWithCallback(in, next.cascade, previous.ClientCallbackURL, next.sid, auto)
+	if t.WorkflowVersion != 2 {
+		next.meta = pinLegacyIdentity(next.meta, previous.RequestHash, accountScope(policy, ch, next.credential))
+	}
 	return nil
 }
 
@@ -1353,6 +1305,7 @@ func (s *Service) PollOnce(ctx context.Context) int {
 	s.sweepTimedOut()
 
 	if s.DB != nil && s.DB.Dialector.Name() == "postgres" {
+		s.recoverLegacyBindings(ctx)
 		s.recoverDispatches(ctx)
 		s.sweepVersioned(ctx)
 		n := s.pollDue(ctx, "")

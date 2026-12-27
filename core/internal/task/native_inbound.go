@@ -61,6 +61,8 @@ func (s *Service) writeSubmitError(c *gin.Context, err error) {
 	case errors.Is(err, errCreateWindow):
 		c.Header("Retry-After", "60")
 		taskErr(c, http.StatusTooManyRequests, errCreateWindow.Error())
+	case errors.Is(err, errIdempotencyDisabled):
+		taskErr(c, 422, errIdempotencyDisabled.Error())
 	case errors.Is(err, errIdempotencyConflict), errors.Is(err, errRemoteConflict):
 		taskErr(c, 409, err.Error())
 	case errors.Is(err, gorm.ErrRecordNotFound):

@@ -63,6 +63,25 @@ CREATE TABLE IF NOT EXISTS task_steps (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uk_task_remote ON task_steps(provider,account_scope,operation,upstream_id) WHERE upstream_id <> '';
 
+-- A v1 callback, v2 receipt and replay worker must arbitrate in the same
+-- namespace. Keep the first-stage owner when a cascade advances and the
+-- verified receipt when a tasks backfill has to be retried.
+CREATE TABLE IF NOT EXISTS task_remote_owners (
+    provider varchar(64) NOT NULL,
+    account_scope varchar(64) NOT NULL,
+    operation varchar(64) NOT NULL,
+    upstream_id varchar(512) NOT NULL,
+    task_id varchar(128) NOT NULL,
+    stage integer NOT NULL,
+    attempt integer NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (provider,account_scope,operation,upstream_id),
+    UNIQUE(task_id,stage),
+    CHECK (account_scope<>'' AND upstream_id<>'')
+);
+CREATE INDEX IF NOT EXISTS idx_task_historical_remote ON tasks(upstream_task_id)
+    WHERE workflow_version=1 AND upstream_task_id<>'';
+
 -- Authoritative platform creation window shared across PG-backed gateway processes.
 CREATE TABLE IF NOT EXISTS task_create_windows (
     bucket varchar(400) NOT NULL,

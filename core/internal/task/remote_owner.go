@@ -1,0 +1,297 @@
+package task
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+
+	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/ledger"
+	"github.com/laiai/laiai-next/core/internal/relay"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+// A stage has one remote identity even if its callback and HTTP acknowledgement
+// arrive on different gateways. Never erase stage 1 when a cascade advances.
+type taskRemoteOwner struct {
+	Provider, AccountScope, Operation, UpstreamID string
+	TaskID                                        string
+	Stage, Attempt                                int
+}
+
+// A private conflict carries enough information to validate a vendor-declared
+// duplicate. Error text must never contain any other task's identity.
+type remoteConflict struct{ owner *Task }
+
+func (*remoteConflict) Error() string { return errRemoteConflict.Error() }
+func (*remoteConflict) Unwrap() error { return errRemoteConflict }
+
+func remoteProvider(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	switch name {
+	case "ark", "modelark", "atp_video":
+		return "volcengine"
+	case "ali", "wan":
+		return "dashscope"
+	default:
+		return name
+	}
+}
+
+func pinLegacyIdentity(raw, hash, scope string) string {
+	m := parseTaskRequestMeta(raw)
+	m.RequestHash, m.AccountScope = hash, scope
+	b, _ := json.Marshal(m)
+	return string(b)
+}
+
+// Pre-rollout records have no scope snapshot. Resolve only their original
+// credential, with all reads on the binding transaction. An unavailable
+// historical account cannot prove that the same remote ID is safe to reuse.
+func (s *Service) legacyScope(tx *gorm.DB, t *Task) (string, error) {
+	if scope := parseTaskRequestMeta(t.RequestMetaJSON).AccountScope; scope != "" {
+		return scope, nil
+	}
+	legacy := &Service{DB: tx, Keyring: s.Keyring}
+	policy, err := legacy.policy(tx.Statement.Context)
+	if err != nil {
+		return "", err
+	}
+	ch, err := relay.LoadChannelForID(tx, t.ChannelID)
+	if err != nil {
+		return "", err
+	}
+	if t.ChannelConfigID != 0 {
+		relay.HydrateChannelConfig(tx, ch, t.ChannelConfigID)
+		if ns := policy.AccountScopes[t.ChannelConfigID]; ns != "" {
+			return digest("account:" + ns), nil
+		}
+	}
+	_, enc, ok := legacy.credentialForContinuation(tx.Statement.Context, ch, t.OrgID, t.CredentialID, t.Model)
+	if !ok || s.Keyring == nil {
+		return "", errUnavailable
+	}
+	key, err := s.Keyring.Decrypt(enc)
+	if err != nil || key == "" {
+		return "", errUnavailable
+	}
+	return accountScope(policy, ch, key), nil
+}
+
+// Call only while holding the submitting task's row lock. PostgreSQL serializes
+// contenders on the remote primary key (never on a preflight SELECT). The
+// second unique key fences a late, different ID for an already observed stage.
+func (s *Service) claimRemote(tx *gorm.DB, t *Task, key taskRemoteOwner) error {
+	if strings.TrimSpace(key.UpstreamID) == "" || len(key.UpstreamID) > 512 || strings.ContainsAny(key.UpstreamID, "\x00\r\n") {
+		return errRemoteConflict
+	}
+	key.Provider = remoteProvider(key.Provider)
+	pg := tx.Dialector.Name() == "postgres"
+	if pg {
+		insert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&key)
+		if insert.Error != nil {
+			return insert.Error
+		}
+		if insert.RowsAffected == 0 {
+			var current taskRemoteOwner
+			err := tx.Where("provider=? AND account_scope=? AND operation=? AND upstream_id=?", key.Provider, key.AccountScope, key.Operation, key.UpstreamID).Take(&current).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errRemoteConflict
+			}
+			if err != nil {
+				return err
+			}
+			if current.TaskID == key.TaskID && current.Stage == key.Stage && current.Attempt == key.Attempt {
+				return nil
+			}
+			var owner Task
+			if current.TaskID != t.TaskID && tx.Where("task_id=? AND upstream_task_id=?", current.TaskID, key.UpstreamID).Take(&owner).Error == nil {
+				return &remoteConflict{&owner}
+			}
+			return errRemoteConflict
+		}
+	}
+	// All post-migration writers already participate in the unique insert.
+	// Include older v1 tasks for which no owner row could be backfilled in SQL.
+	q := tx.Where("upstream_task_id=? AND id<>?", key.UpstreamID, t.ID)
+	if pg {
+		q = q.Where("workflow_version=1 AND upstream_task_id<>''")
+	}
+	var historical []Task
+	if err := q.Find(&historical).Error; err != nil {
+		return err
+	}
+	for i := range historical {
+		prior := &historical[i]
+		if remoteProvider(prior.Provider) != key.Provider {
+			continue
+		}
+		scope, err := s.legacyScope(tx, prior)
+		if err != nil {
+			return errRemoteConflict
+		}
+		if scope == key.AccountScope {
+			return &remoteConflict{prior}
+		}
+	}
+	return nil
+}
+
+func (s *Service) duplicateTask(t *Task, id string, marked bool, cause error) *Task {
+	var collision *remoteConflict
+	if !marked || !errors.As(cause, &collision) {
+		return nil
+	}
+	owner := collision.owner
+	if owner.TaskID == t.TaskID || owner.OrgID != t.OrgID || owner.APIKeyID != t.APIKeyID ||
+		owner.Model != t.Model || owner.Action != t.Action || owner.UpstreamTaskID != id ||
+		owner.Status == StatusFailed || owner.Status == StatusCancelled {
+		return nil
+	}
+	if err := s.loadRun(context.Background(), owner); err != nil {
+		return nil
+	}
+	hash := func(t *Task) string {
+		meta := parseTaskRequestMeta(t.RequestMetaJSON)
+		if meta.CreatedWithKey {
+			return ""
+		}
+		if t.run == nil {
+			return meta.RequestHash
+		}
+		if t.run.IdempotencyKey != nil {
+			return ""
+		}
+		return t.run.RequestHash
+	}
+	if request := hash(t); request == "" || request != hash(owner) {
+		return nil
+	}
+	return owner
+}
+
+// bindLegacy is the only v1 binding write, including callbacks. Lock and
+// re-read first so an early callback cannot be overwritten by a late POST.
+func (s *Service) bindLegacy(ctx context.Context, t *Task, id, detail string, callback bool) error {
+	var current Task
+	var pending bool
+	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND task_id=?", t.ID, t.TaskID).Take(&current).Error; err != nil {
+			return err
+		}
+		if parseTaskRequestMeta(current.RequestMetaJSON).ConflictHash != "" || current.WorkflowVersion == 2 || current.ChannelID != t.ChannelID || current.ChannelConfigID != t.ChannelConfigID || current.CredentialID != t.CredentialID || current.Provider != t.Provider {
+			return errRemoteConflict
+		}
+		if current.UpstreamTaskID != "" {
+			if !upstreamTaskIDMatches(current.UpstreamTaskID, id) {
+				return errRemoteConflict
+			}
+			return nil
+		}
+		if current.Status != StatusQueued && current.Status != StatusRunning {
+			return errStaleRun
+		}
+		scope, err := s.legacyScope(tx, &current)
+		if err != nil {
+			return err
+		}
+		key := taskRemoteOwner{Provider: t.Provider, AccountScope: scope, Operation: "tasks", UpstreamID: id, TaskID: t.TaskID, Stage: 1, Attempt: 1}
+		if err := s.claimRemote(tx, &current, key); err != nil {
+			return err
+		}
+		meta := parseTaskRequestMeta(current.RequestMetaJSON)
+		meta.AccountScope, meta.AwaitingCallbackBind = scope, false
+		if callback {
+			meta.CallbackBoundAt = s.Now().Unix()
+		}
+		raw, err := json.Marshal(meta)
+		if err != nil {
+			return err
+		}
+		updates := map[string]any{"upstream_task_id": id, "request_meta_json": string(raw)}
+		if !callback {
+			updates["billing_detail"] = clipReason(detail, 500)
+		}
+		err = tx.Transaction(func(inner *gorm.DB) error {
+			return requireChange(inner.Model(&Task{}).Where("id=? AND upstream_task_id='' AND status IN ?", t.ID, []string{StatusQueued, StatusRunning}).Updates(updates))
+		})
+		if err != nil {
+			// Commit the verified ID to its owner even when the legacy column
+			// could not be updated. The worker retries only this local write.
+			pending = true
+			return nil
+		}
+		current.UpstreamTaskID, current.RequestMetaJSON = id, string(raw)
+		if !callback {
+			current.BillingDetail = detail
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	*t = current
+	if pending {
+		return errUnavailable
+	}
+	return nil
+}
+
+func (s *Service) finishLegacyCreate(t *Task, id, detail string, duplicate bool) (*Task, error) {
+	err := s.bindLegacy(context.Background(), t, id, detail, false)
+	if err == nil {
+		s.Wake()
+		return t, nil
+	}
+	if !errors.Is(err, errRemoteConflict) {
+		s.markAwaitingCallbackBind(t, "bind_pending")
+		t.Phase = phaseConfirming
+		return t, nil
+	}
+	if original := s.duplicateTask(t, id, duplicate, err); original != nil {
+		// Release this request's hold and quota together, and only while its own
+		// placeholder is still unbound. The original task remains authoritative.
+		if err := s.DB.Transaction(func(tx *gorm.DB) error {
+			if err := requireChange(tx.Where("id=? AND upstream_task_id='' AND status=?", t.ID, StatusQueued).Delete(&Task{})); err != nil {
+				return err
+			}
+			if err := ledger.Release(tx, t.HoldID); err != nil {
+				return err
+			}
+			return identity.AddKeyUsageSigned(tx, t.APIKeyID, t.HoldAmountUSD.Neg())
+		}); err != nil {
+			return nil, errUnavailable
+		}
+		return original, nil
+	}
+	meta := parseTaskRequestMeta(t.RequestMetaJSON)
+	meta.ConflictHash = digest(id)
+	encoded, _ := json.Marshal(meta)
+	// A racing, authenticated callback may have completed this task already.
+	// Never settle the callback's task as failed on a conflicting late POST.
+	if res := s.DB.Model(&Task{}).Where("id=? AND upstream_task_id='' AND status=?", t.ID, StatusQueued).Update("request_meta_json", string(encoded)); res.Error == nil && res.RowsAffected == 1 {
+		s.settleFailure(t, errRemoteConflict.Error(), false)
+	}
+	return nil, errRemoteConflict
+}
+
+func (s *Service) recoverLegacyBindings(ctx context.Context) {
+	var rows []struct {
+		Task
+		ObservedID string
+	}
+	if err := s.DB.WithContext(ctx).Raw(`SELECT t.*, b.upstream_id AS observed_id FROM tasks t
+   JOIN task_remote_owners b ON b.task_id=t.task_id AND b.stage=1
+   WHERE t.workflow_version=1 AND t.status IN ('queued','running') AND t.upstream_task_id=''
+   ORDER BY t.updated_at,t.id LIMIT 100`).Scan(&rows).Error; err != nil {
+		return
+	}
+	for i := range rows {
+		row := &rows[i]
+		if err := s.bindLegacy(ctx, &row.Task, row.ObservedID, row.BillingDetail, false); err != nil && s.Log != nil {
+			s.Log.Warn("legacy media receipt pending", "task", row.TaskID)
+		}
+	}
+}

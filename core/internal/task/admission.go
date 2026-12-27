@@ -21,6 +21,7 @@ var (
 	errParentPending       = errors.New("parent task has not completed successfully")
 	errUnavailable         = errors.New("task admission temporarily unavailable")
 	errCreateWindow        = errors.New("model creation rate limit exceeded")
+	errIdempotencyDisabled = errors.New("Idempotency-Key is not enabled for this model and organization")
 	errIdempotencyConflict = errors.New("idempotency key already used for a different request")
 	errRemoteConflict      = errors.New("upstream task identity conflict")
 	errStaleRun            = errors.New("task has a newer owner or revision")

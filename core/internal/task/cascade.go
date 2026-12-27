@@ -52,6 +52,10 @@ type cascadeTaskMeta struct {
 
 // taskRequestMeta 封装 tasks.request_meta_json 的完整内部状态（向后兼容旧平铺 KV 字段）。
 type taskRequestMeta struct {
+	CreatedWithKey        bool             `json:"created_with_key,omitempty"`
+	RequestHash           string           `json:"request_hash,omitempty"`
+	AccountScope          string           `json:"account_scope,omitempty"`
+	ConflictHash          string           `json:"conflict_hash,omitempty"`
 	DurationSource        string           `json:"duration_source,omitempty"`
 	AdapterVersion        string           `json:"adapter_version,omitempty"`
 	ProtocolAction        string           `json:"protocol_action,omitempty"`
@@ -107,6 +111,7 @@ func encodeRequestMetaFullWithCallback(
 	safetyAuto bool,
 ) string {
 	meta := taskRequestMeta{
+		CreatedWithKey: in.IdempotencyKey != "",
 		InboundPath:    strings.TrimSpace(in.InboundPath),
 		AdapterVersion: in.protocol.Version, ProtocolAction: in.protocol.Action,
 		Cascade:              cascade,
