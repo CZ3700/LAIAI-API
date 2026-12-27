@@ -443,22 +443,30 @@ func (r *Relay) chargeRealtimeTurn(parent context.Context, sess *realtimeSession
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), realtimeSettlementTimeout)
 	defer cancel()
 	err := r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		h, already, herr := ledger.CreateHoldSharded(tx, sess.orgID, ledger.AccountUserCredit, sess.reqID, ledger.HoldInput{
+		// Lock first, charge only after the idempotency check. A replay may
+		// arrive after the original charge exhausted the key's allowance.
+		exists, err := identity.LockKeyQuotaForOrg(tx, sess.orgID, sess.keyID)
+		if err != nil {
+			return err
+		}
+		h, already, err := ledger.CreateHoldSharded(tx, sess.orgID, ledger.AccountUserCredit, sess.reqID, ledger.HoldInput{
 			IdempotencyKey: idem, Amount: cost, RefType: "realtime", RefID: sess.reqID,
 		})
-		if herr != nil {
-			return herr
+		if err != nil {
+			return err
+		}
+		if err := checkCreditAccount(tx, sess.orgID, h.AccountID); err != nil {
+			return err
 		}
 		if already {
 			if h.Status != ledger.HoldCaptured || !h.CapturedAmount.Equal(cost) || h.RefType != "realtime" || h.RefID != sess.reqID {
 				return errors.New("realtime: inconsistent prior settlement")
 			}
 			// A replay cannot consume either the balance or key quota twice.
-			var owner ledger.Account
-			return tx.Select("id").Where("id = ? AND org_id = ? AND type = ?", h.AccountID, sess.orgID, ledger.AccountUserCredit).Take(&owner).Error
+			return nil
 		}
-		if _, err := ledger.SettleHoldExact(tx, h.ID, cost, "realtime", sess.reqID, "realtime turn "+itoa(sess.seq)); err != nil {
-			return err
+		if !exists {
+			return identity.ErrKeyInvalid
 		}
 		// No deferred write-behind for realtime, even for unrestricted keys.
 		// Key quota and the journal must commit or roll back together.
@@ -469,7 +477,8 @@ func (r *Relay) chargeRealtimeTurn(parent context.Context, sess *realtimeSession
 		if !ok {
 			return errRealtimeQuota
 		}
-		return nil
+		_, err = ledger.SettleHoldExact(tx, h.ID, cost, "realtime", sess.reqID, "realtime turn "+itoa(sess.seq))
+		return err
 	})
 	if err == nil {
 		sess.cost = sess.cost.Add(cost)

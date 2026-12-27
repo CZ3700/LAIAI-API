@@ -15,6 +15,7 @@ import (
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // A POST is never replayed. An expired submitting lease without a confirmed
@@ -97,6 +98,23 @@ func responseNow(db *gorm.DB) (int64, error) {
 	return ts, err
 }
 
+// All gateways lock the key before its ledger hold. Limited keys acquire
+// that lock with the reservation itself. New jobs require a live key row.
+func (f *responseFunds) reserveQuota(tx *gorm.DB, key *identity.APIKey, now time.Time) error {
+	if f.QuotaReserved {
+		ok, err := identity.ReserveKeyQuotaForOrg(tx, key.OrgID, key.ID, f.Hold, now)
+		if err == nil && !ok {
+			return errResponseQuota
+		}
+		return err
+	}
+	exists, err := identity.LockKeyQuotaForOrg(tx, key.OrgID, key.ID)
+	if err == nil && !exists {
+		return identity.ErrKeyInvalid
+	}
+	return err
+}
+
 func (r *Relay) stageResponse(ctx context.Context, key *identity.APIKey, inv *invocation.Invocation, e *protocolEnvelope, funds responseFunds) (*responseJob, error) {
 	if r.Keyring == nil || e.targetProfile.RetentionSeconds <= 0 {
 		return nil, errBindingConflict
@@ -120,18 +138,25 @@ func (r *Relay) stageResponse(ctx context.Context, key *identity.APIKey, inv *in
 		j.ExpiresAt = now + min(int64(e.targetProfile.RetentionSeconds), int64(localResponseRetention/time.Second))
 		j.LeaseUntil = now + responseLeaseSeconds
 		j.NextPoll = j.LeaseUntil
+		if err := funds.reserveQuota(tx, key, time.Unix(now, 0)); err != nil {
+			return err
+		}
 		// Distinct from synchronous usage: the startup sweep must never free
 		// a background hold while an external operation may still be active.
-		hold, _, err := ledger.CreateHoldSharded(tx, key.OrgID, ledger.AccountUserCredit, inv.RequestID, ledger.HoldInput{
+		hold, already, err := ledger.CreateHoldSharded(tx, key.OrgID, ledger.AccountUserCredit, inv.RequestID, ledger.HoldInput{
 			IdempotencyKey: "response:" + inv.RequestID, Amount: funds.Hold, RefType: "response", RefID: inv.RequestID,
 		})
 		if err != nil {
 			return err
 		}
-		j.HoldID = hold.ID
-		if funds.QuotaReserved && !identity.ReserveKeyQuota(tx, key.ID, funds.Hold) {
-			return errResponseQuota
+		if already {
+			// A prior reservation never authorizes another upstream POST.
+			return errBindingConflict
 		}
+		if err := checkCreditAccount(tx, key.OrgID, hold.AccountID); err != nil {
+			return err
+		}
+		j.HoldID = hold.ID
 		if err := tx.Create(j).Error; err != nil {
 			return err
 		}
@@ -313,6 +338,36 @@ func (f *responseFunds) cost(u usage) (decimal.Decimal, string, error) {
 	return actual, fmt.Sprintf("model=%s in=%d cached=%d out=%d ×%s", f.Price.Model, u.PromptTokens, u.Cached(), u.CompletionTokens, f.Ratio), nil
 }
 
+// Shard account IDs are cached. Confirm ownership of the row actually
+// reserved by the ledger before committing a new charge or accepting a replay.
+func checkCreditAccount(tx *gorm.DB, orgID, accountID uint64) error {
+	err := tx.Select("id").Where("id = ? AND org_id = ? AND type = ?", accountID, orgID, ledger.AccountUserCredit).
+		Take(&ledger.Account{}).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		ledger.InvalidateOrgMetaCache(tx, orgID)
+	}
+	return err
+}
+
+// A terminal observation can outlive its original key. Match the immutable
+// reservation and lock its owner in the same transaction as the settlement.
+func (j *responseJob) lockResponseHold(tx *gorm.DB, amount decimal.Decimal) (*ledger.Hold, error) {
+	lock := clause.Locking{Strength: "UPDATE"}
+	var h ledger.Hold
+	if err := tx.Clauses(lock).
+		Where("id = ? AND idempotency_key = ? AND ref_type = ? AND ref_id = ?", j.HoldID, "response:"+j.RequestID, "response", j.RequestID).
+		Take(&h).Error; err != nil {
+		return nil, err
+	}
+	if !h.Amount.Round(8).Equal(amount.Round(8)) {
+		return nil, errBindingConflict
+	}
+	if err := checkCreditAccount(tx.Clauses(lock), j.OrgID, h.AccountID); err != nil {
+		return nil, err
+	}
+	return &h, nil
+}
+
 func (r *Relay) settleResponse(ctx context.Context, j *responseJob) error {
 	var f responseFunds
 	if !j.canSettle() || json.Unmarshal([]byte(j.Funds), &f) != nil {
@@ -349,26 +404,39 @@ func (r *Relay) settleResponse(ctx context.Context, j *responseJob) error {
 			return err
 		}
 		inv.DurationMs = int(max(int64(0), now-j.SubmittedAt) * 1000)
-		q := j.cas(tx).Where("state=? AND lease_until=0", j.State).Updates(map[string]any{"settled": true, "revision": j.Revision + 1, "updated_unix": now})
+		q := j.cas(tx).Where("state=? AND lease_until=0 AND hold_id=?", j.State, j.HoldID).
+			Updates(map[string]any{"settled": true, "revision": j.Revision + 1, "updated_unix": now})
 		if err := responseChanged(q); err != nil {
 			return err
 		}
-		if j.State == "rejected" {
-			if err := ledger.Release(tx, j.HoldID); err != nil {
-				return err
-			}
-		} else {
-			if _, err := ledger.SettleHoldExact(tx, j.HoldID, actual, "response", j.RequestID, detail); err != nil {
-				return err
-			}
-		}
-		if f.QuotaReserved {
-			err = identity.AddKeyUsageSigned(tx, j.APIKeyID, actual.Sub(f.Hold))
-		} else {
-			err = identity.RecordUnlimitedKeyUsage(tx, j.APIKeyID, actual, time.Unix(now, 0))
-		}
+		exists, err := identity.LockKeyQuotaForOrg(tx, j.OrgID, j.APIKeyID)
 		if err != nil {
 			return err
+		}
+		hold, err := j.lockResponseHold(tx, f.Hold)
+		if err != nil {
+			return err
+		}
+		if j.State == "rejected" {
+			if err := ledger.Release(tx, hold.ID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := ledger.SettleHoldExact(tx, hold.ID, actual, "response", j.RequestID, detail); err != nil {
+				return err
+			}
+		}
+		if exists {
+			if f.QuotaReserved {
+				// Refund exactly the stored reservation, even when the original
+				// estimate carried more precision than NUMERIC(20,8).
+				err = identity.AddKeyUsageSigned(tx, j.APIKeyID, actual.Sub(hold.Amount))
+			} else {
+				err = identity.RecordUnlimitedKeyUsage(tx, j.APIKeyID, actual, time.Unix(now, 0))
+			}
+			if err != nil {
+				return err
+			}
 		}
 		return r.Rec.FinishResponse(tx, inv)
 	})
