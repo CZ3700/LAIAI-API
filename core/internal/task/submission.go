@@ -77,7 +77,7 @@ func submissionHash(in SubmitInput) (string, error) {
 	// aliases of a generic create have no additional action component.
 	path := strings.TrimPrefix(in.InboundPath, "/v1/")
 	route := ""
-	for _, prefix := range []string{"/api/v1/tools/", "/ent/v2/", "text-to-video/", "image-to-video/", "omni-video/"} {
+	for _, prefix := range []string{"/api/v1/tools/", "/api/v1/services/aigc/image2video/", "/ent/v2/", "text-to-video/", "image-to-video/", "omni-video/"} {
 		if strings.HasPrefix(strings.TrimPrefix(path, "/"), strings.TrimPrefix(prefix, "/")) {
 			route = strings.TrimPrefix(path, "/")
 			break
@@ -819,6 +819,9 @@ func (s *Service) prepareClaim(ctx context.Context, in SubmitInput) (mediaPolicy
 	r, previous, err := s.claimSubmission(ctx, in, p)
 	if err != nil || previous != nil {
 		return p, nil, previous, err
+	}
+	if in.requireWorkflow && r == nil {
+		return p, nil, nil, errUnsupportedAction
 	}
 	if r != nil && !r.Admitted {
 		r.AssetReuseDisabled = p.DisableAssetReuse

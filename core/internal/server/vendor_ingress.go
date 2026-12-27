@@ -84,9 +84,5 @@ func (v vendorIngress) register() {
 		v.task("POST", "/"+action+"/:model_id", "kling", []string{"kling_video"}, "/kling", v.ts.HandleKlingV3NativeCreate)
 	}
 	v.task("GET", "/tasks", "kling", []string{"kling_video"}, "/kling", v.ts.HandleKlingV3NativeList)
-	ali := []string{"dashscope", "ali", "wan"}
-	for _, prefix := range []string{"/ali", "/alibaba"} {
-		v.task("POST", "/api/v1/services/aigc/video-generation/video-synthesis", "alibaba", ali, prefix, v.ts.HandleDashScopeNativeCreate)
-		v.task("GET", "/api/v1/tasks/:id", "alibaba", ali, prefix, v.ts.HandleDashScopeNativeGet)
-	}
+	v.registerAlibaba()
 }

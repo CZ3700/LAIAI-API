@@ -541,7 +541,18 @@ func (s *Service) HandleDashScopeNativeGet(c *gin.Context) {
 		c.JSON(http.StatusOK, mediaKitResponse(t, meta))
 		return
 	}
-	c.JSON(http.StatusOK, forward.WrapDashScopeQuery(taskToOfficialView(t)))
+	view := taskToOfficialView(t)
+	if relay.VendorFamily(c.Request.Context()) == "alibaba" {
+		// v1 persisted the vendor URL itself. The existing authenticated
+		// content handler can stream it without disclosing its signature.
+		if !view.Versioned && view.ResultURL != "" {
+			view.ResultURL = "/v1/videos/" + t.TaskID + "/content"
+		}
+		if view.FailReason != "" {
+			view.FailReason = "DashScope task failed"
+		}
+	}
+	c.JSON(http.StatusOK, forward.WrapDashScopeQuery(view))
 }
 
 func mediaKitResponse(t *Task, meta *taskRequestMeta) map[string]any {

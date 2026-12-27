@@ -256,6 +256,8 @@ type SubmitInput struct {
 	InboundPath string
 	// RequestBaseURL：当前请求推断出的可公网回源根地址，用于改写上游 callback_url。
 	RequestBaseURL string
+	// Only v2 can deliver encrypted, scoped task artifacts.
+	requireWorkflow bool
 }
 
 var (
@@ -1674,6 +1676,11 @@ func (s *Service) settleCancel(t *Task, reason string) {
 // （org 隔离、用户可见的 API 数据，与向客户端转发上游错误同性质）；invocation error_brief
 // 与 stdout 日志一律用合成摘要——上游可控文本不进操作日志/请求日志（红线 7，对抗 review）。
 func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, upstreamOrigin bool, invCode int, result QueryResult) {
+	if upstreamOrigin && t.WorkflowVersion == 2 && remoteProvider(t.Provider) == "dashscope" {
+		// A DashScope failure may echo the account's task ID or a signed URL.
+		// Store only a public reason so other query and callback views are safe.
+		reason = "DashScope task failed"
+	}
 	reason = clipReason(reason, 1024) // fail_reason VARCHAR(1024) 上限（0156；按字节截断比字符限制更保守）
 	brief := "task failed"
 	if targetStatus == StatusCancelled {

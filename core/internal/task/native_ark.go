@@ -89,6 +89,12 @@ func (s *Service) resolveTaskForwardForChannel(ctx context.Context, ch *relay.Ch
 	if err != nil && !isMissingRuleTable(err) {
 		return nil, errUnavailable
 	}
+	if relay.VendorFamily(ctx) == "alibaba" {
+		if !relay.AllowsDashScopeRoute(path, rule) {
+			return nil, relay.ErrNoChannel
+		}
+		return rule, nil
+	}
 	if rule == nil && ch != nil {
 		rule = forward.InferVideoForwardFromBaseURL(ch.BaseURL)
 	}
@@ -231,6 +237,9 @@ func anyFloat64(v any) (float64, bool) {
 		return float64(x), true
 	case int64:
 		return float64(x), true
+	case json.Number:
+		n, err := x.Float64()
+		return n, err == nil
 	case string:
 		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
 		return f, err == nil

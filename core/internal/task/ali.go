@@ -90,7 +90,10 @@ func (aliTask) SubmitRequestWithForward(
 	if err != nil {
 		return nil, err
 	}
-	upPath := "/api/v1/services/aigc/video-generation/video-synthesis"
+	upPath := relay.DashScopeVideo
+	if in.protocol.Native && in.InboundPath == relay.DashScopeImageVideo {
+		upPath = in.InboundPath
+	}
 	if fwd != nil && fwd.UpstreamPath != "" {
 		upPath = forward.ExpandUpstreamPath(fwd.UpstreamPath, upstreamModel, "")
 	}
@@ -183,27 +186,36 @@ func (aliTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential 
 // aliResp：提交/查询共用外壳。顶层 code 非空=请求级错误；output.task_status=任务态。
 type aliResp struct {
 	Usage struct {
-		VideoDuration any `json:"video_duration"`
+		VideoDuration       any `json:"video_duration"`
+		Duration            any `json:"duration"`
+		OutputVideoDuration any `json:"output_video_duration"`
 	} `json:"usage"`
 	Code    string `json:"code"`
 	Message string `json:"message"`
 	Output  struct {
-		TaskID     string `json:"task_id"`
-		TaskStatus string `json:"task_status"`
-		VideoURL   string `json:"video_url"`
-		Code       string `json:"code"`    // 任务级错误码
-		Message    string `json:"message"` // 任务级错误消息
+		TaskID     string          `json:"task_id"`
+		TaskStatus string          `json:"task_status"`
+		VideoURL   string          `json:"video_url"`
+		Results    json.RawMessage `json:"results"`
+		Code       string          `json:"code"`    // 任务级错误码
+		Message    string          `json:"message"` // 任务级错误消息
 	} `json:"output"`
 }
 
 func (aliTask) ParseSubmit(resp *http.Response) (string, error) {
+	rejection := func(reason string) error {
+		if resp.Request != nil && relay.VendorFamily(resp.Request.Context()) == "alibaba" {
+			reason = "DashScope rejected request parameters"
+		}
+		return &UpstreamRejectedError{StatusCode: http.StatusBadRequest, Message: reason}
+	}
 	raw, err := readCreateReceipt(resp)
 	if err != nil {
 		return "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if resp.StatusCode == http.StatusBadRequest {
-			return "", &UpstreamRejectedError{StatusCode: resp.StatusCode, Message: clipReason(string(raw), 300)}
+			return "", rejection(clipReason(string(raw), 300))
 		}
 		return "", fmt.Errorf("ali: submit status %d", resp.StatusCode)
 	}
@@ -215,7 +227,7 @@ func (aliTask) ParseSubmit(resp *http.Response) (string, error) {
 	// Throttling/InvalidApiKey/Quota 等渠道侧故障走换渠道（对抗 review 修）。
 	if parsed.Code != "" {
 		if submitErrorIsClientFault(parsed.Code + " " + parsed.Message) {
-			return "", &UpstreamRejectedError{StatusCode: http.StatusBadRequest, Message: parsed.Message}
+			return "", rejection(parsed.Message)
 		}
 		return "", fmt.Errorf("ali: submit failed upstream (code=%s)", parsed.Code)
 	}
@@ -263,8 +275,17 @@ func (aliTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, e
 		out.Status = StatusRunning
 	case "SUCCEEDED":
 		out.Status = StatusSucceeded
-		out.Duration, out.DurationSource = trustedDuration(parsed.Usage.VideoDuration, nil)
-		out.ResultURL = parsed.Output.VideoURL // OSS 直链，无需二跳
+		out.Duration, out.DurationSource = trustedDuration(firstAnyNonNil(parsed.Usage.VideoDuration, parsed.Usage.OutputVideoDuration, parsed.Usage.Duration), nil)
+		out.ResultURL = parsed.Output.VideoURL
+		if out.ResultURL == "" && len(parsed.Output.Results) > 0 {
+			var result struct {
+				VideoURL string `json:"video_url"`
+			}
+			if err := json.Unmarshal(parsed.Output.Results, &result); err != nil {
+				return QueryResult{}, errUnavailable
+			}
+			out.ResultURL = result.VideoURL
+		}
 	case "FAILED", "CANCELED", "UNKNOWN":
 		out.ProviderCancelled = parsed.Output.TaskStatus == "CANCELED"
 		out.Status = StatusFailed
