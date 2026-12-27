@@ -269,7 +269,7 @@ func (volcengineTask) SubmitRequestWithForward(
 	credential string,
 	in SubmitInput,
 ) (*http.Request, error) {
-	upstreamModel := ch.UpstreamModel(in.Model)
+	upstreamModel := in.wireModel(ch)
 	raw := make(map[string]any, len(in.RawBody)+len(in.Params)+2)
 	maps.Copy(raw, in.RawBody)
 	for k, v := range in.Params {

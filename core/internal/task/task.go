@@ -217,6 +217,7 @@ func NewService(db *gorm.DB, kr *crypto.Keyring, log *slog.Logger) *Service {
 }
 
 type SubmitInput struct {
+	resolvedModel  string
 	modelLimits    string
 	parts          []videoPart
 	parent         *Task
@@ -1927,7 +1928,7 @@ func (s *Service) sendUpstreamCancel(ctx context.Context, t *Task, cancelPath, a
 	if err != nil || s.validateDispatchCredential(ctx, ch, t.OrgID, credID, t.Model, enc) != nil {
 		return ErrTaskNotCancellable
 	}
-	expanded := forward.ExpandUpstreamPath(cancelPath, ch.UpstreamModel(t.Model), t.UpstreamTaskID)
+	expanded := forward.ExpandUpstreamPath(cancelPath, cmp.Or(t.UpstreamModel, ch.UpstreamModel(t.Model)), t.UpstreamTaskID)
 	parsedURL, err := forward.JoinUpstreamURL(ch.BaseURL, expanded)
 	if err != nil {
 		return err

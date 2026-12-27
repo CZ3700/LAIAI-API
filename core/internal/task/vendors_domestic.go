@@ -72,7 +72,7 @@ func (klingV3Task) SubmitRequestWithForward(
 	if err != nil {
 		return nil, err
 	}
-	upstreamModel := ch.UpstreamModel(in.Model)
+	upstreamModel := in.wireModel(ch)
 	raw := buildAdapterInputMap(in)
 	upPath := "/text-to-video/${model}"
 	if fwd != nil && fwd.UpstreamPath != "" {
@@ -297,7 +297,7 @@ func (minimaxV2Task) SubmitRequestWithForward(
 	credential string,
 	in SubmitInput,
 ) (*http.Request, error) {
-	upstreamModel := ch.UpstreamModel(in.Model)
+	upstreamModel := in.wireModel(ch)
 	raw := buildAdapterInputMap(in)
 	payload := forward.BuildMiniMaxVideoBody(upstreamModel, raw)
 	if in.protocol.Native {
@@ -533,7 +533,7 @@ func (jimengVideoTask) SubmitRequestWithForward(
 	if !ok {
 		return nil, fmt.Errorf("jimeng_video: credential must be access_key:secret_key")
 	}
-	upstreamModel := ch.UpstreamModel(in.Model)
+	upstreamModel := in.wireModel(ch)
 	raw := buildAdapterInputMap(in)
 	payload := forward.BuildJimengVideoBody(upstreamModel, raw)
 	body, err := json.Marshal(payload)
@@ -724,7 +724,7 @@ func (tencentVodVideoTask) SubmitRequestWithForward(
 	if err != nil {
 		return nil, err
 	}
-	upstreamModel := ch.UpstreamModel(in.Model)
+	upstreamModel := in.wireModel(ch)
 	raw := buildAdapterInputMap(in)
 	payload := forward.BuildTencentVODVideoBody(upstreamModel, subAppID, raw)
 	body, err := json.Marshal(payload)
@@ -912,7 +912,7 @@ func (volcMediaEnhanceTask) SubmitRequestWithForward(
 	credential string,
 	in SubmitInput,
 ) (*http.Request, error) {
-	upstreamModel := ch.UpstreamModel(in.Model)
+	upstreamModel := in.wireModel(ch)
 	raw := buildAdapterInputMap(in)
 	payload := forward.BuildVolcMediaEnhanceBody(upstreamModel, raw)
 	if in.protocol.Native {
@@ -1099,7 +1099,7 @@ func (openaiVideoTask) SubmitRequestWithForward(
 	in SubmitInput,
 ) (*http.Request, error) {
 	payload := buildAdapterInputMap(in)
-	payload["model"] = ch.UpstreamModel(in.Model)
+	payload["model"] = in.wireModel(ch)
 	if len(in.Content) > 0 {
 		payload["content"] = in.Content
 	}
@@ -1109,7 +1109,7 @@ func (openaiVideoTask) SubmitRequestWithForward(
 	}
 	upPath := "/v1/video/generations"
 	if fwd != nil && fwd.UpstreamPath != "" {
-		upPath = forward.ExpandUpstreamPath(fwd.UpstreamPath, ch.UpstreamModel(in.Model), "")
+		upPath = forward.ExpandUpstreamPath(fwd.UpstreamPath, in.wireModel(ch), "")
 	}
 	parsedURL, err := forward.JoinUpstreamURL(ch.BaseURL, upPath)
 	if err != nil {

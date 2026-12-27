@@ -124,7 +124,7 @@ func (viduTask) SubmitRequestWithForward(
 			raw["images"] = toAnySlice(imgs)
 		}
 	}
-	upstreamModel := ch.UpstreamModel(in.Model)
+	upstreamModel := in.wireModel(ch)
 	dynPath := forward.ResolveViduDynamicPath("/ent/v2/img2video", in.RequestPath, raw)
 	if strings.HasSuffix(dynPath, "/reference2video") && strings.Contains(upstreamModel, "viduq2") {
 		upstreamModel = "viduq2"
@@ -218,7 +218,7 @@ func (viduTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential
 		pathParams["images"] = toAnySlice(images)
 	}
 	path := viduSubmitPath(pathParams)
-	model := in.Model
+	model := in.wireModel(ch)
 	// reference2video 只接受裸 viduq2（去 -pro/-turbo 后缀，对标 New API，对抗 review LOW）
 	if path == "/reference2video" && strings.Contains(model, "viduq2") {
 		model = "viduq2"

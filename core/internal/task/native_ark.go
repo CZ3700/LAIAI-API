@@ -125,10 +125,8 @@ func (s *Service) taskPrice(ctx context.Context, model string) (*relay.ModelPric
 }
 
 func resolveTaskUpstreamModel(ch *relay.Channel, binding *pricing.ModelRuleBinding, model string) string {
-	if ch != nil {
-		if up := ch.UpstreamModel(model); up != "" && up != model {
-			return up
-		}
+	if up, matched := ch.MatchUpstreamModel(model); matched {
+		return up
 	}
 	if binding != nil && strings.TrimSpace(binding.ModelAlias) != "" {
 		return strings.TrimSpace(binding.ModelAlias)
@@ -137,13 +135,22 @@ func resolveTaskUpstreamModel(ch *relay.Channel, binding *pricing.ModelRuleBindi
 }
 
 func applyTaskUpstreamModel(ch *relay.Channel, binding *pricing.ModelRuleBinding, in SubmitInput) SubmitInput {
-	if ch != nil && ch.UpstreamModel(in.Model) != in.Model {
-		return in
-	}
-	if binding != nil && strings.TrimSpace(binding.ModelAlias) != "" {
-		in.Model = strings.TrimSpace(binding.ModelAlias)
+	if in.resolvedModel == "" {
+		in.resolvedModel = resolveTaskUpstreamModel(ch, binding, in.Model)
 	}
 	return in
+}
+
+// Keep the public model available for authorization and action names. An
+// already resolved wire target must never be run through mapping a second time.
+func (in SubmitInput) wireModel(ch *relay.Channel) string {
+	if in.resolvedModel != "" {
+		return in.resolvedModel
+	}
+	if ch == nil {
+		return in.Model
+	}
+	return ch.UpstreamModel(in.Model)
 }
 
 func (s *Service) resolveTaskForwardByEID(ctx context.Context, eid, model string) *forward.ResolvedForward {
@@ -364,7 +371,7 @@ func buildTaskSubmitRequest(ctx context.Context, ad Adaptor, ch *relay.Channel, 
 		return req, err
 	}
 	if fwd.UpstreamPath != "" {
-		expanded := forward.ExpandUpstreamPath(fwd.UpstreamPath, ch.UpstreamModel(in.Model), "")
+		expanded := forward.ExpandUpstreamPath(fwd.UpstreamPath, in.wireModel(ch), "")
 		parsedURL, uerr := forward.JoinUpstreamURL(ch.BaseURL, expanded)
 		if uerr != nil {
 			return nil, uerr

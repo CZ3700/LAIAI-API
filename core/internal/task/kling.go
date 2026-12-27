@@ -174,6 +174,7 @@ func (klingTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credentia
 	if err != nil {
 		return nil, err
 	}
+	in.Model = in.wireModel(ch)
 	body, action := klingSubmitBody(in)
 	url := strings.TrimRight(ch.BaseURL, "/") + "/v1/videos/" + action
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))

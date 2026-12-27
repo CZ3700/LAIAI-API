@@ -59,7 +59,7 @@ func (hailuoTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credenti
 	for k, v := range in.Params {
 		payload[k] = v
 	}
-	payload["model"] = in.Model
+	payload["model"] = in.wireModel(ch)
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err

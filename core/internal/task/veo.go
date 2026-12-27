@@ -108,7 +108,7 @@ func (veoTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential 
 		return nil, err
 	}
 	// base_url 含版本段（档案默认 https://generativelanguage.googleapis.com/v1beta）
-	url := strings.TrimRight(ch.BaseURL, "/") + "/models/" + in.Model + ":predictLongRunning"
+	url := strings.TrimRight(ch.BaseURL, "/") + "/models/" + in.wireModel(ch) + ":predictLongRunning"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err

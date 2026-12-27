@@ -77,7 +77,7 @@ func (aliTask) SubmitRequestWithForward(
 			raw["images"] = anyImgs
 		}
 	}
-	upstreamModel := ch.UpstreamModel(in.Model)
+	upstreamModel := in.wireModel(ch)
 	if in.protocol.Version != "" && raw["input"] == nil {
 		raw = conversionInput(in)
 	}
@@ -162,7 +162,7 @@ func (aliTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential 
 			parameters[k] = v // 其余（size/resolution/duration/watermark/seed…）进 parameters
 		}
 	}
-	payload := map[string]any{"model": in.Model, "input": input}
+	payload := map[string]any{"model": in.wireModel(ch), "input": input}
 	if len(parameters) > 0 {
 		payload["parameters"] = parameters
 	}

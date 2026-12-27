@@ -90,7 +90,7 @@ func (soraTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential
 	for k, v := range in.Params {
 		payload[k] = v
 	}
-	payload["model"] = in.Model // 平台权威覆盖
+	payload["model"] = in.wireModel(ch) // 平台权威覆盖
 	if _, ok := payload["seconds"]; !ok {
 		if d, ok2 := payload["duration"]; ok2 { // duration(数字) → seconds(字符串) 方言换算
 			if f, ok3 := d.(float64); ok3 {

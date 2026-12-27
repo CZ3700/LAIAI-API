@@ -532,7 +532,7 @@ func videoActionRequest(ctx context.Context, ch *relay.Channel, key string, in S
 }
 
 func encodeActionWire(ctx context.Context, ch *relay.Channel, key string, in SubmitInput, endpoint string) (*http.Request, error) {
-	model := ch.UpstreamModel(in.Model)
+	model := in.wireModel(ch)
 	var body io.Reader
 	ct := "application/json"
 	switch in.videoWire {
