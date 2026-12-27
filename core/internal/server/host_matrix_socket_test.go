@@ -2,11 +2,12 @@ package server
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +17,21 @@ import (
 
 type hostSocket struct {
 	action, ref, path, upstream, auth, event string
+}
+
+func (tc hostSocket) matches(event wireMap) bool {
+	if event["type"] != tc.event {
+		return false
+	}
+	if tc.action == "realtime" {
+		want, ok := hostObject([]byte(rtDoneFixture))
+		return ok && reflect.DeepEqual(event, want)
+	}
+	requestID, _ := event["request_id"].(string)
+	want, ok := hostObject([]byte(strings.Replace(protocolResponseOK, "private-model", "test-model", 1)))
+	return ok && strings.HasPrefix(requestID, "log_") && reflect.DeepEqual(event, wireMap{
+		"type": "response.completed", "request_id": requestID, "response": want,
+	})
 }
 
 func (tc hostSocket) dial(t *testing.T, target, key, scenario string) (int, string) {
@@ -32,7 +48,7 @@ func (tc hostSocket) dial(t *testing.T, target, key, scenario string) (int, stri
 	defer h.Body.Close()
 	if err != nil {
 		raw, e := io.ReadAll(h.Body)
-		if e != nil || !json.Valid(raw) || !bytes.Contains(raw, []byte(`"error"`)) || bytes.Contains(raw, []byte("synthetic-private")) {
+		if e != nil || !hostError(raw) || bytes.Contains(raw, []byte("synthetic-private")) {
 			t.Fatalf("bad handshake error %d", h.StatusCode)
 		}
 		return h.StatusCode, "handshake_error"
@@ -50,19 +66,18 @@ func (tc hostSocket) dial(t *testing.T, target, key, scenario string) (int, stri
 	} else {
 		wsCreate(t, c, "", "hello", "")
 	}
-	var event wireMap
-	if err := c.ReadJSON(&event); err != nil {
+	kind, payload, err := c.ReadMessage()
+	event, ok := hostObject(payload)
+	if err != nil || kind != websocket.TextMessage || !ok {
 		t.Fatalf("missing response event %s %v", scenario, err)
 	}
 	if scenario == "success" {
-		response, ok := event["response"].(map[string]any)
-		if !ok || event["type"] != tc.event || response["usage"] == nil || (tc.action == "responses.ws" && (response["status"] != "completed" || response["id"] != "resp_a")) {
+		if !tc.matches(event) {
 			t.Fatal("missing valid final event")
 		}
 		return h.StatusCode, "event"
 	}
-	payload, _ := json.Marshal(event)
-	if event["type"] != "error" || event["error"] == nil || bytes.Contains(payload, []byte("synthetic-private")) {
+	if event["type"] != "error" || !hostError(payload) || bytes.Contains(payload, []byte("synthetic-private")) {
 		t.Fatal("missing sanitized error event")
 	}
 	return h.StatusCode, fmt.Sprintf("error_%v", event["status"])
