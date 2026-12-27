@@ -434,6 +434,12 @@ func TestP06WSPendingHandshake(t *testing.T) {
 		}
 		denied[ev["stream_id"]] = true
 	}
+	// Locally rejecting C/D is independent of when the upstream accepts
+	// and decodes A/B. Wait for both reads, still require exactly two.
+	until := time.Now().Add(3 * time.Second)
+	for f.hits.Load() < 2 && time.Now().Before(until) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if !denied["C"] || !denied["D"] || f.hits.Load() != 2 {
 		t.Fatalf("pre-handshake traffic bypassed multiplex limit: %v, hits=%d", denied, f.hits.Load())
 	}

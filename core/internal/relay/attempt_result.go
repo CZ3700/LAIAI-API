@@ -48,12 +48,12 @@ func resolveAttempt(u usage, upstream error, w *wireWriter, clientErr error) att
 	switch {
 	case errors.Is(upstream, errResponseIncomplete):
 		r.terminal = "incomplete"
+	case errors.Is(upstream, errClientDelivery), errors.Is(upstream, context.Canceled):
+		r.terminal = "unknown"
 	case errors.Is(upstream, errMissingTerminal), errors.Is(upstream, errStreamReadFail):
 		r.terminal = "truncated"
 	case errors.Is(upstream, errStreamStalled), errors.Is(upstream, errFirstProgress), errors.Is(upstream, errStreamMaxDuration), errors.Is(upstream, context.DeadlineExceeded):
 		r.terminal = "timeout"
-	case errors.Is(upstream, errClientDelivery), errors.Is(upstream, context.Canceled):
-		r.terminal = "unknown"
 	case upstream != nil:
 		r.terminal = "failed"
 	case u.FinishReason == "content_filter" || u.FinishReason == "refusal":

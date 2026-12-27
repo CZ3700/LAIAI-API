@@ -184,6 +184,7 @@ func (e *ExtensionCall) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 	if err == nil && !p.finished {
 		err = errMissingTerminal
 	}
+	p.u.metadataOnly = !p.modelOutput && !p.u.completed
 	return p.u, textBytes, endStream(c, err)
 }
 

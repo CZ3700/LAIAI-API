@@ -2025,6 +2025,10 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	}
 	if streamErr != nil && !errors.Is(streamErr, errResponseIncomplete) && !wire.committed && origReqCtx.Err() == nil {
 		code := upstreamFailureStatus(streamErr)
+		// Record the uncommitted upstream outcome before writing a gateway
+		// error. The first gateway error byte is never model content.
+		result := resolveAttempt(u, streamErr, wire, nil)
+		budget.trace.complete(result, resp.StatusCode, u.CompletionTokens, u.Present && !u.missingOutput)
 		r.release(hold.ID)
 		r.observe(ch.ID, false)
 		budget.circuit.Finish(CircuitFailure)
@@ -2106,6 +2110,11 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 	}
 	r.settleTokens(origReqCtx, tokens, u.PromptTokens+u.CompletionTokens, u.Present && !u.missingInput && !u.missingOutput)
+	if streamErr != nil && u.metadataOnly && u.Present {
+		// Do not estimate either missing half from a frame containing no
+		// model output. Preserve explicit counters, including zeroes.
+		u.missingInput, u.missingOutput = false, false
+	}
 	if streamErr != nil && u.metadataOnly && !u.Present {
 		// Keep the conservative rate reservation separate from payment.
 		// Do not bill a per-request fee or estimate tokens from framing.

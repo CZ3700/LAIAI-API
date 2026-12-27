@@ -217,7 +217,11 @@ func (s *responseChatStream) chunk(delta gin.H, final bool) error {
 			result["usage"] = responseChatUsage(s.usage)
 		}
 	}
-	return s.emit(result)
+	err := s.emit(result)
+	if err == nil && !final && delta["role"] == nil {
+		s.emitted = true
+	}
+	return err
 }
 
 // Keep HTTP streaming incremental. On the terminal snapshot, emit only data
@@ -475,6 +479,7 @@ func (openaiResponsesAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, in
 		}
 	}
 	if err != nil {
+		s.usage.metadataOnly = !s.emitted
 		if e := s.sink.check(); e != nil {
 			return s.usage, s.sent, errors.Join(errClientDelivery, e)
 		}

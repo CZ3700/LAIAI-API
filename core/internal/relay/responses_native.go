@@ -583,7 +583,10 @@ func (b responsesBridge) pipe(c *gin.Context, body io.Reader, stream bool) (usag
 		got.completed = u.completed && !bridge.st.failed
 		u = got
 	} else if bridge.st.failed || err != nil {
-		u = usage{}
+		// A generated error envelope or heartbeat contains no model output.
+		// Keep the source adapter's partial indication when the bridge already
+		// delivered a text or tool item.
+		u = usage{metadataOnly: !stream || bridge.st.nextIndex == 0 || u.metadataOnly}
 	}
 	switch {
 	case bridge.sink.err != nil:

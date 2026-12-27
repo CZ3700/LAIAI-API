@@ -21,6 +21,7 @@ type chatWireFunction struct {
 	Arguments string `json:"arguments"`
 }
 type chatWirePart struct {
+	Role             string            `json:"role"`
 	Content          json.RawMessage   `json:"content"`
 	ReasoningContent string            `json:"reasoning_content"`
 	Reasoning        string            `json:"reasoning"`
@@ -43,6 +44,7 @@ type chatWireChoice struct {
 	FinishReason string        `json:"finish_reason"`
 }
 type chatWireFrame struct {
+	Object  string           `json:"object"`
 	Choices []chatWireChoice `json:"choices"`
 	Error   json.RawMessage  `json:"error"`
 	Usage   json.RawMessage  `json:"usage"`
@@ -50,27 +52,29 @@ type chatWireFrame struct {
 }
 
 type toolProgress struct {
-	hasName bool
-	args    []byte
+	id, name, kind string
+	args           []byte
 }
 type choiceProgress struct {
 	seenContent bool
 	finished    bool
 	tools       map[int]*toolProgress
+	legacy      bool
 }
 type chatProgress struct {
-	textOnly  bool
-	textBytes int64
-	first     choiceProgress
-	seenFirst bool
-	others    map[int]*choiceProgress
-	expected  int
-	argBytes  int
-	u         usage
-	pending   []byte
-	output    bool
-	finished  bool
-	count     int
+	textOnly    bool
+	textBytes   int64
+	first       choiceProgress
+	seenFirst   bool
+	others      map[int]*choiceProgress
+	expected    int
+	argBytes    int
+	u           usage
+	pending     []byte
+	output      bool
+	modelOutput bool
+	finished    bool
+	count       int
 }
 
 func presentJSON(b []byte) bool { return len(b) > 0 && !bytes.Equal(b, []byte("null")) }
@@ -91,35 +95,126 @@ func (p *chatProgress) choice(idx int) *choiceProgress {
 	return p.others[idx]
 }
 
-func (p *chatProgress) appendArgs(state *choiceProgress, idx int, fn chatWireFunction) error {
+// Metadata can arrive separately. Only new names and argument bytes
+// represent actual tool progress. Repeated IDs and empty deltas must not
+// renew the first-content or idle timer.
+func (p *chatProgress) appendArgs(state *choiceProgress, idx int, kind, id string, fn chatWireFunction) (bool, error) {
 	if idx < 0 || idx >= maxChoiceCount || len(fn.Arguments) > maxToolArgumentBytes-p.argBytes {
-		return errInvalidOutput
+		return false, errInvalidOutput
+	}
+	if kind != "" && kind != "function" && kind != "custom" && kind != "function_call" {
+		return false, errInvalidOutput
 	}
 	if state.tools == nil {
 		state.tools = make(map[int]*toolProgress)
 	}
+	legacy := kind == "function_call"
+	if len(state.tools) > 0 && state.legacy != legacy {
+		return false, errInvalidOutput
+	}
+	state.legacy = legacy
 	t := state.tools[idx]
 	if t == nil {
+		if fn.Name == "" && fn.Arguments == "" && id == "" {
+			return false, nil
+		}
 		t = &toolProgress{}
 		state.tools[idx] = t
 	}
-	t.hasName = t.hasName || fn.Name != ""
+	if kind != "" {
+		if t.kind != "" && t.kind != kind {
+			return false, errInvalidOutput
+		}
+		t.kind = kind
+	}
+	if id != "" {
+		if t.id != "" && t.id != id {
+			return false, errInvalidOutput
+		}
+		t.id = id
+	}
+	progress := len(fn.Arguments) > 0
+	if fn.Name != "" {
+		if t.name != "" && t.name != fn.Name {
+			return false, errInvalidOutput
+		}
+		progress = progress || t.name == ""
+		t.name = fn.Name
+	}
 	p.argBytes += len(fn.Arguments)
 	t.args = append(t.args, fn.Arguments...)
-	return nil
+	return progress, nil
 }
 
 func (s *choiceProgress) valid(implicit bool) bool {
 	if !s.seenContent || (!s.finished && !implicit) {
 		return false
 	}
-	for _, tool := range s.tools {
-		if !tool.hasName || len(tool.args) == 0 || !json.Valid(tool.args) {
+	ids := map[string]struct{}{}
+	for i := 0; i < len(s.tools); i++ {
+		t := s.tools[i]
+		if t == nil || !nonblank(t.name) || (!s.legacy && !nonblank(t.id)) {
+			return false
+		}
+		if _, exists := ids[t.id]; exists {
+			return false
+		}
+		ids[t.id] = struct{}{}
+		if t.kind != "custom" && !validToolArguments(string(t.args)) {
 			return false
 		}
 	}
 	return true
 }
+
+// Keep text on the allocation-free path. Typed parts must themselves be
+// meaningful. The array container, null members and empty strings are not.
+func chatContent(raw json.RawMessage) (bool, error) {
+	if !presentJSON(raw) {
+		return false, nil
+	}
+	if raw[0] == '"' {
+		return len(raw) > 2, nil
+	}
+	if raw[0] != '[' {
+		return false, errInvalidOutput
+	}
+	var parts []struct {
+		Type    string  `json:"type"`
+		Text    *string `json:"text"`
+		Refusal *string `json:"refusal"`
+		Image   *struct {
+			URL string `json:"url"`
+		} `json:"image_url"`
+	}
+	if json.Unmarshal(raw, &parts) != nil {
+		return false, errInvalidOutput
+	}
+	has := false
+	for _, v := range parts {
+		switch v.Type {
+		case "text", "output_text":
+			if v.Text == nil {
+				return false, errInvalidOutput
+			}
+			has = has || *v.Text != ""
+		case "refusal":
+			if v.Refusal == nil {
+				return false, errInvalidOutput
+			}
+			has = has || *v.Refusal != ""
+		case "image_url":
+			if v.Image == nil || v.Image.URL == "" {
+				return false, errInvalidOutput
+			}
+			has = true
+		default:
+			return false, errInvalidOutput
+		}
+	}
+	return has, nil
+}
+
 func (p *chatProgress) complete() bool {
 	if !p.seenFirst || len(p.others)+1 < max(1, p.expected) || !p.first.valid(len(p.others) == 0) {
 		return false
@@ -175,10 +270,10 @@ func (p *chatProgress) parse(raw []byte, stream bool) (eventKind, error) {
 	}
 	kind := eventMetadata
 	if presentJSON(f.Usage) {
-		if err := p.readUsage(f.Usage); err != nil {
-			return eventFailed, err
-		}
 		kind = eventUsage
+	}
+	if !p.textOnly && (f.Object == "text_completion" || f.Object == "response") {
+		return eventFailed, errInvalidOutput
 	}
 	if p.textOnly && len(f.Choices) == 0 && !presentJSON(f.Usage) {
 		return eventFailed, errInvalidOutput
@@ -193,6 +288,9 @@ func (p *chatProgress) parse(raw []byte, stream bool) (eventKind, error) {
 			}
 			p.textBytes += int64(len(*ch.Text))
 		}
+		if !p.textOnly && (ch.Text != nil || stream && ch.Message != nil || !stream && ch.Delta != nil) {
+			return eventFailed, errInvalidOutput
+		}
 		state := p.choice(ch.Index)
 		if state == nil || state.finished {
 			return eventFailed, errInvalidOutput
@@ -205,33 +303,56 @@ func (p *chatProgress) parse(raw []byte, stream bool) (eventKind, error) {
 			return eventFailed, errInvalidOutput
 		}
 		if part != nil {
-			text := presentJSON(part.Content) && !bytes.Equal(part.Content, []byte(`""`)) && !bytes.Equal(part.Content, []byte("[]"))
-			if text && part.Content[0] != '"' && part.Content[0] != '[' {
+			if part.Role != "" && part.Role != "assistant" {
 				return eventFailed, errInvalidOutput
+			}
+			text, err := chatContent(part.Content)
+			if err != nil {
+				return eventFailed, err
 			}
 			if text || part.ReasoningContent != "" || part.Reasoning != "" || part.Refusal != "" || presentJSON(part.Audio) {
 				state.seenContent = true
 				kind = eventDelta
 			}
 			if part.FunctionCall != nil {
-				if err := p.appendArgs(state, 0, *part.FunctionCall); err != nil {
+				progress, err := p.appendArgs(state, 0, "function_call", "", *part.FunctionCall)
+				if err != nil {
 					return eventFailed, err
 				}
-				state.seenContent = true
-				kind = eventTool
+				if progress {
+					state.seenContent = true
+					kind = eventTool
+				}
 			}
 			for i, tc := range part.Tools {
 				idx := tc.Index
 				if !stream {
 					idx = i
 				}
-				if tc.Type != "custom" || !presentJSON(tc.Custom) {
-					if err := p.appendArgs(state, idx, tc.Function); err != nil {
-						return eventFailed, err
+				if presentJSON(tc.Custom) {
+					if tc.Type != "" && tc.Type != "custom" || tc.Function.Name != "" || tc.Function.Arguments != "" {
+						return eventFailed, errInvalidOutput
 					}
+					var item struct {
+						Name  string `json:"name"`
+						Input string `json:"input"`
+					}
+					if tc.Custom[0] != '{' || json.Unmarshal(tc.Custom, &item) != nil {
+						return eventFailed, errInvalidOutput
+					}
+					tc.Type = "custom"
+					tc.Function = chatWireFunction{Name: item.Name, Arguments: item.Input}
+				} else if tc.Type == "custom" && (tc.Function.Name != "" || tc.Function.Arguments != "") {
+					return eventFailed, errInvalidOutput
 				}
-				state.seenContent = true
-				kind = eventTool
+				progress, err := p.appendArgs(state, idx, tc.Type, tc.ID, tc.Function)
+				if err != nil {
+					return eventFailed, err
+				}
+				if progress {
+					state.seenContent = true
+					kind = eventTool
+				}
 			}
 		}
 		if ch.Text != nil && *ch.Text != "" {
@@ -246,6 +367,9 @@ func (p *chatProgress) parse(raw []byte, stream bool) (eventKind, error) {
 				state.seenContent = true
 				kind = eventIncomplete
 			}
+			if !finishMatchesTools(ch.FinishReason, len(state.tools)) || ch.FinishReason == "tool_calls" && state.legacy || ch.FinishReason == "function_call" && (!state.legacy || len(state.tools) == 0) {
+				return eventFailed, errInvalidOutput
+			}
 			p.u.FinishReason = sanitizeErrCode(ch.FinishReason)
 			state.finished = true
 		}
@@ -254,6 +378,13 @@ func (p *chatProgress) parse(raw []byte, stream bool) (eventKind, error) {
 			if !state.valid(false) {
 				return eventFailed, errInvalidOutput
 			}
+		}
+	}
+	// Apply counters only after validating the entire frame. In particular a
+	// corrupt later choice must not overwrite previously confirmed usage.
+	if presentJSON(f.Usage) {
+		if err := p.readUsage(f.Usage); err != nil {
+			return eventFailed, err
 		}
 	}
 	return kind, nil
@@ -332,6 +463,9 @@ func (p *chatProgress) consume(c *gin.Context, e *protocolEvent) error {
 		return nil
 	}
 	p.output = true
+	if e.kind == eventDelta || e.kind == eventTool {
+		p.modelOutput = true
+	}
 	if len(p.pending) > 0 {
 		n, err := c.Writer.Write(p.pending)
 		p.pending = nil
@@ -380,28 +514,49 @@ func endStream(c *gin.Context, err error) error {
 	}
 	return err
 }
+
+// readTail validates only a record the reader already obtained on disconnect.
+// Never parse error notices or vendor control events as billable reports.
+func (p *chatProgress) readTail(e *protocolEvent) {
+	if !p.modelOutput || p.finished || len(e.data) > ordinaryEventBytes || len(e.data) == 0 {
+		return
+	}
+	switch string(bytes.TrimSpace(e.name)) {
+	case "", "message", "chunk", "delta", "usage", "chat.completion.chunk":
+	default:
+		return
+	}
+	obj, ok := strictObject(e.data)
+	if !ok || obj["usage"] == nil {
+		return
+	}
+	if kind, _ := obj["type"].(string); kind != "" && kind != "usage" && kind != "chat.completion.chunk" {
+		return
+	}
+	if choices, included := obj["choices"]; included {
+		if _, ok := choices.([]any); !ok {
+			return
+		}
+	}
+	prior := p.u
+	if _, err := p.parse(e.data, true); err != nil {
+		p.u = prior
+	}
+}
+
 func (openaiAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error) {
 	sseHeaders(c)
 	p := chatProgress{expected: c.GetInt(chatChoiceCountKey)}
 	ctx := c.Request.Context()
 	cfg := streamRuntimeFrom(ctx)
 	if cfg.grace > 0 {
-		cfg.tailUsage = func(e *protocolEvent) {
-			if !p.output || len(e.data) > ordinaryEventBytes {
-				return
-			}
-			var tail struct {
-				Usage json.RawMessage `json:"usage"`
-			}
-			if unmarshalJSON(e.data, &tail) == nil {
-				_ = p.readUsage(tail.Usage)
-			}
-		}
+		cfg.tailUsage = p.readTail
 		ctx = withStreamRuntime(ctx, cfg)
 	}
 	err := pumpProtocol(ctx, body, c.Writer, func(e *protocolEvent) error { return p.consume(c, e) })
 	if err == nil && !p.finished {
 		err = errMissingTerminal
 	}
+	p.u.metadataOnly = !p.modelOutput && !p.u.completed
 	return p.u, p.count, endStream(c, err)
 }
