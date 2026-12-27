@@ -55,6 +55,40 @@ func TestG4SoakStream(t *testing.T) {
 	}
 }
 
+func TestG4SoakMediaResultMismatch(t *testing.T) {
+	for _, tc := range []struct{ status, url, want string }{
+		{"queued", "", "media terminal with nonterminal status"},
+		{"running", "", "media terminal with nonterminal status"},
+		{"failed", "", "media terminal without success"},
+		{"private-status", "https://example.invalid/private", "media terminal without success"},
+		{"succeeded", "", "media terminal missing artifact link"},
+		{"succeeded", "https://example.invalid/private", "media terminal unexpected artifact link"},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			const task = "tsk_probe"
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Request-Id", "request")
+				switch r.URL.Path {
+				case mediaPath:
+					w.WriteHeader(http.StatusAccepted)
+					fmt.Fprintf(w, `{"id":%q}`, task)
+				case mediaPath + "/" + task:
+					fmt.Fprintf(w, `{"id":%q,"phase":"terminal","status":%q,"result_url":%q}`, task, tc.status, tc.url)
+				default:
+					t.Error("invalid result fetched")
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer gateway.Close()
+			client := soakClient{soakConfig: soakConfig{URL: gateway.URL, Keys: [2]string{"owner", "other"}}, http: gateway.Client()}
+			err := client.media(t.Context(), 0, "g4-000000", map[string]any{})
+			if err == nil || err.Error() != tc.want {
+				t.Errorf("wrong or unbounded diagnostic for %s", tc.want)
+			}
+		})
+	}
+}
+
 func TestG4SoakTaskRequestID(t *testing.T) {
 	const task = "tsk_01mav64fy5g8q2na6x93ctqy95"
 	const request = "tsk_01mav64fy34sd8km89qw8hhbdg"

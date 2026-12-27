@@ -341,8 +341,17 @@ func (c *soakClient) media(ctx context.Context, owner int, tag string, row map[s
 			return errors.New("task poll identity")
 		}
 		if view.Phase == "terminal" {
-			if view.Status != "succeeded" || view.URL != path {
-				return errors.New("wrong terminal media result")
+			// Keep the exact pass criterion while distinguishing a mixed
+			// status/phase from a bad link. Never log the URL or raw status.
+			switch {
+			case view.Status == "queued" || view.Status == "running":
+				return errors.New("media terminal with nonterminal status")
+			case view.Status != "succeeded":
+				return errors.New("media terminal without success")
+			case view.URL == "":
+				return errors.New("media terminal missing artifact link")
+			case view.URL != path:
+				return errors.New("media terminal unexpected artifact link")
 			}
 			row["reads"] = polls
 			break
