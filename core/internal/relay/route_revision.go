@@ -52,6 +52,10 @@ func optionalRouteTable(tx *gorm.DB, table string) bool {
 }
 
 func loadRouteSnapshotWithKeyring(db *gorm.DB, kr *crypto.Keyring) (*routeSnapshot, error) {
+	return loadRouteSnapshotFor(db, kr, NewExtensionStore(db))
+}
+
+func loadRouteSnapshotFor(db *gorm.DB, kr *crypto.Keyring, extensions *ExtensionStore) (*routeSnapshot, error) {
 	var next *routeSnapshot
 	opts := &sql.TxOptions{}
 	if db.Dialector.Name() == "postgres" {
@@ -72,7 +76,7 @@ func loadRouteSnapshotWithKeyring(db *gorm.DB, kr *crypto.Keyring) (*routeSnapsh
 		if err := next.loadCatalog(tx); err != nil {
 			return err
 		}
-		next.extensions, err = LoadExtensionSnapshot(tx)
+		next.extensions, err = extensions.snapshot(tx)
 		if err != nil {
 			return err
 		}

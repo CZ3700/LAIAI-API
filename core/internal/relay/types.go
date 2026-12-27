@@ -24,6 +24,7 @@ var (
 
 type Channel struct {
 	routeView             *routeSnapshot
+	taskDeployment        *taskDeployment
 	hasSubRelations       bool
 	credentialUnavailable bool
 	inheritedCredential   bool
@@ -304,11 +305,31 @@ func (c *Channel) upstreamURL(defaultPath string) string {
 }
 
 // UpstreamModel 返回该渠道上游实际使用的模型名（无映射/解析失败 → 原名）。
-// 优先级：channel_models.upstream_model / channel.model_mapping > 原名。
+// 优先级：channel_models.upstream_model / channel.model_mapping > 快照模型别名 > 原名。
 // 计费、调用记录、对外响应一律用对外名；映射只影响上游请求体。
 func (c *Channel) UpstreamModel(model string) string {
-	v, _ := c.mappedModel(model)
+	v, _ := c.resolvedModel(model)
 	return v
+}
+
+// Explicit mappings (including identity mappings) win. The bool tells
+// callers with no route snapshot whether a catalog fallback is still needed.
+func (c *Channel) resolvedModel(model string) (string, bool) {
+	if up, ok := c.mappedModel(model); ok {
+		return up, true
+	}
+	if c != nil && c.routeView != nil {
+		if b := c.routeView.catalog.bindings[model]; b != nil {
+			if alias := strings.TrimSpace(b.ModelAlias); alias != "" {
+				return alias, true
+			}
+		}
+		return model, true
+	}
+	if c != nil && c.taskDeployment != nil && c.taskDeployment.public == model {
+		return c.taskDeployment.actual, true
+	}
+	return model, false
 }
 
 // ModelForwardRuleID returns any explicit per-channel per-model forward_rule_id override.

@@ -177,6 +177,10 @@ func (s *ExtensionStore) load(tx *gorm.DB, digest string, approved bool) (Extens
 	if len(digest) != 64 || tx.Where("digest = ?", digest).Take(&version).Error != nil {
 		return version, nil, ErrAdapterUnavailable
 	}
+	return s.checkedVersion(version, approved)
+}
+
+func (s *ExtensionStore) checkedVersion(version ExtensionVersion, approved bool) (ExtensionVersion, *compiledAdapter, error) {
 	var pkg SignedAdapter
 	if forward.DecodeAdapterJSON([]byte(version.PackageJSON), &pkg) != nil {
 		return version, nil, ErrAdapterUnavailable
@@ -188,7 +192,7 @@ func (s *ExtensionStore) load(tx *gorm.DB, digest string, approved bool) (Extens
 	}
 	key := forward.AdapterKey{Provider: version.Provider, Version: version.Version, Operation: version.Operation}
 	ad, err := registry.Lookup(key, false, false, now)
-	if err != nil || ad.digest != digest ||
+	if err != nil || ad.digest != version.Digest ||
 		version.Driver != ad.manifest.Driver || version.ExpiresAt != pkg.ExpiresAt || version.SigningKey != pkg.KeyID || version.SubmitPath != ad.manifest.Path ||
 		version.HostMin != ad.manifest.HostMin || version.HostMax != ad.manifest.HostMax {
 		return version, nil, ErrAdapterUnavailable
@@ -427,6 +431,11 @@ func (s *ExtensionStore) changeBinding(ctx context.Context, digest string, scope
 	return next, err
 }
 
+func validExtensionConfig(ch *Channel) bool {
+	return ch != nil && ch.Converter == "" && ch.Proxy == "" && ch.UpstreamPath == "" &&
+		(strings.TrimSpace(ch.HeaderOverride) == "" || ch.HeaderOverride == "{}")
+}
+
 func loadExtensionChannel(tx *gorm.DB, scope ExtensionScope) (*Channel, error) {
 	ch, err := LoadChannelForID(tx, scope.ChannelID)
 	if err != nil || ch.Status != 1 || ch.OwnerOrgID != 0 && ch.OwnerOrgID != scope.OrgID || !ch.ServesModel(scope.Model) {
@@ -442,39 +451,11 @@ func loadExtensionChannel(tx *gorm.DB, scope ExtensionScope) (*Channel, error) {
 			return nil, ErrAdapterUnavailable
 		}
 	}
-	if ch.Converter != "" || ch.Proxy != "" || ch.UpstreamPath != "" || strings.TrimSpace(ch.HeaderOverride) != "" && ch.HeaderOverride != "{}" ||
+	if !validExtensionConfig(ch) ||
 		ValidateAdvancedUpstreamURL(ch.BaseURL, ch.OwnerOrgID == 0 && AllowPrivateFromDB(tx)) != nil {
 		return nil, ErrAdapterUnavailable
 	}
 	return ch, nil
-}
-
-type ExtensionSnapshot struct {
-	bindings map[extensionTarget]ExtensionBinding
-}
-
-// LoadExtensionSnapshot accepts the caller's read-only route transaction. It
-// deliberately excludes executable bytes, secrets, approval and revocation.
-func LoadExtensionSnapshot(tx *gorm.DB) (*ExtensionSnapshot, error) {
-	var rows []ExtensionBinding
-	snapshot := &ExtensionSnapshot{bindings: map[extensionTarget]ExtensionBinding{}}
-	if tx.Dialector.Name() == "sqlite" && !tx.Migrator().HasTable(&ExtensionBinding{}) {
-		return snapshot, nil
-	}
-	if err := tx.Where("digest <> ''").Find(&rows).Error; err != nil {
-		return nil, err
-	}
-	for _, row := range rows {
-		snapshot.bindings[row.Target] = row
-	}
-	return snapshot, nil
-}
-
-func (r *Relay) extensionSnapshot(ctx context.Context, snap *routeSnapshot) (*ExtensionSnapshot, error) {
-	if snap != nil && snap.extensions != nil {
-		return snap.extensions, nil
-	}
-	return LoadExtensionSnapshot(r.DB.WithContext(ctx))
 }
 
 func extensionScopeHash(ch *Channel, model string) string {

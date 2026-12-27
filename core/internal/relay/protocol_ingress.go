@@ -39,6 +39,7 @@ type protocolEnvelope struct {
 	previousID                          string
 	store, background, prewarm, managed bool
 	orgID, keyID                        uint64
+	sessionRef                          *extensionReference
 	publicModel                         string
 	objects                             []protocolObject
 	sensitive, directory                bool
@@ -153,6 +154,13 @@ func (r *Relay) planProtocol(c *gin.Context, key *identity.APIKey, e *protocolEn
 	if issue := r.planContinuation(c.Request.Context(), key, e, model); issue != nil {
 		return nil, issue
 	}
+	if session := strings.TrimSpace(c.GetHeader("X-Session-Id")); session != "" && e.sessionRef == nil {
+		ref, err := r.Extensions.activeReference(c.Request.Context(), key.OrgID, key.ID, "session", session)
+		if err != nil {
+			return nil, &protocolProblem{503, "service_unavailable", "", "adapter session unavailable"}
+		}
+		e.sessionRef = ref
+	}
 	snap, d := r.protocolRoutes(e.snapshot, key, model, pref, e)
 	if len(e.decisions) > 0 {
 		if e.demand.limited {
@@ -175,6 +183,9 @@ func (r *Relay) planProtocol(c *gin.Context, key *identity.APIKey, e *protocolEn
 			}
 		}
 		return snap, nil
+	}
+	if e.sessionRef != nil {
+		return nil, &protocolProblem{503, "service_unavailable", "", "adapter session unavailable"}
 	}
 	if e.parent != nil && (e.ws == nil || d.missing == "") {
 		return nil, bindingNotFound()

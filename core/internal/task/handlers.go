@@ -274,6 +274,7 @@ func (s *Service) HandleContent(c *gin.Context) {
 		taskErr(c, http.StatusBadGateway, "task target unavailable")
 		return
 	}
+	ch = ch.ForTaskContinuation(t.Model, t.UpstreamModel)
 	ad, err := s.taskAdaptor(c.Request.Context(), ch, nil, t.OrgID, t.APIKeyID, t.Model, t.TaskID, true)
 	if err != nil {
 		taskErr(c, http.StatusBadGateway, "provider unavailable")

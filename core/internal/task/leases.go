@@ -188,6 +188,7 @@ func (s *Service) continuationChannel(ctx context.Context, t *Task) (*relay.Chan
 	if !taskTargetMatches(t, ch) {
 		return nil, 0, "", "", errUnavailable
 	}
+	ch = ch.ForTaskContinuation(t.dispatchModel(), t.UpstreamModel)
 	id, enc, ok := s.credentialForContinuation(ctx, ch, t.OrgID, t.CredentialID, t.dispatchModel())
 	if !ok || t.CredentialID != 0 && id != t.CredentialID {
 		return nil, 0, "", "", errUnavailable

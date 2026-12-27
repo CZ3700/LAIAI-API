@@ -444,6 +444,10 @@ func (r *Relay) protocolRoutes(s *routeSnapshot, key *identity.APIKey, model str
 		if ch == nil || pref != nil && !pref.allows(ch.Provider) {
 			return
 		}
+		if !r.acceptsChatCandidate(s, key, model, e, ch) {
+			unavailable = true
+			return
+		}
 		d := r.protocolDecisionFor(ch, model, key, e)
 		if d.level != levelNative && d.level != levelConverted {
 			if best.level == levelUnknown || best.level == levelUnsupported && best.missing == "operation" {
@@ -499,25 +503,10 @@ func (r *Relay) protocolRoutes(s *routeSnapshot, key *identity.APIKey, model str
 		}
 	}
 	project := func(cand *routedCandidate) *routedCandidate {
-		if len(cand.ch.subTargets) == 0 {
-			if _, ok := e.decisions[endpointOf(cand.ch)]; ok {
-				return cand
-			}
-			return nil
-		}
-		clone := *cand.ch
-		clone.subTargets = nil
-		for _, sub := range cand.ch.subTargets {
-			if _, ok := e.decisions[protocolEndpoint{cand.ch.ID, sub.ConfigID}]; ok {
-				clone.subTargets = append(clone.subTargets, sub)
-			}
-		}
-		if len(clone.subTargets) == 0 {
-			return nil
-		}
-		cp := *cand
-		cp.ch = &clone
-		return &cp
+		return projectCandidate(cand, func(ch *Channel, configID uint64, _ string) bool {
+			_, ok := e.decisions[protocolEndpoint{ch.ID, configID}]
+			return ok
+		})
 	}
 	for _, c := range candidates {
 		if hit := project(c); hit != nil {

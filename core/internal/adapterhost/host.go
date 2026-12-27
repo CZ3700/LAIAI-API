@@ -53,7 +53,10 @@ type Session struct {
 	isolated, closed bool
 }
 
-func (c Config) trustedExecutable() bool {
+// HasTrustedExecutable checks only the installed binary. Route planning can
+// reject an unavailable driver without starting a process or running a script.
+// Open repeats this check and still requires the live sandbox acknowledgement.
+func (c Config) HasTrustedExecutable() bool {
 	if !filepath.IsAbs(c.Worker) || len(c.SHA256) != 64 {
 		return false
 	}
@@ -67,7 +70,7 @@ func (c Config) trustedExecutable() bool {
 	}
 	defer file.Close()
 	info, e := file.Stat()
-	if e != nil || !os.SameFile(entry, info) || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || info.Size() > 128<<20 {
+	if e != nil || !os.SameFile(entry, info) || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || info.Mode().Perm()&0111 == 0 || info.Size() > 128<<20 {
 		return false
 	}
 	h := sha256.New()
@@ -98,7 +101,7 @@ func Open(ctx context.Context, c Config, script, digest, operation string) (*Ses
 			<-slots
 		}
 	}()
-	if !c.trustedExecutable() {
+	if !c.HasTrustedExecutable() {
 		return nil, ErrIsolation
 	}
 	cmd := exec.Command(c.Worker)
@@ -156,39 +159,65 @@ func (s *Session) stop() {
 	<-slots
 }
 
+func (s *Session) exchangeFrame(in *wire.Request, out *wire.Reply) error {
+	if in != nil && s.encoder.Encode(in) != nil {
+		return ErrUnavailable
+	}
+	if !s.scanner.Scan() {
+		return ErrUnavailable
+	}
+	if in == nil {
+		if s.scanner.Text() != "adapter-sandbox-v1" {
+			return ErrIsolation
+		}
+	} else if forward.DecodeAdapterJSON(s.scanner.Bytes(), out) != nil {
+		return ErrInvalid
+	}
+	return nil
+}
+
 func (s *Session) exchange(ctx context.Context, in *wire.Request, out *wire.Reply, budget time.Duration) error {
-	timer := time.NewTimer(budget)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Keep the hard wall budget around the complete exchange. A suspended
+	// waiter may see both channels ready. Decide by completion time, never by
+	// select's randomized choice between a reply and the expired timer.
+	deadline := time.Now().Add(budget)
+	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
-	done := make(chan error, 1)
+	type completion struct {
+		at  time.Time
+		err error
+	}
+	done := make(chan completion, 1)
 	go func() {
-		if in != nil && s.encoder.Encode(in) != nil {
-			done <- ErrUnavailable
-			return
-		}
-		if !s.scanner.Scan() {
-			done <- ErrUnavailable
-			return
-		}
-		if in == nil {
-			if s.scanner.Text() != "adapter-sandbox-v1" {
-				done <- ErrIsolation
-				return
-			}
-		} else if forward.DecodeAdapterJSON(s.scanner.Bytes(), out) != nil {
-			done <- ErrInvalid
-			return
-		}
-		done <- nil
+		err := s.exchangeFrame(in, out)
+		done <- completion{time.Now(), err}
 	}()
+	result := func(c completion) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !c.at.Before(deadline) {
+			return ErrTimeout
+		}
+		return c.err
+	}
 	ticker := time.NewTicker(2 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		var err error
 		select {
-		case err = <-done:
-			return err
+		case c := <-done:
+			return result(c)
 		case <-timer.C:
-			err = ErrTimeout
+			select {
+			case c := <-done:
+				return result(c)
+			default:
+				err = ErrTimeout
+			}
 		case <-ctx.Done():
 			err = ctx.Err()
 		case <-ticker.C:

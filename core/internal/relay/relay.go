@@ -1328,7 +1328,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	payload.protocol.demand.output = requestedMaxOutput(req)
 	routeSnap, problem := r.planProtocol(c, key, payload.protocol, model, pref)
 	if problem != nil {
-		if !last && (problem.status == 503 || problem.code == "context_length_exceeded") {
+		if !last && payload.protocol.sessionRef == nil && (problem.status == 503 || problem.code == "context_length_exceeded") {
 			return chatNextModel
 		}
 		problem.write(c)
@@ -1553,8 +1553,15 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			inv.ForwardRuleEID = ""
 		}
 		attemptStart = r.Now()
-		extension, extensionErr := r.pinChat(origReqCtx, routeSnap, ch, key, model, strings.TrimSpace(c.GetHeader("X-Session-Id")), stream)
+		extension, extensionErr := r.pinChat(origReqCtx, routeSnap, ch, key, model, strings.TrimSpace(c.GetHeader("X-Session-Id")), stream, payload.protocol.sessionRef)
 		if extensionErr != nil {
+			if usesExtension(ch) && payload.protocol.sessionRef == nil {
+				activeSlotRelease()
+				activeSlotRelease = func() {}
+				cursor.fail(ch, 0, false)
+				lastStatus = http.StatusServiceUnavailable
+				continue
+			}
 			r.release(hold.ID)
 			finish(invocation.StatusNoChannel, http.StatusServiceUnavailable, "adapter unavailable")
 			relayErr(c, http.StatusServiceUnavailable, "adapter unavailable")
@@ -1570,7 +1577,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			pin = extension.ref.CredentialID
 		}
 		credID, credEnc, prePlain, credOK = r.selectProtocolCredential(origReqCtx, payload.protocol, ch, pin)
-		if !credOK && extension != nil {
+		if !credOK && extension != nil && extension.pinned {
 			r.release(hold.ID)
 			finish(invocation.StatusNoChannel, http.StatusServiceUnavailable, "adapter credential unavailable")
 			relayErr(c, http.StatusServiceUnavailable, "adapter credential unavailable")
@@ -1717,6 +1724,11 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		if payload.protocol.ws != nil {
 			class = "ws_turn"
 		}
+		budget.adapterModelDenied = false
+		budget.adapterModelPool = ""
+		if extension != nil {
+			budget.adapterModelPool = adapterModelPool(upReq, ch, credID, upModel)
+		}
 		allowed, skip := r.admitAttempt(origReqCtx, key, ch, budget, wire, upReq, inv.RequestID, class)
 		if !allowed {
 			if upReq.Body != nil {
@@ -1729,7 +1741,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			activeSlotRelease = func() {}
 			lastStatus = budget.status
 			if skip {
-				cursor.fail(ch, 0, false)
+				cursor.fail(ch, credID, budget.adapterModelDenied && extension != nil && !extension.pinned)
 				continue
 			}
 			break
@@ -1785,6 +1797,15 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 				inv.UpstreamErrorCode = extension.ErrorCategory(resp.StatusCode)
 			}
 			r.release(hold.ID)
+			if err == nil && status == http.StatusTooManyRequests && inv.UpstreamErrorCode == "rate_limit" {
+				// Only signed classifications enter the shared retry pool.
+				// Publish the cooldown, then finish without redispatching.
+				budget.reject(origReqCtx, r, resp, inv.UpstreamErrorCode, upstreamDisposition{}, effects)
+				budget.applyWait(c.Writer.Header())
+				finish(invocation.StatusUpstreamError, status, "adapter rate limited")
+				writeUpstreamRejection(c, status, inv.UpstreamErrorCode)
+				return chatDone
+			}
 			finish(invocation.StatusUpstreamError, http.StatusBadGateway, "adapter dispatch failed")
 			relayErr(c, http.StatusBadGateway, "adapter dispatch failed")
 			return chatDone

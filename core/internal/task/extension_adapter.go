@@ -23,13 +23,18 @@ func (s *Service) acceptsNativeTask(ctx context.Context, orgID, keyID uint64, ta
 	return s.extensionStore().AcceptsBuiltinTask(ctx, orgID, keyID, taskID)
 }
 
+func usesNativeTask(provider, converter string) bool {
+	_, native := relay.ProfileFor(provider)
+	return native || taskAdaptors[provider] != nil || converter != ""
+}
+
 // An extension is resolved by the authenticated task identity, never a
 // provider name from the request body. Native task adaptors remain first.
 func (s *Service) taskAdaptor(ctx context.Context, ch *relay.Channel, fwd *forward.ResolvedForward, orgID, keyID uint64, model, taskID string, continuation bool) (Adaptor, error) {
 	if ch == nil {
 		return nil, ErrNoTaskAdaptor
 	}
-	if _, native := relay.ProfileFor(ch.Provider); native || taskAdaptors[ch.Provider] != nil || ch.Converter != "" {
+	if usesNativeTask(ch.Provider, ch.Converter) {
 		if continuation && !s.acceptsNativeTask(ctx, orgID, keyID, taskID) {
 			return nil, relay.ErrAdapterUnavailable
 		}
@@ -124,6 +129,14 @@ func (a *extensionTask) request(ctx context.Context, ch *relay.Channel, credenti
 func (a *extensionTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential string, in SubmitInput) (*http.Request, error) {
 	payload := make(map[string]any, len(in.Params)+2)
 	maps.Copy(payload, in.Params)
+	// Signed video drivers are polled. Customer and platform callbacks
+	// belong to the host's encrypted delivery records, never the plugin.
+	opts, _ := payload["options"].(map[string]any)
+	_, hasNestedCallback := opts["callback_url"]
+	RewriteUpstreamCallbackURL(payload, "")
+	if hasNestedCallback && len(opts) == 1 {
+		delete(payload, "options")
+	}
 	payload["content"], payload["model"] = in.Content, in.Model
 	return a.request(ctx, ch, credential, forward.AdapterSubmit, "", payload)
 }
@@ -135,8 +148,14 @@ func (a *extensionTask) QueryRequest(ctx context.Context, ch *relay.Channel, cre
 
 func (a *extensionTask) read(response *http.Response) (relay.ExtensionTaskResult, error) {
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		if response.StatusCode >= 400 && response.StatusCode < 500 && response.StatusCode != 408 {
-			return relay.ExtensionTaskResult{}, &UpstreamRejectedError{StatusCode: response.StatusCode, Message: a.call.ErrorCategory(response.StatusCode)}
+		// A conflict may refer to a creation that is still in progress.
+		// Only a signed parameter rejection without contrary acceptance
+		// evidence can settle a customer's task synchronously.
+		code := response.StatusCode
+		category := a.call.ErrorCategory(code)
+		if (code == http.StatusBadRequest || code == http.StatusUnprocessableEntity) && category == "invalid_request" &&
+			(len(response.Header.Values("X-Task-Accepted")) == 0 || explicitlyDeclined(response)) {
+			return relay.ExtensionTaskResult{}, &UpstreamRejectedError{StatusCode: code, Message: category}
 		}
 		return relay.ExtensionTaskResult{}, relay.ErrAdapterOutput
 	}

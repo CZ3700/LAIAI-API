@@ -609,12 +609,14 @@ func (c credentialLease) accountQuery(db *gorm.DB) *gorm.DB {
 	return db.Where("owner_org_id = ? AND provider = ? AND project = ? AND account_ref = ?", c.OwnerOrgID, c.Provider, c.Project, c.AccountRef)
 }
 
-func (c credentialLease) available(tx *gorm.DB, model string, now int64) bool {
+// New observations use the deployment name. Read both that and the
+// historical public name, plus any account-wide cooldown.
+func (c credentialLease) available(tx *gorm.DB, now int64, models ...string) bool {
 	if !c.validAt(now) {
 		return false
 	}
 	var n int64
-	err := c.accountQuery(tx.Model(&credentialCooldown{})).Where("(model = '' OR model = ?) AND reset_at > ?", model, now).Count(&n).Error
+	err := c.accountQuery(tx.Model(&credentialCooldown{})).Where("model IN ? AND reset_at > ?", append([]string{""}, models...), now).Count(&n).Error
 	return err == nil && n == 0
 }
 
@@ -633,7 +635,7 @@ func (m *CredentialManager) Test(ctx context.Context, t CredentialTarget) error 
 		return ErrCredentialUnavailable
 	}
 	now, err := m.clock(db)
-	if err != nil || !c.available(db, "", now) {
+	if err != nil || !c.available(db, now) {
 		return ErrCredentialUnavailable
 	}
 	value, err := m.kr.Decrypt(enc)
