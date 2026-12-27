@@ -416,14 +416,16 @@ func seedUserWithCredit(t *testing.T, srv *gin999, email, credit string) (string
 
 func mockUpstreamJSON(t *testing.T, promptTok, completionTok int) *httptest.Server {
 	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer sk-upstream-secret" {
-			t.Errorf("upstream got wrong credential: %q", r.Header.Get("Authorization"))
+			t.Error("upstream received wrong credential")
 		}
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"id":"cmpl-1","choices":[{"message":{"role":"assistant","content":"hello"}}],"usage":{"prompt_tokens":%d,"completion_tokens":%d}}`,
 			promptTok, completionTok)
 	}))
+	t.Cleanup(up.Close)
+	return up
 }
 
 func setupChannelAndPrice(t *testing.T, srv *gin999, baseURL string) {
