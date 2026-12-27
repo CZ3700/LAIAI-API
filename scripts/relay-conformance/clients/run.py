@@ -15,6 +15,10 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from evidence import compare, compatible, parse_replays
+
 runtime, work = map(Path, sys.argv[1:3])
 gateway, node = sys.argv[3:]
 here = Path(__file__).resolve().parent
@@ -28,7 +32,25 @@ claude = modules / "@anthropic-ai" / ("claude-code-" + prefix) / "claude"
 fixture = work / "build/fixture.test"
 trace = work / "candidate/trace.jsonl"
 sample = work / "candidate/project/sample.txt"
-expected = {"openai-python": 8, "openai-js": 8, "anthropic": 4, "google-genai": 3}
+openai_cases = ["chat_json", "chat_stream", "chat_parallel", "chat_parallel_stream",
+                "responses_json", "responses_stream", "responses_parallel", "responses_parallel_stream",
+                "compact", "unauthorized"]
+expected = {
+    "openai-python": openai_cases, "openai-js": openai_cases,
+    "anthropic": ["tool_roundtrip", "count_tokens", "refusal", "unauthorized"],
+    "google-genai": ["tool_roundtrip", "blocked", "unauthorized"],
+}
+openai_replays = ["TestP13SDKReplay/OpenAI", "TestP13SDKReplay/OpenAIChat",
+                  "TestP13FixtureInterleavedTools", "TestP13FixtureCallIdentity"]
+replay_requirements = {
+    "codex-http": ["TestP13CodexReplay/HTTP", "TestP13PinnedClientShapes"],
+    "codex-ws": ["TestP13CodexReplay/WS", "TestP13PinnedClientShapes"],
+    "claude-code": ["TestP13ClaudeCodeReplay", "TestP13FixtureProof"],
+    "openai-python": openai_replays,
+    "openai-js": openai_replays,
+    "anthropic": ["TestP13SDKReplay/Anthropic", "TestP13FixtureProof"],
+    "google-genai": ["TestP13SDKReplay/Google", "TestP13FixtureProof", "TestP13PinnedClientShapes"],
+}
 cases = ["codex-http", "codex-ws", "claude-code", *expected]
 rounds = 3
 
@@ -103,8 +125,8 @@ def kill_group(proc):
     proc.wait()
 
 
-def execute(cmd, env, url=None, timeout=30):
-    proc = subprocess.Popen([*sandbox(url), *map(str, cmd)], env=env, cwd=sample.parent,
+def execute(cmd, env, url=None, timeout=30, *, server=False):
+    proc = subprocess.Popen([*sandbox(url, server=server), *map(str, cmd)], env=env, cwd=sample.parent,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             start_new_session=True)
     try:
@@ -161,6 +183,22 @@ def service(name, upstream=""):
             raise Blocked(name + " did not shut down cleanly")
 
 
+def mini_replays():
+    env = isolated_env(work / "replays")
+    code, _ = execute([python, "-IB", here / "test_evidence.py"], env)
+    require(code == 0, "client evidence gate self-tests failed")
+    code, output = execute([fixture, "-test.v", "-test.run", "^TestP13", "-test.timeout", "60s"],
+                           env, timeout=75, server=True)
+    require(code in (0, 1), "replay process failed")
+    try:
+        result = parse_replays(output, {name for group in replay_requirements.values() for name in group})
+    except ValueError as err:
+        raise Blocked(str(err)) from err
+    require((code == 0) == all(value == "PASS" for value in result.values()), "unaccounted replay failure")
+    print("mini replays", json.dumps(result, sort_keys=True), flush=True)
+    return result
+
+
 def inventory():
     require(sys.version_info[:2] == (3, 12), "Python 3.12 required")
     require(arch is not None, "unsupported architecture")
@@ -193,7 +231,8 @@ def inventory():
                          "module_sha256": digest(modules / "openai/index.js")}
     info["fixtures"] = {p.name: digest(p) for p in [
         fixture, runtime / "legacy.test", runtime / "newapi.test", here / "package-lock.json",
-        here / "requirements.txt", here / "sdk.py", here / "sdk.cjs", here / "read_sample.py"]}
+        here / "requirements.txt", here / "sdk.py", here / "sdk.cjs", here / "read_sample.py",
+        here / "run.py", here / "evidence.py", here / "test_evidence.py"]}
     return codex, info
 
 
@@ -223,6 +262,12 @@ approval_policy = "never"
 cli_auth_credentials_store = "file"
 check_for_update_on_startup = false
 web_search = "disabled"
+[features]
+shell_tool = false
+view_image = false
+image_generation = false
+goals = false
+plugins = false
 [model_providers.local]
 name = "Local"
 wire_api = "responses"
@@ -252,10 +297,11 @@ trust_level = "trusted"
     answers = [i.get("text") for i in items if i.get("type") == "agent_message"]
     ok = (status == 0 and len(calls) == 1 and calls[0].get("server") == "fixture"
           and calls[0].get("tool") == "read_sample" and calls[0].get("status") == "completed"
-          and "fixture-314159" in str(calls[0].get("result"))
+          and (calls[0].get("result") or {}).get("content") == [{"type": "text", "text": "fixture-314159"}]
           and answers == ["fixture-314159"] and events[-1].get("type") == "turn.completed")
     flags = {"supports_websockets": ws, "remote_compaction": "v2", "wire_api": "responses",
-             "model": "gpt-4o-mini", "tools": ["fixture.read_sample"]}
+             "model": "gpt-4o-mini", "tools": ["fixture.read_sample"], "shell_tool": False,
+             "view_image": False, "image_generation": False, "plugins": False}
     return {"passed": ok, "exit": status, "tool_count": len(calls), "flags": flags,
             "config_sha256": hash_config(config), "usage": events[-1].get("usage") if ok else None}
 
@@ -265,8 +311,13 @@ def claude_run(url, key, home):
     env.update(ANTHROPIC_API_KEY=key, ANTHROPIC_BASE_URL=url, CLAUDE_CONFIG_DIR=str(home / ".claude"),
                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1",
                DISABLE_TELEMETRY="1", DISABLE_ERROR_REPORTING="1")
-    settings = ["--bare", "--print", "--output-format", "json", "--tools", "Read",
-                "--allowedTools", "Read", "--model", "claude-sonnet-4-5-20250929"]
+    env["ENABLE_TOOL_SEARCH"] = "false"
+    only_tool = "mcp__fixture__read_sample"
+    mcp = {"mcpServers": {"fixture": {"command": str(python),
+            "args": ["-I", str(here / "read_sample.py"), str(sample)]}}}
+    settings = ["--bare", "--print", "--output-format", "json", "--tools", "",
+                "--strict-mcp-config", "--mcp-config", json.dumps(mcp), "--permission-mode", "dontAsk",
+                "--allowedTools", only_tool, "--model", "claude-sonnet-4-5-20250929"]
     session = str(uuid4())
     runs = [
         ("first", ["--session-id", session], "LOCAL_CLAUDE_MULTI_1 answer one", "fixture-turn-1"),
@@ -276,23 +327,25 @@ def claude_run(url, key, home):
     ]
     results = []
     for name, opts, prompt, answer in runs:
+        before = trace.stat().st_size
         status, output = execute([claude, *settings, *opts, prompt], env, url)
         event = next((row for row in json_lines(output) if row.get("type") == "result"), {})
         ok = (not status and event.get("result") == answer and event.get("stop_reason") == "end_turn"
               and not event.get("is_error"))
-        results.append({"scenario": name, "passed": ok, "exit": status, "usage": event.get("usage")})
+        results.append({"scenario": name, "passed": ok, "exit": status, "usage": event.get("usage"),
+                        "terminal": event.get("stop_reason"), "wire_offset": [before, trace.stat().st_size]})
     return {"passed": all(r["passed"] for r in results), "scenarios": results,
-            "flags": {"tools": ["Read"], "model": "claude-sonnet-4-5-20250929", "bare": True},
+            "flags": {"tools": [only_tool], "builtin_tools": [], "strict_mcp_config": True, "model": "claude-sonnet-4-5-20250929", "bare": True},
             "config_sha256": hash_config([url, settings])}
 
 
 def sdk_run(name, url, key, home):
     env = isolated_env(home)
-    env.update(FIXTURE_TOKEN=key, FIXTURE_URL=url, FIXTURE_JS_PACKAGE=str(runtime / "js/package.json"))
+    env.update(FIXTURE_TOKEN=key, FIXTURE_URL=url, FIXTURE_TRACE=str(trace), FIXTURE_JS_PACKAGE=str(runtime / "js/package.json"))
     cmd = [node, here / "sdk.cjs"] if name == "openai-js" else [python, "-I", here / "sdk.py", name]
     status, output = execute(cmd, env, url, timeout=45)
     results = [r for r in json_lines(output) if "scenario" in r]
-    ok = (status == 0 and len(results) == len({r["scenario"] for r in results}) == expected[name]
+    ok = (status == 0 and [r["scenario"] for r in results] == expected[name]
           and all(r["passed"] for r in results))
     flags = {"model": {"anthropic": "claude-sonnet-4-5-20250929", "google-genai": "gemini-2.5-flash"}.get(
         name, ["gpt-4o", "gpt-4o-mini"]), "retries": 0, "stream": True}
@@ -322,29 +375,89 @@ def verify_wire(client, target, rows):
             return False
         if ws and target == "candidate" and any("stream" in r["fields"] for r in active):
             return False
+        blocked_tools = {"function.exec_command", "function.write_stdin", "function.view_image",
+                         "function.shell", "function.shell_command", "function.apply_patch"}
         return (first.get("tool") in ("mcp__fixture", "mcp__fixture__read_sample")
+                and not any(blocked_tools.intersection(row.get("tools") or []) for row in active)
                 and compact["result"] and compact["results"] == ["call_sample"]
                 and "compaction_trigger" in compact["input_types"]
                 and (not ws or first["response_id"] == compact["previous"])
                 and final["compact"] and final["previous"] is None)
     if client == "claude-code":
         return (phases == ["first", "second", "read", "finish", "long"]
+                and all(r["declared"] and r["tool"] == "mcp__fixture__read_sample" for r in active[2:4])
                 and active[3]["signature"] and active[3]["result"] and active[4]["length"] > 32000)
     if client.startswith("openai"):
-        return (operations == ["chat"] * 4 + ["responses"] * 4 + ["compact", "responses"]
-                and all(active[i]["strict"] for i in [0, 1, 3, 4, 5, 7])
-                and active[2]["parallel"] and active[6]["parallel"]
-                and active[3]["results"] == active[7]["results"] == ["c2", "c1"]
-                and active[9]["compact"])
+        return (operations == ["chat"] * 6 + ["responses"] * 6 + ["compact", "responses"]
+                and all(active[i]["strict"] for i in [0, 1, 3, 5, 6, 7, 9, 11])
+                and all(active[i]["parallel"] and active[i]["declared"] for i in [2, 4, 8, 10])
+                and all(active[i]["results"] == ["c2", "c1"] for i in [3, 5, 9, 11])
+                and [r["stream"] for r in active[:6]] == [False, True, False, False, True, False]
+                and [r["transport"] for r in active[6:12]] == ["json", "sse", "json", "json", "sse", "json"]
+                and active[13]["compact"])
     if client == "anthropic":
         return (operations == ["messages", "messages", "count_tokens", "messages"]
                 and active[0]["phase"] == "read" and active[0]["image"]
+                and all(r["declared"] and r["image"] for r in active[:3])
                 and active[1]["phase"] == "finish" and active[1]["signature"] and active[1]["result"]
                 and active[-1]["phase"] == "blocked")
     if client == "google-genai":
         return (operations == ["gemini"] * 3 and active[0]["image"] and active[0]["tool"]
+                and all(r["declared"] and r["image"] for r in active[:2])
                 and active[1]["signature"] and active[1]["result"] and active[2]["blocked"])
     return False
+
+
+
+def client_terminal(row):
+    if not row["passed"]:
+        return str(row.get("status", row.get("error", "failed")))
+    if "terminal" in row:
+        return row["terminal"]
+    payload = row.get("result", {})
+    for key in ("finish", "stop_reason", "blocked", "status"):
+        if key in payload:
+            return payload[key]
+    if "events" in payload:
+        return payload["events"]
+    if row.get("scenario") == "unauthorized":
+        return [payload.get("chat"), payload.get("responses")]
+    if "input_tokens" in payload:
+        return "counted"
+    if payload.get("continued"):
+        return "continued"
+    return "unknown"
+
+
+def activities(client, result, start, end):
+    # The scripts emit offsets into the fixture's own append-only trace at
+    # each SDK call group. This attributes retries to the actual activity,
+    # rather than slicing a fixed number of rows and hiding extra attempts.
+    actions = result.get("scenarios", [])
+    if client.startswith("codex"):
+        actions = [{"scenario": "read_compact_continue", "passed": result["passed"],
+                    "terminal": "turn.completed", "wire_offset": [start, end]}]
+    evidence = []
+    cursor = start
+    with trace.open("rb") as journal:
+        for action in actions:
+            low, high = action.pop("wire_offset", [-1, -1])
+            require(cursor <= low <= high <= end, "bad client evidence offsets")
+            journal.seek(cursor)
+            gap = [json.loads(line) for line in journal.read(low - cursor).splitlines()]
+            require(not any(r["side"] == "upstream" for r in gap), "unattributed upstream call")
+            rows = [json.loads(line) for line in journal.read(high - low).splitlines()]
+            cursor = high
+            wire = [r for r in rows if r["side"] == "upstream" and r["op"] != "denied"]
+            terminal = client_terminal(action)
+            valid = action["passed"] and terminal not in ("unknown", None)
+            evidence.append({"scenario": action["scenario"], "passed": valid, "attempts": len(wire),
+                             "operations": [r["op"] for r in wire],
+                             "transports": [r.get("transport", "sse" if r.get("stream") else "json") for r in wire],
+                             "upstream_terminals": [r.get("terminal", "unknown") for r in wire],
+                             "client_terminal": terminal})
+    return evidence
+
 
 
 def scenario(codex, target, url, key, client, iteration):
@@ -368,7 +481,11 @@ def scenario(codex, target, url, key, client, iteration):
     except (KeyError, TypeError, IndexError):
         valid = False
     result.update(client=client, target=target, round=iteration, wire=wire, verified_wire=valid)
-    result["passed"] = bool(result["passed"] and valid)
+    proof = activities(client, result, start, trace.stat().st_size)
+    result["activities"] = proof
+    assigned = sum(row["attempts"] for row in proof)
+    result["passed"] = bool(result["passed"] and valid and all(r["passed"] for r in proof)
+                            and assigned == sum(r["op"] != "denied" for r in wire))
     if target == "candidate":
         ingress = [r for r in entries if r["side"] == "gateway"]
     elif target == "direct":
@@ -402,7 +519,9 @@ def main():
     sample.chmod(0o400)
     codex, versions = inventory()
     results = []
+    replays = mini_replays()
     report = {
+        "replays": replays, "required_replays": replay_requirements,
         "rounds": rounds, "versions": versions, "real_upstream": "未实测",
         "baseline": {"legacy": "be8e3184b598534195252407383a43fe6a77b6ef",
                      "newapi": "0143253591179419b6a1a374ee8e350018dd6c66"},
@@ -415,18 +534,29 @@ def main():
         targets = [("direct", [upstream, "synthetic-upstream"]), ("newapi", newapi),
                    ("legacy", legacy), ("candidate", [candidate, key])]
         for iteration in range(1, rounds + 1):
+            direct = {}
             for name, (url, token) in targets:
                 for client in cases:
                     row = scenario(codex, name, url, token, client, iteration)
+                    if name == "direct":
+                        direct[client] = row
+                    else:
+                        row["comparison"] = compare(direct[client], row)
                     results.append(row)
                     state = "PASS" if row["passed"] else "FAIL"
                     print(f"{name} {client} round={iteration} {state}", flush=True)
                     (work / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     summary = summarize(results)
     report["passes"] = summary
-    report["locally_compatible"] = [c for c in cases if all(summary[t][c] == rounds for t in ("candidate", "direct"))]
+    report["locally_compatible"] = compatible(results, replay_requirements, replays, rounds)
+    report["comparison_matches"] = {
+        target: {client: sum(row["comparison"]["matches"] for row in results
+                             if row["client"] == client and row["target"] == target) for client in cases}
+        for target in ("candidate", "newapi", "legacy")
+    }
     (work / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     print(json.dumps(summary, sort_keys=True))
+    print("locally compatible", json.dumps(report["locally_compatible"]))
     return 0 if len(report["locally_compatible"]) == len(cases) else 1
 
 

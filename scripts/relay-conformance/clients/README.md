@@ -20,11 +20,21 @@ bash scripts/relay-conformance/clients.sh --gateway http://127.0.0.1:18080 --wor
 | 客户端 | 本地验收要求 |
 | --- | --- |
 | Codex CLI 0.180.0 | 分开执行 HTTP 和 WS。只调用一次本地只读 MCP 工具，通过工具结果触发 V2 压缩，下一轮必须使用相同的压缩项。WS 还核对父 ID 和实际出站协议。 |
-| Claude Code 2.1.358 | 空白 HOME 下用只读工具、续接和长输入任务，核对返回、签名和工具结果。 |
-| OpenAI Python 3.76.1、JS 7.82.1 | 各自执行 Chat、Responses、JSON、流、并行调用、反序回填、严格结构校验、独立 compact 和无权限请求。 |
+| Claude Code 2.1.358 | 空白 HOME 下禁用内置工具和自动发现的 MCP，唯一授权为固定文件读取。核对续接、签名、工具结果和长输入。 |
+| OpenAI Python 3.76.1、JS 7.82.1 | Chat 与 Responses 各测 JSON、流、同名工具并行及交错分片。按调用 ID 反序回填，校验结构化输出、独立 compact 和无权限请求。 |
 | Anthropic 2.25.0 | 图片、工具、思考签名、拒答、鉴权，以及单独的 count_tokens。 |
 | Google Gen AI 3.12.0 | 原生图文和工具往返、部件签名、流、SAFETY 阻断和鉴权。 |
 
 统一使用四路均有定价的 Claude 模型 `claude-sonnet-4-5-20250929`。Codex 另设 `remote_compaction = "v2"`，与 SDK 使用的独立压缩端点分别核验。实际命令行参数和本地提供方配置在 `run.py` 中。
 
-`report.json` 包含三轮客户端结果、脱敏的上游事件、版本与摘要，并保留全部比较对象的失败。直连和候选对应客户端必须均达到 3/3 才列入本地兼容清单。任一候选或直连场景不通过时退出码为 1。比较对象的失败不抹除，不用于放宽候选检查。客户端、协议档案或模型变化后应重新生成证据。没有真实供应商验证时，真实上游保持“未实测”。
+Codex 禁用 shell、图片查看和插件。两个 CLI 共用的 MCP 仅接受空参数的 `read_sample`，始终读取本次创建的 `project/sample.txt`，拒绝软链接、自定义路径和内容变化。SDK 对图片、工具参数、工具结果和签名按角色、位置与类型核验。固定输出中的关键词不构成证据。
+
+## 判读报告和回退
+
+`report.json` 的 `passes` 记录真实客户端各跑三轮的通过次数。`replays` 使用同一次编译的网关二进制和内嵌精简样本，分别检查鉴权、出站字段、事件和终态。每个客户端依赖的回放列在 `required_replays` 中。共用的 SDK 测试按子项独立判定。
+
+`results[].activities` 给出每个活动的上游尝试次数、协议、传输方式、上游和客户端终态。工具首轮与回填属于同一个活动。无权请求到达网关后必须零派发。直连假上游自行拒绝无权请求，此类拒绝单独记录。`comparison` 按轮次与直连比对，保留多发、漏发、降级和返回差异。`comparison_matches` 汇总比对通过次数。
+
+只有精简回放通过、直连和候选均为 3/3，且逐活动比对通过的版本，才进入 `locally_compatible`。任一候选未达标时退出码为 1。缺少客户端、缺失或跳过回放、隔离失败时退出码为 2。New API 和旧版的失败保留在报告中。真实供应商保持“未实测”。
+
+本地检查可单独运行 `python3 -IB scripts/relay-conformance/clients/test_evidence.py` 和 `go test -tags=sonic -count=1 ./core/internal/server -run '^TestP13'`。更换客户端、协议档案、模型或能力后，撤销对应兼容标记，重新运行完整命令。保留旧版已验证的无损路径。

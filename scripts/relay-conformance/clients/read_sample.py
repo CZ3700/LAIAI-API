@@ -1,11 +1,16 @@
 """A single read-only MCP tool. No path, command or arbitrary input is accepted."""
 import json
+import os
+import stat
 from pathlib import Path
 import sys
 
 sample = Path(sys.argv[1])
-if sample.name != "sample.txt" or sample.is_symlink() or not sample.is_file():
+if not sample.is_absolute() or sample.name != "sample.txt" or sample.parent.name != "project":
     raise SystemExit("sample file required")
+descriptor = os.open(sample, os.O_RDONLY | os.O_NOFOLLOW)
+if not stat.S_ISREG(os.fstat(descriptor).st_mode) or os.fstat(descriptor).st_nlink != 1:
+    raise SystemExit("owned sample file required")
 
 tool = {
     "name": "read_sample",
@@ -27,8 +32,11 @@ for line in sys.stdin:
         }
     elif method == "tools/list":
         reply["result"] = {"tools": [tool]}
-    elif method == "tools/call" and params.get("name") == tool["name"] and not params.get("arguments"):
-        reply["result"] = {"content": [{"type": "text", "text": sample.read_text().strip()}]}
+    elif method == "tools/call" and params.get("name") == tool["name"] and params.get("arguments", {}) == {}:
+        data = os.pread(descriptor, 128, 0)
+        if data != b"fixture-314159\n":
+            raise SystemExit("sample changed")
+        reply["result"] = {"content": [{"type": "text", "text": data.decode().strip()}]}
     elif method == "ping":
         reply["result"] = {}
     else:

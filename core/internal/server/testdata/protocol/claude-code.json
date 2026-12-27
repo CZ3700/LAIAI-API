@@ -1,13 +1,13 @@
 {
-  "version":"Claude Code 2.1.358 / anthropic 2.25.0",
+  "version":"Claude Code 2.1.358",
   "path":"/v1/messages",
   "request":{
     "model":"claude-sonnet-4-5-20250929","max_tokens":4096,
     "thinking":{"type":"enabled","budget_tokens":1024},
-    "tools":[{"name":"Read","description":"Read sample.txt","input_schema":{"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]}}],
+    "tools":[{"name":"mcp__fixture__read_sample","description":"Read sample.txt","input_schema":{"type":"object","properties":{},"additionalProperties":false}}],
     "messages":[
       {"role":"user","content":"Read sample.txt"},
-      {"role":"assistant","content":[{"type":"thinking","thinking":"one read","signature":"signature-A"},{"type":"tool_use","id":"tool_sample","name":"Read","input":{"file_path":"sample.txt"}}]},
+      {"role":"assistant","content":[{"type":"thinking","thinking":"one read","signature":"signature-A"},{"type":"tool_use","id":"tool_sample","name":"mcp__fixture__read_sample","input":{}}]},
       {"role":"user","content":[{"type":"tool_result","tool_use_id":"tool_sample","content":"fixture-314159"}]}
     ]
   },

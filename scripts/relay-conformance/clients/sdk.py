@@ -15,6 +15,7 @@ failed = False
 
 def run(name, action):
     global failed
+    before = os.path.getsize(os.environ["FIXTURE_TRACE"])
     try:
         result = action()
         row = {"scenario": name, "passed": True, "result": result}
@@ -28,6 +29,7 @@ def run(name, action):
         while tb.tb_next and tb.tb_next.tb_frame.f_code.co_filename == __file__:
             tb = tb.tb_next
         row["line"] = tb.tb_lineno
+    row["wire_offset"] = [before, os.path.getsize(os.environ["FIXTURE_TRACE"])]
     print(json.dumps(row, sort_keys=True), flush=True)
 
 
@@ -57,7 +59,7 @@ def openai_suite():
         assert answer.choices[0].finish_reason == "stop"
         check(answer.choices[0].message.content)
         assert answer.usage.total_tokens == 20
-        return {"id": answer.id, "usage": answer.usage.model_dump(exclude_none=True)}
+        return {"id": answer.id, "finish": "stop", "usage": answer.usage.model_dump(exclude_none=True)}
 
     def chat_stream():
         chunks = list(client.chat.completions.create(
@@ -74,22 +76,54 @@ def openai_suite():
         answer = client.chat.completions.create(
             model=chat, messages=chat_input, tools=[{"type": "function", "function": function}],
             parallel_tool_calls=True)
-        msg = answer.choices[0].message
         assert answer.choices[0].finish_reason == "tool_calls"
-        assert [(c.id, c.function.name, json.loads(c.function.arguments)) for c in msg.tool_calls] == [
+        return chat_follow(answer.choices[0].message.model_dump(exclude_none=True))
+
+    def chat_follow(msg):
+        calls = msg["tool_calls"]
+        assert [(c["id"], c["function"]["name"], json.loads(c["function"]["arguments"])) for c in calls] == [
             ("c1", "read_sample", {"slot": 1}), ("c2", "read_sample", {"slot": 2})]
         history = [*chat_input, msg, *[
-            {"role": "tool", "tool_call_id": c.id, "content": c.id} for c in reversed(msg.tool_calls)]]
-        check(client.chat.completions.create(
-            model=chat, messages=history, response_format=chat_format).choices[0].message.content)
-        return {"calls": ["c1", "c2"], "results": ["c2", "c1"]}
+            {"role": "tool", "tool_call_id": c["id"], "content": c["id"]} for c in reversed(calls)]]
+        reply = client.chat.completions.create(model=chat, messages=history, response_format=chat_format)
+        assert reply.choices[0].finish_reason == "stop"
+        check(reply.choices[0].message.content)
+        return {"calls": ["c1", "c2"], "results": ["c2", "c1"], "finish": "stop"}
+
+    def chat_parallel_stream():
+        chunks = list(client.chat.completions.create(
+            model=chat, messages=chat_input, tools=[{"type": "function", "function": function}],
+            parallel_tool_calls=True, stream=True, stream_options={"include_usage": True}))
+        calls, order, finishes = {}, [], []
+        for chunk in chunks:
+            assert chunk.id == "chatcmpl_fixture" and chunk.model == chat
+            for choice in chunk.choices:
+                assert choice.index == 0 and not finishes
+                for delta in choice.delta.tool_calls or []:
+                    i = delta.index
+                    order.append(i)
+                    if i not in calls:
+                        assert delta.id == f"c{i+1}" and delta.type == "function"
+                        assert delta.function.name == "read_sample"
+                        calls[i] = {"id": delta.id, "type": delta.type, "function": {
+                            "name": delta.function.name, "arguments": ""}}
+                    assert delta.id in (None, calls[i]["id"])
+                    assert delta.function.name in (None, "read_sample")
+                    calls[i]["function"]["arguments"] += delta.function.arguments
+                if choice.finish_reason:
+                    finishes.append(choice.finish_reason)
+        assert order == [0, 1, 0, 1] and finishes == ["tool_calls"]
+        assert [c.usage.total_tokens for c in chunks if c.usage] == [20]
+        result = chat_follow({"role": "assistant", "tool_calls": [calls[0], calls[1]]})
+        return {**result, "fragments": order}
+
 
     def responses_json():
         answer = client.responses.create(model=responses, input="LOCAL_SDK", text=response_format)
         assert answer.model == responses and answer.id == "resp_sdk" and answer.status == "completed"
         check(answer.output_text)
         assert answer.usage.total_tokens == 40
-        return {"id": answer.id, "usage": answer.usage.model_dump(exclude_none=True)}
+        return {"id": answer.id, "finish": answer.status, "usage": answer.usage.model_dump(exclude_none=True)}
 
     def responses_stream():
         events = list(client.responses.create(model=responses, input="LOCAL_SDK",
@@ -107,13 +141,48 @@ def openai_suite():
     def responses_parallel():
         answer = client.responses.create(model=responses, input="LOCAL_SDK", parallel_tool_calls=True,
                                          tools=[{"type": "function", **function}])
-        calls = answer.output
+        assert answer.status == "completed"
+        return responses_follow(answer.output)
+
+    def responses_follow(calls):
         assert [(c.call_id, c.name, json.loads(c.arguments)) for c in calls] == [
             ("c1", "read_sample", {"slot": 1}), ("c2", "read_sample", {"slot": 2})]
         outputs = [{"type": "function_call_output", "call_id": c.call_id, "output": c.call_id}
                    for c in reversed(calls)]
-        check(client.responses.create(model=responses, input=[*calls, *outputs], text=response_format).output_text)
-        return {"calls": ["c1", "c2"], "results": ["c2", "c1"]}
+        final = client.responses.create(model=responses, input=[*calls, *outputs], text=response_format)
+        assert final.status == "completed"
+        check(final.output_text)
+        return {"calls": ["c1", "c2"], "results": ["c2", "c1"], "finish": "completed"}
+
+    def responses_parallel_stream():
+        events = list(client.responses.create(model=responses, input="LOCAL_SDK",
+                                             parallel_tool_calls=True, stream=True,
+                                             tools=[{"type": "function", **function}]))
+        assert events[0].type == "response.created" and events[0].response.id == "resp_tools"
+        assert events[-1].type == "response.completed"
+        final = events[-1].response
+        assert final.status == "completed" and final.id == "resp_tools" and final.usage.total_tokens == 40
+        assert [e.sequence_number for e in events] == list(range(len(events)))
+        items, order, done, closed = {}, [], [], []
+        for e in events[1:-1]:
+            i = e.output_index
+            if e.type == "response.output_item.added":
+                assert i not in items and e.item.id == f"fc_c{i+1}" and e.item.call_id == f"c{i+1}"
+                assert e.item.name == "read_sample" and e.item.arguments == ""
+                items[i] = ""
+            elif e.type == "response.function_call_arguments.delta":
+                assert i not in done and e.item_id == f"fc_c{i+1}"
+                items[i] += e.delta
+                order.append(i)
+            elif e.type == "response.function_call_arguments.done":
+                assert e.item_id == f"fc_c{i+1}" and items[i] == e.arguments
+                done.append(i)
+            else:
+                assert e.type == "response.output_item.done" and i in done and e.item == final.output[i]
+                assert items[i] == e.item.arguments
+                closed.append(i)
+        assert order == [0, 1, 0, 1] and done == closed == [1, 0]
+        return {**responses_follow(final.output), "fragments": order}
 
     def compact():
         compacted = client.responses.compact(model=responses, input=[{"role": "user", "content": "fixture"}])
@@ -137,8 +206,10 @@ def openai_suite():
         return {"chat": 401, "responses": 401}
 
     for name, action in [("chat_json", chat_json), ("chat_stream", chat_stream),
-                         ("chat_parallel", chat_parallel), ("responses_json", responses_json),
+                         ("chat_parallel", chat_parallel), ("chat_parallel_stream", chat_parallel_stream),
+                         ("responses_json", responses_json),
                          ("responses_stream", responses_stream), ("responses_parallel", responses_parallel),
+                         ("responses_parallel_stream", responses_parallel_stream),
                          ("compact", compact), ("unauthorized", unauthorized)]:
         run(name, action)
     client.close()
@@ -164,7 +235,7 @@ def anthropic_suite():
         thinking, call = response.content
         assert thinking.signature == "signature-A" and call.id == "tool_sample" and call.name == "Read"
         # The returned path is never opened. Only the local fixture is read.
-        assert call.input["file_path"].endswith("/sample.txt")
+        assert call.input == {"file_path": os.path.abspath("sample.txt")}
         with open("sample.txt", encoding="utf-8") as sample:
             text = sample.read().strip()
         reply = client.messages.create(messages=[

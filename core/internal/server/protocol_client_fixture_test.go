@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -105,7 +104,7 @@ func (s *protocolStub) record(meta wireMap) {
 func (s *protocolStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("Authorization") != "Bearer synthetic-upstream" && r.Header.Get("x-api-key") != "synthetic-upstream" && r.Header.Get("x-goog-api-key") != "synthetic-upstream" && r.URL.Query().Get("key") != "synthetic-upstream" {
 		w.Header().Set("Content-Type", "application/json")
-		s.record(wireMap{"side": "upstream", "op": "denied"})
+		s.record(wireMap{"side": "upstream", "op": "denied", "terminal": "unauthorized"})
 		w.WriteHeader(401)
 		fmt.Fprint(w, `{"error":{"type":"authentication_error","message":"invalid test key","code":"invalid_api_key"}}`)
 		return
@@ -155,7 +154,7 @@ func (s *protocolStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(path, "/responses/compact"):
 		output := []any{wireMap{"type": "compaction", "id": "cmp_fixture", "encrypted_content": "opaque_fixture_314159"}}
 		_, result, _ := scanFixtureInput(m)
-		s.record(wireMap{"side": "upstream", "op": "compact", "fields": fixtureFields(m), "result": result})
+		s.record(wireMap{"side": "upstream", "op": "compact", "terminal": "compacted", "fields": fixtureFields(m), "result": result})
 		_ = json.NewEncoder(w).Encode(wireMap{"object": "response.compaction", "id": "cmp_fixture", "output": output, "created_at": 1700000000, "usage": responseTokens(300, 5)})
 	case strings.HasSuffix(path, "/responses"):
 		transport := "json"
@@ -171,7 +170,8 @@ func (s *protocolStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(path, "/chat/completions"):
 		s.chat(w, m)
 	case strings.HasSuffix(path, "/messages/count_tokens"):
-		s.record(wireMap{"side": "upstream", "op": "count_tokens"})
+		proof := inspectAnthropicWire(m, s.project)
+		s.record(wireMap{"side": "upstream", "op": "count_tokens", "terminal": "counted", "image": proof.image, "declared": proof.declared})
 		fmt.Fprint(w, `{"input_tokens":42}`)
 	case strings.HasSuffix(path, "/messages"):
 		s.messages(w, m)
@@ -217,7 +217,7 @@ func scanFixtureInput(m wireMap) ([]string, bool, bool) {
 		item, _ := v.(wireMap)
 		kind, _ := item["type"].(string)
 		kinds = append(kinds, kind)
-		if kind == "function_call_output" && item["call_id"] == "call_sample" && strings.Contains(fmt.Sprint(item["output"]), "fixture-314159") {
+		if kind == "function_call_output" && item["call_id"] == "call_sample" && fixedSample(item["output"]) {
 			result = true
 		}
 		if kind == "compaction" && item["encrypted_content"] == "opaque_fixture_314159" {
@@ -241,13 +241,12 @@ func (s *protocolStub) response(m wireMap, transport string) []wireMap {
 			selected = name
 		}
 	}
-	body, _ := json.Marshal(m["input"])
 	trigger := slices.Contains(input, "compaction_trigger")
-	codex := trigger || selected != "" || bytes.Contains(body, []byte("LOCAL_CODEX")) || compact || result
-	parallel := m["parallel_tool_calls"] == true && len(tools) > 0 && !codex && !bytes.Contains(body, []byte("function_call_output"))
+	codex := trigger || selected != "" || compact || result
+	parallel := m["parallel_tool_calls"] == true && len(tools) > 0 && !codex && !slices.Contains(input, "function_call_output")
 	format, _ := m["text"].(wireMap)
 	schema, _ := format["format"].(wireMap)
-	meta := wireMap{"side": "upstream", "op": "responses", "transport": transport, "model": m["model"], "fields": fixtureFields(m), "tools": names, "input_types": input, "strict": schema["strict"] == true, "result": result, "compact": compact, "store": m["store"] == true, "previous": m["previous_response_id"], "parallel": parallel}
+	meta := wireMap{"side": "upstream", "op": "responses", "transport": transport, "model": m["model"], "fields": fixtureFields(m), "tools": names, "input_types": input, "strict": schema["type"] == "json_schema" && strictReceipt(schema), "declared": declaredRead(tools, false), "terminal": "completed", "result": result, "compact": compact, "store": m["store"] == true, "previous": m["previous_response_id"], "parallel": parallel}
 	if trigger {
 		meta["phase"] = "compact"
 	} else if m["generate"] == false {
@@ -314,8 +313,25 @@ func (s *protocolStub) response(m wireMap, transport string) []wireMap {
 		tool("call_sample", selected, "{}")
 		tokens = responseTokens(32000, 32)
 	case parallel:
-		tool("c1", "read_sample", `{"slot":1}`)
-		tool("c2", "read_sample", `{"slot":2}`)
+		// Split both same-name calls and interleave their arguments. Close in
+		// reverse order. The terminal array still follows output_index.
+		for i := 0; i < 2; i++ {
+			id := fmt.Sprintf("c%d", i+1)
+			item := wireMap{"type": "function_call", "id": "fc_" + id, "call_id": id, "name": "read_sample", "arguments": "", "status": "in_progress"}
+			emit("response.output_item.added", wireMap{"output_index": i, "item": item})
+			output = append(output, wireMap{"type": "function_call", "id": "fc_" + id, "call_id": id, "name": "read_sample", "arguments": fmt.Sprintf(`{"slot":%d}`, i+1), "status": "completed"})
+		}
+		for k, i := range []int{0, 1, 0, 1} {
+			delta := `{"slot":`
+			if k >= 2 {
+				delta = fmt.Sprintf("%d}", i+1)
+			}
+			emit("response.function_call_arguments.delta", wireMap{"output_index": i, "item_id": output[i]["id"], "delta": delta})
+		}
+		for _, i := range []int{1, 0} {
+			emit("response.function_call_arguments.done", wireMap{"output_index": i, "item_id": output[i]["id"], "arguments": output[i]["arguments"], "name": "read_sample"})
+			emit("response.output_item.done", wireMap{"output_index": i, "item": output[i]})
+		}
 	default:
 		text := `{"ok":true}`
 		if result || compact {
@@ -340,17 +356,52 @@ func (s *protocolStub) response(m wireMap, transport string) []wireMap {
 	return events
 }
 
+// The SDK replays calls in their original order, then submits the matching
+// results in reverse order. An ID in a tool result alone proves neither.
 func fixtureToolResults(items any) []string {
-	list, _ := items.([]any)
 	var ids []string
-	for _, v := range list {
-		item, _ := v.(wireMap)
-		key := "tool_call_id"
-		if item["type"] == "function_call_output" {
-			key = "call_id"
+	calls := 0
+	register := func(id any, fn wireMap) bool {
+		calls++
+		if calls > 2 || id != fmt.Sprintf("c%d", calls) || fn["name"] != "read_sample" || len(ids) > 0 {
+			return false
 		}
-		id, _ := item[key].(string)
-		if id == "c1" || id == "c2" || id == "call_sample" {
+		var args map[string]int
+		raw, _ := fn["arguments"].(string)
+		return json.Unmarshal([]byte(raw), &args) == nil && len(args) == 1 && args["slot"] == calls
+	}
+	for _, v := range fixtureList(items) {
+		item := fixtureMap(v)
+		switch {
+		case item["role"] == "assistant":
+			for _, raw := range fixtureList(item["tool_calls"]) {
+				call := fixtureMap(raw)
+				if call["type"] != "function" || !register(call["id"], fixtureMap(call["function"])) {
+					return nil
+				}
+			}
+		case item["type"] == "function_call" && item["call_id"] != "call_sample":
+			if !register(item["call_id"], item) {
+				return nil
+			}
+		case item["type"] == "function_call_output" || item["role"] == "tool":
+			key, field := "tool_call_id", "content"
+			if item["type"] == "function_call_output" {
+				key, field = "call_id", "output"
+			}
+			id, _ := item[key].(string)
+			switch id {
+			case "call_sample":
+				if !fixedSample(item[field]) {
+					return nil
+				}
+			case "c1", "c2":
+				if calls != 2 || item[field] != id {
+					return nil
+				}
+			default:
+				return nil
+			}
 			ids = append(ids, id)
 		}
 	}
@@ -361,9 +412,8 @@ func (s *protocolStub) chat(w http.ResponseWriter, m wireMap) {
 	schema, _ := m["response_format"].(wireMap)
 	format, _ := schema["json_schema"].(wireMap)
 	tools, _ := m["tools"].([]any)
-	messages, _ := json.Marshal(m["messages"])
-	parallel := len(tools) > 0 && m["parallel_tool_calls"] == true && !bytes.Contains(messages, []byte("tool_call_id"))
-	s.record(wireMap{"side": "upstream", "op": "chat", "model": m["model"], "results": fixtureToolResults(m["messages"]), "stream": m["stream"] == true, "strict": format["strict"] == true, "parallel": parallel})
+	results := fixtureToolResults(m["messages"])
+	parallel := len(tools) > 0 && m["parallel_tool_calls"] == true && len(results) == 0
 	message := wireMap{"role": "assistant", "content": `{"ok":true}`}
 	finish := "stop"
 	if parallel {
@@ -374,17 +424,32 @@ func (s *protocolStub) chat(w http.ResponseWriter, m wireMap) {
 		message = wireMap{"role": "assistant", "content": nil, "tool_calls": calls}
 		finish = "tool_calls"
 	}
+	s.record(wireMap{"side": "upstream", "op": "chat", "model": m["model"], "results": results, "stream": m["stream"] == true, "strict": schema["type"] == "json_schema" && strictReceipt(format), "declared": declaredRead(tools, true), "parallel": parallel, "terminal": finish})
 	tokens := wireMap{"prompt_tokens": 15, "completion_tokens": 5, "total_tokens": 20}
 	if m["stream"] == true {
 		chunk := func(choices []wireMap, usage any) wireMap {
 			return wireMap{"id": "chatcmpl_fixture", "model": m["model"], "created": 1700000000, "object": "chat.completion.chunk", "choices": choices, "usage": usage}
 		}
+		var events []wireMap
 		if calls, ok := message["tool_calls"].([]wireMap); ok {
-			for i := range calls {
-				calls[i]["index"] = i
+			for k, i := range []int{0, 1, 0, 1} {
+				call := wireMap{"index": i}
+				if k < 2 {
+					call["id"], call["type"] = calls[i]["id"], "function"
+					call["function"] = wireMap{"name": "read_sample", "arguments": `{"slot":`}
+				} else {
+					call["function"] = wireMap{"arguments": fmt.Sprintf("%d}", i+1)}
+				}
+				delta := wireMap{"tool_calls": []wireMap{call}}
+				if k == 0 {
+					delta["role"] = "assistant"
+				}
+				events = append(events, chunk([]wireMap{{"index": 0, "delta": delta, "finish_reason": nil}}, nil))
 			}
+		} else {
+			events = append(events, chunk([]wireMap{{"index": 0, "delta": message, "finish_reason": nil}}, nil))
 		}
-		events := []wireMap{chunk([]wireMap{{"index": 0, "delta": message, "finish_reason": nil}}, nil), chunk([]wireMap{{"index": 0, "delta": wireMap{}, "finish_reason": finish}}, nil), chunk([]wireMap{}, tokens)}
+		events = append(events, chunk([]wireMap{{"index": 0, "delta": wireMap{}, "finish_reason": finish}}, nil), chunk([]wireMap{}, tokens))
 		fixtureStream(w, events)
 		fmt.Fprint(w, "data: [DONE]\n\n")
 		return
@@ -394,30 +459,26 @@ func (s *protocolStub) chat(w http.ResponseWriter, m wireMap) {
 
 func (s *protocolStub) messages(w http.ResponseWriter, m wireMap) {
 	raw, _ := json.Marshal(m["messages"])
-	contains := func(s string) bool { return bytes.Contains(raw, []byte(s)) }
-	result := contains("tool_result") && contains("tool_sample") && contains("fixture-314159")
-	tool := (contains("LOCAL_CLAUDE_READ") || contains("LOCAL_ANTHROPIC_TOOL")) && !result
-	signature := contains("signature-A")
-	phase, text := "answer", "fixture-314159"
-	stop := "end_turn"
+	p := inspectAnthropicWire(m, s.project)
+	phase, text, stop := "answer", "fixture-314159", "end_turn"
 	switch {
-	case tool:
-		phase, stop = "read", "tool_use"
-	case result:
+	case p.result:
 		phase = "finish"
-	case contains("LOCAL_CLAUDE_MULTI_2") && contains("fixture-turn-1"):
+	case p.read:
+		phase, stop = "read", "tool_use"
+	case p.second && p.history:
 		phase, text = "second", "fixture-turn-2"
-	case contains("LOCAL_CLAUDE_MULTI_1"):
+	case p.first:
 		phase, text = "first", "fixture-turn-1"
-	case contains("LOCAL_CLAUDE_LONG") && len(raw) > 32000:
+	case p.long:
 		phase, text = "long", "fixture-long"
-	case contains("LOCAL_ANTHROPIC_BLOCK"):
+	case p.blocked:
 		phase, stop, text = "blocked", "refusal", "refused"
 	}
-	s.record(wireMap{"side": "upstream", "op": "messages", "model": m["model"], "stream": m["stream"] == true, "phase": phase, "result": result, "image": contains("image/png"), "signature": signature, "length": len(raw)})
+	s.record(wireMap{"side": "upstream", "op": "messages", "model": m["model"], "stream": m["stream"] == true, "phase": phase, "result": p.result, "declared": p.declared, "tool": p.toolName, "image": p.image, "signature": p.signature, "length": len(raw), "terminal": stop})
 	blocks := []wireMap{{"type": "text", "text": text}}
-	if tool {
-		blocks = []wireMap{{"type": "thinking", "thinking": "one read", "signature": "signature-A"}, {"type": "tool_use", "id": "tool_sample", "name": "Read", "input": wireMap{"file_path": s.project}}}
+	if phase == "read" {
+		blocks = []wireMap{{"type": "thinking", "thinking": "one read", "signature": "signature-A"}, {"type": "tool_use", "id": "tool_sample", "name": p.toolName, "input": p.toolArgs}}
 	}
 	msg := func(content []wireMap, finish any) wireMap {
 		return wireMap{
@@ -456,18 +517,18 @@ func (s *protocolStub) messages(w http.ResponseWriter, m wireMap) {
 }
 
 func (s *protocolStub) gemini(w http.ResponseWriter, m wireMap, stream bool) {
-	raw, _ := json.Marshal(m["contents"])
-	contains := func(s string) bool { return bytes.Contains(raw, []byte(s)) }
-	result := contains("functionResponse") && contains("read_sample")
-	tools := contains("LOCAL_GEMINI_TOOL") && !result
-	block := contains("LOCAL_GEMINI_BLOCK")
-	s.record(wireMap{"side": "upstream", "op": "gemini", "stream": stream, "image": contains("image/png"), "result": result, "signature": contains("c2lnbmF0dXJl"), "tool": tools, "blocked": block})
+	p := inspectGoogleWire(m)
+	terminal := "STOP"
+	if p.blocked {
+		terminal = "SAFETY"
+	}
+	s.record(wireMap{"side": "upstream", "op": "gemini", "stream": stream, "image": p.image, "declared": p.declared, "result": p.result, "signature": p.signature, "tool": p.tool, "blocked": p.blocked, "terminal": terminal})
 	part := wireMap{"text": "fixture-314159", "thoughtSignature": "c2lnbmF0dXJl"}
-	if tools {
+	if p.tool {
 		part = wireMap{"functionCall": wireMap{"name": "read_sample", "args": wireMap{"slot": 1}}, "thoughtSignature": "c2lnbmF0dXJl"}
 	}
 	res := wireMap{"modelVersion": "gemini-2.5-flash", "responseId": "gemini_fixture", "usageMetadata": wireMap{"promptTokenCount": 21, "candidatesTokenCount": 5, "totalTokenCount": 26}}
-	if block {
+	if p.blocked {
 		res["promptFeedback"] = wireMap{"blockReason": "SAFETY"}
 	} else {
 		res["candidates"] = []wireMap{{"index": 0, "content": wireMap{"role": "model", "parts": []wireMap{part}}, "finishReason": "STOP"}}

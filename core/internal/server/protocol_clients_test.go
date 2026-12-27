@@ -2,16 +2,22 @@ package server
 
 import (
 	"bufio"
+	"embed"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
 )
+
+//go:embed testdata/protocol/*.json
+var protocolReplays embed.FS
 
 type replaySample struct {
 	Version, Path string
@@ -61,9 +67,9 @@ func clientChannel(t *testing.T, srv *gin999, provider, model, base string) {
 	testProfile(t, srv, base, profiles...)
 }
 
-func replayProtocol(t *testing.T, name, provider, model, base string) {
+func clientReplay(t *testing.T, name string) replaySample {
 	t.Helper()
-	data, err := os.ReadFile("testdata/protocol/" + name + ".json")
+	data, err := protocolReplays.ReadFile("testdata/protocol/" + name + ".json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,6 +77,12 @@ func replayProtocol(t *testing.T, name, provider, model, base string) {
 	if json.Unmarshal(data, &fixture) != nil || fixture.Version == "" || len(fixture.Events) == 0 {
 		t.Fatal("incomplete client fixture")
 	}
+	return fixture
+}
+
+func replayProtocol(t *testing.T, name, provider, model, base string) {
+	t.Helper()
+	fixture := clientReplay(t, name)
 	var calls atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -134,12 +146,104 @@ func replayProtocol(t *testing.T, name, provider, model, base string) {
 }
 
 func TestP13CodexReplay(t *testing.T) {
-	replayProtocol(t, "codex", "openai-responses", "gpt-4o-mini", "/v1")
+	t.Run("HTTP", func(t *testing.T) { replayProtocol(t, "codex", "openai-responses", "gpt-4o-mini", "/v1") })
+	t.Run("WS", replayCodexSocket)
+}
+
+func replayCodexSocket(t *testing.T) {
+	fixture := clientReplay(t, "codex")
+	fixture.Request["type"] = "response.create"
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != fixture.Expect.Path || r.Header.Get("Authorization") != "Bearer synthetic-upstream" {
+			t.Error("wrong upstream handshake")
+		}
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		var req wireMap
+		if err := conn.ReadJSON(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		if req["stream"] != nil || req["type"] != "response.create" {
+			t.Error("wrong create fields")
+		}
+		for _, field := range fixture.Expect.Fields {
+			if !reflect.DeepEqual(fixture.Request[field], req[field]) {
+				t.Errorf("WS changed %s", field)
+			}
+		}
+		for _, event := range fixture.Events {
+			if err := conn.WriteJSON(event); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+		// Hold the upstream socket until the client closes the connection.
+		_, _, _ = conn.ReadMessage()
+	}))
+	defer up.Close()
+	srv, _ := setupRelayServer(t)
+	key, _ := seedUserWithCredit(t, srv, "codex-ws-replay@example.com", "20")
+	clientChannel(t, srv, "openai-responses", "gpt-4o-mini", up.URL+"/v1")
+	gw := httptest.NewServer(srv.engine)
+	defer gw.Close()
+	endpoint := "ws" + strings.TrimPrefix(gw.URL, "http") + fixture.Path
+	dial := func(key string) (*websocket.Conn, *http.Response, error) {
+		return websocket.DefaultDialer.Dial(endpoint, http.Header{"Authorization": {"Bearer " + key}})
+	}
+	denied, res, err := dial("invalid-synthetic-key")
+	if denied != nil {
+		denied.Close()
+	}
+	if res != nil {
+		res.Body.Close()
+	}
+	if err == nil || res == nil || res.StatusCode != 401 || calls.Load() != 0 {
+		t.Fatal("invalid key was not rejected before dispatch")
+	}
+	c, r, err := dial(key)
+	if err != nil || r == nil || r.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("WS upgrade %v", err)
+	}
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if err := c.WriteJSON(fixture.Request); err != nil {
+		t.Fatal(err)
+	}
+	requestID := ""
+	for i, want := range fixture.Events {
+		var got wireMap
+		if err := c.ReadJSON(&got); err != nil {
+			t.Fatal(err)
+		}
+		id, _ := got["request_id"].(string)
+		if id == "" || i > 0 && id != requestID {
+			t.Fatalf("WS changed request identity at event %d", i)
+		}
+		requestID = id
+		delete(got, "request_id")
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("WS changed event %d type=%v", i, got["type"])
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected one upstream socket, got %d", calls.Load())
+	}
 }
 func TestP13ClaudeCodeReplay(t *testing.T) {
 	replayProtocol(t, "claude-code", "anthropic", "claude-sonnet-4-5-20250929", "/v1")
 }
 func TestP13SDKReplay(t *testing.T) {
+	t.Run("OpenAIChat", func(t *testing.T) { replayProtocol(t, "sdk-chat", "openai", "gpt-4o", "/v1") })
 	t.Run("OpenAI", func(t *testing.T) { replayProtocol(t, "sdk", "openai-responses", "gpt-4o-mini", "/v1") })
+	t.Run("Anthropic", func(t *testing.T) { replayProtocol(t, "anthropic", "anthropic", "claude-sonnet-4-5-20250929", "/v1") })
 	t.Run("Google", func(t *testing.T) { replayProtocol(t, "google", "gemini", "gemini-2.5-flash", "/v1beta") })
 }
