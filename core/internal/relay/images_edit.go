@@ -156,7 +156,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		inv.ForwardRuleEID = peekFwd.EID
 	}
 
-	pricingMap := hosted.pricingInput(rawMap)
+	pricingMap := hosted.pricingInput(rawMap, bRule)
 	groupRatio := r.prepareGroupRatio(c.Request.Context(), view, key, inv, model)
 	timeMult := decimal.NewFromInt(1)
 	var price *ModelPrice
@@ -330,6 +330,9 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	var ruleDetail string
 	effDisc := binding.EffectiveDiscount().Mul(groupRatio).Mul(byok)
 	if bRule != nil {
+		if hosted != nil && bRule != holdRule {
+			pricingMap = hosted.pricingInput(rawMap, bRule)
+		}
 		actual, ruleDetail = computeImageRuleActual(binding, bRule, pricingMap, int64(actualN), groupRatio, byok, timeMult)
 	} else {
 		actual = price.ImageUSD.Mul(decimal.NewFromInt(int64(actualN))).Mul(groupRatio).Mul(byok).Round(8) // BYOK 费率（0044）

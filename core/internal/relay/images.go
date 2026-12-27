@@ -169,7 +169,7 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 	if strings.Contains(strings.ToLower(model), "seedream") || (peekFwd != nil && strings.Contains(strings.ToLower(peekFwd.TargetType), "volcengine")) {
 		maxN = 15
 	}
-	pricingMap := hosted.pricingInput(rawMap)
+	pricingMap := hosted.pricingInput(rawMap, bRule)
 	nativeHold := dashScopeAlias
 	if dashScopeOptIn && !nativeHold && holdChannel != nil {
 		route, _ := r.resolveForwardRuleForChannel(c.Request.Context(), holdChannel, model, reqCat, reqPath)
@@ -455,6 +455,8 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 			pricingMap = dashScopeSyncPricing(rawMap)
 		} else if hosted == nil {
 			pricingMap = rawMap
+		} else if bRule != holdRule {
+			pricingMap = hosted.pricingInput(rawMap, bRule)
 		}
 		actual, ruleDetail = computeImageRuleActual(binding, bRule, pricingMap, int64(actualN), groupRatio, byok, timeMult)
 	} else {

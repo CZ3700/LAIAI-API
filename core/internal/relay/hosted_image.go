@@ -19,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/invocation"
+	"github.com/laiai/laiai-next/core/internal/pricing"
 )
 
 // The task service owns only the startup bindings. No asynchronous task,
@@ -29,6 +30,7 @@ type imageHosts interface {
 
 type hostedImage struct {
 	vendor  string
+	upstream string
 	fields  map[string]any
 	n, refs int
 	format  string
@@ -159,11 +161,61 @@ func (h *hostedImage) validFields(model string, edit bool) bool {
 
 // Use exactly the reference count and default preset sent to the vendor.
 // The input map remains untouched for request capture and other dialects.
-func (h *hostedImage) pricingInput(original map[string]any) map[string]any {
+func (h *hostedImage) pricingInput(original map[string]any, rule *pricing.BillingRule) map[string]any {
 	if h == nil {
 		return original
 	}
-	return map[string]any{"size": h.fields["size"], "image": uploadedImages(h.refs)}
+	size, _ := h.fields["size"].(string)
+	fields := map[string]any{"size": size, "image": uploadedImages(h.refs)}
+	if size != "" && rule != nil && (rule.BillingRule == "image_resolution" || rule.BillingRule == "image_resolution_io") {
+		fields["resolution"] = hostedImageResolution(size, rule.PricingTiers)
+	}
+	return fields
+}
+
+// Presets and explicit dimensions with the same pixel area use the same
+// rate. Retain the original dimensions for pixel-based rules and dispatch.
+func hostedImageResolution(size, config string) string {
+	pixels := imageTierPixels(size)
+	if pixels == 0 {
+		return size
+	}
+	var tiers []pricing.ResolutionTier
+	if json.Unmarshal([]byte(config), &tiers) != nil {
+		return size
+	}
+	best, resolution := int64(0), size
+	for _, tier := range tiers {
+		area := imageTierPixels(tier.Resolution)
+		if tier.IsEnabled() && area >= pixels && (best == 0 || area < best) {
+			best, resolution = area, tier.Resolution
+		}
+	}
+	return resolution
+}
+
+func imageTierPixels(size string) int64 {
+	switch strings.ToLower(size) {
+	case "0.5k", "512":
+		return 512 * 512
+	case "1k":
+		return 1024 * 1024
+	case "1.5k":
+		return 1536 * 1536
+	case "2k":
+		return 2048 * 2048
+	case "3k":
+		return 3072 * 3072
+	case "4k":
+		return 4096 * 4096
+	}
+	dims := imageHostDimensions.FindStringSubmatch(size)
+	if dims == nil {
+		return 0
+	}
+	w, _ := strconv.ParseInt(dims[1], 10, 64)
+	h, _ := strconv.ParseInt(dims[2], 10, 64)
+	return w * h
 }
 
 // A domain reference is passed through, never resolved on behalf of the
@@ -279,5 +331,7 @@ func (h *hostedImage) request(ctx context.Context, ch *Channel, credential, mode
 	applyHeaderOverrideGuarded(req, ch.HeaderOverride, credential, map[string]bool{
 		"Content-Type": true, "Authorization": true, "X-Dashscope-Async": true, "X-Dashscope-Sse": true,
 	})
+	// The last successfully built attempt determines the physical model.
+	h.upstream = model
 	return req, nil
 }

@@ -21,10 +21,18 @@ func validImageResponse(ch *Channel, hosted *hostedImage, resp *http.Response) b
 
 // A URL is insufficient if its envelope or the item itself reports a
 // failure or an in-progress operation.
-func completeImageObject(obj map[string]any) bool {
+func (h *hostedImage) complete(obj map[string]any) bool {
 	if obj == nil || obj["task_id"] != nil || obj["error"] != nil || obj["errors"] != nil || obj["code"] != nil ||
 		obj["success"] != nil && obj["success"] != true {
 		return false
+	}
+	if model, exists := obj["model"]; exists && (model != h.upstream || h.upstream == "") {
+		return false
+	}
+	for _, key := range []string{"finished", "done"} {
+		if value, exists := obj[key]; exists && value != true {
+			return false
+		}
 	}
 	for _, key := range []string{"status", "task_status"} {
 		if value, exists := obj[key]; exists {
@@ -43,7 +51,7 @@ func completeImageObject(obj map[string]any) bool {
 // the expected native result and never expose a provider's raw envelope.
 func (h *hostedImage) resultURLs(raw []byte) []string {
 	top, ok := strictObject(raw)
-	if !ok || !completeImageObject(top) {
+	if !ok || !h.complete(top) {
 		return nil
 	}
 	if h.vendor == "doubao" {
@@ -54,16 +62,16 @@ func (h *hostedImage) resultURLs(raw []byte) []string {
 		}
 		item, _ := items[0].(map[string]any)
 		ref, _ := item["url"].(string)
-		if !completeImageObject(item) || item["b64_json"] != nil || ref == "" {
+		if !h.complete(item) || item["b64_json"] != nil || ref == "" {
 			return nil
 		}
 		return []string{ref}
 	}
 	out, _ := top["output"].(map[string]any)
-	if !completeImageObject(out) || top["data"] != nil {
+	if !h.complete(out) || top["data"] != nil {
 		return nil
 	}
-	layout, err := decodeDashScopeImages(top, false, true)
+	layout, err := decodeDashScopeImages(top, false, h)
 	if err != nil {
 		return nil
 	}
@@ -97,7 +105,7 @@ func (r *Relay) hostedImageResult(ctx context.Context, h *hostedImage, raw []byt
 		// Only public URLs may cross this boundary. For inline delivery
 		// download without caller or channel credentials and validate bytes.
 		signed := strings.Contains(ref, "?")
-		if h.format != "b64_json" && !signed {
+		if h.format != "b64_json" && !signed && hostedImageURL(ref, false) {
 			result.refs++
 			data = append(data, map[string]string{"url": ref})
 			continue

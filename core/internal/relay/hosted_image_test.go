@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/laiai/laiai-next/core/internal/pricing"
 )
 
 func TestHostedImageResultValidity(t *testing.T) {
@@ -17,12 +19,28 @@ func TestHostedImageResultValidity(t *testing.T) {
 		if result := r.hostedImageResult(t.Context(), h, refusal, false); result.count != 0 || result.state != "image_refused" {
 			t.Errorf("%s counted a refused image", test.vendor)
 		}
-		for _, extra := range []string{`"status":"pending",`, `"task_status":"RUNNING",`, `"success":false,`, `"code":"failed",`, `"error":{},`, `"status":"failed","status":"completed",`} {
+		for _, extra := range []string{`"status":"pending",`, `"task_status":"RUNNING",`, `"success":false,`, `"code":"failed",`, `"error":{},`, `"status":"failed","status":"completed",`,
+			`"finished":false,`, `"model":"wrong",`, `"done":false,`} {
 			raw := []byte("{" + extra + test.success + "}")
 			result := r.hostedImageResult(t.Context(), h, raw, false)
 			if result.count != 0 || result.state != "image_invalid" {
 				t.Errorf("%s counted an invalid response %s", test.vendor, extra)
 			}
+		}
+	}
+}
+
+func TestHostedImageResolutionPricing(t *testing.T) {
+	rule := &pricing.BillingRule{BillingRule: "image_resolution_io", PricingTiers: `[{"resolution":"4k"},{"resolution":"1k"},{"resolution":"1.5k","enabled":false},{"resolution":"2K"}]`}
+	for input, want := range map[string]string{
+		"1K": "1k", "1024x1024": "1k", "1024x1025": "2K", "1536x1536": "2K", "1.5K": "2K",
+		"2k": "2K", "2048x2048": "2K", "4096x1024": "2K", "1024x4096": "2K",
+		"3K": "4k", "2048x2049": "4k", "4096x4096": "4k", "4K": "4k",
+	} {
+		host := &hostedImage{vendor: "doubao", fields: map[string]any{"size": input}, refs: 2}
+		features := extractImageFeaturesFromMap(host.pricingInput(nil, rule), 3)
+		if features.Resolution != want || features.Size != input || features.ImageRefCount == nil || *features.ImageRefCount != 2 {
+			t.Errorf("resolution for %q: got %+v want tier %q", input, features, want)
 		}
 	}
 }
