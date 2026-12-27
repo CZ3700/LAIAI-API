@@ -54,10 +54,14 @@ func writeCompleteJSON(c *gin.Context, raw []byte) (int, error) {
 		// Keep ordinary HTTP framing on the large-response path.
 		wire = nil
 	}
-	return emitJSON(c.Writer, raw, wire)
+	var ctx context.Context
+	if c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	return emitJSON(ctx, c.Writer, raw, wire)
 }
 
-func emitJSON(out gin.ResponseWriter, raw []byte, wire *wireWriter) (int, error) {
+func emitJSON(ctx context.Context, out gin.ResponseWriter, raw []byte, wire *wireWriter) (int, error) {
 	out.Header().Set("Content-Type", "application/json")
 	if wire != nil {
 		out.Header().Set("Content-Length", strconv.Itoa(len(raw)))
@@ -68,17 +72,23 @@ func emitJSON(out gin.ResponseWriter, raw []byte, wire *wireWriter) (int, error)
 		err = io.ErrShortWrite
 	}
 	if err == nil && wire != nil {
+		// The client can read the entire Content-Length and close the
+		// connection before a successful Flush returns to the handler.
+		// Preserve cancellation already observed before that last flush.
+		live := ctx != nil && ctx.Err() == nil
 		wire.Flush()
 		err = wire.writeErr
-		wire.jsonFlushed = err == nil && n > 0 && wire.bytes == int64(n)
+		wire.jsonFlushed = live && err == nil && n > 0 && wire.bytes == int64(n)
 	}
 	return n, err
 }
 
 func (p *pendingChatJSON) deliver(ctx context.Context, wire *wireWriter, u usage) attemptResult {
 	if ctx.Err() == nil {
-		if _, err := emitJSON(p.out, p.body, wire); err != nil {
+		if _, err := emitJSON(ctx, p.out, p.body, wire); err != nil {
 			wire.writeErr = err
+		} else if wire.jsonFlushed {
+			return resolveAttempt(u, nil, wire, nil)
 		}
 	}
 	return resolveAttempt(u, nil, wire, ctx.Err())
@@ -97,5 +107,5 @@ func writeRetrievalJSON(c *gin.Context, raw []byte) {
 		a.wire.writeErr = err
 		return
 	}
-	a.bodyWritten = ctx.Err() == nil && n == len(raw) && n > 0 && a.wire.bytes == int64(n)
+	a.bodyWritten = (a.wire.jsonFlushed || ctx.Err() == nil) && n == len(raw) && n > 0 && a.wire.bytes == int64(n)
 }
