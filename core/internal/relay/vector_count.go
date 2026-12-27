@@ -9,10 +9,11 @@ import (
 	"strings"
 )
 
-// A Base64 embedding is a sequence of little-endian float32s. The decoded
+// decodedVectorDimension only takes complete values from the validated JSON
+// response. A Base64 embedding is a sequence of little-endian float32s. The decoded
 // byte count alone cannot detect NaN and infinity. JSON null would silently
 // decode as float32(0), so reject it explicitly as well.
-func vectorDimension(raw json.RawMessage, encoding string) int {
+func decodedVectorDimension(raw json.RawMessage, encoding string) int {
 	if len(raw) == 0 {
 		return 0
 	}
@@ -33,18 +34,28 @@ func vectorDimension(raw json.RawMessage, encoding string) int {
 		}
 		return len(b) / 4
 	}
-	// Keep JSON's numeric grammar (ParseFloat alone accepts Inf, hex,
-	// underscores and leading '+'). No valid float contains a comma.
-	// Non-scalar values fail conversion, including null and nested arrays.
-	if raw[0] != '[' || !json.Valid(raw) {
+	if raw[0] != '[' {
 		return 0
 	}
 	const space = " \t\r\n"
 	raw = bytes.TrimRight(raw, space)
+	if len(raw) < 3 || raw[len(raw)-1] != ']' {
+		return 0
+	}
 	count := 0
 	for part := range bytes.SplitSeq(raw[1:len(raw)-1], []byte{','}) {
-		if _, err := strconv.ParseFloat(string(bytes.Trim(part, space)), 32); err != nil {
+		// JSON grammar has been checked by encoding/json. Only numbers
+		// start with a digit or '-'. Reject strings and containers at
+		// their opening delimiter, before any embedded comma matters.
+		part = bytes.Trim(part, space)
+		if len(part) == 0 || part[0] != '-' && (part[0] < '0' || part[0] > '9') {
 			return 0
+		}
+		// Without an exponent, at most 38 bytes guarantees |v| < 1e38.
+		if len(part) > 38 || bytes.IndexByte(part, 'e') >= 0 || bytes.IndexByte(part, 'E') >= 0 {
+			if _, err := strconv.ParseFloat(string(part), 32); err != nil {
+				return 0
+			}
 		}
 		count++
 	}

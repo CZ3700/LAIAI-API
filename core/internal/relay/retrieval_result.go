@@ -142,6 +142,11 @@ func (p *embeddingPlan) rows(obj retrievalObject) ([]retrievalObject, bool) {
 		}
 		data = output["embeddings"]
 	}
+	if !p.native && !p.split() && p.dialect == "" && p.encoding == "float" {
+		if rows := largeVectorRows(data, p.count); rows != nil {
+			return rows, true
+		}
+	}
 	var rows []retrievalObject
 	if json.Unmarshal(data, &rows) != nil {
 		return nil, false
@@ -202,7 +207,7 @@ func (p *embeddingPlan) parse(raw []byte, offset, n int) *embeddingResult {
 		if !valid || out.rows[i] != nil {
 			return nil
 		}
-		dim := vectorDimension(row["embedding"], p.encoding)
+		dim := decodedVectorDimension(row["embedding"], p.encoding)
 		if dim <= 0 || p.dimensions != 0 && dim != p.dimensions {
 			return nil
 		}
