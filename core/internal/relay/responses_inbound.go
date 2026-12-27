@@ -47,9 +47,14 @@ func MediaResponseError(c *gin.Context, status int, message string) {
 // Keep the write deadline through the actual HTTP flush, including small
 // JSON bodies that would otherwise sit in net/http's buffer until return.
 func WriteMediaJSON(c *gin.Context, out gin.H) {
+	WriteMediaJSONStatus(c, http.StatusOK, out)
+}
+
+// WriteMediaJSONStatus also covers accepted submissions awaiting confirmation.
+func WriteMediaJSONStatus(c *gin.Context, status int, out gin.H) {
 	w := trackWire(c)
 	defer w.idle()
-	c.JSON(http.StatusOK, out)
+	c.JSON(status, out)
 	if w.writeErr == nil {
 		w.Flush()
 	}

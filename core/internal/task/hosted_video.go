@@ -2,6 +2,7 @@ package task
 
 import (
 	"maps"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -137,8 +138,16 @@ func (s *Service) writeHostedVideo(c *gin.Context, t *Task) {
 	if t.pendingReceipt() {
 		c.Header("Retry-After", "5")
 	}
+	status := http.StatusOK
+	if t.WorkflowVersion == 2 && t.Phase == phaseConfirming {
+		// Redact internal causes (including local rebinding) in this view.
+		out["phase"], out["reason_code"] = phaseConfirming, "acceptance_unknown"
+		if c.Request.Method == http.MethodPost {
+			status = http.StatusAccepted
+		}
+	}
 	c.Header("Cache-Control", "private, no-store")
-	relay.WriteMediaJSON(c, out)
+	relay.WriteMediaJSONStatus(c, status, out)
 }
 
 func hostedVideoLookup(c *gin.Context, t *Task) bool {

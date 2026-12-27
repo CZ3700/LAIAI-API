@@ -42,7 +42,7 @@ func TestE05HostedVideo(t *testing.T) {
 				}
 				return
 			}
-			if out["object"] != "video" || out["status"] != "queued" || out["task_id"] != nil || out["created_at"] == nil || out["progress"] == nil || !strings.HasPrefix(id, "tsk_") {
+			if w.Code != 200 || out["phase"] != nil || out["reason_code"] != nil || out["object"] != "video" || out["status"] != "queued" || out["task_id"] != nil || out["created_at"] == nil || out["progress"] == nil || !strings.HasPrefix(id, "tsk_") {
 				t.Fatalf("bad accepted object: %v", out)
 			}
 			ark.queryState.Store(`{"id":"cgt-1","status":"succeeded","content":{"video_url":"https://private.example/never"},"usage":{"completion_tokens":72}}`)
