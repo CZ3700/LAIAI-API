@@ -62,10 +62,42 @@ func (w *Windows) creationGrant(minute int64, keys []string, limits []Limit) *Re
 	}
 }
 
-// LocalTaskCreationGrant only checks availability. Its callback makes a
-// final in-memory withdrawal under the PG owner's admission transaction.
-// A race or rollover means the transaction must roll back before Redis.
-func (w *Windows) LocalTaskCreationGrant(limits []Limit) func() *Receipt {
+// TaskGrant is owned by one admission attempt. Hot lookups are speculative.
+// A waiter emerging from a cold refill holds one unit exclusively so that
+// other waiters cannot be promised the same credit.
+type TaskGrant struct {
+	candidate *Receipt
+	held      *Receipt
+}
+
+// Take is the last step in the PG admission transaction. Check the window
+// again even if the unit was already held before opening the transaction.
+func (g *TaskGrant) Take() *Receipt {
+	r := g.candidate
+	if r == nil {
+		return nil
+	}
+	g.candidate = nil
+	w := r.windows
+	if g.held == nil && w.takeLocalGrant(r.batchKey, w.clock()) {
+		g.held = r
+	}
+	if g.held == nil || w.clock().Unix()/60 != r.Window {
+		return nil
+	}
+	return r
+}
+
+// Refund only after a known failure. Settle is idempotent and cannot
+// carry a credit into another window.
+func (g *TaskGrant) Refund(ctx context.Context) {
+	g.candidate = nil
+	if g.held != nil {
+		_ = g.held.Settle(ctx, 0, true)
+	}
+}
+
+func (w *Windows) LocalTaskCreationGrant(limits []Limit) *TaskGrant {
 	if w.Policy.LocalBatch <= 0 || len(limits) == 0 {
 		return nil
 	}
@@ -83,12 +115,7 @@ func (w *Windows) LocalTaskCreationGrant(limits []Limit) func() *Receipt {
 	if b.n <= 0 || !b.until.After(now) {
 		return nil
 	}
-	return func() *Receipt {
-		if !w.takeLocalGrant(r.batchKey, w.clock()) || w.clock().Unix()/60 != minute {
-			return nil
-		}
-		return r
-	}
+	return &TaskGrant{candidate: r}
 }
 
 // CountTaskCreation returns the status for callers that do not own a PG claim.
@@ -101,25 +128,33 @@ func (w *Windows) CountTaskCreation(ctx context.Context, taskID string, limits [
 // coordinator may have committed, keep the PG claim even on a batch 429.
 // Only the original acknowledged reply can feed this minute's local pool.
 func (w *Windows) ReserveTaskCreation(ctx context.Context, taskID string, limits []Limit) (status int, uncertain bool) {
+	_, status, uncertain = w.AcquireTaskCreation(ctx, taskID, limits, false)
+	return status, uncertain
+}
+
+// AcquireTaskCreation can return an available local withdrawal instead of
+// sending a new debit. Only a first owner can use it. The refill gate is
+// released before the caller touches PG, including on a local race.
+func (w *Windows) AcquireTaskCreation(ctx context.Context, taskID string, limits []Limit, fresh bool) (local *TaskGrant, status int, uncertain bool) {
 	if len(limits) == 0 {
-		return 0, false
+		return nil, 0, false
 	}
 	if taskID == "" || ctx.Err() != nil {
-		return http.StatusServiceUnavailable, false
+		return nil, http.StatusServiceUnavailable, false
 	}
 	at := w.clock()
 	minute := at.Unix() / 60
 	op := opPrefix + "task:" + hashScope(taskID) + ":" + strconv.FormatInt(minute, 10)
 	counters, n := w.creationCounters(minute, limits)
 	if counters == nil {
-		return http.StatusServiceUnavailable, false
+		return nil, http.StatusServiceUnavailable, false
 	}
 	batch := w.Policy.LocalBatch > 0
 	if w.Redis == nil {
 		if batch {
-			return http.StatusTooManyRequests, true
+			return nil, http.StatusTooManyRequests, false
 		}
-		return w.countLocalCreation(at, op, counters, limits), false
+		return nil, w.countLocalCreation(at, op, counters, limits), false
 	}
 	now := int64(-1)
 	if w.Now != nil {
@@ -132,23 +167,36 @@ func (w *Windows) ReserveTaskCreation(ctx context.Context, taskID string, limits
 	}
 	bounded, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
 	defer cancel()
+	if n > 1 {
+		r := w.creationGrant(minute, counters, limits)
+		release, held, code := w.beginRefill(ctx, bounded, r, fresh)
+		if release != nil {
+			defer release()
+		}
+		if code != 0 {
+			return nil, code, false
+		}
+		if held {
+			return &TaskGrant{candidate: r, held: r}, 0, false
+		}
+	}
 	res, err := countTaskCreation.Run(bounded, w.Redis, keys, args...).Int64()
 	if err != nil || bounded.Err() != nil || res < 0 || res > n {
 		if batch {
-			return http.StatusTooManyRequests, true
+			return nil, http.StatusTooManyRequests, true
 		}
-		return http.StatusServiceUnavailable, true
+		return nil, http.StatusServiceUnavailable, true
 	}
 	if res == 0 {
-		return http.StatusTooManyRequests, false
+		return nil, http.StatusTooManyRequests, false
 	}
 	if batch && w.clock().Unix()/60 != minute {
-		return http.StatusTooManyRequests, true
+		return nil, http.StatusTooManyRequests, true
 	}
 	if res > 1 {
 		w.giveLocalGrant(w.creationGrant(minute, counters, limits), res-1)
 	}
-	return 0, false
+	return nil, 0, false
 }
 
 func (w *Windows) countLocalCreation(at time.Time, op string, keys []string, limits []Limit) int {

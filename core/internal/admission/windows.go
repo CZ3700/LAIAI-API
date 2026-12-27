@@ -72,6 +72,7 @@ type Windows struct {
 	localID  string
 	local    map[string]balance
 	grants   map[string]balance
+	refills  map[string]*refillGate
 	sweep    time.Time
 }
 
@@ -124,6 +125,64 @@ func grantScope(keys []string, limits []Limit) string {
 		fmt.Fprintf(&scope, "%s=%d;", key, limits[i].Max)
 	}
 	return scope.String()
+}
+
+// A cold pool has one local refiller at a time. The same scope includes
+// all the counters, their caps and windows. Hot consumers never wait here.
+type refillGate struct {
+	turn  chan struct{}
+	users int
+}
+
+// lockRefill shares the caller's bounded Redis deadline. No grant mutex
+// is held while waiting for a predecessor or communicating with Redis.
+func (w *Windows) lockRefill(ctx context.Context, scope string) func() {
+	w.mu.Lock()
+	g := w.refills[scope]
+	if g == nil {
+		if w.refills == nil {
+			w.refills = make(map[string]*refillGate)
+		}
+		g = &refillGate{turn: make(chan struct{}, 1)}
+		w.refills[scope] = g
+	}
+	g.users++
+	w.mu.Unlock()
+
+	drop := func() {
+		w.mu.Lock()
+		g.users--
+		if g.users == 0 {
+			delete(w.refills, scope)
+		}
+		w.mu.Unlock()
+	}
+	select {
+	case g.turn <- struct{}{}:
+		return func() {
+			<-g.turn
+			drop()
+		}
+	case <-ctx.Done():
+		drop()
+		return nil
+	}
+}
+
+// Recheck the pool only after the previous response has been published.
+// A takeover must confirm its own Redis receipt and cannot use a spare.
+func (w *Windows) beginRefill(ctx, bounded context.Context, r *Receipt, allowLocal bool) (release func(), held bool, status int) {
+	release = w.lockRefill(bounded, r.batchKey)
+	now := w.clock()
+	switch {
+	case ctx.Err() != nil:
+		status = http.StatusServiceUnavailable
+	case release == nil || bounded.Err() != nil || !r.expires.After(now):
+		status = http.StatusTooManyRequests
+	case allowLocal:
+		held = w.takeLocalGrant(r.batchKey, now)
+	}
+	return
 }
 
 // A single Lua operation owns every related counter. Every key, including
@@ -209,6 +268,18 @@ func (w *Windows) Reserve(ctx context.Context, id string, limits []Limit, units 
 	}
 	bounded, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
 	defer cancel()
+	if batch && minGrant > 1 {
+		release, held, code := w.beginRefill(ctx, bounded, receipt, true)
+		if release != nil {
+			defer release()
+		}
+		if code != 0 {
+			return nil, code
+		}
+		if held {
+			return receipt, 0
+		}
+	}
 	now := int64(-1)
 	if w.Now != nil {
 		now = at.Unix()
