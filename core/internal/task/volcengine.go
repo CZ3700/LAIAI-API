@@ -203,7 +203,7 @@ func (volcengineTask) EstimateOutputTokens(model string, content []any, params m
 	}
 	duration := 5.0 // 上游默认 5s（家族一致文档口径）
 	if v, exists := params["duration"]; exists {
-		f, ok := v.(float64)
+		f, ok := jsonFloat(v)
 		if ok && f == -1 {
 			// Seedance 支持 duration=-1 智能时长：保守按 10s 预估并冻结。
 			duration = 10.0
@@ -215,14 +215,14 @@ func (volcengineTask) EstimateOutputTokens(model string, content []any, params m
 	}
 	fps := 24.0 // 真机回显 framespersecond=24
 	if v, exists := params["fps"]; exists {
-		f, ok := v.(float64)
+		f, ok := jsonFloat(v)
 		if !ok || f <= 0 || f > 240 {
 			return estCap
 		}
 		fps = f
 	}
 	if v, exists := params["framespersecond"]; exists {
-		f, ok := v.(float64)
+		f, ok := jsonFloat(v)
 		if !ok || f <= 0 || f > 240 {
 			return estCap
 		}

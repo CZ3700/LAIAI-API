@@ -14,10 +14,19 @@ import (
 // override an earlier identity, status or product ID in a nested envelope.
 // Keep arrays distinct from null and bound nesting as in the relay decoder.
 func decodeTaskObject(raw []byte) (map[string]any, error) {
+	return decodeTaskMap(raw, false)
+}
+
+// Keep numeric tokens intact when the native body is reused for both the
+// submission fingerprint and upstream JSON. Typed receipts still expect float64.
+func decodeTaskMap(raw []byte, exact bool) (map[string]any, error) {
 	if !utf8.Valid(raw) {
 		return nil, errMissingModelContent
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
+	if exact {
+		dec.UseNumber()
+	}
 	value, ok := decodeTaskValue(dec, 0, nil)
 	body, object := value.(map[string]any)
 	if !ok || !object {
@@ -42,6 +51,11 @@ func decodeTaskValue(dec *json.Decoder, depth int, remaining *int) (any, bool) {
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, false
+	}
+	if n, ok := tok.(json.Number); ok {
+		// Retain the existing rejection of numeric overflow on untyped input.
+		_, err := n.Float64()
+		return n, err == nil
 	}
 	switch tok {
 	case json.Delim('{'):

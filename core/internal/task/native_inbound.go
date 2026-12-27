@@ -88,6 +88,10 @@ func (s *Service) writeSubmitError(c *gin.Context, err error) {
 // Read the entire bounded body so trailing JSON, duplicate top-level keys
 // and a valid prefix followed by an oversized tail cannot pass admission.
 func readJSONBodyMap(c *gin.Context) (map[string]any, error) {
+	return readTaskJSONBody(c, false)
+}
+
+func readTaskJSONBody(c *gin.Context, exact bool) (map[string]any, error) {
 	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, relay.MaxRequestBodySize+1))
 	if err != nil {
 		return nil, err
@@ -95,7 +99,7 @@ func readJSONBodyMap(c *gin.Context) (map[string]any, error) {
 	if len(raw) > relay.MaxRequestBodySize {
 		return nil, &http.MaxBytesError{Limit: relay.MaxRequestBodySize}
 	}
-	return decodeTaskObject(raw)
+	return decodeTaskMap(raw, exact)
 }
 
 func nativeBodyError(c *gin.Context, err error) {
@@ -490,7 +494,7 @@ func (s *Service) HandleDashScopeNativeCreate(c *gin.Context) {
 	if !ok {
 		return
 	}
-	all, err := readJSONBodyMap(c)
+	all, err := readTaskJSONBody(c, true)
 	if err != nil {
 		nativeBodyError(c, err)
 		return

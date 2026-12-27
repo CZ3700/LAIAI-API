@@ -36,7 +36,7 @@ func (a aliTask) EstimateOutputTokens(model string, content []any, params map[st
 		return n
 	}
 	seconds := 5.0
-	if d, ok := params["duration"].(float64); ok && d > 0 {
+	if d, ok := jsonFloat(params["duration"]); ok && d > 0 {
 		seconds = d
 	}
 	resUnits := 1.0
