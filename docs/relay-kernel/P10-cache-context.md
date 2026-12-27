@@ -35,3 +35,10 @@ go test -tags=sonic -race -count=2 -timeout=10m ./core/internal/relay ./core/int
 ```
 
 `TestP10AliasWindow` 验证高优先级短窗口候选被跳过。`TestP10WindowRevision` 使用两个独立数据库连接池，等待真实路由版本发布，检查缩窗、扩窗、删除和冻结释放。上述结果均来自合成上游。
+
+## 复核补充
+
+- 检查窗口时采用目标适配器的实际输出值。Claude 与 Bedrock 未附上限时会使用 4096。Claude 的思考预算或模型推理后缀不能把显式上限扩大。原生请求保留原始约束，不套用 Chat 转换器的默认值。兼容的备选不受影响。拒绝时应当没有外发和冻结。
+- GenerateContent 把 `generation_config` 与 `max_output_tokens` 等常用别名统一后再验上限。一个对象同时出现两种拼写时拒绝。只按协议所在位置判断控制字段，函数参数和 schema 内的同名属性保留。
+- 已声明档案中的 Chat 缓存键、缓存时长与 Gemini 流式能力须和目录一致。Responses 不接收消息和内容块上的 Claude 缓存断点。计数不接收生成专属的路由与缓存键。资源授权按所属密钥验证，有 PostgreSQL 版本依据的环境使用当前授权版本，本地无版本环境下厂商入口直接读权。
+- 回归用 `TestP10AdapterOutputWindow`、`TestP10NoImplicitIncrease`、`TestP09GenerationAliasesAndControls`、`TestP10DeclaredFeatureEnforcement`、`TestP10ResponseCacheControlLocation`。

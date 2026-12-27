@@ -321,7 +321,7 @@ func (r *Relay) protocolDecisionFor(ch *Channel, model string, key *identity.API
 		if v.interactions {
 			return r.interactionDecision(ch, model, key, env)
 		}
-		if v.family == "gemini" && len(env.objects) > 0 {
+		if v.family == "gemini" {
 			return r.googleResourceDecision(ch, model, key, env)
 		}
 		return v.decision(ch, env)
@@ -467,8 +467,24 @@ func (r *Relay) protocolRoutes(s *routeSnapshot, key *identity.APIKey, model str
 			unavailable = true
 			return
 		}
-		if e.demand.body != nil && !e.demand.fits(s, ch, r.ResolveUpstreamModel(ch, model)) {
-			return
+		if e.demand.body != nil {
+			physical := r.ResolveUpstreamModel(ch, model)
+			output := e.demand.output
+			// Native vendor requests keep their original payload, so a Chat
+			// converter's defaults and suffix rewrite do not apply.
+			if e.vendor == nil || d.level != levelNative {
+				var field string
+				output, field = e.demand.effectiveOutput(ch, physical)
+				if field != "" {
+					if best.level == levelUnknown || best.level == levelUnsupported {
+						best = protocolDecision{level: levelUnsupported, missing: field}
+					}
+					return
+				}
+			}
+			if !e.demand.fits(s, ch, physical, output) {
+				return
+			}
 		}
 		if best.level != levelNative || d.level == levelNative && best.profile.Evidence.Date < d.profile.Evidence.Date {
 			best = d

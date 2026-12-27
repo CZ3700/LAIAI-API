@@ -16,6 +16,7 @@ type contextWindow struct {
 type contextDemand struct {
 	body      map[string]any
 	output    int64
+	suffix    int64
 	cl100k    int64
 	counted   bool
 	oversized bool
@@ -63,7 +64,42 @@ func (d *contextDemand) textFloor() int64 {
 	return d.cl100k
 }
 
-func (d *contextDemand) fits(s *routeSnapshot, ch *Channel, physical string) bool {
+// A client ceiling and what a particular adapter will actually send can
+// diverge. Compute the latter from the same mapped model and defaults as
+// the adapter. Never use a conservative billing estimate as a token limit.
+func (d *contextDemand) effectiveOutput(ch *Channel, physical string) (int64, string) {
+	if isAnthropicLikeChannel(ch, physical) {
+		budget := d.suffix
+		param := "reasoning_effort"
+		if th, ok := d.body["thinking"].(map[string]any); ok {
+			param = "thinking.budget_tokens"
+			budget = 0
+			if raw, exists := th["budget_tokens"]; exists {
+				n, ok := raw.(float64)
+				if !ok || n < 0 || n >= maxOutputTokensCeiling || n != float64(int64(n)) {
+					return 0, param
+				}
+				budget = int64(n)
+			}
+		}
+		if d.output > 0 {
+			if budget >= d.output {
+				return 0, param
+			}
+			return d.output, ""
+		}
+		if budget >= defaultMaxTokens {
+			return min(int64(maxOutputTokensCeiling), budget+defaultMaxTokens), ""
+		}
+		return defaultMaxTokens, ""
+	}
+	if _, ok := adapterForChannel(ch).(bedrockAdapter); ok && d.output == 0 {
+		return defaultMaxTokens, ""
+	}
+	return d.output, ""
+}
+
+func (d *contextDemand) fits(s *routeSnapshot, ch *Channel, physical string, output int64) bool {
 	var w contextWindow
 	if ch.compiled != nil {
 		w = ch.compiled.contextWindows[physical]
@@ -75,7 +111,7 @@ func (d *contextDemand) fits(s *routeSnapshot, ch *Channel, physical string) boo
 		return true
 	}
 	d.limited = true
-	if d.output > w.Limit || w.Tokenizer == "cl100k_base" && d.textFloor() > w.Limit-d.output {
+	if output > w.Limit || w.Tokenizer == "cl100k_base" && d.textFloor() > w.Limit-output {
 		d.oversized = true
 		return false
 	}
@@ -108,6 +144,9 @@ func (e *protocolEnvelope) inspectCache(req map[string]any) *protocolProblem {
 		s := stringValue(v)
 		if e.vendor != nil || len(s) > 1024 || strings.TrimSpace(s) == "" || strings.IndexFunc(s, unicode.IsControl) >= 0 {
 			return invalidField(k)
+		}
+		if e.operation == ModeChat {
+			e.require(k, k)
 		}
 		if k == "prompt_cache_key" {
 			e.sensitive = true

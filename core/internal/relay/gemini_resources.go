@@ -29,11 +29,21 @@ func (e *protocolEnvelope) googleReferences(v *vendorIngress) *protocolProblem {
 
 func (r *Relay) googleResourceDecision(ch *Channel, model string, key *identity.APIKey, e *protocolEnvelope) protocolDecision {
 	v := e.vendor
-	denied := protocolDecision{level: levelUnsupported, missing: e.objects[0].param}
-	if v.decision(ch, e).level != levelNative || len(activeProtocolAccounts(ch)) != 1 {
+	decision := v.decision(ch, e)
+	p, ok := lookupProfileVersion(ch, r.ResolveUpstreamModel(ch, model), ModeGeminiGenerate, v.version)
+	if len(e.objects) == 0 && !ok {
+		return decision
+	}
+	denied := protocolDecision{level: levelUnsupported, missing: "operation"}
+	if len(e.objects) > 0 {
+		denied.missing = e.objects[0].param
+		if len(activeProtocolAccounts(ch)) != 1 {
+			return denied
+		}
+	}
+	if decision.level != levelNative {
 		return denied
 	}
-	p, ok := lookupProfileVersion(ch, r.ResolveUpstreamModel(ch, model), ModeGeminiGenerate, v.version)
 	if !ok || p.Features["text"].Level != levelNative || !r.directProtocolTarget(ch, model, p, e.inboundPath) {
 		return denied
 	}

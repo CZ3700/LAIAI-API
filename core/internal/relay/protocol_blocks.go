@@ -384,6 +384,9 @@ func (e *protocolEnvelope) inspectInput(req map[string]any, raw []byte) *protoco
 			if !ok {
 				return invalidField(path)
 			}
+			if _, present := item["cache_control"]; present {
+				return invalidField(path + ".cache_control")
+			}
 			b := protocolBlock{Role: stringValue(item["role"]), Kind: stringValue(item["type"]), ItemID: stringValue(item["id"]), CallID: stringValue(item["call_id"]), Index: i, Candidate: e.candidate(item["index"], path+".index"), ContentIndex: -1, ToolIndex: -1, Raw: originals[i]}
 			switch b.Kind {
 			case "", "message":
@@ -473,6 +476,9 @@ func (e *protocolEnvelope) inspectInput(req map[string]any, raw []byte) *protoco
 }
 
 func (e *protocolEnvelope) inspectPart(b *protocolBlock, part map[string]any, path string) *protocolProblem {
+	if _, present := part["cache_control"]; present {
+		return invalidField(path + ".cache_control")
+	}
 	switch b.Kind {
 	case "input_text", "output_text", "text":
 		e.requireKnownFields(path, part, "type", "text")
@@ -528,8 +534,8 @@ func (e *protocolEnvelope) inspectPart(b *protocolBlock, part map[string]any, pa
 }
 
 func validToolArguments(s string) bool {
-	raw := bytes.TrimSpace([]byte(s))
-	return len(raw) > 0 && raw[0] == '{' && json.Valid(raw)
+	_, ok := strictObject([]byte(s))
+	return ok
 }
 
 func validResponseID(id string) bool {

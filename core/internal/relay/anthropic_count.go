@@ -106,6 +106,7 @@ func (r *Relay) handleNativeCount(c *gin.Context, op RelayMode, model string) {
 	defer releaseBodyBuffer(buf)
 	v := vendorIngress{family: countFamily(op), model: model}
 	v.input, ok = strictObject(body)
+	ok = ok && vendorControlsAllowed(v.input, v.family)
 	if ok && op == ModeGeminiCount {
 		v.version = googleVersion(c.Request.URL.Path)
 		ok = v.inspectCount()

@@ -97,7 +97,7 @@ func (v *vendorIngress) inspectCount() bool {
 	in := v.input
 	if val, ok := in["generateContentRequest"]; ok {
 		in, ok = val.(map[string]any)
-		if !ok || in["cachedContent"] != nil || in["cached_content"] != nil {
+		if !ok || !vendorControlsAllowed(in, "gemini") || in["cachedContent"] != nil || in["cached_content"] != nil || !normalizeGenerate(in) {
 			return false
 		}
 		if m, present := in["model"]; present && m != v.model && m != "models/"+v.model {
@@ -136,9 +136,39 @@ func (v *vendorIngress) decodeGemini(c *gin.Context, raw []byte) ([]byte, func()
 
 // A Part's original bytes and order stay with the native request. Here we
 // derive an independent projection for token holds and compatible bridges.
+// Normalize only documented fields at the appropriate object level.
+// Two spellings of a control are ambiguous even when one is null.
+func googleAlias(m map[string]any, canonical, alias string) bool {
+	value, exists := m[alias]
+	if !exists {
+		return true
+	}
+	if _, dup := m[canonical]; dup {
+		return false
+	}
+	m[canonical] = value
+	delete(m, alias)
+	return true
+}
+
+func normalizeGenerate(in map[string]any) bool {
+	if !googleAlias(in, "generationConfig", "generation_config") {
+		return false
+	}
+	cfg, exists := in["generationConfig"]
+	if !exists {
+		return true
+	}
+	gen, ok := cfg.(map[string]any)
+	return ok && googleAlias(gen, "maxOutputTokens", "max_output_tokens") && googleAlias(gen, "candidateCount", "candidate_count") && googleAlias(gen, "topP", "top_p") && googleAlias(gen, "thinkingConfig", "thinking_config")
+}
+
 func (v *vendorIngress) projectGoogle() ([]byte, error) {
 	const bad = geminiBadArgErr("invalid content")
 	in := v.input
+	if !normalizeGenerate(in) {
+		return nil, bad
+	}
 	contents, ok := in["contents"].([]any)
 	if !ok || len(contents) == 0 {
 		return nil, bad

@@ -1004,7 +1004,7 @@ func (r *Relay) handleProtocol(c *gin.Context, envelope *protocolEnvelope) {
 	}
 	var key *identity.APIKey
 	var err error
-	if ingressProtocol(c) == "responses" || envelope != nil && envelope.vendor != nil && envelope.vendor.interactions {
+	if ingressProtocol(c) == "responses" || envelope != nil && envelope.vendor != nil && (envelope.vendor.interactions || !r.revisioned()) {
 		key, err = identity.VerifyKey(r.DB.WithContext(c.Request.Context()), rawKey, t0)
 	} else {
 		key, err = r.VerifyAPIKey(c.Request.Context(), rawKey)
@@ -1327,6 +1327,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	// 3. 定价与规则解析（优先按路由预测渠道单模型 billing_rule_id 覆盖 → model_rule_bindings + billing_rules → legacy model_prices）
 	payload.protocol.demand.body = req
 	payload.protocol.demand.output = requestedMaxOutput(req)
+ payload.protocol.demand.suffix=suffixBudget
 	routeSnap, problem := r.planProtocol(c, key, payload.protocol, model, pref)
 	if problem != nil {
 		if !last && payload.protocol.sessionRef == nil && (problem.status == 503 || problem.code == "context_length_exceeded") {

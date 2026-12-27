@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/forward"
@@ -23,10 +24,30 @@ type vendorIngress struct {
 	stream                               bool
 }
 
+// Validate controls on the vendor envelope, before projecting to Chat.
+// Routing preferences must never escape in a retained native request.
+// Schema property names and user payloads do not belong to this namespace.
+func vendorControlsAllowed(in map[string]any, family string) bool {
+	for k := range in {
+		if strings.HasPrefix(k, "_") {
+			return false
+		}
+		switch k {
+		case "provider", "models", "prompt_cache_key", "prompt_cache_retention":
+			return false
+		case "cache_control":
+			if family != "anthropic" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (v *vendorIngress) prepare(c *gin.Context, raw []byte) ([]byte, func()) {
 	var ok bool
 	v.input, ok = strictObject(raw)
-	if !ok {
+	if !ok || !vendorControlsAllowed(v.input, v.family) {
 		protocolIngressError(c, 400, "invalid request")
 		return nil, nil
 	}
@@ -46,6 +67,11 @@ func (v *vendorIngress) decision(ch *Channel, env *protocolEnvelope) protocolDec
 		if field == "" {
 			field = "operation"
 		}
+		return protocolDecision{level: levelUnsupported, missing: field}
+	}
+	// A lossless first translation is not sufficient: the selected
+	// destination must also preserve the canonical Chat contract.
+	if field := env.conversionMissing(adapterForChannel(ch), levelConverted); field != "" {
 		return protocolDecision{level: levelUnsupported, missing: field}
 	}
 	return protocolDecision{level: levelConverted}
