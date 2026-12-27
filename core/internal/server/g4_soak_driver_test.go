@@ -200,6 +200,11 @@ func soakCheckStream(raw []byte, tag string) bool {
 		if line == "" {
 			continue
 		}
+		// Every fixture event has one data line. SSE dispatches it only at
+		// a blank line, including the final [DONE] event.
+		if !lines.Scan() || lines.Text() != "" {
+			return false
+		}
 		if frames == 4 && line == "data: [DONE]" {
 			frames++
 			continue
@@ -289,7 +294,7 @@ func (c *soakClient) turn(ctx context.Context, seq int, tag string) error {
 
 func (c *soakClient) media(ctx context.Context, owner int, tag string, row map[string]any) error {
 	body := fmt.Sprintf(`{"model":"seedance-test","content":[{"type":"text","text":%q}]}`, tag)
-	raw, _, err := c.request(ctx, owner, mediaPath, body, tag, 202)
+	raw, requestID, err := c.request(ctx, owner, mediaPath, body, tag, 202)
 	if err != nil {
 		return err
 	}
@@ -298,6 +303,10 @@ func (c *soakClient) media(ctx context.Context, owner int, tag string, row map[s
 		return errors.New("invalid task ID")
 	}
 	id := created.ID
+	if requestID == "" || requestID == id {
+		return errors.New("missing or conflated task request ID")
+	}
+	row["task_request_id"] = requestID
 	path := "/v1/tasks/" + id + "/artifacts/1/content"
 	for polls := 1; ; polls++ {
 		raw, _, err = c.request(ctx, owner, mediaPath+"/"+id, "", "", 200)
