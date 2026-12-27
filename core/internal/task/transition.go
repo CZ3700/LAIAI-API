@@ -483,6 +483,9 @@ func (s *Service) handleWorkflowCallback(c *gin.Context, t *Task, raw []byte, bo
 	}
 	bodySID, headerSID := extractJSONString(body, "safety_identifier"), strings.TrimSpace(c.GetHeader("X-Safety-Identifier"))
 	remote := extractCallbackUpstreamID(body)
+	if t.UpstreamTaskID == "" {
+		remote = callbackTaskID(meta, remote)
+	}
 	if meta.SafetyIdentifier != "" {
 		for _, sid := range []string{bodySID, headerSID} {
 			if sid != "" && subtle.ConstantTimeCompare([]byte(sid), []byte(meta.SafetyIdentifier)) != 1 {

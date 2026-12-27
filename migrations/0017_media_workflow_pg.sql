@@ -1,5 +1,7 @@
 -- Readers must understand both versions before any media.workflow org is enabled.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS workflow_version SMALLINT NOT NULL DEFAULT 1;
+-- task_steps and the authoritative task row must fit the same receipt.
+ALTER TABLE tasks ALTER COLUMN upstream_task_id TYPE varchar(512);
 CREATE INDEX IF NOT EXISTS idx_task_owner_cursor ON tasks(org_id,api_key_id,id DESC);
 CREATE INDEX IF NOT EXISTS idx_task_v1_poll ON tasks(updated_at,id) WHERE workflow_version=1 AND status IN ('queued','running');
 

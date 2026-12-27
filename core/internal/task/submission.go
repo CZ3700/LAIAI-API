@@ -804,7 +804,7 @@ func (s *Service) dispatchCreate(ctx context.Context, t *Task, ch *relay.Channel
 func parseCreateResponse(ad Adaptor, resp *http.Response) (string, bool, error) {
 	resp.Header.Del("X-Internal-MJ-Duplicate")
 	id, err := ad.ParseSubmit(resp)
-	if err == nil && (strings.TrimSpace(id) == "" || len(id) > 512 || strings.ContainsAny(id, "\x00\r\n")) {
+	if err == nil && !validRemoteID(id) {
 		err = ErrMissingUpstreamTaskID
 	}
 	_, mj := ad.(midjourneyTask)

@@ -134,10 +134,10 @@ func (klingTask) EstimateOutputTokens(model string, content []any, params map[st
 	return int64(klingEstimateUnits(params) * 1_000_000)
 }
 
-// klingSubmitBody：请求体。prompt/image 从 OpenAI content 数组提取（对抗 review CONFIRMED：
+// klingSubmitFields：请求体。prompt/image 从 OpenAI content 数组提取（对抗 review CONFIRMED：
 // 此前只读 Params 导致 prompt 丢失），Params 显式值优先覆盖（power-user 逃生阀），
 // 平台补默认值 + model/model_name 双写。
-func klingSubmitBody(in SubmitInput) ([]byte, string) {
+func klingSubmitFields(in SubmitInput) (map[string]any, string) {
 	prompt, images := taskContentParts(in.Content)
 	payload := map[string]any{}
 	if prompt != "" {
@@ -165,8 +165,44 @@ func klingSubmitBody(in SubmitInput) ([]byte, string) {
 	} else if s, _ := payload["image_tail"].(string); s != "" {
 		action = klingActionImage2Video
 	}
+	return payload, action
+}
+
+func klingSubmitBody(in SubmitInput) ([]byte, string) {
+	payload, action := klingSubmitFields(in)
 	body, _ := json.Marshal(payload)
 	return body, action
+}
+
+// Kling returns a bare ID in callbacks. Only the trusted submit plan can
+// supply the action needed to query that ID after a lost create response.
+func callbackTaskID(meta *taskRequestMeta, id string) string {
+	if id == "" || meta.AdapterVersion != "kling-v1" {
+		return id
+	}
+	return normalizedKlingID(meta.ProtocolAction, id)
+}
+
+// Some proxies echo the local composite form. Accept only a single prefix
+// matching the original operation and never derive an action from input.
+func normalizedKlingID(action, id string) string {
+	bare := bareKlingID(id)
+	if !validRemoteID(bare) || bareKlingID(bare) != bare ||
+		(action != klingActionImage2Video && action != klingActionText2Video) {
+		return ""
+	}
+	encoded := klingEncodeTaskID(action, bare)
+	if id != bare && id != encoded {
+		return ""
+	}
+	return encoded
+}
+
+func bareKlingID(id string) string {
+	if strings.HasPrefix(id, klingActionImage2Video+":") || strings.HasPrefix(id, klingActionText2Video+":") {
+		_, id = klingDecodeTaskID(id)
+	}
+	return id
 }
 
 func (klingTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential string, in SubmitInput) (*http.Request, error) {
@@ -176,6 +212,9 @@ func (klingTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credentia
 	}
 	in.Model = in.wireModel(ch)
 	body, action := klingSubmitBody(in)
+	if in.protocol.Version == "kling-v1" && in.protocol.Action != action {
+		return nil, errUnsupportedAction
+	}
 	url := strings.TrimRight(ch.BaseURL, "/") + "/v1/videos/" + action
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
@@ -233,7 +272,11 @@ func (klingTask) ParseSubmit(resp *http.Response) (string, error) {
 	if resp.Request != nil && resp.Request.URL != nil {
 		action = klingActionFromPath(resp.Request.URL.Path)
 	}
-	return klingEncodeTaskID(action, parsed.Data.TaskID), nil
+	id := normalizedKlingID(action, parsed.Data.TaskID)
+	if id == "" {
+		return "", ErrMissingUpstreamTaskID
+	}
+	return id, nil
 }
 
 func (klingTask) QueryRequest(ctx context.Context, ch *relay.Channel, credential, upstreamTaskID string) (*http.Request, error) {
