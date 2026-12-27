@@ -49,6 +49,25 @@ type taskArtifact struct {
 	ArtifactView
 }
 
+// Query envelopes may omit the ID. When several documented aliases are
+// present they must all refer to the same task, never a nested output ID.
+type queryIdentity struct {
+	ID     string `json:"id"`
+	TaskID string `json:"task_id"`
+}
+
+func matchesQueryID(remote string, reported ...string) bool {
+	for _, id := range reported {
+		if remote != "" && id != "" && id != remote {
+			return false
+		}
+	}
+	return true
+}
+func (q queryIdentity) matches(remote string) bool {
+	return matchesQueryID(remote, q.ID, q.TaskID)
+}
+
 type correlatedQuery interface {
 	ParseQueryFor(resp *http.Response, remote string) (QueryResult, error)
 }

@@ -175,7 +175,11 @@ func (soraTask) QueryRequest(ctx context.Context, ch *relay.Channel, credential,
 	return req, nil
 }
 
-func (soraTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+func (a soraTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (soraTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return QueryResult{}, err
@@ -187,6 +191,9 @@ func (soraTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	var parsed soraVideoObj
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("sora: query parse: %w", err)
+	}
+	if !matchesQueryID(remote, parsed.ID, parsed.AltID) {
+		return QueryResult{}, errRemoteConflict
 	}
 	out := QueryResult{}
 	// 方言：官方 queued/in_progress/completed/failed 之外须兼容 pending/processing/cancelled（转售网关）

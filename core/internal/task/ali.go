@@ -236,7 +236,11 @@ func (aliTask) QueryRequest(ctx context.Context, ch *relay.Channel, credential, 
 	return req, nil
 }
 
-func (aliTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+func (a aliTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (aliTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return QueryResult{}, err
@@ -247,6 +251,9 @@ func (aliTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	var parsed aliResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("ali: query parse: %w", err)
+	}
+	if !matchesQueryID(remote, parsed.Output.TaskID) {
+		return QueryResult{}, errRemoteConflict
 	}
 	out := QueryResult{}
 	// 方言：成功态 SUCCEEDED（非 SUCCESS）；CANCELED 单 L；UNKNOWN 是合法上游终态（过期/查无）按失败。

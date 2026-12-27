@@ -255,6 +255,7 @@ func (klingTask) QueryRequest(ctx context.Context, ch *relay.Channel, credential
 type klingQueryResp struct {
 	Code int `json:"code"`
 	Data struct {
+		TaskID        string `json:"task_id"`
 		TaskStatus    string `json:"task_status"`
 		TaskStatusMsg string `json:"task_status_msg"`
 		TaskResult    struct {
@@ -269,7 +270,11 @@ type klingQueryResp struct {
 	} `json:"data"`
 }
 
-func (klingTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+func (a klingTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (klingTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return QueryResult{}, err
@@ -280,6 +285,9 @@ func (klingTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	var parsed klingQueryResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("kling: query parse: %w", err)
+	}
+	if remote != "" && parsed.Data.TaskID != "" && !upstreamTaskIDMatches(remote, parsed.Data.TaskID) {
+		return QueryResult{}, errRemoteConflict
 	}
 	out := QueryResult{FailReason: parsed.Data.TaskStatusMsg}
 	// 方言：成功态字面量是 "succeed"（非 succeeded/success），全小写；无 queued 态。

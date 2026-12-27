@@ -678,10 +678,10 @@ func (s *Service) HandleVendorCallback(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 		return
 	}
-	res, perr := ad.ParseQuery(&http.Response{
+	res, perr := parseTaskQuery(ad, &http.Response{
 		StatusCode: http.StatusOK,
 		Body:       io.NopCloser(bytes.NewReader(raw)),
-	})
+	}, t.UpstreamTaskID)
 	if perr != nil {
 		s.Wake()
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})

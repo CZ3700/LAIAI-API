@@ -284,6 +284,7 @@ func (viduTask) QueryRequest(ctx context.Context, ch *relay.Channel, credential,
 
 // viduQueryResp：查询响应。state ∈ {created,queueing,processing,success,failed}（queueing 双 e）。
 type viduQueryResp struct {
+	queryIdentity
 	State     string `json:"state"`
 	ErrCode   string `json:"err_code"`
 	Credits   int64  `json:"credits"` // 上游实耗点数（New API 弃用，我们用于 A 类结算）
@@ -295,7 +296,11 @@ type viduQueryResp struct {
 	} `json:"creations"`
 }
 
-func (viduTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+func (a viduTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (viduTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return QueryResult{}, err
@@ -306,6 +311,9 @@ func (viduTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	var parsed viduQueryResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("vidu: query parse: %w", err)
+	}
+	if !parsed.matches(remote) {
+		return QueryResult{}, errRemoteConflict
 	}
 	out := QueryResult{}
 	// 方言：queueing 双 e；终态 failed（非 failure）；全小写。

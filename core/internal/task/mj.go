@@ -125,6 +125,7 @@ func (midjourneyTask) QueryRequest(ctx context.Context, ch *relay.Channel, crede
 
 // mjFetchResp：mjproxy 任务对象子集（轮询判终态用；对外 fetch 透传完整体，见 mj_handlers）。
 type mjFetchResp struct {
+	queryIdentity
 	Status     string `json:"status"` // NOT_START|SUBMITTED|MODAL|IN_PROGRESS|FAILURE|SUCCESS|CANCEL
 	ImageURL   string `json:"imageUrl"`
 	FailReason string `json:"failReason"`
@@ -133,7 +134,11 @@ type mjFetchResp struct {
 	} `json:"properties"`
 }
 
-func (midjourneyTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+func (a midjourneyTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (midjourneyTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return QueryResult{}, fmt.Errorf("midjourney: read fetch response: %w", err)
@@ -144,6 +149,9 @@ func (midjourneyTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	var r mjFetchResp
 	if err := json.Unmarshal(body, &r); err != nil {
 		return QueryResult{}, fmt.Errorf("midjourney: fetch response not json")
+	}
+	if !r.matches(remote) {
+		return QueryResult{}, errRemoteConflict
 	}
 	switch r.Status {
 	case "SUCCESS":
