@@ -214,7 +214,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		if truncated {
 			inv.UpstreamErrorCode = "upstream_error_body_truncated"
 		}
-		budget.reject(ctx, r, resp, inv.UpstreamErrorCode, disp, effects)
+		budget.reject(ctx, r, resp, disp.replayCode, disp, effects)
 		budget.trace.fail(true, resp.StatusCode, false, budget.eligible(ctx, wire, 0))
 		if healthPenalty(disp, resp.StatusCode) && !(disp.DisableChannel && ch.SelectedConfigID != 0) {
 			r.observe(ch.ID, false) // 健康分：仅渠道整体可靠性失败（5xx/429/硬故障）；渠道特有 4xx 不计

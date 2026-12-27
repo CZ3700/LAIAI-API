@@ -932,11 +932,11 @@ func (u usage) CacheWrites() (int64, int64) {
 // 上游失败 → release 全额解冻。结构性消灭"预检黑盒"类问题（TrustQuota 事故）。
 // setClientMeta 记录访客侧元数据（请求日志详情 CLIENT 栏）。真实 IP 走 gin ClientIP——core 仅经
 // Caddy 内网可达、X-Forwarded-For 由 Caddy 设置（不可被客户端伪造），与 keyGate 的 IP 白名单同源。
-// UA/Referer 截断防滥长。绝不存 payload/PII 正文（仅请求元数据）。
+// UA 只保留常用客户端产品名与版本，Referer 只保留来源。
 func setClientMeta(inv *invocation.Invocation, c *gin.Context) {
 	inv.ClientIP = clipMeta(c.ClientIP(), 64)
-	inv.UserAgent = clipMeta(c.GetHeader("User-Agent"), 256)
-	inv.Referer = clipMeta(invocation.DiagnosticURL(c.GetHeader("Referer")), 256)
+	inv.UserAgent = diagnosticUserAgent(c.GetHeader("User-Agent"))
+	inv.Referer = diagnosticReferer(c.GetHeader("Referer"))
 }
 
 // clipMeta 按字节截断并去除尾部半个 rune（防 utf8mb4 列存进非法 UTF-8）。
@@ -1025,6 +1025,7 @@ func (r *Relay) handleProtocol(c *gin.Context, envelope *protocolEnvelope) {
 		recorded = true
 		inv.Status, inv.StatusCode, inv.ErrorBrief = status, code, brief
 		inv.DurationMs = int(r.Now().Sub(t0).Milliseconds())
+		projectLogMetadata(inv)
 		r.Rec.Record(inv)
 	}
 
@@ -1840,7 +1841,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		if truncated {
 			inv.UpstreamErrorCode = "upstream_error_body_truncated"
 		}
-		budget.reject(origReqCtx, r, resp, inv.UpstreamErrorCode, disp, effects)
+		budget.reject(origReqCtx, r, resp, disp.replayCode, disp, effects)
 		budget.trace.fail(true, resp.StatusCode, false, budget.eligible(origReqCtx, wire, 0))
 		if healthPenalty(disp, resp.StatusCode) && !(disp.DisableChannel && ch.SelectedConfigID != 0) {
 			r.observe(ch.ID, false) // 健康分：仅渠道整体可靠性失败（5xx/429/硬故障）；渠道特有 4xx 不计
@@ -1913,8 +1914,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		r.aff.evictChannel(context.Background(), ch.ID)
 		r.release(hold.ID)
 		budget.trace.fail(true, resp.StatusCode, false, false)
-		r.Log.Warn("upstream returned non-LLM content-type, rejecting",
-			"channel", ch.ID, "content_type", resp.Header.Get("Content-Type"))
+		r.Log.Warn("upstream returned non-LLM content-type, rejecting", "channel", ch.ID)
 		r.observe(ch.ID, false)
 		budget.circuit.Finish(CircuitFailure)
 		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream returned invalid response type")

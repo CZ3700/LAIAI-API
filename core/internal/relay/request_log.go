@@ -39,6 +39,7 @@ func (l *requestLog) finish(status string, code int, brief string) {
 	l.r.finishForward(l.c, inv, status, code)
 	inv.Status, inv.StatusCode, inv.ErrorBrief = status, code, brief
 	inv.DurationMs = int(l.r.Now().Sub(l.start).Milliseconds())
+	projectLogMetadata(inv)
 	l.r.Rec.Record(inv)
 }
 

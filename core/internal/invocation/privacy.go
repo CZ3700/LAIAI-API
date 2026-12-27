@@ -139,3 +139,15 @@ func diagnosticText(text string) string {
 	}
 	return maskString(text)
 }
+
+// Bounded vendor request identifiers, including UUIDs, ULIDs, trace IDs,
+// model response IDs and provider task references. Reject the entire field
+// when the form is unknown. Truncating a URL would retain its sensitive prefix.
+var requestIDForm = regexp.MustCompile(`(?i)^(?:[0-9]{1,64}|[0-9a-f]{16,64}|[0-7][0-9a-hjkmnp-tv-z]{25}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|(?:req|request|up-req|rid|chatcmpl|cmpl|msg|resp|task|aud-task|img-task|cg)[_-][a-z0-9]+(?:[_-][a-z0-9]+)*)$`)
+
+func DiagnosticRequestID(value string) string {
+	if len(value) == 0 || len(value) > 255 || !requestIDForm.MatchString(value) {
+		return ""
+	}
+	return value
+}

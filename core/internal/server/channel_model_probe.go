@@ -3157,7 +3157,7 @@ func (s *Server) recordProbeInvocation(
 		UsageSource:       usageSrc,
 		FRTMs:             frtMs,
 		DurationMs:        durationMs,
-		UpstreamRequestID: truncateRunes(upstreamReqID, 128),
+		UpstreamRequestID: invocation.DiagnosticRequestID(upstreamReqID),
 		ErrorBrief:        truncateRunes(errBrief, 200),
 		FinishReason:      "channel_probe",
 		Protocol:          protocolForProbeScenario(scenario, authKind, fwd),
