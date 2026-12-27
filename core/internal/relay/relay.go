@@ -1511,7 +1511,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		upModel = r.ResolveUpstreamModel(ch, model)
 		attemptBase := cloneProtocolValue(req).(map[string]any)
 		attemptBase["model"] = upModel
-		attemptReq, attemptMutated := prepareAttemptRequestTracked(attemptBase, ch, upModel, suffixBudget)
+		attemptReq, attemptMutated := payload.protocol.prepareAttempt(attemptBase, ch, upModel, suffixBudget)
 		var passthroughRaw []byte
 		if modelRawClean && !attemptMutated && upModel == model {
 			passthroughRaw = body
@@ -1679,6 +1679,12 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 		// error_brief 只存状态摘要，不存上游错误体（红线 8：禁 payload 回流元数据）
 		inv.StatusCode = lastStatus
+		if payload.protocol.sensitive {
+			// Upstream errors may echo encrypted state or private object IDs.
+			finish(invocation.StatusUpstreamError, lastStatus, fmt.Sprintf("upstream status %d after %d attempts", lastStatus, inv.Attempts))
+			protocolIngressError(c, lastStatus, "upstream rejected the request")
+			return chatDone
+		}
 		attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(lastBody), false, "")
 		finish(invocation.StatusUpstreamError, lastStatus, fmt.Sprintf("upstream status %d after %d attempts", lastStatus, inv.Attempts))
 		c.Data(lastStatus, "application/json", lastBody)
@@ -1746,8 +1752,10 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	if stream {
 		capLimit = logCaptureSSELimitBytes
 	}
-	capW = newLogCaptureWriter(origWriter, capLimit, stream, true)
-	c.Writer = capW
+	if !payload.protocol.sensitive {
+		capW = newLogCaptureWriter(origWriter, capLimit, stream, true)
+		c.Writer = capW
+	}
 	if ch.ThinkingToContent == 1 && payload.protocol.operation == ModeChat {
 		ttc = &thinkingToContentWriter{ResponseWriter: c.Writer, stream: stream}
 		c.Writer = ttc

@@ -212,7 +212,7 @@ func (r *Relay) submitResponse(c *gin.Context, key *identity.APIKey, inv *invoca
 	target := &responseTarget{ch: ch, binding: &e.target, profile: e.targetProfile, fwd: fwd, enc: enc, credential: credential, orgID: key.OrgID}
 	attempt := cloneProtocolValue(req).(map[string]any)
 	attempt["model"] = e.target.UpstreamModel
-	attempt, _ = prepareAttemptRequestTracked(attempt, ch, e.target.UpstreamModel, budget)
+	attempt, _ = e.prepareAttempt(attempt, ch, e.target.UpstreamModel, budget)
 	up, _, err := payload.build(ctx, ch, fwd, credential, attempt, nil, false)
 	if err != nil {
 		bindingUnavailable().write(c)

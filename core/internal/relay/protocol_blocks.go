@@ -107,7 +107,7 @@ func (e *protocolEnvelope) inspect(req map[string]any, raw []byte) *protocolProb
 		return e.inspectChat(req)
 	}
 	if e.operation == ModeResponsesCompact {
-		for _, key := range []string{"stream", "background", "store", "context_management", "generate", "stream_id", "tools", "compact_threshold"} {
+		for _, key := range []string{"stream", "background", "store", "context_management", "generate", "stream_id", "compact_threshold"} {
 			if _, present := req[key]; present {
 				return invalidField(key)
 			}
@@ -192,6 +192,9 @@ func (e *protocolEnvelope) inspect(req map[string]any, raw []byte) *protocolProb
 		if p := e.reference("prompt", stringValue(obj["id"]), "prompt.id"); p != nil {
 			return p
 		}
+		if p := e.inspectPromptVariables(obj["variables"]); p != nil {
+			return p
+		}
 	}
 	if req["context_management"] != nil {
 		e.require("context_management", "context_management")
@@ -255,49 +258,17 @@ func (e *protocolEnvelope) inspect(req map[string]any, raw []byte) *protocolProb
 		}
 	}
 	if req["tools"] != nil {
-		tools, ok := req["tools"].([]any)
-		if !ok {
-			return invalidField("tools")
-		}
-		for i, v := range tools {
-			path := fmt.Sprintf("tools[%d]", i)
-			tool, _ := v.(map[string]any)
-			kind := stringValue(tool["type"])
-			if kind == "" {
-				return invalidField(path + ".type")
-			}
-			if kind == "function" {
-				if stringValue(tool["name"]) == "" {
-					return invalidField(path + ".name")
-				}
-				if strict, has := tool["strict"]; has && strict != nil {
-					if _, ok := strict.(bool); !ok {
-						return invalidField(path + ".strict")
-					}
-				}
-			} else {
-				e.require("tools."+kind, path+".type")
-				if kind == "mcp" {
-					if tool["authorization"] != nil || tool["headers"] != nil {
-						return invalidField(path + ".authorization")
-					}
-					if p := e.reference("mcp", strFromMap(tool, "server_url", "connector_id"), path+".server_url"); p != nil {
-						return p
-					}
-				}
-				if ids, ok := tool["vector_store_ids"].([]any); ok {
-					for j, id := range ids {
-						if p := e.reference("vector_store", stringValue(id), fmt.Sprintf("%s.vector_store_ids[%d]", path, j)); p != nil {
-							return p
-						}
-					}
-				}
-			}
-			e.require("tools", path+".type")
+		if issue := e.inspectTools(req["tools"], "tools", 0); issue != nil {
+			return issue
 		}
 	}
 	if tc, ok := req["tool_choice"].(map[string]any); ok {
 		kind := stringValue(tc["type"])
+		if kind == "allowed_tools" {
+			if issue := e.inspectTools(tc["tools"], "tool_choice.tools", 0); issue != nil {
+				return issue
+			}
+		}
 		if kind == "function" {
 			if stringValue(tc["name"]) == "" {
 				return invalidField("tool_choice.name")
@@ -396,11 +367,8 @@ func (e *protocolEnvelope) inspectInput(req map[string]any, raw []byte) *protoco
 					}
 				}
 				if strings.HasSuffix(b.Kind, "_output") {
-					if item["output"] == nil {
-						return invalidField(path + ".output")
-					}
-					if _, ok := item["output"].(string); !ok {
-						e.require("tool_output_parts", path+".output")
+					if issue := e.inspectToolOutput(item["output"], path+".output"); issue != nil {
+						return issue
 					}
 				}
 				if strings.HasPrefix(b.Kind, "custom_") {
@@ -443,7 +411,11 @@ func (e *protocolEnvelope) inspectPart(b *protocolBlock, part map[string]any, pa
 			return invalidField(path + ".text")
 		}
 	case "input_image":
-		if id := stringValue(part["file_id"]); id != "" {
+		if part["file_id"] != nil {
+			if part["image_url"] != nil {
+				return invalidField(path + ".image_url")
+			}
+			id := stringValue(part["file_id"])
 			e.require("file", path+".file_id")
 			if p := e.reference("file", id, path+".file_id"); p != nil {
 				return p
@@ -459,10 +431,20 @@ func (e *protocolEnvelope) inspectPart(b *protocolBlock, part map[string]any, pa
 		e.require("audio", path+".type")
 	case "input_file":
 		e.require("file", path+".type")
-		if id := stringValue(part["file_id"]); id != "" {
-			if p := e.reference("file", id, path+".file_id"); p != nil {
-				return p
+		if part["file_id"] != nil {
+			if part["file_url"] != nil || part["file_data"] != nil {
+				return invalidField(path + ".file_id")
 			}
+			return e.reference("file", stringValue(part["file_id"]), path+".file_id")
+		}
+		if part["file_url"] != nil {
+			if part["file_data"] != nil {
+				return invalidField(path + ".file_url")
+			}
+			return e.reference("file_url", stringValue(part["file_url"]), path+".file_url")
+		}
+		if stringValue(part["file_data"]) == "" {
+			return invalidField(path + ".file_data")
 		}
 	case "":
 		return invalidField(path + ".type")

@@ -37,6 +37,9 @@ func (a *nativeResponsesAdapter) buildRequest(ctx context.Context, ch *Channel, 
 	if err != nil {
 		return nil, err
 	}
+	if err := a.env.checkEffective(req, data); err != nil {
+		return nil, err
+	}
 	out, err := http.NewRequestWithContext(ctx, http.MethodPost, spec.URL, bytes.NewReader(data))
 	if err != nil {
 		return nil, err
@@ -94,6 +97,7 @@ func (res *nativeResponse) usage() (usage, error) {
 }
 
 type responseItem struct {
+	Role      string          `json:"role"`
 	Kind      string          `json:"type"`
 	ID        string          `json:"id"`
 	Name      string          `json:"name"`
@@ -112,7 +116,7 @@ func (res *nativeResponse) validate(env *protocolEnvelope) error {
 		return errUpstreamReported
 	}
 	if env.operation == ModeResponsesCompact {
-		if res.Object != "response.compaction" || !validateCompactWindow(res.Output) {
+		if res.Object != "response.compaction" || res.Status != "" && res.Status != "completed" || res.Incomplete != nil || !validateCompactWindow(res.Output) {
 			return errStreamReadFail
 		}
 		res.Status = "completed"
@@ -157,6 +161,10 @@ func (res *nativeResponse) validate(env *protocolEnvelope) error {
 			return errStreamReadFail
 		}
 		seen[item.ID] = true
+		switch item.Status {
+		case "failed", "incomplete", "cancelled", "canceled", "in_progress", "queued":
+			return errStreamReadFail
+		}
 		switch item.Kind {
 		case "function_call":
 			if item.CallID == "" || callIDs[item.CallID] || item.Name == "" || !validToolArguments(item.Arguments) || item.Status != "" && item.Status != "completed" {
@@ -164,9 +172,8 @@ func (res *nativeResponse) validate(env *protocolEnvelope) error {
 			}
 			callIDs[item.CallID] = true
 		case "message":
-			var parts []json.RawMessage
-			if json.Unmarshal(item.Content, &parts) != nil || len(parts) == 0 {
-				return errStreamReadFail
+			if _, err := item.messageParts(); err != nil {
+				return err
 			}
 		}
 	}
@@ -218,18 +225,23 @@ func (a *nativeResponsesAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage
 }
 
 type nativeEvent struct {
-	Type      string          `json:"type"`
-	Response  json.RawMessage `json:"response"`
-	Item      json.RawMessage `json:"item"`
-	ItemID    string          `json:"item_id"`
-	Index     *int            `json:"output_index"`
-	Name      string          `json:"name"`
-	Sequence  *int64          `json:"sequence_number"`
-	Delta     json.RawMessage `json:"delta"`
-	Arguments string          `json:"arguments"`
+	ContentIndex *int            `json:"content_index"`
+	Text         json.RawMessage `json:"text"`
+	Refusal      json.RawMessage `json:"refusal"`
+	Part         json.RawMessage `json:"part"`
+	Type         string          `json:"type"`
+	Response     json.RawMessage `json:"response"`
+	Item         json.RawMessage `json:"item"`
+	ItemID       string          `json:"item_id"`
+	Index        *int            `json:"output_index"`
+	Name         string          `json:"name"`
+	Sequence     *int64          `json:"sequence_number"`
+	Delta        json.RawMessage `json:"delta"`
+	Arguments    string          `json:"arguments"`
 }
 
 type nativeStream struct {
+	nativeMessages
 	nativeCalls
 	id                string
 	sequence          *int64
@@ -255,6 +267,9 @@ func (a *nativeResponsesAdapter) event(ctx context.Context, s *nativeStream, nam
 		}
 		s.sequence = ev.Sequence
 	}
+	if err := s.validateMessage(&ev); err != nil {
+		return "", nil, err
+	}
 	if err := s.validateTool(&ev); err != nil {
 		return "", nil, err
 	}
@@ -276,6 +291,9 @@ func (a *nativeResponsesAdapter) event(ctx context.Context, s *nativeStream, nam
 				return "", nil, outcome
 			}
 			if response.Status == "completed" {
+				if err := s.validateMessages(response.Output); err != nil {
+					return "", nil, err
+				}
 				if err := s.validateOutput(response.Output); err != nil {
 					return "", nil, err
 				}

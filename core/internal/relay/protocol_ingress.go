@@ -209,6 +209,9 @@ func (p *chatPayload) build(ctx context.Context, ch *Channel, fwd *forward.Resol
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := e.checkEffective(req, b); err != nil {
+		return nil, nil, err
+	}
 	normalized, _, err := responsesToOpenAIRequest(b)
 	if err != nil {
 		return nil, nil, err

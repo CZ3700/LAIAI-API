@@ -2,6 +2,7 @@ package relay
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 )
@@ -15,19 +16,53 @@ func (r *Relay) HandleResponsesCompact(c *gin.Context) {
 func validateCompactWindow(items []json.RawMessage) bool {
 	hasCompact := false
 	for _, raw := range items {
-		var item struct {
-			Kind      string `json:"type"`
-			Role      string `json:"role"`
-			Encrypted string `json:"encrypted_content"`
-		}
-		if json.Unmarshal(raw, &item) != nil || item.Kind == "" && item.Role == "" {
+		var item responseItem
+		if json.Unmarshal(raw, &item) != nil || item.Status != "" && item.Status != "completed" {
 			return false
 		}
-		if item.Kind == "compaction" {
-			if item.Encrypted == "" {
+		switch item.Kind {
+		case "compaction":
+			var value struct {
+				Encrypted string `json:"encrypted_content"`
+			}
+			if json.Unmarshal(raw, &value) != nil || strings.TrimSpace(value.Encrypted) == "" {
 				return false
 			}
 			hasCompact = true
+		case "", "message":
+			switch item.Role {
+			case "user", "assistant", "system", "developer":
+			default:
+				return false
+			}
+			var content any
+			if json.Unmarshal(item.Content, &content) != nil {
+				return false
+			}
+			switch content := content.(type) {
+			case string:
+				if content == "" {
+					return false
+				}
+			case []any:
+				if len(content) == 0 {
+					return false
+				}
+				for _, rawPart := range content {
+					part, _ := rawPart.(map[string]any)
+					kind := stringValue(part["type"])
+					var inspect protocolEnvelope
+					if inspect.inspectPart(&protocolBlock{Kind: kind}, part, "content") != nil {
+						return false
+					}
+				}
+			default:
+				return false
+			}
+		case "function_call":
+			if item.Name == "" || item.CallID == "" || !validToolArguments(item.Arguments) {
+				return false
+			}
 		}
 	}
 	return hasCompact
