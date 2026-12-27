@@ -12,7 +12,7 @@ import (
 	"gorm.io/gorm"
 )
 
-var nativeTraceVersion = regexp.MustCompile(`^(?:ark-v3|vidu-v2|minimax-v2|xai-v1|jimeng-v3|hailuo-v1|kling-v1|kling-v3|dashscope-v1|mediakit-v1|sora-v1|sunoapi-v1|mjproxy-v1|google-v1beta|vertex-v1|media-v2)$`)
+var nativeTraceVersion = regexp.MustCompile(`^(?:ark-v3|vidu-v2|minimax-v2|xai-v1|jimeng-v3|hailuo-v1|kling-v1|kling-v3|dashscope-v1|dashscope-image-v1|mediakit-v1|sora-v1|sunoapi-v1|mjproxy-v1|google-v1beta|vertex-v1|media-v2)$`)
 var extensionTraceVersion = regexp.MustCompile(`^(?:plugin|mapping)-[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$`)
 
 // A submission owns this sample only until its receipt is saved. Never store a
