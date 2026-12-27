@@ -1,0 +1,125 @@
+// Gateway-process fixture for both LAIAI revisions. It is mounted with
+// go test -overlay, never installed in either server.
+package server
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"os"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/laiai/laiai-next/core/internal/config"
+	"github.com/laiai/laiai-next/core/internal/dbopen"
+	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/invocation"
+	"github.com/laiai/laiai-next/core/internal/migrate"
+	"github.com/redis/go-redis/v9"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+func TestReplayGateway(t *testing.T) {
+	r := loadEnv(t)
+	t.Setenv("LAIAI_DSN", r.dsn)
+	t.Setenv("LAIAI_AUTH_SECRET", string(testSecret))
+	t.Setenv("LAIAI_REDIS_ADDR", r.socket)
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := dbopen.Open(r.dsn, &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sql.Close()
+	sql.SetMaxOpenConns(cfg.DBMaxOpenConns)
+	sql.SetMaxIdleConns(cfg.DBMaxIdleConns)
+	sql.SetConnMaxIdleTime(2 * time.Minute)
+	sql.SetConnMaxLifetime(5 * time.Minute)
+	if r.first {
+		if _, err := migrate.Up(db, os.DirFS(os.Getenv("R14_MIGRATIONS"))); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Exec(`INSERT INTO ext_settings(name,value) VALUES('email_verification_enabled','false') ON CONFLICT(name) DO UPDATE SET value=excluded.value`).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache := redis.NewClient(&redis.Options{Network: "unix", Addr: r.socket, ContextTimeoutEnabled: true})
+	defer cache.Close()
+	if cache.Ping(t.Context()).Err() != nil {
+		t.Fatal("private Redis unavailable")
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	rec := invocation.NewRecorder(db, log)
+	opts := Options{AuthSecret: testSecret, AdminToken: []byte(testAdminToken), Keyring: testKeyring(t), Recorder: rec,
+		RedisRateLimiter: cache, Log: log, AuthRateBurst: 1000, MaxInflightRequests: cfg.MaxInflightRequests,
+		ChannelMaxConcurrent: cfg.ChannelMaxConcurrent, StreamMaxDuration: cfg.StreamMaxDuration,
+		UpstreamFirstByteTimeout: cfg.UpstreamFirstByteTimeout, StreamChunkIdleTimeout: cfg.StreamChunkIdleTimeout}
+	mode, policy := replayPolicy(r, cfg, &opts)
+	engine, srv := NewWithServer(db, opts)
+	defer srv.relay.StopInvalidations()
+	app := &gin999{engine: engine, srv: srv}
+	var key string
+	if r.first {
+		key, _ = seedUserWithCredit(t, app, "r14@example.test", "100000")
+		models := []string{"gpt-4o-mini", "text-embedding-3-small"}
+		for _, name := range []string{"A", "B", "C", "D"} {
+			w, _ := app.doAdmin(t, "POST", "/api/admin/channels", map[string]any{"name": "fixture-" + name,
+				"provider": "openai", "api_key": "synthetic-" + name, "models": models, "weight": 100, "priority": 1, "base_url": r.urls[name] + "/v1"})
+			if w.Code != 201 {
+				t.Fatalf("channel %s failed %d", name, w.Code)
+			}
+		}
+		for _, model := range models {
+			w, _ := app.doAdmin(t, "POST", "/api/admin/model-prices", map[string]any{"model": model, "input_usd_per_1m": "2", "output_usd_per_1m": "6"})
+			if w.Code != 200 {
+				t.Fatalf("test rate failed %d", w.Code)
+			}
+		}
+		if result := db.Exec("UPDATE api_keys SET route_policy=? WHERE key_hash=?", policy, identity.KeyHash(key)); result.Error != nil || result.RowsAffected != 1 {
+			t.Fatal("test-key policy failed")
+		}
+	}
+	settings := observation{"kind": "config", "mode": mode, "policy": policy, "sql_open": cfg.DBMaxOpenConns,
+		"sql_idle": cfg.DBMaxIdleConns, "first_byte_seconds": cfg.UpstreamFirstByteTimeout.Seconds(),
+		"stream_idle_seconds": cfg.StreamChunkIdleTimeout.Seconds(), "max_inflight": cfg.MaxInflightRequests,
+		"channel_cap": cfg.ChannelMaxConcurrent, "sql_lifetime": 300, "redis": true}
+	replaySettings(cfg, settings)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	observe, attempts, finish := replayObservers(t, ctx, r, srv, cache, mode)
+	r.run(t, engine, srv.relay.Client, key, "X-Request-Id", settings, observe, func(ids []string) {
+		r.log.record(observation{"kind": "summary", "drops": rec.Dropped(), "active": r.inflight.Load()})
+		attempts(ids)
+		for batch := range slices.Chunk(ids, 4096) {
+			rows, err := db.Raw("SELECT request_id,status,attempts,channel_id FROM logs WHERE request_id IN ?", batch).Rows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for rows.Next() {
+				var id, status string
+				var count, channel int
+				if err := rows.Scan(&id, &status, &count, &channel); err != nil {
+					t.Fatal(err)
+				}
+				r.log.record(observation{"kind": "invocation", "request_id": id, "success": status == "success", "status": status, "attempts": count, "channel": channel})
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			if err := rows.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	cancel()
+	finish()
+	rec.Close()
+}

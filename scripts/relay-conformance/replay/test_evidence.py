@@ -1,0 +1,255 @@
+"""Negative controls only. No test here writes rows to a study."""
+
+from copy import deepcopy
+import unittest
+from evidence import collect, distribution, validate_pair
+
+
+class Reconciliation(unittest.TestCase):
+    def setUp(self):
+        self.block = {
+            "jobs": [{"ref": "r1", "at_ns": 0}, {"ref": "r2", "at_ns": 500000000}],
+            "warm": [],
+            "scene": "json",
+            "seed": 17,
+            "phase": "congested",
+            "inject_ns": 1_000_000_000,
+            "grace_ns": 500_000_000,
+            "drain_ns": 30_000_000_000,
+            "warm_ns": 0,
+        }
+        self.clients = [
+            dict(
+                ref=ref,
+                started=True,
+                written=1,
+                status=status,
+                valid=valid,
+                claimed=valid,
+                in_window=True,
+                lag_ns=100,
+                elapsed_ns=4000,
+                first_ns=2000 if valid else 0,
+                first_byte_ns=1000,
+                terminal_ns=4000 if valid else 0,
+                last_byte_ns=3500,
+                headers_ns=900,
+            )
+            for ref, status, valid in (("r1", 200, True), ("r2", 429, False))
+        ]
+        self.nodes = [
+            [
+                dict(kind="config", max_sends=3, redis=True),
+                dict(kind="summary", active=0, drops=0),
+                dict(kind="attempt_summary", drops=0),
+                dict(
+                    kind="budget",
+                    marker="begin-0",
+                    cooldown_ms=dict.fromkeys("ABCD", 0),
+                    source="redis-tenths",
+                    units=dict(A=19, B=9, C=100, D=0),
+                ),
+                dict(
+                    kind="budget",
+                    marker="end-0",
+                    cooldown_ms=dict.fromkeys("ABCD", 0),
+                    source="redis-tenths",
+                    units=dict(A=20, B=0, C=100, D=0),
+                ),
+                dict(
+                    kind="sample",
+                    marker="begin-0",
+                    cpu_ns=200,
+                    total_alloc=2000,
+                    allocs=20,
+                    at_ns=0,
+                    peak_rss=256,
+                    fds=8,
+                    goroutines=1,
+                    peak=0,
+                ),
+                dict(
+                    kind="sample",
+                    marker="end-0",
+                    cpu_ns=700,
+                    total_alloc=3000,
+                    allocs=30,
+                    at_ns=100,
+                    peak_rss=512,
+                    fds=9,
+                    goroutines=2,
+                    peak=2,
+                ),
+                dict(
+                    kind="ingress",
+                    ref="r1",
+                    request_id="log1",
+                    status=200,
+                    at_ns=2,
+                    committed_ns=90,
+                    end_ns=95,
+                ),
+                dict(
+                    kind="ingress",
+                    ref="r2",
+                    request_id="log2",
+                    status=429,
+                    at_ns=2,
+                    committed_ns=40,
+                    end_ns=45,
+                ),
+                dict(
+                    kind="transport",
+                    ref="r1",
+                    pool="A",
+                    gets=1,
+                    writes=0,
+                    connect_errors=1,
+                    post_commit=0,
+                    at_ns=10,
+                    status=0,
+                    error=True,
+                ),
+                dict(
+                    kind="transport",
+                    ref="r1",
+                    pool="B",
+                    gets=1,
+                    writes=1,
+                    connect_errors=0,
+                    post_commit=0,
+                    at_ns=20,
+                    status=200,
+                    error=False,
+                ),
+                dict(
+                    kind="attempt",
+                    request_id="log1",
+                    channel=1,
+                    event=dict(attempt=1, committed=False, terminal="failed", released_us=1),
+                ),
+                dict(
+                    kind="attempt",
+                    request_id="log1",
+                    channel=2,
+                    event=dict(attempt=2, committed=True, terminal="completed", released_us=2),
+                ),
+                dict(kind="invocation", request_id="log1", success=True, attempts=2, channel=2),
+            ]
+        ]
+        self.receipts = [
+            dict(
+                ref="r1",
+                pool="B",
+                input_ok=True,
+                accepted=True,
+                status=200,
+                active=1,
+                at_ns=10,
+                end_ns=20,
+                canceled=False,
+            )
+        ]
+
+    def measure(self):
+        return collect("candidate", self.block, 0, 1, self.clients, self.nodes, self.receipts, 25)
+
+    def test_pools_and_rejection(self):
+        data = self.measure()
+        self.assertEqual(data["missing"], [])
+        row = data["row"]
+        self.assertEqual([row[k] for k in ("successes", "requests", "seconds", "p95_ms")], [1, 2, 1.5, 0.002])
+        self.assertEqual(row["pools"], {"A": [1, 0, 1], "B": [0, 1, 0], "C": [0, 0, 10], "D": [0, 0, 0]})
+        self.assertEqual(data["stats"]["rejected"], 1)
+        self.assertEqual(distribution(range(1, 21), scale=1)["95"], 19)
+
+    def test_no_imputed_zeros(self):
+        for kind in (
+            "transport",
+            "sample",
+            "budget",
+            "attempt",
+            "invocation",
+            "summary",
+            "ingress",
+            "attempt_summary",
+        ):
+            with self.subTest(kind=kind):
+                before = self.nodes
+                self.nodes = [[v for v in before[0] if v["kind"] != kind]]
+                self.assertTrue(self.measure()["missing"])
+                self.nodes = before
+        del self.nodes[0][3]["units"]["A"]
+        self.assertIsNone(self.measure()["row"]["pools"])
+
+    def test_hidden_dispatches(self):
+        tr = next(x for x in self.nodes[0] if x["kind"] == "transport" and x["pool"] == "B")
+        tr.update(gets=2, writes=2, post_commit=1)
+        self.receipts.append(deepcopy(self.receipts[0]))
+        data = self.measure()
+        self.assertEqual(data["row"]["pools"]["B"], [0, 2, 0])
+        for field in ("duplicate_effects", "post_commit_replays"):
+            self.assertEqual(data["row"][field], 1)
+
+    def test_false_success_and_bad_clock(self):
+        self.clients[0].update(valid=False, claimed=False, error="truncated")
+        self.assertEqual(self.measure()["row"]["false_successes"], 1)
+        self.clients[0]["lag_ns"] = 30_000_000
+        self.assertTrue(self.measure()["missing"])
+
+    def test_late_and_missing(self):
+        self.clients[0]["in_window"] = False
+        data = self.measure()
+        self.assertEqual(data["row"]["successes"], 0)
+        self.assertEqual(data["row"]["false_successes"], 0)
+        self.assertIsNone(data["row"]["p95_ms"])
+        self.receipts.clear()
+        self.assertTrue(self.measure()["missing"])
+
+    def test_invalid_native_claims_and_cooldown_are_not_silent(self):
+        copy = deepcopy(self.nodes[0][-1])
+        copy["success"] = False
+        self.nodes[0][-1] = copy
+        self.assertTrue(self.measure()["missing"])
+        copy["success"] = True
+        del self.nodes[0][3]["cooldown_ms"]["A"]
+        self.assertTrue(self.measure()["missing"])
+
+    def test_accepted_then_lost_is_not_silently_success_free(self):
+        self.clients[0].update(valid=False, claimed=False, error="truncated")
+        self.nodes[0] = [e for e in self.nodes[0] if e["kind"] != "invocation"]
+        self.assertTrue(self.measure()["missing"])
+
+    def test_request_ids_are_unique(self):
+        for e in self.nodes[0]:
+            if e["kind"] == "ingress":
+                e["request_id"] = "log1"
+        self.assertIn("non-unique gateway request IDs", self.measure()["missing"])
+
+    def test_no_contradictory_timestamps(self):
+        self.clients[0]["first_byte_ns"] = 5000
+        self.assertTrue(self.measure()["missing"])
+        self.clients[0]["first_byte_ns"] = 1000
+        self.clients[0]["elapsed_ns"] = 1_500_000_000
+        self.assertTrue(self.measure()["missing"])
+
+    def test_partial_evidence_retains_known_failures(self):
+        self.clients[0].update(valid=False, claimed=False, error="truncated")
+        self.clients[0]["lag_ns"] = 30_000_000
+        observed = self.measure()
+        self.assertIsNone(observed["row"]["false_successes"])
+        self.assertEqual(observed["stats"]["observed_guard_lower_bounds"]["false_successes"], 1)
+        self.assertEqual(observed["stats"]["lag_max_ms"], 30)
+        self.assertEqual(observed["stats"]["lag_violations"], 1)
+
+    def test_plan_disagreement(self):
+        data = self.measure()
+        peers = {arm: deepcopy(data) for arm in ("candidate", "new_api", "laiai_base")}
+        for arm, item in peers.items():
+            item["row"]["arm"] = arm
+        peers["new_api"]["row"]["workload_id"] = "a" * 64
+        self.assertRaises(ValueError, validate_pair, peers, {"profile": "tuned", "nodes": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()

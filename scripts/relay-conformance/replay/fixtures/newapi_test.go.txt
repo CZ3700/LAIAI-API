@@ -1,0 +1,98 @@
+// Use rc.53's own database bootstrap and gateway. Its in-memory router
+// helper cannot share an account between two independent processes.
+package router
+
+import (
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/bytedance/gopkg/util/gopool"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+)
+
+func TestReplayGateway(t *testing.T) {
+	r := loadEnv(t)
+	t.Setenv("SQL_DSN", r.dsn)
+	t.Setenv("REDIS_CONN_STRING", "unix://"+r.socket)
+	if !r.first {
+		t.Setenv("NODE_TYPE", "slave")
+	}
+	if r.profile == "tuned" {
+		t.Setenv("SQL_MAX_OPEN_CONNS", "128")
+		t.Setenv("SQL_MAX_IDLE_CONNS", "64")
+		t.Setenv("SQL_MAX_LIFETIME", "300")
+		t.Setenv("RELAY_RESPONSE_HEADER_TIMEOUT", "120")
+		t.Setenv("RELAY_MAX_IDLE_CONNS", "4096")
+		t.Setenv("RELAY_MAX_IDLE_CONNS_PER_HOST", "512")
+	}
+	common.InitEnv()
+	ratio_setting.InitRatioSettings()
+	service.InitHttpClient()
+	require.NoError(t, model.InitDB())
+	model.InitOptionMap()
+	require.NoError(t, model.InitLogDB())
+	defer model.CloseDB()
+	require.NoError(t, common.InitRedisClient())
+	defer common.RDB.Close()
+	require.NoError(t, i18n.Init())
+	if r.first {
+		if r.profile == "tuned" {
+			require.NoError(t, model.UpdateRequestPolicyOptions(map[string]string{"RetryTimes": "2"}))
+		}
+		user := &model.User{Username: "r14", Group: "default", Status: common.UserStatusEnabled, Quota: 1000000000}
+		require.NoError(t, model.DB.Create(user).Error)
+		token := &model.Token{Key: relayTestToken, UserId: user.Id, Group: "default", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 1000000000}
+		require.NoError(t, model.DB.Create(token).Error)
+		for _, pool := range []string{"A", "B", "C", "D"} {
+			base := r.urls[pool]
+			weight, priority := uint(100), int64(1)
+			ch := &model.Channel{Type: constant.ChannelTypeOpenAI, Name: "fixture-" + pool, Group: "default", Models: "gpt-4o-mini,text-embedding-3-small",
+				Status: common.ChannelStatusEnabled, Key: "synthetic-" + pool, BaseURL: &base, Priority: &priority, Weight: &weight}
+			require.NoError(t, ch.Insert())
+		}
+	}
+	if common.RedisEnabled {
+		common.MemoryCacheEnabled = true
+	}
+	model.InitChannelCache()
+	gin.SetMode(gin.ReleaseMode)
+	engine := gin.New()
+	engine.Use(gin.Recovery(), middleware.RequestId())
+	SetRelayRouter(engine)
+	settings := observation{"kind": "config", "mode": "native", "max_sends": 1 + common.RetryTimes,
+		"redis": common.RedisEnabled, "memory_cache": common.MemoryCacheEnabled, "log_consume": common.LogConsumeEnabled,
+		"sql_open": common.GetEnvOrDefault("SQL_MAX_OPEN_CONNS", 1000), "sql_idle": common.GetEnvOrDefault("SQL_MAX_IDLE_CONNS", 100),
+		"sql_lifetime": common.GetEnvOrDefault("SQL_MAX_LIFETIME", 60), "relay_idle": common.RelayMaxIdleConns, "relay_idle_host": common.RelayMaxIdleConnsPerHost, "response_header": common.RelayResponseHeaderTimeout}
+	r.run(t, engine, service.GetHttpClient(), relayTestToken, common.RequestIdKey, settings, func(marker string) {
+		// rc.53 limits retries per logical request, without a pooled balance.
+		r.log.record(observation{"kind": "budget", "marker": marker, "source": "no-pooled-budget"})
+	}, func(ids []string) {
+		deadline := time.Now().Add(10 * time.Second)
+		for gopool.WorkerCount() != 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		require.Zero(t, gopool.WorkerCount())
+		r.log.record(observation{"kind": "summary", "active": r.inflight.Load()})
+		for batch := range slices.Chunk(ids, 4096) {
+			rows, err := model.LOG_DB.Raw("SELECT request_id,type,channel_id FROM logs WHERE request_id IN ?", batch).Rows()
+			require.NoError(t, err)
+			for rows.Next() {
+				var id string
+				var kind, channel int
+				require.NoError(t, rows.Scan(&id, &kind, &channel))
+				r.log.record(observation{"kind": "invocation", "request_id": id, "success": kind == model.LogTypeConsume, "status": kind, "channel": channel})
+			}
+			require.NoError(t, rows.Err())
+			require.NoError(t, rows.Close())
+		}
+	})
+}
