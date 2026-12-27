@@ -60,7 +60,8 @@ class DependencyTest(unittest.TestCase):
 
     def test_ambiguous_postgres_receipt(self):
         for key, wrong in (("receipt_sockets", 0), ("receipt_refused", 0),
-                           ("receipt_ms", -1), ("receipt_phase", "terminal"),
+                           ("receipt_ms", -1), ("receipt_ms", self.rows[1]["recovery_ms"] + 1),
+                           ("receipt_phase", "terminal"),
                            ("receipt_reason", ""), ("receipt_stored", "bound"),
                            ("receipt_retry", ["queued", "dispatching", None]),
                            ("receipt_get", ["succeeded", "terminal", None]),
