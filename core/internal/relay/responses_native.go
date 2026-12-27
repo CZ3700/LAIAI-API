@@ -94,12 +94,13 @@ func (res *nativeResponse) usage() (usage, error) {
 }
 
 type responseItem struct {
-	Kind      string            `json:"type"`
-	ID        string            `json:"id"`
-	Name      string            `json:"name"`
-	CallID    string            `json:"call_id"`
-	Arguments string            `json:"arguments"`
-	Content   []json.RawMessage `json:"content"`
+	Kind      string          `json:"type"`
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	CallID    string          `json:"call_id"`
+	Arguments string          `json:"arguments"`
+	Content   json.RawMessage `json:"content"`
+	Status    string          `json:"status"`
 }
 
 func hasResponseError(v json.RawMessage) bool {
@@ -146,6 +147,7 @@ func (res *nativeResponse) validate(env *protocolEnvelope) error {
 		return errStreamReadFail
 	}
 	seen := map[string]bool{}
+	callIDs := map[string]bool{}
 	for _, raw := range res.Output {
 		var item responseItem
 		if json.Unmarshal(raw, &item) != nil || item.Kind == "" {
@@ -157,11 +159,13 @@ func (res *nativeResponse) validate(env *protocolEnvelope) error {
 		seen[item.ID] = true
 		switch item.Kind {
 		case "function_call":
-			if item.CallID == "" || item.Name == "" || !validToolArguments(item.Arguments) {
+			if item.CallID == "" || callIDs[item.CallID] || item.Name == "" || !validToolArguments(item.Arguments) || item.Status != "" && item.Status != "completed" {
 				return errStreamReadFail
 			}
+			callIDs[item.CallID] = true
 		case "message":
-			if len(item.Content) == 0 {
+			var parts []json.RawMessage
+			if json.Unmarshal(item.Content, &parts) != nil || len(parts) == 0 {
 				return errStreamReadFail
 			}
 		}
@@ -218,60 +222,23 @@ type nativeEvent struct {
 	Response  json.RawMessage `json:"response"`
 	Item      json.RawMessage `json:"item"`
 	ItemID    string          `json:"item_id"`
-	Index     int             `json:"output_index"`
+	Index     *int            `json:"output_index"`
+	Name      string          `json:"name"`
+	Sequence  *int64          `json:"sequence_number"`
 	Delta     json.RawMessage `json:"delta"`
 	Arguments string          `json:"arguments"`
 }
 
 type nativeStream struct {
-	id        string
-	usage     usage
-	sent      int
-	terminal  bool
-	outcome   error
-	tools     map[string]*strings.Builder
-	toolBytes int
-}
-
-func (s *nativeStream) validateTool(ev *nativeEvent) error {
-	switch ev.Type {
-	case "response.function_call_arguments.delta":
-		var delta string
-		if ev.ItemID == "" || json.Unmarshal(ev.Delta, &delta) != nil {
-			return errStreamReadFail
-		}
-		if s.tools == nil {
-			s.tools = map[string]*strings.Builder{}
-		}
-		if s.tools[ev.ItemID] == nil {
-			if len(s.tools) >= 1024 {
-				return errStreamReadFail
-			}
-			s.tools[ev.ItemID] = new(strings.Builder)
-		}
-		s.toolBytes += len(delta)
-		if s.toolBytes > maxRequestBodySize {
-			return errStreamReadFail
-		}
-		s.tools[ev.ItemID].WriteString(delta)
-	case "response.function_call_arguments.done":
-		if ev.ItemID == "" || !validToolArguments(ev.Arguments) {
-			return errStreamReadFail
-		}
-		if parts := s.tools[ev.ItemID]; parts != nil && parts.String() != ev.Arguments {
-			return errStreamReadFail
-		}
-		delete(s.tools, ev.ItemID)
-	case "response.output_item.done":
-		var item responseItem
-		if json.Unmarshal(ev.Item, &item) != nil || item.Kind == "" {
-			return errStreamReadFail
-		}
-		if item.Kind == "function_call" && (item.CallID == "" || item.Name == "" || !validToolArguments(item.Arguments)) {
-			return errStreamReadFail
-		}
-	}
-	return nil
+	nativeCalls
+	id                string
+	sequence          *int64
+	usage             usage
+	sent              int
+	created, terminal bool
+	outcome           error
+	final             *nativeResponse
+	frame             []byte
 }
 
 func (a *nativeResponsesAdapter) event(ctx context.Context, s *nativeStream, name string, raw []byte) (string, []byte, error) {
@@ -282,10 +249,16 @@ func (a *nativeResponsesAdapter) event(ctx context.Context, s *nativeStream, nam
 	if s.terminal {
 		return "", nil, errStreamReadFail
 	}
+	if ev.Sequence != nil {
+		if *ev.Sequence < 0 || s.sequence != nil && *ev.Sequence <= *s.sequence {
+			return "", nil, errStreamReadFail
+		}
+		s.sequence = ev.Sequence
+	}
 	if err := s.validateTool(&ev); err != nil {
 		return "", nil, err
 	}
-	if ev.Type == "response.failed" || ev.Type == "error" {
+	if ev.Type == "response.failed" || ev.Type == "response.cancelled" || ev.Type == "error" {
 		return "", nil, errUpstreamReported
 	}
 	if len(ev.Response) > 0 {
@@ -303,10 +276,8 @@ func (a *nativeResponsesAdapter) event(ctx context.Context, s *nativeStream, nam
 				return "", nil, outcome
 			}
 			if response.Status == "completed" {
-				for _, tool := range s.tools {
-					if !validToolArguments(tool.String()) {
-						return "", nil, errStreamReadFail
-					}
+				if err := s.validateOutput(response.Output); err != nil {
+					return "", nil, err
 				}
 			}
 			u, err := response.usage()
@@ -316,10 +287,19 @@ func (a *nativeResponsesAdapter) event(ctx context.Context, s *nativeStream, nam
 			s.usage = u
 			s.terminal = true
 			s.outcome = outcome
-		}
-		if ev.Type == "response.created" || s.terminal {
-			if err := a.recordBinding(ctx, &response); err != nil {
-				return "", nil, err
+			s.final = &nativeResponse{ID: response.ID, Status: response.Status}
+		} else {
+			if response.Status != "in_progress" && response.Status != "queued" || hasResponseError(response.Error) {
+				return "", nil, errStreamReadFail
+			}
+			if ev.Type == "response.created" {
+				if s.created {
+					return "", nil, errStreamReadFail
+				}
+				s.created = true
+				if err := a.recordBinding(ctx, &response); err != nil {
+					return "", nil, err
+				}
 			}
 		}
 		projected, err := publicResponse(ev.Response, a.env.publicModel)
@@ -390,6 +370,12 @@ func (a *nativeResponsesAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage,
 		frame.WriteString("\ndata: ")
 		frame.Write(payload)
 		frame.WriteString("\n\n")
+		// A complete-looking frame is tentative until the upstream stream
+		// terminates cleanly. Keep at most this one bounded frame.
+		if s.terminal {
+			s.frame = frame.Bytes()
+			return nil
+		}
 		n, err := c.Writer.Write(frame.Bytes())
 		s.sent += n
 		if err != nil {
@@ -402,16 +388,39 @@ func (a *nativeResponsesAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage,
 	if parseErr == nil {
 		parseErr = pumpErr
 	}
-	if parseErr == nil && (!s.terminal || data.Len() != 0) {
+	if parseErr == nil && (!s.terminal || data.Len() != 0 || name != "") {
 		parseErr = errStreamReadFail
 	}
+	return a.finishStream(c, &s, parseErr)
+}
+
+// Registration and the client's terminal event are both gated by a single
+// validated outcome. Bytes or a second terminal after completion invalidate
+// the stream and leave any response.created registration pending.
+func (a *nativeResponsesAdapter) finishStream(c *gin.Context, s *nativeStream, parseErr error) (usage, int, error) {
+	ctx := c.Request.Context()
+	if err := ctx.Err(); err != nil {
+		return s.usage, s.sent, err
+	}
+	if client := streamRuntimeFrom(ctx).origClientCtx; client != nil && client.Err() != nil {
+		return s.usage, s.sent, client.Err()
+	}
+	if parseErr == nil {
+		parseErr = a.recordBinding(ctx, s.final)
+	}
 	if parseErr != nil {
-		if !s.terminal && c.Writer.Written() {
+		if c.Writer.Written() {
 			writeResponsesEvent(c.Writer, "response.failed", gin.H{"type": "response.failed", "response": gin.H{"id": s.id, "object": "response", "status": "failed", "error": gin.H{"code": "upstream_error", "message": "upstream stream ended abnormally"}}})
 			c.Writer.Flush()
 		}
 		return s.usage, s.sent, parseErr
 	}
+	n, err := c.Writer.Write(s.frame)
+	s.sent += n
+	if err != nil {
+		return s.usage, s.sent, err
+	}
+	c.Writer.Flush()
 	return s.usage, s.sent, s.outcome
 }
 

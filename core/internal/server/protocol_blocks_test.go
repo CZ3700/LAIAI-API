@@ -126,3 +126,85 @@ func TestP07MultimodalBlocks(t *testing.T) {
 		}
 	}
 }
+
+func TestP07NativeToolConsistency(t *testing.T) {
+	type object = map[string]any
+	for _, issue := range []string{"complete", "switched-index", "changed-call", "changed-done", "changed-terminal", "repeated-done", "dangling", "truncated", "reused-call", "missing-index", "late-delta"} {
+		t.Run(issue, func(t *testing.T) {
+			build := func(i int, args string) object {
+				return object{"type": "function_call", "id": fmt.Sprint("item_", i), "name": "lookup", "call_id": fmt.Sprint("c", i), "arguments": args}
+			}
+			delta := func(i int, text string) object {
+				return object{"type": "response.function_call_arguments.delta", "output_index": i, "item_id": fmt.Sprint("item_", i), "delta": text}
+			}
+			done := func(i int, text string) object {
+				return object{"type": "response.function_call_arguments.done", "output_index": i, "item_id": fmt.Sprint("item_", i), "arguments": text}
+			}
+			arg0, arg1 := "{\"n\":1}", "{\"n\":2}"
+			items := []object{build(0, arg0), build(1, arg1)}
+			events := []object{
+				{"type": "response.created", "response": object{"id": "resp_tools", "object": "response", "status": "in_progress"}},
+				{"type": "response.output_item.added", "output_index": 0, "item": build(0, "")},
+				{"type": "response.output_item.added", "output_index": 1, "item": build(1, "")},
+				delta(0, "{\"n\":"), delta(1, "{\"n\":"), delta(1, "2}"), done(1, arg1), delta(0, "1}"), done(0, arg0),
+				{"type": "response.output_item.done", "output_index": 1, "item": build(1, arg1)},
+				{"type": "response.output_item.done", "output_index": 0, "item": build(0, arg0)},
+			}
+			switch issue {
+			case "switched-index":
+				events[3]["output_index"] = 1
+			case "changed-call":
+				events[9]["item"].(object)["call_id"] = "other"
+			case "changed-done":
+				events[9]["item"].(object)["arguments"] = arg0
+			case "changed-terminal":
+				items[0]["arguments"] = arg1
+			case "repeated-done":
+				events = append(events, done(1, arg1))
+			case "dangling":
+				items = items[:1]
+			case "truncated":
+				events[7]["delta"] = "1"
+			case "reused-call":
+				items[1]["call_id"] = "c0"
+			case "missing-index":
+				delete(events[3], "output_index")
+			case "late-delta":
+				events = append(events, delta(0, arg0))
+			}
+			events = append(events, object{"type": "response.completed", "response": object{"id": "resp_tools", "object": "response", "status": "completed", "output": items, "usage": object{"input_tokens": 8, "output_tokens": 5}}})
+			var body strings.Builder
+			for seq, ev := range events {
+				ev["sequence_number"] = seq
+				payload, err := json.Marshal(ev)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fmt.Fprintf(&body, "data: %s\n\n", payload)
+			}
+			srv, db := setupRelayServer(t)
+			key, _ := seedUserWithCredit(t, srv, "arguments@example.com", "10")
+			up, _ := captureResponsesUpstream(t, body.String(), "text/event-stream")
+			setupResponsesChannel(t, srv, up.URL)
+			testProfile(t, srv, up.URL, responsesProfile("responses", "stream", "tools"))
+			w, _ := srv.do(t, "POST", "/v1/responses", key, object{"model": "test-model", "input": "go", "stream": true})
+			got := decodeProtocolEvents(t, w.Body.String())
+			inv := waitInvocation(t, db, "request_id=?", w.Header().Get("X-Request-Id"))
+			if len(got) == 0 || w.Code != 200 {
+				t.Fatalf("empty stream, status=%d", w.Code)
+			}
+			end := got[len(got)-1]
+			if issue == "complete" {
+				if end["type"] != "response.completed" || inv.Status != "success" || len(got) != len(events) {
+					t.Fatalf("valid stream rejected: %v", end)
+				}
+				output := end["response"].(object)["output"].([]any)
+				if len(output) != 2 || !reflect.DeepEqual(output[0], items[0]) || !reflect.DeepEqual(output[1], items[1]) {
+					t.Errorf("output changed %v", output)
+				}
+			} else if end["type"] != "response.failed" || strings.Contains(w.Body.String(), "response.completed") || inv.Status == "success" {
+				t.Errorf("tool mismatch accepted: terminal=%s invocation=%s", end["type"], inv.Status)
+			}
+		})
+	}
+}

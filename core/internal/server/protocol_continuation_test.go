@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -307,5 +308,114 @@ func TestP04BackgroundDurable(t *testing.T) {
 	var count int64
 	if err := db.Table("ledger_journal").Where("hold_id IS NOT NULL").Count(&count).Error; err != nil || count != 1 {
 		t.Fatalf("posted %d charges err=%v", count, err)
+	}
+}
+
+func TestP04UnconfirmedReferences(t *testing.T) {
+	const created = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_a\",\"object\":\"response\",\"status\":\"in_progress\"}}\n\n"
+	const done = "data: {\"type\":\"response.completed\",\"response\":" + protocolResponseOK + "}\n\n"
+	for _, tc := range []struct{ name, wire string }{
+		{"created-claims-success", strings.Replace(done, "response.completed", "response.created", 1)},
+		{"duplicate-terminal", created + done + done},
+		{"truncated-after-terminal", created + done + "data: {\"type\":\"error\""},
+		{"failed-after-terminal", created + done + "data: {\"type\":\"error\",\"message\":\"private-upstream-error\"}\n\n"},
+		{"other-id", created + strings.Replace(done, "resp_a", "resp_b", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b, _ := protocolNodes(t)
+			key, org := seedUserWithCredit(t, a, "invalid-terminal@example.com", "10")
+			var hits atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if hits.Add(1) > 1 {
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprint(w, protocolResponseOK)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, tc.wire)
+			}))
+			defer up.Close()
+			setupResponsesChannel(t, a, up.URL)
+			p := storedProfile(org)
+			p["features"].(map[string]any)["stream"] = map[string]any{"level": "native"}
+			testProfile(t, a, up.URL, p)
+			w, _ := a.do(t, "POST", "/v1/responses", key, map[string]any{"model": "test-model", "input": "go", "stream": true, "store": true})
+			if strings.Contains(w.Body.String(), "response.completed") || strings.Contains(w.Body.String(), "private-upstream-error") {
+				t.Error("malformed stream exposed completion or upstream payload")
+			}
+			if w.Code == 200 && !strings.Contains(w.Body.String(), "response.failed") {
+				t.Error("missing stream failure")
+			}
+			inv := waitInvocation(t, a.srv.db, "request_id=?", w.Header().Get("X-Request-Id"))
+			if inv.Status == "success" {
+				t.Error("invalid stream was recorded as success")
+			}
+			status, code := continueResponse(t, b, key, "resp_a")
+			if status != 404 || code != "previous_response_not_found" || hits.Load() != 1 {
+				t.Errorf("invalid stream authorized continuation %d %v hits=%d", status, code, hits.Load())
+			}
+		})
+	}
+}
+
+func TestP04PendingStreamThenContinue(t *testing.T) {
+	a, b, cli := protocolNodes(t)
+	key, org := seedUserWithCredit(t, a, "pending-reference@example.com", "10")
+	var hits atomic.Int32
+	release := make(chan struct{}, 1)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch hits.Add(1) {
+		case 1:
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_a\",\"object\":\"response\",\"status\":\"in_progress\"}}\n\n")
+			w.(http.Flusher).Flush()
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			case <-time.After(10 * time.Second):
+				return
+			}
+			fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":"+protocolResponseOK+"}\n\n")
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, strings.Replace(protocolResponseOK, "resp_a", "resp_child", 1))
+		}
+	}))
+	defer up.Close()
+	setupResponsesChannel(t, a, up.URL)
+	p := storedProfile(org)
+	p["features"].(map[string]any)["stream"] = map[string]any{"level": "native"}
+	testProfile(t, a, up.URL, p)
+	gateway := httptest.NewServer(a.engine)
+	defer gateway.Close()
+	req, err := http.NewRequestWithContext(t.Context(), "POST", gateway.URL+"/v1/responses", strings.NewReader(`{"model":"test-model","input":"go","stream":true,"store":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := gateway.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("stream start=%d", res.StatusCode)
+	}
+	keys, err := cli.Keys(t.Context(), "laiai:response:*").Result()
+	if err != nil || len(keys) != 2 {
+		t.Fatalf("pending binding keys=%d err=%v", len(keys), err)
+	}
+	if status, code := continueResponse(t, b, key, "resp_a"); status != 404 || code != "previous_response_not_found" || hits.Load() != 1 {
+		t.Fatalf("premature branch status=%d code=%v", status, code)
+	}
+	release <- struct{}{}
+	data, err := io.ReadAll(res.Body)
+	if err != nil || !strings.Contains(string(data), "response.completed") {
+		t.Fatalf("terminal missing: %v", err)
+	}
+	if status, code := continueResponse(t, b, key, "resp_a"); status != 200 || code != "resp_child" || hits.Load() != 2 {
+		t.Fatalf("confirmed branch status=%d code=%v", status, code)
 	}
 }
