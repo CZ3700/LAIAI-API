@@ -278,15 +278,15 @@ func ensureAccountAt(tx *gorm.DB, orgID uint64, accType string, shard int) (*Acc
 	acc := &Account{OrgID: orgID, Type: accType, Shard: shard}
 	err := tx.Where("org_id = ? AND type = ? AND shard = ?", orgID, accType, shard).First(acc).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		if cerr := tx.Create(acc).Error; cerr != nil {
-			if isDuplicate(cerr) { // 并发创建竞态：另一事务先建成，重读
-				err = tx.Where("org_id = ? AND type = ? AND shard = ?", orgID, accType, shard).First(acc).Error
-			} else {
-				return nil, cerr
-			}
-		} else {
-			putOrgMetaCached(tx, orgID, accType, 0, shard, acc.ID)
-			return acc, nil
+		// A duplicate insert aborts a PostgreSQL transaction. Let the
+		// unique key arbitrate concurrent first use, then re-read the winner.
+		created := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(acc)
+		if created.Error != nil {
+			return nil, created.Error
+		}
+		err = nil
+		if created.RowsAffected == 0 {
+			err = tx.Where("org_id = ? AND type = ? AND shard = ?", orgID, accType, shard).First(acc).Error
 		}
 	}
 	if err != nil {
@@ -364,26 +364,7 @@ func CreateHoldSharded(tx *gorm.DB, orgID uint64, accType, shardKey string, in H
 		putOrgMetaCached(tx, orgID, accType, n, 0, 0)
 	}
 	if n <= 1 {
-		if cachedAcc0 != 0 {
-			in.AccountID = cachedAcc0
-			h, already, herr := CreateHold(tx, in)
-			if herr == nil || !errors.Is(herr, ErrInsufficientBalance) {
-				return h, already, herr
-			}
-			// Guard against stale cached account_id: verify row exists; if missing, invalidate and fall through.
-			var existID uint64
-			if tx.Model(&Account{}).Select("id").Where("id = ?", cachedAcc0).Take(&existID).Error == nil && existID != 0 {
-				return nil, false, ErrInsufficientBalance
-			}
-			InvalidateOrgMetaCache(tx, orgID)
-		}
-		acc, e := ensureAccountAt(tx, orgID, accType, 0)
-		if e != nil {
-			return nil, false, e
-		}
-		putOrgMetaCached(tx, orgID, accType, n, 0, acc.ID)
-		in.AccountID = acc.ID
-		return CreateHold(tx, in)
+		return reserveOnShard(tx, orgID, accType, 0, n, cachedAcc0, in)
 	}
 	for attempt, shard := range shardOrder(shardForKey(shardKey, n), n) {
 		accID := getOrgShardAccountCached(tx, orgID, accType, shard)
@@ -395,12 +376,11 @@ func CreateHoldSharded(tx *gorm.DB, orgID uint64, accType, shardKey string, in H
 			accID = acc.ID
 			putOrgMetaCached(tx, orgID, accType, n, shard, accID)
 		}
-		in.AccountID = accID
 		sp := "sp_" + strconv.Itoa(attempt) // 受控字符（绝不拼 shardKey）
 		if e := tx.SavePoint(sp).Error; e != nil {
 			return nil, false, e
 		}
-		h, already, herr := CreateHold(tx, in)
+		h, already, herr := reserveOnShard(tx, orgID, accType, shard, n, accID, in)
 		if herr == nil {
 			return h, already, nil // 成功 或 幂等命中：直接返回，不再换片
 		}
@@ -412,6 +392,28 @@ func CreateHoldSharded(tx *gorm.DB, orgID uint64, accType, shardKey string, in H
 		}
 	}
 	return nil, false, ErrInsufficientBalance // 各片皆不足 = 全 org 真不足
+}
+
+// A cached row can have come from an uncommitted account creation. Treat
+// it as a hint only. A miss must leave no newly inserted hold in this
+// transaction before retrying the authoritative account lookup.
+func reserveOnShard(tx *gorm.DB, orgID uint64, accType string, shard, n int, cachedID uint64, in HoldInput) (*Hold, bool, error) {
+	if cachedID != 0 && !tx.DryRun && (tx.Dialector.Name() == "postgres" || tx.Dialector.Name() == "sqlite") {
+		in.AccountID = cachedID
+		binding := &Account{OrgID: orgID, Type: accType, Shard: shard}
+		h, replay, err := createHold(tx, in, binding)
+		if !errors.Is(err, errStaleAccountHint) {
+			return h, replay, err
+		}
+		InvalidateOrgMetaCache(tx, orgID)
+	}
+	acc, err := ensureAccountAt(tx, orgID, accType, shard)
+	if err != nil {
+		return nil, false, err
+	}
+	putOrgMetaCached(tx, orgID, accType, n, shard, acc.ID)
+	in.AccountID = acc.ID
+	return CreateHold(tx, in)
 }
 
 // OrgAvailable 返回 (org,type) 跨所有分片的可用余额之和（Σ posted - held）。读路径与回退判定复用。
@@ -578,6 +580,40 @@ type HoldInput struct {
 
 // CreateHold 三原语之一：冻结可用余额。返回 (hold, alreadyApplied, error)。
 func CreateHold(tx *gorm.DB, in HoldInput) (*Hold, bool, error) {
+	return createHold(tx, in, nil)
+}
+
+var errStaleAccountHint = errors.New("ledger: account hint no longer resolves")
+
+func insertHold(tx *gorm.DB, h *Hold, binding *Account) (bool, error) {
+	if binding == nil {
+		res := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "idempotency_key"}},
+			DoNothing: true,
+		}).Create(h)
+		if res.Error != nil && isDuplicate(res.Error) {
+			return false, nil
+		}
+		return res.RowsAffected != 0, res.Error
+	}
+	// Validate the complete identity in the insertion itself. A stale
+	// hint must not insert a provisional row that looks like a replay.
+	row := tx.Raw(`INSERT INTO ledger_holds (idempotency_key, account_id, amount, status, ref_type, ref_id)
+		SELECT ?, id, ?, ?, ?, ? FROM ledger_accounts
+		WHERE id=? AND org_id=? AND type=? AND shard=?
+		ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
+		h.IdempotencyKey, h.Amount, h.Status, h.RefType, h.RefID, h.AccountID, binding.OrgID, binding.Type, binding.Shard).Row()
+	if row == nil {
+		return false, errors.New("ledger: no result for hold reservation")
+	}
+	err := row.Scan(&h.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func createHold(tx *gorm.DB, in HoldInput, binding *Account) (*Hold, bool, error) {
 	if in.IdempotencyKey == "" || in.AccountID == 0 || !in.Amount.IsPositive() {
 		return nil, false, fmt.Errorf("%w: idempotency_key/account_id/positive amount required", ErrInvalidInput)
 	}
@@ -592,21 +628,16 @@ func CreateHold(tx *gorm.DB, in HoldInput) (*Hold, bool, error) {
 		RefType:        in.RefType,
 		RefID:          in.RefID,
 	}
-	res := tx.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "idempotency_key"}},
-		DoNothing: true,
-	}).Create(h)
-	if res.Error != nil {
-		if isDuplicate(res.Error) {
-			prior := &Hold{}
-			ferr := tx.Where("idempotency_key = ?", in.IdempotencyKey).First(prior).Error
-			return prior, true, ferr
-		}
-		return nil, false, res.Error
+	inserted, err := insertHold(tx, h, binding)
+	if err != nil {
+		return nil, false, err
 	}
-	if res.RowsAffected == 0 {
+	if !inserted {
 		prior := &Hold{}
 		ferr := tx.Where("idempotency_key = ?", in.IdempotencyKey).First(prior).Error
+		if binding != nil && errors.Is(ferr, gorm.ErrRecordNotFound) {
+			return nil, false, errStaleAccountHint
+		}
 		return prior, true, ferr
 	}
 	// 条件冻结：held += amount，守卫 available(=posted-held) >= amount。
