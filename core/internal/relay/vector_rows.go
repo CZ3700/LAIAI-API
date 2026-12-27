@@ -53,16 +53,10 @@ func largeVectorRows(data json.RawMessage, count int) []retrievalObject {
 			case "embedding":
 				// Reuse only an exact match for the next array. Keep the
 				// vector read-only and bound its capacity to the field.
-				start := bytes.IndexByte(remaining, '[')
-				if start < 0 || len(part) > len(remaining)-start {
+				row[field.Key], remaining = consumeVectorArray(remaining, part)
+				if row[field.Key] == nil {
 					return nil
 				}
-				end := start + len(part)
-				if string(remaining[start:end]) != part {
-					return nil
-				}
-				row[field.Key] = remaining[start:end:end]
-				remaining = remaining[end:]
 			default:
 				return nil
 			}
@@ -76,4 +70,71 @@ func largeVectorRows(data json.RawMessage, count int) []retrievalObject {
 		return nil
 	}
 	return rows
+}
+
+// A large, unbatched float response is never retained outside parse and
+// delivery. Keep its data slice read-only. The standard library validates
+// the complete document first, exactly as it does for the normal decoder.
+func largeVectorObject(raw []byte) retrievalObject {
+	if len(raw) < 8192 || raw[0] != '{' || bytes.IndexByte(raw, '\\') >= 0 || !utf8.Valid(raw) || !json.Valid(raw) {
+		return nil
+	}
+	doc, err := sonic.GetWithOptions(raw, ast.SearchOptions{})
+	if err != nil {
+		return nil
+	}
+	fields, err := doc.Properties()
+	if err != nil {
+		return nil
+	}
+	obj := make(retrievalObject, 5)
+	var field ast.Pair
+	for fields.Next(&field) {
+		if obj[field.Key] != nil || !field.Value.IsRaw() {
+			return nil
+		}
+		part, err := field.Value.Raw()
+		if err != nil {
+			return nil
+		}
+		switch field.Key {
+		case "data":
+			if len(part) < 8192 || part[0] != '[' {
+				return nil
+			}
+			data, _ := consumeVectorArray(raw, part)
+			if data == nil {
+				return nil
+			}
+			obj["data"] = data
+		case "object", "model", "usage", "model_version", "dimensions", "encoding_format":
+			if len(part) > 4096 {
+				return nil
+			}
+			obj[field.Key] = json.RawMessage(part)
+		default:
+			return nil
+		}
+	}
+	if !doc.Valid() || obj["data"] == nil {
+		return nil
+	}
+	return obj
+}
+
+// A matching substring proves both the start and extent. Avoid converting
+// the multi-kilobyte array to another owned byte slice.
+func consumeVectorArray(b []byte, raw string) (json.RawMessage, []byte) {
+	if len(raw) < 2 || raw[0] != '[' {
+		return nil, nil
+	}
+	start := bytes.IndexByte(b, '[')
+	if start < 0 || len(raw) > len(b)-start {
+		return nil, nil
+	}
+	end := start + len(raw)
+	if string(b[start:end]) != raw {
+		return nil, nil
+	}
+	return b[start:end:end], b[end:]
 }

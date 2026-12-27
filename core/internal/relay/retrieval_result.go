@@ -77,8 +77,14 @@ func (u retrievalMeter) valid() bool {
 
 func parseRetrievalObject(raw []byte) (retrievalObject, retrievalUsage, bool) {
 	var obj retrievalObject
+	if json.Unmarshal(raw, &obj) != nil {
+		return nil, retrievalUsage{}, false
+	}
+	return validateRetrievalObject(obj)
+}
+func validateRetrievalObject(obj retrievalObject) (retrievalObject, retrievalUsage, bool) {
 	var usage retrievalUsage
-	if json.Unmarshal(raw, &obj) != nil || obj == nil || mediaBusinessError(obj) {
+	if obj == nil || mediaBusinessError(obj) {
 		return nil, usage, false
 	}
 	if presentJSON(obj["usage"]) && json.Unmarshal(obj["usage"], &usage) != nil {
@@ -142,7 +148,7 @@ func (p *embeddingPlan) rows(obj retrievalObject) ([]retrievalObject, bool) {
 		}
 		data = output["embeddings"]
 	}
-	if !p.native && !p.split() && p.dialect == "" && p.encoding == "float" {
+	if p.directFloats() {
 		if rows := largeVectorRows(data, p.count); rows != nil {
 			return rows, true
 		}
@@ -165,10 +171,22 @@ func (p *embeddingPlan) consistentDeclaration(obj retrievalObject) bool {
 	return obj["encoding_format"] == nil || rawString(obj, "encoding_format") == p.encoding
 }
 
+func (p *embeddingPlan) directFloats() bool {
+	return !p.native && !p.split() && p.dialect == "" && p.encoding == "float"
+}
+func (p *embeddingPlan) responseObject(raw []byte) (retrievalObject, retrievalUsage, bool) {
+	if p.directFloats() {
+		if obj := largeVectorObject(raw); obj != nil {
+			return validateRetrievalObject(obj)
+		}
+	}
+	return parseRetrievalObject(raw)
+}
+
 // Validate the full chunk before committing a single row. Never infer an
 // omitted index on a generic OpenAI response, including a one-row response.
 func (p *embeddingPlan) parse(raw []byte, offset, n int) *embeddingResult {
-	obj, usage, ok := parseRetrievalObject(raw)
+	obj, usage, ok := p.responseObject(raw)
 	if !ok || !p.consistentDeclaration(obj) {
 		return nil
 	}
