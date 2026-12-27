@@ -352,10 +352,21 @@ func (t *Task) applyArtifactPolicy(disabled bool) {
 
 // GET, idempotent replay and customer delivery must all present the same
 // authorized artifacts under the current rollback switch, even for old runs.
+// A dispatch intent can outlive the provider receipt when the database
+// disappears just after acceptance. Replaying the same key or reading a list
+// must not undo a previously returned "confirming" response. Only project
+// the customer copy. Keep r.Phase, leases and version checks authoritative.
+func (t *Task) projectUnboundPhase() {
+	if t.Phase == phaseDispatching && t.UpstreamTaskID == "" && !t.isMJUpload() && (t.Status == StatusQueued || t.Status == StatusRunning) {
+		t.Phase, t.ReasonCode = phaseConfirming, "acceptance_unknown"
+	}
+}
+
 func (s *Service) loadCustomerView(ctx context.Context, t *Task, cfg *mediaPolicy) error {
 	if t.WorkflowVersion != 2 {
 		return nil
 	}
+	t.projectUnboundPhase()
 	if cfg == nil {
 		if t.Status != StatusSucceeded {
 			return nil
@@ -412,6 +423,7 @@ func (s *Service) loadListArtifacts(ctx context.Context, orgID uint64, tasks []T
 			return errUnavailable
 		}
 		t.attachRun(r)
+		t.projectUnboundPhase()
 		t.applyArtifactPolicy(cfg.DisableArtifactAPI)
 		if t.Status == StatusSucceeded {
 			ids = append(ids, t.TaskID)
