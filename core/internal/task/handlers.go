@@ -302,12 +302,9 @@ func (s *Service) HandleContent(c *gin.Context) {
 		taskErr(c, 502, "channel credential unavailable")
 		return
 	}
-	guarded, err = s.downloadClient(ctx, t, guarded)
+	guarded, err = s.resultClient(ctx,t,ad,guarded,ch,id,t.Model,enc)
 	if downloadLimited(c, err) {
 		return
-	}
-	if _, ext := ad.(*extensionTask); !ext {
-		s.guardTaskClient(guarded, ch, t.OrgID, id, t.Model, enc, true)
 	}
 	rc, contentType, err := streamer.StreamResult(ctx, guarded, ch, credential, t.ResultRef)
 	if err != nil {

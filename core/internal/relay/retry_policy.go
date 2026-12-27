@@ -74,6 +74,7 @@ type retryBudget struct {
 	source             string
 	adapterModelPool   string
 	adapterModelDenied bool
+	accountLimited     bool
 	credentialDenied   bool
 	again              bool
 	waitUntil          time.Time
@@ -134,8 +135,8 @@ func poolID(q *http.Request) string {
 	return hex.EncodeToString(digest[:12])
 }
 
-// Only an explicit model-scoped rejection is narrower than the origin
-// budget. Hash stable route IDs and the resolved deployment, never the
+// Model-scoped rejections use the resolved deployment. Hash stable
+// route IDs and the resolved deployment, never the
 // credential or the public alias. Managed account aliases are checked by E04.
 func adapterModelPool(q *http.Request, ch *Channel, credentialID uint64, deployment string) string {
 	scope := strings.Join([]string{poolID(q), strconv.FormatUint(ch.ID, 10), strconv.FormatUint(ch.SelectedConfigID, 10), strconv.FormatUint(credentialID, 10), deployment}, "/")
@@ -195,17 +196,39 @@ func (b *retryBudget) reject(ctx context.Context, r *Relay, resp *http.Response,
 		b.again = false
 	}
 	if b.status == http.StatusTooManyRequests {
-		wait := retryAfter(resp.Header.Get("Retry-After"), time.Now())
-		if wait <= 0 {
-			wait = time.Second
-		}
+		wait := r.applyThrottle(ctx, b.source, b.adapterModelPool, resp, b.accountLimited)
 		b.waitUntil = time.Now().Add(wait)
-		model := ""
-		if isModelThrottle(resp) {
-			model = b.adapterModelPool
-		}
-		r.retryTokensFor(context.WithoutCancel(ctx), b.source, retryCool, wait, model)
 	}
+}
+
+// The transport budget remains origin-wide. Only cooldown can be
+// narrowed, and only a persisted lease observation can isolate an account.
+func (r *Relay) applyThrottle(ctx context.Context, source, model string, resp *http.Response, accountLimited bool) time.Duration {
+	wait := retryAfter(resp.Header.Get("Retry-After"), time.Now())
+	if wait <= 0 {
+		wait = time.Second
+	}
+	if r != nil && !accountLimited {
+		if !isModelThrottle(resp) {
+			model = ""
+		}
+		r.retryTokensFor(context.WithoutCancel(ctx), source, retryCool, wait, model)
+	}
+	return wait
+}
+
+// CheckAdapterCooldown does not spend retry credits. Task creation has
+// independent admission counters and cannot be retried on an unknown POST.
+func (r *Relay) CheckAdapterCooldown(ctx context.Context, req *http.Request, ch *Channel, id uint64, deployment string) (bool, time.Duration) {
+	ok, wait, _ := r.retryTokensFor(ctx, poolID(req), retryCheck, 0, adapterModelPool(req, ch, id, deployment))
+	return ok, wait
+}
+
+func (r *Relay) RecordAdapterThrottle(ctx context.Context, req *http.Request, ch *Channel, id uint64, deployment string, resp *http.Response, accountLimited bool) time.Duration {
+	if resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+		return 0
+	}
+	return r.applyThrottle(ctx, poolID(req), adapterModelPool(req, ch, id, deployment), resp, accountLimited)
 }
 
 func (b *retryBudget) transportFailure(sent bool) {

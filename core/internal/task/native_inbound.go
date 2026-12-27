@@ -28,6 +28,11 @@ func (s *Service) AuthKeyFlexible(c *gin.Context) (*identity.APIKey, bool) {
 }
 
 func (s *Service) writeSubmitError(c *gin.Context, err error) {
+	if limited, ok := errors.AsType[*taskThrottle](err); ok {
+		c.Header("Retry-After", strconv.Itoa(limited.seconds()))
+		taskErr(c, http.StatusTooManyRequests, limited.Error())
+		return
+	}
 	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		taskErr(c, 413, "video input too large")
 		return

@@ -235,7 +235,7 @@ func testCredentialLeaseScopes(t *testing.T) {
 	}
 	quota := &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"10"}}}
 	quota.Header.Set("X-RateLimit-Scope", "model")
-	if err := a.record(ctx, ch, target.CredentialID, "m", enc, quota); err != nil {
+	if _, err := a.record(ctx, ch, target.CredentialID, "m", enc, quota); err != nil {
 		t.Fatal(err)
 	}
 	state, err := b.State(ctx, target)
@@ -264,7 +264,7 @@ func testCredentialLeaseScopes(t *testing.T) {
 	if _, _, ok = b.selectForDispatch(ctx, same, 8, 0, "m"); !ok {
 		t.Fatal("cooldown did not reset")
 	}
-	if err := a.record(ctx, ch, target.CredentialID, "m", enc, &http.Response{StatusCode: 401}); err != nil {
+	if _, err := a.record(ctx, ch, target.CredentialID, "m", enc, &http.Response{StatusCode: 401}); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, ok = b.selectForDispatch(ctx, ch, 8, 0, "m"); ok {
@@ -274,14 +274,14 @@ func testCredentialLeaseScopes(t *testing.T) {
 		t.Fatal("401 paused another key")
 	}
 	quota.Header.Set("X-RateLimit-Scope", "account")
-	if err = a.record(ctx, same, target.CredentialID, "m", enc, quota); err != nil {
+	if _, err = a.record(ctx, same, target.CredentialID, "m", enc, quota); err != nil {
 		t.Fatal(err)
 	}
 	id, peerSecret, ok := b.selectForDispatch(ctx, same, 8, 0, "m")
 	if !ok {
 		t.Fatal("unrelated key response changed account")
 	}
-	if err = a.record(ctx, same, id, "m", peerSecret, quota); err != nil {
+	if _, err = a.record(ctx, same, id, "m", peerSecret, quota); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, ok = b.selectForDispatch(ctx, same, 8, 0, "m2"); ok {
@@ -371,7 +371,7 @@ func TestManagedVertexDispatchAuthority(t *testing.T) {
 	}
 	unauthorized := func(origin context.Context) {
 		req := httptest.NewRequestWithContext(origin, http.MethodPost, "https://fixture.invalid", nil)
-		if err = b.record(ctx, ch, target.CredentialID, "m", ch.CredentialEnc, &http.Response{Request: req, StatusCode: 401}); err != nil {
+		if _, err = b.record(ctx, ch, target.CredentialID, "m", ch.CredentialEnc, &http.Response{Request: req, StatusCode: 401}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -428,7 +428,7 @@ func TestCredentialQuotaEvidence(t *testing.T) {
 	reply.Header.Set("X-RateLimit-Remaining", "0")
 	record := func() CredentialState {
 		t.Helper()
-		if err := a.record(ctx, ch, target.CredentialID, "m", ch.CredentialEnc, reply); err != nil {
+		if _, err := a.record(ctx, ch, target.CredentialID, "m", ch.CredentialEnc, reply); err != nil {
 			t.Fatal(err)
 		}
 		state, err := b.State(ctx, target)
@@ -474,7 +474,7 @@ func TestCredentialOverlapUnauthorized(t *testing.T) {
 				versions[0], versions[1] = versions[1], versions[0]
 			}
 			for _, enc := range versions {
-				if err := m.record(ctx, ch, id, "m", enc, &http.Response{StatusCode: 401}); err != nil {
+				if _, err := m.record(ctx, ch, id, "m", enc, &http.Response{StatusCode: 401}); err != nil {
 					t.Fatal(err)
 				}
 			}

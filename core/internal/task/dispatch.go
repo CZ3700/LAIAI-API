@@ -233,6 +233,19 @@ func (s *Service) downloadClient(ctx context.Context, t *Task, client *http.Clie
 	return &copy, nil
 }
 
+// Keep both protections. The signed adapter owns its original network
+// policy (including the private-network and redirect rules). Every download
+// still acquires a slot before the final live credential check and HTTP hop.
+func (s *Service) resultClient(ctx context.Context, t *Task, ad Adaptor, client *http.Client, ch *relay.Channel, id uint64, model, enc string) (*http.Client, error) {
+	ext, signed := ad.(*extensionTask)
+	if signed {
+		client = ext.client
+	}
+	copy := *client
+	s.guardTaskClient(&copy, ch, t.OrgID, id, model, enc, !signed)
+	return s.downloadClient(ctx, t, &copy)
+}
+
 func downloadLimited(c *gin.Context, err error) bool {
 	switch {
 	case errors.Is(err, ErrConcurrencyLimit), errors.Is(err, errCreateWindow):
@@ -263,21 +276,15 @@ func (s *Service) continuationSlot(ctx context.Context, t *Task, ch *relay.Chann
 // A second-hop query spends a new permit. Release the query slot before
 // fetching artifacts or starting the next stage, including under a cap of one.
 func (s *Service) queryLegacy(ctx context.Context, t *Task, ad Adaptor, ch *relay.Channel, fwd *forward.ResolvedForward, credID uint64, model, remote string) (QueryResult, error) {
-	selected, enc, ok := s.credentialForContinuation(ctx, ch, t.OrgID, credID, model)
-	if !ok || credID != 0 && selected != credID {
-		return QueryResult{}, errPinnedCredential
-	}
-	credential, err := s.openTaskCredential(ch, selected, enc)
-	if err != nil {
-		return QueryResult{}, errPinnedCredential
-	}
 	cm := parseTaskRequestMeta(t.RequestMetaJSON).Cascade
-	if _, enhancer := ad.(volcMediaEnhanceTask); enhancer && cm != nil && cm.Stage == 2 {
-		if cm.S2RouteEnc != "" && !s.matchesSnapshot(cm.S2RouteEnc, ch, credential) {
-			return QueryResult{}, errPinnedCredential
+	selected, credential, enc, err := s.matchContinuation(ctx, ch, t.OrgID, credID, model, func(id uint64, plain string) bool {
+		if _, enhancer := ad.(volcMediaEnhanceTask); enhancer && cm != nil && cm.Stage == 2 {
+			return cm.S2RouteEnc == "" || s.matchesSnapshot(cm.S2RouteEnc, ch, plain)
 		}
-	} else if !s.matchesTaskAccount(ctx, t, ch, selected, credential) {
-		return QueryResult{}, errPinnedCredential
+		return s.matchesTaskAccount(ctx, t, ch, id, plain)
+	})
+	if err != nil {
+		return QueryResult{}, err
 	}
 	ctx, err = s.authorizeVeo(ctx, ad, selected, credential)
 	if err != nil {

@@ -47,6 +47,23 @@ func CredentialForContinuation(ctx context.Context, db *gorm.DB, ch *Channel, or
 	return id, enc, true
 }
 
+// PreviousContinuationCredential is only for a durable task whose saved
+// account proof rejected the current value. Selection never offers a previous
+// key for new work, and a suspended or expired lease cannot be revived here.
+func PreviousContinuationCredential(ctx context.Context, db *gorm.DB, ch *Channel, orgID, id uint64, model, current string) (string, bool) {
+	if ch == nil || current == "" {
+		return "", false
+	}
+	lease, ok, err := loadLease(db.WithContext(ctx), credentialTarget(ch, id))
+	if err != nil || !ok || lease.Kind != CredentialAPIKey || lease.CredentialEnc != current || lease.PreviousEnc == "" {
+		return "", false
+	}
+	if ValidateDispatchCredential(ctx, db, ch, orgID, id, model, lease.PreviousEnc) != nil {
+		return "", false
+	}
+	return lease.PreviousEnc, true
+}
+
 func (m *CredentialManager) selectForDispatch(ctx context.Context, ch *Channel, orgID, pin uint64, model string) (uint64, string, bool) {
 	if ch == nil || ch.credentialUnavailable || ch.SelectedConfigID != 0 && strings.TrimSpace(ch.CredentialEnc) == "" || ch.ID == 0 || ch.OwnerOrgID != 0 && ch.OwnerOrgID != orgID || ctx.Err() != nil {
 		return 0, "", false
@@ -206,10 +223,11 @@ func (m *CredentialManager) validateSource(ctx context.Context, ch *Channel, org
 	return ErrCredentialUnavailable
 }
 
-func isModelThrottle(response *http.Response) bool {
+func throttleScope(response *http.Response, expected string) bool {
 	values := response.Header.Values("X-RateLimit-Scope")
-	return len(values) == 1 && strings.EqualFold(strings.TrimSpace(values[0]), "model")
+	return len(values) == 1 && strings.EqualFold(strings.TrimSpace(values[0]), expected)
 }
+func isModelThrottle(response *http.Response) bool { return throttleScope(response, "model") }
 
 func credentialReset(response *http.Response, now int64) int64 {
 	raw := strings.TrimSpace(response.Header.Get("Retry-After"))
@@ -242,13 +260,17 @@ func (ch *Channel) AuthorizesMediaResponse(req *http.Request) bool {
 
 // RecordCredentialResponse consumes status and allowlisted headers only. No
 // caller should parse or log an upstream error body to infer quota scope.
-func RecordCredentialResponse(ctx context.Context, db *gorm.DB, ch *Channel, id uint64, model, enc string, response *http.Response) {
+// RecordCredentialResponse returns true only when an explicit account
+// throttle was durably enforced for this exact managed identity. Ambiguous
+// or unavailable state cannot narrow the origin-wide cooldown.
+func RecordCredentialResponse(ctx context.Context, db *gorm.DB, ch *Channel, id uint64, model, enc string, response *http.Response) (accountLimited bool) {
 	if response == nil || ch == nil {
-		return
+		return false
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
-	_ = NewCredentialManager(db, nil).record(writeCtx, ch, id, model, enc, response)
+	limited, err := NewCredentialManager(db, nil).record(writeCtx, ch, id, model, enc, response)
+	return err == nil && limited
 }
 
 // A current key and its overlap predecessor can each fail independently.
@@ -289,34 +311,34 @@ func recordUnauthorized(db *gorm.DB, ch *Channel, target CredentialTarget, enc s
 	})
 }
 
-func (m *CredentialManager) record(ctx context.Context, ch *Channel, id uint64, model, enc string, response *http.Response) error {
+func (m *CredentialManager) record(ctx context.Context, ch *Channel, id uint64, model, enc string, response *http.Response) (accountLimited bool, err error) {
 	if response == nil || ch == nil {
-		return nil
+		return false, nil
 	}
 	status := response.StatusCode
 	if status != http.StatusSwitchingProtocols && status != 401 && status != 429 && (status < 200 || status >= 300) {
-		return nil
+		return false, nil
 	}
 	tx := m.db.WithContext(ctx)
 	target := credentialTarget(ch, id)
 	if status == http.StatusUnauthorized {
-		return recordUnauthorized(tx, ch, target, enc, response)
+		return false, recordUnauthorized(tx, ch, target, enc, response)
 	}
 	c, managed, err := loadLease(tx, target)
 	if err != nil || !managed || c.State != "active" || c.ScopeHash != leaseScope(ch) {
-		return err
+		return false, err
 	}
 	if c.Kind == CredentialVertex && (response.Request == nil || !vertexGrantMatches(response.Request.Context(), c)) {
-		return nil // a delayed response for a superseded token
+		return false, nil // a delayed response for a superseded token
 	}
 	now, err := m.clock(tx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	updates := map[string]any{}
 	if status == http.StatusTooManyRequests {
 		if enc != c.CredentialEnc && enc != c.PreviousEnc {
-			return nil
+			return false, nil
 		}
 		if model != "" && isModelThrottle(response) {
 			model = ch.UpstreamModel(model)
@@ -328,7 +350,7 @@ func (m *CredentialManager) record(ctx context.Context, ch *Channel, id uint64, 
 			reset = now + quotaObservationSeconds
 		}
 		row := credentialCooldown{OwnerOrgID: ch.OwnerOrgID, Provider: c.Provider, Project: c.Project, AccountRef: c.AccountRef, Model: model, ResetAt: reset}
-		return tx.Transaction(func(db *gorm.DB) error {
+		err = tx.Transaction(func(db *gorm.DB) error {
 			res := db.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "owner_org_id"}, {Name: "provider"}, {Name: "project"}, {Name: "account_ref"}, {Name: "model"}},
 				DoUpdates: clause.Assignments(map[string]any{"reset_at": gorm.Expr("CASE WHEN credential_cooldowns.reset_at > EXCLUDED.reset_at THEN credential_cooldowns.reset_at ELSE EXCLUDED.reset_at END")})}).Create(&row)
 			if res.Error != nil {
@@ -339,9 +361,10 @@ func (m *CredentialManager) record(ctx context.Context, ch *Channel, id uint64, 
 			}
 			return c.accountQuery(db.Model(&credentialLease{})).Where("cooldown_until < ?", reset).Update("cooldown_until", reset).Error
 		})
+		return err == nil && c.AccountRef != "" && throttleScope(response, "account"), err
 	}
 	if enc != c.CredentialEnc {
-		return nil
+		return false, nil
 	}
 	updates["last_success"] = now
 	if n, e := strconv.ParseInt(response.Header.Get("X-RateLimit-Remaining"), 10, 64); e == nil && n >= 0 && !strings.EqualFold(response.Header.Get("X-RateLimit-Scope"), "model") {
@@ -350,5 +373,5 @@ func (m *CredentialManager) record(ctx context.Context, ch *Channel, id uint64, 
 		// A response lacking quota evidence cannot renew the old observation.
 		updates["quota_remaining"], updates["usage_source"], updates["reset_at"] = nil, "unknown", 0
 	}
-	return target.query(tx.Model(&credentialLease{})).Where("version = ? AND state = ?", c.Version, "active").Updates(updates).Error
+	return false, target.query(tx.Model(&credentialLease{})).Where("version = ? AND state = ?", c.Version, "active").Updates(updates).Error
 }

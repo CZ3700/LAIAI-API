@@ -436,43 +436,72 @@ func TestPGAdapterTaskRouteOwnership(t *testing.T) {
 }
 
 func TestPGAdapterAccountPool(t *testing.T) {
-	var calls atomic.Int32
-	var first atomic.Value
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if calls.Add(1) == 1 {
-			first.Store(r.Header.Get("Authorization"))
-			w.Header().Set("X-RateLimit-Scope", "model")
-			w.Header().Set("Retry-After", "90")
-			w.WriteHeader(429)
-			return
-		}
-		if r.Header.Get("Authorization") == first.Load() {
-			t.Error("cooled account received another request")
-		}
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"result":{"text":"ok","stop":"stop"}}`)
-	}))
-	defer up.Close()
-	rig, f := newPGAdapterRig(t, up.URL)
-	w, _ := rig.app.doAdmin(t, "POST", fmt.Sprintf("/api/admin/channels/%d/credentials", f.channel), map[string]any{"api_key": "synthetic-secondary"})
-	if w.Code != 201 {
-		t.Fatalf("second account HTTP %d", w.Code)
-	}
-	mediaSQL(t, rig.db, "UPDATE channels SET credential_mode='polling' WHERE id=?", f.channel)
-	f.activateSigned(t, f.pkg(t, "1.0.0", "mapping", "", false), map[string]string{"429": "rate_limit"})
-	shareAdapterPool(t, rig)
-	if w := f.chat(t, "pinned", textInput()); w.Code != 429 || calls.Load() != 1 {
-		t.Fatalf("expected one throttle, got HTTP %d", w.Code)
-	}
-	other := *f
-	other.srv = rig.other
-	if w := other.chat(t, "pinned", textInput()); w.Code == 200 || calls.Load() != 1 {
-		t.Error("pinned request switched account")
-	}
-	for i := range 4 {
-		if w := other.chat(t, "", textInput()); w.Code != 200 || calls.Load() != int32(i+2) {
-			t.Fatalf("healthy sibling unavailable on request %d, HTTP %d", i, w.Code)
-		}
+	for _, scope := range []string{"model", "account", "unmanaged-account", "ambiguous"} {
+		t.Run(scope, func(t *testing.T) {
+			var calls atomic.Int32
+			var first atomic.Value
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					first.Store(r.Header.Get("Authorization"))
+					if scope == "model" {
+						w.Header().Set("X-RateLimit-Scope", "model")
+					} else {
+						w.Header().Set("X-RateLimit-Scope", "account")
+					}
+					if scope == "ambiguous" {
+						w.Header().Add("X-RateLimit-Scope", "model")
+					}
+					w.Header().Set("Retry-After", "90")
+					w.WriteHeader(429)
+					return
+				}
+				if r.Header.Get("Authorization") == first.Load() {
+					t.Error("cooled account received another request")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"result":{"text":"ok","stop":"stop"}}`)
+			}))
+			defer up.Close()
+			rig, f := newPGAdapterRig(t, up.URL)
+			w, _ := rig.app.doAdmin(t, "POST", fmt.Sprintf("/api/admin/channels/%d/credentials", f.channel), map[string]any{"api_key": "synthetic-secondary"})
+			if w.Code != 201 {
+				t.Fatalf("second account HTTP %d", w.Code)
+			}
+			if scope == "account" || scope == "ambiguous" {
+				var slots []relay.ChannelCredential
+				if err := rig.db.Where("channel_id=?", f.channel).Find(&slots).Error; err != nil || len(slots) != 2 {
+					t.Fatal("missing credential pair")
+				}
+				for i, slot := range slots {
+					target := relay.CredentialTarget{ChannelID: f.channel, CredentialID: slot.ID}
+					if err := rig.app.srv.credentialLeases.Enroll(t.Context(), target, relay.CredentialAPIKey, "demo", fmt.Sprintf("test-account-%d", i), 0); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			mediaSQL(t, rig.db, "UPDATE channels SET credential_mode='polling' WHERE id=?", f.channel)
+			f.activateSigned(t, f.pkg(t, "1.0.0", "mapping", "", false), map[string]string{"429": "rate_limit"})
+			shareAdapterPool(t, rig)
+			if w := f.chat(t, "pinned", textInput()); w.Code != 429 || calls.Load() != 1 {
+				t.Fatalf("expected one throttle, got HTTP %d", w.Code)
+			}
+			other := *f
+			other.srv = rig.other
+			if w := other.chat(t, "pinned", textInput()); w.Code == 200 || calls.Load() != 1 {
+				t.Error("pinned request switched account")
+			}
+			if scope == "unmanaged-account" || scope == "ambiguous" {
+				if w := other.chat(t, "fresh", textInput()); w.Code != 429 || calls.Load() != 1 {
+					t.Fatalf("ambiguous throttle narrowed, HTTP %d", w.Code)
+				}
+				return
+			}
+			for i := range 4 {
+				if w := other.chat(t, "", textInput()); w.Code != 200 || calls.Load() != int32(i+2) {
+					t.Fatalf("healthy sibling unavailable on request %d, HTTP %d", i, w.Code)
+				}
+			}
+		})
 	}
 }
 

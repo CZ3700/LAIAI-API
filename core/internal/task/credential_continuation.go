@@ -96,15 +96,25 @@ func (s *Service) openTaskCredential(ch *relay.Channel, id uint64, encrypted str
 
 // Callers still check live revocation immediately before each network hop.
 func (s *Service) taskCredential(ctx context.Context, t *Task, ch *relay.Channel) (uint64, string, string, error) {
-	id, enc, ok := s.credentialForContinuation(ctx, ch, t.OrgID, t.CredentialID, t.dispatchModel())
-	if !ok || s.Keyring == nil {
+	return s.matchContinuation(ctx, ch, t.OrgID, t.CredentialID, t.dispatchModel(), func(id uint64, key string) bool { return s.matchesTaskAccount(ctx, t, ch, id, key) })
+}
+
+// The saved route decides which generation can resume. Try at most the
+// current value and its unexpired predecessor, always in the same slot.
+func (s *Service) matchContinuation(ctx context.Context, ch *relay.Channel, orgID, pin uint64, model string, match func(uint64, string) bool) (uint64, string, string, error) {
+	id, enc, ok := s.credentialForContinuation(ctx, ch, orgID, pin, model)
+	if !ok || pin != 0 && pin != id || s.Keyring == nil {
 		return 0, "", "", errPinnedCredential
 	}
-	credential, err := s.openTaskCredential(ch, id, enc)
-	if err != nil || !s.matchesTaskAccount(ctx, t, ch, id, credential) {
-		return 0, "", "", errPinnedCredential
+	if plain, err := s.openTaskCredential(ch, id, enc); err == nil && match(id, plain) {
+		return id, plain, enc, nil
 	}
-	return id, credential, enc, nil
+	if old, ok := relay.PreviousContinuationCredential(ctx, s.DB, ch, orgID, id, model, enc); ok {
+		if plain, err := s.openTaskCredential(ch, id, old); err == nil && match(id, plain) {
+			return id, plain, old, nil
+		}
+	}
+	return 0, "", "", errPinnedCredential
 }
 
 // Legacy native task operations may not adopt a signed adapter task, use a

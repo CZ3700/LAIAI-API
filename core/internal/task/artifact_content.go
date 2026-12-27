@@ -165,15 +165,14 @@ func guardedDownload(allowPrivate bool, headers http.Header) *http.Client {
 
 func (s *Service) openArtifact(req *http.Request, t *Task, ordinal int, a Artifact, client *http.Client, allowPrivate bool) (*http.Response, error) {
 	ctx := req.Context()
-	client, err := s.downloadClient(ctx, t, client)
-	if err != nil {
-		return nil, err
-	}
+	var err error
 	var out *http.Request
 	if a.URL != "" {
 		if !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
 			return nil, errUnavailable
 		}
+        client,err=s.downloadClient(ctx,t,client)
+        if err!=nil{return nil,err}
 		out, err = http.NewRequestWithContext(ctx, req.Method, a.URL, nil)
 	} else {
 		ch, credID, key, enc, chErr := s.continuationChannel(ctx, t)
@@ -194,11 +193,9 @@ func (s *Service) openArtifact(req *http.Request, t *Task, ordinal int, a Artifa
 		}
 		if ext, ok := ad.(*extensionTask); ok {
 			ext.customerTask, ext.ordinal = t, ordinal
-		} else {
-			clone := *client
-			s.guardTaskClient(&clone, ch, t.OrgID, credID, t.dispatchModel(), enc, true)
-			client = &clone
-		}
+        }
+        client,err=s.resultClient(ctx,t,ad,client,ch,credID,t.dispatchModel(),enc)
+        if err!=nil{return nil,err}
 		switch impl := ad.(type) {
 		case ContentRequester:
 			out, err = impl.ContentRequest(ctx, ch, key, a.Ref)

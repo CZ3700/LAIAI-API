@@ -100,11 +100,17 @@ func (s *Service) validateDispatchCredential(ctx context.Context, ch *relay.Chan
 	return relay.ValidateDispatchCredential(ctx, s.DB, ch, orgID, credentialID, model, enc)
 }
 
-func (s *Service) recordCredentialResponse(ctx context.Context, ch *relay.Channel, credentialID uint64, model, enc string, resp *http.Response) {
-	relay.RecordCredentialResponse(ctx, s.DB, ch, credentialID, model, enc, resp)
+func (s *Service) recordCredentialResponse(ctx context.Context, ch *relay.Channel, credentialID uint64, model, enc string, resp *http.Response) bool {
+	return relay.RecordCredentialResponse(ctx, s.DB, ch, credentialID, model, enc, resp)
 }
 
+type taskThrottle struct{ wait time.Duration }
+
+func (e *taskThrottle) Error() string { return "upstream rate limit exceeded" }
+func (e *taskThrottle) seconds() int  { return max(1, int((e.wait+time.Second-1)/time.Second)) }
+
 type extensionTask struct {
+	retryAfter    time.Duration
 	service       *Service
 	orgID, keyID  uint64
 	model, taskID string
@@ -159,7 +165,22 @@ func (a *extensionTask) request(ctx context.Context, ch *relay.Channel, credenti
 		}
 		input["model"] = task.UpstreamModel
 	}
-	return a.call.TaskRequest(ctx, ch, task.CredentialID, credential, action, ref, input)
+	req, err := a.call.TaskRequest(ctx, ch, task.CredentialID, credential, action, ref, input)
+	if err != nil || action != forward.AdapterSubmit {
+		return req, err
+	}
+	if r, ok := a.service.routeAuthority(); ok {
+		if allowed, wait := r.CheckAdapterCooldown(ctx, req, ch, task.CredentialID, task.UpstreamModel); !allowed {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			if wait > 0 {
+				return nil, &taskThrottle{wait: wait}
+			}
+			return nil, errUnavailable
+		}
+	}
+	return req, nil
 }
 
 func (a *extensionTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential string, in SubmitInput) (*http.Request, error) {
@@ -217,23 +238,17 @@ func (a *extensionTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 
 // The plugin never sees the media bytes. A signed relative path and an
 // opaque reference are resolved only against the original guarded origin.
-func (a *extensionTask) StreamResult(ctx context.Context, _ *http.Client, ch *relay.Channel, credential, ref string) (io.ReadCloser, string, error) {
+func (a *extensionTask) StreamResult(ctx context.Context, client *http.Client, ch *relay.Channel, credential, ref string) (io.ReadCloser, string, error) {
 	req, err := a.request(ctx, ch, credential, forward.AdapterDownload, ref, nil)
 	if err != nil {
 		return nil, "", err
 	}
-	id, enc, ok := a.service.credentialForContinuation(ctx, ch, a.orgID, a.call.CredentialID(), a.model)
-	if !ok || a.service.validateDispatchCredential(ctx, ch, a.orgID, id, a.model, enc) != nil {
-		return nil, "", relay.ErrCredentialUnavailable
-	}
-	current, err := a.service.openTaskCredential(ch, id, enc)
-	if err != nil || current != credential {
-		return nil, "", relay.ErrCredentialUnavailable
-	}
-	resp, err := a.client.Do(req)
-	a.service.recordCredentialResponse(ctx, ch, id, a.model, enc, resp)
-	if err != nil {
+	if client == nil {
 		return nil, "", relay.ErrAdapterUnavailable
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", err
 	}
 	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	switch mediaType {

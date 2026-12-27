@@ -767,7 +767,11 @@ func (s *Service) createRequest(req *http.Request, ch *relay.Channel, t *Task, a
 	req.GetBody = nil
 	resp, err := client.Do(req)
 	if resp != nil {
-		s.recordCredentialResponse(req.Context(), ch, t.CredentialID, t.dispatchModel(), enc, resp)
+		accountLimited := s.recordCredentialResponse(req.Context(), ch, t.CredentialID, t.dispatchModel(), enc, resp)
+		if ext, ok := ad.(*extensionTask); ok && resp.StatusCode == http.StatusTooManyRequests && ext.call.ErrorCategory(resp.StatusCode) == "rate_limit" {
+			authority, _ := s.routeAuthority()
+			ext.retryAfter = authority.RecordAdapterThrottle(req.Context(), req, ch, t.CredentialID, t.UpstreamModel, resp, accountLimited)
+		}
 	}
 	return resp, err
 }
@@ -896,6 +900,9 @@ func (s *Service) dispatchCreate(ctx context.Context, t *Task, ch *relay.Channel
 		if explicitlyDeclined(resp) {
 			if err := s.rejectedAttempt(t); err != nil {
 				return nil, errUnavailable, false
+			}
+			if ext, ok := ad.(*extensionTask); ok && ext.retryAfter > 0 {
+				return nil, &taskThrottle{wait: ext.retryAfter}, true
 			}
 			return nil, errors.New("upstream declined dispatch"), true
 		}

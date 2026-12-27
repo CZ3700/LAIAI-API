@@ -352,6 +352,8 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	}
 	failedSubs := map[uint64]bool{}
 	var ch *relay.Channel
+	var credID uint64
+	var credEnc, credential string
 	if rl, ok := s.routeAuthority(); ok && in.PinChannelID != 0 {
 		var err error
 		ch, err = rl.PinnedTarget(ctx, routeKey, in.Model, in.PinChannelID, in.PinChannelConfigID)
@@ -372,11 +374,11 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 			}
 		}
 	} else {
-		var err error
-		ch, err = s.pickTaskChannel(ctx, routeKey, in.Model, 0, nil, failedSubs, nativeTaskFilter(ctx, policy, rawIn))
+		picked, err := s.pickAvailableTaskChannel(ctx, routeKey, in.Model, 0, map[uint64]bool{}, failedSubs, nativeTaskFilter(ctx, policy, rawIn))
 		if err != nil {
 			return nil, err
 		}
+		ch, credID, credEnc, credential = picked.channel, picked.credentialID, picked.encrypted, picked.credential
 	}
 	binding, bRule := s.resolveTaskBillingRuleForChannel(ctx, ch, in.Model)
 	var price *relay.ModelPrice
@@ -440,23 +442,16 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	}
 
 	// 选 key（0034 Multi-key）：若 draft_task_id 钉住了 CredentialID 则优先复用，保证同账号可查到样片。
-	selectCredential := s.credentialForDispatch
 	if in.PinChannelID != 0 {
-		selectCredential = s.credentialForContinuation
-	}
-	credID, credEnc, credOK := selectCredential(ctx, ch, in.OrgID, in.PinCredentialID, in.Model)
-	if !credOK {
-		if in.PinChannelID != 0 {
+		var ok bool
+		credID, credEnc, ok = s.credentialForContinuation(ctx, ch, in.OrgID, in.PinCredentialID, in.Model)
+		if !ok {
 			return nil, errPinnedCredential
 		}
-		return nil, fmt.Errorf("task: channel has no usable credential")
-	}
-	credential, err := s.openTaskCredential(ch, credID, credEnc)
-	if err != nil {
-		if in.PinChannelID != 0 {
+		credential, err = s.openTaskCredential(ch, credID, credEnc)
+		if err != nil {
 			return nil, errPinnedCredential
 		}
-		return nil, fmt.Errorf("task: channel credential: %w", err)
 	}
 
 	// 引用的上游任务号只在原账号有效。对实际选中并解密的凭证做最后一次匹配，
@@ -778,6 +773,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		if explicitlyDeclined(resp) {
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			lastErr = err
+			if ext, ok := ad.(*extensionTask); ok && ext.retryAfter > 0 {
+				lastErr = &taskThrottle{wait: ext.retryAfter}
+			}
 			continue
 		}
 		return s.unknownLegacyCreate(t, nil, err)
@@ -785,7 +783,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if lastErr == nil {
 		lastErr = relay.ErrNoChannel
 	}
-	if errors.Is(lastErr, ErrConcurrencyLimit) || errors.Is(lastErr, errCreateWindow) {
+	if _, limited := errors.AsType[*taskThrottle](lastErr); limited || errors.Is(lastErr, ErrConcurrencyLimit) || errors.Is(lastErr, errCreateWindow) {
 		t.terminalReason = "admission_limited"
 	}
 	s.abortSubmit(t, fmt.Sprintf("submit failed after %d channel(s): %s", len(tried), summarizeSubmitErr(lastErr)))
@@ -1056,6 +1054,34 @@ type submitCandidate struct {
 	cascade                    *cascadeTaskMeta
 }
 
+// Select the account once, before a new job acquires resources or pins
+// an adapter. A paused slot is not a failed upstream attempt. Pinned parent
+// operations never enter this loop.
+func (s *Service) pickAvailableTaskChannel(ctx context.Context, key *identity.APIKey, model string, attempt int, tried, failedSubs map[uint64]bool, eligible func(*relay.Channel) error) (*submitCandidate, error) {
+	unavailable := false
+	for {
+		ch, err := s.pickTaskChannel(ctx, key, model, attempt, tried, failedSubs, eligible)
+		if err != nil {
+			if unavailable && errors.Is(err, relay.ErrNoChannel) {
+				return nil, errUnavailable
+			}
+			return nil, err
+		}
+		id, enc, ok := s.credentialForDispatch(ctx, ch, key.OrgID, 0, model)
+		if ok {
+			if plain, err := s.openTaskCredential(ch, id, enc); err == nil {
+				return &submitCandidate{channel: ch, credentialID: id, encrypted: enc, credential: plain}, nil
+			}
+		}
+		before := len(tried) + len(failedSubs)
+		relay.MarkAttemptFailed(ch, tried, failedSubs)
+		if len(tried)+len(failedSubs) == before || ctx.Err() != nil {
+			return nil, errUnavailable
+		}
+		unavailable = true
+	}
+}
+
 func convertsMedia(fwd *forward.ResolvedForward) bool {
 	return fwd != nil && (fwd.AssetConvert || fwd.UpstreamAssetConvert)
 }
@@ -1139,32 +1165,22 @@ func (s *Service) nextSubmitCandidate(ctx context.Context, key *identity.APIKey,
 	t *Task, raw SubmitInput, policy mediaPolicy, requireAssetPlan bool) (*submitCandidate, error) {
 	var lastErr error
 	for {
-		ch, err := s.pickTaskChannel(ctx, key, t.Model, attempt, tried, failedSubs, nativeTaskFilter(ctx, policy, raw))
+		next, err := s.pickAvailableTaskChannel(ctx, key, t.Model, attempt, tried, failedSubs, nativeTaskFilter(ctx, policy, raw))
 		if err != nil {
 			if lastErr != nil {
 				return nil, lastErr
 			}
 			return nil, err
 		}
+		ch := next.channel
 		rule, routeErr := s.resolveTaskForwardForChannel(ctx, ch, t.Model, path)
 		if routeErr != nil {
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			lastErr = routeErr
 			continue
 		}
-		next := &submitCandidate{channel: ch, forward: rule}
+		next.forward = rule
 		next.adaptor, err = s.taskAdaptor(ctx, ch, next.forward, t.OrgID, t.APIKeyID, t.Model, t.TaskID, nil)
-		if err != nil {
-			relay.MarkAttemptFailed(ch, tried, failedSubs)
-			continue
-		}
-		var ok bool
-		next.credentialID, next.encrypted, ok = s.credentialForDispatch(ctx, ch, t.OrgID, 0, t.Model)
-		if !ok {
-			relay.MarkAttemptFailed(ch, tried, failedSubs)
-			continue
-		}
-		next.credential, err = s.openTaskCredential(ch, next.credentialID, next.encrypted)
 		if err != nil {
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			continue
