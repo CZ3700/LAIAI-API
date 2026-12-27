@@ -54,6 +54,7 @@ type attemptTrace struct {
 	recorder *invocation.Recorder
 	once     sync.Once
 	retried  bool
+	pending  frameTimes
 	// HTTP callbacks may outlive RoundTrip or run concurrently. Only the
 	// hooks below write these fields. Snapshot them once, under the lock.
 	mu                               sync.Mutex
@@ -151,14 +152,33 @@ func (e *ExtensionCall) traceVersion() string {
 // Only an event that the protocol parser recognizes as content or a tool
 // delta can advance content time. Client write time is observed separately.
 func (t *attemptTrace) frame(k eventKind, arrival int64, delivered bool) {
-	if t == nil || (k != eventDelta && k != eventTool) {
+	if t == nil || !k.hasContent() {
 		return
 	}
-	t.row.Frames++
-	if t.row.FirstContentUs == 0 {
-		t.row.FirstContentUs = arrival
+	t.recordFrames(frameTimes{first: arrival, last: arrival, count: 1}, delivered)
+}
+
+// Parsers may hold executable calls or terminal snapshots until validation
+// finishes. Retain only timestamps and a count, never an extra payload copy.
+type frameTimes struct {
+	first, last int64
+	count       int
+}
+
+func (f *frameTimes) add(at int64) {
+	if f.count == 0 {
+		f.first = at
 	}
-	t.row.LastContentUs = arrival
+	f.last = at
+	f.count++
+}
+
+func (t *attemptTrace) recordFrames(f frameTimes, delivered bool) {
+	t.row.Frames += f.count
+	if t.row.FirstContentUs == 0 || f.first < t.row.FirstContentUs {
+		t.row.FirstContentUs = f.first
+	}
+	t.row.LastContentUs = max(t.row.LastContentUs, f.last)
 	if delivered {
 		t.row.LastWriteUs = t.elapsed()
 		if t.row.FirstWriteUs == 0 {
@@ -167,14 +187,40 @@ func (t *attemptTrace) frame(k eventKind, arrival int64, delivered bool) {
 	}
 }
 
+// Called after the parser validates the buffered output and attempts its
+// actual write. A bad trailer discards the tentative times with the buffer.
+func publishHeldFrames(ctx context.Context, delivered bool) {
+	w := streamRuntimeFrom(ctx).wire
+	if w == nil || w.trace == nil || w.trace.pending.count == 0 {
+		return
+	}
+	t := w.trace
+	t.recordFrames(t.pending, delivered && w.writeErr == nil && w.bytes > 0)
+	t.pending = frameTimes{}
+}
+
 func (w *wireWriter) timedFrame(ev protocolEvent, consume eventConsumer) (eventKind, error) {
 	if w == nil || w.trace == nil {
 		return consumeFrame(ev, consume)
 	}
-	arrival, before := w.trace.elapsed(), w.bytes
-	k, err := consumeFrame(ev, consume)
-	w.trace.frame(k, arrival, w.writeErr == nil && w.bytes > before)
-	return k, err
+	// A legacy record can contain more than one logical frame. Classify
+	// each after validation while leaving the watchdog's result unchanged.
+	return consumeFrame(ev, func(frame *protocolEvent) error {
+		arrival, before := w.trace.elapsed(), w.bytes
+		err := consume(frame)
+		if err != nil && w.writeErr == nil {
+			return err
+		}
+		if !frame.content && !frame.kind.hasContent() {
+			return err
+		}
+		if frame.held {
+			w.trace.pending.add(arrival)
+		} else {
+			w.trace.recordFrames(frameTimes{first: arrival, last: arrival, count: 1}, w.writeErr == nil && w.bytes > before)
+		}
+		return err
+	})
 }
 
 func (t *attemptTrace) fail(sent bool, status int, timeout, retry bool) {

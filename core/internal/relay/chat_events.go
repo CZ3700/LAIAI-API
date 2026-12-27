@@ -73,6 +73,7 @@ type chatProgress struct {
 	pending     []byte
 	output      bool
 	modelOutput bool
+	finishData  bool
 	finished    bool
 	count       int
 }
@@ -268,6 +269,7 @@ func (p *chatProgress) parse(raw []byte, stream bool) (eventKind, error) {
 	if presentJSON(f.Error) || f.Type == "error" {
 		return eventFailed, errUpstreamReported
 	}
+	p.finishData = false
 	kind := eventMetadata
 	if presentJSON(f.Usage) {
 		kind = eventUsage
@@ -365,6 +367,9 @@ func (p *chatProgress) parse(raw []byte, stream bool) (eventKind, error) {
 			}
 			if ch.FinishReason == "content_filter" || ch.FinishReason == "length" || ch.FinishReason == "refusal" {
 				state.seenContent = true
+				if kind.hasContent() {
+					p.finishData = true
+				}
 				kind = eventIncomplete
 			}
 			if !finishMatchesTools(ch.FinishReason, len(state.tools)) || ch.FinishReason == "tool_calls" && state.legacy || ch.FinishReason == "function_call" && (!state.legacy || len(state.tools) == 0) {
@@ -451,7 +456,7 @@ func (p *chatProgress) consume(c *gin.Context, e *protocolEvent) error {
 		if err != nil {
 			return err
 		}
-		e.kind = kind
+		e.kind, e.content = kind, p.finishData
 		rewriteEventModel(c, e)
 	}
 	raw := frameOutput(c, e)

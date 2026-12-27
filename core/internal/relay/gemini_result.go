@@ -301,6 +301,7 @@ func (s *googleOutput) generate(obj map[string]any, e *protocolEvent) error {
 	}
 	s.final = s.blocked || len(s.finished) == s.expected
 	if s.final {
+		e.content = e.kind.hasContent()
 		e.kind = eventCompleted
 	}
 	return nil
@@ -404,6 +405,7 @@ func (a *googleNativeAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, in
 		frame = append(frame, data...)
 		frame = append(frame, '\n', '\n')
 		if s.final || len(s.calls) > 0 || len(pending.raw) > 0 || len(s.toolCalls) > 0 {
+			e.held = true
 			return pending.append(frame)
 		}
 		if err := write(frame); err != nil {
@@ -426,7 +428,9 @@ func (a *googleNativeAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, in
 		return s.u, count, nativeStreamFailure(c, err, failure)
 	}
 	if len(pending.raw) > 0 {
-		if err := write(pending.raw); err != nil {
+		err := write(pending.raw)
+		publishHeldFrames(c.Request.Context(), err == nil)
+		if err != nil {
 			return s.u, count, err
 		}
 	}

@@ -201,7 +201,7 @@ func (s *converseStream) block(name string, obj map[string]any, event *protocolE
 		}
 		s.ids[id] = true
 		s.blocks[int(idx)] = &converseBlock{id: id, name: fn}
-		event.kind = eventTool
+		event.kind, event.held = eventTool, true
 	case "contentBlockDelta":
 		delta, _ := obj["delta"].(map[string]any)
 		if len(delta) != 1 {
@@ -232,7 +232,7 @@ func (s *converseStream) block(name string, obj map[string]any, event *protocolE
 		}
 		b.fragments.WriteString(value)
 		if value != "" {
-			event.kind = eventTool
+			event.kind, event.held = eventTool, true
 		}
 	case "contentBlockStop":
 		return s.finishBlock(b)
@@ -313,6 +313,7 @@ func (bedrockAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error
 	for _, call := range s.calls {
 		s.emit(gin.H{"tool_calls": []gin.H{call}}, "")
 	}
+	publishHeldFrames(c.Request.Context(), s.sink.err == nil)
 	s.emit(gin.H{}, s.u.FinishReason)
 	s.sink.done()
 	return s.u, s.sink.n, s.sink.err

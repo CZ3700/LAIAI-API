@@ -74,6 +74,9 @@ type nativeResponse struct {
 	Incomplete *struct {
 		Reason string `json:"reason"`
 	} `json:"incomplete_details"`
+
+	// Text and tool data verified in the snapshot, excluding metadata.
+	outputSize int
 }
 
 func (res *nativeResponse) usage() (usage, error) {
@@ -182,6 +185,7 @@ func (res *nativeResponse) validate(env *protocolEnvelope) error {
 	default:
 		return errStreamReadFail
 	}
+	res.outputSize = 0
 	seen := map[string]bool{}
 	callIDs := map[string]bool{}
 	recognized := false
@@ -204,6 +208,7 @@ func (res *nativeResponse) validate(env *protocolEnvelope) error {
 			if err != nil || !item.validToolIdentity() || callIDs[item.CallID] || item.Kind == "function_call" && !validToolArguments(payload) || item.Status != "" && item.Status != "completed" {
 				return errStreamReadFail
 			}
+			res.outputSize += len(payload) + 1 // include the call even with empty custom input
 			callIDs[item.CallID] = true
 			recognized = true
 		case "reasoning", "compaction", "image_generation_call", "web_search_call", "file_search_call", "computer_call", "code_interpreter_call", "local_shell_call", "shell_call", "apply_patch_call", "mcp_call", "mcp_list_tools", "mcp_approval_request", "tool_search_call", "tool_search_output":
@@ -215,8 +220,12 @@ func (res *nativeResponse) validate(env *protocolEnvelope) error {
 			recognized = true
 		case "message":
 			recognized = true
-			if _, err := item.messageParts(); err != nil {
+			parts, err := item.messageParts()
+			if err != nil {
 				return err
+			}
+			for _, part := range parts {
+				res.outputSize += len(*part.value())
 			}
 		}
 	}
@@ -296,7 +305,8 @@ type nativeEvent struct {
 }
 
 type nativeStream struct {
-	progress eventKind
+	progress  eventKind
+	finalSize int
 	nativeMessages
 	nativeCalls
 	id                string
@@ -407,7 +417,7 @@ func (a *nativeResponsesAdapter) event(ctx context.Context, s *nativeStream, nam
 				return "", nil, err
 			}
 			s.usage = u
-			s.terminal = true
+			s.terminal, s.finalSize = true, response.outputSize
 			s.outcome = outcome
 			s.final = &nativeResponse{ID: response.ID, Status: response.Status}
 		} else {
@@ -446,6 +456,10 @@ func (a *nativeResponsesAdapter) event(ctx context.Context, s *nativeStream, nam
 	return ev.Type, compact.Bytes(), nil
 }
 
+func (s *nativeStream) outputSize() int {
+	return s.nativeMessages.bytes + s.nativeCalls.bytes + len(s.byIndex)
+}
+
 // A frame can contain multiple data lines. Reject unterminated input,
 // including trailing bytes after an otherwise valid terminal event.
 func pumpResponsesFrames(c *gin.Context, body io.Reader, s *nativeStream, consume func(name string, data []byte) error) error {
@@ -458,10 +472,15 @@ func pumpResponsesFrames(c *gin.Context, body io.Reader, s *nativeStream, consum
 		if e.data == nil {
 			return nil
 		}
+		before, sent := s.outputSize(), s.sent
 		if err := consume(string(e.name), e.data); err != nil {
 			return err
 		}
 		e.kind = s.progress
+		// Repeated snapshots must not duplicate the deltas they confirm.
+		// Count output supplied for the first time in a done event or final.
+		e.content = s.outputSize() > before || s.finalSize > before
+		e.held = s.sent == sent
 		return nil
 	})
 }
@@ -532,9 +551,11 @@ func (a *nativeResponsesAdapter) finishStream(c *gin.Context, s *nativeStream, p
 	n, err := c.Writer.Write(s.frame)
 	s.sent += n
 	if err != nil {
+		publishHeldFrames(ctx, false)
 		return s.usage, s.sent, errors.Join(errClientDelivery, err)
 	}
 	c.Writer.Flush()
+	publishHeldFrames(ctx, n > 0)
 	return s.usage, s.sent, s.outcome
 }
 
