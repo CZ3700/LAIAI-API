@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/laiai/laiai-next/core/internal/relay"
 )
 
 // Four Google routes and four Vertex routes. On every Vertex path the
@@ -194,6 +196,10 @@ func newGoogleFixture(t *testing.T, family string) *googleFixture {
 			if req.URL.Query().Get("alt") != "media" {
 				t.Error("missing media query")
 			}
+			if step == "bad-delivery" {
+				fmt.Fprint(w, `{"error":"sk-upstream-secret"}`)
+				return
+			}
 			w.Header().Set("Content-Type", "video/mp4")
 			fmt.Fprint(w, googleVideo)
 			return
@@ -222,6 +228,15 @@ func newGoogleFixture(t *testing.T, family string) *googleFixture {
 			fmt.Fprintf(w, `{"name":%q,"done":true,"response":{"videos":[{"mimeType":"video/mp4"}]}}`, op)
 		case "mismatch":
 			fmt.Fprintf(w, `{"name":%q,"done":true,"error":{"code":13,"message":"wrong task"}}`, op+"-different")
+		case "webm", "changed", "changed-type":
+			mime, data := "video/webm", "c3ludGhldGljLXZpZGVv"
+			if step == "changed" {
+				data = "bm90LXRoZS1zYW1lLXZpZGVv"
+			}
+			if step == "changed-type" {
+				mime = "video/mp4"
+			}
+			fmt.Fprintf(w, `{"name":%q,"done":true,"response":{"videos":[{"mimeType":%q,"bytesBase64Encoded":%q}]}}`, op, mime, data)
 		case "delivery-failed":
 			w.WriteHeader(502)
 			fmt.Fprint(w, `{"error":{"message":"sk-upstream-secret"}}`)
@@ -619,6 +634,145 @@ func TestE05VendorGoogleFrames(t *testing.T) {
 					t.Fatalf("stored secret or media bytes: %v", err)
 				}
 			}
+		})
+	}
+}
+
+func TestE05VendorGoogleDelivery(t *testing.T) {
+	for _, family := range []string{"google", "vertex-ai"} {
+		t.Run(family, func(t *testing.T) {
+			f := newGoogleFixture(t, family)
+			rt := googleRoutes(family)[0]
+			step, mime := "success", "video/mp4"
+			bad := []string{"bad-delivery"}
+			if family == "vertex-ai" {
+				step, mime = "webm", "video/webm"
+				bad = []string{"changed", "changed-type", "empty", "mismatch", "delivery-failed"}
+			}
+			for _, version := range []int{2, 1} {
+				if version == 1 {
+					delete(f.policy, "org_ids")
+					f.configure(t)
+					f.app = vendorServer(t, f.db, "gateway", VendorIngress{family: true})
+				}
+				w, _ := mediaReq(f.app, "POST", rt.submit(), f.key, googleText, nil)
+				id := googleStatus(t, rt, w.Body.Bytes(), "pending")
+				f.next(t, id, step)
+				assertMediaCharge(t, f.mediaRig, id, "60.00000000", version)
+				m, p, b := rt.read(id)
+				w, _ = mediaReq(f.app, m, p, f.key, b, nil)
+				checkGooglePublic(t, w.Body.Bytes())
+				content := "/v1/video/generations/" + id + "/content"
+				if w.Code != 200 || !strings.Contains(w.Body.String(), content) || family == "vertex-ai" && !strings.Contains(w.Body.String(), mime) {
+					t.Fatalf("workflow %d missing typed local result: %.256s", version, w.Body.String())
+				}
+				for _, badStep := range bad {
+					f.step.Store(badStep)
+					w, _ = mediaReq(f.app, "GET", content, f.key, "", nil)
+					if w.Code != 502 {
+						t.Errorf("workflow %d delivered %s as HTTP %d", version, badStep, w.Code)
+					}
+					checkGooglePublic(t, w.Body.Bytes())
+				}
+				f.step.Store(step)
+				w, _ = mediaReq(f.app, "GET", content, "", "", map[string]string{"X-Goog-Api-Key": f.key})
+				if w.Code != 200 || w.Header().Get("Content-Type") != mime || w.Body.String() != googleVideo {
+					t.Fatalf("workflow %d typed stream failed: status=%d", version, w.Code)
+				}
+				assertMediaCharge(t, f.mediaRig, id, "60.00000000", version)
+			}
+		})
+	}
+}
+
+func TestE05VendorGoogleAdmission(t *testing.T) {
+	f := newGoogleFixture(t, "google")
+	vertexOnly := vendorServer(t, f.peer, "gateway", VendorIngress{"vertex-ai": true})
+	googleOnly := vendorServer(t, f.peer, "gateway", VendorIngress{"google": true})
+	signature := func(t *testing.T, app *gin999, method, path, body string, media bool) {
+		t.Helper()
+		w, _ := mediaReq(app, method, path, "", body, nil)
+		prefix := "log_"
+		if media {
+			prefix = "tsk_"
+		}
+		if !strings.HasPrefix(w.Header().Get("X-Request-Id"), prefix) {
+			t.Errorf("unexpected admission class for %s %s, expected %s", method, path, prefix)
+		}
+	}
+	rt := googleRoutes("google")[0]
+	signature(t, f.mediaRig.app, "POST", rt.submit(), googleText, false)
+	signature(t, vertexOnly, "POST", rt.submit(), googleText, false)
+	signature(t, googleOnly, "POST", rt.submit(), googleText, true)
+	signature(t, googleOnly, "POST", "/v1beta/models/foo/bar:predictLongRunning", googleText, false)
+	signature(t, googleOnly, "POST", "/v1beta/models/foo:generateContent", gemPlain, false)
+	signature(t, googleOnly, "POST", "/v1/models/foo:predictLongRunning", googleText, false)
+	signature(t, googleOnly, "POST", "/v1beta/models/foo:predictLongRunning:another", googleText, false)
+	signature(t, googleOnly, "POST", "/v1beta/models/foo:fetchPredictOperation", googleText, false)
+	if w, _ := mediaReq(vertexOnly, "POST", googleRoutes("google")[1].submit(), f.key, googleText, nil); w.Code != 404 {
+		t.Errorf("Vertex switch enabled Google route: %d", w.Code)
+	}
+	if w, _ := mediaReq(googleOnly, "POST", googleRoutes("vertex-ai")[0].submit(), f.key, googleText, nil); w.Code != 404 {
+		t.Errorf("Google switch enabled Vertex route: %d", w.Code)
+	}
+	oversized := strings.Repeat(" ", relay.MaxRequestBodySize) + googleText
+	for _, next := range append(googleRoutes("google"), googleRoutes("vertex-ai")...) {
+		signature(t, f.app, "POST", next.submit(), googleText, true)
+		m, p, b := next.read("tsk_none")
+		signature(t, f.app, m, p, b, false)
+		if w, _ := mediaReq(f.app, "POST", next.submit(), f.key, oversized, nil); w.Code != 413 {
+			t.Errorf("oversize %s=%d", next.submit(), w.Code)
+		}
+	}
+	if f.submits.Load() != 0 || f.polls.Load() != 0 {
+		t.Error("wrong ingress dispatched")
+	}
+}
+
+func TestE05VendorGoogleSubtarget(t *testing.T) {
+	for _, family := range []string{"google", "vertex-ai"} {
+		t.Run(family, func(t *testing.T) {
+			f := newGoogleFixture(t, family)
+			rt := googleRoutes(family)[0]
+			config := func(name string) uint64 {
+				t.Helper()
+				var id uint64
+				if err := f.db.Raw(`INSERT INTO channel_configs(name,provider_type,base_url,api_key_enc)
+                    SELECT ?,provider,base_url,credential_enc FROM channels WHERE name='ark' RETURNING id`, name).Scan(&id).Error; err != nil || id == 0 {
+					t.Fatalf("fixture config: %v", err)
+				}
+				return id
+			}
+			foreign, text, eligible := config("foreign"), config("text"), config("video")
+			mediaSQL(t, f.db, `UPDATE channel_configs SET provider_type='openai' WHERE id=?`, foreign)
+			parent := createTestV1Channel(t, f.mediaRig.app, wireMap{
+				"name": "mixed", "provider_type": "high_availability_group", "models": []string{rt.model},
+				"groups": []string{"default"}, "status": 1, "config": wireMap{"sub_channels": []uint64{foreign, text, eligible}},
+			})
+			mediaSQL(t, f.db, `UPDATE channels SET status=0 WHERE name='ark'`)
+			mediaSQL(t, f.db, `UPDATE channel_sub_targets SET model_mapping_json=CASE WHEN config_id=? THEN '{"seedance-test":"gemini-2.5-pro"}'
+                    ELSE '{"seedance-test":"veo-3.1-generate-001"}' END,
+                priority_override=CASE WHEN config_id=? THEN 300 WHEN config_id=? THEN 200 ELSE 100 END
+                WHERE channel_id=?`, text, foreign, text, parent)
+			app := vendorServer(t, f.peer, "gateway", VendorIngress{family: true})
+			w, _ := mediaReq(app, "POST", rt.submit(), f.key, googleText, nil)
+			if w.Code != 200 || f.submits.Load() != 1 {
+				t.Fatalf("no eligible child: HTTP %d submits=%d", w.Code, f.submits.Load())
+			}
+			id := googleStatus(t, rt, w.Body.Bytes(), "pending")
+			var pinned bool
+			if err := f.db.Raw(`SELECT channel_id=? AND channel_config_id=? AND upstream_model=? FROM tasks WHERE task_id=?`, parent, eligible, googleWireModel, id).Scan(&pinned).Error; err != nil || !pinned {
+				t.Fatalf("wrong child persisted: %v", err)
+			}
+			// A disabled child must not be substituted by any of its siblings.
+			mediaSQL(t, f.db, `UPDATE channel_configs SET status=0 WHERE id=?`, eligible)
+			f.next(t, id, "success")
+			if f.polls.Load() != 0 || readRun(t, f.db, id).Phase == "terminal" {
+				t.Fatal("disabled child was polled or replaced")
+			}
+			mediaSQL(t, f.db, `UPDATE channel_configs SET status=1 WHERE id=?`, eligible)
+			f.next(t, id, "success")
+			assertMediaCharge(t, f.mediaRig, id, "60.00000000", 2)
 		})
 	}
 }

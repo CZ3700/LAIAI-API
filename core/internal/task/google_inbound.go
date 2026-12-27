@@ -164,7 +164,15 @@ func (op videoOperation) write(c *gin.Context, t *Task) {
 		out["done"] = true
 		path := "/v1/video/generations/" + t.TaskID + "/content"
 		if op.version == vertexVideoVersion {
-			out["response"] = gin.H{"videos": []gin.H{{"mimeType": "video/mp4", "uri": path}}}
+			media := vertexVideoMediaType(t.UpstreamTaskID, t.ResultRef)
+			if len(t.Artifacts) == 1 {
+				media = t.Artifacts[0].MediaType
+			}
+			if !videoMediaType(media) {
+				taskErr(c, 502, "video unavailable")
+				return
+			}
+			out["response"] = gin.H{"videos": []gin.H{{"mimeType": media, "uri": path}}}
 		} else {
 			sample := gin.H{"video": gin.H{"uri": path}}
 			out["response"] = gin.H{"generateVideoResponse": gin.H{"generatedSamples": []gin.H{sample}}}
@@ -291,11 +299,15 @@ func (op videoOperation) frame(value any) bool {
 }
 
 func validMediaBase64(encoded string) bool {
+	return decodeGoogleMedia(io.Discard, encoded)
+}
+
+func decodeGoogleMedia(dst io.Writer, encoded string) bool {
 	// A streaming decoder can accept a second padded value at a block
 	// boundary. Padding may occur only in the final two characters.
 	if len(encoded) < 4 || len(encoded)%4 != 0 || strings.ContainsAny(encoded, "\r\n") || strings.Contains(encoded[:len(encoded)-2], "=") {
 		return false
 	}
-	n, err := io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding.Strict(), strings.NewReader(encoded)))
+	n, err := io.Copy(dst, base64.NewDecoder(base64.StdEncoding.Strict(), strings.NewReader(encoded)))
 	return n > 0 && err == nil
 }

@@ -499,7 +499,8 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 	if servesGateway && rl != nil {
 		// 客户端可观测性头透传（DevEx 承诺）：x-trace-id / x-user-id / x-agent-name 原样回显到响应头，
 		// 客户端据此把自己的 trace 与我方 X-Request-Id 对齐。中间件挂在 relay 路由组，不动各 handler。
-		rg := r.Group("", echoTraceHeaders())
+		vendors := vendorIngress{enabled: opts.VendorIngress, rl: rl, ts: ts}
+		rg := r.Group("", vendors.relayTrace())
 		if inflightGuard != nil {
 			rg.Use(inflightGuard)
 		}
@@ -522,7 +523,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		rg.POST("/anthropic/v1/messages", rl.HandleAnthropicMessages)
 		rg.POST("/anthropic/v1/messages/count_tokens", rl.HandleMessagesCount)
 		rg.POST("/v1/models/*action", rl.HandleGeminiNative)
-		rg.POST("/v1beta/models/*action", vendorIngress{enabled: opts.VendorIngress, rl: rl, ts: ts}.googleOrGemini())
+		rg.POST(geminiBetaAction, vendors.googleOrGemini())
 		rg.POST("/v1/interactions", rl.HandleGeminiNative)
 		rg.POST("/v1beta/interactions", rl.HandleGeminiNative)
 		// 按实际终端和动作分流，原生与兼容路径共用治理。
@@ -626,7 +627,8 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		vg.GET("/mj/task/:id/fetch", ts.HandleMJFetch)
 		vg.POST("/mj/task/list-by-condition", ts.HandleMJList)
 		vg.GET("/mj/image/:id", ts.HandleMJImage)
-		vendorIngress{opts.VendorIngress, rg, vg, rl, ts}.register()
+		vendors.rg, vendors.vg = rg, vg
+		vendors.register()
 	}
 	// Public vendor callback webhook (HMAC-verified against task_id + safety_identifier).
 	r.POST("/api/v1/relay/vendor-callback", bodyLimit(1<<20), s.taskService.HandleVendorCallback)

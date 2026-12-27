@@ -3,10 +3,12 @@ package task
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -226,11 +228,16 @@ func (a *nativeVeoTask) operationResult(resp *http.Response) (QueryResult, strin
 		}
 		video, _ := videos[0].(map[string]any)
 		data, _ := video["bytesBase64Encoded"].(string)
-		if video["mimeType"] != "video/mp4" || video["gcsUri"] != nil || !validMediaBase64(data) {
+		media, _ := video["mimeType"].(string)
+		sum := sha256.New()
+		if !videoMediaType(media) || video["gcsUri"] != nil || !decodeGoogleMedia(sum, data) {
 			return QueryResult{}, "", errRemoteConflict
 		}
-		// Re-fetch by pinned operation on download. No bytes in any task row.
-		return QueryResult{Status: StatusSucceeded, ResultRef: name}, data, nil
+		// Only the operation, type and digest survive settlement. A later
+		// fetch must deliver the same bytes even if the name is unchanged.
+		ref := name + "#" + media + "#" + hex.EncodeToString(sum.Sum(nil))
+		clip := Artifact{Kind: "video", Ref: ref, MediaType: media}
+		return QueryResult{Status: StatusSucceeded, ResultRef: ref, Artifacts: []Artifact{clip}}, data, nil
 	}
 	samples, _ := result["generatedSamples"].([]any)
 	if len(samples) != 1 {
@@ -266,15 +273,41 @@ func (a *nativeVeoTask) fileRef(uri string) (string, bool) {
 	return u.String(), true
 }
 
+func videoMediaType(media string) bool {
+	return media == "video/mp4" || media == "video/webm"
+}
+
+func vertexVideoMediaType(name, ref string) string {
+	suffix, ok := strings.CutPrefix(ref, name+"#")
+	media, sum, found := strings.Cut(suffix, "#")
+	if !ok || name == "" || !found || !videoMediaType(media) || len(sum) != 2*sha256.Size {
+		return ""
+	}
+	return media
+}
+
 func (a *nativeVeoTask) StreamResult(ctx context.Context, client *http.Client, ch *relay.Channel, key, ref string) (io.ReadCloser, string, error) {
 	if ch.Provider == "veo" {
 		file, ok := a.fileRef(ref)
 		if !ok {
 			return nil, "", errRemoteConflict
 		}
-		return veoTask{}.StreamResult(ctx, client, ch, key, file)
+		stream, rawType, err := (veoTask{}).StreamResult(ctx, client, ch, key, file)
+		if err != nil {
+			return nil, "", err
+		}
+		media, _, err := mime.ParseMediaType(rawType)
+		if err != nil || !videoMediaType(media) {
+			stream.Close()
+			return nil, "", errRemoteConflict
+		}
+		return stream, media, nil
 	}
-	req, err := a.QueryRequest(ctx, ch, key, ref)
+	media := vertexVideoMediaType(a.operation, ref)
+	if media == "" {
+		return nil, "", errRemoteConflict
+	}
+	req, err := a.QueryRequest(ctx, ch, key, a.operation)
 	if err != nil {
 		return nil, "", err
 	}
@@ -287,10 +320,10 @@ func (a *nativeVeoTask) StreamResult(ctx context.Context, client *http.Client, c
 	}
 	defer resp.Body.Close()
 	result, encoded, err := a.operationResult(resp)
-	if err != nil || result.Status != StatusSucceeded || encoded == "" {
-		return nil, "", errors.New("video unavailable")
+	if err != nil || result.Status != StatusSucceeded || result.ResultRef != ref || encoded == "" {
+		return nil, "", errRemoteConflict
 	}
-	return io.NopCloser(base64.NewDecoder(base64.StdEncoding.Strict(), strings.NewReader(encoded))), "video/mp4", nil
+	return io.NopCloser(base64.NewDecoder(base64.StdEncoding.Strict(), strings.NewReader(encoded))), media, nil
 }
 
 // Continuations derive the wire protocol from the original persisted task,

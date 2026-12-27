@@ -36,11 +36,11 @@ func ingressClass(c *gin.Context) string {
 		strings.Contains(path, "/tts/"), strings.Contains(path, "/tools-sync/"),
 		strings.Contains(path, "/multimodal-generation/"), path == "/api/v3/contents/generations", strings.Contains(path, "/wand/"):
 		return mediaClass(c)
-	case strings.HasSuffix(c.Request.URL.Path, ":predictLongRunning") && (strings.HasPrefix(path, "/v1beta/models/") ||
-		strings.HasPrefix(path, "/google/v1beta/models/") || strings.Contains(path, "/publishers/google/models/")):
-		return "media"
-	case strings.HasSuffix(c.Request.URL.Path, ":fetchPredictOperation") && strings.Contains(path, "/publishers/google/models/"):
-		return "poll"
+	case path == geminiBetaAction && relay.VendorFamily(c.Request.Context()) == "google",
+		strings.HasPrefix(c.FullPath(), "/google/v1beta/models/"),
+		strings.Contains(c.FullPath(), "/publishers/google/models/"),
+		strings.HasSuffix(c.FullPath(), "/models/:id/operations/:task_id"):
+		return mediaClass(c)
 	case strings.HasPrefix(path, "/v1/responses/:id"):
 		return "poll"
 	case strings.HasSuffix(c.Request.URL.Path, ":streamGenerateContent"):

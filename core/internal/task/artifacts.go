@@ -221,7 +221,7 @@ func (s *Service) resolveArtifact(ctx context.Context, t *Task, a *Artifact, all
 			}
 		case *nativeVeoTask:
 			if ch.Provider == "vertex" {
-				return a.Ref == t.UpstreamTaskID
+				return a.MediaType != "" && a.MediaType == vertexVideoMediaType(t.UpstreamTaskID, a.Ref)
 			}
 			return relay.ValidateAdvancedUpstreamURL(a.Ref, allowPrivate) == nil
 		case veoTask:

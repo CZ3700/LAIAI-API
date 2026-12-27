@@ -4,20 +4,39 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/relay"
 )
 
-// Gin already owns POST /v1beta/models/*action. Keep the original handler
-// unless this is the exact, explicitly enabled one-segment video operation.
+const geminiBetaAction = "/v1beta/models/*action"
+
+// POST already belongs to a wildcard. Scope just the enabled one-segment
+// video method before trace and capacity classification, so the same
+// decision controls admission and dispatch. Never re-enter the router.
+func (v vendorIngress) relayTrace() gin.HandlerFunc {
+	trace := echoTraceHeaders()
+	if !v.enabled["google"] {
+		return trace
+	}
+	video := v.wrap("google", []string{"veo"}, "", trace)
+	return func(c *gin.Context) {
+		if c.FullPath() == geminiBetaAction {
+			model, method, _ := strings.Cut(strings.TrimPrefix(c.Param("action"), "/"), ":")
+			if method == "predictLongRunning" && model != "" && !strings.Contains(model, "/") {
+				video(c)
+				return
+			}
+		}
+		trace(c)
+	}
+}
+
 func (v vendorIngress) googleOrGemini() gin.HandlerFunc {
 	if !v.enabled["google"] {
 		return v.rl.HandleGeminiNative
 	}
-	submit := v.wrap("google", []string{"veo"}, "", v.ts.HandleGoogleVideo)
 	return func(c *gin.Context) {
-		segment := strings.TrimPrefix(c.Param("action"), "/")
-		model, method, _ := strings.Cut(segment, ":")
-		if method == "predictLongRunning" && model != "" && !strings.Contains(model, "/") {
-			submit(c)
+		if relay.VendorFamily(c.Request.Context()) == "google" {
+			v.ts.HandleGoogleVideo(c)
 			return
 		}
 		v.rl.HandleGeminiNative(c)
