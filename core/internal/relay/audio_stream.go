@@ -34,17 +34,23 @@ func (a *audioEvents) decode(payload []byte) ([]byte, error) {
 		return nil, nil
 	}
 	var event struct {
-		Type  string          `json:"type"`
-		Code  int             `json:"code"`
-		Data  string          `json:"data"`
-		Delta string          `json:"delta"`
-		Audio string          `json:"audio"`
-		Error json.RawMessage `json:"error"`
+		Type    string          `json:"type"`
+		Code    int             `json:"code"`
+		Data    string          `json:"data"`
+		Delta   string          `json:"delta"`
+		Audio   string          `json:"audio"`
+		Error   json.RawMessage `json:"error"`
+		Errors  json.RawMessage `json:"errors"`
+		Status  string          `json:"status"`
+		Success *bool           `json:"success"`
 	}
 	if payload[0] != '{' || json.Unmarshal(payload, &event) != nil {
 		return nil, errInvalidOutput
 	}
-	if event.Code != 0 && event.Code != 20000000 || presentJSON(event.Error) || event.Type == "error" || strings.HasSuffix(event.Type, ".failed") {
+	if event.Code != 0 && event.Code != 20000000 || presentJSON(event.Error) ||
+		presentJSON(event.Errors) && string(event.Errors) != "[]" ||
+		event.Success != nil && !*event.Success || mediaFailureStatus(event.Status) ||
+		event.Type == "error" || strings.HasSuffix(event.Type, ".failed") {
 		return nil, errUpstreamReported
 	}
 	a.terminal = event.Code == 20000000 || event.Type == "speech.audio.done" || event.Type == "audio.done"
@@ -72,8 +78,9 @@ func (a *audioEvents) complete() error {
 	return nil
 }
 
-func consumeAudioSSE(ctx context.Context, src io.Reader, native bool, emit func([]byte) error) error {
+func consumeAudioSSE(ctx context.Context, src io.Reader, nativeFormat string, emit func([]byte) error) error {
 	var events audioEvents
+	var native nativeAudioFrames
 	err := pumpProtocol(ctx, src, nil, func(event *protocolEvent) error {
 		if bytes.Equal(event.name, []byte("error")) {
 			return errUpstreamReported
@@ -90,8 +97,11 @@ func consumeAudioSSE(ctx context.Context, src io.Reader, native bool, emit func(
 				return err
 			}
 		}
-		if native {
-			audio = event.raw
+		if nativeFormat != "" {
+			audio, err = native.accept(nativeFormat, event.raw, audio, events.terminal)
+			if err != nil {
+				return err
+			}
 		}
 		if len(audio) > 0 {
 			if err := emit(audio); err != nil {
@@ -107,6 +117,46 @@ func consumeAudioSSE(ctx context.Context, src io.Reader, native bool, emit func(
 		return err
 	}
 	return events.complete()
+}
+
+// A native SSE client needs the original bytes, including any Base64 carry
+// and multi-line data fields. Withhold the first event until a complete frame
+// is available and never forward a terminal marker over a broken final frame.
+type nativeAudioFrames struct {
+	raw, pending []byte
+	played       bool
+}
+
+func (n *nativeAudioFrames) accept(format string, raw, audio []byte, terminal bool) ([]byte, error) {
+	if len(raw) > maxJSONResponseBytes-len(n.raw) {
+		return nil, errEventTooLarge
+	}
+	n.raw = append(n.raw, raw...)
+	n.pending = append(n.pending, audio...)
+	if wholeAudioFormat(format) {
+		if !terminal {
+			return nil, nil
+		}
+		if !validAudioBytes(n.pending, format) {
+			return nil, errInvalidOutput
+		}
+		return n.raw, nil
+	}
+	count, err := nextSpeechBytes(n.pending, format, n.played)
+	if err != nil {
+		return nil, err
+	}
+	n.played = n.played || count > 0
+	if terminal && (!n.played || count != len(n.pending)) {
+		return nil, errInvalidOutput
+	}
+	if count == 0 && !terminal {
+		return nil, nil
+	}
+	n.pending = n.pending[:copy(n.pending, n.pending[count:])]
+	out := n.raw
+	n.raw = nil
+	return out, nil
 }
 
 func (r *Relay) speechRuntime(ch *Channel, start time.Time, cancel context.CancelFunc) streamRuntimeCfg {
@@ -135,7 +185,26 @@ type speechOutput struct {
 }
 
 func (s *speechOutput) buffered() bool {
-	return !s.stream || s.format == "wav" || s.format == "flac" || s.format == "ogg_opus" || s.format == "opus"
+	return !s.stream || wholeAudioFormat(s.format)
+}
+
+func wholeAudioFormat(format string) bool {
+	return format == "wav" || format == "flac" || format == "ogg_opus" || format == "opus"
+}
+
+func nextSpeechBytes(p []byte, format string, started bool) (int, error) {
+	if format == "pcm" && !started {
+		if wait, err := checkPCMPrefix(p); wait || err != nil {
+			return 0, err
+		}
+	}
+	if format == "mp3" && started && len(p) <= 128 && bytes.HasPrefix(p, []byte("TAG")) {
+		if len(p) < 128 {
+			return 0, nil
+		}
+		return len(p), nil
+	}
+	return playableBytes(p, format)
 }
 
 func (s *speechOutput) push(p []byte) error {
@@ -152,21 +221,7 @@ func (s *speechOutput) push(p []byte) error {
 	}
 	// Buffers only a split MP3/AAC frame or a single PCM sample.
 	s.pending = append(s.pending, p...)
-	if s.format == "pcm" && !s.wire.committed {
-		wait, err := checkPCMPrefix(s.pending)
-		if wait || err != nil {
-			return err
-		}
-	}
-	if s.format == "mp3" && s.wire.committed && len(s.pending) <= 128 && bytes.HasPrefix(s.pending, []byte("TAG")) {
-		if len(s.pending) < 128 {
-			return nil
-		}
-		err := s.emit(s.pending)
-		s.pending = s.pending[:0]
-		return err
-	}
-	n, err := playableBytes(s.pending, s.format)
+	n, err := nextSpeechBytes(s.pending, s.format, s.wire.committed)
 	if err != nil {
 		return err
 	}
@@ -307,7 +362,7 @@ func validAudioBytes(p []byte, format string) bool {
 	case "sse":
 		return len(p) > 0
 	case "wav":
-		return len(p) > 44 && bytes.HasPrefix(p, []byte("RIFF")) && string(p[8:12]) == "WAVE" && int(binary.LittleEndian.Uint32(p[4:8]))+8 == len(p)
+		return validWAV(p)
 	case "flac":
 		return len(p) > 42 && bytes.HasPrefix(p, []byte("fLaC"))
 	case "ogg_opus", "opus":
@@ -315,6 +370,45 @@ func validAudioBytes(p []byte, format string) bool {
 	}
 	n, err := playableBytes(p, format)
 	return err == nil && n > 0 && n == len(p)
+}
+
+// RIFF chunk sizes exclude the optional pad byte. Skip auxiliary chunks
+// while ensuring that both format and complete audio samples are present.
+func validWAV(p []byte) bool {
+	le := binary.LittleEndian
+	if len(p) < 12 || string(p[:4]) != "RIFF" || string(p[8:12]) != "WAVE" || le.Uint32(p[4:8]) != uint32(len(p)-8) {
+		return false
+	}
+	var align uint16
+	hasData := false
+	for p = p[12:]; len(p) > 0; {
+		if len(p) < 8 {
+			return false
+		}
+		size := int(le.Uint32(p[4:8]))
+		next := size + size%2
+		if size < 0 || next < size || next > len(p)-8 {
+			return false
+		}
+		chunk := p[8 : 8+size]
+		switch string(p[:4]) {
+		case "fmt ":
+			if align != 0 || size < 16 || le.Uint16(chunk) == 0 || le.Uint16(chunk[2:]) == 0 || le.Uint32(chunk[4:]) == 0 || le.Uint32(chunk[8:]) == 0 {
+				return false
+			}
+			align = le.Uint16(chunk[12:])
+			if align == 0 {
+				return false
+			}
+		case "data":
+			if align == 0 || size == 0 || size%int(align) != 0 {
+				return false
+			}
+			hasData = true
+		}
+		p = p[8+next:]
+	}
+	return hasData
 }
 
 // Locate complete media frames, including an optional initial ID3v2 tag.

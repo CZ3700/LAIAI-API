@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,6 +20,25 @@ func audioText(m map[string]any, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+// Every supplied TTS alias must agree with the exact text used for the
+// hold, including whitespace. A mapping may not change the charged text.
+func matchesSpeechText(m map[string]any, billed string) bool {
+	if billed == "" || extractInboundAudioText(m) != billed {
+		return false
+	}
+	params, _ := m["req_params"].(map[string]any)
+	return cmp.Or(audioText(m, "input"), billed) == billed &&
+		cmp.Or(audioText(m, "prompt"), billed) == billed &&
+		cmp.Or(audioText(m, "text_prompt"), billed) == billed &&
+		cmp.Or(audioText(params, "text"), billed) == billed
+}
+
+func speechOutputFormat(m map[string]any) string {
+	params, _ := m["req_params"].(map[string]any)
+	audio, _ := params["audio_params"].(map[string]any)
+	return cmp.Or(strFromMap(audio, "format"), strFromMap(m, "response_format", "output_format"), "mp3")
 }
 
 func audioLimitError(limit int) error {

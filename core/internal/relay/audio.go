@@ -76,7 +76,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	jerr := json.Unmarshal(body, &req)
 	_ = json.Unmarshal(body, &reqMap)
 	req.Model = cmp.Or(strings.TrimSpace(req.Model), strings.TrimSpace(c.GetHeader("X-Api-Resource-Id")))
-	inputText := cmp.Or(req.Input, req.ReqParams.Text, extractInboundAudioText(reqMap))
+	inputText := extractInboundAudioText(reqMap)
 	if jerr != nil || !utf8.Valid(body) || req.Model == "" || (strings.TrimSpace(inputText) == "" && !hasNonEmptyContentArray(reqMap)) {
 		relayErr(c, http.StatusBadRequest, "model and input or content are required")
 		return
@@ -156,7 +156,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		}
 		attempt.stop()
 		attempt = speechAttempt{native: isNativeArkInbound, events: strFromMap(reqMap, "stream_format") == "sse"}
-		respFormat := cmp.Or(strFromMap(reqMap, "response_format", "output_format"), "mp3")
+		respFormat := speechOutputFormat(reqMap)
 		if fwd != nil {
 			inv.ForwardRuleEID = fwd.EID
 		} else {
@@ -195,6 +195,9 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		case isVolcTTS:
 			var upMap map[string]any
 			_ = json.Unmarshal(upBody, &upMap)
+			if !matchesSpeechText(upMap, inputText) {
+				return nil, &relayInputError{message: "speech text is missing or conflicting"}
+			}
 			upBody, respFormat = buildVolcengineTTSBody(upMap, upBody)
 		}
 		attempt.format = strings.ToLower(respFormat)

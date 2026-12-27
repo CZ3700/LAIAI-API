@@ -61,7 +61,9 @@ func (r *Relay) deliverSpeech(c *gin.Context, resp *http.Response, ch *Channel, 
 	cfg := r.speechRuntime(ch, start, func() { a.cancel(errStreamStalled) })
 	switch {
 	case strings.Contains(strings.ToLower(ct), "text/event-stream"):
+		nativeFormat := ""
 		if a.native || a.events {
+			nativeFormat = a.format
 			s.format, s.contentType = "sse", ct
 		} else {
 			s.contentType = audioMIMEType(a.format)
@@ -69,7 +71,7 @@ func (r *Relay) deliverSpeech(c *gin.Context, resp *http.Response, ch *Channel, 
 		// Do not inject the chat protocol's heartbeat into an audio stream.
 		// The synchronous SSE pump still enforces event size, time and cancellation.
 		streamCtx := withStreamRuntime(c.Request.Context(), cfg)
-		err = consumeAudioSSE(streamCtx, body, s.format == "sse", s.push)
+		err = consumeAudioSSE(streamCtx, body, nativeFormat, s.push)
 	case a.target == "volcengine_ark_audio" || a.target == "volcengine_audio_gen":
 		raw, readErr := readResponseBody(body, maxJSONResponseBytes)
 		if readErr != nil {
@@ -118,6 +120,9 @@ func (r *Relay) deliverSpeech(c *gin.Context, resp *http.Response, ch *Channel, 
 			return s, e
 		}
 		if a.native && json.Valid(raw) {
+			if !validAudioBytes(decoded, a.format) {
+				return s, errInvalidOutput
+			}
 			s.stream = false
 			s.contentType = cmp.Or(ct, "application/json")
 			s.bytes = len(raw)
@@ -188,7 +193,7 @@ func decodeSpeechPayload(raw []byte) ([]byte, error) {
 		return payload, event.complete()
 	}
 	var out bytes.Buffer
-	err := consumeAudioSSE(context.Background(), bytes.NewReader(raw), false, func(b []byte) error { _, err := out.Write(b); return err })
+	err := consumeAudioSSE(context.Background(), bytes.NewReader(raw), "", func(b []byte) error { _, err := out.Write(b); return err })
 	if err != nil {
 		return nil, err
 	}

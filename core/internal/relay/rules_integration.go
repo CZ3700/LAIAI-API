@@ -992,17 +992,13 @@ func buildVolcengineTTSBody(rawMap map[string]any, orig []byte) ([]byte, string)
 	if rawMap == nil {
 		return orig, "mp3"
 	}
-	respFormat := strFromMap(rawMap, "response_format")
+	text := extractInboundAudioText(rawMap)
+	respFormat := speechOutputFormat(rawMap)
 	if rp, ok := rawMap["req_params"].(map[string]any); ok {
-		if respFormat == "" {
-			if ap, ok := rp["audio_params"].(map[string]any); ok {
-				respFormat = strFromMap(ap, "format")
-			}
-		}
-		if respFormat == "" {
-			respFormat = "mp3"
-		}
 		fwd := maps.Clone(rawMap)
+		params := maps.Clone(rp)
+		params["text"] = text
+		fwd["req_params"] = params
 		if fwd["user"] == nil {
 			fwd["user"] = map[string]any{"uid": "laiai"}
 		}
@@ -1012,9 +1008,6 @@ func buildVolcengineTTSBody(rawMap map[string]any, orig []byte) ([]byte, string)
 		return orig, respFormat
 	}
 
-	if respFormat == "" {
-		respFormat = "mp3"
-	}
 	sampleRate := 24000
 	if sr := numFromAny(rawMap["sample_rate"]); sr > 0 {
 		sampleRate = sr
@@ -1024,7 +1017,7 @@ func buildVolcengineTTSBody(rawMap map[string]any, orig []byte) ([]byte, string)
 		speechRate = sp
 	}
 	reqParams := map[string]any{
-		"text":    audioText(rawMap, "input"),
+		"text":    text,
 		"speaker": strFromMap(rawMap, "voice"),
 		"audio_params": map[string]any{
 			"format":      respFormat,

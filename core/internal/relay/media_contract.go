@@ -66,8 +66,7 @@ func mediaBusinessError(obj map[string]json.RawMessage) bool {
 	if presentJSON(obj["error"]) || presentJSON(obj["errors"]) && string(obj["errors"]) != "[]" || string(obj["success"]) == "false" {
 		return true
 	}
-	switch strings.ToLower(strings.TrimSpace(rawString(obj, "status"))) {
-	case "failed", "failure", "error", "canceled", "cancelled", "incomplete", "rejected", "expired":
+	if mediaFailureStatus(rawString(obj, "status")) {
 		return true
 	}
 	switch string(obj["code"]) {
@@ -75,4 +74,12 @@ func mediaBusinessError(obj map[string]json.RawMessage) bool {
 		return false
 	}
 	return true
+}
+
+func mediaFailureStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "failed", "failure", "error", "canceled", "cancelled", "incomplete", "rejected", "expired":
+		return true
+	}
+	return false
 }
