@@ -35,7 +35,7 @@ func (t VeoTarget) Authorize(req *http.Request) {
 }
 
 func veoBase(ch *Channel, model string) (string, bool) {
-	if ch == nil || !validGoogleModel(model) || !strings.HasPrefix(model, "veo-") || len(model) <= 4 || len(model) > 255 {
+	if ch == nil || ch.OwnerOrgID != 0 || !validGoogleModel(model) || !strings.HasPrefix(model, "veo-") || len(model) <= 4 || len(model) > 255 {
 		return "", false
 	}
 	if ch.Provider == "vertex" {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"mime"
 	"net/http"
 	"regexp"
 	"slices"
@@ -80,6 +81,28 @@ func (op videoOperation) owns(t *Task) bool {
 	return meta.InboundPath == "/v1/"+resource || meta.InboundPath == "/v1beta1/"+resource
 }
 
+func (op videoOperation) localTaskID(c *gin.Context, body map[string]any) (string, bool) {
+	id := c.Param("task_id")
+	if op.version == vertexVideoVersion {
+		name, _ := body["operationName"].(string)
+		if len(body) != 1 || name == "" {
+			taskErr(c, 400, "operationName is required")
+			return "", false
+		}
+		var ok bool
+		id, ok = strings.CutPrefix(name, op.resource+"/operations/")
+		if !ok {
+			taskErr(c, 404, "task not found")
+			return "", false
+		}
+	}
+	if !strings.HasPrefix(id, "tsk_") || len(id) > 64 || !googlePublicModel.MatchString(id) {
+		taskErr(c, 404, "task not found")
+		return "", false
+	}
+	return id, true
+}
+
 func (s *Service) HandleGoogleVideo(c *gin.Context) {
 	c.Header("Cache-Control", "private, no-store")
 	key, ok := s.authKeyFlexible(c)
@@ -97,6 +120,13 @@ func (s *Service) HandleGoogleVideo(c *gin.Context) {
 	}
 	var body map[string]any
 	if c.Request.Method == http.MethodPost {
+		if raw := c.GetHeader("Content-Type"); raw != "" {
+			kind, _, err := mime.ParseMediaType(raw)
+			if err != nil || kind != "application/json" {
+				taskErr(c, http.StatusUnsupportedMediaType, "expected application/json")
+				return
+			}
+		}
 		var err error
 		body, err = readJSONBodyMap(c)
 		if err != nil {
@@ -105,21 +135,8 @@ func (s *Service) HandleGoogleVideo(c *gin.Context) {
 		}
 	}
 	if op.method == fetchVideo {
-		id := c.Param("task_id")
-		if op.version == vertexVideoVersion {
-			name, _ := body["operationName"].(string)
-			if len(body) != 1 || name == "" {
-				taskErr(c, 400, "operationName is required")
-				return
-			}
-			id, ok = strings.CutPrefix(name, op.resource+"/operations/")
-			if !ok {
-				taskErr(c, 404, "task not found")
-				return
-			}
-		}
-		if !strings.HasPrefix(id, "tsk_") || len(id) > 64 || !googlePublicModel.MatchString(id) {
-			taskErr(c, 404, "task not found")
+		id, ok := op.localTaskID(c, body)
+		if !ok {
 			return
 		}
 		t, err := s.getForKey(c.Request.Context(), key, id, false)
@@ -224,9 +241,21 @@ func (op videoOperation) input(body map[string]any) (SubmitInput, bool) {
 		return in, false
 	}
 
+	params, ok := googleVideoParameters(body)
+	if !ok {
+		return in, false
+	}
+	in.Params = map[string]any{
+		"duration": params["durationSeconds"], "resolution": params["resolution"],
+		"ratio": params["aspectRatio"], "generate_audio": params["generateAudio"],
+	}
+	return in, true
+}
+
+func googleVideoParameters(body map[string]any) (map[string]any, bool) {
 	params, ok := body["parameters"].(map[string]any)
 	if _, present := body["parameters"]; present && !ok {
-		return in, false
+		return nil, false
 	}
 	if params == nil {
 		params = map[string]any{}
@@ -236,49 +265,48 @@ func (op videoOperation) input(body map[string]any) (SubmitInput, bool) {
 		switch field {
 		case "durationSeconds":
 			if value != float64(4) && value != float64(6) && value != float64(8) {
-				return in, false
+				return nil, false
 			}
 		case "sampleCount":
 			if value != float64(1) {
-				return in, false
+				return nil, false
 			}
 		case "resolution":
 			res, _ := value.(string)
 			res = strings.ToLower(res)
 			if !slices.Contains([]string{"720p", "1080p", "4k"}, res) {
-				return in, false
+				return nil, false
 			}
 			params[field] = res
 		case "aspectRatio":
 			if value != "16:9" && value != "9:16" {
-				return in, false
+				return nil, false
 			}
 		case "generateAudio", "enhancePrompt":
 			if _, ok := value.(bool); !ok {
-				return in, false
+				return nil, false
 			}
 		case "negativePrompt", "personGeneration", "resizeMode":
 			if _, ok := value.(string); !ok {
-				return in, false
+				return nil, false
 			}
 		case "seed":
 			seed, ok := value.(float64)
 			if !ok || seed < 0 || seed > math.MaxUint32 || math.Trunc(seed) != seed {
-				return in, false
+				return nil, false
 			}
 		default:
 			// Never let a customer choose a storage bucket or change the
 			// sample count through an unpriced field alias.
-			return in, false
+			return nil, false
 		}
 	}
+	// Pin the same duration and sample count on the wire and in the hold.
 	params["sampleCount"] = float64(1)
-	duration, ok := params["durationSeconds"].(float64)
-	if !ok {
-		duration = 8
+	if _, present := params["durationSeconds"]; !present {
+		params["durationSeconds"] = float64(8)
 	}
-	in.Params = map[string]any{"duration": duration, "resolution": params["resolution"], "ratio": params["aspectRatio"], "generate_audio": params["generateAudio"]}
-	return in, true
+	return params, true
 }
 
 func (op videoOperation) frame(value any) bool {

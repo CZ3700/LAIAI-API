@@ -136,9 +136,9 @@ const (
 
 type googleFixture struct {
 	*mediaRig
-	app, worker                       *gin999
-	issuer, submits, polls, downloads atomic.Int32
-	step, expected                    atomic.Value
+	app, worker                                  *gin999
+	issuer, submits, polls, downloads, redirects atomic.Int32
+	step, expected                               atomic.Value
 }
 
 func newGoogleFixture(t *testing.T, family string) *googleFixture {
@@ -170,6 +170,11 @@ func newGoogleFixture(t *testing.T, family string) *googleFixture {
 			provider == "vertex" && (gotKey != "" || auth != "Bearer synthetic-channel-token" || project != "lab-vertex") {
 			t.Error("incorrect outbound identity")
 		}
+		if req.URL.Path == "/other-operation" {
+			f.redirects.Add(1)
+			w.WriteHeader(404)
+			return
+		}
 		step := f.step.Load().(string)
 		if req.URL.Path == base+resource+":predictLongRunning" && req.Method == "POST" {
 			n := f.submits.Add(1)
@@ -178,7 +183,10 @@ func newGoogleFixture(t *testing.T, family string) *googleFixture {
 				t.Error("lost native fields or forwarded a client override")
 			}
 			switch step {
-			case "reject":
+			case "reject", "conflict":
+				if step == "conflict" {
+					w.Header().Set("X-Task-Accepted", "true")
+				}
 				w.WriteHeader(400)
 				fmt.Fprint(w, `{"error":{"code":400,"message":"sk-upstream-secret private-operation lab-vertex"}}`)
 			case "ambiguous":
@@ -220,6 +228,9 @@ func newGoogleFixture(t *testing.T, family string) *googleFixture {
 		}
 		f.polls.Add(1)
 		switch step {
+		case "redirect":
+			w.Header().Set("Location", "/other-operation")
+			w.WriteHeader(http.StatusTemporaryRedirect)
 		case "pending":
 			fmt.Fprintf(w, `{"name":%q,"metadata":{"internal":"private-operation"}}`, op)
 		case "failed":
@@ -259,6 +270,13 @@ func newGoogleFixture(t *testing.T, family string) *googleFixture {
 	// The worker must be able to finish tasks after both ingress gates close.
 	f.worker = mediaServer(t, f.peer, "worker")
 	return f
+}
+
+func (f *googleFixture) legacy(t *testing.T, family string) {
+	t.Helper()
+	delete(f.policy, "org_ids")
+	f.configure(t)
+	f.app = vendorServer(t, f.db, "gateway", VendorIngress{family: true})
 }
 
 func (f *googleFixture) next(t *testing.T, id, step string) {
@@ -381,6 +399,7 @@ func TestE05VendorGoogleLifecycle(t *testing.T) {
 						assertMediaCharge(t, f.mediaRig, id, "60.00000000", 2)
 						content := "/v1/video/generations/" + id + "/content"
 						vendorHTTP(t, target, "GET", content, otherOrg, "", 404)
+						vendorHTTP(t, target, "GET", content, sameOrg, "", 404)
 						if data := vendorHTTP(t, target, "GET", content, f.key, "", 200); string(data) != googleVideo {
 							t.Fatal("bad authenticated stream")
 						}
@@ -566,7 +585,7 @@ func TestE05VendorGoogleUncertainCreate(t *testing.T) {
 		t.Run(family, func(t *testing.T) {
 			f := newGoogleFixture(t, family)
 			rt := googleRoutes(family)[0]
-			for _, step := range []string{"wrong", "ambiguous"} {
+			for _, step := range []string{"wrong", "ambiguous", "conflict"} {
 				f.step.Store(step)
 				starts := f.submits.Load()
 				headers := map[string]string{"Idempotency-Key": step}
@@ -607,31 +626,33 @@ func TestE05VendorGoogleFrames(t *testing.T) {
 			rt := googleRoutes(family)[0]
 			image := `{"inlineData":{"data":"cG5n","mimeType":"image/png"}}`
 			if family == "vertex-ai" {
+				rt.project, rt.location, rt.version = "client-project", "europe-west4", "v1beta1"
 				image = `{"bytesBase64Encoded":"cG5n","mimeType":"image/png"}`
 			}
 			body := fmt.Sprintf(`{"instances":[{"prompt":"blue sky","image":%s}],"parameters":{"durationSeconds":8,"resolution":"4k","aspectRatio":"16:9","generateAudio":false,"seed":7,"sampleCount":1}}`, image)
 			f.expected.Store(body)
 			short := strings.Replace(body, `,"sampleCount":1`, "", 1)
+			implicit := strings.Replace(short, `"durationSeconds":8,`, "", 1)
 			for _, version := range []int{2, 1} {
 				if version == 1 {
-					delete(f.policy, "org_ids")
-					f.configure(t)
-					f.app = vendorServer(t, f.db, "gateway", VendorIngress{family: true})
+					f.legacy(t, family)
 				}
-				w, _ := mediaReq(f.app, "POST", rt.submit()+"?key="+f.key, "", short, nil)
-				if w.Code != 200 {
-					t.Fatalf("workflow %d: frame status=%d", version, w.Code)
-				}
-				id := googleStatus(t, rt, w.Body.Bytes(), "pending")
-				f.next(t, id, "success")
-				assertMediaCharge(t, f.mediaRig, id, "120.00000000", version)
-				w, _ = mediaReq(f.app, "GET", "/v1/video/generations/"+id+"/content", f.key, "", nil)
-				if w.Code != 200 || w.Body.String() != googleVideo {
-					t.Errorf("workflow %d delivery status=%d", version, w.Code)
-				}
-				var clean bool
-				if err := f.peer.Raw(`SELECT NOT EXISTS(SELECT 1 FROM tasks t WHERE t.task_id=? AND (to_jsonb(t)::text LIKE '%sk-upstream-secret%' OR to_jsonb(t)::text LIKE '%c3ludGhldGljLXZpZGVv%' OR to_jsonb(t)::text LIKE '%synthetic-channel-token%'))`, id).Scan(&clean).Error; err != nil || !clean {
-					t.Fatalf("stored secret or media bytes: %v", err)
+				for _, payload := range []string{short, implicit} {
+					w, _ := mediaReq(f.app, "POST", rt.submit()+"?key="+f.key, "", payload, nil)
+					if w.Code != 200 {
+						t.Fatalf("workflow %d: frame status=%d", version, w.Code)
+					}
+					id := googleStatus(t, rt, w.Body.Bytes(), "pending")
+					f.next(t, id, "success")
+					assertMediaCharge(t, f.mediaRig, id, "120.00000000", version)
+					w, _ = mediaReq(f.app, "GET", "/v1/video/generations/"+id+"/content", f.key, "", nil)
+					if w.Code != 200 || w.Body.String() != googleVideo {
+						t.Errorf("workflow %d delivery status=%d", version, w.Code)
+					}
+					var clean bool
+					if err := f.peer.Raw(`SELECT NOT EXISTS(SELECT 1 FROM tasks t WHERE t.task_id=? AND (to_jsonb(t)::text LIKE '%sk-upstream-secret%' OR to_jsonb(t)::text LIKE '%c3ludGhldGljLXZpZGVv%' OR to_jsonb(t)::text LIKE '%synthetic-channel-token%'))`, id).Scan(&clean).Error; err != nil || !clean {
+						t.Fatalf("stored secret or media bytes: %v", err)
+					}
 				}
 			}
 		})
@@ -651,9 +672,7 @@ func TestE05VendorGoogleDelivery(t *testing.T) {
 			}
 			for _, version := range []int{2, 1} {
 				if version == 1 {
-					delete(f.policy, "org_ids")
-					f.configure(t)
-					f.app = vendorServer(t, f.db, "gateway", VendorIngress{family: true})
+					f.legacy(t, family)
 				}
 				w, _ := mediaReq(f.app, "POST", rt.submit(), f.key, googleText, nil)
 				id := googleStatus(t, rt, w.Body.Bytes(), "pending")
@@ -773,6 +792,103 @@ func TestE05VendorGoogleSubtarget(t *testing.T) {
 			mediaSQL(t, f.db, `UPDATE channel_configs SET status=1 WHERE id=?`, eligible)
 			f.next(t, id, "success")
 			assertMediaCharge(t, f.mediaRig, id, "60.00000000", 2)
+		})
+	}
+}
+
+func TestE05VendorGoogleRollback(t *testing.T) {
+	for _, family := range []string{"google", "vertex-ai"} {
+		t.Run(family, func(t *testing.T) {
+			f := newGoogleFixture(t, family)
+			rt := googleRoutes(family)[0]
+			w, _ := mediaReq(f.app, "POST", rt.submit(), f.key, googleText, nil)
+			id := googleStatus(t, rt, w.Body.Bytes(), "pending")
+			f.policy["disabled_adapters"] = []string{"veo/predictLongRunning/google-v1beta", "vertex/predictLongRunning/vertex-v1"}
+			f.configure(t)
+			app := vendorServer(t, f.peer, "gateway", VendorIngress{family: true})
+			w, _ = mediaReq(app, "POST", rt.submit(), f.key, googleText, nil)
+			if w.Code != 422 || f.submits.Load() != 1 {
+				t.Fatalf("version rollback failed: status=%d submits=%d", w.Code, f.submits.Load())
+			}
+			f.next(t, id, "success")
+			m, p, b := rt.read(id)
+			w, _ = mediaReq(app, m, p, f.key, b, nil)
+			googleStatus(t, rt, w.Body.Bytes(), "success")
+			assertMediaCharge(t, f.mediaRig, id, "60.00000000", 2)
+			var clean bool
+			if err := f.db.Raw(`SELECT (SELECT count(*) FROM tasks)=1 AND (SELECT count(*) FROM ledger_holds WHERE ref_type='task')=1`).Scan(&clean).Error; err != nil || !clean {
+				t.Fatalf("rollback created a second task or hold: %v", err)
+			}
+		})
+	}
+}
+
+func TestE05VendorGoogleNativeContentType(t *testing.T) {
+	for _, family := range []string{"google", "vertex-ai"} {
+		t.Run(family, func(t *testing.T) {
+			f := newGoogleFixture(t, family)
+			rt := googleRoutes(family)[0]
+			for _, ct := range []string{"text/plain", "multipart/form-data", "application/x-www-form-urlencoded"} {
+				w, _ := mediaReq(f.app, "POST", rt.submit(), f.key, googleText, map[string]string{"Content-Type": ct})
+				if w.Code != 415 {
+					t.Errorf("non-JSON content type %s: %d", ct, w.Code)
+				}
+			}
+			if f.submits.Load() != 0 || f.issuer.Load() != 0 {
+				t.Fatal("non-JSON media dispatched")
+			}
+			w, _ := mediaReq(f.app, "POST", rt.submit(), f.key, googleText, map[string]string{"Content-Type": "application/json; charset=utf-8"})
+			if w.Code != 200 || f.submits.Load() != 1 {
+				t.Fatalf("ordinary JSON refused: %d", w.Code)
+			}
+		})
+	}
+}
+
+func TestE05VendorGooglePinnedPoll(t *testing.T) {
+	for _, family := range []string{"google", "vertex-ai"} {
+		t.Run(family, func(t *testing.T) {
+			f := newGoogleFixture(t, family)
+			rt := googleRoutes(family)[0]
+			w, _ := mediaReq(f.app, "POST", rt.submit(), f.key, googleText, nil)
+			id := googleStatus(t, rt, w.Body.Bytes(), "pending")
+			f.next(t, id, "redirect")
+			if f.redirects.Load() != 0 || f.polls.Load() != 1 || readRun(t, f.db, id).Phase == "terminal" {
+				t.Errorf("poll did not stay on the approved operation: redirect count=%d", f.redirects.Load())
+			}
+			f.next(t, id, "success")
+			assertMediaCharge(t, f.mediaRig, id, "60.00000000", 2)
+		})
+	}
+}
+
+func TestE05VendorGoogleCancellation(t *testing.T) {
+	for _, family := range []string{"google", "vertex-ai"} {
+		t.Run(family, func(t *testing.T) {
+			f := newGoogleFixture(t, family)
+			rt := googleRoutes(family)[0]
+			for _, version := range []int{2, 1} {
+				if version == 1 {
+					f.legacy(t, family)
+				}
+				w, _ := mediaReq(f.app, "POST", rt.submit(), f.key, googleText, nil)
+				id := googleStatus(t, rt, w.Body.Bytes(), "pending")
+				w, _ = mediaReq(f.app, "DELETE", "/v1/video/generations/"+id, f.key, "", nil)
+				checkGooglePublic(t, w.Body.Bytes())
+				if version == 2 {
+					if w.Code != 200 || readRun(t, f.db, id).Phase != "cancel_pending" {
+						t.Fatalf("workflow 2 did not retain the pending cancellation: HTTP %d", w.Code)
+					}
+				} else if w.Code != 409 {
+					t.Errorf("legacy cancellation without a provider receipt returned HTTP %d", w.Code)
+				}
+				var held bool
+				if err := f.db.Raw(`SELECT h.amount=60 AND h.status=0 AND t.status='queued' FROM tasks t JOIN ledger_holds h ON t.hold_id=h.id WHERE t.task_id=?`, id).Scan(&held).Error; err != nil || !held {
+					t.Fatalf("workflow %d released before physical cancellation: %v", version, err)
+				}
+				f.next(t, id, "success")
+				assertMediaCharge(t, f.mediaRig, id, "60.00000000", version)
+			}
 		})
 	}
 }

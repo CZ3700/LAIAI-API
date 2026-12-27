@@ -1952,7 +1952,14 @@ func (s *Service) CancelTask(ctx context.Context, orgID uint64, idOrTaskID strin
 	if t.WorkflowVersion == 2 {
 		return s.cancelWorkflow(ctx, t)
 	}
-	if cm := parseTaskRequestMeta(t.RequestMetaJSON).Cascade; cm != nil && !cm.SkipS2 {
+	// Native Veo has no cancellation receipt. The legacy queued state
+	// can already represent a dispatched operation, so a customer DELETE
+	// must not release its hold before the authoritative terminal result.
+	meta := parseTaskRequestMeta(t.RequestMetaJSON)
+	if version := nativeVeoVersion(t.Provider); !admin && version != "" && meta.AdapterVersion == version {
+		return nil, ErrTaskNotCancellable
+	}
+	if cm := meta.Cascade; cm != nil && !cm.SkipS2 {
 		active, err := s.markLegacyCascadeCancel(ctx, t)
 		if err != nil {
 			return nil, err

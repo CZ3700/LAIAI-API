@@ -122,3 +122,13 @@ func TestVeoOperationLimit(t *testing.T) {
 		t.Fatal("oversize Content-Length accepted")
 	}
 }
+
+func TestVeoOperationMetadataBudget(t *testing.T) {
+	// A single clip can be large. Unrelated nested metadata must not turn
+	// the wire allowance into millions of decoded objects.
+	a := veoOperationFixture("vertex")
+	raw := fmt.Sprintf(`{"name":%q,"done":true,"metadata":[%s{}],"response":{"videos":[{"mimeType":"video/mp4","bytesBase64Encoded":"YQ=="}]}}`, a.operation, strings.Repeat("{},", 5000))
+	if result, err := a.ParseQuery(fixtureResp(200, raw)); err == nil || result.Status != "" {
+		t.Fatal("excessive operation metadata was accepted")
+	}
+}

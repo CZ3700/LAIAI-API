@@ -16,7 +16,7 @@ func decodeTaskObject(raw []byte) (map[string]any, error) {
 		return nil, errMissingModelContent
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	value, ok := decodeTaskValue(dec, 0)
+	value, ok := decodeTaskValue(dec, 0, nil)
 	body, object := value.(map[string]any)
 	if !ok || !object {
 		return nil, errMissingModelContent
@@ -27,9 +27,15 @@ func decodeTaskObject(raw []byte) (map[string]any, error) {
 	return body, nil
 }
 
-func decodeTaskValue(dec *json.Decoder, depth int) (any, bool) {
+func decodeTaskValue(dec *json.Decoder, depth int, remaining *int) (any, bool) {
 	if depth > 64 {
 		return nil, false
+	}
+	if remaining != nil {
+		if *remaining == 0 {
+			return nil, false
+		}
+		*remaining -= 1
 	}
 	tok, err := dec.Token()
 	if err != nil {
@@ -47,7 +53,7 @@ func decodeTaskValue(dec *json.Decoder, depth int) (any, bool) {
 			if _, exists := fields[key]; exists {
 				return nil, false
 			}
-			value, ok := decodeTaskValue(dec, depth+1)
+			value, ok := decodeTaskValue(dec, depth+1, remaining)
 			if !ok {
 				return nil, false
 			}
@@ -58,7 +64,7 @@ func decodeTaskValue(dec *json.Decoder, depth int) (any, bool) {
 	case json.Delim('['):
 		items := make([]any, 0)
 		for dec.More() {
-			value, ok := decodeTaskValue(dec, depth+1)
+			value, ok := decodeTaskValue(dec, depth+1, remaining)
 			if !ok {
 				return nil, false
 			}

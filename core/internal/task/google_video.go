@@ -22,6 +22,7 @@ import (
 // make the Vertex chat adapter a fallback for general-purpose video requests.
 type nativeVeoTask struct {
 	channel          *relay.Channel
+	client           *http.Client
 	model, operation string
 	target           relay.VeoTarget
 }
@@ -57,6 +58,7 @@ func (s *Service) authorizeVeo(ctx context.Context, ad Adaptor, id uint64, crede
 	if !ok {
 		return ctx, nil
 	}
+	a.client = s.Client
 	var manager *relay.CredentialManager
 	if rl, ok := s.routeAuthority(); ok {
 		manager = rl.CredentialLeases
@@ -68,6 +70,16 @@ func (s *Service) authorizeVeo(ctx context.Context, ad Adaptor, id uint64, crede
 	ctx, a.target, err = manager.AuthorizeVeo(ctx, a.channel, id, credential, a.model)
 	return ctx, err
 }
+
+// Operation requests must stay on the exact resource even when a proxy
+// redirects within one origin. Google file downloads use the media guard.
+func pinnedVeoClient(client *http.Client) *http.Client {
+	strict := *client
+	strict.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &strict
+}
+
+func (a *nativeVeoTask) AdapterClient() *http.Client { return pinnedVeoClient(a.client) }
 
 func (*nativeVeoTask) DisableCreateReplay() bool { return true }
 
@@ -113,7 +125,8 @@ func (a *nativeVeoTask) accepts(name string) bool {
 }
 
 func (a *nativeVeoTask) ParseSubmit(resp *http.Response) (string, error) {
-	if resp.StatusCode == http.StatusBadRequest {
+	if resp.StatusCode == http.StatusBadRequest &&
+		(len(resp.Header.Values("X-Task-Accepted")) == 0 || explicitlyDeclined(resp)) {
 		// Do not retain the provider error body. It may contain the prompt,
 		// account identifier or authentication material.
 		return "", &UpstreamRejectedError{400, "invalid video request"}
@@ -160,7 +173,10 @@ func readVideoOperation(resp *http.Response, vertex bool) (map[string]any, error
 	}
 	reader := &io.LimitedReader{R: resp.Body, N: maxVertexOperationBytes + 1}
 	decoder := json.NewDecoder(reader)
-	value, ok := decodeTaskValue(decoder, 0)
+	// The byte allowance is for one large value (the clip). Bound the
+	// decoded tree separately so unrelated arrays cannot exhaust memory.
+	remaining := 4096
+	value, ok := decodeTaskValue(decoder, 0, &remaining)
 	body, object := value.(map[string]any)
 	if !ok || !object {
 		return nil, errRemoteConflict
@@ -311,10 +327,7 @@ func (a *nativeVeoTask) StreamResult(ctx context.Context, client *http.Client, c
 	if err != nil {
 		return nil, "", err
 	}
-	// A Vertex POST is an authenticated API retrieval, not a CDN request.
-	strict := *client
-	strict.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := strict.Do(req)
+	resp, err := pinnedVeoClient(client).Do(req)
 	if err != nil {
 		return nil, "", err
 	}

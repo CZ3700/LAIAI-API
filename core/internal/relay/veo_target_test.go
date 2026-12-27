@@ -85,7 +85,9 @@ func TestVeoTargetOrigin(t *testing.T) {
 			t.Errorf("accepted invalid endpoint %q", base)
 		}
 	}
-	if (&Channel{Provider: "vertex", OwnerOrgID: 1}).AllowsVeo(targetVeoModel) {
-		t.Fatal("accepted BYOK service account")
+	for _, provider := range []string{"veo", "vertex"} {
+		if (&Channel{Provider: provider, BaseURL: "https://fixture.invalid", OwnerOrgID: 1}).AllowsVeo(targetVeoModel) {
+			t.Errorf("accepted disallowed BYOK provider %s", provider)
+		}
 	}
 }
