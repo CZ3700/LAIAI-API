@@ -38,6 +38,8 @@ type CircuitStatus struct {
 	ObservedAt time.Time `json:"observed_at"`
 	Source     string    `json:"source"`
 	Probing    bool      `json:"probing"`
+
+	credentialDenied bool
 }
 
 type circuitStore struct {
@@ -63,20 +65,19 @@ const (
 )
 
 type CircuitPermit struct {
-	r         *Relay
-	channelID uint64
-	key       string
-	config    uint64
-	epoch     uint64
-	lease     string
-	once      sync.Once
+	r            *Relay
+	channelID    uint64
+	key          string
+	config       uint64
+	epoch        uint64
+	lease        string
+	once         sync.Once
+	credential   *CircuitPermit
+	isCredential bool
 }
 
 func circuitTarget(ch *Channel) (string, uint64) {
-	id := ch.SelectedConfigID
-	if id == 0 && ch.RawProviderType != "high_availability_group" {
-		id = ch.PresetID
-	}
+	id := finalConfigID(ch)
 	if id != 0 {
 		return "laiai:circuit:v2:cfg:" + strconv.FormatUint(id, 10), id
 	}
@@ -183,7 +184,26 @@ func (r *Relay) AdmitTarget(ctx context.Context, ch *Channel) (*CircuitPermit, C
 		return nil, CircuitStatus{Source: "unknown"}, ErrCircuitUnknown
 	}
 	key, cfg := circuitTarget(ch)
-	permit := &CircuitPermit{r: r, key: key, channelID: ch.ID, config: cfg}
+	permit, status, err := r.admitCircuit(ctx, ch.ID, key, cfg)
+	if permit == nil || ch.SelectedConfigID == 0 || ch.credentialVersion == "" {
+		return permit, status, err
+	}
+	// A shared config can inherit different accounts from different parents.
+	// Only this configuration and this version of its credential cool down.
+	accountKey := "laiai:circuit:v2:account:" + strconv.FormatUint(cfg, 10) + ":" + ch.credentialVersion
+	account, accountStatus, err := r.admitCircuit(ctx, ch.ID, accountKey, cfg)
+	if account == nil {
+		permit.Finish(CircuitCanceled)
+		accountStatus.credentialDenied = true
+		return nil, accountStatus, err
+	}
+	account.isCredential = true
+	permit.credential = account
+	return permit, status, nil
+}
+
+func (r *Relay) admitCircuit(ctx context.Context, channelID uint64, key string, cfg uint64) (*CircuitPermit, CircuitStatus, error) {
+	permit := &CircuitPermit{r: r, key: key, channelID: channelID, config: cfg}
 	status, err := r.circuits.change(ctx, key, cfg, func(rec *circuitRecord, now time.Time) error {
 		permit.epoch, permit.lease = rec.Epoch, ""
 		if rec.Until == 0 {
@@ -206,10 +226,23 @@ func (r *Relay) AdmitTarget(ctx context.Context, ch *Channel) (*CircuitPermit, C
 }
 
 func (p *CircuitPermit) Finish(outcome CircuitOutcome) {
+	p.finish(outcome, breakerThreshold)
+}
+
+func (p *CircuitPermit) finish(outcome CircuitOutcome, threshold int) {
 	if p == nil {
 		return
 	}
 	p.once.Do(func() {
+		if p.credential != nil {
+			// A network error says nothing about the selected credential.
+			// An explicit account rejection was already handled separately.
+			if outcome == CircuitSuccess {
+				p.credential.Finish(CircuitSuccess)
+			} else {
+				p.credential.Finish(CircuitCanceled)
+			}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
 		defer cancel()
 		status, err := p.r.circuits.change(ctx, p.key, p.config, func(rec *circuitRecord, now time.Time) error {
@@ -225,7 +258,7 @@ func (p *CircuitPermit) Finish(outcome CircuitOutcome) {
 				rec.Until, rec.Failures = 0, 0
 			case CircuitFailure:
 				rec.Failures++
-				if rec.Failures >= breakerThreshold || rec.Until != 0 {
+				if rec.Failures >= threshold || rec.Until != 0 {
 					rec.Epoch++
 					rec.Until = now.Add(breakerCooldown).UnixMilli()
 				}
@@ -235,7 +268,7 @@ func (p *CircuitPermit) Finish(outcome CircuitOutcome) {
 		if err != nil && p.r.Log != nil {
 			p.r.Log.Warn("target circuit update unavailable", "channel", p.channelID, "config", p.config)
 		}
-		if status.Melted && outcome == CircuitFailure {
+		if !p.isCredential && status.Melted && outcome == CircuitFailure {
 			p.r.aff.evictChannel(ctx, p.channelID)
 		}
 	})

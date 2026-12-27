@@ -170,14 +170,8 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		relayErr(c, http.StatusServiceUnavailable, "no upstream available for this model")
 		return
 	}
-	credID, credEnc, _, ok := r.dispatchCredential(c.Request.Context(), ch, key.OrgID, 0, model)
+	credID, credEnc, credential, ok := r.dispatchCredential(c.Request.Context(), ch, key.OrgID, 0, model)
 	if !ok || usesExtension(ch) || ValidateDispatchCredential(c.Request.Context(), r.DB, ch, key.OrgID, credID, model, credEnc) != nil {
-		relayErr(c, http.StatusServiceUnavailable, "upstream configuration error")
-		return
-	}
-	credential, err := r.Keyring.Decrypt(credEnc)
-	if err != nil {
-		r.Log.Error("realtime credential decrypt failed", "channel", ch.ID, "cred", credID)
 		relayErr(c, http.StatusServiceUnavailable, "upstream configuration error")
 		return
 	}
@@ -218,7 +212,10 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		}
 	}
 	if err != nil {
-		if lease.Context.Err() == nil {
+		if handshake != nil && handshake.StatusCode == http.StatusUnauthorized && ch.SelectedConfigID != 0 {
+			r.noteCredentialFailure(c.Request.Context(), ch, credID, "realtime credential rejected", permit)
+			permit.Rejected(handshake.StatusCode)
+		} else if lease.Context.Err() == nil {
 			permit.Finish(CircuitFailure)
 		}
 		r.Log.Warn("realtime handshake failed", "req", sess.reqID, "channel", ch.ID, "side", "upstream")

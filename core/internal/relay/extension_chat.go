@@ -189,10 +189,7 @@ func (e *ExtensionCall) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 
 // The host owns the dialer. No redirect or retry is permitted for an
 // extension: a transport error does not prove that the upstream rejected it.
-func (r *Relay) sendChatRequest(ch *Channel, ext *ExtensionCall, orgID, credID uint64, model, enc string, req *http.Request) (*http.Response, bool, error) {
-	if err := ValidateDispatchCredential(req.Context(), r.DB, ch, orgID, credID, model, enc); err != nil {
-		return nil, false, err
-	}
+func (r *Relay) sendChatRequest(ch *Channel, ext *ExtensionCall, credID uint64, req *http.Request) (*http.Response, bool, error) {
 	if ext == nil {
 		return sendOnce(r.clientFor(ch), req)
 	}

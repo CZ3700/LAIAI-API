@@ -115,17 +115,10 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			relayErr(c, http.StatusBadRequest, "unsupported adapter operation")
 			return nil, nil, true
 		}
-		credID, credEnc, prePlain, credOK := r.dispatchCredential(c.Request.Context(), ch, o.key.OrgID, 0, o.model) // 选 key（0034 Multi-key）
+		credID, credEnc, credential, credOK := r.dispatchCredential(c.Request.Context(), ch, o.key.OrgID, 0, o.model) // 选 key（0034 Multi-key）
 		if !credOK {
 			r.Log.Error("channel has no usable credential", "channel", ch.ID)
-			cursor.fail(ch, 0, false)
-			lastStatus = http.StatusServiceUnavailable
-			continue
-		}
-		credential, e := r.decryptChannelCredential(credEnc, prePlain)
-		if e != nil {
-			r.Log.Error("channel credential decrypt failed", "channel", ch.ID, "cred", credID, "err", e)
-			cursor.fail(ch, 0, false)
+			cursor.fail(ch, credID, true)
 			lastStatus = http.StatusServiceUnavailable
 			continue
 		}
@@ -152,21 +145,21 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		if budget.tokens != nil && !r.windows.Policy.StrictTPM {
 			budget.tokens.estimate = cmp.Or(o.boundInput, max(1, (upReq.ContentLength+3)/4))
 		}
-		if allowed, skip := r.admitAttempt(ctx, o.key, ch, &budget, wire, upReq, inv.RequestID, class); !allowed {
+		if allowed, skip := r.admitAttempt(ctx, o.key, ch, attemptCredential{credID, o.model, credEnc}, &budget, wire, upReq, inv.RequestID, class); !allowed {
 			if upReq.Body != nil {
 				_ = upReq.Body.Close()
 			}
 			attCancel()
 			lastStatus = budget.status
 			if skip {
-				cursor.fail(ch, 0, false)
+				cursor.fail(ch, credID, budget.credentialDenied)
 				continue
 			}
 			break
 		}
 		inv.Attempts = budget.calls
 		var sent bool
-		resp, sent, e = r.sendChatRequest(ch, nil, o.key.OrgID, credID, o.model, credEnc, upReq)
+		resp, sent, e = r.sendChatRequest(ch, nil, credID, upReq)
 		RecordCredentialResponse(ctx, r.DB, ch, credID, o.model, credEnc, resp)
 		if e != nil || resp != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 			rejected := resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408
@@ -213,7 +206,6 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		}
 		errBody, truncated := readRejection(resp, attCancel)
 		budget.lease.Close()
-		budget.circuit.Rejected(resp.StatusCode)
 		if resp.StatusCode == 404 {
 			r.markModelForProbe(ctx, ch, o.model)
 		}
@@ -224,14 +216,15 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		}
 		budget.reject(ctx, r, resp, inv.UpstreamErrorCode, disp, effects)
 		budget.trace.fail(true, resp.StatusCode, false, budget.eligible(ctx, wire, 0))
-		if healthPenalty(disp, resp.StatusCode) {
+		if healthPenalty(disp, resp.StatusCode) && !(disp.DisableChannel && ch.SelectedConfigID != 0) {
 			r.observe(ch.ID, false) // 健康分：仅渠道整体可靠性失败（5xx/429/硬故障）；渠道特有 4xx 不计
 		}
 		r.Log.Warn(o.logLabel+" upstream error", "channel", ch.ID, "status", resp.StatusCode,
 			"disable", disp.DisableChannel, "retryable", disp.Retryable)
 		if disp.DisableChannel {
-			r.noteCredentialFailure(c.Request.Context(), ch, credID, disp.Reason)
+			r.noteCredentialFailure(c.Request.Context(), ch, credID, disp.Reason, budget.circuit)
 		}
+		budget.circuit.Rejected(resp.StatusCode)
 		lastStatus = budget.status
 		resp = nil
 		if !budget.eligible(ctx, wire, 0) {

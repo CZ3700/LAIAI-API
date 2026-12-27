@@ -54,8 +54,13 @@ func (m *CredentialManager) selectForDispatch(ctx context.Context, ch *Channel, 
 	db := m.db.WithContext(ctx)
 	var choices []ChannelCredential
 	if ch.SelectedConfigID != 0 {
-		if pin != 0 || ch.CredentialEnc == "" {
+		if pin != 0 || ch.CredentialEnc == "" || ch.OwnerOrgID != 0 {
 			return 0, "", false
+		}
+		if ch.inheritedCredential {
+			if _, _, err := m.dispatchSource(db, ch, 0); err != nil {
+				return 0, "", false
+			}
 		}
 		choices = []ChannelCredential{{ChannelID: ch.ID, CredentialEnc: ch.CredentialEnc, Status: CredentialActive}}
 	} else {
@@ -92,11 +97,12 @@ func (m *CredentialManager) selectForDispatch(ctx context.Context, ch *Channel, 
 		}
 	}
 	if hasCredentialLeases(db) {
-		if conflictingAuthority(db, credentialTarget(ch, pin)) {
+		target := credentialTarget(ch, pin)
+		if conflictingAuthority(db, target) {
 			return 0, "", false
 		}
 		var leases []credentialLease
-		if db.Where("channel_id = ? AND config_id = ? AND owner_org_id = ?", ch.ID, ch.SelectedConfigID, ch.OwnerOrgID).Find(&leases).Error != nil {
+		if db.Where("channel_id = ? AND config_id = ? AND owner_org_id = ?", ch.ID, target.ConfigID, ch.OwnerOrgID).Find(&leases).Error != nil {
 			return 0, "", false
 		}
 		if len(leases) > 0 {
@@ -110,12 +116,13 @@ func (m *CredentialManager) selectForDispatch(ctx context.Context, ch *Channel, 
 			}
 			eligible := choices[:0]
 			for _, key := range choices {
-				lease, managed := byKey[key.ID]
+				slot := credentialTarget(ch, key.ID).CredentialID
+				lease, managed := byKey[slot]
 				if !managed {
-					if key.ID == 0 {
+					if slot == 0 {
 						continue
 					} // a removed managed child cannot revive the mirror
-				} else if lease.Provider != ch.Provider || lease.ScopeHash != credentialScope(ch) || !lease.available(db, now, model, ch.UpstreamModel(model)) {
+				} else if lease.Provider != ch.Provider || lease.ScopeHash != leaseScope(ch) || ch.inheritedCredential && key.CredentialEnc != lease.CredentialEnc || !lease.available(db, now, model, ch.UpstreamModel(model)) {
 					continue
 				} else {
 					key.CredentialEnc = lease.CredentialEnc
@@ -126,6 +133,27 @@ func (m *CredentialManager) selectForDispatch(ctx context.Context, ch *Channel, 
 		}
 	}
 	return selectCredentialFrom(ch, choices)
+}
+
+// Reconstruct the grant from primary storage, including membership and the
+// exact backing slot. A child with its own key never falls back to this path.
+func (m *CredentialManager) dispatchSource(tx *gorm.DB, ch *Channel, id uint64) (*Channel, string, error) {
+	source, enc, err := credentialSource(tx, credentialTarget(ch, id))
+	if err != nil || !ch.inheritedCredential {
+		return source, enc, err
+	}
+	if id != 0 || ch.SelectedConfigID == 0 || ch.OwnerOrgID != 0 || source.Status != 1 ||
+		source.CredentialEnc != enc || ch.CredentialEnc != enc || credentialScope(source) != ch.inheritedScope ||
+		!m.AllowsUnmanagedAccess(tx.Statement.Context, 0, ch.SelectedConfigID) {
+		return nil, "", ErrCredentialUnavailable
+	}
+	current := *source
+	HydrateChannelConfig(tx, &current, ch.SelectedConfigID)
+	if current.credentialUnavailable || !current.inheritedCredential || current.inheritedSlot != ch.inheritedSlot ||
+		credentialScope(&current) != credentialScope(ch) {
+		return nil, "", ErrCredentialUnavailable
+	}
+	return source, enc, nil
 }
 
 func ValidateDispatchCredential(ctx context.Context, db *gorm.DB, ch *Channel, orgID, credentialID uint64, model, enc string) error {
@@ -148,16 +176,16 @@ func (m *CredentialManager) validateSource(ctx context.Context, ch *Channel, org
 	if err != nil {
 		return err
 	}
-	current, credential, err := credentialSource(tx, target)
+	current, credential, err := m.dispatchSource(tx, ch, id)
 	allowDisabled := diagnostic && !managed && ch.OwnerOrgID == 0 && ch.SelectedConfigID == 0
-	if err != nil || current.Status == 0 && !allowDisabled || credentialScope(current) != credentialScope(ch) || hasCredentialLeases(tx) && conflictingAuthority(tx, target) {
+	if err != nil || current.Status == 0 && !allowDisabled || credentialScope(current) != leaseScope(ch) || hasCredentialLeases(tx) && conflictingAuthority(tx, target) {
 		return ErrCredentialUnavailable
 	}
 	if !managed {
 		if enc != credential {
 			return ErrCredentialUnavailable
 		}
-		if id == 0 && ch.SelectedConfigID == 0 && hasCredentialLeases(tx) {
+		if target.CredentialID == 0 && target.ConfigID == 0 && hasCredentialLeases(tx) {
 			var children int64
 			if tx.Model(&credentialLease{}).Where("channel_id = ? AND owner_org_id = ? AND config_id = 0", ch.ID, ch.OwnerOrgID).Count(&children).Error != nil || children > 0 {
 				return ErrCredentialUnavailable
@@ -166,7 +194,7 @@ func (m *CredentialManager) validateSource(ctx context.Context, ch *Channel, org
 		return nil
 	}
 	now, err := m.clock(tx)
-	if err != nil || current.Status != 1 || lease.ScopeHash != credentialScope(ch) || lease.Provider != ch.Provider || lease.CredentialEnc != credential || !lease.available(tx, now, model, ch.UpstreamModel(model)) {
+	if err != nil || current.Status != 1 || lease.ScopeHash != leaseScope(ch) || lease.Provider != ch.Provider || lease.CredentialEnc != credential || !lease.available(tx, now, model, ch.UpstreamModel(model)) {
 		return ErrCredentialUnavailable
 	}
 	if lease.Kind == CredentialVertex && (!vertexUsesNativeAuth(current) || !vertexUsesNativeAuth(ch) || lease.ExpiresAt <= now || lease.TokenEnc == "" || !vertexGrantMatches(ctx, lease)) {
@@ -232,7 +260,7 @@ func recordUnauthorized(db *gorm.DB, ch *Channel, target CredentialTarget, enc s
 	}
 	return db.Transaction(func(tx *gorm.DB) error {
 		c, managed, err := loadLease(tx.Clauses(clause.Locking{Strength: "UPDATE"}), target)
-		if err != nil || !managed || c.ScopeHash != credentialScope(ch) || c.State != "active" && c.State != "paused" {
+		if err != nil || !managed || c.ScopeHash != leaseScope(ch) || c.State != "active" && c.State != "paused" {
 			return err
 		}
 		if c.Kind == CredentialVertex && (response.Request == nil || !vertexGrantMatches(response.Request.Context(), c)) {
@@ -275,7 +303,7 @@ func (m *CredentialManager) record(ctx context.Context, ch *Channel, id uint64, 
 		return recordUnauthorized(tx, ch, target, enc, response)
 	}
 	c, managed, err := loadLease(tx, target)
-	if err != nil || !managed || c.State != "active" || c.ScopeHash != credentialScope(ch) {
+	if err != nil || !managed || c.State != "active" || c.ScopeHash != leaseScope(ch) {
 		return err
 	}
 	if c.Kind == CredentialVertex && (response.Request == nil || !vertexGrantMatches(response.Request.Context(), c)) {

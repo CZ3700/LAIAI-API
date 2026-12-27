@@ -142,7 +142,13 @@ func (r *Relay) checkUnrelatedGrantChanges(ctx context.Context, key *identity.AP
 	return nil
 }
 
-func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Channel, budget *retryBudget, wire *wireWriter, req *http.Request, requestID, class string) (bool, bool) {
+type attemptCredential struct {
+	id         uint64
+	model, enc string
+}
+
+func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Channel, credential attemptCredential, budget *retryBudget, wire *wireWriter, req *http.Request, requestID, class string) (bool, bool) {
+	budget.credentialDenied = false
 	lease, code := r.AcquireDispatchLease(req.Context(), ch, key.OrgID, requestID, budget.calls+1, class)
 	if code != 0 {
 		budget.status = code
@@ -165,6 +171,7 @@ func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Chan
 	*req = *req.WithContext(lease.Context)
 	permit, status, err := r.AdmitTarget(ctx, ch)
 	if err != nil || permit == nil {
+		budget.credentialDenied = status.credentialDenied
 		budget.status = http.StatusServiceUnavailable
 		if status.Remaining > 0 {
 			until := time.Now().Add(time.Duration(status.Remaining) * time.Second)
@@ -179,6 +186,15 @@ func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Chan
 		budget.status = http.StatusServiceUnavailable
 		budget.again = false
 		return false, false
+	}
+	// A local source veto is not a transport attempt. Check the built
+	// request's exact credential (including a Vertex grant) before reserving
+	// TPM, provider RPM, retry credit or emitting an upstream attempt.
+	if err := ValidateDispatchCredential(req.Context(), r.DB, ch, key.OrgID, credential.id, credential.model, credential.enc); err != nil {
+		permit.Finish(CircuitCanceled)
+		budget.status = http.StatusServiceUnavailable
+		budget.credentialDenied = true
+		return false, ctx.Err() == nil
 	}
 	if code := r.prepareTokens(ctx, budget.tokens, ch, req); code != 0 {
 		permit.Finish(CircuitCanceled)

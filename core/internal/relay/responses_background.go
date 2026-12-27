@@ -57,13 +57,9 @@ func (r *Relay) responseTarget(ctx context.Context, key *identity.APIKey, b *res
 	if err != nil || ch == nil {
 		return nil, bindingNotFound()
 	}
-	_, enc, pre, ok := r.selectProtocolCredential(ctx, env, ch, 0)
+	_, enc, credential, ok := r.selectProtocolCredential(ctx, env, ch, 0)
 	if !ok {
 		return nil, bindingNotFound()
-	}
-	credential, err := r.decryptChannelCredential(enc, pre)
-	if err != nil {
-		return nil, bindingUnavailable()
 	}
 	fwd, err := r.resolveForwardRuleForChannel(ctx, ch, b.Model, inferInboundCategory("/v1/responses"), "/v1/responses")
 	if err != nil || usesExtension(ch) || b.Forward != responseForwardScope(fwd) {
@@ -88,7 +84,7 @@ func (r *Relay) admitResponse(t *responseTarget, req *http.Request, b *retryBudg
 	if !b.prepare(ctx, wire) {
 		return nil, 503
 	}
-	if admitted, _ := r.admitAttempt(ctx, t.key, t.ch, b, wire, req, id, class); !admitted {
+	if admitted, _ := r.admitAttempt(ctx, t.key, t.ch, attemptCredential{t.binding.CredentialID, t.binding.Model, t.enc}, b, wire, req, id, class); !admitted {
 		if b.status < 400 {
 			return nil, 503
 		}
@@ -158,7 +154,7 @@ func (r *Relay) doResponseControl(t *responseTarget, req *http.Request, id strin
 	}
 	RecordCredentialResponse(req.Context(), r.DB, t.ch, t.binding.CredentialID, t.binding.Model, t.enc, resp)
 	if resp.StatusCode == 401 {
-		r.noteCredentialFailure(req.Context(), t.ch, t.binding.CredentialID, "response credential rejected")
+		r.noteCredentialFailure(req.Context(), t.ch, t.binding.CredentialID, "response credential rejected", b.circuit)
 	}
 	body := wrapCompressedBody(resp)
 	defer body.Close()
@@ -225,18 +221,13 @@ func (r *Relay) submitResponse(c *gin.Context, key *identity.APIKey, inv *invoca
 		return false
 	}
 	e := payload.protocol
-	id, enc, pre, ok := r.selectProtocolCredential(ctx, e, ch, 0)
+	id, enc, credential, ok := r.selectProtocolCredential(ctx, e, ch, 0)
 	if !ok {
 		if e.parent != nil {
 			bindingNotFound().write(c)
 		} else {
 			bindingUnavailable().write(c)
 		}
-		return false
-	}
-	credential, err := r.decryptChannelCredential(enc, pre)
-	if err != nil {
-		bindingUnavailable().write(c)
 		return false
 	}
 	fwd, err := r.resolveForwardRuleForChannel(ctx, ch, e.publicModel, inferInboundCategory(c.Request.URL.Path), c.Request.URL.Path)

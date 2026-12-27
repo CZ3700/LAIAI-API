@@ -217,7 +217,7 @@ func loadRouteIndex(db *gorm.DB, kr *crypto.Keyring) (*routeSnapshot, error) {
 			continue
 		}
 		if kr != nil && c.CredentialEnc != "" {
-			if p, err := kr.Decrypt(c.CredentialEnc); err == nil {
+			if p, err := kr.Decrypt(c.CredentialEnc); err == nil && usableCredential(p) {
 				c.plainCred = p
 			} else {
 				continue
@@ -298,7 +298,7 @@ func loadRouteIndex(db *gorm.DB, kr *crypto.Keyring) (*routeSnapshot, error) {
 			}
 			plainSubKey := ""
 			if kr != nil && row.APIKeyEnc != "" {
-				if p, err := kr.Decrypt(row.APIKeyEnc); err == nil {
+				if p, err := kr.Decrypt(row.APIKeyEnc); err == nil && usableCredential(p) {
 					plainSubKey = p
 				}
 			}
@@ -408,7 +408,7 @@ func loadRouteIndex(db *gorm.DB, kr *crypto.Keyring) (*routeSnapshot, error) {
 	for i := range snap.channels {
 		ch := &snap.channels[i]
 		ch.Credentials = credByCh[ch.ID]
-		ch.credentialUnavailable = hasCredRows[ch.ID] && len(ch.Credentials) == 0
+		ch.credentialUnavailable = len(ch.Credentials) == 0 && (hasCredRows[ch.ID] || strings.TrimSpace(ch.CredentialEnc) == "")
 		ch.hasSubRelations = hasSubRows[ch.ID]
 		ch.modelRuleMap = modelsByCh[ch.ID]
 		ch.subTargets = subTargetsByCh[ch.ID]
@@ -422,7 +422,7 @@ func loadRouteIndex(db *gorm.DB, kr *crypto.Keyring) (*routeSnapshot, error) {
 			}
 		}
 		if kr != nil && ch.CredentialEnc != "" && ch.compiled != nil {
-			if p, err := kr.Decrypt(ch.CredentialEnc); err == nil {
+			if p, err := kr.Decrypt(ch.CredentialEnc); err == nil && ch.AllowsCredentialValue(0, p) {
 				ch.compiled.plainCred = p
 			} else if len(ch.Credentials) == 0 {
 				ch.credentialUnavailable = true
@@ -592,7 +592,8 @@ func (s *routeSnapshot) isExcludedForGroup(chID uint64, orgGroup, targetGroup st
 }
 
 func hydrateSubTarget(base *Channel, sub ChannelSubTargetMeta, cand *routedCandidate) *Channel {
-	if base == nil || cand == nil || !hasTargetIdentity(base, sub) {
+	slot, ok := targetCredentialSlot(base, sub)
+	if !ok || cand == nil {
 		return nil
 	}
 	clone := *base
@@ -601,9 +602,7 @@ func hydrateSubTarget(base *Channel, sub ChannelSubTargetMeta, cand *routedCandi
 	if sub.BaseURL != "" {
 		clone.BaseURL = sub.BaseURL
 	}
-	if sub.ProviderType != "" {
-		clone.Provider = mapCompatProviderToRelay(sub.ProviderType)
-	}
+	clone.Provider = targetProvider(base, sub)
 	if sub.Rate.IsPositive() {
 		clone.UpstreamCostRatio = sub.Rate
 	}
@@ -634,12 +633,7 @@ func hydrateSubTarget(base *Channel, sub ChannelSubTargetMeta, cand *routedCandi
 			clone.compile()
 		}
 	}
-	if sub.APIKeyEnc == "" && base.compiled != nil {
-		cc := *clone.compiled
-		cc.plainCred = base.compiled.plainCred
-		clone.compiled = &cc
-	}
-	clone.bindSubCredential(sub)
+	clone.bindSubCredential(base, sub, slot)
 	return &clone
 }
 
@@ -705,8 +699,8 @@ func MarkAttemptFailed(ch *Channel, exclude, failedSubs map[uint64]bool) {
 	if ch == nil {
 		return
 	}
-	if ch.SelectedConfigID != 0 && failedSubs != nil {
-		failedSubs[ch.SelectedConfigID] = true
+	if id := finalConfigID(ch); id != 0 && failedSubs != nil {
+		failedSubs[id] = true
 		for _, sub := range ch.subTargets {
 			if !failedSubs[sub.ConfigID] {
 				return
@@ -831,7 +825,7 @@ func (s *routeSnapshot) eligibleCandidates(
 			continue
 		}
 		if usable := staticCandidate(cand, pref); usable != nil {
-			if len(usable.ch.subTargets) > 0 && len(failedSubs) > 0 && candidateForAttempt(usable, pref, failedSubs, nil) == nil {
+			if len(failedSubs) > 0 && candidateForAttempt(usable, pref, failedSubs, nil) == nil {
 				continue
 			}
 			out = append(out, usable)
@@ -931,6 +925,12 @@ func HydrateChannelConfig(db *gorm.DB, ch *Channel, configID uint64) {
 		Select("cfg.provider_type, cfg.base_url, cfg.api_key_enc, cfg.rate, sub.rpm_limit, sub.model_mapping_json").
 		Joins("JOIN channel_sub_targets AS sub ON sub.config_id = cfg.id").
 		Where("cfg.id = ? AND sub.channel_id=? AND cfg.status=1 AND sub.status=1", configID, ch.ID).Take(&cfg).Error
+	if err == nil && cfg.APIKeyEnc == "" {
+		// Historical tasks and live source checks load an uncompiled parent.
+		// Include disabled rows to distinguish an empty pool from a legacy key.
+		ch.compile()
+		err = db.Where("channel_id = ?", ch.ID).Find(&ch.Credentials).Error
+	}
 	if err == nil {
 		sub := ChannelSubTargetMeta{ChannelID: ch.ID, ConfigID: configID, ProviderType: cfg.ProviderType, BaseURL: cfg.BaseURL, APIKeyEnc: cfg.APIKeyEnc, Rate: cfg.Rate, RPMLimit: cfg.RPMLimit, ModelMappingJSON: cfg.ModelMappingJSON}
 		if copy := hydrateSubTarget(ch, sub, &routedCandidate{ch: ch, groupName: ch.SelectedGroup}); copy != nil {

@@ -431,13 +431,6 @@ func (r *Relay) syncAutoDisabled(disabledIDs []uint64) {
 	})
 }
 
-func (r *Relay) decryptChannelCredential(credEnc, prePlain string) (string, error) {
-	if prePlain != "" {
-		return prePlain, nil
-	}
-	return r.Keyring.Decrypt(credEnc)
-}
-
 // 健康分 EWMA 参数（M2 收尾）：α 越大越灵敏；floor 保证不健康渠道不被硬排除。
 const (
 	healthEWMAAlpha = 0.3
@@ -1573,12 +1566,12 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			defer extension.Close()
 		}
 		// 选 key（0034 Multi-key）：按渠道模式从启用 key 挑一个（优先用快照预解密凭证）；无 key → 换渠道。
-		credEnc, prePlain, credOK := "", "", false
+		credEnc, credential, credOK := "", "", false
 		var pin uint64
 		if extension != nil && extension.pinned {
 			pin = extension.ref.CredentialID
 		}
-		credID, credEnc, prePlain, credOK = r.selectProtocolCredential(origReqCtx, payload.protocol, ch, pin)
+		credID, credEnc, credential, credOK = r.selectProtocolCredential(origReqCtx, payload.protocol, ch, pin)
 		if !credOK && extension != nil && extension.pinned {
 			r.release(hold.ID)
 			finish(invocation.StatusNoChannel, http.StatusServiceUnavailable, "adapter credential unavailable")
@@ -1594,7 +1587,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			activeSlotRelease()
 			activeSlotRelease = func() {}
 			r.Log.Error("channel has no usable credential", "channel", ch.ID)
-			cursor.fail(ch, 0, false)
+			cursor.fail(ch, credID, true)
 			lastStatus = http.StatusServiceUnavailable
 			continue
 		}
@@ -1608,15 +1601,6 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 		payload.protocol.targetProfile = payload.protocol.decisions[endpointOf(ch)].profile
 		payload.protocol.target = newResponseBinding(payload.protocol, ch, payload.protocol.targetProfile, credID, credEnc)
-		credential, err := r.decryptChannelCredential(credEnc, prePlain)
-		if err != nil {
-			activeSlotRelease()
-			activeSlotRelease = func() {}
-			r.Log.Error("channel credential decrypt failed", "channel", ch.ID, "cred", credID, "err", err)
-			cursor.fail(ch, 0, false)
-			lastStatus = http.StatusServiceUnavailable
-			continue // 我方配置错误（知识库 channel: 前缀类）→ 换渠道
-		}
 		// 模型映射（0009）：channel_models/model_mapping > model_rule_bindings.model_alias > 原名；
 		// 每次 attempt 按当前渠道覆盖写，计费/记录/对外响应仍用对外名（inv.Model / price 已定）。
 		upModel := r.ResolveUpstreamModel(ch, model)
@@ -1731,7 +1715,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		if extension != nil {
 			budget.adapterModelPool = adapterModelPool(upReq, ch, credID, upModel)
 		}
-		allowed, skip := r.admitAttempt(origReqCtx, key, ch, budget, wire, upReq, inv.RequestID, class)
+		allowed, skip := r.admitAttempt(origReqCtx, key, ch, attemptCredential{credID, model, credEnc}, budget, wire, upReq, inv.RequestID, class)
 		if !allowed {
 			if upReq.Body != nil {
 				_ = upReq.Body.Close()
@@ -1743,7 +1727,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			activeSlotRelease = func() {}
 			lastStatus = budget.status
 			if skip {
-				cursor.fail(ch, credID, budget.adapterModelDenied && extension != nil && !extension.pinned)
+				cursor.fail(ch, credID, (budget.credentialDenied || budget.adapterModelDenied) && (extension == nil || !extension.pinned))
 				continue
 			}
 			break
@@ -1755,14 +1739,10 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		var sent bool
 		tokens.uncertain = true
 		if socket := payload.protocol.ws; socket != nil {
-			if err = ValidateDispatchCredential(upReq.Context(), r.DB, ch, key.OrgID, credID, model, credEnc); err == nil {
-				sent = true
-				resp, err = socket.exchange(payload.protocol, ch, upReq)
-			} else if upReq.Body != nil {
-				_ = upReq.Body.Close()
-			}
+			sent = true
+			resp, err = socket.exchange(payload.protocol, ch, upReq)
 		} else {
-			resp, sent, err = r.sendChatRequest(ch, extension, key.OrgID, credID, model, credEnc, upReq)
+			resp, sent, err = r.sendChatRequest(ch, extension, credID, upReq)
 		}
 		RecordCredentialResponse(origReqCtx, r.DB, ch, credID, model, credEnc, resp)
 		if err != nil || resp != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
@@ -1852,7 +1832,6 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 		errBody, truncated := readRejection(resp, cancelRejection)
 		activeCancelNonStream = func() {}
-		budget.circuit.Rejected(resp.StatusCode)
 		if resp.StatusCode == 404 {
 			r.markModelForProbe(origReqCtx, ch, model)
 		}
@@ -1863,7 +1842,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 		budget.reject(origReqCtx, r, resp, inv.UpstreamErrorCode, disp, effects)
 		budget.trace.fail(true, resp.StatusCode, false, budget.eligible(origReqCtx, wire, 0))
-		if healthPenalty(disp, resp.StatusCode) {
+		if healthPenalty(disp, resp.StatusCode) && !(disp.DisableChannel && ch.SelectedConfigID != 0) {
 			r.observe(ch.ID, false) // 健康分：仅渠道整体可靠性失败（5xx/429/硬故障）；渠道特有 4xx 不计
 		}
 		if disp.DisableChannel || resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
@@ -1874,8 +1853,9 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		r.Log.Warn("upstream error", "channel", ch.ID, "attempt", attempt, "status", resp.StatusCode,
 			"disable", disp.DisableChannel, "retryable", disp.Retryable, "reason", disp.Reason)
 		if disp.DisableChannel {
-			r.noteCredentialFailure(origReqCtx, ch, credID, disp.Reason)
+			r.noteCredentialFailure(origReqCtx, ch, credID, disp.Reason, budget.circuit)
 		}
+		budget.circuit.Rejected(resp.StatusCode)
 		lastStatus = budget.status
 		resp = nil
 		if origReqCtx.Err() != nil {

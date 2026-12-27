@@ -178,7 +178,10 @@ func (r *Relay) selectProtocolCredential(ctx context.Context, e *protocolEnvelop
 		return r.dispatchCredential(ctx, ch, e.orgID, pin, e.publicModel)
 	}
 	id, enc, ok := r.boundCredential(ctx, ch, e.orgID, e.parent.CredentialID, e.publicModel)
-	return id, enc, "", ok && e.parent.matches(ch, e.decisions[endpointOf(ch)].profile, id, enc)
+	if !ok || !e.parent.matches(ch, e.decisions[endpointOf(ch)].profile, id, enc) {
+		return 0, "", "", false
+	}
+	return r.resolveCredential(ch, id, enc)
 }
 
 func (r *Relay) planContinuation(ctx context.Context, key *identity.APIKey, e *protocolEnvelope, model string) *protocolProblem {

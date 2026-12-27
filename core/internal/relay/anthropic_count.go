@@ -175,13 +175,8 @@ func (r *Relay) handleNativeCount(c *gin.Context, op RelayMode, model string) {
 		protocolIngressError(c, 503, "counter forwarding is not supported")
 		return
 	}
-	credID, enc, pre, ok := r.selectProtocolCredential(ctx, e, ch, 0)
+	credID, enc, cred, ok := r.selectProtocolCredential(ctx, e, ch, 0)
 	if !ok {
-		protocolIngressError(c, 503, "counter unavailable")
-		return
-	}
-	cred, err := r.decryptChannelCredential(enc, pre)
-	if err != nil {
 		protocolIngressError(c, 503, "counter unavailable")
 		return
 	}
@@ -195,7 +190,7 @@ func (r *Relay) handleNativeCount(c *gin.Context, op RelayMode, model string) {
 	wire := trackWire(c)
 	defer wire.idle()
 	b.start(ctx, 15*time.Second, 1)
-	if allowed, _ := r.admitAttempt(ctx, key, ch, &b, wire, req, id, "interactive"); !allowed {
+	if allowed, _ := r.admitAttempt(ctx, key, ch, attemptCredential{credID, model, enc}, &b, wire, req, id, "interactive"); !allowed {
 		status := b.status
 		if status < 400 {
 			status = 503
@@ -206,10 +201,6 @@ func (r *Relay) handleNativeCount(c *gin.Context, op RelayMode, model string) {
 	defer b.finishTrace()
 	defer b.lease.Close()
 	defer b.circuit.Finish(CircuitCanceled)
-	if ValidateDispatchCredential(req.Context(), r.DB, ch, key.OrgID, credID, model, enc) != nil {
-		protocolIngressError(c, 503, "counter unavailable")
-		return
-	}
 	inv := entry.inv
 	inv.ChannelID, inv.ChannelConfigID, inv.Provider, inv.Attempts = ch.ID, ch.SelectedConfigID, ch.Provider, 1
 	defer func() {
@@ -237,6 +228,9 @@ func (r *Relay) handleNativeCount(c *gin.Context, op RelayMode, model string) {
 	RecordCredentialResponse(ctx, r.DB, ch, credID, model, enc, resp)
 	if resp.StatusCode != 200 {
 		b.trace.fail(true, resp.StatusCode, false, false)
+		if resp.StatusCode == http.StatusUnauthorized && ch.SelectedConfigID != 0 {
+			r.noteCredentialFailure(ctx, ch, credID, "counter credential rejected", b.circuit)
+		}
 		b.circuit.Rejected(resp.StatusCode)
 		code := 502
 		if resp.StatusCode == 400 || resp.StatusCode == 429 {

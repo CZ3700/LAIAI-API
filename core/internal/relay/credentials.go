@@ -178,15 +178,37 @@ func (r *Relay) dispatchCredential(ctx context.Context, ch *Channel, orgID, pin 
 	if !ok {
 		return 0, "", "", false
 	}
+	return r.resolveCredential(ch, id, enc)
+}
+
+// Normal dispatch, continuations and diagnostics all receive an already
+// validated plaintext. Retain only the failed slot ID on a local veto so a
+// multi-key cursor can still select an independent account.
+func (r *Relay) resolveCredential(ch *Channel, id uint64, enc string) (uint64, string, string, bool) {
+	var plain string
 	if id == 0 && ch.compiled != nil && enc == ch.CredentialEnc {
-		return id, enc, ch.compiled.plainCred, true
-	}
-	for _, key := range ch.Credentials {
-		if id == key.ID && enc == key.CredentialEnc {
-			return id, enc, key.plainCred, true
+		plain = ch.compiled.plainCred
+	} else if id != 0 {
+		for _, key := range ch.Credentials {
+			if id == key.ID && enc == key.CredentialEnc {
+				plain = key.plainCred
+				break
+			}
 		}
 	}
-	return id, enc, "", true
+	if plain == "" {
+		if r.Keyring == nil || enc == "" {
+			return id, "", "", false
+		}
+		var err error
+		if plain, err = r.Keyring.Decrypt(enc); err != nil {
+			return id, "", "", false
+		}
+	}
+	if !ch.AllowsCredentialValue(id, plain) {
+		return id, "", "", false
+	}
+	return id, enc, plain, true
 }
 
 // ---- key 级失败计数与自动禁用（对齐 channel auto-disable 的开关+阈值）----
@@ -194,8 +216,16 @@ func (r *Relay) dispatchCredential(ctx context.Context, ch *Channel, orgID, pin 
 // The managed lease has already handled this response with version and
 // scope checks. A second, legacy auto-disable would also disable a rotated
 // replacement, or even its whole channel.
-func (r *Relay) noteCredentialFailure(ctx context.Context, ch *Channel, id uint64, reason string) {
+func (r *Relay) noteCredentialFailure(ctx context.Context, ch *Channel, id uint64, reason string, permit *CircuitPermit) {
 	if _, managed, err := loadLease(r.DB.WithContext(ctx), credentialTarget(ch, id)); err != nil || managed {
+		return
+	}
+	if ch.SelectedConfigID != 0 {
+		// Slot 0 here belongs to the chosen sub-target, never the parent.
+		// Keep both the operator suggestion and legacy auto-disable scoped.
+		if enabled, threshold := r.autoDisablePolicy(); enabled && permit != nil {
+			permit.credential.finish(CircuitFailure, threshold)
+		}
 		return
 	}
 	r.noteSuggestDisable(ch.ID, reason)
