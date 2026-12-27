@@ -10,27 +10,27 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// Version-one cascades have no run revision. Use the original metadata as a
-// compare-and-swap token so a late draft cannot erase another worker's intent.
-func activeLegacyCascade(db *gorm.DB, t *Task) *gorm.DB {
+// Version-one tasks have no run revision. Use the original metadata as a
+// compare-and-swap token so a late response cannot erase another worker's intent.
+func activeLegacyTask(db *gorm.DB, t *Task) *gorm.DB {
 	return db.Model(&Task{}).Where("id=? AND task_id=? AND upstream_task_id=? AND status IN ?", t.ID, t.TaskID, t.UpstreamTaskID, []string{StatusQueued, StatusRunning})
 }
 
-func saveLegacyCascade(db *gorm.DB, t *Task, meta *taskRequestMeta) error {
+func saveLegacyTaskMeta(db *gorm.DB, t *Task, meta *taskRequestMeta) error {
 	raw, err := json.Marshal(meta)
 	if err != nil {
 		return err
 	}
-	err = requireChange(activeLegacyCascade(db, t).Where("request_meta_json=?", t.RequestMetaJSON).Update("request_meta_json", string(raw)))
+	err = requireChange(activeLegacyTask(db, t).Where("request_meta_json=?", t.RequestMetaJSON).Update("request_meta_json", string(raw)))
 	if err == nil {
 		t.RequestMetaJSON = string(raw)
 	}
 	return err
 }
 
-func lockLegacyCascade(tx *gorm.DB, t *Task) (*Task, error) {
+func lockLegacyTask(tx *gorm.DB, t *Task) (*Task, error) {
 	var current Task
-	err := activeLegacyCascade(tx, t).Clauses(clause.Locking{Strength: "UPDATE"}).Take(&current).Error
+	err := activeLegacyTask(tx, t).Clauses(clause.Locking{Strength: "UPDATE"}).Take(&current).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, errStaleRun
 	}
@@ -42,7 +42,7 @@ func lockLegacyCascade(tx *gorm.DB, t *Task) (*Task, error) {
 func (s *Service) markLegacyCascadeCancel(ctx context.Context, t *Task) (bool, error) {
 	var active bool
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		current, err := lockLegacyCascade(tx, t)
+		current, err := lockLegacyTask(tx, t)
 		if err != nil {
 			return err
 		}
@@ -54,7 +54,7 @@ func (s *Service) markLegacyCascadeCancel(ctx context.Context, t *Task) (bool, e
 		active = cm.Stage == 2
 		if !cm.S2CancelPending {
 			cm.S2CancelPending = true
-			if err := saveLegacyCascade(tx, current, meta); err != nil {
+			if err := saveLegacyTaskMeta(tx, current, meta); err != nil {
 				return err
 			}
 		}
@@ -79,7 +79,7 @@ func (s *Service) rejectLegacyEnhancement(t *Task, dispatch string, retry bool) 
 	var terminal *Task
 	var rejected *cascadeTaskMeta
 	err := s.DB.Transaction(func(tx *gorm.DB) error {
-		current, err := lockLegacyCascade(tx, t)
+		current, err := lockLegacyTask(tx, t)
 		if err != nil {
 			return err
 		}
@@ -96,7 +96,7 @@ func (s *Service) rejectLegacyEnhancement(t *Task, dispatch string, retry bool) 
 			cm.S2Declined = true
 			terminal, rejected = current, cm
 		}
-		return saveLegacyCascade(tx, current, meta)
+		return saveLegacyTaskMeta(tx, current, meta)
 	})
 	if err != nil {
 		if !errors.Is(err, errStaleRun) {
@@ -165,7 +165,7 @@ func (s *Service) bindLegacyEnhancement(ctx context.Context, t *Task, meta *task
 	var observed *taskRequestMeta
 	var pending, conflict bool
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		row, err := lockLegacyCascade(tx, t)
+		row, err := lockLegacyTask(tx, t)
 		if err != nil {
 			return err
 		}
@@ -203,7 +203,7 @@ func (s *Service) bindLegacyEnhancement(ctx context.Context, t *Task, meta *task
 		err = tx.Transaction(func(inner *gorm.DB) error { return s.claimRemote(inner, row, key) })
 		if errors.Is(err, errRemoteConflict) {
 			fresh.ConflictHash = digest(id)
-			if err := saveLegacyCascade(tx, row, fresh); err != nil {
+			if err := saveLegacyTaskMeta(tx, row, fresh); err != nil {
 				return err
 			}
 			saved, observed, conflict = row, fresh, true
@@ -216,7 +216,7 @@ func (s *Service) bindLegacyEnhancement(ctx context.Context, t *Task, meta *task
 			cm.S2DispatchID = randHex(16)
 		}
 		cm.S2TaskID = id
-		if err := tx.Transaction(func(inner *gorm.DB) error { return saveLegacyCascade(inner, row, fresh) }); err != nil {
+		if err := tx.Transaction(func(inner *gorm.DB) error { return saveLegacyTaskMeta(inner, row, fresh) }); err != nil {
 			pending = true
 			return nil
 		}
@@ -249,5 +249,5 @@ func (s *Service) startLegacyEnhancement(ctx context.Context, t *Task, meta *tas
 	}
 	cm.Stage, cm.S2DispatchID, cm.S2SubmittedAt = 2, randHex(16), s.Now().Unix()
 	cm.S2ChannelID, cm.S2ConfigID, cm.S2CredentialID, cm.S2Provider = ch.ID, ch.SelectedConfigID, credID, ch.Provider
-	return saveLegacyCascade(s.DB.WithContext(ctx), t, meta)
+	return saveLegacyTaskMeta(s.DB.WithContext(ctx), t, meta)
 }

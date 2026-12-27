@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"strconv"
@@ -117,7 +116,7 @@ func (klingV3Task) SubmitRequestWithForward(
 }
 
 func (klingV3Task) ParseSubmit(resp *http.Response) (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readCreateReceipt(resp)
 	if err != nil {
 		return "", err
 	}
@@ -190,7 +189,7 @@ func (a klingV3Task) ParseQuery(resp *http.Response) (QueryResult, error) {
 }
 
 func (klingV3Task) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readQueryReceipt(resp, remote)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -198,8 +197,11 @@ func (klingV3Task) ParseQueryFor(resp *http.Response, remote string) (QueryResul
 		return QueryResult{}, fmt.Errorf("kling_video: query status %d", resp.StatusCode)
 	}
 	var root map[string]any
-	if err := json.Unmarshal(raw, &root); err != nil {
-		return QueryResult{}, fmt.Errorf("kling_video: query parse: %w", err)
+	// Preserve integer output IDs until the batch envelope has been selected.
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if !json.Valid(raw) || decoder.Decode(&root) != nil {
+		return QueryResult{}, fmt.Errorf("kling_video: invalid query response")
 	}
 
 	item := root
@@ -247,17 +249,24 @@ func (klingV3Task) ParseQueryFor(resp *http.Response, remote string) (QueryResul
 			tr, _ := item["task_result"].(map[string]any)
 			videos, _ = tr["videos"].([]any)
 		}
+		outputs := make([]videoOutput, 0, len(videos))
 		for _, v := range videos {
 			fields, _ := v.(map[string]any)
-			out.addArtifact("video", strField(fields, "url"), fields["duration"])
+			id, err := json.Marshal(fields["id"])
+			if err != nil {
+				return QueryResult{}, errRemoteConflict
+			}
+			duration := fields["duration"]
+			if n, ok := duration.(json.Number); ok {
+				duration = n.String()
+			}
+			outputs = append(outputs, videoOutput{
+				ID: id, URL: strField(fields, "url"), Duration: duration, Resolution: strField(fields, "resolution"),
+				CoverURL: strField(fields, "cover_url"), LastFrameURL: strField(fields, "last_frame_url"),
+			})
 		}
-		for i, v := range videos {
-			fields, _ := v.(map[string]any)
-			out.addSecondary("cover", strField(fields, "cover_url"), i+1)
-		}
-		for i, v := range videos {
-			fields, _ := v.(map[string]any)
-			out.addSecondary("last_frame", strField(fields, "last_frame_url"), i+1)
+		if err := out.addVideoOutputs(outputs); err != nil {
+			return QueryResult{}, err
 		}
 		if fStr := strField(item, "final_unit_deduction"); fStr != "" {
 			if f, err := strconv.ParseFloat(fStr, 64); err == nil && f > 0 {
@@ -336,7 +345,7 @@ func (minimaxV2Task) SubmitRequestWithForward(
 }
 
 func (minimaxV2Task) ParseSubmit(resp *http.Response) (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readCreateReceipt(resp)
 	if err != nil {
 		return "", err
 	}
@@ -407,7 +416,7 @@ func (a minimaxV2Task) ParseQuery(resp *http.Response) (QueryResult, error) {
 }
 
 func (minimaxV2Task) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readQueryReceipt(resp, remote)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -559,7 +568,7 @@ func (jimengVideoTask) SubmitRequestWithForward(
 }
 
 func (jimengVideoTask) ParseSubmit(resp *http.Response) (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readCreateReceipt(resp)
 	if err != nil {
 		return "", err
 	}
@@ -650,7 +659,10 @@ func (a jimengVideoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 }
 
 func (jimengVideoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	// The request key routes the poll locally. The provider echoes only
+	// the task_id sent by QueryRequestWithForward.
+	_, remote = decodeJimengTaskID(remote)
+	raw, err := readQueryReceipt(resp, remote)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -750,7 +762,7 @@ func (tencentVodVideoTask) SubmitRequestWithForward(
 }
 
 func (tencentVodVideoTask) ParseSubmit(resp *http.Response) (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, _, err := readTaskReceipt(resp, 1<<20)
 	if err != nil {
 		return "", err
 	}
@@ -828,7 +840,7 @@ func (a tencentVodVideoTask) ParseQuery(resp *http.Response) (QueryResult, error
 }
 
 func (tencentVodVideoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, _, err := readTaskReceipt(resp, 1<<20)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -956,7 +968,7 @@ func (volcMediaEnhanceTask) SubmitRequestWithForward(
 }
 
 func (volcMediaEnhanceTask) ParseSubmit(resp *http.Response) (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readCreateReceipt(resp)
 	if err != nil {
 		return "", err
 	}
@@ -1016,7 +1028,7 @@ func (a volcMediaEnhanceTask) ParseQuery(resp *http.Response) (QueryResult, erro
 }
 
 func (volcMediaEnhanceTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readQueryReceipt(resp, remote)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -1168,7 +1180,7 @@ func (a openaiVideoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 }
 
 func (openaiVideoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readQueryReceipt(resp, remote)
 	if err != nil {
 		return QueryResult{}, err
 	}

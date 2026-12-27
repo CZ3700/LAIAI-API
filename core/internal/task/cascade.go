@@ -56,9 +56,12 @@ type cascadeTaskMeta struct {
 
 // taskRequestMeta 封装 tasks.request_meta_json 的完整内部状态（向后兼容旧平铺 KV 字段）。
 type taskRequestMeta struct {
+	BillingVersion        int              `json:"billing_snapshot_version,omitempty"`
 	CreatedWithKey        bool             `json:"created_with_key,omitempty"`
 	RequestHash           string           `json:"request_hash,omitempty"`
 	AccountScope          string           `json:"account_scope,omitempty"`
+	LegacyRouteEnc        string           `json:"legacy_route_enc,omitempty"`
+	RejectedSubmissionID  *string          `json:"rejected_submission_id,omitempty"`
 	ConflictHash          string           `json:"conflict_hash,omitempty"`
 	DurationSource        string           `json:"duration_source,omitempty"`
 	AdapterVersion        string           `json:"adapter_version,omitempty"`
@@ -82,6 +85,7 @@ type taskRequestMeta struct {
 	CameraFixed           *bool            `json:"camera_fixed,omitempty"`
 	ReturnLastFrame       bool             `json:"return_last_frame,omitempty"`
 	ClientCallbackURL     string           `json:"client_callback_url,omitempty"`
+	CancelPending         bool             `json:"cancel_pending,omitempty"`
 	AwaitingCallbackBind  bool             `json:"awaiting_callback_bind,omitempty"`
 	SubmitAmbiguousReason string           `json:"submit_ambiguous_reason,omitempty"`
 	CallbackBoundAt       int64            `json:"callback_bound_at,omitempty"`
@@ -390,6 +394,7 @@ func (s *Service) resolveDraftTaskPinning(ctx context.Context, in SubmitInput) (
 		_ = json.Unmarshal([]byte(src.FeaturesJSON), &srcFeat)
 	}
 	out := in
+	out.parent = src
 	out.PinChannelID = src.ChannelID
 	out.PinChannelConfigID = src.ChannelConfigID
 	out.PinCredentialID = src.CredentialID
@@ -695,7 +700,7 @@ func (s *Service) pollCascadeTask(
 					Updates(map[string]any{"status": StatusRunning, "started_at": now}).Error
 				t.Status = StatusRunning
 			}
-			if err := saveLegacyCascade(s.DB.WithContext(ctx), t, meta); err != nil {
+			if err := saveLegacyTaskMeta(s.DB.WithContext(ctx), t, meta); err != nil {
 				return
 			}
 			s.submitCascadeStage2(ctx, t, meta)

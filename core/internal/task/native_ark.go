@@ -60,28 +60,6 @@ func (s *Service) resolveTaskBillingRuleForChannel(ctx context.Context, ch *rela
 	return b, baseRule
 }
 
-func (s *Service) resolveTaskBillingRuleForSettle(ctx context.Context, model, snappedPID string) (*pricing.ModelRuleBinding, *pricing.BillingRule) {
-	b, baseRule := s.resolveTaskBillingRule(ctx, model)
-	pid := strings.TrimSpace(snappedPID)
-	if pid == "" {
-		return b, baseRule
-	}
-	if baseRule != nil && baseRule.PID == pid {
-		return b, baseRule
-	}
-	overRule, err := pricing.ResolveBillingRuleByPIDContext(ctx, s.DB, pid)
-	if err != nil {
-		if !isMissingRuleTable(err) && s.Log != nil {
-			s.Log.Warn("task snapped billing rule lookup failed", "model", model, "pid", pid)
-		}
-		return b, baseRule
-	}
-	if overRule != nil {
-		return b, overRule
-	}
-	return b, baseRule
-}
-
 func (s *Service) resolveTaskForward(ctx context.Context, model, reqPath string) *forward.ResolvedForward {
 	if s.Forward == nil || model == "" {
 		return nil

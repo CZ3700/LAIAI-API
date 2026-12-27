@@ -438,34 +438,78 @@ func extractJSONString(m map[string]any, key string) string {
 }
 
 func extractCallbackUpstreamID(body map[string]any) string {
-	if s := cmp.Or(extractJSONString(body, "id"), extractJSONString(body, "task_id")); s != "" {
-		return s
-	}
-	if taskObj, ok := body["task"].(map[string]any); ok {
-		if s := cmp.Or(extractJSONString(taskObj, "id"), extractJSONString(taskObj, "task_id")); s != "" {
-			return s
-		}
-	}
-	switch data := body["data"].(type) {
-	case map[string]any:
-		if s := cmp.Or(extractJSONString(data, "task_id"), extractJSONString(data, "id")); s != "" {
-			return s
-		}
-	case []any:
-		if len(data) > 0 {
-			if item, ok := data[0].(map[string]any); ok {
-				if s := cmp.Or(extractJSONString(item, "id"), extractJSONString(item, "task_id")); s != "" {
-					return s
-				}
+	id, _ := receiptTaskID(body, "")
+	return id
+}
+
+// Validate every alias consumed by the adapters before reserving an upstream
+// identity, deduplicating an event or acting on a DELETE acknowledgement.
+// Product IDs in creations, outputs and media clips are not task identities.
+func receiptTaskID(body map[string]any, provider string) (string, bool) {
+	return checkReceiptID(body, provider, false)
+}
+
+func checkReceiptID(body map[string]any, provider string, allowEmpty bool) (string, bool) {
+	for key := range body {
+		switch strings.ToLower(key) {
+		case "task", "data", "output":
+			if key != strings.ToLower(key) {
+				return "", false
 			}
 		}
 	}
-	if outObj, ok := body["output"].(map[string]any); ok {
-		if s := extractJSONString(outObj, "task_id"); s != "" {
-			return s
+	var id string
+	add := func(obj map[string]any, output bool) bool {
+		for key, value := range obj {
+			field := strings.ToLower(key)
+			if field != "task_id" && (field != "id" || output) {
+				continue
+			}
+			alias, ok := value.(string)
+			if allowEmpty && ok && key == field && alias == "" {
+				continue
+			}
+			if !ok || key != field || !validRemoteID(alias) || strings.TrimSpace(alias) != alias || id != "" && alias != id {
+				return false
+			}
+			id = alias
+		}
+		return true
+	}
+	taskObj, _ := body["task"].(map[string]any)
+	output, _ := body["output"].(map[string]any)
+	if !add(body, false) || !add(taskObj, false) || !add(output, true) {
+		return "", false
+	}
+	switch data := body["data"].(type) {
+	case map[string]any:
+		if !add(data, false) {
+			return "", false
+		}
+	case []any:
+		// A flat Suno event wraps media clips in data. For a task batch we
+		// only accept a single item without an explicit envelope identity.
+		if provider == "suno" && extractJSONString(body, "status") != "" {
+			break
+		}
+		if id == "" && len(data) > 1 {
+			return "", false
+		}
+		if len(data) == 1 {
+			row, _ := data[0].(map[string]any)
+			if !add(row, false) {
+				return "", false
+			}
 		}
 	}
-	return ""
+	return id, true
+}
+
+func parseCallbackResult(ad Adaptor, raw []byte, remote string) (QueryResult, error) {
+	return parseTaskQuery(ad, &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(bytes.NewReader(raw)),
+	}, remote)
 }
 
 func upstreamTaskIDMatches(stored, reported string) bool {
@@ -516,13 +560,13 @@ func (s *Service) HandleVendorCallback(c *gin.Context) {
 		return
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, maxVendorCallbackBodySize))
-	if err != nil {
+	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, maxVendorCallbackBodySize+1))
+	if err != nil || len(raw) > maxVendorCallbackBodySize {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to read callback body"})
 		return
 	}
-	var body map[string]any
-	if err := json.Unmarshal(raw, &body); err != nil || body == nil {
+	body, err := decodeTaskObject(raw)
+	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid json callback payload"})
 		return
 	}
@@ -571,7 +615,11 @@ func (s *Service) HandleVendorCallback(c *gin.Context) {
 		taskErr(c, http.StatusBadRequest, "invalid upstream task id")
 		return
 	}
-	upstreamID := extractCallbackUpstreamID(body)
+	upstreamID, valid := receiptTaskID(body, t.Provider)
+	if !valid {
+		taskErr(c, http.StatusBadRequest, "invalid upstream task id")
+		return
+	}
 	if t.UpstreamTaskID == "" {
 		upstreamID = callbackTaskID(meta, upstreamID)
 		if t.Status == StatusSucceeded || t.Status == StatusFailed || t.Status == StatusCancelled {
@@ -602,19 +650,6 @@ func (s *Service) HandleVendorCallback(c *gin.Context) {
 				}
 			}
 		}
-		if err := s.bindLegacy(c.Request.Context(), &t, upstreamID, t.BillingDetail, true); err != nil {
-			switch {
-			case errors.Is(err, errRemoteConflict):
-				c.JSON(http.StatusConflict, gin.H{"error": errRemoteConflict.Error()})
-			case errors.Is(err, errStaleRun):
-				c.JSON(http.StatusOK, gin.H{"status": "ok"})
-			default:
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to bind upstream task id"})
-			}
-			return
-		}
-		meta = parseTaskRequestMeta(t.RequestMetaJSON)
-
 	} else {
 		if upstreamID != "" && !upstreamTaskIDMatches(t.UpstreamTaskID, upstreamID) {
 			c.JSON(http.StatusForbidden, gin.H{"error": "upstream task id mismatch"})
@@ -639,13 +674,6 @@ func (s *Service) HandleVendorCallback(c *gin.Context) {
 				}
 			}
 		}
-	}
-
-	// Cascade stage-1 callbacks only wake the poller; client receives final stage-2 result on completion.
-	if meta.Cascade != nil && !meta.Cascade.SkipS2 {
-		s.Wake()
-		c.JSON(http.StatusOK, gin.H{"status": "ok"})
-		return
 	}
 
 	if t.Status == StatusSucceeded || t.Status == StatusFailed || t.Status == StatusCancelled {
@@ -677,22 +705,42 @@ func (s *Service) HandleVendorCallback(c *gin.Context) {
 			fwd = forward.InferVideoForwardFromBaseURL(ch.BaseURL)
 		}
 	}
-	if !s.acceptsNativeTask(c.Request.Context(), t.OrgID, t.APIKeyID, t.TaskID) {
-		s.Wake()
-		c.JSON(http.StatusOK, gin.H{"status": "ok"})
-		return
-	}
 	ad, aerr := adaptorForTask(t.Provider, fwd)
-	if aerr != nil {
+	if aerr != nil || !s.acceptsNativeTask(c.Request.Context(), t.OrgID, t.APIKeyID, t.TaskID) {
+		if t.UpstreamTaskID == "" {
+			denyUnavailable(c)
+			return
+		}
 		s.Wake()
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 		return
 	}
-	res, perr := parseTaskQuery(ad, &http.Response{
-		StatusCode: http.StatusOK,
-		Body:       io.NopCloser(bytes.NewReader(raw)),
-	}, t.UpstreamTaskID)
+	res, perr := parseCallbackResult(ad, raw, cmp.Or(t.UpstreamTaskID, upstreamID))
 	if perr != nil {
+		if t.UpstreamTaskID == "" {
+			taskErr(c, http.StatusBadRequest, "unrecognized callback")
+			return
+		}
+		s.Wake()
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+		return
+	}
+	if t.UpstreamTaskID == "" {
+		if err := s.bindLegacy(c.Request.Context(), &t, upstreamID, t.BillingDetail, true); err != nil {
+			switch {
+			case errors.Is(err, errRemoteConflict):
+				c.JSON(http.StatusConflict, gin.H{"error": errRemoteConflict.Error()})
+			case errors.Is(err, errStaleRun):
+				c.JSON(http.StatusOK, gin.H{"status": "ok"})
+			default:
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to bind upstream task id"})
+			}
+			return
+		}
+		meta = parseTaskRequestMeta(t.RequestMetaJSON)
+	}
+	// Cascade stage-1 callbacks only wake the poller; client receives final stage-2 result on completion.
+	if meta.Cascade != nil && !meta.Cascade.SkipS2 {
 		s.Wake()
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 		return
@@ -729,6 +777,12 @@ func (s *Service) HandleVendorCallback(c *gin.Context) {
 		s.settleFailure(&t, res.FailReason, true)
 	case StatusCancelled:
 		s.settleCancel(&t, res.FailReason)
+	}
+	if t.transitionErr != nil && !errors.Is(t.transitionErr, errStaleRun) {
+		// Only acknowledge a durable terminal transition. The same receipt
+		// can be retried after ledger, quota or billing evidence is restored.
+		denyUnavailable(c)
+		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})

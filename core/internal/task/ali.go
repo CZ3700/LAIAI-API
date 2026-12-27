@@ -13,7 +13,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"strings"
@@ -198,7 +197,7 @@ type aliResp struct {
 }
 
 func (aliTask) ParseSubmit(resp *http.Response) (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readCreateReceipt(resp)
 	if err != nil {
 		return "", err
 	}
@@ -241,7 +240,7 @@ func (a aliTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 }
 
 func (aliTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readQueryReceipt(resp, remote)
 	if err != nil {
 		return QueryResult{}, err
 	}

@@ -53,6 +53,7 @@ type Task struct {
 	Artifacts         []ArtifactView `gorm:"-" json:"artifacts,omitempty"`
 	expiry            bool
 	terminalReason    string
+	rejectedID        string
 	transitionErr     error
 	receipt           *taskVendorEvent
 	owned             bool
@@ -455,6 +456,12 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		return nil, fmt.Errorf("task: channel credential: %w", err)
 	}
 
+	// 引用的上游任务号只在原账号有效。对实际选中并解密的凭证做最后一次匹配，
+	// 包括同 ID 换密钥或改网关的情况，避免在不匹配时上传素材或预扣。
+	if in.parent != nil && in.PinChannelID != 0 && !s.matchesTaskAccount(ctx, in.parent, ch, credID, credential) {
+		return nil, errPinnedCredential
+	}
+
 	// 若命中的是级联超分转发规则，先校验分辨率合法性与配额限制，分离「客户端目标参数（用于计费/展示）」
 	// 与「一阶段上游提交参数（底稿分辨率）」。
 	var cascadeState *cascadePrepareResult
@@ -520,11 +527,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		priceOutUSD = price.OutputUSDPer1M
 		pricePerCallUSD = price.PerCallUSD
 	}
-	// API Key 额度原子预留（P0-1，chat 的 P0-3 同款）：防并发提交超 key quota。
-	// 退还全覆盖：下方事务失败立即退；任务行落地后由 settle 终态按 hold_amount_usd 快照对账/退还。
-	if run == nil && !identity.ReserveKeyQuota(s.DB, in.APIKeyID, holdAmount) {
-		return nil, ErrKeyQuotaExceeded
-	}
+	// 与余额、冻结、任务、Key 的 NUMERIC(20,8) 同口径。尤其是同步拒绝时
+	// 必须按实际预留的金额退还，不能沿用未舍入的内存值。
+	holdAmount = holdAmount.Round(8)
 	modality := ModalityForProvider(ch.Provider)
 	var cascadeMeta *cascadeTaskMeta
 	if cascadeState != nil {
@@ -567,7 +572,15 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		ChannelConfigID: ch.SelectedConfigID,
 	}
 	if run == nil {
-		t.RequestMetaJSON = pinLegacyIdentity(t.RequestMetaJSON, legacyHash, accountScope(policy, ch, credential))
+		t.RequestMetaJSON, err = s.pinLegacyIdentity(t.RequestMetaJSON, legacyHash, policy, ch, credential)
+		if err != nil {
+			return nil, errUnavailable
+		}
+	}
+	if bRule != nil {
+		if err := s.pinTaskRule(t, binding, bRule); err != nil {
+			return nil, errUnavailable
+		}
 	}
 	t.attachRun(run)
 	t.owned = run != nil
@@ -600,7 +613,12 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 				return err
 			}
 		}
-		if run != nil && !identity.ReserveKeyQuota(tx, in.APIKeyID, holdAmount) {
+		// 两代任务都先准备好计费快照，再按组织预留 Key。预留、冻结与创建任务同事务回滚。
+		reserved, err := identity.ReserveKeyQuotaForOrg(tx, in.OrgID, in.APIKeyID, holdAmount, s.Now())
+		if err != nil {
+			return errUnavailable
+		}
+		if !reserved {
 			return ErrKeyQuotaExceeded
 		}
 		// 分片感知 hold：org 未分片(n≤1)时与 CreateHold 逐字一致（零回归），分片后按 TaskID 散列打散写热点。
@@ -618,10 +636,6 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		}
 		return s.attachReservation(tx, t)
 	}); err != nil {
-		// 任务行未落地：这里是 key quota 预留退还的唯一同步出口（落地后统一由 settle 终态退/调）
-		if run == nil {
-			_ = identity.AddKeyUsageSigned(s.DB, in.APIKeyID, holdAmount.Neg())
-		}
 		return nil, err
 	}
 
@@ -751,8 +765,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		}
 		var rej *UpstreamRejectedError
 		if errors.As(err, &rej) {
-			s.settleFailure(t, "submit rejected: "+rej.Message, true)
-			return nil, err
+			return nil, s.rejectSubmit(t, upstreamID, rej)
 		}
 		if explicitlyDeclined(resp) {
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
@@ -1104,7 +1117,11 @@ func (s *Service) prepareReplacement(ctx context.Context, key *identity.APIKey, 
 	}
 	next.meta = encodeRequestMetaFullWithCallback(in, next.cascade, previous.ClientCallbackURL, next.sid, auto)
 	if t.WorkflowVersion != 2 {
-		next.meta = pinLegacyIdentity(next.meta, previous.RequestHash, accountScope(policy, ch, next.credential))
+		meta, err := s.pinLegacyIdentity(next.meta, previous.RequestHash, policy, ch, next.credential)
+		if err != nil {
+			return err
+		}
+		next.meta = meta
 	}
 	return nil
 }
@@ -1170,7 +1187,7 @@ const (
 )
 
 // repinTask：换渠道重试前把任务行改钉到新渠道。并发闸在**新渠道**上重新过闸（锁渠道行 +
-// 事务内重数，与 Submit 首次过闸同款纪律）；hold/额度预留不动（同模型同价，估算快照沿用）。
+// 事务内重数，与 Submit 首次过闸同款纪律）；沿用首次预留和冻结，结算按实际接单渠道的计费快照。
 // CAS 守卫 status=queued：任务若已被清扫器/并发轮询结算，绝不复活。
 func (s *Service) repinTask(ctx context.Context, t *Task, candidate *submitCandidate) repinResult {
 	next, credID, nextFwd, nextBRule, binding := candidate.channel, candidate.credentialID, candidate.forward, candidate.rule, candidate.binding
@@ -1187,9 +1204,21 @@ func (s *Service) repinTask(ctx context.Context, t *Task, candidate *submitCandi
 		tm = pricing.ResolveTimeMultiplierAt(nextBRule, s.Now(), taskCSTZone)
 	}
 	var fallbackPrice *relay.ModelPrice
-	if nextBRule == nil && !t.PriceOutUSDPer1M.IsPositive() && !t.PricePerCallUSD.IsPositive() {
-		if p, perr := s.taskPrice(ctx, t.Model); perr == nil {
-			fallbackPrice = p
+	if nextBRule == nil && t.BillingRulePID != "" {
+		var err error
+		fallbackPrice, err = s.taskPrice(ctx, t.Model)
+		if err != nil || fallbackPrice == nil {
+			return repinTaskGone
+		}
+	}
+	// Only a confirmed rejection permits a new route. Replace its price
+	// quote, PID and task metadata in the same guarded transaction.
+	priced := *t
+	priced.RequestMetaJSON = candidate.meta
+	if nextBRule != nil || fallbackPrice != nil {
+		priced.BillingRulePID = bPID
+		if err := s.pinTaskRule(&priced, binding, nextBRule); err != nil {
+			return repinTaskGone
 		}
 	}
 	upModel := resolveTaskUpstreamModel(next, binding, t.Model)
@@ -1244,7 +1273,8 @@ func (s *Service) repinTask(ctx context.Context, t *Task, candidate *submitCandi
 			pinned = r
 		}
 		updates := map[string]any{
-			"request_meta_json":   candidate.meta,
+			"request_meta_json":   priced.RequestMetaJSON,
+			"features_json":       priced.FeaturesJSON,
 			"channel_id":          next.ID,
 			"provider":            next.Provider,
 			"credential_id":       credID,
@@ -1282,7 +1312,7 @@ func (s *Service) repinTask(ctx context.Context, t *Task, candidate *submitCandi
 		return repinTaskGone
 	}
 	if res == repinOK {
-		t.RequestMetaJSON = candidate.meta
+		t.RequestMetaJSON, t.FeaturesJSON = priced.RequestMetaJSON, priced.FeaturesJSON
 		t.attachRun(pinned)
 		t.ChannelID, t.Provider, t.CredentialID = next.ID, next.Provider, credID
 		t.ChannelConfigID = next.SelectedConfigID
@@ -1516,22 +1546,24 @@ func (s *Service) settleSuccessWithMeta(t *Task, meta string, result QueryResult
 	unit := pricing.CurrencyUnit(s.DB)
 	usedFallbackToken := false
 	var fallbackTokens int64
-	if t.BillingRulePID != "" {
-		if b, bRule := s.resolveTaskBillingRuleForSettle(context.Background(), t.Model, t.BillingRulePID); bRule != nil {
-			effDisc = ratio.Mul(b.EffectiveDiscount())
-			srcLabel = pricing.DiscountSourceLabel(b, ratio, decimal.NewFromInt(1))
-			billTokens := result.CompletionTokens
-			if billTokens <= 0 {
-				billTokens = t.EstTokens
-				usageSource = invocation.UsageSourceEstimated
-			}
-			actual, billingDetail = computeTaskRuleActual(b, bRule, billTokens, ratio, t.FeaturesJSON, t.TimeMultiplier)
-			if billingDetail != "" {
-				ledgerReason = billingDetail
-			}
-		}
+	b, bRule, quoteErr := s.settlementRule(t)
+	if quoteErr != nil {
+		s.deferInvalidQuote(t)
+		return
 	}
-	if billingDetail == "" {
+	if bRule != nil {
+		effDisc = ratio.Mul(b.EffectiveDiscount())
+		srcLabel = pricing.DiscountSourceLabel(b, ratio, decimal.NewFromInt(1))
+		billTokens := result.CompletionTokens
+		if billTokens <= 0 {
+			billTokens = t.EstTokens
+			usageSource = invocation.UsageSourceEstimated
+		}
+		actual, billingDetail = computeTaskRuleActual(b, bRule, billTokens, ratio, t.FeaturesJSON, t.TimeMultiplier)
+		if billingDetail != "" {
+			ledgerReason = billingDetail
+		}
+	} else {
 		switch {
 		case price.PerCallUSD.IsPositive():
 			// 按次固定价：usage 与金额无关（MJ 等不报 token），无需"缺 usage"告警
@@ -1550,6 +1582,8 @@ func (s *Service) settleSuccessWithMeta(t *Task, meta string, result QueryResult
 			s.Log.Warn("task usage missing from upstream, charged by estimate", "task", t.TaskID)
 		}
 	}
+	// 扣余额前先舍入，否则 PostgreSQL 对余额减法与流水分别舍入可能差一个最小单位。
+	actual = actual.Round(8)
 	// capture 永不超过 hold（预授权语义 + 资金红线①防护，对抗 review CONFIRMED）：
 	// A 类任务（kling/vidu）上游用量单位量纲无法先验封顶，若 EstimateOutputTokens 低估、真实
 	// usage 超出预冻结，结算超出部分由平台吸收（记 warn 供标定），绝不 overage 把用户余额打成负。
@@ -1594,10 +1628,10 @@ func (s *Service) settleSuccessWithMeta(t *Task, meta string, result QueryResult
 			return nil // CAS 输了：另一个轮询已结算，本事务什么都不做（陷阱 1）
 		}
 		won = true
-		if _, err := ledger.SettleHoldExact(tx, t.HoldID, actual, "task", t.TaskID, ledgerReason); err != nil {
+		if err := settleTaskHold(tx, t, StatusSucceeded, actual, ledgerReason); err != nil {
 			return err
 		}
-		return s.terminalTx(tx, t, r, StatusSucceeded, usageSource, actual, result)
+		return s.terminalTx(tx, t, r, StatusSucceeded, usageSource, result)
 	})
 	if err != nil {
 		t.transitionErr = err
@@ -1608,10 +1642,6 @@ func (s *Service) settleSuccessWithMeta(t *Task, meta string, result QueryResult
 	}
 	if !won {
 		return
-	}
-	// key 额度对账到实收（chat capture 同款，best-effort）：0032 前旧行（快照=0）无预留、不调整。
-	if t.WorkflowVersion != 2 && t.HoldAmountUSD.IsPositive() {
-		_ = identity.AddKeyUsageSigned(s.DB, t.APIKeyID, actual.Sub(t.HoldAmountUSD))
 	}
 	t.Status, t.CostUSD, t.BillingDetail = StatusSucceeded, actual, billingDetail
 	t.ResultURL, t.ActualTokens, t.RequestMetaJSON, t.FinishedAt = result.ResultURL, result.CompletionTokens, reqMetaJSON, &finishedAt
@@ -1660,9 +1690,15 @@ func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, up
 		}
 		now := s.Now()
 		finishedAt = now
-		res := tx.Model(&Task{}).
-			Where("id = ? AND status IN ?", t.ID, []string{StatusQueued, StatusRunning}).
-			Updates(map[string]any{"status": targetStatus, "fail_reason": reason, "finished_at": now})
+		query := tx.Model(&Task{}).Where("id = ? AND status IN ?", t.ID, []string{StatusQueued, StatusRunning})
+		updates := map[string]any{"status": targetStatus, "fail_reason": reason, "finished_at": now}
+		if t.terminalReason == submitRejected {
+			query = query.Where("upstream_task_id=''")
+			if r == nil {
+				query = query.Where("request_meta_json=?", t.RequestMetaJSON)
+			}
+		}
+		res := query.Updates(updates)
 		if res.Error != nil {
 			return res.Error
 		}
@@ -1670,10 +1706,10 @@ func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, up
 			return nil // CAS 输了
 		}
 		won = true
-		if err := ledger.Release(tx, t.HoldID); err != nil {
+		if err := settleTaskHold(tx, t, targetStatus, decimal.Zero, ""); err != nil {
 			return err
 		}
-		return s.terminalTx(tx, t, r, targetStatus, "", decimal.Zero, result)
+		return s.terminalTx(tx, t, r, targetStatus, "", result)
 	})
 	if err != nil {
 		t.transitionErr = err
@@ -1684,9 +1720,6 @@ func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, up
 	}
 	if !won {
 		return
-	}
-	if t.WorkflowVersion != 2 && t.HoldAmountUSD.IsPositive() {
-		_ = identity.AddKeyUsageSigned(s.DB, t.APIKeyID, t.HoldAmountUSD.Neg()) // 预留全退（与 ledger Release 同向）
 	}
 	t.Status = targetStatus
 	t.FailReason = reason
@@ -1819,10 +1852,19 @@ func (s *Service) sweepTimedOut() {
 	if s.DB.Dialector.Name() == "postgres" {
 		legacy = legacy.Where("workflow_version=1").Session(&gorm.Session{})
 	}
-	if err := legacy.Where("status IN ? AND upstream_task_id = '' AND submitted_at < ?",
-		[]string{StatusQueued, StatusRunning}, bindCutoff).Limit(100).Find(&unbound).Error; err == nil {
+	// A rejected receipt needs no binding timeout. Filter by marker only
+	// among unbound legacy rows, then verify the decoded evidence before
+	// releasing a hold. A coincidental substring must not cause a refund.
+	if err := legacy.Where(`status IN ? AND upstream_task_id='' AND (submitted_at < ? OR request_meta_json LIKE ?)`,
+		[]string{StatusQueued, StatusRunning}, bindCutoff, `%"rejected_submission_id"%`).Limit(100).Find(&unbound).Error; err == nil {
 		for i := range unbound {
-			s.settleFailure(&unbound[i], fmt.Sprintf("callback bind timeout (%s): upstream task id not received", bindTimeout), false)
+			t := &unbound[i]
+			if parseTaskRequestMeta(t.RequestMetaJSON).RejectedSubmissionID != nil {
+				t.terminalReason = submitRejected
+				s.settleFailure(t, submitRejected, false)
+			} else if t.SubmittedAt.Before(bindCutoff) {
+				s.settleFailure(t, fmt.Sprintf("callback bind timeout (%s): upstream task id not received", bindTimeout), false)
+			}
 		}
 	}
 
@@ -1924,17 +1966,36 @@ func (s *Service) CancelTask(ctx context.Context, orgID uint64, idOrTaskID strin
 	if cancelPath == "" && (t.Provider == "volcengine" || t.Provider == "ark") {
 		cancelPath = "/api/v3/contents/generations/tasks/${task_id}"
 	}
-	if !admin && t.Status == StatusRunning {
-		if cancelPath == "" {
-			return nil, ErrTaskNotCancellable
+	mustConfirm := !admin && t.Status == StatusRunning
+	if mustConfirm && cancelPath == "" {
+		return nil, ErrTaskNotCancellable
+	}
+	if mustConfirm || t.UpstreamTaskID != "" && s.Keyring != nil && cancelPath != "" {
+		err := s.sendUpstreamCancel(ctx, t, cancelPath, authType)
+		if errors.Is(err, errRemoteConflict) || errors.Is(err, errPinnedCredential) {
+			// Preserve pending on reload without overwriting a concurrent
+			// completion or a newer cascade stage.
+			meta := parseTaskRequestMeta(t.RequestMetaJSON)
+			meta.CancelPending = true
+			raw, encodeErr := json.Marshal(meta)
+			if encodeErr != nil {
+				return nil, encodeErr
+			}
+			if updateErr := s.DB.WithContext(ctx).Model(&Task{}).
+				Where("id=? AND org_id=? AND upstream_task_id=? AND request_meta_json=? AND status IN ?", t.ID, t.OrgID, t.UpstreamTaskID, t.RequestMetaJSON, []string{StatusQueued, StatusRunning}).
+				Update("request_meta_json", string(raw)).Error; updateErr != nil {
+				return nil, updateErr
+			}
+			return s.Get(t.OrgID, t.TaskID)
 		}
-		if err := s.sendUpstreamCancel(ctx, t, cancelPath, authType); err != nil {
+		if mustConfirm && err != nil {
 			return nil, err
 		}
-	} else if t.UpstreamTaskID != "" && s.Keyring != nil && cancelPath != "" {
-		_ = s.sendUpstreamCancel(ctx, t, cancelPath, authType)
 	}
 	s.settleCancel(t, "cancelled via console")
+	if t.transitionErr != nil && !errors.Is(t.transitionErr, errStaleRun) {
+		return nil, errUnavailable
+	}
 	reloaded := &Task{}
 	if err := s.DB.WithContext(ctx).First(reloaded, t.ID).Error; err == nil {
 		return reloaded, nil
@@ -1954,16 +2015,12 @@ func (s *Service) sendUpstreamCancel(ctx context.Context, t *Task, cancelPath, a
 		relay.HydrateChannelConfig(s.DB.WithContext(ctx), ch, t.ChannelConfigID)
 	}
 	if !taskTargetMatches(t, ch) || !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
-		return ErrTaskNotCancellable
+		return errPinnedCredential
 	}
 	ch = ch.ForTaskContinuation(t.Model, t.UpstreamModel)
-	credID, enc, ok := s.credentialForContinuation(ctx, ch, t.OrgID, t.CredentialID, t.Model)
-	if !ok || t.CredentialID != 0 && credID != t.CredentialID {
-		return ErrTaskNotCancellable
-	}
-	credential, err := s.Keyring.Decrypt(enc)
+	credID, credential, enc, err := s.taskCredential(ctx, t, ch)
 	if err != nil || s.validateDispatchCredential(ctx, ch, t.OrgID, credID, t.Model, enc) != nil {
-		return ErrTaskNotCancellable
+		return errPinnedCredential
 	}
 	expanded := forward.ExpandUpstreamPath(cancelPath, cmp.Or(t.UpstreamModel, ch.UpstreamModel(t.Model)), t.UpstreamTaskID)
 	parsedURL, err := forward.JoinUpstreamURL(ch.BaseURL, expanded)
@@ -1997,7 +2054,8 @@ func (s *Service) sendUpstreamCancel(ctx context.Context, t *Task, cancelPath, a
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("upstream cancel returned HTTP %d", resp.StatusCode)
 	}
-	return nil
+	_, err = cancellationReceipt(resp, t.UpstreamTaskID)
+	return err
 }
 
 // BeginDrain stops worker admissions. Already leased operations have a

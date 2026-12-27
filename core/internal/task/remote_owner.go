@@ -40,11 +40,16 @@ func remoteProvider(name string) string {
 	}
 }
 
-func pinLegacyIdentity(raw, hash, scope string) string {
+func (s *Service) pinLegacyIdentity(raw, hash string, p mediaPolicy, ch *relay.Channel, credential string) (string, error) {
 	m := parseTaskRequestMeta(raw)
-	m.RequestHash, m.AccountScope = hash, scope
-	b, _ := json.Marshal(m)
-	return string(b)
+	m.RequestHash, m.AccountScope = hash, accountScope(p, ch, credential)
+	route, _, err := s.snapshotRoute(ch, nil, m.AccountScope, credential)
+	if err != nil {
+		return "", errUnavailable
+	}
+	m.LegacyRouteEnc = route
+	b, err := json.Marshal(m)
+	return string(b), err
 }
 
 // Pre-rollout records have no scope snapshot. Resolve only their original
@@ -78,6 +83,26 @@ func (s *Service) legacyScope(tx *gorm.DB, t *Task) (string, error) {
 		return "", errUnavailable
 	}
 	return accountScope(policy, ch, key), nil
+}
+
+// 一些供应商用整数表示 ID。按十进制原文读取，避免相邻大整数在 float64 中变成同一任务。
+func providerScalarID(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", true
+	}
+	if raw[0] == '"' {
+		var value string
+		if json.Unmarshal(raw, &value) != nil {
+			return "", false
+		}
+		return value, true
+	}
+	for _, b := range raw {
+		if b < '0' || b > '9' {
+			return "", false
+		}
+	}
+	return string(raw), true
 }
 
 func validRemoteID(id string) bool {
@@ -191,6 +216,43 @@ func (s *Service) duplicateTask(t *Task, id string, marked bool, cause error) *T
 	return owner
 }
 
+// A legacy refusal must outlive a failed refund, even when the vendor
+// supplied no ID. The pointer distinguishes an omitted ID in a definitive
+// refusal from an ordinary unbound submission. Never displace a verified
+// owner awaiting local backfill.
+func (s *Service) recordLegacyRejection(t *Task) error {
+	var updated string
+	err := s.DB.Transaction(func(tx *gorm.DB) error {
+		current, err := lockLegacyTask(tx, t)
+		if err != nil {
+			return err
+		}
+		if current.WorkflowVersion == 2 || current.UpstreamTaskID != "" || current.RequestMetaJSON != t.RequestMetaJSON {
+			return errStaleRun
+		}
+		if tx.Dialector.Name() == "postgres" {
+			var owners int64
+			if err := tx.Model(&taskRemoteOwner{}).Where("task_id=? AND stage=1", t.TaskID).Count(&owners).Error; err != nil {
+				return err
+			}
+			if owners != 0 {
+				return errRemoteConflict
+			}
+		}
+		m := parseTaskRequestMeta(current.RequestMetaJSON)
+		m.RejectedSubmissionID = &t.rejectedID
+		if err := saveLegacyTaskMeta(tx, current, m); err != nil {
+			return err
+		}
+		updated = current.RequestMetaJSON
+		return nil
+	})
+	if err == nil {
+		t.RequestMetaJSON = updated
+	}
+	return err
+}
+
 // bindLegacy is the only v1 binding write, including callbacks. Lock and
 // re-read first so an early callback cannot be overwritten by a late POST.
 func (s *Service) bindLegacy(ctx context.Context, t *Task, id, detail string, callback bool) error {
@@ -200,7 +262,8 @@ func (s *Service) bindLegacy(ctx context.Context, t *Task, id, detail string, ca
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND task_id=?", t.ID, t.TaskID).Take(&current).Error; err != nil {
 			return err
 		}
-		if parseTaskRequestMeta(current.RequestMetaJSON).ConflictHash != "" || current.WorkflowVersion == 2 || current.ChannelID != t.ChannelID || current.ChannelConfigID != t.ChannelConfigID || current.CredentialID != t.CredentialID || current.Provider != t.Provider {
+		meta := parseTaskRequestMeta(current.RequestMetaJSON)
+		if meta.RejectedSubmissionID != nil || meta.ConflictHash != "" || current.WorkflowVersion == 2 || current.ChannelID != t.ChannelID || current.ChannelConfigID != t.ChannelConfigID || current.CredentialID != t.CredentialID || current.Provider != t.Provider {
 			return errRemoteConflict
 		}
 		if current.UpstreamTaskID != "" {
@@ -220,7 +283,6 @@ func (s *Service) bindLegacy(ctx context.Context, t *Task, id, detail string, ca
 		if err := s.claimRemote(tx, &current, key); err != nil {
 			return err
 		}
-		meta := parseTaskRequestMeta(current.RequestMetaJSON)
 		meta.AccountScope, meta.AwaitingCallbackBind = scope, false
 		if callback {
 			meta.CallbackBoundAt = s.Now().Unix()
@@ -276,10 +338,10 @@ func (s *Service) finishLegacyCreate(t *Task, id, detail string, duplicate bool)
 			if err := requireChange(tx.Where("id=? AND upstream_task_id='' AND status=?", t.ID, StatusQueued).Delete(&Task{})); err != nil {
 				return err
 			}
-			if err := ledger.Release(tx, t.HoldID); err != nil {
+			if err := identity.AddKeyUsageSigned(tx, t.APIKeyID, t.HoldAmountUSD.Neg()); err != nil {
 				return err
 			}
-			return identity.AddKeyUsageSigned(tx, t.APIKeyID, t.HoldAmountUSD.Neg())
+			return ledger.Release(tx, t.HoldID)
 		}); err != nil {
 			return nil, errUnavailable
 		}

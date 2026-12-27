@@ -1,9 +1,7 @@
 package task
 
 import (
-	"bytes"
 	"cmp"
-	"encoding/json"
 	"errors"
 	"io"
 	"maps"
@@ -92,33 +90,7 @@ func readJSONBodyMap(c *gin.Context) (map[string]any, error) {
 	if len(raw) > relay.MaxRequestBodySize {
 		return nil, &http.MaxBytesError{Limit: relay.MaxRequestBodySize}
 	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	if tok, err := decoder.Token(); err != nil || tok != json.Delim('{') {
-		return nil, errMissingModelContent
-	}
-	fields := make(map[string]any)
-	for decoder.More() {
-		tok, err := decoder.Token()
-		key, ok := tok.(string)
-		if err != nil || !ok {
-			return nil, errMissingModelContent
-		}
-		if _, exists := fields[key]; exists {
-			return nil, errMissingModelContent
-		}
-		var value any
-		if err := decoder.Decode(&value); err != nil {
-			return nil, err
-		}
-		fields[key] = value
-	}
-	if tok, err := decoder.Token(); err != nil || tok != json.Delim('}') {
-		return nil, errMissingModelContent
-	}
-	if _, err := decoder.Token(); err != io.EOF {
-		return nil, errMissingModelContent
-	}
-	return fields, nil
+	return decodeTaskObject(raw)
 }
 
 func nativeBodyError(c *gin.Context, err error) {

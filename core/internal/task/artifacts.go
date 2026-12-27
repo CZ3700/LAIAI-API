@@ -18,6 +18,7 @@ import (
 // Artifact only exists inside the adapter boundary or encrypted at rest.
 // A customer sees an ArtifactView and a scoped platform URL.
 type Artifact struct {
+	ItemID                string `json:"item_id,omitempty"` // private provider identity, never an ArtifactView field
 	PrimaryOrdinal        int
 	Kind                  string
 	URL, Ref, Text        string
@@ -86,9 +87,9 @@ func durationMS(v float64) int64 {
 	return int64(math.Round(v * 1000))
 }
 
-func (r *QueryResult) addArtifact(kind, raw string, duration any) {
+func (r *QueryResult) addArtifact(kind, raw string, duration any) *Artifact {
 	if strings.TrimSpace(raw) == "" {
-		return
+		return nil
 	}
 	a := Artifact{Kind: kind, URL: strings.TrimSpace(raw)}
 	switch kind {
@@ -110,14 +111,61 @@ func (r *QueryResult) addArtifact(kind, raw string, duration any) {
 		}
 	}
 	r.Artifacts = append(r.Artifacts, a)
+	return &r.Artifacts[len(r.Artifacts)-1]
 }
 
 func (r *QueryResult) addSecondary(kind, raw string, primary int) {
-	before := len(r.Artifacts)
-	r.addArtifact(kind, raw, nil)
-	if len(r.Artifacts) > before {
-		r.Artifacts[before].PrimaryOrdinal = primary
+	if a := r.addArtifact(kind, raw, nil); a != nil {
+		a.PrimaryOrdinal = primary
+		if primary > 0 && primary < len(r.Artifacts) {
+			a.ItemID = r.Artifacts[primary-1].ItemID
+		}
 	}
+}
+
+type videoOutput struct {
+	ID           json.RawMessage `json:"id"`
+	Resolution   string          `json:"resolution"`
+	URL          string          `json:"url"`
+	CoverURL     string          `json:"cover_url"`
+	LastFrameURL string          `json:"last_frame_url"`
+	Duration     any             `json:"duration"`
+}
+
+type itemIDs map[string]bool
+
+func (seen itemIDs) parse(raw json.RawMessage) (string, error) {
+	id, valid := providerScalarID(raw)
+	if !valid || id != "" && (!validRemoteID(id) || seen[id]) {
+		return "", errRemoteConflict
+	}
+	if id != "" {
+		seen[id] = true
+	}
+	return id, nil
+}
+
+func (r *QueryResult) addVideoOutputs(items []videoOutput) error {
+	seen := make(itemIDs, len(items))
+	for _, item := range items {
+		id, err := seen.parse(item.ID)
+		if err != nil {
+			return err
+		}
+		a := r.addArtifact("video", item.URL, item.Duration)
+		if a == nil {
+			// A missing primary must not shift its cover onto another output.
+			return errUnavailable
+		}
+		a.ItemID, a.Resolution = id, item.Resolution
+	}
+	for i, item := range items {
+		r.addSecondary("cover", item.CoverURL, i+1)
+	}
+	for i, item := range items {
+		r.addSecondary("last_frame", item.LastFrameURL, i+1)
+	}
+	return nil
 }
 
 func artifactPath(taskID string, ordinal int) string {
@@ -390,11 +438,17 @@ func (s *Service) loadArtifact(ctx context.Context, t *Task, ordinal int) (taskA
 	if err := s.customerArtifacts(ctx, t).Where("ordinal=?", ordinal).Take(&row).Error; err != nil {
 		return row, a, err
 	}
+	a, err := s.decodeArtifact(row)
+	return row, a, err
+}
+
+func (s *Service) decodeArtifact(row taskArtifact) (Artifact, error) {
+	var a Artifact
 	raw, err := s.Keyring.Decrypt(row.ReferenceEnc)
-	if err != nil || json.Unmarshal([]byte(raw), &a) != nil || a.Kind != row.Kind {
-		return row, a, errUnavailable
+	if err != nil || json.Unmarshal([]byte(raw), &a) != nil || a.Kind != row.Kind || a.PrimaryOrdinal != row.PrimaryOrdinal {
+		return Artifact{}, errUnavailable
 	}
-	return row, a, nil
+	return a, nil
 }
 func (s *Service) refreshArtifact(ctx context.Context, t *Task, old taskArtifact, a Artifact) (Artifact, error) {
 	cm := parseTaskRequestMeta(t.RequestMetaJSON).Cascade
@@ -410,10 +464,13 @@ func (s *Service) refreshArtifact(ctx context.Context, t *Task, old taskArtifact
 			!s.prepareArtifacts(ctx, t, &qr) || len(qr.Artifacts) != len(t.Artifacts) || old.Ordinal > len(qr.Artifacts) {
 			return Artifact{}, errUnavailable
 		}
-		a = qr.Artifacts[old.Ordinal-1]
-		if a.Kind != old.Kind || a.PrimaryOrdinal != old.PrimaryOrdinal {
-			return Artifact{}, errUnavailable
+		replacement, err := s.matchRefreshedArtifact(ctx, t, old.Ordinal, a, qr.Artifacts)
+		if err != nil {
+			return Artifact{}, err
 		}
+		// Only the locator is renewable. Keep the original public ordinal,
+		// parent link, duration and all other immutable metadata.
+		a.URL, a.Ref, a.ExpiresAt = replacement.URL, replacement.Ref, replacement.ExpiresAt
 	}
 	enc, err := s.sealArtifact(a)
 	if err != nil {
