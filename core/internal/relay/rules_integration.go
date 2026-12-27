@@ -126,15 +126,23 @@ func (r *Relay) resolveBillingRuleForChannel(ch *Channel, model string) (*pricin
 }
 
 func (r *Relay) peekHoldBillingRule(ctx context.Context, key *identity.APIKey, model string) (*pricing.ModelRuleBinding, *pricing.BillingRule) {
+	b, rule, _ := r.peekHoldChannel(ctx, key, model)
+	return b, rule
+}
+
+func (r *Relay) peekHoldChannel(ctx context.Context, key *identity.APIKey, model string) (*pricing.ModelRuleBinding, *pricing.BillingRule, *Channel) {
 	if key != nil && model != "" {
 		if ch, err := r.PickRoutedChannel(ctx, key, model, 0, nil, nil); err == nil && ch != nil {
-			return r.resolveBillingRuleForChannel(ch, model)
+			b, rule := r.resolveBillingRuleForChannel(ch, model)
+			return b, rule, ch
 		}
 	}
 	if s, ok := ctx.Value(routeContextKey{r}).(*routeSnapshot); ok {
-		return s.binding(model, 0)
+		b, rule := s.binding(model, 0)
+		return b, rule, nil
 	}
-	return r.cachedBillingRule(model)
+	b, rule := r.cachedBillingRule(model)
+	return b, rule, nil
 }
 
 func (r *Relay) settleBillingContext(

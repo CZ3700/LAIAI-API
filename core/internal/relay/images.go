@@ -42,6 +42,11 @@ func buildImagesRequest(ctx context.Context, ch *Channel, credential string, raw
 }
 
 func (r *Relay) HandleImages(c *gin.Context) {
+	r.handleImages(c, false)
+}
+
+func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
+	dashScopeAlias := dashScopeOptIn && VendorFamily(c.Request.Context()) == "alibaba"
 	t0 := r.Now()
 	rdb := r.DB.WithContext(c.Request.Context()) // 纯读预检绑 ctx（审查 M-6）
 
@@ -79,6 +84,9 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	}
 	inputEncoding, validReferences := imageInputEncoding(rawMap)
 	n, validCount := requestedImageCount(rawMap)
+	if dashScopeAlias {
+		rawMap, n, validCount = dashScopeSyncCount(c, body)
+	}
 	if !validReferences || !validCount {
 		relayErr(c, http.StatusBadRequest, "invalid image reference, options or count")
 		return
@@ -132,7 +140,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	if view == nil {
 		return
 	}
-	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, model)
+	binding, bRule, holdChannel := r.peekHoldChannel(c.Request.Context(), key, model)
 	logContentEnabled := binding != nil && binding.EnableLogContent == 1
 	var capturedReqContent, capturedUpstreamReqContent string
 	if logContentEnabled {
@@ -148,6 +156,20 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	if strings.Contains(strings.ToLower(model), "seedream") || (peekFwd != nil && strings.Contains(strings.ToLower(peekFwd.TargetType), "volcengine")) {
 		maxN = 15
 	}
+	pricingMap := rawMap
+	nativeHold := dashScopeAlias
+	if dashScopeOptIn && !nativeHold && holdChannel != nil {
+		route, _ := r.resolveForwardRuleForChannel(c.Request.Context(), holdChannel, model, reqCat, reqPath)
+		if nativeDashScopeSync(holdChannel, route) {
+			if parsed, count, ok := dashScopeSyncCount(c, body); ok {
+				rawMap, n, nativeHold = parsed, count, true
+			}
+		}
+	}
+	if nativeHold {
+		maxN = 12
+		pricingMap = dashScopeSyncPricing(rawMap)
+	}
 	if n > maxN {
 		relayErr(c, http.StatusBadRequest, fmt.Sprintf("n must be between 1 and %d", maxN))
 		return
@@ -160,7 +182,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	if bRule != nil {
 		timeMult = pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
 		inv.BillingRulePID = bRule.PID
-		holdAmount = computeImageRuleHold(binding, bRule, rawMap, int64(n), groupRatio, timeMult)
+		holdAmount = computeImageRuleHold(binding, bRule, pricingMap, int64(n), groupRatio, timeMult)
 	} else {
 		var perr error
 		price, perr = r.routePrice(c.Request.Context(), model)
@@ -214,6 +236,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 
 	// 换渠道重试（Adapter contract v2 第二期：统一 forwardWithFailover）
 	var upCred string // 胜出渠道的凭证（replicate 轮询/下载兜底用；build 按 attempt 顺序调用，最后一次即胜出）
+	var nativeDelivery bool
 	build := func(ctx context.Context, ch *Channel, credential string) (*http.Request, error) {
 		upCred = credential
 		reqCred := credential
@@ -221,6 +244,10 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		reqFwd, routeErr := r.resolveForwardRuleForChannel(ctx, ch, model, reqCat, reqPath)
 		if routeErr != nil {
 			return nil, routeErr
+		}
+		nativeDelivery = dashScopeAlias || nativeHold && nativeDashScopeSync(ch, reqFwd)
+		if nativeDelivery {
+			ch, reqFwd = dashScopeSyncRoute(ch, reqFwd)
 		}
 		if reqFwd != nil {
 			inv.ForwardRuleEID = reqFwd.EID
@@ -301,6 +328,10 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		}
 		// 渠道级 header override（contract v2 作用域扩展）
 		applyHeaderOverrideForMode(upReq, ch.HeaderOverride, reqCred, ModeImagesGenerations)
+		if nativeDelivery {
+			upReq.Header.Del("X-DashScope-Async")
+			upReq.Header.Del("X-DashScope-Sse")
+		}
 		if logContentEnabled {
 			capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
 		}
@@ -361,7 +392,13 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		raw = fixed
 	}
 
-	delivery := r.deliverImages(c, inv, hold.ID, finish, raw, n, respFormat)
+	var delivery imageDelivery
+	if nativeDelivery && (dashScopeAlias || bytes.Contains(raw, []byte(`"choices"`))) {
+		result := r.classifyDashScopeSync(c.Request.Context(), inv.RequestID, raw, n, ch.OwnerOrgID == 0 && allowPrivate)
+		delivery = r.writeImageDelivery(c, inv, hold.ID, finish, result, true)
+	} else {
+		delivery = r.deliverImages(c, inv, hold.ID, finish, raw, n, respFormat)
+	}
 	if delivery.count == 0 {
 		return
 	}
@@ -378,7 +415,12 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	var ruleDetail string
 	effDisc := binding.EffectiveDiscount().Mul(groupRatio).Mul(byok)
 	if bRule != nil {
-		actual, ruleDetail = computeImageRuleActual(binding, bRule, rawMap, int64(actualN), groupRatio, byok, timeMult)
+		if nativeDelivery {
+			pricingMap = dashScopeSyncPricing(rawMap)
+		} else {
+			pricingMap = rawMap
+		}
+		actual, ruleDetail = computeImageRuleActual(binding, bRule, pricingMap, int64(actualN), groupRatio, byok, timeMult)
 	} else {
 		actual = price.ImageUSD.Mul(decimal.NewFromInt(int64(actualN))).Mul(groupRatio).Mul(byok).Round(8) // BYOK 费率（0044）
 		ruleDetail = fmt.Sprintf("按张计费 -> (%d张 * %s单价 * %s倍率)", actualN, price.ImageUSD.String(), effDisc.StringFixed(2))

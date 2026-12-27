@@ -21,7 +21,7 @@ func (v vendorIngress) registerAlibaba() {
 		}
 		// No asynchronous inference from a model name, body or query. Keep
 		// the legacy synchronous image handler when the signal is absent.
-		sync := v.rl.HandleImages
+		sync := v.rl.HandleDashScopeImages
 		if prefix != "" {
 			sync = v.wrap("alibaba", providers, prefix, sync)
 		}

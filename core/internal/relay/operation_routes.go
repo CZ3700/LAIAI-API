@@ -90,6 +90,10 @@ func (r *Relay) pinMode(c *gin.Context, key *identity.APIKey, finish func(string
 			configFailure = true
 			return false
 		}
+		if path == DashScopeMultimodal && VendorFamily(ctx) == "alibaba" {
+			_, rule := r.resolveBillingRuleForChannel(ch, demand.model)
+			return AllowsDashScopeRoute(path, fwd) && AllowsDashScopeImagePrice(rule, s.catalog.prices[demand.model])
+		}
 		if fwd != nil && fwd.TargetType != "" && fwd.TargetType != "openai" && !AllowsVendor(ctx, fwd.TargetType) {
 			return false
 		}

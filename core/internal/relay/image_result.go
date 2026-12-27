@@ -261,6 +261,10 @@ func (r *Relay) deliverImages(c *gin.Context, inv *invocation.Invocation, holdID
 	path := c.Request.URL.Path
 	native := path != "/v1/images/generations" && path != "/v1/images/edits" && path != "/v1/images/variations"
 	result := classifyImages(raw, want, native, r.Now(), strings.ToLower(format))
+	return r.writeImageDelivery(c, inv, holdID, finish, result, native)
+}
+
+func (r *Relay) writeImageDelivery(c *gin.Context, inv *invocation.Invocation, holdID uint64, finish func(string, int, string), result imageDelivery, native bool) imageDelivery {
 	attempt := c.MustGet(forwardKey).(*forwardAttempt)
 	if result.count > 0 {
 		if result.state == "partial" {
