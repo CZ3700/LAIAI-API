@@ -91,6 +91,10 @@ func (s *Server) credentialLeaseHandler(byok bool) gin.HandlerFunc {
 			status = http.StatusCreated
 			action = "enroll"
 		case "rotate":
+			if !usableChannelKey(req.APIKey) {
+				fail(c, http.StatusBadRequest, "invalid api_key")
+				return
+			}
 			err = manager.Rotate(ctx, target, req.Version, req.APIKey, req.ExpiresAt, req.OverlapSeconds)
 		case "rollback":
 			err = manager.Rollback(ctx, target, req.Version)

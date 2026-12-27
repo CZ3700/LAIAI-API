@@ -453,7 +453,7 @@ func (s *Server) resolveProbeTargets(ctx context.Context, req struct {
 
 	customBase := strings.TrimSpace(req.BaseURL)
 	customKey := strings.TrimSpace(req.APIKey)
-	if isMaskedSecret(customKey) || customKey == "placeholder-key" {
+	if !usableChannelKey(customKey) {
 		customKey = ""
 	}
 	if customKey != "" {
@@ -578,7 +578,7 @@ func (s *Server) v1ProbeChannelModels(c *gin.Context) {
 			continue
 		}
 		probeKey := strings.TrimSpace(target.APIKey)
-		if probeKey == "placeholder-key" {
+		if !usableChannelKey(probeKey) {
 			probeKey = ""
 		}
 		provider := mapTkeProviderToRelay(target.ProviderType)
@@ -775,9 +775,9 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 			Features       []string `json:"features"`
 			BillingRuleID  uint64   `json:"billing_rule_id"`
 			ForwardRuleID  uint64   `json:"forward_rule_id"`
-			InputUSDPer1M  *float64 `json:"input_usd_per_1m"`
-			OutputUSDPer1M *float64 `json:"output_usd_per_1m"`
-			FixedUSD       *float64 `json:"fixed_usd"`
+			InputUSDPer1M  *decimal.Decimal `json:"input_usd_per_1m"`
+			OutputUSDPer1M *decimal.Decimal `json:"output_usd_per_1m"`
+			FixedUSD       *decimal.Decimal `json:"fixed_usd"`
 		} `json:"models"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -818,9 +818,9 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 		Features       []string
 		BillingRuleID  uint64
 		ForwardRuleID  uint64
-		InputUSDPer1M  *float64
-		OutputUSDPer1M *float64
-		FixedUSD       *float64
+		InputUSDPer1M  *decimal.Decimal
+		OutputUSDPer1M *decimal.Decimal
+		FixedUSD       *decimal.Decimal
 	}
 	var cands []candidate
 	seen := map[string]bool{}
@@ -866,7 +866,7 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 	var openAIChatRuleID uint64
 	if req.ChannelID != nil && *req.ChannelID > 0 {
 		var importCh relay.Channel
-		if err := s.readOnly().WithContext(ctx).First(&importCh, *req.ChannelID).Error; err == nil {
+		if err := s.db.WithContext(ctx).Where("owner_org_id=0").First(&importCh, *req.ChannelID).Error; err == nil {
 			importBaseURL = strings.TrimSpace(importCh.BaseURL)
 			chProv := strings.ToLower(strings.TrimSpace(importCh.Provider))
 			presetType := ""
@@ -989,16 +989,20 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 			}
 
 			p := relay.ModelPrice{Model: modelKey}
-			if cand.InputUSDPer1M != nil && *cand.InputUSDPer1M > 0 {
-				p.InputUSDPer1M = decimal.NewFromFloat(*cand.InputUSDPer1M)
+			var columns []string
+			if cand.InputUSDPer1M != nil && cand.InputUSDPer1M.IsPositive() {
+				p.InputUSDPer1M = *cand.InputUSDPer1M
+				columns = append(columns, "input_usd_per_1m")
 			}
-			if cand.OutputUSDPer1M != nil && *cand.OutputUSDPer1M > 0 {
-				p.OutputUSDPer1M = decimal.NewFromFloat(*cand.OutputUSDPer1M)
+			if cand.OutputUSDPer1M != nil && cand.OutputUSDPer1M.IsPositive() {
+				p.OutputUSDPer1M = *cand.OutputUSDPer1M
+				columns = append(columns, "output_usd_per_1m")
 			}
-			if cand.FixedUSD != nil && *cand.FixedUSD > 0 {
-				p.PerCallUSD = decimal.NewFromFloat(*cand.FixedUSD)
+			if cand.FixedUSD != nil && cand.FixedUSD.IsPositive() {
+				p.PerCallUSD = *cand.FixedUSD
+				columns = append(columns, "per_call_usd")
 			}
-			if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "model"}}, UpdateAll: true}).Create(&p).Error; err != nil {
+			if err := upsertPriceColumns(s.db.WithContext(ctx), &p, columns); err != nil {
 				fail(c, http.StatusInternalServerError, "save model price failed")
 				return
 			}
@@ -1107,15 +1111,15 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 	if req.ChannelID != nil && *req.ChannelID > 0 {
 		err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			var ch relay.Channel
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&ch, *req.ChannelID).Error; err != nil {
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("owner_org_id=0").First(&ch, *req.ChannelID).Error; err != nil {
 				return err
 			}
-			mergedNames := make([]string, 0, 16)
-			for item := range strings.SplitSeq(ch.Models, ",") {
-				if name := strings.TrimSpace(item); name != "" {
-					mergedNames = append(mergedNames, name)
-				}
+			mergedNames, err := channelModelsForEdit(tx, &ch)
+			if err != nil {
+				return err
 			}
+			staleCSV := joinTrim(mergedNames) != ch.Models
+			originalCount := len(mergedNames)
 			for _, name := range importedNames {
 				if !slices.Contains(mergedNames, name) {
 					mergedNames = append(mergedNames, name)
@@ -1137,46 +1141,34 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 			if err := tx.Model(&ch).Updates(chUpdates).Error; err != nil {
 				return err
 			}
-			for _, name := range importedNames {
-				fwdOverride := channelFwdOverrides[name]
-				upName := channelUpstreamMap[name]
-				cm := relay.ChannelModelMeta{
-					ChannelID:      ch.ID,
-					Model:          name,
-					ModelUID:       channelModelUIDs[name],
-					UpstreamModel:  upName,
-					ForwardRuleID:  fwdOverride,
-					ResMappingJSON: "{}",
-					Enabled:        1,
-				}
-				var existingCM relay.ChannelModelMeta
-				cmErr := tx.Where("channel_id = ? AND model = ?", ch.ID, name).First(&existingCM).Error
-				if cmErr == nil {
-					upCols := map[string]any{"enabled": 1}
-					if fwdOverride > 0 {
-						upCols["forward_rule_id"] = fwdOverride
-					}
-					if upName != "" {
-						upCols["upstream_model"] = upName
-					}
-					if channelModelUIDs[name] > 0 {
-						upCols["model_uid"] = channelModelUIDs[name]
-					}
-					if uerr := tx.Model(&relay.ChannelModelMeta{}).Where("channel_id = ? AND model = ?", ch.ID, name).Updates(upCols).Error; uerr != nil && !isMissingSchemaErr(uerr) {
-						return uerr
-					}
-				} else if !isMissingSchemaErr(cmErr) {
-					if cerr := tx.Create(&cm).Error; cerr != nil && !isMissingSchemaErr(cerr) {
-						return cerr
-					}
-				}
-			}
-			if err := promoteChannelModelsToListedTx(tx, &ch, importedNames); err != nil {
+			// Normalize the entire membership on first import, including
+			// legacy models. Only the imported members get new overrides.
+			if err := patchChannelModels(tx, &ch, channelPatch{models: mergedNames}); err != nil {
 				return err
 			}
+			for _, name := range importedNames {
+				upCols := map[string]any{}
+				if fid := channelFwdOverrides[name]; fid > 0 {
+					upCols["forward_rule_id"] = fid
+				}
+				if target := channelUpstreamMap[name]; target != "" {
+					upCols["upstream_model"] = target
+				}
+				if uid := channelModelUIDs[name]; uid > 0 {
+					upCols["model_uid"] = uid
+				}
+				if len(upCols) > 0 {
+					if err := tx.Model(&relay.ChannelModelMeta{}).Where("channel_id=? AND model=? AND enabled=1", ch.ID, name).Updates(upCols).Error; err != nil {
+						return err
+					}
+				}
+			}
 			return updateV1ChannelMeta(tx, ch.ID, func(meta *v1ChannelMeta) {
-				for _, mid := range importedMids {
-					if !slices.Contains(meta.ModelMids, mid) {
+				if staleCSV || len(meta.ModelMids) == 0 {
+					meta.ModelMids = slices.Clone(mergedNames[:originalCount])
+				}
+				for i, mid := range importedMids {
+					if !slices.Contains(meta.ModelMids, mid) && !slices.Contains(meta.ModelMids, importedNames[i]) {
 						meta.ModelMids = append(meta.ModelMids, mid)
 					}
 				}
@@ -2251,7 +2243,7 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 		return
 	}
 	credPlain := s.decryptConfigSecret(chCopy.CredentialEnc)
-	if credPlain == "" || credPlain == "placeholder-key" {
+	if !usableChannelKey(credPlain) {
 		traceSteps = append(traceSteps, gin.H{
 			"step":   5,
 			"stage":  "upstream_response",

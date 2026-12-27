@@ -363,15 +363,13 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 		return
 	}
 	baseURL := strings.TrimSpace(req.BaseURL)
-	apiKey := strings.TrimSpace(req.APIKey)
+	key, ok := s.channelKeyEdit(c, &req.APIKey)
+	if !ok {
+		return
+	}
 	var credEnc string
-	if apiKey != "" {
-		enc, err := s.keyring.Encrypt(apiKey)
-		if err != nil {
-			fail(c, 500, "encrypt credential failed")
-			return
-		}
-		credEnc = enc
+	if key != nil {
+		credEnc = key.CredentialEnc
 	}
 	mappingJSON := ""
 	if len(req.ModelMapping) > 0 {
@@ -472,14 +470,25 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 			}
 		}
 		ch.BaseURL = cmp.Or(ch.BaseURL, relay.DefaultBaseURLFor(ch.Provider), "https://api.openai.com")
-		if ch.CredentialEnc == "" {
-			ch.CredentialEnc, err = s.keyring.Encrypt("placeholder-key")
-			if err != nil {
-				return err
+		// Unconfigured channels may be saved as drafts. Only an explicitly
+		// addressed self-hosted target may dispatch without authentication.
+		if primary == nil && key == nil && baseURL != "" {
+			switch ch.Provider {
+			case "ollama", "vllm", "xinference":
+				ch.CredentialEnc, err = s.keyring.Encrypt("")
+				if err != nil {
+					return err
+				}
 			}
 		}
 		if err := tx.Create(&ch).Error; err != nil {
 			return err
+		}
+		if primary == nil && key != nil {
+			key.ChannelID = ch.ID
+			if err := tx.Create(key).Error; err != nil {
+				return err
+			}
 		}
 		aid, aerr := idgen.AllocateChannelAID(tx)
 		if aerr != nil || aid == "" {
@@ -558,7 +567,6 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		return
 	}
 
-	unmanaged := s.credentialLeases.AllowsUnmanagedAccess(c.Request.Context(), id, 0)
 	updates := map[string]any{}
 	if req.Remark != nil {
 		updates["remark"] = *req.Remark
@@ -573,21 +581,12 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 	if req.BaseURL != nil && strings.TrimSpace(*req.BaseURL) != "" {
 		updates["base_url"] = strings.TrimSpace(*req.BaseURL)
 	}
-	if req.APIKey != nil && strings.TrimSpace(*req.APIKey) != "" && !strings.HasPrefix(*req.APIKey, "••••") {
-		if !unmanaged {
-			fail(c, http.StatusConflict, "use credential rotation")
-			return
-		}
-		if s.keyring == nil {
-			fail(c, http.StatusServiceUnavailable, "keyring unavailable")
-			return
-		}
-		enc, err := s.keyring.Encrypt(strings.TrimSpace(*req.APIKey))
-		if err != nil {
-			fail(c, http.StatusInternalServerError, "encrypt key failed")
-			return
-		}
-		updates["credential_enc"] = enc
+	key, ok := s.channelKeyEdit(c, req.APIKey)
+	if !ok {
+		return
+	}
+	if key != nil {
+		updates["credential_enc"] = key.CredentialEnc
 	}
 
 	var fwdCheckIDs []uint64
@@ -685,10 +684,6 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		if ch.OwnerOrgID != 0 {
 			return gorm.ErrRecordNotFound
 		}
-		unmanaged = relay.NewCredentialManager(tx, nil).AllowsUnmanagedAccess(ctx, id, 0)
-		if _, changed := updates["credential_enc"]; changed && !unmanaged {
-			return relay.ErrCredentialUnavailable
-		}
 		enabling := req.Status != nil && *req.Status == 1 && ch.Status != 1
 		patch := channelPatch{groups: updatedGroups, models: canonicalModels}
 		if req.ModelMapping != nil {
@@ -723,7 +718,7 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 			if err != nil {
 				return err
 			}
-			if !unmanaged || !unmanagedChannelTargets(tx, primary, subs) {
+			if !relay.NewCredentialManager(tx, nil).AllowsUnmanagedAccess(ctx, id, 0) || !unmanagedChannelTargets(tx, primary, subs) {
 				return relay.ErrCredentialUnavailable
 			}
 			if hasSubs {
@@ -738,12 +733,32 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 				if primary.BaseURL != "" && (direct || updates["base_url"] == nil) {
 					updates["base_url"] = primary.BaseURL
 				}
-				if primary.APIKeyEnc != "" && (direct || updates["credential_enc"] == nil) {
+				if direct && len(subs) == 0 {
+					// A switch to a keyless preset must not keep using the
+					// old account at the new provider's endpoint.
+					if preset != ch.PresetID || ch.CredentialEnc != primary.APIKeyEnc {
+						if err := s.syncPresetKeySlot(tx, id, primary.APIKeyEnc); err != nil {
+							return err
+						}
+					}
+					updates["credential_enc"] = primary.APIKeyEnc
+				} else if primary.APIKeyEnc != "" && (direct || updates["credential_enc"] == nil) {
 					updates["credential_enc"] = primary.APIKeyEnc
 				}
 				if primary.ProviderType != "" && (direct || raw == "" || raw == "high_availability_group") {
 					updates["provider"] = mapTkeProviderToRelay(primary.ProviderType)
 				}
+			}
+		}
+		if key != nil && updates["credential_enc"] == key.CredentialEnc {
+			// An explicit detachment may supply the new standalone key in
+			// the same request. Validate the effective relationship.
+			ch.ConfigJSON = cfg
+			if req.PresetID != nil {
+				ch.PresetID = *req.PresetID
+			}
+			if err := syncSingleChannelKey(tx, &ch, key); err != nil {
+				return err
 			}
 		}
 		if len(updates) > 0 {
@@ -805,6 +820,10 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		}
 		if errors.Is(err, errChannelConfig) {
 			fail(c, 400, err.Error())
+			return
+		}
+		if errors.Is(err, errChannelKeyScope) {
+			fail(c, http.StatusBadRequest, err.Error())
 			return
 		}
 		s.Log().Error("update channel metadata", "channel", id, "err", err)
@@ -1134,7 +1153,14 @@ func (s *Server) v1CreateChannelConfig(c *gin.Context) {
 		}
 		return trimmed
 	}
-	enc := encryptSecret(req.APIKey)
+	key, ok := s.channelKeyEdit(c, &req.APIKey)
+	if !ok {
+		return
+	}
+	var enc string
+	if key != nil {
+		enc = key.CredentialEnc
+	}
 	accessTokEnc := encryptSecret(req.UpstreamAccessToken)
 	volcSKEnc := encryptSecret(req.VolcSK)
 
@@ -1258,10 +1284,10 @@ func (s *Server) v1UpdateChannelConfig(c *gin.Context) {
 		trimmed := strings.TrimSpace(v)
 		if trimmed == "" {
 			updates["api_key_enc"] = ""
-		} else if !isMaskedSecret(trimmed) && s.keyring != nil {
-			if ciph, err := s.keyring.Encrypt(trimmed); err == nil {
-				updates["api_key_enc"] = ciph
-			}
+		} else if key, ok := s.channelKeyEdit(c, &trimmed); !ok {
+			return
+		} else if key != nil {
+			updates["api_key_enc"] = key.CredentialEnc
 		}
 	}
 	if v, ok := req["remark"].(string); ok {
@@ -1364,9 +1390,13 @@ func (s *Server) v1UpdateChannelConfig(c *gin.Context) {
 			}
 		}
 	}
-	if err := updateChannelConfig(s.db.WithContext(ctx), id, updates); err != nil {
+	if err := s.updateChannelConfig(s.db.WithContext(ctx), id, updates); err != nil {
 		if errors.Is(err, relay.ErrCredentialUnavailable) {
 			fail(c, http.StatusConflict, "use credential rotation")
+			return
+		}
+		if errors.Is(err, errChannelKeyScope) {
+			fail(c, http.StatusConflict, err.Error())
 			return
 		}
 		fail(c, http.StatusInternalServerError, "update channel config failed")
@@ -1387,7 +1417,7 @@ func (s *Server) v1UpdateChannelConfig(c *gin.Context) {
 // updateChannelConfig updates only explicitly supplied fields. The normalized
 // preset_id is authoritative after the offline backfill. Read-only metadata
 // and historical JSON cannot resurrect a removed relationship.
-func updateChannelConfig(db *gorm.DB, id uint64, up map[string]any) error {
+func (s *Server) updateChannelConfig(db *gorm.DB, id uint64, up map[string]any) error {
 	return db.Transaction(func(tx *gorm.DB) error {
 		mgr := relay.NewCredentialManager(tx, nil)
 		if _, changed := up["api_key_enc"]; changed {
@@ -1423,7 +1453,7 @@ func updateChannelConfig(db *gorm.DB, id uint64, up map[string]any) error {
 			return nil
 		}
 		parents := tx.Model(&relay.Channel{}).Where("owner_org_id=0 AND preset_id=? AND (raw_provider_type IS NULL OR raw_provider_type<>?)", id, "high_availability_group")
-		if _, changed := fields["credential_enc"]; changed {
+		if enc, changed := fields["credential_enc"].(string); changed {
 			var ids []uint64
 			if err := parents.Session(&gorm.Session{}).Clauses(clause.Locking{Strength: "UPDATE"}).Order("id").Pluck("id", &ids).Error; err != nil {
 				return err
@@ -1431,6 +1461,9 @@ func updateChannelConfig(db *gorm.DB, id uint64, up map[string]any) error {
 			for _, cid := range ids {
 				if !mgr.AllowsUnmanagedAccess(tx.Statement.Context, cid, id) {
 					return relay.ErrCredentialUnavailable
+				}
+				if err := s.syncPresetKeySlot(tx, cid, enc); err != nil {
+					return err
 				}
 			}
 			parents = parents.Where("id IN ?", ids)

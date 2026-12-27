@@ -342,7 +342,7 @@ func (s *Server) FetchNewAPIGroups(ctx context.Context, baseURL, apiKey, upstrea
 		}
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("User-Agent", "LAIAI-Gateway/2.0")
-		if bearer != "" && !isMaskedSecret(bearer) {
+		if usableChannelKey(bearer) {
 			req.Header.Set("Authorization", "Bearer "+bearer)
 		}
 		if userHeader != "" {
@@ -535,7 +535,7 @@ func (s *Server) syncSingleChannelConfigRate(ctx context.Context, id uint64, tri
 	applied := AppliedChannelRate(matched.Ratio, row.UpstreamSyncRateAdd, upCurr, stCurr, currRate)
 	prevRate := row.Rate
 
-	if err := updateChannelConfig(s.db.WithContext(ctx), row.ID, map[string]any{
+	if err := s.updateChannelConfig(s.db.WithContext(ctx), row.ID, map[string]any{
 		"rate":                   applied,
 		"upstream_currency":      upCurr,
 		"site_currency":          stCurr,

@@ -1130,29 +1130,26 @@ func (s *Server) v1AdminUpsertModel(c *gin.Context) {
 			}
 			return *p
 		}
-		if req.InputUSDPer1M != nil || req.OutputUSDPer1M != nil || req.ImageUSD != nil || req.PerCallUSD != nil || req.BillingRuleID > 0 {
-			var existingPrice relay.ModelPrice
-			_ = tx.Where("model = ?", model).First(&existingPrice).Error
-			p := relay.ModelPrice{
-				Model:          model,
-				InputUSDPer1M:  existingPrice.InputUSDPer1M,
-				OutputUSDPer1M: existingPrice.OutputUSDPer1M,
-				ImageUSD:       existingPrice.ImageUSD,
-				PerCallUSD:     existingPrice.PerCallUSD,
-			}
-			if req.InputUSDPer1M != nil {
-				p.InputUSDPer1M = dVal(req.InputUSDPer1M)
-			}
-			if req.OutputUSDPer1M != nil {
-				p.OutputUSDPer1M = dVal(req.OutputUSDPer1M)
-			}
-			if req.ImageUSD != nil {
-				p.ImageUSD = dVal(req.ImageUSD)
-			}
-			if req.PerCallUSD != nil {
-				p.PerCallUSD = dVal(req.PerCallUSD)
-			}
-			if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "model"}}, UpdateAll: true}).Create(&p).Error; err != nil {
+		p := relay.ModelPrice{Model: model}
+		var columns []string
+		if req.InputUSDPer1M != nil {
+			p.InputUSDPer1M = dVal(req.InputUSDPer1M)
+			columns = append(columns, "input_usd_per_1m")
+		}
+		if req.OutputUSDPer1M != nil {
+			p.OutputUSDPer1M = dVal(req.OutputUSDPer1M)
+			columns = append(columns, "output_usd_per_1m")
+		}
+		if req.ImageUSD != nil {
+			p.ImageUSD = dVal(req.ImageUSD)
+			columns = append(columns, "image_usd")
+		}
+		if req.PerCallUSD != nil {
+			p.PerCallUSD = dVal(req.PerCallUSD)
+			columns = append(columns, "per_call_usd")
+		}
+		if len(columns) != 0 || req.BillingRuleID > 0 {
+			if err := upsertPriceColumns(tx, &p, columns); err != nil {
 				return err
 			}
 		}
@@ -1802,7 +1799,7 @@ func (s *Server) v1AdminTranslateDoc(c *gin.Context) {
 			continue
 		}
 		plain := s.decryptConfigSecret(ch.CredentialEnc)
-		if plain == "" || plain == "placeholder-key" {
+		if !usableChannelKey(plain) {
 			continue
 		}
 		if req.Model != "" && ch.ServesModel(req.Model) {
