@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -38,27 +39,32 @@ type createReq struct {
 // （{"Model":...} 曾被受理）——这里保持兼容：精确键优先，变体键回退；且**所有**大小写变体
 // 从 Params 剔除（否则 "Model" 变体键随透传进上游体，first-wins 解析器会用它顶掉平台权威值）。
 func bindCreateReq(c *gin.Context) (*createReq, error) {
-	return bindVideoJSON(c, "")
+	return bindVideoJSON(c, "", false)
 }
 
-func bindVideoJSON(c *gin.Context, modelHint string) (*createReq, error) {
+func bindVideoJSON(c *gin.Context, modelHint string, strictModel bool) (*createReq, error) {
 	all, err := readJSONBodyMap(c)
 	if err != nil {
 		return nil, err
 	}
-	rawCopy := make(map[string]any, len(all))
-	for k, v := range all {
-		rawCopy[k] = v
-	}
+	rawCopy := maps.Clone(all)
+	seenModel := false
 	req := &createReq{}
 	req.Model, _ = all["model"].(string)
 	req.Content, _ = all["content"].([]any)
 	for k, v := range all {
 		if strings.EqualFold(k, "model") {
+			model, _ := v.(string)
+			// 新动作允许单个旧拼写，不能把重复键或错误类型当成继承父模型。
+			if strictModel && (seenModel || strings.TrimSpace(model) == "") {
+				return nil, errMissingModelContent
+			}
+			seenModel = true
 			if req.Model == "" {
-				req.Model, _ = v.(string)
+				req.Model = model
 			}
 			delete(all, k)
+			delete(rawCopy, k)
 		} else if strings.EqualFold(k, "content") {
 			if req.Content == nil {
 				req.Content, _ = v.([]any)
@@ -87,9 +93,6 @@ func bindVideoJSON(c *gin.Context, modelHint string) (*createReq, error) {
 		return nil, errMissingModelContent
 	}
 	if fromFlat {
-		delete(rawCopy, "model")
-		delete(rawCopy, "Model")
-		delete(rawCopy, "MODEL")
 		req.RawBody = rawCopy
 	}
 	if len(all) > 0 {

@@ -158,6 +158,7 @@ func taskToOfficialView(t *Task) forward.OfficialTaskView {
 		}
 	}
 	return forward.OfficialTaskView{
+		Phase: t.Phase, ReasonCode: t.ReasonCode, NextPollMS: t.NextPollMS,
 		Versioned: t.WorkflowVersion == 2, DurationMS: durationMS(meta.Duration), DurationSource: meta.DurationSource, Results: results,
 		TaskID:                t.TaskID,
 		Model:                 t.Model,
@@ -283,6 +284,10 @@ func (s *Service) HandleArkNativeList(c *gin.Context) {
 	}
 	rows := []Task{}
 	if err := q.Order("id DESC").Offset((pageNum - 1) * pageSize).Limit(pageSize).Find(&rows).Error; err != nil {
+		denyUnavailable(c)
+		return
+	}
+	if err := s.loadListArtifacts(c.Request.Context(), key.OrgID, rows); err != nil {
 		denyUnavailable(c)
 		return
 	}
@@ -561,43 +566,48 @@ func (s *Service) HandleDashScopeNativeGet(c *gin.Context) {
 	if t.Provider == "volcengine_media_enhance" || strings.HasPrefix(meta.InboundPath, "/api/v1/tools/") ||
 		strings.HasPrefix(strings.ToLower(t.Model), "vve-") ||
 		strings.HasPrefix(strings.ToLower(t.Model), "vvs-") {
-		mkStatus := "running"
-		switch t.Status {
-		case StatusQueued:
-			mkStatus = "pending"
-		case StatusSucceeded:
-			mkStatus = "success"
-		case StatusFailed:
-			mkStatus = "failed"
-		case StatusCancelled:
-			mkStatus = "cancelled"
-		}
-		resp := gin.H{
-			"task_id": t.TaskID,
-			"status":  mkStatus,
-		}
-		if mkStatus == "success" && t.ResultURL != "" {
-			resultObj := gin.H{"video_url": t.ResultURL}
-			if t.WorkflowVersion == 2 {
-				taskToOfficialView(t).WriteDuration(resultObj)
-			} else if meta.Duration > 0 {
-				resultObj["duration"] = meta.Duration
-			}
-			if meta.Resolution != "" {
-				resultObj["resolution"] = meta.Resolution
-			}
-			if meta.FPS > 0 {
-				resultObj["fps"] = meta.FPS
-			}
-			resp["result"] = resultObj
-		}
-		if (mkStatus == "failed" || mkStatus == "cancelled") && t.FailReason != "" {
-			resp["error"] = t.FailReason
-		}
-		c.JSON(http.StatusOK, resp)
+		c.JSON(http.StatusOK, mediaKitResponse(t, meta))
 		return
 	}
 	c.JSON(http.StatusOK, forward.WrapDashScopeQuery(taskToOfficialView(t)))
+}
+
+func mediaKitResponse(t *Task, meta *taskRequestMeta) map[string]any {
+	view := taskToOfficialView(t)
+	mkStatus := "running"
+	switch t.Status {
+	case StatusQueued:
+		mkStatus = "pending"
+	case StatusSucceeded:
+		mkStatus = "success"
+	case StatusFailed:
+		mkStatus = "failed"
+	case StatusCancelled:
+		mkStatus = "cancelled"
+	}
+	resp := gin.H{
+		"task_id": t.TaskID,
+		"status":  mkStatus,
+	}
+	if mkStatus == "success" && t.ResultURL != "" {
+		resultObj := gin.H{"video_url": t.ResultURL}
+		if t.WorkflowVersion == 2 {
+			view.WriteDuration(resultObj)
+		} else if meta.Duration > 0 {
+			resultObj["duration"] = meta.Duration
+		}
+		if meta.Resolution != "" {
+			resultObj["resolution"] = meta.Resolution
+		}
+		if meta.FPS > 0 {
+			resultObj["fps"] = meta.FPS
+		}
+		resp["result"] = resultObj
+	}
+	if (mkStatus == "failed" || mkStatus == "cancelled") && t.FailReason != "" {
+		resp["error"] = t.FailReason
+	}
+	return view.WithState(resp)
 }
 
 // HandleMediaKitNativeCreate 处理 POST /api/v1/tools/enhance-video*（火山 MediaKit 画质增强）。
@@ -627,7 +637,7 @@ func (s *Service) HandleMediaKitNativeCreate(c *gin.Context) {
 		s.writeSubmitError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"task_id": t.TaskID, "status": "pending"})
+	c.JSON(http.StatusOK, mediaKitResponse(t, parseTaskRequestMeta(t.RequestMetaJSON)))
 }
 
 func firstStrFromMap(m map[string]any, key string) string {

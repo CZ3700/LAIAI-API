@@ -277,6 +277,36 @@ func (s *Service) customerArtifacts(ctx context.Context, t *Task) *gorm.DB {
 	return s.DB.WithContext(ctx).Model(&taskArtifact{}).Where("task_id=? AND org_id=? AND stage=? AND visibility='customer'", t.TaskID, t.OrgID, t.Stage)
 }
 
+func (t *Task) applyArtifactPolicy(disabled bool) {
+	t.hideArtifacts = disabled
+	if disabled && t.Status == StatusSucceeded {
+		t.ResultURL = "/v1/videos/" + t.TaskID + "/content"
+	}
+}
+
+// GET, idempotent replay and customer delivery must all present the same
+// authorized artifacts under the current rollback switch, even for old runs.
+func (s *Service) loadCustomerView(ctx context.Context, t *Task, cfg *mediaPolicy) error {
+	if t.WorkflowVersion != 2 {
+		return nil
+	}
+	if cfg == nil {
+		if t.Status != StatusSucceeded {
+			return nil
+		}
+		policy, err := s.policy(ctx)
+		if err != nil {
+			return err
+		}
+		cfg = &policy
+	}
+	t.applyArtifactPolicy(cfg.DisableArtifactAPI)
+	if t.Status != StatusSucceeded {
+		return nil
+	}
+	return s.loadArtifactViews(ctx, t)
+}
+
 // The IDs are taken from the already-authorized page, never directly from
 // task_ids. Restrict all rows to the same organization, stage and visibility.
 func (s *Service) loadListArtifacts(ctx context.Context, orgID uint64, tasks []Task) error {
@@ -284,7 +314,11 @@ func (s *Service) loadListArtifacts(ctx context.Context, orgID uint64, tasks []T
 	byID := make(map[string]*Task)
 	for i := range tasks {
 		t := &tasks[i]
-		if t.WorkflowVersion == 2 && t.Status == StatusSucceeded && t.OrgID == orgID {
+		if t.WorkflowVersion != 2 {
+			t.restoreLegacyPhase()
+			continue
+		}
+		if t.OrgID == orgID {
 			ids = append(ids, t.TaskID)
 			byID[t.TaskID] = t
 		}
@@ -296,11 +330,29 @@ func (s *Service) loadListArtifacts(ctx context.Context, orgID uint64, tasks []T
 	if err != nil {
 		return err
 	}
-	if cfg.DisableArtifactAPI {
-		for id, t := range byID {
-			t.hideArtifacts = true
-			t.ResultURL = "/v1/videos/" + id + "/content"
+	var runs []taskRun
+	if err := s.DB.WithContext(ctx).Select("task_id,org_id,api_key_id,phase,revision,stage,next_due,reason_code").
+		Where("org_id=? AND task_id IN ?", orgID, ids).Find(&runs).Error; err != nil {
+		return err
+	}
+	if len(runs) != len(ids) {
+		return errUnavailable
+	}
+	ids = ids[:0]
+	for i := range runs {
+		r := &runs[i]
+		t := byID[r.TaskID]
+		if t == nil || t.APIKeyID != r.APIKeyID {
+			return errUnavailable
 		}
+		t.attachRun(r)
+		t.applyArtifactPolicy(cfg.DisableArtifactAPI)
+		if t.Status == StatusSucceeded {
+			ids = append(ids, t.TaskID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
 	}
 	var rows []struct {
 		TaskID string

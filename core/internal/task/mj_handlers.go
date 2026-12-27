@@ -109,7 +109,25 @@ func (s *Service) HandleMJSubmit(c *gin.Context) {
 		s.Log.Error("mj submit failed", "err", summarizeSubmitErr(err))
 		mjResp(c, 4, "submit failed", "")
 	default:
-		mjResp(c, 1, "提交成功", t.TaskID)
+		// code=1 acknowledges the local task ID clients need to poll. It
+		// cannot also claim provider acceptance when the POST outcome is unknown.
+		description := "提交成功"
+		switch t.Phase {
+		case phaseConfirming, phaseDispatching, phaseReserved:
+			description = "提交确认中"
+		case phaseCancelPending:
+			description = "取消确认中"
+		case phaseTerminal:
+			switch t.Status {
+			case StatusFailed:
+				description = "任务已失败"
+			case StatusCancelled:
+				description = "任务已取消"
+			case StatusSucceeded:
+				description = "任务已完成"
+			}
+		}
+		c.JSON(http.StatusOK, taskToOfficialView(t).WithState(gin.H{"code": 1, "description": description, "result": t.TaskID}))
 	}
 }
 
@@ -209,7 +227,7 @@ func (s *Service) mjProxyFetch(c *gin.Context, t *Task) ([]byte, bool) {
 func mjTaskShape(t *Task) map[string]any {
 	status := map[string]string{
 		StatusQueued: "SUBMITTED", StatusRunning: "IN_PROGRESS",
-		StatusSucceeded: "SUCCESS", StatusFailed: "FAILURE",
+		StatusSucceeded: "SUCCESS", StatusFailed: "FAILURE", StatusCancelled: "CANCEL",
 	}[t.Status]
 	progress := ""
 	if t.Status == StatusSucceeded {
@@ -223,7 +241,7 @@ func mjTaskShape(t *Task) map[string]any {
 	if t.FinishedAt != nil {
 		shape["finishTime"] = t.FinishedAt.UnixMilli()
 	}
-	return shape
+	return taskToOfficialView(t).WithState(shape)
 }
 
 // HandleMJList：POST /mj/task/list-by-condition {ids:[...]}。DB 合成（不放大上游），上限 30。

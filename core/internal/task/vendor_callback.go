@@ -740,6 +740,8 @@ func buildClientCallbackPayload(t *Task, meta *taskRequestMeta) map[string]any {
 		return forward.WrapViduQuery(taskToOfficialView(t))
 	case strings.Contains(lowPath, "/v2/video_generation"):
 		return forward.WrapMiniMaxV2Query(taskToOfficialView(t))
+	case strings.HasPrefix(lowPath, "/api/v1/tools/"):
+		return mediaKitResponse(t, meta)
 	case strings.Contains(lowPath, "/services/aigc/video-generation/video-synthesis"):
 		return forward.WrapDashScopeQuery(taskToOfficialView(t))
 	case strings.Contains(lowPath, "/text-to-video/") || strings.Contains(lowPath, "/image-to-video/") || strings.Contains(lowPath, "/omni-video/"):
@@ -756,14 +758,14 @@ func buildClientCallbackPayload(t *Task, meta *taskRequestMeta) map[string]any {
 		case StatusCancelled:
 			status = "CANCEL"
 		}
-		return map[string]any{
+		return taskToOfficialView(t).WithState(map[string]any{
 			"id":         t.TaskID,
 			"action":     strings.ToUpper(strings.TrimPrefix(strings.ToLower(t.Model), mjModelPrefix)),
 			"status":     status,
 			"imageUrl":   t.ResultURL,
 			"failReason": t.FailReason,
 			"submitTime": t.SubmittedAt.UnixMilli(),
-		}
+		})
 	default:
 		return buildOpenAITaskMap(t)
 	}

@@ -238,14 +238,8 @@ func (s *Service) getForKey(ctx context.Context, key *identity.APIKey, id string
 	if err := s.loadRun(ctx, &t); err != nil {
 		return nil, err
 	}
-	t.hideArtifacts = cfg.DisableArtifactAPI
-	if t.WorkflowVersion == 2 && t.Status == StatusSucceeded {
-		if t.hideArtifacts {
-			t.ResultURL = "/v1/videos/" + t.TaskID + "/content"
-		}
-		if err := s.loadArtifactViews(ctx, &t); err != nil {
-			return nil, err
-		}
+	if err := s.loadCustomerView(ctx, &t, &cfg); err != nil {
+		return nil, err
 	}
 	return &t, nil
 }

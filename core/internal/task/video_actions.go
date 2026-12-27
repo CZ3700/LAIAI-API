@@ -129,7 +129,7 @@ func readVideoUpload(req *http.Request) (*createReq, []videoPart, error) {
 	return &createReq{Model: model, Content: []any{map[string]any{"type": "text", "text": prompt}}, Params: fields}, parts, nil
 }
 
-func bindVideoRequest(c *gin.Context, modelHint string) (*createReq, []videoPart, error) {
+func bindVideoRequest(c *gin.Context, modelHint string, strictModel bool) (*createReq, []videoPart, error) {
 	if c.Request.ContentLength > relay.MaxRequestBodySize {
 		return nil, nil, &http.MaxBytesError{Limit: relay.MaxRequestBodySize}
 	}
@@ -137,7 +137,7 @@ func bindVideoRequest(c *gin.Context, modelHint string) (*createReq, []videoPart
 	case "multipart/form-data":
 		return readVideoUpload(c.Request)
 	case "", "application/json":
-		req, err := bindVideoJSON(c, modelHint)
+		req, err := bindVideoJSON(c, modelHint, strictModel)
 		return req, nil, err
 	default:
 		return nil, nil, errors.New("unsupported video encoding")
@@ -168,7 +168,7 @@ func (s *Service) handleVideo(c *gin.Context, action string) {
 		}
 		hint = remixParent.Model
 	}
-	req, parts, err := bindVideoRequest(c, hint)
+	req, parts, err := bindVideoRequest(c, hint, action != "generate")
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
@@ -186,7 +186,18 @@ func (s *Service) handleVideo(c *gin.Context, action string) {
 	}
 	in := SubmitInput{Model: req.Model, Content: req.Content, Params: req.Params, RawBody: req.RawBody, parts: parts, Action: action}
 	if action != "generate" {
-		parent, _ := req.Params["parent_id"].(string)
+		var parent string
+		for key, value := range req.Params {
+			if !strings.EqualFold(key, "parent_id") {
+				continue
+			}
+			id, _ := value.(string)
+			if key != "parent_id" || id == "" || len(id) > 128 || url.PathEscape(id) != id {
+				taskErr(c, 400, "invalid parent_id")
+				return
+			}
+			parent = id
+		}
 		if action == "remix" {
 			if parent != "" && parent != c.Param("id") {
 				taskErr(c, 400, "conflicting parent_id")
