@@ -147,6 +147,12 @@ func TestE05VendorAlibabaImageTasks(t *testing.T) {
 					}
 					created := aliHTTP(t, base, "POST", path+"?ignored=1", r.key, body, headers, 200)
 					id, _ := aliOutput(t, created, "PENDING")
+					var version struct{ Protocol, Trace string }
+					if err := r.peer.Raw(`SELECT t.request_meta_json::jsonb->>'adapter_version' AS protocol,
+                        s.trace_adapter_version AS trace FROM tasks t JOIN task_steps s USING(task_id)
+                        WHERE t.task_id=?`, id).Scan(&version).Error; err != nil || version.Protocol != "dashscope-image-v1" || version.Trace != version.Protocol {
+						t.Fatalf("image version metadata=%q step=%q err=%v", version.Protocol, version.Trace, err)
+					}
 					var held bool
 					if err := r.db.Raw(`SELECT t.modality='image' AND t.est_tokens=4 AND t.hold_amount_usd=0.14 AND h.amount=0.14 AND a.held_amount=0.14 FROM tasks t JOIN ledger_holds h ON t.hold_id=h.id JOIN ledger_accounts a ON a.id=h.account_id WHERE t.task_id=?`, id).Scan(&held).Error; err != nil || !held {
 						t.Fatalf("wrong image reservation: %v", err)
