@@ -2,16 +2,22 @@
 
 ## 按参考标签合并
 
-六个目录分别由下文的 `chat`、`retrieval`、`ollama`、`cloud`、`apps` 和 `scoped` 采集。使用同一干净提交和同一套夹具。`catalog.py` 按完整提交复核构建身份、原始观测、清单及直连结果。输出 `channels.tsv` 和 `summary.json`。候选有差异仍可查看分类和分母，命令返回非零。
+七个目录分别由下文的 `chat`、`retrieval`、`ollama`、`cloud`、`apps`、`scoped` 和 `spark` 采集。使用同一干净提交和同一套夹具。`catalog.py` 按完整提交复核构建身份、原始观测、清单及直连结果。输出 `channels.tsv` 和 `summary.json`。候选有差异仍可查看分类和分母，命令返回非零。
 
 ```bash
 d=scripts/relay-conformance/drivers
-args=(--chat "$CHAT" --retrieval "$RETRIEVAL" --ollama "$OLLAMA" --cloud "$CLOUD" --apps "$APPS" --scoped "$SCOPED" --commit "$CANDIDATE" --out "$REPORT")
+args=(--chat "$CHAT" --retrieval "$RETRIEVAL" --ollama "$OLLAMA" --cloud "$CLOUD" --apps "$APPS" --scoped "$SCOPED" --spark "$SPARK" --commit "$CANDIDATE" --out "$REPORT")
 python3 -B "$d/catalog.py" "${args[@]}"
 python3 -B "$d/catalog.py" "${args[@]}" --verify
 ```
 
-60 个登记标签中，本组三方对照选取 43 个，合计 47 种操作与配置。4 号同时测兼容路径及原生路径，38 号同时测向量和重排，37 与 49 号同时测匿名和显式用户，每种都只计一个标签。一个标签内所有登记样本都符合才计为该组满足。表中同一行的多组分数按操作列的顺序对应。其余 17 个逐项注明原因或待核验范围。该表不推断其他协议、插件、真实账户或生产可用性。同一参考驱动对应多个厂商品牌时，未独立验证的参数仍未覆盖。旧清单须用生成它的提交复核。
+60 个登记标签中，本组三方对照选取 44 个，合计 48 种操作与配置。4 号同时测兼容路径及原生路径，38 号同时测向量和重排，37 与 49 号同时测匿名和显式用户，每种都只计一个标签。一个标签内所有登记样本都符合才计为该组满足。表中同一行的多组分数按操作列的顺序对应。其余 16 个逐项注明原因或待核验范围。该表不推断其他协议、插件、真实账户或生产可用性。同一参考驱动对应多个厂商品牌时，未独立验证的参数仍未覆盖。旧清单须用生成它的提交复核。
+
+## 星火原生 WebSocket
+
+运行 `python3 -B "$d/run.py" --matrix spark --out "$SPARK" --base "$BASE" --new-api "$NEW" --inventory "$INVENTORY"`。标签 18 限定为 SparkDesk v3.5 文本，使用 TLS 回环模拟。比较普通响应、带正确 HTTP 类型和结束语义的流、拒绝、无授权和无路由。三个直连场景也验证握手、请求域、内容与结果。未访问讯飞服务。
+
+[固定版本的参考驱动](https://github.com/QuantumNous/new-api/blob/0143253591179419b6a1a374ee8e350018dd6c66/relay/channel/xunfei/relay-xunfei.go)把目标地址写在内部。采集时核对源码摘要，通过 Go 测试 overlay 仅将 Dialer 的连接与测试证书信任指向本地 TLS 夹具。两种鉴权字段拼写在正确签名时都予记录并接受，不推断真实厂商兼容性。LAIAI 原版只提供 `spark` HTTP 兼容路径，候选使用显式配置的 `spark_ws`。本组比较原生接入，HTTP 兼容路径另测。详见[协议与范围](../../../docs/relay-kernel/vendor-spark.md)。
 
 ## 应用对话
 

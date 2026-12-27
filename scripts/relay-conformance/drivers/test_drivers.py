@@ -5,6 +5,39 @@ import run as probe
 
 
 class DriverTest(unittest.TestCase):
+    def test_spark_ws_has_an_independent_handshake_and_terminal(self):
+        p, = probe.Spark.profiles()
+        self.assertEqual((18, "spark_ws"), (p["id"], p["provider"]))
+        call = dict(path="/v3.5/chat", model=p["model"], stream=True, post=False,
+                    auth="spark-signature", matches=True)
+        row = dict(id=18, kind="stream", status=101, valid=True, error=False,
+                   role="assistant", model="", text=probe.answer(p), mime="websocket",
+                   done=1, finish=["2"], calls=[call])
+        self.assertEqual([], probe.failures(p, row, True))
+        self.assertIn("wire", probe.failures(p, dict(row, calls=[dict(call, post=True)]), True))
+        self.assertIn("wire", probe.failures(p, dict(row, calls=[dict(call, auth="invalid")]), True))
+        self.assertIn("wire", probe.failures(p, dict(row, calls=[call, call]), True))
+        self.assertIn("success", probe.failures(p, dict(row, status=200), True))
+        self.assertIn("terminal", probe.failures(p, dict(row, done=0), True))
+        self.assertIn("delivery", probe.failures(p, dict(row, finish=[]), True))
+        wire = dict(row, status=200, model=p["model"], mime="text/event-stream", finish=["stop"])
+        self.assertEqual([], probe.failures(p, wire))
+        alt = dict(call, auth="spark-username")
+        self.assertEqual([], probe.failures(p, dict(wire, calls=[alt])))
+        self.assertIn("wire", probe.failures(p, dict(row, calls=[alt]), True))
+        self.assertIn("delivery", probe.failures(p, dict(wire, model="")))
+        failed = dict(row, kind="refused", error=True, done=0, finish=[], role="", text="")
+        self.assertEqual([], probe.failures(p, failed, True))
+        self.assertIn("rejection", probe.failures(p, dict(failed, status=200), True))
+        refused = dict(failed, status=502, mime="application/json")
+        self.assertEqual([], probe.failures(p, refused))
+        self.assertIn("rejection", probe.failures(p, dict(refused, error=False)))
+        self.assertIn("rejection", probe.failures(p, dict(refused, text="partial")))
+
+    def test_network_overlay_requires_the_pinned_dialer(self):
+        with self.assertRaises(ValueError):
+            probe.Spark.inject_loopback("package xunfei\n")
+
     def test_scoped_app_is_a_separate_control_for_the_same_models(self):
         anon = probe.Apps.profiles()
         scoped = probe.ScopedApps.profiles()

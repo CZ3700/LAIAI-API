@@ -11,7 +11,7 @@ import run
 
 ARMS = (run.DIRECT, *run.ARMS)
 SUITES = {"chat": run, "retrieval": retrieval, "ollama": run.Ollama, "cloud": run.Cloud,
-          "apps": run.Apps, "scoped": run.ScopedApps}
+          "apps": run.Apps, "scoped": run.ScopedApps, "spark": run.Spark}
 # Absence from these gateway comparisons says nothing about a different
 # operation, one-sided fixtures, a plugin, or live availability.
 OUTSIDE = {
@@ -21,7 +21,6 @@ OUTSIDE = {
     11: "旧版 PaLM 协议未测",
     15: "百度旧协议未测，不复用编号 46",
     16: "智谱旧协议未测，不复用编号 26",
-    18: "讯飞专用传输未测",
     21: "AIProxyLibrary 在固定参考版的模型列表中被跳过，未核验独立业务",
     36: "按音乐任务动作核验",
     50: "按 Kling 任务动作核验",

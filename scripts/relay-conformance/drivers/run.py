@@ -111,6 +111,8 @@ def answer(p):
 
 
 def endpoint(p, kind, arm=None):
+    if p["id"] == 18:
+        return "/v3.5/chat"
     if p["id"] == 49:
         return "/v3/chat"
     if p["id"] == 37:
@@ -167,11 +169,16 @@ def failures(p, row, direct=False, arm=None):
                     calls.append(dict(calls[0], post=False, path=path))
             else:
                 calls[0]["stream"] = kind == "stream" or arm != "new_api"
+        if p["id"] == 18:
+            calls[0].update(auth="spark-signature", stream=True, post=False)
+            if not direct and len(row["calls"]) == 1 and row["calls"][0].get("auth") == "spark-username":
+                calls[0]["auth"] = "spark-username"
     if fingerprint(calls) != fingerprint(row["calls"]):
         faults.append("wire")
     status = row["status"]
     if row["valid"] is not True:
         faults.append("parse")
+    socket = direct and p["id"] == 18
     if kind in ("json", "stream"):
         role, finish = "assistant", "stop"
         mime, done = ("text/event-stream", 1) if kind == "stream" else ("application/json", 0)
@@ -187,12 +194,14 @@ def failures(p, row, direct=False, arm=None):
             mime, finish, done = "text/event-stream", "completed", 1
         if direct and p["id"] in (24, 41):
             role, finish, done = "model", "STOP", 0
-        if status != 200 or row["error"] is not False:
+        if socket:
+            mime, finish, done = "websocket", "2", 1
+        if status != (101 if socket else 200) or row["error"] is not False:
             faults.append("success")
         if (
             row["text"] != answer(p)
             or row["role"] != role
-            or row["model"] != p["model"]
+            or row["model"] != ("" if socket else p["model"])
             or row["finish"] != [finish]
         ):
             faults.append("delivery")
@@ -200,6 +209,8 @@ def failures(p, row, direct=False, arm=None):
             faults.append("terminal")
     else:
         allowed = {"unauthorized": {401}, "unrouted": {400, 403, 404, 422, 503}, "refused": {400}}
+        if p["id"] == 18:
+            allowed["refused"] = {101} if socket else {400, 502}
         if (
             status not in allowed[kind]
             or row["error"] is not True
@@ -208,7 +219,7 @@ def failures(p, row, direct=False, arm=None):
             or row["done"]
             or row["finish"]
             or row["model"]
-            or row["mime"] != "application/json"
+            or row["mime"] != ("websocket" if socket else "application/json")
         ):
             faults.append("rejection")
     return faults
@@ -238,7 +249,8 @@ def index(rows, direct=False, *, providers=PROVIDERS):
                 set(call) == WIRE_FIELDS
                 and type(call["path"]) is str
                 and type(call["model"]) is str
-                and call["auth"] in (*KEY_HEADERS.values(), "bearer", "invalid", "query-key")
+                and call["auth"] in (*KEY_HEADERS.values(), "bearer", "invalid", "query-key",
+                                     "spark-signature", "spark-username")
                 and all(type(call[x]) is bool for x in ("stream", "matches", "post")),
                 "bad call",
             )
@@ -289,6 +301,30 @@ class Cloud:
     @staticmethod
     def index(rows, direct=False):
         return index(rows, direct, providers=(33, 41))
+
+
+class Spark:
+    SCOPE = "G2 SparkDesk v3.5, synthetic TLS WebSocket, reference transport overlay, no live account"
+    SOURCE = "6e370aa46c89d389e5d67335181b3a9b7306c193a936bb1df1ee53682c3f5567"
+
+    @staticmethod
+    def profiles():
+        origin = "https://spark-api.xf-yun.com"
+        return [dict(id=18, provider="spark_ws", dialect="spark_ws", target=origin,
+                     reference=origin, model="SparkDesk-v3.5", override="")]
+
+    @staticmethod
+    def index(rows, direct=False):
+        return index(rows, direct, providers=(18,))
+
+    @staticmethod
+    def inject_loopback(src):
+        # This release constructs a private Dialer with a hard-coded public
+        # destination. Inject only its network and trusted test TLS settings.
+        marker = "d := websocket.Dialer{\n\t\tHandshakeTimeout: 5 * time.Second,\n\t}"
+        require(src.count(marker) == 1 and "G2FixtureDialer" not in src, "unexpected Spark transport")
+        local = "d := G2FixtureDialer\n\td.HandshakeTimeout = 5 * time.Second"
+        return src.replace(marker, local) + "\nvar G2FixtureDialer websocket.Dialer\n"
 
 
 class Ollama:
@@ -367,6 +403,9 @@ def manifest(root, commit, binaries, suite):
             "coze_test.go.txt",
             "native_test.go.txt",
             "retrieval_test.go.txt",
+            "spark_test.go.txt",
+            "spark_laiai_test.go.txt",
+            "spark_newapi_test.go.txt",
             "retrieval.py",
             "laiai_test.go.txt",
             "newapi_test.go.txt",
@@ -420,6 +459,8 @@ def capture(arm, checkout, commit, suite):
     new = arm == "new_api"
     folder = "router" if new else "core/internal/server"
     base = "newapi" if new else "laiai"
+    if suite is Spark:
+        base = "spark_" + base
     package = b"router" if new else b"server"
     with tempfile.TemporaryDirectory(prefix="relay-drivers-", dir="/tmp") as tmp:
         root = Path(tmp).resolve()
@@ -427,12 +468,21 @@ def capture(arm, checkout, commit, suite):
         files = {
             checkout / folder / "g2_channels_test.go": HERE / (base + "_test.go.txt"),
         }
-        for part in ("common", "native", "retrieval", "cloud", "app", "coze"):
+        shared_parts = ("common", "native", "retrieval", "cloud", "app", "coze")
+        if suite is Spark:
+            shared_parts += ("spark",)
+        for part in shared_parts:
             shared = (HERE / (part + "_test.go.txt")).read_bytes()
             fixture = root / (part + ".go")
             fixture.write_bytes(shared.replace(b"package main\n", b"package " + package + b"\n", 1))
             files[checkout / folder / ("g2_" + part + "_test.go")] = fixture
         require(not any(path.exists() for path in files), "overlay conflict")
+        if new and suite is Spark:
+            src = checkout / "relay/channel/xunfei/relay-xunfei.go"
+            require(digest(src) == Spark.SOURCE, "unexpected Spark reference digest")
+            dest = root / "reference_transport.go"
+            dest.write_text(Spark.inject_loopback(src.read_text(encoding="utf-8")), encoding="utf-8")
+            files[src] = dest
         write_json(root / "overlay.json", {"Replace": {str(k): str(v) for k, v in files.items()}})
         write_json(root / "cases.json", suite.profiles())
         exe = root / "probe.test"
@@ -447,7 +497,7 @@ def capture(arm, checkout, commit, suite):
         cmd = [
             *isolation(root, root, root),
             exe,
-            "-test.run=^TestG2(Channels|Observer|NativeObserver|RetrievalObserver|CloudObserver|AppObserver|CozeObserver)$",
+            "-test.run=^TestG2(Channels|Observer|NativeObserver|RetrievalObserver|CloudObserver|AppObserver|CozeObserver|SparkObserver)$",
             "-test.count=1",
             "-test.timeout=180s",
         ]
@@ -509,7 +559,7 @@ def main():
     p.add_argument("--commit")
     p.add_argument("--verify", action="store_true")
     suites = {"chat": sys.modules[__name__], "retrieval": retrieval, "ollama": Ollama, "cloud": Cloud,
-              "apps": Apps, "scoped": ScopedApps}
+              "apps": Apps, "scoped": ScopedApps, "spark": Spark}
     p.add_argument("--matrix", choices=suites, default="chat")
     args = p.parse_args()
     suite = suites[args.matrix]
