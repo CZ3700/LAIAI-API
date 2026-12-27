@@ -89,6 +89,9 @@ func (v probeVector) nativeFeatures(m map[string]any) {
 		if len(v.window) > 0 {
 			m["input"] = v.window
 			m["instructions"] = "Acknowledge the supplied compacted window."
+			if v.windowSource != "" {
+				m["instructions"] = "Confirm this window by returning only " + v.challenge
+			}
 		}
 	}
 }
@@ -97,26 +100,34 @@ func (v probeVector) nativeFeatures(m map[string]any) {
 // same registered endpoint and account, then pass every item back unchanged.
 // The compacted bytes live only within this probe and are never logged.
 func (t *probeTarget) compactWindow(ctx context.Context, credential string, v probeVector) ([]json.RawMessage, error) {
-	p, ok := lookupProfile(t.ch, t.profile.Model, ModeResponsesCompact)
-	if !ok || p.Suspended || p.Features["compaction"].Level != levelNative || p.Project != t.profile.Project || p.Deployment != t.profile.Deployment || p.Region != t.profile.Region {
-		return nil, ErrProbeTarget
-	}
-	spec, err := modeUpstreamSpec(t.ch, ModeResponsesCompact, p.Model)
-	if err != nil {
-		return nil, err
-	}
 	compact := *t
-	compact.profile, compact.spec = p, spec
-	req, err := compact.build(ctx, credential, v.request(p))
+	if v.windowSource != "" {
+		v = probeVector{feature: v.windowSource, challenge: "probe_" + newRequestID()}
+	} else {
+		p, ok := lookupProfile(t.ch, t.profile.Model, ModeResponsesCompact)
+		if !ok || p.Suspended || p.Features["compaction"].Level != levelNative || p.Project != t.profile.Project || p.Deployment != t.profile.Deployment || p.Region != t.profile.Region {
+			return nil, ErrProbeTarget
+		}
+		spec, err := modeUpstreamSpec(t.ch, ModeResponsesCompact, p.Model)
+		if err != nil {
+			return nil, err
+		}
+		compact.profile, compact.spec = p, spec
+	}
+	req, err := compact.build(ctx, credential, v.request(compact.profile))
 	if err != nil {
 		return nil, err
 	}
 	raw, err := compact.fetch(req, false)
-	if err != nil || v.verifyResponse(raw, ModeResponsesCompact) != nil {
+	if err != nil || v.verifyResponse(raw, compact.profile.Operation) != nil {
 		return nil, ErrProbeFailed
 	}
+	return extractProbeWindow(raw)
+}
+
+func extractProbeWindow(raw []byte) ([]json.RawMessage, error) {
 	var result nativeResponse
-	if json.Unmarshal(raw, &result) != nil {
+	if json.Unmarshal(raw, &result) != nil || !validateCompactWindow(result.Output) {
 		return nil, ErrProbeFailed
 	}
 	return result.Output, nil

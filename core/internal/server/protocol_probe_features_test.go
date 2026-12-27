@@ -133,11 +133,15 @@ func (f *enrollmentFixture) answer(req wireMap, transport, previous string) wire
 	input, _ := req["input"].([]any)
 	var window []any
 	_ = json.Unmarshal([]byte(compactWindow), &window)
-	if reflect.DeepEqual(window, input) {
+	if reflect.DeepEqual(window, input) || reflect.DeepEqual(input, []any{wireMap{"type": "compaction", "id": "cmp_proof", "encrypted_content": "opaque_proof"}}) {
 		if !mark("compaction") {
 			return wireMap{"id": id, "object": "response", "status": "failed", "output": []any{}}
 		}
 		challenge = "accepted"
+		instructions, _ := req["instructions"].(string)
+		if token, ok := strings.CutPrefix(instructions, "Confirm this window by returning only "); ok && fault != "compaction_nonce" {
+			challenge = token
+		}
 	}
 	trigger := false
 	for _, v := range input {
@@ -207,7 +211,11 @@ func (f *enrollmentFixture) answer(req wireMap, transport, previous string) wire
 		}
 	}
 	if trigger {
-		ans["output"] = append(ans["output"].([]any), wireMap{"type": "compaction", "id": "cmp_proof", "encrypted_content": "opaque_proof"})
+		items := []any{wireMap{"type": "compaction", "id": "cmp_proof", "encrypted_content": "opaque_proof"}}
+		if challenge != "" {
+			items = append(items, ans["output"].([]any)...)
+		}
+		ans["output"] = items
 	}
 	if tools, ok := req["tools"].([]any); ok && len(tools) > 0 {
 		tool, _ := tools[0].(wireMap)
@@ -373,6 +381,46 @@ func TestP13ClientProvenProfiles(t *testing.T) {
 	for _, name := range []string{"ws.prewarm", "ws.previous_response_id", "http.json_schema", "compact"} {
 		if _, ok := f.seen.Load(name); !ok {
 			t.Errorf("missing proof %s", name)
+		}
+	}
+}
+
+func TestP05InlineCompactionProofWithoutStandaloneEndpoint(t *testing.T) {
+	for _, op := range []string{"responses", "responses.ws"} {
+		for _, source := range []string{"item.compaction_trigger", "compact_threshold"} {
+			t.Run(op+"/"+source, func(t *testing.T) {
+				s, _ := setupRelayServer(t)
+				f := &enrollmentFixture{auth: "sk-upstream-secret"}
+				up := httptest.NewServer(f)
+				defer up.Close()
+				setupResponsesChannel(t, s, up.URL)
+				s.srv.relay.SetProtocolPolicy(relay.ProtocolPolicy{ProbeMode: "loopback"})
+				features := []string{"compaction", source}
+				if source == "compact_threshold" {
+					features = append(features, "context_management")
+				}
+				p := responsesProfile(op, features...)
+				for _, fault := range []string{source, "compaction", "compaction_nonce"} {
+					f.fault.Store(fault)
+					before := f.turn.Load()
+					w, _ := s.doAdmin(t, "POST", "/api/admin/channels/1/protocols/probe", wireMap{"model": "test-model", "profile": p})
+					if w.Code != 502 || f.turn.Load() <= before {
+						t.Errorf("unproven %s enrollment status=%d probes=%d", fault, w.Code, f.turn.Load()-before)
+					}
+				}
+				f.fault.Store("")
+				enrollClientModel(t, s, 1, p)
+				if _, ok := f.seen.Load("compact"); ok {
+					t.Error("crossed into an unregistered standalone compact endpoint")
+				}
+				transport := "http"
+				if op == "responses.ws" {
+					transport = "ws"
+				}
+				if _, ok := f.seen.Load(transport + ".compaction"); !ok {
+					t.Error("opaque replay not exercised")
+				}
+			})
 		}
 	}
 }

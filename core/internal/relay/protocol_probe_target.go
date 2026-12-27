@@ -105,11 +105,12 @@ func newProbeTarget(ch *Channel, p ProtocolProfile, mode string) (*probeTarget, 
 }
 
 type probeVector struct {
-	obfuscate bool
-	challenge string
-	feature   string
-	stream    string
-	window    []json.RawMessage
+	windowSource string
+	obfuscate    bool
+	challenge    string
+	feature      string
+	stream       string
+	window       []json.RawMessage
 }
 
 func (v probeVector) request(p ProtocolProfile) map[string]any {
@@ -244,6 +245,15 @@ func (t *probeTarget) fetch(req *http.Request, stream bool) ([]byte, error) {
 func (t *probeTarget) check(ctx context.Context, credential, feature string) error {
 	v := probeVector{feature: feature, challenge: "probe_" + newRequestID()}
 	if feature == "compaction" && t.profile.Operation != ModeResponsesCompact {
+		switch {
+		case t.profile.Features["item.compaction_trigger"].Level == levelNative:
+			v.windowSource = "item.compaction_trigger"
+		case t.profile.Features["context_management"].Level == levelNative && t.profile.Features["compact_threshold"].Level == levelNative:
+			v.windowSource = "compact_threshold"
+		}
+		if t.profile.Operation == ModeResponsesWS && v.windowSource != "" {
+			return t.checkSocket(ctx, credential, v)
+		}
 		window, err := t.compactWindow(ctx, credential, v)
 		if err != nil {
 			return err
