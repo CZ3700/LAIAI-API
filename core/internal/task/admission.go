@@ -363,37 +363,79 @@ func filterTaskProviders(q *gorm.DB, providers []string) *gorm.DB {
 }
 
 func (s *Service) getForKey(ctx context.Context, key *identity.APIKey, id string, allowShare bool) (*Task, error) {
-	q, cfg, err := s.taskScope(ctx, key, allowShare)
-	if err != nil {
-		return nil, err
-	}
-	var t Task
-	if err := q.Where("task_id=?", id).First(&t).Error; err != nil {
-		return nil, err
-	}
-	if err := s.loadRun(ctx, &t); err != nil {
-		return nil, err
-	}
-	if err := s.loadCustomerView(ctx, &t, &cfg); err != nil {
-		return nil, err
-	}
-	return &t, nil
+	return readTaskSnapshot(ctx, s, func(view *Service) (*Task, error) {
+		q, cfg, err := view.taskScope(ctx, key, allowShare)
+		if err != nil {
+			return nil, err
+		}
+		t, err := view.taskWithRun(ctx, q.Where("task_id=?", id))
+		if err != nil {
+			return nil, err
+		}
+		if err := view.loadCustomerView(ctx, t, &cfg); err != nil {
+			return nil, err
+		}
+		return t, nil
+	})
 }
 
-func (s *Service) listForKey(c *gin.Context, key *identity.APIKey, providers []string) (*gorm.DB, bool) {
-	q, _, err := s.taskScope(c.Request.Context(), key, true)
-	if err != nil {
-		denyUnavailable(c)
-		return nil, false
-	}
-	q = filterTaskProviders(q, providers)
-	if cursor := c.Query("cursor"); cursor != "" {
-		id, err := strconv.ParseUint(cursor, 10, 63)
+type taskListFilter struct {
+	providers, ids []string
+	status, model  string
+	offset, limit  int
+}
+type taskListPage struct {
+	rows  []Task
+	total int64
+}
+
+func (s *Service) listForKey(c *gin.Context, key *identity.APIKey, filter taskListFilter) (taskListPage, bool) {
+	var cursor uint64
+	if raw := c.Query("cursor"); raw != "" {
+		id, err := strconv.ParseUint(raw, 10, 63)
 		if err != nil || id == 0 {
 			taskErr(c, 400, "invalid task cursor")
-			return nil, false
+			return taskListPage{}, false
 		}
-		q = q.Where("id < ?", id)
+		cursor = id
+		filter.offset = 0
 	}
-	return q, true
+	ctx := c.Request.Context()
+	page, err := readTaskSnapshot(ctx, s, func(view *Service) (taskListPage, error) {
+		var page taskListPage
+		q, cfg, err := view.taskScope(ctx, key, true)
+		if err != nil {
+			return page, err
+		}
+		q = filterTaskProviders(q, filter.providers)
+		if cursor != 0 {
+			q = q.Where("id < ?", cursor)
+		}
+		if filter.status != "" {
+			q = q.Where("status = ?", filter.status)
+		}
+		if filter.model != "" {
+			q = q.Where("model = ?", filter.model)
+		}
+		if filter.ids != nil {
+			q = q.Where("task_id IN ?", filter.ids)
+		} else {
+			if err := q.Count(&page.total).Error; err != nil {
+				return page, err
+			}
+			q = q.Offset(filter.offset).Limit(filter.limit)
+		}
+		if err := q.Order("id DESC").Find(&page.rows).Error; err != nil {
+			return page, err
+		}
+		if err := view.loadListArtifacts(ctx, key.OrgID, page.rows, cfg.DisableArtifactAPI); err != nil {
+			return page, err
+		}
+		return page, nil
+	})
+	if err != nil {
+		denyUnavailable(c)
+		return taskListPage{}, false
+	}
+	return page, true
 }

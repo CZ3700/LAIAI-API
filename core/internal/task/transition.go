@@ -238,9 +238,6 @@ func (s *Service) sweepVersioned(ctx context.Context) {
 }
 
 func (s *Service) cancelWorkflow(ctx context.Context, t *Task) (*Task, error) {
-	if err := s.loadRun(ctx, t); err != nil {
-		return nil, err
-	}
 	// A draft can finish between authorization and the first lock. A newer
 	// revision is not proof of cancellation. Re-read it and stop the currently
 	// undispatched stage, or durably request cancellation of a live one.

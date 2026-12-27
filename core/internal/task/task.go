@@ -1475,14 +1475,10 @@ func (s *Service) abortSubmit(t *Task, reason string) {
 
 // Get：org 隔离读取（红线 5）。
 func (s *Service) Get(orgID uint64, taskID string) (*Task, error) {
-	t := &Task{}
-	if err := s.DB.Where("task_id = ? AND org_id = ?", taskID, orgID).First(t).Error; err != nil {
-		return nil, err
-	}
-	if err := s.loadRun(context.Background(), t); err != nil {
-		return nil, err
-	}
-	return t, nil
+	ctx := context.Background()
+	return readTaskSnapshot(ctx, s, func(view *Service) (*Task, error) {
+		return view.taskWithRun(ctx, view.DB.Where("task_id = ? AND org_id = ?", taskID, orgID))
+	})
 }
 
 // PollOnce：轮询一轮——超时清扫 + 未终态任务认领并并发查询上游转移，返回本轮观测到的活跃任务数。
@@ -2112,12 +2108,23 @@ func (s *Service) SyncTask(ctx context.Context, orgID uint64, idOrTaskID string,
 
 // CancelTask 取消在途任务并原子触发 CAS 失败退款（ledger.Release + Key 配额回退）。
 func (s *Service) CancelTask(ctx context.Context, orgID uint64, idOrTaskID string, admin bool) (*Task, error) {
-	t, err := s.findScopedTask(ctx, orgID, idOrTaskID, admin)
+	t, err := readTaskSnapshot(ctx, s, func(view *Service) (*Task, error) {
+		t, err := view.findScopedTask(ctx, orgID, idOrTaskID, admin)
+		if err != nil {
+			return nil, err
+		}
+		if t.Status != StatusQueued && t.Status != StatusRunning {
+			return nil, ErrTaskNotCancellable
+		}
+		if t.WorkflowVersion == 2 {
+			if err := view.loadRun(ctx, t); err != nil {
+				return nil, err
+			}
+		}
+		return t, nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	if t.Status != StatusQueued && t.Status != StatusRunning {
-		return nil, ErrTaskNotCancellable
 	}
 	if t.WorkflowVersion == 2 {
 		return s.cancelWorkflow(ctx, t)

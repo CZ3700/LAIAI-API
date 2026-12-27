@@ -386,7 +386,7 @@ func (s *Service) loadCustomerView(ctx context.Context, t *Task, cfg *mediaPolic
 
 // The IDs are taken from the already-authorized page, never directly from
 // task_ids. Restrict all rows to the same organization, stage and visibility.
-func (s *Service) loadListArtifacts(ctx context.Context, orgID uint64, tasks []Task) error {
+func (s *Service) loadListArtifacts(ctx context.Context, orgID uint64, tasks []Task, disableArtifactAPI bool) error {
 	ids := make([]string, 0, len(tasks))
 	byID := make(map[string]*Task)
 	for i := range tasks {
@@ -402,10 +402,6 @@ func (s *Service) loadListArtifacts(ctx context.Context, orgID uint64, tasks []T
 	}
 	if len(ids) == 0 {
 		return nil
-	}
-	cfg, err := s.policy(ctx)
-	if err != nil {
-		return err
 	}
 	var runs []taskRun
 	if err := s.DB.WithContext(ctx).Select("task_id,org_id,api_key_id,phase,revision,stage,next_due,reason_code").
@@ -424,7 +420,7 @@ func (s *Service) loadListArtifacts(ctx context.Context, orgID uint64, tasks []T
 		}
 		t.attachRun(r)
 		t.projectUnboundPhase()
-		t.applyArtifactPolicy(cfg.DisableArtifactAPI)
+		t.applyArtifactPolicy(disableArtifactAPI)
 		if t.Status == StatusSucceeded {
 			ids = append(ids, t.TaskID)
 		}

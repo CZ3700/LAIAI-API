@@ -243,38 +243,21 @@ func (s *Service) HandleArkNativeList(c *gin.Context) {
 	pageNum = max(1, pageNum)
 	pageSize = min(100, max(1, pageSize))
 
-	q, ok := s.listForKey(c, key, []string{"volcengine", "ark", "modelark", "atp_video"})
+	page, ok := s.listForKey(c, key, taskListFilter{
+		providers: []string{"volcengine", "ark", "modelark", "atp_video"},
+		offset:    (pageNum - 1) * pageSize, limit: pageSize,
+		status: strings.TrimSpace(c.Query("filter.status")),
+		model:  strings.TrimSpace(c.Query("filter.model")),
+	})
 	if !ok {
 		return
 	}
-	if c.Query("cursor") != "" {
-		pageNum = 1
-	}
-	if status := strings.TrimSpace(c.Query("filter.status")); status != "" {
-		q = q.Where("status = ?", status)
-	}
-	if model := strings.TrimSpace(c.Query("filter.model")); model != "" {
-		q = q.Where("model = ?", model)
-	}
-	var total int64
-	if err := q.Count(&total).Error; err != nil {
-		denyUnavailable(c)
-		return
-	}
-	rows := []Task{}
-	if err := q.Order("id DESC").Offset((pageNum - 1) * pageSize).Limit(pageSize).Find(&rows).Error; err != nil {
-		denyUnavailable(c)
-		return
-	}
-	if err := s.loadListArtifacts(c.Request.Context(), key.OrgID, rows); err != nil {
-		denyUnavailable(c)
-		return
-	}
+	rows := page.rows
 	items := make([]map[string]any, 0, len(rows))
 	for i := range rows {
 		items = append(items, forward.WrapVolcengineQuery(taskToOfficialView(&rows[i])))
 	}
-	resp := gin.H{"items": items, "total": total}
+	resp := gin.H{"items": items, "total": page.total}
 	if len(rows) == pageSize {
 		resp["next_cursor"] = strconv.FormatUint(rows[len(rows)-1].ID, 10)
 	}
@@ -455,26 +438,17 @@ func (s *Service) HandleKlingV3NativeList(c *gin.Context) {
 		taskErr(c, http.StatusBadRequest, "task_ids query parameter is required")
 		return
 	}
-	rows := []Task{}
-	q, ok := s.listForKey(c, key, []string{"kling", "kling_video"})
-	if !ok {
-		return
-	}
 	if len(ids) > 100 {
 		taskErr(c, 400, "at most 100 task ids are allowed")
 		return
 	}
-	if err := q.Where("task_id IN ?", ids).Order("id DESC").
-		Find(&rows).Error; err != nil {
-		denyUnavailable(c)
+	page, ok := s.listForKey(c, key, taskListFilter{providers: []string{"kling", "kling_video"}, ids: ids})
+	if !ok {
 		return
 	}
+	rows := page.rows
 	if len(rows) == 0 {
 		taskErr(c, http.StatusNotFound, "task not found")
-		return
-	}
-	if err := s.loadListArtifacts(c.Request.Context(), key.OrgID, rows); err != nil {
-		denyUnavailable(c)
 		return
 	}
 	views := make([]forward.OfficialTaskView, 0, len(rows))

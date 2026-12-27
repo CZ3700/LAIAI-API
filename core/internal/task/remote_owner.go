@@ -185,13 +185,8 @@ func (s *Service) duplicateTask(t *Task, id string, marked bool, cause error) *T
 	if !marked || !errors.As(cause, &collision) {
 		return nil
 	}
-	owner := collision.owner
-	if owner.TaskID == t.TaskID || owner.OrgID != t.OrgID || owner.APIKeyID != t.APIKeyID ||
-		owner.Model != t.Model || owner.Action != t.Action || owner.UpstreamTaskID != id ||
-		owner.Status == StatusFailed || owner.Status == StatusCancelled {
-		return nil
-	}
-	if err := s.loadRun(context.Background(), owner); err != nil {
+	previous := collision.owner
+	if previous == nil || previous.TaskID == t.TaskID || previous.OrgID != t.OrgID || previous.APIKeyID != t.APIKeyID {
 		return nil
 	}
 	hash := func(t *Task) string {
@@ -207,10 +202,29 @@ func (s *Service) duplicateTask(t *Task, id string, marked bool, cause error) *T
 		}
 		return t.run.RequestHash
 	}
-	if request := hash(t); request == "" || request != hash(owner) {
+	request := hash(t)
+	if request == "" {
 		return nil
 	}
-	if err := s.loadCustomerView(context.Background(), owner, nil); err != nil {
+	// The conflict transaction has ended. Do not combine the row from
+	// that transaction with the current run or an unrelated submission.
+	ctx := context.Background()
+	owner, err := readTaskSnapshot(ctx, s, func(view *Service) (*Task, error) {
+		q := view.DB.Where("id=? AND task_id=? AND org_id=? AND api_key_id=?", previous.ID, previous.TaskID, t.OrgID, t.APIKeyID)
+		owner, err := view.taskWithRun(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		if owner.Model != t.Model || owner.Action != t.Action || owner.UpstreamTaskID != id ||
+			owner.Status == StatusFailed || owner.Status == StatusCancelled || request != hash(owner) {
+			return nil, errRemoteConflict
+		}
+		if err := view.loadCustomerView(ctx, owner, nil); err != nil {
+			return nil, err
+		}
+		return owner, nil
+	})
+	if err != nil {
 		return nil
 	}
 	return owner

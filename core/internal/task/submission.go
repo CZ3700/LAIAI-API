@@ -147,12 +147,14 @@ func (s *Service) loadRun(ctx context.Context, t *Task) error {
 	return nil
 }
 func (s *Service) readSubmission(ctx context.Context, r *taskRun) (*Task, error) {
-	var t Task
-	err := s.DB.WithContext(ctx).Where("task_id=? AND org_id=? AND api_key_id=? AND workflow_version=2", r.TaskID, r.OrgID, r.APIKeyID).Take(&t).Error
+	return readTaskSnapshot(ctx, s, func(view *Service) (*Task, error) {
+		return view.submissionView(ctx, r)
+	})
+}
+
+func (s *Service) submissionView(ctx context.Context, r *taskRun) (*Task, error) {
+	t, err := s.taskWithRun(ctx, s.DB.Where("task_id=? AND org_id=? AND api_key_id=? AND workflow_version=2", r.TaskID, r.OrgID, r.APIKeyID))
 	if err != nil {
-		return nil, err
-	}
-	if err := s.loadRun(ctx, &t); err != nil {
 		return nil, err
 	}
 	if !relay.AllowsVendor(ctx, t.run.OriginProvider) {
@@ -164,10 +166,10 @@ func (s *Service) readSubmission(ctx context.Context, r *taskRun) (*Task, error)
 	if t.ReasonCode == "upstream_conflict" {
 		return nil, errRemoteConflict
 	}
-	if err := s.loadCustomerView(ctx, &t, nil); err != nil {
+	if err := s.loadCustomerView(ctx, t, nil); err != nil {
 		return nil, err
 	}
-	return &t, nil
+	return t, nil
 }
 
 func (s *Service) deadlines(cfg modelPolicy) (time.Duration, time.Duration) {

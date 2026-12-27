@@ -193,14 +193,22 @@ func scheduleRetry(attempt int, reason string, after time.Duration) (string, str
 func (s *Service) deliverCustomer(ctx context.Context, item *taskDelivery) (string, string, time.Duration) {
 	var e taskEvent
 	db := s.DB.WithContext(ctx)
-	if err := db.Where("event_id=? AND task_id=?", item.EventID, item.TaskID).Take(&e).Error; err != nil {
-		return scheduleRetry(item.Attempt, "store", 0)
-	}
-	var t Task
-	if err := db.Where("task_id=? AND workflow_version=2", item.TaskID).Take(&t).Error; err != nil {
-		return scheduleRetry(item.Attempt, "store", 0)
-	}
-	if err := s.loadRun(ctx, &t); err != nil {
+	t, err := readTaskSnapshot(ctx, s, func(view *Service) (*Task, error) {
+		if err := view.DB.Where("event_id=? AND task_id=?", item.EventID, item.TaskID).Take(&e).Error; err != nil {
+			return nil, err
+		}
+		t, err := view.taskWithRun(ctx, view.DB.Where("task_id=? AND workflow_version=2", item.TaskID))
+		if err != nil {
+			return nil, err
+		}
+		if t.Status == e.Status && digest(t.run.CallbackEnc) == item.TargetID {
+			if err := view.loadCustomerView(ctx, t, nil); err != nil {
+				return nil, err
+			}
+		}
+		return t, nil
+	})
+	if err != nil {
 		return scheduleRetry(item.Attempt, "store", 0)
 	}
 	if e.Kind == "progress" && t.Phase == phaseTerminal {
@@ -216,11 +224,8 @@ func (s *Service) deliverCustomer(ctx context.Context, item *taskDelivery) (stri
 	if err := relay.ValidateAdvancedUpstreamURL(target, relay.AllowPrivateFromDB(s.DB)); err != nil {
 		return "review", "blocked_address", 0
 	}
-	if err := s.loadCustomerView(ctx, &t, nil); err != nil {
-		return scheduleRetry(item.Attempt, "store", 0)
-	}
 	meta := parseTaskRequestMeta(t.RequestMetaJSON)
-	payload, err := json.Marshal(buildClientCallbackPayload(&t, meta))
+	payload, err := json.Marshal(buildClientCallbackPayload(t, meta))
 	if err != nil {
 		return "review", "payload", 0
 	}
@@ -257,6 +262,20 @@ func (s *Service) deliverCustomer(ctx context.Context, item *taskDelivery) (stri
 	}
 	client := *s.callbackHTTPClient()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	// A terminal event may have committed during the read snapshot. Do
+	// not send an obsolete progress callback when that is already known.
+	if e.Kind == "progress" {
+		var latest taskRun
+		if err := db.Select("phase,callback_enc").Where("task_id=? AND org_id=? AND api_key_id=?", t.TaskID, t.OrgID, t.APIKeyID).Take(&latest).Error; err != nil {
+			return scheduleRetry(item.Attempt, "store", 0)
+		}
+		if latest.Phase == phaseTerminal {
+			return "skipped", "superseded", 0
+		}
+		if digest(latest.CallbackEnc) != item.TargetID {
+			return "review", "target_changed", 0
+		}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return scheduleRetry(item.Attempt, "network", 0)
