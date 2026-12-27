@@ -274,7 +274,7 @@ var (
 	ErrTaskNotCancellable = errors.New("task: task cannot be cancelled in current state")
 )
 
-// UpstreamRejectedError：上游同步拒绝提交（400 参数类错误——参数透传后客户端自己的问题）。
+// UpstreamRejectedError：已明确拒绝，含参数错误和明确未入队的 MJ 队列满。
 // 本地校验保留字段说明。上游确认拒绝后由 rejectSubmit 返回固定错误码，避免带出私有正文。
 type UpstreamRejectedError struct {
 	StatusCode int
@@ -1829,7 +1829,7 @@ func publicTaskFailure(reason string) string {
 		"invalid_input", "quota exceeded", "rate_limit_exceeded", "insufficient_quota",
 		"cascade stage2 failed: enhance gpu oom", "cascade stage2 failed: media enhance failed",
 		"DashScope task failed", "media enhance failed", "submit rejected: invalid_input",
-		"submit rejected: " + mjBadInput, "submit rejected: " + mjSensitiveWords:
+		"submit rejected: " + mjBadInput, "submit rejected: " + mjSensitiveWords, "submit rejected: " + mjQueueFull:
 		return reason
 	default:
 		return "upstream reported failure"

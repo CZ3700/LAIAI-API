@@ -560,6 +560,9 @@ func (s *Service) rejectSubmit(t *Task, observedID string, cause *UpstreamReject
 	// error nor the task record should echo it. Local validation errors
 	// (raised before sending) retain their actionable field descriptions.
 	message := "invalid_input"
+	if t.Provider == "midjourney" && cause.isMJQueueFull() {
+		message = mjQueueFull
+	}
 	if t.Provider == "midjourney" && cause.StatusCode == 400 {
 		switch cause.Message {
 		case mjSensitiveWords, mjBadInput:

@@ -155,6 +155,9 @@ func (s *Service) submitHTTP(c *gin.Context, key *identity.APIKey, in SubmitInpu
 		if in.host != nil {
 			return nil, errHostRejected
 		}
+		if t.Provider == "midjourney" && t.FailReason == "submit rejected: "+mjQueueFull {
+			return nil, &UpstreamRejectedError{StatusCode: http.StatusTooManyRequests, Message: mjQueueFull}
+		}
 		return nil, &UpstreamRejectedError{StatusCode: 400, Message: "task parameters were rejected"}
 	}
 	return t, err

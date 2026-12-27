@@ -106,7 +106,11 @@ func (s *Service) submitMJ(c *gin.Context, key *identity.APIKey, in SubmitInput)
 	case errors.Is(err, errIdempotencyDisabled), errors.Is(err, errIdempotencyConflict), errors.Is(err, errRemoteConflict), errors.Is(err, errUnavailable):
 		s.writeSubmitError(c, err)
 	case errors.As(err, &rejected):
-		mjResp(c, 4, clipReason("upstream rejected: "+rejected.Message, 300), "")
+		if rejected.isMJQueueFull() {
+			mjResp(c, 23, "queue full, retry later", "")
+		} else {
+			mjResp(c, 4, clipReason("upstream rejected: "+rejected.Message, 300), "")
+		}
 	case errors.Is(err, errUnsupportedAction), errors.Is(err, ErrNoTaskAdaptor):
 		mjResp(c, 4, "action not supported on this route", "")
 	case errors.Is(err, errPinnedCredential):

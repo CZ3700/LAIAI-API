@@ -6,7 +6,7 @@ package task
 // lobe-chat 等）与聚合平台（NewAPI）都说这套协议：
 //   提交: POST {base}/mj/submit/{action}   action ∈ imagine|change|blend|describe|shorten|modal
 //         鉴权 mj-api-secret 头；响应 {"code":1|21|22,"description":...,"result":"<mj task id>"}
-//         （1=成功 21=已存在 22=排队中 都携带 result；23=队列满 24=敏感词 4=参数错 无任务）
+//         （1=成功 21=已存在 22=排队中 都携带 result；23=队列满 24=敏感词 4=参数错。错误若附任务编号则须核对）
 //   查询: GET {base}/mj/task/{id}/fetch → {"id","status":"SUBMITTED|IN_PROGRESS|SUCCESS|FAILURE",
 //         "progress":"100%","imageUrl","failReason","buttons":[...]}
 //
@@ -78,7 +78,40 @@ func (midjourneyTask) SubmitRequest(ctx context.Context, ch *relay.Channel, cred
 const (
 	mjBadInput       = "code=4: invalid MJ task parameters"
 	mjSensitiveWords = "code=24: May contain sensitive words"
+	mjQueueFull      = "code=23: MJ queue full"
 )
+
+func (e *UpstreamRejectedError) isMJQueueFull() bool {
+	return e.StatusCode == http.StatusTooManyRequests && e.Message == mjQueueFull
+}
+
+// Some mj-proxy variants also put an identifier in a code 23 reply. Do
+// not release a reservation if the reply might reference an accepted job.
+// Keep the refusal grammar small, including inside the properties object.
+func mjQueueRefusal(obj map[string]any) bool {
+	for key, value := range obj {
+		switch key {
+		case "code", "description": // Type checked by mjSubmitResp.
+		case "result":
+			if value != nil && value != "" {
+				return false
+			}
+		case "properties":
+			props, ok := value.(map[string]any)
+			if !ok {
+				return false
+			}
+			for field, v := range props {
+				if _, ok := v.(string); field != "discordInstanceId" || !ok {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return obj["code"] == float64(23)
+}
 
 // mjSubmitResp：mjproxy 提交响应。
 type mjSubmitResp struct {
@@ -116,7 +149,7 @@ func (r *mjSubmitResp) consistentStatus() bool {
 }
 
 func (a midjourneyTask) ParseSubmit(resp *http.Response) (string, error) {
-	body, err := readCreativeReceipt(resp, 1<<20)
+	body, fields, err := readCreativeObject(resp, 1<<20)
 	if err != nil {
 		return "", fmt.Errorf("midjourney: read submit response: %w", err)
 	}
@@ -147,6 +180,11 @@ func (a midjourneyTask) ParseSubmit(resp *http.Response) (string, error) {
 			resp.Header.Set("X-Internal-MJ-Duplicate", "1")
 		}
 		return id, nil
+	case 23:
+		if resp.StatusCode != http.StatusOK || id != "" || !mjQueueRefusal(fields) {
+			return "", ErrMissingUpstreamTaskID
+		}
+		return "", &UpstreamRejectedError{StatusCode: http.StatusTooManyRequests, Message: mjQueueFull}
 	case 4, 24:
 		if id != "" {
 			return "", ErrMissingUpstreamTaskID
@@ -162,7 +200,7 @@ func (a midjourneyTask) ParseSubmit(resp *http.Response) (string, error) {
 		}
 		return "", &UpstreamRejectedError{StatusCode: http.StatusBadRequest, Message: message}
 	default:
-		// 23 队列满等：渠道侧瞬时状态，普通错误 → 允许换渠道重试。
+		// An unknown business code cannot prove non-acceptance.
 		return "", fmt.Errorf("midjourney: submit rejected code=%d: %s", r.Code, clipReason(r.Description, 200))
 	}
 }

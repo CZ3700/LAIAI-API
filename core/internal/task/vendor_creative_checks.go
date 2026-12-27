@@ -94,14 +94,19 @@ func mjPromptMatches(mode, prompt string) bool {
 // a hold. Apply the same size, trailing-data and duplicate checks to it.
 // encoding/json matches struct fields case-insensitively, at every depth.
 func readCreativeReceipt(resp *http.Response, limit int64) ([]byte, error) {
+	raw, _, err := readCreativeObject(resp, limit)
+	return raw, err
+}
+
+func readCreativeObject(resp *http.Response, limit int64) ([]byte, map[string]any, error) {
 	raw, obj, err := readBoundedTaskObject(resp.Body, limit)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !uniqueCreativeFields(obj) {
-		return nil, errRemoteConflict
+		return nil, nil, errRemoteConflict
 	}
-	return raw, nil
+	return raw, obj, nil
 }
 
 func uniqueCreativeFields(value any) bool {
