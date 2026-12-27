@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -33,36 +34,49 @@ func (t VeoTarget) Authorize(req *http.Request) {
 	}
 }
 
-func validVeoTarget(ch *Channel, model string) bool {
+func veoBase(ch *Channel, model string) (string, bool) {
 	if ch == nil || !validGoogleModel(model) || !strings.HasPrefix(model, "veo-") || len(model) <= 4 || len(model) > 255 {
-		return false
+		return "", false
 	}
 	if ch.Provider == "vertex" {
 		if !vertexUsesNativeAuth(ch) {
-			return false
+			return "", false
 		}
 	} else if ch.Provider != "veo" || ch.Converter != "" || ch.UpstreamPath != "" {
-		return false
+		return "", false
 	}
 	for _, override := range []string{ch.HeaderOverride, ch.ParamOverride} {
 		switch strings.TrimSpace(override) {
 		case "", "{}":
 		default:
-			return false
+			return "", false
 		}
 	}
 	if ch.BaseURL == "" {
-		return ch.Provider == "vertex"
+		return "", ch.Provider == "vertex"
 	}
 	u, err := url.Parse(ch.BaseURL)
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil &&
-		u.RawQuery == "" && !u.ForceQuery && u.RawPath == "" && u.Fragment == "" && !IsMetadataURL(ch.BaseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.EscapedPath() != u.Path || IsMetadataURL(ch.BaseURL) {
+		return "", false
+	}
+	u.Path = strings.TrimSuffix(u.Path, "/")
+	if u.Path != "" && (path.Clean(u.Path) != u.Path || u.Path == "/") {
+		return "", false
+	}
+	// Operators may configure an origin or a versioned reverse proxy. Pin
+	// the outbound protocol version without stripping the proxy prefix.
+	switch path.Base(u.Path) {
+	case "v1", "v1beta", "v1beta1":
+		u.Path = strings.TrimSuffix(u.Path, "/"+path.Base(u.Path))
+	}
+	return u.String(), true
 }
 
 // Use the resolved deployment, not the public alias or the text/chat adapter.
 // A configured cloud capability list may narrow the provider's default.
 func (ch *Channel) AllowsVeo(model string) bool {
-	if !validVeoTarget(ch, model) {
+	if _, ok := veoBase(ch, model); !ok {
 		return false
 	}
 	cfg := ch.cloudTarget()
@@ -74,12 +88,11 @@ func (ch *Channel) AllowsVeo(model string) bool {
 // same live credential re-checks as Vertex chat. It is per HTTP attempt.
 func (m *CredentialManager) AuthorizeVeo(ctx context.Context, ch *Channel, id uint64, credential, model string) (context.Context, VeoTarget, error) {
 	var target VeoTarget
-	if !validVeoTarget(ch, model) || !ch.AllowsCredentialValue(id, credential) {
+	base, ok := veoBase(ch, model)
+	if !ok || !ch.AllowsCredentialValue(id, credential) {
 		return ctx, target, ErrCredentialUnavailable
 	}
-	base := strings.TrimRight(ch.BaseURL, "/")
 	if ch.Provider == "veo" {
-		base = strings.TrimSuffix(base, "/v1beta")
 		target = VeoTarget{BaseURL: base + "/v1beta", Resource: "models/" + model, token: credential}
 		return ctx, target, nil
 	}
@@ -93,7 +106,6 @@ func (m *CredentialManager) AuthorizeVeo(ctx context.Context, ch *Channel, id ui
 			base = "https://aiplatform.googleapis.com"
 		}
 	}
-	base = strings.TrimSuffix(base, "/v1")
 	ctx = context.WithValue(ctx, vertexGrantKey{}, &vertexGrant{manager: m, target: credentialTarget(ch, id)})
 	token, err := gcpAccessToken(ctx, sa, time.Now())
 	if err != nil {

@@ -159,6 +159,17 @@ func (s *ExtensionStore) PickTaskChannel(ctx context.Context, r *Relay, key *ide
 	if err != nil {
 		return nil, err
 	}
+	// A high-priority Vertex text deployment must not hide a usable Veo
+	// deployment. Resolve each child mapping before weight and priority.
+	if family := VendorFamily(ctx); family == "google" || family == "vertex-ai" {
+		view, _ := snap.operationRoutes(key, model, func(ch *Channel) bool {
+			return AllowsVendor(ctx, ch.Provider) && ch.AllowsVeo(ch.UpstreamModel(model))
+		})
+		if view == nil {
+			return nil, ErrNoChannel
+		}
+		return newRouteCursor(r, key, view, model, exclude, failedSubs, "", nil, 0).next(ctx)
+	}
 	allowed := func(ch *Channel, configID uint64, provider string) bool {
 		if !AllowsVendor(ctx, provider) {
 			return false

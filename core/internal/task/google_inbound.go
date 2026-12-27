@@ -291,7 +291,9 @@ func (op videoOperation) frame(value any) bool {
 }
 
 func validMediaBase64(encoded string) bool {
-	if encoded == "" || strings.ContainsAny(encoded, "\r\n") {
+	// A streaming decoder can accept a second padded value at a block
+	// boundary. Padding may occur only in the final two characters.
+	if len(encoded) < 4 || len(encoded)%4 != 0 || strings.ContainsAny(encoded, "\r\n") || strings.Contains(encoded[:len(encoded)-2], "=") {
 		return false
 	}
 	n, err := io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding.Strict(), strings.NewReader(encoded)))

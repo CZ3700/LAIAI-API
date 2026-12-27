@@ -136,13 +136,14 @@ type googleFixture struct {
 	*mediaRig
 	app, worker                       *gin999
 	issuer, submits, polls, downloads atomic.Int32
-	step                              atomic.Value
+	step, expected                    atomic.Value
 }
 
 func newGoogleFixture(t *testing.T, family string) *googleFixture {
 	t.Helper()
 	f := new(googleFixture)
 	f.step.Store("pending")
+	f.expected.Store(googleText)
 	resource := googleWireResource
 	base := "/v1beta/"
 	provider := "veo"
@@ -171,7 +172,7 @@ func newGoogleFixture(t *testing.T, family string) *googleFixture {
 		if req.URL.Path == base+resource+":predictLongRunning" && req.Method == "POST" {
 			n := f.submits.Add(1)
 			var got, want map[string]any
-			if json.NewDecoder(req.Body).Decode(&got) != nil || json.Unmarshal([]byte(googleText), &want) != nil || !reflect.DeepEqual(got, want) {
+			if json.NewDecoder(req.Body).Decode(&got) != nil || json.Unmarshal([]byte(f.expected.Load().(string)), &want) != nil || !reflect.DeepEqual(got, want) {
 				t.Error("lost native fields or forwarded a client override")
 			}
 			switch step {
@@ -509,6 +510,114 @@ func TestE05VendorGoogleNoCapability(t *testing.T) {
 			var clean bool
 			if err := f.peer.Raw(`SELECT NOT EXISTS(SELECT 1 FROM tasks) AND NOT EXISTS(SELECT 1 FROM ledger_holds WHERE ref_type='task')`).Scan(&clean).Error; err != nil || !clean || f.issuer.Load() != 0 || f.submits.Load() != 0 {
 				t.Errorf("unsupported capability consumed funds or called OAuth/provider: %v", err)
+			}
+		})
+	}
+}
+
+func TestE05VendorGoogleCandidate(t *testing.T) {
+	for _, family := range []string{"google", "vertex-ai"} {
+		t.Run(family, func(t *testing.T) {
+			f := newGoogleFixture(t, family)
+			rt := googleRoutes(family)[0]
+			var blocked atomic.Int32
+			other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				blocked.Add(1)
+				w.WriteHeader(500)
+			}))
+			defer other.Close()
+			w, _ := f.mediaRig.app.doAdmin(t, "POST", "/api/admin/channels", wireMap{
+				"name": "incompatible", "provider": "veo", "base_url": other.URL + "/v1beta",
+				"api_key": "synthetic", "models": []string{rt.model},
+			})
+			if w.Code != 201 {
+				t.Fatalf("fixture channel %d", w.Code)
+			}
+			mediaSQL(t, f.db, `UPDATE channels SET priority=10000,provider=(SELECT provider FROM channels WHERE name='ark'),model_mapping='{"seedance-test":"gemini-2.5-pro"}' WHERE name='incompatible'`)
+			app := vendorServer(t, f.peer, "gateway", VendorIngress{family: true})
+			w, _ = mediaReq(app, "POST", rt.submit(), f.key, googleText, nil)
+			if w.Code != 200 || blocked.Load() != 0 || f.submits.Load() != 1 {
+				t.Fatalf("an incompatible higher-priority target hid an eligible route: status=%d unsupported/hits=%d/%d", w.Code, blocked.Load(), f.submits.Load())
+			}
+			id := googleStatus(t, rt, w.Body.Bytes(), "pending")
+			f.next(t, id, "success")
+			assertMediaCharge(t, f.mediaRig, id, "60.00000000", 2)
+		})
+	}
+}
+
+func TestE05VendorGoogleUncertainCreate(t *testing.T) {
+	for _, family := range []string{"google", "vertex-ai"} {
+		t.Run(family, func(t *testing.T) {
+			f := newGoogleFixture(t, family)
+			rt := googleRoutes(family)[0]
+			for _, step := range []string{"wrong", "ambiguous"} {
+				f.step.Store(step)
+				starts := f.submits.Load()
+				headers := map[string]string{"Idempotency-Key": step}
+				var id string
+				for attempt := 0; attempt < 2; attempt++ {
+					w, _ := mediaReq(f.app, "POST", rt.submit(), f.key, googleText, headers)
+					if w.Code != 200 {
+						t.Fatalf("%s attempt %d status=%d", step, attempt, w.Code)
+					}
+					got := googleStatus(t, rt, w.Body.Bytes(), "pending")
+					if (id != "" && got != id) || readRun(t, f.db, got).Phase != "confirming" || f.submits.Load() != starts+1 {
+						t.Fatalf("unconfirmed create replayed or changed identity: %s", step)
+					}
+					id = got
+				}
+				var held bool
+				if err := f.db.Raw(`SELECT h.amount=60 AND h.status=0 AND t.upstream_task_id='' FROM tasks t JOIN ledger_holds h ON t.hold_id=h.id WHERE t.task_id=?`, id).Scan(&held).Error; err != nil || !held {
+					t.Fatalf("unexpected bind/hold on %s: %v", step, err)
+				}
+				mediaSQL(t, f.db, "UPDATE task_runs SET bind_deadline=clock_timestamp()-interval '2 seconds',deadline=clock_timestamp()-interval '1 second' WHERE task_id=?", id)
+				f.worker.srv.taskService.PollOnce(t.Context())
+				assertTerminal(t, f.mediaRig, id, "failed")
+				method, path, body := rt.read(id)
+				w, _ := mediaReq(f.app, method, path, f.key, body, nil)
+				googleStatus(t, rt, w.Body.Bytes(), "failed")
+				if f.polls.Load() != 0 || f.submits.Load() != starts+1 {
+					t.Fatal("ambiguous operation dispatched again")
+				}
+			}
+		})
+	}
+}
+
+func TestE05VendorGoogleFrames(t *testing.T) {
+	for _, family := range []string{"google", "vertex-ai"} {
+		t.Run(family, func(t *testing.T) {
+			f := newGoogleFixture(t, family)
+			rt := googleRoutes(family)[0]
+			image := `{"inlineData":{"data":"cG5n","mimeType":"image/png"}}`
+			if family == "vertex-ai" {
+				image = `{"bytesBase64Encoded":"cG5n","mimeType":"image/png"}`
+			}
+			body := fmt.Sprintf(`{"instances":[{"prompt":"blue sky","image":%s}],"parameters":{"durationSeconds":8,"resolution":"4k","aspectRatio":"16:9","generateAudio":false,"seed":7,"sampleCount":1}}`, image)
+			f.expected.Store(body)
+			short := strings.Replace(body, `,"sampleCount":1`, "", 1)
+			for _, version := range []int{2, 1} {
+				if version == 1 {
+					delete(f.policy, "org_ids")
+					f.configure(t)
+					f.app = vendorServer(t, f.db, "gateway", VendorIngress{family: true})
+				}
+				w, _ := mediaReq(f.app, "POST", rt.submit()+"?key="+f.key, "", short, nil)
+				if w.Code != 200 {
+					t.Fatalf("workflow %d: frame status=%d", version, w.Code)
+				}
+				id := googleStatus(t, rt, w.Body.Bytes(), "pending")
+				f.next(t, id, "success")
+				assertMediaCharge(t, f.mediaRig, id, "120.00000000", version)
+				w, _ = mediaReq(f.app, "GET", "/v1/video/generations/"+id+"/content", f.key, "", nil)
+				if w.Code != 200 || w.Body.String() != googleVideo {
+					t.Errorf("workflow %d delivery status=%d", version, w.Code)
+				}
+				var clean bool
+				if err := f.peer.Raw(`SELECT NOT EXISTS(SELECT 1 FROM tasks t WHERE t.task_id=? AND (to_jsonb(t)::text LIKE '%sk-upstream-secret%' OR to_jsonb(t)::text LIKE '%c3ludGhldGljLXZpZGVv%' OR to_jsonb(t)::text LIKE '%synthetic-channel-token%'))`, id).Scan(&clean).Error; err != nil || !clean {
+					t.Fatalf("stored secret or media bytes: %v", err)
+				}
 			}
 		})
 	}

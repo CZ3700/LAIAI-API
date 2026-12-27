@@ -191,6 +191,18 @@ func (a *nativeVeoTask) operationResult(resp *http.Response) (QueryResult, strin
 	if name != a.operation || !a.accepts(name) {
 		return QueryResult{}, "", errRemoteConflict
 	}
+	// A result or error is authoritative only on a completed operation.
+	// Contradictory receipts leave the hold untouched until reconciliation.
+	done, present := body["done"]
+	if !present || done == false {
+		if body["error"] != nil || body["response"] != nil {
+			return QueryResult{}, "", errRemoteConflict
+		}
+		return QueryResult{Status: StatusRunning}, "", nil
+	}
+	if done != true {
+		return QueryResult{}, "", errRemoteConflict
+	}
 	if raw, present := body["error"]; present {
 		failure, ok := raw.(map[string]any)
 		message, _ := failure["message"].(string)
@@ -199,11 +211,6 @@ func (a *nativeVeoTask) operationResult(resp *http.Response) (QueryResult, strin
 			return QueryResult{}, "", errRemoteConflict
 		}
 		return QueryResult{Status: StatusFailed, FailReason: "upstream video generation failed"}, "", nil
-	}
-	if done, present := body["done"]; !present || done == false {
-		return QueryResult{Status: StatusRunning}, "", nil
-	} else if done != true {
-		return QueryResult{}, "", errRemoteConflict
 	}
 	result, _ := body["response"].(map[string]any)
 	if !vertex {
