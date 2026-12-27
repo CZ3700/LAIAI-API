@@ -592,3 +592,28 @@ func TestR08SubCredentialRealtimeRejection(t *testing.T) {
 	}
 	g.checkCost(t, "0")
 }
+
+func TestR03LiveInheritanceProvider(t *testing.T) {
+	r, _ := targetFixture(t)
+	if err := r.DB.Exec("UPDATE channels SET provider='anthropic'").Error; err != nil {
+		t.Fatal(err)
+	}
+	// A legacy empty provider inherits exactly the provider approved by
+	// routing. A whitespace-only value must not switch to the OpenAI adapter.
+	if err := r.DB.Exec("UPDATE channel_configs SET provider_type='  '").Error; err != nil {
+		t.Fatal(err)
+	}
+	key := &identity.APIKey{OrgID: 1}
+	catalog, err := r.VisibleModelsForKey(key)
+	if err != nil || catalog["m"] != "anthropic" {
+		t.Fatal("missing authorized provider")
+	}
+	ch, err := r.PickRoutedChannel(t.Context(), key, "m", 0, nil, nil)
+	if err != nil || ch.Provider != catalog["m"] {
+		t.Fatal("dispatch provider differs from approved provider")
+	}
+	id, enc, _, ok := r.dispatchCredential(t.Context(), ch, 1, 0, "m")
+	if !ok || ValidateDispatchCredential(t.Context(), r.DB, ch, 1, id, "m", enc) != nil {
+		t.Fatal("approved provider unavailable")
+	}
+}

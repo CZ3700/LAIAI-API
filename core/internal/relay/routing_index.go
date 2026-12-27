@@ -602,9 +602,7 @@ func hydrateSubTarget(base *Channel, sub ChannelSubTargetMeta, cand *routedCandi
 	if sub.BaseURL != "" {
 		clone.BaseURL = sub.BaseURL
 	}
-	if sub.ProviderType != "" {
-		clone.Provider = mapCompatProviderToRelay(sub.ProviderType)
-	}
+	clone.Provider = targetProvider(base, sub)
 	if sub.Rate.IsPositive() {
 		clone.UpstreamCostRatio = sub.Rate
 	}
