@@ -151,8 +151,14 @@ func googleAlias(m map[string]any, canonical, alias string) bool {
 	return true
 }
 
+func googleCollision(in map[string]any, a, b string) bool {
+	_, left := in[a]
+	_, right := in[b]
+	return left && right
+}
+
 func normalizeGenerate(in map[string]any) bool {
-	if !googleAlias(in, "generationConfig", "generation_config") {
+	if googleCollision(in, "systemInstruction", "system_instruction") || googleCollision(in, "toolConfig", "tool_config") || !googleAlias(in, "generationConfig", "generation_config") {
 		return false
 	}
 	cfg, exists := in["generationConfig"]
@@ -160,7 +166,28 @@ func normalizeGenerate(in map[string]any) bool {
 		return true
 	}
 	gen, ok := cfg.(map[string]any)
-	return ok && googleAlias(gen, "maxOutputTokens", "max_output_tokens") && googleAlias(gen, "candidateCount", "candidate_count") && googleAlias(gen, "topP", "top_p") && googleAlias(gen, "thinkingConfig", "thinking_config")
+	if !ok {
+		return false
+	}
+	for _, pair := range [][2]string{
+		{"maxOutputTokens", "max_output_tokens"}, {"candidateCount", "candidate_count"},
+		{"topP", "top_p"}, {"topK", "top_k"}, {"thinkingConfig", "thinking_config"},
+		{"responseMimeType", "response_mime_type"}, {"responseSchema", "response_schema"},
+		{"responseJsonSchema", "response_json_schema"}, {"responseModalities", "response_modalities"},
+		{"imageConfig", "image_config"}, {"responseLogprobs", "response_logprobs"},
+		{"frequencyPenalty", "frequency_penalty"}, {"presencePenalty", "presence_penalty"},
+		{"stopSequences", "stop_sequences"},
+	} {
+		if !googleAlias(gen, pair[0], pair[1]) {
+			return false
+		}
+	}
+	if cfg, ok := gen["thinkingConfig"].(map[string]any); ok {
+		return googleAlias(cfg, "thinkingBudget", "thinking_budget") &&
+			googleAlias(cfg, "includeThoughts", "include_thoughts") &&
+			googleAlias(cfg, "thinkingLevel", "thinking_level")
+	}
+	return true
 }
 
 func (v *vendorIngress) projectGoogle() ([]byte, error) {

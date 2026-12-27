@@ -27,9 +27,42 @@ func validInteractionID(id string) bool {
 	return true
 }
 
+// Interactions accepts native snake case and the original compatibility
+// spelling. The projection and the upstream must see one output ceiling.
+// Do not normalize nested schemas or rewrite the native request to check it.
+func interactionControls(in map[string]any) bool {
+	if googleCollision(in, "generationConfig", "generation_config") || googleCollision(in, "systemInstruction", "system_instruction") {
+		return false
+	}
+	var gen map[string]any
+	if raw, exists := firstMapAny(in, "generationConfig", "generation_config"); exists {
+		var ok bool
+		gen, ok = raw.(map[string]any)
+		if !ok {
+			return false
+		}
+	}
+	seen := false
+	for _, scope := range []map[string]any{in, gen} {
+		if googleCollision(scope, "topP", "top_p") || googleCollision(scope, "thinkingConfig", "thinking_config") {
+			return false
+		}
+		for _, key := range []string{"maxOutputTokens", "max_output_tokens"} {
+			if _, ok := scope[key]; !ok {
+				continue
+			}
+			if _, valid := vendorInteger(scope, key, 1, maxOutputTokensCeiling); seen || !valid {
+				return false
+			}
+			seen = true
+		}
+	}
+	return true
+}
+
 func (v *vendorIngress) inspectInteraction() bool {
 	in := v.input
-	if !validGoogleModel(v.model) || in["background"] == true || in["agent"] != nil || in["contents"] != nil || in["steps"] != nil {
+	if !validGoogleModel(v.model) || !interactionControls(in) || in["background"] == true || in["agent"] != nil || in["contents"] != nil || in["steps"] != nil {
 		return false
 	}
 	for _, name := range []string{"store", "stream", "background"} {

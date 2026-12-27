@@ -4,6 +4,8 @@
 
 按路径区分 v1、v1beta 和操作。普通文本可以使用已存在的兼容路径。需要保留多候选、签名、资源引用、结构化请求或原生配置的请求留在对应的原生协议里。计数需要独立的目标和验证结果。Interactions 的新操作可以用 `LAIAI_PROTOCOL_DISABLED=interactions` 停止，保留既有 GenerateContent。已绑定的会话受原组织、密钥、协议版本、模型、渠道、子配置、实际账户、授权修订和保留时限共同约束。
 
+[GenerateContent 生成参数](https://ai.google.dev/api/generate-content) 在各自作用域内只接受一种拼写。`thinking_config.thinking_budget` 等价于 `thinkingConfig.thinkingBudget`，两者同传会被拒绝。用户声明的 JSON Schema 属性名保持原样。Interactions 兼容旧顶层输出限制和原生 `generation_config.max_output_tokens`，每次只能指定一处，不允许不同层的值覆盖实际发送上限。
+
 ## 可交付的终态
 
 - GenerateContent 和它的 Chat 投影共用一个解析器。每个候选必须分别结束，重复索引、重复工具号、对象中重复字段、缺尾和错误终态均失败。带函数调用的候选仅在 `STOP` 下可执行。拒绝把安全拦截、长度截断与损坏工具转换成正常调用。未携带工具的安全阻断保留原生原因，Chat 映射到 `content_filter`。以 [Google 函数调用](https://ai.google.dev/gemini-api/docs/function-calling)与[签名规则](https://ai.google.dev/gemini-api/docs/thought-signatures)为对照。
