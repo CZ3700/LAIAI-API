@@ -6,6 +6,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/invocation"
+	"github.com/laiai/laiai-next/core/internal/task"
 	"gorm.io/gorm"
 )
 
@@ -42,7 +43,12 @@ func (s *Server) logAttempts(c *gin.Context) {
 		fail(c, 503, "trace unavailable")
 		return
 	}
-	rows, err := invocation.LoadAttempts(ctx, db, cl.OrgID, rec.RequestID)
+	origin, err := task.TraceOrigin(ctx, db, cl.OrgID, rec.RequestID)
+	if err != nil {
+		fail(c, 503, "trace unavailable")
+		return
+	}
+	rows, err := invocation.LoadAttempts(ctx, db, cl.OrgID, origin)
 	if err != nil {
 		fail(c, 503, "trace unavailable")
 		return
@@ -51,7 +57,11 @@ func (s *Server) logAttempts(c *gin.Context) {
 		rows = []invocation.Attempt{}
 	}
 	c.Header("Cache-Control", "private, no-store")
-	c.JSON(200, gin.H{"request_id": rec.RequestID, "attempts": rows, "recorded": len(rows), "expected": rec.Attempts, "complete": rec.Attempts > 0 && len(rows) == rec.Attempts})
+	result := gin.H{"request_id": origin, "attempts": rows, "recorded": len(rows), "expected": rec.Attempts, "complete": rec.Attempts > 0 && len(rows) == rec.Attempts}
+	if rec.RequestID != origin {
+		result["task_id"] = rec.RequestID
+	}
+	c.JSON(200, result)
 }
 
 func (s *Server) internalRelayMetrics(c *gin.Context) {
