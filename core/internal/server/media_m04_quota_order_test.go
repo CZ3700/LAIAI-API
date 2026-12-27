@@ -2,18 +2,11 @@ package server
 
 import (
 	"fmt"
-	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
-
-	"gorm.io/gorm"
 )
 
-// Stop the second submission immediately after the successful Key UPDATE.
-// Release it as soon as the first terminal transition attempts the same key,
-// or touches the ledger first. Reversed ordering yields a real PG deadlock.
+// The second gateway must block on the API key before touching the ledger.
+// withMediaReservation uses PostgreSQL lock observations for this barrier.
 func TestM04QuotaLedgerOrder(t *testing.T) {
 	for _, status := range []string{"failed", "succeeded", "cancelled"} {
 		t.Run(status, func(t *testing.T) {
@@ -21,69 +14,15 @@ func TestM04QuotaLedgerOrder(t *testing.T) {
 			r := newMediaRig(t, ark.srv.URL, 0)
 			id := submitVideoTask(t, r.app, r.key)
 			path, sid := signedMediaEvent(t, r, id)
-			incoming, proceed := make(chan struct{}), make(chan struct{})
-			release := sync.OnceFunc(func() { close(proceed) })
-			defer release()
-			var deadlock, wrongOrder atomic.Bool
-			var first atomic.Bool
-			observe := func(tx *gorm.DB) {
-				if tx.Error != nil && strings.Contains(tx.Error.Error(), "40P01") {
-					deadlock.Store(true)
+			withMediaReservation(t, r, func() error {
+				cb, _ := mediaReq(r.other, "POST", path, "", fmt.Sprintf(`{"id":"cgt-1","safety_identifier":%q,"status":%q,"content":{"video_url":"https://media.invalid/day.mp4"},"usage":{"completion_tokens":100}}`, sid, status), nil)
+				if cb.Code != 200 {
+					return fmt.Errorf("callback status %d", cb.Code)
 				}
-			}
-			adjustsQuota := func(tx *gorm.DB) bool {
-				sql := tx.Statement.SQL.String()
-				return strings.HasPrefix(sql, "UPDATE api_keys") && strings.Contains(sql, "used_amount")
-			}
-			if err := r.db.Callback().Raw().After("gorm:raw").Register("m04:new_key", func(tx *gorm.DB) {
-				observe(tx)
-				if tx.Error == nil && adjustsQuota(tx) {
-					close(incoming)
-					select {
-					case <-proceed:
-					case <-time.After(8 * time.Second):
-						t.Error("terminal did not reach Key or ledger")
-					}
-				}
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if err := r.db.Callback().Update().After("gorm:update").Register("m04:new_ledger", observe); err != nil {
-				t.Fatal(err)
-			}
-			if err := r.peer.Callback().Raw().Before("gorm:raw").Register("m04:terminal_key", func(tx *gorm.DB) {
-				if adjustsQuota(tx) && first.CompareAndSwap(false, true) {
-					release()
-				}
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if err := r.peer.Callback().Raw().After("gorm:raw").Register("m04:terminal_key_error", observe); err != nil {
-				t.Fatal(err)
-			}
-			if err := r.peer.Callback().Update().After("gorm:update").Register("m04:terminal_ledger", func(tx *gorm.DB) {
-				observe(tx)
-				if tx.Error == nil && tx.Statement.Table == "ledger_accounts" && first.CompareAndSwap(false, true) {
-					wrongOrder.Store(true)
-					release()
-				}
-			}); err != nil {
-				t.Fatal(err)
-			}
-			posted := make(chan int, 1)
-			go func() { w, _ := createMedia(r, "next-job", mediaBody); posted <- w.Code }()
-			select {
-			case code := <-posted:
-				t.Fatalf("creation skipped quota update: %d", code)
-			case <-incoming:
-			case <-time.After(10 * time.Second):
-				t.Fatal("no quota reservation")
-			}
-			cb, _ := mediaReq(r.other, "POST", path, "", fmt.Sprintf(`{"id":"cgt-1","safety_identifier":%q,"status":%q,"content":{"video_url":"https://media.invalid/day.mp4"},"usage":{"completion_tokens":100}}`, sid, status), nil)
-			release()
-			code := <-posted
-			if !first.Load() || wrongOrder.Load() || deadlock.Load() || cb.Code != 200 || code != 202 || ark.submits.Load() != 2 {
-				t.Fatalf("ledger first=%t SQLSTATE 40P01=%t callback=%d submission=%d posts=%d", wrongOrder.Load(), deadlock.Load(), cb.Code, code, ark.submits.Load())
+				return nil
+			})
+			if ark.submits.Load() != 2 {
+				t.Fatalf("vendor submissions: %d", ark.submits.Load())
 			}
 			assertTerminal(t, r, id, status)
 			var ok bool
@@ -122,6 +61,48 @@ func TestM02QuotaStorageError(t *testing.T) {
 				t.Fatalf("corrected storage: retry=%d creates=%d", retried.Code, ark.submits.Load())
 			}
 
+		})
+	}
+}
+
+// An old job can outlive the existence of its API key. A missing key has
+// no counters. A key now owned by a different org is a conflict instead.
+func TestM04TerminalKeyOwnership(t *testing.T) {
+	for _, removed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deleted-%t", removed), func(t *testing.T) {
+			ark := newMockArk(t)
+			r := newMediaRig(t, ark.srv.URL, 0)
+			id := submitVideoTask(t, r.app, r.key)
+			var keyID uint64
+			if err := r.peer.Table("tasks").Where("task_id=?", id).Select("api_key_id").Scan(&keyID).Error; err != nil || keyID == 0 {
+				t.Fatal(err)
+			}
+			if removed {
+				mediaSQL(t, r.db, "DELETE FROM api_keys WHERE id=?", keyID)
+			} else {
+				_, otherOrg := seedUserSession(t, r.app, "new-owner@example.com")
+				if uint64(otherOrg) == r.org {
+					t.Fatal("same tenant fixture")
+				}
+				mediaSQL(t, r.db, "UPDATE api_keys SET org_id=? WHERE id=?", otherOrg, keyID)
+				path, sid := signedMediaEvent(t, r, id)
+				w, _ := mediaReq(r.other, "POST", path, "", fmt.Sprintf(`{"id":"cgt-1","safety_identifier":%q,"status":"failed"}`, sid), nil)
+				var unchanged bool
+				if err := r.peer.Raw(`SELECT k.used_amount=t.hold_amount_usd AND h.status=0 AND t.status='queued'
+ AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.task_id AND e.kind='terminal')
+ FROM tasks t JOIN ledger_holds h ON h.id=t.hold_id JOIN api_keys k ON k.id=t.api_key_id
+ WHERE t.task_id=?`, id).Scan(&unchanged).Error; err != nil || !unchanged || w.Code < 400 {
+					t.Fatalf("ownership conflict status=%d unchanged=%t err=%v", w.Code, unchanged, err)
+				}
+				mediaSQL(t, r.db, "UPDATE api_keys SET org_id=? WHERE id=?", r.org, keyID)
+			}
+			postMediaEvent(t, r, id, "cgt-1", "failed")
+			postMediaEvent(t, r, id, "cgt-1", "failed")
+			assertTerminal(t, r, id, "failed")
+			var released bool
+			if err := r.peer.Raw(`SELECT h.status=2 AND NOT EXISTS(SELECT 1 FROM api_keys k WHERE k.id=t.api_key_id AND k.used_amount<>0) FROM tasks t JOIN ledger_holds h ON h.id=t.hold_id WHERE t.task_id=?`, id).Scan(&released).Error; err != nil || !released {
+				t.Fatalf("released=%t err=%v", released, err)
+			}
 		})
 	}
 }

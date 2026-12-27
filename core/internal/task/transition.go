@@ -69,8 +69,14 @@ func (s *Service) terminalGuard(tx *gorm.DB, t *Task) (*taskRun, error) {
 // historical rows have a zero hold snapshot and never adjust Key usage.
 func settleTaskHold(tx *gorm.DB, t *Task, status string, cost decimal.Decimal, reason string) error {
 	if t.HoldAmountUSD.IsPositive() {
-		if err := identity.AddKeyUsageSigned(tx, t.APIKeyID, cost.Sub(t.HoldAmountUSD)); err != nil {
+		exists, err := identity.LockKeyQuotaForOrg(tx, t.OrgID, t.APIKeyID)
+		if err != nil {
 			return err
+		}
+		if exists {
+			if err := identity.AddKeyUsageSigned(tx, t.APIKeyID, cost.Sub(t.HoldAmountUSD)); err != nil {
+				return err
+			}
 		}
 	}
 	if status == StatusSucceeded {

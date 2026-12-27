@@ -57,6 +57,9 @@ func withMediaReservation(t *testing.T, r *mediaRig, call func() error) {
 		if err := db.Callback().Update().After("gorm:update").Register("test:deadlock", onError); err != nil {
 			t.Fatal(err)
 		}
+		if err := db.Callback().Query().After("gorm:query").Register("test:deadlock", onError); err != nil {
+			t.Fatal(err)
+		}
 		if err := db.Callback().Raw().After("gorm:raw").Register("test:deadlock", onError); err != nil {
 			t.Fatal(err)
 		}
