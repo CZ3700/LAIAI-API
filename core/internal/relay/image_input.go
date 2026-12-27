@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/laiai/laiai-next/core/internal/forward"
+	"github.com/laiai/laiai-next/core/internal/pricing"
 )
 
 // A native batch count is just as binding as n. Reject disagreement
@@ -87,7 +88,29 @@ func visitImageRefs(obj map[string]any, visit func(any, bool) bool) bool {
 	return true
 }
 
+// Native and compatibility fields can coexist. If both describe the same
+// option they must agree before selecting a value for the hold or delivery.
+func consistentImageOptions(obj map[string]any) bool {
+	params, _ := obj["parameters"].(map[string]any)
+	for _, key := range []string{"size", "resolution", "quality", "response_format"} {
+		a, b := strFromMap(obj, key), strFromMap(params, key)
+		if a == "" || b == "" || strings.EqualFold(a, b) {
+			continue
+		}
+		if key == "size" && len(a) <= 32 && len(b) <= 32 && !strings.ContainsAny(a+b, "eE") {
+			if pixels := pricing.NormalizePixelSize(a); pixels != "" && pixels == pricing.NormalizePixelSize(b) {
+				continue
+			}
+		}
+		return false
+	}
+	return true
+}
+
 func imageInputEncoding(obj map[string]any) (string, bool) {
+	if !consistentImageOptions(obj) {
+		return "", false
+	}
 	encoding := ""
 	valid := visitImageRefs(obj, func(item any, mask bool) bool {
 		ref, _ := forward.ParseMediaItem(item, "")

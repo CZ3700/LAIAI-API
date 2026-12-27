@@ -53,3 +53,33 @@ func TestE04FollowupCredential(t *testing.T) {
 		})
 	}
 }
+
+// Reloading credential state must not widen the cursor's per-attempt view.
+func TestR04DispatchCredentialSubset(t *testing.T) {
+	m, _, _ := leaseFixtures(t)
+	ch := &Channel{Name: "keys", Provider: "openai", CredentialEnc: "k1", BaseURL: "https://fixture.invalid", Models: "m", Status: 1}
+	if err := m.db.Create(ch).Error; err != nil {
+		t.Fatal(err)
+	}
+	ch.CredentialMode = CredentialModePolling
+	if err := m.db.Exec("INSERT INTO channel_credentials(id,channel_id,status,credential_enc) VALUES (101,?,1,'k1'),(102,?,1,'k2')", ch.ID, ch.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	ch.Credentials = loadActiveCredentials(m.db, ch.ID)
+	candidate := candidateForAttempt(&routedCandidate{ch: ch}, nil, nil, map[uint64]bool{101: true})
+	for range 4 {
+		id, _, ok := m.selectForDispatch(t.Context(), candidate.ch, 1, 0, "m")
+		if !ok || id != 102 {
+			t.Fatalf("retry resurrected an excluded account %d", id)
+		}
+	}
+	if _, _, ok := m.selectForDispatch(t.Context(), candidate.ch, 1, 101, "m"); ok {
+		t.Error("pin overrode cursor exclusion")
+	}
+	if err := m.db.Exec("UPDATE channel_credentials SET status=0 WHERE id=102").Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := m.selectForDispatch(t.Context(), candidate.ch, 1, 0, "m"); ok {
+		t.Error("revocation revived another key")
+	}
+}

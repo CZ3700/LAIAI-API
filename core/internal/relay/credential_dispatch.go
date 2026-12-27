@@ -63,11 +63,25 @@ func (m *CredentialManager) selectForDispatch(ctx context.Context, ch *Channel, 
 		if pin != 0 {
 			query = query.Where("id = ?", pin)
 		}
+		// The live lookup can revoke an account; it must not add a key that
+		// the attempt cursor already removed (or a newly enrolled account).
+		if len(ch.Credentials) > 0 {
+			ids := make([]uint64, 0, len(ch.Credentials))
+			for _, slot := range ch.Credentials {
+				if slot.ID != 0 && slot.ChannelID == ch.ID && slot.Status == CredentialActive {
+					ids = append(ids, slot.ID)
+				}
+			}
+			if len(ids) == 0 {
+				return 0, "", false
+			}
+			query = query.Where("id IN ?", ids)
+		}
 		if err := query.Order("id").Find(&choices).Error; err != nil {
 			return 0, "", false
 		}
 		if len(choices) == 0 {
-			if pin != 0 {
+			if pin != 0 || len(ch.Credentials) > 0 {
 				return 0, "", false
 			}
 			_, enc, ok := legacyCredential(db, ch)
