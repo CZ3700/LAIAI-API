@@ -397,6 +397,7 @@ func TestRoutingGroupsAutoCrossProtocolFailoverSyncAndVideo(t *testing.T) {
 		mu.Lock()
 		videoCNPaths = append(videoCNPaths, r.URL.Path)
 		mu.Unlock()
+		w.Header().Set("X-Task-Accepted", "false") // Explicit refusal permits a second creation attempt.
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = w.Write([]byte(`{"error":{"message":"cn video down"}}`))
 	}))

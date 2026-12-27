@@ -93,7 +93,7 @@ func (s *Service) HandleMJSubmit(c *gin.Context) {
 	})
 	var rejected *UpstreamRejectedError
 	switch {
-	case errors.Is(err, errIdempotencyConflict), errors.Is(err, errRemoteConflict), errors.Is(err, errUnavailable):
+	case errors.Is(err, errIdempotencyDisabled), errors.Is(err, errIdempotencyConflict), errors.Is(err, errRemoteConflict), errors.Is(err, errUnavailable):
 		s.writeSubmitError(c, err)
 	case errors.As(err, &rejected):
 		mjResp(c, 4, clipReason("upstream rejected: "+rejected.Message, 300), "")
@@ -194,7 +194,7 @@ func (s *Service) mjProxyFetch(c *gin.Context, t *Task) ([]byte, bool) {
 		return nil, false
 	}
 	var obj map[string]any
-	if json.Unmarshal(raw, &obj) != nil {
+	if json.Unmarshal(raw, &obj) != nil || !matchesQueryID(t.UpstreamTaskID, strField(obj, "id"), strField(obj, "task_id")) {
 		return nil, false
 	}
 	obj["id"] = t.TaskID // 对外恒平台 id（客户端拿它继续 change/modal，绝不泄上游 id 命名域）

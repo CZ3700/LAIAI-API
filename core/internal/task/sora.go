@@ -90,7 +90,7 @@ func (soraTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential
 	for k, v := range in.Params {
 		payload[k] = v
 	}
-	payload["model"] = in.Model // 平台权威覆盖
+	payload["model"] = in.wireModel(ch) // 平台权威覆盖
 	if _, ok := payload["seconds"]; !ok {
 		if d, ok2 := payload["duration"]; ok2 { // duration(数字) → seconds(字符串) 方言换算
 			if f, ok3 := d.(float64); ok3 {
@@ -175,7 +175,11 @@ func (soraTask) QueryRequest(ctx context.Context, ch *relay.Channel, credential,
 	return req, nil
 }
 
-func (soraTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+func (a soraTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (soraTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return QueryResult{}, err
@@ -187,6 +191,9 @@ func (soraTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	var parsed soraVideoObj
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("sora: query parse: %w", err)
+	}
+	if !matchesQueryID(remote, parsed.ID, parsed.AltID) {
+		return QueryResult{}, errRemoteConflict
 	}
 	out := QueryResult{}
 	// 方言：官方 queued/in_progress/completed/failed 之外须兼容 pending/processing/cancelled（转售网关）

@@ -26,5 +26,5 @@ func assetContext(ctx context.Context, run *taskRun, policy mediaPolicy, ch *rel
 	if run == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, assetContextKey{}, AssetReservation{TaskID: run.TaskID, Epoch: run.LeaseEpoch, Namespace: accountScope(policy, ch, key), DisableReuse: policy.DisableAssetReuse})
+	return context.WithValue(ctx, assetContextKey{}, AssetReservation{TaskID: run.TaskID, Epoch: run.LeaseEpoch, Namespace: accountScope(policy, ch, key), DisableReuse: run.AssetReuseDisabled})
 }

@@ -97,20 +97,14 @@ func isPublicCallbackBaseURL(raw string) bool {
 	return !isInternalProxyHost(trimmed)
 }
 
-func isAmbiguousNetworkErr(err error) (bool, string) {
-	if err == nil {
-		return false, ""
-	}
-	// Dial / DNS / connection refused failures definitely never reached upstream.
+func failedBeforeConnect(err error) bool {
 	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
-		return false, ""
-	}
-	var opErr *net.OpError
-	if errors.As(err, &opErr) && opErr.Op == "dial" {
-		return false, ""
-	}
-	if errors.Is(err, syscall.ECONNREFUSED) {
+	var op *net.OpError
+	return errors.As(err, &dnsErr) || errors.As(err, &op) && op.Op == "dial" || errors.Is(err, syscall.ECONNREFUSED)
+}
+
+func isAmbiguousNetworkErr(err error) (bool, string) {
+	if err == nil || failedBeforeConnect(err) {
 		return false, ""
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -603,53 +597,19 @@ func (s *Service) HandleVendorCallback(c *gin.Context) {
 				}
 			}
 		}
-		var conflict int64
-		if err := s.DB.WithContext(c.Request.Context()).Model(&Task{}).
-			Where("channel_id = ? AND upstream_task_id = ? AND id <> ?", t.ChannelID, upstreamID, t.ID).
-			Count(&conflict).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "task binding check failed"})
+		if err := s.bindLegacy(c.Request.Context(), &t, upstreamID, t.BillingDetail, true); err != nil {
+			switch {
+			case errors.Is(err, errRemoteConflict):
+				c.JSON(http.StatusConflict, gin.H{"error": errRemoteConflict.Error()})
+			case errors.Is(err, errStaleRun):
+				c.JSON(http.StatusOK, gin.H{"status": "ok"})
+			default:
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to bind upstream task id"})
+			}
 			return
 		}
-		if conflict > 0 {
-			c.JSON(http.StatusConflict, gin.H{"error": "upstream task id already bound to another task"})
-			return
-		}
+		meta = parseTaskRequestMeta(t.RequestMetaJSON)
 
-		meta.AwaitingCallbackBind = false
-		meta.CallbackBoundAt = s.Now().Unix()
-		metaBytes, merr := json.Marshal(meta)
-		if merr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encode task metadata"})
-			return
-		}
-		newMetaJSON := string(metaBytes)
-		upd := s.DB.WithContext(c.Request.Context()).Model(&Task{}).
-			Where("id = ? AND upstream_task_id = '' AND status IN ?", t.ID, []string{StatusQueued, StatusRunning}).
-			Updates(map[string]any{
-				"upstream_task_id":  upstreamID,
-				"request_meta_json": newMetaJSON,
-			})
-		if upd.Error != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to bind upstream task id"})
-			return
-		}
-		if upd.RowsAffected == 1 {
-			t.UpstreamTaskID = upstreamID
-			t.RequestMetaJSON = newMetaJSON
-			if s.Log != nil {
-				s.Log.Info("ark callback bound upstream task id", "task", t.TaskID)
-			}
-		} else {
-			if err := s.DB.WithContext(c.Request.Context()).First(&t, t.ID).Error; err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "task reload failed"})
-				return
-			}
-			if t.UpstreamTaskID != "" && !upstreamTaskIDMatches(t.UpstreamTaskID, upstreamID) {
-				c.JSON(http.StatusForbidden, gin.H{"error": "upstream task id mismatch"})
-				return
-			}
-			meta = parseTaskRequestMeta(t.RequestMetaJSON)
-		}
 	} else {
 		if upstreamID != "" && !upstreamTaskIDMatches(t.UpstreamTaskID, upstreamID) {
 			c.JSON(http.StatusForbidden, gin.H{"error": "upstream task id mismatch"})
@@ -718,10 +678,10 @@ func (s *Service) HandleVendorCallback(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 		return
 	}
-	res, perr := ad.ParseQuery(&http.Response{
+	res, perr := parseTaskQuery(ad, &http.Response{
 		StatusCode: http.StatusOK,
 		Body:       io.NopCloser(bytes.NewReader(raw)),
-	})
+	}, t.UpstreamTaskID)
 	if perr != nil {
 		s.Wake()
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})

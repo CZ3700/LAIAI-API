@@ -49,6 +49,25 @@ type taskArtifact struct {
 	ArtifactView
 }
 
+// Query envelopes may omit the ID. When several documented aliases are
+// present they must all refer to the same task, never a nested output ID.
+type queryIdentity struct {
+	ID     string `json:"id"`
+	TaskID string `json:"task_id"`
+}
+
+func matchesQueryID(remote string, reported ...string) bool {
+	for _, id := range reported {
+		if remote != "" && id != "" && id != remote {
+			return false
+		}
+	}
+	return true
+}
+func (q queryIdentity) matches(remote string) bool {
+	return matchesQueryID(remote, q.ID, q.TaskID)
+}
+
 type correlatedQuery interface {
 	ParseQueryFor(resp *http.Response, remote string) (QueryResult, error)
 }
@@ -326,18 +345,21 @@ func (s *Service) loadArtifact(ctx context.Context, t *Task, ordinal int) (taskA
 	return row, a, nil
 }
 func (s *Service) refreshArtifact(ctx context.Context, t *Task, old taskArtifact, a Artifact) (Artifact, error) {
-	if a.Ref != "" && a.URL != "" {
+	cm := parseTaskRequestMeta(t.RequestMetaJSON).Cascade
+	enhanced := cm != nil && !cm.SkipS2 && t.Stage == 2
+	if !enhanced && a.Ref != "" && a.URL != "" {
 		a.URL = ""
 		if !s.resolveArtifact(ctx, t, &a, relay.AllowPrivateFromDB(s.DB.WithContext(ctx))) {
 			return Artifact{}, errUnavailable
 		}
 	} else {
 		qr, _, _ := s.readRemote(ctx, t)
-		if qr.Status != StatusSucceeded || !s.prepareArtifacts(ctx, t, &qr) || len(qr.Artifacts) != len(t.Artifacts) || old.Ordinal > len(qr.Artifacts) {
+		if qr.Status != StatusSucceeded || enhanced && checkEnhancement(cm, qr) != deliveryReady ||
+			!s.prepareArtifacts(ctx, t, &qr) || len(qr.Artifacts) != len(t.Artifacts) || old.Ordinal > len(qr.Artifacts) {
 			return Artifact{}, errUnavailable
 		}
 		a = qr.Artifacts[old.Ordinal-1]
-		if a.Kind != old.Kind {
+		if a.Kind != old.Kind || a.PrimaryOrdinal != old.PrimaryOrdinal {
 			return Artifact{}, errUnavailable
 		}
 	}

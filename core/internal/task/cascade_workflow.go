@@ -105,7 +105,7 @@ func (s *Service) storeDraft(ctx context.Context, t *Task, meta *taskRequestMeta
 		if err != nil {
 			return err
 		}
-		if run.Stage != 1 || t.UpstreamTaskID == "" {
+		if run.Stage != 1 || run.Phase == phaseCancelPending || t.UpstreamTaskID == "" {
 			return errStaleRun
 		}
 		var step taskStep
@@ -247,30 +247,65 @@ func resultDimensions(resolution string) (edge int, ratio string) {
 	return int(min(width, height)), forward.CascadeRatio(w + ":" + h)
 }
 
+// A refresh must meet the original delivery contract, including metadata
+// that cannot be recovered from the signed URL itself. Missing specifications
+// can be polled again, while contradictory specifications fail delivery.
+type deliveryCheck int
+
+const (
+	deliveryReady deliveryCheck = iota
+	deliveryMissing
+	deliveryMismatch
+)
+
+func checkEnhancement(cm *cascadeTaskMeta, result QueryResult) deliveryCheck {
+	edge, ratio := resultDimensions(result.Resolution)
+	expected := forward.CascadeRatio(cm.Ratio)
+	reported := forward.CascadeRatio(result.Ratio)
+	if ratio == "" {
+		ratio = reported
+	}
+	if edge == 0 || cm.FPS > 0 && result.FramesPerSecond <= 0 || expected != "" && ratio == "" {
+		return deliveryMissing
+	}
+	if edge != cm.ShortEdgePX || expected != "" && ratio != expected || reported != "" && reported != ratio || cm.FPS > 0 && float64(cm.FPS) != result.FramesPerSecond {
+		return deliveryMismatch
+	}
+	return deliveryReady
+}
+
 // Both authenticated callbacks and fenced polls enter the same resolver.
 func (s *Service) applySuccess(ctx context.Context, t *Task, result QueryResult) (bool, error) {
 	meta := parseTaskRequestMeta(t.RequestMetaJSON)
 	cm := meta.Cascade
 	if cm != nil && !cm.SkipS2 && t.Stage == 2 {
-		edge, ratio := resultDimensions(result.Resolution)
-		expectedRatio := forward.CascadeRatio(cm.Ratio)
-		if ratio == "" {
-			ratio = forward.CascadeRatio(result.Ratio)
-		}
-		if edge == 0 || cm.FPS > 0 && result.FramesPerSecond <= 0 || expectedRatio != "" && ratio == "" {
+		switch checkEnhancement(cm, result) {
+		case deliveryMissing:
 			return false, nil
-		}
-		if edge != cm.ShortEdgePX || expectedRatio != "" && ratio != expectedRatio || cm.FPS > 0 && float64(cm.FPS) != result.FramesPerSecond {
+		case deliveryMismatch:
 			t.terminalReason = "delivery_spec_mismatch"
 			s.settleFailure(t, t.terminalReason, false)
 			return true, t.transitionErr
 		}
 		result.CompletionTokens = scaleTokensByMul(cm.S1CompletionTokens, cm.ResMul)
 	}
-	if !s.prepareArtifacts(ctx, t, &result) {
+	ready := s.prepareArtifacts(ctx, t, &result)
+	draft := cm != nil && !cm.SkipS2 && t.Stage == 1
+	if draft && t.Phase == phaseCancelPending {
+		// The vendor completed the draft. Only the still-local enhancement is
+		// cancelled. Retain the accepted draft as private evidence, never as
+		// a fallback delivery or a reservation that could be dispatched.
+		if !ready {
+			result.Artifacts = nil
+		}
+		t.terminalReason = "enhancement_cancelled_before_dispatch"
+		s.settleTerminalRelease(t, StatusCancelled, "enhancement cancelled before dispatch", false, 499, result)
+		return true, t.transitionErr
+	}
+	if !ready {
 		return false, nil
 	}
-	if cm != nil && !cm.SkipS2 && t.Stage == 1 {
+	if draft {
 		return true, s.storeDraft(ctx, t, meta, result)
 	}
 	s.settleSuccess(t, result)

@@ -72,7 +72,7 @@ func (klingV3Task) SubmitRequestWithForward(
 	if err != nil {
 		return nil, err
 	}
-	upstreamModel := ch.UpstreamModel(in.Model)
+	upstreamModel := in.wireModel(ch)
 	raw := buildAdapterInputMap(in)
 	upPath := "/text-to-video/${model}"
 	if fwd != nil && fwd.UpstreamPath != "" {
@@ -297,7 +297,7 @@ func (minimaxV2Task) SubmitRequestWithForward(
 	credential string,
 	in SubmitInput,
 ) (*http.Request, error) {
-	upstreamModel := ch.UpstreamModel(in.Model)
+	upstreamModel := in.wireModel(ch)
 	raw := buildAdapterInputMap(in)
 	payload := forward.BuildMiniMaxVideoBody(upstreamModel, raw)
 	if in.protocol.Native {
@@ -402,7 +402,11 @@ func (minimaxV2Task) QueryRequestWithForward(
 	return req, nil
 }
 
-func (minimaxV2Task) ParseQuery(resp *http.Response) (QueryResult, error) {
+func (a minimaxV2Task) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (minimaxV2Task) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return QueryResult{}, err
@@ -411,10 +415,12 @@ func (minimaxV2Task) ParseQuery(resp *http.Response) (QueryResult, error) {
 		return QueryResult{}, fmt.Errorf("minimax_video: query status %d", resp.StatusCode)
 	}
 	var parsed struct {
+		queryIdentity
 		Status   string         `json:"status"`
 		FileID   string         `json:"file_id"`
 		BaseResp hailuoBaseResp `json:"base_resp"`
 		Task     *struct {
+			queryIdentity
 			Status   string `json:"status"`
 			Duration any    `json:"duration"`
 			Content  struct {
@@ -430,6 +436,9 @@ func (minimaxV2Task) ParseQuery(resp *http.Response) (QueryResult, error) {
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("minimax_video: query parse: %w", err)
+	}
+	if !parsed.matches(remote) || parsed.Task != nil && !parsed.Task.matches(remote) {
+		return QueryResult{}, errRemoteConflict
 	}
 	if parsed.BaseResp.StatusCode != 0 {
 		return QueryResult{}, fmt.Errorf("minimax_video: query base_resp %d", parsed.BaseResp.StatusCode)
@@ -524,7 +533,7 @@ func (jimengVideoTask) SubmitRequestWithForward(
 	if !ok {
 		return nil, fmt.Errorf("jimeng_video: credential must be access_key:secret_key")
 	}
-	upstreamModel := ch.UpstreamModel(in.Model)
+	upstreamModel := in.wireModel(ch)
 	raw := buildAdapterInputMap(in)
 	payload := forward.BuildJimengVideoBody(upstreamModel, raw)
 	body, err := json.Marshal(payload)
@@ -636,7 +645,11 @@ func (jimengVideoTask) QueryRequestWithForward(
 	return req, nil
 }
 
-func (jimengVideoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+func (a jimengVideoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (jimengVideoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return QueryResult{}, err
@@ -648,6 +661,7 @@ func (jimengVideoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 		Data    struct {
+			TaskID   string   `json:"task_id"`
 			Status   string   `json:"status"`
 			VideoURL string   `json:"video_url"`
 			URLs     []string `json:"image_urls"`
@@ -655,6 +669,9 @@ func (jimengVideoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("jimeng_video: query parse: %w", err)
+	}
+	if !matchesQueryID(remote, parsed.Data.TaskID) {
+		return QueryResult{}, errRemoteConflict
 	}
 	if parsed.Code != 10000 {
 		return QueryResult{}, fmt.Errorf("jimeng_video: query code=%d", parsed.Code)
@@ -707,7 +724,7 @@ func (tencentVodVideoTask) SubmitRequestWithForward(
 	if err != nil {
 		return nil, err
 	}
-	upstreamModel := ch.UpstreamModel(in.Model)
+	upstreamModel := in.wireModel(ch)
 	raw := buildAdapterInputMap(in)
 	payload := forward.BuildTencentVODVideoBody(upstreamModel, subAppID, raw)
 	body, err := json.Marshal(payload)
@@ -806,7 +823,11 @@ func (tencentVodVideoTask) QueryRequestWithForward(
 	return req, nil
 }
 
-func (tencentVodVideoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+func (a tencentVodVideoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (tencentVodVideoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return QueryResult{}, err
@@ -816,8 +837,10 @@ func (tencentVodVideoTask) ParseQuery(resp *http.Response) (QueryResult, error) 
 	}
 	var parsed struct {
 		Response struct {
+			TaskID        string `json:"TaskId"`
 			Status        string `json:"Status"`
 			AigcVideoTask *struct {
+				TaskID  string `json:"TaskId"`
 				Status  string `json:"Status"`
 				ErrCode int    `json:"ErrCode"`
 				Message string `json:"Message"`
@@ -835,6 +858,9 @@ func (tencentVodVideoTask) ParseQuery(resp *http.Response) (QueryResult, error) 
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("tencent_vod_video: query parse: %w", err)
+	}
+	if !matchesQueryID(remote, parsed.Response.TaskID) || parsed.Response.AigcVideoTask != nil && !matchesQueryID(remote, parsed.Response.AigcVideoTask.TaskID) {
+		return QueryResult{}, errRemoteConflict
 	}
 	if parsed.Response.Error != nil {
 		return QueryResult{}, fmt.Errorf("tencent_vod_video: query error (%s)", parsed.Response.Error.Code)
@@ -886,7 +912,7 @@ func (volcMediaEnhanceTask) SubmitRequestWithForward(
 	credential string,
 	in SubmitInput,
 ) (*http.Request, error) {
-	upstreamModel := ch.UpstreamModel(in.Model)
+	upstreamModel := in.wireModel(ch)
 	raw := buildAdapterInputMap(in)
 	payload := forward.BuildVolcMediaEnhanceBody(upstreamModel, raw)
 	if in.protocol.Native {
@@ -985,7 +1011,11 @@ func (volcMediaEnhanceTask) QueryRequestWithForward(
 	return req, nil
 }
 
-func (volcMediaEnhanceTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+func (a volcMediaEnhanceTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (volcMediaEnhanceTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return QueryResult{}, err
@@ -994,6 +1024,7 @@ func (volcMediaEnhanceTask) ParseQuery(resp *http.Response) (QueryResult, error)
 		return QueryResult{}, fmt.Errorf("volc_enhance: query status %d", resp.StatusCode)
 	}
 	var parsed struct {
+		queryIdentity
 		Status     string `json:"status"`
 		Resolution string `json:"resolution"`
 		Ratio      string `json:"ratio"`
@@ -1016,6 +1047,9 @@ func (volcMediaEnhanceTask) ParseQuery(resp *http.Response) (QueryResult, error)
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("volc_enhance: query parse: %w", err)
+	}
+	if !parsed.matches(remote) {
+		return QueryResult{}, errRemoteConflict
 	}
 	out := QueryResult{FailReason: parsed.Error}
 	switch strings.ToLower(parsed.Status) {
@@ -1065,7 +1099,7 @@ func (openaiVideoTask) SubmitRequestWithForward(
 	in SubmitInput,
 ) (*http.Request, error) {
 	payload := buildAdapterInputMap(in)
-	payload["model"] = ch.UpstreamModel(in.Model)
+	payload["model"] = in.wireModel(ch)
 	if len(in.Content) > 0 {
 		payload["content"] = in.Content
 	}
@@ -1075,7 +1109,7 @@ func (openaiVideoTask) SubmitRequestWithForward(
 	}
 	upPath := "/v1/video/generations"
 	if fwd != nil && fwd.UpstreamPath != "" {
-		upPath = forward.ExpandUpstreamPath(fwd.UpstreamPath, ch.UpstreamModel(in.Model), "")
+		upPath = forward.ExpandUpstreamPath(fwd.UpstreamPath, in.wireModel(ch), "")
 	}
 	parsedURL, err := forward.JoinUpstreamURL(ch.BaseURL, upPath)
 	if err != nil {
@@ -1129,7 +1163,11 @@ func (openaiVideoTask) QueryRequestWithForward(
 	return req, nil
 }
 
-func (openaiVideoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+func (a openaiVideoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (openaiVideoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return QueryResult{}, err
@@ -1138,6 +1176,7 @@ func (openaiVideoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 		return QueryResult{}, fmt.Errorf("openai_video: query status %d", resp.StatusCode)
 	}
 	var parsed struct {
+		queryIdentity
 		Status    string `json:"status"`
 		ResultURL string `json:"result_url"`
 		URL       string `json:"url"`
@@ -1155,6 +1194,9 @@ func (openaiVideoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("openai_video: query parse: %w", err)
+	}
+	if !parsed.matches(remote) {
+		return QueryResult{}, errRemoteConflict
 	}
 	completionTokens, totalTokens := parseTaskUsageCounts(parsed.Usage)
 	out := QueryResult{

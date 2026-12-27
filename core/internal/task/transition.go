@@ -65,7 +65,12 @@ func (s *Service) terminalTx(tx *gorm.DB, t *Task, r *taskRun, status, source st
 			return err
 		}
 	}
-	if t.terminalReason != "remote_unknown" {
+	if status == StatusCancelled && r.Stage == 1 && r.Phase == phaseCancelPending && t.terminalReason == "enhancement_cancelled_before_dispatch" && len(result.Artifacts) > 0 {
+		if err := s.persistArtifacts(tx, t, r, result.Artifacts, "internal"); err != nil {
+			return err
+		}
+	}
+	if t.terminalReason != "remote_unknown" && t.terminalReason != "asset_confirmation_pending" {
 		if err := tx.Exec(`UPDATE task_asset_refs SET released_at=clock_timestamp() WHERE task_id=? AND released_at IS NULL`, t.TaskID).Error; err != nil {
 			return err
 		}
@@ -77,6 +82,18 @@ func (s *Service) terminalTx(tx *gorm.DB, t *Task, r *taskRun, status, source st
 	}
 	updates := clearLease()
 	updates["retain_until"] = gorm.Expr("clock_timestamp()+interval '24 hours'")
+	// Before the first POST, capacity refusal permits a later keyed retry.
+	// Release only the key, atomically with the existing hold/quota release;
+	// any generation intent or actual media-side effect retains its evidence.
+	if t.terminalReason == "admission_limited" && r.IdempotencyKey != nil && r.Phase == phaseReserved && r.Stage == 1 && r.Attempt == 0 {
+		effects, err := assetDispatches(tx, t.TaskID)
+		if err != nil {
+			return err
+		}
+		if !effects.Unknown && !effects.Accepted {
+			updates["idempotency_key"] = gorm.Expr("CASE WHEN NOT EXISTS(SELECT 1 FROM task_steps WHERE task_id=?) THEN NULL ELSE idempotency_key END", t.TaskID)
+		}
+	}
 	if err := advanceRun(tx, r, phaseTerminal, t.terminalReason, updates); err != nil {
 		return err
 	}
@@ -131,10 +148,10 @@ func (s *Service) sweepVersioned(ctx context.Context) {
 	db.Exec(`WITH expired AS (
         SELECT r.task_id FROM task_runs r WHERE r.phase='reserved' AND r.stage=1
           AND r.bind_deadline<=clock_timestamp() AND r.lease_until<=clock_timestamp()
+          AND (r.retain_until IS NULL OR r.retain_until<=clock_timestamp())
           AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.task_id=r.task_id)
           AND NOT EXISTS(SELECT 1 FROM task_steps s WHERE s.task_id=r.task_id)
-          AND NOT EXISTS(SELECT 1 FROM task_asset_refs a JOIN asset_claims c ON c.id=a.claim_id
-              WHERE a.task_id=r.task_id AND c.state IN ('dispatching','confirming'))
+          AND NOT EXISTS(SELECT 1 FROM asset_claims c WHERE c.dispatch_task_id=r.task_id AND c.state IN ('dispatching','confirming'))
         ORDER BY r.bind_deadline LIMIT 100 FOR UPDATE OF r SKIP LOCKED
     ) DELETE FROM task_runs r USING expired e WHERE r.task_id=e.task_id`)
 	// Erasure is a conditional key release, not a deletion of the job or its audit.
@@ -144,6 +161,7 @@ func (s *Service) sweepVersioned(ctx context.Context) {
         WHERE t.workflow_version=2 AND t.status IN ('failed','cancelled','succeeded')
           AND r.phase='terminal' AND r.retain_until<=clock_timestamp() AND r.idempotency_key IS NOT NULL
           AND r.reason_code<>'remote_unknown'
+          AND NOT EXISTS(SELECT 1 FROM asset_claims c WHERE c.dispatch_task_id=r.task_id AND c.state IN ('dispatching','confirming'))
           AND NOT EXISTS(SELECT 1 FROM task_steps s WHERE s.task_id=t.task_id AND s.confirmation IN ('intent','unknown'))
           AND NOT EXISTS(SELECT 1 FROM task_vendor_events v WHERE v.task_id=t.task_id AND v.disposition IN ('pending','conflict'))
         ORDER BY r.retain_until,r.task_id LIMIT 100 FOR UPDATE OF t,r SKIP LOCKED
@@ -156,27 +174,51 @@ func (s *Service) cancelWorkflow(ctx context.Context, t *Task) (*Task, error) {
 	if err := s.loadRun(ctx, t); err != nil {
 		return nil, err
 	}
-	if t.Phase == phaseReserved && t.run.Attempt == 0 && t.UpstreamTaskID == "" {
-		s.settleCancel(t, "cancelled before dispatch")
-		return s.readSubmission(ctx, t.run)
-	}
-	if t.Phase != phaseCancelPending {
-		var pending *taskRun
-		err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			r, err := lockRun(tx, t, false)
-			if err != nil {
-				return err
-			}
-			pending = r
-			return advanceRun(tx, r, phaseCancelPending, "cancellation_unconfirmed", clearLease())
-		})
-		if errors.Is(err, errStaleRun) {
-			return s.readSubmission(ctx, t.run)
+	// A draft can finish between authorization and the first lock. A newer
+	// revision is not proof of cancellation. Re-read it and stop the currently
+	// undispatched stage, or durably request cancellation of a live one.
+	for retries := 0; t.Phase != phaseCancelPending; retries++ {
+		if t.Phase == phaseTerminal {
+			return t, nil
 		}
+		if retries >= 4 {
+			return nil, errUnavailable
+		}
+		var err error
+		if t.Phase == phaseReserved && t.UpstreamTaskID == "" {
+			// All earlier attempts, if any, were explicitly refused. An accepted
+			// attempt or an unresolved intent cannot be in the reserved phase.
+			s.settleCancel(t, "cancelled before dispatch")
+			err = t.transitionErr
+			if err == nil {
+				return s.readSubmission(ctx, t.run)
+			}
+		} else {
+			var pending *taskRun
+			err = s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+				r, err := lockRun(tx, t, false)
+				if err != nil {
+					return err
+				}
+				pending = r
+				reason := "cancellation_unconfirmed"
+				if r.ReasonCode == "bind_pending" || r.ReasonCode == "upstream_conflict" {
+					reason = r.ReasonCode
+				}
+				return advanceRun(tx, r, phaseCancelPending, reason, clearLease())
+			})
+			if err == nil {
+				t.attachRun(pending)
+				break
+			}
+		}
+		if !errors.Is(err, errStaleRun) {
+			return nil, err
+		}
+		t, err = s.readSubmission(ctx, t.run)
 		if err != nil {
 			return nil, err
 		}
-		t.attachRun(pending)
 	}
 	if t.UpstreamTaskID == "" {
 		return t, nil
@@ -274,7 +316,7 @@ func vendorReceipt(t *Task, dispatch string, body map[string]any) *taskVendorEve
 }
 
 func (s *Service) registerReceipt(ctx context.Context, t *Task, receipt *taskVendorEvent, remote string) (bool, error) {
-	var process, conflict bool
+	var process, conflict, pendingBind bool
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Always lock in task -> run -> step -> receipt order.
 		var current Task
@@ -332,15 +374,20 @@ func (s *Service) registerReceipt(ctx context.Context, t *Task, receipt *taskVen
 			if remote == "" || r.Phase != phaseDispatching && r.Phase != phaseConfirming && r.Phase != phaseCancelPending {
 				return errRemoteConflict
 			}
-			if err := bindStep(tx, t, &r, remote, t.BillingDetail); err != nil {
+			err := tx.Transaction(func(inner *gorm.DB) error {
+				return s.bindStep(inner, t, &r, remote, t.BillingDetail)
+			})
+			if errors.Is(err, errRemoteConflict) {
+				conflict = true
+				receipt.Disposition = "conflict"
+				break
+			}
+			if err != nil {
 				return err
 			}
-			phase := phaseBound
-			if r.Phase == phaseCancelPending {
-				phase = phaseCancelPending
-			}
-			if err := advanceRun(tx, &r, phase, "", clearLease()); err != nil {
-				return err
+			if r.ReasonCode == "bind_pending" {
+				pendingBind = true
+				break
 			}
 			t.UpstreamTaskID = remote
 			t.attachRun(&r)
@@ -375,6 +422,9 @@ func (s *Service) registerReceipt(ctx context.Context, t *Task, receipt *taskVen
 	}
 	if conflict {
 		return false, errRemoteConflict
+	}
+	if pendingBind {
+		return false, errUnavailable
 	}
 	if process {
 		t.receipt = receipt

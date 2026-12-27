@@ -269,7 +269,7 @@ func (volcengineTask) SubmitRequestWithForward(
 	credential string,
 	in SubmitInput,
 ) (*http.Request, error) {
-	upstreamModel := ch.UpstreamModel(in.Model)
+	upstreamModel := in.wireModel(ch)
 	raw := make(map[string]any, len(in.RawBody)+len(in.Params)+2)
 	maps.Copy(raw, in.RawBody)
 	for k, v := range in.Params {
@@ -449,7 +449,11 @@ func parseTaskUsageCounts(raw json.RawMessage) (completionTokens, totalTokens in
 	return u.CompletionTokens, u.TotalTokens
 }
 
-func (volcengineTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+func (a volcengineTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (volcengineTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return QueryResult{}, err
@@ -458,6 +462,7 @@ func (volcengineTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 		return QueryResult{}, fmt.Errorf("task: upstream query status %d", resp.StatusCode)
 	}
 	var parsed struct {
+		queryIdentity
 		Status  string `json:"status"`
 		Content struct {
 			VideoURL     string `json:"video_url"`
@@ -478,6 +483,9 @@ func (volcengineTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("task: upstream query parse: %w", err)
+	}
+	if !parsed.matches(remote) {
+		return QueryResult{}, errRemoteConflict
 	}
 	completionTokens, totalTokens := parseTaskUsageCounts(parsed.Usage)
 	if completionTokens <= 0 && totalTokens > 0 {

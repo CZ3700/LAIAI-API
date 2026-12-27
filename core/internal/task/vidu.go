@@ -124,7 +124,7 @@ func (viduTask) SubmitRequestWithForward(
 			raw["images"] = toAnySlice(imgs)
 		}
 	}
-	upstreamModel := ch.UpstreamModel(in.Model)
+	upstreamModel := in.wireModel(ch)
 	dynPath := forward.ResolveViduDynamicPath("/ent/v2/img2video", in.RequestPath, raw)
 	if strings.HasSuffix(dynPath, "/reference2video") && strings.Contains(upstreamModel, "viduq2") {
 		upstreamModel = "viduq2"
@@ -218,7 +218,7 @@ func (viduTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential
 		pathParams["images"] = toAnySlice(images)
 	}
 	path := viduSubmitPath(pathParams)
-	model := in.Model
+	model := in.wireModel(ch)
 	// reference2video 只接受裸 viduq2（去 -pro/-turbo 后缀，对标 New API，对抗 review LOW）
 	if path == "/reference2video" && strings.Contains(model, "viduq2") {
 		model = "viduq2"
@@ -284,6 +284,7 @@ func (viduTask) QueryRequest(ctx context.Context, ch *relay.Channel, credential,
 
 // viduQueryResp：查询响应。state ∈ {created,queueing,processing,success,failed}（queueing 双 e）。
 type viduQueryResp struct {
+	queryIdentity
 	State     string `json:"state"`
 	ErrCode   string `json:"err_code"`
 	Credits   int64  `json:"credits"` // 上游实耗点数（New API 弃用，我们用于 A 类结算）
@@ -295,7 +296,11 @@ type viduQueryResp struct {
 	} `json:"creations"`
 }
 
-func (viduTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+func (a viduTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (viduTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return QueryResult{}, err
@@ -306,6 +311,9 @@ func (viduTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	var parsed viduQueryResp
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("vidu: query parse: %w", err)
+	}
+	if !parsed.matches(remote) {
+		return QueryResult{}, errRemoteConflict
 	}
 	out := QueryResult{}
 	// 方言：queueing 双 e；终态 failed（非 failure）；全小写。
