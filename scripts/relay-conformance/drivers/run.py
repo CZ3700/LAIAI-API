@@ -1,4 +1,4 @@
-"""Exercise Chat at both gateways and the archived LAIAI with the same explicit loopback endpoints."""
+"""Exercise Chat or retrieval at both gateways and the archived LAIAI with the same explicit loopback endpoints."""
 
 import argparse
 import csv
@@ -10,6 +10,8 @@ import re
 import subprocess
 import sys
 import tempfile
+
+import retrieval
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "replay"))
@@ -204,14 +206,20 @@ def index(rows, direct=False):
     return observed
 
 
-def exports(folder):
+def exports(folder, suite):
     inv = folder / "drivers.tsv"
     require(digest(inv) == INVENTORY, "use the pinned E05 driver inventory")
     with inv.open() as f:
         labels = {int(r["类型"]): r["参考驱动"] for r in csv.DictReader(f, delimiter="\t")}
-    require(len(labels) == 60 and set(PROVIDERS) < labels.keys(), "registration mismatch")
+    require(
+        len(labels) == 60 and {p["id"] for p in suite.profiles()} < labels.keys(), "registration mismatch"
+    )
     arms = (DIRECT, *ARMS)
-    results = {arm: index(parse((folder / (arm + ".json")).read_bytes()), arm == DIRECT) for arm in arms}
+    results = {
+        arm: suite.index(parse((folder / (arm + ".json")).read_bytes()), arm == DIRECT) for arm in arms
+    }
+    if suite is retrieval:
+        return retrieval.exports(labels, results)
     by_id = {p["id"]: p for p in profiles()}
     correct = dict.fromkeys(arms, 0)
     passed = dict.fromkeys(arms, 0)
@@ -250,10 +258,18 @@ def exports(folder):
     )
 
 
-def manifest(root, commit, binaries):
+def manifest(root, commit, binaries, suite):
     fixtures = {
         k: digest(HERE / k)
-        for k in ("common_test.go.txt", "native_test.go.txt", "laiai_test.go.txt", "newapi_test.go.txt", "run.py")
+        for k in (
+            "common_test.go.txt",
+            "native_test.go.txt",
+            "retrieval_test.go.txt",
+            "retrieval.py",
+            "laiai_test.go.txt",
+            "newapi_test.go.txt",
+            "run.py",
+        )
     }
     files = [
         *(k + ".json" for k in (DIRECT, *ARMS)),
@@ -263,7 +279,7 @@ def manifest(root, commit, binaries):
         "summary.json",
     ]
     return dict(
-        scope=SCOPE,
+        scope=suite.SCOPE,
         revisions=dict(candidate=commit, laiai_base=BASE, new_api=NEW),
         go=TOOLCHAIN,
         fixtures=fixtures,
@@ -272,7 +288,7 @@ def manifest(root, commit, binaries):
     )
 
 
-def verify(folder, commit):
+def verify(folder, commit, suite):
     data = parse((folder / "manifest.json").read_bytes())
     require(re.fullmatch("[0-9a-f]{40}", commit) and commit not in (NEW, BASE), "invalid commit")
     bins = data["binaries"]
@@ -282,40 +298,41 @@ def verify(folder, commit):
         and all(re.fullmatch("[0-9a-f]{64}", x) for x in bins.values()),
         "invalid builds",
     )
-    require(fingerprint(data) == fingerprint(manifest(folder, commit, bins)), "evidence differs")
+    require(fingerprint(data) == fingerprint(manifest(folder, commit, bins, suite)), "evidence differs")
     require(
-        fingerprint(parse((folder / "cases.json").read_bytes())) == fingerprint(profiles()), "input mismatch"
+        fingerprint(parse((folder / "cases.json").read_bytes())) == fingerprint(suite.profiles()),
+        "input mismatch",
     )
-    table, summary = exports(folder)
+    table, summary = exports(folder, suite)
     require(
         (folder / "matrix.tsv").read_bytes() == table
         and fingerprint(parse((folder / "summary.json").read_bytes())) == fingerprint(summary),
         "summary differs",
     )
     print(json.dumps(summary, sort_keys=True))
-    return summary["passed"]["candidate"] == len(PROVIDERS)
+    return summary["passed"]["candidate"] == summary["selected"]
 
 
-def capture(arm, checkout, commit):
+def capture(arm, checkout, commit, suite):
     require(revision(checkout, arm) == commit, "wrong source")
     new = arm == "new_api"
     folder = "router" if new else "core/internal/server"
     base = "newapi" if new else "laiai"
     package = b"router" if new else b"server"
-    with tempfile.TemporaryDirectory(prefix="chat-drivers-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="relay-drivers-", dir="/tmp") as tmp:
         root = Path(tmp).resolve()
         (root / "sock").mkdir()
         files = {
             checkout / folder / "g2_channels_test.go": HERE / (base + "_test.go.txt"),
         }
-        for part in ("common", "native"):
+        for part in ("common", "native", "retrieval"):
             shared = (HERE / (part + "_test.go.txt")).read_bytes()
             fixture = root / (part + ".go")
             fixture.write_bytes(shared.replace(b"package main\n", b"package " + package + b"\n", 1))
             files[checkout / folder / ("g2_" + part + "_test.go")] = fixture
         require(not any(path.exists() for path in files), "overlay conflict")
         write_json(root / "overlay.json", {"Replace": {str(k): str(v) for k, v in files.items()}})
-        write_json(root / "cases.json", profiles())
+        write_json(root / "cases.json", suite.profiles())
         exe = root / "probe.test"
         subprocess.run(
             ["go", "test", "-c", "-tags=sonic", "-overlay", root / "overlay.json", "-o", exe, "./" + folder],
@@ -328,7 +345,7 @@ def capture(arm, checkout, commit):
         cmd = [
             *isolation(root, root, root),
             exe,
-            "-test.run=^TestG2(Channels|Observer|NativeObserver)$",
+            "-test.run=^TestG2(Channels|Observer|NativeObserver|RetrievalObserver)$",
             "-test.count=1",
             "-test.timeout=180s",
         ]
@@ -349,22 +366,22 @@ def capture(arm, checkout, commit):
             )
             raise ValueError(f"{arm} failed {locations[-6:]} {failures[-3:]}")
         observed = parse((root / "observed.json").read_bytes())
-        index(observed)
+        suite.index(observed)
         direct = None
         if not new:
             direct = parse((root / "direct.json").read_bytes())
-            index(direct, True)
+            suite.index(direct, True)
         return observed, direct, digest(exe)
 
 
-def simulate(sources, commit, folder, inventory):
+def simulate(sources, commit, folder, inventory, suite):
     revisions = dict(candidate=commit, new_api=NEW, laiai_base=BASE)
     require(run("go", "env", "GOVERSION") == TOOLCHAIN, "use " + TOOLCHAIN)
     require(digest(inventory / "drivers.tsv") == INVENTORY, "pinned registration required")
     observed, binaries = {}, {}
     for arm in ARMS:
         print("probing", arm, flush=True)
-        rows, control, executable = capture(arm, sources[arm], revisions[arm])
+        rows, control, executable = capture(arm, sources[arm], revisions[arm], suite)
         if control is not None:
             require(observed.setdefault(DIRECT, control) == control, "direct controls differ")
         observed[arm] = rows
@@ -374,11 +391,11 @@ def simulate(sources, commit, folder, inventory):
     for name, rows in observed.items():
         write_json(folder / (name + ".json"), rows)
     (folder / "drivers.tsv").write_bytes((inventory / "drivers.tsv").read_bytes())
-    write_json(folder / "cases.json", profiles())
-    table, summary = exports(folder)
+    write_json(folder / "cases.json", suite.profiles())
+    table, summary = exports(folder, suite)
     (folder / "matrix.tsv").write_bytes(table)
     write_json(folder / "summary.json", summary)
-    write_json(folder / "manifest.json", manifest(folder, commit, binaries))
+    write_json(folder / "manifest.json", manifest(folder, commit, binaries, suite))
 
 
 def main():
@@ -389,14 +406,16 @@ def main():
     p.add_argument("--inventory", type=Path)
     p.add_argument("--commit")
     p.add_argument("--verify", action="store_true")
+    p.add_argument("--matrix", choices=("chat", "retrieval"), default="chat")
     args = p.parse_args()
+    suite = retrieval if args.matrix == "retrieval" else sys.modules[__name__]
     folder = args.out.resolve()
     os.umask(0o077)
     commit = args.commit or run("git", "rev-parse", "HEAD")
     sources = (args.base, args.new_api, args.inventory)
     if args.verify:
         if any(sources):
-            p.error("--verify takes only --out and optional --commit")
+            p.error("--verify takes only --out, --matrix and optional --commit")
     else:
         if not all(sources) or args.commit or folder.exists():
             p.error("use --base, --new-api, --inventory and a fresh output path")
@@ -407,8 +426,8 @@ def main():
             "use a clean checkout",
         )
         paths = dict(candidate=ROOT, new_api=args.new_api.resolve(), laiai_base=args.base.resolve())
-        simulate(paths, commit, folder, args.inventory.resolve())
-    if not verify(folder, commit):
+        simulate(paths, commit, folder, args.inventory.resolve(), suite)
+    if not verify(folder, commit, suite):
         sys.exit("registered candidate regressions")
 
 

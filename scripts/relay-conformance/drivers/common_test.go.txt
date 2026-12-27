@@ -18,8 +18,8 @@ import (
 )
 
 type g2Channel struct {
-	ID                                 int
-	Provider, Model, Target, Reference string
+	ID                                            int
+	Provider, Model, Target, Reference, Operation string
 }
 
 type g2Value = map[string]any
@@ -112,6 +112,9 @@ func TestG2Observer(t *testing.T) {
 }
 
 func (p g2Channel) endpoint(kind string) string {
+	if p.Operation != "" {
+		return "/v1/" + p.Operation
+	}
 	switch p.ID {
 	case 14:
 		return "/v1/messages"
@@ -154,6 +157,10 @@ func g2Origin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Request) {
 	got := g2Value{}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	ok := err == nil && json.Unmarshal(body, &got) == nil
+	if p.Operation != "" {
+		g2RetrievalOrigin(row, p, w, r, got, ok)
+		return
+	}
 	if p.native() {
 		g2NativeOrigin(row, p, w, r, got, ok)
 		return
@@ -285,7 +292,8 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 		t.Fatal(err)
 	}
 	var cases []g2Channel
-	if json.Unmarshal(raw, &cases) != nil || len(cases) != 33 {
+	if json.Unmarshal(raw, &cases) != nil || len(cases) == 0 ||
+		(cases[0].Operation == "" && len(cases) != 33) || (cases[0].Operation != "" && len(cases) != 4) {
 		t.Fatal("invalid G2 inventory")
 	}
 	var mu sync.Mutex
@@ -312,9 +320,17 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 	client := http.Client{Timeout: 12 * time.Second, Transport: tr, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 	defer tr.CloseIdleConnections()
 	var facts []g2Row
+	var retrieval []g2RetrievalRow
 	for _, entry := range cases {
-		for _, kind := range []string{"json", "stream", "unauthorized", "unrouted", "refused"} {
+		kinds := []string{"json", "stream", "unauthorized", "unrouted", "refused"}
+		if entry.Operation != "" {
+			kinds = g2RetrievalCases(entry)
+		}
+		for _, kind := range kinds {
 			path, credential := "/v1/chat/completions", key
+			if entry.Operation != "" {
+				path = "/v1/" + entry.Operation
+			}
 			if arm == "direct" {
 				if kind == "unauthorized" || kind == "unrouted" {
 					continue
@@ -323,6 +339,9 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 			}
 			row := g2Row{Kind: kind, ID: entry.ID, Finish: []string{}, Calls: []g2Call{}}
 			input := g2Body(entry, kind)
+			if entry.Operation != "" {
+				input = g2RetrievalInput(entry, kind)
+			}
 			if arm == "direct" && entry.native() {
 				input = entry.nativeInput(kind)
 			}
@@ -360,6 +379,10 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 			mu.Unlock()
 			row.Status = res.StatusCode
 			row.MIME, _, _ = strings.Cut(res.Header.Get("Content-Type"), ";")
+			if entry.Operation != "" {
+				retrieval = append(retrieval, g2ReadRetrieval(row, entry, data))
+				continue
+			}
 			if arm == "direct" && entry.native() && kind != "refused" {
 				row.Valid = row.decodeNative(data)
 			} else {
@@ -381,7 +404,14 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 	if unexpected {
 		t.Fatal("unexpected upstream request outside case")
 	}
-	data, err := json.Marshal(facts)
+	var output any = facts
+	if len(retrieval) > 0 {
+		if len(facts) != 0 {
+			t.Fatal("mixed G2 suites")
+		}
+		output = retrieval
+	}
+	data, err := json.Marshal(output)
 	if err != nil {
 		t.Fatal(err)
 	}

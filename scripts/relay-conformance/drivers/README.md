@@ -1,4 +1,6 @@
-# G2 可配置 Chat 出站对照
+# G2 渠道出站对照
+
+## Chat
 
 从 E05 固定的 60 个渠道标签选出 33 种可显式配置的 Chat 组合，用相同版本的 Go 和相同合成任务构建三个真实网关。测试 overlay 只新增夹具，调用项目自己的路由、账号和数据库代码。参考端复用随源码提供的本地 SQLite 测试环境，连接寿命设为 1800 秒。两个 LAIAI 版本通过管理接口配置独立渠道、显式 base URL 和单独计价的测试模型。每次只访问本机临时端口。
 
@@ -16,3 +18,14 @@ python3 -B "$d/run.py" --out "$ARTIFACTS/drivers" --verify --commit "$(git rev-p
 Anthropic 与 Gemini 两组在网关端使用相同的 Chat 请求。直连端独立构造原生报文，解析厂商原生响应。两种验证都要求输出文本、模型、流式标志和最大输出量 64 一致。Messages 使用独立密钥头和版本，核对文本块、消息结束与 `end_turn`。Gemini 使用路径模型、`x-goog-api-key` 和原生请求内容，核对流式动作、`alt=sse` 与 `STOP`。对应 [Anthropic 流式事件](https://platform.claude.com/docs/en/build-with-claude/streaming) 和 [Gemini 内容生成](https://ai.google.dev/api/generate-content)。直连端不要求厂商输出 OpenAI 结束哨兵。用例只覆盖一个用户文本块，另有多密钥头、错序号、内容缺失和截掉结束符的观测器自检。
 
 多种参考标签共用 OpenAI 格式。LAIAI 使用 `openai` 或 `oneapi` 等兼容配置时，不代表新增了同名专有适配器。Cloudflare 的账号路径写入显式 base URL，BaiduV2 采用 `/v2`，ZhipuV4 采用 `/api/paas/v4`。暂不判定特殊授权、全部厂商字段、工具、所有地区、时延或真实厂商是否开通。其余标签保留为本组未测，各专用协议需结合独立案例判断。
+
+## 向量和重排
+
+```bash
+python3 -B "$d/run.py" --matrix retrieval --base "$BASE" --new-api "$NEW_API" --inventory "$E05/inventory" --out "$ARTIFACTS/retrieval"
+python3 -B "$d/run.py" --matrix retrieval --out "$ARTIFACTS/retrieval" --verify --commit "$(git rev-parse HEAD)"
+```
+
+三种渠道标签，四种组合。重排按 [Cohere v1](https://docs.cohere.com/v1/reference/rerank) 和 [Jina Reranker](https://jina.ai/reranker/) 构造。向量覆盖 [Jina Embeddings](https://jina.ai/embeddings/) 和 [参考端 Moka 适配器](https://github.com/QuantumNous/new-api/blob/0143253591179419b6a1a374ee8e350018dd6c66/relay/channel/mokaai/adaptor.go) 的合成 m3e 路径，后者在 LAIAI 使用显式 OpenAI 兼容配置。只评估列出的输入、路径和输出，不推断真实厂商账号、模型或鉴权可用性。
+
+重排刻意输入两条相同文本，要求按原索引返回正确的文档和分值。向量对照每个索引的所有分量。当上游逆序交付合法向量，按 LAIAI M14 的额外契约要求网关恢复输入顺序，此项与内容损坏分开计算。重复或越界索引、缺少向量、维度不一、超出 top_n、文档错配等损坏样本，直连组逐个核对实际损坏内容，网关应报 502 且没有结果。上游损坏后仍返回 2xx 单列为 `false_successes`。拒绝和未路由沿用 Chat 的零外发约束，上游主动拒绝单验 400。两套矩阵使用独立目录、清单和摘要，不能相互替代。
