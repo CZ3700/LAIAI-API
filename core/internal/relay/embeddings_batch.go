@@ -166,7 +166,8 @@ func (r *Relay) dispatchEmbeddingChunk(a *forwardAttempt, key *identity.APIKey, 
 	// The previous chunk has already been verified. A local refusal is
 	// neither another dispatch nor an upstream error.
 	a.done = true
-	if r.CheckDispatch(ctx, key, ch) != nil || ValidateDispatchCredential(ctx, r.DB, ch, key.OrgID, a.credID, inv.Model, a.credentialEnc) != nil {
+	var source CredentialDispatch
+	if r.CheckDispatch(ctx, key, ch) != nil || source.Validate(ctx, r.DB, ch, key.OrgID, a.credID, inv.Model, a.credentialEnc) != nil {
 		return nil, http.StatusServiceUnavailable
 	}
 	a.tokens = &tokenWindow{key: key, model: inv.Model, estimate: max(1, (req.ContentLength+3)/4)}
@@ -183,7 +184,7 @@ func (r *Relay) dispatchEmbeddingChunk(a *forwardAttempt, key *identity.APIKey, 
 	r.startAttempt(ctx, req, key.OrgID, ch, &b, a.wire, inv.RequestID)
 	a.trace = b.trace
 	resp, sent, err := sendOnce(r.clientFor(ch), req)
-	RecordCredentialResponse(ctx, r.DB, ch, a.credID, inv.Model, a.credentialEnc, resp)
+	source.Record(ctx, r.DB, ch, a.credID, inv.Model, a.credentialEnc, resp)
 	if err != nil {
 		r.settleTokens(ctx, a.tokens, 0, !sent)
 		a.trace.fail(sent, 0, ctx.Err() == context.DeadlineExceeded, false)

@@ -789,13 +789,13 @@ func (s *Service) bindStep(tx *gorm.DB, t *Task, r *taskRun, id, detail string) 
 
 // No redirects or implicit retries on creation. In particular an HTTP 5xx
 // without an explicit negative acknowledgement is not evidence of rejection.
-func (s *Service) createRequest(req *http.Request, ch *relay.Channel, t *Task, ad Adaptor, enc string) (*http.Response, error) {
+func (s *Service) createRequest(req *http.Request, ch *relay.Channel, t *Task, ad Adaptor, enc string, dispatch relay.CredentialDispatch) (*http.Response, error) {
 	client := *s.adapterClient(ad)
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	req.GetBody = nil
 	resp, err := client.Do(req)
 	if resp != nil {
-		accountLimited := s.recordCredentialResponse(req.Context(), ch, t.CredentialID, t.dispatchModel(), enc, resp)
+		accountLimited := dispatch.Record(req.Context(), s.DB, ch, t.CredentialID, t.dispatchModel(), enc, resp)
 		if ext, ok := ad.(*extensionTask); ok && resp.StatusCode == http.StatusTooManyRequests && ext.call.ErrorCategory(resp.StatusCode) == "rate_limit" {
 			authority, _ := s.routeAuthority()
 			ext.retryAfter = authority.RecordAdapterThrottle(req.Context(), req, ch, t.CredentialID, t.UpstreamModel, resp, accountLimited)
@@ -910,14 +910,14 @@ func (s *Service) dispatchCreate(ctx context.Context, t *Task, ch *relay.Channel
 	if err != nil {
 		return nil, errUnavailable, false
 	}
-	if !s.canSend(slot.Context, ch, t) || s.validateDispatchCredential(slot.Context, ch, t.OrgID, credentialID, t.dispatchModel(), enc) != nil {
+	if !s.canSend(slot.Context, ch, t) || slot.credential.Validate(slot.Context, s.DB, ch, t.OrgID, credentialID, t.dispatchModel(), enc) != nil {
 		if err := s.rejectedAttempt(t); err == nil {
 			s.abortSubmit(t, "authorization changed before dispatch")
 		}
 		return nil, errUnavailable, false
 	}
 	slot.sent = true
-	resp, err := s.createRequest(req.WithContext(observation.dispatch(slot.Context)), ch, t, ad, enc)
+	resp, err := s.createRequest(req.WithContext(observation.dispatch(slot.Context)), ch, t, ad, enc, slot.credential)
 	if err != nil {
 		slot.outcome(nil, err)
 		out, e := s.unconfirmed(t, "acceptance_unknown", "")

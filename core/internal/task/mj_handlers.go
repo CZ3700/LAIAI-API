@@ -266,7 +266,7 @@ func (s *Service) mjProxyFetch(c *gin.Context, t *Task) ([]byte, bool) {
 		return nil, false
 	}
 	defer resp.Body.Close()
-	s.recordCredentialResponse(ctx, ch, id, t.Model, enc, resp)
+	slot.credential.Record(ctx, s.DB, ch, id, t.Model, enc, resp)
 	raw, err := readCreativeReceipt(resp, 4<<20)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		return nil, false

@@ -21,12 +21,13 @@ type taskCredentialTransport struct {
 
 func (t taskCredentialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
-	if err := t.service.validateDispatchCredential(ctx, t.channel, t.orgID, t.id, t.model, t.enc); err != nil {
+	var dispatch relay.CredentialDispatch
+	if err := dispatch.Validate(ctx, t.service.DB, t.channel, t.orgID, t.id, t.model, t.enc); err != nil {
 		return nil, relay.ErrCredentialUnavailable
 	}
 	resp, err := t.base.RoundTrip(req)
 	if !t.media || t.channel.AuthorizesMediaResponse(req) {
-		t.service.recordCredentialResponse(ctx, t.channel, t.id, t.model, t.enc, resp)
+		dispatch.Record(ctx, t.service.DB, t.channel, t.id, t.model, t.enc, resp)
 	}
 	return resp, err
 }

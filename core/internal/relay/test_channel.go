@@ -43,13 +43,14 @@ func (r *Relay) TestChannel(ctx context.Context, ch *Channel, model string) *Cha
 		return res
 	}
 	applyHeaderOverride(upReq, ch.HeaderOverride, credential)
-	if NewCredentialManager(r.DB, nil).validateSource(ctx, ch, ch.OwnerOrgID, id, model, credEnc, true) != nil {
+	var dispatch CredentialDispatch
+	if NewCredentialManager(r.DB, nil).validateSource(ctx, ch, ch.OwnerOrgID, id, model, credEnc, true, &dispatch) != nil {
 		res.Message = "channel has no usable credential"
 		return res
 	}
 	t0 := time.Now()
 	resp, err := r.clientFor(ch).Do(upReq)
-	RecordCredentialResponse(ctx, r.DB, ch, id, model, credEnc, resp)
+	dispatch.Record(ctx, r.DB, ch, id, model, credEnc, resp)
 	if err != nil {
 		res.LatencyMs = time.Since(t0).Milliseconds()
 		res.Message = "upstream unreachable"

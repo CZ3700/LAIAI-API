@@ -287,7 +287,22 @@ func ValidateDispatchCredential(ctx context.Context, db *gorm.DB, ch *Channel, o
 }
 
 func (m *CredentialManager) validate(ctx context.Context, ch *Channel, orgID, id uint64, model, enc string) error {
-	return m.validateSource(ctx, ch, orgID, id, model, enc, false)
+	return m.validateSource(ctx, ch, orgID, id, model, enc, false, nil)
+}
+
+// CredentialDispatch binds only the response observation to the last check.
+// It cannot grant a permit. Use one value per attempt and never share it
+// between concurrent requests. The zero value uses full response validation.
+type CredentialDispatch struct {
+	// The fast path is reserved for a single slot verified atomically.
+	unmanaged CredentialTarget
+	// Multiple accounts and configurations require the full authority check.
+	// Remember a missing lease only after that check has succeeded.
+	unleasedAfterCheck *CredentialTarget
+}
+
+func (d *CredentialDispatch) Validate(ctx context.Context, db *gorm.DB, ch *Channel, orgID, id uint64, model, enc string) error {
+	return NewCredentialManager(db, nil).validateSource(ctx, ch, orgID, id, model, enc, false, d)
 }
 
 func validCredentialInput(ctx context.Context, ch *Channel, orgID uint64, enc string) bool {
@@ -305,7 +320,10 @@ func (s directSlot) validate(ch *Channel, id uint64, enc string, diagnostic bool
 
 // The existing admin diagnostic may reach a disabled platform channel with
 // unmanaged credentials. Production, BYOK and managed slots never opt in.
-func (m *CredentialManager) validateSource(ctx context.Context, ch *Channel, orgID, id uint64, model, enc string, diagnostic bool) error {
+func (m *CredentialManager) validateSource(ctx context.Context, ch *Channel, orgID, id uint64, model, enc string, diagnostic bool, observation *CredentialDispatch) error {
+	if observation != nil {
+		*observation = CredentialDispatch{}
+	}
 	if !validCredentialInput(ctx, ch, orgID, enc) {
 		return ErrCredentialUnavailable
 	}
@@ -313,7 +331,11 @@ func (m *CredentialManager) validateSource(ctx context.Context, ch *Channel, org
 	if slot, direct, err := readDirectSlot(tx, ch, nil); err != nil {
 		return err
 	} else if direct {
-		return slot.validate(ch, id, enc, diagnostic)
+		err = slot.validate(ch, id, enc, diagnostic)
+		if err == nil && observation != nil {
+			observation.unmanaged = credentialTarget(ch, id)
+		}
+		return err
 	}
 	target := credentialTarget(ch, id)
 	lease, managed, err := loadLease(tx, target)
@@ -334,6 +356,9 @@ func (m *CredentialManager) validateSource(ctx context.Context, ch *Channel, org
 			if tx.Model(&credentialLease{}).Where("channel_id = ? AND owner_org_id = ? AND config_id = 0", ch.ID, ch.OwnerOrgID).Count(&children).Error != nil || children > 0 {
 				return ErrCredentialUnavailable
 			}
+		}
+		if observation != nil {
+			observation.unleasedAfterCheck = &target
 		}
 		return nil
 	}
@@ -385,13 +410,18 @@ func (ch *Channel) AuthorizesMediaResponse(req *http.Request) bool {
 	return ok && valid && origin == actual
 }
 
-// Only a final primary check can prove this attempt used an unmanaged slot.
-// A successful reply belongs to that dispatch, never to a lease created
-// while it was in flight. Rejections still use the normal enforcement path.
 func (b *retryBudget) recordCredentialResponse(ctx context.Context, db *gorm.DB, ch *Channel, id uint64, model, enc string, response *http.Response) bool {
-	if response != nil && response.StatusCode >= 200 && response.StatusCode < 300 &&
-		b.unmanaged.ChannelID != 0 && ch != nil && b.unmanaged == credentialTarget(ch, id) {
-		return false
+	return b.CredentialDispatch.Record(ctx, db, ch, id, model, enc, response)
+}
+
+// Record never transfers a pre-enrollment success to a new lease. A 401
+// or 429 still reaches the existing revocation and throttle handling.
+func (d CredentialDispatch) Record(ctx context.Context, db *gorm.DB, ch *Channel, id uint64, model, enc string, response *http.Response) bool {
+	if response != nil && ch != nil && (response.StatusCode == http.StatusSwitchingProtocols || response.StatusCode >= 200 && response.StatusCode < 300) {
+		target := credentialTarget(ch, id)
+		if target.ChannelID != 0 && (d.unmanaged == target || d.unleasedAfterCheck != nil && *d.unleasedAfterCheck == target) {
+			return false
+		}
 	}
 	return RecordCredentialResponse(ctx, db, ch, id, model, enc, response)
 }

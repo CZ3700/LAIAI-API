@@ -305,7 +305,7 @@ func (s *Service) readRemote(ctx context.Context, t *Task) (QueryResult, time.Du
 		return QueryResult{}, 0, "query_unavailable"
 	}
 	defer resp.Body.Close()
-	s.recordCredentialResponse(ctx, ch, credID, t.dispatchModel(), enc, resp)
+	slot.credential.Record(ctx, s.DB, ch, credID, t.dispatchModel(), enc, resp)
 	after := retryAfter(resp.Header)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		slot.outcome(resp, nil)

@@ -835,13 +835,13 @@ func (s *Service) submitCascadeStage2(ctx context.Context, t *Task, meta *taskRe
 	if err := s.startLegacyEnhancement(slot.Context, t, meta, s2Ch, credID, cred); err != nil {
 		return
 	}
-	if !s.canSend(slot.Context, s2Ch, t) || s.validateDispatchCredential(slot.Context, s2Ch, t.OrgID, credID, s2Model, credEnc) != nil {
+	if !s.canSend(slot.Context, s2Ch, t) || slot.credential.Validate(slot.Context, s.DB, s2Ch, t.OrgID, credID, s2Model, credEnc) != nil {
 		s.rejectLegacyEnhancement(t, cm.S2DispatchID, true)
 		return
 	}
 	slot.sent = true
 	target.RequestMetaJSON = t.RequestMetaJSON
-	resp, err := s.createRequest(upReq.WithContext(slot.Context), s2Ch, &target, ad, credEnc)
+	resp, err := s.createRequest(upReq.WithContext(slot.Context), s2Ch, &target, ad, credEnc, slot.credential)
 	if err != nil {
 		slot.outcome(nil, err)
 		if failedBeforeConnect(err) {

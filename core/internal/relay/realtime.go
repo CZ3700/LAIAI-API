@@ -207,10 +207,15 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		return
 	}
 	defer permit.Finish(CircuitCanceled)
+	var source CredentialDispatch
+	if source.Validate(lease.Context, r.DB, ch, key.OrgID, credID, model, credEnc) != nil {
+		relayErr(c, http.StatusServiceUnavailable, "upstream configuration error")
+		return
+	}
 	entry.inv.ChannelID, entry.inv.Provider, entry.inv.ChannelConfigID, entry.inv.Attempts = ch.ID, ch.Provider, ch.SelectedConfigID, 1
 	upConn, handshake, err := r.dialRealtimeUpstream(lease.Context, ch, credential, sess.upstream)
 	if handshake != nil {
-		RecordCredentialResponse(c.Request.Context(), r.DB, ch, credID, model, credEnc, handshake)
+		source.Record(c.Request.Context(), r.DB, ch, credID, model, credEnc, handshake)
 		if handshake.Body != nil {
 			_ = handshake.Body.Close()
 		}

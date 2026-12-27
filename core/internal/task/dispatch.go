@@ -23,12 +23,13 @@ type readerKey struct{}
 // if a submitter subsequently loses permission to create new work.
 type dispatchSlot struct {
 	context.Context
-	once    sync.Once
-	lease   *admission.Lease
-	counter *admission.Receipt
-	breaker *relay.CircuitPermit
-	release func()
-	sent    bool
+	credential relay.CredentialDispatch
+	once       sync.Once
+	lease      *admission.Lease
+	counter    *admission.Receipt
+	breaker    *relay.CircuitPermit
+	release    func()
+	sent       bool
 }
 
 func (l *dispatchSlot) Close() {
@@ -266,7 +267,7 @@ func (s *Service) continuationSlot(ctx context.Context, t *Task, ch *relay.Chann
 	if err != nil {
 		return nil, err
 	}
-	if slot.Err() != nil || s.validateDispatchCredential(slot.Context, ch, t.OrgID, credID, model, enc) != nil {
+	if slot.Err() != nil || slot.credential.Validate(slot.Context, s.DB, ch, t.OrgID, credID, model, enc) != nil {
 		slot.Close()
 		return nil, errPinnedCredential
 	}
@@ -306,7 +307,7 @@ func (s *Service) queryLegacy(ctx context.Context, t *Task, ad Adaptor, ch *rela
 		return QueryResult{}, errUnavailable
 	}
 	defer resp.Body.Close()
-	s.recordCredentialResponse(ctx, ch, selected, model, enc, resp)
+	slot.credential.Record(ctx, s.DB, ch, selected, model, enc, resp)
 	result, err := parseTaskQuery(ad, resp, remote)
 	slot.outcome(resp, err)
 	return result, err

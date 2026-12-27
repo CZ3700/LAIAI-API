@@ -102,10 +102,6 @@ func (s *Service) validateDispatchCredential(ctx context.Context, ch *relay.Chan
 	return relay.ValidateDispatchCredential(ctx, s.DB, ch, orgID, credentialID, model, enc)
 }
 
-func (s *Service) recordCredentialResponse(ctx context.Context, ch *relay.Channel, credentialID uint64, model, enc string, resp *http.Response) bool {
-	return relay.RecordCredentialResponse(ctx, s.DB, ch, credentialID, model, enc, resp)
-}
-
 type taskThrottle struct{ wait time.Duration }
 
 func (e *taskThrottle) Error() string { return "upstream rate limit exceeded" }

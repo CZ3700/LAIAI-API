@@ -157,7 +157,7 @@ type attemptCredential struct {
 // A local source veto is not a transport attempt. Check the built request's
 // exact credential before reserving TPM, provider RPM or retry credit.
 func (r *Relay) checkAttemptSource(ctx, send context.Context, key *identity.APIKey, ch *Channel, credential attemptCredential, budget *retryBudget) error {
-	budget.unmanaged = CredentialTarget{}
+	budget.CredentialDispatch = CredentialDispatch{}
 	if key == nil {
 		return ErrRouteRevoked
 	}
@@ -194,7 +194,7 @@ func (r *Relay) checkAttemptSource(ctx, send context.Context, key *identity.APIK
 	if err := r.CheckDispatch(ctx, key, ch); err != nil {
 		return err
 	}
-	if err := ValidateDispatchCredential(send, r.DB, ch, key.OrgID, credential.id, credential.model, credential.enc); err != nil {
+	if err := budget.CredentialDispatch.Validate(send, r.DB, ch, key.OrgID, credential.id, credential.model, credential.enc); err != nil {
 		return ErrCredentialUnavailable
 	}
 	return nil

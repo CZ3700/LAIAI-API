@@ -335,7 +335,7 @@ func (s *Service) cancelWorkflow(ctx context.Context, t *Task) (*Task, error) {
 		return t, nil
 	}
 	defer resp.Body.Close()
-	s.recordCredentialResponse(ctx, ch, credID, t.dispatchModel(), enc, resp)
+	slot.credential.Record(ctx, s.DB, ch, credID, t.dispatchModel(), enc, resp)
 	// Only an explicit cancellation response or a completed DELETE (204)
 	// confirms the terminal. 202, 404, 503 and transport ambiguity keep polling.
 	confirmed, _ := cancellationReceipt(resp, t.UpstreamTaskID)

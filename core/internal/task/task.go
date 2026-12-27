@@ -748,13 +748,13 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 			continue
 		}
 		defer slot.Close()
-		if !s.canSend(slot.Context, ch, t) || s.validateDispatchCredential(slot.Context, ch, t.OrgID, t.CredentialID, t.Model, credEnc) != nil {
+		if !s.canSend(slot.Context, ch, t) || slot.credential.Validate(slot.Context, s.DB, ch, t.OrgID, t.CredentialID, t.Model, credEnc) != nil {
 			slot.Close()
 			lastErr = errUnavailable
 			break
 		}
 		slot.sent = true
-		resp, err := s.createRequest(upReq.WithContext(slot.Context), ch, t, ad, credEnc)
+		resp, err := s.createRequest(upReq.WithContext(slot.Context), ch, t, ad, credEnc, slot.credential)
 		if err != nil {
 			slot.outcome(nil, err)
 			slot.Close()
@@ -2229,7 +2229,7 @@ func (s *Service) sendUpstreamCancel(ctx context.Context, t *Task, cancelPath, a
 		return err
 	}
 	defer resp.Body.Close()
-	s.recordCredentialResponse(ctx, ch, credID, t.Model, enc, resp)
+	slot.credential.Record(ctx, s.DB, ch, credID, t.Model, enc, resp)
 	if resp.StatusCode == http.StatusNotFound {
 		return nil
 	}

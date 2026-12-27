@@ -75,10 +75,10 @@ type retryBudget struct {
 	adapterModelPool   string
 	adapterModelDenied bool
 	accountLimited     bool
-	unmanaged          CredentialTarget
-	credentialDenied   bool
-	again              bool
-	waitUntil          time.Time
+	CredentialDispatch
+	credentialDenied bool
+	again            bool
+	waitUntil        time.Time
 }
 
 func (b *retryBudget) start(ctx context.Context, remaining time.Duration, limit int) {

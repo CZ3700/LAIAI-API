@@ -410,8 +410,9 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 	if channelAdapterFamily(ch) == "replicate" {
 		attempt, _ := c.MustGet(forwardKey).(*forwardAttempt)
 		pollNumber := inv.Attempts
+		var pollSource CredentialDispatch
 		allowPoll := func(ctx context.Context) bool {
-			if attempt == nil || r.CheckDispatch(ctx, key, ch) != nil || ValidateDispatchCredential(ctx, r.DB, ch, key.OrgID, attempt.credID, model, attempt.credentialEnc) != nil {
+			if attempt == nil || r.CheckDispatch(ctx, key, ch) != nil || pollSource.Validate(ctx, r.DB, ch, key.OrgID, attempt.credID, model, attempt.credentialEnc) != nil {
 				return false
 			}
 			pollNumber++
@@ -420,7 +421,7 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 		}
 		fixed, ferr := replicateFinalizeImages(resp.Request.Context(), r.clientFor(ch), r.guardedMediaClient(false),
 			strings.TrimRight(ch.BaseURL, "/"), upCred, raw, respFormat == "b64_json", n, r.Now, predictionPoll{allow: allowPoll, record: func(ctx context.Context, resp *http.Response) {
-				RecordCredentialResponse(ctx, r.DB, ch, attempt.credID, model, attempt.credentialEnc, resp)
+				pollSource.Record(ctx, r.DB, ch, attempt.credID, model, attempt.credentialEnc, resp)
 			}})
 		if ferr != nil {
 			r.release(hold.ID)
