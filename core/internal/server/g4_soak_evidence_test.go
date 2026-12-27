@@ -58,10 +58,36 @@ func soakFailure(t *testing.T, out string, db *gorm.DB) {
 }
 
 const soakFailureSQL = `WITH pending AS (
-    SELECT NULLIF(response_content,'')::jsonb->'pending_settlement' AS p
+    SELECT org_id,api_key_id,request_id,NULLIF(response_content,'')::jsonb->'pending_settlement' AS p
     FROM logs WHERE modality='realtime' AND error_brief='billing_unknown'
+), captures AS (
+    SELECT h.id,h.account_id,h.ref_id,h.ref_type,h.amount,h.captured_amount,h.idempotency_key,h.status,
+        count(j.hold_id) AS entries,sum(j.delta) AS delta,
+        bool_and(j.idempotency_key='capture:'||h.id AND j.ref_type=h.ref_type AND j.ref_id=h.ref_id) AS exact_ref
+    FROM ledger_holds h LEFT JOIN ledger_journal j
+        ON j.hold_id=h.id AND j.account_id=h.account_id AND j.kind='capture'
+    GROUP BY h.id
+), late AS (
+    SELECT q.org_id,q.api_key_id,c.captured_amount
+    FROM pending q
+    JOIN ledger_accounts a ON a.org_id=q.org_id AND a.type='user_credit'
+    JOIN captures c ON c.account_id=a.id AND c.ref_id=q.request_id AND c.ref_type='realtime'
+    WHERE q.p->>'stage'='commit' AND c.idempotency_key='rt:'||q.request_id||':'||(q.p->>'sequence')
+        AND c.status=1 AND c.captured_amount>0 AND c.captured_amount=c.amount
+        AND c.amount=(q.p->>'expected_usd')::numeric
+        AND c.entries=1 AND c.exact_ref AND c.delta=-c.captured_amount
 )
 SELECT count(*) AS uncertain,
+    COALESCE(sum((p->>'readbacks')::int),0) AS readbacks,
+    (SELECT count(*) FROM late) AS late_receipts,
+    (SELECT count(*) FROM captures WHERE status=2) AS released_holds,
+    (SELECT count(*) FROM captures WHERE
+        (status=1 AND (captured_amount<=0 OR entries<>1 OR delta IS DISTINCT FROM -captured_amount))
+        OR (status<>1 AND entries>0)) AS inconsistent_captures,
+    (SELECT count(*) FROM api_keys k WHERE used_amount<>COALESCE(
+        (SELECT sum(cost_usd) FROM logs l WHERE l.api_key_id=k.id AND l.org_id=k.org_id),0)
+        +COALESCE((SELECT sum(captured_amount) FROM late l WHERE l.api_key_id=k.id AND l.org_id=k.org_id),0)
+    ) AS remaining_quota_mismatch,
     count(*) FILTER (WHERE p->>'cause'='timeout') AS timed_out,
     count(*) FILTER (WHERE p->>'cause'='storage') AS storage,
     count(*) FILTER (WHERE p->>'stage'='begin') AS begin_pending,

@@ -57,6 +57,8 @@ run_soak_profile smoke 5m
 若驱动提前退出，先写入 `failed.json`，随后执行正常排空，尝试保留 `drain.json`、`attempts.jsonl` 和 `reconciliation.json`。最后一份汇总实时会话待核对的数量、阶段、超时或存储错误、已扣轮次和连接池等待。阶段统计依赖聚合记录已经写入。数据库不可读时可能只有中断标记。离线复核遇到中断标记必须拒绝，即使其他统计看起来完整。独立重新采集请使用新目录，保留中断样本。
 
 
+中断排空后，`readbacks` 汇总未确认记录中的查账次数。`late_receipts` 只包括按组织、账户、会话、序号、金额、冻结幂等标识和唯一实扣流水都核对上的记录。`remaining_quota_mismatch` 单独比较密钥已用额与日志加这些实扣的合计，不能替代原始 `quota_mismatch`。释放数量和流水异常另记为 `released_holds`、`inconsistent_captures`，原始 `bad_captures` 仍会把未完成实扣的请求计为失败。所有字段都是计数，不改日志、密钥或账本。不将失败改判为通过。可在专用 PostgreSQL 上运行 `go test -tags=sonic,g4restart -count=1 -run '^TestG4SoakCommitDiagnostics$' ./core/internal/server` 测试迟到证明、回滚、恢复、错金额与错轮次。
+
 ## 跨周期异常核对
 
 模拟厂商在第一个周期开始前、周期切换间隙和连接排空时也保留异常。每个动作先自增再检查当轮是否已经发布，发布后到来的有效格式重复动作单独计入。异常总数不截断，最多保留 64 份分类样本，只写固定方法、路径类别、正文及授权头是否存在、发生时间等。结束时先关闭客户端和模拟服务，等待升级连接结束，再写 `unexpected.json`。该文件缺失、计数非整数零、样本非空或任一周期出现意外调用均失败。保留失败目录，用原提交复核，不能补造旧版缺失的记录。持续验收优先使用独立的 Linux 网络命名空间，仅开启回环接口。

@@ -74,6 +74,7 @@ var errRealtimeQuota = errors.New("realtime: quota exhausted")
 type pendingRealtimeSettlement struct {
 	Stage       string          `json:"stage"`
 	Cause       string          `json:"cause"`
+	Readbacks   int             `json:"readbacks,omitempty"`
 	Turn        int             `json:"turn"`
 	Sequence    int             `json:"sequence"`
 	TextIn      int64           `json:"text_in"`
@@ -523,30 +524,61 @@ func (r *Relay) chargeRealtimeTurn(parent context.Context, sess *realtimeSession
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		cause = "timeout"
 	}
-	if err != nil && receipt != nil && r.confirmRealtimeCommit(parent, sess, receipt, idem, cost) {
-		err = nil
+	var readbacks int
+	if err != nil && receipt != nil {
+		var confirmed bool
+		confirmed, readbacks = r.awaitRealtimeCommit(parent, sess, receipt, idem, cost)
+		if confirmed {
+			err = nil
+		}
 	}
 	if err == nil {
 		sess.cost = sess.cost.Add(cost)
 	} else if !errors.Is(err, ledger.ErrInsufficientBalance) && !errors.Is(err, errRealtimeQuota) {
 		sess.pending = &pendingRealtimeSettlement{
-			Stage: stage, Cause: cause,
+			Stage: stage, Cause: cause, Readbacks: readbacks,
 			Turn: turn, Sequence: sess.seq, ExpectedUSD: cost,
 			TextIn: u.TextInput, TextOut: u.TextOutput, AudioIn: u.AudioInput, AudioOut: u.AudioOutput, Cached: u.CachedInput,
 		}
 		r.Log.Warn("realtime settlement pending reconciliation", "req", sess.reqID, "turn", turn, "sequence", sess.seq,
-			"stage", stage, "cause", cause,
+			"stage", stage, "cause", cause, "readbacks", readbacks,
 			"text_in", u.TextInput, "text_out", u.TextOutput, "audio_in", u.AudioInput, "audio_out", u.AudioOutput, "cached", u.CachedInput,
 			"expected_usd", cost.String())
 	}
 	return err
 }
 
+// The first primary snapshot can precede the end of an ambiguous COMMIT.
+// Read new snapshots under a single independent deadline. Never run the
+// transaction twice, even when all probes fail or the client disconnects.
+func (r *Relay) awaitRealtimeCommit(parent context.Context, sess *realtimeSession, h *ledger.Hold, idem string, cost decimal.Decimal) (bool, int) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 900*time.Millisecond)
+	defer cancel()
+	reads := 0
+	for _, wait := range [...]time.Duration{0, 20, 80, 200, 350} {
+		if wait != 0 {
+			select {
+			case <-ctx.Done():
+				return false, reads
+			case <-time.After(wait * time.Millisecond):
+			}
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		reads++
+		if r.confirmRealtimeCommit(ctx, sess, h, idem, cost) {
+			return true, reads
+		}
+	}
+	return false, reads
+}
+
 // The transaction body finished but its COMMIT reply was lost. Only the
 // original hold and matching capture entry on the primary are affirmative
 // evidence. Failure to read them is never permission to send or charge again.
 func (r *Relay) confirmRealtimeCommit(parent context.Context, sess *realtimeSession, h *ledger.Hold, idem string, cost decimal.Decimal) bool {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(parent, 200*time.Millisecond)
 	defer cancel()
 	var n int64
 	err := r.DB.WithContext(ctx).Table("ledger_holds AS h").
