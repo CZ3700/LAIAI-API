@@ -181,6 +181,8 @@ func adapterFor(provider string) adapter {
 		return unavailableAdapter{}
 	}
 	switch p.Adapter {
+	case "spark_ws":
+		return &sparkAdapter{}
 	case "coze":
 		return &cozeChatAdapter{}
 	case "dify":

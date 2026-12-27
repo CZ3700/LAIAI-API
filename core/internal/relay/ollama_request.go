@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"slices"
 	"strings"
 
 	"github.com/laiai/laiai-next/core/internal/forward"
@@ -85,34 +84,6 @@ type ollamaProjection struct {
 	binding ollamaAdapter
 }
 
-func ollamaFields(m map[string]any, names ...string) bool {
-	for key := range m {
-		if !slices.Contains(names, key) {
-			return false
-		}
-	}
-	return m != nil
-}
-
-func ollamaSample(value any, max float64) bool {
-	var v float64
-	switch n := value.(type) {
-	case int:
-		v = float64(n)
-	case float64:
-		v = n
-	case json.Number:
-		f, err := n.Float64()
-		if err != nil {
-			return false
-		}
-		v = f
-	default:
-		return false
-	}
-	return v >= 0 && v <= max
-}
-
 func ollamaStops(v any) ([]string, bool) {
 	if s, ok := v.(string); ok {
 		return []string{s}, s != ""
@@ -152,7 +123,7 @@ func projectOllama(req map[string]any) (ollamaProjection, string) {
 		case "stream_options":
 			cfg, _ := v.(map[string]any)
 			include, ok := cfg["include_usage"].(bool)
-			if !ollamaFields(cfg, "include_usage") || !ok || req["stream"] != true {
+			if !chatHasOnlyFields(cfg, "include_usage") || !ok || req["stream"] != true {
 				return p, k
 			}
 			p.binding.suppressUsage = !include
@@ -181,7 +152,7 @@ func projectOllama(req map[string]any) (ollamaProjection, string) {
 			if k == "temperature" {
 				max = 2
 			}
-			if !ollamaSample(v, max) {
+			if !chatSampleInRange(v, max) {
 				return p, k
 			}
 			opts[k] = v
@@ -209,7 +180,7 @@ func projectOllama(req map[string]any) (ollamaProjection, string) {
 			fn, _ := tool["function"].(map[string]any)
 			name := stringValue(fn["name"])
 			params, _ := fn["parameters"].(map[string]any)
-			if tool["type"] != "function" || !ollamaFields(tool, "type", "function") || !ollamaFields(fn, "name", "description", "parameters") || !converseToolName.MatchString(name) || p.binding.tools[name] || params["type"] != "object" {
+			if tool["type"] != "function" || !chatHasOnlyFields(tool, "type", "function") || !chatHasOnlyFields(fn, "name", "description", "parameters") || !converseToolName.MatchString(name) || p.binding.tools[name] || params["type"] != "object" {
 				return p, "tools"
 			}
 			if d, ok := fn["description"]; ok {
@@ -248,7 +219,7 @@ func ollamaContent(raw any, imagesAllowed bool) (string, []string, bool) {
 		switch part["type"] {
 		case "text":
 			// Native messages have one text field and no interleaving markers.
-			if i != 0 || !ollamaFields(part, "type", "text") {
+			if i != 0 || !chatHasOnlyFields(part, "type", "text") {
 				return "", nil, false
 			}
 			text, ok = part["text"].(string)
@@ -257,7 +228,7 @@ func ollamaContent(raw any, imagesAllowed bool) (string, []string, bool) {
 			}
 		case "image_url":
 			img, _ := part["image_url"].(map[string]any)
-			if !imagesAllowed || !ollamaFields(part, "type", "image_url") || !ollamaFields(img, "url") {
+			if !imagesAllowed || !chatHasOnlyFields(part, "type", "image_url") || !chatHasOnlyFields(img, "url") {
 				return "", nil, false
 			}
 			mime, data, valid := parseDataURI(stringValue(img["url"]))
@@ -290,11 +261,11 @@ func (a *ollamaAdapter) history(msgs []any) ([]map[string]any, bool) {
 		out := map[string]any{"role": role}
 		switch role {
 		case "system", "user":
-			if !ollamaFields(m, "role", "content") {
+			if !chatHasOnlyFields(m, "role", "content") {
 				return nil, false
 			}
 		case "assistant":
-			if !ollamaFields(m, "role", "content", "reasoning_content", "tool_calls") {
+			if !chatHasOnlyFields(m, "role", "content", "reasoning_content", "tool_calls") {
 				return nil, false
 			}
 			if v, ok := m["reasoning_content"]; ok {
@@ -314,7 +285,7 @@ func (a *ollamaAdapter) history(msgs []any) ([]map[string]any, bool) {
 					call, _ := rawCall.(map[string]any)
 					fn, _ := call["function"].(map[string]any)
 					name, id := stringValue(fn["name"]), stringValue(call["id"])
-					if !ollamaFields(call, "type", "id", "function") || call["type"] != "function" || !ollamaFields(fn, "name", "arguments") || !a.tools[name] || !converseCallID.MatchString(id) || seen[id] {
+					if !chatHasOnlyFields(call, "type", "id", "function") || call["type"] != "function" || !chatHasOnlyFields(fn, "name", "arguments") || !a.tools[name] || !converseCallID.MatchString(id) || seen[id] {
 						return nil, false
 					}
 					encoded, ok := fn["arguments"].(string)
@@ -332,7 +303,7 @@ func (a *ollamaAdapter) history(msgs []any) ([]map[string]any, bool) {
 				out["tool_calls"] = mapped
 			}
 		case "tool":
-			if !ollamaFields(m, "role", "tool_call_id", "content") || m["tool_call_id"] != pending[0].id {
+			if !chatHasOnlyFields(m, "role", "tool_call_id", "content") || m["tool_call_id"] != pending[0].id {
 				return nil, false
 			}
 			out["tool_name"] = pending[0].name

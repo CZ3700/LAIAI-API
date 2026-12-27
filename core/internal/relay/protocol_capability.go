@@ -325,6 +325,11 @@ func (r *Relay) protocolDecisionFor(ch *Channel, model string, key *identity.API
 	if ch.fixedChatTarget() && (env.operation != ModeChat || env.vendor != nil || !ch.admitsFixedChat(model)) {
 		return protocolDecision{level: levelUnsupported, missing: "operation"}
 	}
+	if ch.Provider == ProviderSparkWS {
+		if _, missing := projectSpark(r.ResolveUpstreamModel(ch, model), env.chatInput); missing != "" {
+			return protocolDecision{level: levelUnsupported, missing: missing}
+		}
+	}
 	if v := env.vendor; v != nil {
 		if v.interactions {
 			return r.interactionDecision(ch, model, key, env)

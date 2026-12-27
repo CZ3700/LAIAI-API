@@ -100,7 +100,7 @@ func SupportsModelProbe(provider string) bool {
 		return true
 	}
 	p, ok := ProfileFor(provider)
-	return ok && p.Adapter != "vertex" && p.Adapter != "bedrock"
+	return ok && !CloudKeyProvider(provider) && p.Adapter != "vertex" && p.Adapter != "bedrock"
 }
 
 // probeFamily：把渠道 provider 归一到协议族（anthropic/gemini/openai），决定 /models 的

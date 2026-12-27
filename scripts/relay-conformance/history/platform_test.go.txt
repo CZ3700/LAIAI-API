@@ -24,7 +24,7 @@ func TestHistoryPlatformExport(t *testing.T) {
 	}
 	insert("coze_chat", "none", 0)
 	insert("owner-only", "none", 9)
-	for _, name := range []string{"dify_chat", "bedrock_bearer", "vertex_express", "jimeng_gateway", "xai_video", "openai_compatible", "openai_compat", "openai-compatible", "兼容", "private-custom"} {
+	for _, name := range []string{"dify_chat", "bedrock_bearer", "vertex_express", "jimeng_gateway", "spark_ws", "xai_video", "openai_compatible", "openai_compat", "openai-compatible", "兼容", "private-custom"} {
 		insert(name, "", 0)
 	}
 	for _, converter := range []string{"none", "openai_chat_to_gemini_generate_content", "retired", "openai_chat_to_ollama_chat"} {
@@ -36,7 +36,7 @@ func TestHistoryPlatformExport(t *testing.T) {
 	}
 	var pages []json.RawMessage
 	var after uint64
-	for _, expected := range []int{200, 14} {
+	for _, expected := range []int{200, 15} {
 		w, _ := app.doAdmin(t, "GET", fmt.Sprintf("%s?after=%d", path, after), nil)
 		if w.Code != 200 {
 			t.Fatalf("inventory HTTP %d", w.Code)

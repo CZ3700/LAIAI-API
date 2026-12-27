@@ -37,7 +37,7 @@ func TestPGChannelUpgradeProjection(t *testing.T) {
 	}
 	mediaSQL(t, db, `INSERT INTO channels (name,provider,base_url,credential_enc,owner_org_id,converter,status)
 		SELECT 'fixture-'||i,'openai','local-only','omit-this-value',0,'',1 FROM generate_series(1,201) AS i`)
-	names := []string{"bedrock_bearer", "coze_chat", "dify_chat", "jimeng_gateway", "vertex_express", "xai_video"}
+	names := []string{"bedrock_bearer", "coze_chat", "dify_chat", "jimeng_gateway", "spark_ws", "vertex_express", "xai_video"}
 	for i, name := range names {
 		mediaSQL(t, db, `INSERT INTO channels (name,provider,base_url,credential_enc,owner_org_id,converter,status)
 			VALUES (?,?,'local-only','omit-this-value',?,'none',0)`, "old-"+name, name, 987654321+i)

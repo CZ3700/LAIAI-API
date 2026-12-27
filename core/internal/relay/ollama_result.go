@@ -1,7 +1,6 @@
 package relay
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -35,7 +34,7 @@ func (s *ollamaReply) mapCalls(raw any, stream bool) ([]gin.H, error) {
 	for _, item := range calls {
 		call, _ := item.(map[string]any)
 		fn, _ := call["function"].(map[string]any)
-		if !ollamaFields(call, "function") || !ollamaFields(fn, "index", "name", "arguments") {
+		if !chatHasOnlyFields(call, "function") || !chatHasOnlyFields(fn, "index", "name", "arguments") {
 			return nil, errInvalidOutput
 		}
 		idx := s.calls + len(mapped)
@@ -94,7 +93,7 @@ func (s *ollamaReply) project(raw []byte, stream bool) (projectedChatChunk, erro
 	if _, reported := frame["error"]; reported {
 		return out, errUpstreamReported
 	}
-	if !ollamaFields(frame, "model", "created_at", "message", "done", "done_reason",
+	if !chatHasOnlyFields(frame, "model", "created_at", "message", "done", "done_reason",
 		"total_duration", "load_duration", "prompt_eval_count", "prompt_eval_duration", "eval_count", "eval_duration") {
 		return out, errInvalidOutput
 	}
@@ -106,7 +105,7 @@ func (s *ollamaReply) project(raw []byte, stream bool) (projectedChatChunk, erro
 	// below are exposed, never the physical model or the raw vendor envelope.
 	msg, _ := frame["message"].(map[string]any)
 	text, ok := msg["content"].(string)
-	if !ok || msg["role"] != "assistant" || !ollamaFields(msg, "role", "content", "thinking", "tool_calls") {
+	if !ok || msg["role"] != "assistant" || !chatHasOnlyFields(msg, "role", "content", "thinking", "tool_calls") {
 		return out, errInvalidOutput
 	}
 	part := gin.H{}
@@ -196,47 +195,10 @@ func (a *ollamaAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, er
 	return u, result.textBytes, err
 }
 
-// The reader owns the backing buffer until the single downstream writer
-// acknowledges this record. Even whitespace consumes the line budget.
-type ollamaDecoder struct {
-	br *bufio.Reader
-	eventBuffer
-}
-
-func (d *ollamaDecoder) next() (protocolEvent, error) {
-	d.release()
-	d.raw = d.raw[:0]
-	for {
-		line, err := d.br.ReadSlice('\n')
-		if len(d.raw)+len(line) > forward.MaxAdapterMetadata+2 {
-			return protocolEvent{}, errEventTooLarge
-		}
-		if e := d.append(line); e != nil {
-			return protocolEvent{}, e
-		}
-		switch err {
-		case bufio.ErrBufferFull:
-			continue
-		case io.EOF:
-			if len(d.raw) == 0 {
-				return protocolEvent{}, io.EOF
-			}
-		case nil:
-		default:
-			return protocolEvent{}, errStreamReadFail
-		}
-		data := trimLineCRLF(d.raw)
-		if len(data) > forward.MaxAdapterMetadata {
-			return protocolEvent{}, errEventTooLarge
-		}
-		return protocolEvent{data: bytes.Trim(data, " \t\r"), kind: eventMetadata}, nil
-	}
-}
-
 func (a *ollamaAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error) {
 	sseHeaders(c)
 	s := a.reply(c)
-	d := ollamaDecoder{br: acquireSSEReader4K(body)}
+	d := chatLineDecoder{br: acquireSSEReader4K(body)}
 	defer releaseSSEReader4K(d.br)
 	defer d.release()
 	return pipeProjectedChat(c, body, &d, s.suppressUsage, func(ev *protocolEvent, tail bool) (projectedChatChunk, error) {

@@ -9,7 +9,7 @@
 
 ## 协议与客户端
 
-固定目标的新增路径只按显式配置启用。见 [Vertex / Bedrock](P11-cloud.md)、[Ollama](vendor-ollama.md)、[Dify](vendor-dify.md)、[扣子 / Coze](vendor-coze.md) 及[旧渠道选择预检](../../scripts/relay-conformance/history/README.md)。先处理新内置名称与历史自建渠道的同名风险。
+固定目标的新增路径只按显式配置启用。见 [Vertex / Bedrock](P11-cloud.md)、[Ollama](vendor-ollama.md)、[Dify](vendor-dify.md)、[扣子 / Coze](vendor-coze.md)、[星火 WebSocket](vendor-spark.md) 及[旧渠道选择预检](../../scripts/relay-conformance/history/README.md)。先处理新内置名称与历史自建渠道的同名风险。
 
 | 工单与入口 | 代码行为 | 验证边界 |
 | --- | --- | --- |

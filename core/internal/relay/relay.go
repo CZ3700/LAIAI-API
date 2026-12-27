@@ -1787,6 +1787,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		if socket := payload.protocol.ws; socket != nil {
 			sent = true
 			resp, err = socket.exchange(payload.protocol, ch, upReq)
+		} else if spark, ok := ad.(*sparkAdapter); ok {
+			resp, sent, err = spark.exchange(r.clientFor(ch), upReq, credential)
 		} else {
 			resp, sent, err = r.sendChatRequest(ch, extension, credID, credEnc, upReq)
 		}

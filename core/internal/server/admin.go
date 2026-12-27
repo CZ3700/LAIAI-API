@@ -323,7 +323,8 @@ func (s *Server) adminCreateChannel(c *gin.Context) {
 	}
 	if relay.CloudKeyProvider(req.Provider) && (!relay.ValidCloudKeyTarget(req.Provider, req.BaseURL, req.Converter, req.UpstreamPath, req.HeaderOverride) ||
 		relay.AppChatProvider(req.Provider) && !relay.ValidAppChatParameters(req.ParamOverride) ||
-		!relay.ValidCloudAPIKey(strings.TrimSpace(req.APIKey)) || req.ModelSyncEnabled) {
+		req.Provider == relay.ProviderSparkWS && (strings.TrimSpace(req.Proxy) != "" || !relay.ValidAppChatParameters(req.ParamOverride)) ||
+		!relay.ValidCloudCredential(req.Provider, strings.TrimSpace(req.APIKey)) || req.ModelSyncEnabled) {
 		fail(c, http.StatusBadRequest, "invalid cloud API key channel configuration")
 		return
 	}
@@ -519,7 +520,7 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 	// advanced_custom（0036）：converter/upstream_path 变更 + SSRF 复核。converter 或 base_url
 	// 任一改动即按（现有 provider + 生效 converter + 生效 base_url）重跑校验，防改配置绕过 SSRF。
 	changeTarget := req.Converter != nil || req.UpstreamPath != nil || req.BaseURL != nil
-	if changeTarget || req.HeaderOverride != nil || req.ParamOverride != nil || req.APIKey != nil || req.ModelSyncEnabled != nil {
+	if changeTarget || req.HeaderOverride != nil || req.ParamOverride != nil || req.APIKey != nil || req.ModelSyncEnabled != nil || req.Proxy != nil {
 		var cur relay.Channel
 		if e := s.db.Select("provider", "base_url", "converter", "upstream_path", "header_override").First(&cur, id).Error; e != nil {
 			fail(c, http.StatusNotFound, "channel not found")
@@ -546,7 +547,8 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 			}
 			if !relay.ValidCloudKeyTarget(cur.Provider, effBaseURL, effConverter, effUpstreamPath, headers) ||
 				relay.AppChatProvider(cur.Provider) && req.ParamOverride != nil && !relay.ValidAppChatParameters(*req.ParamOverride) ||
-				req.APIKey != nil && usableChannelKey(*req.APIKey) && !relay.ValidCloudAPIKey(strings.TrimSpace(*req.APIKey)) ||
+				cur.Provider == relay.ProviderSparkWS && (req.Proxy != nil && strings.TrimSpace(*req.Proxy) != "" || req.ParamOverride != nil && !relay.ValidAppChatParameters(*req.ParamOverride)) ||
+				req.APIKey != nil && usableChannelKey(*req.APIKey) && !relay.ValidCloudCredential(cur.Provider, strings.TrimSpace(*req.APIKey)) ||
 				req.ModelSyncEnabled != nil && *req.ModelSyncEnabled {
 				fail(c, http.StatusBadRequest, "invalid cloud API key channel configuration")
 				return

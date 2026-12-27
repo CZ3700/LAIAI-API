@@ -66,6 +66,8 @@ var providerProfiles = map[string]providerProfile{
 		Notes: "上游只支持 /v1/responses（Codex 系/只暴露 Responses 的网关）；对内 chat 契约,adapter 双向转换。base_url 必填"},
 	"advanced_custom": {DisplayName: "Advanced Custom（自定义路由）", DefaultBaseURL: "", Adapter: "openai",
 		Notes: "不写代码接自定义上游：converter 选格式转换器 + upstream_path 自定义端点 + header_override 自定义认证；SSRF 拦内网/metadata。base_url 必填"},
+	ProviderSparkWS: {DisplayName: "讯飞星火 WebSocket", DefaultBaseURL: sparkRoot, Adapter: "spark_ws",
+		Notes: "原生文本 Chat，凭据格式 APPID|APISecret|APIKey。独立于 spark HTTP 兼容渠道，关闭自动模型同步。"},
 	ProviderCozeChat: {DisplayName: "Coze Chat", Adapter: "coze",
 		Notes: "base_url 必填，选择 api.coze.cn 或 api.coze.com。一个公开模型精确映射到一个机器人编号，限单轮文本。"},
 	ProviderDifyChat: {DisplayName: "Dify Cloud Chat", DefaultBaseURL: difyChatRoot, Adapter: "dify",

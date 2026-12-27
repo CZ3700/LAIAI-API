@@ -74,6 +74,9 @@ func boundedTokens(ch *Channel, req *http.Request) (int64, bool) {
 	if !valid || !object || dec.Decode(new(any)) != io.EOF {
 		return 0, false
 	}
+	if ch != nil && ch.Provider == ProviderSparkWS {
+		return boundedSparkTokens(ch, req, obj)
+	}
 	// Explicitly support only dialects whose external upper bound we know.
 	path := strings.ToLower(req.URL.Path)
 	// For legacy completions, each batched prompt fans out separately.

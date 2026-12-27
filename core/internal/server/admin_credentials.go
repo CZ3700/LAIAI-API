@@ -191,7 +191,7 @@ func (s *Server) adminAddChannelKey(c *gin.Context) {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND owner_org_id=0", id).Take(&ch).Error; err != nil {
 			return err
 		}
-		if relay.CloudKeyProvider(ch.Provider) && !relay.ValidCloudAPIKey(strings.TrimSpace(req.APIKey)) {
+		if relay.CloudKeyProvider(ch.Provider) && !relay.ValidCloudCredential(ch.Provider, strings.TrimSpace(req.APIKey)) {
 			return errCloudKeyFormat
 		}
 		if err := s.preserveLegacyChannelKey(tx, &ch, cred.CredentialEnc); err != nil {

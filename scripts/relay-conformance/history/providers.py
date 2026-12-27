@@ -242,7 +242,7 @@ def main():
     trial = {"blocked": True}
     if scan["preserved"]:
         trial = review(scan, parse(pages.read_bytes()))
-        check(trial["counts"] == {"registered": 199, "name_collision": 6, "compatible_alias": 4,
+        check(trial["counts"] == {"registered": 199, "name_collision": 7, "compatible_alias": 4,
                                   "declare_protocol": 1, "explicit": 2, "new_converter": 1,
                                   "invalid_converter": 1}, "unexpected platform migration decisions")
     for file, data in [("manifest.json", manifest), ("summary.json", scan), ("trial.json", trial)]:
