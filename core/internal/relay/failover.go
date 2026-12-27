@@ -53,16 +53,20 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 
 	snap, snapErr := r.cachedRouteSnapshot() // 取一次预编译路由快照，maxAttempts 次重试复用（WS-2）
 	breaker := r.newBreakerPicker()          // 熔断闸（breaker.go）：与 chat 主循环同款
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	cursor := newRouteCursor(r, o.key, snap, o.model, exclude, failedSubs, o.policy, nil, 0)
+	// Admission skips are bounded by unique candidates, independent of the
+	// transport retry budget. Reselect only from this frozen request view.
+	for scan := 0; scan <= cursor.maxScans; scan++ {
+
 		if snapErr != nil {
 			break
 		}
-		ch, pickErr := r.pickRoutedChannel(c.Request.Context(), o.key, snap, o.model, attempt, exclude, failedSubs, o.policy, nil, 0)
+		ch, pickErr := cursor.next(ctx)
 		if pickErr != nil {
 			if !breaker.reopen(exclude) {
 				break
 			}
-			ch, pickErr = r.pickRoutedChannel(c.Request.Context(), o.key, snap, o.model, attempt, exclude, failedSubs, o.policy, nil, 0)
+			ch, pickErr = cursor.next(ctx)
 			if pickErr != nil {
 				break
 			}
@@ -74,7 +78,6 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			break
 		}
 		if !breaker.admit(ch.ID, exclude) {
-			attempt-- // 熔断摘除不烧重试预算
 			continue
 		}
 		inv.ChannelID, inv.Provider = ch.ID, ch.Provider
@@ -85,14 +88,14 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		credID, credEnc, prePlain, credOK := r.selectCredentialResolved(ch) // 选 key（0034 Multi-key）
 		if !credOK {
 			r.Log.Error("channel has no usable credential", "channel", ch.ID)
-			MarkAttemptFailed(ch, exclude, failedSubs)
+			cursor.fail(ch, 0, false)
 			lastStatus = http.StatusServiceUnavailable
 			continue
 		}
 		credential, e := r.decryptChannelCredential(credEnc, prePlain)
 		if e != nil {
 			r.Log.Error("channel credential decrypt failed", "channel", ch.ID, "cred", credID, "err", e)
-			MarkAttemptFailed(ch, exclude, failedSubs)
+			cursor.fail(ch, 0, false)
 			lastStatus = http.StatusServiceUnavailable
 			continue
 		}
@@ -118,7 +121,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			attCancel()
 			lastStatus = budget.status
 			if skip {
-				MarkAttemptFailed(ch, exclude, failedSubs)
+				cursor.fail(ch, 0, false)
 				continue
 			}
 			break
@@ -137,7 +140,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			r.Log.Warn(o.logLabel+" upstream unreachable", "channel", ch.ID, "sent", sent)
 			r.observe(ch.ID, false)     // 健康分：网络不可达
 			r.breakerNote(ch.ID, false) // 熔断：不可达计一次
-			MarkAttemptFailed(ch, exclude, failedSubs)
+			cursor.fail(ch, 0, false)
 			budget.transportFailure(sent)
 			lastStatus = budget.status
 			resp = nil
@@ -174,7 +177,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		if !budget.eligible(ctx, wire, 0) {
 			break
 		}
-		MarkAttemptFailed(ch, exclude, failedSubs)
+		cursor.fail(ch, credID, disp.DisableChannel)
 	}
 	// 全失败：释放 hold 并转译响应
 	r.release(o.hold.ID)

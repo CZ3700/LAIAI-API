@@ -126,7 +126,9 @@ func selectCredentialFrom(ch *Channel, creds []ChannelCredential) (uint64, strin
 // 镜像绕过）。credID=0 标记 legacy（key 级禁用不适用）。
 func legacyCredential(db *gorm.DB, ch *Channel) (uint64, string, bool) {
 	var total int64
-	db.Model(&ChannelCredential{}).Where("channel_id = ?", ch.ID).Count(&total)
+	if db == nil || ch == nil || db.Model(&ChannelCredential{}).Where("channel_id = ?", ch.ID).Count(&total).Error != nil {
+		return 0, "", false
+	}
 	if total == 0 && ch.CredentialEnc != "" {
 		return 0, ch.CredentialEnc, true
 	}
@@ -135,6 +137,9 @@ func legacyCredential(db *gorm.DB, ch *Channel) (uint64, string, bool) {
 
 // SelectCredential：导出的选 key（供 task/probe 等非 relay-cache 路径）。每次查 DB（低 QPS）。
 func SelectCredential(db *gorm.DB, ch *Channel) (uint64, string, bool) {
+	if ch == nil || ch.credentialUnavailable || ch.SelectedConfigID != 0 && strings.TrimSpace(ch.CredentialEnc) == "" {
+		return 0, "", false
+	}
 	if ch != nil && ch.SelectedConfigID != 0 && strings.TrimSpace(ch.CredentialEnc) != "" {
 		return 0, ch.CredentialEnc, true
 	}
@@ -161,6 +166,9 @@ func (r *Relay) selectCredential(ch *Channel) (uint64, string, bool) {
 }
 
 func (r *Relay) selectCredentialResolved(ch *Channel) (uint64, string, string, bool) {
+	if ch == nil || ch.credentialUnavailable || ch.SelectedConfigID != 0 && strings.TrimSpace(ch.CredentialEnc) == "" {
+		return 0, "", "", false
+	}
 	if ch != nil && ch.SelectedConfigID != 0 && strings.TrimSpace(ch.CredentialEnc) != "" {
 		plain := ""
 		if ch.compiled != nil {

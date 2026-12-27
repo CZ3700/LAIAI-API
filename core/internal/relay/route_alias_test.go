@@ -14,7 +14,7 @@ func TestR02StableMapping(t *testing.T) {
 		rng.Shuffle(len(pairs), func(a, b int) { pairs[a], pairs[b] = pairs[b], pairs[a] })
 		ch := &Channel{ModelMapping: "{" + strings.Join(pairs, ",") + "}", Models: "vision-pro,vision-lite,custom,keep", modelRuleMap: map[string]ChannelModelMeta{"vision-pro": {UpstreamModel: "vendor-v2"}}}
 		ch.compile()
-		var sub = hydrateSubTarget(ch, ChannelSubTargetMeta{ConfigID: 9, ModelMappingJSON: `{"vision-pro":"vendor-v3"}`}, &routedCandidate{ch: ch})
+		var sub = hydrateSubTarget(ch, ChannelSubTargetMeta{ConfigID: 9, APIKeyEnc: "synthetic", ModelMappingJSON: `{"vision-pro":"vendor-v3"}`}, &routedCandidate{ch: ch})
 		for model, want := range map[string]string{"vision-pro": "vendor-v3", "vision-lite": "v1", "v": "short", "custom": "early", "case": "second", "keep": "keep", "anything": "last"} {
 			if got := sub.UpstreamModel(model); got != want {
 				t.Fatalf("iteration %d model %s = %q, want %q", i, model, got, want)

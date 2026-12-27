@@ -1383,17 +1383,21 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		activeSlotRelease()
 		activeCancelNonStream()
 	}()
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	cursor := newRouteCursor(r, key, routeSnap, model, exclude, failedSubs, routePolicy, pref, stickyID)
+	// Admission skips are bounded by unique candidates, independent of the
+	// transport retry budget. Reselect only from this frozen request view.
+	for scan := 0; scan <= cursor.maxScans; scan++ {
+		attempt := budget.calls
 		if snapErr != nil {
 			break // 快照加载失败：当作无渠道，落循环后失败处理
 		}
 		var pickErr error
-		ch, pickErr = r.pickRoutedChannel(origReqCtx, key, routeSnap, model, attempt, exclude, failedSubs, routePolicy, pref, stickyID)
+		ch, pickErr = cursor.next(origReqCtx)
 		if pickErr != nil {
 			if !breaker.reopen(exclude) {
 				break // 无渠道可用：落到循环后的失败处理
 			}
-			ch, pickErr = r.pickRoutedChannel(origReqCtx, key, routeSnap, model, attempt, exclude, failedSubs, routePolicy, pref, stickyID)
+			ch, pickErr = cursor.next(origReqCtx)
 			if pickErr != nil {
 				break
 			}
@@ -1413,14 +1417,12 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			break
 		}
 		if !breaker.admit(ch.ID, exclude) {
-			attempt-- // 熔断摘除不烧重试预算（exclude 增长保证循环有界）
 			continue
 		}
 		slotRelease, slotOK := r.tryAcquireChannelSlot(ch)
 		if !slotOK {
 			exclude[ch.ID] = true
 			bulkheadSkipped = true
-			attempt-- // 渠道并发舱壁满载：0ms 旁路切往同组健康快渠道
 			continue
 		}
 		activeSlotRelease = slotRelease
@@ -1435,7 +1437,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		if routeErr != nil {
 			activeSlotRelease()
 			activeSlotRelease = func() {}
-			MarkAttemptFailed(ch, exclude, failedSubs)
+			cursor.fail(ch, 0, false)
 			lastStatus = http.StatusServiceUnavailable
 			inv.UpstreamErrorCode = "route_unavailable"
 			continue
@@ -1453,7 +1455,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			activeSlotRelease()
 			activeSlotRelease = func() {}
 			r.Log.Error("channel has no usable credential", "channel", ch.ID)
-			MarkAttemptFailed(ch, exclude, failedSubs)
+			cursor.fail(ch, 0, false)
 			lastStatus = http.StatusServiceUnavailable
 			continue
 		}
@@ -1462,7 +1464,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			activeSlotRelease()
 			activeSlotRelease = func() {}
 			r.Log.Error("channel credential decrypt failed", "channel", ch.ID, "cred", credID, "err", err)
-			MarkAttemptFailed(ch, exclude, failedSubs)
+			cursor.fail(ch, 0, false)
 			lastStatus = http.StatusServiceUnavailable
 			continue // 我方配置错误（知识库 channel: 前缀类）→ 换渠道
 		}
@@ -1557,7 +1559,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			activeSlotRelease = func() {}
 			lastStatus = budget.status
 			if skip {
-				MarkAttemptFailed(ch, exclude, failedSubs)
+				cursor.fail(ch, 0, false)
 				continue
 			}
 			break
@@ -1595,7 +1597,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			r.observe(ch.ID, false)     // 健康分：网络不可达 = 渠道可靠性失败
 			r.breakerNote(ch.ID, false) // 熔断：不可达计一次
 			r.aff.evictChannel(context.Background(), ch.ID)
-			MarkAttemptFailed(ch, exclude, failedSubs)
+			cursor.fail(ch, 0, false)
 			budget.transportFailure(sent)
 			if firstByteTimedOut.Load() || errors.Is(err, context.DeadlineExceeded) {
 				budget.status = http.StatusGatewayTimeout
@@ -1655,7 +1657,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 		activeSlotRelease()
 		activeSlotRelease = func() {}
-		MarkAttemptFailed(ch, exclude, failedSubs)
+		cursor.fail(ch, credID, disp.DisableChannel)
 	}
 	if resp == nil {
 		// 所有尝试失败：release 全额解冻，透传最后一个上游错误（或无渠道/舱壁满载）
