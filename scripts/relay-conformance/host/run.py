@@ -41,6 +41,7 @@ OPERATIONS = {
     **{(m, "/v1/videos/:task_id/content", "content"): DOC + "Video" for m in ("GET", "HEAD")},
 }
 TESTS = sorted(set(OPERATIONS.values()))
+ROUTES = {(method, path) for method, path, _ in OPERATIONS}
 
 
 def inventory(folder):
@@ -50,8 +51,7 @@ def inventory(folder):
         raise ValueError("inventory changed or wrong reference")
     entries = [r for r in csv.DictReader(io.StringIO(raw.decode("utf-8")), delimiter="\t")
                if r["来源"] == "host" and r["状态"] != "不参与" and "/mj/" not in r["公开路径"]]
-    expected = {(m, p) for m, p, _ in OPERATIONS}
-    if len(entries) != len(expected) or {(r["方法"], r["公开路径"]) for r in entries} != expected:
+    if len(entries) != len(ROUTES) or {(r["方法"], r["公开路径"]) for r in entries} != ROUTES:
         raise ValueError("host inventory mismatch")
     return manifest, entries
 
@@ -94,30 +94,71 @@ def expected_row(path, op, case):
     return (200, "decoded", 1, chargeable, 0) if success else (502, "invalid_upstream", 1, 0, chargeable)
 
 
+def fixture_plan():
+    """Build the exact t.Run hierarchy and the owning test for every observation.
+
+    Slash-containing paths are one t.Run argument. A second traversal with
+    disabled channels gives Go's #01 suffix only on the affected transports.
+    """
+    parents, owners = {}, {}
+
+    def register(*parts):
+        parent = ""
+        for part in parts:
+            name = parent + "/" + part if parent else part
+            if parents.setdefault(name, parent) != parent:
+                raise ValueError(f"ambiguous fixture parent for {name}")
+            parent = name
+        return parent
+
+    for transport, plane in PLANES.items():
+        register(DOC + "Native", "no-binding-store", transport)
+        for (method, ref, op), top in OPERATIONS.items():
+            for case in CASES:
+                visit = transport + "#01" if case == "unsupported" else transport
+                if top == DOC + "Catalog":
+                    owner = register(top, case, transport)
+                elif top == DOC + "Socket":
+                    owner = register(top, op, visit, case)
+                elif top == DOC + "Video":
+                    # Successful creation precedes the nested lookup scenarios.
+                    if op == "create" and case == "success":
+                        owner = register(top, transport)
+                    elif op == "create":
+                        owner = register(top, transport, case)
+                    else:
+                        owner = register(top, transport, case, method + "-" + op)
+                else:
+                    path = ref + "/" + op if top == DOC + "Native" else ref
+                    owner = register(top, visit, path + "/" + case)
+                owners[plane, method, ref, op, case] = owner
+    return parents, owners
+
+
 def report(events):
-    expected = {(plane, *op, c) for op in OPERATIONS for plane in PLANES.values() for c in CASES}
-    runs, passes, rows = Counter(), Counter(), {}
+    parents, owners = fixture_plan()
+    seen, active, rows = set(), [], {}
+    completed = False
     for e in events:
         action, name = e["Action"], e.get("Test", "")
-        top = name.split("/")[0]
-        if e.get("Package") != PACKAGE or passes[""] or action not in {"run", "pass", "output"}:
+        if e.get("Package") != PACKAGE or completed or action not in {"run", "pass", "output"}:
             raise ValueError("wrong package, failed, skipped or unexpected event")
         if not name:
-            if action != "pass" or runs != passes:
-                raise ValueError("incomplete package")
-            passes[""] = 1
+            if action != "pass" or active or seen != parents.keys():
+                raise ValueError("incomplete package or missing fixture nodes")
+            completed = True
             continue
-        if top not in TESTS or passes[top] or passes[name]:
-            raise ValueError("unknown or already completed test")
-        if "/" in name and not runs[top]:
-            raise ValueError("subtest before test")
         if action == "run":
-            runs[name] += 1
+            parent = active[-1] if active else ""
+            if name in seen or parents.get(name) != parent:
+                raise ValueError(f"duplicate, unknown or misplaced run {name}")
+            seen.add(name)
+            active.append(name)
             continue
-        if runs[name] != 1:
-            raise ValueError("missing or repeated run")
+        if not active or active[-1] != name:
+            raise ValueError(f"event outside active fixture {name}")
         if action == "pass":
-            passes[name] = 1
+            active.pop()
             continue
         _, marker, payload = e["Output"].partition(" HOST_CASE ")
         if not marker:
@@ -126,17 +167,30 @@ def report(events):
         if row.keys() != set(FIELDS) or any(type(row[f]) is not int for f in ("http", *FIELDS[7:])):
             raise ValueError("invalid observation fields")
         key = tuple(row[f] for f in FIELDS[:5])
-        plane, method, path, op, case = key
-        planes = [PLANES[s.split("#")[0]] for s in name.split("/") if s.split("#")[0] in PLANES]
-        if (key not in expected or key in rows or planes != [plane]
-                or OPERATIONS[method, path, op] != top):
-            raise ValueError(f"unexpected or repeated observation {key}")
+        if owners.get(key) != name or key in rows:
+            raise ValueError(f"misassigned or repeated observation {key}")
+        _, _, path, op, case = key
         if tuple(row[f] for f in FIELDS[5:]) != expected_row(path, op, case):
             raise ValueError(f"incorrect protocol outcome, transmission, or charge {key}")
         rows[key] = {f: row[f] for f in FIELDS}
-    if not passes[""] or rows.keys() != expected or any(passes[t] != 1 for t in TESTS):
-        raise ValueError(f"incomplete replay: {len(rows)}/{len(expected)} observations")
+    if not completed or rows.keys() != owners.keys():
+        raise ValueError(f"incomplete replay: {len(rows)}/{len(owners)} observations")
     return [rows[k] for k in sorted(rows)]
+
+
+# The successful on-wire input used by the Go fixtures, independent of the
+# reference inventory's advertised body kinds. WebSockets start with Upgrade.
+MULTIPART = {"/v1/images/edits", "/v1/audio/transcriptions", "/v1/audio/translations"}
+
+
+def fixture_input(method, path):
+    if (method, path) not in ROUTES:
+        raise ValueError(f"unknown host fixture {method} {path}")
+    if method == "POST":
+        return "multipart" if path in MULTIPART else "json"
+    if path in {"/v1/realtime", "/v1/responses"}:
+        return "upgrade"
+    return "none"
 
 
 def tsv(rows):
@@ -163,7 +217,7 @@ def local_env():
     return env
 
 
-def evidence(entries, matrix, events):
+def evidence(entries, matrix, events, *, archived_routes=None):
     for row in entries:
         operations = sorted((op, test) for (m, p, op), test in OPERATIONS.items()
                             if (m, p) == (row["方法"], row["公开路径"]))
@@ -176,6 +230,11 @@ def evidence(entries, matrix, events):
             row["依据"] += "。目录读取本地配置，失败为注入存储不可用"
         elif row["操作"] == "lookup":
             row["依据"] += "。查询已落库失败终态，替身远端号不能充当平台号"
+    # Replay the original pre-input table only if every byte is reproducible.
+    # New captures always include the measured input column.
+    if archived_routes is None or archived_routes != tsv(entries):
+        for row in entries:
+            row["实测输入"] = fixture_input(row["方法"], row["公开路径"])
     files = {"routes.tsv": tsv(entries), "matrix.tsv": tsv(matrix), "events.jsonl": events}
     measured = dict(references=len(entries), operations=len(OPERATIONS), cases=len(matrix),
                     planes=dict(Counter(r["transport"] for r in matrix)),
@@ -222,7 +281,8 @@ def run(folder, out, verify):
                 or bool(check("git", "status", "--porcelain")) != summary["dirty"]):
             raise ValueError("candidate changed during replay")
     matrix = report(json.loads(line) for line in events.splitlines())
-    files, measured = evidence(entries, matrix, events)
+    archived = (out / "routes.tsv").read_bytes() if verify else None
+    files, measured = evidence(entries, matrix, events, archived_routes=archived)
     summary.update(measured)
     if verify:
         saved = json.loads((out / "summary.json").read_bytes())

@@ -140,6 +140,80 @@ class BundleTest(unittest.TestCase):
                 (self.root / meta).write_bytes(original)
                 path.write_bytes(body)
 
+    def test_input_coverage_is_scoped_to_fixtures(self):
+        join.run(self.root, self.out, self.commit, False)
+        rows = table((self.out / "routes.tsv").read_bytes())
+        host = [r for r in rows if r["分组"] == "host"]
+        self.assertEqual(Counter(r["实测输入"] for r in host),
+                         {"json": 18, "none": 8, "multipart": 3, "upgrade": 2})
+        self.assertTrue(all(r["实测输入"] for r in rows if r["分组"]))
+        self.assertTrue(all(not r["实测输入"] for r in rows if not r["分组"]))
+        missing = {(r["公开路径"], r["实测输入"], r["未测输入"]) for r in rows if r["未测输入"]}
+        self.assertEqual(missing, {("/v1/images/edits", "multipart", "json"), ("/v1/videos", "json", "multipart")})
+        unknown = [r for r in rows if r["输入核对"] == "参考输入待确定"]
+        self.assertEqual(len(unknown), 62)
+        self.assertTrue(all(r["输入"] == "待逐个解码确认" for r in unknown))
+        summary = read_json(self.out / "summary.json")["input_coverage"]
+        self.assertEqual(summary["reference_unknown"], 62)
+        self.assertEqual({(r["path"], r["input"]) for r in summary["untested"]},
+                         {("/v1/images/edits", "json"), ("/v1/videos", "multipart")})
+        gaps = table((self.out / "input-gaps.tsv").read_bytes())
+        self.assertEqual(Counter(r["输入核对"] for r in gaps), {"部分输入未测": 2, "参考输入待确定": 62})
+
+    def test_new_host_table_cannot_claim_a_second_input(self):
+        runner = join.module("host")
+        folder = self.root / "host"
+        events = (folder / "events.jsonl").read_bytes()
+        _, entries = runner.inventory(self.root / "inventory")
+        matrix = runner.report([json.loads(line) for line in events.splitlines()])
+        files, measured = runner.evidence(entries, matrix, events)
+        routes = folder / "routes.tsv"
+        routes.write_bytes(files["routes.tsv"])
+        self.edit("host/summary.json", lambda summary: summary.update(measured))
+        new_rows = table(routes.read_bytes())
+        self.assertEqual(len(new_rows), 31)
+        self.assertTrue(all(r["实测输入"] for r in new_rows))
+        join.build(self.root, self.commit)
+        edit = next(r for r in new_rows if r["公开路径"] == "/v1/images/edits")
+        self.assertEqual(edit["实测输入"], "multipart")
+        edit["实测输入"] = "json|multipart"
+        routes.write_bytes(join.tsv(new_rows))
+        self.edit("host/summary.json", lambda obj: obj["files"].update({"routes.tsv": digest(routes)}))
+        self.reject()
+
+    def test_rehashed_test_tree_changes(self):
+        # Match the source collectors' formatting. Change only the test identity,
+        # not any payload, table, status, count or transport.
+        for suite, before, after in [
+                ("host", "TestE05HostJSON/caddy//v1/completions/success", "TestE05HostJSON/caddy/not-registered"),
+                ("host", "TestE05HostCatalog/success", None),
+                ("host", "TestE05HostNative/no-binding-store", None),
+                ("google", "TestE05GoogleTransportMatrix/google", None),
+                ("video", "TestE05VideoTransportMatrix/gateway", "TestE05VideoTransportMatrix/renamed"),
+                ("creative", "TestE05CreativeTransportMatrix/caddy", "TestE05CreativeTransportMatrix/renamed"),
+                ("alibaba", "TestE05AlibabaTransportMatrix", None)]:
+            with self.subTest(suite=suite, test=before):
+                self.out = self.root.parent / before.replace("/", "-")
+                path = self.root / suite / "events.jsonl"
+                original = path.read_bytes()
+                changed = []
+                for line in original.splitlines(keepends=True):
+                    if json.loads(line).get("Test") != before:
+                        changed.append(line)
+                    elif after:
+                        changed.append(line.replace(before.encode(), after.encode()))
+                path.write_bytes(b"".join(changed))
+                self.assertNotEqual(original, path.read_bytes())
+                summary = self.root / suite / "summary.json"
+                prior = summary.read_bytes()
+                if "events.jsonl" in read_json(summary)["files"]:
+                    self.edit(suite + "/summary.json", lambda obj: obj["files"].update({"events.jsonl": digest(path)}))
+                try:
+                    self.reject()
+                finally:
+                    path.write_bytes(original)
+                    summary.write_bytes(prior)
+
     def test_missing_host_auxiliary_pair_rejected_even_with_new_digest(self):
         path = self.root / "host/events.jsonl"
         lines = path.read_bytes().splitlines(keepends=True)

@@ -8,13 +8,13 @@
 
 ```bash
 C=scripts/relay-conformance/coverage
-python3 -B "$C/join.py" "$OUT" "$OUT/report" --candidate "$CANDIDATE"
-python3 -B "$C/join.py" "$OUT" "$OUT/report" --candidate "$CANDIDATE" --verify
+python3 -B "$C/join.py" "$OUT" "$OUT/report-v2" --candidate "$CANDIDATE"
+python3 -B "$C/join.py" "$OUT" "$OUT/report-v2" --candidate "$CANDIDATE" --verify
 python3 -B -m unittest discover -s "$C"
 python3 -B "$C/check_capture.py" "$OUT"
 ```
 
-`check_capture.py` 复制输入后分别篡改提交、工作树状态、命令、版本、观测、准备记录、清单和报告。重算摘要也不能让重复记录或缺失的辅助检查通过。它还离线将保留的两组事件送回原采集器，核对重新生成的文件。
+`check_capture.py` 复制输入后分别篡改提交、工作树状态、命令、版本、观测、准备记录、清单和报告。重算摘要也不能让重复记录、改名的子测试、缺失的父节点、错配的观测或缺失的辅助检查通过。它还离线将保留的两组事件送回原采集器，核对重新生成的文件。
 
 ## 同一干净快照重采
 
@@ -62,8 +62,8 @@ for group in host creative google alibaba video; do
     esac
 done
 check_revisions
-python3 -B "$C/join.py" "$OUT" "$OUT/report" --candidate "$CANDIDATE"
-python3 -B "$C/join.py" "$OUT" "$OUT/report" --candidate "$CANDIDATE" --verify
+python3 -B "$C/join.py" "$OUT" "$OUT/report-v2" --candidate "$CANDIDATE"
+python3 -B "$C/join.py" "$OUT" "$OUT/report-v2" --candidate "$CANDIDATE" --verify
 ```
 
 五组原生矩阵均启用 `-race -count=1 -tags=sonic`。百炼和创作原脚本只落表格，`record.py` 在原 `report()` 通过后保留测试状态与结构化观测，过滤普通日志，再复算一次核对结果。旧包缺少 `events.jsonl` 需要重采。不能从结果表反造事件。
@@ -80,6 +80,7 @@ python3 -B "$C/join.py" "$OUT" "$OUT/report" --candidate "$CANDIDATE" --verify
 | 合计 | 150 | 191 | 1,528 | 76 |
 
 - `routes.tsv` 保留全部 162 条登记。11 条占位和 1 条内部体验路由保留原因，样本数为 0。方法、模板或来源不同的行分别计数。同一处理器或别名不代表新增独立能力。
+- `实测输入` 取自 LAIAI 夹具。`input-gaps.tsv` 单列 64 条输入差距。图片编辑只测 multipart，JSON 未测。视频创建只测 JSON，multipart 未测。另有 62 条参考输入待确定，本地用 JSON 成功不代表 New API 的请求类型已核实。空白的未测输入列也不能据此解释为完全覆盖。
 - `matrix.tsv` 对每个变体要求 Gin、Caddy 各有成功、无权限、无能力或资源不可用、上游或依赖失败四类。主机组的 `calls` 与厂商组的 `submits/polls/reads` 含义不同，空白表示该组无此列。`setup.tsv` 仅列厂商组显式记录的准备样本。其他辅助请求随场景断言，不另计样本。
 - `dimensions.tsv` 按渠道标签、插件、插件下的模型声明和宿主协议操作逐项列出结构说明与候选名称，均标记未测。候选为空只表示当前盘点规则没有匹配。保留编号、通用驱动回落、订阅渠道和客户端兼容须分开解释。
 - `report.md` 与 `summary.json` 汇总范围、计数和摘要。复算会从 [原始注册](../inventory/README.md) 重建各表，复用各组事件判定与渲染规则，检查完整启动和通过顺序、命令、提交、工作树状态与工具版本。缺失、冲突、错版或样本重复均以非零退出。摘要用于核对文件一致性，无法独立证明采集环境或抵御整套证据被替换。升级参考版本时须重新审核注册摘要、排除项、分组和变体。

@@ -95,7 +95,7 @@ def check_grid(key, variants, cells):
 
 def check_events(name, events):
     """The older per-vendor readers count successes but don't check all event ordering."""
-    running, seen, parents, observations = [], set(), set(), set()
+    running, seen = [], set()
     marker = GROUPS[name][-1]
     for i, event in enumerate(events):
         test, action = event.get("Test", ""), event["Action"]
@@ -113,8 +113,6 @@ def check_events(name, events):
             # The test name may itself contain a slash, e.g. a full request path.
             nested = test.startswith(running[-1] + "/") if running else "/" not in test
             require(test not in seen and nested, f"{name} unexpected run {test}")
-            if running:
-                parents.add(running[-1])
             running.append(test)
             seen.add(test)
         elif action == "pass":
@@ -123,14 +121,13 @@ def check_events(name, events):
         else:
             require(running and running[-1] == test and action == "output" and marker in event.get("Output", ""),
                     f"{name} failed, skipped or unrecognized event")
-            observations.add(test)
             payload = decode(event["Output"].partition(marker)[2])
             require(type(payload.get("http")) is int, f"{name} invalid HTTP status type")
     require(seen and not running and not events[-1].get("Test"), f"{name} incomplete Go events")
     if name == "host":
-        # These two negative controls have run/pass events but no matrix row.
-        controls = {"TestE05HostNative/no-binding-store/" + t for t in ("gateway", "caddy")}
-        require(seen - parents - observations == controls, "host auxiliary checks missing or unexpected")
+        # Only the host suite embeds paths containing slashes in subtest names.
+        # Its fixture plan validates every parent and exact observation owner.
+        return module("host").report(events)
 
 
 def check_local(local):
@@ -194,11 +191,12 @@ def replay(name, root, inventory_info, tools):
     folder = root / name
     raw = (folder / "events.jsonl").read_bytes()
     events = [decode(line) for line in raw.splitlines()]
-    check_events(name, events)
+    host_matrix = check_events(name, events)
     info, entries, *routes = runner.inventory(root / "inventory")
     require(info == inventory_info, "inventory changed during replay")
     if name == "host":
-        files, measured = runner.evidence(entries, runner.report(events), raw)
+        files, measured = runner.evidence(entries, host_matrix, raw,
+                                          archived_routes=(folder / "routes.tsv").read_bytes())
         selector = "^(" + "|".join(runner.TESTS) + ")$"
     else:
         selector = "^" + runner.TEST + "$"
@@ -271,13 +269,37 @@ def join_group(name, files, catalog, proofs, matrix, setup):
 def route_table(catalog, proofs):
     selected = {k for k, row in catalog.items() if row["状态"] != "不参与"}
     require(proofs.keys() == selected, f"unproved references {sorted(selected - proofs.keys())}")
+    host = module("host")
     rows = []
     for key, original in catalog.items():
         row = proofs.get(key, original)
+        observed, missing, state = "", "", "不参与"
+        if key in selected:
+            if row["分组"] == "host":
+                observed = host.fixture_input(row["方法"], row["公开路径"])
+            else:
+                observed = row["实测输入"]
+            require(observed and row.get("实测输入", observed) == observed, f"invalid fixture input on {key}")
+            if original["输入"] == "待逐个解码确认":
+                state = "参考输入待确定"
+            else:
+                advertised = set(original["输入"].split("|"))
+                require(observed in advertised, f"unexpected input type on {key}")
+                missing = "|".join(sorted(advertised - {observed}))
+                state = "部分输入未测" if missing else "夹具输入匹配"
         rows.append({**{k: row[k] for k in original}, "分组": row.get("分组", ""),
                      "操作": row.get("操作", ""), "实测路径": row.get("实测路径", ""),
-                     "实测输入": row.get("实测输入", ""), "样本数": row.get("样本数", 0)})
+                     "实测输入": observed, "未测输入": missing, "输入核对": state, "样本数": row.get("样本数", 0)})
     return rows
+
+
+def input_gaps(rows):
+    fields = ("来源", "方法", "公开路径", "输入", "实测输入", "未测输入", "输入核对")
+    gaps = [{k: row[k] for k in fields} for row in rows
+            if row["输入核对"] in {"部分输入未测", "参考输入待确定"}]
+    missing = [dict(source=r["来源"], method=r["方法"], path=r["公开路径"], input=r["未测输入"])
+               for r in gaps if r["未测输入"]]
+    return gaps, dict(reference_unknown=len(gaps) - len(missing), untested=missing)
 
 
 def dimensions(raw):
@@ -327,6 +349,11 @@ def report(summary):
         "",
         "## 仍需独立验证",
         "",
+        "本地 `POST /v1/images/edits` 只测了 multipart，JSON 未测。"
+        "`POST /v1/videos` 只测了 JSON，multipart 未测。"
+        f"另有 {summary['input_coverage']['reference_unknown']} 条[参考输入待确定](input-gaps.tsv)。"
+        "夹具的输入类型不能证明参考端支持相同格式。",
+        "",
         f"[结构差异账](dimensions.tsv) 保留 60 个渠道标签，其中 {summary['unmapped_drivers']} 个无候选名称"
         "（含保留编号和特殊类型）。17 个插件包含 6 个请求处理插件。"
         f"121 条模型声明涉及 {summary['model_names']} 个模型名。另列 66 条插件宿主协议操作。以上均未逐项验收。",
@@ -353,6 +380,7 @@ def build(root, candidate):
         groups[name] = join_group(name, files, catalog, proofs, matrix, setup)
 
     rows = route_table(catalog, proofs)
+    unresolved, coverage = input_gaps(rows)
     gaps, counts = dimensions(raw)
     summary = dict(scope="laiai-synthetic-loopback", candidate=candidate, reference=PIN, dirty=False,
                    newapi_replay=False, real_vendor=False, production=False, parity="未判定",
@@ -361,9 +389,9 @@ def build(root, candidate):
                    transports=Counter(r["transport"] for r in matrix), outcomes=Counter(r["case"] for r in matrix),
                    untested=counts, model_names=len({r["模型"] for r in read_table(raw["models.tsv"])}),
                    unmapped_drivers=sum(not r["本地候选"] for r in read_table(raw["drivers.tsv"])),
-                   inputs=inputs, **tools)
+                   inputs=inputs, input_coverage=coverage, **tools)
     files = {"routes.tsv": tsv(rows), "matrix.tsv": tsv(matrix), "setup.tsv": tsv(setup),
-             "dimensions.tsv": tsv(gaps), "report.md": report(summary)}
+             "input-gaps.tsv": tsv(unresolved), "dimensions.tsv": tsv(gaps), "report.md": report(summary)}
     summary["files"] = {k: digest(v) for k, v in files.items()}
     files["summary.json"] = json_bytes(summary)
     return files
