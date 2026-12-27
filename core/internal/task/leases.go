@@ -169,6 +169,11 @@ func (s *Service) pollLeased(parent context.Context, t *Task) {
 		}
 		reason = "artifact_pending"
 	case StatusFailed:
+		if t.Provider == xaiProvider {
+			t.terminalReason = result.FailReason
+			s.settleTerminalRelease(t, StatusFailed, result.FailReason, true, 502, result)
+			return
+		}
 		s.settleFailure(t, result.FailReason, true)
 		return
 	case StatusCancelled:
@@ -305,6 +310,9 @@ func (s *Service) finishPoll(ctx context.Context, t *Task, result QueryResult, a
 	delay := pollDelay(r, after)
 	return s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		updates := map[string]any{"poll_attempts": gorm.Expr("poll_attempts+1")}
+		if t.Provider == xaiProvider && result.VendorProgress > 0 && result.VendorProgress < 100 {
+			updates["progress"] = gorm.Expr("GREATEST(progress,?)", result.VendorProgress)
+		}
 		if running {
 			updates["status"] = StatusRunning
 			updates["started_at"] = gorm.Expr("clock_timestamp()")

@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/task"
 )
 
 func (v vendorIngress) registerVideoV1() {
@@ -40,4 +41,19 @@ func (v vendorIngress) videoGet() gin.HandlerFunc {
 		}
 		fallback(c)
 	}
+}
+
+func (v vendorIngress) xaiAlias(next gin.HandlerFunc) gin.HandlerFunc {
+	if v.enabled["xai"] {
+		return task.XAIVideoAliases(next)
+	}
+	return next
+}
+
+func (v vendorIngress) registerXAI() {
+	providers := []string{"xai_video"}
+	for _, op := range []string{"generations", "edits", "extensions"} {
+		v.task("POST", "/v1/videos/"+op, "xai", providers, "/xai", v.ts.HandleXAICreate)
+	}
+	v.task("GET", "/v1/videos/:id", "xai", providers, "/xai", v.ts.HandleGet)
 }

@@ -21,7 +21,7 @@ func ParseVendorIngress(raw string) (VendorIngress, error) {
 	for _, entry := range strings.Split(raw, ",") {
 		family := strings.TrimSpace(entry)
 		switch family {
-		case "doubao", "vidu", "hailuo", "kling", "alibaba", "jimeng":
+		case "doubao", "vidu", "hailuo", "kling", "alibaba", "jimeng", "xai":
 			enabled[family] = true
 		default:
 			return nil, fmt.Errorf("unknown vendor ingress %q", family)
@@ -71,6 +71,7 @@ func (v vendorIngress) model(method, path, family string, providers []string, pr
 
 func (v vendorIngress) register() {
 	v.registerVideoV1()
+	v.registerXAI()
 	for _, prefix := range []string{"", "/jimeng"} {
 		for _, action := range []string{"submit_task_v2", "get_result_v2"} {
 			v.task("POST", "/api/common/v3/"+action, "jimeng", []string{"jimeng_video", "jimeng_gateway"}, prefix, v.ts.HandleJimengNative)

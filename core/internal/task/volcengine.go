@@ -29,6 +29,8 @@ type Adaptor interface {
 }
 
 type QueryResult struct {
+	VendorProgress    int
+	VendorCostTicks   int64 // Optional provider evidence. Never converted to tenant credit.
 	UnknownStatusHash string
 	ProviderCancelled bool
 	Artifacts         []Artifact
@@ -82,6 +84,7 @@ type ContentStreamer interface {
 //
 // 计费：任务按 usage（如视频 token / 时长）结算，复用 model_prices 定价 + hold→capture→overage。
 var taskAdaptors = map[string]Adaptor{
+	xaiProvider:  xaiVideoTask{},
 	"volcengine": volcengineTask{},
 	"modelark":   volcengineTask{},
 	"atp_video":  volcengineTask{},

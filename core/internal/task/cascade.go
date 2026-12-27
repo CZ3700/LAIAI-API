@@ -56,6 +56,7 @@ type cascadeTaskMeta struct {
 
 // taskRequestMeta 封装 tasks.request_meta_json 的完整内部状态（向后兼容旧平铺 KV 字段）。
 type taskRequestMeta struct {
+	VendorCostTicks       int64            `json:"vendor_cost_ticks,omitempty"`
 	BillingVersion        int              `json:"billing_snapshot_version,omitempty"`
 	CreatedWithKey        bool             `json:"created_with_key,omitempty"`
 	RequestHash           string           `json:"request_hash,omitempty"`
@@ -220,6 +221,10 @@ func encodeRequestMetaFullWithCallback(
 func mergeQueryResultMeta(raw string, res QueryResult) string {
 	meta := parseTaskRequestMeta(raw)
 	changed := false
+	if res.VendorCostTicks > 0 && meta.VendorCostTicks != res.VendorCostTicks {
+		meta.VendorCostTicks = res.VendorCostTicks
+		changed = true
+	}
 	if s := strings.TrimSpace(res.LastFrameURL); s != "" && meta.LastFrameURL != s {
 		meta.LastFrameURL = s
 		changed = true

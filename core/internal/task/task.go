@@ -399,6 +399,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if err != nil {
 		return nil, err
 	}
+	if _, xai := ad.(xaiVideoTask); xai && (bRule != nil || price == nil || !price.PerCallUSD.IsPositive()) {
+		return nil, errUnsupportedAction
+	}
 	if err := planNativeProtocol(&rawIn, ad, ch.Provider, resolveTaskUpstreamModel(ch, binding, in.Model), policy); err != nil {
 		return nil, err
 	}
@@ -1692,6 +1695,9 @@ func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, up
 		finishedAt = now
 		query := tx.Model(&Task{}).Where("id = ? AND status IN ?", t.ID, []string{StatusQueued, StatusRunning})
 		updates := map[string]any{"status": targetStatus, "fail_reason": reason, "finished_at": now}
+		if t.Provider == xaiProvider && result.VendorCostTicks > 0 {
+			updates["request_meta_json"] = mergeQueryResultMeta(t.RequestMetaJSON, result)
+		}
 		if t.terminalReason == submitRejected {
 			query = query.Where("upstream_task_id=''")
 			if r == nil {

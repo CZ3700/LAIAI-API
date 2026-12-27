@@ -75,6 +75,8 @@ var providerProfiles = map[string]providerProfile{
 
 	// —— OpenAI 兼容（西方系）——
 	"deepseek":   {DisplayName: "DeepSeek", DefaultBaseURL: "https://api.deepseek.com/v1", Adapter: "openai"},
+	"xai_video": {DisplayName: "xAI Grok 视频", DefaultBaseURL: "https://api.grok.com/v1", Adapter: "xai_video", TaskOnly: true,
+		Notes: "视频异步任务专用，仅显式授权的生成、编辑和延长"},
 	"xai":        {DisplayName: "xAI Grok", DefaultBaseURL: "https://api.x.ai/v1", Adapter: "openai"},
 	"mistral":    {DisplayName: "Mistral", DefaultBaseURL: "https://api.mistral.ai/v1", Adapter: "openai"},
 	"groq":       {DisplayName: "Groq", DefaultBaseURL: "https://api.groq.com/openai/v1", Adapter: "openai"},

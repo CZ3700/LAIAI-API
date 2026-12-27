@@ -180,6 +180,10 @@ func (s *Service) handleVideo(c *gin.Context, action string) {
 		}
 		return
 	}
+	if req.xaiNative {
+		s.submitXAI(c, key, req.RawBody)
+		return
+	}
 	req.Model = strings.TrimSpace(req.Model)
 	if !s.gateVideoCreate(c, key, req.Model) {
 		return
@@ -247,6 +251,9 @@ func needsVideoCapability(in SubmitInput) bool {
 }
 
 func (s *Service) prepareVideoAction(ctx context.Context, p mediaPolicy, in *SubmitInput, ch *relay.Channel, actualModel string, ad Adaptor) error {
+	if _, ok := ad.(xaiVideoTask); ok {
+		return planXAI(ctx, p, in, ch, actualModel)
+	}
 	if !needsVideoCapability(*in) {
 		return nil
 	}

@@ -23,6 +23,7 @@ import (
 // 与 relay 同款 API Key 认证；org 隔离在 Get 的查询谓词强制。
 
 type createReq struct {
+	xaiNative bool
 	Model   string         `json:"model" binding:"required"`
 	Content []any          `json:"content" binding:"required"`
 	RawBody map[string]any `json:"-"`
@@ -46,6 +47,9 @@ func bindVideoJSON(c *gin.Context, modelHint string, strictModel bool) (*createR
 	all, err := readJSONBodyMap(c)
 	if err != nil {
 		return nil, err
+	}
+	if xaiAliasBody(c, all) {
+		return &createReq{xaiNative: true, RawBody: all}, nil
 	}
 	rawCopy := maps.Clone(all)
 	seenModel := false
@@ -182,6 +186,10 @@ func (s *Service) HandleGet(c *gin.Context) {
 	t, err := s.getForKey(c.Request.Context(), key, c.Param("id"), true)
 	if err != nil {
 		taskLookupError(c, err)
+		return
+	}
+	if relay.VendorFamily(c.Request.Context()) == "xai" || c.GetBool(xaiAlias) && t.Provider == xaiProvider {
+		xaiTaskView(c, t)
 		return
 	}
 	writeOpenAITask(c, http.StatusOK, t)
