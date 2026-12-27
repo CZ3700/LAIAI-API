@@ -205,6 +205,9 @@ func (s *Service) deliverCustomer(ctx context.Context, item *taskDelivery) (stri
 	if err := relay.ValidateAdvancedUpstreamURL(target, relay.AllowPrivateFromDB(s.DB)); err != nil {
 		return "review", "blocked_address", 0
 	}
+	if err := s.loadCustomerView(ctx, &t, nil); err != nil {
+		return scheduleRetry(item.Attempt, "store", 0)
+	}
 	meta := parseTaskRequestMeta(t.RequestMetaJSON)
 	payload, err := json.Marshal(buildClientCallbackPayload(&t, meta))
 	if err != nil {

@@ -102,8 +102,15 @@ func (t *Task) attachRun(r *taskRun) {
 	}
 }
 
+func (t *Task) restoreLegacyPhase() {
+	if t.UpstreamTaskID == "" && (t.Status == StatusQueued || t.Status == StatusRunning) && parseTaskRequestMeta(t.RequestMetaJSON).AwaitingCallbackBind {
+		t.Phase, t.ReasonCode = phaseConfirming, "acceptance_unknown"
+	}
+}
+
 func (s *Service) loadRun(ctx context.Context, t *Task) error {
 	if t.WorkflowVersion != 2 {
+		t.restoreLegacyPhase()
 		return nil
 	}
 	var r taskRun
@@ -127,6 +134,9 @@ func (s *Service) readSubmission(ctx context.Context, r *taskRun) (*Task, error)
 	}
 	if t.ReasonCode == "upstream_conflict" {
 		return nil, errRemoteConflict
+	}
+	if err := s.loadCustomerView(ctx, &t, nil); err != nil {
+		return nil, err
 	}
 	return &t, nil
 }
@@ -805,7 +815,7 @@ func (s *Service) unknownLegacyCreate(t *Task, transportErr, parseErr error) (*T
 	}
 	s.markAwaitingCallbackBind(t, reason)
 	if t.UpstreamTaskID == "" {
-		t.Phase, t.ReasonCode = phaseConfirming, reason
+		t.Phase, t.ReasonCode = phaseConfirming, "acceptance_unknown"
 	}
 	return t, nil
 }

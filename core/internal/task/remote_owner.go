@@ -169,6 +169,9 @@ func (s *Service) duplicateTask(t *Task, id string, marked bool, cause error) *T
 	if request := hash(t); request == "" || request != hash(owner) {
 		return nil
 	}
+	if err := s.loadCustomerView(context.Background(), owner, nil); err != nil {
+		return nil
+	}
 	return owner
 }
 
