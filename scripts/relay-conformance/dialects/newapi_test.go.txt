@@ -1,0 +1,67 @@
+package router
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+)
+
+// Only synthesize the token server for the dummy pair. The oracle never
+// forwards an OAuth request. The network sandbox also denies public egress.
+type dialectTransport struct {
+	origin string
+	next   http.RoundTripper
+}
+
+func (d dialectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	u := req.URL
+	if u.Scheme == "http" && "http://"+u.Host == d.origin {
+		return d.next.RoundTrip(req)
+	}
+	q := u.Query()
+	if req.Method != "POST" || u.Scheme != "https" || u.Host != "aip.baidubce.com" || u.Path != "/oauth/2.0/token" ||
+		q.Get("grant_type") != "client_credentials" || q.Get("client_id") != "local" || q.Get("client_secret") != "demo" {
+		return nil, fmt.Errorf("unexpected fixture destination")
+	}
+	return &http.Response{Request: req, Status: "200 OK", StatusCode: 200,
+		Header: http.Header{"Content-Type": []string{"application/json"}},
+		Body:   io.NopCloser(strings.NewReader(`{"access_token":"local-test-ticket","expires_in":7200}`))}, nil
+}
+func dialInstall(t *testing.T, origin string) (string, string, map[int]bool, func()) {
+	h := newRelayHarness(t)
+	client := service.GetHttpClient()
+	original := client.Transport
+	next := original
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	client.Transport = dialectTransport{origin, next}
+	t.Cleanup(func() { client.Transport = original })
+	rates := map[string]float64{}
+	status := map[int]bool{}
+	for _, p := range dialects {
+		row := h.newChannel(p.Number, p.fakeKey())
+		row.Name = p.Model
+		row.Models = p.Model
+		row.BaseURL = &origin
+		if row.Insert() != nil {
+			t.Fatalf("channel failed %d", p.Number)
+		}
+		rates[p.Model] = 1
+		rates[p.Model+"-unrouted"] = 1
+		status[p.Number] = true
+	}
+	data, err := json.Marshal(rates)
+	if err != nil || ratio_setting.UpdateModelRatioByJSONString(string(data)) != nil {
+		t.Fatal("rates failed")
+	}
+	model.InitChannelCache()
+	return h.gateway.URL, relayTestToken, status, func() { h.waitIdle(t) }
+}

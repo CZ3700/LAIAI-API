@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
@@ -70,6 +71,7 @@ func TestQueryLogExportAllRowsSameFiltersAndExactUsage(t *testing.T) {
 }
 
 func TestQueryLogExportBoundaryNeverReturnsTruncatedResult(t *testing.T) {
+	setupStart := time.Now()
 	db, filter := queryFixture(t)
 	rows := make([]Invocation, 0, QueryExportMaxRows)
 	for i := 0; i < QueryExportMaxRows; i++ {
@@ -78,7 +80,13 @@ func TestQueryLogExportBoundaryNeverReturnsTruncatedResult(t *testing.T) {
 	if err := db.CreateInBatches(&rows, 100).Error; err != nil {
 		t.Fatal(err)
 	}
+	// Seeding 5,000 rows under the race detector can dwarf the read itself.
+	// Record only counts, durations and error categories, never SQL or rows.
+	readStart := time.Now()
 	result, err := QueryLogExport(context.Background(), db, OrganizationQueryScope(3), filter)
+	t.Logf("export boundary setup_us=%d read_us=%d items=%d count=%d deadline=%t unavailable=%t",
+		readStart.Sub(setupStart).Microseconds(), time.Since(readStart).Microseconds(),
+		len(result.Items), result.Totals.RecordCount, errors.Is(err, context.DeadlineExceeded), errors.Is(err, ErrQueryUnavailable))
 	if err != nil || len(result.Items) != 5000 || result.Totals.RecordCount != 5000 {
 		t.Fatalf("5000-row boundary: count=%d err=%v", len(result.Items), err)
 	}
@@ -93,7 +101,11 @@ func TestQueryLogExportBoundaryNeverReturnsTruncatedResult(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	readStart = time.Now()
 	result, err = QueryLogExport(context.Background(), db, OrganizationQueryScope(3), filter)
+	t.Logf("export overflow read_us=%d items=%d row_queries=%d limit=%t deadline=%t",
+		time.Since(readStart).Microseconds(), len(result.Items), rowQueries,
+		errors.Is(err, ErrQueryExportLimit), errors.Is(err, context.DeadlineExceeded))
 	if !errors.Is(err, ErrQueryExportLimit) || !reflect.DeepEqual(result, QueryResult{}) || rowQueries != 0 {
 		t.Fatalf("overflow must not fetch/return partial rows: err=%v queries=%d", err, rowQueries)
 	}

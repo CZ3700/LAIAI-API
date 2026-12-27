@@ -38,6 +38,24 @@ go tool pprof -top -sample_index=alloc_space "$out/formal/relay.test" "$out/form
 - `BenchmarkE10Paired` 每轮交替先后顺序采集 4096 对延迟，计入构造、上传引用、完整读取、关闭和缓冲区释放。原始 `pairs-*.json` 每份两个纳秒数组，依次为旧拼接、当前实现。脚本核对每轮 Go 报告的 P95，再分别合并 40960 个原始样本，取升序第 `ceil(0.95 × N)` 个，当前值不得高于旧值。
 - 缺组、缺轮、跳过、错误、原始值不符均不能通过。`FAIL` 或证据异常返回非零。正式结果以 `summary.json` 和退出状态共同为准，采集期间不要并发运行其他基准。
 
+## 两版 Chat 的 PostgreSQL 调用
+
+`statements.py` 用同一份[查询观察代码](statements_test.go.txt)逐一构建原版与候选。它启动两个独立的临时数据库，按版本执行迁移并复核临时 schema。Go 1.26.10 使用离线缓存。只允许回环测试与临时 PostgreSQL Unix 套接字。macOS 用测试沙箱，Linux 必须在只有回环网络的命名空间执行。输出文件须尚未创建。
+
+```sh
+P=scripts/relay-conformance/profile
+args=(--candidate "$CANDIDATE" --laiai-base "$BASE" --out "$OUTPUT_JSON")
+python3 -I -B "$P/statements.py" "${args[@]}" --pg-bin "$PG_BIN"
+python3 -I -B "$P/statements.py" "${args[@]}" --verify
+python3 -B -m unittest discover -s "$P"
+```
+
+请求按 JSON 和 SSE 交替执行。两版各预热四次、测量 32 对，每次标准用量 1,000 输入和 500 输出。检查模拟上游只收到一次、内容完整、每个请求只有一次捕获、账本和日志相等、无残留冻结、记录无丢弃。使用真实 Gin 处理器与本机 HTTP 模拟上游，不包含 Caddy、Redis、生产连接池流量和客户端网络时间。
+
+`synchronous` 给出每次请求的 pgx 查询事件数，三个数依次为最小值、中位数和最大值。以模拟上游读到请求、准备回写为分界。`before` 是此前的同步调用，`after` 是此后至处理器结束的同步调用。`detached` 是调用栈不在处理器内的事件，可能包括并发辅助工作、日志写入、预热和排空，不能全算进用户等待。提交和回滚按实际 pgx 查询事件计入。`sites` 只记录代码位置、固定操作类别、计数和耗时，不保留 SQL、绑定参数、请求内容和错误原文。
+
+本项统计驱动查询事件，不含连接建立、隐式准备和所有网络包。记录调用栈本身也有成本。用它定位额外读取和事务，不能拿两组微秒数比较产品速度。
+
 ## R14 单次派发分段诊断
 
 已完成的 [三方对照](../replay/README.md) 窗口可以离线拆分。传入有 `registration.json` 和 `gate.json` 的目录。对分档实验逐个子目录运行，首轮与预登记复测分别保留。

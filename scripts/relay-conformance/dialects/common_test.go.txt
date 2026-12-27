@@ -1,0 +1,381 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// Deliberately separate these old wire shapes from the same vendor's current
+// OpenAI compatible or Gemini channel. No live account belongs in this probe.
+type dialectProfile struct {
+	Number                int
+	Provider, Model, Path string
+}
+
+var dialects = []dialectProfile{
+	{11, "palm", "PaLM-2", "/v1beta2/models/chat-bison-001:generateMessage"},
+	{15, "baidu", "ERNIE-3.5-8K", "/rpc/2.0/ai_custom/v1/wenxinworkshop/chat/completions"},
+	{16, "zhipu", "chatglm_std", "/api/paas/v3/model-api/chatglm_std/invoke"},
+}
+var scenarios = []string{"json", "history", "stream", "unauthorized", "unrouted", "reject", "malformed"}
+
+type observation struct {
+	Number                 int    `json:"driver"`
+	Scenario               string `json:"scenario"`
+	Registered             bool   `json:"registered"`
+	HTTP                   int    `json:"http"`
+	Sends                  int    `json:"sends"`
+	Path, Body, Credential bool
+	Text, Terminal         bool
+}
+
+type dialectOrigin struct {
+	sync.Mutex
+	obs     observation
+	profile dialectProfile
+}
+
+const answer = "海风"
+const baiduMockToken = "local-test-ticket"
+
+func (p dialectProfile) path(stream bool) string {
+	if p.Number == 16 && stream {
+		return strings.TrimSuffix(p.Path, "invoke") + "sse-invoke"
+	}
+	return p.Path
+}
+
+type turn struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+func dialog(history bool) []turn {
+	turns := []turn{{"user", "weather"}}
+	if history {
+		turns = append(turns, turn{"assistant", "cloudy"}, turn{"user", "and tomorrow?"})
+	}
+	return turns
+}
+
+func (p dialectProfile) validBody(raw []byte, scenario string) bool {
+	var v struct {
+		Messages []turn          `json:"messages"`
+		Prompt   json.RawMessage `json:"prompt"`
+		Stream   bool            `json:"stream"`
+	}
+	if json.Unmarshal(raw, &v) != nil {
+		return false
+	}
+	want := dialog(scenario == "history")
+	var got []turn
+	switch p.Number {
+	case 11:
+		var prompt struct {
+			Messages []struct{ Author, Content string }
+		}
+		if json.Unmarshal(v.Prompt, &prompt) != nil || len(prompt.Messages) != len(want) {
+			return false
+		}
+		for i, msg := range prompt.Messages {
+			if msg.Author == "" || msg.Content != want[i].Content {
+				return false
+			}
+			if (msg.Author == prompt.Messages[0].Author) != (want[i].Role == want[0].Role) {
+				return false
+			}
+		}
+		return true
+	case 15:
+		if v.Stream != (scenario == "stream") {
+			return false
+		}
+		got = v.Messages
+	case 16:
+		if json.Unmarshal(v.Prompt, &got) != nil {
+			return false
+		}
+	}
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range want {
+		if want[i] != got[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (p dialectProfile) auth(r *http.Request) bool {
+	switch p.Number {
+	case 11:
+		return r.Header.Get("x-goog-api-key") == "local-palm"
+	case 15:
+		return r.URL.Query().Get("access_token") == baiduMockToken
+	case 16:
+		return zhipuAuthShape(r.Header.Get("Authorization"))
+	}
+	return false
+}
+
+func zhipuAuthShape(header string) bool {
+	parts := strings.Split(header, ".")
+	return len(parts) == 3 && !strings.ContainsAny(header, " \t") && parts[0] != "" && parts[1] != "" && parts[2] != ""
+}
+func (p dialectProfile) reply(w http.ResponseWriter, stream bool) {
+	if stream && p.Number != 11 {
+		w.Header().Set("Content-Type", "text/event-stream")
+	}
+	switch p.Number {
+	case 11:
+		io.WriteString(w, `{"candidates":[{"author":"1","content":"海风"}]}`)
+	case 15:
+		const content = `{"id":"local-answer","object":"chat.completion","created":123,"sentence_id":0,"is_end":true,"result":"海风","usage":{"prompt_tokens":12,"completion_tokens":2,"total_tokens":14}}`
+		if stream {
+			fmt.Fprintf(w, "data: %s\n\n", content)
+		} else {
+			io.WriteString(w, content)
+		}
+	case 16:
+		if stream {
+			io.WriteString(w, "event: add\ndata:海风\n\nevent: finish\nmeta:"+`{"task_id":"test-job","task_status":"SUCCESS","usage":{"prompt_tokens":12,"completion_tokens":2,"total_tokens":14}}`+"\n\n")
+		} else {
+			io.WriteString(w, `{"code":200,"success":true,"data":{"task_id":"test-job","task_status":"SUCCESS","choices":[{"role":"assistant","content":"海风"}],"usage":{"prompt_tokens":12,"completion_tokens":2,"total_tokens":14}}}`)
+		}
+	}
+}
+
+func (o *dialectOrigin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 65537))
+	o.Lock()
+	defer o.Unlock()
+	row, p := &o.obs, o.profile
+	row.Sends++
+	stream := row.Scenario == "stream"
+	row.Path = r.Method == "POST" && r.URL.Path == p.path(stream)
+	row.Credential = p.auth(r)
+	row.Body = err == nil && len(raw) <= 65536 && p.validBody(raw, row.Scenario)
+	w.Header().Set("Content-Type", "application/json")
+	if !row.Path || !row.Body || !row.Credential || row.Scenario == "reject" ||
+		row.Scenario == "unauthorized" || row.Scenario == "unrouted" {
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `{"error":{"message":"unsupported synthetic request","type":"invalid_request_error","code":"bad_request"}}`)
+		return
+	}
+	if row.Scenario == "malformed" {
+		io.WriteString(w, `{"unfinished":`)
+		return
+	}
+	p.reply(w, stream)
+}
+
+func (p dialectProfile) fakeKey() string {
+	switch p.Number {
+	case 11:
+		return "local-palm"
+	case 15:
+		return "local|demo"
+	case 16:
+		return "unit.demo"
+	}
+	panic("unknown fixture")
+}
+
+func (r *observation) decode(data []byte, stream bool) {
+	type choice struct {
+		Index          *int `json:"index"`
+		Message, Delta turn
+		Finish         string `json:"finish_reason"`
+	}
+	var text strings.Builder
+	var finished, done bool
+	decode := func(b []byte) bool {
+		var frame struct {
+			Choices []choice
+			Error   json.RawMessage
+		}
+		if done || json.Unmarshal(b, &frame) != nil || len(frame.Error) > 0 {
+			return false
+		}
+		if stream && len(frame.Choices) == 0 && finished {
+			return true
+		}
+		if len(frame.Choices) != 1 || frame.Choices[0].Index == nil || *frame.Choices[0].Index != 0 || finished {
+			return false
+		}
+		c := frame.Choices[0]
+		if stream {
+			if c.Delta.Role != "" && c.Delta.Role != "assistant" {
+				return false
+			}
+			text.WriteString(c.Delta.Content)
+		} else if c.Message.Role == "assistant" {
+			text.WriteString(c.Message.Content)
+		}
+		finished = c.Finish == "stop"
+		return c.Finish == "" || finished
+	}
+	if !stream {
+		if !decode(data) {
+			return
+		}
+	} else {
+		sc := bufio.NewScanner(bytes.NewReader(data))
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" || strings.HasPrefix(line, ":") {
+				continue
+			}
+			if !strings.HasPrefix(line, "data:") || done {
+				return
+			}
+			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if payload == "[DONE]" {
+				done = true
+				continue
+			}
+			if !decode([]byte(payload)) {
+				return
+			}
+		}
+		if sc.Err() != nil {
+			return
+		}
+	}
+	r.Text = text.String() == answer
+	r.Terminal = finished && (!stream || done)
+}
+
+// Positive and negative controls for the origin independent of both gateways.
+func TestDialectControls(t *testing.T) {
+	for _, p := range dialects {
+		for _, name := range scenarios {
+			stream := name == "stream"
+			turns := dialog(name == "history")
+			input := map[string]any{"messages": turns, "stream": stream}
+			switch p.Number {
+			case 11:
+				var messages []map[string]string
+				for i, m := range turns {
+					messages = append(messages, map[string]string{"author": fmt.Sprint(i % 2), "content": m.Content})
+				}
+				input = map[string]any{"prompt": map[string]any{"messages": messages}}
+			case 16:
+				input = map[string]any{"prompt": turns}
+			}
+			data, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, p.path(stream), bytes.NewReader(data))
+			switch p.Number {
+			case 11:
+				req.Header.Set("x-goog-api-key", p.fakeKey())
+			case 15:
+				req.URL.RawQuery = "access_token=" + baiduMockToken
+			case 16:
+				req.Header.Set("Authorization", "example.unit.only")
+			}
+			origin := &dialectOrigin{profile: p, obs: observation{Scenario: name}}
+			w := httptest.NewRecorder()
+			origin.ServeHTTP(w, req)
+			expect := 200
+			if name == "reject" || name == "unauthorized" || name == "unrouted" {
+				expect = 400
+			}
+			if !origin.obs.Path || !origin.obs.Body || !origin.obs.Credential || w.Code != expect || w.Body.Len() == 0 {
+				t.Fatalf("direct control failed %d/%s", p.Number, name)
+			}
+			if name == "malformed" && json.Valid(w.Body.Bytes()) {
+				t.Fatal("expected invalid response")
+			}
+			if p.validBody([]byte(`{"messages":[]}`), name) {
+				t.Fatal("accepted missing history")
+			}
+		}
+	}
+	good := `data: {"choices":[{"index":0,"delta":{"content":"海风"},"finish_reason":"stop"}]}` + "\n\n"
+	done := "data: [DONE]\n\n"
+	for _, test := range []struct {
+		input string
+		ok    bool
+	}{{good + done, true}, {good, false}, {good + done + done, false}, {done + good, false}, {good + good + done, false}} {
+		var obs observation
+		obs.decode([]byte(test.input), true)
+		if (obs.Text && obs.Terminal) != test.ok {
+			t.Fatal("invalid stream oracle")
+		}
+	}
+}
+
+func TestLegacyDialect(t *testing.T) {
+	origin := &dialectOrigin{}
+	mock := httptest.NewServer(origin)
+	defer mock.Close()
+	base, key, registered, stop := dialInstall(t, mock.URL)
+	defer stop()
+	tr := &http.Transport{DisableCompression: true}
+	defer tr.CloseIdleConnections()
+	client := http.Client{Transport: tr, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var rows []observation
+	for _, p := range dialects {
+		for _, name := range scenarios {
+			row := observation{Number: p.Number, Scenario: name, Registered: registered[p.Number]}
+			origin.Lock()
+			origin.profile = p
+			origin.obs = row
+			origin.Unlock()
+			stream := name == "stream"
+			model := p.Model
+			if name == "unrouted" {
+				model += "-unrouted"
+			}
+			body, err := json.Marshal(map[string]any{"model": model, "messages": dialog(name == "history"), "stream": stream})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, err := http.NewRequestWithContext(t.Context(), "POST", base+"/v1/chat/completions", bytes.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			if name != "unauthorized" {
+				req.Header.Set("Authorization", "Bearer "+key)
+			}
+			res, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("transport failure %d/%s", p.Number, name)
+			}
+			data, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+			res.Body.Close()
+			if err != nil || len(data) >= 1<<20 {
+				t.Fatalf("read failure %d/%s", p.Number, name)
+			}
+			origin.Lock()
+			row = origin.obs
+			origin.Unlock()
+			row.HTTP = res.StatusCode
+			media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
+			if row.HTTP == 200 && ((stream && media == "text/event-stream") || (!stream && media == "application/json")) {
+				row.decode(data, stream)
+			}
+			rows = append(rows, row)
+		}
+	}
+	data, err := json.Marshal(rows)
+	if err != nil || os.WriteFile("observed.json", data, 0600) != nil {
+		t.Fatal("capture failed")
+	}
+}
