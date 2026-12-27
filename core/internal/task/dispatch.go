@@ -271,11 +271,13 @@ func (s *Service) queryLegacy(ctx context.Context, t *Task, ad Adaptor, ch *rela
 	if err != nil {
 		return QueryResult{}, errPinnedCredential
 	}
-	if _, enhancer := ad.(volcMediaEnhanceTask); enhancer {
-		cm := parseTaskRequestMeta(t.RequestMetaJSON).Cascade
-		if cm != nil && cm.Stage == 2 && cm.S2RouteEnc != "" && !s.matchesSnapshot(cm.S2RouteEnc, ch, credential) {
+	cm := parseTaskRequestMeta(t.RequestMetaJSON).Cascade
+	if _, enhancer := ad.(volcMediaEnhanceTask); enhancer && cm != nil && cm.Stage == 2 {
+		if cm.S2RouteEnc != "" && !s.matchesSnapshot(cm.S2RouteEnc, ch, credential) {
 			return QueryResult{}, errPinnedCredential
 		}
+	} else if !s.matchesTaskAccount(ctx, t, ch, selected, credential) {
+		return QueryResult{}, errPinnedCredential
 	}
 	req, err := buildTaskQueryRequest(ctx, ad, ch, fwd, credential, remote)
 	if err != nil {
@@ -299,11 +301,7 @@ func (s *Service) queryLegacy(ctx context.Context, t *Task, ad Adaptor, ch *rela
 	return result, err
 }
 func (s *Service) fetchArtifactURL(ctx context.Context, t *Task, ch *relay.Channel, fetcher ResultFetcher, ref string) (string, error) {
-	id, enc, ok := s.credentialForContinuation(ctx, ch, t.OrgID, t.CredentialID, t.dispatchModel())
-	if !ok || t.CredentialID != 0 && id != t.CredentialID {
-		return "", errPinnedCredential
-	}
-	key, err := s.Keyring.Decrypt(enc)
+	id, key, enc, err := s.taskCredential(ctx, t, ch)
 	if err != nil {
 		return "", errPinnedCredential
 	}

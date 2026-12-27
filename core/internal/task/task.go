@@ -455,6 +455,12 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		return nil, fmt.Errorf("task: channel credential: %w", err)
 	}
 
+	// 引用的上游任务号只在原账号有效。对实际选中并解密的凭证做最后一次匹配，
+	// 包括同 ID 换密钥或改网关的情况，避免在不匹配时上传素材或预扣。
+	if in.parent != nil && in.PinChannelID != 0 && !s.matchesTaskAccount(ctx, in.parent, ch, credID, credential) {
+		return nil, errPinnedCredential
+	}
+
 	// 若命中的是级联超分转发规则，先校验分辨率合法性与配额限制，分离「客户端目标参数（用于计费/展示）」
 	// 与「一阶段上游提交参数（底稿分辨率）」。
 	var cascadeState *cascadePrepareResult
@@ -559,7 +565,10 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		ChannelConfigID: ch.SelectedConfigID,
 	}
 	if run == nil {
-		t.RequestMetaJSON = pinLegacyIdentity(t.RequestMetaJSON, legacyHash, accountScope(policy, ch, credential))
+		t.RequestMetaJSON, err = s.pinLegacyIdentity(t.RequestMetaJSON, legacyHash, policy, ch, credential)
+		if err != nil {
+			return nil, errUnavailable
+		}
 	}
 	if bRule != nil {
 		if err := s.pinTaskRule(t, binding, bRule); err != nil {
@@ -1102,7 +1111,11 @@ func (s *Service) prepareReplacement(ctx context.Context, key *identity.APIKey, 
 	}
 	next.meta = encodeRequestMetaFullWithCallback(in, next.cascade, previous.ClientCallbackURL, next.sid, auto)
 	if t.WorkflowVersion != 2 {
-		next.meta = pinLegacyIdentity(next.meta, previous.RequestHash, accountScope(policy, ch, next.credential))
+		meta, err := s.pinLegacyIdentity(next.meta, previous.RequestHash, policy, ch, next.credential)
+		if err != nil {
+			return err
+		}
+		next.meta = meta
 	}
 	return nil
 }
@@ -1943,7 +1956,7 @@ func (s *Service) CancelTask(ctx context.Context, orgID uint64, idOrTaskID strin
 	}
 	if mustConfirm || t.UpstreamTaskID != "" && s.Keyring != nil && cancelPath != "" {
 		err := s.sendUpstreamCancel(ctx, t, cancelPath, authType)
-		if errors.Is(err, errRemoteConflict) {
+		if errors.Is(err, errRemoteConflict) || errors.Is(err, errPinnedCredential) {
 			// Preserve pending on reload without overwriting a concurrent
 			// completion or a newer cascade stage.
 			meta := parseTaskRequestMeta(t.RequestMetaJSON)
@@ -1983,16 +1996,12 @@ func (s *Service) sendUpstreamCancel(ctx context.Context, t *Task, cancelPath, a
 		relay.HydrateChannelConfig(s.DB.WithContext(ctx), ch, t.ChannelConfigID)
 	}
 	if !taskTargetMatches(t, ch) || !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
-		return ErrTaskNotCancellable
+		return errPinnedCredential
 	}
 	ch = ch.ForTaskContinuation(t.Model, t.UpstreamModel)
-	credID, enc, ok := s.credentialForContinuation(ctx, ch, t.OrgID, t.CredentialID, t.Model)
-	if !ok || t.CredentialID != 0 && credID != t.CredentialID {
-		return ErrTaskNotCancellable
-	}
-	credential, err := s.Keyring.Decrypt(enc)
+	credID, credential, enc, err := s.taskCredential(ctx, t, ch)
 	if err != nil || s.validateDispatchCredential(ctx, ch, t.OrgID, credID, t.Model, enc) != nil {
-		return ErrTaskNotCancellable
+		return errPinnedCredential
 	}
 	expanded := forward.ExpandUpstreamPath(cancelPath, cmp.Or(t.UpstreamModel, ch.UpstreamModel(t.Model)), t.UpstreamTaskID)
 	parsedURL, err := forward.JoinUpstreamURL(ch.BaseURL, expanded)

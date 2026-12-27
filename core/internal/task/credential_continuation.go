@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 
 	"github.com/laiai/laiai-next/core/internal/relay"
@@ -51,6 +52,48 @@ func taskTargetMatches(t *Task, ch *relay.Channel) bool {
 	return t != nil && ch != nil && t.ChannelID == ch.ID && t.ChannelConfigID == ch.SelectedConfigID && t.Provider == ch.Provider
 }
 
+// An ID may be reused after an in-place credential or endpoint edit. Check
+// the material selected for this actual request as well as the database IDs.
+func (s *Service) matchesTaskAccount(ctx context.Context, t *Task, ch *relay.Channel, id uint64, credential string) bool {
+	if !taskTargetMatches(t, ch) || credential == "" || s.Keyring == nil || t.CredentialID != 0 && id != t.CredentialID {
+		return false
+	}
+	if t.WorkflowVersion == 2 {
+		return t.run != nil && s.matchesSnapshot(t.run.RouteEnc, ch, credential)
+	}
+	var m taskRequestMeta
+	if t.RequestMetaJSON != "" && json.Unmarshal([]byte(t.RequestMetaJSON), &m) != nil {
+		return false
+	}
+	if m.LegacyRouteEnc != "" {
+		return s.matchesSnapshot(m.LegacyRouteEnc, ch, credential)
+	}
+	// Historical tasks retain the pin they actually recorded. Before scope
+	// snapshots, the original channel, configuration and credential IDs
+	// were the only evidence. A saved scope must still match.
+	if m.AccountScope == "" || m.AccountScope == digest("credential:"+credential) {
+		return true
+	}
+	if ch.SelectedConfigID == 0 {
+		return false
+	}
+	p, err := s.policy(ctx)
+	return err == nil && m.AccountScope == accountScope(p, ch, credential)
+}
+
+// Callers still check live revocation immediately before each network hop.
+func (s *Service) taskCredential(ctx context.Context, t *Task, ch *relay.Channel) (uint64, string, string, error) {
+	id, enc, ok := s.credentialForContinuation(ctx, ch, t.OrgID, t.CredentialID, t.dispatchModel())
+	if !ok || s.Keyring == nil {
+		return 0, "", "", errPinnedCredential
+	}
+	credential, err := s.Keyring.Decrypt(enc)
+	if err != nil || !s.matchesTaskAccount(ctx, t, ch, id, credential) {
+		return 0, "", "", errPinnedCredential
+	}
+	return id, credential, enc, nil
+}
+
 // Legacy native task operations may not adopt a signed adapter task, use a
 // different sub-target, or substitute a different account for a missing pin.
 func (s *Service) nativeContinuation(ctx context.Context, t *Task, ch *relay.Channel) (string, *http.Client, bool) {
@@ -60,12 +103,8 @@ func (s *Service) nativeContinuation(ctx context.Context, t *Task, ch *relay.Cha
 	if t.TaskID != "" && !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
 		return "", nil, false
 	}
-	id, enc, ok := s.credentialForContinuation(ctx, ch, t.OrgID, t.CredentialID, t.Model)
-	if !ok || s.validateDispatchCredential(ctx, ch, t.OrgID, id, t.Model, enc) != nil {
-		return "", nil, false
-	}
-	plain, err := s.Keyring.Decrypt(enc)
-	if err != nil || plain == "" {
+	id, plain, enc, err := s.taskCredential(ctx, t, ch)
+	if err != nil || s.validateDispatchCredential(ctx, ch, t.OrgID, id, t.Model, enc) != nil {
 		return "", nil, false
 	}
 	return plain, s.credentialClient(ch, t.OrgID, id, t.Model, enc), true

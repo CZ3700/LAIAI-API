@@ -189,15 +189,8 @@ func (s *Service) continuationChannel(ctx context.Context, t *Task) (*relay.Chan
 		return nil, 0, "", "", errUnavailable
 	}
 	ch = ch.ForTaskContinuation(t.dispatchModel(), t.UpstreamModel)
-	id, enc, ok := s.credentialForContinuation(ctx, ch, t.OrgID, t.CredentialID, t.dispatchModel())
-	if !ok || t.CredentialID != 0 && id != t.CredentialID {
-		return nil, 0, "", "", errUnavailable
-	}
-	credential, err := s.Keyring.Decrypt(enc)
+	id, credential, enc, err := s.taskCredential(ctx, t, ch)
 	if err != nil {
-		return nil, 0, "", "", errUnavailable
-	}
-	if t.WorkflowVersion == 2 && !s.matchesSnapshot(t.run.RouteEnc, ch, credential) {
 		return nil, 0, "", "", errUnavailable
 	}
 	return ch, id, credential, enc, nil

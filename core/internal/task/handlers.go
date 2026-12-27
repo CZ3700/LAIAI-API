@@ -286,9 +286,8 @@ func (s *Service) HandleContent(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	id, enc, ok := s.credentialForContinuation(ctx, ch, t.OrgID, t.CredentialID, t.Model)
-	credential, err := s.Keyring.Decrypt(enc)
-	if err != nil || !ok || t.CredentialID != 0 && id != t.CredentialID || s.validateDispatchCredential(ctx, ch, t.OrgID, id, t.Model, enc) != nil {
+	id, credential, enc, err := s.taskCredential(ctx, t, ch)
+	if err != nil || s.validateDispatchCredential(ctx, ch, t.OrgID, id, t.Model, enc) != nil {
 		taskErr(c, 502, "channel credential unavailable")
 		return
 	}

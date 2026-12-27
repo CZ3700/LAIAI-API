@@ -60,6 +60,7 @@ type taskRequestMeta struct {
 	CreatedWithKey        bool             `json:"created_with_key,omitempty"`
 	RequestHash           string           `json:"request_hash,omitempty"`
 	AccountScope          string           `json:"account_scope,omitempty"`
+	LegacyRouteEnc        string           `json:"legacy_route_enc,omitempty"`
 	ConflictHash          string           `json:"conflict_hash,omitempty"`
 	DurationSource        string           `json:"duration_source,omitempty"`
 	AdapterVersion        string           `json:"adapter_version,omitempty"`
@@ -392,6 +393,7 @@ func (s *Service) resolveDraftTaskPinning(ctx context.Context, in SubmitInput) (
 		_ = json.Unmarshal([]byte(src.FeaturesJSON), &srcFeat)
 	}
 	out := in
+	out.parent = src
 	out.PinChannelID = src.ChannelID
 	out.PinChannelConfigID = src.ChannelConfigID
 	out.PinCredentialID = src.CredentialID

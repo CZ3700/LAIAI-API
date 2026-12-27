@@ -40,11 +40,16 @@ func remoteProvider(name string) string {
 	}
 }
 
-func pinLegacyIdentity(raw, hash, scope string) string {
+func (s *Service) pinLegacyIdentity(raw, hash string, p mediaPolicy, ch *relay.Channel, credential string) (string, error) {
 	m := parseTaskRequestMeta(raw)
-	m.RequestHash, m.AccountScope = hash, scope
-	b, _ := json.Marshal(m)
-	return string(b)
+	m.RequestHash, m.AccountScope = hash, accountScope(p, ch, credential)
+	route, _, err := s.snapshotRoute(ch, nil, m.AccountScope, credential)
+	if err != nil {
+		return "", errUnavailable
+	}
+	m.LegacyRouteEnc = route
+	b, err := json.Marshal(m)
+	return string(b), err
 }
 
 // Pre-rollout records have no scope snapshot. Resolve only their original

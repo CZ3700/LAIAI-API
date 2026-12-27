@@ -74,6 +74,7 @@ func (s *Service) HandleMJSubmit(c *gin.Context) {
 	// 同时钉回原任务渠道（对抗 review CONFIRMED）：上游任务 id 是单个 mjproxy 网关本地的，
 	// 多渠道部署下独立选路会把续操作投给不持有该任务的网关。
 	var pinChannel, pinConfig, pinCred uint64
+	var parent *Task
 	var parentID string
 	if tid, ok := params["taskId"].(string); ok && tid != "" {
 		ref, err := s.getForKey(c.Request.Context(), key, tid, false)
@@ -87,10 +88,10 @@ func (s *Service) HandleMJSubmit(c *gin.Context) {
 		}
 		params["taskId"] = ref.UpstreamTaskID
 		pinChannel, pinConfig, pinCred = ref.ChannelID, ref.ChannelConfigID, ref.CredentialID
-		parentID = ref.TaskID
+		parent, parentID = ref, ref.TaskID
 	}
 	t, err := s.submitHTTP(c, key, SubmitInput{
-		Model: model, Params: params, Action: action, ParentID: parentID, PinChannelID: pinChannel, PinChannelConfigID: pinConfig, PinCredentialID: pinCred,
+		Model: model, Params: params, Action: action, parent: parent, ParentID: parentID, PinChannelID: pinChannel, PinChannelConfigID: pinConfig, PinCredentialID: pinCred,
 	})
 	var rejected *UpstreamRejectedError
 	switch {
@@ -185,11 +186,7 @@ func (s *Service) mjProxyFetch(c *gin.Context, t *Task) ([]byte, bool) {
 	if !taskTargetMatches(t, ch) || !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
 		return nil, false
 	}
-	id, enc, ok := s.credentialForContinuation(ctx, ch, t.OrgID, t.CredentialID, t.Model)
-	if !ok || t.CredentialID != 0 && id != t.CredentialID {
-		return nil, false
-	}
-	credential, err := s.Keyring.Decrypt(enc)
+	id, credential, enc, err := s.taskCredential(ctx, t, ch)
 	if err != nil || s.validateDispatchCredential(ctx, ch, t.OrgID, id, t.Model, enc) != nil {
 		return nil, false
 	}
