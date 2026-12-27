@@ -92,7 +92,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	inputEncoding, validReferences := imageInputEncoding(rawMap)
 	n, validCount := requestedImageCount(rawMap)
 	if !validReferences || !validCount {
-		relayErr(c, http.StatusBadRequest, "invalid image reference or count")
+		relayErr(c, http.StatusBadRequest, "invalid image reference, options or count")
 		return
 	}
 	allowPrivate := AllowPrivateFromDB(r.DB)
@@ -240,9 +240,12 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		}
 		if reqFwd != nil {
 			target := strings.ToLower(strings.TrimSpace(reqFwd.TargetType))
-			// These converters rebuild the request and have no lossless
-			// mask representation. Refuse before sending an unmasked edit.
-			if imageHasMask(rawMap) && (target == "dashscope_image" || target == "kling" || target == "gemini_image") {
+			// Reject only conversions that rebuild the request without a
+			// mask. Native input and contents envelopes pass through intact.
+			dropsMask := target == "kling" ||
+				target == "dashscope_image" && rawMap["input"] == nil ||
+				target == "gemini_image" && rawMap["contents"] == nil
+			if dropsMask && imageHasMask(rawMap) {
 				return nil, &relayInputError{"this image adapter does not support masks"}
 			}
 			switch target {

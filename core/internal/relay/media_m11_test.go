@@ -459,7 +459,16 @@ func TestM11PreserveInputsAndEncoding(t *testing.T) {
 		name, path, target, body string
 		want                     int
 	}{
-		{"gpt_mask", gen, "gpt", in, 200}, {"kling_mask", gen, "kling", in, 400}, {"dashscope_mask", gen, "dashscope_image", in, 400},
+		{"gpt_mask", gen, "gpt", in, 200},
+		{"kling_mask", gen, "kling", in, 400},
+		{"dashscope_mask", gen, "dashscope_image", in, 400},
+		{"dashscope_native_mask", gen, "dashscope_image", `{"model":"alias","input":{"prompt":"mix","images":["https://fixture.invalid/1"],"mask":"https://fixture.invalid/mask"}}`, 200},
+		{"gemini_native_mask", gen, "gemini_image", `{"model":"alias","prompt":"mix","contents":[{"parts":[{"text":"mix"}]}],"mask":"https://fixture.invalid/mask"}`, 200},
+		{"equivalent_pixel_size", gen, "", `{"model":"alias","prompt":"mix","size":"1K","parameters":{"size":"1024*1024"}}`, 200},
+		{"different_pixel_size", gen, "", `{"model":"alias","prompt":"mix","size":"2K","parameters":{"size":"1024*1024"}}`, 400},
+		{"different_quality", native, "", `{"model":"alias","input":{"prompt":"mix"},"quality":"high","parameters":{"quality":"low"}}`, 400},
+		{"different_resolution", edit, "", `{"model":"alias","image":"https://fixture.invalid/1","resolution":"2K","parameters":{"resolution":"1k"}}`, 400},
+		{"different_encoding", edit, "", `{"model":"alias","image":"https://fixture.invalid/1","response_format":"b64_json","parameters":{"response_format":"url"}}`, 400},
 		{"invalid_nested_native", native, "", bad, 400}, {"invalid_nested_edit", edit, "", bad, 400},
 		{"invalid_message", native, "", `{"model":"alias","input":{"messages":[{"content":[{"image":"bad"}]}]}}`, 400},
 		{"edit_requires_bytes", edit, "", strings.TrimSuffix(in, "}") + `,"response_format":"b64_json"}`, 502},
