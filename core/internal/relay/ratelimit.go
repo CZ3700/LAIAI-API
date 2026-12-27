@@ -128,6 +128,12 @@ func (r *Relay) modelAdmission(c *gin.Context, key *identity.APIKey, model strin
 }
 
 func (r *Relay) CreationWindow(ctx context.Context, org uint64, model string, limit int) (int, int) {
+	return r.TaskCreationWindow(ctx, org, model, limit, "")
+}
+
+// TaskCreationWindow accepts only the durable task ID elected by the host.
+// An unkeyed request always gets a fresh operation, even for an identical body.
+func (r *Relay) TaskCreationWindow(ctx context.Context, org uint64, model string, limit int, taskID string) (int, int) {
 	enabled, rpm, _ := r.modelRatePolicy()
 	if rpm < 0 {
 		return 503, 0
@@ -144,6 +150,9 @@ func (r *Relay) CreationWindow(ctx context.Context, org uint64, model string, li
 	}
 	if len(rules) == 0 {
 		return 0, rpm
+	}
+	if taskID != "" {
+		return r.windows.CountTaskCreation(ctx, taskID, rules), rpm
 	}
 	_, code := r.windows.Reserve(ctx, newRequestID(), rules, 1, false)
 	return code, rpm
