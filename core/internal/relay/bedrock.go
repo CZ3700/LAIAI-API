@@ -47,6 +47,9 @@ func (bedrockAdapter) buildRequest(ctx context.Context, ch *Channel, credential 
 	if !bedrockModelName.MatchString(modelID) || !cloudLocation.MatchString(region) {
 		return nil, unavailableFeature("deployment")
 	}
+	if field := bedrockControlMissing(req); field != "" {
+		return nil, unavailableFeature(field)
+	}
 	body, err := bedrockMessages(req)
 	if err != nil {
 		return nil, err

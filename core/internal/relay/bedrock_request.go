@@ -191,7 +191,7 @@ func bedrockToolConfig(req, body map[string]any) error {
 
 // Keep preflight free of account-specific data. Validation depends only on
 // user-controlled conversation content and is shared by eligible targets.
-func bedrockIncompatible(req map[string]any) string {
+func bedrockControlMissing(req map[string]any) string {
 	if n, ok := toInt(req["n"]); ok && n != 1 {
 		return "n"
 	}
@@ -202,6 +202,13 @@ func bedrockIncompatible(req map[string]any) string {
 		if req[k] != nil {
 			return k
 		}
+	}
+	return ""
+}
+
+func bedrockIncompatible(req map[string]any) string {
+	if field := bedrockControlMissing(req); field != "" {
+		return field
 	}
 	if _, err := bedrockMessages(req); err != nil {
 		if issue, ok := err.(*protocolProblem); ok {

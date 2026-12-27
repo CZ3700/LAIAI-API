@@ -450,7 +450,7 @@ func (r *Relay) protocolRoutes(s *routeSnapshot, key *identity.APIKey, model str
 		}
 		d := r.protocolDecisionFor(ch, model, key, e)
 		if d.level == levelNative || d.level == levelConverted {
-			if field := e.cloudMissing(ch, r.ResolveUpstreamModel(ch, model), adapterForChannel(ch)); field != "" {
+			if field := e.cloudMissing(ch, r.ResolveUpstreamModel(ch, model), adapterForChannel(ch), e.demand.body); field != "" {
 				d = protocolDecision{level: levelUnsupported, missing: field}
 			}
 		}

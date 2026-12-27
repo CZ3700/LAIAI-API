@@ -180,6 +180,7 @@ func (geminiAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, error
 func (geminiAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error) {
 	sseHeaders(c)
 	sink := chunkSink{w: c.Writer}
+	stamp := chatChunkIdentity(c)
 	g := newGoogleChat(c)
 	g.fragments.stream, g.fragments.project = true, true
 	defer g.fragments.release()
@@ -200,7 +201,7 @@ func (geminiAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error)
 		if g.blocked || len(choices) == 0 {
 			return nil
 		}
-		chunk := gin.H{"object": "chat.completion.chunk", "choices": choices}
+		chunk := stamp(gin.H{"object": "chat.completion.chunk", "choices": choices})
 		if len(g.calls) > 0 || len(g.fragments.active) > 0 {
 			data, err := marshalJSON(chunk)
 			if err != nil {
@@ -240,7 +241,7 @@ func (geminiAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error)
 		final = append(final, gin.H{"index": i, "delta": gin.H{}, "finish_reason": g.finished[i]})
 	}
 	g.u.completed = true
-	last := gin.H{"object": "chat.completion.chunk", "choices": final}
+	last := stamp(gin.H{"object": "chat.completion.chunk", "choices": final})
 	if g.u.Present {
 		last["usage"] = chatTokenReport(g.u)
 	}

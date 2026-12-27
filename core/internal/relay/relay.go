@@ -1327,6 +1327,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		last = true
 	}
 	// 3. 定价与规则解析（优先按路由预测渠道单模型 billing_rule_id 覆盖 → model_rule_bindings + billing_rules → legacy model_prices）
+	payload.protocol.limits.bedrockChecked = false
 	payload.protocol.demand.body = req
 	payload.protocol.demand.output = requestedMaxOutput(req)
 	payload.protocol.demand.suffix = suffixBudget

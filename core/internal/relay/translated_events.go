@@ -7,9 +7,20 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
+
+// Allocate identity once per converted completion, including delayed
+// tool fragments and the final usage chunk. Never echo the deployment name.
+func chatChunkIdentity(c *gin.Context) func(gin.H) gin.H {
+	id, created, model := "chatcmpl-"+newRequestID(), time.Now().Unix(), c.GetString(respModelKey)
+	return func(chunk gin.H) gin.H {
+		chunk["id"], chunk["created"], chunk["model"] = id, created, model
+		return chunk
+	}
+}
 
 // One output path for wire conversions. Once the client has failed, subsequent
 // fragments are suppressed and the failure reaches the attempt result.

@@ -222,7 +222,7 @@ func (p *chatPayload) build(ctx context.Context, ch *Channel, fwd *forward.Resol
 		if fwd != nil {
 			ad = adapterForTarget(fwd.TargetType, ch)
 		}
-		if field := e.cloudMissing(ch, stringValue(req["model"]), ad); field != "" {
+		if field := e.cloudMissing(ch, stringValue(req["model"]), ad, req); field != "" {
 			return nil, nil, unavailableFeature(field)
 		}
 		level := e.decisions[endpointOf(ch)].level
@@ -269,14 +269,24 @@ func (p *chatPayload) build(ctx context.Context, ch *Channel, fwd *forward.Resol
 	if err := e.checkEffective(req, b); err != nil {
 		return nil, nil, err
 	}
-	normalized, _, err := responsesToOpenAIRequest(b)
+	chat, err := bridgeChatRequest(b)
 	if err != nil {
-		return nil, nil, err
-	}
-	var chat map[string]any
-	if err := parseProtocolRequest(normalized, &chat, nil); err != nil {
 		return nil, nil, err
 	}
 	up, ad, err := buildForwardAwareRequestWithRaw(ctx, ch, fwd, credential, chat, nil, stream)
 	return up, responsesBridge{adapter: ad, model: e.publicModel, controls: bridgeControls(req)}, err
+}
+
+// Use the dispatch projection at preflight as well. A backend-specific
+// control must not disappear in a second conversion.
+func bridgeChatRequest(raw []byte) (map[string]any, error) {
+	normalized, _, err := responsesToOpenAIRequest(raw)
+	if err != nil {
+		return nil, err
+	}
+	var chat map[string]any
+	if err := parseProtocolRequest(normalized, &chat, nil); err != nil {
+		return nil, err
+	}
+	return chat, nil
 }

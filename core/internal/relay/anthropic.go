@@ -544,7 +544,8 @@ func (anthropicAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 	w := c.Writer
 
 	sink := chunkSink{w: w}
-	emit := sink.emit
+	stamp := chatChunkIdentity(c)
+	emit := func(chunk gin.H) { sink.emit(stamp(chunk)) }
 	var progress messagesProgress
 	// 并发 tool calls 状态机（知识库 §5 边角 1，NewAPI rc.10 同款问题）：
 	// Claude 的 content block index 含 text 块，OpenAI 的 tool_calls index 只数工具——

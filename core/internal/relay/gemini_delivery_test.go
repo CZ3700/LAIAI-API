@@ -171,7 +171,7 @@ func TestP09SignedCallRouting(t *testing.T) {
 	if e.conversionMissing(geminiAdapter{}, levelConverted) != "" || e.conversionMissing(vertexAdapter{}, levelConverted) != "" || e.conversionMissing(openaiAdapter{}, levelNative) != "" {
 		t.Fatal("blocked native or lossless path")
 	}
-	if e.cloudMissing(&Channel{Provider: "vertex"}, "claude-test", vertexAdapter{}) != "extra_content" {
+	if e.cloudMissing(&Channel{Provider: "vertex"}, "claude-test", vertexAdapter{}, e.demand.body) != "extra_content" {
 		t.Fatal("Vertex Anthropic dropped Google signature")
 	}
 }

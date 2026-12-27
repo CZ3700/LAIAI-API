@@ -93,7 +93,73 @@ func vertexPublisher(model string) string {
 	return ""
 }
 
-func (e *protocolEnvelope) cloudMissing(ch *Channel, model string, ad adapter) string {
+// Some legacy Chat controls have no separate protocol capability entry.
+// An explicit cloud allowlist must still apply to their equivalent semantics.
+func missingCloudControl(req map[string]any, enabled []string) string {
+	if req == nil {
+		return ""
+	}
+	for _, pair := range [][2]string{
+		{"functions", "tools"}, {"function_call", "tools"}, {"tool_choice", "tools"},
+		{"reasoning_effort", "reasoning_effort"}, {"thinking", "reasoning"}, {"thinkingConfig", "reasoning"},
+		{"web_search_options", "web_search_options"}, {"logprobs", "logprobs"}, {"top_logprobs", "logprobs"},
+		{"audio", "audio"}, {"modalities", "modalities"}, {"prediction", "prediction"},
+	} {
+		if v := req[pair[0]]; v != nil && v != false && !slices.Contains(enabled, pair[1]) {
+			return pair[0]
+		}
+	}
+	if n, ok := toInt(req["n"]); ok && n != 1 && !slices.Contains(enabled, "n") {
+		return "n"
+	}
+	if !slices.Contains(enabled, "json_object") {
+		if format, _ := req["response_format"].(map[string]any); format["type"] == "json_object" {
+			return "response_format"
+		}
+		if text, _ := req["text"].(map[string]any); text != nil {
+			if format, _ := text["format"].(map[string]any); format["type"] == "json_object" {
+				return "text.format"
+			}
+		}
+	}
+	if !slices.Contains(enabled, "tools") {
+		messages, _ := req["messages"].([]any)
+		for _, value := range messages {
+			msg, _ := value.(map[string]any)
+			if msg["function_call"] != nil || msg["role"] == "function" || msg["role"] == "tool" {
+				return "messages"
+			}
+		}
+	}
+	return ""
+}
+
+func (e *protocolEnvelope) converseMissing(body map[string]any) string {
+	if body == nil || e.directory {
+		return ""
+	}
+	if e.limits.bedrockChecked {
+		return e.limits.bedrockIncompatible
+	}
+	req := body
+	if e.operation == ModeResponses || e.operation == ModeArkResponses {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return "input"
+		}
+		req, err = bridgeChatRequest(raw)
+		if err != nil {
+			return "input"
+		}
+	} else if e.operation != ModeChat {
+		return ""
+	}
+	e.limits.bedrockIncompatible = bedrockIncompatible(req)
+	e.limits.bedrockChecked = true
+	return e.limits.bedrockIncompatible
+}
+
+func (e *protocolEnvelope) cloudMissing(ch *Channel, model string, ad adapter, body map[string]any) string {
 	if field := e.attachmentMissing(ad, model); field != "" {
 		return field
 	}
@@ -118,22 +184,33 @@ func (e *protocolEnvelope) cloudMissing(ch *Channel, model string, ad adapter) s
 		if vertexPublisher(model) == "" {
 			return "model"
 		}
+		if vertexIsClaude(model) {
+			if n, ok := toInt(body["n"]); ok && n != 1 {
+				return "n"
+			}
+		}
+		if body["reasoning_effort"] != nil {
+			return "reasoning_effort"
+		}
+		if body["reasoning"] != nil {
+			return "reasoning"
+		}
+		if body["web_search_options"] != nil {
+			return "web_search_options"
+		}
 	case bedrockAdapter:
 		if !bedrockModelName.MatchString(model) {
 			return "model"
 		}
-		if e.operation == ModeChat && e.demand.body != nil {
-			if !e.limits.bedrockChecked {
-				e.limits.bedrockIncompatible = bedrockIncompatible(e.demand.body)
-				e.limits.bedrockChecked = true
-			}
-			if field := e.limits.bedrockIncompatible; field != "" {
-				return field
-			}
+		if field := e.converseMissing(body); field != "" {
+			return field
 		}
 	}
 	enabled, constrained := cfg.Capabilities[model]
 	if constrained {
+		if field := missingCloudControl(body, enabled); field != "" {
+			return field
+		}
 		for _, feature := range e.required {
 			if feature.feature != "text" && !slices.Contains(enabled, feature.feature) {
 				return feature.param

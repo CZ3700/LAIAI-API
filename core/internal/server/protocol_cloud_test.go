@@ -187,6 +187,38 @@ func TestP11Vertex(t *testing.T) {
 			return cloudReply(req, "application/json", []byte(tc.answer))
 		}
 		f.call(t, api, cloudChat, 200)
+		f.reply = func(req *http.Request, body wireMap) *http.Response {
+			payload := anthropicSSEFixture
+			if tc.publisher == "google" {
+				payload = geminiSSEFixture
+			}
+			return cloudReply(req, "text/event-stream", []byte(payload))
+		}
+		w := f.call(t, api, `{"model":"public-chat","messages":[{"role":"user","content":"hello"}],"stream":true}`, 200)
+		var id string
+		var timestamp int64
+		count := 0
+		for line := range strings.SplitSeq(w.Body.String(), "\n") {
+			data, ok := strings.CutPrefix(line, "data: ")
+			if !ok || data == "[DONE]" {
+				continue
+			}
+			var frame struct {
+				ID, Model string
+				Created   int64
+			}
+			if json.Unmarshal([]byte(data), &frame) != nil || frame.Model != "public-chat" || frame.ID == "" || frame.Created <= 0 {
+				t.Fatalf("%s missing public identity", tc.publisher)
+			}
+			if count > 0 && (frame.ID != id || frame.Created != timestamp) {
+				t.Fatal("stream identity changed")
+			}
+			id, timestamp = frame.ID, frame.Created
+			count++
+		}
+		if count < 2 || !strings.HasSuffix(strings.TrimSpace(w.Body.String()), "data: [DONE]") {
+			t.Fatalf("%s incomplete stream", tc.publisher)
+		}
 	}
 }
 
@@ -321,4 +353,64 @@ func TestP11IncompatibleBeforeFunding(t *testing.T) {
 	if err := f.s.srv.db.Table("ledger_holds").Count(&n).Error; err != nil || n != 0 {
 		t.Fatalf("unexpected funding %d %v", n, err)
 	}
+}
+
+func TestP11CloudControlsBeforeFunding(t *testing.T) {
+	const chat = "/v1/chat/completions"
+	const messages = `"model":"public-chat","messages":[{"role":"user","content":"hello"}]`
+	noSend := func(t *testing.T, f *cloudRig, path, body string) {
+		t.Helper()
+		var before, after int64
+		db := f.s.srv.db
+		if err := db.Table("ledger_holds").Count(&before).Error; err != nil {
+			t.Fatal(err)
+		}
+		w := f.call(t, path, body, 400)
+		if err := db.Table("ledger_holds").Count(&after).Error; err != nil || before != after || w.Header().Get("X-Request-Id") == "" {
+			t.Fatalf("request identity or funding changed, holds %d -> %d, err=%v", before, after, err)
+		}
+	}
+	t.Run("responses to converse", func(t *testing.T) {
+		f := newCloudRig(t, "bedrock", "https://bedrock.example.invalid", "synthetic-ak|synthetic-sk|us-east-1")
+		f.configure(t, "anthropic.claude-3-5-sonnet-20241022-v2:0", nil)
+		f.reply = func(req *http.Request, _ wireMap) *http.Response {
+			return cloudReply(req, "application/json", []byte(`{"output":{"message":{"role":"assistant","content":[{"text":"ok"}]}},"stopReason":"end_turn","usage":{"inputTokens":3,"outputTokens":2,"totalTokens":5}}`))
+		}
+		for _, fields := range []string{`"reasoning":{"effort":"high"}`, `"text":{"format":{"type":"json_object"}}`} {
+			noSend(t, f, "/v1/responses", `{"model":"public-chat","input":"hello",`+fields+"}")
+		}
+		f.call(t, "/v1/responses", `{"model":"public-chat","input":"hello","text":{"format":{"type":"text"}}}`, 200)
+	})
+	t.Run("vertex claude choices", func(t *testing.T) {
+		var issued atomic.Int32
+		token := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			issued.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"access_token":"local-only","expires_in":3600}`)
+		}))
+		defer token.Close()
+		f := newCloudRig(t, "vertex", "https://vertex.example.invalid", cloudServiceAccount(t, token.URL))
+		f.configure(t, "claude-3-5-sonnet@20241022", nil)
+		f.reply = func(req *http.Request, _ wireMap) *http.Response {
+			return cloudReply(req, "application/json", []byte(cacheAnswer))
+		}
+		noSend(t, f, chat, "{"+messages+`,"n":2}`)
+		if issued.Load() != 0 {
+			t.Fatalf("credential exchange before validation: %d", issued.Load())
+		}
+	})
+	t.Run("azure text only", func(t *testing.T) {
+		f := newCloudRig(t, "azure", "https://tenant.example.invalid", "synthetic-azure")
+		f.configure(t, "physical", wireMap{"cloud_capabilities": wireMap{"physical": []string{}}})
+		f.reply = func(req *http.Request, _ wireMap) *http.Response {
+			return cloudReply(req, "application/json", []byte(aliasAnswer))
+		}
+		f.call(t, chat, "{"+messages+"}", 200)
+		for _, extra := range []string{`"functions":[{"name":"check","parameters":{"type":"object"}}],"function_call":"auto"`, `"reasoning_effort":"high"`, `"web_search_options":{}`, `"logprobs":true`, `"n":2`, `"response_format":{"type":"json_object"}`} {
+			noSend(t, f, chat, "{"+messages+","+extra+"}")
+		}
+		noSend(t, f, "/v1/responses", `{"model":"public-chat","input":"hi","text":{"format":{"type":"json_object"}}}`)
+		f.configure(t, "physical", wireMap{"cloud_capabilities": wireMap{"physical": []string{"tools", "reasoning_effort", "web_search_options", "json_object"}}})
+		f.call(t, chat, "{"+messages+`,"web_search_options":{},"reasoning_effort":"medium"}`, 200)
+	})
 }
