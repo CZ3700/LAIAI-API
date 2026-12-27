@@ -1,0 +1,21 @@
+# 内核验收入口
+
+仅在本地可丢弃环境使用，测试自建数据与临时账号。不要填生产库或真实上游凭据。默认从仓库根目录运行，需 Go 1.26.10 及 Python 3.9 以上。查阅 [路由盘点](inventory/README.md) 可复验参考仓库注册表。
+
+```sh
+python3 -B scripts/relay-conformance/gate.py --items G1 R01 R02 --out /tmp/relay-smoke.json
+python3 -B scripts/relay-conformance/gate.py --items E05 E06 E07 E08 E09 E10 --race
+python3 -B scripts/relay-conformance/gate.py --out /tmp/relay-kernel.json
+(cd scripts/relay-conformance && python3 -B -m unittest test_gate.py)
+python3 -B scripts/relay-conformance/benchmark_gate.py --self-test
+```
+
+`cases.tsv` 固定列出 24 个既有基线和 89 个计划测试，覆盖 P01–P13、R01–R14、M01–M14、E01–E10。全量验收需 `LAIAI_PG_TEST_DSN` 指向可创建临时 schema 的隔离库。可选分组只表示所选范围。进程非零、未执行、重复、跳过子项、包未结束都会失败。输出只保留通过状态、运行环境、范围和 Git 版本信息。客户端记录与性能结果单独保存。
+
+`benchmark_gate.py` 分析成对场景结果。自测仅验证统计程序。缺少相同配置、足够轮数、请求数、池预算或正确性数据时，不能据此宣布性能达标。功能测试也不能替代真实供应商、长时间稳定性和受控负载验收。
+
+## 本地摘流演练
+
+安装 Caddy 并将命令置于 `PATH`。`LAIAI_TEST_CADDY=1 go test -tags=sonic -count=1 ./core/cmd/core ./core/internal/server -run '^Test(E09|E05|Shutdown)'` 会使用临时环回端口及私有管理套接字加载项目代理配置，只替换地址解析目标。覆盖存量 SSE、升级连接、提交回填、客户端取消、传输、热加载及不可重放请求。独立运行 `TestE09Drain` 只表示直连演练。
+
+发布前先保证其他实例健康且有余量，在服务发现移除目标并核验流量已经切走。动态 DNS 的刷新与探针隔离。随后发退出信号，核对旧连接、在途任务和尝试记录。超过宽限期会报告剩余工作并取消，仍保留独立的收尾时间。恢复时先确认主库、必需协调器、已发布快照和工作进程就绪，再把流量加回。`/healthz` 仅检查进程，能否接流量使用 `/readyz`。
