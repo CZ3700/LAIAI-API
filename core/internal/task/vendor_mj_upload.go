@@ -44,7 +44,7 @@ func parseMJUpload(resp *http.Response, count int) (QueryResult, error) {
 	return result, nil
 }
 
-func (s *Service) finishMJUpload(slot *dispatchSlot, t *Task, resp *http.Response, count int) (*Task, error) {
+func (s *Service) finishMJUpload(slot *dispatchSlot, t *Task, resp *http.Response, count int, dispatchID string) (*Task, error) {
 	result, err := parseMJUpload(resp, count)
 	if !consistentCreateHeader(resp, err) {
 		err = errReceiptConflict
@@ -59,6 +59,7 @@ func (s *Service) finishMJUpload(slot *dispatchSlot, t *Task, resp *http.Respons
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err == nil && t.isMJUpload() && s.prepareArtifacts(ctx, t, &result) {
+		result.uploadDispatchID = dispatchID
 		s.settleSuccess(t, result)
 		if t.transitionErr == nil && t.Status == StatusSucceeded {
 			return s.readSubmission(ctx, t.run)

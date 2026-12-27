@@ -1734,6 +1734,9 @@ func (s *Service) settleSuccessWithMeta(t *Task, meta string, result QueryResult
 	var finishedAt time.Time
 	err := s.DB.Transaction(func(tx *gorm.DB) error {
 		r, guardErr := s.terminalGuard(tx, t)
+		if errors.Is(guardErr, errStaleRun) && result.uploadDispatchID != "" {
+			r, guardErr = lockCancelledUpload(tx, t)
+		}
 		if guardErr != nil {
 			return guardErr
 		}

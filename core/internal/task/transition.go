@@ -63,6 +63,27 @@ func (s *Service) terminalGuard(tx *gorm.DB, t *Task) (*taskRun, error) {
 	return r, nil
 }
 
+// Only cancellation immediately following this same synchronous POST may
+// revoke its lease without voiding a verified receipt. lockRun still checks
+// the tenant, route, credential, remote binding and absolute deadline. The
+// dispatch ID is matched under the same transaction in terminalTx below.
+func lockCancelledUpload(tx *gorm.DB, t *Task) (*taskRun, error) {
+	if !t.isMJUpload() || !t.owned || t.expiry || t.Phase != phaseDispatching || t.UpstreamTaskID != "" || t.run == nil || t.run.LeaseUntil == nil {
+		return nil, errStaleRun
+	}
+	cancelled := *t
+	cancelled.Revision++
+	r, err := lockRun(tx, &cancelled, false)
+	if err != nil {
+		return nil, err
+	}
+	if r.Phase != phaseCancelPending || r.ReasonCode != "cancellation_unconfirmed" || r.LeaseOwner != "" ||
+		r.LeaseEpoch != t.run.LeaseEpoch || r.Attempt != t.run.Attempt {
+		return nil, errStaleRun
+	}
+	return r, nil
+}
+
 // Match the creation transaction's lock order: update the Key before the
 // ledger. A hold, journal, artifact or event failure rolls this change back.
 // The task CAS has already selected the sole winner. Pre-reservation
@@ -96,12 +117,16 @@ func (s *Service) terminalTx(tx *gorm.DB, t *Task, r *taskRun, status, source st
 	}
 	if status == StatusSucceeded {
 		if t.isMJUpload() {
-			if r.Phase != phaseDispatching || t.UpstreamTaskID != "" {
+			if (r.Phase != phaseDispatching && r.Phase != phaseCancelPending) || t.UpstreamTaskID != "" ||
+				result.uploadDispatchID == "" || t.run == nil || t.run.LeaseUntil == nil {
 				return errStaleRun
 			}
 			// Synchronous receipts have no remote task ID. Only commit acceptance
 			// together with the encrypted products, one journal and terminal event.
-			if err := requireChange(stepQuery(tx, r).Where("confirmation='intent' AND upstream_id=''").Update("confirmation", "accepted")); err != nil {
+			step := stepQuery(tx, r).Where("confirmation='intent' AND upstream_id='' AND dispatch_id=?", result.uploadDispatchID).
+				Where("provider=? AND channel_id=? AND channel_config_id=? AND credential_id=?", t.Provider, t.ChannelID, t.ChannelConfigID, t.CredentialID).
+				Where("?::timestamptz>clock_timestamp()", *t.run.LeaseUntil)
+			if err := requireChange(step.Update("confirmation", "accepted")); err != nil {
 				return err
 			}
 			s.saveDispatchTrace(tx, r, r.Attempt, t.run.observation)

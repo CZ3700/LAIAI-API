@@ -905,7 +905,7 @@ func (s *Service) dispatchCreate(ctx context.Context, t *Task, ch *relay.Channel
 		return out, e, false
 	}
 	if mj, ok := ad.(midjourneyTask); ok && mj.uploads > 0 {
-		out, err := s.finishMJUpload(slot, t, resp, mj.uploads)
+		out, err := s.finishMJUpload(slot, t, resp, mj.uploads, step.DispatchID)
 		return out, err, false
 	}
 	if _, ok := ad.(sunoTask); ok && relay.VendorFamily(ctx) == "sunoapi" {

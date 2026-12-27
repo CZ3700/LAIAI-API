@@ -199,8 +199,9 @@ func TestE05MJDownloadLimit(t *testing.T) {
 }
 
 func TestE05MJUploadAtomic(t *testing.T) {
-	for _, fail := range []bool{false, true} {
-		t.Run(fmt.Sprintf("artifact_failure=%v", fail), func(t *testing.T) {
+	for _, mode := range []string{"success", "artifact_failure", "cancel_pending", "different_dispatch"} {
+		t.Run(mode, func(t *testing.T) {
+			fail := mode == "artifact_failure"
 			entered, resume := make(chan struct{}), make(chan struct{})
 			release := sync.OnceFunc(func() { close(resume) })
 			var sends atomic.Int32
@@ -237,15 +238,31 @@ func TestE05MJUploadAtomic(t *testing.T) {
 				t.Fatal("no upload dispatch")
 			}
 			second := submit()
+			id, _ := second.out["result"].(string)
+			if mode == "cancel_pending" || mode == "different_dispatch" {
+				w, out := mediaReq(app, "DELETE", "/v1/tasks/"+id, r.key, "", nil)
+				if w.Code != 200 || out["phase"] != "cancel_pending" {
+					t.Fatalf("cancel %d %v", w.Code, out)
+				}
+				if mode == "different_dispatch" {
+					mediaSQL(t, r.db, `UPDATE task_steps SET dispatch_id='other-dispatch' WHERE task_id=?`, id)
+				}
+			}
 			release()
 			first := <-done
-			id, _ := second.out["result"].(string)
 			if second.code != 202 || second.out["phase"] != "dispatching" || id == "" || sends.Load() != 1 {
 				t.Fatalf("in-flight replay %+v, %d sends", second, sends.Load())
 			}
 			replay := submit()
 			if sends.Load() != 1 {
 				t.Fatal("duplicate upload")
+			}
+			if mode == "different_dispatch" {
+				if first.code != 202 || replay.code != 202 || first.out["phase"] != "cancel_pending" {
+					t.Errorf("accepted stale dispatch: %+v %+v", first, replay)
+				}
+				creativeBalance(t, r, 0, 1)
+				return
 			}
 			if !fail {
 				if first.code != 200 || first.out["taskId"] != id || replay.out["taskId"] != id {

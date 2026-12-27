@@ -29,6 +29,7 @@ type Adaptor interface {
 }
 
 type QueryResult struct {
+	uploadDispatchID string // internal proof from a synchronous POST, never decoded from vendor data
 	// A description may arrive alongside a preview. Select only the
 	// product matching the original action before persisting artifacts.
 	textProduct       *Artifact
