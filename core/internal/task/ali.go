@@ -21,14 +21,20 @@ import (
 	"github.com/laiai/laiai-next/core/internal/relay"
 )
 
-type aliTask struct{}
+type aliTask struct {
+	image bool // fixed by the selected route, never inferred from the result
+}
 
 // aliResolutionUnits：分辨率档 → 计费单位（480P 基准 1；移植 New API ali 的 resolution-<RES> 因子近似）。
 var aliResolutionUnits = map[string]float64{"480p": 1, "720p": 2, "1080p": 5}
 
 // EstimateOutputTokens：duration(秒) × resolution 档（B 类=最终收费）。
 // 1,000,000 伪 token = 1 计费单位；未知分辨率按最低档（B 类不上界估，避免多收）。
-func (aliTask) EstimateOutputTokens(model string, content []any, params map[string]any) int64 {
+func (a aliTask) EstimateOutputTokens(model string, content []any, params map[string]any) int64 {
+	if a.image {
+		n, _ := params["n"].(int64)
+		return n
+	}
 	seconds := 5.0
 	if d, ok := params["duration"].(float64); ok && d > 0 {
 		seconds = d
@@ -46,13 +52,19 @@ func (aliTask) EstimateOutputTokens(model string, content []any, params map[stri
 	return int64(units * 1_000_000)
 }
 
-func (aliTask) SubmitRequestWithForward(
+func (a aliTask) SubmitRequestWithForward(
 	ctx context.Context,
 	ch *relay.Channel,
 	fwd *forward.ResolvedForward,
 	credential string,
 	in SubmitInput,
 ) (*http.Request, error) {
+	if a.image {
+		if fwd == nil || !relay.IsDashScopeImage(fwd.UpstreamPath) || !in.protocol.Native || !in.versioned {
+			return nil, errUnsupportedAction
+		}
+		return dashScopeSubmit(ctx, ch, fwd, credential, fwd.UpstreamPath, rawNativeBody(in, in.wireModel(ch)))
+	}
 	if fwd == nil && len(in.RawBody) == 0 && in.protocol.Version == "" {
 		return (aliTask{}).SubmitRequest(ctx, ch, credential, in)
 	}
@@ -86,10 +98,6 @@ func (aliTask) SubmitRequestWithForward(
 	} else if in.protocol.Version != "" && raw["callback_url"] != nil {
 		payload["callback_url"] = raw["callback_url"]
 	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
 	upPath := relay.DashScopeVideo
 	if in.protocol.Native && in.InboundPath == relay.DashScopeImageVideo {
 		upPath = in.InboundPath
@@ -97,7 +105,19 @@ func (aliTask) SubmitRequestWithForward(
 	if fwd != nil && fwd.UpstreamPath != "" {
 		upPath = forward.ExpandUpstreamPath(fwd.UpstreamPath, upstreamModel, "")
 	}
-	parsedURL, err := forward.JoinUpstreamURL(ch.BaseURL, upPath)
+	return dashScopeSubmit(ctx, ch, fwd, credential, upPath, payload)
+}
+
+func dashScopeSubmit(ctx context.Context, ch *relay.Channel, fwd *forward.ResolvedForward, credential, upPath string, payload map[string]any) (*http.Request, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	base := ch.BaseURL
+	if relay.VendorFamily(ctx) == "alibaba" {
+		base = relay.DashScopeBaseURL(base)
+	}
+	parsedURL, err := forward.JoinUpstreamURL(base, upPath)
 	if err != nil {
 		return nil, err
 	}
@@ -125,11 +145,18 @@ func (aliTask) QueryRequestWithForward(
 	credential string,
 	upstreamTaskID string,
 ) (*http.Request, error) {
+	if !relay.ValidDashScopeID(upstreamTaskID) {
+		return nil, errRemoteConflict
+	}
 	pollPath := "/api/v1/tasks/" + upstreamTaskID
 	if fwd != nil && fwd.PollPath != "" {
 		pollPath = forward.ExpandUpstreamPath(fwd.PollPath, "", upstreamTaskID)
 	}
-	parsedURL, err := forward.JoinUpstreamURL(ch.BaseURL, pollPath)
+	base := ch.BaseURL
+	if fwd != nil && (relay.IsDashScopeImage(fwd.UpstreamPath) || fwd.UpstreamPath == relay.DashScopeVideo || fwd.UpstreamPath == relay.DashScopeImageVideo) {
+		base = relay.DashScopeBaseURL(base)
+	}
+	parsedURL, err := forward.JoinUpstreamURL(base, pollPath)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +172,10 @@ func (aliTask) QueryRequestWithForward(
 	return req, nil
 }
 
-func (aliTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential string, in SubmitInput) (*http.Request, error) {
+func (a aliTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential string, in SubmitInput) (*http.Request, error) {
+	if a.image {
+		return nil, errUnsupportedAction
+	}
 	prompt, images := taskContentParts(in.Content)
 	// 阿里请求体是嵌套 {model, input:{prompt, img_url?}, parameters:{...}}。
 	input := map[string]any{}
@@ -231,7 +261,7 @@ func (aliTask) ParseSubmit(resp *http.Response) (string, error) {
 		}
 		return "", fmt.Errorf("ali: submit failed upstream (code=%s)", parsed.Code)
 	}
-	if parsed.Output.TaskID == "" {
+	if !relay.ValidDashScopeID(parsed.Output.TaskID) {
 		return "", fmt.Errorf("ali: submit response missing task id")
 	}
 	return parsed.Output.TaskID, nil
@@ -251,7 +281,7 @@ func (a aliTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	return a.ParseQueryFor(resp, "")
 }
 
-func (aliTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
+func (a aliTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
 	raw, err := readQueryReceipt(resp, remote)
 	if err != nil {
 		return QueryResult{}, err
@@ -274,6 +304,12 @@ func (aliTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, e
 	case "RUNNING":
 		out.Status = StatusRunning
 	case "SUCCEEDED":
+		if parsed.Code != "" || parsed.Output.Code != "" {
+			return QueryResult{}, errUnavailable
+		}
+		if a.image {
+			return dashScopeImageResult(raw)
+		}
 		out.Status = StatusSucceeded
 		out.Duration, out.DurationSource = trustedDuration(firstAnyNonNil(parsed.Usage.VideoDuration, parsed.Usage.OutputVideoDuration, parsed.Usage.Duration), nil)
 		out.ResultURL = parsed.Output.VideoURL

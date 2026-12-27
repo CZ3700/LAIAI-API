@@ -74,15 +74,22 @@ func (s *Service) resolveTaskForward(ctx context.Context, model, reqPath string)
 func (s *Service) resolveTaskForwardForChannel(ctx context.Context, ch *relay.Channel, model, path string) (*forward.ResolvedForward, error) {
 	var rule *forward.ResolvedForward
 	var err error
+	category := "视频"
+	if relay.VendorFamily(ctx) == "alibaba" && relay.IsDashScopeImage(path) {
+		category = "图片"
+		if path == relay.DashScopeMultimodal {
+			path = relay.DashScopeImage
+		}
+	}
 	if rl, ok := s.routeAuthority(); ok {
-		rule, err = rl.ResolveChannelRule(ctx, ch, model, "视频", path)
+		rule, err = rl.ResolveChannelRule(ctx, ch, model, category, path)
 	} else if s.Forward != nil && model != "" {
 		var cmID, chID uint64
 		if ch != nil {
 			cmID = ch.ModelForwardRuleID(model)
 			chID = ch.DefaultForwardRuleID
 		}
-		rule, err = s.Forward.ResolveForChannelModel(ctx, s.DB, cmID, chID, model, "视频", path)
+		rule, err = s.Forward.ResolveForChannelModel(ctx, s.DB, cmID, chID, model, category, path)
 	}
 	// Absent rules may use a legacy adapter. An explicit disabled or mismatched
 	// route must never silently dispatch via the inferred fallback.
@@ -90,6 +97,14 @@ func (s *Service) resolveTaskForwardForChannel(ctx context.Context, ch *relay.Ch
 		return nil, errUnavailable
 	}
 	if relay.VendorFamily(ctx) == "alibaba" {
+		// Persist the selected operation in the existing encrypted route.
+		// A different worker must choose the same parser after rollback.
+		if rule == nil && category == "图片" {
+			rule = &forward.ResolvedForward{TargetType: "dashscope_image", UpstreamPath: path, AuthType: forward.AuthBearer}
+		}
+		if rule == nil && ch != nil && relay.DashScopeBaseURL(ch.BaseURL) != ch.BaseURL {
+			rule = &forward.ResolvedForward{TargetType: "dashscope", UpstreamPath: path, AuthType: forward.AuthBearer}
+		}
 		if !relay.AllowsDashScopeRoute(path, rule) {
 			return nil, relay.ErrNoChannel
 		}
@@ -320,6 +335,9 @@ func computeTaskRuleActual(b *pricing.ModelRuleBinding, rule *pricing.BillingRul
 func adaptorForTask(provider string, fwd *forward.ResolvedForward) (Adaptor, error) {
 	if fwd != nil && strings.TrimSpace(fwd.TargetType) != "" {
 		tt := strings.TrimSpace(fwd.TargetType)
+		if tt == "dashscope_image" && remoteProvider(provider) == "dashscope" && relay.IsDashScopeImage(fwd.UpstreamPath) {
+			return aliTask{image: true}, nil
+		}
 		if tt == "openai" {
 			return openaiVideoTask{}, nil
 		}

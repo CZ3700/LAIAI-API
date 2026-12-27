@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"net/url"
 	"strings"
 
 	"github.com/laiai/laiai-next/core/internal/forward"
@@ -10,7 +11,38 @@ const (
 	dashScopeRoot       = "/api/v1/services/aigc/"
 	DashScopeVideo      = dashScopeRoot + "video-generation/video-synthesis"
 	DashScopeImageVideo = dashScopeRoot + "image2video/video-synthesis"
+	DashScopeImage      = dashScopeRoot + "image-generation/generation"
+	DashScopeImageEdit  = dashScopeRoot + "image2image/image-synthesis"
+	DashScopeTextImage  = dashScopeRoot + "text2image/image-synthesis"
+	DashScopeMultimodal = dashScopeRoot + "multimodal-generation/generation"
 )
+
+// DashScopeBaseURL removes the OpenAI-compatible suffix from a DashScope
+// channel. Preserve custom reverse proxy prefixes and the selected origin.
+func DashScopeBaseURL(base string) string {
+	u, err := url.Parse(base)
+	if err != nil || u.RawPath != "" {
+		return base
+	}
+	path := strings.TrimRight(u.Path, "/")
+	for _, suffix := range []string{"/compatible-mode/v1", "/api/v1"} {
+		if path, ok := strings.CutSuffix(path, suffix); ok {
+			u.Path = path
+			return u.String()
+		}
+	}
+	return base
+}
+
+func ValidDashScopeID(id string) bool { return mediaTaskID.MatchString(id) }
+
+func IsDashScopeImage(path string) bool {
+	switch path {
+	case DashScopeImage, DashScopeImageEdit, DashScopeTextImage, DashScopeMultimodal:
+		return true
+	}
+	return false
+}
 
 // Aliases narrow the transport to an explicit native path. A video default
 // inferred from the host name is not a valid replacement for an image request.
@@ -20,6 +52,9 @@ func AllowsDashScopeRoute(path string, fwd *forward.ResolvedForward) bool {
 	}
 	if fwd.IsCascade || fwd.UpstreamPath != path || fwd.AuthType != "" && fwd.AuthType != forward.AuthBearer {
 		return false
+	}
+	if IsDashScopeImage(path) {
+		return fwd.TargetType == "dashscope_image"
 	}
 	switch fwd.TargetType {
 	case "dashscope", "ali", "wan":
@@ -56,7 +91,7 @@ func DecodeDashScope(raw []byte) (map[string]any, bool) {
 	}
 	for k := range params {
 		switch strings.ToLower(k) {
-		case "n", "duration", "resolution", "max_images", "size", "audio":
+		case "n", "duration", "resolution", "max_images", "size", "audio", "enable_sequential", "stream", "enable_interleave", "prompt_extend", "layer_decomposition", "quality":
 			if k != strings.ToLower(k) {
 				return nil, false
 			}

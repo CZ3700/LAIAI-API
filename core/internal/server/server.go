@@ -545,7 +545,6 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		rg.POST("/v1/images/multi-image2image", rl.HandleImages)
 		rg.POST("/v1/wand/hunyuan-image/v3-generation", rl.HandleImages)
 		rg.POST("/v1/wand/hunyuan-image/v35-generation", rl.HandleImages)
-		rg.POST("/api/v1/services/aigc/multimodal-generation/generation", rl.HandleImages)
 		rg.POST("/api/v1/tools-sync/enhance-image", rl.HandleImages)
 		rg.POST("/api/v1/tools-sync/remove-image-background", rl.HandleImages)
 		rg.POST("/v1/images/edits", rl.HandleImageEdits)                 // 图生图编辑（D1，multipart，按张计价）

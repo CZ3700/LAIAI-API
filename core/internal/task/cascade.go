@@ -174,7 +174,10 @@ func encodeRequestMetaFullWithCallback(
 	meta.Watermark = forward.JSONTruthy(pick("watermark"))
 	meta.ReturnLastFrame = forward.JSONTruthy(pick("return_last_frame"))
 	if n, ok := anyFloat64(firstAnyNonNil(pick("n"), pick("sampleCount"), pick("num_videos"))); ok && n > 1 && n <= 256 {
-		meta.ExpectedOutputs = int(n)
+		// A DashScope image batch can include filtered items. n is a maximum.
+		if in.protocol.Version != "dashscope-image-v1" {
+			meta.ExpectedOutputs = int(n)
+		}
 	}
 	if st, ok := pick("service_tier").(string); ok {
 		meta.ServiceTier = strings.TrimSpace(st)

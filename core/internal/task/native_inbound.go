@@ -535,6 +535,10 @@ func (s *Service) HandleDashScopeNativeGet(c *gin.Context) {
 		return
 	}
 	meta := parseTaskRequestMeta(t.RequestMetaJSON)
+	if t.dashScopeImage() {
+		c.JSON(http.StatusOK, dashScopeImageQuery(t))
+		return
+	}
 	if t.Provider == "volcengine_media_enhance" || strings.HasPrefix(meta.InboundPath, "/api/v1/tools/") ||
 		strings.HasPrefix(strings.ToLower(t.Model), "vve-") ||
 		strings.HasPrefix(strings.ToLower(t.Model), "vvs-") {

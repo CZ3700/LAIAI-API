@@ -62,12 +62,20 @@ func (s *Service) HandleAlibabaCreate(c *gin.Context) {
 		return
 	}
 	model := strings.TrimSpace(obj["model"].(string))
-	params, ok := dashScopeVideoParams(obj)
-	if !ok {
+	image := relay.IsDashScopeImage(c.Request.URL.Path)
+	var params map[string]any
+	if image {
+		count, valid := relay.DashScopeImageCount(obj, false)
+		if !valid || c.GetHeader("X-DashScope-Sse") != "" {
+			taskErr(c, 400, "invalid asynchronous image parameters")
+			return
+		}
+		params = map[string]any{"n": int64(count)}
+	} else if params, ok = dashScopeVideoParams(obj); !ok {
 		taskErr(c, 400, "invalid DashScope parameters")
 		return
 	}
-	if !s.gateVideoCreate(c, key, model) {
+	if !s.checkFeature(c, key, image) || !s.gateTaskKey(c, key, model) {
 		return
 	}
 	t, err := s.submitHTTP(c, key, SubmitInput{
@@ -76,6 +84,10 @@ func (s *Service) HandleAlibabaCreate(c *gin.Context) {
 	})
 	if err != nil {
 		s.writeSubmitError(c, err)
+		return
+	}
+	if t.dashScopeImage() && t.Phase == phaseTerminal {
+		c.JSON(http.StatusOK, dashScopeImageQuery(t))
 		return
 	}
 	status := http.StatusOK

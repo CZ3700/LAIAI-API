@@ -83,9 +83,10 @@ func denyUnavailable(c *gin.Context) {
 }
 
 func (s *Service) gateVideoCreate(c *gin.Context, key *identity.APIKey, model string) bool {
-	if !s.checkFeature(c, key, false) {
-		return false
-	}
+	return s.checkFeature(c, key, false) && s.gateTaskKey(c, key, model)
+}
+
+func (s *Service) gateTaskKey(c *gin.Context, key *identity.APIKey, model string) bool {
 	if s.Gate == nil {
 		denyUnavailable(c)
 		return false
@@ -107,7 +108,11 @@ func (s *Service) checkFeature(c *gin.Context, key *identity.APIKey, image bool)
 		return false
 	}
 	if image && !ent.FeatureImages {
-		mjResp(c, 4, "image generation is not enabled for this organization", "")
+		if relay.VendorFamily(c.Request.Context()) == "alibaba" {
+			taskErr(c, 403, "image generation is not enabled for this organization")
+		} else {
+			mjResp(c, 4, "image generation is not enabled for this organization", "")
+		}
 		return false
 	}
 	if !image && !ent.FeatureVideo {

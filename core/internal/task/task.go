@@ -49,6 +49,7 @@ const (
 )
 
 type Task struct {
+	dashScopeImages   *relay.DashScopeImages
 	hideArtifacts     bool
 	Artifacts         []ArtifactView `gorm:"-" json:"artifacts,omitempty"`
 	expiry            bool
@@ -401,6 +402,10 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if err != nil {
 		return nil, err
 	}
+	image := relay.VendorFamily(ctx) == "alibaba" && relay.IsDashScopeImage(reqPath)
+	if image && !relay.AllowsDashScopeImagePrice(bRule, price) {
+		return nil, relay.ErrModelNotPriced
+	}
 	if err := planNativeProtocol(&rawIn, ad, ch.Provider, resolveTaskUpstreamModel(ch, binding, in.Model), policy); err != nil {
 		return nil, err
 	}
@@ -513,6 +518,10 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if cascadeState != nil && cascadeState.TargetResolution != "" {
 		features.Resolution = cascadeState.TargetResolution
 	}
+	if image {
+		features = relay.DashScopeImageFeatures(rawIn.RawBody, estTokens)
+		features.TimeMultiplier = &timeMult
+	}
 	featuresJSON := encodeFeaturesSnapshot(features)
 
 	var holdAmount decimal.Decimal
@@ -524,6 +533,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if bRule != nil {
 		bRulePID = bRule.PID
 		holdAmount = computeTaskRuleHold(binding, bRule, estTokens, ratio, features)
+	} else if image {
+		holdAmount = price.ImageUSD.Mul(decimal.NewFromInt(estTokens)).Mul(ratio)
+		featuresJSON = staticImageFeatures(features, price.ImageUSD)
 	} else {
 		holdAmount = price.ChatCost(0, 0, estTokens).Mul(ratio)
 		priceOutUSD = price.OutputUSDPer1M
@@ -533,6 +545,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	// 必须按实际预留的金额退还，不能沿用未舍入的内存值。
 	holdAmount = holdAmount.Round(8)
 	modality := ModalityForProvider(ch.Provider)
+	if image {
+		modality = "image"
+	}
 	var cascadeMeta *cascadeTaskMeta
 	if cascadeState != nil {
 		cascadeMeta = cascadeState.Meta
@@ -1222,6 +1237,9 @@ func (s *Service) repinTask(ctx context.Context, t *Task, candidate *submitCandi
 		if err := s.pinTaskRule(&priced, binding, nextBRule); err != nil {
 			return repinTaskGone
 		}
+		if t.dashScopeImage() && !priced.repinImagePrice(fallbackPrice, binding, nextBRule, tm) {
+			return repinTaskGone
+		}
 	}
 	upModel := resolveTaskUpstreamModel(next, binding, t.Model)
 	err := s.DB.Transaction(func(tx *gorm.DB) error {
@@ -1553,7 +1571,18 @@ func (s *Service) settleSuccessWithMeta(t *Task, meta string, result QueryResult
 		s.deferInvalidQuote(t)
 		return
 	}
-	if bRule != nil {
+	if t.dashScopeImage() {
+		actual, billingDetail, quoteErr = t.dashScopeImageCost(b, bRule, result.CompletionTokens, ratio)
+		if quoteErr != nil {
+			s.deferInvalidQuote(t)
+			return
+		}
+		if bRule != nil {
+			effDisc = ratio.Mul(b.EffectiveDiscount())
+			srcLabel = pricing.DiscountSourceLabel(b, ratio, decimal.NewFromInt(1))
+		}
+		ledgerReason = billingDetail
+	} else if bRule != nil {
 		effDisc = ratio.Mul(b.EffectiveDiscount())
 		srcLabel = pricing.DiscountSourceLabel(b, ratio, decimal.NewFromInt(1))
 		billTokens := result.CompletionTokens

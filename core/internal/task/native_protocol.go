@@ -198,7 +198,13 @@ func planNativeProtocol(in *SubmitInput, ad Adaptor, provider, model string, pol
 		plan.Action, plan.Native, err = supportedAction(strings.TrimPrefix(strings.TrimPrefix(path, "/v1"), "/"), action, chooseKlingAction(*in, model), "text-to-video", "image-to-video", "omni-video")
 	case aliTask:
 		plan = nativeProtocol{"dashscope-v1", "synthesis", path == relay.DashScopeVideo}
-		if path == relay.DashScopeImageVideo {
+		if ad.(aliTask).image {
+			if !relay.IsDashScopeImage(path) || !in.requireWorkflow {
+				return errUnsupportedAction
+			}
+			action, _, _ := strings.Cut(strings.TrimPrefix(path, "/api/v1/services/aigc/"), "/")
+			plan = nativeProtocol{"dashscope-image-v1", action, true}
+		} else if path == relay.DashScopeImageVideo {
 			plan.Action, plan.Native = "image2video", true
 		}
 		fields = dashFields
