@@ -385,6 +385,16 @@ func (e *ExtensionCall) decode(ctx context.Context, method string, raw []byte) (
 	if failure, ok := source["error"]; ok && failure != nil {
 		return nil, errUpstreamReported
 	}
+	if e.adapter.singleChoice {
+		if method != "decode" {
+			return nil, ErrAdapterOutput
+		}
+		choice, err := singleTextChoice(source)
+		if err != nil {
+			return nil, err
+		}
+		source = choice
+	}
 	projected, err := e.adapter.output.Apply(source)
 	if err != nil {
 		return nil, ErrAdapterOutput
@@ -558,6 +568,9 @@ func (s *ExtensionStore) trialPair(ctx context.Context, ad *compiledAdapter, met
 		sample, err := ad.output.Fixture(output)
 		if err != nil {
 			return nil, err
+		}
+		if ad.singleChoice {
+			sample = singleTextFixture(sample)
 		}
 		raw, err := json.Marshal(sample)
 		if err != nil {

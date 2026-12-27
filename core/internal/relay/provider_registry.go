@@ -86,6 +86,7 @@ type adapterManifest struct {
 }
 
 type compiledAdapter struct {
+	singleChoice   bool
 	manifest       adapterManifest
 	endpoint       forward.AdapterEndpoint
 	input, output  *forward.Mapping
@@ -192,7 +193,7 @@ func compileAdapter(keys map[string]ed25519.PublicKey, pkg SignedAdapter, now ti
 	if err != nil || !input.RequiredDirect("model") {
 		return nil, ErrAdapterUnavailable
 	}
-	output, err := forward.CompileMapping(m.Output, true)
+	output, singleChoice, err := compileAdapterOutput(m)
 	if err != nil {
 		return nil, ErrAdapterUnavailable
 	}
@@ -229,7 +230,8 @@ func compileAdapter(keys map[string]ed25519.PublicKey, pkg SignedAdapter, now ti
 	// Avoid retaining any caller-owned slices in the read-only registry.
 	m.Input = bytes.Clone(m.Input)
 	m.Output = bytes.Clone(m.Output)
-	return &compiledAdapter{manifest: m, endpoint: ep, input: input, output: output, script: pkg.Script, digest: pkg.digest(), expiresAt: pkg.ExpiresAt}, nil
+	return &compiledAdapter{manifest: m, endpoint: ep, input: input, output: output, singleChoice: singleChoice,
+		script: pkg.Script, digest: pkg.digest(), expiresAt: pkg.ExpiresAt}, nil
 }
 
 // unavailableAdapter is deliberately non-nil: all callers receive a normal
