@@ -1,38 +1,6 @@
 package relay
 
-import (
-	"bytes"
-	"sync"
-
-	"github.com/pkoukk/tiktoken-go"
-	tiktoken_loader "github.com/pkoukk/tiktoken-go-loader"
-)
-
-const hybridTokenFastThreshold = 8 << 10
-
-// tiktoken 精确化输入估算（知识库 §4.2，§7 P1-5）：
-//   - cl100k_base 单 codec（NewAPI 同款默认），离线词表内嵌——服务进程禁止运行时下载依赖
-//   - 仅用于 hold 预冻结的精度提升；capture 永远以上游真实 usage 为准
-//   - 非 OpenAI 系模型 cl100k 不精确，但远好于 chars/4；剩余偏差由 overage 机制兜底
-var (
-	encOnce sync.Once
-	enc     *tiktoken.Tiktoken
-)
-
-func encoder() *tiktoken.Tiktoken {
-	encOnce.Do(func() {
-		tiktoken.SetBpeLoader(tiktoken_loader.NewOfflineLoader())
-		e, err := tiktoken.GetEncoding("cl100k_base")
-		if err == nil {
-			enc = e
-		}
-	})
-	return enc
-}
-
-func countText(e *tiktoken.Tiktoken, s string) int64 {
-	return int64(len(e.Encode(s, nil, nil)))
-}
+import "bytes"
 
 // CountChatTokensFast uses exact BPE tokenization for <=8KB payloads and switches to
 // zero-alloc UTF-8/Base64 byte estimation for large prompts (safe because capture always settles on real usage).
