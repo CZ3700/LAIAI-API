@@ -16,6 +16,7 @@ func TestP11CloudKeyAdmission(t *testing.T) {
 	for i, p := range []struct{ provider, base string }{
 		{"vertex_express", "https://aiplatform.googleapis.com"},
 		{"bedrock_bearer", "https://bedrock-runtime.eu-west-1.amazonaws.com"},
+		{"dify_chat", "https://api.dify.ai"},
 	} {
 		makeChannel := func(tweak wireMap) (int, wireMap) {
 			input := wireMap{"name": fmt.Sprintf("test-cloud-%d", i), "provider": p.provider, "base_url": p.base, "models": []string{"public-chat"}, "api_key": "fixture-only"}
@@ -34,6 +35,9 @@ func TestP11CloudKeyAdmission(t *testing.T) {
 			{"upstream_path": "/override"},
 			{"header_override": `{"X-Override":"changed"}`},
 			{"api_key": "fixture|secret|us-east-1"},
+		}
+		if p.provider == "dify_chat" {
+			invalid = append(invalid, wireMap{"param_override": `{"user":"not-a-session"}`})
 		}
 		for _, change := range invalid {
 			if status, _ := makeChannel(change); status != 400 {
@@ -60,6 +64,7 @@ func TestP11CloudKeyLease(t *testing.T) {
 	for _, tc := range []struct{ provider, base, model string }{
 		{"vertex_express", "https://aiplatform.googleapis.com", "gemini-2.5-flash"},
 		{"bedrock_bearer", "https://bedrock-runtime.us-east-1.amazonaws.com", "amazon.nova-lite-v1:0"},
+		{"dify_chat", "https://api.dify.ai/v1", "fixture-app"},
 	} {
 		t.Run(tc.provider, func(t *testing.T) {
 			f := newCloudRig(t, tc.provider, tc.base, "fixture-old")
@@ -98,7 +103,10 @@ func TestP11CloudKeyLease(t *testing.T) {
 						return cloudReply(r, "application/json", []byte(gemOne))
 					}
 					if r.Header.Get("Authorization") != "Bearer "+value {
-						t.Error("wrong Bedrock lease")
+						t.Errorf("wrong bearer lease for %s", tc.provider)
+					}
+					if tc.provider == "dify_chat" {
+						return cloudReply(r, "application/json", []byte(difyAnswer))
 					}
 					return cloudReply(r, "application/json", []byte(`{"output":{"message":{"role":"assistant","content":[{"text":"ok"}]}},"stopReason":"end_turn","usage":{"inputTokens":11,"outputTokens":1,"totalTokens":12}}`))
 				}

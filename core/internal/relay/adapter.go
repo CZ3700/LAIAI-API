@@ -181,6 +181,8 @@ func adapterFor(provider string) adapter {
 		return unavailableAdapter{}
 	}
 	switch p.Adapter {
+	case "dify":
+		return &difyChatAdapter{}
 	case "anthropic":
 		return anthropicAdapter{}
 	case "gemini":

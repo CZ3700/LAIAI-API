@@ -27,6 +27,12 @@ func TestE01Registry(t *testing.T) {
 	old := map[string]adapter{"anthropic": anthropicAdapter{}, "azure": azureAdapter{}, "gemini": geminiAdapter{}, "vertex": vertexAdapter{}, "bedrock": bedrockAdapter{}, "volcengine": volcengineChatAdapter{}, "openai-responses": openaiResponsesAdapter{}}
 	for _, p := range ListProviders() {
 		want := old[p.Adapter]
+		if p.Name == ProviderDifyChat {
+			if p.Adapter != "dify" {
+				t.Errorf("Dify registration has family %q", p.Adapter)
+			}
+			want = &difyChatAdapter{}
+		}
 		if want == nil {
 			want = openaiAdapter{}
 		}

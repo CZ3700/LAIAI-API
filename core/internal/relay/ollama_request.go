@@ -94,14 +94,6 @@ func ollamaFields(m map[string]any, names ...string) bool {
 	return m != nil
 }
 
-func ollamaInteger(v any, low, high int) (int, bool) {
-	n, ok := toInt(v)
-	if f, isFloat := v.(float64); isFloat && float64(n) != f {
-		return 0, false
-	}
-	return n, ok && n >= low && n <= high
-}
-
 func ollamaSample(value any, max float64) bool {
 	var v float64
 	switch n := value.(type) {
@@ -165,7 +157,7 @@ func projectOllama(req map[string]any) (ollamaProjection, string) {
 			}
 			p.binding.suppressUsage = !include
 		case "n":
-			if _, ok := ollamaInteger(v, 1, 1); !ok {
+			if _, ok := chatIntegerInRange(v, 1, 1); !ok {
 				return p, k
 			}
 		case "tool_choice":
@@ -173,13 +165,13 @@ func projectOllama(req map[string]any) (ollamaProjection, string) {
 				return p, k
 			}
 		case "max_tokens", "max_completion_tokens":
-			n, ok := ollamaInteger(v, 1, math.MaxInt32)
+			n, ok := chatIntegerInRange(v, 1, math.MaxInt32)
 			if !ok || opts["num_predict"] != nil {
 				return p, "max_tokens"
 			}
 			opts["num_predict"] = n
 		case "seed":
-			n, ok := ollamaInteger(v, 0, math.MaxInt32)
+			n, ok := chatIntegerInRange(v, 0, math.MaxInt32)
 			if !ok {
 				return p, k
 			}

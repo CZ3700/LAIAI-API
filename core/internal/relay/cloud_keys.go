@@ -8,6 +8,8 @@ import (
 const (
 	ProviderVertexExpress = "vertex_express"
 	ProviderBedrockBearer = "bedrock_bearer"
+	ProviderDifyChat      = "dify_chat"
+	difyChatRoot          = "https://api.dify.ai"
 	vertexExpressRoot     = "https://aiplatform.googleapis.com"
 )
 
@@ -16,7 +18,7 @@ const (
 var bedrockBearerRoot = regexp.MustCompile(`^https://bedrock-runtime\.([a-z]{2}(?:-[a-z0-9]+)+-[0-9]+)\.amazonaws\.com$`)
 
 func CloudKeyProvider(provider string) bool {
-	return provider == ProviderVertexExpress || provider == ProviderBedrockBearer
+	return provider == ProviderVertexExpress || provider == ProviderBedrockBearer || provider == ProviderDifyChat
 }
 
 func ValidCloudAPIKey(key string) bool {
@@ -40,6 +42,8 @@ func ValidCloudKeyTarget(provider, root, converter, upstreamPath, headers string
 	}
 	root = strings.TrimSuffix(root, "/")
 	switch provider {
+	case ProviderDifyChat:
+		return root == difyChatRoot || root == difyChatRoot+"/v1"
 	case ProviderVertexExpress:
 		return root == vertexExpressRoot || root == vertexExpressRoot+"/v1"
 	case ProviderBedrockBearer:
@@ -49,6 +53,9 @@ func ValidCloudKeyTarget(provider, root, converter, upstreamPath, headers string
 }
 
 func (ch *Channel) validCloudKeyRoute() bool {
+	if ch.Provider == ProviderDifyChat && !ValidDifyParameters(ch.ParamOverride) {
+		return false
+	}
 	return ch.OwnerOrgID == 0 && ch.DefaultForwardRuleID == 0 &&
 		ValidCloudKeyTarget(ch.Provider, ch.BaseURL, ch.Converter, ch.UpstreamPath, ch.HeaderOverride)
 }

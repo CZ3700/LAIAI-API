@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
-	"errors"
 	"io"
 	"math"
 	"time"
@@ -86,14 +85,8 @@ func ollamaCounters(frame map[string]any, done bool) (gin.H, error) {
 	return counts, nil
 }
 
-type ollamaChunk struct {
-	done        bool
-	textBytes   int
-	data, usage []byte
-}
-
-func (s *ollamaReply) project(raw []byte, stream bool) (ollamaChunk, error) {
-	var out ollamaChunk
+func (s *ollamaReply) project(raw []byte, stream bool) (projectedChatChunk, error) {
+	var out projectedChatChunk
 	frame, ok := strictObject(raw)
 	if !ok {
 		return out, errInvalidOutput
@@ -240,66 +233,17 @@ func (d *ollamaDecoder) next() (protocolEvent, error) {
 	}
 }
 
-func ollamaEvent(data []byte) protocolEvent {
-	ev := protocolEvent{data: data}
-	ev.raw = append(ev.canonical(), '\n', '\n')
-	return ev
-}
-
 func (a *ollamaAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, error) {
 	sseHeaders(c)
 	s := a.reply(c)
-	p := chatProgress{expected: 1}
 	d := ollamaDecoder{br: acquireSSEReader4K(body)}
 	defer releaseSSEReader4K(d.br)
 	defer d.release()
-	ctx := c.Request.Context()
-	cfg := streamRuntimeFrom(ctx)
-	if cfg.grace > 0 {
-		cfg.tailUsage = func(ev *protocolEvent) {
-			if !p.modelOutput || p.finished || len(ev.data) == 0 || len(ev.data) > ordinaryEventBytes {
-				return
-			}
-			tail := s
-			item, err := tail.project(ev.data, true)
-			if err == nil && item.done {
-				_ = p.readUsage(item.usage)
-			}
+	return pipeProjectedChat(c, body, &d, s.suppressUsage, func(ev *protocolEvent, tail bool) (projectedChatChunk, error) {
+		if tail {
+			snapshot := s
+			return snapshot.project(ev.data, true)
 		}
-		ctx = withStreamRuntime(ctx, cfg)
-	}
-	textBytes := 0
-	err := pumpFrames(ctx, body, c.Writer, &d, func(ev *protocolEvent) error {
-		if len(ev.data) == 0 {
-			return nil
-		}
-		item, err := s.project(ev.data, true)
-		if err != nil {
-			return err
-		}
-		*ev = ollamaEvent(item.data)
-		if err := p.consume(c, ev); err != nil {
-			return err
-		}
-		textBytes += item.textBytes
-		if !item.done {
-			return nil
-		}
-		if s.suppressUsage {
-			if err := p.readUsage(item.usage); err != nil {
-				return err
-			}
-		}
-		done := ollamaEvent(sseDoneMarkerBytes)
-		err = p.consume(c, &done)
-		if errors.Is(err, errTerminalRead) {
-			ev.kind = eventCompleted
-		}
-		return err
+		return s.project(ev.data, true)
 	})
-	if err == nil && !p.finished {
-		err = errMissingTerminal
-	}
-	p.u.metadataOnly = !p.modelOutput && !p.u.completed
-	return p.u, textBytes, endStream(c, err)
 }

@@ -66,6 +66,8 @@ var providerProfiles = map[string]providerProfile{
 		Notes: "上游只支持 /v1/responses（Codex 系/只暴露 Responses 的网关）；对内 chat 契约,adapter 双向转换。base_url 必填"},
 	"advanced_custom": {DisplayName: "Advanced Custom（自定义路由）", DefaultBaseURL: "", Adapter: "openai",
 		Notes: "不写代码接自定义上游：converter 选格式转换器 + upstream_path 自定义端点 + header_override 自定义认证；SSRF 拦内网/metadata。base_url 必填"},
+	ProviderDifyChat: {DisplayName: "Dify Cloud Chat", DefaultBaseURL: difyChatRoot, Adapter: "dify",
+		Notes: "限单个用户文本，应用须允许空 inputs。每次重新创建会话，派发后不再尝试其他渠道。"},
 	ProviderBedrockBearer: {DisplayName: "AWS Bedrock (API Key)", Adapter: "bedrock",
 		Notes: "Chat 经 Converse、ConverseStream。base_url 必填，使用选定区域的 Bedrock Runtime HTTPS 根地址。凭据为单个 Bedrock API Key。"},
 	ProviderVertexExpress: {DisplayName: "Vertex AI Express", DefaultBaseURL: vertexExpressRoot, Adapter: "vertex",
