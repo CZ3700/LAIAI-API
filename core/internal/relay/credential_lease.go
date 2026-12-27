@@ -45,7 +45,19 @@ func (t CredentialTarget) query(tx *gorm.DB) *gorm.DB {
 }
 
 func credentialTarget(ch *Channel, id uint64) CredentialTarget {
+	if ch.inheritedCredential {
+		return CredentialTarget{ChannelID: ch.ID, OwnerOrgID: ch.OwnerOrgID, CredentialID: ch.inheritedSlot}
+	}
 	return CredentialTarget{ChannelID: ch.ID, OwnerOrgID: ch.OwnerOrgID, ConfigID: ch.SelectedConfigID, CredentialID: id}
+}
+
+// The lease belongs to the authority that owns the key. The effective
+// destination and the explicit inheritance grant are checked independently.
+func leaseScope(ch *Channel) string {
+	if ch.inheritedCredential {
+		return ch.inheritedScope
+	}
+	return credentialScope(ch)
 }
 
 // CredentialState is the only projection exposed by management endpoints.
@@ -380,7 +392,7 @@ func credentialSource(tx *gorm.DB, t CredentialTarget) (*Channel, string, error)
 			return nil, "", ErrCredentialUnavailable
 		}
 		HydrateChannelConfig(tx, &ch, t.ConfigID)
-		if ch.SelectedConfigID != t.ConfigID {
+		if ch.SelectedConfigID != t.ConfigID || ch.inheritedCredential || ch.credentialUnavailable {
 			return nil, "", ErrCredentialUnavailable
 		}
 	case t.CredentialID != 0:

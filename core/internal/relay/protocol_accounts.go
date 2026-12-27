@@ -37,15 +37,10 @@ func (r *Relay) currentProtocolAccounts(ctx context.Context, ch *Channel) bool {
 	}
 	current := &stored
 	if ch.SelectedConfigID != 0 {
-		var sub ChannelSubTargetMeta
-		result := db.Raw(`SELECT st.config_id, st.model_mapping_json,cc.provider_type,cc.base_url,cc.api_key_enc
-            FROM channel_sub_targets st JOIN channel_configs cc ON cc.id=st.config_id
-            WHERE st.channel_id=? AND st.config_id=? AND st.status=1 AND cc.status=1`, ch.ID, ch.SelectedConfigID).Scan(&sub)
-		if result.Error != nil || result.RowsAffected != 1 || sub.APIKeyEnc == "" {
+		HydrateChannelConfig(db, current, ch.SelectedConfigID)
+		if current.credentialUnavailable || current.inheritedCredential != ch.inheritedCredential || current.inheritedSlot != ch.inheritedSlot {
 			return false
 		}
-		stored.compile()
-		current = hydrateSubTarget(&stored, sub, &routedCandidate{ch: &stored})
 	} else {
 		if db.Where("channel_id=? AND status=?", ch.ID, CredentialActive).Order("id").Find(&stored.Credentials).Error != nil {
 			return false

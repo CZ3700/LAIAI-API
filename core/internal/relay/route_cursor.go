@@ -28,6 +28,7 @@ type routeCursor struct {
 	tiers             [][]*routedCandidate
 	parents, targets  map[uint64]bool
 	failedCredentials map[uint64]bool
+	failedAccounts    map[uint64]map[string]bool
 }
 
 func newRouteCursor(r *Relay, key *identity.APIKey, s *routeSnapshot, model string, parents, targets map[uint64]bool, policy string, pref *providerPref, sticky uint64) *routeCursor {
@@ -97,7 +98,7 @@ func (c *routeCursor) next(ctx context.Context) (*Channel, error) {
 			if c.parents[cand.ch.ID] {
 				continue
 			}
-			if sel := candidateForAttempt(cand, c.pref, c.targets, c.failedCredentials); sel != nil {
+			if sel := c.remainingCandidate(cand); sel != nil {
 				if c.affinity.Parent != 0 {
 					if match := c.matchAffinity(sel); match != nil {
 						sel = match
@@ -129,6 +130,27 @@ func (c *routeCursor) next(ctx context.Context) (*Channel, error) {
 // A credential rejection may try a sibling key on the same target. This
 // does not change the shared channel's weight or mutate the snapshot.
 func (c *routeCursor) fail(ch *Channel, credID uint64, credentialOnly bool) {
+	// Repeated references to an upstream must not revive a rejected
+	// account. A different explicit account on that upstream is still valid.
+	if cfg := finalConfigID(ch); credentialOnly && cfg != 0 {
+		enc := ch.CredentialEnc
+		if len(ch.Credentials) > 0 {
+			idx := slices.IndexFunc(ch.Credentials, func(k ChannelCredential) bool { return k.ID == credID })
+			if idx < 0 {
+				c.parents[ch.ID] = true
+				return
+			}
+			enc = ch.Credentials[idx].CredentialEnc
+		}
+		if c.failedAccounts == nil {
+			c.failedAccounts = make(map[uint64]map[string]bool)
+		}
+		if c.failedAccounts[cfg] == nil {
+			c.failedAccounts[cfg] = make(map[string]bool)
+		}
+		c.failedAccounts[cfg][credentialDigest(enc)] = true
+		return
+	}
 	if credentialOnly && credID != 0 && ch.SelectedConfigID == 0 {
 		if c.failedCredentials == nil {
 			c.failedCredentials = map[uint64]bool{}
@@ -185,10 +207,30 @@ func targetProvider(parent *Channel, s ChannelSubTargetMeta) string {
 }
 
 func candidateForAttempt(c *routedCandidate, pref *providerPref, targets, credentials map[uint64]bool) *routedCandidate {
+	cursor := routeCursor{pref: pref, targets: targets, failedCredentials: credentials}
+	return cursor.remainingCandidate(c)
+}
+
+func (c *routeCursor) rejectedAccount(cfg uint64, enc string) bool {
+	rejected := c.failedAccounts[cfg]
+	return len(rejected) > 0 && rejected[credentialDigest(enc)]
+}
+
+func (cursor *routeCursor) remainingCandidate(c *routedCandidate) *routedCandidate {
 	ch := c.ch
-	if len(ch.subTargets) == 0 && len(credentials) == 0 {
-		return c
+	cfg := finalConfigID(ch)
+	if len(ch.subTargets) == 0 {
+		if cfg != 0 && cursor.targets[cfg] {
+			return nil
+		}
+		if len(ch.Credentials) == 0 && cursor.rejectedAccount(cfg, ch.CredentialEnc) {
+			return nil
+		}
+		if len(cursor.failedCredentials) == 0 && len(cursor.failedAccounts[cfg]) == 0 {
+			return c
+		}
 	}
+	pref := cursor.pref
 	view := *ch
 	first := false
 	if len(ch.subTargets) > 0 {
@@ -196,7 +238,7 @@ func candidateForAttempt(c *routedCandidate, pref *providerPref, targets, creden
 		var best ChannelSubTargetMeta
 		view.subTargets = make([]ChannelSubTargetMeta, 0, len(ch.subTargets))
 		for _, sub := range ch.subTargets {
-			if targets[sub.ConfigID] {
+			if cursor.targets[sub.ConfigID] || cursor.rejectedAccount(sub.ConfigID, cmp.Or(sub.APIKeyEnc, ch.CredentialEnc)) {
 				continue
 			}
 			provider := targetProvider(ch, sub)
@@ -227,7 +269,7 @@ func candidateForAttempt(c *routedCandidate, pref *providerPref, targets, creden
 	} else if len(ch.Credentials) > 0 {
 		view.Credentials = make([]ChannelCredential, 0, len(ch.Credentials))
 		for _, cred := range ch.Credentials {
-			if !credentials[cred.ID] {
+			if !cursor.failedCredentials[cred.ID] && !cursor.rejectedAccount(cfg, cred.CredentialEnc) {
 				view.Credentials = append(view.Credentials, cred)
 			}
 		}

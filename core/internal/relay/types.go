@@ -28,6 +28,8 @@ type Channel struct {
 	hasSubRelations       bool
 	credentialUnavailable bool
 	inheritedCredential   bool
+	inheritedSlot         uint64
+	inheritedScope        string
 	preferenceProvider    string
 	credentialVersion     string
 	TargetRPM             int             `gorm:"-" json:"-"`

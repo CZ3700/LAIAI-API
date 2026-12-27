@@ -68,6 +68,7 @@ type retryBudget struct {
 	source             string
 	adapterModelPool   string
 	adapterModelDenied bool
+	credentialDenied   bool
 	again              bool
 	waitUntil          time.Time
 }

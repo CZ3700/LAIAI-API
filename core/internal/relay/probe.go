@@ -120,6 +120,9 @@ func probeFamily(provider string) string {
 // guarded=true（advanced_custom）时经 SSRF 拨号守卫（对抗 review：probe 曾用裸 r.Client，
 // 绕过 SSRF 边界可打内网/metadata 并回显响应）。
 func (r *Relay) ProbeChannel(ctx context.Context, apiKey, rawURL, provider string, guarded bool) *ProbeResult {
+	if !usableCredential(apiKey) && !(apiKey == "" && selfHostedKeyless(provider)) {
+		return &ProbeResult{Message: "channel has no usable credential"}
+	}
 	if !SupportsModelProbe(provider) {
 		return &ProbeResult{Message: "provider does not support model discovery"}
 	}
@@ -272,13 +275,9 @@ func (r *Relay) probeExisting(ctx context.Context, ch *Channel, guarded bool) *P
 	if usesExtension(ch) || ch.Provider == "vertex" || ch.Provider == "bedrock" {
 		return &ProbeResult{Message: "provider does not support model discovery"}
 	}
-	id, credEnc, _, credOK := r.dispatchCredential(ctx, ch, ch.OwnerOrgID, 0, "")
+	id, credEnc, cred, credOK := r.dispatchCredential(ctx, ch, ch.OwnerOrgID, 0, "")
 	if !credOK || ValidateDispatchCredential(ctx, r.DB, ch, ch.OwnerOrgID, id, "", credEnc) != nil {
 		return &ProbeResult{Message: "channel has no usable credential"}
-	}
-	cred, err := r.Keyring.Decrypt(credEnc)
-	if err != nil {
-		return &ProbeResult{Message: "credential decrypt failed"}
 	}
 	provider := ch.Provider
 	switch ch.Converter {

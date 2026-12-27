@@ -152,8 +152,8 @@ func (r *Relay) ProbeChannelProtocol(ctx context.Context, id uint64, request Pro
 			if account.ChannelID != ch.ID || ValidateDispatchCredential(ctx, r.DB, ch, 0, account.ID, request.Model, account.Enc) != nil || r.protocolPolicy().ProbeMode != mode || !r.currentProtocolAccounts(ctx, ch) {
 				return ErrProbeChanged
 			}
-			credential, err := r.decryptChannelCredential(account.Enc, "")
-			if err != nil || credential == "" {
+			credential, err := r.Keyring.Decrypt(account.Enc)
+			if err != nil || !usableCredential(credential) {
 				return ErrProbeFailed
 			}
 			if err := target.check(ctx, credential, feature); err != nil {

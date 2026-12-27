@@ -21,14 +21,9 @@ const channelTestTimeout = 30 * time.Second
 // 不计费、不写调用记录、不触发自动禁用——纯诊断。禁用中的非托管平台渠道也可测。
 func (r *Relay) TestChannel(ctx context.Context, ch *Channel, model string) *ChannelTestResult {
 	res := &ChannelTestResult{Model: model}
-	id, credEnc, _, credOK := r.dispatchCredential(ctx, ch, ch.OwnerOrgID, 0, model)
+	id, credEnc, credential, credOK := r.dispatchCredential(ctx, ch, ch.OwnerOrgID, 0, model)
 	if !credOK {
 		res.Message = "channel has no usable credential"
-		return res
-	}
-	credential, err := r.Keyring.Decrypt(credEnc)
-	if err != nil {
-		res.Message = "channel credential decrypt failed (key rotation issue?)"
 		return res
 	}
 	req := map[string]any{

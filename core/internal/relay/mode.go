@@ -86,7 +86,9 @@ type upstreamSpec struct {
 
 // applyAuth：按 spec 设置鉴权头。
 func (s upstreamSpec) applyAuth(req *http.Request, credential string) {
-	req.Header.Set(s.AuthHeader, s.AuthPrefix+credential)
+	if credential != "" {
+		req.Header.Set(s.AuthHeader, s.AuthPrefix+credential)
+	}
 }
 
 // modeUnsupportedErr：家族不支持该模态时的哨兵错误（不变量⑤：handler 等值判断，逐字保留）。
