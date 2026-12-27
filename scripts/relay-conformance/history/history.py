@@ -143,7 +143,7 @@ def compare(base, candidate, files):
     return dict(counts=dict(counts), unchanged=unchanged, rows=rows)
 
 
-def execute(folder, tree, pg, old, new, output, candidate):
+def execute(folder, tree, pg, old, new, output, candidate, *, valid_inputs=False):
     with ExitStack() as stack:
         spawn_pg(folder, pg, stack)
         dsn = "postgres://cutover@/postgres?" + urlencode(
@@ -157,9 +157,21 @@ def execute(folder, tree, pg, old, new, output, candidate):
                "TMPDIR": str(folder), "GOMAXPROCS": "3", "GIN_MODE": "release"}
         cmd = ["go", "test", "-json", "-p=1", "-tags=sonic", "-count=1",
                "-timeout=25m", "-exec=" + str(wrapper)]
+        if valid_inputs:
+            import controls
+            changed = controls.prepare(folder, old, ENV)
+            old = {**old, **changed}
+            cmd.append("-run=^(" + "|".join(sorted(controls.CASES)) + ")$")
+            if not candidate:
+                path = folder / "base.json"
+                write_json(path, {"Replace": {str(tree / k): str(v) for k, v in changed.items()}})
+                cmd.append("-overlay=" + str(path))
         if candidate:
             cmd.append("-overlay=" + str(overlay(folder, old, new)))
-        cmd.extend(["./core/...", "./relay/..."])
+        if valid_inputs:
+            cmd.extend("./core/internal/" + pkg for pkg in ("relay", "server", "task"))
+        else:
+            cmd.extend(["./core/...", "./relay/..."])
         with subprocess.Popen(cmd, cwd=tree, env=env, stdout=subprocess.PIPE) as proc, \
                 output.open("x", encoding="utf-8") as log:
             for line in proc.stdout:
@@ -186,7 +198,10 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--pg-bin", type=Path)
     parser.add_argument("--verify", action="store_true")
-    parser.add_argument("--require-unchanged", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--require-unchanged", action="store_true")
+    mode.add_argument("--valid-inputs", action="store_true",
+                      help="separate positive controls with matched fixtures, never original behavior")
     args = parser.parse_args()
     base, out = args.base.resolve(), args.out.resolve()
     roots = {"base": base, "candidate": ROOT}
@@ -194,7 +209,13 @@ def main():
     require(revisions["candidate"] != BASE, "expected a separate candidate")
     old, new = sources(base), sources(ROOT)
     tests = inventory(old)
+    if args.valid_inputs:
+        import controls
+        tests = controls.select(tests)
+        controls.touched()
     locked = dict(revisions=revisions, tests=fingerprint(tests), runner=digest(Path(__file__)))
+    if args.valid_inputs:
+        locked.update(controls=digest(Path(controls.__file__)), fixture_patch=controls.SHA)
     meta, report = out / "manifest.json", out / "summary.json"
     if args.verify:
         manifest = json.loads(meta.read_bytes())
@@ -210,17 +231,22 @@ def main():
             print("Collecting", arm, flush=True)
             target = out / (arm + ".jsonl")
             with TemporaryDirectory(prefix="history-", dir="/tmp") as tmp:
-                code = execute(Path(tmp).resolve(), tree, pg, old, new, target, arm == "candidate")
+                code = execute(Path(tmp).resolve(), tree, pg, old, new, target, arm == "candidate",
+                               valid_inputs=args.valid_inputs)
             manifest[arm] = dict(code=code, events=digest(target))
             require(revision(tree, "laiai_base" if arm == "base" else arm) == revisions[arm],
                     "source changed during replay")
         write_json(meta, manifest)
     result = review(out, manifest, tests)
+    if args.valid_inputs:
+        result = controls.label(result)
     if args.verify:
         require(result == json.loads(report.read_bytes()), "recomputed report differs")
     else:
         write_json(report, result)
     print(json.dumps(result["counts"], sort_keys=True))
+    if args.valid_inputs:
+        return int(not result["controls_passed"])
     if args.require_unchanged and not result["unchanged"]:
         return 1
     return 0
