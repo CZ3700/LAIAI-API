@@ -1,6 +1,6 @@
 # E05 双入口证据归并
 
-按**来源、方法、公开路径**关联 New API 的固定登记和 LAIAI 的五组回放。只对 LAIAI 的合成上游样本下结论。New API 只运行注册器盘点，没有运行对照业务。未连接真实厂商或生产环境，也未判定全模型兼容、真实媒体质量、性能或功能追平。
+按**来源、方法、公开路径**关联 New API 的固定登记和 LAIAI 的五组回放。只对 LAIAI 的合成上游样本下结论。New API 用于注册器盘点及可选的插件解码验证，没有运行对照业务。未连接真实厂商或生产环境，也未判定全模型兼容、真实媒体质量、性能或功能追平。
 
 ## 复核已归档的证据
 
@@ -68,6 +68,25 @@ python3 -B "$C/join.py" "$OUT" "$OUT/report-v2" --candidate "$CANDIDATE" --verif
 
 五组原生矩阵均启用 `-race -count=1 -tags=sonic`。百炼和创作原脚本只落表格，`record.py` 在原 `report()` 通过后保留测试状态与结构化观测，过滤普通日志，再复算一次核对结果。旧包缺少 `events.jsonl` 需要重采。不能从结果表反造事件。
 
+## 可选的输入补测
+
+两种补充可以单独或一起使用，不传参数时保持旧报告。按上述本机环境采集额外编码，输出目录须尚未创建。脚本在运行前后核对干净提交，沿用公共入口的专用测试库检查、竞态检测和 Caddy 配置。已有采集包可直接从 `--verify` 开始离线复核。示例中的 `$OUT/reference-formats` 来自[参考插件解码器](../formats/README.md)。
+
+```bash
+python3 -B "$C/host_encodings.py" --candidate "$CANDIDATE" --out "$OUT/host-encodings"
+python3 -B "$C/host_encodings.py" --candidate "$CANDIDATE" --out "$OUT/host-encodings" --verify
+extra=(--host-encodings "$OUT/host-encodings" --reference-formats "$OUT/reference-formats")
+python3 -B "$C/join.py" "$OUT" "$OUT/report-inputs" --candidate "$CANDIDATE" "${extra[@]}"
+python3 -B "$C/join.py" "$OUT" "$OUT/report-inputs" --candidate "$CANDIDATE" "${extra[@]}" --verify
+```
+
+`--host-encodings` 校验与主矩阵相同的 LAIAI 提交、Go 和 Caddy 版本。按测试全名绑定 10 个测试节点和 8 条观察。Gin 和 Caddy 各验证以下两组正例和拒绝，单列在 `host-encodings.tsv`，不加入主矩阵与准备样本。两种编码均未覆盖全部四类场景。
+
+- `POST /v1/images/edits` 的 JSON 样本缺图时返回 400，有效请求返回 200。回环上游检查图片列表、掩码等字段。
+- `POST /v1/videos` 的 multipart 文件样本为**条件支持**。未授予相应能力时返回 422。显式开通的 Sora 测试配置下返回 202，轮询一次，按本地任务号查询返回 200 并核实成功终态。
+
+每个正例均提交一次、实扣一次。两个拒绝场景均无外发、无实扣、无释放。`submits` 和 `polls` 分别为实际到达回环上游的提交和轮询数，`lookup_http` 为本地查询状态码，0 表示没有发起查询。
+
 ## 如何判读
 
 | 组 | 参考入口 | 动作或路径变体 | 主样本 | 准备 |
@@ -80,7 +99,7 @@ python3 -B "$C/join.py" "$OUT" "$OUT/report-v2" --candidate "$CANDIDATE" --verif
 | 合计 | 150 | 191 | 1,528 | 76 |
 
 - `routes.tsv` 保留全部 162 条登记。11 条占位和 1 条内部体验路由保留原因，样本数为 0。方法、模板或来源不同的行分别计数。同一处理器或别名不代表新增独立能力。
-- `实测输入` 取自 LAIAI 夹具。`input-gaps.tsv` 单列 64 条输入差距。图片编辑只测 multipart，JSON 未测。视频创建只测 JSON，multipart 未测。另有 62 条参考输入待确定，本地用 JSON 成功不代表 New API 的请求类型已核实。空白的未测输入列也不能据此解释为完全覆盖。
+- `实测输入` 取自 LAIAI 夹具。基础报告的 `input-gaps.tsv` 单列 64 条差距。主矩阵的图片编辑只测 multipart，视频创建只测 JSON。另有 62 条参考输入待确定。只加本地编码补测时余 62 条，只加参考插件解码时余 2 条。两项都通过时仅保留表头。该表只核对已登记的请求类型，不能推断所有字段、协议动作或厂商兼容。
 - `matrix.tsv` 对每个变体要求 Gin、Caddy 各有成功、无权限、无能力或资源不可用、上游或依赖失败四类。主机组的 `calls` 与厂商组的 `submits/polls/reads` 含义不同，空白表示该组无此列。`setup.tsv` 仅列厂商组显式记录的准备样本。其他辅助请求随场景断言，不另计样本。
 - `dimensions.tsv` 按渠道标签、插件、插件下的模型声明和宿主协议操作逐项列出结构说明与候选名称，均标记未测。候选为空只表示当前盘点规则没有匹配。保留编号、通用驱动回落、订阅渠道和客户端兼容须分开解释。
 - `report.md` 与 `summary.json` 汇总范围、计数和摘要。复算会从 [原始注册](../inventory/README.md) 重建各表，复用各组事件判定与渲染规则，检查完整启动和通过顺序、命令、提交、工作树状态与工具版本。缺失、冲突、错版或样本重复均以非零退出。摘要用于核对文件一致性，无法独立证明采集环境或抵御整套证据被替换。升级参考版本时须重新审核注册摘要、排除项、分组和变体。

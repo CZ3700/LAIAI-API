@@ -15,6 +15,7 @@ from unittest import mock
 
 import join
 import record
+from test_host_encodings import events as encoding_fixture
 
 
 def digest(path):
@@ -180,6 +181,28 @@ class BundleTest(unittest.TestCase):
         routes.write_bytes(join.tsv(new_rows))
         self.edit("host/summary.json", lambda obj: obj["files"].update({"routes.tsv": digest(routes)}))
         self.reject()
+
+    def test_extra_encodings_are_scoped_to_the_two_inputs(self):
+        # Only this temporary copy uses unit fixtures. No services or external captures.
+        extra = self.root / "fixture-encodings"
+        tools = join.tool_versions(read_json(self.root / "host/summary.json"))
+        join.export(extra, join.encoding_files(encoding_fixture(), self.commit, tools), False)
+        baseline = join.build(self.root, self.commit)
+        joined = join.build(self.root, self.commit, host_encodings=extra)
+        for filename in ("matrix.tsv", "setup.tsv", "dimensions.tsv"):
+            self.assertEqual(joined[filename], baseline[filename])
+        summary = join.decode(joined["summary.json"])
+        self.assertEqual((summary["cases"], summary["setup"]), (1528, 76))
+        self.assertEqual(summary["host_encodings"]["transports"], {"gin": 4, "caddy": 4})
+        self.assertEqual(len(table(joined["host-encodings.tsv"])), 8)
+        self.assertEqual(len(table(joined["input-gaps.tsv"])), 62)
+        self.assertEqual(summary["input_coverage"], dict(reference_unknown=62, untested=[]))
+        self.assertEqual(sum(int(r["样本数"]) for r in table(joined["routes.tsv"])), 1528)
+        self.assertIn("条件支持", joined["report.md"].decode())
+        self.edit("fixture-encodings/summary.json", lambda info: info.update(candidate="f" * 40))
+        with self.assertRaises(ValueError):
+            join.run(self.root, self.out, self.commit, False, host_encodings=extra)
+        self.assertFalse(self.out.exists())
 
     def test_rehashed_test_tree_changes(self):
         # Match the source collectors' formatting. Change only the test identity,

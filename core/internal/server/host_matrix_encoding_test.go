@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,36 @@ import (
 
 // These wire formats are separate probes. They do not add observations to
 // the host matrix or imply that every image or video provider accepts them.
+type hostEncoding struct {
+	Transport  string `json:"transport"`
+	Method     string `json:"method"`
+	Reference  string `json:"reference"`
+	Input      string `json:"input"`
+	Scenario   string `json:"case"`
+	HTTP       int    `json:"http"`
+	Result     string `json:"result"`
+	Submits    int32  `json:"submits"`
+	Polls      int32  `json:"polls"`
+	LookupHTTP int    `json:"lookup_http"`
+	Captures   int    `json:"captured"`
+	Releases   int    `json:"released"`
+}
+
+func (row hostEncoding) emit(t *testing.T, before, after hostTotals) {
+	t.Helper()
+	row.Transport = hostPlane(t)
+	if row.Transport == "gateway" {
+		row.Transport = "gin"
+	}
+	row.Captures = after.Captures - before.Captures
+	row.Releases = after.Releases - before.Releases
+	raw, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("HOST_ENCODING %s", raw)
+}
+
 func TestE05ImageEditsJSON(t *testing.T) {
 	const path = "/v1/images/edits"
 	const body = `{"model":"img-test","image":["https://image.invalid/a.png","https://image.invalid/b.png"],"mask":"https://image.invalid/mask.png","prompt":"merge","response_format":"b64_json"}`
@@ -32,14 +63,20 @@ func TestE05ImageEditsJSON(t *testing.T) {
 	exerciseVendorIngress(t, mediaServer(t, r.peer, "gateway"), func(t *testing.T, target string) {
 		before, state := calls.Load(), hostLedger(t, r)
 		code, raw := hostSend(t, target, "POST", path, r.key, "application/json", []byte(`{"model":"img-test","prompt":"merge"}`))
-		if code != 400 || !hostError(raw) || calls.Load() != before || hostLedger(t, r) != state {
+		after := hostLedger(t, r)
+		row := hostEncoding{Method: "POST", Reference: path, Input: "json", Scenario: "missing-image",
+			HTTP: code, Result: "no_dispatch", Submits: calls.Load() - before}
+		if code != 400 || !hostError(raw) || row.Submits != 0 || after != state {
 			t.Fatalf("missing source image should fail before dispatch, HTTP %d", code)
 		}
+		row.emit(t, state, after)
 		code, raw = hostSend(t, target, "POST", path, r.key, "application/json", []byte(body))
-		after := hostLedger(t, r)
-		if code != 200 || !hostJSONEqual(raw, hostImageResult) || calls.Load()-before != 1 || after.Captures-state.Captures != 1 || after.Releases != state.Releases {
+		after = hostLedger(t, r)
+		row.Scenario, row.HTTP, row.Result, row.Submits = "success", code, "decoded", calls.Load()-before
+		if code != 200 || !hostJSONEqual(raw, hostImageResult) || row.Submits != 1 || after.Captures-state.Captures != 1 || after.Releases != state.Releases {
 			t.Fatalf("JSON image edit delivery or settlement failed, HTTP %d", code)
 		}
+		row.emit(t, state, after)
 	})
 }
 
@@ -108,10 +145,14 @@ func TestE05VideoCreateMultipart(t *testing.T) {
 				state, posts, reads := hostLedger(t, r), submits.Load(), polls.Load()
 				code, raw := hostSend(t, target, "POST", mediaPath, r.key, mime, []byte(body))
 				doc := hostVideoDecode(t, raw)
+				row := hostEncoding{Method: "POST", Reference: mediaPath, Input: "multipart", Scenario: scenario, HTTP: code}
 				if scenario == "no-capability" {
-					if code != 422 || !hostError(raw) || submits.Load() != posts || polls.Load() != reads || hostLedger(t, r) != state {
+					after := hostLedger(t, r)
+					row.Result, row.Submits, row.Polls = "no_dispatch", submits.Load()-posts, polls.Load()-reads
+					if code != 422 || !hostError(raw) || row.Submits != 0 || row.Polls != 0 || after != state {
 						t.Fatalf("ungranted multipart request should fail before dispatch, HTTP %d", code)
 					}
+					row.emit(t, state, after)
 					return
 				}
 				id, _ := doc["id"].(string)
@@ -122,10 +163,13 @@ func TestE05VideoCreateMultipart(t *testing.T) {
 				code, raw = hostSend(t, target, "GET", mediaPath+"/"+id, r.key, "", nil)
 				doc = hostVideoDecode(t, raw)
 				after := hostLedger(t, r)
-				if code != 200 || !hostVideoMatches(doc, id, "succeeded") || submits.Load()-posts != 1 || polls.Load()-reads != 1 ||
+				row.Result, row.LookupHTTP = "succeeded", code
+				row.Submits, row.Polls = submits.Load()-posts, polls.Load()-reads
+				if code != 200 || !hostVideoMatches(doc, id, "succeeded") || row.Submits != 1 || row.Polls != 1 ||
 					after.Captures-state.Captures != 1 || after.Releases != state.Releases {
 					t.Fatalf("multipart video did not settle once, HTTP %d", code)
 				}
+				row.emit(t, state, after)
 			})
 		})
 	}

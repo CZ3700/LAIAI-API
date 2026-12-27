@@ -30,6 +30,12 @@ CASES = ("success", "unauthorized", "unsupported", "upstream_failure")
 PLANES = ("gin", "caddy")
 EFFECTS = ("submits", "polls", "reads", "captured", "released")
 MEASUREMENTS = ("transport", "case", "http", "result", "calls", *EFFECTS)
+GAP_FIELDS = ("来源", "方法", "公开路径", "输入", "实测输入", "未测输入", "输入核对")
+ENCODING_MARKER = " HOST_ENCODING "
+IMAGE_TEST, VIDEO_TEST = "TestE05ImageEditsJSON", "TestE05VideoCreateMultipart"
+IMAGE_PATH, VIDEO_PATH = "/v1/images/edits", "/v1/videos"
+ENCODING_COMMAND = ["go", "test", "-p", "1", "-tags=sonic", "-race", "-count=1", "-timeout=6m",
+                    "-json", "-run", f"^({IMAGE_TEST}|{VIDEO_TEST})$", "./core/internal/server"]
 
 
 def module(name):
@@ -65,9 +71,9 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def tsv(rows):
+def tsv(rows, fields=None):
     dst = io.StringIO(newline="")
-    writer = csv.DictWriter(dst, fieldnames=rows[0].keys(), delimiter="\t", lineterminator="\n")
+    writer = csv.DictWriter(dst, fieldnames=fields or rows[0].keys(), delimiter="\t", lineterminator="\n")
     writer.writeheader()
     writer.writerows(rows)
     return dst.getvalue().encode()
@@ -96,15 +102,22 @@ def check_grid(key, variants, cells):
 def check_events(name, events):
     """The older per-vendor readers count successes but don't check all event ordering."""
     running, seen = [], set()
-    marker = GROUPS[name][-1]
+    encoding_probe = name == "host-encodings"
+    marker = ENCODING_MARKER if encoding_probe else GROUPS[name][-1]
+    observations = []
     for i, event in enumerate(events):
         test, action = event.get("Test", ""), event["Action"]
         require(event.get("Package") == PACKAGE, f"{name} unexpected Go package")
-        allowed = {"Action", "Test", "Package", "Time"}
+        allowed = {"Action", "Package", "Test"}
         if action == "output":
             allowed.add("Output")
-        elif action == "pass":
-            allowed.add("Elapsed")
+        if encoding_probe:
+            # record.retain strips timing, ordinary logs and all other fields.
+            require("Test" not in event or test, "empty encoding test name")
+        else:
+            allowed.add("Time")
+            if action == "pass":
+                allowed.add("Elapsed")
         require(event.keys() <= allowed, f"{name} unknown fields on {action}")
         if not test:
             require(i == len(events) - 1 and action == "pass" and not running,
@@ -112,6 +125,8 @@ def check_events(name, events):
         elif action == "run":
             # The test name may itself contain a slash, e.g. a full request path.
             nested = test.startswith(running[-1] + "/") if running else "/" not in test
+            if encoding_probe:
+                nested = test.rpartition("/")[0] == (running[-1] if running else "")
             require(test not in seen and nested, f"{name} unexpected run {test}")
             running.append(test)
             seen.add(test)
@@ -123,7 +138,12 @@ def check_events(name, events):
                     f"{name} failed, skipped or unrecognized event")
             payload = decode(event["Output"].partition(marker)[2])
             require(type(payload.get("http")) is int, f"{name} invalid HTTP status type")
+            if encoding_probe:
+                require(event["Output"].startswith(marker), "unfiltered encoding observation")
+                observations.append((test, payload))
     require(seen and not running and not events[-1].get("Test"), f"{name} incomplete Go events")
+    if encoding_probe:
+        return seen, observations
     if name == "host":
         # Only the host suite embeds paths containing slashes in subtest names.
         # Its fixture plan validates every parent and exact observation owner.
@@ -318,9 +338,81 @@ def reference_inputs(rows, folder, inputs):
     return dict(paths=len(entries), variants=len(cases), cases=len(cases) * len(formats.KINDS))
 
 
+def tool_versions(info):
+    tools = {k: info[k] for k in ("go", "caddy")}
+    require(re.fullmatch(r"go version go\d+\.\d+\.\d+ [\w.-]+/[\w.-]+", tools["go"])
+            and re.fullmatch(r"v\d+\.\d+\.\d+[^\r\n]*", tools["caddy"]), "invalid tool versions")
+    return tools
+
+
+def encoding_rows(events):
+    """Bind each extra observation to the exact Go subtest and its measured effects."""
+    seen, observations = check_events("host-encodings", events)
+    expected = {}
+    nodes = {IMAGE_TEST, VIDEO_TEST, VIDEO_TEST + "/no-capability", VIDEO_TEST + "/granted"}
+    for boundary, plane in module("host").PLANES.items():
+        image = IMAGE_TEST + "/" + boundary
+        denied = VIDEO_TEST + "/no-capability/" + boundary
+        granted = VIDEO_TEST + "/granted/" + boundary
+        nodes.update((image, denied, granted))
+        for test, path, kind, case, code, result, posts, polls, lookup in (
+            (image, IMAGE_PATH, "json", "missing-image", 400, "no_dispatch", 0, 0, 0),
+            (image, IMAGE_PATH, "json", "success", 200, "decoded", 1, 0, 0),
+            (denied, VIDEO_PATH, "multipart", "no-capability", 422, "no_dispatch", 0, 0, 0),
+            (granted, VIDEO_PATH, "multipart", "granted", 202, "succeeded", 1, 1, 200),
+        ):
+            expected[test, case] = dict(transport=plane, method="POST", reference=path, input=kind, case=case,
+                                        http=code, result=result, submits=posts, polls=polls, lookup_http=lookup,
+                                        captured=posts, released=0)
+    require(seen == nodes, "encoding test tree mismatch")
+    rows = []
+    for test, row in observations:
+        want = expected.pop((test, row.get("case")), None)
+        require(want and json_bytes(row) == json_bytes(want), "misassigned, duplicate or invalid encoding observation")
+        rows.append(dict(test=test, **{field: row[field] for field in want}))
+    require(not expected and len(rows) == 8, "incomplete encoding observations")
+    return rows
+
+
+def encoding_files(raw, candidate, tools):
+    require(re.fullmatch("[0-9a-f]{40}", candidate), "expected full encoding candidate SHA")
+    rows = encoding_rows([decode(line) for line in raw.splitlines()])
+    files = {"events.jsonl": raw, "host-encodings.tsv": tsv(rows)}
+    summary = dict(scope="synthetic-loopback-host-encodings", candidate=candidate, dirty=False, reference=PIN,
+                   caddy_enabled=True, command=ENCODING_COMMAND, **tool_versions(tools),
+                   paths=2, cases=len(rows), transports=Counter(r["transport"] for r in rows),
+                   outcomes=Counter(r["case"] for r in rows), files={k: digest(v) for k, v in files.items()})
+    files["summary.json"] = json_bytes(summary)
+    return files
+
+
+def verify_encodings(folder, candidate, tools=None):
+    if tools is None:
+        tools = decode((folder / "summary.json").read_bytes())
+    files = encoding_files((folder / "events.jsonl").read_bytes(), candidate, tools)
+    export(folder, files, True)
+    return files
+
+
+def match_encodings(rows):
+    index = by_key(rows)
+    expected = {
+        ("host", "POST", IMAGE_PATH): ("multipart", "json", "JSON 补测成功与缺图拒绝"),
+        ("host", "POST", VIDEO_PATH): ("json", "multipart", "multipart 条件支持，补测开通成功与未开通拒绝"),
+    }
+    pending = {k for k, row in index.items() if row["输入核对"] == "部分输入未测"}
+    require(pending == expected.keys(), "host encoding paths do not match input gaps")
+    for key, (main, extra, _) in expected.items():
+        row = index[key]
+        require(row["分组"] == "host" and row["样本数"] == "8" and row["输入"] == "json|multipart"
+                and row["实测输入"] == main and row["未测输入"] == extra, f"unexpected host input {key}")
+    for key, (main, extra, note) in expected.items():
+        detail = f"主矩阵仅 {main}，Gin 和 Caddy 各四类，见 matrix.tsv。{extra} 各两类，见 host-encodings.tsv"
+        index[key].update(实测输入="json|multipart", 未测输入="", 输入核对=note, 依据=detail)
+
+
 def input_gaps(rows):
-    fields = ("来源", "方法", "公开路径", "输入", "实测输入", "未测输入", "输入核对")
-    gaps = [{k: row[k] for k in fields} for row in rows
+    gaps = [{k: row[k] for k in GAP_FIELDS} for row in rows
             if row["输入核对"] in {"部分输入未测", "参考输入待确定"}]
     missing = [dict(source=r["来源"], method=r["方法"], path=r["公开路径"], input=r["未测输入"])
                for r in gaps if r["未测输入"]]
@@ -361,6 +453,13 @@ def report(summary):
         note = (f"参考端 {supplement['paths']} 条原生 POST 路径的 {supplement['variants']} 个变体分别用 JSON、"
                 f"multipart、表单与空请求体核对，共 {supplement['cases']} 次。JSON 样本通过解码和意图校验，"
                 "其余三类样本在插件入口被拒绝。只对照载荷类型，未证明同一请求字段、上游转换或响应等价。")
+    host_note = ("本地 `POST /v1/images/edits` 只测了 multipart，JSON 未测。"
+                 "`POST /v1/videos` 只测了 JSON，multipart 未测。")
+    if "host_encodings" in summary:
+        host_note = ("[两种补充编码](host-encodings.tsv) 在 Gin 和 Caddy 各测一次成功和一次明确拒绝，共 8 条，"
+                     "不计入主矩阵及准备样本。图片编辑 JSON 成功，缺图返回 400。视频创建 multipart 为条件支持，"
+                     "仅在显式允许该能力时受理，轮询后查得成功。未开通该能力时返回 422。两类拒绝均无派发和实扣。"
+                     "补充编码未覆盖主矩阵的全部四类场景。\n\n")
     lines = [
         "# E05 本地双入口复核",
         "",
@@ -380,11 +479,9 @@ def report(summary):
         "两个 Gemini 通配入口各测三种动作。MJ 采用无前缀与三种具名速度。Suno 两种提交和 Vertex 两种操作分别计入"
         "[主矩阵](matrix.tsv)。[准备样本](setup.tsv) 单列。别名和变体数不能解释为独立能力数。",
         "",
-        "## 仍需独立验证",
+        "## 补充输入与验证边界" if "host_encodings" in summary else "## 仍需独立验证",
         "",
-        "本地 `POST /v1/images/edits` 只测了 multipart，JSON 未测。"
-        "`POST /v1/videos` 只测了 JSON，multipart 未测。"
-        + note,
+        host_note + note,
         "",
         f"[结构差异账](dimensions.tsv) 保留 60 个渠道标签，其中 {summary['unmapped_drivers']} 个无候选名称"
         "（含保留编号和特殊类型）。17 个插件包含 6 个请求处理插件。"
@@ -397,12 +494,10 @@ def report(summary):
     return "\n".join(lines).encode()
 
 
-def build(root, candidate, reference_formats=None):
+def build(root, candidate, reference_formats=None, host_encodings=None):
     info, catalog, raw = inventory(root / "inventory", candidate)
     host = decode((root / "host/summary.json").read_bytes())
-    tools = {k: host[k] for k in ("go", "caddy")}
-    require(re.fullmatch(r"go version go\d+\.\d+\.\d+ [\w.-]+/[\w.-]+", tools["go"])
-            and re.fullmatch(r"v\d+\.\d+\.\d+[^\r\n]*", tools["caddy"]), "invalid tool versions")
+    tools = tool_versions(host)
     inputs = {"inventory/manifest.json": digest((root / "inventory/manifest.json").read_bytes())}
     proofs, groups, matrix, setup = {}, {}, [], []
     for name in GROUPS:
@@ -414,6 +509,11 @@ def build(root, candidate, reference_formats=None):
     rows = route_table(catalog, proofs)
     if reference_formats:
         supplement = reference_inputs(rows, reference_formats, inputs)
+    if host_encodings:
+        encodings = verify_encodings(host_encodings, candidate, tools)
+        match_encodings(rows)
+        for name in ("summary.json", "events.jsonl"):
+            inputs["host-encodings/" + name] = digest(encodings[name])
     unresolved, coverage = input_gaps(rows)
     gaps, counts = dimensions(raw)
     summary = dict(scope="laiai-synthetic-loopback", candidate=candidate, reference=PIN, dirty=False,
@@ -427,14 +527,18 @@ def build(root, candidate, reference_formats=None):
     if reference_formats:
         summary["reference_decoders"] = supplement
     files = {"routes.tsv": tsv(rows), "matrix.tsv": tsv(matrix), "setup.tsv": tsv(setup),
-             "input-gaps.tsv": tsv(unresolved), "dimensions.tsv": tsv(gaps), "report.md": report(summary)}
+             "input-gaps.tsv": tsv(unresolved, GAP_FIELDS), "dimensions.tsv": tsv(gaps)}
+    if host_encodings:
+        measured = decode(encodings["summary.json"])
+        summary["host_encodings"] = {k: measured[k] for k in ("paths", "cases", "transports", "outcomes")}
+        files["host-encodings.tsv"] = encodings["host-encodings.tsv"]
+    files["report.md"] = report(summary)
     summary["files"] = {k: digest(v) for k, v in files.items()}
     files["summary.json"] = json_bytes(summary)
     return files
 
 
-def run(root, out, candidate, verify, reference_formats=None):
-    files = build(root, candidate, reference_formats)
+def export(out, files, verify):
     if verify:
         require(set(p.name for p in out.iterdir()) == set(files), "missing or unexpected exports")
         for name, data in files.items():
@@ -445,16 +549,21 @@ def run(root, out, candidate, verify, reference_formats=None):
             (out / name).write_bytes(data)
 
 
+def run(root, out, candidate, verify, reference_formats=None, host_encodings=None):
+    export(out, build(root, candidate, reference_formats, host_encodings), verify)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, help="capture root containing inventory and all five groups")
     parser.add_argument("out", type=Path, help="new directory, or an existing report for --verify")
     parser.add_argument("--candidate", required=True, help="expected full LAIAI commit")
     parser.add_argument("--reference-formats", type=Path, help="re-verify supplementary plugin decoder evidence")
+    parser.add_argument("--host-encodings", type=Path, help="re-verify the two extra host wire formats")
     parser.add_argument("--verify", action="store_true", help="compare every existing export, without writing")
     args = parser.parse_args()
     try:
-        run(args.root, args.out, args.candidate, args.verify, args.reference_formats)
+        run(args.root, args.out, args.candidate, args.verify, args.reference_formats, args.host_encodings)
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, StopIteration, csv.Error) as exc:
         sys.exit(f"E05 拒判，{exc}")
     print("E05 本地合成证据复核通过，150 条入口、191 个变体、1528 格主样本、76 条准备。")
