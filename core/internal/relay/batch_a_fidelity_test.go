@@ -130,14 +130,13 @@ func TestGeminiPartsFidelity(t *testing.T) {
 	}
 }
 
-// 保真闭环（审查修）：reasoning_content 经 anthropic egress 还原为可见 text 块、responses egress
-// 还原为 reasoning item——原生方言端点不再静默丢思考。
+// P07：无签名 reasoning 不能作为 Messages 正文，Responses 则有独立 reasoning item。
 func TestInboundEgressReasoningRestore(t *testing.T) {
 	openaiResp := `{"id":"chatcmpl-1","model":"gemini","choices":[{"message":{` +
 		`"content":"the answer","reasoning_content":"my thinking"},"finish_reason":"stop"}],` +
 		`"usage":{"prompt_tokens":5,"completion_tokens":10}}`
 
-	// anthropic egress：reasoning 作为可见 text 块（不丢）
+	// Messages 正文仅包含可见回答。
 	antBody, ok := openaiRespToAnthropic([]byte(openaiResp))
 	if !ok {
 		t.Fatal("openaiRespToAnthropic failed")
@@ -148,11 +147,11 @@ func TestInboundEgressReasoningRestore(t *testing.T) {
 			Text string `json:"text"`
 		} `json:"content"`
 	}
-	if json.Unmarshal(antBody, &ant) != nil || len(ant.Content) < 2 {
+	if json.Unmarshal(antBody, &ant) != nil || len(ant.Content) != 1 {
 		t.Fatalf("anthropic content = %s", antBody)
 	}
-	if ant.Content[0].Text != "my thinking" || ant.Content[1].Text != "the answer" {
-		t.Fatalf("anthropic egress reasoning not restored before content: %s", antBody)
+	if ant.Content[0].Type != "text" || ant.Content[0].Text != "the answer" || strings.Contains(string(antBody), "my thinking") {
+		t.Fatalf("unsigned reasoning in Messages answer: %s", antBody)
 	}
 
 	// responses egress：reasoning 作为标准 reasoning item
