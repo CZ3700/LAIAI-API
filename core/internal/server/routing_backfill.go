@@ -286,149 +286,21 @@ func promoteChannelModelsToListedTx(tx *gorm.DB, ch *relay.Channel, models []str
 		return nil
 	}
 	if err := tx.Model(&pricing.ModelRuleBinding{}).
-		Where("model IN ? AND is_listed = 0", cleaned).
-		Updates(map[string]any{"is_listed": 1, "is_active": 1}).Error; err != nil && !isMissingSchemaErr(err) {
+		Where("model IN ? AND is_listed = 0 AND is_active = 1", cleaned).
+		Update("is_listed", 1).Error; err != nil && !isMissingSchemaErr(err) {
 		return fmt.Errorf("promote channel models to listed: %w", err)
 	}
 	return nil
 }
 
-// syncChannelNormalizedRelations replaces normalized channel_groups, channel_models, and channel_sub_targets for ch.
-func (s *Server) syncChannelNormalizedRelations(
-	ctx context.Context,
-	tx *gorm.DB,
-	ch *relay.Channel,
-	groups []string,
-	models []string,
-	modelMapping map[string]string,
-	modelForwardRules map[string]uint64,
-	modelBillingRules map[string]uint64,
-	subChannelIDs []uint64,
-) error {
-	if tx == nil || ch == nil || ch.ID == 0 {
-		return nil
-	}
-
-	cleanedGroups := normalizeGroupList(groups)
-	if ch.OwnerOrgID == 0 && len(cleanedGroups) == 0 {
-		cleanedGroups = []string{"default"}
-	}
-	if ch.OwnerOrgID == 0 {
-		if err := ensureGroupsExistTx(tx, cleanedGroups); err != nil {
-			return fmt.Errorf("ensure channel groups: %w", err)
-		}
-		if err := tx.Where("channel_id = ?", ch.ID).Delete(&relay.ChannelGroupMeta{}).Error; err != nil {
-			if !isMissingSchemaErr(err) {
-				return fmt.Errorf("clear channel_groups: %w", err)
-			}
-		} else if len(cleanedGroups) > 0 {
-			rows := make([]relay.ChannelGroupMeta, 0, len(cleanedGroups))
-			for _, g := range cleanedGroups {
-				rows = append(rows, relay.ChannelGroupMeta{
-					ChannelID: ch.ID,
-					GroupName: g,
-					Status:    1,
-				})
-			}
-			if err := tx.Create(&rows).Error; err != nil && !isMissingSchemaErr(err) {
-				return fmt.Errorf("insert channel_groups: %w", err)
-			}
-		}
-	}
-
-	if err := tx.Where("channel_id = ?", ch.ID).Delete(&relay.ChannelModelMeta{}).Error; err != nil {
-		if !isMissingSchemaErr(err) {
-			return fmt.Errorf("clear channel_models: %w", err)
-		}
-	} else if len(models) > 0 {
-		uidByModel := make(map[string]uint64, len(models))
-		var bindings []pricing.ModelRuleBinding
-		if err := tx.Select("model, uid").Where("model IN ?", models).Find(&bindings).Error; err == nil {
-			for _, b := range bindings {
-				if b.UID > 0 {
-					uidByModel[b.Model] = b.UID
-				}
-			}
-		}
-		rows := make([]relay.ChannelModelMeta, 0, len(models))
-		seenM := make(map[string]struct{}, len(models))
-		for _, m := range models {
-			m = strings.TrimSpace(m)
-			if m == "" {
-				continue
-			}
-			if _, ok := seenM[m]; ok {
-				continue
-			}
-			seenM[m] = struct{}{}
-			var fwdID, billID uint64
-			if modelForwardRules != nil {
-				fwdID = modelForwardRules[m]
-			}
-			if modelBillingRules != nil {
-				billID = modelBillingRules[m]
-			}
-			rows = append(rows, relay.ChannelModelMeta{
-				ChannelID:      ch.ID,
-				Model:          m,
-				ModelUID:       uidByModel[m],
-				UpstreamModel:  strings.TrimSpace(modelMapping[m]),
-				ForwardRuleID:  fwdID,
-				BillingRuleID:  billID,
-				ResMappingJSON: "{}",
-				Enabled:        1,
-			})
-		}
-		if len(rows) > 0 {
-			if err := tx.Create(&rows).Error; err != nil && !isMissingSchemaErr(err) {
-				return fmt.Errorf("insert channel_models: %w", err)
-			}
-		}
-	}
-
-	if err := promoteChannelModelsToListedTx(tx, ch, models); err != nil {
-		return err
-	}
-
-	if err := tx.Where("channel_id = ?", ch.ID).Delete(&ChannelSubTargetRow{}).Error; err != nil {
-		if !isMissingSchemaErr(err) {
-			return fmt.Errorf("clear channel_sub_targets: %w", err)
-		}
-	} else {
-		cleanSubs := compactUintIDs(subChannelIDs)
-		if len(cleanSubs) > 0 {
-			var existingIDs []uint64
-			if err := tx.Table("channel_configs").Where("id IN ?", cleanSubs).Pluck("id", &existingIDs).Error; err != nil {
-				if !isMissingSchemaErr(err) {
-					return fmt.Errorf("check sub target configs: %w", err)
-				}
-			} else if len(existingIDs) > 0 {
-				validSet := make(map[uint64]bool, len(existingIDs))
-				for _, id := range existingIDs {
-					validSet[id] = true
-				}
-				rows := make([]ChannelSubTargetRow, 0, len(cleanSubs))
-				for _, sid := range cleanSubs {
-					if !validSet[sid] {
-						continue
-					}
-					rows = append(rows, ChannelSubTargetRow{
-						ChannelID:        ch.ID,
-						ConfigID:         sid,
-						RPMLimit:         0,
-						Status:           1,
-						ModelMappingJSON: "{}",
-					})
-				}
-				if len(rows) > 0 {
-					if err := tx.Create(&rows).Error; err != nil && !isMissingSchemaErr(err) {
-						return fmt.Errorf("insert channel_sub_targets: %w", err)
-					}
-				}
-			}
-		}
-	}
-	return nil
+// RunRoutingMaintenance is only called by the offline migrate command.
+// A failed migration must leave neither half-written presets nor a partial
+// normalized index. Ordinary reads and process starts never invoke it.
+func RunRoutingMaintenance(ctx context.Context, db *gorm.DB) error {
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		s := &Server{db: tx, now: time.Now}
+		return s.EnsureRoutingNormalizedBackfill(ctx)
+	})
 }
 
 func (s *Server) nextModelUID(ctx context.Context, tx *gorm.DB) uint64 {
@@ -1108,8 +980,14 @@ func (s *Server) backfillSeedAudio15ForwardRule(ctx context.Context, db *gorm.DB
 func (s *Server) loadChannelGroupsMap(ctx context.Context) map[uint64][]string {
 	out := map[uint64][]string{}
 	var rows []relay.ChannelGroupMeta
-	if err := s.readOnly().WithContext(ctx).Where("status = 1").Find(&rows).Error; err == nil {
+	if err := s.readOnly().WithContext(ctx).Find(&rows).Error; err == nil {
 		for _, r := range rows {
+			if out[r.ChannelID] == nil {
+				out[r.ChannelID] = []string{}
+			}
+			if r.Status != 1 {
+				continue
+			}
 			if g := strings.TrimSpace(r.GroupName); g != "" {
 				out[r.ChannelID] = append(out[r.ChannelID], g)
 			}

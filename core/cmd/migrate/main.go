@@ -4,12 +4,14 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
 
 	"github.com/laiai/laiai-next/core/internal/dbopen"
 	"github.com/laiai/laiai-next/core/internal/migrate"
+	"github.com/laiai/laiai-next/core/internal/server"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -17,6 +19,7 @@ import (
 func main() {
 	dir := flag.String("dir", "../migrations", "migrations directory")
 	statusOnly := flag.Bool("status", false, "show applied/pending and exit")
+	routing := flag.Bool("routing-backfill", false, "after SQL migrations explicitly populate legacy routing and missing presets offline")
 	flag.Parse()
 
 	dsn := os.Getenv("LAIAI_DSN")
@@ -51,5 +54,12 @@ func main() {
 	}
 	if len(ran) == 0 {
 		fmt.Println("up to date")
+	}
+	if *routing {
+		if err := server.RunRoutingMaintenance(context.Background(), db); err != nil {
+			fmt.Fprintf(os.Stderr, "routing backfill failed: %v\n", err)
+			os.Exit(2)
+		}
+		fmt.Println("routing backfill complete")
 	}
 }

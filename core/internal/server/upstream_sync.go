@@ -18,7 +18,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/ark"
 	"github.com/laiai/laiai-next/core/internal/relay"
-	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
 
@@ -521,7 +520,7 @@ func (s *Server) syncSingleChannelConfigRate(ctx context.Context, id uint64, tri
 	applied := AppliedChannelRate(matched.Ratio, row.UpstreamSyncRateAdd, upCurr, stCurr, currRate)
 	prevRate := row.Rate
 
-	if err := s.db.WithContext(ctx).Model(&channelConfigRow{}).Where("id = ?", row.ID).Updates(map[string]any{
+	if err := updateChannelConfig(s.db.WithContext(ctx), row.ID, map[string]any{
 		"rate":                   applied,
 		"upstream_currency":      upCurr,
 		"site_currency":          stCurr,
@@ -529,7 +528,7 @@ func (s *Server) syncSingleChannelConfigRate(ctx context.Context, id uint64, tri
 		"currency_rate":          currRate,
 		"upstream_synced_at":     now,
 		"updated_at":             now,
-	}).Error; err != nil {
+	}); err != nil {
 		return recordFailure("更新上游配置倍率失败: " + err.Error())
 	}
 
@@ -552,15 +551,6 @@ func (s *Server) syncSingleChannelConfigRate(ctx context.Context, id uint64, tri
 	_ = s.db.WithContext(ctx).Create(&logEntry).Error
 	s.pruneChannelConfigSyncLogs(ctx, row.ID)
 
-	// 将最新采购倍率同步到直接绑定此预设（非 HA 虚拟组）的模型渠道。
-	metaMap := s.loadV1ChannelMetaMap()
-	for chID, meta := range metaMap {
-		if meta.PresetID != nil && *meta.PresetID == row.ID && meta.RawProviderType != "high_availability_group" && applied > 0 {
-			_ = s.db.WithContext(ctx).Model(&relay.Channel{}).
-				Where("id = ?", chID).
-				Update("upstream_cost_ratio", decimal.NewFromFloat(applied)).Error
-		}
-	}
 	s.invalidateCache(relay.KindChannel, "")
 
 	_ = s.db.WithContext(ctx).First(&row, row.ID).Error

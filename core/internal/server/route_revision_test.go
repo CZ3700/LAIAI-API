@@ -1,0 +1,233 @@
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"github.com/laiai/laiai-next/core/internal/forward"
+	"github.com/laiai/laiai-next/core/internal/migrate"
+	"github.com/laiai/laiai-next/core/internal/pricing"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/laiai/laiai-next/core/internal/relay"
+	"github.com/laiai/laiai-next/core/internal/server/v1compat"
+)
+
+func TestR01ConfigReadOnly(t *testing.T) {
+	f, db := setupRulesAdminTest(t)
+	if err := v1compat.EnsurePresetRules(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE forward_rules SET name=?, remark=? WHERE eid=?", "manual-name", "retain-this", "18992").Error; err != nil {
+		t.Fatal(err)
+	}
+	w := adminDo(t, f, "POST", "/api/v1/channel-configs", map[string]any{"name": "protected", "provider_type": "openai", "base_url": "https://example.test", "api_key": "synthetic", "rate": 1, "weight": 2}, true)
+	var cfg struct{ Data struct{ ID uint64 } }
+	if json.Unmarshal(w.Body.Bytes(), &cfg) != nil || cfg.Data.ID == 0 {
+		t.Fatalf("config %d", w.Code)
+	}
+	id := createTestV1Channel(t, f, map[string]any{"name": "read-only", "provider_type": "high_availability_group", "models": []string{"m"}, "groups": []string{"default"}, "status": 1, "config": map[string]any{"sub_channels": []uint64{cfg.Data.ID}}})
+	for _, s := range []string{
+		"UPDATE channel_groups SET status=0,priority_override=88 WHERE channel_id=?",
+		"UPDATE channel_models SET enabled=0,weight_override=44 WHERE channel_id=?",
+		"UPDATE channel_sub_targets SET rpm_limit=7,priority_override=14 WHERE channel_id=?",
+	} {
+		res := db.Exec(s, id)
+		if res.Error != nil || res.RowsAffected != 1 {
+			t.Fatalf("prepare %v affected=%d", res.Error, res.RowsAffected)
+		}
+	}
+	// Compare every persisted field except the deliberately edited channel
+	// note and its own modification time. Never print credentials on failure.
+	read := func() map[string][]map[string]any {
+		out := map[string][]map[string]any{}
+		for _, table := range []string{"forward_rules", "billing_rules", "channel_models", "channel_groups", "channel_sub_targets", "channel_configs", "channels", "channel_credentials", "model_rule_bindings"} {
+			var rows []map[string]any
+			if err := db.Table(table).Order("rowid").Find(&rows).Error; err != nil {
+				t.Fatal(err)
+			}
+			if table == "channels" {
+				for _, row := range rows {
+					delete(row, "updated_at")
+					delete(row, "remark")
+				}
+			}
+			out[table] = rows
+		}
+		return out
+	}
+	before := read()
+	for range 2 {
+		if err := f.srv.WarmCaches(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 10 {
+		for _, path := range []string{"/api/admin/forward-rules", "/api/v1/forward-rules", "/api/v1/billing-rules", "/api/v1/models", "/api/v1/channels"} {
+			if w := adminDo(t, f, http.MethodGet, path, nil, true); w.Code != 200 {
+				t.Fatalf("GET %s = %d", path, w.Code)
+			}
+		}
+	}
+	afterRead := read()
+	for table, v := range before {
+		if !reflect.DeepEqual(v, afterRead[table]) {
+			t.Errorf("reads mutated %s", table)
+		}
+	}
+	w = adminDo(t, f, http.MethodPut, fmt.Sprintf("/api/v1/channels/%d", id), map[string]any{"remark": "operator note"}, true)
+	if w.Code != 200 {
+		t.Fatalf("PATCH status %d", w.Code)
+	}
+	after := read()
+	for table, v := range before {
+		if !reflect.DeepEqual(v, after[table]) {
+			t.Errorf("unrelated edit mutated %s", table)
+		}
+	}
+	var got relay.Channel
+	if db.First(&got, id).Error != nil || got.Remark != "operator note" {
+		t.Fatal("requested update was not applied")
+	}
+}
+
+func TestR01RoutingMaintenance(t *testing.T) {
+	db := openIsolatedPGTestDB(t)
+	if _, err := migrate.Up(db, os.DirFS(filepath.Join("..", "..", "..", "migrations"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunRoutingMaintenance(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	var count int64
+	if err := db.Table("forward_rules").Count(&count).Error; err != nil || count < 57 {
+		t.Fatalf("presets %d %v", count, err)
+	}
+	if err := db.Exec(`UPDATE forward_rules SET name='operator owned', config_json='{"target_type":"manual"}' WHERE eid='18992'`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := RunRoutingMaintenance(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	var after int64
+	var rule forward.ForwardRule
+	if db.Table("forward_rules").Count(&after).Error != nil || after != count || db.First(&rule, "eid=?", "18992").Error != nil || rule.Name != "operator owned" || !strings.Contains(rule.ConfigJSON, "manual") {
+		t.Fatalf("destructive re-run %d -> %d", count, after)
+	}
+}
+
+func TestR01RelationPatch(t *testing.T) {
+	f, db := setupRulesAdminTest(t)
+	id := createTestV1Channel(t, f, map[string]any{"name": "test", "models": []string{"keep", "drop"}, "groups": []string{"default", "edge"}, "status": 1, "config": map[string]any{"retain": true}})
+	path := fmt.Sprintf("/api/v1/channels/%d", id)
+	for _, sql := range []string{"UPDATE channel_groups SET status=0,priority_override=88 WHERE channel_id=? AND group_name='edge'", "UPDATE channel_models SET enabled=0,weight_override=44 WHERE channel_id=? AND model='keep'"} {
+		if err := db.Exec(sql, id).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range []map[string]any{
+		{"name": "renamed"},
+		{"models": []string{"keep", "add"}, "groups": []string{"default", "edge"}, "config": map[string]any{"other": 1}},
+		{"groups": []string{}, "models": []string{}},
+		{"groups": []string{"edge", "default"}, "models": []string{"keep", "add"}},
+	} {
+		w := adminDo(t, f, "PUT", path, p, true)
+		if w.Code != 200 {
+			t.Fatalf("patch %v = %d", p, w.Code)
+		}
+		if groups, ok := p["groups"].([]string); ok && len(groups) == 0 {
+			if !strings.Contains(w.Body.String(), `"groups":[]`) {
+				t.Fatal("empty membership fell back to default")
+			}
+			var n int64
+			if err := db.Table("channel_groups").Where("channel_id=? AND status=1", id).Count(&n).Error; err != nil || n != 0 {
+				t.Fatal("retained groups after clearing")
+			}
+		}
+	}
+	var cm relay.ChannelModelMeta
+	var cg relay.ChannelGroupMeta
+	var ch relay.Channel
+	if db.Where("channel_id=? AND model='keep'", id).Take(&cm).Error != nil || cm.Enabled != 0 || cm.WeightOverride != 44 {
+		t.Error("disabled model changed")
+	}
+	if db.Where("channel_id=? AND group_name='edge'", id).Take(&cg).Error != nil || cg.Status != 0 || cg.PriorityOverride == nil || *cg.PriorityOverride != 88 {
+		t.Error("disabled group changed")
+	}
+	if db.First(&ch, id).Error != nil || !strings.Contains(ch.ConfigJSON, `"retain":true`) || ch.Name != "renamed" {
+		t.Error("partial configuration overwritten")
+	}
+	for _, p := range []map[string]any{{"name": "illegal", "config": map[string]any{"sub_channels": []uint64{4711}}}, {"name": "illegal", "model_mapping": map[string]string{"re:[": "x"}}} {
+		if w := adminDo(t, f, "PUT", path, p, true); w.Code != 400 {
+			t.Fatalf("invalid %v got %d", p, w.Code)
+		}
+	}
+	if db.First(&ch, id).Error != nil || ch.Name != "renamed" {
+		t.Error("failed patch persisted")
+	}
+	if err := db.Exec("CREATE TRIGGER force_rollback BEFORE INSERT ON channel_models BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	if w := adminDo(t, f, "PUT", path, map[string]any{"name": "bad", "models": []string{"new"}}, true); w.Code != 500 {
+		t.Fatalf("fault %d", w.Code)
+	}
+	if db.First(&ch, id).Error != nil || ch.Name != "renamed" {
+		t.Error("rollback failed")
+	}
+}
+func TestR01RuleReferences(t *testing.T) {
+	f, db := setupRulesAdminTest(t)
+	for i := 1; i <= 3; i++ {
+		r := forward.ForwardRule{ID: uint64(i), EID: fmt.Sprint(13000 + i), Name: fmt.Sprint("rule_", i), IsActive: 1, Category: "聊天", ConfigJSON: "{}"}
+		if i == 3 {
+			r.Category = "视频"
+		}
+		if err := db.Create(&r).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	origin := pricing.ModelRuleBinding{Model: "public", ModelAlias: "manual", UID: 88, Mid: "m-88", Remark: "retain", ForwardRuleIDs: "[1,2]", IsActive: 1, IsListed: 1, EnableLogContent: 1}
+	if err := db.Create(&origin).Error; err != nil {
+		t.Fatal(err)
+	}
+	if w := adminDo(t, f, "PUT", "/api/admin/model-rule-bindings/public", map[string]any{"display_name": "label"}, true); w.Code != 200 {
+		t.Fatalf("binding patch %d", w.Code)
+	}
+	var b pricing.ModelRuleBinding
+	if db.First(&b, "model=?", "public").Error != nil || b.ForwardRuleIDs != "[1,2]" || b.UID != 88 || b.Remark != "retain" || b.EnableLogContent != 1 || b.ModelAlias != "manual" || b.DisplayName != "label" {
+		t.Error("binding lost hidden fields")
+	}
+	id := createTestV1Channel(t, f, map[string]any{"name": "active", "models": []string{"public"}, "default_forward_rule_id": 1, "model_forward_rules": map[string]uint64{"public": 1}})
+	path := "/api/admin/forward-rules/1"
+	w := adminDo(t, f, "PUT", path, map[string]any{"is_active": false}, true)
+	if w.Code != 409 || !strings.Contains(w.Body.String(), "public") || !strings.Contains(w.Body.String(), "channel_ids") {
+		t.Errorf("reference guard %d", w.Code)
+	}
+	for _, rid := range []int{1, 3, 999} {
+		if w := adminDo(t, f, "PUT", path, map[string]any{"is_active": false, "replacement_rule_id": rid}, true); w.Code != 409 {
+			t.Errorf("incompatible %d accepted", rid)
+		}
+	}
+	if w := adminDo(t, f, "PUT", path, map[string]any{"is_active": false, "replacement_rule_id": 2}, true); w.Code != 200 {
+		t.Fatalf("replacement %d", w.Code)
+	}
+	var ch relay.Channel
+	var cm relay.ChannelModelMeta
+	if db.First(&b, "model=?", "public").Error != nil || b.ForwardRuleIDs != "[2]" || db.First(&ch, id).Error != nil || ch.DefaultForwardRuleID != 2 || db.Where("channel_id=?", id).Take(&cm).Error != nil || cm.ForwardRuleID != 2 {
+		t.Error("partial replacement")
+	}
+	path = "/api/admin/forward-rules/2"
+	if w := adminDo(t, f, "DELETE", path, nil, true); w.Code != 409 {
+		t.Fatal("dangling delete")
+	}
+	if w := adminDo(t, f, "PUT", path, map[string]any{"is_active": false, "disable_dependents": true}, true); w.Code != 200 {
+		t.Fatalf("disable dependencies %d", w.Code)
+	}
+	if db.First(&b, "model=?", "public").Error != nil || b.IsActive != 0 || db.First(&ch, id).Error != nil || ch.Status == 1 || db.Where("channel_id=?", id).Take(&cm).Error != nil || cm.Enabled == 1 {
+		t.Error("incomplete dependency disable")
+	}
+}

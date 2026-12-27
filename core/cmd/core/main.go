@@ -205,9 +205,6 @@ func runCore(log *slog.Logger) (code int) {
 
 		jobs.goRun(func(ctx context.Context) {
 			runStartupLeaderInit(ctx, leaderLease, log, func(ctx context.Context) {
-				if err := apiSrv.EnsureRoutingNormalizedBackfill(ctx); err != nil {
-					log.Warn("startup routing normalized backfill failed", "err", err)
-				}
 				stuckCutoff := stuckHoldCutoff(time.Now(), cfg.StreamMaxDuration)
 				if n, err := ledger.SweepStuckHolds(db.WithContext(ctx), "usage", stuckCutoff, 500); err != nil {
 					log.Error("startup stuck hold sweep failed", "err", err)

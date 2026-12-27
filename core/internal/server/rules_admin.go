@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"cmp"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +17,7 @@ import (
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"github.com/shopspring/decimal"
-	"gorm.io/gorm/clause"
+	"gorm.io/gorm"
 )
 
 func parseUintIDParam(c *gin.Context, name string) (uint64, bool) {
@@ -251,6 +250,7 @@ func (n *nullableUint64) UnmarshalJSON(data []byte) error {
 }
 
 type billingRuleReq struct {
+	ruleResolution
 	PID                     string           `json:"pid"`
 	Name                    string           `json:"name"`
 	ProviderID              nullableUint64   `json:"provider_id"`
@@ -289,44 +289,6 @@ func validateBillingRuleFields(billingType, billingRule, pricingTiers, extConfig
 		return errors.New("pricing_tiers must be valid JSON")
 	}
 	return pricing.ValidateTimeMultiplierConfig(extConfig)
-}
-
-func (s *Server) listedModelsUsingBillingRule(ctx context.Context, ruleID uint64) ([]string, error) {
-	models := []string{}
-	if err := s.db.WithContext(ctx).
-		Table("model_rule_bindings").
-		Where("billing_rule_id = ? AND is_listed = 1", ruleID).
-		Order("model ASC").
-		Pluck("model", &models).Error; err != nil {
-		return nil, err
-	}
-	var cmModels []string
-	if err := s.db.WithContext(ctx).
-		Table("channel_models").
-		Where("billing_rule_id = ? AND enabled = 1", ruleID).
-		Order("model ASC").
-		Pluck("model", &cmModels).Error; err != nil && !isMissingSchemaErr(err) {
-		return nil, err
-	}
-	if len(cmModels) == 0 {
-		return models, nil
-	}
-	seen := make(map[string]struct{}, len(models)+len(cmModels))
-	merged := make([]string, 0, len(models)+len(cmModels))
-	for _, m := range models {
-		if _, ok := seen[m]; !ok {
-			seen[m] = struct{}{}
-			merged = append(merged, m)
-		}
-	}
-	for _, m := range cmModels {
-		if _, ok := seen[m]; !ok {
-			seen[m] = struct{}{}
-			merged = append(merged, m)
-		}
-	}
-	slices.Sort(merged)
-	return merged, nil
 }
 
 func (s *Server) adminListBillingRules(c *gin.Context) {
@@ -465,21 +427,6 @@ func (s *Server) adminUpdateBillingRule(c *gin.Context) {
 		return
 	}
 
-	if req.IsActive != nil && !bool(*req.IsActive) && cur.IsActive == 1 {
-		models, err := s.listedModelsUsingBillingRule(ctx, id)
-		if err != nil {
-			fail(c, http.StatusInternalServerError, "check billing rule references failed")
-			return
-		}
-		if len(models) > 0 {
-			c.JSON(http.StatusConflict, gin.H{
-				"error":                    "billing rule is still used by listed models",
-				"listed_models_using_rule": models,
-			})
-			return
-		}
-	}
-
 	updates := map[string]any{}
 	if strings.TrimSpace(req.Name) != "" {
 		updates["name"] = strings.TrimSpace(req.Name)
@@ -537,8 +484,7 @@ func (s *Server) adminUpdateBillingRule(c *gin.Context) {
 		return
 	}
 
-	if err := db.Model(&pricing.BillingRule{}).Where("id = ?", id).Updates(updates).Error; err != nil {
-		fail(c, http.StatusConflict, "update billing rule failed")
+	if !s.changeReferencedRule(c, id, true, req.ruleResolution, updates) {
 		return
 	}
 	s.writeAudit(c, "billing_rule_update", strconv.FormatUint(id, 10), "updated billing rule "+cur.PID)
@@ -567,20 +513,7 @@ func (s *Server) adminDeleteBillingRule(c *gin.Context) {
 		fail(c, http.StatusConflict, "system billing rule cannot be deleted")
 		return
 	}
-	models, err := s.listedModelsUsingBillingRule(ctx, id)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "check billing rule references failed")
-		return
-	}
-	if len(models) > 0 {
-		c.JSON(http.StatusConflict, gin.H{
-			"error":                    "billing rule is still used by listed models",
-			"listed_models_using_rule": models,
-		})
-		return
-	}
-	if err := db.Where("id = ?", id).Delete(&pricing.BillingRule{}).Error; err != nil {
-		fail(c, http.StatusInternalServerError, "delete billing rule failed")
+	if !s.changeReferencedRule(c, id, true, ruleResolution{}, nil) {
 		return
 	}
 	s.writeAudit(c, "billing_rule_delete", strconv.FormatUint(id, 10), "deleted billing rule "+cur.PID)
@@ -591,6 +524,7 @@ func (s *Server) adminDeleteBillingRule(c *gin.Context) {
 // ── 数据驱动转发规则（forward_rules） ────────────────────────
 
 type forwardRuleReq struct {
+	ruleResolution
 	EID         string          `json:"eid"`
 	Name        string          `json:"name"`
 	RuleType    string          `json:"rule_type"`
@@ -604,7 +538,6 @@ type forwardRuleReq struct {
 
 func (s *Server) adminListForwardRules(c *gin.Context) {
 	ctx := c.Request.Context()
-	_ = s.EnsureForwardRulePresetsAndMigrations(ctx)
 	rows := []forward.ForwardRule{}
 	if err := s.readOnly().WithContext(ctx).Order("sort_order ASC, id ASC").Find(&rows).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "list forward rules failed")
@@ -735,8 +668,7 @@ func (s *Server) adminUpdateForwardRule(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "nothing to update")
 		return
 	}
-	if err := db.Model(&forward.ForwardRule{}).Where("id = ?", id).Updates(updates).Error; err != nil {
-		fail(c, http.StatusConflict, "update forward rule failed")
+	if !s.changeReferencedRule(c, id, false, req.ruleResolution, updates) {
 		return
 	}
 	s.writeAudit(c, "forward_rule_update", strconv.FormatUint(id, 10), "updated forward rule "+cur.EID)
@@ -760,8 +692,7 @@ func (s *Server) adminDeleteForwardRule(c *gin.Context) {
 		fail(c, http.StatusConflict, "system forward rule cannot be deleted")
 		return
 	}
-	if err := db.Where("id = ?", id).Delete(&forward.ForwardRule{}).Error; err != nil {
-		fail(c, http.StatusInternalServerError, "delete forward rule failed")
+	if !s.changeReferencedRule(c, id, false, ruleResolution{}, nil) {
 		return
 	}
 	s.writeAudit(c, "forward_rule_delete", strconv.FormatUint(id, 10), "deleted forward rule "+cur.EID)
@@ -802,7 +733,9 @@ func (s *Server) adminUpsertModelRuleBinding(c *gin.Context) {
 	ctx := c.Request.Context()
 	db := s.db.WithContext(ctx)
 	var req modelRuleBindingReq
-	if err := c.ShouldBindJSON(&req); err != nil {
+	raw, err := c.GetRawData()
+	var fields map[string]json.RawMessage
+	if err != nil || json.Unmarshal(raw, &req) != nil || json.Unmarshal(raw, &fields) != nil {
 		fail(c, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -894,10 +827,11 @@ func (s *Server) adminUpsertModelRuleBinding(c *gin.Context) {
 		IsActive:              isActive,
 		SortOrder:             req.SortOrder,
 	}
-	if err := db.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "model"}},
-		UpdateAll: true,
-	}).Create(&row).Error; err != nil {
+	if err := db.Transaction(func(tx *gorm.DB) error { return upsertBindingPatch(tx, &row, fields, false) }); err != nil {
+		if errors.Is(err, errRuleConflict) {
+			fail(c, http.StatusConflict, err.Error())
+			return
+		}
 		fail(c, http.StatusInternalServerError, "upsert model rule binding failed")
 		return
 	}

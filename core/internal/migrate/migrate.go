@@ -3,7 +3,7 @@
 // 约定：
 //   - 迁移文件命名 NNNN_name.sql（NNNN 递增，字典序即执行序），存于仓库 migrations/
 //   - 每个文件在单事务内执行；失败整体回滚，已应用版本记录在 schema_migrations
-//   - 文件内语句以 ";" 结尾分割；**字符串字面量中禁止出现分号**（项目纪律，换取无解析器依赖）
+//   - 按引号和注释外的分号切分，支持 PostgreSQL 美元引号函数体
 //   - 只有 Up，没有 Down——回滚靠备份恢复（旧平台 Migration runbook 决策延续）
 package migrate
 
@@ -159,29 +159,4 @@ func isAlreadyExists(err error) bool {
 	return strings.Contains(s, "already exists") ||
 		strings.Contains(s, "duplicate column") ||
 		strings.Contains(s, "duplicate key")
-}
-
-// splitStatements 去掉 -- 行注释后按 ";" 切分。
-func splitStatements(src string) []string {
-	var sb strings.Builder
-	for _, line := range strings.Split(src, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "--") {
-			continue
-		}
-		// 行内 -- 注释（前提：字符串字面量内无 "--"，项目纪律内可接受）
-		if idx := strings.Index(line, "--"); idx >= 0 {
-			line = line[:idx]
-		}
-		sb.WriteString(line)
-		sb.WriteString("\n")
-	}
-	parts := strings.Split(sb.String(), ";")
-	var out []string
-	for _, p := range parts {
-		if s := strings.TrimSpace(p); s != "" {
-			out = append(out, s)
-		}
-	}
-	return out
 }

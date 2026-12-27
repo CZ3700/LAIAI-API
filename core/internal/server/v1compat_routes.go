@@ -618,7 +618,6 @@ func (s *Server) v1UpdateProfile(c *gin.Context) {
 
 func (s *Server) v1MarketplacePublic(c *gin.Context) {
 	ctx := c.Request.Context()
-	_ = v1compat.EnsurePresetRules(ctx, s.db)
 	res, err := v1compat.BuildPublicMarketplace(ctx, s.readOnly())
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "load marketplace failed")

@@ -595,7 +595,6 @@ func (s *Server) v1ProbeChannelModels(c *gin.Context) {
 		return
 	}
 
-	_ = s.EnsureForwardRulePresetsAndMigrations(ctx)
 	var billingRules []pricing.BillingRule
 	_ = s.readOnly().WithContext(ctx).Order("sort_order DESC, id DESC").Find(&billingRules).Error
 	var forwardRules []forward.ForwardRule
@@ -760,7 +759,6 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 		return
 	}
 
-	_ = s.EnsureForwardRulePresetsAndMigrations(ctx)
 	var billingRules []pricing.BillingRule
 	_ = s.readOnly().WithContext(ctx).Order("sort_order DESC, id DESC").Find(&billingRules).Error
 	var forwardRules []forward.ForwardRule
@@ -1006,7 +1004,7 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 				FeatureAttributes:   string(featBytes),
 				GroupRatiosJSON:     "{}",
 			}
-			if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "model"}}, UpdateAll: true}).Create(&binding).Error; err != nil {
+			if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "model"}}, DoNothing: true}).Create(&binding).Error; err != nil {
 				fail(c, http.StatusInternalServerError, "save model binding failed")
 				return
 			}
