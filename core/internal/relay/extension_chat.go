@@ -23,9 +23,35 @@ func usesExtension(ch *Channel) bool {
 	return !known
 }
 
-func (r *Relay) pinChat(ctx context.Context, snap *routeSnapshot, ch *Channel, key *identity.APIKey, model, session string, stream bool) (*ExtensionCall, error) {
+func (r *Relay) acceptsChatCandidate(snap *routeSnapshot, key *identity.APIKey, model string, e *protocolEnvelope, ch *Channel) bool {
 	if !usesExtension(ch) {
-		if !r.Extensions.acceptsBuiltinSession(ctx, key.OrgID, key.ID, session) {
+		return e.sessionRef == nil
+	}
+	if e.operation != ModeChat || e.vendor != nil {
+		return false
+	}
+	// An existing reference may outlive the default release. Its exact
+	// digest and credential are checked again by Pin and at dispatch.
+	if ref := e.sessionRef; ref != nil {
+		return ref.ChannelID == ch.ID && ref.ConfigID == ch.SelectedConfigID && ref.Model == model && ref.ScopeHash == extensionScopeHash(ch, model)
+	}
+	target := extensionTarget{ExtensionScope: ExtensionScope{OrgID: key.OrgID, ChannelID: ch.ID, ConfigID: ch.SelectedConfigID, Model: model}, Operation: "chat.text"}
+	route, ok := snap.extensions.route(r.Extensions, target, ch.Provider)
+	if !ok {
+		return false
+	}
+	for _, req := range e.required {
+		if req.feature != "text" && !(req.feature == "stream" && route.stream) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Relay) pinChat(ctx context.Context, snap *routeSnapshot, ch *Channel, key *identity.APIKey, model, session string, stream bool, prior *extensionReference) (*ExtensionCall, error) {
+	if !usesExtension(ch) {
+		observed, err := r.Extensions.activeReference(ctx, key.OrgID, key.ID, "session", session)
+		if prior != nil || err != nil || observed != nil {
 			return nil, ErrAdapterUnavailable
 		}
 		return nil, nil
@@ -34,7 +60,11 @@ func (r *Relay) pinChat(ctx context.Context, snap *routeSnapshot, ch *Channel, k
 	if err != nil {
 		return nil, ErrAdapterUnavailable
 	}
-	return r.Extensions.Pin(ctx, snapshot, ch, key.OrgID, key.ID, model, "chat.text", session, stream, false)
+	call, err := r.Extensions.Pin(ctx, snapshot, ch, key.OrgID, key.ID, model, "chat.text", session, stream, prior != nil)
+	if err == nil && prior != nil && (call.ref.Digest != prior.Digest || call.ref.CredentialID != prior.CredentialID) {
+		return nil, ErrAdapterUnavailable
+	}
+	return call, err
 }
 
 func (e *ExtensionCall) buildRequest(ctx context.Context, ch *Channel, credential string, req map[string]any, stream bool) (*http.Request, error) {

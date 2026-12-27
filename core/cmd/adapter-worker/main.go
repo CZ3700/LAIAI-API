@@ -35,7 +35,13 @@ func main() {
 	var program *goja.Program
 	var digest, stream string
 	var sequence uint64
-	for scanner.Scan() {
+	for {
+		// Build a pristine JS realm while waiting for the next frame. No user
+		// script runs here, and no mutable VM survives across transformations.
+		realm := newRealm()
+		if !scanner.Scan() {
+			return
+		}
 		var in wire.Request
 		if json.Unmarshal(scanner.Bytes(), &in) != nil || len(in.Digest) != 64 || in.Stream == "" || len(in.Input) > wire.MaxInput || len(in.State) > wire.MaxState {
 			return
@@ -76,22 +82,19 @@ func main() {
 				return
 			}
 		}
-		reply.Output, reply.Failure = run(program, &in)
+		reply.Output, reply.Failure = realm.run(program, &in)
 		if enc.Encode(&reply) != nil || reply.Failure != "" {
 			return
 		}
 	}
 }
 
-// Only JSON primitives enter or leave JS. In particular, we never expose a Go
-// map, function, Reader, environment variable, or module loader to the script.
-func run(program *goja.Program, in *wire.Request) (out json.RawMessage, failure string) {
-	defer func() {
-		if recover() != nil {
-			out = nil
-			failure = "script"
-		}
-	}()
+type realm struct {
+	vm               *goja.Runtime
+	parse, stringify goja.Callable
+}
+
+func newRealm() realm {
 	vm := goja.New()
 	vm.SetMaxCallStackSize(256)
 	vm.SetParserOptions(parser.WithDisableSourceMaps)
@@ -100,6 +103,19 @@ func run(program *goja.Program, in *wire.Request) (out json.RawMessage, failure 
 	jsonObject := vm.Get("JSON").ToObject(vm)
 	parse, _ := goja.AssertFunction(jsonObject.Get("parse"))
 	stringify, _ := goja.AssertFunction(jsonObject.Get("stringify"))
+	return realm{vm, parse, stringify}
+}
+
+// Only JSON primitives enter or leave JS. In particular, we never expose a Go
+// map, function, Reader, environment variable, or module loader to the script.
+func (r realm) run(program *goja.Program, in *wire.Request) (out json.RawMessage, failure string) {
+	defer func() {
+		if recover() != nil {
+			out = nil
+			failure = "script"
+		}
+	}()
+	vm, parse, stringify := r.vm, r.parse, r.stringify
 	input, err := parse(goja.Undefined(), vm.ToValue(string(in.Input)))
 	if err != nil {
 		return nil, "invalid"

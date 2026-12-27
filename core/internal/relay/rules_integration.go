@@ -198,16 +198,8 @@ func (r *Relay) resolveForwardRuleForChannel(ctx context.Context, ch *Channel, m
 
 // ResolveUpstreamModel applies precedence: channel model/sub mapping > model_rule_bindings.model_alias > model.
 func (r *Relay) ResolveUpstreamModel(ch *Channel, model string) string {
-	if ch != nil {
-		if up, ok := ch.mappedModel(model); ok {
-			return up
-		}
-	}
-	if ch != nil && ch.routeView != nil {
-		if b := ch.routeView.catalog.bindings[model]; b != nil {
-			return cmp.Or(strings.TrimSpace(b.ModelAlias), model)
-		}
-		return model
+	if up, resolved := ch.resolvedModel(model); resolved {
+		return up
 	}
 	if b, _ := r.cachedBillingRule(model); b != nil && strings.TrimSpace(b.ModelAlias) != "" {
 		return strings.TrimSpace(b.ModelAlias)

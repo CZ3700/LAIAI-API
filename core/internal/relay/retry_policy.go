@@ -57,17 +57,18 @@ func policyReplay(status int, code string, sent, effects, retryable bool) bool {
 // retryBudget is owned by one logical request, including every model in the
 // fallback chain. Local admission failures never spend transport attempts.
 type retryBudget struct {
-	spec         attemptSpec
-	trace        *attemptTrace
-	tokens       *tokenWindow
-	lease        *admission.Lease
-	circuit      *CircuitPermit
-	deadline     time.Time
-	calls, limit int
-	status       int
-	source       string
-	again        bool
-	waitUntil    time.Time
+	spec             attemptSpec
+	trace            *attemptTrace
+	tokens           *tokenWindow
+	lease            *admission.Lease
+	circuit          *CircuitPermit
+	deadline         time.Time
+	calls, limit     int
+	status           int
+	source           string
+	adapterModelPool string
+	again            bool
+	waitUntil        time.Time
 }
 
 func (b *retryBudget) start(ctx context.Context, remaining time.Duration, limit int) {
@@ -125,6 +126,31 @@ func poolID(q *http.Request) string {
 	return hex.EncodeToString(digest[:12])
 }
 
+// Only an explicit model-scoped rejection is narrower than the origin
+// budget. Hash stable route IDs and the resolved deployment, never the
+// credential or the public alias. Managed account aliases are checked by E04.
+func adapterModelPool(q *http.Request, ch *Channel, credentialID uint64, deployment string) string {
+	scope := strings.Join([]string{poolID(q), strconv.FormatUint(ch.ID, 10), strconv.FormatUint(ch.SelectedConfigID, 10), strconv.FormatUint(credentialID, 10), deployment}, "/")
+	digest := sha256.Sum256([]byte(scope))
+	return "model:" + hex.EncodeToString(digest[:12])
+}
+
+func (b *retryBudget) denyPool(remaining time.Duration) (bool, bool) {
+	if remaining <= 0 {
+		b.status = http.StatusServiceUnavailable
+		b.again = false
+		return false, false
+	}
+	until := time.Now().Add(remaining)
+	if b.waitUntil.IsZero() || b.waitUntil.After(until) {
+		b.waitUntil = until
+	}
+	if b.status == 0 {
+		b.status = http.StatusTooManyRequests
+	}
+	return false, true
+}
+
 func (b *retryBudget) take(ctx context.Context, r *Relay, w *wireWriter, q *http.Request) (bool, bool) {
 	if !b.eligible(ctx, w, 0) || q.Context().Err() != nil {
 		return false, false
@@ -134,20 +160,13 @@ func (b *retryBudget) take(ctx context.Context, r *Relay, w *wireWriter, q *http
 	if b.calls == 0 {
 		op = retryCredit
 	}
-	if allowed, remaining := r.retryTokens(ctx, id, op, 0); !allowed {
-		if remaining > 0 {
-			until := time.Now().Add(remaining)
-			if b.waitUntil.IsZero() || b.waitUntil.After(until) {
-				b.waitUntil = until
-			}
-			if b.status == 0 {
-				b.status = http.StatusTooManyRequests
-			}
-			return false, true
+	if b.adapterModelPool != "" {
+		if allowed, remaining := r.retryTokens(ctx, b.adapterModelPool, retryCheck, 0); !allowed {
+			return b.denyPool(remaining)
 		}
-		b.status = http.StatusServiceUnavailable
-		b.again = false
-		return false, false
+	}
+	if allowed, remaining := r.retryTokens(ctx, id, op, 0); !allowed {
+		return b.denyPool(remaining)
 	}
 	if b.calls > 0 {
 		if allowed, _ := r.retryTokens(ctx, b.source, retrySpend, 0); !allowed {
@@ -182,7 +201,11 @@ func (b *retryBudget) reject(ctx context.Context, r *Relay, resp *http.Response,
 			wait = time.Second
 		}
 		b.waitUntil = time.Now().Add(wait)
-		r.retryTokens(context.WithoutCancel(ctx), b.source, retryCool, wait)
+		scope := b.source
+		if b.adapterModelPool != "" && isModelThrottle(resp) {
+			scope = b.adapterModelPool
+		}
+		r.retryTokens(context.WithoutCancel(ctx), scope, retryCool, wait)
 	}
 }
 

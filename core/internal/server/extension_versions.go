@@ -184,7 +184,10 @@ func (s *Server) extensionSwitch(action string) gin.HandlerFunc {
 			extensionFailure(c, err)
 			return
 		}
-		s.invalidateCache(relay.KindChannel, "")
+		// Binding changes advance both route and access generations. Refresh
+		// cached key verification with the route or the next pinned request
+		// will be rejected by the live dispatch check.
+		s.invalidateCache(relay.KindAll, "")
 		c.JSON(http.StatusOK, b)
 	}
 }

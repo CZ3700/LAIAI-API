@@ -115,7 +115,7 @@ func (m *CredentialManager) selectForDispatch(ctx context.Context, ch *Channel, 
 					if key.ID == 0 {
 						continue
 					} // a removed managed child cannot revive the mirror
-				} else if lease.Provider != ch.Provider || lease.ScopeHash != credentialScope(ch) || !lease.available(db, model, now) {
+				} else if lease.Provider != ch.Provider || lease.ScopeHash != credentialScope(ch) || !lease.available(db, now, model, ch.UpstreamModel(model)) {
 					continue
 				} else {
 					key.CredentialEnc = lease.CredentialEnc
@@ -166,7 +166,7 @@ func (m *CredentialManager) validateSource(ctx context.Context, ch *Channel, org
 		return nil
 	}
 	now, err := m.clock(tx)
-	if err != nil || current.Status != 1 || lease.ScopeHash != credentialScope(ch) || lease.Provider != ch.Provider || lease.CredentialEnc != credential || !lease.available(tx, model, now) {
+	if err != nil || current.Status != 1 || lease.ScopeHash != credentialScope(ch) || lease.Provider != ch.Provider || lease.CredentialEnc != credential || !lease.available(tx, now, model, ch.UpstreamModel(model)) {
 		return ErrCredentialUnavailable
 	}
 	if lease.Kind == CredentialVertex && (!vertexUsesNativeAuth(current) || !vertexUsesNativeAuth(ch) || lease.ExpiresAt <= now || lease.TokenEnc == "" || !vertexGrantMatches(ctx, lease)) {
@@ -176,6 +176,11 @@ func (m *CredentialManager) validateSource(ctx context.Context, ch *Channel, org
 		return nil
 	}
 	return ErrCredentialUnavailable
+}
+
+func isModelThrottle(response *http.Response) bool {
+	values := response.Header.Values("X-RateLimit-Scope")
+	return len(values) == 1 && strings.EqualFold(strings.TrimSpace(values[0]), "model")
 }
 
 func credentialReset(response *http.Response, now int64) int64 {
@@ -285,7 +290,9 @@ func (m *CredentialManager) record(ctx context.Context, ch *Channel, id uint64, 
 		if enc != c.CredentialEnc && enc != c.PreviousEnc {
 			return nil
 		}
-		if !strings.EqualFold(response.Header.Get("X-RateLimit-Scope"), "model") {
+		if model != "" && isModelThrottle(response) {
+			model = ch.UpstreamModel(model)
+		} else {
 			model = ""
 		}
 		reset := credentialReset(response, now)

@@ -38,34 +38,37 @@ func extensionReferenceHash(reference string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(reference)))
 }
 
-func (s *ExtensionStore) acceptsBuiltinSession(ctx context.Context, orgID, keyID uint64, session string) bool {
-	if session == "" {
-		return true
+func (s *ExtensionStore) activeReference(ctx context.Context, orgID, keyID uint64, kind, id string) (*extensionReference, error) {
+	if kind == "session" && id == "" {
+		return nil, nil
 	}
-	return s.acceptsBuiltinReference(ctx, orgID, keyID, "session", session)
-}
-
-// Native routing must check persisted ownership even when there are no
-// trusted publishers left. Only a client session can expire and be reused.
-func (s *ExtensionStore) AcceptsBuiltinTask(ctx context.Context, orgID, keyID uint64, taskID string) bool {
-	return s.acceptsBuiltinReference(ctx, orgID, keyID, "task", taskID)
-}
-
-func (s *ExtensionStore) acceptsBuiltinReference(ctx context.Context, orgID, keyID uint64, kind, id string) bool {
 	if s == nil || s.db == nil || ctx.Err() != nil {
-		return false
+		return nil, ErrAdapterUnavailable
 	}
 	tx := s.db.WithContext(ctx)
 	if tx.Dialector.Name() == "sqlite" && !tx.Migrator().HasTable(&extensionReference{}) {
-		return true
+		return nil, nil
 	}
 	ref := extensionReference{OrgID: orgID, APIKeyID: keyID, RefKind: kind, RefHash: extensionReferenceHash(id)}
-	query := ref.query(tx.Model(&extensionReference{}))
+	query := ref.query(tx)
 	if kind == "session" {
 		query = query.Where("expires_at > ?", s.now().Unix())
 	}
-	var count int64
-	return query.Count(&count).Error == nil && count == 0
+	var found extensionReference
+	res := query.Limit(1).Find(&found)
+	if res.Error != nil {
+		return nil, ErrAdapterUnavailable
+	}
+	if res.RowsAffected == 0 {
+		return nil, nil
+	}
+	return &found, nil
+}
+
+// Native routing checks ownership even when there are no trusted publishers.
+func (s *ExtensionStore) AcceptsBuiltinTask(ctx context.Context, orgID, keyID uint64, taskID string) bool {
+	prior, err := s.activeReference(ctx, orgID, keyID, "task", taskID)
+	return err == nil && prior == nil
 }
 
 func (r extensionReference) query(tx *gorm.DB) *gorm.DB {
@@ -139,7 +142,7 @@ func (s *ExtensionStore) Pin(ctx context.Context, snapshot *ExtensionSnapshot, c
 		}
 		if snapshot == nil {
 			var err error
-			snapshot, err = LoadExtensionSnapshot(db)
+			snapshot, err = s.snapshot(db)
 			if err != nil {
 				return nil, ErrAdapterUnavailable
 			}
@@ -158,23 +161,11 @@ func (s *ExtensionStore) Pin(ctx context.Context, snapshot *ExtensionSnapshot, c
 			Count(&live).Error != nil || live != 1 {
 			return nil, ErrAdapterConflict
 		}
-		var current ExtensionVersion
-		if db.Select("provider, operation, version").Where("digest = ?", binding.Digest).Take(&current).Error != nil {
+		route, ok := snapshot.route(s, target, ch.Provider)
+		if !ok {
 			return nil, ErrAdapterUnavailable
 		}
-		selection := forward.AdapterSelection{Key: forward.AdapterKey{Provider: current.Provider, Operation: current.Operation, Version: current.Version}, Digest: binding.Digest, RolloutBPS: binding.RolloutBPS}
-		if binding.RolloutBPS < 10000 && binding.PreviousDigest != "" {
-			var prev ExtensionVersion
-			if db.Select("provider, operation, version").Where("digest = ?", binding.PreviousDigest).Take(&prev).Error != nil || prev.Provider != current.Provider || prev.Operation != current.Operation {
-				return nil, ErrAdapterUnavailable
-			}
-			selection.PreviousDigest, selection.PreviousVersion = binding.PreviousDigest, prev.Version
-		}
-		_, digest, err := (*forward.Resolver)(nil).ResolveAdapter(orgID, selection)
-		if err != nil {
-			return nil, ErrAdapterUnavailable
-		}
-		ref.Digest = digest
+		ref.Digest = route.digest
 	}
 	_, ad, err := s.load(db, ref.Digest, true)
 	if err != nil || ad.manifest.Provider != ch.Provider || ad.manifest.Operation != operation || stream && !ad.manifest.Features.Stream {
@@ -187,7 +178,13 @@ func (e *ExtensionCall) Check(ctx context.Context, ch *Channel, credID uint64) e
 	scope := ExtensionScope{OrgID: e.ref.OrgID, ChannelID: e.ref.ChannelID, ConfigID: e.ref.ConfigID, Model: e.ref.Model}
 	db := e.store.db.WithContext(ctx)
 	current, err := loadExtensionChannel(db, scope)
-	if err != nil || e.ref.ChannelID != ch.ID || e.ref.ConfigID != ch.SelectedConfigID || e.ref.ScopeHash != extensionScopeHash(ch, e.ref.Model) || e.ref.ScopeHash != extensionScopeHash(current, e.ref.Model) ||
+	if err != nil || ch == nil {
+		return ErrAdapterUnavailable
+	}
+	// Re-read channel authority, but keep the catalog generation selected
+	// by this call. A later alias publication cannot retarget an in-flight job.
+	current.routeView, current.taskDeployment = ch.routeView, ch.taskDeployment
+	if e.ref.ChannelID != ch.ID || e.ref.ConfigID != ch.SelectedConfigID || e.ref.ScopeHash != extensionScopeHash(ch, e.ref.Model) || e.ref.ScopeHash != extensionScopeHash(current, e.ref.Model) ||
 		e.pinned && e.ref.CredentialID != credID {
 		return ErrAdapterUnavailable
 	}

@@ -84,6 +84,14 @@ func TestIsolatedWorker(t *testing.T) {
 			t.Error("worker not discarded")
 		}
 	}
+	clean := open(strings.Replace(testScript, "const i=(s.i||0)+1", "if(globalThis.seen || Array.prototype.seen) throw Error(); globalThis.seen=Array.prototype.seen=true; const i=(s.i||0)+1", 1))
+	for i := 1; i <= 4; i++ {
+		out, err := clean.Call(ctx, "decodeEvent", uint64(i), json.RawMessage(`{"value":"X"}`))
+		if err != nil || string(out) != fmt.Sprintf(`{"text":"X%d"}`, i) {
+			t.Fatalf("event %d leaked realm state or lost host state: %v", i, err)
+		}
+	}
+	clean.Close()
 	oversized := open(testScript)
 	if _, err := oversized.Call(ctx, "encode", 0, json.RawMessage(`{"value":"`+strings.Repeat("x", 1<<20)+`"}`)); !errors.Is(err, ErrInvalid) {
 		t.Fatal("metadata limit not enforced")

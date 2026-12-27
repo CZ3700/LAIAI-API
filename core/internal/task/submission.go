@@ -726,6 +726,12 @@ func (s *Service) adapterClient(ad Adaptor) *http.Client {
 	return s.Client
 }
 
+// Repeated or conflicting receipts leave remote acceptance unresolved.
+func explicitlyDeclined(resp *http.Response) bool {
+	values := resp.Header.Values("X-Task-Accepted")
+	return len(values) == 1 && values[0] == "false"
+}
+
 func retryUnsupported(ad Adaptor) bool {
 	plugin, ok := ad.(interface{ DisableCreateReplay() bool })
 	return ok && plugin.DisableCreateReplay()
@@ -792,7 +798,7 @@ func (s *Service) dispatchCreate(ctx context.Context, t *Task, ch *relay.Channel
 		clientFault := errors.As(err, &rejected)
 		// Only a trusted adapter's parameter rejection or an explicit negative
 		// acknowledgement from the configured endpoint permits release/retry.
-		if clientFault || resp.Header.Get("X-Task-Accepted") == "false" {
+		if clientFault || explicitlyDeclined(resp) {
 			if err := s.rejectedAttempt(t); err != nil {
 				return nil, errUnavailable, false
 			}

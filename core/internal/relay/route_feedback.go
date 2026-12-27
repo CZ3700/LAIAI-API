@@ -4,7 +4,6 @@ import (
 	"context"
 	"hash/maphash"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -145,16 +144,8 @@ func measuredTarget(ch *Channel, model string) routeTarget {
 	if cfg == 0 {
 		cfg = ch.PresetID
 	}
-	var rev uint64
-	mapped, explicit := ch.mappedModel(model)
-	if ch.routeView != nil {
-		rev = ch.routeView.revision
-		if alias := ch.routeView.catalog.bindings[model]; !explicit && alias != nil && strings.TrimSpace(alias.ModelAlias) != "" {
-			mapped = strings.TrimSpace(alias.ModelAlias)
-		}
-	}
 	// A common public alias is not evidence of a common tokenizer.
-	return routeTarget{parent: ch.ID, config: cfg, revision: rev, tokenizer: ch.Provider + "\x00" + mapped}
+	return routeTarget{parent: ch.ID, config: cfg, revision: ch.RouteRevision(), tokenizer: ch.Provider + "\x00" + ch.UpstreamModel(model)}
 }
 func (c *routeCursor) plan(tier []*routedCandidate) (routePlan, []*Channel) {
 	p := routePlan{class: c.spec.class(), throughput: c.policy == AdaptiveThroughput}

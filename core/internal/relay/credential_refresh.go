@@ -91,7 +91,7 @@ func (m *CredentialManager) refreshToken(ctx context.Context, target CredentialT
 			return "", ErrCredentialUnavailable
 		}
 		now, err := m.clock(tx)
-		if err != nil || !c.available(tx, "", now) {
+		if err != nil || !c.available(tx, now) {
 			return "", ErrCredentialUnavailable
 		}
 		if !force && now < c.RefreshAt {

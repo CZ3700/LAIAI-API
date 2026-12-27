@@ -671,7 +671,8 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		if run != nil {
 			dispatchID = idgen.NewTaskLogID()
 		}
-		if clientCB != "" {
+		_, signedPolling := ad.(*extensionTask)
+		if clientCB != "" && !signedPolling {
 			attemptIn = cloneSubmitInput(attemptIn)
 			if len(s.CallbackSecret) > 0 && strings.TrimSpace(in.RequestBaseURL) != "" {
 				sysCB = s.callbackURL(in.RequestBaseURL, t, effectiveSID, dispatchID)
@@ -750,7 +751,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 			s.settleFailure(t, "submit rejected: "+rej.Message, true)
 			return nil, err
 		}
-		if !retryUnsupported(ad) && resp.Header.Get("X-Task-Accepted") == "false" {
+		if explicitlyDeclined(resp) {
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			lastErr = err
 			continue
@@ -999,6 +1000,9 @@ func (s *Service) pickTaskChannel(
 	exclude, failedSubs map[uint64]bool,
 ) (*relay.Channel, error) {
 	if picker, ok := s.Gate.(RoutedPicker); ok {
+		if rl, standard := picker.(*relay.Relay); standard {
+			return s.extensionStore().PickTaskChannel(ctx, rl, key, model, exclude, failedSubs, usesNativeTask)
+		}
 		ch, err := picker.PickRoutedChannel(ctx, key, model, attempt, exclude, failedSubs)
 		if err != nil || ch == nil {
 			if err == nil {
@@ -1006,14 +1010,12 @@ func (s *Service) pickTaskChannel(
 			}
 			return nil, err
 		}
-		if _, standard := picker.(*relay.Relay); !standard {
-			if rl, ok := s.routeAuthority(); ok {
-				return rl.PinnedTarget(ctx, key, model, ch.ID, ch.SelectedConfigID)
-			}
+		if rl, ok := s.routeAuthority(); ok {
+			return rl.PinnedTarget(ctx, key, model, ch.ID, ch.SelectedConfigID)
 		}
 		return ch, nil
 	}
-	return relay.PickRoutedChannelStandalone(ctx, s.DB, key, model, attempt, exclude, failedSubs)
+	return s.extensionStore().PickTaskChannel(ctx, nil, key, model, exclude, failedSubs, usesNativeTask)
 }
 
 type submitCandidate struct {
@@ -1425,6 +1427,7 @@ func (s *Service) pollOne(ctx context.Context, t *Task) {
 		s.Log.Error("task target unavailable", "task", t.TaskID)
 		return
 	}
+	ch = ch.ForTaskContinuation(t.Model, t.UpstreamModel)
 	ad, err := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.Model, t.TaskID, true)
 	if err != nil {
 		s.Log.Error("task adaptor missing", "task", t.TaskID, "provider", t.Provider)
@@ -1950,6 +1953,7 @@ func (s *Service) sendUpstreamCancel(ctx context.Context, t *Task, cancelPath, a
 	if !taskTargetMatches(t, ch) || !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
 		return ErrTaskNotCancellable
 	}
+	ch = ch.ForTaskContinuation(t.Model, t.UpstreamModel)
 	credID, enc, ok := s.credentialForContinuation(ctx, ch, t.OrgID, t.CredentialID, t.Model)
 	if !ok || t.CredentialID != 0 && credID != t.CredentialID {
 		return ErrTaskNotCancellable

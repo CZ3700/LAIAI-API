@@ -155,7 +155,7 @@ func (r *Relay) cachedRouteSnapshot() (*routeSnapshot, error) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		next, err := loadRouteSnapshotWithKeyring(r.DB.WithContext(ctx), r.Keyring)
+		next, err := loadRouteSnapshotFor(r.DB.WithContext(ctx), r.Keyring, r.Extensions)
 		if err != nil {
 			if r.revisioned() {
 				r.routeState.retryAt.Store(time.Now().Add(150 * time.Millisecond).UnixNano())
