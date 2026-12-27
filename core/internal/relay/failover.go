@@ -43,6 +43,9 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 	var lastStatus int
 	wire := trackWire(c)
 	var budget retryBudget
+	if r.windows.Policy.StrictTPM {
+		budget.tokens = &tokenWindow{key: o.key, model: o.model}
+	}
 	total := o.attemptTimeout
 	if total <= 0 {
 		total = upstreamTimeout
@@ -130,6 +133,10 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		inv.Attempts = budget.calls
 		var sent bool
 		resp, sent, e = sendOnce(r.clientFor(ch), upReq)
+		if e != nil || resp != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+			rejected := resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408
+			r.settleTokens(ctx, budget.tokens, 0, !sent || rejected)
+		}
 		if e != nil {
 			firstTimedOut := context.Cause(upReq.Context()) == errFirstProgress
 			budget.lease.Close()
@@ -162,7 +169,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			continue
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			c.Set(forwardKey, &forwardAttempt{ch: ch, credID: credID, wire: wire, circuit: budget.circuit, release: budget.lease.Close})
+			c.Set(forwardKey, &forwardAttempt{tokens: budget.tokens, ch: ch, credID: credID, wire: wire, circuit: budget.circuit, release: budget.lease.Close})
 			handedOff = true
 			inv.UpstreamErrorCode = "" // 成功清前次失败尝试的错误码（对抗 review，同 chat 主循环）
 			resp.Body = wrapBodyCancel(resp.Body, attCancel)
@@ -226,6 +233,7 @@ func closeForward(c *gin.Context) {
 }
 
 type forwardAttempt struct {
+	tokens  *tokenWindow
 	release func()
 	circuit *CircuitPermit
 	ch      *Channel
@@ -246,6 +254,9 @@ func (r *Relay) finishForward(c *gin.Context, inv *invocation.Invocation, status
 		return
 	}
 	a.done = true
+	if inv != nil && a.tokens != nil {
+		r.settleTokens(c.Request.Context(), a.tokens, inv.PromptTokens+inv.CompletionTokens, status == invocation.StatusSuccess && inv.UsageSource == invocation.UsageSourceUpstream)
+	}
 	a.wire.idle()
 	defer a.circuit.Finish(CircuitCanceled)
 	if inv != nil && (inv.UpstreamErrorCode == "image_refused" || inv.UpstreamErrorCode == "image_pending") {

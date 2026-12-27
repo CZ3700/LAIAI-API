@@ -105,19 +105,11 @@ type Relay struct {
 	// advanced_custom 的 SSRF 守卫客户端（0036，按 allow-private 策略缓存两份；proxyMu 共用保护）。
 	ssrfClients map[bool]*http.Client
 
-	// 模型级限流（gap #2）：每 (org, model) 固定 60s 窗口计数。策略(开关+RPM)从 ext_settings
-	// 读，带 5s 缓存避免每请求打库。rate 非 nil（生产接入 Redis）→ 跨实例原子计数；
-	// nil（单实例/未配 Redis）→ 退化为下面的进程内窗口。Redis 出错一律 fail-open（绝不因
-	// 限流基础设施抖动挡住付费流量，P2-2 用户体验红线）。
-	rate         rateCounter
-	tpm          tpmCounter
-	rateMu       sync.Mutex
-	rateWindows  map[string]*rateWindow
-	tpmWindows   map[string]*tpmWindow
-	rateLastEvic time.Time
-	ratePolMu    sync.Mutex
-	ratePolAt    time.Time
-	rateEnabled  bool
+	// Fixed windows are owned locally, or atomically by Redis for a shared deployment.
+	windows     admission.Windows
+	ratePolMu   sync.Mutex
+	ratePolAt   time.Time
+	rateEnabled bool
 
 	// (model×channel) 统计底座（设计 §4.4 策略化选路 A3）：60s TTL 惰性刷新的近 1h 聚合，
 	// 服务 latency/throughput 路由策略。进程内视角（多副本各自聚合，与健康分同哲学）。
@@ -277,8 +269,6 @@ func New(db *gorm.DB, kr *crypto.Keyring, rec *invocation.Recorder, log *slog.Lo
 		failCounts:    map[uint64]int{},
 		keyFailCounts: map[uint64]int{},
 		suggested:     map[uint64]bool{},
-		rateWindows:   map[string]*rateWindow{},
-		tpmWindows:    map[string]*tpmWindow{},
 		// 热读缓存 TTL：渠道快照短(8s，禁用/重启用要较快跟随)；价目/倍率长(45s，纯运营低频改)。
 		channels:         newSnapCache[[]Channel](8*time.Second, now),
 		routeSnap:        newSnapCache[*routeSnapshot](8*time.Second, now),
@@ -614,7 +604,7 @@ func keyGate(key *identity.APIKey, clientIP, model string) (int, string, bool) {
 }
 
 // gateKey 校验 Key 管控（IP/累计及周期额度/模型/RPS/RPM）。
-func (r *Relay) gateKey(key *identity.APIKey, clientIP, model string) (int, string, bool) {
+func (r *Relay) gateKey(ctx context.Context, key *identity.APIKey, clientIP, model string) (int, string, bool) {
 	if key == nil {
 		return http.StatusUnauthorized, "invalid api key", false
 	}
@@ -627,22 +617,16 @@ func (r *Relay) gateKey(key *identity.APIKey, clientIP, model string) (int, stri
 	if !key.AllowsModel(model) {
 		return http.StatusForbidden, "this api key is not allowed to use model " + model, false
 	}
-	if !r.allowKeyRPS(key.ID, key.RPSLimit) {
-		return http.StatusTooManyRequests, "this api key has exceeded its rps limit, slow down", false
-	}
-	if !r.allowKeyRate(key.ID, key.RPMLimit) {
-		return http.StatusTooManyRequests, "this api key has exceeded its rpm limit, slow down", false
-	}
-	return 0, "", true
+	return r.keyWindow(ctx, key)
 }
 
 // GateKey / AllowModelRate：准入原语的导出封装（task/video 与 chat 共用同一限流窗口与校验语义）。
 func (r *Relay) GateKey(key *identity.APIKey, clientIP, model string) (code int, msg string, ok bool) {
-	return r.gateKey(key, clientIP, model)
+	return r.gateKey(context.Background(), key, clientIP, model)
 }
 
-func (r *Relay) gateRelayKey(_ context.Context, key *identity.APIKey, clientIP, model string) (int, string, bool) {
-	return r.gateKey(key, clientIP, model)
+func (r *Relay) gateRelayKey(ctx context.Context, key *identity.APIKey, clientIP, model string) (int, string, bool) {
+	return r.gateKey(ctx, key, clientIP, model)
 }
 
 func (r *Relay) relayModelAllowed(_ context.Context, key *identity.APIKey, model string) bool {
@@ -1053,9 +1037,7 @@ func (r *Relay) HandleChatCompletions(c *gin.Context) {
 		relayErr(c, code, msg)
 		return
 	}
-	if ok, _ := r.allowModelRate(key.OrgID, model); !ok { // 模型级限流（gap #2）
-		c.Header("Retry-After", "60")
-		relayErr(c, http.StatusTooManyRequests, "model rate limit exceeded, slow down")
+	if !r.modelAdmission(c, key, model) {
 		return
 	}
 	stream, _ := payload.req["stream"].(bool)
@@ -1076,7 +1058,11 @@ func (r *Relay) HandleChatCompletions(c *gin.Context) {
 			if !r.relayModelAllowed(c.Request.Context(), key, m) {
 				continue
 			}
-			if ok, _ := r.allowModelRate(key.OrgID, m); !ok {
+			if status, _ := r.ModelWindow(c.Request.Context(), key.OrgID, m); status != 0 {
+				if status == http.StatusServiceUnavailable {
+					relayErr(c, status, "rate coordinator unavailable")
+					return
+				}
 				continue
 			}
 			payload.req["model"] = m
@@ -1270,21 +1256,9 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 
 	// 4. Hold：小报文 tiktoken / 大报文零分配启发式估算输入 + max_tokens 上限 冻结（整个重试周期只 hold 一次）
 	estIn := CountChatTokensFast(req, body)
-	tpmEpoch, tpmOK := r.reserveTPM(c.Request.Context(), key.ID, key.TPMLimit, key.OrgID, model, estIn)
-	if !tpmOK {
-		if !last {
-			return chatNextModel
-		}
-		finish(invocation.StatusUpstreamError, http.StatusTooManyRequests, "tpm limit exceeded")
-		relayErr(c, http.StatusTooManyRequests, "token rate limit exceeded, slow down")
-		return chatDone
-	}
-	tpmSettled := false
-	defer func() {
-		if !tpmSettled {
-			r.reconcileTPM(context.Background(), tpmEpoch, key.ID, key.TPMLimit, key.OrgID, model, -estIn)
-		}
-	}()
+	tokens := &tokenWindow{key: key, model: model, estimate: estIn}
+	payload.budget.tokens = tokens
+	defer func() { r.settleTokens(context.Background(), tokens, 0, !tokens.uncertain) }()
 	// Anthropic 写缓存溢价（1h=2x 输入价，结算点 CacheWriteSurcharge 补收）必须进 hold，否则带
 	// cache_control 的大 prompt 结算必超 hold、借 AllowNegative overage 刷负余额（对抗 review
 	// CONFIRMED，与 thinking budget 同类红线）。检测走原始 body 字节（覆盖块/工具/system 任何形态；
@@ -1557,7 +1531,12 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		defer budget.circuit.Finish(CircuitCanceled)
 		payload.retainUpload(upReq)
 		var sent bool
+		tokens.uncertain = true
 		resp, sent, err = sendOnce(r.clientFor(ch), upReq)
+		if err != nil || resp != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+			rejected := resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408
+			r.settleTokens(origReqCtx, tokens, 0, !sent || rejected)
+		}
 		if stream {
 			if !headersDone.CompareAndSwap(false, true) || firstByteTimedOut.Load() {
 				fbTimer.Stop()
@@ -1841,6 +1820,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			return chatDone
 		}
 	}
+	r.settleTokens(origReqCtx, tokens, u.PromptTokens+u.CompletionTokens, u.Present && !u.missingInput && !u.missingOutput)
 	inv.UsageSource = invocation.UsageSourceUpstream
 	// 第三档兜底（**按字段独立判定**）：上游缺某项 usage 就按估算补（宁可少收不多收）。
 	// 必须分字段而非 &&：Anthropic 流式 message_start 早置 prompt、completion 仅末帧给，
@@ -1909,8 +1889,6 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	// 标记 settled 让上面的退还 defer 不再触发。已交付的部分 token 照实计费（actual），不退。
 	r.settleKeyQuota(settleCtx, key, holdAmount, actual)
 	quotaSettled = true
-	r.reconcileTPM(settleCtx, tpmEpoch, key.ID, key.TPMLimit, key.OrgID, model, (u.PromptTokens+u.CompletionTokens)-estIn)
-	tpmSettled = true
 	// P1-5：流中途 stall/读错误/600s 会话上限断开 → 已发 200 头的截断流，照实计费但**不可记为 success**。
 	// 已开始写响应，绝不换模型（设计 §4.4）。
 	effDisc := groupRatio.Mul(binding.EffectiveDiscount()).Mul(byok)

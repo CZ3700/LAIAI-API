@@ -114,9 +114,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		relayErr(c, code, msg)
 		return
 	}
-	if ok, _ := r.allowModelRate(key.OrgID, req.Model); !ok {
-		c.Header("Retry-After", "60")
-		relayErr(c, http.StatusTooManyRequests, "model rate limit exceeded, slow down")
+	if !r.modelAdmission(c, key, req.Model) {
 		return
 	}
 	inv.Model = req.Model

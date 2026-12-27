@@ -84,9 +84,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		relayErr(c, code, msg)
 		return
 	}
-	if rok, _ := r.allowModelRate(key.OrgID, req.Model); !rok {
-		c.Header("Retry-After", "60")
-		relayErr(c, http.StatusTooManyRequests, "model rate limit exceeded, slow down")
+	if !r.modelAdmission(c, key, req.Model) {
 		return
 	}
 	inv.Model = req.Model
@@ -382,9 +380,7 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 		relayErr(c, code, msg)
 		return
 	}
-	if rok, _ := r.allowModelRate(key.OrgID, model); !rok {
-		c.Header("Retry-After", "60")
-		relayErr(c, http.StatusTooManyRequests, "model rate limit exceeded, slow down")
+	if !r.modelAdmission(c, key, model) {
 		return
 	}
 	inv.Model = model

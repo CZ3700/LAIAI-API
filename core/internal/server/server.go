@@ -51,6 +51,7 @@ type Options struct {
 
 	// 多服务角色与长流并发治理（性能优化方案）：Role 空值等效 "all"（零回归兼容现有调用方）。
 	Role                     string
+	Rates                    admission.RatePolicy
 	Capacity                 admission.Policy
 	MaxInflightRequests      int
 	DispatchLimit            int
@@ -207,6 +208,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		rl.Entrance = admission.NewEntrance(opts.MaxInflightRequests, opts.Capacity)
 		rl.ConfigureDispatchLimit(opts.DispatchLimit)
 		rl.ConfigureTimeouts(opts.StreamMaxDuration, opts.UpstreamFirstByteTimeout, opts.StreamChunkIdleTimeout)
+		rl.ConfigureRates(opts.Rates, opts.RedisRateLimiter)
 		rl.UseRedisRateLimiter(opts.RedisRateLimiter)    // 非 nil 才接入；nil 退化进程内限流
 		rl.SubscribeInvalidations(opts.RedisRateLimiter) // 跨实例热读缓存失效（同一 Redis 客户端复用）
 		s.relay = rl

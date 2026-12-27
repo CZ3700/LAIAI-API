@@ -129,8 +129,33 @@ func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Chan
 		budget.again = false
 		return false, false
 	}
+	if code := r.prepareTokens(ctx, budget.tokens, ch, req); code != 0 {
+		permit.Finish(CircuitCanceled)
+		budget.status = code
+		return false, code == 429 || code == 400
+	}
+	defer func() {
+		if !admitted {
+			r.settleTokens(ctx, budget.tokens, 0, true)
+		}
+	}()
+	window, code := r.DispatchWindow(ctx, ch, requestID, budget.calls+1)
+	if code != 0 {
+		permit.Finish(CircuitCanceled)
+		budget.status = code
+		if code == 429 {
+			until := time.Now().Truncate(time.Minute).Add(time.Minute)
+			if budget.waitUntil.IsZero() || until.Before(budget.waitUntil) {
+				budget.waitUntil = until
+			}
+		}
+		return false, code == 429
+	}
 	allowed, skip := budget.take(ctx, r, wire, req)
 	if !allowed {
+		if err := window.Settle(ctx, 0, true); err != nil {
+			r.Log.Warn("rate reservation rollback failed", "request", requestID)
+		}
 		permit.Finish(CircuitCanceled)
 	} else {
 		budget.circuit = permit

@@ -112,9 +112,7 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		relayErr(c, code, msg)
 		return
 	}
-	if ok, _ := r.allowModelRate(key.OrgID, model); !ok {
-		c.Header("Retry-After", "60")
-		relayErr(c, http.StatusTooManyRequests, "model rate limit exceeded, slow down")
+	if !r.modelAdmission(c, key, model) {
 		return
 	}
 	if !r.pinInbound(c, nil) {

@@ -170,6 +170,7 @@ func runCore(log *slog.Logger) (code int) {
 		TrustedProxies:           cfg.TrustedProxies,
 		ListenAddr:               cfg.ListenAddr,
 		Role:                     cfg.Role,
+		Rates:                    cfg.Rates,
 		Capacity:                 cfg.Capacity,
 		MaxInflightRequests:      cfg.MaxInflightRequests,
 		ChannelMaxConcurrent:     cfg.ChannelMaxConcurrent,

@@ -139,9 +139,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		relayErr(c, code, msg)
 		return
 	}
-	if ok, _ := r.allowModelRate(key.OrgID, model); !ok { // 模型级限流（gap #2）
-		c.Header("Retry-After", "60")
-		relayErr(c, http.StatusTooManyRequests, "model rate limit exceeded, slow down")
+	if !r.modelAdmission(c, key, model) {
 		return
 	}
 	inv.Model = model
