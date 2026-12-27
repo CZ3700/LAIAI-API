@@ -55,6 +55,9 @@ replay_requirements = {
 }
 cases = ["codex-http", "codex-ws", "claude-code", *expected]
 rounds = 3
+# rc.53's test database exists only while a SQLite connection is open.
+# Its default 60s lifetime can drop all rows between client rounds.
+newapi_settings = {"SQL_MAX_LIFETIME": "1800"}  # outlives the 20-minute fixture
 
 
 class Blocked(Exception):
@@ -152,6 +155,8 @@ def service(name, upstream=""):
         binary, test_name = fixture, "TestLocalClientFixture"
     else:
         local(upstream)
+        if name == "newapi":
+            env.update(newapi_settings)
         env["LOCAL_PROTOCOL_UPSTREAM"] = upstream
         binary, test_name = runtime / (name + ".test"), "TestLocalProtocolBaseline"
     proc = subprocess.Popen([*sandbox(server=True), binary, "-test.run", f"^{test_name}$",
@@ -537,6 +542,7 @@ def main():
         "rounds": rounds, "versions": versions, "real_upstream": "未实测",
         "baseline": {"legacy": "be8e3184b598534195252407383a43fe6a77b6ef",
                      "newapi": "0143253591179419b6a1a374ee8e350018dd6c66"},
+        "baseline_settings": {"newapi": newapi_settings},
         "results": results,
     }
     with ExitStack() as scope:
