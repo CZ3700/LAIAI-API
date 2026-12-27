@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/laiai/laiai-next/core/internal/relay"
@@ -21,41 +20,48 @@ func (s *Service) leaseDuration() time.Duration {
 	return 30 * time.Second
 }
 
-// All candidates and expirations use the same database clock. The ranked CTE
-// gives each tenant one turn before taking a second row from any tenant.
-// Lock tasks before task_runs, and never give waiting work an early lease.
-func (s *Service) claimDue(ctx context.Context, slots int, cutoff time.Time, taskID string) ([]Task, error) {
-	if slots <= 0 || s.draining.Load() {
+const duePageSize = 256
+
+// Carry tenant turns across refills, even with a single slot. These IDs
+// grant no lease. Do not hold a connection while waiting for the provider.
+func (s *Service) duePage(ctx context.Context, cutoff time.Time) ([]string, error) {
+	var ids []string
+	err := s.DB.WithContext(ctx).Raw(`SELECT r.task_id
+            FROM task_runs r JOIN tasks t ON t.task_id=r.task_id
+            WHERE t.workflow_version=2 AND t.status IN ('queued','running')
+              AND ((r.phase IN ('bound','running','materializing','cancel_pending') AND t.upstream_task_id<>'')
+                OR (r.phase='reserved' AND r.stage=2))
+              AND r.unknown_status_count<? AND r.next_due<=?
+              AND r.deadline>clock_timestamp()
+              AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
+            ORDER BY row_number() OVER (PARTITION BY r.org_id ORDER BY r.next_due,r.task_id),
+                     r.next_due,r.task_id
+            LIMIT ?`, maxUnknownPolls, cutoff, duePageSize).Scan(&ids).Error
+	return ids, err
+}
+
+// Lock tasks before task_runs. Check the live run again during the UPDATE:
+// a peer can claim, complete or reschedule a task after the page was read.
+func (s *Service) claimDue(ctx context.Context, candidates []string, cutoff time.Time, taskID string) ([]Task, error) {
+	if len(candidates) == 0 || s.draining.Load() {
 		return nil, nil
 	}
 	var rows []Task
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var claims []taskRun
-		err := tx.Raw(`WITH ordered AS MATERIALIZED (
-            SELECT r.task_id,r.next_due,r.stage,r.phase,
-                   row_number() OVER (PARTITION BY r.org_id ORDER BY r.next_due,r.task_id) AS turn
-            FROM task_runs r JOIN tasks t ON t.task_id=r.task_id
-            WHERE t.workflow_version=2 AND t.status IN ('queued','running')
-              AND ((r.phase IN ('bound','running','materializing','cancel_pending') AND t.upstream_task_id<>'')
-                OR (r.phase='reserved' AND r.stage=2))
-              AND r.unknown_status_count<? AND ((?='' AND r.next_due<=?) OR r.task_id=?)
-              AND r.deadline>clock_timestamp()
-              AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
-        ), due AS MATERIALIZED (
-            SELECT * FROM ordered ORDER BY turn,next_due,task_id LIMIT ?
-        ), picked AS (
-            SELECT t.task_id FROM due JOIN tasks t USING(task_id)
-            WHERE t.workflow_version=2 AND t.status IN ('queued','running') AND (t.upstream_task_id<>'' OR (due.stage=2 AND due.phase='reserved'))
-            ORDER BY due.turn,due.next_due,t.task_id
-            LIMIT ? FOR UPDATE OF t SKIP LOCKED
+		err := tx.Raw(`WITH picked AS MATERIALIZED (
+            SELECT t.task_id,t.upstream_task_id<>'' AS has_remote FROM tasks t
+            WHERE t.task_id IN ? AND t.workflow_version=2 AND t.status IN ('queued','running')
+            ORDER BY t.task_id FOR UPDATE OF t SKIP LOCKED
         )
         UPDATE task_runs r SET lease_owner=?,lease_epoch=r.lease_epoch+1,
             lease_until=clock_timestamp()+? * interval '1 ms'
         FROM picked WHERE picked.task_id=r.task_id
-            AND (r.phase IN ('bound','running','materializing','cancel_pending') OR (r.stage=2 AND r.phase='reserved'))
+            AND ((picked.has_remote AND r.phase IN ('bound','running','materializing','cancel_pending')) OR (r.stage=2 AND r.phase='reserved'))
             AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
+            AND (r.next_due<=? OR r.task_id=?)
             AND r.unknown_status_count<? AND r.deadline>clock_timestamp()
-        RETURNING r.*`, maxUnknownPolls, taskID, cutoff, taskID, slots*4, slots, randHex(16), s.leaseDuration().Milliseconds(), maxUnknownPolls).Scan(&claims).Error
+        RETURNING r.*`, candidates, randHex(16), s.leaseDuration().Milliseconds(), cutoff, taskID, maxUnknownPolls).Scan(&claims).Error
 		if err != nil || len(claims) == 0 {
 			return err
 		}
@@ -87,32 +93,79 @@ func (s *Service) pollDue(ctx context.Context, id string) int {
 	if slots <= 0 {
 		slots = 16
 	}
+	var page []string
 	if id != "" {
 		slots = 1
+		page = []string{id}
 	}
-	total := 0
-	for ctx.Err() == nil {
-		rows, err := s.claimDue(ctx, slots, cutoff, id)
+	total, busy, pageStart := 0, 0, -1
+	more := id == ""
+	finished := make(chan struct{}, slots)
+	for ctx.Err() == nil && !s.draining.Load() {
+		if len(page) == 0 {
+			// A page entirely locked by peers must not spin until they finish.
+			if !more || total == pageStart {
+				break
+			}
+			pageStart = total
+			var err error
+			page, err = s.duePage(ctx, cutoff)
+			if err != nil || len(page) == 0 {
+				if err != nil && ctx.Err() == nil {
+					s.Log.Warn("task due scan failed")
+				}
+				break
+			}
+			more = len(page) == duePageSize
+		}
+		if busy == slots {
+			busy = waitForPollSlots(finished, busy)
+		}
+		n := min(slots-busy, len(page))
+		rows, err := s.claimDue(ctx, page[:n], cutoff, id)
+		page = page[n:]
 		if err != nil {
 			if ctx.Err() == nil {
 				s.Log.Warn("task lease claim failed")
 			}
 			break
 		}
-		if len(rows) == 0 {
-			break
-		}
 		total += len(rows)
-		var group sync.WaitGroup
+		busy += len(rows)
 		for i := range rows {
-			group.Go(func() { s.pollLeased(ctx, &rows[i]) })
-		}
-		group.Wait()
-		if len(rows) < slots || id != "" {
-			break
+			go func() {
+				s.pollLeased(ctx, &rows[i])
+				finished <- struct{}{}
+			}()
 		}
 	}
+	// The caller must never sweep, resume legacy work or exit while a
+	// worker from this scan could still own a renewal or a database write.
+	for range busy {
+		<-finished
+	}
 	return total
+}
+
+// Coalesce neighbouring completions for a short database batch. Never
+// reserve leases for queued work or wait for a slow peer to free every slot.
+func waitForPollSlots(finished <-chan struct{}, busy int) int {
+	<-finished
+	busy--
+	if busy == 0 {
+		return 0
+	}
+	timer := time.NewTimer(2 * time.Millisecond)
+	defer timer.Stop()
+	for busy > cap(finished)/4 {
+		select {
+		case <-finished:
+			busy--
+		case <-timer.C:
+			return busy
+		}
+	}
+	return busy
 }
 
 func ownedRun(db *gorm.DB, r *taskRun) *gorm.DB {
