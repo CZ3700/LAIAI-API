@@ -95,8 +95,8 @@ func TestR14PostgresUsageClaim(t *testing.T) {
 	if err := settleUsageForTest(db, id, amt, "usage"); err != nil {
 		t.Fatal(err)
 	}
-	if n := rec.n.Load(); n != 3 {
-		t.Errorf("settlement issued %d statements, expected 3", n)
+	if n := rec.n.Load(); n != 1 {
+		t.Errorf("settlement issued %d statements, expected 1", n)
 	}
 	if err := settleUsageForTest(f.db, id, amt, "usage"); !errors.Is(err, ledger.ErrHoldNotActive) {
 		t.Fatalf("replay: %v", err)
@@ -239,7 +239,7 @@ func TestR14UsagePGClaimAbortAndFallback(t *testing.T) {
 		value    string
 		expected int64
 	}{
-		{"0.9", 3}, {"0.123456789", 4}, {"1.00", 3}, {"0.000000001", 4},
+		{"0.9", 1}, {"0.123456789", 4}, {"1.00", 1}, {"0.000000001", 4},
 	} {
 		id := f.newHold(t, "usage")
 		rec := &measureHoldTrace{Interface: logger.Discard}
@@ -258,6 +258,89 @@ func TestR14UsagePGClaimAbortAndFallback(t *testing.T) {
 		}
 		if err := f.db.Transaction(func(tx *gorm.DB) error { return ledger.Release(tx, id) }); err != nil {
 			t.Fatal(err)
+		}
+	}
+	f.verify(t)
+}
+
+func TestR14UsagePGIncompleteWrite(t *testing.T) {
+	f := usageAccount(t)
+	v := decimal.RequireFromString("0.12345678")
+	// A BEFORE trigger can legitimately suppress an individual row write
+	// without a statement error. A successful claim alone is never enough.
+	if err := f.db.Exec(`CREATE FUNCTION skip_fixture_entry() RETURNS trigger LANGUAGE plpgsql AS
+		$$ BEGIN RETURN NULL; END $$`).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct{ table, event, match string }{
+		{"ledger_accounts", "UPDATE", "invariant violation"},
+		{"ledger_journal", "INSERT", "missing journal"},
+	} {
+		id := f.newHold(t, "usage")
+		if err := f.db.Exec("CREATE TRIGGER skip_row BEFORE " + tt.event + " ON " + tt.table + " FOR EACH ROW EXECUTE FUNCTION skip_fixture_entry()").Error; err != nil {
+			t.Fatal(err)
+		}
+		err := settleUsageForTest(f.db, id, v, "usage")
+		if err == nil || !strings.Contains(err.Error(), tt.match) {
+			t.Fatalf("%s suppressed write was not detected: %v", tt.table, err)
+		}
+		if err := f.db.Exec("DROP TRIGGER skip_row ON " + tt.table).Error; err != nil {
+			t.Fatal(err)
+		}
+		var count int64
+		if err := f.db.Model(&ledger.JournalEntry{}).Where("hold_id=?", id).Count(&count).Error; err != nil || count != 0 {
+			t.Fatalf("unexpected journal count %d: %v", count, err)
+		}
+		var hold ledger.Hold
+		if err := f.db.First(&hold, id).Error; err != nil || hold.Status != ledger.HoldActive || !hold.CapturedAmount.IsZero() {
+			t.Fatalf("partial claim persisted: %+v, %v", hold, err)
+		}
+		f.verify(t)
+		if err := settleUsageForTest(f.db, id, v, "usage"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.verify(t)
+}
+
+func TestR14UsagePGSingleAccountContention(t *testing.T) {
+	f := usageAccount(t)
+	const n = 48
+	ids := make([]uint64, n)
+	for i := range ids {
+		ids[i] = f.newHold(t, "usage")
+	}
+	start := make(chan struct{})
+	results := make(chan error, n)
+	amount := decimal.RequireFromString("0.00000001")
+	for _, id := range ids {
+		go func() {
+			<-start
+			results <- settleUsageForTest(f.db, id, amount, "usage")
+		}()
+	}
+	close(start)
+	for range n {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	var entries []ledger.JournalEntry
+	if err := f.db.Where("account_id=? AND kind=?", f.account, ledger.KindCapture).Order("id").Find(&entries).Error; err != nil || len(entries) != n {
+		t.Fatalf("capture count %d: %v", len(entries), err)
+	}
+	remaining := decimal.NewFromInt(1000000)
+	seen := map[uint64]bool{}
+	for _, entry := range entries {
+		remaining = remaining.Sub(amount)
+		if entry.HoldID == nil || seen[*entry.HoldID] || !entry.Delta.Equal(amount.Neg()) || !entry.BalanceAfter.Equal(remaining) || entry.IdempotencyKey != fmt.Sprintf("capture:%d", *entry.HoldID) {
+			t.Fatalf("bad capture order %+v", entry)
+		}
+		seen[*entry.HoldID] = true
+	}
+	for _, id := range ids {
+		if !seen[id] {
+			t.Fatalf("missing hold %d", id)
 		}
 	}
 	f.verify(t)

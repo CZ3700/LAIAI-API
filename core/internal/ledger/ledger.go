@@ -743,25 +743,15 @@ func postCaptured(tx *gorm.DB, h *Hold, actual decimal.Decimal, reason string) (
 //
 // 返回 overage 金额（零值表示未发生超额），调用方据此告警。
 func SettleHoldExact(tx *gorm.DB, holdID uint64, actual decimal.Decimal, refType, refID, reason string) (decimal.Decimal, error) {
-	// For a positive synchronous model charge covered by the hold, PostgreSQL
-	// can claim it and read the ledger fields in one call. A missed predicate
-	// goes through the original lock path, including overage and replay.
+	// Only covered synchronous usage takes this fast path. RETURNING links
+	// claim, balance guard and journal insert within the caller's transaction.
+	// A missed claim may use the original lock path. A partial result must
+	// roll back, never be retried against the same transaction.
 	_, inTx := tx.Statement.ConnPool.(*sql.Tx)
 	if inTx && tx.Error == nil && !tx.DryRun && refType == "usage" && refID != "" && actual.IsPositive() && actual.Exponent() >= -8 && tx.Dialector.Name() == "postgres" {
-		row := tx.Raw(`UPDATE ledger_holds SET status=?, captured_amount=?
-			WHERE id=? AND status=? AND ref_type='usage' AND ref_id=? AND amount>=?
-			RETURNING account_id, amount, ref_type, ref_id`,
-			HoldCaptured, actual, holdID, HoldActive, refID, actual).Row()
-		if row == nil {
-			return decimal.Zero, errors.New("ledger: no result for usage hold claim")
-		}
-		h := &Hold{ID: holdID}
-		err := row.Scan(&h.AccountID, &h.Amount, &h.RefType, &h.RefID)
-		if err == nil {
-			_, err = postCaptured(tx, h, actual, reason)
-			return decimal.Zero, err
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		claim := usageCapture{holdID: holdID, actual: actual, refID: refID, reason: reason}
+		n, _, err := applyBalanceDeltaInternal(tx, balanceDelta{usage: &claim})
+		if err != nil || n != 0 {
 			return decimal.Zero, err
 		}
 	}
@@ -951,16 +941,81 @@ func lockHold(tx *gorm.DB, id uint64) (*Hold, error) {
 // 会强制 text→numeric 数值化，MySQL/SQLite 均得正确比较。直接比较形式在 MySQL 工作、SQLite 失效，
 // 是最隐蔽的护栏盲区，绝不可用。
 func applyBalanceDelta(tx *gorm.DB, accID uint64, postedDelta, heldDelta decimal.Decimal, guard string, guardArgs ...any) (int64, error) {
-	n, _, err := applyBalanceDeltaInternal(tx, accID, postedDelta, heldDelta, guard, false, guardArgs...)
+	n, _, err := applyBalanceDeltaInternal(tx, balanceDelta{
+		accountID: accID, posted: postedDelta, held: heldDelta,
+		guard: guard, args: guardArgs,
+	})
 	return n, err
 }
 
 func applyBalanceDeltaReturningPosted(tx *gorm.DB, accID uint64, postedDelta, heldDelta decimal.Decimal, guard string, guardArgs ...any) (int64, decimal.Decimal, error) {
-	return applyBalanceDeltaInternal(tx, accID, postedDelta, heldDelta, guard, true, guardArgs...)
+	return applyBalanceDeltaInternal(tx, balanceDelta{
+		accountID: accID, posted: postedDelta, held: heldDelta,
+		guard: guard, args: guardArgs, returnPosted: true,
+	})
 }
 
-func applyBalanceDeltaInternal(tx *gorm.DB, accID uint64, postedDelta, heldDelta decimal.Decimal, guard string, returnPosted bool, guardArgs ...any) (int64, decimal.Decimal, error) {
-	if returnPosted && tx.Dialector.Name() == "postgres" && !postedDelta.IsZero() {
+// A covered PG usage charge derives both deltas from the claimed
+// hold. Other postings supply their own amounts and SQL guard.
+type usageCapture struct {
+	holdID        uint64
+	actual        decimal.Decimal
+	refID, reason string
+}
+
+type balanceDelta struct {
+	accountID    uint64
+	posted, held decimal.Decimal
+	guard        string
+	args         []any
+	returnPosted bool
+	usage        *usageCapture
+}
+
+func applyBalanceDeltaInternal(tx *gorm.DB, d balanceDelta) (int64, decimal.Decimal, error) {
+	if c := d.usage; c != nil {
+		row := tx.Raw(`WITH claimed AS (
+			UPDATE ledger_holds SET status=?, captured_amount=?
+			WHERE id=? AND status=? AND ref_type='usage' AND ref_id=? AND amount>=?
+			RETURNING id, account_id, amount, captured_amount, ref_type, ref_id
+		), debited AS (
+			UPDATE ledger_accounts a
+			SET posted_balance=ROUND(a.posted_balance-h.captured_amount,8),
+				held_amount=ROUND(a.held_amount-h.amount,8)
+			FROM claimed h WHERE a.id=h.account_id AND ROUND(a.held_amount-h.amount,8)>=0
+			RETURNING a.id AS account_id, a.posted_balance, h.id AS hold_id,
+				h.captured_amount, h.ref_type, h.ref_id
+		), posted AS (
+			INSERT INTO ledger_journal (idempotency_key, account_id, kind, delta, balance_after,
+				hold_id, ref_type, ref_id, reason)
+			SELECT 'capture:' || hold_id::text, account_id, ?, -captured_amount, posted_balance,
+				hold_id, ref_type, ref_id, ? FROM debited
+			RETURNING hold_id
+		)
+		SELECT c.account_id, EXISTS(SELECT 1 FROM debited), EXISTS(SELECT 1 FROM posted)
+		FROM claimed c`, HoldCaptured, c.actual, c.holdID, HoldActive, c.refID, c.actual, KindCapture, c.reason).Row()
+		if row == nil {
+			return 0, decimal.Zero, errors.New("ledger: no result for usage hold claim")
+		}
+		var accountID uint64
+		var debited, posted bool
+		err := row.Scan(&accountID, &debited, &posted)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return 0, decimal.Zero, nil
+		case err != nil:
+			return 0, decimal.Zero, err
+		case !debited:
+			return 0, decimal.Zero, fmt.Errorf("ledger: capture would drive held_amount negative on account %d (invariant violation)", accountID)
+		case !posted:
+			return 0, decimal.Zero, errors.New("ledger: usage capture missing journal entry")
+		}
+		return 1, decimal.Zero, nil
+	}
+
+	accID, postedDelta, heldDelta := d.accountID, d.posted, d.held
+	guard, guardArgs := d.guard, d.args
+	if d.returnPosted && tx.Dialector.Name() == "postgres" && !postedDelta.IsZero() {
 		var sets []string
 		args := make([]any, 0, 4+len(guardArgs))
 		if !postedDelta.IsZero() {
