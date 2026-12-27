@@ -1,0 +1,277 @@
+package server
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+type rampUser struct {
+	org       uint64
+	key, rank string
+}
+
+type rampJob struct {
+	Seq                           int    `json:"seq"`
+	Org                           uint64 `json:"org"`
+	Phase                         string `json:"phase"`
+	Task                          string `json:"task"`
+	Request                       string `json:"request"`
+	Start                         int64  `json:"start"`
+	Finish                        int64  `json:"finish"`
+	Replay                        int    `json:"replay"`
+	Deny                          int    `json:"deny"`
+	Cross                         int    `json:"cross"`
+	Body                          string `json:"body"`
+	Channel                       string `json:"channel"`
+	owner, outsider, tag, payload string
+	modern                        bool
+	peer                          *gin999
+}
+
+type rampStudy struct {
+	*mediaRig
+	origin         *httptest.Server
+	dir            string
+	client, stages *json.Encoder
+	start          time.Time
+	seq            int
+	pilot          rampUser
+	pool           []rampUser
+	order          []int
+}
+
+func rampDigest(b []byte) string    { return fmt.Sprintf("%x", sha256.Sum256(b)) }
+func (s *rampStudy) elapsed() int64 { return time.Since(s.start).Milliseconds() }
+
+func (s *rampStudy) seed(t *testing.T) {
+	t.Helper()
+	s.pilot = rampUser{org: s.org, key: s.key}
+	var ids []uint64
+	for i := range 100 {
+		key, org := seedUserWithCredit(t, s.app, fmt.Sprintf("ramp%03d@fixture.invalid", i), "5000")
+		id := uint64(org)
+		if id == s.org || id == 0 || slices.Contains(ids, id) || key == "" {
+			t.Fatal("RAMP_IDENTITY")
+		}
+		ids = append(ids, id)
+		s.pool = append(s.pool, rampUser{id, key, rampDigest([]byte(fmt.Sprintf("rollout-v1/%d", id)))})
+	}
+	slices.SortFunc(s.pool, func(a, b rampUser) int { return strings.Compare(a.rank, b.rank) })
+	edges := []int{0, 1, 4, 5, 24, 25, 49, 59, 98, 99}
+	for i := range len(s.pool) {
+		if !slices.Contains(edges, i) {
+			s.order = append(s.order, i)
+		}
+	}
+	s.order = append(s.order, edges...)
+	hotSave(t, s.dir, "roster", map[string]any{"pool": ids, "pilot": s.org})
+}
+
+func (s *rampStudy) switchPolicy(t *testing.T, limit int) []uint64 {
+	t.Helper()
+	selected := []uint64{}
+	if limit < 0 {
+		selected = append(selected, s.pilot.org)
+	} else {
+		for _, u := range s.pool[:limit] {
+			selected = append(selected, u.org)
+		}
+	}
+	s.policy["org_ids"] = selected
+	s.configure(t)
+	raw := g4One[string](t, s.peer, "SELECT value FROM ext_settings WHERE name='media.workflow'")
+	var check struct {
+		IDs []uint64 `json:"org_ids"`
+	}
+	hotRequire(t, json.Unmarshal([]byte(raw), &check))
+	if !slices.Equal(check.IDs, selected) {
+		t.Fatal("RAMP_POLICY")
+	}
+	return check.IDs
+}
+
+func (s *rampStudy) submit(t *testing.T, phase string, which int, enabled []uint64) rampJob {
+	t.Helper()
+	s.seq++
+	user := s.pool[which]
+	if phase == "pilot" {
+		user = s.pilot
+	}
+	owner := user.key
+	actor, peer := s.app, s.other
+	if s.seq%2 == 0 {
+		actor, peer = peer, actor
+	}
+	tag := fmt.Sprintf("item-%05d", s.seq)
+	payload := fmt.Sprintf(`{"model":"seedance-test","content":[{"type":"text","text":%q}]}`, tag)
+	row := rampJob{Seq: s.seq, Org: user.org, Phase: phase, Start: s.elapsed(), tag: tag, payload: payload,
+		owner: owner, outsider: s.pool[(which+1)%100].key, modern: slices.Contains(enabled, user.org), peer: peer}
+	headers := map[string]string{"Idempotency-Key": tag}
+	if !row.modern {
+		w, _ := mediaReq(peer, "POST", mediaPath, owner, payload, headers)
+		if w.Code != 422 {
+			t.Fatalf("RAMP_FRESH_KEY_%d", w.Code)
+		}
+		row.Deny = 1
+		headers = nil
+	}
+	w, obj := mediaReq(actor, "POST", mediaPath, owner, payload, headers)
+	row.Task, _ = obj["id"].(string)
+	row.Request = w.Header().Get("X-Request-Id")
+	if w.Code != 202 || !strings.HasPrefix(row.Task, "tsk_") || row.Request == "" || obj["status"] != "queued" {
+		t.Fatalf("RAMP_CREATE_%d", w.Code)
+	}
+	return row
+}
+
+func (s *rampStudy) finish(t *testing.T, batch []rampJob) {
+	t.Helper()
+	if len(batch) == 0 {
+		return
+	}
+	for i := range batch {
+		j := &batch[i]
+		if j.modern {
+			w, obj := mediaReq(j.peer, "POST", mediaPath, j.owner, j.payload, map[string]string{"Idempotency-Key": j.tag})
+			if (w.Code != 202 && w.Code != 200) || obj["id"] != j.Task {
+				t.Fatalf("RAMP_REPLAY_%d", w.Code)
+			}
+			j.Replay = 1
+		}
+	}
+	deadline := time.Now().Add(24 * time.Second)
+	for n := 0; ; n++ {
+		worker := s.app.srv.taskService
+		if n%2 == 0 {
+			worker = s.other.srv.taskService
+		}
+		worker.PollOnce(t.Context())
+		pending := g4One[int64](t, s.db, `SELECT count(*) FROM tasks WHERE status<>'succeeded'`)
+		if pending == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("RAMP_STALLED_%d", pending)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	for _, j := range batch {
+		view := mediaPath + "/" + j.Task
+		w, obj := mediaReq(j.peer, "GET", view, j.owner, "", nil)
+		if w.Code != 200 || obj["id"] != j.Task || obj["status"] != "succeeded" || obj["completion_tokens"] != float64(100000) {
+			t.Fatalf("RAMP_VIEW_%d", w.Code)
+		}
+		var body []byte
+		if j.modern {
+			path := "/v1/tasks/" + j.Task + "/artifacts/1/content"
+			if obj["result_url"] != path {
+				t.Fatal("RAMP_MANAGED_URL")
+			}
+			denied, _ := mediaReq(j.peer, "GET", path, j.outsider, "", nil)
+			j.Cross = denied.Code
+			ok, _ := mediaReq(j.peer, "GET", path, j.owner, "", nil)
+			if ok.Code != 200 {
+				t.Fatalf("RAMP_CONTENT_%d", ok.Code)
+			}
+			j.Channel, j.Body = "managed", rampDigest(ok.Body.Bytes())
+		} else {
+			denied, _ := mediaReq(j.peer, "GET", view, j.outsider, "", nil)
+			j.Cross = denied.Code
+			expected := s.origin.URL + "/file/" + j.tag
+			if obj["result_url"] != expected {
+				t.Fatal("RAMP_ORIGINAL_URL")
+			}
+			client := &http.Client{Transport: s.origin.Client().Transport, Timeout: 2 * time.Second,
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+			res, err := client.Get(expected)
+			hotRequire(t, err)
+			body, err = io.ReadAll(io.LimitReader(res.Body, 4096))
+			res.Body.Close()
+			hotRequire(t, err)
+			if res.StatusCode != 200 {
+				t.Fatal("RAMP_ORIGINAL_FETCH")
+			}
+			j.Channel, j.Body = "direct", rampDigest(body)
+		}
+		if j.Cross != 404 {
+			t.Fatalf("RAMP_OWNERSHIP_%d", j.Cross)
+		}
+		j.Finish = s.elapsed()
+		hotRequire(t, s.client.Encode(j))
+	}
+}
+
+func TestRelayWriterRamp(t *testing.T) {
+	mode, dir := os.Getenv("RAMP_MODE"), os.Getenv("RAMP_OUT")
+	if (mode != "full" && mode != "smoke") || !filepath.IsAbs(dir) || !g4LocalDSN(os.Getenv("LAIAI_PG_TEST_DSN")) {
+		t.Fatal("RAMP_ISOLATION")
+	}
+	if rev := soakRevision(t); rev != os.Getenv("RAMP_COMMIT") {
+		t.Fatal("RAMP_REVISION")
+	}
+	hotRequire(t, os.Mkdir(dir, 0700))
+	origin := &rampOrigin{items: make(map[string]*rampEffect)}
+	upstream := httptest.NewServer(origin)
+	defer upstream.Close()
+	origin.mu.Lock()
+	origin.url = upstream.URL
+	origin.mu.Unlock()
+	r := newMediaRig(t, upstream.URL+"/api/v3", 1000)
+	g4CheckPG(t, r.db, g4One[string](t, r.db, "SELECT current_schema()"))
+	for _, query := range []string{rampTaskSQL, rampDrainSQL, rampAttemptSQL} {
+		hotRequire(t, r.db.Exec("EXPLAIN "+query).Error)
+	}
+	mediaSQL(t, r.db, `INSERT INTO ext_settings(name,value) VALUES ('advanced_custom_allow_private','true') ON CONFLICT(name) DO UPDATE SET value=excluded.value`)
+	s := &rampStudy{mediaRig: r, origin: upstream, dir: dir, client: soakFile(t, dir, "client"), stages: soakFile(t, dir, "stages")}
+	s.seed(t)
+	var carry []rampJob
+	s.start = time.Now()
+	for step, phase := range []string{"pilot", "one", "five", "quarter", "withdraw", "resume", "all", "drain"} {
+		enabled := s.switchPolicy(t, []int{-1, 1, 5, 25, 0, 25, 100, 0}[step])
+		ts := s.elapsed()
+		start := time.Now()
+		s.finish(t, carry)
+		carry = nil
+		count := 1
+		if mode == "full" && phase != "drain" {
+			count = 60
+		}
+		for batch := range count {
+			time.Sleep(time.Until(start.Add(time.Duration(60*(batch/2)+12*(batch%2)) * time.Second)))
+			var jobs []rampJob
+			for j := range 10 {
+				position := 10*(batch%10) + j
+				if count == 1 {
+					position = 90 + j
+				}
+				jobs = append(jobs, s.submit(t, phase, s.order[position], enabled))
+			}
+			if batch == count-1 && phase != "drain" {
+				carry = jobs
+			} else {
+				s.finish(t, jobs)
+			}
+		}
+		if count == 60 {
+			time.Sleep(time.Until(start.Add(30 * time.Minute)))
+		}
+		hotRequire(t, s.stages.Encode(map[string]any{"phase": phase, "enabled": enabled, "start": ts, "finish": s.elapsed()}))
+		t.Logf("RAMP_PHASE_%d_%d", step, s.seq)
+	}
+	s.other.srv.taskService.PollOnce(t.Context())
+	origin.archive(t, dir)
+	rampAudit(t, s.db, dir, s.seq)
+	if soakRevision(t) != os.Getenv("RAMP_COMMIT") {
+		t.Fatal("RAMP_REVISION")
+	}
+}

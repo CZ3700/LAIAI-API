@@ -1,0 +1,99 @@
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+)
+
+type rampEffect struct {
+	Creates int    `json:"creates"`
+	Polls   int    `json:"polls"`
+	Files   int    `json:"files"`
+	Tag     string `json:"tag"`
+	Remote  string `json:"remote"`
+}
+
+type rampOrigin struct {
+	mu    sync.Mutex
+	url   string
+	items map[string]*rampEffect
+	bad   int
+}
+
+var rampTag = regexp.MustCompile("^item-[0-9]{5}$")
+
+func (o *rampOrigin) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	const base = "/api/v3/contents/generations/tasks"
+	path := req.URL.RequestURI()
+	action := ""
+	tag := ""
+	key := req.Header.Get("Authorization")
+	switch {
+	case req.Method == "POST" && path == base && key == "Bearer sk-upstream-secret":
+		var payload struct {
+			Model   string
+			Content []struct{ Text string }
+		}
+		if json.NewDecoder(io.LimitReader(req.Body, 8192)).Decode(&payload) == nil &&
+			payload.Model == "seedance-test" && len(payload.Content) == 1 {
+			tag = payload.Content[0].Text
+			action = "create"
+		}
+	case req.Method == "GET" && strings.HasPrefix(path, base+"/remote-") && key == "Bearer sk-upstream-secret":
+		tag = strings.TrimPrefix(path, base+"/remote-")
+		action = "poll"
+	case req.Method == "GET" && strings.HasPrefix(path, "/file/") && len(req.Header.Values("Authorization")) == 0:
+		tag = strings.TrimPrefix(path, "/file/")
+		action = "download"
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	item := o.items[tag]
+	if !rampTag.MatchString(tag) || (item == nil && action != "create") {
+		o.bad++
+		w.WriteHeader(400)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	switch action {
+	case "create":
+		if item == nil {
+			item = &rampEffect{Tag: tag, Remote: "remote-" + tag}
+			o.items[tag] = item
+		}
+		item.Creates++
+		fmt.Fprintf(w, `{"id":%q}`, item.Remote)
+	case "poll":
+		item.Polls++
+		fmt.Fprintf(w, `{"id":%q,"status":"succeeded","content":{"video_url":"%s/file/%s"},"usage":{"completion_tokens":100000}}`, item.Remote, o.url, tag)
+	case "download":
+		item.Files++
+		w.Header().Set("Content-Type", "application/octet-stream")
+		io.WriteString(w, strings.Repeat("test-asset/"+tag+"\n", 32))
+	}
+}
+
+func (o *rampOrigin) archive(t *testing.T, dir string) {
+	t.Helper()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.bad != 0 {
+		t.Fatal("RAMP_BAD_CALL")
+	}
+	tags := make([]string, 0, len(o.items))
+	for k := range o.items {
+		tags = append(tags, k)
+	}
+	slices.Sort(tags)
+	log := soakFile(t, dir, "upstream")
+	for _, k := range tags {
+		hotRequire(t, log.Encode(o.items[k]))
+	}
+}
