@@ -42,3 +42,23 @@ func (r *Recorder) FinishResponse(tx *gorm.DB, inv *Invocation) error {
 	}
 	return UpsertDailyStatRows(tx, AggregateDailyStats([]*Invocation{&row}, location))
 }
+
+const ResponseAcceptanceUnknown = "response_acceptance_unknown"
+
+// MarkResponseUncertain annotates the one original pending invocation. Never
+// finalize it or increment the billing rollup until acceptance is reconciled.
+func MarkResponseUncertain(tx *gorm.DB, requestID string, orgID, keyID uint64) error {
+	q := tx.Model(&Invocation{}).Where("request_id=? AND org_id=? AND api_key_id=? AND status='pending'", requestID, orgID, keyID).Updates(map[string]any{
+		"status_code":         502,
+		"finish_reason":       "acceptance_unknown",
+		"upstream_error_code": ResponseAcceptanceUnknown,
+		"error_brief":         "background response acceptance unknown, do not resubmit",
+	})
+	if q.Error != nil {
+		return q.Error
+	}
+	if q.RowsAffected != 1 {
+		return errors.New("invocation: pending response missing")
+	}
+	return nil
+}

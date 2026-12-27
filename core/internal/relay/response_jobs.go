@@ -193,6 +193,34 @@ func (r *Relay) claimResponse(ctx context.Context, j *responseJob, sendCancel bo
 	return err
 }
 
+// An interrupted POST and a crashed submitter share the same fenced
+// transition. Keep both reservations and annotate the invocation atomically.
+// If this transaction fails, the expired submitting lease can be recovered.
+func (j *responseJob) markAcceptanceUnknown(db *gorm.DB, expired bool) error {
+	err := db.Transaction(func(tx *gorm.DB) error {
+		clock := responseClock(tx)
+		q := j.cas(tx).Where("state='submitting' AND reference IS NULL")
+		if expired {
+			q = q.Where("lease_until <= " + clock)
+		} else {
+			q = q.Where("lease_until > " + clock)
+		}
+		q = q.Updates(map[string]any{
+			"state": "uncertain", "status_code": http.StatusBadGateway, "revision": j.Revision + 1,
+			"lease_until": 0, "owner": "", "updated_unix": gorm.Expr(clock),
+		})
+		if err := responseChanged(q); err != nil {
+			return err
+		}
+		return invocation.MarkResponseUncertain(tx, j.RequestID, j.OrgID, j.APIKeyID)
+	})
+	if err == nil {
+		j.State, j.Owner, j.StatusCode, j.LeaseUntil = "uncertain", "", http.StatusBadGateway, 0
+		j.Revision++
+	}
+	return err
+}
+
 // Store only a verified observation, never a prompt, a returned output item
 // or an upstream error body. A separate CAS then settles from this durable
 // observation. A crash at either boundary requires at most a GET.
@@ -214,12 +242,10 @@ func (r *Relay) observeResponse(ctx context.Context, j *responseJob, res *native
 		next.StatusCode = status
 	case dispatchError != nil || res == nil:
 		if j.State == "submitting" {
-			next.State = "uncertain"
-			next.StatusCode = http.StatusBadGateway
-		} else {
-			next.Retries = min(next.Retries+1, 10)
-			next.NextPoll = now + min(int64(responseFirstPoll)<<next.Retries, 60)
+			return j.markAcceptanceUnknown(db, false)
 		}
+		next.Retries = min(next.Retries+1, 10)
+		next.NextPoll = now + min(int64(responseFirstPoll)<<next.Retries, 60)
 	default:
 		if !validResponseID(res.ID) || j.terminal() && j.State != res.Status || j.State == "in_progress" && res.Status == "queued" {
 			return errBindingConflict

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/migrate"
 	"github.com/laiai/laiai-next/core/internal/testredis"
 	"gorm.io/gorm"
@@ -255,6 +257,83 @@ func TestP04BackgroundUncertainAcceptance(t *testing.T) {
 			if _, err := f.b.srv.relay.PollResponsesOnce(t.Context(), 10); err != nil || n.Load() != 1 {
 				t.Fatalf("network replay=%d err=%v", n.Load(), err)
 			}
+		})
+	}
+}
+
+func TestP04UnknownReceiptPreservesFunds(t *testing.T) {
+	for _, name := range []string{"sqlite", "postgres", "log-rollback"} {
+		if name == "postgres" && os.Getenv("LAIAI_PG_TEST_DSN") == "" {
+			continue
+		}
+		t.Run(name, func(t *testing.T) {
+			var hits atomic.Int32
+			f := setupBackground(t, name == "postgres", func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				if r.Method != "POST" || r.URL.Path != "/responses" {
+					t.Error("unexpected dispatch")
+				}
+				// The provider received the body, then lost the reply.
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					t.Error(err)
+					return
+				}
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_ = conn.Close()
+			})
+			f.execute(t, "UPDATE api_keys SET quota_limit=10")
+			if name == "log-rollback" {
+				f.execute(t, `CREATE TRIGGER fail_pending_update BEFORE UPDATE OF finish_reason ON logs WHEN NEW.finish_reason='acceptance_unknown' BEGIN SELECT RAISE(ABORT,'synthetic outage'); END`)
+			}
+			w, out := f.a.do(t, "POST", "/v1/responses", f.key, map[string]any{"model": "test-model", "input": "SECRET-PROMPT", "store": true, "background": true})
+			id := w.Header().Get("X-Request-Id")
+			detail, _ := out["error"].(map[string]any)
+			if (w.Code != 502 && w.Code != 503) || w.Header().Get("X-Should-Retry") != "false" || id == "" || detail["code"] != "response_acceptance_unknown" || detail["request_id"] != id {
+				t.Errorf("ambiguous submission status=%d retry=%q detail=%v", w.Code, w.Header().Get("X-Should-Retry"), detail)
+			}
+			if name == "log-rollback" {
+				f.check(t, "submitting", false, true)
+				f.execute(t, "DROP TRIGGER fail_pending_update")
+				f.execute(t, "UPDATE relay_response_jobs SET lease_until=0, next_poll=0")
+				if n, err := f.b.srv.relay.PollResponsesOnce(t.Context(), 5); n != 1 || err != nil {
+					t.Fatalf("recover uncertain send=%d %v", n, err)
+				}
+			}
+			f.check(t, "uncertain", false, true)
+			var row struct {
+				Status, FinishReason, UpstreamErrorCode, ErrorBrief string
+				StatusCode                                          int
+			}
+			if err := f.db.Table("logs").Where("request_id=?", id).Take(&row).Error; err != nil {
+				t.Fatal(err)
+			}
+			if row.Status != "pending" || row.StatusCode != 502 || row.FinishReason != "acceptance_unknown" || row.UpstreamErrorCode != "response_acceptance_unknown" || row.ErrorBrief == "" || strings.Contains(row.ErrorBrief, "SECRET-PROMPT") {
+				t.Errorf("uncertain invocation not traceable: %+v", row)
+			}
+			// The ordinary startup and periodic sweep use ref_type=usage.
+			// Make the response hold older than the candidate cutoff.
+			if n, err := ledger.SweepStuckHolds(f.db, "usage", time.Now().Add(48*time.Hour), 500); err != nil || n != 0 {
+				t.Fatalf("swept live background hold: n=%d err=%v", n, err)
+			}
+			var hold ledger.Hold
+			if err := f.db.Where("ref_id=?", id).Take(&hold).Error; err != nil {
+				t.Fatal(err)
+			}
+			if hold.RefType != "response" || hold.Status != ledger.HoldActive {
+				t.Errorf("unexpected hold %s %v", hold.RefType, hold.Status)
+			}
+			var quota float64
+			if err := f.db.Raw("SELECT SUM(used_amount) FROM api_keys").Scan(&quota).Error; err != nil || quota <= 0 {
+				t.Fatalf("reservation lost: %f %v", quota, err)
+			}
+			if n, err := f.a.srv.relay.PollResponsesOnce(t.Context(), 5); err != nil || n != 0 || hits.Load() != 1 {
+				t.Fatalf("unknown submission replayed: retries=%d hits=%d err=%v", n, hits.Load(), err)
+			}
+			f.check(t, "uncertain", false, true)
 		})
 	}
 }

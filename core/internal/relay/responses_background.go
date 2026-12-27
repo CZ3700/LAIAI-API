@@ -239,6 +239,9 @@ func (r *Relay) submitResponse(c *gin.Context, key *identity.APIKey, inv *invoca
 		return false
 	}
 	e.managed = true
+	// The SDK must not automatically repeat a chargeable POST after a
+	// gateway error, even if persistence of the first receipt failed.
+	c.Header("X-Should-Retry", "false")
 	result := r.doResponseControl(target, up, "")
 	saveCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
 	defer stop()
@@ -249,11 +252,18 @@ func (r *Relay) submitResponse(c *gin.Context, key *identity.APIKey, inv *invoca
 			result = responseResult{status: 502, err: errBindingConflict}
 		}
 	}
+	unknown := result.response == nil && !errors.Is(result.err, errResponseRejected)
 	if err := r.observeResponse(saveCtx, j, result.response, result.status, result.err); err != nil {
 		r.Log.Error("background response observation needs reconciliation", "request_id", j.RequestID)
 		result = responseResult{status: 503, err: err}
 	}
-	writeResponseResult(c, result)
+	if unknown {
+		if c.Request.Context().Err() == nil {
+			(&protocolProblem{result.status, invocation.ResponseAcceptanceUnknown, "", "background response acceptance unknown, do not resubmit, use the request ID for follow-up"}).write(c)
+		}
+	} else {
+		writeResponseResult(c, result)
+	}
 	return true
 }
 

@@ -79,9 +79,7 @@ func (r *Relay) recoverResponse(ctx context.Context, j *responseJob) error {
 		return r.settleResponse(ctx, j)
 	}
 	if j.State == "submitting" {
-		db := r.DB.WithContext(ctx)
-		clock := responseClock(db)
-		return responseChanged(j.cas(db).Where("lease_until <= " + clock).Updates(map[string]any{"state": "uncertain", "revision": j.Revision + 1, "lease_until": 0, "owner": "", "updated_unix": gorm.Expr(clock)}))
+		return j.markAcceptanceUnknown(r.DB.WithContext(ctx), true)
 	}
 	if j.Reference == nil {
 		return errBindingConflict
