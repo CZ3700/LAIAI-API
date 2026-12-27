@@ -17,7 +17,7 @@ func mediaClass(c *gin.Context) string {
 	if strings.HasSuffix(c.Request.URL.Path, ":fetchPredictOperation") && strings.Contains(path, "/publishers/google/models/") {
 		return "poll"
 	}
-	if strings.HasPrefix(path, "/v2/query/") || strings.Contains(path, "/mj/task/") || strings.HasSuffix(path, "/api/common/v3/get_result_v2") {
+	if strings.HasPrefix(path, "/v2/query/") || strings.Contains(path, "/mj/task/") || path == "/suno/fetch" || strings.HasSuffix(path, "/api/common/v3/get_result_v2") {
 		return "poll"
 	}
 	return "media"
@@ -32,7 +32,7 @@ func ingressClass(c *gin.Context) string {
 	case path == "/v1/realtime" || path == "/v1/responses" && c.Request.Method == http.MethodGet:
 		return "ws"
 	case strings.Contains(path, "/images/"), strings.Contains(path, "/audio/"),
-		strings.Contains(path, "/videos"), strings.Contains(path, "/video/"), strings.Contains(path, "/mj/"),
+		strings.Contains(path, "/videos"), strings.Contains(path, "/video/"), strings.Contains(path, "/mj/"), strings.HasPrefix(path, "/suno/"),
 		strings.Contains(path, "/tts/"), strings.Contains(path, "/tools-sync/"),
 		strings.Contains(path, "/multimodal-generation/"), path == "/api/v3/contents/generations", strings.Contains(path, "/wand/"):
 		return mediaClass(c)
@@ -63,8 +63,11 @@ func invocationIngress(c *gin.Context, class string) bool {
 	if c.Request.Method != http.MethodPost {
 		return class == "ws"
 	}
+	if strings.HasSuffix(c.FullPath(), "/mj/task/list-by-condition") {
+		return false
+	}
 	switch c.FullPath() {
-	case "/v1/responses/:id/cancel", "/mj/task/list-by-condition", "/api", "/v1/plugin/:rid/assets":
+	case "/v1/responses/:id/cancel", "/suno/fetch", "/api", "/v1/plugin/:rid/assets":
 		return false
 	}
 	return true

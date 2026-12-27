@@ -14,7 +14,7 @@ import (
 // provider routes keep their previous registration, including when empty.
 type VendorIngress map[string]bool
 
-var vendorIngressNames = []string{"doubao", "vidu", "hailuo", "kling", "alibaba", "jimeng", "xai", "google", "vertex-ai"}
+var vendorIngressNames = []string{"doubao", "vidu", "hailuo", "kling", "alibaba", "jimeng", "xai", "google", "vertex-ai", "midjourney", "sunoapi"}
 
 func ParseVendorIngress(raw string) (VendorIngress, error) {
 	enabled := VendorIngress{}
@@ -79,6 +79,7 @@ func (v vendorIngress) register() {
 		}
 	}
 	v.registerGoogle()
+	v.registerCreative()
 	ark := []string{"volcengine", "modelark", "atp_video"}
 	v.task("POST", "/api/v3/contents/generations/tasks", "doubao", ark, "/doubao", v.ts.HandleArkNativeCreate)
 	v.task("GET", "/api/v3/contents/generations/tasks/:id", "doubao", ark, "/doubao", v.ts.HandleArkNativeGet)

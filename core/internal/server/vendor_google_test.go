@@ -492,6 +492,11 @@ func TestE05VendorGoogleIdentity(t *testing.T) {
 				t.Fatalf("native identity or trace lost: %d", w.Code)
 			}
 			id := googleStatus(t, rt, w.Body.Bytes(), "pending")
+			wantVersion := map[string]string{"google": "google-v1beta", "vertex-ai": "vertex-v1"}[family]
+			var traced string
+			if err := f.peer.Raw("SELECT trace_adapter_version FROM task_steps WHERE task_id=? AND dispatch_id<>''", id).Scan(&traced).Error; err != nil || traced != wantVersion {
+				t.Errorf("wrong dispatch version %q, want %q err=%v", traced, wantVersion, err)
+			}
 			again := rt
 			again.prefix = "/" + family
 			w, _ = mediaReq(f.app, "POST", again.submit(), "", googleText, headers)

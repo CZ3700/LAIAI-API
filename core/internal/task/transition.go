@@ -95,6 +95,17 @@ func (s *Service) terminalTx(tx *gorm.DB, t *Task, r *taskRun, status, source st
 		return nil
 	}
 	if status == StatusSucceeded {
+		if t.isMJUpload() {
+			if r.Phase != phaseDispatching || t.UpstreamTaskID != "" {
+				return errStaleRun
+			}
+			// Synchronous receipts have no remote task ID. Only commit acceptance
+			// together with the encrypted products, one journal and terminal event.
+			if err := requireChange(stepQuery(tx, r).Where("confirmation='intent' AND upstream_id=''").Update("confirmation", "accepted")); err != nil {
+				return err
+			}
+			s.saveDispatchTrace(tx, r, r.Attempt, t.run.observation)
+		}
 		if err := s.persistArtifacts(tx, t, r, result.Artifacts, "customer"); err != nil {
 			return err
 		}

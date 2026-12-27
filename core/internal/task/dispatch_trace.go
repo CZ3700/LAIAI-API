@@ -12,7 +12,7 @@ import (
 	"gorm.io/gorm"
 )
 
-var nativeTraceVersion = regexp.MustCompile(`^(?:ark-v3|vidu-v2|minimax-v2|xai-v1|jimeng-v3|hailuo-v1|kling-v1|kling-v3|dashscope-v1|mediakit-v1|sora-v1|media-v2)$`)
+var nativeTraceVersion = regexp.MustCompile(`^(?:ark-v3|vidu-v2|minimax-v2|xai-v1|jimeng-v3|hailuo-v1|kling-v1|kling-v3|dashscope-v1|mediakit-v1|sora-v1|sunoapi-v1|mjproxy-v1|google-v1beta|vertex-v1|media-v2)$`)
 var extensionTraceVersion = regexp.MustCompile(`^(?:plugin|mapping)-[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$`)
 
 // A submission owns this sample only until its receipt is saved. Never store a
@@ -66,14 +66,16 @@ func (o *dispatchObservation) dispatch(ctx context.Context) context.Context {
 // Closing the consumed POST response releases only its body. The normal slot
 // and lease ownership continue through the original receipt transition.
 func (o *dispatchObservation) readReceipt(ad Adaptor, resp *http.Response) (string, bool, error) {
-	defer func() {
-		_ = resp.Body.Close()
-		if o != nil {
-			o.status = resp.StatusCode
-			o.released = o.elapsed()
-		}
-	}()
+	defer o.closeReceipt(resp)
 	return parseCreateResponse(ad, resp)
+}
+
+func (o *dispatchObservation) closeReceipt(resp *http.Response) {
+	_ = resp.Body.Close()
+	if o != nil {
+		o.status = resp.StatusCode
+		o.released = o.elapsed()
+	}
 }
 
 // Both the intent and receipt transactions already own this exact step.

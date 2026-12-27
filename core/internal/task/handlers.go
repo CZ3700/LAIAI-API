@@ -366,6 +366,13 @@ func (s *Service) proxyDirectContent(c *gin.Context, t *Task, guarded *http.Clie
 		return
 	}
 	ct := resp.Header.Get("Content-Type")
+	if t.Provider == "midjourney" {
+		if !boundedCreativeContent(c, t, "image", resp) {
+			return
+		}
+		ct = safeContentType(ct, "image")
+		c.Header("X-Content-Type-Options", "nosniff")
+	}
 	// 对象存储签名 URL 常返 application/octet-stream/空 → 浏览器 <video> 认不出；强制为可播视频类型。
 	if ct == "" || strings.HasPrefix(ct, "application/octet-stream") || strings.HasPrefix(ct, "binary/") {
 		ct = "video/mp4"

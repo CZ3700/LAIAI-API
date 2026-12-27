@@ -249,7 +249,7 @@ func TestMJSensitiveWordSurfacesDescription(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		submits.Add(1)
-		_, _ = w.Write([]byte(`{"code":24,"description":"May contain sensitive words: xxx"}`))
+		_, _ = w.Write([]byte(`{"code":24,"description":"May contain sensitive words: private-mj-description"}`))
 	}))
 	defer up.Close()
 
@@ -261,8 +261,8 @@ func TestMJSensitiveWordSurfacesDescription(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("mj-api-secret", apiKey)
 	srv.engine.ServeHTTP(w, req)
-	if !strings.Contains(w.Body.String(), "sensitive words") {
-		t.Fatalf("上游 description 必须透给客户端: %s", w.Body.String())
+	if !strings.Contains(w.Body.String(), "sensitive words") || strings.Contains(w.Body.String(), "private-mj-description") {
+		t.Fatalf("敏感词拒绝必须保留分类且不回显输入: %s", w.Body.String())
 	}
 	if submits.Load() != 1 {
 		t.Fatalf("确定性客户端错误不得跨渠道重试: submits=%d", submits.Load())

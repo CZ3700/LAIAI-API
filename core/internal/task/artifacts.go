@@ -18,11 +18,13 @@ import (
 // Artifact only exists inside the adapter boundary or encrypted at rest.
 // A customer sees an ArtifactView and a scoped platform URL.
 type Artifact struct {
+	MJButtons             []mjButton             `json:"mj_buttons,omitempty"`
 	DashScope             *relay.DashScopeImages `json:"dashscope,omitempty"`
 	ItemID                string                 `json:"item_id,omitempty"` // private provider identity, never an ArtifactView field
 	PrimaryOrdinal        int
 	Kind                  string
 	URL, Ref, Text        string
+	Title                 string `json:"title,omitempty"`
 	MediaType, Resolution string
 	DurationMS            int64
 	DurationSource        string
@@ -177,8 +179,12 @@ func expectedKind(t *Task) string {
 	switch {
 	case t.Provider == "midjourney" && (t.Action == "describe" || t.Action == "shorten"):
 		return "text"
+	case t.Provider == "midjourney" && t.Action == "video":
+		return "video"
 	case t.Provider == "midjourney" || t.Modality == "image":
 		return "image"
+	case t.Provider == "suno" && t.Model == "suno_lyrics":
+		return "text"
 	case t.Provider == "suno" || t.Modality == "audio":
 		return "audio"
 	}

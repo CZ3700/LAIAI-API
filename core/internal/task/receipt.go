@@ -85,7 +85,11 @@ func readTaskReceipt(resp *http.Response, limit int64) ([]byte, map[string]any, 
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 		return raw, nil, err
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	return readBoundedTaskObject(resp.Body, limit)
+}
+
+func readBoundedTaskObject(body io.Reader, limit int64) ([]byte, map[string]any, error) {
+	raw, err := io.ReadAll(io.LimitReader(body, limit+1))
 	if err != nil {
 		return nil, nil, err
 	}

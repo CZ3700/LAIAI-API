@@ -53,8 +53,8 @@ func TestMJParseSubmit(t *testing.T) {
 		}
 	}
 	// 24 敏感词 / 23 队列满：无任务，报错带描述
-	if _, err := (midjourneyTask{}).ParseSubmit(mk(200, `{"code":24,"description":"May contain sensitive words"}`)); err == nil || !strings.Contains(err.Error(), "sensitive") {
-		t.Fatalf("code 24 must error with description: %v", err)
+	if _, err := (midjourneyTask{}).ParseSubmit(mk(200, `{"code":24,"description":"May contain sensitive words: private-mj-input"}`)); err == nil || !strings.Contains(err.Error(), "sensitive") || strings.Contains(err.Error(), "private-mj-input") {
+		t.Fatalf("code 24 must report a safe category: %v", err)
 	}
 	// 非 200
 	if _, err := (midjourneyTask{}).ParseSubmit(mk(502, `bad gateway`)); err == nil {

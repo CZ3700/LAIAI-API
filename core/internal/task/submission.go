@@ -81,7 +81,7 @@ func submissionHash(in SubmitInput) (string, error) {
 	if in.InboundPath == relay.DashScopeVideo && in.dashScopeNative {
 		in.Params = dashScopeLegacyParams(in.RawBody)
 	}
-	if relay.IsDashScopeImage(in.InboundPath) {
+	if relay.IsDashScopeImage(in.InboundPath) || in.creativeVersion == "mjproxy-v1" {
 		route = in.InboundPath
 	}
 	for _, prefix := range []string{"video_generation", "videos/text2video", "videos/image2video", "/api/v1/tools/", "/api/v1/services/aigc/image2video/", "/ent/v2/", "text-to-video/", "image-to-video/", "omni-video/", "projects/", "v1beta1/projects/", "v1beta/models/"} {
@@ -550,7 +550,14 @@ func (s *Service) rejectSubmit(t *Task, observedID string, cause *UpstreamReject
 	// message can contain an entire response body. Neither the public
 	// error nor the task record should echo it. Local validation errors
 	// (raised before sending) retain their actionable field descriptions.
-	cause = &UpstreamRejectedError{StatusCode: cause.StatusCode, Message: "invalid_input"}
+	message := "invalid_input"
+	if t.Provider == "midjourney" && cause.StatusCode == 400 {
+		switch cause.Message {
+		case mjSensitiveWords, mjBadInput:
+			message = cause.Message
+		}
+	}
+	cause = &UpstreamRejectedError{StatusCode: cause.StatusCode, Message: message}
 	t.terminalReason, t.rejectedID = submitRejected, observedID
 	if t.WorkflowVersion == 2 {
 		err := s.rejectedAttempt(t)
@@ -896,6 +903,13 @@ func (s *Service) dispatchCreate(ctx context.Context, t *Task, ch *relay.Channel
 		slot.outcome(nil, err)
 		out, e := s.unconfirmed(t, "acceptance_unknown", "")
 		return out, e, false
+	}
+	if mj, ok := ad.(midjourneyTask); ok && mj.uploads > 0 {
+		out, err := s.finishMJUpload(slot, t, resp, mj.uploads)
+		return out, err, false
+	}
+	if _, ok := ad.(sunoTask); ok && relay.VendorFamily(ctx) == "sunoapi" {
+		ad = sunoTask{ack: &t.nativeAck}
 	}
 	id, duplicate, err := observation.readReceipt(ad, resp)
 	slot.outcome(resp, err)
