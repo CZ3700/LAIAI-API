@@ -8,11 +8,16 @@
 python3 -B scripts/relay-conformance/gate.py --items G1 R01 R02 --out /tmp/relay-smoke.json
 python3 -B scripts/relay-conformance/gate.py --items E05 E06 E07 E08 E09 E10 --race
 python3 -B scripts/relay-conformance/gate.py --out /tmp/relay-kernel.json
+python3 -B scripts/relay-conformance/gate.py --workspace --race --out /tmp/relay-workspace.json
 (cd scripts/relay-conformance && python3 -B -m unittest test_gate.py)
 python3 -B scripts/relay-conformance/benchmark_gate.py --self-test
 ```
 
-`cases.tsv` 固定列出 24 个既有基线和 89 个计划测试，覆盖 P01–P13、R01–R14、M01–M14、E01–E10。全量验收需 `LAIAI_PG_TEST_DSN` 指向可创建临时 schema 的隔离库。可选分组只表示所选范围。进程非零、未执行、重复、跳过子项、包未结束都会失败。输出只保留通过状态、运行环境、范围和 Git 版本信息。客户端记录与性能结果单独保存。
+`cases.tsv` 固定列出 24 个既有基线和 89 个计划测试，覆盖 P01–P13、R01–R14、M01–M14、E01–E10。全量验收需 `LAIAI_PG_TEST_DSN` 指向可创建临时 schema 的隔离库。可选分组只表示所选范围。进程非零、未执行、重复、跳过子项、包未结束都会失败。客户端记录与性能结果单独保存。
+
+`--workspace` 把同一份 113 项断言应用到两个 Go 模块的完整测试事件流，与 `--items` 互斥。采用 `-count=1 -p=2 -timeout=85m`，竞态检查另加 `--race`。该模式只继承以 `LAIAI_` 开头的环境变量中的测试库连接与 `LAIAI_TEST_CADDY`。其他专用采集程序和厂商冒烟需独立执行。
+
+报告分开统计包、顶层和子测试，额外标出没有失败用例却失败的包。遇到诊断标记只记录类别、仓库内竞态源码位置和退出状态。不会归档原始输出、子测试输入或测试账号。`packages_without_failed_test` 非空时仍按失败处理。缺少诊断标记时原因未定，不能据此排除竞态。
 
 `benchmark_gate.py` 分析成对场景结果。自测仅验证统计程序。缺少相同配置、足够轮数、请求数、池预算或正确性数据时，不能据此宣布性能达标。功能测试也不能替代真实供应商、长时间稳定性和受控负载验收。
 

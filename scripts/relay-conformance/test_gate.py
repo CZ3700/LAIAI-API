@@ -1,4 +1,5 @@
 import unittest
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -8,6 +9,59 @@ from gate import report
 
 
 class Results(unittest.TestCase):
+    def test_workspace_diagnoses_package_failure_without_a_failing_test(self):
+        pkg = gate.MODULE + "server"
+        events = [
+            dict(Package=pkg, Action="start"),
+            dict(Package=pkg, Action="run", Test="TestP01"),
+            dict(Package=pkg, Action="pass", Test="TestP01"),
+            dict(Package=pkg, Action="output", Output="Authorization: Bearer hidden-value\n"),
+            dict(Package=pkg, Action="output", Output="WARNING: DATA RACE\n"),
+            dict(Package=pkg, Action="output", Output="  /Users/private/repo/core/internal/server/call.go:54 +0x15\n"),
+            dict(Package=pkg, Action="output", Output="testing: race detected outside of test execution\n"),
+            dict(Package=pkg, Action="fail"),
+        ]
+        info = gate.TestEvents()
+        result = report([("P01", "server", "TestP01")], info.read(events))
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["cases"][0]["state"], "package-incomplete")
+        summary = info.summary()
+        self.assertEqual(summary["packages_without_failed_test"], [pkg])
+        self.assertEqual(summary["counts"]["top"], {"run": 1, "pass": 1})
+        self.assertEqual(summary["signals"][pkg], ["data-race", "race-outside-test"])
+        self.assertEqual(summary["race_frames"][pkg], ["core/internal/server/call.go:54"])
+        for text in ["hidden-value", "Authorization", "private", "0x15"]:
+            self.assertNotIn(text, json.dumps(summary))
+
+    def test_workspace_distinguishes_skips_children_and_failures(self):
+        pkg = gate.MODULE + "server"
+        info = gate.TestEvents()
+        events = [
+            dict(Package=pkg, Test="TestSample", Action="skip"),
+            dict(Package=pkg, Test="TestOther/private_payload", Action="fail"),
+            dict(Package=pkg, Test="TestOther", Action="fail"),
+            dict(Package=pkg, Action="fail"),
+            dict(Package="not-a-repo/private_payload", Action="output", Output="panic: private_payload\n"),
+        ]
+        list(info.read(events))
+        summary = info.summary()
+        self.assertEqual(summary["packages_without_failed_test"], [])
+        self.assertEqual(summary["counts"]["top"], {"skip": 1, "fail": 1})
+        self.assertEqual(summary["counts"]["child"], {"fail": 1})
+        self.assertNotIn("private_payload", json.dumps(summary))
+
+    def test_workspace_and_selected_have_different_scope(self):
+        cases = [("P01", "server", "TestP01Example")]
+        flags = gate.test_command(cases, race=True, workspace=True)
+        for word in ["-race", "-count=1", "-json", "-timeout=85m", "./core/...", "./relay/..."]:
+            self.assertIn(word, flags)
+        self.assertNotIn("-run", flags)
+        normal = gate.test_command(cases, race=False, workspace=False)
+        self.assertIn("^(TestP01Example)$", normal)
+        self.assertIn("./core/internal/server", normal)
+        self.assertNotIn("-race", normal)
+        self.assertNotIn("./core/...", normal)
+
     def evaluate(self, actions):
         events = ({"Package": "github.com/laiai/laiai-next/core/internal/server",
                    "Test": name, "Action": action} for name, action in actions)

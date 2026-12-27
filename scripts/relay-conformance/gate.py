@@ -2,7 +2,7 @@
 """Enforce the signed-off relay test inventory against Go's JSON event stream."""
 import argparse
 import csv
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -84,30 +84,100 @@ def report(rows, events):
     return dict(passed=bool(checks) and all(c["state"] == "pass" for c in checks), cases=checks)
 
 
+class TestEvents:
+    """Count go test events without persisting log lines or subtest inputs."""
+
+    def __init__(self):
+        self.counts = {key: Counter() for key in ("packages", "top", "child")}
+        self.failed_packages = set()
+        self.failed_tests = set()
+        self.signals = defaultdict(set)
+        self.frames = defaultdict(list)
+        self.tracing = set()
+
+    def _output(self, pkg, text):
+        line = text.strip()
+        if line == "WARNING: DATA RACE":
+            self.signals[pkg].add("data-race")
+            self.tracing.add(pkg)
+        elif line == "testing: race detected outside of test execution":
+            self.signals[pkg].add("race-outside-test")
+        elif line == "==================":
+            self.tracing.discard(pkg)
+        elif line.startswith("panic: test timed out"):
+            self.signals[pkg].add("test-timeout")
+        elif line.startswith(("panic:", "fatal error:")):
+            self.signals[pkg].add("panic")
+        elif line.startswith("*** Test I/O incomplete"):
+            self.signals[pkg].add("io-incomplete")
+        elif line.startswith("signal: "):
+            self.signals[pkg].add("signal")
+        elif pkg in self.tracing and len(self.frames[pkg]) < 64:
+            frame = re.search(r"/((?:core|relay)/(?:\w+/)*\w+\.go:\d+)(?: \+0x[0-9a-f]+)?$", line)
+            if frame and frame[1] not in self.frames[pkg]:
+                self.frames[pkg].append(frame[1])
+
+    def read(self, events):
+        for event in events:
+            pkg = event.get("Package", "")
+            if not re.fullmatch(r"github\.com/laiai/laiai-next/(?:core|relay)(?:/[\w.-]+)*", pkg):
+                continue
+            test, action = event.get("Test", ""), event.get("Action")
+            if action == "output":
+                self._output(pkg, event.get("Output", ""))
+                continue
+            if action not in {"start", "run", "pause", "cont", "pass", "skip", "fail"}:
+                continue
+            bucket = "packages" if not test else "child" if "/" in test else "top"
+            self.counts[bucket][action] += 1
+            if action == "fail":
+                (self.failed_tests if test else self.failed_packages).add(pkg)
+            yield event
+
+    def summary(self):
+        return dict(counts=self.counts,
+                    packages_without_failed_test=sorted(self.failed_packages - self.failed_tests),
+                    signals={k: sorted(v) for k, v in self.signals.items()},
+                    race_frames=dict(self.frames))
+
+
+def test_command(cases, race, workspace):
+    cmd = ["go", "test", "-tags=sonic", "-count=1", "-json"]
+    if race:
+        cmd.append("-race")
+    if workspace:
+        return cmd + ["-timeout=85m", "-p=2", "./core/...", "./relay/..."]
+    packages = sorted({"./core/internal/" + p for _, p, _ in cases})
+    names = "|".join(t for _, _, t in cases)
+    return cmd + ["-timeout=20m", "-run", "^(" + names + ")$"] + packages
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--items", nargs="+", choices=sorted(GROUPS))
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--items", nargs="+", choices=sorted(GROUPS))
+    scope.add_argument("--workspace", action="store_true", help="run both Go modules including unlisted tests")
     parser.add_argument("--out", type=Path, help="write only statuses and version, never raw test logs")
     parser.add_argument("--race", action="store_true")
     args = parser.parse_args()
     if not args.items and not os.getenv("LAIAI_PG_TEST_DSN"):
         parser.error("a full run needs a disposable LAIAI_PG_TEST_DSN")
     cases = [row for row in inventory() if not args.items or row[0] in args.items]
-    packages = sorted({"./core/internal/" + p for _, p, _ in cases})
-    names = "|".join(t for _, _, t in cases)
-    cmd = ["go", "test", "-tags=sonic", "-count=1", "-timeout=20m", "-json",
-           "-run", "^(" + names + ")$"]
-    if args.race:
-        cmd.append("-race")
+    cmd = test_command(cases, args.race, args.workspace)
     # Keep test keys and payloads out of CI artifacts. Client replays have
     # their own isolated environments. In particular never run live smoke.
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("LAIAI_SMOKE_") and k not in
            {"LAIAI_DSN", "DATABASE_URL", "REDIS_URL", "LAIAI_LIVE_MUX_TEST"}}
-    with subprocess.Popen(cmd + packages, cwd=ROOT, stdout=subprocess.PIPE, env=env) as proc:
-        results = report(cases, (json.loads(line) for line in proc.stdout))
-    results["passed"] = results["passed"] and proc.returncode == 0
-    results.update(scope="selected" if args.items else "full",
+    if args.workspace:
+        env = {k: v for k, v in env.items() if not k.startswith("LAIAI_") or
+               k in {"LAIAI_PG_TEST_DSN", "LAIAI_TEST_CADDY"}}
+    events = TestEvents()
+    with subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, env=env) as proc:
+        results = report(cases, events.read(json.loads(line) for line in proc.stdout))
+    results["passed"] = results["passed"] and proc.returncode == 0 and not events.failed_packages
+    results.update(events.summary(), exit=proc.returncode, caddy=env.get("LAIAI_TEST_CADDY") == "1",
+                   scope="selected" if args.items else "workspace" if args.workspace else "full",
                    inventory_sha256=CASESET, time=datetime.now(timezone.utc).isoformat(), race=args.race,
                    go=subprocess.check_output(["go", "version"], cwd=ROOT, text=True).strip())
     if (ROOT / ".git").exists():
@@ -118,6 +188,8 @@ def main():
     if args.out:
         args.out.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     failures = [c for c in results["cases"] if c["state"] != "pass"]
+    for package in results["packages_without_failed_test"]:
+        print(package, "package failure without failed test", results["signals"].get(package, []), file=sys.stderr)
     for case in failures:
         print("{item} {package}/{test} {state}".format(**case), file=sys.stderr)
     print(f"{results['scope']} {len(cases)-len(failures)}/{len(cases)} "

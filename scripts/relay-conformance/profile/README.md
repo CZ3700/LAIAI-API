@@ -37,3 +37,24 @@ go tool pprof -top -sample_index=alloc_space "$out/formal/relay.test" "$out/form
 - 原分配剖析的热点为拼接时分配的字节。`BenchmarkE10Allocation` 比较同进程内同一 32 KiB 流式请求补入 `include_usage` 时构造和关闭的 10 轮 `B/op` 中位数，要求下降至少 20%。`allocs/op` 为分配次数，单列降幅，不与字节混算。
 - `BenchmarkE10Paired` 每轮交替先后顺序采集 4096 对延迟，计入构造、上传引用、完整读取、关闭和缓冲区释放。原始 `pairs-*.json` 每份两个纳秒数组，依次为旧拼接、当前实现。脚本核对每轮 Go 报告的 P95，再分别合并 40960 个原始样本，取升序第 `ceil(0.95 × N)` 个，当前值不得高于旧值。
 - 缺组、缺轮、跳过、错误、原始值不符均不能通过。`FAIL` 或证据异常返回非零。正式结果以 `summary.json` 和退出状态共同为准，采集期间不要并发运行其他基准。
+
+## R14 单次派发分段诊断
+
+已完成的 [三方对照](../replay/README.md) 窗口可以离线拆分。传入有 `registration.json` 和 `gate.json` 的目录。对分档实验逐个子目录运行，首轮与预登记复测分别保留。
+
+```sh
+python3 -B scripts/relay-conformance/profile/segments.py "$capture" --out "$out/segments.json"
+```
+
+先用 `replay/run.py --verify` 核对注册、原始记录、配对摘要和原门禁。逐窗口按 `ref` 关联客户端及所有节点，要求计划数量匹配且引用唯一。`offers` 与 `population` 记录全部样本去向。只拆分客户端在窗内成功校验、恰好一次写请求、同一节点恰好一次成功入口和一次成功上游派发、时间单调的样本。失败、零次或多次派发、跨节点和时间异常单列，空分布记为 `null`。
+
+| 字段 | 边界 |
+| --- | --- |
+| `before_transport` | 网关进入处理器至开始上游 HTTP 传输 |
+| `until_headers` | 开始传输至上游返回响应头，含模拟源站等待 |
+| `headers_to_commit` | 收到上游响应头至网关首次提交响应，可能含读取、转换、结算 |
+| `after_commit` | 首次提交至处理器结束，流式输出的大部分工作通常在此段 |
+| `handler` | 同一个处理器总耗时 |
+| `client_first` | 压测端独立观测的首结果耗时 |
+
+网关各端点均用单个进程相对时间。客户端耗时单列，禁止跨进程相减或相加各段分位数。输出保留 `missing`、原始门禁摘要和版本。即便能计算分布，发压迟到、健康检查失败等窗口的原结论仍有效，分段结果不可用于补交门禁或归因到某一条 SQL。
