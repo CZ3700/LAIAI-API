@@ -17,6 +17,11 @@ import (
 
 func realtimeKeyRig(t *testing.T, limited bool) (*mediaRig, *websocket.Conn, *atomic.Int32) {
 	t.Helper()
+	return realtimeKeyRigWith(t, limited, nil)
+}
+
+func realtimeKeyRigWith(t *testing.T, limited bool, setup func(*mediaRig)) (*mediaRig, *websocket.Conn, *atomic.Int32) {
+	t.Helper()
 	var n atomic.Int32
 	up := newMockRealtimeUpstream(t, func([]byte) (string, bool) {
 		i := n.Add(1)
@@ -32,6 +37,9 @@ func realtimeKeyRig(t *testing.T, limited bool) (*mediaRig, *websocket.Conn, *at
 	setupRealtimeChannel(t, r.app, up.URL, "gpt-realtime")
 	if limited {
 		mediaSQL(t, r.db, `UPDATE api_keys SET quota_limit=100,daily_quota_limit=100,weekly_quota_limit=100,monthly_quota_limit=100,used_amount=2.50,daily_quota_used=3,weekly_quota_used=4,monthly_quota_used=5 WHERE org_id=?`, r.org)
+	}
+	if setup != nil {
+		setup(r)
 	}
 	gateway := newRealtimeTestServer(t, r.app.engine)
 	cli, _, err := websocket.DefaultDialer.Dial(wsURL(gateway.URL, "/v1/realtime?model=gpt-realtime"), http.Header{"Authorization": {"Bearer " + r.key}})

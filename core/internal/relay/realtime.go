@@ -67,7 +67,12 @@ var realtimeUpgrader = websocket.Upgrader{
 
 // A verified terminal can arrive just before a disconnect. Allow one short
 // independent settlement attempt and retain numeric evidence if it times out.
-const realtimeSettlementTimeout = 500 * time.Millisecond
+const (
+	realtimeSettlementTimeout = 500 * time.Millisecond
+	realtimeReadbackTimeout   = 900 * time.Millisecond
+	realtimeSettlementLimit   = realtimeSettlementTimeout + realtimeReadbackTimeout
+	realtimeCommitLimit       = realtimeSettlementLimit - 100*time.Millisecond
+)
 
 var errRealtimeQuota = errors.New("realtime: quota exhausted")
 
@@ -457,11 +462,30 @@ func (r *Relay) chargeRealtimeTurn(parent context.Context, sess *realtimeSession
 		return nil // 该轮无计费 token（如纯 session.update 触发的空 done）
 	}
 	idem := "rt:" + sess.reqID + ":" + itoa(sess.seq)
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), realtimeSettlementTimeout)
+	// pgx uses the BeginTx context while waiting for COMMIT. A slow
+	// acknowledgement must not cancel a completed transaction body at
+	// the statement deadline. Share the old total budget with readback.
+	start := time.Now()
+	limit, stop := context.WithDeadline(context.WithoutCancel(parent), start.Add(realtimeSettlementLimit))
+	defer stop()
+	writeUntil := start.Add(realtimeSettlementTimeout)
+	ctx, cancel := context.WithDeadline(limit, writeUntil)
 	defer cancel()
+	commitCtx, endTx := context.WithDeadline(limit, start.Add(realtimeCommitLimit))
+	defer endTx()
+	stopWriteTimeout := context.AfterFunc(ctx, endTx)
+	defer stopWriteTimeout()
 	stage := "begin"
 	var receipt *ledger.Hold
-	err := r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	readyToCommit := func(h *ledger.Hold) error {
+		if !stopWriteTimeout() || ctx.Err() != nil || !time.Now().Before(writeUntil) {
+			return context.DeadlineExceeded
+		}
+		stage, receipt = "commit", h
+		return nil
+	}
+	err := r.DB.WithContext(commitCtx).Transaction(func(tx *gorm.DB) error {
+		tx = tx.WithContext(ctx)
 		// Lock first, charge only after the idempotency check. A replay may
 		// arrive after the original charge exhausted the key's allowance.
 		stage = "key_lock"
@@ -486,8 +510,7 @@ func (r *Relay) chargeRealtimeTurn(parent context.Context, sess *realtimeSession
 				return errors.New("realtime: inconsistent prior settlement")
 			}
 			// A replay cannot consume either the balance or key quota twice.
-			stage, receipt = "commit", h
-			return nil
+			return readyToCommit(h)
 		}
 		stage = "quota"
 		if !exists {
@@ -506,8 +529,7 @@ func (r *Relay) chargeRealtimeTurn(parent context.Context, sess *realtimeSession
 		if _, err = ledger.SettleHoldExact(tx, h.ID, cost, "realtime", sess.reqID, "realtime turn "+itoa(sess.seq)); err != nil {
 			return err
 		}
-		stage, receipt = "commit", h
-		return nil
+		return readyToCommit(h)
 	})
 	if errors.Is(err, ledger.ErrAccountBinding) {
 		stage = "account"
@@ -526,13 +548,17 @@ func (r *Relay) chargeRealtimeTurn(parent context.Context, sess *realtimeSession
 		}
 	}
 	cause := "storage"
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	deadline := ctx
+	if receipt != nil {
+		deadline = commitCtx
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(deadline.Err(), context.DeadlineExceeded) {
 		cause = "timeout"
 	}
 	var readbacks int
 	if err != nil && receipt != nil {
 		var confirmed bool
-		confirmed, readbacks = r.awaitRealtimeCommit(parent, sess, receipt, idem, cost)
+		confirmed, readbacks = r.awaitRealtimeCommit(limit, sess, receipt, idem, cost)
 		if confirmed {
 			err = nil
 		}
@@ -557,7 +583,7 @@ func (r *Relay) chargeRealtimeTurn(parent context.Context, sess *realtimeSession
 // Read new snapshots under a single independent deadline. Never run the
 // transaction twice, even when all probes fail or the client disconnects.
 func (r *Relay) awaitRealtimeCommit(parent context.Context, sess *realtimeSession, h *ledger.Hold, idem string, cost decimal.Decimal) (bool, int) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 900*time.Millisecond)
+	ctx, cancel := context.WithTimeout(parent, realtimeReadbackTimeout)
 	defer cancel()
 	reads := 0
 	for _, wait := range [...]time.Duration{0, 20, 80, 200, 350} {
