@@ -50,3 +50,46 @@ func TestR02EndpointParity(t *testing.T) {
 		t.Fatalf("sent %d", calls.Load())
 	}
 }
+
+func TestR02AdminConflictReport(t *testing.T) {
+	f, db := setupRulesAdminTest(t)
+	const path = "/api/admin/model-mapping-conflicts"
+	models := []string{"alpha", "alpine", "a", " beta"}
+	mapping := map[string]string{"re:^a": "internal-a", "re:^al": "internal-other", "alpine": "stable"}
+	create := func(name string) uint64 {
+		return createTestV1Channel(t, f, map[string]any{"name": name, "provider_type": "openai", "base_url": "https://example.invalid", "api_key": "synthetic", "models": models, "model_mapping": mapping})
+	}
+	a, priv, b := create("first"), create("private"), create("last")
+	if err := db.Exec("UPDATE channels SET owner_org_id = 88 WHERE id=?", priv).Error; err != nil {
+		t.Fatal(err)
+	}
+	if w := adminDo(t, f, "GET", path, nil, false); w.Code != 401 {
+		t.Fatalf("auth %d", w.Code)
+	}
+	for _, bad := range []string{"?limit=-1", "?limit=101", "?after=bad"} {
+		if w := adminDo(t, f, "GET", path+bad, nil, true); w.Code != 400 {
+			t.Fatalf("invalid pagination %s %d", bad, w.Code)
+		}
+	}
+	for _, tc := range []struct{ after, id, next uint64 }{{0, a, a}, {a, b, 0}} {
+		w := adminDo(t, f, "GET", fmt.Sprintf("%s?after=%d&limit=1", path, tc.after), nil, true)
+		if w.Code != 200 {
+			t.Fatalf("report HTTP %d %.150s", w.Code, w.Body.String())
+		}
+		var report struct {
+			Next      uint64 `json:"next_after"`
+			Conflicts []struct {
+				ID     uint64   `json:"channel_id"`
+				Models []string `json:"models"`
+			} `json:"conflicts"`
+		}
+		if json.Unmarshal(w.Body.Bytes(), &report) != nil || report.Next != tc.next || len(report.Conflicts) != 1 || report.Conflicts[0].ID != tc.id || fmt.Sprint(report.Conflicts[0].Models) != "[alpha]" {
+			t.Fatalf("report %s", w.Body)
+		}
+		for _, word := range []string{"internal", "example.invalid", "synthetic", "re:"} {
+			if strings.Contains(w.Body.String(), word) {
+				t.Fatalf("forbidden report field %s", word)
+			}
+		}
+	}
+}

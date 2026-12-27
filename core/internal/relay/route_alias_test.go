@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"context"
 	"fmt"
 	"math/rand/v2"
 	"strings"
@@ -36,5 +37,34 @@ func TestR02StableMapping(t *testing.T) {
 	}
 	if model, ok := (&Channel{ModelMapping: `{"keep":"keep"}`}).mappedModel("keep"); !ok || model != "keep" {
 		t.Fatal("identity must beat binding alias")
+	}
+}
+
+func TestR02EffectiveLegacyConflicts(t *testing.T) {
+	ch := &Channel{Models: "a,ab,ac,ad,ae,az", ModelMapping: `{"re:^a":"one","re:a":"two","ab":"ab","ac*":"prefix","re[1]:^ad":"explicit"}`}
+	ch.modelRuleMap = map[string]ChannelModelMeta{"az": {UpstreamModel: "alias"}}
+	ch.compile()
+	if got := fmt.Sprint(ch.MappingConflicts()); got != "[a ae]" {
+		t.Fatalf("legacy matches hidden by stronger rules %v", got)
+	}
+}
+
+func TestR02ConflictReportHydratedTarget(t *testing.T) {
+	ch := Channel{ID: 2, Models: "alpha,beta", hasSubRelations: true, ModelMapping: `{"re:^a":"one","re:^al":"two"}`}
+	ch.subTargets = []ChannelSubTargetMeta{
+		{ChannelID: 2, ConfigID: 13, APIKeyEnc: "synthetic", ModelMappingJSON: `{"alpha":"one"}`},
+		{ChannelID: 2, ConfigID: 11, APIKeyEnc: "synthetic", ModelMappingJSON: `{"re:^a":"two"}`},
+		{ChannelID: 2, ConfigID: 12, APIKeyEnc: "synthetic", ModelMappingJSON: `{"re:^a":"three"}`},
+	}
+	ch.compile()
+	r := new(Relay)
+	view := &routeSnapshot{revision: 12, channels: []Channel{ch}}
+	ctx := context.WithValue(t.Context(), routeContextKey{r}, view)
+	report, err := r.MappingReport(ctx, 0, 10)
+	if err != nil || report.Revision != 12 || report.Scanned != 1 || len(report.Conflicts) != 1 || report.Conflicts[0].ConfigID != 12 || fmt.Sprint(report.Conflicts[0].Models) != "[alpha]" {
+		t.Fatalf("report %+v err %v", report, err)
+	}
+	if got := view.channels[0].MappingPairs()["re:^a"]; got != "one" {
+		t.Fatal("modified live snapshot")
 	}
 }

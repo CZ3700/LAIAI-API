@@ -389,6 +389,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 				admin.POST("/channels/:id/ignore-models", s.adminIgnoreChannelModels)
 				admin.POST("/model-prices", s.adminUpsertPrice)
 				admin.GET("/model-prices", s.adminListPrices)
+				admin.GET("/model-mapping-conflicts", s.adminMappingConflicts)
 				admin.POST("/model-meta", s.adminUpsertModelMeta) // 模型元数据 upsert（gap P2-D）
 				admin.GET("/model-catalog", s.adminModelCatalog)
 				admin.GET("/pricing-catalog", s.adminPricingCatalog)

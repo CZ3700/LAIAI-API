@@ -2,7 +2,8 @@ package relay
 
 import (
 	"bytes"
-
+	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -139,9 +140,21 @@ func (c *Channel) MappingConflicts() []string {
 	}
 	var out []string
 	for model := range models {
+		if model == "*" || cc.exactMap[model] != "" || c.modelRuleMap[model].UpstreamModel != "" {
+			continue
+		}
 		first := ""
 		for _, p := range cc.patternMaps {
-			if p.re != nil && strings.HasPrefix(p.key, "re:") && p.re.MatchString(model) {
+			if p.re == nil {
+				if strings.HasPrefix(model, p.prefix) {
+					break
+				}
+				continue
+			}
+			if p.re.MatchString(model) {
+				if !strings.HasPrefix(p.key, "re:") {
+					break
+				}
 				if first != "" && first != p.target {
 					out = append(out, model)
 					break
@@ -152,6 +165,69 @@ func (c *Channel) MappingConflicts() []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// Only public model names and platform identifiers leave the snapshot.
+type MappingConflict struct {
+	ChannelID uint64   `json:"channel_id"`
+	ConfigID  uint64   `json:"config_id"`
+	Models    []string `json:"models"`
+}
+type MappingReport struct {
+	Revision  uint64            `json:"revision"`
+	Scanned   int               `json:"scanned"`
+	NextAfter uint64            `json:"next_after"`
+	Conflicts []MappingConflict `json:"conflicts"`
+}
+
+// One page is bounded by inspected channels, not by conflicts. Sorting
+// pointers leaves the immutable priority index intact for concurrent calls.
+func (r *Relay) MappingReport(ctx context.Context, after uint64, limit int) (MappingReport, error) {
+	view, err := r.requestRoute(ctx)
+	if err != nil {
+		return MappingReport{}, err
+	}
+	out := MappingReport{Revision: view.revision, Conflicts: []MappingConflict{}}
+	var channels []*Channel
+	for i := range view.channels {
+		ch := &view.channels[i]
+		if ch.OwnerOrgID == 0 && ch.ID > after {
+			channels = append(channels, ch)
+		}
+	}
+	slices.SortFunc(channels, func(a, b *Channel) int { return cmp.Compare(a.ID, b.ID) })
+	if limit < 1 || limit > 100 {
+		return MappingReport{}, errors.New("invalid mapping report limit")
+	}
+	if len(channels) > limit {
+		out.NextAfter = channels[limit-1].ID
+		channels = channels[:limit]
+	}
+	add := func(ch *Channel) {
+		if names := ch.MappingConflicts(); len(names) > 0 {
+			out.Conflicts = append(out.Conflicts, MappingConflict{ChannelID: ch.ID, ConfigID: finalConfigID(ch), Models: names})
+		}
+	}
+	for _, ch := range channels {
+		if err := ctx.Err(); err != nil {
+			return MappingReport{}, err
+		}
+		out.Scanned++
+		if !ch.hasSubRelations && len(ch.subTargets) == 0 {
+			add(ch)
+			continue
+		}
+		for _, sub := range ch.subTargets {
+			add(hydrateSubTarget(ch, sub, &routedCandidate{ch: ch}))
+		}
+	}
+	slices.SortFunc(out.Conflicts, func(a, b MappingConflict) int {
+		if a.ChannelID != b.ChannelID {
+			return cmp.Compare(a.ChannelID, b.ChannelID)
+		}
+		return cmp.Compare(a.ConfigID, b.ConfigID)
+	})
+	return out, nil
 }
 
 // publicModel replaces deployment identifiers only for mapped requests.
