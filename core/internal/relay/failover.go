@@ -70,6 +70,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 
 	snap, snapErr := r.requestRoute(c.Request.Context()) // 取一次预编译路由快照，maxAttempts 次重试复用（WS-2）
 	cursor := newRouteCursor(r, o.key, snap, o.model, exclude, failedSubs, o.policy, nil, 0)
+	cursor.spec, cursor.effects = budget.spec, effects
 	// Admission skips are bounded by unique candidates, independent of the
 	// transport retry budget. Reselect only from this frozen request view.
 	for scan := 0; scan <= cursor.maxScans; scan++ {

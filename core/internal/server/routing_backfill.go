@@ -1047,3 +1047,9 @@ func (s *Server) StopInvalidations() {
 		s.relay.StopInvalidations()
 	}
 }
+
+func (s *Server) RunRouteFeedback(ctx context.Context, mode string) {
+	if s != nil && s.relay != nil {
+		s.relay.RunRouteFeedback(ctx, mode)
+	}
+}

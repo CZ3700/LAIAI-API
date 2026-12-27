@@ -174,5 +174,9 @@ func (r *Relay) Metrics() map[string]any {
 		drops = r.Rec.Dropped()
 	}
 	active, queued := r.Entrance.Snapshot()
-	return map[string]any{"bucket_upper_bounds_us": boundsUs, "series": r.metrics.view(), "attempt_drops": r.Rec.AttemptDrops(), "log_drops": drops, "active": active, "dispatches_in_flight": r.metrics.active.Load(), "queued": queued, "rejected": map[string]int64{"capacity_or_rate": r.metrics.rejected[0].Load(), "unavailable": r.metrics.rejected[1].Load(), "other": r.metrics.rejected[2].Load()}}
+	out := map[string]any{"bucket_upper_bounds_us": boundsUs, "series": r.metrics.view(), "attempt_drops": r.Rec.AttemptDrops(), "log_drops": drops, "active": active, "dispatches_in_flight": r.metrics.active.Load(), "queued": queued, "rejected": map[string]int64{"capacity_or_rate": r.metrics.rejected[0].Load(), "unavailable": r.metrics.rejected[1].Load(), "other": r.metrics.rejected[2].Load()}}
+	if b := r.feedback.Load(); b != nil {
+		out["adaptive"] = map[string]any{"mode": b.mode, "shadow_compared": b.compared.Load(), "shadow_different": b.different.Load(), "plan_miss": b.stale.Load(), "chosen": b.chose.Load(), "dropped": b.dropped.Load()}
+	}
+	return out
 }

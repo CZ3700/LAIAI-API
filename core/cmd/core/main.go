@@ -202,6 +202,9 @@ func runCore(log *slog.Logger) (code int) {
 	}
 	jobs.goRun(apiSrv.RunClusterHeartbeat)
 	jobs.goRun(apiSrv.RunRouteSync)
+	if cfg.ServesGateway() {
+		jobs.goRun(func(ctx context.Context) { apiSrv.RunRouteFeedback(ctx, cfg.AdaptiveMode) })
+	}
 	if cfg.ServesGateway() || cfg.ServesAdmin() {
 		apiSrv.EnableUsageCoalescing(200 * time.Millisecond)
 		if err := apiSrv.WarmCaches(stopCtx); err != nil {

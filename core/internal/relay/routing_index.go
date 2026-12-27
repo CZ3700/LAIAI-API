@@ -759,6 +759,11 @@ func (r *Relay) pickCandidateWithPolicy(
 			}
 		}
 	}
+	if chosen == nil && (policy == AdaptiveLatency || policy == AdaptiveThroughput) {
+		// Cold, unavailable or stale v2 plans fall back to configured
+		// weights only. Do not add the legacy FRT/health penalty a second time.
+		chosen = weightedPick(chs, nil)
+	}
 	if chosen == nil && policy != "" && len(chs) > 1 {
 		chosen = pickByPolicy(chs, r.channelStats(), model, policy)
 	}

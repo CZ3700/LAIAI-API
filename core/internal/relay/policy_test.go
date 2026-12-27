@@ -3,11 +3,14 @@ package relay
 // 策略化选路单测（设计 §4.4 A2/A4）：层内排序语义、无数据回落、resolveRoutePolicy 优先级。
 
 import (
+	"context"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/invocation"
 )
 
 func chans(ids ...uint64) []*Channel {
@@ -141,5 +144,237 @@ func TestResolveRoutePolicy(t *testing.T) {
 	}
 	if p := resolveRoutePolicy(mk(""), &identity.APIKey{}); p != "" {
 		t.Fatalf("no policy anywhere = %q, want ''", p)
+	}
+}
+
+func TestR13NoFalseFastRoute(t *testing.T) {
+	stats := map[string]map[uint64]*ChanStat{"m": {1: {Calls: 10, Succeeded: 0}, 2: {Calls: 20, Succeeded: 20, P50Ms: 250}, 3: {Calls: 20, Succeeded: 20, P50Ms: 0}}}
+	for _, policy := range []string{RoutePolicyLatency, RoutePolicyThroughput} {
+		got := pickByPolicy(chans(1, 2, 3), stats, "m", policy)
+		if got == nil || got.ID != 2 {
+			t.Fatalf("policy %q preferred unknown or failed target: %v", policy, got)
+		}
+	}
+}
+
+func TestR13ThroughputAndStability(t *testing.T) {
+	now := time.Now()
+	class := workClass{model: "same", operation: "chat", protocol: "openai", stream: true}
+	slow := routeTarget{parent: 1, config: 7, revision: 1, tokenizer: "same"}
+	fast := routeTarget{parent: 1, config: 8, revision: 1, tokenizer: "same"}
+	cold := routeTarget{parent: 1, config: 9, revision: 1, tokenizer: "same"}
+	var history []routeObservation
+	for i := range 25 {
+		for _, target := range []routeTarget{slow, fast} {
+			speed := 20.0
+			if target == fast {
+				speed = 80
+			}
+			history = append(history, routeObservation{at: now.Add(-time.Duration(i) * time.Second), key: sampleKey{class, target}, outcome: sampleSuccess, firstMS: 200, tps: speed, output: 400})
+		}
+	}
+	history = append(history, routeObservation{at: now, key: sampleKey{class, slow}, outcome: sampleClient})
+	data := aggregateObservations(now, history)
+	summary := data[sampleKey{class, fast}]
+	if summary.short.good != 25 || summary.long.good != 25 || summary.long.tps != 80 {
+		t.Fatalf("speed %+v", summary)
+	}
+	if data[sampleKey{class, slow}].long.bad != 0 {
+		t.Fatal("client backpressure counted as upstream failure")
+	}
+	req := routePlan{class: class, throughput: true, output: 400, options: []routeOption{{target: slow, weight: 1}, {target: fast, weight: 1}}}
+	var old *routeDistribution
+	for i := range 5 {
+		next := buildDistribution(req, data, old, now.Add(time.Duration(i)*10*time.Second))
+		if next == nil {
+			t.Fatal("comparable targets ignored")
+		}
+		before := 0.5
+		if old != nil {
+			before = old.share[1]
+		}
+		if next.share[1]-before > 0.100001 || next.share[1] < before {
+			t.Fatalf("shift %v -> %v", before, next.share)
+		}
+		old = next
+	}
+	if old.share[1] < 0.79 || old.share[1] > 0.80 {
+		t.Fatalf("throughput ignored: %v", old.share)
+	}
+	if old.fresh(now.Add(71 * time.Second)) {
+		t.Fatal("statistics outlived freshness limit")
+	}
+	req.options = append(req.options, routeOption{target: cold, weight: 1, verified: true})
+	dist := buildDistribution(req, data, nil, now)
+	if dist == nil || dist.share[2] <= 0 || dist.share[2] > 0.02 {
+		t.Fatal("cold target lacks a bounded exploration allocation")
+	}
+	var explored int
+	for range 10000 {
+		if dist.selectIndex(true) == 2 {
+			explored++
+		}
+		if dist.selectIndex(false) == 2 {
+			t.Fatal("stateful request explored")
+		}
+	}
+	if explored > 200 || explored == 0 {
+		t.Fatalf("unbounded exploration %d", explored)
+	}
+	req.options[2].verified = false
+	if d := buildDistribution(req, data, nil, now); d == nil || d.share[2] != 0 {
+		t.Fatal("unverified exploration")
+	}
+	req.options = req.options[:2]
+	changed := fast
+	changed.tokenizer = "different"
+	data[sampleKey{class, changed}] = summary
+	req.options[1].target = changed
+	if d := buildDistribution(req, data, nil, now); d != nil {
+		t.Fatal("mixed tokenizers")
+	}
+	oldFacts := aggregateObservations(now.Add(65*time.Second), history)
+	if st := oldFacts[sampleKey{class, fast}]; st.short.good != 0 || st.long.good != 25 {
+		t.Fatalf("window mismatch %+v", st)
+	}
+	if len(aggregateObservations(now.Add(16*time.Minute), history)) != 0 {
+		t.Fatal("stale facts retained")
+	}
+}
+
+func TestR13AttemptFacts(t *testing.T) {
+	a := invocation.Attempt{Terminal: "completed", Delivery: "delivered", FirstContentUs: 110_000, DispatchUs: 10_000, LastContentUs: 1_110_000, FirstWriteUs: 111_000, OutputTokens: 81, UsagePresent: true, Frames: 8, Stream: true}
+	f := observedFact(time.Now(), sampleKey{}, a)
+	if f.firstMS != 100 || f.tps != 80 || f.outcome != sampleSuccess {
+		t.Fatalf("bad fact %+v", f)
+	}
+	a.UsagePresent = false
+	if got := observedFact(time.Now(), sampleKey{}, a); got.tps != 0 {
+		t.Fatal("unmetered tokens used")
+	}
+	a.UsagePresent = true
+	a.Frames = 1
+	if got := observedFact(time.Now(), sampleKey{}, a); got.tps != 0 {
+		t.Fatal("single frame used for throughput")
+	}
+	a.Delivery = "failed"
+	if got := observedFact(time.Now(), sampleKey{}, a); got.outcome != sampleClient {
+		t.Fatal("client failure penalized upstream")
+	}
+	a.Delivery = "none"
+	a.Terminal = "failed"
+	a.ErrorFamily = "connect"
+	a.StatusCode = 0
+	if got := observedFact(time.Now(), sampleKey{}, a); got.outcome != sampleUpstream {
+		t.Fatal("retry hid the original failure")
+	}
+}
+
+func TestR13CursorAndShadow(t *testing.T) {
+	model := "m"
+	group := routeGroupModelKey{group: "default", model: model}
+	sub := []ChannelSubTargetMeta{
+		{ConfigID: 11, Priority: 2, APIKeyEnc: "one", Weight: 1},
+		{ConfigID: 12, Priority: 2, APIKeyEnc: "two", Weight: 1},
+		{ConfigID: 13, Priority: 1, APIKeyEnc: "other", Weight: 1000},
+	}
+	parent := &Channel{ID: 10, Provider: "openai", Models: model, Priority: 2, Weight: 1, subTargets: sub}
+	candidate := &routedCandidate{ch: parent, groupName: "default", effectiveWeight: 1, effectivePriority: 2}
+	snap := &routeSnapshot{revision: 11, byGroupModel: map[routeGroupModelKey][]*routedCandidate{group: {candidate}}}
+	parent.routeView = snap
+	key := &identity.APIKey{OrgID: 7}
+	for _, mode := range []string{"active", "shadow"} {
+		t.Run(mode, func(t *testing.T) {
+			r := &Relay{Now: time.Now}
+			bus := newFeedback(mode)
+			r.feedback.Store(bus)
+			newCursor := func() *routeCursor {
+				c := newRouteCursor(r, key, snap, model, nil, nil, AdaptiveLatency, nil, 0)
+				c.spec = attemptSpec{model: model, operation: "chat", protocol: "openai", input: 200}
+				return c
+			}
+			cursor := newCursor()
+			if _, err := cursor.next(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			var plan routePlan
+			select {
+			case plan = <-bus.plans:
+			default:
+				t.Fatal("request failed to submit plan")
+			}
+			if len(plan.options) != 2 || plan.options[0].target.config != 11 || plan.options[1].target.config != 12 {
+				t.Fatal("lower priority target leaked into plan")
+			}
+			var facts []routeObservation
+			now := time.Now()
+			for i, o := range plan.options {
+				for range 40 {
+					facts = append(facts, routeObservation{at: now.Add(-time.Second), key: sampleKey{plan.class, o.target}, outcome: sampleSuccess, firstMS: []float64{1000, 1}[i]})
+				}
+			}
+			bus.refresh(now, facts, map[planKey]routePlan{bus.key(plan): plan})
+			var fast int
+			for range 6000 {
+				ch, err := cursor.next(t.Context())
+				if err != nil || ch.SelectedConfigID == 13 {
+					t.Fatal("changed tier")
+				}
+				if ch.SelectedConfigID == 12 {
+					fast++
+				}
+			}
+			if mode == "active" && (fast < 3360 || fast > 3840 || bus.chose.Load() != 6000) {
+				t.Fatalf("candidate shares not paced: %d", fast)
+			}
+			if mode == "shadow" && (fast < 2700 || fast > 3300 || bus.chose.Load() != 0 || bus.compared.Load() != 6000 || bus.different.Load() == 0) {
+				t.Fatalf("shadow affected traffic or missing counters: %d", fast)
+			}
+			blocked := newCursor()
+			blocked.targets[12] = true
+			for range 4 {
+				if ch, err := blocked.next(t.Context()); err != nil || ch.SelectedConfigID != 11 {
+					t.Fatal("stale policy overrode live exclusion")
+				}
+			}
+			changed := newCursor()
+			changed.spec.input = 100000
+			if got := changed.adaptivePick(changed.tiers[0], 0); got != nil || changed.shadow != nil {
+				t.Fatal("mixed input length cohorts")
+			}
+			sensitive := newCursor()
+			sensitive.effects = true
+			if got := sensitive.adaptivePick(sensitive.tiers[0], 0); got != nil || sensitive.shadow != nil {
+				t.Fatal("explored side-effect request")
+			}
+		})
+	}
+}
+
+func TestR13LoopExit(t *testing.T) {
+	var r Relay
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); r.RunRouteFeedback(ctx, "shadow") }()
+	deadline := time.Now().Add(3 * time.Second)
+	for r.feedback.Load() == nil && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	b := r.feedback.Load()
+	if b == nil {
+		t.Fatal("loop not started")
+	}
+	for range 30000 {
+		b.record(routeObservation{at: time.Now()})
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("loop did not terminate")
+	}
+	if r.feedback.Load() != nil {
+		t.Fatal("stale feedback remained after drain")
 	}
 }

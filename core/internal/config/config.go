@@ -32,6 +32,7 @@ type Config struct {
 	StreamMaxDuration        time.Duration // LAIAI_STREAM_MAX_DURATION，默认 600s
 	UpstreamFirstByteTimeout time.Duration // LAIAI_UPSTREAM_FIRST_BYTE_TIMEOUT，默认 120s
 	StreamChunkIdleTimeout   time.Duration // LAIAI_STREAM_CHUNK_IDLE_TIMEOUT，默认 120s
+	AdaptiveMode             string               // LAIAI_ADAPTIVE_MODE
 	Telemetry                string               // LAIAI_RELAY_TELEMETRY
 	Rates                    admission.RatePolicy // LAIAI_RATE_POLICY_JSON
 	Capacity                 admission.Policy // LAIAI_ADMISSION_JSON
@@ -93,6 +94,12 @@ func Load() (*Config, error) {
 	}
 	if c.StreamChunkIdleTimeout, perr = getenvDuration("LAIAI_STREAM_CHUNK_IDLE_TIMEOUT", 120*time.Second, time.Second); perr != nil {
 		return nil, perr
+	}
+	c.AdaptiveMode = getenvDefault("LAIAI_ADAPTIVE_MODE", "shadow")
+	switch c.AdaptiveMode {
+	case "off", "shadow", "active":
+	default:
+		return nil, fmt.Errorf("LAIAI_ADAPTIVE_MODE must be off, shadow or active")
 	}
 	c.Telemetry = getenvDefault("LAIAI_RELAY_TELEMETRY", "full")
 	switch c.Telemetry {

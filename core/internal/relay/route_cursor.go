@@ -13,6 +13,9 @@ import (
 // are per resource (parent, selected configuration or credential). Never
 // reinterpret a transport attempt number as an index into filtered tiers.
 type routeCursor struct {
+	spec     attemptSpec
+	effects  bool
+	shadow   *Channel
 	maxScans int
 
 	relay             *Relay
@@ -110,7 +113,7 @@ func (c *routeCursor) next(ctx context.Context) (*Channel, error) {
 		if len(ready) == 0 {
 			continue
 		}
-		if ch := c.relay.pickCandidateWithPolicy(ready, c.model, c.policy, c.pref, sticky, 0, c.targets); ch != nil {
+		if ch := c.chooseTier(ready, sticky); ch != nil {
 			for _, parent := range tier {
 				if parent.ch.ID == ch.ID {
 					ch.subTargets = parent.ch.subTargets

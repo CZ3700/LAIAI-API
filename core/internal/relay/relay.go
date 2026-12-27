@@ -112,11 +112,8 @@ type Relay struct {
 	ratePolAt   time.Time
 	rateEnabled bool
 
-	// (model×channel) 统计底座（设计 §4.4 策略化选路 A3）：60s TTL 惰性刷新的近 1h 聚合，
-	// 服务 latency/throughput 路由策略。进程内视角（多副本各自聚合，与健康分同哲学）。
-	chanStatsMu  sync.Mutex
-	chanStatsAt  time.Time
-	chanStatsMap map[string]map[uint64]*ChanStat
+	feedback      atomic.Pointer[feedbackBus]
+	verifiedProbe func(*Channel, string) bool
 
 	// BYOK 费率缓存（0044，byok.go）
 	byokMu     sync.Mutex
@@ -1380,6 +1377,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		activeCancelNonStream()
 	}()
 	cursor := newRouteCursor(r, key, routeSnap, model, exclude, failedSubs, routePolicy, pref, 0)
+	cursor.spec, cursor.effects = budget.spec, effects
 	if observed.hit {
 		cursor.pinAffinity(observed.target, choice.strict)
 		cursor.prefixHint = strings.HasPrefix(choice.key, "p:") && !choice.strict

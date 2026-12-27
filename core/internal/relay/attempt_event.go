@@ -60,8 +60,8 @@ type attemptTrace struct {
 	dnsAt, connectAt, tlsAt          int64
 	reused                           bool
 	firstWriteAt, writeAt, writeDone int64
-	model                            string
-	input                            int64
+	feedback                         *feedbackBus
+	key                              sampleKey
 }
 
 func (t *attemptTrace) elapsed() int64 {
@@ -100,8 +100,11 @@ func (t *attemptTrace) httpTrace() *httptrace.ClientTrace {
 func (r *Relay) startAttempt(ctx context.Context, req *http.Request, keyOrg uint64, ch *Channel, b *retryBudget, w *wireWriter, id string) {
 	b.trace.release()
 	spec := b.spec
-	t := &attemptTrace{client: ctx, start: time.Now(), clock: time.Now, metrics: &r.metrics, recorder: r.Rec, wire: w, model: spec.model, input: spec.input}
+	t := &attemptTrace{client: ctx, start: time.Now(), clock: time.Now, metrics: &r.metrics, recorder: r.Rec, wire: w, feedback: r.feedback.Load()}
 	a := &t.row
+	if t.feedback != nil {
+		t.key = sampleKey{spec.class(), measuredTarget(ch, spec.model)}
+	}
 	if req, ok := ctx.Value(phaseKey{}).(*requestPhases); ok {
 		t.start = req.start
 		a.AdmittedUs, a.QueueUs = req.admitted, req.queue
@@ -259,6 +262,9 @@ func (t *attemptTrace) release() {
 				t.metrics.active.Add(-1)
 			}
 			t.metrics.record(*a)
+		}
+		if t.feedback != nil {
+			t.feedback.record(observedFact(t.clock(), t.key, *a))
 		}
 		t.recorder.RecordAttempt(*a)
 	})
