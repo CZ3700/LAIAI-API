@@ -3,7 +3,6 @@
 package server
 
 import (
-	"cmp"
 	"log/slog"
 	"net/http"
 	"os"
@@ -67,6 +66,8 @@ type Options struct {
 }
 
 type Server struct {
+	draining             atomic.Bool
+	coordinationRequired bool
 	db                   *gorm.DB
 	readDB               *gorm.DB // 只读副本（规模化）；nil 时 readOnly() 回退主 db。仅非金钱分析读用。
 	role                 string
@@ -157,6 +158,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		db: db, readDB: opts.ReadDB, role: role, secret: opts.AuthSecret,
 		adminToken: opts.AdminToken, keyring: opts.Keyring,
 		redisClient:         opts.RedisRateLimiter,
+		coordinationRequired: opts.RedisRateLimiter != nil || opts.Capacity.Shared || opts.Rates.LocalBatch > 0,
 		startedAt:           time.Now().UTC(),
 		listenAddr:          opts.ListenAddr,
 		isLeaderFn:          opts.IsLeader,
@@ -176,7 +178,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 	s.diagLimiter.useRedis(opts.RedisRateLimiter)  // 同上：诊断 per-user 配额跨副本聚合
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	r.Use(gin.Recovery())
+	r.Use(gin.Recovery(), s.rejectDuringDrain)
 	r.Use(func(c *gin.Context) {
 		if c.Request.Header.Get("Origin") != "" || c.Request.Header.Get("Referer") != "" {
 			task.NoteBrowserOrigin(c.Request)
@@ -612,35 +614,6 @@ func normalizeServiceRole(role string) string {
 	default:
 		return "all"
 	}
-}
-
-func (s *Server) readyz(c *gin.Context) {
-	if s.role == "worker" && s.db.Dialector.Name() == "postgres" && s.keyring != nil && !s.taskService.WorkerReady() {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "task": "missing_dependencies"})
-		return
-	}
-
-	sqlDB, err := s.db.DB()
-	if err == nil {
-		err = sqlDB.PingContext(c.Request.Context())
-	}
-	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "db": "down"})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"status": "ready", "role": cmp.Or(s.role, "all")})
-}
-
-func (s *Server) healthz(c *gin.Context) {
-	sqlDB, err := s.db.DB()
-	if err == nil {
-		err = sqlDB.Ping()
-	}
-	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"status": "degraded", "db": "down"})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
 func fail(c *gin.Context, code int, msg string) {

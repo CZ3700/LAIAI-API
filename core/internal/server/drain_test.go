@@ -1,0 +1,229 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/laiai/laiai-next/core/internal/task"
+	"github.com/laiai/laiai-next/core/internal/testredis"
+)
+
+func probeStatus(t *testing.T, app *gin999, path string, want int) {
+	t.Helper()
+	w, _ := doReqHTTP(app.engine, http.MethodGet, path, "", "", nil)
+	if w.Code != want {
+		t.Errorf("%s status %d want %d body=%s", path, w.Code, want, w.Body.String())
+	}
+}
+
+func TestE09Drain(t *testing.T) {
+	t.Run("liveness independent from database", func(t *testing.T) {
+		app, db := setupRelayServer(t)
+		sql, err := db.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = sql.Close(); err != nil {
+			t.Fatal(err)
+		}
+		probeStatus(t, app, "/healthz", 200)
+		probeStatus(t, app, "/readyz", 503)
+	})
+	t.Run("required coordinator", func(t *testing.T) {
+		app, _ := setupRelayServer(t)
+		app.srv.coordinationRequired = true
+		probeStatus(t, app, "/readyz", 503)
+		app.srv.redisClient = testredis.Start(t)
+		probeStatus(t, app, "/readyz", 200)
+		app.srv.redisClient.Close()
+		probeStatus(t, app, "/readyz", 503)
+		probeStatus(t, app, "/healthz", 200)
+	})
+	t.Run("gateway worker and snapshot", func(t *testing.T) {
+		rig := newMediaRig(t, "http://127.0.0.1:1", 10)
+		probeStatus(t, rig.other, "/readyz", 503)
+		if _, err := rig.other.srv.relay.PinRoute(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		probeStatus(t, rig.other, "/readyz", 200)
+		rig.other.srv.taskService.Notify = nil
+		probeStatus(t, rig.other, "/readyz", 503)
+		probeStatus(t, rig.other, "/healthz", 200)
+	})
+	t.Run("active streams sockets and durable submissions", func(t *testing.T) { drainInFlight(t, nil) })
+}
+
+// cutover returns an address that can be pointed at a live peer without
+// closing previously upgraded connections.
+type cutover func(*testing.T, string, string) (url string, remove func())
+
+func drainInFlight(t *testing.T, proxy cutover) {
+	const streams, sockets, submits = 40, 10, 10
+	const clients = streams + sockets + submits
+	const chat = `{"model":"test-model","messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":8}`
+	var dispatched, created atomic.Int32
+	reached, release := make(chan struct{}, clients+2), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	hold := func() {
+		dispatched.Add(1)
+		select {
+		case reached <- struct{}{}:
+		case <-release:
+		}
+		<-release
+	}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if strings.Contains(r.URL.Path, "chat/completions") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n")
+			w.(http.Flusher).Flush()
+			hold()
+			fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+			return
+		}
+		hold()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":"drain-%d"}`, created.Add(1))
+	}))
+	t.Cleanup(up.Close)
+	rt := newMockRealtimeUpstream(t, func([]byte) (string, bool) { hold(); return rtDoneFixture, true })
+	rig := newMediaRig(t, up.URL, 100)
+	setupTwoChannels(t, rig.app, up.URL, up.URL)
+	setupRealtimeChannel(t, rig.app, rt.URL, "gpt-realtime")
+	first := newRealtimeTestServer(t, rig.app.engine)
+	second := newRealtimeTestServer(t, rig.other.engine)
+	url, remove := first.URL, func() {}
+	if proxy != nil {
+		url, remove = proxy(t, first.URL, second.URL)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+	var wg sync.WaitGroup
+	defer func() { unblock(); cancel(); wg.Wait() }()
+	done := make(chan error, clients)
+	send := func(base, path, body, idem string) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, strings.NewReader(body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+rig.key)
+		req.Header.Set("Content-Type", "application/json")
+		if idem != "" {
+			req.Header.Set("Idempotency-Key", idem)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return err
+		}
+		if path == mediaPath {
+			var task struct {
+				ID string `json:"id"`
+			}
+			if resp.StatusCode != 202 || json.Unmarshal(b, &task) != nil || task.ID == "" {
+				return fmt.Errorf("submit %d %.140s", resp.StatusCode, b)
+			}
+		} else if resp.StatusCode != 200 || !strings.Contains(string(b), "[DONE]") {
+			return fmt.Errorf("stream %d %.140s", resp.StatusCode, b)
+		}
+		return nil
+	}
+	for range streams {
+		wg.Go(func() { done <- send(url, "/v1/chat/completions", chat, "") })
+	}
+	for i := range submits {
+		wg.Go(func() { done <- send(url, mediaPath, mediaBody, fmt.Sprintf("drain-%d", i)) })
+	}
+	for range sockets {
+		wg.Go(func() {
+			c, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL(url, "/v1/realtime?model=gpt-realtime"), http.Header{"Authorization": {"Bearer " + rig.key}})
+			if err == nil {
+				defer c.Close()
+				deadline, _ := ctx.Deadline()
+				_ = c.SetReadDeadline(deadline)
+				err = c.WriteJSON(map[string]any{"type": "response.create"})
+				if err == nil {
+					var b []byte
+					_, b, err = c.ReadMessage()
+					if err == nil && string(b) != rtDoneFixture {
+						err = fmt.Errorf("wrong terminal length=%d", len(b))
+					}
+				}
+			}
+			done <- err
+		})
+	}
+	for i := range clients {
+		select {
+		case <-reached:
+		case err := <-done:
+			t.Fatalf("early completion with %d pending: %v", i, err)
+		case <-ctx.Done():
+			t.Fatalf("only %d calls reached provider", i)
+		}
+	}
+	probeStatus(t, rig.app, "/readyz", 200)
+	remove()
+	rig.app.srv.BeginDrain()
+	rig.app.srv.BeginDrain()
+	probeStatus(t, rig.app, "/readyz", 503)
+	probeStatus(t, rig.app, "/healthz", 200)
+	for _, p := range []string{mediaPath, "/v1/chat/completions", "/v1/realtime"} {
+		w, _ := mediaReq(rig.app, "POST", p, rig.key, chat, nil)
+		if w.Code != 503 || w.Header().Get("Retry-After") == "" {
+			t.Fatalf("late %s status=%d", p, w.Code)
+		}
+	}
+	unblock()
+	for range clients {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("old calls did not drain")
+		}
+	}
+	if dispatched.Load() != clients || created.Load() != submits {
+		t.Fatalf("dispatched=%d created=%d", dispatched.Load(), created.Load())
+	}
+	mediaSQL(t, rig.peer, "UPDATE task_runs SET next_due=clock_timestamp()-interval '1 second'")
+	if n := rig.app.srv.taskService.PollOnce(ctx); n != 0 {
+		t.Fatalf("draining worker claimed %d tasks", n)
+	}
+	var rows []struct{ TaskID, UpstreamTaskID string }
+	if err := rig.peer.Raw("SELECT task_id,upstream_task_id FROM tasks WHERE status='queued'").Scan(&rows).Error; err != nil || len(rows) != submits {
+		t.Fatalf("missing accepted submissions %d %v", len(rows), err)
+	}
+	for _, r := range rows {
+		if r.UpstreamTaskID == "" {
+			t.Fatal("missing binding")
+		}
+		for range 2 {
+			postMediaEvent(t, rig, r.TaskID, r.UpstreamTaskID, "failed")
+		}
+		assertTerminal(t, rig, r.TaskID, task.StatusFailed)
+	}
+	target := second.URL
+	if proxy != nil {
+		target = url
+	}
+	if err := send(target, "/v1/chat/completions", chat, ""); err != nil || dispatched.Load() != clients+1 {
+		t.Fatalf("peer status %v, upstream count %d", err, dispatched.Load())
+	}
+}

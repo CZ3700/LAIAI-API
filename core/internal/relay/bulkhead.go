@@ -21,6 +21,9 @@ func (r *Relay) ConfigureCapacity(policy admission.Policy, cli *redis.Client) {
 // section. Always pass lease.Context to the transport. A release cannot be
 // used twice, even when a deadline races a transport error or a panic.
 func (r *Relay) AcquireDispatchLease(ctx context.Context, ch *Channel, org uint64, requestID string, attempt int, class string) (*admission.Lease, int) {
+	if r.draining.Load() {
+		return nil, http.StatusServiceUnavailable
+	}
 	p := r.capacity.Policy
 	if p.ClassLimit(class) < 0 || (ch == nil && class != "ws_response") || p.Org > 0 && org == 0 {
 		return nil, http.StatusServiceUnavailable

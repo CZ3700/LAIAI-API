@@ -101,7 +101,8 @@ func runCore(log *slog.Logger) (code int) {
 	var srv *http.Server
 	var apiSrv *server.Server
 	defer func() {
-		log.Info("shutting down")
+		apiSrv.BeginDrain()
+		log.Info("shutting down", "requests", requests.active(), "jobs", jobs.tracker.active())
 		closeAll := func() {
 			apiSrv.CloseUsageCoalescer()
 			apiSrv.StopInvalidations()
@@ -120,6 +121,7 @@ func runCore(log *slog.Logger) (code int) {
 	if cfg.RedisAddr != "" {
 		redisPoolSize := max(64, 16*runtime.GOMAXPROCS(0))
 		redisRL = redis.NewClient(&redis.Options{
+			ContextTimeoutEnabled: true,
 			Addr:         cfg.RedisAddr,
 			Password:     cfg.RedisPassword,
 			PoolSize:     redisPoolSize,
@@ -189,14 +191,18 @@ func runCore(log *slog.Logger) (code int) {
 		isPG := db.Dialector.Name() == "postgres"
 		jobs.goRun(func(ctx context.Context) {
 			runTaskLoop(ctx, taskSvc.WakeChan(), func(ctx context.Context) {
-				if isPG || leaderLease.IsLeader() {
-					taskSvc.PollOnce(ctx)
+				if ctx.Err() == nil && (isPG || leaderLease.IsLeader()) {
+					taskSvc.PollOnce(requestCtx)
 				}
 			})
 		})
 		if isPG {
 			jobs.goRun(func(ctx context.Context) {
-				runTaskLoop(ctx, nil, func(ctx context.Context) { taskSvc.DeliverOnce(ctx, 32) })
+				runTaskLoop(ctx, nil, func(ctx context.Context) {
+					if ctx.Err() == nil {
+						taskSvc.DeliverOnce(requestCtx, 32)
+					}
+				})
 			})
 		}
 	}

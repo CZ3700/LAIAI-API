@@ -64,7 +64,7 @@ func (r *Relay) syncRoute(ctx context.Context) error {
 // sufficient for a policy-only update, never for a revocation. In-flight
 // operations that already obtained a permit keep their pinned generation.
 func (r *Relay) CheckDispatch(ctx context.Context, key *identity.APIKey, ch *Channel) error {
-	if ch == nil {
+	if r.draining.Load() || ch == nil {
 		return ErrRouteUnavailable
 	}
 	return r.checkViewAccess(ctx, key, ch.routeView)
@@ -253,3 +253,24 @@ func (r *Relay) RunRouteSync(ctx context.Context) {
 		}
 	}
 }
+
+// RouteReady never builds the snapshot on the probe path. The background
+// synchronizer is responsible for loading and atomically publishing it.
+func (r *Relay) RouteReady(ctx context.Context) bool {
+	if r.draining.Load() {
+		return false
+	}
+	if !r.revisioned() {
+		return true
+	}
+	if r.routeSnap == nil || r.routeSnap.ptr.Load() == nil {
+		return false
+	}
+	g, err := readRouteGeneration(r.DB.WithContext(ctx))
+	if err != nil {
+		return false
+	}
+	return r.RouteWatermark() >= max(g.Revision, r.routeState.required.Load())
+}
+
+func (r *Relay) BeginDrain() { r.draining.Store(true) }

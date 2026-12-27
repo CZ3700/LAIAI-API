@@ -115,6 +115,9 @@ func queueProgress(tx *gorm.DB, r *taskRun, revision uint64) error {
 // Claim one item at a time. A concurrent terminal cannot overtake in-flight
 // progress. An expired sending lease is recovered with the same event ID.
 func (s *Service) claimDelivery(ctx context.Context) (*taskDelivery, error) {
+	if s.draining.Load() {
+		return nil, nil
+	}
 	var d taskDelivery
 	res := s.DB.WithContext(ctx).Raw(`WITH candidate AS (
         SELECT d.event_id,d.target_id FROM task_deliveries d JOIN task_events e USING(event_id)
@@ -140,7 +143,7 @@ func (s *Service) claimDelivery(ctx context.Context) (*taskDelivery, error) {
 // DeliverOnce owns only HTTP delivery. Local invocation and notification
 // outbox receipts are durably written in the terminal transaction.
 func (s *Service) DeliverOnce(ctx context.Context, batch int) int {
-	if s == nil || s.DB == nil || s.DB.Dialector.Name() != "postgres" {
+	if s == nil || s.draining.Load() || s.DB == nil || s.DB.Dialector.Name() != "postgres" {
 		return 0
 	}
 	if cfg, err := s.policy(ctx); err != nil || cfg.PauseDelivery {

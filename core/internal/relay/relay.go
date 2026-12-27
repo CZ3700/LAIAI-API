@@ -57,6 +57,7 @@ const (
 var StreamDisconnectGrace = 3 * time.Second
 
 type Relay struct {
+	draining      atomic.Bool
 	metrics       relayMetrics
 	circuits      circuitStore
 	retries       retryPool

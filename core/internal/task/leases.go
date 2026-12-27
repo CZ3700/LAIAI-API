@@ -25,7 +25,7 @@ func (s *Service) leaseDuration() time.Duration {
 // gives each tenant one turn before taking a second row from any tenant.
 // Lock tasks before task_runs, and never give waiting work an early lease.
 func (s *Service) claimDue(ctx context.Context, slots int, cutoff time.Time, taskID string) ([]Task, error) {
-	if slots <= 0 {
+	if slots <= 0 || s.draining.Load() {
 		return nil, nil
 	}
 	var rows []Task

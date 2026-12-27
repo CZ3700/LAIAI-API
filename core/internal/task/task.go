@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/laiai/laiai-next/core/internal/crypto"
@@ -152,6 +153,7 @@ const (
 
 // Service：任务编排服务。M1 驻 core 进程，与 relay 同享 DB/Keyring。
 type Service struct {
+	draining            atomic.Bool
 	PollLease           time.Duration
 	Dispatch            DispatchGate
 	DB                  *gorm.DB
@@ -1350,12 +1352,18 @@ func (s *Service) Get(orgID uint64, taskID string) (*Task, error) {
 
 // PollOnce：轮询一轮——超时清扫 + 未终态任务认领并并发查询上游转移，返回本轮观测到的活跃任务数。
 func (s *Service) PollOnce(ctx context.Context) int {
+	if s.draining.Load() || ctx.Err() != nil {
+		return 0
+	}
 	s.sweepTimedOut()
 
 	if s.DB != nil && s.DB.Dialector.Name() == "postgres" {
 		s.recoverDispatches(ctx)
 		s.sweepVersioned(ctx)
 		n := s.pollDue(ctx, "")
+		if s.draining.Load() || ctx.Err() != nil {
+			return n
+		}
 		const pgClaimBatch = 100
 		now := s.Now().UTC()
 		cooldownCutoff := now.Add(-2 * time.Second)
@@ -1997,3 +2005,7 @@ func (s *Service) sendUpstreamCancel(ctx context.Context, t *Task, cancelPath, a
 	}
 	return nil
 }
+
+// BeginDrain stops worker admissions. Already leased operations have a
+// separate cancellation budget and must retain their ability to commit.
+func (s *Service) BeginDrain() { s.draining.Store(true) }
