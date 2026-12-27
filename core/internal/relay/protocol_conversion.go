@@ -216,10 +216,8 @@ func (e *protocolEnvelope) inspectChat(req map[string]any, raw []byte) *protocol
 		e.noBridge("messages")
 		return nil
 	}
-	var source struct {
-		Messages []json.RawMessage `json:"messages"`
-	}
-	if json.Unmarshal(raw, &source) != nil || len(source.Messages) != len(msgs) {
+	source := chatMessageFragments(raw, len(msgs))
+	if len(source) != len(msgs) {
 		return invalidField("messages")
 	}
 	calls := conversionCalls{}
@@ -230,7 +228,7 @@ func (e *protocolEnvelope) inspectChat(req map[string]any, raw []byte) *protocol
 			return invalidField(path)
 		}
 		candidate := e.candidate(msg["index"], path+".index")
-		b := protocolBlock{Role: stringValue(msg["role"]), Kind: "message", ItemID: stringValue(msg["id"]), CallID: stringValue(msg["tool_call_id"]), Index: i, Candidate: candidate, ContentIndex: -1, ToolIndex: -1, Raw: source.Messages[i]}
+		b := protocolBlock{Role: stringValue(msg["role"]), Kind: "message", ItemID: stringValue(msg["id"]), CallID: stringValue(msg["tool_call_id"]), Index: i, Candidate: candidate, ContentIndex: -1, ToolIndex: -1, Raw: source[i]}
 		switch b.Role {
 		case "function":
 			e.noBridge(path + ".role")
