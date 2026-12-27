@@ -4,6 +4,10 @@
 
 ## 宿主与发行包
 
+`infra/core.Dockerfile` 把当前架构的独立进程放在 `/app/adapter-worker`，权限为 0555。没有默认路径、信任摘要或发布公钥。启用前由构建方独立交付对应制品的校验记录，应用方核对架构和版本后再设置路径、摘要与授权。不要在应用启动时从待信任文件现场生成信任配置。
+
+仅在明确加载 `infra/docker-compose.kernel.yml` 时转交内核选项。分角色时在基础文件和 `infra/docker-compose.roles.yml` 后依次加载 `infra/docker-compose.kernel.yml` 和 `infra/docker-compose.roles-kernel.yml`。后者只把同一组内核设置交给管理和工作进程。共享模式用相同策略，静态容量分片必须按进程单独分配节点号。`python3 -B scripts/relay-conformance/packaging/check.py` 只用合成值离线核对配置，不启动容器。
+
 - `LAIAI_ADAPTER_PUBLIC_KEYS` 是只读 JSON 对象，键为签发者 ID，值为标准 Base64 编码的 Ed25519 公钥。私钥由签发方保管。
 - `LAIAI_ADAPTER_GRANTS` 可为管理端的数字用户 ID 或 `root-token` 设置操作数组。可选操作为 `upload`、`trial`、`approve`、`activate`、`rollback`、`deactivate`。未配置时仅限超级管理员写入。无效配置会拒绝写入。
 - 声明式映射使用 `driver=mapping`。`driver=js` 还需要独立 worker。在 `core` 下用 `go build -o <受控路径> ./cmd/adapter-worker` 构建。`LAIAI_ADAPTER_WORKER` 填写普通可执行文件的绝对路径，`LAIAI_ADAPTER_WORKER_SHA256` 填写该文件 SHA-256 的小写十六进制值。只允许受信任运维人员写入二进制和上级目录。

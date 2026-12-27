@@ -1,0 +1,11 @@
+# Only for the split-role stack, after roles.yml and kernel.yml.
+# The reference provides environment variables only, never a role or image.
+services:
+  core-admin:
+    extends:
+      file: docker-compose.kernel.yml
+      service: core
+  core-worker:
+    extends:
+      file: docker-compose.kernel.yml
+      service: core

@@ -259,6 +259,8 @@ jobs:
             -e LAIAI_GATEWAY_UPSTREAM=core-gateway \
             -e LAIAI_ADMIN_UPSTREAM=core-admin \
             caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+      - name: Check opt-in kernel overlays without accessing a Docker daemon
+        run: python3 -B scripts/relay-conformance/packaging/check.py
       - name: Docker Compose config validation
         env:
           POSTGRES_PASSWORD: ci

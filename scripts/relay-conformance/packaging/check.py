@@ -1,0 +1,90 @@
+"""Inspect the staged binaries and expand Compose offline with synthetic inputs."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+
+INFRA = Path(__file__).resolve().parents[3] / "infra"
+VALUES = {
+    "LAIAI_PROTOCOL_PROBE": "loopback",
+    "LAIAI_PROTOCOL_DISABLED": "prewarm,multiplex",
+    "LAIAI_RELAY_MAX_DISPATCHES": "2",
+    "LAIAI_RELAY_TELEMETRY": "private",
+    "LAIAI_ADAPTIVE_MODE": "off",
+    "LAIAI_ADMISSION_JSON": '{"shared":true,"total":16,"org":4}',
+    "LAIAI_RATE_POLICY_JSON": '{"count_rpm":10,"strict_tpm":true}',
+    "LAIAI_MEDIA_HOSTS": '[{"model":"demo","vendor":"doubao","operations":["image_edit"]}]',
+    "LAIAI_ADAPTER_PUBLIC_KEYS": '{"test":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}',
+    "LAIAI_ADAPTER_GRANTS": '{"1":["trial"]}',
+    "LAIAI_ADAPTER_WORKER": "/app/adapter-worker",
+    "LAIAI_ADAPTER_WORKER_SHA256": "a" * 64,
+}
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def image(source):
+    build, runtime = source.split("FROM $" + "{ALPINE_IMAGE}")
+    require("go build -tags=sonic -trimpath -buildvcs=false -ldflags=\"-s -w\" "
+            "-o /out/adapter-worker ./cmd/adapter-worker" in build, "worker build missing")
+    require(any(line.startswith("COPY --from=builder ") and line.endswith(" /app/") and
+                "/out/adapter-worker" in line.split() for line in runtime.splitlines()),
+            "worker not packaged")
+    require("chmod 0555 /app/adapter-worker" in runtime and "\nUSER laiai\n" in runtime,
+            "worker permissions or unprivileged runtime missing")
+    require("LAIAI_ADAPTER_" not in source, "the image must not enable extensions")
+
+
+def expand(folder, roles, overlay, supplied):
+    files = ["docker-compose.yml"]
+    if roles:
+        files.append("docker-compose.roles.yml")
+    if overlay:
+        files.append("docker-compose.kernel.yml")
+        if roles:
+            files.append("docker-compose.roles-kernel.yml")
+    # Homebrew can install Compose as a standalone CLI. Do not inherit the
+    # user's Docker config just to discover its plugin search path.
+    compose = ["docker-compose"] if shutil.which("docker-compose") else ["docker", "compose"]
+    command = [*compose, "--project-name", "relay-config-check",
+               "--env-file", str(folder / "empty.env")]
+    for file in files:
+        command.extend(["-f", str(INFRA / file)])
+    command.extend(["config", "--format", "json"])
+    env = dict(PATH=os.environ["PATH"], HOME=str(folder), DOCKER_HOST="unix://" + str(folder / "absent"),
+               POSTGRES_PASSWORD="fixture", REDIS_PASSWORD="fixture",
+               LAIAI_AUTH_SECRET="configuration-check-never-used-01", **supplied)
+    return json.loads(subprocess.check_output(command, env=env, cwd=folder))
+
+
+def compare(baseline, rendered, roles, supplied):
+    targets = ["core", "core-admin", "core-worker"] if roles else ["core"]
+    for name in targets:
+        env = rendered["services"][name]["environment"]
+        for key in VALUES:
+            require(key in env and env.pop(key) == supplied.get(key, ""), f"{name} did not preserve {key}")
+    require(baseline == rendered, "kernel override changed an unrelated deployment setting")
+
+
+def main():
+    image((INFRA / "core.Dockerfile").read_text())
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        (folder / "empty.env").touch()
+        for roles in (False, True):
+            normal = expand(folder, roles, False, {})
+            require(expand(folder, roles, False, VALUES) == normal, "implicit kernel configuration")
+            for supplied in ({}, VALUES):
+                compare(normal, expand(folder, roles, True, supplied), roles, supplied)
+    print("Checked worker recipe and 8 offline Compose expansions")
+
+
+if __name__ == "__main__":
+    main()
