@@ -66,7 +66,7 @@ func (r *Relay) directProtocolTarget(ch *Channel, public string, p ProtocolProfi
 }
 
 func newProbeTarget(ch *Channel, p ProtocolProfile, mode string) (*probeTarget, error) {
-	if ch.Converter == ConverterToOllama {
+	if ch.fixedChatTarget() {
 		return nil, ErrProbeTarget
 	}
 	op := p.Operation

@@ -149,6 +149,9 @@ func ValidConverter(c string) bool {
 // adapterForChannel：渠道级适配器选择。converter 非空（advanced_custom）→ 按 converter 分发；
 // 否则回退按 provider（adapterFor）。
 func adapterForChannel(ch *Channel) adapter {
+	if CloudKeyProvider(ch.Provider) && !ch.validCloudKeyRoute() {
+		return unavailableAdapter{}
+	}
 	switch ch.Converter {
 	case "", ConverterNone:
 		if ch.Converter == ConverterNone { // 显式 none：openai 透传（advanced_custom 常用）

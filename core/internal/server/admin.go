@@ -320,6 +320,11 @@ func (s *Server) adminCreateChannel(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "api_key required")
 		return
 	}
+	if relay.CloudKeyProvider(req.Provider) && (!relay.ValidCloudKeyTarget(req.Provider, req.BaseURL, req.Converter, req.UpstreamPath, req.HeaderOverride) ||
+		!relay.ValidCloudAPIKey(strings.TrimSpace(req.APIKey)) || req.ModelSyncEnabled) {
+		fail(c, http.StatusBadRequest, "invalid cloud API key channel configuration")
+		return
+	}
 	key, ok := s.channelKeyEdit(c, &req.APIKey)
 	if !ok {
 		return
@@ -502,9 +507,10 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 	}
 	// advanced_custom（0036）：converter/upstream_path 变更 + SSRF 复核。converter 或 base_url
 	// 任一改动即按（现有 provider + 生效 converter + 生效 base_url）重跑校验，防改配置绕过 SSRF。
-	if req.Converter != nil || req.UpstreamPath != nil || (req.BaseURL != nil && req.Converter == nil) {
+	changeTarget := req.Converter != nil || req.UpstreamPath != nil || req.BaseURL != nil
+	if changeTarget || req.HeaderOverride != nil || req.APIKey != nil || req.ModelSyncEnabled != nil {
 		var cur relay.Channel
-		if e := s.db.Select("provider", "base_url", "converter", "upstream_path").First(&cur, id).Error; e != nil {
+		if e := s.db.Select("provider", "base_url", "converter", "upstream_path", "header_override").First(&cur, id).Error; e != nil {
 			fail(c, http.StatusNotFound, "channel not found")
 			return
 		}
@@ -522,9 +528,23 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 		if req.BaseURL != nil {
 			effBaseURL = strings.TrimRight(*req.BaseURL, "/")
 		}
-		if err := s.validateAdvancedFields(cur.Provider, effConverter, effUpstreamPath, effBaseURL); err != nil {
-			fail(c, http.StatusBadRequest, err.Error())
-			return
+		if relay.CloudKeyProvider(cur.Provider) {
+			headers := cur.HeaderOverride
+			if req.HeaderOverride != nil {
+				headers = *req.HeaderOverride
+			}
+			if !relay.ValidCloudKeyTarget(cur.Provider, effBaseURL, effConverter, effUpstreamPath, headers) ||
+				req.APIKey != nil && usableChannelKey(*req.APIKey) && !relay.ValidCloudAPIKey(strings.TrimSpace(*req.APIKey)) ||
+				req.ModelSyncEnabled != nil && *req.ModelSyncEnabled {
+				fail(c, http.StatusBadRequest, "invalid cloud API key channel configuration")
+				return
+			}
+		}
+		if changeTarget {
+			if err := s.validateAdvancedFields(cur.Provider, effConverter, effUpstreamPath, effBaseURL); err != nil {
+				fail(c, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 	}
 	auditDetail := "channel config updated"

@@ -30,6 +30,28 @@ type extensionFixture struct {
 	org, channel uint64
 }
 
+func installAdapterAndLeaseTables(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	paths, err := filepath.Glob("../../../migrations/*_adapter_drivers_pg.sql")
+	if err != nil || len(paths) != 1 {
+		t.Fatal("adapter migration missing")
+	}
+	schema, err := os.ReadFile(paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	// SQLite exercises the shared tables. TestPGExtensionLifecycle checks the trigger.
+	tables, _, _ := strings.Cut(string(schema), "-- PostgreSQL route outbox")
+	if err = db.Exec(tables).Error; err != nil {
+		t.Fatal(err)
+	}
+	// Apply the additive column from migration 0026. PostgreSQL renewals
+	// are covered separately with the actual migration and two gateways.
+	if err = db.Exec("ALTER TABLE adapter_references ADD COLUMN account_hash varchar(64) NOT NULL DEFAULT ''").Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func startExtensionFixture(t *testing.T, base string, worker bool) *extensionFixture {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -53,24 +75,7 @@ func startExtensionFixture(t *testing.T, base string, worker bool) *extensionFix
 		t.Setenv("LAIAI_ADAPTER_WORKER_SHA256", fmt.Sprintf("%x", sha256.Sum256(data)))
 	}
 	s, db := setupRelayServer(t)
-	paths, err := filepath.Glob("../../../migrations/*_adapter_drivers_pg.sql")
-	if err != nil || len(paths) != 1 {
-		t.Fatal("adapter migration missing")
-	}
-	schema, err := os.ReadFile(paths[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	// SQLite exercises the shared tables. TestPGExtensionLifecycle checks the trigger.
-	tables, _, _ := strings.Cut(string(schema), "-- PostgreSQL route outbox")
-	if err = db.Exec(tables).Error; err != nil {
-		t.Fatal(err)
-	}
-	// Apply the additive column from migration 0026. PostgreSQL renewals
-	// are covered separately with the actual migration and two gateways.
-	if err = db.Exec("ALTER TABLE adapter_references ADD COLUMN account_hash varchar(64) NOT NULL DEFAULT ''").Error; err != nil {
-		t.Fatal(err)
-	}
+	installAdapterAndLeaseTables(t, db)
 	if err = db.Exec("INSERT INTO ext_settings (name,value) VALUES ('advanced_custom_allow_private','true')").Error; err != nil {
 		t.Fatal(err)
 	}

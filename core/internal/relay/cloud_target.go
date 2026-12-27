@@ -178,6 +178,9 @@ func (e *protocolEnvelope) cloudMissing(ch *Channel, model string, ad adapter, b
 			return "deployment"
 		}
 	case vertexAdapter:
+		if ch.Provider == ProviderVertexExpress && vertexPublisher(model) != "google" {
+			return "model"
+		}
 		if e.limits.signedGoogleCall != "" && vertexPublisher(model) != "google" {
 			return e.limits.signedGoogleCall
 		}

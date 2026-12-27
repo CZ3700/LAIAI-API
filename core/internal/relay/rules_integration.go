@@ -530,7 +530,7 @@ func buildForwardAwareRequestWithRaw(
 		return upReq, ad, err
 	}
 
-	if ch.Converter == ConverterToOllama {
+	if ch.fixedChatTarget() {
 		return nil, nil, unavailableFeature("operation")
 	}
 	ad := adapterForTarget(fwd.TargetType, ch)

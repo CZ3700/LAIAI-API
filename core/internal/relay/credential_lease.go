@@ -438,7 +438,8 @@ func (m *CredentialManager) Enroll(ctx context.Context, t CredentialTarget, kind
 		}
 		switch kind {
 		case CredentialAPIKey:
-			if ch.Provider == "vertex" || ch.Provider == "bedrock" || expires < 0 || expires > 0 && expires <= now {
+			if ch.Provider == "vertex" || ch.Provider == "bedrock" || expires < 0 || expires > 0 && expires <= now ||
+				CloudKeyProvider(ch.Provider) && !ValidCloudAPIKey(value) {
 				return ErrCredentialUnavailable
 			}
 		case CredentialVertex:
@@ -531,7 +532,8 @@ func (m *CredentialManager) Rotate(ctx context.Context, t CredentialTarget, vers
 		return ErrCredentialUnavailable
 	}
 	return m.mutate(ctx, t, version, func(tx *gorm.DB, c *credentialLease, now int64) error {
-		if c.Kind != CredentialAPIKey || expires < 0 || expires > 0 && expires <= now {
+		if c.Kind != CredentialAPIKey || expires < 0 || expires > 0 && expires <= now ||
+			CloudKeyProvider(c.Provider) && !ValidCloudAPIKey(value) {
 			return ErrCredentialUnavailable
 		}
 		if err := replaceCredential(tx, c, enc, CredentialFingerprint(value)); err != nil {
@@ -652,6 +654,9 @@ func (m *CredentialManager) Test(ctx context.Context, t CredentialTarget) error 
 	}
 	value, err := m.kr.Decrypt(enc)
 	if err != nil || value == "" {
+		return ErrCredentialUnavailable
+	}
+	if CloudKeyProvider(ch.Provider) && (!ch.validCloudKeyRoute() || !ValidCloudAPIKey(value)) {
 		return ErrCredentialUnavailable
 	}
 	if ch.Provider == "vertex" {

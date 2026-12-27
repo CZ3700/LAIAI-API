@@ -14,6 +14,17 @@
 
 `cloud_capabilities` 只会收窄指定物理模型的可用能力。未列出的模型沿用适配器及现有档案，显式空数组仅保留基础文本。新增一项声明不能使不支持的协议通过校验。若某个版本出现问题，先收窄受影响的模型或停用对应渠道，按相同入口回放，再恢复已验配置。删除 Azure 覆盖会回到物理模型同名部署与 `2024-08-01-preview` 兼容默认，恢复前确认上游仍支持。认证信息沿用渠道原有配置。
 
+### 单独启用 API Key 的两个渠道
+
+保持已有 `vertex` 的项目服务账号和 `bedrock` 的签名配置。需要密钥访问时，在隔离模型组新建平台渠道，只选择 Chat 和已经验证的物理模型。不得把新类型回填到旧记录。使用管理端的密钥字段或静态凭据租约登记单个值，禁止粘贴服务账号 JSON、签名组合串、带密钥的 URL 或 `Bearer ` 前缀。渠道目标拒绝自定义头、路径、转换器，禁止模型自动同步。运营配置不能把转换结果标成原生支持。
+
+|类型|目标和请求|不包含的能力|
+|---|---|---|
+|`vertex_express`|[Express 模式](https://docs.cloud.google.com/gemini/platform/models/start/express-mode) 默认 `https://aiplatform.googleapis.com`，可有 `/v1`。通过 `X-Goog-Api-Key` 访问 `/v1/publishers/google/models/{model}:generateContent` 或 `:streamGenerateContent?alt=sse`|Claude、项目级资源、区域绑定、Veo|
+|`bedrock_bearer`|[Bedrock API Key](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys-use.html)，必须指定[区域](https://docs.aws.amazon.com/general/latest/gr/bedrock.html)对应的 `https://bedrock-runtime.<region>.amazonaws.com`，复用 Converse 和 ConverseStream|任意代理域名、InvokeModel 原生透传、自动选择跨区推理配置|
+
+在隔离环境先检查 `TestP11CloudStaticKeys`、`TestP11CloudNoImplicitKeyMode`、`TestP11CloudKeyAdmission`、`TestP11CloudKeyLease` 和 `TestP11CloudKeyWire`。确认新建、更新、轮换与停用均生效，流式和普通响应的文本、终态、用量正确，错误配置不外发。这些用例使用合成密钥和本地响应，不能证明真实项目有可用额度、区域权限或特定模型访问权。回退时先停止向新渠道分配请求，等在途请求结束后停用渠道并按需撤销新密钥，恢复原模型组。回退到不认识新类型的二进制前先从路由移除新渠道，禁止以旧类型解释新密钥。
+
 ## 协议与验收
 
 |适配器|本地验证内容|主要测试|

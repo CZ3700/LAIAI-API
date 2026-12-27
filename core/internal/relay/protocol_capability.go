@@ -317,7 +317,7 @@ type protocolEndpoint struct{ channel, config uint64 }
 func endpointOf(ch *Channel) protocolEndpoint { return protocolEndpoint{ch.ID, ch.SelectedConfigID} }
 
 func (r *Relay) protocolDecisionFor(ch *Channel, model string, key *identity.APIKey, env *protocolEnvelope) protocolDecision {
-	if ch.Converter == ConverterToOllama && (env.operation != ModeChat || env.vendor != nil || !ollamaRoute(ch) || ch.ModelForwardRuleID(model) != 0) {
+	if ch.fixedChatTarget() && (env.operation != ModeChat || env.vendor != nil || !ch.admitsFixedChat(model)) {
 		return protocolDecision{level: levelUnsupported, missing: "operation"}
 	}
 	if v := env.vendor; v != nil {
@@ -342,6 +342,9 @@ func (r *Relay) protocolDecisionFor(ch *Channel, model string, key *identity.API
 		return protocolDecision{level: levelUnknown, missing: "operation"}
 	}
 	level := p.Features["text"].Level
+	if ch.fixedChatTarget() && configured && (level != levelConverted || env.directory) {
+		return protocolDecision{level: levelUnknown, missing: "operation"}
+	}
 	if env.policy.DisableNative && op != ModeChat {
 		configured = false
 	}

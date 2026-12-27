@@ -18,6 +18,7 @@ import (
 const legacyChannelPlaceholder = "placeholder-key"
 
 var errChannelKeyScope = errors.New("edit the channel credentials or bound configuration directly")
+var errCloudKeyFormat = errors.New("invalid cloud API key format")
 
 func usableChannelKey(raw string) bool {
 	key := strings.TrimSpace(raw)
@@ -190,6 +191,9 @@ func (s *Server) adminAddChannelKey(c *gin.Context) {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND owner_org_id=0", id).Take(&ch).Error; err != nil {
 			return err
 		}
+		if relay.CloudKeyProvider(ch.Provider) && !relay.ValidCloudAPIKey(strings.TrimSpace(req.APIKey)) {
+			return errCloudKeyFormat
+		}
 		if err := s.preserveLegacyChannelKey(tx, &ch, cred.CredentialEnc); err != nil {
 			return err
 		}
@@ -204,6 +208,9 @@ func (s *Server) adminAddChannelKey(c *gin.Context) {
 	switch {
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		fail(c, http.StatusNotFound, "channel not found")
+		return
+	case errors.Is(err, errCloudKeyFormat):
+		fail(c, http.StatusBadRequest, err.Error())
 		return
 	case errors.Is(err, relay.ErrCredentialUnavailable), errors.Is(err, errChannelKeyScope):
 		fail(c, http.StatusConflict, "use credential rotation or edit the bound configuration")

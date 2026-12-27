@@ -35,13 +35,27 @@ func parseBedrockCred(credential string) (ak, sk, region, token string, err erro
 }
 
 func (bedrockAdapter) buildRequest(ctx context.Context, ch *Channel, credential string, req map[string]any, stream bool) (*http.Request, error) {
-	ak, sk, region, token, err := parseBedrockCred(credential)
-	if err != nil {
-		return nil, err
-	}
 	// req["model"] 已由 relay 经 ch.UpstreamModel 映射成上游名（relay.go），直接用——
 	// 不再二次 UpstreamModel（对抗 review：与其它 adapter 对齐，避免链式映射跳变）。
 	modelID := reqModel(req)
+	var ak, sk, region, token string
+	bearer := ch.Provider == ProviderBedrockBearer
+	if bearer {
+		if !ch.admitsFixedChat(modelID) || !ValidCloudAPIKey(credential) {
+			return nil, unavailableFeature("deployment")
+		}
+		location := bedrockBearerRoot.FindStringSubmatch(strings.TrimSuffix(ch.BaseURL, "/"))
+		if len(location) != 2 {
+			return nil, unavailableFeature("deployment")
+		}
+		region = location[1]
+	} else {
+		var err error
+		ak, sk, region, token, err = parseBedrockCred(credential)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	// OpenAI messages → Converse messages（content 数组 {text}）+ system 提顶层。
 	if !bedrockModelName.MatchString(modelID) || !cloudLocation.MatchString(region) {
@@ -93,8 +107,11 @@ func (bedrockAdapter) buildRequest(ctx context.Context, ch *Channel, credential 
 	if stream {
 		upReq.Header.Set("Accept", "application/vnd.amazon.eventstream")
 	}
-	// SigV4 签名（service=bedrock）——就地设 Authorization/X-Amz-Date/(Security-Token)
-	sigV4Sign(upReq, "bedrock", region, ak, sk, token, raw, time.Now())
+	if bearer {
+		upReq.Header.Set("Authorization", "Bearer "+credential)
+	} else {
+		sigV4Sign(upReq, "bedrock", region, ak, sk, token, raw, time.Now())
+	}
 	return upReq, nil
 }
 

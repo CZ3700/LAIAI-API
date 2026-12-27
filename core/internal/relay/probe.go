@@ -272,7 +272,7 @@ func (r *Relay) ProbeExistingChannelGuarded(ctx context.Context, ch *Channel) *P
 }
 
 func (r *Relay) probeExisting(ctx context.Context, ch *Channel, guarded bool) *ProbeResult {
-	if usesExtension(ch) || ch.Provider == "vertex" || ch.Provider == "bedrock" {
+	if usesExtension(ch) || ch.Provider == "vertex" || ch.Provider == "bedrock" || CloudKeyProvider(ch.Provider) {
 		return &ProbeResult{Message: "provider does not support model discovery"}
 	}
 	id, credEnc, cred, credOK := r.dispatchCredential(ctx, ch, ch.OwnerOrgID, 0, "")
