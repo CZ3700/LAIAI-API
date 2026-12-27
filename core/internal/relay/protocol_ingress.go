@@ -147,6 +147,11 @@ func (r *Relay) planProtocol(c *gin.Context, key *identity.APIKey, e *protocolEn
 	}
 	snap, d := r.protocolRoutes(e.snapshot, key, model, pref, e)
 	if len(e.decisions) > 0 {
+		if e.ws != nil {
+			if issue := e.ws.admit(d.profile); issue != nil {
+				return nil, issue
+			}
+		}
 		if e.store && !e.background && e.operation != ModeResponsesWS {
 			cli := r.bindingRedis()
 			if cli == nil {

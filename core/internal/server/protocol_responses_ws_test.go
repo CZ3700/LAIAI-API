@@ -18,16 +18,17 @@ import (
 )
 
 type wsFixture struct {
-	addr, key      string
-	srv            *gin999
-	hits, active   atomic.Int32
-	done, releaseA chan struct{}
+	addr, key, upstream       string
+	org                       float64
+	srv                       *gin999
+	hits, active              atomic.Int32
+	done, releaseA, floodDone chan struct{}
 }
 
 func setupResponsesWS(t *testing.T, multi bool) *wsFixture {
 	t.Helper()
 	srv, _ := setupRelayServer(t)
-	f := &wsFixture{srv: srv, done: make(chan struct{}, 8), releaseA: make(chan struct{}, 1)}
+	f := &wsFixture{srv: srv, done: make(chan struct{}, 8), releaseA: make(chan struct{}, 1), floodDone: make(chan struct{})}
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer sk-upstream-secret" || r.URL.Path != "/responses" {
 			t.Error("wrong upstream handshake")
@@ -96,6 +97,16 @@ func setupResponsesWS(t *testing.T, multi bool) *wsFixture {
 					t.Error("A2 not FIFO or received implicit history")
 				}
 				send(stream, text)
+			case "flood":
+				payload := strings.Repeat("d", 128<<10)
+				_ = conn.SetWriteDeadline(time.Now().Add(4 * time.Second))
+				for i := range 84 {
+					if err := conn.WriteJSON(map[string]any{"type": "response.output_text.delta", "stream_id": stream, "item_id": "msg_flood", "output_index": 0, "content_index": 0, "sequence_number": i, "delta": payload}); err != nil {
+						return
+					}
+				}
+				send(stream, text)
+				close(f.floodDone)
 			case "block": // wait for client disconnect
 			default:
 				send(stream, text)
@@ -110,7 +121,8 @@ func setupResponsesWS(t *testing.T, multi bool) *wsFixture {
 		p["max_streams"] = 2
 	}
 	testProfile(t, srv, up.URL, p)
-	f.key, _ = seedUserWithCredit(t, srv, "socket@example.com", "100")
+	f.upstream = up.URL
+	f.key, f.org = seedUserWithCredit(t, srv, "socket@example.com", "100")
 	proxy := httptest.NewServer(srv.engine)
 	t.Cleanup(proxy.Close)
 	f.addr = "ws" + strings.TrimPrefix(proxy.URL, "http") + "/v1/responses"
@@ -357,5 +369,137 @@ func TestP06WSClientStreamHint(t *testing.T) {
 	}
 	if ev := wsRead(t, conn); ev["type"] != "response.completed" || f.hits.Load() != 1 {
 		t.Fatalf("compatibility frame: %v", ev)
+	}
+}
+
+func TestP06WSSlowReader(t *testing.T) {
+	f := setupResponsesWS(t, true)
+	c := f.dial(t)
+	tcp := c.UnderlyingConn().(*net.TCPConn)
+	if err := tcp.SetReadBuffer(128 << 10); err != nil {
+		t.Fatal(err)
+	}
+	wsCreate(t, c, "A", "flood", "")
+	wsCreate(t, c, "B", "other", "")
+	// Don't drain the client until the fake upstream has filled A's lane.
+	select {
+	case <-f.floodDone:
+	case <-time.After(4500 * time.Millisecond):
+		t.Fatal("upstream stalled behind slow downstream")
+	}
+	doneA, doneB := false, false
+	for !doneA || !doneB {
+		ev := wsRead(t, c)
+		switch ev["stream_id"] {
+		case "A":
+			switch ev["type"] {
+			case "response.output_text.delta":
+			case "response.failed", "error":
+				doneA = true
+			default:
+				t.Fatalf("overloaded stream ended with %v", ev["type"])
+			}
+		case "B":
+			if ev["type"] != "response.completed" {
+				t.Fatalf("sibling stream failed: %v", ev["type"])
+			}
+			doneB = true
+		default:
+			t.Fatalf("missing stream association: %v", ev["type"])
+		}
+	}
+	wsCreate(t, c, "A", "no-parent", "resp_flood")
+	if ev := wsRead(t, c); ev["status"] != float64(404) || !strings.Contains(fmt.Sprint(ev), "previous_response_not_found") {
+		t.Fatalf("overflow authorized a parent: %v", ev)
+	}
+	wsCreate(t, c, "A", "next", "resp_other")
+	if ev := wsRead(t, c); ev["type"] != "response.completed" || ev["stream_id"] != "A" || f.hits.Load() != 3 {
+		t.Fatalf("stream did not recover after drain: %v, upstream=%d", ev, f.hits.Load())
+	}
+}
+
+func TestP06WSPendingHandshake(t *testing.T) {
+	f := setupResponsesWS(t, true)
+	c := f.dial(t)
+	for _, stream := range []string{"A", "B", "C", "D"} {
+		wsCreate(t, c, stream, "block", "")
+	}
+	denied := map[any]bool{}
+	for range 2 {
+		ev := wsRead(t, c)
+		if ev["status"] != float64(429) {
+			t.Fatalf("stream limit=%v", ev)
+		}
+		denied[ev["stream_id"]] = true
+	}
+	if !denied["C"] || !denied["D"] || f.hits.Load() != 2 {
+		t.Fatalf("pre-handshake traffic bypassed multiplex limit: %v, hits=%d", denied, f.hits.Load())
+	}
+}
+
+func TestP06WSBYOKDialGuard(t *testing.T) {
+	f := setupResponsesWS(t, true)
+	if err := f.srv.srv.db.Exec("UPDATE channels SET owner_org_id=? WHERE base_url=?", uint64(f.org), f.upstream).Error; err != nil {
+		t.Fatal(err)
+	}
+	testProfile(t, f.srv, f.upstream, responsesProfile("responses.ws", "prewarm"))
+	c := f.dial(t)
+	wsCreate(t, c, "", "seed", "")
+	ev := wsRead(t, c)
+	if ev["type"] != "error" || ev["status"] != float64(502) || f.hits.Load() != 0 {
+		t.Fatalf("tenant dial must enforce the same private-address policy as HTTP, status=%v upstream=%d", ev["status"], f.hits.Load())
+	}
+}
+
+func TestP06WSConnectionSlots(t *testing.T) {
+	f := setupResponsesWS(t, true)
+	var connections []*websocket.Conn
+	for range 8 {
+		connections = append(connections, f.dial(t))
+	}
+	try := func() int {
+		c, res, err := websocket.DefaultDialer.Dial(f.addr, http.Header{"Authorization": {"Bearer " + f.key}})
+		if c != nil {
+			c.Close()
+		}
+		if res == nil {
+			t.Fatalf("connection slot: %v", err)
+		}
+		res.Body.Close()
+		return res.StatusCode
+	}
+	if status := try(); status != 429 {
+		t.Fatalf("ninth connection=%d", status)
+	}
+	connections[2].Close()
+	end := time.Now().Add(3 * time.Second)
+	for time.Now().Before(end) {
+		if try() == 101 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("closed socket retained a connection slot")
+}
+
+func TestP06WSProfileNarrowing(t *testing.T) {
+	f := setupResponsesWS(t, true)
+	refresh := func(limit int) {
+		profile := responsesProfile("responses.ws", "multiplex")
+		profile["max_streams"] = limit
+		testProfile(t, f.srv, f.upstream, profile)
+	}
+	refresh(4)
+	c := f.dial(t)
+	wsCreate(t, c, "A", "block", "")
+	wsCreate(t, c, "B", "block", "")
+	until := time.Now().Add(3 * time.Second)
+	for f.hits.Load() < 2 && time.Now().Before(until) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	refresh(2)
+	wsCreate(t, c, "C", "excess", "")
+	if ev := wsRead(t, c); ev["status"] != float64(429) || f.hits.Load() != 2 {
+		t.Fatalf("a narrowed profile allowed new streams: %v, upstream=%d", ev, f.hits.Load())
 	}
 }

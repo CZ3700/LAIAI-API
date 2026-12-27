@@ -57,12 +57,13 @@ type responseLane struct {
 	queue          chan *responseTurn
 	pending, bytes int
 	last           *responseTurn
+	admitted       bool
 }
 type responseTurn struct {
 	session          *responseSocket
 	lane             *responseLane
 	raw              []byte
-	start            time.Time
+	take             func() bool
 	prior            <-chan struct{}
 	started          chan struct{}
 	startOnce        sync.Once
@@ -237,22 +238,35 @@ func (s *responseSocket) readClient() {
 	}
 }
 
+// A lane can be waiting for the first successful handshake, actively
+// processing, or draining rejected upstream events. Count a draining
+// stream until its own terminal marker has arrived, even if its worker
+// already exited. Caller holds s.mu.
+func (s *responseSocket) namedStreams(queued bool) int {
+	n := 0
+	for stream, lane := range s.lanes {
+		if stream != "" && (queued || lane.admitted) {
+			n++
+		}
+	}
+	for stream := range s.blocked {
+		if stream != "" && s.lanes[stream] == nil {
+			n++
+		}
+	}
+	return n
+}
+
 func (s *responseSocket) enqueue(stream string, raw []byte) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.blocked[stream] {
+	if s.blocked[stream] || len(raw) > responseWSQueuedBytes {
 		return false
 	}
 	lane := s.lanes[stream]
 	if lane == nil {
-		if stream != "" {
-			n := len(s.lanes)
-			if s.lanes[""] != nil {
-				n--
-			}
-			if n >= s.maxStreams {
-				return false
-			}
+		if stream != "" && s.namedStreams(true) >= responseWSMaxStreams {
+			return false
 		}
 		lane = &responseLane{stream: stream, queue: make(chan *responseTurn, responseWSQueuedTurns)}
 		s.lanes[stream] = lane
@@ -261,7 +275,20 @@ func (s *responseSocket) enqueue(stream string, raw []byte) bool {
 	if lane.pending >= responseWSQueuedTurns || lane.bytes+len(raw) > responseWSQueuedBytes {
 		return false
 	}
-	turn := &responseTurn{session: s, lane: lane, raw: raw, start: time.Now(), started: make(chan struct{}), frames: make(chan []byte, responseWSQueuedFrames), abort: make(chan struct{})}
+	turn := &responseTurn{session: s, lane: lane, raw: raw, started: make(chan struct{}), frames: make(chan []byte, responseWSQueuedFrames), abort: make(chan struct{})}
+	// The idle timer on an upstream generation can exceed the allowed
+	// queue wait. Expire a turn even when the lane or initial gate is busy.
+	wait, cancel := context.WithTimeout(s.ctx, responseWSQueueWait)
+	stop := context.AfterFunc(wait, func() {
+		if wait.Err() == context.DeadlineExceeded {
+			s.reject(stream, 429, "stream_queue_expired")
+		}
+	})
+	turn.take = func() bool {
+		live := stop()
+		cancel()
+		return live
+	}
 	// Preserve ingress order of *initial sends*, never completion order across
 	// streams. A second request on A must not delay the first request on B.
 	if lane.pending == 0 || lane.last.receivedTerminal {
@@ -292,16 +319,21 @@ func (s *responseSocket) runLane(lane *responseLane) {
 			blocked := s.blocked[lane.stream]
 			s.mu.Unlock()
 			size := len(turn.raw)
-			if blocked || time.Since(turn.start) > responseWSQueueWait {
-				s.reject(lane.stream, 429, "stream_queue_expired")
-			} else {
-				turn.handle()
+			if turn.take() {
+				if blocked {
+					s.reject(lane.stream, 429, "stream_queue_expired")
+				} else {
+					turn.handle()
+				}
 			}
 			turn.signal()
 			s.mu.Lock()
 			lane.bytes -= size
 			lane.pending--
 			if s.active[lane.stream] == turn {
+				if !turn.receivedTerminal {
+					s.blocked[lane.stream] = true
+				}
 				delete(s.active, lane.stream)
 			}
 			if lane.pending == 0 {
@@ -345,6 +377,30 @@ func (t *responseTurn) validate(e *protocolEnvelope) *protocolProblem {
 	return nil
 }
 
+// Admission happens after the previous handshake and the new per-turn
+// authorization check. The same account can lower its advertised limit while
+// a client stays connected. Running turns drain, new work obeys the new cap.
+func (t *responseTurn) admit(profile ProtocolProfile) *protocolProblem {
+	if t.lane.stream == "" {
+		return nil
+	}
+	s := t.session
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.binding != nil {
+		s.maxStreams = min(responseWSMaxStreams, profile.MaxStreams)
+	}
+	inUse := s.namedStreams(false)
+	if t.lane.admitted {
+		inUse--
+	}
+	if inUse >= s.maxStreams {
+		return &protocolProblem{429, "stream_queue_full", "stream_id", "too many named streams"}
+	}
+	t.lane.admitted = true
+	return nil
+}
+
 func (s *responseSocket) remember(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -383,7 +439,15 @@ func (s *responseSocket) connect(ctx context.Context, e *protocolEnvelope, ch *C
 		return ErrNoChannel
 	}
 	dialer := websocket.Dialer{HandshakeTimeout: RealtimeDialTimeout}
-	if ch.Proxy != "" {
+	if ch.OwnerOrgID != 0 || ch.isAdvancedCustom() {
+		// Match HTTP's post-resolution address policy for tenant endpoints.
+		// A proxy must not bypass the guarded dialer.
+		transport, ok := s.relay.clientFor(ch).Transport.(*http.Transport)
+		if !ok || transport.DialContext == nil {
+			return ErrNoChannel
+		}
+		dialer.NetDialContext = transport.DialContext
+	} else if ch.Proxy != "" {
 		dialer.Proxy = wsProxyFor(ch)
 	}
 	headers := req.Header.Clone()
@@ -476,6 +540,9 @@ func (s *responseSocket) readUpstream() {
 		turn := s.active[h.Stream]
 		if s.blocked[h.Stream] {
 			if responseSocketTerminal(h.Type) {
+				if turn != nil {
+					turn.receivedTerminal = true
+				}
 				delete(s.blocked, h.Stream)
 			}
 			s.mu.Unlock()
@@ -498,7 +565,9 @@ func (s *responseSocket) readUpstream() {
 		if !forwarded {
 			// No response chunks from an overloaded lane can reach its next
 			// turn. Discard to the upstream terminal before accepting it again.
-			s.blocked[h.Stream] = !responseSocketTerminal(h.Type)
+			if !turn.receivedTerminal {
+				s.blocked[h.Stream] = true
+			}
 			turn.fail()
 		}
 		s.mu.Unlock()
@@ -540,6 +609,9 @@ func (r *socketEventReader) Read(p []byte) (int, error) {
 	}
 	if r.terminal {
 		return 0, io.EOF
+	}
+	if r.turn.failed.Load() {
+		return 0, errStreamReadFail
 	}
 	select {
 	case <-r.closed:
