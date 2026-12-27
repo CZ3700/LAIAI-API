@@ -128,12 +128,21 @@ func (r *Relay) HandleResponsesWS(c *gin.Context) {
 		return
 	}
 	defer release()
+	capacity := r.responseCapacity()
+	releaseSocket, ok := capacity.Connection.acquire(c, key.OrgID, key.ID, id)
+	if !ok {
+		return
+	}
+	defer releaseSocket()
 	upgrader := websocket.Upgrader{ReadBufferSize: 4096, WriteBufferSize: 4096}
 	client, err := upgrader.Upgrade(c.Writer, c.Request, http.Header{"X-Request-Id": {id}})
 	if err != nil {
 		return
 	}
 
+	if capacity.ReleaseHandshake != nil {
+		capacity.ReleaseHandshake(c)
+	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), responseWSDuration)
 	s := &responseSocket{ctx: ctx, cancel: cancel, base: c.Copy(), relay: r, client: client,
 		lanes: map[string]*responseLane{}, active: map[string]*responseTurn{}, blocked: map[string]bool{}, parents: map[string]bool{},
@@ -576,7 +585,7 @@ func (s *responseSocket) readUpstream() {
 
 func responseSocketTerminal(kind string) bool {
 	switch kind {
-	case "response.completed", "response.incomplete", "response.failed", "error":
+	case "response.completed", "response.incomplete", "response.failed", "response.cancelled", "response.canceled", "error":
 		return true
 	}
 	return false

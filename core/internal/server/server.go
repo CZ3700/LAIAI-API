@@ -4,6 +4,7 @@ package server
 
 import (
 	"cmp"
+	"context"
 	"log/slog"
 	"net/http"
 	"os"
@@ -223,7 +224,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 	r.GET("/healthz", s.healthz)
 	r.GET("/readyz", s.readyz)
 	r.GET("/assets/icons/lobe/:file", s.handleServeLobeIcon)
-	inflightGuard := maxInflightMiddleware(opts.MaxInflightRequests)
+	inflightGuard, wsCapacity := maxInflightMiddleware(opts.MaxInflightRequests)
 	if servesGateway {
 		r.GET("/v1/balance", echoTraceHeaders(), s.getTokenBalance)
 		r.GET("/v1/user/balance", echoTraceHeaders(), s.getUserBalance)
@@ -450,6 +451,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		rg.POST("/v1beta/interactions", rl.HandleGeminiNative)
 		// 按实际终端和动作分流，原生与兼容路径共用治理。
 		rg.GET("/v1/capabilities", rl.HandleCapabilities)
+		rl.SetResponseCapacity(wsCapacity)
 		rg.GET("/v1/responses", rl.HandleResponsesWS)
 		rg.POST("/v1/responses", rl.HandleResponses)
 		rg.GET("/v1/responses/:id", rl.HandleResponseLookup)
@@ -602,31 +604,56 @@ func normalizeServiceRole(role string) string {
 	}
 }
 
-func maxInflightMiddleware(limit int) gin.HandlerFunc {
+func maxInflightMiddleware(limit int) (gin.HandlerFunc, relay.ResponseCapacity) {
 	if limit <= 0 {
-		return nil
+		return nil, relay.ResponseCapacity{}
 	}
+	const releaseKey = "relay.responses.handshake.release"
 	var cur atomic.Int64
-	limit64 := int64(limit)
-	return func(c *gin.Context) {
+	take := func() bool {
 		for {
 			v := cur.Load()
-			if v >= limit64 {
-				c.Header("Retry-After", "1")
-				c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
-					"error": gin.H{
-						"message": "server busy: max inflight requests exceeded",
-						"type":    "rate_limit_error",
-					},
-				})
-				return
+			if v >= int64(limit) {
+				return false
 			}
 			if cur.CompareAndSwap(v, v+1) {
-				defer cur.Add(-1)
-				c.Next()
-				return
+				return true
 			}
 		}
+	}
+	release := func() { cur.Add(-1) }
+	guard := func(c *gin.Context) {
+		if !take() {
+			c.Header("Retry-After", "1")
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+				"error": gin.H{
+					"message": "server busy: max inflight requests exceeded",
+					"type":    "rate_limit_error",
+				},
+			})
+			return
+		}
+		if c.Request.Method == http.MethodGet && c.FullPath() == "/v1/responses" {
+			done := sync.OnceFunc(release)
+			c.Set(releaseKey, done)
+			defer done()
+		} else {
+			defer release()
+		}
+		c.Next()
+	}
+	return guard, relay.ResponseCapacity{
+		Turn: func(context.Context, uint64, uint64, string) (func(), int) {
+			if !take() {
+				return nil, http.StatusTooManyRequests
+			}
+			return release, 0
+		},
+		ReleaseHandshake: func(c *gin.Context) {
+			if done, ok := c.Get(releaseKey); ok {
+				done.(func())()
+			}
+		},
 	}
 }
 

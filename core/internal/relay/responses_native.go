@@ -273,7 +273,7 @@ func (a *nativeResponsesAdapter) event(ctx context.Context, s *nativeStream, nam
 	if err := s.validateTool(&ev); err != nil {
 		return "", nil, err
 	}
-	if ev.Type == "response.failed" || ev.Type == "response.cancelled" || ev.Type == "error" {
+	if ev.Type == "response.failed" || ev.Type == "response.cancelled" || ev.Type == "response.canceled" || ev.Type == "error" {
 		return "", nil, errUpstreamReported
 	}
 	if len(ev.Response) > 0 {

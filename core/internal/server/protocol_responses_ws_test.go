@@ -107,6 +107,8 @@ func setupResponsesWS(t *testing.T, multi bool) *wsFixture {
 				}
 				send(stream, text)
 				close(f.floodDone)
+			case "cancel":
+				_ = conn.WriteJSON(map[string]any{"type": "response.cancelled", "stream_id": stream, "response": map[string]any{"object": "response", "id": "resp_cancelled", "status": "cancelled"}})
 			case "block": // wait for client disconnect
 			default:
 				send(stream, text)

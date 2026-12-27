@@ -1028,6 +1028,14 @@ func (r *Relay) handleProtocol(c *gin.Context, envelope *protocolEnvelope) {
 		}
 	}()
 
+	if envelope != nil && envelope.ws != nil {
+		releaseTurn, admitted := r.responseCapacity().Turn.acquire(c, key.OrgID, key.ID, id)
+		if !admitted {
+			return
+		}
+		defer releaseTurn()
+	}
+
 	rawBody, bodyBuf, ok := readProtocolBody(c)
 	if !ok {
 		return

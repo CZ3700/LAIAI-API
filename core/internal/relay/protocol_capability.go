@@ -70,6 +70,7 @@ type ProtocolPolicy struct {
 }
 
 type protocolState struct {
+	capacity    atomic.Pointer[ResponseCapacity]
 	mu          sync.Mutex
 	connections map[uint64]int
 	policy      atomic.Pointer[ProtocolPolicy]
