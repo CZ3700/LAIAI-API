@@ -130,9 +130,13 @@ func (s *Service) pollDue(ctx context.Context, id string) int {
 		}
 		total += len(rows)
 		busy += len(rows)
+		var reads *pollReads
+		if len(rows) > 1 {
+			reads = &pollReads{}
+		}
 		for i := range rows {
 			go func() {
-				s.pollLeased(ctx, &rows[i])
+				s.pollLeased(ctx, &rows[i], reads)
 				finished <- struct{}{}
 			}()
 		}
@@ -179,7 +183,7 @@ func ownedRun(db *gorm.DB, r *taskRun) *gorm.DB {
         AND phase<>'terminal' AND lease_until>clock_timestamp()`, r.TaskID, r.LeaseOwner, r.LeaseEpoch, r.Revision)
 }
 
-func (s *Service) pollLeased(parent context.Context, t *Task) {
+func (s *Service) pollLeased(parent context.Context, t *Task, reads *pollReads) {
 	if t.Stage == 2 && t.Phase == phaseReserved {
 		if t.ReasonCode == submitRejected {
 			// A known rejection authorizes only retrying the refund.
@@ -214,7 +218,7 @@ func (s *Service) pollLeased(parent context.Context, t *Task) {
 		}
 	}()
 	defer func() { cancel(); <-done }()
-	result, after, reason := s.readRemote(ctx, t)
+	result, after, reason := s.readRemote(ctx, t, reads)
 	if ctx.Err() != nil {
 		return
 	}
@@ -245,7 +249,13 @@ func (s *Service) pollLeased(parent context.Context, t *Task) {
 }
 
 func (s *Service) continuationChannel(ctx context.Context, t *Task) (*relay.Channel, uint64, string, string, error) {
-	ch, err := relay.LoadChannelForID(s.DB.WithContext(ctx), t.ChannelID)
+	return s.loadContinuation(ctx, t, nil)
+}
+
+func (s *Service) loadContinuation(ctx context.Context, t *Task, reads *pollReads) (*relay.Channel, uint64, string, string, error) {
+	ch, err := reads.channel(ctx, t, func() (*relay.Channel, error) {
+		return relay.LoadChannelForID(s.DB.WithContext(ctx), t.ChannelID)
+	})
 	if err != nil {
 		return nil, 0, "", "", errUnavailable
 	}
@@ -266,8 +276,8 @@ func (s *Service) continuationChannel(ctx context.Context, t *Task) (*relay.Chan
 	return ch, id, credential, enc, nil
 }
 
-func (s *Service) readRemote(ctx context.Context, t *Task) (QueryResult, time.Duration, string) {
-	ch, credID, credential, enc, err := s.continuationChannel(ctx, t)
+func (s *Service) readRemote(ctx context.Context, t *Task, reads *pollReads) (QueryResult, time.Duration, string) {
+	ch, credID, credential, enc, err := s.loadContinuation(ctx, t, reads)
 	if err != nil {
 		return QueryResult{}, 0, "credential_unavailable"
 	}

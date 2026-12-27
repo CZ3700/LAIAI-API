@@ -492,7 +492,7 @@ func (s *Service) refreshArtifact(ctx context.Context, t *Task, old taskArtifact
 			return Artifact{}, errUnavailable
 		}
 	} else {
-		qr, _, _ := s.readRemote(ctx, t)
+		qr, _, _ := s.readRemote(ctx, t, nil)
 		if qr.Status != StatusSucceeded || enhanced && checkEnhancement(cm, qr) != deliveryReady ||
 			!s.prepareArtifacts(ctx, t, &qr) || len(qr.Artifacts) != len(t.Artifacts) || old.Ordinal > len(qr.Artifacts) {
 			return Artifact{}, errUnavailable
