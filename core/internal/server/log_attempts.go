@@ -8,6 +8,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/invocation"
+	"github.com/laiai/laiai-next/core/internal/task"
 	"gorm.io/gorm"
 )
 
@@ -76,6 +77,12 @@ func (s *Server) readAttemptPage(c *gin.Context, org uint64, admin bool) {
 		fail(c, http.StatusServiceUnavailable, "trace unavailable")
 		return
 	}
+	originalID := rec.RequestID
+	rec.RequestID, err = task.TraceOrigin(ctx, db, rec.OrgID, originalID)
+	if err != nil {
+		fail(c, http.StatusServiceUnavailable, "trace unavailable")
+		return
+	}
 	page, err := invocation.LoadAttemptPage(ctx, db, rec, after)
 	if err != nil {
 		fail(c, http.StatusServiceUnavailable, "trace unavailable")
@@ -85,6 +92,10 @@ func (s *Server) readAttemptPage(c *gin.Context, org uint64, admin bool) {
 		"request_id": rec.RequestID, "model": rec.Model,
 		"recorded": page.Recorded, "expected": page.Expected,
 		"complete": page.Complete, "has_more": page.HasMore,
+	}
+	if originalID != rec.RequestID {
+		out["task_id"] = originalID
+		out["initial_request_id"] = rec.RequestID
 	}
 	if page.HasMore {
 		last := page.Rows[len(page.Rows)-1]

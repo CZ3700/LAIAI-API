@@ -139,16 +139,6 @@ func (r *Relay) newAttemptTrace(ctx context.Context, keyOrg uint64, ch *Channel,
 	return t
 }
 
-// Read the manifest on the actual pinned call. The active binding may
-// already refer to a newer release while this session still uses the old one.
-func (e *ExtensionCall) traceVersion() string {
-	m := &e.adapter.manifest
-	if m.Driver == "js" {
-		return "plugin-" + m.Version
-	}
-	return "mapping-" + m.Version
-}
-
 // Only an event that the protocol parser recognizes as content or a tool
 // delta can advance content time. Client write time is observed separately.
 func (t *attemptTrace) frame(k eventKind, arrival int64, delivered bool) {

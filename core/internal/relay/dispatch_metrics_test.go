@@ -61,7 +61,7 @@ func TestE07PinnedDriverAndMediaLabels(t *testing.T) {
 	e.adapter.manifest.Version = "1.2.3"
 	for driver, want := range map[string]string{"js": "plugin", "mapping": "mapping"} {
 		e.adapter.manifest.Driver = driver
-		if v := e.traceVersion(); v != want+"-1.2.3" || driverName(v) != want {
+		if v := e.TraceAdapterVersion(); v != want+"-1.2.3" || driverName(v) != want {
 			t.Errorf("driver %q version %q", driver, v)
 		}
 	}

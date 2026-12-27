@@ -30,6 +30,7 @@ const (
 )
 
 type taskRun struct {
+	observation                     *dispatchObservation // sender-local, never serialized
 	InitialRequestID                string
 	TaskID                          string `gorm:"primaryKey"`
 	OrgID, APIKeyID                 uint64
@@ -400,6 +401,7 @@ type routeSnapshot struct {
 	AccountScope   string
 	AdapterVersion string
 	CredentialHash string
+	RouteRevision  uint64 `json:"route_revision,omitempty"`
 }
 
 func accountScope(p mediaPolicy, ch *relay.Channel, credential string) string {
@@ -409,7 +411,12 @@ func accountScope(p mediaPolicy, ch *relay.Channel, credential string) string {
 	return digest("credential:" + credential)
 }
 func (s *Service) snapshotRoute(ch *relay.Channel, fwd *forward.ResolvedForward, account, credential string) (string, string, error) {
-	b, err := json.Marshal(routeSnapshot{fwd, digest(ch.BaseURL), account, "media-v2", digest(credential)})
+	snap := routeSnapshot{Forward: fwd, BaseHash: digest(ch.BaseURL), AccountScope: account, AdapterVersion: "media-v2", CredentialHash: digest(credential)}
+	// A later worker reconstructs this pinned enhancer without a live route view.
+	if ch.Provider == "volcengine_media_enhance" && s.Rec.AttemptsEnabled() {
+		snap.RouteRevision = ch.RouteRevision()
+	}
+	b, err := json.Marshal(snap)
 	if err != nil {
 		return "", "", err
 	}
@@ -428,7 +435,7 @@ func (s *Service) fixedRoute(t *Task, ch *relay.Channel) (*forward.ResolvedForwa
 	return snap.Forward, nil
 }
 
-func (s *Service) beginDispatch(ctx context.Context, t *Task, ch *relay.Channel, credID uint64, credential string, fwd *forward.ResolvedForward, p mediaPolicy, dispatchID string) (*taskStep, error) {
+func (s *Service) beginDispatch(ctx context.Context, t *Task, ch *relay.Channel, credID uint64, credential string, fwd *forward.ResolvedForward, p mediaPolicy, dispatchID string, observation *dispatchObservation) (*taskStep, error) {
 	scope := accountScope(p, ch, credential)
 	if t.Stage == 2 {
 		cm := parseTaskRequestMeta(t.RequestMetaJSON).Cascade
@@ -441,6 +448,9 @@ func (s *Service) beginDispatch(ctx context.Context, t *Task, ch *relay.Channel,
 			return nil, errUnavailable
 		}
 		scope = pin.AccountScope
+		if observation != nil {
+			observation.revision = pin.RouteRevision
+		}
 	}
 	route, version, err := s.snapshotRoute(ch, fwd, scope, credential)
 	if err != nil {
@@ -474,6 +484,7 @@ func (s *Service) beginDispatch(ctx context.Context, t *Task, ch *relay.Channel,
 		if err := tx.Create(step).Error; err != nil {
 			return err
 		}
+		s.saveDispatchTrace(tx, run, step.Attempt, observation)
 		return advanceRun(tx, run, phaseDispatching, "", map[string]any{"attempt": step.Attempt, "route_enc": route, "lease_until": gorm.Expr("clock_timestamp()+interval '3 minutes'")})
 	})
 	if err != nil {
@@ -483,6 +494,7 @@ func (s *Service) beginDispatch(ctx context.Context, t *Task, ch *relay.Channel,
 		t.ChannelID, t.ChannelConfigID, t.Provider, t.CredentialID = ch.ID, ch.SelectedConfigID, ch.Provider, credID
 		t.UpstreamModel = ch.UpstreamModel(t.dispatchModel())
 	}
+	run.observation = observation
 	t.attachRun(run)
 	return step, nil
 }
@@ -506,6 +518,7 @@ func (s *Service) unconfirmed(t *Task, reason, observed string) (*Task, error) {
 			"confirmation": "unknown", "observed_id": observed})); err != nil {
 			return err
 		}
+		s.saveDispatchTrace(tx, r, r.Attempt, t.run.observation)
 		updated = r
 		return advanceRun(tx, r, phaseConfirming, reason, clearLease())
 	})
@@ -536,6 +549,7 @@ func (s *Service) rejectSubmit(t *Task, observedID string, cause *UpstreamReject
 			latest, readErr := s.readSubmission(context.Background(), t.run)
 			if readErr == nil && latest.Phase == phaseCancelPending && latest.UpstreamTaskID == "" &&
 				latest.Stage == t.Stage && latest.run.Attempt == t.run.Attempt && latest.run.LeaseEpoch == t.run.LeaseEpoch {
+				latest.run.observation = t.run.observation
 				t.attachRun(latest.run)
 				err = s.rejectedAttempt(t)
 			}
@@ -583,6 +597,7 @@ func (s *Service) rejectedAttempt(t *Task) error {
 		if err := requireChange(stepQuery(tx, r).Where("confirmation='intent'").Updates(receipt)); err != nil {
 			return err
 		}
+		s.saveDispatchTrace(tx, r, r.Attempt, t.run.observation)
 		updated = r
 		return advanceRun(tx, r, phaseReserved, reason, updates)
 	})
@@ -604,6 +619,7 @@ func (s *Service) accepted(t *Task, step *taskStep, upstreamID, detail string, d
 		if r.Phase != phaseDispatching && r.Phase != phaseConfirming {
 			return errStaleRun
 		}
+		s.saveDispatchTrace(tx, r, r.Attempt, t.run.observation)
 		updated = r
 		return s.bindStep(tx, t, r, upstreamID, detail)
 	})
@@ -639,6 +655,7 @@ func (s *Service) accepted(t *Task, step *taskStep, upstreamID, detail string, d
 			// the acknowledgement of this exact POST. Record its remote ID on
 			// the new cancellation revision and keep waiting for a real outcome.
 			if latest.Phase == phaseCancelPending && latest.UpstreamTaskID == "" && latest.run.LeaseEpoch == t.run.LeaseEpoch {
+				latest.run.observation = t.run.observation
 				if bindErr := s.bindCancelledDispatch(latest, step, upstreamID, detail); bindErr == nil {
 					s.Wake()
 					return latest, nil
@@ -682,6 +699,7 @@ func (s *Service) bindCancelledDispatch(t *Task, step *taskStep, id, detail stri
 		if err := stepQuery(tx, r).Clauses(clause.Locking{Strength: "UPDATE"}).Where("dispatch_id=?", step.DispatchID).Take(&current).Error; err != nil {
 			return err
 		}
+		s.saveDispatchTrace(tx, r, r.Attempt, t.run.observation)
 		bound = r
 		return s.bindStep(tx, t, r, id, detail)
 	})
@@ -832,6 +850,7 @@ func (s *Service) prepareClaim(ctx context.Context, in SubmitInput) (mediaPolicy
 
 func (s *Service) dispatchCreate(ctx context.Context, t *Task, ch *relay.Channel, ad Adaptor, fwd *forward.ResolvedForward,
 	req *http.Request, policy mediaPolicy, credentialID uint64, credential, enc, detail, dispatchID string, attempt int) (*Task, error, bool) {
+	observation := s.observeDispatch(t, ch, ad, dispatchID)
 	if err := s.validateDispatchCredential(ctx, ch, t.OrgID, credentialID, t.dispatchModel(), enc); err != nil {
 		return nil, err, true
 	}
@@ -840,7 +859,7 @@ func (s *Service) dispatchCreate(ctx context.Context, t *Task, ch *relay.Channel
 		return nil, err, true
 	}
 	defer slot.Close()
-	step, err := s.beginDispatch(slot.Context, t, ch, credentialID, credential, fwd, policy, dispatchID)
+	step, err := s.beginDispatch(slot.Context, t, ch, credentialID, credential, fwd, policy, dispatchID, observation)
 	if errors.Is(err, ErrConcurrencyLimit) {
 		return nil, err, false
 	}
@@ -854,14 +873,13 @@ func (s *Service) dispatchCreate(ctx context.Context, t *Task, ch *relay.Channel
 		return nil, errUnavailable, false
 	}
 	slot.sent = true
-	resp, err := s.createRequest(req.WithContext(slot.Context), ch, t, ad, enc)
+	resp, err := s.createRequest(req.WithContext(observation.dispatch(slot.Context)), ch, t, ad, enc)
 	if err != nil {
 		slot.outcome(nil, err)
 		out, e := s.unconfirmed(t, "acceptance_unknown", "")
 		return out, e, false
 	}
-	defer resp.Body.Close()
-	id, duplicate, err := parseCreateResponse(ad, resp)
+	id, duplicate, err := observation.readReceipt(ad, resp)
 	slot.outcome(resp, err)
 	if err != nil || id == "" {
 		var rejected *UpstreamRejectedError

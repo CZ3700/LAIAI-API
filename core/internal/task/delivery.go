@@ -69,6 +69,11 @@ func (s *Service) queueTerminal(tx *gorm.DB, t *Task, r *taskRun, event taskEven
 		DurationMs: max(0, int(final.FinishedAt.Sub(final.SubmittedAt).Milliseconds())),
 		CreatedAt:  *final.FinishedAt,
 	}
+	if r.Stage > 1 || r.Attempt > 0 {
+		s.Rec.ProjectTaskAttemptsTx(tx, inv, func(sp *gorm.DB) ([]invocation.Attempt, error) {
+			return terminalAttempts(sp, r, &final, event)
+		})
+	}
 	if err := s.Rec.RecordTaskTx(tx, event.EventID, inv); err != nil {
 		return err
 	}

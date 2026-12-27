@@ -1736,7 +1736,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 		activeSlotRelease = budget.lease.Close
 		if extension != nil {
-			budget.trace.row.AdapterVersion = extension.traceVersion()
+			budget.trace.row.AdapterVersion = extension.TraceAdapterVersion()
 		}
 		inv.Attempts = budget.calls
 		defer budget.circuit.Finish(CircuitCanceled)

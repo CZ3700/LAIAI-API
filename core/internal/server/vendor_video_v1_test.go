@@ -133,6 +133,10 @@ func TestE05VideoV1(t *testing.T) {
 					}
 					r.other.srv.taskService.PollOnce(t.Context())
 					assertTerminal(t, r, id, "succeeded")
+					var version string
+					if err := r.db.Raw("SELECT trace_adapter_version FROM task_steps WHERE task_id=? AND trace_status_code=200", id).Scan(&version).Error; err != nil || version != tc.family+"-v1" {
+						t.Fatalf("dispatch version %q, want %s-v1: %v", version, tc.family, err)
+					}
 					b = vendorHTTP(t, base, "GET", prefix+tc.query+id, r.key, "", 200)
 					if tc.family == "hailuo" {
 						if !strings.Contains(string(b), `"file_id":"`+id+`"`) || !strings.Contains(string(b), `"Success"`) {

@@ -291,7 +291,7 @@ func (r *Relay) submitResponse(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 	}
 	unknown := result.response == nil && !errors.Is(result.err, errResponseRejected)
-	if err := r.observeResponse(saveCtx, j, result.response, result.status, result.err); err != nil {
+	if err := r.observeResponseControl(saveCtx, j, result, payload.budget.trace); err != nil {
 		r.Log.Error("background response observation needs reconciliation", "request_id", j.RequestID)
 		result = responseResult{status: 503, err: err}
 	}
@@ -369,7 +369,16 @@ func (r *Relay) retrieveResponse(ctx context.Context, t *responseTarget, j *resp
 	defer release()
 	if j != nil && !j.Settled {
 		if err := r.claimResponse(ctx, j, sendCancel); err != nil {
+			// Admission preceded the lease election. No control request was sent.
+			b.trace.recorder = nil
 			return responseResult{status: 503, err: err}
+		}
+		// Only the observation joins the creation. The physical request keeps
+		// its own admission token, rate window and client-visible request ID.
+		b.trace.row.RequestID, b.trace.row.EventSeq = j.RequestID, int(j.Epoch)
+		b.trace.row.Operation = "task_poll"
+		if sendCancel {
+			b.trace.row.Operation = "task_cancel"
 		}
 	}
 	result := r.doResponseControl(t, req, id, b)
@@ -384,10 +393,26 @@ func (r *Relay) retrieveResponse(ctx context.Context, t *responseTarget, j *resp
 	}
 	saveCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
 	defer finish()
-	if err := r.observeResponse(saveCtx, j, result.response, result.status, result.err); err != nil {
+	if err := r.observeResponseControl(saveCtx, j, result, b.trace); err != nil {
 		return responseResult{status: 503, err: err}
 	}
 	return result
+}
+
+// Only an accepted observation may claim a terminal on the original chain.
+// The client still gets the provider's validated response, including a final
+// result whose usage may need to be retrieved by another worker.
+func (r *Relay) observeResponseControl(ctx context.Context, j *responseJob, result responseResult, trace *attemptTrace) error {
+	err := r.observeResponse(ctx, j, result.response, result.status, result.err)
+	switch {
+	case j.Owner != "" || j.State == "uncertain":
+		// A stale lease or mismatched receipt cannot assert the terminal.
+		// A committed observation followed by a settlement failure has no owner.
+		trace.row.Terminal, trace.row.Effect = "unknown", "unknown"
+	case result.response != nil && j.terminal() && j.UsageJSON == "":
+		trace.row.Terminal = "pending_usage"
+	}
+	return err
 }
 
 func (r *Relay) HandleResponseLookup(c *gin.Context) {

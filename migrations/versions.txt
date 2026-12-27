@@ -22,3 +22,4 @@
 0022_response_references_pg
 0023_context_revision_pg
 0024_scoped_route_revision_pg
+0025_task_step_trace_pg
