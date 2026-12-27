@@ -52,6 +52,7 @@ func TestP11CloudStaticKeys(t *testing.T) {
 				}
 			}
 			for _, edit := range []func(*Channel){
+				func(c *Channel) { c.BaseURL = "" }, func(c *Channel) { c.Converter = ConverterToAnthropic },
 				func(c *Channel) { c.BaseURL = "http" + p.root[5:] }, func(c *Channel) { c.BaseURL = p.root + "?query" },
 				func(c *Channel) { c.BaseURL = p.root + ".invalid" }, func(c *Channel) { c.BaseURL = p.root + "/other" },
 				func(c *Channel) { c.BaseURL = p.root + "#name" }, func(c *Channel) { c.BaseURL = p.root + ":443" },

@@ -149,8 +149,10 @@ func ValidConverter(c string) bool {
 // adapterForChannel：渠道级适配器选择。converter 非空（advanced_custom）→ 按 converter 分发；
 // 否则回退按 provider（adapterFor）。
 func adapterForChannel(ch *Channel) adapter {
-	if CloudKeyProvider(ch.Provider) && !ch.validCloudKeyRoute() {
-		return unavailableAdapter{}
+	// Registration identifies the family before the target is hydrated.
+	// Fixed-key adapters reject invalid targets at preflight and build time.
+	if CloudKeyProvider(ch.Provider) {
+		return adapterFor(ch.Provider)
 	}
 	switch ch.Converter {
 	case "", ConverterNone:
