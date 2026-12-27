@@ -48,7 +48,8 @@ func TestLocalClientFixture(t *testing.T) {
 	}
 	defer trace.Close()
 	stub := &protocolStub{trace: trace, project: filepath.Join(dir, "project", "sample.txt")}
-	upstream := httptest.NewServer(stub)
+	registration := &enrollmentFixture{auth: "synthetic-upstream", downstream: stub}
+	upstream := httptest.NewServer(registration)
 	defer upstream.Close()
 	gw, _ := setupRelayServer(t)
 	key, _ := seedUserWithCredit(t, gw, "fixture@example.com", "500")
@@ -56,6 +57,7 @@ func TestLocalClientFixture(t *testing.T) {
 	clientChannel(t, gw, "openai", "gpt-4o", upstream.URL+"/chat/v1")
 	clientChannel(t, gw, "anthropic", "claude-sonnet-4-5-20250929", upstream.URL+"/anthropic/v1")
 	clientChannel(t, gw, "gemini", "gemini-2.5-flash", upstream.URL+"/v1beta")
+	registration.business.Store(true)
 	server := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		stub.record(wireMap{"side": "gateway", "path": r.URL.Path, "ws": websocket.IsWebSocketUpgrade(r)})
 		gw.engine.ServeHTTP(w, r)

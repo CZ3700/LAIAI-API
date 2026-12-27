@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/laiai/laiai-next/core/internal/relay"
 )
 
 //go:embed testdata/protocol/*.json
@@ -33,7 +34,7 @@ type replaySample struct {
 // Keep the actual clients and these short fixtures on one model/feature set.
 func clientChannel(t *testing.T, srv *gin999, provider, model, base string) {
 	t.Helper()
-	w, _ := srv.doAdmin(t, "POST", "/api/admin/channels", map[string]any{
+	w, channel := srv.doAdmin(t, "POST", "/api/admin/channels", map[string]any{
 		"name": "fixture-" + provider, "provider": provider, "base_url": base, "api_key": "synthetic-upstream", "models": []string{model},
 	})
 	if w.Code != 201 {
@@ -48,23 +49,26 @@ func clientChannel(t *testing.T, srv *gin999, provider, model, base string) {
 	if provider != "openai-responses" {
 		return
 	}
-	var profiles []map[string]any
-	for _, op := range []string{"responses", "responses.ws", "responses.compact"} {
-		features := []string{"tools", "tools.custom", "tools.web_search", "tools.web_search_preview", "tools.image_generation", "tools.tool_search", "tools.namespace", "parallel_tool_calls", "json_schema", "reasoning", "text.verbosity", "compaction", "include", "metadata", "prompt_cache_key", "prompt_cache_retention", "service_tier", "tool_output_parts", "image", "image_detail", "safety_identifier", "truncation", "ext.client_metadata", "item.compaction_trigger"}
-		if op == "responses" {
-			features = append(features, "stream", "stream_options")
+	// Use the same restricted admin operation as a real enrollment. Keep
+	// only features exercised by the locked client shapes and tools.
+	srv.srv.relay.SetProtocolPolicy(relay.ProtocolPolicy{ProbeMode: "loopback"})
+	defer srv.srv.relay.SetProtocolPolicy(relay.ProtocolPolicy{})
+	id := uint64(channel["id"].(float64))
+	for _, op := range []string{"responses.compact", "responses", "responses.ws"} {
+		features := []string{"compaction"}
+		if op != "responses.compact" {
+			features = append(features, "tools", "tools.namespace", "parallel_tool_calls", "tool_output_parts", "reasoning", "include", "prompt_cache_key", "ext.client_metadata", "item.compaction_trigger")
 		}
-		if op == "responses.ws" {
-			features = append(features, "prewarm", "previous_response_id", "multiplex")
+		switch op {
+		case "responses":
+			features = append(features, "stream", "json_schema")
+		case "responses.ws":
+			features = append(features, "prewarm", "previous_response_id")
 		}
 		p := responsesProfile(op, features...)
 		p["model"] = model
-		if op == "responses.ws" {
-			p["max_streams"] = 4
-		}
-		profiles = append(profiles, p)
+		enrollClientModel(t, srv, id, p)
 	}
-	testProfile(t, srv, base, profiles...)
 }
 
 func clientReplay(t *testing.T, name string) replaySample {
@@ -84,7 +88,8 @@ func replayProtocol(t *testing.T, name, provider, model, base string) {
 	t.Helper()
 	fixture := clientReplay(t, name)
 	var calls atomic.Int32
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	registration := &enrollmentFixture{auth: "synthetic-upstream"}
+	registration.downstream = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		if r.URL.Path != fixture.Expect.Path {
 			t.Errorf("upstream path=%s want=%s", r.URL.Path, fixture.Expect.Path)
@@ -110,11 +115,13 @@ func replayProtocol(t *testing.T, name, provider, model, base string) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(fixture.Events[0])
 		}
-	}))
+	})
+	up := httptest.NewServer(registration)
 	defer up.Close()
 	srv, _ := setupRelayServer(t)
 	key, _ := seedUserWithCredit(t, srv, name+"@example.com", "50")
 	clientChannel(t, srv, provider, model, up.URL+base)
+	registration.business.Store(true)
 	w, _ := srv.do(t, "POST", fixture.Path, "invalid-synthetic-key", fixture.Request)
 	if w.Code != 401 || calls.Load() != 0 {
 		t.Fatalf("unauthorized dispatch %d status=%d", calls.Load(), w.Code)
@@ -154,7 +161,8 @@ func replayCodexSocket(t *testing.T) {
 	fixture := clientReplay(t, "codex")
 	fixture.Request["type"] = "response.create"
 	var calls atomic.Int32
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	registration := &enrollmentFixture{auth: "synthetic-upstream"}
+	registration.downstream = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		if r.URL.Path != fixture.Expect.Path || r.Header.Get("Authorization") != "Bearer synthetic-upstream" {
 			t.Error("wrong upstream handshake")
@@ -188,11 +196,13 @@ func replayCodexSocket(t *testing.T) {
 		}
 		// Hold the upstream socket until the client closes the connection.
 		_, _, _ = conn.ReadMessage()
-	}))
+	})
+	up := httptest.NewServer(registration)
 	defer up.Close()
 	srv, _ := setupRelayServer(t)
 	key, _ := seedUserWithCredit(t, srv, "codex-ws-replay@example.com", "20")
 	clientChannel(t, srv, "openai-responses", "gpt-4o-mini", up.URL+"/v1")
+	registration.business.Store(true)
 	gw := httptest.NewServer(srv.engine)
 	defer gw.Close()
 	endpoint := "ws" + strings.TrimPrefix(gw.URL, "http") + fixture.Path

@@ -40,11 +40,11 @@ expected = {
     "anthropic": ["tool_roundtrip", "count_tokens", "refusal", "unauthorized"],
     "google-genai": ["tool_roundtrip", "blocked", "unauthorized"],
 }
-openai_replays = ["TestP13SDKReplay/OpenAI", "TestP13SDKReplay/OpenAIChat",
+openai_replays = ["TestP13ClientProvenProfiles", "TestP13SDKReplay/OpenAI", "TestP13SDKReplay/OpenAIChat",
                   "TestP13FixtureInterleavedTools", "TestP13FixtureCallIdentity"]
 replay_requirements = {
-    "codex-http": ["TestP13CodexReplay/HTTP", "TestP13PinnedClientShapes"],
-    "codex-ws": ["TestP13CodexReplay/WS", "TestP13PinnedClientShapes"],
+    "codex-http": ["TestP13CodexReplay/HTTP", "TestP13PinnedClientShapes", "TestP13ClientProvenProfiles"],
+    "codex-ws": ["TestP13CodexReplay/WS", "TestP13PinnedClientShapes", "TestP13ClientProvenProfiles"],
     "claude-code": ["TestP13ClaudeCodeReplay", "TestP13FixtureProof"],
     "openai-python": openai_replays,
     "openai-js": openai_replays,
