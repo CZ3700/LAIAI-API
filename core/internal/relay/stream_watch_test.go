@@ -210,3 +210,30 @@ func TestR07HeadersDoNotEndFirstProgressBudget(t *testing.T) {
 		t.Fatalf("actual HTTP progress: %v body=%d", err, rec.Body.Len())
 	}
 }
+
+func TestR07LazyCompressedHeaders(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer up.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", up.URL, nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp, err := up.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	body := wrapCompressedBody(resp)
+	defer body.Close()
+	c, out := newSSECtx()
+	c.Request = c.Request.WithContext(withStreamRuntime(ctx, streamRuntimeCfg{firstProgress: 100 * time.Millisecond, chunkIdle: time.Second, heartbeatEvery: time.Second, cancelUpstream: cancel}))
+	_, _, err = (openaiAdapter{}).pipeSSE(c, body)
+	if time.Since(start) > time.Second || !errors.Is(err, errFirstProgress) || out.Body.Len() != 0 {
+		t.Fatalf("stalled compressed headers: duration=%v err=%v bytes=%d", time.Since(start), err, out.Body.Len())
+	}
+}

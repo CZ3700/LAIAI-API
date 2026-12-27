@@ -1,0 +1,376 @@
+package relay
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptrace"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+type retryGate struct {
+	committed, canceled, canRebuild, safeReplay, retryable bool
+	poolAllowed, targetAllowed                             bool
+	calls, maxCalls                                        int
+	leftMs, waitMs, minWorkMs                              int64
+}
+
+func canSendAgain(g retryGate) bool {
+	return !g.committed && !g.canceled && g.canRebuild && g.safeReplay && g.retryable &&
+		g.poolAllowed && g.targetAllowed && g.calls > 0 && g.calls < g.maxCalls &&
+		g.waitMs >= 0 && g.minWorkMs > 0 && g.leftMs > g.waitMs && g.leftMs-g.waitMs >= g.minWorkMs
+}
+
+// A disconnect after upload is an unknown outcome even if the client has
+// received nothing. Only an explicit rejection or a confirmed pre-send
+// failure can be retried for requests with external effects.
+func policyReplay(status int, code string, sent, effects, retryable bool) bool {
+	if !retryable {
+		return false
+	}
+	switch strings.ToLower(code) {
+	case "context_length_exceeded", "max_tokens_exceeded", "invalid_request_error", "invalid_argument", "content_filter", "content_policy_violation", "prompt_too_long", "request_too_large":
+		return false
+	}
+	switch status {
+	case 0:
+		return !sent
+	case 401, 402, 403, 404, 429:
+		return true
+	case 504, 524, 408:
+		return false
+	default:
+		return !effects && ((status >= 500 && status < 600) || (status == 400 && (code == "insufficient_quota" || code == "invalid_api_key")) || status == 409 || status == 422)
+	}
+}
+
+// retryBudget is owned by one logical request, including every model in the
+// fallback chain. Local admission failures never spend transport attempts.
+type retryBudget struct {
+	deadline     time.Time
+	calls, limit int
+	status       int
+	source       string
+	again        bool
+	waitUntil    time.Time
+}
+
+func (b *retryBudget) start(ctx context.Context, remaining time.Duration, limit int) {
+	if !b.deadline.IsZero() {
+		return
+	}
+	b.limit = maxAttempts
+	if limit > 0 {
+		b.limit = min(limit, maxAttempts)
+	}
+	b.deadline = time.Now().Add(remaining)
+	if d, ok := ctx.Deadline(); ok && d.Before(b.deadline) {
+		b.deadline = d
+	}
+}
+
+func (b *retryBudget) eligible(ctx context.Context, w *wireWriter, delay time.Duration) bool {
+	if b.calls == 0 {
+		return ctx.Err() == nil && (w == nil || !w.committed) && time.Until(b.deadline) > delay
+	}
+	return canSendAgain(retryGate{committed: w != nil && w.committed, canceled: ctx.Err() != nil, canRebuild: true, safeReplay: b.again, retryable: b.again, poolAllowed: true, targetAllowed: true, calls: b.calls, maxCalls: b.limit, leftMs: time.Until(b.deadline).Milliseconds(), waitMs: delay.Milliseconds(), minWorkMs: 10})
+}
+
+func (b *retryBudget) prepare(ctx context.Context, w *wireWriter) bool {
+	var wait time.Duration
+	if b.calls != 0 {
+		// Full jitter, with a 10/20 ms floor. The backoff is shared by the
+		// model and channel loops. Never sleep with a capacity permit held.
+		floor := 10 * time.Millisecond << min(b.calls-1, 3)
+		wait = floor + rand.N(floor)
+	}
+	if !b.eligible(ctx, w, wait) {
+		return false
+	}
+	if wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+		}
+	}
+	return b.eligible(ctx, w, 0)
+}
+
+func poolID(q *http.Request) string {
+	// Coalesce API versions, aliases, keys, paths and sub-configs sharing
+	// the same origin. Never put provider URLs or credentials into Redis.
+	origin, ok := redirectOrigin(q.URL)
+	if !ok {
+		return "unknown"
+	}
+	digest := sha256.Sum256([]byte(origin.host + "|" + strconv.Itoa(int(origin.port))))
+	return hex.EncodeToString(digest[:12])
+}
+
+func (b *retryBudget) take(ctx context.Context, r *Relay, w *wireWriter, q *http.Request) (bool, bool) {
+	if !b.eligible(ctx, w, 0) || q.Context().Err() != nil {
+		return false, false
+	}
+	id := poolID(q)
+	op := retryCheck
+	if b.calls == 0 {
+		op = retryCredit
+	}
+	if allowed, remaining := r.retryTokens(ctx, id, op, 0); !allowed {
+		if remaining > 0 {
+			until := time.Now().Add(remaining)
+			if b.waitUntil.IsZero() || b.waitUntil.After(until) {
+				b.waitUntil = until
+			}
+			if b.status == 0 {
+				b.status = http.StatusTooManyRequests
+			}
+			return false, true
+		}
+		b.status = http.StatusServiceUnavailable
+		b.again = false
+		return false, false
+	}
+	if b.calls > 0 {
+		if allowed, _ := r.retryTokens(ctx, b.source, retrySpend, 0); !allowed {
+			b.again = false
+			return false, false
+		}
+		if !b.eligible(ctx, w, 0) || q.Context().Err() != nil {
+			r.retryTokens(context.WithoutCancel(ctx), b.source, retryRefund, 0)
+			return false, false
+		}
+	}
+	b.source = id
+	b.calls++
+	b.again = false
+	b.status = 0
+	return true, false
+}
+
+func (b *retryBudget) reject(ctx context.Context, r *Relay, resp *http.Response, code string, disposition upstreamDisposition, effects bool) {
+	b.status = resp.StatusCode
+	b.again = policyReplay(b.status, code, true, effects, disposition.Retryable)
+	if b.status == 400 && disposition.AccountRejected && disposition.Retryable {
+		b.again = true
+	}
+	if b.status < 400 || b.status > 599 {
+		b.status = http.StatusBadGateway
+		b.again = false
+	}
+	if b.status == http.StatusTooManyRequests {
+		wait := retryAfter(resp.Header.Get("Retry-After"), time.Now())
+		if wait <= 0 {
+			wait = time.Second
+		}
+		b.waitUntil = time.Now().Add(wait)
+		r.retryTokens(context.WithoutCancel(ctx), b.source, retryCool, wait)
+	}
+}
+
+func (b *retryBudget) transportFailure(sent bool) {
+	b.status = http.StatusBadGateway
+	b.again = policyReplay(0, "", sent, true, true)
+}
+
+func (b *retryBudget) applyWait(h http.Header) {
+	if b.status == http.StatusTooManyRequests && !b.waitUntil.IsZero() {
+		h.Set("Retry-After", strconv.Itoa(max(1, int((time.Until(b.waitUntil)+time.Second-1)/time.Second))))
+	}
+}
+
+func retryAfter(s string, now time.Time) time.Duration {
+	s = strings.TrimSpace(s)
+	if n, err := strconv.ParseUint(s, 10, 63); err == nil {
+		return time.Duration(min(n, uint64(86400*30))) * time.Second
+	}
+	if t, err := http.ParseTime(s); err == nil && t.After(now) {
+		return min(t.Sub(now), 30*24*time.Hour)
+	}
+	return 0
+}
+
+func sendOnce(client *http.Client, req *http.Request) (*http.Response, bool, error) {
+	once := *client
+	once.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	req.GetBody = nil
+	// With a non-empty streaming POST, a nil GetBody also closes net/http's
+	// automatic replay path. A transport that emits no trace is not evidence
+	// of non-delivery.
+	var dialing, sent atomic.Bool
+	trace := &httptrace.ClientTrace{
+		GetConn:      func(string) { dialing.Store(true) },
+		WroteHeaders: func() { sent.Store(true) },
+		WroteRequest: func(httptrace.WroteRequestInfo) { sent.Store(true) },
+	}
+	resp, err := once.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	return resp, resp != nil || sent.Load() || !dialing.Load(), err
+}
+
+// Read after the headers, before cancellation. Partial evidence is never
+// passed to the key-disabling classifier. The request already carries the
+// overall deadline; the timer can only shorten it.
+func readRejection(resp *http.Response, cancel context.CancelFunc) ([]byte, bool) {
+	timer := time.AfterFunc(250*time.Millisecond, cancel)
+	defer timer.Stop()
+	defer cancel()
+	body := wrapCompressedBody(resp)
+	if body == nil {
+		return nil, true
+	}
+	defer body.Close()
+	buf, err := io.ReadAll(io.LimitReader(body, maxErrorBodyBytes+1))
+	if err != nil || len(buf) > maxErrorBodyBytes {
+		return nil, true
+	}
+	return buf, false
+}
+
+type retryAction int
+
+const (
+	retryCheck retryAction = iota
+	retryCredit
+	retrySpend
+	retryCool
+	retryRefund
+)
+
+type retryPool struct {
+	mu        sync.Mutex
+	local     map[string]retryBucket
+	lastSweep time.Time
+}
+type retryBucket struct {
+	units          int
+	until, touched time.Time
+}
+
+// Tenths of a retry token. Only actual first attempts refill the pool.
+// A cooling pool can still finance retries routed to a different origin.
+var sharedRetry = redis.NewScript(`
+local t = redis.call('TIME')
+local now = tonumber(t[1])*1000 + math.floor(tonumber(t[2])/1000)
+local v = redis.call('HMGET', KEYS[1], 'u', 'c')
+local units = tonumber(v[1]) or 100
+local untilms = tonumber(v[2]) or 0
+local op = tonumber(ARGV[1])
+if op == 0 or op == 1 then
+ if untilms > now then return untilms-now end
+ if op == 0 then return 0 end
+ units = math.min(100, units+1)
+elseif op == 2 then
+ if units < 10 then return -1 end
+ units = units-10
+elseif op == 3 then
+ untilms = math.max(untilms, now+tonumber(ARGV[2]))
+elseif op == 4 then
+ units = math.min(100,units+10)
+end
+redis.call('HSET',KEYS[1],'u',units,'c',untilms)
+redis.call('PEXPIRE',KEYS[1],math.max(3600000,untilms-now+1000))
+return 0
+`)
+
+func (r *Relay) retryTokens(ctx context.Context, id string, op retryAction, wait time.Duration) (bool, time.Duration) {
+	if r.invRedis != nil {
+		ctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+		defer cancel()
+		v, err := sharedRetry.Run(ctx, r.invRedis, []string{"laiai:retry:v1:" + id}, int(op), wait.Milliseconds()).Int64()
+		if err != nil {
+			return false, 0
+		}
+		return v == 0, time.Duration(max(v, 0)) * time.Millisecond
+	}
+	p := &r.retries
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.local == nil {
+		p.local = make(map[string]retryBucket)
+	}
+	now := time.Now()
+	if now.Sub(p.lastSweep) > time.Minute {
+		for k, v := range p.local {
+			if now.After(v.until) && now.Sub(v.touched) > time.Hour {
+				delete(p.local, k)
+			}
+		}
+		p.lastSweep = now
+	}
+	b, found := p.local[id]
+	if !found {
+		b.units = 100
+	}
+	switch op {
+	case retryCredit, retryCheck:
+		if b.until.After(now) {
+			return false, b.until.Sub(now)
+		}
+		if op == retryCheck {
+			return true, 0
+		}
+		b.units = min(100, b.units+1)
+	case retrySpend:
+		if b.units < 10 {
+			return false, 0
+		}
+		b.units -= 10
+	case retryRefund:
+		b.units = min(100, b.units+10)
+	case retryCool:
+		if u := now.Add(wait); u.After(b.until) {
+			b.until = u
+		}
+	}
+	b.touched = now
+	p.local[id] = b
+	return true, 0
+}
+
+// A managed service can execute tools or mutate stored conversation state.
+// The gateway cannot assume that a 5xx means that those effects rolled back.
+func hasManagedEffect(req map[string]any) bool {
+	for _, key := range []string{"store", "background"} {
+		if v, _ := req[key].(bool); v {
+			return true
+		}
+	}
+	for _, key := range []string{"previous_response_id", "conversation", "web_search_options", "computer", "mcp_servers"} {
+		if req[key] != nil {
+			return true
+		}
+	}
+	if raw := req["tools"]; raw != nil {
+		tools, ok := raw.([]any)
+		if !ok {
+			return true
+		}
+		for _, t := range tools {
+			m, _ := t.(map[string]any)
+			if m["type"] != "function" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ConfigureDispatchLimit is called once, before the gateway starts serving.
+// One provides a rollback path that keeps validation but disables retries.
+func (r *Relay) ConfigureDispatchLimit(n int) {
+	if n > 0 {
+		r.dispatchLimit = min(n, maxAttempts)
+	}
+}

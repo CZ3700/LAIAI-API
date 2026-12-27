@@ -51,6 +51,7 @@ type Options struct {
 	// 多服务角色与长流并发治理（性能优化方案）：Role 空值等效 "all"（零回归兼容现有调用方）。
 	Role                     string
 	MaxInflightRequests      int
+	DispatchLimit            int
 	ChannelMaxConcurrent     int
 	StreamMaxDuration        time.Duration
 	UpstreamFirstByteTimeout time.Duration
@@ -200,6 +201,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 	if opts.Keyring != nil && (servesGateway || servesAdmin) {
 		rl = relay.New(db, opts.Keyring, opts.Recorder, log.With("component", "relay"))
 		rl.ConfigureConcurrency(opts.ChannelMaxConcurrent)
+		rl.ConfigureDispatchLimit(opts.DispatchLimit)
 		rl.ConfigureTimeouts(opts.StreamMaxDuration, opts.UpstreamFirstByteTimeout, opts.StreamChunkIdleTimeout)
 		rl.UseRedisRateLimiter(opts.RedisRateLimiter)    // 非 nil 才接入；nil 退化进程内限流
 		rl.SubscribeInvalidations(opts.RedisRateLimiter) // 跨实例热读缓存失效（同一 Redis 客户端复用）

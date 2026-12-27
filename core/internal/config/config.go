@@ -32,6 +32,7 @@ type Config struct {
 	UpstreamFirstByteTimeout time.Duration // LAIAI_UPSTREAM_FIRST_BYTE_TIMEOUT，默认 120s
 	StreamChunkIdleTimeout   time.Duration // LAIAI_STREAM_CHUNK_IDLE_TIMEOUT，默认 120s
 	MaxInflightRequests      int           // LAIAI_MAX_INFLIGHT_REQUESTS，0=不限
+	DispatchLimit            int           // LAIAI_RELAY_MAX_DISPATCHES (1..3)
 	ChannelMaxConcurrent     int           // LAIAI_CHANNEL_MAX_CONCURRENT，0=不限
 	ShutdownGrace            time.Duration // LAIAI_SHUTDOWN_GRACE，0=默认 45s
 	GoMemLimit               int64         // LAIAI_GOMEMLIMIT（字节；支持 auto / 12GiB / 4096MiB），0=不设
@@ -91,6 +92,12 @@ func Load() (*Config, error) {
 	}
 	if c.MaxInflightRequests, perr = getenvInt("LAIAI_MAX_INFLIGHT_REQUESTS", 0, 0); perr != nil {
 		return nil, perr
+	}
+	if c.DispatchLimit, perr = getenvInt("LAIAI_RELAY_MAX_DISPATCHES", 3, 1); perr != nil {
+		return nil, perr
+	}
+	if c.DispatchLimit > 3 {
+		return nil, fmt.Errorf("LAIAI_RELAY_MAX_DISPATCHES must be between 1 and 3")
 	}
 	if c.ChannelMaxConcurrent, perr = getenvInt("LAIAI_CHANNEL_MAX_CONCURRENT", 0, 0); perr != nil {
 		return nil, perr

@@ -6,15 +6,9 @@ package relay
 // + 凭证解密 + build + clientFor(proxy/SSRF).Do + classifyUpstreamError 处置 + noteKeyFailure(禁 key) +
 // exclude 换渠道 + 全失败释放 hold/透传上游错误。
 //
-// 行为保真（与 audioForward 逐字一致，红线：资金/流式/透传语义不变）：hold 只在**全失败**时释放一次
-// （成功路径由调用方 settle）；build 返回 unsupported 哨兵 → 400 终止不换渠道；classify 的
-// 禁渠道/可重试/透传语义、健康分喂点、noteKeyFailure(credID) 全部照旧。**唯一有意统一**：每次上游错误
-// attempt 都记一条 debug 级 warn（此前仅 embeddings/images 有，audio/rerank/images_edit 补齐——纯观测增强）。
-
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
 
@@ -47,6 +41,15 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 	exclude := map[uint64]bool{}
 	failedSubs := map[uint64]bool{}
 	var lastStatus int
+	wire := trackWire(c)
+	var budget retryBudget
+	total := o.attemptTimeout
+	if total <= 0 {
+		total = upstreamTimeout
+	}
+	ctx := c.Request.Context()
+	budget.start(ctx, total, r.dispatchLimit)
+	effects := o.modality != "embeddings" && o.modality != "rerank"
 
 	snap, snapErr := r.cachedRouteSnapshot() // 取一次预编译路由快照，maxAttempts 次重试复用（WS-2）
 	breaker := r.newBreakerPicker()          // 熔断闸（breaker.go）：与 chat 主循环同款
@@ -64,11 +67,16 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 				break
 			}
 		}
+		if !budget.prepare(ctx, wire) {
+			if lastStatus == 0 {
+				lastStatus = http.StatusGatewayTimeout
+			}
+			break
+		}
 		if !breaker.admit(ch.ID, exclude) {
 			attempt-- // 熔断摘除不烧重试预算
 			continue
 		}
-		inv.Attempts = attempt + 1
 		inv.ChannelID, inv.Provider = ch.ID, ch.Provider
 		inv.ChannelConfigID = ch.SelectedConfigID
 		if ch.SelectedGroup != "" {
@@ -88,11 +96,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			lastStatus = http.StatusServiceUnavailable
 			continue
 		}
-		attBudget := o.attemptTimeout
-		if attBudget <= 0 {
-			attBudget = upstreamTimeout
-		}
-		attCtx, attCancel := context.WithTimeout(c.Request.Context(), attBudget)
+		attCtx, attCancel := context.WithDeadline(ctx, budget.deadline)
 		upReq, e := o.build(attCtx, ch, credential)
 		if e != nil {
 			attCancel()
@@ -107,7 +111,21 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			relayErr(c, http.StatusInternalServerError, "upstream request build failed")
 			return nil, nil, true
 		}
-		resp, e = r.clientFor(ch).Do(upReq)
+		if allowed, skip := budget.take(ctx, r, wire, upReq); !allowed {
+			if upReq.Body != nil {
+				_ = upReq.Body.Close()
+			}
+			attCancel()
+			lastStatus = budget.status
+			if skip {
+				MarkAttemptFailed(ch, exclude, failedSubs)
+				continue
+			}
+			break
+		}
+		inv.Attempts = budget.calls
+		var sent bool
+		resp, sent, e = sendOnce(r.clientFor(ch), upReq)
 		if e != nil {
 			attCancel()
 			// 下游 ctx 取消（客户端断连）不是渠道故障，不喂健康分/熔断并终止（对抗 review 修，同 chat 主循环）
@@ -116,27 +134,32 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 				finish(invocation.StatusUpstreamError, 499, "client disconnected")
 				return nil, nil, true
 			}
-			r.Log.Warn(o.logLabel+" upstream unreachable", "channel", ch.ID, "err", e)
+			r.Log.Warn(o.logLabel+" upstream unreachable", "channel", ch.ID, "sent", sent)
 			r.observe(ch.ID, false)     // 健康分：网络不可达
 			r.breakerNote(ch.ID, false) // 熔断：不可达计一次
 			MarkAttemptFailed(ch, exclude, failedSubs)
-			lastStatus = http.StatusBadGateway
+			budget.transportFailure(sent)
+			lastStatus = budget.status
 			resp = nil
+			if !budget.eligible(ctx, wire, 0) {
+				break
+			}
 			continue
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			c.Set(forwardKey, &forwardAttempt{ch: ch, credID: credID, wire: trackWire(c)})
+			c.Set(forwardKey, &forwardAttempt{ch: ch, credID: credID, wire: wire})
 			inv.UpstreamErrorCode = "" // 成功清前次失败尝试的错误码（对抗 review，同 chat 主循环）
 			resp.Body = wrapBodyCancel(resp.Body, attCancel)
 			return resp, ch, false // 成功：winCh=ch，hold 留给调用方 settle
 		}
-		attCancel()
-		errReader := wrapCompressedBody(resp)
-		errBody, _ := io.ReadAll(io.LimitReader(errReader, maxErrorBodyBytes))
-		_ = errReader.Close()
+		errBody, truncated := readRejection(resp, attCancel)
 		r.breakerNote(ch.ID, resp.StatusCode < 500) // 熔断口径：仅 5xx 计失败
 		disp := classifyUpstreamError(ch.Provider, resp.StatusCode, errBody)
 		inv.UpstreamErrorCode = upstreamErrorCode(disp.Reason, errBody) // 排障闭环（0045）
+		if truncated {
+			inv.UpstreamErrorCode = "upstream_error_body_truncated"
+		}
+		budget.reject(ctx, r, resp, inv.UpstreamErrorCode, disp, effects)
 		if healthPenalty(disp, resp.StatusCode) {
 			r.observe(ch.ID, false) // 健康分：仅渠道整体可靠性失败（5xx/429/硬故障）；渠道特有 4xx 不计
 		}
@@ -146,15 +169,20 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			r.noteSuggestDisable(ch.ID, disp.Reason)     // 硬故障 → 禁用建议（B-2，不自动禁）
 			r.noteKeyFailure(credID, ch.ID, disp.Reason) // 多 key：禁 key 而非渠道（0034）
 		}
-		lastStatus = resp.StatusCode
+		lastStatus = budget.status
 		resp = nil
-		if !disp.Retryable {
+		if !budget.eligible(ctx, wire, 0) {
 			break
 		}
 		MarkAttemptFailed(ch, exclude, failedSubs)
 	}
 	// 全失败：释放 hold 并转译响应
 	r.release(o.hold.ID)
+	if ctx.Err() != nil {
+		finish(invocation.StatusUpstreamError, 499, "client disconnected")
+		return nil, nil, true
+	}
+	budget.applyWait(c.Writer.Header())
 	if lastStatus == 0 {
 		finish(invocation.StatusNoChannel, http.StatusServiceUnavailable, "no upstream available")
 		relayErr(c, http.StatusServiceUnavailable, "no upstream available for this model")

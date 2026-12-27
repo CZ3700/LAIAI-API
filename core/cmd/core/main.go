@@ -171,6 +171,7 @@ func runCore(log *slog.Logger) (code int) {
 		Role:                     cfg.Role,
 		MaxInflightRequests:      cfg.MaxInflightRequests,
 		ChannelMaxConcurrent:     cfg.ChannelMaxConcurrent,
+		DispatchLimit:            cfg.DispatchLimit,
 		StreamMaxDuration:        cfg.StreamMaxDuration,
 		UpstreamFirstByteTimeout: cfg.UpstreamFirstByteTimeout,
 		StreamChunkIdleTimeout:   cfg.StreamChunkIdleTimeout,

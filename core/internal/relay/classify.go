@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 
@@ -12,9 +13,10 @@ import (
 //
 //	② 是否换渠道重试（M2 接重试循环时用）。
 type upstreamDisposition struct {
-	DisableChannel bool   // 该渠道应自动禁用（凭证/配额类硬故障）
-	Retryable      bool   // 可换渠道重试（M2）
-	Reason         string // 禁用/分类原因，入 audit
+	AccountRejected bool   // explicit pre-execution account or funding rejection
+	DisableChannel  bool   // 该渠道应自动禁用（凭证/配额类硬故障）
+	Retryable       bool   // 可换渠道重试（M2）
+	Reason          string // 禁用/分类原因，入 audit
 }
 
 // classifyUpstreamError 按 HTTP 状态码 + 上游错误体判定处置。
@@ -33,7 +35,11 @@ func classifyUpstreamError(provider string, statusCode int, body []byte) upstrea
 		Title  string `json:"title"`
 		Detail string `json:"detail"`
 	}
-	_ = json.Unmarshal(body, &parsed)
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if json.Valid(body) {
+		_ = dec.Decode(&parsed)
+	}
 	errType := strings.ToLower(parsed.Error.Type)
 	errCode := strings.ToLower(toStr(parsed.Error.Code))
 	msg := strings.ToLower(parsed.Error.Message)
@@ -82,6 +88,16 @@ func classifyUpstreamError(provider string, statusCode int, body []byte) upstrea
 		}
 	}
 
+	// Some providers return invalid_request_error for exhausted accounts.
+	// A broad keyword match alone is not sufficient to replay a POST.
+	d.AccountRejected = d.DisableChannel && (disableCodes[errCode] ||
+		errType == "insufficient_quota" || errType == "insufficient_user_quota" ||
+		errType == "billing_error" || errType == "authentication_error" ||
+		strings.Contains(msg, "credit balance is too low") || strings.Contains(msg, "insufficient balance") ||
+		strings.Contains(msg, "insufficient credit") || strings.Contains(msg, "余额不足"))
+	if errCode == "context_length_exceeded" || errCode == "invalid_argument" || strings.Contains(msg, "maximum context length") {
+		return upstreamDisposition{}
+	}
 	// —— 可重试性（知识库 §2.1 ShouldRetry）——
 	// 504/524 网关超时、400/408 永不重试；其余 5xx 与 429 可换渠道重试。
 	switch {
@@ -110,7 +126,11 @@ func upstreamErrorCode(dispReason string, body []byte) string {
 			Code any    `json:"code"`
 		} `json:"error"`
 	}
-	_ = json.Unmarshal(body, &parsed)
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if json.Valid(body) {
+		_ = dec.Decode(&parsed)
+	}
 	code := sanitizeErrCode(toStr(parsed.Error.Code))
 	if code == "" {
 		code = sanitizeErrCode(parsed.Error.Type)
@@ -182,7 +202,9 @@ func toStr(v any) string {
 	case string:
 		return x
 	case float64:
-		return strings.TrimSuffix(strings.TrimRight(jsonNumber(x), "0"), ".")
+		return jsonNumber(x)
+	case json.Number:
+		return x.String()
 	default:
 		return ""
 	}

@@ -68,3 +68,19 @@ func TestConfigLoadRolesAndRuntimeKnobs(t *testing.T) {
 		}
 	})
 }
+
+func TestR06Config(t *testing.T) {
+	t.Setenv("LAIAI_DSN", "postgres://localhost/unused")
+	t.Setenv("LAIAI_AUTH_SECRET", "0123456789abcdef0123456789abcdef")
+	for _, v := range []string{"1", "0", "4"} {
+		t.Setenv("LAIAI_RELAY_MAX_DISPATCHES", v)
+		cfg, err := Load()
+		if v == "1" {
+			if err != nil || cfg.DispatchLimit != 1 {
+				t.Fatal("single dispatch switch broken")
+			}
+		} else if err == nil {
+			t.Errorf("accepted %s", v)
+		}
+	}
+}

@@ -30,7 +30,15 @@ func consumeFrame(ev protocolEvent, consume eventConsumer) (eventKind, error) {
 	return eventCompleted, nil
 }
 
-func pumpProtocol(ctx context.Context, body io.Reader, w gin.ResponseWriter, consume eventConsumer) error {
+func pumpProtocol(ctx context.Context, body io.Reader, w gin.ResponseWriter, consume eventConsumer) (result error) {
+	// The HTTP transport can report cancellation before our timer is
+	// scheduled. Preserve the same typed terminal on either wake-up.
+	defer func() {
+		if result != nil && !errors.Is(result, errClientDelivery) && errors.Is(context.Cause(ctx), errStreamMaxDuration) {
+			result = errStreamMaxDuration
+		}
+	}()
+
 	cfg := streamRuntimeFrom(ctx)
 	if cfg.hbWriter == nil {
 		cfg.hbWriter = w

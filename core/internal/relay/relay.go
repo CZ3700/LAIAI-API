@@ -56,6 +56,9 @@ const (
 var StreamDisconnectGrace = 3 * time.Second
 
 type Relay struct {
+	retries       retryPool
+	dispatchLimit int
+
 	DB      *gorm.DB
 	Keyring *crypto.Keyring
 	Client  *http.Client
@@ -953,6 +956,8 @@ func clipMeta(s string, maxBytes int) string {
 }
 
 type chatPayload struct {
+	budget retryBudget
+
 	started          time.Time
 	storage          *requestStorage
 	raw              []byte
@@ -1226,8 +1231,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	inv.Model, inv.IsStream = model, stream
 	// fallback 链重入（设计 §4.4）：inv 是跨模型共享的同一指针。重置上一模型可能写下的诊断字段，
 	// 否则本模型若在进入换渠道循环体前就终态失败（无渠道/余额不足/quota 不足），记录会残留上一模型的
-	// channel_id/provider/attempts/错误码（对抗 review：观测数据失真，误把 no_channel 归因到无关渠道）。
-	inv.ChannelID, inv.Provider, inv.Attempts, inv.UpstreamErrorCode = 0, "", 0, ""
+	// channel_id/provider/错误码（对抗 review：观测数据失真，误把 no_channel 归因到无关渠道）。
+	inv.ChannelID, inv.Provider, inv.UpstreamErrorCode = 0, "", ""
 	inv.ForwardRuleEID, inv.BillingRulePID, inv.UpstreamCostRatio = "", "", decimal.NewFromInt(1)
 
 	// 3. 定价与规则解析（优先按路由预测渠道单模型 billing_rule_id 覆盖 → model_rule_bindings + billing_rules → legacy model_prices）
@@ -1353,7 +1358,9 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	var credID uint64 // 本次终选的 credential id（0034 Multi-key）：成功清其失败计数，失败按 key 禁用
 	exclude := map[uint64]bool{}
 	failedSubs := map[uint64]bool{}
-	var lastStatus int
+	budget := &payload.budget
+	lastStatus := budget.status
+	effects := hasManagedEffect(req)
 
 	// 路由快照取一次（8s 缓存），3 次重试复用同一份；exclude 走内存（WS-2 #1 读瓶颈消除）。
 	routeSnap, snapErr := r.cachedRouteSnapshot()
@@ -1390,6 +1397,20 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 				break
 			}
 		}
+		total := max(upstreamTimeout, ch.EffectiveFirstByteTimeout(0))
+		if stream {
+			total = ch.EffectiveStreamMaxDuration(cmp.Or(r.streamMaxDuration, StreamMaxDuration))
+		}
+		if !payload.started.IsZero() {
+			total -= r.Now().Sub(payload.started)
+		}
+		budget.start(origReqCtx, total, r.dispatchLimit)
+		if !budget.prepare(origReqCtx, wire) {
+			if lastStatus == 0 && origReqCtx.Err() == nil {
+				lastStatus = http.StatusGatewayTimeout
+			}
+			break
+		}
 		if !breaker.admit(ch.ID, exclude) {
 			attempt-- // 熔断摘除不烧重试预算（exclude 增长保证循环有界）
 			continue
@@ -1402,7 +1423,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			continue
 		}
 		activeSlotRelease = slotRelease
-		inv.Attempts = attempt + 1
+
 		inv.ChannelID, inv.Provider = ch.ID, ch.Provider
 		inv.ChannelConfigID = ch.SelectedConfigID
 		if ch.SelectedGroup != "" {
@@ -1461,7 +1482,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 				}
 				time.AfterFunc(grace, gCancel)
 			})
-			attCtx, attCancel := context.WithCancel(gCtx)
+			attCtx, attCancel := context.WithDeadlineCause(gCtx, budget.deadline, errStreamMaxDuration)
 			fbTimeout := ch.EffectiveFirstByteTimeout(cmp.Or(r.upstreamFirstByteTimeout, UpstreamFirstByteTimeout))
 			fbTimer = time.AfterFunc(fbTimeout, func() {
 				if headersDone.CompareAndSwap(false, true) {
@@ -1481,7 +1502,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			reqCtx = attCtx
 		} else {
 			nonStreamBudget := max(upstreamTimeout, ch.EffectiveFirstByteTimeout(0))
-			reqCtx, nonStreamCancel = context.WithTimeout(origReqCtx, nonStreamBudget)
+			reqCtx, nonStreamCancel = context.WithTimeout(origReqCtx, min(nonStreamBudget, time.Until(budget.deadline)))
 			activeCancelNonStream = nonStreamCancel
 		}
 		// 渠道级 param override（0033，指令 §3.4）：在**本 attempt 的副本**上深合并（无 override
@@ -1506,8 +1527,27 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		if logContentEnabled {
 			capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
 		}
+		allowed, skip := budget.take(origReqCtx, r, wire, upReq)
+		if !allowed {
+			if upReq.Body != nil {
+				_ = upReq.Body.Close()
+			}
+			cleanupStreamGrace()
+			activeCancelNonStream()
+			activeCancelNonStream = func() {}
+			activeSlotRelease()
+			activeSlotRelease = func() {}
+			lastStatus = budget.status
+			if skip {
+				MarkAttemptFailed(ch, exclude, failedSubs)
+				continue
+			}
+			break
+		}
+		inv.Attempts = budget.calls
 		payload.retainUpload(upReq)
-		resp, err = r.clientFor(ch).Do(upReq)
+		var sent bool
+		resp, sent, err = sendOnce(r.clientFor(ch), upReq)
 		if stream {
 			if !headersDone.CompareAndSwap(false, true) || firstByteTimedOut.Load() {
 				fbTimer.Stop()
@@ -1533,27 +1573,39 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 				finish(invocation.StatusUpstreamError, 499, "client disconnected")
 				return chatDone
 			}
-			r.Log.Warn("upstream unreachable", "channel", ch.ID, "attempt", attempt, "err", err)
+			r.Log.Warn("upstream unreachable", "channel", ch.ID, "attempt", inv.Attempts, "sent", sent)
 			r.observe(ch.ID, false)     // 健康分：网络不可达 = 渠道可靠性失败
 			r.breakerNote(ch.ID, false) // 熔断：不可达计一次
 			r.aff.evictChannel(context.Background(), ch.ID)
 			MarkAttemptFailed(ch, exclude, failedSubs)
-			lastStatus = http.StatusBadGateway
+			budget.transportFailure(sent)
+			if firstByteTimedOut.Load() || errors.Is(err, context.DeadlineExceeded) {
+				budget.status = http.StatusGatewayTimeout
+				budget.again = false
+			}
+			lastStatus = budget.status
 			resp = nil
-			continue // 网络不可达 → 换渠道
+			if !budget.eligible(origReqCtx, wire, 0) {
+				break
+			}
+			continue
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			break // 成功
 		}
-		activeCancelNonStream()
+		cancelRejection := activeCancelNonStream
+		if stream {
+			cancelRejection = streamCancel
+		}
+		errBody, truncated := readRejection(resp, cancelRejection)
 		activeCancelNonStream = func() {}
-		// 非 2xx：分类 → 禁用/重试决策
-		errReader := wrapCompressedBody(resp)
-		errBody, _ := io.ReadAll(io.LimitReader(errReader, maxErrorBodyBytes))
-		errReader.Close()
 		r.breakerNote(ch.ID, resp.StatusCode < 500) // 熔断口径：仅 5xx 计失败（<500=渠道活着）
 		disp := classifyUpstreamError(ch.Provider, resp.StatusCode, errBody)
-		inv.UpstreamErrorCode = upstreamErrorCode(disp.Reason, errBody) // 排障闭环（0045）：白名单枚举，末次为准
+		inv.UpstreamErrorCode = upstreamErrorCode(disp.Reason, errBody)
+		if truncated {
+			inv.UpstreamErrorCode = "upstream_error_body_truncated"
+		}
+		budget.reject(origReqCtx, r, resp, inv.UpstreamErrorCode, disp, effects)
 		if healthPenalty(disp, resp.StatusCode) {
 			r.observe(ch.ID, false) // 健康分：仅渠道整体可靠性失败（5xx/429/硬故障）；渠道特有 4xx 不计
 		}
@@ -1571,14 +1623,14 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			// 禁到渠道无 active key 才连带禁渠道（受 channel_auto_disable 开关，默认关=不自动禁）。
 			r.noteKeyFailure(credID, ch.ID, disp.Reason)
 		}
-		lastStatus = resp.StatusCode
+		lastStatus = budget.status
 		resp = nil
 		if origReqCtx.Err() != nil {
 			r.release(hold.ID)
 			finish(invocation.StatusUpstreamError, 499, "client disconnected")
 			return chatDone
 		}
-		if !disp.Retryable {
+		if !budget.eligible(origReqCtx, wire, 0) {
 			activeSlotRelease()
 			activeSlotRelease = func() {}
 			break // 400/408/504/524 等：重试无意义，直接透传
@@ -1590,6 +1642,10 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	if resp == nil {
 		// 所有尝试失败：release 全额解冻，透传最后一个上游错误（或无渠道/舱壁满载）
 		r.release(hold.ID)
+		if origReqCtx.Err() != nil {
+			finish(invocation.StatusUpstreamError, 499, "client disconnected")
+			return chatDone
+		}
 		if lastStatus == 0 {
 			if !last {
 				return chatNextModel // 该模型无可用渠道或全满 → 降级下一模型
@@ -1606,10 +1662,11 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 		// 上游耗尽：仅"上游自身不行"类（5xx/429）降级下一模型；客户端 400 类绝不换模型
 		// （换了也一样错，且掩盖真错误——设计 §4.4）。
-		if !last && (lastStatus >= 500 || lastStatus == http.StatusTooManyRequests) {
+		if !last && (budget.calls == 0 && lastStatus != http.StatusGatewayTimeout || budget.eligible(origReqCtx, wire, 0)) && (lastStatus >= 500 || lastStatus == http.StatusTooManyRequests) {
 			return chatNextModel
 		}
 		// error_brief 只存状态摘要，不存上游错误体（红线 8：禁 payload 回流元数据）
+		budget.applyWait(c.Writer.Header())
 		inv.StatusCode = lastStatus
 		r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, "", false, "")
 		finish(invocation.StatusUpstreamError, lastStatus, fmt.Sprintf("upstream status %d after %d attempts", lastStatus, inv.Attempts))
@@ -1630,9 +1687,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		r.release(hold.ID)
 		r.Log.Warn("upstream returned non-LLM content-type, rejecting",
 			"channel", ch.ID, "content_type", resp.Header.Get("Content-Type"))
-		if !last {
-			return chatNextModel // 上游返回垃圾 = 渠道/上游问题，未写响应 → 降级
-		}
+		r.observe(ch.ID, false)
+		r.breakerNote(ch.ID, false)
 		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream returned invalid response type")
 		relayErr(c, http.StatusBadGateway, "upstream returned an invalid response (check channel base_url)")
 		return chatDone

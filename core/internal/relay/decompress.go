@@ -60,13 +60,11 @@ func wrapCompressedBody(resp *http.Response) io.ReadCloser {
 		resp.Header.Del("Content-Length")
 		return &zstdReadCloser{dec: dec, body: resp.Body}
 	case "gzip":
-		gr, err := gzip.NewReader(resp.Body)
-		if err != nil {
-			return resp.Body
-		}
+		// gzip.NewReader reads the header synchronously. Delay it until
+		// Read, after the protocol watchdog has started.
 		resp.Header.Del("Content-Encoding")
 		resp.Header.Del("Content-Length")
-		return &multiReadCloser{reader: gr, closer: gr, body: resp.Body}
+		return &lazyGzip{body: resp.Body}
 	case "deflate":
 		fr := flate.NewReader(resp.Body)
 		resp.Header.Del("Content-Encoding")
@@ -88,4 +86,26 @@ func readResponseBody(body io.Reader, limit int64) ([]byte, error) {
 		return nil, errors.New("upstream response body exceeds limit")
 	}
 	return raw, nil
+}
+
+type lazyGzip struct {
+	body    io.ReadCloser
+	decoder *gzip.Reader
+}
+
+func (b *lazyGzip) Read(dst []byte) (int, error) {
+	if b.decoder == nil {
+		dec, err := gzip.NewReader(b.body)
+		if err != nil {
+			return 0, err
+		}
+		b.decoder = dec
+	}
+	return b.decoder.Read(dst)
+}
+func (b *lazyGzip) Close() error {
+	if b.decoder != nil {
+		_ = b.decoder.Close()
+	}
+	return b.body.Close()
 }
