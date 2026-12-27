@@ -14,6 +14,7 @@ import (
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/idgen"
+	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
@@ -62,9 +63,25 @@ func (s *Service) terminalGuard(tx *gorm.DB, t *Task) (*taskRun, error) {
 	return r, nil
 }
 
+// Match the creation transaction's lock order: update the Key before the
+// ledger. A hold, journal, artifact or event failure rolls this change back.
+// The task CAS has already selected the sole winner.
+func settleTaskHold(tx *gorm.DB, t *Task, status string, cost decimal.Decimal, reason string) error {
+	if t.WorkflowVersion == 2 && t.HoldAmountUSD.IsPositive() {
+		if err := identity.AddKeyUsageSigned(tx, t.APIKeyID, cost.Sub(t.HoldAmountUSD)); err != nil {
+			return err
+		}
+	}
+	if status == StatusSucceeded {
+		_, err := ledger.SettleHoldExact(tx, t.HoldID, cost, "task", t.TaskID, reason)
+		return err
+	}
+	return ledger.Release(tx, t.HoldID)
+}
+
 // The transition and both original accounting hooks share one transaction.
 // A callback, timeout or previous worker cannot emit a second terminal event.
-func (s *Service) terminalTx(tx *gorm.DB, t *Task, r *taskRun, status, source string, cost decimal.Decimal, result QueryResult) error {
+func (s *Service) terminalTx(tx *gorm.DB, t *Task, r *taskRun, status, source string, result QueryResult) error {
 	if r == nil {
 		return nil
 	}
@@ -80,11 +97,6 @@ func (s *Service) terminalTx(tx *gorm.DB, t *Task, r *taskRun, status, source st
 	}
 	if t.terminalReason != "remote_unknown" && t.terminalReason != "asset_confirmation_pending" {
 		if err := tx.Exec(`UPDATE task_asset_refs SET released_at=clock_timestamp() WHERE task_id=? AND released_at IS NULL`, t.TaskID).Error; err != nil {
-			return err
-		}
-	}
-	if t.HoldAmountUSD.IsPositive() {
-		if err := identity.AddKeyUsageSigned(tx, t.APIKeyID, cost.Sub(t.HoldAmountUSD)); err != nil {
 			return err
 		}
 	}

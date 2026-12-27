@@ -597,8 +597,14 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 				return err
 			}
 		}
-		if run != nil && !identity.ReserveKeyQuota(tx, in.APIKeyID, holdAmount) {
-			return ErrKeyQuotaExceeded
+		if run != nil {
+			reserved, err := identity.ReserveKeyQuotaForOrg(tx, in.OrgID, in.APIKeyID, holdAmount, s.Now())
+			if err != nil {
+				return errUnavailable
+			}
+			if !reserved {
+				return ErrKeyQuotaExceeded
+			}
 		}
 		// 分片感知 hold：org 未分片(n≤1)时与 CreateHold 逐字一致（零回归），分片后按 TaskID 散列打散写热点。
 		h, _, err := ledger.CreateHoldSharded(tx, in.OrgID, ledger.AccountUserCredit, t.TaskID, ledger.HoldInput{
@@ -1591,10 +1597,10 @@ func (s *Service) settleSuccessWithMeta(t *Task, meta string, result QueryResult
 			return nil // CAS 输了：另一个轮询已结算，本事务什么都不做（陷阱 1）
 		}
 		won = true
-		if _, err := ledger.SettleHoldExact(tx, t.HoldID, actual, "task", t.TaskID, ledgerReason); err != nil {
+		if err := settleTaskHold(tx, t, StatusSucceeded, actual, ledgerReason); err != nil {
 			return err
 		}
-		return s.terminalTx(tx, t, r, StatusSucceeded, usageSource, actual, result)
+		return s.terminalTx(tx, t, r, StatusSucceeded, usageSource, result)
 	})
 	if err != nil {
 		t.transitionErr = err
@@ -1667,10 +1673,10 @@ func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, up
 			return nil // CAS 输了
 		}
 		won = true
-		if err := ledger.Release(tx, t.HoldID); err != nil {
+		if err := settleTaskHold(tx, t, targetStatus, decimal.Zero, ""); err != nil {
 			return err
 		}
-		return s.terminalTx(tx, t, r, targetStatus, "", decimal.Zero, result)
+		return s.terminalTx(tx, t, r, targetStatus, "", result)
 	})
 	if err != nil {
 		t.transitionErr = err

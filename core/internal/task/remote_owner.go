@@ -276,10 +276,10 @@ func (s *Service) finishLegacyCreate(t *Task, id, detail string, duplicate bool)
 			if err := requireChange(tx.Where("id=? AND upstream_task_id='' AND status=?", t.ID, StatusQueued).Delete(&Task{})); err != nil {
 				return err
 			}
-			if err := ledger.Release(tx, t.HoldID); err != nil {
+			if err := identity.AddKeyUsageSigned(tx, t.APIKeyID, t.HoldAmountUSD.Neg()); err != nil {
 				return err
 			}
-			return identity.AddKeyUsageSigned(tx, t.APIKeyID, t.HoldAmountUSD.Neg())
+			return ledger.Release(tx, t.HoldID)
 		}); err != nil {
 			return nil, errUnavailable
 		}
