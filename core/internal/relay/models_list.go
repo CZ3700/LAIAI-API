@@ -2,6 +2,7 @@ package relay
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -10,7 +11,6 @@ import (
 // GET /v1/models（OpenAI 兼容必备端点——LangChain/SDK 工具链普遍依赖）。
 // 口径：已定价 且 至少有一个当前密钥分组可见活跃渠道服务 的模型才对外可见。
 func (r *Relay) HandleListModels(c *gin.Context) {
-	rdb := r.DB.WithContext(c.Request.Context()) // 纯读端点绑 ctx（审查 M-6）
 	auth := c.GetHeader("Authorization")
 	if !strings.HasPrefix(auth, "Bearer ") {
 		relayErr(c, http.StatusUnauthorized, "missing api key")
@@ -22,43 +22,24 @@ func (r *Relay) HandleListModels(c *gin.Context) {
 		return
 	}
 
-	var prices []ModelPrice
-	if err := rdb.Order("model").Find(&prices).Error; err != nil {
-		relayErr(c, http.StatusInternalServerError, "model list failed")
-		return
-	}
 	snap, err := r.cachedRouteSnapshot()
-	if err != nil {
-		relayErr(c, http.StatusInternalServerError, "model list failed")
+	if err != nil || r.checkViewAccess(c.Request.Context(), key, snap) != nil {
+		relayErr(c, http.StatusServiceUnavailable, "model list unavailable")
 		return
 	}
-
-	// model → 服务它的首个对当前 Key 分组可见活跃渠道 provider（owned_by 语义）
-	servedBy := func(model string) (string, bool) {
-		if !key.AllowsModel(model) {
-			return "", false
+	served := snap.visibleModels(key)
+	models := make([]string, 0, len(served))
+	for model := range served {
+		if snap.catalog.prices[model] != nil {
+			models = append(models, model)
 		}
-		if cands := snap.eligibleCandidates(key, model, nil, nil, nil); len(cands) > 0 {
-			return cands[0].ch.Provider, true
-		}
-		if key.OrgID != 0 {
-			for _, ch := range snap.byokByOrg[key.OrgID] {
-				if ch.ServesModel(model) {
-					return ch.Provider, true
-				}
-			}
-		}
-		return "", false
 	}
-
-	data := make([]gin.H, 0, len(prices))
-	for _, p := range prices {
-		provider, ok := servedBy(p.Model)
-		if !ok {
-			continue
-		}
+	slices.Sort(models)
+	data := make([]gin.H, 0, len(models))
+	for _, model := range models {
+		provider := served[model]
 		data = append(data, gin.H{
-			"id":       p.Model,
+			"id":       model,
 			"object":   "model",
 			"owned_by": provider,
 		})

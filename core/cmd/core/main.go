@@ -98,6 +98,7 @@ func runCore(log *slog.Logger) (code int) {
 		log.Info("shutting down")
 		closeAll := func() {
 			apiSrv.CloseUsageCoalescer()
+			apiSrv.StopInvalidations()
 			rec.Close()
 		}
 		if err := shutdownCore(srv, jobs, requests, cancelRequests, closeAll, shutdownBudgets); err != nil {
@@ -182,6 +183,7 @@ func runCore(log *slog.Logger) (code int) {
 	apiSrv = srvInst
 	rec.SetLocation(apiSrv.SiteLocation)
 	jobs.goRun(apiSrv.RunClusterHeartbeat)
+	jobs.goRun(apiSrv.RunRouteSync)
 	if cfg.ServesGateway() || cfg.ServesAdmin() {
 		apiSrv.EnableUsageCoalescing(200 * time.Millisecond)
 		if err := apiSrv.WarmCaches(stopCtx); err != nil {

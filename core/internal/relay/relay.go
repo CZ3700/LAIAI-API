@@ -148,6 +148,8 @@ type Relay struct {
 	Forward          *forward.Resolver                       // 数据驱动转发规则解析器（15s）
 	invRedis         *redis.Client                           // 跨实例失效 pub/sub（nil = 单实例 TTL 兜底）
 	invStop          chan struct{}
+	invDone          chan struct{}
+	routeState       routeSyncState
 	aff              affinityStore // Prompt-Cache / 会话粘性路由存储
 }
 
@@ -1236,6 +1238,9 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	inv.ForwardRuleEID, inv.BillingRulePID, inv.UpstreamCostRatio = "", "", decimal.NewFromInt(1)
 
 	// 3. 定价与规则解析（优先按路由预测渠道单模型 billing_rule_id 覆盖 → model_rule_bindings + billing_rules → legacy model_prices）
+	if !r.pinInbound(c, finish) {
+		return chatDone
+	}
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, model)
 	logContentEnabled := binding != nil && binding.EnableLogContent == 1
 	var capturedReqContent, capturedUpstreamReqContent string
@@ -1250,7 +1255,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	var price *ModelPrice
 	if bRule == nil {
 		var perr error
-		price, perr = r.cachedPrice(model)
+		price, perr = r.routePrice(c.Request.Context(), model)
 		if perr != nil {
 			if !last {
 				return chatNextModel // 该模型未定价/不存在 → 降级下一模型
@@ -1364,7 +1369,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	effects := hasManagedEffect(req)
 
 	// 路由快照取一次（8s 缓存），3 次重试复用同一份；exclude 走内存（WS-2 #1 读瓶颈消除）。
-	routeSnap, snapErr := r.cachedRouteSnapshot()
+	routeSnap, snapErr := r.requestRoute(c.Request.Context())
 	breaker := r.newBreakerPicker() // 熔断闸（breaker.go）：open 渠道硬摘除；全被挡则降级放行
 	origReqCtx := c.Request.Context()
 	affKey := computeAffinityKey(sessionID, key.ID, model, req)
@@ -1547,7 +1552,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		if logContentEnabled {
 			capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
 		}
-		allowed, skip := budget.take(origReqCtx, r, wire, upReq)
+		allowed, skip := r.admitAttempt(origReqCtx, key, ch, budget, wire, upReq)
 		if !allowed {
 			if upReq.Body != nil {
 				_ = upReq.Body.Close()

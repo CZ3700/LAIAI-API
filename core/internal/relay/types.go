@@ -23,6 +23,7 @@ var (
 )
 
 type Channel struct {
+	routeView             *routeSnapshot
 	hasSubRelations       bool
 	credentialUnavailable bool
 	inheritedCredential   bool

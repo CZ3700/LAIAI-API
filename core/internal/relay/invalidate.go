@@ -9,7 +9,7 @@ import (
 
 // 跨实例缓存失效（WS-2 多实例一致性）：admin 改价/改渠道/改倍率、或 relay 自动禁用渠道时，
 // 本进程同步失效本地缓存 + 向 Redis 发布一条失效消息；所有 core 实例订阅同一 channel 并失效。
-// TTL 是兜底——即使没配 Redis（单实例）或 Redis 抖动，本地失效仍即时生效、跨实例最多 stale 一个 TTL。
+// PG 版本由事务事件投递，主库每两秒校对。权限收缩在派发前同步校验。
 
 const cacheInvalidateChannel = "laiai:cache:invalidate"
 
@@ -24,14 +24,18 @@ const (
 )
 
 type invMsg struct {
-	Kind string `json:"kind"`
-	Key  string `json:"key"`
+	Kind           string `json:"kind"`
+	Key            string `json:"key,omitempty"`
+	Revision       uint64 `json:"revision,omitempty"`
+	AccessRevision uint64 `json:"access_revision,omitempty"`
 }
 
 // applyInvalidate 只失效本进程缓存（订阅者收到消息时调，绝不再发布——防自激环）。
 func (r *Relay) applyInvalidate(kind, key string) {
+	r.routeState.retryAt.Store(0)
 	switch kind {
 	case KindPrice:
+		r.routeSnap.invalidate()
 		if key == "" {
 			r.prices.invalidateAll()
 		} else {
@@ -56,6 +60,7 @@ func (r *Relay) applyInvalidate(kind, key string) {
 			r.routeSnap.invalidate()
 		}
 	case KindBillingRule:
+		r.routeSnap.invalidate()
 		if r.billingRules != nil {
 			r.billingRules.invalidateAll()
 		}
@@ -97,6 +102,14 @@ func (r *Relay) broadcastInvalidate(kind, key string) {
 	if r.invRedis == nil {
 		return
 	}
+	if r.revisioned() {
+		// PG transaction triggers persist the event. Do not send model or key
+		// material, and never block the configuration request on Redis.
+		return
+	}
+	if kind == KindAPIKey {
+		key = ""
+	}
 	b, _ := json.Marshal(invMsg{Kind: kind, Key: key})
 	if err := r.invRedis.Publish(context.Background(), cacheInvalidateChannel, b).Err(); err != nil {
 		r.Log.Warn("cache invalidate publish failed (TTL fallback)", "kind", kind, "err", err)
@@ -111,21 +124,37 @@ func (r *Relay) SubscribeInvalidations(cli *redis.Client) {
 	}
 	r.invRedis = cli
 	r.invStop = make(chan struct{})
+	r.invDone = make(chan struct{})
+	stop, done := r.invStop, r.invDone
 	r.aff.startAsync(cli)
 	sub := cli.Subscribe(context.Background(), cacheInvalidateChannel)
 	go func() {
-		ch := sub.Channel()
+		defer close(done)
+		defer sub.Close()
+		ch := sub.ChannelWithSubscriptions()
 		for {
 			select {
-			case <-r.invStop:
-				_ = sub.Close()
+			case <-stop:
 				return
 			case m, ok := <-ch:
 				if !ok {
 					return
 				}
+				notice, ok := m.(*redis.Message)
+				if !ok {
+					if _, joined := m.(*redis.Subscription); joined {
+						r.refreshRoute(context.Background())
+					}
+					continue
+				}
 				var msg invMsg
-				if json.Unmarshal([]byte(m.Payload), &msg) != nil {
+				if json.Unmarshal([]byte(notice.Payload), &msg) != nil {
+					continue
+				}
+				if msg.Revision > 0 {
+					if msg.Revision > r.RouteWatermark() {
+						r.refreshRoute(context.Background())
+					}
 					continue
 				}
 				r.applyInvalidate(msg.Kind, msg.Key)
@@ -139,6 +168,7 @@ func (r *Relay) StopInvalidations() {
 	r.aff.stopAsync()
 	if r.invStop != nil {
 		close(r.invStop)
+		<-r.invDone
 		r.invStop = nil
 	}
 }

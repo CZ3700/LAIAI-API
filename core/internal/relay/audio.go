@@ -91,6 +91,9 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	}
 	inv.Model = req.Model
 
+	if !r.pinInbound(c, finish) {
+		return
+	}
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, req.Model)
 	logContentEnabled := binding != nil && binding.EnableLogContent == 1
 	var capturedReqContent, capturedUpstreamReqContent string
@@ -112,7 +115,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		cost, _ = computeAudioRuleCostWithFeatures(binding, bRule, chars, arkFeat, groupRatio, timeMult)
 	} else {
 		var perr error
-		price, perr = r.cachedPrice(req.Model)
+		price, perr = r.routePrice(c.Request.Context(), req.Model)
 		if perr != nil {
 			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", req.Model))
 			return
@@ -384,6 +387,9 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 		return
 	}
 	inv.Model = model
+	if !r.pinInbound(c, finish) {
+		return
+	}
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, model)
 	logContentEnabled := binding != nil && binding.EnableLogContent == 1
 	var capturedReqContent string
@@ -403,7 +409,7 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 		cost, _ = computeAudioRuleCost(binding, bRule, 0, groupRatio, timeMult)
 	} else {
 		var perr error
-		price, perr = r.cachedPrice(model)
+		price, perr = r.routePrice(c.Request.Context(), model)
 		if perr != nil {
 			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", model))
 			return

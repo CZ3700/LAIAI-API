@@ -113,6 +113,9 @@ func (r *Relay) cachedBillingRuleByID(id uint64) *pricing.BillingRule {
 }
 
 func (r *Relay) resolveBillingRuleForChannel(ch *Channel, model string) (*pricing.ModelRuleBinding, *pricing.BillingRule) {
+	if ch != nil && ch.routeView != nil {
+		return ch.routeView.binding(model, ch.ModelBillingRuleID(model))
+	}
 	binding, baseRule := r.cachedBillingRule(model)
 	if ch != nil {
 		if overID := ch.ModelBillingRuleID(model); overID > 0 {
@@ -129,6 +132,9 @@ func (r *Relay) peekHoldBillingRule(ctx context.Context, key *identity.APIKey, m
 		if ch, err := r.PickRoutedChannel(ctx, key, model, 0, nil, nil); err == nil && ch != nil {
 			return r.resolveBillingRuleForChannel(ch, model)
 		}
+	}
+	if s, ok := ctx.Value(routeContextKey{r}).(*routeSnapshot); ok {
+		return s.binding(model, 0)
 	}
 	return r.cachedBillingRule(model)
 }
@@ -153,7 +159,9 @@ func (r *Relay) settleBillingContext(
 		return winBinding, winRule, price, tm
 	}
 	if price == nil {
-		if p, err := r.cachedPrice(model); err == nil {
+		if ch != nil && ch.routeView != nil {
+			price = ch.routeView.catalog.prices[model]
+		} else if p, err := r.cachedPrice(model); err == nil {
 			price = p
 		}
 	}
@@ -176,6 +184,12 @@ func (r *Relay) resolveForwardRuleForChannel(ctx context.Context, ch *Channel, m
 	if ch != nil {
 		q.ModelRule = ch.ModelForwardRuleID(model)
 		q.ChannelRule = ch.DefaultForwardRuleID
+		if ch.routeView != nil {
+			if ch.routeView.catalog.rules == nil && q.ModelRule == 0 && q.ChannelRule == 0 {
+				return nil, nil
+			}
+			return ch.routeView.catalog.rules.Resolve(q)
+		}
 	}
 	fwd, err := r.Forward.ResolveRoute(ctx, r.DB, q)
 	if isMissingRuleTableErr(err) && q.ModelRule == 0 && q.ChannelRule == 0 {
@@ -191,6 +205,12 @@ func (r *Relay) ResolveUpstreamModel(ch *Channel, model string) string {
 			return up
 		}
 	}
+	if ch != nil && ch.routeView != nil {
+		if b := ch.routeView.catalog.bindings[model]; b != nil {
+			return cmp.Or(strings.TrimSpace(b.ModelAlias), model)
+		}
+		return model
+	}
 	if b, _ := r.cachedBillingRule(model); b != nil && strings.TrimSpace(b.ModelAlias) != "" {
 		return strings.TrimSpace(b.ModelAlias)
 	}
@@ -201,6 +221,20 @@ func (r *Relay) ResolveUpstreamModel(ch *Channel, model string) string {
 func (r *Relay) resolveForwardRule(ctx context.Context, model, category, reqPath string) *forward.ResolvedForward {
 	if r.Forward == nil || model == "" {
 		return nil
+	}
+	if snap, ok := ctx.Value(routeContextKey{r}).(*routeSnapshot); ok {
+		if snap.catalog.rules == nil {
+			return nil
+		}
+		upstream := model
+		if b := snap.catalog.bindings[model]; b != nil {
+			upstream = cmp.Or(strings.TrimSpace(b.ModelAlias), model)
+		}
+		fwd, err := snap.catalog.rules.Resolve(forward.RouteRequest{Model: model, UpstreamModel: upstream, Category: category, Path: reqPath})
+		if err != nil {
+			return nil
+		}
+		return fwd
 	}
 	fwd, err := r.Forward.ResolveForModel(ctx, r.DB, model, category, reqPath)
 	if err != nil {

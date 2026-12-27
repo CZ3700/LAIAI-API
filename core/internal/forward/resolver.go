@@ -348,6 +348,7 @@ type cachedBindingEntry struct {
 
 // Resolver 提供防缓存击穿、预解析零热路径反序列化的模型转发规则解析器（零值安全可用）。
 type Resolver struct {
+	strict bool
 	ttl    time.Duration
 	Now    func() time.Time
 	loadMu sync.Mutex // 串行化冷加载/过期刷新，防止并发流量击穿数据库；绝不在持 r.mu 时做 DB I/O
@@ -443,7 +444,9 @@ func (r *Resolver) ensureLoaded(ctx context.Context, db *gorm.DB) error {
 	bMap := make(map[string]cachedBindingEntry, len(bindings))
 	for _, b := range bindings {
 		var ids []uint64
-		_ = json.Unmarshal([]byte(b.ForwardRuleIDs), &ids)
+		if err := json.Unmarshal([]byte(cmp.Or(strings.TrimSpace(b.ForwardRuleIDs), "[]")), &ids); err != nil && r.strict {
+			return errors.New("invalid forward rule binding")
+		}
 		bMap[b.Model] = cachedBindingEntry{
 			ruleIDs:  ids,
 			isActive: b.IsActive == 1,
@@ -454,6 +457,9 @@ func (r *Resolver) ensureLoaded(ctx context.Context, db *gorm.DB) error {
 	rByEID := make(map[string]cachedRuleEntry, len(rules))
 	for _, fr := range rules {
 		trimmed := cmp.Or(strings.TrimSpace(fr.ConfigJSON), "{}")
+		if r.strict && (ValidateConfigJSON(trimmed) != nil || !strings.HasPrefix(trimmed, "{")) {
+			return fmt.Errorf("invalid active forward rule id %d", fr.ID)
+		}
 		var cfg ForwardConfig
 		if json.Unmarshal([]byte(trimmed), &cfg) != nil {
 			continue

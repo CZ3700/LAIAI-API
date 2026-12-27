@@ -130,6 +130,9 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	}
 	inv.Model = model
 
+	if !r.pinInbound(c, finish) {
+		return
+	}
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, model)
 	logContentEnabled := binding != nil && binding.EnableLogContent == 1
 	var capturedReqContent, capturedUpstreamReqContent string
@@ -156,7 +159,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		holdAmount = computeImageRuleHold(binding, bRule, rawMap, int64(n), groupRatio, timeMult)
 	} else {
 		var perr error
-		price, perr = r.cachedPrice(model)
+		price, perr = r.routePrice(c.Request.Context(), model)
 		if perr != nil {
 			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", model))
 			return

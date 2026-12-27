@@ -117,7 +117,10 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		relayErr(c, http.StatusTooManyRequests, "model rate limit exceeded, slow down")
 		return
 	}
-	price, err := r.cachedPrice(model)
+	if !r.pinInbound(c, nil) {
+		return
+	}
+	price, err := r.routePrice(c.Request.Context(), model)
 	if err != nil {
 		relayErr(c, http.StatusBadRequest, "model "+model+" is not available")
 		return
@@ -159,6 +162,10 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 	}
 
 	// 4. 先拨上游（失败则不 upgrade 客户端，直接 HTTP 502——比 upgrade 后再关体验好）
+	if err := r.CheckDispatch(c.Request.Context(), key, ch); err != nil {
+		relayErr(c, 503, "route unavailable")
+		return
+	}
 	upConn, err := r.dialRealtimeUpstream(c.Request.Context(), ch, credential, sess.upstream)
 	if err != nil {
 		r.Log.Warn("realtime upstream dial failed", "channel", ch.ID, "err", err)

@@ -1,0 +1,179 @@
+package relay
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/laiai/laiai-next/core/internal/identity"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+var ErrRouteRevoked = errors.New("routing or permission revision changed")
+
+type routeSyncState struct {
+	mu       sync.Mutex
+	required atomic.Uint64
+	active   atomic.Uint64
+	retryAt  atomic.Int64
+}
+
+func (r *Relay) RouteWatermark() uint64 { return r.routeState.active.Load() }
+
+func (r *Relay) revisioned() bool {
+	return r != nil && r.DB != nil && r.DB.Dialector.Name() == "postgres"
+}
+
+// Advance the lower bound before dropping cached values. Even a loader
+// started on a previous connection must meet this floor to serve a caller.
+func (r *Relay) requireGeneration(g routeGeneration) {
+	if g.Revision <= r.routeState.required.Load() {
+		return
+	}
+	r.routeState.mu.Lock()
+	defer r.routeState.mu.Unlock()
+	if g.Revision <= r.routeState.required.Load() {
+		return
+	}
+	r.routeState.required.Store(g.Revision)
+	r.applyInvalidate(KindAll, "")
+}
+
+func (r *Relay) syncRoute(ctx context.Context) error {
+	if !r.revisioned() {
+		return nil
+	}
+	g, err := readRouteGeneration(r.DB.WithContext(ctx))
+	if err != nil {
+		return err
+	}
+	r.requireGeneration(g)
+	if r.RouteWatermark() >= g.Revision && r.routeSnap != nil && r.routeSnap.ptr.Load() != nil {
+		return nil
+	}
+	_, err = r.cachedRouteSnapshot()
+	return err
+}
+
+// Only primary reads can authorize a dispatch. A valid earlier snapshot is
+// sufficient for a policy-only update, never for a revocation. In-flight
+// operations that already obtained a permit keep their pinned generation.
+func (r *Relay) CheckDispatch(ctx context.Context, key *identity.APIKey, ch *Channel) error {
+	if ch == nil {
+		return ErrRouteUnavailable
+	}
+	return r.checkViewAccess(ctx, key, ch.routeView)
+}
+
+func (r *Relay) checkViewAccess(ctx context.Context, key *identity.APIKey, view *routeSnapshot) error {
+	if ctx.Err() != nil || r == nil || r.DB == nil {
+		return ErrRouteUnavailable
+	}
+	if !r.revisioned() {
+		return nil
+	}
+	g, err := readRouteGeneration(r.DB.WithContext(ctx))
+	if err != nil {
+		return ErrRouteUnavailable
+	}
+	if view == nil || key == nil || key.VerifiedAccessRevision != g.AccessRevision || view.accessRevision != g.AccessRevision || key.ExpiresAt != nil && !r.Now().Before(*key.ExpiresAt) {
+		r.requireGeneration(g)
+		if r.keyAuth != nil {
+			r.keyAuth.invalidateAll()
+		}
+		return ErrRouteRevoked
+	}
+	return nil
+}
+
+func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Channel, budget *retryBudget, wire *wireWriter, req *http.Request) (bool, bool) {
+	if err := r.CheckDispatch(ctx, key, ch); err != nil {
+		budget.status = http.StatusServiceUnavailable
+		budget.again = false
+		return false, false
+	}
+	return budget.take(ctx, r, wire, req)
+}
+
+// Publish the newest watermark in a locked batch. A crash after publication
+// and before COMMIT is harmless: receivers coalesce duplicate generations.
+// SKIP LOCKED allows independent processes to drain disjoint pending batches.
+func (r *Relay) publishRevisions(ctx context.Context) error {
+	if r.invRedis == nil || !r.revisioned() {
+		return nil
+	}
+	return r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var batch []routeGeneration
+		if err := tx.Table("route_revisions").Select("revision,access_revision").Where("published_at IS NULL").Order("revision").Limit(512).Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).Find(&batch).Error; err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+		high := batch[len(batch)-1]
+		msg, _ := json.Marshal(invMsg{Kind: KindAll, Revision: high.Revision, AccessRevision: high.AccessRevision})
+		if err := r.invRedis.Publish(ctx, cacheInvalidateChannel, msg).Err(); err != nil {
+			return err
+		}
+		ids := make([]uint64, len(batch))
+		for i, g := range batch {
+			ids[i] = g.Revision
+		}
+		return tx.Table("route_revisions").Where("revision IN ?", ids).Update("published_at", gorm.Expr("clock_timestamp()")).Error
+	})
+}
+
+func (r *Relay) refreshRoute(ctx context.Context) {
+	if !r.revisioned() {
+		return
+	}
+	bounded, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	if err := r.syncRoute(bounded); err != nil && ctx.Err() == nil && r.Log != nil {
+		r.Log.Warn("route revision refresh unavailable", "revision", r.RouteWatermark())
+	}
+}
+
+// RunRouteSync runs in each data-plane process, including single-node PG
+// without Redis. Pubsub is an acceleration hint, never a source of truth.
+func (r *Relay) RunRouteSync(ctx context.Context) {
+	if !r.revisioned() {
+		return
+	}
+	r.refreshRoute(ctx)
+	compare := time.NewTicker(2 * time.Second)
+	defer compare.Stop()
+	var out <-chan time.Time
+	if r.invRedis != nil {
+		t := time.NewTicker(200 * time.Millisecond)
+		defer t.Stop()
+		out = t.C
+	}
+	var nextPublish time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-compare.C:
+			r.refreshRoute(ctx)
+		case now := <-out:
+			if now.Before(nextPublish) {
+				continue
+			}
+			bounded, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
+			err := r.publishRevisions(bounded)
+			cancel()
+			if err != nil {
+				nextPublish = now.Add(time.Second)
+				if ctx.Err() == nil && r.Log != nil {
+					r.Log.Warn("route outbox delivery deferred")
+				}
+			}
+		}
+	}
+}

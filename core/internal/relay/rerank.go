@@ -121,6 +121,9 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 	}
 	inv.Model = req.Model
 
+	if !r.pinInbound(c, finish) {
+		return
+	}
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, req.Model)
 	logContentEnabled := binding != nil && binding.EnableLogContent == 1
 	var capturedReqContent, capturedUpstreamReqContent string
@@ -141,7 +144,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		holdAmount = computeInputTokenRuleHold(binding, bRule, estIn, groupRatio, timeMult)
 	} else {
 		var perr error
-		price, perr = r.cachedPrice(req.Model)
+		price, perr = r.routePrice(c.Request.Context(), req.Model)
 		if perr != nil {
 			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", req.Model))
 			return

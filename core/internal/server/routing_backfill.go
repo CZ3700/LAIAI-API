@@ -1036,3 +1036,14 @@ func cloneStringUintMap(in map[string]uint64) map[string]uint64 {
 	}
 	return maps.Clone(in)
 }
+
+func (s *Server) RunRouteSync(ctx context.Context) {
+	if s != nil && s.relay != nil {
+		s.relay.RunRouteSync(ctx)
+	}
+}
+func (s *Server) StopInvalidations() {
+	if s != nil && s.relay != nil {
+		s.relay.StopInvalidations()
+	}
+}

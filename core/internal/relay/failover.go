@@ -51,8 +51,8 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 	budget.start(ctx, total, r.dispatchLimit)
 	effects := o.modality != "embeddings" && o.modality != "rerank"
 
-	snap, snapErr := r.cachedRouteSnapshot() // 取一次预编译路由快照，maxAttempts 次重试复用（WS-2）
-	breaker := r.newBreakerPicker()          // 熔断闸（breaker.go）：与 chat 主循环同款
+	snap, snapErr := r.requestRoute(c.Request.Context()) // 取一次预编译路由快照，maxAttempts 次重试复用（WS-2）
+	breaker := r.newBreakerPicker()                      // 熔断闸（breaker.go）：与 chat 主循环同款
 	cursor := newRouteCursor(r, o.key, snap, o.model, exclude, failedSubs, o.policy, nil, 0)
 	// Admission skips are bounded by unique candidates, independent of the
 	// transport retry budget. Reselect only from this frozen request view.
@@ -114,7 +114,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			relayErr(c, http.StatusInternalServerError, "upstream request build failed")
 			return nil, nil, true
 		}
-		if allowed, skip := budget.take(ctx, r, wire, upReq); !allowed {
+		if allowed, skip := r.admitAttempt(ctx, o.key, ch, &budget, wire, upReq); !allowed {
 			if upReq.Body != nil {
 				_ = upReq.Body.Close()
 			}

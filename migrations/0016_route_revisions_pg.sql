@@ -48,7 +48,7 @@ $route$;
 CREATE OR REPLACE TRIGGER gateway_route_channels AFTER INSERT OR DELETE OR UPDATE OF
     provider,base_url,credential_enc,owner_org_id,status,models,model_mapping,config_json,
     default_forward_rule_id,user_groups_csv,exclude_user_groups_csv,proxy,param_override,
-    header_override,credential_mode,converter,upstream_path ON channels
+    header_override,credential_mode,converter,upstream_path,preset_id,raw_provider_type ON channels
     FOR EACH ROW EXECUTE FUNCTION laiai_route_changed('access');
 CREATE OR REPLACE TRIGGER gateway_route_policy AFTER UPDATE OF priority,weight,
     upstream_cost_ratio,strict_response,max_concurrent_tasks ON channels
@@ -61,7 +61,8 @@ CREATE OR REPLACE TRIGGER gateway_route_credentials AFTER INSERT OR DELETE OR UP
     FOR EACH ROW EXECUTE FUNCTION laiai_route_changed('access');
 CREATE OR REPLACE TRIGGER gateway_route_keys AFTER DELETE OR UPDATE OF
     key_hash,status,org_id,user_id,group_name,expires_at,model_limits,allow_ips,scopes,
-    policy_version,route_policy,rpm_limit,quota_limit ON api_keys
+    policy_version,route_policy,rps_limit,rpm_limit,tpm_limit,high_availability,
+    quota_limit,daily_quota_limit,weekly_quota_limit,monthly_quota_limit ON api_keys
     FOR EACH ROW EXECUTE FUNCTION laiai_route_changed('access');
 CREATE OR REPLACE TRIGGER gateway_route_users AFTER DELETE OR UPDATE OF status ON users
     FOR EACH ROW EXECUTE FUNCTION laiai_route_changed('access');
@@ -85,6 +86,8 @@ CREATE OR REPLACE TRIGGER gateway_route_rules AFTER INSERT OR DELETE OR UPDATE O
 CREATE OR REPLACE TRIGGER gateway_route_bindings AFTER INSERT OR DELETE OR UPDATE OF
     model,model_alias,is_active,forward_rule_ids,billing_rule_id,enable_log_content ON model_rule_bindings
     FOR EACH ROW EXECUTE FUNCTION laiai_route_changed('access');
+CREATE OR REPLACE TRIGGER gateway_route_model_ratios AFTER INSERT OR DELETE OR UPDATE ON model_group_ratios
+    FOR EACH ROW EXECUTE FUNCTION laiai_route_changed('config');
 CREATE OR REPLACE TRIGGER gateway_route_prices AFTER INSERT OR DELETE OR UPDATE ON model_prices
     FOR EACH ROW EXECUTE FUNCTION laiai_route_changed('config');
 CREATE OR REPLACE TRIGGER gateway_route_billing AFTER INSERT OR DELETE OR UPDATE ON billing_rules

@@ -30,16 +30,17 @@ var (
 )
 
 type APIKey struct {
-	ID        uint64     `gorm:"primaryKey"`
-	OrgID     uint64     `gorm:"column:org_id"`
-	UserID    *uint64    `gorm:"column:user_id"`
-	Name      string     `gorm:"column:name"`
-	Prefix    string     `gorm:"column:prefix"`
-	KID       string     `gorm:"column:kid"`
-	KeyHash   string     `gorm:"column:key_hash"`
-	Scopes    string     `gorm:"column:scopes"`
-	Status    int8       `gorm:"column:status"`
-	ExpiresAt *time.Time `gorm:"column:expires_at"`
+	VerifiedAccessRevision uint64     `gorm:"-" json:"-"`
+	ID                     uint64     `gorm:"primaryKey"`
+	OrgID                  uint64     `gorm:"column:org_id"`
+	UserID                 *uint64    `gorm:"column:user_id"`
+	Name                   string     `gorm:"column:name"`
+	Prefix                 string     `gorm:"column:prefix"`
+	KID                    string     `gorm:"column:kid"`
+	KeyHash                string     `gorm:"column:key_hash"`
+	Scopes                 string     `gorm:"column:scopes"`
+	Status                 int8       `gorm:"column:status"`
+	ExpiresAt              *time.Time `gorm:"column:expires_at"`
 	// 精细管控与周期限额（对标 tkeapi ApiToken）
 	QuotaLimit        decimal.Decimal `gorm:"column:quota_limit"` // 累计消费上限 USD，<=0=无限
 	UsedAmount        decimal.Decimal `gorm:"column:used_amount"` // 已消费 USD
@@ -343,10 +344,11 @@ func issueKeyTx(tx *gorm.DB, in IssueKeyInput) (string, *APIKey, error) {
 }
 
 type verifyJoinedRow struct {
-	APIKey     `gorm:"embedded"`
-	OrgStatus  *int8   `gorm:"column:org_status"`
-	UserStatus *int8   `gorm:"column:user_status"`
-	MemberID   *uint64 `gorm:"column:member_id"`
+	GrantRevision uint64 `gorm:"column:grant_revision"`
+	APIKey        `gorm:"embedded"`
+	OrgStatus     *int8   `gorm:"column:org_status"`
+	UserStatus    *int8   `gorm:"column:user_status"`
+	MemberID      *uint64 `gorm:"column:member_id"`
 }
 
 func isMissingVerifyJoinTableErr(err error) bool {
@@ -368,8 +370,15 @@ func VerifyKey(db *gorm.DB, plaintext string, now time.Time) (*APIKey, error) {
 	keyHash := KeyHash(plaintext)
 
 	var joined verifyJoinedRow
+	// Select the primary permission epoch in the same MVCC statement as
+	// the identity. A separate later read could attach a newer grant to
+	// an already revoked cached key.
+	grant := "0"
+	if db.Dialector.Name() == "postgres" {
+		grant = "(SELECT access_revision FROM route_generation WHERE singleton=1)"
+	}
 	tx := db.Raw(
-		`SELECT k.*, o.status AS org_status, u.status AS user_status, m.id AS member_id
+		`SELECT k.*, `+grant+` AS grant_revision,o.status AS org_status, u.status AS user_status, m.id AS member_id
 		 FROM api_keys k
 		 LEFT JOIN organizations o ON o.id = k.org_id
 		 LEFT JOIN users u ON u.id = k.user_id
@@ -378,7 +387,7 @@ func VerifyKey(db *gorm.DB, plaintext string, now time.Time) (*APIKey, error) {
 		 LIMIT 1`,
 		keyHash,
 	).Scan(&joined)
-	if tx.Error != nil && isMissingVerifyJoinTableErr(tx.Error) {
+	if tx.Error != nil && db.Dialector.Name() != "postgres" && isMissingVerifyJoinTableErr(tx.Error) {
 		return verifyKeyFallback(db, keyHash, now)
 	}
 	if tx.Error != nil {
@@ -388,6 +397,7 @@ func VerifyKey(db *gorm.DB, plaintext string, now time.Time) (*APIKey, error) {
 		return nil, ErrKeyInvalid
 	}
 	k := &joined.APIKey
+	k.VerifiedAccessRevision = joined.GrantRevision
 	if k.Status != StatusActive {
 		return nil, ErrKeyRevoked
 	}

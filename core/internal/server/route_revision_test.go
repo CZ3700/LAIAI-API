@@ -1,20 +1,26 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/laiai/laiai-next/core/internal/forward"
-	"github.com/laiai/laiai-next/core/internal/migrate"
-	"github.com/laiai/laiai-next/core/internal/pricing"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/laiai/laiai-next/core/internal/forward"
+	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/migrate"
+	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"github.com/laiai/laiai-next/core/internal/server/v1compat"
+	"gorm.io/gorm"
 )
 
 func TestR01ConfigReadOnly(t *testing.T) {
@@ -229,5 +235,144 @@ func TestR01RuleReferences(t *testing.T) {
 	}
 	if db.First(&b, "model=?", "public").Error != nil || b.IsActive != 0 || db.First(&ch, id).Error != nil || ch.Status == 1 || db.Where("channel_id=?", id).Take(&cm).Error != nil || cm.Enabled == 1 {
 		t.Error("incomplete dependency disable")
+	}
+}
+
+func TestR01SnapshotSwap(t *testing.T) {
+	db := openIsolatedPGTestDB(t)
+	if _, err := migrate.Up(db, os.DirFS(filepath.Join("..", "..", "..", "migrations"))); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	kr := testKeyring(t)
+	enc, err := kr.Encrypt("snapshot-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := relay.Channel{Name: "a", Provider: "openai", BaseURL: "https://a.invalid", CredentialEnc: enc, Models: "public", Status: 1, Weight: 1, UserGroupsCSV: "default"}
+	cfg := func(tag string) string {
+		return fmt.Sprintf(`{"path_rewrite":{"old":"/v1/chat/completions","new":"/%s/{model}"}}`, tag)
+	}
+	rule := forward.ForwardRule{ID: 1, EID: "17001", Name: "rule_a", Category: "聊天", ConfigJSON: cfg("a"), IsActive: 1}
+	b := pricing.ModelRuleBinding{Model: "public", ModelAlias: "a", IsActive: 1, IsListed: 1, ForwardRuleIDs: "[1]"}
+	for _, row := range []any{&ch, &rule, &b} {
+		if err := db.Create(row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := relay.New(db, kr, nil, slog.Default())
+	key := &identity.APIKey{OrgID: 77, GroupName: "default"}
+	generation := func() uint64 {
+		var rev uint64
+		if err := db.Table("route_generation").Select("revision").Scan(&rev).Error; err != nil {
+			t.Fatal(err)
+		}
+		return rev
+	}
+	start := generation()
+	before, err := r.PinRoute(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify := func(ctx context.Context, want string) error {
+		got, err := r.PickRoutedChannel(ctx, key, "public", 0, nil, nil)
+		if err != nil {
+			return err
+		}
+		fwd, err := r.ResolveChannelRule(ctx, got, "public", "聊天", "/v1/chat/completions")
+		if err != nil {
+			return err
+		}
+		if fwd == nil || r.ResolveUpstreamModel(got, "public") != want || got.BaseURL != "https://"+want+".invalid" || fwd.UpstreamPath != "/"+want+"/"+want || got.RouteRevision() == 0 {
+			return fmt.Errorf("mixed route want %s revision %d", want, got.RouteRevision())
+		}
+		return nil
+	}
+	if err := verify(before, "a"); err != nil {
+		t.Fatal(err)
+	}
+	update := func(tag string, abort bool) error {
+		return db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Model(&relay.Channel{}).Where("id=?", ch.ID).Update("base_url", "https://"+tag+".invalid").Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&pricing.ModelRuleBinding{}).Where("model=?", "public").Update("model_alias", tag).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&forward.ForwardRule{}).Where("id=?", rule.ID).Update("config_json", cfg(tag)).Error; err != nil {
+				return err
+			}
+			if abort {
+				return errors.New("abort")
+			}
+			return nil
+		})
+	}
+	if err := update("b", true); err == nil || generation() != start {
+		t.Fatal("rolled-back revision published")
+	}
+	var wg sync.WaitGroup
+	begin := make(chan struct{})
+	ready := make(chan struct{}, 1000)
+	result := make(chan error, 1000)
+	for i := range 1000 {
+		wg.Go(func() {
+			view := before
+			want := "a"
+			ready <- struct{}{}
+			<-begin
+			if i%2 == 1 {
+				next, err := r.PinRoute(ctx)
+				if err != nil {
+					result <- err
+					return
+				}
+				view = next
+				want = "b"
+			}
+			result <- verify(view, want)
+		})
+	}
+	for range 1000 {
+		<-ready
+	}
+	if err := update("b", false); err != nil {
+		close(begin)
+		wg.Wait()
+		t.Fatal(err)
+	}
+	r.InvalidateCache(relay.KindAll, "")
+	close(begin)
+	wg.Wait()
+	close(result)
+	for err := range result {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	bver := generation()
+	if bver <= start {
+		t.Fatal("revision did not advance")
+	}
+	if err := db.Model(&forward.ForwardRule{}).Where("id=?", rule.ID).Update("config_json", "{bad").Error; err != nil {
+		t.Fatal(err)
+	}
+	r.InvalidateCache(relay.KindAll, "")
+	if _, err := r.PinRoute(ctx); err == nil {
+		t.Fatal("invalid rule compiled")
+	}
+	if err := verify(before, "a"); err != nil {
+		t.Fatalf("previously pinned view changed: %v", err)
+	}
+	if err := update("a", false); err != nil {
+		t.Fatal(err)
+	}
+	r.InvalidateCache(relay.KindAll, "")
+	view, err := r.PinRoute(ctx)
+	if err != nil || generation() <= bver {
+		t.Fatalf("republish %v", err)
+	}
+	if err := verify(view, "a"); err != nil {
+		t.Fatal(err)
 	}
 }

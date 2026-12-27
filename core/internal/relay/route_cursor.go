@@ -26,7 +26,7 @@ type routeCursor struct {
 
 func newRouteCursor(r *Relay, key *identity.APIKey, s *routeSnapshot, model string, parents, targets map[uint64]bool, policy string, pref *providerPref, sticky uint64) *routeCursor {
 	cursor := &routeCursor{relay: r, model: model, policy: policy, pref: pref, sticky: sticky, parents: parents, targets: targets}
-	if s == nil || key == nil || !key.AllowsModel(model) {
+	if s == nil || key == nil || !key.AllowsModel(model) || s.catalog.disabled[model] {
 		return cursor
 	}
 	if cursor.parents == nil {

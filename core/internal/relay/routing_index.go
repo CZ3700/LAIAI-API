@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/laiai/laiai-next/core/internal/crypto"
 	"github.com/laiai/laiai-next/core/internal/identity"
@@ -80,16 +81,18 @@ type routedCandidate struct {
 }
 
 type routeSnapshot struct {
-	channels        []Channel
-	autoDisabledIDs []uint64
-	byGroupModel    map[routeGroupModelKey][]*routedCandidate
-	autoByModel     map[string][]*routedCandidate
-	byokByOrg       map[uint64][]*Channel
-	explicitGroups  map[string]bool
-	groupsByName    map[string]GroupMeta
-	grantsByOrg     map[uint64]map[string]bool
-	orgGroups       map[uint64]string
-	excludeByCh     map[uint64]map[string]bool
+	revision, accessRevision uint64
+	catalog                  routeCatalog
+	channels                 []Channel
+	autoDisabledIDs          []uint64
+	byGroupModel             map[routeGroupModelKey][]*routedCandidate
+	autoByModel              map[string][]*routedCandidate
+	byokByOrg                map[uint64][]*Channel
+	explicitGroups           map[string]bool
+	groupsByName             map[string]GroupMeta
+	grantsByOrg              map[uint64]map[string]bool
+	orgGroups                map[uint64]string
+	excludeByCh              map[uint64]map[string]bool
 }
 
 func mapCompatProviderToRelay(p string) string {
@@ -145,27 +148,49 @@ func isIgnorableSchemaErr(err error) bool {
 }
 
 func (r *Relay) cachedRouteSnapshot() (*routeSnapshot, error) {
-	if r.routeSnap == nil {
-		snap, err := loadRouteSnapshotWithKeyring(r.DB, r.Keyring)
-		if err == nil && snap != nil {
-			r.syncAutoDisabled(snap.autoDisabledIDs)
+	snap, err := r.routeSnap.getOrLoad(func() (*routeSnapshot, error) {
+		if r.revisioned() && time.Now().UnixNano() < r.routeState.retryAt.Load() {
+			return nil, ErrRouteUnavailable
 		}
-		return snap, err
-	}
-	return r.routeSnap.getOrLoad(func() (*routeSnapshot, error) {
-		snap, err := loadRouteSnapshotWithKeyring(r.DB, r.Keyring)
-		if err == nil && snap != nil {
-			r.syncAutoDisabled(snap.autoDisabledIDs)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		next, err := loadRouteSnapshotWithKeyring(r.DB.WithContext(ctx), r.Keyring)
+		if err != nil {
+			if r.revisioned() {
+				r.routeState.retryAt.Store(time.Now().Add(150 * time.Millisecond).UnixNano())
+			}
+			return nil, err
 		}
-		return snap, err
+		if next.revision < r.routeState.required.Load() {
+			return nil, ErrRouteUnavailable
+		}
+		if next.revision == 0 {
+			r.syncAutoDisabled(next.autoDisabledIDs)
+		}
+		return next, nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	if snap.revision < r.routeState.required.Load() {
+		return nil, ErrRouteUnavailable
+	}
+	if snap.revision > r.routeState.active.Load() {
+		r.routeState.mu.Lock()
+		if snap.revision > r.routeState.active.Load() && snap.revision >= r.routeState.required.Load() {
+			r.syncAutoDisabled(snap.autoDisabledIDs)
+			r.routeState.active.Store(snap.revision)
+		}
+		r.routeState.mu.Unlock()
+	}
+	return snap, nil
 }
 
 func loadRouteSnapshot(db *gorm.DB) (*routeSnapshot, error) {
 	return loadRouteSnapshotWithKeyring(db, nil)
 }
 
-func loadRouteSnapshotWithKeyring(db *gorm.DB, kr *crypto.Keyring) (*routeSnapshot, error) {
+func loadRouteIndex(db *gorm.DB, kr *crypto.Keyring) (*routeSnapshot, error) {
 	var allChs []Channel
 	if err := db.Where("status IN (1, 2)").Order("priority DESC, id ASC").Find(&allChs).Error; err != nil {
 		return nil, err
@@ -752,7 +777,7 @@ func (s *routeSnapshot) eligibleCandidates(
 	exclude, failedSubs map[uint64]bool,
 	pref *providerPref,
 ) []*routedCandidate {
-	if key == nil || !key.AllowsModel(model) {
+	if key == nil || !key.AllowsModel(model) || s.catalog.disabled[model] {
 		return nil
 	}
 	reqGroup := strings.TrimSpace(key.GroupName)
@@ -833,7 +858,7 @@ func (r *Relay) PickRoutedChannel(
 	attempt int,
 	exclude, failedSubs map[uint64]bool,
 ) (*Channel, error) {
-	snap, err := r.cachedRouteSnapshot()
+	snap, err := r.requestRoute(ctx)
 	if err != nil {
 		return nil, err
 	}

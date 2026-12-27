@@ -1,0 +1,226 @@
+package relay
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/crypto"
+	"github.com/laiai/laiai-next/core/internal/forward"
+	"github.com/laiai/laiai-next/core/internal/invocation"
+	"github.com/laiai/laiai-next/core/internal/pricing"
+	"gorm.io/gorm"
+)
+
+// A snapshot contains routing metadata only. It never holds identities,
+// request/response bodies, prompts, tool results or generated assets.
+type routeCatalog struct {
+	rules    *forward.Snapshot
+	bindings map[string]*pricing.ModelRuleBinding
+	disabled map[string]bool
+	billing  map[uint64]*pricing.BillingRule
+	prices   map[string]*ModelPrice
+}
+
+type routeGeneration struct{ Revision, AccessRevision uint64 }
+
+var ErrRouteUnavailable = errors.New("route generation unavailable")
+
+func readRouteGeneration(db *gorm.DB) (routeGeneration, error) {
+	if db.Dialector.Name() != "postgres" {
+		return routeGeneration{}, nil
+	}
+	var g routeGeneration
+	if err := db.Table("route_generation").Where("singleton=1").Take(&g).Error; err != nil {
+		return g, err
+	}
+	if g.Revision == 0 || g.AccessRevision == 0 || g.AccessRevision > g.Revision {
+		return g, ErrRouteUnavailable
+	}
+	return g, nil
+}
+
+// PostgreSQL must have all migrations. Minimal SQLite fixtures may lack
+// rule tables. Do not try a legacy schema fallback inside an aborted PG tx.
+func optionalRouteTable(tx *gorm.DB, table string) bool {
+	return tx.Dialector.Name() == "postgres" || tx.Migrator().HasTable(table)
+}
+
+func loadRouteSnapshotWithKeyring(db *gorm.DB, kr *crypto.Keyring) (*routeSnapshot, error) {
+	var next *routeSnapshot
+	opts := &sql.TxOptions{}
+	if db.Dialector.Name() == "postgres" {
+		opts.Isolation = sql.LevelRepeatableRead
+		opts.ReadOnly = true
+	}
+	err := db.Transaction(func(tx *gorm.DB) error {
+		gen, err := readRouteGeneration(tx)
+		if err != nil {
+			return err
+		}
+		next, err = loadRouteIndex(tx, kr)
+		if err != nil {
+			return err
+		}
+		next.revision = gen.Revision
+		next.accessRevision = gen.AccessRevision
+		if err := next.loadCatalog(tx); err != nil {
+			return err
+		}
+		for i := range next.channels {
+			next.channels[i].routeView = next
+		}
+		return nil
+	}, opts)
+	if err != nil {
+		return nil, err
+	}
+	return next, nil
+}
+
+func (s *routeSnapshot) loadCatalog(tx *gorm.DB) error {
+	cat := &s.catalog
+	if optionalRouteTable(tx, "model_rule_bindings") {
+		var bindings []pricing.ModelRuleBinding
+		if err := tx.Find(&bindings).Error; err != nil {
+			return err
+		}
+		cat.bindings = make(map[string]*pricing.ModelRuleBinding, len(bindings))
+		cat.disabled = map[string]bool{}
+		for i := range bindings {
+			b := &bindings[i]
+			if b.IsActive == 1 {
+				cat.bindings[b.Model] = b
+			} else {
+				cat.disabled[b.Model] = true
+			}
+		}
+		if optionalRouteTable(tx, "forward_rules") {
+			rules, err := forward.LoadSnapshot(tx.Statement.Context, tx)
+			if err != nil {
+				return err
+			}
+			cat.rules = rules
+		}
+	}
+	if optionalRouteTable(tx, "billing_rules") {
+		var rows []pricing.BillingRule
+		if err := tx.Where("is_active=1").Find(&rows).Error; err != nil {
+			return err
+		}
+		cat.billing = make(map[uint64]*pricing.BillingRule, len(rows))
+		for i := range rows {
+			cat.billing[rows[i].ID] = &rows[i]
+		}
+	}
+	if optionalRouteTable(tx, "model_prices") {
+		var rows []ModelPrice
+		if err := tx.Find(&rows).Error; err != nil {
+			return err
+		}
+		cat.prices = make(map[string]*ModelPrice, len(rows))
+		for i := range rows {
+			cat.prices[rows[i].Model] = &rows[i]
+		}
+	}
+	// A disabled/removed direct preset cannot fall back to its old copied key.
+	var presets []uint64
+	for _, ch := range s.channels {
+		if ch.PresetID != 0 && ch.RawProviderType != "high_availability_group" {
+			presets = append(presets, ch.PresetID)
+		}
+	}
+	if len(presets) > 0 && optionalRouteTable(tx, "channel_configs") {
+		var active []uint64
+		if err := tx.Table("channel_configs").Where("id IN ? AND status=1", presets).Pluck("id", &active).Error; err != nil {
+			return err
+		}
+		live := map[uint64]bool{}
+		for _, id := range active {
+			live[id] = true
+		}
+		for i := range s.channels {
+			ch := &s.channels[i]
+			if ch.PresetID != 0 && ch.RawProviderType != "high_availability_group" && !live[ch.PresetID] {
+				ch.credentialUnavailable = true
+			}
+		}
+	}
+	return nil
+}
+
+type routeContextKey struct{ relay *Relay }
+
+// PinRoute retains a successful immutable snapshot across model fallback,
+// hold estimation, dispatch and settlement. Authorization is still rechecked
+// when obtaining a new dispatch permit.
+func (r *Relay) PinRoute(ctx context.Context) (context.Context, error) {
+	if err := ctx.Err(); err != nil {
+		return ctx, err
+	}
+	if ctx.Value(routeContextKey{r}) != nil {
+		return ctx, nil
+	}
+	s, err := r.cachedRouteSnapshot()
+	if err != nil {
+		return ctx, err
+	}
+	return context.WithValue(ctx, routeContextKey{r}, s), nil
+}
+
+func (r *Relay) requestRoute(ctx context.Context) (*routeSnapshot, error) {
+	if s, ok := ctx.Value(routeContextKey{r}).(*routeSnapshot); ok {
+		return s, nil
+	}
+	return r.cachedRouteSnapshot()
+}
+
+func (r *Relay) pinInbound(c *gin.Context, finish func(string, int, string)) bool {
+	ctx, err := r.PinRoute(c.Request.Context())
+	if err != nil {
+		if finish != nil {
+			finish(invocation.StatusUpstreamError, http.StatusServiceUnavailable, "route unavailable")
+		}
+		relayErr(c, http.StatusServiceUnavailable, "route unavailable")
+		return false
+	}
+	c.Request = c.Request.WithContext(ctx)
+	return true
+}
+func (ch *Channel) RouteRevision() uint64 {
+	if ch == nil || ch.routeView == nil {
+		return 0
+	}
+	return ch.routeView.revision
+}
+func (r *Relay) routePrice(ctx context.Context, model string) (*ModelPrice, error) {
+	if s, ok := ctx.Value(routeContextKey{r}).(*routeSnapshot); ok && s.catalog.prices != nil {
+		if price, ok := s.catalog.prices[model]; ok {
+			return price, nil
+		}
+		return nil, ErrModelNotPriced
+	}
+	return r.cachedPrice(model)
+}
+
+func (s *routeSnapshot) binding(model string, override uint64) (*pricing.ModelRuleBinding, *pricing.BillingRule) {
+	b := s.catalog.bindings[strings.TrimSpace(model)]
+	if override > 0 {
+		if over := s.catalog.billing[override]; over != nil {
+			return b, over
+		}
+	}
+	if b == nil {
+		return nil, nil
+	}
+	return b, s.catalog.billing[b.BillingRuleID]
+}
+
+// ResolveChannelRule exposes the pinned forwarding decision to other
+// dispatchers. Route lookup never opens a second transaction for this channel.
+func (r *Relay) ResolveChannelRule(ctx context.Context, ch *Channel, model, category, path string) (*forward.ResolvedForward, error) {
+	return r.resolveForwardRuleForChannel(ctx, ch, model, category, path)
+}
