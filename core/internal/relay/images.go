@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -80,7 +79,7 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
+	body, err := readResponseBody(c.Request.Body, maxRequestBodySize)
 	if err != nil {
 		relayErr(c, http.StatusBadRequest, "cannot read request body")
 		return
@@ -88,6 +87,12 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	var rawMap map[string]any
 	if err := json.Unmarshal(body, &rawMap); err != nil || rawMap == nil {
 		relayErr(c, http.StatusBadRequest, "model and prompt are required")
+		return
+	}
+	inputEncoding, validReferences := imageInputEncoding(rawMap)
+	n, validCount := requestedImageCount(rawMap)
+	if !validReferences || !validCount {
+		relayErr(c, http.StatusBadRequest, "invalid image reference or count")
 		return
 	}
 	allowPrivate := AllowPrivateFromDB(r.DB)
@@ -123,15 +128,6 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	if model == "" || (prompt == "" && !layerDecomp && !hasInputPromptOrMsg && !(isToolsSync && hasImgRef)) {
 		relayErr(c, http.StatusBadRequest, "model and prompt are required")
 		return
-	}
-	n := numFromAny(rawMap["n"])
-	if n <= 0 {
-		if seqOpts, ok := rawMap["sequential_image_generation_options"].(map[string]any); ok {
-			n = numFromAny(seqOpts["max_images"])
-		}
-	}
-	if n <= 0 {
-		n = 1
 	}
 	respFormat := strFromMap(rawMap, "response_format")
 
@@ -267,6 +263,10 @@ func (r *Relay) HandleImages(c *gin.Context) {
 				}
 				upBody = buildGPTImageBody(upModel, rawMap, upBody)
 			case "gemini_image":
+				// The legacy Gemini image encoder only supports inline Data URIs.
+				if rawMap["contents"] == nil && ((inputEncoding != "" && inputEncoding != "json-inline") || rawMap["mask"] != nil) {
+					return nil, errImagesUnsupported
+				}
 				upBody = buildGeminiImageBody(rawMap, upBody, n)
 				if strings.HasSuffix(reqFwd.UpstreamPath, "/interactions") {
 					fCopy := *reqFwd
@@ -278,6 +278,11 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		var upReq *http.Request
 		var err error
 		if channelAdapterFamily(ch) == "replicate" { // Replicate 方言：prediction 协议（replicate.go）
+			if rawMap["prediction_id"] != nil {
+				// A caller-supplied ID is not proof of ownership. Only the prediction
+				// returned for this invocation can be resumed by the poller.
+				return nil, errImagesUnsupported
+			}
 			upReq, err = buildReplicateImagesRequest(ctx, ch, credential, upBody, upModel)
 		} else {
 			upReq, err = buildForwardModeRequest(ctx, ch, reqFwd, reqCred, "application/json", upBody, func() (*http.Request, error) {
@@ -325,11 +330,11 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	// Replicate 方言收尾：prediction → OpenAI images 形态（超窗轮询兜底 + b64 保真下载）。
 	// 失败 = 上游错误：释放 hold 不收费（图像按张计费，失败 = 0 张，绝不按请求张数收）。
 	if channelAdapterFamily(ch) == "replicate" {
-		fixed, ferr := replicateFinalizeImages(c.Request.Context(), r.clientFor(ch), r.guardedMediaClient(false),
+		fixed, ferr := replicateFinalizeImages(resp.Request.Context(), r.clientFor(ch), r.guardedMediaClient(false),
 			strings.TrimRight(ch.BaseURL, "/"), upCred, raw, respFormat == "b64_json", n, r.Now)
 		if ferr != nil {
 			r.release(hold.ID)
-			r.Log.Warn("replicate prediction failed", "model", model, "err", ferr)
+			r.Log.Warn("replicate prediction failed", "channel", ch.ID)
 			finish(invocation.StatusUpstreamError, http.StatusBadGateway, "replicate prediction failed")
 			relayErr(c, http.StatusBadGateway, "image generation failed at upstream")
 			return
@@ -337,57 +342,11 @@ func (r *Relay) HandleImages(c *gin.Context) {
 		raw = fixed
 	}
 
-	// 按实际返回张数结算（data 数组长度，兼容 DashScope output.results / Gemini candidates）；解析失败按请求张数收
-	var parsed struct {
-		Data       []json.RawMessage `json:"data"`
-		Candidates []json.RawMessage `json:"candidates"`
-		Output     struct {
-			Results []json.RawMessage `json:"results"`
-		} `json:"output"`
+	delivery := r.deliverImages(c, inv, hold.ID, finish, raw, n)
+	if delivery.count == 0 {
+		return
 	}
-	actualN := n
-	inv.UsageSource = invocation.UsageSourceUpstream
-	if err := json.Unmarshal(raw, &parsed); err == nil {
-		got := len(parsed.Data)
-		if got == 0 {
-			if len(parsed.Output.Results) > 0 && !strings.HasPrefix(c.Request.URL.Path, "/api/v1/services/") {
-				if norm, merr := json.Marshal(map[string]any{
-					"created": r.Now().Unix(),
-					"data":    parsed.Output.Results,
-				}); merr == nil {
-					raw = norm
-				}
-			}
-			got = len(parsed.Output.Results)
-		}
-		if got == 0 {
-			if len(parsed.Candidates) > 0 && !strings.Contains(c.Request.URL.Path, ":generateContent") {
-				if items := extractGeminiInlineImages(parsed.Candidates); len(items) > 0 {
-					if norm, merr := json.Marshal(map[string]any{
-						"created": r.Now().Unix(),
-						"data":    items,
-					}); merr == nil {
-						raw = norm
-					}
-					got = len(items)
-				}
-			}
-			if got == 0 {
-				got = len(parsed.Candidates)
-			}
-		}
-		if got > 0 {
-			actualN = min(got, n)
-		} else {
-			inv.UsageSource = invocation.UsageSourceEstimated
-			r.Log.Warn("images response without data array, charged by requested n", "model", model)
-		}
-	} else {
-		inv.UsageSource = invocation.UsageSourceEstimated
-		r.Log.Warn("images response without data array, charged by requested n", "model", model)
-	}
-
-	c.Data(http.StatusOK, "application/json", raw)
+	raw, actualN := delivery.raw, delivery.count
 
 	byok := r.byokFactor(ch, key.OrgID)
 	holdRule := bRule
@@ -428,5 +387,5 @@ func (r *Relay) HandleImages(c *gin.Context) {
 	inv.CostUSD = actual
 	inv.StatusCode = http.StatusOK
 	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, buildCountUsageJSON(0, int64(actualN)))
-	finish(invocation.StatusSuccess, http.StatusOK, "")
+	finish(invocation.StatusSuccess, http.StatusOK, delivery.brief())
 }

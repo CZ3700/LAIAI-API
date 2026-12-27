@@ -6,9 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -78,17 +76,17 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
+	body, err := readResponseBody(c.Request.Body, maxRequestBodySize)
 	if err != nil {
 		relayErr(c, http.StatusBadRequest, "cannot read request body")
 		return
 	}
 	ctHeader := c.GetHeader("Content-Type")
-	isJSONEdit := suffix == "edits" && strings.Contains(strings.ToLower(ctHeader), "application/json")
+	isJSONEdit := strings.Contains(strings.ToLower(ctHeader), "application/json")
 	var (
-		model  string
-		n      = 1
-		rawMap map[string]any
+		model, inputEncoding string
+		n                    = 1
+		rawMap               map[string]any
 	)
 	if isJSONEdit {
 		if err := json.Unmarshal(body, &rawMap); err != nil || rawMap == nil {
@@ -96,24 +94,21 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 			return
 		}
 		model = strFromMap(rawMap, "model")
-		if model == "" || countImageRefs(rawMap) == 0 {
+		var valid bool
+		inputEncoding, valid = imageInputEncoding(rawMap)
+		count, validCount := requestedImageCount(rawMap)
+		if model == "" || countImageRefs(rawMap) == 0 || !valid || !validCount {
 			relayErr(c, http.StatusBadRequest, "model and image are required")
 			return
 		}
-		if nv := numFromAny(rawMap["n"]); nv > 0 {
-			n = nv
-		}
+		n = count
 	} else {
-		model = multipartField(body, ctHeader, "model")
-		if model == "" {
-			relayErr(c, http.StatusBadRequest, "multipart form with a model field is required")
+		fields, count, valid := parseImageForm(body, ctHeader)
+		if !valid {
+			relayErr(c, http.StatusBadRequest, "invalid multipart image, mask, model or count")
 			return
 		}
-		if ns := multipartField(body, ctHeader, "n"); ns != "" {
-			if v, e := strconv.Atoi(ns); e == nil && v > 0 {
-				n = v
-			}
-		}
+		model, n = strFromMap(fields, "model"), count
 	}
 	if n > 10 { // 同生成：防按张 hold 被恶意撑爆
 		relayErr(c, http.StatusBadRequest, "n must be between 1 and 10")
@@ -225,6 +220,16 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		var upBody []byte
 		var upCT string
 		if isJSONEdit {
+			actualModel := r.ResolveUpstreamModel(ch, model)
+			if suffix == "variations" {
+				format := strFromMap(rawMap, "response_format")
+				if format == "" {
+					format = "url"
+				}
+				if mediaCapabilityFor(ch, key.OrgID, actualModel, "images-v1", suffix, inputEncoding, format) == nil {
+					return nil, errImagesUnsupported
+				}
+			}
 			upBody, _ = r.mappedRawBodyFor(ch, body, model)
 			upCT = "application/json"
 		} else {
@@ -286,20 +291,11 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	}
 	inv.FRTMs = int(r.Now().Sub(t0).Milliseconds())
 
-	// 按实际返回张数结算；解析失败按请求张数收（保守 + 日志）
-	var parsed struct {
-		Data []json.RawMessage `json:"data"`
+	delivery := r.deliverImages(c, inv, hold.ID, finish, raw, n)
+	if delivery.count == 0 {
+		return
 	}
-	actualN := n
-	inv.UsageSource = invocation.UsageSourceUpstream
-	if e := json.Unmarshal(raw, &parsed); e == nil && len(parsed.Data) > 0 {
-		actualN = min(len(parsed.Data), n)
-	} else {
-		inv.UsageSource = invocation.UsageSourceEstimated
-		r.Log.Warn("image-edit response without data array, charged by requested n", "model", model)
-	}
-
-	c.Data(http.StatusOK, "application/json", raw)
+	raw, actualN := delivery.raw, delivery.count
 
 	byok := r.byokFactor(ch, key.OrgID)
 	holdRule := bRule
@@ -333,5 +329,5 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	inv.CostUSD = actual
 	inv.StatusCode = http.StatusOK
 	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, buildCountUsageJSON(0, int64(actualN)))
-	finish(invocation.StatusSuccess, http.StatusOK, "")
+	finish(invocation.StatusSuccess, http.StatusOK, delivery.brief())
 }

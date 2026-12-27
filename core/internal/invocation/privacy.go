@@ -29,7 +29,7 @@ func countFields(src any, depth int) map[string]any {
 			"prompt_cache_hit_tokens", "prompt_cache_miss_tokens", "web_search_requests", "web_fetch_requests",
 			"promptTokenCount", "candidatesTokenCount", "totalTokenCount", "cachedContentTokenCount", "thoughtsTokenCount", "toolUsePromptTokenCount",
 			"inputTokens", "outputTokens", "totalTokens", "cacheReadInputTokens", "cacheWriteInputTokens",
-			"total_input_tokens", "total_output_tokens", "total_thought_tokens", "total_cached_tokens", "total_tool_use_tokens", "characters", "seconds", "images":
+			"total_input_tokens", "total_output_tokens", "total_thought_tokens", "total_cached_tokens", "total_tool_use_tokens", "characters", "seconds", "images", "search_units":
 			if n, ok := v.(float64); ok && n >= 0 && n <= 1<<53-1 && n == math.Trunc(n) {
 				dst[k] = int64(n)
 			}

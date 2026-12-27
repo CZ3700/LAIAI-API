@@ -15,6 +15,7 @@ package relay
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -108,11 +109,14 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		relayErr(c, http.StatusBadRequest, "model query param is required")
 		return
 	}
-	if code, msg, ok := r.gateRelayKey(c.Request.Context(), key, c.ClientIP(), model); !ok {
+	if code, msg, ok := r.validateKey(key, c.ClientIP(), model); !ok {
 		relayErr(c, code, msg)
 		return
 	}
-	if !r.modelAdmission(c, key, model) {
+	// A socket is not itself an inference. Each response (including VAD)
+	// consumes one request in beginRealtimeTurn.
+	if code := r.checkRealtimePolicy(key); code != 0 {
+		relayErr(c, code, "realtime requires an available rate policy without strict token bounds")
 		return
 	}
 	if !r.pinInbound(c, nil) {
@@ -171,9 +175,18 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		relayErr(c, 503, "route unavailable")
 		return
 	}
+	permit, _, err := r.AdmitTarget(lease.Context, ch)
+	if err != nil || permit == nil {
+		relayErr(c, http.StatusServiceUnavailable, "realtime target unavailable")
+		return
+	}
+	defer permit.Finish(CircuitCanceled)
 	upConn, err := r.dialRealtimeUpstream(lease.Context, ch, credential, sess.upstream)
 	if err != nil {
-		r.Log.Warn("realtime upstream dial failed", "channel", ch.ID, "err", err)
+		if lease.Context.Err() == nil {
+			permit.Finish(CircuitFailure)
+		}
+		r.Log.Warn("realtime handshake failed", "req", sess.reqID, "channel", ch.ID, "side", "upstream")
 		relayErr(c, http.StatusBadGateway, "upstream realtime unavailable")
 		return
 	}
@@ -182,7 +195,7 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 	// 5. upgrade 客户端
 	clientConn, err := realtimeUpgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
-		r.Log.Warn("realtime client upgrade failed", "err", err)
+		r.Log.Warn("realtime handshake failed", "req", sess.reqID, "channel", ch.ID, "side", "client")
 		return // Upgrade 已写错误响应
 	}
 	defer clientConn.Close()
@@ -191,11 +204,20 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 	r.Log.Info("realtime session opened", "req", sess.reqID, "org", sess.orgID, "model", model, "channel", ch.ID)
 
 	// 6. 双向泵（含心跳/超时），阻塞至任一端关闭
-	cause := r.pumpRealtime(lease.Context, clientConn, upConn, sess)
+	turns := newRealtimeTurns(r, sess, key, ch)
+	cause := r.pumpRealtime(lease.Context, clientConn, upConn, turns)
 
 	// 7. 会话终态：记 Invocation（脱敏，只 usage 数字）+ 日志（明确断连原因）
-	r.enableChannelIfDisabled(ch)
-	r.resetKeyFailures(credID)
+	result, invStatus, invCode := turns.close(cause)
+	switch result {
+	case "completed":
+		permit.Finish(CircuitSuccess)
+		r.enableChannelIfDisabled(ch)
+		r.resetKeyFailures(credID)
+	case "failed", "unknown":
+		permit.Finish(CircuitFailure)
+		r.observe(ch.ID, false)
+	}
 	if r.Rec != nil {
 		rtPrompt := sess.total.TextInput + sess.total.AudioInput
 		rtCompletion := sess.total.TextOutput + sess.total.AudioOutput
@@ -221,7 +243,8 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 			OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID,
 			RequestID: sess.reqID, Model: model, Modality: invocation.ModalityRealtime,
 			ChannelID: ch.ID, Provider: ch.Provider,
-			Status: invocation.StatusSuccess, StatusCode: http.StatusOK,
+			Status: invStatus, StatusCode: invCode, Attempts: turns.next,
+			IsStream: true, FinishReason: result, Protocol: "realtime", CachedTokens: sess.total.CachedInput,
 			PromptTokens:     rtPrompt,
 			CompletionTokens: rtCompletion,
 			CostUSD:          sess.cost, UsageSource: invocation.UsageSourceUpstream,
@@ -230,7 +253,7 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		})
 	}
 	r.Log.Info("realtime session closed", "req", sess.reqID, "cause", cause,
-		"cost", sess.cost.String(), "turns", sess.seq)
+		"status", result, "code", invCode, "cost", sess.cost.String(), "turns", turns.next, "duplicates", turns.duplicates, "unknown", turns.unknown)
 }
 
 // dialRealtimeUpstream：按 (OpenAI|Azure) 分叉构 wss URL + 鉴权头，带超时 + 渠道 proxy 拨号。
@@ -263,118 +286,92 @@ func (r *Relay) dialRealtimeUpstream(ctx context.Context, ch *Channel, credentia
 	return conn, err
 }
 
-// pumpRealtime：两 goroutine 双向泵 + 心跳/idle 超时；两端收敛后返回断连原因。
-// 计费只在 upstream→client 方向的 response.done 触发（单 goroutine，无并发扣费）。
-func (r *Relay) pumpRealtime(ctx context.Context, clientConn, upConn *websocket.Conn, sess *realtimeSession) string {
-	clientConn.SetReadLimit(realtimeReadLimit)
-	upConn.SetReadLimit(realtimeReadLimit)
-	var closeOnce sync.Once
-	closeBoth := func() { closeOnce.Do(func() { clientConn.Close(); upConn.Close() }) }
-	// 心跳保活：pong 刷新读超时；ping ticker 主动探活。
-	refresh := func(c *websocket.Conn) { _ = c.SetReadDeadline(r.Now().Add(RealtimeIdleTimeout)) }
-	clientConn.SetPongHandler(func(string) error { refresh(clientConn); return nil })
-	upConn.SetPongHandler(func(string) error { refresh(upConn); return nil })
-	refresh(clientConn)
-	refresh(upConn)
-
-	var cause struct {
-		sync.Mutex
-		s string
+// Both sockets have exactly one data writer. Cancel before closing either
+// socket, and wait for both readers plus the heartbeat before releasing leases.
+func (r *Relay) pumpRealtime(parent context.Context, client, upstream *websocket.Conn, turns *realtimeTurns) string {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	var once sync.Once
+	var cause string
+	stop := func(reason string) {
+		once.Do(func() {
+			cause = reason
+			cancel()
+			_ = client.Close()
+			_ = upstream.Close()
+		})
 	}
-	setCause := func(s string) {
-		cause.Lock()
-		if cause.s == "" {
-			cause.s = s
-		}
-		cause.Unlock()
+	turns.stop = stop
+	idle, ping, maxSession := RealtimeIdleTimeout, RealtimePingPeriod, RealtimeMaxSession
+	refresh := func(conn *websocket.Conn) { _ = conn.SetReadDeadline(time.Now().Add(idle)) }
+	for _, conn := range []*websocket.Conn{client, upstream} {
+		conn.SetReadLimit(realtimeReadLimit)
+		refresh(conn)
+		conn.SetPongHandler(func(string) error { refresh(conn); return nil })
 	}
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	// client → upstream（纯透传，保留 opcode）
-	go func() {
-		defer wg.Done()
-		defer closeBoth()
+	pump := func(src, dst *websocket.Conn, side, target string) {
 		for {
-			mt, msg, err := clientConn.ReadMessage()
+			mt, b, err := src.ReadMessage()
 			if err != nil {
-				setCause(classifyWSClose(err, "client"))
+				stop(classifyWSClose(err, side))
 				return
 			}
-			refresh(clientConn)
-			if err := writeRealtimeFrame(upConn, mt, msg); err != nil {
-				setCause("upstream_write_failed")
-				return
-			}
-		}
-	}()
-	// upstream → client（透传 + response.done 计费）
-	go func() {
-		defer wg.Done()
-		defer closeBoth()
-		for {
-			mt, msg, err := upConn.ReadMessage()
-			if err != nil {
-				setCause(classifyWSClose(err, "upstream"))
-				return
-			}
-			refresh(upConn)
-			// 计费：解析 response.done 的权威 usage（text 帧才含 JSON 事件）
+			refresh(src)
 			if mt == websocket.TextMessage {
-				if u, ok := parseRealtimeDone(msg); ok {
-					if err := r.chargeRealtimeTurn(sess, u); err != nil {
-						// 余额不足/扣费失败：回写 error 事件 + 拆连（bounded：本轮已生成，最多少收一轮）
-						r.Log.Warn("realtime charge failed, closing session", "req", sess.reqID, "err", err)
-						writeRealtimeError(clientConn, "insufficient balance or billing error")
-						setCause("billing_insufficient")
-						return
+				reason := turns.accept(ctx, b, src == upstream)
+				if reason != "" {
+					// Only upstream→client may write data to the client. A
+					// concurrent admission rejection uses a control frame.
+					if reason == "billing_insufficient" {
+						writeRealtimeError(client, "insufficient balance or billing error")
+					} else {
+						_ = client.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, reason), time.Now().Add(RealtimeWriteWait))
 					}
+					stop(reason)
+					return
 				}
 			}
-			if err := writeRealtimeFrame(clientConn, mt, msg); err != nil {
-				setCause("client_write_failed")
+			err = writeRealtimeFrame(dst, mt, b)
+			if src == upstream && mt == websocket.TextMessage {
+				turns.written(err == nil)
+			}
+			if err != nil {
+				stop(target + "_write_failed")
 				return
 			}
 		}
-	}()
-	// ping ticker（保活；两端 idle 时防中间设备断连 + 探活假死）+ 会话硬上限。
-	done := make(chan struct{})
-	maxTimer := time.NewTimer(RealtimeMaxSession)
-	go func() {
-		tk := time.NewTicker(RealtimePingPeriod)
-		defer tk.Stop()
-		defer maxTimer.Stop()
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() { pump(client, upstream, "client", "upstream") })
+	wg.Go(func() { pump(upstream, client, "upstream", "client") })
+	wg.Go(func() {
+		ticker := time.NewTicker(ping)
+		timer := time.NewTimer(maxSession)
+		defer ticker.Stop()
+		defer timer.Stop()
 		for {
 			select {
-			case <-done:
-				return
 			case <-ctx.Done():
-				setCause("client_context_done")
-				closeBoth()
+				stop("client_context_done")
 				return
-			case <-maxTimer.C:
-				setCause("max_session_duration") // 会话超硬上限：主动关（收口零计费长驻 DoS）
-				closeBoth()
+			case <-timer.C:
+				stop("max_session_duration")
 				return
-			case <-tk.C:
-				// 控制帧写截止用 wall-clock（net.Conn deadline 不受 r.Now mock 影响）
-				dl := time.Now().Add(5 * time.Second)
-				_ = clientConn.WriteControl(websocket.PingMessage, nil, dl)
-				_ = upConn.WriteControl(websocket.PingMessage, nil, dl)
+			case <-ticker.C:
+				deadline := time.Now().Add(min(RealtimeWriteWait, 5*time.Second))
+				if client.WriteControl(websocket.PingMessage, nil, deadline) != nil {
+					stop("client_write_failed")
+					return
+				}
+				if upstream.WriteControl(websocket.PingMessage, nil, deadline) != nil {
+					stop("upstream_write_failed")
+					return
+				}
 			}
 		}
-	}()
+	})
 	wg.Wait()
-	close(done)
-	if ctx.Err() != nil {
-		setCause("client_context_done")
-	}
-	cause.Lock()
-	defer cause.Unlock()
-	if cause.s == "" {
-		return "closed"
-	}
-	return cause.s
+	return cause
 }
 
 // chargeRealtimeTurn：一轮 response.done 的 capture。CreateHoldSharded+SettleHoldExact 同事务
@@ -438,13 +435,14 @@ func parseRealtimeDone(msg []byte) (RealtimeUsage, bool) {
 		return RealtimeUsage{}, false
 	}
 	d := ev.Response.Usage
-	return RealtimeUsage{
+	u := RealtimeUsage{
 		TextInput:   d.InputTokenDetails.TextTokens,
 		AudioInput:  d.InputTokenDetails.AudioTokens,
 		CachedInput: d.InputTokenDetails.CachedTokens,
 		TextOutput:  d.OutputTokenDetails.TextTokens,
 		AudioOutput: d.OutputTokenDetails.AudioTokens,
-	}, true
+	}
+	return u, u.valid()
 }
 
 // writeRealtimeError：按 Realtime 协议回写 error 事件（补 New API 缺口——不静默关闭）。带写截止。
@@ -455,6 +453,9 @@ func writeRealtimeError(conn *websocket.Conn, msg string) {
 
 // classifyWSClose：断连原因分类（明确日志——验收项）。正常关闭与异常/超时区分。
 func classifyWSClose(err error, side string) string {
+	if errors.Is(err, websocket.ErrReadLimit) {
+		return side + "_message_too_large"
+	}
 	if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
 		return side + "_closed"
 	}

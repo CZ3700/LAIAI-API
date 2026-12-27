@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"maps"
 	"net/http"
 	"strings"
@@ -358,7 +356,7 @@ func countImageRefs(m map[string]any) int64 {
 			}
 		case []any:
 			for _, item := range x {
-				if u := forward.AsMediaURL(item); u != "" {
+				if u, _ := forward.ParseMediaItem(item, ""); u != "" {
 					if _, ok := seen[u]; !ok {
 						seen[u] = struct{}{}
 						total++
@@ -367,7 +365,7 @@ func countImageRefs(m map[string]any) int64 {
 			}
 		}
 	}
-	for _, k := range []string{"image", "images", "image_urls", "image_url"} {
+	for _, k := range []string{"image", "images", "image_urls", "image_url", "image[]"} {
 		if v, exists := m[k]; exists {
 			addVal(v)
 		}
@@ -690,13 +688,13 @@ func buildGeminiImageBody(rawMap map[string]any, orig []byte, n int) []byte {
 			"inline_data": map[string]any{"mime_type": mime, "data": b64},
 		})
 	}
-	for _, k := range []string{"image", "images", "image_urls", "image_url"} {
+	for _, k := range []string{"image", "images", "image_urls", "image_url", "image[]"} {
 		switch x := rawMap[k].(type) {
 		case string:
 			addDataURI(x)
 		case []any:
 			for _, item := range x {
-				if u := forward.AsMediaURL(item); u != "" {
+				if u, _ := forward.ParseMediaItem(item, ""); u != "" {
 					addDataURI(u)
 				}
 			}
@@ -741,37 +739,65 @@ func buildGeminiImageBody(rawMap map[string]any, orig []byte, n int) []byte {
 	return b
 }
 
-func extractGeminiInlineImages(candidates []json.RawMessage) []map[string]any {
-	type inlineData struct {
-		Data string `json:"data"`
+func extractGeminiInlineImages(candidates []json.RawMessage, limit ...int) []map[string]any {
+	maxImages := 0
+	if len(limit) > 0 {
+		maxImages = limit[0]
 	}
-	type part struct {
-		InlineDataCamel *inlineData `json:"inlineData"`
-		InlineDataSnake *inlineData `json:"inline_data"`
-	}
-	var items []map[string]any
-	for _, rawCand := range candidates {
-		var cand struct {
-			Content struct {
-				Parts []part `json:"parts"`
-			} `json:"content"`
-		}
-		if err := json.Unmarshal(rawCand, &cand); err != nil {
+	items, _ := scanGeminiImages(candidates, maxImages, false)
+	return items
+}
+
+// Validate the same parts for both dialects. For native output rewrite only
+// candidates that contain invalid or excess inline images. Keep text, roles,
+// safety metadata and the original relative order of every retained part.
+func scanGeminiImages(candidates []json.RawMessage, maxImages int, native bool) (items []map[string]any, changed bool) {
+	for i, raw := range candidates {
+		var candidate, content map[string]json.RawMessage
+		var parts []json.RawMessage
+		if json.Unmarshal(raw, &candidate) != nil || json.Unmarshal(candidate["content"], &content) != nil || json.Unmarshal(content["parts"], &parts) != nil {
 			continue
 		}
-		for _, p := range cand.Content.Parts {
-			var data string
-			if p.InlineDataCamel != nil && p.InlineDataCamel.Data != "" {
-				data = p.InlineDataCamel.Data
-			} else if p.InlineDataSnake != nil && p.InlineDataSnake.Data != "" {
-				data = p.InlineDataSnake.Data
+		keep := parts[:0]
+		for _, rawPart := range parts {
+			var part map[string]json.RawMessage
+			if json.Unmarshal(rawPart, &part) != nil {
+				continue
 			}
-			if data != "" {
-				items = append(items, map[string]any{"b64_json": data})
+			camel, snake := part["inlineData"], part["inline_data"]
+			if camel == nil && snake == nil {
+				keep = append(keep, rawPart)
+				continue
 			}
+			if maxImages > 0 && len(items) >= maxImages || camel != nil && snake != nil {
+				continue
+			}
+			if camel == nil {
+				camel = snake
+			}
+			var media struct {
+				Data      string `json:"data"`
+				Mime      string `json:"mimeType"`
+				MimeSnake string `json:"mime_type"`
+			}
+			if json.Unmarshal(camel, &media) != nil {
+				continue
+			}
+			mimeType := cmp.Or(media.Mime, media.MimeSnake)
+			if mimeType != "" && !strings.HasPrefix(mimeType, "image/") || !validImageBase64(media.Data, mimeType) {
+				continue
+			}
+			items = append(items, map[string]any{"b64_json": media.Data})
+			keep = append(keep, rawPart)
+		}
+		if native && len(keep) != len(parts) {
+			changed = true
+			content["parts"], _ = json.Marshal(keep)
+			candidate["content"], _ = json.Marshal(content)
+			candidates[i], _ = json.Marshal(candidate)
 		}
 	}
-	return items
+	return items, changed
 }
 
 func buildVolcengineImageBody(model string, rawMap map[string]any, orig []byte, n int) []byte {
@@ -1022,7 +1048,7 @@ func buildVolcengineTTSBody(rawMap map[string]any, orig []byte) ([]byte, string)
 		speechRate = sp
 	}
 	reqParams := map[string]any{
-		"text":    strFromMap(rawMap, "input"),
+		"text":    audioText(rawMap, "input"),
 		"speaker": strFromMap(rawMap, "voice"),
 		"audio_params": map[string]any{
 			"format":      respFormat,
@@ -1045,51 +1071,7 @@ func buildVolcengineTTSBody(rawMap map[string]any, orig []byte) ([]byte, string)
 }
 
 func decodeVolcengineTTSSSE(raw []byte) ([]byte, error) {
-	var audioBuf bytes.Buffer
-	type ttsEvent struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Data    string `json:"data"`
-	}
-	parsePayload := func(payload string) error {
-		trimmed := strings.TrimSpace(payload)
-		if trimmed == "" || trimmed == "[DONE]" {
-			return nil
-		}
-		var ev ttsEvent
-		if err := json.Unmarshal([]byte(trimmed), &ev); err != nil {
-			return nil
-		}
-		if ev.Code != 0 && ev.Code != 20000000 {
-			return fmt.Errorf("volcengine_tts upstream error (code=%d): %s", ev.Code, ev.Message)
-		}
-		if strings.TrimSpace(ev.Data) != "" {
-			cleaned := strings.Join(strings.Fields(ev.Data), "")
-			dec, err := base64.StdEncoding.DecodeString(cleaned)
-			if err != nil {
-				return fmt.Errorf("volcengine_tts invalid base64 audio chunk: %w", err)
-			}
-			audioBuf.Write(dec)
-		}
-		return nil
-	}
-
-	sawDataLine := false
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		t := strings.TrimSpace(line)
-		if payload, ok := strings.CutPrefix(t, "data:"); ok {
-			sawDataLine = true
-			if err := parsePayload(payload); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if !sawDataLine {
-		if err := parsePayload(string(raw)); err != nil {
-			return nil, err
-		}
-	}
-	return audioBuf.Bytes(), nil
+	return decodeSpeechPayload(raw)
 }
 
 func audioMIMEType(format string) string {

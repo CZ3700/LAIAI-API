@@ -604,7 +604,7 @@ func keyGate(key *identity.APIKey, clientIP, model string) (int, string, bool) {
 }
 
 // gateKey 校验 Key 管控（IP/累计及周期额度/模型/RPS/RPM）。
-func (r *Relay) gateKey(ctx context.Context, key *identity.APIKey, clientIP, model string) (int, string, bool) {
+func (r *Relay) validateKey(key *identity.APIKey, clientIP, model string) (int, string, bool) {
 	if key == nil {
 		return http.StatusUnauthorized, "invalid api key", false
 	}
@@ -616,6 +616,13 @@ func (r *Relay) gateKey(ctx context.Context, key *identity.APIKey, clientIP, mod
 	}
 	if !key.AllowsModel(model) {
 		return http.StatusForbidden, "this api key is not allowed to use model " + model, false
+	}
+	return 0, "", true
+}
+
+func (r *Relay) gateKey(ctx context.Context, key *identity.APIKey, clientIP, model string) (int, string, bool) {
+	if code, msg, ok := r.validateKey(key, clientIP, model); !ok {
+		return code, msg, false
 	}
 	return r.keyWindow(ctx, key)
 }

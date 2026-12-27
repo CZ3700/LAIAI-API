@@ -17,7 +17,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -135,10 +134,13 @@ func replicateFinalizeImages(ctx context.Context, pollClient, dlClient *http.Cli
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, fmt.Errorf("replicate: response not a prediction object")
 	}
+	ctx, cancel := context.WithTimeout(ctx, replicatePollBudget)
+	defer cancel()
 	deadline := now().Add(replicatePollBudget)
+	predictionID := p.ID
 	var lastPollErr error
 	for !p.terminal() {
-		if p.ID == "" {
+		if !mediaTaskID.MatchString(predictionID) || (p.Status != "starting" && p.Status != "processing") {
 			return nil, fmt.Errorf("replicate: non-terminal prediction without id")
 		}
 		if now().After(deadline) {
@@ -150,7 +152,7 @@ func replicateFinalizeImages(ctx context.Context, pollClient, dlClient *http.Cli
 		case <-time.After(replicatePollInterval):
 		}
 		pollReq, err := http.NewRequestWithContext(ctx, http.MethodGet,
-			strings.TrimRight(base, "/")+"/v1/predictions/"+p.ID, nil)
+			strings.TrimRight(base, "/")+"/v1/predictions/"+predictionID, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -160,7 +162,7 @@ func replicateFinalizeImages(ctx context.Context, pollClient, dlClient *http.Cli
 			lastPollErr = err // 瞬时网络错误：预算内下一轮再试
 			continue
 		}
-		pollBody, rerr := io.ReadAll(io.LimitReader(resp.Body, maxRequestBodySize))
+		pollBody, rerr := readResponseBody(resp.Body, maxRequestBodySize)
 		_ = resp.Body.Close()
 		switch {
 		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
@@ -172,47 +174,60 @@ func replicateFinalizeImages(ctx context.Context, pollClient, dlClient *http.Cli
 			lastPollErr = fmt.Errorf("poll body read: %w", rerr)
 			continue
 		}
-		if err := json.Unmarshal(pollBody, &p); err != nil {
+		var next replicatePrediction
+		if err := json.Unmarshal(pollBody, &next); err != nil {
 			lastPollErr = fmt.Errorf("poll body not a prediction object")
 			continue
 		}
-	}
-	if p.Status != "succeeded" {
-		msg := ""
-		if p.Error != nil {
-			msg = fmt.Sprintf("%v", p.Error)
+		if next.ID != predictionID {
+			return nil, fmt.Errorf("replicate: prediction identity mismatch")
 		}
-		return nil, fmt.Errorf("replicate: prediction %s: %s", p.Status, gcpTruncate(msg, 300))
+		p = next
+	}
+	if p.Status != "succeeded" || p.Error != nil {
+		return nil, fmt.Errorf("replicate: prediction not successful")
 	}
 	urls := p.outputURLs()
 	if len(urls) == 0 {
 		return nil, fmt.Errorf("replicate: succeeded but empty output")
 	}
-	if maxImages > 0 && len(urls) > maxImages {
-		urls = urls[:maxImages] // 交付 = 计费口径（settle 也钳到 n，两边对齐）
+	if maxImages <= 0 {
+		maxImages = len(urls)
 	}
-	data := make([]map[string]any, 0, len(urls))
-	for _, u := range urls {
+	data := make([]map[string]any, 0, min(len(urls), maxImages))
+	for _, u := range urls[:min(len(urls), maxImages)] {
+		if !validMediaURL(u) {
+			continue
+		}
 		if wantB64 {
 			b64, err := replicateDownloadB64(ctx, dlClient, u)
-			if err != nil { // 已成功生成的图因单次下载抖动全盘 502 太脆：重试一次
-				b64, err = replicateDownloadB64(ctx, dlClient, u)
-			}
 			if err != nil {
-				return nil, err
+				// Never re-create the prediction, never abandon already received
+				// images. Only a failed network read may be retried, once.
+				if _, transient := err.(transientImageRead); transient && ctx.Err() == nil {
+					b64, err = replicateDownloadB64(ctx, dlClient, u)
+				}
+				if err != nil {
+					continue
+				}
 			}
 			data = append(data, map[string]any{"b64_json": b64})
 		} else {
 			data = append(data, map[string]any{"url": u})
 		}
 	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("replicate: no usable image")
+	}
 	return json.Marshal(map[string]any{"created": now().Unix(), "data": data})
 }
+
+type transientImageRead struct{ error }
 
 // replicateDownloadB64：下载产物图转 base64（response_format=b64_json 保真——replicate.delivery
 // 链接会过期，b64 语义是"给我字节"）。单图 32MB 上限；client 必须带 SSRF 守卫。
 func replicateDownloadB64(ctx context.Context, client *http.Client, imgURL string) (string, error) {
-	if !strings.HasPrefix(imgURL, "https://") && !strings.HasPrefix(imgURL, "http://") {
+	if !validMediaURL(imgURL) {
 		return "", fmt.Errorf("replicate: non-http output url")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imgURL, nil)
@@ -221,15 +236,21 @@ func replicateDownloadB64(ctx context.Context, client *http.Client, imgURL strin
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("replicate: image download failed: %w", err)
+		return "", transientImageRead{fmt.Errorf("replicate: image download failed")}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+		return "", transientImageRead{fmt.Errorf("replicate: HTTP %d", resp.StatusCode)}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("replicate: image download HTTP %d", resp.StatusCode)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	if err != nil {
-		return "", fmt.Errorf("replicate: image download read failed: %w", err)
+	if resp.ContentLength > maxImageBytes || resp.ContentLength == 0 {
+		return "", fmt.Errorf("replicate: invalid image length")
+	}
+	b, err := readResponseBody(resp.Body, maxImageBytes)
+	if err != nil || resp.ContentLength > 0 && int64(len(b)) != resp.ContentLength || !validImageBytes(b, resp.Header.Get("Content-Type")) {
+		return "", fmt.Errorf("replicate: invalid or incomplete image")
 	}
 	return base64.StdEncoding.EncodeToString(b), nil
 }

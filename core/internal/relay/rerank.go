@@ -92,15 +92,22 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Model     string `json:"model"`
-		Query     string `json:"query"`
-		Documents []any  `json:"documents"`
-		Input     struct {
+		rerankOptions
+		Parameters rerankOptions `json:"parameters"`
+		Model      string        `json:"model"`
+		Query      string        `json:"query"`
+		Documents  []any         `json:"documents"`
+		Input      struct {
 			Query     string `json:"query"`
 			Documents []any  `json:"documents"`
 		} `json:"input"`
 	}
 	jerr := json.Unmarshal(body, &req)
+	options := req.rerankOptions.merge(req.Parameters)
+	if options.TopN != nil && *options.TopN <= 0 || options.TopK != nil && *options.TopK <= 0 {
+		relayErr(c, http.StatusBadRequest, "invalid rerank result limit")
+		return
+	}
 	query := cmp.Or(req.Query, req.Input.Query)
 	docs := req.Documents
 	if len(docs) == 0 {
@@ -183,6 +190,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 	}()
 
 	// 换渠道重试（Adapter contract v2 第二期：统一 forwardWithFailover）
+	timer := retrievalTimer{start: t0}
 	build := func(ctx context.Context, ch *Channel, credential string) (*http.Request, error) {
 		fwd, routeErr := r.resolveForwardRuleForChannel(ctx, ch, req.Model, reqCat, reqPath)
 		if routeErr != nil {
@@ -217,7 +225,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		if logContentEnabled {
 			capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
 		}
-		return upReq, nil
+		return r.traceRetrieval(upReq, &timer), nil
 	}
 	defer closeForward(c)
 	resp, ch, aborted := r.forwardWithFailover(c, inv, finish, forwardOpts{
@@ -245,23 +253,16 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		relayErr(c, http.StatusBadGateway, "upstream read failed")
 		return
 	}
-	inv.FRTMs = int(r.Now().Sub(t0).Milliseconds())
-
-	// usage 解析：兼容 Jina/SiliconFlow/DashScope 的 usage.total_tokens / usage.prompt_tokens 与
-	// Cohere 的 meta.billed_units.search_units（无 token 时回退估算，宁少不多）。
-	var parsed struct {
-		Usage struct {
-			TotalTokens  int64 `json:"total_tokens"`
-			PromptTokens int64 `json:"prompt_tokens"`
-		} `json:"usage"`
-		Meta struct {
-			BilledUnits struct {
-				SearchUnits int64 `json:"search_units"`
-			} `json:"billed_units"`
-		} `json:"meta"`
+	raw, usage, valid := validateRerank(raw, docs, options, reqPath == "/api/v1/services/rerank/text-rerank/text-rerank")
+	if !valid {
+		r.release(hold.ID)
+		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "invalid rerank result")
+		relayErr(c, http.StatusBadGateway, "invalid rerank result")
+		return
 	}
-	_ = json.Unmarshal(raw, &parsed)
-	inTokens := cmp.Or(parsed.Usage.TotalTokens, parsed.Usage.PromptTokens, parsed.Meta.BilledUnits.SearchUnits)
+	r.retrievalParsed(inv, &timer, len(docs), 0)
+	// Search units describe provider work. They never stand in for tokens.
+	inTokens := cmp.Or(usage.Total, usage.Prompt, usage.Input)
 	inv.UsageSource = invocation.UsageSourceUpstream
 	if inTokens == 0 {
 		inTokens = estIn
@@ -299,7 +300,12 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 	}
 	inv.PromptTokens, inv.CostUSD = inTokens, actual
 	inv.StatusCode = http.StatusOK
-	fallbackUsage := fmt.Sprintf(`{"usage":{"prompt_tokens":%d,"total_tokens":%d}}`, inTokens, inTokens)
+	counts := map[string]int64{"prompt_tokens": inTokens, "total_tokens": inTokens}
+	if usage.SearchUnits > 0 {
+		counts["search_units"] = usage.SearchUnits
+	}
+	data, _ := json.Marshal(map[string]any{"usage": counts})
+	fallbackUsage := string(data)
 	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, fallbackUsage)
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }

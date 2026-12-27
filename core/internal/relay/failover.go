@@ -19,6 +19,12 @@ import (
 	"github.com/laiai/laiai-next/core/internal/ledger"
 )
 
+// Only locally constructed validation messages are safe to return. Never
+// turn a transport or provider error string into a response body.
+type relayInputError struct{ message string }
+
+func (e *relayInputError) Error() string { return e.message }
+
 // forwardOpts：一次非 chat 换渠道转发的模态参数。
 type forwardOpts struct {
 	model          string // 选路模型名（对外名）
@@ -45,7 +51,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 	wire := trackWire(c)
 	var budget retryBudget
 	budget.spec = attemptSpec{operation: o.modality, protocol: inv.Protocol, stream: inv.IsStream, model: o.model}
-	if r.windows.Policy.StrictTPM {
+	if r.windows.Policy.StrictTPM || o.modality == "embeddings" || o.modality == "rerank" {
 		budget.tokens = &tokenWindow{key: o.key, model: o.model}
 	}
 	total := o.attemptTimeout
@@ -114,6 +120,11 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			attCancel()
 			// build 失败 = 请求不合法，不换渠道：释放 hold + 转译（unsupported→400，其余→500）。
 			r.release(o.hold.ID)
+			if inputErr, ok := e.(*relayInputError); ok {
+				finish(invocation.StatusUpstreamError, http.StatusBadRequest, inputErr.message)
+				relayErr(c, http.StatusBadRequest, inputErr.message)
+				return nil, nil, true
+			}
 			if e == o.unsupported {
 				finish(invocation.StatusUpstreamError, http.StatusBadRequest, "provider lacks "+o.modality)
 				relayErr(c, http.StatusBadRequest, fmt.Sprintf("provider %q does not support %s", ch.Provider, o.modality))
@@ -122,6 +133,9 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			finish(invocation.StatusUpstreamError, http.StatusInternalServerError, "upstream request build failed")
 			relayErr(c, http.StatusInternalServerError, "upstream request build failed")
 			return nil, nil, true
+		}
+		if budget.tokens != nil && !r.windows.Policy.StrictTPM {
+			budget.tokens.estimate = max(1, (upReq.ContentLength+3)/4)
 		}
 		if allowed, skip := r.admitAttempt(ctx, o.key, ch, &budget, wire, upReq, inv.RequestID, class); !allowed {
 			if upReq.Body != nil {
@@ -175,7 +189,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			continue
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			c.Set(forwardKey, &forwardAttempt{trace: budget.trace, tokens: budget.tokens, ch: ch, credID: credID, wire: wire, circuit: budget.circuit, release: budget.lease.Close})
+			c.Set(forwardKey, &forwardAttempt{dispatch: budget.lease.Context, trace: budget.trace, tokens: budget.tokens, ch: ch, credID: credID, wire: wire, circuit: budget.circuit, release: budget.lease.Close})
 			handedOff = true
 			inv.UpstreamErrorCode = "" // 成功清前次失败尝试的错误码（对抗 review，同 chat 主循环）
 			resp.Body = wrapBodyCancel(resp.Body, attCancel)
@@ -241,14 +255,15 @@ func closeForward(c *gin.Context) {
 }
 
 type forwardAttempt struct {
-	trace   *attemptTrace
-	tokens  *tokenWindow
-	release func()
-	circuit *CircuitPermit
-	ch      *Channel
-	credID  uint64
-	wire    *wireWriter
-	done    bool
+	dispatch context.Context
+	trace    *attemptTrace
+	tokens   *tokenWindow
+	release  func()
+	circuit  *CircuitPermit
+	ch       *Channel
+	credID   uint64
+	wire     *wireWriter
+	done     bool
 }
 
 // The caller validates the actual modality response, after the headers.

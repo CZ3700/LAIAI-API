@@ -295,7 +295,7 @@ func TestRequestRedirectReplicateMediaSplit(t *testing.T) {
 		if r.Header.Get("Authorization") != "" {
 			leaked.Store(true)
 		}
-		_, _ = w.Write([]byte("image"))
+		_, _ = w.Write(tinyPNG(11))
 	}))
 	defer cdn.Close()
 	var origin *httptest.Server
@@ -314,7 +314,7 @@ func TestRequestRedirectReplicateMediaSplit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	result, err := replicateFinalizeImages(ctx, r.clientFor(nil), r.guardedMediaClient(true), origin.URL, "synthetic-private", []byte(`{"id":"prediction","status":"processing"}`), true, 1, time.Now)
-	if err != nil || leaked.Load() || !strings.Contains(string(result), base64.StdEncoding.EncodeToString([]byte("image"))) {
+	if err != nil || leaked.Load() || !strings.Contains(string(result), base64.StdEncoding.EncodeToString(tinyPNG(11))) {
 		t.Fatalf("media split failed: %v", err)
 	}
 }

@@ -99,7 +99,11 @@ func (t *attemptTrace) httpTrace() *httptrace.ClientTrace {
 
 func (r *Relay) startAttempt(ctx context.Context, req *http.Request, keyOrg uint64, ch *Channel, b *retryBudget, w *wireWriter, id string) {
 	b.trace.release()
-	spec := b.spec
+	b.trace = r.newAttemptTrace(ctx, keyOrg, ch, b.spec, b.calls, w, id)
+	*req = *req.WithContext(httptrace.WithClientTrace(req.Context(), b.trace.httpTrace()))
+}
+
+func (r *Relay) newAttemptTrace(ctx context.Context, keyOrg uint64, ch *Channel, spec attemptSpec, attempt int, w *wireWriter, id string) *attemptTrace {
 	t := &attemptTrace{client: ctx, start: time.Now(), clock: time.Now, metrics: &r.metrics, recorder: r.Rec, wire: w, feedback: r.feedback.Load()}
 	a := &t.row
 	if t.feedback != nil {
@@ -113,7 +117,7 @@ func (r *Relay) startAttempt(ctx context.Context, req *http.Request, keyOrg uint
 	if ch.routeView != nil {
 		a.RouteRevision = ch.routeView.revision
 	}
-	a.Attempt, a.EventSeq = b.calls, 1
+	a.Attempt, a.EventSeq = attempt, 1
 	a.AdapterVersion = "native-v1"
 	a.Protocol, a.Operation, a.Stream = protocolName(spec.protocol), operationName(spec.operation), spec.stream
 	if !spec.routeTime.IsZero() {
@@ -125,9 +129,8 @@ func (r *Relay) startAttempt(ctx context.Context, req *http.Request, keyOrg uint
 	if w != nil {
 		w.trace = t
 	}
-	b.trace = t
 	r.metrics.active.Add(1)
-	*req = *req.WithContext(httptrace.WithClientTrace(req.Context(), t.httpTrace()))
+	return t
 }
 
 // Only an event that the protocol parser recognizes as content or a tool

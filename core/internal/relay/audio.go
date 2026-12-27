@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/forward"
@@ -59,7 +60,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	}
 	inv.Modality = invocation.ModalityAudioSpeech
 
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
+	body, err := readResponseBody(c.Request.Body, maxRequestBodySize)
 	if err != nil {
 		relayErr(c, http.StatusBadRequest, "cannot read request body")
 		return
@@ -76,7 +77,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	_ = json.Unmarshal(body, &reqMap)
 	req.Model = cmp.Or(strings.TrimSpace(req.Model), strings.TrimSpace(c.GetHeader("X-Api-Resource-Id")))
 	inputText := cmp.Or(req.Input, req.ReqParams.Text, extractInboundAudioText(reqMap))
-	if jerr != nil || req.Model == "" || (inputText == "" && !hasNonEmptyContentArray(reqMap)) {
+	if jerr != nil || !utf8.Valid(body) || req.Model == "" || (strings.TrimSpace(inputText) == "" && !hasNonEmptyContentArray(reqMap)) {
 		relayErr(c, http.StatusBadRequest, "model and input or content are required")
 		return
 	}
@@ -101,7 +102,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	reqCat := inferInboundCategory(c.Request.URL.Path)
 	reqPath := c.Request.URL.Path
 
-	chars := int64(len([]rune(inputText)))
+	chars := int64(utf8.RuneCountInString(inputText))
 	arkFeat := extractArkAudioPreHoldFeatures(reqMap)
 	groupRatio := r.prepareGroupRatio(key, inv, req.Model)
 	timeMult := decimal.NewFromInt(1)
@@ -144,8 +145,8 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 
 	// 上游请求构建器（带模型映射）
 	inboundResID := strings.TrimSpace(c.GetHeader("X-Api-Resource-Id"))
-	respFormat := "mp3"
-	var winningFwd *forward.ResolvedForward
+	var attempt speechAttempt
+	defer func() { attempt.stop() }()
 	preferMP3 := strings.HasSuffix(strings.TrimRight(strings.ToLower(reqPath), "/"), "/audio/speech")
 	isNativeArkInbound := strings.HasPrefix(reqPath, "/api/")
 	build := func(ctx context.Context, ch *Channel, cred string) (*http.Request, error) {
@@ -153,7 +154,9 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		if routeErr != nil {
 			return nil, routeErr
 		}
-		winningFwd = fwd
+		attempt.stop()
+		attempt = speechAttempt{native: isNativeArkInbound, events: strFromMap(reqMap, "stream_format") == "sse"}
+		respFormat := cmp.Or(strFromMap(reqMap, "response_format", "output_format"), "mp3")
 		if fwd != nil {
 			inv.ForwardRuleEID = fwd.EID
 		} else {
@@ -164,6 +167,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		if fwd != nil {
 			targetType = strings.ToLower(strings.TrimSpace(fwd.TargetType))
 		}
+		attempt.target = targetType
 		isVolcTTS := targetType == "volcengine_tts"
 		isVolcArkAudio := targetType == "volcengine_ark_audio"
 		isVolcAudio10 := targetType == "volcengine_audio_gen"
@@ -173,7 +177,10 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 			_ = json.Unmarshal(upBody, &upMap)
 			builtBody, builtFmt, builtFeat, builtChars, bErr := buildVolcArkAudio15Body(upMap, upModel, preferMP3, upBody)
 			if bErr != nil {
-				return nil, fmt.Errorf("%w: %v", errAudioUnsupported, bErr)
+				if bad, ok := bErr.(*relayInputError); ok {
+					return nil, bad
+				}
+				return nil, errAudioUnsupported
 			}
 			upBody = builtBody
 			respFormat = builtFmt
@@ -190,6 +197,16 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 			_ = json.Unmarshal(upBody, &upMap)
 			upBody, respFormat = buildVolcengineTTSBody(upMap, upBody)
 		}
+		attempt.format = strings.ToLower(respFormat)
+		output := attempt.format
+		if attempt.events || strings.HasSuffix(reqPath, "/sse") {
+			output = "sse"
+		}
+		capability := mediaCapabilityFor(ch, key.OrgID, upModel, "audio-v1", "speech", "json", output)
+		if limit := speechCharacterLimit(targetType, upModel, capability); limit > 0 && speechExceedsLimit(upBody, chars, limit) {
+			return nil, audioLimitError(limit)
+		}
+		attempt.stream = capability != nil
 		hr, e := buildForwardModeRequest(ctx, ch, fwd, cred, "application/json", upBody, func() (*http.Request, error) {
 			if isNativeArkInbound && (strings.Contains(strings.ToLower(ch.BaseURL), "volces") || strings.Contains(strings.ToLower(upModel), "seed-audio")) {
 				u, uerr := forward.JoinUpstreamURL(ch.BaseURL, "/api/v3/contents/generations")
@@ -235,7 +252,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		if logContentEnabled {
 			capturedUpstreamReqContent = snapshotUpstreamRequestBody(hr)
 		}
-		return hr, nil
+		return attempt.bind(hr, r.speechRuntime(ch, t0, nil).firstProgress), nil
 	}
 	var attBudget time.Duration
 	if isNativeArkInbound || strings.Contains(strings.ToLower(req.Model), "seed-audio-1-5") || strings.Contains(strings.ToLower(req.Model), "seed-audio-1.5") {
@@ -248,72 +265,21 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	if ferr {
 		return
 	}
-	responseBody := wrapCompressedBody(resp)
-	defer responseBody.Close()
+	if attempt.headers != nil {
+		attempt.headers.Stop()
+	}
 	if rid := resp.Header.Get("x-request-id"); rid != "" {
 		inv.UpstreamRequestID = rid
 	}
 	inv.FRTMs = int(r.Now().Sub(t0).Milliseconds())
-
-	// 二进制音频透传（content-type 来自上游，如 audio/mpeg）。不做 JSON content-type 校验。
-	ct := resp.Header.Get("Content-Type")
-	if ct == "" {
-		ct = "audio/mpeg"
-	}
-	raw, err := readResponseBody(responseBody, maxJSONResponseBytes)
-	if err != nil {
+	inv.IsStream = attempt.stream
+	delivered, deliveryErr := r.deliverSpeech(c, resp, winCh, &attempt, inv, &arkFeat, t0)
+	if deliveryErr != nil {
 		r.release(hold.ID)
-		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream response body unreadable")
-		relayErr(c, http.StatusBadGateway, "upstream read failed")
+		code, brief := speechError(c, deliveryErr)
+		finish(invocation.StatusUpstreamError, code, brief)
 		return
 	}
-	winTargetType := ""
-	if winningFwd != nil {
-		winTargetType = strings.ToLower(strings.TrimSpace(winningFwd.TargetType))
-	}
-	switch {
-	case winTargetType == "volcengine_tts" && !strings.HasPrefix(c.Request.URL.Path, "/api/"):
-		trimmed := bytes.TrimSpace(raw)
-		if strings.Contains(strings.ToLower(ct), "event-stream") || bytes.HasPrefix(trimmed, []byte("data:")) || bytes.HasPrefix(trimmed, []byte("{")) {
-			decoded, derr := decodeVolcengineTTSSSE(raw)
-			if derr != nil {
-				r.release(hold.ID)
-				finish(invocation.StatusUpstreamError, http.StatusBadGateway, derr.Error())
-				relayErr(c, http.StatusBadGateway, "tts upstream synthesis failed")
-				return
-			}
-			if len(decoded) > 0 {
-				raw = decoded
-				ct = audioMIMEType(respFormat)
-			}
-		}
-	case winTargetType == "volcengine_ark_audio" || winTargetType == "volcengine_audio_gen":
-		respID, firstAudioURL, multiOrVideo, durSec, upErr := ParseVolcArkAudio15Response(raw)
-		if upErr != "" {
-			r.release(hold.ID)
-			finish(invocation.StatusUpstreamError, http.StatusBadGateway, upErr)
-			relayErr(c, http.StatusBadGateway, upErr)
-			return
-		}
-		if respID != "" {
-			inv.UpstreamRequestID = respID
-		}
-		if durSec != nil {
-			arkFeat.DurationSeconds = durSec
-			inv.UsageSource = invocation.UsageSourceUpstream
-		}
-		wantsJSON := isNativeArkInbound || strings.Contains(strings.ToLower(c.GetHeader("Accept")), "application/json") || multiOrVideo
-		if wantsJSON || firstAudioURL == "" {
-			ct = "application/json; charset=utf-8"
-		} else if audioBytes, dlCT, dlErr := r.downloadGeneratedAudio(c.Request.Context(), firstAudioURL); dlErr == nil && len(audioBytes) > 0 {
-			raw = audioBytes
-			ct = cmp.Or(dlCT, audioMIMEType(respFormat))
-		} else {
-			ct = "application/json; charset=utf-8"
-		}
-	}
-	c.Data(http.StatusOK, ct, raw)
-
 	// BYOK 费率（0044）：命中自有渠道按费率结算（非 BYOK=1，actual==cost 原语义不变）
 	byok := r.byokFactor(winCh, key.OrgID)
 	winBinding, winRule, winPrice, winTM := r.settleBillingContext(winCh, req.Model, bRule, timeMult, price, inv)
@@ -335,17 +301,13 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	inv.CostUSD = actual
 	inv.StatusCode = http.StatusOK
 	respForLog := ""
-	ctLower := strings.ToLower(ct)
-	isTextOrJSON := strings.Contains(ctLower, "json") || strings.Contains(ctLower, "text/")
 	if logContentEnabled {
-		respForLog = fmt.Sprintf(`{"content_type":%q,"bytes":%d}`, ct, len(raw))
-		if isTextOrJSON {
-			respForLog = string(raw)
+		respForLog = fmt.Sprintf(`{"content_type":%q,"bytes":%d}`, delivered.contentType, delivered.bytes)
+		if strings.Contains(delivered.contentType, "json") {
+			respForLog = string(delivered.pending)
 		}
-	} else if isTextOrJSON {
-		respForLog = string(raw)
 	}
-	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, respForLog, false, billingDetail, buildCountUsageJSON(chars, 0))
+	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, respForLog, inv.IsStream, billingDetail, buildCountUsageJSON(chars, 0))
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }
 
@@ -365,14 +327,14 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	}
 	inv.Modality = invocation.ModalityAudioSTT
 
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
+	body, err := readResponseBody(c.Request.Body, maxRequestBodySize)
 	if err != nil {
 		relayErr(c, http.StatusBadRequest, "cannot read request body")
 		return
 	}
 	ctHeader := c.GetHeader("Content-Type")
-	model := multipartField(body, ctHeader, "model")
-	if model == "" {
+	model, format, valid := speechForm(body, ctHeader)
+	if !valid {
 		relayErr(c, http.StatusBadRequest, "multipart form with a model field is required")
 		return
 	}
@@ -447,9 +409,13 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 		} else {
 			inv.ForwardRuleEID = ""
 		}
-		upBody, upCT := r.mappedMultipartBody(ch, body, ctHeader, model)
+		actual := r.ResolveUpstreamModel(ch, model)
+		if !supportedTranscription(ch, key.OrgID, actual, suffix, format) {
+			return nil, &relayInputError{message: "unsupported audio response_format for this model"}
+		}
+		upBody, upCT := mappedMultipartWithUpstream(body, ctHeader, model, actual)
 		hr, e := buildForwardModeRequest(ctx, ch, fwd, cred, upCT, upBody, func() (*http.Request, error) {
-			url, ah, av, uerr := audioUpstreamURL(ch, r.ResolveUpstreamModel(ch, model), suffix)
+			url, ah, av, uerr := audioUpstreamURL(ch, actual, suffix)
 			if uerr != nil {
 				return nil, uerr
 			}
@@ -494,7 +460,13 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	}
 	ct := resp.Header.Get("Content-Type")
 	if ct == "" {
-		ct = "application/json"
+		ct = map[string]string{"json": "application/json", "verbose_json": "application/json", "vtt": "text/vtt", "text": "text/plain", "srt": "application/x-subrip"}[format]
+	}
+	if !validTranscription(raw, ct, format) {
+		r.release(hold.ID)
+		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "invalid transcription format")
+		relayErr(c, http.StatusBadGateway, "invalid upstream audio transcription")
+		return
 	}
 	c.Data(http.StatusOK, ct, raw)
 
@@ -636,7 +608,7 @@ func mappedMultipartWithUpstream(body []byte, contentType, platformModel, upstre
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	for {
-		p, e := mr.NextPart()
+		p, e := mr.NextRawPart()
 		if e == io.EOF {
 			break
 		}
@@ -645,7 +617,7 @@ func mappedMultipartWithUpstream(body []byte, contentType, platformModel, upstre
 		}
 		if p.FormName() == "model" && p.FileName() == "" {
 			_ = p.Close()
-			if w, we := mw.CreateFormField("model"); we != nil {
+			if w, we := mw.CreatePart(p.Header); we != nil {
 				return body, contentType
 			} else if _, we := io.WriteString(w, upstream); we != nil {
 				return body, contentType

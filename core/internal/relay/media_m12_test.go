@@ -1,0 +1,554 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/textproto"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const (
+	mediaSpeechPath  = "/v1/audio/speech"
+	mediaSpeechBody  = `{"model":"alias","input":"你好","voice":"a"}`
+	nativeSpeechPath = "/api/v3/tts/unidirectional/sse"
+)
+
+func speechGrant(output string) string {
+	return `{"media_capabilities":[{"org_id":1,"provider":"openai","model":"fixture-tts","config_id":0,"adapter":"audio-v1","action":"speech","input":"json","output":"` + output + `","enabled":true}]}`
+}
+
+// Real MPEG-1 Layer III frames. The zero side information encodes silence.
+func silentFrames(n int) []byte {
+	return bytes.Repeat(append([]byte{0xff, 0xfb, 0x90, 0xc0}, make([]byte, 413)...), n)
+}
+
+func sampleWAV() []byte {
+	wav := append([]byte("RIFF....WAVEfmt "), make([]byte, 20)...)
+	wav = append(wav, []byte("data....")...)
+	wav = append(wav, make([]byte, 48)...)
+	for at, n := range map[int]int{4: len(wav) - 8, 16: 16, 20: 65537, 24: 24000, 28: 48000, 32: 16<<16 | 2, 40: len(wav) - 44} {
+		binary.LittleEndian.PutUint32(wav[at:], uint32(n))
+	}
+	return wav
+}
+
+func (g *mediaGateway) audioRule(t *testing.T, target string) {
+	t.Helper()
+	for _, q := range []string{
+		`CREATE TABLE model_rule_bindings(model TEXT, forward_rule_ids TEXT, is_active INTEGER)`,
+		`INSERT INTO model_rule_bindings VALUES('alias','[1]',1)`,
+		`CREATE TABLE forward_rules(id INTEGER PRIMARY KEY, eid TEXT,category TEXT,config_json TEXT,is_active INTEGER,sort_order INTEGER)`,
+		`INSERT INTO forward_rules VALUES(1,'00001','音频','{"target_type":"` + target + `","path_rewrite":{"old":"/v1/audio/speech","new":"/api/v3/tts/unidirectional/sse"},"auth_type":"bearer"}',1,0)`,
+	} {
+		if err := g.DB.Exec(q).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestM12Audio(t *testing.T) {
+	for _, kind := range []string{"binary", "events", "native"} {
+		t.Run(kind, func(t *testing.T) { testM12Chunks(t, kind) })
+	}
+	for _, kind := range []string{"cancel", "first-timeout", "idle-timeout", "truncated", "upstream-error", "oversized-event"} {
+		t.Run(kind, func(t *testing.T) { testM12Abort(t, kind) })
+	}
+
+	t.Run("input-limits", testM12Limits)
+	t.Run("payloads", testM12Payloads)
+	t.Run("preserve-utf8", func(t *testing.T) {
+		b, _ := buildVolcengineTTSBody(map[string]any{"input": " 你好 \n"}, nil)
+		var result struct {
+			Params struct {
+				Text string `json:"text"`
+			} `json:"req_params"`
+		}
+		if json.Unmarshal(b, &result) != nil || result.Params.Text != " 你好 \n" {
+			t.Error("adapter trimmed input")
+		}
+		for _, v := range []map[string]any{
+			{"input": strings.Repeat("字", 10001)},
+			{"content": []any{map[string]any{"type": "text", "text": strings.Repeat("字", 10001)}}},
+		} {
+			if _, _, _, _, err := buildVolcArkAudio15Body(v, "fixture", true, nil); err == nil {
+				t.Error("adapter silently accepted text above limit")
+			}
+		}
+	})
+	t.Run("event-parser", func(t *testing.T) {
+		for _, broken := range []string{"data: {\"data\":\"AQI=\"}\n\n", "data: {\"data\":\"A\"}\n\ndata: [DONE]\n\n", "data: {broken}\n\ndata: [DONE]\n\n", "data: [DONE]\n\n"} {
+			if _, err := decodeVolcengineTTSSSE([]byte(broken)); err == nil {
+				t.Error("accepted missing terminal, malformed or empty audio")
+			}
+		}
+		got, err := decodeVolcengineTTSSSE([]byte("data: {\"data\":\"AQ\"}\n\ndata: {\"data\":\"I=\"}\n\ndata: {\"data\":\"Aw==\"}\n\ndata: [DONE]\n\n"))
+		if err != nil || !bytes.Equal(got, []byte{1, 2, 3}) {
+			t.Error("base64 chunks not joined")
+		}
+	})
+
+	t.Run("response-forms", testM12Forms)
+	t.Run("compatibility", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, target, input, ct, reply string
+			want                           int
+		}{
+			{"masked-text", "volcengine_audio_gen", `{"model":"alias","input":"x","text_prompt":"` + strings.Repeat("文", 3001) + `"}`, "application/json", `{"url":"wrong"}`, 400},
+			{"masked-error", "volcengine_ark_audio", mediaSpeechBody, "application/json", `{"error":"private","content":{"audios":[{"url":"https://a.invalid/x"},{"url":"https://a.invalid/y"}]}}`, 502},
+			{"compat-sse", "volcengine_tts", mediaSpeechBody, "text/plain", "data: {\"data\":\"" + base64.StdEncoding.EncodeToString(silentFrames(2)) + "\"}\n\ndata: [DONE]\n\n", 200},
+		} {
+			var hits atomic.Int32
+			g := newMediaGateway(t, "openai", "fixture-tts", "{}", func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Content-Type", tc.ct)
+				_, _ = io.WriteString(w, tc.reply)
+			})
+			g.audioRule(t, tc.target)
+			resp := g.post(t, t.Context(), mediaSpeechPath, "application/json", []byte(tc.input))
+			got, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != tc.want || tc.want == 400 && hits.Load() != 0 || tc.want == 200 && !bytes.Equal(got, silentFrames(2)) || bytes.Contains(got, []byte("private")) {
+				t.Errorf("%s: code=%d calls=%d", tc.name, resp.StatusCode, hits.Load())
+			}
+		}
+	})
+	t.Run("transcription-translation", testM12STT)
+}
+
+func testM12Chunks(t *testing.T, kind string) {
+	t.Helper()
+	source := silentFrames(3)
+	enc := base64.StdEncoding.EncodeToString(source)
+	parts := []string{string(source[:417]), string(source[417:834]), string(source[834:])}
+	upstreamCT, downstreamCT, path, grant := "audio/mpeg", "audio/mpeg", mediaSpeechPath, "mp3"
+	terminal := ""
+	if kind != "binary" {
+		upstreamCT = "text/event-stream; charset=utf-8"
+		for i, s := range []string{enc[:558], enc[558:1113], enc[1113:]} {
+			parts[i] = fmt.Sprintf("event: audio\r\ndata: {\"message\":\"事件%d\",\r\ndata: \"code\":0,\"data\":%q}\r\n\r\n", i, s)
+		}
+		terminal = "data: [DONE]\r\n\r\n"
+	}
+	want := source
+	first := source[:417]
+	if kind == "native" {
+		path = nativeSpeechPath
+		grant = "sse"
+		downstreamCT = upstreamCT
+		want = []byte(strings.Join(parts, "") + terminal)
+		first = []byte(parts[0])
+	}
+	gate := make(chan struct{})
+	released := make(chan struct{})
+	g := newMediaGateway(t, "openai", "fixture-tts", speechGrant(grant), func(w http.ResponseWriter, r *http.Request) {
+		defer close(released)
+		start := time.Now()
+		w.Header().Set("Content-Type", upstreamCT)
+		for i, delay := range []time.Duration{0, 100 * time.Millisecond, 300 * time.Millisecond} {
+			select {
+			case <-time.After(time.Until(start.Add(delay))):
+			case <-r.Context().Done():
+				return
+			}
+			cut := 2
+			if kind != "binary" {
+				cut = strings.Index(parts[i], "事") + 1
+			}
+			_, _ = io.WriteString(w, parts[i][:cut])
+			w.(http.Flusher).Flush()
+			_, _ = io.WriteString(w, parts[i][cut:])
+			w.(http.Flusher).Flush()
+		}
+		select {
+		case <-gate:
+		case <-r.Context().Done():
+			return
+		case <-time.After(1200 * time.Millisecond):
+			t.Error("gateway waited for upstream EOF before emitting the first frame")
+			return
+		}
+		select {
+		case <-time.After(time.Until(start.Add(time.Second))):
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, terminal)
+	})
+	if kind != "binary" {
+		g.audioRule(t, "volcengine_tts")
+	}
+	start := time.Now()
+	resp := g.post(t, t.Context(), path, "application/json", []byte(mediaSpeechBody))
+	buf := make([]byte, len(first))
+	_, err := io.ReadFull(resp.Body, buf)
+	elapsed := time.Since(start)
+	close(gate)
+	if err != nil || resp.StatusCode != 200 || !bytes.Equal(first, buf) || resp.Header.Get("Content-Type") != downstreamCT {
+		t.Fatalf("first frame lost: status=%d ct=%q err=%v", resp.StatusCode, resp.Header.Get("Content-Type"), err)
+	}
+	select {
+	case <-released:
+		t.Error("upstream already closed at first frame")
+	default:
+	}
+	remaining, err := io.ReadAll(resp.Body)
+	actual := sha256.Sum256(append(buf, remaining...))
+	if err != nil || actual != sha256.Sum256(want) {
+		t.Fatalf("bytes/order changed: %x %v", actual, err)
+	}
+	select {
+	case <-released:
+	case <-time.After(time.Second):
+		t.Fatal("upstream connection retained")
+	}
+	t.Logf("first=%v total=%v sha256=%x", elapsed, time.Since(start), actual)
+	g.checkCost(t, "0.00003")
+}
+
+func testM12Abort(t *testing.T, mode string) {
+	var calls atomic.Int32
+	done := make(chan struct{})
+	g := newMediaGateway(t, "openai", "fixture-tts", speechGrant("mp3"), func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		defer close(done)
+		w.Header().Set("Content-Type", "text/event-stream")
+		write := func(data string) { _, _ = io.WriteString(w, "data: "+data+"\n\n"); w.(http.Flusher).Flush() }
+		switch mode {
+		case "first-timeout":
+			write(`{"message":"not audio"}`)
+		case "oversized-event":
+			write(strings.Repeat("x", sseMaxLineBytes+1))
+			return
+		default:
+			for range 2 {
+				write(`{"data":"` + base64.StdEncoding.EncodeToString(silentFrames(1)) + `"}`)
+			}
+			if mode == "truncated" {
+				return
+			}
+			if mode == "upstream-error" {
+				write(`{"code":1234,"message":"private"}`)
+				return
+			}
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(1100 * time.Millisecond):
+			t.Error("upstream read remained blocked")
+		}
+	})
+	g.audioRule(t, "volcengine_tts")
+	if mode == "first-timeout" || mode == "idle-timeout" {
+		g.ConfigureTimeouts(2*time.Second, 180*time.Millisecond, 200*time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	resp := g.post(t, ctx, mediaSpeechPath, "application/json", []byte(mediaSpeechBody))
+	if mode == "cancel" {
+		chunk := make([]byte, 417)
+		if _, err := io.ReadFull(resp.Body, chunk); err != nil || !bytes.Equal(chunk, silentFrames(1)) {
+			t.Fatal("no playable audio before cancellation")
+		}
+		cancel()
+		resp.Body.Close()
+	} else {
+		data, _ := io.ReadAll(resp.Body)
+		switch mode {
+		case "first-timeout":
+			if resp.StatusCode != 504 {
+				t.Fatalf("timeout status=%d", resp.StatusCode)
+			}
+		case "oversized-event":
+			if resp.StatusCode != 502 {
+				t.Fatalf("oversized event status=%d", resp.StatusCode)
+			}
+		default:
+			if resp.StatusCode != 200 || !bytes.Equal(data, silentFrames(2)) || resp.Trailer.Get("X-LAIAI-Audio-Status") != "incomplete" {
+				t.Fatalf("truncated audio altered or presented as complete: status=%d size=%d trailer=%q", resp.StatusCode, len(data), resp.Trailer.Get("X-LAIAI-Audio-Status"))
+			}
+		}
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("upstream connection leaked")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("replayed audio %d times", calls.Load())
+	}
+}
+
+func testM12Limits(t *testing.T) {
+	for _, v := range []struct {
+		target string
+		limit  int
+	}{{"volcengine_ark_audio", 10000}, {"volcengine_audio_gen", 3000}, {"volcengine_tts", 3000}} {
+		t.Run(v.target, func(t *testing.T) {
+			var calls atomic.Int32
+			cfg := "{}"
+			if v.target == "volcengine_tts" {
+				// This resource has its own verified limit. Other TTS resources do
+				// not inherit the 1.0 audio generation model's character cap.
+				cfg = strings.Replace(speechGrant("mp3"), `"enabled":true`, `"enabled":true,"max_chars":3000`, 1)
+			}
+			g := newMediaGateway(t, "openai", "fixture-tts", cfg, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				body, _ := io.ReadAll(r.Body)
+				if !bytes.Contains(body, []byte(strings.Repeat("字", v.limit))) {
+					t.Error("text silently truncated")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if v.target == "volcengine_tts" {
+					_, _ = fmt.Fprintf(w, `{"code":0,"data":"%s"}`, base64.StdEncoding.EncodeToString(silentFrames(2)))
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"content":{"audios":[{"url":"https://assets.invalid/1"},{"url":"https://assets.invalid/2"}]}}`)
+			})
+			g.audioRule(t, v.target)
+			for _, n := range []int{0, v.limit + 1, v.limit} {
+				raw, _ := json.Marshal(map[string]any{"model": "alias", "input": strings.Repeat("字", n), "voice": "test"})
+				resp := g.post(t, t.Context(), mediaSpeechPath, "application/json", raw)
+				b, _ := io.ReadAll(resp.Body)
+				if n != v.limit {
+					if resp.StatusCode != 400 || calls.Load() != 0 || n > 0 && !bytes.Contains(b, []byte(fmt.Sprint(v.limit))) {
+						t.Errorf("invalid input n=%d status=%d calls=%d", n, resp.StatusCode, calls.Load())
+					}
+				} else if resp.StatusCode != 200 || calls.Load() != 1 {
+					t.Errorf("exact limit n=%d status=%d calls=%d", n, resp.StatusCode, calls.Load())
+				}
+			}
+		})
+	}
+}
+
+func testM12Forms(t *testing.T) {
+	for _, kind := range []string{"broken-media", "json-error", "bad-download", "wav", "wrong-codec", "empty-audio", "passthrough-disabled", "sse-json-error"} {
+		t.Run(kind, func(t *testing.T) {
+			var hit atomic.Int32
+			g := newMediaGateway(t, "openai", "fixture-tts", "{}", func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "GET" {
+					hit.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"error":"private"}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				switch kind {
+				case "broken-media":
+					_, _ = io.WriteString(w, `{"url":"wrong"}`)
+				case "bad-download":
+					_, _ = fmt.Fprintf(w, `{"url":"http://%s/file"}`, r.Host)
+				case "json-error":
+					_, _ = io.WriteString(w, `{"error":{"message":"private"}}`)
+				case "wav", "wrong-codec":
+					w.Header().Set("Content-Type", "audio/wav")
+					_, _ = w.Write(sampleWAV())
+				case "empty-audio":
+					w.Header().Set("Content-Type", "audio/mpeg")
+				case "passthrough-disabled":
+					w.Header().Set("Content-Type", "audio/mpeg")
+					_, _ = w.Write(silentFrames(2))
+				case "sse-json-error":
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, "data: {\"code\":999,\"message\":\"private\"}\n\n")
+				}
+			})
+			if kind == "broken-media" || kind == "json-error" || kind == "bad-download" {
+				g.audioRule(t, "volcengine_ark_audio")
+				if err := g.DB.Exec("INSERT INTO ext_settings VALUES('advanced_custom_allow_private','true')").Error; err != nil {
+					t.Fatal(err)
+				}
+			} else if kind == "sse-json-error" {
+				g.audioRule(t, "volcengine_tts")
+			}
+			body := mediaSpeechBody
+			if kind == "wav" {
+				body = `{"model":"alias","input":"你好","response_format":"wav"}`
+			}
+			resp := g.post(t, t.Context(), mediaSpeechPath, "application/json", []byte(body))
+			data, _ := io.ReadAll(resp.Body)
+			switch kind {
+			case "wav", "passthrough-disabled":
+				want := silentFrames(2)
+				if kind == "wav" {
+					want = sampleWAV()
+				}
+				if resp.StatusCode != 200 || !bytes.Equal(want, data) {
+					t.Error("synchronous audio changed")
+				}
+			default:
+				if resp.StatusCode != 502 || bytes.Contains(data, []byte("private")) {
+					t.Fatalf("failed media mislabeled as audio or leaked details: status=%d", resp.StatusCode)
+				}
+				g.checkCost(t, "0")
+			}
+			if kind == "bad-download" && hit.Load() != 1 {
+				t.Error("wrong download count")
+			}
+		})
+	}
+}
+
+func testM12STT(t *testing.T) {
+	for _, action := range []string{"transcriptions", "translations"} {
+		for _, tc := range []struct {
+			format, ct, reply, model string
+			want                     int
+		}{
+			{"text", "text/plain; charset=utf-8", "传入文字", "whisper-1", 200},
+			{"text", "text/plain", "123", "whisper-1", 200},
+			{"json", "application/json", `{"text":"hello","extension":1}`, "whisper-1", 200},
+			{"verbose_json", "application/json", `{"text":"hello","segments":[],"duration":1}`, "whisper-1", 200},
+			{"srt", "application/x-subrip", "1\n00:00:00,000 --> 00:00:01,000\nhello\n", "whisper-1", 200},
+			{"vtt", "text/vtt", "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello\n", "whisper-1", 200},
+			{"srt", "application/json", `{"text":"hello"}`, "whisper-1", 502},
+			{"json", "application/json", `{"error":"private"}`, "whisper-1", 502},
+			{"text", "application/json", `{"error":"private"}`, "whisper-1", 502},
+			{"verbose_json", "application/json", `{"text":"hello"}`, "whisper-1", 502},
+			{"invalid", "text/plain", "bad", "whisper-1", 400},
+			{"vtt", "text/vtt", "bad", "gpt-4o-transcribe", 400},
+		} {
+			t.Run(action+"-"+tc.format, func(t *testing.T) {
+				var calls atomic.Int32
+				wav := sampleWAV()
+				g := newMediaGateway(t, "openai", tc.model, "{}", func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					if r.URL.Path != "/audio/"+action || r.ParseMultipartForm(1<<20) != nil {
+						t.Error("request not preserved")
+						return
+					}
+					file, h, err := r.FormFile("file")
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer file.Close()
+					got, _ := io.ReadAll(file)
+					if !bytes.Equal(got, wav) || h.Filename != "原始.wav" || h.Header.Get("Content-Type") != "audio/wav" || r.FormValue("model") != tc.model || !slices.Equal(r.MultipartForm.Value["timestamp_granularities[]"], []string{"word", "segment"}) || r.FormValue("response_format") != tc.format || r.FormValue("language") != "zh" {
+						t.Error("changed file, form fields or model alias")
+					}
+					w.Header().Set("Content-Type", tc.ct)
+					_, _ = io.WriteString(w, tc.reply)
+				})
+				var b bytes.Buffer
+				mw := multipart.NewWriter(&b)
+				_ = mw.WriteField("model", "alias")
+				_ = mw.WriteField("timestamp_granularities[]", "word")
+				part, _ := mw.CreatePart(textproto.MIMEHeader{"Content-Type": {"audio/wav"}, "Content-Disposition": {`form-data; name="file"; filename="原始.wav"`}})
+				_, _ = part.Write(wav)
+				_ = mw.WriteField("response_format", tc.format)
+				_ = mw.WriteField("timestamp_granularities[]", "segment")
+				_ = mw.WriteField("language", "zh")
+				_ = mw.Close()
+				resp := g.post(t, t.Context(), "/v1/audio/"+action, mw.FormDataContentType(), b.Bytes())
+				data, _ := io.ReadAll(resp.Body)
+				if resp.StatusCode != tc.want || tc.want == 400 && calls.Load() != 0 || bytes.Contains(data, []byte("private")) {
+					t.Fatalf("status=%d want=%d calls=%d", resp.StatusCode, tc.want, calls.Load())
+				}
+				if tc.want == 200 {
+					if string(data) != tc.reply || resp.Header.Get("Content-Type") != tc.ct {
+						t.Fatal("response format, bytes or content-type changed")
+					}
+					g.checkCost(t, "0.006")
+				} else {
+					g.checkCost(t, "0")
+				}
+			})
+		}
+	}
+}
+
+// PCM has no magic bytes. An even-sized JSON error or a mismatched MIME
+// declaration must never be sent as samples or charged as successful speech.
+func testM12Payloads(t *testing.T) {
+	for _, tc := range []struct {
+		name, format, ct string
+		data             []byte
+		status           int
+	}{
+		{"declared_json", "pcm", "application/json", []byte(`{"error":"private!"}`), 502},
+		{"mismatched_audio_type", "mp3", "audio/wav", silentFrames(1), 502},
+		{"untyped_json", "pcm", "application/octet-stream", []byte(`{"error":"private!"}`), 502},
+		{"mislabelled_json", "pcm", "audio/pcm", []byte(`{"error":"private!"}`), 502},
+		{"binary_pcm", "pcm", "application/octet-stream", []byte{0x7b, 0, 0, 0, 1, 0}, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, cfg := range []string{"{}", speechGrant(tc.format)} {
+				g := newMediaGateway(t, "openai", "fixture-tts", cfg, func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", tc.ct)
+					_, _ = w.Write(tc.data[:1])
+					w.(http.Flusher).Flush()
+					_, _ = w.Write(tc.data[1:])
+				})
+				in := fmt.Sprintf(`{"model":"alias","input":"hello","response_format":%q}`, tc.format)
+				resp := g.post(t, t.Context(), mediaSpeechPath, "application/json", []byte(in))
+				got, err := io.ReadAll(resp.Body)
+				if err != nil || resp.StatusCode != tc.status || bytes.Contains(got, []byte("private!")) {
+					t.Fatalf("status=%d want %d error=%v", resp.StatusCode, tc.status, err)
+				}
+				if tc.status == 200 {
+					if !bytes.Equal(got, tc.data) || resp.Header.Get("Content-Type") != "audio/pcm" {
+						t.Fatal("binary PCM altered")
+					}
+				} else {
+					g.checkCost(t, "0")
+				}
+			}
+		})
+	}
+	t.Run("split_mp3_footer", func(t *testing.T) {
+		footer := append([]byte("TAG"), make([]byte, 125)...)
+		release := make(chan struct{})
+		g := newMediaGateway(t, "openai", "fixture-tts", speechGrant("mp3"), func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "audio/mpeg")
+			_, _ = w.Write(silentFrames(1))
+			w.(http.Flusher).Flush()
+			select {
+			case <-release:
+			case <-time.After(time.Second):
+				return
+			}
+			_, _ = w.Write(footer[:8])
+			w.(http.Flusher).Flush()
+			_, _ = w.Write(footer[8:])
+		})
+		resp := g.post(t, t.Context(), mediaSpeechPath, "application/json", []byte(mediaSpeechBody))
+		close(release)
+		got, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != 200 || !bytes.Equal(got, append(silentFrames(1), footer...)) || resp.Trailer.Get(speechTrailer) != "complete" {
+			t.Fatalf("footer truncated: %d err=%v", len(got), err)
+		}
+	})
+	t.Run("drip_bytes_are_not_playable_progress", func(t *testing.T) {
+		g := newMediaGateway(t, "openai", "fixture-tts", speechGrant("mp3"), func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "audio/mpeg")
+			for _, b := range silentFrames(1)[:6] {
+				_, _ = w.Write([]byte{b})
+				w.(http.Flusher).Flush()
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+			_, _ = w.Write(silentFrames(1)[6:])
+		})
+		g.ConfigureTimeouts(2*time.Second, 150*time.Millisecond, 500*time.Millisecond)
+		resp := g.post(t, t.Context(), mediaSpeechPath, "application/json", []byte(mediaSpeechBody))
+		if resp.StatusCode != 504 {
+			t.Fatalf("expected pre-commit timeout, got %d", resp.StatusCode)
+		}
+		g.checkCost(t, "0")
+	})
+}

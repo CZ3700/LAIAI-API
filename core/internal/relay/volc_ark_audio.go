@@ -9,9 +9,9 @@ import (
 	"maps"
 	"math"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/shopspring/decimal"
@@ -27,18 +27,6 @@ var standardOpenAIVoiceNames = map[string]bool{
 	"alloy": true, "ash": true, "ballad": true, "coral": true,
 	"echo": true, "fable": true, "onyx": true, "nova": true,
 	"sage": true, "shimmer": true, "verse": true,
-}
-
-func truncateArkAudioRunes(s string, maxRunes int) string {
-	s = strings.TrimSpace(s)
-	if maxRunes <= 0 || s == "" {
-		return ""
-	}
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
-		return s
-	}
-	return string(runes[:maxRunes])
 }
 
 func normalizeVolcArkOutputFormat(raw string, defaultFmt string) string {
@@ -93,11 +81,11 @@ func extractInboundAudioText(rawMap map[string]any) string {
 	if rawMap == nil {
 		return ""
 	}
-	if s := strFromMap(rawMap, "input", "text_prompt", "prompt"); s != "" {
+	if s := audioText(rawMap, "input", "text_prompt", "prompt"); s != "" {
 		return s
 	}
 	if rp, ok := rawMap["req_params"].(map[string]any); ok {
-		if s := strFromMap(rp, "text"); s != "" {
+		if s := audioText(rp, "text"); s != "" {
 			return s
 		}
 	}
@@ -109,7 +97,7 @@ func extractInboundAudioText(rawMap map[string]any) string {
 				continue
 			}
 			if strings.EqualFold(strFromMap(m, "type"), "text") {
-				if txt := strFromMap(m, "text"); txt != "" {
+				if txt := audioText(m, "text"); txt != "" {
 					if sb.Len() > 0 {
 						sb.WriteByte('\n')
 					}
@@ -284,11 +272,14 @@ func buildVolcArkAudio15Body(rawMap map[string]any, upModel string, preferMP3 bo
 			cm := maps.Clone(m)
 			tp := strings.ToLower(strFromMap(cm, "type"))
 			if tp == "text" {
-				if feat.Version == "dubbing" {
-					continue
+				txt := audioText(cm, "text")
+				if feat.Version == "dubbing" && txt != "" {
+					return orig, defaultFmt, feat, 0, errors.New("dubbing does not support text input")
 				}
-				txt := truncateArkAudioRunes(strFromMap(cm, "text"), volcArkAudioMaxPromptRunes)
-				chars += int64(len([]rune(txt)))
+				chars += int64(utf8.RuneCountInString(txt))
+				if chars > volcArkAudioMaxPromptRunes {
+					return orig, defaultFmt, feat, chars, audioLimitError(volcArkAudioMaxPromptRunes)
+				}
 				cm["text"] = txt
 			}
 			sanitizedContent = append(sanitizedContent, cm)
@@ -348,9 +339,11 @@ func buildVolcArkAudio15Body(rawMap map[string]any, upModel string, preferMP3 bo
 	}
 
 	// Translate OpenAI /v1/audio/speech or Seed-Audio 1.0 payload into 1.5 Ark content[] structure.
-	rawText := extractInboundAudioText(rawMap)
-	text := truncateArkAudioRunes(rawText, volcArkAudioMaxPromptRunes)
-	chars := int64(len([]rune(text)))
+	text := extractInboundAudioText(rawMap)
+	chars := int64(utf8.RuneCountInString(text))
+	if chars > volcArkAudioMaxPromptRunes {
+		return orig, defaultFmt, feat, chars, audioLimitError(volcArkAudioMaxPromptRunes)
+	}
 
 	content := make([]map[string]any, 0, 4)
 	audioRefs := 0
@@ -458,7 +451,10 @@ func buildVolcArkAudio15Body(rawMap map[string]any, upModel string, preferMP3 bo
 		return orig, defaultFmt, feat, chars, errors.New("seed-audio 1.5 does not allow mixing reference_image with audio or video references")
 	}
 
-	if text != "" && vidRole != "dubbing_video" {
+	if text != "" && vidRole == "dubbing_video" {
+		return orig, defaultFmt, feat, chars, errors.New("dubbing does not support text input")
+	}
+	if text != "" {
 		content = append(content, map[string]any{
 			"type": "text",
 			"text": text,
@@ -578,7 +574,7 @@ func buildVolcAudio10Body(rawMap map[string]any, upModel string, orig []byte) ([
 		}
 		return orig, outFmt
 	}
-	text := truncateArkAudioRunes(extractInboundAudioText(rawMap), 3000)
+	text := extractInboundAudioText(rawMap)
 	outFmt := normalizeVolcArkOutputFormat(strFromMap(rawMap, "response_format", "output_format", "format"), "mp3")
 	sr := numFromAny(rawMap["sample_rate"])
 	if sr <= 0 {
@@ -661,13 +657,12 @@ func ParseVolcArkAudio15Response(raw []byte) (respID, firstAudioURL string, mult
 }
 
 func (r *Relay) downloadGeneratedAudio(ctx context.Context, audioURL string) ([]byte, string, error) {
-	u, err := url.Parse(strings.TrimSpace(audioURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	if !validMediaURL(audioURL) {
 		return nil, "", errors.New("invalid audio url")
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.String(), nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, audioURL, nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -676,13 +671,17 @@ func (r *Relay) downloadGeneratedAudio(ctx context.Context, audioURL string) ([]
 	if err != nil {
 		return nil, "", err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	body := wrapCompressedBody(resp)
+	defer body.Close()
+	if resp.StatusCode != http.StatusOK {
 		return nil, "", fmt.Errorf("download generated audio failed: HTTP %d", resp.StatusCode)
 	}
-	data, err := readResponseBody(wrapCompressedBody(resp), volcArkAudioDownloadLimit)
+	data, err := readResponseBody(body, volcArkAudioDownloadLimit)
 	if err != nil {
 		return nil, "", err
+	}
+	if len(data) == 0 {
+		return nil, "", errInvalidOutput
 	}
 	return data, strings.TrimSpace(resp.Header.Get("Content-Type")), nil
 }

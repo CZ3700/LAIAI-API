@@ -860,7 +860,7 @@ func TestSeedAudio15MigrationProbeGatewayAndBackfill(t *testing.T) {
 			_, _ = w.Write([]byte(`{"id":"cg-20261214-001","model":"doubao-seed-audio-1-5-261128","content":{"audios":[{"url":"` + mockURL + `/dl/out.opus"}]},"output_format":"` + cmpStr(body["output_format"], "wav") + `","usage":{"duration_ms":` + strconv.Itoa(durMs) + `,"final_duration_ms":` + strconv.Itoa(durMs-100) + `}}`))
 		case "/dl/out.opus":
 			w.Header().Set("Content-Type", "audio/ogg")
-			_, _ = w.Write([]byte("OGGS-FAKE-AUDIO-15"))
+			_, _ = w.Write(fixtureOpus())
 		default:
 			pollHits.Add(1)
 			http.NotFound(w, r)
@@ -959,7 +959,7 @@ func TestSeedAudio15MigrationProbeGatewayAndBackfill(t *testing.T) {
 		"response_format": "opus",
 		"speed":           1.0,
 	})
-	if wOAI.Code != http.StatusOK || wOAI.Body.String() != "OGGS-FAKE-AUDIO-15" {
+	if wOAI.Code != http.StatusOK || wOAI.Body.String() != string(fixtureOpus()) {
 		t.Fatalf("OpenAI /v1/audio/speech = %d ct=%q body=%q", wOAI.Code, wOAI.Header().Get("Content-Type"), wOAI.Body.String())
 	}
 	if lastGenBody["output_format"] != "ogg_opus" {
