@@ -17,6 +17,7 @@ import sys
 import time
 
 from build import ARMS, HERE, check_build, digest, fingerprint, require, write_json
+from affinity import cpu_partition
 from cluster import PG_WAL_MB, clean_env, launch, proxy_config
 from evidence import evaluate, read_arm, validate_pair, validate_sessions
 
@@ -190,6 +191,7 @@ def conditions(a, info, rates):
         gate_sha256=info["gate_sha256"],
         routing_matrix_sha256=digest(a.build / "routing-matrix.json"),
         cpu_runtime_threads=a.cpu,
+        cpu_partition=a.cpu_partition,
         go_memory_mib=a.memory_mib,
         resource_boundary="process budgets on shared host",
         storage=dict(
@@ -469,6 +471,7 @@ def main():
         else {scene: {phase: 10 if a.rps is None else a.rps for phase in PHASES} for scene in a.scenes}
     )
     rates = rates_for(a.scenes, raw)
+    a.cpu_partition = cpu_partition(a.cpu)
     settings = conditions(a, info, rates)
     plans = schedule(a, rates)
     reg = dict(

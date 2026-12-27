@@ -15,6 +15,7 @@ import tempfile
 import time
 
 from build import require, write_json, fingerprint
+from affinity import child_placement, sample, service_masks
 
 PG_WAL_MB = 256
 
@@ -161,17 +162,19 @@ def preserve_record(src, dst, compress):
 
 
 class Session:
-    def __init__(self, arm, root, nodes, services, compress):
+    def __init__(self, arm, root, nodes, services, compress, pinned):
         self.arm = arm
         self.root = root
         self.nodes = nodes
         self.services = services
         self.compress = compress
+        self.pinned = pinned
         self.sequence = 0
 
     def execute(self, block, out):
         out.mkdir(parents=True, mode=0o700)
         root, i = self.root, self.sequence
+        before = sample(self.services) if self.pinned else None
         opened = time.monotonic_ns()
         write_json(root / f"plan-{i}.json", block)
         result = root / f"window-{i}.json"
@@ -195,6 +198,8 @@ class Session:
             closed_ns=time.monotonic_ns(),
             processes=[p.proc.pid for p in self.services],
         )
+        if self.pinned:
+            window["affinity"] = dict(before=before, after=sample(self.services))
         write_json(out / "window.json", window)
 
         for folder, _ in self.nodes:
@@ -233,11 +238,14 @@ def launch(arm, args, info):
             timeout=30,
         )
 
+        masks = iter(service_masks(args.cpu_partition, args.nodes)) if args.cpu_partition else None
+
         def start(name, cmd, cwd=root, extra=None):
             env = clean_env(cwd)
             env.update(extra or {})
-            proc = Process(name, cmd, cwd, env)
-            stack.callback(proc.close)
+            with child_placement(next(masks) if masks else None):
+                proc = Process(name, cmd, cwd, env)
+                stack.callback(proc.close)
             return proc
 
         pg = start(
@@ -359,7 +367,7 @@ def launch(arm, args, info):
             extra={"GOMAXPROCS": "4"},
         )
         services = [pg, redis, origin, *[p for _, p in nodes], caddy, drive]
-        yield Session(arm, root, nodes, services, args.compress)
+        yield Session(arm, root, nodes, services, args.compress, masks is not None)
         (root / "stop").touch()
         for folder, process in nodes:
             (folder / "stop").touch()

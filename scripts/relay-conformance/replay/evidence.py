@@ -8,7 +8,8 @@ import math
 import subprocess
 import sys
 
-from build import ARMS, HERE, fingerprint, write_json
+from build import ARMS, HERE, canonical, fingerprint, write_json
+from affinity import service_masks
 
 POOLS = ("A", "B", "C", "D")
 
@@ -447,6 +448,15 @@ def validate_sessions(peers, order, conditions, previous):
         item = peers[arm]
         window = item["stats"]["window"]
         processes = window["processes"]
+        placement = conditions.get("cpu_partition")
+        if placement is not None:
+            masks = service_masks(placement, conditions["nodes"])
+            if conditions.get("cpu_runtime_threads") != 2 or canonical(window.get("affinity")) != canonical(
+                {"before": masks, "after": masks}
+            ):
+                item["missing"].append("gateway or load-generator CPU partition missing or changed")
+        elif "affinity" in window:
+            item["missing"].append("unregistered CPU placement")
         persistent = conditions["mode"] != "study"
         prior = previous[arm]["stats"] if persistent and previous else None
         if not last <= window["open_ns"] < window["closed_ns"]:
