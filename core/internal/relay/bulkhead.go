@@ -25,7 +25,7 @@ func (r *Relay) AcquireDispatchLease(ctx context.Context, ch *Channel, org uint6
 		return nil, http.StatusServiceUnavailable
 	}
 	p := r.capacity.Policy
-	if p.ClassLimit(class) < 0 || (ch == nil && class != "ws_response") || p.Org > 0 && org == 0 {
+	if p.ClassLimit(class) < 0 || (ch == nil && class != "ws_response" && class != "ws_socket") || p.Org > 0 && org == 0 {
 		return nil, http.StatusServiceUnavailable
 	}
 	var parent, target string

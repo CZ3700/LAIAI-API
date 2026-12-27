@@ -1,0 +1,16 @@
+{
+  "version":"anthropic 2.25.0",
+  "path":"/v1/messages",
+  "request":{
+    "model":"claude-sonnet-4-5-20250929","max_tokens":4096,
+    "thinking":{"type":"enabled","budget_tokens":1024},
+    "tools":[{"name":"Read","description":"Read sample.txt","input_schema":{"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]}}],
+    "messages":[
+      {"role":"user","content":"Read sample.txt"},
+      {"role":"assistant","content":[{"type":"thinking","thinking":"one read","signature":"signature-A"},{"type":"tool_use","id":"tool_sample","name":"Read","input":{"file_path":"sample.txt"}}]},
+      {"role":"user","content":[{"type":"tool_result","tool_use_id":"tool_sample","content":"fixture-314159"}]}
+    ]
+  },
+  "expect":{"path":"/v1/messages","fields":["messages","tools","thinking","max_tokens"],"status":200},
+  "events":[{"type":"message","id":"msg_CC","model":"claude-sonnet-4-5-20250929","role":"assistant","content":[{"type":"thinking","thinking":"finished","signature":"signature-B"},{"type":"text","text":"fixture-314159"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":24,"output_tokens":2}}]
+}

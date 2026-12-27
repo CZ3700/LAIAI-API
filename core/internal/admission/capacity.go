@@ -45,7 +45,10 @@ func (p *Pool) Dimensions(org uint64, parent, target string, parentCap int, clas
 			dims = append(dims, Dimension{name, q.Share(limit)})
 		}
 	}
-	if class != "ws_response" {
+	// A realtime connection holds a total slot while its turns add only
+	// response slots. Responses sockets can be idle: only each active turn
+	// spends total and organization capacity. Both use the same class pools.
+	if class != "ws_response" && class != "ws_socket" {
 		add("total", q.Total)
 		if q.Org > 0 {
 			add("org:"+strconv.FormatUint(org, 10), q.Org)
@@ -53,6 +56,12 @@ func (p *Pool) Dimensions(org uint64, parent, target string, parentCap int, clas
 		if Background(class) && q.ReserveInteractive > 0 {
 			dims = append(dims, Dimension{"background", q.Share(q.Total - q.ReserveInteractive)})
 		}
+	}
+	switch class {
+	case "ws_turn":
+		class = "ws_response"
+	case "ws_socket":
+		class = "ws"
 	}
 	add("class:"+class, q.ClassLimit(class))
 	if parent != "" {

@@ -57,6 +57,7 @@ const (
 var StreamDisconnectGrace = 3 * time.Second
 
 type Relay struct {
+	protocol      protocolState
 	draining      atomic.Bool
 	metrics       relayMetrics
 	circuits      circuitStore
@@ -116,8 +117,7 @@ type Relay struct {
 	ratePolAt   time.Time
 	rateEnabled bool
 
-	feedback      atomic.Pointer[feedbackBus]
-	verifiedProbe func(*Channel, string) bool
+	feedback atomic.Pointer[feedbackBus]
 
 	// BYOK 费率缓存（0044，byok.go）
 	byokMu     sync.Mutex
@@ -957,6 +957,7 @@ type chatPayload struct {
 
 	started          time.Time
 	storage          *requestStorage
+	protocol         *protocolEnvelope
 	raw              []byte
 	buf              *bytes.Buffer
 	req              map[string]any
@@ -969,6 +970,9 @@ func (p *chatPayload) release() {
 	}
 	p.raw = nil
 	p.req = nil
+	if p.protocol != nil {
+		p.protocol.blocks = nil
+	}
 	if p.storage != nil {
 		p.storage.release()
 		p.storage = nil
@@ -979,17 +983,28 @@ func (p *chatPayload) release() {
 }
 
 func (r *Relay) HandleChatCompletions(c *gin.Context) {
+	r.handleProtocol(c, nil)
+}
+
+func (r *Relay) handleProtocol(c *gin.Context, envelope *protocolEnvelope) {
+	id := protocolRequestID(c)
 	t0 := r.Now()
 
 	// 1. API Key 认证
 	rawKey := ExtractAPIKey(c)
 	if rawKey == "" {
-		relayErr(c, http.StatusUnauthorized, "missing api key")
+		protocolIngressError(c, http.StatusUnauthorized, "missing api key")
 		return
 	}
-	key, err := r.VerifyAPIKey(c.Request.Context(), rawKey)
+	var key *identity.APIKey
+	var err error
+	if ingressProtocol(c) == "responses" {
+		key, err = identity.VerifyKey(r.DB.WithContext(c.Request.Context()), rawKey, t0)
+	} else {
+		key, err = r.VerifyAPIKey(c.Request.Context(), rawKey)
+	}
 	if err != nil {
-		relayErr(c, http.StatusUnauthorized, "invalid api key")
+		protocolIngressError(c, http.StatusUnauthorized, "invalid api key")
 		return
 	}
 
@@ -998,34 +1013,68 @@ func (r *Relay) HandleChatCompletions(c *gin.Context) {
 		OrgID:     key.OrgID,
 		UserID:    key.UserID,
 		APIKeyID:  key.ID,
-		RequestID: requestID(c, false),
+		RequestID: id,
 		Modality:  invocation.ModalityChat, // anthropic/responses 入站方言同走本链路，同标 chat
 		Protocol:  ingressProtocol(c),      // 入站方言真实记录（排障闭环 0045）：openai|anthropic|responses
 	}
 	setClientMeta(inv, c)
-	c.Header("X-Request-Id", inv.RequestID)
+	recorded := false
 	finish := func(status string, code int, brief string) {
-		if r.Rec == nil {
+		if recorded || r.Rec == nil {
 			return
 		}
+		recorded = true
 		inv.Status, inv.StatusCode, inv.ErrorBrief = status, code, brief
 		inv.DurationMs = int(r.Now().Sub(t0).Milliseconds())
 		r.Rec.Record(inv)
 	}
 
-	// 2. 读请求体（池化读缓冲），取 model / stream / max_tokens
-	rawBody, bodyBuf, err := readBodyPooled(c.Request.Body, maxRequestBodySize)
-	if err != nil {
-		relayErr(c, http.StatusBadRequest, "cannot read request body")
+	// Keep pre-dispatch failures searchable and never double-record a terminal call.
+	defer func() {
+		if !recorded && c.Writer.Status() >= 400 && (envelope == nil || !envelope.managed) {
+			finish(invocation.StatusUpstreamError, c.Writer.Status(), "request rejected")
+		}
+	}()
+
+	if envelope != nil && envelope.ws != nil {
+		releaseTurn, admitted := r.responseCapacity().Turn.acquire(c, key.OrgID, key.ID, id)
+		if !admitted {
+			return
+		}
+		defer releaseTurn()
+	}
+
+	rawBody, bodyBuf, ok := readProtocolBody(c)
+	if !ok {
 		return
+	}
+	if envelope != nil && envelope.decode != nil {
+		var finalize func()
+		rawBody, finalize = envelope.decode(c, rawBody)
+		releaseBodyBuffer(bodyBuf)
+		bodyBuf = nil
+		if rawBody == nil {
+			return
+		}
+		defer finalize()
 	}
 	var parsedReq map[string]any
-	if err := unmarshalJSON(rawBody, &parsedReq); err != nil {
+	if err := parseProtocolRequest(rawBody, &parsedReq, envelope); err != nil || parsedReq == nil {
 		releaseBodyBuffer(bodyBuf)
-		relayErr(c, http.StatusBadRequest, "invalid json")
+		protocolIngressError(c, http.StatusBadRequest, "invalid json")
 		return
 	}
-	payload := &chatPayload{started: t0, raw: rawBody, buf: bodyBuf, req: parsedReq, rawPassthroughOK: true}
+	if envelope == nil {
+		envelope = &protocolEnvelope{}
+	}
+	if envelope.operation == "" {
+		envelope.operation = ModeChat
+	}
+	envelope.orgID, envelope.keyID = key.OrgID, key.ID
+	envelope.relay, envelope.requestID = r, id
+	envelope.policy = r.protocolPolicy()
+	scrubbed := scrubInternalFields(parsedReq, inv.Protocol == "anthropic")
+	payload := &chatPayload{started: t0, raw: rawBody, buf: bodyBuf, req: parsedReq, rawPassthroughOK: !scrubbed && inv.Protocol == "openai", protocol: envelope}
 	rawBody = nil
 	parsedReq = nil
 	defer payload.release()
@@ -1053,8 +1102,9 @@ func (r *Relay) HandleChatCompletions(c *gin.Context) {
 		return
 	}
 	stream, _ := payload.req["stream"].(bool)
+	_, hadProvider := payload.req["provider"]
 	pref := parseProviderPref(payload.req) // provider preference（设计 §4.4）：解析并从转发体剥除
-	if pref != nil {
+	if hadProvider {
 		payload.rawPassthroughOK = false
 	}
 	if _, hasModels := payload.req["models"]; hasModels {
@@ -1064,6 +1114,17 @@ func (r *Relay) HandleChatCompletions(c *gin.Context) {
 	// 主模型"此路不通"类失败（无渠道/上游耗尽/余额或额度不足）自动降级下一模型；
 	// 客户端 400 类与已开始写响应的失败绝不换模型。每个模型独立 hold（serveChatModel 自建自释）。
 	chain := parseModelChain(payload.req, model)
+	inv.Model = model
+	if p := envelope.inspect(payload.req, payload.raw); p != nil {
+		p.write(c)
+		return
+	}
+	if envelope.operation == ModeResponsesWS {
+		stream = true
+	}
+	if envelope.previousID != "" || envelope.operation == ModeResponsesWS || envelope.background || envelope.store {
+		chain = chain[:1]
+	}
 	for i, m := range chain {
 		if i > 0 {
 			// 降级模型重新过模型白名单 + 模型级限流（IP/quota/key RPM 已在入口过、与模型无关）
@@ -1077,7 +1138,6 @@ func (r *Relay) HandleChatCompletions(c *gin.Context) {
 				}
 				continue
 			}
-			payload.req["model"] = m
 			payload.rawPassthroughOK = false
 			r.Log.Warn("model fallback: trying next model", "model", m, "chain_pos", i)
 		}
@@ -1140,8 +1200,13 @@ const (
 func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invocation.Invocation, finish func(string, int, string), payload *chatPayload, model string, stream bool, routePolicy string, pref *providerPref, chainIdx int, last bool, suffixEffort string) chatOutcome {
 	wire := trackWire(c)
 	defer wire.idle()
-	req := payload.req
-	choice, choiceErr := r.affinityFor(c.Request, key, model, req)
+	req := maps.Clone(payload.req)
+	req["model"] = model
+	var choice affinityChoice
+	var choiceErr error
+	if payload.protocol.previousID == "" && payload.protocol.ws == nil && !payload.protocol.background && !payload.protocol.store {
+		choice, choiceErr = r.affinityFor(c.Request, key, model, req)
+	}
 	if choiceErr != nil {
 		finish(invocation.StatusUpstreamError, 400, "explicit session required")
 		relayErr(c, 400, choiceErr.Error())
@@ -1183,8 +1248,9 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	}
 	var suffixBudget int64
 	if suffixEffort != "" {
-		applyReasoningEffort(req, suffixEffort)
-		suffixBudget = reasoningEffortBudget(suffixEffort)
+		required := payload.protocol.required
+		defer func() { payload.protocol.required = required }()
+		suffixBudget = reasoningEffortBudget(payload.protocol.applyEffort(req, suffixEffort))
 		modelRawClean = false
 	}
 	// 扩展思考（Anthropic thinking）：thinking token 计入 output 计费，anthropic 适配器会把上游
@@ -1255,11 +1321,28 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	inv.ForwardRuleEID, inv.BillingRulePID, inv.UpstreamCostRatio = "", "", decimal.NewFromInt(1)
 
 	// 3. 定价与规则解析（优先按路由预测渠道单模型 billing_rule_id 覆盖 → model_rule_bindings + billing_rules → legacy model_prices）
-	if !r.pinInbound(c, finish) {
+	routeSnap, problem := r.planProtocol(c, key, payload.protocol, model, pref)
+	if problem != nil {
+		if !last && problem.status == 503 {
+			return chatNextModel
+		}
+		problem.write(c)
 		return chatDone
 	}
+	// Restrict all price and rule lookups to the same authorized view.
+	// The full snapshot on the envelope is reused for a permitted fallback.
+	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), routeContextKey{r}, routeSnap))
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, model)
-	logContentEnabled := binding != nil && binding.EnableLogContent == 1
+	var first *Channel
+	if payload.protocol.background {
+		first, _ = r.pickRoutedChannel(c.Request.Context(), key, routeSnap, model, 0, nil, nil, routePolicy, pref, 0)
+		if first == nil || usesExtension(first) {
+			bindingUnavailable().write(c)
+			return chatDone
+		}
+		binding, bRule = r.resolveBillingRuleForChannel(first, model)
+	}
+	logContentEnabled := binding != nil && binding.EnableLogContent == 1 && !payload.protocol.sensitive
 	var capturedReqContent, capturedUpstreamReqContent string
 	if logContentEnabled {
 		capturedReqContent = invocation.SanitizeLogContent(string(body), invocation.DefaultMaxLogContentBytes)
@@ -1307,6 +1390,13 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		holdAmount = computeBillingRuleHold(binding, bRule, holdIn, holdOutput, groupRatio, timeMult, reqServiceTier)
 	} else {
 		holdAmount = price.ChatCost(holdIn, 0, holdOutput).Mul(groupRatio) // holdOutput 含 n 倍；按次固定价时忽略 token（gap P2-F）
+	}
+	if payload.protocol.background {
+		funds := responseFunds{Binding: binding, Rule: bRule, Price: price, Hold: holdAmount, Ratio: groupRatio, TimeMultiplier: timeMult, Tier: reqServiceTier,
+			QuotaReserved: key.HasAnyQuotaLimit()}
+		payload.budget.spec = attemptSpec{operation: string(payload.protocol.operation), protocol: inv.Protocol, model: model, input: estIn, output: holdOutput}
+		r.submitResponse(c, key, inv, payload, first, req, suffixBudget, funds)
+		return chatDone
 	}
 	// fallback 链：每模型独立幂等键（绝不共用 hold 跨模型结算错价，设计 §4.4）；
 	// chainIdx=0 保持历史键形（零回归）。
@@ -1370,13 +1460,12 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	exclude := map[uint64]bool{}
 	failedSubs := map[uint64]bool{}
 	budget := &payload.budget
-	budget.spec = attemptSpec{operation: "chat", protocol: inv.Protocol, stream: stream, model: model, input: estIn, output: holdOutput}
+	budget.spec = attemptSpec{operation: string(payload.protocol.operation), protocol: inv.Protocol, stream: stream, model: model, input: estIn, output: holdOutput}
 	defer budget.finishTrace()
 	lastStatus := budget.status
-	effects := hasManagedEffect(req)
+	effects := hasManagedEffect(req) || payload.protocol.previousID != "" || payload.protocol.ws != nil || payload.protocol.background || payload.protocol.store
 
 	// 路由快照取一次（8s 缓存），3 次重试复用同一份；exclude 走内存（WS-2 #1 读瓶颈消除）。
-	routeSnap, snapErr := r.requestRoute(c.Request.Context())
 	origReqCtx := c.Request.Context()
 	var affinityWinner affinityTarget
 	var streamGraceCtx context.Context
@@ -1399,8 +1488,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	// transport retry budget. Reselect only from this frozen request view.
 	for scan := 0; scan <= cursor.maxScans; scan++ {
 		attempt := budget.calls
-		if snapErr != nil {
-			break // 快照加载失败：当作无渠道，落循环后失败处理
+		if attempt > 0 && payload.protocol.ws != nil {
+			break
 		}
 		var pickErr error
 		ch, pickErr = cursor.next(origReqCtx)
@@ -1459,11 +1548,16 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		if extension != nil && extension.pinned {
 			pin = extension.ref.CredentialID
 		}
-		credID, credEnc, prePlain, credOK = r.dispatchCredential(origReqCtx, ch, key.OrgID, pin, model)
+		credID, credEnc, prePlain, credOK = r.selectProtocolCredential(origReqCtx, payload.protocol, ch, pin)
 		if !credOK && extension != nil {
 			r.release(hold.ID)
 			finish(invocation.StatusNoChannel, http.StatusServiceUnavailable, "adapter credential unavailable")
 			relayErr(c, http.StatusServiceUnavailable, "adapter credential unavailable")
+			return chatDone
+		}
+		if !credOK && payload.protocol.parent != nil {
+			r.release(hold.ID)
+			bindingNotFound().write(c)
 			return chatDone
 		}
 		if !credOK {
@@ -1482,6 +1576,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 				break
 			}
 		}
+		payload.protocol.targetProfile = payload.protocol.decisions[endpointOf(ch)].profile
+		payload.protocol.target = newResponseBinding(payload.protocol, ch, payload.protocol.targetProfile, credID, credEnc)
 		credential, err := r.decryptChannelCredential(credEnc, prePlain)
 		if err != nil {
 			activeSlotRelease()
@@ -1495,10 +1591,13 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		// 每次 attempt 按当前渠道覆盖写，计费/记录/对外响应仍用对外名（inv.Model / price 已定）。
 		upModel := r.ResolveUpstreamModel(ch, model)
 		selectedUpstream = upModel
-		attemptBase := maps.Clone(req)
+		attemptBase := cloneProtocolValue(req).(map[string]any)
 		attemptBase["model"] = upModel
-		attemptReq, attemptMutated := prepareAttemptRequestTracked(attemptBase, ch, upModel, suffixBudget)
+		attemptReq, attemptMutated := payload.protocol.prepareAttempt(attemptBase, ch, upModel, suffixBudget)
 		effectiveStream, _ := attemptReq["stream"].(bool)
+		if payload.protocol.operation == ModeResponsesWS {
+			effectiveStream = true
+		}
 		if attemptReq["model"] != upModel || effectiveStream != stream {
 			r.release(hold.ID)
 			finish(invocation.StatusUpstreamError, http.StatusBadRequest, "incompatible upstream override")
@@ -1533,16 +1632,20 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 					attCancel()
 				}
 			})
+			// The pump must interrupt a blocked network reader without
+			// cancelling terminal validation, binding or the client's final
+			// write. The parent still enforces the overall deadline.
 			streamGraceCtx = attCtx
-			streamCancel = attCancel
+			transportCtx, stopTransport := context.WithCancel(attCtx)
+			reqCtx, streamCancel = transportCtx, stopTransport
 			cleanupStreamGrace = func() {
+				stopTransport()
 				fbTimer.Stop()
 				headersDone.Store(true)
 				stopWatch()
 				attCancel()
 				gCancel()
 			}
-			reqCtx = attCtx
 		} else {
 			nonStreamBudget := max(upstreamTimeout, ch.EffectiveFirstByteTimeout(0))
 			reqCtx, nonStreamCancel = context.WithTimeout(origReqCtx, min(nonStreamBudget, time.Until(budget.deadline)))
@@ -1557,7 +1660,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			ad = extension
 			upReq, err = extension.buildRequest(reqCtx, ch, credential, attemptReq, stream)
 		} else {
-			upReq, ad, err = buildForwardAwareRequestWithRaw(reqCtx, ch, attemptFwd, credential, attemptReq, passthroughRaw, stream)
+			upReq, ad, err = payload.build(reqCtx, ch, attemptFwd, credential, attemptReq, passthroughRaw, stream)
 		}
 		lastAd = ad
 		if err != nil {
@@ -1568,6 +1671,12 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			activeCancelNonStream()
 			activeCancelNonStream = func() {}
 			r.release(hold.ID)
+			var issue *protocolProblem
+			if errors.As(err, &issue) {
+				finish(invocation.StatusUpstreamError, issue.status, "unsupported protocol conversion")
+				issue.write(c)
+				return chatDone
+			}
 			finish(invocation.StatusUpstreamError, http.StatusInternalServerError, "upstream request build failed")
 			relayErr(c, http.StatusInternalServerError, "upstream request build failed")
 			return chatDone // 请求本身不合法，换渠道/换模型都无意义
@@ -1583,6 +1692,9 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		class := "interactive"
 		if stream || holdOutput >= 8192 {
 			class = "long"
+		}
+		if payload.protocol.ws != nil {
+			class = "ws_turn"
 		}
 		allowed, skip := r.admitAttempt(origReqCtx, key, ch, budget, wire, upReq, inv.RequestID, class)
 		if !allowed {
@@ -1607,7 +1719,16 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		payload.retainUpload(upReq)
 		var sent bool
 		tokens.uncertain = true
-		resp, sent, err = r.sendChatRequest(ch, extension, key.OrgID, credID, model, credEnc, upReq)
+		if socket := payload.protocol.ws; socket != nil {
+			if err = ValidateDispatchCredential(upReq.Context(), r.DB, ch, key.OrgID, credID, model, credEnc); err == nil {
+				sent = true
+				resp, err = socket.exchange(payload.protocol, ch, upReq)
+			} else if upReq.Body != nil {
+				_ = upReq.Body.Close()
+			}
+		} else {
+			resp, sent, err = r.sendChatRequest(ch, extension, key.OrgID, credID, model, credEnc, upReq)
+		}
 		RecordCredentialResponse(origReqCtx, r.DB, ch, credID, model, credEnc, resp)
 		if err != nil || resp != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 			rejected := resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408
@@ -1818,7 +1939,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		capW = newLogCaptureWriter(origWriter, capLimit, stream, logContentEnabled)
 		c.Writer = capW
 	}
-	if ch.ThinkingToContent == 1 {
+	if ch.ThinkingToContent == 1 && payload.protocol.operation == ModeChat {
 		ttc = &thinkingToContentWriter{ResponseWriter: c.Writer, stream: stream}
 		c.Writer = ttc
 	}
@@ -2154,6 +2275,13 @@ func (r *Relay) cachedRatioForGroup(org uint64, group, model string) decimal.Dec
 }
 
 func relayErr(c *gin.Context, code int, msg string) {
+	if ingressProtocol(c) == "responses" {
+		if code == 429 && c.Writer.Header().Get("Retry-After") == "" {
+			c.Header("Retry-After", "60")
+		}
+		responsesErr(c, code, responsesErrTypeFor(code), msg)
+		return
+	}
 	if code == http.StatusTooManyRequests && c.Writer.Header().Get("Retry-After") == "" {
 		c.Header("Retry-After", "60") // 限流窗口 60s 固定，统一出口设置（文档承诺 429 带 Retry-After）
 	}

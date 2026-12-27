@@ -51,6 +51,11 @@ func runCore(log *slog.Logger) (code int) {
 		log.Error("invalid LAIAI_AFFINITY_RULES_JSON", "err", err)
 		return 1
 	}
+	protocolPolicy, err := relay.ParseProtocolPolicy(os.Getenv("LAIAI_PROTOCOL_DISABLED"), os.Getenv("LAIAI_PROTOCOL_PROBE"))
+	if err != nil {
+		log.Error("protocol configuration invalid", "err", err)
+		return 1
+	}
 	cfg.ApplyRuntimeTuning(log)
 
 	gormCfg := &gorm.Config{Logger: gormlogger.Default.LogMode(gormlogger.Warn)}
@@ -151,6 +156,7 @@ func runCore(log *slog.Logger) (code int) {
 	}
 
 	handler, srvInst := server.NewWithServer(db, server.Options{
+		ProtocolPolicy: protocolPolicy,
 		AuthSecret:  cfg.AuthSecret,
 		AdminToken:  cfg.AdminToken,
 		Keyring:     cfg.Keyring,
@@ -219,6 +225,7 @@ func runCore(log *slog.Logger) (code int) {
 	}
 
 	if cfg.RunsWorker() {
+		jobs.goRun(apiSrv.RunResponseRecovery)
 		jobs.goRun(func(ctx context.Context) {
 			runWakeLoop(ctx, apiSrv.NotifyWakeChan(), 60*time.Second, 5*time.Second, func(ctx context.Context) bool {
 				if !leaderLease.IsLeader() {

@@ -27,6 +27,7 @@ import (
 )
 
 type Options struct {
+	ProtocolPolicy relay.ProtocolPolicy
 	AuthSecret  []byte               // session token HMAC（必填）
 	AdminToken  []byte               // X-Admin-Token；空 = admin API 整组禁用
 	Keyring     *crypto.Keyring      // 渠道凭证信封加密；nil = 渠道管理禁用
@@ -213,6 +214,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		rl = relay.New(db, opts.Keyring, opts.Recorder, log.With("component", "relay"))
 		rl.Extensions = s.extensions
 		rl.CredentialLeases = s.credentialLeases
+		rl.SetProtocolPolicy(opts.ProtocolPolicy)
 		rl.ConfigureConcurrency(opts.ChannelMaxConcurrent)
 		rl.ConfigureCapacity(opts.Capacity, opts.RedisRateLimiter)
 		rl.Entrance = admission.NewEntrance(opts.MaxInflightRequests, opts.Capacity)
@@ -438,6 +440,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 				{
 					// 跨租户全平台调用明细（org_id/user_id/model/cost）：限 superadmin（P2-3）
 					su.GET("/invocations", s.adminListInvocations)
+					su.POST("/channels/:id/protocols/probe", s.adminProbeProtocol)
 					su.GET("/invocations/export", func(c *gin.Context) { s.handleInvocationExportV1(c, true) })
 					su.POST("/credits", s.adminGrantCredit) // 授信入金（动钱）
 					su.GET("/settings", s.adminGetSettings) // 系统设置
@@ -517,9 +520,14 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		rg.POST("/v1beta/models/*action", rl.HandleGeminiNative)
 		rg.POST("/v1/interactions", rl.HandleGeminiNative)
 		rg.POST("/v1beta/interactions", rl.HandleGeminiNative)
-		// OpenAI Responses 原生入站（Responses SDK / Codex 把 base 指到本网关即用任意 chat 上游）：
-		// ingress 转 OpenAI canonical → 复用未改动 HandleChatCompletions → egress 转回 Responses 形态（§3.2）。
+		// 按实际终端和动作分流，原生与兼容路径共用治理。
+		rg.GET("/v1/capabilities", rl.HandleCapabilities)
+		rl.UseResponseCapacity()
+		rg.GET("/v1/responses", rl.HandleResponsesWS)
 		rg.POST("/v1/responses", rl.HandleResponses)
+		rg.GET("/v1/responses/:id", rl.HandleResponseLookup)
+		rg.POST("/v1/responses/:id/cancel", rl.HandleResponseLookup)
+		rg.POST("/v1/responses/compact", rl.HandleResponsesCompact)
 		rg.POST("/v1/embeddings", rl.HandleEmbeddings)
 		rg.POST("/v1/engines/:engine/embeddings", rl.HandleEmbeddings)
 		rg.POST("/compatible-mode/v1/embeddings", rl.HandleEmbeddings)

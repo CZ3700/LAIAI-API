@@ -36,39 +36,25 @@ import (
 
 // HandleAnthropicMessages 处理 /anthropic/v1/messages。
 func (r *Relay) HandleAnthropicMessages(c *gin.Context) {
-	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
+	c.Set(ingressProtocolKey, "anthropic")
+	r.handleProtocol(c, &protocolEnvelope{decode: decodeAnthropicMessages})
+}
+
+func decodeAnthropicMessages(c *gin.Context, raw []byte) ([]byte, func()) {
+
+	body, stream, err := anthropicToOpenAIRequest(raw)
 	if err != nil {
-		anthropicErr(c, http.StatusBadRequest, "invalid_request_error", "cannot read request body")
-		return
+		anthropicErr(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, nil
 	}
-	openaiBody, stream, cerr := anthropicToOpenAIRequest(raw)
-	if cerr != nil {
-		anthropicErr(c, http.StatusBadRequest, "invalid_request_error", cerr.Error())
-		return
-	}
-	// 替换请求体为 OpenAI canonical，供未改动的 HandleChatCompletions 读取。
-	c.Request.Body = io.NopCloser(bytes.NewReader(openaiBody))
-	c.Request.ContentLength = int64(len(openaiBody))
-	c.Request.Header.Set("Content-Type", "application/json")
-
-	// 鉴权头桥接（丝滑度批 A）：原生 Anthropic 客户端（Claude Code / Anthropic SDK 默认
-	// ANTHROPIC_API_KEY）走 x-api-key 头，而下游 HandleChatCompletions 只认 Authorization: Bearer。
-	// 无 Authorization 时用 x-api-key 补上——否则"把 Anthropic 客户端 base 指过来即用"对最常见
-	// 用法直接 401。ANTHROPIC_AUTH_TOKEN（Bearer）用户不受影响（Authorization 已在则不覆盖）。
-	if c.GetHeader("Authorization") == "" {
-		if k := strings.TrimSpace(c.GetHeader("x-api-key")); k != "" {
-			c.Request.Header.Set("Authorization", "Bearer "+k)
-		}
-	}
-
 	orig := c.Writer
 	aw := &anthropicWriter{ResponseWriter: orig, stream: stream}
 	c.Writer = aw
-	c.Set(ingressProtocolKey, "anthropic") // 请求日志真实入站方言（排障闭环 0045）
-	r.HandleChatCompletions(c)
-	c.Writer = orig
-	if c.Request.Context().Err() == nil {
-		aw.finalize()
+	return body, func() {
+		c.Writer = orig
+		if c.Request.Context().Err() == nil {
+			aw.finalize()
+		}
 	}
 }
 

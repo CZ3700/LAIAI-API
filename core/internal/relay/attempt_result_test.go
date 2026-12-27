@@ -93,7 +93,7 @@ func TestR05TransportParity(t *testing.T) {
 				c, rec := newSSECtx()
 				switch dialect {
 				case "responses":
-					c.Writer = &responsesWriter{ResponseWriter: c.Writer, stream: true}
+					c.Writer = &responsesWriter{ResponseWriter: c.Writer, stream: true, sink: newResponseSink(c)}
 				case "messages":
 					c.Writer = &anthropicWriter{ResponseWriter: c.Writer, stream: true}
 				case "gemini":
@@ -101,6 +101,9 @@ func TestR05TransportParity(t *testing.T) {
 				}
 				_, _, err = (openaiAdapter{}).pipeSSE(c, res.Body)
 				res.Body.Close()
+				if bridge, ok := c.Writer.(*responsesWriter); ok {
+					bridge.finalize(err)
+				}
 				if finalizer, ok := c.Writer.(interface{ finalize() }); ok {
 					finalizer.finalize()
 				}
@@ -156,14 +159,14 @@ func TestR05CommitBoundary(t *testing.T) {
 					t.Fatalf("delivery changed upstream terminal: %+v", result)
 				}
 			case "buffered":
-				bridge := &responsesWriter{ResponseWriter: wire}
-				bridge.Write([]byte(`{"choices":[{"message":{"content":"x"}}]}`))
+				bridge := &responsesWriter{ResponseWriter: wire, sink: responseBridgeSink{ctx: t.Context(), client: wire}}
+				bridge.Write([]byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":"x"},"finish_reason":"stop"}]}`))
 				if wire.committed {
 					t.Fatal("bridge buffer committed before finalize")
 				}
-				bridge.finalize()
+				bridge.finalize(nil)
 				size := wire.bytes
-				bridge.finalize()
+				bridge.finalize(nil)
 				if wire.bytes != size {
 					t.Fatal("finalization duplicated the response")
 				}

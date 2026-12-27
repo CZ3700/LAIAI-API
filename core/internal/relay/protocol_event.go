@@ -46,6 +46,7 @@ type protocolEvent struct {
 	kind            eventKind
 	multiline       bool
 	legacy          bool
+	implicitEnd     bool
 }
 
 // next returns one complete event. Acknowledgement from the single writer is
@@ -125,6 +126,7 @@ func (d *eventDecoder) next() (protocolEvent, error) {
 				}
 				if json.Valid(ev.data) || bytes.Equal(ev.data, sseDoneMarkerBytes) {
 					ev.raw = append(d.raw, '\n')
+					ev.implicitEnd = true
 					return ev, nil
 				}
 			}

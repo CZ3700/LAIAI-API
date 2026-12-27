@@ -65,6 +65,11 @@ func WithRequestID(ctx context.Context, media bool) (context.Context, string) {
 	if id := RequestID(ctx); id != "" {
 		return ctx, id
 	}
+	return WithFreshRequestID(ctx, media)
+}
+
+// WithFreshRequestID identifies a new logical call on an existing socket.
+func WithFreshRequestID(ctx context.Context, media bool) (context.Context, string) {
 	var id string
 	if media {
 		id = idgen.NewTaskLogID()

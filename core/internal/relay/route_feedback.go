@@ -4,6 +4,7 @@ import (
 	"context"
 	"hash/maphash"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -123,17 +124,37 @@ func (r *Relay) RunRouteFeedback(ctx context.Context, mode string) {
 func (s attemptSpec) class() workClass {
 	return workClass{model: s.model, operation: operationName(s.operation), protocol: protocolName(s.protocol), stream: s.stream, input: inputClass(s.input)}
 }
+
+// Exploration may only use today's verified native endpoint. A declared
+// capability, unprobed stream, stale credential or successful text probe
+// for another operation is insufficient. No I/O belongs on this path.
+func (r *Relay) probeAllowsExploration(ch *Channel, spec attemptSpec) bool {
+	if ch == nil || ch.routeView == nil || r == nil || r.Now == nil || usesExtension(ch) {
+		return false
+	}
+	op := RelayMode(spec.operation)
+	if op != ModeChat && (op != ModeResponses || r.protocolPolicy().DisableNative) {
+		return false
+	}
+	p, configured := lookupProfile(ch, r.ResolveUpstreamModel(ch, spec.model), op)
+	return configured && !p.Suspended && p.Evidence.Date == r.Now().UTC().Format(time.DateOnly) &&
+		p.Features["text"].Level == levelNative && (!spec.stream || p.Features["stream"].Level == levelNative)
+}
 func measuredTarget(ch *Channel, model string) routeTarget {
 	cfg := ch.SelectedConfigID
 	if cfg == 0 {
 		cfg = ch.PresetID
 	}
 	var rev uint64
+	mapped, explicit := ch.mappedModel(model)
 	if ch.routeView != nil {
 		rev = ch.routeView.revision
+		if alias := ch.routeView.catalog.bindings[model]; !explicit && alias != nil && strings.TrimSpace(alias.ModelAlias) != "" {
+			mapped = strings.TrimSpace(alias.ModelAlias)
+		}
 	}
 	// A common public alias is not evidence of a common tokenizer.
-	return routeTarget{parent: ch.ID, config: cfg, revision: rev, tokenizer: ch.Provider + "\x00" + ch.UpstreamModel(model)}
+	return routeTarget{parent: ch.ID, config: cfg, revision: rev, tokenizer: ch.Provider + "\x00" + mapped}
 }
 func (c *routeCursor) plan(tier []*routedCandidate) (routePlan, []*Channel) {
 	p := routePlan{class: c.spec.class(), throughput: c.policy == AdaptiveThroughput}
@@ -146,9 +167,7 @@ func (c *routeCursor) plan(tier []*routedCandidate) (routePlan, []*Channel) {
 			return
 		}
 		o := routeOption{target: measuredTarget(ch, c.model), weight: weight}
-		if c.relay.verifiedProbe != nil {
-			o.verified = c.relay.verifiedProbe(ch, c.model)
-		}
+		o.verified = c.relay.probeAllowsExploration(ch, c.spec)
 		p.options = append(p.options, o)
 		targets = append(targets, ch)
 	}

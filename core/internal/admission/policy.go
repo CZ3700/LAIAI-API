@@ -95,9 +95,9 @@ func (p Policy) ClassLimit(class string) int {
 		return p.Poll
 	case "media":
 		return p.Media
-	case "ws":
+	case "ws", "ws_socket":
 		return p.WSConnections
-	case "ws_response":
+	case "ws_response", "ws_turn":
 		return p.WSResponses
 	}
 	return -1

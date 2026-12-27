@@ -18,3 +18,5 @@
 0018_media_assets_pg
 0019_attempts_pg
 0020_adapter_drivers_pg
+0021_response_jobs_pg
+0022_response_references_pg

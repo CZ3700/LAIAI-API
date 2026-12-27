@@ -65,6 +65,7 @@ type Windows struct {
 	Now      func() time.Time
 	Lifetime time.Duration
 	mu       sync.Mutex
+	localID  string
 	local    map[string]balance
 	grants   map[string]balance
 	sweep    time.Time
@@ -304,27 +305,36 @@ func (r *Receipt) Settle(ctx context.Context, actual int64, known bool) error {
 			return
 		}
 		if w.Redis != nil {
-			bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), 750*time.Millisecond)
-			defer cancel()
-			n, err := settleRate.Run(bounded, w.Redis, r.keys, r.units, actual).Int()
-			if err != nil || n != 1 {
-				r.err = ErrSettlement
-			}
+			r.err = r.settleShared(ctx, actual)
 			return
 		}
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		for _, key := range r.keys {
-			if w.local[key].n < r.units {
-				r.err = ErrSettlement
-				return
-			}
-		}
-		for _, key := range r.keys {
-			b := w.local[key]
-			b.n += actual - r.units
-			w.local[key] = b
-		}
+		r.err = w.settleLocalLocked(r.keys, r.units, actual)
 	})
 	return r.err
+}
+
+func (r *Receipt) settleShared(ctx context.Context, actual int64) error {
+	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), 750*time.Millisecond)
+	defer cancel()
+	n, err := settleRate.Run(bounded, r.windows.Redis, r.keys, r.units, actual).Int()
+	if err != nil || n != 1 {
+		return ErrSettlement
+	}
+	return nil
+}
+
+func (w *Windows) settleLocalLocked(keys []string, units, actual int64) error {
+	for _, key := range keys {
+		if w.local[key].n < units {
+			return ErrSettlement
+		}
+	}
+	for _, key := range keys {
+		b := w.local[key]
+		b.n += actual - units
+		w.local[key] = b
+	}
+	return nil
 }
