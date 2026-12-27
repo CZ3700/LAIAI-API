@@ -13,14 +13,35 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+const anthropicModernVersion = "2026-10-21"
+
 type claudeMessagesAdapter struct{ anthropicAdapter }
+
+func userCitations(block map[string]any) bool {
+	switch block["type"] {
+	case "text":
+		if raw, exists := block["citations"]; exists {
+			a, ok := raw.([]any)
+			return !ok || len(a) > 0
+		}
+	case "search_result", "tool_result":
+		nested, _ := block["content"].([]any)
+		for _, value := range nested {
+			child, _ := value.(map[string]any)
+			if userCitations(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // A Claude client can supply protocol options, never provider credentials,
 // client telemetry, cookies or organization selection. Betas are individual
 // capabilities. An arbitrary future beta is not a transparent header.
 func messagesHeaders(h http.Header) (string, bool) {
 	versions := h.Values("Anthropic-Version")
-	if len(versions) > 1 || len(versions) == 1 && versions[0] != anthropicVersion {
+	if len(versions) > 1 || len(versions) == 1 && versions[0] != anthropicVersion && versions[0] != anthropicModernVersion {
 		return "", false
 	}
 	var values []string
@@ -45,6 +66,15 @@ func messagesHeaders(h http.Header) (string, bool) {
 func (v *vendorIngress) inspectMessages(c *gin.Context, count bool) bool {
 	var ok bool
 	v.version = anthropicVersion
+	if c.GetHeader("Anthropic-Version") == anthropicModernVersion {
+		v.version = anthropicModernVersion
+		v.nativeOnly("anthropic-version")
+		for _, k := range []string{"temperature", "top_k", "top_p"} {
+			if _, has := v.input[k]; has {
+				return false
+			}
+		}
+	}
 	v.beta, ok = messagesHeaders(c.Request.Header)
 	if !ok || !nonblank(v.input["model"]) {
 		return false
@@ -100,6 +130,9 @@ func (v *vendorIngress) inspectMessages(c *gin.Context, count bool) bool {
 				if !valid || !nonblank(b["type"]) {
 					return false
 				}
+				if v.version == anthropicModernVersion && (msg["role"] == "assistant" && b["type"] == "document" || msg["role"] == "user" && userCitations(b)) {
+					return false
+				}
 				switch b["type"] {
 				case "thinking":
 					if !nonblank(b["signature"]) {
@@ -136,7 +169,7 @@ func (v *vendorIngress) messagesRequest(ctx context.Context, ch *Channel, creden
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Api-Key", credential)
-	req.Header.Set("Anthropic-Version", anthropicVersion)
+	req.Header.Set("Anthropic-Version", v.version)
 	if v.beta != "" {
 		req.Header.Set("Anthropic-Beta", v.beta)
 	}

@@ -34,6 +34,8 @@ func ParseProtocolPolicy(disabled, probeMode string) (ProtocolPolicy, error) {
 	for raw := range strings.SplitSeq(disabled, ",") {
 		switch strings.TrimSpace(raw) {
 		case "":
+		case "interactions":
+			p.DisableInteractions = true
 		case "count_tokens":
 			p.DisableCount = true
 		case "directory":
@@ -205,7 +207,7 @@ func mergeProtocolProfile(raw string, p ProtocolProfile) (string, error) {
 		if json.Unmarshal(row, &old) != nil {
 			return "", ErrProbeTarget
 		}
-		if old.ConfigID != p.ConfigID || old.Model != p.Model || old.Operation != p.Operation {
+		if old.ConfigID != p.ConfigID || old.Model != p.Model || old.Operation != p.Operation || old.Version != p.Version {
 			keep = append(keep, row)
 		}
 	}

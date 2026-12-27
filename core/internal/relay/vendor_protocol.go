@@ -13,6 +13,9 @@ import (
 // is known. The canonical projection is for common governance and optional
 // lossless conversion. It must never be used to reconstruct a signed block.
 type vendorIngress struct {
+	model                                string
+	interactions                         bool
+	managed                              bool
 	family, version, beta, requireNative string
 	input                                map[string]any
 	estimated                            int64
@@ -28,6 +31,9 @@ func (v *vendorIngress) prepare(c *gin.Context, raw []byte) ([]byte, func()) {
 		return nil, nil
 	}
 	v.estimated = EstimateTokens(len(raw))
+	if v.family == "gemini" {
+		return v.decodeGemini(c, raw)
+	}
 	return v.decodeMessages(c, raw)
 }
 
@@ -45,10 +51,20 @@ func (v *vendorIngress) decision(ch *Channel, env *protocolEnvelope) protocolDec
 	return protocolDecision{level: levelConverted}
 }
 
-func (v *vendorIngress) build(ctx context.Context, ch *Channel, fwd *forward.ResolvedForward, credential string, req map[string]any) (*http.Request, adapter, error) {
+func (v *vendorIngress) build(ctx context.Context, ch *Channel, fwd *forward.ResolvedForward, credential string, req map[string]any, e *protocolEnvelope) (*http.Request, adapter, error) {
 	mapped := stringValue(req["model"])
 	if mapped == "" || fwd != nil && fwd.TargetType != "" && fwd.TargetType != v.family {
 		return nil, nil, unavailableFeature("operation")
+	}
+	if v.family == "gemini" {
+		if v.interactions && fwd != nil {
+			return nil, nil, unavailableFeature("operation")
+		}
+		up, err := v.googleRequest(ctx, ch, credential, mapped, false)
+		if err == nil {
+			err = applyForwardRuleOverlay(ch.BaseURL, fwd, credential, up)
+		}
+		return up, &googleNativeAdapter{env: e}, err
 	}
 	ad := claudeMessagesAdapter{}
 	up, err := v.messagesRequest(ctx, ch, credential, mapped, false)

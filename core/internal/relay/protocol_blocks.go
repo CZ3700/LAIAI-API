@@ -131,6 +131,14 @@ func parseProtocolRequest(raw []byte, out *map[string]any, e *protocolEnvelope) 
 func stringValue(v any) string { s, _ := v.(string); return s }
 
 func (e *protocolEnvelope) inspect(req map[string]any, raw []byte) *protocolProblem {
+	if v := e.vendor; v != nil && v.interactions {
+		e.store = v.input["store"] == true
+		e.version = v.version
+		e.previousID = stringValue(v.input["previous_interaction_id"])
+		if e.previousID != "" {
+			e.previousID = interactionReference(v.version, e.previousID)
+		}
+	}
 	if e.vendor != nil && e.vendor.requireNative != "" {
 		return nil
 	}

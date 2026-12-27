@@ -14,6 +14,15 @@ import (
 )
 
 const ModeMessagesCount RelayMode = "messages.count_tokens"
+const ModeGeminiCount RelayMode = "gemini.count_tokens"
+
+func isCounter(op RelayMode) bool { return op == ModeMessagesCount || op == ModeGeminiCount }
+func countFamily(op RelayMode) string {
+	if op == ModeGeminiCount {
+		return "gemini"
+	}
+	return "anthropic"
+}
 
 // An unverified counter must never fall through to model generation.
 // The counter result describes an input, not consumption in the ledger.
@@ -38,6 +47,9 @@ func countReply(data []byte, op RelayMode) (int64, bool) {
 }
 
 func (v *vendorIngress) countRequest(ctx context.Context, ch *Channel, cred, mapped string) (*http.Request, error) {
+	if v.family == "gemini" {
+		return v.googleRequest(ctx, ch, cred, mapped, true)
+	}
 	return v.messagesRequest(ctx, ch, cred, mapped, true)
 }
 
@@ -45,7 +57,7 @@ func countProbeTarget(ch *Channel, p ProtocolProfile, mode string) (*probeTarget
 	if len(p.Features) != 1 || p.Features["text"].Level != levelNative {
 		return nil, ErrProbeTarget
 	}
-	v := vendorIngress{family: "anthropic", version: p.Version, input: map[string]any{}}
+	v := vendorIngress{family: countFamily(p.Operation), version: p.Version, input: map[string]any{}}
 	req, err := v.countRequest(context.Background(), ch, "", p.Model)
 	if err != nil {
 		return nil, err
@@ -59,7 +71,10 @@ func countProbeTarget(ch *Channel, p ProtocolProfile, mode string) (*probeTarget
 }
 
 func (t *probeTarget) checkCount(ctx context.Context, credential string) error {
-	v := vendorIngress{family: "anthropic", version: t.profile.Version, input: map[string]any{"messages": []any{gin.H{"role": "user", "content": "Count this synthetic input: " + newRequestID()}}}}
+	v := vendorIngress{family: countFamily(t.profile.Operation), version: t.profile.Version, input: map[string]any{"messages": []any{gin.H{"role": "user", "content": "Count this synthetic input: " + newRequestID()}}}}
+	if v.family == "gemini" {
+		v.input = map[string]any{"contents": []any{gin.H{"role": "user", "parts": []any{gin.H{"text": "synthetic " + newRequestID()}}}}}
+	}
 	req, err := v.countRequest(ctx, t.ch, credential, t.profile.Model)
 	if err != nil {
 		return ErrProbeTarget
@@ -89,13 +104,19 @@ func (r *Relay) handleNativeCount(c *gin.Context, op RelayMode, model string) {
 		return
 	}
 	defer releaseBodyBuffer(buf)
-	v := vendorIngress{family: "anthropic"}
+	v := vendorIngress{family: countFamily(op), model: model}
 	v.input, ok = strictObject(body)
-	if !ok || !v.inspectMessages(c, true) {
+	if ok && op == ModeGeminiCount {
+		v.version = googleVersion(c.Request.URL.Path)
+		ok = v.inspectCount()
+	} else if ok {
+		ok = v.inspectMessages(c, true)
+		model = stringValue(v.input["model"])
+	}
+	if !ok {
 		protocolIngressError(c, 400, "invalid count request")
 		return
 	}
-	model = stringValue(v.input["model"])
 	if code, msg, allowed := r.gateRelayKey(ctx, key, c.ClientIP(), model); !allowed {
 		protocolIngressError(c, code, msg)
 		return
@@ -126,7 +147,7 @@ func (r *Relay) handleNativeCount(c *gin.Context, op RelayMode, model string) {
 		protocolIngressError(c, 503, "counter configuration unavailable")
 		return
 	}
-	e := &protocolEnvelope{inboundPath: c.Request.URL.Path, operation: op, policy: policy, orgID: key.OrgID, keyID: key.ID, publicModel: model}
+	e := &protocolEnvelope{version: v.version, inboundPath: c.Request.URL.Path, operation: op, policy: policy, orgID: key.OrgID, keyID: key.ID, publicModel: model}
 	view, _ := r.protocolRoutes(snap, key, model, nil, e)
 	if len(e.decisions) == 0 {
 		protocolIngressError(c, 400, "native token counting unavailable for this model")

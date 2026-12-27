@@ -223,7 +223,7 @@ func TestP08MessagesInterrupted(t *testing.T) {
 		inv := waitInvocation(t, db, "request_id=?", w.Header().Get("X-Request-Id"))
 		data := w.Body.String()
 		if i == 0 {
-			if inv.Status != "success" || inv.PromptTokens != 9 || inv.CompletionTokens != 4 || strings.Count(data, "event: message_stop") != 1 || strings.Count(data, "event: message_start") != 1 || !strings.Contains(data, "proof") || !strings.Contains(data, "partial_json") {
+			if inv.Status != "success" || inv.PromptTokens != 9 || inv.CompletionTokens != 4 || strings.Count(data, "event: message_stop") != 1 || strings.Count(data, "event: message_start") != 1 || !strings.Contains(data, `"content":[]`) || !strings.Contains(data, "proof") || !strings.Contains(data, "partial_json") {
 				t.Fatalf("valid stream altered: HTTP=%d status=%s", w.Code, inv.Status)
 			}
 		} else if inv.Status == "success" || strings.Contains(data, "event: message_stop") || strings.Contains(data, "never_public") || w.Code == 200 && !strings.Contains(data, "event: error") {
@@ -282,5 +282,74 @@ func TestP08NoLossyConversion(t *testing.T) {
 	w := vendorRequest(t, s, "/v1/messages", key, v, nil)
 	if w.Code != 400 || hits.Load() != 0 || !strings.Contains(w.Body.String(), `"type":"error"`) {
 		t.Errorf("signed block silently converted status=%d hits=%d", w.Code, hits.Load())
+	}
+}
+
+func TestP08VersionedMessages(t *testing.T) {
+	s, _ := setupRelayServer(t)
+	key, _ := seedUserWithCredit(t, s, "versioned-messages@example.com", "12")
+	var total, modern atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		total.Add(1)
+		switch r.Header.Get("Anthropic-Version") {
+		case "2026-10-21":
+			modern.Add(1)
+		case "2023-06-01":
+		default:
+			t.Error("wrong API version")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/count_tokens") {
+			fmt.Fprint(w, `{"input_tokens":42}`)
+			return
+		}
+		fmt.Fprint(w, signedMessage)
+	}))
+	defer up.Close()
+	id := vendorChannel(t, s, "anthropic", "claude-a", up.URL+"/v1")
+	s.srv.relay.SetProtocolPolicy(relay.ProtocolPolicy{ProbeMode: "loopback"})
+	path := "/v1/messages"
+	legacy := map[string]string{"anthropic-version": "2023-06-01"}
+	now := map[string]string{"anthropic-version": "2026-10-21"}
+	body := wireMap{"model": "claude-a", "messages": []any{wireMap{"role": "user", "content": "count"}}}
+	for i, v := range []string{"2023-06-01", "2026-10-21"} {
+		if i == 1 {
+			if w := vendorRequest(t, s, path+"/count_tokens", key, body, now); w.Code != 400 || total.Load() != 1 {
+				t.Fatalf("counter borrowed another version's probe: %d", w.Code)
+			}
+		}
+		enrollClientModel(t, s, id, vendorProfile("anthropic", "claude-a", "messages.count_tokens", v))
+	}
+	for _, h := range []map[string]string{legacy, now} {
+		if w := vendorRequest(t, s, path+"/count_tokens", key, body, h); w.Code != 200 {
+			t.Errorf("count %d", w.Code)
+		}
+	}
+	body["max_tokens"] = 10
+	if w := vendorRequest(t, s, path, key, body, now); w.Code != 200 {
+		t.Fatalf("modern %d", w.Code)
+	}
+	body["temperature"] = 0.2
+	if w := vendorRequest(t, s, path, key, body, legacy); w.Code != 200 {
+		t.Error("legacy parameter lost")
+	}
+	for _, field := range []string{"temperature", "top_k", "top_p"} {
+		body[field] = 1
+		if w := vendorRequest(t, s, path, key, body, now); w.Code != 400 {
+			t.Errorf("invalid %s forwarded", field)
+		}
+		delete(body, field)
+	}
+	body["messages"] = []any{wireMap{"role": "assistant", "content": []any{wireMap{"type": "document", "source": wireMap{"type": "text", "data": "sample"}}}}}
+	if w := vendorRequest(t, s, path, key, body, now); w.Code != 400 {
+		t.Error("invalid assistant document")
+	}
+	body["messages"] = []any{wireMap{"role": "user", "content": []any{wireMap{"type": "search_result", "content": []any{wireMap{"type": "text", "text": "ref", "citations": []any{wireMap{"type": "page_location"}}}}}}}}
+	delete(body, "max_tokens")
+	if w := vendorRequest(t, s, path+"/count_tokens", key, body, now); w.Code != 400 {
+		t.Error("invalid nested citation")
+	}
+	if total.Load() != 6 || modern.Load() != 3 {
+		t.Errorf("version mismatches calls=%d modern=%d", total.Load(), modern.Load())
 	}
 }

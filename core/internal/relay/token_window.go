@@ -221,7 +221,8 @@ func strictJSONValue(d *json.Decoder, depth int) (any, bool) {
 		end, err := d.Token()
 		return m, err == nil && end == json.Delim('}')
 	case '[':
-		var a []any
+		// Preserve [] separately from null during protocol round trips.
+		a := make([]any, 0)
 		for d.More() {
 			value, ok := strictJSONValue(d, depth+1)
 			if !ok {

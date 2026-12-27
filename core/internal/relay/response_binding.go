@@ -16,6 +16,7 @@ const localResponseRetention = 24 * time.Hour
 // No provider ID, endpoint, prompt, output, plaintext key or credential is
 // stored here. The Redis hash tag co-locates both keys in a cluster.
 type responseBinding struct {
+	Interaction   bool   `json:"interaction,omitempty"`
 	Model         string `json:"model"`
 	UpstreamModel string `json:"upstream_model"`
 	ChannelID     uint64 `json:"channel_id"`
@@ -51,7 +52,7 @@ func responseScope(ch *Channel, p ProtocolProfile, credID uint64, enc string) st
 func newResponseBinding(e *protocolEnvelope, ch *Channel, p ProtocolProfile, id uint64, enc string) responseBinding {
 	return responseBinding{
 		Model: e.publicModel, UpstreamModel: p.Model, ChannelID: ch.ID, ConfigID: ch.SelectedConfigID, CredentialID: id,
-		Protocol: p.Version, Scope: responseScope(ch, p, id, enc), Revision: p.Evidence.Fingerprint, Registration: e.requestID, Background: e.background,
+		Interaction: p.Operation == ModeInteractions, Protocol: p.Version, Scope: responseScope(ch, p, id, enc), Revision: p.Evidence.Fingerprint, Registration: e.requestID, Background: e.background,
 	}
 }
 func (b *responseBinding) matches(ch *Channel, p ProtocolProfile, credID uint64, enc string) bool {
@@ -181,7 +182,7 @@ func (r *Relay) selectProtocolCredential(ctx context.Context, e *protocolEnvelop
 }
 
 func (r *Relay) planContinuation(ctx context.Context, key *identity.APIKey, e *protocolEnvelope, model string) *protocolProblem {
-	if e.operation == ModeChat || e.operation == ModeResponsesWS {
+	if e.operation == ModeChat && (e.vendor == nil || !e.vendor.interactions) || e.operation == ModeResponsesWS {
 		return nil
 	}
 	// Ordinary stateless calls require no Redis or additional database reads.
@@ -207,7 +208,7 @@ func (r *Relay) planContinuation(ctx context.Context, key *identity.APIKey, e *p
 	if problem != nil {
 		return problem
 	}
-	if !b.Ready {
+	if !b.Ready || (e.vendor != nil && e.vendor.interactions) != b.Interaction {
 		return bindingNotFound()
 	}
 	e.parent = b
