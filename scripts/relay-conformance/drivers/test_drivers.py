@@ -96,19 +96,39 @@ class DriverTest(unittest.TestCase):
             self.assertIn("wire", probe.failures(p, dict(row, calls=[dict(call, **change)])))
 
     def test_inventory_matrix_must_not_shrink(self):
-        self.assertEqual(len(self.profiles), 31)
-        self.assertEqual(len(set(p["model"] for p in self.profiles)), 31)
+        self.assertEqual(len(self.profiles), 33)
+        self.assertEqual(len(set(p["model"] for p in self.profiles)), 33)
         self.assertEqual({p["id"]: p["provider"] for p in self.profiles if p["id"] in (3, 4)},
                          {3: "azure", 4: "ollama"})
         self.assertEqual(len(probe.KINDS), 5)
         with self.assertRaises(ValueError):
             probe.index([self.row])
         with self.assertRaises(ValueError):
-            probe.index([self.row] * 155)
+            probe.index([self.row] * 165)
         self.assertEqual(
             {p["id"]: p["target"] for p in self.profiles if p["id"] in (17, 39, 46)},
             {17: "/compatible-mode/v1", 39: "/client/v4/accounts/g2local/ai/v1", 46: "/v2"},
         )
+
+    def test_messages_and_gemini_paths_are_not_openai(self):
+        for channel, header, native_finish, native_role, native_done, path in (
+            (14, "x-api-key", "end_turn", "assistant", 1, "/v1/messages"),
+            (24, "x-goog-api-key", "STOP", "model", 0, "/v1beta/models/g2-chat-24:streamGenerateContent?alt=sse"),
+        ):
+            with self.subTest(channel=channel):
+                p = next(p for p in self.profiles if p["id"] == channel)
+                call = dict(self.row["calls"][0], model=p["model"], auth=header, path=path)
+                row = dict(self.row, id=channel, model=p["model"], text=probe.answer(p), calls=[call])
+                self.assertEqual(probe.failures(p, row), [])
+                native = dict(row, role=native_role, finish=[native_finish], done=native_done)
+                self.assertEqual(probe.failures(p, native, direct=True), [])
+                self.assertTrue(probe.failures(p, row, direct=True))
+                self.assertTrue(probe.failures(p, native))
+                for k, v in dict(path="/v1/chat/completions", auth="bearer", stream=False, matches=False).items():
+                    self.assertIn("wire", probe.failures(p, dict(row, calls=[dict(call, **{k: v})])))
+                if channel == 24:
+                    self.assertEqual(probe.endpoint(p, "json"), "/v1beta/models/g2-chat-24:generateContent")
+                    self.assertIn("wire", probe.failures(p, dict(row, calls=[dict(call, path=path.split("?")[0])])))
 
     def test_witness_rejects_duplicate_keys_and_unknown_properties(self):
         with self.assertRaises(ValueError):

@@ -33,10 +33,12 @@ PROVIDERS = {
     10: "openai",
     12: "openai",
     13: "openai",
+    14: "anthropic",
     17: "dashscope",
     19: "ai360",
     20: "openrouter",
     22: "openai",
+    24: "gemini",
     25: "moonshot",
     26: "zhipu",
     27: "perplexity",
@@ -58,6 +60,7 @@ PROVIDERS = {
 TARGETS = {
     3: "",
     17: "/compatible-mode/v1",
+    24: "/v1beta",
     26: "/api/paas/v4",
     27: "",
     39: "/client/v4/accounts/g2local/ai/v1",
@@ -66,6 +69,7 @@ TARGETS = {
 }
 FIELDS = set("id kind status mime text role finish done valid error model calls".split())
 WIRE_FIELDS = set("path model stream matches auth post".split())
+KEY_HEADERS = {3: "api-key", 14: "x-api-key", 24: "x-goog-api-key"}
 
 
 def require(ok, why):
@@ -99,13 +103,18 @@ def answer(p):
     return "海风/" + p["model"]
 
 
-def endpoint(p):
+def endpoint(p, kind):
     if p["id"] == 3:
         return f"/openai/deployments/{p['model']}/chat/completions?api-version=2024-08-01-preview"
+    if p["id"] == 14:
+        return "/v1/messages"
+    if p["id"] == 24:
+        action = "streamGenerateContent?alt=sse" if kind == "stream" else "generateContent"
+        return f"/v1beta/models/{p['model']}:{action}"
     return p["target"] + "/chat/completions"
 
 
-def failures(p, row):
+def failures(p, row, direct=False):
     kind = row["kind"]
     faults = []
     if kind in ("unauthorized", "unrouted"):
@@ -113,11 +122,11 @@ def failures(p, row):
     else:
         calls = [
             dict(
-                path=endpoint(p),
+                path=endpoint(p, kind),
                 model=p["model"],
                 stream=kind == "stream",
                 post=True,
-                auth="api-key" if p["id"] == 3 else "bearer",
+                auth=KEY_HEADERS.get(p["id"], "bearer"),
                 matches=True,
             )
         ]
@@ -127,16 +136,21 @@ def failures(p, row):
     if row["valid"] is not True:
         faults.append("parse")
     if kind in ("json", "stream"):
+        role, finish = "assistant", "stop"
+        mime, done = ("text/event-stream", 1) if kind == "stream" else ("application/json", 0)
+        if direct and p["id"] == 14:
+            finish = "end_turn"
+        if direct and p["id"] == 24:
+            role, finish, done = "model", "STOP", 0
         if status != 200 or row["error"] is not False:
             faults.append("success")
         if (
             row["text"] != answer(p)
-            or row["role"] != "assistant"
+            or row["role"] != role
             or row["model"] != p["model"]
-            or row["finish"] != ["stop"]
+            or row["finish"] != [finish]
         ):
             faults.append("delivery")
-        mime, done = ("text/event-stream", 1) if kind == "stream" else ("application/json", 0)
         if row["mime"] != mime or row["done"] != done:
             faults.append("terminal")
     else:
@@ -179,7 +193,7 @@ def index(rows, direct=False):
                 set(call) == WIRE_FIELDS
                 and type(call["path"]) is str
                 and type(call["model"]) is str
-                and call["auth"] in ("api-key", "bearer", "invalid")
+                and call["auth"] in (*KEY_HEADERS.values(), "bearer", "invalid")
                 and all(type(call[x]) is bool for x in ("stream", "matches", "post")),
                 "bad call",
             )
@@ -217,13 +231,13 @@ def exports(folder):
                     verdicts.append("仅网关")
                     continue
                 row = results[arm][n, kind]
-                errors = failures(p, row)
+                errors = failures(p, row, direct=arm == DIRECT)
                 verdicts.append(str(row["status"]) + " " + (",".join(errors) or "通过"))
                 if errors:
                     complete[arm] = False
                 else:
                     correct[arm] += 1
-            writer.writerow([n, label, p["provider"], endpoint(p), kind, *verdicts])
+            writer.writerow([n, label, p["provider"], endpoint(p, kind), kind, *verdicts])
         for arm in arms:
             passed[arm] += int(complete[arm])
     require(passed[DIRECT] == len(PROVIDERS), "direct fixture control failed")
@@ -239,7 +253,7 @@ def exports(folder):
 def manifest(root, commit, binaries):
     fixtures = {
         k: digest(HERE / k)
-        for k in ("common_test.go.txt", "laiai_test.go.txt", "newapi_test.go.txt", "run.py")
+        for k in ("common_test.go.txt", "native_test.go.txt", "laiai_test.go.txt", "newapi_test.go.txt", "run.py")
     }
     files = [
         *(k + ".json" for k in (DIRECT, *ARMS)),
@@ -291,12 +305,14 @@ def capture(arm, checkout, commit):
     with tempfile.TemporaryDirectory(prefix="chat-drivers-", dir="/tmp") as tmp:
         root = Path(tmp).resolve()
         (root / "sock").mkdir()
-        shared = (HERE / "common_test.go.txt").read_bytes()
-        (root / "probe.go").write_bytes(shared.replace(b"package main\n", b"package " + package + b"\n", 1))
         files = {
-            checkout / folder / "g2_common_test.go": root / "probe.go",
             checkout / folder / "g2_channels_test.go": HERE / (base + "_test.go.txt"),
         }
+        for part in ("common", "native"):
+            shared = (HERE / (part + "_test.go.txt")).read_bytes()
+            fixture = root / (part + ".go")
+            fixture.write_bytes(shared.replace(b"package main\n", b"package " + package + b"\n", 1))
+            files[checkout / folder / ("g2_" + part + "_test.go")] = fixture
         require(not any(path.exists() for path in files), "overlay conflict")
         write_json(root / "overlay.json", {"Replace": {str(k): str(v) for k, v in files.items()}})
         write_json(root / "cases.json", profiles())
@@ -312,7 +328,7 @@ def capture(arm, checkout, commit):
         cmd = [
             *isolation(root, root, root),
             exe,
-            "-test.run=^TestG2(Channels|Observer)$",
+            "-test.run=^TestG2(Channels|Observer|NativeObserver)$",
             "-test.count=1",
             "-test.timeout=180s",
         ]

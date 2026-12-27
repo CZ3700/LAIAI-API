@@ -54,9 +54,13 @@ func g2Body(p g2Channel, kind string) g2Value {
 	if kind == "unrouted" {
 		model += "-unrouted"
 	}
-	return g2Value{"model": model, "stream": kind == "stream", "messages": []any{
+	body := g2Value{"model": model, "stream": kind == "stream", "messages": []any{
 		g2Value{"role": "user", "content": "海风 \n" + p.Model + " " + kind},
 	}}
+	if p.native() {
+		body["max_tokens"] = 64
+	}
+	return body
 }
 
 // A text string and one typed text part carry the same Chat content.
@@ -107,7 +111,17 @@ func TestG2Observer(t *testing.T) {
 	}
 }
 
-func (p g2Channel) endpoint() string {
+func (p g2Channel) endpoint(kind string) string {
+	switch p.ID {
+	case 14:
+		return "/v1/messages"
+	case 24:
+		op := "generateContent"
+		if kind == "stream" {
+			op = "streamGenerateContent?alt=sse"
+		}
+		return "/v1beta/models/" + p.Model + ":" + op
+	}
 	if p.ID == 3 {
 		return "/openai/deployments/" + p.Model + "/chat/completions?api-version=2024-08-01-preview"
 	}
@@ -115,7 +129,17 @@ func (p g2Channel) endpoint() string {
 }
 
 func (p g2Channel) auth(h http.Header) string {
+	xkey, google := h.Values("X-Api-Key"), h.Values("X-Goog-Api-Key")
 	key, token := h.Values("Api-Key"), h.Values("Authorization")
+	if len(xkey)+len(google)+len(key)+len(token) != 1 {
+		return "invalid"
+	}
+	if len(xkey) == 1 && xkey[0] == g2Credential+p.Model && reflect.DeepEqual(h.Values("Anthropic-Version"), []string{"2023-06-01"}) {
+		return "x-api-key"
+	}
+	if len(google) == 1 && google[0] == g2Credential+p.Model {
+		return "x-goog-api-key"
+	}
 	if len(key) == 1 && key[0] == g2Credential+p.Model && len(token) == 0 {
 		return "api-key"
 	}
@@ -130,13 +154,17 @@ func g2Origin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Request) {
 	got := g2Value{}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	ok := err == nil && json.Unmarshal(body, &got) == nil
+	if p.native() {
+		g2NativeOrigin(row, p, w, r, got, ok)
+		return
+	}
 	model, _ := got["model"].(string)
 	stream, _ := got["stream"].(bool)
 	call := g2Call{Path: r.URL.RequestURI(), Model: model, Stream: stream,
 		Matches: ok && g2ChatMatches(got["messages"], want) && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json"),
 		Auth:    p.auth(r.Header), Post: r.Method == "POST"}
 	// The fixture never records arbitrary URLs, headers or customer content.
-	if call.Path != p.endpoint() {
+	if call.Path != p.endpoint(row.Kind) {
 		call.Path = "unexpected"
 	}
 	if call.Model != p.Model {
@@ -257,7 +285,7 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 		t.Fatal(err)
 	}
 	var cases []g2Channel
-	if json.Unmarshal(raw, &cases) != nil || len(cases) != 31 {
+	if json.Unmarshal(raw, &cases) != nil || len(cases) != 33 {
 		t.Fatal("invalid G2 inventory")
 	}
 	var mu sync.Mutex
@@ -291,10 +319,14 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 				if kind == "unauthorized" || kind == "unrouted" {
 					continue
 				}
-				path, credential = entry.endpoint(), g2Credential+entry.Model
+				path, credential = entry.endpoint(kind), g2Credential+entry.Model
 			}
 			row := g2Row{Kind: kind, ID: entry.ID, Finish: []string{}, Calls: []g2Call{}}
-			body, err := json.Marshal(g2Body(entry, kind))
+			input := g2Body(entry, kind)
+			if arm == "direct" && entry.native() {
+				input = entry.nativeInput(kind)
+			}
+			body, err := json.Marshal(input)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -303,7 +335,9 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 				t.Fatal(err)
 			}
 			req.GetBody = nil
-			if arm == "direct" && entry.ID == 3 {
+			if arm == "direct" && entry.native() {
+				entry.setNativeAuth(req.Header, credential)
+			} else if arm == "direct" && entry.ID == 3 {
 				req.Header.Set("Api-Key", credential)
 			} else if kind != "unauthorized" {
 				req.Header.Set("Authorization", "Bearer "+credential)
@@ -326,7 +360,11 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 			mu.Unlock()
 			row.Status = res.StatusCode
 			row.MIME, _, _ = strings.Cut(res.Header.Get("Content-Type"), ";")
-			row.Valid = row.decode(data)
+			if arm == "direct" && entry.native() && kind != "refused" {
+				row.Valid = row.decodeNative(data)
+			} else {
+				row.Valid = row.decode(data)
+			}
 			if row.Text != "" && row.Text != "海风/"+entry.Model {
 				row.Text = "unexpected"
 			}

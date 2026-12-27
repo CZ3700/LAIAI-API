@@ -1,0 +1,276 @@
+// These two direct controls speak the provider protocol. Only the gateway
+// arms receive Chat input and must translate the terminal event into DONE.
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func (p g2Channel) native() bool { return p.ID == 14 || p.ID == 24 }
+
+func (p g2Channel) setNativeAuth(h http.Header, key string) {
+	if p.ID == 14 {
+		h.Set("X-Api-Key", key)
+		h.Set("Anthropic-Version", "2023-06-01")
+	} else {
+		h.Set("X-Goog-Api-Key", key)
+	}
+}
+
+func (p g2Channel) nativeInput(kind string) g2Value {
+	text := "海风 \n" + p.Model + " " + kind
+	if p.ID == 14 {
+		return g2Value{"model": p.Model, "max_tokens": 64, "stream": kind == "stream", "messages": []any{g2Value{"role": "user", "content": text}}}
+	}
+	return g2Value{"contents": []any{g2Value{"role": "user", "parts": []any{g2Value{"text": text}}}}, "generationConfig": g2Value{"maxOutputTokens": 64}}
+}
+
+func g2NativeOrigin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Request, got g2Value, ok bool) {
+	requestPath := r.URL.RequestURI()
+	if requestPath != p.endpoint(row.Kind) {
+		requestPath = "unexpected"
+	}
+	observed := g2Call{Path: requestPath, Auth: p.auth(r.Header), Post: r.Method == http.MethodPost, Model: "unexpected"}
+	want := g2Body(p, row.Kind)
+	ok = ok && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json")
+	if p.ID == 14 {
+		if got["model"] == p.Model {
+			observed.Model = p.Model
+		}
+		stream, typed := got["stream"].(bool)
+		_, set := got["stream"]
+		observed.Stream = stream
+		observed.Matches = ok && (typed || !set) && got["max_tokens"] == float64(64) && g2ChatMatches(got["messages"], want)
+	} else {
+		observed.Stream = strings.HasSuffix(requestPath, ":streamGenerateContent?alt=sse")
+		if requestPath != "unexpected" {
+			observed.Model = p.Model
+		}
+		gen, _ := got["generationConfig"].(g2Value)
+		part := g2Value{"text": want["messages"].([]any)[0].(g2Value)["content"]}
+		content := []any{g2Value{"role": "user", "parts": []any{part}}}
+		_, hasModel := got["model"]
+		_, hasStream := got["stream"]
+		observed.Matches = ok && !hasModel && !hasStream && gen["maxOutputTokens"] == float64(64) && reflect.DeepEqual(got["contents"], content)
+	}
+	row.Calls = append(row.Calls, observed)
+	w.Header().Set("Content-Type", "application/json")
+	if row.Kind == "refused" {
+		w.WriteHeader(http.StatusBadRequest)
+		if p.ID == 14 {
+			io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"synthetic invalid request"}}`)
+		} else {
+			io.WriteString(w, `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"synthetic invalid request"}}`)
+		}
+		return
+	}
+	if observed.Stream {
+		w.Header().Set("Content-Type", "text/event-stream")
+	}
+	send := func(v g2Value) {
+		raw, _ := json.Marshal(v)
+		if !observed.Stream {
+			w.Write(raw)
+			return
+		}
+		if p.ID == 14 {
+			fmt.Fprintf(w, "event: %s\n", v["type"])
+		}
+		fmt.Fprintf(w, "data: %s\n\n", raw)
+		w.(http.Flusher).Flush()
+	}
+	if p.ID == 24 {
+		emit := func(text string, last bool) {
+			v := g2Value{"index": 0, "content": g2Value{"role": "model", "parts": []any{g2Value{"text": text}}}}
+			result := g2Value{"modelVersion": p.Model, "responseId": "local-probe", "candidates": []any{v}}
+			if last {
+				v["finishReason"] = "STOP"
+				result["usageMetadata"] = g2Value{"promptTokenCount": 13, "candidatesTokenCount": 2, "totalTokenCount": 15}
+			}
+			send(result)
+		}
+		if observed.Stream {
+			emit("海", false)
+			emit("风/"+p.Model, true)
+		} else {
+			emit("海风/"+p.Model, true)
+		}
+		return
+	}
+	msg := g2Value{"id": "msg_g2", "type": "message", "model": p.Model, "role": "assistant", "stop_sequence": nil, "stop_reason": nil,
+		"content": []any{}, "usage": g2Value{"input_tokens": 13, "output_tokens": 0}}
+	if !observed.Stream {
+		msg["content"] = []any{g2Value{"type": "text", "text": "海风/" + p.Model}}
+		msg["stop_reason"] = "end_turn"
+		msg["usage"] = g2Value{"input_tokens": 13, "output_tokens": 2}
+		send(msg)
+		return
+	}
+	send(g2Value{"type": "message_start", "message": msg})
+	send(g2Value{"type": "content_block_start", "index": 0, "content_block": g2Value{"type": "text", "text": ""}})
+	for _, text := range []string{"海", "风/" + p.Model} {
+		send(g2Value{"type": "content_block_delta", "index": 0, "delta": g2Value{"type": "text_delta", "text": text}})
+	}
+	send(g2Value{"type": "content_block_stop", "index": 0})
+	send(g2Value{"type": "message_delta", "delta": g2Value{"stop_reason": "end_turn", "stop_sequence": nil}, "usage": g2Value{"output_tokens": 2}})
+	send(g2Value{"type": "message_stop"})
+}
+
+// Strict, fixture-specific reader. This must never pass an OpenAI-shaped
+// response through the native control, even if the text happens to match.
+func (row *g2Row) decodeNative(data []byte) bool {
+	stream := row.MIME == "text/event-stream"
+	frames := []string{string(data)}
+	if stream {
+		if !strings.HasSuffix(string(data), "\n\n") {
+			return false
+		}
+		frames = strings.Split(strings.TrimSuffix(string(data), "\n\n"), "\n\n")
+	}
+	if row.ID == 24 {
+		if stream && len(frames) != 2 {
+			return false
+		}
+		for i, raw := range frames {
+			if stream {
+				if !strings.HasPrefix(raw, "data: ") {
+					return false
+				}
+				raw = strings.TrimPrefix(raw, "data: ")
+			}
+			var doc struct {
+				ModelVersion string
+				Candidates   []struct {
+					Index   *int
+					Content struct {
+						Role  string
+						Parts []struct{ Text string }
+					}
+					FinishReason string
+				}
+			}
+			if json.Unmarshal([]byte(raw), &doc) != nil || len(doc.Candidates) != 1 || doc.ModelVersion == "" || i > 0 && row.Model != doc.ModelVersion {
+				return false
+			}
+			c := doc.Candidates[0]
+			if c.Index == nil || *c.Index != 0 || len(c.Content.Parts) != 1 || c.Content.Role != "model" || c.Content.Parts[0].Text == "" {
+				return false
+			}
+			row.Model, row.Role = doc.ModelVersion, c.Content.Role
+			row.Text += c.Content.Parts[0].Text
+			if c.FinishReason != "" {
+				if i != len(frames)-1 || c.FinishReason != "STOP" {
+					return false
+				}
+				row.Finish = append(row.Finish, c.FinishReason)
+			}
+		}
+		return len(row.Finish) == 1
+	}
+	type part struct {
+		Type, Text string
+		Stop       string `json:"stop_reason"`
+	}
+	type message struct {
+		Type, Model, Role string
+		Content           []part
+		Stop              string `json:"stop_reason"`
+	}
+	if !stream {
+		var m message
+		if json.Unmarshal(data, &m) != nil || m.Type != "message" || len(m.Content) != 1 || m.Content[0].Type != "text" || m.Stop != "end_turn" {
+			return false
+		}
+		row.Model, row.Role, row.Text, row.Finish = m.Model, m.Role, m.Content[0].Text, []string{m.Stop}
+		return true
+	}
+	order := []string{"message_start", "content_block_start", "content_block_delta", "content_block_delta", "content_block_stop", "message_delta", "message_stop"}
+	if len(frames) != len(order) {
+		return false
+	}
+	for i, raw := range frames {
+		var ev struct {
+			Type    string
+			Index   *int
+			Message message
+			Block   part `json:"content_block"`
+			Delta   part
+		}
+		payload, ok := strings.CutPrefix(raw, "event: "+order[i]+"\ndata: ")
+		if !ok || json.Unmarshal([]byte(payload), &ev) != nil || ev.Type != order[i] {
+			return false
+		}
+		if i >= 1 && i <= 4 && (ev.Index == nil || *ev.Index != 0) {
+			return false
+		}
+		switch ev.Type {
+		case "message_start":
+			if ev.Message.Type != "message" || len(ev.Message.Content) != 0 {
+				return false
+			}
+			row.Model, row.Role = ev.Message.Model, ev.Message.Role
+		case "content_block_start":
+			if ev.Block.Type != "text" || ev.Block.Text != "" {
+				return false
+			}
+		case "content_block_delta":
+			if ev.Delta.Type != "text_delta" || ev.Delta.Text == "" {
+				return false
+			}
+			row.Text += ev.Delta.Text
+		case "message_delta":
+			if ev.Delta.Stop != "end_turn" {
+				return false
+			}
+			row.Finish = append(row.Finish, ev.Delta.Stop)
+		case "message_stop":
+			row.Done++
+		}
+	}
+	return row.Done == 1
+}
+
+func TestG2NativeObserver(t *testing.T) {
+	for _, id := range []int{14, 24} {
+		p := g2Channel{ID: id, Model: "native-control"}
+		body, err := json.Marshal(p.nativeInput("stream"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var input g2Value
+		if err := json.Unmarshal(body, &input); err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest("POST", p.endpoint("stream"), nil)
+		req.Header.Set("Content-Type", "application/json")
+		p.setNativeAuth(req.Header, g2Credential+p.Model)
+		row := g2Row{ID: id, Kind: "stream", MIME: "text/event-stream"}
+		w := httptest.NewRecorder()
+		g2NativeOrigin(&row, p, w, req, input, true)
+		if !row.Calls[0].Matches || row.Calls[0].Auth == "invalid" || !row.decodeNative(w.Body.Bytes()) || row.Text != "海风/native-control" {
+			t.Fatal("invalid native stream witness")
+		}
+		for _, altered := range []string{strings.TrimSuffix(w.Body.String(), "\n\n"), strings.Replace(w.Body.String(), `"index":0`, `"index":1`, 1), w.Body.String() + "data: [DONE]\n\n"} {
+			check := g2Row{ID: id, MIME: "text/event-stream"}
+			if check.decodeNative([]byte(altered)) {
+				t.Fatal("corrupt native frame accepted")
+			}
+		}
+		req.Header.Set("Authorization", "Bearer "+g2Credential+p.Model)
+		if p.auth(req.Header) != "invalid" {
+			t.Fatal("multiple credentials accepted")
+		}
+		input["messages"], input["contents"] = nil, nil
+		g2NativeOrigin(&row, p, httptest.NewRecorder(), req, input, true)
+		if row.Calls[1].Matches {
+			t.Fatal("empty content accepted")
+		}
+	}
+}
