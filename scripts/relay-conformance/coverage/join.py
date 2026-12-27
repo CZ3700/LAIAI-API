@@ -293,6 +293,31 @@ def route_table(catalog, proofs):
     return rows
 
 
+def match_formats(rows, registry):
+    expected = {(vendor, "POST", path) for vendor, path, _ in registry}
+    index = by_key(rows)
+    pending = {k for k, row in index.items() if row["输入核对"] == "参考输入待确定"}
+    require(len(expected) == len(registry) == 62 and pending == expected, "reference plugin path mismatch")
+    for key in expected:
+        row = index[key]
+        require(row["输入"] == "待逐个解码确认" and row["实测输入"] == "json" and not row["未测输入"],
+                f"unexpected reference input {key}")
+    for key in expected:
+        index[key].update(输入="json", 输入核对="参考解码器与夹具匹配")
+
+
+def reference_inputs(rows, folder, inputs):
+    formats = module("formats")
+    require(formats.NEW == PIN, "unexpected reference commit")
+    entries = formats.definitions()
+    cases = formats.matrix(entries)
+    with redirect_stdout(io.StringIO()):
+        formats.verify(folder, cases)
+    match_formats(rows, entries)
+    inputs["reference-formats/manifest.json"] = digest((folder / "manifest.json").read_bytes())
+    return dict(paths=len(entries), variants=len(cases), cases=len(cases) * len(formats.KINDS))
+
+
 def input_gaps(rows):
     fields = ("来源", "方法", "公开路径", "输入", "实测输入", "未测输入", "输入核对")
     gaps = [{k: row[k] for k in fields} for row in rows
@@ -328,11 +353,19 @@ def dimensions(raw):
 
 
 def report(summary):
+    supplement = summary.get("reference_decoders")
+    scope = "用于离线读取注册信息和运行插件解码器。" if supplement else "仅用于离线读取注册信息。"
+    note = (f"另有 {summary['input_coverage']['reference_unknown']} 条[参考输入待确定](input-gaps.tsv)。"
+            "夹具的输入类型不能证明参考端支持相同格式。")
+    if supplement:
+        note = (f"参考端 {supplement['paths']} 条原生 POST 路径的 {supplement['variants']} 个变体分别用 JSON、"
+                f"multipart、表单与空请求体核对，共 {supplement['cases']} 次。JSON 样本通过解码和意图校验，"
+                "其余三类样本在插件入口被拒绝。只对照载荷类型，未证明同一请求字段、上游转换或响应等价。")
     lines = [
         "# E05 本地双入口复核",
         "",
         f"LAIAI `{summary['candidate']}` 的 {summary['tested']} 条参考入口通过合成回放。"
-        f"New API `{PIN}` 仅用于离线读取注册信息。",
+        f"New API `{PIN}` {scope}",
         "",
         "| 分组 | 参考入口 | 动作或路径变体 | 主样本 | 单列准备 |",
         "|---|---:|---:|---:|---:|",
@@ -351,8 +384,7 @@ def report(summary):
         "",
         "本地 `POST /v1/images/edits` 只测了 multipart，JSON 未测。"
         "`POST /v1/videos` 只测了 JSON，multipart 未测。"
-        f"另有 {summary['input_coverage']['reference_unknown']} 条[参考输入待确定](input-gaps.tsv)。"
-        "夹具的输入类型不能证明参考端支持相同格式。",
+        + note,
         "",
         f"[结构差异账](dimensions.tsv) 保留 60 个渠道标签，其中 {summary['unmapped_drivers']} 个无候选名称"
         "（含保留编号和特殊类型）。17 个插件包含 6 个请求处理插件。"
@@ -365,7 +397,7 @@ def report(summary):
     return "\n".join(lines).encode()
 
 
-def build(root, candidate):
+def build(root, candidate, reference_formats=None):
     info, catalog, raw = inventory(root / "inventory", candidate)
     host = decode((root / "host/summary.json").read_bytes())
     tools = {k: host[k] for k in ("go", "caddy")}
@@ -380,6 +412,8 @@ def build(root, candidate):
         groups[name] = join_group(name, files, catalog, proofs, matrix, setup)
 
     rows = route_table(catalog, proofs)
+    if reference_formats:
+        supplement = reference_inputs(rows, reference_formats, inputs)
     unresolved, coverage = input_gaps(rows)
     gaps, counts = dimensions(raw)
     summary = dict(scope="laiai-synthetic-loopback", candidate=candidate, reference=PIN, dirty=False,
@@ -390,6 +424,8 @@ def build(root, candidate):
                    untested=counts, model_names=len({r["模型"] for r in read_table(raw["models.tsv"])}),
                    unmapped_drivers=sum(not r["本地候选"] for r in read_table(raw["drivers.tsv"])),
                    inputs=inputs, input_coverage=coverage, **tools)
+    if reference_formats:
+        summary["reference_decoders"] = supplement
     files = {"routes.tsv": tsv(rows), "matrix.tsv": tsv(matrix), "setup.tsv": tsv(setup),
              "input-gaps.tsv": tsv(unresolved), "dimensions.tsv": tsv(gaps), "report.md": report(summary)}
     summary["files"] = {k: digest(v) for k, v in files.items()}
@@ -397,8 +433,8 @@ def build(root, candidate):
     return files
 
 
-def run(root, out, candidate, verify):
-    files = build(root, candidate)
+def run(root, out, candidate, verify, reference_formats=None):
+    files = build(root, candidate, reference_formats)
     if verify:
         require(set(p.name for p in out.iterdir()) == set(files), "missing or unexpected exports")
         for name, data in files.items():
@@ -414,10 +450,11 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path, help="capture root containing inventory and all five groups")
     parser.add_argument("out", type=Path, help="new directory, or an existing report for --verify")
     parser.add_argument("--candidate", required=True, help="expected full LAIAI commit")
+    parser.add_argument("--reference-formats", type=Path, help="re-verify supplementary plugin decoder evidence")
     parser.add_argument("--verify", action="store_true", help="compare every existing export, without writing")
     args = parser.parse_args()
     try:
-        run(args.root, args.out, args.candidate, args.verify)
+        run(args.root, args.out, args.candidate, args.verify, args.reference_formats)
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, StopIteration, csv.Error) as exc:
         sys.exit(f"E05 拒判，{exc}")
     print("E05 本地合成证据复核通过，150 条入口、191 个变体、1528 格主样本、76 条准备。")

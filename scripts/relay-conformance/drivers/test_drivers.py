@@ -1,0 +1,104 @@
+import copy
+import unittest
+
+import run as probe
+
+
+class DriverTest(unittest.TestCase):
+    def setUp(self):
+        self.profiles = probe.profiles()
+        self.p = self.profiles[0]
+        self.row = dict(
+            id=self.p["id"],
+            kind="stream",
+            status=200,
+            mime="text/event-stream",
+            text=probe.answer(self.p),
+            role="assistant",
+            finish=["stop"],
+            done=1,
+            valid=True,
+            error=False,
+            model=self.p["model"],
+            calls=[
+                dict(
+                    path="/v1/chat/completions",
+                    model=self.p["model"],
+                    stream=True,
+                    matches=True,
+                    bearer=True,
+                    post=True,
+                )
+            ],
+        )
+
+    def test_positive_requires_target_delivery_and_single_termination(self):
+        self.assertEqual(probe.failures(self.p, self.row), [])
+        for k, bad in dict(
+            text="wrong",
+            finish=[],
+            done=0,
+            status=429,
+            mime="application/json",
+            role="user",
+            valid=1,
+            model="different",
+            error=True,
+            calls=[],
+        ).items():
+            with self.subTest(k=k):
+                self.assertTrue(probe.failures(self.p, dict(self.row, **{k: bad})))
+        for k in self.row["calls"][0]:
+            edited = copy.deepcopy(self.row)
+            edited["calls"][0][k] = ""
+            self.assertTrue(probe.failures(self.p, edited))
+        edited = dict(self.row, calls=self.row["calls"] * 2)
+        self.assertTrue(probe.failures(self.p, edited))
+
+    def test_negative_requires_real_rejection(self):
+        for kind, code in [("unauthorized", 401), ("unrouted", 503), ("refused", 400)]:
+            calls = []
+            if kind == "refused":
+                calls = [dict(self.row["calls"][0], stream=False)]
+            row = dict(
+                self.row,
+                status=code,
+                valid=True,
+                error=True,
+                kind=kind,
+                text="",
+                role="",
+                done=0,
+                finish=[],
+                mime="application/json",
+                model="",
+                calls=calls,
+            )
+            self.assertEqual(probe.failures(self.p, row), [])
+            for k, v in dict(
+                valid=False,
+                error=False,
+                text=probe.answer(self.p),
+                status=200,
+                calls=[] if calls else self.row["calls"],
+            ).items():
+                self.assertTrue(probe.failures(self.p, dict(row, **{k: v})))
+
+    def test_inventory_matrix_must_not_shrink(self):
+        self.assertEqual(len(self.profiles), 29)
+        self.assertEqual(len(set(p["model"] for p in self.profiles)), 29)
+        self.assertEqual(len(probe.KINDS), 5)
+        with self.assertRaises(ValueError):
+            probe.index([self.row])
+        with self.assertRaises(ValueError):
+            probe.index([self.row] * 145)
+        self.assertEqual(
+            {p["id"]: p["target"] for p in self.profiles if p["id"] in (17, 39, 46)},
+            {17: "/compatible-mode/v1", 39: "/client/v4/accounts/g2local/ai/v1", 46: "/v2"},
+        )
+
+    def test_witness_rejects_duplicate_keys_and_unknown_properties(self):
+        with self.assertRaises(ValueError):
+            probe.parse('{"status":200,"status":401}')
+        with self.assertRaises(ValueError):
+            probe.index([dict(self.row, extra="unexpected")])

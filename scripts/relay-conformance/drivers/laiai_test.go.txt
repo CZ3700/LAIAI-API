@@ -1,0 +1,33 @@
+package server
+
+import (
+	"net/http/httptest"
+	"testing"
+)
+
+func TestG2Channels(t *testing.T) {
+	g2Probe(t, "direct", nil)
+	g2Probe(t, "observed", func(t *testing.T, cases []g2Channel, origin string) (string, string, func()) {
+		srv, _ := setupRelayServer(t)
+		key, _ := seedUserWithCredit(t, srv, "gateway@example.invalid", "500")
+		for _, p := range cases {
+			res, _ := srv.doAdmin(t, "POST", "/api/admin/channels", g2Value{
+				"name": p.Model, "provider": p.Provider, "api_key": g2Credential + p.Model,
+				"models": []string{p.Model}, "base_url": origin + p.Target,
+			})
+			if res.Code != 201 {
+				t.Fatalf("driver %d creation failed: %d", p.ID, res.Code)
+			}
+			for _, name := range []string{p.Model, p.Model + "-unrouted"} {
+				res, _ = srv.doAdmin(t, "POST", "/api/admin/model-prices", g2Value{
+					"model": name, "input_usd_per_1m": "1", "output_usd_per_1m": "1",
+				})
+				if res.Code != 200 {
+					t.Fatalf("driver %d pricing failed: %d", p.ID, res.Code)
+				}
+			}
+		}
+		gw := httptest.NewServer(srv.engine)
+		return gw.URL, key, gw.Close
+	})
+}

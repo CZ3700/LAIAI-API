@@ -1,0 +1,36 @@
+package router
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/stretchr/testify/require"
+)
+
+func TestG2Channels(t *testing.T) {
+	g2Probe(t, "observed", func(t *testing.T, cases []g2Channel, origin string) (string, string, func()) {
+		h := newRelayHarness(t)
+		rates := map[string]float64{}
+		for _, p := range cases {
+			row := h.newChannel(p.ID, g2Credential+p.Model)
+			base := origin + p.Reference
+			row.Name = p.Model
+			row.Models = p.Model
+			row.BaseURL = &base
+			if p.ID == 39 {
+				row.Other = "g2local"
+			}
+			require.NoError(t, row.Insert())
+			rates[p.Model] = 1
+			// Priced but absent on all channels: exercise routing, not missing rate.
+			rates[p.Model+"-unrouted"] = 1
+		}
+		body, err := json.Marshal(rates)
+		require.NoError(t, err)
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(string(body)))
+		model.InitChannelCache()
+		return h.gateway.URL, relayTestToken, func() { h.waitIdle(t) }
+	})
+}

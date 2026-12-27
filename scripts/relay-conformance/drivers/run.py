@@ -1,0 +1,390 @@
+"""Exercise Chat at both gateways and the archived LAIAI with the same explicit loopback endpoints."""
+
+import argparse
+import csv
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "replay"))
+from build import ARMS, BASE, NEW, ENV, ROOT, digest, fingerprint, revision, run, write_json
+from cluster import clean_env, isolation
+
+KINDS = ("json", "stream", "unauthorized", "unrouted", "refused")
+INVENTORY = "0c13160d9f85db0e6d3c6b69221a3990a22819948004eeaa57eb74e61bb81b13"
+PATH = "/v1/chat/completions"
+TOOLCHAIN = "go1.26.12"
+SCOPE = "G2 synthetic Chat, explicit endpoint and synthetic model, no vendor claims"
+DIRECT = "direct"
+PROVIDERS = {
+    1: "openai",
+    6: "openai",
+    7: "openai",
+    8: "openai",
+    9: "openai",
+    10: "openai",
+    12: "openai",
+    13: "openai",
+    17: "dashscope",
+    19: "ai360",
+    20: "openrouter",
+    22: "openai",
+    25: "moonshot",
+    26: "zhipu",
+    27: "perplexity",
+    31: "lingyiwanwu",
+    39: "openai",
+    40: "siliconflow",
+    42: "mistral",
+    43: "deepseek",
+    45: "volcengine",
+    46: "baidu",
+    47: "xinference",
+    48: "xai",
+    53: "submodel",
+    59: "oneapi",
+    60: "oneapi",
+    62: "vllm",
+    63: "openai",
+}
+TARGETS = {
+    17: "/compatible-mode/v1",
+    26: "/api/paas/v4",
+    27: "",
+    39: "/client/v4/accounts/g2local/ai/v1",
+    45: "/api/v3",
+    46: "/v2",
+}
+FIELDS = set("id kind status mime text role finish done valid error model calls".split())
+WIRE_FIELDS = set("path model stream matches bearer post".split())
+
+
+def require(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def parse(data):
+    def unique(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), "duplicate JSON field")
+        return obj
+
+    return json.loads(data, object_pairs_hook=unique)
+
+
+def profiles():
+    return [
+        dict(
+            id=k,
+            provider=provider,
+            model=f"g2-chat-{k:02d}",
+            target=TARGETS.get(k, "/v1"),
+            reference=PATH if k == 8 else "",
+        )
+        for k, provider in PROVIDERS.items()
+    ]
+
+
+def answer(p):
+    return "海风/" + p["model"]
+
+
+def failures(p, row):
+    kind = row["kind"]
+    faults = []
+    if kind in ("unauthorized", "unrouted"):
+        calls = []
+    else:
+        calls = [
+            dict(
+                path=p["target"] + "/chat/completions",
+                model=p["model"],
+                stream=kind == "stream",
+                post=True,
+                bearer=True,
+                matches=True,
+            )
+        ]
+    if fingerprint(calls) != fingerprint(row["calls"]):
+        faults.append("wire")
+    status = row["status"]
+    if row["valid"] is not True:
+        faults.append("parse")
+    if kind in ("json", "stream"):
+        if status != 200 or row["error"] is not False:
+            faults.append("success")
+        if (
+            row["text"] != answer(p)
+            or row["role"] != "assistant"
+            or row["model"] != p["model"]
+            or row["finish"] != ["stop"]
+        ):
+            faults.append("delivery")
+        mime, done = ("text/event-stream", 1) if kind == "stream" else ("application/json", 0)
+        if row["mime"] != mime or row["done"] != done:
+            faults.append("terminal")
+    else:
+        allowed = {"unauthorized": {401}, "unrouted": {400, 403, 404, 422, 503}, "refused": {400}}
+        if (
+            status not in allowed[kind]
+            or row["error"] is not True
+            or row["text"]
+            or row["role"]
+            or row["done"]
+            or row["finish"]
+            or row["model"]
+            or row["mime"] != "application/json"
+        ):
+            faults.append("rejection")
+    return faults
+
+
+def index(rows, direct=False):
+    expected = {
+        (n, k) for n in PROVIDERS for k in KINDS if not direct or k not in ("unauthorized", "unrouted")
+    }
+    observed = {}
+    for row in rows:
+        require(
+            isinstance(row, dict)
+            and set(row) == FIELDS
+            and type(row["id"]) is int
+            and type(row["done"]) is int
+            and type(row["status"]) is int
+            and type(row["valid"]) is bool
+            and type(row["error"]) is bool
+            and isinstance(row["finish"], list)
+            and isinstance(row["calls"], list)
+            and all(type(row[x]) is str for x in ("kind", "mime", "model", "role", "text")),
+            "invalid driver result",
+        )
+        for call in row["calls"]:
+            require(
+                set(call) == WIRE_FIELDS
+                and type(call["path"]) is str
+                and type(call["model"]) is str
+                and all(type(call[x]) is bool for x in WIRE_FIELDS - {"model", "path"}),
+                "bad call",
+            )
+        key = row["id"], row["kind"]
+        require(key in expected and key not in observed, "duplicate or unknown driver case")
+        observed[key] = row
+    require(observed.keys() == expected, "missing driver result")
+    return observed
+
+
+def exports(folder):
+    inv = folder / "drivers.tsv"
+    require(digest(inv) == INVENTORY, "use the pinned E05 driver inventory")
+    with inv.open() as f:
+        labels = {int(r["类型"]): r["参考驱动"] for r in csv.DictReader(f, delimiter="\t")}
+    require(len(labels) == 60 and set(PROVIDERS) < labels.keys(), "registration mismatch")
+    arms = (DIRECT, *ARMS)
+    results = {arm: index(parse((folder / (arm + ".json")).read_bytes()), arm == DIRECT) for arm in arms}
+    by_id = {p["id"]: p for p in profiles()}
+    correct = dict.fromkeys(arms, 0)
+    passed = dict.fromkeys(arms, 0)
+    table = StringIO()
+    writer = csv.writer(table, delimiter="\t", lineterminator="\n")
+    writer.writerow(["类型", "参考标签", "候选配置", "外发路径", "场景", *arms])
+    for n, label in labels.items():
+        if n not in by_id:
+            writer.writerow([n, label, "", "", "", *(["本组未测"] * len(arms))])
+            continue
+        p = by_id[n]
+        complete = dict.fromkeys(arms, True)
+        for kind in KINDS:
+            verdicts = []
+            for arm in arms:
+                if arm == DIRECT and kind in ("unauthorized", "unrouted"):
+                    verdicts.append("仅网关")
+                    continue
+                row = results[arm][n, kind]
+                errors = failures(p, row)
+                verdicts.append(str(row["status"]) + " " + (",".join(errors) or "通过"))
+                if errors:
+                    complete[arm] = False
+                else:
+                    correct[arm] += 1
+            writer.writerow([n, label, p["provider"], p["target"] + "/chat/completions", kind, *verdicts])
+        for arm in arms:
+            passed[arm] += int(complete[arm])
+    require(passed[DIRECT] == len(PROVIDERS), "direct fixture control failed")
+    return table.getvalue().encode(), dict(
+        passed=passed,
+        correct=correct,
+        labels=len(labels),
+        selected=len(PROVIDERS),
+        samples={k: len(v) for k, v in results.items()},
+    )
+
+
+def manifest(root, commit, binaries):
+    fixtures = {
+        k: digest(HERE / k)
+        for k in ("common_test.go.txt", "laiai_test.go.txt", "newapi_test.go.txt", "run.py")
+    }
+    files = [
+        *(k + ".json" for k in (DIRECT, *ARMS)),
+        "drivers.tsv",
+        "cases.json",
+        "matrix.tsv",
+        "summary.json",
+    ]
+    return dict(
+        scope=SCOPE,
+        revisions=dict(candidate=commit, laiai_base=BASE, new_api=NEW),
+        go=TOOLCHAIN,
+        fixtures=fixtures,
+        binaries=binaries,
+        files={k: digest(root / k) for k in files},
+    )
+
+
+def verify(folder, commit):
+    data = parse((folder / "manifest.json").read_bytes())
+    require(re.fullmatch("[0-9a-f]{40}", commit) and commit not in (NEW, BASE), "invalid commit")
+    bins = data["binaries"]
+    require(
+        set(bins) == set(ARMS)
+        and len(set(bins.values())) == len(ARMS)
+        and all(re.fullmatch("[0-9a-f]{64}", x) for x in bins.values()),
+        "invalid builds",
+    )
+    require(fingerprint(data) == fingerprint(manifest(folder, commit, bins)), "evidence differs")
+    require(
+        fingerprint(parse((folder / "cases.json").read_bytes())) == fingerprint(profiles()), "input mismatch"
+    )
+    table, summary = exports(folder)
+    require(
+        (folder / "matrix.tsv").read_bytes() == table
+        and fingerprint(parse((folder / "summary.json").read_bytes())) == fingerprint(summary),
+        "summary differs",
+    )
+    print(json.dumps(summary, sort_keys=True))
+    return summary["passed"]["candidate"] == len(PROVIDERS)
+
+
+def capture(arm, checkout, commit):
+    require(revision(checkout, arm) == commit, "wrong source")
+    new = arm == "new_api"
+    folder = "router" if new else "core/internal/server"
+    base = "newapi" if new else "laiai"
+    package = b"router" if new else b"server"
+    with tempfile.TemporaryDirectory(prefix="chat-drivers-", dir="/tmp") as tmp:
+        root = Path(tmp).resolve()
+        (root / "sock").mkdir()
+        shared = (HERE / "common_test.go.txt").read_bytes()
+        (root / "probe.go").write_bytes(shared.replace(b"package main\n", b"package " + package + b"\n", 1))
+        files = {
+            checkout / folder / "g2_common_test.go": root / "probe.go",
+            checkout / folder / "g2_channels_test.go": HERE / (base + "_test.go.txt"),
+        }
+        require(not any(path.exists() for path in files), "overlay conflict")
+        write_json(root / "overlay.json", {"Replace": {str(k): str(v) for k, v in files.items()}})
+        write_json(root / "cases.json", profiles())
+        exe = root / "probe.test"
+        subprocess.run(
+            ["go", "test", "-c", "-tags=sonic", "-overlay", root / "overlay.json", "-o", exe, "./" + folder],
+            cwd=checkout,
+            env=ENV,
+            check=True,
+            timeout=480,
+        )
+        require(revision(checkout, arm) == commit, "revision changed during build")
+        cmd = [
+            *isolation(root, root, root),
+            exe,
+            "-test.run=^TestG2(Channels|Observer)$",
+            "-test.count=1",
+            "-test.timeout=180s",
+        ]
+        env = {**clean_env(root), "GIN_MODE": "release", "SQL_MAX_LIFETIME": "1800"}
+        result = subprocess.run(
+            cmd,
+            env=env,
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=200,
+        )
+        if result.returncode or not (root / "observed.json").is_file():
+            locations = re.findall(rb"[\w-]+(?:_test)?\.go(?:\.txt)?:\d+", result.stdout)
+            failures = re.findall(
+                rb"driver \d+ (?:pricing|creation) failed: \d+|transport failed for \d+/\w+", result.stdout
+            )
+            raise ValueError(f"{arm} failed {locations[-6:]} {failures[-3:]}")
+        observed = parse((root / "observed.json").read_bytes())
+        index(observed)
+        direct = None
+        if not new:
+            direct = parse((root / "direct.json").read_bytes())
+            index(direct, True)
+        return observed, direct, digest(exe)
+
+
+def simulate(sources, commit, folder, inventory):
+    revisions = dict(candidate=commit, new_api=NEW, laiai_base=BASE)
+    require(run("go", "env", "GOVERSION") == TOOLCHAIN, "use " + TOOLCHAIN)
+    require(digest(inventory / "drivers.tsv") == INVENTORY, "pinned registration required")
+    observed, binaries = {}, {}
+    for arm in ARMS:
+        print("probing", arm, flush=True)
+        rows, control, executable = capture(arm, sources[arm], revisions[arm])
+        if control is not None:
+            require(observed.setdefault(DIRECT, control) == control, "direct controls differ")
+        observed[arm] = rows
+        binaries[arm] = executable
+    require(revision(ROOT, "candidate") == commit, "changed source")
+    folder.mkdir(parents=True, mode=0o700)
+    for name, rows in observed.items():
+        write_json(folder / (name + ".json"), rows)
+    (folder / "drivers.tsv").write_bytes((inventory / "drivers.tsv").read_bytes())
+    write_json(folder / "cases.json", profiles())
+    table, summary = exports(folder)
+    (folder / "matrix.tsv").write_bytes(table)
+    write_json(folder / "summary.json", summary)
+    write_json(folder / "manifest.json", manifest(folder, commit, binaries))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--base", type=Path)
+    p.add_argument("--new-api", type=Path)
+    p.add_argument("--inventory", type=Path)
+    p.add_argument("--commit")
+    p.add_argument("--verify", action="store_true")
+    args = p.parse_args()
+    folder = args.out.resolve()
+    os.umask(0o077)
+    commit = args.commit or run("git", "rev-parse", "HEAD")
+    sources = (args.base, args.new_api, args.inventory)
+    if args.verify:
+        if any(sources):
+            p.error("--verify takes only --out and optional --commit")
+    else:
+        if not all(sources) or args.commit or folder.exists():
+            p.error("use --base, --new-api, --inventory and a fresh output path")
+        require(
+            not run(
+                "git", "status", "--porcelain", "--untracked-files=all", "--", HERE, HERE.parent / "replay"
+            ),
+            "use a clean checkout",
+        )
+        paths = dict(candidate=ROOT, new_api=args.new_api.resolve(), laiai_base=args.base.resolve())
+        simulate(paths, commit, folder, args.inventory.resolve())
+    if not verify(folder, commit):
+        sys.exit("registered candidate regressions")
+
+
+if __name__ == "__main__":
+    main()
