@@ -14,7 +14,7 @@ import (
 // No raw provider name, model, endpoint, user or request ID reaches a label.
 func protocolName(s string) string {
 	switch s {
-	case "openai", "deepseek", "responses", "anthropic", "gemini", "realtime", "ark", "native", "ws":
+	case "openai", "deepseek", "responses", "anthropic", "gemini", "realtime", "ark", "native", "ws", "media":
 		return s
 	case "":
 		return "openai"
@@ -23,8 +23,18 @@ func protocolName(s string) string {
 }
 func operationName(s string) string {
 	switch s {
-	case "chat", "completion", "edit", "alpha_search", "search", "fetch", "count_tokens", "responses", "compact", "messages", "embeddings", "rerank", "audio", "realtime", "image", "image_edit", "task_create", "task_poll", "task_cancel", "download", "asset", "socket", "turn", "interactions", "files", "batch", "moderation", "probe":
+	case "chat", "completion", "edit", "alpha_search", "search", "fetch", "count_tokens", "responses", "compact", "messages", "embeddings", "rerank", "audio", "realtime", "image", "image_edit", "task_create", "task_enhance", "task_poll", "task_cancel", "download", "asset", "socket", "turn", "interactions", "files", "batch", "moderation", "probe":
 		return s
+	case "generate_content", string(ModeGeminiGenerate):
+		return "generate_content"
+	case string(ModeGeminiCount), string(ModeMessagesCount):
+		return "count_tokens"
+	case string(ModeResponsesCompact):
+		return "compact"
+	case string(ModeResponsesWS):
+		return "socket"
+	case string(ModeArkResponses):
+		return "responses"
 	case "image generation":
 		return "image"
 	case "image editing":
@@ -36,14 +46,14 @@ func errorName(s string) string {
 	switch s {
 	case "":
 		return "none"
-	case "rate", "upstream", "connect", "transport", "client", "rejected", "timeout", "invalid", "truncated", "refused", "plugin_timeout", "unavailable", "empty":
+	case "rate", "upstream", "connect", "transport", "client", "rejected", "timeout", "invalid", "truncated", "refused", "plugin_timeout", "unavailable", "empty", "billing":
 		return s
 	}
 	return "other"
 }
 func driverName(version string) string {
 	switch {
-	case strings.HasPrefix(version, "native-"):
+	case strings.HasPrefix(version, "native-"), version == "media-v2":
 		return "native"
 	case strings.HasPrefix(version, "plugin-"):
 		return "plugin"
@@ -99,7 +109,7 @@ type seriesView struct {
 	Phases        map[string][]int64 `json:"histograms,omitempty"`
 }
 
-func (m *relayMetrics) record(a invocation.Attempt) {
+func (m *relayMetrics) record(a invocation.Attempt, retried bool) {
 	k := metricKey{Protocol: protocolName(a.Protocol), Operation: operationName(a.Operation), Region: "unspecified", Family: errorName(a.ErrorFamily), Driver: driverName(a.AdapterVersion)}
 	v, ok := m.values.Load(k)
 	if !ok {
@@ -107,7 +117,7 @@ func (m *relayMetrics) record(a invocation.Attempt) {
 	}
 	s := v.(*metricSeries)
 	s.total.Add(1)
-	if a.Attempt > 1 {
+	if retried {
 		s.retries.Add(1)
 	}
 	if a.Effect == "unknown" {

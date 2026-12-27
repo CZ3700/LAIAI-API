@@ -225,7 +225,7 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 	defer upConn.Close()
 
 	// 5. upgrade 客户端
-	clientConn, err := realtimeUpgrader.Upgrade(c.Writer, c.Request, nil)
+	clientConn, err := realtimeUpgrader.Upgrade(c.Writer, c.Request, http.Header{"X-Request-Id": {sess.reqID}})
 	if err != nil {
 		r.Log.Warn("realtime handshake failed", "req", sess.reqID, "channel", ch.ID, "side", "client")
 		return // Upgrade 已写错误响应

@@ -44,7 +44,7 @@ func TestE07Phases(t *testing.T) {
 		a.Operation = a.RequestID
 		a.AdapterVersion = a.RequestID
 		a.ErrorFamily = a.RequestID
-		m.record(a)
+		m.record(a, false)
 	}
 	v := m.view()
 	if len(v) != 2 {

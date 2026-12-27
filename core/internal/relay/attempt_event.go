@@ -53,6 +53,7 @@ type attemptTrace struct {
 	metrics  *relayMetrics
 	recorder *invocation.Recorder
 	once     sync.Once
+	retried  bool
 	// HTTP callbacks may outlive RoundTrip or run concurrently. Only the
 	// hooks below write these fields. Snapshot them once, under the lock.
 	mu                               sync.Mutex
@@ -98,8 +99,12 @@ func (t *attemptTrace) httpTrace() *httptrace.ClientTrace {
 }
 
 func (r *Relay) startAttempt(ctx context.Context, req *http.Request, keyOrg uint64, ch *Channel, b *retryBudget, w *wireWriter, id string) {
-	b.trace.release()
+	// The sequence number also advances for chunks and independent socket
+	// turns. Only a previous dispatch under this retry budget is a retry.
+	prior := b.trace
+	prior.release()
 	b.trace = r.newAttemptTrace(ctx, keyOrg, ch, b.spec, b.calls, w, id)
+	b.trace.retried = prior != nil
 	*req = *req.WithContext(httptrace.WithClientTrace(req.Context(), b.trace.httpTrace()))
 }
 
@@ -131,6 +136,16 @@ func (r *Relay) newAttemptTrace(ctx context.Context, keyOrg uint64, ch *Channel,
 	}
 	r.metrics.active.Add(1)
 	return t
+}
+
+// Read the manifest on the actual pinned call. The active binding may
+// already refer to a newer release while this session still uses the old one.
+func (e *ExtensionCall) traceVersion() string {
+	m := &e.adapter.manifest
+	if m.Driver == "js" {
+		return "plugin-" + m.Version
+	}
+	return "mapping-" + m.Version
 }
 
 // Only an event that the protocol parser recognizes as content or a tool
@@ -267,7 +282,7 @@ func (t *attemptTrace) release() {
 			if t.client != nil {
 				t.metrics.active.Add(-1)
 			}
-			t.metrics.record(*a)
+			t.metrics.record(*a, t.retried)
 			if t.recorder == nil && !t.metrics.countersOnly.Load() {
 				t.metrics.missingAttempts.Add(1)
 			}
