@@ -70,7 +70,7 @@ func hostedSeconds(field any) (int, bool) {
 		n, err := strconv.Atoi(text)
 		return n, err == nil && n > 0 && n <= 600 && text == strconv.Itoa(n)
 	}
-	n, ok := jsonFloat(field)
+	n, ok := hostedExactNumber(field)
 	return int(n), ok && n >= 1 && n <= 600 && math.Trunc(n) == n
 }
 
@@ -84,7 +84,11 @@ func hostedInput(vendor, model, prompt string, fields map[string]any) (SubmitInp
 		fields = map[string]any{}
 	}
 	// One semantic input has exactly one spelling after conversion.
-	for _, alias := range [][2]string{{"seconds", "duration"}, {"aspect_ratio", "ratio"}} {
+	aliases := [][2]string{{"seconds", "duration"}, {"aspect_ratio", "ratio"}}
+	if vendor == "alibaba" {
+		aliases = append(aliases, [2]string{"size", "resolution"})
+	}
+	for _, alias := range aliases {
 		if v, ok := fields[alias[0]]; ok {
 			if _, exists := fields[alias[1]]; exists {
 				return empty, unsupportedField(alias[0])
@@ -100,12 +104,22 @@ func hostedInput(vendor, model, prompt string, fields map[string]any) (SubmitInp
 		}
 		fields["duration"] = float64(n)
 	}
+	for _, key := range []string{"seed", "frames"} {
+		if v, exists := fields[key]; exists {
+			n, ok := hostedExactNumber(v)
+			if !ok || n < -1 || n > math.MaxUint32 || math.Trunc(n) != n {
+				return empty, unsupportedField(key)
+			}
+			fields[key] = n
+		}
+	}
 	for _, field := range []string{"size", "resolution", "ratio"} {
 		if value, ok := fields[field]; ok {
 			s, valid := value.(string)
 			if !valid || len(s) > 64 || strings.TrimSpace(s) == "" {
 				return empty, unsupportedField(field)
 			}
+			fields[field] = strings.TrimSpace(s)
 		}
 	}
 	switch vendor {
@@ -115,6 +129,9 @@ func hostedInput(vendor, model, prompt string, fields map[string]any) (SubmitInp
 		}
 		if validateVendorFields(fields, "make_instrumental gpt_description_prompt tags negative_tags title mv") != nil {
 			return empty, errUnsupportedAction
+		}
+		if _, present := fields["mv"]; present && strField(fields, "mv") == "" {
+			return empty, unsupportedField("mv")
 		}
 		fields["prompt"] = prompt
 		in, ok := decodeSuno(strings.TrimPrefix(model, "suno_"), fields)
@@ -148,56 +165,21 @@ func hostedInput(vendor, model, prompt string, fields map[string]any) (SubmitInp
 		if validateVendorFields(fields, "duration ratio resolution") != nil {
 			return empty, errUnsupportedAction
 		}
-		if ratio, exists := fields["ratio"]; exists {
-			fields["aspect_ratio"] = ratio
-			delete(fields, "ratio")
-		}
+		hostedAspectRatio(fields)
 		fields["model"], fields["prompt"] = model, prompt
 		return xaiInput("/v1/videos/generations", fields)
 	case "jimeng":
 		if validateVendorFields(fields, "frames ratio seed") != nil {
 			return empty, errUnsupportedAction
 		}
-		if ratio, exists := fields["ratio"]; exists {
-			fields["aspect_ratio"] = ratio
-			delete(fields, "ratio")
-		}
+		hostedAspectRatio(fields)
 		fields["req_key"], fields["prompt"] = model, prompt
 		in, err := jimengInput(fields)
 		in.Action = "generate"
 		return in, err
 	}
-	allowed, known := map[string]string{
-		"sora":    "duration size",
-		"doubao":  "duration resolution ratio seed generate_audio watermark",
-		"alibaba": "duration resolution size seed watermark negative_prompt",
-		"vidu":    "duration resolution ratio seed",
-		"kling":   "duration ratio",
-		"hailuo":  "duration resolution",
-	}[vendor]
-	if !known {
-		return empty, errUnsupportedAction
-	}
-	if err := validateVendorFields(fields, allowed); err != nil {
+	if err := normalizeHostedVideo(vendor, prompt, fields); err != nil {
 		return empty, err
-	}
-	for _, k := range []string{"generate_audio", "watermark"} {
-		if v, exists := fields[k]; exists {
-			if _, ok := v.(bool); !ok {
-				return empty, unsupportedField(k)
-			}
-		}
-	}
-	if v, exists := fields["seed"]; exists {
-		n, ok := jsonFloat(v)
-		if !ok || n < -1 || n > math.MaxUint32 || math.Trunc(n) != n {
-			return empty, unsupportedField("seed")
-		}
-	}
-	if v, exists := fields["negative_prompt"]; exists {
-		if _, ok := v.(string); !ok {
-			return empty, unsupportedField("negative_prompt")
-		}
 	}
 	content := []any{map[string]any{"type": "text", "text": prompt}}
 	fields["prompt"] = prompt

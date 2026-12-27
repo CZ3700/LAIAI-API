@@ -47,6 +47,17 @@ func dashScopeSizeTier(size string) string {
 	return ""
 }
 
+// Hosted Wan uses the same quote and trusted duration receipt as DashScope.
+// Keep the native ingress flag separate because it also selects the API view.
+func usesDashScopeBilling(native bool, host *hostProjection) bool {
+	return native || host != nil && host.Vendor == "alibaba"
+}
+
+func (t *Task) usesDashScopeBilling() bool {
+	meta := parseTaskRequestMeta(t.RequestMetaJSON)
+	return usesDashScopeBilling(meta.DashScopeNative, meta.Host)
+}
+
 func allowsDashScopeTaskPrice(image bool, rule *pricing.BillingRule, price *relay.ModelPrice) bool {
 	if image {
 		return relay.AllowsDashScopeImagePrice(rule, price)

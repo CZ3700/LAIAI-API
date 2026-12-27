@@ -162,6 +162,15 @@ func validateConvertedContent(content []any, allowed []string) error {
 	return nil
 }
 
+// Both vendor families have multiple adapters. Validate against the chosen
+// v1 dialect only after routing, leaving v2/v3 and legacy inputs independent.
+func validateHostedV1(in *SubmitInput, path string) error {
+	raw := map[string]any{"model": in.Model}
+	maps.Copy(raw, in.Params)
+	_, err := vendorV1Input(path, raw)
+	return err
+}
+
 func planNativeProtocol(in *SubmitInput, ad Adaptor, provider, model string, policy mediaPolicy) error {
 	in.protocol = nativeProtocol{}
 	if native, ok := ad.(*nativeVeoTask); ok {
@@ -180,15 +189,29 @@ func planNativeProtocol(in *SubmitInput, ad Adaptor, provider, model string, pol
 	if _, ok := ad.(klingTask); ok {
 		_, action := klingSubmitFields(*in)
 		native := in.InboundPath == "/v1/videos/text2video" || in.InboundPath == "/v1/videos/image2video"
-		if native && (in.InboundPath != "/v1/videos/"+action || slices.Contains(policy.DisabledAdapters, provider+"/"+action+"/kling-v1")) {
+		if native && in.InboundPath != "/v1/videos/"+action {
+			return errUnsupportedAction
+		}
+		if in.host != nil {
+			if err := validateHostedV1(in, "/v1/videos/"+action); err != nil {
+				return err
+			}
+			native = true
+		}
+		if native && slices.Contains(policy.DisabledAdapters, provider+"/"+action+"/kling-v1") {
 			return errUnsupportedAction
 		}
 		in.protocol = nativeProtocol{Version: "kling-v1", Action: action, Native: native}
 		return nil
 	}
-	if _, ok := ad.(hailuoTask); ok && in.InboundPath == "/v1/video_generation" {
+	if _, ok := ad.(hailuoTask); ok && (in.InboundPath == "/v1/video_generation" || in.host != nil) {
 		if slices.Contains(policy.DisabledAdapters, provider+"/generation/hailuo-v1") {
 			return errUnsupportedAction
+		}
+		if in.host != nil {
+			if err := validateHostedV1(in, "/v1/video_generation"); err != nil {
+				return err
+			}
 		}
 		in.protocol = nativeProtocol{Version: "hailuo-v1", Action: "generation", Native: true}
 		return planHailuoV1(in, model)
@@ -208,6 +231,12 @@ func planNativeProtocol(in *SubmitInput, ad Adaptor, provider, model string, pol
 	path := in.InboundPath
 	action := strField(in.Params, "action")
 	switch ad.(type) {
+	case soraTask:
+		if in.host == nil {
+			return nil
+		}
+		plan = nativeProtocol{"sora-v1", in.Action, false}
+		fields = generationFields + "duration size"
 	case volcengineTask:
 		plan = nativeProtocol{"ark-v3", "generate", path == "/api/v3/contents/generations/tasks"}
 		if forward.JSONTruthy(in.Params["draft"]) {
@@ -223,8 +252,18 @@ func planNativeProtocol(in *SubmitInput, ad Adaptor, provider, model string, pol
 	case minimaxV2Task:
 		plan = nativeProtocol{"minimax-v2", "generation", path == "/v2/video_generation"}
 		fields = miniFields
+		if in.host != nil {
+			if err := planHostedMiniMax(in); err != nil {
+				return err
+			}
+		}
 	case klingV3Task:
 		plan.Version, fields = "kling-v3", klingFields
+		if in.host != nil {
+			p := map[string]any{"resolution": "720p"}
+			maps.Copy(p, in.Params)
+			in.Params = p
+		}
 		plan.Action, plan.Native, err = supportedAction(strings.TrimPrefix(strings.TrimPrefix(path, "/v1"), "/"), action, chooseKlingAction(*in, model), "text-to-video", "image-to-video", "omni-video")
 	case aliTask:
 		plan = nativeProtocol{"dashscope-v1", "synthesis", path == relay.DashScopeVideo}

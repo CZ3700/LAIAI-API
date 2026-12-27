@@ -1081,7 +1081,7 @@ func (s *Service) configureTaskRoute(ctx context.Context, policy mediaPolicy, in
 		}
 	}
 	image := in.dashScopeNative && relay.IsDashScopeImage(reqPath)
-	if in.dashScopeNative && !allowsDashScopeTaskPrice(image, bRule, price) {
+	if usesDashScopeBilling(in.dashScopeNative, in.host) && !allowsDashScopeTaskPrice(image, bRule, price) {
 		return nil, relay.ErrModelNotPriced
 	}
 	if in.creativeVersion == "mjproxy-v1" {
@@ -1217,8 +1217,14 @@ func (s *Service) prepareReplacement(ctx context.Context, key *identity.APIKey, 
 		delete(in.RawBody, "safety_identifier")
 		next.sid, auto = "", false
 	}
-	if err := planNativeProtocol(&in, ad, ch.Provider, resolveTaskUpstreamModel(ch, next.binding, t.Model), policy); err != nil {
+	upstream := resolveTaskUpstreamModel(ch, next.binding, t.Model)
+	if err := planNativeProtocol(&in, ad, ch.Provider, upstream, policy); err != nil {
 		return err
+	}
+	if in.host != nil {
+		if err := s.prepareVideoAction(ctx, policy, &in, ch, upstream, ad); err != nil {
+			return err
+		}
 	}
 	if next.sid == "" && isArk && len(s.CallbackSecret) > 0 {
 		next.sid = DeriveSafetyIdentifier(s.CallbackSecret, in.OrgID, in.UserID, in.APIKeyID, t.TaskID)
@@ -1243,6 +1249,9 @@ func (s *Service) prepareReplacement(ctx context.Context, key *identity.APIKey, 
 				return err
 			}
 		}
+	}
+	if in.host != nil && !next.matchesHostedReservation(t, raw, in) {
+		return errUnsupportedAction
 	}
 	next.meta = encodeRequestMetaFullWithCallback(in, next.cascade, previous.ClientCallbackURL, next.sid, auto)
 	if t.WorkflowVersion != 2 {
@@ -1339,7 +1348,7 @@ func (s *Service) repinTask(ctx context.Context, t *Task, candidate *submitCandi
 		if err := s.pinTaskRule(&priced, binding, nextBRule); err != nil {
 			return repinTaskGone
 		}
-		if parseTaskRequestMeta(t.RequestMetaJSON).DashScopeNative && !allowsDashScopeTaskPrice(t.dashScopeImage(), nextBRule, fallbackPrice) {
+		if t.usesDashScopeBilling() && !allowsDashScopeTaskPrice(t.dashScopeImage(), nextBRule, fallbackPrice) {
 			return repinTaskGone
 		}
 		if t.dashScopeImage() && !priced.repinImagePrice(fallbackPrice, binding, nextBRule, tm) {
@@ -1692,7 +1701,7 @@ func (s *Service) settleSuccessWithMeta(t *Task, meta string, result QueryResult
 			usageSource = invocation.UsageSourceEstimated
 		}
 		var measuredSeconds float64
-		if bRule.BillingType == pricing.BillingTypeDuration && result.DurationSource == "provider" && result.Duration > 0 && parseTaskRequestMeta(t.RequestMetaJSON).DashScopeNative {
+		if bRule.BillingType == pricing.BillingTypeDuration && result.DurationSource == "provider" && result.Duration > 0 && t.usesDashScopeBilling() {
 			measuredSeconds = result.Duration
 			usageSource = invocation.UsageSourceUpstream
 		}

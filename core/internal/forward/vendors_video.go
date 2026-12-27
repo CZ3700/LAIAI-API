@@ -1087,7 +1087,7 @@ func extractResolutionFromBody(body map[string]any) string {
 		return r
 	}
 	if p := firstNonEmptyString(body["prompt"]); p != "" {
-		if r := extractResolutionFromText(p); r != "" {
+		if r := ExtractArkPromptResolution(p); r != "" {
 			return r
 		}
 	}
@@ -1095,7 +1095,7 @@ func extractResolutionFromBody(body map[string]any) string {
 		for _, raw := range arr {
 			if m, ok := raw.(map[string]any); ok {
 				if t := firstNonEmptyString(m["text"]); t != "" {
-					if r := extractResolutionFromText(t); r != "" {
+					if r := ExtractArkPromptResolution(t); r != "" {
 						return r
 					}
 				}
@@ -1105,7 +1105,10 @@ func extractResolutionFromBody(body map[string]any) string {
 	return ""
 }
 
-func extractResolutionFromText(text string) string {
+// ExtractArkPromptResolution returns only resolution directives recognized
+// by the Ark request builder. Standard media ingress uses the same grammar
+// to detect a second control source before calculating a hold.
+func ExtractArkPromptResolution(text string) string {
 	fields := strings.Fields(strings.ToLower(text))
 	for i := 0; i < len(fields); i++ {
 		tok := strings.ReplaceAll(fields[i], "－－", "--")
