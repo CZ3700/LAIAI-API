@@ -856,6 +856,7 @@ func (c *cancelOnCloseReadCloser) Close() error {
 }
 
 type usage struct {
+	metadataOnly                bool // Failed stream with no delivered model content.
 	missingInput, missingOutput bool
 	completed                   bool
 	Present                     bool  `json:"-"` // Explicit zero counts are valid reports.
@@ -2077,6 +2078,17 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 	}
 	r.settleTokens(origReqCtx, tokens, u.PromptTokens+u.CompletionTokens, u.Present && !u.missingInput && !u.missingOutput)
+	if streamErr != nil && u.metadataOnly && !u.Present {
+		// Keep the conservative rate reservation separate from payment.
+		// Do not bill a per-request fee or estimate tokens from framing.
+		r.release(hold.ID)
+		code := upstreamFailureStatus(streamErr)
+		if errors.Is(streamErr, errClientDelivery) {
+			code = 499
+		}
+		finish(invocation.StatusUpstreamError, code, "stream ended before model output")
+		return chatDone
+	}
 	inv.UsageSource = invocation.UsageSourceUpstream
 	// 第三档兜底（**按字段独立判定**）：上游缺某项 usage 就按估算补（宁可少收不多收）。
 	// 必须分字段而非 &&：Anthropic 流式 message_start 早置 prompt、completion 仅末帧给，

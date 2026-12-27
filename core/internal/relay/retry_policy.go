@@ -156,7 +156,7 @@ func (b *retryBudget) take(ctx context.Context, r *Relay, w *wireWriter, q *http
 		return false, false
 	}
 	id := poolID(q)
-	op := retryCheck
+	op := retrySpend
 	if b.calls == 0 {
 		op = retryCredit
 	}
@@ -168,15 +168,9 @@ func (b *retryBudget) take(ctx context.Context, r *Relay, w *wireWriter, q *http
 	if allowed, remaining := r.retryTokens(ctx, id, op, 0); !allowed {
 		return b.denyPool(remaining)
 	}
-	if b.calls > 0 {
-		if allowed, _ := r.retryTokens(ctx, b.source, retrySpend, 0); !allowed {
-			b.again = false
-			return false, false
-		}
-		if !b.eligible(ctx, w, 0) || q.Context().Err() != nil {
-			r.retryTokens(context.WithoutCancel(ctx), b.source, retryRefund, 0)
-			return false, false
-		}
+	if b.calls > 0 && (!b.eligible(ctx, w, 0) || q.Context().Err() != nil) {
+		r.retryTokens(context.WithoutCancel(ctx), id, retryRefund, 0)
+		return false, false
 	}
 	b.source = id
 	b.calls++
@@ -288,7 +282,7 @@ type retryBucket struct {
 }
 
 // Tenths of a retry token. Only actual first attempts refill the pool.
-// A cooling pool can still finance retries routed to a different origin.
+// Debit the receiving origin, checking its cooldown in the same operation.
 var sharedRetry = redis.NewScript(`
 local t = redis.call('TIME')
 local now = tonumber(t[1])*1000 + math.floor(tonumber(t[2])/1000)
@@ -301,6 +295,7 @@ if op == 0 or op == 1 then
  if op == 0 then return 0 end
  units = math.min(100, units+1)
 elseif op == 2 then
+ if untilms > now then return untilms-now end
  if units < 10 then return -1 end
  units = units-10
 elseif op == 3 then
@@ -352,6 +347,9 @@ func (r *Relay) retryTokens(ctx context.Context, id string, op retryAction, wait
 		}
 		b.units = min(100, b.units+1)
 	case retrySpend:
+		if b.until.After(now) {
+			return false, b.until.Sub(now)
+		}
 		if b.units < 10 {
 			return false, 0
 		}

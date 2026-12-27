@@ -22,6 +22,43 @@ type probeTarget struct {
 	chat    bool
 }
 
+func protocolIngressPath(op RelayMode, model, version string) string {
+	switch op {
+	case ModeChat:
+		return "/v1/chat/completions"
+	case ModeResponsesCompact:
+		return "/v1/responses/compact"
+	case ModeArkResponses:
+		return "/api/v3/responses"
+	case ModeMessagesCount:
+		return "/v1/messages/count_tokens"
+	default:
+		return "/v1/responses"
+	}
+}
+
+// Synthetic probes exercise direct destinations only. A rule can be
+// attached at model scope after publication without touching the channel.
+// Check the same immutable catalog used by dispatch at both the probed
+// path and the inbound alias. Never project a proof onto a rewritten URL.
+func (r *Relay) directProtocolTarget(ch *Channel, public string, p ProtocolProfile, path string) bool {
+	if ch == nil || usesExtension(ch) || ch.ModelForwardRuleID(public) != 0 || ch.DefaultForwardRuleID != 0 {
+		return false
+	}
+	if ch.routeView == nil {
+		return r.Forward == nil
+	}
+	if r.ResolveUpstreamModel(ch, public) != p.Model {
+		return false
+	}
+	canonical := protocolIngressPath(p.Operation, p.Model, p.Version)
+	direct := func(path string) bool {
+		fwd, err := r.resolveForwardRuleForChannel(context.Background(), ch, public, inferInboundCategory(path), path)
+		return err == nil && fwd == nil
+	}
+	return direct(canonical) && (path == "" || path == canonical || direct(path))
+}
+
 func newProbeTarget(ch *Channel, p ProtocolProfile, mode string) (*probeTarget, error) {
 	op := p.Operation
 	if op == ModeMessagesCount {
@@ -42,15 +79,7 @@ func newProbeTarget(ch *Channel, p ProtocolProfile, mode string) (*probeTarget, 
 	if wire == ModeChat && channelAdapterFamily(ch) != "openai" || op == ModeChat && level == levelConverted && channelAdapterFamily(ch) != "openai-responses" {
 		return nil, ErrProbeTarget
 	}
-	path := "/v1/responses"
-	switch op {
-	case ModeChat:
-		path = "/v1/chat/completions"
-	case ModeResponsesCompact:
-		path += "/compact"
-	case ModeArkResponses:
-		path = "/api/v3/responses"
-	}
+	path := protocolIngressPath(op, p.Model, p.Version)
 	spec, err := modeUpstreamSpec(ch, wire, p.Model)
 	if err != nil {
 		return nil, ErrProbeTarget

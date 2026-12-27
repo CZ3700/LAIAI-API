@@ -136,7 +136,7 @@ func (r *Relay) probeAllowsExploration(ch *Channel, spec attemptSpec) bool {
 		return false
 	}
 	p, configured := lookupProfile(ch, r.ResolveUpstreamModel(ch, spec.model), op)
-	return configured && !p.Suspended && p.Evidence.Date == r.Now().UTC().Format(time.DateOnly) &&
+	return configured && r.directProtocolTarget(ch, spec.model, p, "") && !p.Suspended && p.Evidence.Date == r.Now().UTC().Format(time.DateOnly) &&
 		p.Features["text"].Level == levelNative && (!spec.stream || p.Features["stream"].Level == levelNative)
 }
 func measuredTarget(ch *Channel, model string) routeTarget {

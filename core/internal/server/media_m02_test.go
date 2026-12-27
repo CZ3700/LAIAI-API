@@ -72,6 +72,14 @@ func TestM02Submission(t *testing.T) {
 	t.Run("same request two processes", func(t *testing.T) {
 		ark := newMockArk(t)
 		r := newMediaRig(t, ark.srv.URL, 1)
+		// This case asserts one fixed model minute across 32 concurrent requests.
+		// Pin only this isolated schema. Application time and all task deadlines
+		// remain untouched. A window rollover cannot admit the second key.
+		minute := time.Now().Unix() / 60
+		mediaSQL(t, r.db, `CREATE FUNCTION test_model_minute() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN NEW.minute:=TG_ARGV[0]::bigint; RETURN NEW; END $$`)
+		mediaSQL(t, r.db, fmt.Sprintf(`CREATE TRIGGER test_model_minute BEFORE INSERT ON task_create_windows
+            FOR EACH ROW EXECUTE FUNCTION test_model_minute('%d')`, minute))
 		start := make(chan struct{})
 		var group sync.WaitGroup
 		ids := make(chan string, 32)
@@ -114,6 +122,10 @@ func TestM02Submission(t *testing.T) {
 		}
 		if err := r.db.Raw("SELECT count(*) FROM tasks WHERE workflow_version=2").Scan(&count).Error; err != nil || count != 1 {
 			t.Errorf("v2 tasks=%d err=%v", count, err)
+		}
+		var used int
+		if err := r.peer.Raw("SELECT coalesce(sum(used),0) FROM task_create_windows WHERE bucket=? AND minute=?", "model:seedance-test", minute).Scan(&used).Error; err != nil || used != 1 || ark.submits.Load() != 1 {
+			t.Fatalf("expected one create in the fixed minute: used=%d posts=%d err=%v", used, ark.submits.Load(), err)
 		}
 	})
 	for _, block := range []bool{false, true} {
