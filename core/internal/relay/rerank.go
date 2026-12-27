@@ -266,8 +266,6 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		r.Log.Warn("rerank usage missing from upstream, estimated", "model", req.Model)
 	}
 
-	c.Data(http.StatusOK, "application/json", raw)
-
 	byok := r.byokFactor(ch, key.OrgID)
 	binding, bRule, price, timeMult = r.settleBillingContext(ch, req.Model, bRule, timeMult, price, inv)
 	var actual decimal.Decimal
@@ -283,10 +281,6 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		actual = price.ChatCost(inTokens, 0, 0).Mul(groupRatio).Mul(byok).Round(8) // BYOK 费率（0044，非 BYOK=1）
 		billingDetail = pricing.FormatFallbackTokenDetail(inTokens, 0, 0, 0, 0, 0, 0, price.InputUSDPer1M, decimal.Zero, decimal.Zero, effDisc, srcLabel, holdAmount, actual, unit)
 	}
-	defer func() {
-		r.settleKeyQuota(context.Background(), key, holdAmount, actual)
-		quotaSettled = true
-	}()
 	reason := fmt.Sprintf("rerank model=%s in=%d ×%s", req.Model, inTokens, groupRatio)
 	if err := r.DB.Transaction(func(tx *gorm.DB) error {
 		_, e := ledger.SettleHoldExact(tx, hold.ID, actual, "usage", req.Model, reason)
@@ -294,6 +288,10 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 	}); err != nil {
 		r.Log.Error("RERANK SETTLE FAILED — manual reconcile needed", "hold", hold.ID, "err", err)
 	}
+	// Keep the balance and key quota visible when the client finishes reading.
+	r.settleKeyQuota(context.Background(), key, holdAmount, actual)
+	quotaSettled = true
+	writeRetrievalJSON(c, raw)
 	inv.PromptTokens, inv.CostUSD = inTokens, actual
 	inv.StatusCode = http.StatusOK
 	fallbackUsage := retrievalUsageJSON(*cmp.Or(usage.Prompt, usage.Input, &inTokens), usage.observedTotal, usage.SearchUnits)

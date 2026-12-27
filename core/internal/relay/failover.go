@@ -276,22 +276,22 @@ type forwardAttempt struct {
 
 	// The protocol handler knows whether a committed byte was valid media
 	// or an error envelope. Preserve this distinction at the common exit.
-	delivery         string
-	imageBodyWritten bool
-	mediaErr         error
-	chunkUsage       bool
+	delivery    string
+	bodyWritten bool
+	mediaErr    error
+	chunkUsage  bool
 }
 
 // The caller validates the actual modality response, after the headers.
 // A downstream write fault never contributes to upstream failure streaks.
-func (r *Relay) finishForward(c *gin.Context, inv *invocation.Invocation, status string, code int) {
+func (r *Relay) finishForward(c *gin.Context, inv *invocation.Invocation, status string, code int) string {
 	v, ok := c.Get(forwardKey)
 	if !ok {
-		return
+		return ""
 	}
 	a := v.(*forwardAttempt)
 	if a.done {
-		return
+		return ""
 	}
 	a.done = true
 	if inv != nil && a.tokens != nil {
@@ -305,7 +305,7 @@ func (r *Relay) finishForward(c *gin.Context, inv *invocation.Invocation, status
 			state = "pending"
 		}
 		a.trace.complete(attemptResult{terminal: state, delivery: "none"}, code, 0, false)
-		return
+		return "none"
 	}
 	clientErr := c.Request.Context().Err()
 	var err error
@@ -317,7 +317,7 @@ func (r *Relay) finishForward(c *gin.Context, inv *invocation.Invocation, status
 		if code == 499 || clientErr != nil {
 			err = context.Canceled
 		}
-	} else if a.imageBodyWritten {
+	} else if a.bodyWritten {
 		clientErr = nil
 	}
 	result := resolveAttempt(usage{}, err, a.wire, clientErr)
@@ -339,4 +339,5 @@ func (r *Relay) finishForward(c *gin.Context, inv *invocation.Invocation, status
 		r.observe(a.ch.ID, false)
 		a.circuit.Finish(CircuitFailure)
 	}
+	return result.delivery
 }

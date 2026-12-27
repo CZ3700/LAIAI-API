@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net/http"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
@@ -408,10 +407,8 @@ func (openaiAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, error
 		return usage{}, 0, errInvalidOutput
 	}
 	p.u.completed = true
-	c.Header("Content-Type", "application/json")
-	c.Status(http.StatusOK)
 	raw, _ = rewriteResponseModel(c, raw)
-	n, err := c.Writer.Write(raw)
+	n, err := writeCompleteJSON(c, raw)
 	if err != nil {
 		return p.u, n, errors.Join(errClientDelivery, err)
 	}

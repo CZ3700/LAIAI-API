@@ -37,7 +37,13 @@ func (l *requestLog) finish(status string, code int, brief string) {
 	}
 	l.done = true
 	inv := l.inv
-	l.r.finishForward(l.c, inv, status, code)
+	delivery := l.r.finishForward(l.c, inv, status, code)
+	// Retrieval results have already been validated and metered. Keep
+	// the upstream outcome intact, but don't log a failed write as success.
+	if status == invocation.StatusSuccess && (delivery == "failed" || delivery == "canceled") &&
+		(inv.Modality == invocation.ModalityEmbeddings || inv.Modality == invocation.ModalityRerank) {
+		status, code, brief = invocation.StatusUpstreamError, 499, "client disconnected"
+	}
 	inv.Status, inv.StatusCode, inv.ErrorBrief = status, code, brief
 	inv.DurationMs = int(l.r.Now().Sub(l.start).Milliseconds())
 	l.r.prepareInvocation(l.c.Request.Context(), l.key, inv)

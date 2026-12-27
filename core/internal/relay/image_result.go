@@ -276,7 +276,7 @@ func (r *Relay) writeImageDelivery(c *gin.Context, inv *invocation.Invocation, h
 		c.Data(http.StatusOK, "application/json", result.raw)
 		// A client may close as soon as it receives the Content-Length
 		// bytes. Observe cancellation here, before settlement can delay us.
-		attempt.imageBodyWritten = attempt.wire.writeErr == nil && c.Request.Context().Err() == nil &&
+		attempt.bodyWritten = attempt.wire.writeErr == nil && c.Request.Context().Err() == nil &&
 			len(result.raw) > 0 && attempt.wire.bytes == int64(len(result.raw))
 		return result
 	}
