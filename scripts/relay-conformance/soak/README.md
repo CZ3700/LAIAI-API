@@ -2,6 +2,19 @@
 
 在独立开发机复跑。要求 Go 1.26.10、Python 3.9+、redis-server 和可丢弃的本地 PostgreSQL 16。使用 [生命周期试验](../lifecycle/README.md) 的 PG16 私有 Unix 套接字约束及 `LAIAI_PG_TEST_DSN`。每次运行新建独立 schema、顺序迁移和私有 Redis，正常退出清理。所有 HTTP 和 WebSocket 地址都在环回接口，访问凭据为现场生成的合成数据，子进程通过 stdin 取用。不要指定业务实例。长档需关掉休眠并为 PG 数据和证据预留磁盘。
 
+## M03 关闭唤醒后的空扫与首次轮询
+
+[独立试验](idle.py)使用指定干净候选的 `runTaskLoop` 和原千任务测试，保留原始用量、到期、首次 HTTP 观察和 2 秒 P95 断言。用临时 Go overlay 只替换触发段并加入纳秒记录，候选文件不修改。需要 Go 1.26.10、已缓存依赖及 PostgreSQL 16 工具目录。程序自行建立仅 Unix 套接字可达的临时库，不读取项目连接设置。
+
+```sh
+suite=scripts/relay-conformance/soak
+out=$(mktemp -d)
+python3 -I -B "$suite/idle.py" --pg-bin "$PG_BIN" --candidate "$CANDIDATE" --out "$out/idle.json"
+python3 -I -B "$suite/idle.py" --pg-bin "$PG_BIN" --candidate "$CANDIDATE" --out "$out/idle-race.json" --race
+```
+
+先把任务推迟，工作进程空扫后立刻令 1,000 件任务同时到期。关闭唤醒，保持 16 个执行槽，从发起到期更新前开始计时，直到本地模拟上游第一次收到各任务的查询。记录空扫、下一轮入口、首个、P95 及最晚 HTTP 时延。四轮各自验收，普通构建与竞态检测分开。空扫占用过久导致实际等待不足 950 毫秒时判为观测不足。跳过、缺轮、未全部推进、等待不足和超时都会非零退出。原有直接触发测试和 24 小时长稳各自独立判定。
+
 ## 执行
 
 从独立、干净的 Git 工作树根目录启动。测试在开始前和退出前检查 HEAD 和工作树状态。复用 `g4restart` 构建标签下的私有 PG 校验助手。务必保留精确的测试选择器，普通测试与未指定模式时都不启动负载。输出目录必须是工作树外尚未创建的绝对路径。
