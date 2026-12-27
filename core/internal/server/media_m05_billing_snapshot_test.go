@@ -173,3 +173,55 @@ func TestM05BillingSnapshotCascade(t *testing.T) {
 	// The requested 1080p output multiplies 100 draft tokens by 2.25.
 	assertMediaCharge(t, r.mediaRig, id, "0.00054000", 2)
 }
+
+// PostgreSQL rounds a NUMERIC(20,8) assignment after addition. A positive
+// half-unit reservation followed by its unrounded negative leaves one unit
+// behind. The amount applied to each account must be the same decimal.
+func TestM05TaskAmountScale(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		for _, reject := range []bool{true, false} {
+			t.Run(fmt.Sprintf("v%d/reject=%t", version, reject), func(t *testing.T) {
+				r := reviewRig(t, func(w http.ResponseWriter, req *http.Request) {
+					if reject {
+						w.WriteHeader(400)
+						fmt.Fprint(w, `{"error":{"message":"not accepted"}}`)
+						return
+					}
+					if req.Method == "POST" {
+						fmt.Fprint(w, `{"id":"penny"}`)
+						return
+					}
+					fmt.Fprint(w, `{"id":"penny","status":"succeeded","content":{"video_url":"https://media.invalid/one.mp4"},"usage":{"completion_tokens":1}}`)
+				})
+				if version == 1 {
+					delete(r.policy, "org_ids")
+					r.configure(t)
+				}
+				mediaSQL(t, r.db, `INSERT INTO group_ratios(name,ratio) VALUES ('default',0.5) ON CONFLICT(name) DO UPDATE SET ratio=0.5`)
+				mediaSQL(t, r.db, `UPDATE organizations SET group_name='default' WHERE id=?`, r.org)
+				if reject {
+					mediaSQL(t, r.db, `UPDATE model_prices SET per_call_usd=1.00000001 WHERE model='seedance-test'`)
+				} else {
+					mediaSQL(t, r.db, `UPDATE model_prices SET output_usd_per_1m=0.01000000 WHERE model='seedance-test'`)
+				}
+				w, _ := mediaReq(mediaServer(t, r.db, "all"), "POST", mediaPath, r.key, mediaBody, nil)
+				if reject && w.Code != 400 || !reject && w.Code != 202 {
+					t.Fatalf("submit: %d", w.Code)
+				}
+				r.other.srv.taskService.PollOnce(t.Context())
+				var state struct {
+					Status, Cost, Held, Used, Paid string
+					Balanced                       bool
+				}
+				err := r.peer.Raw(`SELECT t.status,t.cost_usd::text cost,h.amount::text held,k.used_amount::text used,(5000-a.posted_balance)::text paid,
+               k.used_amount=t.cost_usd AND k.daily_quota_used=t.cost_usd AND k.weekly_quota_used=t.cost_usd AND k.monthly_quota_used=t.cost_usd
+               AND h.captured_amount=t.cost_usd AND t.hold_amount_usd=h.amount AND a.held_amount=0 AND a.posted_balance=5000-t.cost_usd
+               AND t.group_ratio=0.5 AND t.workflow_version=? AS balanced
+               FROM tasks t JOIN ledger_holds h ON h.id=t.hold_id JOIN ledger_accounts a ON a.id=h.account_id JOIN api_keys k ON k.id=t.api_key_id`, version).Scan(&state).Error
+				if err != nil || !state.Balanced || reject && (state.Status != "failed" || state.Held != "0.50000001" || state.Cost != "0.00000000") || !reject && (state.Status != "succeeded" || state.Cost != "0.00000001") {
+					t.Fatalf("rounding drift: %+v %v", state, err)
+				}
+			})
+		}
+	}
+}

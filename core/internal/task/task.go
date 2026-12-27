@@ -523,6 +523,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		priceOutUSD = price.OutputUSDPer1M
 		pricePerCallUSD = price.PerCallUSD
 	}
+	// 与余额、冻结、任务、Key 的 NUMERIC(20,8) 同口径。尤其是同步拒绝时
+	// 必须按实际预留的金额退还，不能沿用未舍入的内存值。
+	holdAmount = holdAmount.Round(8)
 	modality := ModalityForProvider(ch.Provider)
 	var cascadeMeta *cascadeTaskMeta
 	if cascadeState != nil {
@@ -1576,6 +1579,8 @@ func (s *Service) settleSuccessWithMeta(t *Task, meta string, result QueryResult
 			s.Log.Warn("task usage missing from upstream, charged by estimate", "task", t.TaskID)
 		}
 	}
+	// 扣余额前先舍入，否则 PostgreSQL 对余额减法与流水分别舍入可能差一个最小单位。
+	actual = actual.Round(8)
 	// capture 永不超过 hold（预授权语义 + 资金红线①防护，对抗 review CONFIRMED）：
 	// A 类任务（kling/vidu）上游用量单位量纲无法先验封顶，若 EstimateOutputTokens 低估、真实
 	// usage 超出预冻结，结算超出部分由平台吸收（记 warn 供标定），绝不 overage 把用户余额打成负。
