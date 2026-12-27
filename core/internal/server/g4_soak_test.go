@@ -167,6 +167,18 @@ func soakStart(t *testing.T, d time.Duration) (string, io.WriteCloser, <-chan er
 	return raw, in, done
 }
 
+func soakRevision(t *testing.T) string {
+	t.Helper()
+	rev, err := exec.Command("git", "rev-parse", "HEAD").Output()
+	hotRequire(t, err)
+	dirty, err := exec.Command("git", "status", "--porcelain", "--untracked-files=normal").Output()
+	hotRequire(t, err)
+	if len(dirty) != 0 {
+		t.Fatal("soak requires a clean worktree")
+	}
+	return strings.TrimSpace(string(rev))
+}
+
 func TestG4Soak(t *testing.T) {
 	if os.Getenv("G4_SOAK_CHILD") == "1" {
 		soakDrive(t)
@@ -183,6 +195,10 @@ func TestG4Soak(t *testing.T) {
 	if ddl, ok := t.Deadline(); ok && time.Until(ddl) < d+2*time.Minute {
 		t.Fatal("test timeout must allow setup and drain")
 	}
+	if runtime.Version() != "go1.26.10" || runtime.GOMAXPROCS(0) != 2 {
+		t.Fatal("soak requires go1.26.10 and GOMAXPROCS=2")
+	}
+	rev := soakRevision(t)
 	hotRequire(t, os.Mkdir(out, 0700))
 	db := hotDatabase(t)
 	schema := g4One[string](t, db, "SELECT current_schema()")
@@ -243,13 +259,9 @@ func TestG4Soak(t *testing.T) {
 		<-pollDone
 	}
 	defer stopPoll()
-	rev, err := exec.Command("git", "rev-parse", "HEAD").Output()
-	hotRequire(t, err)
-	dirty, err := exec.Command("git", "status", "--porcelain").Output()
-	hotRequire(t, err)
 	hotSave(t, out, "manifest", map[string]any{"mode": mode, "seconds": int(d.Seconds()), "orgs": orgs,
 		"pid": os.Getpid(), "go": runtime.Version(), "platform": runtime.GOOS + "/" + runtime.GOARCH, "procs": runtime.GOMAXPROCS(0),
-		"commit": strings.TrimSpace(string(rev)), "dirty": len(dirty) != 0, "capacity": opts.Capacity,
+		"commit": rev, "dirty": false, "capacity": opts.Capacity,
 		"scope": "test server + gateway + worker + recorder + sampler", "start": time.Now().UTC()})
 	samples := soakFile(t, out, "samples")
 	interval := 5 * time.Second
@@ -280,7 +292,10 @@ func TestG4Soak(t *testing.T) {
 	srv.CloseUsageCoalescer()
 	opts.Recorder.Close()
 	soakEvidence(t, out, db, cache, srv.relay.Metrics(), active.Load(), elapsed)
-	verify := exec.CommandContext(t.Context(), "python3", "-I", "-B", soakScripts+"/verify.py", out, "--record")
+	if soakRevision(t) != rev {
+		t.Fatal("checkout changed during soak")
+	}
+	verify := exec.CommandContext(t.Context(), "python3", "-I", "-B", soakScripts+"/verify.py", out, "--record", "--expected-commit", rev)
 	verify.Stdout, verify.Stderr = os.Stdout, os.Stderr
 	hotRequire(t, verify.Run())
 }
