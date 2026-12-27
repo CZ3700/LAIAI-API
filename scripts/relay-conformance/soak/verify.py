@@ -196,6 +196,7 @@ def records(root, name, hashes):
 
 
 def verify(root, expected_commit=None):
+    require(not (root / "failed.json").exists(), "interrupted soak driver")
     hashes = {}
 
     def document(name):

@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -204,7 +205,7 @@ func TestG4Soak(t *testing.T) {
 	schema := g4One[string](t, db, "SELECT current_schema()")
 	g4CheckPG(t, db, schema)
 	// Fail before injecting load if schema drift makes a later audit impossible.
-	for _, query := range []string{soakDrainSQL, soakAttemptsSQL} {
+	for _, query := range []string{soakDrainSQL, soakAttemptsSQL, soakFailureSQL} {
 		hotRequire(t, db.Exec("EXPLAIN "+query).Error)
 	}
 	cache := testredis.Start(t)
@@ -271,17 +272,27 @@ func TestG4Soak(t *testing.T) {
 	started := time.Now()
 	hotRequire(t, json.NewEncoder(in).Encode(soakConfig{gateway.URL, out, keys, d}))
 	hotRequire(t, in.Close())
+	var stopped error
+sampling:
 	for offset := 2500 * time.Millisecond; offset < d; offset += interval {
 		select {
 		case err := <-done:
-			t.Fatalf("driver exited before scheduled sample at %v: %v", offset, err)
+			stopped = fmt.Errorf("driver exited before scheduled sample at %v: %v", offset, err)
+			break sampling
 		case <-time.After(time.Until(started.Add(offset))):
 			soakSample(t, samples, started, cache)
 		}
 	}
-	hotRequire(t, <-done)
+	if stopped == nil {
+		stopped = <-done
+	}
 	elapsed := time.Since(started)
-	hotProbe(t, gateway)
+	if stopped == nil {
+		hotProbe(t, gateway)
+	} else {
+		// Never promote an interrupted run, even if drain later succeeds.
+		hotSave(t, out, "failed", map[string]any{"stage": "driver", "elapsed_ms": elapsed.Milliseconds()})
+	}
 	srv.BeginDrain()
 	stopPoll()
 	gateway.Close()
@@ -291,7 +302,11 @@ func TestG4Soak(t *testing.T) {
 	}
 	srv.CloseUsageCoalescer()
 	opts.Recorder.Close()
+	if stopped != nil {
+		soakFailure(t, out, db)
+	}
 	soakEvidence(t, out, db, cache, srv.relay.Metrics(), active.Load(), elapsed)
+	hotRequire(t, stopped)
 	if soakRevision(t) != rev {
 		t.Fatal("checkout changed during soak")
 	}

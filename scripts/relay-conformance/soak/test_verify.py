@@ -176,6 +176,11 @@ class EvidenceTests(unittest.TestCase):
             row.clear()
             row.update(original)
 
+    def test_interrupted_driver_overrides_complete_looking_aggregates(self):
+        (self.root / "failed.json").write_text('{"stage":"driver"}')
+        with self.assertRaisesRegex(ValueError, "interrupted"):
+            verify.verify(self.root, "a" * 40)
+
     def test_seven_raw_digests_and_commit(self):
         result = verify.verify(self.root, "a" * 40)
         self.assertEqual(result["status"], "SHORT_ONLY")

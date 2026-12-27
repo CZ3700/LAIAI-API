@@ -44,6 +44,37 @@ func soakEvidence(t *testing.T, out string, db *gorm.DB, cache *redis.Client, me
 	hotRequire(t, rows.Err())
 }
 
+// Retain counts only. A lost COMMIT reply, blocked quota, failed capture
+// and unavailable recorder have different follow-up paths.
+func soakFailure(t *testing.T, out string, db *gorm.DB) {
+	t.Helper()
+	pool, err := db.DB()
+	hotRequire(t, err)
+	stats := pool.Stats()
+	var diag map[string]any
+	hotRequire(t, db.Raw(soakFailureSQL).Scan(&diag).Error)
+	diag["db_wait_count"], diag["db_wait_ms"] = stats.WaitCount, stats.WaitDuration.Milliseconds()
+	hotSave(t, out, "reconciliation", diag)
+}
+
+const soakFailureSQL = `WITH pending AS (
+    SELECT NULLIF(response_content,'')::jsonb->'pending_settlement' AS p
+    FROM logs WHERE modality='realtime' AND error_brief='billing_unknown'
+)
+SELECT count(*) AS uncertain,
+    count(*) FILTER (WHERE p->>'cause'='timeout') AS timed_out,
+    count(*) FILTER (WHERE p->>'cause'='storage') AS storage,
+    count(*) FILTER (WHERE p->>'stage'='begin') AS begin_pending,
+    count(*) FILTER (WHERE p->>'stage'='key_lock') AS key_lock,
+    count(*) FILTER (WHERE p->>'stage'='hold') AS reservation,
+    count(*) FILTER (WHERE p->>'stage'='account') AS account,
+    count(*) FILTER (WHERE p->>'stage'='replay') AS replay,
+    count(*) FILTER (WHERE p->>'stage'='quota') AS quota,
+    count(*) FILTER (WHERE p->>'stage'='capture') AS capture,
+    count(*) FILTER (WHERE p->>'stage'='commit') AS commit_pending,
+    (SELECT count(*) FROM ledger_holds WHERE ref_type='realtime' AND status=1) AS captured_turns
+FROM pending`
+
 const soakDrainSQL = `SELECT
         (SELECT count(*) FROM task_runs WHERE lease_until IS NOT NULL OR lease_owner<>'') task_leases,
         (SELECT count(*) FROM task_deliveries WHERE lease_until IS NOT NULL) delivery_leases,

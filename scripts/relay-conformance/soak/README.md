@@ -51,3 +51,7 @@ run_soak_profile smoke 5m
 ### 身份与交付复核
 
 客户端检查每个 SSE 事件的空行边界，包含最后的 `[DONE]`。离线分别检查聊天、实时轮次、任务提交的日志模型 `test-model`、`gpt-realtime` 和 `seedance-test`。聊天与实时轮次的请求号等于日志号，实时轮次按日志号和尝试序号联合去重。任务提交保留 POST 响应头 `X-Request-Id` 为 `task_request_id`，对应 PG 的 `invocation_attempts.request_id`。响应体任务号 `task` 对应 `logs.request_id`。两类任务号均为独立的 `tsk_` 加小写 ULID，同一运行内不得交叉复用。
+
+## 载荷进程中断
+
+若驱动提前退出，先写入 `failed.json`，随后执行正常排空，尝试保留 `drain.json`、`attempts.jsonl` 和 `reconciliation.json`。最后一份汇总实时会话待核对的数量、阶段、超时或存储错误、已扣轮次和连接池等待。阶段统计依赖聚合记录已经写入。数据库不可读时可能只有中断标记。离线复核遇到中断标记必须拒绝，即使其他统计看起来完整。独立重新采集请使用新目录，保留中断样本。
