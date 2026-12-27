@@ -18,19 +18,33 @@ type googleNativeAdapter struct {
 type googleOutput struct {
 	id                        string
 	expected                  int
-	content, tools, finished  map[int]bool
+	content                   map[int]bool
+	finished                  map[int]string
+	calls                     map[int]map[string]bool
+	meter                     googleMeter
 	blocked, final, delivered bool
 	trailingUsage             bool
 	steps                     map[int]string
 	seenSteps                 map[int]bool
-	stepOutput                bool
+	stepOutput, doneMarker    bool
+	toolCalls                 map[string]string
+	activeCalls               map[int]*interactionCall
 	u                         usage
 }
 
 func newGoogleOutput(c *gin.Context) *googleOutput {
+	return googleOutputForChoices(c.GetInt(chatChoiceCountKey))
+}
+
+func googleOutputForChoices(expected int) *googleOutput {
 	return &googleOutput{
-		expected: max(1, c.GetInt(chatChoiceCountKey)), content: map[int]bool{}, tools: map[int]bool{}, finished: map[int]bool{},
-		u: usage{missingInput: true, missingOutput: true}, steps: map[int]string{}, seenSteps: map[int]bool{},
+		expected:  max(1, expected),
+		content:   map[int]bool{},
+		calls:     map[int]map[string]bool{},
+		finished:  map[int]string{},
+		u:         usage{missingInput: true, missingOutput: true},
+		steps:     map[int]string{},
+		seenSteps: map[int]bool{},
 	}
 }
 
@@ -40,6 +54,12 @@ func (s *googleOutput) identify(id string) bool {
 	}
 	s.id = id
 	return true
+}
+
+type googleMeter struct {
+	values           [6]int64
+	present          [6]bool
+	thoughtsIncluded bool
 }
 
 // Both Google protocols expose thought tokens separately from visible
@@ -57,8 +77,10 @@ func (s *googleOutput) report(raw any, interaction bool) error {
 	if interaction {
 		fields = []string{"total_input_tokens", "total_output_tokens", "total_cached_tokens", "total_thought_tokens", "total_tokens", "total_tool_use_tokens"}
 	}
-	var n [6]int64
-	var given [6]bool
+	// Cumulative snapshots can omit any unchanged field. Do not add
+	// repeated counts or drop cached/thinking tokens at a partial trailer.
+	n, given := s.meter.values, s.meter.present
+	given[4] = false // only the current snapshot's total constrains its counts
 	for i, name := range fields {
 		if _, present := obj[name]; !present {
 			continue
@@ -71,14 +93,28 @@ func (s *googleOutput) report(raw any, interaction bool) error {
 	if given[2] && given[0] && n[2] > n[0] {
 		return errInvalidOutput
 	}
-	input, output := n[0]+n[5], n[1]+n[3]
-	if given[4] && given[0] && given[1] && n[4] != input+output {
-		if n[4] == input+n[1] && n[3] <= n[1] {
-			output = n[1]
-		} else {
+	counts := geminiUsage{CandidatesTokenCount: n[1], ThoughtsTokenCount: n[3]}
+	input, output := n[0]+n[5], counts.completionTotal()
+	included := s.meter.thoughtsIncluded
+	if given[4] && given[0] && given[1] {
+		switch n[4] {
+		case input + output:
+			if n[3] > 0 {
+				included = false
+			}
+		case input + n[1]:
+			included = true
+		default:
 			return errInvalidOutput
 		}
 	}
+	if included {
+		if n[3] > n[1] {
+			return errInvalidOutput
+		}
+		output = n[1]
+	}
+	s.meter = googleMeter{values: n, present: given, thoughtsIncluded: included}
 	if given[0] {
 		s.u.PromptTokens = input
 		s.u.missingInput = false
@@ -104,6 +140,21 @@ func googleOutputPart(p map[string]any) (bool, bool, error) {
 	if sig, ok := p["thoughtSignature"]; ok && !nonblank(sig) {
 		return false, false, errInvalidOutput
 	}
+	if sig, ok := p["thought_signature"]; ok && (!nonblank(sig) || p["thoughtSignature"] != nil) {
+		return false, false, errInvalidOutput
+	}
+	if thought, ok := p["thought"]; ok {
+		if _, valid := thought.(bool); !valid {
+			return false, false, errInvalidOutput
+		}
+	}
+	fields := googlePartFields(p)
+	if fields == 0 && detachedGoogleSignature(p) {
+		return false, false, nil
+	}
+	if fields != 1 {
+		return false, false, errInvalidOutput
+	}
 	if t, ok := p["text"]; ok {
 		text, ok := t.(string)
 		if !ok {
@@ -113,10 +164,15 @@ func googleOutputPart(p map[string]any) (bool, bool, error) {
 	}
 	if val, ok := p["functionCall"]; ok {
 		f, ok := val.(map[string]any)
-		if !ok || !nonblank(f["name"]) {
+		if !ok || !validGoogleCall(f) {
 			return false, false, errInvalidOutput
 		}
-		if _, ok := f["args"].(map[string]any); !ok && f["args"] != nil {
+		if args, exists := f["args"]; exists {
+			if _, ok := args.(map[string]any); !ok {
+				return false, false, errInvalidOutput
+			}
+		}
+		if f["partialArgs"] != nil || f["willContinue"] == true {
 			return false, false, errInvalidOutput
 		}
 		return true, true, nil
@@ -126,9 +182,25 @@ func googleOutputPart(p map[string]any) (bool, bool, error) {
 			return true, false, nil
 		}
 	}
-	// A detached signature can accompany an already delivered part but
-	// cannot establish that a candidate has content.
-	return false, false, nil
+	return false, false, errInvalidOutput
+}
+
+func (s *googleOutput) rememberCall(idx int, p map[string]any) error {
+	f, _ := p["functionCall"].(map[string]any)
+	id := stringValue(f["id"])
+	ids := s.calls[idx]
+	if ids == nil {
+		ids = map[string]bool{}
+		s.calls[idx] = ids
+	}
+	if id == "" {
+		id = geminiToolID(idx, len(ids))
+	}
+	if ids[id] || len(ids) >= 4096 {
+		return errInvalidOutput
+	}
+	ids[id] = true
+	return nil
 }
 
 func (s *googleOutput) generate(obj map[string]any, e *protocolEvent) error {
@@ -179,15 +251,22 @@ func (s *googleOutput) generate(obj map[string]any, e *protocolEvent) error {
 		} else if s.expected > 1 {
 			return errInvalidOutput
 		}
-		if seen[idx] || s.finished[idx] {
+		if seen[idx] || s.finished[idx] != "" {
 			return errInvalidOutput
 		}
 		seen[idx] = true
-		if content, ok := cand["content"].(map[string]any); ok {
+		if raw, exists := cand["content"]; exists {
+			content, ok := raw.(map[string]any)
+			if !ok {
+				return errInvalidOutput
+			}
 			if role := stringValue(content["role"]); role != "" && role != "model" {
 				return errInvalidOutput
 			}
-			parts, _ := content["parts"].([]any)
+			parts, ok := content["parts"].([]any)
+			if !ok && content["parts"] != nil {
+				return errInvalidOutput
+			}
 			for _, raw := range parts {
 				p, _ := raw.(map[string]any)
 				visible, tool, err := googleOutputPart(p)
@@ -199,7 +278,9 @@ func (s *googleOutput) generate(obj map[string]any, e *protocolEvent) error {
 					e.kind = eventDelta
 				}
 				if tool {
-					s.tools[idx] = true
+					if err := s.rememberCall(idx, p); err != nil {
+						return err
+					}
 					e.kind = eventTool
 				}
 			}
@@ -209,24 +290,14 @@ func (s *googleOutput) generate(obj map[string]any, e *protocolEvent) error {
 			continue
 		}
 		reason := stringValue(rawReason)
-		var finish string
-		switch reason {
-		case "STOP":
-			if !s.content[idx] {
-				return errInvalidOutput
-			}
-			finish = mapGeminiFinishReason(reason, s.tools[idx])
-		case "MAX_TOKENS":
-			finish = "length"
-		case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION":
-			finish = "content_filter"
-		default:
+		finish := mapGeminiFinishReason(reason, len(s.calls[idx]) > 0)
+		if finish == "" || reason == "STOP" && !s.content[idx] {
 			return errInvalidOutput
 		}
 		if idx == 0 {
 			s.u.FinishReason = finish
 		}
-		s.finished[idx] = true
+		s.finished[idx] = finish
 	}
 	s.final = s.blocked || len(s.finished) == s.expected
 	if s.final {
@@ -236,6 +307,12 @@ func (s *googleOutput) generate(obj map[string]any, e *protocolEvent) error {
 }
 
 func (a *googleNativeAdapter) accept(c *gin.Context, s *googleOutput, e *protocolEvent, stream bool) ([]byte, error) {
+	if a.env.vendor.interactions && stream && string(e.data) == "[DONE]" {
+		if !s.acceptDone(string(e.name)) {
+			return nil, errInvalidOutput
+		}
+		return e.data, nil
+	}
 	obj, ok := strictObject(e.data)
 	if !ok {
 		return nil, errInvalidOutput
@@ -302,9 +379,10 @@ func (a *googleNativeAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, in
 		c.Writer.Flush()
 		return nil
 	}
-	// At most the final candidate and a single usage-only trailer can be
-	// pending. Do not publish them before a clean ending.
-	var pending [][]byte
+	// Withhold an executable call and all subsequent frames until we
+	// have validated every candidate, any usage trailer and the stream EOF.
+	var pending eventBuffer
+	defer pending.release()
 	err := pumpProtocol(c.Request.Context(), body, c.Writer, func(e *protocolEvent) error {
 		if len(e.data) == 0 {
 			return nil
@@ -325,12 +403,8 @@ func (a *googleNativeAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, in
 		frame = append(frame, "data: "...)
 		frame = append(frame, data...)
 		frame = append(frame, '\n', '\n')
-		if s.final {
-			if len(pending) >= 2 {
-				return errInvalidOutput
-			}
-			pending = append(pending, frame)
-			return nil
+		if s.final || len(s.calls) > 0 || len(pending.raw) > 0 || len(s.toolCalls) > 0 {
+			return pending.append(frame)
 		}
 		if err := write(frame); err != nil {
 			return err
@@ -344,17 +418,25 @@ func (a *googleNativeAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, in
 		err = a.complete(c, s)
 	}
 	if err != nil {
-		s.u.metadataOnly = !s.delivered
+		s.failedStream()
 		failure := "data: {\"error\":{\"code\":502,\"status\":\"UNAVAILABLE\",\"message\":\"upstream stream ended abnormally\"}}\n\n"
 		if a.env.vendor.interactions {
 			failure = "event: error\ndata: {\"event_type\":\"error\",\"error\":{\"code\":\"upstream_error\",\"message\":\"upstream stream ended abnormally\"}}\n\n"
 		}
 		return s.u, count, nativeStreamFailure(c, err, failure)
 	}
-	for _, frame := range pending {
-		if err := write(frame); err != nil {
+	if len(pending.raw) > 0 {
+		if err := write(pending.raw); err != nil {
 			return s.u, count, err
 		}
 	}
 	return s.u, count, nil
+}
+
+func (s *googleOutput) failedStream() {
+	if !s.delivered {
+		// A usage trailer by itself is not delivery. A rejected call must
+		// release its funding even when the supplier included token counts.
+		s.u = usage{metadataOnly: true}
+	}
 }

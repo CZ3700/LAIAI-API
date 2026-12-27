@@ -192,100 +192,11 @@ func (p *messagesProgress) accept(e *protocolEvent, v *messagesEvent) error {
 	return nil
 }
 
-type geminiResult struct {
-	Candidates     []geminiCandidate `json:"candidates"`
-	UsageMetadata  *geminiUsage      `json:"usageMetadata"`
-	ModelVersion   string            `json:"modelVersion"`
-	Error          json.RawMessage   `json:"error"`
-	PromptFeedback *struct {
-		BlockReason string `json:"blockReason"`
-	} `json:"promptFeedback"`
-}
-type geminiProgress struct {
-	finished map[int]bool
-	expected int
-	blocked  bool
-}
-
-func (p *geminiProgress) accept(e *protocolEvent, v *geminiResult) error {
-	if unmarshalJSON(e.data, v) != nil {
-		return errInvalidOutput
-	}
-	if presentJSON(v.Error) {
-		return errUpstreamReported
-	}
-	if v.PromptFeedback != nil && v.PromptFeedback.BlockReason != "" {
-		p.blocked = true
-		e.kind = eventIncomplete
-		return nil
-	}
-	if v.UsageMetadata != nil {
-		e.kind = eventUsage
-	}
-	if p.finished == nil {
-		p.finished = make(map[int]bool)
-	}
-	for _, cand := range v.Candidates {
-		if cand.Index < 0 || cand.Index >= maxChoiceCount || p.finished[cand.Index] || p.blocked {
-			return errInvalidOutput
-		}
-		if len(cand.Content.Parts) > 0 {
-			e.kind = eventDelta
-		}
-		p.finished[cand.Index] = cand.FinishReason != ""
-		if p.finished[cand.Index] {
-			e.kind = eventCompleted
-		}
-	}
-	return nil
-}
-
-func (p *geminiProgress) complete() bool {
-	if p.blocked {
-		return true
-	}
-	if len(p.finished) < max(1, p.expected) {
-		return false
-	}
-	for idx := range len(p.finished) {
-		if !p.finished[idx] {
-			return false
-		}
-	}
-	return true
-}
-
-func geminiReport(um *geminiUsage) usage {
-	if um == nil {
-		return usage{}
-	}
-	u := usage{Present: true, PromptTokens: max(um.PromptTokenCount, 0), CompletionTokens: um.completionTotal()}
-	u.PromptTokensDetails.CachedTokens = max(0, um.CachedContentTokenCount)
-	u.CompletionTokensDetails.ReasoningTokens = max(0, um.ThoughtsTokenCount)
-	return u
-}
-
 func geminiToolID(index, seq int) string {
 	if index == 0 {
 		return "call_gemini_" + strconv.Itoa(seq)
 	}
 	return "call_gemini_" + strconv.Itoa(index) + "_" + strconv.Itoa(seq)
-}
-
-func mapGeminiPart(p geminiPart, index, seq int, stream bool) gin.H {
-	args := string(p.FunctionCall.Args)
-	if args == "" {
-		args = "{}"
-	}
-	id := p.FunctionCall.ID
-	if id == "" {
-		id = geminiToolID(index, seq)
-	}
-	tc := gin.H{"id": id, "type": "function", "function": gin.H{"name": p.FunctionCall.Name, "arguments": args}}
-	if stream {
-		tc["index"] = seq
-	}
-	return tc
 }
 
 func validJSONObject(v []byte) bool {

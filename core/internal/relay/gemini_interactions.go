@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"strings"
 
@@ -119,9 +120,104 @@ func (r *Relay) interactionDecision(ch *Channel, model string, key *identity.API
 	return protocolDecision{level: levelNative, profile: p}
 }
 
-func validInteractionSteps(raw any) bool {
+// An Interactions function_call starts with an ID and name. Google may
+// include a placeholder {} before emitting arguments_delta fragments.
+// Older providers send a complete object instead. Never combine both forms.
+type interactionCall struct {
+	id, name  string
+	arguments map[string]any
+	fragments strings.Builder
+	whole     bool
+}
+
+func (s *googleOutput) acceptDone(event string) bool {
+	if !s.final || s.doneMarker || event != "" && event != "done" {
+		return false
+	}
+	s.doneMarker = true
+	return true
+}
+
+func (s *googleOutput) startCall(idx int, step map[string]any) error {
+	id := stringValue(step["id"])
+	if !validGoogleCall(step) || !validInteractionID(id) {
+		return errInvalidOutput
+	}
+	if s.toolCalls == nil {
+		s.toolCalls = map[string]string{}
+		s.activeCalls = map[int]*interactionCall{}
+	}
+	if _, exists := s.toolCalls[id]; exists {
+		return errInvalidOutput
+	}
+	call := &interactionCall{id: id, name: stringValue(step["name"])}
+	if args, exists := step["arguments"]; exists {
+		var ok bool
+		call.arguments, ok = args.(map[string]any)
+		if !ok {
+			return errInvalidOutput
+		}
+		call.whole = len(call.arguments) > 0
+	}
+	s.toolCalls[id] = ""
+	s.activeCalls[idx] = call
+	return nil
+}
+
+func (call *interactionCall) update(delta map[string]any) error {
+	if call == nil || call.whole {
+		return errInvalidOutput
+	}
+	if id, exists := delta["id"]; exists && id != call.id {
+		return errInvalidOutput
+	}
+	if name, exists := delta["name"]; exists && name != call.name {
+		return errInvalidOutput
+	}
+	switch delta["type"] {
+	case "arguments_delta":
+		fragment, ok := delta["arguments"].(string)
+		if !ok || fragment == "" || len(fragment) > sseMaxEventBytes-call.fragments.Len() {
+			return errInvalidOutput
+		}
+		call.fragments.WriteString(fragment)
+	case "function_call":
+		args, ok := delta["arguments"].(map[string]any)
+		if !ok || call.fragments.Len() > 0 {
+			return errInvalidOutput
+		}
+		call.arguments, call.whole = args, true
+	default:
+		return errInvalidOutput
+	}
+	return nil
+}
+
+func (s *googleOutput) stopCall(idx int) error {
+	call := s.activeCalls[idx]
+	if call == nil {
+		return errInvalidOutput
+	}
+	args := call.arguments
+	if call.fragments.Len() > 0 {
+		var ok bool
+		args, ok = strictObject([]byte(call.fragments.String()))
+		if !ok {
+			return errInvalidOutput
+		}
+	}
+	if args == nil {
+		return errInvalidOutput
+	}
+	s.toolCalls[call.id] = protocolDigest(call.name, args)
+	delete(s.activeCalls, idx)
+	s.stepOutput = true
+	return nil
+}
+
+func validInteractionSteps(raw any, calls map[string]string) bool {
 	steps, ok := raw.([]any)
-	if !ok || len(steps) == 0 {
+	if !ok || len(steps) == 0 || len(steps) > 4096 {
 		return false
 	}
 	generated := false
@@ -157,12 +253,12 @@ func validInteractionSteps(raw any) bool {
 				}
 			}
 		case "function_call":
-			if !nonblank(step["name"]) {
+			id := stringValue(step["id"])
+			args, ok := step["arguments"].(map[string]any)
+			if !validGoogleCall(step) || !validInteractionID(id) || calls[id] != "" || !ok {
 				return false
 			}
-			if _, ok := step["arguments"].(map[string]any); !ok {
-				return false
-			}
+			calls[id] = protocolDigest(step["name"], args)
 			generated = true
 		case nil, "", "error":
 			return false
@@ -217,7 +313,12 @@ func (s *googleOutput) interaction(obj map[string]any, e *protocolEvent, public 
 				}
 				s.steps[idx] = stringValue(step["type"])
 				s.seenSteps[idx] = true
-				if validInteractionSteps([]any{step}) {
+				if step["type"] == "function_call" {
+					if err := s.startCall(idx, step); err != nil {
+						return err
+					}
+					e.kind = eventTool
+				} else if validInteractionSteps([]any{step}, nil) {
 					s.stepOutput = true
 					e.kind = eventDelta
 				}
@@ -230,13 +331,20 @@ func (s *googleOutput) interaction(obj map[string]any, e *protocolEvent, public 
 					s.stepOutput = true
 					e.kind = eventDelta
 				}
-				if s.steps[idx] == "function_call" && delta["arguments"] != nil {
-					s.stepOutput = true
+				if s.steps[idx] == "function_call" {
+					if err := s.activeCalls[idx].update(delta); err != nil {
+						return err
+					}
 					e.kind = eventTool
 				}
 			case "step.stop":
 				if s.steps[idx] == "" {
 					return errInvalidOutput
+				}
+				if s.steps[idx] == "function_call" {
+					if err := s.stopCall(idx); err != nil {
+						return err
+					}
 				}
 				delete(s.steps, idx)
 			}
@@ -253,13 +361,15 @@ func (s *googleOutput) interaction(obj map[string]any, e *protocolEvent, public 
 		}
 	}
 	id := stringValue(body["id"])
-	if !validInteractionID(id) || !s.identify(id) || body["status"] != "completed" || body["error"] != nil || body["candidates"] != nil {
+	if !validInteractionID(id) || !s.identify(id) || body["status"] != "completed" && body["status"] != "requires_action" || body["error"] != nil || body["candidates"] != nil {
 		return errInvalidOutput
 	}
 	if steps, ok := body["steps"]; ok {
-		if !validInteractionSteps(steps) {
+		calls := map[string]string{}
+		if !validInteractionSteps(steps, calls) || stream && len(s.seenSteps) > 0 && !maps.Equal(calls, s.toolCalls) {
 			return errInvalidOutput
 		}
+		s.toolCalls = calls
 	} else if !stream || !s.stepOutput {
 		return errInvalidOutput
 	}
@@ -270,6 +380,11 @@ func (s *googleOutput) interaction(obj map[string]any, e *protocolEvent, public 
 		return err
 	}
 	s.u.FinishReason = "stop"
+	if len(s.toolCalls) > 0 {
+		s.u.FinishReason = "tool_calls"
+	} else if body["status"] == "requires_action" {
+		return errInvalidOutput
+	}
 	e.kind = eventCompleted
 	s.final = true
 	return nil
@@ -329,10 +444,16 @@ func (t *probeTarget) checkInteraction(ctx context.Context, credential, feature 
 		if err != nil {
 			return err
 		}
-		s := googleOutput{u: usage{missingInput: true, missingOutput: true}, steps: map[int]string{}, seenSteps: map[int]bool{}}
+		s := googleOutputForChoices(1)
 		found := false
 		var streamed strings.Builder
 		consume := func(name string, data []byte) error {
+			if stream && string(data) == "[DONE]" {
+				if !s.acceptDone(name) {
+					return ErrProbeFailed
+				}
+				return nil
+			}
 			obj, ok := strictObject(data)
 			if !ok || s.interaction(obj, &protocolEvent{name: []byte(name)}, "", stream) != nil {
 				return ErrProbeFailed

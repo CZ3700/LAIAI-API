@@ -54,19 +54,25 @@ type protocolEvent struct {
 // frame. Delimiters are not part of the line size. A large frame takes an
 // exclusive global slot before growing beyond the normal per-stream bound.
 type eventDecoder struct {
-	br          *bufio.Reader
+	br *bufio.Reader
+	eventBuffer
+}
+
+// Pending terminal/tool frames use the same per-stream cap and global
+// large-buffer budget as incoming events.
+type eventBuffer struct {
 	raw, joined []byte
 	large       bool
 }
 
-func (d *eventDecoder) release() {
+func (d *eventBuffer) release() {
 	if d.large {
 		d.raw, d.joined = nil, nil
 		d.large = false
 		largeEventsInUse.Add(-1)
 	}
 }
-func (d *eventDecoder) append(part []byte) error {
+func (d *eventBuffer) append(part []byte) error {
 	n := len(d.raw) + len(part)
 	if n > sseMaxEventBytes+4 {
 		return errEventTooLarge

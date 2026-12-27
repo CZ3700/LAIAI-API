@@ -255,11 +255,10 @@ func (v *vendorIngress) projectGoogle() ([]byte, error) {
 					v.nativeOnly(k)
 				}
 			}
-			fields := 0
-			for _, k := range []string{"text", "functionCall", "functionResponse", "inlineData", "fileData", "inline_data", "file_data", "executableCode", "codeExecutionResult"} {
-				if _, ok := p[k]; ok {
-					fields++
-				}
+			fields := googlePartFields(p)
+			if fields == 0 && role == "assistant" && detachedGoogleSignature(p) && idx > 0 {
+				v.nativeOnly("thoughtSignature")
+				continue
 			}
 			if fields != 1 {
 				return nil, bad
@@ -348,6 +347,25 @@ func (v *vendorIngress) projectGoogle() ([]byte, error) {
 	return json.Marshal(out)
 }
 
+func googlePartFields(p map[string]any) int {
+	n := 0
+	for _, k := range []string{"text", "functionCall", "functionResponse", "inlineData", "fileData", "inline_data", "file_data", "executableCode", "codeExecutionResult"} {
+		if _, ok := p[k]; ok {
+			n++
+		}
+	}
+	return n
+}
+
+func detachedGoogleSignature(p map[string]any) bool {
+	return len(p) == 1 && (nonblank(p["thoughtSignature"]) || nonblank(p["thought_signature"]))
+}
+
+func validGoogleCall(f map[string]any) bool {
+	id, present := f["id"]
+	return nonblank(f["name"]) && len(stringValue(f["name"])) <= 256 && (!present || nonblank(id) && len(stringValue(id)) <= 512)
+}
+
 type googleCalls struct {
 	pending map[string]string
 	used    map[string]bool
@@ -357,7 +375,7 @@ func newGoogleCalls() *googleCalls { return &googleCalls{map[string]string{}, ma
 func (g *googleCalls) add(f map[string]any, turn, idx int) (string, bool) {
 	name := stringValue(f["name"])
 	id := stringValue(f["id"])
-	if name == "" || len(name) > 256 || f["id"] != nil && id == "" {
+	if !validGoogleCall(f) {
 		return "", false
 	}
 	if id == "" {

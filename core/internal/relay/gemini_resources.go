@@ -64,7 +64,7 @@ func (t *probeTarget) checkGenerate(ctx context.Context, credential, feature str
 	if err != nil {
 		return err
 	}
-	s := googleOutput{expected: 1, content: map[int]bool{}, tools: map[int]bool{}, finished: map[int]bool{}}
+	s := googleOutputForChoices(1)
 	var text strings.Builder
 	consume := func(_ string, data []byte) error {
 		obj, ok := strictObject(data)
