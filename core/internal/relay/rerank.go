@@ -262,10 +262,10 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 	}
 	r.retrievalParsed(inv, &timer, len(docs), 0)
 	// Search units describe provider work. They never stand in for tokens.
-	inTokens := cmp.Or(usage.Total, usage.Prompt, usage.Input)
+	reported := cmp.Or(usage.Total, usage.Prompt, usage.Input)
+	inTokens := *cmp.Or(reported, &estIn)
 	inv.UsageSource = invocation.UsageSourceUpstream
-	if inTokens == 0 {
-		inTokens = estIn
+	if reported == nil {
 		inv.UsageSource = invocation.UsageSourceEstimated
 		r.Log.Warn("rerank usage missing from upstream, estimated", "model", req.Model)
 	}
@@ -301,8 +301,8 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 	inv.PromptTokens, inv.CostUSD = inTokens, actual
 	inv.StatusCode = http.StatusOK
 	counts := map[string]int64{"prompt_tokens": inTokens, "total_tokens": inTokens}
-	if usage.SearchUnits > 0 {
-		counts["search_units"] = usage.SearchUnits
+	if usage.SearchUnits != nil {
+		counts["search_units"] = *usage.SearchUnits
 	}
 	data, _ := json.Marshal(map[string]any{"usage": counts})
 	fallbackUsage := string(data)

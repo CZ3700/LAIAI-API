@@ -274,8 +274,10 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	}
 	r.retrievalParsed(inv, &timer, plan.count, plan.dimensions)
 	inv.UsageSource = invocation.UsageSourceUpstream
-	if inTokens == 0 {
-		inTokens = estIn // 兜底估算（宁可少收不多收的同款纪律）
+	if plan.estimated {
+		if !plan.split() {
+			inTokens = estIn
+		}
 		inv.UsageSource = invocation.UsageSourceEstimated
 		r.Log.Warn("embeddings usage missing from upstream, estimated", "model", req.Model)
 	}

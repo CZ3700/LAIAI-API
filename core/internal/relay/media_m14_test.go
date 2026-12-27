@@ -481,3 +481,73 @@ func TestM14PerChunkDispatchAdmission(t *testing.T) {
 		})
 	}
 }
+
+func TestM14ReportedZeroAndEnvelope(t *testing.T) {
+	const emb = `{"model":"alias","input":"hello","dimensions":2}`
+	const rank = `{"model":"alias","query":"q","documents":["same","same"]}`
+	const items = `"data":[{"index":0,"embedding":[1,2]}]`
+	const rows = `"results":[{"index":1,"relevance_score":0.9}]`
+	const nativeRank = "/api/v1/services/rerank/text-rerank/text-rerank"
+	for _, tc := range []struct {
+		name, path, in, response, cfg string
+		status                        int
+	}{
+		{"prompt_zero", "/v1/embeddings", emb, `{` + items + `,"usage":{"prompt_tokens":0}}`, "{}", 200},
+		{"input_zero", "/v1/embeddings", emb, `{` + items + `,"usage":{"input_tokens":0}}`, "{}", 200},
+		{"zero_rank_with_units", "/v1/rerank", rank, `{` + rows + `,"usage":{"total_tokens":0},"meta":{"billed_units":{"search_units":7}}}`, "{}", 200},
+		{"zero_native_tokens", nativeRank, rank, `{"output":{` + rows + `},"meta":{"tokens":{"input_tokens":0},"billed_units":{"search_units":7}}}`, "{}", 200},
+		{"invalid_total", "/v1/embeddings", emb, `{` + items + `,"usage":{"total_tokens":0,"prompt_tokens":2}}`, "{}", 502},
+		{"invalid_units", "/v1/rerank", rank, `{` + rows + `,"usage":{"search_units":0},"meta":{"billed_units":{"search_units":7}}}`, "{}", 502},
+		{"canceled_envelope", "/v1/embeddings", emb, `{"status":"canceled",` + items + "}", "{}", 502},
+		{"failed_row", "/v1/embeddings", emb, `{"data":[{"status":"failed","index":0,"embedding":[1,2]}]}`, "{}", 502},
+		{"failed_rank_row", "/v1/rerank", rank, `{"results":[{"status":"cancelled","index":1,"relevance_score":1}]}`, "{}", 502},
+		{"invalid_before_mapping", "/v1/embeddings", emb, `{"output":{"status":"failed","embeddings":[{"text_index":0,"embedding":[1,2]}]}}`, retrievalGrant(`"dialect":"output_embeddings"`), 502},
+		{"failed_nested_rank", nativeRank, rank, `{"output":{"status":"FAILED",` + rows + "}}", "{}", 502},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := retrievalFixture(t, tc.cfg, tc.response)
+			retrievalCall(t, g, tc.path, tc.in, tc.status)
+			g.checkCost(t, "0")
+		})
+	}
+	t.Run("mixed_zero_and_positive_chunks", func(t *testing.T) {
+		var calls atomic.Int32
+		grant := retrievalGrant(`"allow_split":true,"batch_size":1,"model_version":"retrieval-v1"`)
+		g := newMediaGateway(t, "openai", "retrieval-v1", grant, func(w http.ResponseWriter, r *http.Request) {
+			n := 0
+			if calls.Add(1) == 2 {
+				n = 125000
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"model":"retrieval-v1",`+items+`,"usage":{"prompt_tokens":%d,"total_tokens":%d}}`, n, n)
+		})
+		out := retrievalCall(t, g, "/v1/embeddings", `{"model":"alias","input":["a","b"],"dimensions":2}`, 200)
+		if out["usage"].(map[string]any)["prompt_tokens"] != 125000.0 || calls.Load() != 2 {
+			t.Fatal(out)
+		}
+		g.checkCost(t, "0.125")
+	})
+	for _, tc := range []struct {
+		name, usage string
+		want        int
+	}{
+		{"reported_zero", `,"usage":{"total_tokens":0}`, 200},
+		{"missing", "", 429}, {"null", `,"usage":{"total_tokens":null}`, 429},
+	} {
+		t.Run("strict_tpm_"+tc.name, func(t *testing.T) {
+			g := retrievalFixture(t, "{}", "{"+items+tc.usage+"}")
+			g.windows.Now = func() time.Time { return time.Unix(1800000000, 0) }
+			g.ConfigureRates(admission.RatePolicy{StrictTPM: true}, nil)
+			if err := g.DB.Exec("UPDATE api_keys SET tpm_limit=110").Error; err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []int{200, tc.want} {
+				resp := g.post(t, t.Context(), "/v1/embeddings", "application/json", []byte(emb))
+				_, _ = io.Copy(io.Discard, resp.Body)
+				if resp.StatusCode != want {
+					t.Fatalf("status=%d want=%d", resp.StatusCode, want)
+				}
+			}
+		})
+	}
+}
