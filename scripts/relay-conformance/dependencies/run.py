@@ -95,6 +95,8 @@ def audit(rows):
         for field, minimum in minima.items():
             if type(row[field]) is not int or row[field] < minimum:
                 raise ValueError(f"{name}: invalid {field}")
+        if name == "postgres" and row["receipt_ms"] > row["recovery_ms"]:
+            raise ValueError("receipt outage extends beyond observed recovery")
         if "observations" in row:
             check_renewal(row)
         events = row["event_hashes"]
