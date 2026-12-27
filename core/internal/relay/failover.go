@@ -264,6 +264,12 @@ type forwardAttempt struct {
 	credID   uint64
 	wire     *wireWriter
 	done     bool
+
+	// The protocol handler knows whether a committed byte was valid media
+	// or an error envelope. Preserve this distinction at the common exit.
+	delivery   string
+	mediaErr   error
+	chunkUsage bool
 }
 
 // The caller validates the actual modality response, after the headers.
@@ -293,14 +299,21 @@ func (r *Relay) finishForward(c *gin.Context, inv *invocation.Invocation, status
 	}
 	var err error
 	if status != invocation.StatusSuccess {
-		err = errInvalidOutput
+		err = a.mediaErr
+		if err == nil {
+			err = errInvalidOutput
+		}
 		if code == 499 || c.Request.Context().Err() != nil {
 			err = context.Canceled
 		}
 	}
 	result := resolveAttempt(usage{}, err, a.wire, c.Request.Context().Err())
-	if inv != nil {
-		a.trace.complete(result, code, inv.CompletionTokens, inv.UsageSource == invocation.UsageSourceUpstream)
+	if a.delivery != "" && result.delivery != "failed" && result.delivery != "canceled" {
+		result.delivery = a.delivery
+	}
+	if inv != nil && a.trace != nil {
+		a.trace.row.Stream = inv.IsStream
+		a.trace.complete(result, code, inv.CompletionTokens, a.chunkUsage || inv.UsageSource == invocation.UsageSourceUpstream)
 	}
 	if result.healthy() {
 		r.enableChannelIfDisabled(a.ch)

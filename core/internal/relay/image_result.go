@@ -261,13 +261,18 @@ func (r *Relay) deliverImages(c *gin.Context, inv *invocation.Invocation, holdID
 	path := c.Request.URL.Path
 	native := path != "/v1/images/generations" && path != "/v1/images/edits" && path != "/v1/images/variations"
 	result := classifyImages(raw, want, native, r.Now(), strings.ToLower(format))
+	attempt := c.MustGet(forwardKey).(*forwardAttempt)
 	if result.count > 0 {
+		if result.state == "partial" {
+			attempt.delivery = "partial"
+		}
 		inv.UsageSource = invocation.UsageSourceUpstream
 		c.Header("X-LAIAI-Delivery", result.state)
 		c.Header("X-LAIAI-Image-References", strconv.Itoa(result.refs))
 		c.Data(http.StatusOK, "application/json", result.raw)
 		return result
 	}
+	attempt.delivery = "none"
 	r.release(holdID)
 	inv.UpstreamErrorCode = result.state
 	code := http.StatusBadGateway

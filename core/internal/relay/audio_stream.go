@@ -78,7 +78,7 @@ func (a *audioEvents) complete() error {
 	return nil
 }
 
-func consumeAudioSSE(ctx context.Context, src io.Reader, nativeFormat string, emit func([]byte) error) error {
+func consumeAudioSSE(ctx context.Context, src io.Reader, nativeFormat string, emit func([]byte, bool) error) error {
 	var events audioEvents
 	var native nativeAudioFrames
 	err := pumpProtocol(ctx, src, nil, func(event *protocolEvent) error {
@@ -97,14 +97,16 @@ func consumeAudioSSE(ctx context.Context, src io.Reader, nativeFormat string, em
 				return err
 			}
 		}
+		content := len(audio) > 0
 		if nativeFormat != "" {
+			content = content || len(native.pending) > 0
 			audio, err = native.accept(nativeFormat, event.raw, audio, events.terminal)
 			if err != nil {
 				return err
 			}
 		}
 		if len(audio) > 0 {
-			if err := emit(audio); err != nil {
+			if err := emit(audio, content); err != nil {
 				return err
 			}
 		}
@@ -207,7 +209,7 @@ func nextSpeechBytes(p []byte, format string, started bool) (int, error) {
 	return playableBytes(p, format)
 }
 
-func (s *speechOutput) push(p []byte) error {
+func (s *speechOutput) push(p []byte, content bool) error {
 	if len(p) > maxJSONResponseBytes-s.bytes {
 		return errEventTooLarge
 	}
@@ -217,7 +219,7 @@ func (s *speechOutput) push(p []byte) error {
 		return nil
 	}
 	if s.format == "sse" {
-		return s.emit(p)
+		return s.emit(p, content)
 	}
 	// Buffers only a split MP3/AAC frame or a single PCM sample.
 	s.pending = append(s.pending, p...)
@@ -228,14 +230,21 @@ func (s *speechOutput) push(p []byte) error {
 	if n == 0 {
 		return nil
 	}
-	if err = s.emit(s.pending[:n]); err != nil {
+	if err = s.emit(s.pending[:n], true); err != nil {
 		return err
 	}
 	s.pending = s.pending[:copy(s.pending, s.pending[n:])]
 	return nil
 }
 
-func (s *speechOutput) emit(p []byte) error {
+func (s *speechOutput) emit(p []byte, content bool) error {
+	if s.stream && content {
+		trace, before := s.wire.trace, s.wire.bytes
+		arrival := trace.elapsed()
+		defer func() {
+			trace.frame(eventDelta, arrival, s.wire.writeErr == nil && s.wire.bytes > before)
+		}()
+	}
 	if s.c.Request.Context().Err() != nil {
 		return context.Canceled
 	}
@@ -266,7 +275,7 @@ func (s *speechOutput) finish() error {
 		if s.wire.committed || !validAudioBytes(s.pending, s.format) {
 			return errInvalidOutput
 		}
-		return s.emit(s.pending)
+		return s.emit(s.pending, true)
 	}
 	if !s.wire.committed {
 		return errInvalidOutput
@@ -296,7 +305,7 @@ func (s *speechOutput) readBinary(src io.Reader, cfg streamRuntimeCfg) error {
 		}
 		if n > 0 {
 			previous := s.emitted
-			if e := s.push(buf[:n]); e != nil {
+			if e := s.push(buf[:n], true); e != nil {
 				return e
 			}
 			// A partial header or a single byte of an incomplete frame

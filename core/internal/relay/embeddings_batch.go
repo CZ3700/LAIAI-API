@@ -249,6 +249,9 @@ func (r *Relay) collectEmbeddings(p *embeddingPlan, key *identity.APIKey, a *for
 			}
 		}
 		if p.split() {
+			// A prior estimate can make the aggregate estimated even if the
+			// final upstream response explicitly supplied its own count.
+			a.chunkUsage = offset+n == p.count && reported != nil
 			r.settleTokens(a.dispatch, a.tokens, tokens, reported != nil)
 			a.tokens = nil
 			if offset+n < p.count {

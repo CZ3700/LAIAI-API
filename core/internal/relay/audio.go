@@ -275,9 +275,14 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		inv.UpstreamRequestID = rid
 	}
 	inv.FRTMs = int(r.Now().Sub(t0).Milliseconds())
-	inv.IsStream = attempt.stream
 	delivered, deliveryErr := r.deliverSpeech(c, resp, winCh, &attempt, inv, &arkFeat, t0)
+	inv.IsStream = delivered.stream
 	if deliveryErr != nil {
+		a := c.MustGet(forwardKey).(*forwardAttempt)
+		a.mediaErr = deliveryErr
+		if delivered.emitted == 0 {
+			a.delivery = "none"
+		}
 		r.release(hold.ID)
 		code, brief := speechError(c, deliveryErr)
 		finish(invocation.StatusUpstreamError, code, brief)
