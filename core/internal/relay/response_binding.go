@@ -190,6 +190,9 @@ func (r *Relay) boundCredential(ctx context.Context, ch *Channel, orgID, credent
 }
 
 func (r *Relay) selectProtocolCredential(ctx context.Context, e *protocolEnvelope, ch *Channel) (uint64, string, string, bool) {
+	if e.decisions[endpointOf(ch)].profile.Evidence.Fingerprint != "" && !r.currentProtocolAccounts(ctx, ch) {
+		return 0, "", "", false
+	}
 	if e.parent == nil {
 		return r.selectCredentialResolved(ch)
 	}

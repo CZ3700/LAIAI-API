@@ -53,12 +53,13 @@ const (
 	levelConverted       = "converted"
 	levelUnsupported     = "unsupported"
 	levelUnknown         = "unknown"
-	protocolProbeVersion = "relay-synthetic-v1"
+	protocolProbeVersion = "relay-synthetic-v2"
 )
 
 // ProtocolPolicy only narrows a verified configuration. Store is always opt-in
 // per project, per organization, and per request.
 type ProtocolPolicy struct {
+	ProbeMode          string
 	DisableDirectory   bool
 	DisableNative      bool
 	DisableCompact     bool
@@ -103,7 +104,7 @@ func protocolDigest(fields ...any) string {
 func (p ProtocolProfile) fingerprint(ch *Channel) string {
 	p.Evidence.Fingerprint = ""
 	p.Suspended = false // draining a route cannot promote an unverified profile
-	return protocolDigest(p, ch.ID, ch.SelectedConfigID, ch.OwnerOrgID, ch.Provider, ch.Converter, ch.BaseURL, ch.UpstreamPath, ch.DefaultForwardRuleID, ch.ModelMapping, ch.ParamOverride, ch.HeaderOverride, ch.CredentialEnc, ch.Proxy)
+	return protocolDigest(p, ch.ID, ch.SelectedConfigID, ch.OwnerOrgID, ch.Provider, ch.Converter, ch.BaseURL, ch.UpstreamPath, ch.DefaultForwardRuleID, ch.ModelMapping, ch.ParamOverride, ch.HeaderOverride, ch.CredentialEnc, ch.Proxy, ch.CredentialMode, activeProtocolAccounts(ch))
 }
 
 func (p ProtocolProfile) validate(ch *Channel) error {
@@ -119,6 +120,14 @@ func (p ProtocolProfile) validate(ch *Channel) error {
 	}
 	if p.Operation != ModeChat && p.Operation != ModeArkResponses && profile.Adapter != "openai-responses" && profile.Adapter != "openai" {
 		return errors.New("wrong Responses provider")
+	}
+	if len(p.ObjectGrants) > 4096 {
+		return errors.New("too many protocol object grants")
+	}
+	for _, g := range p.ObjectGrants {
+		if b, err := hex.DecodeString(g.Digest); err != nil || len(b) != sha256.Size || g.OrgID == 0 || g.KeyID == 0 || strings.TrimSpace(g.Type) == "" {
+			return errors.New("invalid protocol object grant")
+		}
 	}
 	if len(p.Features) == 0 || len(p.Features) > 128 || p.RetentionSeconds < 0 || p.RetentionSeconds > 365*86400 || p.MaxStreams < 0 || p.MaxStreams > 1024 {
 		return errors.New("invalid protocol limits")
@@ -294,6 +303,18 @@ func (r *Relay) protocolDecisionFor(ch *Channel, model string, key *identity.API
 		default:
 			return protocolDecision{level: levelUnknown, missing: "operation"}
 		}
+		// Legacy dispatch knows a lossless compatibility subset. That alone
+		// is not evidence about a specific account's feature support.
+		if env.directory {
+			if level == levelConverted {
+				for _, req := range env.required {
+					if !bridgeFeature(req.feature) {
+						return protocolDecision{level: levelUnsupported, missing: req.param}
+					}
+				}
+			}
+			return protocolDecision{level: levelUnknown, missing: "operation"}
+		}
 		p = ProtocolProfile{}
 	}
 	if level == "" {
@@ -356,33 +377,64 @@ func (r *Relay) protocolRoutes(s *routeSnapshot, key *identity.APIKey, model str
 	e.decisions = make(map[protocolEndpoint]protocolDecision)
 	best := protocolDecision{level: levelUnknown}
 	var unavailable bool
-	consider := func(ch *Channel) bool {
+	consider := func(ch *Channel) {
 		if ch == nil || pref != nil && !pref.allows(ch.Provider) {
-			return false
+			return
 		}
 		d := r.protocolDecisionFor(ch, model, key, e)
 		if d.level != levelNative && d.level != levelConverted {
 			if best.level == levelUnknown || best.level == levelUnsupported && best.missing == "operation" {
 				best = d
 			}
-			return false
+			return
 		}
 		if e.parent != nil && (ch.ID != e.parent.ChannelID || ch.SelectedConfigID != e.parent.ConfigID || d.level != levelNative) {
-			return false
+			return
 		}
 		if d.profile.Suspended {
 			unavailable = true
-			return false
+			return
 		}
 		if best.level != levelNative || d.level == levelNative && best.profile.Evidence.Date < d.profile.Evidence.Date {
 			best = d
 		}
 		e.decisions[endpointOf(ch)] = d
-		return true
+	}
+	// Prefer a verified native Responses route to any compatibility
+	// bridge. Apply the normal routing policy among the eligible native
+	// endpoints, including individual hydrated sub-targets.
+	candidates := s.eligibleCandidates(key, model, nil, nil, nil)
+	byok := make([]*routedCandidate, 0, len(s.byokByOrg[key.OrgID]))
+	for _, ch := range s.byokByOrg[key.OrgID] {
+		if key.OrgID != 0 && ch.ServesModel(model) {
+			byok = append(byok, &routedCandidate{ch: ch, groupName: "byok"})
+		}
+	}
+	evaluate := func(cand *routedCandidate) {
+		if len(cand.ch.subTargets) == 0 {
+			consider(cand.ch)
+			return
+		}
+		for _, sub := range cand.ch.subTargets {
+			consider(hydrateSubTarget(cand.ch, sub, cand))
+		}
+	}
+	for _, cand := range candidates {
+		evaluate(cand)
+	}
+	for _, cand := range byok {
+		evaluate(cand)
+	}
+	if (e.operation == ModeResponses || e.operation == ModeArkResponses) && best.level == levelNative {
+		for endpoint, d := range e.decisions {
+			if d.level != levelNative {
+				delete(e.decisions, endpoint)
+			}
+		}
 	}
 	project := func(cand *routedCandidate) *routedCandidate {
 		if len(cand.ch.subTargets) == 0 {
-			if consider(cand.ch) {
+			if _, ok := e.decisions[endpointOf(cand.ch)]; ok {
 				return cand
 			}
 			return nil
@@ -390,7 +442,7 @@ func (r *Relay) protocolRoutes(s *routeSnapshot, key *identity.APIKey, model str
 		clone := *cand.ch
 		clone.subTargets = nil
 		for _, sub := range cand.ch.subTargets {
-			if consider(hydrateSubTarget(cand.ch, sub, cand)) {
+			if _, ok := e.decisions[protocolEndpoint{cand.ch.ID, sub.ConfigID}]; ok {
 				clone.subTargets = append(clone.subTargets, sub)
 			}
 		}
@@ -401,18 +453,15 @@ func (r *Relay) protocolRoutes(s *routeSnapshot, key *identity.APIKey, model str
 		cp.ch = &clone
 		return &cp
 	}
-	for _, c := range s.eligibleCandidates(key, model, nil, nil, nil) {
+	for _, c := range candidates {
 		if hit := project(c); hit != nil {
 			k := routeGroupModelKey{group: c.groupName, model: model}
 			view.byGroupModel[k] = append(view.byGroupModel[k], hit)
 			view.autoByModel[model] = append(view.autoByModel[model], hit)
 		}
 	}
-	for _, ch := range s.byokByOrg[key.OrgID] {
-		if key.OrgID == 0 || !ch.ServesModel(model) {
-			continue
-		}
-		if hit := project(&routedCandidate{ch: ch, groupName: "byok"}); hit != nil {
+	for _, candidate := range byok {
+		if hit := project(candidate); hit != nil {
 			view.byokByOrg[key.OrgID] = append(view.byokByOrg[key.OrgID], hit.ch)
 		}
 	}
@@ -430,7 +479,7 @@ func (r *Relay) HandleCapabilities(c *gin.Context) {
 		relayErr(c, http.StatusNotFound, "not found")
 		return
 	}
-	key, err := r.VerifyAPIKey(c.Request.Context(), ExtractAPIKey(c))
+	key, err := identity.VerifyKey(r.DB.WithContext(c.Request.Context()), ExtractAPIKey(c), r.Now())
 	if err != nil {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
@@ -460,12 +509,12 @@ func (r *Relay) HandleCapabilities(c *gin.Context) {
 			return
 		}
 	}
-	snap, err := r.cachedRouteSnapshot()
+	snap, err := loadRouteSnapshot(r.DB.WithContext(c.Request.Context()))
 	if err != nil {
 		relayErr(c, 503, "model catalog unavailable")
 		return
 	}
-	e := &protocolEnvelope{operation: op, policy: policy}
+	e := &protocolEnvelope{operation: op, policy: policy, directory: true}
 	for f := range strings.SplitSeq(c.Query("requires"), ",") {
 		if name := strings.TrimSpace(f); name != "" {
 			e.require(name, name)
@@ -473,10 +522,10 @@ func (r *Relay) HandleCapabilities(c *gin.Context) {
 	}
 	_, d := r.protocolRoutes(snap, key, model, nil, e)
 	limits := gin.H{}
-	if d.profile.MaxStreams > 0 {
+	if d.profile.MaxStreams > 0 && d.profile.Features["multiplex"].Level == levelNative && !policy.DisableMultiplex {
 		limits["max_streams"] = min(d.profile.MaxStreams, 8)
 	}
-	if slices.Contains(d.profile.StoreOrgs, key.OrgID) && d.profile.RetentionSeconds > 0 {
+	if slices.Contains(d.profile.StoreOrgs, key.OrgID) && d.profile.RetentionSeconds > 0 && d.profile.Features["store"].Level == levelNative && !policy.StopNewBindings {
 		limits["retention_seconds"] = min(d.profile.RetentionSeconds, 86400)
 	}
 	c.JSON(200, gin.H{"model": model, "operation": op, "support": d.level, "verified": d.profile.Evidence.Date != "", "evidence_date": d.profile.Evidence.Date, "limits": limits})

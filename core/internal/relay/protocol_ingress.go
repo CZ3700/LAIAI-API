@@ -35,7 +35,7 @@ type protocolEnvelope struct {
 	orgID, keyID                        uint64
 	publicModel                         string
 	objects                             []protocolObject
-	sensitive                           bool
+	sensitive, directory                bool
 	decode                              func(*gin.Context, []byte) ([]byte, func())
 }
 

@@ -25,6 +25,7 @@ import (
 	"github.com/laiai/laiai-next/core/internal/leader"
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/mailer"
+	"github.com/laiai/laiai-next/core/internal/relay"
 	"github.com/laiai/laiai-next/core/internal/server"
 	"github.com/laiai/laiai-next/core/internal/task"
 	"github.com/redis/go-redis/v9"
@@ -43,6 +44,11 @@ func runCore(log *slog.Logger) (code int) {
 	cfg, err := config.Load()
 	if err != nil {
 		log.Error("config load failed", "err", err)
+		return 1
+	}
+	protocolPolicy, err := relay.ParseProtocolPolicy(os.Getenv("LAIAI_PROTOCOL_DISABLED"), os.Getenv("LAIAI_PROTOCOL_PROBE"))
+	if err != nil {
+		log.Error("protocol configuration invalid", "err", err)
 		return 1
 	}
 	cfg.ApplyRuntimeTuning(log)
@@ -153,6 +159,7 @@ func runCore(log *slog.Logger) (code int) {
 	}
 
 	handler, srvInst := server.NewWithServer(db, server.Options{
+		ProtocolPolicy: protocolPolicy,
 		AuthSecret:  cfg.AuthSecret,
 		AdminToken:  cfg.AdminToken,
 		Keyring:     cfg.Keyring,

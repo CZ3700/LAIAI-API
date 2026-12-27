@@ -28,6 +28,7 @@ import (
 )
 
 type Options struct {
+	ProtocolPolicy relay.ProtocolPolicy
 	AuthSecret  []byte               // session token HMAC（必填）
 	AdminToken  []byte               // X-Admin-Token；空 = admin API 整组禁用
 	Keyring     *crypto.Keyring      // 渠道凭证信封加密；nil = 渠道管理禁用
@@ -200,6 +201,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 	var rl *relay.Relay
 	if opts.Keyring != nil && (servesGateway || servesAdmin || role == "worker") {
 		rl = relay.New(db, opts.Keyring, opts.Recorder, log.With("component", "relay"))
+		rl.SetProtocolPolicy(opts.ProtocolPolicy)
 		rl.ConfigureConcurrency(opts.ChannelMaxConcurrent)
 		rl.ConfigureTimeouts(opts.StreamMaxDuration, opts.UpstreamFirstByteTimeout, opts.StreamChunkIdleTimeout)
 		rl.UseRedisRateLimiter(opts.RedisRateLimiter)    // 非 nil 才接入；nil 退化进程内限流
@@ -402,6 +404,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 			{
 				// 跨租户全平台调用明细（org_id/user_id/model/cost）：限 superadmin（P2-3）
 				su.GET("/invocations", s.adminListInvocations)
+				su.POST("/channels/:id/protocols/probe", s.adminProbeProtocol)
 				su.GET("/invocations/export", func(c *gin.Context) { s.handleInvocationExportV1(c, true) })
 				su.POST("/credits", s.adminGrantCredit) // 授信入金（动钱）
 				su.GET("/settings", s.adminGetSettings) // 系统设置

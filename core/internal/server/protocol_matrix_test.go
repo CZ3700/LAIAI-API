@@ -18,6 +18,9 @@ func testProfile(t *testing.T, srv *gin999, ep string, declarations ...map[strin
 	if err := srv.srv.db.Where("base_url=?", ep).First(&ch).Error; err != nil {
 		t.Fatal(err)
 	}
+	if err := srv.srv.db.Where("channel_id=? AND status=?", ch.ID, relay.CredentialActive).Order("id").Find(&ch.Credentials).Error; err != nil {
+		t.Fatal(err)
+	}
 	var profiles []relay.ProtocolProfile
 	for _, decl := range declarations {
 		raw, err := json.Marshal(decl)
