@@ -75,7 +75,14 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	var reqMap map[string]any
 	jerr := json.Unmarshal(body, &req)
 	_ = json.Unmarshal(body, &reqMap)
-	req.Model = cmp.Or(strings.TrimSpace(req.Model), strings.TrimSpace(c.GetHeader("X-Api-Resource-Id")))
+	inboundResID := strings.TrimSpace(c.GetHeader("X-Api-Resource-Id"))
+	req.Model = cmp.Or(strings.TrimSpace(req.Model), inboundResID)
+	for _, selector := range c.Request.Header.Values("X-Api-Resource-Id") {
+		if id := strings.TrimSpace(selector); id != "" && id != req.Model {
+			relayErr(c, http.StatusBadRequest, "conflicting model and resource selectors")
+			return
+		}
+	}
 	inputText := extractInboundAudioText(reqMap)
 	if jerr != nil || !utf8.Valid(body) || req.Model == "" || (strings.TrimSpace(inputText) == "" && !hasNonEmptyContentArray(reqMap)) {
 		relayErr(c, http.StatusBadRequest, "model and input or content are required")
@@ -144,7 +151,6 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	}()
 
 	// 上游请求构建器（带模型映射）
-	inboundResID := strings.TrimSpace(c.GetHeader("X-Api-Resource-Id"))
 	var attempt speechAttempt
 	defer func() { attempt.stop() }()
 	preferMP3 := strings.HasSuffix(strings.TrimRight(strings.ToLower(reqPath), "/"), "/audio/speech")
@@ -171,10 +177,14 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		isVolcTTS := targetType == "volcengine_tts"
 		isVolcArkAudio := targetType == "volcengine_ark_audio"
 		isVolcAudio10 := targetType == "volcengine_audio_gen"
+		var upMap map[string]any
+		if isVolcArkAudio || isVolcAudio10 || isVolcTTS {
+			if json.Unmarshal(upBody, &upMap) != nil || !matchesSpeechText(upMap, inputText) || (inputText == "" && !isVolcArkAudio) {
+				return nil, &relayInputError{message: "speech text is missing or conflicting"}
+			}
+		}
 		switch {
 		case isVolcArkAudio:
-			var upMap map[string]any
-			_ = json.Unmarshal(upBody, &upMap)
 			builtBody, builtFmt, builtFeat, builtChars, bErr := buildVolcArkAudio15Body(upMap, upModel, preferMP3, upBody)
 			if bErr != nil {
 				if bad, ok := bErr.(*relayInputError); ok {
@@ -185,19 +195,16 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 			upBody = builtBody
 			respFormat = builtFmt
 			arkFeat = builtFeat
-			if builtChars > 0 {
-				chars = builtChars
+			if builtChars != chars {
+				return nil, &relayInputError{message: "conflicting generation text"}
 			}
 		case isVolcAudio10:
-			var upMap map[string]any
-			_ = json.Unmarshal(upBody, &upMap)
-			upBody, respFormat = buildVolcAudio10Body(upMap, upModel, upBody)
-		case isVolcTTS:
-			var upMap map[string]any
-			_ = json.Unmarshal(upBody, &upMap)
-			if !matchesSpeechText(upMap, inputText) {
-				return nil, &relayInputError{message: "speech text is missing or conflicting"}
+			var buildErr error
+			upBody, respFormat, buildErr = buildVolcAudio10Body(upMap, upModel, upBody)
+			if buildErr != nil {
+				return nil, buildErr
 			}
+		case isVolcTTS:
 			upBody, respFormat = buildVolcengineTTSBody(upMap, upBody)
 		}
 		attempt.format = strings.ToLower(respFormat)
@@ -239,16 +246,14 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		if e != nil {
 			return nil, e
 		}
+		if (isVolcTTS || inboundResID != "") && hr.Header.Get("X-Api-Resource-Id") == "" {
+			hr.Header.Set("X-Api-Resource-Id", upModel)
+		}
 		if isVolcTTS {
-			if hr.Header.Get("X-Api-Resource-Id") == "" {
-				hr.Header.Set("X-Api-Resource-Id", cmp.Or(inboundResID, upModel))
-			}
 			if hr.Header.Get("X-Api-Request-Id") == "" {
 				hr.Header.Set("X-Api-Request-Id", inv.RequestID)
 			}
 			hr.Header.Set("X-Control-Require-Usage-Tokens-Return", "*")
-		} else if inboundResID != "" && hr.Header.Get("X-Api-Resource-Id") == "" {
-			hr.Header.Set("X-Api-Resource-Id", inboundResID)
 		}
 		// 渠道级 header override（contract v2 作用域扩展）
 		applyHeaderOverrideForMode(hr, ch.HeaderOverride, cred, ModeAudioSpeech)

@@ -578,3 +578,23 @@ func TestM13ExhaustedKeyStopsNextTurn(t *testing.T) {
 		})
 	}
 }
+
+func TestM13UnownedTerminals(t *testing.T) {
+	for _, kind := range []string{"done", "failed", "cancelled"} {
+		t.Run(kind, func(t *testing.T) {
+			g := rtPeers(t)
+			cli, up := g.pair(t)
+			for _, id := range []string{"private-one", "private-two"} {
+				rtSend(t, cli, up, fmt.Sprintf(`{"type":"response.create","event_id":"create-%s"}`, id))
+				rtSend(t, up, cli, fmt.Sprintf(`{"type":"response.created","response":{"id":%q}}`, id))
+			}
+			rtSend(t, up, cli, fmt.Sprintf(`{"type":"response.%s","event_id":"private-event"}`, kind))
+			rtNormal(cli)
+			turns, s := g.records(t)
+			if len(turns) != 2 || turns[0]["status"] != "unknown" || turns[1]["status"] != "unknown" || s["status"] != "unknown" {
+				t.Errorf("turns=%v session=%v", turns, s)
+			}
+			g.checkCost(t, "0")
+		})
+	}
+}

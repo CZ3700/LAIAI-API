@@ -491,13 +491,7 @@ func TestM11PreserveInputsAndEncoding(t *testing.T) {
 				_, _ = io.WriteString(w, reply)
 			})
 			if tc.target != "" {
-				q := `CREATE TABLE model_rule_bindings(model TEXT,forward_rule_ids TEXT,is_active INTEGER);
-                INSERT INTO model_rule_bindings VALUES('alias','[1]',1);
-                CREATE TABLE forward_rules(id INTEGER PRIMARY KEY,eid TEXT,category TEXT,config_json TEXT,is_active INTEGER,sort_order INTEGER);
-                INSERT INTO forward_rules VALUES(1,'00001','图片','{"target_type":"` + tc.target + `","path_rewrite":{"old":"/v1/images/generations","new":"/images/generations"},"auth_type":"bearer"}',1,0);`
-				if err := g.DB.Exec(q).Error; err != nil {
-					t.Fatal(err)
-				}
+				g.imageRule(t, tc.target)
 			}
 			resp := g.post(t, t.Context(), tc.path, "application/json", []byte(tc.body))
 			data, _ := io.ReadAll(resp.Body)
@@ -552,6 +546,69 @@ func TestM11PollAndSelection(t *testing.T) {
 				g.checkCost(t, "0")
 			} else if resp.StatusCode != 200 {
 				t.Fatalf("status=%d", resp.StatusCode)
+			}
+		})
+	}
+}
+
+func (g *mediaGateway) imageRule(t *testing.T, target string) {
+	t.Helper()
+	q := `CREATE TABLE model_rule_bindings(model TEXT,forward_rule_ids TEXT,is_active INTEGER);
+                INSERT INTO model_rule_bindings VALUES('alias','[1]',1);
+                CREATE TABLE forward_rules(id INTEGER PRIMARY KEY,eid TEXT,category TEXT,config_json TEXT,is_active INTEGER,sort_order INTEGER);
+                INSERT INTO forward_rules VALUES(1,'00001','图片','{"target_type":"` + target + `","path_rewrite":{"old":"/v1/images/generations","new":"/images/generations"},"auth_type":"bearer"}',1,0);`
+	if err := g.DB.Exec(q).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestM11OutboundAliases(t *testing.T) {
+	const refs = `["https://fixture.invalid/2","https://fixture.invalid/1"]`
+	png := base64.StdEncoding.EncodeToString(tinyPNG(1))
+	for _, tc := range []struct {
+		name, target, props string
+		want                []string
+	}{
+		{"mapped_kling", "kling", `"model_name":"alias","image":"https://fixture.invalid/1"`, []string{`"model_name":"fixture-image"`, "https://fixture.invalid/1"}},
+		{"conflicting_kling", "kling", `"model_name":"alternate"`, nil},
+		{"dash_brackets", "dashscope_image", `"image[]":` + refs, []string{"https://fixture.invalid/2", "https://fixture.invalid/1"}},
+		{"dash_img_url", "dashscope_image", `"img_url":"https://fixture.invalid/2"`, []string{"https://fixture.invalid/2"}},
+		{"dash_parameters", "dashscope_image", `"parameters":{"size":"1024x1024","quality":"high","seed":743,"n":2}`, []string{`"size":"1024*1024"`, `"quality":"high"`, `"seed":743`, `"n":2`}},
+		{"gemini_object", "gemini_image", `"image":{"image_url":"data:image/png;base64,` + png + `"}`, []string{png, `"mime_type":"image/png"`}},
+		{"gemini_remote", "gemini_image", `"image":"https://fixture.invalid/1"`, nil},
+		{"volc_brackets", "volcengine_image", `"image[]":` + refs, []string{`"image":` + refs}},
+		{"gpt_img_url", "gpt", `"img_url":"https://fixture.invalid/2"`, []string{`"images":[{"image_url":"https://fixture.invalid/2"}]`}},
+		{"kling_brackets", "kling", `"image[]":` + refs, []string{"https://fixture.invalid/2", "https://fixture.invalid/1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			g := newMediaGateway(t, "openai", "fixture-image", "{}", func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				b, _ := io.ReadAll(r.Body)
+				for _, value := range tc.want {
+					if !bytes.Contains(b, []byte(value)) {
+						t.Errorf("missing %s in %s", value, b)
+					}
+				}
+				if bytes.Contains(b, []byte("/1")) && bytes.Contains(b, []byte("/2")) && bytes.Index(b, []byte("/2")) > bytes.Index(b, []byte("/1")) {
+					t.Error("reference order changed")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"data":[{"url":"https://fixture.invalid/out"}]}`)
+			})
+			g.imageRule(t, tc.target)
+			resp := g.post(t, t.Context(), "/v1/images/generations", "application/json", []byte(`{"model":"alias","prompt":"mix",`+tc.props+"}"))
+			_, _ = io.Copy(io.Discard, resp.Body)
+			if tc.want == nil {
+				if resp.StatusCode != 400 || calls.Load() != 0 {
+					t.Errorf("lossy request status=%d calls=%d", resp.StatusCode, calls.Load())
+				}
+				g.checkCost(t, "0")
+			} else {
+				if resp.StatusCode != 200 || calls.Load() != 1 {
+					t.Errorf("status=%d calls=%d", resp.StatusCode, calls.Load())
+				}
+				g.checkCost(t, "0.04")
 			}
 		})
 	}

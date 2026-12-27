@@ -265,6 +265,9 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 			rtUsagePayload["completion_tokens_details"] = map[string]any{"audio_tokens": sess.total.AudioOutput}
 		}
 		content := map[string]any{"usage": rtUsagePayload}
+		if len(turns.incomplete) > 0 {
+			content["incomplete_turns"] = turns.incomplete
+		}
 		brief, source := "", ""
 		if sess.seq > 0 {
 			source = invocation.UsageSourceUpstream

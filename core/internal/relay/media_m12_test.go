@@ -677,3 +677,204 @@ func TestM12NativeCodec(t *testing.T) {
 	}
 	g.checkCost(t, "0.00003")
 }
+
+func postSpeechJSON(t *testing.T, g *mediaGateway, path, body, selector string) (*http.Response, string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, g.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+mediaTestKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if selector != "" {
+		req.Header.Set("X-Api-Resource-Id", selector)
+	}
+	resp, err := g.Server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, string(b)
+}
+
+func TestM12MappedResource(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, input, selector string
+		status                      int
+	}{
+		{"body", mediaSpeechPath, mediaSpeechBody, "", 200},
+		{"header_alias", mediaSpeechPath, mediaSpeechBody, "alias", 200},
+		{"native_header", nativeSpeechPath, `{"req_params":{"text":"你好","speaker":"a"}}`, "alias", 200},
+		{"conflict", mediaSpeechPath, mediaSpeechBody, "other", 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			g := newMediaGateway(t, "openai", "fixture-tts", speechGrant("sse"), func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.Header.Get("X-Api-Resource-Id") != "fixture-tts" {
+					t.Error("mapped resource missing")
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(w, "data: {\"data\":%q}\n\ndata: [DONE]\n\n", base64.StdEncoding.EncodeToString(silentFrames(1)))
+			})
+			g.audioRule(t, "volcengine_tts")
+			if tc.path == nativeSpeechPath {
+				if err := g.DB.Exec(`UPDATE forward_rules SET config_json=replace(config_json,'/v1/audio/speech','/api/v3/tts/unidirectional/sse')`).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			resp, _ := postSpeechJSON(t, g, tc.path, tc.input, tc.selector)
+			expected, cost := int32(1), "0.00003"
+			if tc.status == 400 {
+				expected, cost = 0, "0"
+			}
+			if resp.StatusCode != tc.status || calls.Load() != expected {
+				t.Fatalf("status=%d calls=%d", resp.StatusCode, calls.Load())
+			}
+			g.checkCost(t, cost)
+		})
+	}
+}
+
+func TestM12EffectiveGeneration(t *testing.T) {
+	const (
+		gen10     = "volcengine_audio_gen"
+		gen15     = "volcengine_ark_audio"
+		ok        = `{"id":"fixture","content":{"audios":[{"url":"https://fixture.invalid/a"}]}}`
+		failed    = `{"id":"fixture","content":{"status":"failed","audios":[{"url":"https://fixture.invalid/a"}]}}`
+		failedRow = `{"id":"fixture","content":{"audios":[{"status":"failed","url":"https://fixture.invalid/a"}]}}`
+	)
+	for _, tc := range []struct {
+		name, target, fields, reply, wire string
+		status                            int
+	}{
+		{"native_10", gen10, `"text_prompt":"abcdefghij"`, ok, `"text_prompt":"abcdefghij"`, 200},
+		{"native_format_10", gen10, `"text_prompt":"abcdefghij","audio_config":{"format":"flac"}`, ok, `"format":"flac"`, 200},
+		{"text_parts_10", gen10, `"content":[{"type":"text","text":"abcdefghij"}]`, ok, `"text_prompt":"abcdefghij"`, 200},
+		{"conflict_10", gen10, `"text_prompt":"abcdefghij","input":"x"`, ok, "", 400},
+		{"agree_10", gen10, `"text_prompt":"abcdefghij","input":"abcdefghij","response_format":"wav"`, ok, `"format":"wav"`, 200},
+		{"single_15", gen15, `"input":"abcdefghij"`, ok, `"text":"abcdefghij"`, 200},
+		{"multiple_15", gen15, `"content":[{"type":"text","text":" abc "},{"type":"text","text":"中文def"}]`, ok, `"text":" abc "`, 200},
+		{"conflict_15", gen15, `"input":"x","content":[{"type":"text","text":"abcdefghij"}]`, ok, "", 400},
+		{"extra_image", gen15, `"input":"abcdefghij","references":[{"image_url":"https://fixture.invalid/2"},{"image_url":"https://fixture.invalid/1"}]`, ok, "", 400},
+		{"extra_audio", gen15, `"input":"abcdefghij","audio_urls":["a","b","c","d","e","f","g"]`, ok, "", 400},
+		{"extra_video", gen15, `"input":"abcdefghij","video_urls":["a","b"]`, ok, "", 400},
+		{"lost_ref", gen15, `"input":"abcdefghij","references":[{"invalid":true}]`, ok, "", 400},
+		{"valid_refs", gen15, `"input":"abcdefghij","references":[{"audio_url":"https://fixture.invalid/2"},{"audio_url":"https://fixture.invalid/1"}]`, ok, `"url":"https://fixture.invalid/2"`, 200},
+		{"unsupported_format", gen15, `"input":"abcdefghij","response_format":"flac"`, ok, "", 400},
+		{"format_conflict", gen15, `"input":"abcdefghij","response_format":"wav","audio_config":{"format":"mp3"}`, ok, "", 400},
+		{"content_pending", gen15, `"input":"abcdefghij"`, strings.Replace(failed, "failed", "pending", 1), "", 502},
+		{"content_failure", gen15, `"input":"abcdefghij"`, failed, "", 502},
+		{"audio_failure", gen15, `"input":"abcdefghij"`, failedRow, "", 502},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			g := newMediaGateway(t, "openai", "fixture-tts", "{}", func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				b, _ := io.ReadAll(r.Body)
+				if !bytes.Contains(b, []byte(tc.wire)) {
+					t.Error("mapped generation input missing")
+				}
+				if tc.name == "valid_refs" && bytes.Index(b, []byte(tc.wire)) >= bytes.Index(b, []byte(`"url":"https://fixture.invalid/1"`)) {
+					t.Error("references reordered or lost")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, tc.reply)
+			})
+			g.audioRule(t, tc.target)
+			if err := g.DB.Exec(`UPDATE forward_rules SET config_json=replace(config_json,'/api/v3/tts/unidirectional/sse','/api/v3/contents/generations')`).Error; err != nil {
+				t.Fatal(err)
+			}
+			resp, _ := postSpeechJSON(t, g, mediaSpeechPath, `{"model":"alias",`+tc.fields+`}`, "")
+			expected := int32(1)
+			if tc.status == 400 {
+				expected = 0
+			}
+			if resp.StatusCode != tc.status || calls.Load() != expected {
+				t.Fatalf("status=%d calls=%d", resp.StatusCode, calls.Load())
+			}
+			if tc.status != 200 {
+				g.checkCost(t, "0")
+				return
+			}
+			g.checkCost(t, "0.00015")
+			var h struct{ Amount, CapturedAmount string }
+			if err := g.DB.Table("ledger_holds").First(&h).Error; err != nil || h.Amount != "0.00015" || h.CapturedAmount != h.Amount {
+				t.Fatalf("hold=%+v err=%v", h, err)
+			}
+		})
+	}
+}
+
+func TestM12NoImplicitSSETerminal(t *testing.T) {
+	prefix := fmt.Sprintf("data: {\"data\":%q}\n\n", base64.StdEncoding.EncodeToString(silentFrames(1)))
+	g := newMediaGateway(t, "openai", "fixture-tts", speechGrant("sse"), func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, prefix)
+		w.(http.Flusher).Flush()
+		io.WriteString(w, "data: [DONE]\n")
+	})
+	resp := g.post(t, t.Context(), nativeSpeechPath, "application/json", []byte(mediaSpeechBody))
+	got, _ := io.ReadAll(resp.Body)
+	if string(got) != prefix || resp.Trailer.Get(speechTrailer) != "incomplete" {
+		t.Fatalf("implicit terminal delivered: %q", resp.Trailer.Get(speechTrailer))
+	}
+	g.checkCost(t, "0")
+}
+
+// Offline silence, two FLAC frames and five Opus packets. The prefixes
+// through the metadata are real streams stopped before the first sample.
+func TestM12ContainerDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		format   string
+		metadata int
+		encoded  string
+	}{
+		{"flac", 92, "ZkxhQwAAACIEgASAAAALAAAMA+gA8AAABQCjcUkvFsCUBQdDWQlgPv6IhAAALg0AAABMYXZmNjIuMTIuMTAxAQAAABUAAABlbmNvZGVyPUxhdmY2Mi4xMi4xMDH/+DUIAAMAAABqRP/4ZQgBf5oAAABgGw=="},
+		{"opus", 137, "T2dnUwACAAAAAAAAAADQ0KAcAAAAAMjpTg0BE09wdXNIZWFkAQE4AYA+AAAAAABPZ2dTAAAAAAAAAAAAANDQoBwBAAAAFCL6MQE+T3B1c1RhZ3MNAAAATGF2ZjYyLjEyLjEwMQEAAAAdAAAAZW5jb2Rlcj1MYXZjNjIuMjguMTAxIGxpYm9wdXNPZ2dTAAQ4EAAAAAAAANDQoBwCAAAAUhYiNgUDAwMDA7j//rj//rj//rj//rj//g=="},
+	} {
+		valid, err := base64.StdEncoding.DecodeString(tc.encoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		corrupt := bytes.Clone(valid)
+		corrupt[len(corrupt)-3] ^= 1
+		for _, v := range []struct {
+			name   string
+			body   []byte
+			status int
+		}{
+			{"complete", valid, 200},
+			{"metadata", valid[:tc.metadata], 502},
+			{"truncated", valid[:len(valid)-1], 502},
+			{"damaged", corrupt, 502},
+			{"junk", append(bytes.Clone(valid), 1), 502},
+		} {
+			t.Run(tc.format+"_"+v.name, func(t *testing.T) {
+				g := newMediaGateway(t, "openai", "fixture-tts", speechGrant(tc.format), func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", audioMIMEType(tc.format))
+					_, _ = w.Write(v.body)
+				})
+				in := fmt.Sprintf(`{"model":"alias","input":"hello","response_format":%q}`, tc.format)
+				resp := g.post(t, t.Context(), mediaSpeechPath, "application/json", []byte(in))
+				b, _ := io.ReadAll(resp.Body)
+				if resp.StatusCode != v.status {
+					t.Fatalf("status=%d, want %d", resp.StatusCode, v.status)
+				}
+				if v.status == 200 {
+					if !bytes.Equal(b, v.body) || resp.Trailer.Get(speechTrailer) != "complete" {
+						t.Fatal("complete media changed")
+					}
+					g.checkCost(t, "0.000075")
+				} else {
+					g.checkCost(t, "0")
+				}
+			})
+		}
+	}
+}

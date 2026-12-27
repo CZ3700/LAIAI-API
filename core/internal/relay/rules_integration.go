@@ -664,24 +664,15 @@ func buildGeminiImageBody(rawMap map[string]any, orig []byte, n int) []byte {
 			"inline_data": map[string]any{"mime_type": mime, "data": b64},
 		})
 	}
-	for _, k := range []string{"image", "images", "image_urls", "image_url", "image[]"} {
-		switch x := rawMap[k].(type) {
-		case string:
-			addDataURI(x)
-		case []any:
-			for _, item := range x {
-				if u, _ := forward.ParseMediaItem(item, ""); u != "" {
-					addDataURI(u)
-				}
-			}
-		}
+	for _, ref := range imageReferences(rawMap) {
+		addDataURI(ref)
 	}
 	genCfg := map[string]any{"responseModalities": []string{"IMAGE"}}
 	if n > 1 {
 		genCfg["candidateCount"] = n
 	}
 	imgCfg := map[string]any{}
-	sz := strFromMap(rawMap, "size")
+	sz := imageOption(rawMap, "size")
 	ar := strFromMap(rawMap, "ratio", "aspect_ratio", "aspectRatio")
 	if ar == "" && strings.Contains(sz, ":") {
 		ar = sz
@@ -689,7 +680,7 @@ func buildGeminiImageBody(rawMap map[string]any, orig []byte, n int) []byte {
 	if ar != "" {
 		imgCfg["aspectRatio"] = ar
 	}
-	res := strFromMap(rawMap, "resolution")
+	res := imageOption(rawMap, "resolution")
 	if res == "" && isResolutionTierLike(sz) {
 		res = sz
 	}
@@ -784,17 +775,11 @@ func buildVolcengineImageBody(model string, rawMap map[string]any, orig []byte, 
 	if model != "" {
 		fwd["model"] = model
 	}
-	if strFromMap(fwd, "size") == "" {
-		res := cmp.Or(strFromMap(fwd, "resolution"), "2k")
-		fwd["size"] = res
-	}
+	fwd["size"] = cmp.Or(imageOption(rawMap, "size"), imageOption(rawMap, "resolution"), "2k")
 	delete(fwd, "resolution")
 
-	imgURLs := forward.CollectURLs(rawMap, []string{"image", "image_urls", "image_url", "images"})
-	delete(fwd, "images")
-	delete(fwd, "image_urls")
-	delete(fwd, "image_url")
-	delete(fwd, "image")
+	imgURLs := imageReferences(rawMap)
+	clearImageAliases(fwd)
 	if len(imgURLs) == 1 {
 		fwd["image"] = imgURLs[0]
 	} else if len(imgURLs) > 1 {
@@ -835,7 +820,7 @@ func buildDashScopeImageBody(model string, rawMap map[string]any, orig []byte, n
 	}
 
 	content := make([]map[string]any, 0, 4)
-	for _, u := range forward.CollectURLs(rawMap, []string{"image", "image_urls", "image_url", "images"}) {
+	for _, u := range imageReferences(rawMap) {
 		content = append(content, map[string]any{"image": u})
 	}
 	if p := strFromMap(rawMap, "prompt"); p != "" {
@@ -843,13 +828,16 @@ func buildDashScopeImageBody(model string, rawMap map[string]any, orig []byte, n
 	}
 
 	params := map[string]any{}
+	if nested, ok := rawMap["parameters"].(map[string]any); ok {
+		maps.Copy(params, nested)
+	}
 	if np := strFromMap(rawMap, "negative_prompt"); np != "" {
 		params["negative_prompt"] = np
 	}
 	if n > 0 {
 		params["n"] = n
 	}
-	if sz := strFromMap(rawMap, "size"); sz != "" {
+	if sz := imageOption(rawMap, "size"); sz != "" {
 		params["size"] = strings.ReplaceAll(sz, "x", "*")
 	}
 	for _, k := range []string{"style", "quality", "prompt_extend", "watermark", "seed"} {
@@ -884,9 +872,7 @@ func buildKlingImageBody(model string, rawMap map[string]any, orig []byte, upstr
 		return orig, upstreamPath
 	}
 	result := map[string]any{}
-	if mn := strFromMap(rawMap, "model_name"); mn != "" {
-		result["model_name"] = mn
-	} else if model != "" {
+	if model != "" {
 		result["model_name"] = model
 	}
 	for _, k := range klingImagePassthroughKeys {
@@ -903,12 +889,15 @@ func buildKlingImageBody(model string, rawMap map[string]any, orig []byte, upstr
 		}
 	}
 	if result["resolution"] == nil {
-		result["resolution"] = cmp.Or(strFromMap(rawMap, "size"), "1k")
+		result["resolution"] = cmp.Or(imageOption(rawMap, "resolution"), imageOption(rawMap, "size"), "1k")
+	}
+	if count, valid := requestedImageCount(rawMap); valid && count > 1 {
+		result["n"] = count
 	}
 
 	outPath := upstreamPath
 	if result["subject_image_list"] == nil && result["image_list"] == nil {
-		urls := forward.CollectURLs(rawMap, []string{"image", "image_urls", "image_url", "images"})
+		urls := imageReferences(rawMap)
 		delete(result, "image")
 		delete(result, "image_url")
 		delete(result, "images")
@@ -961,7 +950,7 @@ func buildGPTImageBody(model string, rawMap map[string]any, orig []byte) []byte 
 			return orig
 		}
 	}
-	urls := forward.CollectURLs(rawMap, []string{"image", "image_urls", "image_url", "images", "image[]"})
+	urls := imageReferences(rawMap)
 	if len(urls) == 0 {
 		return orig
 	}
@@ -973,11 +962,7 @@ func buildGPTImageBody(model string, rawMap map[string]any, orig []byte) []byte 
 	for _, u := range urls {
 		entries = append(entries, map[string]any{"image_url": u})
 	}
-	delete(fwd, "image")
-	delete(fwd, "image_url")
-	delete(fwd, "images")
-	delete(fwd, "image_urls")
-	delete(fwd, "image[]")
+	clearImageAliases(fwd)
 	delete(fwd, "response_format")
 	fwd["images"] = entries
 

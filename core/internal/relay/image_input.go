@@ -137,6 +137,26 @@ func imageInputEncoding(obj map[string]any) (string, bool) {
 	return encoding, valid
 }
 
+// Reuse the validated traversal when an adapter rebuilds the request.
+// Preserve caller order and repeated inputs, excluding the separate mask.
+func imageReferences(obj map[string]any) []string {
+	var refs []string
+	visitImageRefs(obj, func(item any, mask bool) bool {
+		if !mask {
+			ref, _ := forward.ParseMediaItem(item, "")
+			refs = append(refs, ref)
+		}
+		return true
+	})
+	return refs
+}
+
+func clearImageAliases(obj map[string]any) {
+	for _, key := range []string{"image", "images", "image_url", "image_urls", "img_url", "image[]"} {
+		delete(obj, key)
+	}
+}
+
 func imageHasMask(obj map[string]any) bool {
 	for _, source := range imageSources(obj) {
 		if source["mask"] != nil {

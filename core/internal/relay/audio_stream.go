@@ -82,6 +82,9 @@ func consumeAudioSSE(ctx context.Context, src io.Reader, nativeFormat string, em
 	var events audioEvents
 	var native nativeAudioFrames
 	err := pumpProtocol(ctx, src, nil, func(event *protocolEvent) error {
+		if event.implicitEnd {
+			return errMissingTerminal
+		}
 		if bytes.Equal(event.name, []byte("error")) {
 			return errUpstreamReported
 		}
@@ -373,9 +376,9 @@ func validAudioBytes(p []byte, format string) bool {
 	case "wav":
 		return validWAV(p)
 	case "flac":
-		return len(p) > 42 && bytes.HasPrefix(p, []byte("fLaC"))
+		return validFLAC(p)
 	case "ogg_opus", "opus":
-		return len(p) > 32 && bytes.HasPrefix(p, []byte("OggS")) && bytes.Contains(p, []byte("OpusHead"))
+		return validOggOpus(p)
 	}
 	n, err := playableBytes(p, format)
 	return err == nil && n > 0 && n == len(p)

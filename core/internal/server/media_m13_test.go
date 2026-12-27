@@ -123,3 +123,54 @@ func TestE06RealtimeTurns(t *testing.T) {
 		t.Fatalf("%d turns, events=%+v", inv.Attempts, turns)
 	}
 }
+
+func TestM13ObservedIncompleteUsage(t *testing.T) {
+	events := []string{
+		strings.Replace(rtDoneFixture, `"usage"`, `"id":"complete","status":"completed","usage"`, 1),
+		`{"type":"response.done","response":{"id":"zero","status":"incomplete","status_details":{"reason":"max_output_tokens"},"usage":{"total_tokens":0}}}`,
+		`{"type":"response.done","response":{"id":"short","status":"incomplete","status_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":200,"output_tokens":70,"total_tokens":270,"input_token_details":{"text_tokens":200},"output_token_details":{"audio_tokens":70}}}}`,
+		`{"type":"response.done","response":{"id":"missing","status":"incomplete","status_details":{"reason":"private-detail"},"usage":{"total_tokens":55}}}`,
+	}
+	var calls atomic.Int32
+	up := newMockRealtimeUpstream(t, func([]byte) (string, bool) {
+		idx := int(calls.Add(1) - 1)
+		return events[idx], idx+1 == len(events)
+	})
+	r := newMediaRig(t, up.URL, 25)
+	setupRealtimeChannel(t, r.app, up.URL, "gpt-realtime")
+	gateway := newRealtimeTestServer(t, r.app.engine)
+	cli, _, err := websocket.DefaultDialer.Dial(wsURL(gateway.URL, "/v1/realtime?model=gpt-realtime"), http.Header{"Authorization": {"Bearer " + r.key}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	_ = cli.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for _, event := range events {
+		if err := cli.WriteJSON(map[string]any{"type": "response.create"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, got, err := cli.ReadMessage(); err != nil || string(got) != event {
+			t.Fatalf("terminal changed: %v", err)
+		}
+	}
+	inv, rows, acc, key := realtimeKeyResult(t, r)
+	if inv.FinishReason != "incomplete" || inv.PromptTokens != 11000 || inv.CompletionTokens != 11000 || !inv.CostUSD.Equal(decimal.RequireFromString("3.04")) || !key.UsedAmount.Equal(inv.CostUSD) || !acc.PostedBalance.Equal(decimal.RequireFromString("4996.96")) || !acc.HeldAmount.IsZero() {
+		t.Errorf("reason=%s tokens=%d/%d cost=%s key=%s ledger=%s held=%s", inv.FinishReason, inv.PromptTokens, inv.CompletionTokens, inv.CostUSD, key.UsedAmount, acc.PostedBalance, acc.HeldAmount)
+	}
+	if len(rows) != len(events) {
+		t.Fatalf("attempts=%d", len(rows))
+	}
+	for i, row := range rows {
+		if row.UsagePresent != (i < 3) || row.OutputTokens != []int64{11000, 0, 70, 0}[i] || i > 0 && row.Terminal != "incomplete" || row.ReleasedUs == 0 {
+			t.Errorf("turn=%d present=%t output=%d status=%s", i+1, row.UsagePresent, row.OutputTokens, row.Terminal)
+		}
+	}
+	for _, want := range []string{`"incomplete_turns"`, `"reason":"max_output_tokens"`, `"audio_out":70`, `"text_in":200`, `"turn":2`, `"turn":4`} {
+		if !strings.Contains(inv.ResponseContent, want) {
+			t.Errorf("missing %s in observed usage", want)
+		}
+	}
+	if strings.Contains(inv.ResponseContent, "private-") {
+		t.Error("unrecognized upstream detail persisted")
+	}
+}
