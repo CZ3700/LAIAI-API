@@ -119,7 +119,7 @@ func (r *Relay) classifyDashScopeSync(ctx context.Context, id string, raw []byte
 	if err != nil || n == 0 {
 		return bad
 	}
-	body, err := json.Marshal(gin.H{"request_id": id, "output": layout, "usage": gin.H{"image_count": n}})
+	body, err := json.Marshal(gin.H{"request_id": id, "output": layout.PublicOutput(), "usage": layout.Usage(int64(n))})
 	if err != nil || len(body) > maxJSONResponseBytes {
 		return bad
 	}

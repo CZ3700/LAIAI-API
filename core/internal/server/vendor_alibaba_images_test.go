@@ -343,3 +343,91 @@ func TestE05VendorAlibabaImageDefaults(t *testing.T) {
 	}
 	assertAliAccount(t, r)
 }
+
+func TestE05VendorAlibabaImageProfile(t *testing.T) {
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == "POST" {
+			raw, _ := io.ReadAll(r.Body)
+			if !strings.Contains(string(raw), `"model":"wan2.7-image"`) || strings.Contains(string(raw), `"n":`) {
+				t.Error("default count or model changed on the wire")
+			}
+			calls.Add(1)
+			if r.URL.Path == aliImage {
+				fmt.Fprint(w, `{"output":{"task_id":"private-model-job","task_status":"PENDING"}}`)
+				return
+			}
+		}
+		fmt.Fprint(w, `{"request_id":"private-model-result","output":{"task_id":"private-model-job","task_status":"SUCCEEDED","choices":[{"message":{"content":[{"image":"https://cdn.invalid/ok"}]}}]},"usage":{"output_image_count":2,"output_image_type":"2K","size":"1280*1280","input_image_count":1,"total_tokens":321,"secret":"private-info"}}`)
+	}))
+	t.Cleanup(up.Close)
+	r := newMediaRig(t, up.URL, 100)
+	setupMediaProvider(t, r, "dashscope")
+	mediaSQL(t, r.db, `UPDATE model_prices SET image_usd=0.035 WHERE model='seedance-test'`)
+	mediaSQL(t, r.db, `UPDATE channels SET model_mapping='{"seedance-test":"wan2.7-image"}' WHERE name='ark'`)
+	app := alibabaApp(t, r)
+	body := strings.Replace(aliImageBody, `"n":4,`, "", 1)
+	check := func(t *testing.T, b string) {
+		t.Helper()
+		for _, key := range []string{`"input_image_count":1`, `"output_image_count":1`, `"image_count":1`, `"total_tokens":321`, `"size":"1280*1280"`, `"output_image_type":"2K"`} {
+			if !strings.Contains(b, key) {
+				t.Errorf("missing normalized usage %s", key)
+			}
+		}
+		if strings.Contains(b, "private-") || strings.Count(b, `"usage":`) != 1 {
+			t.Error("invalid usage projection")
+		}
+	}
+	w, _ := mediaReq(app, "POST", "/ali"+aliImage, r.key, body, nil)
+	id, _ := aliOutput(t, w.Body.Bytes(), "PENDING")
+	r.other.srv.taskService.PollOnce(t.Context())
+	w, _ = mediaReq(app, "GET", aliQuery+id, r.key, "", nil)
+	check(t, w.Body.String())
+	w, _ = mediaReq(app, "POST", "/ali"+aliMulti, r.key, body, nil)
+	check(t, w.Body.String())
+	assertAliCost(t, r, id, "image", "0.035", "0.035", 1)
+	var held int
+	if err := r.db.Raw(`SELECT count(*) FROM ledger_holds WHERE amount=0.035 AND captured_amount=0.035`).Scan(&held).Error; err != nil || held != 2 || calls.Load() != 2 {
+		t.Errorf("default count hold rows=%d err=%v", held, err)
+	}
+}
+
+func TestE05VendorAlibabaFailedQuery(t *testing.T) {
+	var posts, polls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method == "POST" {
+			fmt.Fprintf(w, `{"output":{"task_id":"private-failed-%d","task_status":"PENDING"}}`, posts.Add(1))
+			return
+		}
+		n := polls.Add(1)
+		fmt.Fprintf(w, `{"output":{"task_id":"private-failed-%d","task_status":"FAILED","code":"Blocked","message":"private-error https://cdn.invalid/out?sig=private"}}`, n)
+	}))
+	t.Cleanup(up.Close)
+	r := newMediaRig(t, up.URL, 100)
+	setupMediaProvider(t, r, "dashscope")
+	mediaSQL(t, r.db, `UPDATE model_prices SET image_usd=0.035 WHERE model='seedance-test'`)
+	app := alibabaApp(t, r)
+	other := issueControlledKey(t, r.app, r.token, nil)
+	exerciseVendorIngress(t, app, func(t *testing.T, base string) {
+		for _, prefix := range aliPrefixes {
+			t.Run(prefix+aliQuery+":task_id", func(t *testing.T) {
+				before := posts.Load()
+				created := aliHTTP(t, base, "POST", prefix+aliImage, r.key, aliImageBody, nil, 200)
+				id, _ := aliOutput(t, created, "PENDING")
+				path := prefix + aliQuery + id
+				aliHTTP(t, base, "GET", path, "", "", nil, 401)
+				aliHTTP(t, base, "GET", path, other, "", nil, 404)
+				r.other.srv.taskService.PollOnce(t.Context())
+				assertTerminal(t, r, id, "failed")
+				assertAliCost(t, r, id, "image", "0.14", "0", 0)
+				_, out := aliOutput(t, aliHTTP(t, base, "GET", path, r.key, "", nil, 200), "FAILED")
+				if out["message"] != "DashScope task failed" || posts.Load() != before+1 || polls.Load() != before+1 {
+					t.Error("wrong failure notice or excessive provider requests")
+				}
+				assertAliAccount(t, r)
+			})
+		}
+	})
+}

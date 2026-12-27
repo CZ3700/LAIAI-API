@@ -136,7 +136,7 @@ func taskToOfficialView(t *Task) forward.OfficialTaskView {
 		Model:                 t.Model,
 		Status:                t.Status,
 		Progress:              t.Progress,
-		ResultURL:             t.ResultURL,
+		ResultURL:             t.publicResultURL(meta),
 		LastFrameURL:          meta.LastFrameURL,
 		CompletionTokens:      t.ActualTokens,
 		CostUSD:               t.CostUSD,
@@ -570,8 +570,8 @@ func mediaKitResponse(t *Task, meta *taskRequestMeta) map[string]any {
 		"task_id": t.TaskID,
 		"status":  mkStatus,
 	}
-	if mkStatus == "success" && t.ResultURL != "" {
-		resultObj := gin.H{"video_url": t.ResultURL}
+	if mkStatus == "success" && view.ResultURL != "" {
+		resultObj := gin.H{"video_url": view.ResultURL}
 		if t.WorkflowVersion == 2 {
 			view.WriteDuration(resultObj)
 		} else if meta.Duration > 0 {

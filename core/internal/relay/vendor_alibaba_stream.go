@@ -76,7 +76,7 @@ func (r *Relay) deliverDashScopeStream(c *gin.Context, ctx context.Context, src 
 			return errInvalidOutput
 		}
 		ev.kind = eventDelta
-		if err := send("result", gin.H{"request_id": inv.RequestID, "output": layout, "usage": gin.H{"image_count": total}}); err != nil {
+		if err := send("result", gin.H{"request_id": inv.RequestID, "output": layout.PublicOutput(), "usage": layout.Usage(int64(total))}); err != nil {
 			return err
 		}
 		result.count = total

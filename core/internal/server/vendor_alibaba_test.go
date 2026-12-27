@@ -211,11 +211,20 @@ func TestE05VendorAlibabaVideoGuards(t *testing.T) {
 
 func TestE05VendorAlibabaTaskPrivacy(t *testing.T) {
 	var posts, queries atomic.Int32
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	var up *httptest.Server
+	up = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if req.Method == "POST" {
 			n := posts.Add(1)
 			fmt.Fprintf(w, `{"output":{"task_id":"private-ref-%d","task_status":"PENDING"}}`, n)
+			return
+		}
+		if req.URL.Path == "/file" {
+			if req.Header.Get("Authorization") != "" || req.URL.Query().Get("sig") != "private-2" {
+				t.Error("wrong content authority")
+			}
+			w.Header().Set("Content-Type", "video/mp4")
+			fmt.Fprint(w, "fixture-bytes")
 			return
 		}
 		n := queries.Add(1)
@@ -223,7 +232,7 @@ func TestE05VendorAlibabaTaskPrivacy(t *testing.T) {
 			fmt.Fprint(w, `{"output":{"task_id":"private-ref-1","task_status":"FAILED","message":"private-ref-1 https://cdn.invalid/file?sig=private-1"}}`)
 			return
 		}
-		fmt.Fprint(w, `{"output":{"task_id":"private-ref-2","task_status":"SUCCEEDED","video_url":"https://cdn.invalid/file?sig=private-2"}}`)
+		fmt.Fprintf(w, `{"output":{"task_id":"private-ref-2","task_status":"SUCCEEDED","video_url":"%s/file?sig=private-2"}}`, up.URL)
 	}))
 	t.Cleanup(up.Close)
 	r := newMediaRig(t, up.URL, 20)
@@ -260,6 +269,16 @@ func TestE05VendorAlibabaTaskPrivacy(t *testing.T) {
 	w, _ = mediaReq(r.app, "GET", aliQuery+legacy, r.key, "", nil)
 	if w.Code != 200 || strings.Contains(w.Body.String(), "private-") || !strings.Contains(w.Body.String(), "/v1/videos/"+legacy+"/content") {
 		t.Errorf("opt-in legacy receipt disclosed its origin, status=%d", w.Code)
+	}
+	for _, path := range []string{mediaPath + "/" + legacy, mediaArkPath + "/" + legacy, "/ent/v2/tasks/" + legacy + "/creations"} {
+		response, _ := mediaReq(r.app, "GET", path, r.key, "", nil)
+		if response.Code != 200 || strings.Contains(response.Body.String(), "private-") || strings.Contains(response.Body.String(), "sig=") {
+			t.Errorf("private v1 locator exposed by %s status=%d", path, response.Code)
+		}
+	}
+	w, _ = mediaReq(app, "GET", mediaPath+"/"+legacy+"/content", r.key, "", nil)
+	if w.Code != 200 || w.Body.String() != "fixture-bytes" {
+		t.Errorf("legacy content delivery status=%d", w.Code)
 	}
 	w, _ = mediaReq(app, "GET", "/ali"+aliQuery+legacy, r.key, "", nil)
 	if w.Code != 200 || strings.Contains(w.Body.String(), "private-") || !strings.Contains(w.Body.String(), "/v1/videos/"+legacy+"/content") {

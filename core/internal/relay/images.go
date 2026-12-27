@@ -173,6 +173,7 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 		}
 	}
 	if nativeHold {
+		n = int(DashScopeImageReservation(rawMap, r.ResolveUpstreamModel(holdChannel, model), int64(n)))
 		inv.IsStream = dashScopeSSE(c)
 		maxN = 12
 		pricingMap = dashScopeSyncPricing(rawMap)
@@ -254,6 +255,9 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 		}
 		nativeDelivery = dashScopeAlias || nativeHold && nativeDashScopeSync(ch, reqFwd)
 		if nativeDelivery {
+			if DashScopeImageReservation(rawMap, upModel, int64(n)) > int64(n) {
+				return nil, errImagesUnsupported
+			}
 			ch, reqFwd = dashScopeSyncRoute(ch, reqFwd)
 		}
 		if reqFwd != nil {

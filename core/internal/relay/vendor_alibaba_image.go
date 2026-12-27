@@ -2,6 +2,7 @@ package relay
 
 import (
 	"errors"
+	"maps"
 	"strings"
 
 	"github.com/laiai/laiai-next/core/internal/pricing"
@@ -57,6 +58,21 @@ func DashScopeImageCount(obj map[string]any, synchronous bool) (int, bool) {
 	return int(n), ok
 }
 
+// Apply service defaults after resolving the actual channel model. Never
+// rewrite an omitted count into the request. A failover must still fit
+// the selected hold if the destination uses a different default.
+func DashScopeImageReservation(obj map[string]any, model string, bound int64) int64 {
+	params, _ := obj["parameters"].(map[string]any)
+	if params["n"] != nil || params["enable_interleave"] == true || params["enable_sequential"] == true {
+		return bound
+	}
+	name := strings.ToLower(strings.TrimSpace(model))
+	if strings.HasPrefix(name, "wan2.7-image") || strings.HasPrefix(name, "qwen-image") || strings.HasPrefix(name, "z-image-") {
+		return 1
+	}
+	return 4
+}
+
 // Legacy editing uses a single base image and a separate mask. A mask
 // isn't an additional reference image for pricing.
 func DashScopeImageFeatures(obj map[string]any, count int64) pricing.ExtractedFeatures {
@@ -93,6 +109,7 @@ func AllowsDashScopeImagePrice(rule *pricing.BillingRule, price *ModelPrice) boo
 // Only allow documented result fields. In particular, task/request IDs,
 // per-item error text and signed URLs must not escape the delivery boundary.
 type DashScopeImages struct {
+	Stats    map[string]any    `json:"stats,omitempty"`
 	Choices  []dashScopeChoice `json:"choices,omitempty"`
 	Results  []dashScopeResult `json:"results,omitempty"`
 	Finished *bool             `json:"finished,omitempty"`
@@ -114,6 +131,49 @@ type dashScopeResult struct {
 	Code string `json:"code,omitempty"`
 }
 
+// A successful response can include token and size diagnostics. Keep
+// bounded scalar fields, but never use reported counts as proof of delivery.
+func dashScopeImageStats(usage map[string]any) map[string]any {
+	stats := map[string]any{}
+	for _, key := range []string{"input_image_count", "output_image_count", "input_tokens", "output_tokens", "total_tokens"} {
+		if n, ok := intBound(usage, key, 0, 1<<48); ok {
+			stats[key] = n
+		}
+	}
+	if val, _ := usage["output_image_type"].(string); isResolutionTierLike(val) {
+		stats["output_image_type"] = val
+	}
+	if size, _ := usage["size"].(string); len(size) <= 32 && !strings.ContainsAny(size, "eE") && pricing.NormalizePixelSize(size) != "" {
+		stats["size"] = size
+	}
+	return stats
+}
+
+func (p *DashScopeImages) PublicOutput() map[string]any {
+	out := map[string]any{}
+	if len(p.Choices) > 0 {
+		out["choices"] = p.Choices
+	}
+	if len(p.Results) > 0 {
+		out["results"] = p.Results
+	}
+	if p.Finished != nil {
+		out["finished"] = *p.Finished
+	}
+	return out
+}
+
+func (p *DashScopeImages) Usage(count int64) map[string]any {
+	usage := map[string]any{"image_count": count}
+	if p != nil {
+		maps.Copy(usage, p.Stats)
+	}
+	if _, ok := usage["output_image_count"]; ok {
+		usage["output_image_count"] = count
+	}
+	return usage
+}
+
 var errDashScopeImage = errors.New("invalid DashScope image result")
 
 func ParseDashScopeImages(raw []byte) (*DashScopeImages, error) {
@@ -126,7 +186,8 @@ func parseDashScopeImages(raw []byte, stream bool) (*DashScopeImages, error) {
 	if !ok || out == nil || top["code"] != nil || top["error"] != nil || out["code"] != nil || out["error"] != nil || out["task_status"] != nil && out["task_status"] != "SUCCEEDED" {
 		return nil, errDashScopeImage
 	}
-	p := &DashScopeImages{}
+	usage, _ := top["usage"].(map[string]any)
+	p := &DashScopeImages{Stats: dashScopeImageStats(usage)}
 	if finished, exists := out["finished"]; exists {
 		v, ok := finished.(bool)
 		if !ok || !stream && !v {

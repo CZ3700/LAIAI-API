@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/pricing"
@@ -67,19 +68,11 @@ func dashScopeImageQuery(t *Task) map[string]any {
 		return resp
 	}
 	out := resp["output"].(map[string]any)
-	resp["usage"] = map[string]any{"image_count": t.ActualTokens}
+	resp["usage"] = t.dashScopeImages.Usage(t.ActualTokens)
 	if t.hideArtifacts {
 		out["results"] = []map[string]string{{"url": t.ResultURL}}
 	} else if p := t.dashScopeImages; p != nil {
-		if len(p.Choices) > 0 {
-			out["choices"] = p.Choices
-		}
-		if len(p.Results) > 0 {
-			out["results"] = p.Results
-		}
-		if p.Finished != nil {
-			out["finished"] = *p.Finished
-		}
+		maps.Copy(out, p.PublicOutput())
 	}
 	return resp
 }

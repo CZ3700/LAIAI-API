@@ -13,6 +13,15 @@ import (
 	"github.com/laiai/laiai-next/core/internal/relay"
 )
 
+// v1 stores the original signed link for the content proxy. Rebuild the
+// public address consistently across native, OpenAI and callback views.
+func (t *Task) publicResultURL(meta *taskRequestMeta) string {
+	if t.WorkflowVersion != 2 && meta.DashScopeNative && t.ResultURL != "" {
+		return "/v1/videos/" + t.TaskID + "/content"
+	}
+	return t.ResultURL
+}
+
 // Keep the original endpoint's idempotency material stable across rollout.
 // Derived resolution and audio metadata are not separate client parameters.
 func dashScopeLegacyParams(raw map[string]any) map[string]any {

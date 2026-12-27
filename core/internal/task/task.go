@@ -502,6 +502,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	// 同事务内重新计数 → hold + 插入 queued 任务行（即"占住槽位"，下一个 Submit 数得到它）。
 	// 消灭 count-then-act 竞态：N 个并发不会全部过闸。
 	estTokens := ad.EstimateOutputTokens(rawIn.Model, currentConvertedIn.Content, rawIn.Params)
+	if image {
+		estTokens = relay.DashScopeImageReservation(rawIn.RawBody, resolveTaskUpstreamModel(ch, binding, in.Model), estTokens)
+	}
 	if cascadeState != nil && cascadeState.ResMul > 0 {
 		estTokens = scaleTokensByMul(estTokens, cascadeState.ResMul)
 	}
@@ -1095,6 +1098,9 @@ func (p mediaPolicy) allowsRawMedia(ch *relay.Channel) bool {
 // sending asset URLs to another account, or skipping the new capacity limit.
 func (s *Service) prepareReplacement(ctx context.Context, key *identity.APIKey, t *Task, next *submitCandidate, raw SubmitInput, policy mediaPolicy, requireAssetPlan bool) error {
 	ch, ad, fwd := next.channel, next.adaptor, next.forward
+	if t.dashScopeImage() && relay.DashScopeImageReservation(raw.RawBody, resolveTaskUpstreamModel(ch, next.binding, t.Model), t.EstTokens) > t.EstTokens {
+		return errUnsupportedAction
+	}
 	if requireAssetPlan && !convertsMedia(fwd) && !policy.allowsRawMedia(ch) {
 		return errUnsupportedAction
 	}
@@ -1716,7 +1722,7 @@ func (s *Service) settleCancel(t *Task, reason string) {
 // （org 隔离、用户可见的 API 数据，与向客户端转发上游错误同性质）；invocation error_brief
 // 与 stdout 日志一律用合成摘要——上游可控文本不进操作日志/请求日志（红线 7，对抗 review）。
 func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, upstreamOrigin bool, invCode int, result QueryResult) {
-	if upstreamOrigin && t.WorkflowVersion == 2 && remoteProvider(t.Provider) == "dashscope" {
+	if upstreamOrigin && remoteProvider(t.Provider) == "dashscope" && parseTaskRequestMeta(t.RequestMetaJSON).DashScopeNative {
 		// A DashScope failure may echo the account's task ID or a signed URL.
 		// Store only a public reason so other query and callback views are safe.
 		reason = "DashScope task failed"
