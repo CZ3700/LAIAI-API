@@ -301,7 +301,7 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	}
 	reason := fmt.Sprintf("embeddings model=%s in=%d ×%s", req.Model, inTokens, groupRatio)
 	var overage = decimal.Zero
-	if err := dberr.RetryTransaction(r.DB, func(tx *gorm.DB) error {
+	if err := dberr.RetryCompletionTransaction(r.DB, func(tx *gorm.DB) error {
 		var err error
 		overage, err = ledger.SettleHoldExact(tx, hold.ID, actual, "usage", req.Model, reason)
 		return err

@@ -69,6 +69,23 @@ python3 -I -B scripts/relay-conformance/profile/capacity.py \
 
 三轮均要求同一个回复只派发一次，累计消费 0.005、冻结归零，扣款流水、调用记录、尝试各恰好一条，两种丢弃计数均为零。复核已知故障版时可额外传 `--diagnose` 保存失败快照，该选项下的退出码不能用于判定通过。该实验既不能归因历史压测，也没有覆盖超过重试预算的持续故障。
 
+### 对照预留连接
+
+对同一提交分别以普通和预留模式运行 175、700、1,400、2,200 毫秒四档。每档两种配置各三次，轮换先后。主库池上限均为 4，开启时从中占用一个名额。测试用本机临时库的连接填满其他槽，模型响应后继续保持指定时间。记录实际等待下限和预留连接使用数。未取得真实 `53300`、没有确认实际使用预留连接、窗口缺项或重复交付均拒绝出具完整结论。仅在显式启用组的 12 项均符合账本、密钥用量、调用日志、尝试及交付条件时通过该组。普通模式的异常保留在同一张表，不能拿启用组替代。原来的三项短测仍然独立。
+
+```bash
+for mode in single limited coalesced
+do
+  args=(--candidate "$CANDIDATE" --out "$OUT/reserve-$mode.json" --reserve-study "$mode")
+  python3 -B scripts/relay-conformance/profile/capacity.py "${args[@]}" --pg-bin "$PG_BIN" || exit 1
+  python3 -B scripts/relay-conformance/profile/capacity.py "${args[@]}" --verify || exit 1
+done
+```
+
+`single` 测不限额密钥直接写入，`limited` 加入总额及日、周、月限额，`coalesced` 使用网关的 200 毫秒聚合窗口，在压力解除后排空。聚合队列沿用自己的提交与失败处理，不用预留槽。统计包含用量排空后的最终状态，不能推算连接池繁忙期间的可用吞吐量。
+
+网关配置 `LAIAI_DB_COMPLETION_RESERVE=1` 只适用于 PostgreSQL 主库和至少四个名额的连接池，默认关闭。正常写入走原池，明确拒绝新连接后才能在后续尝试中独占空闲的预留槽。指标 `completion_reserve` 只在开启时返回。查看 `ready`、`used`、`busy` 时同时核对超时、活动冻结和丢弃计数。连接失效时定时复查，繁忙时不排队。停用时恢复默认配置后有序重启，保留在途工作和原有核对记录。
+
 ## 从封存的四档试探核对未结清项目
 
 `python3 -B scripts/relay-conformance/profile/settlement.py --folder "$STUDY"` 读取已复制的 `ladder` 和 `ladder.sha256`，校验全量清单后生成 `settlement.json`。加 `--verify` 可复算。每组核对五个连续窗口，预先登记且未触发的复测单列。调用日志和尝试记录按请求 ID 连接，客户端、入口、发送和模拟上游用同一 `ref` 连接，包含预热。没有发送的错误只统计客户端与入口都能看到 HTTP 错误且另外两层都没有对应请求的情况。

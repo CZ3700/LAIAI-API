@@ -20,6 +20,7 @@ import (
 
 	"github.com/laiai/laiai-next/core/internal/alert"
 	"github.com/laiai/laiai-next/core/internal/config"
+	"github.com/laiai/laiai-next/core/internal/dberr"
 	"github.com/laiai/laiai-next/core/internal/dbopen"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/leader"
@@ -96,6 +97,14 @@ func runCore(log *slog.Logger) (code int) {
 		}
 	}
 
+	if cfg.DBCompletionReserve {
+		reserve, err := dberr.EnableCompletionReserve(db)
+		if err != nil {
+			log.Error("unable to reserve one primary PostgreSQL connection for completion writes")
+			return 1
+		}
+		defer reserve.Close()
+	}
 	rec := invocation.NewRecorder(db, log)
 	jobs := newMainJobs()
 	requests := newDrainTracker()

@@ -14,6 +14,7 @@ import (
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/shopspring/decimal"
+	"gorm.io/gorm"
 )
 
 // VerifyAPIKey validates rawKey with a short-TTL auth identity cache (KindAPIKey).
@@ -113,7 +114,7 @@ func (r *Relay) releaseKeyQuotaReservation(key *identity.APIKey, amount decimal.
 		return
 	}
 	delta := amount.Neg()
-	_ = dberr.RetryRejected(r.DB, func() error { return identity.AddKeyUsageSigned(r.DB, key.ID, delta) })
+	_ = dberr.RetryCompletion(r.DB, func(db *gorm.DB) error { return identity.AddKeyUsageSigned(db, key.ID, delta) })
 }
 
 func (r *Relay) settleKeyQuota(ctx context.Context, key *identity.APIKey, holdAmount, actual decimal.Decimal) {
@@ -126,11 +127,11 @@ func (r *Relay) settleKeyQuota(ctx context.Context, key *identity.APIKey, holdAm
 			return
 		}
 		db, now := r.DB.WithContext(ctx), r.Now()
-		_ = dberr.RetryRejected(db, func() error { return identity.RecordUnlimitedKeyUsage(db, key.ID, actual, now) })
+		_ = dberr.RetryCompletion(db, func(q *gorm.DB) error { return identity.RecordUnlimitedKeyUsage(q, key.ID, actual, now) })
 		return
 	}
 	db, delta := r.DB.WithContext(ctx), actual.Sub(holdAmount)
-	_ = dberr.RetryRejected(db, func() error { return identity.AddKeyUsageSigned(db, key.ID, delta) })
+	_ = dberr.RetryCompletion(db, func(q *gorm.DB) error { return identity.AddKeyUsageSigned(q, key.ID, delta) })
 }
 
 func (r *Relay) prepareGroupRatio(ctx context.Context, view *routeSnapshot, key *identity.APIKey, inv *invocation.Invocation, model string) decimal.Decimal {

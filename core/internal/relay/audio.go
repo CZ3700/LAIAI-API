@@ -582,7 +582,7 @@ func (r *Relay) audioHold(c *gin.Context, key *identity.APIKey, model string, am
 // 注意：per-key 额度统计不在此处——调用方用 P0-3 的 reserve(cost)+quotaSettled 记账，避免双计。
 func (r *Relay) audioSettle(c *gin.Context, key *identity.APIKey, model string, hold *ledger.Hold, cost decimal.Decimal, reason string) {
 	_ = c
-	if err := dberr.RetryTransaction(r.DB, func(tx *gorm.DB) error {
+	if err := dberr.RetryCompletionTransaction(r.DB, func(tx *gorm.DB) error {
 		_, e := ledger.SettleHoldExact(tx, hold.ID, cost, "usage", model, reason)
 		return e
 	}); err != nil {

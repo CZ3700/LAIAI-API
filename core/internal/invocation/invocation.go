@@ -322,8 +322,8 @@ func (r *Recorder) worker(sh *recorderShard) {
 			}
 		}
 		// The worker drains at batchSz, so this is one atomic insert.
-		if err := dberr.RetryRejected(r.db, func() error {
-			return r.db.CreateInBatches(batch, r.batchSz).Error
+		if err := dberr.RetryCompletion(r.db, func(db *gorm.DB) error {
+			return db.CreateInBatches(batch, r.batchSz).Error
 		}); err != nil {
 			total := r.dropped.Add(int64(len(batch)))
 			r.log.Error("log batch insert failed", "count", len(batch), "total_dropped", total)

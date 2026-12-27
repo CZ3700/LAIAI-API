@@ -2238,7 +2238,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	settleCtx, cancelSettle := context.WithTimeout(context.WithoutCancel(origReqCtx), 15*time.Second)
 	defer cancelSettle()
 	var overage = decimal.Zero
-	if err := dberr.RetryTransaction(r.DB.WithContext(settleCtx), func(tx *gorm.DB) error {
+	if err := dberr.RetryCompletionTransaction(r.DB.WithContext(settleCtx), func(tx *gorm.DB) error {
 		var err error
 		overage, err = ledger.SettleHoldExact(tx, hold.ID, actual, "usage", model, reason)
 		return err
@@ -2317,7 +2317,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 }
 
 func (r *Relay) release(holdID uint64) {
-	if err := dberr.RetryTransaction(r.DB, func(tx *gorm.DB) error {
+	if err := dberr.RetryCompletionTransaction(r.DB, func(tx *gorm.DB) error {
 		return ledger.Release(tx, holdID)
 	}); err != nil {
 		r.Log.Error("RELEASE FAILED — funds stuck in hold", "hold", holdID, "err", err)

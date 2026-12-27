@@ -55,7 +55,7 @@ func vendorServer(t *testing.T, db *gorm.DB, role string, vendors VendorIngress)
 	t.Cleanup(rec.Close)
 	engine, srv := NewWithServer(db, Options{
 		VendorIngress: vendors,
-		Role: role, AuthSecret: testSecret, AdminToken: []byte(testAdminToken),
+		Role:          role, AuthSecret: testSecret, AdminToken: []byte(testAdminToken),
 		Keyring: kr, AuthRateBurst: 100000, Mailer: &captureMailer{},
 		Recorder: rec, TaskService: svc, Log: log,
 	})
@@ -63,6 +63,11 @@ func vendorServer(t *testing.T, db *gorm.DB, role string, vendors VendorIngress)
 }
 
 func newMediaRig(t *testing.T, upstream string, rpm int) *mediaRig {
+	t.Helper()
+	return newMediaRigBeforeServe(t, upstream, rpm, nil)
+}
+
+func newMediaRigBeforeServe(t *testing.T, upstream string, rpm int, before func(*gorm.DB)) *mediaRig {
 	t.Helper()
 	dsn := createIsolatedPGSchema(t)
 	db, peer := openPGTestPool(t, dsn), openPGTestPool(t, dsn)
@@ -98,6 +103,9 @@ func newMediaRig(t *testing.T, upstream string, rpm int) *mediaRig {
 		t.Fatalf("not independent connections: %+v %+v", a, b)
 	}
 	mediaSQL(t, db, `INSERT INTO ext_settings(name,value) VALUES('email_verification_enabled','false') ON CONFLICT(name) DO UPDATE SET value=excluded.value`)
+	if before != nil {
+		before(db)
+	}
 	app := mediaServer(t, db, "all")
 	setupTaskEnv(t, app, db, upstream)
 	mediaSQL(t, db, "UPDATE channels SET max_concurrent_tasks=128")

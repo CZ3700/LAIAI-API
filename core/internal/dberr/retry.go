@@ -50,18 +50,22 @@ func retryRejected(ctx context.Context, write func() error, delay func(time.Dura
 }
 
 func knownRejection(err error) bool {
+	switch rejectionCode(err) {
+	case "53300", "57P03": // too many connections or server not ready
+		return true
+	case "40001", "40P01", "55P03": // serialization, deadlock, lock unavailable
+		return true
+	}
+	return false
+}
+
+func rejectionCode(err error) string {
 	// A connection reset, a lost commit response or a combined error is
 	// ambiguous. Do not infer a rollback from error text or one joined cause.
 	for ; err != nil; err = errors.Unwrap(err) {
 		if pg, ok := err.(*pgconn.PgError); ok && pg != nil {
-			switch pg.Code {
-			case "53300", "57P03": // too many connections or server not ready
-				return true
-			case "40001", "40P01", "55P03": // serialization, deadlock, lock unavailable
-				return true
-			}
-			return false
+			return pg.Code
 		}
 	}
-	return false
+	return ""
 }

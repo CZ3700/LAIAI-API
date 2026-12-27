@@ -19,6 +19,8 @@ from build import fingerprint, require
 
 FIXTURE = HERE / "capacity_test.go.txt"
 N = 3
+WINDOWS = (175, 700, 1400, 2200)
+KEY_MODES = ("single", "limited", "coalesced")
 
 
 def summarize(rows):
@@ -44,7 +46,26 @@ def summarize(rows):
     return dict(samples=N, complete=complete, active=sum(x["Active"] for x in rows))
 
 
-def capture(src, pg_bin, commit):
+def summarize_study(rows, mode):
+    require(mode in KEY_MODES and len(rows) == len(WINDOWS) * 2 * N, "incomplete study")
+    by_arm = {(ms, reserve): [] for ms in WINDOWS for reserve in (False, True)}
+    for row in rows:
+        require(set(row) == {"result", "key_mode", "hold_ms", "observed_ms", "open_limit", "reserve", "used", "busy"},
+                "study schema")
+        ms, on = row["hold_ms"], row["reserve"]
+        require(type(on) is bool and row["key_mode"] == mode and ms in WINDOWS and row["open_limit"] == 4,
+                "unexpected profile")
+        require(all(type(row[k]) is int and row[k] >= 0 for k in ("used", "busy", "hold_ms", "observed_ms", "open_limit"))
+                and row["observed_ms"] >= ms, "invalid duration or count")
+        require(row["used"] > 0 if on else row["used"] == row["busy"] == 0, "missing or unexpected reserve use")
+        by_arm[ms, on].append(row["result"])
+    groups = {str(ms): {"ordinary": summarize(by_arm[ms, False]), "reserved": summarize(by_arm[ms, True])}
+              for ms in WINDOWS}
+    return dict(key_mode=mode, samples=N * len(WINDOWS),
+                complete=sum(v["reserved"]["complete"] for v in groups.values()), windows=groups)
+
+
+def capture(src, pg_bin, commit, mode=None):
     with tempfile.TemporaryDirectory(prefix="pgr14-", dir="/tmp") as tmp, ExitStack() as stack:
         root = Path(tmp).resolve()
         dst = src / "core/internal/server/r14_capacity_test.go"
@@ -70,17 +91,20 @@ def capture(src, pg_bin, commit):
         spawn_pg(root, private, stack)
         params = urlencode(dict(host=str(root / "sock"), port=55432, sslmode="disable"))
         env = {**clean_env(root), "GIN_MODE": "release", "LAIAI_PG_TEST_DSN": "postgres://cutover@/postgres?" + params}
+        env["R14_CAPACITY_KEY_MODE"] = mode or ""
+        limit = 480 if mode else 150
         proc = subprocess.run(
             [*isolation(root, root, root), binary, "-test.v", f"-test.count={N}",
-             "-test.run=^TestR14CapacityBoundary$", "-test.timeout=150s"],
+             "-test.run=^TestR14CapacityBoundary$", f"-test.timeout={limit}s"],
             env=env, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            timeout=160,
+            timeout=limit + 10,
         )
         if proc.returncode or proc.stdout.count(b"--- PASS: TestR14CapacityBoundary (") != N:
             sites = re.findall(rb"[\w-]+\.go(?:\.txt)?:\d+", proc.stdout)
             raise RuntimeError(f"capacity fixture failure at {sites[-8:]}")
         rows = [json.loads(line) for line in re.findall(rb"R14_CAPACITY ([^\r\n]+)", proc.stdout)]
-        return dict(probe=digest(binary), rows=rows, checksum=fingerprint(rows), summary=summarize(rows))
+        summary = summarize_study(rows, mode) if mode else summarize(rows)
+        return dict(probe=digest(binary), rows=rows, checksum=fingerprint(rows), summary=summary)
 
 
 def main():
@@ -90,6 +114,7 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--diagnose", action="store_true", help="keep baseline evidence even when incomplete")
+    parser.add_argument("--reserve-study", choices=KEY_MODES, help="paired normal and reserved capacity windows")
     args = parser.parse_args()
     src = args.candidate.resolve()
     commit = revision(src, "candidate")
@@ -101,17 +126,18 @@ def main():
         require(run("go", "env", "GOVERSION") == "go1.26.10", "use Go 1.26.10")
         pg_bin = args.pg_bin.resolve()
         postgres = run(pg_bin / "postgres", "--version")
-        evidence = capture(src, pg_bin, commit)
+        evidence = capture(src, pg_bin, commit, args.reserve_study)
         write_json(args.out, dict(go="go1.26.10", postgres=postgres, commit=commit, inputs=inputs, evidence=evidence))
     data = json.loads(args.out.read_bytes())
     require(data["go"] == "go1.26.10" and data["commit"] == commit and data["inputs"] == inputs, "sources")
     evidence = data["evidence"]
     require(evidence["checksum"] == fingerprint(evidence["rows"]), "changed data")
-    summary = summarize(evidence["rows"])
+    summary = (summarize_study(evidence["rows"], args.reserve_study)
+               if args.reserve_study else summarize(evidence["rows"]))
     require(summary == evidence["summary"], "summary drift")
     print(json.dumps(summary, sort_keys=True))
     if not args.diagnose:
-        require(summary["complete"] == N, "settlement or telemetry incomplete")
+        require(summary["complete"] == summary["samples"], "settlement or telemetry incomplete")
 
 
 if __name__ == "__main__":

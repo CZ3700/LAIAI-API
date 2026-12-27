@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/laiai/laiai-next/core/internal/dberr"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 )
 
@@ -217,6 +218,9 @@ func (r *Relay) Metrics() map[string]any {
 			"unavailable":      r.metrics.rejected[1].Load(),
 			"other":            r.metrics.rejected[2].Load(),
 		},
+	}
+	if reserve := dberr.CompletionStats(r.DB); reserve.Enabled {
+		out["completion_reserve"] = reserve
 	}
 	if b := r.feedback.Load(); b != nil {
 		out["adaptive"] = map[string]any{"mode": b.mode, "shadow_compared": b.compared.Load(), "shadow_different": b.different.Load(), "plan_miss": b.stale.Load(), "chosen": b.chose.Load(), "dropped": b.dropped.Load()}

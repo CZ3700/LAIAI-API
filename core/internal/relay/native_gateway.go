@@ -146,7 +146,7 @@ func (r *Relay) serveNativeOperation(c *gin.Context, key *identity.APIKey, op *n
 	inv.CostUSD, inv.PromptTokens, inv.CachedTokens, inv.CompletionTokens, inv.FinishReason = actual, u.PromptTokens, u.Cached(), u.CompletionTokens, u.FinishReason
 	feeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	err = dberr.RetryTransaction(r.DB.WithContext(feeCtx), func(tx *gorm.DB) error {
+	err = dberr.RetryCompletionTransaction(r.DB.WithContext(feeCtx), func(tx *gorm.DB) error {
 		_, err := ledger.SettleHoldExact(tx, hold.ID, actual, "usage", op.model, op.name)
 		return err
 	})

@@ -497,7 +497,7 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 func (r *Relay) settleImageCharge(key *identity.APIKey, holdID uint64, reserved, actual decimal.Decimal, model, reason string) (decimal.Decimal, error) {
 	defer r.settleKeyQuota(context.Background(), key, reserved, actual)
 	overage := decimal.Zero
-	err := dberr.RetryTransaction(r.DB, func(tx *gorm.DB) error {
+	err := dberr.RetryCompletionTransaction(r.DB, func(tx *gorm.DB) error {
 		var err error
 		overage, err = ledger.SettleHoldExact(tx, holdID, actual, "usage", model, reason)
 		return err

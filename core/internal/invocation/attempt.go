@@ -125,8 +125,8 @@ func (r *Recorder) attemptWorker() {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		db := r.db.WithContext(ctx)
-		err := dberr.RetryRejected(db, func() error {
-			return db.Clauses(clause.OnConflict{DoNothing: true}).Create(&batch).Error
+		err := dberr.RetryCompletion(db, func(q *gorm.DB) error {
+			return q.Clauses(clause.OnConflict{DoNothing: true}).Create(&batch).Error
 		})
 		cancel()
 		if err != nil {

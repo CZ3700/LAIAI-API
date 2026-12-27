@@ -281,7 +281,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		billingDetail = pricing.FormatFallbackTokenDetail(inTokens, 0, 0, 0, 0, 0, 0, price.InputUSDPer1M, decimal.Zero, decimal.Zero, effDisc, srcLabel, holdAmount, actual, unit)
 	}
 	reason := fmt.Sprintf("rerank model=%s in=%d ×%s", req.Model, inTokens, groupRatio)
-	if err := dberr.RetryTransaction(r.DB, func(tx *gorm.DB) error {
+	if err := dberr.RetryCompletionTransaction(r.DB, func(tx *gorm.DB) error {
 		_, e := ledger.SettleHoldExact(tx, hold.ID, actual, "usage", req.Model, reason)
 		return e
 	}); err != nil {
