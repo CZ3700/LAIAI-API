@@ -20,10 +20,17 @@ const modResult = `{"id":"mod-1","model":"test-model","results":[{"flagged":fals
 
 func inventoryFixture(t *testing.T, base string, enabled bool) (*gin999, string) {
 	t.Helper()
-	app, db := setupRelayServer(t)
+	app, _ := setupRelayServer(t)
 	setupChannelAndPrice(t, app, base)
 	key, org := seedUserWithCredit(t, app, "inv@example.com", "30")
-	mediaSQL(t, db, `UPDATE model_prices SET per_call_usd=0.1`)
+	configureInventory(t, app, uint64(org), base, enabled)
+	return app, key
+}
+
+func configureInventory(t *testing.T, app *gin999, org uint64, base string, enabled bool) {
+	t.Helper()
+	db := app.srv.db
+	mediaSQL(t, db, `UPDATE model_prices SET per_call_usd=0.1 WHERE model='test-model'`)
 	mediaSQL(t, db, `UPDATE channels SET models='test-model,hidden-model' WHERE name='mock'`)
 	for _, model := range []string{"deepseek-search", "deepseek-fetch", "hidden-model"} {
 		mediaSQL(t, db, `INSERT INTO model_prices(model,input_usd_per_1m,output_usd_per_1m,per_call_usd) VALUES(?,0,0,0.1)`, model)
@@ -46,7 +53,6 @@ func inventoryFixture(t *testing.T, base string, enabled bool) (*gin999, string)
 			mediaSQL(t, db, `UPDATE channels SET config_json=? WHERE provider=?`, string(cfg), p)
 		}
 	}
-	return app, key
 }
 
 func TestE05Inventory(t *testing.T) {
