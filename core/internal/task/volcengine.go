@@ -379,10 +379,15 @@ func (volcengineTask) ParseSubmit(resp *http.Response) (string, error) {
 		return "", &UpstreamStatusError{StatusCode: resp.StatusCode}
 	}
 	var parsed struct {
-		ID string `json:"id"`
+		ID     string `json:"id"`
+		Error  any    `json:"error"`
+		Status string `json:"status"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil || strings.TrimSpace(parsed.ID) == "" {
 		return "", ErrMissingUpstreamTaskID
+	}
+	if parsed.Error != nil || strings.EqualFold(parsed.Status, "failed") || strings.EqualFold(parsed.Status, "cancelled") {
+		return "", errReceiptConflict
 	}
 	return strings.TrimSpace(parsed.ID), nil
 }

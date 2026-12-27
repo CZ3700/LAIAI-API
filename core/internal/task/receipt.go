@@ -3,8 +3,10 @@ package task
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -130,4 +132,90 @@ func readQueryReceipt(resp *http.Response, remote string) ([]byte, error) {
 		return nil, errRemoteConflict
 	}
 	return raw, nil
+}
+
+// An ambiguous creation must never be refunded or sent again because of
+// a contradictory header. Treat duplicate and unrecognized values as
+// unresolved, even if one of them would otherwise be a definitive answer.
+var errReceiptConflict = errors.New("task: inconsistent creation receipt")
+
+func consistentCreateHeader(resp *http.Response, err error) bool {
+	values := resp.Header.Values("X-Task-Accepted")
+	if len(values) == 0 {
+		return true
+	}
+	if len(values) != 1 {
+		return false
+	}
+	switch values[0] {
+	case "true":
+		return err == nil
+	case "false":
+		return err != nil
+	default:
+		return false
+	}
+}
+
+// A successful HTTP response with a negative header is never a failover
+// instruction. A provider may return a typed refusal within such an envelope,
+// but ambiguous IDs and statuses must then remain pending.
+func retryDeclined(resp *http.Response, err error) bool {
+	if _, rejected := errors.AsType[*UpstreamRejectedError](err); rejected || err == nil {
+		return false
+	}
+	return resp.StatusCode >= 400 && explicitlyDeclined(resp) && !errors.Is(err, errReceiptConflict) &&
+		!errors.Is(err, ErrMissingUpstreamTaskID) && !errors.Is(err, errRemoteConflict)
+}
+
+// Some adapters intentionally ignore 4xx bodies. Before allowing rejection
+// or replay check a bounded, duplicate-free copy for actual task evidence.
+// Do not confuse a provider's request tracing ID with a task identifier.
+func checkDeclineBody(resp *http.Response, ad Adaptor) (*http.Response, error) {
+	if resp.StatusCode < 400 || resp.StatusCode != 400 && resp.StatusCode != 422 && !explicitlyDeclined(resp) {
+		return resp, nil
+	}
+	const limit = 1 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || len(raw) > limit {
+		return nil, errReceiptConflict
+	}
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+		obj, err := decodeTaskObject(raw)
+		if err != nil || declineHasTask(obj, ad) {
+			return nil, errReceiptConflict
+		}
+	}
+	out := *resp
+	out.Body = io.NopCloser(bytes.NewReader(raw))
+	return &out, nil
+}
+
+func declineHasTask(obj map[string]any, ad Adaptor) bool {
+	if id, ok := checkReceiptID(obj, "", true); !ok || id != "" {
+		return true
+	}
+	if _, xai := ad.(xaiVideoTask); xai && obj["request_id"] != nil {
+		return true
+	}
+	if name, _ := obj["name"].(string); strings.HasPrefix(name, "operations/") || strings.Contains(name, "/operations/") {
+		return true
+	}
+	if obj["accepted"] == true {
+		return true
+	}
+	for _, path := range []string{"", "task", "output", "data", "properties"} {
+		fields := obj
+		if path != "" {
+			fields, _ = obj[path].(map[string]any)
+		}
+		for _, key := range []string{"status", "task_status", "state"} {
+			s, _ := fields[key].(string)
+			switch strings.ToUpper(strings.TrimSpace(s)) {
+			case "SUCCESS", "SUCCEEDED", "COMPLETE", "COMPLETED", "ACCEPTED", "SUBMITTED", "RUNNING", "PENDING", "QUEUED", "IN_PROGRESS", "PROCESSING", "NOT_START":
+				return true
+			}
+		}
+	}
+	return false
 }

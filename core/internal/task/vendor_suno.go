@@ -118,9 +118,9 @@ func (s *Service) HandleSunoSubmit(c *gin.Context) {
 		sunoSubmitError(c, err)
 		return
 	}
-	if t.Phase == phaseConfirming || t.Phase == phaseDispatching || t.Phase == phaseReserved {
+	if t.pendingReceipt() {
 		c.Header("Retry-After", "5")
-		c.JSON(202, gin.H{"code": "pending", "message": "awaiting confirmation", "data": t.TaskID, "phase": t.Phase})
+		c.JSON(202, taskToOfficialView(t).WithState(gin.H{"code": "pending", "message": "awaiting confirmation", "data": t.TaskID}))
 		return
 	}
 	c.JSON(200, gin.H{"code": "success", "message": t.nativeAck, "data": t.TaskID})
@@ -187,10 +187,10 @@ func (s *Service) sunoView(ctx context.Context, key *identity.APIKey, id string)
 	if t.FinishedAt != nil {
 		finished = t.FinishedAt.Unix()
 	}
-	return gin.H{
+	return taskToOfficialView(t).WithState(gin.H{
 		"created_at": t.SubmittedAt.Unix(), "updated_at": t.UpdatedAt.Unix(), "task_id": t.TaskID, "platform": "sunoapi",
 		"status": status, "fail_reason": reason, "submit_time": t.SubmittedAt.Unix(), "finish_time": finished, "progress": progress, "data": data,
-	}, nil
+	}), nil
 }
 
 func (s *Service) HandleSunoFetch(c *gin.Context) {

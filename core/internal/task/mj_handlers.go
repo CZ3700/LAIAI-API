@@ -141,11 +141,6 @@ func (s *Service) submitMJ(c *gin.Context, key *identity.APIKey, in SubmitInput)
 		switch t.Phase {
 		case phaseConfirming, phaseDispatching, phaseReserved:
 			description = "提交确认中"
-			if in.creativeVersion != "" {
-				c.Header("Retry-After", "5")
-				c.JSON(202, taskToOfficialView(t).WithState(gin.H{"code": 22, "description": description, "result": t.TaskID}))
-				return
-			}
 		case phaseCancelPending:
 			description = "取消确认中"
 		case phaseTerminal:
@@ -157,6 +152,11 @@ func (s *Service) submitMJ(c *gin.Context, key *identity.APIKey, in SubmitInput)
 			case StatusSucceeded:
 				description = "任务已完成"
 			}
+		}
+		if in.creativeVersion != "" && t.pendingReceipt() {
+			c.Header("Retry-After", "5")
+			c.JSON(202, taskToOfficialView(t).WithState(gin.H{"code": 22, "description": description, "result": t.TaskID}))
+			return
 		}
 		c.JSON(http.StatusOK, taskToOfficialView(t).WithState(gin.H{"code": 1, "description": description, "result": t.TaskID}))
 	}

@@ -855,7 +855,7 @@ func (s *Service) submitCascadeStage2(ctx context.Context, t *Task, meta *taskRe
 		switch {
 		case errors.As(err, &rejection):
 			s.rejectLegacyEnhancement(t, cm.S2DispatchID, false)
-		case resp.Header.Get("X-Task-Accepted") == "false":
+		case retryDeclined(resp, err):
 			s.rejectLegacyEnhancement(t, cm.S2DispatchID, true)
 		}
 		return

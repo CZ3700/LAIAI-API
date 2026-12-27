@@ -46,6 +46,9 @@ func parseMJUpload(resp *http.Response, count int) (QueryResult, error) {
 
 func (s *Service) finishMJUpload(slot *dispatchSlot, t *Task, resp *http.Response, count int) (*Task, error) {
 	result, err := parseMJUpload(resp, count)
+	if !consistentCreateHeader(resp, err) {
+		err = errReceiptConflict
+	}
 	t.run.observation.closeReceipt(resp)
 	slot.outcome(resp, err)
 	if rejected, ok := errors.AsType[*UpstreamRejectedError](err); ok {

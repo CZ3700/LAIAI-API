@@ -83,9 +83,12 @@ const (
 // mjSubmitResp：mjproxy 提交响应。
 type mjSubmitResp struct {
 	mjQueryIdentity
+	FailReason string `json:"failReason"`
+	Failure    string `json:"fail_reason"`
 	Status     string `json:"status"`
 	Properties struct {
-		Status string `json:"status"`
+		Status     string `json:"status"`
+		FailReason string `json:"failReason"`
 	} `json:"properties"`
 	Code        int             `json:"code"`
 	Description string          `json:"description"`
@@ -93,6 +96,9 @@ type mjSubmitResp struct {
 }
 
 func (r *mjSubmitResp) consistentStatus() bool {
+	if (r.Code == 1 || r.Code == 21 || r.Code == 22) && (r.FailReason != "" || r.Failure != "" || r.Properties.FailReason != "") {
+		return false
+	}
 	for _, status := range []string{r.Status, r.Properties.Status} {
 		switch strings.ToUpper(strings.TrimSpace(status)) {
 		case "":
@@ -223,6 +229,8 @@ type mjFetchResp struct {
 	Buttons    []mjButton    `json:"buttons"`
 	FailReason string        `json:"failReason"`
 	Properties struct {
+		Status      string `json:"status"`
+		FailReason  string `json:"failReason"`
 		FinalPrompt string `json:"finalPrompt"`
 	} `json:"properties"`
 }
@@ -246,9 +254,12 @@ func (midjourneyTask) ParseQueryFor(resp *http.Response, remote string) (QueryRe
 	if _, _, ok := r.resolve(remote); !ok {
 		return QueryResult{}, errRemoteConflict
 	}
+	if nested := strings.TrimSpace(r.Properties.Status); nested != "" && !strings.EqualFold(nested, r.Status) {
+		return QueryResult{}, errRemoteConflict
+	}
 	switch r.Status {
 	case "SUCCESS":
-		if r.FailReason != "" {
+		if r.FailReason != "" || r.Properties.FailReason != "" {
 			return QueryResult{}, errRemoteConflict
 		}
 		if len(r.VideoURLs) > 0 || r.VideoURL != "" {
@@ -275,8 +286,12 @@ func (midjourneyTask) ParseQueryFor(resp *http.Response, remote string) (QueryRe
 		}
 		return result, nil
 	case "FAILURE", "CANCEL":
-		return QueryResult{Status: StatusFailed, FailReason: clipReason(r.FailReason, 300)}, nil
-	default: // NOT_START/SUBMITTED/MODAL/IN_PROGRESS/空——继续轮询
+		return QueryResult{Status: StatusFailed, ProviderCancelled: r.Status == "CANCEL", FailReason: clipReason(r.FailReason, 300)}, nil
+	case "NOT_START", "SUBMITTED", "MODAL", "IN_PROGRESS", "":
 		return QueryResult{Status: StatusRunning}, nil
+	default:
+		var out QueryResult
+		out.unknown(r.Status)
+		return out, nil
 	}
 }

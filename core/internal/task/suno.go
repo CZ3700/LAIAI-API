@@ -105,17 +105,21 @@ func (a sunoTask) ParseSubmit(resp *http.Response) (string, error) {
 	}
 	var parsed struct {
 		sunoTaskIdentity
-		Code    string `json:"code"`
-		Message string `json:"message"`
-		Data    string `json:"data"` // 提交 data = 裸 task id 字符串
+		Status      string `json:"status"`
+		FailReason  string `json:"fail_reason"`
+		CamelReason string `json:"failReason"`
+		Code        string `json:"code"`
+		Message     string `json:"message"`
+		Data        string `json:"data"` // 提交 data = 裸 task id 字符串
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return "", fmt.Errorf("suno: submit parse: %w", err)
 	}
 	// 仅参数/内容类判客户端短路 failover；聚合上游侧故障走换渠道（对抗 review 修）。
 	observed, consistent := parsed.resolve(parsed.Data)
+	status := sunoNormalizeStatus(parsed.Status)
 	if parsed.Code != "success" {
-		if !consistent || observed != "" {
+		if !consistent || observed != "" || parsed.Status != "" && status != StatusFailed {
 			return "", ErrMissingUpstreamTaskID
 		}
 		if parsed.Code != "" && submitErrorIsClientFault(parsed.Code+" "+parsed.Message) {
@@ -123,7 +127,8 @@ func (a sunoTask) ParseSubmit(resp *http.Response) (string, error) {
 		}
 		return "", fmt.Errorf("suno: submit failed upstream (code=%s)", parsed.Code)
 	}
-	if !successStatus || !validRemoteID(parsed.Data) || !consistent {
+	if !successStatus || !validRemoteID(parsed.Data) || !consistent || status == StatusFailed ||
+		parsed.FailReason != "" || parsed.CamelReason != "" || parsed.Status != "" && status == "" {
 		return "", ErrMissingUpstreamTaskID
 	}
 	if a.ack != nil && (parsed.Message == "ok" || parsed.Message == "success" || parsed.Message == "提交成功") {
@@ -155,21 +160,24 @@ func sunoNormalizeStatus(s string) string {
 		return StatusRunning
 	case "success", "complete":
 		return StatusSucceeded
-	case "failure", "failed", "error":
+	case "failure", "failed", "error", "cancel", "cancelled", "canceled":
 		return StatusFailed
 	default:
-		return StatusRunning // 未知/空态兜底，绝不误杀
+		return ""
 	}
 }
 
 type sunoClip struct {
 	sunoTaskRefs
-	Title    string          `json:"title"`
-	Text     string          `json:"text"`
-	ID       json.RawMessage `json:"id"`
-	ImageURL string          `json:"image_url"`
-	CoverURL string          `json:"cover_url"`
-	AudioURL string          `json:"audio_url"`
+	Status      string          `json:"status"`
+	FailReason  string          `json:"fail_reason"`
+	CamelReason string          `json:"failReason"`
+	Title       string          `json:"title"`
+	Text        string          `json:"text"`
+	ID          json.RawMessage `json:"id"`
+	ImageURL    string          `json:"image_url"`
+	CoverURL    string          `json:"cover_url"`
+	AudioURL    string          `json:"audio_url"`
 }
 
 type sunoClips []sunoClip
@@ -292,7 +300,10 @@ func (sunoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, 
 		return QueryResult{}, errRemoteConflict
 	}
 	for _, clip := range item.Data {
-		if !clip.matches(id) {
+		// A top-level success must not expose or charge a failed, partial
+		// or still-processing clip. Clip IDs are distinct from task IDs.
+		if !clip.matches(id) || sunoNormalizeStatus(item.Status) == StatusSucceeded &&
+			(clip.FailReason != "" || clip.CamelReason != "" || clip.Status != "" && sunoNormalizeStatus(clip.Status) != StatusSucceeded) {
 			return QueryResult{}, errRemoteConflict
 		}
 	}
@@ -306,6 +317,13 @@ func (sunoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, 
 		return out, nil
 	}
 	out.Status = sunoNormalizeStatus(item.Status)
+	if out.Status == "" {
+		if strings.TrimSpace(item.Status) == "" {
+			out.Status = StatusRunning
+		} else {
+			out.unknown(item.Status)
+		}
+	}
 	if out.Status == StatusSucceeded {
 		seen := make(itemIDs, len(item.Data))
 		primary := make([]int, len(item.Data))

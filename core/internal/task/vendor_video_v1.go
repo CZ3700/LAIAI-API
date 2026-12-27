@@ -353,9 +353,18 @@ func videoV1ParameterError(resp *http.Response, raw []byte) error {
 	return &UpstreamRejectedError{StatusCode: resp.StatusCode, Message: "invalid video parameters"}
 }
 
+func (t *Task) pendingReceipt() bool {
+	switch t.Phase {
+	case phaseConfirming, phaseReserved, phaseDispatching, phaseCancelPending:
+		return true
+	default:
+		return false
+	}
+}
+
 func writeVendorReceipt(c *gin.Context, t *Task, body gin.H) {
-	if t.Phase == phaseConfirming && relay.VendorFamily(c.Request.Context()) != "" {
-		body["phase"], body["reason_code"] = phaseConfirming, t.ReasonCode
+	if t.pendingReceipt() && relay.VendorFamily(c.Request.Context()) != "" {
+		body["phase"], body["reason_code"] = t.Phase, t.ReasonCode
 		c.Header("Retry-After", "5")
 		c.JSON(http.StatusAccepted, body)
 		return

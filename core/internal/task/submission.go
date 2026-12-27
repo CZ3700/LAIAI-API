@@ -920,7 +920,7 @@ func (s *Service) dispatchCreate(ctx context.Context, t *Task, ch *relay.Channel
 		}
 		// A trusted parameter rejection is terminal. Only an explicit
 		// negative acknowledgement permits failover after a POST.
-		if explicitlyDeclined(resp) {
+		if retryDeclined(resp, err) {
 			if err := s.rejectedAttempt(t); err != nil {
 				return nil, errUnavailable, false
 			}
@@ -940,7 +940,14 @@ func (s *Service) dispatchCreate(ctx context.Context, t *Task, ch *relay.Channel
 // POST reused a previous creation. The wire header itself is never trusted.
 func parseCreateResponse(ad Adaptor, resp *http.Response) (string, bool, error) {
 	resp.Header.Del("X-Internal-MJ-Duplicate")
-	id, err := ad.ParseSubmit(resp)
+	checked, err := checkDeclineBody(resp, ad)
+	if err != nil {
+		return "", false, err
+	}
+	id, err := ad.ParseSubmit(checked)
+	if !consistentCreateHeader(resp, err) || err != nil && id != "" {
+		return "", false, errReceiptConflict
+	}
 	if err == nil && !validRemoteID(id) {
 		err = ErrMissingUpstreamTaskID
 	}

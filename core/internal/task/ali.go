@@ -256,10 +256,16 @@ func (aliTask) ParseSubmit(resp *http.Response) (string, error) {
 	// 成功判别：顶层 code 为空串（非空即请求级错误）。仅参数/内容类判客户端短路 failover；
 	// Throttling/InvalidApiKey/Quota 等渠道侧故障走换渠道（对抗 review 修）。
 	if parsed.Code != "" {
+		if parsed.Output.TaskID != "" || parsed.Output.TaskStatus != "" {
+			return "", errReceiptConflict
+		}
 		if submitErrorIsClientFault(parsed.Code + " " + parsed.Message) {
 			return "", rejection(parsed.Message)
 		}
 		return "", fmt.Errorf("ali: submit failed upstream (code=%s)", parsed.Code)
+	}
+	if parsed.Output.Code != "" || parsed.Output.TaskStatus == "FAILED" || parsed.Output.TaskStatus == "CANCELED" {
+		return "", errReceiptConflict
 	}
 	if !relay.ValidDashScopeID(parsed.Output.TaskID) {
 		return "", fmt.Errorf("ali: submit response missing task id")

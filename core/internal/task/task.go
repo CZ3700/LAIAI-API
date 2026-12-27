@@ -829,7 +829,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		if errors.As(err, &rej) {
 			return nil, s.rejectSubmit(t, upstreamID, rej)
 		}
-		if explicitlyDeclined(resp) {
+		if retryDeclined(resp, err) {
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			lastErr = err
 			if ext, ok := ad.(*extensionTask); ok && ext.retryAfter > 0 {
