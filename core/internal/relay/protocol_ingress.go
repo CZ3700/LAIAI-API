@@ -221,6 +221,9 @@ func (p *chatPayload) build(ctx context.Context, ch *Channel, fwd *forward.Resol
 		if fwd != nil {
 			ad = adapterForTarget(fwd.TargetType, ch)
 		}
+		if field := e.cloudMissing(ch, stringValue(req["model"]), ad); field != "" {
+			return nil, nil, unavailableFeature(field)
+		}
 		level := e.decisions[endpointOf(ch)].level
 		if e.operation == ModeChat {
 			if _, native := ad.(openaiAdapter); !native {

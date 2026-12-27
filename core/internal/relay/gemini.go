@@ -63,6 +63,12 @@ func geminiRequestBody(req map[string]any) (map[string]any, error) {
 
 	// generationConfig
 	gen := map[string]any{}
+	if n, ok := toInt(req["n"]); ok && n > 1 {
+		gen["candidateCount"] = n
+	}
+	if stops := bedrockStopSequences(req["stop"]); len(stops) > 0 {
+		gen["stopSequences"] = stops
+	}
 	if mt := requestedMaxOutput(req); mt > 0 { // 同识别 max_tokens 与 max_completion_tokens（与 anthropic 口径一致）
 		gen["maxOutputTokens"] = float64(mt)
 	}
@@ -100,76 +106,13 @@ func geminiRequestBody(req map[string]any) (map[string]any, error) {
 		out["generationConfig"] = gen
 	}
 
-	// messages → contents/parts；system 提升为 systemInstruction
-	var systemParts []string
-	var contents []map[string]any
-	if rawMsgs, ok := req["messages"].([]any); ok {
-		for _, rm := range rawMsgs {
-			m, ok := rm.(map[string]any)
-			if !ok {
-				continue
-			}
-			role, _ := m["role"].(string)
-			switch role {
-			case "system":
-				if s, ok := m["content"].(string); ok {
-					systemParts = append(systemParts, s)
-				}
-			case "assistant":
-				parts := geminiContentParts(m["content"]) // string 或多模态历史 → text/inlineData 部件
-				if tcs, ok := m["tool_calls"].([]any); ok {
-					for _, rtc := range tcs {
-						tc, _ := rtc.(map[string]any)
-						if tc == nil {
-							continue
-						}
-						fn, _ := tc["function"].(map[string]any)
-						if fn == nil {
-							continue
-						}
-						var args any = map[string]any{}
-						if s, ok := fn["arguments"].(string); ok && s != "" {
-							_ = json.Unmarshal([]byte(s), &args)
-						}
-						parts = append(parts, map[string]any{
-							"functionCall": map[string]any{"name": fn["name"], "args": args},
-						})
-					}
-				}
-				if len(parts) > 0 {
-					contents = append(contents, map[string]any{"role": "model", "parts": parts})
-				}
-			case "tool":
-				// functionResponse 需要函数名；OpenAI tool 消息可带 name，缺失时退化为文本部件
-				name, _ := m["name"].(string)
-				if name == "" {
-					if s, ok := m["content"].(string); ok {
-						contents = append(contents, map[string]any{"role": "user",
-							"parts": []map[string]any{{"text": "[tool result] " + s}}})
-					}
-					continue
-				}
-				contents = append(contents, map[string]any{"role": "user",
-					"parts": []map[string]any{{"functionResponse": map[string]any{
-						"name": name, "response": map[string]any{"content": m["content"]},
-					}}}})
-			default: // user
-				// string 或多模态数组（text/image_url 的 data:URI→inlineData；远程 http 图 Gemini 原生
-				// 不收 → 跳过、走兼容渠道）。assistant 历史复用同一 geminiContentParts，转换对称。
-				if parts := geminiContentParts(m["content"]); len(parts) > 0 {
-					contents = append(contents, map[string]any{"role": "user", "parts": parts})
-				}
-			}
-		}
-	}
-	if len(contents) == 0 {
-		return nil, fmt.Errorf("gemini: no user/assistant messages")
+	contents, system, err := googleHistory(req)
+	if err != nil {
+		return nil, err
 	}
 	out["contents"] = contents
-	if len(systemParts) > 0 {
-		out["systemInstruction"] = map[string]any{
-			"parts": []map[string]any{{"text": strings.Join(systemParts, "\n\n")}},
-		}
+	if len(system) > 0 {
+		out["systemInstruction"] = map[string]any{"parts": system}
 	}
 
 	// tools / tool_choice → functionDeclarations / functionCallingConfig（知识库 §5.3）
@@ -207,41 +150,6 @@ func geminiRequestBody(req map[string]any) (map[string]any, error) {
 	}
 
 	return out, nil
-}
-
-// geminiContentParts 把 OpenAI 消息 content（string 或多模态数组）统一转成 Gemini parts，供
-// user 与 assistant 分支复用（转换对称）：text → {text}；image_url 的 data:base64 URI → {inlineData}。
-// 远程 http(s) 图 Gemini 原生不收任意 URL（仅 GCS/File API），跳过——这类图走 OpenAI 兼容渠道透传。
-func geminiContentParts(content any) []map[string]any {
-	switch c := content.(type) {
-	case string:
-		if c == "" {
-			return nil
-		}
-		return []map[string]any{{"text": c}}
-	case []any:
-		var parts []map[string]any
-		for _, rp := range c {
-			p, ok := rp.(map[string]any)
-			if !ok {
-				continue
-			}
-			switch p["type"] {
-			case "text":
-				if s, ok := p["text"].(string); ok {
-					parts = append(parts, map[string]any{"text": s})
-				}
-			case "image_url":
-				iu, _ := p["image_url"].(map[string]any)
-				url, _ := iu["url"].(string)
-				if mime, data, ok := parseDataURI(url); ok {
-					parts = append(parts, map[string]any{"inlineData": map[string]any{"mimeType": mime, "data": data}})
-				}
-			}
-		}
-		return parts
-	}
-	return nil
 }
 
 // sanitizeGeminiSchema 深拷贝并递归剥离 Gemini responseSchema 不接受的 JSON-Schema 专有关键字。

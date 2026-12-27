@@ -12,8 +12,12 @@ import (
 // Keep dispatch-specific constraints separate from native validation. Native
 // endpoints may support blocks that cannot round-trip through a conversion.
 type conversionLimits struct {
-	bridge string
-	vendor string
+	externalImage       string
+	mixedAssistant      string
+	bedrockChecked      bool
+	bedrockIncompatible string
+	bridge              string
+	vendor              string
 }
 
 func (e *protocolEnvelope) noBridge(param string) {
@@ -72,9 +76,17 @@ func (e *protocolEnvelope) conversionMissing(ad adapter, level string) string {
 		return ""
 	}
 	switch ad.(type) {
+	case azureAdapter, volcengineChatAdapter:
+		if e.operation == ModeChat {
+			return ""
+		}
+		return e.limits.bridge
 	case openaiAdapter, openaiResponsesAdapter:
 		return e.limits.bridge
 	default:
+		if _, bedrock := ad.(bedrockAdapter); !bedrock && e.limits.mixedAssistant != "" {
+			return e.limits.mixedAssistant
+		}
 		if e.limits.vendor != "" {
 			return e.limits.vendor
 		}
@@ -271,6 +283,9 @@ func (e *protocolEnvelope) inspectChat(req map[string]any, raw []byte) *protocol
 					e.requireKnownFields(loc, part, "type", "image_url")
 					image, _ := part["image_url"].(map[string]any)
 					e.requireKnownFields(loc+".image_url", image, "url", "detail")
+					if _, _, inline := parseDataURI(stringValue(image["url"])); !inline {
+						e.limits.externalImage = loc + ".image_url.url"
+					}
 					if stringValue(image["url"]) == "" {
 						e.noBridge(loc + ".image_url.url")
 					}
@@ -322,7 +337,7 @@ func (e *protocolEnvelope) inspectChat(req map[string]any, raw []byte) *protocol
 				return invalidField(path + ".tool_calls")
 			}
 			if len(parts) > 0 || stringValue(msg["content"]) != "" {
-				e.noVendorBridge(path + ".content")
+				e.limits.mixedAssistant = path + ".content"
 			}
 			e.require("tools", path+".tool_calls")
 		}

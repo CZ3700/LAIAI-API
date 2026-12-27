@@ -449,6 +449,11 @@ func (r *Relay) protocolRoutes(s *routeSnapshot, key *identity.APIKey, model str
 			return
 		}
 		d := r.protocolDecisionFor(ch, model, key, e)
+		if d.level == levelNative || d.level == levelConverted {
+			if field := e.cloudMissing(ch, r.ResolveUpstreamModel(ch, model), adapterForChannel(ch)); field != "" {
+				d = protocolDecision{level: levelUnsupported, missing: field}
+			}
+		}
 		if d.level != levelNative && d.level != levelConverted {
 			if best.level == levelUnknown || best.level == levelUnsupported && best.missing == "operation" {
 				best = d

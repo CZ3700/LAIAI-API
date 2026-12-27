@@ -136,6 +136,19 @@ func (e *protocolEnvelope) inspectCache(req map[string]any) *protocolProblem {
 	return nil
 }
 
+func (e *protocolEnvelope) attachmentMissing(ad adapter, model string) string {
+	switch ad.(type) {
+	case vertexAdapter:
+		if vertexPublisher(model) != "google" {
+			return ""
+		}
+	case geminiAdapter, bedrockAdapter:
+	default:
+		return ""
+	}
+	return e.limits.externalImage
+}
+
 func (e *protocolEnvelope) cacheMissing(ad adapter, level string) string {
 	if e.cache.control != "" {
 		if e.policy.DisableCacheMapping {

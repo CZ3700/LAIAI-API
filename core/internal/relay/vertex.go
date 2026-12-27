@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -63,17 +64,29 @@ func vertexClaudeFromCtx(c *gin.Context) bool {
 
 func (vertexAdapter) buildRequest(ctx context.Context, ch *Channel, credential string, req map[string]any, stream bool) (*http.Request, error) {
 	model, _ := req["model"].(string)
-	if model == "" {
-		return nil, fmt.Errorf("vertex: 缺 model")
+	if vertexPublisher(model) == "" {
+		return nil, unavailableFeature("model")
 	}
 	region, sa, err := parseVertexCred(credential)
 	if err != nil {
 		return nil, err
 	}
 
+	if !cloudLocation.MatchString(region) || !cloudProject.MatchString(sa.ProjectID) {
+		return nil, unavailableFeature("deployment")
+	}
 	base := strings.TrimRight(ch.BaseURL, "/")
+	if base != "" {
+		origin, parseErr := url.Parse(base)
+		if parseErr != nil || origin.Host == "" || origin.Scheme != "http" && origin.Scheme != "https" || origin.User != nil || origin.RawQuery != "" || origin.Fragment != "" {
+			return nil, unavailableFeature("deployment")
+		}
+	}
 	if base == "" {
 		base = "https://" + region + "-aiplatform.googleapis.com"
+		if region == "global" {
+			base = "https://aiplatform.googleapis.com"
+		}
 	}
 
 	var out map[string]any

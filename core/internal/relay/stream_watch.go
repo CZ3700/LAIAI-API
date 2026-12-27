@@ -30,7 +30,20 @@ func consumeFrame(ev protocolEvent, consume eventConsumer) (eventKind, error) {
 	return eventCompleted, nil
 }
 
-func pumpProtocol(ctx context.Context, body io.Reader, w gin.ResponseWriter, consume eventConsumer) (result error) {
+type protocolFrameReader interface {
+	next() (protocolEvent, error)
+}
+
+func pumpProtocol(ctx context.Context, body io.Reader, w gin.ResponseWriter, consume eventConsumer) error {
+	d := eventDecoder{br: acquireSSEReader4K(body)}
+	defer releaseSSEReader4K(d.br)
+	defer d.release()
+	return pumpFrames(ctx, body, w, &d, consume)
+}
+
+// Text and binary protocols share a single cancellation, deadline and
+// backpressure contract. Only the physical frame boundary differs.
+func pumpFrames(ctx context.Context, body io.Reader, w gin.ResponseWriter, d protocolFrameReader, consume eventConsumer) (result error) {
 	// The HTTP transport can report cancellation before our timer is
 	// scheduled. Preserve the same typed terminal on either wake-up.
 	defer func() {
@@ -46,12 +59,9 @@ func pumpProtocol(ctx context.Context, body io.Reader, w gin.ResponseWriter, con
 	if cfg.origClientCtx == nil {
 		cfg.origClientCtx = ctx
 	}
-	d := eventDecoder{br: acquireSSEReader4K(body)}
-	defer releaseSSEReader4K(d.br)
-	defer d.release()
 	closer, interruptible := body.(io.Closer)
 	if !interruptible || cfg.hbWriter == nil {
-		return pumpSynchronous(ctx, cfg, &d, closer, consume)
+		return pumpSynchronous(ctx, cfg, d, closer, consume)
 	}
 
 	// One interruptible reader, one network writer. The unbuffered handoff
@@ -191,7 +201,7 @@ func progressWindow(cfg streamRuntimeCfg, first bool) time.Duration {
 
 // In-memory fixtures and the no-heartbeat path need no reader goroutine.
 // A cancellable network source is closed to unblock Read, never the writer.
-func pumpSynchronous(ctx context.Context, cfg streamRuntimeCfg, d *eventDecoder, closer io.Closer, consume eventConsumer) error {
+func pumpSynchronous(ctx context.Context, cfg streamRuntimeCfg, d protocolFrameReader, closer io.Closer, consume eventConsumer) error {
 	start := time.Now()
 	first := cfg.firstProgress > 0
 	last := start

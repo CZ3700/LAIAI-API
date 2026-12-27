@@ -140,8 +140,12 @@ func formatModeSpec(format string, ch *Channel, mode RelayMode, upModel string) 
 		return upstreamSpec{}, modeUnsupportedErr(mode)
 	case "azure":
 		if seg, ok := azureModePaths[mode]; ok {
+			endpoint, err := ch.cloudTarget().azureEndpoint(base, upModel, seg)
+			if err != nil {
+				return upstreamSpec{}, err
+			}
 			return upstreamSpec{
-				URL:        base + "/openai/deployments/" + upModel + "/" + seg + "?api-version=" + AzureAPIVersion,
+				URL:        endpoint,
 				AuthHeader: "api-key",
 			}, nil
 		}

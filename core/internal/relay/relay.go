@@ -974,6 +974,7 @@ func (p *chatPayload) release() {
 	p.req = nil
 	if p.protocol != nil {
 		p.protocol.blocks = nil
+		p.protocol.demand.body = nil
 		if p.protocol.vendor != nil {
 			p.protocol.vendor.input = nil
 		}

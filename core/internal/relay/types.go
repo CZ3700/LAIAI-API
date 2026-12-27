@@ -100,6 +100,7 @@ type headerOverrideOp struct {
 }
 
 type compiledChannel struct {
+	cloud                cloudTargetConfig
 	contextWindows       map[string]contextWindow
 	inheritCredentialIDs []uint64
 	mappingError         error
@@ -177,6 +178,7 @@ func (c *Channel) compile() {
 		}
 		var cfg map[string]any
 		if json.Unmarshal([]byte(rawCfg), &cfg) == nil && len(cfg) > 0 {
+			cc.cloud = parseCloudTarget(rawCfg, cfg)
 			cc.maxConcurrent = parseChannelIntOpt(cfg, "max_concurrent", "max_concurrent_streams", "concurrency_limit")
 			cc.streamMaxDuration = parseChannelDurationOpt(cfg, "stream_max_duration", "stream_max_duration_seconds")
 			cc.firstByteTimeout = parseChannelDurationOpt(cfg, "first_byte_timeout", "first_byte_timeout_seconds")

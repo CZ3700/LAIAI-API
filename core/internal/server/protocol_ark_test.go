@@ -10,6 +10,7 @@ import (
 )
 
 func TestP11Ark(t *testing.T) {
+	t.Run("chat", checkP11ArkChat)
 	srv, db := setupRelayServer(t)
 	var hits atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
