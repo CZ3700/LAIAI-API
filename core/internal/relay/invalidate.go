@@ -33,6 +33,14 @@ type invMsg struct {
 // applyInvalidate 只失效本进程缓存（订阅者收到消息时调，绝不再发布——防自激环）。
 func (r *Relay) applyInvalidate(kind, key string) {
 	r.routeState.retryAt.Store(0)
+	// In PG, a channel, grant or rule write can advance the permission
+	// epoch. Do not pair a newly loaded route with a cached older grant.
+	if r.revisioned() && r.keyAuth != nil {
+		switch kind {
+		case KindChannel, KindForwardRule, KindRatio, KindBillingRule:
+			r.keyAuth.invalidateAll()
+		}
+	}
 	switch kind {
 	case KindPrice:
 		r.routeSnap.invalidate()

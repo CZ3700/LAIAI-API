@@ -289,3 +289,32 @@ func (ch *Channel) RouteBilling(model string) (*pricing.ModelRuleBinding, *prici
 func (r *Relay) RoutePrice(ctx context.Context, model string) (*ModelPrice, error) {
 	return r.routePrice(ctx, model)
 }
+
+// CatalogModel is a detached projection. No caller receives a pointer to
+// a shared price or binding, and pricing and visibility cannot come from
+// different database replicas or different route revisions.
+type CatalogModel struct{ Provider, DisplayName string }
+
+func (r *Relay) PricedModelsForKey(ctx context.Context, key *identity.APIKey) (map[string]CatalogModel, error) {
+	s, err := r.requestRoute(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.checkViewAccess(ctx, key, s); err != nil {
+		return nil, err
+	}
+	visible := s.visibleModels(key)
+	out := make(map[string]CatalogModel, len(visible))
+	for name, provider := range visible {
+		b := s.catalog.bindings[name]
+		if b == nil && s.catalog.prices[name] == nil {
+			continue
+		}
+		m := CatalogModel{Provider: provider}
+		if b != nil {
+			m.DisplayName = strings.TrimSpace(b.DisplayName)
+		}
+		out[name] = m
+	}
+	return out, nil
+}

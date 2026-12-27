@@ -91,11 +91,52 @@ func (r *Relay) checkViewAccess(ctx context.Context, key *identity.APIKey, view 
 	if err != nil {
 		return ErrRouteUnavailable
 	}
-	if view == nil || key == nil || key.VerifiedAccessRevision != g.AccessRevision || view.accessRevision != g.AccessRevision || key.ExpiresAt != nil && !r.Now().Before(*key.ExpiresAt) {
-		r.requireGeneration(g)
-		if r.keyAuth != nil {
-			r.keyAuth.invalidateAll()
-		}
+	if view == nil || key == nil || key.ExpiresAt != nil && !r.Now().Before(*key.ExpiresAt) {
+		return ErrRouteRevoked
+	}
+	if key.VerifiedAccessRevision == g.AccessRevision && view.accessRevision == g.AccessRevision {
+		return nil
+	}
+	// Move new callers to the latest view before deciding whether THIS
+	// already-authorized request can finish on its original plan.
+	r.requireGeneration(g)
+	if r.keyAuth != nil {
+		r.keyAuth.invalidateAll()
+	}
+	return r.checkUnrelatedGrantChanges(ctx, key, view, g)
+}
+
+// On the cold path only, require a complete and bounded primary outbox
+// interval. A policy-only event keeps the previous access revision. Every
+// access event in the interval must identify a *different* key. Even if
+// the current key was later re-enabled it cannot reuse an old permit.
+func (r *Relay) checkUnrelatedGrantChanges(ctx context.Context, key *identity.APIKey, view *routeSnapshot, g routeGeneration) error {
+	const maxGrantEvents = 512
+	floor := min(key.VerifiedAccessRevision, view.accessRevision)
+	if floor == 0 || key.ID == 0 || max(key.VerifiedAccessRevision, view.accessRevision) > g.AccessRevision || g.AccessRevision-floor > maxGrantEvents {
+		return ErrRouteRevoked
+	}
+	var allowed bool
+	// Verify the head again in this statement. A later revocation between
+	// reading the watermark and checking the event interval must fail closed.
+	err := r.DB.WithContext(ctx).Raw(`SELECT EXISTS (
+   SELECT 1 FROM route_generation gen
+   JOIN api_keys k ON k.id=? AND k.org_id=?
+   JOIN organizations o ON o.id=k.org_id AND o.status=1
+   LEFT JOIN users u ON u.id=k.user_id AND u.status=1
+   LEFT JOIN org_members m ON m.org_id=k.org_id AND m.user_id=k.user_id
+   WHERE gen.singleton=1 AND gen.access_revision=? AND k.status=1
+     AND (k.expires_at IS NULL OR k.expires_at>?)
+     AND (k.user_id IS NULL OR (u.id IS NOT NULL AND m.id IS NOT NULL))
+     AND (SELECT count(*) FROM route_revisions ev
+          WHERE ev.revision>? AND ev.revision<=gen.access_revision
+            AND (ev.revision<>ev.access_revision OR
+              (ev.scope='api_keys' AND ev.changed_api_key_id<>k.id)))=?
+ )`, key.ID, key.OrgID, g.AccessRevision, r.Now(), floor, g.AccessRevision-floor).Scan(&allowed).Error
+	if err != nil {
+		return ErrRouteUnavailable
+	}
+	if !allowed {
 		return ErrRouteRevoked
 	}
 	return nil

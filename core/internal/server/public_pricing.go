@@ -205,52 +205,49 @@ func (s *Server) listPricedModels(c *gin.Context) {
 		reject(http.StatusForbidden, "ip not allowed")
 		return
 	}
-	if s.relay != nil && s.relay.CheckReader(ctx, key) != nil {
-		reject(http.StatusServiceUnavailable, "model catalog unavailable")
-		return
-	}
-	var prices []relay.ModelPrice
-	if err := s.readOnly().WithContext(ctx).Find(&prices).Error; err != nil {
-		reject(503, "model catalog unavailable")
-		return
-	}
-	priced := make(map[string]bool, len(prices))
-	for _, p := range prices {
-		priced[p.Model] = true
-	}
-	displayNames := make(map[string]string)
-	var bindings []pricing.ModelRuleBinding
-	if err := s.readOnly().WithContext(ctx).Where("is_active = 1").Find(&bindings).Error; err == nil {
-		for _, b := range bindings {
-			priced[b.Model] = true
-			if strings.TrimSpace(b.DisplayName) != "" {
-				displayNames[b.Model] = strings.TrimSpace(b.DisplayName)
-			}
-		}
-	}
-
 	type modelEntry struct {
 		ID      string
 		OwnedBy string
 	}
-	entries := make([]modelEntry, 0, len(priced))
-	seen := map[string]bool{}
+	var entries []modelEntry
+	displayNames := make(map[string]string)
 	if s.relay != nil {
-		visible, verr := s.relay.VisibleModelsForKey(key)
-		if verr != nil {
+		models, err := s.relay.PricedModelsForKey(ctx, key)
+		if err != nil {
 			reject(503, "model catalog unavailable")
 			return
 		}
-		for m, provider := range visible {
-			if seen[m] || !priced[m] || !key.AllowsModel(m) {
-				continue
+		entries = make([]modelEntry, 0, len(models))
+		for name, item := range models {
+			entries = append(entries, modelEntry{ID: name, OwnedBy: item.Provider})
+			if item.DisplayName != "" {
+				displayNames[name] = item.DisplayName
 			}
-			seen[m] = true
-			entries = append(entries, modelEntry{ID: m, OwnedBy: provider})
 		}
 	} else {
+		seen := map[string]bool{}
+		var prices []relay.ModelPrice
+		if err := s.db.WithContext(ctx).Find(&prices).Error; err != nil {
+			reject(503, "model catalog unavailable")
+			return
+		}
+		priced := make(map[string]bool, len(prices))
+		for _, p := range prices {
+			priced[p.Model] = true
+		}
+
+		var bindings []pricing.ModelRuleBinding
+		if err := s.db.WithContext(ctx).Where("is_active = 1").Find(&bindings).Error; err == nil {
+			for _, b := range bindings {
+				priced[b.Model] = true
+				if strings.TrimSpace(b.DisplayName) != "" {
+					displayNames[b.Model] = strings.TrimSpace(b.DisplayName)
+				}
+			}
+		}
+
 		var channels []relay.Channel
-		if err := s.readOnly().WithContext(ctx).
+		if err := s.db.WithContext(ctx).
 			Select("id,provider,models,model_mapping,status,owner_org_id").
 			Where("status = 1 AND (owner_org_id = 0 OR owner_org_id = ?)", key.OrgID).
 			Order("id").Find(&channels).Error; err != nil {
