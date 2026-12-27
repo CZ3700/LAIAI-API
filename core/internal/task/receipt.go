@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -38,6 +39,22 @@ func decodeTaskMap(raw []byte, exact bool) (map[string]any, error) {
 	return body, nil
 }
 
+// jsonFloat accepts JSON numbers only. Numeric strings are a separate
+// protocol feature and must not silently become valid billing parameters.
+func jsonFloat(v any) (float64, bool) {
+	if n, ok := v.(json.Number); ok {
+		f, err := n.Float64()
+		return f, err == nil
+	}
+	f, ok := v.(float64)
+	return f, ok
+}
+
+func jsonNumberIn(v any, allowed ...float64) bool {
+	f, ok := jsonFloat(v)
+	return ok && slices.Contains(allowed, f)
+}
+
 func decodeTaskValue(dec *json.Decoder, depth int, remaining *int) (any, bool) {
 	if depth > 64 {
 		return nil, false
@@ -54,8 +71,16 @@ func decodeTaskValue(dec *json.Decoder, depth int, remaining *int) (any, bool) {
 	}
 	if n, ok := tok.(json.Number); ok {
 		// Retain the existing rejection of numeric overflow on untyped input.
-		_, err := n.Float64()
-		return n, err == nil
+		f, err := n.Float64()
+		if err != nil {
+			return nil, false
+		}
+		// Legacy adapters see float64 for ordinary integer controls.
+		// Only use it if JSON will encode exactly the same digits.
+		if f > -(1<<53) && f < 1<<53 && n != "-0" && !strings.ContainsAny(n.String(), ".eE") {
+			return f, true
+		}
+		return n, true
 	}
 	switch tok {
 	case json.Delim('{'):

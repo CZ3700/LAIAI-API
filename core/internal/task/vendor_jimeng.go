@@ -89,7 +89,7 @@ func jimengInput(raw map[string]any) (SubmitInput, error) {
 		return in, unsupportedField("prompt")
 	}
 	if seed, present := raw["seed"]; present {
-		if v, ok := seed.(float64); !ok || v < -1 || v > 2147483647 || float64(int64(v)) != v {
+		if v, ok := jsonFloat(seed); !ok || v < -1 || v > 2147483647 || float64(int64(v)) != v {
 			return in, unsupportedField("seed")
 		}
 	}
@@ -129,7 +129,7 @@ func jimengInput(raw map[string]any) (SubmitInput, error) {
 	if strField(raw, "prompt") == "" && count == 0 {
 		return in, unsupportedField("prompt")
 	}
-	if f, ok := raw["frames"]; ok && f != float64(121) && f != float64(241) {
+	if f, ok := raw["frames"]; ok && !jsonNumberIn(f, 121, 241) {
 		return in, unsupportedField("frames")
 	}
 	params := maps.Clone(raw)
@@ -162,7 +162,7 @@ func planJimeng(in *SubmitInput, model string) error {
 		in.Params = map[string]any{}
 	}
 	in.Params["duration"] = float64(5)
-	if in.RawBody["frames"] == float64(241) {
+	if jsonNumberIn(in.RawBody["frames"], 241) {
 		if strings.HasSuffix(model, "_l20") {
 			return unsupportedField("frames")
 		}

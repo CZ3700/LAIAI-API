@@ -325,9 +325,7 @@ func mjNativeInput(action string, params map[string]any) (SubmitInput, bool) {
 		}
 	}
 	if idx, ok := params["index"]; ok {
-		switch idx {
-		case float64(1), float64(2), float64(3), float64(4):
-		default:
+		if !jsonNumberIn(idx, 1, 2, 3, 4) {
 			return in, false
 		}
 	}

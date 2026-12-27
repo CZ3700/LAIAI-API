@@ -244,17 +244,6 @@ func extractTaskVideoFeatures(content []any, params map[string]any, timeMult dec
 	return feat
 }
 
-// jsonFloat accepts JSON numbers only. Numeric strings are a separate
-// protocol feature and must not silently become valid billing parameters.
-func jsonFloat(v any) (float64, bool) {
-	if n, ok := v.(json.Number); ok {
-		f, err := n.Float64()
-		return f, err == nil
-	}
-	f, ok := v.(float64)
-	return f, ok
-}
-
 func anyFloat64(v any) (float64, bool) {
 	switch x := v.(type) {
 	case float64:
@@ -429,7 +418,7 @@ func buildTaskQueryRequest(ctx context.Context, ad Adaptor, ch *relay.Channel, f
 // ── Seedance / Volcengine Ark 原生视频任务入站端点（/api/v3/contents/generations/tasks） ──────
 
 func bindArkNativeCreate(c *gin.Context) (*createReq, error) {
-	all, err := readTaskJSONBody(c, true)
+	all, err := readJSONBodyMap(c)
 	if err != nil {
 		return nil, err
 	}

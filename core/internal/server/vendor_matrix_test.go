@@ -68,7 +68,9 @@ func TestE05VendorVideoMatrix(t *testing.T) {
 				case req.Method == "POST":
 					n := creates.Add(1)
 					var body map[string]any
-					if req.URL.Path != tc.endpoint || json.NewDecoder(req.Body).Decode(&body) != nil || body["fixture_extension"] != "keep" {
+					dec := json.NewDecoder(req.Body)
+					dec.UseNumber()
+					if req.URL.Path != tc.endpoint || dec.Decode(&body) != nil || body["fixture_extension"] != "keep" || body["fixture_id"] != json.Number("9007199254740993") {
 						t.Errorf("unexpected delivery %q, field=%v", req.URL.Path, body["fixture_extension"])
 					}
 					if reject.Load() {
@@ -93,7 +95,7 @@ func TestE05VendorVideoMatrix(t *testing.T) {
 			r := newMediaRig(t, up.URL, 200)
 			gates := VendorIngress{tc.family: true}
 			path := "/" + tc.family + tc.create
-			body := fmt.Sprintf(`{"model":"seedance-test",%s,"fixture_extension":"keep"}`, tc.native)
+			body := fmt.Sprintf(`{"model":"seedance-test",%s,"fixture_extension":"keep","fixture_id":9007199254740993}`, tc.native)
 			w, _ := mediaReq(r.app, "POST", path, r.key, body, nil)
 			if w.Code != 404 {
 				t.Fatalf("disabled alias was registered %d", w.Code)

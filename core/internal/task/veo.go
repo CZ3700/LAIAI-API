@@ -45,10 +45,10 @@ func veoResolutionRatio(model, resolution string) float64 {
 
 // veoSeconds：时长回退链 durationSeconds > duration(数字) > seconds(字符串) > 默认 8。
 func veoSeconds(params map[string]any) (float64, bool) {
-	if v, ok := params["durationSeconds"].(float64); ok && v > 0 {
+	if v, ok := jsonFloat(params["durationSeconds"]); ok && v > 0 {
 		return v, true
 	}
-	if v, ok := params["duration"].(float64); ok && v > 0 {
+	if v, ok := jsonFloat(params["duration"]); ok && v > 0 {
 		return v, true
 	}
 	if v, exists := params["seconds"]; exists {
@@ -57,9 +57,9 @@ func veoSeconds(params map[string]any) (float64, bool) {
 			if f, err := strconv.ParseFloat(s, 64); err == nil && f > 0 {
 				return f, true
 			}
-		case float64: // JSON number 8（对抗 review CONFIRMED：此前只收字符串→数字被判畸形上界多收）
-			if s > 0 {
-				return s, true
+		default: // JSON number 8（对抗 review CONFIRMED：此前只收字符串→数字被判畸形上界多收）
+			if f, ok := jsonFloat(s); ok && f > 0 {
+				return f, true
 			}
 		}
 		return 0, false // 畸形（含带单位的 "8s"）

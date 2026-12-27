@@ -264,11 +264,11 @@ func googleVideoParameters(body map[string]any) (map[string]any, bool) {
 	for field, value := range params {
 		switch field {
 		case "durationSeconds":
-			if value != float64(4) && value != float64(6) && value != float64(8) {
+			if !jsonNumberIn(value, 4, 6, 8) {
 				return nil, false
 			}
 		case "sampleCount":
-			if value != float64(1) {
+			if !jsonNumberIn(value, 1) {
 				return nil, false
 			}
 		case "resolution":
@@ -291,7 +291,7 @@ func googleVideoParameters(body map[string]any) (map[string]any, bool) {
 				return nil, false
 			}
 		case "seed":
-			seed, ok := value.(float64)
+			seed, ok := jsonFloat(value)
 			if !ok || seed < 0 || seed > math.MaxUint32 || math.Trunc(seed) != seed {
 				return nil, false
 			}

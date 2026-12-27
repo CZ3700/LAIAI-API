@@ -41,7 +41,7 @@ func (hailuoTask) EstimateOutputTokens(model string, content []any, params map[s
 		}
 	}
 	// duration=10 约为 6s 的 ~1.6×（MiniMax 计价近似）
-	if d, ok := params["duration"].(float64); ok && d >= 10 {
+	if d, ok := jsonFloat(params["duration"]); ok && d >= 10 {
 		units *= 1.6
 	}
 	return int64(units * 1_000_000)

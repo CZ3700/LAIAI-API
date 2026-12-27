@@ -30,12 +30,9 @@ func (viduTask) EstimateOutputTokens(model string, content []any, params map[str
 	// vidu credits 与 duration×resolution 相关；New API 无档表（靠模型名区分价）。保守上界：
 	// duration（默认 5s）线性 + 1080p 基准。未知/畸形 → 最高档。1 credit ≈ 5s/1080p 基准单位。
 	dur := 5.0
-	switch v := params["duration"].(type) {
-	case float64:
-		if v > 0 {
-			dur = v
-		}
-	case string:
+	if v, ok := jsonFloat(params["duration"]); ok && v > 0 {
+		dur = v
+	} else if _, isText := params["duration"].(string); isText {
 		return 40_000_000 // 畸形类型：最高档上界（40 credits，绝不低估）
 	}
 	resFactor := 1.0

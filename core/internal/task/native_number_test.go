@@ -41,3 +41,34 @@ func TestM01ExactNativeNumbers(t *testing.T) {
 		}
 	}
 }
+
+func TestM01TaskNumbersPreserveEstimates(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ad      Adaptor
+		example string
+	}{
+		{"vidu", viduTask{}, `{"duration":10.0,"resolution":"720p"}`},
+		{"hailuo", hailuoTask{}, `{"duration":1e1}`},
+		{"kling", klingTask{}, `{"duration":10.0,"mode":"pro"}`},
+		{"sora", soraTask{}, `{"seconds":12.0}`},
+		{"sora-duration", soraTask{}, `{"duration":8.0}`},
+		{"veo", veoTask{}, `{"durationSeconds":4.0}`},
+		{"veo-sora", veoTask{}, `{"seconds":4e0}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			legacy, err := decodeTaskObject([]byte(tc.example))
+			if err != nil {
+				t.Fatal(err)
+			}
+			exact, err := decodeTaskMap([]byte(tc.example), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			left, right := tc.ad.EstimateOutputTokens("model", nil, legacy), tc.ad.EstimateOutputTokens("model", nil, exact)
+			if left <= 0 || left != right {
+				t.Fatalf("before=%d after=%d", left, right)
+			}
+		})
+	}
+}

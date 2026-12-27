@@ -91,13 +91,13 @@ func vendorV1Input(path string, raw map[string]any) (SubmitInput, error) {
 		if raw["last_frame_image"] != nil && raw["first_frame_image"] == nil {
 			return in, unsupportedField("last_frame_image")
 		}
-		if d, ok := raw["duration"]; ok && d != float64(6) && d != float64(10) {
+		if d, ok := raw["duration"]; ok && !jsonNumberIn(d, 6, 10) {
 			return in, unsupportedField("duration")
 		}
 		if r := strField(raw, "resolution"); r != "" && !slices.Contains([]string{"512P", "720P", "768P", "1080P"}, r) {
 			return in, unsupportedField("resolution")
 		}
-		if raw["duration"] == float64(10) && (raw["resolution"] == "1080P" || raw["resolution"] == "720P") {
+		if jsonNumberIn(raw["duration"], 10) && (raw["resolution"] == "1080P" || raw["resolution"] == "720P") {
 			return in, unsupportedField("duration")
 		}
 	} else {
@@ -107,14 +107,14 @@ func vendorV1Input(path string, raw map[string]any) (SubmitInput, error) {
 		if path == "/v1/videos/image2video" && raw["image"] == nil {
 			return in, unsupportedField("image")
 		}
-		if d, ok := raw["duration"]; ok && d != "5" && d != "10" && d != float64(5) && d != float64(10) {
+		if d, ok := raw["duration"]; ok && d != "5" && d != "10" && !jsonNumberIn(d, 5, 10) {
 			return in, unsupportedField("duration")
 		}
 		if mode := strField(raw, "mode"); mode != "" && mode != "std" && mode != "pro" {
 			return in, unsupportedField("mode")
 		}
 		if x, ok := raw["cfg_scale"]; ok {
-			if n, ok := x.(float64); !ok || n < 0 || n > 1 {
+			if n, ok := jsonFloat(x); !ok || n < 0 || n > 1 {
 				return in, unsupportedField("cfg_scale")
 			}
 		}
@@ -161,7 +161,7 @@ func planHailuoV1(in *SubmitInput, model string) error {
 		if in.RawBody["resolution"] != nil && p["resolution"] != "720P" {
 			return unsupportedField("resolution")
 		}
-		if p["duration"] != float64(6) {
+		if !jsonNumberIn(p["duration"], 6) {
 			return unsupportedField("duration")
 		}
 		p["resolution"] = "720P"

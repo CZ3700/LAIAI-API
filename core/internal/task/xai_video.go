@@ -128,13 +128,12 @@ func xaiSeconds(v any, minSeconds, maxSeconds int) (int, bool) {
 			return 0, false
 		}
 		n = parsed
-	case float64:
-		if value < 1 || value > float64(maxSeconds) || float64(int(value)) != value {
+	default:
+		f, ok := jsonFloat(value)
+		if !ok || f < 1 || f > float64(maxSeconds) || float64(int(f)) != f {
 			return 0, false
 		}
-		n = int(value)
-	default:
-		return 0, false
+		n = int(f)
 	}
 	return n, n >= minSeconds && n <= maxSeconds
 }
@@ -245,11 +244,11 @@ func xaiReferences(action string, body map[string]any) (string, error) {
 		if !ok || len(frames) == 0 || len(frames) > 4 {
 			return "", unsupportedField("keyframes")
 		}
-		stop, _ := body["duration"].(float64)
+		stop, _ := jsonFloat(body["duration"])
 		last := float64(0)
 		for _, f := range frames {
 			frame, _ := f.(map[string]any)
-			timestamp, ok := frame["timestamp_s"].(float64)
+			timestamp, ok := jsonFloat(frame["timestamp_s"])
 			if !ok || len(frame) != 2 || timestamp <= last || timestamp >= stop || !xaiSource(frame["image"]) {
 				return "", unsupportedField("keyframes")
 			}
@@ -322,7 +321,7 @@ func planXAI(ctx context.Context, p mediaPolicy, in *SubmitInput, ch *relay.Chan
 			if len(images) > 7 {
 				return unsupportedField("reference_images")
 			}
-			if n, _ := in.RawBody["duration"].(float64); n > 10 {
+			if n, _ := jsonFloat(in.RawBody["duration"]); n > 10 {
 				return unsupportedField("duration")
 			}
 		}

@@ -88,10 +88,8 @@ func (s *Service) writeSubmitError(c *gin.Context, err error) {
 // Read the entire bounded body so trailing JSON, duplicate top-level keys
 // and a valid prefix followed by an oversized tail cannot pass admission.
 func readJSONBodyMap(c *gin.Context) (map[string]any, error) {
-	return readTaskJSONBody(c, false)
-}
-
-func readTaskJSONBody(c *gin.Context, exact bool) (map[string]any, error) {
+	// Keep extension numbers in their original decimal form across every
+	// JSON ingress. Only typed consumers may convert a pricing control.
 	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, relay.MaxRequestBodySize+1))
 	if err != nil {
 		return nil, err
@@ -99,7 +97,7 @@ func readTaskJSONBody(c *gin.Context, exact bool) (map[string]any, error) {
 	if len(raw) > relay.MaxRequestBodySize {
 		return nil, &http.MaxBytesError{Limit: relay.MaxRequestBodySize}
 	}
-	return decodeTaskMap(raw, exact)
+	return decodeTaskMap(raw, true)
 }
 
 func nativeBodyError(c *gin.Context, err error) {
@@ -494,7 +492,7 @@ func (s *Service) HandleDashScopeNativeCreate(c *gin.Context) {
 	if !ok {
 		return
 	}
-	all, err := readTaskJSONBody(c, true)
+	all, err := readJSONBodyMap(c)
 	if err != nil {
 		nativeBodyError(c, err)
 		return

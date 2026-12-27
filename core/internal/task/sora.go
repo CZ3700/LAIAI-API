@@ -49,14 +49,14 @@ func soraSeconds(params map[string]any) (float64, bool) {
 				return f, true
 			}
 			return 0, false // 畸形字符串
-		case float64:
-			if s > 0 {
-				return s, true
+		default:
+			if f, ok := jsonFloat(s); ok && f > 0 {
+				return f, true
 			}
 		}
 		return 0, false
 	}
-	if d, ok := params["duration"].(float64); ok && d > 0 {
+	if d, ok := jsonFloat(params["duration"]); ok && d > 0 {
 		return d, true
 	}
 	return 4, true // 上游默认 4s
@@ -93,7 +93,7 @@ func (soraTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential
 	payload["model"] = in.wireModel(ch) // 平台权威覆盖
 	if _, ok := payload["seconds"]; !ok {
 		if d, ok2 := payload["duration"]; ok2 { // duration(数字) → seconds(字符串) 方言换算
-			if f, ok3 := d.(float64); ok3 {
+			if f, ok3 := jsonFloat(d); ok3 {
 				payload["seconds"] = strconv.Itoa(int(f))
 				delete(payload, "duration")
 			}

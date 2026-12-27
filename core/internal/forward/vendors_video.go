@@ -1143,6 +1143,9 @@ func normalizeArkResolutionToken(raw string) string {
 
 func anyToFloat64(v any) (float64, bool) {
 	switch x := v.(type) {
+	case json.Number:
+		n, err := x.Float64()
+		return n, err == nil
 	case float64:
 		return x, true
 	case int:

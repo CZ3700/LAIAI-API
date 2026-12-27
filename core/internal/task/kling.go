@@ -109,9 +109,9 @@ func klingEstimateUnits(params map[string]any) float64 {
 		} else {
 			return maxUnits // 畸形：取最高档（A 类上界安全，绝不低估）
 		}
-	case float64:
-		if v > 0 {
-			dur = v
+	default:
+		if f, ok := jsonFloat(v); ok && f > 0 {
+			dur = f
 		}
 	}
 	// 基准放宽（对抗 review CONFIRMED：hold 须真上界，final_unit_deduction 无先验封顶）：
@@ -171,7 +171,7 @@ func klingSubmitBody(in SubmitInput) ([]byte, string) {
 	payload, action := klingSubmitFields(in)
 	if in.protocol.Native {
 		delete(payload, "model")
-		if v, ok := payload["duration"].(float64); ok {
+		if v, ok := jsonFloat(payload["duration"]); ok {
 			payload["duration"] = strconv.FormatFloat(v, 'f', -1, 64)
 		}
 	}
