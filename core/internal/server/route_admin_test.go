@@ -225,13 +225,28 @@ func TestR01AdminPricePatch(t *testing.T) {
 		upsertTestV1Model(t, f, map[string]any{"model_id": model, "output_usd_per_1m": "12.34"})
 		check(t, "12.34", "7")
 	})
-	t.Run("admin", func(t *testing.T) {
+	t.Run("admin snapshot", func(t *testing.T) {
 		seed(t)
-		w := adminDo(t, f, "POST", "/api/admin/model-prices", map[string]any{"model": model, "input_usd_per_1m": "2", "output_usd_per_1m": "3", "image_usd": "0"}, true)
+		w := adminDo(t, f, "POST", "/api/admin/model-prices", map[string]any{"model": model, "input_usd_per_1m": "2", "output_usd_per_1m": "3", "image_usd": "0", "per_call_usd": "8",
+			"cached_input_usd_per_1m": "1", "tts_usd_per_1k_chars": "2", "transcription_usd_per_call": "3", "audio_input_usd_per_1m": "4", "audio_output_usd_per_1m": "5"}, true)
 		if w.Code != 200 {
 			t.Fatal(w.Code)
 		}
 		check(t, "3", "0")
+		seed(t)
+		w = adminDo(t, f, "POST", "/api/admin/model-prices", map[string]any{"model": model, "input_usd_per_1m": "2", "output_usd_per_1m": "3"}, true)
+		if w.Code != 200 {
+			t.Fatal(w.Code)
+		}
+		var p relay.ModelPrice
+		if err := db.Where("model=?", model).Take(&p).Error; err != nil {
+			t.Fatal(err)
+		}
+		for _, amount := range []decimal.Decimal{p.CachedInputUSDPer1M, p.TTSPer1KChars, p.TranscriptionPerCall, p.AudioInputUSDPer1M, p.AudioOutputUSDPer1M, p.ImageUSD, p.PerCallUSD} {
+			if !amount.IsZero() {
+				t.Errorf("omitted legacy snapshot price retained %s", amount)
+			}
+		}
 	})
 }
 

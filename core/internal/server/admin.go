@@ -757,17 +757,19 @@ func (s *Server) adminDeleteChannel(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"deleted": id})
 }
 
+// The original admin form replaces a complete price sheet, including
+// omitted rates. Only the v1 model editor and imports submit partial rates.
 type priceReq struct {
 	Model                string `json:"model" binding:"required"`
 	InputUSDPer1M        string `json:"input_usd_per_1m" binding:"required"`
 	OutputUSDPer1M       string `json:"output_usd_per_1m" binding:"required"`
-	ImageUSD             *string `json:"image_usd"`                  // 每张图 USD；图像模型必填，其他模型省略
-	CachedInputUSDPer1M  *string `json:"cached_input_usd_per_1m"`    // 缓存命中输入价（0010，省略=按 input 全价）
-	PerCallUSD           *string `json:"per_call_usd"`               // 按次固定价（0027，gap P2-F）
-	TTSPer1KChars        *string `json:"tts_usd_per_1k_chars"`       // TTS 每千字符 USD（0027）
-	TranscriptionPerCall *string `json:"transcription_usd_per_call"` // 转录每次固定价 USD（0027）
-	AudioInputUSDPer1M   *string `json:"audio_input_usd_per_1m"`     // Realtime 音频输入价（0039）
-	AudioOutputUSDPer1M  *string `json:"audio_output_usd_per_1m"`    // Realtime 音频输出价（0039）
+	ImageUSD             string `json:"image_usd"`                  // 每张图 USD；图像模型必填，其他模型省略
+	CachedInputUSDPer1M  string `json:"cached_input_usd_per_1m"`    // 缓存命中输入价（0010，省略=按 input 全价）
+	PerCallUSD           string `json:"per_call_usd"`               // 按次固定价（0027，gap P2-F）
+	TTSPer1KChars        string `json:"tts_usd_per_1k_chars"`       // TTS 每千字符 USD（0027）
+	TranscriptionPerCall string `json:"transcription_usd_per_call"` // 转录每次固定价 USD（0027）
+	AudioInputUSDPer1M   string `json:"audio_input_usd_per_1m"`     // Realtime 音频输入价（0039）
+	AudioOutputUSDPer1M  string `json:"audio_output_usd_per_1m"`    // Realtime 音频输出价（0039）
 }
 
 // Some deployments require non-null token rates on INSERT. On conflict,
@@ -797,7 +799,7 @@ func (s *Server) adminUpsertPrice(c *gin.Context) {
 	columns := []string{"input_usd_per_1m", "output_usd_per_1m"}
 	for _, rate := range []struct {
 		column string
-		raw    *string
+		raw    string
 		dst    *decimal.Decimal
 	}{
 		{"image_usd", req.ImageUSD, &p.ImageUSD},
@@ -808,11 +810,8 @@ func (s *Server) adminUpsertPrice(c *gin.Context) {
 		{"audio_input_usd_per_1m", req.AudioInputUSDPer1M, &p.AudioInputUSDPer1M},
 		{"audio_output_usd_per_1m", req.AudioOutputUSDPer1M, &p.AudioOutputUSDPer1M},
 	} {
-		if rate.raw == nil {
-			continue
-		}
-		if *rate.raw != "" {
-			v, err := decimal.NewFromString(*rate.raw)
+		if rate.raw != "" {
+			v, err := decimal.NewFromString(rate.raw)
 			if err != nil || v.IsNegative() {
 				fail(c, http.StatusBadRequest, rate.column+" must be a non-negative decimal string")
 				return
