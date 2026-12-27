@@ -79,7 +79,7 @@ func (g *TaskGrant) Take() *Receipt {
 	}
 	g.candidate = nil
 	w := r.windows
-	if g.held == nil && w.takeLocalGrant(r.batchKey, w.clock()) {
+	if g.held == nil && w.takeLocalGrant(r.batchKey) {
 		g.held = r
 	}
 	if g.held == nil || w.clock().Unix()/60 != r.Window {

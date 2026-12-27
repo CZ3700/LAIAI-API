@@ -10,6 +10,44 @@ import (
 	"github.com/laiai/laiai-next/core/internal/testredis"
 )
 
+func TestR10LocalGrantAcrossBoundary(t *testing.T) {
+	// Step the clock forward after the caller samples the window, before
+	// it takes the grant mutex. Cover both the fast hit and a waiter.
+	for _, seconds := range []int64{1, 60} {
+		for _, waiting := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%ds/waiting=%v", seconds, waiting), func(t *testing.T) {
+				end := time.Unix(1_700_000_040, 0)
+				before := end.Add(-time.Nanosecond)
+				w := &Windows{Redis: testredis.Start(t), Policy: RatePolicy{LocalBatch: 3}, Now: func() time.Time { return before }}
+				limits := []Limit{{"org", 3, seconds}}
+				r, code := w.Reserve(t.Context(), "first", limits, 1, false)
+				if code != 0 {
+					t.Fatalf("setup %d", code)
+				}
+				at := before
+				w.Now = func() time.Time { v := at; at = end; return v }
+				if waiting {
+					release, held, _ := w.beginRefill(t.Context(), t.Context(), r, true)
+					if release != nil {
+						release()
+					}
+					if held {
+						t.Fatal("waiter granted a previous-window unit")
+					}
+				} else {
+					if _, code = w.Reserve(t.Context(), "second", limits, 1, false); code == 0 {
+						t.Fatal("fast path granted a previous-window unit")
+					}
+				}
+				// Neither route can consume or refill the fresh window.
+				if n, err := w.Redis.Exists(t.Context(), rateCounterKey("org", end.Unix()/seconds)).Result(); err != nil || n != 0 {
+					t.Fatalf("fresh window already charged %d %v", n, err)
+				}
+			})
+		}
+	}
+}
+
 func TestR10CreationRefillLastUnit(t *testing.T) {
 	now := time.Unix(1_700_000_040, 0)
 	w := &Windows{Redis: testredis.Start(t), Policy: RatePolicy{LocalBatch: 3}, Now: func() time.Time { return now }}

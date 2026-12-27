@@ -180,7 +180,7 @@ func (w *Windows) beginRefill(ctx, bounded context.Context, r *Receipt, allowLoc
 	case release == nil || bounded.Err() != nil || !r.expires.After(now):
 		status = http.StatusTooManyRequests
 	case allowLocal:
-		held = w.takeLocalGrant(r.batchKey, now)
+		held = w.takeLocalGrant(r.batchKey)
 	}
 	return
 }
@@ -262,7 +262,7 @@ func (w *Windows) Reserve(ctx context.Context, id string, limits []Limit, units 
 	}
 	if batch {
 		receipt.batchKey = grantScope(receipt.keys, limits)
-		if w.takeLocalGrant(receipt.batchKey, at) {
+		if w.takeLocalGrant(receipt.batchKey) {
 			return receipt, 0
 		}
 	}
@@ -343,9 +343,12 @@ func (w *Windows) reserveLocal(now time.Time, r *Receipt, limits []Limit, ttl ti
 	return r, 0
 }
 
-func (w *Windows) takeLocalGrant(k string, at time.Time) bool {
+func (w *Windows) takeLocalGrant(k string) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	// Waiting for the balance lock may straddle a second or a minute.
+	// The caller's timestamp selected a bucket; it cannot authorize use.
+	at := w.clock()
 	w.cleanup(at)
 	b := w.grants[k]
 	if b.n <= 0 || !b.until.After(at) {
@@ -361,6 +364,9 @@ func (w *Windows) giveLocalGrant(r *Receipt, n int64) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if !r.expires.After(w.clock()) {
+		return
+	}
 	if w.grants == nil {
 		w.grants = make(map[string]balance)
 	}
@@ -385,9 +391,7 @@ func (r *Receipt) Settle(ctx context.Context, actual int64, known bool) error {
 		}
 		w := r.windows
 		if r.batchKey != "" {
-			if r.expires.After(w.clock()) {
-				w.giveLocalGrant(r, r.units-actual)
-			}
+			w.giveLocalGrant(r, r.units-actual)
 			return
 		}
 		if w.Redis != nil {
