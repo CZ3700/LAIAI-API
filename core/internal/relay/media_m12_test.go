@@ -826,3 +826,55 @@ func TestM12NoImplicitSSETerminal(t *testing.T) {
 	}
 	g.checkCost(t, "0")
 }
+
+// Offline silence, two FLAC frames and five Opus packets. The prefixes
+// through the metadata are real streams stopped before the first sample.
+func TestM12ContainerDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		format   string
+		metadata int
+		encoded  string
+	}{
+		{"flac", 92, "ZkxhQwAAACIEgASAAAALAAAMA+gA8AAABQCjcUkvFsCUBQdDWQlgPv6IhAAALg0AAABMYXZmNjIuMTIuMTAxAQAAABUAAABlbmNvZGVyPUxhdmY2Mi4xMi4xMDH/+DUIAAMAAABqRP/4ZQgBf5oAAABgGw=="},
+		{"opus", 137, "T2dnUwACAAAAAAAAAADQ0KAcAAAAAMjpTg0BE09wdXNIZWFkAQE4AYA+AAAAAABPZ2dTAAAAAAAAAAAAANDQoBwBAAAAFCL6MQE+T3B1c1RhZ3MNAAAATGF2ZjYyLjEyLjEwMQEAAAAdAAAAZW5jb2Rlcj1MYXZjNjIuMjguMTAxIGxpYm9wdXNPZ2dTAAQ4EAAAAAAAANDQoBwCAAAAUhYiNgUDAwMDA7j//rj//rj//rj//rj//g=="},
+	} {
+		valid, err := base64.StdEncoding.DecodeString(tc.encoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		corrupt := bytes.Clone(valid)
+		corrupt[len(corrupt)-3] ^= 1
+		for _, v := range []struct {
+			name   string
+			body   []byte
+			status int
+		}{
+			{"complete", valid, 200},
+			{"metadata", valid[:tc.metadata], 502},
+			{"truncated", valid[:len(valid)-1], 502},
+			{"damaged", corrupt, 502},
+			{"junk", append(bytes.Clone(valid), 1), 502},
+		} {
+			t.Run(tc.format+"_"+v.name, func(t *testing.T) {
+				g := newMediaGateway(t, "openai", "fixture-tts", speechGrant(tc.format), func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", audioMIMEType(tc.format))
+					_, _ = w.Write(v.body)
+				})
+				in := fmt.Sprintf(`{"model":"alias","input":"hello","response_format":%q}`, tc.format)
+				resp := g.post(t, t.Context(), mediaSpeechPath, "application/json", []byte(in))
+				b, _ := io.ReadAll(resp.Body)
+				if resp.StatusCode != v.status {
+					t.Fatalf("status=%d, want %d", resp.StatusCode, v.status)
+				}
+				if v.status == 200 {
+					if !bytes.Equal(b, v.body) || resp.Trailer.Get(speechTrailer) != "complete" {
+						t.Fatal("complete media changed")
+					}
+					g.checkCost(t, "0.000075")
+				} else {
+					g.checkCost(t, "0")
+				}
+			})
+		}
+	}
+}
