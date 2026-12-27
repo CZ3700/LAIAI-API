@@ -31,12 +31,9 @@ func chatResponseParts(res *nativeResponse) ([]chatResponsePart, usage, error) {
 	u.FinishReason = "stop"
 	var parts []chatResponsePart
 	for out, raw := range res.Output {
-		var item responseItem
-		if json.Unmarshal(raw, &item) != nil {
-			return nil, usage{}, errStreamReadFail
-		}
-		if res.Status == "incomplete" && item.Status == "incomplete" {
-			item.Status = ""
+		item, err := res.terminalItem(raw)
+		if err != nil {
+			return nil, usage{}, err
 		}
 		switch item.Kind {
 		case "function_call":
@@ -328,13 +325,11 @@ func (s *responseChatStream) snapshot(ev *nativeEvent) error {
 		if outcome != nil && !errors.Is(outcome, errResponseIncomplete) {
 			return outcome
 		}
-		if status == "completed" {
-			if err := s.validateMessages(res.Output); err != nil {
-				return err
-			}
-			if err := s.validateOutput(res.Output); err != nil {
-				return err
-			}
+		if err := s.validateMessages(&res); err != nil {
+			return err
+		}
+		if err := s.validateOutput(res.Output); err != nil {
+			return err
 		}
 		matched := 0
 		for _, p := range parts {
