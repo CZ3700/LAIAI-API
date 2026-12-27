@@ -61,12 +61,20 @@ func (tx *rtLostReplyTx) Commit() error {
 }
 
 func TestM13CommitReply(t *testing.T) {
-	for _, rollback := range []bool{true, false} {
-		t.Run(fmt.Sprintf("rolled_back_%t", rollback), func(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		rollback, closeUpstream bool
+	}{
+		{"rolled_back_true", true, true},
+		{"rolled_back_false", false, true},
+		{"client_closes_first", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rollback := tc.rollback
 			var calls atomic.Int32
 			up := newMockRealtimeUpstream(t, func([]byte) (string, bool) {
 				calls.Add(1)
-				return strings.Replace(rtDoneFixture, `"usage"`, `"id":"private-receipt-1","status":"completed","usage"`, 1), true
+				return strings.Replace(rtDoneFixture, `"usage"`, `"id":"private-receipt-1","status":"completed","usage"`, 1), tc.closeUpstream
 			})
 			r := newMediaRig(t, up.URL, 20)
 			setupRealtimeChannel(t, r.app, up.URL, "gpt-realtime")
@@ -108,6 +116,9 @@ func TestM13CommitReply(t *testing.T) {
 				return
 			}
 			cost := decimal.RequireFromString("3.04")
+			if inv.StatusCode != http.StatusOK || turns[0].Delivery != "delivered" {
+				t.Errorf("settled turn response code=%d delivery=%q", inv.StatusCode, turns[0].Delivery)
+			}
 			if readErr != nil || !strings.Contains(string(msg), `"response.done"`) || inv.FinishReason != "completed" || turns[0].Terminal != "completed" || captured != 1 || !inv.CostUSD.Equal(cost) || !key.UsedAmount.Equal(cost) || !acc.PostedBalance.Equal(decimal.NewFromInt(5000).Sub(cost)) || strings.Contains(inv.ResponseContent, "pending_settlement") {
 				t.Errorf("committed response err=%v status=%s turn=%s cost=%s key=%s entries=%d", readErr, inv.FinishReason, turns[0].Terminal, inv.CostUSD, key.UsedAmount, captured)
 			}

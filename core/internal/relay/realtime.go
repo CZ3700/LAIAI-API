@@ -16,6 +16,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -620,6 +621,12 @@ func classifyWSClose(err error, side string) string {
 	}
 	if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
 		return side + "_closed"
+	}
+	// Gorilla reports a TCP EOF without a close frame as 1006. Keep its
+	// transport cause separate until both pumps have drained.
+	var ce *websocket.CloseError
+	if side == "client" && errors.As(err, &ce) && ce.Code == websocket.CloseAbnormalClosure && ce.Text == io.ErrUnexpectedEOF.Error() {
+		return "client_eof"
 	}
 	if e, ok := err.(net.Error); ok && e.Timeout() {
 		return side + "_idle_timeout" // 心跳超时（假死）——补 New API 缺口

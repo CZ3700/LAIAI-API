@@ -92,6 +92,7 @@ type realtimeTurns struct {
 	// Only the upstream pump can set or drain this reference. It is
 	// independent of the client pump, which can submit the next request.
 	pending                          *realtimeTurn
+	delivered                        int // completed frames written by the upstream pump
 	stop                             func(string)
 	mu                               sync.Mutex
 	relay                            *Relay
@@ -511,6 +512,9 @@ func (a *realtimeTurns) close(cause string) (result, status string, code int) {
 		}
 		t.finalize("canceled")
 	}
+	// Both pumps have stopped. A client that closes TCP immediately after
+	// the last done frame must not race the provider's normal close.
+	closedAfterDelivery := cause == "client_eof" && a.next > 0 && a.next == a.delivered && a.delivered == a.session.seq
 	switch {
 	case a.session.pending != nil:
 		return "unknown", invocation.StatusUpstreamError, http.StatusServiceUnavailable
@@ -526,7 +530,7 @@ func (a *realtimeTurns) close(cause string) (result, status string, code int) {
 		return "unknown", invocation.StatusUpstreamError, http.StatusBadGateway
 	case len(a.incomplete) > 0:
 		return "incomplete", invocation.StatusUpstreamError, http.StatusBadGateway
-	case a.cancelled || cause != "client_closed" && cause != "upstream_closed":
+	case a.cancelled || (cause != "client_closed" && cause != "upstream_closed" && !closedAfterDelivery):
 		return "cancelled", invocation.StatusUpstreamError, 499
 	case a.session.seq > 0:
 		return "completed", invocation.StatusSuccess, http.StatusOK
@@ -596,6 +600,9 @@ func (a *realtimeTurns) written(ok bool) {
 	delivery := "failed"
 	if ok {
 		delivery = "delivered"
+		if t.terminal == "completed" {
+			a.delivered++
+		}
 		row := &t.trace.row
 		row.Committed = true
 		row.LastWriteUs = t.trace.elapsed()
