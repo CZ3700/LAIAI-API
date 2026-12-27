@@ -110,7 +110,15 @@ def answer(p):
     return "海风/" + p["model"]
 
 
-def endpoint(p, kind):
+def endpoint(p, kind, arm=None):
+    if p["id"] == 33:
+        action = "converse-stream" if kind == "stream" else "converse"
+        if arm == "new_api":
+            action = "invoke-with-response-stream" if kind == "stream" else "invoke"
+        return f"/model/{p['model']}/{action}"
+    if p["id"] == 41:
+        action = "streamGenerateContent?alt=sse" if kind == "stream" else "generateContent"
+        return f"/v1/publishers/google/models/{p['model']}:{action}"
     if p.get("dialect") == "ollama":
         return "/api/chat"
     if p["override"]:
@@ -125,19 +133,24 @@ def endpoint(p, kind):
     return p["target"] + "/chat/completions"
 
 
-def failures(p, row, direct=False):
+def failures(p, row, direct=False, arm=None):
     kind = row["kind"]
     faults = []
     if kind in ("unauthorized", "unrouted"):
         calls = []
     else:
+        auth = KEY_HEADERS.get(p["id"], "bearer")
+        if p["id"] == 41:
+            auth = "x-goog-api-key"
+            if arm == "new_api" and len(row["calls"]) == 1 and row["calls"][0].get("auth") == "query-key":
+                auth = "query-key"
         calls = [
             dict(
-                path=endpoint(p, kind),
+                path=endpoint(p, kind, arm),
                 model=p["model"],
                 stream=kind == "stream",
                 post=True,
-                auth=KEY_HEADERS.get(p["id"], "bearer"),
+                auth=auth,
                 matches=True,
             )
         ]
@@ -151,9 +164,11 @@ def failures(p, row, direct=False):
         mime, done = ("text/event-stream", 1) if kind == "stream" else ("application/json", 0)
         if direct and p.get("dialect") == "ollama" and kind == "stream":
             mime = "application/x-ndjson"
-        if direct and p["id"] == 14:
+        if direct and p["id"] in (14, 33):
             finish = "end_turn"
-        if direct and p["id"] == 24:
+        if direct and p["id"] == 33 and kind == "stream":
+            mime = "application/vnd.amazon.eventstream"
+        if direct and p["id"] in (24, 41):
             role, finish, done = "model", "STOP", 0
         if status != 200 or row["error"] is not False:
             faults.append("success")
@@ -206,7 +221,7 @@ def index(rows, direct=False, *, providers=PROVIDERS):
                 set(call) == WIRE_FIELDS
                 and type(call["path"]) is str
                 and type(call["model"]) is str
-                and call["auth"] in (*KEY_HEADERS.values(), "bearer", "invalid")
+                and call["auth"] in (*KEY_HEADERS.values(), "bearer", "invalid", "query-key")
                 and all(type(call[x]) is bool for x in ("stream", "matches", "post")),
                 "bad call",
             )
@@ -215,6 +230,26 @@ def index(rows, direct=False, *, providers=PROVIDERS):
         observed[key] = row
     require(observed.keys() == expected, "missing driver result")
     return observed
+
+
+class Cloud:
+    """Explicit cloud identities. Only the local test transport can reach the origin."""
+
+    SCOPE = "G2 synthetic Bedrock Nova and Vertex Express via static keys, no live cloud"
+
+    @staticmethod
+    def profiles():
+        return [
+            dict(id=driver, provider=name, dialect="cloud", target=root, reference=root, model=model, override="")
+            for driver, name, root, model in (
+                (33, "bedrock_bearer", "https://bedrock-runtime.us-east-1.amazonaws.com", "us.amazon.nova-lite-v1:0"),
+                (41, "vertex_express", "https://aiplatform.googleapis.com", "gemini-2.5-flash"),
+            )
+        ]
+
+    @staticmethod
+    def index(rows, direct=False):
+        return index(rows, direct, providers=(33, 41))
 
 
 class Ollama:
@@ -264,7 +299,7 @@ def exports(folder, suite):
                     verdicts.append("仅网关")
                     continue
                 row = results[arm][n, kind]
-                errors = failures(p, row, direct=arm == DIRECT)
+                errors = failures(p, row, direct=arm == DIRECT, arm=arm)
                 verdicts.append(str(row["status"]) + " " + (",".join(errors) or "通过"))
                 if errors:
                     complete[arm] = False
@@ -288,6 +323,7 @@ def manifest(root, commit, binaries, suite):
         k: digest(HERE / k)
         for k in (
             "common_test.go.txt",
+            "cloud_test.go.txt",
             "native_test.go.txt",
             "retrieval_test.go.txt",
             "retrieval.py",
@@ -350,7 +386,7 @@ def capture(arm, checkout, commit, suite):
         files = {
             checkout / folder / "g2_channels_test.go": HERE / (base + "_test.go.txt"),
         }
-        for part in ("common", "native", "retrieval"):
+        for part in ("common", "native", "retrieval", "cloud"):
             shared = (HERE / (part + "_test.go.txt")).read_bytes()
             fixture = root / (part + ".go")
             fixture.write_bytes(shared.replace(b"package main\n", b"package " + package + b"\n", 1))
@@ -370,7 +406,7 @@ def capture(arm, checkout, commit, suite):
         cmd = [
             *isolation(root, root, root),
             exe,
-            "-test.run=^TestG2(Channels|Observer|NativeObserver|RetrievalObserver)$",
+            "-test.run=^TestG2(Channels|Observer|NativeObserver|RetrievalObserver|CloudObserver)$",
             "-test.count=1",
             "-test.timeout=180s",
         ]
@@ -431,7 +467,7 @@ def main():
     p.add_argument("--inventory", type=Path)
     p.add_argument("--commit")
     p.add_argument("--verify", action="store_true")
-    suites = {"chat": sys.modules[__name__], "retrieval": retrieval, "ollama": Ollama}
+    suites = {"chat": sys.modules[__name__], "retrieval": retrieval, "ollama": Ollama, "cloud": Cloud}
     p.add_argument("--matrix", choices=suites, default="chat")
     args = p.parse_args()
     suite = suites[args.matrix]

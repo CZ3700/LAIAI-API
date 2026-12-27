@@ -124,12 +124,21 @@ func (p g2Channel) endpoint(kind string) string {
 		return "/v1/" + p.Operation
 	}
 	switch p.ID {
+	case 33:
+		op := "converse"
+		if kind == "stream" {
+			op += "-stream"
+		}
+		return "/model/" + p.Model + "/" + op
 	case 14:
 		return "/v1/messages"
-	case 24:
+	case 24, 41:
 		op := "generateContent"
 		if kind == "stream" {
 			op = "streamGenerateContent?alt=sse"
+		}
+		if p.ID == 41 {
+			return "/v1/publishers/google/models/" + p.Model + ":" + op
 		}
 		return "/v1beta/models/" + p.Model + ":" + op
 	}
@@ -305,6 +314,8 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 	}
 	count := 36
 	switch {
+	case cases[0].cloud():
+		count = 2
 	case cases[0].Operation != "":
 		count = 4
 	case cases[0].ollama():
@@ -373,6 +384,9 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 			req.GetBody = nil
 			if arm == "direct" && entry.native() {
 				entry.setNativeAuth(req.Header, credential)
+				if entry.cloud() {
+					req.Host = strings.TrimPrefix(entry.Target, "https://")
+				}
 			} else if arm == "direct" && entry.ID == 3 {
 				req.Header.Set("Api-Key", credential)
 			} else if kind != "unauthorized" {
@@ -400,7 +414,9 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 				retrieval = append(retrieval, g2ReadRetrieval(row, entry, data))
 				continue
 			}
-			if arm == "direct" && entry.ollama() {
+			if arm == "direct" && entry.ID == 33 {
+				row.Valid = row.decodeBedrock(entry, data)
+			} else if arm == "direct" && entry.ollama() {
 				row.Valid = row.decodeOllama(data)
 			} else if arm == "direct" && entry.native() && kind != "refused" {
 				row.Valid = row.decodeNative(data)

@@ -5,6 +5,38 @@ import run as probe
 
 
 class DriverTest(unittest.TestCase):
+    def test_cloud_registrations_preserve_host_and_auth_contracts(self):
+        aws, gcp = probe.Cloud.profiles()
+        self.assertEqual((33, 41), (aws["id"], gcp["id"]))
+        self.assertEqual("https://bedrock-runtime.us-east-1.amazonaws.com", aws["target"])
+        self.assertEqual("https://aiplatform.googleapis.com", gcp["target"])
+        self.assertEqual("/model/us.amazon.nova-lite-v1:0/converse-stream", probe.endpoint(aws, "stream"))
+        self.assertEqual("/v1/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+                         probe.endpoint(gcp, "stream"))
+        for p in [aws, gcp]:
+            row = copy.deepcopy(self.row)
+            row.update(id=p["id"], model=p["model"], text=probe.answer(p))
+            call = row["calls"][0]
+            call.update(model=p["model"], path=probe.endpoint(p, "stream"),
+                        auth="bearer" if p is aws else "x-goog-api-key")
+            self.assertEqual([], probe.failures(p, row))
+            call["path"] = "unexpected"
+            self.assertIn("wire", probe.failures(p, row))
+            call["path"] = probe.endpoint(p, "stream")
+            call["auth"] = "invalid"
+            self.assertIn("wire", probe.failures(p, row))
+            if p is gcp:
+                call["auth"] = "query-key"
+                self.assertIn("wire", probe.failures(p, row))
+                self.assertEqual([], probe.failures(p, row, arm="new_api"))
+            else:
+                call["auth"] = "bearer"
+                call.update(path="/model/" + p["model"] + "/invoke", stream=False)
+                self.assertIn("wire", probe.failures(p, row, arm="new_api"))
+                row.update(kind="json", done=0, mime="application/json")
+                self.assertEqual([], probe.failures(p, row, arm="new_api"))
+                self.assertIn("wire", probe.failures(p, row))
+
     def test_native_ollama_is_not_an_extra_driver(self):
         native, = probe.Ollama.profiles()
         compat = next(p for p in probe.profiles() if p["id"] == 4)

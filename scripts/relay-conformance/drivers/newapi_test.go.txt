@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/stretchr/testify/require"
 )
@@ -12,14 +14,29 @@ import (
 func TestG2Channels(t *testing.T) {
 	g2Probe(t, "observed", func(t *testing.T, cases []g2Channel, origin string) (string, string, func()) {
 		h := newRelayHarness(t)
+		if cases[0].cloud() {
+			client, err := service.GetHttpClientWithProxySettings("", dto.ChannelSettings{})
+			require.NoError(t, err)
+			g2CloudLoopback(t, client, origin)
+		}
 		rates := map[string]float64{}
 		for _, p := range cases {
-			row := h.newChannel(p.ID, g2Credential+p.Model)
+			key := g2Credential + p.Model
+			if p.ID == 33 {
+				key += "|us-east-1"
+			}
+			row := h.newChannel(p.ID, key)
 			base := origin + p.Reference
+			if p.cloud() {
+				base = p.Reference
+			}
 			row.Name = p.Model
 			row.Models = p.Model
 			row.BaseURL = &base
 			switch p.ID {
+			case 41:
+				row.Other = "global"
+				row.OtherSettings = `{"vertex_key_type":"api_key","vertex_api_version":"v1"}`
 			case 3:
 				row.Other = "2024-08-01-preview"
 			case 4:

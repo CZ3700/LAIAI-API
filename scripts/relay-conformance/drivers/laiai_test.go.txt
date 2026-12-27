@@ -11,8 +11,13 @@ func TestG2Channels(t *testing.T) {
 	g2Probe(t, "direct", nil)
 	g2Probe(t, "observed", func(t *testing.T, cases []g2Channel, origin string) (string, string, func()) {
 		srv, db := setupRelayServer(t)
+		if cases[0].cloud() {
+			client := *srv.srv.relay.Client
+			g2CloudLoopback(t, &client, origin)
+			srv.srv.relay.Client = &client
+		}
 		// Permit the two custom fixtures to use the same private loopback origin.
-		if cases[0].Operation == "" {
+		if cases[0].Operation == "" && !cases[0].cloud() {
 			if err := db.Exec("INSERT INTO ext_settings(name,value) VALUES('advanced_custom_allow_private','true') ON CONFLICT(name) DO UPDATE SET value=excluded.value").Error; err != nil {
 				t.Fatal("loopback fixture failed")
 			}
@@ -22,6 +27,9 @@ func TestG2Channels(t *testing.T) {
 			input := g2Value{
 				"name": p.Model, "provider": p.Provider, "api_key": g2Credential + p.Model,
 				"models": []string{p.Model}, "base_url": origin + p.Target,
+			}
+			if p.cloud() {
+				input["base_url"] = p.Target
 			}
 			if p.Override != "" {
 				input["converter"], input["upstream_path"] = "none", p.Override

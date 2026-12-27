@@ -14,10 +14,10 @@ import (
 )
 
 func (p g2Channel) ollama() bool { return p.ID == 4 && p.Dialect == "ollama" }
-func (p g2Channel) native() bool { return p.ID == 14 || p.ID == 24 || p.ollama() }
+func (p g2Channel) native() bool { return p.ID == 14 || p.ID == 24 || p.ollama() || p.cloud() }
 
 func (p g2Channel) setNativeAuth(h http.Header, key string) {
-	if p.ollama() {
+	if p.ollama() || p.ID == 33 {
 		h.Set("Authorization", "Bearer "+key)
 		return
 	}
@@ -31,6 +31,12 @@ func (p g2Channel) setNativeAuth(h http.Header, key string) {
 
 func (p g2Channel) nativeInput(kind string) g2Value {
 	text := "海风 \n" + p.Model + " " + kind
+	if p.ID == 33 {
+		return g2Value{
+			"messages":        []any{g2Value{"role": "user", "content": []any{g2Value{"text": text}}}},
+			"inferenceConfig": g2Value{"maxTokens": 64},
+		}
+	}
 	if p.ollama() {
 		return g2Value{"model": p.Model, "messages": []any{g2Value{"role": "user", "content": text}}, "stream": kind == "stream", "options": g2Value{"num_predict": 64}}
 	}
@@ -48,6 +54,14 @@ func g2NativeOrigin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Requ
 	observed := g2Call{Path: requestPath, Auth: p.auth(r.Header), Post: r.Method == http.MethodPost, Model: "unexpected"}
 	want := g2Body(p, row.Kind)
 	ok = ok && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json")
+	if p.cloud() {
+		if p.ID == 33 {
+			g2BedrockOrigin(row, p, w, r, got, observed, ok)
+			return
+		}
+		requestPath, observed.Auth = p.vertexWire(row.Kind, r)
+		observed.Path = requestPath
+	}
 	if p.ollama() {
 		g2OllamaOrigin(row, p, w, got, observed, ok)
 		return
@@ -98,7 +112,7 @@ func g2NativeOrigin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Requ
 		fmt.Fprintf(w, "data: %s\n\n", raw)
 		w.(http.Flusher).Flush()
 	}
-	if p.ID == 24 {
+	if p.ID == 24 || p.ID == 41 {
 		emit := func(text string, last bool) {
 			v := g2Value{"index": 0, "content": g2Value{"role": "model", "parts": []any{g2Value{"text": text}}}}
 			result := g2Value{"modelVersion": p.Model, "responseId": "local-probe", "candidates": []any{v}}
@@ -146,7 +160,7 @@ func (row *g2Row) decodeNative(data []byte) bool {
 		}
 		frames = strings.Split(strings.TrimSuffix(string(data), "\n\n"), "\n\n")
 	}
-	if row.ID == 24 {
+	if row.ID == 24 || row.ID == 41 {
 		if stream && len(frames) != 2 {
 			return false
 		}

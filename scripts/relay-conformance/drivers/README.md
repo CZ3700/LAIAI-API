@@ -2,16 +2,24 @@
 
 ## 按参考标签合并
 
-三个目录分别由下文的 `chat`、`retrieval` 和 `ollama` 采集。使用同一干净提交和同一套夹具。`catalog.py` 按完整提交复核构建身份、原始观测、清单及直连结果。输出 `channels.tsv` 和 `summary.json`。候选有差异仍可查看分类和分母，命令返回非零。
+四个目录分别由下文的 `chat`、`retrieval`、`ollama` 和 `cloud` 采集。使用同一干净提交和同一套夹具。`catalog.py` 按完整提交复核构建身份、原始观测、清单及直连结果。输出 `channels.tsv` 和 `summary.json`。候选有差异仍可查看分类和分母，命令返回非零。
 
 ```bash
 d=scripts/relay-conformance/drivers
-args=(--chat "$CHAT" --retrieval "$RETRIEVAL" --ollama "$OLLAMA" --commit "$CANDIDATE" --out "$REPORT")
+args=(--chat "$CHAT" --retrieval "$RETRIEVAL" --ollama "$OLLAMA" --cloud "$CLOUD" --commit "$CANDIDATE" --out "$REPORT")
 python3 -B "$d/catalog.py" "${args[@]}"
 python3 -B "$d/catalog.py" "${args[@]}" --verify
 ```
 
-60 个登记标签中，本组三方对照选取 39 个，合计 41 种操作与配置。4 号同时测兼容路径及原生路径，38 号同时测向量和重排，均只计一个标签。一个标签内所有登记样本都符合才计为该组满足。表中同一行的多组分数按操作列的顺序对应。其余 21 个逐项注明原因或待核验范围。该表不推断其他协议、插件、真实账户或生产可用性。同一参考驱动对应多个厂商品牌时，未独立验证的参数仍未覆盖。
+60 个登记标签中，本组三方对照选取 41 个，合计 43 种操作与配置。4 号同时测兼容路径及原生路径，38 号同时测向量和重排，均只计一个标签。一个标签内所有登记样本都符合才计为该组满足。表中同一行的多组分数按操作列的顺序对应。其余 19 个逐项注明原因或待核验范围。该表不推断其他协议、插件、真实账户或生产可用性。同一参考驱动对应多个厂商品牌时，未独立验证的参数仍未覆盖。旧清单须用生成它的提交复核。
+
+## 两种静态密钥云渠道
+
+运行 `python3 -B "$d/run.py" --matrix cloud --out "$CLOUD" --base "$BASE" --new-api "$NEW" --inventory "$INVENTORY"`。分别将相同的 Chat 请求送到三端，另做不经过网关的本地直连。各端各 10 例，包含普通、流式、未授权、无渠道和上游拒绝。直连共 6 例，不含网关特有的鉴权与路由。原版按相同平台渠道类型尝试注册，未注册该适配器时不在夹具中补充实现。结果只涉及显式密钥模式。
+
+- [Vertex Express](https://docs.cloud.google.com/gemini/platform/models/start/express-mode) 使用 `gemini-2.5-flash`。核对全球主机、无项目路径、单一密钥、`alt=sse`、64 个输出 token 上限和完整中文。候选与直连固定使用 `X-Goog-Api-Key`。参考端允许单个 `key` 查询参数，输出只存分类。多个身份、错误主机或额外参数一律失败。
+- [Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys-use.html) 使用 `us-east-1` 和 `us.amazon.nova-lite-v1:0`。候选与直连核对 Converse 及 [ConverseStream](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStream.html)。参考端按其默认 [Nova InvokeModel](https://docs.aws.amazon.com/nova/latest/userguide/using-invoke-api.html) 语义验证，允许不同的有效操作路径。请求须保留模型、消息、64 个输出 token 上限和对应流式选择。直连独立核对二进制事件长度、校验、分片顺序、终态及用量。模型来自请求路径。三端网关使用同一份 Chat 响应检查。
+- 仅在测试进程的传输层把正确构造的 HTTPS 目标送到回环 HTTP，保留原目标主机，禁止代理，不构造渠道凭据。测试进程仍受操作系统网络隔离。没有真实 DNS、TLS、IAM、计费、云账户或限流结论。
 
 ## Chat
 

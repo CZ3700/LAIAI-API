@@ -10,7 +10,7 @@ import retrieval
 import run
 
 ARMS = (run.DIRECT, *run.ARMS)
-SUITES = {"chat": run, "retrieval": retrieval, "ollama": run.Ollama}
+SUITES = {"chat": run, "retrieval": retrieval, "ollama": run.Ollama, "cloud": run.Cloud}
 # Absence from these gateway comparisons says nothing about a different
 # operation, one-sided fixtures, a plugin, or live availability.
 OUTSIDE = {
@@ -22,10 +22,8 @@ OUTSIDE = {
     16: "智谱旧协议未测，不复用编号 26",
     18: "讯飞专用传输未测",
     21: "AIProxyLibrary 协议未测",
-    33: "Bedrock 模型、区域与事件流需独立对照",
     36: "按音乐任务动作核验",
     37: "Dify 工作流与对话需分别核验",
-    41: "Vertex 身份、区域和模型路径需独立对照",
     49: "Coze 会话、轮询与副作用需独立核验",
     50: "按 Kling 任务动作核验",
     51: "按即梦任务动作核验",
@@ -72,7 +70,7 @@ def collect(folders, revision):
                 if spec is retrieval:
                     faults = retrieval.failures(p, facts[spec][arm][key + (kind,)], direct)
                 else:
-                    faults = run.failures(p, facts[spec][arm][p["id"], kind], direct)
+                    faults = run.failures(p, facts[spec][arm][p["id"], kind], direct, arm=arm)
                 passed += int(not faults)
             tests[arm] = (passed, len(checks))
         run.require(key not in samples, "duplicate registration")

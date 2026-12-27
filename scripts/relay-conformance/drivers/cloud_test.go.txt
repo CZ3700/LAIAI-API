@@ -1,0 +1,337 @@
+// Installed only in the G2 overlay. The request must already have the correct
+// service address and authorization. Never construct credentials in transport.
+package main
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"hash/crc32"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func (p g2Channel) cloud() bool { return p.Dialect == "cloud" && (p.ID == 33 || p.ID == 41) }
+
+type g2CloudTransport struct {
+	origin string
+	base   http.RoundTripper
+}
+
+func (t g2CloudTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	host := req.URL.Host
+	if req.URL.Scheme != "https" || req.URL.User != nil || req.URL.Fragment != "" ||
+		(req.Host != "" && req.Host != host) || (host != "bedrock-runtime.us-east-1.amazonaws.com" && host != "aiplatform.googleapis.com") {
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		return nil, errors.New("unrecognized cloud fixture destination")
+	}
+	r := req.Clone(req.Context())
+	r.URL.Scheme = "http"
+	r.URL.Host = t.origin
+	r.Host = host
+	return t.base.RoundTrip(r)
+}
+
+func g2CloudLoopback(t *testing.T, c *http.Client, origin string) {
+	t.Helper()
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme != "http" || !net.ParseIP(u.Hostname()).IsLoopback() || u.Port() == "" || u.User != nil || u.Path != "" {
+		t.Fatal("invalid fixture origin")
+	}
+	old := c.Transport
+	base := &http.Transport{DisableKeepAlives: true}
+	c.Transport = g2CloudTransport{u.Host, base}
+	t.Cleanup(func() { c.Transport = old; base.CloseIdleConnections() })
+}
+
+// A query credential on the reference path is recorded only as an enum.
+// Reject any additional query parameter, repeated key or mixed identity.
+func (p g2Channel) vertexWire(kind string, r *http.Request) (string, string) {
+	if r.Host != "aiplatform.googleapis.com" || r.URL.RawPath != "" || r.URL.ForceQuery {
+		return "unexpected", "invalid"
+	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return "unexpected", "invalid"
+	}
+	auth := p.auth(r.Header)
+	if keys, ok := q["key"]; ok {
+		for _, h := range []string{"Authorization", "X-Api-Key", "Api-Key", "X-Goog-Api-Key"} {
+			if len(r.Header.Values(h)) > 0 {
+				return "unexpected", "invalid"
+			}
+		}
+		if len(keys) != 1 || keys[0] != g2Credential+p.Model {
+			return "unexpected", "invalid"
+		}
+		auth = "query-key"
+		q.Del("key")
+	}
+	path := r.URL.Path
+	if s := q.Encode(); s != "" {
+		path += "?" + s
+	}
+	if path != p.endpoint(kind) {
+		return "unexpected", auth
+	}
+	return path, auth
+}
+
+func g2BedrockOrigin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Request, got g2Value, call g2Call, ok bool) {
+	path := r.URL.Path
+	call.Path = "unexpected"
+	prefix := "/model/" + p.Model + "/"
+	invoke := path == prefix+"invoke" || path == prefix+"invoke-with-response-stream"
+	if r.Host == "bedrock-runtime.us-east-1.amazonaws.com" && r.URL.RawQuery == "" && !r.URL.ForceQuery &&
+		(invoke || path == prefix+"converse" || path == prefix+"converse-stream") {
+		call.Path, call.Model = path, p.Model
+		call.Stream = strings.HasSuffix(path, "-stream")
+	}
+	want := p.nativeInput(row.Kind)
+	cfg, _ := got["inferenceConfig"].(g2Value)
+	_, model := got["model"]
+	_, stream := got["stream"]
+	schema, hasSchema := got["schemaVersion"]
+	call.Matches = ok && !model && !stream && cfg["maxTokens"] == float64(64) &&
+		(invoke && schema == "messages-v1" || !invoke && !hasSchema) &&
+		reflect.DeepEqual(got["messages"], want["messages"])
+	row.Calls = append(row.Calls, call)
+	w.Header().Set("Content-Type", "application/json")
+	if row.Kind == "refused" {
+		w.Header().Set("X-Amzn-Errortype", "ValidationException")
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `{"message":"synthetic invalid request"}`)
+		return
+	}
+	usage := g2Value{"inputTokens": 13, "outputTokens": 2, "totalTokens": 15}
+	if !call.Stream {
+		msg := g2Value{"role": "assistant", "content": []any{g2Value{"text": "海风/" + p.Model}}}
+		result := g2Value{"output": g2Value{"message": msg}, "stopReason": "end_turn", "usage": usage}
+		json.NewEncoder(w).Encode(result)
+		return
+	}
+	w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+	if invoke {
+		w.Header().Set("X-Amzn-Bedrock-Content-Type", "application/json")
+	}
+	emit := func(name string, v g2Value) {
+		var body []byte
+		if invoke {
+			chunk, _ := json.Marshal(g2Value{name: v})
+			body, _ = json.Marshal(g2Value{"bytes": chunk})
+			name = "chunk"
+		} else {
+			body, _ = json.Marshal(v)
+		}
+		w.Write(g2AWSFrame(name, body))
+		w.(http.Flusher).Flush()
+	}
+	emit("messageStart", g2Value{"role": "assistant"})
+	for _, text := range []string{"海风/", p.Model} {
+		emit("contentBlockDelta", g2Value{"contentBlockIndex": 0, "delta": g2Value{"text": text}})
+	}
+	emit("contentBlockStop", g2Value{"contentBlockIndex": 0})
+	emit("messageStop", g2Value{"stopReason": "end_turn"})
+	emit("metadata", g2Value{"usage": usage})
+}
+
+func g2AWSFrame(name string, payload []byte) []byte {
+	var h bytes.Buffer
+	for _, item := range [][2]string{{":message-type", "event"}, {":event-type", name}, {":content-type", "application/json"}} {
+		h.WriteByte(byte(len(item[0])))
+		h.WriteString(item[0])
+		h.WriteByte(7)
+		binary.Write(&h, binary.BigEndian, uint16(len(item[1])))
+		h.WriteString(item[1])
+	}
+	frame := make([]byte, 16+h.Len()+len(payload))
+	binary.BigEndian.PutUint32(frame, uint32(len(frame)))
+	binary.BigEndian.PutUint32(frame[4:], uint32(h.Len()))
+	binary.BigEndian.PutUint32(frame[8:], crc32.ChecksumIEEE(frame[:8]))
+	copy(frame[12:], h.Bytes())
+	copy(frame[12+h.Len():], payload)
+	binary.BigEndian.PutUint32(frame[len(frame)-4:], crc32.ChecksumIEEE(frame[:len(frame)-4]))
+	return frame
+}
+
+// Independently read bounded event records, checking both checksums, headers,
+// frame boundaries and ordering. A transport EOF is not a completion signal.
+func g2ReadAWS(data []byte, event string) (g2Value, []byte, bool) {
+	if len(data) < 16 {
+		return nil, nil, false
+	}
+	u := binary.BigEndian.Uint32
+	n, hn := int(u(data)), int(u(data[4:]))
+	if n < 16 || n > len(data) || hn < 0 || hn > n-16 || u(data[8:]) != crc32.ChecksumIEEE(data[:8]) ||
+		u(data[n-4:]) != crc32.ChecksumIEEE(data[:n-4]) {
+		return nil, nil, false
+	}
+	h := data[12 : 12+hn]
+	want := map[string]string{":message-type": "event", ":event-type": event, ":content-type": "application/json"}
+	for len(h) > 0 {
+		k := int(h[0])
+		if k == 0 || len(h) < k+4 || h[1+k] != 7 {
+			return nil, nil, false
+		}
+		key := string(h[1 : 1+k])
+		size := int(binary.BigEndian.Uint16(h[2+k:]))
+		h = h[4+k:]
+		val, ok := want[key]
+		if !ok || size > len(h) || string(h[:size]) != val {
+			return nil, nil, false
+		}
+		delete(want, key)
+		h = h[size:]
+	}
+	var payload g2Value
+	if len(want) != 0 || json.Unmarshal(data[12+hn:n-4], &payload) != nil || payload == nil {
+		return nil, nil, false
+	}
+	return payload, data[n:], true
+}
+
+func (row *g2Row) decodeBedrock(p g2Channel, data []byte) bool {
+	if row.Kind == "refused" {
+		var v g2Value
+		row.Error = json.Unmarshal(data, &v) == nil && v["message"] == "synthetic invalid request"
+		return row.Error
+	}
+	// Bedrock binds the model in the request URL, not the response body.
+	row.Model = p.Model
+	var usage any
+	if row.Kind != "stream" {
+		var v struct {
+			Output struct {
+				Message struct {
+					Role    string
+					Content []struct{ Text string }
+				}
+			}
+			StopReason string
+			Usage      g2Value
+		}
+		if json.Unmarshal(data, &v) != nil || len(v.Output.Message.Content) != 1 {
+			return false
+		}
+		row.Role, row.Text, usage = v.Output.Message.Role, v.Output.Message.Content[0].Text, v.Usage
+		row.Finish = append(row.Finish, v.StopReason)
+	} else {
+		for _, name := range []string{"messageStart", "contentBlockDelta", "contentBlockDelta", "contentBlockStop", "messageStop", "metadata"} {
+			v, tail, ok := g2ReadAWS(data, name)
+			if !ok {
+				return false
+			}
+			data = tail
+			switch name {
+			case "messageStart":
+				row.Role, _ = v["role"].(string)
+			case "contentBlockDelta", "contentBlockStop":
+				if v["contentBlockIndex"] != float64(0) {
+					return false
+				}
+				if name == "contentBlockDelta" {
+					d, _ := v["delta"].(g2Value)
+					text, _ := d["text"].(string)
+					if text == "" {
+						return false
+					}
+					row.Text += text
+				}
+			case "messageStop":
+				finish, _ := v["stopReason"].(string)
+				row.Finish = append(row.Finish, finish)
+			case "metadata":
+				usage = v["usage"]
+				row.Done++
+			}
+		}
+		if len(data) != 0 {
+			return false
+		}
+	}
+	return reflect.DeepEqual(usage, g2Value{"inputTokens": float64(13), "outputTokens": float64(2), "totalTokens": float64(15)})
+}
+
+func TestG2CloudObserver(t *testing.T) {
+	p := g2Channel{ID: 33, Dialect: "cloud", Model: "us.amazon.nova-lite-v1:0"}
+	r := httptest.NewRequest("POST", p.endpoint("stream"), nil)
+	r.Host = "bedrock-runtime.us-east-1.amazonaws.com"
+	r.Header.Set("Content-Type", "application/json")
+	p.setNativeAuth(r.Header, g2Credential+p.Model)
+	w := httptest.NewRecorder()
+	row := g2Row{Kind: "stream"}
+	body, _ := json.Marshal(p.nativeInput(row.Kind))
+	var v g2Value
+	if json.Unmarshal(body, &v) != nil {
+		t.Fatal("fixture")
+	}
+	g2NativeOrigin(&row, p, w, r, v, true)
+	data := w.Body.Bytes()
+	if len(row.Calls) != 1 || !row.Calls[0].Matches || row.Calls[0].Auth != "bearer" || row.Calls[0].Path != p.endpoint(row.Kind) ||
+		!row.decodeBedrock(p, data) || row.Text != "海风/"+p.Model || row.Done != 1 || row.Role != "assistant" || !reflect.DeepEqual(row.Finish, []string{"end_turn"}) {
+		t.Fatal("AWS fixture")
+	}
+	damaged := bytes.Clone(data)
+	damaged[len(data)-1] ^= 1
+	for _, bad := range [][]byte{damaged, data[:len(data)-1], data[:8], append(bytes.Clone(data), data...)} {
+		if (&g2Row{Kind: "stream"}).decodeBedrock(p, bad) {
+			t.Fatal("accepted corrupt or truncated AWS response")
+		}
+	}
+	r.Host = "unexpected.invalid"
+	g2NativeOrigin(&row, p, httptest.NewRecorder(), r, v, true)
+	if row.Calls[1].Path != "unexpected" {
+		t.Fatal("accepted another region")
+	}
+	r.Host = "bedrock-runtime.us-east-1.amazonaws.com"
+	r.URL.Path = "/model/" + p.Model + "/invoke-with-response-stream"
+	v["schemaVersion"] = "messages-v1"
+	w = httptest.NewRecorder()
+	g2NativeOrigin(&row, p, w, r, v, true)
+	if call := row.Calls[2]; !call.Matches || !call.Stream || call.Path != r.URL.Path {
+		t.Fatal("invalid Nova invocation")
+	}
+	buffer := w.Body.Bytes()
+	for _, event := range []string{"messageStart", "contentBlockDelta", "contentBlockDelta", "contentBlockStop", "messageStop", "metadata"} {
+		chunk, tail, ok := g2ReadAWS(buffer, "chunk")
+		encoded, _ := chunk["bytes"].(string)
+		message, err := base64.StdEncoding.DecodeString(encoded)
+		var decoded g2Value
+		if !ok || err != nil || json.Unmarshal(message, &decoded) != nil || len(decoded) != 1 || decoded[event] == nil {
+			t.Fatal("invalid Nova stream")
+		}
+		buffer = tail
+	}
+	if len(buffer) != 0 {
+		t.Fatal("Nova stream has a trailing record")
+	}
+	p = g2Channel{ID: 41, Dialect: "cloud", Model: "gemini-2.5-flash"}
+	path := p.endpoint("stream")
+	q := httptest.NewRequest("POST", path+"&key="+g2Credential+p.Model, nil)
+	q.Host = "aiplatform.googleapis.com"
+	if got, auth := p.vertexWire("stream", q); got != path || auth != "query-key" {
+		t.Fatal("query identity")
+	}
+	p.setNativeAuth(q.Header, g2Credential+p.Model)
+	if got, auth := p.vertexWire("stream", q); got != "unexpected" || auth != "invalid" {
+		t.Fatal("mixed identity")
+	}
+	q.URL.RawQuery = "alt=sse"
+	if got, auth := p.vertexWire("stream", q); got != path || auth != "x-goog-api-key" {
+		t.Fatal("header identity")
+	}
+	q.Host = "unexpected.invalid"
+	if got, _ := p.vertexWire("stream", q); got != "unexpected" {
+		t.Fatal("accepted another destination")
+	}
+}
