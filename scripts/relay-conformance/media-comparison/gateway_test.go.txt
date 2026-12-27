@@ -1,0 +1,250 @@
+// Shared test overlay. Replaces no production function or route.
+package gateway
+
+import (
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+)
+
+const mediaSynthetic = "synthetic-media-origin"
+
+type mediaEntry map[string]any
+
+type mediaFixture struct {
+	dsn, redis, origin, profile string
+	control                     *json.Encoder
+	t                           *testing.T
+	mu                          sync.Mutex
+	active                      sync.WaitGroup
+	ingress, attempts           []mediaEntry
+	writes                      int
+}
+
+func newMediaFixture(t *testing.T) *mediaFixture {
+	root, err := os.Getwd()
+	if err != nil || !regexp.MustCompile(`^(/private)?/tmp/g2media-[a-zA-Z0-9_-]+$`).MatchString(root) {
+		t.Fatal("private directory required")
+	}
+	sock := filepath.Join(root, "sock")
+	for _, name := range []string{".s.PGSQL.55432", "redis.sock"} {
+		if st, err := os.Stat(filepath.Join(sock, name)); err != nil || st.Mode()&os.ModeSocket == 0 {
+			t.Fatal("private database sockets required")
+		}
+	}
+	origin := os.Getenv("G2_ORIGIN")
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.Hostname() != "127.0.0.1" || origin != "http://"+u.Host {
+		t.Fatal("private origin required")
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil || port < 1024 || port > 65535 {
+		t.Fatal("unexpected origin port")
+	}
+	profile := os.Getenv("G2_PROFILE")
+	if profile != "configured" && profile != "default" {
+		t.Fatal("unknown comparison profile")
+	}
+	fd, err := strconv.Atoi(os.Getenv("G2_CONTROL_FD"))
+	if err != nil || fd < 3 {
+		t.Fatal("missing control pipe")
+	}
+	control := os.NewFile(uintptr(fd), "control")
+	t.Cleanup(func() { _ = control.Close() })
+	return &mediaFixture{
+		t: t, control: json.NewEncoder(control), profile: profile, origin: origin,
+		redis:   filepath.Join(sock, "redis.sock"),
+		dsn:     "postgres://g2media@/postgres?host=" + url.QueryEscape(sock) + "&port=55432&sslmode=disable",
+		ingress: []mediaEntry{}, attempts: []mediaEntry{},
+	}
+}
+
+func mediaDigest(id string) string {
+	if id == "" {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(id)))
+}
+
+func mediaOperation(q *http.Request) mediaEntry {
+	op, parent := "other", ""
+	switch q.URL.Path {
+	case "/v1/images/generations":
+		op = "image"
+	case "/v1/images/edits":
+		op = "edit"
+	case "/v1/audio/speech":
+		op = "speech"
+	case "/v1/audio/transcriptions":
+		op = "transcribe"
+	case "/v1/videos":
+		op = "video"
+	default:
+		if rest, ok := strings.CutPrefix(q.URL.Path, "/v1/videos/"); ok {
+			id, suffix, _ := strings.Cut(rest, "/")
+			parent = mediaDigest(id)
+			switch suffix {
+			case "":
+				op = "poll"
+			case "remix":
+				op = "remix"
+			case "content":
+				op = "file"
+				if q.Method == http.MethodHead {
+					op = "head"
+				}
+			}
+		}
+	}
+	return mediaEntry{"op": op, "parent": parent}
+}
+
+type mediaTransport struct {
+	http.RoundTripper
+	f *mediaFixture
+}
+
+func (p mediaTransport) RoundTrip(q *http.Request) (*http.Response, error) {
+	event := mediaOperation(q)
+	resp, err := p.RoundTripper.RoundTrip(q)
+	event["http"] = 0
+	if resp != nil {
+		event["http"] = resp.StatusCode
+	}
+	p.f.mu.Lock()
+	p.f.attempts = append(p.f.attempts, event)
+	p.f.mu.Unlock()
+	return resp, err
+}
+
+func (f *mediaFixture) observe(clients ...*http.Client) {
+	for _, client := range clients {
+		if _, ok := client.Transport.(mediaTransport); ok {
+			continue
+		}
+		next := client.Transport
+		if next == nil {
+			next = http.DefaultTransport
+		}
+		client.Transport = mediaTransport{next, f}
+	}
+}
+
+func (f *mediaFixture) write(data any) {
+	if err := f.control.Encode(data); err != nil {
+		f.t.Fatal("observation pipe unavailable")
+	}
+}
+
+// Query only lifecycle facts. Never export native private_data, task_data,
+// channel credentials, free-form messages, log content or public IDs.
+func (f *mediaFixture) tasks(db *sql.DB, query string, args ...any) []mediaEntry {
+	rows, err := db.QueryContext(f.t.Context(), query, args...)
+	if err != nil {
+		f.t.Fatal("task projection failed")
+	}
+	defer rows.Close()
+	views := []mediaEntry{}
+	for rows.Next() {
+		var id, remote, state, phase string
+		var owner, driver bool
+		var version int
+		var events, artifacts, downloaded *int
+		if err := rows.Scan(&id, &remote, &state, &phase, &owner, &driver, &version, &events, &artifacts, &downloaded); err != nil {
+			f.t.Fatal("task projection scan failed")
+		}
+		switch state {
+		case "NOT_START", "SUBMITTED", "QUEUED", "queued":
+			state = "queued"
+		case "IN_PROGRESS", "running":
+			state = "running"
+		case "SUCCESS", "succeeded":
+			state = "completed"
+		case "FAILURE", "failed":
+			state = "failed"
+		case "cancelled":
+		default:
+			state = "unknown"
+		}
+		views = append(views, mediaEntry{
+			"id": mediaDigest(id), "remote": mediaDigest(remote), "state": state,
+			"phase": phase, "owner": owner, "driver": driver, "version": version,
+			"events": events, "artifacts": artifacts, "downloaded": downloaded,
+		})
+	}
+	if rows.Err() != nil {
+		f.t.Fatal("task projection incomplete")
+	}
+	return views
+}
+
+func (f *mediaFixture) run(engine http.Handler, requestHeader string, keys []string, settings mediaEntry,
+	poll func(), snapshot func() []mediaEntry, overloaded func() bool, finish func() mediaEntry) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		f.active.Add(1)
+		defer f.active.Done()
+		event := mediaOperation(q)
+		// Guarded download clients may be constructed inside a handler.
+		// A request-scoped trace observes their writes without replacing them.
+		if event["op"] == "file" || event["op"] == "head" {
+			trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					f.mu.Lock()
+					f.writes++
+					f.mu.Unlock()
+				}
+			}}
+			q = q.WithContext(httptrace.WithClientTrace(q.Context(), trace))
+		}
+		engine.ServeHTTP(w, q)
+		event["request"] = mediaDigest(w.Header().Get(requestHeader))
+		f.mu.Lock()
+		f.ingress = append(f.ingress, event)
+		f.mu.Unlock()
+	}))
+	defer server.Close()
+	// Keys travel once over an inherited anonymous pipe, never via a file.
+	f.write(mediaEntry{"url": server.URL, "keys": keys, "settings": settings})
+	in := json.NewDecoder(os.Stdin)
+	for {
+		var cmd string
+		if err := in.Decode(&cmd); err != nil {
+			f.t.Fatal("missing control command")
+		}
+		f.active.Wait()
+		switch cmd {
+		case "poll":
+			poll()
+			f.write(true)
+		case "sample":
+			tasks := snapshot()
+			var systemOverload any
+			if overloaded != nil {
+				systemOverload = overloaded()
+			}
+			f.mu.Lock()
+			result := mediaEntry{"ingress": f.ingress, "attempts": f.attempts, "tasks": tasks, "overloaded": systemOverload, "writes": f.writes}
+			f.ingress, f.attempts, f.writes = []mediaEntry{}, []mediaEntry{}, 0
+			f.mu.Unlock()
+			f.write(result)
+		case "finish":
+			server.Close()
+			f.write(finish())
+			return
+		default:
+			f.t.Fatal("unknown control command")
+		}
+	}
+}
