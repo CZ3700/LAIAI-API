@@ -33,9 +33,14 @@ func TestIsolatedWorker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	config := Config{Worker: path, SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
-	wrong := Config{Worker: path, SHA256: strings.Repeat("0", 64)}
-	if _, err = Open(ctx, wrong, testScript, strings.Repeat("a", 64), "chat.text"); !errors.Is(err, ErrIsolation) {
+	checkIsolatedWorker(t, Config{Worker: path, SHA256: fmt.Sprintf("%x", sha256.Sum256(data))})
+}
+
+func checkIsolatedWorker(t *testing.T, config Config) {
+	t.Helper()
+	ctx := t.Context()
+	wrong := Config{Worker: config.Worker, SHA256: strings.Repeat("0", 64)}
+	if _, err := Open(ctx, wrong, testScript, strings.Repeat("a", 64), "chat.text"); !errors.Is(err, ErrIsolation) {
 		t.Fatal("unchecked executable accepted")
 	}
 	open := func(script string) *Session {

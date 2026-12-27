@@ -9,11 +9,23 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Go 1.26 can reserve over 1.2 GiB of address space before main, mostly
+// uncommitted. A lower AS cap makes the next normal heap growth fail. Keep
+// private writable mappings separately bounded, in addition to the host's
+// RSS watchdog. Never raise a more restrictive inherited limit.
+func capMemory(kind int, bytes uint64) bool {
+	var inherited unix.Rlimit
+	if unix.Getrlimit(kind, &inherited) != nil || inherited.Cur < bytes {
+		return false
+	}
+	return unix.Setrlimit(kind, &unix.Rlimit{Cur: bytes, Max: bytes}) == nil
+}
+
 // Install an allowlist on every runtime thread before parsing the first byte
 // of a package. The only descriptors inherited from the host are stdio.
 func restrictProcess() bool {
-	limit := &unix.Rlimit{Cur: 1 << 30, Max: 1 << 30}
-	if unix.Setrlimit(unix.RLIMIT_AS, limit) != nil || unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != nil {
+	if !capMemory(unix.RLIMIT_AS, 1536<<20) || !capMemory(unix.RLIMIT_DATA, 128<<20) ||
+		unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != nil {
 		return false
 	}
 	arch := uint32(unix.AUDIT_ARCH_X86_64)

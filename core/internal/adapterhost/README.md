@@ -12,6 +12,7 @@
 - `LAIAI_ADAPTER_GRANTS` 可为管理端的数字用户 ID 或 `root-token` 设置操作数组。可选操作为 `upload`、`trial`、`approve`、`activate`、`rollback`、`deactivate`。未配置时仅限超级管理员写入。无效配置会拒绝写入。
 - 声明式映射使用 `driver=mapping`。`driver=js` 还需要独立 worker。在 `core` 下用 `go build -o <受控路径> ./cmd/adapter-worker` 构建。`LAIAI_ADAPTER_WORKER` 填写普通可执行文件的绝对路径，`LAIAI_ADAPTER_WORKER_SHA256` 填写该文件 SHA-256 的小写十六进制值。只允许受信任运维人员写入二进制和上级目录。
 - 每个 JS 调用或流使用独立进程。宿主在收到系统隔离证明前不会发送脚本。缺少进程限制、内存监测或校验失败时拒绝启用。Darwin 需要 cgo 和系统沙箱，Linux 支持 amd64 与 arm64，依赖 seccomp TSYNC 和可读的进程内存统计。
+- Linux 子进程在接收脚本前设置 1536 MiB 地址空间上限与 128 MiB 数据段上限。Go 运行时预留地址不等于已驻留内存。运行时软目标 48 MiB，宿主监测驻留量 96 MiB。若继承的资源上限更小，子进程不提升上限，宿主拒绝本次加载。单进程限制不代替容器总内存预算。参阅[打包与镜像验收](../../../scripts/relay-conformance/packaging/README.md)。
 - 包使用 [relay.SignedAdapter](../relay/provider_registry.go) 格式。调用 `SigningBytes()` 生成待签名字节，将 Ed25519 签名写入 `signature`。签名覆盖紧凑 JSON 的字节序列，签名后不可改写清单字段顺序。`expires_at` 和审批的 `until` 均为 Unix 秒。
 - 参考 [TestE01Registry](../relay/registry_test.go) 的清单、[TestE02AdapterBoundary 和 TestE03VersionPin](../server/extensions_test.go) 的 JS、合成签发及任务样例。支持 `chat.text` 与 `video.task`。路径、上游身份、授权头、网络访问和结果交付由宿主管理。JS 只接收限定字段，排队任务与下载使用受校验的引用。
 
