@@ -115,7 +115,8 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		return
 	}
 
-	if !r.pinInbound(c, finish) {
+	view := r.pinInbound(c, finish)
+	if view == nil {
 		return
 	}
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, model)
@@ -134,7 +135,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		inv.ForwardRuleEID = peekFwd.EID
 	}
 
-	groupRatio := r.prepareGroupRatio(key, inv, model)
+	groupRatio := r.prepareGroupRatio(c.Request.Context(), view, key, inv, model)
 	timeMult := decimal.NewFromInt(1)
 	var price *ModelPrice
 	var holdAmount decimal.Decimal

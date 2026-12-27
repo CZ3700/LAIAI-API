@@ -300,8 +300,12 @@ func (r *Relay) HandleNativeOperation(c *gin.Context) {
 		relayErr(c, code, msg)
 		return
 	}
-	if !r.modelAdmission(c, key, op.model) || !r.pinInbound(c, nil) {
+	if !r.modelAdmission(c, key, op.model) {
 		return
 	}
-	r.serveNativeOperation(c, key, op, entry)
+	view := r.pinInbound(c, nil)
+	if view == nil {
+		return
+	}
+	r.serveNativeOperation(c, key, op, entry, view)
 }

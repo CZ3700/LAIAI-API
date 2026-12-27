@@ -948,20 +948,43 @@ func HydrateChannelConfig(db *gorm.DB, ch *Channel, configID uint64) {
 	ch.credentialUnavailable = true
 }
 
-// resolveBillingGroup determines the billing multiplier group for key:
+// billingGroup determines the billing multiplier group for key:
 // explicit key.GroupName (other than "" or "auto") overrides org group.
-func (r *Relay) resolveBillingGroup(key *identity.APIKey) string {
+func (s *routeSnapshot) billingGroup(key *identity.APIKey) string {
 	if key == nil {
 		return "default"
 	}
-	g := strings.TrimSpace(key.GroupName)
-	if g != "" && g != "auto" {
+	if g := strings.TrimSpace(key.GroupName); g != "" && g != "auto" {
 		return g
 	}
-	if snap, err := r.cachedRouteSnapshot(); err == nil && snap != nil {
-		if og := strings.TrimSpace(snap.orgGroups[key.OrgID]); og != "" {
-			return og
+	return s.orgGroups[key.OrgID]
+}
+
+// groupRatio implements EffectiveRatioForGroup on the request's read view.
+// An implicit task group historically uses the organization's ratio directly.
+func (s *routeSnapshot) groupRatio(group, model string, requireActive bool) decimal.Decimal {
+	value := decimal.NewFromInt(1)
+	if g, ok := s.groupsByName[group]; ok && (!requireActive || g.Status == 1) && g.Ratio.IsPositive() {
+		value = g.Ratio
+	}
+	if group != "" {
+		if factor, ok := s.catalog.modelRatios[routeGroupModelKey{group, model}]; ok {
+			return value.Mul(factor)
 		}
 	}
-	return ""
+	return value
+}
+
+// RouteGroupRatio binds asynchronous reservations to the same generation
+// as the selected target. Direct, unrouted legacy jobs have no view.
+func (ch *Channel) RouteGroupRatio(orgID uint64, group, model string) (decimal.Decimal, bool) {
+	if ch == nil || ch.routeView == nil {
+		return decimal.Zero, false
+	}
+	group = strings.TrimSpace(group)
+	explicit := group != ""
+	if !explicit {
+		group = ch.routeView.orgGroups[orgID]
+	}
+	return ch.routeView.groupRatio(group, model, explicit), true
 }

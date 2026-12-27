@@ -494,7 +494,10 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if billingGroup == "auto" {
 		billingGroup = ""
 	}
-	ratio := relay.EffectiveRatioForGroup(s.DB, in.OrgID, billingGroup, in.Model)
+	ratio, pinnedRatio := ch.RouteGroupRatio(in.OrgID, billingGroup, in.Model)
+	if !pinnedRatio {
+		ratio = relay.EffectiveRatioForGroup(s.DB, in.OrgID, billingGroup, in.Model)
+	}
 	timeMult := pricing.ResolveTimeMultiplierAt(bRule, s.Now(), taskCSTZone)
 	features := extractTaskVideoFeatures(currentConvertedIn.Content, rawIn.Params, timeMult)
 	features.HasVideo = features.HasVideo || draftHasVideo

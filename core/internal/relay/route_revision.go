@@ -13,18 +13,20 @@ import (
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/pricing"
+	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
 
 // A snapshot contains routing metadata only. It never holds identities,
 // request/response bodies, prompts, tool results or generated assets.
 type routeCatalog struct {
-	windows  map[string]int64
-	rules    *forward.Snapshot
-	bindings map[string]*pricing.ModelRuleBinding
-	disabled map[string]bool
-	billing  map[uint64]*pricing.BillingRule
-	prices   map[string]*ModelPrice
+	modelRatios map[routeGroupModelKey]decimal.Decimal
+	windows     map[string]int64
+	rules       *forward.Snapshot
+	bindings    map[string]*pricing.ModelRuleBinding
+	disabled    map[string]bool
+	billing     map[uint64]*pricing.BillingRule
+	prices      map[string]*ModelPrice
 }
 
 type routeGeneration struct{ Revision, AccessRevision uint64 }
@@ -93,6 +95,22 @@ func loadRouteSnapshotFor(db *gorm.DB, kr *crypto.Keyring, extensions *Extension
 
 func (s *routeSnapshot) loadCatalog(tx *gorm.DB) error {
 	cat := &s.catalog
+	if optionalRouteTable(tx, "model_group_ratios") {
+		var rows []struct {
+			GroupName string
+			Model     string
+			Ratio     decimal.Decimal
+		}
+		if err := tx.Table("model_group_ratios").Select("group_name, model, ratio").Scan(&rows).Error; err != nil {
+			return err
+		}
+		cat.modelRatios = make(map[routeGroupModelKey]decimal.Decimal, len(rows))
+		for _, row := range rows {
+			if row.Ratio.IsPositive() {
+				cat.modelRatios[routeGroupModelKey{row.GroupName, row.Model}] = row.Ratio
+			}
+		}
+	}
 	if optionalRouteTable(tx, "model_rule_bindings") {
 		var bindings []pricing.ModelRuleBinding
 		if err := tx.Find(&bindings).Error; err != nil {
@@ -201,18 +219,20 @@ func (r *Relay) requestRoute(ctx context.Context) (*routeSnapshot, error) {
 	return r.cachedRouteSnapshot()
 }
 
-func (r *Relay) pinInbound(c *gin.Context, finish func(string, int, string)) bool {
+func (r *Relay) pinInbound(c *gin.Context, finish func(string, int, string)) *routeSnapshot {
 	ctx, err := r.PinRoute(c.Request.Context())
 	if err != nil {
 		if finish != nil {
 			finish(invocation.StatusUpstreamError, http.StatusServiceUnavailable, "route unavailable")
 		}
 		relayErr(c, http.StatusServiceUnavailable, "route unavailable")
-		return false
+		return nil
 	}
 	c.Request = c.Request.WithContext(ctx)
-	return true
+	view, _ := ctx.Value(routeContextKey{r}).(*routeSnapshot)
+	return view
 }
+
 func (ch *Channel) RouteRevision() uint64 {
 	if ch == nil || ch.routeView == nil {
 		return 0

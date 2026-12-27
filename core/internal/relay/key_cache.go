@@ -100,24 +100,24 @@ func (r *Relay) settleKeyQuota(ctx context.Context, key *identity.APIKey, holdAm
 	_ = identity.AddKeyUsageSigned(r.DB.WithContext(ctx), key.ID, actual.Sub(holdAmount))
 }
 
-func (r *Relay) prepareGroupRatio(key *identity.APIKey, inv *invocation.Invocation, model string) decimal.Decimal {
-	billingGroup := r.resolveBillingGroup(key)
+func (r *Relay) prepareGroupRatio(ctx context.Context, view *routeSnapshot, key *identity.APIKey, inv *invocation.Invocation, model string) decimal.Decimal {
+	billingGroup := view.billingGroup(key)
 	if inv != nil && key != nil {
 		inv.GroupName = cmp.Or(billingGroup, strings.TrimSpace(key.GroupName), "default")
 	}
 	if key == nil {
 		return decimal.NewFromInt(1)
 	}
-	baseRatio := r.cachedRatioForGroup(key.OrgID, billingGroup, model)
-	return r.applyUserModelDiscount(key, model, baseRatio)
+	baseRatio := view.groupRatio(billingGroup, model, true)
+	return r.applyUserModelDiscount(ctx, view, key, model, baseRatio)
 }
 
-func (r *Relay) applyUserModelDiscount(key *identity.APIKey, model string, baseRatio decimal.Decimal) decimal.Decimal {
+func (r *Relay) applyUserModelDiscount(ctx context.Context, view *routeSnapshot, key *identity.APIKey, model string, baseRatio decimal.Decimal) decimal.Decimal {
 	if r == nil || r.DB == nil || key == nil || key.UserID == nil || *key.UserID == 0 || model == "" {
 		return baseRatio
 	}
 	var raw string
-	if err := r.DB.Table("users").Select("model_discounts").Where("id = ?", *key.UserID).Scan(&raw).Error; err != nil {
+	if err := r.DB.WithContext(ctx).Table("users").Select("model_discounts").Where("id = ?", *key.UserID).Scan(&raw).Error; err != nil {
 		return baseRatio
 	}
 	raw = strings.TrimSpace(raw)
@@ -128,16 +128,9 @@ func (r *Relay) applyUserModelDiscount(key *identity.APIKey, model string, baseR
 	if err := json.Unmarshal([]byte(raw), &discounts); err != nil || len(discounts) == 0 {
 		return baseRatio
 	}
-	var b struct {
-		Mid                 string          `gorm:"column:mid"`
-		SiteDiscount        decimal.Decimal `gorm:"column:site_discount"`
-		SiteDiscountEnabled int8            `gorm:"column:site_discount_enabled"`
-	}
-	_ = r.DB.Table("model_rule_bindings").
-		Select("mid, site_discount, site_discount_enabled").
-		Where("model = ?", model).Limit(1).Scan(&b).Error
+	b := view.catalog.bindings[model]
 	userVal, ok := discounts[model]
-	if !ok && b.Mid != "" {
+	if !ok && b != nil && b.Mid != "" {
 		userVal, ok = discounts[b.Mid]
 	}
 	if !ok || userVal <= 0 || userVal > 2 {
@@ -147,7 +140,7 @@ func (r *Relay) applyUserModelDiscount(key *identity.APIKey, model string, baseR
 	if eff.GreaterThanOrEqual(baseRatio) {
 		eff = baseRatio
 	}
-	if b.SiteDiscountEnabled == 1 && b.SiteDiscount.IsPositive() && eff.LessThan(b.SiteDiscount) {
+	if b != nil && b.SiteDiscountEnabled == 1 && b.SiteDiscount.IsPositive() && eff.LessThan(b.SiteDiscount) {
 		eff = b.SiteDiscount
 	}
 	return eff

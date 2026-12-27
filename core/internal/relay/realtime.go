@@ -143,7 +143,8 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		relayErr(c, code, "realtime requires an available rate policy without strict token bounds")
 		return
 	}
-	if !r.pinInbound(c, nil) {
+	view := r.pinInbound(c, nil)
+	if view == nil {
 		return
 	}
 	price, err := r.routePrice(c.Request.Context(), model)
@@ -187,7 +188,7 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 		},
 		orgID: key.OrgID, keyID: key.ID, reqID: entry.inv.RequestID, model: model,
 		upstream: r.ResolveUpstreamModel(ch, model), price: price,
-		ratio: r.prepareGroupRatio(key, nil, model), cost: decimal.Zero,
+		ratio: r.prepareGroupRatio(c.Request.Context(), view, key, nil, model), cost: decimal.Zero,
 	}
 
 	// 4. 先拨上游（失败则不 upgrade 客户端，直接 HTTP 502——比 upgrade 后再关体验好）

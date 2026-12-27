@@ -133,7 +133,8 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 		return
 	}
 
-	if !r.pinInbound(c, finish) {
+	view := r.pinInbound(c, finish)
+	if view == nil {
 		return
 	}
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, req.Model)
@@ -146,7 +147,7 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	reqPath := c.Request.URL.Path
 
 	estIn := countEmbeddingsTokens(req.Input, len(body))
-	groupRatio := r.prepareGroupRatio(key, inv, req.Model) // 一层+二层倍率（0011/0027），hold/capture 同值
+	groupRatio := r.prepareGroupRatio(c.Request.Context(), view, key, inv, req.Model) // 一层+二层倍率（0011/0027），hold/capture 同值
 	timeMult := decimal.NewFromInt(1)
 	var price *ModelPrice
 	var holdAmount decimal.Decimal

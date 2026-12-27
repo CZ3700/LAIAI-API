@@ -17,7 +17,7 @@ import (
 
 // The public model owns the price and quota; only the selected account's
 // model is placed on the wire. No operation here registers a new tariff.
-func (r *Relay) serveNativeOperation(c *gin.Context, key *identity.APIKey, op *nativeOperation, entry *requestLog) {
+func (r *Relay) serveNativeOperation(c *gin.Context, key *identity.APIKey, op *nativeOperation, entry *requestLog, view *routeSnapshot) {
 	ctx := c.Request.Context()
 	inv, finish := entry.inv, entry.finish
 	fail := func(code int, text string) {
@@ -31,7 +31,7 @@ func (r *Relay) serveNativeOperation(c *gin.Context, key *identity.APIKey, op *n
 		}
 	}
 	binding, rule := r.peekHoldBillingRule(ctx, key, op.model)
-	group := r.prepareGroupRatio(key, inv, op.model)
+	group := r.prepareGroupRatio(ctx, view, key, inv, op.model)
 	factor := decimal.NewFromInt(1)
 	var price *ModelPrice
 	var reserve decimal.Decimal

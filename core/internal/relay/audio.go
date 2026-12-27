@@ -99,7 +99,8 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		return
 	}
 
-	if !r.pinInbound(c, finish) {
+	view := r.pinInbound(c, finish)
+	if view == nil {
 		return
 	}
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, req.Model)
@@ -113,7 +114,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 
 	chars := int64(utf8.RuneCountInString(inputText))
 	arkFeat := extractArkAudioPreHoldFeatures(reqMap)
-	groupRatio := r.prepareGroupRatio(key, inv, req.Model)
+	groupRatio := r.prepareGroupRatio(c.Request.Context(), view, key, inv, req.Model)
 	timeMult := decimal.NewFromInt(1)
 	var price *ModelPrice
 	var cost decimal.Decimal
@@ -363,7 +364,8 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	if !r.modelAdmission(c, key, model) {
 		return
 	}
-	if !r.pinInbound(c, finish) {
+	view := r.pinInbound(c, finish)
+	if view == nil {
 		return
 	}
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, model)
@@ -375,7 +377,7 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	reqCat := inferInboundCategory(c.Request.URL.Path)
 	reqPath := c.Request.URL.Path
 
-	groupRatio := r.prepareGroupRatio(key, inv, model)
+	groupRatio := r.prepareGroupRatio(c.Request.Context(), view, key, inv, model)
 	timeMult := decimal.NewFromInt(1)
 	var price *ModelPrice
 	var cost decimal.Decimal

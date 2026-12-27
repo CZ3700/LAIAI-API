@@ -1374,7 +1374,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	reqServiceTier, _ := req["service_tier"].(string)
 	reqCat := inferInboundCategory(c.Request.URL.Path)
 	reqPath := c.Request.URL.Path
-	billingGroup := r.resolveBillingGroup(key)
+	billingGroup := routeSnap.billingGroup(key)
 	inv.GroupName = cmp.Or(billingGroup, strings.TrimSpace(key.GroupName), "default")
 
 	// 4. Hold：小报文 tiktoken / 大报文零分配启发式估算输入 + max_tokens 上限 冻结（整个重试周期只 hold 一次）
@@ -1394,7 +1394,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		holdIn = estIn * 2 // 最坏情形：全部输入按 1h 写缓存 2x
 	}
 	// 计费倍率（0011 一层 + 0027 二层 (分组,模型)）：hold/capture 取同一次值，避免中途改配置导致 release 算错
-	groupRatio := r.cachedRatioForGroup(key.OrgID, billingGroup, model)
+	groupRatio := routeSnap.groupRatio(billingGroup, model, true)
 	var holdAmount decimal.Decimal
 	if bRule != nil {
 		holdAmount = computeBillingRuleHold(binding, bRule, holdIn, holdOutput, groupRatio, timeMult, reqServiceTier)
