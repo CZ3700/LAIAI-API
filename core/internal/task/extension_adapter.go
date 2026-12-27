@@ -132,9 +132,9 @@ func (a *extensionTask) SubmitRequest(ctx context.Context, ch *relay.Channel, cr
 	// Signed video drivers are polled. Customer and platform callbacks
 	// belong to the host's encrypted delivery records, never the plugin.
 	opts, _ := payload["options"].(map[string]any)
-	_, callbackOnly := opts["callback_url"]
+	_, hasNestedCallback := opts["callback_url"]
 	RewriteUpstreamCallbackURL(payload, "")
-	if callbackOnly && len(opts) == 1 {
+	if hasNestedCallback && len(opts) == 1 {
 		delete(payload, "options")
 	}
 	payload["content"], payload["model"] = in.Content, in.Model

@@ -431,6 +431,11 @@ func (s *ExtensionStore) changeBinding(ctx context.Context, digest string, scope
 	return next, err
 }
 
+func validExtensionConfig(ch *Channel) bool {
+	return ch != nil && ch.Converter == "" && ch.Proxy == "" && ch.UpstreamPath == "" &&
+		(strings.TrimSpace(ch.HeaderOverride) == "" || ch.HeaderOverride == "{}")
+}
+
 func loadExtensionChannel(tx *gorm.DB, scope ExtensionScope) (*Channel, error) {
 	ch, err := LoadChannelForID(tx, scope.ChannelID)
 	if err != nil || ch.Status != 1 || ch.OwnerOrgID != 0 && ch.OwnerOrgID != scope.OrgID || !ch.ServesModel(scope.Model) {
@@ -446,7 +451,7 @@ func loadExtensionChannel(tx *gorm.DB, scope ExtensionScope) (*Channel, error) {
 			return nil, ErrAdapterUnavailable
 		}
 	}
-	if ch.Converter != "" || ch.Proxy != "" || ch.UpstreamPath != "" || strings.TrimSpace(ch.HeaderOverride) != "" && ch.HeaderOverride != "{}" ||
+	if !validExtensionConfig(ch) ||
 		ValidateAdvancedUpstreamURL(ch.BaseURL, ch.OwnerOrgID == 0 && AllowPrivateFromDB(tx)) != nil {
 		return nil, ErrAdapterUnavailable
 	}

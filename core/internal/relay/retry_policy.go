@@ -57,18 +57,19 @@ func policyReplay(status int, code string, sent, effects, retryable bool) bool {
 // retryBudget is owned by one logical request, including every model in the
 // fallback chain. Local admission failures never spend transport attempts.
 type retryBudget struct {
-	spec             attemptSpec
-	trace            *attemptTrace
-	tokens           *tokenWindow
-	lease            *admission.Lease
-	circuit          *CircuitPermit
-	deadline         time.Time
-	calls, limit     int
-	status           int
-	source           string
-	adapterModelPool string
-	again            bool
-	waitUntil        time.Time
+	spec               attemptSpec
+	trace              *attemptTrace
+	tokens             *tokenWindow
+	lease              *admission.Lease
+	circuit            *CircuitPermit
+	deadline           time.Time
+	calls, limit       int
+	status             int
+	source             string
+	adapterModelPool   string
+	adapterModelDenied bool
+	again              bool
+	waitUntil          time.Time
 }
 
 func (b *retryBudget) start(ctx context.Context, remaining time.Duration, limit int) {
@@ -160,12 +161,9 @@ func (b *retryBudget) take(ctx context.Context, r *Relay, w *wireWriter, q *http
 	if b.calls == 0 {
 		op = retryCredit
 	}
-	if b.adapterModelPool != "" {
-		if allowed, remaining := r.retryTokens(ctx, b.adapterModelPool, retryCheck, 0); !allowed {
-			return b.denyPool(remaining)
-		}
-	}
-	if allowed, remaining := r.retryTokens(ctx, id, op, 0); !allowed {
+	allowed, remaining, modelDenied := r.retryTokensFor(ctx, id, op, 0, b.adapterModelPool)
+	b.adapterModelDenied = modelDenied
+	if !allowed {
 		return b.denyPool(remaining)
 	}
 	if b.calls > 0 && (!b.eligible(ctx, w, 0) || q.Context().Err() != nil) {
@@ -195,11 +193,11 @@ func (b *retryBudget) reject(ctx context.Context, r *Relay, resp *http.Response,
 			wait = time.Second
 		}
 		b.waitUntil = time.Now().Add(wait)
-		scope := b.source
-		if b.adapterModelPool != "" && isModelThrottle(resp) {
-			scope = b.adapterModelPool
+		model := ""
+		if isModelThrottle(resp) {
+			model = b.adapterModelPool
 		}
-		r.retryTokens(context.WithoutCancel(ctx), scope, retryCool, wait)
+		r.retryTokensFor(context.WithoutCancel(ctx), b.source, retryCool, wait, model)
 	}
 }
 
@@ -290,12 +288,30 @@ local v = redis.call('HMGET', KEYS[1], 'u', 'c')
 local units = tonumber(v[1]) or 100
 local untilms = tonumber(v[2]) or 0
 local op = tonumber(ARGV[1])
+local model = ARGV[3]
+-- Keep the original key, balance and origin-wide cooldown. A scoped wait is
+-- another hash field, so checking both and spending is one Cluster operation.
+local function retain(deadline)
+ local ttl = math.max(3600000,deadline-now+1000)
+ if ttl > redis.call('PTTL',KEYS[1]) then redis.call('PEXPIRE',KEYS[1],ttl) end
+end
+if op < 3 and untilms > now then return untilms-now end
+if model ~= '' and op ~= 4 then
+ local deadline = tonumber(redis.call('HGET',KEYS[1],model)) or 0
+ if op == 3 then
+  deadline = math.max(deadline,now+tonumber(ARGV[2]))
+  redis.call('HSET',KEYS[1],model,deadline)
+  retain(deadline)
+  return 0
+ end
+ -- -1 denotes exhausted retry tokens. Values below -1 are scoped waits.
+ if deadline > now then return now-deadline-1 end
+ if deadline > 0 then redis.call('HDEL',KEYS[1],model) end
+end
 if op == 0 or op == 1 then
- if untilms > now then return untilms-now end
  if op == 0 then return 0 end
  units = math.min(100, units+1)
 elseif op == 2 then
- if untilms > now then return untilms-now end
  if units < 10 then return -1 end
  units = units-10
 elseif op == 3 then
@@ -304,19 +320,29 @@ elseif op == 4 then
  units = math.min(100,units+10)
 end
 redis.call('HSET',KEYS[1],'u',units,'c',untilms)
-redis.call('PEXPIRE',KEYS[1],math.max(3600000,untilms-now+1000))
+retain(untilms)
 return 0
 `)
 
 func (r *Relay) retryTokens(ctx context.Context, id string, op retryAction, wait time.Duration) (bool, time.Duration) {
+	allowed, remaining, _ := r.retryTokensFor(ctx, id, op, wait, "")
+	return allowed, remaining
+}
+
+// The last result identifies a model-only block. Before sending, another
+// account on this channel can still serve an unpinned request.
+func (r *Relay) retryTokensFor(ctx context.Context, id string, op retryAction, wait time.Duration, model string) (allowed bool, remaining time.Duration, modelDenied bool) {
 	if r.invRedis != nil {
 		ctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
 		defer cancel()
-		v, err := sharedRetry.Run(ctx, r.invRedis, []string{"laiai:retry:v1:" + id}, int(op), wait.Milliseconds()).Int64()
+		v, err := sharedRetry.Run(ctx, r.invRedis, []string{"laiai:retry:v1:" + id}, int(op), wait.Milliseconds(), model).Int64()
 		if err != nil {
-			return false, 0
+			return false, 0, false
 		}
-		return v == 0, time.Duration(max(v, 0)) * time.Millisecond
+		if v < -1 {
+			return false, time.Duration(-v-1) * time.Millisecond, true
+		}
+		return v == 0, time.Duration(max(v, 0)) * time.Millisecond, false
 	}
 	p := &r.retries
 	p.mu.Lock()
@@ -333,25 +359,31 @@ func (r *Relay) retryTokens(ctx context.Context, id string, op retryAction, wait
 		}
 		p.lastSweep = now
 	}
+	if op == retryCheck || op == retryCredit || op == retrySpend {
+		if until := p.local[id].until; until.After(now) {
+			return false, until.Sub(now), false
+		}
+		if model != "" {
+			if until := p.local[id+"/"+model].until; until.After(now) {
+				return false, until.Sub(now), true
+			}
+		}
+	}
+	if op == retryCool && model != "" {
+		id += "/" + model
+	}
 	b, found := p.local[id]
 	if !found {
 		b.units = 100
 	}
 	switch op {
-	case retryCredit, retryCheck:
-		if b.until.After(now) {
-			return false, b.until.Sub(now)
-		}
-		if op == retryCheck {
-			return true, 0
-		}
+	case retryCheck:
+		return true, 0, false
+	case retryCredit:
 		b.units = min(100, b.units+1)
 	case retrySpend:
-		if b.until.After(now) {
-			return false, b.until.Sub(now)
-		}
 		if b.units < 10 {
-			return false, 0
+			return false, 0, false
 		}
 		b.units -= 10
 	case retryRefund:
@@ -363,7 +395,7 @@ func (r *Relay) retryTokens(ctx context.Context, id string, op retryAction, wait
 	}
 	b.touched = now
 	p.local[id] = b
-	return true, 0
+	return true, 0, false
 }
 
 // A managed service can execute tools or mutate stored conversation state.

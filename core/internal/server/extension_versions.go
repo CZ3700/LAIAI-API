@@ -156,6 +156,9 @@ func (s *Server) extensionApprove(c *gin.Context) {
 		extensionFailure(c, err)
 		return
 	}
+	// A renewal may make an already bound version eligible again, with
+	// no binding revision change to evict a cached negative decision.
+	s.invalidateCache(relay.KindChannel, "")
 	c.JSON(http.StatusOK, gin.H{"approved_until": req.Until})
 }
 func (s *Server) extensionSwitch(action string) gin.HandlerFunc {

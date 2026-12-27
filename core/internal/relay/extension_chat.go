@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/adapterhost"
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
 )
@@ -27,7 +29,7 @@ func (r *Relay) acceptsChatCandidate(snap *routeSnapshot, key *identity.APIKey, 
 	if !usesExtension(ch) {
 		return e.sessionRef == nil
 	}
-	if e.operation != ModeChat || e.vendor != nil {
+	if e.operation != ModeChat || e.vendor != nil || !validExtensionConfig(ch) {
 		return false
 	}
 	// An existing reference may outlive the default release. Its exact
@@ -75,6 +77,9 @@ func (e *ExtensionCall) buildRequest(ctx context.Context, ch *Channel, credentia
 		req["stream"] = stream
 	}
 	body, err := e.encode(ctx, req)
+	if errors.Is(err, adapterhost.ErrIsolation) || errors.Is(err, adapterhost.ErrUnavailable) {
+		return nil, &protocolProblem{http.StatusServiceUnavailable, "service_unavailable", "", "adapter unavailable"}
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -50,7 +50,7 @@ func TestExchangeArrivalDeadline(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				for i := 0; i < 32; i++ {
+				for range 32 {
 					r := frameReader{strings.NewReader("{}\n"), tc.arrival}
 					s := Session{cmd: cmd, encoder: json.NewEncoder(io.Discard), scanner: bufio.NewScanner(r)}
 					err := s.exchange(delayedWaiter{t.Context()}, &wire.Request{}, &wire.Reply{}, time.Millisecond)

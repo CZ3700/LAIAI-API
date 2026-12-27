@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"github.com/laiai/laiai-next/core/internal/testredis"
@@ -114,6 +115,17 @@ func TestPGAdapterRouteOwnership(t *testing.T) {
 	if w := f.chat(t, "restored", textInput()); w.Code != 200 || signed.Load() != 2 || native.Load() != 2 {
 		t.Errorf("restored trust did not recover signed route (HTTP %d)", w.Code)
 	}
+	// A channel edit incompatible with signed routing must not keep
+	// competing on stale activation metadata.
+	mediaSQL(t, rig.db, "UPDATE channels SET upstream_path='/unrelated' WHERE id=?", f.channel)
+	rig.app.srv.relay.InvalidateCache(relay.KindAll, "")
+	if w := f.chat(t, "misconfigured", textInput()); w.Code != 200 || signed.Load() != 2 || native.Load() != 3 {
+		t.Errorf("invalid signed channel hid eligible route, HTTP %d", w.Code)
+	}
+	if w := f.chat(t, "same", textInput()); w.Code == 200 || signed.Load() != 2 || native.Load() != 3 {
+		t.Errorf("invalid signed pin dispatched, HTTP %d", w.Code)
+	}
+	mediaSQL(t, rig.db, "UPDATE channels SET upstream_path='' WHERE id=?", f.channel)
 	setPriority(false)
 	if w := f.chat(t, "new", textInput()); w.Code != 200 || signed.Load() != 2 {
 		t.Fatal("new session did not take native preference")
@@ -420,5 +432,166 @@ func TestPGAdapterTaskRouteOwnership(t *testing.T) {
 		if w.Code != 202 || signed.Load() != 1 || ark.submits.Load() != tc.native {
 			t.Fatalf("route HTTP %d, signed=%d native=%d", w.Code, signed.Load(), ark.submits.Load())
 		}
+	}
+}
+
+func TestPGAdapterAccountPool(t *testing.T) {
+	var calls atomic.Int32
+	var first atomic.Value
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			first.Store(r.Header.Get("Authorization"))
+			w.Header().Set("X-RateLimit-Scope", "model")
+			w.Header().Set("Retry-After", "90")
+			w.WriteHeader(429)
+			return
+		}
+		if r.Header.Get("Authorization") == first.Load() {
+			t.Error("cooled account received another request")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"result":{"text":"ok","stop":"stop"}}`)
+	}))
+	defer up.Close()
+	rig, f := newPGAdapterRig(t, up.URL)
+	w, _ := rig.app.doAdmin(t, "POST", fmt.Sprintf("/api/admin/channels/%d/credentials", f.channel), map[string]any{"api_key": "synthetic-secondary"})
+	if w.Code != 201 {
+		t.Fatalf("second account HTTP %d", w.Code)
+	}
+	mediaSQL(t, rig.db, "UPDATE channels SET credential_mode='polling' WHERE id=?", f.channel)
+	f.activateSigned(t, f.pkg(t, "1.0.0", "mapping", "", false), map[string]string{"429": "rate_limit"})
+	shareAdapterPool(t, rig)
+	if w := f.chat(t, "pinned", textInput()); w.Code != 429 || calls.Load() != 1 {
+		t.Fatalf("expected one throttle, got HTTP %d", w.Code)
+	}
+	other := *f
+	other.srv = rig.other
+	if w := other.chat(t, "pinned", textInput()); w.Code == 200 || calls.Load() != 1 {
+		t.Error("pinned request switched account")
+	}
+	for i := range 4 {
+		if w := other.chat(t, "", textInput()); w.Code != 200 || calls.Load() != int32(i+2) {
+			t.Fatalf("healthy sibling unavailable on request %d, HTTP %d", i, w.Code)
+		}
+	}
+}
+
+func TestPGAdapterChildSelection(t *testing.T) {
+	var north, south atomic.Int32
+	target := func(deployment string, count *atomic.Int32) *httptest.Server {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			count.Add(1)
+			var req map[string]any
+			if json.NewDecoder(r.Body).Decode(&req) != nil || req["model_id"] != deployment {
+				t.Error("child model mapping changed")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"result":{"text":"ok","stop":"stop"}}`)
+		}))
+		t.Cleanup(up.Close)
+		return up
+	}
+	a, b := target("north", &north), target("south", &south)
+	rig, f := newPGAdapterRig(t, a.URL)
+	for _, child := range []struct {
+		id        int
+		name, url string
+	}{{11, "north", a.URL}, {12, "south", b.URL}} {
+		mediaSQL(t, rig.db, `INSERT INTO channel_configs(id,name,provider_type,base_url,api_key_enc,status) SELECT ?,?,provider,?,credential_enc,1 FROM channels WHERE id=?`, child.id, child.name, child.url, f.channel)
+		mediaSQL(t, rig.db, `INSERT INTO channel_sub_targets(channel_id,config_id,status,priority_override,model_mapping_json) VALUES(?,?,1,?,?)`, f.channel, child.id, child.id, fmt.Sprintf(`{"fx-model":%q}`, child.name))
+	}
+	digest := f.publish(t, f.pkg(t, "1.0.0", "mapping", "", false), "")
+	activate := func(id int) {
+		f.post(t, digest, "activate", map[string]any{"org_id": f.org, "channel_id": f.channel, "config_id": id, "model": "fx-model", "expected_revision": 0, "rollout_bps": 10000}, 200)
+	}
+	activate(11)
+	if w := f.chat(t, "pinned", textInput()); w.Code != 200 || north.Load() != 1 || south.Load() != 0 {
+		t.Fatalf("higher unbound child masked north, HTTP %d", w.Code)
+	}
+	activate(12)
+	if w := f.chat(t, "new", textInput()); w.Code != 200 || north.Load() != 1 || south.Load() != 1 {
+		t.Fatalf("new release unavailable, HTTP %d", w.Code)
+	}
+	if w := f.chat(t, "pinned", textInput()); w.Code != 200 || north.Load() != 2 || south.Load() != 1 {
+		t.Fatalf("pin did not retain config 11, HTTP %d", w.Code)
+	}
+	mediaSQL(t, rig.db, "UPDATE channel_configs SET status=0 WHERE id=11")
+	rig.app.srv.relay.InvalidateCache(relay.KindAll, "")
+	if w := f.chat(t, "pinned", textInput()); w.Code == 200 || north.Load() != 2 || south.Load() != 1 {
+		t.Error("disabled child silently changed config")
+	}
+}
+
+func TestAdapterWorkerEligibility(t *testing.T) {
+	var signed, native, mapped atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/generate" || r.URL.Path == "/v2/generate" {
+			if r.URL.Path == "/v1/generate" {
+				mapped.Add(1)
+			} else {
+				signed.Add(1)
+			}
+			fmt.Fprint(w, `{"result":{"text":"ok","stop":"stop"}}`)
+			return
+		}
+		native.Add(1)
+		fmt.Fprint(w, protocolChatOK)
+	}))
+	defer up.Close()
+	f := startExtensionFixture(t, up.URL, true)
+	w, _ := f.srv.doAdmin(t, "POST", "/api/admin/channels", map[string]any{"name": "alt", "provider": "openai", "base_url": up.URL, "models": []string{"fx-model"}, "api_key": "synthetic"})
+	if w.Code != 201 {
+		t.Fatalf("native channel HTTP %d", w.Code)
+	}
+	mediaSQL(t, f.db, "UPDATE channels SET priority=300 WHERE id=?", f.channel)
+	first := f.activateSigned(t, f.pkg(t, "1.0.0", "mapping", "", false), nil)
+	second := f.publish(t, f.pkg(t, "2.0.0", "js", extensionScript, false), first)
+	// This fixture is outside the one-basis-point rollout. It must retain
+	// the prior mapping even on a gateway without a usable JS worker.
+	f.post(t, second, "activate", map[string]any{"org_id": f.org, "channel_id": f.channel, "model": "fx-model", "expected_revision": 1, "rollout_bps": 1}, 200)
+	trusted := f.srv.srv.relay.Extensions
+	t.Setenv("LAIAI_ADAPTER_WORKER_SHA256", strings.Repeat("0", 64))
+	disabled := relay.NewExtensionStore(f.db)
+	f.srv.srv.relay.Extensions = disabled
+	f.srv.srv.relay.InvalidateCache(relay.KindAll, "")
+	if w := f.chat(t, "rollout", textInput()); w.Code != 200 || mapped.Load() != 1 || signed.Load() != 0 || native.Load() != 0 {
+		t.Errorf("unselected worker suppressed prior signed mapping, HTTP %d", w.Code)
+	}
+	f.srv.srv.relay.Extensions = trusted
+	f.switchVersion(t, second, "activate", 2, 200)
+	if w := f.chat(t, "bound", textInput()); w.Code != 200 || signed.Load() != 1 || native.Load() != 0 {
+		t.Fatalf("approved worker unavailable, HTTP %d", w.Code)
+	}
+	// A release approved on one gateway is not evidence that the receiving
+	// gateway has an attested worker on disk.
+	f.srv.srv.relay.Extensions = disabled
+	f.srv.srv.relay.InvalidateCache(relay.KindAll, "")
+	if w := f.chat(t, "bound", textInput()); w.Code != http.StatusServiceUnavailable || signed.Load() != 1 || native.Load() != 0 {
+		t.Fatalf("pinned worker must fail closed as unavailable, HTTP %d", w.Code)
+	}
+	if w := f.chat(t, "fresh", textInput()); w.Code != 200 || signed.Load() != 1 || native.Load() != 1 {
+		t.Errorf("disabled worker masked native route, HTTP %d", w.Code)
+	}
+}
+
+func TestAdapterRenewedDefault(t *testing.T) {
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"result":{"text":"ok","stop":"stop"}}`)
+	}))
+	defer up.Close()
+	f := startExtensionFixture(t, up.URL, false)
+	digest := f.activateSigned(t, f.pkg(t, "1.0.0", "mapping", "", false), nil)
+	mediaSQL(t, f.db, "UPDATE adapter_versions SET approved_until=? WHERE digest=?", time.Now().Unix()-1, digest)
+	f.srv.srv.relay.InvalidateCache(relay.KindAll, "")
+	if w := f.chat(t, "before", textInput()); w.Code == 200 || calls.Load() != 0 {
+		t.Fatal("expired default was dispatched")
+	}
+	f.post(t, digest, "approve", map[string]any{"until": time.Now().Add(time.Hour).Unix()}, 200)
+	if w := f.chat(t, "after", textInput()); w.Code != 200 || calls.Load() != 1 {
+		t.Fatalf("renewed release hidden by stale snapshot, HTTP %d", w.Code)
 	}
 }

@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"sync"
 
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
@@ -13,8 +14,9 @@ import (
 type extensionRoute struct {
 	key                       forward.AdapterKey
 	digest, signer, publicKey string
+	workerDigest              string
 	approvedUntil             int64
-	stream                    bool
+	stream, needsWorker       bool
 }
 
 type ExtensionSnapshot struct {
@@ -51,13 +53,20 @@ func (s *ExtensionStore) snapshot(tx *gorm.DB) (*ExtensionSnapshot, error) {
 	}
 	defer rows.Close()
 	versions := map[string]extensionRoute{}
+	workerReady := sync.OnceValue(s.worker.HasTrustedExecutable)
 	for rows.Next() {
 		var v ExtensionVersion
 		if err := tx.ScanRows(rows, &v); err != nil {
 			return nil, err
 		}
-		if _, ad, err := s.checkedVersion(v, true); err == nil {
-			versions[v.Digest] = extensionRoute{key: ad.manifest.AdapterKey, digest: v.Digest, signer: v.SigningKey, publicKey: string(s.keys[v.SigningKey]), approvedUntil: v.ApprovedUntil, stream: ad.manifest.Features.Stream}
+		_, ad, err := s.checkedVersion(v, true)
+		if err != nil {
+			continue
+		}
+		versions[v.Digest] = extensionRoute{
+			key: ad.manifest.AdapterKey, digest: v.Digest, stream: ad.manifest.Features.Stream,
+			signer: v.SigningKey, publicKey: string(s.keys[v.SigningKey]), approvedUntil: v.ApprovedUntil,
+			needsWorker: ad.manifest.Driver == "js",
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -74,9 +83,19 @@ func (s *ExtensionStore) snapshot(tx *gorm.DB) (*ExtensionSnapshot, error) {
 			selection.PreviousVersion, selection.PreviousDigest = previous.key.Version, previous.digest
 		}
 		_, digest, err := (*forward.Resolver)(nil).ResolveAdapter(binding.Target.OrgID, selection)
-		if err == nil {
-			snapshot.routes[binding.Target] = versions[digest]
+		if err != nil {
+			continue
 		}
+		// Resolve the stable rollout before checking local execution support.
+		// An unavailable JS worker cannot hide a selected mapping release.
+		selected := versions[digest]
+		if selected.needsWorker {
+			if !workerReady() {
+				continue
+			}
+			selected.workerDigest = s.worker.SHA256
+		}
+		snapshot.routes[binding.Target] = selected
 	}
 	return snapshot, nil
 }
@@ -86,7 +105,8 @@ func (snapshot *ExtensionSnapshot) route(s *ExtensionStore, target extensionTarg
 		return extensionRoute{}, false
 	}
 	route, ok := snapshot.routes[target]
-	return route, ok && route.key.Provider == provider && s.now().Unix() < route.approvedUntil && string(s.keys[route.signer]) == route.publicKey
+	return route, ok && route.key.Provider == provider && s.now().Unix() < route.approvedUntil &&
+		string(s.keys[route.signer]) == route.publicKey && (route.workerDigest == "" || route.workerDigest == s.worker.SHA256)
 }
 
 func (r *Relay) extensionSnapshot(ctx context.Context, snap *routeSnapshot) (*ExtensionSnapshot, error) {
@@ -125,6 +145,9 @@ func projectCandidate(cand *routedCandidate, allowed func(*Channel, uint64, stri
 // Restrict ordinary, unpinned submissions before priority and weight selection.
 // Existing tasks still load their exact channel and reference directly.
 func (s *ExtensionStore) PickTaskChannel(ctx context.Context, r *Relay, key *identity.APIKey, model string, exclude, failedSubs map[uint64]bool, native func(provider, converter string) bool) (*Channel, error) {
+	if s == nil || s.db == nil || key == nil || native == nil {
+		return nil, ErrNoChannel
+	}
 	var snap *routeSnapshot
 	var err error
 	if r != nil {
@@ -139,6 +162,9 @@ func (s *ExtensionStore) PickTaskChannel(ctx context.Context, r *Relay, key *ide
 	allowed := func(ch *Channel, configID uint64, provider string) bool {
 		if native(provider, ch.Converter) {
 			return true
+		}
+		if !validExtensionConfig(ch) {
+			return false
 		}
 		target := extensionTarget{ExtensionScope: ExtensionScope{OrgID: key.OrgID, ChannelID: ch.ID, ConfigID: configID, Model: model}, Operation: "video.task"}
 		_, ok := snap.extensions.route(s, target, provider)

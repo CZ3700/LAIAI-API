@@ -1713,6 +1713,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		if payload.protocol.ws != nil {
 			class = "ws_turn"
 		}
+		budget.adapterModelDenied = false
 		budget.adapterModelPool = ""
 		if extension != nil {
 			budget.adapterModelPool = adapterModelPool(upReq, ch, credID, upModel)
@@ -1729,7 +1730,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			activeSlotRelease = func() {}
 			lastStatus = budget.status
 			if skip {
-				cursor.fail(ch, 0, false)
+				cursor.fail(ch, credID, budget.adapterModelDenied && extension != nil && !extension.pinned)
 				continue
 			}
 			break

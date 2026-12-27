@@ -88,7 +88,7 @@ type ExtensionCall struct {
 }
 
 func (s *ExtensionStore) Pin(ctx context.Context, snapshot *ExtensionSnapshot, ch *Channel, orgID, keyID uint64, model, operation, reference string, stream, continuation bool) (*ExtensionCall, error) {
-	if s == nil || len(s.keys) == 0 || ch == nil || orgID == 0 || keyID == 0 || len(reference) > 512 || ch.OwnerOrgID != 0 && ch.OwnerOrgID != orgID {
+	if s == nil || len(s.keys) == 0 || !validExtensionConfig(ch) || orgID == 0 || keyID == 0 || len(reference) > 512 || ch.OwnerOrgID != 0 && ch.OwnerOrgID != orgID {
 		return nil, ErrAdapterUnavailable
 	}
 	now := s.now()

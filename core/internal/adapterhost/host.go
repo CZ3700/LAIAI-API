@@ -53,7 +53,10 @@ type Session struct {
 	isolated, closed bool
 }
 
-func (c Config) trustedExecutable() bool {
+// HasTrustedExecutable checks only the installed binary. Route planning can
+// reject an unavailable driver without starting a process or running a script.
+// Open repeats this check and still requires the live sandbox acknowledgement.
+func (c Config) HasTrustedExecutable() bool {
 	if !filepath.IsAbs(c.Worker) || len(c.SHA256) != 64 {
 		return false
 	}
@@ -67,7 +70,7 @@ func (c Config) trustedExecutable() bool {
 	}
 	defer file.Close()
 	info, e := file.Stat()
-	if e != nil || !os.SameFile(entry, info) || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || info.Size() > 128<<20 {
+	if e != nil || !os.SameFile(entry, info) || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || info.Mode().Perm()&0111 == 0 || info.Size() > 128<<20 {
 		return false
 	}
 	h := sha256.New()
@@ -98,7 +101,7 @@ func Open(ctx context.Context, c Config, script, digest, operation string) (*Ses
 			<-slots
 		}
 	}()
-	if !c.trustedExecutable() {
+	if !c.HasTrustedExecutable() {
 		return nil, ErrIsolation
 	}
 	cmd := exec.Command(c.Worker)
