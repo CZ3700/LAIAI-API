@@ -165,8 +165,19 @@ func planNativeProtocol(in *SubmitInput, ad Adaptor, provider, model string, pol
 	in.protocol = nativeProtocol{}
 	if _, ok := ad.(klingTask); ok {
 		_, action := klingSubmitFields(*in)
-		in.protocol = nativeProtocol{Version: "kling-v1", Action: action}
+		native := in.InboundPath == "/v1/videos/text2video" || in.InboundPath == "/v1/videos/image2video"
+		if native && (in.InboundPath != "/v1/videos/"+action || slices.Contains(policy.DisabledAdapters, provider+"/"+action+"/kling-v1")) {
+			return errUnsupportedAction
+		}
+		in.protocol = nativeProtocol{Version: "kling-v1", Action: action, Native: native}
 		return nil
+	}
+	if _, ok := ad.(hailuoTask); ok && in.InboundPath == "/v1/video_generation" {
+		if slices.Contains(policy.DisabledAdapters, provider+"/generation/hailuo-v1") {
+			return errUnsupportedAction
+		}
+		in.protocol = nativeProtocol{Version: "hailuo-v1", Action: "generation", Native: true}
+		return planHailuoV1(in, model)
 	}
 	if !in.versioned {
 		return nil

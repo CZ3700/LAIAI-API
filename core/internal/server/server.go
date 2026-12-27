@@ -614,7 +614,8 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		vg.POST("/v1/videos/:id/remix", ts.HandleRemix)
 		vg.POST("/v1/videos/edits", ts.HandleEdit)
 		vg.POST("/v1/videos/extensions", ts.HandleExtend)
-		vg.GET("/v1/videos/*rest", ts.HandleVideosWildcardGet)
+		vendors := vendorIngress{opts.VendorIngress, rg, vg, rl, ts}
+		vg.GET("/v1/videos/*rest", vendors.videoGet())
 		vg.HEAD("/v1/videos/*rest", ts.HandleVideosWildcardGet)
 		vg.DELETE("/v1/videos/*rest", ts.HandleVideosWildcardDelete)
 		vg.GET("/v1/tasks/:id", ts.HandleGet)
@@ -627,7 +628,7 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 		vg.GET("/mj/task/:id/fetch", ts.HandleMJFetch)
 		vg.POST("/mj/task/list-by-condition", ts.HandleMJList)
 		vg.GET("/mj/image/:id", ts.HandleMJImage)
-		vendorIngress{opts.VendorIngress, rg, vg, rl, ts}.register()
+		vendors.register()
 	}
 	// Public vendor callback webhook (HMAC-verified against task_id + safety_identifier).
 	r.POST("/api/v1/relay/vendor-callback", bodyLimit(1<<20), s.taskService.HandleVendorCallback)

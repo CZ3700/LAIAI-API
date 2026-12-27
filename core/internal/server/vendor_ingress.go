@@ -70,6 +70,7 @@ func (v vendorIngress) model(method, path, family string, providers []string, pr
 }
 
 func (v vendorIngress) register() {
+	v.registerVideoV1()
 	ark := []string{"volcengine", "modelark", "atp_video"}
 	v.task("POST", "/api/v3/contents/generations/tasks", "doubao", ark, "/doubao", v.ts.HandleArkNativeCreate)
 	v.task("GET", "/api/v3/contents/generations/tasks/:id", "doubao", ark, "/doubao", v.ts.HandleArkNativeGet)

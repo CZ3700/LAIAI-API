@@ -140,6 +140,11 @@ func (s *Service) submitHTTP(c *gin.Context, key *identity.APIKey, in SubmitInpu
 	if t != nil && t.WorkflowVersion == 2 && in.IdempotencyKey != "" {
 		c.Header("Idempotency-Retention", "86400")
 	}
+	// A replay of a terminal vendor rejection must not turn into a new
+	// success envelope. Do not replay stored upstream diagnostics to clients.
+	if err == nil && t != nil && t.Status == StatusFailed && t.ReasonCode == submitRejected && relay.VendorFamily(ctx) != "" {
+		return nil, &UpstreamRejectedError{StatusCode: 400, Message: "task parameters were rejected"}
+	}
 	return t, err
 }
 

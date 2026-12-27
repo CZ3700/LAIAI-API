@@ -169,6 +169,12 @@ func klingSubmitFields(in SubmitInput) (map[string]any, string) {
 
 func klingSubmitBody(in SubmitInput) ([]byte, string) {
 	payload, action := klingSubmitFields(in)
+	if in.protocol.Native {
+		delete(payload, "model")
+		if v, ok := payload["duration"].(float64); ok {
+			payload["duration"] = strconv.FormatFloat(v, 'f', -1, 64)
+		}
+	}
 	body, _ := json.Marshal(payload)
 	return body, action
 }
@@ -249,6 +255,9 @@ func (klingTask) ParseSubmit(resp *http.Response) (string, error) {
 		return "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if err := videoV1ParameterError(resp, raw); err != nil {
+			return "", err
+		}
 		return "", fmt.Errorf("kling: submit status %d", resp.StatusCode)
 	}
 	var parsed klingSubmitResp

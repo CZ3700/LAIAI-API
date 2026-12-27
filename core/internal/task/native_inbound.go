@@ -310,7 +310,7 @@ func (s *Service) HandleViduNativeCreate(c *gin.Context) {
 	}
 	view := taskToOfficialView(t)
 	view.ViduType = forward.InferViduType(c.Request.URL.Path)
-	c.JSON(http.StatusOK, forward.WrapViduCreate(view, rawCopy))
+	writeVendorReceipt(c, t, forward.WrapViduCreate(view, rawCopy))
 }
 
 // HandleViduNativeGet 处理 GET /ent/v2/tasks/:id/creations。
@@ -365,7 +365,7 @@ func (s *Service) HandleMiniMaxV2NativeCreate(c *gin.Context) {
 		s.writeSubmitError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, forward.WrapMiniMaxV2Create(taskToOfficialView(t)))
+	writeVendorReceipt(c, t, forward.WrapMiniMaxV2Create(taskToOfficialView(t)))
 }
 
 // HandleMiniMaxV2NativeGet 处理 GET /v2/query/video_generation/:id 与 ?task_id=...。
@@ -420,7 +420,7 @@ func (s *Service) HandleKlingV3NativeCreate(c *gin.Context) {
 		s.writeSubmitError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, forward.WrapKlingV3Create(taskToOfficialView(t)))
+	writeVendorReceipt(c, t, forward.WrapKlingV3Create(taskToOfficialView(t)))
 }
 
 // HandleKlingV3NativeList 处理 GET /tasks?task_ids=id1,id2。
@@ -516,7 +516,7 @@ func (s *Service) HandleDashScopeNativeCreate(c *gin.Context) {
 		s.writeSubmitError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, forward.WrapDashScopeCreate(taskToOfficialView(t)))
+	writeVendorReceipt(c, t, forward.WrapDashScopeCreate(taskToOfficialView(t)))
 }
 
 // HandleDashScopeNativeGet 处理 GET /api/v1/tasks/:id（按任务所属原始入站路径自动回包 DashScope / OpenAI）。

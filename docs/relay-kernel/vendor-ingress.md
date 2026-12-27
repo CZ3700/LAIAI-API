@@ -13,3 +13,11 @@
 仅静态注册的路径会去掉表中前缀，不接受按客户参数任意重写。创建仍须有该组织和模型的可用渠道、凭据、价格和能力。带前缀的查询仅返回满足原有组织、密钥、模型权限且厂商匹配的任务。v2 使用首次实际派发的厂商，后续步骤切换供应商时不改变查询身份。错误的任务查询返回 404。厂商不同的幂等复用返回冲突，不重新生成。无前缀的原有入口不增加限制。
 
 执行 `LAIAI_TEST_CADDY=1 go test -tags=sonic -count=1 -race ./core/internal/server -run '^TestE05Vendor'`。需要本地 PostgreSQL 测试库和 Caddy。独立管理服务仅允许健康检查通过，任何转发误入直接失败。全前缀未授权不出站、双入口创建和查询、跨服务商隐藏、复用及管理角色隔离分开断言。实际支持的参数及上游能力须分别验证，别名注册本身不能作为协议通过证据。
+
+## 海螺与可灵 v1
+
+- `hailuo` 同时开放有、无 `/hailuo` 前缀的 `POST /v1/video_generation`、`GET /v1/query/video_generation?task_id=…`、`GET /v1/files/retrieve?file_id=…`，以及 `GET /hailuo/v1/query/video_generation/:id`。要求 `hailuo` 渠道。文件号是平台任务号，成功后才可取件。查询只读本地快照。
+- `kling` 同时开放有、无 `/kling` 前缀的 `POST /v1/videos/{text2video,image2video}` 与对应 `GET …/:id`。要求 `kling` 渠道。提交以最终模型覆盖 `model_name`，不重复写入 `model`，动作按路径锁定。查询动作必须匹配原任务。原有 `/v1/videos/:id` 和下载入口保持原状。
+- 海螺时长与分辨率按最终模型决定，参考 [文生视频](https://platform.minimax.io/docs/api-reference/video-generation-t2v)、[图生视频](https://platform.minimax.io/docs/api-reference/video-generation-i2v) 和 [首尾帧](https://platform.minimax.io/docs/api-reference/video-generation-fl2v)。可灵 v1 仅支持 5 / 10 秒 std 或 pro 的静音任务。新入口不透传客户端回调、外部任务号、未计价音轨及未知选项。仍沿用配置的原有计量规则，没有重新定价。用户要使用平台托管下载，应为对应组织和模型启用 v2 工作流。旧流程沿用原下载地址。
+- 新入口遇到明确拒绝时退回预留。相同幂等键重放仍返回 400。缺少可信回执时返回 HTTP 202、原任务号和 `phase=confirming`。应按原任务号查询，避免再次提交。v2 幂等键有效期与原通道一致。未开启的旧端点原始状态码不变。
+- `TestE05VideoV1` 使用独立网关、轮询实例和本地合成上游，覆盖两种路径、可灵两种动作、海螺二跳文件获取、查询隐藏、错误、确认中重放和 PostgreSQL 核账。`TestE05VideoFields` 与 `TestE05VideoAck` 验证字段、模型映射后的默认值、矛盾回执和拒绝条件。没有向真实厂商发请求。

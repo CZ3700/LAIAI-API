@@ -87,6 +87,9 @@ func (hailuoTask) ParseSubmit(resp *http.Response) (string, error) {
 		return "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if err := videoV1ParameterError(resp, raw); err != nil {
+			return "", err
+		}
 		return "", fmt.Errorf("hailuo: submit status %d", resp.StatusCode)
 	}
 	var parsed struct {

@@ -463,7 +463,7 @@ func (s *Service) HandleArkNativeCreate(c *gin.Context) {
 		s.writeSubmitError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, forward.WrapVolcengineCreate(taskToOfficialView(t)))
+	writeVendorReceipt(c, t, forward.WrapVolcengineCreate(taskToOfficialView(t)))
 }
 
 // HandleArkNativeGet 处理 GET /api/v3/contents/generations/tasks/:id。
