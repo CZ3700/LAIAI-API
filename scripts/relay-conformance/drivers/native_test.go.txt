@@ -17,7 +17,7 @@ func (p g2Channel) ollama() bool { return p.ID == 4 && p.Dialect == "ollama" }
 func (p g2Channel) native() bool { return p.ID == 14 || p.ID == 24 || p.ollama() || p.cloud() }
 
 func (p g2Channel) setNativeAuth(h http.Header, key string) {
-	if p.ollama() || p.ID == 33 {
+	if p.ollama() || p.ID == 33 || p.app() {
 		h.Set("Authorization", "Bearer "+key)
 		return
 	}
@@ -31,6 +31,13 @@ func (p g2Channel) setNativeAuth(h http.Header, key string) {
 
 func (p g2Channel) nativeInput(kind string) g2Value {
 	text := "海风 \n" + p.Model + " " + kind
+	if p.app() {
+		mode := "blocking"
+		if kind == "stream" {
+			mode = "streaming"
+		}
+		return g2Value{"inputs": g2Value{}, "query": text, "user": "fixture-user-" + kind, "auto_generate_name": false, "response_mode": mode}
+	}
 	if p.ID == 33 {
 		return g2Value{
 			"messages":        []any{g2Value{"role": "user", "content": []any{g2Value{"text": text}}}},
@@ -55,6 +62,10 @@ func g2NativeOrigin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Requ
 	want := g2Body(p, row.Kind)
 	ok = ok && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json")
 	if p.cloud() {
+		if p.app() {
+			g2DifyOrigin(row, p, w, r, got, observed, ok)
+			return
+		}
 		if p.ID == 33 {
 			g2BedrockOrigin(row, p, w, r, got, observed, ok)
 			return

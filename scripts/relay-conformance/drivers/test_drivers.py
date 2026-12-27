@@ -5,6 +5,24 @@ import run as probe
 
 
 class DriverTest(unittest.TestCase):
+    def test_dify_requires_one_message_application_and_client_termination(self):
+        app, = probe.Apps.profiles()
+        self.assertEqual(37, app["id"])
+        self.assertEqual("https://api.dify.ai", app["target"])
+        self.assertEqual("/v1/chat-messages", probe.endpoint(app, "stream"))
+        row = copy.deepcopy(self.row)
+        row.update(id=app["id"], model=app["model"], text=probe.answer(app))
+        call = row["calls"][0]
+        call.update(model=app["model"], path="/v1/chat-messages", auth="bearer")
+        self.assertEqual([], probe.failures(app, row))
+        for change in (dict(stream=False), dict(matches=False), dict(auth="invalid"), dict(path="/v1/workflows/run")):
+            observed = dict(row, calls=[dict(call, **change)])
+            self.assertIn("wire", probe.failures(app, observed))
+        self.assertIn("delivery", probe.failures(app, dict(row, model="")))
+        self.assertIn("terminal", probe.failures(app, dict(row, done=0)))
+        self.assertEqual([], probe.failures(app, dict(row, finish=["message_end"]), direct=True))
+        self.assertIn("delivery", probe.failures(app, dict(row, finish=["message_end"])))
+
     def test_cloud_registrations_preserve_host_and_auth_contracts(self):
         aws, gcp = probe.Cloud.profiles()
         self.assertEqual((33, 41), (aws["id"], gcp["id"]))

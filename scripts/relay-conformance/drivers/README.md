@@ -2,16 +2,20 @@
 
 ## 按参考标签合并
 
-四个目录分别由下文的 `chat`、`retrieval`、`ollama` 和 `cloud` 采集。使用同一干净提交和同一套夹具。`catalog.py` 按完整提交复核构建身份、原始观测、清单及直连结果。输出 `channels.tsv` 和 `summary.json`。候选有差异仍可查看分类和分母，命令返回非零。
+五个目录分别由下文的 `chat`、`retrieval`、`ollama`、`cloud` 和 `apps` 采集。使用同一干净提交和同一套夹具。`catalog.py` 按完整提交复核构建身份、原始观测、清单及直连结果。输出 `channels.tsv` 和 `summary.json`。候选有差异仍可查看分类和分母，命令返回非零。
 
 ```bash
 d=scripts/relay-conformance/drivers
-args=(--chat "$CHAT" --retrieval "$RETRIEVAL" --ollama "$OLLAMA" --cloud "$CLOUD" --commit "$CANDIDATE" --out "$REPORT")
+args=(--chat "$CHAT" --retrieval "$RETRIEVAL" --ollama "$OLLAMA" --cloud "$CLOUD" --apps "$APPS" --commit "$CANDIDATE" --out "$REPORT")
 python3 -B "$d/catalog.py" "${args[@]}"
 python3 -B "$d/catalog.py" "${args[@]}" --verify
 ```
 
-60 个登记标签中，本组三方对照选取 41 个，合计 43 种操作与配置。4 号同时测兼容路径及原生路径，38 号同时测向量和重排，均只计一个标签。一个标签内所有登记样本都符合才计为该组满足。表中同一行的多组分数按操作列的顺序对应。其余 19 个逐项注明原因或待核验范围。该表不推断其他协议、插件、真实账户或生产可用性。同一参考驱动对应多个厂商品牌时，未独立验证的参数仍未覆盖。旧清单须用生成它的提交复核。
+60 个登记标签中，本组三方对照选取 42 个，合计 44 种操作与配置。4 号同时测兼容路径及原生路径，38 号同时测向量和重排，均只计一个标签。一个标签内所有登记样本都符合才计为该组满足。表中同一行的多组分数按操作列的顺序对应。其余 18 个逐项注明原因或待核验范围。该表不推断其他协议、插件、真实账户或生产可用性。同一参考驱动对应多个厂商品牌时，未独立验证的参数仍未覆盖。旧清单须用生成它的提交复核。
+
+## Dify 应用对话
+
+运行 `python3 -B "$d/run.py" --matrix apps --out "$APPS" --base "$BASE" --new-api "$NEW" --inventory "$INVENTORY"`。只比较标签 37 的单轮用户文本。应用由专用密钥选择，公开模型名为 `dify`。直接发送原文和参考实现的单个 `USER` 角色前缀都按语义匹配，引用既有会话、文件、工作流版本或额外参数则不匹配。两种网关均要求保留公开模型名、角色、文本、唯一结束原因和正确流式终态。直连核对消息号、任务号、会话号、分片与用量。使用与其他云渠道相同的传输隔离，只允许 `api.dify.ai` 的应用请求抵达模拟源。不计入多轮或工作流 API 的能力证明。见 [接入限制](../../../docs/relay-kernel/vendor-dify.md)。
 
 ## 两种静态密钥云渠道
 

@@ -59,7 +59,7 @@ func g2Body(p g2Channel, kind string) g2Value {
 	body := g2Value{"model": model, "stream": kind == "stream", "messages": []any{
 		g2Value{"role": "user", "content": "海风 \n" + p.Model + " " + kind},
 	}}
-	if p.native() {
+	if p.native() && !p.app() {
 		body["max_tokens"] = 64
 	}
 	return body
@@ -124,6 +124,8 @@ func (p g2Channel) endpoint(kind string) string {
 		return "/v1/" + p.Operation
 	}
 	switch p.ID {
+	case 37:
+		return "/v1/chat-messages"
 	case 33:
 		op := "converse"
 		if kind == "stream" {
@@ -314,6 +316,8 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 	}
 	count := 36
 	switch {
+	case cases[0].app():
+		count = 1
 	case cases[0].cloud():
 		count = 2
 	case cases[0].Operation != "":
@@ -414,7 +418,9 @@ func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, str
 				retrieval = append(retrieval, g2ReadRetrieval(row, entry, data))
 				continue
 			}
-			if arm == "direct" && entry.ID == 33 {
+			if arm == "direct" && entry.app() {
+				row.Valid = row.decodeDify(entry, data)
+			} else if arm == "direct" && entry.ID == 33 {
 				row.Valid = row.decodeBedrock(entry, data)
 			} else if arm == "direct" && entry.ollama() {
 				row.Valid = row.decodeOllama(data)

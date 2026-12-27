@@ -19,7 +19,7 @@ import (
 	"testing"
 )
 
-func (p g2Channel) cloud() bool { return p.Dialect == "cloud" && (p.ID == 33 || p.ID == 41) }
+func (p g2Channel) cloud() bool { return p.app() || p.Dialect == "cloud" && (p.ID == 33 || p.ID == 41) }
 
 type g2CloudTransport struct {
 	origin string
@@ -29,7 +29,7 @@ type g2CloudTransport struct {
 func (t g2CloudTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	host := req.URL.Host
 	if req.URL.Scheme != "https" || req.URL.User != nil || req.URL.Fragment != "" ||
-		(req.Host != "" && req.Host != host) || (host != "bedrock-runtime.us-east-1.amazonaws.com" && host != "aiplatform.googleapis.com") {
+		(req.Host != "" && req.Host != host) || (host != "bedrock-runtime.us-east-1.amazonaws.com" && host != "aiplatform.googleapis.com" && host != "api.dify.ai") {
 		if req.Body != nil {
 			req.Body.Close()
 		}
