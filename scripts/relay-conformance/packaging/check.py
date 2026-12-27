@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -12,6 +13,9 @@ INFRA = Path(__file__).resolve().parents[3] / "infra"
 VALUES = {
     "LAIAI_PROTOCOL_PROBE": "loopback",
     "LAIAI_PROTOCOL_DISABLED": "prewarm,multiplex",
+    "LAIAI_VENDOR_INGRESS": "doubao,vidu",
+    "LAIAI_AFFINITY_RULES_JSON": '[{"path":"/v1/chat/completions","model":"team-chat",'
+                                '"header":"X-Session-ID","ttl_seconds":300,"strict":true}]',
     "LAIAI_RELAY_MAX_DISPATCHES": "2",
     "LAIAI_RELAY_TELEMETRY": "private",
     "LAIAI_ADAPTIVE_MODE": "off",
@@ -71,6 +75,21 @@ def compare(baseline, rendered, roles, supplied):
         for key in VALUES:
             require(key in env and env.pop(key) == supplied.get(key, ""), f"{name} did not preserve {key}")
     require(baseline == rendered, "kernel override changed an unrelated deployment setting")
+
+
+def fixture(digest):
+    """Return just the new settings from a synthetic split-role expansion."""
+    require(re.fullmatch("[a-f0-9]{64}", digest), "invalid worker digest")
+    values = {**VALUES, "LAIAI_ADAPTER_WORKER_SHA256": digest}
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        (folder / "empty.env").touch()
+        service = expand(folder, True, True, values)["services"]
+        settings = {key: service["core"]["environment"][key] for key in values}
+        for role in ("core", "core-admin", "core-worker"):
+            env = service[role]["environment"]
+            require(all(env.get(k) == v for k, v in values.items()), f"mismatched {role}")
+        return "\n".join(f"{k}={v}" for k, v in settings.items())
 
 
 def main():

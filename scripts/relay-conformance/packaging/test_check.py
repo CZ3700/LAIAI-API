@@ -1,10 +1,25 @@
 import copy
 import unittest
+from unittest.mock import patch
 
 import check
 
 
 class KernelPackage(unittest.TestCase):
+    def test_isolated_image_fixture_excludes_other_settings(self):
+        settings = {**check.VALUES, "LAIAI_ADAPTER_WORKER_SHA256": "b" * 64}
+        services = {name: {"environment": {**settings, "LAIAI_DSN": "unused"}}
+                    for name in ("core", "core-admin", "core-worker")}
+        with patch.object(check, "expand", return_value={"services": services}):
+            for invalid in ("", "a" * 63, "a" * 64 + "\nX=1"):
+                with self.assertRaises(ValueError):
+                    check.fixture(invalid)
+            out = check.fixture("b" * 64)
+            self.assertEqual(dict(line.split("=", 1) for line in out.splitlines()), settings)
+            services["core-worker"]["environment"]["LAIAI_VENDOR_INGRESS"] = ""
+            with self.assertRaises(ValueError):
+                check.fixture("b" * 64)
+
     def test_worker_must_be_delivered_without_granting_trust(self):
         source = (check.INFRA / "core.Dockerfile").read_text()
         check.image(source)
