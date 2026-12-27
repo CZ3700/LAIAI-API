@@ -19,6 +19,17 @@ func (r *Relay) HandleDashScopeImages(c *gin.Context) {
 	r.handleImages(c, true)
 }
 
+// "ali" is a reserved native task provider, not a chat profile. The
+// registry prohibits extensions from owning it. Only this opt-in native
+// operation may use that alias without a converter.
+func usesOperationExtension(c *gin.Context, ch *Channel) bool {
+	if ch != nil && ch.Provider == "ali" && ch.Converter == "" &&
+		c.Request.URL.Path == DashScopeMultimodal && VendorFamily(c.Request.Context()) == "alibaba" {
+		return false
+	}
+	return usesExtension(ch)
+}
+
 func nativeDashScopeSync(ch *Channel, fwd *forward.ResolvedForward) bool {
 	if fwd == nil || !AllowsDashScopeRoute(DashScopeMultimodal, fwd) {
 		return false
@@ -42,7 +53,9 @@ func dashScopeSyncCount(c *gin.Context, raw []byte) (map[string]any, int, bool) 
 		return nil, 0, false
 	}
 	n, ok := DashScopeImageCount(obj, true)
-	if !ok || c.GetHeader("X-DashScope-Sse") != "" {
+	params, _ := obj["parameters"].(map[string]any)
+	sseRequested := len(c.Request.Header.Values("X-DashScope-Sse")) != 0
+	if !ok || sseRequested && (!dashScopeSSE(c) || params["enable_interleave"] != true) {
 		return nil, 0, false
 	}
 	return obj, n, true

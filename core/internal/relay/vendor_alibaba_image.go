@@ -117,6 +117,10 @@ type dashScopeResult struct {
 var errDashScopeImage = errors.New("invalid DashScope image result")
 
 func ParseDashScopeImages(raw []byte) (*DashScopeImages, error) {
+	return parseDashScopeImages(raw, false)
+}
+
+func parseDashScopeImages(raw []byte, stream bool) (*DashScopeImages, error) {
 	top, ok := strictObject(raw)
 	out, _ := top["output"].(map[string]any)
 	if !ok || out == nil || top["code"] != nil || top["error"] != nil || out["code"] != nil || out["error"] != nil || out["task_status"] != nil && out["task_status"] != "SUCCEEDED" {
@@ -125,7 +129,7 @@ func ParseDashScopeImages(raw []byte) (*DashScopeImages, error) {
 	p := &DashScopeImages{}
 	if finished, exists := out["finished"]; exists {
 		v, ok := finished.(bool)
-		if !ok || !v {
+		if !ok || !stream && !v {
 			return nil, errDashScopeImage
 		}
 		p.Finished = &v
@@ -155,7 +159,12 @@ func ParseDashScopeImages(raw []byte) (*DashScopeImages, error) {
 		c.FinishReason, _ = choice["finish_reason"].(string)
 		msg, _ := choice["message"].(map[string]any)
 		parts, _ := msg["content"].([]any)
-		if len(parts) == 0 || choice["error"] != nil || c.FinishReason != "" && c.FinishReason != "stop" {
+		if stream && c.FinishReason == "stop" && len(parts) == 0 {
+			c.Message.Content = []dashScopePart{}
+		} else if len(parts) == 0 {
+			return nil, errDashScopeImage
+		}
+		if choice["error"] != nil || c.FinishReason != "" && c.FinishReason != "stop" && !(stream && c.FinishReason == "null") {
 			return nil, errDashScopeImage
 		}
 		c.Message.Role = "assistant"

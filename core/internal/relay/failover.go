@@ -109,7 +109,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		if ch.SelectedGroup != "" {
 			inv.GroupName = ch.SelectedGroup
 		}
-		if usesExtension(ch) {
+		if usesOperationExtension(c, ch) {
 			r.release(o.hold.ID)
 			finish(invocation.StatusUpstreamError, http.StatusBadRequest, "unsupported adapter operation")
 			relayErr(c, http.StatusBadRequest, "unsupported adapter operation")

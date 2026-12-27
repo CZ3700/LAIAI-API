@@ -78,16 +78,22 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 		return
 	}
 	var rawMap map[string]any
-	if err := json.Unmarshal(body, &rawMap); err != nil || rawMap == nil {
-		relayErr(c, http.StatusBadRequest, "model and prompt are required")
-		return
-	}
-	inputEncoding, validReferences := imageInputEncoding(rawMap)
-	n, validCount := requestedImageCount(rawMap)
+	var inputEncoding string
+	var n int
+	var validInput bool
 	if dashScopeAlias {
-		rawMap, n, validCount = dashScopeSyncCount(c, body)
+		rawMap, n, validInput = dashScopeSyncCount(c, body)
+	} else {
+		if err := json.Unmarshal(body, &rawMap); err != nil || rawMap == nil {
+			relayErr(c, http.StatusBadRequest, "model and prompt are required")
+			return
+		}
+		var validReferences, validCount bool
+		inputEncoding, validReferences = imageInputEncoding(rawMap)
+		n, validCount = requestedImageCount(rawMap)
+		validInput = validReferences && validCount
 	}
-	if !validReferences || !validCount {
+	if !validInput {
 		relayErr(c, http.StatusBadRequest, "invalid image reference, options or count")
 		return
 	}
@@ -167,6 +173,7 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 		}
 	}
 	if nativeHold {
+		inv.IsStream = dashScopeSSE(c)
 		maxN = 12
 		pricingMap = dashScopeSyncPricing(rawMap)
 	}
@@ -331,6 +338,9 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 		if nativeDelivery {
 			upReq.Header.Del("X-DashScope-Async")
 			upReq.Header.Del("X-DashScope-Sse")
+			if inv.IsStream {
+				upReq.Header.Set("X-DashScope-Sse", "enable")
+			}
 		}
 		if logContentEnabled {
 			capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
@@ -356,14 +366,27 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 	if rid := resp.Header.Get("x-request-id"); rid != "" {
 		inv.UpstreamRequestID = rid
 	}
-	raw, err := readResponseBody(responseBody, maxJSONResponseBytes)
-	if err != nil {
-		r.release(hold.ID)
-		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream response body unreadable")
-		relayErr(c, http.StatusBadGateway, "upstream read failed")
-		return
+	var raw []byte
+	var delivery imageDelivery
+	stream := nativeDelivery && inv.IsStream && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+	if stream {
+		inv.FRTMs = int(r.Now().Sub(t0).Milliseconds())
+		delivery = r.deliverDashScopeStream(c, resp.Request.Context(), responseBody, inv, n, ch.OwnerOrgID == 0 && allowPrivate)
+		if delivery.count == 0 {
+			r.release(hold.ID)
+			finish(invocation.StatusUpstreamError, http.StatusBadGateway, "image stream interrupted before delivery")
+			return
+		}
+	} else {
+		raw, err = readResponseBody(responseBody, maxJSONResponseBytes)
+		if err != nil {
+			r.release(hold.ID)
+			finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream response body unreadable")
+			relayErr(c, http.StatusBadGateway, "upstream read failed")
+			return
+		}
+		inv.FRTMs = int(r.Now().Sub(t0).Milliseconds())
 	}
-	inv.FRTMs = int(r.Now().Sub(t0).Milliseconds())
 
 	// Replicate 方言收尾：prediction → OpenAI images 形态（超窗轮询兜底 + b64 保真下载）。
 	// 失败 = 上游错误：释放 hold 不收费（图像按张计费，失败 = 0 张，绝不按请求张数收）。
@@ -392,12 +415,13 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 		raw = fixed
 	}
 
-	var delivery imageDelivery
-	if nativeDelivery && (dashScopeAlias || bytes.Contains(raw, []byte(`"choices"`))) {
-		result := r.classifyDashScopeSync(c.Request.Context(), inv.RequestID, raw, n, ch.OwnerOrgID == 0 && allowPrivate)
-		delivery = r.writeImageDelivery(c, inv, hold.ID, finish, result, true)
-	} else {
-		delivery = r.deliverImages(c, inv, hold.ID, finish, raw, n, respFormat)
+	if !stream {
+		if nativeDelivery && (dashScopeAlias || bytes.Contains(raw, []byte(`"choices"`))) {
+			result := r.classifyDashScopeSync(c.Request.Context(), inv.RequestID, raw, n, ch.OwnerOrgID == 0 && allowPrivate)
+			delivery = r.writeImageDelivery(c, inv, hold.ID, finish, result, true)
+		} else {
+			delivery = r.deliverImages(c, inv, hold.ID, finish, raw, n, respFormat)
+		}
 	}
 	if delivery.count == 0 {
 		return

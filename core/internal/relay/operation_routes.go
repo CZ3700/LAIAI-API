@@ -78,7 +78,7 @@ func (r *Relay) pinMode(c *gin.Context, key *identity.APIKey, finish func(string
 	var configFailure bool
 	var parameterError string
 	view, hadRoutes := s.operationRoutes(key, demand.model, func(ch *Channel) bool {
-		if usesExtension(ch) || !AllowsVendor(ctx, ch.Provider) {
+		if usesOperationExtension(c, ch) || !AllowsVendor(ctx, ch.Provider) {
 			return false
 		}
 		upstream := r.ResolveUpstreamModel(ch, demand.model)
