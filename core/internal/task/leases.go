@@ -118,9 +118,7 @@ func (s *Service) pollDue(ctx context.Context, id string) int {
 			}
 			more = len(page) == duePageSize
 		}
-		if busy == slots {
-			busy = waitForPollSlots(finished, busy)
-		}
+		busy = waitForPollSlots(finished, busy)
 		n := min(slots-busy, len(page))
 		rows, err := s.claimDue(ctx, page[:n], cutoff, id)
 		page = page[n:]
@@ -150,20 +148,28 @@ func (s *Service) pollDue(ctx context.Context, id string) int {
 // Coalesce neighbouring completions for a short database batch. Never
 // reserve leases for queued work or wait for a slow peer to free every slot.
 func waitForPollSlots(finished <-chan struct{}, busy int) int {
-	<-finished
-	busy--
-	if busy == 0 {
-		return 0
-	}
-	timer := time.NewTimer(2 * time.Millisecond)
-	defer timer.Stop()
-	for busy > cap(finished)/4 {
-		select {
-		case <-finished:
-			busy--
-		case <-timer.C:
-			return busy
+	if busy > 0 && busy == cap(finished) {
+		<-finished
+		busy--
+		if busy > cap(finished)/4 {
+			timer := time.NewTimer(2 * time.Millisecond)
+			defer timer.Stop()
+		batch:
+			for busy > cap(finished)/4 {
+				select {
+				case <-finished:
+					busy--
+				case <-timer.C:
+					break batch
+				}
+			}
 		}
+	}
+	// Only this scanner receives completions. Include those already queued
+	// when the timer fires, the batch fills or the next page arrives.
+	for range len(finished) {
+		<-finished
+		busy--
 	}
 	return busy
 }
