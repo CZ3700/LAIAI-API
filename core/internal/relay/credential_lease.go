@@ -21,6 +21,7 @@ import (
 var (
 	ErrCredentialUnavailable = errors.New("credential unavailable")
 	ErrCredentialConflict    = errors.New("credential version conflict")
+	ErrCredentialReferenced  = errors.New("managed configuration still referenced")
 	credentialProject        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 )
 
@@ -75,14 +76,15 @@ type CredentialModelReset struct {
 
 type credentialLease struct {
 	CredentialState
-	AccountRef        string `json:"-"`
-	ScopeHash         string `json:"-"`
-	CredentialEnc     string `json:"-"`
-	TokenEnc          string `json:"-"`
-	PreviousEnc       string `json:"-"`
-	PreviousExpiresAt int64  `json:"-"`
-	LeaseOwner        string `json:"-"`
-	LeaseUntil        int64  `json:"-"`
+	LiveChannelID     *uint64 `json:"-"`
+	AccountRef        string  `json:"-"`
+	ScopeHash         string  `json:"-"`
+	CredentialEnc     string  `json:"-"`
+	TokenEnc          string  `json:"-"`
+	PreviousEnc       string  `json:"-"`
+	PreviousExpiresAt int64   `json:"-"`
+	LeaseOwner        string  `json:"-"`
+	LeaseUntil        int64   `json:"-"`
 }
 
 func (credentialLease) TableName() string { return "credential_leases" }
@@ -142,7 +144,7 @@ func conflictingAuthority(tx *gorm.DB, t CredentialTarget) bool {
 	var n int64
 	q := tx.Model(&credentialLease{})
 	if t.ConfigID != 0 {
-		q = q.Where("config_id = ? AND (channel_id <> ? OR owner_org_id <> ?)", t.ConfigID, t.ChannelID, t.OwnerOrgID)
+		q = q.Where("config_id = ? AND (live_channel_id IS NULL OR channel_id <> ? OR owner_org_id <> ?)", t.ConfigID, t.ChannelID, t.OwnerOrgID)
 	} else {
 		q = q.Where("channel_id = ? AND (config_id <> 0 OR owner_org_id <> ?)", t.ChannelID, t.OwnerOrgID)
 	}
@@ -192,7 +194,7 @@ func EraseCredentialLeases(tx *gorm.DB, target CredentialTarget) error {
 	case target.CredentialID != 0:
 		q = q.Where("config_id = 0 AND credential_id = ?", target.CredentialID)
 	default:
-		return q.Delete(&credentialLease{}).Error
+		return detachChannelCredentials(tx, target)
 	}
 	var slots []credentialLease
 	if err := q.Session(&gorm.Session{}).Clauses(clause.Locking{Strength: "UPDATE"}).Find(&slots).Error; err != nil {
@@ -439,7 +441,7 @@ func (m *CredentialManager) Enroll(ctx context.Context, t CredentialTarget, kind
 		default:
 			return ErrCredentialUnavailable
 		}
-		c := credentialLease{CredentialState: CredentialState{CredentialTarget: t, Provider: ch.Provider, Project: project, Kind: kind, State: "active", Version: 1, IssuedAt: now, ExpiresAt: expires, UsageSource: "unknown"},
+		c := credentialLease{LiveChannelID: &t.ChannelID, CredentialState: CredentialState{CredentialTarget: t, Provider: ch.Provider, Project: project, Kind: kind, State: "active", Version: 1, IssuedAt: now, ExpiresAt: expires, UsageSource: "unknown"},
 			AccountRef: fmt.Sprintf("%x", sha256.Sum256([]byte(account))), ScopeHash: credentialScope(ch), CredentialEnc: enc}
 		res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&c)
 		if res.Error != nil {
@@ -464,7 +466,7 @@ func (m *CredentialManager) mutate(ctx context.Context, t CredentialTarget, vers
 		if err := t.query(tx).Clauses(clause.Locking{Strength: "UPDATE"}).Take(&c).Error; err != nil {
 			return ErrCredentialUnavailable
 		}
-		if c.Version != version || c.State == "revoked" {
+		if c.LiveChannelID == nil || c.Version != version || c.State == "revoked" {
 			return ErrCredentialConflict
 		}
 		now, err := m.clock(tx)
@@ -587,7 +589,7 @@ func replaceCredential(tx *gorm.DB, c *credentialLease, enc, fingerprint string)
 }
 
 func (c credentialLease) validAt(now int64) bool {
-	if c.State != "active" || c.CooldownUntil > now || c.CredentialEnc == "" {
+	if c.LiveChannelID == nil || c.State != "active" || c.CooldownUntil > now || c.CredentialEnc == "" {
 		return false
 	}
 	if c.quotaKnown(now) && *c.QuotaRemaining <= 0 {

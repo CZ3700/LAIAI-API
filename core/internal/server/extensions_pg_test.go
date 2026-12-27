@@ -225,4 +225,88 @@ func TestPGCredentialConfigAuthority(t *testing.T) {
 			t.Fatal("configuration eligible outside the managing channel")
 		}
 	}
+	winner, other := uint64(1), uint64(2)
+	if wins[1] {
+		winner, other = other, winner
+	}
+	target := relay.CredentialTarget{ChannelID: winner, ConfigID: 5}
+	if err := db.Exec("DELETE FROM channels WHERE id=?", winner).Error; err == nil {
+		t.Fatal("direct delete bypassed managed configuration cleanup")
+	}
+	detach := func() error {
+		return db.Transaction(func(tx *gorm.DB) error {
+			if err := relay.EraseCredentialLeases(tx, relay.CredentialTarget{ChannelID: winner}); err != nil {
+				return err
+			}
+			return tx.Exec("DELETE FROM channels WHERE id=?", winner).Error
+		})
+	}
+	if err := detach(); err == nil {
+		t.Fatal("shared preset detached without unlinking")
+	}
+	if err := db.Exec("DELETE FROM channel_sub_targets WHERE channel_id=? AND config_id=5", other).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := detach(); err != nil {
+		t.Fatal(err)
+	}
+	manager := relay.NewCredentialManager(db, kr)
+	state, err := manager.State(ctx, target)
+	if err != nil || state.State != "paused" || manager.AllowsUnmanagedAccess(ctx, 0, 5) {
+		t.Fatal("removed owner unlocked managed preset")
+	}
+	if err := manager.ChangeState(ctx, target, state.Version, "active"); err == nil {
+		t.Fatal("missing parent restored managed preset")
+	}
+}
+
+func TestPGCredentialConcurrentRejections(t *testing.T) {
+	ctx := t.Context()
+	db := openIsolatedPGTestDB(t)
+	if _, err := migrate.Up(db, os.DirFS("../../../migrations")); err != nil {
+		t.Fatal(err)
+	}
+	kr := testKeyring(t)
+	old, err := kr.Encrypt("synthetic-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := &relay.Channel{ID: 1, Name: "fixture", Provider: "openai", BaseURL: "https://fixture.invalid", Models: "m", Status: 1, CredentialEnc: old}
+	if err = db.Exec("INSERT INTO channels(id,name,provider,base_url,models,credential_enc,status) VALUES(?,?,?,?,?,?,1)", ch.ID, ch.Name, ch.Provider, ch.BaseURL, ch.Models, old).Error; err != nil {
+		t.Fatal(err)
+	}
+	mgr := relay.NewCredentialManager(db, kr)
+	target := relay.CredentialTarget{ChannelID: ch.ID}
+	if err = mgr.Enroll(ctx, target, relay.CredentialAPIKey, "fixture", "synthetic-account", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err = mgr.Rotate(ctx, target, 1, "synthetic-current", 0, 300); err != nil {
+		t.Fatal(err)
+	}
+	_, current, ok := relay.CredentialForDispatch(ctx, db, ch, 12, 0, "m")
+	if !ok || current == "" || old == current {
+		t.Fatal("rotation unavailable")
+	}
+	if err = relay.ValidateDispatchCredential(ctx, db, ch, 12, 0, "m", old); err != nil {
+		t.Fatal("overlap unavailable")
+	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 5 {
+		for _, enc := range []string{current, old} {
+			wg.Go(func() {
+				<-start
+				relay.RecordCredentialResponse(ctx, db, ch, 0, "m", enc, &http.Response{StatusCode: http.StatusUnauthorized})
+			})
+		}
+	}
+	close(start)
+	wg.Wait()
+	state, err := mgr.State(ctx, target)
+	if err != nil || state.State != "paused" || state.Version != 4 || state.PreviousUntil != 0 {
+		t.Fatalf("rejections lost or applied twice (%+v %v)", state, err)
+	}
+	if mgr.Rollback(ctx, target, state.Version) == nil {
+		t.Fatal("rollback revived a rejected credential")
+	}
 }

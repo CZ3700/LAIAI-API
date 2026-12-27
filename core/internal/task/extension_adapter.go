@@ -12,6 +12,17 @@ import (
 	"github.com/laiai/laiai-next/core/internal/relay"
 )
 
+func (s *Service) extensionStore() *relay.ExtensionStore {
+	if s.Extensions != nil {
+		return s.Extensions
+	}
+	return relay.NewExtensionStore(s.DB)
+}
+
+func (s *Service) acceptsNativeTask(ctx context.Context, orgID, keyID uint64, taskID string) bool {
+	return s.extensionStore().AcceptsBuiltinTask(ctx, orgID, keyID, taskID)
+}
+
 // An extension is resolved by the authenticated task identity, never a
 // provider name from the request body. Native task adaptors remain first.
 func (s *Service) taskAdaptor(ctx context.Context, ch *relay.Channel, fwd *forward.ResolvedForward, orgID, keyID uint64, model, taskID string, continuation bool) (Adaptor, error) {
@@ -19,16 +30,15 @@ func (s *Service) taskAdaptor(ctx context.Context, ch *relay.Channel, fwd *forwa
 		return nil, ErrNoTaskAdaptor
 	}
 	if _, native := relay.ProfileFor(ch.Provider); native || taskAdaptors[ch.Provider] != nil || ch.Converter != "" {
+		if continuation && !s.acceptsNativeTask(ctx, orgID, keyID, taskID) {
+			return nil, relay.ErrAdapterUnavailable
+		}
 		return adaptorForTask(ch.Provider, fwd)
 	}
 	if fwd != nil {
 		return nil, ErrNoTaskAdaptor
 	}
-	store := s.Extensions
-	if store == nil {
-		store = relay.NewExtensionStore(s.DB)
-	}
-	call, err := store.Pin(ctx, nil, ch, orgID, keyID, model, "video.task", taskID, false, continuation)
+	call, err := s.extensionStore().Pin(ctx, nil, ch, orgID, keyID, model, "video.task", taskID, false, continuation)
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +83,7 @@ func (*extensionTask) EstimateOutputTokens(model string, content []any, params m
 // The durable task is the authority for the account and the opaque
 // upstream identifiers. The adapter never receives a caller-provided URL.
 func (a *extensionTask) request(ctx context.Context, ch *relay.Channel, credential string, action forward.AdapterAction, ref string, input map[string]any) (*http.Request, error) {
-	query := a.service.DB.WithContext(ctx).Model(&Task{}).Select("credential_id").
+	query := a.service.DB.WithContext(ctx).Model(&Task{}).Select("credential_id", "upstream_model").
 		Where("task_id=? AND org_id=? AND api_key_id=? AND channel_id=? AND channel_config_id=? AND model=? AND provider=?",
 			a.taskID, a.orgID, a.keyID, ch.ID, ch.SelectedConfigID, a.model, ch.Provider)
 	switch action {
@@ -85,6 +95,14 @@ func (a *extensionTask) request(ctx context.Context, ch *relay.Channel, credenti
 	var task Task
 	if query.Take(&task).Error != nil {
 		return nil, relay.ErrAdapterUnavailable
+	}
+	if action == forward.AdapterSubmit {
+		// The host resolved the upstream name when it reserved this attempt.
+		// Applying a second alias here could select an unrelated deployment.
+		if task.UpstreamModel == "" || input["model"] != a.model && input["model"] != task.UpstreamModel {
+			return nil, relay.ErrAdapterUnavailable
+		}
+		input["model"] = task.UpstreamModel
 	}
 	return a.call.TaskRequest(ctx, ch, task.CredentialID, credential, action, ref, input)
 }

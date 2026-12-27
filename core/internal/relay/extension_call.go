@@ -39,13 +39,33 @@ func extensionReferenceHash(reference string) string {
 }
 
 func (s *ExtensionStore) acceptsBuiltinSession(ctx context.Context, orgID, keyID uint64, session string) bool {
-	if s == nil || len(s.keys) == 0 || session == "" {
+	if session == "" {
 		return true
 	}
-	ref := extensionReference{OrgID: orgID, APIKeyID: keyID, RefKind: "session", RefHash: extensionReferenceHash(session)}
+	return s.acceptsBuiltinReference(ctx, orgID, keyID, "session", session)
+}
+
+// Native routing must check persisted ownership even when there are no
+// trusted publishers left. Only a client session can expire and be reused.
+func (s *ExtensionStore) AcceptsBuiltinTask(ctx context.Context, orgID, keyID uint64, taskID string) bool {
+	return s.acceptsBuiltinReference(ctx, orgID, keyID, "task", taskID)
+}
+
+func (s *ExtensionStore) acceptsBuiltinReference(ctx context.Context, orgID, keyID uint64, kind, id string) bool {
+	if s == nil || s.db == nil || ctx.Err() != nil {
+		return false
+	}
+	tx := s.db.WithContext(ctx)
+	if tx.Dialector.Name() == "sqlite" && !tx.Migrator().HasTable(&extensionReference{}) {
+		return true
+	}
+	ref := extensionReference{OrgID: orgID, APIKeyID: keyID, RefKind: kind, RefHash: extensionReferenceHash(id)}
+	query := ref.query(tx.Model(&extensionReference{}))
+	if kind == "session" {
+		query = query.Where("expires_at > ?", s.now().Unix())
+	}
 	var count int64
-	return ref.query(s.db.WithContext(ctx).Model(&extensionReference{})).
-		Where("expires_at > ?", s.now().Unix()).Count(&count).Error == nil && count == 0
+	return query.Count(&count).Error == nil && count == 0
 }
 
 func (r extensionReference) query(tx *gorm.DB) *gorm.DB {
@@ -342,7 +362,8 @@ func (e *ExtensionCall) decode(ctx context.Context, method string, raw []byte) (
 			}
 		case "task_id", "result_ref":
 			ref, ok := v.(string)
-			if !ok || ref != value || !forward.ValidAdapterRef(ref) {
+			original, fromWire := e.adapter.output.SourceValue(source, k)
+			if !ok || !fromWire || ref != original || ref != value || !forward.ValidAdapterRef(ref) {
 				return nil, ErrAdapterOutput
 			}
 		case "prompt_tokens", "completion_tokens":
@@ -414,57 +435,88 @@ func (e *ExtensionCall) TaskRequest(ctx context.Context, ch *Channel, credential
 	return e.adapter.endpoint.Request(ctx, ch.BaseURL, forward.AuthBearer, credential, action, ref, body)
 }
 
+func (ad *compiledAdapter) trialModes() []string {
+	if ad.manifest.Operation == "video.task" {
+		return []string{"decodeTask"}
+	}
+	if ad.manifest.Features.Stream {
+		return []string{"decode", "decodeEvent"}
+	}
+	return []string{"decode"}
+}
+
 func (s *ExtensionStore) synthetic(ctx context.Context, ad *compiledAdapter) (ExtensionTrial, error) {
-	call := &ExtensionCall{store: s, adapter: ad}
-	defer call.Close()
-	proof := ExtensionTrial{Digest: ad.digest}
+	proof := ExtensionTrial{Digest: ad.digest, Modes: ad.trialModes()}
 	encoded, decoded := sha256.New(), sha256.New()
-	fmt.Fprint(encoded, ad.manifest.Path, ad.endpoint.PollPath, ad.endpoint.DownloadPath)
-	for _, text := range []string{"synthetic", ""} {
-		input := map[string]any{"model": "fixture-model"}
-		output := map[string]any{"completion_tokens": 1}
-		method := "decode"
-		if ad.manifest.Operation == "chat.text" {
-			input["messages"] = []any{map[string]any{"role": "user", "content": text}}
-			if ad.input.Accepts("stream") {
-				input["stream"] = ad.manifest.Features.Stream
-			}
-			output["text"], output["finish_reason"], output["prompt_tokens"] = text, "stop", 1
-			if ad.manifest.Features.Stream {
-				method = "decodeEvent"
-			}
-		} else {
-			method = "decodeTask"
-			input["content"] = []any{map[string]any{"type": "text", "text": text}}
-			output["task_id"], output["status"], output["result_ref"] = "synthetic-1", "succeeded", "synthetic-1"
-		}
-		body, err := call.encode(ctx, input)
-		if err != nil {
-			return ExtensionTrial{}, err
-		}
-		encoded.Write(body)
-		sample, err := ad.output.Fixture(output)
-		if err != nil {
-			return ExtensionTrial{}, err
-		}
-		raw, _ := json.Marshal(sample)
-		canonical, err := call.decode(ctx, method, raw)
-		if err != nil {
-			return ExtensionTrial{}, err
-		}
-		if err = json.NewEncoder(decoded).Encode(canonical); err != nil {
-			return ExtensionTrial{}, err
-		}
-		proof.Fixtures++
+	paths := []string{ad.manifest.Path, ad.endpoint.PollPath, ad.endpoint.DownloadPath}
+	if err := json.NewEncoder(encoded).Encode(paths); err != nil {
+		return ExtensionTrial{}, err
 	}
-	if _, err := call.decode(ctx, "decode", []byte(`{"error":{"code":"rejected"}}`)); !errors.Is(err, errUpstreamReported) {
-		return ExtensionTrial{}, ErrAdapterOutput
+	for _, method := range proof.Modes {
+		for _, text := range []string{"synthetic", ""} {
+			body, canonical, err := s.trialPair(ctx, ad, method, text)
+			if err != nil {
+				return ExtensionTrial{}, err
+			}
+			encoded.Write(body)
+			if err = json.NewEncoder(decoded).Encode(canonical); err != nil {
+				return ExtensionTrial{}, err
+			}
+		}
+		// Rejections are classified by the host before any JS can see them.
+		call := &ExtensionCall{store: s, adapter: ad}
+		if _, err := call.decode(ctx, method, []byte(`{"error":{"code":"rejected"}}`)); !errors.Is(err, errUpstreamReported) {
+			return ExtensionTrial{}, ErrAdapterOutput
+		}
 	}
-	proof.Fixtures++
+	proof.Fixtures = len(ad.manifest.Fixtures)
 	proof.EncodedHash = fmt.Sprintf("%x", encoded.Sum(nil))
 	proof.DecodedHash = fmt.Sprintf("%x", decoded.Sum(nil))
 	proof.Passed = true
 	return proof, nil
+}
+
+// A streaming release also serves ordinary JSON. Exercise both shapes in
+// fresh sessions, including the terminal form required by each decoder.
+func (s *ExtensionStore) trialPair(ctx context.Context, ad *compiledAdapter, method, text string) ([]byte, map[string]any, error) {
+	call := &ExtensionCall{store: s, adapter: ad}
+	defer call.Close()
+	input := map[string]any{"model": "fixture-model"}
+	output := map[string]any{"completion_tokens": 1}
+	if method == "decodeTask" {
+		input["content"] = []any{map[string]any{"type": "text", "text": text}}
+		output["task_id"], output["status"], output["result_ref"] = "synthetic-1", "succeeded", "synthetic-1"
+	} else {
+		input["messages"] = []any{map[string]any{"role": "user", "content": text}}
+		if ad.input.Accepts("stream") {
+			input["stream"] = method == "decodeEvent"
+		}
+		output["text"], output["finish_reason"], output["prompt_tokens"] = text, "stop", 1
+	}
+	body, err := call.encode(ctx, input)
+	if err != nil {
+		return nil, nil, err
+	}
+	sample, err := ad.output.Fixture(output)
+	if err != nil {
+		return nil, nil, err
+	}
+	raw, err := json.Marshal(sample)
+	if err != nil {
+		return nil, nil, err
+	}
+	canonical, err := call.decode(ctx, method, raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	if method == "decodeTask" {
+		if canonical["status"] != "succeeded" || canonical["result_ref"] != "synthetic-1" {
+			return nil, nil, ErrAdapterOutput
+		}
+	} else if canonical["finish_reason"] == "" {
+		return nil, nil, ErrAdapterOutput
+	}
+	return body, canonical, nil
 }
 
 func (e *ExtensionCall) closeWorker() {

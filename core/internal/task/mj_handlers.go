@@ -152,22 +152,19 @@ func (s *Service) mjProxyFetch(c *gin.Context, t *Task) ([]byte, bool) {
 	if err := s.DB.First(ch, t.ChannelID).Error; err != nil {
 		return nil, false
 	}
-	credEnc, credOK := ch.CredentialEnc, ch.CredentialEnc != ""
-	if t.CredentialID != 0 {
-		credEnc, credOK = relay.CredentialByID(s.DB, t.CredentialID)
+	ctx := c.Request.Context()
+	if t.ChannelConfigID != 0 {
+		relay.HydrateChannelConfig(s.DB.WithContext(ctx), ch, t.ChannelConfigID)
 	}
-	if !credOK {
-		return nil, false
-	}
-	credential, err := s.Keyring.Decrypt(credEnc)
-	if err != nil {
+	credential, client, ok := s.nativeContinuation(ctx, t, ch)
+	if !ok {
 		return nil, false
 	}
 	req, err := midjourneyTask{}.QueryRequest(c.Request.Context(), ch, credential, t.UpstreamTaskID)
 	if err != nil {
 		return nil, false
 	}
-	resp, err := s.Client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, false
 	}

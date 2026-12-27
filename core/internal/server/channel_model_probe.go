@@ -581,7 +581,13 @@ func (s *Server) v1ProbeChannelModels(c *gin.Context) {
 		if probeKey == "placeholder-key" {
 			probeKey = ""
 		}
-		pr := s.relay.ProbeChannel(ctx, probeKey, target.BaseURL, mapTkeProviderToRelay(target.ProviderType), s.upstreamHTTP == nil)
+		provider := mapTkeProviderToRelay(target.ProviderType)
+		// A saved New API gateway declares its OpenAI model discovery
+		// endpoint in the preset. This is local to discovery, not routing.
+		if provider == "newapi" && strings.EqualFold(strings.TrimSpace(target.System), "newapi") {
+			provider = "openai"
+		}
+		pr := s.relay.ProbeChannel(ctx, probeKey, target.BaseURL, provider, s.upstreamHTTP == nil)
 		if pr != nil && pr.OK && len(pr.Models) > 0 {
 			if detectedURL == "" {
 				detectedURL = pr.DetectedBaseURL + "/models"

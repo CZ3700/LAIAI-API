@@ -875,6 +875,10 @@ func (s *Server) v1DeleteChannel(c *gin.Context) {
 			fail(c, http.StatusNotFound, "channel not found")
 			return
 		}
+		if errors.Is(err, relay.ErrCredentialReferenced) {
+			fail(c, http.StatusConflict, "detach references to the managed configuration first")
+			return
+		}
 		s.Log().Error("delete channel", "channel", id, "err", err)
 		fail(c, http.StatusInternalServerError, "delete channel failed")
 		return

@@ -1150,6 +1150,10 @@ func (s *Service) pollOne(ctx context.Context, t *Task) {
 	if t.ChannelConfigID != 0 {
 		relay.HydrateChannelConfig(s.DB, ch, t.ChannelConfigID)
 	}
+	if !taskTargetMatches(t, ch) {
+		s.Log.Error("task target unavailable", "task", t.TaskID)
+		return
+	}
 	fwd := s.resolveTaskForwardByEID(ctx, t.ForwardRuleEID, t.Model)
 	if fwd == nil {
 		fwd = forward.InferVideoForwardFromBaseURL(ch.BaseURL)
@@ -1213,7 +1217,8 @@ func (s *Service) pollOne(ctx context.Context, t *Task) {
 				_ = fetcher
 				result.ResultURL = "/v1/video/generations/" + t.TaskID + "/content"
 			case ResultFetcher:
-				url, ferr := fetcher.FetchResultURL(ctx, s.Client, ch, credential, result.ResultRef)
+				client := s.credentialClient(ch, t.OrgID, activeID, t.Model, credEnc)
+				url, ferr := fetcher.FetchResultURL(ctx, client, ch, credential, result.ResultRef)
 				if ferr != nil || url == "" {
 					s.Log.Warn("task result fetch not ready, will retry", "task", t.TaskID, "err", ferr)
 					return
@@ -1655,16 +1660,9 @@ func (s *Service) sendUpstreamCancel(ctx context.Context, t *Task, cancelPath, a
 	if t.ChannelConfigID != 0 {
 		relay.HydrateChannelConfig(s.DB.WithContext(ctx), ch, t.ChannelConfigID)
 	}
-	credEnc, credOK := ch.CredentialEnc, ch.CredentialEnc != ""
-	if t.CredentialID != 0 {
-		credEnc, credOK = relay.CredentialByID(s.DB, t.CredentialID)
-	}
-	if !credOK {
+	credential, client, ok := s.nativeContinuation(ctx, t, ch)
+	if !ok {
 		return ErrTaskNotCancellable
-	}
-	credential, err := s.Keyring.Decrypt(credEnc)
-	if err != nil {
-		return err
 	}
 	expanded := forward.ExpandUpstreamPath(cancelPath, ch.UpstreamModel(t.Model), t.UpstreamTaskID)
 	parsedURL, err := forward.JoinUpstreamURL(ch.BaseURL, expanded)
@@ -1679,7 +1677,7 @@ func (s *Service) sendUpstreamCancel(ctx context.Context, t *Task, cancelPath, a
 		authType = forward.AuthBearer
 	}
 	forward.ApplyAuth(req, authType, credential)
-	resp, err := s.Client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}

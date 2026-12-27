@@ -453,3 +453,45 @@ func TestCredentialQuotaEvidence(t *testing.T) {
 		t.Fatal("authoritative reset ignored")
 	}
 }
+
+func TestCredentialOverlapUnauthorized(t *testing.T) {
+	for _, currentFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("current_first=%t", currentFirst), func(t *testing.T) {
+			m, other, _ := leaseFixtures(t)
+			ctx := t.Context()
+			ch, target := enrollFixture(t, m, "openai", "old-version", CredentialAPIKey, "test", 0)
+			if err := m.Rotate(ctx, target, 1, "new-version", 0, 300); err != nil {
+				t.Fatal(err)
+			}
+			id, current, ok := other.selectForDispatch(ctx, ch, 2, target.CredentialID, "m")
+			if !ok || current == ch.CredentialEnc {
+				t.Fatal("missing current credential")
+			}
+			versions := []string{ch.CredentialEnc, current}
+			if currentFirst {
+				versions[0], versions[1] = versions[1], versions[0]
+			}
+			for _, enc := range versions {
+				if err := m.record(ctx, ch, id, "m", enc, &http.Response{StatusCode: 401}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			state, err := other.State(ctx, target)
+			if err != nil || state.State != "paused" || state.PreviousUntil != 0 {
+				t.Fatalf("both versions must be unavailable: %v", err)
+			}
+			if err := other.Rollback(ctx, target, state.Version); err == nil {
+				t.Fatal("rolled back to an unauthorized version")
+			}
+			if _, _, ok := m.selectForDispatch(ctx, ch, 2, id, "m"); ok {
+				t.Fatal("rejected credential can be dispatched")
+			}
+			if err := m.Rotate(ctx, target, state.Version, "replacement", 0, 300); err != nil {
+				t.Fatal(err)
+			}
+			if err := other.Rollback(ctx, target, state.Version+1); err == nil {
+				t.Fatal("rotation restored the rejected version as its overlap predecessor")
+			}
+		})
+	}
+}

@@ -159,7 +159,13 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 	}
 
 	// 4. 先拨上游（失败则不 upgrade 客户端，直接 HTTP 502——比 upgrade 后再关体验好）
-	upConn, err := r.dialRealtimeUpstream(c.Request.Context(), ch, credential, sess.upstream)
+	upConn, handshake, err := r.dialRealtimeUpstream(c.Request.Context(), ch, credential, sess.upstream)
+	if handshake != nil {
+		RecordCredentialResponse(c.Request.Context(), r.DB, ch, credID, model, credEnc, handshake)
+		if handshake.Body != nil {
+			_ = handshake.Body.Close()
+		}
+	}
 	if err != nil {
 		r.Log.Warn("realtime upstream dial failed", "channel", ch.ID, "err", err)
 		relayErr(c, http.StatusBadGateway, "upstream realtime unavailable")
@@ -221,7 +227,7 @@ func (r *Relay) HandleRealtime(c *gin.Context) {
 }
 
 // dialRealtimeUpstream：按 (OpenAI|Azure) 分叉构 wss URL + 鉴权头，带超时 + 渠道 proxy 拨号。
-func (r *Relay) dialRealtimeUpstream(ctx context.Context, ch *Channel, credential, upModel string) (*websocket.Conn, error) {
+func (r *Relay) dialRealtimeUpstream(ctx context.Context, ch *Channel, credential, upModel string) (*websocket.Conn, *http.Response, error) {
 	base := strings.TrimRight(ch.BaseURL, "/")
 	wsURL := strings.Replace(strings.Replace(base, "https://", "wss://", 1), "http://", "ws://", 1)
 	header := http.Header{}
@@ -246,8 +252,7 @@ func (r *Relay) dialRealtimeUpstream(ctx context.Context, ch *Channel, credentia
 	}
 	dctx, cancel := context.WithTimeout(ctx, RealtimeDialTimeout)
 	defer cancel()
-	conn, _, err := dialer.DialContext(dctx, wsURL, header)
-	return conn, err
+	return dialer.DialContext(dctx, wsURL, header)
 }
 
 // pumpRealtime：两 goroutine 双向泵 + 心跳/idle 超时；两端收敛后返回断连原因。

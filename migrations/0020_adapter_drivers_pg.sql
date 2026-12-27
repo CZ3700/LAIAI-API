@@ -72,7 +72,10 @@ CREATE INDEX IF NOT EXISTS idx_adapter_events_digest ON adapter_events (digest, 
 -- Only authenticated keyring envelopes are written to *_enc. Scope, grants,
 -- refresh fencing and the externally reported capacity are non-secret metadata.
 CREATE TABLE IF NOT EXISTS credential_leases (
-    channel_id BIGINT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    -- channel_id remains the historical scope. A managed preset can survive
+    -- its parent only while explicitly detached and unable to dispatch.
+    channel_id BIGINT NOT NULL,
+    live_channel_id BIGINT REFERENCES channels(id) ON DELETE RESTRICT,
     config_id BIGINT NOT NULL,
     credential_id BIGINT NOT NULL,
     owner_org_id BIGINT NOT NULL,
@@ -98,8 +101,11 @@ CREATE TABLE IF NOT EXISTS credential_leases (
     reset_at BIGINT NOT NULL DEFAULT 0,
     quota_remaining BIGINT,
     usage_source VARCHAR(32) NOT NULL DEFAULT 'unknown',
+    CHECK ((live_channel_id IS NOT NULL AND live_channel_id = channel_id)
+        OR (live_channel_id IS NULL AND config_id > 0 AND owner_org_id = 0 AND state IN ('paused', 'revoked'))),
     PRIMARY KEY (channel_id, config_id, credential_id)
 );
+CREATE INDEX IF NOT EXISTS idx_credential_leases_live ON credential_leases(live_channel_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_credential_leases_config ON credential_leases (config_id) WHERE config_id > 0;
 CREATE INDEX IF NOT EXISTS idx_credential_leases_account ON credential_leases
     (owner_org_id, provider, project, account_ref);

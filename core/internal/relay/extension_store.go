@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -65,13 +66,14 @@ type ExtensionVersion struct {
 func (ExtensionVersion) TableName() string { return "adapter_versions" }
 
 type ExtensionTrial struct {
-	Digest      string `json:"digest"`
-	Against     string `json:"against,omitempty"`
-	Fixtures    int    `json:"fixtures"`
-	Passed      bool   `json:"passed"`
-	Changed     bool   `json:"changed"`
-	EncodedHash string `json:"encoded_hash"`
-	DecodedHash string `json:"decoded_hash"`
+	Digest      string   `json:"digest"`
+	Against     string   `json:"against,omitempty"`
+	Fixtures    int      `json:"fixtures"`
+	Modes       []string `json:"modes"`
+	Passed      bool     `json:"passed"`
+	Changed     bool     `json:"changed"`
+	EncodedHash string   `json:"encoded_hash"`
+	DecodedHash string   `json:"decoded_hash"`
 }
 
 type ExtensionScope struct {
@@ -191,7 +193,7 @@ func (s *ExtensionStore) load(tx *gorm.DB, digest string, approved bool) (Extens
 		version.HostMin != ad.manifest.HostMin || version.HostMax != ad.manifest.HostMax {
 		return version, nil, ErrAdapterUnavailable
 	}
-	if approved && (version.ApprovedUntil <= s.now().Unix() || version.ApprovedUntil > version.ExpiresAt || version.ApprovedBy == "" || !version.trial().Passed) {
+	if approved && (version.ApprovedUntil <= s.now().Unix() || version.ApprovedUntil > version.ExpiresAt || version.ApprovedBy == "" || !version.tested(ad)) {
 		return version, nil, ErrAdapterConflict
 	}
 	return version, ad, nil
@@ -204,6 +206,34 @@ func (v ExtensionVersion) trial() ExtensionTrial {
 		return ExtensionTrial{}
 	}
 	return proof
+}
+
+func (v ExtensionVersion) tested(ad *compiledAdapter) bool {
+	proof := v.trial()
+	return proof.Passed && slices.Equal(proof.Modes, ad.trialModes())
+}
+
+// Comparison is read-only. Integrity and historical approval are required,
+// but an expired package never needs to run or become dispatchable again.
+func (s *ExtensionStore) priorTrial(db *gorm.DB, digest string, candidate *compiledAdapter) (ExtensionTrial, error) {
+	var row ExtensionVersion
+	if len(digest) != 64 || digest == candidate.digest || db.Where("digest = ?", digest).Take(&row).Error != nil ||
+		row.ApprovedBy == "" || row.ApprovedAt == 0 || row.ApprovedUntil > row.ExpiresAt || row.ApprovedUntil <= row.ApprovedAt {
+		return ExtensionTrial{}, ErrAdapterConflict
+	}
+	var pkg SignedAdapter
+	var manifest adapterManifest
+	if forward.DecodeAdapterJSON([]byte(row.PackageJSON), &pkg) != nil || pkg.digest() != digest || !pkg.signedBy(s.keys) ||
+		pkg.KeyID != row.SigningKey || pkg.ExpiresAt != row.ExpiresAt || forward.DecodeAdapterJSON(pkg.Manifest, &manifest) != nil ||
+		manifest.Provider != candidate.manifest.Provider || manifest.Operation != candidate.manifest.Operation ||
+		row.Provider != manifest.Provider || row.Operation != manifest.Operation || row.Version != manifest.Version {
+		return ExtensionTrial{}, ErrAdapterConflict
+	}
+	proof := row.trial()
+	if !proof.Passed {
+		return ExtensionTrial{}, ErrAdapterConflict
+	}
+	return proof, nil
 }
 
 func (s *ExtensionStore) Trial(ctx context.Context, digest, against, actor string) (ExtensionTrial, error) {
@@ -220,11 +250,7 @@ func (s *ExtensionStore) Trial(ctx context.Context, digest, against, actor strin
 		return ExtensionTrial{}, err
 	}
 	if against != "" {
-		_, old, err := s.load(db, against, true)
-		if err != nil || old.manifest.Provider != ad.manifest.Provider || old.manifest.Operation != ad.manifest.Operation || against == digest {
-			return ExtensionTrial{}, ErrAdapterConflict
-		}
-		prior, err := s.synthetic(ctx, old)
+		prior, err := s.priorTrial(db, against, ad)
 		if err != nil {
 			return ExtensionTrial{}, err
 		}
@@ -249,12 +275,12 @@ func (s *ExtensionStore) Trial(ctx context.Context, digest, against, actor strin
 
 func (s *ExtensionStore) Approve(ctx context.Context, digest string, until int64, actor string) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		v, _, err := s.load(tx, digest, false)
+		v, ad, err := s.load(tx, digest, false)
 		if err != nil {
 			return err
 		}
 		now := s.now().Unix()
-		if !v.trial().Passed || until <= now || until > v.ExpiresAt {
+		if !v.tested(ad) || until <= now || until > v.ExpiresAt {
 			return ErrAdapterConflict
 		}
 		res := tx.Model(&ExtensionVersion{}).Where("digest = ? AND trial_json = ? AND package_json = ? AND approved_until = ?", digest, v.TrialJSON, v.PackageJSON, v.ApprovedUntil).
@@ -307,13 +333,28 @@ func (s *ExtensionStore) checkWorker(ctx context.Context, ad *compiledAdapter) e
 }
 
 func (s *ExtensionStore) Switch(ctx context.Context, digest string, scope ExtensionScope, expected uint64, bps int, rollback bool, actor string) (ExtensionBinding, error) {
+	action := "activate"
+	if rollback {
+		action = "rollback"
+	}
+	return s.changeBinding(ctx, digest, scope, expected, bps, action, actor)
+}
+
+// Deactivate withdraws only the default used by new requests. A publisher
+// or worker may already have been removed. Do not execute the package or
+// rewrite existing references, whose authority is checked on every call.
+func (s *ExtensionStore) Deactivate(ctx context.Context, digest string, scope ExtensionScope, expected uint64, actor string) (ExtensionBinding, error) {
+	return s.changeBinding(ctx, digest, scope, expected, 10000, "deactivate", actor)
+}
+
+func (s *ExtensionStore) changeBinding(ctx context.Context, digest string, scope ExtensionScope, expected uint64, bps int, action, actor string) (ExtensionBinding, error) {
 	var next ExtensionBinding
 	if !scope.valid() || bps < 1 || bps > 10000 {
 		return next, ErrAdapterUnavailable
 	}
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var v ExtensionVersion
-		if rollback {
+		if action == "deactivate" || action == "rollback" {
 			// An expired or revoked package must still be removable from the defaults.
 			if tx.Where("digest = ?", digest).Take(&v).Error != nil {
 				return ErrAdapterUnavailable
@@ -345,12 +386,12 @@ func (s *ExtensionStore) Switch(ctx context.Context, digest string, scope Extens
 		}
 		now := s.now().Unix()
 		next = ExtensionBinding{Target: target, Digest: digest, PreviousDigest: prior.Digest, Revision: expected + 1, RolloutBPS: bps, ChangedBy: actor, ChangedAt: now}
-		action := "activate"
-		if rollback {
-			if first || digest != prior.Digest {
-				return ErrAdapterConflict
-			}
-			action = "rollback"
+		if action != "activate" && (first || digest == "" || digest != prior.Digest) {
+			return ErrAdapterConflict
+		}
+		if action == "deactivate" {
+			next.Digest = ""
+		} else if action == "rollback" {
 			next.Digest, next.RolloutBPS = prior.PreviousDigest, 10000
 			if next.Digest != "" {
 				prev, ad, e := s.load(tx, next.Digest, true)

@@ -740,8 +740,8 @@ func (s *Service) HandleVendorCallback(c *gin.Context) {
 		if res.ResultURL == "" && res.ResultRef != "" {
 			if fetcher, ok := ad.(ResultFetcher); ok {
 				if ch := loadChannel(); ch != nil {
-					if cred, cok := s.resolveChannelCredential(ch, t.CredentialID); cok {
-						if fetchedURL, ferr := fetcher.FetchResultURL(c.Request.Context(), s.Client, ch, cred, res.ResultRef); ferr == nil && fetchedURL != "" {
+					if cred, client, cok := s.nativeContinuation(c.Request.Context(), &t, ch); cok {
+						if fetchedURL, ferr := fetcher.FetchResultURL(c.Request.Context(), client, ch, cred, res.ResultRef); ferr == nil && fetchedURL != "" {
 							res.ResultURL = fetchedURL
 						}
 					}

@@ -182,10 +182,10 @@ func (s *Server) deleteByokChannel(c *gin.Context) {
 		return
 	}
 	if err := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("id = ? AND owner_org_id = ?", ch.ID, orgID).Delete(&relay.Channel{}).Error; err != nil {
+		if err := relay.EraseCredentialLeases(tx, relay.CredentialTarget{ChannelID: ch.ID, OwnerOrgID: orgID}); err != nil {
 			return err
 		}
-		return relay.EraseCredentialLeases(tx, relay.CredentialTarget{ChannelID: ch.ID, OwnerOrgID: orgID})
+		return tx.Where("id = ? AND owner_org_id = ?", ch.ID, orgID).Delete(&relay.Channel{}).Error
 	}); err != nil {
 		fail(c, http.StatusInternalServerError, "delete failed")
 		return

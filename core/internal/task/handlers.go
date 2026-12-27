@@ -292,6 +292,11 @@ func (s *Service) HandleContent(c *gin.Context) {
 	// application/octet-stream，浏览器 <video> 认不出拒播；跨域直链前端又 fetch 不到（CORS）。
 	// 同源代理统一绕开混合内容/CORS/Content-Type 三坑。
 	if t.ResultRef == "" {
+		// A signed adapter can only download its persisted opaque reference.
+		if !s.acceptsNativeTask(c.Request.Context(), t.OrgID, t.APIKeyID, t.TaskID) {
+			taskErr(c, http.StatusNotFound, "no content for this task")
+			return
+		}
 		if !strings.HasPrefix(t.ResultURL, "http://") && !strings.HasPrefix(t.ResultURL, "https://") {
 			taskErr(c, http.StatusNotFound, "no content for this task")
 			return
@@ -307,6 +312,10 @@ func (s *Service) HandleContent(c *gin.Context) {
 	}
 	if t.ChannelConfigID != 0 {
 		relay.HydrateChannelConfig(s.DB, ch, t.ChannelConfigID)
+	}
+	if !taskTargetMatches(t, ch) {
+		taskErr(c, http.StatusBadGateway, "task target unavailable")
+		return
 	}
 	ad, err := s.taskAdaptor(c.Request.Context(), ch, nil, t.OrgID, t.APIKeyID, t.Model, t.TaskID, true)
 	if err != nil {
@@ -328,6 +337,7 @@ func (s *Service) HandleContent(c *gin.Context) {
 		taskErr(c, http.StatusBadGateway, "channel credential unavailable")
 		return
 	}
+	s.guardTaskClient(guarded, ch, t.OrgID, activeID, t.Model, credEnc, true)
 	rc, contentType, err := streamer.StreamResult(c.Request.Context(), guarded, ch, credential, t.ResultRef)
 	if err != nil {
 		// err 不进日志（veo URI 带渠道 key，*url.Error 会回显完整 URL——红线 7，对抗 review CONFIRMED）

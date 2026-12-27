@@ -35,6 +35,8 @@ type cascadeTaskMeta struct {
 	S1LastFrameURL     string  `json:"s1_last_frame_url,omitempty"`
 	S1CompletionTokens int64   `json:"s1_completion_tokens,omitempty"`
 	S2ChannelID        uint64  `json:"s2_channel_id,omitempty"`
+	S2ConfigID         uint64  `json:"s2_config_id,omitempty"`
+	S2Provider         string  `json:"s2_provider,omitempty"`
 	S2CredentialID     uint64  `json:"s2_credential_id,omitempty"`
 	S2TaskID           string  `json:"s2_task_id,omitempty"`
 	S2SubmittedAt      int64   `json:"s2_submitted_at,omitempty"`
@@ -542,7 +544,7 @@ func (s *Service) pollCascadeTask(
 			s.Log.Error("cascade stage1 adaptor missing", "task", t.TaskID, "provider", t.Provider)
 			return
 		}
-		cred, ok := s.resolveChannelCredential(s1Channel, t.CredentialID)
+		cred, client, ok := s.nativeContinuation(ctx, t, s1Channel)
 		if !ok {
 			s.Log.Error("cascade stage1 credential unavailable", "task", t.TaskID)
 			return
@@ -551,7 +553,7 @@ func (s *Service) pollCascadeTask(
 		if err != nil {
 			return
 		}
-		resp, err := s.Client.Do(upReq)
+		resp, err := client.Do(upReq)
 		if err != nil {
 			s.Log.Warn("cascade stage1 query unreachable", "task", t.TaskID, "err", err)
 			return
@@ -574,7 +576,7 @@ func (s *Service) pollCascadeTask(
 		case StatusSucceeded:
 			if res.ResultURL == "" && res.ResultRef != "" {
 				if fetcher, ok := ad.(ResultFetcher); ok {
-					u, ferr := fetcher.FetchResultURL(ctx, s.Client, s1Channel, cred, res.ResultRef)
+					u, ferr := fetcher.FetchResultURL(ctx, client, s1Channel, cred, res.ResultRef)
 					if ferr != nil || u == "" {
 						s.Log.Warn("cascade stage1 fetch result not ready", "task", t.TaskID)
 						return
@@ -626,7 +628,7 @@ func (s *Service) pollCascadeTask(
 			cm.S2ResubmitCount++
 			cm.Stage = 1
 			cm.S2TaskID = ""
-			cm.S2ChannelID = 0
+			cm.S2ChannelID, cm.S2ConfigID, cm.S2Provider = 0, 0, ""
 			cm.S2CredentialID = 0
 			s.persistCascadeMeta(t, meta)
 			s.Log.Warn("cascade stage2 timeout, resubmitting", "task", t.TaskID, "attempt", cm.S2ResubmitCount)
@@ -642,7 +644,11 @@ func (s *Service) pollCascadeTask(
 		s.settleFailure(t, "cascade stage2 channel missing", false)
 		return
 	}
-	s2Cred, ok := s.resolveChannelCredential(s2Ch, cm.S2CredentialID)
+	if cm.S2ConfigID != 0 {
+		relay.HydrateChannelConfig(s.DB.WithContext(ctx), s2Ch, cm.S2ConfigID)
+	}
+	stage := &Task{TaskID: t.TaskID, OrgID: t.OrgID, APIKeyID: t.APIKeyID, ChannelID: cm.S2ChannelID, ChannelConfigID: cm.S2ConfigID, CredentialID: cm.S2CredentialID, Provider: cmp.Or(cm.S2Provider, "volcengine_media_enhance"), Model: cmp.Or(cm.S2Model, "vve-sd")}
+	s2Cred, client, ok := s.nativeContinuation(ctx, stage, s2Ch)
 	if !ok {
 		s.Log.Warn("cascade stage2 credential unavailable", "task", t.TaskID)
 		return
@@ -653,7 +659,7 @@ func (s *Service) pollCascadeTask(
 	if err != nil {
 		return
 	}
-	resp, err := s.Client.Do(upReq)
+	resp, err := client.Do(upReq)
 	if err != nil {
 		s.Log.Warn("cascade stage2 query unreachable", "task", t.TaskID, "err", err)
 		return
@@ -698,7 +704,7 @@ func (s *Service) submitCascadeStage2(
 		s.settleFailure(t, "cascade stage2 channel unavailable", false)
 		return
 	}
-	credID, credEnc, ok := relay.SelectCredential(s.DB, s2Ch)
+	credID, credEnc, ok := s.credentialForDispatch(ctx, s2Ch, t.OrgID, 0, s2Model)
 	if !ok {
 		s.settleFailure(t, "cascade stage2 channel has no credential", false)
 		return
@@ -728,7 +734,8 @@ func (s *Service) submitCascadeStage2(
 		s.settleFailure(t, "cascade stage2 build request failed", false)
 		return
 	}
-	resp, err := s.Client.Do(upReq)
+	client := s.credentialClient(s2Ch, t.OrgID, credID, s2Model, credEnc)
+	resp, err := client.Do(upReq)
 	if err != nil {
 		s.Log.Warn("cascade stage2 submit unreachable, will retry", "task", t.TaskID, "err", err)
 		return
@@ -746,6 +753,7 @@ func (s *Service) submitCascadeStage2(
 	}
 	cm.Stage = 2
 	cm.S2ChannelID = s2Ch.ID
+	cm.S2ConfigID, cm.S2Provider = s2Ch.SelectedConfigID, s2Ch.Provider
 	cm.S2CredentialID = credID
 	cm.S2TaskID = s2TaskID
 	cm.S2SubmittedAt = s.Now().Unix()
@@ -781,22 +789,19 @@ func buildCascadeS2Forward(cm *cascadeTaskMeta) *forward.ResolvedForward {
 	}
 }
 
+// Retain the unscoped helper for unmigrated platform-only consumers.
+// A managed account requires a task identity and a model-scoped check.
 func (s *Service) resolveChannelCredential(ch *relay.Channel, credID uint64) (string, bool) {
-	if ch == nil || s.Keyring == nil {
+	ctx := context.Background()
+	if ch == nil || s.Keyring == nil || ch.OwnerOrgID != 0 || !relay.NewCredentialManager(s.DB, nil).AllowsUnmanagedAccess(ctx, ch.ID, ch.SelectedConfigID) {
 		return "", false
 	}
-	credEnc, credOK := ch.CredentialEnc, ch.CredentialEnc != ""
-	if credID != 0 {
-		credEnc, credOK = relay.CredentialByID(s.DB, credID)
-	}
-	if !credOK {
+	id, enc, ok := s.credentialForContinuation(ctx, ch, 0, credID, "")
+	if !ok || s.validateDispatchCredential(ctx, ch, 0, id, "", enc) != nil {
 		return "", false
 	}
-	plain, err := s.Keyring.Decrypt(credEnc)
-	if err != nil {
-		return "", false
-	}
-	return plain, true
+	plain, err := s.Keyring.Decrypt(enc)
+	return plain, err == nil && plain != ""
 }
 
 func (s *Service) scrubCascadeAndSettleSuccess(
@@ -809,7 +814,7 @@ func (s *Service) scrubCascadeAndSettleSuccess(
 	// 终态落库前清空内部 S1 临时链接与 S2 渠道信息，只保留对外安全字段（target_resolution/res_mul/last_frame_url）。
 	if meta.Cascade != nil {
 		meta.Cascade.S1VideoURL = ""
-		meta.Cascade.S2ChannelID = 0
+		meta.Cascade.S2ChannelID, meta.Cascade.S2ConfigID, meta.Cascade.S2Provider = 0, 0, ""
 		meta.Cascade.S2CredentialID = 0
 		meta.Cascade.S2TaskID = ""
 	}

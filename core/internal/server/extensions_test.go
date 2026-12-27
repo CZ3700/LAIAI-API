@@ -273,7 +273,7 @@ func exerciseAdapterGrants(t *testing.T) {
 	t.Setenv("LAIAI_ADAPTER_GRANTS", `{"root-token":["upload"]}`)
 	f := startExtensionFixture(t, "http://127.0.0.1:1", false)
 	id := f.post(t, "", "", f.pkg(t, "1.0.0", "mapping", "", false), 201)["digest"].(string)
-	for _, action := range []string{"trial", "approve", "activate", "rollback"} {
+	for _, action := range []string{"trial", "approve", "activate", "rollback", "deactivate"} {
 		f.post(t, id, action, map[string]any{}, 403)
 	}
 	w, _ := f.srv.do(t, "POST", "/api/admin/extensions/"+id+"/activate", f.apiKey, map[string]any{})
@@ -613,6 +613,8 @@ func TestAdapterWorkerActivationCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.switchVersion(t, id, "activate", 0, 503)
+	// Comparing with an approved historical version must never execute it.
+	f.publish(t, f.pkg(t, "2.0.0", "mapping", "", false), id)
 }
 
 func TestAdapterAmbiguousTaskSubmission(t *testing.T) {
@@ -646,6 +648,10 @@ func TestExtensionSessionDoesNotSwitchDrivers(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/chat/completions" {
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+			return
+		}
 		_, _ = io.WriteString(w, `{"result":{"text":"ok","stop":"stop"}}`)
 	}))
 	defer upstream.Close()
@@ -665,11 +671,22 @@ func TestExtensionSessionDoesNotSwitchDrivers(t *testing.T) {
 	if w := f.chat(t, "session", textInput()); w.Code == 200 || calls.Load() != 1 {
 		t.Fatal("live adapter session escaped to a different driver")
 	}
+	// Losing the publisher key must not erase an existing session binding.
+	prior := f.srv.srv.relay.Extensions
+	t.Setenv("LAIAI_ADAPTER_PUBLIC_KEYS", "")
+	f.srv.srv.relay.Extensions = relay.NewExtensionStore(f.db)
+	if w := f.chat(t, "session", textInput()); w.Code == 200 || calls.Load() != 1 {
+		t.Fatal("removed trust let a pinned session use a native driver")
+	}
+	if w := f.chat(t, "fresh", textInput()); w.Code != 200 || calls.Load() != 2 {
+		t.Fatal("unrelated native session blocked by removed trust")
+	}
+	f.srv.srv.relay.Extensions = prior
 	switchProvider("fixture")
 	if err := f.db.Exec("UPDATE adapter_references SET expires_at=0 WHERE org_id=?", f.org).Error; err != nil {
 		t.Fatal(err)
 	}
-	if w := f.chat(t, "session", textInput()); w.Code != 200 || calls.Load() != 2 {
+	if w := f.chat(t, "session", textInput()); w.Code != 200 || calls.Load() != 3 {
 		t.Fatal("expired session could not start over")
 	}
 }

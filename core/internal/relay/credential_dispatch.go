@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -177,6 +178,21 @@ func credentialReset(response *http.Response, now int64) int64 {
 	return 0
 }
 
+// Only the authenticated upstream is authoritative for credential state.
+// A CDN may reject its own signed link after a credential-free redirect.
+func (ch *Channel) AuthorizesMediaResponse(req *http.Request) bool {
+	if ch == nil || req == nil || req.Header.Get("Authorization") == "" && req.Header.Get("X-Goog-Api-Key") == "" {
+		return false
+	}
+	base, err := url.Parse(ch.BaseURL)
+	if err != nil {
+		return false
+	}
+	origin, ok := redirectOrigin(base)
+	actual, valid := redirectOrigin(req.URL)
+	return ok && valid && origin == actual
+}
+
 // RecordCredentialResponse consumes status and allowlisted headers only. No
 // caller should parse or log an upstream error body to infer quota scope.
 func RecordCredentialResponse(ctx context.Context, db *gorm.DB, ch *Channel, id uint64, model, enc string, response *http.Response) {
@@ -188,42 +204,70 @@ func RecordCredentialResponse(ctx context.Context, db *gorm.DB, ch *Channel, id 
 	_ = NewCredentialManager(db, nil).record(writeCtx, ch, id, model, enc, response)
 }
 
+// A current key and its overlap predecessor can each fail independently.
+// Serialize the changes with rotation and rollback. A pause of the current
+// version must not discard a late rejection of the previous one.
+func recordUnauthorized(db *gorm.DB, ch *Channel, target CredentialTarget, enc string, response *http.Response) error {
+	if enc == "" {
+		return nil
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		c, managed, err := loadLease(tx.Clauses(clause.Locking{Strength: "UPDATE"}), target)
+		if err != nil || !managed || c.ScopeHash != credentialScope(ch) || c.State != "active" && c.State != "paused" {
+			return err
+		}
+		if c.Kind == CredentialVertex && (response.Request == nil || !vertexGrantMatches(response.Request.Context(), c)) {
+			return nil
+		}
+		updates := map[string]any{"version": gorm.Expr("version + 1")}
+		switch {
+		case enc == c.PreviousEnc:
+			updates["previous_until"], updates["previous_enc"], updates["previous_expires_at"] = 0, "", 0
+		case enc == c.CredentialEnc && c.State == "active":
+			updates["state"], updates["lease_owner"], updates["lease_until"] = "paused", "", 0
+			if c.Kind == CredentialVertex {
+				updates["token_enc"], updates["expires_at"], updates["refresh_at"] = "", 0, 0
+			}
+		default:
+			return nil
+		}
+		res := target.query(tx.Model(&credentialLease{})).Where("version = ? AND state = ?", c.Version, c.State).Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return ErrCredentialConflict
+		}
+		return nil
+	})
+}
+
 func (m *CredentialManager) record(ctx context.Context, ch *Channel, id uint64, model, enc string, response *http.Response) error {
 	if response == nil || ch == nil {
 		return nil
 	}
 	status := response.StatusCode
-	if status != 401 && status != 429 && (status < 200 || status >= 300) {
+	if status != http.StatusSwitchingProtocols && status != 401 && status != 429 && (status < 200 || status >= 300) {
 		return nil
 	}
 	tx := m.db.WithContext(ctx)
 	target := credentialTarget(ch, id)
+	if status == http.StatusUnauthorized {
+		return recordUnauthorized(tx, ch, target, enc, response)
+	}
 	c, managed, err := loadLease(tx, target)
 	if err != nil || !managed || c.State != "active" || c.ScopeHash != credentialScope(ch) {
 		return err
 	}
 	if c.Kind == CredentialVertex && (response.Request == nil || !vertexGrantMatches(response.Request.Context(), c)) {
-		return nil // e.g. a delayed 401 for a superseded token
+		return nil // a delayed response for a superseded token
 	}
 	now, err := m.clock(tx)
 	if err != nil {
 		return err
 	}
 	updates := map[string]any{}
-	switch {
-	case status == 401:
-		if enc == c.PreviousEnc && enc != "" {
-			updates["previous_until"], updates["previous_enc"], updates["previous_expires_at"] = 0, "", 0
-		} else if enc == c.CredentialEnc {
-			updates["state"], updates["lease_owner"], updates["lease_until"] = "paused", "", 0
-			if c.Kind == CredentialVertex {
-				updates["token_enc"], updates["expires_at"], updates["refresh_at"] = "", 0, 0
-			}
-		} else {
-			return nil
-		}
-		updates["version"] = gorm.Expr("version + 1")
-	case status == 429:
+	if status == http.StatusTooManyRequests {
 		if enc != c.CredentialEnc && enc != c.PreviousEnc {
 			return nil
 		}
@@ -246,17 +290,16 @@ func (m *CredentialManager) record(ctx context.Context, ch *Channel, id uint64, 
 			}
 			return c.accountQuery(db.Model(&credentialLease{})).Where("cooldown_until < ?", reset).Update("cooldown_until", reset).Error
 		})
-	default:
-		if enc != c.CredentialEnc {
-			return nil
-		}
-		updates["last_success"] = now
-		if n, e := strconv.ParseInt(response.Header.Get("X-RateLimit-Remaining"), 10, 64); e == nil && n >= 0 && !strings.EqualFold(response.Header.Get("X-RateLimit-Scope"), "model") {
-			updates["quota_remaining"], updates["usage_source"], updates["reset_at"] = n, "response_headers", credentialReset(response, now)
-		} else if c.ResetAt <= now {
-			// A response lacking quota evidence cannot renew the old observation.
-			updates["quota_remaining"], updates["usage_source"], updates["reset_at"] = nil, "unknown", 0
-		}
+	}
+	if enc != c.CredentialEnc {
+		return nil
+	}
+	updates["last_success"] = now
+	if n, e := strconv.ParseInt(response.Header.Get("X-RateLimit-Remaining"), 10, 64); e == nil && n >= 0 && !strings.EqualFold(response.Header.Get("X-RateLimit-Scope"), "model") {
+		updates["quota_remaining"], updates["usage_source"], updates["reset_at"] = n, "response_headers", credentialReset(response, now)
+	} else if c.ResetAt <= now {
+		// A response lacking quota evidence cannot renew the old observation.
+		updates["quota_remaining"], updates["usage_source"], updates["reset_at"] = nil, "unknown", 0
 	}
 	return target.query(tx.Model(&credentialLease{})).Where("version = ? AND state = ?", c.Version, "active").Updates(updates).Error
 }

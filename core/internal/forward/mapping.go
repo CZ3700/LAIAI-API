@@ -151,6 +151,10 @@ func CompileMapping(raw []byte, output bool) (*Mapping, error) {
 		if key == "model" && (output || a.Optional || a.Nullable || a.Enum != nil || a.Const != nil || (a.Type != "" && a.Type != "string")) {
 			return nil, ErrMapping
 		}
+		// A task or media reference can be renamed, never normalized or manufactured.
+		if output && (key == "task_id" || key == "result_ref") && (a.Enum != nil || a.Nullable || a.Type != "" && a.Type != "string") {
+			return nil, ErrMapping
+		}
 		if a.Const != nil {
 			if output || a.Optional || a.Enum != nil || !a.valid(a.constant()) {
 				return nil, ErrMapping
@@ -285,15 +289,30 @@ func readPath(obj map[string]any, path []string) (any, bool, error) {
 	return v, true, nil
 }
 
-func (m *Mapping) RequiredDirect(key string) bool {
+func (m *Mapping) required(key string, direct bool) bool {
 	if m != nil {
 		for _, a := range m.steps {
 			if a.key == key {
-				return !a.Optional && !a.Nullable && a.Const == nil
+				return !a.Optional && !a.Nullable && a.Const == nil && (!direct || a.Enum == nil)
 			}
 		}
 	}
 	return false
+}
+
+func (m *Mapping) RequiredDirect(key string) bool { return m.required(key, true) }
+func (m *Mapping) Required(key string) bool       { return m.required(key, false) }
+
+// SourceValue reads an unmodified value from its declared vendor path.
+// Identity checks must compare against the wire input, before any transforms.
+func (m *Mapping) SourceValue(obj map[string]any, key string) (any, bool) {
+	for _, step := range m.steps {
+		if step.key == key && step.Const == nil && step.Enum == nil {
+			v, ok, err := readPath(obj, step.from)
+			return v, ok && err == nil
+		}
+	}
+	return nil, false
 }
 
 func (m *Mapping) Accepts(key string) bool {

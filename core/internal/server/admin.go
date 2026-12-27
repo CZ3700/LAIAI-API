@@ -738,6 +738,15 @@ func (s *Server) adminDeleteChannel(c *gin.Context) {
 		return
 	}
 	err = s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		if err := relay.EraseCredentialLeases(tx, relay.CredentialTarget{ChannelID: id}); err != nil {
+			return err
+		}
+		if err := tx.Where("channel_id = ?", id).Delete(&relay.ChannelCredential{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("channel_id = ?", id).Delete(&ChannelSubTargetRow{}).Error; err != nil && !isMissingSchemaErr(err) {
+			return err
+		}
 		res := tx.Where("id = ? AND owner_org_id = 0", id).Delete(&relay.Channel{})
 		if res.Error != nil {
 			return res.Error
@@ -745,11 +754,12 @@ func (s *Server) adminDeleteChannel(c *gin.Context) {
 		if res.RowsAffected == 0 {
 			return gorm.ErrRecordNotFound
 		}
-		if err := tx.Where("channel_id = ?", id).Delete(&relay.ChannelCredential{}).Error; err != nil {
-			return err
-		}
-		return relay.EraseCredentialLeases(tx, relay.CredentialTarget{ChannelID: id})
+		return nil
 	})
+	if errors.Is(err, relay.ErrCredentialReferenced) {
+		fail(c, http.StatusConflict, "detach references to the managed configuration first")
+		return
+	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		fail(c, http.StatusNotFound, "channel not found")
 		return
@@ -1229,6 +1239,10 @@ func (s *Server) adminProbeChannel(c *gin.Context) {
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		fail(c, http.StatusBadRequest, "api_key and base_url required")
+		return
+	}
+	if !relay.SupportsModelProbe(req.Provider) {
+		fail(c, http.StatusBadRequest, "provider does not support model discovery")
 		return
 	}
 	// SSRF（对抗 review）：probe 曾用裸客户端可打内网/metadata 并回显响应。

@@ -17,7 +17,7 @@ import (
 
 // These endpoints live only under adminRequired. A grant is an additional
 // restriction, never an alternative authentication mechanism. An operator
-// can split upload/trial/approve/activate/rollback across separate identities
+// can split upload/trial/approve/activate/rollback/deactivate across separate identities
 // using the read-only LAIAI_ADAPTER_GRANTS map keyed by numeric user ID.
 func (s *Server) registerExtensions(admin *gin.RouterGroup) {
 	group := admin.Group("/extensions")
@@ -28,8 +28,9 @@ func (s *Server) registerExtensions(admin *gin.RouterGroup) {
 	group.POST("", extensionGrant("upload"), s.extensionUpload)
 	group.POST("/:id/trial", extensionGrant("trial"), s.extensionTrial)
 	group.POST("/:id/approve", extensionGrant("approve"), s.extensionApprove)
-	group.POST("/:id/activate", extensionGrant("activate"), s.extensionSwitch(false))
-	group.POST("/:id/rollback", extensionGrant("rollback"), s.extensionSwitch(true))
+	for _, action := range []string{"activate", "rollback", "deactivate"} {
+		group.POST("/:id/"+action, extensionGrant(action), s.extensionSwitch(action))
+	}
 }
 
 func extensionGrant(action string) gin.HandlerFunc {
@@ -157,7 +158,7 @@ func (s *Server) extensionApprove(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{"approved_until": req.Until})
 }
-func (s *Server) extensionSwitch(rollback bool) gin.HandlerFunc {
+func (s *Server) extensionSwitch(action string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req struct {
 			relay.ExtensionScope
@@ -171,7 +172,14 @@ func (s *Server) extensionSwitch(rollback bool) gin.HandlerFunc {
 			fail(c, http.StatusBadRequest, "expected revision required")
 			return
 		}
-		b, err := s.extensions.Switch(c.Request.Context(), c.Param("id"), req.ExtensionScope, *req.ExpectedRevision, req.RolloutBPS, rollback, c.GetString("actor_label"))
+		var b relay.ExtensionBinding
+		var err error
+		ctx, digest, actor := c.Request.Context(), c.Param("id"), c.GetString("actor_label")
+		if action == "deactivate" {
+			b, err = s.extensions.Deactivate(ctx, digest, req.ExtensionScope, *req.ExpectedRevision, actor)
+		} else {
+			b, err = s.extensions.Switch(ctx, digest, req.ExtensionScope, *req.ExpectedRevision, req.RolloutBPS, action == "rollback", actor)
+		}
 		if err != nil {
 			extensionFailure(c, err)
 			return

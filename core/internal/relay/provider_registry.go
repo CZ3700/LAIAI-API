@@ -136,10 +136,14 @@ func (r *ProviderRegistry) Lookup(key forward.AdapterKey, stream, tools bool, no
 	return ad, nil
 }
 
-func compileAdapter(keys map[string]ed25519.PublicKey, pkg SignedAdapter, now time.Time) (*compiledAdapter, error) {
+func (pkg SignedAdapter) signedBy(keys map[string]ed25519.PublicKey) bool {
 	msg, err := pkg.SigningBytes()
 	key := keys[pkg.KeyID]
-	if err != nil || len(key) != ed25519.PublicKeySize || pkg.ExpiresAt <= now.Unix() || !ed25519.Verify(key, msg, pkg.Signature) {
+	return err == nil && len(key) == ed25519.PublicKeySize && ed25519.Verify(key, msg, pkg.Signature)
+}
+
+func compileAdapter(keys map[string]ed25519.PublicKey, pkg SignedAdapter, now time.Time) (*compiledAdapter, error) {
+	if pkg.ExpiresAt <= now.Unix() || !pkg.signedBy(keys) {
 		return nil, ErrAdapterUnavailable
 	}
 	var m adapterManifest
@@ -188,7 +192,7 @@ func compileAdapter(keys map[string]ed25519.PublicKey, pkg SignedAdapter, now ti
 	var inputs, outputs map[string]string
 	switch m.Operation {
 	case "chat.text":
-		if m.Protocol != "openai.chat" || !input.RequiredDirect("messages") || !output.RequiredDirect("text") || !output.RequiredDirect("finish_reason") || m.Features.Stream && !input.RequiredDirect("stream") {
+		if m.Protocol != "openai.chat" || !input.RequiredDirect("messages") || !output.RequiredDirect("text") || !output.Required("finish_reason") || m.Features.Stream && !input.RequiredDirect("stream") {
 			return nil, ErrAdapterUnavailable
 		}
 		inputs = map[string]string{"model": "string", "messages": "array", "max_tokens": "integer", "max_completion_tokens": "integer",

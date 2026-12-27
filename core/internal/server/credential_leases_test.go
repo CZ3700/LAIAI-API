@@ -468,3 +468,199 @@ func TestCredentialGroupOrigin(t *testing.T) {
 		t.Fatal("manually supplied key was inadvertently blocked")
 	}
 }
+
+func TestCredentialRealtimeHandshake(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusTooManyRequests} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var calls atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Retry-After", "90")
+				w.Header().Set("X-RateLimit-Scope", "model")
+				w.WriteHeader(status)
+				fmt.Fprint(w, "do-not-echo")
+			}))
+			defer up.Close()
+			f := startExtensionFixture(t, up.URL, false)
+			if err := f.db.Exec("UPDATE channels SET provider='openai' WHERE id=?", f.channel).Error; err != nil {
+				t.Fatal(err)
+			}
+			f.srv.srv.invalidateCache(relay.KindChannel, "")
+			if err := f.db.Exec("UPDATE model_prices SET audio_input_usd_per_1m=1,audio_output_usd_per_1m=1 WHERE model='fx-model'").Error; err != nil {
+				t.Fatal(err)
+			}
+			var key relay.ChannelCredential
+			if err := f.db.Where("channel_id=?", f.channel).Take(&key).Error; err != nil {
+				t.Fatal(err)
+			}
+			target := relay.CredentialTarget{ChannelID: f.channel, CredentialID: key.ID}
+			manager := f.srv.srv.credentialLeases
+			if err := manager.Enroll(t.Context(), target, "api_key", "test", "fixture", 0); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 2; i++ {
+				req := httptest.NewRequest(http.MethodGet, "/v1/realtime?model=fx-model", nil)
+				req.Header.Set("Authorization", "Bearer "+f.apiKey)
+				req.Header.Set("Upgrade", "websocket")
+				req.Header.Set("Connection", "Upgrade")
+				req.Header.Set("Sec-WebSocket-Version", "13")
+				req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+				w := httptest.NewRecorder()
+				f.srv.engine.ServeHTTP(w, req)
+				if w.Code < 400 || strings.Contains(w.Body.String(), "do-not-echo") {
+					t.Fatal("invalid handshake disclosed upstream details")
+				}
+			}
+			state, err := manager.State(t.Context(), target)
+			if err != nil || calls.Load() != 1 {
+				t.Fatalf("unexpected repeated handshake (%d)", calls.Load())
+			}
+			if status == 401 && state.State != "paused" {
+				t.Fatal("unauthorized credential still active")
+			}
+			if status == 429 && (state.State != "active" || len(state.ModelResets) != 1 || state.ModelResets[0].Model != "fx-model") {
+				t.Fatal("model-scoped limit widened or dropped")
+			}
+		})
+	}
+}
+
+func TestManagedConfigParentDeletion(t *testing.T) {
+	for _, api := range []string{"admin", "v1"} {
+		t.Run(api, func(t *testing.T) {
+			var calls atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				fmt.Fprint(w, `{"group_ratio":{"test":1}}`)
+			}))
+			defer up.Close()
+			f := startExtensionFixture(t, up.URL, false)
+			token, _, _ := registerAdminWithOrg(t, f.srv, f.db, "operator@example.com", "Synthetic")
+			s := f.srv.srv
+			s.upstreamHTTP = up.Client()
+			ctx := t.Context()
+			for _, query := range []string{
+				"INSERT INTO channel_configs(id,name,provider_type,base_url,api_key_enc,upstream_system,upstream_group) SELECT 5,'target',provider,base_url,credential_enc,'newapi','test' FROM channels WHERE id=?",
+				"INSERT INTO channel_sub_targets(channel_id,config_id,status) VALUES(?,5,1)",
+			} {
+				if err := f.db.Exec(query, f.channel).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			var source channelConfigRow
+			if err := f.db.First(&source, 5).Error; err != nil {
+				t.Fatal(err)
+			}
+			target := relay.CredentialTarget{ChannelID: f.channel, ConfigID: 5}
+			if err := s.credentialLeases.Enroll(ctx, target, "api_key", "fixture", "demo", 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.credentialLeases.ChangeState(ctx, target, 1, "paused"); err != nil {
+				t.Fatal(err)
+			}
+			remove := func() int {
+				path := fmt.Sprintf("/api/%s/channels/%d", api, f.channel)
+				if api == "v1" {
+					w, _ := f.srv.do(t, http.MethodDelete, path, token, nil)
+					return w.Code
+				}
+				w, _ := f.srv.doAdmin(t, http.MethodDelete, path, nil)
+				return w.Code
+			}
+			if err := f.db.Exec("INSERT INTO channels(id,name,provider,base_url,credential_enc,models,owner_org_id) VALUES(501,'other','openai','https://other.invalid','other-key','m',73)").Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.Exec("INSERT INTO channel_sub_targets(channel_id,config_id,status) VALUES(501,5,1)").Error; err != nil {
+				t.Fatal(err)
+			}
+			if code := remove(); code != http.StatusConflict {
+				t.Fatalf("shared preset deletion must require explicit unlink, got %d", code)
+			}
+			var config channelConfigRow
+			if err := f.db.First(&config, 5).Error; err != nil || config.APIKeyEnc != source.APIKeyEnc || config.Status != 1 {
+				t.Fatal("shared preset changed despite failed deletion")
+			}
+			if err := f.db.Exec("DELETE FROM channel_sub_targets WHERE channel_id=501 AND config_id=5").Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.Exec("INSERT INTO tasks(task_id,org_id,api_key_id,model,channel_id,channel_config_id,provider,status,hold_id,result_ref) VALUES('task-download',?,1,'m',?,5,'fixture','succeeded',7,'content-id')", f.org, f.channel).Error; err != nil {
+				t.Fatal(err)
+			}
+			if code := remove(); code != http.StatusConflict {
+				t.Fatalf("active result download lost its authority (%d)", code)
+			}
+			if err := f.db.Exec("UPDATE tasks SET result_ref='' WHERE task_id='task-download'").Error; err != nil {
+				t.Fatal(err)
+			}
+			if code := remove(); code != 200 {
+				t.Fatalf("unshared parent deletion failed (%d)", code)
+			}
+			if err := f.db.First(&config, 5).Error; err != nil || config.APIKeyEnc == "" || config.APIKeyEnc != source.APIKeyEnc || config.Status != 0 {
+				t.Fatal("detached preset must be disabled without losing the encrypted credential")
+			}
+			if s.credentialLeases.AllowsUnmanagedAccess(ctx, 0, 5) {
+				t.Fatal("deleted parent made a managed source eligible for raw access")
+			}
+			w, _ := f.srv.do(t, "POST", "/api/v1/channel-configs/upstream-groups", token, map[string]any{"config_id": 5})
+			if w.Code != 409 || calls.Load() != 0 {
+				t.Fatal("detached preset was used for group discovery")
+			}
+		})
+	}
+}
+
+func TestCredentialTaskDownloadAuthority(t *testing.T) {
+	var redirects atomic.Bool
+	var authorized, cdn atomic.Int32
+	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cdn.Add(1)
+		if r.Header.Get("Authorization") != "" {
+			t.Error("storage received upstream authorization")
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer storage.Close()
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authorized.Add(1)
+		if r.Header.Get("Authorization") == "" {
+			t.Error("upstream missing authorization")
+		}
+		if redirects.Load() {
+			http.Redirect(w, r, storage.URL+"/file", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer up.Close()
+	f := startExtensionFixture(t, up.URL, false)
+	if err := f.db.Exec("UPDATE channels SET provider='sora' WHERE id=?", f.channel).Error; err != nil {
+		t.Fatal(err)
+	}
+	var key relay.ChannelCredential
+	if err := f.db.Where("channel_id=?", f.channel).Take(&key).Error; err != nil {
+		t.Fatal(err)
+	}
+	target := relay.CredentialTarget{ChannelID: f.channel, CredentialID: key.ID}
+	mgr := f.srv.srv.credentialLeases
+	if err := mgr.Enroll(t.Context(), target, relay.CredentialAPIKey, "test", "fixture", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Exec("INSERT INTO tasks(task_id,org_id,api_key_id,model,channel_id,credential_id,provider,status,hold_id,upstream_task_id,result_ref) VALUES('task-media',?,1,'m',?,?,'sora','succeeded',7,'job-1','job-1')", f.org, f.channel, key.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	download := func(redirect bool, expected string) {
+		t.Helper()
+		redirects.Store(redirect)
+		f.srv.doRaw(t, "GET", "/v1/video/generations/task-media/content", f.apiKey)
+		state, err := mgr.State(t.Context(), target)
+		if err != nil || state.State != expected {
+			t.Fatalf("download rejection attributed incorrectly: %s %v", state.State, err)
+		}
+	}
+	download(true, "active")
+	download(false, "paused")
+	download(false, "paused")
+	if authorized.Load() != 2 || cdn.Load() != 1 {
+		t.Fatalf("unexpected dispatch counts %d/%d", authorized.Load(), cdn.Load())
+	}
+}
