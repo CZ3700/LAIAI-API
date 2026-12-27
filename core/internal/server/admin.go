@@ -233,7 +233,7 @@ type channelReq struct {
 // provider=advanced_custom 或 converter 非空视为 advanced，需过 SSRF。
 func (s *Server) validateAdvancedFields(provider, converter, upstreamPath, baseURL string) error {
 	if !relay.ValidConverter(converter) {
-		return errBadRequest("converter must be none|openai_chat_to_anthropic_messages|openai_chat_to_gemini_generate_content|openai_chat_to_openai_responses|openai_chat_to_ollama_chat")
+		return errBadRequest("converter must be none|openai_chat_to_anthropic_messages|openai_chat_to_gemini_generate_content|openai_chat_to_openai_responses|openai_chat_to_ollama_chat|openai_chat_to_wenxin_rpc|openai_chat_to_zhipu_v3|openai_chat_to_palm_message")
 	}
 	if converter == relay.ConverterToOllama && !relay.ValidOllamaTarget(provider, baseURL) {
 		return errBadRequest("native Ollama chat requires an ollama or advanced_custom service root")
@@ -385,6 +385,11 @@ func (s *Server) adminCreateChannel(c *gin.Context) {
 		Status:            1,
 		CategoryID:        req.CategoryID,
 		UpstreamCostRatio: upstreamRatio,
+	}
+	if relay.LegacyTextConverter(ch.Converter) && (!relay.ValidLegacyTextTarget(ch) ||
+		!relay.ValidLegacyTextCredential(ch.Converter, strings.TrimSpace(req.APIKey))) {
+		fail(c, http.StatusBadRequest, "invalid legacy text channel")
+		return
 	}
 	if req.AppUserMode != nil {
 		cfg, valid := ch.ConfigWithAppUserMode(*req.AppUserMode)
@@ -539,6 +544,19 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 		effBaseURL := cur.BaseURL
 		if req.BaseURL != nil {
 			effBaseURL = strings.TrimRight(*req.BaseURL, "/")
+		}
+		if relay.LegacyTextConverter(cur.Converter) || relay.LegacyTextConverter(effConverter) {
+			// Never repurpose an existing key pool, even if the replacement
+			// root or converter would pass its own creation checks.
+			if effConverter != cur.Converter || effBaseURL != cur.BaseURL || effUpstreamPath != "" ||
+				req.Proxy != nil && strings.TrimSpace(*req.Proxy) != "" ||
+				req.HeaderOverride != nil && !relay.ValidAppChatParameters(*req.HeaderOverride) ||
+				req.ParamOverride != nil && !relay.ValidAppChatParameters(*req.ParamOverride) ||
+				req.APIKey != nil && usableChannelKey(*req.APIKey) && !relay.ValidLegacyTextCredential(effConverter, strings.TrimSpace(*req.APIKey)) ||
+				req.ModelSyncEnabled != nil && *req.ModelSyncEnabled {
+				fail(c, http.StatusBadRequest, "legacy text channels require a dedicated target")
+				return
+			}
 		}
 		if relay.CloudKeyProvider(cur.Provider) {
 			headers := cur.HeaderOverride

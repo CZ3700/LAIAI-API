@@ -140,7 +140,8 @@ const (
 // ValidConverter：converter 是否合法（空 = 不用 converter，按 provider）。
 func ValidConverter(c string) bool {
 	switch c {
-	case "", ConverterNone, ConverterToAnthropic, ConverterToGemini, ConverterToOpenAIResp, ConverterToOllama:
+	case "", ConverterNone, ConverterToAnthropic, ConverterToGemini, ConverterToOpenAIResp, ConverterToOllama,
+		ConverterToWenxin, ConverterToZhipuV3, ConverterToPalm:
 		return true
 	}
 	return false
@@ -168,6 +169,8 @@ func adapterForChannel(ch *Channel) adapter {
 		return openaiResponsesAdapter{}
 	case ConverterToOllama:
 		return &ollamaAdapter{}
+	case ConverterToWenxin, ConverterToZhipuV3, ConverterToPalm:
+		return &legacyTextAdapter{converter: ch.Converter}
 	default:
 		return unavailableAdapter{}
 	}

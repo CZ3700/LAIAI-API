@@ -1788,6 +1788,10 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			resp, err = socket.exchange(payload.protocol, ch, upReq)
 		} else if spark, ok := ad.(*sparkAdapter); ok {
 			resp, sent, err = spark.exchange(r.clientFor(ch), upReq, credential)
+		} else if legacy, ok := ad.(*legacyTextAdapter); ok {
+			resp, sent, err = legacy.exchange(r.clientFor(ch), upReq, credential, func() error {
+				return r.checkAttemptSource(origReqCtx, upReq.Context(), key, ch, attemptCredential{credID, model, credEnc}, budget)
+			})
 		} else {
 			resp, sent, err = r.sendChatRequest(ch, extension, credID, credEnc, upReq)
 		}
@@ -1808,6 +1812,14 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			} else {
 				fbTimer.Stop()
 			}
+		}
+		if errors.Is(err, errLegacyRevoked) {
+			budget.trace.fail(false, 0, false, false)
+			budget.circuit.Finish(CircuitCanceled)
+			r.release(hold.ID)
+			finish(invocation.StatusUpstreamError, http.StatusServiceUnavailable, "channel unavailable after ticket exchange")
+			relayErr(c, http.StatusServiceUnavailable, "channel unavailable")
+			return chatDone
 		}
 		if extension != nil && (err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300) {
 			status := 0

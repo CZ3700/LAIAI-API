@@ -85,7 +85,7 @@ func (ch *Channel) validCloudKeyRoute() bool {
 }
 
 func (ch *Channel) fixedChatTarget() bool {
-	return ch.Converter == ConverterToOllama || CloudKeyProvider(ch.Provider)
+	return ch.Converter == ConverterToOllama || LegacyTextConverter(ch.Converter) || CloudKeyProvider(ch.Provider)
 }
 
 func (ch *Channel) admitsFixedChat(model string) bool {
@@ -97,6 +97,9 @@ func (ch *Channel) admitsFixedChat(model string) bool {
 	}
 	if CloudKeyProvider(ch.Provider) {
 		return ch.validCloudKeyRoute()
+	}
+	if LegacyTextConverter(ch.Converter) {
+		return ValidLegacyTextTarget(ch)
 	}
 	return ollamaRoute(ch)
 }

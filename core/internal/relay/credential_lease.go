@@ -439,7 +439,8 @@ func (m *CredentialManager) Enroll(ctx context.Context, t CredentialTarget, kind
 		switch kind {
 		case CredentialAPIKey:
 			if ch.Provider == "vertex" || ch.Provider == "bedrock" || expires < 0 || expires > 0 && expires <= now ||
-				CloudKeyProvider(ch.Provider) && !ValidCloudCredential(ch.Provider, value) {
+				CloudKeyProvider(ch.Provider) && !ValidCloudCredential(ch.Provider, value) ||
+				LegacyTextConverter(ch.Converter) && !ValidLegacyTextCredential(ch.Converter, value) {
 				return ErrCredentialUnavailable
 			}
 		case CredentialVertex:
@@ -536,7 +537,7 @@ func (m *CredentialManager) Rotate(ctx context.Context, t CredentialTarget, vers
 			CloudKeyProvider(c.Provider) && !ValidCloudCredential(c.Provider, value) {
 			return ErrCredentialUnavailable
 		}
-		if err := replaceCredential(tx, c, enc, CredentialFingerprint(value)); err != nil {
+		if err := replaceCredential(tx, c, enc, value); err != nil {
 			return err
 		}
 		c.PreviousEnc, c.PreviousUntil, c.PreviousExpiresAt = c.CredentialEnc, now+overlap, c.ExpiresAt
@@ -563,7 +564,7 @@ func (m *CredentialManager) Rollback(ctx context.Context, t CredentialTarget, ve
 		if err != nil {
 			return ErrCredentialUnavailable
 		}
-		if err := replaceCredential(tx, c, c.PreviousEnc, CredentialFingerprint(prior)); err != nil {
+		if err := replaceCredential(tx, c, c.PreviousEnc, prior); err != nil {
 			return err
 		}
 		c.CredentialEnc, c.IssuedAt, c.ExpiresAt, c.State = c.PreviousEnc, now, c.PreviousExpiresAt, "active"
@@ -572,11 +573,15 @@ func (m *CredentialManager) Rollback(ctx context.Context, t CredentialTarget, ve
 	})
 }
 
-func replaceCredential(tx *gorm.DB, c *credentialLease, enc, fingerprint string) error {
+func replaceCredential(tx *gorm.DB, c *credentialLease, enc, value string) error {
 	ch, existing, err := credentialSource(tx, c.CredentialTarget)
 	if err != nil || existing != c.CredentialEnc || credentialScope(ch) != c.ScopeHash {
 		return ErrCredentialConflict
 	}
+	if LegacyTextConverter(ch.Converter) && !ValidLegacyTextCredential(ch.Converter, value) {
+		return ErrCredentialUnavailable
+	}
+	fingerprint := CredentialFingerprint(value)
 	var update *gorm.DB
 	switch {
 	case c.ConfigID != 0:
@@ -656,7 +661,8 @@ func (m *CredentialManager) Test(ctx context.Context, t CredentialTarget) error 
 	if err != nil || value == "" {
 		return ErrCredentialUnavailable
 	}
-	if CloudKeyProvider(ch.Provider) && (!ch.validCloudKeyRoute() || !ValidCloudCredential(ch.Provider, value)) {
+	if CloudKeyProvider(ch.Provider) && (!ch.validCloudKeyRoute() || !ValidCloudCredential(ch.Provider, value)) ||
+		LegacyTextConverter(ch.Converter) && (!ValidLegacyTextTarget(ch) || !ValidLegacyTextCredential(ch.Converter, value)) {
 		return ErrCredentialUnavailable
 	}
 	if ch.Provider == "vertex" {

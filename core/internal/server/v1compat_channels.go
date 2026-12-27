@@ -538,6 +538,12 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		fail(c, http.StatusNotFound, "channel not found")
 		return
 	}
+	// The compatibility editor merges presets and subtargets, and has no
+	// field for a pinned historical converter. Keep its key pool independent.
+	if relay.LegacyTextConverter(ch.Converter) {
+		fail(c, http.StatusBadRequest, "update this channel through the dedicated channel API")
+		return
+	}
 	var req struct {
 		Name                 *string            `json:"name"`
 		Remark               *string            `json:"remark"`

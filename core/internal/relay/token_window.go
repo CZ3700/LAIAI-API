@@ -74,6 +74,10 @@ func boundedTokens(ch *Channel, req *http.Request) (int64, bool) {
 	if !valid || !object || dec.Decode(new(any)) != io.EOF {
 		return 0, false
 	}
+	if ch != nil && LegacyTextConverter(ch.Converter) {
+		// No enforceable completion cap on these protocols.
+		return 0, false
+	}
 	if ch != nil && ch.Provider == ProviderSparkWS {
 		return boundedSparkTokens(ch, req, obj)
 	}

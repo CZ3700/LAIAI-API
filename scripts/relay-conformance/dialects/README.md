@@ -15,6 +15,12 @@
 3. 参考[百度千帆对话接口](https://cloud.baidu.com/doc/qianfan-api/s/xmwbl447z)与[智谱 API 说明](https://docs.bigmodel.cn/cn/api/introduction)分别核对 `/v2/chat/completions` 和 `/api/paas/v4/chat/completions`。目标账号、模型可见性、请求参数和计量口径分别验证。旧版 RPC 换票与 v3 的请求头不能直接搬用。
 4. 用具体客户端重放同一组脱敏输入，核对角色、最终正文、用量、流式结束和异常结果。验证失败保持旧选择。当前接口有文档不能证明旧接口已经关闭，也不能证明当前账号可用。
 
+## 专用转换器的补充复验
+
+先运行本目录的 `run.py`，用同一版本、同一输出目录、同样的三个源码路径执行 `explicit.py`。仅增加[专用渠道配置](explicit/laiai_test.go.txt)。保留原有三个网关的 `results.json`、`逐项对照.md`。追加 `explicit.json` 和 `显式配置对照.md`，不覆盖默认行为。两个脚本各自支持 `--verify`。不要将两个版本的结果合并。
+
+第二次测试只把候选的建渠输入改成明确配置。请求生成、模拟上游、终态解析、错误判定和用例集合与默认测试共用一份文件。百度换票的结果使用等值的合成预颁票据，网关真实表单换票和中途停用由[独立用例](../../../core/internal/server/legacy_text_test.go)覆盖。智谱头字段、签名和时间单位由[适配器用例](../../../core/internal/relay/legacy_text_test.go)另验。虚拟服务能接收旧格式不代表厂商现网支持。
+
 ## 复跑
 
 候选与参考须为干净的 Git 工作树。原版可使用由 `be8e3184` 导出的完整归档。与[渠道对照](../drivers/README.md)使用相同离线 Go 1.26.12 依赖与本机隔离规则。macOS 只允许本机回环。Linux 须使用仅有回环网络的独立命名空间。测试进程使用全新的临时目录，不读取业务配置。

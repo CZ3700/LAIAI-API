@@ -353,9 +353,9 @@ func (s *Server) resolveProbeTargets(ctx context.Context, req struct {
 	// Raw-key diagnostics must not revive a managed lease or borrow a
 	// customer's credential, even if an admin changes the probe URL.
 	if req.ChannelID != 0 {
-		var n int64
-		if s.db.WithContext(ctx).Model(&relay.Channel{}).Where("id = ? AND owner_org_id = 0", req.ChannelID).Count(&n).Error != nil ||
-			n != 1 || !s.credentialLeases.AllowsUnmanagedAccess(ctx, req.ChannelID, 0) {
+		var selected relay.Channel
+		if s.db.WithContext(ctx).Select("converter").Where("id = ? AND owner_org_id = 0", req.ChannelID).Take(&selected).Error != nil ||
+			relay.LegacyTextConverter(selected.Converter) || !s.credentialLeases.AllowsUnmanagedAccess(ctx, req.ChannelID, 0) {
 			return nil
 		}
 	}
@@ -1992,6 +1992,10 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 	var ch relay.Channel
 	if err := s.db.WithContext(ctx).Where("owner_org_id = 0").First(&ch, id).Error; err != nil {
 		fail(c, http.StatusNotFound, "channel not found")
+		return
+	}
+	if relay.LegacyTextConverter(ch.Converter) {
+		fail(c, http.StatusBadRequest, "legacy text channels require a complete Chat request")
 		return
 	}
 	var req struct {

@@ -124,7 +124,7 @@ func modeUpstreamSpec(ch *Channel, mode RelayMode, upModel string) (upstreamSpec
 // chat adapter 直接以自身家族调用（openaiAdapter 恒传 "openai"——它也是未知 provider 与
 // ConverterNone 的兜底 adapter，URL 形态由 adapter 身份决定，不回查渠道 provider）。
 func formatModeSpec(format string, ch *Channel, mode RelayMode, upModel string) (upstreamSpec, error) {
-	if CloudKeyProvider(ch.Provider) {
+	if CloudKeyProvider(ch.Provider) || LegacyTextConverter(ch.Converter) {
 		return upstreamSpec{}, modeUnsupportedErr(mode)
 	}
 	base := strings.TrimRight(ch.BaseURL, "/")
