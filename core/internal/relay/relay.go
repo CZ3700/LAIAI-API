@@ -141,6 +141,8 @@ type Relay struct {
 	invStop          chan struct{}
 	invDone          chan struct{}
 	routeState       routeSyncState
+	affinitySecret   []byte
+	affinityRules    []AffinityRule
 	aff              affinityStore // Prompt-Cache / 会话粘性路由存储
 }
 
@@ -1022,7 +1024,6 @@ func (r *Relay) HandleChatCompletions(c *gin.Context) {
 		relayErr(c, http.StatusBadRequest, "model is required")
 		return
 	}
-	sessionID := strings.TrimSpace(c.GetHeader("X-Session-Id"))
 	suffixEffort := ""
 	if r.needsReasoningSuffixFallback(model) {
 		if base, effort, ok := splitReasoningSuffix(model); ok {
@@ -1073,7 +1074,7 @@ func (r *Relay) HandleChatCompletions(c *gin.Context) {
 		if i == 0 {
 			iterSuffix = suffixEffort
 		}
-		if r.serveChatModel(c, key, inv, finish, payload, m, stream, routePolicy, pref, i, i == len(chain)-1, sessionID, iterSuffix) == chatDone {
+		if r.serveChatModel(c, key, inv, finish, payload, m, stream, routePolicy, pref, i, i == len(chain)-1, iterSuffix) == chatDone {
 			return
 		}
 	}
@@ -1125,10 +1126,31 @@ const (
 // serveChatModel：单模型的完整服务周期（估算→hold→quota 预留→换渠道重试→回传→结算），
 // 由 HandleChatCompletions 提取（模型级 fallback 链按模型重入）。last=false 时"此路不通"
 // 类失败不写响应、返回 chatNextModel——返回前 hold 已释放、quota 预留由 defer 退还。
-func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invocation.Invocation, finish func(string, int, string), payload *chatPayload, model string, stream bool, routePolicy string, pref *providerPref, chainIdx int, last bool, sessionID, suffixEffort string) chatOutcome {
+func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invocation.Invocation, finish func(string, int, string), payload *chatPayload, model string, stream bool, routePolicy string, pref *providerPref, chainIdx int, last bool, suffixEffort string) chatOutcome {
 	wire := trackWire(c)
 	defer wire.idle()
 	req := payload.req
+	choice, choiceErr := r.affinityFor(c.Request, key, model, req)
+	if choiceErr != nil {
+		finish(invocation.StatusUpstreamError, 400, "explicit session required")
+		relayErr(c, 400, choiceErr.Error())
+		return chatDone
+	}
+	observed, creation, affStatus := r.aff.begin(c.Request.Context(), choice)
+	if affStatus != 0 {
+		finish(invocation.StatusNoChannel, affStatus, "session route unavailable")
+		c.Header("Retry-After", "1")
+		relayErr(c, affStatus, "session route unavailable")
+		return chatDone
+	}
+	if creation != nil {
+		original := c.Request
+		c.Request = c.Request.WithContext(creation.Context)
+		defer func() { c.Request = original; creation.Close() }()
+	}
+	if choice.strict && observed.hit {
+		last = true
+	}
 	body := payload.raw
 	maxTokens := int64(defaultMaxTokens)
 	if v := requestedMaxOutput(req); v > 0 { // 同时识别 max_tokens 与 max_completion_tokens（P0-2）
@@ -1343,11 +1365,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	// 路由快照取一次（8s 缓存），3 次重试复用同一份；exclude 走内存（WS-2 #1 读瓶颈消除）。
 	routeSnap, snapErr := r.requestRoute(c.Request.Context())
 	origReqCtx := c.Request.Context()
-	affKey := computeAffinityKey(sessionID, key.ID, model, req)
-	var stickyID uint64
-	if affKey != "" {
-		stickyID, _ = r.aff.get(origReqCtx, affKey)
-	}
+	var affinityWinner affinityTarget
 	var streamGraceCtx context.Context
 	var streamCancel context.CancelFunc
 	cleanupStreamGrace := func() {}
@@ -1358,7 +1376,10 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		activeSlotRelease()
 		activeCancelNonStream()
 	}()
-	cursor := newRouteCursor(r, key, routeSnap, model, exclude, failedSubs, routePolicy, pref, stickyID)
+	cursor := newRouteCursor(r, key, routeSnap, model, exclude, failedSubs, routePolicy, pref, 0)
+	if observed.hit {
+		cursor.pinAffinity(observed.target, choice.strict)
+	}
 	// Admission skips are bounded by unique candidates, independent of the
 	// transport retry budget. Reselect only from this frozen request view.
 	for scan := 0; scan <= cursor.maxScans; scan++ {
@@ -1416,6 +1437,14 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			cursor.fail(ch, 0, false)
 			lastStatus = http.StatusServiceUnavailable
 			continue
+		}
+		if observed.valid {
+			affinityWinner = affinityTargetFor(ch, credID, credEnc, model)
+			if observed.hit && choice.strict && affinityWinner != observed.target {
+				r.aff.constrained.Add(1)
+				lastStatus = http.StatusServiceUnavailable
+				break
+			}
 		}
 		credential, err := r.decryptChannelCredential(credEnc, prePlain)
 		if err != nil {
@@ -1801,8 +1830,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		if inv.FRTMs > 0 {
 			r.observeFRT(ch.ID, float64(inv.FRTMs))
 		}
-		if affKey != "" && result.delivery == "delivered" {
-			r.aff.bind(origReqCtx, affKey, ch.ID)
+		if observed.valid && result.delivery == "delivered" {
+			r.aff.save(origReqCtx, observed, affinityWinner)
 		}
 	} else if result.terminal != "unknown" {
 		r.observe(ch.ID, false)

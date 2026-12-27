@@ -25,6 +25,7 @@ import (
 	"github.com/laiai/laiai-next/core/internal/leader"
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/mailer"
+	"github.com/laiai/laiai-next/core/internal/relay"
 	"github.com/laiai/laiai-next/core/internal/server"
 	"github.com/laiai/laiai-next/core/internal/task"
 	"github.com/redis/go-redis/v9"
@@ -43,6 +44,11 @@ func runCore(log *slog.Logger) (code int) {
 	cfg, err := config.Load()
 	if err != nil {
 		log.Error("config load failed", "err", err)
+		return 1
+	}
+	affinityRules, err := relay.ParseAffinityRules(os.Getenv("LAIAI_AFFINITY_RULES_JSON"))
+	if err != nil {
+		log.Error("invalid LAIAI_AFFINITY_RULES_JSON", "err", err)
 		return 1
 	}
 	cfg.ApplyRuntimeTuning(log)
@@ -170,6 +176,7 @@ func runCore(log *slog.Logger) (code int) {
 		TrustedProxies:           cfg.TrustedProxies,
 		ListenAddr:               cfg.ListenAddr,
 		Role:                     cfg.Role,
+		AffinityRules:            affinityRules,
 		Rates:                    cfg.Rates,
 		Capacity:                 cfg.Capacity,
 		MaxInflightRequests:      cfg.MaxInflightRequests,

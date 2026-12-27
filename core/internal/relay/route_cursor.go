@@ -19,6 +19,8 @@ type routeCursor struct {
 	model, policy     string
 	pref              *providerPref
 	sticky            uint64
+	affinity          affinityTarget
+	strict            bool
 	tiers             [][]*routedCandidate
 	parents, targets  map[uint64]bool
 	failedCredentials map[uint64]bool
@@ -86,18 +88,28 @@ func (c *routeCursor) next(ctx context.Context) (*Channel, error) {
 	}
 	for _, tier := range c.tiers {
 		ready := make([]*routedCandidate, 0, len(tier))
+		sticky := c.sticky
 		for _, cand := range tier {
 			if c.parents[cand.ch.ID] {
 				continue
 			}
 			if sel := candidateForAttempt(cand, c.pref, c.targets, c.failedCredentials); sel != nil {
+				if c.affinity.Parent != 0 {
+					if match := c.matchAffinity(sel); match != nil {
+						sel = match
+					} else if c.strict {
+						continue
+					} else if sel.ch.ID == sticky {
+						sticky = 0
+					}
+				}
 				ready = append(ready, sel)
 			}
 		}
 		if len(ready) == 0 {
 			continue
 		}
-		if ch := c.relay.pickCandidateWithPolicy(ready, c.model, c.policy, c.pref, c.sticky, 0, c.targets); ch != nil {
+		if ch := c.relay.pickCandidateWithPolicy(ready, c.model, c.policy, c.pref, sticky, 0, c.targets); ch != nil {
 			for _, parent := range tier {
 				if parent.ch.ID == ch.ID {
 					ch.subTargets = parent.ch.subTargets
