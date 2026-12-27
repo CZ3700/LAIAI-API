@@ -146,9 +146,10 @@ func (sunoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, 
 	// 兼容批量 fetch ({code, data:[{status, fail_reason, data:[clips]}]})、
 	// 单对象 callback ({code, data:{status, ...}}) 与平铺顶层对象 ({status, data:[clips]/audio_url})。
 	type sunoClip struct {
-		ImageURL string `json:"image_url"`
-		CoverURL string `json:"cover_url"`
-		AudioURL string `json:"audio_url"`
+		ID       json.RawMessage `json:"id"`
+		ImageURL string          `json:"image_url"`
+		CoverURL string          `json:"cover_url"`
+		AudioURL string          `json:"audio_url"`
 	}
 	type sunoItem struct {
 		TaskID     string     `json:"task_id"`
@@ -242,14 +243,25 @@ func (sunoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, 
 	}
 	out.Status = sunoNormalizeStatus(item.Status)
 	if out.Status == StatusSucceeded {
-		for _, clip := range item.Data {
-			out.addArtifact("audio", clip.AudioURL, nil)
+		seen := make(itemIDs, len(item.Data))
+		primary := make([]int, len(item.Data))
+		for i, clip := range item.Data {
+			a := out.addArtifact("audio", clip.AudioURL, nil)
+			if a == nil {
+				continue
+			}
+			id, err := seen.parse(clip.ID)
+			if err != nil {
+				return QueryResult{}, err
+			}
+			a.ItemID = id
+			primary[i] = len(out.Artifacts)
 		}
 		if out.ResultURL == "" {
 			out.addArtifact("audio", item.AudioURL, nil)
 		}
-		for _, clip := range item.Data {
-			out.addArtifact("cover", firstNonEmptyStr(clip.ImageURL, clip.CoverURL), nil)
+		for i, clip := range item.Data {
+			out.addSecondary("cover", firstNonEmptyStr(clip.ImageURL, clip.CoverURL), primary[i])
 		}
 	}
 	return out, nil

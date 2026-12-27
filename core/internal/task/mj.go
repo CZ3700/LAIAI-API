@@ -83,7 +83,7 @@ func (midjourneyTask) ParseSubmit(resp *http.Response) (string, error) {
 	}
 	switch r.Code {
 	case 1, 21, 22: // 成功/已存在/排队中——都有任务在跑
-		id, ok := mjRemoteID(r.Result)
+		id, ok := providerScalarID(r.Result)
 		if !ok || id == "" {
 			return "", fmt.Errorf("midjourney: submit ok but empty result id")
 		}
@@ -116,34 +116,14 @@ func (midjourneyTask) QueryRequest(ctx context.Context, ch *relay.Channel, crede
 	return req, nil
 }
 
-// 一些 MJ 网关用整数表示 ID。按十进制原文读取，避免相邻大整数在 float64 中变成同一任务。
-func mjRemoteID(raw json.RawMessage) (string, bool) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return "", true
-	}
-	if raw[0] == '"' {
-		var value string
-		if json.Unmarshal(raw, &value) != nil {
-			return "", false
-		}
-		return value, true
-	}
-	for _, b := range raw {
-		if b < '0' || b > '9' {
-			return "", false
-		}
-	}
-	return string(raw), true
-}
-
 type mjQueryIdentity struct {
 	ID     json.RawMessage `json:"id"`
 	TaskID json.RawMessage `json:"task_id"`
 }
 
 func (q mjQueryIdentity) resolve(remote string) (string, string, bool) {
-	id, validID := mjRemoteID(q.ID)
-	taskID, validTaskID := mjRemoteID(q.TaskID)
+	id, validID := providerScalarID(q.ID)
+	taskID, validTaskID := providerScalarID(q.TaskID)
 	return id, taskID, validID && validTaskID && matchesQueryID(remote, id, taskID) && matchesQueryID(id, taskID)
 }
 

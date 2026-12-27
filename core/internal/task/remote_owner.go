@@ -85,6 +85,26 @@ func (s *Service) legacyScope(tx *gorm.DB, t *Task) (string, error) {
 	return accountScope(policy, ch, key), nil
 }
 
+// 一些供应商用整数表示 ID。按十进制原文读取，避免相邻大整数在 float64 中变成同一任务。
+func providerScalarID(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", true
+	}
+	if raw[0] == '"' {
+		var value string
+		if json.Unmarshal(raw, &value) != nil {
+			return "", false
+		}
+		return value, true
+	}
+	for _, b := range raw {
+		if b < '0' || b > '9' {
+			return "", false
+		}
+	}
+	return string(raw), true
+}
+
 func validRemoteID(id string) bool {
 	return strings.TrimSpace(id) != "" && len(id) <= 512 && !strings.ContainsAny(id, "\x00\r\n")
 }

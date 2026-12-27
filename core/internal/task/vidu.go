@@ -285,15 +285,10 @@ func (viduTask) QueryRequest(ctx context.Context, ch *relay.Channel, credential,
 // viduQueryResp：查询响应。state ∈ {created,queueing,processing,success,failed}（queueing 双 e）。
 type viduQueryResp struct {
 	queryIdentity
-	State     string `json:"state"`
-	ErrCode   string `json:"err_code"`
-	Credits   int64  `json:"credits"` // 上游实耗点数（New API 弃用，我们用于 A 类结算）
-	Creations []struct {
-		URL          string `json:"url"`
-		CoverURL     string `json:"cover_url"`
-		LastFrameURL string `json:"last_frame_url"`
-		Duration     any    `json:"duration"`
-	} `json:"creations"`
+	State     string        `json:"state"`
+	ErrCode   string        `json:"err_code"`
+	Credits   int64         `json:"credits"` // 上游实耗点数（New API 弃用，我们用于 A 类结算）
+	Creations []videoOutput `json:"creations"`
 }
 
 func (a viduTask) ParseQuery(resp *http.Response) (QueryResult, error) {
@@ -324,14 +319,8 @@ func (viduTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, 
 		out.Status = StatusRunning
 	case "success":
 		out.Status = StatusSucceeded
-		for _, c := range parsed.Creations {
-			out.addArtifact("video", c.URL, c.Duration)
-		}
-		for i, c := range parsed.Creations {
-			out.addSecondary("cover", c.CoverURL, i+1)
-		}
-		for i, c := range parsed.Creations {
-			out.addSecondary("last_frame", c.LastFrameURL, i+1)
+		if err := out.addVideoOutputs(parsed.Creations); err != nil {
+			return QueryResult{}, err
 		}
 		if parsed.Credits > 0 { // A 类结算：credits × 1M 伪 token
 			out.CompletionTokens = parsed.Credits * 1_000_000
