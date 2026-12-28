@@ -1,0 +1,82 @@
+import copy
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cpu_pair as pair
+
+
+def sample():
+    return dict(exit=0, server=[4, 5], background=[4, 5], postgres=[0, 1],
+                elapsed=80.0, background_cpu=100.0,
+                progress=list(range(100, 1001, 100)), failures=[],
+                totals=dict(rounds=1000, paired=1000, streams=2000, complete_stream_frames=1000000,
+                            native=1000, dispatches=3000, exact=3000, drift=0, Holds=3000,
+                            Active=0, Captures=3000, Attempts=3000, Logs=3000, Successes=3000, Mismatches=0),
+                partial_frames=0, problems=dict(Interrupted=0, Timeout=0, Partial=0,
+                                               Failed=0, Invalid=0, Unavailable=0))
+
+
+class TestCpuPair(unittest.TestCase):
+    def test_order_and_placement(self):
+        rows = [sample() for _ in range(4)]
+        for i in (1, 2):
+            rows[i]["background"] = [6, 7]
+        self.assertTrue(pair.compare(rows)["passed"])
+        for change in (rows[1:], rows[::-1] + rows[:1], [rows[1], rows[0], *rows[2:]]):
+            with self.assertRaises(ValueError):
+                pair.compare(change)
+        for k, v in (("server", [6, 7]), ("postgres", [0]), ("background_cpu", 0),
+                     ("elapsed", 0), ("background_cpu", float("nan")), ("progress", [1000])):
+            altered = copy.deepcopy(rows)
+            altered[0][k] = v
+            with self.assertRaises(ValueError):
+                pair.compare(altered)
+
+    def test_timeout_is_not_a_delivery(self):
+        row = sample()
+        row.update(exit=1, failures=[dict(round=1, lane=0, verdict="invalid", sends=1)], partial_frames=49)
+        row["totals"].update(streams=1999, complete_stream_frames=999500, Successes=2999)
+        row["problems"].update(Interrupted=1, Timeout=1, Partial=1)
+        result = pair.verdict(row, "shared")
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["timeouts"], 1)
+        self.assertEqual(result["delivered_frames"], 999549)
+        with self.assertRaises(ValueError):
+            pair.verdict({**row, "exit": 0}, "shared")
+        with self.assertRaises(ValueError):
+            pair.verdict({**row, "failures": []}, "shared")
+
+    def test_cross_checks(self):
+        for k in sample()["totals"]:
+            row = sample()
+            row["totals"][k] += 1
+            with self.assertRaises(ValueError):
+                pair.verdict(row, "shared")
+        for k in sample()["problems"]:
+            row = sample()
+            row["problems"][k] += 1
+            with self.assertRaises(ValueError):
+                pair.verdict(row, "shared")
+
+    def test_multiple_or_incomplete_counters(self):
+        for raw in ("", "rounds=1000\nrounds=1000", "completed 1000 rounds"):
+            with self.assertRaises(ValueError):
+                pair.observations(raw)
+
+    def test_extracts_only_counters(self):
+        source = sample()
+        values = source["totals"]
+        totals = " ".join(f"{k}={v}" for k, v in values.items() if k.islower())
+        counts = " ".join(f"{k}:{v}" for k, v in values.items() if not k.islower())
+        issues = " ".join(f"{k}:{v}" for k, v in source["problems"].items())
+        raw = [f"completed {n} rounds" for n in source["progress"]]
+        raw.extend([totals + " counters={" + counts + "}", "validated frames on partial streams=0",
+                    "interruption diagnostics={" + issues + "}", "unrelated client log"])
+        kept = pair.counters("\n".join("    extension_pressure_test.go:42: " + line for line in raw))
+        self.assertEqual(len(kept), 13)
+        parsed = pair.observations("\n".join(kept))
+        self.assertEqual(parsed, {k: source[k] for k in parsed})
+        with self.assertRaises(ValueError):
+            pair.observations("\n".join(kept + kept[-1:]))
