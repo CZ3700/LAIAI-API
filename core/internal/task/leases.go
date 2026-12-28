@@ -201,9 +201,18 @@ func waitForPollSlots(finished <-chan struct{}, busy int) int {
 	return busy
 }
 
+// A WHERE time predicate alone can be evaluated before a row-lock wait.
+// Keep the clock check outside the materialized lock acquisition, including
+// on lease renewal. A peer that only locks the row need not change its version.
 func ownedRun(db *gorm.DB, r *taskRun) *gorm.DB {
-	return db.Model(&taskRun{}).Where(`task_id=? AND lease_owner=? AND lease_epoch=? AND revision=?
-        AND phase<>'terminal' AND lease_until>clock_timestamp()`, r.TaskID, r.LeaseOwner, r.LeaseEpoch, r.Revision)
+	return db.Model(&taskRun{}).Where(`task_id=(
+    WITH held AS MATERIALIZED (
+      SELECT task_id,lease_until,deadline FROM task_runs
+      WHERE task_id=? AND lease_owner=? AND lease_epoch=? AND revision=? AND phase<>'terminal'
+      FOR UPDATE
+    ) SELECT task_id FROM held
+      WHERE lease_until>clock_timestamp() AND deadline>clock_timestamp()
+    )`, r.TaskID, r.LeaseOwner, r.LeaseEpoch, r.Revision)
 }
 
 func (s *Service) pollLeased(parent context.Context, t *Task, reads *pollReads) {
@@ -231,7 +240,7 @@ func (s *Service) pollLeased(parent context.Context, t *Task, reads *pollReads) 
 			case <-ctx.Done():
 				return
 			case <-renewal.C:
-				res := ownedRun(s.DB.WithContext(ctx), &lease).Where("deadline>clock_timestamp()").
+				res := ownedRun(s.DB.WithContext(ctx), &lease).
 					Update("lease_until", gorm.Expr("clock_timestamp()+? * interval '1 ms'", s.leaseDuration().Milliseconds()))
 				if requireChange(res) != nil {
 					cancel()
@@ -426,7 +435,7 @@ func (s *Service) finishPoll(ctx context.Context, t *Task, result QueryResult, a
 			"lease_owner": "", "lease_until": nil,
 		}
 		progress["reason_code"] = noteVendorStatus(progress, r, result, true, reason)
-		if err := requireChange(ownedRun(tx, r).Where("deadline>clock_timestamp()").Updates(progress)); err != nil {
+		if err := requireChange(ownedRun(tx, r).Updates(progress)); err != nil {
 			return err
 		}
 		if running {

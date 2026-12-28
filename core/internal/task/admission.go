@@ -299,7 +299,7 @@ func (s *Service) commitCreation(ctx context.Context, in SubmitInput, run *taskR
 		if run == nil {
 			return nil
 		}
-		owner := ownedReservation(tx, run)
+		owner := activeReservation(tx, run)
 		if take != nil {
 			owner = owner.Where("NOT admitted")
 		}

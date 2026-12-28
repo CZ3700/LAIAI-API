@@ -172,8 +172,15 @@ func (s *Service) DeliverOnce(ctx context.Context, batch int) int {
 		if status == "pending" {
 			updates["next_due"] = gorm.Expr("clock_timestamp()+? * interval '1 ms'", delay.Milliseconds())
 		}
-		res := db.Model(&taskDelivery{}).Where("event_id=? AND target_type='customer' AND target_id=? AND lease_epoch=? AND status='sending' AND lease_until>clock_timestamp()",
-			item.EventID, item.TargetID, item.LeaseEpoch).Updates(updates)
+		// A late HTTP result cannot acknowledge an expired delivery. Lock the
+		// exact attempt first, then check its time window on the database clock.
+		res := db.Model(&taskDelivery{}).Where(`(event_id,target_type,target_id) IN (
+            WITH held AS MATERIALIZED (
+                SELECT event_id,target_type,target_id,lease_until FROM task_deliveries
+                WHERE event_id=? AND target_type='customer' AND target_id=? AND lease_epoch=? AND status='sending'
+                FOR UPDATE
+            ) SELECT event_id,target_type,target_id FROM held WHERE lease_until>clock_timestamp()
+        )`, item.EventID, item.TargetID, item.LeaseEpoch).Updates(updates)
 		if requireChange(res) != nil {
 			break
 		}
