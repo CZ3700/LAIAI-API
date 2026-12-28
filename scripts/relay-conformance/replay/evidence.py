@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 from build import ARMS, HERE, canonical, fingerprint, write_json
-from affinity import service_masks
+from affinity import gateway_groups, service_masks
 
 POOLS = ("A", "B", "C", "D")
 
@@ -201,6 +201,64 @@ def denial_windows(nodes, index):
                 row[label][group] = changes
         windows.append(row)
     return windows or None
+
+
+# Cumulative counters can increase outside measured windows (for example,
+# while flushing logs). Only subtract adjacent boundaries on the same node.
+POOL_COUNTERS = ("waits", "wait_ns", "idle_closed", "idle_time_closed", "lifetime_closed")
+POOL_FIELDS = {"limit", "opened", "busy", "idle", *POOL_COUNTERS}
+
+
+def pool_change(start, end):
+    return {k: end[k] - start[k] for k in POOL_COUNTERS}
+
+
+def valid_pool(values, limit):
+    return (
+        isinstance(values, dict) and set(values) == POOL_FIELDS
+        and all(type(n) is int and 0 <= n < 2**63 for n in values.values())
+        and type(limit) is int and values["limit"] == limit
+        and values["opened"] == values["busy"] + values["idle"] <= limit
+    )
+
+
+def capture_pools(nodes, index, stats, required):
+    groups = [[e for e in node if e["kind"] == "primary_pool"] for node in nodes]
+    if not required:
+        return ["unregistered primary pool observation"] if any(groups) else []
+    invalid = ["primary pool observation incomplete"]
+    windows = []
+    stages = ("pre", "begin", "end")
+    for number, (node, records) in enumerate(zip(nodes, groups), start=1):
+        limits = [e.get("sql_open") for e in node if e["kind"] == "config"]
+        if len(limits) != 1 or len(records) != len(stages):
+            return invalid
+        row = {}
+        for stage, event in zip(stages, records):
+            if (event.get("node") != f"node{number}" or event.get("marker") != f"{stage}-{index}"
+                    or not valid_pool(event.get("values"), limits[0])):
+                return invalid
+            # Keep the boundary independent of reusable input events.
+            row[stage] = event["values"].copy()
+        row["warm"] = pool_change(row["pre"], row["begin"])
+        row["measured"] = pool_change(row["begin"], row["end"])
+        if any(n < 0 for phase in ("warm", "measured") for n in row[phase].values()):
+            return invalid
+        windows.append(row)
+    if not windows:
+        return invalid
+    stats["db_pools"] = windows
+    return []
+
+
+def pools_continuous(prior, current):
+    left, right = prior.get("db_pools"), current.get("db_pools")
+    if not left or not right or len(left) != len(right):
+        return False
+    for a, b in zip(left, right):
+        if a["end"]["limit"] != b["pre"]["limit"] or min(pool_change(a["end"], b["pre"]).values()) < 0:
+            return False
+    return True
 
 
 def check_runtime(arm, nodes, index, stats, *, denials=False):
@@ -539,7 +597,7 @@ def validate_sessions(peers, order, conditions, previous):
     if tuple(sorted(order)) != tuple(sorted(ARMS)):
         raise ValueError("unregistered arm order")
     last = max((p["stats"]["window"]["closed_ns"] for p in previous.values()), default=0)
-    live = set()
+    live, groups = set(), set()
     for arm in order:
         item = peers[arm]
         window = item["stats"]["window"]
@@ -557,6 +615,10 @@ def validate_sessions(peers, order, conditions, previous):
             item["missing"].append("unregistered CPU placement")
         persistent = conditions["mode"] != "study"
         prior = previous[arm]["stats"] if persistent and previous else None
+        try:
+            gateway_groups(window, prior and prior["window"], groups, conditions)
+        except (ValueError, KeyError, IndexError, TypeError):
+            item["missing"].append("missing or inconsistent gateway cgroup evidence")
         if not last <= window["open_ns"] < window["closed_ns"]:
             item["missing"].append("overlapping or out-of-order load windows")
         last = window["closed_ns"]
@@ -568,6 +630,8 @@ def validate_sessions(peers, order, conditions, previous):
             and prior["window"]["processes"] != processes
         ):
             item["missing"].append("service isolation or continuity lost")
+        if "pool_observation" in conditions and prior is not None and not pools_continuous(prior, item["stats"]):
+            item["missing"].append("primary pool counter continuity lost")
         if persistent:
             live.update(processes)
         if arm != "candidate":
@@ -591,7 +655,7 @@ def validate_sessions(peers, order, conditions, previous):
             item["missing"].append("retry balance changed outside a registered window")
 
 
-def read_arm(folder, arm, block, round_no, nodes, max_lag_ms, faults, *, denials=False):
+def read_arm(folder, arm, block, round_no, nodes, max_lag_ms, faults, *, denials=False, pools=False):
     window = json.loads((folder / "window.json").read_bytes())
     if (
         window["workload_id"] != fingerprint(block)
@@ -621,6 +685,7 @@ def read_arm(folder, arm, block, round_no, nodes, max_lag_ms, faults, *, denials
     counts, errors = fault_summary(block["jobs"], upstream, faults)
     row["missing"].extend(errors)
     row["missing"].extend(check_runtime(arm, gw, window["sequence"], row["stats"], denials=denials))
+    row["missing"].extend(capture_pools(gw, window["sequence"], row["stats"], pools))
     row["stats"]["faults"] = counts
     recovered = {e["ref"] for e in upstream if e["status"] == 429}
     counts["delivered_after_reject"] = sum(c["ref"] in recovered and c["valid"] and c["in_window"]

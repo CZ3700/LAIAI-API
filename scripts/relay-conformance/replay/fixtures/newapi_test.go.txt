@@ -43,6 +43,9 @@ func TestReplayGateway(t *testing.T) {
 	model.InitOptionMap()
 	require.NoError(t, model.InitLogDB())
 	defer model.CloseDB()
+	primary, err := model.DB.DB()
+	require.NoError(t, err)
+	r.primary = primary
 	require.NoError(t, common.InitRedisClient())
 	defer common.RDB.Close()
 	require.NoError(t, i18n.Init())
