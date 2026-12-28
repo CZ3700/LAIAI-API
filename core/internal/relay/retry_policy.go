@@ -167,6 +167,7 @@ func (b *retryBudget) denyPool(remaining time.Duration) (bool, bool) {
 
 func (b *retryBudget) take(ctx context.Context, r *Relay, w *wireWriter, q *http.Request) (bool, bool) {
 	if !b.eligible(ctx, w, 0) || q.Context().Err() != nil {
+		r.metrics.denied.budget.Add(1)
 		return false, false
 	}
 	id := poolID(q)
@@ -177,9 +178,19 @@ func (b *retryBudget) take(ctx context.Context, r *Relay, w *wireWriter, q *http
 	allowed, remaining, modelDenied := r.retryTokensFor(ctx, id, op, 0, b.adapterModelPool)
 	b.adapterModelDenied = modelDenied
 	if !allowed {
+		switch {
+		case remaining > 0:
+			r.metrics.denied.cooldown.Add(1)
+		case op == retryCredit:
+			// An initial credit never consumes or exhausts retry tokens.
+			r.metrics.denied.firstPool.Add(1)
+		default:
+			r.metrics.denied.retryPool.Add(1)
+		}
 		return b.denyPool(remaining)
 	}
 	if b.calls > 0 && (!b.eligible(ctx, w, 0) || q.Context().Err() != nil) {
+		r.metrics.denied.budget.Add(1)
 		r.retryTokens(context.WithoutCancel(ctx), id, retryRefund, 0)
 		return false, false
 	}

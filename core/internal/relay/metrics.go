@@ -90,7 +90,36 @@ type metricSeries struct {
 	total, retries, unknown, limited, empty, truncated, pluginTimeout atomic.Int64
 	phases                                                            [len(phaseNames)]histogram
 }
+
+// Each counter describes a local decision before sending. A request may
+// encounter several denials and still succeed on a different route.
+type dispatchDenials struct {
+	lease, noCandidate, open, circuit atomic.Int64
+	revoked, source, credential       atomic.Int64
+	tokens, window, budget            atomic.Int64
+	cooldown, firstPool, retryPool    atomic.Int64
+}
+
+func (d *dispatchDenials) snapshot() map[string]int64 {
+	return map[string]int64{
+		"chat_no_candidate":      d.noCandidate.Load(),
+		"dispatch_lease":         d.lease.Load(),
+		"circuit_open":           d.open.Load(),
+		"circuit_unavailable":    d.circuit.Load(),
+		"grant_changed":          d.revoked.Load(),
+		"source_unavailable":     d.source.Load(),
+		"credential":             d.credential.Load(),
+		"token_window":           d.tokens.Load(),
+		"request_window":         d.window.Load(),
+		"dispatch_budget":        d.budget.Load(),
+		"pool_cooldown":          d.cooldown.Load(),
+		"first_pool_unavailable": d.firstPool.Load(),
+		"retry_unavailable":      d.retryPool.Load(),
+	}
+}
+
 type relayMetrics struct {
+	denied                               dispatchDenials
 	values                               sync.Map
 	countersOnly                         atomic.Bool
 	rejected                             [3]atomic.Int64
@@ -214,6 +243,7 @@ func (r *Relay) Metrics() map[string]any {
 			"client_errors": r.metrics.clientErrors.Load(),
 			"server_errors": r.metrics.serverErrors.Load(),
 		},
+		"dispatch_denials": r.metrics.denied.snapshot(),
 		"rejected": map[string]int64{
 			"capacity_or_rate": r.metrics.rejected[0].Load(),
 			"unavailable":      r.metrics.rejected[1].Load(),
