@@ -170,18 +170,21 @@ func (r *CompletionReserve) try(db *gorm.DB, write func(*gorm.DB) error) (bool, 
 // RetryCompletion is reserved for post-dispatch bookkeeping or releasing a
 // hold. It shares RetryRejected's original attempt count and backoff budget.
 // Only a preceding explicit connection rejection permits a different slot.
+// Acquiring a connection for the last attempt has a separate bounded wait.
 func RetryCompletion(db *gorm.DB, write func(*gorm.DB) error) error {
 	r := completionReserve(db)
-	if r == nil {
-		return RetryRejected(db, func() error { return write(db) })
-	}
 	var full bool
+	var attempt int
 	return RetryRejected(db, func() error {
-		if full {
+		attempt++
+		if full && r != nil {
 			if used, err := r.try(db, write); used {
 				full = rejectionCode(err) == "53300"
 				return err
 			}
+		}
+		if full && attempt == maxRejectedAttempts {
+			return completeAfterCapacity(db, write)
 		}
 		err := write(db)
 		full = rejectionCode(err) == "53300"

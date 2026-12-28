@@ -118,6 +118,22 @@ done
 
 `steady_rps` 是协调器发出命令至收齐两进程 128 笔报告的短窗口速率。`steady_p95_us` 取各处理器调用耗时的第 122 个有序样本。`recover_us` 是恢复 16 笔的总墙钟时间。上述窗口未经过真实客户端网络，不用于 G3 性能判定。
 
+### 同时要求两种配置完整
+
+以上三个对照原本用于评估显式预留，单文件普通复核以预留组为门槛。验收默认连接恢复时必须另做以下三次检查。[双侧复核](check_recovery.py) 在每次检查中读同一前缀的三种密钥文件，逐个调用原校验器核对干净提交、输入、原始计数和汇总。任一配置的任一组存在缺口，或缺少任一密钥模式，都以非零退出。
+
+```bash
+for trial in study burst pair
+do
+  name="$trial"
+  if [[ "$trial" == study ]]; then name=reserve; fi
+  python3 -I -B scripts/relay-conformance/profile/check_recovery.py \
+    --candidate "$CANDIDATE" --trial "$trial" --prefix "$OUT/$name" || exit 1
+done
+```
+
+分别核对单笔四种阻塞时长的 72 笔、同网关同步回包的 1,008 笔、双进程恢复的 3,168 笔。保留原测试、失败样本和两侧结果。试验不允许把回执不明的请求再发给模型。
+
 ## 从封存的四档试探核对未结清项目
 
 `python3 -B scripts/relay-conformance/profile/settlement.py --folder "$STUDY"` 读取已复制的 `ladder` 和 `ladder.sha256`，校验全量清单后生成 `settlement.json`。加 `--verify` 可复算。每组核对五个连续窗口，预先登记且未触发的复测单列。调用日志和尝试记录按请求 ID 连接，客户端、入口、发送和模拟上游用同一 `ref` 连接，包含预热。没有发送的错误只统计客户端与入口都能看到 HTTP 错误且另外两层都没有对应请求的情况。

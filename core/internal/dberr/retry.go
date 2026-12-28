@@ -10,6 +10,8 @@ import (
 	"gorm.io/gorm"
 )
 
+const maxRejectedAttempts = 5
+
 // RetryRejected retries only an atomic PostgreSQL write that the server
 // explicitly rejected. The callback must not perform any external effects,
 // use multiple transactions, or share mutable state between failed attempts.
@@ -32,7 +34,7 @@ func RetryTransaction(db *gorm.DB, body func(*gorm.DB) error) error {
 }
 
 func retryRejected(ctx context.Context, write func() error, delay func(time.Duration) time.Duration) error {
-	limits := [...]time.Duration{40 * time.Millisecond, 120 * time.Millisecond, 360 * time.Millisecond, 1080 * time.Millisecond}
+	limits := [maxRejectedAttempts - 1]time.Duration{40 * time.Millisecond, 120 * time.Millisecond, 360 * time.Millisecond, 1080 * time.Millisecond}
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
