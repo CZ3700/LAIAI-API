@@ -65,6 +65,76 @@ class SessionControls(unittest.TestCase):
                 validate_sessions(p, ARMS, config, {})
                 self.assertEqual(bool(p["new_api"]["missing"]), variant != "ok")
 
+    def test_isolated_partition_needs_a_linux_guest_and_two_cores(self):
+        opt = {"R14_CPU_PARTITION": "linux-8-isolated"}
+        with patch("affinity.platform.system", return_value="Linux") as system, patch(
+            "affinity.os.sched_getaffinity", create=True, return_value=set(range(8))
+        ):
+            self.assertEqual(cpu_partition(2, opt), opt["R14_CPU_PARTITION"])
+            self.assertRaises(ValueError, cpu_partition, 4, opt)
+            system.return_value = "Darwin"
+            self.assertRaises(ValueError, cpu_partition, 2, opt)
+
+    def isolated_pair(self, nodes, seq=0):
+        peers = self.pair(seq, 100)
+        masks = service_masks("linux-8", nodes)
+        for arm, peer in enumerate(peers.values()):
+            window = peer["stats"]["window"]
+            start = 10 * arm + 1
+            pids = list(range(start, start + len(masks)))
+            snapshot = [
+                dict(namespace=100 + pid, pid=pid, worker=200 + pid, members=[pid, 200 + pid],
+                     quota_us=200000 // nodes, period_us=100000, memory_bytes=2**31 // nodes,
+                     swap_bytes=0, oom=0, oom_kill=0, usage_us=20 + seq, throttled=0, rss_cache_bytes=123)
+                for pid in pids[3:3 + nodes]
+            ]
+            window.update(
+                processes=pids, driver_procs=2, affinity=dict(before=masks, after=masks),
+                cgroups=dict(controller=1, before=snapshot, after=deepcopy(snapshot)),
+            )
+        return peers
+
+    def test_isolated_gateway_evidence_must_match_each_process_and_budget(self):
+        for nodes in (1, 2):
+            settings = dict(mode="short-study", nodes=nodes, cpu_partition="linux-8-isolated",
+                            cpu_runtime_threads=2, go_memory_mib=2048, client_runtime_threads=2,
+                            resource_boundary="cgroup v2 per gateway node")
+            prior = self.isolated_pair(nodes)
+            for when in ("before", "after"):
+                for key, value in (("namespace", 1), ("pid", 0), ("worker", False), ("members", [8]),
+                                   ("quota_us", 300000), ("period_us", 0), ("memory_bytes", 99),
+                                   ("swap_bytes", 1), ("oom", 1), ("oom_kill", 1),
+                                   ("usage_us", 0), ("throttled", -1), ("rss_cache_bytes", "0")):
+                    peers = self.isolated_pair(nodes, 1)
+                    peers["new_api"]["stats"]["window"]["cgroups"][when][-1][key] = value
+                    validate_sessions(peers, ARMS, settings, prior)
+                    self.assertTrue(peers["new_api"]["missing"], (nodes, when, key))
+            for which in ("ok", "lost", "short", "reused", "restart", "driver", "unregistered", "same"):
+                previous = {} if which in ("reused", "same") else prior
+                peers, config = self.isolated_pair(nodes, int(bool(previous))), dict(settings)
+                window = peers["new_api"]["stats"]["window"]
+                groups = window["cgroups"]
+                if which == "lost":
+                    del window["cgroups"]
+                elif which == "short":
+                    groups["after"].pop()
+                elif which == "reused":
+                    for when in ("before", "after"):
+                        groups[when][0]["namespace"] = peers["candidate"]["stats"]["window"]["cgroups"][when][0]["namespace"]
+                elif which == "restart":
+                    for when in ("before", "after"):
+                        groups[when][-1]["namespace"] += 500
+                elif which == "driver":
+                    config["client_runtime_threads"] = 4
+                elif which == "unregistered":
+                    config["cpu_partition"] = "linux-8"
+                elif which == "same" and nodes == 2:
+                    for when in ("before", "after"):
+                        groups[when][1]["namespace"] = groups[when][0]["namespace"]
+                validate_sessions(peers, ARMS, config, previous)
+                self.assertEqual(any(peer["missing"] for peer in peers.values()),
+                                 which != "ok" and (which != "same" or nodes == 2), (nodes, which))
+
     def test_raw_archive_round_trip(self):
         with TemporaryDirectory() as folder:
             dest = Path(folder) / "evidence.jsonl"
