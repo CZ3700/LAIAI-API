@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"gorm.io/gorm"
 )
@@ -63,6 +64,17 @@ func (s *Service) duePage(ctx context.Context, cutoff time.Time) ([]string, erro
 	return ids, err
 }
 
+// Preserve a single statement shape as the number of free slots changes.
+// A pgx array stays one bound argument, unlike an IN list expanded by GORM.
+// Inputs are at most one due page. The array never outlives the query.
+func pollTaskIDs(ids []string) pgtype.Array[string] {
+	return pgtype.Array[string]{
+		Elements: ids,
+		Dims:     []pgtype.ArrayDimension{{Length: int32(len(ids)), LowerBound: 1}},
+		Valid:    true,
+	}
+}
+
 // Lock the parent and its run without waiting. A renewal might hold only
 // the run, in which case a free sibling must still proceed. Recheck live
 // eligibility on UPDATE, since a due page conveys no ownership.
@@ -76,7 +88,7 @@ func (s *Service) claimDue(ctx context.Context, candidates []string, cutoff time
 		err := tx.Raw(`WITH picked AS MATERIALIZED (
             SELECT t.task_id,t.upstream_task_id<>'' AS has_remote FROM tasks t
             JOIN task_runs s ON s.task_id=t.task_id
-            WHERE t.task_id IN ? AND t.workflow_version=2 AND t.status IN ('queued','running')
+            WHERE t.task_id=ANY(?::varchar[]) AND t.workflow_version=2 AND t.status IN ('queued','running')
             ORDER BY t.task_id FOR UPDATE OF t,s SKIP LOCKED
         )
         UPDATE task_runs r SET lease_owner=?,lease_epoch=r.lease_epoch+1,
@@ -86,7 +98,7 @@ func (s *Service) claimDue(ctx context.Context, candidates []string, cutoff time
             AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
             AND (r.next_due<=? OR r.task_id=?)
             AND r.unknown_status_count<? AND r.deadline>clock_timestamp()
-        RETURNING r.*`, candidates, randHex(16), s.leaseDuration().Milliseconds(), cutoff, taskID, maxUnknownPolls).Scan(&claims).Error
+        RETURNING r.*`, pollTaskIDs(candidates), randHex(16), s.leaseDuration().Milliseconds(), cutoff, taskID, maxUnknownPolls).Scan(&claims).Error
 		if err != nil || len(claims) == 0 {
 			return err
 		}
@@ -97,7 +109,7 @@ func (s *Service) claimDue(ctx context.Context, candidates []string, cutoff time
 			byID[r.TaskID] = r
 			ids = append(ids, r.TaskID)
 		}
-		if err := tx.Where("task_id IN ? AND workflow_version=2", ids).Find(&rows).Error; err != nil {
+		if err := tx.Where("task_id=ANY(?::varchar[]) AND workflow_version=2", pollTaskIDs(ids)).Find(&rows).Error; err != nil {
 			return err
 		}
 		for i := range rows {
