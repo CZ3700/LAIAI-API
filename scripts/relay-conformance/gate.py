@@ -242,6 +242,12 @@ def main():
     if args.out:
         args.out.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     failures = [c for c in results["cases"] if c["state"] != "pass"]
+    # The CI job normally runs without --out. Keep the same allowlisted
+    # locations and child ordinals, never Go output or subtest labels.
+    for failure in results["failures"]:
+        sites = ",".join(failure["sites"]) or "-"
+        print(f"{failure['package']}/{failure['test']} child={failure['child']} sites={sites}",
+              file=sys.stderr)
     for package in results["packages_without_failed_test"]:
         print(package, "package failure without failed test", results["signals"].get(package, []), file=sys.stderr)
     for case in failures:
