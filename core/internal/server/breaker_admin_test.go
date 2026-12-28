@@ -126,4 +126,7 @@ func TestR08RealDispatchStopsAtOpen(t *testing.T) {
 	if w := post(); w.Code != 200 || hits.Load() != before+1 {
 		t.Fatalf("after reset code %d", w.Code)
 	}
+	if counters, ok := f.srv.relay.Metrics()["dispatch_denials"].(map[string]int64); !ok || counters["circuit_open"] != 1 {
+		t.Error("missing circuit denial after successful recovery")
+	}
 }
