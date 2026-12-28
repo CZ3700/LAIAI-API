@@ -778,7 +778,7 @@ func postCaptured(tx *gorm.DB, h *Hold, actual decimal.Decimal, reason string) (
 //
 // 返回 overage 金额（零值表示未发生超额），调用方据此告警。
 func SettleHoldExact(tx *gorm.DB, holdID uint64, actual decimal.Decimal, refType, refID, reason string) (decimal.Decimal, error) {
-	// Only covered synchronous usage takes this fast path. RETURNING links
+	// Covered usage and realtime charges share this path. RETURNING links
 	// claim, balance guard and journal insert within the caller's transaction.
 	// A missed claim may use the original lock path. A partial result must
 	// roll back, never be retried against the same transaction.
