@@ -28,9 +28,15 @@ pg-migrate-smoke: toolchain-check ## 真 PostgreSQL 迁移冒烟（需 LAIAI_DSN
 	cd core && go run ./cmd/schema-doctor -dir ../migrations
 
 relay-evidence-test: ## 离线复核中转门禁和各组观测脚本
-	@set -e; for suite in scripts/relay-conformance scripts/relay-conformance/*/; do \
+	@set -e; suites=0; \
+	for suite in scripts/relay-conformance scripts/relay-conformance/*/; do \
+		set -- "$$suite"/test*.py; \
+		[ -f "$$1" ] || continue; \
+		echo "Python tests in $$suite"; \
 		(cd "$$suite" && python3 -B -m unittest discover); \
-	done
+		suites=$$((suites + 1)); \
+	done; \
+	test "$$suites" -gt 0
 	python3 -B scripts/relay-conformance/benchmark_gate.py --self-test
 
 relay-conformance: toolchain-check relay-evidence-test ## 中转基线与内核清单（仅隔离 PG）
