@@ -74,18 +74,19 @@ func (r *Relay) serveNativeOperation(c *gin.Context, key *identity.APIKey, op *n
 		}
 		return
 	}
-	if code := r.reserveKeyQuota(key, hold.ID, reserve); code != 0 {
-		if code == http.StatusPaymentRequired {
-			fail(code, "key quota exhausted")
+	quotaHold, quotaCode := r.reserveKeyQuota(key, hold.ID, reserve)
+	if quotaCode != 0 {
+		if quotaCode == http.StatusPaymentRequired {
+			fail(quotaCode, "key quota exhausted")
 		} else {
-			fail(code, "quota storage unavailable")
+			fail(quotaCode, "quota storage unavailable")
 		}
 		return
 	}
 	settled := false
 	defer func() {
 		if !settled {
-			r.releaseKeyQuotaReservation(key, reserve)
+			r.releaseKeyQuotaReservation(quotaHold)
 		}
 	}()
 	defer closeForward(c)
@@ -157,7 +158,7 @@ func (r *Relay) serveNativeOperation(c *gin.Context, key *identity.APIKey, op *n
 		fail(500, "settlement pending")
 		return
 	}
-	r.settleKeyQuota(feeCtx, key, reserve, actual)
+	r.settleKeyQuota(feeCtx, quotaHold, actual)
 	if !op.stream {
 		c.Data(http.StatusOK, "application/json", data)
 	}

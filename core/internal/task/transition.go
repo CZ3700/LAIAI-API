@@ -97,7 +97,7 @@ func settleTaskHold(tx *gorm.DB, t *Task, status string, cost decimal.Decimal, r
 			return err
 		}
 		if exists {
-			if err := identity.AddKeyUsageSigned(tx, t.APIKeyID, cost.Sub(t.HoldAmountUSD)); err != nil {
+			if err := identity.AdjustReservedKeyUsage(tx, t.OrgID, t.APIKeyID, cost.Sub(t.HoldAmountUSD), t.SubmittedAt); err != nil {
 				return err
 			}
 		}

@@ -158,14 +158,15 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		return
 	}
 	// API Key 额度原子预留（P0-3）；无限额 key 跳过预锁
-	if code := r.reserveKeyQuota(key, hold.ID, cost); code != 0 {
-		rejectKeyQuota(c, code, finish)
+	quotaHold, quotaCode := r.reserveKeyQuota(key, hold.ID, cost)
+	if quotaCode != 0 {
+		rejectKeyQuota(c, quotaCode, finish)
 		return
 	}
 	quotaSettled := false
 	defer func() {
 		if !quotaSettled {
-			r.releaseKeyQuotaReservation(key, cost)
+			r.releaseKeyQuotaReservation(quotaHold)
 		}
 	}()
 
@@ -330,7 +331,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	actual := settleCost.Mul(byok).Round(8)
 	billingDetail := pricing.FormatBillingDetail(ruleDetail, effDisc, pricing.DiscountSourceLabel(winBinding, groupRatio, byok), cost, actual, pricing.CurrencyUnit(r.DB))
 	r.audioSettle(c, key, req.Model, hold, actual, fmt.Sprintf("tts model=%s chars=%d ×%s", req.Model, chars, groupRatio))
-	r.settleKeyQuota(context.Background(), key, cost, actual)
+	r.settleKeyQuota(context.Background(), quotaHold, actual)
 	quotaSettled = true
 	inv.PromptTokens = chars // 字符数记入 prompt 槽（语义：计价单位量）
 	inv.CostUSD = actual
@@ -432,14 +433,15 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 		return
 	}
 	// API Key 额度原子预留（P0-3）；无限额 key 跳过预锁
-	if code := r.reserveKeyQuota(key, hold.ID, cost); code != 0 {
-		rejectKeyQuota(c, code, finish)
+	quotaHold, quotaCode := r.reserveKeyQuota(key, hold.ID, cost)
+	if quotaCode != 0 {
+		rejectKeyQuota(c, quotaCode, finish)
 		return
 	}
 	quotaSettled := false
 	defer func() {
 		if !quotaSettled {
-			r.releaseKeyQuotaReservation(key, cost)
+			r.releaseKeyQuotaReservation(quotaHold)
 		}
 	}()
 
@@ -527,7 +529,7 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	actual := settleCost.Mul(byok).Round(8)
 	billingDetail := pricing.FormatBillingDetail(ruleDetail, effDisc, pricing.DiscountSourceLabel(winBinding, groupRatio, byok), cost, actual, pricing.CurrencyUnit(r.DB))
 	r.audioSettle(c, key, model, hold, actual, fmt.Sprintf("%s model=%s ×%s", suffix, model, groupRatio))
-	r.settleKeyQuota(context.Background(), key, cost, actual)
+	r.settleKeyQuota(context.Background(), quotaHold, actual)
 	quotaSettled = true
 	inv.CostUSD = actual
 	inv.StatusCode = http.StatusOK

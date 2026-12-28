@@ -76,31 +76,46 @@ func (r *Relay) CloseUsageCoalescer() {
 	}
 }
 
+// This receipt belongs to the request, never to a cached APIKey shared by
+// several requests. Keep the original calendar even across a long stream.
+type keyQuotaReservation struct {
+	orgID, keyID uint64
+	limited      bool
+	amount       decimal.Decimal
+	reservedAt   time.Time
+}
+
 // A storage error is not evidence that a cheaper model can be admitted.
 // On failure the caller no longer owns the unspent balance reservation.
-func (r *Relay) reserveKeyQuota(key *identity.APIKey, holdID uint64, amount decimal.Decimal) int {
-	if key != nil && !key.HasAnyQuotaLimit() {
-		return 0
-	}
+func (r *Relay) reserveKeyQuota(key *identity.APIKey, holdID uint64, amount decimal.Decimal) (keyQuotaReservation, int) {
 	if key == nil {
 		r.release(holdID)
-		return http.StatusServiceUnavailable
+		return keyQuotaReservation{}, http.StatusServiceUnavailable
+	}
+	q := keyQuotaReservation{orgID: key.OrgID, keyID: key.ID, limited: key.HasAnyQuotaLimit(), amount: amount}
+	if !q.limited {
+		return q, 0
 	}
 	var ok bool
-	now := r.Now()
 	err := dberr.RetryRejected(r.DB, func() error {
 		var err error
-		ok, err = identity.ReserveKeyQuotaForOrg(r.DB, key.OrgID, key.ID, amount, now)
+		q.reservedAt = r.Now()
+		ok, err = identity.ReserveKeyQuotaForOrg(r.DB, q.orgID, q.keyID, amount, q.reservedAt)
 		return err
 	})
 	if err == nil && ok {
-		return 0
+		// The database stores the reservation as NUMERIC(20,8). Compare
+		// actual usage with that stored value, not a higher-scale estimate.
+		if q.amount.Exponent() < -8 && r.DB.Dialector.Name() == "postgres" {
+			q.amount = q.amount.Round(8)
+		}
+		return q, 0
 	}
 	r.release(holdID)
 	if err != nil {
-		return http.StatusServiceUnavailable
+		return keyQuotaReservation{}, http.StatusServiceUnavailable
 	}
-	return http.StatusPaymentRequired
+	return keyQuotaReservation{}, http.StatusPaymentRequired
 }
 
 func rejectKeyQuota(c *gin.Context, code int, finish func(string, int, string)) {
@@ -113,29 +128,39 @@ func rejectKeyQuota(c *gin.Context, code int, finish func(string, int, string)) 
 	relayErr(c, code, "quota storage unavailable")
 }
 
-func (r *Relay) releaseKeyQuotaReservation(key *identity.APIKey, amount decimal.Decimal) {
-	if key == nil || !key.HasAnyQuotaLimit() {
-		return
+func (r *Relay) releaseKeyQuotaReservation(q keyQuotaReservation) {
+	if q.limited {
+		r.settleKeyQuota(context.Background(), q, decimal.Zero)
 	}
-	delta := amount.Neg()
-	_ = dberr.RetryCompletion(r.DB, func(db *gorm.DB) error { return identity.AddKeyUsageSigned(db, key.ID, delta) })
 }
 
-func (r *Relay) settleKeyQuota(ctx context.Context, key *identity.APIKey, holdAmount, actual decimal.Decimal) {
-	if key == nil {
+func (r *Relay) settleKeyQuota(ctx context.Context, q keyQuotaReservation, actual decimal.Decimal) {
+	if !q.limited && r.usageCoalescer != nil {
+		r.usageCoalescer.Record(q.keyID, actual)
 		return
 	}
-	if !key.HasAnyQuotaLimit() {
-		if r.usageCoalescer != nil {
-			r.usageCoalescer.Record(key.ID, actual)
-			return
+	at := q.reservedAt
+	delta := actual
+	if q.limited {
+		delta = actual.Sub(q.amount)
+	} else {
+		at = r.Now()
+	}
+	if delta.IsZero() {
+		return
+	}
+	err := dberr.RetryCompletion(r.DB.WithContext(ctx), func(db *gorm.DB) error {
+		if q.limited {
+			return identity.AdjustReservedKeyUsage(db, q.orgID, q.keyID, delta, at)
 		}
-		db, now := r.DB.WithContext(ctx), r.Now()
-		_ = dberr.RetryCompletion(db, func(q *gorm.DB) error { return identity.RecordUnlimitedKeyUsage(q, key.ID, actual, now) })
-		return
+		return identity.RecordUnlimitedKeyUsage(db, q.keyID, delta, at)
+	})
+	if err != nil {
+		n := r.metrics.quotaWriteFailures.Add(1)
+		if r.Log != nil && n%100 == 1 {
+			r.Log.Warn("synchronous key usage write unconfirmed", "total", n)
+		}
 	}
-	db, delta := r.DB.WithContext(ctx), actual.Sub(holdAmount)
-	_ = dberr.RetryCompletion(db, func(q *gorm.DB) error { return identity.AddKeyUsageSigned(q, key.ID, delta) })
 }
 
 func (r *Relay) prepareGroupRatio(ctx context.Context, view *routeSnapshot, key *identity.APIKey, inv *invocation.Invocation, model string) decimal.Decimal {

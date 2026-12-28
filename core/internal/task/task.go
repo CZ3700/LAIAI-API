@@ -618,7 +618,10 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 			}
 		}
 		// 两代任务都先准备好计费快照，再按组织预留 Key。预留、冻结与创建任务同事务回滚。
-		reserved, err := identity.ReserveKeyQuotaForOrg(tx, in.OrgID, in.APIKeyID, holdAmount, s.Now())
+		// Use exactly the timestamp persisted on the task, even if the hold
+		// or task insert waits across a quota reset. PostgreSQL stores µs.
+		t.SubmittedAt = s.Now().UTC().Truncate(time.Microsecond)
+		reserved, err := identity.ReserveKeyQuotaForOrg(tx, in.OrgID, in.APIKeyID, holdAmount, t.SubmittedAt)
 		if err != nil {
 			return errUnavailable
 		}

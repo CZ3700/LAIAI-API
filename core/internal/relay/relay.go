@@ -1487,17 +1487,18 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	}
 
 	// 4b. API Key 额度原子预留（P0-3：限额 key 并发锁预扣；无限额 key 免除热行锁，结算单写/合并落库）。
-	if code := r.reserveKeyQuota(key, hold.ID, holdAmount); code != 0 {
-		if !last && code == http.StatusPaymentRequired {
+	quotaHold, quotaCode := r.reserveKeyQuota(key, hold.ID, holdAmount)
+	if quotaCode != 0 {
+		if !last && quotaCode == http.StatusPaymentRequired {
 			return chatNextModel // quota 预留是金额维度，备选模型可能更便宜 → 降级
 		}
-		rejectKeyQuota(c, code, finish)
+		rejectKeyQuota(c, quotaCode, finish)
 		return chatDone
 	}
 	quotaSettled := false
 	defer func() {
 		if !quotaSettled { // 未走到 capture（任何失败/释放路径）→ 退还预留
-			r.releaseKeyQuotaReservation(key, holdAmount)
+			r.releaseKeyQuotaReservation(quotaHold)
 		}
 	}()
 
@@ -2259,7 +2260,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	inv.CachedTokens, inv.ReasoningTokens = u.Cached(), u.CompletionTokensDetails.ReasoningTokens
 	// 预留→实际对账（P0-3）：used_amount 已 +holdAmount，这里 +(actual-hold) 使其落到真实 actual；
 	// 标记 settled 让上面的退还 defer 不再触发。已交付的部分 token 照实计费（actual），不退。
-	r.settleKeyQuota(settleCtx, key, holdAmount, actual)
+	r.settleKeyQuota(settleCtx, quotaHold, actual)
 	quotaSettled = true
 	if pending.out != nil {
 		result = pending.deliver(origReqCtx, wire, u)

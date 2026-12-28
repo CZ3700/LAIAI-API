@@ -173,14 +173,15 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		relayErr(c, http.StatusInternalServerError, "billing error")
 		return
 	}
-	if code := r.reserveKeyQuota(key, hold.ID, holdAmount); code != 0 {
-		rejectKeyQuota(c, code, finish)
+	quotaHold, quotaCode := r.reserveKeyQuota(key, hold.ID, holdAmount)
+	if quotaCode != 0 {
+		rejectKeyQuota(c, quotaCode, finish)
 		return
 	}
 	quotaSettled := false
 	defer func() {
 		if !quotaSettled {
-			r.releaseKeyQuotaReservation(key, holdAmount)
+			r.releaseKeyQuotaReservation(quotaHold)
 		}
 	}()
 
@@ -288,7 +289,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		r.Log.Error("RERANK SETTLE FAILED — manual reconcile needed", "hold", hold.ID, "err", err)
 	}
 	// Keep the balance and key quota visible when the client finishes reading.
-	r.settleKeyQuota(context.Background(), key, holdAmount, actual)
+	r.settleKeyQuota(context.Background(), quotaHold, actual)
 	quotaSettled = true
 	writeForwardJSON(c, raw)
 	inv.PromptTokens, inv.CostUSD = inTokens, actual

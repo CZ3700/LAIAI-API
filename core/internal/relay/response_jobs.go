@@ -471,7 +471,7 @@ func (r *Relay) commitResponse(ctx context.Context, j *responseJob) error {
 			if f.QuotaReserved {
 				// Refund exactly the stored reservation, even when the original
 				// estimate carried more precision than NUMERIC(20,8).
-				err = identity.AddKeyUsageSigned(tx, j.APIKeyID, actual.Sub(hold.Amount))
+				err = identity.AdjustReservedKeyUsage(tx, j.OrgID, j.APIKeyID, actual.Sub(hold.Amount), time.Unix(j.SubmittedAt, 0))
 			} else {
 				err = identity.RecordUnlimitedKeyUsage(tx, j.APIKeyID, actual, time.Unix(now, 0))
 			}

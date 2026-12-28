@@ -97,6 +97,7 @@ type relayMetrics struct {
 	active                               atomic.Int64
 	requests, clientErrors, serverErrors atomic.Int64
 	missingLogs, missingAttempts         atomic.Int64
+	quotaWriteFailures                   atomic.Int64
 }
 type seriesView struct {
 	metricKey
@@ -224,6 +225,9 @@ func (r *Relay) Metrics() map[string]any {
 	}
 	if writes, enabled := r.usageCoalescer.WriteStats(); enabled {
 		out["usage_writes"] = writes
+	}
+	if failed := r.metrics.quotaWriteFailures.Load(); failed > 0 {
+		out["key_usage_sync_failures"] = failed
 	}
 	if b := r.feedback.Load(); b != nil {
 		out["adaptive"] = map[string]any{"mode": b.mode, "shadow_compared": b.compared.Load(), "shadow_different": b.different.Load(), "plan_miss": b.stale.Load(), "chosen": b.chose.Load(), "dropped": b.dropped.Load()}

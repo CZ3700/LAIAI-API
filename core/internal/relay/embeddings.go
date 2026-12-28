@@ -188,14 +188,15 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 		return
 	}
 	// API Key 额度原子预留（P0-3）；无限额 key 跳过预锁
-	if code := r.reserveKeyQuota(key, hold.ID, holdAmount); code != 0 {
-		rejectKeyQuota(c, code, finish)
+	quotaHold, quotaCode := r.reserveKeyQuota(key, hold.ID, holdAmount)
+	if quotaCode != 0 {
+		rejectKeyQuota(c, quotaCode, finish)
 		return
 	}
 	quotaSettled := false
 	defer func() {
 		if !quotaSettled {
-			r.releaseKeyQuotaReservation(key, holdAmount)
+			r.releaseKeyQuotaReservation(quotaHold)
 		}
 	}()
 
@@ -313,7 +314,7 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	}
 
 	// Keep the balance and key quota visible when the client finishes reading.
-	r.settleKeyQuota(context.Background(), key, holdAmount, actual)
+	r.settleKeyQuota(context.Background(), quotaHold, actual)
 	quotaSettled = true
 	writeForwardJSON(c, raw)
 	inv.PromptTokens, inv.CostUSD = inTokens, actual

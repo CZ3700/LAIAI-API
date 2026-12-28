@@ -352,8 +352,14 @@ func (s *Service) finishLegacyCreate(t *Task, id, detail string, duplicate bool)
 			if err := requireChange(tx.Where("id=? AND upstream_task_id='' AND status=?", t.ID, StatusQueued).Delete(&Task{})); err != nil {
 				return err
 			}
-			if err := identity.AddKeyUsageSigned(tx, t.APIKeyID, t.HoldAmountUSD.Neg()); err != nil {
+			exists, err := identity.LockKeyQuotaForOrg(tx, t.OrgID, t.APIKeyID)
+			if err != nil {
 				return err
+			}
+			if exists {
+				if err := identity.AdjustReservedKeyUsage(tx, t.OrgID, t.APIKeyID, t.HoldAmountUSD.Neg(), t.SubmittedAt); err != nil {
+					return err
+				}
 			}
 			return ledger.Release(tx, t.HoldID)
 		}); err != nil {

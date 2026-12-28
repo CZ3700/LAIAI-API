@@ -20,7 +20,7 @@ const (
 
 type coalescerShard struct {
 	mu      sync.Mutex
-	pending map[uint64]decimal.Decimal
+	pending map[uint64]usageWindow
 	_       [24]byte
 }
 
@@ -54,7 +54,7 @@ func NewKeyUsageCoalescer(db *gorm.DB, window time.Duration, now func() time.Tim
 		doneCh: make(chan struct{}),
 	}
 	for i := range c.shards {
-		c.shards[i].pending = make(map[uint64]decimal.Decimal)
+		c.shards[i].pending = make(map[uint64]usageWindow)
 	}
 	if db != nil && db.Dialector.Name() == "postgres" {
 		c.writer = newUsageWriter()
@@ -68,16 +68,13 @@ func (c *KeyUsageCoalescer) Record(keyID uint64, delta decimal.Decimal) {
 	if c == nil || keyID == 0 || !delta.IsPositive() {
 		return
 	}
-	sh := &c.shards[keyID%coalescerShards]
-	sh.mu.Lock()
-	sh.pending[keyID] = sh.pending[keyID].Add(delta)
-	sh.mu.Unlock()
+	c.enqueue(keyID, newUsageWindow(c.now(), delta))
 }
 
-func (c *KeyUsageCoalescer) requeue(keyID uint64, delta decimal.Decimal) {
+func (c *KeyUsageCoalescer) enqueue(keyID uint64, usage usageWindow) {
 	sh := &c.shards[keyID%coalescerShards]
 	sh.mu.Lock()
-	sh.pending[keyID] = sh.pending[keyID].Add(delta)
+	sh.pending[keyID] = sh.pending[keyID].merge(usage)
 	sh.mu.Unlock()
 }
 
@@ -127,19 +124,19 @@ func (c *KeyUsageCoalescer) Flush(ctx context.Context) error {
 			}
 		}
 	}
-	var batch map[uint64]decimal.Decimal
+	var batch map[uint64]usageWindow
 	for i := range c.shards {
 		sh := &c.shards[i]
 		sh.mu.Lock()
 		if len(sh.pending) > 0 {
 			if batch == nil {
-				batch = make(map[uint64]decimal.Decimal, len(sh.pending))
+				batch = make(map[uint64]usageWindow, len(sh.pending))
 			}
 			for id, d := range sh.pending {
 				// Each key belongs to exactly one shard.
 				batch[id] = d
 			}
-			sh.pending = make(map[uint64]decimal.Decimal)
+			sh.pending = make(map[uint64]usageWindow)
 		}
 		sh.mu.Unlock()
 	}
@@ -149,7 +146,7 @@ func (c *KeyUsageCoalescer) Flush(ctx context.Context) error {
 
 	ids := make([]uint64, 0, len(batch))
 	for id, d := range batch {
-		if d.IsPositive() {
+		if d.total.IsPositive() {
 			ids = append(ids, id)
 		}
 	}
@@ -158,18 +155,17 @@ func (c *KeyUsageCoalescer) Flush(ctx context.Context) error {
 	}
 	slices.Sort(ids)
 
-	now := c.now().UTC()
 	db := c.db.WithContext(ctx)
 	if c.writer != nil {
-		return c.writePostgresUsage(db, ids, batch, now)
+		return c.writePostgresUsage(db, ids, batch)
 	}
 	var errs []error
 
 	for _, id := range ids {
 		delta := batch[id]
-		if err := RecordUnlimitedKeyUsage(db, id, delta, now); err != nil {
+		if err := recordUsageWindow(db, id, delta); err != nil {
 			errs = append(errs, err)
-			c.requeue(id, delta)
+			c.enqueue(id, delta)
 			continue
 		}
 		c.FlushOps.Add(1)

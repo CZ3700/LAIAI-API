@@ -245,14 +245,15 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 		return
 	}
 	// API Key 额度原子预留（P0-3）；无限额 key 跳过预锁
-	if code := r.reserveKeyQuota(key, hold.ID, holdAmount); code != 0 {
-		rejectKeyQuota(c, code, finish)
+	quotaHold, quotaCode := r.reserveKeyQuota(key, hold.ID, holdAmount)
+	if quotaCode != 0 {
+		rejectKeyQuota(c, quotaCode, finish)
 		return
 	}
 	settlementStarted := false
 	defer func() {
 		if !settlementStarted {
-			r.releaseKeyQuotaReservation(key, holdAmount)
+			r.releaseKeyQuotaReservation(quotaHold)
 		}
 	}()
 
@@ -474,7 +475,7 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 	reason := fmt.Sprintf("images model=%s n=%d ×%s", model, actualN, groupRatio)
 	billingDetail := pricing.FormatBillingDetail(ruleDetail, effDisc, pricing.DiscountSourceLabel(binding, groupRatio, byok), holdAmount, actual, pricing.CurrencyUnit(r.DB))
 	settlementStarted = true
-	overage, err := r.settleImageCharge(key, hold.ID, holdAmount, actual, model, reason)
+	overage, err := r.settleImageCharge(quotaHold, hold.ID, actual, model, reason)
 	if err != nil {
 		r.Log.Error("IMAGES SETTLE FAILED — manual reconcile needed", "hold", hold.ID, "err", err)
 	}
@@ -494,8 +495,8 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 
 // Once a verified batch enters settlement, quota reconciliation owns
 // the reservation even on a ledger error or a subsequent write failure.
-func (r *Relay) settleImageCharge(key *identity.APIKey, holdID uint64, reserved, actual decimal.Decimal, model, reason string) (decimal.Decimal, error) {
-	defer r.settleKeyQuota(context.Background(), key, reserved, actual)
+func (r *Relay) settleImageCharge(quotaHold keyQuotaReservation, holdID uint64, actual decimal.Decimal, model, reason string) (decimal.Decimal, error) {
+	defer r.settleKeyQuota(context.Background(), quotaHold, actual)
 	overage := decimal.Zero
 	err := dberr.RetryCompletionTransaction(r.DB, func(tx *gorm.DB) error {
 		var err error

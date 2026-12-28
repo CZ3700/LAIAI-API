@@ -200,14 +200,15 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		relayErr(c, http.StatusInternalServerError, "billing error")
 		return
 	}
-	if code := r.reserveKeyQuota(key, hold.ID, holdAmount); code != 0 {
-		rejectKeyQuota(c, code, finish)
+	quotaHold, quotaCode := r.reserveKeyQuota(key, hold.ID, holdAmount)
+	if quotaCode != 0 {
+		rejectKeyQuota(c, quotaCode, finish)
 		return
 	}
 	settlementStarted := false
 	defer func() {
 		if !settlementStarted {
-			r.releaseKeyQuotaReservation(key, holdAmount)
+			r.releaseKeyQuotaReservation(quotaHold)
 		}
 	}()
 
@@ -340,7 +341,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	reason := fmt.Sprintf("images-%s model=%s n=%d ×%s", suffix, model, actualN, groupRatio)
 	billingDetail := pricing.FormatBillingDetail(ruleDetail, effDisc, pricing.DiscountSourceLabel(binding, groupRatio, byok), holdAmount, actual, pricing.CurrencyUnit(r.DB))
 	settlementStarted = true
-	if _, err := r.settleImageCharge(key, hold.ID, holdAmount, actual, model, reason); err != nil {
+	if _, err := r.settleImageCharge(quotaHold, hold.ID, actual, model, reason); err != nil {
 		r.Log.Error("IMAGE-EDIT SETTLE FAILED — manual reconcile needed", "hold", hold.ID, "err", err)
 	}
 	delivery.writeJSON(c)

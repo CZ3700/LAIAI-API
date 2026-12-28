@@ -22,9 +22,10 @@ import (
 const keyPrefix = "sk-laiai-"
 
 var (
-	ErrKeyInvalid = errors.New("identity: api key invalid")
-	ErrKeyExpired = errors.New("identity: api key expired")
-	ErrKeyRevoked = errors.New("identity: api key revoked")
+	ErrKeyInvalid          = errors.New("identity: api key invalid")
+	ErrKeyExpired          = errors.New("identity: api key expired")
+	ErrKeyRevoked          = errors.New("identity: api key revoked")
+	ErrQuotaPeriodAdvanced = errors.New("identity: quota period advanced before reservation")
 
 	defaultCSTZone = time.FixedZone("CST", 8*3600)
 )
@@ -465,24 +466,46 @@ func RevokeKeyScoped(tx *gorm.DB, keyID, orgID uint64) error {
 
 // AddKeyUsageSigned 原子调整 used_amount 与当前活跃周期用量（允许负 delta），用于 reserve->actual 对账与失败退还。
 func AddKeyUsageSigned(db *gorm.DB, keyID uint64, delta decimal.Decimal) error {
+	return adjustKeyUsage(db, 0, keyID, delta, time.Now())
+}
+
+// AdjustReservedKeyUsage applies the difference to the period in which the
+// reservation was made. A later reset must not absorb an earlier refund.
+func AdjustReservedKeyUsage(db *gorm.DB, orgID, keyID uint64, delta decimal.Decimal, reservedAt time.Time) error {
+	if db == nil || orgID == 0 || keyID == 0 {
+		return ErrKeyInvalid
+	}
+	return adjustKeyUsage(db, orgID, keyID, delta, reservedAt)
+}
+
+func adjustKeyUsage(db *gorm.DB, orgID, keyID uint64, delta decimal.Decimal, reservedAt time.Time) error {
 	if delta.IsZero() {
 		return nil
 	}
-	day, week, month := QuotaPeriodKeys(time.Now().UTC(), defaultCSTZone)
-	return db.Exec(
-		`UPDATE api_keys
+	day, week, month := QuotaPeriodKeys(reservedAt, defaultCSTZone)
+	query := `UPDATE api_keys
 		 SET used_amount = used_amount + ?,
 		     daily_quota_used = CASE WHEN last_reset_day = ? THEN CASE WHEN daily_quota_used + ? < 0 THEN 0 ELSE daily_quota_used + ? END ELSE daily_quota_used END,
 		     weekly_quota_used = CASE WHEN last_reset_week = ? THEN CASE WHEN weekly_quota_used + ? < 0 THEN 0 ELSE weekly_quota_used + ? END ELSE weekly_quota_used END,
 		     monthly_quota_used = CASE WHEN last_reset_month = ? THEN CASE WHEN monthly_quota_used + ? < 0 THEN 0 ELSE monthly_quota_used + ? END ELSE monthly_quota_used END,
 		     updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ?`,
+		 WHERE id = ?`
+	args := []any{
 		delta,
 		day, delta, delta,
 		week, delta, delta,
 		month, delta, delta,
 		keyID,
-	).Error
+	}
+	if orgID != 0 {
+		query += " AND org_id = ?"
+		args = append(args, orgID)
+	}
+	result := db.Exec(query, args...)
+	if result.Error == nil && orgID != 0 && result.RowsAffected != 1 {
+		return ErrKeyInvalid
+	}
+	return result.Error
 }
 
 // RecordUnlimitedKeyUsage atomically adds settled usage to an unlimited key in a single UPDATE without pre-lock.
@@ -493,24 +516,29 @@ func RecordUnlimitedKeyUsage(db *gorm.DB, keyID uint64, delta decimal.Decimal, n
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	day, week, month := QuotaPeriodKeys(now, defaultCSTZone)
+	return recordUsageWindow(db, keyID, newUsageWindow(now, delta))
+}
+
+func recordUsageWindow(db *gorm.DB, keyID uint64, usage usageWindow) error {
+	day, week, month := QuotaPeriodKeys(usage.day, defaultCSTZone)
+	p := usage.periods()
 	return db.Exec(
 		`UPDATE api_keys
 		 SET used_amount = used_amount + ?,
-		     daily_quota_used = CASE WHEN last_reset_day = ? THEN daily_quota_used + ? ELSE ? END,
-		     weekly_quota_used = CASE WHEN last_reset_week = ? THEN weekly_quota_used + ? ELSE ? END,
-		     monthly_quota_used = CASE WHEN last_reset_month = ? THEN monthly_quota_used + ? ELSE ? END,
-		     last_reset_day = ?,
-		     last_reset_week = ?,
-		     last_reset_month = ?,
+		     daily_quota_used = CASE WHEN last_reset_day > ? THEN daily_quota_used WHEN last_reset_day = ? THEN daily_quota_used + ? ELSE ? END,
+		     weekly_quota_used = CASE WHEN last_reset_week > ? THEN weekly_quota_used WHEN last_reset_week = ? THEN weekly_quota_used + ? ELSE ? END,
+		     monthly_quota_used = CASE WHEN last_reset_month > ? THEN monthly_quota_used WHEN last_reset_month = ? THEN monthly_quota_used + ? ELSE ? END,
+		     last_reset_day = CASE WHEN last_reset_day > ? THEN last_reset_day ELSE ? END,
+		     last_reset_week = CASE WHEN last_reset_week > ? THEN last_reset_week ELSE ? END,
+		     last_reset_month = CASE WHEN last_reset_month > ? THEN last_reset_month ELSE ? END,
 		     last_used_at = CURRENT_TIMESTAMP,
 		     updated_at = CURRENT_TIMESTAMP
 		 WHERE id = ?`,
-		delta,
-		day, delta, delta,
-		week, delta, delta,
-		month, delta, delta,
-		day, week, month,
+		usage.total,
+		day, day, p.daily, p.daily,
+		week, week, p.weekly, p.weekly,
+		month, month, p.monthly, p.monthly,
+		day, day, week, week, month, month,
 		keyID,
 	).Error
 }
@@ -534,7 +562,13 @@ func ReserveKeyQuotaForOrg(tx *gorm.DB, orgID, keyID uint64, amount decimal.Deci
 	}
 	// No matching key must never look like a confirmed quota refusal.
 	var key APIKey
-	err = tx.Select("id").Where("id = ? AND org_id = ?", keyID, orgID).Take(&key).Error
+	err = tx.Select("id", "last_reset_day", "last_reset_week", "last_reset_month").Where("id = ? AND org_id = ?", keyID, orgID).Take(&key).Error
+	if err == nil {
+		day, week, month := QuotaPeriodKeys(now, defaultCSTZone)
+		if key.LastResetDay > day || key.LastResetWeek > week || key.LastResetMonth > month {
+			return false, ErrQuotaPeriodAdvanced
+		}
+	}
 	return false, err
 }
 
@@ -554,6 +588,9 @@ func reserveKeyQuota(db *gorm.DB, orgID, keyID uint64, amount decimal.Decimal, n
 		     last_used_at = CURRENT_TIMESTAMP,
 		     updated_at = CURRENT_TIMESTAMP
 		 WHERE id = ?
+		   AND COALESCE(last_reset_day, '') <= ?
+		   AND COALESCE(last_reset_week, '') <= ?
+		   AND COALESCE(last_reset_month, '') <= ?
 		   AND (quota_limit <= 0 OR used_amount < quota_limit)
 		   AND (daily_quota_limit < 0 OR (CASE WHEN last_reset_day = ? THEN daily_quota_used ELSE 0 END) < daily_quota_limit)
 		   AND (weekly_quota_limit < 0 OR (CASE WHEN last_reset_week = ? THEN weekly_quota_used ELSE 0 END) < weekly_quota_limit)
@@ -565,6 +602,7 @@ func reserveKeyQuota(db *gorm.DB, orgID, keyID uint64, amount decimal.Decimal, n
 		month, amount, amount,
 		day, week, month,
 		keyID,
+		day, week, month,
 		day, week, month,
 	}
 	if orgID != 0 {
