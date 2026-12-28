@@ -354,9 +354,12 @@ class PoolWindows(unittest.TestCase):
                 values["wait_ns"] += 6000
                 values["idle_closed"] += 6
         self.assertFalse(capture_pools(self.nodes, 3, later, True))
+        self.assertEqual(start["db_pools"][1]["end"]["waits"], 26)
+        self.assertEqual(later["db_pools"][1]["pre"]["waits"], 64)
         self.assertTrue(pools_continuous(start, later))
         later["db_pools"][1]["pre"]["waits"] = 25
         self.assertFalse(pools_continuous(start, later))
+        self.assertEqual(self.nodes[1][1]["values"]["waits"], 64)
 
     def test_legacy_no_inference_and_unknown_version(self):
         from evidence import capture_pools
