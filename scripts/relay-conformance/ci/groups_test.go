@@ -36,14 +36,17 @@ func TestGroupReceipts(t *testing.T) {
 	ok := `{"Action":"pass"}`
 	child := `{"Action":"pass","Test":"TestA/sub"}`
 	noise := `{"Action":"output","Test":"TestA","Output":"PRIVATE-CONTENT"}`
+	var summary strings.Builder
 	check := func(events ...string) (int, error) {
 		t.Helper()
-		return receipts(strings.NewReader(strings.Join(events, "\n")), []string{"TestA"})
+		summary.Reset()
+		return receipts(strings.NewReader(strings.Join(events, "\n")), []string{"TestA"}, &summary)
 	}
-	if n, err := check(run, noise, child, pass, ok); err != nil || n != 0 {
+	if n, err := check(run, noise, child, pass, ok); err != nil || n != 0 || summary.Len() != 0 {
 		t.Fatalf("pass %d %v", n, err)
 	}
-	if n, err := check(run, skip, ok); err != nil || n != 1 {
+	privateChild := `{"Action":"skip","Test":"TestA/PRIVATE-CONTENT"}`
+	if n, err := check(run, noise, privateChild, skip, ok); err != nil || n != 1 || summary.String() != "server skipped: TestA\n" {
 		t.Fatalf("skip %d %v", n, err)
 	}
 	for _, stream := range [][]string{
@@ -52,8 +55,9 @@ func TestGroupReceipts(t *testing.T) {
 		{run, noise, `{"Action":"fail"}`}, {run, pass, ok, ok}, {ok, run, pass},
 		{run, pass, ok, "bad-event"}, {run, pass, ok, noise},
 		{run, `{"Action":"run","Test":"TestExtra/case"}`, pass, ok},
+		{run, skip}, {run, skip, ok, noise},
 	} {
-		if _, err := check(stream...); err == nil || strings.Contains(err.Error(), "PRIVATE-CONTENT") {
+		if _, err := check(stream...); err == nil || strings.Contains(err.Error(), "PRIVATE-CONTENT") || summary.Len() != 0 {
 			t.Fatal("invalid run accepted or raw output disclosed")
 		}
 	}

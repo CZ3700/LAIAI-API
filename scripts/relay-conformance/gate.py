@@ -20,6 +20,21 @@ MODULE = "github.com/laiai/laiai-next/core/internal/"
 CASESET = "61783191863b4ed5d25456caecac6005ee7bbd1d92ca507edf42e9d8d383c33d"
 GROUPS = {f"{prefix}{n:02}" for prefix, count in (("P", 13), ("R", 14), ("M", 14), ("E", 10))
           for n in range(1, count + 1)} | {"G1"}
+# These regressions need a real, disposable database. Keep their results and
+# digest independent of the original 24 + 89 comparison cases.
+PG_REGRESSIONS = (
+    ("usage", "server", "TestPGDailyRecoveryScopes"),
+    ("usage", "server", "TestPGRecorderDailyVisibility"),
+    ("usage", "server", "TestPGRecorderDailyRepairAfterWriteFailure"),
+    ("migration", "server", "TestPGMigrationSession"),
+    ("migration", "server", "TestPGVerifyStartupDoesNotMigrate"),
+    ("scheduler", "server", "TestM03PollMaintenance"),
+)
+
+
+def inventory_digest(rows):
+    canonical = "".join("\t".join(row) + "\n" for row in sorted(rows))
+    return sha256(canonical.encode()).hexdigest()
 
 
 def inventory():
@@ -33,8 +48,7 @@ def inventory():
         if (not re.fullmatch("[a-z]+", package) or not re.fullmatch("Test[A-Za-z0-9_]+", test)
                 or (group != "G1" and not test.startswith("Test" + group))):
             raise ValueError(f"invalid selector {group}/{package}/{test}")
-    canonical = "".join("\t".join(row) + "\n" for row in sorted(rows))
-    if sha256(canonical.encode()).hexdigest() != CASESET:
+    if inventory_digest(rows) != CASESET:
         raise ValueError("relay case inventory changed")
     return rows
 
@@ -187,12 +201,19 @@ def main():
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--items", nargs="+", choices=sorted(GROUPS))
     scope.add_argument("--workspace", action="store_true", help="run both Go modules including unlisted tests")
+    scope.add_argument("--pg-regressions", action="store_true", help="run the additional PostgreSQL regression suite")
     parser.add_argument("--out", type=Path, help="write only statuses and version, never raw test logs")
     parser.add_argument("--race", action="store_true")
     args = parser.parse_args()
     if not args.items and not os.getenv("LAIAI_PG_TEST_DSN"):
-        parser.error("a full run needs a disposable LAIAI_PG_TEST_DSN")
-    cases = [row for row in inventory() if not args.items or row[0] in args.items]
+        parser.error("this run needs a disposable LAIAI_PG_TEST_DSN")
+    if args.pg_regressions:
+        cases = PG_REGRESSIONS
+        scope_name, digest = "pg-regressions", inventory_digest(cases)
+    else:
+        cases = [row for row in inventory() if not args.items or row[0] in args.items]
+        scope_name = "selected" if args.items else "workspace" if args.workspace else "full"
+        digest = CASESET
     cmd = test_command(cases, args.race, args.workspace)
     # Keep test keys and payloads out of CI artifacts. Client replays have
     # their own isolated environments. In particular never run live smoke.
@@ -207,8 +228,7 @@ def main():
         results = report(cases, events.read(json.loads(line) for line in proc.stdout))
     results["passed"] = results["passed"] and proc.returncode == 0 and not events.failed_packages
     results.update(events.summary(), exit=proc.returncode, caddy=env.get("LAIAI_TEST_CADDY") == "1",
-                   scope="selected" if args.items else "workspace" if args.workspace else "full",
-                   inventory_sha256=CASESET, time=datetime.now(timezone.utc).isoformat(), race=args.race,
+                   scope=scope_name, inventory_sha256=digest, time=datetime.now(timezone.utc).isoformat(), race=args.race,
                    go=subprocess.check_output(["go", "version"], cwd=ROOT, text=True).strip())
     if (ROOT / ".git").exists():
         results["revision"] = subprocess.check_output(
