@@ -39,6 +39,7 @@ func TestReplayGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sql.Close()
+	r.primary = sql
 	sql.SetMaxOpenConns(cfg.DBMaxOpenConns)
 	sql.SetMaxIdleConns(cfg.DBMaxIdleConns)
 	sql.SetConnMaxIdleTime(2 * time.Minute)

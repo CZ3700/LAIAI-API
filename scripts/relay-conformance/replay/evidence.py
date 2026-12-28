@@ -203,6 +203,64 @@ def denial_windows(nodes, index):
     return windows or None
 
 
+# Cumulative counters can increase outside measured windows (for example,
+# while flushing logs). Only subtract adjacent boundaries on the same node.
+POOL_COUNTERS = ("waits", "wait_ns", "idle_closed", "idle_time_closed", "lifetime_closed")
+POOL_FIELDS = {"limit", "opened", "busy", "idle", *POOL_COUNTERS}
+
+
+def pool_change(start, end):
+    return {k: end[k] - start[k] for k in POOL_COUNTERS}
+
+
+def valid_pool(values, limit):
+    return (
+        isinstance(values, dict) and set(values) == POOL_FIELDS
+        and all(type(n) is int and 0 <= n < 2**63 for n in values.values())
+        and type(limit) is int and values["limit"] == limit
+        and values["opened"] == values["busy"] + values["idle"] <= limit
+    )
+
+
+def capture_pools(nodes, index, stats, required):
+    groups = [[e for e in node if e["kind"] == "primary_pool"] for node in nodes]
+    if not required:
+        return ["unregistered primary pool observation"] if any(groups) else []
+    invalid = ["primary pool observation incomplete"]
+    windows = []
+    stages = ("pre", "begin", "end")
+    for number, (node, records) in enumerate(zip(nodes, groups), start=1):
+        limits = [e.get("sql_open") for e in node if e["kind"] == "config"]
+        if len(limits) != 1 or len(records) != len(stages):
+            return invalid
+        row = {}
+        for stage, event in zip(stages, records):
+            if (event.get("node") != f"node{number}" or event.get("marker") != f"{stage}-{index}"
+                    or not valid_pool(event.get("values"), limits[0])):
+                return invalid
+            # Keep the boundary independent of reusable input events.
+            row[stage] = event["values"].copy()
+        row["warm"] = pool_change(row["pre"], row["begin"])
+        row["measured"] = pool_change(row["begin"], row["end"])
+        if any(n < 0 for phase in ("warm", "measured") for n in row[phase].values()):
+            return invalid
+        windows.append(row)
+    if not windows:
+        return invalid
+    stats["db_pools"] = windows
+    return []
+
+
+def pools_continuous(prior, current):
+    left, right = prior.get("db_pools"), current.get("db_pools")
+    if not left or not right or len(left) != len(right):
+        return False
+    for a, b in zip(left, right):
+        if a["end"]["limit"] != b["pre"]["limit"] or min(pool_change(a["end"], b["pre"]).values()) < 0:
+            return False
+    return True
+
+
 def check_runtime(arm, nodes, index, stats, *, denials=False):
     problems, observed = set(), []
     for node in nodes:
@@ -279,6 +337,43 @@ def reconcile_usage(nodes):
             return None
         first = p
     return first
+
+
+# Only for the fixed R14 fixture. Each million input/output tokens costs
+# 2/6 USD. A client that finishes after cutoff still received the reply.
+FIXTURE_TOKENS = {
+    "json": (256, 1024),
+    "sse": (256, 1024),
+    "tools": (256, 1024),
+    "long": (32768, 1024),
+    "embeddings": (256, 0),
+}
+
+
+def settlement_window(row, stats, prior):
+    """Check one drained window using already reconciled, per-database snapshots."""
+    after = stats["settlement"]
+    before = prior["settlement"] if prior is not None else None
+    if after is None or (prior is not None and before is None):
+        return None
+
+    def change(field):
+        return after[field] - (before[field] if before is not None else 0)
+
+    warm = stats.get("warm_successes") if stats["warm_offers"] else 0
+    if warm is None:
+        return None
+    delivered = warm + row["successes"] + stats["late_valid"]
+    prompt, output = FIXTURE_TOKENS[row["scene"]]
+    expected = delivered * (2 * prompt + 6 * output) * 100
+    # Each snapshot already matches capture entries to holds, key use to
+    # balance, and journal + overage to total. Neither component can undo
+    # earlier charges, even if the combined amount looks right.
+    captures, spent = change("captured"), change("balance_spent")
+    overage = change("overage")
+    if captures != delivered or spent != expected or overage < 0 or change("journal_spent") < 0:
+        return None
+    return dict(captures=captures, spent=spent, overage=overage)
 
 
 def collect(arm, block, index, round_no, clients, nodes, receipts, max_lag_ms):
@@ -572,6 +667,14 @@ def validate_sessions(peers, order, conditions, previous):
             and prior["window"]["processes"] != processes
         ):
             item["missing"].append("service isolation or continuity lost")
+        if "pool_observation" in conditions and prior is not None and not pools_continuous(prior, item["stats"]):
+            item["missing"].append("primary pool counter continuity lost")
+        if "settlement_observation" in conditions and arm in ("candidate", "laiai_base"):
+            changes = settlement_window(item["row"], item["stats"], prior)
+            if changes is None:
+                item["missing"].append("unreconciled settlement change")
+            else:
+                item["stats"]["settlement_window"] = changes
         if persistent:
             live.update(processes)
         if arm != "candidate":
@@ -595,7 +698,74 @@ def validate_sessions(peers, order, conditions, previous):
             item["missing"].append("retry balance changed outside a registered window")
 
 
-def read_arm(folder, arm, block, round_no, nodes, max_lag_ms, faults, *, denials=False):
+def completion_kind(c, start, cutoff, drained):
+    """Use the driver's monotonic clock. Include late completions in the same content checks."""
+    if any(type(c.get(k)) is not bool for k in ("started", "claimed", "valid", "in_window")):
+        return None
+    times = ("headers_ns", "first_byte_ns", "first_ns", "terminal_ns", "last_byte_ns", "verified_ns", "elapsed_ns")
+    if any(type(c.get(k)) is not int or c[k] < 0 for k in (*times, "status", "lag_ns", "written")):
+        return None
+    canceled = c.get("canceled_ns", 0)
+    if type(canceled) is not int or not 0 <= canceled <= c["elapsed_ns"]:
+        return None
+    if not c["started"]:
+        if any(c[k] for k in (*times, "written", "status", "claimed", "valid", "in_window")):
+            return None
+        return "not_started"
+
+    sent = start + c["lag_ns"]
+    done = sent + c["elapsed_ns"]
+    # The driver reads elapsed before sampling in_window. A late flag can
+    # legitimately accompany an earlier time. The converse is impossible.
+    if sent >= cutoff or done > drained or (c["in_window"] and done > cutoff):
+        return None
+    if c["status"] != 0 and not 100 <= c["status"] <= 599:
+        return None
+    if not c["valid"]:
+        if not c["status"]:
+            return "no_response"
+        return "invalid_content" if c["status"] == 200 else "http_error"
+
+    if (c["status"] != 200 or c["written"] != 1 or not c["claimed"] or canceled
+            or c.get("error", "") != ""
+            or not 0 < c["headers_ns"] <= c["first_byte_ns"] <= c["first_ns"] <= c["terminal_ns"]
+            or not c["first_byte_ns"] <= c["last_byte_ns"] <= c["verified_ns"] <= c["elapsed_ns"]
+            or c["terminal_ns"] > c["verified_ns"]):
+        return None
+    return "on_time" if c["in_window"] else "late_valid"
+
+
+def completion_counts(jobs, clients, cutoff, drained):
+    pending = {job["ref"]: job["at_ns"] for job in jobs}
+    if (type(cutoff) is not int or type(drained) is not int or min(cutoff, drained) <= 0
+            or len(pending) != len(jobs) or len(jobs) != len(clients)):
+        return None
+    counts = dict(on_time=0, late_valid=0, not_started=0, no_response=0, http_error=0, invalid_content=0)
+    for client in clients:
+        start = pending.pop(client["ref"], None)
+        if type(start) is not int or not 0 <= start < cutoff:
+            return None
+        kind = completion_kind(client, start, cutoff, drained)
+        if kind is None:
+            return None
+        counts[kind] += 1
+    return counts
+
+
+def capture_completions(stats, missing, block, window, clients, warm):
+    stats["completion"] = completion_counts(
+        block["jobs"], clients, block["inject_ns"] + block["grace_ns"], window["client_elapsed_ns"]
+    )
+    if stats["completion"] is None:
+        missing.append("inconsistent client completion")
+    if block["warm"]:
+        stats["warm_completion"] = completion_counts(block["warm"], warm, block["warm_ns"], window["warm_actual_ns"])
+        if stats["warm_completion"] is None:
+            missing.append("warm-up: inconsistent client completion")
+
+
+def read_arm(folder, arm, block, round_no, nodes, max_lag_ms, faults, *,
+             denials=False, pools=False, completions=False):
     window = json.loads((folder / "window.json").read_bytes())
     if (
         window["workload_id"] != fingerprint(block)
@@ -625,6 +795,7 @@ def read_arm(folder, arm, block, round_no, nodes, max_lag_ms, faults, *, denials
     counts, errors = fault_summary(block["jobs"], upstream, faults)
     row["missing"].extend(errors)
     row["missing"].extend(check_runtime(arm, gw, window["sequence"], row["stats"], denials=denials))
+    row["missing"].extend(capture_pools(gw, window["sequence"], row["stats"], pools))
     row["stats"]["faults"] = counts
     recovered = {e["ref"] for e in upstream if e["status"] == 429}
     counts["delivered_after_reject"] = sum(c["ref"] in recovered and c["valid"] and c["in_window"]
@@ -643,6 +814,7 @@ def read_arm(folder, arm, block, round_no, nodes, max_lag_ms, faults, *, denials
     row["stats"]["balances"] = [
         {k: v for k, v in x.items() if k != "metrics"} for x in events if x["kind"] == "budget"
     ]
+    warm = []
     if block["warm"]:
         warm = lines(folder / "warm.jsonl")
         row["stats"]["warm_arrival"] = arrival_breakdown(warm, max_lag_ms)
@@ -661,6 +833,8 @@ def read_arm(folder, arm, block, round_no, nodes, max_lag_ms, faults, *, denials
         row["missing"].extend("warm-up: " + item for item in result["missing"] + problems)
         if any(failures.values()):
             row["missing"].append("warm-up safety violation")
+    if completions:
+        capture_completions(row["stats"], row["missing"], block, window, clients, warm)
     return row
 
 
