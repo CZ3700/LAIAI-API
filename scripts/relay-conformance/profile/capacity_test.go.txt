@@ -42,7 +42,8 @@ func TestR14CapacityBoundary(t *testing.T) {
 	}
 }
 
-func pressureWindow(t *testing.T, holdMS int, enabled bool, mode string) {
+func checkedPressureCluster(t *testing.T, ctx context.Context) *pgx.ConnConfig {
+	t.Helper()
 	cfg, err := pgx.ParseConfig(os.Getenv("LAIAI_PG_TEST_DSN"))
 	if err != nil {
 		t.Fatal("private connection configuration")
@@ -54,26 +55,50 @@ func pressureWindow(t *testing.T, holdMS int, enabled bool, mode string) {
 		cfg.User != "cutover" || cfg.Database != "postgres" || cfg.Port != 55432 {
 		t.Fatal("refuse outside disposable cluster")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
 	observer, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		t.Fatal("missing observer")
 	}
-	defer observer.Close(ctx)
+	t.Cleanup(func() { observer.Close(context.Background()) })
 	var local bool
 	if err := observer.QueryRow(ctx, `SELECT current_setting('data_directory')=$1 AND
         current_setting('max_connections')='16' AND current_setting('listen_addresses')=''
         AND inet_server_addr() IS NULL`, filepath.Join(root, "pg")).Scan(&local); err != nil || !local {
 		t.Fatal("refuse nonfixture database")
 	}
+	return cfg
+}
+
+type overload struct {
+	Busy  int
+	State string
+}
+
+func fillPressureSlots(ctx context.Context, cfg *pgx.ConnConfig) (overload, []*pgx.Conn) {
+	held := make([]*pgx.Conn, 0, 16)
+	outcome := overload{}
+	for len(held) < 16 {
+		c, e := pgx.ConnectConfig(ctx, cfg)
+		if e != nil {
+			var p *pgconn.PgError
+			if errors.As(e, &p) {
+				outcome.State = p.Code
+			}
+			break
+		}
+		held = append(held, c)
+	}
+	outcome.Busy = len(held)
+	return outcome, held
+}
+
+func pressureWindow(t *testing.T, holdMS int, enabled bool, mode string) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cfg := checkedPressureCluster(t, ctx)
 
 	var calls atomic.Int32
 	var observedMS int64
-	type overload struct {
-		Busy  int
-		State string
-	}
 	done := make(chan overload, 1)
 	disconnect := make(chan func(), 1)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -82,20 +107,7 @@ func pressureWindow(t *testing.T, holdMS int, enabled bool, mode string) {
 			return
 		}
 		(<-disconnect)()
-		held := make([]*pgx.Conn, 0, 16)
-		outcome := overload{}
-		for len(held) < 16 {
-			c, e := pgx.ConnectConfig(ctx, cfg)
-			if e != nil {
-				var p *pgconn.PgError
-				if errors.As(e, &p) {
-					outcome.State = p.Code
-				}
-				break
-			}
-			held = append(held, c)
-		}
-		outcome.Busy = len(held)
+		outcome, held := fillPressureSlots(ctx, cfg)
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"id":"reply","object":"chat.completion","model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"delivered"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500}}`)
 		w.(http.Flusher).Flush()
@@ -161,7 +173,7 @@ func pressureWindow(t *testing.T, holdMS int, enabled bool, mode string) {
 		Holds, Active, Captured, Journal, Logs, Attempts int
 		Dropped, AttemptDrops                            int64
 	}
-	err = f.peer.Raw(`SELECT
+	err := f.peer.Raw(`SELECT
         (SELECT count(*) FROM ledger_holds WHERE idempotency_key='relay:'||?) AS holds,
         (SELECT count(*) FROM ledger_holds WHERE idempotency_key='relay:'||? AND status=0) AS active,
         (SELECT count(*) FROM ledger_holds WHERE idempotency_key='relay:'||? AND status=1 AND captured_amount=0.005) AS captured,

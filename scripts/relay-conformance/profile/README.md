@@ -86,6 +86,21 @@ done
 
 网关配置 `LAIAI_DB_COMPLETION_RESERVE=1` 只适用于 PostgreSQL 主库和至少四个名额的连接池，默认关闭。正常写入走原池，明确拒绝新连接后才能在后续尝试中独占空闲的预留槽。指标 `completion_reserve` 只在开启时返回。查看 `ready`、`used`、`busy` 时同时核对超时、活动冻结和丢弃计数。连接失效时定时复查，繁忙时不排队。停用时恢复默认配置后有序重启，保留在途工作和原有核对记录。
 
+### 多个请求一起收到模型响应
+
+用同一个组织、同一个密钥、四个主库名额，分别让 4、8、16 个请求全部抵达本机模型后再一起返回。每个并发档位均含空闲对照和占满连接 2,200 毫秒两种情况。每种情况分别关闭和开启预留，各做三次，交替先后。单种密钥共 36 批、336 笔请求。模拟上游回显每笔不同的内容，检查响应与请求逐笔对应。发生额外派发、少交付、缺失编号、未触达连接上限或没有真正借用预留槽均无法形成有效的压力对照。
+
+```bash
+for mode in limited single coalesced
+do
+  args=(--candidate "$CANDIDATE" --out "$OUT/burst-$mode.json" --reserve-burst "$mode")
+  python3 -I -B scripts/relay-conformance/profile/capacity.py "${args[@]}" --pg-bin "$PG_BIN" --diagnose || exit 1
+  python3 -I -B scripts/relay-conformance/profile/capacity.py "${args[@]}" --verify || exit 1
+done
+```
+
+每批同时查余额、活动冻结、实扣、流水、总量、日周月用量、日志、尝试和丢弃数。按请求标识串联实扣、正确金额的流水及两类记录，再检查各表总数，避免不同请求之间一缺一重相抵。只有同组 18 批预留试验全部满足条件才通过。默认组按相同规则单列。诊断模式只保存结果，最终复核不得带 `--diagnose`。批耗时从放行响应到恢复连接并排空记录和用量为止，包含人为阻塞时间，不是模型的服务延迟。
+
 ## 从封存的四档试探核对未结清项目
 
 `python3 -B scripts/relay-conformance/profile/settlement.py --folder "$STUDY"` 读取已复制的 `ladder` 和 `ladder.sha256`，校验全量清单后生成 `settlement.json`。加 `--verify` 可复算。每组核对五个连续窗口，预先登记且未触发的复测单列。调用日志和尝试记录按请求 ID 连接，客户端、入口、发送和模拟上游用同一 `ref` 连接，包含预热。没有发送的错误只统计客户端与入口都能看到 HTTP 错误且另外两层都没有对应请求的情况。

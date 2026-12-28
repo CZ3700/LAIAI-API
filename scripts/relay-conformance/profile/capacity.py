@@ -13,11 +13,14 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from pressure_burst import summarize_burst
 sys.path.insert(0, str(HERE.parent))
 from upgrade.run import ENV, clean_env, isolation, revision, run, spawn_pg, write_json, digest
 from build import fingerprint, require
 
 FIXTURE = HERE / "capacity_test.go.txt"
+BURST = HERE / "pressure_burst_test.go.txt"
 N = 3
 WINDOWS = (175, 700, 1400, 2200)
 KEY_MODES = ("single", "limited", "coalesced")
@@ -65,12 +68,21 @@ def summarize_study(rows, mode):
                 complete=sum(v["reserved"]["complete"] for v in groups.values()), windows=groups)
 
 
-def capture(src, pg_bin, commit, mode=None):
+def assess(rows, mode, burst):
+    if burst:
+        return summarize_burst(rows, mode, N)
+    return summarize_study(rows, mode) if mode else summarize(rows)
+
+
+def capture(src, pg_bin, commit, mode=None, burst=False):
     with tempfile.TemporaryDirectory(prefix="pgr14-", dir="/tmp") as tmp, ExitStack() as stack:
         root = Path(tmp).resolve()
-        dst = src / "core/internal/server/r14_capacity_test.go"
-        require(not dst.exists(), "overlay collision")
-        write_json(root / "overlay.json", {"Replace": {str(dst): str(FIXTURE)}})
+        fixtures = {"r14_capacity_test.go": FIXTURE}
+        if burst:
+            fixtures["r14_pressure_burst_test.go"] = BURST
+        overlay = {str(src / "core/internal/server" / name): str(path) for name, path in fixtures.items()}
+        require(not any(Path(p).exists() for p in overlay), "overlay collision")
+        write_json(root / "overlay.json", {"Replace": overlay})
         binary = root / "capacity.test"
         subprocess.run(
             ["go", "test", "-c", "-tags=sonic", "-overlay", root / "overlay.json",
@@ -93,17 +105,18 @@ def capture(src, pg_bin, commit, mode=None):
         env = {**clean_env(root), "GIN_MODE": "release", "LAIAI_PG_TEST_DSN": "postgres://cutover@/postgres?" + params}
         env["R14_CAPACITY_KEY_MODE"] = mode or ""
         limit = 480 if mode else 150
+        test = "TestR14CapacityBurst" if burst else "TestR14CapacityBoundary"
         proc = subprocess.run(
             [*isolation(root, root, root), binary, "-test.v", f"-test.count={N}",
-             "-test.run=^TestR14CapacityBoundary$", f"-test.timeout={limit}s"],
+             f"-test.run=^{test}$", f"-test.timeout={limit}s"],
             env=env, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             timeout=limit + 10,
         )
-        if proc.returncode or proc.stdout.count(b"--- PASS: TestR14CapacityBoundary (") != N:
+        if proc.returncode or proc.stdout.count(f"--- PASS: {test} (".encode()) != N:
             sites = re.findall(rb"[\w-]+\.go(?:\.txt)?:\d+", proc.stdout)
             raise RuntimeError(f"capacity fixture failure at {sites[-8:]}")
         rows = [json.loads(line) for line in re.findall(rb"R14_CAPACITY ([^\r\n]+)", proc.stdout)]
-        summary = summarize_study(rows, mode) if mode else summarize(rows)
+        summary = assess(rows, mode, burst)
         return dict(probe=digest(binary), rows=rows, checksum=fingerprint(rows), summary=summary)
 
 
@@ -114,11 +127,16 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--diagnose", action="store_true", help="keep baseline evidence even when incomplete")
-    parser.add_argument("--reserve-study", choices=KEY_MODES, help="paired normal and reserved capacity windows")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--reserve-study", choices=KEY_MODES, help="paired normal and reserved capacity windows")
+    group.add_argument("--reserve-burst", choices=KEY_MODES, help="synchronized requests with normal and full slots")
     args = parser.parse_args()
+    mode, burst = args.reserve_study or args.reserve_burst, args.reserve_burst is not None
     src = args.candidate.resolve()
     commit = revision(src, "candidate")
-    files = [Path(__file__), FIXTURE, HERE.parent / "upgrade/run.py"]
+    files = [Path(__file__), FIXTURE, HERE / "pressure_burst.py", HERE.parent / "upgrade/run.py"]
+    if burst:
+        files.append(BURST)
     files.extend(HERE.parent / "replay" / x for x in ("build.py", "cluster.py", "affinity.py"))
     inputs = {str(p.relative_to(HERE.parent)): digest(p) for p in files}
     if not args.verify:
@@ -126,14 +144,13 @@ def main():
         require(run("go", "env", "GOVERSION") == "go1.26.10", "use Go 1.26.10")
         pg_bin = args.pg_bin.resolve()
         postgres = run(pg_bin / "postgres", "--version")
-        evidence = capture(src, pg_bin, commit, args.reserve_study)
+        evidence = capture(src, pg_bin, commit, mode, burst)
         write_json(args.out, dict(go="go1.26.10", postgres=postgres, commit=commit, inputs=inputs, evidence=evidence))
     data = json.loads(args.out.read_bytes())
     require(data["go"] == "go1.26.10" and data["commit"] == commit and data["inputs"] == inputs, "sources")
     evidence = data["evidence"]
     require(evidence["checksum"] == fingerprint(evidence["rows"]), "changed data")
-    summary = (summarize_study(evidence["rows"], args.reserve_study)
-               if args.reserve_study else summarize(evidence["rows"]))
+    summary = assess(evidence["rows"], mode, burst)
     require(summary == evidence["summary"], "summary drift")
     print(json.dumps(summary, sort_keys=True))
     if not args.diagnose:
