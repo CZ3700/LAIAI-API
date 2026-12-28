@@ -29,6 +29,7 @@ CREATE TABLE asset_claims(state text);
 CREATE TABLE task_asset_refs(released_at timestamptz);
 SQL
 
+probe=pg-drain
 count=0
 clear="tasks_clear=t runs_clear=t holds_clear=t outbox_clear=t deliveries_clear=t responses_clear=t claims_clear=t refs_clear=t tables_clear=t migrator_clear=t prepared_clear=t"
 expect() {
@@ -43,7 +44,7 @@ expect() {
         fi
     done
     actual=0
-    db -f "$dir/pg-drain.sql" >"$work/flags" 2>"$work/error" || actual=$?
+    db -f "$dir/$probe.sql" >"$work/flags" 2>"$work/error" || actual=$?
     if [ "$actual" -ne "$code" ] || [ "$(cat "$work/flags")" != "$want" ]; then
         echo "case $count expected $* exit=$code, got exit=$actual" >&2
         cat "$work/flags" "$work/error" >&2
@@ -118,3 +119,72 @@ CREATE VIEW task_runs AS SELECT * FROM sample_runs;
 SQL
 expect invalid
 echo "PASS $count PostgreSQL 16 drain cases"
+
+# Same short-lived cluster, a fresh fixture for the pre-upgrade reader.
+probe=pg-providers
+count=0
+clear="shape_clear=t platform_clear=t organization_clear=t names_clear=t converters_clear=t protocols_clear=t"
+db <<'SQL'
+CREATE TABLE channels (
+    id bigint PRIMARY KEY, owner_org_id bigint, provider varchar(64),
+    converter varchar(64), status smallint DEFAULT 1
+);
+SQL
+expect invalid
+db <<'SQL'
+TRUNCATE schema_migrations;
+INSERT INTO schema_migrations SELECT lpad(i::text,4,'0')||'_fixture' FROM generate_series(1,10) i;
+INSERT INTO schema_migrations VALUES ('0011_invocation_contents_pg');
+SQL
+expect
+db <<'SQL'
+INSERT INTO channels(id,owner_org_id,provider,converter) VALUES
+    (1,0,'openai',''),(2,7,'openai_compat',''),(3,2,'兼容',''),(4,0,'unlisted','none'),
+    (5,9,'unlisted','openai_chat_to_anthropic_messages'),(6,0,'openai_compatible',''),
+    (7,0,'openai-compatible',''),(8,0,'unlisted','openai_chat_to_gemini_generate_content'),
+    (9,2,'unlisted','openai_chat_to_openai_responses');
+SQL
+expect
+
+# No credential, URL or customer data columns are present in this fixture.
+provider_case() {
+    row=$1
+    shift
+    db -c "INSERT INTO channels VALUES ($row)"
+    expect "$@"
+    db -c "DELETE FROM channels WHERE id NOT BETWEEN 1 AND 9"
+}
+provider_case "0,0,'openai','',1" shape platform
+provider_case "10,-1,'openai','',1" shape
+provider_case "10,NULL,'openai','',1" shape
+provider_case "10,0,'','',1" shape platform protocols
+provider_case "10,8,'model ','none',1" shape organization
+provider_case "10,0,U&'\3000model','none',1" shape platform
+provider_case "10,0,NULL,'',1" shape platform names protocols
+provider_case "10,17,'openai',NULL,1" shape organization converters
+provider_case "10,0,'unknown','',1" platform protocols
+provider_case "10,2,'OpenAI','',0" organization protocols
+provider_case "10,1,'openai','unsupported',1" organization converters
+provider_case "10,0,'openai','openai_chat_to_ollama_chat',1" platform converters
+for name in bedrock_bearer coze_chat dify_chat jimeng_gateway spark_ws vertex_express xai_video; do
+    provider_case "10,7,'$name','',0" organization names
+done
+provider_case "10,0,'spark_ws','none',1" platform names
+expect
+db <<'SQL'
+GRANT SELECT ON channels TO limited;
+ALTER TABLE channels ENABLE ROW LEVEL SECURITY;
+INSERT INTO channels VALUES (10,4,'coze_chat','none',0);
+SQL
+reader=limited
+expect invalid
+reader=sample
+expect organization names
+db <<'SQL'
+ALTER TABLE channels RENAME TO old_channels;
+CREATE VIEW channels AS SELECT * FROM old_channels WHERE status=1;
+SQL
+expect invalid
+db -c 'DROP VIEW channels'
+expect invalid
+echo "PASS $count PostgreSQL 16 legacy provider cases"
