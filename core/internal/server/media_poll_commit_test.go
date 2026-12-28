@@ -354,3 +354,96 @@ func TestM02AdmissionAfterWait(t *testing.T) {
 		})
 	}
 }
+
+// Both updates and the optional customer event must commit together.
+// Reject one write at a time, including a trigger that suppresses a row
+// without returning a database error.
+func TestM03ProgressWrite(t *testing.T) {
+	for _, mode := range []string{"plain", "callback", "task", "run", "delivery"} {
+		t.Run(mode, func(t *testing.T) {
+			var reads atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method == http.MethodPost {
+					io.WriteString(w, `{"id":"progress"}`)
+					return
+				}
+				reads.Add(1)
+				io.WriteString(w, `{"id":"progress","status":"running"}`)
+			}))
+			t.Cleanup(up.Close)
+			r := newMediaRig(t, up.URL, 10)
+			id := submitVideoTask(t, r.app, r.key)
+			if mode == "callback" || mode == "delivery" {
+				// Opaque marker only. This test never starts a delivery worker.
+				mediaSQL(t, r.db, "UPDATE task_runs SET callback_enc='fixture' WHERE task_id=?", id)
+			}
+			mediaSQL(t, r.db, "UPDATE tasks SET updated_at='2001-01-01' WHERE task_id=?", id)
+			mediaSQL(t, r.db, `CREATE FUNCTION refuse_progress() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+					IF TG_TABLE_NAME='task_deliveries' THEN RAISE EXCEPTION 'delivery rejected'; END IF;
+					RETURN NULL;
+				END $$`)
+			switch mode {
+			case "task":
+				mediaSQL(t, r.db, `CREATE TRIGGER reject_progress BEFORE UPDATE OF poll_attempts ON tasks
+					FOR EACH ROW EXECUTE FUNCTION refuse_progress()`)
+			case "run":
+				mediaSQL(t, r.db, `CREATE TRIGGER reject_progress BEFORE UPDATE OF poll_count ON task_runs
+					FOR EACH ROW EXECUTE FUNCTION refuse_progress()`)
+			case "delivery":
+				mediaSQL(t, r.db, `CREATE TRIGGER reject_progress BEFORE INSERT ON task_deliveries
+					FOR EACH ROW EXECUTE FUNCTION refuse_progress()`)
+			}
+			type snapshot struct {
+				Status                    string
+				Attempts, Events, Pending int
+				Started                   *time.Time
+				Updated                   time.Time
+			}
+			observe := func() snapshot {
+				t.Helper()
+				var got snapshot
+				err := r.db.Raw(`SELECT status,poll_attempts AS attempts,started_at AS started,updated_at AS updated,
+					(SELECT count(*) FROM task_events WHERE task_id=t.task_id AND kind='progress') AS events,
+					(SELECT count(*) FROM task_deliveries WHERE task_id=t.task_id AND status='pending'
+					     AND target_type='customer') AS pending FROM tasks t WHERE task_id=?`, id).Take(&got).Error
+				if err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
+			before, initial := readRun(t, r.db, id), observe()
+			var started time.Time
+			for i := 1; i <= 2; i++ {
+				mediaSQL(t, r.db, "UPDATE task_runs SET next_due=clock_timestamp() WHERE task_id=?", id)
+				if n := r.other.srv.taskService.PollOnce(t.Context()); n != 1 || int(reads.Load()) != i {
+					t.Fatalf("round=%d claimed=%d reads=%d", i, n, reads.Load())
+				}
+				after, row := readRun(t, r.db, id), observe()
+				if mode != "plain" && mode != "callback" {
+					if row.Status != initial.Status || row.Attempts != initial.Attempts || row.Started != nil ||
+						!row.Updated.Equal(initial.Updated) || row.Events != 0 || row.Pending != 0 ||
+						after.PollCount != before.PollCount || after.Revision != before.Revision ||
+						after.Phase != before.Phase || after.LeaseOwner == "" {
+						t.Fatal("partial progress after rejected write")
+					}
+					return
+				}
+				want := 0
+				if mode == "callback" {
+					want = 1
+				}
+				if row.Status != task.StatusRunning || row.Started == nil || !row.Updated.After(initial.Updated) ||
+					row.Attempts != i || row.Events != want || row.Pending != want || after.Phase != "running" ||
+					after.PollCount != i || after.Revision != before.Revision+uint64(i) || after.LeaseOwner != "" {
+					t.Fatalf("round=%d incomplete progress or repeated callback", i)
+				}
+				if i == 1 {
+					started = *row.Started
+				} else if !row.Started.Equal(started) {
+					t.Fatal("second progress changed the first start time")
+				}
+			}
+		})
+	}
+}
