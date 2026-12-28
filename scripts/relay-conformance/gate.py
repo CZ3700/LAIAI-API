@@ -33,6 +33,11 @@ PG_REGRESSIONS = (
     ("ownership", "server", "TestM03PollCommitAfterWait"),
     ("ownership", "server", "TestM03RenewAfterWait"),
     ("ownership", "server", "TestM05DeliveryAfterWait"),
+    ("ownership", "server", "TestP04ResponseAfterWait"),
+    ("ownership", "server", "TestM07AssetDispatchAfterWait"),
+    ("ownership", "server", "TestM05DeliveryBeforeSend"),
+    ("scheduler", "server", "TestM03LockedSibling"),
+    ("scheduler", "server", "TestM03BatchTail"),
 )
 
 
