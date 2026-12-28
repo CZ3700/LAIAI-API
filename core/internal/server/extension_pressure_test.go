@@ -1,0 +1,370 @@
+//go:build relaypressure
+
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/laiai/laiai-next/core/internal/ledger"
+	"github.com/laiai/laiai-next/core/internal/migrate"
+)
+
+func TestE02MixedFrameChecks(t *testing.T) {
+	frame := func(index int, label, stop string) string {
+		return fmt.Sprintf("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s-%d\"},\"finish_reason\":%q}]}\n\n", label, index, stop)
+	}
+	a, b, end := frame(1, "own", ""), frame(2, "own", "stop"), "data: [DONE]\n\n"
+	for i, sample := range []struct {
+		data, verdict string
+		prefix        int
+	}{
+		{a + b + end, "ok", 2},
+		{a + a + end, "mixed", 1},
+		{a + frame(2, "other", "stop") + end, "mixed", 1},
+		{a + frame(2, "other", "stop"), "mixed", 1},
+		{a + b, "incomplete", 2},
+		{a + b + end + end, "termination", 2},
+		{a + frame(2, "own", "") + end, "termination", 1},
+		{frame(1, "own", "stop") + b + end, "termination", 0},
+		{a + `data: {"error":{"code":"failed"}}` + "\n\n" + end, "invalid", 1},
+		{a + b + strings.TrimSpace(end), "incomplete", 2},
+	} {
+		verdict, prefix := checkMixedStream([]byte(sample.data), "own", 2)
+		if verdict != sample.verdict || prefix != sample.prefix {
+			t.Fatalf("sample %d, verdict=%s valid prefix=%d", i, verdict, prefix)
+		}
+	}
+}
+
+func checkMixedStream(raw []byte, label string, n int) (string, int) {
+	lines := bytes.Split(raw, []byte("\n\n"))
+	// Only events terminated by a blank line are delivered. Check even the
+	// available prefix of a failed stream for cross-tenant contamination.
+	for i, s := range lines[:len(lines)-1] {
+		if i == n {
+			if string(s) == "data: [DONE]" && len(lines) == n+2 && len(lines[n+1]) == 0 {
+				return "ok", i
+			}
+			return "termination", i
+		}
+		var frame struct {
+			Choices []struct {
+				Index  *int
+				Delta  struct{ Content string }
+				Finish string `json:"finish_reason"`
+			}
+			Error json.RawMessage
+		}
+		data, found := bytes.CutPrefix(s, []byte("data: "))
+		if !found || json.Unmarshal(data, &frame) != nil || frame.Error != nil || len(frame.Choices) != 1 {
+			return "invalid", i
+		}
+		ch := frame.Choices[0]
+		if ch.Index == nil || *ch.Index != 0 || ch.Delta.Content != fmt.Sprintf("%s-%d", label, i+1) {
+			return "mixed", i
+		}
+		if (i < n-1 && ch.Finish != "") || (i == n-1 && ch.Finish != "stop") {
+			return "termination", i
+		}
+	}
+	return "incomplete", len(lines) - 1
+}
+
+const mixedFrames = 500
+
+type mixedRound struct {
+	labels     [3]string
+	requestIDs [3]string
+	verified   [2]int
+	sends      [3]atomic.Int32
+	waiting    atomic.Int32
+	overlap    atomic.Bool
+	release    sync.Once
+	reached    chan struct{}
+	start      chan struct{}
+}
+
+func (r *mixedRound) unblock() {
+	r.release.Do(func() { close(r.start) })
+}
+
+func (r *mixedRound) serve(w http.ResponseWriter, q *http.Request) {
+	type turn struct{ Content string }
+	var input struct{ Turns, Messages []turn }
+	if q.Method != "POST" || json.NewDecoder(q.Body).Decode(&input) != nil {
+		w.WriteHeader(400)
+		return
+	}
+	if q.URL.Path == "/v1/chat/completions" && len(input.Messages) == 1 && input.Messages[0].Content == r.labels[2] {
+		r.sends[2].Add(1)
+		r.overlap.Store(r.waiting.Load() == 2)
+		r.unblock()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":"native","object":"chat.completion","model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`, r.labels[2])
+		return
+	}
+	if q.URL.Path == "/v1/generate" && len(input.Turns) == 1 {
+		for i, label := range r.labels[:2] {
+			if input.Turns[0].Content != label {
+				continue
+			}
+			if r.sends[i].Add(1) == 1 {
+				r.waiting.Add(1)
+				defer r.waiting.Add(-1)
+				r.reached <- struct{}{}
+			}
+			select {
+			case <-r.start:
+			case <-q.Context().Done():
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			for j := 1; j <= mixedFrames; j++ {
+				stop := ""
+				if j == mixedFrames {
+					stop = "stop"
+				}
+				fmt.Fprintf(w, "data: {\"result\":{\"text\":%q,\"stop\":%q}}\n\n", label, stop)
+				if j%25 == 0 {
+					w.(http.Flusher).Flush()
+				}
+			}
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+	}
+	w.WriteHeader(422)
+}
+
+func (r *mixedRound) request(client *http.Client, base, key string, lane int) string {
+	label, stream := r.labels[lane], lane != 2
+	body := textInput()
+	body["messages"] = []map[string]string{{"role": "user", "content": label}}
+	if stream {
+		body["stream"] = true
+	} else {
+		body["model"] = "test-model"
+	}
+	data, _ := json.Marshal(body)
+	req, err := http.NewRequest(http.MethodPost, base+"/v1/chat/completions", bytes.NewReader(data))
+	if err != nil {
+		return "request"
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+key)
+	res, err := client.Do(req)
+	if err != nil {
+		return "transport"
+	}
+	defer res.Body.Close()
+	r.requestIDs[lane] = res.Header.Get("X-Request-ID")
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if res.StatusCode != 200 {
+		return fmt.Sprintf("http-%d", res.StatusCode)
+	}
+	if stream {
+		if !strings.HasPrefix(res.Header.Get("Content-Type"), "text/event-stream") {
+			return "type"
+		}
+		verdict, verified := checkMixedStream(raw, label, mixedFrames)
+		r.verified[lane] = verified
+		if verdict == "ok" && err != nil {
+			return "read"
+		}
+		return verdict
+	}
+	if err != nil || len(raw) >= 1<<20 {
+		return "read"
+	}
+	var answer struct {
+		Choices []struct {
+			Message struct{ Content string }
+			Finish  string `json:"finish_reason"`
+		}
+		Error json.RawMessage
+	}
+	if json.Unmarshal(raw, &answer) != nil || answer.Error != nil || len(answer.Choices) != 1 ||
+		answer.Choices[0].Message.Content != label || answer.Choices[0].Finish != "stop" {
+		return "native"
+	}
+	return "ok"
+}
+
+// Place both streaming requests at the mock upstream before letting them
+// produce content. The native operation never waits at the upstream.
+func (r *mixedRound) run(client *http.Client, base string, keys [2]string) ([3]string, bool) {
+	var results [3]string
+	var wg sync.WaitGroup
+	for i := range 2 {
+		wg.Go(func() { results[i] = r.request(client, base, keys[i], i) })
+	}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	paired := true
+wait:
+	for range 2 {
+		select {
+		case <-r.reached:
+		case <-timer.C:
+			paired = false
+			break wait
+		}
+	}
+	results[2] = r.request(client, base, keys[0], 2)
+	r.unblock() // Also release the streams if the native operation failed before dispatch.
+	wg.Wait()
+	return results, paired && r.overlap.Load()
+}
+
+func TestE02MixedGateway(t *testing.T) {
+	if runtime.GOMAXPROCS(0) != 2 {
+		t.Fatal("use GOMAXPROCS=2 for this experiment")
+	}
+	rounds := 3
+	switch os.Getenv("LAIAI_E02_GATEWAY") {
+	case "full":
+		if strings.TrimSpace(os.Getenv("LAIAI_PG_TEST_DSN")) == "" {
+			t.Fatal("full gateway trial requires a disposable PostgreSQL test database")
+		}
+		rounds = 1000
+	case "", "smoke":
+	default:
+		t.Fatal("invalid trial mode")
+	}
+	priv := testAdapterSigningKey(t, true)
+	db := openIsolatedPGTestDB(t)
+	if _, err := migrate.Up(db, os.DirFS("../../../migrations")); err != nil {
+		t.Fatal(err)
+	}
+	mediaSQL(t, db, `INSERT INTO ext_settings(name,value) VALUES('email_verification_enabled','false') ON CONFLICT(name) DO UPDATE SET value=excluded.value`)
+	srv := mediaServer(t, db, "all")
+	var round atomic.Pointer[mixedRound]
+	var total atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		total.Add(1)
+		if r := round.Load(); r != nil {
+			r.serve(w, req)
+			return
+		}
+		w.WriteHeader(400)
+	}))
+	defer upstream.Close()
+	f := configureExtensionFixture(t, upstream.URL, priv, srv, db)
+	setupTwoChannels(t, srv, upstream.URL+"/v1", upstream.URL+"/v1")
+	id := f.publish(t, f.pkg(t, "1.0.0", "js", extensionScript, true), "")
+	f.switchVersion(t, id, "activate", 0, 200)
+	other := *f
+	key, org := seedUserWithCredit(t, srv, "mixed@example.com", "10")
+	other.apiKey, other.org = key, uint64(org)
+	other.switchVersion(t, id, "activate", 0, 200)
+	if other.org == f.org || total.Load() != 0 {
+		t.Fatal("invalid fixture")
+	}
+	gateway := httptest.NewServer(srv.engine)
+	defer gateway.Close()
+	client := gateway.Client()
+	client.Timeout = 8 * time.Second
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	defer client.CloseIdleConnections()
+	owners := make(map[string]uint64, 3*rounds)
+	var streams, native, paired, exact, verified int
+	for i := 1; i <= rounds; i++ {
+		r := &mixedRound{reached: make(chan struct{}, 2), start: make(chan struct{})}
+		for k := range r.labels {
+			r.labels[k] = fmt.Sprintf("r%dl%d", i, k)
+		}
+		round.Store(r)
+		results, overlap := r.run(client, gateway.URL, [2]string{f.apiKey, other.apiKey})
+		verified += r.verified[0] + r.verified[1]
+		if overlap {
+			paired++
+		}
+		for k, result := range results {
+			org := f.org
+			if k == 1 {
+				org = other.org
+			}
+			owners[r.requestIDs[k]] = org
+			if result == "ok" {
+				if k == 2 {
+					native++
+				} else {
+					streams++
+				}
+			}
+			if r.sends[k].Load() == 1 {
+				exact++
+			}
+			if result != "ok" || r.sends[k].Load() != 1 {
+				t.Logf("round=%d lane=%d verdict=%s sends=%d", i, k, result, r.sends[k].Load())
+			}
+		}
+		if i%100 == 0 {
+			t.Logf("completed %d rounds", i)
+		}
+	}
+	rl := srv.srv.relay
+	rl.Rec.Close()
+	m := rl.Metrics()
+	var recorded []struct {
+		RequestID string
+		OrgID     uint64
+	}
+	if err := db.Table("logs").Select("request_id,org_id").Find(&recorded).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, log := range recorded {
+		if log.RequestID == "" || log.OrgID == 0 || owners[log.RequestID] != log.OrgID {
+			t.Error("request ownership mismatch")
+			break
+		}
+		delete(owners, log.RequestID)
+	}
+	if len(owners) != 0 {
+		t.Errorf("unmatched client requests=%d", len(owners))
+	}
+	var n struct{ Holds, Active, Captures, Attempts, Logs, Successes, Mismatches int }
+	if err := db.Raw(`SELECT
+        (SELECT count(*) FROM ledger_holds) AS holds,
+        (SELECT count(*) FROM ledger_holds WHERE status=0) AS active,
+        (SELECT count(*) FROM ledger_journal WHERE kind='capture') AS captures,
+        (SELECT count(*) FROM invocation_attempts) AS attempts,
+        count(*) AS logs,
+        count(*) FILTER (WHERE l.status='success' AND l.status_code=200) AS successes,
+        count(*) FILTER (WHERE NOT EXISTS (
+            SELECT 1 FROM ledger_holds h JOIN ledger_accounts a ON h.account_id=a.id
+            JOIN ledger_journal c ON c.hold_id=h.id AND c.kind='capture' AND c.account_id=h.account_id
+            LEFT JOIN ledger_journal o ON o.idempotency_key='overage:'||h.id AND o.account_id=h.account_id
+                                      AND o.kind='debit' AND o.ref_type='usage_overage'
+            JOIN invocation_attempts i ON i.request_id=l.request_id AND i.org_id=l.org_id
+            WHERE h.idempotency_key='relay:'||l.request_id AND h.ref_type='usage'
+              AND h.ref_id=l.model AND h.status=1 AND a.org_id=l.org_id
+              AND -c.delta-coalesce(o.delta,0)=l.cost_usd AND i.status_code=200
+        )) AS mismatches FROM logs l`).Scan(&n).Error; err != nil {
+		t.Fatal(err)
+	}
+	drift, err := ledger.CheckDrift(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("rounds=%d paired=%d streams=%d complete_stream_frames=%d native=%d dispatches=%d exact=%d drift=%d counters=%+v", rounds, paired, streams, streams*mixedFrames, native, total.Load(), exact, len(drift), n)
+	t.Logf("validated frames on partial streams=%d", verified-streams*mixedFrames)
+	want := 3 * rounds
+	if paired != rounds || streams != 2*rounds || native != rounds || int(total.Load()) != want || exact != want || len(drift) != 0 ||
+		n.Active != 0 || n.Holds != want || n.Captures != want || n.Attempts != want || n.Logs != want || n.Successes != want || n.Mismatches != 0 ||
+		m["active"] != 0 || m["queued"] != 0 || m["dispatches_in_flight"] != int64(0) || m["attempt_drops"] != int64(0) || m["log_drops"] != int64(0) {
+		t.Fatal("mixed delivery or settlement incomplete")
+	}
+}

@@ -52,7 +52,7 @@ func installAdapterAndLeaseTables(t *testing.T, db *gorm.DB) {
 	}
 }
 
-func startExtensionFixture(t *testing.T, base string, worker bool) *extensionFixture {
+func testAdapterSigningKey(t *testing.T, worker bool) ed25519.PrivateKey {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -74,9 +74,20 @@ func startExtensionFixture(t *testing.T, base string, worker bool) *extensionFix
 		t.Setenv("LAIAI_ADAPTER_WORKER", path)
 		t.Setenv("LAIAI_ADAPTER_WORKER_SHA256", fmt.Sprintf("%x", sha256.Sum256(data)))
 	}
+	return priv
+}
+
+func startExtensionFixture(t *testing.T, base string, worker bool) *extensionFixture {
+	t.Helper()
+	priv := testAdapterSigningKey(t, worker)
 	s, db := setupRelayServer(t)
 	installAdapterAndLeaseTables(t, db)
-	if err = db.Exec("INSERT INTO ext_settings (name,value) VALUES ('advanced_custom_allow_private','true')").Error; err != nil {
+	return configureExtensionFixture(t, base, priv, s, db)
+}
+
+func configureExtensionFixture(t *testing.T, base string, priv ed25519.PrivateKey, s *gin999, db *gorm.DB) *extensionFixture {
+	t.Helper()
+	if err := db.Exec("INSERT INTO ext_settings (name,value) VALUES ('advanced_custom_allow_private','true')").Error; err != nil {
 		t.Fatal(err)
 	}
 	key, org := seedUserWithCredit(t, s, "fixture@example.com", "10")

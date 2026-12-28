@@ -29,6 +29,23 @@ python3 -I -B scripts/relay-conformance/adapters/paired.py "$OUT/paired.jsonl"
 
 `paired_streams` 比较相同的两条主流，`four_extra` 单列另外两条流。`interruptions` 的 `step=0` 表示未能打开，否则为首个失败的事件序号。`wall_over_budget` 记录整个调用超过 10 毫秒的数量，包括交换前后校验、调度及超时后的清理。原有 10 毫秒交换时限单独在宿主强制执行。该组不替代原双流测试或真实业务链。
 
+## 同一网关的签名流和普通对话
+
+仅在临时 PostgreSQL 测试库设置 `LAIAI_PG_TEST_DSN`，不要传入任何业务凭据。下列两步分别跑 3 轮和 1,000 轮。短测不能替代完整试验。
+
+```sh
+test -n "$LAIAI_PG_TEST_DSN"
+for mode in smoke full
+do
+  GOMAXPROCS=2 LAIAI_E02_GATEWAY="$mode" go test -tags=sonic,relaypressure -timeout=28m -count=1 -v \
+    -run '^TestE02Mixed(FrameChecks|Gateway)$' ./core/internal/server || exit $?
+done
+```
+
+在[混合流量测试](../../../core/internal/server/extension_pressure_test.go)中，用同一 HTTP 网关、两个组织、独立的签名脚本进程和本机模拟上游。每轮的两条流先到达模拟上游，再发一条内置驱动的普通 JSON 请求。当普通请求到达模拟上游时，两条流必须同时在途，此时释放事件。等待屏障只用于构造并发，不能把该实验解释为首帧速度对照。
+
+完整试验应有 1,000 个并发轮次、2,000 条各 500 帧的完整流与结束标记、1,000 份正确的普通回答以及 3,000 次唯一派发。核对事件次序、内容与终态、客户端请求与组织、尝试、日志、冻结、实扣及补差，并检查结算漂移、活动槽与记录丢弃。`complete_stream_frames` 只计完整流的帧，部分流单列，不伪装成零交付。每轮都保留，异常不中途替换。使用合成内容和回环入口，不覆盖真实云供应商、跨机网络或生产吞吐。
+
 ## 宿主逐帧开销
 
 ```sh
