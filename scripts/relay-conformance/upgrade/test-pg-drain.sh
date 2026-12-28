@@ -188,3 +188,99 @@ expect invalid
 db -c 'DROP VIEW channels'
 expect invalid
 echo "PASS $count PostgreSQL 16 legacy provider cases"
+
+# Exercise the legacy activity reader independently of the 0027 status set.
+probe=pg-activity
+count=0
+clear="tasks_clear=t holds_clear=t outbox_clear=t tables_clear=t migrator_clear=t"
+db <<'SQL'
+CREATE TABLE users(id bigint);
+CREATE TABLE usage_daily_stats(id bigint);
+CREATE TABLE invocations(id bigint);
+CREATE TABLE invocations_archive(id bigint);
+ALTER TABLE tasks DISABLE ROW LEVEL SECURITY;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO limited;
+TRUNCATE tasks, ledger_holds, notify_outbox;
+SQL
+expect
+db <<'SQL'
+INSERT INTO tasks VALUES ('succeeded'),('failed'),('cancelled');
+INSERT INTO ledger_holds VALUES (1),(2);
+INSERT INTO notify_outbox VALUES ('sent'),('dead');
+SQL
+expect
+check tasks "'queued'" tasks
+check tasks "'running'" tasks
+check tasks "'unconfirmed'" tasks
+check tasks NULL tasks
+check ledger_holds 0 holds
+check ledger_holds 3 holds
+check ledger_holds NULL holds
+check notify_outbox "'pending'" outbox
+check notify_outbox "'retrying'" outbox
+check notify_outbox NULL outbox
+expect
+
+# Hold a real transaction open until the second connection has sampled it.
+# A write is still invisible to the reader's snapshot at this point.
+with_transaction() {
+    statement=$1
+    table=$2
+    mode=$3
+    shift 3
+    mkfifo "$work/commands"
+    db <"$work/commands" > /dev/null &
+    writer=$!
+    exec 3>"$work/commands"
+    printf "%s\n" "BEGIN; SET LOCAL idle_in_transaction_session_timeout='12s'; $statement;" >&3
+    polls=0
+    while [ "$(db -c "SELECT EXISTS (SELECT FROM pg_locks
+                       WHERE pid <> pg_backend_pid() AND relation='public.$table'::regclass
+                       AND mode='$mode' AND granted)")" != t ]; do
+        polls=$((polls+1))
+        [ "$polls" -lt 80 ] || exit 1
+        sleep 0.05
+    done
+    expect "$@"
+    echo 'ROLLBACK;' >&3
+    exec 3>&-
+    wait "$writer"
+    rm "$work/commands"
+}
+with_transaction "SELECT 1 FROM tasks" tasks AccessShareLock
+with_transaction "INSERT INTO tasks VALUES ('running')" tasks RowExclusiveLock tables
+with_transaction "INSERT INTO ledger_holds VALUES (0)" ledger_holds RowExclusiveLock tables
+with_transaction "INSERT INTO notify_outbox VALUES ('pending')" notify_outbox RowExclusiveLock tables
+with_transaction "SELECT 1 FROM schema_migrations FOR UPDATE" schema_migrations RowShareLock tables
+with_transaction "SELECT 1 FROM invocations" invocations AccessShareLock tables
+with_transaction "SELECT pg_advisory_xact_lock(7829140001); SELECT 1 FROM tasks" tasks AccessShareLock migrator
+expect
+
+# The transaction can outlive its client and have no lock on the sampled tables.
+db <<'SQL'
+BEGIN;
+INSERT INTO task_deliveries VALUES ('pending');
+PREPARE TRANSACTION 'legacy-other-work';
+SQL
+expect invalid
+db -c "ROLLBACK PREPARED 'legacy-other-work'"
+expect
+db -c 'ALTER TABLE tasks ENABLE ROW LEVEL SECURITY'
+reader=limited
+expect invalid
+reader=sample
+db -c "INSERT INTO schema_migrations VALUES ('0012_fixture')"
+expect invalid
+db <<'SQL'
+DELETE FROM schema_migrations WHERE version='0012_fixture';
+ALTER TABLE notify_outbox RENAME TO old_outbox;
+CREATE VIEW notify_outbox AS SELECT * FROM old_outbox;
+SQL
+expect invalid
+db <<'SQL'
+DROP VIEW notify_outbox;
+CREATE TABLE partitioned_outbox(status text) PARTITION BY LIST (status);
+CREATE TABLE notify_outbox PARTITION OF partitioned_outbox DEFAULT;
+SQL
+expect invalid
+echo "PASS $count PostgreSQL 16 legacy activity cases"
