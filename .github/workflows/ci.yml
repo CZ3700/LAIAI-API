@@ -7,7 +7,8 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    # Review each dependent relay change against the stage it builds on.
+    branches: [main, 'codex/relay-*']
   workflow_dispatch:
     inputs:
       full_race:
