@@ -292,7 +292,25 @@ func (s *Service) claimSubmission(ctx context.Context, in SubmitInput, p mediaPo
 	}
 }
 func ownedReservation(tx *gorm.DB, r *taskRun) *gorm.DB {
-	return tx.Model(&taskRun{}).Where("task_id=? AND phase=? AND lease_owner=? AND lease_epoch=? AND lease_until>clock_timestamp()", r.TaskID, phaseReserved, r.LeaseOwner, r.LeaseEpoch)
+	return lockReservation(tx, r, false)
+}
+
+// A late admission must not reserve a rate-limit window or attach a task.
+// Cleanup of a detached reservation only needs a live owner, even if the
+// binding deadline has already elapsed.
+func activeReservation(tx *gorm.DB, r *taskRun) *gorm.DB {
+	return lockReservation(tx, r, true)
+}
+
+func lockReservation(tx *gorm.DB, r *taskRun, requireBindWindow bool) *gorm.DB {
+	return tx.Model(&taskRun{}).Where(`task_id=(
+        WITH held AS MATERIALIZED (
+            SELECT task_id,lease_until,bind_deadline FROM task_runs
+            WHERE task_id=? AND phase=? AND lease_owner=? AND lease_epoch=?
+            FOR UPDATE
+        ) SELECT task_id FROM held WHERE lease_until>clock_timestamp()
+          AND (NOT ? OR bind_deadline>clock_timestamp())
+    )`, r.TaskID, phaseReserved, r.LeaseOwner, r.LeaseEpoch, requireBindWindow)
 }
 func (s *Service) abandonReservation(r *taskRun) {
 	if r == nil {
@@ -351,7 +369,7 @@ func (s *Service) attachReservation(tx *gorm.DB, t *Task) error {
 	if err := requireChange(tx.Exec("UPDATE tasks SET workflow_version=2 WHERE id=? AND workflow_version=1", t.ID)); err != nil {
 		return err
 	}
-	return requireChange(ownedReservation(tx, t.run).Where("admitted AND bind_deadline>clock_timestamp()").Updates(map[string]any{
+	return requireChange(activeReservation(tx, t.run).Where("admitted").Updates(map[string]any{
 		"callback_enc":    t.run.CallbackEnc,
 		"cascade_bucket":  t.run.CascadeBucket,
 		"origin_provider": t.Provider,
@@ -372,20 +390,25 @@ func lockRun(tx *gorm.DB, t *Task, owner bool) (*taskRun, error) {
 		return nil, errStaleRun
 	}
 	var r taskRun
-	q := tx.Clauses(lock).Where("task_id=? AND revision=? AND stage=? AND phase<>?", t.TaskID, t.Revision, t.Stage, phaseTerminal)
-	if !t.expiry {
-		// A callback may still bind after an unbound candidate was read, but
-		// no observer can advance a task past its absolute total deadline.
-		q = q.Where("deadline>clock_timestamp()")
-	}
+	// First take the run lock in the same order as the parent lock above.
+	// PostgreSQL may check a timestamp before waiting for FOR UPDATE even
+	// when the blocking transaction doesn't change the row.
+	held := tx.Model(&taskRun{}).Clauses(lock).Where("task_id=? AND revision=? AND stage=? AND phase<>?", t.TaskID, t.Revision, t.Stage, phaseTerminal)
 	if owner {
-		if t.Phase == phaseReserved {
-			q = q.Where("bind_deadline>clock_timestamp()")
-		}
 		if t.run == nil || t.run.LeaseOwner == "" {
 			return nil, errStaleRun
 		}
-		q = q.Where("lease_owner=? AND lease_epoch=? AND lease_until>clock_timestamp()", t.run.LeaseOwner, t.run.LeaseEpoch)
+		held = held.Where("lease_owner=? AND lease_epoch=?", t.run.LeaseOwner, t.run.LeaseEpoch)
+	}
+	q := tx.Table("(WITH held AS MATERIALIZED (?) SELECT * FROM held) AS task_runs", held)
+	if !t.expiry {
+		q = q.Where("deadline>clock_timestamp()")
+	}
+	if owner {
+		q = q.Where("lease_until>clock_timestamp()")
+		if t.Phase == phaseReserved {
+			q = q.Where("bind_deadline>clock_timestamp()")
+		}
 	}
 	if err := q.Take(&r).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
