@@ -77,6 +77,19 @@ def compare(baseline, rendered, roles, supplied):
     require(baseline == rendered, "kernel override changed an unrelated deployment setting")
 
 
+def migration_mode(compose, roles, expected):
+    """All application processes must use the same entrypoint policy."""
+    targets = {"core", "core-admin", "core-worker"} if roles else {"core"}
+    services = compose["services"]
+    require(targets.issubset(services), "missing application role")
+    for name, service in services.items():
+        env = service.get("environment") or {}
+        if name in targets:
+            require(env.get("LAIAI_MIGRATION_MODE") == expected, f"{name} dropped migration policy")
+        else:
+            require("LAIAI_MIGRATION_MODE" not in env, f"migration policy leaked to {name}")
+
+
 def fixture(digest):
     """Return just the new settings from a synthetic split-role expansion."""
     require(re.fullmatch("[a-f0-9]{64}", digest), "invalid worker digest")
@@ -99,10 +112,19 @@ def main():
         (folder / "empty.env").touch()
         for roles in (False, True):
             normal = expand(folder, roles, False, {})
+            migration_mode(normal, roles, "auto")
             require(expand(folder, roles, False, VALUES) == normal, "implicit kernel configuration")
             for supplied in ({}, VALUES):
                 compare(normal, expand(folder, roles, True, supplied), roles, supplied)
-    print("Checked worker recipe and 8 offline Compose expansions")
+            # Explicit empty and unknown values must reach the entrypoint,
+            # which rejects them without ever starting the migrator.
+            for mode in ("verify", "auto", "", "verfy"):
+                override = {"LAIAI_MIGRATION_MODE": mode}
+                plain = expand(folder, roles, False, override)
+                migration_mode(plain, roles, mode)
+                rendered = expand(folder, roles, True, {**VALUES, **override})
+                compare(plain, rendered, roles, VALUES)
+    print("Checked worker recipe and 24 offline Compose expansions")
 
 
 if __name__ == "__main__":
