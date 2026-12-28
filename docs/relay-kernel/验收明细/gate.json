@@ -1,0 +1,712 @@
+{
+  "passed": true,
+  "cases": [
+    {
+      "item": "G1",
+      "package": "relay",
+      "test": "TestLongStreamMaxDurationCutoff",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "relay",
+      "test": "TestSSEHeartbeatAndClientDisconnectEarlyAbort",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "relay",
+      "test": "TestParseRealtimeDone",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "relay",
+      "test": "TestRerankUpstreamURLCohere",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "relay",
+      "test": "TestAffinityPickBYOKAndEviction",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestArkVideoFullModesDraftPinningAndCallbackFlow",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestMultiVendorCallbackParityAndGuards",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestEmbeddingsAzureDialect",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestCascadeSuperResolutionLifecycleAndRefund",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestRealtimeSubprotocolAuth",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestRealtimeUpstreamClose",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestResponsesInboundNonStream",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestResponsesInboundIngressConversion",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestResponsesInboundMultimodal",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestResponsesInboundToolCall",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestResponsesInboundStream",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestResponsesInboundStreamToolCall",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestResponsesInboundStatelessBoundary",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestResponsesInboundErrorEnvelope",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestResponsesInboundStreamTruncated",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestResponsesInboundLengthStatus",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestResponsesInboundParallelToolCalls",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestResponsesInboundItemReferenceRejected",
+      "state": "pass"
+    },
+    {
+      "item": "G1",
+      "package": "server",
+      "test": "TestResponsesInboundUsageMissingFallback",
+      "state": "pass"
+    },
+    {
+      "item": "P01",
+      "package": "server",
+      "test": "TestP01CapabilityIntersection",
+      "state": "pass"
+    },
+    {
+      "item": "P01",
+      "package": "server",
+      "test": "TestP01HiddenTarget",
+      "state": "pass"
+    },
+    {
+      "item": "P02",
+      "package": "server",
+      "test": "TestP02SanitizeIngress",
+      "state": "pass"
+    },
+    {
+      "item": "P02",
+      "package": "server",
+      "test": "TestP02AttemptIsolation",
+      "state": "pass"
+    },
+    {
+      "item": "P02",
+      "package": "server",
+      "test": "TestP02BodyLimit",
+      "state": "pass"
+    },
+    {
+      "item": "P03",
+      "package": "server",
+      "test": "TestP03NoSilentManagedTool",
+      "state": "pass"
+    },
+    {
+      "item": "P03",
+      "package": "server",
+      "test": "TestP03NativeJSON",
+      "state": "pass"
+    },
+    {
+      "item": "P03",
+      "package": "server",
+      "test": "TestP03NativeSSE",
+      "state": "pass"
+    },
+    {
+      "item": "P04",
+      "package": "server",
+      "test": "TestP04CrossNodeContinuation",
+      "state": "pass"
+    },
+    {
+      "item": "P04",
+      "package": "server",
+      "test": "TestP04BindingIsolation",
+      "state": "pass"
+    },
+    {
+      "item": "P04",
+      "package": "server",
+      "test": "TestP04BackgroundLookup",
+      "state": "pass"
+    },
+    {
+      "item": "P05",
+      "package": "server",
+      "test": "TestP05CompactEndpoint",
+      "state": "pass"
+    },
+    {
+      "item": "P05",
+      "package": "server",
+      "test": "TestP05AutoCompaction",
+      "state": "pass"
+    },
+    {
+      "item": "P06",
+      "package": "server",
+      "test": "TestP06WSOrdering",
+      "state": "pass"
+    },
+    {
+      "item": "P06",
+      "package": "server",
+      "test": "TestP06WSPrewarm",
+      "state": "pass"
+    },
+    {
+      "item": "P06",
+      "package": "server",
+      "test": "TestP06WSClose",
+      "state": "pass"
+    },
+    {
+      "item": "P07",
+      "package": "server",
+      "test": "TestP07ToolInterleave",
+      "state": "pass"
+    },
+    {
+      "item": "P07",
+      "package": "server",
+      "test": "TestP07StrictSchema",
+      "state": "pass"
+    },
+    {
+      "item": "P07",
+      "package": "server",
+      "test": "TestP07MultimodalBlocks",
+      "state": "pass"
+    },
+    {
+      "item": "P08",
+      "package": "server",
+      "test": "TestP08MessagesRoundTrip",
+      "state": "pass"
+    },
+    {
+      "item": "P08",
+      "package": "server",
+      "test": "TestP08CountTokens",
+      "state": "pass"
+    },
+    {
+      "item": "P08",
+      "package": "server",
+      "test": "TestP08MessagesInterrupted",
+      "state": "pass"
+    },
+    {
+      "item": "P09",
+      "package": "server",
+      "test": "TestP09GenerateContent",
+      "state": "pass"
+    },
+    {
+      "item": "P09",
+      "package": "server",
+      "test": "TestP09Interactions",
+      "state": "pass"
+    },
+    {
+      "item": "P09",
+      "package": "server",
+      "test": "TestP09SharedInflight",
+      "state": "pass"
+    },
+    {
+      "item": "P10",
+      "package": "server",
+      "test": "TestP10CacheBoundaries",
+      "state": "pass"
+    },
+    {
+      "item": "P10",
+      "package": "server",
+      "test": "TestP10AliasWindow",
+      "state": "pass"
+    },
+    {
+      "item": "P11",
+      "package": "server",
+      "test": "TestP11Azure",
+      "state": "pass"
+    },
+    {
+      "item": "P11",
+      "package": "server",
+      "test": "TestP11Ark",
+      "state": "pass"
+    },
+    {
+      "item": "P11",
+      "package": "server",
+      "test": "TestP11Vertex",
+      "state": "pass"
+    },
+    {
+      "item": "P11",
+      "package": "server",
+      "test": "TestP11Bedrock",
+      "state": "pass"
+    },
+    {
+      "item": "P12",
+      "package": "server",
+      "test": "TestP12TerminalMatrix",
+      "state": "pass"
+    },
+    {
+      "item": "P12",
+      "package": "server",
+      "test": "TestP12ErrorEnvelope",
+      "state": "pass"
+    },
+    {
+      "item": "P12",
+      "package": "server",
+      "test": "TestP12ContentDisabled",
+      "state": "pass"
+    },
+    {
+      "item": "P13",
+      "package": "server",
+      "test": "TestP13CodexReplay",
+      "state": "pass"
+    },
+    {
+      "item": "P13",
+      "package": "server",
+      "test": "TestP13ClaudeCodeReplay",
+      "state": "pass"
+    },
+    {
+      "item": "P13",
+      "package": "server",
+      "test": "TestP13SDKReplay",
+      "state": "pass"
+    },
+    {
+      "item": "R01",
+      "package": "server",
+      "test": "TestR01ConfigReadOnly",
+      "state": "pass"
+    },
+    {
+      "item": "R01",
+      "package": "server",
+      "test": "TestR01SnapshotSwap",
+      "state": "pass"
+    },
+    {
+      "item": "R02",
+      "package": "forward",
+      "test": "TestR02AliasPathParity",
+      "state": "pass"
+    },
+    {
+      "item": "R02",
+      "package": "relay",
+      "test": "TestR02StableMapping",
+      "state": "pass"
+    },
+    {
+      "item": "R03",
+      "package": "server",
+      "test": "TestR03AccessMatrix",
+      "state": "pass"
+    },
+    {
+      "item": "R03",
+      "package": "relay",
+      "test": "TestR03TargetIdentity",
+      "state": "pass"
+    },
+    {
+      "item": "R04",
+      "package": "relay",
+      "test": "TestR04TierCursor",
+      "state": "pass"
+    },
+    {
+      "item": "R05",
+      "package": "relay",
+      "test": "TestR05TerminalMatrix",
+      "state": "pass"
+    },
+    {
+      "item": "R05",
+      "package": "relay",
+      "test": "TestR05CommitBoundary",
+      "state": "pass"
+    },
+    {
+      "item": "R06",
+      "package": "relay",
+      "test": "TestR06ReplaySafety",
+      "state": "pass"
+    },
+    {
+      "item": "R06",
+      "package": "relay",
+      "test": "TestR06GlobalBudget",
+      "state": "pass"
+    },
+    {
+      "item": "R06",
+      "package": "relay",
+      "test": "TestR06DelayedError",
+      "state": "pass"
+    },
+    {
+      "item": "R07",
+      "package": "relay",
+      "test": "TestR07HeaderThenStall",
+      "state": "pass"
+    },
+    {
+      "item": "R07",
+      "package": "relay",
+      "test": "TestR07SlowConsumerIsolation",
+      "state": "pass"
+    },
+    {
+      "item": "R08",
+      "package": "relay",
+      "test": "TestR08SingleProbeAcrossNodes",
+      "state": "pass"
+    },
+    {
+      "item": "R08",
+      "package": "server",
+      "test": "TestR08ResetCAS",
+      "state": "pass"
+    },
+    {
+      "item": "R09",
+      "package": "server",
+      "test": "TestR09LeaseLifetime",
+      "state": "pass"
+    },
+    {
+      "item": "R09",
+      "package": "relay",
+      "test": "TestR09PoolIsolation",
+      "state": "pass"
+    },
+    {
+      "item": "R10",
+      "package": "relay",
+      "test": "TestR10AdmissionWindows",
+      "state": "pass"
+    },
+    {
+      "item": "R10",
+      "package": "relay",
+      "test": "TestR10RedisDegraded",
+      "state": "pass"
+    },
+    {
+      "item": "R11",
+      "package": "relay",
+      "test": "TestR11StrictVsSoft",
+      "state": "pass"
+    },
+    {
+      "item": "R11",
+      "package": "relay",
+      "test": "TestR11CrossNodeEviction",
+      "state": "pass"
+    },
+    {
+      "item": "R12",
+      "package": "relay",
+      "test": "TestR12InvalidateWhileLoading",
+      "state": "pass"
+    },
+    {
+      "item": "R12",
+      "package": "server",
+      "test": "TestR12MissedEvent",
+      "state": "pass"
+    },
+    {
+      "item": "R13",
+      "package": "relay",
+      "test": "TestR13NoFalseFastRoute",
+      "state": "pass"
+    },
+    {
+      "item": "R13",
+      "package": "relay",
+      "test": "TestR13ThroughputAndStability",
+      "state": "pass"
+    },
+    {
+      "item": "R14",
+      "package": "server",
+      "test": "TestR14ReplayMatrix",
+      "state": "pass"
+    },
+    {
+      "item": "M01",
+      "package": "server",
+      "test": "TestM01Admission",
+      "state": "pass"
+    },
+    {
+      "item": "M02",
+      "package": "server",
+      "test": "TestM02Submission",
+      "state": "pass"
+    },
+    {
+      "item": "M03",
+      "package": "server",
+      "test": "TestM03Leases",
+      "state": "pass"
+    },
+    {
+      "item": "M04",
+      "package": "server",
+      "test": "TestM04Transitions",
+      "state": "pass"
+    },
+    {
+      "item": "M05",
+      "package": "server",
+      "test": "TestM05Delivery",
+      "state": "pass"
+    },
+    {
+      "item": "M06",
+      "package": "server",
+      "test": "TestM06Artifacts",
+      "state": "pass"
+    },
+    {
+      "item": "M07",
+      "package": "server",
+      "test": "TestM07AssetLifecycle",
+      "state": "pass"
+    },
+    {
+      "item": "M08",
+      "package": "server",
+      "test": "TestM08Cascade",
+      "state": "pass"
+    },
+    {
+      "item": "M09",
+      "package": "server",
+      "test": "TestM09Actions",
+      "state": "pass"
+    },
+    {
+      "item": "M10",
+      "package": "server",
+      "test": "TestM10Native",
+      "state": "pass"
+    },
+    {
+      "item": "M10",
+      "package": "task",
+      "test": "TestM10Duration",
+      "state": "pass"
+    },
+    {
+      "item": "M11",
+      "package": "relay",
+      "test": "TestM11Images",
+      "state": "pass"
+    },
+    {
+      "item": "M12",
+      "package": "relay",
+      "test": "TestM12Audio",
+      "state": "pass"
+    },
+    {
+      "item": "M13",
+      "package": "relay",
+      "test": "TestM13Realtime",
+      "state": "pass"
+    },
+    {
+      "item": "M14",
+      "package": "relay",
+      "test": "TestM14Retrieval",
+      "state": "pass"
+    },
+    {
+      "item": "E01",
+      "package": "relay",
+      "test": "TestE01Registry",
+      "state": "pass"
+    },
+    {
+      "item": "E02",
+      "package": "server",
+      "test": "TestE02AdapterBoundary",
+      "state": "pass"
+    },
+    {
+      "item": "E03",
+      "package": "server",
+      "test": "TestE03VersionPin",
+      "state": "pass"
+    },
+    {
+      "item": "E04",
+      "package": "relay",
+      "test": "TestE04Rotation",
+      "state": "pass"
+    },
+    {
+      "item": "E05",
+      "package": "server",
+      "test": "TestE05Inventory",
+      "state": "pass"
+    },
+    {
+      "item": "E06",
+      "package": "server",
+      "test": "TestE06AttemptTrace",
+      "state": "pass"
+    },
+    {
+      "item": "E07",
+      "package": "relay",
+      "test": "TestE07Phases",
+      "state": "pass"
+    },
+    {
+      "item": "E08",
+      "package": "server",
+      "test": "TestE08CaptureOff",
+      "state": "pass"
+    },
+    {
+      "item": "E09",
+      "package": "server",
+      "test": "TestE09Drain",
+      "state": "pass"
+    },
+    {
+      "item": "E10",
+      "package": "relay",
+      "test": "TestE10ByteParity",
+      "state": "pass"
+    }
+  ],
+  "counts": {
+    "packages": {
+      "start": 4,
+      "pass": 4
+    },
+    "top": {
+      "run": 115,
+      "pass": 115,
+      "pause": 1,
+      "cont": 1
+    },
+    "child": {
+      "run": 424,
+      "pass": 424
+    }
+  },
+  "failures": [],
+  "packages_without_failed_test": [],
+  "signals": {},
+  "race_frames": {},
+  "exit": 0,
+  "caddy": true,
+  "scope": "full",
+  "inventory_sha256": "61783191863b4ed5d25456caecac6005ee7bbd1d92ca507edf42e9d8d383c33d",
+  "time": "2026-12-28T05:11:38.329726+00:00",
+  "race": false,
+  "go": "go version go1.26.10 darwin/arm64",
+  "revision": "6b31a0841fb5588a57294c9087f393bfa07a8b9c",
+  "dirty": false
+}
