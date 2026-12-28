@@ -8,11 +8,12 @@ import (
 	"time"
 
 	"github.com/glebarez/sqlite"
+	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
-// Every taskRun database field must be projected, including future fields.
+// Every Task and taskRun database field must be projected, including future fields.
 // Distinct values catch swaps between otherwise compatible scan targets.
 func TestM03ClaimProjection(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Discard})
@@ -62,8 +63,47 @@ func TestM03ClaimProjection(t *testing.T) {
 	schema := slices.Clone(reference.Statement.Schema.DBNames)
 	slices.Sort(schema)
 
+	if err := db.Exec(`CREATE TABLE tasks (
+		id INTEGER PRIMARY KEY, workflow_version INTEGER DEFAULT 2, task_id TEXT UNIQUE, org_id INTEGER,
+		user_id INTEGER, api_key_id INTEGER, model TEXT, upstream_model TEXT, modality TEXT, action TEXT,
+		channel_id INTEGER, provider TEXT, status TEXT, progress INTEGER, fail_reason TEXT,
+		upstream_task_id TEXT, result_url TEXT, result_ref TEXT, hold_id INTEGER, credential_id INTEGER,
+		est_tokens INTEGER, actual_tokens INTEGER, cost_usd TEXT, upstream_cost_ratio TEXT,
+		price_out_usd_per_1m TEXT, price_per_call_usd TEXT, hold_amount_usd TEXT, group_ratio TEXT,
+		submitted_at DATETIME, started_at DATETIME, finished_at DATETIME, updated_at DATETIME,
+		forward_rule_eid TEXT, billing_rule_pid TEXT, features_json TEXT, request_meta_json TEXT,
+		time_multiplier TEXT, billing_detail TEXT, poll_attempts INTEGER, group_name TEXT, channel_config_id INTEGER
+	)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	user := uint64(105)
+	input := []Task{
+		{ID: 101, TaskID: "one", OrgID: 102, UserID: &user, APIKeyID: 103, Model: "local", UpstreamModel: "mapped",
+			Modality: "video", Action: "generate", ChannelID: 104, Provider: "cloud", Status: StatusRunning,
+			Progress: 31, FailReason: "earlier", UpstreamTaskID: "remote", ResultURL: "result", ResultRef: "internal",
+			HoldID: 106, CredentialID: 107, EstTokens: 108, ActualTokens: 109, CostUSD: decimal.New(12345678, -8),
+			UpstreamCostRatio: decimal.New(113, -2), PriceOutUSDPer1M: decimal.New(119, -1), PricePerCallUSD: decimal.New(127, -4),
+			HoldAmountUSD: decimal.New(131, -5), GroupRatio: decimal.New(97, -2), SubmittedAt: start, StartedAt: &until,
+			FinishedAt: &retained, UpdatedAt: start.Add(3 * time.Hour), ForwardRuleEID: "rule", BillingRulePID: "price",
+			FeaturesJSON: `{"type":"test"}`, RequestMetaJSON: `{"path":"source"}`, TimeMultiplier: decimal.New(53, -1),
+			BillingDetail: "detail", PollAttempts: 7, GroupName: "group", ChannelConfigID: 110},
+		{ID: 201, TaskID: "two", Status: StatusQueued, SubmittedAt: start, UpdatedAt: until},
+	}
+	if err := db.Create(&input).Error; err != nil {
+		t.Fatal(err)
+	}
+	var parents []Task
+	tasks := db.Order("task_id").Find(&parents)
+	if tasks.Error != nil || len(parents) != len(in) {
+		t.Fatalf("task reference read: %v", tasks.Error)
+	}
+	taskSchema := slices.Clone(tasks.Statement.Schema.DBNames)
+	slices.Sort(taskSchema)
+
+	const columns = claimedRunColumns + ", " + claimedTaskColumns
+	const from = " FROM task_runs r JOIN tasks picked ON picked.task_id=r.task_id ORDER BY r.task_id"
 	t.Run("all_fields", func(t *testing.T) {
-		rows, err := db.Raw("SELECT " + claimedRunColumns + " FROM task_runs r ORDER BY task_id").Rows()
+		rows, err := db.Raw("SELECT " + columns + from).Rows()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -72,32 +112,55 @@ func TestM03ClaimProjection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if len(cols) != len(schema)+len(taskSchema) {
+			t.Fatalf("projected %d columns, want %d + %d", len(cols), len(schema), len(taskSchema))
+		}
 		cols = slices.Clone(cols)
-		slices.Sort(cols)
-		if !slices.Equal(schema, cols) {
-			t.Fatalf("projection %v differs from model %v", cols, schema)
+		runCols, taskCols := cols[:len(schema)], cols[len(schema):]
+		slices.Sort(runCols)
+		slices.Sort(taskCols)
+		if !slices.Equal(schema, runCols) || !slices.Equal(taskSchema, taskCols) {
+			t.Fatalf("model and projection differ: runs=%v tasks=%v", runCols, taskCols)
 		}
-		ids, claims, err := readClaimedRuns(rows, len(in))
-		if err != nil || len(ids) != len(want) || len(claims) != len(want) {
-			t.Fatalf("ids=%d claims=%d err=%v", len(ids), len(claims), err)
+		got, err := readClaimedTasks(rows, len(in))
+		if err != nil || len(got) != len(want) {
+			t.Fatalf("claims=%d err=%v", len(got), err)
 		}
-		for i, id := range ids {
-			if id != want[i].TaskID || !reflect.DeepEqual(claims[id], &want[i]) {
-				t.Fatalf("claimed row %d differs from reference", i)
+		for i := range got {
+			if got[i].TaskID != want[i].TaskID || !reflect.DeepEqual(got[i].run, &want[i]) {
+				t.Fatalf("claimed run %d differs from reference", i)
+			}
+			parents[i].attachRun(&want[i])
+			parents[i].owned = true
+			if got[i].NextPollMS < 1000 {
+				t.Fatalf("missing poll hints in task %d", i)
+			}
+			// This derived delay is relative to the time of attachment.
+			parents[i].NextPollMS = got[i].NextPollMS
+			if !reflect.DeepEqual(got[i], parents[i]) {
+				t.Fatalf("claimed task %d differs from reference", i)
 			}
 		}
 	})
-	t.Run("rejected_row", func(t *testing.T) {
-		// The second row cannot decode. The earlier row must not escape.
-		projection := strings.Replace(claimedRunColumns, "r.revision", "CASE WHEN r.task_id='two' THEN -1 ELSE r.revision END", 1)
-		rows, err := db.Raw("SELECT " + projection + " FROM task_runs r ORDER BY task_id").Rows()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer rows.Close()
-		ids, claims, err := readClaimedRuns(rows, len(in))
-		if err == nil || ids != nil || claims != nil {
-			t.Fatalf("incomplete batch exposed, ids=%d claims=%d error=%t", len(ids), len(claims), err != nil)
-		}
-	})
+
+	// No row may escape if the second row fails to decode or has the wrong parent.
+	for _, tc := range []struct{ name, column, invalid string }{
+		{"rejected_row", "r.revision", "-1"},
+		{"rejected_parent", "picked.id", "-1"},
+		{"wrong_task", "picked.task_id", "'one'"},
+		{"wrong_version", "picked.workflow_version", "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expr := "CASE WHEN r.task_id='two' THEN " + tc.invalid + " ELSE " + tc.column + " END"
+			projection := strings.Replace(columns, tc.column, expr, 1)
+			rows, err := db.Raw("SELECT " + projection + from).Rows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			if batch, err := readClaimedTasks(rows, len(in)); err == nil || batch != nil {
+				t.Fatalf("incomplete batch exposed, tasks=%d error=%t", len(batch), err != nil)
+			}
+		})
+	}
 }
