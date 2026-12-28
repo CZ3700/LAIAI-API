@@ -77,7 +77,9 @@ func TestR14PGReserveUsageBoundary(t *testing.T) {
 	}{
 		{"usage", "0.00000001", 1},
 		{"usage", "0.123456785", 2},
-		{"realtime", "0.125", 2},
+		{"realtime", "0.125", 1},
+		{"realtime", "0.00000001", 1},
+		{"realtime", "0.123456785", 2},
 		{"response", "0.125", 2},
 	} {
 		t.Run(tc.ref+"-"+tc.amount, func(t *testing.T) {
@@ -101,6 +103,14 @@ func TestR14PGReserveUsageBoundary(t *testing.T) {
 			}
 			if n := rec.n.Load(); n != tc.statements {
 				t.Errorf("got %d statements, want %d", n, tc.statements)
+			}
+			var saved ledger.Hold
+			if err := f.db.First(&saved, h.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if saved.AccountID != f.account || saved.IdempotencyKey != t.Name() || saved.RefType != tc.ref ||
+				saved.RefID != "boundary" || saved.Status != ledger.HoldActive || !saved.Amount.Equal(amt.Round(8)) {
+				t.Fatal("persisted reservation does not match the request")
 			}
 			_, held, err := ledger.OrgBalances(f.db, 1001, ledger.AccountUserCredit)
 			if err != nil || !held.Equal(amt.Round(8)) {
