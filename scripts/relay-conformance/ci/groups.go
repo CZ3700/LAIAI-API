@@ -12,7 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -174,23 +176,87 @@ func runGroup(bin, cwd string, tests []string) (int, error) {
 	if err := cmd.Start(); err != nil {
 		return 0, err
 	}
-	n, checkErr := receipts(pipe, tests, os.Stdout)
+	n, checkErr := receipts(pipe, tests, os.Stdout, cwd)
 	// Let the test finish even if a failed subtest caused an early return.
 	_, _ = io.Copy(io.Discard, pipe)
 	return n, errors.Join(checkErr, cmd.Wait())
 }
 
+// test2json includes client inputs in subtest labels and assertion bodies.
+// Only retain locations in regular test files next to the test process.
+var assertionLine = regexp.MustCompile(`^[ \t]*([a-zA-Z0-9_]+_test\.go):([1-9][0-9]{0,6}):`)
+
+const pollCase = "TestM03Leases/1000_without_wakeups"
+
+var pollSample = regexp.MustCompile(`^[ \t]*media_m03_test\.go:[1-9][0-9]{0,6}: POLL_SAMPLE p95_ns=([1-9][0-9]{0,10}) max_ns=([1-9][0-9]{0,10})\n?$`)
+
+type testProgress struct {
+	child        int
+	sites        []string
+	pollSamples  int
+	p95, maximum int64
+}
+
+// Only the fixed 1000-task fixture emits this measurement. Rebuild the
+// summary from bounded integers. The testing log itself stays private.
+func (p *testProgress) poll(action, output string, summary io.Writer) error {
+	switch action {
+	case "output":
+		if match := pollSample.FindStringSubmatch(output); match != nil {
+			p.pollSamples++
+			p.p95, _ = strconv.ParseInt(match[1], 10, 64)
+			p.maximum, _ = strconv.ParseInt(match[2], 10, 64)
+		}
+	case "pass", "fail":
+		if p.pollSamples == 1 && p.p95 <= p.maximum {
+			_, err := fmt.Fprintf(summary, "m03-poll tasks=1000 slots=16 p95_ns=%d max_ns=%d\n", p.p95, p.maximum)
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *testProgress) observe(cwd, output string) {
+	if len(p.sites) == 8 {
+		return
+	}
+	m := assertionLine.FindStringSubmatch(output)
+	if m == nil {
+		return
+	}
+	site := m[1] + ":" + m[2]
+	if slices.Contains(p.sites, site) {
+		return
+	}
+	if f, err := os.Lstat(filepath.Join(cwd, m[1])); err == nil && f.Mode().IsRegular() {
+		p.sites = append(p.sites, site)
+	}
+}
+
+func (p *testProgress) failure(name string) error {
+	if p == nil {
+		return fmt.Errorf("server test failed: %s", name)
+	}
+	sites := "-"
+	if len(p.sites) != 0 {
+		sites = strings.Join(p.sites, ",")
+	}
+	return fmt.Errorf("server test failed: %s child=%d sites=%s", name, p.child, sites)
+}
+
 // Never print raw test output. Require exactly one start and one final verdict
 // per inventoried top-level name as well as a successful package exit.
-func receipts(stream io.Reader, tests []string, summary io.Writer) (int, error) {
+func receipts(stream io.Reader, tests []string, summary io.Writer, cwd string) (int, error) {
 	state := make(map[string]string, len(tests))
 	for _, name := range tests {
 		state[name] = "pending"
 	}
+	active := make(map[string]*testProgress)
+	children := make(map[string]int)
 	decoder := json.NewDecoder(stream)
 	done := false
 	for {
-		var event struct{ Action, Test string }
+		var event struct{ Action, Test, Output string }
 		err := decoder.Decode(&event)
 		if err == io.EOF {
 			break
@@ -199,9 +265,28 @@ func receipts(stream io.Reader, tests []string, summary io.Writer) (int, error) 
 			return 0, errors.New("malformed or trailing server event")
 		}
 		name, _, child := strings.Cut(event.Test, "/")
-		if event.Action == "fail" {
+		if p := active[event.Test]; event.Test == pollCase && p != nil {
+			if err := p.poll(event.Action, event.Output, summary); err != nil {
+				return 0, err
+			}
+		}
+		switch event.Action {
+		case "run":
+			p := &testProgress{}
+			if child {
+				children[name]++
+				p.child = children[name]
+			}
+			active[event.Test] = p
+		case "output":
+			if p := active[event.Test]; p != nil {
+				p.observe(cwd, event.Output)
+			}
+		case "pass", "skip":
+			delete(active, event.Test)
+		case "fail":
 			if _, ok := state[name]; ok {
-				return 0, fmt.Errorf("server test failed: %s", name)
+				return 0, active[event.Test].failure(name)
 			}
 			return 0, errors.New("server test process failed")
 		}

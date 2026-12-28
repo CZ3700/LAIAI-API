@@ -15,6 +15,8 @@ import sys
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 MODULE = "github.com/laiai/laiai-next/core/internal/"
+POLL_SAMPLE = re.compile(r"[ \t]*media_m03_test\.go:[1-9][0-9]{0,6}: POLL_SAMPLE "
+                         r"p95_ns=([1-9][0-9]{0,10}) max_ns=([1-9][0-9]{0,10})\n?")
 # Fixed 24 baseline selectors plus 89 kernel selectors. A renamed case
 # requires review of the original assertion, even if its group size matches.
 CASESET = "61783191863b4ed5d25456caecac6005ee7bbd1d92ca507edf42e9d8d383c33d"
@@ -121,6 +123,9 @@ class TestEvents:
         self.orders = {}
         self.sites = defaultdict(list)
         self.failures = []
+        self.poll_sample = None
+        self.poll_count = 0
+        self.poll_result = None
 
     def _locations(self, pkg, test, action, output):
         # Subtest names may contain inputs. Keep only a run ordinal and
@@ -129,6 +134,14 @@ class TestEvents:
         if not re.fullmatch(r"Test[A-Za-z0-9_]+", parent):
             return
         key = (pkg, test)
+        if (key in self.orders and pkg == MODULE + "server"
+                and test == "TestM03Leases/1000_without_wakeups"):
+            if action == "output" and (sample := POLL_SAMPLE.fullmatch(output)):
+                self.poll_count += 1
+                self.poll_sample = dict(p95=int(sample[1]), maximum=int(sample[2]))
+            if action in ("pass", "fail") and self.poll_count == 1:
+                if self.poll_sample["p95"] <= self.poll_sample["maximum"]:
+                    self.poll_result = self.poll_sample
         if action == "run" and child:
             self.children[pkg, parent] += 1
             self.orders[key] = self.children[pkg, parent]
@@ -188,7 +201,7 @@ class TestEvents:
             yield event
 
     def summary(self):
-        return dict(counts=self.counts, failures=self.failures,
+        return dict(counts=self.counts, failures=self.failures, m03_poll_ns=self.poll_result,
                     packages_without_failed_test=sorted(self.failed_packages - self.failed_tests),
                     signals={k: sorted(v) for k, v in self.signals.items()},
                     race_frames=dict(self.frames))
@@ -249,6 +262,9 @@ def main():
     failures = [c for c in results["cases"] if c["state"] != "pass"]
     # The CI job normally runs without --out. Keep the same allowlisted
     # locations and child ordinals, never Go output or subtest labels.
+    timing = results["m03_poll_ns"]
+    if timing:
+        print(f"m03-poll tasks=1000 slots=16 p95_ns={timing['p95']} max_ns={timing['maximum']}")
     for failure in results["failures"]:
         sites = ",".join(failure["sites"]) or "-"
         print(f"{failure['package']}/{failure['test']} child={failure['child']} sites={sites}",
