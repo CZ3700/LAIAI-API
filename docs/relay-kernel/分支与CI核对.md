@@ -27,3 +27,22 @@ python3 -B scripts/relay-conformance/ci/stages.py 186 187 188
 | --- | --- | --- |
 | [#190 数据库回归](https://github.com/CZ3700/LAIAI-API/pull/190) | `7a1beb52` | [5 项任务通过](https://github.com/CZ3700/LAIAI-API/actions/runs/52315945132)。固定清单 113/113，新增 PostgreSQL 竞态 6/6，离线检查 407 项。普通 Go 服务端 712 个通过，251 个跳过，后续分支补充测试数据库 |
 | [#191 排空检查](https://github.com/CZ3700/LAIAI-API/pull/191) | `1c693a24` | [5 项任务通过](https://github.com/CZ3700/LAIAI-API/actions/runs/52316297027)。固定清单 113/113，离线检查 404 项，24 个隔离数据库场景通过 |
+
+## 核对脚本的专项验收
+
+2026-12-28 在服务器隔离目录中核对 [3d65a821](https://github.com/CZ3700/LAIAI-API/commit/3d65a82138d350a8ff85234845e2b0a8ad86cc7d) 的提交和文件树。执行前后 Git 状态均无变更。
+
+```sh
+python3 -I -B -m unittest discover -s scripts/relay-conformance/ci -p test_stages.py
+```
+
+15 项通过，零跳过。覆盖目标和来源变化、未提交文件、错误仓库、缺失或重复任务、分页不完整、旧成功后有新运行、跳过、取消、失败、混用尝试及诊断信息处理。
+
+另在 15:04 UTC 采集 GitHub 的 PR、运行、任务字段和本地仓库的分支、工作树、远端引用及文档差异情况。脱敏后在服务器给同一判断函数回放。8 个相关分支均检出、无未提交文件。结果如下。
+
+| 运行快照 | 期望 | 实际 |
+| --- | --- | --- |
+| [#186](https://github.com/CZ3700/LAIAI-API/actions/runs/52309888111)、[#187](https://github.com/CZ3700/LAIAI-API/actions/runs/52309917969)、[#188](https://github.com/CZ3700/LAIAI-API/actions/runs/52309924673)、[#189](https://github.com/CZ3700/LAIAI-API/actions/runs/52313120321)、[#190](https://github.com/CZ3700/LAIAI-API/actions/runs/52315945132)、[#191](https://github.com/CZ3700/LAIAI-API/actions/runs/52316297027) | 各自当前提交的 5 项任务均成功 | 六批均核实，均为草稿，均有中转文档改动 |
+| [#192](https://github.com/CZ3700/LAIAI-API/actions/runs/52317364335) | 截至采集时有 4 项成功，Go 仍在执行 | 拒绝把该时间点的结果记作通过 |
+
+服务器上的脚本读取回放数据，未接入开发机的 GitHub 凭据。回放只验证采集时点，不代表之后的 CI 结论。
