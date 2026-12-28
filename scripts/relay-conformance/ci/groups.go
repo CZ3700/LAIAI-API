@@ -152,7 +152,7 @@ func runGroup(bin, cwd string, tests []string) (int, error) {
 	if err := cmd.Start(); err != nil {
 		return 0, err
 	}
-	n, checkErr := receipts(pipe, tests)
+	n, checkErr := receipts(pipe, tests, os.Stdout)
 	// Let the test finish even if a failed subtest caused an early return.
 	_, _ = io.Copy(io.Discard, pipe)
 	return n, errors.Join(checkErr, cmd.Wait())
@@ -160,13 +160,13 @@ func runGroup(bin, cwd string, tests []string) (int, error) {
 
 // Never print raw test output. Require exactly one start and one final verdict
 // per inventoried top-level name as well as a successful package exit.
-func receipts(stream io.Reader, tests []string) (int, error) {
+func receipts(stream io.Reader, tests []string, summary io.Writer) (int, error) {
 	state := make(map[string]string, len(tests))
 	for _, name := range tests {
 		state[name] = "pending"
 	}
 	decoder := json.NewDecoder(stream)
-	done, skipped := false, 0
+	done := false
 	for {
 		var event struct{ Action, Test string }
 		err := decoder.Decode(&event)
@@ -204,18 +204,28 @@ func receipts(stream io.Reader, tests []string) (int, error) {
 				return 0, errors.New("unmatched test result")
 			}
 			state[name] = event.Action
-			if event.Action == "skip" {
-				skipped++
-			}
 		}
 	}
 	if !done {
 		return 0, errors.New("missing successful package result")
 	}
+	// Report only the prevalidated top-level identifiers, in inventory order.
+	// A subtest name or a skip reason can contain request data.
+	var skipped []string
 	for _, name := range tests {
-		if state[name] != "pass" && state[name] != "skip" {
+		switch state[name] {
+		case "pass":
+			continue
+		case "skip":
+			skipped = append(skipped, name)
+		default:
 			return 0, fmt.Errorf("missing result: %s", name)
 		}
 	}
-	return skipped, nil
+	if len(skipped) > 0 {
+		if _, err := fmt.Fprintln(summary, "server skipped:", strings.Join(skipped, ",")); err != nil {
+			return 0, err
+		}
+	}
+	return len(skipped), nil
 }
