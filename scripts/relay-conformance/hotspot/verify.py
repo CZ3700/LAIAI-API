@@ -73,7 +73,7 @@ def rejection(row):
 
 def unbilled(log):
     require(log["status_code"] == 429 and log["attempts"] == 0 and
-            log["status"] in ("upstream_error", "no_channel") and
+            log["status"] == "no_channel" and type(log["channel_id"]) is int and log["channel_id"] == 0 and
             log["upstream_error_code"] == "", "unexpected supplier error")
     require(log["zero_cost"] and log["released"] and log["no_debit"], "charged rejection")
 
@@ -126,6 +126,7 @@ def assess(data):
     delivered, rejections, slow = [], Counter(), Counter()
     labels = {"no_channel": 0, "upstream_error": 0}
     channel = health["channel"]
+    require(type(channel) is int and channel > 0, "expected one configured supplier")
     for expected, row in zip(plan, rows):
         tag = f"sample {expected['id']}"
         require(all(row[k] == v for k, v in expected.items()) and "failure" not in row, tag)
@@ -135,9 +136,9 @@ def assess(data):
         require(re.fullmatch(r"log_[a-z0-9]{26}", key) and key in logs, tag)
         log = logs.pop(key)
         org = orgs[row["org"]]
-        require(log["org_id"] == org and log["channel_id"] == channel and
-                log["status_code"] == row["status"], "log mismatch " + tag)
+        require(log["org_id"] == org and log["status_code"] == row["status"], "log mismatch " + tag)
         if row["status"] == 200:
+            require(type(log["channel_id"]) is int and log["channel_id"] == channel, "wrong supplier " + tag)
             require(log["attempts"] == 1 and log["status"] == "success" and key in attempts, tag)
             delivery(row, attempts.pop(key), org, channel)
             delivered.append(row["id"])

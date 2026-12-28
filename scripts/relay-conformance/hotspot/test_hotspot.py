@@ -93,12 +93,12 @@ class HotspotTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify.rejection({**row, field: value})
 
-    def test_both_local_rejection_labels_require_zero_cost(self):
-        log = dict(attempts=0, status="upstream_error", status_code=429, upstream_error_code="",
+    def test_local_rejection_requires_no_supplier_and_zero_cost(self):
+        log = dict(attempts=0, status="no_channel", channel_id=0, status_code=429, upstream_error_code="",
                    zero_cost=True, released=True, no_debit=True)
         verify.unbilled(log)
-        verify.unbilled({**log, "status": "no_channel"})
-        for field, value in (("attempts", 1), ("status", "success"), ("status_code", 503),
+        for field, value in (("channel_id", 1), ("channel_id", False), ("status", "upstream_error"),
+                             ("attempts", 1), ("status", "success"), ("status_code", 503),
                              ("upstream_error_code", "rate_limit"), ("zero_cost", False),
                              ("released", False), ("no_debit", False)):
             with self.assertRaises(ValueError):
