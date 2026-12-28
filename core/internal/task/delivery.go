@@ -129,7 +129,7 @@ func (s *Service) claimDelivery(ctx context.Context) (*taskDelivery, error) {
 	var d taskDelivery
 	res := s.DB.WithContext(ctx).Raw(`WITH candidate AS (
         SELECT d.event_id,d.target_id FROM task_deliveries d JOIN task_events e USING(event_id)
-        WHERE d.target_type='customer' AND e.version=2
+        WHERE d.target_type='customer' AND e.version=2 AND d.expires_at>clock_timestamp()
           AND ((d.status='pending' AND d.next_due<=clock_timestamp()) OR (d.status='sending' AND d.lease_until<=clock_timestamp()))
           AND NOT EXISTS (SELECT 1 FROM task_deliveries other WHERE other.task_id=d.task_id
              AND other.target_type='customer' AND other.target_id=d.target_id AND other.event_id<>d.event_id AND other.status='sending')
@@ -168,6 +168,10 @@ func (s *Service) DeliverOnce(ctx context.Context, batch int) int {
 		}
 		count++
 		status, reason, delay := s.deliverCustomer(ctx, item)
+		if status == "" {
+			// Lost ownership during preparation. Leave any successor's state alone.
+			break
+		}
 		updates := map[string]any{"status": status, "result_class": reason, "lease_until": nil}
 		if status == "pending" {
 			updates["next_due"] = gorm.Expr("clock_timestamp()+? * interval '1 ms'", delay.Milliseconds())
@@ -195,6 +199,32 @@ func scheduleRetry(attempt int, reason string, after time.Duration) (string, str
 	}
 	delay := time.Duration(steps[attempt-1]) * time.Second
 	return "pending", reason, max(after, delay+time.Duration(rand.Int64N(int64(delay/4))))
+}
+
+type deliveryWindow struct {
+	Phase, CallbackEnc string
+	Expired            bool
+	RemainingMS        int64 `gorm:"column:remaining_ms"`
+}
+
+// Authorize only the current attempt. Keep the same run-before-delivery
+// ordering as terminal transitions. The row locks end with the SELECT, before
+// any network I/O. Waiting for a lock must not extend the allowed send window.
+func deliveryBeforeSend(db *gorm.DB, item *taskDelivery, t *Task) (deliveryWindow, bool, error) {
+	var window deliveryWindow
+	check := db.Raw(`WITH held AS MATERIALIZED (
+        SELECT r.phase,r.callback_enc,d.lease_until,d.expires_at
+        FROM task_runs r JOIN task_deliveries d USING(task_id)
+        WHERE r.task_id=? AND r.org_id=? AND r.api_key_id=?
+          AND d.event_id=? AND d.target_type='customer' AND d.target_id=?
+          AND d.status='sending' AND d.lease_epoch=? AND d.attempt=?
+        FOR SHARE OF r FOR UPDATE OF d
+    )
+    SELECT phase,callback_enc,expires_at<=clock_timestamp() AS expired,
+           floor(extract(epoch FROM (LEAST(lease_until,expires_at)-statement_timestamp()))*1000)::bigint AS remaining_ms
+    FROM held WHERE lease_until>clock_timestamp()`,
+		t.TaskID, t.OrgID, t.APIKeyID, item.EventID, item.TargetID, item.LeaseEpoch, item.Attempt).Scan(&window)
+	return window, check.RowsAffected == 1, check.Error
 }
 
 func (s *Service) deliverCustomer(ctx context.Context, item *taskDelivery) (string, string, time.Duration) {
@@ -269,21 +299,34 @@ func (s *Service) deliverCustomer(ctx context.Context, item *taskDelivery) (stri
 	}
 	client := *s.callbackHTTPClient()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	// A terminal event may have committed during the read snapshot. Do
-	// not send an obsolete progress callback when that is already known.
-	if e.Kind == "progress" {
-		var latest taskRun
-		if err := db.Select("phase,callback_enc").Where("task_id=? AND org_id=? AND api_key_id=?", t.TaskID, t.OrgID, t.APIKeyID).Take(&latest).Error; err != nil {
-			return scheduleRetry(item.Attempt, "store", 0)
-		}
-		if latest.Phase == phaseTerminal {
-			return "skipped", "superseded", 0
-		}
-		if digest(latest.CallbackEnc) != item.TargetID {
-			return "review", "target_changed", 0
-		}
+
+	// Signing can outlast the lease. An empty result abandons this attempt.
+	// Receivers must still deduplicate by event ID if an ACK was lost.
+	started := time.Now()
+	latest, owned, err := deliveryBeforeSend(db.WithContext(reqCtx), item, t)
+	if err != nil {
+		return scheduleRetry(item.Attempt, "store", 0)
 	}
-	resp, err := client.Do(req)
+	if !owned {
+		return "", "", 0
+	}
+	if latest.Expired {
+		return "review", "expired", 0
+	}
+	if e.Kind == "progress" && latest.Phase == phaseTerminal {
+		return "skipped", "superseded", 0
+	}
+	if digest(latest.CallbackEnc) != item.TargetID {
+		return "review", "target_changed", 0
+	}
+	// Use a local monotonic duration, not a comparison between wall clocks.
+	// Include the trip to the database in the time budget.
+	sendCtx, stop := context.WithDeadline(reqCtx, started.Add(time.Duration(latest.RemainingMS)*time.Millisecond))
+	defer stop()
+	if sendCtx.Err() != nil {
+		return "", "", 0
+	}
+	resp, err := client.Do(req.WithContext(sendCtx))
 	if err != nil {
 		return scheduleRetry(item.Attempt, "network", 0)
 	}

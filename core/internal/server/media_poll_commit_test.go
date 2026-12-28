@@ -145,60 +145,8 @@ func blockMediaCommit(t *testing.T, ctx context.Context, db *gorm.DB, table, id,
 	default:
 		t.Fatal("unknown lease boundary")
 	}
-	lock := db.WithContext(ctx).Begin()
-	if lock.Error != nil {
-		t.Fatal(lock.Error)
-	}
-	defer lock.Rollback()
-	var remaining int64
-	if err := lock.Raw("SELECT floor(extract(epoch FROM ("+expr+"-clock_timestamp()))*1000)::bigint FROM "+target+" FOR UPDATE", id).Row().Scan(&remaining); err != nil || remaining <= 0 {
-		t.Fatalf("media lock before expiry: remaining=%d error=%v", remaining, err)
-	}
-	release()
-	const blocked = `SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))`
-	for {
-		var waiting bool
-		if err := lock.Raw(blocked).Row().Scan(&waiting); err != nil {
-			t.Fatal(err)
-		}
-		if waiting {
-			break
-		}
-		select {
-		case <-done:
-			t.Fatal("media writer did not wait for the row")
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
-	until := func() int64 {
-		t.Helper()
-		var ms int64
-		if err := lock.Raw("SELECT floor(extract(epoch FROM ("+expr+"-clock_timestamp()))*1000)::bigint FROM "+target, id).Row().Scan(&ms); err != nil {
-			t.Fatal(err)
-		}
-		return ms
-	}
-	remaining = until()
-	if remaining <= 0 {
-		t.Fatal("writer reached lock too late")
-	}
-	if boundary != "valid" {
-		select {
-		case <-time.After(time.Duration(remaining+10) * time.Millisecond):
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		case <-done:
-			t.Fatal("write escaped lock")
-		}
-		if until() > 0 {
-			t.Fatal("released row before expiry")
-		}
-	}
-	if err := lock.Rollback().Error; err != nil {
-		t.Fatal(err)
-	}
+	query := "SELECT floor(extract(epoch FROM (" + expr + "-clock_timestamp()))*1000)::bigint FROM " + target
+	holdWriterUntil(t, ctx, db, query, id, boundary != "valid", release, done)
 }
 
 func TestM03RenewAfterWait(t *testing.T) {

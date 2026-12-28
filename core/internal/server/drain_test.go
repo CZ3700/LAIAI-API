@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -148,11 +149,13 @@ func drainInFlight(t *testing.T, proxy cutover) {
 	for i := range submits {
 		wg.Go(func() { done <- send(url, mediaPath, mediaBody, fmt.Sprintf("drain-%d", i)) })
 	}
-	for range sockets {
+	requests := make([]string, sockets)
+	for i := range sockets {
 		wg.Go(func() {
-			c, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL(url, "/v1/realtime?model=gpt-realtime"), http.Header{"Authorization": {"Bearer " + rig.key}})
+			c, response, err := websocket.DefaultDialer.DialContext(ctx, wsURL(url, "/v1/realtime?model=gpt-realtime"), http.Header{"Authorization": {"Bearer " + rig.key}})
 			if err == nil {
 				defer c.Close()
+				requests[i] = response.Header.Get("X-Request-Id")
 				deadline, _ := ctx.Deadline()
 				_ = c.SetReadDeadline(deadline)
 				err = c.WriteJSON(map[string]any{"type": "response.create"})
@@ -192,6 +195,10 @@ func drainInFlight(t *testing.T, proxy cutover) {
 	for range clients {
 		select {
 		case err := <-done:
+			var closed *websocket.CloseError
+			if errors.As(err, &closed) && closed.Code == websocket.CloseInternalServerErr && closed.Text == "billing_unknown" {
+				t.Fatal("in-flight realtime settlement was not confirmed")
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -225,6 +232,71 @@ func drainInFlight(t *testing.T, proxy cutover) {
 	}
 	if err := send(target, "/v1/chat/completions", chat, ""); err != nil || dispatched.Load() != clients+1 {
 		t.Fatalf("peer status %v, upstream count %d", err, dispatched.Load())
+	}
+	wg.Wait()
+	checkDrainedRealtime(t, ctx, rig, requests)
+}
+
+// The final frame is sent after settlement. Logs and per-turn attempts
+// flush independently. Check the peer's view for each actual upgrade ID,
+// not just the sum, which would miss one duplicate and one absent charge.
+func checkDrainedRealtime(t *testing.T, ctx context.Context, rig *mediaRig, ids []string) {
+	t.Helper()
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			t.Fatal("missing or reused realtime upgrade request ID")
+		}
+		seen[id] = true
+	}
+
+	// One rtDoneFixture turn at the prices in setupRealtimeChannel.
+	const receipts = `WITH sessions AS (
+		SELECT request_id, org_id, status_code, finish_reason, cost_usd
+		FROM logs WHERE modality='realtime' AND request_id IN ?
+	), turns AS (
+		SELECT * FROM invocation_attempts WHERE request_id IN ?
+	), holds AS (
+		SELECT h.*, a.org_id FROM ledger_holds h
+		JOIN ledger_accounts a ON a.id=h.account_id
+		WHERE h.ref_type='realtime' AND h.ref_id IN ? AND a.type='user_credit'
+	), captures AS (
+		SELECT * FROM ledger_journal WHERE kind='capture' AND ref_type='realtime' AND ref_id IN ?
+	)
+	SELECT (SELECT count(*) FROM sessions), (SELECT count(*) FROM turns),
+	       (SELECT count(*) FROM holds), (SELECT count(*) FROM captures),
+	       count(DISTINCT s.request_id)
+	FROM sessions s
+	JOIN turns t ON t.org_id=s.org_id AND t.request_id=s.request_id
+	JOIN holds h ON h.org_id=s.org_id AND h.ref_id=s.request_id
+	JOIN captures j ON j.account_id=h.account_id AND j.hold_id=h.id AND j.ref_id=s.request_id
+	WHERE s.org_id=? AND s.status_code=200 AND s.finish_reason='completed' AND s.cost_usd=3.04
+	  AND t.attempt=1 AND t.operation='turn' AND t.terminal='completed' AND t.delivery='delivered'
+	  AND t.status_code=200 AND t.usage_present AND t.output_tokens=11000 AND t.released_us>0
+	  AND h.idempotency_key='rt:'||s.request_id||':1' AND h.status=1
+	  AND h.amount=s.cost_usd AND h.captured_amount=s.cost_usd
+	  AND j.idempotency_key='capture:'||h.id::text AND j.delta=-s.cost_usd`
+	n := len(ids)
+	for {
+		var sessions, turns, holds, captures, matched int
+		err := rig.peer.WithContext(ctx).Raw(receipts, ids, ids, ids, ids, rig.org).
+			Row().Scan(&sessions, &turns, &holds, &captures, &matched)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sessions == n && turns == n && holds == n && captures == n && matched == n {
+			t.Logf("realtime drain: %d unique delivered turns with matching receipts", matched)
+			return
+		}
+		if (sessions >= n && turns >= n) || holds != n || captures != n || ctx.Err() != nil {
+			t.Fatalf("realtime drain: sessions=%d turns=%d holds=%d captures=%d matched=%d want=%d",
+				sessions, turns, holds, captures, matched, n)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("realtime drain: pending session logs=%d turns=%d", n-sessions, n-turns)
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 }
 
