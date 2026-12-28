@@ -44,13 +44,31 @@ func assetChanged(res *gorm.DB) error {
 	return nil
 }
 
-func (c *assetConversion) lockOwner(tx *gorm.DB) error {
-	return assetChanged(tx.Exec(`SELECT task_id FROM task_runs WHERE task_id=? AND org_id=? AND lease_epoch=?
-        AND phase='reserved' AND lease_until>clock_timestamp() AND deadline>clock_timestamp() FOR SHARE`, c.opts.TaskID, c.opts.OrgID, c.opts.TaskEpoch))
+// Lock the reservation before any claim or reference. A task lease can
+// expire while waiting for either row. Recheck the database clock before
+// committing, so a late dispatch intent rolls back before external I/O.
+func (c *assetConversion) withTaskOwner(ctx context.Context, apply func(*gorm.DB) error) error {
+	return c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := assetChanged(tx.Exec(`SELECT task_id FROM task_runs WHERE task_id=? AND org_id=? AND lease_epoch=?
+        AND phase='reserved' AND lease_until>clock_timestamp() AND bind_deadline>clock_timestamp() FOR SHARE`, c.opts.TaskID, c.opts.OrgID, c.opts.TaskEpoch)); err != nil {
+			return err
+		}
+		if err := apply(tx); err != nil {
+			return err
+		}
+		// The shared lock still fences changes to the owner, phase and epoch.
+		// The binding deadline is no later than the absolute task deadline.
+		return assetChanged(tx.Exec("SELECT task_id FROM task_runs WHERE task_id=? AND lease_until>clock_timestamp() AND bind_deadline>clock_timestamp()", c.opts.TaskID))
+	})
 }
 
 func ownedAsset(tx *gorm.DB, row *assetClaim) *gorm.DB {
-	return tx.Model(&assetClaim{}).Where("id=? AND org_id=? AND lease_epoch=? AND lease_until>clock_timestamp()", row.ID, row.OrgID, row.LeaseEpoch)
+	return tx.Model(&assetClaim{}).Where(`id=(
+     WITH held AS MATERIALIZED (
+         SELECT id,lease_until FROM asset_claims
+         WHERE id=? AND org_id=? AND lease_epoch=? FOR UPDATE
+     ) SELECT id FROM held WHERE lease_until>clock_timestamp()
+ )`, row.ID, row.OrgID, row.LeaseEpoch)
 }
 
 func (c *assetConversion) reference(tx *gorm.DB, row *assetClaim) error {
@@ -73,10 +91,7 @@ func (c *assetConversion) acquire(ctx context.Context, kind, groupID, content, a
 	for {
 		var row assetClaim
 		var wait, unknown bool
-		err := c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			if err := c.lockOwner(tx); err != nil {
-				return err
-			}
+		err := c.withTaskOwner(ctx, func(tx *gorm.DB) error {
 			created := tx.Raw(`INSERT INTO asset_claims(org_id,namespace,target_scope,plugin_ns,source,kind,content_hash,asset_type,
                     binding_id,can_delete,group_id,state,lease_until)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,'reserved',clock_timestamp()+interval '3 minutes')
@@ -140,10 +155,7 @@ func (c *assetConversion) acquire(ctx context.Context, kind, groupID, content, a
 
 func (c *assetConversion) dispatch(ctx context.Context, row *assetClaim, t MediaConvertTarget) error {
 	row.DispatchID = idgen.NewTaskLogID()
-	err := c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := c.lockOwner(tx); err != nil {
-			return err
-		}
+	err := c.withTaskOwner(ctx, func(tx *gorm.DB) error {
 		// Persist the task that owns this POST alongside the intent. Shared
 		// consumers acquire a ready reference without inheriting this intent.
 		return assetChanged(ownedAsset(tx, row).Where("state='reserved'").
@@ -212,10 +224,7 @@ func (c *assetConversion) convertOne(ctx context.Context, t MediaConvertTarget, 
 		_ = ownedAsset(c.db.WithContext(backfill), row).Where("state='checking'").Updates(updates).Error
 		return "", err
 	}
-	err = c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := c.lockOwner(tx); err != nil {
-			return err
-		}
+	err = c.withTaskOwner(ctx, func(tx *gorm.DB) error {
 		if err := assetChanged(ownedAsset(tx, row).Where("state='checking' AND remote_id=?", row.RemoteID).
 			Updates(map[string]any{"state": "ready", "lease_until": nil, "reason_code": ""})); err != nil {
 			return err
@@ -235,10 +244,7 @@ func (c *assetConversion) convertOne(ctx context.Context, t MediaConvertTarget, 
 }
 
 func (c *assetConversion) existing(ctx context.Context, ref string) error {
-	return c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := c.lockOwner(tx); err != nil {
-			return err
-		}
+	return c.withTaskOwner(ctx, func(tx *gorm.DB) error {
 		var row assetClaim
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("org_id=? AND namespace=? AND kind='asset' AND state='ready' AND remote_id=?",
 			c.opts.OrgID, c.endpoint.namespace, NormalizeArkAssetID(ref)).Take(&row).Error
