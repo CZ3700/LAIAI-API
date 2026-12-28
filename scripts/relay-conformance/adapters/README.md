@@ -16,6 +16,19 @@ unset LAIAI_E02_TRIAL
 - `open` 表示会话打开失败，包含可信程序检查、进程、隔离与首次 describe。其余中断包括交换超时、其他变换错误和结果不匹配。两条流在同一轮中都失败，只能证明轮次重叠，不能用来认定调度或外部负载是根因。
 - 只测试固定脚本的进程交换和状态连续性。组织级权限、宿主拒绝、派发次数、异常脚本与常规驱动仍由 `TestE02AdapterBoundary` 等用例验证。
 
+## 相同脚本和输入下的双流与四流
+
+```sh
+GOMAXPROCS=2 LAIAI_E02_PAIRED="$OUT/paired.jsonl" \
+  go test -tags=sonic,relaypressure -count=1 -timeout=28m -v \
+  -run '^TestE02PairedStreamTrial$' ./core/internal/adapterhost
+python3 -I -B scripts/relay-conformance/adapters/paired.py "$OUT/paired.jsonl"
+```
+
+用新文件独立运行。一次构建脚本工作进程，每次打开仍核对其摘要。第 1、3 等奇数轮先双流后四流，偶数轮顺序相反，固定 1,000 轮。每组所有进程结束启动后一起开始，第一、二条流的输入和逐事件校验相同。四流还含第三、四条独立序列，原始序号保留，每组结束必须归还全部名额。一轮最多 3,000 个事件。任一流打开失败、变换错误、超时或结果不对应均令整次失败。发生中断时继续运行其余流和后续轮次，保留中断位置，复算所有原始行。不能把停发的剩余事件算作有效交付。
+
+`paired_streams` 比较相同的两条主流，`four_extra` 单列另外两条流。`interruptions` 的 `step=0` 表示未能打开，否则为首个失败的事件序号。`wall_over_budget` 记录整个调用超过 10 毫秒的数量，包括交换前后校验、调度及超时后的清理。原有 10 毫秒交换时限单独在宿主强制执行。该组不替代原双流测试或真实业务链。
+
 ## 宿主逐帧开销
 
 ```sh

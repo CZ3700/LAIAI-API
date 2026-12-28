@@ -32,7 +32,11 @@ type streamObservation struct {
 }
 
 func (o streamObservation) valid() bool {
-	if o.Round < 1 || o.Round > streamRounds || o.Lane < 1 || o.Lane > 2 || o.OpenNS <= 0 || o.Delivered < 0 ||
+	return o.validWidth(2)
+}
+
+func (o streamObservation) validWidth(width int) bool {
+	if o.Round < 1 || o.Round > streamRounds || o.Lane < 1 || o.Lane > width || o.OpenNS <= 0 || o.Delivered < 0 ||
 		len(o.EventNS) > streamLength || slices.ContainsFunc(o.EventNS, func(n int64) bool { return n <= 0 }) {
 		return false
 	}
@@ -108,8 +112,9 @@ func runTrialStream(ctx context.Context, config Config, round, lane int, ready c
 	return o
 }
 
-func TestE02StreamTrial(t *testing.T) {
-	output := os.Getenv("LAIAI_E02_TRIAL")
+func openStreamTrial(t *testing.T, env string) (Config, *os.File) {
+	t.Helper()
+	output := os.Getenv(env)
 	if output == "" {
 		t.Skip("requires a dedicated output file and isolated worker build")
 	}
@@ -129,25 +134,40 @@ func TestE02StreamTrial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer file.Close()
-	enc := json.NewEncoder(file)
+	t.Cleanup(func() { _ = file.Close() })
 	t.Logf("worker=%s events=%d rounds=%d", config.SHA256, streamLength, streamRounds)
+	return config, file
+}
+
+func trialGroup(t *testing.T, config Config, round, width int) []streamObservation {
+	t.Helper()
+	ready, start := make(chan struct{}, width), make(chan struct{})
+	results := make(chan streamObservation, width)
+	for lane := 1; lane <= width; lane++ {
+		go func() { results <- runTrialStream(t.Context(), config, round, lane, ready, start) }()
+	}
+	for range width {
+		<-ready
+	}
+	close(start)
+	group := make([]streamObservation, width)
+	for range width {
+		o := <-results
+		if o.Round != round || o.Lane < 1 || o.Lane > width || group[o.Lane-1].Lane != 0 {
+			t.Fatal("invalid stream identity")
+		}
+		group[o.Lane-1] = o
+	}
+	return group
+}
+
+func TestE02StreamTrial(t *testing.T) {
+	config, file := openStreamTrial(t, "LAIAI_E02_TRIAL")
+	enc := json.NewEncoder(file)
 	bad := 0
 	for i := 1; i <= streamRounds; i++ {
-		ready, start := make(chan struct{}, 2), make(chan struct{})
-		results := make(chan streamObservation, 2)
-		for lane := 1; lane <= 2; lane++ {
-			go func() { results <- runTrialStream(t.Context(), config, i, lane, ready, start) }()
-		}
-		<-ready
-		<-ready
-		close(start)
-		pair := []streamObservation{<-results, <-results}
-		if pair[0].Lane == 2 {
-			pair[0], pair[1] = pair[1], pair[0]
-		}
-		for j, o := range pair {
-			if !o.valid() || o.Lane != j+1 || o.Round != i {
+		for _, o := range trialGroup(t, config, i, 2) {
+			if !o.valid() {
 				t.Fatal("invalid observation")
 			}
 			if err := enc.Encode(o); err != nil {
