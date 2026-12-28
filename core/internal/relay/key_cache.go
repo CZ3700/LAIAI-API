@@ -70,6 +70,10 @@ func (r *Relay) CloseUsageCoalescer() {
 		return
 	}
 	r.usageCoalescer.Close()
+	if state, ok := r.usageCoalescer.WriteStats(); ok && state.DrainFailed && r.Log != nil {
+		r.Log.Error("key usage drain incomplete; manual reconciliation required",
+			"unconfirmed_keys", state.Unconfirmed, "write_failures", state.Failures)
+	}
 }
 
 // A storage error is not evidence that a cheaper model can be admitted.

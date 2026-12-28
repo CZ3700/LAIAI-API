@@ -222,6 +222,9 @@ func (r *Relay) Metrics() map[string]any {
 	if reserve := dberr.CompletionStats(r.DB); reserve.Enabled {
 		out["completion_reserve"] = reserve
 	}
+	if writes, enabled := r.usageCoalescer.WriteStats(); enabled {
+		out["usage_writes"] = writes
+	}
 	if b := r.feedback.Load(); b != nil {
 		out["adaptive"] = map[string]any{"mode": b.mode, "shadow_compared": b.compared.Load(), "shadow_different": b.different.Load(), "plan_miss": b.stale.Load(), "chosen": b.chose.Load(), "dropped": b.dropped.Load()}
 	}
