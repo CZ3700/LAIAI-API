@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/laiai/laiai-next/core/internal/ledger"
-	"github.com/laiai/laiai-next/core/internal/migrate"
 )
 
 func TestE02MixedFrameChecks(t *testing.T) {
@@ -243,13 +242,6 @@ func TestE02MixedGateway(t *testing.T) {
 	default:
 		t.Fatal("invalid trial mode")
 	}
-	priv := testAdapterSigningKey(t, true)
-	db := openIsolatedPGTestDB(t)
-	if _, err := migrate.Up(db, os.DirFS("../../../migrations")); err != nil {
-		t.Fatal(err)
-	}
-	mediaSQL(t, db, `INSERT INTO ext_settings(name,value) VALUES('email_verification_enabled','false') ON CONFLICT(name) DO UPDATE SET value=excluded.value`)
-	srv := mediaServer(t, db, "all")
 	var round atomic.Pointer[mixedRound]
 	var total atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -261,7 +253,8 @@ func TestE02MixedGateway(t *testing.T) {
 		w.WriteHeader(400)
 	}))
 	defer upstream.Close()
-	f := configureExtensionFixture(t, upstream.URL, priv, srv, db)
+	f := newPGWorkerGateway(t, upstream.URL)
+	srv, db := f.srv, f.db
 	setupTwoChannels(t, srv, upstream.URL+"/v1", upstream.URL+"/v1")
 	id := f.publish(t, f.pkg(t, "1.0.0", "js", extensionScript, true), "")
 	f.switchVersion(t, id, "activate", 0, 200)
@@ -361,6 +354,19 @@ func TestE02MixedGateway(t *testing.T) {
 	}
 	t.Logf("rounds=%d paired=%d streams=%d complete_stream_frames=%d native=%d dispatches=%d exact=%d drift=%d counters=%+v", rounds, paired, streams, streams*mixedFrames, native, total.Load(), exact, len(drift), n)
 	t.Logf("validated frames on partial streams=%d", verified-streams*mixedFrames)
+	var problems struct{ Interrupted, Timeout, Partial, Failed, Invalid, Unavailable int }
+	if err := db.Raw(`SELECT count(*) AS interrupted,
+		count(*) FILTER (WHERE l.upstream_error_code='adapter_transform_timeout'
+			AND a.terminal='timeout' AND a.error_family='timeout') AS timeout,
+		count(*) FILTER (WHERE a.delivery='partial' AND a.committed) AS partial,
+		count(*) FILTER (WHERE l.upstream_error_code='adapter_transform_failed') AS failed,
+		count(*) FILTER (WHERE l.upstream_error_code='adapter_output_invalid') AS invalid,
+		count(*) FILTER (WHERE l.upstream_error_code='adapter_worker_unavailable') AS unavailable
+		FROM logs l LEFT JOIN invocation_attempts a ON l.request_id=a.request_id AND l.org_id=a.org_id
+		WHERE l.status<>'success'`).Scan(&problems).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("interruption diagnostics=%+v", problems)
 	want := 3 * rounds
 	if paired != rounds || streams != 2*rounds || native != rounds || int(total.Load()) != want || exact != want || len(drift) != 0 ||
 		n.Active != 0 || n.Holds != want || n.Captures != want || n.Attempts != want || n.Logs != want || n.Successes != want || n.Mismatches != 0 ||

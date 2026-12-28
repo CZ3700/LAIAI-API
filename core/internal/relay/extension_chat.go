@@ -14,6 +14,22 @@ import (
 	"github.com/laiai/laiai-next/core/internal/identity"
 )
 
+// Only for errors returned while decoding an extension response. Keep
+// script text and arbitrary upstream messages out of the diagnostic fields.
+func extensionResponseCode(err error) string {
+	switch {
+	case errors.Is(err, adapterhost.ErrTimeout):
+		return "adapter_transform_timeout"
+	case errors.Is(err, adapterhost.ErrTransform):
+		return "adapter_transform_failed"
+	case errors.Is(err, adapterhost.ErrIsolation), errors.Is(err, adapterhost.ErrUnavailable), errors.Is(err, ErrAdapterUnavailable):
+		return "adapter_worker_unavailable"
+	case errors.Is(err, adapterhost.ErrInvalid), errors.Is(err, adapterhost.ErrSequence), errors.Is(err, ErrAdapterOutput):
+		return "adapter_output_invalid"
+	}
+	return ""
+}
+
 func usesExtension(ch *Channel) bool {
 	if ch == nil {
 		return false

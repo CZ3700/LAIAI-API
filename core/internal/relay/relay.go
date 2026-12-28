@@ -2085,6 +2085,13 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	}
 	diagnostic, brief := streamDiagnostic(streamErr)
 	inv.UpstreamErrorCode = diagnostic
+	if streamErr != nil && diagnostic == "" {
+		if _, ok := ad.(*ExtensionCall); ok {
+			// Internal classification only. Keep the public status, body and
+			// the decision about whether this response was committed intact.
+			inv.UpstreamErrorCode = extensionResponseCode(streamErr)
+		}
+	}
 	if streamErr != nil && !errors.Is(streamErr, errResponseIncomplete) && !wire.committed && origReqCtx.Err() == nil {
 		code := upstreamFailureStatus(streamErr)
 		// Record the uncommitted upstream outcome before writing a gateway

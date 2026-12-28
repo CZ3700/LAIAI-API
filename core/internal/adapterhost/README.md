@@ -37,6 +37,12 @@
 4. POST `/:当前摘要/rollback`，使用最新修订号与相同绑定参数。回退只切换新调用。旧会话、任务与在途流继续按其已验证的摘要和身份处理。GET 管理根路径可读有效引用计数。授权过期或撤销会阻止新派发，禁止改用其他账号重放已接受的任务。
 5. 若原签发者公钥已撤下或无可用旧版，POST `/:当前摘要/deactivate`，提供相同绑定参数和当前 `expected_revision`。停用仅清除新请求的默认版本，并记录原摘要和新修订号。已绑定请求仍须通过实时授权校验。重新发布需从有效的试跑及审批开始。
 
+### 已进入扩展响应处理后的诊断
+
+`logs.upstream_error_code` 把宿主变换超时、脚本失败、进程或隔离不可用、非法输出分别记为 `adapter_transform_timeout`、`adapter_transform_failed`、`adapter_worker_unavailable` 和 `adapter_output_invalid`。只按宿主识别的内部错误分类。文本相同的普通错误不会继承这些编码。连接断开、上游明确错误、网关整体时限仍按各自路径记录。编码、网络派发前失败及未进入扩展回包处理的请求不由此处归因。
+
+固定时限超出的尝试在 `invocation_attempts` 沿用 `terminal=timeout` 与 `error_family=timeout`，根据提交状态另查 `delivery`。普通 502 和已提交后的通用流错误消息保持原样，客户端不能据此重放已产生输出的请求。用隔离 PostgreSQL 执行 `go test -tags=sonic -count=1 -run '^TestE02(ResponseCode|WorkerFailureDiagnostics)$' ./core/internal/relay ./core/internal/server`。
+
 ## 凭据管理
 
 平台超级管理员使用 `/api/admin/channels/:id/credential-leases`，组织管理者使用 `/api/org/byok-channels/:id/credential-leases`。GET 返回状态和容量来源。POST 根路径登记已有密文，填写 `kind`、`project`、`account` 及相应的 `credential_id` 或 `config_id`。平台仅支持 API Key 和授权的 Vertex 服务账户，组织仅支持本组织渠道的 API Key。缺少用量证据时容量为未知。

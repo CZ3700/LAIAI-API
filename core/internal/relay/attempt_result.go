@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/adapterhost"
 )
 
 var (
@@ -55,7 +56,9 @@ func resolveAttempt(u usage, upstream error, w *wireWriter, clientErr error) att
 		r.terminal, r.capacity = "unknown", true
 	case errors.Is(upstream, errMissingTerminal), errors.Is(upstream, errStreamReadFail):
 		r.terminal = "truncated"
-	case errors.Is(upstream, errStreamStalled), errors.Is(upstream, errFirstProgress), errors.Is(upstream, errStreamMaxDuration), errors.Is(upstream, context.DeadlineExceeded):
+	case errors.Is(upstream, errStreamStalled), errors.Is(upstream, errFirstProgress),
+		errors.Is(upstream, errStreamMaxDuration), errors.Is(upstream, context.DeadlineExceeded),
+		errors.Is(upstream, adapterhost.ErrTimeout):
 		r.terminal = "timeout"
 	case upstream != nil:
 		r.terminal = "failed"
