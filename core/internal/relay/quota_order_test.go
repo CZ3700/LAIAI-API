@@ -159,3 +159,73 @@ func TestM13CommitReadback(t *testing.T) {
 	}
 	g.checkCost(t, "0.125")
 }
+
+func TestM13ReplayRequiresReceipt(t *testing.T) {
+	for _, tc := range []struct{ name, change string }{
+		{"valid", ""},
+		{"missing", "DELETE FROM ledger_journal WHERE ref_type='realtime'"},
+		{"amount", "UPDATE ledger_journal SET delta=-0.25 WHERE ref_type='realtime'"},
+		{"reference", "UPDATE ledger_journal SET ref_id='other' WHERE ref_type='realtime'"},
+		{"identity", "UPDATE ledger_journal SET idempotency_key='other' WHERE ref_type='realtime'"},
+		{"reservation", "UPDATE ledger_holds SET amount=0.50 WHERE ref_type='realtime'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := rtPeers(t)
+			if _, err := fixtureRealtimeCharge(t, g, "first"); err != nil {
+				t.Fatal(err)
+			}
+			// Use separate, disposable databases. Only the already committed
+			// receipt is varied; a failed verification must never re-charge.
+			if tc.change != "" {
+				if q := g.DB.Exec(tc.change); q.Error != nil || q.RowsAffected != 1 {
+					t.Fatal("missing fixture row")
+				}
+			}
+			sess, err := fixtureRealtimeCharge(t, g, "first")
+			want := decimal.RequireFromString("0.125")
+			if tc.change == "" {
+				if err != nil || sess.pending != nil || !sess.cost.Equal(want) {
+					t.Fatal("original receipt rejected")
+				}
+			} else if err == nil || sess.pending == nil || sess.pending.Stage != "replay" || !sess.cost.IsZero() {
+				t.Error("accepted an unconfirmed realtime receipt")
+			}
+			var key identity.APIKey
+			if e := g.DB.First(&key).Error; e != nil || !key.UsedAmount.Equal(want) {
+				t.Fatal("replay changed charged usage")
+			}
+			var holds, journals int64
+			wantJournals := int64(1)
+			if tc.name == "missing" {
+				wantJournals = 0
+			}
+			if g.DB.Table("ledger_holds").Where("ref_type='realtime'").Count(&holds).Error != nil || holds != 1 ||
+				g.DB.Table("ledger_journal").Where("ref_type='realtime'").Count(&journals).Error != nil || journals != wantJournals {
+				t.Fatal("replay rewrote accounting rows")
+			}
+			g.checkCost(t, "0.125")
+		})
+	}
+}
+
+func TestM13SuppressedJournal(t *testing.T) {
+	g := rtPeers(t)
+	if err := g.DB.Exec("CREATE TRIGGER no_capture BEFORE INSERT ON ledger_journal WHEN NEW.ref_type='realtime' BEGIN SELECT RAISE(IGNORE); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	s, err := fixtureRealtimeCharge(t, g, "first")
+	if err == nil || s.pending == nil || s.pending.Stage != "capture" || !s.cost.IsZero() {
+		t.Error("capture accepted without a journal")
+	}
+	for _, table := range []string{"ledger_holds", "ledger_journal"} {
+		var n int64
+		if g.DB.Table(table).Where("ref_type='realtime'").Count(&n).Error != nil || n != 0 {
+			t.Fatal("partial realtime charge")
+		}
+	}
+	var key identity.APIKey
+	if g.DB.First(&key).Error != nil || !key.UsedAmount.IsZero() {
+		t.Fatal("usage survived rollback")
+	}
+	g.checkCost(t, "0")
+}

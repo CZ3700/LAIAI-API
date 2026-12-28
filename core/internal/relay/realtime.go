@@ -506,7 +506,7 @@ func (r *Relay) chargeRealtimeTurn(parent context.Context, sess *realtimeSession
 		}
 		if already {
 			stage = "replay"
-			if h.Status != ledger.HoldCaptured || !h.CapturedAmount.Equal(cost) || h.RefType != "realtime" || h.RefID != sess.reqID {
+			if !realtimeReceiptMatches(tx, sess, h, idem, cost) {
 				return errors.New("realtime: inconsistent prior settlement")
 			}
 			// A replay cannot consume either the balance or key quota twice.
@@ -611,8 +611,14 @@ func (r *Relay) awaitRealtimeCommit(parent context.Context, sess *realtimeSessio
 func (r *Relay) confirmRealtimeCommit(parent context.Context, sess *realtimeSession, h *ledger.Hold, idem string, cost decimal.Decimal) bool {
 	ctx, cancel := context.WithTimeout(parent, 200*time.Millisecond)
 	defer cancel()
+	return realtimeReceiptMatches(r.DB.WithContext(ctx), sess, h, idem, cost)
+}
+
+// Identical replays and lost COMMIT acknowledgements require the same
+// evidence. Replays must read it inside the transaction holding the key.
+func realtimeReceiptMatches(db *gorm.DB, sess *realtimeSession, h *ledger.Hold, idem string, cost decimal.Decimal) bool {
 	var n int64
-	err := r.DB.WithContext(ctx).Table("ledger_holds AS h").
+	err := db.Table("ledger_holds AS h").
 		Joins("JOIN ledger_accounts AS a ON a.id=h.account_id").
 		Joins("JOIN ledger_journal AS j ON j.hold_id=h.id AND j.account_id=a.id AND j.ref_type=h.ref_type AND j.ref_id=h.ref_id").
 		Where("a.org_id=? AND a.type=? AND a.id=?", sess.orgID, ledger.AccountUserCredit, h.AccountID).
