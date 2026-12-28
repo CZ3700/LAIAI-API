@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 from build import ARMS, HERE, canonical, fingerprint, write_json
-from affinity import service_masks
+from affinity import gateway_groups, service_masks
 
 POOLS = ("A", "B", "C", "D")
 
@@ -596,7 +596,7 @@ def validate_sessions(peers, order, conditions, previous):
     if tuple(sorted(order)) != tuple(sorted(ARMS)):
         raise ValueError("unregistered arm order")
     last = max((p["stats"]["window"]["closed_ns"] for p in previous.values()), default=0)
-    live = set()
+    live, groups = set(), set()
     for arm in order:
         item = peers[arm]
         window = item["stats"]["window"]
@@ -614,6 +614,10 @@ def validate_sessions(peers, order, conditions, previous):
             item["missing"].append("unregistered CPU placement")
         persistent = conditions["mode"] != "study"
         prior = previous[arm]["stats"] if persistent and previous else None
+        try:
+            gateway_groups(window, prior and prior["window"], groups, conditions)
+        except (ValueError, KeyError, IndexError, TypeError):
+            item["missing"].append("missing or inconsistent gateway cgroup evidence")
         if not last <= window["open_ns"] < window["closed_ns"]:
             item["missing"].append("overlapping or out-of-order load windows")
         last = window["closed_ns"]
