@@ -698,7 +698,74 @@ def validate_sessions(peers, order, conditions, previous):
             item["missing"].append("retry balance changed outside a registered window")
 
 
-def read_arm(folder, arm, block, round_no, nodes, max_lag_ms, faults, *, denials=False, pools=False):
+def completion_kind(c, start, cutoff, drained):
+    """Use the driver's monotonic clock. Include late completions in the same content checks."""
+    if any(type(c.get(k)) is not bool for k in ("started", "claimed", "valid", "in_window")):
+        return None
+    times = ("headers_ns", "first_byte_ns", "first_ns", "terminal_ns", "last_byte_ns", "verified_ns", "elapsed_ns")
+    if any(type(c.get(k)) is not int or c[k] < 0 for k in (*times, "status", "lag_ns", "written")):
+        return None
+    canceled = c.get("canceled_ns", 0)
+    if type(canceled) is not int or not 0 <= canceled <= c["elapsed_ns"]:
+        return None
+    if not c["started"]:
+        if any(c[k] for k in (*times, "written", "status", "claimed", "valid", "in_window")):
+            return None
+        return "not_started"
+
+    sent = start + c["lag_ns"]
+    done = sent + c["elapsed_ns"]
+    # The driver reads elapsed before sampling in_window. A late flag can
+    # legitimately accompany an earlier time. The converse is impossible.
+    if sent >= cutoff or done > drained or (c["in_window"] and done > cutoff):
+        return None
+    if c["status"] != 0 and not 100 <= c["status"] <= 599:
+        return None
+    if not c["valid"]:
+        if not c["status"]:
+            return "no_response"
+        return "invalid_content" if c["status"] == 200 else "http_error"
+
+    if (c["status"] != 200 or c["written"] != 1 or not c["claimed"] or canceled
+            or c.get("error", "") != ""
+            or not 0 < c["headers_ns"] <= c["first_byte_ns"] <= c["first_ns"] <= c["terminal_ns"]
+            or not c["first_byte_ns"] <= c["last_byte_ns"] <= c["verified_ns"] <= c["elapsed_ns"]
+            or c["terminal_ns"] > c["verified_ns"]):
+        return None
+    return "on_time" if c["in_window"] else "late_valid"
+
+
+def completion_counts(jobs, clients, cutoff, drained):
+    pending = {job["ref"]: job["at_ns"] for job in jobs}
+    if (type(cutoff) is not int or type(drained) is not int or min(cutoff, drained) <= 0
+            or len(pending) != len(jobs) or len(jobs) != len(clients)):
+        return None
+    counts = dict(on_time=0, late_valid=0, not_started=0, no_response=0, http_error=0, invalid_content=0)
+    for client in clients:
+        start = pending.pop(client["ref"], None)
+        if type(start) is not int or not 0 <= start < cutoff:
+            return None
+        kind = completion_kind(client, start, cutoff, drained)
+        if kind is None:
+            return None
+        counts[kind] += 1
+    return counts
+
+
+def capture_completions(stats, missing, block, window, clients, warm):
+    stats["completion"] = completion_counts(
+        block["jobs"], clients, block["inject_ns"] + block["grace_ns"], window["client_elapsed_ns"]
+    )
+    if stats["completion"] is None:
+        missing.append("inconsistent client completion")
+    if block["warm"]:
+        stats["warm_completion"] = completion_counts(block["warm"], warm, block["warm_ns"], window["warm_actual_ns"])
+        if stats["warm_completion"] is None:
+            missing.append("warm-up: inconsistent client completion")
+
+
+def read_arm(folder, arm, block, round_no, nodes, max_lag_ms, faults, *,
+             denials=False, pools=False, completions=False):
     window = json.loads((folder / "window.json").read_bytes())
     if (
         window["workload_id"] != fingerprint(block)
@@ -747,6 +814,7 @@ def read_arm(folder, arm, block, round_no, nodes, max_lag_ms, faults, *, denials
     row["stats"]["balances"] = [
         {k: v for k, v in x.items() if k != "metrics"} for x in events if x["kind"] == "budget"
     ]
+    warm = []
     if block["warm"]:
         warm = lines(folder / "warm.jsonl")
         row["stats"]["warm_arrival"] = arrival_breakdown(warm, max_lag_ms)
@@ -765,6 +833,8 @@ def read_arm(folder, arm, block, round_no, nodes, max_lag_ms, faults, *, denials
         row["missing"].extend("warm-up: " + item for item in result["missing"] + problems)
         if any(failures.values()):
             row["missing"].append("warm-up safety violation")
+    if completions:
+        capture_completions(row["stats"], row["missing"], block, window, clients, warm)
     return row
 
 
