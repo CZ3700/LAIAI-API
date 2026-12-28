@@ -284,6 +284,9 @@ func TestR06CredentialVetoBeforeDispatch(t *testing.T) {
 	if err != nil || state.Failures != 0 || state.Probing {
 		t.Fatalf("local veto recorded as network failure: %+v %v", state, err)
 	}
+	if counters, ok := g.Metrics()["dispatch_denials"].(map[string]int64); !ok || counters["credential"] != 1 {
+		t.Error("missing credential denial on successful failover")
+	}
 	g.checkCost(t, "0")
 }
 

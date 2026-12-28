@@ -205,6 +205,7 @@ func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Chan
 	budget.admissionDenied = true
 	lease, code := r.AcquireDispatchLease(req.Context(), ch, key.OrgID, requestID, budget.calls+1, class)
 	if code != 0 {
+		r.metrics.denied.lease.Add(1)
 		budget.status = code
 		if code == http.StatusTooManyRequests {
 			until := time.Now().Add(time.Second)
@@ -225,6 +226,11 @@ func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Chan
 	*req = *req.WithContext(lease.Context)
 	permit, status, err := r.AdmitTarget(ctx, ch)
 	if err != nil || permit == nil {
+		if err != nil {
+			r.metrics.denied.circuit.Add(1)
+		} else {
+			r.metrics.denied.open.Add(1)
+		}
 		budget.credentialDenied = status.credentialDenied
 		budget.status = http.StatusServiceUnavailable
 		if status.Remaining > 0 {
@@ -239,13 +245,20 @@ func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Chan
 		permit.Finish(CircuitCanceled)
 		budget.status = http.StatusServiceUnavailable
 		if errors.Is(err, ErrCredentialUnavailable) {
+			r.metrics.denied.credential.Add(1)
 			budget.credentialDenied = true
 			return false, ctx.Err() == nil
+		}
+		if errors.Is(err, ErrRouteRevoked) {
+			r.metrics.denied.revoked.Add(1)
+		} else {
+			r.metrics.denied.source.Add(1)
 		}
 		budget.again = false
 		return false, false
 	}
 	if code := r.prepareTokens(ctx, budget.tokens, ch, req); code != 0 {
+		r.metrics.denied.tokens.Add(1)
 		permit.Finish(CircuitCanceled)
 		budget.status = code
 		return false, code == 429 || code == 400
@@ -257,6 +270,7 @@ func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Chan
 	}()
 	window, code := r.DispatchWindow(ctx, ch, requestID, budget.calls+1)
 	if code != 0 {
+		r.metrics.denied.window.Add(1)
 		permit.Finish(CircuitCanceled)
 		budget.status = code
 		if code == 429 {
