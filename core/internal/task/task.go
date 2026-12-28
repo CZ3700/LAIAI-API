@@ -2023,13 +2023,20 @@ func (s *Service) sweepTimedOut() {
 	bindCutoff := now.Add(-bindTimeout)
 	var unbound []Task
 	legacy := s.DB
+	deadline := "submitted_at < ?"
 	if s.DB.Dialector.Name() == "postgres" {
 		legacy = legacy.Where("workflow_version=1").Session(&gorm.Session{})
+	} else if s.DB.Dialector.Name() == "sqlite" {
+		// Old rows can retain a local offset, new reservations use UTC.
+		// SQLite compares timestamp text lexically. Include the boundary
+		// millisecond here and check the original precision below.
+		deadline = "julianday(submitted_at) <= julianday(?)"
+		legacy = legacy.Order("julianday(submitted_at), id").Session(&gorm.Session{})
 	}
 	// A rejected receipt needs no binding timeout. Filter by marker only
 	// among unbound legacy rows, then verify the decoded evidence before
 	// releasing a hold. A coincidental substring must not cause a refund.
-	if err := legacy.Where(`status IN ? AND upstream_task_id='' AND (submitted_at < ? OR request_meta_json LIKE ?)`,
+	if err := legacy.Where(`status IN ? AND upstream_task_id='' AND (`+deadline+` OR request_meta_json LIKE ?)`,
 		[]string{StatusQueued, StatusRunning}, bindCutoff, `%"rejected_submission_id"%`).Limit(100).Find(&unbound).Error; err == nil {
 		for i := range unbound {
 			t := &unbound[i]
@@ -2044,12 +2051,14 @@ func (s *Service) sweepTimedOut() {
 
 	cutoff := now.Add(-s.TaskTimeout)
 	var tasks []Task
-	if err := legacy.Where("status IN ? AND submitted_at < ?",
+	if err := legacy.Where("status IN ? AND "+deadline,
 		[]string{StatusQueued, StatusRunning}, cutoff).Limit(100).Find(&tasks).Error; err != nil {
 		return
 	}
 	for i := range tasks {
-		s.settleFailure(&tasks[i], fmt.Sprintf("task timeout (%s)", s.TaskTimeout), false)
+		if tasks[i].SubmittedAt.Before(cutoff) {
+			s.settleFailure(&tasks[i], fmt.Sprintf("task timeout (%s)", s.TaskTimeout), false)
+		}
 	}
 }
 
