@@ -184,6 +184,24 @@ func (r *Relay) findResponse(ctx context.Context, key *identity.APIKey, id strin
 func (j *responseJob) cas(db *gorm.DB) *gorm.DB {
 	return db.Model(&responseJob{}).Where("request_id=? AND org_id=? AND api_key_id=? AND revision=? AND epoch=? AND owner=? AND settled=FALSE", j.RequestID, j.OrgID, j.APIKeyID, j.Revision, j.Epoch, j.Owner)
 }
+
+// A time predicate on UPDATE can be evaluated before a lock-only wait.
+// On PostgreSQL lock the current CAS version first, then check the clock.
+// A lost owner cannot commit the observation and a new owner cannot start
+// work against a locator that already expired during the wait.
+func (j *responseJob) timedCAS(db *gorm.DB, claim bool) *gorm.DB {
+	clock := responseClock(db)
+	condition := "lease_until > " + clock
+	if claim {
+		condition = "lease_until <= " + clock + " AND expires_at > " + clock
+	}
+	if db.Dialector.Name() != "postgres" {
+		return j.cas(db).Where(condition)
+	}
+	held := j.cas(db).Select("request_id, lease_until, expires_at").Clauses(clause.Locking{Strength: "UPDATE"})
+	return db.Model(&responseJob{}).Where("request_id=(WITH held AS MATERIALIZED (?) SELECT request_id FROM held WHERE "+condition+")", held)
+}
+
 func responseChanged(q *gorm.DB) error {
 	if q.Error != nil {
 		return q.Error
@@ -203,7 +221,7 @@ func (r *Relay) claimResponse(ctx context.Context, j *responseJob, sendCancel bo
 	db := r.DB.WithContext(ctx)
 	clock := responseClock(db)
 	owner := newRequestID()
-	q := j.cas(db).Where("lease_until <= " + clock + " AND expires_at > " + clock)
+	q := j.timedCAS(db, true)
 	if sendCancel {
 		q = q.Where("cancel_sent=FALSE")
 	}
@@ -227,13 +245,13 @@ func (r *Relay) claimResponse(ctx context.Context, j *responseJob, sendCancel bo
 func (j *responseJob) markAcceptanceUnknown(db *gorm.DB, expired bool) error {
 	err := db.Transaction(func(tx *gorm.DB) error {
 		clock := responseClock(tx)
-		q := j.cas(tx).Where("state='submitting' AND reference IS NULL")
+		var q *gorm.DB
 		if expired {
-			q = q.Where("lease_until <= " + clock)
+			q = j.cas(tx).Where("lease_until <= " + clock)
 		} else {
-			q = q.Where("lease_until > " + clock)
+			q = j.timedCAS(tx, false)
 		}
-		q = q.Updates(map[string]any{
+		q = q.Where("state='submitting' AND reference IS NULL").Updates(map[string]any{
 			"state": "uncertain", "status_code": http.StatusBadGateway, "revision": j.Revision + 1,
 			"lease_until": 0, "owner": "", "updated_unix": gorm.Expr(clock),
 		})
@@ -311,7 +329,7 @@ func (r *Relay) observeResponse(ctx context.Context, j *responseJob, res *native
 	if next.canSettle() {
 		next.NextPoll = now
 	}
-	q := j.cas(db).Where("lease_until > " + responseClock(db)).Updates(map[string]any{
+	q := j.timedCAS(db, false).Updates(map[string]any{
 		"reference": next.Reference, "response_enc": next.ResponseEnc, "state": next.State, "owner": "", "lease_until": 0,
 		"retries": next.Retries, "status_code": next.StatusCode, "usage_json": next.UsageJSON, "next_poll": next.NextPoll,
 		"revision": next.Revision, "updated_unix": now,
