@@ -552,12 +552,16 @@ func Post(tx *gorm.DB, in PostInput) (*JournalEntry, bool, error) {
 	}
 	// 先插 journal（UNIQUE(idempotency_key) 是并发幂等 tripwire），再条件过账：
 	// 只有赢得 INSERT 的事务才继续改余额，杜绝并发同键双重过账。
-	if err := tx.Create(entry).Error; err != nil {
+	result := tx.Create(entry)
+	if err := result.Error; err != nil {
 		if isDuplicate(err) {
 			prior, ferr := findEntryByIdem(tx, in.IdempotencyKey)
 			return prior, true, ferr
 		}
 		return nil, false, err
+	}
+	if result.RowsAffected != 1 {
+		return nil, false, errors.New("ledger: posting missing journal entry")
 	}
 	// 条件过账：posted += delta。debit 且不允许负 → 守卫 posted+delta-held>=0（held 已预留，
 	// 不可被 debit 挪用）；credit/grant/AllowNegative → 无守卫必成功。守卫把参数折进算术（见 applyBalanceDelta）。
@@ -798,10 +802,17 @@ func SettleHoldExact(tx *gorm.DB, holdID uint64, actual decimal.Decimal, refType
 		_, err := captureLocked(tx, h, actual, reason)
 		return decimal.Zero, err
 	}
+	overage := actual.Sub(h.Amount)
+	if inTx && tx.Error == nil && !tx.DryRun && tx.Dialector.Name() == "postgres" &&
+		refType == "usage" && h.RefType == refType && refID != "" && h.RefID == refID &&
+		h.Amount.IsPositive() && actual.Exponent() >= -8 {
+		excess := usageExcess{hold: h, extra: overage, reason: reason}
+		_, _, err := applyBalanceDeltaInternal(tx, balanceDelta{excess: &excess})
+		return overage, err
+	}
 	if _, err := captureLocked(tx, h, h.Amount, reason); err != nil {
 		return decimal.Zero, err
 	}
-	overage := actual.Sub(h.Amount)
 	_, _, err = Post(tx, PostInput{
 		IdempotencyKey: fmt.Sprintf("overage:%d", holdID),
 		AccountID:      h.AccountID,
@@ -1034,7 +1045,14 @@ type usageReservation struct {
 	binding *Account
 }
 
+type usageExcess struct {
+	hold   *Hold
+	extra  decimal.Decimal
+	reason string
+}
+
 type balanceDelta struct {
+	excess       *usageExcess
 	reserve      *usageReservation
 	accountID    uint64
 	posted, held decimal.Decimal
@@ -1075,6 +1093,53 @@ func applyBalanceDeltaInternal(tx *gorm.DB, d balanceDelta) (int64, decimal.Deci
 			// As in the general path the outer transaction (or shard savepoint)
 			// must roll back the inserted hold before retrying a different shard.
 			return 0, decimal.Zero, ErrInsufficientBalance
+		}
+		return 1, decimal.Zero, nil
+	}
+	if c := d.excess; c != nil {
+		// The caller already owns this hold. Update the hot account once.
+		// Link the two receipts through RETURNING so the second cannot be
+		// written before the first. Each stores its own running balance.
+		row := tx.Raw(`WITH claimed AS (
+			UPDATE ledger_holds SET status=?, captured_amount=amount
+			WHERE id=? AND status=? AND account_id=? AND amount=?
+			  AND ref_type='usage' AND ref_id=?
+			RETURNING id, account_id, amount, ref_id
+		), charged AS (
+			UPDATE ledger_accounts a
+			SET posted_balance=ROUND(a.posted_balance-h.amount-?,8),
+				held_amount=ROUND(a.held_amount-h.amount,8)
+			FROM claimed h WHERE a.id=h.account_id AND ROUND(a.held_amount-h.amount,8)>=0
+			RETURNING a.id AS account_id, a.posted_balance, h.id AS hold_id, h.amount, h.ref_id
+		), captured AS (
+			INSERT INTO ledger_journal (idempotency_key, account_id, kind, delta, balance_after,
+				hold_id, ref_type, ref_id, reason)
+			SELECT 'capture:'||hold_id::text, account_id, ?, -amount, posted_balance+?,
+				hold_id, 'usage', ref_id, ? FROM charged
+			RETURNING hold_id
+		), posted AS (
+			INSERT INTO ledger_journal (idempotency_key, account_id, kind, delta, balance_after,
+				ref_type, ref_id, reason)
+			SELECT 'overage:'||hold_id::text, account_id, ?, -CAST(? AS numeric), posted_balance,
+				'usage_overage', ref_id, ? FROM charged JOIN captured USING (hold_id)
+			RETURNING id
+		)
+		SELECT EXISTS(SELECT FROM claimed), EXISTS(SELECT FROM charged),
+			EXISTS(SELECT FROM captured), EXISTS(SELECT FROM posted)`,
+			HoldCaptured, c.hold.ID, HoldActive, c.hold.AccountID, c.hold.Amount, c.hold.RefID,
+			c.extra, KindCapture, c.extra, c.reason, KindDebit, c.extra, c.reason).Row()
+		if row == nil {
+			return 0, decimal.Zero, errors.New("ledger: no result for excess charge")
+		}
+		var claimed, charged, captured, posted bool
+		if err := row.Scan(&claimed, &charged, &captured, &posted); err != nil {
+			return 0, decimal.Zero, err
+		}
+		if !claimed {
+			return 0, decimal.Zero, ErrHoldNotActive
+		}
+		if !charged || !captured || !posted {
+			return 0, decimal.Zero, errors.New("ledger: incomplete excess charge")
 		}
 		return 1, decimal.Zero, nil
 	}
