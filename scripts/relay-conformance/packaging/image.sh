@@ -132,7 +132,8 @@ stop_core all
 start verified "${lock[@]}" --tmpfs /tmp:rw,size=64m "${cfg[@]}" \
   -e LAIAI_ROLE=all -e LAIAI_MIGRATION_MODE=verify "$img"
 ready verified 127.0.0.1:8080 all
-d logs verified 2>&1 | grep -Fx 'OK: read-only PostgreSQL schema check passed' >/dev/null
+d logs "$net-verified" 2>&1 | grep -Fx 'OK: read-only PostgreSQL schema check passed' >/dev/null
+echo "PASS startup verified read-only head"
 stop_core verified
 cfg+=(--env-file "$sandbox/extra.env")
 for role in gateway admin worker; do service "$role"; done
