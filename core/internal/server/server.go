@@ -90,6 +90,7 @@ type Server struct {
 	taskService          *task.Service
 	settingsCache        settingsCache
 	upstreamHTTP         *http.Client
+	storageHTTPClient    *http.Client
 	arkHTTPClient        *http.Client
 	arkOpenAIOverride    string
 	arkPollOverride      time.Duration

@@ -2,12 +2,16 @@ package server
 
 import (
 	"cmp"
+	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/objectstore"
 	"gorm.io/gorm"
 )
 
@@ -145,6 +149,9 @@ func (s *Server) v1AdminCreateUserKYC(c *gin.Context) {
 	if req.ValidityType != nil && strings.TrimSpace(*req.ValidityType) != "" {
 		validityType = strings.ToLower(strings.TrimSpace(*req.ValidityType))
 	}
+	if validityType == "expire_date" {
+		validityType = "fixed"
+	}
 	if validityType != "long_term" && validityType != "fixed" {
 		validityType = "long_term"
 	}
@@ -264,6 +271,9 @@ func (s *Server) v1AdminUpdateUserKYC(c *gin.Context) {
 	setStr("admin_remark", req.AdminRemark)
 	if req.ValidityType != nil {
 		vt := strings.ToLower(strings.TrimSpace(*req.ValidityType))
+		if vt == "expire_date" {
+			vt = "fixed"
+		}
 		if vt == "long_term" || vt == "fixed" {
 			updates["validity_type"] = vt
 			if vt == "long_term" {
@@ -365,4 +375,106 @@ func (s *Server) v1AdminSetDefaultUserKYC(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "id": kycID})
+}
+
+const (
+	maxKYCDocBytes  = 12 << 20
+	maxKYCBodyBytes = 14 << 20
+)
+
+func (s *Server) v1UploadKYCDocument(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxKYCBodyBytes)
+	claims := mustClaims(c)
+	isAdmin := s.callerIsAdmin(c)
+	store, ok := s.loadSystemObjectStore()
+	if !ok {
+		_, _ = io.Copy(io.Discard, c.Request.Body)
+		fail(c, http.StatusBadRequest, s.storageNotEnabledMessage("证件上传"))
+		return
+	}
+	if err := c.Request.ParseMultipartForm(maxKYCBodyBytes); err != nil {
+		fail(c, http.StatusBadRequest, "读取上传内容失败，请确认文件大小不超过 12MB")
+		return
+	}
+	fh, err := c.FormFile("file")
+	if err != nil {
+		fail(c, http.StatusBadRequest, "请选择要上传的文件")
+		return
+	}
+	if fh.Size > maxKYCDocBytes {
+		fail(c, http.StatusBadRequest, "证件文件不能超过 12MB")
+		return
+	}
+	f, err := fh.Open()
+	if err != nil {
+		fail(c, http.StatusBadRequest, "读取文件失败")
+		return
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxKYCDocBytes+1))
+	if err != nil {
+		fail(c, http.StatusBadRequest, "读取文件失败")
+		return
+	}
+	if len(data) > maxKYCDocBytes {
+		fail(c, http.StatusBadRequest, "证件文件不能超过 12MB")
+		return
+	}
+	mime := strings.ToLower(strings.TrimSpace(fh.Header.Get("Content-Type")))
+	if semi, _, found := strings.Cut(mime, ";"); found {
+		mime = strings.TrimSpace(semi)
+	}
+	if !strings.HasPrefix(mime, "image/") && mime != "application/pdf" {
+		detected := strings.ToLower(http.DetectContentType(data))
+		if strings.HasPrefix(detected, "image/") || detected == "application/pdf" {
+			mime = detected
+		} else {
+			fail(c, http.StatusBadRequest, "仅支持上传图片或 PDF 证件文件")
+			return
+		}
+	}
+	targetRef := strings.TrimSpace(c.PostForm("target_user_id"))
+	var targetUser identity.User
+	if isAdmin && targetRef != "" {
+		q := s.readOnly().WithContext(c.Request.Context())
+		if numID, perr := strconv.ParseUint(targetRef, 10, 64); perr == nil && numID > 0 {
+			err = q.Where("id = ? OR uid = ?", numID, targetRef).First(&targetUser).Error
+		} else {
+			err = q.Where("uid = ?", targetRef).First(&targetUser).Error
+		}
+		if err != nil {
+			fail(c, http.StatusBadRequest, "目标用户不存在")
+			return
+		}
+	} else {
+		if err := s.readOnly().WithContext(c.Request.Context()).Where("id = ?", claims.UserID).First(&targetUser).Error; err != nil {
+			fail(c, http.StatusBadRequest, "用户不存在")
+			return
+		}
+	}
+	targetUID := cmp.Or(strings.TrimSpace(targetUser.UID), strconv.FormatUint(targetUser.ID, 10))
+	docField := objectstore.SanitizeToken(strings.TrimSpace(c.PostForm("doc_field")), "doc", 40)
+	fallbackExt := "jpg"
+	if mime == "application/pdf" {
+		fallbackExt = "pdf"
+	}
+	ext := objectstore.UploadExt(fh.Filename, fallbackExt)
+	objectKey := store.UserKey(
+		targetUID,
+		objectstore.UserFolderKYC,
+		fmt.Sprintf("%s_%d.%s", docField, s.now().UnixMilli(), ext),
+	)
+	fileURL, err := store.UploadFile(c.Request.Context(), objectKey, data, mime, "")
+	if err != nil {
+		s.Log().Warn("kyc document upload failed", "object_key", objectKey, "err", err)
+		fail(c, http.StatusInternalServerError, "证件上传失败，请稍后重试")
+		return
+	}
+	if isAdmin {
+		s.writeAudit(c, "user_kyc_upload", strconv.FormatUint(targetUser.ID, 10), "uploaded kyc doc "+docField+" key="+objectKey)
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"file_url":   fileURL,
+		"object_key": objectKey,
+	})
 }

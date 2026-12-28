@@ -320,6 +320,16 @@ const Settings: React.FC = () => {
   const [dbInfoError, setDbInfoError] = useState<string | null>(null);
   const [logStats, setLogStats] = useState<any>(null);
   const [logStatsLoading, setLogStatsLoading] = useState(false);
+  const [storageMaskedSecrets, setStorageMaskedSecrets] = useState<Record<string, string>>({});
+
+  const extractStorageMasks = (st: any) => {
+    const masks: Record<string, string> = {};
+    const isMasked = (v: unknown) =>
+      typeof v === 'string' && (v.includes('****') || v.includes('••••'));
+    if (isMasked(st?.tos_secret_key)) masks.tos_secret_key = st.tos_secret_key;
+    if (isMasked(st?.cos_secret_key)) masks.cos_secret_key = st.cos_secret_key;
+    return masks;
+  };
 
   const [securityIpModalConfig, setSecurityIpModalConfig] = useState<{
     open: boolean;
@@ -439,7 +449,9 @@ const Settings: React.FC = () => {
     setDbVerifying(true);
     try {
       const r = await (request.post('/settings/database/verify', {}) as any);
-      r.success ? message.success(r.message) : message.error(r.message);
+      (r?.success || r?.ok)
+        ? message.success(r?.message || '数据库连接正常')
+        : message.error(r?.message || '数据库连接失败');
     } catch { /* 全局拦截器已统一处理 */ }
     finally { setDbVerifying(false); }
   };
@@ -621,6 +633,8 @@ const Settings: React.FC = () => {
 
       setMenuItems(filteredItems.sort((a: any, b: any) => (a.sort_order || 0) - (b.sort_order || 0)));
 
+      const nextMasks = extractStorageMasks(storage);
+      setStorageMaskedSecrets(nextMasks);
       form.setFieldsValue({
         ...site,
         copyright: (site?.copyright !== undefined && site?.copyright !== null && site?.copyright !== '') ? site.copyright : '© 2026 laiai. All rights reserved.',
@@ -660,7 +674,9 @@ const Settings: React.FC = () => {
         database: loadedDatabase,
         storage: {
           ...(storage || {}),
-          default_provider: storage?.default_provider ?? 'tos',
+          default_provider: storage?.default_provider ?? 'none',
+          tos_secret_key: nextMasks.tos_secret_key ? '' : (storage?.tos_secret_key || ''),
+          cos_secret_key: nextMasks.cos_secret_key ? '' : (storage?.cos_secret_key || ''),
         },
         log_cleanup: {
           log_retention_days: log_cleanup?.log_retention_days ?? 30,
@@ -827,10 +843,17 @@ const Settings: React.FC = () => {
           return false;
         }
         if (dbSubTab === 'storage') {
-          payload.storage = {
+          const nextStorage: Record<string, any> = {
             ...settings?.storage,
             ...values.storage,
           };
+          if (!String(values.storage?.tos_secret_key || '').trim() && storageMaskedSecrets.tos_secret_key) {
+            delete nextStorage.tos_secret_key;
+          }
+          if (!String(values.storage?.cos_secret_key || '').trim() && storageMaskedSecrets.cos_secret_key) {
+            delete nextStorage.cos_secret_key;
+          }
+          payload.storage = nextStorage;
         } else if (dbSubTab === 'cleanup') {
           payload.log_cleanup = {
             ...settings?.log_cleanup,
@@ -844,6 +867,29 @@ const Settings: React.FC = () => {
       const updatedSettings = await (request.post('/settings', payload) as any);
       message.success(t('settings.save_success'));
       updateStoreSettings(updatedSettings);
+      if (tab === 'database' && dbSubTab === 'storage') {
+        const savedStorage = updatedSettings?.storage || {};
+        const refreshedMasks = extractStorageMasks(savedStorage);
+        setStorageMaskedSecrets(refreshedMasks);
+        form.setFieldsValue({
+          storage: {
+            ...savedStorage,
+            default_provider: savedStorage.default_provider ?? 'none',
+            tos_secret_key: refreshedMasks.tos_secret_key ? '' : (savedStorage.tos_secret_key || ''),
+            cos_secret_key: refreshedMasks.cos_secret_key ? '' : (savedStorage.cos_secret_key || ''),
+          },
+        });
+        const defProvider = String(savedStorage.default_provider || '').trim().toLowerCase();
+        const tosFilled = Boolean(
+          savedStorage.tos_access_key && savedStorage.tos_endpoint && savedStorage.tos_region && savedStorage.tos_bucket,
+        );
+        const cosFilled = Boolean(
+          savedStorage.cos_secret_id && savedStorage.cos_endpoint && savedStorage.cos_region && savedStorage.cos_bucket,
+        );
+        if ((!defProvider || defProvider === 'none') && (tosFilled || cosFilled)) {
+          message.warning('存储配置已保存，但默认存储仍为「停用」——请点击对应厂商卡片的「设为默认」并保存后，图片与证件上传才会生效');
+        }
+      }
       if (payload.site?.title) document.title = payload.site.title;
 
       const newAdminPath = updatedSettings.site?.admin_path || 'admin';
@@ -903,10 +949,8 @@ const Settings: React.FC = () => {
                 formData.append('slot', 'logo');
                 
                 const res = await (request.post('/settings/upload', formData, {
-                  headers: {
-                    'Content-Type': 'multipart/form-data',
-                  },
-                }) as Promise<any>);
+                  skipErrorHandler: true,
+                } as any) as Promise<any>);
                 
                 if (res?.file_url) {
                   form.setFieldsValue({ logo: res.file_url });
@@ -916,7 +960,11 @@ const Settings: React.FC = () => {
                 }
               } catch (err: any) {
                 console.error(err);
-                const errMsg = err.response?.data?.error?.message || err.message || '图片上传失败';
+                const errMsg =
+                  err.response?.data?.error?.message ||
+                  (typeof err.response?.data?.error === 'string' ? err.response.data.error : '') ||
+                  err.message ||
+                  '图片上传失败';
                 message.error(errMsg);
               } finally {
                 setUploadingLogo(false);
@@ -2472,7 +2520,7 @@ const Settings: React.FC = () => {
   );
 
   const storageSettingsContent = (
-    <StorageConfigPanel form={form} namePrefix={['storage']} />
+    <StorageConfigPanel form={form} namePrefix={['storage']} maskedSecrets={storageMaskedSecrets} />
   );
 
   const dbSettingsContent = (
@@ -2482,7 +2530,7 @@ const Settings: React.FC = () => {
         showIcon
         style={{ marginBottom: 14 }}
         message="当前数据库连接与运行状态（只读）"
-        description="此处展示系统当前生效的 PostgreSQL 连接与运行状态。采集只读目录与共享内存统计，打开本页或点刷新时查一次，不轮询、不扫业务大表。更改连接请修改 DATABASE_URL 或数据目录 .database_url 后重启。「初始化并清空数据库」会清空全部业务数据，随后与全新安装一样设置超级管理员。"
+        description="此处展示系统当前生效的 PostgreSQL 连接与运行状态。采集只读目录与共享内存统计，打开本页或点刷新时查一次，不轮询、不扫业务大表。更改连接请修改 DATABASE_URL 或数据目录 .database_url 后重启。"
       />
 
       {dbInfoError && (
@@ -2567,18 +2615,6 @@ const Settings: React.FC = () => {
       <Space wrap style={{ marginBottom: 8 }}>
         <Button onClick={handleVerifyDatabase} loading={dbVerifying}>测试数据库连接</Button>
         <Button onClick={() => void fetchDbInfo()} loading={dbInfoLoading}>刷新状态</Button>
-        <Button
-          danger
-          disabled={resetting}
-          onClick={() => {
-            resetStartedRef.current = false;
-            setResetPhrase('');
-            setResetCountdown(null);
-            setResetOpen(true);
-          }}
-        >
-          初始化并清空数据库
-        </Button>
       </Space>
     </div>
   );
