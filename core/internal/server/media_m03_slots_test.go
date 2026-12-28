@@ -64,6 +64,74 @@ func TestM03SkipLockedPage(t *testing.T) {
 	}
 }
 
+// A row lock held only on the run must not stall a free sibling in the
+// same claim. The unlocked sibling should never need to be dispatched twice.
+func TestM03LockedSibling(t *testing.T) {
+	for _, tc := range []struct {
+		name, query string
+	}{
+		{"task", "SELECT task_id FROM tasks WHERE task_id=? FOR UPDATE"},
+		{"run", "SELECT task_id FROM task_runs WHERE task_id=? FOR UPDATE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var creates, first, second atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method == http.MethodPost {
+					fmt.Fprintf(w, `{"id":"sibling-%d"}`, creates.Add(1))
+					return
+				}
+				switch path.Base(req.URL.Path) {
+				case "sibling-1":
+					first.Add(1)
+				case "sibling-2":
+					second.Add(1)
+				default:
+					t.Error("unexpected sibling")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Retry-After", "60")
+				io.WriteString(w, `{"status":"running"}`)
+			}))
+			t.Cleanup(up.Close)
+			r := newMediaRig(t, up.URL, 10)
+			blocked := submitVideoTask(t, r.app, r.key)
+			free := submitVideoTask(t, r.app, r.key)
+			mediaSQL(t, r.db, "UPDATE task_runs SET next_due=clock_timestamp()")
+			before := readRun(t, r.db, blocked)
+			tx := r.db.Begin()
+			if tx.Error != nil {
+				t.Fatal(tx.Error)
+			}
+			defer tx.Rollback()
+			var got string
+			if err := tx.Raw(tc.query, blocked).Scan(&got).Error; err != nil || got != blocked {
+				t.Fatalf("lock %s: %v", tc.name, err)
+			}
+			worker := r.other.srv.taskService
+			worker.PollConcurrency = 2
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			if n := worker.PollOnce(ctx); n != 1 || ctx.Err() != nil || first.Load() != 0 || second.Load() != 1 {
+				t.Fatalf("sibling held: claims=%d polls=%d/%d err=%v", n, first.Load(), second.Load(), ctx.Err())
+			}
+			if err := tx.Commit().Error; err != nil {
+				t.Fatal(err)
+			}
+			advanced := readRun(t, r.db, free)
+			if readRun(t, r.db, blocked) != before || advanced.PollCount != 1 || advanced.LeaseOwner != "" {
+				t.Fatal("locked run changed or free sibling failed to advance")
+			}
+			if n := worker.PollOnce(t.Context()); n != 1 || first.Load() != 1 || second.Load() != 1 {
+				t.Fatalf("sibling released: claims=%d polls=%d/%d", n, first.Load(), second.Load())
+			}
+			if readRun(t, r.db, blocked).PollCount != 1 || readRun(t, r.db, free) != advanced {
+				t.Fatal("unlocked sibling not advanced exactly once")
+			}
+		})
+	}
+}
+
 func TestM03TenantTurnsAndReschedule(t *testing.T) {
 	var creates atomic.Int32
 	var mu sync.Mutex
