@@ -83,6 +83,49 @@ class Results(unittest.TestCase):
         for text in ["hidden-value", "Authorization", "private", "0x15"]:
             self.assertNotIn(text, json.dumps(summary))
 
+    def test_poll_timing_in_ci_without_raw_output(self):
+        top = "TestM03Leases"
+        leaf = top + "/1000_without_wakeups"
+        sample = "   media_m03_test.go:160: POLL_SAMPLE p95_ns=1950000001 max_ns=2200000000\n"
+        pkg = gate.MODULE + "server"
+
+        def results(test, action, *lines, package=pkg):
+            info = gate.TestEvents()
+            events = [("run", top, ""), ("run", test, "")]
+            events.extend(("output", test, line) for line in lines)
+            events.append((action, test, ""))
+            list(info.read(dict(Package=package, Test=name, Action=kind, Output=msg) for kind, name, msg in events))
+            report = info.summary()
+            self.assertNotIn("PRIVATE", json.dumps(report))
+            return report.get("m03_poll_ns")
+
+        for action in ("pass", "fail"):
+            self.assertEqual(results(leaf, action, sample), dict(p95=1950000001, maximum=2200000000))
+        for line in (sample + "PRIVATE", "PRIVATE" + sample, sample.replace("160:", "0:"),
+                     sample.replace("media_m03", "media_m04"), sample.replace("1950000001", "0"),
+                     sample.replace("2200000000", "9999999999999"), sample.replace("2200000000", "42")):
+            self.assertIsNone(results(leaf, "fail", line))
+        self.assertIsNone(results(leaf + "/PRIVATE", "fail", sample))
+        self.assertIsNone(results(leaf, "pass", sample, sample))
+        self.assertIsNone(results(leaf, "skip", sample))
+        self.assertIsNone(results(leaf, "pass", sample, package=gate.MODULE + "task"))
+
+        lines = [("start", "", ""), ("run", top, ""), ("run", leaf, ""), ("output", leaf, sample),
+                 ("fail", leaf, ""), ("fail", top, ""), ("fail", "", "")]
+        errors, output = StringIO(), StringIO()
+        with redirect_stderr(errors), redirect_stdout(output), \
+                patch("sys.argv", ["gate.py", "--items", "M03"]), \
+                patch("gate.inventory", return_value=[("M03", "server", top)]), \
+                patch("gate.subprocess.check_output", return_value=b""), \
+                patch("gate.subprocess.Popen") as run:
+            process = run.return_value.__enter__.return_value
+            process.stdout = [json.dumps(dict(Package=pkg, Test=t, Action=a, Output=m)) for a, t, m in lines]
+            process.returncode = 1
+            self.assertEqual(gate.main(), 1)
+        self.assertIn("m03-poll tasks=1000 slots=16 p95_ns=1950000001 max_ns=2200000000", output.getvalue())
+        self.assertIn("0/1 FAIL", output.getvalue())
+        self.assertNotIn("POLL_SAMPLE", output.getvalue() + errors.getvalue())
+
     def test_failure_location_without_subtest_label_or_log(self):
         pkg, name = gate.MODULE + "server", "TestM01Admission"
         info = gate.TestEvents()

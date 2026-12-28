@@ -157,6 +157,7 @@ func TestM03Leases(t *testing.T) {
 		}
 		slices.Sort(latencies)
 		t.Logf("no wakeups, slots=16, due=1000, first HTTP p95=%s max=%s", latencies[949], latencies[999])
+		t.Logf("POLL_SAMPLE p95_ns=%d max_ns=%d", latencies[949].Nanoseconds(), latencies[999].Nanoseconds())
 		if latencies[949] > 2*time.Second {
 			t.Errorf("first-poll p95=%s exceeds 2s", latencies[949])
 		}

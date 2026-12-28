@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -185,9 +186,34 @@ func runGroup(bin, cwd string, tests []string) (int, error) {
 // Only retain locations in regular test files next to the test process.
 var assertionLine = regexp.MustCompile(`^[ \t]*([a-zA-Z0-9_]+_test\.go):([1-9][0-9]{0,6}):`)
 
+const pollCase = "TestM03Leases/1000_without_wakeups"
+
+var pollSample = regexp.MustCompile(`^[ \t]*media_m03_test\.go:[1-9][0-9]{0,6}: POLL_SAMPLE p95_ns=([1-9][0-9]{0,10}) max_ns=([1-9][0-9]{0,10})\n?$`)
+
 type testProgress struct {
-	child int
-	sites []string
+	child        int
+	sites        []string
+	pollSamples  int
+	p95, maximum int64
+}
+
+// Only the fixed 1000-task fixture emits this measurement. Rebuild the
+// summary from bounded integers. The testing log itself stays private.
+func (p *testProgress) poll(action, output string, summary io.Writer) error {
+	switch action {
+	case "output":
+		if match := pollSample.FindStringSubmatch(output); match != nil {
+			p.pollSamples++
+			p.p95, _ = strconv.ParseInt(match[1], 10, 64)
+			p.maximum, _ = strconv.ParseInt(match[2], 10, 64)
+		}
+	case "pass", "fail":
+		if p.pollSamples == 1 && p.p95 <= p.maximum {
+			_, err := fmt.Fprintf(summary, "m03-poll tasks=1000 slots=16 p95_ns=%d max_ns=%d\n", p.p95, p.maximum)
+			return err
+		}
+	}
+	return nil
 }
 
 func (p *testProgress) observe(cwd, output string) {
@@ -239,6 +265,11 @@ func receipts(stream io.Reader, tests []string, summary io.Writer, cwd string) (
 			return 0, errors.New("malformed or trailing server event")
 		}
 		name, _, child := strings.Cut(event.Test, "/")
+		if p := active[event.Test]; event.Test == pollCase && p != nil {
+			if err := p.poll(event.Action, event.Output, summary); err != nil {
+				return 0, err
+			}
+		}
 		switch event.Action {
 		case "run":
 			p := &testProgress{}

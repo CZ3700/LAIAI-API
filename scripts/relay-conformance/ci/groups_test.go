@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"slices"
@@ -148,5 +149,53 @@ func TestGroupLocationFiltering(t *testing.T) {
 		"groups_test.go:24,groups_test.go:25,groups_test.go:26,groups_test.go:27"
 	if err == nil || err.Error() != "server test failed: TestA child=1 sites="+locations || summary.Len() != 0 {
 		t.Fatal("unexpected or missing locations in child report")
+	}
+}
+
+func TestGroupPollTiming(t *testing.T) {
+	const top = "TestM03Leases"
+	const leaf = top + "/1000_without_wakeups"
+	const sample = "   media_m03_test.go:160: POLL_SAMPLE p95_ns=1950000001 max_ns=2200000000\n"
+	const want = "m03-poll tasks=1000 slots=16 p95_ns=1950000001 max_ns=2200000000\n"
+	run := func(test, action string, lines ...string) string {
+		t.Helper()
+		var stream, summary strings.Builder
+		write := func(kind, label, output string) {
+			t.Helper()
+			if err := json.NewEncoder(&stream).Encode(map[string]string{"Action": kind, "Test": label, "Output": output}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write("run", top, "")
+		write("run", test, "")
+		for _, line := range lines {
+			write("output", test, line)
+		}
+		write(action, test, "")
+		write("pass", top, "")
+		write("pass", "", "")
+		_, err := receipts(strings.NewReader(stream.String()), []string{top}, &summary, ".")
+		if (err != nil) != (action == "fail") || err != nil && strings.Contains(err.Error(), "PRIVATE") {
+			t.Fatal("unexpected poll verdict or unfiltered diagnostic")
+		}
+		return summary.String()
+	}
+	for _, action := range []string{"pass", "fail"} {
+		if run(leaf, action, sample) != want {
+			t.Fatal("missing numeric poll timing")
+		}
+	}
+	for _, malformed := range []string{
+		sample + "PRIVATE", "PRIVATE" + sample, strings.Replace(sample, "160:", "0:", 1),
+		strings.Replace(sample, "media_m03", "media_m04", 1),
+		strings.Replace(sample, "1950000001", "0", 1), strings.Replace(sample, "2200000000", "9999999999999", 1),
+		strings.Replace(sample, "2200000000", "42", 1),
+	} {
+		if run(leaf, "fail", malformed) != "" {
+			t.Fatal("unexpected measurement")
+		}
+	}
+	if run(leaf+"/PRIVATE", "fail", sample) != "" || run(leaf, "skip", sample) != "" || run(leaf, "pass", sample, sample) != "" {
+		t.Fatal("ambiguous or unrelated measurement")
 	}
 }
