@@ -46,7 +46,7 @@ def image(source):
     require("LAIAI_ADAPTER_" not in source, "the image must not enable extensions")
 
 
-def expand(folder, roles, overlay, supplied):
+def expand(folder, roles, overlay, supplied, *, pool_file=None):
     files = ["docker-compose.yml"]
     if roles:
         files.append("docker-compose.roles.yml")
@@ -61,6 +61,8 @@ def expand(folder, roles, overlay, supplied):
                "--env-file", str(folder / "empty.env")]
     for file in files:
         command.extend(["-f", str(INFRA / file)])
+    if pool_file is not None:
+        command.extend(["-f", str(pool_file)])
     command.extend(["config", "--format", "json"])
     env = dict(PATH=os.environ["PATH"], HOME=str(folder), DOCKER_HOST="unix://" + str(folder / "absent"),
                POSTGRES_PASSWORD="fixture", REDIS_PASSWORD="fixture",
@@ -105,6 +107,32 @@ def fixture(digest):
         return "\n".join(f"{k}={v}" for k, v in settings.items())
 
 
+def check_pool_overlays(folder, roles):
+    """Expand synthetic pool limits last, both with and without kernel options."""
+    import primary_pool
+
+    pools = {"all": dict(peak=1, open=31, idle=9, completion_reserve=True)}
+    if roles:
+        pools = {
+            "gateway": dict(peak=2, open=32, idle=12, completion_reserve=True),
+            "admin": dict(peak=1, open=9, idle=0, completion_reserve=False),
+            "worker": dict(peak=1, open=8, idle=3, completion_reserve=False),
+        }
+    plan = dict(server=dict(max_connections=100, superuser_reserved_connections=3, reserved_connections=2),
+                other=8, margin=6, pools=pools)
+    _, overlay = primary_pool.evaluate(plan)
+    path = folder / "pools.json"
+    path.write_text(json.dumps(overlay), encoding="utf-8")
+    for kernel in (False, True):
+        before = expand(folder, roles, kernel, VALUES)
+        after = expand(folder, roles, kernel, VALUES, pool_file=path)
+        for name, change in overlay["services"].items():
+            env = after["services"][name]["environment"]
+            for key, value in change["environment"].items():
+                require(env.pop(key, None) == value, f"{name} did not preserve {key}")
+        require(before == after, "pool overlay changed unrelated deployment settings")
+
+
 def main():
     image((INFRA / "core.Dockerfile").read_text())
     with tempfile.TemporaryDirectory() as tmp:
@@ -124,7 +152,9 @@ def main():
                 migration_mode(plain, roles, mode)
                 rendered = expand(folder, roles, True, {**VALUES, **override})
                 compare(plain, rendered, roles, VALUES)
+            check_pool_overlays(folder, roles)
     print("Checked worker recipe and 24 offline Compose expansions")
+    print("Checked 8 primary pool Compose expansions")
 
 
 if __name__ == "__main__":
