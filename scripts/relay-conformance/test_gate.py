@@ -29,7 +29,7 @@ class Results(unittest.TestCase):
 
     def test_postgres_regressions_are_separate_from_the_frozen_inventory(self):
         cases = gate.PG_REGRESSIONS
-        self.assertEqual(len(cases), 6)
+        self.assertEqual(len(cases), 10)
         self.assertEqual(len({(p, name) for _, p, name in cases}), len(cases))
         frozen = gate.inventory()
         self.assertFalse({name for _, _, name in cases} & {name for _, _, name in frozen})
@@ -40,7 +40,9 @@ class Results(unittest.TestCase):
         self.assertEqual(cmd[-1], "./core/internal/server")
         self.assertIn("^(TestPGDailyRecoveryScopes|TestPGRecorderDailyVisibility|"
                       "TestPGRecorderDailyRepairAfterWriteFailure|TestPGMigrationSession|"
-                      "TestPGVerifyStartupDoesNotMigrate|TestM03PollMaintenance)$", cmd)
+                      "TestPGVerifyStartupDoesNotMigrate|TestM03PollMaintenance|"
+                      "TestM02AdmissionAfterWait|TestM03PollCommitAfterWait|"
+                      "TestM03RenewAfterWait|TestM05DeliveryAfterWait)$", cmd)
 
     def test_postgres_regressions_require_every_selected_case(self):
         cases = gate.PG_REGRESSIONS

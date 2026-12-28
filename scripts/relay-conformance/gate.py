@@ -29,6 +29,10 @@ PG_REGRESSIONS = (
     ("migration", "server", "TestPGMigrationSession"),
     ("migration", "server", "TestPGVerifyStartupDoesNotMigrate"),
     ("scheduler", "server", "TestM03PollMaintenance"),
+    ("ownership", "server", "TestM02AdmissionAfterWait"),
+    ("ownership", "server", "TestM03PollCommitAfterWait"),
+    ("ownership", "server", "TestM03RenewAfterWait"),
+    ("ownership", "server", "TestM05DeliveryAfterWait"),
 )
 
 

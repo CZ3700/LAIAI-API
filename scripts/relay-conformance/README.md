@@ -6,6 +6,8 @@
 
 `make relay-pg-regressions` 在同一个可丢弃的 PostgreSQL 服务上单独运行用量保留、并发重算、汇总写入失败恢复、迁移锁、只读启动和空闲调度回归。该目标启用 Go 竞态检测。缺失、跳过、重复、未完成或包失败都会让检查失败。它的范围与清单摘要单列，保留原 113 项的比较口径。
 
+这批回归还覆盖[行锁等待后的任务归属](../../docs/relay-kernel/锁等待与任务归属.md)。四个用例分别检查准入、轮询、续期与回调。在释放阻塞行之前必须从数据库中观察到对应的等待关系。
+
 ```sh
 python3 -B scripts/relay-conformance/gate.py --pg-regressions --race --out /tmp/relay-pg-regressions.json
 python3 -B scripts/relay-conformance/gate.py --items G1 R01 R02 --out /tmp/relay-smoke.json
