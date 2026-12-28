@@ -5,7 +5,7 @@
 - P、R、M、E 共 51 项有实现或验收设施。R14 的交付物是可复核的对照实验，判定由实际观测决定。F01 至 F05 保持暂停，未进入首页和 UI 开发。
 - 每项的用例链接指向源码。完整名称为 `Test` 加编号和链接文字。另有 24 个历史用例。对应关系见 [固定清单](../../scripts/relay-conformance/cases.tsv)，版本、结果、异常与缺口见 [本轮验收记录](验收记录-20261227.md)。
 - [验证与回退手册](验证与回退.md) 列出默认开关、行为变化、迁移演练和复跑命令。限隔离环境。没有线上切换或外部模型调用授权。
-- [旧版兼容性复核](旧版兼容性复核.md)登记旧版 208 个测试文件中的 798 个顶层测试。`3feed70a` 仍有 32 项差异，含新增适配器名称一项。另列 1 项基线失败、16 项内部接口变化和 13 项外部依赖。24 项相同有效输入、重接的 15 项旧内部测试、265 种原有适配器选择分别记录。旧客户端和既有任务的行为变化须逐条核验。
+- [旧版兼容性复核](旧版兼容性复核.md)登记旧版 208 个测试文件中的 798 个顶层测试。`c90aca76` 仍有 32 项差异，含新增适配器名称一项。另列 1 项基线失败、16 项内部接口变化和 13 项外部依赖。24 项相同有效输入、重接的 15 项旧内部测试、265 种原有适配器选择分别记录。旧客户端和既有任务的行为变化须逐条核验。
 
 ## 协议与客户端
 
@@ -44,7 +44,7 @@
 | **R11　分离会话续接与缓存亲和**<br>[affinity](../../core/internal/relay/affinity.go) · [affinity_rule](../../core/internal/relay/affinity_rule.go) · [response_binding](../../core/internal/relay/response_binding.go) | 严格续接和可退让的亲和分别维护，驱逐按实际目标及范围生效。 | 并发首次绑定、跨节点失效、凭据变化与重连分别回放。严格绑定不得静默换目标。<br>用例　[StrictVsSoft](../../core/internal/relay/affinity_test.go) · [CrossNodeEviction](../../core/internal/relay/affinity_test.go) |
 | **R12　消除旧缓存回写，保证跨实例收敛**<br>[cache](../../core/internal/relay/cache.go) · [invalidate](../../core/internal/relay/invalidate.go) · [route_sync](../../core/internal/relay/route_sync.go) | 先推进最低修订再清缓存，丢消息后从主库追平。派发前检查授权。 | 慢加载与撤销交错、重连、漏事件和旧代回写均要覆盖。主库不可用不能用过时许可派发。<br>用例　[InvalidateWhileLoading](../../core/internal/relay/cache_test.go) · [MissedEvent](../../core/internal/server/route_version_test.go) |
 | **R13　用真实尝试数据优化择路**<br>[route_feedback](../../core/internal/relay/route_feedback.go) · [adaptive_policy](../../core/internal/relay/adaptive_policy.go) | 同层按工作类型、真实尝试结果和短长窗口形成候选分布。单网关反馈默认只观察。 | 快速报错不冒充快路，核对样本预热、探测、震荡和退出。未批准切 active，不能用模拟收益推断实网收益。<br>用例　[NoFalseFastRoute](../../core/internal/relay/policy_test.go) · [ThroughputAndStability](../../core/internal/relay/policy_test.go) |
-| **R14　用可复现故障回放验证是否真正超过基准**<br>[route_replay_test](../../core/internal/server/route_replay_test.go) | 三构建共用负载、代理、模拟上游和外部动作记录。默认与调优、单与双节点独立判定。 | [阶梯校准](../../scripts/relay-conformance/scouting/README.md) 后再做 [配对实验](../../scripts/relay-conformance/study/README.md)。缺观测或规模门槛没过均不得宣称综合领先。<br>用例　[ReplayMatrix](../../core/internal/server/route_replay_test.go) |
+| **R14　用可复现故障回放验证是否真正超过基准**<br>[route_replay_test](../../core/internal/server/route_replay_test.go) · [共享重试池与过载恢复](../../core/internal/server/route_replay_budget_test.go) | 三构建共用负载、代理、模拟上游和外部动作记录。默认与调优、单与双节点独立判定。 | [阶梯校准](../../scripts/relay-conformance/scouting/README.md) 后再做 [配对实验](../../scripts/relay-conformance/study/README.md)。缺观测或规模门槛没过均不得宣称综合领先。<br>用例　[ReplayMatrix](../../core/internal/server/route_replay_test.go) |
 
 ## 多模态与任务
 
