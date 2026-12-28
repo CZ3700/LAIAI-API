@@ -63,8 +63,9 @@ func (s *Service) duePage(ctx context.Context, cutoff time.Time) ([]string, erro
 	return ids, err
 }
 
-// Lock tasks before task_runs. Check the live run again during the UPDATE:
-// a peer can claim, complete or reschedule a task after the page was read.
+// Lock the parent and its run without waiting. A renewal might hold only
+// the run, in which case a free sibling must still proceed. Recheck live
+// eligibility on UPDATE, since a due page conveys no ownership.
 func (s *Service) claimDue(ctx context.Context, candidates []string, cutoff time.Time, taskID string) ([]Task, error) {
 	if len(candidates) == 0 || s.draining.Load() {
 		return nil, nil
@@ -74,8 +75,9 @@ func (s *Service) claimDue(ctx context.Context, candidates []string, cutoff time
 		var claims []taskRun
 		err := tx.Raw(`WITH picked AS MATERIALIZED (
             SELECT t.task_id,t.upstream_task_id<>'' AS has_remote FROM tasks t
+            JOIN task_runs s ON s.task_id=t.task_id
             WHERE t.task_id IN ? AND t.workflow_version=2 AND t.status IN ('queued','running')
-            ORDER BY t.task_id FOR UPDATE OF t SKIP LOCKED
+            ORDER BY t.task_id FOR UPDATE OF t,s SKIP LOCKED
         )
         UPDATE task_runs r SET lease_owner=?,lease_epoch=r.lease_epoch+1,
             lease_until=clock_timestamp()+? * interval '1 ms'
