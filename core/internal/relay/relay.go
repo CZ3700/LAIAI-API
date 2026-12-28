@@ -1237,7 +1237,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	// fallback 链重入（设计 §4.4）：inv 是跨模型共享的同一指针。重置上一模型可能写下的诊断字段，
 	// 否则本模型若在进入换渠道循环体前就终态失败（无渠道/余额不足/quota 不足），记录会残留上一模型的
 	// channel_id/provider/错误码（对抗 review：观测数据失真，误把 no_channel 归因到无关渠道）。
-	inv.ChannelID, inv.Provider, inv.UpstreamErrorCode = 0, "", ""
+	inv.ChannelID, inv.ChannelConfigID, inv.Provider, inv.UpstreamErrorCode = 0, 0, "", ""
 	inv.ForwardRuleEID, inv.BillingRulePID, inv.UpstreamCostRatio = "", "", decimal.NewFromInt(1)
 
 	var choice affinityChoice
@@ -1520,6 +1520,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	}
 	defer budget.finishTrace()
 	lastStatus := budget.status
+	dispatched := dispatchedRoute(inv)
 	effects := payload.protocol.vendor != nil && payload.protocol.vendor.managed || hasManagedEffect(req) || payload.protocol.previousID != "" || payload.protocol.ws != nil || payload.protocol.background || payload.protocol.store
 
 	// 路由快照取一次（8s 缓存），3 次重试复用同一份；exclude 走内存（WS-2 #1 读瓶颈消除）。
@@ -1744,9 +1745,6 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		if extension == nil {
 			applyHeaderOverrideChannel(upReq, ch, credential)
 		}
-		if logContentEnabled {
-			capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
-		}
 		budget.adapterModelDenied = false
 		budget.adapterModelPool = ""
 		if extension != nil {
@@ -1764,6 +1762,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			activeSlotRelease = func() {}
 			lastStatus = budget.status
 			if skip {
+				dispatched.limited = lastStatus == http.StatusTooManyRequests
 				cursor.fail(ch, credID, (budget.credentialDenied || budget.adapterModelDenied) && (extension == nil || !extension.pinned))
 				continue
 			}
@@ -1780,7 +1779,11 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			budget.trace.row.AdapterVersion = extension.TraceAdapterVersion()
 		}
 		inv.Attempts = budget.calls
+		dispatched = dispatchedRoute(inv)
 		defer budget.circuit.Finish(CircuitCanceled)
+		if logContentEnabled {
+			capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
+		}
 		payload.retainUpload(upReq)
 		var sent bool
 		tokens.uncertain = true
@@ -1956,7 +1959,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		budget.applyWait(c.Writer.Header())
 		inv.StatusCode = lastStatus
 		r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, "", false, "")
-		finish(invocation.StatusUpstreamError, lastStatus, fmt.Sprintf("upstream status %d after %d attempts", lastStatus, inv.Attempts))
+		status, brief := dispatched.rejection(inv, lastStatus)
+		finish(status, lastStatus, brief)
 		writeUpstreamRejection(c, lastStatus, inv.UpstreamErrorCode)
 		return chatDone
 	}

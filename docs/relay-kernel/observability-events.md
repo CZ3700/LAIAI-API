@@ -47,3 +47,5 @@ make vet
 ### 本地限流与上游拒绝
 
 同为 HTTP 429，请结合实际尝试数与归属。认证后在准入阶段直接拒绝、尚无上游尝试的请求沿用 `no_channel`，原因为 `local capacity or rate limit`。有实际上游 429 的请求保留上游错误和尝试归属。两者的客户端状态码、限额和结算流程不变。旧记录没有回写，历史统计需结合 `attempts`、错误码和上游观测辨别。回归 `TestE06LocalAndUpstreamRejections` 覆盖聊天、向量和真实 HTTP 模拟上游。
+
+在选中渠道、构造转发请求之后，调度容量或派发窗口仍可能拒绝请求。`TestE06DispatchCapacityAttribution` 分别在聊天和向量入口验证两个渠道都满，以及主渠道实际返回 503、备用渠道没有容量。前者不能保留候选渠道或虚构上游正文。后者仍记已尝试的主渠道，说明 `local capacity or rate limit after upstream attempt`，最终 HTTP 429 不是主渠道的实收状态。若仅继承了上次上游 429 而没有新的本地拒绝，应保留原上游错误。逐次状态以尝试明细为准。历史数据需按版本区分，不能凭一项聚合标签推断供应商故障。

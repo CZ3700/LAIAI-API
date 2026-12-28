@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
+	"github.com/shopspring/decimal"
 )
 
 // requestLog is owned by the request goroutine. Mark ownership transferred
@@ -88,4 +90,34 @@ func rejectionRecord(inv *invocation.Invocation, code int) (string, string) {
 		return invocation.StatusInsufficientBalance, "request rejected"
 	}
 	return invocation.StatusUpstreamError, "request rejected"
+}
+
+// Candidate selection and request construction update the draft log before
+// admission. Only an admitted attempt owns the supplier fields on a 429.
+type dispatchAttribution struct {
+	channel, config       uint64
+	provider, group, rule string
+	ratio                 decimal.Decimal
+	limited               bool
+}
+
+func dispatchedRoute(inv *invocation.Invocation) dispatchAttribution {
+	return dispatchAttribution{
+		channel: inv.ChannelID, config: inv.ChannelConfigID, provider: inv.Provider,
+		group: inv.GroupName, rule: inv.ForwardRuleEID, ratio: inv.UpstreamCostRatio,
+	}
+}
+
+func (d dispatchAttribution) rejection(inv *invocation.Invocation, code int) (string, string) {
+	if code == http.StatusTooManyRequests {
+		inv.ChannelID, inv.ChannelConfigID, inv.Provider = d.channel, d.config, d.provider
+		inv.GroupName, inv.ForwardRuleEID, inv.UpstreamCostRatio = d.group, d.rule, d.ratio
+		if inv.Attempts == 0 {
+			return rejectionRecord(inv, code)
+		}
+		if d.limited {
+			return invocation.StatusUpstreamError, "local capacity or rate limit after upstream attempt"
+		}
+	}
+	return invocation.StatusUpstreamError, fmt.Sprintf("upstream status %d after %d attempts", code, inv.Attempts)
 }

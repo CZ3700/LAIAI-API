@@ -52,6 +52,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 	exclude := map[uint64]bool{}
 	failedSubs := map[uint64]bool{}
 	var lastStatus int
+	dispatched := dispatchedRoute(inv)
 	wire := trackWire(c)
 	var budget retryBudget
 	budget.spec = attemptSpec{operation: o.modality, protocol: inv.Protocol, stream: inv.IsStream, model: o.model}
@@ -152,12 +153,14 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			attCancel()
 			lastStatus = budget.status
 			if skip {
+				dispatched.limited = lastStatus == http.StatusTooManyRequests
 				cursor.fail(ch, credID, budget.credentialDenied)
 				continue
 			}
 			break
 		}
 		inv.Attempts = budget.calls
+		dispatched = dispatchedRoute(inv)
 		var sent bool
 		resp, sent, e = r.sendChatRequest(ch, nil, credID, credEnc, upReq)
 		budget.accountLimited = budget.recordCredentialResponse(ctx, r.DB, ch, credID, o.model, credEnc, resp)
@@ -244,7 +247,8 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		relayErr(c, http.StatusServiceUnavailable, "no upstream available for this model")
 		return nil, nil, true
 	}
-	finish(invocation.StatusUpstreamError, lastStatus, fmt.Sprintf("upstream status %d after %d attempts", lastStatus, inv.Attempts))
+	status, brief := dispatched.rejection(inv, lastStatus)
+	finish(status, lastStatus, brief)
 	writeUpstreamRejection(c, lastStatus, inv.UpstreamErrorCode)
 	return nil, nil, true
 }
