@@ -51,7 +51,7 @@ func TestM02CreationBatchContention(t *testing.T) {
 		checked.Store(true)
 		return next(ctx, cmd)
 	}))
-	creationMinute(t)
+	beginRateMinute(t)
 	if w, _ := createMedia(r, "", mediaBody); w.Code != 202 {
 		t.Fatalf("unkeyed seed %d", w.Code)
 	}
@@ -103,7 +103,7 @@ func TestM02CreationSharedBatch(t *testing.T) {
 				}
 				return id
 			}
-			creationMinute(t)
+			beginRateMinute(t)
 			switch scenario {
 			case "changed cap then restore":
 				request(r.app, "", 202)
@@ -210,7 +210,7 @@ func TestM02CreationBatchOfflineRace(t *testing.T) {
 	policy := admission.RatePolicy{LocalBatch: 7}
 	gate := r.app.srv.relay
 	gate.ConfigureRates(policy, live)
-	creationMinute(t)
+	beginRateMinute(t)
 	if w, _ := createMedia(r, "", mediaBody); w.Code != 202 {
 		t.Fatalf("seed status %d", w.Code)
 	}

@@ -97,6 +97,7 @@ func TestP02AttemptIsolation(t *testing.T) {
 	if err := db.Exec(`UPDATE api_keys SET rpm_limit=1`).Error; err != nil {
 		t.Fatal(err)
 	}
+	beginRateMinute(t)
 	w, _ := srv.do(t, "POST", "/v1/chat/completions", key, map[string]any{"model": "test-model", "messages": []any{map[string]any{"role": "user", "content": "go"}}, "vendor": map[string]any{"source": "x"}, "_route_id": "internal"})
 	if w.Code != 200 {
 		t.Fatalf("retry=%d %s", w.Code, w.Body.String())

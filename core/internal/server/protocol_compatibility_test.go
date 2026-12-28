@@ -60,6 +60,9 @@ func TestP02ModelAlternatives(t *testing.T) {
 				req["previous_response_id"] = "resp_x"
 				path = "/v1/responses"
 			}
+			if mode == "stream" || mode == "tools" {
+				beginRateMinute(t)
+			}
 			w, _ := s.do(t, "POST", path, key, req)
 			checkLog := func(w *httptest.ResponseRecorder, wantAttempts int) {
 				t.Helper()
