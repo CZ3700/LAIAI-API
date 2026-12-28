@@ -600,7 +600,7 @@ var errStaleAccountHint = errors.New("ledger: account hint no longer resolves")
 func reserveHoldBalance(tx *gorm.DB, h *Hold, binding *Account) (bool, error) {
 	// A warm credit-account hint can be checked in the insert. Only use the
 	// stored amount for the delta when it is exactly representable at scale 8.
-	if binding != nil && h.RefType == "usage" && binding.Type == AccountUserCredit &&
+	if binding != nil && (h.RefType == "usage" || h.RefType == "realtime") && binding.Type == AccountUserCredit &&
 		tx.Dialector.Name() == "postgres" && h.Amount.Equal(h.Amount.Round(8)) {
 		n, _, err := applyBalanceDeltaInternal(tx, balanceDelta{reserve: &usageReservation{hold: h, binding: binding}})
 		return n != 0, err
@@ -754,8 +754,14 @@ func postCaptured(tx *gorm.DB, h *Hold, actual decimal.Decimal, reason string) (
 			RefID:          h.RefID,
 			Reason:         reason,
 		}
-		if err := tx.Create(entry).Error; err != nil {
-			return nil, err
+		// An insert suppressed by a database trigger can return no error
+		// and no row. The caller must roll the claim and balance back.
+		result := tx.Create(entry)
+		if result.Error != nil {
+			return nil, result.Error
+		}
+		if result.RowsAffected != 1 {
+			return nil, errors.New("ledger: capture missing journal entry")
 		}
 	}
 	return entry, nil
@@ -773,8 +779,9 @@ func SettleHoldExact(tx *gorm.DB, holdID uint64, actual decimal.Decimal, refType
 	// A missed claim may use the original lock path. A partial result must
 	// roll back, never be retried against the same transaction.
 	_, inTx := tx.Statement.ConnPool.(*sql.Tx)
-	if inTx && tx.Error == nil && !tx.DryRun && refType == "usage" && refID != "" && actual.IsPositive() && actual.Exponent() >= -8 && tx.Dialector.Name() == "postgres" {
-		claim := usageCapture{holdID: holdID, actual: actual, refID: refID, reason: reason}
+	if inTx && tx.Error == nil && !tx.DryRun && tx.Dialector.Name() == "postgres" &&
+		(refType == "usage" || refType == "realtime") && refID != "" && actual.IsPositive() && actual.Exponent() >= -8 {
+		claim := usageCapture{holdID: holdID, actual: actual, refType: refType, refID: refID, reason: reason}
 		n, _, err := applyBalanceDeltaInternal(tx, balanceDelta{usage: &claim})
 		if err != nil || n != 0 {
 			return decimal.Zero, err
@@ -1017,9 +1024,9 @@ func applyBalanceDeltaReturningPosted(tx *gorm.DB, accID uint64, postedDelta, he
 // A covered PG usage charge derives both deltas from the claimed
 // hold. Other postings supply their own amounts and SQL guard.
 type usageCapture struct {
-	holdID        uint64
-	actual        decimal.Decimal
-	refID, reason string
+	holdID                 uint64
+	actual                 decimal.Decimal
+	refType, refID, reason string
 }
 
 type usageReservation struct {
@@ -1074,7 +1081,7 @@ func applyBalanceDeltaInternal(tx *gorm.DB, d balanceDelta) (int64, decimal.Deci
 	if c := d.usage; c != nil {
 		row := tx.Raw(`WITH claimed AS (
 			UPDATE ledger_holds SET status=?, captured_amount=?
-			WHERE id=? AND status=? AND ref_type='usage' AND ref_id=? AND amount>=?
+			WHERE id=? AND status=? AND ref_type=? AND ref_id=? AND amount>=?
 			RETURNING id, account_id, amount, captured_amount, ref_type, ref_id
 		), debited AS (
 			UPDATE ledger_accounts a
@@ -1091,7 +1098,7 @@ func applyBalanceDeltaInternal(tx *gorm.DB, d balanceDelta) (int64, decimal.Deci
 			RETURNING hold_id
 		)
 		SELECT c.account_id, EXISTS(SELECT 1 FROM debited), EXISTS(SELECT 1 FROM posted)
-		FROM claimed c`, HoldCaptured, c.actual, c.holdID, HoldActive, c.refID, c.actual, KindCapture, c.reason).Row()
+		FROM claimed c`, HoldCaptured, c.actual, c.holdID, HoldActive, c.refType, c.refID, c.actual, KindCapture, c.reason).Row()
 		if row == nil {
 			return 0, decimal.Zero, errors.New("ledger: no result for usage hold claim")
 		}
