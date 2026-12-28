@@ -65,7 +65,7 @@ func TestGroupReceipts(t *testing.T) {
 	check := func(events ...string) (int, error) {
 		t.Helper()
 		summary.Reset()
-		return receipts(strings.NewReader(strings.Join(events, "\n")), []string{"TestA"}, &summary)
+		return receipts(strings.NewReader(strings.Join(events, "\n")), []string{"TestA"}, &summary, ".")
 	}
 	if n, err := check(run, noise, child, pass, ok); err != nil || n != 0 || summary.Len() != 0 {
 		t.Fatalf("pass %d %v", n, err)
@@ -123,5 +123,30 @@ func TestGroupFailureSites(t *testing.T) {
 	if !strings.Contains(report, "server test failed: "+name+" child=2 sites=groups_test.go:") ||
 		strings.Contains(strings.ToLower(report), "private") {
 		t.Fatal("missing assertion location or raw data in failure report")
+	}
+}
+
+func TestGroupLocationFiltering(t *testing.T) {
+	var stream, summary strings.Builder
+	stream.WriteString(`{"Action":"run","Test":"TestA"}
+{"Action":"run","Test":"TestA/PRIVATE"}
+{"Action":"output","Test":"TestA","Output":"groups_test.go:10: parent"}
+{"Action":"output","Test":"TestA/PRIVATE","Output":"PRIVATE_test.go:11: no such source"}
+{"Action":"output","Test":"TestA/PRIVATE","Output":"/PRIVATE/groups_test.go:12: absolute"}
+{"Action":"output","Test":"TestA/PRIVATE","Output":"../groups_test.go:13: parent"}
+{"Action":"output","Test":"TestA/PRIVATE","Output":"groups_test.go:12345678: out of range"}
+{"Action":"output","Test":"TestA/PRIVATE","Output":"groups.go:14: not a test"}
+{"Action":"output","Test":"TestA/PRIVATE","Output":"groups_test.go:0: invalid"}
+{"Action":"output","Test":"TestA/PRIVATE","Output":"groups_test.go:20: duplicate"}
+`)
+	for i := 20; i <= 30; i++ {
+		fmt.Fprintf(&stream, `{"Action":"output","Test":"TestA/PRIVATE","Output":"  groups_test.go:%d: PRIVATE"}`+"\n", i)
+	}
+	stream.WriteString(`{"Action":"fail","Test":"TestA/PRIVATE"}`)
+	_, err := receipts(strings.NewReader(stream.String()), []string{"TestA"}, &summary, ".")
+	locations := "groups_test.go:20,groups_test.go:21,groups_test.go:22,groups_test.go:23," +
+		"groups_test.go:24,groups_test.go:25,groups_test.go:26,groups_test.go:27"
+	if err == nil || err.Error() != "server test failed: TestA child=1 sites="+locations || summary.Len() != 0 {
+		t.Fatal("unexpected or missing locations in child report")
 	}
 }
