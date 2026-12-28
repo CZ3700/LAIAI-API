@@ -22,6 +22,29 @@ func (s *Service) leaseDuration() time.Duration {
 
 const duePageSize = 256
 
+// pollsOnly is a conservative hint for this scan, never a claim. Any
+// active legacy task, non-poll phase, elapsed deadline, old window or
+// expiring replay key requires the full maintenance path. Let the next
+// wakeup or tick observe changes after this snapshot. The usual page
+// and lease queries still recheck the current time and ownership.
+func (s *Service) pollsOnly(ctx context.Context) bool {
+	var only bool
+	res := s.DB.WithContext(ctx).Raw(`/* media_poll_only */
+        SELECT NOT EXISTS (
+            SELECT 1 FROM tasks WHERE workflow_version=1 AND status IN ('queued','running')
+        ) AND NOT EXISTS (
+            SELECT 1 FROM task_runs WHERE phase<>'terminal'
+              AND (phase NOT IN ('bound','running','materializing')
+                   OR bind_deadline<=statement_timestamp() OR deadline<=statement_timestamp())
+        ) AND NOT EXISTS (
+            SELECT 1 FROM task_runs WHERE phase='terminal' AND idempotency_key IS NOT NULL
+              AND retain_until<=statement_timestamp()
+        ) AND NOT EXISTS (
+            SELECT 1 FROM task_create_windows WHERE minute<floor(extract(epoch FROM statement_timestamp())/60)-2
+        )`).Scan(&only)
+	return res.Error == nil && res.RowsAffected == 1 && only
+}
+
 // Carry tenant turns across refills, even with a single slot. These IDs
 // grant no lease. Do not hold a connection while waiting for the provider.
 func (s *Service) duePage(ctx context.Context, cutoff time.Time) ([]string, error) {

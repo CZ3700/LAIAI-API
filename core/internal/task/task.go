@@ -1489,6 +1489,9 @@ func (s *Service) PollOnce(ctx context.Context) int {
 	if s.draining.Load() || ctx.Err() != nil {
 		return 0
 	}
+	if s.DB != nil && s.DB.Dialector.Name() == "postgres" && s.pollsOnly(ctx) {
+		return s.pollDue(ctx, "")
+	}
 	s.sweepTimedOut()
 
 	if s.DB != nil && s.DB.Dialector.Name() == "postgres" {
