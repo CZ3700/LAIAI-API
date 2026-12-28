@@ -61,7 +61,7 @@ func TestM02CreationColdPool(t *testing.T) {
 					go func() { w, _ := createMedia(r, key, mediaBody); done <- w.Code }()
 					return done
 				}
-				creationMinute(t)
+				beginRateMinute(t)
 				first := start(tc.first)
 				select {
 				case <-paused:
@@ -127,7 +127,7 @@ func TestM02CreationPreflightClaim(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				creationMinute(t)
+				beginRateMinute(t)
 				if resuming {
 					live.AddHook(dropCreationReply(false))
 					w, _ := mediaReq(r.other, "POST", mediaPath, r.key, mediaBody, map[string]string{"Idempotency-Key": "interrupted"})
@@ -222,7 +222,7 @@ func TestM02CreationRefillAfterContention(t *testing.T) {
 		}
 		return next(ctx, cmd)
 	}))
-	creationMinute(t)
+	beginRateMinute(t)
 	if w, _ := createMedia(r, "", mediaBody); w.Code != 202 {
 		t.Fatalf("seed %d", w.Code)
 	}
