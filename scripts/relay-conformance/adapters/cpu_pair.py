@@ -16,9 +16,17 @@ from urllib.parse import urlencode
 
 HERE = Path(__file__).resolve().parent
 ORDER = ("shared", "separate", "separate", "shared")
-GATEWAY = [4, 5]
+WIDTH_ORDER = ("shared", "wide_separate", "wide_shared", "separate",
+               "separate", "wide_shared", "wide_separate", "shared")
 DB = [0, 1]
-PRESSURE = {"shared": GATEWAY, "separate": [6, 7]}
+# Each pair fixes both affinity masks. Only the gateway's allowed set grows.
+# The worker and gateway retain their existing Go scheduling limits.
+PLACEMENTS = {
+    "shared": ([4, 5], [4, 5]),
+    "separate": ([4, 5], [6, 7]),
+    "wide_shared": ([2, 3, 4, 5], [4, 5]),
+    "wide_separate": ([2, 3, 4, 5], [6, 7]),
+}
 
 
 def require(ok, why):
@@ -56,7 +64,8 @@ def observations(raw):
 
 
 def verdict(row, mode):
-    require(row["server"] == GATEWAY and row["postgres"] == DB and row["background"] == PRESSURE[mode],
+    gateway, background = PLACEMENTS[mode]
+    require(row["server"] == gateway and row["postgres"] == DB and row["background"] == background,
             "changed CPU placement")
     elapsed, cpu = row["elapsed"], row["background_cpu"]
     require(math.isfinite(elapsed) and math.isfinite(cpu) and 0 < elapsed < 660 and
@@ -81,13 +90,15 @@ def verdict(row, mode):
             and p["Partial"] <= lost and 0 <= row["partial_frames"] <= 500 * lost, "inconsistent diagnostics")
     require(row["exit"] == int(bool(lost)), "test status disagrees with counters")
     return dict(mode=mode, passed=not lost, streams=streams, interrupted=lost, timeouts=p["Timeout"],
+                partial=p["Partial"], unavailable=p["Unavailable"],
+                invalid=p["Invalid"], failed=p["Failed"],
                 delivered_frames=streams * 500 + row["partial_frames"],
                 elapsed_seconds=elapsed, background_cpu_seconds=cpu)
 
 
-def compare(rows):
-    require(len(rows) == len(ORDER), "need all four trials")
-    trials = [verdict(row, mode) for row, mode in zip(rows, ORDER)]
+def compare(rows, order=ORDER):
+    require(order in (ORDER, WIDTH_ORDER) and len(rows) == len(order), "need complete registered trials")
+    trials = [verdict(row, mode) for row, mode in zip(rows, order)]
     return dict(passed=all(t["passed"] for t in trials), trials=trials)
 
 
@@ -138,7 +149,7 @@ def trial(root, pg, binaries, env, mode, destination):
         os.sched_setaffinity(0, DB)
         spawn_pg(db, pg, cleanup)
         postgres = int((db / "pg/postmaster.pid").read_text().splitlines()[0])
-        background = PRESSURE[mode]
+        gateway, background = PLACEMENTS[mode]
         os.sched_setaffinity(0, background)
         bench = subprocess.Popen(
             [binaries / "relay.test", "-test.run=^$", "-test.bench=^BenchmarkSnapCacheReadParallel$",
@@ -147,7 +158,7 @@ def trial(root, pg, binaries, env, mode, destination):
         cleanup.callback(stop, bench)
         time.sleep(1)
         require(bench.poll() is None and sample_cpu(bench.pid) > 0.25, "background did not start")
-        os.sched_setaffinity(0, GATEWAY)
+        os.sched_setaffinity(0, gateway)
         dsn = "postgres://cutover@/postgres?" + urlencode(
             dict(host=str(db / "sock"), port=55432, sslmode="disable"))
         start = time.monotonic()
@@ -169,7 +180,7 @@ def trial(root, pg, binaries, env, mode, destination):
         return {**data, **observations("\n".join(lines))}
 
 
-def capture(out, root, pg):
+def capture(out, root, pg, order):
     import socket
 
     require(sys.platform == "linux" and os.geteuid() != 0, "run unprivileged on Linux")
@@ -187,30 +198,30 @@ def capture(out, root, pg):
             subprocess.run(["go", "test", "-c", "-tags=sonic,relaypressure",
                             "-o", binaries / f"{name}.test", f"./core/internal/{name}"],
                            env=env, cwd=root, check=True, timeout=420)
-        save(out / "plan.json", dict(order=ORDER, revision=rev, script=digest(Path(__file__)),
+        save(out / "plan.json", dict(order=order, revision=rev, script=digest(Path(__file__)),
              database=subprocess.check_output([pg / "postgres", "--version"], text=True, env=env).strip(),
              go=subprocess.check_output(["go", "version"], cwd=root, text=True, env=env).strip(),
              binaries={name: digest(binaries / f"{name}.test") for name in ("relay", "server")}))
-        for i, mode in enumerate(ORDER):
+        for i, mode in enumerate(order):
             print(i + 1, mode, "started", flush=True)
             row = trial(root, pg, binaries, env, mode, out / f"{i + 1}.json")
             print(verdict(row, mode), flush=True)
     require(version(root) == rev, "source changed")
 
 
-def recompute(out, root):
+def recompute(out, root, order):
     plan = json.loads((out / "plan.json").read_text())
-    require(plan["revision"] == version(root) and plan["order"] == list(ORDER)
+    require(plan["revision"] == version(root) and plan["order"] == list(order)
             and plan["script"] == digest(Path(__file__)), "plan or version changed")
     rows, checks = [], {"plan.json": digest(out / "plan.json")}
-    for i in range(1, len(ORDER) + 1):
+    for i in range(1, len(order) + 1):
         path = out / f"{i}.json"
         inputs = json.loads(path.read_text())
         require(counters("\n".join(inputs["raw"])) == inputs["raw"]
                 and re.fullmatch(r"[0-9a-f]{64}", inputs["output_sha256"]), "invalid counter record")
         rows.append({**inputs["data"], **observations("\n".join(inputs["raw"]))})
         checks[path.name] = digest(path)
-    return dict(**compare(rows), revision=plan["revision"], checksums=checks)
+    return dict(**compare(rows, order), revision=plan["revision"], checksums=checks)
 
 
 def main():
@@ -218,15 +229,18 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--pg-bin", type=Path)
     parser.add_argument("--verify", action="store_true")
+    parser.add_argument("--width", action="store_true",
+                        help="cross two- and four-CPU gateway affinity with both pressure placements")
     args = parser.parse_args()
+    order = WIDTH_ORDER if args.width else ORDER
     root = HERE.parents[2]
     sys.path.insert(0, str(HERE.parent))
     os.umask(0o077)
     if not args.verify:
         if not args.pg_bin:
             parser.error("--pg-bin required for capture")
-        capture(args.out, root, args.pg_bin.resolve())
-    result = recompute(args.out, root)
+        capture(args.out, root, args.pg_bin.resolve(), order)
+    result = recompute(args.out, root, order)
     report = args.out / "report.json"
     if args.verify:
         require(result == json.loads(report.read_text()), "result differs from raw trials")

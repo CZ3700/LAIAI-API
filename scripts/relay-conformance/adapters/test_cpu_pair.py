@@ -19,6 +19,43 @@ def sample():
 
 
 class TestCpuPair(unittest.TestCase):
+    def test_width_and_contention_are_independent(self):
+        modes = ("shared", "wide_separate", "wide_shared", "separate")
+        order = modes + modes[::-1]
+        self.assertEqual(pair.WIDTH_ORDER, order)
+        rows = []
+        for mode in order:
+            row = sample()
+            if mode.startswith("wide_"):
+                row["server"] = [2, 3, 4, 5]
+            if mode.endswith("separate"):
+                row["background"] = [6, 7]
+            rows.append(row)
+        trial = pair.compare(rows, order)
+        self.assertTrue(trial["passed"])
+        self.assertEqual([t["mode"] for t in trial["trials"]], list(order))
+        for i in range(8):
+            for key in ("server", "background"):
+                changed = copy.deepcopy(rows)
+                cpus = changed[i][key]
+                changed[i][key] = [4, 5] if cpus != [4, 5] else [2, 3, 4, 5]
+                with self.assertRaises(ValueError):
+                    pair.compare(changed, order)
+        with self.assertRaises(ValueError):
+            pair.compare(rows, pair.ORDER)
+        with self.assertRaises(ValueError):
+            pair.compare(rows[:1], order[:1])
+
+    def test_unavailable_worker_stays_distinct_from_timeout(self):
+        row = sample()
+        row.update(exit=1, failures=[dict(round=3, lane=1, verdict="invalid", sends=1)],
+                   partial_frames=7)
+        row["totals"].update(streams=1999, complete_stream_frames=999500, Successes=2999)
+        row["problems"].update(Interrupted=1, Partial=1, Unavailable=1)
+        result = pair.verdict(row, "shared")
+        self.assertFalse(result["passed"])
+        self.assertEqual((result["partial"], result["unavailable"], result["timeouts"]), (1, 1, 0))
+
     def test_order_and_placement(self):
         rows = [sample() for _ in range(4)]
         for i in (1, 2):
