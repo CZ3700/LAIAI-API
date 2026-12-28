@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"math/rand/v2"
 	"net/http"
@@ -75,6 +76,39 @@ func pollTaskIDs(ids []string) pgtype.Array[string] {
 	}
 }
 
+// Keep the projection together with the scan targets. This is the whole
+// persisted taskRun, not a reduced view of the task's routing and ownership.
+const claimedRunColumns = `r.task_id, r.initial_request_id, r.org_id, r.api_key_id,
+    r.model, r.action, r.parent_id, r.origin_provider, r.cascade_bucket,
+    r.request_hash, r.idempotency_key, r.retain_until, r.phase, r.reason_code,
+    r.stage, r.attempt, r.revision, r.bind_deadline, r.deadline, r.next_due,
+    r.lease_owner, r.lease_epoch, r.lease_until, r.poll_count, r.unknown_status_hash,
+    r.unknown_status_count, r.admitted, r.asset_reuse_disabled, r.callback_enc, r.route_enc`
+
+func readClaimedRuns(rows *sql.Rows, limit int) ([]string, map[string]*taskRun, error) {
+	defer rows.Close()
+	ids := make([]string, 0, limit)
+	byID := make(map[string]*taskRun, limit)
+	for rows.Next() {
+		r := new(taskRun)
+		err := rows.Scan(&r.TaskID, &r.InitialRequestID, &r.OrgID, &r.APIKeyID,
+			&r.Model, &r.Action, &r.ParentID, &r.OriginProvider, &r.CascadeBucket,
+			&r.RequestHash, &r.IdempotencyKey, &r.RetainUntil, &r.Phase, &r.ReasonCode,
+			&r.Stage, &r.Attempt, &r.Revision, &r.BindDeadline, &r.Deadline, &r.NextDue,
+			&r.LeaseOwner, &r.LeaseEpoch, &r.LeaseUntil, &r.PollCount, &r.UnknownStatusHash,
+			&r.UnknownStatusCount, &r.Admitted, &r.AssetReuseDisabled, &r.CallbackEnc, &r.RouteEnc)
+		if err != nil {
+			return nil, nil, err
+		}
+		ids = append(ids, r.TaskID)
+		byID[r.TaskID] = r
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return ids, byID, nil
+}
+
 // Lock the parent and its run without waiting. A renewal might hold only
 // the run, in which case a free sibling must still proceed. Recheck live
 // eligibility on UPDATE, since a due page conveys no ownership.
@@ -84,8 +118,7 @@ func (s *Service) claimDue(ctx context.Context, candidates []string, cutoff time
 	}
 	var rows []Task
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var claims []taskRun
-		err := tx.Raw(`WITH picked AS MATERIALIZED (
+		claimed, err := tx.Raw(`WITH picked AS MATERIALIZED (
             SELECT t.task_id,t.upstream_task_id<>'' AS has_remote FROM tasks t
             JOIN task_runs s ON s.task_id=t.task_id
             WHERE t.task_id=ANY(?::varchar[]) AND t.workflow_version=2 AND t.status IN ('queued','running')
@@ -98,16 +131,13 @@ func (s *Service) claimDue(ctx context.Context, candidates []string, cutoff time
             AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
             AND (r.next_due<=? OR r.task_id=?)
             AND r.unknown_status_count<? AND r.deadline>clock_timestamp()
-        RETURNING r.*`, pollTaskIDs(candidates), randHex(16), s.leaseDuration().Milliseconds(), cutoff, taskID, maxUnknownPolls).Scan(&claims).Error
-		if err != nil || len(claims) == 0 {
+        RETURNING `+claimedRunColumns, pollTaskIDs(candidates), randHex(16), s.leaseDuration().Milliseconds(), cutoff, taskID, maxUnknownPolls).Rows()
+		if err != nil {
 			return err
 		}
-		ids := make([]string, 0, len(claims))
-		byID := make(map[string]*taskRun, len(claims))
-		for i := range claims {
-			r := &claims[i]
-			byID[r.TaskID] = r
-			ids = append(ids, r.TaskID)
+		ids, byID, err := readClaimedRuns(claimed, len(candidates))
+		if err != nil || len(ids) == 0 {
+			return err
 		}
 		if err := tx.Where("task_id=ANY(?::varchar[]) AND workflow_version=2", pollTaskIDs(ids)).Find(&rows).Error; err != nil {
 			return err
