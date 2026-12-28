@@ -64,6 +64,7 @@ type Relay struct {
 	metrics        relayMetrics
 	circuits       circuitStore
 	retries        retryPool
+	usageWriters   settlementWriters
 	dispatchLimit  int
 
 	Extensions       *ExtensionStore
@@ -2254,7 +2255,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 	settleCtx, cancelSettle := context.WithTimeout(context.WithoutCancel(origReqCtx), 15*time.Second)
 	defer cancelSettle()
 	var overage = decimal.Zero
-	if err := dberr.RetryCompletionTransaction(r.DB.WithContext(settleCtx), func(tx *gorm.DB) error {
+	if err := r.commitUsage(settleCtx, hold.AccountID, func(tx *gorm.DB) error {
 		var err error
 		overage, err = ledger.SettleHoldExact(tx, hold.ID, actual, "usage", model, reason)
 		return err
