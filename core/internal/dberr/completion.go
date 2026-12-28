@@ -172,6 +172,42 @@ func (r *CompletionReserve) try(db *gorm.DB, write func(*gorm.DB) error) (bool, 
 // Only a preceding explicit connection rejection permits a different slot.
 // Acquiring a connection for the last attempt has a separate bounded wait.
 func RetryCompletion(db *gorm.DB, write func(*gorm.DB) error) error {
+	return retryCompletion(db, write, func() error { return completeAfterCapacity(db, write) })
+}
+
+// RetryAttemptBatch is only for the recorder's queued, single-statement
+// attempt insert. Ordinary opens, backoff and SQL share two seconds. After
+// four rejected calls, only a final 53300 permits a separately bounded
+// primary acquisition. Preserve the unspent time, never reset the budget.
+func RetryAttemptBatch(db *gorm.DB, write func(*gorm.DB) error) error {
+	ctx, cancel := context.WithTimeout(db.Statement.Context, 2*time.Second)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return retryCompletion(db.WithContext(ctx), write, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		deadline, _ := ctx.Deadline()
+		left := time.Until(deadline)
+		if left <= 0 {
+			return context.DeadlineExceeded
+		}
+		// Only our internal batch clock may pause. The original context
+		// remains authoritative during both acquisition and the last write.
+		return completeAfterCapacity(db, func(q *gorm.DB) error {
+			last, stop := context.WithTimeout(q.Statement.Context, left)
+			defer stop()
+			if err := last.Err(); err != nil {
+				return err
+			}
+			return write(q.WithContext(last))
+		})
+	})
+}
+
+func retryCompletion(db *gorm.DB, write func(*gorm.DB) error, afterCapacity func() error) error {
 	r := completionReserve(db)
 	var full bool
 	var attempt int
@@ -184,7 +220,7 @@ func RetryCompletion(db *gorm.DB, write func(*gorm.DB) error) error {
 			}
 		}
 		if full && attempt == maxRejectedAttempts {
-			return completeAfterCapacity(db, write)
+			return afterCapacity()
 		}
 		err := write(db)
 		full = rejectionCode(err) == "53300"

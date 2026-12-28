@@ -123,12 +123,9 @@ func (r *Recorder) attemptWorker() {
 		if len(batch) == 0 {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		db := r.db.WithContext(ctx)
-		err := dberr.RetryCompletion(db, func(q *gorm.DB) error {
+		err := dberr.RetryAttemptBatch(r.db, func(q *gorm.DB) error {
 			return q.Clauses(clause.OnConflict{DoNothing: true}).Create(&batch).Error
 		})
-		cancel()
 		if err != nil {
 			total := r.attempts.dropped.Add(int64(len(batch)))
 			r.log.Warn("attempt detail batch unavailable", "dropped", len(batch), "total", total)
