@@ -1,0 +1,9 @@
+{
+  "server": {"max_connections": 100, "superuser_reserved_connections": 3, "reserved_connections": 0},
+  "other": 8, "margin": 9,
+  "pools": {
+    "gateway": {"peak": 2, "open": 32, "idle": 12, "completion_reserve": true},
+    "admin": {"peak": 1, "open": 8, "idle": 4, "completion_reserve": false},
+    "worker": {"peak": 1, "open": 8, "idle": 4, "completion_reserve": false}
+  }
+}
