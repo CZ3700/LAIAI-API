@@ -1,6 +1,6 @@
 import unittest
 import json
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -99,6 +99,35 @@ class Results(unittest.TestCase):
             dict(package=pkg, test=name, child=0, sites=[]),
         ])
         self.assertNotIn("private", json.dumps(out))
+
+    def test_ci_prints_only_numbered_failure_sites_without_report_file(self):
+        top = "TestE09Drain"
+        pkg = gate.MODULE + "server"
+        sub = top + "/sensitive-label"
+        events = [
+            ("start", "", ""), ("run", top, ""), ("run", sub, ""),
+            ("output", sub, "  drain_test.go:191: sensitive-body"),
+            ("output", sub, "  not_in_tree_test.go:200: sensitive-body"),
+            ("fail", sub, ""), ("fail", top, ""), ("fail", "", ""),
+        ]
+        rows = [json.dumps(dict(Package=pkg, Test=test, Action=action, Output=msg))
+                for action, test, msg in events]
+        errors, output = StringIO(), StringIO()
+        with redirect_stderr(errors), redirect_stdout(output), \
+                patch("sys.argv", ["gate.py", "--items", "E09"]), \
+                patch("gate.inventory", return_value=[("E09", "server", top)]), \
+                patch("gate.subprocess.check_output", return_value=b""), \
+                patch("gate.subprocess.Popen") as run:
+            process = run.return_value.__enter__.return_value
+            process.stdout = rows
+            process.returncode = 1
+            self.assertEqual(gate.main(), 1)
+        self.assertIn("TestE09Drain child=1 sites=drain_test.go:191", errors.getvalue())
+        self.assertIn("TestE09Drain child=0 sites=-", errors.getvalue())
+        self.assertIn("failed-or-incomplete", errors.getvalue())
+        self.assertIn("0/1 FAIL", output.getvalue())
+        self.assertNotIn("sensitive", errors.getvalue() + output.getvalue())
+        self.assertNotIn("not_in_tree", errors.getvalue())
 
     def test_workspace_distinguishes_skips_children_and_failures(self):
         pkg = gate.MODULE + "server"
