@@ -108,21 +108,19 @@ type Invocation struct {
 func (Invocation) TableName() string { return "logs" }
 
 const (
-	defaultBuffer           = 4096
-	pgTotalBuffer           = 32768
-	batchSize               = 64
-	pgBatchSize             = 256
-	flushInterval           = 250 * time.Millisecond
-	dailyStatsFlushInterval = time.Second
+	defaultBuffer = 4096
+	pgTotalBuffer = 32768
+	batchSize     = 64
+	pgBatchSize   = 256
+	flushInterval = 250 * time.Millisecond
 )
 
 type recorderShard struct {
 	ch chan *Invocation
 }
 
-// Recorder：无锁热路径异步批量写入器。PostgreSQL 下按多核分片并行批量 INSERT，
-// usage_daily_stats 在内存中合并后由独立聚合协程每 1s 批量 Upsert，避免多分片行锁争用。
-// 写库失败只告警不重试（元数据尽力而为；计费事实源是 journal，不依赖本表）。
+// Recorder 异步分片写入。每批明细和对应统计同时提交，避免补算看见半批数据。
+// 队列仍为非阻塞投递，计费以 journal 为准。
 type Recorder struct {
 	attempts attemptQueue
 	db       *gorm.DB
@@ -135,13 +133,8 @@ type Recorder struct {
 	wg       sync.WaitGroup
 	dropped  atomic.Int64
 
-	dailyMu       sync.Mutex
-	dailyPending  map[dailyStatKey]*UsageDailyStat
-	dailyStop     chan struct{}
-	dailyStopOnce sync.Once
-	dailyWG       sync.WaitGroup
-	locMu         sync.RWMutex
-	locFn         func() *time.Location
+	locMu sync.RWMutex
+	locFn func() *time.Location
 }
 
 // SetLocation configures the site operational timezone provider used for real-time usage_daily_stats rollups.
@@ -177,20 +170,16 @@ func NewRecorder(db *gorm.DB, log *slog.Logger) *Recorder {
 		bSize = pgBatchSize
 	}
 	r := &Recorder{
-		db:           db,
-		log:          log.With("component", "invocation"),
-		shards:       make([]recorderShard, numShards),
-		batchSz:      bSize,
-		dailyPending: make(map[dailyStatKey]*UsageDailyStat, 64),
-		dailyStop:    make(chan struct{}),
+		db:      db,
+		log:     log.With("component", "invocation"),
+		shards:  make([]recorderShard, numShards),
+		batchSz: bSize,
 	}
 	if db != nil && db.Dialector.Name() == "postgres" {
 		r.attempts.input = make(chan Attempt, 4096)
 		r.wg.Add(1)
 		go r.attemptWorker()
 	}
-	r.dailyWG.Add(1)
-	go r.dailyWorker(r.dailyStop)
 	for i := range r.shards {
 		r.shards[i].ch = make(chan *Invocation, bufPerShard)
 		r.wg.Add(1)
@@ -223,7 +212,7 @@ func (r *Recorder) Record(inv *Invocation) {
 // Dropped 返回累计丢弃数（暴露给指标）。
 func (r *Recorder) Dropped() int64 { return r.dropped.Load() }
 
-// Close 停止接收、排空所有分片队列并同步落盘全部内存日统计（优雅停机路径调用；幂等）。
+// Close 停止接收并排空全部分片，允许重复或并发调用。
 func (r *Recorder) Close() {
 	if r == nil {
 		return
@@ -240,56 +229,32 @@ func (r *Recorder) Close() {
 		}
 	}
 	r.wg.Wait()
-	r.dailyStopOnce.Do(func() {
-		if r.dailyStop != nil {
-			close(r.dailyStop)
-		}
+}
+
+// writeBatch keeps successful log inserts recoverable even when the reporting
+// table is unavailable. Do not replay an ambiguous commit to repair a rollup.
+func (r *Recorder) writeBatch(batch []*Invocation) error {
+	loc := r.location()
+	return dberr.RetryCompletion(r.db, func(db *gorm.DB) error {
+		return db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.CreateInBatches(batch, r.batchSz).Error; err != nil {
+				return err
+			}
+			rows := AggregateDailyStats(batch, loc)
+			if err := tx.Exec("SAVEPOINT daily_rollup").Error; err != nil {
+				return err
+			}
+			if err := UpsertDailyStatRows(tx, rows); err != nil {
+				if rollback := tx.Exec("ROLLBACK TO SAVEPOINT daily_rollup").Error; rollback != nil {
+					return rollback
+				}
+				if !isMissingDailyStatsTable(err) {
+					r.log.Warn("invocation daily stats rollup failed; repair from logs", "rows", len(rows))
+				}
+			}
+			return nil
+		})
 	})
-	r.dailyWG.Wait()
-}
-
-func (r *Recorder) accumulateDailyStats(batch []*Invocation) {
-	if len(batch) == 0 {
-		return
-	}
-	r.dailyMu.Lock()
-	if r.dailyPending == nil {
-		r.dailyPending = make(map[dailyStatKey]*UsageDailyStat, len(batch))
-	}
-	foldDailyStatsInto(r.dailyPending, batch, r.location())
-	r.dailyMu.Unlock()
-}
-
-func (r *Recorder) flushDailyStats() {
-	r.dailyMu.Lock()
-	if len(r.dailyPending) == 0 {
-		r.dailyMu.Unlock()
-		return
-	}
-	snapshot := r.dailyPending
-	r.dailyPending = make(map[dailyStatKey]*UsageDailyStat, min(len(snapshot), 256))
-	r.dailyMu.Unlock()
-
-	rows := sortDailyStatMap(snapshot)
-	if err := UpsertDailyStatRows(r.db, rows); err != nil && !isMissingDailyStatsTable(err) {
-		r.log.Warn("invocation daily stats rollup failed", "rows", len(rows), "err", err)
-	}
-}
-
-func (r *Recorder) dailyWorker(stopCh <-chan struct{}) {
-	defer r.dailyWG.Done()
-	ticker := time.NewTicker(dailyStatsFlushInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			r.flushDailyStats()
-		case <-stopCh:
-			r.flushDailyStats()
-			return
-		}
-	}
 }
 
 func (r *Recorder) worker(sh *recorderShard) {
@@ -321,14 +286,9 @@ func (r *Recorder) worker(sh *recorderShard) {
 				}
 			}
 		}
-		// The worker drains at batchSz, so this is one atomic insert.
-		if err := dberr.RetryCompletion(r.db, func(db *gorm.DB) error {
-			return db.CreateInBatches(batch, r.batchSz).Error
-		}); err != nil {
+		if err := r.writeBatch(batch); err != nil {
 			total := r.dropped.Add(int64(len(batch)))
 			r.log.Error("log batch insert failed", "count", len(batch), "total_dropped", total)
-		} else {
-			r.accumulateDailyStats(batch)
 		}
 		clear(batch)
 		batch = batch[:0]
