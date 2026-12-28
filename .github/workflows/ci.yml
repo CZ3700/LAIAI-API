@@ -11,6 +11,11 @@ on:
     branches: [main, 'codex/relay-*']
   workflow_dispatch:
     inputs:
+      verify_image:
+        description: "Build a local core image and verify its container behavior on the runner"
+        type: boolean
+        required: false
+        default: false
       full_race:
         description: "Run full -race suite across ./core/... ./relay/..."
         type: boolean
@@ -379,7 +384,11 @@ jobs:
             exit 1
           fi
       - name: Shell script syntax check
-        run: bash -n infra/deploy.sh infra/backup.sh infra/release-manifest.sh infra/entrypoint.sh
+        run: |
+          for script in infra/deploy.sh infra/backup.sh infra/release-manifest.sh infra/entrypoint.sh \
+            scripts/relay-conformance/packaging/{image,ci-image}.sh; do
+            bash -n "$script"
+          done
       - name: Caddyfile offline validation
         run: |
           docker run --rm -v "$PWD/infra/Caddyfile:/etc/caddy/Caddyfile:ro" \
@@ -394,6 +403,16 @@ jobs:
             caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
       - name: Check opt-in kernel overlays without accessing a Docker daemon
         run: python3 -B scripts/relay-conformance/packaging/check.py
+      - name: Set up the independent image verifier toolchain
+        if: github.event_name == 'workflow_dispatch' && inputs.verify_image
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
+          cache-dependency-path: core/go.sum
+      - name: Build and verify the core image without publishing
+        if: github.event_name == 'workflow_dispatch' && inputs.verify_image
+        timeout-minutes: 30
+        run: bash scripts/relay-conformance/packaging/ci-image.sh
       - name: Docker Compose config validation
         env:
           POSTGRES_PASSWORD: ci

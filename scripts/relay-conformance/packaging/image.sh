@@ -108,11 +108,33 @@ check_endpoint() {
   echo "$host$path HTTP $want"
 }
 vendor=/doubao/api/v3/contents/generations/tasks
+# Only the disposable internal database is in scope. Check the observed
+# failure and the absence of initialized tables, not just the exit status.
+reject_start() {
+  local alias=$1 mode=$2 want=$3 marker=$4 rc
+  start "$alias" "${lock[@]}" --tmpfs /tmp:rw,size=64m "${cfg[@]}" \
+    -e LAIAI_ROLE=all -e LAIAI_MIGRATION_MODE="$mode" "$img"
+  rc=$(timeout 20 docker --host=unix:///var/run/docker.sock wait "$net-$alias")
+  test "$rc" = "$want"
+  d logs "$net-$alias" 2>&1 | grep -F "$marker" >/dev/null
+  test "$(d exec "$net-pg" psql -XqwAt -U relaytest -d relay \
+    -c "SELECT count(*) FROM pg_tables WHERE schemaname='public'")" = 0
+  echo "PASS startup $alias rejected exit=$rc tables=0"
+}
+reject_start previous verify 1 'FAIL: read-only schema check rejected the target'
+reject_start unknown invalid 2 'FATAL: LAIAI_MIGRATION_MODE must be auto or verify'
+reject_start empty '' 2 'FATAL: LAIAI_MIGRATION_MODE must be auto or verify'
 service all
 ready all 127.0.0.1:8080 all
 schema
 check_endpoint all 127.0.0.1:8080 "$vendor" 404
 stop_core all
+start verified "${lock[@]}" --tmpfs /tmp:rw,size=64m "${cfg[@]}" \
+  -e LAIAI_ROLE=all -e LAIAI_MIGRATION_MODE=verify "$img"
+ready verified 127.0.0.1:8080 all
+d logs "$net-verified" 2>&1 | grep -Fx 'OK: read-only PostgreSQL schema check passed' >/dev/null
+echo "PASS startup verified read-only head"
+stop_core verified
 cfg+=(--env-file "$sandbox/extra.env")
 for role in gateway admin worker; do service "$role"; done
 for role in gateway admin worker; do ready "$role" 127.0.0.1:8080 "$role"; done
