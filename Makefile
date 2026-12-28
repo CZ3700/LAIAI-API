@@ -16,6 +16,7 @@ toolchain-check: ## 核验已安装 Go 安全基线（禁止自动下载替代�
 vet: toolchain-check ## go vet 全 workspace
 	cd core && go vet ./...
 	cd relay && go vet ./...
+	go vet scripts/relay-conformance/ci/*.go
 
 migrate-lint: toolchain-check ## 迁移安全 lint（破坏性 DDL 即 fail；离线无需 DB）
 	cd core && go run ./cmd/schema-doctor -lint -dir ../migrations
@@ -37,8 +38,8 @@ relay-conformance: toolchain-check relay-evidence-test ## 中转基线与内核�
 	python3 -B scripts/relay-conformance/gate.py
 
 test: toolchain-check ## 全部测试（纯 Go sqlite，无 CGO，启用 sonic JSON）
-	cd core && go test -tags=sonic ./... -count=1
-	cd relay && go test -tags=sonic ./... -count=1
+	go test -count=1 scripts/relay-conformance/ci/*.go
+	go run scripts/relay-conformance/ci/groups.go ./core/... ./relay/...
 
 build: toolchain-check ## 编译检查（不产出二进制）
 	cd core && go build -tags=sonic -o /dev/null ./...

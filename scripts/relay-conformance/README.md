@@ -21,6 +21,17 @@ python3 -B scripts/relay-conformance/benchmark_gate.py --self-test
 
 `benchmark_gate.py` 分析成对场景结果。自测仅验证统计程序。缺少相同配置、足够轮数、请求数、池预算或正确性数据时，不能据此宣布性能达标。功能测试也不能替代真实供应商、长时间稳定性和受控负载验收。
 
+## 本地和 CI 的测试分组
+
+`make test` 保留 `sonic`、单次执行和两个模块。先验证[分组器](ci/groups.go)，再由 `go list` 解析选择的包。仅 `core/internal/server` 编译一次测试二进制，在源包目录执行。普通构建 6 组，竞态构建 24 组，均按顶层名称排序后轮转分配，组内使用原测试二进制的执行顺序。每组单独保留 10 分钟超时。其他包继续直接运行 `go test`。固定测试清单、负载验收和单用例超时保持不变。
+
+```sh
+go run scripts/relay-conformance/ci/groups.go -race ./core/... ./relay/...
+go run scripts/relay-conformance/ci/groups.go -race ./core/internal/server
+```
+
+每组依次执行，逐条核对顶层开始、通过或跳过，检查子测试失败和进程返回。每个顶层名称只能出现在一组。跳过单列，不能作为外部供应商验收。清单为空、无法解析、少跑、多跑、重复执行、缺少结束事件或进程失败都会阻断。分组进程不会输出原始测试正文，定位失败时在隔离环境直接按顶层名称单跑。组与组之间不共享进程缓存，另用 `gate.py --workspace --race` 验证整包长时间共存时的行为。两份结果分别保留。
+
 ## 厂商任务的独立对照
 
 [mj-proxy 创建与首次查询](midjourney/README.md)包含 17 个场景。新旧入口、上游受理证据、首次查询和两种身份的结果分别记录。核对拒绝与待确认时保留上游实际派发次数。

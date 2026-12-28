@@ -1,0 +1,74 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestGroupInventory(t *testing.T) {
+	g, err := testGroups("TestD\nExampleFoo\nTestC\nBenchmarkIgnored\nTestB\nFuzzSeed\nTestA\n", 3)
+	if err != nil || fmt.Sprint(g) != "[[ExampleFoo TestB] [FuzzSeed TestC] [TestA TestD]]" {
+		t.Fatalf("unexpected groups %v err=%v", g, err)
+	}
+	large, err := testGroups("TestB\nTestA\n", 24)
+	if err != nil || len(large) != 2 || !slices.Equal(large[0], []string{"TestA"}) {
+		t.Fatalf("extra groups %v err=%v", large, err)
+	}
+	for _, list := range []string{"", "TestX\nTestX", "TestA\nunexpected", "BenchmarkX", "TestA|TestB", "TestX/child", "TestA\nskipped TestB"} {
+		if _, err := testGroups(list, 4); err == nil {
+			t.Fatal("accepted invalid inventory")
+		}
+	}
+	if _, err := testGroups("TestA", 0); err == nil {
+		t.Fatal("invalid group count")
+	}
+}
+
+func TestGroupReceipts(t *testing.T) {
+	run := `{"Action":"run","Test":"TestA"}`
+	pass := `{"Action":"pass","Test":"TestA"}`
+	skip := `{"Action":"skip","Test":"TestA"}`
+	other := `{"Action":"run","Test":"TestExtra"}`
+	failed := `{"Action":"fail","Test":"TestA/case"}`
+	ok := `{"Action":"pass"}`
+	child := `{"Action":"pass","Test":"TestA/sub"}`
+	noise := `{"Action":"output","Test":"TestA","Output":"PRIVATE-CONTENT"}`
+	check := func(events ...string) (int, error) {
+		t.Helper()
+		return receipts(strings.NewReader(strings.Join(events, "\n")), []string{"TestA"})
+	}
+	if n, err := check(run, noise, child, pass, ok); err != nil || n != 0 {
+		t.Fatalf("pass %d %v", n, err)
+	}
+	if n, err := check(run, skip, ok); err != nil || n != 1 {
+		t.Fatalf("skip %d %v", n, err)
+	}
+	for _, stream := range [][]string{
+		{run, pass}, {run, ok}, {pass, ok}, {pass, run, ok}, {run, run, pass, ok},
+		{run, pass, skip, ok}, {run, pass, other, ok}, {run, failed, pass, ok},
+		{run, noise, `{"Action":"fail"}`}, {run, pass, ok, ok}, {ok, run, pass},
+		{run, pass, ok, "bad-event"}, {run, pass, ok, noise},
+		{run, `{"Action":"run","Test":"TestExtra/case"}`, pass, ok},
+	} {
+		if _, err := check(stream...); err == nil || strings.Contains(err.Error(), "PRIVATE-CONTENT") {
+			t.Fatal("invalid run accepted or raw output disclosed")
+		}
+	}
+}
+
+func TestCompiledGroup(t *testing.T) {
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := []string{"TestGroupInventory", "TestGroupReceipts"}
+	if n, err := runGroup(bin, ".", names); err != nil || n != 0 {
+		t.Fatalf("real test stream, skipped=%d err=%v", n, err)
+	}
+	if _, err := runGroup(bin, ".", []string{"TestMissingFromBinary"}); err == nil {
+		t.Fatal("zero executed tests accepted")
+	}
+}

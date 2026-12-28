@@ -95,7 +95,7 @@ jobs:
 
           if [ "${RUN_FULL_RACE}" = "1" ]; then
             echo "Running full -race suite: ./core/... ./relay/..."
-            go test -tags=sonic -race -count=1 -timeout=10m ./core/... ./relay/...
+            go run scripts/relay-conformance/ci/groups.go -race ./core/... ./relay/...
             exit 0
           fi
 
@@ -106,7 +106,7 @@ jobs:
 
           mapfile -t RACE_PKGS < <(printf '%s\n' "${RAW_PKGS[@]}" | sort -u)
           echo "Running incremental -race on changed package(s): ${RACE_PKGS[*]}"
-          go test -tags=sonic -race -count=1 -timeout=10m "${RACE_PKGS[@]}"
+          go run scripts/relay-conformance/ci/groups.go -race "${RACE_PKGS[@]}"
 
   web-react:
     runs-on: ubuntu-latest

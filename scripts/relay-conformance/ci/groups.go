@@ -1,0 +1,221 @@
+// Run the existing Go checks with a bounded per-process timeout. Only the
+// server test binary is partitioned. Full in-process checks use gate.py.
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"go/token"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+)
+
+const server = "github.com/laiai/laiai-next/core/internal/server"
+
+func main() {
+	race := flag.Bool("race", false, "enable race detection")
+	flag.Parse()
+	if err := run(flag.Args(), *race); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(patterns []string, race bool) error {
+	if len(patterns) == 0 {
+		return errors.New("package selection is empty")
+	}
+	build := []string{"-tags=sonic"}
+	count := 6
+	if race {
+		build = append(build, "-race")
+		count = 24
+	}
+	// Ask Go to resolve build constraints and overlaps exactly once.
+	cmd := exec.Command("go", slices.Concat([]string{"list"}, build, patterns)...)
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return err
+	}
+	pkgs := strings.Fields(string(out))
+	if len(pkgs) == 0 {
+		return errors.New("no matching Go packages")
+	}
+	hasServer := slices.Contains(pkgs, server)
+	others := slices.DeleteFunc(pkgs, func(p string) bool { return p == server })
+	if len(others) != 0 {
+		args := append([]string{"test", "-count=1", "-timeout=10m"}, build...)
+		cmd = exec.Command("go", append(args, others...)...)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			return err
+		}
+	}
+	if !hasServer {
+		return nil
+	}
+	return runServer(build, count)
+}
+
+func testGroups(inventory string, count int) ([][]string, error) {
+	if count < 1 {
+		return nil, errors.New("empty group count")
+	}
+	var names []string
+	for line := range strings.Lines(inventory) {
+		name := strings.TrimSpace(line)
+		if !token.IsIdentifier(name) {
+			return nil, errors.New("unexpected output in test inventory")
+		}
+		if strings.HasPrefix(name, "Benchmark") {
+			continue
+		} // go test does not run benchmarks
+		if !strings.HasPrefix(name, "Test") && !strings.HasPrefix(name, "Fuzz") && !strings.HasPrefix(name, "Example") {
+			return nil, errors.New("unknown test type")
+		}
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return nil, errors.New("no server tests")
+	}
+	slices.Sort(names)
+	groups := make([][]string, min(len(names), count))
+	for i, name := range names {
+		if i > 0 && names[i-1] == name {
+			return nil, fmt.Errorf("duplicate test %s", name)
+		}
+		j := i % len(groups)
+		groups[j] = append(groups[j], name)
+	}
+	return groups, nil
+}
+
+func runServer(build []string, count int) error {
+	dir, err := os.MkdirTemp("", "laiai-ci-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	bin, err := filepath.Abs(filepath.Join(dir, "server.test"))
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command("go", slices.Concat([]string{"test", "-c", "-o", bin}, build, []string{server})...)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return err
+	}
+	const cwd = "core/internal/server"
+	list := exec.Command(bin, "-test.list=.", "-test.timeout=10m")
+	list.Dir = cwd
+	raw, err := list.Output()
+	if err != nil {
+		return fmt.Errorf("list server tests: %w", err)
+	}
+	groups, err := testGroups(string(raw), count)
+	if err != nil {
+		return err
+	}
+	total, skipped := 0, 0
+	for i, tests := range groups {
+		fmt.Printf("server group %d/%d, %d top-level tests\n", i+1, len(groups), len(tests))
+		started := time.Now()
+		n, err := runGroup(bin, cwd, tests)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("group %d complete in %.3fs, passed=%d skipped=%d\n", i+1, time.Since(started).Seconds(), len(tests)-n, n)
+		total += len(tests)
+		skipped += n
+	}
+	fmt.Printf("ok  %s  passed=%d skipped=%d groups=%d\n", server, total-skipped, skipped, len(groups))
+	return nil
+}
+
+func runGroup(bin, cwd string, tests []string) (int, error) {
+	cmd := exec.Command("go", "tool", "test2json", "-p", server, "-t", bin,
+		"-test.v=test2json", "-test.count=1", "-test.timeout=10m",
+		"-test.run=^("+strings.Join(tests, "|")+")$")
+	cmd.Dir = cwd
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return 0, err
+	}
+	if err := cmd.Start(); err != nil {
+		return 0, err
+	}
+	n, checkErr := receipts(pipe, tests)
+	// Let the test finish even if a failed subtest caused an early return.
+	_, _ = io.Copy(io.Discard, pipe)
+	return n, errors.Join(checkErr, cmd.Wait())
+}
+
+// Never print raw test output. Require exactly one start and one final verdict
+// per inventoried top-level name as well as a successful package exit.
+func receipts(stream io.Reader, tests []string) (int, error) {
+	state := make(map[string]string, len(tests))
+	for _, name := range tests {
+		state[name] = "pending"
+	}
+	decoder := json.NewDecoder(stream)
+	done, skipped := false, 0
+	for {
+		var event struct{ Action, Test string }
+		err := decoder.Decode(&event)
+		if err == io.EOF {
+			break
+		}
+		if err != nil || done {
+			return 0, errors.New("malformed or trailing server event")
+		}
+		name, _, child := strings.Cut(event.Test, "/")
+		if event.Action == "fail" {
+			if _, ok := state[name]; ok {
+				return 0, fmt.Errorf("server test failed: %s", name)
+			}
+			return 0, errors.New("server test process failed")
+		}
+		if name == "" {
+			done = event.Action == "pass"
+			continue
+		}
+		if child {
+			if event.Action == "run" && state[name] != "running" {
+				return 0, errors.New("subtest outside its planned parent")
+			}
+			continue
+		}
+		switch event.Action {
+		case "run":
+			if state[name] != "pending" {
+				return 0, errors.New("duplicate or unplanned test")
+			}
+			state[name] = "running"
+		case "pass", "skip":
+			if state[name] != "running" {
+				return 0, errors.New("unmatched test result")
+			}
+			state[name] = event.Action
+			if event.Action == "skip" {
+				skipped++
+			}
+		}
+	}
+	if !done {
+		return 0, errors.New("missing successful package result")
+	}
+	for _, name := range tests {
+		if state[name] != "pass" && state[name] != "skip" {
+			return 0, fmt.Errorf("missing result: %s", name)
+		}
+	}
+	return skipped, nil
+}
