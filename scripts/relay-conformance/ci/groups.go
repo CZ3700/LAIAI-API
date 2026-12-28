@@ -17,7 +17,10 @@ import (
 	"time"
 )
 
-const server = "github.com/laiai/laiai-next/core/internal/server"
+const (
+	server      = "github.com/laiai/laiai-next/core/internal/server"
+	adapterHost = "github.com/laiai/laiai-next/core/internal/adapterhost"
+)
 
 func main() {
 	race := flag.Bool("race", false, "enable race detection")
@@ -49,11 +52,10 @@ func run(patterns []string, race bool) error {
 	if len(pkgs) == 0 {
 		return errors.New("no matching Go packages")
 	}
-	hasServer := slices.Contains(pkgs, server)
-	others := slices.DeleteFunc(pkgs, func(p string) bool { return p == server })
-	if len(others) != 0 {
+	batches, hasServer := packageBatches(pkgs)
+	for _, batch := range batches {
 		args := append([]string{"test", "-count=1", "-timeout=10m"}, build...)
-		cmd = exec.Command("go", append(args, others...)...)
+		cmd = exec.Command("go", append(args, batch...)...)
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 		if err := cmd.Run(); err != nil {
 			return err
@@ -63,6 +65,26 @@ func run(patterns []string, race bool) error {
 		return nil
 	}
 	return runServer(build, count)
+}
+
+// The adapter host enforces a 10 ms wall-clock event deadline across an
+// actual process boundary. Finish compiling and running unrelated packages
+// before starting that test. Keep the same flags, selection and failure path.
+func packageBatches(pkgs []string) ([][]string, bool) {
+	var ordinary []string
+	for _, pkg := range pkgs {
+		if pkg != server && pkg != adapterHost {
+			ordinary = append(ordinary, pkg)
+		}
+	}
+	var batches [][]string
+	if len(ordinary) > 0 {
+		batches = append(batches, ordinary)
+	}
+	if slices.Contains(pkgs, adapterHost) {
+		batches = append(batches, []string{adapterHost})
+	}
+	return batches, slices.Contains(pkgs, server)
 }
 
 func testGroups(inventory string, count int) ([][]string, error) {

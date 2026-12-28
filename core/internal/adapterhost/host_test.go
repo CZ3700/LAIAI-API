@@ -75,18 +75,21 @@ func checkIsolatedWorker(t *testing.T, config Config) {
 		t.Fatalf("dead worker: %v", err)
 	}
 	for _, tc := range []struct {
+		name   string
 		script string
 		want   error
 	}{
-		{`while(true){}`, ErrTimeout}, {`throw new Error("must-not-leak")`, ErrTransform}, {`return "hello"`, ErrInvalid},
-		{`return {state:{data:"X".repeat(65536)},output:{text:"x"}}`, ErrInvalid},
+		{"infinite loop", `while(true){}`, ErrTimeout},
+		{"script error", `throw new Error("must-not-leak")`, ErrTransform},
+		{"non-object output", `return "hello"`, ErrInvalid},
+		{"oversized state", `return {state:{data:"X".repeat(65536)},output:{text:"x"}}`, ErrInvalid},
 	} {
 		session := open(strings.Replace(testScript, "const i=(s.i||0)+1;return {output:{text:x.value+i},state:{i}}", tc.script, 1))
 		if _, err := session.Call(ctx, "decodeEvent", 1, json.RawMessage(`{}`)); !errors.Is(err, tc.want) {
-			t.Errorf("got %v want %v", err, tc.want)
+			t.Errorf("%s: got %v want %v", tc.name, err, tc.want)
 		}
 		if _, err := session.Call(ctx, "decode", 0, json.RawMessage(`{}`)); !errors.Is(err, ErrUnavailable) {
-			t.Error("worker not discarded")
+			t.Errorf("%s: worker not discarded", tc.name)
 		}
 	}
 	clean := open(strings.Replace(testScript, "const i=(s.i||0)+1", "if(globalThis.seen || Array.prototype.seen) throw Error(); globalThis.seen=Array.prototype.seen=true; const i=(s.i||0)+1", 1))
