@@ -238,7 +238,8 @@ def capture_pools(nodes, index, stats, required):
             if (event.get("node") != f"node{number}" or event.get("marker") != f"{stage}-{index}"
                     or not valid_pool(event.get("values"), limits[0])):
                 return invalid
-            row[stage] = event["values"]
+            # Keep the boundary independent of reusable input events.
+            row[stage] = event["values"].copy()
         row["warm"] = pool_change(row["pre"], row["begin"])
         row["measured"] = pool_change(row["begin"], row["end"])
         if any(n < 0 for phase in ("warm", "measured") for n in row[phase].values()):
