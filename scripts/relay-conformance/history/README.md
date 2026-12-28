@@ -52,6 +52,46 @@ python3 -B "$P" --base "$BASE" --out "$PROFILES" --verify --snapshot "$snapdir/c
 
 离线工具拒绝不完整的分组计数、缺失或多余字段、顺序异常和大于 8 MiB 的输入。不能截断后复核。仅输出渠道号、归属类型、判断与计数。`--snapshot` 与 `--inventory` 分别核对数据库配置与候选接口的判定，两者独立运行。快照并非签名，需另核原始摘要和来源。升级前后分别导出同一批数据。出现任何待确认项都不得据此批准放量。`TestPGChannelUpgradeProjection` 在临时库里对同一批 201 个平台渠道和 6 个停用的组织渠道执行两次投影，要求升级前后逐字节一致。
 
+### 旧任务和账本
+
+[账本投影](ledger_snapshot.sql)只使用迁移 0015 已有的列。仅在明确授权的静止隔离副本执行。本地临时测试库与真实副本分开。连接变量指向隔离 Unix 套接字。只读角色需能读取完整的四张表 `ledger_accounts`、`ledger_journal`、`ledger_holds` 和 `tasks` 中本查询涉及的列。若启用了行级筛选，需先确认完整性。查询涉及全表聚合和关联，在同一条语句里核对所有组织，不写入任何数据。非只读事务拿不到报告。
+
+在副本升级前执行以下导出。保持业务进程停写且不切换数据库和搜索路径，完成独立的迁移演练后再导出第二份。变量在同一个 shell 下使用。脚本本身不连接数据库。
+
+```sh
+set -eu
+umask 077
+snapdir=$(mktemp -d)
+D=scripts/relay-conformance/history
+export_ledger_counts() {
+  psql -X -Atq -v ON_ERROR_STOP=1 -h "$COPY_SOCKET" -p "$COPY_PORT" -U "$COPY_READER" -d "$COPY_DB" \
+    -c 'BEGIN READ ONLY' -f "$D/ledger_snapshot.sql" -c 'COMMIT' > "$1"
+  test -s "$1"
+}
+export_ledger_counts "$snapdir/before.json"
+```
+
+副本迁移完成后，业务进程保持停写。
+
+```sh
+export_ledger_counts "$snapdir/after.json"
+python3 -I -B "$D/ledger_snapshot.py" --before "$snapdir/before.json" --after "$snapdir/after.json"
+```
+
+| 退出码 | 结果 | 处理 |
+| --- | --- | --- |
+| 0 | `consistent` | 两份报告计数相同，本次未发现列出的异常和在途项目。仍要核对备份、旧列摘要和受理凭据。 |
+| 1 | `in_flight` | 两侧相同且没有列出的异常，但仍有活动冻结或排队、运行中的任务。保留兼容进程，独立验证收尾和排空。 |
+| 1 | `review` | 发现计数变化、异常或四张表全部为空。即便升级后某个异常消失也要追溯。 |
+| 2 | `invalid` | 两份是同一文件、缺文件、字段或计数不合法等。确认文件来自规定的两个时点，重新导出。 |
+
+- `missing_accounts` 包含只有历史流水或已关闭冻结的缺失账户。`posted_drift` 和 `held_drift` 只统计存在的账户，按账户核对入账、活动冻结差额，不能在不同账户间抵消。
+- `invalid_holds` 统计状态、金额异常。`capture_mismatch` 按冻结核对实扣流水条数、金额、账户与引用。零消费不写实扣流水，超额补扣用独立的借记流水。`orphan_captures` 按流水统计没有对应冻结的实扣。
+- `task_binding` 检查任务、冻结、账户类型、组织与引用。`task_state` 只核对已正确绑定的任务。`unbound_active_tasks` 反查未关联任务的活动任务冻结。不同计数有交集。历史导入、特殊过账或归档也可能需要复核，不能自动作坏账判断。
+- 只出 15 个计数和格式版本。不能根据计数相同推断每一行、金额、凭据归属或外部受理状态完全相同。发现异常请按[旧版空账户核对](../../../docs/relay-kernel/验证与回退.md#旧版空账户和无法归属的冻结)逐笔处理，不自动重放或调整资金。
+
+在一次性测试库中执行 `go test -tags=sonic -race -count=1 -run '^TestPG(Ledger|Channel)UpgradeProjection$' ./core/internal/server`。另在本目录执行 `python3 -B -m unittest test_ledger_snapshot`。
+
 ## 历史回放
 
 使用 `be8e318` 的整个测试清单，对照旧版与当前内核。在本地普通用户、干净的候选工作树中运行。需要 Go 1.26.10、已有模块缓存、Git 对象和 PostgreSQL 16 工具。macOS 使用本机回环沙盒，Linux 需预先进入只有回环设备的独立网络命名空间。不要传入生产环境变量或真实密钥。

@@ -14,9 +14,9 @@ import (
 	"gorm.io/gorm"
 )
 
-// Both sides of the upgrade must permit the same read-only projection,
-// including disabled and organization-owned channels beyond page one.
-func TestPGChannelUpgradeProjection(t *testing.T) {
+// Each projection reads the same isolated schema before and after the upgrade.
+func openPGProjectionFixture(t *testing.T) (*gorm.DB, func() int) {
+	t.Helper()
 	db := openIsolatedPGTestDB(t)
 	dir := os.DirFS("../../../migrations")
 	versions := checkedMigrationVersions(t, dir)
@@ -35,6 +35,19 @@ func TestPGChannelUpgradeProjection(t *testing.T) {
 	if ran, err := migrate.Up(db, history); err != nil || len(ran) != 15 {
 		t.Fatalf("legacy migrations=%d err=%v", len(ran), err)
 	}
+	return db, func() int {
+		t.Helper()
+		if ran, err := migrate.Up(db, dir); err != nil || len(ran) != len(versions)-15 {
+			t.Fatalf("upgrade migrations=%d err=%v", len(ran), err)
+		}
+		return len(versions)
+	}
+}
+
+// Both sides of the upgrade must permit the same read-only projection,
+// including disabled and organization-owned channels beyond page one.
+func TestPGChannelUpgradeProjection(t *testing.T) {
+	db, upgrade := openPGProjectionFixture(t)
 	mediaSQL(t, db, `INSERT INTO channels (name,provider,base_url,credential_enc,owner_org_id,converter,status)
 		SELECT 'fixture-'||i,'openai','local-only','omit-this-value',0,'',1 FROM generate_series(1,201) AS i`)
 	names := []string{"bedrock_bearer", "coze_chat", "dify_chat", "jimeng_gateway", "spark_ws", "vertex_express", "xai_video"}
@@ -89,11 +102,9 @@ func TestPGChannelUpgradeProjection(t *testing.T) {
 			t.Fatal("missing organization choice")
 		}
 	}
-	if ran, err := migrate.Up(db, dir); err != nil || len(ran) != len(versions)-15 {
-		t.Fatalf("upgrade migrations=%d err=%v", len(ran), err)
-	}
+	version := upgrade()
 	if read() != first {
 		t.Fatal("channel projection changed after upgrade")
 	}
-	t.Logf("upgrade %d to %d platform=%d organization=%d sha256=%x", 15, len(versions), view.Platform, view.Organization, sha256.Sum256([]byte(first)))
+	t.Logf("upgrade %d to %d platform=%d organization=%d sha256=%x", 15, version, view.Platform, view.Organization, sha256.Sum256([]byte(first)))
 }
