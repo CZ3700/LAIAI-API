@@ -112,6 +112,8 @@ func drainInFlight(t *testing.T, proxy cutover) {
 	var wg sync.WaitGroup
 	defer func() { unblock(); cancel(); wg.Wait() }()
 	done := make(chan error, clients)
+	var streamMu sync.Mutex
+	streamIDs := make([]string, 0, streams+1)
 	send := func(base, path, body, idem string) error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, strings.NewReader(body))
 		if err != nil {
@@ -140,6 +142,10 @@ func drainInFlight(t *testing.T, proxy cutover) {
 			}
 		} else if resp.StatusCode != 200 || !strings.Contains(string(b), "[DONE]") {
 			return fmt.Errorf("stream %d %.140s", resp.StatusCode, b)
+		} else {
+			streamMu.Lock()
+			streamIDs = append(streamIDs, resp.Header.Get("X-Request-Id"))
+			streamMu.Unlock()
 		}
 		return nil
 	}
@@ -235,6 +241,65 @@ func drainInFlight(t *testing.T, proxy cutover) {
 	}
 	wg.Wait()
 	checkDrainedRealtime(t, ctx, rig, requests)
+	checkDrainedStreams(t, ctx, rig, streamIDs, streams+1)
+}
+
+// The 40 original streams and the request to the surviving peer may
+// finish sending before their logging goroutines run. Reconcile each ID
+// independently, including a separate debit when cost exceeds the hold.
+func checkDrainedStreams(t *testing.T, ctx context.Context, rig *mediaRig, ids []string, want int) {
+	t.Helper()
+	seen := make(map[string]bool, want)
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			t.Fatal("missing or duplicate stream request ID")
+		}
+		seen[id] = true
+	}
+	if len(seen) != want {
+		t.Fatalf("received %d stream IDs, want %d", len(seen), want)
+	}
+
+	const receipts = `WITH streams AS (
+		SELECT request_id, org_id, status, status_code, cost_usd
+		FROM logs WHERE org_id=? AND request_id IN ?
+	)
+	SELECT (SELECT count(*) FROM streams), count(*), count(DISTINCT s.request_id),
+	       count(o.id)
+	FROM streams s
+	JOIN ledger_holds h ON h.idempotency_key='relay:'||s.request_id
+	JOIN ledger_accounts a ON a.id=h.account_id AND a.org_id=s.org_id AND a.type='user_credit'
+	JOIN ledger_journal j ON j.hold_id=h.id AND j.account_id=a.id AND j.kind='capture'
+	LEFT JOIN ledger_journal o ON o.idempotency_key='overage:'||h.id
+	WHERE s.status='success' AND s.status_code=200 AND s.cost_usd>0
+	  AND h.status=1 AND h.ref_type='usage' AND h.ref_id='test-model'
+	  AND h.captured_amount=least(h.amount,s.cost_usd)
+	  AND j.idempotency_key='capture:'||h.id AND j.ref_type=h.ref_type AND j.ref_id=h.ref_id
+	  AND j.delta=-h.captured_amount AND j.delta+coalesce(o.delta,0)=-s.cost_usd
+	  AND (o.id IS NOT NULL)=(s.cost_usd>h.amount)
+	  AND (o.id IS NULL OR (o.account_id=a.id AND o.kind='debit' AND o.delta<0
+	       AND o.ref_type='usage_overage' AND o.ref_id=h.ref_id
+	       AND o.balance_after=j.balance_after+o.delta))`
+	for {
+		var logs, rows, matched, extra int
+		err := rig.peer.WithContext(ctx).Raw(receipts, rig.org, ids).
+			Row().Scan(&logs, &rows, &matched, &extra)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if logs >= want {
+			if logs != want || rows != want || matched != want {
+				t.Fatalf("stream receipts: logs=%d rows=%d matched=%d want=%d", logs, rows, matched, want)
+			}
+			t.Logf("stream drain: %d unique matched receipts including %d excess debits", matched, extra)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("stream drain: pending logs=%d", want-logs)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
 
 // The final frame is sent after settlement. Logs and per-turn attempts
