@@ -283,6 +283,94 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class PoolWindows(unittest.TestCase):
+    def setUp(self):
+        self.nodes = []
+        for node in (1, 2):
+            records = [dict(kind="config", sql_open=128)]
+            for marker, n in (("pre", 7), ("begin", 11), ("end", 13)):
+                values = dict(limit=128, opened=n, busy=node, idle=n-node, waits=node*n,
+                              wait_ns=n*1000, idle_closed=n, idle_time_closed=7, lifetime_closed=0)
+                records.append(dict(kind="primary_pool", node=f"node{node}", marker=f"{marker}-3", values=values))
+            self.nodes.append(records)
+
+    def test_separate_preheat_and_measurement(self):
+        from evidence import capture_pools
+        stats = {}
+        self.assertEqual(capture_pools(self.nodes, 3, stats, True), [])
+        a, b = stats["db_pools"]
+        self.assertEqual(a["pre"]["idle"], 6)
+        self.assertEqual(b["end"]["idle"], 11)
+        self.assertEqual(a["warm"]["waits"], 4)
+        self.assertEqual(b["measured"]["waits"], 4)
+        self.assertEqual(b["warm"]["wait_ns"], 4000)
+        self.assertEqual(a["measured"]["idle_closed"], 2)
+        self.assertNotIn("opened", b["warm"])
+        self.assertEqual(len(a["measured"]), 5)
+
+    def test_each_node_needs_all_ordered_boundaries(self):
+        from evidence import capture_pools
+        a, b = self.nodes
+        for j, bad in enumerate([[], [a, b[:-1]], [a[1:], b], [a + a[-1:], b],
+                                 [b, a], [a, a], [a, b[::-1]], [a, b + b[:1]]]):
+            with self.subTest(case=j):
+                stats = {}
+                self.assertTrue(capture_pools(bad, 3, stats, True))
+                self.assertNotIn("db_pools", stats)
+        self.assertTrue(capture_pools([a], 2, {}, True))
+        self.assertFalse(capture_pools([a], 3, {}, True))
+
+    def test_reject_invalid_values_even_if_other_node_advances(self):
+        from evidence import capture_pools
+        keys = list(self.nodes[1][2]["values"])
+        edits = [(key, val) for key in keys for val in (None, True, -1, "1", 1.0, 2**63)]
+        edits.extend([("limit", 127), ("idle", 1), ("busy", 0), ("opened", 129),
+                      ("idle_time_closed", 6), ("wait_ns", 6999), ("waits", 13), ("other", 1)])
+        for name, value in edits:
+            with self.subTest(field=name, value=value):
+                nodes, stats = deepcopy(self.nodes), {}
+                nodes[1][2]["values"][name] = value
+                self.assertTrue(capture_pools(nodes, 3, stats, True))
+                self.assertNotIn("db_pools", stats)
+        for stage in (1, 2, 3):
+            nodes = deepcopy(self.nodes)
+            del nodes[1][stage]["values"]["wait_ns"]
+            self.assertTrue(capture_pools(nodes, 3, {}, True))
+        nodes = deepcopy(self.nodes)
+        nodes[0][3]["values"].update(opened=129, idle=128)
+        self.assertTrue(capture_pools(nodes, 3, {}, True))
+
+    def test_rolling_counter_continuity_excludes_gauges(self):
+        from evidence import capture_pools, pools_continuous
+        start, later = {}, {}
+        self.assertFalse(capture_pools(self.nodes, 3, start, True))
+        self.assertFalse(pools_continuous(start, {}))
+        self.assertFalse(pools_continuous({}, start))
+        self.assertFalse(pools_continuous(start, start))
+        for node in self.nodes:
+            for event in node[1:]:
+                values = event["values"]
+                values["waits"] += 50
+                values["wait_ns"] += 6000
+                values["idle_closed"] += 6
+        self.assertFalse(capture_pools(self.nodes, 3, later, True))
+        self.assertTrue(pools_continuous(start, later))
+        later["db_pools"][1]["pre"]["waits"] = 25
+        self.assertFalse(pools_continuous(start, later))
+
+    def test_legacy_no_inference_and_unknown_version(self):
+        from evidence import capture_pools
+        import run
+        for version in (None, 1, "unknown"):
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "pool observation"):
+                run.pair_summary(None, {}, {}, {"pool_observation": version}, {})
+        stats = {}
+        self.assertFalse(capture_pools([[dict(kind="config")]], 1, stats, False))
+        self.assertNotIn("db_pools", stats)
+        self.assertTrue(capture_pools(self.nodes, 3, stats, False))
+        self.assertNotIn("db_pools", stats)
+
+
 class DenialWindows(unittest.TestCase):
     def setUp(self):
         from evidence import check_runtime
