@@ -339,6 +339,43 @@ def reconcile_usage(nodes):
     return first
 
 
+# Only for the fixed R14 fixture. Each million input/output tokens costs
+# 2/6 USD. A client that finishes after cutoff still received the reply.
+FIXTURE_TOKENS = {
+    "json": (256, 1024),
+    "sse": (256, 1024),
+    "tools": (256, 1024),
+    "long": (32768, 1024),
+    "embeddings": (256, 0),
+}
+
+
+def settlement_window(row, stats, prior):
+    """Check one drained window using already reconciled, per-database snapshots."""
+    after = stats["settlement"]
+    before = prior["settlement"] if prior is not None else None
+    if after is None or (prior is not None and before is None):
+        return None
+
+    def change(field):
+        return after[field] - (before[field] if before is not None else 0)
+
+    warm = stats.get("warm_successes") if stats["warm_offers"] else 0
+    if warm is None:
+        return None
+    delivered = warm + row["successes"] + stats["late_valid"]
+    prompt, output = FIXTURE_TOKENS[row["scene"]]
+    expected = delivered * (2 * prompt + 6 * output) * 100
+    # Each snapshot already matches capture entries to holds, key use to
+    # balance, and journal + overage to total. Neither component can undo
+    # earlier charges, even if the combined amount looks right.
+    captures, spent = change("captured"), change("balance_spent")
+    overage = change("overage")
+    if captures != delivered or spent != expected or overage < 0 or change("journal_spent") < 0:
+        return None
+    return dict(captures=captures, spent=spent, overage=overage)
+
+
 def collect(arm, block, index, round_no, clients, nodes, receipts, max_lag_ms):
     issues = set()
     planned = {j["ref"]: j["at_ns"] for j in block["jobs"]}
@@ -632,6 +669,12 @@ def validate_sessions(peers, order, conditions, previous):
             item["missing"].append("service isolation or continuity lost")
         if "pool_observation" in conditions and prior is not None and not pools_continuous(prior, item["stats"]):
             item["missing"].append("primary pool counter continuity lost")
+        if "settlement_observation" in conditions and arm in ("candidate", "laiai_base"):
+            changes = settlement_window(item["row"], item["stats"], prior)
+            if changes is None:
+                item["missing"].append("unreconciled settlement change")
+            else:
+                item["stats"]["settlement_window"] = changes
         if persistent:
             live.update(processes)
         if arm != "candidate":

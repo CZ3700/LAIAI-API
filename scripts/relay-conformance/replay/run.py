@@ -188,6 +188,7 @@ def conditions(a, info, rates):
         fixture_sha256=info["fixture_sha256"],
         dispatch_observation="counters-v1",
         pool_observation="dbstats-v1",
+        settlement_observation="usage-delta-v1",
         collector_sha256=fingerprint({p.name: digest(p) for p in HERE.glob("*.py")}),
         dependencies=info["dependencies"],
         gate_sha256=info["gate_sha256"],
@@ -243,6 +244,8 @@ def pair_summary(location, plan, block, settings, previous):
         raise ValueError("unrecognized dispatch observation")
     if "pool_observation" in settings and settings["pool_observation"] != "dbstats-v1":
         raise ValueError("unrecognized pool observation")
+    if "settlement_observation" in settings and settings["settlement_observation"] != "usage-delta-v1":
+        raise ValueError("unrecognized settlement observation")
     peers = {
         arm: read_arm(
             location / arm, arm, block, plan["round"], settings["nodes"],
