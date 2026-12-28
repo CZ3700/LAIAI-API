@@ -51,6 +51,13 @@ func checkPersonalLogHistory(t *testing.T, app *gin999, db *gorm.DB) {
 		if r.Code != 200 || out["total"] != float64(count) || out["data_source"] != source {
 			t.Fatalf("list status=%d count=%v source=%v, want %d %s", r.Code, out["total"], out["data_source"], count, source)
 		}
+		if out["page"] != float64(1) || count == 0 {
+			for _, key := range []string{"success_count", "fail_count", "total_prompt_tokens", "total_completion_tokens", "total_cost"} {
+				if out[key] != float64(0) {
+					t.Errorf("unexpected %s for empty or later page", key)
+				}
+			}
+		}
 		rows, ok := out["data"].([]any)
 		if !ok || len(rows) != len(ids) {
 			t.Fatalf("list rows=%d want %d", len(rows), len(ids))
@@ -60,7 +67,7 @@ func checkPersonalLogHistory(t *testing.T, app *gin999, db *gorm.DB) {
 			if !ok || row["log_id"] != ids[i] || row["request_id"] != ids[i] {
 				t.Fatalf("request mismatch at %d", i)
 			}
-			if who == token || strings.Contains(query, "scope=self") {
+			if who == token || strings.Contains(strings.ToLower(query), "self") {
 				for _, name := range []string{"request_content", "response_content", "upstream_req_content", "billing_detail", "org_id", "provider", "channel_name", "upstream_request_id"} {
 					if _, found := row[name]; found {
 						t.Fatalf("unexpected field %s", name)
@@ -122,6 +129,8 @@ func checkPersonalLogHistory(t *testing.T, app *gin999, db *gorm.DB) {
 		list(t, admin, "scope=archive", "archive", 3, []string{"foreign-old", "own-tie", "own-old"})
 	})
 	t.Run("staff-self", func(t *testing.T) {
-		list(t, admin, "scope=self", "combined", 2, []string{"foreign-old", "foreign-recent"})
+		for _, scope := range []string{"scope=self", "scope=%20SELF%20"} {
+			list(t, admin, scope, "combined", 2, []string{"foreign-old", "foreign-recent"})
+		}
 	})
 }
