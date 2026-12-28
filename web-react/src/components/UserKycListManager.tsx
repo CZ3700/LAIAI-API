@@ -6,6 +6,7 @@ import {
   Divider,
   Form,
   Grid,
+  Image,
   Input,
   Modal,
   Popconfirm,
@@ -25,7 +26,7 @@ import {
   CloseOutlined,
   DeleteOutlined,
   EditOutlined,
-  LinkOutlined,
+  FilePdfOutlined,
   PlusOutlined,
   ReloadOutlined,
   StarFilled,
@@ -36,6 +37,7 @@ import dayjs, { type Dayjs } from 'dayjs';
 import request from '../utils/request';
 import { useThemeStore } from '../store/theme';
 import MobileCardList, { MobileCard, CardRow, CardActions } from './MobileCardList';
+import KycDocUploadField from './KycDocUploadField';
 
 const { Text } = Typography;
 
@@ -144,6 +146,7 @@ export const UserKycListManager: React.FC<UserKycListManagerProps> = ({
   const [form] = Form.useForm<KycFormValues>();
   const activeKycType = Form.useWatch('kyc_type', form);
   const activeValidityType = Form.useWatch('validity_type', form);
+  const activeIdDocType = Form.useWatch('id_doc_type', form);
 
   const loadList = useCallback(async () => {
     if (!userId) return;
@@ -270,27 +273,56 @@ export const UserKycListManager: React.FC<UserKycListManagerProps> = ({
   };
 
   const renderAttachments = (r: UserKycRecord) => {
-    const links: Array<{ label: string; url: string }> = [];
-    if (r.kyc_type === 'enterprise') {
-      if (r.business_license_url) links.push({ label: '营业执照', url: r.business_license_url });
-      if (r.tax_registration_url) links.push({ label: '税务登记', url: r.tax_registration_url });
-      if (r.legal_notarization_url) links.push({ label: '法务公证', url: r.legal_notarization_url });
-    } else {
-      if (r.id_doc_front_url) links.push({ label: '证件正面', url: r.id_doc_front_url });
-      if (r.id_doc_back_url) links.push({ label: '证件反面', url: r.id_doc_back_url });
-    }
-    if (links.length === 0) {
-      return <Text type="secondary" style={{ fontSize: 12 }}>未上传</Text>;
+    const docs: Array<{ label: string; url?: string | null }> =
+      r.kyc_type === 'enterprise'
+        ? [
+            { label: '营业执照', url: r.business_license_url },
+            { label: '税务登记', url: r.tax_registration_url },
+            { label: '法务公证', url: r.legal_notarization_url },
+          ]
+        : [
+            { label: '正面', url: r.id_doc_front_url },
+            { label: '反面', url: r.id_doc_back_url },
+          ];
+    const validDocs = docs.filter((d): d is { label: string; url: string } => Boolean(d.url));
+    if (validDocs.length === 0) {
+      return <Text type="secondary" style={{ fontSize: 12 }}>无附件</Text>;
     }
     return (
-      <Space size={6} wrap>
-        {links.map((lk) => (
-          <a key={lk.label} href={lk.url} target="_blank" rel="noopener noreferrer" style={{ fontSize: 12 }}>
-            <LinkOutlined style={{ marginRight: 2 }} />
-            {lk.label}
-          </a>
-        ))}
-      </Space>
+      <Image.PreviewGroup>
+        <Space size={6} wrap>
+          {validDocs.map((d) => {
+            const isPdf = /\.pdf($|\?)/i.test(d.url);
+            if (isPdf) {
+              return (
+                <a
+                  key={d.label}
+                  href={d.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 2, fontSize: 12 }}
+                >
+                  <FilePdfOutlined style={{ color: '#ff4d4f' }} />
+                  {d.label}
+                </a>
+              );
+            }
+            return (
+              <div key={d.label} style={{ textAlign: 'center', display: 'inline-block' }}>
+                <Image
+                  src={d.url}
+                  width={38}
+                  height={28}
+                  style={{ borderRadius: 4, objectFit: 'cover', border: '1px solid rgba(140, 140, 140, 0.35)' }}
+                />
+                <div style={{ fontSize: 10, color: '#8c8c8c', transform: 'scale(0.85)', marginTop: -2 }}>
+                  {d.label}
+                </div>
+              </div>
+            );
+          })}
+        </Space>
+      </Image.PreviewGroup>
     );
   };
 
@@ -747,14 +779,30 @@ export const UserKycListManager: React.FC<UserKycListManagerProps> = ({
             </Form.Item>
 
             <Divider dashed titlePlacement="start" plain style={{ fontSize: 12, color: '#8c8c8c' }}>
-              个人证件附件 URL（可选）
+              个人证件附件扫描件（可选）
             </Divider>
-            <Form.Item name="id_doc_front_url" label="证件正面 URL">
-              <Input placeholder="https://..." />
+            <Form.Item name="id_doc_front_url" style={{ marginBottom: 0 }}>
+              <KycDocUploadField
+                label={
+                  activeIdDocType === 'passport'
+                    ? '护照个人信息页'
+                    : activeIdDocType === 'driver_license'
+                    ? '驾驶证正面'
+                    : '身份证人像面 / 证件正面'
+                }
+                docField="id_doc_front"
+                targetUserId={String(userId)}
+              />
             </Form.Item>
-            <Form.Item name="id_doc_back_url" label="证件反面 URL">
-              <Input placeholder="https://..." />
-            </Form.Item>
+            {(activeIdDocType === 'id_card' || !activeIdDocType) && (
+              <Form.Item name="id_doc_back_url" style={{ marginBottom: 0 }}>
+                <KycDocUploadField
+                  label="身份证国徽面 / 证件反面"
+                  docField="id_doc_back"
+                  targetUserId={String(userId)}
+                />
+              </Form.Item>
+            )}
           </div>
 
           {/* Purple-tinted Enterprise Box */}
@@ -804,13 +852,21 @@ export const UserKycListManager: React.FC<UserKycListManagerProps> = ({
             </Form.Item>
 
             <Divider dashed titlePlacement="start" plain style={{ fontSize: 12, color: '#8c8c8c' }}>
-              企业证照附件 URL（可选）
+              企业证照扫描件（可选）
             </Divider>
-            <Form.Item name="business_license_url" label="营业执照附件 URL">
-              <Input placeholder="https://..." />
+            <Form.Item name="business_license_url" style={{ marginBottom: 0 }}>
+              <KycDocUploadField
+                label="营业执照照片 / PDF"
+                docField="business_license"
+                targetUserId={String(userId)}
+              />
             </Form.Item>
-            <Form.Item name="legal_notarization_url" label="企业法务公证材料 / 授权书 URL">
-              <Input placeholder="https://..." />
+            <Form.Item name="legal_notarization_url" style={{ marginBottom: 0 }}>
+              <KycDocUploadField
+                label="企业法务公证材料 / 授权书"
+                docField="legal_notarization"
+                targetUserId={String(userId)}
+              />
             </Form.Item>
           </div>
 

@@ -29,6 +29,11 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 	v1 := r.Group("/api/v1")
 	v1.Use(bodyLimit(controlPlaneBodyLimit))
 
+	// 文件上传端点（5MB / 12MB）独立于控制面 1MB JSON bodyLimit，各自施加精准请求体上限
+	v1Upload := r.Group("/api/v1")
+	v1Upload.POST("/user/kyc/upload", bodyLimit(maxKYCBodyBytes), s.authRequired(), s.requireActiveUser(), s.v1UploadKYCDocument)
+	v1Upload.POST("/settings/upload", bodyLimit(maxSettingsBodyBytes), s.adminRequired(identity.PlatRoleAdmin), s.requireSuperadmin(), s.v1SettingsUploadImage)
+
 	// ── 公开免登录端点 ────────────────────────
 	v1.GET("/auth/init-status", s.v1InitStatus)
 	v1.GET("/auth/admin/init-status", s.v1InitStatus)
@@ -221,6 +226,8 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 		admin.GET("/settings/full", s.v1AdminGetFullSettings)
 		admin.POST("/settings", s.requireSuperadmin(), s.v1AdminPostFullSettings)
 		admin.POST("/settings/full", s.requireSuperadmin(), s.v1AdminPostFullSettings)
+		admin.POST("/settings/storage/test", s.requireSuperadmin(), s.v1SettingsStorageTest)
+		admin.POST("/settings/storage/buckets", s.requireSuperadmin(), s.v1SettingsStorageBuckets)
 		admin.GET("/settings/currency/fx", s.v1SettingsCurrencyFX)
 		admin.POST("/settings/currency/fx/refresh", s.v1SettingsCurrencyFX)
 		admin.GET("/settings/database/info", s.v1SettingsDatabaseInfo)

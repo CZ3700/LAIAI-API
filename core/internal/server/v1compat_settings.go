@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/objectstore"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -90,6 +91,23 @@ func (s *Server) buildFullSettingsPayload() map[string]any {
 			"model_rate_limit_rpm":      s.getSetting("model_rate_limit_rpm"),
 			"model_rate_limit_tpm":      s.getSetting("model_rate_limit_tpm"),
 		},
+		"storage": map[string]any{
+			"default_provider":  "none",
+			"tos_access_key":    "",
+			"tos_secret_key":    "",
+			"tos_endpoint":      "",
+			"tos_region":        "",
+			"tos_bucket":        "",
+			"tos_path_prefix":   "",
+			"tos_custom_domain": "",
+			"cos_secret_id":     "",
+			"cos_secret_key":    "",
+			"cos_endpoint":      "",
+			"cos_region":        "",
+			"cos_bucket":        "",
+			"cos_path_prefix":   "",
+			"cos_custom_domain": "",
+		},
 		"log_cleanup": s.LoadLogCleanupSettings(),
 		"server_time": s.now().UTC().Format("2006-01-02 15:04:05"),
 	}
@@ -101,7 +119,11 @@ func (s *Server) buildFullSettingsPayload() map[string]any {
 				if subMap, ok := val.(map[string]any); ok {
 					if baseSub, ok2 := base[section].(map[string]any); ok2 {
 						for k, v := range subMap {
-							if isSensitiveSettingKey(k) {
+							mask := isSensitiveSettingKey(k)
+							if section == "storage" {
+								mask = isStorageSecretKey(k)
+							}
+							if mask {
 								if sVal, ok := v.(string); ok && strings.TrimSpace(sVal) != "" {
 									baseSub[k] = secretMask
 								}
@@ -117,6 +139,10 @@ func (s *Server) buildFullSettingsPayload() map[string]any {
 		}
 	}
 	return base
+}
+
+func isStorageSecretKey(k string) bool {
+	return k == "tos_secret_key" || k == "cos_secret_key"
 }
 
 func isSensitiveSettingKey(k string) bool {
@@ -139,6 +165,7 @@ func (s *Server) v1AdminPostFullSettings(c *gin.Context) {
 
 	err := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		var mergedLogCleanup any
+		var mergedStorage any
 		if err := updateSettingJSON(tx, v1FullSettingsKey, map[string]any{}, func(current *map[string]any) error {
 			if *current == nil {
 				*current = make(map[string]any)
@@ -146,6 +173,28 @@ func (s *Server) v1AdminPostFullSettings(c *gin.Context) {
 			for key, value := range req {
 				patch, isObject := value.(map[string]any)
 				prior, hasObject := (*current)[key].(map[string]any)
+				if key == "storage" && isObject {
+					if !hasObject || prior == nil {
+						prior = make(map[string]any)
+						(*current)[key] = prior
+					}
+					for field, fieldVal := range patch {
+						if isStorageSecretKey(field) {
+							sVal := strings.TrimSpace(anyString(fieldVal))
+							if objectstore.IsMaskedSecret(sVal) {
+								continue
+							}
+							enc, encErr := s.encryptStorageSecret(sVal)
+							if encErr != nil {
+								return encErr
+							}
+							prior[field] = enc
+							continue
+						}
+						prior[field] = fieldVal
+					}
+					continue
+				}
 				if isObject && hasObject {
 					for field, value := range patch {
 						prior[field] = value
@@ -155,6 +204,7 @@ func (s *Server) v1AdminPostFullSettings(c *gin.Context) {
 				}
 			}
 			mergedLogCleanup = (*current)["log_cleanup"]
+			mergedStorage = (*current)["storage"]
 			return nil
 		}); err != nil {
 			return err
@@ -207,6 +257,11 @@ func (s *Server) v1AdminPostFullSettings(c *gin.Context) {
 			}
 			if v, exists := rel["model_rate_limit_tpm"]; exists && v != nil {
 				syncCore("model_rate_limit_tpm", strings.TrimSpace(anyString(v)))
+			}
+		}
+		if _, ok := req["storage"]; ok {
+			if rawBytes, err := json.Marshal(mergedStorage); err == nil {
+				syncCore(v1StorageSettingsKey, string(rawBytes))
 			}
 		}
 		if _, ok := req["log_cleanup"]; ok {
@@ -314,7 +369,7 @@ func (s *Server) v1SettingsDatabaseVerify(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "database ping failed")
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"ok": true, "message": "数据库连接正常"})
+	c.JSON(http.StatusOK, gin.H{"success": true, "ok": true, "message": "数据库连接正常"})
 }
 
 func anyString(v any) string {

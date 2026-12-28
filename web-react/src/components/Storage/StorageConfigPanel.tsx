@@ -304,7 +304,12 @@ export const StorageConfigPanel: React.FC<StorageConfigPanelProps> = ({
       }
       message.success(t('storage_list_buckets_succ', { defaultValue: '已获取 {{count}} 个存储桶，请点击选择', count: buckets.length }));
     } catch (error: any) {
-      message.error(error?.response?.data?.error?.message || error?.message || t('storage_list_buckets_failed', '获取存储桶失败'));
+      message.error(
+        error?.response?.data?.error?.message ||
+        (typeof error?.response?.data?.error === 'string' ? error.response.data.error : '') ||
+        error?.message ||
+        t('storage_list_buckets_failed', '获取存储桶失败'),
+      );
     } finally {
       setListingBuckets(prev => ({ ...prev, [providerKey]: false }));
     }
@@ -376,7 +381,11 @@ export const StorageConfigPanel: React.FC<StorageConfigPanelProps> = ({
 
       setTestResults(prev => ({ ...prev, [providerKey]: res }));
     } catch (error: any) {
-      const errMsg = error?.response?.data?.error?.message || error?.message || t('storage_test_failed', '测试连接失败');
+      const errMsg =
+        error?.response?.data?.error?.message ||
+        (typeof error?.response?.data?.error === 'string' ? error.response.data.error : '') ||
+        error?.message ||
+        t('storage_test_failed', '测试连接失败');
       setTestResults(prev => ({
         ...prev,
         [providerKey]: { success: false, message: errMsg }

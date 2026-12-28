@@ -30,6 +30,7 @@ import {
   CreditCardOutlined,
   CustomerServiceOutlined,
   DashboardOutlined,
+  DatabaseOutlined,
   DollarOutlined,
   FileTextOutlined,
   FundOutlined,
@@ -317,6 +318,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
           { key: `${adminBase}/payment-settings`, icon: <PayCircleOutlined />, label: t('menu.payment_settings', '收款支付设置') },
           { key: `${adminBase}/message-notification`, icon: <MailOutlined />, label: t('menu.message_notification', '消息通知配置') },
           { key: `${adminBase}/oauth-settings`, icon: <SafetyCertificateOutlined />, label: t('menu.oauth_settings', '第三方登录(OAuth)') },
+          { key: `${adminBase}/settings?tab=database`, icon: <DatabaseOutlined />, label: t('menu.database_settings', '存储设置') },
           { key: `${adminBase}/docs-manager`, icon: <FileTextOutlined />, label: t('admin.docs', 'API文档管理') },
           { key: `${adminBase}/audit-logs`, icon: <AuditOutlined />, label: t('admin.audit_logs', '审计日志') },
           { key: `${adminBase}/about`, icon: <InfoCircleOutlined />, label: t('menu.about', '关于系统') },
@@ -354,6 +356,13 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
       if (p.includes('/finance/orders')) return `${adminBase}/finance/orders`;
       if (p.includes('/finance/analysis')) return `${adminBase}/finance/analysis`;
       if (p.includes('/docs')) return `${adminBase}/docs-manager`;
+      if (p === `${adminBase}/settings`) {
+        const tab = new URLSearchParams(location.search).get('tab');
+        if (tab === 'database' || tab === 'storage' || tab === 'cleanup') {
+          return `${adminBase}/settings?tab=database`;
+        }
+        return `${adminBase}/settings`;
+      }
       return p;
     }
     if (p.startsWith('/dashboard')) return '/dashboard';
@@ -361,7 +370,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
     if (p.startsWith('/task-logs')) return '/task-logs';
     if (p.startsWith('/logs')) return '/logs';
     return p;
-  }, [adminBase, location.pathname, mode]);
+  }, [adminBase, location.pathname, location.search, mode]);
 
   const activeSubKey = useMemo(() => {
     if (mode !== 'admin') return '';
