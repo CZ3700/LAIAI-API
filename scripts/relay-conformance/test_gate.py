@@ -1,5 +1,7 @@
 import unittest
 import json
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -9,6 +11,50 @@ from gate import report
 
 
 class Results(unittest.TestCase):
+    def test_postgres_regressions_reject_missing_database_or_another_scope(self):
+        for flags, dsn, message in [
+                ([], "", "LAIAI_PG_TEST_DSN"),
+                (["--workspace"], "unused", "--workspace"),
+                (["--items", "M03"], "unused", "--items")]:
+            errors = StringIO()
+            with self.subTest(flags=flags), redirect_stderr(errors), \
+                    patch("sys.argv", ["gate.py", "--pg-regressions", *flags]), \
+                    patch.dict("os.environ", LAIAI_PG_TEST_DSN=dsn), \
+                    patch("gate.subprocess.Popen") as run:
+                with self.assertRaises(SystemExit) as exc:
+                    gate.main()
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn(message, errors.getvalue())
+                run.assert_not_called()
+
+    def test_postgres_regressions_are_separate_from_the_frozen_inventory(self):
+        cases = gate.PG_REGRESSIONS
+        self.assertEqual(len(cases), 6)
+        self.assertEqual(len({(p, name) for _, p, name in cases}), len(cases))
+        frozen = gate.inventory()
+        self.assertFalse({name for _, _, name in cases} & {name for _, _, name in frozen})
+        self.assertEqual(gate.inventory_digest(frozen), gate.CASESET)
+        self.assertNotEqual(gate.inventory_digest(cases), gate.CASESET)
+        cmd = gate.test_command(cases, race=True, workspace=False)
+        self.assertIn("-race", cmd)
+        self.assertEqual(cmd[-1], "./core/internal/server")
+        self.assertIn("^(TestPGDailyRecoveryScopes|TestPGRecorderDailyVisibility|"
+                      "TestPGRecorderDailyRepairAfterWriteFailure|TestPGMigrationSession|"
+                      "TestPGVerifyStartupDoesNotMigrate|TestM03PollMaintenance)$", cmd)
+
+    def test_postgres_regressions_require_every_selected_case(self):
+        cases = gate.PG_REGRESSIONS
+        pkg = gate.MODULE + "server"
+        rows = [dict(Package=pkg, Test=test, Action=action)
+                for _, _, test in cases for action in ("run", "pass")]
+        end = [dict(Package=pkg, Action="pass")]
+        self.assertTrue(report(cases, rows + end)["passed"])
+        self.assertFalse(report(cases, rows[:-2] + end)["passed"])
+        self.assertFalse(report(cases, rows[:-1] + [dict(rows[-1], Action="skip")] + end)["passed"])
+        child = [dict(Package=pkg, Test=cases[-1][2] + "/quiet", Action=action)
+                 for action in ("run", "skip")]
+        self.assertFalse(report(cases, rows[:-1] + child + rows[-1:] + end)["passed"])
+
     def test_workspace_diagnoses_package_failure_without_a_failing_test(self):
         pkg = gate.MODULE + "server"
         events = [

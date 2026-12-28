@@ -286,6 +286,12 @@ jobs:
           LAIAI_PG_TEST_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_ci?sslmode=disable
           GOPROXY: https://proxy.golang.org,direct
 
+      - name: Run usage, migration and scheduler regressions with PostgreSQL and -race
+        run: make relay-pg-regressions
+        env:
+          LAIAI_PG_TEST_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_ci?sslmode=disable
+          GOPROXY: https://proxy.golang.org,direct
+
   redline-and-infra:
     needs: gate
     if: needs.gate.outputs.skip != 'true'

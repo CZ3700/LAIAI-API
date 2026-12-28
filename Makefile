@@ -6,7 +6,7 @@ export GOTOOLCHAIN := local
 
 .PHONY: ci test vet build migrate-lint pg-migrate-smoke help
 .PHONY: web-react ci-all
-.PHONY: release-check toolchain-check relay-conformance relay-evidence-test
+.PHONY: release-check toolchain-check relay-conformance relay-evidence-test relay-pg-regressions
 
 ci: vet migrate-lint test build ## 完整本地 CI gate（提交前必跑）
 
@@ -42,6 +42,10 @@ relay-evidence-test: ## 离线复核中转门禁和各组观测脚本
 relay-conformance: toolchain-check relay-evidence-test ## 中转基线与内核清单（仅隔离 PG）
 	@test -n "$$LAIAI_PG_TEST_DSN"
 	python3 -B scripts/relay-conformance/gate.py
+
+relay-pg-regressions: toolchain-check ## 用量、迁移与调度竞态回归（仅隔离 PG）
+	@test -n "$$LAIAI_PG_TEST_DSN"
+	python3 -B scripts/relay-conformance/gate.py --pg-regressions --race
 
 test: toolchain-check ## 全部测试（纯 Go sqlite，无 CGO，启用 sonic JSON）
 	go test -count=1 scripts/relay-conformance/ci/*.go
