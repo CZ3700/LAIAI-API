@@ -1,19 +1,21 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
+	"sync"
 	"sync/atomic"
+	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/laiai/laiai-next/core/internal/relay"
-
-	"net/http/httptest"
-	"runtime"
-	"strings"
-	"testing"
-	"time"
 )
 
 // Count only Responses connection workers. The runtime, database and test
@@ -33,6 +35,7 @@ func responseWorkers() int {
 	}
 	return count
 }
+
 func waitResponseWorkers(t *testing.T, f *wsFixture, baseline int) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
@@ -73,12 +76,52 @@ func TestP06CancelledStream(t *testing.T) {
 	waitResponseWorkers(t, f, baseline)
 }
 
+// Hold the server's Write after the client can read the successful upgrade.
+// This orders the test without replacing admission hooks or the WS handler.
+type heldUpgradeListener struct {
+	net.Listener
+	resume <-chan struct{}
+}
+
+type heldUpgradeConn struct {
+	net.Conn
+	resume <-chan struct{}
+}
+
+func (l heldUpgradeListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return heldUpgradeConn{conn, l.resume}, nil
+}
+
+func (c heldUpgradeConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if err == nil && bytes.HasPrefix(p[:n], []byte("HTTP/1.1 101 ")) {
+		<-c.resume
+	}
+	return n, err
+}
+
 func TestP06WSSharedCallCapacity(t *testing.T) {
+	t.Run("ordinary", func(t *testing.T) { checkSharedCallCapacity(t, false) })
+	t.Run("client_first", func(t *testing.T) { checkSharedCallCapacity(t, true) })
+}
+
+func checkSharedCallCapacity(t *testing.T, clientFirst bool) {
 	f := setupResponsesWS(t, true)
 	engine, s := NewWithServer(f.srv.srv.db, Options{AuthSecret: testSecret, AdminToken: []byte(testAdminToken), Keyring: testKeyring(t), MaxInflightRequests: 1})
 	f.srv = &gin999{srv: s, engine: engine}
-	server := httptest.NewServer(engine)
+	server := httptest.NewUnstartedServer(engine)
+	resume := make(chan struct{})
+	if clientFirst {
+		server.Listener = heldUpgradeListener{server.Listener, resume}
+	}
+	server.Start()
 	defer server.Close()
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
 	f.addr = "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"
 	baseline := responseWorkers()
 	c := f.dial(t)
@@ -90,20 +133,51 @@ func TestP06WSSharedCallCapacity(t *testing.T) {
 			t.Errorf("directory got %d, want %d", w.Code, status)
 		}
 	}
+	slots := func(want int) {
+		t.Helper()
+		if active, queued := s.relay.Entrance.Snapshot(); active != want || queued != 0 {
+			t.Fatalf("active=%d queued=%d, want %d/0", active, queued, want)
+		}
+	}
+	if clientFirst {
+		slots(1)
+		check(429)
+		release()
+	}
+	// A successful Dial alone does not establish that Upgrade returned.
+	// Observe the real slot handoff before the single directory request.
+	until := time.Now().Add(3 * time.Second)
+	for time.Now().Before(until) {
+		if active, _ := s.relay.Entrance.Snapshot(); active == 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	slots(0)
 	check(200)
+	if f.hits.Load() != 0 {
+		t.Fatal("handshake dispatched a turn")
+	}
 	wsCreate(t, c, "A", "block", "")
 	deadline := time.Now().Add(3 * time.Second)
 	for f.hits.Load() != 1 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
+	if f.hits.Load() != 1 {
+		t.Fatal("first turn did not dispatch exactly once")
+	}
+	slots(1)
 	check(429)
 	wsCreate(t, c, "B", "extra", "")
 	ev := wsRead(t, c)
-	if ev["type"] != "error" || ev["status"] != float64(429) || ev["stream_id"] != "B" || ev["request_id"] == "" || f.hits.Load() != 1 {
+	requestID, _ := ev["request_id"].(string)
+	if ev["type"] != "error" || ev["status"] != float64(429) || ev["stream_id"] != "B" || requestID == "" || f.hits.Load() != 1 {
 		t.Errorf("B exceeded shared limit: %v hits=%d", ev, f.hits.Load())
 	}
+	slots(1)
 	c.Close()
 	waitResponseWorkers(t, f, baseline)
+	slots(0)
 	check(200)
 	c2 := f.dial(t)
 	wsCreate(t, c2, "A", "fresh", "")
@@ -112,6 +186,7 @@ func TestP06WSSharedCallCapacity(t *testing.T) {
 	}
 	c2.Close()
 	waitResponseWorkers(t, f, baseline)
+	slots(0)
 }
 
 func TestP06SocketAndTurnHooks(t *testing.T) {
