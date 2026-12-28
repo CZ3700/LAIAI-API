@@ -8,6 +8,31 @@ import (
 	"testing"
 )
 
+func TestPackageBatches(t *testing.T) {
+	const other = "example.org/service"
+	const nested = "github.com/laiai/laiai-next/core/internal/adapterhost/wire"
+	for _, tc := range []struct {
+		label  string
+		pkgs   []string
+		want   [][]string
+		server bool
+	}{
+		{"all", []string{adapterHost, other, server, nested}, [][]string{{other, nested}, {adapterHost}}, true},
+		{"worker", []string{adapterHost}, [][]string{{adapterHost}}, false},
+		{"server", []string{server}, nil, true},
+		{"ordinary", []string{other, nested}, [][]string{{other, nested}}, false},
+		{"worker-and-server", []string{server, adapterHost}, [][]string{{adapterHost}}, true},
+		{"empty", nil, nil, false},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			batches, hasServer := packageBatches(tc.pkgs)
+			if hasServer != tc.server || !slices.EqualFunc(batches, tc.want, slices.Equal[[]string]) {
+				t.Fatalf("package selection %v, server=%t", batches, hasServer)
+			}
+		})
+	}
+}
+
 func TestGroupInventory(t *testing.T) {
 	g, err := testGroups("TestD\nExampleFoo\nTestC\nBenchmarkIgnored\nTestB\nFuzzSeed\nTestA\n", 3)
 	if err != nil || fmt.Sprint(g) != "[[ExampleFoo TestB] [FuzzSeed TestC] [TestA TestD]]" {
