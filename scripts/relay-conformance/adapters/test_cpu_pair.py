@@ -14,11 +14,42 @@ def sample():
                 totals=dict(rounds=1000, paired=1000, streams=2000, complete_stream_frames=1000000,
                             native=1000, dispatches=3000, exact=3000, drift=0, Holds=3000,
                             Active=0, Captures=3000, Attempts=3000, Logs=3000, Successes=3000, Mismatches=0),
-                partial_frames=0, problems=dict(Interrupted=0, Timeout=0, Partial=0,
+                partial_frames=0, releases=0, problems=dict(Interrupted=0, Timeout=0, Partial=0,
                                                Failed=0, Invalid=0, Unavailable=0))
 
 
 class TestCpuPair(unittest.TestCase):
+    def test_released_503_requires_matching_rows_and_still_fails(self):
+        row = sample()
+        row.update(exit=1, releases=3, failures=[
+            dict(round=7, lane=1, verdict="http-503", sends=0),
+            dict(round=7, lane=0, verdict="http-503", sends=0),
+            dict(round=8, lane=1, verdict="http-503", sends=0),
+            dict(round=9, lane=1, verdict="invalid", sends=1)])
+        row["totals"].update(paired=998, streams=1996, complete_stream_frames=998000, dispatches=2997,
+                             exact=2997, Captures=2997, Attempts=2997, Successes=2996, Mismatches=3)
+        row["problems"].update(Interrupted=4, Timeout=1, Partial=1)
+        result = pair.verdict(row, "shared")
+        self.assertFalse(result["passed"])
+        self.assertEqual((result["releases"], result["paired"], result["partial"]), (3, 998, 1))
+        for key in ("paired", "Attempts", "Captures", "Mismatches", "Successes", "Holds", "Logs", "exact", "Active"):
+            changed = copy.deepcopy(row)
+            changed["totals"][key] += 1
+            with self.assertRaises(ValueError):
+                pair.verdict(changed, "shared")
+        for key, value in (("releases", 2), ("exit", 0)):
+            with self.assertRaises(ValueError):
+                pair.verdict({**row, key:value}, "shared")
+        for key, value in (("verdict", "http-429"), ("sends", 1), ("lane", 2)):
+            changed = copy.deepcopy(row)
+            changed["failures"][0][key] = value
+            with self.assertRaises(ValueError):
+                pair.verdict(changed, "shared")
+
+    def test_counters_include_client_http_status(self):
+        valid = "extension_pressure_test.go:400: round=8 lane=1 verdict=http-503 sends=0"
+        self.assertEqual(pair.counters("\n".join((valid, valid.replace("http-503", "http-503-arbitrary")))), [valid])
+
     def test_width_and_contention_are_independent(self):
         modes = ("shared", "wide_separate", "wide_shared", "separate")
         order = modes + modes[::-1]
@@ -110,9 +141,10 @@ class TestCpuPair(unittest.TestCase):
         issues = " ".join(f"{k}:{v}" for k, v in source["problems"].items())
         raw = [f"completed {n} rounds" for n in source["progress"]]
         raw.extend([totals + " counters={" + counts + "}", "validated frames on partial streams=0",
+                    "verified undelivered releases=0",
                     "interruption diagnostics={" + issues + "}", "unrelated client log"])
         kept = pair.counters("\n".join("    extension_pressure_test.go:42: " + line for line in raw))
-        self.assertEqual(len(kept), 13)
+        self.assertEqual(len(kept), 14)
         parsed = pair.observations("\n".join(kept))
         self.assertEqual(parsed, {k: source[k] for k in parsed})
         with self.assertRaises(ValueError):

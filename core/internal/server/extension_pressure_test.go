@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/laiai/laiai-next/core/internal/ledger"
+	"github.com/laiai/laiai-next/core/internal/relay"
 )
 
 func TestE02MixedFrameChecks(t *testing.T) {
@@ -227,6 +228,108 @@ wait:
 	return results, paired && r.overlap.Load()
 }
 
+// A deterministic counterpart to the CPU pressure experiment. Both accounts
+// share a target. An open breaker must suppress dispatch and release the hold
+// even though these are otherwise valid, separately funded requests.
+func TestE02TimeoutCircuit(t *testing.T) {
+	var sent atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		piece := "complete"
+		if sent.Add(1) <= 5 {
+			piece = "runawayEvent"
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"result\":{\"text\":\"prefix\",\"stop\":\"\"}}\n\n")
+		fmt.Fprintf(w, "data: {\"result\":{\"text\":%q,\"stop\":\"stop\"}}\n\ndata: [DONE]\n\n", piece)
+	}))
+	defer up.Close()
+	f := newPGWorkerGateway(t, up.URL)
+	id := f.publish(t, f.pkg(t, "1.0.0", "js", extensionScript, true), "")
+	f.switchVersion(t, id, "activate", 0, 200)
+	other := *f
+	key, org := seedUserWithCredit(t, f.srv, "mixed-breaker@example.com", "10")
+	other.apiKey, other.org = key, uint64(org)
+	other.switchVersion(t, id, "activate", 0, 200)
+	input := textInput()
+	input["stream"] = true
+	rl, ch := f.srv.srv.relay, &relay.Channel{ID: f.channel}
+	for i := 1; i <= 5; i++ {
+		w := f.chat(t, "", input)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "prefix-1") || strings.Contains(w.Body.String(), "[DONE]") {
+			t.Fatalf("expected interrupted stream %d status %d", i, w.Code)
+		}
+		state, err := rl.ReadCircuit(t.Context(), ch)
+		if err != nil || state.Failures != i || state.Melted != (i == 5) {
+			t.Fatalf("after %d local timeouts state=%+v err=%v", i, state, err)
+		}
+	}
+	denied := make(map[string]uint64)
+	for _, account := range []*extensionFixture{f, &other} {
+		w := account.chat(t, "", input)
+		if w.Code != 503 || sent.Load() != 5 {
+			t.Fatalf("open breaker returned %d after %d dispatches", w.Code, sent.Load())
+		}
+		denied[w.Header().Get("X-Request-ID")] = account.org
+	}
+	state, err := rl.ReadCircuit(t.Context(), ch)
+	if err != nil || !state.Melted || state.Failures != 5 || state.Remaining <= 0 || len(denied) != 2 {
+		t.Fatalf("expected shared cooldown state=%+v err=%v", state, err)
+	}
+	if _, n, err := rl.ResetCircuit(t.Context(), ch, state.Revision); err != nil || n != 1 {
+		t.Fatalf("reset in test database: %d %v", n, err)
+	}
+	w := other.chat(t, "", input)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "[DONE]") || sent.Load() != 6 {
+		t.Fatalf("recovery status=%d sends=%d", w.Code, sent.Load())
+	}
+	rl.Rec.Close()
+	var counts struct{ Logs, Captured, Released, TimedOut, Attempts int }
+	if err := f.db.Raw(`SELECT count(*) AS logs,
+		(SELECT count(*) FROM ledger_journal WHERE kind='capture') AS captured,
+		(SELECT count(*) FROM ledger_holds WHERE status=2 AND captured_amount=0) AS released,
+		(SELECT count(*) FROM invocation_attempts) AS attempts,
+		count(*) FILTER (WHERE upstream_error_code='adapter_transform_timeout') AS timed_out
+		FROM logs`).Scan(&counts).Error; err != nil {
+		t.Fatal(err)
+	}
+	if counts.Logs != 8 || counts.TimedOut != 5 || counts.Attempts != 6 || counts.Captured != 6 || counts.Released != 2 {
+		t.Fatalf("unexpected outcomes %+v", counts)
+	}
+	checkMixedReleases(t, f, denied)
+}
+
+// A release can explain why an offer lacks a capture, never why it should
+// be counted as a successful stream. Join each rejection to its own account.
+func checkMixedReleases(t *testing.T, f *extensionFixture, denied map[string]uint64) {
+	t.Helper()
+	var rows []struct {
+		RequestID string
+		OrgID     uint64
+	}
+	if err := f.db.Raw(`SELECT l.request_id,l.org_id FROM logs l
+		JOIN ledger_holds h ON h.idempotency_key='relay:'||l.request_id
+		JOIN ledger_accounts a ON a.id=h.account_id AND a.org_id=l.org_id
+		WHERE l.status='no_channel' AND l.status_code=503 AND l.attempts=0
+			AND l.channel_id=0 AND l.channel_config_id=0 AND l.provider=''
+			AND coalesce(l.upstream_error_code,'')='' AND l.cost_usd=0
+			AND h.ref_type='usage' AND h.ref_id=l.model AND h.status=2 AND h.captured_amount=0
+			AND NOT EXISTS (SELECT 1 FROM invocation_attempts i WHERE i.request_id=l.request_id)
+			AND NOT EXISTS (SELECT 1 FROM ledger_journal j WHERE j.hold_id=h.id AND j.kind='capture')
+			AND NOT EXISTS (SELECT 1 FROM ledger_journal j WHERE j.idempotency_key='overage:'||h.id)`).Scan(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if row.RequestID == "" || row.OrgID == 0 || denied[row.RequestID] != row.OrgID {
+			t.Fatal("unmatched release or incorrect account")
+		}
+		delete(denied, row.RequestID)
+	}
+	if len(denied) != 0 {
+		t.Fatalf("rejections missing matching release: %d", len(denied))
+	}
+	t.Logf("verified undelivered releases=%d", len(rows))
+}
+
 func TestE02MixedGateway(t *testing.T) {
 	if runtime.GOMAXPROCS(0) != 2 {
 		t.Fatal("use GOMAXPROCS=2 for this experiment")
@@ -272,6 +375,7 @@ func TestE02MixedGateway(t *testing.T) {
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	defer client.CloseIdleConnections()
 	owners := make(map[string]uint64, 3*rounds)
+	denied := make(map[string]uint64)
 	var streams, native, paired, exact, verified int
 	for i := 1; i <= rounds; i++ {
 		r := &mixedRound{reached: make(chan struct{}, 2), start: make(chan struct{})}
@@ -299,6 +403,8 @@ func TestE02MixedGateway(t *testing.T) {
 			}
 			if r.sends[k].Load() == 1 {
 				exact++
+			} else if k < 2 && result == "http-503" && r.sends[k].Load() == 0 {
+				denied[r.requestIDs[k]] = org
 			}
 			if result != "ok" || r.sends[k].Load() != 1 {
 				t.Logf("round=%d lane=%d verdict=%s sends=%d", i, k, result, r.sends[k].Load())
@@ -367,6 +473,7 @@ func TestE02MixedGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("interruption diagnostics=%+v", problems)
+	checkMixedReleases(t, f, denied)
 	want := 3 * rounds
 	if paired != rounds || streams != 2*rounds || native != rounds || int(total.Load()) != want || exact != want || len(drift) != 0 ||
 		n.Active != 0 || n.Holds != want || n.Captures != want || n.Attempts != want || n.Logs != want || n.Successes != want || n.Mismatches != 0 ||

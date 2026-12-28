@@ -202,6 +202,7 @@ func (r *Relay) checkAttemptSource(ctx, send context.Context, key *identity.APIK
 
 func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Channel, credential attemptCredential, budget *retryBudget, wire *wireWriter, req *http.Request, requestID, class string) (bool, bool) {
 	budget.credentialDenied = false
+	budget.admissionDenied = true
 	lease, code := r.AcquireDispatchLease(req.Context(), ch, key.OrgID, requestID, budget.calls+1, class)
 	if code != 0 {
 		budget.status = code
@@ -266,6 +267,7 @@ func (r *Relay) admitAttempt(ctx context.Context, key *identity.APIKey, ch *Chan
 		}
 		return false, code == 429
 	}
+	budget.admissionDenied = false
 	allowed, skip := budget.take(ctx, r, wire, req)
 	if !allowed {
 		if err := window.Settle(ctx, 0, true); err != nil {

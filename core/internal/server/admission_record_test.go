@@ -150,3 +150,78 @@ func TestE06DispatchCapacityAttribution(t *testing.T) {
 		})
 	}
 }
+
+// The last candidate might never receive the request. A real upstream 503,
+// a locally open backup after a 502, and no dispatch must remain distinct.
+func TestE06CircuitDispatchRecord(t *testing.T) {
+	for _, route := range []string{"/v1/chat/completions", "/v1/embeddings"} {
+		for _, mode := range []string{"open", "primary-only", "actual"} {
+			t.Run(mode+route, func(t *testing.T) {
+				srv, db := setupRulesAdminTest(t)
+				var primary, backup atomic.Int32
+				mock := func(counter *atomic.Int32, status int) string {
+					up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						counter.Add(1)
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(status)
+						fmt.Fprint(w, `{"error":{"code":"busy"}}`)
+					}))
+					t.Cleanup(up.Close)
+					return up.URL
+				}
+				setupTwoChannels(t, srv, mock(&primary, 502), mock(&backup, 503))
+				key, _ := seedUserWithCredit(t, srv, "cooldown@example.com", "10")
+				gateway := srv.srv.relay
+				var channels [2]relay.Channel
+				for i, name := range []string{"primary", "fallback"} {
+					ch := &channels[i]
+					if err := db.First(ch, "name = ?", name).Error; err != nil {
+						t.Fatal(err)
+					}
+					if mode == "actual" || mode == "primary-only" && i == 0 {
+						continue
+					}
+					for range 5 {
+						permit, _, err := gateway.AdmitTarget(t.Context(), ch)
+						if err != nil || permit == nil {
+							t.Fatalf("preparing cooldown for %s: %v", name, err)
+						}
+						permit.Finish(relay.CircuitFailure)
+					}
+				}
+				body := map[string]any{"model": "test-model"}
+				if route == "/v1/embeddings" {
+					body["input"] = "hello"
+				} else {
+					body["messages"] = []map[string]string{{"role": "user", "content": "hello"}}
+				}
+				w, _ := srv.do(t, "POST", route, key, body)
+				count := int(primary.Load() + backup.Load())
+				want := map[string]int{"open": 0, "primary-only": 1, "actual": 2}[mode]
+				if w.Code != 503 || count != want || primary.Load() > 1 || backup.Load() > 1 || (mode != "actual" && w.Header().Get("Retry-After") == "") {
+					t.Fatalf("status=%d retry=%q primary=%d backup=%d", w.Code, w.Header().Get("Retry-After"), primary.Load(), backup.Load())
+				}
+				log := waitInvocation(t, db, "status_code = ?", 503)
+				if log.Attempts != want || !log.CostUSD.IsZero() {
+					t.Fatalf("attempts=%d expected=%d cost=%s", log.Attempts, want, log.CostUSD)
+				}
+				status := invocation.StatusUpstreamError
+				var owner uint64
+				switch mode {
+				case "open":
+					status = invocation.StatusNoChannel
+					if log.Provider != "" || log.ChannelConfigID != 0 || log.UpstreamErrorCode != "" || log.UpstreamReqContent != "" {
+						t.Errorf("unsent supplier fields, provider=%q code=%q", log.Provider, log.UpstreamErrorCode)
+					}
+				case "primary-only":
+					owner = channels[0].ID
+				case "actual":
+					owner = channels[1].ID
+				}
+				if log.Status != status || log.ChannelID != owner || strings.HasPrefix(log.ErrorBrief, "local ") != (mode != "actual") {
+					t.Fatalf("log=%s channel=%d expected=%d message=%q", log.Status, log.ChannelID, owner, log.ErrorBrief)
+				}
+			})
+		}
+	}
+}

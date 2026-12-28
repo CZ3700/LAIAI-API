@@ -120,6 +120,7 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 		if !credOK {
 			r.Log.Error("channel has no usable credential", "channel", ch.ID)
 			cursor.fail(ch, credID, true)
+			dispatched.local = true
 			lastStatus = http.StatusServiceUnavailable
 			continue
 		}
@@ -152,8 +153,8 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			}
 			attCancel()
 			lastStatus = budget.status
+			dispatched.local = budget.admissionDenied
 			if skip {
-				dispatched.limited = lastStatus == http.StatusTooManyRequests
 				cursor.fail(ch, credID, budget.credentialDenied)
 				continue
 			}

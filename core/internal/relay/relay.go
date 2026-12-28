@@ -1581,6 +1581,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			activeSlotRelease = func() {}
 			cursor.fail(ch, 0, false)
 			lastStatus = http.StatusServiceUnavailable
+			dispatched.local = true
 			inv.UpstreamErrorCode = "route_unavailable"
 			continue
 		}
@@ -1596,6 +1597,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 				activeSlotRelease()
 				activeSlotRelease = func() {}
 				cursor.fail(ch, 0, false)
+				dispatched.local = true
 				lastStatus = http.StatusServiceUnavailable
 				continue
 			}
@@ -1630,6 +1632,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			activeSlotRelease = func() {}
 			r.Log.Error("channel has no usable credential", "channel", ch.ID)
 			cursor.fail(ch, credID, true)
+			dispatched.local = true
 			lastStatus = http.StatusServiceUnavailable
 			continue
 		}
@@ -1637,6 +1640,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			affinityWinner = affinityTargetFor(ch, credID, credEnc, model)
 			if observed.hit && choice.strict && affinityWinner != observed.target {
 				r.aff.constrained.Add(1)
+				dispatched.local = true
 				lastStatus = http.StatusServiceUnavailable
 				break
 			}
@@ -1761,8 +1765,8 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 			activeSlotRelease()
 			activeSlotRelease = func() {}
 			lastStatus = budget.status
+			dispatched.local = budget.admissionDenied
 			if skip {
-				dispatched.limited = lastStatus == http.StatusTooManyRequests
 				cursor.fail(ch, credID, (budget.credentialDenied || budget.adapterModelDenied) && (extension == nil || !extension.pinned))
 				continue
 			}

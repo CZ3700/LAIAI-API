@@ -77,8 +77,11 @@ type retryBudget struct {
 	accountLimited     bool
 	CredentialDispatch
 	credentialDenied bool
-	again            bool
-	waitUntil        time.Time
+	// An ineligible retry may keep the preceding supplier's HTTP status.
+	// Distinguish it from a new refusal at a dispatch gate.
+	admissionDenied bool
+	again           bool
+	waitUntil       time.Time
 }
 
 func (b *retryBudget) start(ctx context.Context, remaining time.Duration, limit int) {
@@ -146,6 +149,7 @@ func adapterModelPool(q *http.Request, ch *Channel, credentialID uint64, deploym
 }
 
 func (b *retryBudget) denyPool(remaining time.Duration) (bool, bool) {
+	b.admissionDenied = true
 	if remaining <= 0 {
 		b.status = http.StatusServiceUnavailable
 		b.again = false

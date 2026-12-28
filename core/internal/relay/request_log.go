@@ -93,12 +93,12 @@ func rejectionRecord(inv *invocation.Invocation, code int) (string, string) {
 }
 
 // Candidate selection and request construction update the draft log before
-// admission. Only an admitted attempt owns the supplier fields on a 429.
+// admission. A refusal must not attach the last untried candidate to a log.
 type dispatchAttribution struct {
 	channel, config       uint64
 	provider, group, rule string
 	ratio                 decimal.Decimal
-	limited               bool
+	local                 bool
 }
 
 func dispatchedRoute(inv *invocation.Invocation) dispatchAttribution {
@@ -109,13 +109,19 @@ func dispatchedRoute(inv *invocation.Invocation) dispatchAttribution {
 }
 
 func (d dispatchAttribution) rejection(inv *invocation.Invocation, code int) (string, string) {
-	if code == http.StatusTooManyRequests {
+	if code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable {
 		inv.ChannelID, inv.ChannelConfigID, inv.Provider = d.channel, d.config, d.provider
 		inv.GroupName, inv.ForwardRuleEID, inv.UpstreamCostRatio = d.group, d.rule, d.ratio
 		if inv.Attempts == 0 {
+			if code == http.StatusServiceUnavailable {
+				return invocation.StatusNoChannel, "local route unavailable"
+			}
 			return rejectionRecord(inv, code)
 		}
-		if d.limited {
+		if d.local {
+			if code == http.StatusServiceUnavailable {
+				return invocation.StatusUpstreamError, "local route unavailable after upstream attempt"
+			}
 			return invocation.StatusUpstreamError, "local capacity or rate limit after upstream attempt"
 		}
 	}

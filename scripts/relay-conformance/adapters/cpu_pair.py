@@ -38,7 +38,8 @@ def counters(output):
     # Save only structured measurements, never client or database logs.
     return [line.strip() for line in output.splitlines() if re.fullmatch(
         r"\s*extension_pressure_test\.go:\d+: (?:completed \d+ rounds|"
-        r"round=\d+ lane=\d+ verdict=\w+ sends=\d+|rounds=[\w= :{}]+|"
+        r"round=\d+ lane=\d+ verdict=(?:\w+|http-\d{3}) sends=\d+|rounds=[\w= :{}]+|"
+        r"verified undelivered releases=\d+|"
         r"validated frames on partial streams=\d+|interruption diagnostics=\{[\w: ]+\})", line)]
 
 
@@ -57,8 +58,9 @@ def observations(raw):
     return dict(
         progress=list(map(int, re.findall(r"completed (\d+) rounds", raw))),
         failures=[dict(round=int(i), lane=int(lane), verdict=name, sends=int(n))
-                  for i, lane, name, n in re.findall(r"round=(\d+) lane=(\d+) verdict=(\w+) sends=(\d+)", raw)],
+                  for i, lane, name, n in re.findall(r"round=(\d+) lane=(\d+) verdict=(\w+|http-\d{3}) sends=(\d+)", raw)],
         totals=fields(r"(rounds=\d+ paired=.*counters=\{.*\})$"),
+        releases=int(unique(r"verified undelivered releases=(\d+)$")),
         partial_frames=int(unique(r"validated frames on partial streams=(\d+)$")),
         problems=fields(r"interruption diagnostics=\{(.*)\}$"))
 
@@ -73,23 +75,34 @@ def verdict(row, mode):
     require(row["progress"] == list(range(100, 1001, 100)), "incomplete run")
     failures = row["failures"]
     require(len({(f["round"], f["lane"]) for f in failures}) == len(failures), "duplicate interruption")
+    unsent = [f for f in failures if f["sends"] == 0]
+    releases = len(unsent)
+    require(row["releases"] == releases and all(f["verdict"] == "http-503" for f in unsent),
+            "undispatched request lacks a verified release")
     for f in failures:
-        require(1 <= f["round"] <= 1000 and f["lane"] in (0, 1) and f["sends"] == 1,
+        require(1 <= f["round"] <= 1000 and f["lane"] in (0, 1) and f["sends"] in (0, 1)
+                and f["verdict"] != "ok",
                 "unexpected lane or dispatch count")
     lost = len(failures)
     streams = 2000 - lost
-    require(row["totals"] == dict(rounds=1000, paired=1000, streams=streams,
-                                   complete_stream_frames=500 * streams, native=1000, dispatches=3000,
-                                   exact=3000, drift=0, Holds=3000, Active=0, Captures=3000, Attempts=3000,
-                                   Logs=3000, Successes=3000 - lost, Mismatches=0),
+    # The original capture-only join matches no released hold. Each such
+    # miss must be explained individually by the separate no-dispatch join.
+    paired = 1000 - len({f["round"] for f in unsent})
+    sent = 3000 - releases
+    require(row["totals"] == dict(rounds=1000, paired=paired, streams=streams,
+                                   complete_stream_frames=500 * streams, native=1000, dispatches=sent,
+                                   exact=sent, drift=0, Holds=3000, Active=0, Captures=sent, Attempts=sent,
+                                   Logs=3000, Successes=3000 - lost, Mismatches=releases),
             "dispatch, delivery or settlement mismatch")
     p = row["problems"]
     require(set(p) == {"Interrupted", "Timeout", "Partial", "Failed", "Invalid", "Unavailable"}
             and all(type(v) is int and v >= 0 for v in p.values()) and p["Interrupted"] == lost
-            and sum(p[k] for k in ("Timeout", "Failed", "Invalid", "Unavailable")) <= lost
-            and p["Partial"] <= lost and 0 <= row["partial_frames"] <= 500 * lost, "inconsistent diagnostics")
+            and sum(p[k] for k in ("Timeout", "Failed", "Invalid", "Unavailable")) <= lost - releases
+            and p["Partial"] <= lost - releases and 0 <= row["partial_frames"] <= 500 * (lost - releases),
+            "inconsistent diagnostics")
     require(row["exit"] == int(bool(lost)), "test status disagrees with counters")
-    return dict(mode=mode, passed=not lost, streams=streams, interrupted=lost, timeouts=p["Timeout"],
+    return dict(mode=mode, passed=not lost, streams=streams, interrupted=lost - releases, timeouts=p["Timeout"],
+                releases=releases, paired=paired, dispatched=sent, captures=sent,
                 partial=p["Partial"], unavailable=p["Unavailable"],
                 invalid=p["Invalid"], failed=p["Failed"],
                 delivered_frames=streams * 500 + row["partial_frames"],

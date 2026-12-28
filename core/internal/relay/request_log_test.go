@@ -18,7 +18,7 @@ func TestE06DispatchRouteRetainsLastAdmittedFields(t *testing.T) {
 			UpstreamCostRatio: decimal.NewFromInt(2), UpstreamErrorCode: "rate_limit",
 		}
 		route := dispatchedRoute(&sent)
-		route.limited = local
+		route.local = local
 		row := sent
 		row.ChannelID, row.ChannelConfigID, row.Provider = 23, 24, "backup"
 		row.GroupName, row.ForwardRuleEID, row.UpstreamCostRatio = "other", "pending", decimal.NewFromInt(3)
