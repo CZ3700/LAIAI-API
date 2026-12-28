@@ -511,10 +511,33 @@ func (s *Server) computeLogWindowRPM(c *gin.Context, isAdmin bool, orgID uint64,
 	rpm := math.Round((float64(total)/winMinutes)*100) / 100
 
 	var liveRPM int64
-	_ = s.applyV1LogFiltersBase(c, isAdmin, orgID, false).
+	_ = s.applyV1LogFiltersBase(c, isAdmin, orgID, logListSource(c, isAdmin), false).
 		Where("created_at >= ? AND created_at <= ?", nowUTC.Add(-time.Minute), nowUTC).
 		Count(&liveRPM).Error
 	return rpm, liveRPM
+}
+
+type logListTotals struct {
+	Total, Succeeded, Failed int64
+	Input, Output            int64
+	Cost                     decimal.Decimal
+}
+
+// Scan the filtered set once on page one, including when it spans both
+// tables. Later pages only return a count, as in the original endpoint.
+func readLogListTotals(filtered *gorm.DB, first bool) (logListTotals, error) {
+	q := filtered.Session(&gorm.Session{})
+	var result logListTotals
+	if !first {
+		err := q.Count(&result.Total).Error
+		return result, err
+	}
+	err := q.Select("COUNT(*) AS total, COUNT(CASE WHEN status = ? THEN 1 END) AS succeeded, "+
+		"COALESCE(SUM(cost_usd), 0) AS cost, COALESCE(SUM(prompt_tokens), 0) AS input, "+
+		"COALESCE(SUM(completion_tokens), 0) AS output", invocation.StatusSuccess).
+		Scan(&result).Error
+	result.Failed = result.Total - result.Succeeded
+	return result, err
 }
 
 func (s *Server) v1ListLogs(c *gin.Context) {
@@ -522,7 +545,7 @@ func (s *Server) v1ListLogs(c *gin.Context) {
 	if cl, ok := optionalClaims(c); ok {
 		callerOrgID = cl.OrgID
 	}
-	isStaff := s.callerIsSupportOrAbove(c) && !strings.EqualFold(c.Query("scope"), "self")
+	isStaff := s.callerIsSupportOrAbove(c) && !strings.EqualFold(strings.TrimSpace(c.Query("scope")), "self")
 	if !isStaff && callerOrgID == 0 {
 		fail(c, http.StatusUnauthorized, "session required")
 		return
@@ -533,30 +556,35 @@ func (s *Server) v1ListLogs(c *gin.Context) {
 	pageSize, _ := strconv.Atoi(cmp.Or(c.Query("per_page"), c.Query("page_size"), "20"))
 	pageSize = min(100, max(1, pageSize))
 
-	isArchive := isStaff && strings.EqualFold(strings.TrimSpace(c.Query("scope")), "archive")
-	dataSource := "hot"
-	if isArchive {
-		dataSource = "archive"
-	}
+	dataSource := logListSource(c, isStaff)
+	isArchive := dataSource == archivedLogList
 
 	q := s.applyV1LogFilters(c, isStaff, callerOrgID)
-	var total int64
-	if err := q.Session(&gorm.Session{}).Count(&total).Error; err != nil {
+	totals, err := readLogListTotals(q, page == 1)
+	if err != nil {
 		fail(c, http.StatusInternalServerError, "query logs failed")
 		return
 	}
-	// Deferred Join: fetch page IDs via covering index first, then hydrate full rows.
+	// User rows can move from hot to archived while a page is fetched.
+	// Keep the owner predicate and the metadata projection in a single read.
+	query := q.Session(&gorm.Session{}).Order("created_at DESC, id DESC").
+		Limit(pageSize).Offset((page - 1) * pageSize)
 	var pageIDs []uint64
-	if err := q.Session(&gorm.Session{}).
-		Select("id").
-		Order("created_at DESC, id DESC").
-		Limit(pageSize).
-		Offset((page-1)*pageSize).
-		Pluck("id", &pageIDs).Error; err != nil {
+	var rows []invocation.Invocation
+	if !isStaff {
+		const metadata = "id, org_id, user_id, api_key_id, request_id, model, modality, status, status_code, " +
+			"is_stream, prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens, cost_usd, " +
+			"usage_source, frt_ms, duration_ms, error_brief, finish_reason, protocol, forward_rule_eid, " +
+			"billing_rule_pid, group_name, created_at"
+		if err := query.Select(metadata).Find(&rows).Error; err != nil {
+			fail(c, http.StatusInternalServerError, "query logs failed")
+			return
+		}
+	} else if err := query.Pluck("id", &pageIDs).Error; err != nil {
+		// Staff views still page IDs on a single table before hydration.
 		fail(c, http.StatusInternalServerError, "query logs failed")
 		return
 	}
-	var rows []invocation.Invocation
 	archivedAtMap := map[uint64]time.Time{}
 	if len(pageIDs) > 0 {
 		if isArchive {
@@ -614,39 +642,24 @@ func (s *Server) v1ListLogs(c *gin.Context) {
 		}
 	}
 
-	var totalCost decimal.Decimal
-	var okCnt, failCnt, pTok, cTok int64
 	var rpm float64
 	var liveRPM int64
 	if page == 1 {
-		var agg struct {
-			Cost decimal.Decimal
-			PTok int64
-			CTok int64
-		}
-		_ = s.applyV1LogFilters(c, isStaff, callerOrgID).
-			Select("COALESCE(SUM(cost_usd), 0) AS cost, COALESCE(SUM(prompt_tokens), 0) AS p_tok, COALESCE(SUM(completion_tokens), 0) AS c_tok").
-			Scan(&agg).Error
-		totalCost = agg.Cost
-		pTok = agg.PTok
-		cTok = agg.CTok
-		_ = s.applyV1LogFilters(c, isStaff, callerOrgID).Where("status = ?", invocation.StatusSuccess).Count(&okCnt).Error
-		failCnt = max(0, total-okCnt)
-		rpm, liveRPM = s.computeLogWindowRPM(c, isStaff, callerOrgID, total)
+		rpm, liveRPM = s.computeLogWindowRPM(c, isStaff, callerOrgID, totals.Total)
 	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"data":                    out,
 		"data_source":             dataSource,
-		"total":                   total,
+		"total":                   totals.Total,
 		"page":                    page,
 		"per_page":                pageSize,
 		"allow_details":           true,
-		"total_cost":              decFloat(totalCost),
-		"success_count":           okCnt,
-		"fail_count":              failCnt,
-		"total_prompt_tokens":     pTok,
-		"total_completion_tokens": cTok,
+		"total_cost":              decFloat(totals.Cost),
+		"success_count":           totals.Succeeded,
+		"fail_count":              totals.Failed,
+		"total_prompt_tokens":     totals.Input,
+		"total_completion_tokens": totals.Output,
 		"rpm":                     rpm,
 		"live_rpm":                liveRPM,
 	})
@@ -711,17 +724,41 @@ func (s *Server) collectKeywordRelatedIDs(ctx context.Context, isAdmin bool, org
 	return keyIDs, chanIDs, cfgIDs
 }
 
-func (s *Server) applyV1LogFilters(c *gin.Context, isAdmin bool, orgID uint64) *gorm.DB {
-	return s.applyV1LogFiltersBase(c, isAdmin, orgID, true)
+type logListKind string
+
+const (
+	hotLogList      logListKind = "hot"
+	archivedLogList logListKind = "archive"
+	personalLogList logListKind = "combined"
+)
+
+// The original personal list and CSV include the organization's archived
+// metadata. Keep administrative hot and archive queries separate.
+func logListSource(c *gin.Context, staff bool) logListKind {
+	scope := strings.TrimSpace(c.Query("scope"))
+	if !staff && (scope == "" || strings.EqualFold(scope, "self")) {
+		return personalLogList
+	}
+	if staff && strings.EqualFold(scope, "archive") {
+		return archivedLogList
+	}
+	return hotLogList
 }
 
-func (s *Server) applyV1LogFiltersBase(c *gin.Context, isAdmin bool, orgID uint64, includeTime bool) *gorm.DB {
+func (s *Server) applyV1LogFilters(c *gin.Context, isAdmin bool, orgID uint64) *gorm.DB {
+	return s.applyV1LogFiltersBase(c, isAdmin, orgID, logListSource(c, isAdmin), true)
+}
+
+func (s *Server) applyV1LogFiltersBase(c *gin.Context, isAdmin bool, orgID uint64, source logListKind, includeTime bool) *gorm.DB {
 	ctx := c.Request.Context()
 	rdb := s.readOnly().WithContext(ctx)
 	var q *gorm.DB
-	if isAdmin && strings.EqualFold(strings.TrimSpace(c.Query("scope")), "archive") {
+	switch source {
+	case personalLogList:
+		q = invocation.WithArchive(rdb)
+	case archivedLogList:
 		q = invocation.ArchiveTable(rdb)
-	} else {
+	default:
 		q = invocation.HotTable(rdb)
 	}
 	if !isAdmin {
@@ -1127,9 +1164,11 @@ func (s *Server) v1LogDetail(c *gin.Context) {
 
 func (s *Server) v1ExportLogs(c *gin.Context) {
 	claims := mustClaims(c)
-	isAdmin := s.callerIsAdmin(c) && !strings.EqualFold(c.Query("scope"), "self")
+	isAdmin := s.callerIsAdmin(c) && !strings.EqualFold(strings.TrimSpace(c.Query("scope")), "self")
 	var rows []invocation.Invocation
-	if err := s.applyV1LogFilters(c, isAdmin, claims.OrgID).Order("id DESC").Limit(5000).Find(&rows).Error; err != nil {
+	if err := s.applyV1LogFilters(c, isAdmin, claims.OrgID).
+		Select("created_at, request_id, model, status_code, duration_ms, prompt_tokens, completion_tokens, cost_usd").
+		Order("id DESC").Limit(5000).Find(&rows).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "export logs failed")
 		return
 	}
@@ -1327,7 +1366,12 @@ func (s *Server) formatV1TaskRows(db *gorm.DB, rows []task.Task, isAdmin bool) [
 }
 
 func (s *Server) applyV1TaskInvocationFilters(c *gin.Context, isAdmin bool, orgID uint64) *gorm.DB {
-	q := s.applyV1LogFilters(c, isAdmin, orgID)
+	// Task history has its own merge with the tasks table.
+	source := logListSource(c, isAdmin)
+	if source == personalLogList {
+		source = hotLogList
+	}
+	q := s.applyV1LogFiltersBase(c, isAdmin, orgID, source, true)
 	st := strings.ToLower(strings.TrimSpace(c.Query("status")))
 	switch st {
 	case "":
