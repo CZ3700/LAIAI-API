@@ -64,6 +64,7 @@ func TestM13CapacityPerResponse(t *testing.T) {
 	if q := db.Exec("UPDATE api_keys SET rpm_limit=1 WHERE org_id=?", org); q.Error != nil || q.RowsAffected != 1 {
 		t.Fatalf("seed limit %d %v", q.RowsAffected, q.Error)
 	}
+	beginRateMinute(t)
 	cli, _, err := websocket.DefaultDialer.Dial(wsURL(gateway.URL, "/v1/realtime?model=gpt-realtime"), http.Header{"Authorization": {"Bearer " + key}})
 	if err != nil {
 		t.Fatal(err)

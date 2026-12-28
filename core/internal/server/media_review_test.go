@@ -448,6 +448,7 @@ func TestSpecR10SubTarget(t *testing.T) {
 	for _, app := range []*gin999{r.app, r.other} {
 		app.srv.relay.ConfigureRates(admission.RatePolicy{}, red)
 	}
+	beginRateMinute(t)
 	var codes []int
 	for i := range 3 {
 		w, _ := mediaReq([]*gin999{r.app, r.other}[i%2], "POST", mediaPath, r.key, mediaBody, nil)

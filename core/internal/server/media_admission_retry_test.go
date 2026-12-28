@@ -142,19 +142,6 @@ func creationUsage(t *testing.T, cli *redis.Client) (used, receipts int) {
 	return used, receipts
 }
 
-func creationMinute(t *testing.T) {
-	t.Helper()
-	// The HTTP path uses real Redis and PG clocks. Keep this short sequence
-	// in one minute without changing either service's clock.
-	if left := time.Until(time.Now().Truncate(time.Minute).Add(time.Minute)); left < 2*time.Second {
-		select {
-		case <-time.After(left):
-		case <-t.Context().Done():
-			t.Fatal(t.Context().Err())
-		}
-	}
-}
-
 func TestM02CreationReceiptRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name, fault                  string
@@ -188,7 +175,7 @@ func TestM02CreationReceiptRetry(t *testing.T) {
 				dropAdmissionCommit(t, r, false)
 			}
 
-			creationMinute(t)
+			beginRateMinute(t)
 			h := map[string]string{"Idempotency-Key": "retry-private"}
 			first, _ := mediaReq(r.app, "POST", mediaPath, r.key, mediaBody, h)
 			if tc.fault == "rollback" {
@@ -278,7 +265,7 @@ func TestM02CreationRetryBoundaries(t *testing.T) {
 			for _, app := range nodes {
 				app.srv.relay.ConfigureRates(admission.RatePolicy{LocalBatch: tc.batch}, red)
 			}
-			creationMinute(t)
+			beginRateMinute(t)
 			first, _ := createMedia(r, "retry-private", mediaBody)
 			var id string
 			if err := r.peer.Raw("SELECT task_id FROM task_runs").Scan(&id).Error; err != nil || first.Code != tc.status || id == "" {
@@ -334,7 +321,7 @@ func TestM02CreationRetryBoundaries(t *testing.T) {
 			app.srv.relay.ConfigureRates(admission.RatePolicy{}, red)
 		}
 		r.key = issueControlledKey(t, r.app, r.token, map[string]any{"rpm_limit": 3})
-		creationMinute(t)
+		beginRateMinute(t)
 		mediaSQL(t, r.db, "ALTER TABLE task_create_windows ADD CONSTRAINT reject_admission CHECK(false)")
 		first, _ := createMedia(r, "retry-private", mediaBody)
 		mediaSQL(t, r.db, "ALTER TABLE task_create_windows DROP CONSTRAINT reject_admission")
@@ -352,7 +339,7 @@ func TestM02CreationRetryBoundaries(t *testing.T) {
 		red := testredis.Start(t)
 		red.AddHook(dropCreationReply(false))
 		r.app.srv.relay.ConfigureRates(admission.RatePolicy{}, red)
-		creationMinute(t)
+		beginRateMinute(t)
 		first, _ := createMedia(r, "", mediaBody)
 		second, _ := createMedia(r, "", mediaBody)
 		used, ops := creationUsage(t, red)
@@ -375,7 +362,7 @@ func TestM02CreationRetryBoundaries(t *testing.T) {
 				red.AddHook(dropCreationReply(false))
 			}
 			r.app.srv.relay.ConfigureRates(admission.RatePolicy{}, red)
-			creationMinute(t)
+			beginRateMinute(t)
 			first, _ := createMedia(r, "retry-private", mediaBody)
 			expired := r.db.Exec("UPDATE task_runs SET bind_deadline=clock_timestamp()-interval '1 second' WHERE phase='reserved' AND admitted=?", committed)
 			if first.Code != 503 || expired.Error != nil || expired.RowsAffected != 1 {
@@ -396,7 +383,7 @@ func TestM02CreationRetryBoundaries(t *testing.T) {
 	t.Run("local window retries the same operation", func(t *testing.T) {
 		ark := newMockArk(t)
 		r := newMediaRig(t, ark.srv.URL, 1)
-		creationMinute(t)
+		beginRateMinute(t)
 		mediaSQL(t, r.db, "ALTER TABLE task_create_windows ADD CONSTRAINT reject_admission CHECK(false)")
 		first, _ := createMedia(r, "retry-private", mediaBody)
 		mediaSQL(t, r.db, "ALTER TABLE task_create_windows DROP CONSTRAINT reject_admission")
@@ -419,7 +406,7 @@ func TestM02CreationDistinctOperations(t *testing.T) {
 	for _, app := range []*gin999{r.app, r.other} {
 		app.srv.relay.ConfigureRates(admission.RatePolicy{}, red)
 	}
-	creationMinute(t)
+	beginRateMinute(t)
 	first, one := createMedia(r, "retry-private", mediaBody)
 	id, _ := one["id"].(string)
 	if first.Code != 202 || id == "" {
@@ -465,7 +452,7 @@ func TestM02CreationVetoAfterCharge(t *testing.T) {
 			}
 			h := map[string]string{"Idempotency-Key": "retry-private"}
 			wantPosts, wantUsed, wantOps := 2, 1, 1
-			creationMinute(t)
+			beginRateMinute(t)
 			if mode == "pg full" {
 				// A local-only node filled PG. The shared store has no charges yet.
 				for range 2 {

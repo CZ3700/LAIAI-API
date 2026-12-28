@@ -49,6 +49,7 @@ func TestPerKeyRPMLimit(t *testing.T) {
 		})
 		return &w.Code
 	}
+	beginRateMinute(t)
 	if c := call(limited); *c != 200 {
 		t.Fatalf("1st call = %d, want 200", *c)
 	}
