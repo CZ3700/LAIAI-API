@@ -326,16 +326,7 @@ func runCore(log *slog.Logger) (code int) {
 				} else if n > 0 {
 					log.Warn("released stuck relay holds", "count", n)
 				}
-				if drifts, err := ledger.CheckDrift(db.WithContext(ctx)); err != nil {
-					log.Error("ledger drift check failed", "err", err)
-				} else {
-					for _, d := range drifts {
-						log.Error("LEDGER DRIFT DETECTED — manual reconcile needed",
-							"account", d.AccountID, "org", d.OrgID, "type", d.Type,
-							"posted_stored", d.PostedStored.String(), "posted_derived", d.PostedDerived.String(), "posted_drift", d.PostedDrift().String(),
-							"held_stored", d.HeldStored.String(), "held_derived", d.HeldDerived.String(), "held_drift", d.HeldDrift().String())
-					}
-				}
+				checkLedgerDrift(db.WithContext(ctx), log)
 			})
 		})
 
@@ -414,6 +405,29 @@ func runCore(log *slog.Logger) (code int) {
 	return shutdownExitCode(err, nil)
 }
 
+func checkLedgerDrift(db *gorm.DB, log *slog.Logger) {
+	drifts, err := ledger.CheckDrift(db)
+	if err != nil {
+		log.Error("ledger drift check failed", "err", err)
+		return
+	}
+	for _, d := range drifts {
+		logAccountDrift(log, d)
+	}
+}
+
+func logAccountDrift(log *slog.Logger, d ledger.AccountDrift) {
+	if d.MissingAccount {
+		log.Error("LEDGER ACCOUNT MISSING — manual reconcile needed", "account", d.AccountID,
+			"posted_derived", d.PostedDerived.String(), "held_derived", d.HeldDerived.String())
+		return
+	}
+	log.Error("LEDGER DRIFT DETECTED — manual reconcile needed",
+		"account", d.AccountID, "org", d.OrgID, "type", d.Type,
+		"posted_stored", d.PostedStored.String(), "posted_derived", d.PostedDerived.String(), "posted_drift", d.PostedDrift().String(),
+		"held_stored", d.HeldStored.String(), "held_derived", d.HeldDerived.String(), "held_drift", d.HeldDrift().String())
+}
+
 func stuckHoldCutoff(now time.Time, streamMax time.Duration) time.Time {
 	window := max(30*time.Minute, streamMax+15*time.Minute)
 	return now.UTC().Add(-window)
@@ -440,16 +454,7 @@ func runHourlyMaintenance(ctx context.Context, db *gorm.DB, apiSrv *server.Serve
 	if ctx.Err() != nil {
 		return
 	}
-	if drifts, err := ledger.CheckDrift(db.WithContext(ctx)); err != nil {
-		log.Error("ledger drift check failed", "err", err)
-	} else {
-		for _, d := range drifts {
-			log.Error("LEDGER DRIFT DETECTED — manual reconcile needed",
-				"account", d.AccountID, "org", d.OrgID, "type", d.Type,
-				"posted_stored", d.PostedStored.String(), "posted_derived", d.PostedDerived.String(), "posted_drift", d.PostedDrift().String(),
-				"held_stored", d.HeldStored.String(), "held_derived", d.HeldDerived.String(), "held_drift", d.HeldDrift().String())
-		}
-	}
+	checkLedgerDrift(db.WithContext(ctx), log)
 	if ctx.Err() != nil {
 		return
 	}

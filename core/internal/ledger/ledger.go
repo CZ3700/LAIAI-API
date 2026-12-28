@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -841,12 +842,21 @@ func Release(tx *gorm.DB, holdID uint64) error {
 // 否则这类 hold 永久冻结用户余额、无人回收。按 ref_type 过滤，避免误伤 task hold
 // （task 有自己的 sweepTimedOut）。返回释放数量。
 //
-// 注意：这是"宁可漏收不可冻死"——结算失败的那笔 usage 收不回了（journal 漂移自检会标记），
-// 但用户余额必须解冻。relay 结算失败是罕见事件（DB 瞬断），漏收可接受。
+// 仅自动处理账户存在且冻结总额相符的情况。解冻本身不生成过账，
+// 不能靠余额恒等式证明上游实际消耗已经入账。
 func SweepStuckHolds(db *gorm.DB, refType string, olderThan time.Time, limit int) (int, error) {
+	// 在 LIMIT 前筛选，避免坏记录反复占用整批。聚合包含同一账户的
+	// 任务和未超时冻结，防止历史异常 usage 借用其他在途请求的冻结。
+	balanced := db.Session(&gorm.Session{NewDB: true}).Model(&Hold{}).
+		Select("ledger_holds.account_id").
+		Joins("JOIN ledger_accounts a ON a.id = ledger_holds.account_id").
+		Where("ledger_holds.status = ?", HoldActive).
+		Group("ledger_holds.account_id, a.held_amount").
+		Having("ROUND(a.held_amount - SUM(ledger_holds.amount), 8) = 0")
 	var holds []Hold
 	if err := db.Where("status = ? AND ref_type = ? AND created_at < ?",
-		HoldActive, refType, olderThan).Limit(limit).Find(&holds).Error; err != nil {
+		HoldActive, refType, olderThan).Where("account_id IN (?)", balanced).
+		Limit(limit).Find(&holds).Error; err != nil {
 		return 0, err
 	}
 	released := 0
@@ -866,14 +876,16 @@ func SweepStuckHolds(db *gorm.DB, refType string, olderThan time.Time, limit int
 
 // AccountDrift 描述单个账户的余额漂移（CheckDrift 结果）。Stored=账户列现值，
 // Derived=由 journal / 活跃 holds 重算的应然值；两者之差即漂移量。
+// MissingAccount 时只有 ID 和派生值可信，不报告账户归属、存储余额或差值。
 type AccountDrift struct {
-	AccountID     uint64
-	OrgID         uint64
-	Type          string
-	PostedStored  decimal.Decimal
-	PostedDerived decimal.Decimal // Σ journal.delta
-	HeldStored    decimal.Decimal
-	HeldDerived   decimal.Decimal // Σ holds.amount WHERE active
+	AccountID      uint64
+	MissingAccount bool
+	OrgID          uint64
+	Type           string
+	PostedStored   decimal.Decimal
+	PostedDerived  decimal.Decimal // Σ journal.delta
+	HeldStored     decimal.Decimal
+	HeldDerived    decimal.Decimal // Σ holds.amount WHERE active
 }
 
 func (d AccountDrift) PostedDrift() decimal.Decimal { return d.PostedStored.Sub(d.PostedDerived) }
@@ -889,8 +901,12 @@ const driftScale = 8
 // 两条聚合查询 + 内存比对，按 account 分组；账户无 journal/hold 时派生值视为 0。
 func CheckDrift(db *gorm.DB) ([]AccountDrift, error) {
 	var drifts []AccountDrift
-	// 三次读包进只读事务取同一快照（对抗评审 low）：消除持续资金写流量下「账户行 vs journal SUM
-	// vs holds SUM」跨语句撕裂读导致的瞬时假阳/假阴一拍。MySQL REPEATABLE READ 下事务首读即固定快照。
+	// PostgreSQL 的默认 READ COMMITTED 会为三次读选取不同快照。
+	// 周期巡检从连接池发起；若调用方已开启事务，嵌套事务继承外层隔离级别。
+	opts := &sql.TxOptions{ReadOnly: true}
+	if db.Dialector.Name() == "postgres" {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var accounts []Account
 		if err := tx.Find(&accounts).Error; err != nil {
@@ -925,6 +941,8 @@ func CheckDrift(db *gorm.DB) ([]AccountDrift, error) {
 		for i := range accounts {
 			a := &accounts[i]
 			pd, hd := postedSum[a.ID], heldSum[a.ID] // 缺省零值 decimal 即 0
+			delete(postedSum, a.ID)
+			delete(heldSum, a.ID)
 			if a.PostedBalance.Sub(pd).Round(driftScale).IsZero() &&
 				a.HeldAmount.Sub(hd).Round(driftScale).IsZero() {
 				continue
@@ -935,8 +953,25 @@ func CheckDrift(db *gorm.DB) ([]AccountDrift, error) {
 				HeldStored: a.HeldAmount, HeldDerived: hd,
 			})
 		}
+		// 余下的分组没有账户可核对。即便多笔流水相抵净额为零也要保留。
+		missing := make([]uint64, 0, len(postedSum)+len(heldSum))
+		for id := range postedSum {
+			missing = append(missing, id)
+		}
+		for id := range heldSum {
+			if _, seen := postedSum[id]; !seen {
+				missing = append(missing, id)
+			}
+		}
+		slices.Sort(missing)
+		for _, id := range missing {
+			drifts = append(drifts, AccountDrift{
+				AccountID: id, MissingAccount: true,
+				PostedDerived: postedSum[id], HeldDerived: heldSum[id],
+			})
+		}
 		return nil
-	}, &sql.TxOptions{ReadOnly: true})
+	}, opts)
 	return drifts, err
 }
 
