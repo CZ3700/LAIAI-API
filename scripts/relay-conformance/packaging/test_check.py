@@ -20,6 +20,27 @@ class KernelPackage(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check.fixture("b" * 64)
 
+    def test_migration_mode_requires_every_role_only(self):
+        key = "LAIAI_MIGRATION_MODE"
+        targets = ("core", "core-admin", "core-worker")
+        for mode in ("auto", "verify", "", "verfy"):
+            services = {name: {"environment": {key: mode}} for name in targets}
+            services["postgres"] = {}
+            stack = {"services": services}
+            check.migration_mode(stack, True, mode)
+            for name in targets:
+                for change in (None, {}, {"environment": {key: "wrong"}}):
+                    wrong = copy.deepcopy(stack)
+                    if change is None:
+                        del wrong["services"][name]
+                    else:
+                        wrong["services"][name] = change
+                    with self.assertRaises(ValueError):
+                        check.migration_mode(wrong, True, mode)
+            services["postgres"] = {"environment": {key: mode}}
+            with self.assertRaises(ValueError):
+                check.migration_mode(stack, True, mode)
+
     def test_worker_must_be_delivered_without_granting_trust(self):
         source = (check.INFRA / "core.Dockerfile").read_text()
         check.image(source)

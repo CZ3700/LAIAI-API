@@ -9,7 +9,7 @@ python3 -B -m unittest discover -s scripts/relay-conformance/packaging
 python3 -B scripts/relay-conformance/packaging/check.py
 ```
 
-检查 14 个新增变量在单体与分角色下，未叠加、叠加、空值、明确赋值共八种组合。使用临时 HOME、空环境文件和不存在的 Docker 套接字。第二步要求本机有 Compose。`check.py` 的示例只供配置测试，不能当作部署公钥或生产参数。
+共展开 24 次配置，检查 14 个可选内核变量只在显式叠加时出现，另对单体和分角色的 `LAIAI_MIGRATION_MODE` 分别核对未设置、`verify`、`auto`、空值和未知值。这个开关由基础文件和分角色文件传递。明确给出空值或未知值时，入口拒绝启动。使用临时 HOME、空环境文件和不存在的 Docker 套接字。第二步要求本机有 Compose。`check.py` 的示例只供配置测试，不能当作部署公钥或生产参数。
 
 ## 构建两个来源
 
