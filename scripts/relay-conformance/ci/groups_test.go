@@ -101,3 +101,27 @@ func TestCompiledGroup(t *testing.T) {
 		t.Fatal("zero executed tests accepted")
 	}
 }
+
+func TestGroupFailureSites(t *testing.T) {
+	const name = "TestGroupFailureSites"
+	const probe = "LAIAI_GROUP_FAILURE_FIXTURE"
+	if os.Getenv(probe) == "1" {
+		t.Run("PRIVATE-FIRST", func(t *testing.T) { t.Log("private success") })
+		t.Run("PRIVATE-SECOND", func(t *testing.T) { t.Error("PRIVATE-ASSERTION") })
+		return
+	}
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(probe, "1")
+	_, err = runGroup(bin, ".", []string{name})
+	if err == nil {
+		t.Fatal("failure accepted")
+	}
+	report := err.Error()
+	if !strings.Contains(report, "server test failed: "+name+" child=2 sites=groups_test.go:") ||
+		strings.Contains(strings.ToLower(report), "private") {
+		t.Fatal("missing assertion location or raw data in failure report")
+	}
+}
