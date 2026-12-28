@@ -283,6 +283,78 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class DenialWindows(unittest.TestCase):
+    def setUp(self):
+        from evidence import check_runtime
+        self.check = check_runtime
+        reasons = (
+            "chat_no_candidate dispatch_lease circuit_open circuit_unavailable grant_changed "
+            "source_unavailable credential token_window request_window dispatch_budget "
+            "pool_cooldown first_pool_unavailable retry_unavailable"
+        )
+        self.nodes = []
+        for node in (2, 7):
+            rows = []
+            for marker, n in (("pre", 5), ("begin", 8), ("end", 9)):
+                adaptive = dict(mode="active", chosen=n, plan_miss=0, shadow_compared=0,
+                                shadow_different=0, dropped=0)
+                reasons_now = dict.fromkeys(reasons.split(), 0)
+                reasons_now["request_window"] = node * n
+                rejected = dict(capacity_or_rate=0, unavailable=min(n, 8), other=0)
+                rows.append(dict(kind="budget", marker=marker + "-2",
+                                 metrics=dict(adaptive=adaptive, dispatch_denials=reasons_now,
+                                              rejected=rejected)))
+            self.nodes.append(rows)
+
+    def test_denials_are_per_node_and_separate_from_client_errors(self):
+        stats = {}
+        self.assertEqual(self.check("candidate", self.nodes, 2, stats, denials=True), [])
+        first, second = stats["denial_windows"]
+        for row, weight in ((first, 2), (second, 7)):
+            self.assertEqual(row["warm"]["dispatch_denials"]["request_window"], 3 * weight)
+            self.assertEqual(row["measured"]["dispatch_denials"]["request_window"], weight)
+            self.assertEqual(row["warm"]["rejected"]["unavailable"], 3)
+            self.assertEqual(row["measured"]["rejected"]["unavailable"], 0)
+            self.assertEqual(len(row["warm"]["dispatch_denials"]), 13)
+
+    def test_incomplete_denial_evidence_is_never_zero_filled(self):
+        first, last = self.nodes
+        cases = [first[:-1], first[1:], first + first[:1], first[::-1]]
+        for group, key in (("dispatch_denials", "request_window"), ("rejected", "unavailable")):
+            for bad in (None, 1.25, True, -1, 2**63, "15", 0):
+                edited = deepcopy(first)
+                edited[1]["metrics"][group][key] = bad
+                cases.append(edited)
+            for position in range(3):
+                edited = deepcopy(first)
+                del edited[position]["metrics"][group][key]
+                cases.append(edited)
+            extra = deepcopy(first)
+            extra[2]["metrics"][group]["unknown"] = 1
+            cases.append(extra)
+        for i, rows in enumerate(cases):
+            with self.subTest(case=i):
+                stats = {}
+                issues = self.check("candidate", [last, rows], 2, stats, denials=True)
+                self.assertIn("dispatch denial evidence incomplete", issues)
+                self.assertNotIn("denial_windows", stats)
+
+    def test_dispatch_observation_version_is_checked_before_collection(self):
+        import run
+        for version in (False, None, "other"):
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "dispatch observation"):
+                run.pair_summary(None, {}, {}, {"dispatch_observation": version}, {})
+
+    def test_historical_or_other_gateway_has_no_inferred_counts(self):
+        for row in self.nodes[0]:
+            del row["metrics"]["dispatch_denials"]
+        for arm, required in (("candidate", False), ("laiai_base", True)):
+            stats = {}
+            self.assertFalse(self.check(arm, self.nodes, 2, stats, denials=required))
+            self.assertNotIn("denial_windows", stats)
+        self.assertTrue(self.check("candidate", self.nodes, 2, {}, denials=True))
+
+
 class Attribution(unittest.TestCase):
     def test_injection_decomposition_keeps_late_offers(self):
         from evidence import arrival_breakdown

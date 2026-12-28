@@ -1553,6 +1553,9 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		ch, pickErr = cursor.next(origReqCtx)
 		budget.spec.routeTime = time.Now()
 		if pickErr != nil {
+			if scan == 0 && errors.Is(pickErr, ErrNoChannel) {
+				r.metrics.denied.noCandidate.Add(1)
+			}
 			break
 		}
 		total := max(upstreamTimeout, ch.EffectiveFirstByteTimeout(0))
@@ -1564,6 +1567,7 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 		}
 		budget.start(origReqCtx, total, r.dispatchLimit)
 		if !budget.prepare(origReqCtx, wire) {
+			r.metrics.denied.budget.Add(1)
 			if lastStatus == 0 && origReqCtx.Err() == nil {
 				lastStatus = http.StatusGatewayTimeout
 			}
