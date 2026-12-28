@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -79,6 +80,7 @@ func (l *streamLog) requestIDs() []string {
 }
 
 type replayEnv struct {
+	primary                          *sql.DB
 	flushUsage                       func() error
 	root, node, profile, dsn, socket string
 	first                            bool
@@ -261,6 +263,22 @@ func (m transportMonitor) RoundTrip(q *http.Request) (*http.Response, error) {
 	return resp, err
 }
 
+// Boundary snapshots use the same primary pool as the gateway. Stats
+// acquires no connection and issues no SQL.
+func (r *replayEnv) observePool(marker string) {
+	s := r.primary.Stats()
+	r.log.record(observation{
+		"kind": "primary_pool", "marker": marker, "node": r.node,
+		"values": observation{
+			"limit": s.MaxOpenConnections, "opened": s.OpenConnections,
+			"busy": s.InUse, "idle": s.Idle,
+			"waits": s.WaitCount, "wait_ns": s.WaitDuration.Nanoseconds(),
+			"idle_closed": s.MaxIdleClosed, "idle_time_closed": s.MaxIdleTimeClosed,
+			"lifetime_closed": s.MaxLifetimeClosed,
+		},
+	})
+}
+
 func (r *replayEnv) sample(marker string) {
 	var usage syscall.Rusage
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
@@ -341,12 +359,14 @@ func (r *replayEnv) run(t *testing.T, handler http.Handler, client *http.Client,
 		case "pre":
 			r.log.begin(t, i)
 			r.log.record(settings)
+			r.observePool(marker)
 			observe(marker)
 		case "begin", "end":
 			if stage[step] == "begin" {
 				r.peak.Store(0)
 			}
 			r.sample(marker)
+			r.observePool(marker)
 			observe(marker)
 			next = time.Now().Add(time.Second)
 		case "flush":
