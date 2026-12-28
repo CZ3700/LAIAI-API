@@ -17,7 +17,7 @@ import sys
 import time
 
 from build import ARMS, HERE, check_build, digest, fingerprint, require, write_json
-from affinity import cpu_partition
+from affinity import ISOLATED, cpu_partition
 from cluster import PG_WAL_MB, clean_env, launch, proxy_config
 from evidence import evaluate, read_arm, validate_pair, validate_sessions
 
@@ -193,7 +193,9 @@ def conditions(a, info, rates):
         cpu_runtime_threads=a.cpu,
         cpu_partition=a.cpu_partition,
         go_memory_mib=a.memory_mib,
-        resource_boundary="process budgets on shared host",
+        resource_boundary=(
+            "cgroup v2 per gateway node" if a.cpu_partition == ISOLATED else "process budgets on shared host"
+        ),
         storage=dict(
             postgres=read_system([pg, "--version"]),
             postgres_sha256=digest(pg),
@@ -210,7 +212,7 @@ def conditions(a, info, rates):
         ),
         network="HTTP/1.1 loopback; no client retry",
         client_limit=a.limit,
-        client_runtime_threads=4,
+        client_runtime_threads=2 if a.cpu_partition else 4,
         client_lookahead=16,
         primary_clock="validated content arrival; excludes verifier CPU",
         max_lag_ms=a.max_lag_ms,
@@ -472,6 +474,8 @@ def main():
     )
     rates = rates_for(a.scenes, raw)
     a.cpu_partition = cpu_partition(a.cpu)
+    if a.cpu_partition == ISOLATED:
+        require(a.memory_mib == 2048 and a.build.resolve() == Path("/build"), "unexpected isolated budget or build")
     settings = conditions(a, info, rates)
     plans = schedule(a, rates)
     reg = dict(

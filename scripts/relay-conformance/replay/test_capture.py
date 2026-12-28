@@ -135,6 +135,19 @@ class SessionControls(unittest.TestCase):
                 self.assertEqual(any(peer["missing"] for peer in peers.values()),
                                  which != "ok" and (which != "same" or nodes == 2), (nodes, which))
 
+    def test_worker_accepts_only_fixed_slots_and_trial_directories(self):
+        from gateway_node import address, parse_request
+
+        self.assertEqual(parse_request(b"r14-0a_bcdef default"), (Path("/tmp/r14-0a_bcdef"), "default"))
+        self.assertEqual(parse_request(b"r14-aaaaaaaa tuned"), (Path("/tmp/r14-aaaaaaaa"), "tuned"))
+        for request in (b"/tmp/r14-aaaaaaaa tuned", b"r14-aaaaaaaa default extra", b"r14-../../a1 tuned",
+                        b"r14-aaaaaaaa\ntuned", b"r14-aaaaaaaa custom", b"r14-aaaaaaaa tuned\x00"):
+            self.assertRaises(RuntimeError, parse_request, request)
+        endpoints = {address(arm, n, i) for arm in ARMS for n in (1, 2) for i in range(1, n + 1)}
+        self.assertEqual(len(endpoints), 9)
+        for args in (("unknown", 1, 1), ("candidate", 2, 0), ("new_api", 1, 2), ("laiai_base", 3, 1)):
+            self.assertRaises(RuntimeError, address, *args)
+
     def test_raw_archive_round_trip(self):
         with TemporaryDirectory() as folder:
             dest = Path(folder) / "evidence.jsonl"

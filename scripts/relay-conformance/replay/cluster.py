@@ -15,7 +15,7 @@ import tempfile
 import time
 
 from build import require, write_json, fingerprint
-from affinity import child_placement, sample, service_masks
+from affinity import ISOLATED, child_placement, sample, service_masks
 
 PG_WAL_MB = 256
 
@@ -121,6 +121,18 @@ class Process:
         self.check()
 
 
+def gateway(arm, build, root, profile, migrations, memory, cpus):
+    args = [build / (arm + ".test"), "-test.run=^TestReplayGateway$", "-test.timeout=24h"]
+    env = {
+        "R14_OWNED_ROOT": str(root),
+        "R14_PROFILE": profile,
+        "R14_MIGRATIONS": str(migrations),
+        "GOMEMLIMIT": f"{memory}MiB",
+        "GOMAXPROCS": str(cpus),
+    }
+    return args, env
+
+
 def connected(addr):
     with socket.socket(socket.AF_UNIX if isinstance(addr, str) else socket.AF_INET) as s:
         s.settimeout(0.15)
@@ -162,7 +174,7 @@ def preserve_record(src, dst, compress):
 
 
 class Session:
-    def __init__(self, arm, root, nodes, services, compress, pinned):
+    def __init__(self, arm, root, nodes, services, compress, pinned, isolated=False):
         self.arm = arm
         self.root = root
         self.nodes = nodes
@@ -170,11 +182,15 @@ class Session:
         self.compress = compress
         self.pinned = pinned
         self.sequence = 0
+        self.isolated = isolated
 
     def execute(self, block, out):
         out.mkdir(parents=True, mode=0o700)
         root, i = self.root, self.sequence
         before = sample(self.services) if self.pinned else None
+        if self.isolated:
+            groups = dict(controller=os.stat("/proc/self/ns/cgroup").st_ino,
+                          before=[node.resources() for _, node in self.nodes])
         opened = time.monotonic_ns()
         write_json(root / f"plan-{i}.json", block)
         result = root / f"window-{i}.json"
@@ -200,6 +216,9 @@ class Session:
         )
         if self.pinned:
             window["affinity"] = dict(before=before, after=sample(self.services))
+        if self.isolated:
+            groups["after"] = [node.resources() for _, node in self.nodes]
+            window["cgroups"] = groups
         write_json(out / "window.json", window)
 
         for folder, _ in self.nodes:
@@ -316,18 +335,18 @@ def launch(arm, args, info):
         for i in range(1, args.nodes + 1):
             folder = root / f"node{i}"
             folder.mkdir(mode=0o700)
-            proc = start(
-                arm,
-                [*prefix, args.build / (arm + ".test"), "-test.run=^TestReplayGateway$", "-test.timeout=24h"],
-                cwd=folder,
-                extra={
-                    "R14_OWNED_ROOT": str(root),
-                    "R14_PROFILE": args.profile,
-                    "R14_MIGRATIONS": str(migrations),
-                    "GOMEMLIMIT": f"{args.memory_mib // args.nodes}MiB",
-                    "GOMAXPROCS": str(args.cpu // args.nodes),
-                },
-            )
+            if args.cpu_partition == ISOLATED:
+                from gateway_node import GatewayNode
+
+                next(masks)  # The node's own cgroup sets its CPU mask.
+                proc = GatewayNode(arm, args.nodes, i, root, args.profile)
+                stack.callback(proc.close)
+            else:
+                cmd, extra = gateway(
+                    arm, args.build, root, args.profile, migrations,
+                    args.memory_mib // args.nodes, args.cpu // args.nodes,
+                )
+                proc = start(arm, [*prefix, *cmd], cwd=folder, extra=extra)
             proc.ready(lambda: (folder / "ready").is_file() and (folder / "ready").stat().st_size > 0)
             nodes.append((folder, proc))
             targets.append(endpoint(folder / "ready"))
@@ -367,7 +386,7 @@ def launch(arm, args, info):
             extra={"GOMAXPROCS": "2" if args.cpu_partition else "4"},
         )
         services = [pg, redis, origin, *[p for _, p in nodes], caddy, drive]
-        yield Session(arm, root, nodes, services, args.compress, masks is not None)
+        yield Session(arm, root, nodes, services, args.compress, masks is not None, args.cpu_partition == ISOLATED)
         (root / "stop").touch()
         for folder, process in nodes:
             (folder / "stop").touch()
