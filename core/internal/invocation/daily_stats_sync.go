@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"time"
 
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // DailySyncTracker prevents duplicate automatic daily stats runs on the same local date.
@@ -178,7 +180,6 @@ func syncSingleDayStats(ctx context.Context, db *gorm.DB, localDay time.Time, st
 	}
 	statDate := localDay.Format("2006-01-02")
 	merged := make(map[dailyStatKey]*UsageDailyStat, len(aggs))
-	var sourceReqTotal int64
 	nowTS := time.Now().UTC()
 	for _, r := range aggs {
 		act := ActionTypeFor(r.Modality, r.ActionType)
@@ -191,7 +192,6 @@ func syncSingleDayStats(ctx context.Context, db *gorm.DB, localDay time.Time, st
 			channelID:  r.ChannelID,
 			actionType: act,
 		}
-		sourceReqTotal += r.RequestCount
 		failCnt := max(int64(0), r.RequestCount-r.SuccessCount)
 		totTok := r.PromptTokens + r.CompletionTokens
 		if cur, ok := merged[key]; ok {
@@ -226,30 +226,42 @@ func syncSingleDayStats(ctx context.Context, db *gorm.DB, localDay time.Time, st
 			}
 		}
 	}
-	stats := sortDailyStatMap(merged)
-
+	var written int64
 	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var existingReqTotal int64
-		if err := tx.Model(&UsageDailyStat{}).
+		// Use the writer's key order. New keys arriving after this read are
+		// never deleted. A concurrent insert for the same key aborts the
+		// transaction instead of overwriting a delta we did not inspect.
+		var previous []UsageDailyStat
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("stat_date = ?", statDate).
-			Select("COALESCE(SUM(request_count), 0)").
-			Scan(&existingReqTotal).Error; err != nil {
+			Order("org_id, user_id, model, api_key_id, channel_id, action_type").
+			Find(&previous).Error; err != nil {
 			return err
 		}
-		// Retention can remove expired error rows after rollup. Only replace the day
-		// when source rows are >= the previously recorded total.
-		if existingReqTotal > sourceReqTotal {
+		ids := retainIncomplete(previous, merged)
+		if len(merged) == 0 {
 			return nil
 		}
-		if err := tx.Where("stat_date = ?", statDate).Delete(&UsageDailyStat{}).Error; err != nil {
+		for batch := range slices.Chunk(ids, 500) {
+			res := tx.Where("stat_date = ? AND id IN ?", statDate, batch).Delete(&UsageDailyStat{})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected != int64(len(batch)) {
+				return errors.New("daily rollup changed during reconciliation")
+			}
+		}
+		stats := sortDailyStatMap(merged)
+		if err := tx.CreateInBatches(&stats, 500).Error; err != nil {
 			return err
 		}
-		return tx.CreateInBatches(&stats, 500).Error
+		written = int64(len(stats))
+		return nil
 	})
 	if err != nil {
 		return 0, fmt.Errorf("invocation: sync replace day %s: %w", statDate, err)
 	}
-	return int64(len(stats)), nil
+	return written, nil
 }
 
 func earliestInvocationTime(ctx context.Context, db *gorm.DB) (time.Time, bool, error) {
