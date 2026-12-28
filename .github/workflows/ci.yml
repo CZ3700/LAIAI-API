@@ -312,6 +312,21 @@ jobs:
             --mount "type=bind,source=$root,target=/cases,readonly" \
             --entrypoint /bin/sh postgres:16-alpine /cases/test-pg-drain.sh
 
+      - name: Exercise the 0011 to 0027 upgrade and recover both snapshots
+        timeout-minutes: 8
+        run: |
+          set -eu
+          binary="$RUNNER_TEMP/volume-migrate"
+          (cd core && CGO_ENABLED=0 go build -tags=sonic -trimpath -buildvcs=false -o "$binary" ./cmd/migrate)
+          chmod 0555 "$binary"
+          docker run --rm --pull=never --network none --user postgres --read-only --cap-drop ALL \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=448m,mode=1777 \
+            --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,nodev,size=1m \
+            --mount "type=bind,source=$binary,target=/migrate,readonly" \
+            --mount "type=bind,source=$PWD/migrations,target=/migrations,readonly" \
+            --mount "type=bind,source=$PWD/scripts/relay-conformance/upgrade,target=/cases,readonly" \
+            --entrypoint /bin/sh postgres:16-alpine /cases/test-pg-volume.sh /migrate /migrations 1
+
       - name: Check relay kernel inventory on the disposable PostgreSQL service
         run: make relay-conformance
         env:
