@@ -99,6 +99,20 @@ jobs:
     needs: gate
     if: needs.gate.outputs.skip != 'true'
     runs-on: ubuntu-latest
+    # This job has its own runner and database. Without a DSN, both normal
+    # tests and -race can silently skip PostgreSQL-only cases and subtests.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: laiai
+          POSTGRES_PASSWORD: laiai-ci-password
+          POSTGRES_DB: laiai_go_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U laiai -d laiai_go_ci"
+          --health-interval=5s --health-timeout=5s --health-retries=10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -119,9 +133,11 @@ jobs:
       - name: make ci (vet + migrate-lint + test + build)
         run: make ci
         env:
+          LAIAI_PG_TEST_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_go_ci?sslmode=disable
           GOPROXY: https://proxy.golang.org,direct
       - name: Go race detector (changed packages)
         env:
+          LAIAI_PG_TEST_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_go_ci?sslmode=disable
           GOPROXY: https://proxy.golang.org,direct
           EVENT_NAME: ${{ github.event_name }}
           FULL_RACE_INPUT: ${{ inputs.full_race }}
