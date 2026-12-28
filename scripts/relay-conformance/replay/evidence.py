@@ -162,12 +162,53 @@ def fault_summary(jobs, receipts, faults):
     return counts, sorted(issues)
 
 
-def check_runtime(arm, nodes, index, stats):
+# A denied target can be followed by a successful retry. Keep these causes
+# distinct from final rejections and from the independent transmission count.
+_COUNTERS = {
+    "dispatch_denials": (
+        "chat_no_candidate", "dispatch_lease", "circuit_open", "circuit_unavailable",
+        "grant_changed", "source_unavailable", "credential", "token_window",
+        "request_window", "dispatch_budget", "pool_cooldown", "first_pool_unavailable",
+        "retry_unavailable",
+    ),
+    "rejected": ("capacity_or_rate", "unavailable", "other"),
+}
+
+
+def denial_windows(nodes, index):
+    """Compare drained snapshots per gateway before combining any counts."""
+    windows = []
+    boundaries = [f"{step}-{index}" for step in ("pre", "begin", "end")]
+    for node in nodes:
+        events = [e for e in node if e["kind"] == "budget"]
+        if [e.get("marker") for e in events] != boundaries:
+            return None
+        snapshots = [e.get("metrics") for e in events]
+        if not all(isinstance(s, dict) for s in snapshots):
+            return None
+        row = {"warm": {}, "measured": {}}
+        for group, keys in _COUNTERS.items():
+            stages = [s.get(group) for s in snapshots]
+            for stage in stages:
+                if not isinstance(stage, dict) or stage.keys() != set(keys):
+                    return None
+                if any(type(v) is not int or not 0 <= v < 2**63 for v in stage.values()):
+                    return None
+            for label, start, end in zip(("warm", "measured"), stages, stages[1:]):
+                changes = {k: end[k] - start[k] for k in keys}
+                if min(changes.values()) < 0:
+                    return None
+                row[label][group] = changes
+        windows.append(row)
+    return windows or None
+
+
+def check_runtime(arm, nodes, index, stats, *, denials=False):
     problems, observed = set(), []
     for node in nodes:
         if arm == "candidate":
-            records = {e["marker"]: e.get("metrics", {}).get("adaptive")
-                       for e in node if e["kind"] == "budget"}
+            records = {e.get("marker"): e["metrics"].get("adaptive")
+                       for e in node if e["kind"] == "budget" and isinstance(e.get("metrics"), dict)}
             start, end = (records.get(f"{m}-{index}") for m in ("begin", "end"))
             if not start or not end or start["mode"] != end["mode"]:
                 problems.add("adaptive sampling incomplete")
@@ -186,6 +227,12 @@ def check_runtime(arm, nodes, index, stats):
             observed.append(samples)
     if arm == "candidate":
         stats["adaptive"] = observed
+        if denials:
+            counts = denial_windows(nodes, index)
+            if counts is None:
+                problems.add("dispatch denial evidence incomplete")
+            else:
+                stats["denial_windows"] = counts
     if arm == "new_api":
         stats["monitor"] = observed
     return sorted(problems)
@@ -544,7 +591,7 @@ def validate_sessions(peers, order, conditions, previous):
             item["missing"].append("retry balance changed outside a registered window")
 
 
-def read_arm(folder, arm, block, round_no, nodes, max_lag_ms, faults):
+def read_arm(folder, arm, block, round_no, nodes, max_lag_ms, faults, *, denials=False):
     window = json.loads((folder / "window.json").read_bytes())
     if (
         window["workload_id"] != fingerprint(block)
@@ -573,7 +620,7 @@ def read_arm(folder, arm, block, round_no, nodes, max_lag_ms, faults):
         row["missing"].append("inconsistent observation clocks")
     counts, errors = fault_summary(block["jobs"], upstream, faults)
     row["missing"].extend(errors)
-    row["missing"].extend(check_runtime(arm, gw, window["sequence"], row["stats"]))
+    row["missing"].extend(check_runtime(arm, gw, window["sequence"], row["stats"], denials=denials))
     row["stats"]["faults"] = counts
     recovered = {e["ref"] for e in upstream if e["status"] == 429}
     counts["delivered_after_reject"] = sum(c["ref"] in recovered and c["valid"] and c["in_window"]

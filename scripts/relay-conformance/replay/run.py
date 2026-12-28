@@ -186,6 +186,7 @@ def conditions(a, info, rates):
         go=info["go"],
         binaries=info["binaries"],
         fixture_sha256=info["fixture_sha256"],
+        dispatch_observation="counters-v1",
         collector_sha256=fingerprint({p.name: digest(p) for p in HERE.glob("*.py")}),
         dependencies=info["dependencies"],
         gate_sha256=info["gate_sha256"],
@@ -235,8 +236,13 @@ def conditions(a, info, rates):
 
 
 def pair_summary(location, plan, block, settings, previous):
+    if "dispatch_observation" in settings and settings["dispatch_observation"] != "counters-v1":
+        raise ValueError("unrecognized dispatch observation")
     peers = {
-        arm: read_arm(location / arm, arm, block, plan["round"], settings["nodes"], settings["max_lag_ms"], settings["faults"])
+        arm: read_arm(
+            location / arm, arm, block, plan["round"], settings["nodes"],
+            settings["max_lag_ms"], settings["faults"], denials="dispatch_observation" in settings,
+        )
         for arm in ARMS
     }
     validate_sessions(peers, plan["arms"], settings, previous)
