@@ -25,7 +25,16 @@ func TestM03ClaimProjection(t *testing.T) {
 	}
 	pool.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = pool.Close() })
-	if err := db.AutoMigrate(&taskRun{}); err != nil {
+	// In-memory test fixture only. The PostgreSQL schema is managed by migrations.
+	if err := db.Exec(`CREATE TABLE task_runs (
+		task_id TEXT PRIMARY KEY, initial_request_id TEXT, org_id INTEGER, api_key_id INTEGER,
+		model TEXT, action TEXT, parent_id TEXT, origin_provider TEXT, cascade_bucket TEXT,
+		request_hash TEXT, idempotency_key TEXT, retain_until DATETIME, phase TEXT, reason_code TEXT,
+		stage INTEGER, attempt INTEGER, revision INTEGER, bind_deadline DATETIME, deadline DATETIME,
+		next_due DATETIME, lease_owner TEXT, lease_epoch INTEGER, lease_until DATETIME,
+		poll_count INTEGER, unknown_status_hash TEXT, unknown_status_count INTEGER,
+		admitted BOOLEAN, asset_reuse_disabled BOOLEAN, callback_enc TEXT, route_enc TEXT
+	)`).Error; err != nil {
 		t.Fatal(err)
 	}
 
@@ -45,13 +54,13 @@ func TestM03ClaimProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	var want []taskRun
-	if err := db.Order("task_id").Find(&want).Error; err != nil || len(want) != len(in) {
-		t.Fatalf("reference read: %v", err)
+	reference := db.Order("task_id").Find(&want)
+	if reference.Error != nil || len(want) != len(in) {
+		t.Fatalf("reference read: %v", reference.Error)
 	}
-	var schema []string
-	if err := db.Raw("SELECT name FROM pragma_table_info('task_runs') ORDER BY name").Scan(&schema).Error; err != nil {
-		t.Fatal(err)
-	}
+	// Compare against the model, independent of the fixture and SELECT list.
+	schema := slices.Clone(reference.Statement.Schema.DBNames)
+	slices.Sort(schema)
 
 	t.Run("all_fields", func(t *testing.T) {
 		rows, err := db.Raw("SELECT " + claimedRunColumns + " FROM task_runs r ORDER BY task_id").Rows()
