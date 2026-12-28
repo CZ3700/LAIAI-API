@@ -40,6 +40,13 @@ PG_REGRESSIONS = (
     ("ownership", "server", "TestM05DeliveryBeforeSend"),
     ("scheduler", "server", "TestM03LockedSibling"),
     ("scheduler", "server", "TestM03BatchTail"),
+    ("scheduler", "server", "TestM03ProgressWrite"),
+    ("settlement", "server", "TestM13JournalReceipt"),
+    ("settlement", "server", "TestPGUsagePosting"),
+    ("settlement", "server", "TestR14PGReserveUsage"),
+    ("settlement", "server", "TestR14PGReserveUsageBoundary"),
+    ("settlement", "server", "TestR14PGReserveUsageRace"),
+    ("settlement", "server", "TestR14PGReserveUsageAbort"),
 )
 
 

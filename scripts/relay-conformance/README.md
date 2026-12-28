@@ -8,7 +8,9 @@
 
 这批回归还覆盖[行锁等待后的任务归属](../../docs/relay-kernel/锁等待与任务归属.md)。四个用例分别检查准入、轮询、续期与回调。在释放阻塞行之前必须从数据库中观察到对应的等待关系。
 
-分支合并后，追加清单共 15 个顶层测试。其中 5 个新增场景分别检查[后台响应、素材派发](../../docs/relay-kernel/异步响应与素材等待.md)、[回调发送前的归属](../../docs/relay-kernel/客户回调派发.md)、[同批任务的独立认领](../../docs/relay-kernel/轮询并发认领.md)和[不足整批的任务补位](../../docs/relay-kernel/轮询批量与查询开销.md)。原固定清单仍为 113 项。等锁断言共用同一套数据库时间与实际阻塞关系检查。另见[排空时的逐笔核对](../../docs/relay-kernel/排空时的逐笔核对.md)和[失败位置诊断](../../docs/relay-kernel/排空与失败定位.md)。
+追加清单的前 15 个顶层测试还包括 5 个场景，分别检查[后台响应、素材派发](../../docs/relay-kernel/异步响应与素材等待.md)、[回调发送前的归属](../../docs/relay-kernel/客户回调派发.md)、[同批任务的独立认领](../../docs/relay-kernel/轮询并发认领.md)和[不足整批的任务补位](../../docs/relay-kernel/轮询批量与查询开销.md)。原固定清单仍为 113 项。等锁断言共用同一套数据库时间与实际阻塞关系检查。另见[排空时的逐笔核对](../../docs/relay-kernel/排空时的逐笔核对.md)和[失败位置诊断](../../docs/relay-kernel/排空与失败定位.md)。
+
+新增 7 个顶层测试，追加清单合计 22 项。覆盖[轮询进度提交](../../docs/relay-kernel/轮询进度提交.md)、[结算回执](../../docs/relay-kernel/实时扣款与流水回执.md)、[补差与流水](../../docs/relay-kernel/补差与流水确认.md)以及[冻结、边界、竞争和中止](../../docs/relay-kernel/预留语句边界.md)。[组合验收记录](../../docs/relay-kernel/组合验收与放行.md)列出每个顶层名称。
 
 ```sh
 python3 -B scripts/relay-conformance/gate.py --pg-regressions --race --out /tmp/relay-pg-regressions.json
