@@ -76,7 +76,7 @@ class SessionControls(unittest.TestCase):
             self.assertRaises(ValueError, cpu_partition, 2, opt)
 
     def isolated_pair(self, nodes, seq=0):
-        peers = self.pair(seq, 100)
+        peers = self.pair(seq, 100, nodes)
         masks = service_masks("linux-8", nodes)
         for arm, peer in enumerate(peers.values()):
             window = peer["stats"]["window"]
@@ -100,6 +100,16 @@ class SessionControls(unittest.TestCase):
                             cpu_runtime_threads=2, go_memory_mib=2048, client_runtime_threads=2,
                             resource_boundary="cgroup v2 per gateway node")
             prior = self.isolated_pair(nodes)
+            for defect in ("missing", "mismatched"):
+                peers = self.isolated_pair(nodes, 1)
+                candidate = peers["candidate"]
+                balances = candidate["stats"]["balances"]
+                if defect == "missing":
+                    balances.pop()
+                else:
+                    balances[-3]["units"]["A"] -= 1
+                validate_sessions(peers, ARMS, settings, prior)
+                self.assertEqual(candidate["missing"], ["retry balance changed outside a registered window"])
             for when in ("before", "after"):
                 for key, value in (("namespace", 1), ("pid", 0), ("worker", False), ("members", [8]),
                                    ("quota_us", 300000), ("period_us", 0), ("memory_bytes", 99),
@@ -161,7 +171,7 @@ class SessionControls(unittest.TestCase):
             dest.write_text('{"ref":"conflict"}\n')
             self.assertRaises(ValueError, lines, dest)
 
-    def pair(self, seq, stock):
+    def pair(self, seq, stock, nodes=1):
         peers = {}
         for n, arm in enumerate(ARMS):
 
@@ -173,7 +183,7 @@ class SessionControls(unittest.TestCase):
                 missing=[],
                 stats=dict(
                     warm_offers=0,
-                    balances=[marker(stage) for stage in ("pre", "begin", "end")],
+                    balances=[marker(stage) for _ in range(nodes) for stage in ("pre", "begin", "end")],
                     window=dict(
                         driver_procs=4,
                         sequence=seq,
