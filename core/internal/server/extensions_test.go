@@ -339,7 +339,7 @@ data: {"result":{"text":"should-never-be-released","stop":"stop"}}
 			fmt.Fprint(w, "data: {\"error\":{\"code\":\"do-not-echo\"}}\n\n")
 			return
 		}
-		n := 500
+		n := mixedFrames
 		if !strings.HasPrefix(label, "org-") {
 			n = 1
 		}
@@ -381,23 +381,36 @@ data: {"result":{"text":"should-never-be-released","stop":"stop"}}
 		label := fmt.Sprintf("org-%d", i+1)
 		go func() { results <- response{label, send(fixture, label)} }()
 	}
-	for i := 0; i < 2; i++ {
-		r := <-results
-		if r.w.Code != 200 {
-			t.Fatalf("stream %s: %d %s", r.label, r.w.Code, r.w.Body)
+	// Both requests share the fixture. Join them before asserting so failure
+	// in one stream never starts cleanup while the other still uses it.
+	streams := [2]response{<-results, <-results}
+	bad := false
+	for _, r := range streams {
+		code := r.w.Code
+		sse := strings.HasPrefix(r.w.Header().Get("Content-Type"), "text/event-stream")
+		verdict, verified := checkMixedStream(r.w.Body.Bytes(), r.label, mixedFrames)
+		t.Logf("adapter pair lane=%s status=%d sse=%t verdict=%s prefix=%d", r.label, code, sse, verdict, verified)
+		if code != 200 || !sse || verdict != "ok" || verified != mixedFrames {
+			t.Errorf("stream %s rejected, status=%d sse=%t verdict=%s prefix=%d", r.label, code, sse, verdict, verified)
+			bad = true
+			continue
 		}
+		// Keep the original wire-format assertions alongside the parsed checks.
 		lines := strings.Split(strings.TrimSpace(r.w.Body.String()), "\n\n")
-		if len(lines) != 501 || lines[500] != "data: [DONE]" {
-			t.Fatalf("stream %s ended after %d frames, last %q", r.label, len(lines), lines[len(lines)-1])
+		if len(lines) != mixedFrames+1 || lines[mixedFrames] != "data: [DONE]" {
+			t.Fatalf("stream %s ended after %d frames", r.label, len(lines))
 		}
-		for i, line := range lines[:500] {
+		for i, line := range lines[:mixedFrames] {
 			if !strings.Contains(line, fmt.Sprintf(`"content":"%s-%d"`, r.label, i+1)) {
-				t.Fatalf("event mixed or duplicated at %d: %s", i, line)
+				t.Fatalf("stream %s content mismatch at %d", r.label, i)
 			}
 		}
 	}
 	if calls.Load() != 2 {
 		t.Fatal("upstream dispatched more than once per stream")
+	}
+	if bad {
+		return
 	}
 	for _, label := range []string{"runaway", "switch"} {
 		if w := send(f, label); w.Code < 400 || calls.Load() != 2 {
