@@ -132,6 +132,76 @@ func TestM03LockedSibling(t *testing.T) {
 	}
 }
 
+// The first claim can be smaller than the candidate list. A later
+// refill must query precisely the remaining IDs, even for a partial batch.
+func TestM03BatchTail(t *testing.T) {
+	const total = 9
+	var created atomic.Int32
+	var mu sync.Mutex
+	hits := make(map[string]int)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost {
+			fmt.Fprintf(w, `{"id":"batch-%d"}`, created.Add(1))
+			return
+		}
+		mu.Lock()
+		hits[path.Base(req.URL.Path)]++
+		mu.Unlock()
+		w.Header().Set("Retry-After", "60")
+		io.WriteString(w, `{"status":"running"}`)
+	}))
+	t.Cleanup(up.Close)
+	r := newMediaRig(t, up.URL, 20)
+	ids := make([]string, total)
+	for i := range ids {
+		ids[i] = submitVideoTask(t, r.app, r.key)
+	}
+	// Never claim the last two. Lock one of the seven due rows while the
+	// worker refills its five slots and processes the six available tasks.
+	mediaSQL(t, r.db, `UPDATE task_runs SET next_due=clock_timestamp()+
+		CASE WHEN task_id IN ? THEN interval '1 hour' ELSE interval '0' END`, ids[7:])
+	held := readRun(t, r.db, ids[0])
+	later := []runState{readRun(t, r.db, ids[7]), readRun(t, r.db, ids[8])}
+	tx := r.db.Begin()
+	if tx.Error != nil {
+		t.Fatal(tx.Error)
+	}
+	defer tx.Rollback()
+	var locked string
+	if err := tx.Raw("SELECT task_id FROM task_runs WHERE task_id=? FOR UPDATE", ids[0]).Row().Scan(&locked); err != nil || locked != ids[0] {
+		t.Fatalf("lock due row: %v", err)
+	}
+	worker := r.other.srv.taskService
+	worker.PollConcurrency = 5
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if n := worker.PollOnce(ctx); n != 6 || ctx.Err() != nil {
+		t.Fatalf("first scan: claimed %d, error %v", n, ctx.Err())
+	}
+	if err := tx.Commit().Error; err != nil {
+		t.Fatal(err)
+	}
+	if readRun(t, r.db, ids[0]) != held || worker.PollOnce(ctx) != 1 || ctx.Err() != nil {
+		t.Fatal("released task was not deferred to the next scan")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(hits) != 7 || created.Load() != total {
+		t.Fatalf("distinct upstream queries=%d creates=%d", len(hits), created.Load())
+	}
+	for i, id := range ids[:7] {
+		run := readRun(t, r.db, id)
+		if hits[fmt.Sprintf("batch-%d", i+1)] != 1 || run.PollCount != 1 || run.LeaseOwner != "" {
+			t.Fatalf("task %d did not advance exactly once", i+1)
+		}
+	}
+	for i, id := range ids[7:] {
+		if readRun(t, r.db, id) != later[i] {
+			t.Fatalf("future task %d changed", i+1)
+		}
+	}
+}
+
 func TestM03TenantTurnsAndReschedule(t *testing.T) {
 	var creates atomic.Int32
 	var mu sync.Mutex
