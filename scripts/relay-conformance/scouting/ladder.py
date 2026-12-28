@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 LEVELS = (
     dict(json=60, sse=60, tools=60, long=18, embeddings=30),
@@ -156,14 +157,32 @@ def invoke(command, *extra, allow=(0,)):
         raise SystemExit(f"replay failed with exit {result.returncode}: {command!r} {extra!r}")
 
 
-def compare(out, run, commands):
+def idle_seconds(value):
+    if not value.isascii() or not value.isdecimal() or len(value) > 3 or int(value) > 300:
+        raise argparse.ArgumentTypeError("expected whole seconds from 0 to 300")
+    return int(value)
+
+
+def run_group(command, label, index, seconds=0):
+    # Delay only group startup. Never pause between arms or inside the timed window.
+    if index >= 2 and seconds:
+        start = time.monotonic_ns()
+        time.sleep(seconds)
+        elapsed = time.monotonic_ns() - start
+        if elapsed < seconds * 1_000_000_000:
+            raise RuntimeError(f"short group pause for {label}")
+        print(f"PAUSE {label} seconds={seconds} elapsed_ns={elapsed}", flush=True)
+    invoke(command, "--registered", allow=(0, 2))
+
+
+def compare(out, run, commands, seconds=0):
     grid, failures, replacements = {}, [], []
     baseline = None
     for i, rates, p, n, name in schedule():
         original, reserve = out / name, out / (name + RESERVE)
         if commands:
             print(name, flush=True)
-            invoke(commands[name], "--registered", allow=(0, 2))
+            run_group(commands[name], name, i, seconds)
         invoke(run, "--out", original, "--verify")
         registered = (original / "registration.json").read_bytes()
         if (registered != (reserve / "registration.json").read_bytes()
@@ -181,7 +200,7 @@ def compare(out, run, commands):
         if redo:
             if commands:
                 print(name + RESERVE, ", ".join(sorted(redo)), flush=True)
-                invoke(commands[name + RESERVE], "--registered", allow=(0, 2))
+                run_group(commands[name + RESERVE], name + RESERVE, i, seconds)
             invoke(run, "--out", reserve, "--verify")
             second = read_trials(reserve, rates, p, n)
             replacements.append(dict(run=name, repeated=sorted(redo)))
@@ -211,6 +230,8 @@ def main():
     parser.add_argument("--build", type=Path)
     parser.add_argument("--pg-bin", type=Path)
     parser.add_argument("--verify", action="store_true")
+    parser.add_argument("--group-idle-s", type=idle_seconds, default=0,
+                        help="wait 0..300 seconds before each group at levels 3 and 4 (default 0)")
     args = parser.parse_args()
     out = args.out.resolve()
     run = [sys.executable, "-B", args.replay.resolve() / "run.py"]
@@ -229,7 +250,7 @@ def main():
                        "--out", out / label]
                 invoke(cmd, "--register-only")
                 commands[label] = cmd
-    summary = compare(out, run, commands)
+    summary = compare(out, run, commands, args.group_idle_s)
     for name, body in (("summary", summary), ("rates", summary["chosen"])):
         f = out / (name + ".json")
         if args.verify:
