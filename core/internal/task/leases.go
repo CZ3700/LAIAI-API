@@ -85,28 +85,52 @@ const claimedRunColumns = `r.task_id, r.initial_request_id, r.org_id, r.api_key_
     r.lease_owner, r.lease_epoch, r.lease_until, r.poll_count, r.unknown_status_hash,
     r.unknown_status_count, r.admitted, r.asset_reuse_disabled, r.callback_enc, r.route_enc`
 
-func readClaimedRuns(rows *sql.Rows, limit int) ([]string, map[string]*taskRun, error) {
+// The task comes from the locked row, the run from the update that acquired the lease.
+const claimedTaskColumns = `picked.workflow_version, picked.id, picked.task_id, picked.org_id, picked.user_id,
+    picked.api_key_id, picked.model, picked.upstream_model, picked.modality, picked.action,
+    picked.channel_id, picked.provider, picked.status, picked.progress, picked.fail_reason,
+    picked.upstream_task_id, picked.result_url, picked.result_ref, picked.hold_id, picked.credential_id,
+    picked.est_tokens, picked.actual_tokens, picked.cost_usd, picked.upstream_cost_ratio,
+    picked.price_out_usd_per_1m, picked.price_per_call_usd, picked.hold_amount_usd, picked.group_ratio,
+    picked.submitted_at, picked.started_at, picked.finished_at, picked.updated_at,
+    picked.forward_rule_eid, picked.billing_rule_pid, picked.features_json, picked.request_meta_json,
+    picked.time_multiplier, picked.billing_detail, picked.poll_attempts, picked.group_name, picked.channel_config_id`
+
+func readClaimedTasks(rows *sql.Rows, limit int) ([]Task, error) {
 	defer rows.Close()
-	ids := make([]string, 0, limit)
-	byID := make(map[string]*taskRun, limit)
+	tasks := make([]Task, 0, limit)
 	for rows.Next() {
 		r := new(taskRun)
+		tasks = append(tasks, Task{})
+		t := &tasks[len(tasks)-1]
 		err := rows.Scan(&r.TaskID, &r.InitialRequestID, &r.OrgID, &r.APIKeyID,
 			&r.Model, &r.Action, &r.ParentID, &r.OriginProvider, &r.CascadeBucket,
 			&r.RequestHash, &r.IdempotencyKey, &r.RetainUntil, &r.Phase, &r.ReasonCode,
 			&r.Stage, &r.Attempt, &r.Revision, &r.BindDeadline, &r.Deadline, &r.NextDue,
 			&r.LeaseOwner, &r.LeaseEpoch, &r.LeaseUntil, &r.PollCount, &r.UnknownStatusHash,
-			&r.UnknownStatusCount, &r.Admitted, &r.AssetReuseDisabled, &r.CallbackEnc, &r.RouteEnc)
+			&r.UnknownStatusCount, &r.Admitted, &r.AssetReuseDisabled, &r.CallbackEnc, &r.RouteEnc,
+			&t.WorkflowVersion, &t.ID, &t.TaskID, &t.OrgID, &t.UserID,
+			&t.APIKeyID, &t.Model, &t.UpstreamModel, &t.Modality, &t.Action,
+			&t.ChannelID, &t.Provider, &t.Status, &t.Progress, &t.FailReason,
+			&t.UpstreamTaskID, &t.ResultURL, &t.ResultRef, &t.HoldID, &t.CredentialID,
+			&t.EstTokens, &t.ActualTokens, &t.CostUSD, &t.UpstreamCostRatio,
+			&t.PriceOutUSDPer1M, &t.PricePerCallUSD, &t.HoldAmountUSD, &t.GroupRatio,
+			&t.SubmittedAt, &t.StartedAt, &t.FinishedAt, &t.UpdatedAt,
+			&t.ForwardRuleEID, &t.BillingRulePID, &t.FeaturesJSON, &t.RequestMetaJSON,
+			&t.TimeMultiplier, &t.BillingDetail, &t.PollAttempts, &t.GroupName, &t.ChannelConfigID)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		ids = append(ids, r.TaskID)
-		byID[r.TaskID] = r
+		if r.TaskID != t.TaskID || t.WorkflowVersion != 2 {
+			return nil, errStaleRun
+		}
+		t.attachRun(r)
+		t.owned = true
 	}
 	if err := rows.Err(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return ids, byID, nil
+	return tasks, nil
 }
 
 // Lock the parent and its run without waiting. A renewal might hold only
@@ -119,7 +143,7 @@ func (s *Service) claimDue(ctx context.Context, candidates []string, cutoff time
 	var rows []Task
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		claimed, err := tx.Raw(`WITH picked AS MATERIALIZED (
-            SELECT t.task_id,t.upstream_task_id<>'' AS has_remote FROM tasks t
+            SELECT t.* FROM tasks t
             JOIN task_runs s ON s.task_id=t.task_id
             WHERE t.task_id=ANY(?::varchar[]) AND t.workflow_version=2 AND t.status IN ('queued','running')
             ORDER BY t.task_id FOR UPDATE OF t,s SKIP LOCKED
@@ -127,28 +151,21 @@ func (s *Service) claimDue(ctx context.Context, candidates []string, cutoff time
         UPDATE task_runs r SET lease_owner=?,lease_epoch=r.lease_epoch+1,
             lease_until=clock_timestamp()+? * interval '1 ms'
         FROM picked WHERE picked.task_id=r.task_id
-            AND ((picked.has_remote AND r.phase IN ('bound','running','materializing','cancel_pending')) OR (r.stage=2 AND r.phase='reserved'))
+            AND ((picked.upstream_task_id<>'' AND r.phase IN ('bound','running','materializing','cancel_pending')) OR (r.stage=2 AND r.phase='reserved'))
             AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
             AND (r.next_due<=? OR r.task_id=?)
             AND r.unknown_status_count<? AND r.deadline>clock_timestamp()
-        RETURNING `+claimedRunColumns, pollTaskIDs(candidates), randHex(16), s.leaseDuration().Milliseconds(), cutoff, taskID, maxUnknownPolls).Rows()
+        RETURNING `+claimedRunColumns+", "+claimedTaskColumns, pollTaskIDs(candidates), randHex(16), s.leaseDuration().Milliseconds(), cutoff, taskID, maxUnknownPolls).Rows()
 		if err != nil {
 			return err
 		}
-		ids, byID, err := readClaimedRuns(claimed, len(candidates))
-		if err != nil || len(ids) == 0 {
-			return err
-		}
-		if err := tx.Where("task_id=ANY(?::varchar[]) AND workflow_version=2", pollTaskIDs(ids)).Find(&rows).Error; err != nil {
-			return err
-		}
-		for i := range rows {
-			rows[i].attachRun(byID[rows[i].TaskID])
-			rows[i].owned = true
-		}
-		return nil
+		rows, err = readClaimedTasks(claimed, len(candidates))
+		return err
 	})
-	return rows, err
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
 func (s *Service) pollDue(ctx context.Context, id string) int {
