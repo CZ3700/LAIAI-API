@@ -1,0 +1,291 @@
+// This test is loaded only by test-pool-headroom.sh on its own temporary cluster.
+package dberr_test
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/laiai/laiai-next/core/internal/config"
+	"github.com/laiai/laiai-next/core/internal/dberr"
+	"github.com/laiai/laiai-next/core/internal/dbopen"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+type primaryGroup struct {
+	db    *gorm.DB
+	sql   *sql.DB
+	spare *dberr.CompletionReserve
+	held  []*sql.Conn
+}
+
+func checked(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func full(err error) bool {
+	var pg *pgconn.PgError
+	return errors.As(err, &pg) && pg.Code == "53300"
+}
+
+func openGroup(t *testing.T, dsn string, limit, idle int, reserve bool) *primaryGroup {
+	t.Helper()
+	db, err := dbopen.Open(dsn, &gorm.Config{Logger: logger.Discard})
+	checked(t, err)
+	pool, err := db.DB()
+	checked(t, err)
+	pool.SetMaxOpenConns(limit)
+	pool.SetMaxIdleConns(idle)
+	pool.SetConnMaxIdleTime(2 * time.Minute)
+	pool.SetConnMaxLifetime(5 * time.Minute)
+	g := &primaryGroup{db: db, sql: pool}
+	t.Cleanup(func() {
+		for _, c := range g.held {
+			_ = c.Close()
+		}
+		if g.spare != nil {
+			g.spare.Close()
+		}
+		checked(t, pool.Close())
+		if pool.Stats().OpenConnections != 0 {
+			t.Error("unclosed primary connections")
+		}
+	})
+	if reserve {
+		g.spare, err = dberr.EnableCompletionReserve(db)
+		checked(t, err)
+	}
+	if s := dberr.CompletionStats(db); s.Enabled != reserve || s.Ready != reserve || s.Used != 0 {
+		t.Fatal("unexpected initial reserve")
+	}
+	return g
+}
+
+func (g *primaryGroup) take(t *testing.T, n int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	for i := 0; i < n; i++ {
+		conn, err := g.sql.Conn(ctx)
+		checked(t, err)
+		g.held = append(g.held, conn)
+	}
+}
+
+func (g *primaryGroup) release(t *testing.T, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		end := len(g.held) - 1
+		checked(t, g.held[end].Close())
+		g.held = g.held[:end]
+	}
+}
+
+func clients(t *testing.T, c *sql.Conn, want int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	var got int
+	for {
+		err := c.QueryRowContext(t.Context(), "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND backend_type='client backend'").Scan(&got)
+		checked(t, err)
+		if got == want {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("client backends=%d want=%d", got, want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func atLimit(t *testing.T, g *primaryGroup) {
+	t.Helper()
+	before := g.sql.Stats()
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	c, err := g.sql.Conn(ctx)
+	if c != nil {
+		_ = c.Close()
+	}
+	after := g.sql.Stats()
+	if !errors.Is(err, context.DeadlineExceeded) || after.WaitCount != before.WaitCount+1 || after.WaitDuration <= before.WaitDuration ||
+		dberr.CompletionStats(g.db).Used != 0 {
+		t.Fatal("local exhaustion misclassified")
+	}
+}
+
+// The script creates a separate empty database for each build. Never take
+// a DSN or a host from a user's environment.
+func TestPoolHeadroom(t *testing.T) {
+	root := os.Getenv("RELAY_POOL_LAB")
+	build := os.Getenv("RELAY_POOL_BUILD")
+	if !regexp.MustCompile("^/tmp/relay-pool[.][a-zA-Z0-9]{8}$").MatchString(root) || (build != "normal" && build != "race") {
+		t.Fatal("requires isolated pool fixture")
+	}
+	real, err := filepath.EvalSymlinks(root)
+	checked(t, err)
+	fi, err := os.Stat(root)
+	checked(t, err)
+	if real != root || !fi.IsDir() || fi.Mode().Perm() != 0700 {
+		t.Fatal("unsafe fixture")
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "pools.json"))
+	checked(t, err)
+	var plan struct {
+		Services map[string]struct{ Environment map[string]string }
+	}
+	checked(t, json.Unmarshal(raw, &plan))
+	if len(plan.Services) != 3 {
+		t.Fatal("unexpected service count")
+	}
+	dsn := "host=" + root + " port=5432 user=relay_sample dbname=relay_pool_" + build + " sslmode=disable connect_timeout=2"
+	t.Setenv("LAIAI_DSN", dsn)
+	t.Setenv("LAIAI_AUTH_SECRET", "fixture-for-offline-config-validation-only")
+	for _, enabled := range []bool{false, true} {
+		t.Run("reserve_"+strconv.FormatBool(enabled), func(t *testing.T) {
+			other := openGroup(t, dsn, 20, 0, false)
+			other.take(t, 8)
+			observer := other.held[0]
+			var valid bool
+			checked(t, observer.QueryRowContext(t.Context(), `SELECT current_database()=$1
+    AND current_user='relay_sample' AND NOT rolsuper AND NOT pg_has_role(current_user,'pg_use_reserved_connections','MEMBER')
+    AND inet_server_addr() IS NULL AND current_setting('listen_addresses')=''
+    AND current_setting('server_version_num')::int/10000=16
+    AND current_setting('max_connections')::int=100
+    AND current_setting('superuser_reserved_connections')::int=3 AND current_setting('reserved_connections')::int=0
+    FROM pg_roles WHERE rolname=current_user`, "relay_pool_"+build).Scan(&valid))
+			if !valid {
+				t.Fatal("unexpected server or privileges")
+			}
+			var groups []*primaryGroup
+			for _, role := range []string{"gateway", "gateway", "admin", "worker"} {
+				name := "core-" + role
+				open, idle := 8, 4
+				if role == "gateway" {
+					name, open, idle = "core", 32, 12
+				}
+				values := plan.Services[name].Environment
+				if len(values) != 3 {
+					t.Fatal("missing role settings")
+				}
+				t.Setenv("LAIAI_ROLE", role)
+				for _, key := range []string{"LAIAI_DB_MAX_OPEN_CONNS", "LAIAI_DB_MAX_IDLE_CONNS", "LAIAI_DB_COMPLETION_RESERVE"} {
+					if values[key] == "" {
+						t.Fatal("missing setting")
+					}
+					t.Setenv(key, values[key])
+				}
+				if !enabled {
+					t.Setenv("LAIAI_DB_COMPLETION_RESERVE", "0")
+				}
+				cfg, err := config.Load()
+				checked(t, err)
+				reserve := enabled && role == "gateway"
+				if cfg.Role != role || cfg.DSN != dsn || cfg.DBMaxOpenConns != open || cfg.DBMaxIdleConns != idle || cfg.DBCompletionReserve != reserve {
+					t.Fatal("role limits changed")
+				}
+				g := openGroup(t, cfg.DSN, cfg.DBMaxOpenConns, cfg.DBMaxIdleConns, cfg.DBCompletionReserve)
+				slots := open
+				if reserve {
+					slots--
+				}
+				g.take(t, slots)
+				if s := g.sql.Stats(); s.InUse != open || s.OpenConnections != open || s.MaxOpenConnections != open || s.WaitCount != 0 {
+					t.Fatalf("unexpected pool occupancy %+v", s)
+				}
+				groups = append(groups, g)
+			}
+			clients(t, observer, 88)
+			for _, g := range groups[:2] {
+				atLimit(t, g)
+			}
+			other.take(t, 9)
+			clients(t, observer, 97)
+			extra, err := other.sql.Conn(t.Context())
+			if extra != nil {
+				_ = extra.Close()
+			}
+			if !full(err) {
+				t.Fatalf("missing 53300 on full primary (%T)", err)
+			}
+
+			// Transfer two occupied slots to the external clients. The gateways
+			// can now attempt to dial while the server has no ordinary slots.
+			for _, g := range groups[:2] {
+				g.sql.SetMaxIdleConns(0)
+				g.release(t, 1)
+				g.sql.SetMaxIdleConns(12)
+			}
+			clients(t, observer, 95)
+			other.take(t, 2)
+			clients(t, observer, 97)
+			for i, g := range groups[:2] {
+				rejected, committed := 0, 0
+				err := dberr.RetryCompletion(g.db, func(q *gorm.DB) error {
+					err := q.Transaction(func(tx *gorm.DB) error {
+						return tx.Exec("INSERT INTO pool_check(enabled,gateway,phase) VALUES (?,?,'full')", enabled, i).Error
+					})
+					if full(err) {
+						rejected++
+					}
+					if err == nil {
+						committed++
+					}
+					return err
+				})
+				stats := dberr.CompletionStats(g.db)
+				if enabled {
+					checked(t, err)
+					if rejected != 1 || committed != 1 || stats.Used != 1 || !stats.Ready || stats.Busy != 0 {
+						t.Fatalf("completion rejection=%d committed=%d stats=%+v", rejected, committed, stats)
+					}
+				} else if !full(err) || rejected == 0 || committed != 0 || stats.Used != 0 {
+					t.Fatalf("unexpected unreserved completion result %T rejected=%d committed=%d", err, rejected, committed)
+				}
+			}
+			clients(t, observer, 97)
+			other.release(t, 11)
+			clients(t, observer, 86)
+			for i, g := range groups[:2] {
+				before := dberr.CompletionStats(g.db)
+				checked(t, dberr.RetryCompletionTransaction(g.db, func(tx *gorm.DB) error {
+					return tx.Exec("INSERT INTO pool_check(enabled,gateway,phase) VALUES (?,?,'recovered')", enabled, i).Error
+				}))
+				if after := dberr.CompletionStats(g.db); after != before {
+					t.Fatal("used reserve after recovery")
+				}
+				var recovered, during int
+				checked(t, observer.QueryRowContext(t.Context(), "SELECT count(*) FILTER(WHERE phase='recovered'), count(*) FILTER(WHERE phase='full') FROM pool_check WHERE enabled=$1 AND gateway=$2", enabled, i).Scan(&recovered, &during))
+				if recovered != 1 || (enabled && during != 1) || (!enabled && during != 0) {
+					t.Fatalf("incorrect ledger rows full=%d recovered=%d", during, recovered)
+				}
+			}
+			clients(t, observer, 88)
+			for _, g := range groups {
+				g.release(t, len(g.held))
+				if g.spare != nil {
+					g.spare.Close()
+					g.spare = nil
+				}
+				if s := g.sql.Stats(); s.InUse != 0 {
+					t.Fatalf("drain left %d in use", s.InUse)
+				}
+				checked(t, g.sql.Close())
+			}
+			clients(t, observer, 8)
+			t.Logf("VERIFIED build=%s reserve=%t pools=80 other=8 spare=9 max=97 local_waits=2 refused=53300 recovered=2 drained=4", build, enabled)
+		})
+	}
+}
