@@ -214,6 +214,127 @@ class SessionControls(unittest.TestCase):
         bad["laiai_base"]["stats"]["window"]["open_ns"] = 102
         self.assertTrue(check(bad))
 
+    def billed_pair(self, seq, before=0, *, scene="json", fee=665600, warm=0, on_time=1, late=0):
+        peers = self.pair(seq, 100)
+        for arm in ("candidate", "laiai_base"):
+            count = before + warm + on_time + late
+            spent = count * fee
+            peers[arm]["row"] = dict(scene=scene, successes=on_time)
+            stats = peers[arm]["stats"]
+            stats.update(late_valid=late, warm_offers=warm)
+            if warm:
+                stats["warm_successes"] = warm
+            stats["settlement"] = dict(
+                keys=1, accounts=1, active=0, held=0, captured=count, entries=count,
+                reserved_spent=spent, journal_spent=spent, overage=0, key_spent=spent, balance_spent=spent,
+            )
+        return peers
+
+    def check_usage(self, peers, previous=None, mode="short-study"):
+        settings = dict(nodes=1, mode=mode, settlement_observation="usage-delta-v1")
+        validate_sessions(peers, ARMS, settings, previous or {})
+        self.assertEqual(peers["new_api"]["missing"], [])
+        self.assertNotIn("settlement_window", peers["new_api"]["stats"])
+
+    def test_usage_windows_with_warm_and_late_completions(self):
+        for scene, fee in (("json", 665600), ("sse", 665600), ("tools", 665600),
+                           ("long", 7168000), ("embeddings", 51200)):
+            peers = self.billed_pair(0, scene=scene, fee=fee, warm=2, on_time=3, late=1)
+            self.check_usage(peers)
+            for arm in ("candidate", "laiai_base"):
+                self.assertEqual(peers[arm]["missing"], [])
+                self.assertEqual(peers[arm]["stats"]["settlement_window"],
+                                 dict(captures=6, spent=fee * 6, overage=0))
+
+    def test_usage_windows_cannot_reuse_or_double_count_prior_captures(self):
+        previous = self.billed_pair(0, on_time=100)
+        original = deepcopy(previous)
+        for extra in (-1, 1):
+            for arm in ("candidate", "laiai_base"):
+                peers = self.billed_pair(1, before=100)
+                # One fewer or one extra capture, with matching aggregate journals.
+                changed = self.billed_pair(1, before=100 + extra)
+                peers[arm]["stats"]["settlement"] = changed[arm]["stats"]["settlement"]
+                self.check_usage(peers, previous)
+                self.assertIn("unreconciled settlement change", peers[arm]["missing"])
+                self.assertNotIn("settlement_window", peers[arm]["stats"])
+                other = "candidate" if arm == "laiai_base" else "laiai_base"
+                self.assertEqual(peers[other]["missing"], [])
+        self.assertEqual(previous, original)
+
+    def test_usage_windows_reject_balanced_but_incorrect_price(self):
+        for delta in (-1, 1):
+            peers = self.billed_pair(0, fee=665600 + delta)
+            self.check_usage(peers)
+            self.assertIn("unreconciled settlement change", peers["candidate"]["missing"])
+
+    def test_usage_windows_reject_backward_counters_and_missing_prior(self):
+        for missing in (True, False):
+            previous = self.billed_pair(0)
+            peers = self.billed_pair(1, before=1)
+            if missing:
+                previous["candidate"]["stats"]["settlement"] = None
+            else:
+                # Total debit still agrees, but the cumulative overage went backwards.
+                p = previous["candidate"]["stats"]["settlement"]
+                p["journal_spent"] -= 1
+                p["reserved_spent"] -= 1
+                p["overage"] = 1
+            self.check_usage(peers, previous)
+            self.assertIn("unreconciled settlement change", peers["candidate"]["missing"])
+
+    def test_usage_windows_handle_overage_and_unbilled_rejection(self):
+        previous = self.billed_pair(0, on_time=2)
+        current = self.billed_pair(1, before=2)
+        p = current["candidate"]["stats"]["settlement"]
+        p["reserved_spent"] -= 5
+        p["journal_spent"] -= 5
+        p["overage"] = 5
+        self.check_usage(current, previous, "pilot")
+        self.assertEqual(current["candidate"]["missing"], [])
+        self.assertEqual(current["candidate"]["stats"]["settlement_window"],
+                         dict(captures=1, spent=665600, overage=5))
+        refused = self.billed_pair(2, before=3, on_time=0)
+        refused["candidate"]["stats"]["settlement"] = p.copy()
+        self.check_usage(refused, current, "pilot")
+        self.assertEqual(refused["candidate"]["missing"], [])
+        self.assertEqual(refused["candidate"]["stats"]["settlement_window"],
+                         dict(captures=0, spent=0, overage=0))
+
+    def test_usage_windows_new_process_and_legacy_recording(self):
+        previous = self.billed_pair(0, on_time=7)
+        peers = self.billed_pair(0)
+        for item in peers.values():
+            window = item["stats"]["window"]
+            window["open_ns"] += 200
+            window["closed_ns"] += 200
+        self.check_usage(peers, previous, "study")
+        self.assertEqual(peers["candidate"]["missing"], [])
+        self.assertEqual(peers["candidate"]["stats"]["settlement_window"]["captures"], 1)
+        old = self.pair(0, 100)
+        saved = deepcopy(old)
+        validate_sessions(old, ARMS, {"mode": "pilot", "nodes": 1}, {})
+        self.assertEqual(old, saved)
+
+    def test_usage_windows_do_not_reprice_earlier_scenes(self):
+        previous = self.billed_pair(0, scene="embeddings", fee=51200)
+        current = self.billed_pair(1, scene="long", fee=7168000, warm=1)
+        for arm in ("candidate", "laiai_base"):
+            captured = current[arm]["stats"]["settlement"]
+            for field in ("captured", "entries", "reserved_spent", "journal_spent",
+                          "overage", "key_spent", "balance_spent"):
+                captured[field] += previous[arm]["stats"]["settlement"][field]
+        self.check_usage(current, previous)
+        self.assertEqual(current["candidate"]["missing"], [])
+        self.assertEqual(current["candidate"]["stats"]["settlement_window"]["spent"], 2 * 7168000)
+
+    def test_usage_windows_unknown_observation(self):
+        import run
+
+        for version in ("", None, 1, "usage-delta-v2"):
+            with self.assertRaisesRegex(ValueError, "unrecognized settlement observation"):
+                run.pair_summary(None, {}, {}, {"settlement_observation": version}, {})
+
 
 if __name__ == "__main__":
     unittest.main()
