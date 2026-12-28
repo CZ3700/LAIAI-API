@@ -4,6 +4,7 @@ package server
 // 列/增/禁/启/删 channel_credentials。明文/密文永不回显；审计只记 fingerprint + channel_id。
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,6 +14,121 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+const legacyChannelPlaceholder = "placeholder-key"
+
+var errChannelKeyScope = errors.New("edit the channel credentials or bound configuration directly")
+var errCloudKeyFormat = errors.New("invalid cloud API key format")
+
+func usableChannelKey(raw string) bool {
+	key := strings.TrimSpace(raw)
+	return key != "" && key != legacyChannelPlaceholder && !isMaskedSecret(key)
+}
+
+// A blank or masked edit form leaves the key alone. A placeholder is never
+// a real identity. Keep key material out of responses and transaction errors.
+func (s *Server) channelKeyEdit(c *gin.Context, raw *string) (*relay.ChannelCredential, bool) {
+	if raw == nil || strings.TrimSpace(*raw) == "" || isMaskedSecret(*raw) {
+		return nil, true
+	}
+	plain := strings.TrimSpace(*raw)
+	if plain == legacyChannelPlaceholder {
+		fail(c, http.StatusBadRequest, "invalid api_key")
+		return nil, false
+	}
+	if s.keyring == nil {
+		fail(c, http.StatusServiceUnavailable, "keyring unavailable")
+		return nil, false
+	}
+	enc, err := s.keyring.Encrypt(plain)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "credential encrypt failed")
+		return nil, false
+	}
+	return &relay.ChannelCredential{CredentialEnc: enc, Fingerprint: relay.CredentialFingerprint(plain), Status: relay.CredentialActive, ModeWeight: 1}, true
+}
+
+func hasBoundChannelTargets(tx *gorm.DB, id uint64) (bool, error) {
+	var targets int64
+	err := tx.Model(&ChannelSubTargetRow{}).Where("channel_id=? AND status<>?", id, relationDetached).Count(&targets).Error
+	return targets != 0, err
+}
+
+func validateStandaloneKeyEdit(tx *gorm.DB, ch *relay.Channel) error {
+	if !relay.NewCredentialManager(tx, nil).AllowsUnmanagedAccess(tx.Statement.Context, ch.ID, 0) {
+		return relay.ErrCredentialUnavailable
+	}
+	if ch.PresetID != 0 || len(parseSubChannelIDsJSON(ch.ConfigJSON)) > 0 {
+		return errChannelKeyScope
+	}
+	bound, err := hasBoundChannelTargets(tx, ch.ID)
+	if err != nil {
+		return err
+	}
+	if bound {
+		return errChannelKeyScope
+	}
+	return nil
+}
+
+func syncSingleChannelKey(tx *gorm.DB, ch *relay.Channel, key *relay.ChannelCredential) error {
+	if err := validateStandaloneKeyEdit(tx, ch); err != nil {
+		return err
+	}
+	return syncChannelKeySlot(tx, ch.ID, key, true)
+}
+
+// Direct presets traditionally have a mirror only. A channel converted to
+// a preset may already have a key slot, which takes precedence on dispatch.
+func (s *Server) syncPresetKeySlot(tx *gorm.DB, id uint64, enc string) error {
+	// A parent can reference both a primary preset and independent child
+	// configurations. Their key slots belong to those child configurations.
+	bound, err := hasBoundChannelTargets(tx, id)
+	if err != nil || bound {
+		return err
+	}
+	key := &relay.ChannelCredential{CredentialEnc: enc}
+	if enc != "" {
+		if s.keyring == nil {
+			return relay.ErrCredentialUnavailable
+		}
+		plain, err := s.keyring.Decrypt(enc)
+		if err != nil || !usableChannelKey(plain) {
+			return errChannelKeyScope
+		}
+		key.Fingerprint = relay.CredentialFingerprint(plain)
+	}
+	return syncChannelKeySlot(tx, id, key, false)
+}
+
+// The caller holds the channel lock and updates its mirror in the same
+// transaction. Count disabled slots too: a single edit must never rotate a
+// different account or silently reactivate a disabled credential.
+func syncChannelKeySlot(tx *gorm.DB, id uint64, key *relay.ChannelCredential, create bool) error {
+	var slots []relay.ChannelCredential
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id,status").Where("channel_id=?", id).Order("id").Limit(2).Find(&slots).Error; err != nil {
+		return err
+	}
+	if len(slots) == 0 {
+		if !create {
+			return nil
+		}
+		key.ChannelID = id
+		return tx.Create(key).Error
+	}
+	if len(slots) != 1 || slots[0].Status != relay.CredentialActive {
+		return errChannelKeyScope
+	}
+	res := tx.Model(&relay.ChannelCredential{}).Where("id=? AND channel_id=? AND status=?", slots[0].ID, id, relay.CredentialActive).
+		Updates(map[string]any{"credential_enc": key.CredentialEnc, "fingerprint": key.Fingerprint})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return errChannelKeyScope
+	}
+	return nil
+}
 
 // adminListChannelKeys：GET /api/admin/channels/:id/credentials —— 列该渠道全部 key（含禁用）。
 // 只回 fingerprint/status/权重/时间，绝不回明文或密文。
@@ -24,7 +140,7 @@ func (s *Server) adminListChannelKeys(c *gin.Context) {
 	}
 	var creds []relay.ChannelCredential
 	if e := s.db.WithContext(c.Request.Context()).
-		Where("channel_id = ?", id).Order("id").Find(&creds).Error; e != nil {
+		Where("channel_id = ? AND EXISTS (SELECT 1 FROM channels WHERE id = ? AND owner_org_id = 0)", id, id).Order("id").Find(&creds).Error; e != nil {
 		fail(c, http.StatusInternalServerError, "list failed")
 		return
 	}
@@ -60,35 +176,81 @@ func (s *Server) adminAddChannelKey(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "api_key required")
 		return
 	}
-	var ch relay.Channel
-	if e := s.db.First(&ch, id).Error; e != nil {
+	if !usableChannelKey(req.APIKey) {
+		fail(c, http.StatusBadRequest, "api_key required")
+		return
+	}
+	cred, ok := s.channelKeyEdit(c, &req.APIKey)
+	if !ok {
+		return
+	}
+	cred.ChannelID = id
+	cred.ModeWeight = max(1, req.ModeWeight)
+	err = s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		var ch relay.Channel
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND owner_org_id=0", id).Take(&ch).Error; err != nil {
+			return err
+		}
+		if relay.CloudKeyProvider(ch.Provider) && !relay.ValidCloudCredential(ch.Provider, strings.TrimSpace(req.APIKey)) ||
+			relay.LegacyTextConverter(ch.Converter) && !relay.ValidLegacyTextCredential(ch.Converter, strings.TrimSpace(req.APIKey)) {
+			return errCloudKeyFormat
+		}
+		if err := s.preserveLegacyChannelKey(tx, &ch, cred.CredentialEnc); err != nil {
+			return err
+		}
+		if err := tx.Create(cred).Error; err != nil {
+			return err
+		}
+		if ch.Status == 2 {
+			return tx.Model(&ch).Where("status=2").Update("status", 1).Error
+		}
+		return nil
+	})
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
 		fail(c, http.StatusNotFound, "channel not found")
 		return
-	}
-	enc, err := s.keyring.Encrypt(req.APIKey)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "credential encrypt failed")
+	case errors.Is(err, errCloudKeyFormat):
+		fail(c, http.StatusBadRequest, err.Error())
 		return
-	}
-	weight := req.ModeWeight
-	if weight <= 0 {
-		weight = 1
-	}
-	cred := &relay.ChannelCredential{
-		ChannelID: id, CredentialEnc: enc, Fingerprint: relay.CredentialFingerprint(req.APIKey),
-		Status: relay.CredentialActive, ModeWeight: weight,
-	}
-	if e := s.db.Create(cred).Error; e != nil {
+	case errors.Is(err, relay.ErrCredentialUnavailable), errors.Is(err, errChannelKeyScope):
+		fail(c, http.StatusConflict, "use credential rotation or edit the bound configuration")
+		return
+	case err != nil:
 		fail(c, http.StatusInternalServerError, "add key failed")
 		return
-	}
-	// 加 key 若使渠道从"全禁"恢复出 active key，顺带把 auto-disabled 渠道拉回可用。
-	if ch.Status == 2 {
-		s.db.Model(&relay.Channel{}).Where("id = ? AND status = 2", id).Update("status", 1)
 	}
 	s.writeAudit(c, "channel_key_add", strconv.FormatUint(id, 10), "added key "+cred.Fingerprint)
 	s.invalidateCache(relay.KindChannel, "")
 	c.JSON(http.StatusCreated, gin.H{"id": cred.ID, "fingerprint": cred.Fingerprint})
+}
+
+// A mirror-only channel must keep its first key when a second is added.
+// Unconfigured and historical placeholder mirrors have no identity to keep.
+func (s *Server) preserveLegacyChannelKey(tx *gorm.DB, ch *relay.Channel, newEnc string) error {
+	var count int64
+	if err := tx.Model(&relay.ChannelCredential{}).Where("channel_id=?", ch.ID).Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return nil
+	}
+	if err := validateStandaloneKeyEdit(tx, ch); err != nil {
+		return err
+	}
+	if ch.CredentialEnc != "" {
+		plain, err := s.keyring.Decrypt(ch.CredentialEnc)
+		if err != nil {
+			return relay.ErrCredentialUnavailable
+		}
+		if usableChannelKey(plain) {
+			return tx.Create(&relay.ChannelCredential{
+				ChannelID: ch.ID, CredentialEnc: ch.CredentialEnc, Fingerprint: relay.CredentialFingerprint(plain),
+				Status: relay.CredentialActive, ModeWeight: 1,
+			}).Error
+		}
+	}
+	return tx.Model(ch).Update("credential_enc", newEnc).Error
 }
 
 // adminSetChannelKeyStatus：禁用/启用一把 key（enable 参数决定方向）。
@@ -106,7 +268,7 @@ func (s *Server) adminSetChannelKeyStatus(c *gin.Context, enable bool) {
 		action = "channel_key_enable"
 	}
 	res := s.db.Model(&relay.ChannelCredential{}).
-		Where("id = ? AND channel_id = ?", cid, channelID).Updates(updates)
+		Where("id = ? AND channel_id = ? AND EXISTS (SELECT 1 FROM channels WHERE id = ? AND owner_org_id = 0)", cid, channelID, channelID).Updates(updates)
 	if res.Error != nil {
 		fail(c, http.StatusInternalServerError, "update failed")
 		return
@@ -149,7 +311,7 @@ func (s *Server) adminDeleteChannelKey(c *gin.Context) {
 			lockTx = tx.Clauses(clause.Locking{Strength: "UPDATE"})
 		}
 		var ch relay.Channel
-		if err := lockTx.First(&ch, channelID).Error; err != nil {
+		if err := lockTx.Where("owner_org_id = 0").First(&ch, channelID).Error; err != nil {
 			return errNotFound
 		}
 		var cred relay.ChannelCredential
@@ -163,7 +325,10 @@ func (s *Server) adminDeleteChannelKey(c *gin.Context) {
 				return errLastKey
 			}
 		}
-		return tx.Delete(&relay.ChannelCredential{}, cid).Error
+		if err := relay.EraseCredentialLeases(tx, relay.CredentialTarget{ChannelID: channelID, CredentialID: cid}); err != nil {
+			return err
+		}
+		return tx.Where("channel_id = ?", channelID).Delete(&relay.ChannelCredential{}, cid).Error
 	}); e != nil {
 		switch e {
 		case errNotFound:

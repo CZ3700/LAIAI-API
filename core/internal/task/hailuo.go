@@ -41,7 +41,7 @@ func (hailuoTask) EstimateOutputTokens(model string, content []any, params map[s
 		}
 	}
 	// duration=10 约为 6s 的 ~1.6×（MiniMax 计价近似）
-	if d, ok := params["duration"].(float64); ok && d >= 10 {
+	if d, ok := jsonFloat(params["duration"]); ok && d >= 10 {
 		units *= 1.6
 	}
 	return int64(units * 1_000_000)
@@ -59,7 +59,7 @@ func (hailuoTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credenti
 	for k, v := range in.Params {
 		payload[k] = v
 	}
-	payload["model"] = in.Model
+	payload["model"] = in.wireModel(ch)
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -82,11 +82,14 @@ type hailuoBaseResp struct {
 }
 
 func (hailuoTask) ParseSubmit(resp *http.Response) (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readCreateReceipt(resp)
 	if err != nil {
 		return "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if err := videoV1ParameterError(resp, raw); err != nil {
+			return "", err
+		}
 		return "", fmt.Errorf("hailuo: submit status %d", resp.StatusCode)
 	}
 	var parsed struct {
@@ -118,8 +121,12 @@ func (hailuoTask) QueryRequest(ctx context.Context, ch *relay.Channel, credentia
 	return req, nil
 }
 
-func (hailuoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+func (a hailuoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (hailuoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
+	raw, err := readQueryReceipt(resp, remote)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -127,12 +134,16 @@ func (hailuoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 		return QueryResult{}, fmt.Errorf("hailuo: query status %d", resp.StatusCode)
 	}
 	var parsed struct {
+		queryIdentity
 		Status   string         `json:"status"`
 		FileID   string         `json:"file_id"`
 		BaseResp hailuoBaseResp `json:"base_resp"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("hailuo: query parse: %w", err)
+	}
+	if !parsed.matches(remote) {
+		return QueryResult{}, errRemoteConflict
 	}
 	// 查询期 base_resp 非零是 API 传输层错误（限流 1002/内部 1013/鉴权等），**非任务失败**
 	// （对抗 review CONFIRMED：此前一律判终态失败，会把仍在生成的任务误杀退款）——返回 error 让

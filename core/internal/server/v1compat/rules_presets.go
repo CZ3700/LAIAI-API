@@ -180,26 +180,28 @@ func ensureForwardRulePresetsTx(tx *gorm.DB, presets []forward.ForwardRule) erro
 		return fmt.Errorf("load forward rules: %w", err)
 	}
 	existingByName := make(map[string]forward.ForwardRule, len(existing))
+	ownedIDs := make(map[string]bool, len(existing))
 	usedEIDs := make(map[string]struct{}, len(existing)+len(presets))
 	for _, r := range existing {
 		existingByName[r.Name] = r
 		if r.EID != "" {
+			ownedIDs[r.EID] = true
 			usedEIDs[r.EID] = struct{}{}
 		}
 	}
 	nextFallback := 19000
 	toInsert := make([]forward.ForwardRule, 0)
 	for _, item := range presets {
-		if cur, exists := existingByName[item.Name]; exists {
-			if cur.IsSystem == 1 {
-				_ = tx.Model(&forward.ForwardRule{}).Where("id = ? AND is_system = 1", cur.ID).
-					Updates(map[string]any{"config_json": item.ConfigJSON, "description": item.Description}).Error
-			}
+		// Both names and public IDs belong to the operator once installed.
+		// A renamed or edited preset must survive an offline backfill.
+		if _, exists := existingByName[item.Name]; exists {
 			continue
 		}
 		eid := item.EID
 		if eid == "" {
 			eid = allocateUniqueCode(usedEIDs, &nextFallback)
+		} else if ownedIDs[eid] {
+			continue
 		} else if _, taken := usedEIDs[eid]; taken {
 			eid = allocateUniqueCode(usedEIDs, &nextFallback)
 		}
@@ -256,7 +258,9 @@ func ensureBillingRulePresetsTx(tx *gorm.DB, presets []pricing.BillingRule) erro
 					updates["type_id"] = *item.TypeID
 				}
 				if len(updates) > 0 {
-					_ = tx.Model(&pricing.BillingRule{}).Where("id = ?", cur.ID).Updates(updates).Error
+					if err := tx.Model(&pricing.BillingRule{}).Where("id = ?", cur.ID).Updates(updates).Error; err != nil {
+						return err
+					}
 				}
 			}
 			continue

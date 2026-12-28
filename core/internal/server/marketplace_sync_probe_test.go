@@ -21,6 +21,9 @@ import (
 
 func TestSyncMarketplaceExcludesArtsSyncsIconsBillingAndForwardRules(t *testing.T) {
 	f, db, _, _, _ := setupStage2Server(t)
+	if err := RunRoutingMaintenance(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
 	_ = db.Exec(`
 		CREATE TABLE IF NOT EXISTS model_meta (
 			model TEXT PRIMARY KEY,
@@ -417,6 +420,9 @@ func TestSyncMarketplaceExcludesArtsSyncsIconsBillingAndForwardRules(t *testing.
 
 func TestProbeModelsAutoMatchesBrandAndTypeForwardProtocol(t *testing.T) {
 	f, db, _, _, _ := setupStage2Server(t)
+	if err := RunRoutingMaintenance(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
 
 	f.do(t, http.MethodPost, "/api/auth/register", "", map[string]string{"email": "probeproto@test.com", "password": "longenough1"})
 	if err := db.Model(&identity.User{}).Where("email_canonical = ?", "probeproto@test.com").Update("role", identity.PlatRoleSuperadmin).Error; err != nil {

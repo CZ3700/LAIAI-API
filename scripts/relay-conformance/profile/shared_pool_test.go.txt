@@ -1,0 +1,356 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"regexp"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/laiai/laiai-next/core/internal/dberr"
+)
+
+// The coordinator alone owns the model, the cluster and the final ledger
+// queries. Each gateway has its own process, SQL pool and usage writer.
+var pairTrial atomic.Int32
+var pairPhases = [...]int{16, 128, 16, 16}
+
+const pairParallel = 8
+
+type pairSetup struct {
+	Schema, Key string
+	Worker      int
+	Reserve     bool
+}
+type pairWorkerStats struct {
+	Delivered    []int  `json:"delivered"`
+	Limit        int    `json:"limit"`
+	Ready        bool   `json:"ready"`
+	Used         uint64 `json:"used"`
+	Busy         uint64 `json:"busy"`
+	Drops        int64  `json:"drops"`
+	AttemptDrops int64  `json:"attempt_drops"`
+	Failures     uint64 `json:"failures"`
+	Unclear      int64  `json:"unclear"`
+	DrainFailed  bool   `json:"drain_failed"`
+}
+type pairPhase struct {
+	IDs     []string
+	Latency []int64
+}
+
+func TestR14PairWorker(t *testing.T) {
+	if os.Getenv("R14_PAIR") != "worker" {
+		t.Fatal("coordinator required")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	checkedPressureCluster(t, ctx)
+	info := os.NewFile(3, "report")
+	if info == nil {
+		t.Fatal("report pipe missing")
+	}
+	defer info.Close()
+	out, in := json.NewEncoder(info), json.NewDecoder(os.Stdin)
+	var setup pairSetup
+	if in.Decode(&setup) != nil || !regexp.MustCompile("^laiai_pg_test_[0-9]+$").MatchString(setup.Schema) || setup.Worker < 0 || setup.Worker > 1 {
+		t.Fatal("unexpected fixture")
+	}
+	db := openPGTestPool(t, os.Getenv("LAIAI_PG_TEST_DSN")+"&search_path="+setup.Schema)
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal("missing pool")
+	}
+	pool.SetMaxOpenConns(4)
+	pool.SetMaxIdleConns(4)
+	if setup.Reserve {
+		slot, err := dberr.EnableCompletionReserve(db)
+		if err != nil {
+			t.Fatal("reserve unavailable")
+		}
+		t.Cleanup(slot.Close)
+	}
+	app := mediaServer(t, db, "all")
+	mode := os.Getenv("R14_CAPACITY_KEY_MODE")
+	if mode == "coalesced" {
+		app.srv.EnableUsageCoalescing(200 * time.Millisecond)
+		t.Cleanup(app.srv.CloseUsageCoalescer)
+	}
+	if out.Encode(os.Getpid()) != nil {
+		t.Fatal("missing coordinator")
+	}
+	var stats pairWorkerStats
+	for phase, width := range pairPhases {
+		var command int
+		if in.Decode(&command) != nil || command != phase {
+			t.Fatal("phase order")
+		}
+		if phase == 2 {
+			pool.SetMaxIdleConns(0)
+		}
+		if phase == 3 {
+			pool.SetMaxIdleConns(4)
+		}
+		n := width / 2
+		sample := pairPhase{IDs: make([]string, n), Latency: make([]int64, n)}
+		var wg sync.WaitGroup
+		for lane := range pairParallel {
+			wg.Go(func() {
+				for i := lane; i < n; i += pairParallel {
+					label := fmt.Sprintf("node%d-stage%d-%03d", setup.Worker, phase, i)
+					payload := fmt.Sprintf(`{"model":"test-model","messages":[{"role":"user","content":%q}],"max_tokens":2048}`, label)
+					start := time.Now()
+					w, _ := mediaReq(app, "POST", "/v1/chat/completions", setup.Key, payload, nil)
+					sample.Latency[i] = time.Since(start).Microseconds()
+					var response struct {
+						Choices []struct{ Message struct{ Content string } }
+					}
+					if w.Code == 200 && json.Unmarshal(w.Body.Bytes(), &response) == nil && len(response.Choices) == 1 && response.Choices[0].Message.Content == label {
+						sample.IDs[i] = w.Header().Get("X-Request-Id")
+					}
+				}
+			})
+		}
+		wg.Wait()
+		if slices.Contains(sample.IDs, "") {
+			t.Fatal("incorrect delivery")
+		}
+		stats.Delivered = append(stats.Delivered, n)
+		if out.Encode(sample) != nil {
+			t.Fatal("report failed")
+		}
+	}
+	r := app.srv.relay
+	r.Rec.Close()
+	app.srv.CloseUsageCoalescer()
+	status := dberr.CompletionStats(db)
+	if status.Enabled != setup.Reserve || status.Ready != setup.Reserve {
+		t.Fatal("reserve lost")
+	}
+	stats.Limit, stats.Ready, stats.Used, stats.Busy = pool.Stats().MaxOpenConnections, status.Ready, status.Used, status.Busy
+	stats.Drops, stats.AttemptDrops = int64(r.Rec.Dropped()), int64(r.Rec.AttemptDrops())
+	if mode == "coalesced" {
+		// Decode only counters. The pipe never carries content, account amounts
+		// or caller credentials back to the coordinator.
+		summary, err := json.Marshal(r.Metrics()["usage_writes"])
+		var state struct {
+			Failures uint64 `json:"write_failures"`
+			Unclear  int64  `json:"unconfirmed_keys"`
+			Failed   bool   `json:"drain_failed"`
+		}
+		if err != nil || string(summary) == "null" || json.Unmarshal(summary, &state) != nil {
+			t.Fatal("usage status missing")
+		}
+		stats.Failures, stats.Unclear, stats.DrainFailed = state.Failures, state.Unclear, state.Failed
+	}
+	if out.Encode(stats) != nil {
+		t.Fatal("final report")
+	}
+}
+
+type pairProcess struct {
+	cmd    *exec.Cmd
+	input  *json.Encoder
+	report *json.Decoder
+}
+
+func startPairProcess(t *testing.T, ctx context.Context, setup pairSetup) *pairProcess {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reader.Close() })
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestR14PairWorker$", "-test.timeout=80s")
+	cmd.Env = append(os.Environ(), "R14_PAIR=worker")
+	cmd.ExtraFiles = []*os.File{writer}
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cmd.Start(); err != nil {
+		writer.Close()
+		t.Fatal("worker start")
+	}
+	writer.Close()
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Wait()
+		}
+	})
+	peer := &pairProcess{cmd, json.NewEncoder(input), json.NewDecoder(reader)}
+	var pid int
+	if peer.input.Encode(setup) != nil || peer.report.Decode(&pid) != nil || pid != cmd.Process.Pid || pid == os.Getpid() {
+		t.Fatal("worker startup")
+	}
+	return peer
+}
+
+func TestR14CapacityPair(t *testing.T) {
+	mode := os.Getenv("R14_CAPACITY_KEY_MODE")
+	if mode != "coalesced" && mode != "single" && mode != "limited" {
+		t.Fatal("unexpected key mode")
+	}
+	trial := int(pairTrial.Add(1))
+	for _, on := range []bool{trial%2 == 0, trial%2 != 0} {
+		t.Run(fmt.Sprintf("reserve%t", on), func(t *testing.T) { pairCapacity(t, trial, on, mode) })
+	}
+}
+
+func pairCapacity(t *testing.T, trial int, reserve bool, mode string) {
+	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
+	cfg := checkedPressureCluster(t, ctx)
+	arrived, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct{ Messages []struct{ Content string } }
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&request) != nil || len(request.Messages) != 1 {
+			w.WriteHeader(400)
+			return
+		}
+		n := calls.Add(1)
+		if n > 144 && n <= 160 {
+			if n == 160 {
+				close(arrived)
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":"reply","object":"chat.completion","model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500}}`, request.Messages[0].Content)
+	}))
+	defer up.Close()
+	defer cancel()
+	f := newMediaRig(t, up.URL, 60)
+	setupChannelAndPrice(t, f.app, up.URL+"/v1")
+	if mode == "limited" {
+		mediaSQL(t, f.db, "UPDATE api_keys SET quota_limit=100,daily_quota_limit=100,weekly_quota_limit=100,monthly_quota_limit=100 WHERE org_id=?", f.org)
+	}
+	var schema string
+	if f.db.Raw("SELECT current_schema()").Scan(&schema).Error != nil || schema == "" {
+		t.Fatal("missing fixture schema")
+	}
+	var peers [2]*pairProcess
+	for i := range peers {
+		peers[i] = startPairProcess(t, ctx, pairSetup{schema, f.key, i, reserve})
+	}
+	if peers[0].cmd.Process.Pid == peers[1].cmd.Process.Pid {
+		t.Fatal("missing second process")
+	}
+	ids := make(map[string]bool)
+	var stages [4][]string
+	var duration [4]int64
+	var latency []int64
+	var observed int64
+	var pressure overload
+	expected := 0
+	for phase, width := range pairPhases {
+		start := time.Now()
+		for _, child := range peers {
+			if child.input.Encode(phase) != nil {
+				t.Fatal("phase start")
+			}
+		}
+		if phase == 2 {
+			select {
+			case <-arrived:
+			case <-time.After(15 * time.Second):
+				t.Fatalf("barrier sends=%d", calls.Load())
+			}
+			var held []*pgx.Conn
+			pressure, held = fillPressureSlots(ctx, cfg)
+			begin := time.Now()
+			close(release)
+			time.Sleep(2200 * time.Millisecond)
+			observed = time.Since(begin).Milliseconds()
+			for _, c := range held {
+				c.Close(ctx)
+			}
+		}
+		for _, child := range peers {
+			var report pairPhase
+			if err := child.report.Decode(&report); err != nil || len(report.IDs) != width/2 || len(report.Latency) != width/2 {
+				t.Fatalf("missing phase %d", phase)
+			}
+			for _, id := range report.IDs {
+				if id == "" || ids[id] {
+					t.Fatalf("missing/mixed delivery in phase %d", phase)
+				}
+				ids[id] = true
+				stages[phase] = append(stages[phase], id)
+			}
+			if phase == 1 {
+				latency = append(latency, report.Latency...)
+			}
+		}
+		duration[phase] = time.Since(start).Microseconds()
+		expected += width
+		if int(calls.Load()) != expected {
+			t.Fatalf("incorrect sends %d in phase %d", calls.Load(), phase)
+		}
+	}
+	var workers [2]pairWorkerStats
+	for i, p := range peers {
+		if p.report.Decode(&workers[i]) != nil || p.cmd.Wait() != nil {
+			t.Fatal("incomplete gateway shutdown")
+		}
+	}
+
+	var out struct {
+		Holds, Active, Captured, Journal, Logs, Attempts, Cursors int
+		Paid, Total, Day, Week, Month                             bool
+	}
+	err := f.peer.Raw(`SELECT
+    (SELECT count(*) FROM ledger_holds) AS holds,
+    (SELECT count(*) FROM ledger_holds WHERE status=0) AS active,
+    (SELECT count(*) FROM ledger_holds WHERE status=1 AND captured_amount=0.005) AS captured,
+    (SELECT count(*) FROM ledger_journal WHERE kind='capture') AS journal,
+    (SELECT count(*) FROM logs) AS logs,
+    (SELECT count(*) FROM invocation_attempts) AS attempts,
+    (SELECT count(*) FROM key_usage_checkpoints) AS cursors,
+    EXISTS(SELECT 1 FROM ledger_accounts WHERE org_id=? AND posted_balance=4999.12 AND held_amount=0) AS paid,
+    used_amount=0.88 AS total, daily_quota_used=0.88 AS day, weekly_quota_used=0.88 AS week, monthly_quota_used=0.88 AS month
+    FROM api_keys WHERE org_id=?`, f.org, f.org).Scan(&out).Error
+	if err != nil {
+		t.Fatal("missing reconciliation")
+	}
+	var matched [4]int
+	for i, stage := range stages {
+		err = f.peer.Raw(`SELECT count(DISTINCT l.request_id)
+    FROM logs l JOIN invocation_attempts a ON a.request_id=l.request_id
+    JOIN ledger_holds h ON h.idempotency_key='relay:'||l.request_id
+    JOIN ledger_journal j ON j.hold_id=h.id
+    WHERE l.request_id IN ? AND l.status_code=200 AND l.cost_usd=0.005
+     AND h.status=1 AND h.captured_amount=0.005 AND j.kind='capture' AND j.delta=-0.005`, stage).Scan(&matched[i]).Error
+		if err != nil {
+			t.Fatal("phase reconciliation")
+		}
+	}
+	raw, err := json.Marshal(map[string]any{
+		"mode": mode, "reserve": reserve, "trial": trial, "workers": workers, "latency_us": latency, "steady_us": duration[1], "recover_us": duration[3],
+		"hold_ms": 2200, "observed_ms": observed, "state": pressure.State, "blocked": pressure.Busy,
+		"sends": calls.Load(), "distinct": len(ids), "holds": out.Holds, "active": out.Active, "captured": out.Captured,
+		"journal": out.Journal, "logs": out.Logs, "attempts": out.Attempts, "matched": matched, "cursors": out.Cursors,
+		"paid": out.Paid, "total": out.Total, "day": out.Day, "week": out.Week, "month": out.Month,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("R14_CAPACITY %s", raw)
+}

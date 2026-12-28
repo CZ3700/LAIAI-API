@@ -82,6 +82,8 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 			org.GET("/logs", s.v1ListLogs)
 			org.GET("/logs/export", s.v1ExportLogs)
 			org.GET("/logs/:id/detail", s.v1LogDetail)
+			org.GET("/logs/:id/attempts", s.logAttempts)
+			org.DELETE("/logs/:id/content", s.deleteLogContent)
 			org.GET("/task_logs", s.v1ListTaskLogs)
 			org.GET("/task_logs/export", s.v1ExportTaskLogs)
 			org.GET("/task_logs/:id/detail", s.v1TaskLogDetail)
@@ -152,6 +154,7 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 		admin.POST("/channels/:id/test", s.v1TestChannel)
 		admin.POST("/channels/:id/simulate-billing", s.v1SimulateChannelBilling)
 		admin.GET("/channels/:id/meltdown", s.v1ChannelMeltdownStatus)
+		admin.GET("/channels/meltdowns", s.v1ChannelMeltdowns)
 		admin.POST("/channels/:id/meltdown/reset", s.v1ChannelMeltdownReset)
 		admin.POST("/channels/:id/quota/reset", s.v1ChannelQuotaReset)
 
@@ -160,7 +163,7 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 		admin.PUT("/channel-configs/:id", s.v1UpdateChannelConfig)
 		admin.DELETE("/channel-configs/:id", s.v1DeleteChannelConfig)
 		admin.POST("/channel-configs/:id/copy", s.v1CopyChannelConfig)
-		admin.POST("/channel-configs/:id/quota/reset", s.v1ChannelConfigQuotaReset)
+		admin.POST("/channel-configs/:id/quota/reset", s.v1ChannelQuotaReset)
 		admin.POST("/channel-configs/volc-balance", s.v1ChannelConfigsVolcBalance)
 		admin.GET("/channel-configs/:id/sync-logs", s.v1ListChannelConfigSyncLogs)
 		admin.POST("/channel-configs/:id/sync-rate", s.v1TriggerChannelConfigSyncRate)
@@ -624,7 +627,6 @@ func (s *Server) v1UpdateProfile(c *gin.Context) {
 
 func (s *Server) v1MarketplacePublic(c *gin.Context) {
 	ctx := c.Request.Context()
-	_ = v1compat.EnsurePresetRules(ctx, s.db)
 	res, err := v1compat.BuildPublicMarketplace(ctx, s.readOnly())
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "load marketplace failed")

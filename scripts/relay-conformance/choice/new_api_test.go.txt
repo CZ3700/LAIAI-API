@@ -1,0 +1,27 @@
+package router
+
+import (
+	"net/http"
+	"testing"
+)
+
+func TestG2Choice(t *testing.T) {
+	if relayTestModel != choiceModel {
+		t.Fatal("reference model changed")
+	}
+	h := newRelayHarness(t)
+	registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "choice-test", name: "Choice", version: "1.0.0", author: {name: "Local"}, relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/v1/generate", auth:{type:"header",name:"Authorization",value:"Bearer {api_key}"}}]};`)
+	ch := h.install(t, h.pluginChannel("choice-test", choiceCredential))
+	if ch.Type != 61 {
+		t.Fatalf("wrong channel %d", ch.Type)
+	}
+	capture := &choiceRun{}
+	h.upstream.respond = func(w http.ResponseWriter, _ int, r capturedRequest) {
+		capture.answer(w, r.Method, r.URL, r.Header, r.Body)
+	}
+	capture.play(t, func(body string) (int, string) {
+		h.upstream.reset()
+		out := h.post(t, "/v1/chat/completions", body)
+		return out.status, out.body
+	})
+}

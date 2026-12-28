@@ -1,0 +1,64 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"reflect"
+	"sync"
+	"testing"
+)
+
+const choiceCredential = "fixture-choice-upstream"
+const choiceModel = "gpt-4o-mini"
+const choiceRequest = `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"sample"}],"temperature":0,"max_tokens":32,"stream":true}`
+
+type choiceRun struct {
+	mu   sync.Mutex
+	body string
+	row  streamRecord
+}
+type streamRecord struct {
+	Case    string `json:"case"`
+	Sends   int    `json:"sends"`
+	Route   bool   `json:"route"`
+	Payload bool   `json:"payload"`
+	Status  int    `json:"status"`
+	Body    string `json:"body"`
+}
+
+func (r *choiceRun) answer(w http.ResponseWriter, method, path string, h http.Header, body string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.row.Sends++
+	r.row.Route = r.row.Route && method == "POST" && path == "/v1/generate" && h.Get("Authorization") == "Bearer "+choiceCredential
+	var got, want map[string]any
+	r.row.Payload = r.row.Payload && json.Unmarshal([]byte(choiceRequest), &want) == nil && json.Unmarshal([]byte(body), &got) == nil && reflect.DeepEqual(got, want)
+	w.Header().Set("Content-Type", "text/event-stream")
+	_, _ = w.Write([]byte(r.body))
+}
+func (r *choiceRun) play(t *testing.T, send func(string) (int, string)) {
+	t.Helper()
+	buf, err := os.ReadFile("cases.json")
+	var cases []struct{ Name, Body string }
+	if err != nil || json.Unmarshal(buf, &cases) != nil || len(cases) == 0 {
+		t.Fatal("invalid cases")
+	}
+	var rows []streamRecord
+	for _, c := range cases {
+		r.mu.Lock()
+		r.body = c.Body
+		r.row = streamRecord{Case: c.Name, Route: true, Payload: true}
+		r.mu.Unlock()
+		code, body := send(choiceRequest)
+		r.mu.Lock()
+		row := r.row
+		r.mu.Unlock()
+		row.Status, row.Body = code, body
+		rows = append(rows, row)
+	}
+	out, err := json.Marshal(rows)
+	if err != nil || os.WriteFile("observed.json", out, 0600) != nil {
+		t.Fatal("invalid stream evidence")
+	}
+}

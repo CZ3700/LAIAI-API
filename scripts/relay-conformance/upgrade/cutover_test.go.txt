@@ -1,0 +1,378 @@
+// Overlay compiled unchanged against the archived writer and the candidate.
+// All test state, including the synthetic key, dies with the private cluster.
+package server
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/http/httptest"
+	"os"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/laiai/laiai-next/core/internal/dbopen"
+	"github.com/laiai/laiai-next/core/internal/invocation"
+	"github.com/laiai/laiai-next/core/internal/ledger"
+	"github.com/laiai/laiai-next/core/internal/migrate"
+	"github.com/laiai/laiai-next/core/internal/task"
+	"gorm.io/gorm"
+	gormlog "gorm.io/gorm/logger"
+)
+
+type cutState struct {
+	Org uint64
+	Key string
+	IDs []string
+}
+
+type cutReport struct {
+	Phase      string   `json:"phase"`
+	Backend    int      `json:"backend"`
+	Migrations int      `json:"migrations"`
+	Tables     int      `json:"tables,omitempty"`
+	Populated  int      `json:"populated,omitempty"`
+	Rows       int      `json:"rows,omitempty"`
+	Before     string   `json:"before,omitempty"`
+	After      string   `json:"after,omitempty"`
+	Versions   []int    `json:"versions"`
+	Statuses   []string `json:"statuses"`
+	Posted     string   `json:"posted"`
+	Held       string   `json:"held"`
+	Captured   int64    `json:"captured"`
+	Released   int64    `json:"released"`
+	Open       int64    `json:"open"`
+	Repeats    int      `json:"repeats"`
+}
+
+func cutMust(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal("CUTOVER_IO", err)
+	}
+}
+
+func cutWrite(t *testing.T, name string, data any) {
+	t.Helper()
+	raw, err := json.Marshal(data)
+	cutMust(t, err)
+	cutMust(t, os.WriteFile(name, raw, 0600))
+}
+
+// Build the projection *before* upgrade. Read every previous column of
+// every application table in a fixed order on both sides. Only added columns
+// and the migration history are allowed to differ. No source rows are logged.
+func cutProjection(t *testing.T, db *gorm.DB) []string {
+	t.Helper()
+	var queries []string
+	cutMust(t, db.Raw(`SELECT format('SELECT to_jsonb(oldrow)::text COLLATE "C" FROM (SELECT %s FROM %I) oldrow ORDER BY 1',
+        string_agg(quote_ident(c.column_name), ',' ORDER BY c.ordinal_position), c.table_name)
+        FROM information_schema.columns c JOIN information_schema.tables t
+            ON t.table_schema=c.table_schema AND t.table_name=c.table_name
+        WHERE t.table_schema=current_schema() AND t.table_type='BASE TABLE'
+          AND t.table_name<>'schema_migrations'
+        GROUP BY c.table_name ORDER BY c.table_name`).Scan(&queries).Error)
+	return queries
+}
+
+func cutSnapshot(t *testing.T, db *gorm.DB, queries []string) (string, int, int) {
+	t.Helper()
+	count, populated := 0, 0
+	h := sha256.New()
+	for _, q := range queries {
+		var data []string
+		cutMust(t, db.Raw(q).Scan(&data).Error)
+		if len(data) > 0 {
+			populated++
+		}
+		count += len(data)
+		fmt.Fprintln(h, q)
+		for _, row := range data {
+			fmt.Fprintln(h, row)
+		}
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), populated, count
+}
+
+func cutMigrate(t *testing.T, db *gorm.DB, report *cutReport) {
+	t.Helper()
+	dir := os.DirFS(os.Getenv("CUTOVER_MIGRATIONS"))
+	files, err := fs.Glob(dir, "*.sql")
+	cutMust(t, err)
+	var queries []string
+	if report.Phase == "migrate" {
+		queries = cutProjection(t, db)
+		report.Before, report.Populated, report.Rows = cutSnapshot(t, db, queries)
+		report.Tables = len(queries)
+	}
+	if report.Phase != "readback" {
+		ran, err := migrate.Up(db, dir)
+		cutMust(t, err)
+		offset := len(files)
+		switch report.Phase {
+		case "legacy":
+			offset = 0
+		case "migrate":
+			offset = 15
+		}
+		report.Migrations = len(ran)
+		if offset+len(ran) != len(files) {
+			t.Fatal("CUTOVER_VERSIONS")
+		}
+		for i, name := range ran {
+			if files[i+offset] != name+".sql" {
+				t.Fatal("CUTOVER_ORDER")
+			}
+		}
+		again, err := migrate.Up(db, dir)
+		cutMust(t, err)
+		if len(again) != 0 {
+			t.Fatal("CUTOVER_NOT_IDEMPOTENT")
+		}
+		var recorded []string
+		cutMust(t, db.Raw("SELECT version FROM schema_migrations ORDER BY version").Scan(&recorded).Error)
+		if len(recorded) != len(files) {
+			t.Fatal("CUTOVER_HISTORY")
+		}
+		for i, name := range recorded {
+			if files[i] != name+".sql" {
+				t.Fatal("CUTOVER_MANIFEST")
+			}
+		}
+	}
+	if report.Phase == "migrate" {
+		after, populated, count := cutSnapshot(t, db, queries)
+		report.After = after
+		if report.Before != report.After || populated != report.Populated || count != report.Rows {
+			t.Fatal("CUTOVER_OLD_ROWS_CHANGED")
+		}
+	}
+}
+
+const cutPath = "/v1/video/generations"
+
+func (s *cutState) create(t *testing.T, app *gin999, key string, replay bool) {
+	t.Helper()
+	body := `{"model":"seedance-test","content":[{"type":"text","text":"a cat surfing"}]}`
+	req := httptest.NewRequest("POST", cutPath, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+s.Key)
+	req.Header.Set("Content-Type", "application/json")
+	if key != "" {
+		req.Header.Set("Idempotency-Key", key)
+	}
+	rec := httptest.NewRecorder()
+	app.engine.ServeHTTP(rec, req)
+	var result struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	if rec.Code != 202 && !(replay && rec.Code == 200) {
+		t.Fatalf("CUTOVER_SUBMIT(%d)", rec.Code)
+	}
+	cutMust(t, json.Unmarshal(rec.Body.Bytes(), &result))
+	if result.Status != "queued" || !strings.HasPrefix(result.ID, "tsk_") {
+		t.Fatal("CUTOVER_NOT_ACCEPTED")
+	}
+	if replay {
+		if len(s.IDs) != 5 || result.ID != s.IDs[4] {
+			t.Fatal("CUTOVER_DUPLICATE")
+		}
+		return
+	}
+	if slices.Contains(s.IDs, result.ID) {
+		t.Fatal("CUTOVER_COLLISION")
+	}
+	s.IDs = append(s.IDs, result.ID)
+}
+
+func (s *cutState) query(t *testing.T, app *gin999, db *gorm.DB, report *cutReport) {
+	t.Helper()
+	for i, id := range s.IDs {
+		w, out := app.do(t, "GET", cutPath+"/"+id, s.Key, nil)
+		if w.Code != 200 || out["id"] != id || bytes.Contains(w.Body.Bytes(), []byte("provider-private")) {
+			t.Fatalf("CUTOVER_VIEW(%d,%d)", i+1, w.Code)
+		}
+		status, _ := out["status"].(string)
+		if status == "succeeded" {
+			want := fmt.Sprintf("https://cdn.invalid/clip-%d.mp4", i+1)
+			if i+1 == 5 {
+				want = "/v1/tasks/" + id + "/artifacts/1/content"
+				req := httptest.NewRequest("GET", want, nil)
+				req.Header.Set("Authorization", "Bearer "+s.Key)
+				download := httptest.NewRecorder()
+				app.engine.ServeHTTP(download, req)
+				if download.Code != 200 || download.Body.String() != "synthetic-product-number-5" {
+					t.Fatalf("CUTOVER_RETRIEVE(%d)", download.Code)
+				}
+				var count int64
+				cutMust(t, db.Table("task_artifacts").Where("org_id=? AND task_id=? AND ordinal=1 AND state='downloaded' AND byte_size=?", s.Org, id, download.Body.Len()).Count(&count).Error)
+				if count != 1 {
+					t.Fatal("CUTOVER_NO_RECEIPT")
+				}
+			}
+			if out["result_url"] != want || out["completion_tokens"] != float64(100000) {
+				t.Fatalf("CUTOVER_WRONG_ASSET(%d)", i+1)
+			}
+		} else if out["result_url"] != "" && out["result_url"] != nil {
+			t.Fatal("CUTOVER_GHOST_ASSET")
+		}
+		report.Statuses = append(report.Statuses, status)
+		var row struct {
+			Version int
+			State   string
+			Remote  string
+			Hold    int8
+			OK      bool
+		}
+		version := "t.workflow_version"
+		if report.Phase == "legacy" {
+			version = "1"
+		}
+		q := `SELECT ` + version + ` AS version, t.status AS state, t.upstream_task_id AS remote, h.status AS hold,
+              (t.org_id=a.org_id AND h.account_id=a.id AND
+                ((t.status='succeeded' AND h.captured_amount=1 AND h.status=1) OR
+                 (t.status='failed' AND h.captured_amount=0 AND h.status=2) OR
+                 (t.status IN ('running','queued') AND h.status=0 AND h.captured_amount=0))) AS ok
+            FROM tasks t JOIN ledger_holds h ON h.id=t.hold_id JOIN ledger_accounts a ON a.id=h.account_id
+            WHERE t.task_id=? AND t.org_id=?`
+		r := db.Raw(q, id, s.Org).Scan(&row)
+		cutMust(t, r.Error)
+		if r.RowsAffected != 1 || !row.OK || row.State != status || row.Remote != fmt.Sprintf("cgt-%d", i+1) {
+			t.Fatalf("CUTOVER_OWNERSHIP(%d,%d)", i+1, row.Hold)
+		}
+		if report.Phase != "legacy" {
+			report.Versions = append(report.Versions, row.Version)
+		}
+	}
+}
+
+func (s *cutState) totals(t *testing.T, db *gorm.DB, report *cutReport) {
+	t.Helper()
+	var acc ledger.Account
+	cutMust(t, db.Where("org_id=? AND type=?", s.Org, ledger.AccountUserCredit).First(&acc).Error)
+	report.Posted, report.Held = acc.PostedBalance.String(), acc.HeldAmount.String()
+	for status, dst := range map[int8]*int64{
+		ledger.HoldActive: &report.Open, ledger.HoldCaptured: &report.Captured, ledger.HoldReleased: &report.Released,
+	} {
+		cutMust(t, db.Table("ledger_holds").Where("account_id=? AND status=?", acc.ID, status).Count(dst).Error)
+	}
+	var tasks, charges int64
+	cutMust(t, db.Table("tasks").Count(&tasks).Error)
+	cutMust(t, db.Table("ledger_journal").Where("kind=?", ledger.KindCapture).Count(&charges).Error)
+	if tasks != int64(len(s.IDs)) || charges != report.Captured || report.Open+report.Captured+report.Released != tasks {
+		t.Fatal("CUTOVER_JOURNAL")
+	}
+}
+
+func cutDrain(t *testing.T, db *gorm.DB, worker *task.Service) {
+	t.Helper()
+	until := time.Now().Add(35 * time.Second)
+	for {
+		worker.PollOnce(t.Context())
+		var active int64
+		cutMust(t, db.Table("tasks").Where("status IN ('queued','running')").Count(&active).Error)
+		if active == 0 {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatalf("CUTOVER_STALLED(%d)", active)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	// An already terminal row must not be polled or charged a second time.
+	worker.PollOnce(t.Context())
+}
+
+func TestVersionCutover(t *testing.T) {
+	phase := os.Getenv("CUTOVER_STAGE")
+	if !slices.Contains([]string{"legacy", "migrate", "default", "readback", "enable", "drain"}, phase) {
+		t.Fatal("CUTOVER_STAGE")
+	}
+	origin := os.Getenv("CUTOVER_ORIGIN")
+	dir, err := os.Getwd()
+	cutMust(t, err)
+	if !regexp.MustCompile(`^http://127\.0\.0\.1:[0-9]{4,5}$`).MatchString(origin) ||
+		!regexp.MustCompile(`^(/private)?/tmp/cut-[A-Za-z0-9_-]+$`).MatchString(dir) {
+		t.Fatal("CUTOVER_ISOLATION")
+	}
+	dsn := "postgres://cutover@localhost:55432/postgres?sslmode=disable&host=" + dir + "/sock"
+	db, err := dbopen.Open(dsn, &gorm.Config{Logger: gormlog.Default.LogMode(gormlog.Silent)})
+	cutMust(t, err)
+	pool, err := db.DB()
+	cutMust(t, err)
+	defer pool.Close()
+	report := cutReport{Phase: phase, Versions: []int{}}
+	cutMust(t, db.Raw("SELECT pg_backend_pid() WHERE inet_server_addr() IS NULL").Scan(&report.Backend).Error)
+	if report.Backend <= 0 {
+		t.Fatal("CUTOVER_SOCKET")
+	}
+	cutMigrate(t, db, &report)
+
+	var state cutState
+	if phase == "legacy" {
+		// Only this disposable cluster can serve the synthetic loopback clip.
+		// Both binaries run in an independent loopback-only network sandbox.
+		cutMust(t, db.Exec("INSERT INTO ext_settings(name,value) VALUES('email_verification_enabled','false'),('advanced_custom_allow_private','true') ON CONFLICT(name) DO UPDATE SET value=excluded.value").Error)
+	} else {
+		data, err := os.ReadFile("fixture.json")
+		cutMust(t, err)
+		cutMust(t, json.Unmarshal(data, &state))
+		if state.Org == 0 || state.Key == "" || len(state.IDs) < 3 {
+			t.Fatal("CUTOVER_HANDOFF")
+		}
+	}
+	if phase == "enable" {
+		policy := fmt.Sprintf(`{"org_ids":[%d],"models":{"seedance-test":{"create_rpm":10}}}`, state.Org)
+		cutMust(t, db.Exec("INSERT INTO ext_settings(name,value) VALUES('media.workflow',?) ON CONFLICT(name) DO UPDATE SET value=excluded.value", policy).Error)
+	}
+	if phase == "drain" {
+		result := db.Exec("UPDATE ext_settings SET value='{}' WHERE name='media.workflow'")
+		cutMust(t, result.Error)
+		if result.RowsAffected != 1 {
+			t.Fatal("CUTOVER_DISABLE")
+		}
+	}
+	kr := testKeyring(t)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	worker := task.NewService(db, kr, log)
+	rec := invocation.NewRecorder(db, log)
+	defer rec.Close()
+	engine, srv := NewWithServer(db, Options{
+		Role: "all", Keyring: kr, Recorder: rec, TaskService: worker, Log: log,
+		AuthSecret: testSecret, AdminToken: []byte(testAdminToken),
+		AuthRateBurst: 10000, Mailer: &captureMailer{},
+	})
+	app := &gin999{engine: engine, srv: srv}
+	cutMust(t, srv.WarmCaches(t.Context()))
+	switch phase {
+	case "legacy":
+		setupTaskEnv(t, app, db, origin+"/api/v3")
+		token, org := seedUserSession(t, app, "upgrade@fixture.invalid")
+		grantCredit(t, app, org, "50", "upgrade-test")
+		state.Org = uint64(org)
+		state.Key = issueControlledKey(t, app, token, nil)
+		state.create(t, app, "", false)
+		worker.PollOnce(t.Context())
+		state.create(t, app, "", false)
+		worker.PollOnce(t.Context())
+		state.create(t, app, "", false)
+	case "default", "drain":
+		state.create(t, app, "", false)
+		cutDrain(t, db, worker)
+	case "enable":
+		state.create(t, app, "upgrade-replay", false)
+		state.create(t, app, "upgrade-replay", true)
+		report.Repeats++
+	}
+	state.query(t, app, db, &report)
+	state.totals(t, db, &report)
+	cutWrite(t, "fixture.json", &state)
+	cutWrite(t, phase+".json", &report)
+}

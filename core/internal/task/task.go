@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/laiai/laiai-next/core/internal/crypto"
@@ -48,6 +49,23 @@ const (
 )
 
 type Task struct {
+	dashScopeImages   *relay.DashScopeImages
+	hideArtifacts     bool
+	Artifacts         []ArtifactView `gorm:"-" json:"artifacts,omitempty"`
+	expiry            bool
+	terminalReason    string
+	rejectedID        string
+	nativeAck         string
+	transitionErr     error
+	receipt           *taskVendorEvent
+	owned             bool
+	WorkflowVersion   int    `gorm:"column:workflow_version;->" json:"-"`
+	Phase             string `gorm:"-" json:"phase,omitempty"`
+	Stage             int    `gorm:"-" json:"stage,omitempty"`
+	ReasonCode        string `gorm:"-" json:"reason_code,omitempty"`
+	Revision          uint64 `gorm:"-" json:"revision,omitempty"`
+	NextPollMS        int64  `gorm:"-" json:"next_poll_ms,omitempty"`
+	run               *taskRun
 	ID                uint64          `gorm:"primaryKey" json:"-"`
 	TaskID            string          `gorm:"column:task_id" json:"id"`
 	OrgID             uint64          `gorm:"column:org_id" json:"-"`
@@ -108,11 +126,6 @@ type RoutedPicker interface {
 	PickRoutedChannel(ctx context.Context, key *identity.APIKey, model string, attempt int, exclude, failedSubs map[uint64]bool) (*relay.Channel, error)
 }
 
-// RoutedKeyVerifier optionally exposes cached API key verification on the wired Gate.
-type RoutedKeyVerifier interface {
-	VerifyAPIKey(ctx context.Context, rawKey string) (*identity.APIKey, error)
-}
-
 // Notifier：任务终态通知（§4.9 Notify）。task 包不依赖 notify 包（避免跨 bounded context），
 // 由 server 装配时注入 *notify.Dispatcher.Emit 的适配。nil = 不通知（best-effort，绝不影响结算）。
 type Notifier interface {
@@ -143,23 +156,28 @@ const (
 
 // Service：任务编排服务。M1 驻 core 进程，与 relay 同享 DB/Keyring。
 type Service struct {
-	DB             *gorm.DB
-	Keyring        *crypto.Keyring
-	Client         *http.Client
-	Log            *slog.Logger
+	MediaHosts          MediaHosts
+	Extensions          *relay.ExtensionStore
+	draining            atomic.Bool
+	PollLease           time.Duration
+	Dispatch            DispatchGate
+	DB                  *gorm.DB
+	Keyring             *crypto.Keyring
+	Client              *http.Client
+	Log                 *slog.Logger
 	Now                 func() time.Time
 	TaskTimeout         time.Duration        // 超过此时长未终态 → failed + 全退（陷阱 8：可配置，不硬编码）
 	CallbackBindTimeout time.Duration        // 未回填 upstream_task_id 任务专属超时（防资金久冻）
 	Gate                Gate                 // 准入（P0-1）：server 装配时注入 relay 实例；HandleCreate 缺装配即拒绝
-	Rec            *invocation.Recorder // 任务终态落 Invocation Store（请求日志可见视频消费）；nil=不记录
-	Notify         Notifier             // 终态通知（§4.9）；nil=不通知（best-effort，绝不影响结算）
-	Forward        *forward.Resolver    // 数据驱动转发规则解析器；nil=按默认 provider adaptor
-	AssetConverter  AssetConverter       // 前置火山素材转换回调（asset_convert / upstream_asset_convert）
-	CallbackSecret  []byte               // HMAC secret for vendor callback URL signing & safety_identifier derivation
-	CallbackClient  *http.Client         // Outbound client for client callback_url delivery; nil = SSRF-guarded default
-	PollConcurrency int                  // 并发轮询协程数（PostgreSQL 默认 16）
-	pollCursor      uint64               // 轮询游标（SQLite 兼容路径）：上次轮询到的最大 task id，回绕轮转。
-	wakeCh          chan struct{}        // 提交新任务即时唤醒信号，消除空转
+	Rec                 *invocation.Recorder // 任务终态落 Invocation Store（请求日志可见视频消费）；nil=不记录
+	Notify              Notifier             // 终态通知（§4.9）；nil=不通知（best-effort，绝不影响结算）
+	Forward             *forward.Resolver    // 数据驱动转发规则解析器；nil=按默认 provider adaptor
+	AssetConverter      AssetConverter       // 前置火山素材转换回调（asset_convert / upstream_asset_convert）
+	CallbackSecret      []byte               // HMAC secret for vendor callback URL signing & safety_identifier derivation
+	CallbackClient      *http.Client         // Outbound client for client callback_url delivery; nil = SSRF-guarded default
+	PollConcurrency     int                  // 并发轮询协程数（PostgreSQL 默认 16）
+	pollCursor          uint64               // 轮询游标（SQLite 兼容路径）：上次轮询到的最大 task id，回绕轮转。
+	wakeCh              chan struct{}        // 提交新任务即时唤醒信号，消除空转
 }
 
 // Wake 非阻塞通知后台轮询器有新任务到达。
@@ -194,10 +212,11 @@ func (s *Service) emitNotify(t *Task, event string) {
 
 func NewService(db *gorm.DB, kr *crypto.Keyring, log *slog.Logger) *Service {
 	return &Service{
-		DB:          db,
-		Keyring:     kr,
-		Client:      relay.NewUpstreamClient(2 * time.Minute),
-		Log:         log,
+		Extensions:          relay.NewExtensionStore(db),
+		DB:                  db,
+		Keyring:             kr,
+		Client:              relay.NewUpstreamClient(2 * time.Minute),
+		Log:                 log,
 		Now:                 time.Now,
 		TaskTimeout:         defaultTaskTimeout,
 		CallbackBindTimeout: defaultCallbackBindTimeout,
@@ -206,12 +225,23 @@ func NewService(db *gorm.DB, kr *crypto.Keyring, log *slog.Logger) *Service {
 }
 
 type SubmitInput struct {
-	OrgID     uint64
-	UserID    *uint64
-	APIKeyID  uint64
-	GroupName string
-	Model     string
-	Content   []any // 透传上游的 content 数组（薄透传，不做参数二次发明）
+	host           *hostProjection
+	resolvedModel  string
+	modelLimits    string
+	parts          []videoPart
+	parent         *Task
+	videoWire      string
+	versioned      bool
+	protocol       nativeProtocol
+	Action         string
+	ParentID       string
+	IdempotencyKey string
+	OrgID          uint64
+	UserID         *uint64
+	APIKeyID       uint64
+	GroupName      string
+	Model          string
+	Content        []any // 透传上游的 content 数组（薄透传，不做参数二次发明）
 	// Params：model/content 之外的顶层任务参数（Seedance 2.0：generate_audio/ratio/duration/
 	// watermark/resolution 等），原样透传上游。同时喂给 EstimateOutputTokens 做
 	// duration/resolution 感知的 hold 上界（§3.8 "按 duration、resolution 预扣"）。
@@ -230,6 +260,11 @@ type SubmitInput struct {
 	InboundPath string
 	// RequestBaseURL：当前请求推断出的可公网回源根地址，用于改写上游 callback_url。
 	RequestBaseURL string
+	// Only v2 can deliver encrypted, scoped task artifacts.
+	requireWorkflow bool
+	dashScopeNative bool
+	// Only the static MJ and Suno ingress sets this opt-in workflow version.
+	creativeVersion string
 }
 
 var (
@@ -239,8 +274,8 @@ var (
 	ErrTaskNotCancellable = errors.New("task: task cannot be cancelled in current state")
 )
 
-// UpstreamRejectedError：上游同步拒绝提交（400 参数类错误——参数透传后客户端自己的问题）。
-// handler 转 400 + 上游解释文本给客户端（与向客户端透传上游错误体同性质，非日志面）。
+// UpstreamRejectedError：已明确拒绝，含参数错误和明确未入队的 MJ 队列满。
+// 本地校验保留字段说明。上游确认拒绝后由 rejectSubmit 返回固定错误码，避免带出私有正文。
 type UpstreamRejectedError struct {
 	StatusCode int
 	Message    string
@@ -250,9 +285,32 @@ func (e *UpstreamRejectedError) Error() string {
 	return fmt.Sprintf("task: upstream rejected submit (%d): %s", e.StatusCode, e.Message)
 }
 
-// Submit：计费快照 → 并发闸 → hold → 上游提交 → 落任务行。
-// 上游提交失败 → release，不留任务行。
+// Submit claims a request before any asset, quota, hold or upstream side effect.
 func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
+	in.Model = strings.TrimSpace(in.Model)
+	in.Action = cmp.Or(strings.TrimSpace(in.Action), "generate")
+	if in.ParentID == "" {
+		in.ParentID = draftParentID(in)
+	}
+	policy, run, existing, claimErr := s.prepareClaim(ctx, in)
+	if claimErr != nil || existing != nil {
+		return existing, claimErr
+	}
+	in.versioned = run != nil
+	var legacyHash string
+	if run == nil {
+		var hashErr error
+		legacyHash, hashErr = submissionHash(in)
+		if hashErr != nil {
+			return nil, hashErr
+		}
+	}
+	attached := false
+	defer func() {
+		if !attached {
+			s.abandonReservation(run)
+		}
+	}()
 	// Seedance 样片转正片（draft_task_id）：强制钉回原任务渠道 + 配置 + 凭证并改写为上游 draft task ID。
 	var draftHasVideo bool
 	var derr error
@@ -294,10 +352,24 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if reqPath == "" {
 		reqPath = "/v1/video/generations"
 	}
-	routeKey := &identity.APIKey{ID: in.APIKeyID, OrgID: in.OrgID, GroupName: in.GroupName}
+	routeKey := &identity.APIKey{ID: in.APIKeyID, OrgID: in.OrgID, GroupName: in.GroupName, ModelLimits: in.modelLimits}
+	if authenticated, ok := ctx.Value(submitterKey{}).(*identity.APIKey); ok {
+		if authenticated.ID != in.APIKeyID || authenticated.OrgID != in.OrgID || !authenticated.AllowsModel(in.Model) {
+			return nil, errUnavailable
+		}
+		routeKey = authenticated
+	}
 	failedSubs := map[uint64]bool{}
 	var ch *relay.Channel
-	if in.PinChannelID != 0 {
+	var credID uint64
+	var credEnc, credential string
+	if rl, ok := s.routeAuthority(); ok && in.PinChannelID != 0 {
+		var err error
+		ch, err = rl.PinnedTarget(ctx, routeKey, in.Model, in.PinChannelID, in.PinChannelConfigID)
+		if err != nil {
+			return nil, errPinnedCredential
+		}
+	} else if in.PinChannelID != 0 {
 		// 渠道亲和（MJ change/modal 或 Seedance draft_task_id）：引用任务的上游 id 只在原网关存在，强制钉回。
 		var lerr error
 		ch, lerr = relay.LoadChannelForID(s.DB, in.PinChannelID)
@@ -306,29 +378,29 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		}
 		if in.PinChannelConfigID != 0 {
 			relay.HydrateChannelConfig(s.DB, ch, in.PinChannelConfigID)
+			if ch.SelectedConfigID != in.PinChannelConfigID {
+				return nil, errPinnedCredential
+			}
 		}
 	} else {
-		var err error
-		ch, err = s.pickTaskChannel(ctx, routeKey, in.Model, 0, nil, failedSubs)
+		picked, err := s.pickAvailableTaskChannel(ctx, routeKey, in.Model, 0, map[uint64]bool{}, failedSubs, s.nativeTaskFilter(ctx, policy, rawIn, reqPath))
 		if err != nil {
 			return nil, err
 		}
+		ch, credID, credEnc, credential = picked.channel, picked.credentialID, picked.encrypted, picked.credential
 	}
-	binding, bRule := s.resolveTaskBillingRuleForChannel(ctx, ch, in.Model)
-	var price *relay.ModelPrice
-	if bRule == nil {
-		var perr error
-		price, perr = relay.GetPrice(s.DB, in.Model)
-		if perr != nil {
-			return nil, perr
-		}
+	taskID := idgen.NewTaskLogID()
+	if run != nil {
+		taskID = run.TaskID
 	}
-	fwd := s.resolveTaskForwardForChannel(ctx, ch, in.Model, reqPath)
-	ad, err := adaptorForTask(ch.Provider, fwd)
+	selected := submitCandidate{channel: ch}
+	price, err := s.configureTaskRoute(ctx, policy, &rawIn, &selected, reqPath, taskID)
 	if err != nil {
 		return nil, err
 	}
-	taskID := idgen.NewTaskLogID()
+	ad, fwd := selected.adaptor, selected.forward
+	binding, bRule := selected.binding, selected.rule
+	image := in.dashScopeNative && relay.IsDashScopeImage(reqPath)
 	_, isVolc := ad.(volcengineTask)
 	effectiveSID := clientSID
 	autoSID := false
@@ -347,26 +419,22 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	}
 
 	// 选 key（0034 Multi-key）：若 draft_task_id 钉住了 CredentialID 则优先复用，保证同账号可查到样片。
-	var (
-		credID  uint64
-		credEnc string
-		credOK  bool
-	)
-	if in.PinCredentialID != 0 {
-		credEnc, credOK = relay.CredentialByID(s.DB, in.PinCredentialID)
-		if credOK {
-			credID = in.PinCredentialID
+	if in.PinChannelID != 0 {
+		var ok bool
+		credID, credEnc, ok = s.credentialForContinuation(ctx, ch, in.OrgID, in.PinCredentialID, in.Model)
+		if !ok {
+			return nil, errPinnedCredential
+		}
+		credential, err = s.openTaskCredential(ch, credID, credEnc)
+		if err != nil {
+			return nil, errPinnedCredential
 		}
 	}
-	if !credOK {
-		credID, credEnc, credOK = relay.SelectCredential(s.DB, ch)
-	}
-	if !credOK {
-		return nil, fmt.Errorf("task: channel has no usable credential")
-	}
-	credential, err := s.Keyring.Decrypt(credEnc)
-	if err != nil {
-		return nil, fmt.Errorf("task: channel credential: %w", err)
+
+	// 引用的上游任务号只在原账号有效。对实际选中并解密的凭证做最后一次匹配，
+	// 包括同 ID 换密钥或改网关的情况，避免在不匹配时上传素材或预扣。
+	if in.parent != nil && in.PinChannelID != 0 && !s.matchesTaskAccount(ctx, in.parent, ch, credID, credential) {
+		return nil, errPinnedCredential
 	}
 
 	// 若命中的是级联超分转发规则，先校验分辨率合法性与配额限制，分离「客户端目标参数（用于计费/展示）」
@@ -379,13 +447,21 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		if cerr != nil {
 			return nil, cerr
 		}
+		if run != nil {
+			if err := s.pinEnhancer(ctx, routeKey, cascadeState.Meta, policy, in.RequestBaseURL); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	// 若规则启用素材转换（asset_convert / upstream_asset_convert），在独立副本上将 HTTP 媒体 URL
 	// 转为 asset://<id>，绝不污染 rawIn，确保跨国内/国际故障转移时可基于原始 URL 重新转换。
 	convCache := make(map[assetConvertKey]assetConvertResult, 2)
-	currentConvertedIn, assetConvertDetail, acErr := s.convertAssetsForAttempt(ctx, attempt0Base, fwd, convCache)
+	currentConvertedIn, assetConvertDetail, acErr := s.convertAssetsForAttempt(assetContext(ctx, run, policy, ch, credential), attempt0Base, fwd, convCache)
 	if acErr != nil {
+		if s.unconfirmedAsset(run) {
+			return nil, errUnavailable
+		}
 		return nil, acErr
 	}
 
@@ -393,6 +469,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	// 同事务内重新计数 → hold + 插入 queued 任务行（即"占住槽位"，下一个 Submit 数得到它）。
 	// 消灭 count-then-act 竞态：N 个并发不会全部过闸。
 	estTokens := ad.EstimateOutputTokens(rawIn.Model, currentConvertedIn.Content, rawIn.Params)
+	if image {
+		estTokens = relay.DashScopeImageReservation(rawIn.RawBody, resolveTaskUpstreamModel(ch, binding, in.Model), estTokens)
+	}
 	if cascadeState != nil && cascadeState.ResMul > 0 {
 		estTokens = scaleTokensByMul(estTokens, cascadeState.ResMul)
 	}
@@ -400,12 +479,21 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if billingGroup == "auto" {
 		billingGroup = ""
 	}
-	ratio := relay.EffectiveRatioForGroup(s.DB, in.OrgID, billingGroup, in.Model)
+	ratio, pinnedRatio := ch.RouteGroupRatio(in.OrgID, billingGroup, in.Model)
+	if !pinnedRatio {
+		ratio = relay.EffectiveRatioForGroup(s.DB, in.OrgID, billingGroup, in.Model)
+	}
 	timeMult := pricing.ResolveTimeMultiplierAt(bRule, s.Now(), taskCSTZone)
 	features := extractTaskVideoFeatures(currentConvertedIn.Content, rawIn.Params, timeMult)
 	features.HasVideo = features.HasVideo || draftHasVideo
 	if cascadeState != nil && cascadeState.TargetResolution != "" {
 		features.Resolution = cascadeState.TargetResolution
+	}
+	if image {
+		features = relay.DashScopeImageFeatures(rawIn.RawBody, estTokens)
+		features.TimeMultiplier = &timeMult
+	} else if in.dashScopeNative {
+		dashScopeVideoFeatures(&features, rawIn.RawBody)
 	}
 	featuresJSON := encodeFeaturesSnapshot(features)
 
@@ -418,17 +506,35 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if bRule != nil {
 		bRulePID = bRule.PID
 		holdAmount = computeTaskRuleHold(binding, bRule, estTokens, ratio, features)
+	} else if image {
+		holdAmount = price.ImageUSD.Mul(decimal.NewFromInt(estTokens)).Mul(ratio)
+		featuresJSON = staticImageFeatures(features, price.ImageUSD)
 	} else {
 		holdAmount = price.ChatCost(0, 0, estTokens).Mul(ratio)
 		priceOutUSD = price.OutputUSDPer1M
 		pricePerCallUSD = price.PerCallUSD
 	}
-	// API Key 额度原子预留（P0-1，chat 的 P0-3 同款）：防并发提交超 key quota。
-	// 退还全覆盖：下方事务失败立即退；任务行落地后由 settle 终态按 hold_amount_usd 快照对账/退还。
-	if !identity.ReserveKeyQuota(s.DB, in.APIKeyID, holdAmount) {
-		return nil, ErrKeyQuotaExceeded
+	// 与余额、冻结、任务、Key 的 NUMERIC(20,8) 同口径。尤其是同步拒绝时
+	// 必须按实际预留的金额退还，不能沿用未舍入的内存值。
+	holdAmount = holdAmount.Round(8)
+	if in.creativeVersion != "" {
+		if !holdAmount.IsPositive() {
+			return nil, relay.ErrModelNotPriced
+		}
+		if bRule != nil {
+			actual, _ := computeTaskRuleActual(binding, bRule, estTokens, ratio, featuresJSON, timeMult, 0)
+			if bRule.BillingType != pricing.BillingTypeRequests || !actual.Round(8).IsPositive() || actual.Round(8).GreaterThan(holdAmount) {
+				return nil, relay.ErrModelNotPriced
+			}
+		}
 	}
 	modality := ModalityForProvider(ch.Provider)
+	if image {
+		modality = "image"
+	}
+	if in.creativeVersion == "mjproxy-v1" && in.Action == "video" {
+		modality = "video"
+	}
 	var cascadeMeta *cascadeTaskMeta
 	if cascadeState != nil {
 		cascadeMeta = cascadeState.Meta
@@ -440,11 +546,19 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 	if effectiveGroup == "" {
 		effectiveGroup = "default"
 	}
+	storedCallback := clientCB
+	if run != nil && clientCB != "" {
+		run.CallbackEnc, err = s.Keyring.Encrypt(clientCB)
+		if err != nil {
+			return nil, errUnavailable
+		}
+		storedCallback = ""
+	}
 	t := &Task{
 		TaskID: taskID,
 		OrgID:  in.OrgID, UserID: in.UserID, APIKeyID: in.APIKeyID,
 		Model: in.Model, UpstreamModel: resolveTaskUpstreamModel(ch, binding, in.Model),
-		Modality: modality, Action: "generate",
+		Modality: modality, Action: in.Action,
 		ChannelID: ch.ID, Provider: ch.Provider,
 		Status: StatusQueued, EstTokens: estTokens,
 		PriceOutUSDPer1M:  priceOutUSD,
@@ -455,13 +569,26 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		ForwardRuleEID:  fRuleEID,
 		BillingRulePID:  bRulePID,
 		FeaturesJSON:    featuresJSON,
-		RequestMetaJSON: encodeRequestMetaFullWithCallback(rawIn, cascadeMeta, clientCB, effectiveSID, autoSID),
+		RequestMetaJSON: encodeRequestMetaFullWithCallback(rawIn, cascadeMeta, storedCallback, effectiveSID, autoSID),
 		TimeMultiplier:  timeMult,
 		BillingDetail:   assetConvertDetail,
 		GroupName:       effectiveGroup,
 		ChannelConfigID: ch.SelectedConfigID,
 	}
-	if err := s.DB.Transaction(func(tx *gorm.DB) error {
+	if run == nil {
+		t.RequestMetaJSON, err = s.pinLegacyIdentity(t.RequestMetaJSON, legacyHash, policy, ch, credential)
+		if err != nil {
+			return nil, errUnavailable
+		}
+	}
+	if bRule != nil {
+		if err := s.pinTaskRule(t, binding, bRule); err != nil {
+			return nil, errUnavailable
+		}
+	}
+	t.attachRun(run)
+	t.owned = run != nil
+	if err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 锁渠道行（PostgreSQL/MySQL FOR UPDATE；SQLite 测试靠单连接串行）
 		lockTx := tx
 		if tx.Dialector.Name() != "sqlite" {
@@ -485,6 +612,22 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		if int(active) >= limit {
 			return ErrConcurrencyLimit
 		}
+		if run != nil {
+			if err := reserveCascadeSlot(tx, t, ch, fwd, cascadeMeta); err != nil {
+				return err
+			}
+		}
+		// 两代任务都先准备好计费快照，再按组织预留 Key。预留、冻结与创建任务同事务回滚。
+		// Use exactly the timestamp persisted on the task, even if the hold
+		// or task insert waits across a quota reset. PostgreSQL stores µs.
+		t.SubmittedAt = s.Now().UTC().Truncate(time.Microsecond)
+		reserved, err := identity.ReserveKeyQuotaForOrg(tx, in.OrgID, in.APIKeyID, holdAmount, t.SubmittedAt)
+		if err != nil {
+			return errUnavailable
+		}
+		if !reserved {
+			return ErrKeyQuotaExceeded
+		}
 		// 分片感知 hold：org 未分片(n≤1)时与 CreateHold 逐字一致（零回归），分片后按 TaskID 散列打散写热点。
 		h, _, err := ledger.CreateHoldSharded(tx, in.OrgID, ledger.AccountUserCredit, t.TaskID, ledger.HoldInput{
 			IdempotencyKey: "task:" + t.TaskID,
@@ -495,67 +638,51 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 			return err
 		}
 		t.HoldID = h.ID
-		return tx.Create(t).Error // 占住槽位
+		if err := tx.Create(t).Error; err != nil {
+			return err
+		}
+		return s.attachReservation(tx, t)
 	}); err != nil {
-		// 任务行未落地：这里是 key quota 预留退还的唯一同步出口（落地后统一由 settle 终态退/调）
-		_ = identity.AddKeyUsageSigned(s.DB, in.APIKeyID, holdAmount.Neg())
 		return nil, err
 	}
 
+	attached = true
 	// 上游提交（槽位已占）+ 换渠道故障转移（顶级审计修 2026-07 排名 1）：
-	// 可重试失败（构建失败/不可达/5xx 解析失败）→ 换下一渠道重试（hold/任务行不动，只改钉渠道）；
+	// 确认未受理（构建失败/拨号失败/渠道明确拒绝）→ 换下一渠道重试（hold/任务行不动，只改钉渠道）；
 	// 上游 400 参数拒绝 → 终止不换渠道（换渠道也 400，客户端自己的问题）；
 	// 候选耗尽 → release hold + 任务 failed（与旧单渠道行为一致的收尾语义）。
 	tried := map[uint64]bool{}
+	requireAssetPlan := run != nil && convertsMedia(fwd) && hasMediaInput(rawIn)
 	var lastErr error
 	for attempt := 0; attempt < maxSubmitAttempts; attempt++ {
 		if attempt > 0 {
-			if in.PinChannelID != 0 {
+			if in.PinChannelID != 0 || in.creativeVersion != "" || retryUnsupported(ad) || needsVideoCapability(in) {
 				break // 钉渠道（MJ 引用类动作）：换渠道无意义——目标网关不持有该任务
 			}
-			next, nextAd, nextFwd, nextCred, nextBRule, ok := s.nextSubmitCandidate(ctx, routeKey, in.Model, reqPath, attempt, tried, failedSubs, t, binding)
-			if !ok {
-				break // 无更多可用候选（或任务已被并发结算）
-			}
-			if nextBRule != nil {
-				bRule = nextBRule
-			}
-			candBaseIn := cloneSubmitInput(rawIn)
-			if nextFwd != nil && nextFwd.IsCascade {
-				var cerr error
-				_, candBaseIn, cerr = s.prepareCascadeSubmit(ctx, nextFwd, bRule, candBaseIn)
-				if cerr != nil {
-					relay.MarkAttemptFailed(next, tried, failedSubs)
-					lastErr = cerr
-					continue
+			next, err := s.nextSubmitCandidate(ctx, routeKey, reqPath, attempt, tried, failedSubs, t, rawIn, policy, requireAssetPlan)
+			if err != nil {
+				if !errors.Is(err, relay.ErrNoChannel) {
+					lastErr = err
 				}
+				break
 			}
-			candIn, candDetail, acErr := s.convertAssetsForAttempt(ctx, candBaseIn, nextFwd, convCache)
+			ch, ad, fwd, credential, credEnc, binding = next.channel, next.adaptor, next.forward, next.credential, next.encrypted, next.binding
+			effectiveSID = next.sid
+			if run != nil && convertsMedia(fwd) && hasMediaInput(rawIn) {
+				requireAssetPlan = true
+			}
+			candIn, candDetail, acErr := s.convertAssetsForAttempt(assetContext(ctx, t.run, policy, ch, credential), next.input, fwd, convCache)
 			if acErr != nil {
-				relay.MarkAttemptFailed(next, tried, failedSubs)
+				if s.unconfirmedAsset(t.run) {
+					t.terminalReason = "asset_confirmation_pending"
+					s.abortSubmit(t, t.terminalReason)
+					return nil, errUnavailable
+				}
+				relay.MarkAttemptFailed(ch, tried, failedSubs)
 				lastErr = acErr
 				continue
 			}
-			ch, ad, fwd, credential = next, nextAd, nextFwd, nextCred
-			currentConvertedIn = candIn
-			assetConvertDetail = candDetail
-			if effectiveSID == "" && len(s.CallbackSecret) > 0 {
-				if _, nextIsVolc := nextAd.(volcengineTask); nextIsVolc {
-					effectiveSID = DeriveSafetyIdentifier(s.CallbackSecret, in.OrgID, in.UserID, in.APIKeyID, t.TaskID)
-					autoSID = true
-					if currentConvertedIn.Params == nil {
-						currentConvertedIn.Params = make(map[string]any, 1)
-					}
-					currentConvertedIn.Params["safety_identifier"] = effectiveSID
-					if currentConvertedIn.RawBody != nil {
-						currentConvertedIn.RawBody["safety_identifier"] = effectiveSID
-					}
-					meta := parseTaskRequestMeta(t.RequestMetaJSON)
-					meta.SafetyIdentifier = effectiveSID
-					meta.SafetyIdentifierAuto = true
-					s.persistCascadeMeta(t, meta)
-				}
-			}
+			currentConvertedIn, assetConvertDetail = candIn, candDetail
 			// prev_err 只落合成摘要：*url.Error 会回显完整上游 URL，未来 adapter 若在
 			// query 携凭证即泄漏（红线 7，与 handlers 的 StreamResult 同款纪律）。
 			s.Log.Warn("task submit failover to another channel",
@@ -564,10 +691,15 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 		attemptIn := applyTaskUpstreamModel(ch, binding, currentConvertedIn)
 		_, attemptIsVolc := ad.(volcengineTask)
 		sysCB := ""
-		if clientCB != "" {
+		dispatchID := ""
+		if run != nil {
+			dispatchID = idgen.NewTaskLogID()
+		}
+		_, signedPolling := ad.(*extensionTask)
+		if clientCB != "" && !signedPolling {
 			attemptIn = cloneSubmitInput(attemptIn)
 			if len(s.CallbackSecret) > 0 && strings.TrimSpace(in.RequestBaseURL) != "" {
-				sysCB = BuildSystemCallbackURL(in.RequestBaseURL, t.TaskID, effectiveSID, s.CallbackSecret)
+				sysCB = s.callbackURL(in.RequestBaseURL, t, effectiveSID, dispatchID)
 			}
 			if attemptIn.Params != nil {
 				RewriteUpstreamCallbackURL(attemptIn.Params, sysCB)
@@ -577,7 +709,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 			}
 		} else if attemptIsVolc && len(s.CallbackSecret) > 0 && isPublicCallbackBaseURL(in.RequestBaseURL) {
 			attemptIn = cloneSubmitInput(attemptIn)
-			sysCB = BuildSystemCallbackURL(in.RequestBaseURL, t.TaskID, effectiveSID, s.CallbackSecret)
+			sysCB = s.callbackURL(in.RequestBaseURL, t, effectiveSID, dispatchID)
 			if attemptIn.Params == nil {
 				attemptIn.Params = make(map[string]any, 1)
 			}
@@ -587,86 +719,81 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*Task, error) {
 			}
 		}
 
+		ctx, err := s.authorizeVeo(ctx, ad, t.CredentialID, credential)
+		if err != nil {
+			lastErr = errUnavailable
+			break
+		}
 		upReq, err := buildTaskSubmitRequest(ctx, ad, ch, fwd, credential, attemptIn)
 		if err != nil {
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			lastErr = err
 			continue // 构建失败：换渠道（不同 provider 构建路径不同）
 		}
-		resp, err := s.Client.Do(upReq)
-		if err != nil {
-			if attemptIsVolc && sysCB != "" {
-				if amb, ambReason := isAmbiguousArkSubmitErr(err, nil); amb {
-					s.markAwaitingCallbackBind(t, ambReason)
-					s.Log.Warn("ark submit ambiguous; holding task for callback bind",
-						"task", t.TaskID, "channel", ch.ID, "reason", ambReason, "safety_identifier", effectiveSID)
-					return t, nil
-				}
+		if run != nil {
+			out, sendErr, canRetry := s.dispatchCreate(ctx, t, ch, ad, fwd, upReq, policy, t.CredentialID, credential, credEnc, assetConvertDetail, dispatchID, attempt)
+			if !canRetry {
+				return out, sendErr
 			}
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
-			lastErr = fmt.Errorf("task: upstream unreachable: %w", err)
-			continue // 网络不可达：换渠道
+			lastErr = sendErr
+			continue
 		}
-		upstreamID, err := ad.ParseSubmit(resp)
-		resp.Body.Close()
+		if err := s.validateDispatchCredential(ctx, ch, t.OrgID, t.CredentialID, t.Model, credEnc); err != nil {
+			lastErr = err
+			relay.MarkAttemptFailed(ch, tried, failedSubs)
+			continue
+		}
+		slot, err := s.acquireDispatch(ctx, ch, t, attempt, "media")
 		if err != nil {
-			var rej *UpstreamRejectedError
-			if errors.As(err, &rej) {
-				// 上游 400 参数拒绝：上游原文按 upstreamOrigin 纪律只进 fail_reason（org 隔离 API 数据），
-				// 日志/invocation 用合成摘要（红线 7）。确定性客户端错误，换渠道无意义。
-				s.settleFailure(t, "submit rejected: "+rej.Message, true)
-				return nil, err
+			lastErr = err
+			relay.MarkAttemptFailed(ch, tried, failedSubs)
+			continue
+		}
+		defer slot.Close()
+		if !s.canSend(slot.Context, ch, t) || slot.credential.Validate(slot.Context, s.DB, ch, t.OrgID, t.CredentialID, t.Model, credEnc) != nil {
+			slot.Close()
+			lastErr = errUnavailable
+			break
+		}
+		slot.sent = true
+		resp, err := s.createRequest(upReq.WithContext(slot.Context), ch, t, ad, credEnc, slot.credential)
+		if err != nil {
+			slot.outcome(nil, err)
+			slot.Close()
+			if !retryUnsupported(ad) && failedBeforeConnect(err) {
+				relay.MarkAttemptFailed(ch, tried, failedSubs)
+				lastErr = fmt.Errorf("task: upstream unreachable: %w", err)
+				continue
 			}
-			if attemptIsVolc && sysCB != "" {
-				if amb, ambReason := isAmbiguousArkSubmitErr(nil, err); amb {
-					s.markAwaitingCallbackBind(t, ambReason)
-					s.Log.Warn("ark submit ambiguous; holding task for callback bind",
-						"task", t.TaskID, "channel", ch.ID, "reason", ambReason, "safety_identifier", effectiveSID)
-					return t, nil
-				}
-			}
+			return s.unknownLegacyCreate(t, err, nil)
+		}
+		upstreamID, duplicate, err := parseCreateResponse(ad, resp)
+		resp.Body.Close()
+		slot.outcome(resp, err)
+		slot.Close()
+		if err == nil {
+			return s.finishLegacyCreate(t, upstreamID, assetConvertDetail, duplicate)
+		}
+		var rej *UpstreamRejectedError
+		if errors.As(err, &rej) {
+			return nil, s.rejectSubmit(t, upstreamID, rej)
+		}
+		if retryDeclined(resp, err) {
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			lastErr = err
-			continue // 5xx/意外响应体：换渠道
-		}
-		// 去重（对抗 review CONFIRMED：mjproxy code 21"任务已存在"返回旧任务 id，上游没起新生成）：
-		// 同 org+渠道+上游 id 已有非 failed 任务 → 本次是重复提交（客户端重试/重复点击），
-		// 释放本次 hold + 删本占位行 + 退 key quota，把已有任务返回给客户端——绝不对同一次生成收两次。
-		// 视频类厂商每次提交必发新 id，此查询恒空，零行为变化。
-		var dup Task
-		if err := s.DB.Where("org_id = ? AND channel_id = ? AND upstream_task_id = ? AND status <> ? AND id <> ?",
-			t.OrgID, ch.ID, upstreamID, StatusFailed, t.ID).First(&dup).Error; err == nil {
-			if derr := s.DB.Transaction(func(tx *gorm.DB) error {
-				if err := ledger.Release(tx, t.HoldID); err != nil {
-					return err
-				}
-				return tx.Delete(&Task{}, t.ID).Error
-			}); derr != nil {
-				s.Log.Error("task dedup release failed — manual reconcile needed", "task", t.TaskID, "err", derr)
-				// release 失败时保留原任务行走正常轮询（宁可重复计费告警人工对账，不丢资金记录）
-			} else {
-				_ = identity.AddKeyUsageSigned(s.DB, in.APIKeyID, holdAmount.Neg())
-				s.Log.Info("task dedup: upstream returned existing task, reusing",
-					"task", dup.TaskID, "upstream_id", upstreamID)
-				return &dup, nil
+			if ext, ok := ad.(*extensionTask); ok && ext.retryAfter > 0 {
+				lastErr = &taskThrottle{wait: ext.retryAfter}
 			}
+			continue
 		}
-		// 提交成功：回填上游 id 与胜出渠道对应的素材转换详情
-		if err := s.DB.Model(&Task{}).Where("id = ?", t.ID).
-			Updates(map[string]any{
-				"upstream_task_id": upstreamID,
-				"billing_detail":   clipReason(assetConvertDetail, 500),
-			}).Error; err != nil {
-			s.Log.Error("task upstream_task_id backfill failed (poller will not find it)",
-				"task", t.TaskID, "upstream_id", upstreamID, "err", err)
-		}
-		t.UpstreamTaskID = upstreamID
-		t.BillingDetail = assetConvertDetail
-		s.Wake()
-		return t, nil
+		return s.unknownLegacyCreate(t, nil, err)
 	}
 	if lastErr == nil {
 		lastErr = relay.ErrNoChannel
+	}
+	if _, limited := errors.AsType[*taskThrottle](lastErr); limited || errors.Is(lastErr, ErrConcurrencyLimit) || errors.Is(lastErr, errCreateWindow) {
+		t.terminalReason = "admission_limited"
 	}
 	s.abortSubmit(t, fmt.Sprintf("submit failed after %d channel(s): %s", len(tried), summarizeSubmitErr(lastErr)))
 	return nil, lastErr
@@ -698,6 +825,7 @@ func (s *Service) markAwaitingCallbackBind(t *Task, reason string) {
 }
 
 type assetConvertKey struct {
+	account   string
 	mode      string // "plugin" | "upstream"
 	ns        string
 	bindingID int64
@@ -760,7 +888,20 @@ func (s *Service) convertAssetsForAttempt(
 	cache map[assetConvertKey]assetConvertResult,
 ) (SubmitInput, string, error) {
 	workIn := cloneSubmitInput(baseIn)
-	if s.AssetConverter == nil || fwd == nil || (!fwd.AssetConvert && !fwd.UpstreamAssetConvert) {
+	// Durable claims already deduplicate the actual media. Cached entire
+	// request bodies can carry a different stage plan or provider dialect.
+	if baseIn.versioned {
+		cache = nil
+	}
+	if s.AssetConverter == nil || fwd == nil || !fwd.AssetConvert && !fwd.UpstreamAssetConvert {
+		if baseIn.versioned {
+			if fwd != nil && (fwd.AssetConvert || fwd.UpstreamAssetConvert) {
+				return SubmitInput{}, "", errUnavailable
+			}
+			if len(forward.AssetReferences(map[string]any{"body": baseIn.RawBody, "content": baseIn.Content, "params": baseIn.Params})) > 0 {
+				return SubmitInput{}, "", &AssetConvertError{Message: "asset access unavailable"}
+			}
+		}
 		return workIn, "", nil
 	}
 	var key assetConvertKey
@@ -769,6 +910,7 @@ func (s *Service) convertAssetsForAttempt(
 	} else {
 		key = assetConvertKey{mode: "plugin", ns: cmp.Or(strings.TrimSpace(fwd.AssetConvertNS), "asset_manager")}
 	}
+	key.account = ReservationForAssets(ctx).Namespace
 	if cache != nil {
 		if hit, ok := cache[key]; ok {
 			return cloneSubmitInput(hit.in), hit.detail, nil
@@ -824,9 +966,8 @@ func (s *Service) convertAssetsForAttempt(
 // maxSubmitAttempts：提交阶段最多尝试的渠道数（与 relay 主链路 1+2 重试预算对齐）。
 const maxSubmitAttempts = 3
 
-// summarizeSubmitErr：abortSubmit 的合成摘要（进日志/invocation，红线 7：不带上游原文/URL）。
-// 只对 *url.Error 类（会回显带凭证的上游 URL）折叠为语义摘要；DB/keyring 等我方内部错误
-// 原样保留（对抗 review：内部错误诊断信息不应被无差别伪标为 upstream rejected）。
+// Error summaries are bounded labels. SQL detail, adapter exceptions, and
+// credentials embedded in URLs must not enter diagnostics or failover logs.
 func summarizeSubmitErr(err error) string {
 	if err == nil {
 		return "upstream error"
@@ -841,7 +982,10 @@ func summarizeSubmitErr(err error) string {
 	if strings.Contains(err.Error(), "unreachable") {
 		return "upstream unreachable"
 	}
-	return err.Error() // 我方内部错误（DB/凭证/构建）：保留原文供运维诊断
+	if err.Error() == "database is locked" {
+		return "database is locked"
+	}
+	return "task submit failed"
 }
 
 // submitErrorIsClientFault：200-信封 provider 的业务失败是否属**客户端**问题（参数非法/内容审查）——
@@ -885,54 +1029,282 @@ func (s *Service) pickTaskChannel(
 	model string,
 	attempt int,
 	exclude, failedSubs map[uint64]bool,
+	eligible func(*relay.Channel) error,
 ) (*relay.Channel, error) {
 	if picker, ok := s.Gate.(RoutedPicker); ok {
-		return picker.PickRoutedChannel(ctx, key, model, attempt, exclude, failedSubs)
+		if rl, standard := picker.(*relay.Relay); standard {
+			return s.extensionStore().PickTaskChannel(ctx, rl, key, model, exclude, failedSubs, usesNativeTask, eligible)
+		}
+		ch, err := picker.PickRoutedChannel(ctx, key, model, attempt, exclude, failedSubs)
+		if err != nil || ch == nil {
+			if err == nil {
+				err = relay.ErrNoChannel
+			}
+			return nil, err
+		}
+		if rl, ok := s.routeAuthority(); ok {
+			return rl.PinnedTarget(ctx, key, model, ch.ID, ch.SelectedConfigID)
+		}
+		return ch, nil
 	}
-	return relay.PickRoutedChannelStandalone(ctx, s.DB, key, model, attempt, exclude, failedSubs)
+	return s.extensionStore().PickTaskChannel(ctx, nil, key, model, exclude, failedSubs, usesNativeTask, eligible)
 }
 
-// nextSubmitCandidate：故障转移候选——排除已试渠道/子渠道重新选路，动态重解该渠道的转发协议与上游模型，
-// 并把任务行改钉到新渠道（新渠道并发闸内重新过闸；满则跳过该候选继续找）。返回 ok=false 表示候选耗尽。
-func (s *Service) nextSubmitCandidate(
-	ctx context.Context,
-	routeKey *identity.APIKey,
-	model, reqPath string,
-	attempt int,
-	tried, failedSubs map[uint64]bool,
-	t *Task,
-	binding *pricing.ModelRuleBinding,
-) (*relay.Channel, Adaptor, *forward.ResolvedForward, string, *pricing.BillingRule, bool) {
+// configureTaskRoute applies the same constraints when qualifying a
+// built-in candidate and when binding the selected task. The caller owns
+// its input copy. Only the selected route can pin extension or parent state.
+func (s *Service) configureTaskRoute(ctx context.Context, policy mediaPolicy, in *SubmitInput, route *submitCandidate, reqPath, taskID string) (*relay.ModelPrice, error) {
+	ch := route.channel
+	if in.host != nil && (!in.versioned || policy.DisableArtifactAPI || !relay.AllowsVendor(ctx, ch.Provider) || relay.VendorFamily(ctx) != in.host.Vendor) {
+		return nil, errUnsupportedAction
+	}
+	binding, bRule := s.resolveTaskBillingRuleForChannel(ctx, ch, in.Model)
+	var price *relay.ModelPrice
+	if bRule == nil {
+		var perr error
+		price, perr = s.taskPrice(ctx, in.Model)
+		if perr != nil {
+			return nil, perr
+		}
+	}
+	fwd, routeErr := s.resolveTaskForwardForChannel(ctx, ch, in.Model, reqPath)
+	if routeErr != nil {
+		return nil, routeErr
+	}
+	ad, err := s.taskAdaptor(ctx, ch, fwd, in.OrgID, in.APIKeyID, in.Model, taskID, nil)
+	if err != nil {
+		return nil, err
+	}
+	if _, xai := ad.(xaiVideoTask); xai && (bRule != nil || price == nil || !price.PerCallUSD.IsPositive()) {
+		return nil, errUnsupportedAction
+	}
+	if in.host != nil && in.host.Vendor == "vertex-ai" && relay.IsVertexOmni(in.Model) {
+		if _, native := ad.(*nativeVeoTask); !native || fwd != nil || bRule != nil || price == nil || !price.PerCallUSD.IsPositive() {
+			return nil, errUnsupportedAction
+		}
+	}
+	image := in.dashScopeNative && relay.IsDashScopeImage(reqPath)
+	if usesDashScopeBilling(in.dashScopeNative, in.host) && !allowsDashScopeTaskPrice(image, bRule, price) {
+		return nil, relay.ErrModelNotPriced
+	}
+	if in.creativeVersion == "mjproxy-v1" {
+		if _, ok := ad.(midjourneyTask); !ok {
+			return nil, errUnsupportedAction
+		}
+		mj := midjourneyTask{mode: mjMode(in.InboundPath), native: true}
+		if in.Action == "upload-discord-images" {
+			items, _ := in.Params["base64Array"].([]any)
+			mj.uploads = len(items)
+			if mj.uploads == 0 || mj.uploads > 5 {
+				return nil, errUnsupportedAction
+			}
+		}
+		ad = mj
+	}
+	if in.creativeVersion != "" && bRule != nil && bRule.BillingType != pricing.BillingTypeRequests {
+		return nil, relay.ErrModelNotPriced
+	}
+	if in.creativeVersion != "" && fwd != nil {
+		// This ingress only accepts the built-in adapter's fixed operation,
+		// never an operator path, second stage or callback substitution.
+		return nil, errUnsupportedAction
+	}
+	upstream := resolveTaskUpstreamModel(ch, binding, in.Model)
+	if err := planNativeProtocol(in, ad, ch.Provider, upstream, policy); err != nil {
+		return nil, err
+	}
+	if err := s.prepareVideoAction(ctx, policy, in, ch, upstream, ad); err != nil {
+		return nil, err
+	}
+	if in.versioned {
+		if _, isVeo := ad.(veoTask); isVeo {
+			for _, fields := range []map[string]any{in.Params, in.RawBody} {
+				parameters, _ := fields["parameters"].(map[string]any)
+				for _, value := range []any{fields["sampleCount"], fields["n"], parameters["sampleCount"]} {
+					if value != nil {
+						if v, ok := anyFloat64(value); !ok || v != 1 {
+							return nil, &UpstreamRejectedError{400, "sampleCount: this route supports one sample"}
+						}
+					}
+				}
+			}
+		}
+	}
+	route.adaptor, route.forward = ad, fwd
+	route.binding, route.rule = binding, bRule
+	return price, nil
+}
+
+type submitCandidate struct {
+	channel                    *relay.Channel
+	adaptor                    Adaptor
+	forward                    *forward.ResolvedForward
+	binding                    *pricing.ModelRuleBinding
+	rule                       *pricing.BillingRule
+	credentialID               uint64
+	credential, encrypted, sid string
+	input                      SubmitInput
+	meta                       string
+	cascade                    *cascadeTaskMeta
+}
+
+// Select the account once, before a new job acquires resources or pins
+// an adapter. A paused slot is not a failed upstream attempt. Pinned parent
+// operations never enter this loop.
+func (s *Service) pickAvailableTaskChannel(ctx context.Context, key *identity.APIKey, model string, attempt int, tried, failedSubs map[uint64]bool, eligible func(*relay.Channel) error) (*submitCandidate, error) {
+	unavailable := false
 	for {
-		ch, err := s.pickTaskChannel(ctx, routeKey, model, attempt, tried, failedSubs)
+		ch, err := s.pickTaskChannel(ctx, key, model, attempt, tried, failedSubs, eligible)
 		if err != nil {
-			return nil, nil, nil, "", nil, false // 无更多渠道
+			if unavailable && errors.Is(err, relay.ErrNoChannel) {
+				return nil, errUnavailable
+			}
+			return nil, err
 		}
-		nextFwd := s.resolveTaskForwardForChannel(ctx, ch, model, reqPath)
-		ad, err := adaptorForTask(ch.Provider, nextFwd)
+		id, enc, ok := s.credentialForDispatch(ctx, ch, key.OrgID, 0, model)
+		if ok {
+			if plain, err := s.openTaskCredential(ch, id, enc); err == nil {
+				return &submitCandidate{channel: ch, credentialID: id, encrypted: enc, credential: plain}, nil
+			}
+		}
+		before := len(tried) + len(failedSubs)
+		relay.MarkAttemptFailed(ch, tried, failedSubs)
+		if len(tried)+len(failedSubs) == before || ctx.Err() != nil {
+			return nil, errUnavailable
+		}
+		unavailable = true
+	}
+}
+
+func convertsMedia(fwd *forward.ResolvedForward) bool {
+	return fwd != nil && (fwd.AssetConvert || fwd.UpstreamAssetConvert)
+}
+
+func hasMediaInput(in SubmitInput) bool {
+	for _, entry := range in.Content {
+		obj, _ := entry.(map[string]any)
+		if obj["type"] != "text" {
+			return true
+		}
+	}
+	return in.RawBody["FileInfos"] != nil || in.Params["files"] != nil || in.Params["links"] != nil
+}
+
+func (p mediaPolicy) allowsRawMedia(ch *relay.Channel) bool {
+	for _, allowed := range p.RawMediaInputs {
+		if allowed.ChannelID == ch.ID && allowed.ConfigID != nil && *allowed.ConfigID == ch.SelectedConfigID {
+			return true
+		}
+	}
+	return false
+}
+
+// Prepare the entire replacement route from the untouched request. A rejected
+// POST does not authorize converting a draft into a customer-visible result,
+// sending asset URLs to another account, or skipping the new capacity limit.
+func (s *Service) prepareReplacement(ctx context.Context, key *identity.APIKey, t *Task, next *submitCandidate, raw SubmitInput, policy mediaPolicy, requireAssetPlan bool) error {
+	ch, ad, fwd := next.channel, next.adaptor, next.forward
+	if t.dashScopeImage() && relay.DashScopeImageReservation(raw.RawBody, resolveTaskUpstreamModel(ch, next.binding, t.Model), t.EstTokens) > t.EstTokens {
+		return errUnsupportedAction
+	}
+	if requireAssetPlan && !convertsMedia(fwd) && !policy.allowsRawMedia(ch) {
+		return errUnsupportedAction
+	}
+	in := cloneSubmitInput(raw)
+	previous := parseTaskRequestMeta(t.RequestMetaJSON)
+	next.sid = previous.SafetyIdentifier
+	auto := previous.SafetyIdentifierAuto
+	_, isArk := ad.(volcengineTask)
+	if auto && !isArk {
+		delete(in.Params, "safety_identifier")
+		delete(in.RawBody, "safety_identifier")
+		next.sid, auto = "", false
+	}
+	upstream := resolveTaskUpstreamModel(ch, next.binding, t.Model)
+	if err := planNativeProtocol(&in, ad, ch.Provider, upstream, policy); err != nil {
+		return err
+	}
+	if in.host != nil {
+		if err := s.prepareVideoAction(ctx, policy, &in, ch, upstream, ad); err != nil {
+			return err
+		}
+	}
+	if next.sid == "" && isArk && len(s.CallbackSecret) > 0 {
+		next.sid = DeriveSafetyIdentifier(s.CallbackSecret, in.OrgID, in.UserID, in.APIKeyID, t.TaskID)
+		auto = true
+		if in.Params == nil {
+			in.Params = map[string]any{}
+		}
+		in.Params["safety_identifier"] = next.sid
+		if in.RawBody != nil {
+			in.RawBody["safety_identifier"] = next.sid
+		}
+	}
+	next.input = in
+	if fwd != nil && fwd.IsCascade {
+		plan, stage1, err := s.prepareCascadeSubmit(ctx, fwd, next.rule, in)
+		if err != nil {
+			return err
+		}
+		next.input, next.cascade = stage1, plan.Meta
+		if t.WorkflowVersion == 2 {
+			if err := s.pinEnhancer(ctx, key, next.cascade, policy, in.RequestBaseURL); err != nil {
+				return err
+			}
+		}
+	}
+	if in.host != nil && !next.matchesHostedReservation(t, raw, in) {
+		return errUnsupportedAction
+	}
+	next.meta = encodeRequestMetaFullWithCallback(in, next.cascade, previous.ClientCallbackURL, next.sid, auto)
+	if t.WorkflowVersion != 2 {
+		meta, err := s.pinLegacyIdentity(next.meta, previous.RequestHash, policy, ch, next.credential)
+		if err != nil {
+			return err
+		}
+		next.meta = meta
+	}
+	return nil
+}
+
+func (s *Service) nextSubmitCandidate(ctx context.Context, key *identity.APIKey, path string, attempt int, tried, failedSubs map[uint64]bool,
+	t *Task, raw SubmitInput, policy mediaPolicy, requireAssetPlan bool) (*submitCandidate, error) {
+	var lastErr error
+	for {
+		next, err := s.pickAvailableTaskChannel(ctx, key, t.Model, attempt, tried, failedSubs, s.nativeTaskFilter(ctx, policy, raw, path))
+		if err != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, err
+		}
+		ch := next.channel
+		rule, routeErr := s.resolveTaskForwardForChannel(ctx, ch, t.Model, path)
+		if routeErr != nil {
+			relay.MarkAttemptFailed(ch, tried, failedSubs)
+			lastErr = routeErr
+			continue
+		}
+		next.forward = rule
+		next.adaptor, err = s.taskAdaptor(ctx, ch, next.forward, t.OrgID, t.APIKeyID, t.Model, t.TaskID, nil)
 		if err != nil {
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			continue
 		}
-		credID, credEnc, credOK := relay.SelectCredential(s.DB, ch)
-		if !credOK {
+		next.binding, next.rule = s.resolveTaskBillingRuleForChannel(ctx, ch, t.Model)
+		if err = s.prepareReplacement(ctx, key, t, next, raw, policy, requireAssetPlan); err != nil {
+			lastErr = err
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
 			continue
 		}
-		credential, err := s.Keyring.Decrypt(credEnc)
-		if err != nil {
-			relay.MarkAttemptFailed(ch, tried, failedSubs)
-			continue
-		}
-		_, nextBRule := s.resolveTaskBillingRuleForChannel(ctx, ch, model)
-		switch s.repinTask(t, ch, credID, nextFwd, nextBRule, binding) {
+		switch s.repinTask(ctx, t, next) {
 		case repinOK:
-			return ch, ad, nextFwd, credential, nextBRule, true
+			return next, nil
 		case repinChannelFull:
+			lastErr = ErrConcurrencyLimit
 			relay.MarkAttemptFailed(ch, tried, failedSubs)
-			continue
-		default: // repinTaskGone：任务已被并发结算（如超时清扫）——停止重试
-			return nil, nil, nil, "", nil, false
+		default:
+			return nil, errUnavailable
 		}
 	}
 }
@@ -946,9 +1318,11 @@ const (
 )
 
 // repinTask：换渠道重试前把任务行改钉到新渠道。并发闸在**新渠道**上重新过闸（锁渠道行 +
-// 事务内重数，与 Submit 首次过闸同款纪律）；hold/额度预留不动（同模型同价，估算快照沿用）。
+// 事务内重数，与 Submit 首次过闸同款纪律）；沿用首次预留和冻结，结算按实际接单渠道的计费快照。
 // CAS 守卫 status=queued：任务若已被清扫器/并发轮询结算，绝不复活。
-func (s *Service) repinTask(t *Task, next *relay.Channel, credID uint64, nextFwd *forward.ResolvedForward, nextBRule *pricing.BillingRule, binding *pricing.ModelRuleBinding) repinResult {
+func (s *Service) repinTask(ctx context.Context, t *Task, candidate *submitCandidate) repinResult {
+	next, credID, nextFwd, nextBRule, binding := candidate.channel, candidate.credentialID, candidate.forward, candidate.rule, candidate.binding
+	var pinned *taskRun
 	res := repinTaskGone
 	fEID := ""
 	if nextFwd != nil {
@@ -961,9 +1335,27 @@ func (s *Service) repinTask(t *Task, next *relay.Channel, credID uint64, nextFwd
 		tm = pricing.ResolveTimeMultiplierAt(nextBRule, s.Now(), taskCSTZone)
 	}
 	var fallbackPrice *relay.ModelPrice
-	if nextBRule == nil && !t.PriceOutUSDPer1M.IsPositive() && !t.PricePerCallUSD.IsPositive() {
-		if p, perr := relay.GetPrice(s.DB, t.Model); perr == nil {
-			fallbackPrice = p
+	if nextBRule == nil && t.BillingRulePID != "" {
+		var err error
+		fallbackPrice, err = s.taskPrice(ctx, t.Model)
+		if err != nil || fallbackPrice == nil {
+			return repinTaskGone
+		}
+	}
+	// Only a confirmed rejection permits a new route. Replace its price
+	// quote, PID and task metadata in the same guarded transaction.
+	priced := *t
+	priced.RequestMetaJSON = candidate.meta
+	if nextBRule != nil || fallbackPrice != nil {
+		priced.BillingRulePID = bPID
+		if err := s.pinTaskRule(&priced, binding, nextBRule); err != nil {
+			return repinTaskGone
+		}
+		if t.usesDashScopeBilling() && !allowsDashScopeTaskPrice(t.dashScopeImage(), nextBRule, fallbackPrice) {
+			return repinTaskGone
+		}
+		if t.dashScopeImage() && !priced.repinImagePrice(fallbackPrice, binding, nextBRule, tm) {
+			return repinTaskGone
 		}
 	}
 	upModel := resolveTaskUpstreamModel(next, binding, t.Model)
@@ -982,7 +1374,7 @@ func (s *Service) repinTask(t *Task, next *relay.Channel, credID uint64, nextFwd
 		}
 		var active int64
 		if err := tx.Model(&Task{}).
-			Where("channel_id = ? AND status IN ?", next.ID, []string{StatusQueued, StatusRunning}).
+			Where("channel_id = ? AND status IN ? AND id<>?", next.ID, []string{StatusQueued, StatusRunning}, t.ID).
 			Count(&active).Error; err != nil {
 			return err
 		}
@@ -990,7 +1382,36 @@ func (s *Service) repinTask(t *Task, next *relay.Channel, credID uint64, nextFwd
 			res = repinChannelFull
 			return nil
 		}
+		if t.WorkflowVersion == 2 {
+			r, err := lockRun(tx, t, true)
+			if err != nil {
+				return err
+			}
+			if r.Phase != phaseReserved || t.UpstreamTaskID != "" || r.Stage != 1 {
+				return errStaleRun
+			}
+			if r.Attempt > 0 {
+				var step taskStep
+				if err := stepQuery(tx, r).Where("confirmation='rejected'").Take(&step).Error; err != nil {
+					return errStaleRun
+				}
+			}
+			copyTask := *t
+			copyTask.run = r
+			r.CascadeBucket = ""
+			if err := reserveCascadeSlot(tx, &copyTask, next, nextFwd, candidate.cascade); err != nil {
+				return err
+			}
+			if err := advanceRun(tx, r, phaseReserved, "", map[string]any{
+				"origin_provider": next.Provider, "cascade_bucket": r.CascadeBucket, "route_enc": "",
+			}); err != nil {
+				return err
+			}
+			pinned = r
+		}
 		updates := map[string]any{
+			"request_meta_json":   priced.RequestMetaJSON,
+			"features_json":       priced.FeaturesJSON,
 			"channel_id":          next.ID,
 			"provider":            next.Provider,
 			"credential_id":       credID,
@@ -1014,16 +1435,22 @@ func (s *Service) repinTask(t *Task, next *relay.Channel, credID uint64, nextFwd
 		if upd.Error != nil {
 			return upd.Error
 		}
-		if upd.RowsAffected == 1 {
-			res = repinOK
+		if upd.RowsAffected != 1 {
+			return errStaleRun
 		}
+		res = repinOK
 		return nil
 	})
+	if errors.Is(err, ErrConcurrencyLimit) {
+		return repinChannelFull
+	}
 	if err != nil {
-		s.Log.Error("task repin failed", "task", t.TaskID, "channel", next.ID, "err", err)
-		return repinChannelFull // 数据库错误：跳过该候选（不终止整个故障转移）
+		s.Log.Error("task repin unavailable", "task", t.TaskID, "channel", next.ID)
+		return repinTaskGone
 	}
 	if res == repinOK {
+		t.RequestMetaJSON, t.FeaturesJSON = priced.RequestMetaJSON, priced.FeaturesJSON
+		t.attachRun(pinned)
 		t.ChannelID, t.Provider, t.CredentialID = next.ID, next.Provider, credID
 		t.ChannelConfigID = next.SelectedConfigID
 		t.ForwardRuleEID = fEID
@@ -1051,18 +1478,27 @@ func (s *Service) abortSubmit(t *Task, reason string) {
 
 // Get：org 隔离读取（红线 5）。
 func (s *Service) Get(orgID uint64, taskID string) (*Task, error) {
-	t := &Task{}
-	if err := s.DB.Where("task_id = ? AND org_id = ?", taskID, orgID).First(t).Error; err != nil {
-		return nil, err
-	}
-	return t, nil
+	ctx := context.Background()
+	return readTaskSnapshot(ctx, s, func(view *Service) (*Task, error) {
+		return view.taskWithRun(ctx, view.DB.Where("task_id = ? AND org_id = ?", taskID, orgID))
+	})
 }
 
 // PollOnce：轮询一轮——超时清扫 + 未终态任务认领并并发查询上游转移，返回本轮观测到的活跃任务数。
 func (s *Service) PollOnce(ctx context.Context) int {
+	if s.draining.Load() || ctx.Err() != nil {
+		return 0
+	}
 	s.sweepTimedOut()
 
 	if s.DB != nil && s.DB.Dialector.Name() == "postgres" {
+		s.recoverLegacyBindings(ctx)
+		s.recoverDispatches(ctx)
+		s.sweepVersioned(ctx)
+		n := s.pollDue(ctx, "")
+		if s.draining.Load() || ctx.Err() != nil {
+			return n
+		}
 		const pgClaimBatch = 100
 		now := s.Now().UTC()
 		cooldownCutoff := now.Add(-2 * time.Second)
@@ -1070,7 +1506,7 @@ func (s *Service) PollOnce(ctx context.Context) int {
 		err := s.DB.WithContext(ctx).Raw(
 			`WITH claimed AS (
 				SELECT id FROM tasks
-				WHERE status IN (?, ?)
+				WHERE workflow_version=1 AND status IN (?, ?)
 				  AND upstream_task_id <> ''
 				  AND (poll_attempts = 0 OR updated_at <= ?)
 				ORDER BY updated_at ASC, id ASC
@@ -1086,11 +1522,11 @@ func (s *Service) PollOnce(ctx context.Context) int {
 			StatusQueued, StatusRunning, cooldownCutoff, pgClaimBatch, now,
 		).Scan(&tasks).Error
 		if err != nil {
-			s.Log.Error("task poll claim failed", "err", err)
-			return 0
+			s.Log.Error("task poll claim failed")
+			return n
 		}
 		if len(tasks) == 0 {
-			return 0
+			return n
 		}
 		conc := s.PollConcurrency
 		if conc <= 0 {
@@ -1106,14 +1542,14 @@ func (s *Service) PollOnce(ctx context.Context) int {
 			})
 		}
 		_ = g.Wait()
-		return len(tasks)
+		return n + len(tasks)
 	}
 
 	// SQLite / 非 PostgreSQL 路径：保持游标轮转，避免内存 SQLite 连接池竞态
 	var tasks []Task
 	if err := s.DB.Where("status IN ? AND id > ?", []string{StatusQueued, StatusRunning}, s.pollCursor).
 		Order("id").Limit(pollBatch).Find(&tasks).Error; err != nil {
-		s.Log.Error("task poll query failed", "err", err)
+		s.Log.Error("task poll query failed")
 		return 0
 	}
 	if len(tasks) < pollBatch {
@@ -1139,7 +1575,7 @@ func (s *Service) pollOne(ctx context.Context, t *Task) {
 	}
 	ch := &relay.Channel{}
 	if err := s.DB.First(ch, t.ChannelID).Error; err != nil {
-		s.Log.Error("task channel missing", "task", t.TaskID, "err", err)
+		s.Log.Error("task channel missing", "task", t.TaskID)
 		return
 	}
 	if t.ChannelConfigID != 0 {
@@ -1153,40 +1589,19 @@ func (s *Service) pollOne(ctx context.Context, t *Task) {
 		s.pollCascadeTask(ctx, t, ch, fwd, meta)
 		return
 	}
-	ad, err := adaptorForTask(t.Provider, fwd)
+	if !taskTargetMatches(t, ch) {
+		s.Log.Error("task target unavailable", "task", t.TaskID)
+		return
+	}
+	ch = ch.ForTaskContinuation(t.Model, t.UpstreamModel)
+	ad, err := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.Model, t.TaskID, t)
 	if err != nil {
 		s.Log.Error("task adaptor missing", "task", t.TaskID, "provider", t.Provider)
 		return
 	}
-	// 轮询固定用提交时选定的 key（0035，对抗 review）：多 key 渠道下提交/轮询 key 不一致会
-	// 让上游查不到任务。按 credential_id 取那把 key（即使后来被禁也用它查在途任务，不孤儿化）；
-	// credID=0（legacy 单 key）回退 channels.credential_enc。
-	credEnc, credOK := ch.CredentialEnc, ch.CredentialEnc != ""
-	if t.CredentialID != 0 {
-		credEnc, credOK = relay.CredentialByID(s.DB, t.CredentialID)
-	}
-	if !credOK {
-		s.Log.Error("task channel has no usable credential", "task", t.TaskID)
-		return
-	}
-	credential, err := s.Keyring.Decrypt(credEnc)
+	result, err := s.queryLegacy(ctx, t, ad, ch, fwd, t.CredentialID, t.Model, t.UpstreamTaskID)
 	if err != nil {
-		s.Log.Error("task channel credential", "task", t.TaskID, "err", err)
-		return
-	}
-	upReq, err := buildTaskQueryRequest(ctx, ad, ch, fwd, credential, t.UpstreamTaskID)
-	if err != nil {
-		return
-	}
-	resp, err := s.Client.Do(upReq)
-	if err != nil {
-		s.Log.Warn("task upstream query unreachable", "task", t.TaskID, "err", err)
-		return // 下轮重试
-	}
-	defer resp.Body.Close()
-	result, err := ad.ParseQuery(resp)
-	if err != nil {
-		s.Log.Warn("task upstream query parse failed", "task", t.TaskID, "err", err)
+		s.Log.Warn("task upstream query unavailable", "task", t.TaskID)
 		return
 	}
 
@@ -1210,9 +1625,9 @@ func (s *Service) pollOne(ctx context.Context, t *Task) {
 				_ = fetcher
 				result.ResultURL = "/v1/video/generations/" + t.TaskID + "/content"
 			case ResultFetcher:
-				url, ferr := fetcher.FetchResultURL(ctx, s.Client, ch, credential, result.ResultRef)
+				url, ferr := s.fetchArtifactURL(ctx, t, ch, fetcher, result.ResultRef)
 				if ferr != nil || url == "" {
-					s.Log.Warn("task result fetch not ready, will retry", "task", t.TaskID, "err", ferr)
+					s.Log.Warn("task result fetch not ready, will retry", "task", t.TaskID)
 					return
 				}
 				result.ResultURL = url
@@ -1230,11 +1645,7 @@ func (s *Service) pollOne(ctx context.Context, t *Task) {
 		}
 		s.settleSuccess(t, result)
 	case StatusCancelled:
-		reason := result.FailReason
-		if reason == "" {
-			reason = "cancelled upstream"
-		}
-		s.settleCancel(t, reason)
+		s.settleCancel(t, "cancelled upstream")
 	case StatusFailed:
 		s.settleFailure(t, result.FailReason, true) // FailReason 是上游原文（可能回显 prompt 片段）
 	}
@@ -1242,6 +1653,12 @@ func (s *Service) pollOne(ctx context.Context, t *Task) {
 
 // settleSuccess：CAS 终态转移 + 资金结算在同一事务（赢者结算，输者无操作）。
 func (s *Service) settleSuccess(t *Task, result QueryResult) {
+	s.settleSuccessWithMeta(t, t.RequestMetaJSON, result)
+}
+
+// A legacy cascade must not discard its private receipt before accounting
+// and the public result commit together.
+func (s *Service) settleSuccessWithMeta(t *Task, meta string, result QueryResult) {
 	// 计费快照，不读实时价。0048：快照含 PerCallUSD——按次模型（MJ）此前重建价缺该字段，
 	// Cost 走 token 路径算出 0（成功却收 0，资金 bug）。
 	price := &relay.ModelPrice{OutputUSDPer1M: t.PriceOutUSDPer1M, PerCallUSD: t.PricePerCallUSD}
@@ -1258,22 +1675,40 @@ func (s *Service) settleSuccess(t *Task, result QueryResult) {
 	unit := pricing.CurrencyUnit(s.DB)
 	usedFallbackToken := false
 	var fallbackTokens int64
-	if t.BillingRulePID != "" {
-		if b, bRule := s.resolveTaskBillingRuleForSettle(context.Background(), t.Model, t.BillingRulePID); bRule != nil {
+	b, bRule, quoteErr := s.settlementRule(t)
+	if quoteErr != nil {
+		s.deferInvalidQuote(t)
+		return
+	}
+	if t.dashScopeImage() {
+		actual, billingDetail, quoteErr = t.dashScopeImageCost(b, bRule, result.CompletionTokens, ratio)
+		if quoteErr != nil {
+			s.deferInvalidQuote(t)
+			return
+		}
+		if bRule != nil {
 			effDisc = ratio.Mul(b.EffectiveDiscount())
 			srcLabel = pricing.DiscountSourceLabel(b, ratio, decimal.NewFromInt(1))
-			billTokens := result.CompletionTokens
-			if billTokens <= 0 {
-				billTokens = t.EstTokens
-				usageSource = invocation.UsageSourceEstimated
-			}
-			actual, billingDetail = computeTaskRuleActual(b, bRule, billTokens, ratio, t.FeaturesJSON, t.TimeMultiplier)
-			if billingDetail != "" {
-				ledgerReason = billingDetail
-			}
 		}
-	}
-	if billingDetail == "" {
+		ledgerReason = billingDetail
+	} else if bRule != nil {
+		effDisc = ratio.Mul(b.EffectiveDiscount())
+		srcLabel = pricing.DiscountSourceLabel(b, ratio, decimal.NewFromInt(1))
+		billTokens := result.CompletionTokens
+		if billTokens <= 0 {
+			billTokens = t.EstTokens
+			usageSource = invocation.UsageSourceEstimated
+		}
+		var measuredSeconds float64
+		if bRule.BillingType == pricing.BillingTypeDuration && result.DurationSource == "provider" && result.Duration > 0 && t.usesDashScopeBilling() {
+			measuredSeconds = result.Duration
+			usageSource = invocation.UsageSourceUpstream
+		}
+		actual, billingDetail = computeTaskRuleActual(b, bRule, billTokens, ratio, t.FeaturesJSON, t.TimeMultiplier, measuredSeconds)
+		if billingDetail != "" {
+			ledgerReason = billingDetail
+		}
+	} else {
 		switch {
 		case price.PerCallUSD.IsPositive():
 			// 按次固定价：usage 与金额无关（MJ 等不报 token），无需"缺 usage"告警
@@ -1292,6 +1727,8 @@ func (s *Service) settleSuccess(t *Task, result QueryResult) {
 			s.Log.Warn("task usage missing from upstream, charged by estimate", "task", t.TaskID)
 		}
 	}
+	// 扣余额前先舍入，否则 PostgreSQL 对余额减法与流水分别舍入可能差一个最小单位。
+	actual = actual.Round(8)
 	// capture 永不超过 hold（预授权语义 + 资金红线①防护，对抗 review CONFIRMED）：
 	// A 类任务（kling/vidu）上游用量单位量纲无法先验封顶，若 EstimateOutputTokens 低估、真实
 	// usage 超出预冻结，结算超出部分由平台吸收（记 warn 供标定），绝不 overage 把用户余额打成负。
@@ -1307,9 +1744,16 @@ func (s *Service) settleSuccess(t *Task, result QueryResult) {
 		billingDetail = pricing.FormatBillingDetail(billingDetail, effDisc, srcLabel, t.HoldAmountUSD, actual, unit)
 	}
 	won := false
-	reqMetaJSON := mergeQueryResultMeta(t.RequestMetaJSON, result)
+	reqMetaJSON := mergeQueryResultMeta(meta, result)
 	var finishedAt time.Time
 	err := s.DB.Transaction(func(tx *gorm.DB) error {
+		r, guardErr := s.terminalGuard(tx, t)
+		if errors.Is(guardErr, errStaleRun) && result.uploadDispatchID != "" {
+			r, guardErr = lockCancelledUpload(tx, t)
+		}
+		if guardErr != nil {
+			return guardErr
+		}
 		now := s.Now()
 		finishedAt = now
 		updMap := map[string]any{
@@ -1332,22 +1776,27 @@ func (s *Service) settleSuccess(t *Task, result QueryResult) {
 			return nil // CAS 输了：另一个轮询已结算，本事务什么都不做（陷阱 1）
 		}
 		won = true
-		_, err := ledger.SettleHoldExact(tx, t.HoldID, actual, "task", t.TaskID, ledgerReason)
-		return err
+		if err := settleTaskHold(tx, t, StatusSucceeded, actual, ledgerReason); err != nil {
+			return err
+		}
+		return s.terminalTx(tx, t, r, StatusSucceeded, usageSource, result)
 	})
 	if err != nil {
-		s.Log.Error("TASK SETTLE FAILED — manual reconcile needed", "task", t.TaskID, "err", err)
+		t.transitionErr = err
+		if !errors.Is(err, errStaleRun) {
+			s.Log.Error("TASK SETTLE FAILED — manual reconcile needed", "task", t.TaskID)
+		}
 		return
 	}
 	if !won {
 		return
 	}
-	// key 额度对账到实收（chat capture 同款，best-effort）：0032 前旧行（快照=0）无预留、不调整。
-	if t.HoldAmountUSD.IsPositive() {
-		_ = identity.AddKeyUsageSigned(s.DB, t.APIKeyID, actual.Sub(t.HoldAmountUSD))
-	}
 	t.Status, t.CostUSD, t.BillingDetail = StatusSucceeded, actual, billingDetail
 	t.ResultURL, t.ActualTokens, t.RequestMetaJSON, t.FinishedAt = result.ResultURL, result.CompletionTokens, reqMetaJSON, &finishedAt
+	if t.WorkflowVersion == 2 {
+		s.Wake()
+		return
+	}
 	s.recordInvocation(t, invocation.StatusSuccess, http.StatusOK, result.CompletionTokens, actual, usageSource, "", result.RawUsage)
 	s.emitNotify(t, eventTaskCompleted) // 终态通知（§4.9）：CAS 赢者唯一 emit 点，天然不重
 	s.deliverClientCallback(t)
@@ -1358,34 +1807,72 @@ func (s *Service) settleFailure(t *Task, reason string, upstreamOrigin bool) {
 	if reason == "" {
 		reason = "upstream reported failure"
 	}
-	s.settleTerminalRelease(t, StatusFailed, reason, upstreamOrigin, http.StatusBadGateway)
+	s.settleTerminalRelease(t, StatusFailed, reason, upstreamOrigin, http.StatusBadGateway, QueryResult{})
 }
 
 func (s *Service) settleCancel(t *Task, reason string) {
 	if reason == "" {
 		reason = "cancelled"
 	}
-	s.settleTerminalRelease(t, StatusCancelled, reason, false, 499)
+	s.settleTerminalRelease(t, StatusCancelled, reason, false, 499, QueryResult{})
 }
 
-// settleTerminalRelease：failed/cancelled 共用 CAS 终态转移 + 全额退款。upstreamOrigin=true 表示 reason 是上游原文
-// （审核类失败 message 可能回显 prompt 片段）：完整 clipped 原文只落 tasks.fail_reason
-// （org 隔离、用户可见的 API 数据，与向客户端转发上游错误同性质）；invocation error_brief
-// 与 stdout 日志一律用合成摘要——上游可控文本不进操作日志/请求日志（红线 7，对抗 review）。
-func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, upstreamOrigin bool, invCode int) {
+// Public task views, native views and callbacks all read the same terminal
+// record. Preserve exact public categories only. A valid prefix may still be
+// followed by the original prompt, an account identifier or a signed URL.
+func publicTaskFailure(reason string) string {
+	switch reason {
+	case "task failed", "upstream video generation failed", "video filtered",
+		"content filtered by safety system", "content policy violation", "content policy",
+		"content_policy", "content_policy_violation", "content_filter", "safety_violation",
+		"invalid_input", "quota exceeded", "rate_limit_exceeded", "insufficient_quota",
+		"cascade stage2 failed: enhance gpu oom", "cascade stage2 failed: media enhance failed",
+		"DashScope task failed", "media enhance failed", "submit rejected: invalid_input",
+		"submit rejected: " + mjBadInput, "submit rejected: " + mjSensitiveWords, "submit rejected: " + mjQueueFull:
+		return reason
+	default:
+		return "upstream reported failure"
+	}
+}
+
+// settleTerminalRelease atomically records a failed/cancelled transition and
+// releases the reservation. Only the CAS winner emits completion records.
+func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, upstreamOrigin bool, invCode int, result QueryResult) {
+	if upstreamOrigin && remoteProvider(t.Provider) == "dashscope" && parseTaskRequestMeta(t.RequestMetaJSON).DashScopeNative {
+		// A DashScope failure may echo the account's task ID or a signed URL.
+		// Store only a public reason so other query and callback views are safe.
+		reason = "DashScope task failed"
+	} else if upstreamOrigin {
+		reason = publicTaskFailure(reason)
+	}
 	reason = clipReason(reason, 1024) // fail_reason VARCHAR(1024) 上限（0156；按字节截断比字符限制更保守）
-	brief := reason
-	if upstreamOrigin {
+	brief := "task failed"
+	if targetStatus == StatusCancelled {
+		brief = "task cancelled"
+	} else if upstreamOrigin {
 		brief = "upstream reported failure"
 	}
 	won := false
 	var finishedAt time.Time
 	err := s.DB.Transaction(func(tx *gorm.DB) error {
+		r, guardErr := s.terminalGuard(tx, t)
+		if guardErr != nil {
+			return guardErr
+		}
 		now := s.Now()
 		finishedAt = now
-		res := tx.Model(&Task{}).
-			Where("id = ? AND status IN ?", t.ID, []string{StatusQueued, StatusRunning}).
-			Updates(map[string]any{"status": targetStatus, "fail_reason": reason, "finished_at": now})
+		query := tx.Model(&Task{}).Where("id = ? AND status IN ?", t.ID, []string{StatusQueued, StatusRunning})
+		updates := map[string]any{"status": targetStatus, "fail_reason": reason, "finished_at": now}
+		if t.Provider == xaiProvider && result.VendorCostTicks > 0 {
+			updates["request_meta_json"] = mergeQueryResultMeta(t.RequestMetaJSON, result)
+		}
+		if t.terminalReason == submitRejected {
+			query = query.Where("upstream_task_id=''")
+			if r == nil {
+				query = query.Where("request_meta_json=?", t.RequestMetaJSON)
+			}
+		}
+		res := query.Updates(updates)
 		if res.Error != nil {
 			return res.Error
 		}
@@ -1393,25 +1880,32 @@ func (s *Service) settleTerminalRelease(t *Task, targetStatus, reason string, up
 			return nil // CAS 输了
 		}
 		won = true
-		return ledger.Release(tx, t.HoldID) // 失败/取消全退
+		if err := settleTaskHold(tx, t, targetStatus, decimal.Zero, ""); err != nil {
+			return err
+		}
+		return s.terminalTx(tx, t, r, targetStatus, "", result)
 	})
 	if err != nil {
-		s.Log.Error("TASK FAIL-RELEASE FAILED — funds stuck", "task", t.TaskID, "err", err)
+		t.transitionErr = err
+		if !errors.Is(err, errStaleRun) {
+			s.Log.Error("TASK FAIL-RELEASE FAILED — funds stuck", "task", t.TaskID)
+		}
 		return
 	}
 	if !won {
 		return
 	}
-	if t.HoldAmountUSD.IsPositive() {
-		_ = identity.AddKeyUsageSigned(s.DB, t.APIKeyID, t.HoldAmountUSD.Neg()) // 预留全退（与 ledger Release 同向）
-	}
 	t.Status = targetStatus
 	t.FailReason = reason
 	t.FinishedAt = &finishedAt
+	if t.WorkflowVersion == 2 {
+		s.Wake()
+		return
+	}
 	s.recordInvocation(t, invocation.StatusUpstreamError, invCode, 0, decimal.Zero, "", brief, nil)
 	s.emitNotify(t, eventTaskFailed) // 终态通知（§4.9）：CAS 赢者唯一 emit 点
 	s.deliverClientCallback(t)
-	s.Log.Warn("task ended without charge", "status", targetStatus, "task", t.TaskID, "reason", brief)
+	s.Log.Warn("task ended without charge", "status", targetStatus, "task", t.TaskID)
 }
 
 // recordInvocation：任务终态落 Invocation Store（视频消费进请求日志/用量口径，P0-1 配套）。
@@ -1431,13 +1925,7 @@ func (s *Service) recordInvocation(t *Task, status string, code int, tokens int6
 		"status":  t.Status,
 		"task_id": t.TaskID,
 	}
-	if t.ResultURL != "" {
-		respMap["result_url"] = t.ResultURL
-	}
-	if t.FailReason != "" {
-		respMap["error"] = t.FailReason
-	}
-	if cleaned := cloneNonEmptyJSONObject(rawUsage); len(cleaned) > 0 {
+	if cleaned := invocation.UsageCounts(rawUsage); len(cleaned) > 0 {
 		respMap["usage"] = cleaned
 	} else if tokens > 0 || t.Status == StatusSucceeded {
 		respMap["usage"] = map[string]any{
@@ -1534,21 +2022,43 @@ func (s *Service) sweepTimedOut() {
 	}
 	bindCutoff := now.Add(-bindTimeout)
 	var unbound []Task
-	if err := s.DB.Where("status IN ? AND upstream_task_id = '' AND submitted_at < ?",
-		[]string{StatusQueued, StatusRunning}, bindCutoff).Limit(100).Find(&unbound).Error; err == nil {
+	legacy := s.DB
+	deadline := "submitted_at < ?"
+	if s.DB.Dialector.Name() == "postgres" {
+		legacy = legacy.Where("workflow_version=1").Session(&gorm.Session{})
+	} else if s.DB.Dialector.Name() == "sqlite" {
+		// Old rows can retain a local offset, new reservations use UTC.
+		// SQLite compares timestamp text lexically. Include the boundary
+		// millisecond here and check the original precision below.
+		deadline = "julianday(submitted_at) <= julianday(?)"
+		legacy = legacy.Order("julianday(submitted_at), id").Session(&gorm.Session{})
+	}
+	// A rejected receipt needs no binding timeout. Filter by marker only
+	// among unbound legacy rows, then verify the decoded evidence before
+	// releasing a hold. A coincidental substring must not cause a refund.
+	if err := legacy.Where(`status IN ? AND upstream_task_id='' AND (`+deadline+` OR request_meta_json LIKE ?)`,
+		[]string{StatusQueued, StatusRunning}, bindCutoff, `%"rejected_submission_id"%`).Limit(100).Find(&unbound).Error; err == nil {
 		for i := range unbound {
-			s.settleFailure(&unbound[i], fmt.Sprintf("callback bind timeout (%s): upstream task id not received", bindTimeout), false)
+			t := &unbound[i]
+			if parseTaskRequestMeta(t.RequestMetaJSON).RejectedSubmissionID != nil {
+				t.terminalReason = submitRejected
+				s.settleFailure(t, submitRejected, false)
+			} else if t.SubmittedAt.Before(bindCutoff) {
+				s.settleFailure(t, fmt.Sprintf("callback bind timeout (%s): upstream task id not received", bindTimeout), false)
+			}
 		}
 	}
 
 	cutoff := now.Add(-s.TaskTimeout)
 	var tasks []Task
-	if err := s.DB.Where("status IN ? AND submitted_at < ?",
+	if err := legacy.Where("status IN ? AND "+deadline,
 		[]string{StatusQueued, StatusRunning}, cutoff).Limit(100).Find(&tasks).Error; err != nil {
 		return
 	}
 	for i := range tasks {
-		s.settleFailure(&tasks[i], fmt.Sprintf("task timeout (%s)", s.TaskTimeout), false)
+		if tasks[i].SubmittedAt.Before(cutoff) {
+			s.settleFailure(&tasks[i], fmt.Sprintf("task timeout (%s)", s.TaskTimeout), false)
+		}
 	}
 }
 
@@ -1594,6 +2104,10 @@ func (s *Service) SyncTask(ctx context.Context, orgID uint64, idOrTaskID string,
 	if err != nil {
 		return nil, err
 	}
+	if t.WorkflowVersion == 2 {
+		s.pollDue(ctx, t.TaskID)
+		return s.Get(t.OrgID, t.TaskID)
+	}
 	if (t.Status == StatusQueued || t.Status == StatusRunning) && t.UpstreamTaskID != "" && s.Keyring != nil {
 		s.pollOne(ctx, t)
 		reloaded := &Task{}
@@ -1606,12 +2120,42 @@ func (s *Service) SyncTask(ctx context.Context, orgID uint64, idOrTaskID string,
 
 // CancelTask 取消在途任务并原子触发 CAS 失败退款（ledger.Release + Key 配额回退）。
 func (s *Service) CancelTask(ctx context.Context, orgID uint64, idOrTaskID string, admin bool) (*Task, error) {
-	t, err := s.findScopedTask(ctx, orgID, idOrTaskID, admin)
+	t, err := readTaskSnapshot(ctx, s, func(view *Service) (*Task, error) {
+		t, err := view.findScopedTask(ctx, orgID, idOrTaskID, admin)
+		if err != nil {
+			return nil, err
+		}
+		if t.Status != StatusQueued && t.Status != StatusRunning {
+			return nil, ErrTaskNotCancellable
+		}
+		if t.WorkflowVersion == 2 {
+			if err := view.loadRun(ctx, t); err != nil {
+				return nil, err
+			}
+		}
+		return t, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if t.Status != StatusQueued && t.Status != StatusRunning {
+	if t.WorkflowVersion == 2 {
+		return s.cancelWorkflow(ctx, t)
+	}
+	// Native Veo has no cancellation receipt. The legacy queued state
+	// can already represent a dispatched operation, so a customer DELETE
+	// must not release its hold before the authoritative terminal result.
+	meta := parseTaskRequestMeta(t.RequestMetaJSON)
+	if version := nativeVeoVersion(t.Provider); !admin && version != "" && meta.AdapterVersion == version {
 		return nil, ErrTaskNotCancellable
+	}
+	if cm := meta.Cascade; cm != nil && !cm.SkipS2 {
+		active, err := s.markLegacyCascadeCancel(ctx, t)
+		if err != nil {
+			return nil, err
+		}
+		if active {
+			return t, nil
+		}
 	}
 	fwd := s.resolveTaskForwardByEID(ctx, t.ForwardRuleEID, t.Model)
 	cancelPath := ""
@@ -1623,17 +2167,36 @@ func (s *Service) CancelTask(ctx context.Context, orgID uint64, idOrTaskID strin
 	if cancelPath == "" && (t.Provider == "volcengine" || t.Provider == "ark") {
 		cancelPath = "/api/v3/contents/generations/tasks/${task_id}"
 	}
-	if !admin && t.Status == StatusRunning {
-		if cancelPath == "" {
-			return nil, ErrTaskNotCancellable
+	mustConfirm := !admin && t.Status == StatusRunning
+	if mustConfirm && cancelPath == "" {
+		return nil, ErrTaskNotCancellable
+	}
+	if mustConfirm || t.UpstreamTaskID != "" && s.Keyring != nil && cancelPath != "" {
+		err := s.sendUpstreamCancel(ctx, t, cancelPath, authType)
+		if errors.Is(err, errRemoteConflict) || errors.Is(err, errPinnedCredential) {
+			// Preserve pending on reload without overwriting a concurrent
+			// completion or a newer cascade stage.
+			meta := parseTaskRequestMeta(t.RequestMetaJSON)
+			meta.CancelPending = true
+			raw, encodeErr := json.Marshal(meta)
+			if encodeErr != nil {
+				return nil, encodeErr
+			}
+			if updateErr := s.DB.WithContext(ctx).Model(&Task{}).
+				Where("id=? AND org_id=? AND upstream_task_id=? AND request_meta_json=? AND status IN ?", t.ID, t.OrgID, t.UpstreamTaskID, t.RequestMetaJSON, []string{StatusQueued, StatusRunning}).
+				Update("request_meta_json", string(raw)).Error; updateErr != nil {
+				return nil, updateErr
+			}
+			return s.Get(t.OrgID, t.TaskID)
 		}
-		if err := s.sendUpstreamCancel(ctx, t, cancelPath, authType); err != nil {
+		if mustConfirm && err != nil {
 			return nil, err
 		}
-	} else if t.UpstreamTaskID != "" && s.Keyring != nil && cancelPath != "" {
-		_ = s.sendUpstreamCancel(ctx, t, cancelPath, authType)
 	}
 	s.settleCancel(t, "cancelled via console")
+	if t.transitionErr != nil && !errors.Is(t.transitionErr, errStaleRun) {
+		return nil, errUnavailable
+	}
 	reloaded := &Task{}
 	if err := s.DB.WithContext(ctx).First(reloaded, t.ID).Error; err == nil {
 		return reloaded, nil
@@ -1652,18 +2215,15 @@ func (s *Service) sendUpstreamCancel(ctx context.Context, t *Task, cancelPath, a
 	if t.ChannelConfigID != 0 {
 		relay.HydrateChannelConfig(s.DB.WithContext(ctx), ch, t.ChannelConfigID)
 	}
-	credEnc, credOK := ch.CredentialEnc, ch.CredentialEnc != ""
-	if t.CredentialID != 0 {
-		credEnc, credOK = relay.CredentialByID(s.DB, t.CredentialID)
+	if !taskTargetMatches(t, ch) || !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
+		return errPinnedCredential
 	}
-	if !credOK {
-		return ErrTaskNotCancellable
+	ch = ch.ForTaskContinuation(t.Model, t.UpstreamModel)
+	credID, credential, enc, err := s.taskCredential(ctx, t, ch)
+	if err != nil || s.validateDispatchCredential(ctx, ch, t.OrgID, credID, t.Model, enc) != nil {
+		return errPinnedCredential
 	}
-	credential, err := s.Keyring.Decrypt(credEnc)
-	if err != nil {
-		return err
-	}
-	expanded := forward.ExpandUpstreamPath(cancelPath, ch.UpstreamModel(t.Model), t.UpstreamTaskID)
+	expanded := forward.ExpandUpstreamPath(cancelPath, cmp.Or(t.UpstreamModel, ch.UpstreamModel(t.Model)), t.UpstreamTaskID)
 	parsedURL, err := forward.JoinUpstreamURL(ch.BaseURL, expanded)
 	if err != nil {
 		return err
@@ -1676,16 +2236,29 @@ func (s *Service) sendUpstreamCancel(ctx context.Context, t *Task, cancelPath, a
 		authType = forward.AuthBearer
 	}
 	forward.ApplyAuth(req, authType, credential)
-	resp, err := s.Client.Do(req)
+	slot, err := s.continuationSlot(ctx, t, ch, 0, credID, t.Model, enc)
+	if err != nil {
+		return err
+	}
+	defer slot.Close()
+	slot.sent = true
+	resp, err := s.Client.Do(req.WithContext(slot.Context))
+	slot.outcome(resp, err)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	slot.credential.Record(ctx, s.DB, ch, credID, t.Model, enc, resp)
 	if resp.StatusCode == http.StatusNotFound {
 		return nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("upstream cancel returned HTTP %d", resp.StatusCode)
 	}
-	return nil
+	_, err = cancellationReceipt(resp, t.UpstreamTaskID)
+	return err
 }
+
+// BeginDrain stops worker admissions. Already leased operations have a
+// separate cancellation budget and must retain their ability to commit.
+func (s *Service) BeginDrain() { s.draining.Store(true) }

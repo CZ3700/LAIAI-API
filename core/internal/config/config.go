@@ -13,36 +13,43 @@ import (
 	"strings"
 	"time"
 
+	"github.com/laiai/laiai-next/core/internal/admission"
 	"github.com/laiai/laiai-next/core/internal/crypto"
 )
 
 type Config struct {
-	DSN                     string          // LAIAI_DSN，必填
-	ListenAddr              string          // LAIAI_LISTEN_ADDR，默认 :8080
-	AuthSecret              []byte          // LAIAI_AUTH_SECRET，必填且 >= 32 字符（session token HMAC）
-	AdminToken              []byte          // LAIAI_ADMIN_TOKEN，可选；设置则须 >= 32 字符，未设置 admin API 整组禁用
-	Keyring                 *crypto.Keyring // LAIAI_DATA_KEYS + LAIAI_DATA_KEY_ACTIVE，可选；未设置则渠道管理/relay 禁用
-	RedisAddr               string          // LAIAI_REDIS_ADDR，可选（跨实例限流需要；空=退化进程内限流）
-	RedisPassword           string          // LAIAI_REDIS_PASSWORD，可选（compose 的 redis 启用 requirepass）
-	ReplicaDSNs             []string        // LAIAI_DSN_REPLICAS
-	DBMaxOpenConns           int           // LAIAI_DB_MAX_OPEN_CONNS，按角色默认 128(gateway/all) 或 32(admin/worker)
-	DBMaxIdleConns           int           // LAIAI_DB_MAX_IDLE_CONNS，按角色默认 64(gateway/all) 或 16(admin/worker)
-	Role                     string        // LAIAI_ROLE: all | gateway | admin | worker
-	StreamMaxDuration        time.Duration // LAIAI_STREAM_MAX_DURATION，默认 600s
-	UpstreamFirstByteTimeout time.Duration // LAIAI_UPSTREAM_FIRST_BYTE_TIMEOUT，默认 120s
-	StreamChunkIdleTimeout   time.Duration // LAIAI_STREAM_CHUNK_IDLE_TIMEOUT，默认 120s
-	MaxInflightRequests      int           // LAIAI_MAX_INFLIGHT_REQUESTS，0=不限
-	ChannelMaxConcurrent     int           // LAIAI_CHANNEL_MAX_CONCURRENT，0=不限
-	ShutdownGrace            time.Duration // LAIAI_SHUTDOWN_GRACE，0=默认 45s
-	GoMemLimit               int64         // LAIAI_GOMEMLIMIT（字节；支持 auto / 12GiB / 4096MiB），0=不设
-	GoGC                     int           // LAIAI_GOGC，设 GoMemLimit 时默认 200
+	DSN                      string               // LAIAI_DSN，必填
+	ListenAddr               string               // LAIAI_LISTEN_ADDR，默认 :8080
+	AuthSecret               []byte               // LAIAI_AUTH_SECRET，必填且 >= 32 字符（session token HMAC）
+	AdminToken               []byte               // LAIAI_ADMIN_TOKEN，可选；设置则须 >= 32 字符，未设置 admin API 整组禁用
+	Keyring                  *crypto.Keyring      // LAIAI_DATA_KEYS + LAIAI_DATA_KEY_ACTIVE，可选；未设置则渠道管理/relay 禁用
+	RedisAddr                string               // LAIAI_REDIS_ADDR，可选（跨实例限流需要；空=退化进程内限流）
+	RedisPassword            string               // LAIAI_REDIS_PASSWORD，可选（compose 的 redis 启用 requirepass）
+	ReplicaDSNs              []string             // LAIAI_DSN_REPLICAS
+	DBMaxOpenConns           int                  // LAIAI_DB_MAX_OPEN_CONNS，按角色默认 128(gateway/all) 或 32(admin/worker)
+	DBMaxIdleConns           int                  // LAIAI_DB_MAX_IDLE_CONNS，按角色默认 64(gateway/all) 或 16(admin/worker)
+	DBCompletionReserve      bool                 // LAIAI_DB_COMPLETION_RESERVE, one primary pool slot for completion writes.
+	Role                     string               // LAIAI_ROLE: all | gateway | admin | worker
+	StreamMaxDuration        time.Duration        // LAIAI_STREAM_MAX_DURATION，默认 600s
+	UpstreamFirstByteTimeout time.Duration        // LAIAI_UPSTREAM_FIRST_BYTE_TIMEOUT，默认 120s
+	StreamChunkIdleTimeout   time.Duration        // LAIAI_STREAM_CHUNK_IDLE_TIMEOUT，默认 120s
+	AdaptiveMode             string               // LAIAI_ADAPTIVE_MODE
+	Telemetry                string               // LAIAI_RELAY_TELEMETRY
+	Rates                    admission.RatePolicy // LAIAI_RATE_POLICY_JSON
+	Capacity                 admission.Policy     // LAIAI_ADMISSION_JSON
+	MaxInflightRequests      int                  // LAIAI_MAX_INFLIGHT_REQUESTS，0=不限
+	DispatchLimit            int                  // LAIAI_RELAY_MAX_DISPATCHES (1..3)
+	ChannelMaxConcurrent     int                  // LAIAI_CHANNEL_MAX_CONCURRENT，0=不限
+	ShutdownGrace            time.Duration        // LAIAI_SHUTDOWN_GRACE，0=默认 45s
+	GoMemLimit               int64                // LAIAI_GOMEMLIMIT（字节；支持 auto / 12GiB / 4096MiB），0=不设
+	GoGC                     int                  // LAIAI_GOGC，设 GoMemLimit 时默认 200
 	InvocationRetentionDays  int
 	TrustedProxies           []string
-	SMTPHost                string // LAIAI_SMTP_HOST
-	SMTPPort                int    // LAIAI_SMTP_PORT，默认 587
-	SMTPUsername            string // LAIAI_SMTP_USERNAME
-	SMTPPassword            string // LAIAI_SMTP_PASSWORD
-	SMTPFrom                string // LAIAI_SMTP_FROM，默认取 username
+	SMTPHost                 string // LAIAI_SMTP_HOST
+	SMTPPort                 int    // LAIAI_SMTP_PORT，默认 587
+	SMTPUsername             string // LAIAI_SMTP_USERNAME
+	SMTPPassword             string // LAIAI_SMTP_PASSWORD
+	SMTPFrom                 string // LAIAI_SMTP_FROM，默认取 username
 }
 
 // Load 读取并校验配置；任何关键项非法返回 error（调用方应直接退出）。
@@ -79,6 +86,16 @@ func Load() (*Config, error) {
 		return nil, perr
 	}
 	c.DBMaxIdleConns = min(c.DBMaxIdleConns, c.DBMaxOpenConns)
+	switch os.Getenv("LAIAI_DB_COMPLETION_RESERVE") {
+	case "", "0":
+	case "1":
+		c.DBCompletionReserve = c.ServesGateway()
+		if c.DBCompletionReserve && c.DBMaxOpenConns < 4 {
+			return nil, fmt.Errorf("LAIAI_DB_COMPLETION_RESERVE requires LAIAI_DB_MAX_OPEN_CONNS >= 4")
+		}
+	default:
+		return nil, fmt.Errorf("LAIAI_DB_COMPLETION_RESERVE must be 0 or 1")
+	}
 
 	if c.StreamMaxDuration, perr = getenvDuration("LAIAI_STREAM_MAX_DURATION", 600*time.Second, time.Second); perr != nil {
 		return nil, perr
@@ -89,8 +106,32 @@ func Load() (*Config, error) {
 	if c.StreamChunkIdleTimeout, perr = getenvDuration("LAIAI_STREAM_CHUNK_IDLE_TIMEOUT", 120*time.Second, time.Second); perr != nil {
 		return nil, perr
 	}
+	c.AdaptiveMode = getenvDefault("LAIAI_ADAPTIVE_MODE", "shadow")
+	switch c.AdaptiveMode {
+	case "off", "shadow", "active":
+	default:
+		return nil, fmt.Errorf("LAIAI_ADAPTIVE_MODE must be off, shadow or active")
+	}
+	c.Telemetry = getenvDefault("LAIAI_RELAY_TELEMETRY", "full")
+	switch c.Telemetry {
+	case "full", "private", "counters":
+	default:
+		return nil, fmt.Errorf("LAIAI_RELAY_TELEMETRY must be full, private or counters")
+	}
+	if c.Rates, perr = admission.ParseRates(os.Getenv("LAIAI_RATE_POLICY_JSON"), c.RedisAddr != ""); perr != nil {
+		return nil, fmt.Errorf("LAIAI_RATE_POLICY_JSON: %w", perr)
+	}
+	if c.Capacity, perr = admission.Parse(os.Getenv("LAIAI_ADMISSION_JSON"), c.RedisAddr != ""); perr != nil {
+		return nil, fmt.Errorf("LAIAI_ADMISSION_JSON: %w", perr)
+	}
 	if c.MaxInflightRequests, perr = getenvInt("LAIAI_MAX_INFLIGHT_REQUESTS", 0, 0); perr != nil {
 		return nil, perr
+	}
+	if c.DispatchLimit, perr = getenvInt("LAIAI_RELAY_MAX_DISPATCHES", 3, 1); perr != nil {
+		return nil, perr
+	}
+	if c.DispatchLimit > 3 {
+		return nil, fmt.Errorf("LAIAI_RELAY_MAX_DISPATCHES must be between 1 and 3")
 	}
 	if c.ChannelMaxConcurrent, perr = getenvInt("LAIAI_CHANNEL_MAX_CONCURRENT", 0, 0); perr != nil {
 		return nil, perr

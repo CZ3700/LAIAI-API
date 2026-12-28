@@ -9,9 +9,9 @@ import (
 	"maps"
 	"math"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/shopspring/decimal"
@@ -29,34 +29,30 @@ var standardOpenAIVoiceNames = map[string]bool{
 	"sage": true, "shimmer": true, "verse": true,
 }
 
-func truncateArkAudioRunes(s string, maxRunes int) string {
-	s = strings.TrimSpace(s)
-	if maxRunes <= 0 || s == "" {
-		return ""
-	}
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
-		return s
-	}
-	return string(runes[:maxRunes])
-}
-
-func normalizeVolcArkOutputFormat(raw string, defaultFmt string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "wav":
-		return "wav"
-	case "mp3":
-		return "mp3"
-	case "pcm":
-		return "pcm"
-	case "opus", "ogg_opus":
-		return "ogg_opus"
-	default:
-		if defaultFmt != "" {
-			return defaultFmt
+// Resolve every advertised output selector before converting aliases.
+// Defaults apply only when no format was requested.
+func volcAudioOutputFormat(m map[string]any, fallback string) (string, error) {
+	ac, _ := m["audio_config"].(map[string]any)
+	var selected string
+	for _, field := range []any{m["output_format"], m["response_format"], m["format"], ac["format"]} {
+		if field == nil {
+			continue
 		}
-		return "wav"
+		v, _ := field.(string)
+		format := strings.ToLower(strings.TrimSpace(v))
+		switch format {
+		case "wav", "mp3", "pcm", "ogg_opus":
+		case "opus":
+			format = "ogg_opus"
+		default:
+			return "", &relayInputError{message: "unsupported generation audio format"}
+		}
+		if selected != "" && selected != format {
+			return "", &relayInputError{message: "conflicting generation audio formats"}
+		}
+		selected = format
 	}
+	return cmp.Or(selected, fallback), nil
 }
 
 func normalizeVolcArkSampleRate(raw int, outFmt string) int {
@@ -93,35 +89,30 @@ func extractInboundAudioText(rawMap map[string]any) string {
 	if rawMap == nil {
 		return ""
 	}
-	if s := strFromMap(rawMap, "input", "text_prompt", "prompt"); s != "" {
+	if s := audioText(rawMap, "input", "text_prompt", "prompt"); s != "" {
 		return s
 	}
 	if rp, ok := rawMap["req_params"].(map[string]any); ok {
-		if s := strFromMap(rp, "text"); s != "" {
+		if s := audioText(rp, "text"); s != "" {
 			return s
 		}
 	}
-	if arr, ok := rawMap["content"].([]any); ok {
-		var sb strings.Builder
-		for _, item := range arr {
-			m, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			if strings.EqualFold(strFromMap(m, "type"), "text") {
-				if txt := strFromMap(m, "text"); txt != "" {
-					if sb.Len() > 0 {
-						sb.WriteByte('\n')
-					}
-					sb.WriteString(txt)
-				}
-			}
-		}
-		if sb.Len() > 0 {
-			return sb.String()
+	return speechContentText(rawMap)
+}
+
+// Adjacent native text parts carry no separator on the wire. Adding one
+// would reserve more characters than the adapter actually submits.
+func speechContentText(m map[string]any) string {
+	parts, _ := m["content"].([]any)
+	var text strings.Builder
+	for _, part := range parts {
+		item, _ := part.(map[string]any)
+		if strings.EqualFold(strFromMap(item, "type"), "text") {
+			s, _ := item["text"].(string)
+			text.WriteString(s)
 		}
 	}
-	return ""
+	return text.String()
 }
 
 func extractArkAudioPreHoldFeatures(rawMap map[string]any) pricing.ExtractedFeatures {
@@ -268,6 +259,10 @@ func buildVolcArkAudio15Body(rawMap map[string]any, upModel string, preferMP3 bo
 		defaultFmt = "mp3"
 	}
 
+	outFmt, formatErr := volcAudioOutputFormat(rawMap, defaultFmt)
+	if formatErr != nil {
+		return orig, defaultFmt, feat, 0, formatErr
+	}
 	if rawContent, ok := rawMap["content"].([]any); ok && len(rawContent) > 0 {
 		cloned := maps.Clone(rawMap)
 		cloned["model"] = upModel
@@ -284,11 +279,17 @@ func buildVolcArkAudio15Body(rawMap map[string]any, upModel string, preferMP3 bo
 			cm := maps.Clone(m)
 			tp := strings.ToLower(strFromMap(cm, "type"))
 			if tp == "text" {
-				if feat.Version == "dubbing" {
-					continue
+				txt, valid := cm["text"].(string)
+				if !valid {
+					return orig, defaultFmt, feat, 0, &relayInputError{message: "invalid text in content"}
 				}
-				txt := truncateArkAudioRunes(strFromMap(cm, "text"), volcArkAudioMaxPromptRunes)
-				chars += int64(len([]rune(txt)))
+				if feat.Version == "dubbing" && txt != "" {
+					return orig, defaultFmt, feat, 0, &relayInputError{message: "dubbing does not support text input"}
+				}
+				chars += int64(utf8.RuneCountInString(txt))
+				if chars > volcArkAudioMaxPromptRunes {
+					return orig, defaultFmt, feat, chars, audioLimitError(volcArkAudioMaxPromptRunes)
+				}
 				cm["text"] = txt
 			}
 			sanitizedContent = append(sanitizedContent, cm)
@@ -299,11 +300,6 @@ func buildVolcArkAudio15Body(rawMap map[string]any, upModel string, preferMP3 bo
 		if ac, ok := cloned["audio_config"].(map[string]any); ok {
 			audioCfg = maps.Clone(ac)
 		}
-		rawFmt := strFromMap(cloned, "output_format", "response_format", "format")
-		if rawFmt == "" && audioCfg != nil {
-			rawFmt = strFromMap(audioCfg, "format")
-		}
-		outFmt := normalizeVolcArkOutputFormat(rawFmt, defaultFmt)
 		cloned["output_format"] = outFmt
 		delete(cloned, "response_format")
 		delete(cloned, "format")
@@ -348,17 +344,21 @@ func buildVolcArkAudio15Body(rawMap map[string]any, upModel string, preferMP3 bo
 	}
 
 	// Translate OpenAI /v1/audio/speech or Seed-Audio 1.0 payload into 1.5 Ark content[] structure.
-	rawText := extractInboundAudioText(rawMap)
-	text := truncateArkAudioRunes(rawText, volcArkAudioMaxPromptRunes)
-	chars := int64(len([]rune(text)))
+	text := extractInboundAudioText(rawMap)
+	chars := int64(utf8.RuneCountInString(text))
+	if chars > volcArkAudioMaxPromptRunes {
+		return orig, defaultFmt, feat, chars, audioLimitError(volcArkAudioMaxPromptRunes)
+	}
 
 	content := make([]map[string]any, 0, 4)
 	audioRefs := 0
 	hasImgRef := false
 	hasVidRef := false
+	invalidRef := false
 	addAudioRef := func(u string) {
 		u = strings.TrimSpace(u)
 		if u == "" || audioRefs >= 6 {
+			invalidRef = true
 			return
 		}
 		content = append(content, map[string]any{
@@ -371,6 +371,7 @@ func buildVolcArkAudio15Body(rawMap map[string]any, upModel string, preferMP3 bo
 	addImageRef := func(u string) {
 		u = strings.TrimSpace(u)
 		if u == "" || hasImgRef {
+			invalidRef = true
 			return
 		}
 		content = append(content, map[string]any{
@@ -383,6 +384,7 @@ func buildVolcArkAudio15Body(rawMap map[string]any, upModel string, preferMP3 bo
 	addVideoRef := func(u, role string) {
 		u = strings.TrimSpace(u)
 		if u == "" || hasVidRef {
+			invalidRef = true
 			return
 		}
 		content = append(content, map[string]any{
@@ -407,10 +409,22 @@ func buildVolcArkAudio15Body(rawMap map[string]any, upModel string, preferMP3 bo
 		}
 	}
 
+	for _, key := range []string{"references", "audio_urls", "audio_references", "video_urls"} {
+		if _, valid := rawMap[key].([]any); rawMap[key] != nil && !valid {
+			invalidRef = true
+		}
+	}
 	if refs, ok := rawMap["references"].([]any); ok {
 		for _, item := range refs {
-			rm, ok := item.(map[string]any)
-			if !ok {
+			rm, _ := item.(map[string]any)
+			fields := 0
+			for _, k := range []string{"audio_url", "audio_data", "speaker", "image_url", "image_data"} {
+				if rm[k] != nil {
+					fields++
+				}
+			}
+			if fields != 1 || strFromMap(rm, "audio_url", "audio_data", "speaker", "image_url", "image_data") == "" {
+				invalidRef = true
 				continue
 			}
 			if au := strFromMap(rm, "audio_url"); au != "" {
@@ -451,21 +465,28 @@ func buildVolcArkAudio15Body(rawMap map[string]any, upModel string, preferMP3 bo
 		for _, item := range arr {
 			addVideoRef(extractURLStringFromItem(item), vidRole)
 		}
-	} else if vu := strFromMap(rawMap, "video_url"); vu != "" {
-		addVideoRef(vu, vidRole)
+	}
+	if rawMap["video_url"] != nil {
+		addVideoRef(extractURLStringFromItem(rawMap["video_url"]), vidRole)
+	}
+	if invalidRef {
+		return orig, defaultFmt, feat, chars, &relayInputError{message: "invalid or excessive generation references"}
 	}
 	if hasImgRef && (audioRefs > 0 || hasVidRef) {
-		return orig, defaultFmt, feat, chars, errors.New("seed-audio 1.5 does not allow mixing reference_image with audio or video references")
+		return orig, defaultFmt, feat, chars, &relayInputError{message: "seed-audio 1.5 does not allow mixing reference_image with audio or video references"}
 	}
 
-	if text != "" && vidRole != "dubbing_video" {
+	if text != "" && vidRole == "dubbing_video" {
+		return orig, defaultFmt, feat, chars, &relayInputError{message: "dubbing does not support text input"}
+	}
+	if text != "" {
 		content = append(content, map[string]any{
 			"type": "text",
 			"text": text,
 		})
 	}
 	if len(content) == 0 {
-		return orig, defaultFmt, feat, chars, errors.New("content or input text is required")
+		return orig, defaultFmt, feat, chars, &relayInputError{message: "content or input text is required"}
 	}
 
 	feat = pricing.ExtractedFeatures{
@@ -485,12 +506,6 @@ func buildVolcArkAudio15Body(rawMap map[string]any, upModel string, preferMP3 bo
 	}
 
 	inAC, _ := rawMap["audio_config"].(map[string]any)
-	rawFmt := strFromMap(rawMap, "output_format", "response_format", "format")
-	if rawFmt == "" && inAC != nil {
-		rawFmt = strFromMap(inAC, "format")
-	}
-	outFmt := normalizeVolcArkOutputFormat(rawFmt, defaultFmt)
-
 	inSR := numFromAny(rawMap["sample_rate"])
 	if inSR <= 0 && inAC != nil {
 		inSR = numFromAny(inAC["sample_rate"])
@@ -560,45 +575,62 @@ func buildVolcArkAudio15Body(rawMap map[string]any, upModel string, preferMP3 bo
 }
 
 // buildVolcAudio10Body keeps backward compatibility for Seed-Audio 1.0 (openspeech POST /api/v3/tts/create).
-func buildVolcAudio10Body(rawMap map[string]any, upModel string, orig []byte) ([]byte, string) {
-	if rawMap == nil {
-		return orig, "mp3"
+func buildVolcAudio10Body(rawMap map[string]any, upModel string, orig []byte) ([]byte, string, error) {
+	ac, _ := rawMap["audio_config"].(map[string]any)
+	native := strFromMap(rawMap, "text_prompt") != ""
+	if native && rawMap["output_format"] == nil && rawMap["response_format"] == nil && rawMap["format"] == nil {
+		// The 1.0 native audio_config already uses the upstream dialect.
+		out := maps.Clone(rawMap)
+		out["model"] = upModel
+		body, err := json.Marshal(out)
+		return body, cmp.Or(strFromMap(ac, "format"), "mp3"), err
 	}
-	if strFromMap(rawMap, "text_prompt") != "" {
-		cloned := maps.Clone(rawMap)
-		cloned["model"] = upModel
-		outFmt := "mp3"
-		if ac, ok := cloned["audio_config"].(map[string]any); ok {
-			if f := strFromMap(ac, "format"); f != "" {
-				outFmt = f
+	outFmt, err := volcAudioOutputFormat(rawMap, "mp3")
+	if err != nil {
+		return orig, "", err
+	}
+	var out map[string]any
+	config := maps.Clone(ac)
+	if config == nil {
+		config = make(map[string]any)
+	}
+	if native {
+		out = maps.Clone(rawMap)
+	} else {
+		out = map[string]any{"text_prompt": extractInboundAudioText(rawMap)}
+		parts, _ := rawMap["content"].([]any)
+		for _, part := range parts {
+			m, _ := part.(map[string]any)
+			if !strings.EqualFold(strFromMap(m, "type"), "text") {
+				return orig, "", &relayInputError{message: "unsupported generation content"}
 			}
 		}
-		if b, err := json.Marshal(cloned); err == nil {
-			return b, outFmt
+		for _, key := range []string{"references", "audio_urls", "audio_references", "video_url", "video_urls"} {
+			if rawMap[key] != nil {
+				return orig, "", &relayInputError{message: "unsupported generation references"}
+			}
 		}
-		return orig, outFmt
+		if config["sample_rate"] == nil {
+			sr := numFromAny(rawMap["sample_rate"])
+			if sr <= 0 {
+				sr = 44100
+			}
+			config["sample_rate"] = sr
+		}
+		for _, key := range []string{"speech_rate", "loudness_rate", "pitch_rate"} {
+			if config[key] == nil {
+				config[key] = 0
+			}
+		}
 	}
-	text := truncateArkAudioRunes(extractInboundAudioText(rawMap), 3000)
-	outFmt := normalizeVolcArkOutputFormat(strFromMap(rawMap, "response_format", "output_format", "format"), "mp3")
-	sr := numFromAny(rawMap["sample_rate"])
-	if sr <= 0 {
-		sr = 44100
-	}
-	out := map[string]any{
-		"model":       upModel,
-		"text_prompt": text,
-		"audio_config": map[string]any{
-			"format":        outFmt,
-			"sample_rate":   sr,
-			"speech_rate":   0,
-			"loudness_rate": 0,
-			"pitch_rate":    0,
-		},
-	}
-	if b, err := json.Marshal(out); err == nil {
-		return b, outFmt
-	}
-	return orig, outFmt
+	out["model"] = upModel
+	config["format"] = outFmt
+	out["audio_config"] = config
+	delete(out, "format")
+	delete(out, "output_format")
+	delete(out, "response_format")
+	b, err := json.Marshal(out)
+	return b, outFmt, err
 }
 
 // ParseVolcArkAudio15Response parses Volcengine Ark Seed-Audio 1.5 synchronous JSON responses and rounds duration_ms up to whole seconds.
@@ -661,13 +693,12 @@ func ParseVolcArkAudio15Response(raw []byte) (respID, firstAudioURL string, mult
 }
 
 func (r *Relay) downloadGeneratedAudio(ctx context.Context, audioURL string) ([]byte, string, error) {
-	u, err := url.Parse(strings.TrimSpace(audioURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	if !validMediaURL(audioURL) {
 		return nil, "", errors.New("invalid audio url")
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.String(), nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, audioURL, nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -676,13 +707,17 @@ func (r *Relay) downloadGeneratedAudio(ctx context.Context, audioURL string) ([]
 	if err != nil {
 		return nil, "", err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	body := wrapCompressedBody(resp)
+	defer body.Close()
+	if resp.StatusCode != http.StatusOK {
 		return nil, "", fmt.Errorf("download generated audio failed: HTTP %d", resp.StatusCode)
 	}
-	data, err := readResponseBody(wrapCompressedBody(resp), volcArkAudioDownloadLimit)
+	data, err := readResponseBody(body, volcArkAudioDownloadLimit)
 	if err != nil {
 		return nil, "", err
+	}
+	if len(data) == 0 {
+		return nil, "", errInvalidOutput
 	}
 	return data, strings.TrimSpace(resp.Header.Get("Content-Type")), nil
 }

@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"hash/crc32"
 	"io"
 	"strings"
 	"testing"
@@ -119,6 +120,7 @@ func TestBedrockPipeJSON(t *testing.T) {
 func TestBedrockStreamException(t *testing.T) {
 	c, rec := newSSECtx()
 	var stream bytes.Buffer
+	stream.Write(awsEventFrame("messageStart", []byte(`{"role":"assistant"}`)))
 	stream.Write(awsEventFrame("contentBlockDelta", []byte(`{"delta":{"text":"partial"}}`)))
 	stream.Write(awsExceptionFrame("throttlingException"))
 	_, _, err := bedrockAdapter{}.pipeSSE(c, &stream)
@@ -189,10 +191,10 @@ func awsExceptionFrame(exceptionType string) []byte {
 	var buf bytes.Buffer
 	_ = binary.Write(&buf, binary.BigEndian, uint32(totalLen))
 	_ = binary.Write(&buf, binary.BigEndian, uint32(len(headers)))
-	_ = binary.Write(&buf, binary.BigEndian, uint32(0))
+	_ = binary.Write(&buf, binary.BigEndian, crc32.ChecksumIEEE(buf.Bytes()))
 	buf.Write(headers)
 	buf.Write(payload)
-	_ = binary.Write(&buf, binary.BigEndian, uint32(0))
+	_ = binary.Write(&buf, binary.BigEndian, crc32.ChecksumIEEE(buf.Bytes()))
 	return buf.Bytes()
 }
 
@@ -208,6 +210,7 @@ func writeStrHeader(b *bytes.Buffer, name, val string) {
 func awsEventFrame(eventType string, payload []byte) []byte {
 	name := ":event-type"
 	var hdr bytes.Buffer
+	writeStrHeader(&hdr, ":message-type", "event")
 	hdr.WriteByte(byte(len(name)))
 	hdr.WriteString(name)
 	hdr.WriteByte(7) // string value type
@@ -219,9 +222,102 @@ func awsEventFrame(eventType string, payload []byte) []byte {
 	var buf bytes.Buffer
 	_ = binary.Write(&buf, binary.BigEndian, uint32(totalLen))
 	_ = binary.Write(&buf, binary.BigEndian, uint32(len(headers)))
-	_ = binary.Write(&buf, binary.BigEndian, uint32(0)) // prelude CRC (unchecked)
+	_ = binary.Write(&buf, binary.BigEndian, crc32.ChecksumIEEE(buf.Bytes()))
 	buf.Write(headers)
 	buf.Write(payload)
-	_ = binary.Write(&buf, binary.BigEndian, uint32(0)) // msg CRC (unchecked)
+	_ = binary.Write(&buf, binary.BigEndian, crc32.ChecksumIEEE(buf.Bytes()))
 	return buf.Bytes()
+}
+
+func TestP11BedrockTerminalIntegrity(t *testing.T) {
+	start := awsEventFrame("messageStart", []byte(`{"role":"assistant"}`))
+	delta := awsEventFrame("contentBlockDelta", []byte(`{"contentBlockIndex":0,"delta":{"text":"hi"}}`))
+	stop := awsEventFrame("contentBlockStop", []byte(`{"contentBlockIndex":0}`))
+	end := awsEventFrame("messageStop", []byte(`{"stopReason":"end_turn"}`))
+	usage := awsEventFrame("metadata", []byte(`{"usage":{"inputTokens":3,"outputTokens":1}}`))
+	corrupt := func(b []byte, i int) []byte { c := bytes.Clone(b); c[i] ^= 1; return c }
+	for k, frames := range map[string][][]byte{
+		"missing-stop":             {start, delta, stop},
+		"empty":                    {start, end},
+		"message-crc":              {start, delta, stop, corrupt(end, len(end)-1)},
+		"prelude-crc":              {corrupt(start, 8), delta, stop, end},
+		"truncated-metadata":       {start, delta, stop, end, usage[:len(usage)-1]},
+		"truncated-after-terminal": {start, delta, stop, end, usage, start[:6]},
+		"exception-after-terminal": {start, delta, stop, end, awsExceptionFrame("modelStreamErrorException")},
+		"duplicate-stop":           {start, delta, stop, end, end},
+		"bad-index":                {start, delta, awsEventFrame("contentBlockStop", []byte(`{"contentBlockIndex":2}`)), end},
+		"delta-after-stop":         {start, delta, stop, end, delta},
+		"before-start":             {delta, stop, end},
+		"invalid-json":             {start, awsEventFrame("contentBlockDelta", []byte(`{"delta":`)), stop, end},
+		"no-tool":                  {start, delta, stop, awsEventFrame("messageStop", []byte(`{"stopReason":"tool_use"}`))},
+		"negative":                 {start, delta, stop, end, awsEventFrame("metadata", []byte(`{"usage":{"inputTokens":-5,"outputTokens":1}}`))},
+		"partial-tool":             {start, awsEventFrame("contentBlockStart", []byte(`{"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"bad","name":"f"}}}`)), awsEventFrame("contentBlockDelta", []byte(`{"contentBlockIndex":0,"delta":{"toolUse":{"input":"{\"bad\":"}}}`)), stop, awsEventFrame("messageStop", []byte(`{"stopReason":"tool_use"}`))},
+	} {
+		t.Run(k, func(t *testing.T) {
+			c, rec := newSSECtx()
+			u, _, err := bedrockAdapter{}.pipeSSE(c, bytes.NewReader(bytes.Join(frames, nil)))
+			if err == nil || u.completed || strings.Contains(rec.Body.String(), "[DONE]") || strings.Contains(rec.Body.String(), `"finish_reason":"stop"`) {
+				t.Errorf("false success %v %s", err, rec.Body)
+			}
+		})
+	}
+	for i := 0; i < len(usage); i++ {
+		chunk := append(bytes.Join([][]byte{start, delta, stop, end}, nil), usage[:i]...)
+		c, rec := newSSECtx()
+		u, _, err := bedrockAdapter{}.pipeSSE(c, bytes.NewReader(chunk))
+		if i == 0 {
+			if err != nil || !u.completed || u.Present || !strings.Contains(rec.Body.String(), "[DONE]") {
+				t.Error("valid optional metadata path")
+			}
+		} else if err == nil || u.completed || strings.Contains(rec.Body.String(), "[DONE]") {
+			t.Fatalf("truncated frame accepted at byte %d", i)
+		}
+	}
+}
+
+func TestP11BedrockInvalidJSON(t *testing.T) {
+	for _, doc := range []string{`{"error":{"code":500}}`, `{"output":{"message":{"content":[{"text":"partial"}]}}}`, `{"output":{"message":{"content":[{"text":"not enough"}]}},"stopReason":"tool_use"}`, `{"stopReason":"end_turn","output":{"message":{"content":[{"toolUse":{"toolUseId":"x","name":"f","input":"bad"}}]}}}`, `{"stopReason":"end_turn","output":{"message":{"content":[{"text":"ok"}]}},"usage":{"inputTokens":-4,"outputTokens":1}}`, `not-json`} {
+		c, rec := newSSECtx()
+		u, _, err := bedrockAdapter{}.pipeJSON(c, strings.NewReader(doc))
+		if err == nil || u.completed || rec.Body.Len() > 0 {
+			t.Errorf("billable invalid JSON %q", doc)
+		}
+	}
+}
+
+func TestP11ConverseIndexedTools(t *testing.T) {
+	var raw bytes.Buffer
+	event := func(name, s string) { raw.Write(awsEventFrame(name, []byte(s))) }
+	event("messageStart", `{"role":"assistant"}`)
+	event("contentBlockStart", `{"contentBlockIndex":1,"start":{"toolUse":{"name":"beta","toolUseId":"second"}}}`)
+	event("contentBlockStart", `{"contentBlockIndex":0,"start":{"toolUse":{"name":"alpha","toolUseId":"first"}}}`)
+	event("contentBlockDelta", `{"contentBlockIndex":1,"delta":{"toolUse":{"input":"{\"value\":1}"}}}`)
+	event("contentBlockStop", `{"contentBlockIndex":1}`)
+	event("contentBlockDelta", `{"contentBlockIndex":0,"delta":{"toolUse":{"input":"{\"value\":0}"}}}`)
+	event("contentBlockStop", `{"contentBlockIndex":0}`)
+	event("messageStop", `{"stopReason":"tool_use"}`)
+	event("metadata", `{"usage":{"inputTokens":20,"outputTokens":7,"cacheReadInputTokens":12,"cacheWriteInputTokens":3,"totalTokens":42}}`)
+	c, w := newSSECtx()
+	u, _, err := bedrockAdapter{}.pipeSSE(c, &raw)
+	body := w.Body.String()
+	if err != nil || !u.completed || u.PromptTokens != 35 || u.Cached() != 12 || strings.Count(body, `"tool_calls":[`) != 2 || strings.Index(body, "first") >= strings.Index(body, "second") || strings.Count(body, "[DONE]") != 1 {
+		t.Fatalf("ordering/metadata: %v %s", err, body)
+	}
+}
+
+func TestP11BedrockChecksumBoundaries(t *testing.T) {
+	b := awsEventFrame("messageStop", []byte(`{"stopReason":"end_turn"}`))
+	for i := range b {
+		v := bytes.Clone(b)
+		v[i] ^= 1
+		hits := 0
+		if err := decodeAWSEventStream(t.Context(), bytes.NewReader(v), func(_ string, _ []byte) { hits++ }); err == nil || hits != 0 {
+			t.Fatalf("bit error accepted at %d", i)
+		}
+	}
+	large := awsEventFrame("contentBlockDelta", bytes.Repeat([]byte("a"), ordinaryEventBytes+1))
+	before := largeEventsInUse.Load()
+	if err := decodeAWSEventStream(t.Context(), bytes.NewReader(large[:len(large)-1]), func(_ string, _ []byte) { t.Error("partial accepted") }); err == nil || largeEventsInUse.Load() != before {
+		t.Fatal("large-frame slot leaked")
+	}
 }

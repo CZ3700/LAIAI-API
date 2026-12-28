@@ -358,11 +358,12 @@ func TestCascadeSuperResolutionLifecycleAndRefund(t *testing.T) {
 			mu.Unlock()
 			_, _ = w.Write([]byte(`{"task_id":"up-s2-` + string(rune('0'+n)) + `","status":"pending"}`))
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/tasks/up-s2-"):
+			taskID := strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/")
 			if s2FailMode.Load() {
-				_, _ = w.Write([]byte(`{"task_id":"up-s2","status":"failed","error":"enhance gpu oom"}`))
+				_, _ = w.Write([]byte(`{"task_id":"` + taskID + `","status":"failed","error":"enhance gpu oom"}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"task_id":"up-s2","status":"success","result":{"video_url":"https://public.cdn.example.com/enhanced_1080p.mp4","resolution":"1920x1080"}}`))
+			_, _ = w.Write([]byte(`{"task_id":"` + taskID + `","status":"success","result":{"video_url":"https://public.cdn.example.com/enhanced_1080p.mp4","resolution":"1920x1080"}}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}

@@ -85,3 +85,49 @@ func TestCredentialFingerprint(t *testing.T) {
 		t.Fatal("fingerprint collision on different keys")
 	}
 }
+
+func TestR03TargetIdentity(t *testing.T) {
+	base := &Channel{ID: 1, Provider: "openai", BaseURL: "https://parent.test/v1", CredentialEnc: "parent-enc", Credentials: []ChannelCredential{cred(7, 1, 1)}, Models: "m"}
+	base.compile()
+	base.compiled.plainCred = "parent"
+	cand := &routedCandidate{ch: base, groupName: "default"}
+	for _, s := range []ChannelSubTargetMeta{
+		{ConfigID: 7, ProviderType: "claude", BaseURL: "https://child.test/v1"},
+		{ConfigID: 8, ProviderType: "gemini", BaseURL: base.BaseURL},
+		{ConfigID: 9, ProviderType: "openai", BaseURL: "https://alternative.test/v1"},
+		{ConfigID: 10, ProviderType: "openai", BaseURL: base.BaseURL},
+	} {
+		got := hydrateSubTarget(base, s, cand)
+		if got != nil {
+			t.Errorf("child %d inherited without permission", s.ConfigID)
+		}
+	}
+	own := hydrateSubTarget(base, ChannelSubTargetMeta{ConfigID: 6, ProviderType: "anthropic", BaseURL: "https://child.test", APIKeyEnc: "child-enc"}, cand)
+	if own == nil || own.CredentialEnc != "child-enc" || own.compiled == nil || own.compiled.plainCred != "" || len(own.Credentials) > 0 || own.Provider != "anthropic" {
+		t.Fatal("parent credential retained by child")
+	}
+	if base.compiled.plainCred != "parent" || base.CredentialEnc != "parent-enc" || base.Provider != "openai" {
+		t.Fatal("shared snapshot was changed")
+	}
+}
+
+func TestR03ExplicitInheritance(t *testing.T) {
+	base := &Channel{ID: 1, Provider: "openai", BaseURL: "https://same.test/account-a", CredentialEnc: "parent-enc", Models: "m", ConfigJSON: `{"inherit_credential_config_ids":[13]}`}
+	base.compile()
+	base.compiled.plainCred = "parent"
+	cand := &routedCandidate{ch: base}
+	sub := ChannelSubTargetMeta{ConfigID: 13, ProviderType: "openai", BaseURL: base.BaseURL}
+	c := hydrateSubTarget(base, sub, cand)
+	if c == nil || !c.inheritedCredential || c.credentialVersion == "" || c.CredentialEnc != "parent-enc" || c.compiled.plainCred != "parent" {
+		t.Fatal("invalid inherited scope or version")
+	}
+	sub.BaseURL = "https://same.test/account-b"
+	if hydrateSubTarget(base, sub, cand) != nil {
+		t.Error("inherited across tenant paths")
+	}
+	sub.BaseURL = base.BaseURL
+	sub.ProviderType = "gemini"
+	if hydrateSubTarget(base, sub, cand) != nil {
+		t.Error("inherited across providers")
+	}
+}

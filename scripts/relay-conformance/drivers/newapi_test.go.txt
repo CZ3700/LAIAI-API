@@ -1,0 +1,68 @@
+package router
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/stretchr/testify/require"
+)
+
+func TestG2Channels(t *testing.T) {
+	g2Probe(t, "observed", func(t *testing.T, cases []g2Channel, origin string) (string, string, func()) {
+		h := newRelayHarness(t)
+		if cases[0].cloud() {
+			client, err := service.GetHttpClientWithProxySettings("", dto.ChannelSettings{})
+			require.NoError(t, err)
+			g2CloudLoopback(t, client, origin)
+		}
+		rates := map[string]float64{}
+		for _, p := range cases {
+			key := g2Credential + p.Model
+			if p.ID == 33 {
+				key += "|us-east-1"
+			}
+			row := h.newChannel(p.ID, key)
+			base := origin + p.Reference
+			if p.cloud() {
+				base = p.Reference
+			}
+			row.Name = p.Model
+			row.Models = p.Model
+			row.BaseURL = &base
+			switch p.ID {
+			case 49:
+				row.Other = g2CozeBot
+			case 41:
+				row.Other = "global"
+				row.OtherSettings = `{"vertex_key_type":"api_key","vertex_api_version":"v1"}`
+			case 3:
+				row.Other = "2024-08-01-preview"
+			case 4:
+				if !p.ollama() {
+					row.OtherSettings = `{"ollama_openai_chat":true}`
+				}
+			case 39:
+				row.Other = "g2local"
+			case 58:
+				route := g2Value{"incoming_path": "/v1/chat/completions", "upstream_path": p.Override, "converter": "none",
+					"auth": g2Value{"type": "header", "name": "Authorization", "value": "Bearer {api_key}"}}
+				cfg, err := json.Marshal(g2Value{"advanced_custom": g2Value{"advanced_routes": []g2Value{route}}})
+				require.NoError(t, err)
+				row.OtherSettings = string(cfg)
+			}
+			require.NoError(t, row.Insert())
+			rates[p.Model] = 1
+			// Priced but absent on all channels: exercise routing, not missing rate.
+			rates[p.Model+"-unrouted"] = 1
+		}
+		body, err := json.Marshal(rates)
+		require.NoError(t, err)
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(string(body)))
+		model.InitChannelCache()
+		return h.gateway.URL, relayTestToken, func() { h.waitIdle(t) }
+	})
+}

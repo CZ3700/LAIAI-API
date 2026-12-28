@@ -28,6 +28,10 @@ type RelayMode string
 
 const (
 	ModeChat                RelayMode = "chat"
+	ModeResponses           RelayMode = "responses"
+	ModeResponsesCompact    RelayMode = "responses.compact"
+	ModeResponsesWS         RelayMode = "responses.ws"
+	ModeArkResponses        RelayMode = "ark.responses"
 	ModeEmbeddings          RelayMode = "embeddings"
 	ModeRerank              RelayMode = "rerank"
 	ModeImagesGenerations   RelayMode = "images_generations"
@@ -82,7 +86,9 @@ type upstreamSpec struct {
 
 // applyAuth：按 spec 设置鉴权头。
 func (s upstreamSpec) applyAuth(req *http.Request, credential string) {
-	req.Header.Set(s.AuthHeader, s.AuthPrefix+credential)
+	if credential != "" {
+		req.Header.Set(s.AuthHeader, s.AuthPrefix+credential)
+	}
 }
 
 // modeUnsupportedErr：家族不支持该模态时的哨兵错误（不变量⑤：handler 等值判断，逐字保留）。
@@ -118,15 +124,33 @@ func modeUpstreamSpec(ch *Channel, mode RelayMode, upModel string) (upstreamSpec
 // chat adapter 直接以自身家族调用（openaiAdapter 恒传 "openai"——它也是未知 provider 与
 // ConverterNone 的兜底 adapter，URL 形态由 adapter 身份决定，不回查渠道 provider）。
 func formatModeSpec(format string, ch *Channel, mode RelayMode, upModel string) (upstreamSpec, error) {
+	if CloudKeyProvider(ch.Provider) || LegacyTextConverter(ch.Converter) {
+		return upstreamSpec{}, modeUnsupportedErr(mode)
+	}
 	base := strings.TrimRight(ch.BaseURL, "/")
+	switch mode {
+	case ModeResponses, ModeResponsesCompact, ModeResponsesWS, ModeArkResponses:
+		if mode == ModeArkResponses && format != "volcengine" || mode != ModeArkResponses && format != "openai" && format != "openai-responses" {
+			return upstreamSpec{}, modeUnsupportedErr(mode)
+		}
+		path := "/responses"
+		if mode == ModeResponsesCompact {
+			path += "/compact"
+		}
+		return upstreamSpec{URL: base + path, AuthHeader: "Authorization", AuthPrefix: "Bearer "}, nil
+	}
 	switch format {
 	case "anthropic", "gemini":
 		// chat 由各自 adapter 原生转换（不经本表）；非 chat 无 OpenAI 兼容端点。
 		return upstreamSpec{}, modeUnsupportedErr(mode)
 	case "azure":
 		if seg, ok := azureModePaths[mode]; ok {
+			endpoint, err := ch.cloudTarget().azureEndpoint(base, upModel, seg)
+			if err != nil {
+				return upstreamSpec{}, err
+			}
 			return upstreamSpec{
-				URL:        base + "/openai/deployments/" + upModel + "/" + seg + "?api-version=" + AzureAPIVersion,
+				URL:        endpoint,
 				AuthHeader: "api-key",
 			}, nil
 		}

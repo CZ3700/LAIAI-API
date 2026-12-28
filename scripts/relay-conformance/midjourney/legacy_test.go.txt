@@ -1,0 +1,23 @@
+package server
+
+import (
+	"net/http/httptest"
+	"testing"
+)
+
+func mjHarness(t *testing.T, origin string) mjGateway {
+	s, db := setupRelayServer(t)
+	setupMJEnv(t, s, db, origin)
+	result := db.Exec("UPDATE channels SET max_concurrent_tasks=32 WHERE provider='midjourney'")
+	if result.Error != nil || result.RowsAffected != 1 {
+		t.Fatal("missing test channel")
+	}
+	owner, first := seedUserWithCredit(t, s, "mj-owner@example.test", "500")
+	peer, second := seedUserWithCredit(t, s, "mj-peer@example.test", "500")
+	if first == second {
+		t.Fatal("missing second organization")
+	}
+	g := httptest.NewServer(s.engine)
+	t.Cleanup(g.Close)
+	return mjGateway{g.URL, owner, peer, "gw-secret", func(*testing.T) {}}
+}

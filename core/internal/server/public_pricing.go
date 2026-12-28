@@ -201,48 +201,53 @@ func (s *Server) listPricedModels(c *gin.Context) {
 		reject(http.StatusUnauthorized, "invalid api key")
 		return
 	}
-	var prices []relay.ModelPrice
-	if err := s.readOnly().WithContext(ctx).Find(&prices).Error; err != nil {
-		reject(503, "model catalog unavailable")
+	if !key.AllowsIP(c.ClientIP()) {
+		reject(http.StatusForbidden, "ip not allowed")
 		return
 	}
-	priced := make(map[string]bool, len(prices))
-	for _, p := range prices {
-		priced[p.Model] = true
-	}
-	displayNames := make(map[string]string)
-	var bindings []pricing.ModelRuleBinding
-	if err := s.readOnly().WithContext(ctx).Where("is_active = 1").Find(&bindings).Error; err == nil {
-		for _, b := range bindings {
-			priced[b.Model] = true
-			if strings.TrimSpace(b.DisplayName) != "" {
-				displayNames[b.Model] = strings.TrimSpace(b.DisplayName)
-			}
-		}
-	}
-
 	type modelEntry struct {
 		ID      string
 		OwnedBy string
 	}
-	entries := make([]modelEntry, 0, len(priced))
-	seen := map[string]bool{}
+	var entries []modelEntry
+	displayNames := make(map[string]string)
 	if s.relay != nil {
-		visible, verr := s.relay.VisibleModelsForKey(key)
-		if verr != nil {
+		models, err := s.relay.PricedModelsForKey(ctx, key)
+		if err != nil {
 			reject(503, "model catalog unavailable")
 			return
 		}
-		for m, provider := range visible {
-			if seen[m] || !priced[m] || !key.AllowsModel(m) {
-				continue
+		entries = make([]modelEntry, 0, len(models))
+		for name, item := range models {
+			entries = append(entries, modelEntry{ID: name, OwnedBy: item.Provider})
+			if item.DisplayName != "" {
+				displayNames[name] = item.DisplayName
 			}
-			seen[m] = true
-			entries = append(entries, modelEntry{ID: m, OwnedBy: provider})
 		}
 	} else {
+		seen := map[string]bool{}
+		var prices []relay.ModelPrice
+		if err := s.db.WithContext(ctx).Find(&prices).Error; err != nil {
+			reject(503, "model catalog unavailable")
+			return
+		}
+		priced := make(map[string]bool, len(prices))
+		for _, p := range prices {
+			priced[p.Model] = true
+		}
+
+		var bindings []pricing.ModelRuleBinding
+		if err := s.db.WithContext(ctx).Where("is_active = 1").Find(&bindings).Error; err == nil {
+			for _, b := range bindings {
+				priced[b.Model] = true
+				if strings.TrimSpace(b.DisplayName) != "" {
+					displayNames[b.Model] = strings.TrimSpace(b.DisplayName)
+				}
+			}
+		}
+
 		var channels []relay.Channel
-		if err := s.readOnly().WithContext(ctx).
+		if err := s.db.WithContext(ctx).
 			Select("id,provider,models,model_mapping,status,owner_org_id").
 			Where("status = 1 AND (owner_org_id = 0 OR owner_org_id = ?)", key.OrgID).
 			Order("id").Find(&channels).Error; err != nil {
@@ -264,27 +269,30 @@ func (s *Server) listPricedModels(c *gin.Context) {
 		return cmp.Compare(a.ID, b.ID)
 	})
 
-	isGeminiFormat := strings.HasPrefix(c.Request.URL.Path, "/v1beta/") ||
-		c.GetHeader("x-goog-api-key") != "" ||
-		(c.GetHeader("Authorization") == "" && c.Query("key") != "")
-	if isGeminiFormat {
-		models := make([]gin.H, 0, len(entries))
-		for _, item := range entries {
-			models = append(models, gin.H{
-				"name":                       "models/" + item.ID,
-				"baseModelId":                item.ID,
-				"displayName":                cmp.Or(displayNames[item.ID], item.ID),
-				"description":                item.OwnedBy + " model",
-				"supportedGenerationMethods": []string{"generateContent", "streamGenerateContent"},
-			})
-		}
-		c.JSON(http.StatusOK, gin.H{"models": models})
-		return
-	}
-
+	gemini := !strings.HasPrefix(c.Request.URL.Path, "/v1beta/openai/") && (strings.HasPrefix(c.Request.URL.Path, "/v1beta/") || c.GetHeader("x-goog-api-key") != "" || (c.GetHeader("Authorization") == "" && c.Query("key") != ""))
+	id := c.Param("id")
 	data := make([]gin.H, 0, len(entries))
 	for _, item := range entries {
-		data = append(data, gin.H{"id": item.ID, "object": "model", "created": 1719441600, "owned_by": item.OwnedBy})
+		if id != "" && item.ID != id {
+			continue
+		}
+		entry := gin.H{"id": item.ID, "object": "model", "created": 1719441600, "owned_by": item.OwnedBy}
+		if gemini {
+			entry = gin.H{"name": "models/" + item.ID, "baseModelId": item.ID, "displayName": cmp.Or(displayNames[item.ID], item.ID), "description": item.OwnedBy + " model", "supportedGenerationMethods": []string{"generateContent", "streamGenerateContent"}}
+		}
+		if id != "" {
+			c.JSON(http.StatusOK, entry)
+			return
+		}
+		data = append(data, entry)
+	}
+	if id != "" {
+		reject(http.StatusNotFound, "model not found")
+		return
+	}
+	if gemini {
+		c.JSON(http.StatusOK, gin.H{"models": data})
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{"object": "list", "data": data})
 }

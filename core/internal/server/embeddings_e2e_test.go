@@ -44,9 +44,14 @@ func TestEmbeddingsBillingFlow(t *testing.T) {
 	var gotPath, gotAuth string
 	var gotBody map[string]any
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath, gotAuth = r.URL.Path, r.Header.Get("Authorization")
-		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		var request map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&request)
 		w.Header().Set("Content-Type", "application/json")
+		if inputs, ok := request["input"].([]any); ok && len(inputs) == 2 && inputs[0] == "the quick brown fox" {
+			gotPath, gotAuth, gotBody = r.URL.Path, r.Header.Get("Authorization"), request
+			fmt.Fprint(w, strings.Replace(embeddingsFixture, `0.003]}]`, `0.003]},{"object":"embedding","index":1,"embedding":[0.004,0.005,0.006]}]`, 1))
+			return
+		}
 		fmt.Fprint(w, embeddingsFixture)
 	}))
 	defer up.Close()
@@ -67,7 +72,7 @@ func TestEmbeddingsBillingFlow(t *testing.T) {
 	if in, _ := gotBody["input"].([]any); len(in) != 2 {
 		t.Fatalf("input not passed through: %v", gotBody["input"])
 	}
-	if out["object"] != "list" || len(out["data"].([]any)) != 1 {
+	if out["object"] != "list" || len(out["data"].([]any)) != 2 {
 		t.Fatalf("response not passed through: %v", out)
 	}
 
@@ -85,6 +90,21 @@ func TestEmbeddingsBillingFlow(t *testing.T) {
 		!rec.CostUSD.Equal(decimal.RequireFromString("0.0008")) {
 		t.Fatalf("invocation: status=%s in=%d cost=%s", rec.Status, rec.PromptTokens, rec.CostUSD)
 	}
+	w, _ = srv.do(t, "POST", "/v1/embeddings", apiKey, map[string]any{"model": "embed-test", "input": []string{"incomplete", "pair"}})
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("missing embedding should fail, got %d", w.Code)
+	}
+	if err := db.Where("org_id = ? AND type = ?", uint64(orgID), ledger.AccountUserCredit).First(acc).Error; err != nil || !acc.PostedBalance.Equal(decimal.RequireFromString("9.9992")) || !acc.HeldAmount.IsZero() {
+		t.Fatalf("incomplete batch charged: %+v %v", acc, err)
+	}
+	w, out = srv.do(t, "POST", "/v1/embeddings", apiKey, map[string]any{"model": "embed-test", "input": "single"})
+	if w.Code != 200 {
+		t.Fatalf("single request = %d %v", w.Code, out)
+	}
+	if out["object"] != "list" || len(out["data"].([]any)) != 1 {
+		t.Fatalf("response not passed through: %v", out)
+	}
+
 }
 
 func TestEmbeddingsInsufficientBalance(t *testing.T) {

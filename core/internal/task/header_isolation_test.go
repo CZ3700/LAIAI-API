@@ -59,8 +59,9 @@ func TestTaskHeaderIsolationMediaHandlers(t *testing.T) {
 	for _, sql := range []string{
 		`CREATE TABLE organizations (id INTEGER PRIMARY KEY, status INTEGER)`,
 		`CREATE TABLE api_keys (id INTEGER PRIMARY KEY, org_id INTEGER, user_id INTEGER, name TEXT DEFAULT '', prefix TEXT DEFAULT '', kid TEXT DEFAULT '', key_hash TEXT, scopes TEXT DEFAULT '', status INTEGER, expires_at DATETIME, quota_limit NUMERIC DEFAULT 0, used_amount NUMERIC DEFAULT 0, daily_quota_limit NUMERIC DEFAULT -1, daily_quota_used NUMERIC DEFAULT 0, weekly_quota_limit NUMERIC DEFAULT -1, weekly_quota_used NUMERIC DEFAULT 0, monthly_quota_limit NUMERIC DEFAULT -1, monthly_quota_used NUMERIC DEFAULT 0, last_reset_day TEXT DEFAULT '', last_reset_week TEXT DEFAULT '', last_reset_month TEXT DEFAULT '', model_limits TEXT DEFAULT '', allow_ips TEXT DEFAULT '', rps_limit INTEGER DEFAULT 0, rpm_limit INTEGER DEFAULT 0, tpm_limit INTEGER DEFAULT 0, route_policy TEXT DEFAULT '', group_name TEXT DEFAULT '', high_availability INTEGER DEFAULT 1, last_used_at DATETIME, created_at DATETIME, updated_at DATETIME)`,
-		`CREATE TABLE tasks (id INTEGER PRIMARY KEY, task_id TEXT, org_id INTEGER, provider TEXT, status TEXT, channel_id INTEGER, credential_id INTEGER, group_name TEXT DEFAULT '', channel_config_id INTEGER DEFAULT 0, result_ref TEXT, result_url TEXT)`,
-		`CREATE TABLE channels (id INTEGER PRIMARY KEY, provider TEXT, base_url TEXT, credential_enc TEXT)`,
+		`CREATE TABLE tasks (id INTEGER PRIMARY KEY, task_id TEXT, org_id INTEGER, api_key_id INTEGER DEFAULT 1, provider TEXT, status TEXT, channel_id INTEGER, credential_id INTEGER, group_name TEXT DEFAULT '', channel_config_id INTEGER DEFAULT 0, result_ref TEXT, result_url TEXT)`,
+		`CREATE TABLE channels (id INTEGER PRIMARY KEY, provider TEXT, base_url TEXT, credential_enc TEXT, owner_org_id INTEGER DEFAULT 0, status INTEGER DEFAULT 1)`,
+		`CREATE TABLE channel_credentials (id INTEGER PRIMARY KEY, channel_id INTEGER, status INTEGER, credential_enc TEXT)`,
 		`CREATE TABLE ext_settings (name TEXT PRIMARY KEY, value TEXT)`,
 		`INSERT INTO organizations VALUES (1,1)`,
 		`INSERT INTO ext_settings VALUES ('advanced_custom_allow_private','true')`,
@@ -110,7 +111,7 @@ func TestTaskHeaderIsolationMediaHandlers(t *testing.T) {
 		http.Redirect(w, r, cdn.URL+"/file?signature=synthetic", 302)
 	}))
 	defer origin.Close()
-	if err := db.Exec(`INSERT INTO channels VALUES (1,'sora',?,?)`, origin.URL, enc).Error; err != nil {
+	if err := db.Exec(`INSERT INTO channels (id,provider,base_url,credential_enc) VALUES (1,'sora',?,?),(2,'veo',?,?)`, origin.URL, enc, origin.URL, enc).Error; err != nil {
 		t.Fatal(err)
 	}
 	s := NewService(db, kr, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -124,7 +125,11 @@ func TestTaskHeaderIsolationMediaHandlers(t *testing.T) {
 		{"mj", "midjourney", "", origin.URL + "/mj", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := db.Exec(`INSERT INTO tasks (id, task_id, org_id, provider, status, channel_id, credential_id, result_ref, result_url) VALUES (?,?,1,?,'succeeded',1,0,?,?)`, i+1, tc.name, tc.provider, tc.ref, tc.url).Error; err != nil {
+			channelID := 1
+			if tc.provider == "veo" {
+				channelID = 2
+			}
+			if err := db.Exec(`INSERT INTO tasks (id, task_id, org_id, provider, status, channel_id, credential_id, result_ref, result_url) VALUES (?,?,1,?,'succeeded',?,0,?,?)`, i+1, tc.name, tc.provider, channelID, tc.ref, tc.url).Error; err != nil {
 				t.Fatal(err)
 			}
 			w := httptest.NewRecorder()

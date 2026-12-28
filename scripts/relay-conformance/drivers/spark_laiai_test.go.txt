@@ -1,0 +1,37 @@
+package server
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/laiai/laiai-next/core/internal/relay"
+)
+
+func TestG2Channels(t *testing.T) {
+	g2SparkProbe(t, "direct", nil)
+	g2SparkProbe(t, "observed", func(t *testing.T, p g2Channel, client *http.Client) (string, string, func()) {
+		s, _ := setupRelayServer(t)
+		key, _ := seedUserWithCredit(t, s, "spark-fixture@example.invalid", "500")
+		s.srv.relay.Client = client
+		provider, cred := p.Provider, g2SparkCred
+		if _, exists := relay.ProfileFor(provider); !exists {
+			// The archive only has the HTTP-compatible dialect.
+			provider, cred = "spark", g2Credential+p.Model
+		}
+		r, _ := s.doAdmin(t, "POST", "/api/admin/channels", g2Value{
+			"name": "spark-18", "provider": provider, "base_url": p.Target, "api_key": cred, "models": []string{p.Model},
+		})
+		if r.Code != 201 {
+			t.Fatalf("driver %d creation failed: %d", p.ID, r.Code)
+		}
+		for _, name := range []string{p.Model, p.Model + "-unrouted"} {
+			r, _ = s.doAdmin(t, "POST", "/api/admin/model-prices", g2Value{"model": name, "input_usd_per_1m": "1", "output_usd_per_1m": "1"})
+			if r.Code != 200 {
+				t.Fatalf("driver %d pricing failed: %d", p.ID, r.Code)
+			}
+		}
+		gw := httptest.NewServer(s.engine)
+		return gw.URL, key, gw.Close
+	})
+}

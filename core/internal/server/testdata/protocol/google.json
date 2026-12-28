@@ -1,0 +1,13 @@
+{
+  "version":"google-genai 3.12.0",
+  "path":"/v1beta/models/gemini-2.5-flash:generateContent",
+  "request":{
+    "contents":[
+      {"role":"user","parts":[{"text":"check sample"},{"inlineData":{"mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO5/aZEAAAAASUVORK5CYII="}}]},
+      {"role":"model","parts":[{"functionCall":{"name":"read_sample","args":{"slot":1}},"thoughtSignature":"c2lnbmF0dXJl"}]},
+      {"role":"user","parts":[{"functionResponse":{"name":"read_sample","response":{"ok":true}}}]}
+    ]
+  },
+  "expect":{"path":"/v1beta/models/gemini-2.5-flash:generateContent","fields":["contents"],"status":200},
+  "events":[{"candidates":[{"content":{"role":"model","parts":[{"text":"fixture-314159","thoughtSignature":"c2lnbmF0dXJl"}]},"index":0,"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":24,"candidatesTokenCount":2,"totalTokenCount":26},"modelVersion":"gemini-2.5-flash","responseId":"gemini_sample"}]
+}

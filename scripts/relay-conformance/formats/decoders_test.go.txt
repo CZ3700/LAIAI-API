@@ -1,0 +1,177 @@
+// Run the stock host body reader, the declared vendor decoder and the host
+// intent validator. No account, upstream, quota or provider is involved.
+package middleware
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"mime/multipart"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	runtime "github.com/QuantumNous/new-api/pkg/jsplugin"
+	_ "github.com/QuantumNous/new-api/plugins"
+	"github.com/gin-gonic/gin"
+)
+
+type nativeInput struct {
+	Plugin, Path, Decoder, Variant string
+	Body                           json.RawMessage
+}
+
+func nativeWire(t *testing.T, in nativeInput, kind string) (string, []byte) {
+	t.Helper()
+	if kind == "none" {
+		return "", nil
+	}
+	if kind == "json" {
+		return "application/json", in.Body
+	}
+	fields := map[string]json.RawMessage{}
+	if err := json.Unmarshal(in.Body, &fields); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for k := range fields {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	form := url.Values{}
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	if err := w.SetBoundary("laiai-conformance-input"); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range names {
+		v := string(fields[k])
+		if strings.HasPrefix(v, `"`) {
+			if err := json.Unmarshal(fields[k], &v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		form.Set(k, v)
+		if err := w.WriteField(k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if kind == "form" {
+		return "application/x-www-form-urlencoded", []byte(form.Encode())
+	}
+	return w.FormDataContentType(), buf.Bytes()
+}
+
+func readNativeInput(t *testing.T, g *runtime.RoutingGeneration, b runtime.RouteBinding, in nativeInput, kind string) map[string]string {
+	t.Helper()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	defer common.CleanupBodyStorage(c)
+	parts := strings.Split(strings.TrimPrefix(in.Path, "/"), "/")
+	params := map[string]string{"model": "veo-3.0-generate-001:" + in.Variant, "project": "fixture-project", "location": "us-central1", "action": in.Variant}
+	for i, s := range parts {
+		if !strings.HasPrefix(s, ":") {
+			continue
+		}
+		v := params[s[1:]]
+		if v == "" {
+			t.Fatal("unknown route parameter")
+		}
+		parts[i] = v
+		c.Params = append(c.Params, gin.Param{Key: "s" + strconv.Itoa(i), Value: v})
+	}
+	mime, raw := nativeWire(t, in, kind)
+	c.Request = httptest.NewRequest("POST", "/"+strings.Join(parts, "/"), bytes.NewReader(raw))
+	if mime != "" {
+		c.Request.Header.Set("Content-Type", mime)
+	}
+	body, err := buildTaskPluginRouteRequest(c)
+	if err != nil {
+		t.Fatalf("native body reader: %s/%s/%s: %v", in.Plugin, in.Variant, kind, err)
+	}
+	value, ok := body.Body.(map[string]any)
+	if !ok || value["kind"] != kind {
+		t.Fatalf("wrong host format for %s %s", in.Plugin, kind)
+	}
+	body.Params = runtime.RouteParams(c.Params, b.Route)
+	fact := map[string]string{"plugin": in.Plugin, "path": in.Path, "decoder": in.Decoder, "variant": in.Variant, "kind": kind, "result": "", "model": "", "task": ""}
+	decoded, err := b.Plugin.CallRouteDecode(t.Context(), 0, b.Route.Decode, body)
+	if err != nil {
+		// A timeout, transport error or arbitrary exception proves nothing.
+		if kind != "json" && (strings.Contains(err.Error(), "JSON body required") || strings.Contains(err.Error(), "JSON object required")) {
+			fact["result"] = "body_rejected"
+			return fact
+		}
+		t.Fatalf("native decode: %s/%s/%s: %v", in.Plugin, in.Variant, kind, err)
+	}
+	intent, reason, _ := checkTaskPluginRouteIntent(g, b, decoded.Value)
+	if reason != "" {
+		t.Fatalf("native intent: %s/%s/%s: %s", in.Plugin, in.Variant, kind, reason)
+	}
+	fact["result"] = intent.kind
+	fact["model"] = intent.model
+	fact["task"] = strings.Join(intent.taskIDs, ",")
+	return fact
+}
+
+func TestNativeInputContracts(t *testing.T) {
+	gin.SetMode(gin.ReleaseMode)
+	raw, err := os.ReadFile("cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []nativeInput
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	gen := runtime.DefaultRegistry.Generation()
+	routes := map[string]runtime.RouteBinding{}
+	for _, group := range gen.RouteGroups() {
+		for _, binding := range group.Bindings {
+			if binding.Route.Method != "POST" {
+				continue
+			}
+			key := binding.Plugin.Meta.Key + " " + binding.Route.Path
+			if _, duplicate := routes[key]; duplicate {
+				t.Fatal("duplicate native binding")
+			}
+			routes[key] = binding
+		}
+	}
+	if len(routes) != 62 || len(cases) != 67 {
+		t.Fatalf("actual native POST registrations=%d variants=%d", len(routes), len(cases))
+	}
+	seen := map[string]bool{}
+	var facts []map[string]string
+	for _, in := range cases {
+		key := in.Plugin + " " + in.Path
+		b, ok := routes[key]
+		if !ok || b.Route.Decode != in.Decoder {
+			t.Fatal("route drift: " + key)
+		}
+		seen[key] = true
+		for _, kind := range []string{"json", "multipart", "form", "none"} {
+			t.Run(key+"/"+in.Variant+"/"+kind, func(t *testing.T) {
+				facts = append(facts, readNativeInput(t, gen, b, in, kind))
+			})
+		}
+	}
+	if len(seen) != len(routes) {
+		t.Fatal("missing route")
+	}
+	out, err := json.Marshal(facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile("facts.json", out, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Println("native format observations", len(facts))
+}

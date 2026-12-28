@@ -1,0 +1,206 @@
+// G2 compares single-turn text against synthetic application conversations.
+// No uploaded files or external actions.
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func (p g2Channel) scoped() bool { return p.Dialect == "scoped_app" && (p.ID == 37 || p.ID == 49) }
+func (p g2Channel) app() bool    { return p.scoped() || p.Dialect == "app" && (p.ID == 37 || p.ID == 49) }
+
+func (p g2Channel) appClient(kind string) string {
+	if p.scoped() {
+		return "fixture-app-user"
+	}
+	return "fixture-user-" + kind
+}
+
+// Compare the identity in memory, never add it to a captured row.
+func (row *g2Row) checkAppUser(first *string) {
+	if len(row.Calls) == 0 {
+		return
+	}
+	if row.appUser == "" || *first != "" && row.appUser != *first {
+		row.Calls[0].Matches = false
+		return
+	}
+	*first = row.appUser
+}
+
+func g2DifyOrigin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Request, got g2Value, call g2Call, ok bool) {
+	if r.Host != "api.dify.ai" {
+		call.Path = "unexpected"
+	}
+	if call.Path == p.endpoint(row.Kind) && call.Auth == "bearer" {
+		call.Model = p.Model
+	}
+	mode, _ := got["response_mode"].(string)
+	call.Stream = mode == "streaming"
+	user, _ := got["user"].(string)
+	row.appUser = user
+	inputs, objects := got["inputs"].(g2Value)
+	files, array := got["files"].([]any)
+	query := p.nativeInput(row.Kind)["query"].(string)
+	// Accept the reference's explicit single-role transcript as well as a literal query.
+	sameText := got["query"] == query || got["query"] == "USER: \n"+query+"\n"
+	call.Matches = ok && objects && len(inputs) == 0 && (got["files"] == nil || array && len(files) == 0) &&
+		got["auto_generate_name"] == false && strings.TrimSpace(user) != "" && sameText &&
+		got["conversation_id"] == nil && got["workflow_id"] == nil && (mode == "blocking" || call.Stream)
+	for field := range got {
+		switch field {
+		case "inputs", "files", "query", "user", "response_mode", "auto_generate_name":
+		default:
+			call.Matches = false
+		}
+	}
+	row.Calls = append(row.Calls, call)
+	w.Header().Set("Content-Type", "application/json")
+	if row.Kind == "refused" {
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `{"code":"invalid_param","message":"synthetic invalid request","status":400}`)
+		return
+	}
+	usage := g2Value{"usage": g2Value{"prompt_tokens": 13, "completion_tokens": 2, "total_tokens": 15}}
+	emit := func(event, text string, last bool) {
+		v := g2Value{"event": event, "message_id": "m1", "task_id": "task1", "conversation_id": "c1", "created_at": 1710000000}
+		if text != "" {
+			v["answer"] = text
+		}
+		if last {
+			v["metadata"] = usage
+		}
+		if !call.Stream {
+			v["mode"] = "chat"
+			json.NewEncoder(w).Encode(v)
+			return
+		}
+		raw, _ := json.Marshal(v)
+		fmt.Fprintf(w, "data: %s\n\n", raw)
+		w.(http.Flusher).Flush()
+	}
+	if !call.Stream {
+		emit("message", "海风/"+p.Model, true)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	emit("message", "海风/", false)
+	emit("message", p.Model, false)
+	emit("message_end", "", true)
+}
+
+func (row *g2Row) decodeDify(p g2Channel, data []byte) bool {
+	if row.Kind == "refused" {
+		var obj g2Value
+		row.Error = json.Unmarshal(data, &obj) == nil && obj["code"] == "invalid_param" && obj["status"] == float64(400) && obj["message"] == "synthetic invalid request"
+		return row.Error
+	}
+	stream := row.Kind == "stream"
+	events := []string{string(data)}
+	if stream {
+		if !strings.HasSuffix(string(data), "\n\n") {
+			return false
+		}
+		events = strings.Split(strings.TrimSuffix(string(data), "\n\n"), "\n\n")
+		if len(events) != 3 {
+			return false
+		}
+	}
+	for i, event := range events {
+		if stream {
+			if !strings.HasPrefix(event, "data: ") {
+				return false
+			}
+			event = strings.TrimPrefix(event, "data: ")
+		}
+		var parsed struct {
+			Event        string
+			Answer       string
+			Message      string `json:"message_id"`
+			Task         string `json:"task_id"`
+			Conversation string `json:"conversation_id"`
+			Metadata     struct {
+				Usage struct {
+					Prompt     int `json:"prompt_tokens"`
+					Completion int `json:"completion_tokens"`
+					Total      int `json:"total_tokens"`
+				}
+			}
+		}
+		if json.Unmarshal([]byte(event), &parsed) != nil || parsed.Message != "m1" || parsed.Task != "task1" || parsed.Conversation != "c1" {
+			return false
+		}
+		if stream && i == 2 {
+			if parsed.Event != "message_end" || parsed.Answer != "" {
+				return false
+			}
+			row.Done++
+		} else if parsed.Event != "message" || parsed.Answer == "" {
+			return false
+		}
+		row.Text += parsed.Answer
+		if i == len(events)-1 {
+			usage := parsed.Metadata.Usage
+			if usage.Prompt != 13 || usage.Completion != 2 || usage.Total != 15 {
+				return false
+			}
+			row.Finish = append(row.Finish, parsed.Event)
+		}
+	}
+	// The user calls this app through its configured model alias.
+	row.Model, row.Role = p.Model, "assistant"
+	return true
+}
+
+func TestG2AppObserver(t *testing.T) {
+	for _, id := range []int{37, 49} {
+		trial := g2Channel{ID: id, Dialect: "scoped_app", Model: "fixture"}
+		if !trial.app() || !trial.scoped() || g2Body(trial, "json")["user"] != "fixture-app-user" || g2Body(trial, "stream")["user"] != "fixture-app-user" {
+			t.Fatal("missing stable client identity")
+		}
+		var first string
+		for _, val := range []string{"stable", "stable", "changed", ""} {
+			item := g2Row{appUser: val, Calls: []g2Call{{Matches: true}}}
+			item.checkAppUser(&first)
+			encoded, _ := json.Marshal(item)
+			if item.Calls[0].Matches != (val == "stable") || strings.Contains(string(encoded), "stable") || strings.Contains(string(encoded), "changed") {
+				t.Fatal("incorrect scope check or exported identity")
+			}
+		}
+	}
+	p := g2Channel{ID: 37, Dialect: "app", Model: "dify"}
+	if _, ok := g2Body(p, "json")["user"]; ok {
+		t.Fatal("changed anonymous control")
+	}
+	r := httptest.NewRequest("POST", p.endpoint("stream"), nil)
+	r.Host = "api.dify.ai"
+	r.Header.Set("Content-Type", "application/json")
+	p.setNativeAuth(r.Header, g2Credential+p.Model)
+	request := p.nativeInput("stream")
+	row := g2Row{ID: p.ID, Kind: "stream"}
+	w := httptest.NewRecorder()
+	g2NativeOrigin(&row, p, w, r, request, true)
+	data := w.Body.String()
+	if len(row.Calls) != 1 || !row.Calls[0].Matches || !row.Calls[0].Stream || !row.decodeDify(p, []byte(data)) || row.Text != "海风/dify" || row.Done != 1 {
+		t.Fatal("app contract")
+	}
+	for _, v := range []string{strings.TrimSuffix(data, "\n\n"), strings.Replace(data, "message_end", "message", 1), strings.Replace(data, `"total_tokens":15`, `"total_tokens":11`, 1), strings.Replace(data, `"task1"`, `"task2"`, 1)} {
+		if (&g2Row{Kind: "stream"}).decodeDify(p, []byte(v)) {
+			t.Fatal("bad Dify reply accepted")
+		}
+	}
+	for name, value := range (g2Value{"query": "other", "user": "", "model": "dify", "inputs": g2Value{"a": 1}, "conversation_id": "shared", "files": []any{"remote"}}) {
+		req := p.nativeInput("stream")
+		req[name] = value
+		g2NativeOrigin(&row, p, httptest.NewRecorder(), r, req, true)
+		if row.Calls[len(row.Calls)-1].Matches {
+			t.Fatal("invalid app request accepted: " + name)
+		}
+	}
+}

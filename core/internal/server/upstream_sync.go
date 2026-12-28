@@ -18,7 +18,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/laiai/laiai-next/core/internal/ark"
 	"github.com/laiai/laiai-next/core/internal/relay"
-	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
 
@@ -343,7 +342,7 @@ func (s *Server) FetchNewAPIGroups(ctx context.Context, baseURL, apiKey, upstrea
 		}
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("User-Agent", "LAIAI-Gateway/2.0")
-		if bearer != "" && !isMaskedSecret(bearer) {
+		if usableChannelKey(bearer) {
 			req.Header.Set("Authorization", "Bearer "+bearer)
 		}
 		if userHeader != "" {
@@ -426,14 +425,26 @@ func (s *Server) v1FetchChannelConfigUpstreamGroups(c *gin.Context) {
 			if baseURL == "" {
 				baseURL = row.BaseURL
 			}
-			if apiKey == "" || isMaskedSecret(apiKey) {
-				apiKey = s.decryptConfigSecret(row.APIKeyEnc)
+			useStoredToken := tok == "" || isMaskedSecret(tok)
+			useStoredKey := apiKey == "" || isMaskedSecret(apiKey)
+			if (useStoredToken && row.UpstreamAccessTokenEnc != "" || useStoredKey && row.APIKeyEnc != "") &&
+				NormalizeNewAPIOrigin(baseURL) != NormalizeNewAPIOrigin(row.BaseURL) {
+				fail(c, http.StatusBadRequest, "stored credentials are bound to the configured origin")
+				return
 			}
 			if uid == "" {
 				uid = row.UpstreamUserID
 			}
-			if tok == "" || isMaskedSecret(tok) {
+			if useStoredToken {
 				tok = s.decryptConfigSecret(row.UpstreamAccessTokenEnc)
+			}
+			if useStoredKey {
+				var ok bool
+				apiKey, ok = s.groupAPIKey(c.Request.Context(), row, tok)
+				if !ok {
+					fail(c, http.StatusConflict, "use a separate group access token")
+					return
+				}
 			}
 		}
 	}
@@ -501,8 +512,11 @@ func (s *Server) syncSingleChannelConfigRate(ctx context.Context, id uint64, tri
 		return &row, &logEntry, errors.New(errMsg)
 	}
 
-	apiKey := s.decryptConfigSecret(row.APIKeyEnc)
 	accessTok := s.decryptConfigSecret(row.UpstreamAccessTokenEnc)
+	apiKey, ok := s.groupAPIKey(ctx, row, accessTok)
+	if !ok {
+		return recordFailure("use a separate group access token")
+	}
 	groups, err := s.FetchNewAPIGroups(ctx, row.BaseURL, apiKey, row.UpstreamUserID, accessTok)
 	if err != nil {
 		return recordFailure(err.Error())
@@ -521,7 +535,7 @@ func (s *Server) syncSingleChannelConfigRate(ctx context.Context, id uint64, tri
 	applied := AppliedChannelRate(matched.Ratio, row.UpstreamSyncRateAdd, upCurr, stCurr, currRate)
 	prevRate := row.Rate
 
-	if err := s.db.WithContext(ctx).Model(&channelConfigRow{}).Where("id = ?", row.ID).Updates(map[string]any{
+	if err := s.updateChannelConfig(s.db.WithContext(ctx), row.ID, map[string]any{
 		"rate":                   applied,
 		"upstream_currency":      upCurr,
 		"site_currency":          stCurr,
@@ -529,7 +543,7 @@ func (s *Server) syncSingleChannelConfigRate(ctx context.Context, id uint64, tri
 		"currency_rate":          currRate,
 		"upstream_synced_at":     now,
 		"updated_at":             now,
-	}).Error; err != nil {
+	}); err != nil {
 		return recordFailure("更新上游配置倍率失败: " + err.Error())
 	}
 
@@ -552,15 +566,6 @@ func (s *Server) syncSingleChannelConfigRate(ctx context.Context, id uint64, tri
 	_ = s.db.WithContext(ctx).Create(&logEntry).Error
 	s.pruneChannelConfigSyncLogs(ctx, row.ID)
 
-	// 将最新采购倍率同步到直接绑定此预设（非 HA 虚拟组）的模型渠道。
-	metaMap := s.loadV1ChannelMetaMap()
-	for chID, meta := range metaMap {
-		if meta.PresetID != nil && *meta.PresetID == row.ID && meta.RawProviderType != "high_availability_group" && applied > 0 {
-			_ = s.db.WithContext(ctx).Model(&relay.Channel{}).
-				Where("id = ?", chID).
-				Update("upstream_cost_ratio", decimal.NewFromFloat(applied)).Error
-		}
-	}
 	s.invalidateCache(relay.KindChannel, "")
 
 	_ = s.db.WithContext(ctx).First(&row, row.ID).Error

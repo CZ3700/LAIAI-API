@@ -74,8 +74,12 @@ func TestAnthropicReasoningContent(t *testing.T) {
 	// 流式 thinking_delta → delta.reasoning_content
 	c2, rec2 := newSSECtx()
 	stream := "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n" +
 		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n" +
-		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +
+		"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\"}}\n\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +
+		"data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" +
 		"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n" +
 		"data: {\"type\":\"message_stop\"}\n\n"
 	if _, _, err := (anthropicAdapter{}).pipeSSE(c2, strings.NewReader(stream)); err != nil {
@@ -126,14 +130,13 @@ func TestGeminiPartsFidelity(t *testing.T) {
 	}
 }
 
-// 保真闭环（审查修）：reasoning_content 经 anthropic egress 还原为可见 text 块、responses egress
-// 还原为 reasoning item——原生方言端点不再静默丢思考。
+// P07：无签名 reasoning 不能作为 Messages 正文，Responses 则有独立 reasoning item。
 func TestInboundEgressReasoningRestore(t *testing.T) {
 	openaiResp := `{"id":"chatcmpl-1","model":"gemini","choices":[{"message":{` +
 		`"content":"the answer","reasoning_content":"my thinking"},"finish_reason":"stop"}],` +
 		`"usage":{"prompt_tokens":5,"completion_tokens":10}}`
 
-	// anthropic egress：reasoning 作为可见 text 块（不丢）
+	// Messages 正文仅包含可见回答。
 	antBody, ok := openaiRespToAnthropic([]byte(openaiResp))
 	if !ok {
 		t.Fatal("openaiRespToAnthropic failed")
@@ -144,11 +147,11 @@ func TestInboundEgressReasoningRestore(t *testing.T) {
 			Text string `json:"text"`
 		} `json:"content"`
 	}
-	if json.Unmarshal(antBody, &ant) != nil || len(ant.Content) < 2 {
+	if json.Unmarshal(antBody, &ant) != nil || len(ant.Content) != 1 {
 		t.Fatalf("anthropic content = %s", antBody)
 	}
-	if ant.Content[0].Text != "my thinking" || ant.Content[1].Text != "the answer" {
-		t.Fatalf("anthropic egress reasoning not restored before content: %s", antBody)
+	if ant.Content[0].Type != "text" || ant.Content[0].Text != "the answer" || strings.Contains(string(antBody), "my thinking") {
+		t.Fatalf("unsigned reasoning in Messages answer: %s", antBody)
 	}
 
 	// responses egress：reasoning 作为标准 reasoning item

@@ -20,10 +20,10 @@ import (
 // byokMockUpstream：计数 + 校验 BYOK 凭证的 mock 上游（与平台 mockUpstreamJSON 区分开）。
 func byokMockUpstream(t *testing.T, hits *atomic.Int64, wantKey string, status int) *httptest.Server {
 	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		if got := r.Header.Get("Authorization"); got != "Bearer "+wantKey {
-			t.Errorf("byok upstream got credential %q, want %q", got, "Bearer "+wantKey)
+			t.Error("byok upstream received wrong credential")
 		}
 		if status != 200 {
 			w.WriteHeader(status)
@@ -33,6 +33,8 @@ func byokMockUpstream(t *testing.T, hits *atomic.Int64, wantKey string, status i
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"id":"cmpl-b","choices":[{"message":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":5,"completion_tokens":7}}`)
 	}))
+	t.Cleanup(up.Close)
+	return up
 }
 
 // seedByokChannel：直插 BYOK 渠道（绕过 API 的 https/SSRF 校验——那是配置面测试的职责；

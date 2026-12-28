@@ -6,7 +6,7 @@ export GOTOOLCHAIN := local
 
 .PHONY: ci test vet build migrate-lint pg-migrate-smoke help
 .PHONY: web-react ci-all
-.PHONY: release-check toolchain-check
+.PHONY: release-check toolchain-check relay-conformance relay-evidence-test
 
 ci: vet migrate-lint test build ## 完整本地 CI gate（提交前必跑）
 
@@ -16,6 +16,7 @@ toolchain-check: ## 核验已安装 Go 安全基线（禁止自动下载替代�
 vet: toolchain-check ## go vet 全 workspace
 	cd core && go vet ./...
 	cd relay && go vet ./...
+	go vet scripts/relay-conformance/ci/*.go
 
 migrate-lint: toolchain-check ## 迁移安全 lint（破坏性 DDL 即 fail；离线无需 DB）
 	cd core && go run ./cmd/schema-doctor -lint -dir ../migrations
@@ -26,13 +27,23 @@ pg-migrate-smoke: toolchain-check ## 真 PostgreSQL 迁移冒烟（需 LAIAI_DSN
 	cd core && go run ./cmd/migrate -dir ../migrations
 	cd core && go run ./cmd/schema-doctor -dir ../migrations
 
+relay-evidence-test: ## 离线复核中转门禁和各组观测脚本
+	@set -e; for suite in scripts/relay-conformance scripts/relay-conformance/*/; do \
+		(cd "$$suite" && python3 -B -m unittest discover); \
+	done
+	python3 -B scripts/relay-conformance/benchmark_gate.py --self-test
+
+relay-conformance: toolchain-check relay-evidence-test ## 中转基线与内核清单（仅隔离 PG）
+	@test -n "$$LAIAI_PG_TEST_DSN"
+	python3 -B scripts/relay-conformance/gate.py
+
 test: toolchain-check ## 全部测试（纯 Go sqlite，无 CGO，启用 sonic JSON）
-	cd core && go test -tags=sonic ./... -count=1
-	cd relay && go test -tags=sonic ./... -count=1
+	go test -count=1 scripts/relay-conformance/ci/*.go
+	go run scripts/relay-conformance/ci/groups.go ./core/... ./relay/...
 
 build: toolchain-check ## 编译检查（不产出二进制）
-	cd core && go build -tags=sonic ./...
-	cd relay && go build -tags=sonic ./...
+	cd core && go build -tags=sonic -o /dev/null ./...
+	cd relay && go build -tags=sonic -o /dev/null ./...
 
 web-react: ## React 19 控制台类型检查 + 构建（需要 Node 22+）
 	cd web-react && npm run build

@@ -187,7 +187,7 @@ func startDocsSmokeUpstream(t *testing.T, seenPaths *[]string, mu *sync.Mutex) *
 		case r.Method == http.MethodPost && (r.URL.Path == "/v1/messages" || r.URL.Path == "/messages" || r.URL.Path == "/anthropic/v1/messages"):
 			if stream, _ := bMap["stream"].(bool); stream {
 				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":12}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"pong\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+				_, _ = fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":12}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"pong\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -200,14 +200,22 @@ func startDocsSmokeUpstream(t *testing.T, seenPaths *[]string, mu *sync.Mutex) *
 		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, ":generateContent"):
 			w.Header().Set("Content-Type", "application/json")
 			if strings.Contains(r.URL.Path, "image") {
-				_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"aGVsbG8="}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1}}`))
+				_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"` + fixtureImageBase64 + `"}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1}}`))
 				return
 			}
 			_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"pong"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":5}}`))
 
 		case r.Method == http.MethodPost && (r.URL.Path == "/embeddings" || r.URL.Path == "/v1/embeddings" || r.URL.Path == "/compatible-mode/v1/embeddings" || r.URL.Path == "/api/v3/embeddings/multimodal"):
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"usage":{"prompt_tokens":1000,"total_tokens":1000}}`))
+			count := 1
+			if inputs, ok := bMap["input"].([]any); ok && len(inputs) > 1 {
+				count = len(inputs)
+			}
+			data := make([]map[string]any, count)
+			for i := range data {
+				data[i] = map[string]any{"object": "embedding", "index": i, "embedding": []float64{0.1, 0.2}}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data, "usage": map[string]int{"prompt_tokens": 1000, "total_tokens": 1000}})
 
 		case r.Method == http.MethodPost && (r.URL.Path == "/rerank" || r.URL.Path == "/v1/rerank" || r.URL.Path == "/compatible-api/v1/reranks" || r.URL.Path == "/api/v1/services/rerank/text-rerank/text-rerank"):
 			w.Header().Set("Content-Type", "application/json")
@@ -245,11 +253,11 @@ func startDocsSmokeUpstream(t *testing.T, seenPaths *[]string, mu *sync.Mutex) *
 
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/tts/unidirectional/sse":
 			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = fmt.Fprint(w, "data: {\"data\":\"AAAA\"}\n\ndata: [DONE]\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"data\":\""+fixtureMP3Base64()+"\"}\n\ndata: [DONE]\n\n")
 
 		case r.Method == http.MethodPost && (r.URL.Path == "/audio/speech" || r.URL.Path == "/v1/audio/speech" || r.URL.Path == "/api/v3/tts/unidirectional"):
 			w.Header().Set("Content-Type", "audio/mpeg")
-			_, _ = w.Write([]byte("ID3SMOKETTS"))
+			_, _ = w.Write(fixtureMP3())
 
 		case r.Method == http.MethodPost && (r.URL.Path == "/audio/transcriptions" || r.URL.Path == "/v1/audio/transcriptions"):
 			w.Header().Set("Content-Type", "application/json")
@@ -591,7 +599,7 @@ func runDocsAPISmokeMatrix(t *testing.T, engine http.Handler, db *gorm.DB, ts *t
 		"messages": []map[string]any{{
 			"role": "user",
 			"content": []map[string]any{
-				{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}},
+				{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": fixtureImageBase64}},
 				{"type": "text", "text": "describe"},
 			},
 		}},
@@ -710,7 +718,7 @@ func runDocsAPISmokeMatrix(t *testing.T, engine http.Handler, db *gorm.DB, ts *t
 		_ = mw.WriteField("model", "gpt-image-2.5-flare")
 		_ = mw.WriteField("prompt", "add sunglasses")
 		fw, _ := mw.CreateFormFile("image", "avatar.png")
-		_, _ = fw.Write([]byte("PNGDATA"))
+		_, _ = fw.Write(fixtureImageBytes(t))
 		_ = mw.Close()
 		w := smokeHTTP(t, engine, http.MethodPost, "/v1/images/edits", map[string]string{
 			"Authorization": "Bearer " + apiKey,
@@ -748,7 +756,7 @@ func runDocsAPISmokeMatrix(t *testing.T, engine http.Handler, db *gorm.DB, ts *t
 		mw := multipart.NewWriter(&mbuf)
 		_ = mw.WriteField("model", "whisper-1")
 		fw, _ := mw.CreateFormFile("file", "clip.mp3")
-		_, _ = fw.Write([]byte("ID3"))
+		_, _ = fw.Write(fixtureMP3())
 		_ = mw.Close()
 		w := smokeHTTP(t, engine, http.MethodPost, "/v1/audio/transcriptions", map[string]string{
 			"Authorization": "Bearer " + apiKey,

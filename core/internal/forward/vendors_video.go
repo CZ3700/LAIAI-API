@@ -978,6 +978,11 @@ func BuildVolcMediaEnhanceBody(upstreamModel string, body map[string]any) map[st
 	if fps, ok := anyToFloat64(firstNonNil(body["fps"], body["framespersecond"])); ok && fps > 0 {
 		out["fps"] = int64(fps)
 	}
+	for _, key := range []string{"callback_url", "safety_identifier"} {
+		if value := firstNonEmptyString(body[key]); value != "" {
+			out[key] = value
+		}
+	}
 	return out
 }
 
@@ -1082,7 +1087,7 @@ func extractResolutionFromBody(body map[string]any) string {
 		return r
 	}
 	if p := firstNonEmptyString(body["prompt"]); p != "" {
-		if r := extractResolutionFromText(p); r != "" {
+		if r := ExtractArkPromptResolution(p); r != "" {
 			return r
 		}
 	}
@@ -1090,7 +1095,7 @@ func extractResolutionFromBody(body map[string]any) string {
 		for _, raw := range arr {
 			if m, ok := raw.(map[string]any); ok {
 				if t := firstNonEmptyString(m["text"]); t != "" {
-					if r := extractResolutionFromText(t); r != "" {
+					if r := ExtractArkPromptResolution(t); r != "" {
 						return r
 					}
 				}
@@ -1100,7 +1105,10 @@ func extractResolutionFromBody(body map[string]any) string {
 	return ""
 }
 
-func extractResolutionFromText(text string) string {
+// ExtractArkPromptResolution returns only resolution directives recognized
+// by the Ark request builder. Standard media ingress uses the same grammar
+// to detect a second control source before calculating a hold.
+func ExtractArkPromptResolution(text string) string {
 	fields := strings.Fields(strings.ToLower(text))
 	for i := 0; i < len(fields); i++ {
 		tok := strings.ReplaceAll(fields[i], "－－", "--")
@@ -1138,6 +1146,9 @@ func normalizeArkResolutionToken(raw string) string {
 
 func anyToFloat64(v any) (float64, bool) {
 	switch x := v.(type) {
+	case json.Number:
+		n, err := x.Float64()
+		return n, err == nil
 	case float64:
 		return x, true
 	case int:
@@ -1152,4 +1163,34 @@ func anyToFloat64(v any) (float64, bool) {
 	default:
 		return 0, false
 	}
+}
+
+// AssetReferences walks both nested content blocks and flat media arrays.
+// Authored text is not an object reference, even when it mentions a URI.
+func AssetReferences(body map[string]any) []string {
+	var refs []string
+	var visit func(any)
+	visit = func(value any) {
+		switch x := value.(type) {
+		case map[string]any:
+			for key, v := range x {
+				switch strings.ToLower(key) {
+				case "text", "prompt", "negative_prompt":
+					continue
+				}
+				visit(v)
+			}
+		case []any:
+			for _, v := range x {
+				visit(v)
+			}
+		case string:
+			v := strings.TrimSpace(x)
+			if strings.HasPrefix(strings.ToLower(v), "asset://") {
+				refs = append(refs, v)
+			}
+		}
+	}
+	visit(body)
+	return refs
 }

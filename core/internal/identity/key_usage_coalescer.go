@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,7 +20,7 @@ const (
 
 type coalescerShard struct {
 	mu      sync.Mutex
-	pending map[uint64]decimal.Decimal
+	pending map[uint64]usageWindow
 	_       [24]byte
 }
 
@@ -32,6 +31,7 @@ type KeyUsageCoalescer struct {
 	window time.Duration
 	now    func() time.Time
 	shards [coalescerShards]coalescerShard
+	writer *usageWriter
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -54,7 +54,10 @@ func NewKeyUsageCoalescer(db *gorm.DB, window time.Duration, now func() time.Tim
 		doneCh: make(chan struct{}),
 	}
 	for i := range c.shards {
-		c.shards[i].pending = make(map[uint64]decimal.Decimal)
+		c.shards[i].pending = make(map[uint64]usageWindow)
+	}
+	if db != nil && db.Dialector.Name() == "postgres" {
+		c.writer = newUsageWriter()
 	}
 	go c.run()
 	return c
@@ -65,16 +68,13 @@ func (c *KeyUsageCoalescer) Record(keyID uint64, delta decimal.Decimal) {
 	if c == nil || keyID == 0 || !delta.IsPositive() {
 		return
 	}
-	sh := &c.shards[keyID%coalescerShards]
-	sh.mu.Lock()
-	sh.pending[keyID] = sh.pending[keyID].Add(delta)
-	sh.mu.Unlock()
+	c.enqueue(keyID, newUsageWindow(c.now(), delta))
 }
 
-func (c *KeyUsageCoalescer) requeue(keyID uint64, delta decimal.Decimal) {
+func (c *KeyUsageCoalescer) enqueue(keyID uint64, usage usageWindow) {
 	sh := &c.shards[keyID%coalescerShards]
 	sh.mu.Lock()
-	sh.pending[keyID] = sh.pending[keyID].Add(delta)
+	sh.pending[keyID] = sh.pending[keyID].merge(usage)
 	sh.mu.Unlock()
 }
 
@@ -86,7 +86,13 @@ func (c *KeyUsageCoalescer) run() {
 		select {
 		case <-c.stopCh:
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = c.Flush(ctx)
+			if err := c.Flush(ctx); err != nil && c.writer != nil {
+				if ctx.Err() == nil {
+					// One final guarded confirmation inside the same shutdown budget.
+					err = c.Flush(ctx)
+				}
+				c.writer.drainFailed.Store(err != nil)
+			}
 			cancel()
 			return
 		case <-ticker.C:
@@ -102,18 +108,35 @@ func (c *KeyUsageCoalescer) Flush(ctx context.Context) error {
 	if c == nil || c.db == nil {
 		return nil
 	}
-	var batch map[uint64]decimal.Decimal
+	if w := c.writer; w != nil {
+		select {
+		case w.serial <- struct{}{}:
+			defer func() { <-w.serial }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if w.pending != nil {
+			if err := c.confirmUsage(c.db.WithContext(ctx)); err != nil {
+				return err
+			}
+		}
+	}
+	var batch map[uint64]usageWindow
 	for i := range c.shards {
 		sh := &c.shards[i]
 		sh.mu.Lock()
 		if len(sh.pending) > 0 {
 			if batch == nil {
-				batch = make(map[uint64]decimal.Decimal, len(sh.pending))
+				batch = make(map[uint64]usageWindow, len(sh.pending))
 			}
 			for id, d := range sh.pending {
-				batch[id] = batch[id].Add(d)
+				// Each key belongs to exactly one shard.
+				batch[id] = d
 			}
-			sh.pending = make(map[uint64]decimal.Decimal)
+			sh.pending = make(map[uint64]usageWindow)
 		}
 		sh.mu.Unlock()
 	}
@@ -123,7 +146,7 @@ func (c *KeyUsageCoalescer) Flush(ctx context.Context) error {
 
 	ids := make([]uint64, 0, len(batch))
 	for id, d := range batch {
-		if d.IsPositive() {
+		if d.total.IsPositive() {
 			ids = append(ids, id)
 		}
 	}
@@ -132,75 +155,22 @@ func (c *KeyUsageCoalescer) Flush(ctx context.Context) error {
 	}
 	slices.Sort(ids)
 
-	now := c.now().UTC()
-	var errs []error
 	db := c.db.WithContext(ctx)
-
-	if db.Dialector.Name() == "postgres" && len(ids) >= 2 {
-		day, week, month := QuotaPeriodKeys(now, defaultCSTZone)
-		for start := 0; start < len(ids); start += coalescerBatchSize {
-			end := min(start+coalescerBatchSize, len(ids))
-			chunk := ids[start:end]
-			if err := flushKeyUsageBatchPostgres(db, chunk, batch, day, week, month); err == nil {
-				c.FlushOps.Add(int64(len(chunk)))
-				continue
-			}
-			// Fallback cleanly to sequential per-key updates if batch SQL fails.
-			for _, id := range chunk {
-				delta := batch[id]
-				if err := RecordUnlimitedKeyUsage(db, id, delta, now); err != nil {
-					errs = append(errs, err)
-					c.requeue(id, delta)
-					continue
-				}
-				c.FlushOps.Add(1)
-			}
-		}
-		return errors.Join(errs...)
+	if c.writer != nil {
+		return c.writePostgresUsage(db, ids, batch)
 	}
+	var errs []error
 
 	for _, id := range ids {
 		delta := batch[id]
-		if !delta.IsPositive() {
-			continue
-		}
-		if err := RecordUnlimitedKeyUsage(db, id, delta, now); err != nil {
+		if err := recordUsageWindow(db, id, delta); err != nil {
 			errs = append(errs, err)
-			c.requeue(id, delta)
+			c.enqueue(id, delta)
 			continue
 		}
 		c.FlushOps.Add(1)
 	}
 	return errors.Join(errs...)
-}
-
-func flushKeyUsageBatchPostgres(db *gorm.DB, ids []uint64, deltas map[uint64]decimal.Decimal, day, week, month string) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	var values strings.Builder
-	args := make([]any, 0, 6+len(ids)*2)
-	args = append(args, day, week, month, day, week, month)
-	for i, id := range ids {
-		if i > 0 {
-			values.WriteByte(',')
-		}
-		values.WriteString("(CAST(? AS BIGINT), CAST(? AS NUMERIC(20,8)))")
-		args = append(args, id, deltas[id])
-	}
-	sqlText := `UPDATE api_keys AS k
-		 SET used_amount = k.used_amount + v.delta,
-		     daily_quota_used = CASE WHEN k.last_reset_day = ? THEN k.daily_quota_used + v.delta ELSE v.delta END,
-		     weekly_quota_used = CASE WHEN k.last_reset_week = ? THEN k.weekly_quota_used + v.delta ELSE v.delta END,
-		     monthly_quota_used = CASE WHEN k.last_reset_month = ? THEN k.monthly_quota_used + v.delta ELSE v.delta END,
-		     last_reset_day = ?,
-		     last_reset_week = ?,
-		     last_reset_month = ?,
-		     last_used_at = CURRENT_TIMESTAMP,
-		     updated_at = CURRENT_TIMESTAMP
-		 FROM (VALUES ` + values.String() + `) AS v(id, delta)
-		 WHERE k.id = v.id`
-	return db.Exec(sqlText, args...).Error
 }
 
 // Close stops the background flusher and waits for final flush completion.

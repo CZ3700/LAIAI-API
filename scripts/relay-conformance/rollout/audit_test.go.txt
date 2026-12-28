@@ -1,0 +1,78 @@
+package server
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"gorm.io/gorm"
+)
+
+// v1 has terminal logs but no durable step trace. Do not invent an attempt
+// record for it. Require a v2 initial request and its own invocation_attempts.
+const rampTaskSQL = `SELECT row_to_json(x) FROM (
+    SELECT t.task_id AS task,t.org_id AS org,t.upstream_task_id AS remote,t.workflow_version AS version,
+           (h.status=1 AND h.captured_amount=1 AND a.org_id=t.org_id AND j.delta=-1) AS captured,
+           (l.status='success' AND l.api_key_id=t.api_key_id AND l.channel_id=t.channel_id AND
+            l.model='seedance-test' AND l.completion_tokens=100000 AND l.cost_usd=1) AS logged,
+           l.attempts AS stored_attempts,
+           (t.status='succeeded' AND ((t.workflow_version=1 AND r.task_id IS NULL) OR
+            (r.phase='terminal' AND r.api_key_id=t.api_key_id AND
+            EXISTS(SELECT 1 FROM task_steps s JOIN task_remote_owners o USING(task_id,stage,attempt,upstream_id)
+                   JOIN task_events e ON e.task_id=s.task_id AND e.kind='terminal'
+                   JOIN task_invocation_receipts i ON i.task_id=e.task_id AND i.event_id=e.event_id
+                   WHERE s.task_id=r.task_id AND s.stage=r.stage AND s.attempt=r.attempt
+                     AND s.upstream_id=t.upstream_task_id AND s.confirmation='accepted'
+                     AND e.revision=r.revision AND e.status=t.status AND i.org_id=t.org_id)))) AS terminal,
+           (SELECT count(*) FROM task_artifacts p WHERE p.org_id=t.org_id AND p.task_id=t.task_id
+                AND p.ordinal=1 AND p.state='downloaded' AND p.byte_size>0) AS artifact,
+           COALESCE(r.initial_request_id,'') AS request
+    FROM tasks t JOIN ledger_holds h ON t.hold_id=h.id JOIN ledger_accounts a ON a.id=h.account_id
+    JOIN ledger_journal j ON j.hold_id=h.id AND j.account_id=a.id AND j.kind='capture'
+    LEFT JOIN task_runs r ON r.task_id=t.task_id AND r.org_id=t.org_id
+    LEFT JOIN logs l ON l.org_id=t.org_id AND l.request_id=t.task_id
+    ORDER BY t.task_id) x`
+
+const rampAttemptSQL = `SELECT row_to_json(x) FROM (
+    SELECT request_id,org_id,attempt,operation,terminal,delivery,stream
+      FROM invocation_attempts ORDER BY request_id,attempt) x`
+
+const rampDrainSQL = `SELECT
+    (SELECT count(*) FROM tasks) AS tasks,
+    (SELECT count(*) FROM task_runs) AS runs,
+    (SELECT count(*) FROM task_steps) AS steps,
+    (SELECT count(*) FROM task_artifacts) AS artifacts,
+    (SELECT count(*) FROM ledger_holds) AS holds,
+    (SELECT count(*) FROM ledger_journal WHERE kind='capture') AS captures,
+    (SELECT count(*) FROM logs) AS logs,
+    (SELECT count(*) FROM ledger_holds WHERE status<>1) +
+    (SELECT count(*) FROM ledger_accounts WHERE held_amount<>0) +
+    (SELECT count(*) FROM task_deliveries WHERE status NOT IN ('acknowledged','skipped')) AS active,
+    (SELECT count(*) FROM task_runs WHERE lease_until IS NOT NULL OR lease_owner<>'') +
+    (SELECT count(*) FROM task_deliveries WHERE lease_until IS NOT NULL) AS leases,
+    (SELECT count(*) FROM api_keys k WHERE used_amount<>COALESCE(
+        (SELECT sum(cost_usd) FROM logs l WHERE l.api_key_id=k.id AND l.org_id=k.org_id),0)) +
+    (SELECT count(*) FROM tasks t WHERE t.status<>'succeeded' OR t.workflow_version NOT IN (1,2)) AS bad`
+
+func rampAudit(t *testing.T, db *gorm.DB, dir string, n int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for g4One[int64](t, db, "SELECT count(*) FROM logs") < int64(n) && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	for name, query := range map[string]string{"tasks": rampTaskSQL, "attempts": rampAttemptSQL} {
+		rows, err := db.Raw(query).Rows()
+		hotRequire(t, err)
+		w := soakFile(t, dir, name)
+		for rows.Next() {
+			var raw []byte
+			hotRequire(t, rows.Scan(&raw))
+			hotRequire(t, w.Encode(json.RawMessage(raw)))
+		}
+		hotRequire(t, rows.Err())
+		hotRequire(t, rows.Close())
+	}
+	var stats map[string]any
+	hotRequire(t, db.Raw(rampDrainSQL).Scan(&stats).Error)
+	hotSave(t, dir, "drain", stats)
+}

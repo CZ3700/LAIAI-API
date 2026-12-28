@@ -37,7 +37,7 @@ func newSSECtx() (*gin.Context, *httptest.ResponseRecorder) {
 // P1-5：流中途读错误 → pipeSSE 返回 errStreamReadFail，并给客户端补 error 帧（不静默当完整流）。
 func TestPipeSSEReadErrorReturnsUpstreamError(t *testing.T) {
 	c, rec := newSSECtx()
-	r := &errAfterData{data: "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n"}
+	r := &errAfterData{data: "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"}
 
 	_, _, err := openaiAdapter{}.pipeSSE(c, r)
 	if !errors.Is(err, errStreamReadFail) {

@@ -16,7 +16,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"strconv"
@@ -110,9 +109,9 @@ func klingEstimateUnits(params map[string]any) float64 {
 		} else {
 			return maxUnits // 畸形：取最高档（A 类上界安全，绝不低估）
 		}
-	case float64:
-		if v > 0 {
-			dur = v
+	default:
+		if f, ok := jsonFloat(v); ok && f > 0 {
+			dur = f
 		}
 	}
 	// 基准放宽（对抗 review CONFIRMED：hold 须真上界，final_unit_deduction 无先验封顶）：
@@ -134,10 +133,10 @@ func (klingTask) EstimateOutputTokens(model string, content []any, params map[st
 	return int64(klingEstimateUnits(params) * 1_000_000)
 }
 
-// klingSubmitBody：请求体。prompt/image 从 OpenAI content 数组提取（对抗 review CONFIRMED：
+// klingSubmitFields：请求体。prompt/image 从 OpenAI content 数组提取（对抗 review CONFIRMED：
 // 此前只读 Params 导致 prompt 丢失），Params 显式值优先覆盖（power-user 逃生阀），
 // 平台补默认值 + model/model_name 双写。
-func klingSubmitBody(in SubmitInput) ([]byte, string) {
+func klingSubmitFields(in SubmitInput) (map[string]any, string) {
 	prompt, images := taskContentParts(in.Content)
 	payload := map[string]any{}
 	if prompt != "" {
@@ -165,8 +164,50 @@ func klingSubmitBody(in SubmitInput) ([]byte, string) {
 	} else if s, _ := payload["image_tail"].(string); s != "" {
 		action = klingActionImage2Video
 	}
+	return payload, action
+}
+
+func klingSubmitBody(in SubmitInput) ([]byte, string) {
+	payload, action := klingSubmitFields(in)
+	if in.protocol.Native {
+		delete(payload, "model")
+		if v, ok := jsonFloat(payload["duration"]); ok {
+			payload["duration"] = strconv.FormatFloat(v, 'f', -1, 64)
+		}
+	}
 	body, _ := json.Marshal(payload)
 	return body, action
+}
+
+// Kling returns a bare ID in callbacks. Only the trusted submit plan can
+// supply the action needed to query that ID after a lost create response.
+func callbackTaskID(meta *taskRequestMeta, id string) string {
+	if id == "" || meta.AdapterVersion != "kling-v1" {
+		return id
+	}
+	return normalizedKlingID(meta.ProtocolAction, id)
+}
+
+// Some proxies echo the local composite form. Accept only a single prefix
+// matching the original operation and never derive an action from input.
+func normalizedKlingID(action, id string) string {
+	bare := bareKlingID(id)
+	if !validRemoteID(bare) || bareKlingID(bare) != bare ||
+		(action != klingActionImage2Video && action != klingActionText2Video) {
+		return ""
+	}
+	encoded := klingEncodeTaskID(action, bare)
+	if id != bare && id != encoded {
+		return ""
+	}
+	return encoded
+}
+
+func bareKlingID(id string) string {
+	if strings.HasPrefix(id, klingActionImage2Video+":") || strings.HasPrefix(id, klingActionText2Video+":") {
+		_, id = klingDecodeTaskID(id)
+	}
+	return id
 }
 
 func (klingTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential string, in SubmitInput) (*http.Request, error) {
@@ -174,7 +215,11 @@ func (klingTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credentia
 	if err != nil {
 		return nil, err
 	}
+	in.Model = in.wireModel(ch)
 	body, action := klingSubmitBody(in)
+	if in.protocol.Version == "kling-v1" && in.protocol.Action != action {
+		return nil, errUnsupportedAction
+	}
 	url := strings.TrimRight(ch.BaseURL, "/") + "/v1/videos/" + action
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
@@ -205,11 +250,14 @@ type klingSubmitResp struct {
 }
 
 func (klingTask) ParseSubmit(resp *http.Response) (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readCreateReceipt(resp)
 	if err != nil {
 		return "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if err := videoV1ParameterError(resp, raw); err != nil {
+			return "", err
+		}
 		return "", fmt.Errorf("kling: submit status %d", resp.StatusCode)
 	}
 	var parsed klingSubmitResp
@@ -232,7 +280,11 @@ func (klingTask) ParseSubmit(resp *http.Response) (string, error) {
 	if resp.Request != nil && resp.Request.URL != nil {
 		action = klingActionFromPath(resp.Request.URL.Path)
 	}
-	return klingEncodeTaskID(action, parsed.Data.TaskID), nil
+	id := normalizedKlingID(action, parsed.Data.TaskID)
+	if id == "" {
+		return "", ErrMissingUpstreamTaskID
+	}
+	return id, nil
 }
 
 func (klingTask) QueryRequest(ctx context.Context, ch *relay.Channel, credential, upstreamTaskID string) (*http.Request, error) {
@@ -255,20 +307,22 @@ func (klingTask) QueryRequest(ctx context.Context, ch *relay.Channel, credential
 type klingQueryResp struct {
 	Code int `json:"code"`
 	Data struct {
+		TaskID        string `json:"task_id"`
 		TaskStatus    string `json:"task_status"`
 		TaskStatusMsg string `json:"task_status_msg"`
 		TaskResult    struct {
-			Videos []struct {
-				URL      string `json:"url"`
-				Duration string `json:"duration"`
-			} `json:"videos"`
+			Videos []videoOutput `json:"videos"`
 		} `json:"task_result"`
 		FinalUnitDeduction string `json:"final_unit_deduction"` // 字符串浮点，上游实耗单位数
 	} `json:"data"`
 }
 
-func (klingTask) ParseQuery(resp *http.Response) (QueryResult, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+func (a klingTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (klingTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
+	raw, err := readQueryReceipt(resp, remote)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -279,6 +333,9 @@ func (klingTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("kling: query parse: %w", err)
 	}
+	if remote != "" && parsed.Data.TaskID != "" && !upstreamTaskIDMatches(remote, parsed.Data.TaskID) {
+		return QueryResult{}, errRemoteConflict
+	}
 	out := QueryResult{FailReason: parsed.Data.TaskStatusMsg}
 	// 方言：成功态字面量是 "succeed"（非 succeeded/success），全小写；无 queued 态。
 	switch parsed.Data.TaskStatus {
@@ -288,8 +345,8 @@ func (klingTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 		out.Status = StatusRunning
 	case "succeed":
 		out.Status = StatusSucceeded
-		if len(parsed.Data.TaskResult.Videos) > 0 {
-			out.ResultURL = parsed.Data.TaskResult.Videos[0].URL // 多产物只取 [0]
+		if err := out.addVideoOutputs(parsed.Data.TaskResult.Videos); err != nil {
+			return QueryResult{}, err
 		}
 		// A 类结算：final_unit_deduction（字符串浮点）→ ceil → ×1M 伪 token；解析失败回 0 走估算
 		if f, e := strconv.ParseFloat(parsed.Data.FinalUnitDeduction, 64); e == nil && f > 0 {

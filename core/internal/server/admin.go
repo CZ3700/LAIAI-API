@@ -226,18 +226,22 @@ type channelReq struct {
 	CategoryID         uint64            `json:"category_id"`          // 渠道分类 ID（0160，0=未分组）
 	UpstreamCostRatio  *decimal.Decimal  `json:"upstream_cost_ratio"`  // 上游进货成本倍率（0160，默认 1）
 	ThinkingToContent  bool              `json:"thinking_to_content"`  // 将 reasoning_content 折叠为 <think> 文本
+	AppUserMode        *string           `json:"app_user_mode"`
 }
 
 // validateAdvancedFields：converter 枚举 + upstream_path 组合 + advanced_custom 的 SSRF base_url 校验。
 // provider=advanced_custom 或 converter 非空视为 advanced，需过 SSRF。
 func (s *Server) validateAdvancedFields(provider, converter, upstreamPath, baseURL string) error {
 	if !relay.ValidConverter(converter) {
-		return errBadRequest("converter must be none|openai_chat_to_anthropic_messages|openai_chat_to_gemini_generate_content|openai_chat_to_openai_responses")
+		return errBadRequest("converter must be none|openai_chat_to_anthropic_messages|openai_chat_to_gemini_generate_content|openai_chat_to_openai_responses|openai_chat_to_ollama_chat|openai_chat_to_wenxin_rpc|openai_chat_to_zhipu_v3|openai_chat_to_palm_message")
+	}
+	if converter == relay.ConverterToOllama && !relay.ValidOllamaTarget(provider, baseURL) {
+		return errBadRequest("native Ollama chat requires an ollama or advanced_custom service root")
 	}
 	// upstream_path 仅 openai 系 adapter（converter 空/none）生效；配非 openai converter 会被静默丢弃
 	// → fail-loud 拒绝（对抗 review）。
 	if strings.TrimSpace(upstreamPath) != "" && converter != "" && converter != relay.ConverterNone {
-		return errBadRequest("upstream_path only applies to the OpenAI-compatible converter (none); it is ignored by anthropic/gemini/responses converters")
+		return errBadRequest("upstream_path only applies to the OpenAI-compatible converter (none)")
 	}
 	if provider == relay.ProviderAdvancedCustom || converter != "" {
 		allowPrivate := s.getSetting("advanced_custom_allow_private") == "true"
@@ -279,7 +283,7 @@ func marshalMapping(m map[string]string) (string, bool) {
 		return "", true
 	}
 	b, err := json.Marshal(m)
-	if err != nil {
+	if err != nil || relay.ValidateModelMapping(string(b)) != nil {
 		return "", false
 	}
 	return string(b), true
@@ -313,9 +317,19 @@ func (s *Server) adminCreateChannel(c *gin.Context) {
 			return
 		}
 	}
-	enc, err := s.keyring.Encrypt(req.APIKey)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "credential encrypt failed")
+	if !usableChannelKey(req.APIKey) {
+		fail(c, http.StatusBadRequest, "api_key required")
+		return
+	}
+	if relay.CloudKeyProvider(req.Provider) && (!relay.ValidCloudKeyTarget(req.Provider, req.BaseURL, req.Converter, req.UpstreamPath, req.HeaderOverride) ||
+		relay.AppChatProvider(req.Provider) && !relay.ValidAppChatParameters(req.ParamOverride) ||
+		req.Provider == relay.ProviderSparkWS && (strings.TrimSpace(req.Proxy) != "" || !relay.ValidAppChatParameters(req.ParamOverride)) ||
+		!relay.ValidCloudCredential(req.Provider, strings.TrimSpace(req.APIKey)) || req.ModelSyncEnabled) {
+		fail(c, http.StatusBadRequest, "invalid cloud API key channel configuration")
+		return
+	}
+	key, ok := s.channelKeyEdit(c, &req.APIKey)
+	if !ok {
 		return
 	}
 	weight := req.Weight
@@ -327,7 +341,7 @@ func (s *Server) adminCreateChannel(c *gin.Context) {
 		maxTasks = 3 // Seedance 公测档默认
 	}
 	mapping, ok := marshalMapping(req.ModelMapping)
-	if !ok {
+	if !ok || req.Provider == relay.ProviderCozeChat && !relay.ValidCozeBinding(strings.Join(req.Models, ","), mapping) {
 		fail(c, http.StatusBadRequest, "invalid model_mapping")
 		return
 	}
@@ -359,7 +373,7 @@ func (s *Server) adminCreateChannel(c *gin.Context) {
 	ch := &relay.Channel{
 		Name: req.Name, Provider: req.Provider,
 		BaseURL:       strings.TrimRight(req.BaseURL, "/"),
-		CredentialEnc: enc, Models: strings.Join(req.Models, ","),
+		CredentialEnc: key.CredentialEnc, Models: strings.Join(req.Models, ","),
 		Weight: weight, Priority: req.Priority,
 		MaxConcurrentTasks: maxTasks, StrictResponse: 1,
 		ModelMapping: mapping, Proxy: strings.TrimSpace(req.Proxy),
@@ -372,17 +386,27 @@ func (s *Server) adminCreateChannel(c *gin.Context) {
 		CategoryID:        req.CategoryID,
 		UpstreamCostRatio: upstreamRatio,
 	}
+	if relay.LegacyTextConverter(ch.Converter) && (!relay.ValidLegacyTextTarget(ch) ||
+		!relay.ValidLegacyTextCredential(ch.Converter, strings.TrimSpace(req.APIKey))) {
+		fail(c, http.StatusBadRequest, "invalid legacy text channel")
+		return
+	}
+	if req.AppUserMode != nil {
+		cfg, valid := ch.ConfigWithAppUserMode(*req.AppUserMode)
+		if !valid {
+			fail(c, http.StatusBadRequest, "invalid application user mode")
+			return
+		}
+		ch.ConfigJSON = cfg
+	}
 	// 渠道行 + 首个 key 子表行同事务落库（0034 Multi-key）：channels.credential_enc 保留作
 	// legacy mirror，子表行为选 key 的实际来源，与 0034 迁移回填的形态一致。
 	if err := s.db.Transaction(func(tx *gorm.DB) error {
 		if e := tx.Create(ch).Error; e != nil {
 			return e
 		}
-		if e := tx.Create(&relay.ChannelCredential{
-			ChannelID: ch.ID, CredentialEnc: enc,
-			Fingerprint: relay.CredentialFingerprint(req.APIKey),
-			Status:      relay.CredentialActive, ModeWeight: 1,
-		}).Error; e != nil {
+		key.ChannelID = ch.ID
+		if e := tx.Create(key).Error; e != nil {
 			return e
 		}
 		return promoteChannelModelsToListedTx(tx, ch, req.Models)
@@ -413,6 +437,7 @@ type updateChannelReq struct {
 	Priority           *int               `json:"priority"`
 	StrictResponse     *bool              `json:"strict_response"`
 	ThinkingToContent  *bool              `json:"thinking_to_content"`
+	AppUserMode        *string            `json:"app_user_mode"`
 	ModelMapping       *map[string]string `json:"model_mapping"`        // 指针区分"不改"与"清空"
 	Proxy              *string            `json:"proxy"`                // 指针区分"不改"与"清空代理"
 	ParamOverride      *string            `json:"param_override"`       // 指针区分"不改"与"清空"（0033）
@@ -447,8 +472,11 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 	if req.BaseURL != nil {
 		updates["base_url"] = strings.TrimRight(*req.BaseURL, "/")
 	}
-	if len(req.Models) > 0 {
-		updates["models"] = strings.Join(req.Models, ",")
+	var patch channelPatch
+	var modelMids []string
+	if req.Models != nil {
+		patch.models, modelMids = s.resolveCanonicalChannelModels(c.Request.Context(), req.Models)
+		updates["models"] = joinTrim(patch.models)
 	}
 	if req.Weight != nil {
 		updates["weight"] = *req.Weight
@@ -469,6 +497,7 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 			return
 		}
 		updates["model_mapping"] = mapping
+		patch.mapping = *req.ModelMapping
 	}
 	if req.Proxy != nil {
 		updates["proxy"] = strings.TrimSpace(*req.Proxy)
@@ -495,9 +524,10 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 	}
 	// advanced_custom（0036）：converter/upstream_path 变更 + SSRF 复核。converter 或 base_url
 	// 任一改动即按（现有 provider + 生效 converter + 生效 base_url）重跑校验，防改配置绕过 SSRF。
-	if req.Converter != nil || req.UpstreamPath != nil || (req.BaseURL != nil && req.Converter == nil) {
+	changeTarget := req.Converter != nil || req.UpstreamPath != nil || req.BaseURL != nil
+	if changeTarget || req.HeaderOverride != nil || req.ParamOverride != nil || req.APIKey != nil || req.ModelSyncEnabled != nil || req.Proxy != nil {
 		var cur relay.Channel
-		if e := s.db.Select("provider", "base_url", "converter", "upstream_path").First(&cur, id).Error; e != nil {
+		if e := s.db.Select("provider", "base_url", "converter", "upstream_path", "header_override").First(&cur, id).Error; e != nil {
 			fail(c, http.StatusNotFound, "channel not found")
 			return
 		}
@@ -515,9 +545,38 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 		if req.BaseURL != nil {
 			effBaseURL = strings.TrimRight(*req.BaseURL, "/")
 		}
-		if err := s.validateAdvancedFields(cur.Provider, effConverter, effUpstreamPath, effBaseURL); err != nil {
-			fail(c, http.StatusBadRequest, err.Error())
-			return
+		if relay.LegacyTextConverter(cur.Converter) || relay.LegacyTextConverter(effConverter) {
+			// Never repurpose an existing key pool, even if the replacement
+			// root or converter would pass its own creation checks.
+			if effConverter != cur.Converter || effBaseURL != cur.BaseURL || effUpstreamPath != "" ||
+				req.Proxy != nil && strings.TrimSpace(*req.Proxy) != "" ||
+				req.HeaderOverride != nil && !relay.ValidAppChatParameters(*req.HeaderOverride) ||
+				req.ParamOverride != nil && !relay.ValidAppChatParameters(*req.ParamOverride) ||
+				req.APIKey != nil && usableChannelKey(*req.APIKey) && !relay.ValidLegacyTextCredential(effConverter, strings.TrimSpace(*req.APIKey)) ||
+				req.ModelSyncEnabled != nil && *req.ModelSyncEnabled {
+				fail(c, http.StatusBadRequest, "legacy text channels require a dedicated target")
+				return
+			}
+		}
+		if relay.CloudKeyProvider(cur.Provider) {
+			headers := cur.HeaderOverride
+			if req.HeaderOverride != nil {
+				headers = *req.HeaderOverride
+			}
+			if !relay.ValidCloudKeyTarget(cur.Provider, effBaseURL, effConverter, effUpstreamPath, headers) ||
+				relay.AppChatProvider(cur.Provider) && req.ParamOverride != nil && !relay.ValidAppChatParameters(*req.ParamOverride) ||
+				cur.Provider == relay.ProviderSparkWS && (req.Proxy != nil && strings.TrimSpace(*req.Proxy) != "" || req.ParamOverride != nil && !relay.ValidAppChatParameters(*req.ParamOverride)) ||
+				req.APIKey != nil && usableChannelKey(*req.APIKey) && !relay.ValidCloudCredential(cur.Provider, strings.TrimSpace(*req.APIKey)) ||
+				req.ModelSyncEnabled != nil && *req.ModelSyncEnabled {
+				fail(c, http.StatusBadRequest, "invalid cloud API key channel configuration")
+				return
+			}
+		}
+		if changeTarget {
+			if err := s.validateAdvancedFields(cur.Provider, effConverter, effUpstreamPath, effBaseURL); err != nil {
+				fail(c, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 	}
 	auditDetail := "channel config updated"
@@ -545,69 +604,75 @@ func (s *Server) adminUpdateChannel(c *gin.Context) {
 		}
 		updates["credential_mode"] = cm
 	}
-	var syncCredEnc, syncFingerprint string
-	if req.APIKey != nil && *req.APIKey != "" {
-		// 单 key 渠道：api_key 编辑同步到唯一子表行（多 key 渠道请用凭证管理端点，避免歧义）。
-		var active int64
-		s.db.Model(&relay.ChannelCredential{}).Where("channel_id = ? AND status = ?", id, relay.CredentialActive).Count(&active)
-		if active > 1 {
-			fail(c, http.StatusBadRequest, "channel has multiple keys — edit via credential management, not the single api_key field")
-			return
-		}
-		enc, err := s.keyring.Encrypt(*req.APIKey)
-		if err != nil {
-			fail(c, http.StatusInternalServerError, "credential encrypt failed")
-			return
-		}
-		updates["credential_enc"] = enc // legacy mirror
-		syncCredEnc, syncFingerprint = enc, relay.CredentialFingerprint(*req.APIKey)
+	key, ok := s.channelKeyEdit(c, req.APIKey)
+	if !ok {
+		return
 	}
-	if len(updates) == 0 {
+	if key != nil {
+		updates["credential_enc"] = key.CredentialEnc
+	}
+	if len(updates) == 0 && req.AppUserMode == nil {
 		fail(c, http.StatusBadRequest, "nothing to update")
 		return
 	}
-	// 渠道行更新 + api_key 子表同步同事务（对抗 review：否则一方失败会让 legacy mirror 与子表分裂）。
-	notFound := false
-	if err := s.db.Transaction(func(tx *gorm.DB) error {
-		res := tx.Model(&relay.Channel{}).Where("id = ?", id).Updates(updates)
-		if res.Error != nil {
-			return res.Error
+	err = s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		var ch relay.Channel
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND owner_org_id=0", id).Take(&ch).Error; err != nil {
+			return err
 		}
-		if res.RowsAffected == 0 {
-			notFound = true
-			return nil
-		}
-		if syncCredEnc != "" {
-			// api_key 编辑同步到子表：有子表行则更新唯一 active 行，无则插入（迁移未覆盖/首次）。
-			upd := tx.Model(&relay.ChannelCredential{}).
-				Where("channel_id = ? AND status = ?", id, relay.CredentialActive).
-				Updates(map[string]any{"credential_enc": syncCredEnc, "fingerprint": syncFingerprint})
-			if upd.Error != nil {
-				return upd.Error
+		if req.AppUserMode != nil {
+			cfg, valid := ch.ConfigWithAppUserMode(*req.AppUserMode)
+			if !valid {
+				return errChannelConfig
 			}
-			if upd.RowsAffected == 0 {
-				if cerr := tx.Create(&relay.ChannelCredential{
-					ChannelID: id, CredentialEnc: syncCredEnc, Fingerprint: syncFingerprint,
-					Status: relay.CredentialActive, ModeWeight: 1,
-				}).Error; cerr != nil {
-					return cerr
-				}
+			updates["config_json"] = cfg
+		}
+		if ch.Provider == relay.ProviderCozeChat && (req.Models != nil || req.ModelMapping != nil) {
+			models, mapping := ch.Models, ch.ModelMapping
+			if next, ok := updates["models"].(string); ok {
+				models = next
+			}
+			if next, ok := updates["model_mapping"].(string); ok {
+				mapping = next
+			}
+			if !relay.ValidCozeBinding(models, mapping) {
+				return errChannelConfig
 			}
 		}
-		var updatedCh relay.Channel
-		if qerr := tx.Select("id, owner_org_id, status, models").First(&updatedCh, id).Error; qerr == nil {
-			if perr := promoteChannelModelsToListedTx(tx, &updatedCh, splitCSVUnique(updatedCh.Models)); perr != nil {
-				return perr
+		if key != nil {
+			if err := syncSingleChannelKey(tx, &ch, key); err != nil {
+				return err
 			}
 		}
-		return nil
-	}); err != nil {
+		if err := tx.Model(&ch).Where("owner_org_id=0").Updates(updates).Error; err != nil {
+			return err
+		}
+		if patch.models != nil {
+			if err := updateV1ChannelMeta(tx, id, func(meta *v1ChannelMeta) { meta.ModelMids = modelMids }); err != nil {
+				return err
+			}
+		}
+		return s.patchChannelRelations(tx, &ch, patch)
+	})
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		fail(c, http.StatusNotFound, "channel not found")
+		return
+	case errors.Is(err, relay.ErrCredentialUnavailable):
+		fail(c, http.StatusConflict, "use credential rotation")
+		return
+	case errors.Is(err, errChannelKeyScope):
+		fail(c, http.StatusBadRequest, err.Error())
+		return
+	case errors.Is(err, errChannelConfig):
+		fail(c, http.StatusBadRequest, "invalid channel binding")
+		return
+	case err != nil:
 		fail(c, http.StatusInternalServerError, "channel update failed")
 		return
 	}
-	if notFound {
-		fail(c, http.StatusNotFound, "channel not found")
-		return
+	if patch.models != nil {
+		s.invalidateSettingsCache()
 	}
 	s.writeAudit(c, "channel_update", strconv.FormatUint(id, 10), auditDetail)
 	s.invalidateCache(relay.KindChannel, "")
@@ -670,6 +735,9 @@ func (s *Server) adminListChannels(c *gin.Context) {
 			"suggest_disable_reason": ch.SuggestDisableReason, "suggest_disabled_at": ch.SuggestDisabledAt,
 			"category_id": ch.CategoryID, "upstream_cost_ratio": ch.UpstreamCostRatio,
 		})
+		if relay.AppChatProvider(ch.Provider) {
+			out[len(out)-1]["app_user_mode"] = ch.AppUserMode()
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"channels": out})
 }
@@ -681,7 +749,7 @@ func (s *Server) adminDisableChannel(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "invalid channel id")
 		return
 	}
-	res := s.db.Model(&relay.Channel{}).Where("id = ?", id).Update("status", 0)
+	res := s.db.Model(&relay.Channel{}).Where("id = ? AND owner_org_id = 0", id).Update("status", 0)
 	if res.Error != nil || res.RowsAffected == 0 {
 		fail(c, http.StatusNotFound, "channel not found")
 		return
@@ -710,7 +778,7 @@ func (s *Server) adminEnableChannel(c *gin.Context) {
 			return
 		}
 	}
-	res := s.db.Model(&relay.Channel{}).Where("id = ?", id).Update("status", 1)
+	res := s.db.Model(&relay.Channel{}).Where("id = ? AND owner_org_id = 0", id).Update("status", 1)
 	if res.Error != nil || res.RowsAffected == 0 {
 		fail(c, http.StatusNotFound, "channel not found")
 		return
@@ -733,13 +801,35 @@ func (s *Server) adminDeleteChannel(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "invalid channel id")
 		return
 	}
-	res := s.db.Where("id = ?", id).Delete(&relay.Channel{})
-	if res.Error != nil {
-		fail(c, http.StatusInternalServerError, "delete failed")
+	err = s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		if err := relay.EraseCredentialLeases(tx, relay.CredentialTarget{ChannelID: id}); err != nil {
+			return err
+		}
+		if err := tx.Where("channel_id = ?", id).Delete(&relay.ChannelCredential{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("channel_id = ?", id).Delete(&ChannelSubTargetRow{}).Error; err != nil && !isMissingSchemaErr(err) {
+			return err
+		}
+		res := tx.Where("id = ? AND owner_org_id = 0", id).Delete(&relay.Channel{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
+	if errors.Is(err, relay.ErrCredentialReferenced) {
+		fail(c, http.StatusConflict, "detach references to the managed configuration first")
 		return
 	}
-	if res.RowsAffected == 0 {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		fail(c, http.StatusNotFound, "channel not found")
+		return
+	}
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "delete failed")
 		return
 	}
 	s.writeAudit(c, "channel_delete", strconv.FormatUint(id, 10), "channel deleted")
@@ -747,6 +837,8 @@ func (s *Server) adminDeleteChannel(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"deleted": id})
 }
 
+// The original admin form replaces a complete price sheet, including
+// omitted rates. Only the v1 model editor and imports submit partial rates.
 type priceReq struct {
 	Model                string `json:"model" binding:"required"`
 	InputUSDPer1M        string `json:"input_usd_per_1m" binding:"required"`
@@ -760,26 +852,14 @@ type priceReq struct {
 	AudioOutputUSDPer1M  string `json:"audio_output_usd_per_1m"`    // Realtime 音频输出价（0039）
 }
 
-// firstErr：返回首个非 nil 错误。
-func firstErr(errs ...error) error {
-	for _, e := range errs {
-		if e != nil {
-			return e
-		}
+// Some deployments require non-null token rates on INSERT. On conflict,
+// update only the supplied rates, even when the caller supplied zero.
+func upsertPriceColumns(tx *gorm.DB, p *relay.ModelPrice, columns []string) error {
+	conflict := clause.OnConflict{Columns: []clause.Column{{Name: "model"}}, DoNothing: len(columns) == 0}
+	if len(columns) > 0 {
+		conflict.DoUpdates = clause.AssignmentColumns(columns)
 	}
-	return nil
-}
-
-// parseOptNonNegDecimal：解析可选的非负十进制串。空串 → 0；非法/负 → 报错。
-func parseOptNonNegDecimal(s, field string) (decimal.Decimal, error) {
-	if s == "" {
-		return decimal.Zero, nil
-	}
-	v, err := decimal.NewFromString(s)
-	if err != nil || v.IsNegative() {
-		return decimal.Zero, errors.New(field + " must be a non-negative decimal string")
-	}
-	return v, nil
+	return tx.Clauses(conflict).Create(p).Error
 }
 
 // adminUpsertPrice：模型定价 upsert（uk_model_prices_model 兜底）。
@@ -795,44 +875,32 @@ func (s *Server) adminUpsertPrice(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "prices must be non-negative decimal strings")
 		return
 	}
-	img := decimal.Zero
-	if req.ImageUSD != "" {
-		var err error
-		if img, err = decimal.NewFromString(req.ImageUSD); err != nil || img.IsNegative() {
-			fail(c, http.StatusBadRequest, "image_usd must be a non-negative decimal string")
-			return
+	p := &relay.ModelPrice{Model: req.Model, InputUSDPer1M: in, OutputUSDPer1M: out}
+	columns := []string{"input_usd_per_1m", "output_usd_per_1m"}
+	for _, rate := range []struct {
+		column string
+		raw    string
+		dst    *decimal.Decimal
+	}{
+		{"image_usd", req.ImageUSD, &p.ImageUSD},
+		{"cached_input_usd_per_1m", req.CachedInputUSDPer1M, &p.CachedInputUSDPer1M},
+		{"per_call_usd", req.PerCallUSD, &p.PerCallUSD},
+		{"tts_usd_per_1k_chars", req.TTSPer1KChars, &p.TTSPer1KChars},
+		{"transcription_usd_per_call", req.TranscriptionPerCall, &p.TranscriptionPerCall},
+		{"audio_input_usd_per_1m", req.AudioInputUSDPer1M, &p.AudioInputUSDPer1M},
+		{"audio_output_usd_per_1m", req.AudioOutputUSDPer1M, &p.AudioOutputUSDPer1M},
+	} {
+		if rate.raw != "" {
+			v, err := decimal.NewFromString(rate.raw)
+			if err != nil || v.IsNegative() {
+				fail(c, http.StatusBadRequest, rate.column+" must be a non-negative decimal string")
+				return
+			}
+			*rate.dst = v
 		}
+		columns = append(columns, rate.column)
 	}
-	cachedIn := decimal.Zero
-	if req.CachedInputUSDPer1M != "" {
-		var err error
-		if cachedIn, err = decimal.NewFromString(req.CachedInputUSDPer1M); err != nil || cachedIn.IsNegative() {
-			fail(c, http.StatusBadRequest, "cached_input_usd_per_1m must be a non-negative decimal string")
-			return
-		}
-	}
-	perCall, e1 := parseOptNonNegDecimal(req.PerCallUSD, "per_call_usd")
-	tts, e2 := parseOptNonNegDecimal(req.TTSPer1KChars, "tts_usd_per_1k_chars")
-	transcribe, e3 := parseOptNonNegDecimal(req.TranscriptionPerCall, "transcription_usd_per_call")
-	audioIn, e4 := parseOptNonNegDecimal(req.AudioInputUSDPer1M, "audio_input_usd_per_1m")
-	audioOut, e5 := parseOptNonNegDecimal(req.AudioOutputUSDPer1M, "audio_output_usd_per_1m")
-	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil {
-		fail(c, http.StatusBadRequest, firstErr(e1, e2, e3, e4, e5).Error())
-		return
-	}
-	p := &relay.ModelPrice{
-		Model: req.Model, InputUSDPer1M: in, OutputUSDPer1M: out, ImageUSD: img, CachedInputUSDPer1M: cachedIn,
-		PerCallUSD: perCall, TTSPer1KChars: tts, TranscriptionPerCall: transcribe,
-		AudioInputUSDPer1M: audioIn, AudioOutputUSDPer1M: audioOut,
-	}
-	err := s.db.Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "model"}},
-		DoUpdates: clause.AssignmentColumns([]string{
-			"input_usd_per_1m", "output_usd_per_1m", "image_usd", "cached_input_usd_per_1m",
-			"per_call_usd", "tts_usd_per_1k_chars", "transcription_usd_per_call",
-			"audio_input_usd_per_1m", "audio_output_usd_per_1m",
-		}),
-	}).Create(p).Error
+	err := upsertPriceColumns(s.db.WithContext(c.Request.Context()), p, columns)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "price upsert failed")
 		return
@@ -869,7 +937,7 @@ func (s *Server) adminTestChannel(c *gin.Context) {
 		return
 	}
 	ch := &relay.Channel{}
-	if err := s.db.First(ch, id).Error; err != nil {
+	if err := s.db.Where("owner_org_id = 0").First(ch, id).Error; err != nil {
 		fail(c, http.StatusNotFound, "channel not found")
 		return
 	}
@@ -1183,7 +1251,7 @@ func (s *Server) adminCheckKey(c *gin.Context) {
 	req.Provider = strings.TrimSpace(req.Provider)
 	req.APIKey = strings.TrimSpace(req.APIKey)
 	req.BaseURL = strings.TrimSpace(req.BaseURL)
-	if req.Provider == "" || req.APIKey == "" {
+	if req.Provider == "" || !usableChannelKey(req.APIKey) {
 		fail(c, http.StatusBadRequest, "provider and api_key are required")
 		return
 	}
@@ -1213,6 +1281,15 @@ func (s *Server) adminProbeChannel(c *gin.Context) {
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		fail(c, http.StatusBadRequest, "api_key and base_url required")
+		return
+	}
+	req.APIKey = strings.TrimSpace(req.APIKey)
+	if !usableChannelKey(req.APIKey) {
+		fail(c, http.StatusBadRequest, "api_key required")
+		return
+	}
+	if !relay.SupportsModelProbe(req.Provider) {
+		fail(c, http.StatusBadRequest, "provider does not support model discovery")
 		return
 	}
 	// SSRF（对抗 review）：probe 曾用裸客户端可打内网/metadata 并回显响应。

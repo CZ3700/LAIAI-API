@@ -9,7 +9,7 @@ import (
 	"github.com/laiai/laiai-next/core/internal/relay"
 )
 
-// 模型元数据（gap P2-D，0026）：厂商/分类/标签/描述/上下文长度/图标。纯展示，不参与计费/路由。
+// 模型元数据（gap P2-D，0026）：厂商/分类/标签/描述/上下文长度/图标。模型窗口参与同名物理模型候选校验，不参与计费。
 
 type ModelMeta struct {
 	Model         string `gorm:"column:model;primaryKey" json:"model"`
@@ -80,6 +80,7 @@ func (s *Server) adminUpsertModelMeta(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "save failed")
 		return
 	}
+	s.relay.InvalidateCache(relay.KindChannel, "")
 	s.writeAudit(c, "model_meta_upsert", req.Model, "set model metadata")
 	c.JSON(http.StatusOK, gin.H{"model": req.Model})
 }
@@ -103,7 +104,7 @@ func (s *Server) adminFetchChannelModels(c *gin.Context) {
 		return
 	}
 	var ch relay.Channel
-	if e := s.db.First(&ch, id).Error; e != nil {
+	if e := s.db.Where("owner_org_id = 0").First(&ch, id).Error; e != nil {
 		fail(c, http.StatusNotFound, "channel not found")
 		return
 	}

@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -111,5 +112,22 @@ func TestFailedMigrationRollsBackAndStops(t *testing.T) {
 	}
 	if len(applied) != 1 || len(pending) != 2 {
 		t.Fatalf("status applied=%v pending=%v", applied, pending)
+	}
+}
+
+func TestSplitRouteTrigger(t *testing.T) {
+	statements := splitStatements(`-- introduction
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $f$
+BEGIN
+  PERFORM 'a;--b'; -- function comment
+  RETURN NEW;
+END;
+$f$;
+INSERT INTO t VALUES ('x;--y','a'';b');-- comment
+/* before /* nested ; */ next */
+CREATE TABLE "semi;colon" (value TEXT);
+`)
+	if len(statements) != 3 || !strings.Contains(statements[0], "RETURN NEW;") || !strings.Contains(statements[1], "'x;--y'") || !strings.HasPrefix(statements[2], "CREATE TABLE") {
+		t.Fatalf("statement split: %q", statements)
 	}
 }
