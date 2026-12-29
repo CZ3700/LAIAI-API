@@ -42,7 +42,12 @@ type feedbackBus struct {
 }
 
 func newFeedback(mode string) *feedbackBus {
-	return &feedbackBus{mode: mode, seed: maphash.MakeSeed(), facts: make(chan routeObservation, 4096), plans: make(chan routePlan, 128)}
+	bus := &feedbackBus{mode: mode, facts: make(chan routeObservation, 4096)}
+	if mode != "off" {
+		bus.seed = maphash.MakeSeed()
+		bus.plans = make(chan routePlan, 128)
+	}
+	return bus
 }
 func (b *feedbackBus) record(f routeObservation) {
 	select {
@@ -63,8 +68,15 @@ func (b *feedbackBus) refresh(now time.Time, history []routeObservation, pending
 	if old != nil && now.Sub(old.at) < refreshInterval {
 		return
 	}
+	next := &policySnapshot{at: now, legacy: aggregateChanStats(now, history)}
+	// The legacy selection policies still need their snapshot when the
+	// adaptive planner is disabled or no route has requested a plan.
+	if b.mode == "off" || (len(pending) == 0 && (old == nil || len(old.choices) == 0)) {
+		b.latest.Store(next)
+		return
+	}
 	data := aggregateObservations(now, history)
-	next := &policySnapshot{at: now, choices: make(map[planKey]scoredPlan), legacy: aggregateChanStats(now, history)}
+	next.choices = make(map[planKey]scoredPlan)
 	if old != nil {
 		for k, v := range old.choices {
 			if now.Unix()-v.used.Load() > int64(slowWindow/time.Second) {

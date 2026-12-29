@@ -113,7 +113,13 @@ func (r *Relay) newAttemptTrace(ctx context.Context, keyOrg uint64, ch *Channel,
 	t := &attemptTrace{client: ctx, start: time.Now(), clock: time.Now, metrics: &r.metrics, recorder: r.Rec, wire: w, feedback: r.feedback.Load()}
 	a := &t.row
 	if t.feedback != nil {
-		t.key = sampleKey{spec.class(), measuredTarget(ch, spec.model)}
+		if t.feedback.mode == "off" {
+			// Legacy latency and throughput only group by model and parent channel.
+			t.key.class.model = spec.model
+			t.key.target.parent = ch.ID
+		} else {
+			t.key = sampleKey{spec.class(), measuredTarget(ch, spec.model)}
+		}
 	}
 	if req, ok := ctx.Value(phaseKey{}).(*requestPhases); ok {
 		t.start = req.start
