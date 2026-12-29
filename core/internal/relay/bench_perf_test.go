@@ -213,10 +213,15 @@ func TestStreamPayloadHeapUnpinning(t *testing.T) {
 		t.Fatalf("jsonUnmarshalFast err = %v", err)
 	}
 
-	p := &chatPayload{raw: raw, buf: buf, req: parsed}
+	env := &protocolEnvelope{operation: ModeChat}
+	if issue := env.inspect(parsed, raw); issue != nil {
+		t.Fatal(issue)
+	}
+	env.demand.body = parsed
+	p := &chatPayload{raw: raw, buf: buf, req: parsed, protocol: env}
 	p.release()
-	if p.raw != nil || p.buf != nil || p.req != nil {
-		t.Fatalf("expected payload references to be nil after release: %+v", p)
+	if p.raw != nil || p.buf != nil || p.req != nil || env.blocks != nil || env.demand.body != nil || env.chatInput != nil {
+		t.Fatal("request data retained after stream handoff")
 	}
 	p.release() // idempotent safety check
 }
