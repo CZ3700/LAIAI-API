@@ -1,0 +1,67 @@
+插件	协议	操作	方法	路径	输入	模式	状态
+alibaba	openai_image	edit	POST	/v1/images/edits	json|multipart		未测
+alibaba	openai_image	generate	POST	/v1/images/generations	json		未测
+alibaba	openai_responses	create	POST	/v1/responses	json	stream,sync,background	未测
+alibaba	openai_responses	retrieve	GET	/v1/responses/:response_id	none		未测
+alibaba	openai_video	content	GET	/v1/videos/:task_id/content	none		未测
+alibaba	openai_video	content	HEAD	/v1/videos/:task_id/content	none		未测
+alibaba	openai_video	create	POST	/v1/videos	json|multipart		未测
+alibaba	openai_video	retrieve	GET	/v1/videos/:task_id	none		未测
+doubao	openai_image	edit	POST	/v1/images/edits	json|multipart		未测
+doubao	openai_image	generate	POST	/v1/images/generations	json		未测
+doubao	openai_responses	create	POST	/v1/responses	json	stream,sync,background	未测
+doubao	openai_responses	retrieve	GET	/v1/responses/:response_id	none		未测
+doubao	openai_video	content	GET	/v1/videos/:task_id/content	none		未测
+doubao	openai_video	content	HEAD	/v1/videos/:task_id/content	none		未测
+doubao	openai_video	create	POST	/v1/videos	json|multipart		未测
+doubao	openai_video	retrieve	GET	/v1/videos/:task_id	none		未测
+google	openai_responses	create	POST	/v1/responses	json	stream,sync,background	未测
+google	openai_responses	retrieve	GET	/v1/responses/:response_id	none		未测
+google	openai_video	content	GET	/v1/videos/:task_id/content	none		未测
+google	openai_video	content	HEAD	/v1/videos/:task_id/content	none		未测
+google	openai_video	create	POST	/v1/videos	json|multipart		未测
+google	openai_video	retrieve	GET	/v1/videos/:task_id	none		未测
+hailuo	openai_responses	create	POST	/v1/responses	json	stream,sync,background	未测
+hailuo	openai_responses	retrieve	GET	/v1/responses/:response_id	none		未测
+hailuo	openai_video	content	GET	/v1/videos/:task_id/content	none		未测
+hailuo	openai_video	content	HEAD	/v1/videos/:task_id/content	none		未测
+hailuo	openai_video	create	POST	/v1/videos	json|multipart		未测
+hailuo	openai_video	retrieve	GET	/v1/videos/:task_id	none		未测
+jimeng	openai_responses	create	POST	/v1/responses	json	stream,sync,background	未测
+jimeng	openai_responses	retrieve	GET	/v1/responses/:response_id	none		未测
+jimeng	openai_video	content	GET	/v1/videos/:task_id/content	none		未测
+jimeng	openai_video	content	HEAD	/v1/videos/:task_id/content	none		未测
+jimeng	openai_video	create	POST	/v1/videos	json|multipart		未测
+jimeng	openai_video	retrieve	GET	/v1/videos/:task_id	none		未测
+kling	openai_responses	create	POST	/v1/responses	json	stream,sync,background	未测
+kling	openai_responses	retrieve	GET	/v1/responses/:response_id	none		未测
+kling	openai_video	content	GET	/v1/videos/:task_id/content	none		未测
+kling	openai_video	content	HEAD	/v1/videos/:task_id/content	none		未测
+kling	openai_video	create	POST	/v1/videos	json|multipart		未测
+kling	openai_video	retrieve	GET	/v1/videos/:task_id	none		未测
+sora	openai_responses	create	POST	/v1/responses	json	stream,sync,background	未测
+sora	openai_responses	retrieve	GET	/v1/responses/:response_id	none		未测
+sora	openai_video	content	GET	/v1/videos/:task_id/content	none		未测
+sora	openai_video	content	HEAD	/v1/videos/:task_id/content	none		未测
+sora	openai_video	create	POST	/v1/videos	json|multipart		未测
+sora	openai_video	retrieve	GET	/v1/videos/:task_id	none		未测
+sunoapi	openai_responses	create	POST	/v1/responses	json	stream,sync,background	未测
+sunoapi	openai_responses	retrieve	GET	/v1/responses/:response_id	none		未测
+vertex-ai	openai_responses	create	POST	/v1/responses	json	stream,sync,background	未测
+vertex-ai	openai_responses	retrieve	GET	/v1/responses/:response_id	none		未测
+vertex-ai	openai_video	content	GET	/v1/videos/:task_id/content	none		未测
+vertex-ai	openai_video	content	HEAD	/v1/videos/:task_id/content	none		未测
+vertex-ai	openai_video	create	POST	/v1/videos	json|multipart		未测
+vertex-ai	openai_video	retrieve	GET	/v1/videos/:task_id	none		未测
+vidu	openai_responses	create	POST	/v1/responses	json	stream,sync,background	未测
+vidu	openai_responses	retrieve	GET	/v1/responses/:response_id	none		未测
+vidu	openai_video	content	GET	/v1/videos/:task_id/content	none		未测
+vidu	openai_video	content	HEAD	/v1/videos/:task_id/content	none		未测
+vidu	openai_video	create	POST	/v1/videos	json|multipart		未测
+vidu	openai_video	retrieve	GET	/v1/videos/:task_id	none		未测
+xai	openai_responses	create	POST	/v1/responses	json	stream,sync,background	未测
+xai	openai_responses	retrieve	GET	/v1/responses/:response_id	none		未测
+xai	openai_video	content	GET	/v1/videos/:task_id/content	none		未测
+xai	openai_video	content	HEAD	/v1/videos/:task_id/content	none		未测
+xai	openai_video	create	POST	/v1/videos	json|multipart		未测
+xai	openai_video	retrieve	GET	/v1/videos/:task_id	none		未测

@@ -182,8 +182,9 @@ func shutdownCore(srv *http.Server, jobs *mainJobs, requests *drainTracker, canc
 	requests.seal()
 	jobs.stop()
 	var failures []error
+	grace := minTime(time.Now().Add(budgets.http), deadline.Add(-budgets.recorder))
 	if srv != nil {
-		ctx, cancel := context.WithDeadline(context.Background(), minTime(time.Now().Add(budgets.http), deadline.Add(-budgets.recorder)))
+		ctx, cancel := context.WithDeadline(context.Background(), grace)
 		err := srv.Shutdown(ctx)
 		cancel()
 		if err != nil {
@@ -193,6 +194,7 @@ func shutdownCore(srv *http.Server, jobs *mainJobs, requests *drainTracker, canc
 	// Shutdown alone does not cancel active handlers or hijacked connections.
 	// BaseContext reaches both; the outer tracker waits until their call stack
 	// (including late-response evidence persistence) actually returns.
+	waitInFlight(grace, requests, jobs)
 	cancelRequests()
 	joinCtx, joinCancel := context.WithDeadline(context.Background(), deadline.Add(-budgets.recorder))
 	defer joinCancel()

@@ -3,17 +3,19 @@
 // 约定：
 //   - 迁移文件命名 NNNN_name.sql（NNNN 递增，字典序即执行序），存于仓库 migrations/
 //   - 每个文件在单事务内执行；失败整体回滚，已应用版本记录在 schema_migrations
-//   - 文件内语句以 ";" 结尾分割；**字符串字面量中禁止出现分号**（项目纪律，换取无解析器依赖）
+//   - 按引号和注释外的分号切分，支持 PostgreSQL 美元引号函数体
 //   - 只有 Up，没有 Down——回滚靠备份恢复（旧平台 Migration runbook 决策延续）
 package migrate
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io/fs"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
@@ -34,7 +36,7 @@ func (Record) TableName() string { return "schema_migrations" }
 // 多副本安全：PostgreSQL 上整个迁移流程用会话级 pg_advisory_lock 串行化——N 个 core 副本同时启动时
 // 只有一个进程执行迁移，其余阻塞到它释放后再跑（届时迁移已全部 applied，各自空过）。锁持在一条
 // 专用连接上直到显式 pg_advisory_unlock。SQLite 测试方言无 advisory lock，靠单连接串行兜底。
-func Up(db *gorm.DB, fsys fs.FS) ([]string, error) {
+func Up(db *gorm.DB, fsys fs.FS) (ran []string, err error) {
 	if db.Dialector.Name() != "postgres" {
 		return up(db, fsys)
 	}
@@ -42,17 +44,38 @@ func Up(db *gorm.DB, fsys fs.FS) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("migrate: db handle: %w", err)
 	}
-	ctx := context.Background()
+	ctx := db.Statement.Context
 	conn, err := sqlDB.Conn(ctx) // 专用连接：锁随此连接的会话存活，直到 pg_advisory_unlock
 	if err != nil {
 		return nil, fmt.Errorf("migrate: dedicated conn: %w", err)
 	}
 	defer conn.Close()
+	// If lock ownership is uncertain, never put the session back in the pool.
+	discard := func() { _ = conn.Raw(func(any) error { return driver.ErrBadConn }) }
 	if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", advisoryLockID); err != nil {
+		discard()
 		return nil, fmt.Errorf("migrate: acquire advisory lock: %w", err)
 	}
-	defer conn.ExecContext(ctx, "SELECT pg_advisory_unlock($1)", advisoryLockID) //nolint:errcheck
-	return up(db, fsys)
+	defer func() {
+		// Cancellation must stop further migrations, but allow bounded cleanup.
+		release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		var released bool
+		unlockErr := conn.QueryRowContext(release, "SELECT pg_advisory_unlock($1)", advisoryLockID).Scan(&released)
+		if unlockErr == nil && !released {
+			unlockErr = errors.New("session did not hold advisory lock")
+		}
+		if unlockErr != nil {
+			discard()
+			err = errors.Join(err, fmt.Errorf("migrate: release advisory lock: %w", unlockErr))
+		}
+	}()
+
+	// Keep every per-file transaction on the lock holder. Borrowing a second
+	// slot can deadlock a bounded pool and outlive the session that held the lock.
+	locked := db.WithContext(ctx)
+	locked.Statement.ConnPool = conn
+	return up(locked, fsys)
 }
 
 // up 是迁移主体（被 Up 在持有 advisory lock 后调用；SQLite 直接调）。
@@ -159,29 +182,4 @@ func isAlreadyExists(err error) bool {
 	return strings.Contains(s, "already exists") ||
 		strings.Contains(s, "duplicate column") ||
 		strings.Contains(s, "duplicate key")
-}
-
-// splitStatements 去掉 -- 行注释后按 ";" 切分。
-func splitStatements(src string) []string {
-	var sb strings.Builder
-	for _, line := range strings.Split(src, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "--") {
-			continue
-		}
-		// 行内 -- 注释（前提：字符串字面量内无 "--"，项目纪律内可接受）
-		if idx := strings.Index(line, "--"); idx >= 0 {
-			line = line[:idx]
-		}
-		sb.WriteString(line)
-		sb.WriteString("\n")
-	}
-	parts := strings.Split(sb.String(), ";")
-	var out []string
-	for _, p := range parts {
-		if s := strings.TrimSpace(p); s != "" {
-			out = append(out, s)
-		}
-	}
-	return out
 }

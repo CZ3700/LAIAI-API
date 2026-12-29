@@ -6,15 +6,11 @@ package relay
 // + 凭证解密 + build + clientFor(proxy/SSRF).Do + classifyUpstreamError 处置 + noteKeyFailure(禁 key) +
 // exclude 换渠道 + 全失败释放 hold/透传上游错误。
 //
-// 行为保真（与 audioForward 逐字一致，红线：资金/流式/透传语义不变）：hold 只在**全失败**时释放一次
-// （成功路径由调用方 settle）；build 返回 unsupported 哨兵 → 400 终止不换渠道；classify 的
-// 禁渠道/可重试/透传语义、健康分喂点、noteKeyFailure(credID) 全部照旧。**唯一有意统一**：每次上游错误
-// attempt 都记一条 debug 级 warn（此前仅 embeddings/images 有，audio/rerank/images_edit 补齐——纯观测增强）。
-
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
 
@@ -24,13 +20,22 @@ import (
 	"github.com/laiai/laiai-next/core/internal/ledger"
 )
 
+// Only locally constructed validation messages are safe to return. Never
+// turn a transport or provider error string into a response body.
+type relayInputError struct{ message string }
+
+func (e *relayInputError) Error() string { return e.message }
+
 // forwardOpts：一次非 chat 换渠道转发的模态参数。
 type forwardOpts struct {
-	model       string // 选路模型名（对外名）
-	key         *identity.APIKey
-	hold        *ledger.Hold // 提交时冻结的 hold（全失败时 release）
-	unsupported error        // build 返回它（==）→ 该 provider 不支持本模态，400 终止不换渠道
-	modality    string       // 400 消息/finish brief 用："embeddings"/"rerank"/"audio"/"image generation"/"image editing"
+	dispatchClass  string
+	eligible       func(*Channel) bool
+	boundInput     int64
+	model          string // 选路模型名（对外名）
+	key            *identity.APIKey
+	hold           *ledger.Hold // 提交时冻结的 hold（全失败时 release）
+	unsupported    error        // build 返回它（==）→ 该 provider 不支持本模态，400 终止不换渠道
+	modality       string       // 400 消息/finish brief 用："embeddings"/"rerank"/"audio"/"image generation"/"image editing"
 	logLabel       string       // 日志前缀："embeddings"/"rerank"/"audio"/"images"/"image-edit"
 	policy         string       // 路由策略（0043，resolveRoutePolicy 求解；空=order 默认加权随机）
 	attemptTimeout time.Duration
@@ -47,57 +52,89 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 	exclude := map[uint64]bool{}
 	failedSubs := map[uint64]bool{}
 	var lastStatus int
-	var lastBody []byte
-	snap, snapErr := r.cachedRouteSnapshot() // 取一次预编译路由快照，maxAttempts 次重试复用（WS-2）
-	breaker := r.newBreakerPicker()          // 熔断闸（breaker.go）：与 chat 主循环同款
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	dispatched := dispatchedRoute(inv)
+	wire := trackWire(c)
+	var budget retryBudget
+	budget.spec = attemptSpec{operation: o.modality, protocol: inv.Protocol, stream: inv.IsStream, model: o.model}
+	if r.windows.Policy.StrictTPM || o.boundInput > 0 || o.modality == "embeddings" || o.modality == "rerank" {
+		budget.tokens = &tokenWindow{key: o.key, model: o.model}
+	}
+	total := o.attemptTimeout
+	if total <= 0 {
+		total = upstreamTimeout
+	}
+	ctx := c.Request.Context()
+	budget.start(ctx, total, r.dispatchLimit)
+	effects := o.modality != "embeddings" && o.modality != "rerank"
+	class := "interactive"
+	if effects {
+		class = "media"
+	}
+	class = cmp.Or(o.dispatchClass, class)
+	handedOff := false
+	defer func() {
+		if !handedOff && budget.lease != nil {
+			budget.lease.Close()
+			budget.finishTrace()
+			budget.circuit.Finish(CircuitCanceled)
+		}
+	}()
+
+	snap, snapErr := r.requestRoute(c.Request.Context()) // 取一次预编译路由快照，maxAttempts 次重试复用（WS-2）
+	cursor := newRouteCursor(r, o.key, snap, o.model, exclude, failedSubs, o.policy, nil, 0)
+	cursor.spec, cursor.effects = budget.spec, effects
+	// Admission skips are bounded by unique candidates, independent of the
+	// transport retry budget. Reselect only from this frozen request view.
+	for scan := 0; scan <= cursor.maxScans; scan++ {
+
 		if snapErr != nil {
 			break
 		}
-		ch, pickErr := r.pickRoutedChannel(c.Request.Context(), o.key, snap, o.model, attempt, exclude, failedSubs, o.policy, nil, 0)
+		ch, pickErr := cursor.next(ctx)
+		budget.spec.routeTime = time.Now()
 		if pickErr != nil {
-			if !breaker.reopen(exclude) {
-				break
-			}
-			ch, pickErr = r.pickRoutedChannel(c.Request.Context(), o.key, snap, o.model, attempt, exclude, failedSubs, o.policy, nil, 0)
-			if pickErr != nil {
-				break
-			}
+			break
 		}
-		if !breaker.admit(ch.ID, exclude) {
-			attempt-- // 熔断摘除不烧重试预算
+		if o.eligible != nil && !o.eligible(ch) {
+			cursor.fail(ch, 0, false)
 			continue
 		}
-		inv.Attempts = attempt + 1
+		if !budget.prepare(ctx, wire) {
+			if lastStatus == 0 {
+				lastStatus = http.StatusGatewayTimeout
+			}
+			break
+		}
 		inv.ChannelID, inv.Provider = ch.ID, ch.Provider
 		inv.ChannelConfigID = ch.SelectedConfigID
 		if ch.SelectedGroup != "" {
 			inv.GroupName = ch.SelectedGroup
 		}
-		credID, credEnc, prePlain, credOK := r.selectCredentialResolved(ch) // 选 key（0034 Multi-key）
+		if usesOperationExtension(c, ch) {
+			r.release(o.hold.ID)
+			finish(invocation.StatusUpstreamError, http.StatusBadRequest, "unsupported adapter operation")
+			relayErr(c, http.StatusBadRequest, "unsupported adapter operation")
+			return nil, nil, true
+		}
+		credID, credEnc, credential, credOK := r.dispatchCredential(c.Request.Context(), ch, o.key.OrgID, 0, o.model) // 选 key（0034 Multi-key）
 		if !credOK {
 			r.Log.Error("channel has no usable credential", "channel", ch.ID)
-			MarkAttemptFailed(ch, exclude, failedSubs)
-			lastStatus, lastBody = http.StatusServiceUnavailable, []byte(`{"error":{"message":"upstream configuration error"}}`)
+			cursor.fail(ch, credID, true)
+			dispatched.local = true
+			lastStatus = http.StatusServiceUnavailable
 			continue
 		}
-		credential, e := r.decryptChannelCredential(credEnc, prePlain)
-		if e != nil {
-			r.Log.Error("channel credential decrypt failed", "channel", ch.ID, "cred", credID, "err", e)
-			MarkAttemptFailed(ch, exclude, failedSubs)
-			lastStatus, lastBody = http.StatusServiceUnavailable, []byte(`{"error":{"message":"upstream configuration error"}}`)
-			continue
-		}
-		attBudget := o.attemptTimeout
-		if attBudget <= 0 {
-			attBudget = upstreamTimeout
-		}
-		attCtx, attCancel := context.WithTimeout(c.Request.Context(), attBudget)
-		upReq, e := o.build(attCtx, ch, credential)
+		attCtx, attCancel := context.WithDeadline(ctx, budget.deadline)
+		upReq, e := o.build(r.credentialContext(attCtx, ch, credID), ch, credential)
 		if e != nil {
 			attCancel()
 			// build 失败 = 请求不合法，不换渠道：释放 hold + 转译（unsupported→400，其余→500）。
 			r.release(o.hold.ID)
+			if inputErr, ok := e.(*relayInputError); ok {
+				finish(invocation.StatusUpstreamError, http.StatusBadRequest, inputErr.message)
+				relayErr(c, http.StatusBadRequest, inputErr.message)
+				return nil, nil, true
+			}
 			if e == o.unsupported {
 				finish(invocation.StatusUpstreamError, http.StatusBadRequest, "provider lacks "+o.modality)
 				relayErr(c, http.StatusBadRequest, fmt.Sprintf("provider %q does not support %s", ch.Provider, o.modality))
@@ -107,62 +144,205 @@ func (r *Relay) forwardWithFailover(c *gin.Context, inv *invocation.Invocation, 
 			relayErr(c, http.StatusInternalServerError, "upstream request build failed")
 			return nil, nil, true
 		}
-		resp, e = r.clientFor(ch).Do(upReq)
+		if budget.tokens != nil && !r.windows.Policy.StrictTPM {
+			budget.tokens.estimate = cmp.Or(o.boundInput, max(1, (upReq.ContentLength+3)/4))
+		}
+		if allowed, skip := r.admitAttempt(ctx, o.key, ch, attemptCredential{credID, o.model, credEnc}, &budget, wire, upReq, inv.RequestID, class); !allowed {
+			if upReq.Body != nil {
+				_ = upReq.Body.Close()
+			}
+			attCancel()
+			lastStatus = budget.status
+			dispatched.local = budget.admissionDenied
+			if skip {
+				cursor.fail(ch, credID, budget.credentialDenied)
+				continue
+			}
+			break
+		}
+		inv.Attempts = budget.calls
+		dispatched = dispatchedRoute(inv)
+		var sent bool
+		resp, sent, e = r.sendChatRequest(ch, nil, credID, credEnc, upReq)
+		budget.accountLimited = budget.recordCredentialResponse(ctx, r.DB, ch, credID, o.model, credEnc, resp)
+		if e != nil || resp != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+			rejected := resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 408
+			r.settleTokens(ctx, budget.tokens, 0, !sent || rejected)
+		}
 		if e != nil {
+			firstTimedOut := context.Cause(upReq.Context()) == errFirstProgress
+			budget.trace.fail(sent, 0, firstTimedOut || errors.Is(e, context.DeadlineExceeded), !sent && !firstTimedOut && budget.calls < budget.limit)
+			budget.lease.Close()
+			if firstTimedOut {
+				attCancel()
+				budget.circuit.Finish(CircuitFailure)
+				r.observe(ch.ID, false)
+				lastStatus = http.StatusGatewayTimeout
+				inv.UpstreamErrorCode = "first_progress_timeout"
+				break
+			}
 			attCancel()
 			// 下游 ctx 取消（客户端断连）不是渠道故障，不喂健康分/熔断并终止（对抗 review 修，同 chat 主循环）
 			if c.Request.Context().Err() != nil {
+				budget.circuit.Finish(CircuitCanceled)
 				r.release(o.hold.ID)
 				finish(invocation.StatusUpstreamError, 499, "client disconnected")
 				return nil, nil, true
 			}
-			r.Log.Warn(o.logLabel+" upstream unreachable", "channel", ch.ID, "err", e)
-			r.observe(ch.ID, false)     // 健康分：网络不可达
-			r.breakerNote(ch.ID, false) // 熔断：不可达计一次
-			MarkAttemptFailed(ch, exclude, failedSubs)
-			lastStatus, lastBody = http.StatusBadGateway, []byte(`{"error":{"message":"upstream unreachable"}}`)
+			r.Log.Warn(o.logLabel+" upstream unreachable", "channel", ch.ID, "sent", sent)
+			r.observe(ch.ID, false)               // 健康分：网络不可达
+			budget.circuit.Finish(CircuitFailure) // 熔断：不可达计一次
+			cursor.fail(ch, 0, false)
+			budget.transportFailure(sent)
+			lastStatus = budget.status
 			resp = nil
+			if !budget.eligible(ctx, wire, 0) {
+				break
+			}
 			continue
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			r.enableChannelIfDisabled(ch)
-			r.resetKeyFailures(credID)
-			r.breakerNote(ch.ID, true) // 熔断：成功即闭合
+			c.Set(forwardKey, &forwardAttempt{dispatch: budget.lease.Context, trace: budget.trace, tokens: budget.tokens, ch: ch, credID: credID, credentialEnc: credEnc, wire: wire, circuit: budget.circuit, release: budget.lease.Close})
+			handedOff = true
 			inv.UpstreamErrorCode = "" // 成功清前次失败尝试的错误码（对抗 review，同 chat 主循环）
 			resp.Body = wrapBodyCancel(resp.Body, attCancel)
 			return resp, ch, false // 成功：winCh=ch，hold 留给调用方 settle
 		}
-		attCancel()
-		errReader := wrapCompressedBody(resp)
-		errBody, _ := io.ReadAll(io.LimitReader(errReader, maxErrorBodyBytes))
-		_ = errReader.Close()
-		r.breakerNote(ch.ID, resp.StatusCode < 500) // 熔断口径：仅 5xx 计失败
+		errBody, truncated := readRejection(resp, attCancel)
+		budget.lease.Close()
+		if resp.StatusCode == 404 {
+			r.markModelForProbe(ctx, ch, o.model)
+		}
 		disp := classifyUpstreamError(ch.Provider, resp.StatusCode, errBody)
 		inv.UpstreamErrorCode = upstreamErrorCode(disp.Reason, errBody) // 排障闭环（0045）
-		if healthPenalty(disp, resp.StatusCode) {
+		if truncated {
+			inv.UpstreamErrorCode = "upstream_error_body_truncated"
+		}
+		budget.reject(ctx, r, resp, disp.replayCode, disp, effects)
+		budget.trace.fail(true, resp.StatusCode, false, budget.eligible(ctx, wire, 0))
+		if healthPenalty(disp, resp.StatusCode) && !(disp.DisableChannel && ch.SelectedConfigID != 0) {
 			r.observe(ch.ID, false) // 健康分：仅渠道整体可靠性失败（5xx/429/硬故障）；渠道特有 4xx 不计
 		}
 		r.Log.Warn(o.logLabel+" upstream error", "channel", ch.ID, "status", resp.StatusCode,
 			"disable", disp.DisableChannel, "retryable", disp.Retryable)
 		if disp.DisableChannel {
-			r.noteSuggestDisable(ch.ID, disp.Reason)     // 硬故障 → 禁用建议（B-2，不自动禁）
-			r.noteKeyFailure(credID, ch.ID, disp.Reason) // 多 key：禁 key 而非渠道（0034）
+			r.noteCredentialFailure(c.Request.Context(), ch, credID, disp.Reason, budget.circuit)
 		}
-		lastStatus, lastBody = resp.StatusCode, errBody
+		budget.circuit.Rejected(resp.StatusCode)
+		lastStatus = budget.status
 		resp = nil
-		if !disp.Retryable {
+		if !budget.eligible(ctx, wire, 0) {
 			break
 		}
-		MarkAttemptFailed(ch, exclude, failedSubs)
+		cursor.fail(ch, credID, disp.DisableChannel)
 	}
 	// 全失败：释放 hold 并转译响应
 	r.release(o.hold.ID)
+	if ctx.Err() != nil {
+		finish(invocation.StatusUpstreamError, 499, "client disconnected")
+		return nil, nil, true
+	}
+	budget.applyWait(c.Writer.Header())
 	if lastStatus == 0 {
 		finish(invocation.StatusNoChannel, http.StatusServiceUnavailable, "no upstream available")
 		relayErr(c, http.StatusServiceUnavailable, "no upstream available for this model")
 		return nil, nil, true
 	}
-	finish(invocation.StatusUpstreamError, lastStatus, fmt.Sprintf("upstream status %d after %d attempts", lastStatus, inv.Attempts))
-	c.Data(lastStatus, "application/json", lastBody)
+	status, brief := dispatched.rejection(inv, lastStatus)
+	finish(status, lastStatus, brief)
+	writeUpstreamRejection(c, lastStatus, inv.UpstreamErrorCode)
 	return nil, nil, true
+}
+
+const forwardKey = "relay.forward"
+
+// Called by the handler, after body close and downstream delivery. Also
+// handles a panic or early return between receiving 2xx and finishForward.
+func closeForward(c *gin.Context) {
+	if v, ok := c.Get(forwardKey); ok {
+		a := v.(*forwardAttempt)
+		a.circuit.Finish(CircuitCanceled)
+		a.release()
+		a.trace.release()
+	}
+}
+
+type forwardAttempt struct {
+	dispatch      context.Context
+	trace         *attemptTrace
+	tokens        *tokenWindow
+	release       func()
+	circuit       *CircuitPermit
+	ch            *Channel
+	credID        uint64
+	credentialEnc string
+	wire          *wireWriter
+	done          bool
+
+	// The protocol handler knows whether a committed byte was valid media
+	// or an error envelope. Preserve this distinction at the common exit.
+	delivery    string
+	bodyWritten bool
+	mediaErr    error
+	chunkUsage  bool
+}
+
+// The caller validates the actual modality response, after the headers.
+// A downstream write fault never contributes to upstream failure streaks.
+func (r *Relay) finishForward(c *gin.Context, inv *invocation.Invocation, status string, code int) string {
+	v, ok := c.Get(forwardKey)
+	if !ok {
+		return ""
+	}
+	a := v.(*forwardAttempt)
+	if a.done {
+		return ""
+	}
+	a.done = true
+	if inv != nil && a.tokens != nil {
+		r.settleTokens(c.Request.Context(), a.tokens, inv.PromptTokens+inv.CompletionTokens, status == invocation.StatusSuccess && inv.UsageSource == invocation.UsageSourceUpstream)
+	}
+	a.wire.idle()
+	defer a.circuit.Finish(CircuitCanceled)
+	if inv != nil && (inv.UpstreamErrorCode == "image_refused" || inv.UpstreamErrorCode == "image_pending") {
+		state := "refused"
+		if inv.UpstreamErrorCode == "image_pending" {
+			state = "pending"
+		}
+		a.trace.complete(attemptResult{terminal: state, delivery: "none"}, code, 0, false)
+		return "none"
+	}
+	clientErr := c.Request.Context().Err()
+	var err error
+	if status != invocation.StatusSuccess {
+		err = a.mediaErr
+		if err == nil {
+			err = errInvalidOutput
+		}
+		if code == 499 || clientErr != nil {
+			err = context.Canceled
+		}
+	} else if a.bodyWritten {
+		clientErr = nil
+	}
+	result := resolveAttempt(usage{}, err, a.wire, clientErr)
+	if a.delivery != "" && result.delivery != "failed" && result.delivery != "canceled" {
+		result.delivery = a.delivery
+	}
+	if inv != nil && a.trace != nil {
+		a.trace.row.Stream = inv.IsStream
+		a.trace.complete(result, code, inv.CompletionTokens, a.chunkUsage || inv.UsageSource == invocation.UsageSourceUpstream)
+	}
+	if result.healthy() {
+		r.enableChannelIfDisabled(a.ch)
+		r.resetKeyFailures(a.credID)
+		a.circuit.Finish(CircuitSuccess)
+		if inv.FRTMs > 0 {
+			r.observeFRT(a.ch.ID, float64(inv.FRTMs))
+		}
+	} else if result.terminal != "unknown" {
+		r.observe(a.ch.ID, false)
+		a.circuit.Finish(CircuitFailure)
+	}
+	return result.delivery
 }

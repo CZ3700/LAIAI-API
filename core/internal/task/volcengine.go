@@ -29,12 +29,22 @@ type Adaptor interface {
 }
 
 type QueryResult struct {
-	Status           string // 归一化到本包 Status* 常量
-	ResultURL        string
-	LastFrameURL     string
-	CompletionTokens int64
-	RawUsage         json.RawMessage
-	FailReason       string
+	uploadDispatchID string // internal proof from a synchronous POST, never decoded from vendor data
+	// A description may arrive alongside a preview. Select only the
+	// product matching the original action before persisting artifacts.
+	textProduct       *Artifact
+	VendorProgress    int
+	VendorCostTicks   int64 // Optional provider evidence. Never converted to tenant credit.
+	UnknownStatusHash string
+	ProviderCancelled bool
+	Artifacts         []Artifact
+	DurationSource    string
+	Status            string // 归一化到本包 Status* 常量
+	ResultURL         string
+	LastFrameURL      string
+	CompletionTokens  int64
+	RawUsage          json.RawMessage
+	FailReason        string
 	// ResultRef：产物二跳取件的中间引用（如 hailuo 的 file_id）——succeeded 时若 ResultURL 为空
 	// 而 ResultRef 非空且 adaptor 实现 ResultFetcher，pollOne 会二跳换取真实 ResultURL（接口缺口②）。
 	ResultRef        string
@@ -78,6 +88,7 @@ type ContentStreamer interface {
 //
 // 计费：任务按 usage（如视频 token / 时长）结算，复用 model_prices 定价 + hold→capture→overage。
 var taskAdaptors = map[string]Adaptor{
+	xaiProvider:  xaiVideoTask{},
 	"volcengine": volcengineTask{},
 	"modelark":   volcengineTask{},
 	"atp_video":  volcengineTask{},
@@ -192,7 +203,7 @@ func (volcengineTask) EstimateOutputTokens(model string, content []any, params m
 	}
 	duration := 5.0 // 上游默认 5s（家族一致文档口径）
 	if v, exists := params["duration"]; exists {
-		f, ok := v.(float64)
+		f, ok := jsonFloat(v)
 		if ok && f == -1 {
 			// Seedance 支持 duration=-1 智能时长：保守按 10s 预估并冻结。
 			duration = 10.0
@@ -204,14 +215,14 @@ func (volcengineTask) EstimateOutputTokens(model string, content []any, params m
 	}
 	fps := 24.0 // 真机回显 framespersecond=24
 	if v, exists := params["fps"]; exists {
-		f, ok := v.(float64)
+		f, ok := jsonFloat(v)
 		if !ok || f <= 0 || f > 240 {
 			return estCap
 		}
 		fps = f
 	}
 	if v, exists := params["framespersecond"]; exists {
-		f, ok := v.(float64)
+		f, ok := jsonFloat(v)
 		if !ok || f <= 0 || f > 240 {
 			return estCap
 		}
@@ -265,7 +276,7 @@ func (volcengineTask) SubmitRequestWithForward(
 	credential string,
 	in SubmitInput,
 ) (*http.Request, error) {
-	upstreamModel := ch.UpstreamModel(in.Model)
+	upstreamModel := in.wireModel(ch)
 	raw := make(map[string]any, len(in.RawBody)+len(in.Params)+2)
 	maps.Copy(raw, in.RawBody)
 	for k, v := range in.Params {
@@ -283,6 +294,16 @@ func (volcengineTask) SubmitRequestWithForward(
 		raw["content"] = in.Content
 	}
 	payload := forward.BuildVolcengineVideoBody(upstreamModel, raw)
+	if in.protocol.Native && in.ParentID == "" && in.RawBody["content"] != nil {
+		native := rawNativeBody(in, upstreamModel)
+		maps.Copy(native, payload)
+		payload = native
+	}
+	if in.protocol.Version != "" {
+		if fps, ok := anyFloat64(firstAnyNonNil(raw["framespersecond"], raw["fps"])); ok && fps > 0 {
+			payload["framespersecond"] = fps
+		}
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -348,7 +369,7 @@ func (e *UpstreamStatusError) Error() string {
 }
 
 func (volcengineTask) ParseSubmit(resp *http.Response) (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readCreateReceipt(resp)
 	if err != nil {
 		return "", err
 	}
@@ -362,10 +383,15 @@ func (volcengineTask) ParseSubmit(resp *http.Response) (string, error) {
 		return "", &UpstreamStatusError{StatusCode: resp.StatusCode}
 	}
 	var parsed struct {
-		ID string `json:"id"`
+		ID     string `json:"id"`
+		Error  any    `json:"error"`
+		Status string `json:"status"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil || strings.TrimSpace(parsed.ID) == "" {
 		return "", ErrMissingUpstreamTaskID
+	}
+	if parsed.Error != nil || strings.EqualFold(parsed.Status, "failed") || strings.EqualFold(parsed.Status, "cancelled") {
+		return "", errReceiptConflict
 	}
 	return strings.TrimSpace(parsed.ID), nil
 }
@@ -435,8 +461,12 @@ func parseTaskUsageCounts(raw json.RawMessage) (completionTokens, totalTokens in
 	return u.CompletionTokens, u.TotalTokens
 }
 
-func (volcengineTask) ParseQuery(resp *http.Response) (QueryResult, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+func (a volcengineTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (volcengineTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
+	raw, err := readQueryReceipt(resp, remote)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -444,6 +474,7 @@ func (volcengineTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 		return QueryResult{}, fmt.Errorf("task: upstream query status %d", resp.StatusCode)
 	}
 	var parsed struct {
+		queryIdentity
 		Status  string `json:"status"`
 		Content struct {
 			VideoURL     string `json:"video_url"`
@@ -465,6 +496,9 @@ func (volcengineTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("task: upstream query parse: %w", err)
 	}
+	if !parsed.matches(remote) {
+		return QueryResult{}, errRemoteConflict
+	}
 	completionTokens, totalTokens := parseTaskUsageCounts(parsed.Usage)
 	if completionTokens <= 0 && totalTokens > 0 {
 		completionTokens = totalTokens
@@ -484,6 +518,7 @@ func (volcengineTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 		ServiceTier:      strings.TrimSpace(parsed.ServiceTier),
 		SafetyIdentifier: strings.TrimSpace(parsed.SafetyIdentifier),
 	}
+	out.Duration, out.DurationSource = trustedDuration(parsed.Duration, nil)
 	switch parsed.Status {
 	case "queued":
 		out.Status = StatusQueued
@@ -496,8 +531,7 @@ func (volcengineTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	case "failed":
 		out.Status = StatusFailed
 	default:
-		// 未知状态保守按 running 处理（下轮再看），不误杀任务
-		out.Status = StatusRunning
+		out.unknown(parsed.Status)
 	}
 	return out, nil
 }

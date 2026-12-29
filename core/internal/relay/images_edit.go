@@ -6,12 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/dberr"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
@@ -58,17 +57,9 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
 	}
-	inv := &invocation.Invocation{OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, RequestID: newTaskRequestID(), Modality: invocation.ModalityImage}
-	setClientMeta(inv, c)
-	c.Header("X-Request-Id", inv.RequestID)
-	finish := func(status string, code int, brief string) {
-		if r.Rec == nil {
-			return
-		}
-		inv.Status, inv.StatusCode, inv.ErrorBrief = status, code, brief
-		inv.DurationMs = int(r.Now().Sub(t0).Milliseconds())
-		r.Rec.Record(inv)
-	}
+	entry := r.authenticatedLog(c, key, invocation.ModalityImage, "", true, t0)
+	defer entry.rejected()
+	inv, finish := entry.inv, entry.finish
 
 	// Entitlements 功能门（P0-2）：与生成共用 FeatureImages 开关。
 	if ent, eerr := identity.LoadEntitlements(rdb, key.OrgID); eerr == nil && !ent.FeatureImages {
@@ -77,17 +68,17 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
+	body, err := readResponseBody(c.Request.Body, maxRequestBodySize)
 	if err != nil {
 		relayErr(c, http.StatusBadRequest, "cannot read request body")
 		return
 	}
 	ctHeader := c.GetHeader("Content-Type")
-	isJSONEdit := suffix == "edits" && strings.Contains(strings.ToLower(ctHeader), "application/json")
+	isJSONEdit := strings.Contains(strings.ToLower(ctHeader), "application/json")
 	var (
-		model  string
-		n      = 1
-		rawMap map[string]any
+		model, inputEncoding string
+		n                    = 1
+		rawMap               map[string]any
 	)
 	if isJSONEdit {
 		if err := json.Unmarshal(body, &rawMap); err != nil || rawMap == nil {
@@ -95,42 +86,63 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 			return
 		}
 		model = strFromMap(rawMap, "model")
-		if model == "" || countImageRefs(rawMap) == 0 {
+		var valid bool
+		inputEncoding, valid = imageInputEncoding(rawMap)
+		count, validCount := requestedImageCount(rawMap)
+		if model == "" || countImageRefs(rawMap) == 0 || !valid || !validCount {
 			relayErr(c, http.StatusBadRequest, "model and image are required")
 			return
 		}
-		if nv := numFromAny(rawMap["n"]); nv > 0 {
-			n = nv
-		}
+		n = count
 	} else {
-		model = multipartField(body, ctHeader, "model")
-		if model == "" {
-			relayErr(c, http.StatusBadRequest, "multipart form with a model field is required")
+		fields, count, valid := parseImageForm(body, ctHeader)
+		if !valid {
+			relayErr(c, http.StatusBadRequest, "invalid multipart image, mask, model or count")
 			return
 		}
-		if ns := multipartField(body, ctHeader, "n"); ns != "" {
-			if v, e := strconv.Atoi(ns); e == nil && v > 0 {
-				n = v
-			}
-		}
+		rawMap = fields
+		model, n = strFromMap(fields, "model"), count
 	}
 	if n > 10 { // 同生成：防按张 hold 被恶意撑爆
 		relayErr(c, http.StatusBadRequest, "n must be between 1 and 10")
 		return
 	}
+	inv.Model = model
 	if code, msg, ok := r.gateRelayKey(c.Request.Context(), key, c.ClientIP(), model); !ok {
 		relayErr(c, code, msg)
 		return
 	}
-	if ok, _ := r.allowModelRate(key.OrgID, model); !ok {
-		c.Header("Retry-After", "60")
-		relayErr(c, http.StatusTooManyRequests, "model rate limit exceeded, slow down")
+	if !r.modelAdmission(c, key, model) {
 		return
 	}
-	inv.Model = model
 
+	hoMode := ModeImagesEdits
+	if suffix == "variations" {
+		hoMode = ModeImagesVariations
+	}
+	hosted, valid := r.hostedImage(c, model, body, n)
+	if !valid {
+		return
+	}
+	demand := modeDemand{model: model, mode: hoMode, image: hosted}
+	if isJSONEdit && suffix == "variations" {
+		format := imageOption(rawMap, "response_format")
+		if format == "" {
+			format = "url"
+		}
+		demand.check = func(ch *Channel, upstream, _ string) *relayInputError {
+			if mediaCapabilityFor(ch, key.OrgID, upstream, "images-v1", suffix, inputEncoding, format) == nil {
+				return &relayInputError{"unsupported image variation input or response_format for this model"}
+			}
+			return nil
+		}
+	}
+	view := r.pinMode(c, key, finish, demand)
+	if view == nil {
+		return
+	}
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, model)
-	logContentEnabled := binding != nil && binding.EnableLogContent == 1
+	logContentEnabled := r.beginCapture(c.Request.Context(), key, binding)
 	var capturedReqContent, capturedUpstreamReqContent string
 	if logContentEnabled {
 		if isJSONEdit {
@@ -145,17 +157,18 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		inv.ForwardRuleEID = peekFwd.EID
 	}
 
-	groupRatio := r.prepareGroupRatio(key, inv, model)
+	pricingMap := hosted.pricingInput(rawMap, bRule)
+	groupRatio := r.prepareGroupRatio(c.Request.Context(), view, key, inv, model)
 	timeMult := decimal.NewFromInt(1)
 	var price *ModelPrice
 	var holdAmount decimal.Decimal
 	if bRule != nil {
 		timeMult = pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
 		inv.BillingRulePID = bRule.PID
-		holdAmount = computeImageRuleHold(binding, bRule, rawMap, int64(n), groupRatio, timeMult)
+		holdAmount = computeImageRuleHold(binding, bRule, pricingMap, int64(n), groupRatio, timeMult)
 	} else {
 		var perr error
-		price, perr = r.cachedPrice(model)
+		price, perr = r.routePrice(c.Request.Context(), model)
 		if perr != nil {
 			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", model))
 			return
@@ -168,7 +181,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	}
 
 	var hold *ledger.Hold
-	err = r.DB.Transaction(func(tx *gorm.DB) error {
+	err = dberr.RetryTransaction(r.DB, func(tx *gorm.DB) error {
 		// 分片感知 hold：org 未分片(n≤1)时与 CreateHold 逐字一致（零回归），分片后按 RequestID 散列打散写热点。
 		h, _, e := ledger.CreateHoldSharded(tx, key.OrgID, ledger.AccountUserCredit, inv.RequestID, ledger.HoldInput{
 			IdempotencyKey: "imgedit:" + inv.RequestID,
@@ -187,26 +200,40 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		relayErr(c, http.StatusInternalServerError, "billing error")
 		return
 	}
-	if !r.reserveKeyQuota(key, holdAmount) {
-		r.release(hold.ID)
-		finish(invocation.StatusInsufficientBalance, http.StatusPaymentRequired, "api key quota exceeded")
-		relayErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
+	quotaHold, quotaCode := r.reserveKeyQuota(key, hold.ID, holdAmount)
+	if quotaCode != 0 {
+		rejectKeyQuota(c, quotaCode, finish)
 		return
 	}
-	quotaSettled := false
+	settlementStarted := false
 	defer func() {
-		if !quotaSettled {
-			r.releaseKeyQuotaReservation(key, holdAmount)
+		if !settlementStarted {
+			r.releaseKeyQuotaReservation(quotaHold)
 		}
 	}()
 
-	// 换渠道重试（Adapter contract v2 第二期：统一 forwardWithFailover）
-	hoMode := ModeImagesEdits
-	if suffix == "variations" {
-		hoMode = ModeImagesVariations
+	captureUpstream := func(req *http.Request) {
+		if !logContentEnabled || req == nil {
+			return
+		}
+		if isJSONEdit {
+			capturedUpstreamReqContent = snapshotUpstreamRequestBody(req)
+		} else {
+			capturedUpstreamReqContent = capturedReqContent
+		}
 	}
+
+	// 换渠道重试（Adapter contract v2 第二期：统一 forwardWithFailover）
 	build := func(ctx context.Context, ch *Channel, cred string) (*http.Request, error) {
-		fwd := r.resolveForwardRuleForChannel(ctx, ch, model, "图片", reqPath)
+		fwd, routeErr := r.resolveForwardRuleForChannel(ctx, ch, model, "图片", reqPath)
+		if routeErr != nil {
+			return nil, routeErr
+		}
+		if hosted != nil {
+			req, err := hosted.request(ctx, ch, cred, r.ResolveUpstreamModel(ch, model), fwd, inv)
+			captureUpstream(req)
+			return req, err
+		}
 		if fwd != nil && strings.HasSuffix(fwd.UpstreamPath, "/images/generations") {
 			fCopy := *fwd
 			fCopy.UpstreamPath = strings.TrimSuffix(fwd.UpstreamPath, "/images/generations") + "/images/" + suffix
@@ -220,6 +247,11 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		var upBody []byte
 		var upCT string
 		if isJSONEdit {
+			if demand.check != nil {
+				if problem := demand.check(ch, r.ResolveUpstreamModel(ch, model), ""); problem != nil {
+					return nil, problem
+				}
+			}
 			upBody, _ = r.mappedRawBodyFor(ch, body, model)
 			upCT = "application/json"
 		} else {
@@ -244,15 +276,10 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 		}
 		// 渠道级 header override（contract v2 作用域扩展）：multipart 模态 Content-Type 防御性跳过
 		applyHeaderOverrideForMode(upReq, ch.HeaderOverride, cred, hoMode)
-		if logContentEnabled {
-			if isJSONEdit {
-				capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
-			} else {
-				capturedUpstreamReqContent = capturedReqContent
-			}
-		}
+		captureUpstream(upReq)
 		return upReq, nil
 	}
+	defer closeForward(c)
 	resp, ch, aborted := r.forwardWithFailover(c, inv, finish, forwardOpts{
 		model: model, key: key, hold: hold, unsupported: errImagesUnsupported, modality: "image editing", logLabel: "image-edit", policy: resolveRoutePolicy(c, key), build: build,
 	})
@@ -262,7 +289,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	responseBody := wrapCompressedBody(resp)
 	defer responseBody.Close()
 
-	if ch.EnforcesStrictResponse() && !IsLLMContentType(resp.Header.Get("Content-Type")) {
+	if !validImageResponse(ch, hosted, resp) {
 		r.release(hold.ID)
 		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream returned invalid response type")
 		relayErr(c, http.StatusBadGateway, "upstream returned an invalid response (check channel base_url)")
@@ -280,20 +307,17 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	}
 	inv.FRTMs = int(r.Now().Sub(t0).Milliseconds())
 
-	// 按实际返回张数结算；解析失败按请求张数收（保守 + 日志）
-	var parsed struct {
-		Data []json.RawMessage `json:"data"`
-	}
-	actualN := n
-	inv.UsageSource = invocation.UsageSourceUpstream
-	if e := json.Unmarshal(raw, &parsed); e == nil && len(parsed.Data) > 0 {
-		actualN = min(len(parsed.Data), n)
+	var delivery imageDelivery
+	if hosted != nil {
+		result := r.hostedImageResult(resp.Request.Context(), hosted, raw, ch.OwnerOrgID == 0 && r.advancedAllowPrivate())
+		delivery = r.prepareImageDelivery(c, inv, hold.ID, finish, result, false)
 	} else {
-		inv.UsageSource = invocation.UsageSourceEstimated
-		r.Log.Warn("image-edit response without data array, charged by requested n", "model", model)
+		delivery = r.prepareImages(c, inv, hold.ID, finish, raw, n, imageOption(rawMap, "response_format"))
 	}
-
-	c.Data(http.StatusOK, "application/json", raw)
+	if delivery.count == 0 {
+		return
+	}
+	raw, actualN := delivery.raw, delivery.count
 
 	byok := r.byokFactor(ch, key.OrgID)
 	holdRule := bRule
@@ -306,26 +330,24 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	var ruleDetail string
 	effDisc := binding.EffectiveDiscount().Mul(groupRatio).Mul(byok)
 	if bRule != nil {
-		actual, ruleDetail = computeImageRuleActual(binding, bRule, rawMap, int64(actualN), groupRatio, byok, timeMult)
+		if hosted != nil && bRule != holdRule {
+			pricingMap = hosted.pricingInput(rawMap, bRule)
+		}
+		actual, ruleDetail = computeImageRuleActual(binding, bRule, pricingMap, int64(actualN), groupRatio, byok, timeMult)
 	} else {
 		actual = price.ImageUSD.Mul(decimal.NewFromInt(int64(actualN))).Mul(groupRatio).Mul(byok).Round(8) // BYOK 费率（0044）
 		ruleDetail = fmt.Sprintf("按张计费 -> (%d张 * %s单价 * %s倍率)", actualN, price.ImageUSD.String(), effDisc.StringFixed(2))
 	}
-	defer func() {
-		r.settleKeyQuota(context.Background(), key, holdAmount, actual)
-		quotaSettled = true
-	}()
 	reason := fmt.Sprintf("images-%s model=%s n=%d ×%s", suffix, model, actualN, groupRatio)
 	billingDetail := pricing.FormatBillingDetail(ruleDetail, effDisc, pricing.DiscountSourceLabel(binding, groupRatio, byok), holdAmount, actual, pricing.CurrencyUnit(r.DB))
-	if err := r.DB.Transaction(func(tx *gorm.DB) error {
-		_, e := ledger.SettleHoldExact(tx, hold.ID, actual, "usage", model, reason)
-		return e
-	}); err != nil {
+	settlementStarted = true
+	if _, err := r.settleImageCharge(quotaHold, hold.ID, actual, model, reason); err != nil {
 		r.Log.Error("IMAGE-EDIT SETTLE FAILED — manual reconcile needed", "hold", hold.ID, "err", err)
 	}
+	delivery.writeJSON(c)
 	inv.CompletionTokens = int64(actualN)
 	inv.CostUSD = actual
 	inv.StatusCode = http.StatusOK
-	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, buildCountUsageJSON(0, int64(actualN)))
-	finish(invocation.StatusSuccess, http.StatusOK, "")
+	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, buildCountUsageJSON(0, int64(actualN)))
+	finish(invocation.StatusSuccess, http.StatusOK, delivery.brief())
 }

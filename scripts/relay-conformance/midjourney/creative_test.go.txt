@@ -1,0 +1,23 @@
+package server
+
+import (
+	"net/http/httptest"
+	"testing"
+)
+
+func mjHarness(t *testing.T, origin string) mjGateway {
+	r := newMediaRig(t, origin, 300)
+	enableCreative(t, r, origin, "midjourney", "mj_imagine")
+	result := r.db.Exec("UPDATE channels SET max_concurrent_tasks=32 WHERE provider='midjourney'")
+	if result.Error != nil || result.RowsAffected != 1 {
+		t.Fatal("missing test channel")
+	}
+	s := creativeApp(t, r, "midjourney")
+	peer, second := seedUserWithCredit(t, r.app, "mj-peer@example.test", "500")
+	if float64(r.org) == second {
+		t.Fatal("missing second organization")
+	}
+	g := httptest.NewServer(s.engine)
+	t.Cleanup(g.Close)
+	return mjGateway{g.URL, r.key, peer, "synthetic-auth", func(*testing.T) {}}
+}

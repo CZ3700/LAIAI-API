@@ -1,0 +1,474 @@
+// Compile as a new test in each checkout. Traffic, identities and outputs are
+// wholly synthetic. Persist only the decoded observations listed below.
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type g2Channel struct {
+	ID                                                      int
+	Dialect                                                 string
+	Provider, Model, Target, Reference, Operation, Override string
+}
+
+type g2Value = map[string]any
+
+const g2Credential = "fixture-channel-"
+
+type g2Call struct {
+	Path    string `json:"path"`
+	Model   string `json:"model"`
+	Stream  bool   `json:"stream"`
+	Matches bool   `json:"matches"`
+	Auth    string `json:"auth"`
+	Post    bool   `json:"post"`
+}
+type g2Row struct {
+	appUser         string
+	repeatAssistant bool     // Only the native Ollama fixture accepts repeated, identical roles.
+	ID              int      `json:"id"`
+	Kind            string   `json:"kind"`
+	Status          int      `json:"status"`
+	MIME            string   `json:"mime"`
+	Role            string   `json:"role"`
+	Text            string   `json:"text"`
+	Model           string   `json:"model"`
+	Finish          []string `json:"finish"`
+	Done            int      `json:"done"`
+	Valid           bool     `json:"valid"`
+	Error           bool     `json:"error"`
+	Calls           []g2Call `json:"calls"`
+}
+
+func g2Body(p g2Channel, kind string) g2Value {
+	model := p.Model
+	if kind == "unrouted" {
+		model += "-unrouted"
+	}
+	body := g2Value{"model": model, "stream": kind == "stream", "messages": []any{
+		g2Value{"role": "user", "content": "海风 \n" + p.Model + " " + kind},
+	}}
+	if p.native() && !p.app() {
+		body["max_tokens"] = 64
+	}
+	if p.scoped() {
+		body["user"] = p.appClient(kind)
+	}
+	return body
+}
+
+// A text string and one typed text part carry the same Chat content.
+// Compare the complete message, preserving role, content and multiplicity.
+func g2ChatMatches(got any, want g2Value) bool {
+	if reflect.DeepEqual(got, want["messages"]) {
+		return true
+	}
+	message := want["messages"].([]any)[0].(g2Value)
+	blocks := []any{g2Value{"role": message["role"], "content": []any{g2Value{"type": "text", "text": message["content"]}}}}
+	return reflect.DeepEqual(got, blocks)
+}
+
+func TestG2Observer(t *testing.T) {
+	p := g2Channel{Model: "g2-chat-42"}
+	key := g2Credential + p.Model
+	for _, tc := range []struct {
+		headers http.Header
+		want    string
+	}{
+		{http.Header{"Api-Key": {key}}, "api-key"},
+		{http.Header{"Authorization": {"Bearer " + key}}, "bearer"},
+		{http.Header{"Authorization": {"Bearer " + key}, "Api-Key": {key}}, "invalid"},
+		{http.Header{"Api-Key": {key, key}}, "invalid"},
+		{http.Header{"Api-Key": {"other"}}, "invalid"},
+		{http.Header{}, "invalid"},
+	} {
+		if p.auth(tc.headers) != tc.want {
+			t.Fatal("incorrect upstream credential observation")
+		}
+	}
+	want := g2Body(p, "json")
+	text := want["messages"].([]any)[0].(g2Value)["content"]
+	part := g2Value{"type": "text", "text": text}
+	valid := []any{g2Value{"role": "user", "content": []any{part}}}
+	if !g2ChatMatches(valid, want) || !g2ChatMatches(want["messages"], want) {
+		t.Fatal("lost text")
+	}
+	for _, wrong := range []any{
+		[]any{g2Value{"role": "user", "content": []any{part, part}}},
+		[]any{g2Value{"role": "assistant", "content": []any{part}}},
+		[]any{g2Value{"role": "user", "content": []any{g2Value{"type": "text", "text": "other"}}}},
+		[]any{g2Value{"role": "user", "content": []any{part}, "tool_call_id": "unexpected"}},
+	} {
+		if g2ChatMatches(wrong, want) {
+			t.Fatal("accepted altered Chat input")
+		}
+	}
+}
+
+func (p g2Channel) endpoint(kind string) string {
+	if p.ollama() {
+		return "/api/chat"
+	}
+	if p.Override != "" {
+		return p.Override
+	}
+	if p.Operation != "" {
+		return "/v1/" + p.Operation
+	}
+	switch p.ID {
+	case 37:
+		return "/v1/chat-messages"
+	case 49:
+		return "/v3/chat"
+	case 33:
+		op := "converse"
+		if kind == "stream" {
+			op += "-stream"
+		}
+		return "/model/" + p.Model + "/" + op
+	case 14:
+		return "/v1/messages"
+	case 24, 41:
+		op := "generateContent"
+		if kind == "stream" {
+			op = "streamGenerateContent?alt=sse"
+		}
+		if p.ID == 41 {
+			return "/v1/publishers/google/models/" + p.Model + ":" + op
+		}
+		return "/v1beta/models/" + p.Model + ":" + op
+	}
+	if p.ID == 3 {
+		return "/openai/deployments/" + p.Model + "/chat/completions?api-version=2024-08-01-preview"
+	}
+	return p.Target + "/chat/completions"
+}
+
+func (p g2Channel) auth(h http.Header) string {
+	xkey, google := h.Values("X-Api-Key"), h.Values("X-Goog-Api-Key")
+	key, token := h.Values("Api-Key"), h.Values("Authorization")
+	if len(xkey)+len(google)+len(key)+len(token) != 1 {
+		return "invalid"
+	}
+	if len(xkey) == 1 && xkey[0] == g2Credential+p.Model && reflect.DeepEqual(h.Values("Anthropic-Version"), []string{"2023-06-01"}) {
+		return "x-api-key"
+	}
+	if len(google) == 1 && google[0] == g2Credential+p.Model {
+		return "x-goog-api-key"
+	}
+	if len(key) == 1 && key[0] == g2Credential+p.Model && len(token) == 0 {
+		return "api-key"
+	}
+	if len(token) == 1 && token[0] == "Bearer "+g2Credential+p.Model && len(key) == 0 {
+		return "bearer"
+	}
+	return "invalid"
+}
+
+func g2Origin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Request) {
+	want := g2Body(p, row.Kind)
+	got := g2Value{}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	ok := err == nil && json.Unmarshal(body, &got) == nil
+	if p.Operation != "" {
+		g2RetrievalOrigin(row, p, w, r, got, ok)
+		return
+	}
+	if p.native() {
+		g2NativeOrigin(row, p, w, r, got, ok)
+		return
+	}
+	model, _ := got["model"].(string)
+	stream, _ := got["stream"].(bool)
+	call := g2Call{Path: r.URL.RequestURI(), Model: model, Stream: stream,
+		Matches: ok && g2ChatMatches(got["messages"], want) && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json"),
+		Auth:    p.auth(r.Header), Post: r.Method == "POST"}
+	// The fixture never records arbitrary URLs, headers or customer content.
+	if call.Path != p.endpoint(row.Kind) {
+		call.Path = "unexpected"
+	}
+	if call.Model != p.Model {
+		call.Model = "unexpected"
+	}
+	row.Calls = append(row.Calls, call)
+	w.Header().Set("Content-Type", "application/json")
+	if row.Kind == "refused" {
+		w.WriteHeader(400)
+		io.WriteString(w, `{"error":{"message":"synthetic invalid request","type":"invalid_request_error","code":"invalid_request_error","param":null}}`)
+		return
+	}
+	usage := g2Value{"prompt_tokens": 13, "completion_tokens": 2, "total_tokens": 15}
+	chunk := func(msg g2Value, stop any) []byte {
+		mode, field := "chat.completion", "message"
+		if stream {
+			mode += ".chunk"
+			field = "delta"
+		}
+		doc := g2Value{"id": "chatcmpl-" + p.Model, "model": p.Model, "object": mode, "created": 1710000000,
+			"choices": []any{g2Value{"index": 0, field: msg, "finish_reason": stop}}}
+		if stop != nil {
+			doc["usage"] = usage
+		}
+		raw, _ := json.Marshal(doc)
+		return raw
+	}
+	if stream {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, b := range [][]byte{chunk(g2Value{"role": "assistant", "content": "海"}, nil),
+			chunk(g2Value{"content": "风/" + p.Model}, nil), chunk(g2Value{}, "stop"), []byte("[DONE]")} {
+			fmt.Fprintf(w, "data: %s\n\n", b)
+			w.(http.Flusher).Flush()
+		}
+		return
+	}
+	w.Write(chunk(g2Value{"role": "assistant", "content": "海风/" + p.Model}, "stop"))
+}
+
+func (row *g2Row) parse(data []byte, stream bool) bool {
+	var doc struct {
+		Model string `json:"model"`
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Choices []struct {
+			Index          *int    `json:"index"`
+			Finish         *string `json:"finish_reason"`
+			Message, Delta *struct {
+				Role, Content string
+			}
+		} `json:"choices"`
+	}
+	if json.Unmarshal(data, &doc) != nil {
+		return false
+	}
+	if doc.Error != nil {
+		row.Error = true
+		return !stream && len(doc.Choices) == 0 && doc.Error.Message != ""
+	}
+	if doc.Model == "" || row.Model != "" && doc.Model != row.Model {
+		return false
+	}
+	row.Model = doc.Model
+	if len(doc.Choices) == 0 {
+		return stream
+	}
+	c := doc.Choices[0]
+	if len(doc.Choices) != 1 || c.Index == nil || *c.Index != 0 || len(row.Finish) > 0 {
+		return false
+	}
+	item := c.Message
+	if stream {
+		item = c.Delta
+	}
+	if item == nil {
+		return false
+	}
+	if item.Role != "" {
+		if row.Role != "" && !(row.repeatAssistant && stream && item.Role == "assistant" && row.Role == item.Role) {
+			return false
+		}
+		row.Role = item.Role
+	}
+	row.Text += item.Content
+	if c.Finish != nil && *c.Finish != "" {
+		row.Finish = append(row.Finish, *c.Finish)
+	}
+	return true
+}
+func (row *g2Row) decode(data []byte) bool {
+	if row.MIME != "text/event-stream" {
+		return row.parse(data, false)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+		if !strings.HasPrefix(line, "data:") || row.Done != 0 {
+			return false
+		}
+		value := strings.TrimSpace(line[len("data:"):])
+		if value == "[DONE]" {
+			row.Done++
+			continue
+		}
+		if !row.parse([]byte(value), true) {
+			return false
+		}
+	}
+	return row.Done == 1
+}
+func g2Probe(t *testing.T, arm string, install func(*testing.T, []g2Channel, string) (string, string, func())) {
+	t.Helper()
+	raw, err := os.ReadFile("cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []g2Channel
+	if json.Unmarshal(raw, &cases) != nil || len(cases) == 0 {
+		t.Fatal("invalid G2 inventory")
+	}
+	count := 36
+	switch {
+	case cases[0].app():
+		count = 2
+	case cases[0].cloud():
+		count = 2
+	case cases[0].Operation != "":
+		count = 4
+	case cases[0].ollama():
+		count = 1
+	}
+	if len(cases) != count {
+		t.Fatal("invalid G2 inventory")
+	}
+	var mu sync.Mutex
+	var active *g2Row
+	var p g2Channel
+	unexpected := false
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if active == nil {
+			unexpected = true
+			http.Error(w, "unexpected", 400)
+			return
+		}
+		g2Origin(active, p, w, r)
+	}))
+	defer origin.Close()
+	base, key := origin.URL, ""
+	stop := func() {}
+	if arm != "direct" {
+		base, key, stop = install(t, cases, origin.URL)
+	}
+	tr := &http.Transport{DisableCompression: true}
+	client := http.Client{Timeout: 12 * time.Second, Transport: tr, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+	defer tr.CloseIdleConnections()
+	var facts []g2Row
+	var retrieval []g2RetrievalRow
+	for _, entry := range cases {
+		var firstUser string
+		kinds := []string{"json", "stream", "unauthorized", "unrouted", "refused"}
+		if entry.Operation != "" {
+			kinds = g2RetrievalCases(entry)
+		}
+		for _, kind := range kinds {
+			path, credential := "/v1/chat/completions", key
+			if entry.Operation != "" {
+				path = "/v1/" + entry.Operation
+			}
+			if arm == "direct" {
+				if kind == "unauthorized" || kind == "unrouted" {
+					continue
+				}
+				path, credential = entry.endpoint(kind), g2Credential+entry.Model
+			}
+			row := g2Row{Kind: kind, ID: entry.ID, Finish: []string{}, Calls: []g2Call{}, repeatAssistant: entry.ollama()}
+			input := g2Body(entry, kind)
+			if entry.Operation != "" {
+				input = g2RetrievalInput(entry, kind)
+			}
+			if arm == "direct" && entry.native() {
+				input = entry.nativeInput(kind)
+			}
+			body, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, err := http.NewRequestWithContext(t.Context(), "POST", base+path, bytes.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.GetBody = nil
+			if arm == "direct" && entry.native() {
+				entry.setNativeAuth(req.Header, credential)
+				if entry.cloud() {
+					req.Host = strings.TrimPrefix(entry.Target, "https://")
+				}
+			} else if arm == "direct" && entry.ID == 3 {
+				req.Header.Set("Api-Key", credential)
+			} else if kind != "unauthorized" {
+				req.Header.Set("Authorization", "Bearer "+credential)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			mu.Lock()
+			active, p = &row, entry
+			mu.Unlock()
+			res, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("transport failed for %d/%s", entry.ID, kind)
+			}
+			data, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+			res.Body.Close()
+			if err != nil {
+				t.Fatal("truncated client response")
+			}
+			mu.Lock()
+			active = nil
+			mu.Unlock()
+			row.Status = res.StatusCode
+			if entry.scoped() {
+				row.checkAppUser(&firstUser)
+			}
+			row.MIME, _, _ = strings.Cut(res.Header.Get("Content-Type"), ";")
+			if entry.Operation != "" {
+				retrieval = append(retrieval, g2ReadRetrieval(row, entry, data))
+				continue
+			}
+			if arm == "direct" && entry.ID == 49 {
+				row.Valid = row.decodeCoze(entry, data)
+			} else if arm == "direct" && entry.app() {
+				row.Valid = row.decodeDify(entry, data)
+			} else if arm == "direct" && entry.ID == 33 {
+				row.Valid = row.decodeBedrock(entry, data)
+			} else if arm == "direct" && entry.ollama() {
+				row.Valid = row.decodeOllama(data)
+			} else if arm == "direct" && entry.native() && kind != "refused" {
+				row.Valid = row.decodeNative(data)
+			} else {
+				row.Valid = row.decode(data)
+			}
+			if row.Text != "" && row.Text != "海风/"+entry.Model {
+				row.Text = "unexpected"
+			}
+			if row.Model != "" && row.Model != entry.Model {
+				row.Model = "unexpected"
+			}
+			facts = append(facts, row)
+		}
+	}
+	stop()
+	origin.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	if unexpected {
+		t.Fatal("unexpected upstream request outside case")
+	}
+	var output any = facts
+	if len(retrieval) > 0 {
+		if len(facts) != 0 {
+			t.Fatal("mixed G2 suites")
+		}
+		output = retrieval
+	}
+	data, err := json.Marshal(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(arm+".json", data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}

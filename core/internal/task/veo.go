@@ -45,10 +45,10 @@ func veoResolutionRatio(model, resolution string) float64 {
 
 // veoSeconds：时长回退链 durationSeconds > duration(数字) > seconds(字符串) > 默认 8。
 func veoSeconds(params map[string]any) (float64, bool) {
-	if v, ok := params["durationSeconds"].(float64); ok && v > 0 {
+	if v, ok := jsonFloat(params["durationSeconds"]); ok && v > 0 {
 		return v, true
 	}
-	if v, ok := params["duration"].(float64); ok && v > 0 {
+	if v, ok := jsonFloat(params["duration"]); ok && v > 0 {
 		return v, true
 	}
 	if v, exists := params["seconds"]; exists {
@@ -57,9 +57,9 @@ func veoSeconds(params map[string]any) (float64, bool) {
 			if f, err := strconv.ParseFloat(s, 64); err == nil && f > 0 {
 				return f, true
 			}
-		case float64: // JSON number 8（对抗 review CONFIRMED：此前只收字符串→数字被判畸形上界多收）
-			if s > 0 {
-				return s, true
+		default: // JSON number 8（对抗 review CONFIRMED：此前只收字符串→数字被判畸形上界多收）
+			if f, ok := jsonFloat(s); ok && f > 0 {
+				return f, true
 			}
 		}
 		return 0, false // 畸形（含带单位的 "8s"）
@@ -108,7 +108,7 @@ func (veoTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential 
 		return nil, err
 	}
 	// base_url 含版本段（档案默认 https://generativelanguage.googleapis.com/v1beta）
-	url := strings.TrimRight(ch.BaseURL, "/") + "/models/" + in.Model + ":predictLongRunning"
+	url := strings.TrimRight(ch.BaseURL, "/") + "/models/" + in.wireModel(ch) + ":predictLongRunning"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -120,7 +120,7 @@ func (veoTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential 
 }
 
 func (veoTask) ParseSubmit(resp *http.Response) (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, _, err := readTaskReceipt(resp, 1<<20)
 	if err != nil {
 		return "", err
 	}
@@ -162,7 +162,8 @@ func (veoTask) QueryRequest(ctx context.Context, ch *relay.Channel, credential, 
 
 // veoLRO：LRO 响应。无状态枚举——done:bool + error 推导；产物 URI 5 种方言全兜底。
 type veoLRO struct {
-	Done  bool `json:"done"`
+	Name  string `json:"name"`
+	Done  bool   `json:"done"`
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error"`
@@ -210,8 +211,12 @@ func (l *veoLRO) extractURI() string {
 	return l.URI
 }
 
-func (veoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+func (a veoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (veoTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
+	raw, _, err := readTaskReceipt(resp, 1<<20)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -221,6 +226,9 @@ func (veoTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	var parsed veoLRO
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("veo: query parse: %w", err)
+	}
+	if !matchesQueryID(remote, parsed.Name) {
+		return QueryResult{}, errRemoteConflict
 	}
 	// 状态推导（LRO 无枚举）：error.message 非空即失败（优先于 done）；done=false 进行中。
 	if parsed.Error != nil && parsed.Error.Message != "" {

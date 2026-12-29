@@ -1,0 +1,20 @@
+{
+  "version":"openai-python 3.76.1 / openai-node 7.82.1",
+  "path":"/v1/chat/completions",
+  "request":{
+    "model":"gpt-4o","parallel_tool_calls":false,
+    "messages":[
+      {"role":"user","content":"LOCAL_SDK"},
+      {"role":"assistant","content":null,"tool_calls":[
+        {"id":"c1","type":"function","function":{"name":"read_sample","arguments":"{\"slot\":1}"}},
+        {"id":"c2","type":"function","function":{"name":"read_sample","arguments":"{\"slot\":2}"}}
+      ]},
+      {"role":"tool","tool_call_id":"c2","content":"c2"},
+      {"role":"tool","tool_call_id":"c1","content":"c1"}
+    ],
+    "tools":[{"type":"function","function":{"name":"read_sample","parameters":{"type":"object","properties":{"slot":{"type":"integer"}},"required":["slot"],"additionalProperties":false},"strict":true}}],
+    "response_format":{"type":"json_schema","json_schema":{"name":"receipt","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false},"strict":true}}
+  },
+  "expect":{"path":"/v1/chat/completions","fields":["model","messages","parallel_tool_calls","tools","response_format"],"status":200},
+  "events":[{"id":"chatcmpl_fixture","object":"chat.completion","created":1700000000,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"{\"ok\":true}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":15,"completion_tokens":5,"total_tokens":20}}]
+}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/dberr"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/pricing"
@@ -18,7 +19,7 @@ import (
 )
 
 // Embeddings 模态（RAG 工作负载的高频入口）。
-// 协议上是 OpenAI 兼容透传（请求/响应原样），只有 Azure 走 deployments 路径变体；
+// OpenAI 兼容输出按输入顺序返回，Azure 走 deployments 路径变体。
 // 计费仅输入侧：hold 按 tiktoken 估算输入，capture 按上游 usage.prompt_tokens。
 // 复用全部既有设施：渠道选择/错误分类/自动禁用/重试/SettleHoldExact/调用记录。
 
@@ -61,7 +62,8 @@ func countEmbeddingsTokens(input any, rawLen int) int64 {
 				total += countText(e, x)
 			case float64: // 已是 token id 数组：一个元素 = 一个 token
 				total++
-				_ = x
+			case []any:
+				total += int64(len(x))
 			default:
 				if b, err := json.Marshal(item); err == nil {
 					total += EstimateTokens(len(b))
@@ -91,47 +93,53 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 		return
 	}
 
-	inv := &invocation.Invocation{
-		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID,
-		RequestID: newRequestID(), Modality: invocation.ModalityEmbeddings,
-	}
-	setClientMeta(inv, c)
-	c.Header("X-Request-Id", inv.RequestID)
-	finish := func(status string, code int, brief string) {
-		if r.Rec == nil {
-			return
-		}
-		inv.Status, inv.StatusCode, inv.ErrorBrief = status, code, brief
-		inv.DurationMs = int(r.Now().Sub(t0).Milliseconds())
-		r.Rec.Record(inv)
-	}
+	entry := r.authenticatedLog(c, key, invocation.ModalityEmbeddings, "", false, t0)
+	defer entry.rejected()
+	inv, finish := entry.inv, entry.finish
 
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize+1))
 	if err != nil {
 		relayErr(c, http.StatusBadRequest, "cannot read request body")
 		return
 	}
-	var req struct {
-		Model string `json:"model"`
-		Input any    `json:"input"`
+	if len(body) > maxRequestBodySize {
+		relayErr(c, http.StatusRequestEntityTooLarge, "request body too large")
+		return
 	}
+	if engine := c.Param("engine"); engine != "" {
+		obj, ok := strictObject(body)
+		model, provided := obj["model"]
+		if !ok || !nonblank(engine) || provided && model != engine {
+			relayErr(c, http.StatusBadRequest, "engine and model must agree")
+			return
+		}
+		obj["model"] = engine
+		body, _ = json.Marshal(obj)
+	}
+	var req embeddingRequest
 	if err := json.Unmarshal(body, &req); err != nil || req.Model == "" || req.Input == nil {
 		relayErr(c, http.StatusBadRequest, "model and input are required")
 		return
 	}
+	if !req.validate(c.Request.URL.Path) {
+		relayErr(c, http.StatusBadRequest, "invalid embedding input, dimensions or encoding")
+		return
+	}
+	inv.Model = req.Model
 	if code, msg, ok := r.gateRelayKey(c.Request.Context(), key, c.ClientIP(), req.Model); !ok { // Key 精细管控（0012）
 		relayErr(c, code, msg)
 		return
 	}
-	if ok, _ := r.allowModelRate(key.OrgID, req.Model); !ok { // 模型级限流（gap #2）
-		c.Header("Retry-After", "60")
-		relayErr(c, http.StatusTooManyRequests, "model rate limit exceeded, slow down")
+	if !r.modelAdmission(c, key, req.Model) {
 		return
 	}
-	inv.Model = req.Model
 
+	view := r.pinMode(c, key, finish, modeDemand{model: req.Model, mode: ModeEmbeddings, embedding: &req})
+	if view == nil {
+		return
+	}
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, req.Model)
-	logContentEnabled := binding != nil && binding.EnableLogContent == 1
+	logContentEnabled := r.beginCapture(c.Request.Context(), key, binding)
 	var capturedReqContent, capturedUpstreamReqContent string
 	if logContentEnabled {
 		capturedReqContent = invocation.SanitizeLogContent(string(body), invocation.DefaultMaxLogContentBytes)
@@ -140,7 +148,7 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 	reqPath := c.Request.URL.Path
 
 	estIn := countEmbeddingsTokens(req.Input, len(body))
-	groupRatio := r.prepareGroupRatio(key, inv, req.Model) // 一层+二层倍率（0011/0027），hold/capture 同值
+	groupRatio := r.prepareGroupRatio(c.Request.Context(), view, key, inv, req.Model) // 一层+二层倍率（0011/0027），hold/capture 同值
 	timeMult := decimal.NewFromInt(1)
 	var price *ModelPrice
 	var holdAmount decimal.Decimal
@@ -150,7 +158,7 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 		holdAmount = computeInputTokenRuleHold(binding, bRule, estIn, groupRatio, timeMult)
 	} else {
 		var perr error
-		price, perr = r.cachedPrice(req.Model)
+		price, perr = r.routePrice(c.Request.Context(), req.Model)
 		if perr != nil {
 			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", req.Model))
 			return
@@ -158,7 +166,7 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 		holdAmount = price.ChatCost(estIn, 0, 0).Mul(groupRatio)
 	}
 	var hold *ledger.Hold
-	err = r.DB.Transaction(func(tx *gorm.DB) error {
+	err = dberr.RetryTransaction(r.DB, func(tx *gorm.DB) error {
 		// 分片感知 hold：org 未分片(n≤1)时与 CreateHold 逐字一致（零回归），分片后按 RequestID 散列打散写热点。
 		h, _, err := ledger.CreateHoldSharded(tx, key.OrgID, ledger.AccountUserCredit, inv.RequestID, ledger.HoldInput{
 			IdempotencyKey: "emb:" + inv.RequestID, // 每请求唯一 16-hex（非时间戳，杜绝纳秒碰撞共用 hold）
@@ -180,28 +188,37 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 		return
 	}
 	// API Key 额度原子预留（P0-3）；无限额 key 跳过预锁
-	if !r.reserveKeyQuota(key, holdAmount) {
-		r.release(hold.ID)
-		finish(invocation.StatusInsufficientBalance, http.StatusPaymentRequired, "api key quota exceeded")
-		relayErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
+	quotaHold, quotaCode := r.reserveKeyQuota(key, hold.ID, holdAmount)
+	if quotaCode != 0 {
+		rejectKeyQuota(c, quotaCode, finish)
 		return
 	}
 	quotaSettled := false
 	defer func() {
 		if !quotaSettled {
-			r.releaseKeyQuotaReservation(key, holdAmount)
+			r.releaseKeyQuotaReservation(quotaHold)
 		}
 	}()
 
 	// 换渠道重试（Adapter contract v2 第二期：统一 forwardWithFailover）
+	var plan embeddingPlan
+	timer := retrievalTimer{start: t0}
 	build := func(ctx context.Context, ch *Channel, credential string) (*http.Request, error) {
-		fwd := r.resolveForwardRuleForChannel(ctx, ch, req.Model, reqCat, reqPath)
+		fwd, routeErr := r.resolveForwardRuleForChannel(ctx, ch, req.Model, reqCat, reqPath)
+		if routeErr != nil {
+			return nil, routeErr
+		}
 		if fwd != nil {
 			inv.ForwardRuleEID = fwd.EID
 		} else {
 			inv.ForwardRuleEID = ""
 		}
 		upBody, upModel := r.mappedRawBodyFor(ch, body, req.Model) // 模型映射（0009 + model_alias）
+		var prepareErr error
+		plan, upBody, prepareErr = req.prepare(ch, key.OrgID, upModel, upBody)
+		if prepareErr != nil {
+			return nil, prepareErr
+		}
 		upReq, err := buildForwardModeRequest(ctx, ch, fwd, credential, "application/json", upBody, func() (*http.Request, error) {
 			return buildEmbeddingsRequest(ctx, ch, credential, upBody, upModel)
 		})
@@ -213,8 +230,9 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 		if logContentEnabled {
 			capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
 		}
-		return upReq, nil
+		return r.traceRetrieval(upReq, &timer), nil
 	}
+	defer closeForward(c)
 	resp, ch, aborted := r.forwardWithFailover(c, inv, finish, forwardOpts{
 		model: req.Model, key: key, hold: hold, unsupported: errEmbeddingsUnsupported, modality: "embeddings", logLabel: "embeddings", policy: resolveRoutePolicy(c, key), build: build,
 	})
@@ -240,27 +258,32 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 		relayErr(c, http.StatusBadGateway, "upstream read failed")
 		return
 	}
-	inv.FRTMs = int(r.Now().Sub(t0).Milliseconds())
-
-	var parsed struct {
-		Usage struct {
-			PromptTokens int64 `json:"prompt_tokens"`
-			TotalTokens  int64 `json:"total_tokens"`
-		} `json:"usage"`
+	raw, inTokens, status := r.collectEmbeddings(&plan, key, c.MustGet(forwardKey).(*forwardAttempt), inv, resp.Request, raw)
+	if status != 0 {
+		if c.Request.Context().Err() != nil {
+			status = 499
+		}
+		r.release(hold.ID)
+		msg := "invalid embedding result"
+		if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
+			msg = "embedding batch temporarily unavailable"
+			c.Header("Retry-After", "1")
+		}
+		finish(invocation.StatusUpstreamError, status, msg)
+		if status != 499 {
+			relayErr(c, status, msg)
+		}
+		return
 	}
-	_ = json.Unmarshal(raw, &parsed)
-	inTokens := parsed.Usage.PromptTokens
-	if inTokens == 0 {
-		inTokens = parsed.Usage.TotalTokens
-	}
+	r.retrievalParsed(inv, &timer, plan.count, plan.dimensions)
 	inv.UsageSource = invocation.UsageSourceUpstream
-	if inTokens == 0 {
-		inTokens = estIn // 兜底估算（宁可少收不多收的同款纪律）
+	if plan.estimated {
+		if !plan.split() {
+			inTokens = estIn
+		}
 		inv.UsageSource = invocation.UsageSourceEstimated
 		r.Log.Warn("embeddings usage missing from upstream, estimated", "model", req.Model)
 	}
-
-	c.Data(http.StatusOK, "application/json", raw)
 
 	byok := r.byokFactor(ch, key.OrgID)
 	binding, bRule, price, timeMult = r.settleBillingContext(ch, req.Model, bRule, timeMult, price, inv)
@@ -277,14 +300,9 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 		actual = price.ChatCost(inTokens, 0, 0).Mul(groupRatio).Mul(byok).Round(8) // BYOK 费率（0044，非 BYOK=1）
 		billingDetail = pricing.FormatFallbackTokenDetail(inTokens, 0, 0, 0, 0, 0, 0, price.InputUSDPer1M, decimal.Zero, decimal.Zero, effDisc, srcLabel, holdAmount, actual, unit)
 	}
-	// 预留→实际对账（P0-3）：+(actual-hold) 落到真实 actual 并标记 settled（LIFO 先于退还 defer）
-	defer func() {
-		r.settleKeyQuota(context.Background(), key, holdAmount, actual)
-		quotaSettled = true
-	}()
 	reason := fmt.Sprintf("embeddings model=%s in=%d ×%s", req.Model, inTokens, groupRatio)
 	var overage = decimal.Zero
-	if err := r.DB.Transaction(func(tx *gorm.DB) error {
+	if err := dberr.RetryCompletionTransaction(r.DB, func(tx *gorm.DB) error {
 		var err error
 		overage, err = ledger.SettleHoldExact(tx, hold.ID, actual, "usage", req.Model, reason)
 		return err
@@ -295,9 +313,13 @@ func (r *Relay) HandleEmbeddings(c *gin.Context) {
 		r.Log.Warn("embeddings overage beyond hold", "overage", overage)
 	}
 
+	// Keep the balance and key quota visible when the client finishes reading.
+	r.settleKeyQuota(context.Background(), quotaHold, actual)
+	quotaSettled = true
+	writeForwardJSON(c, raw)
 	inv.PromptTokens, inv.CostUSD = inTokens, actual
 	inv.StatusCode = http.StatusOK
-	fallbackUsage := fmt.Sprintf(`{"usage":{"prompt_tokens":%d,"total_tokens":%d}}`, inTokens, inTokens)
-	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, fallbackUsage)
+	fallbackUsage := retrievalUsageJSON(inTokens, plan.reportedTotal, plan.searchUnits)
+	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, fallbackUsage)
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }

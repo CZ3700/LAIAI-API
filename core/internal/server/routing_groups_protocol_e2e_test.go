@@ -397,6 +397,7 @@ func TestRoutingGroupsAutoCrossProtocolFailoverSyncAndVideo(t *testing.T) {
 		mu.Lock()
 		videoCNPaths = append(videoCNPaths, r.URL.Path)
 		mu.Unlock()
+		w.Header().Set("X-Task-Accepted", "false") // Explicit refusal permits a second creation attempt.
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = w.Write([]byte(`{"error":{"message":"cn video down"}}`))
 	}))
@@ -1047,4 +1048,77 @@ func TestChannelModelBillingRuleOverrideSyncAndAsync(t *testing.T) {
 	if taskIntl.Status != task.StatusSucceeded || taskIntl.BillingRulePID != intlRulePID || !taskIntl.CostUSD.Equal(decimal.RequireFromString("2.5")) {
 		t.Fatalf("Intl video settle = (status=%q pid=%q cost=%s), want (succeeded, %q, 2.5)", taskIntl.Status, taskIntl.BillingRulePID, taskIntl.CostUSD, intlRulePID)
 	}
+}
+
+func TestR03AccessMatrix(t *testing.T) {
+	f, db := setupRulesAdminTest(t)
+	allowPrivateForE2ETest(t, f)
+	type tenant struct {
+		org, key uint64
+		token    string
+	}
+	makeTenant := func(name string) tenant {
+		session, org := seedUserSession(t, f, "access-"+name+"@example.org")
+		grantCredit(t, f, org, "100", "access-"+name)
+		id, k := issueTestV1Token(t, f, session, "access-"+name, "default")
+		return tenant{uint64(org), id, k}
+	}
+	a, b := makeTenant("a"), makeTenant("b")
+	createTestGroup(t, f, map[string]any{"name": "g-private", "display_name": "restricted", "is_public": 0, "grant_org_ids": []uint64{a.org}, "status": 1, "ratio": "1"})
+	createTestGroup(t, f, map[string]any{"name": "g-empty", "display_name": "empty", "is_public": 1, "status": 1, "ratio": "1"})
+	var calls atomic.Int64
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("Authorization") != "Bearer synthetic-only" {
+			t.Error("unexpected target credential")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}))
+	defer up.Close()
+	newRoute := func(model, group string) uint64 {
+		addPrice(t, f, model)
+		return createTestV1Channel(t, f, map[string]any{"name": "route-" + model, "provider_type": "openai", "base_url": up.URL, "api_key": "synthetic-only", "groups": []string{group}, "models": []string{model}, "status": 1})
+	}
+	owner := newRoute("m-owner", "default")
+	restricted := newRoute("m-private", "g-private")
+	regular := newRoute("m-regular", "default")
+	exec := func(query string, params ...any) {
+		t.Helper()
+		if err := db.Exec(query, params...).Error; err != nil {
+			t.Fatal(err)
+		}
+		f.srv.relay.InvalidateCache(relay.KindAll, "")
+	}
+	exec("UPDATE channels SET owner_org_id=? WHERE id=?", a.org, owner)
+	check := func(user tenant, group, model string, want bool) {
+		t.Helper()
+		exec("UPDATE api_keys SET group_name=? WHERE id=?", group, user.key)
+		w, _ := f.do(t, "GET", "/v1/models", user.token, nil)
+		if w.Code != 200 || strings.Contains(w.Body.String(), `"id":"`+model+`"`) != want {
+			t.Errorf("catalog org=%d group=%q model=%s want=%v got %d %s", user.org, group, model, want, w.Code, w.Body)
+		}
+		before := calls.Load()
+		w, _ = f.do(t, http.MethodPost, "/v1/chat/completions", user.token, map[string]any{"model": model, "messages": []map[string]string{{"role": "user", "content": "hello"}}})
+		diff := calls.Load() - before
+		if (w.Code == 200) != want || (!want && diff != 0) || (want && diff != 1) {
+			t.Errorf("org=%d group=%q model=%s want=%v status=%d actual sends=%d", user.org, group, model, want, w.Code, diff)
+		}
+	}
+	for _, u := range []tenant{a, b} {
+		check(u, "g-private", "m-private", u == a)
+		check(u, "auto", "m-private", u == a)
+		check(u, "", "m-private", false)
+		check(u, "g-empty", "m-regular", false)
+		check(u, "", "m-regular", true)
+		check(u, "default", "m-owner", u == a)
+	}
+	exec("UPDATE channel_models SET enabled=0 WHERE channel_id=?", restricted)
+	check(a, "g-private", "m-private", false)
+	check(a, "auto", "m-private", false)
+	exec("UPDATE channel_groups SET status=0 WHERE channel_id=?", regular)
+	check(a, "default", "m-regular", false)
+	check(a, "auto", "m-regular", false)
+	exec("UPDATE channel_models SET enabled=0 WHERE channel_id=?", owner)
+	check(a, "default", "m-owner", false)
 }

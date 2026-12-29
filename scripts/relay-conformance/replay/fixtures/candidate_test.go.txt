@@ -1,0 +1,98 @@
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"net/url"
+	"slices"
+	"sync"
+	"testing"
+
+	"github.com/laiai/laiai-next/core/internal/config"
+	"github.com/laiai/laiai-next/core/internal/invocation"
+	"github.com/laiai/laiai-next/core/internal/relay"
+	"github.com/redis/go-redis/v9"
+)
+
+func replayPolicy(r *replayEnv, cfg *config.Config, o *Options) (string, string) {
+	o.Rates, o.Capacity, o.DispatchLimit, o.Telemetry = cfg.Rates, cfg.Capacity, cfg.DispatchLimit, cfg.Telemetry
+	if r.profile == "tuned" {
+		return "active", relay.AdaptiveLatency
+	}
+	return cfg.AdaptiveMode, "order"
+}
+func replaySettings(cfg *config.Config, settings observation) {
+	settings["max_sends"] = cfg.DispatchLimit
+	settings["telemetry"] = cfg.Telemetry
+	settings["admission"] = cfg.Capacity
+	settings["rates"] = cfg.Rates
+}
+
+func replayObservers(t *testing.T, ctx context.Context, r *replayEnv, s *Server, cli *redis.Client, mode string) (func(string), func([]string), func()) {
+	keys := map[string]string{}
+	for id, raw := range r.urls {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256([]byte(u.Hostname() + "|" + u.Port()))
+		k := fmt.Sprintf("laiai:retry:v1:%x", sum[:12])
+		keys[id] = k
+		// Materialize the product's lazy ten-token default once before
+		// warm-up. Never replenish it from a measurement marker.
+		if r.first {
+			created, err := cli.HSetNX(ctx, k, "u", 100).Result()
+			if err != nil || !created {
+				t.Fatal("pool was not fresh")
+			}
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() { s.RunRouteFeedback(ctx, mode) })
+	wg.Go(func() { s.RunRouteSync(ctx) })
+	observe := func(marker string) {
+		balances := map[string]int{}
+		cooldowns := map[string]int64{}
+		now, err := cli.Time(ctx).Result()
+		if err != nil {
+			t.Fatal("cannot check Redis time")
+		}
+		for id, key := range keys {
+			n, err := cli.HGet(ctx, key, "u").Int()
+			if err != nil {
+				t.Fatal("cannot read retry balance")
+			}
+			balances[id] = n
+			c, err := cli.HGet(ctx, key, "c").Int64()
+			if err != nil && !errors.Is(err, redis.Nil) {
+				t.Fatal("cannot check retry cooldown")
+			}
+			cooldowns[id] = max(0, c-now.UnixMilli())
+		}
+		r.log.record(observation{"kind": "budget", "marker": marker, "source": "redis-tenths", "units": balances, "cooldown_ms": cooldowns, "metrics": s.relay.Metrics()})
+	}
+	return observe, func(ids []string) {
+		r.log.record(observation{"kind": "attempt_summary", "drops": s.relay.Rec.AttemptDrops()})
+		for batch := range slices.Chunk(ids, 4096) {
+			rows, err := s.db.Model(&invocation.Attempt{}).Where("request_id IN ?", batch).Rows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for rows.Next() {
+				var a invocation.Attempt
+				if err := s.db.ScanRows(rows, &a); err != nil {
+					t.Fatal(err)
+				}
+				r.log.record(observation{"kind": "attempt", "request_id": a.RequestID, "channel": a.ChannelID, "event": a})
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			if err := rows.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}, wg.Wait
+}

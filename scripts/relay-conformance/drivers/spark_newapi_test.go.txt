@@ -1,0 +1,29 @@
+package router
+
+import (
+	"encoding/json"
+	"net/http"
+	"testing"
+
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/channel/xunfei"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/stretchr/testify/require"
+)
+
+func TestG2Channels(t *testing.T) {
+	g2SparkProbe(t, "observed", func(t *testing.T, p g2Channel, client *http.Client) (string, string, func()) {
+		h := newRelayHarness(t)
+		xunfei.G2FixtureDialer = g2SparkDialer(client)
+		row := h.newChannel(p.ID, g2SparkCred)
+		row.Name = p.Model
+		row.Models = p.Model
+		row.BaseURL = &p.Reference
+		require.NoError(t, row.Insert())
+		raw, err := json.Marshal(map[string]float64{p.Model: 1, p.Model + "-unrouted": 1})
+		require.NoError(t, err)
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(string(raw)))
+		model.InitChannelCache()
+		return h.gateway.URL, relayTestToken, func() { h.waitIdle(t) }
+	})
+}

@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/base64"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -33,7 +34,7 @@ func buildMultipart(t *testing.T, model string) ([]byte, string) {
 	mw := multipart.NewWriter(&buf)
 	_ = mw.WriteField("model", model)
 	fw, _ := mw.CreateFormFile("file", "audio.mp3")
-	_, _ = fw.Write([]byte("FAKEAUDIO"))
+	_, _ = fw.Write(fixtureMP3())
 	_ = mw.Close()
 	return buf.Bytes(), mw.FormDataContentType()
 }
@@ -67,7 +68,7 @@ func TestAudioSpeechBilling(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/audio/speech") {
 			w.Header().Set("Content-Type", "audio/mpeg")
-			_, _ = w.Write([]byte("FAKEAUDIObytes"))
+			_, _ = w.Write(fixtureMP3())
 			return
 		}
 		w.WriteHeader(404)
@@ -84,7 +85,7 @@ func TestAudioSpeechBilling(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("tts = %d", w.Code)
 	}
-	if w.Body.String() != "FAKEAUDIObytes" {
+	if !bytes.Equal(w.Body.Bytes(), fixtureMP3()) {
 		t.Fatalf("audio bytes not passed through: %q", w.Body.String())
 	}
 	acc := &ledger.Account{}
@@ -150,3 +151,16 @@ func TestAdminModelGroupRatioCRUD(t *testing.T) {
 		t.Fatalf("mgr list after delete = %v, want 0", items)
 	}
 }
+
+// MPEG-1 Layer III silent frames and a 60 ms mono Opus silence fixture.
+func fixtureMP3() []byte {
+	return bytes.Repeat(append([]byte{0xff, 0xfb, 0x90, 0xc0}, make([]byte, 413)...), 3)
+}
+func fixtureOpus() []byte {
+	b, err := base64.StdEncoding.DecodeString("T2dnUwACAAAAAAAAAAAAAAAAAAAAAAIotXIBE09wdXNIZWFkAQE4AYC7AAAAAABPZ2dTAAAAAAAAAAAAAAAAAAABAAAASZW+VAEuT3B1c1RhZ3MGAAAAZmZtcGVnAQAAABQAAABlbmNvZGVyPUxhdmMgbGlib3B1c09nZ1MABHgMAAAAAAAAAAAAAAIAAAAQjI5CBA8REhJ4C+TBNuzFjYxJRpmkJrB4B8lyJ+FE6lXx8MDV3elSYHgHyXnIyVfAohIj+u9n82TA4HgHyXnIyVfAohIj+u9n82TA4A==")
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+func fixtureMP3Base64() string { return base64.StdEncoding.EncodeToString(fixtureMP3()) }

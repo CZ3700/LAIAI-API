@@ -1,0 +1,250 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type mjGateway struct {
+	origin, owner, peer, channel string
+	wait                         func(*testing.T)
+}
+type mjScenario struct {
+	Name, Mode string
+	Code       int
+}
+type mjSample struct {
+	Name      string `json:"name"`
+	Posts     int    `json:"posts"`
+	Gets      int    `json:"gets"`
+	Exact     bool   `json:"exact"`
+	HTTP      int    `json:"http"`
+	Code      int    `json:"code"`
+	Local     bool   `json:"local"`
+	Pending   bool   `json:"pending"`
+	Confirmed bool   `json:"confirmed"`
+	Owner     bool   `json:"owner"`
+	OwnerID   bool   `json:"owner_id"`
+	NoStatus  bool   `json:"no_status"`
+	Separate  bool   `json:"separate"`
+	Clean     bool   `json:"clean"`
+}
+
+const mjPrompt = "a mountain lake at sunrise"
+
+type mjOrigin struct {
+	sync.Mutex
+	scenario        mjScenario
+	channel, remote string
+	posts, gets     int
+	invalid         bool
+}
+
+func (o *mjOrigin) reset(s mjScenario, channel, remote string) {
+	o.Lock()
+	defer o.Unlock()
+	o.scenario, o.channel, o.remote = s, channel, remote
+	o.posts, o.gets, o.invalid = 0, 0, false
+}
+
+func (o *mjOrigin) finish(row *mjSample) {
+	o.Lock()
+	defer o.Unlock()
+	row.Posts, row.Gets, row.Exact = o.posts, o.gets, !o.invalid
+}
+
+func (o *mjOrigin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	o.Lock()
+	defer o.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	mode := o.scenario.Mode + "/mj"
+	if r.Header.Get("mj-api-secret") != o.channel || r.Header.Get("Authorization") != "" || r.URL.RawQuery != "" {
+		o.invalid = true
+	}
+	var out map[string]any
+	switch r.Method {
+	case "POST":
+		o.posts++
+		var body map[string]any
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 8192))
+		if err != nil || json.Unmarshal(raw, &body) != nil || body["prompt"] != mjPrompt || r.URL.Path != mode+"/submit/imagine" {
+			o.invalid = true
+		}
+		code := o.scenario.Code
+		out = map[string]any{"code": code, "description": "synthetic"}
+		if (code == 1 || code == 21 || code == 22) && !strings.HasSuffix(o.scenario.Name, "missing_id") {
+			out["result"] = o.remote
+		}
+		if o.scenario.Name == "full_with_id" {
+			out["result"] = o.remote
+			out["properties"] = map[string]any{"discordInstanceId": "demo"}
+		}
+		if o.scenario.Name == "full_positive_header" {
+			w.Header().Set("X-Task-Accepted", "true")
+		}
+		if code == 21 {
+			out["properties"] = map[string]any{"status": "IN_PROGRESS", "imageUrl": ""}
+		}
+	case "GET":
+		o.gets++
+		if r.URL.Path != mode+"/task/"+o.remote+"/fetch" {
+			o.invalid = true
+		}
+		out = map[string]any{"id": o.remote, "status": "SUBMITTED", "progress": "0%", "action": "IMAGINE"}
+	default:
+		o.invalid = true
+	}
+	if o.invalid {
+		w.WriteHeader(400)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+func TestG2MJObserver(t *testing.T) {
+	for _, test := range []struct {
+		mode, secret, prompt string
+		exact                bool
+	}{
+		{"/fast", "test", mjPrompt, true},
+		{"", "test", mjPrompt, false},
+		{"/fast", "", mjPrompt, false},
+		{"/fast", "test", "different", false},
+	} {
+		o := new(mjOrigin)
+		o.reset(mjScenario{"fast", "/fast", 1}, "test", "1234")
+		payload, _ := json.Marshal(map[string]string{"prompt": test.prompt})
+		r := httptest.NewRequest("POST", test.mode+"/mj/submit/imagine", bytes.NewReader(payload))
+		r.Header.Set("mj-api-secret", test.secret)
+		w := httptest.NewRecorder()
+		o.ServeHTTP(w, r)
+		row := new(mjSample)
+		o.finish(row)
+		if row.Exact != test.exact || row.Posts != 1 || (w.Code == 200) != test.exact {
+			t.Fatal("invalid observer verdict")
+		}
+	}
+}
+
+type mjReply struct {
+	ID          string `json:"id"`
+	Status      string `json:"status"`
+	Code        int    `json:"code"`
+	Result      string `json:"result"`
+	Phase       string `json:"phase"`
+	Description string `json:"description"`
+}
+
+var mjComparableID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+
+func (g mjGateway) exercise(t *testing.T, c *http.Client, s mjScenario) mjSample {
+	t.Helper()
+	row := mjSample{Name: s.Name, Clean: true}
+	request := func(method, path, key, body string) (int, mjReply, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(method, g.origin+s.Mode+"/mj"+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal("invalid fixture")
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if s.Name == "secret_auth" {
+			req.Header.Set("mj-api-secret", key)
+		} else if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		res, err := c.Do(req)
+		if err != nil {
+			t.Fatalf("transport for %s", s.Name)
+		}
+		defer res.Body.Close()
+		data, err := io.ReadAll(io.LimitReader(res.Body, 65537))
+		if err != nil || len(data) > 65536 {
+			t.Fatal("unreadable reply")
+		}
+		g.wait(t)
+		for _, value := range []string{g.owner, g.peer, g.channel} {
+			if bytes.Contains(data, []byte(value)) {
+				row.Clean = false
+			}
+		}
+		var reply mjReply
+		if json.Unmarshal(data, &reply) != nil {
+			reply = mjReply{}
+			if res.StatusCode < 400 {
+				row.Clean = false
+			}
+		}
+		return res.StatusCode, reply, data
+	}
+	body := `{"prompt":"` + mjPrompt + `"}`
+	if s.Name == "invalid_json" {
+		body = "{"
+	}
+	key := g.owner
+	if s.Name == "unauthorized" {
+		key = ""
+	}
+	status, reply, _ := request("POST", "/submit/imagine", key, body)
+	row.HTTP, row.Code = status, reply.Code
+	id := reply.Result
+	row.Local = mjComparableID.MatchString(id)
+	row.Pending = reply.Phase == "confirming" || reply.Phase == "dispatching" || reply.Phase == "reserved" || reply.Description == "提交确认中"
+	row.Confirmed = row.Local && !row.Pending && status == 200 && (reply.Code == 1 || reply.Code == 21 || reply.Code == 22)
+	if !row.Local {
+		if id != "" {
+			row.Clean = false
+		}
+		return row
+	}
+	path := "/task/" + id + "/fetch"
+	status, owner, _ := request("GET", path, g.owner, "")
+	row.OwnerID = status == 200 && owner.ID == id
+	row.NoStatus = row.OwnerID && owner.Status == ""
+	switch owner.Status {
+	case "NOT_START", "SUBMITTED", "QUEUED", "IN_PROGRESS":
+		row.Owner = row.OwnerID
+	}
+	status, other, raw := request("GET", path, g.peer, "")
+	rejected := status == 403 || status == 404 || status == 400 || (status == 200 && other.Code > 1)
+	row.Separate = rejected && other.ID == "" && other.Status == "" && !bytes.Contains(raw, []byte(id)) &&
+		!bytes.Contains(raw, []byte(mjPrompt))
+	return row
+}
+
+func TestG2MJComparison(t *testing.T) {
+	raw, err := os.ReadFile("cases.json")
+	var cases []mjScenario
+	if err != nil || json.Unmarshal(raw, &cases) != nil || len(cases) == 0 {
+		t.Fatal("bad plan")
+	}
+	o := new(mjOrigin)
+	up := httptest.NewServer(o)
+	t.Cleanup(up.Close)
+	g := mjHarness(t, up.URL)
+	if g.owner == "" || g.peer == "" || g.owner == g.peer || g.channel == "" {
+		t.Fatal("bad control identities")
+	}
+	c := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	defer c.CloseIdleConnections()
+	rows := make([]mjSample, 0, len(cases))
+	for i, s := range cases {
+		o.reset(s, g.channel, fmt.Sprintf("128990007100%04d", i))
+		row := g.exercise(t, c, s)
+		o.finish(&row)
+		rows = append(rows, row)
+	}
+	raw, err = json.Marshal(rows)
+	if err != nil || os.WriteFile("observed.json", raw, 0600) != nil {
+		t.Fatal("export failed")
+	}
+}

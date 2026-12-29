@@ -190,40 +190,6 @@ func (s *Server) resolveV1SubChannels(presetID *uint64, rawConfig json.RawMessag
 	return primary, subs
 }
 
-func (s *Server) syncChannelSubCredentials(ctx context.Context, channelID uint64, subs []v1ChannelConfig) {
-	if channelID == 0 || len(subs) == 0 {
-		return
-	}
-	rows := make([]relay.ChannelCredential, 0, len(subs))
-	for _, sub := range subs {
-		if strings.TrimSpace(sub.APIKeyEnc) == "" {
-			continue
-		}
-		fp := "cfg-" + strconv.FormatUint(sub.ID, 10)
-		if s.keyring != nil {
-			if plain, err := s.keyring.Decrypt(sub.APIKeyEnc); err == nil && plain != "" {
-				fp = relay.CredentialFingerprint(plain)
-			}
-		}
-		st := int8(1)
-		if sub.Status == 0 {
-			st = 0
-		}
-		rows = append(rows, relay.ChannelCredential{
-			ChannelID:     channelID,
-			CredentialEnc: sub.APIKeyEnc,
-			Fingerprint:   fp,
-			Status:        st,
-			ModeWeight:    1,
-		})
-	}
-	if len(rows) == 0 {
-		return
-	}
-	_ = s.db.WithContext(ctx).Where("channel_id = ?", channelID).Delete(&relay.ChannelCredential{}).Error
-	_ = s.db.WithContext(ctx).Create(&rows).Error
-}
-
 func (s *Server) v1ListChannels(c *gin.Context) {
 	ctx := c.Request.Context()
 	var channels []relay.Channel
@@ -264,13 +230,13 @@ func (s *Server) formatV1TkeChannelWithRelations(ch relay.Channel, meta v1Channe
 		_ = json.Unmarshal([]byte(ch.ModelMapping), &mapping)
 	}
 	effGroups := normalizeGroupList(groups)
-	if len(effGroups) == 0 {
+	if groups == nil && len(effGroups) == 0 {
 		effGroups = splitCSVUnique(ch.UserGroupsCSV)
 	}
-	if len(effGroups) == 0 {
+	if groups == nil && len(effGroups) == 0 {
 		effGroups = normalizeGroupList(meta.UserGroups)
 	}
-	if ch.OwnerOrgID == 0 && len(effGroups) == 0 {
+	if groups == nil && ch.OwnerOrgID == 0 && len(effGroups) == 0 {
 		effGroups = []string{"default"}
 	}
 	effExcludes := normalizeGroupList(meta.ExcludeUserGroups)
@@ -308,6 +274,7 @@ func (s *Server) formatV1TkeChannelWithRelations(ch relay.Channel, meta v1Channe
 	return gin.H{
 		"id":                      ch.ID,
 		"name":                    ch.Name,
+		"remark":                  ch.Remark,
 		"provider_type":           cmp.Or(ch.RawProviderType, meta.RawProviderType, ch.Provider),
 		"base_url":                ch.BaseURL,
 		"models":                  models,
@@ -344,6 +311,7 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 	}
 	var req struct {
 		Name                 string            `json:"name" binding:"required"`
+		Remark               string            `json:"remark"`
 		ProviderType         string            `json:"provider_type"`
 		BaseURL              string            `json:"base_url"`
 		APIKey               string            `json:"api_key"`
@@ -395,43 +363,23 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 		return
 	}
 	baseURL := strings.TrimSpace(req.BaseURL)
-	apiKey := strings.TrimSpace(req.APIKey)
-	primary, subs := s.resolveV1SubChannels(req.PresetID, req.Config)
-
+	key, ok := s.channelKeyEdit(c, &req.APIKey)
+	if !ok {
+		return
+	}
 	var credEnc string
-	if primary != nil {
-		if baseURL == "" {
-			baseURL = primary.BaseURL
-		}
-		if apiKey == "" {
-			credEnc = primary.APIKeyEnc
-		}
-		if req.ProviderType == "" || req.ProviderType == "high_availability_group" || req.ProviderType == "custom" {
-			if primary.ProviderType != "" {
-				provider = mapTkeProviderToRelay(primary.ProviderType)
-			}
-		}
+	if key != nil {
+		credEnc = key.CredentialEnc
 	}
-	if baseURL == "" {
-		baseURL = cmp.Or(relay.DefaultBaseURLFor(provider), "https://api.openai.com")
-	}
-	if credEnc == "" {
-		if apiKey == "" {
-			apiKey = "placeholder-key"
-		}
-		enc, err := s.keyring.Encrypt(apiKey)
-		if err != nil {
-			fail(c, http.StatusInternalServerError, "encrypt credential failed")
-			return
-		}
-		credEnc = enc
-	}
-
 	mappingJSON := ""
 	if len(req.ModelMapping) > 0 {
 		if b, err := json.Marshal(req.ModelMapping); err == nil {
 			mappingJSON = string(b)
 		}
+	}
+	if err := relay.ValidateModelMapping(mappingJSON); err != nil {
+		fail(c, 400, err.Error())
+		return
 	}
 	var catID uint64
 	if req.CategoryID != nil {
@@ -440,8 +388,6 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 	rateDec := decimal.NewFromInt(1)
 	if req.Rate > 0 {
 		rateDec = decimal.NewFromFloat(req.Rate)
-	} else if primary != nil && primary.Rate > 0 {
-		rateDec = decimal.NewFromFloat(primary.Rate)
 	}
 	status := int8(1)
 	if req.Status != nil {
@@ -470,16 +416,9 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 	if len(bytes.TrimSpace(req.Config)) > 0 {
 		cfgJSON = string(bytes.TrimSpace(req.Config))
 	}
-	subIDs := make([]uint64, 0, len(subs))
-	for _, sub := range subs {
-		subIDs = append(subIDs, sub.ID)
-	}
-	if len(subIDs) == 0 {
-		subIDs = parseSubChannelIDsJSON(cfgJSON)
-	}
-
 	ch := relay.Channel{
 		Name:                 strings.TrimSpace(req.Name),
+		Remark:               req.Remark,
 		Provider:             provider,
 		BaseURL:              baseURL,
 		CredentialEnc:        credEnc,
@@ -500,12 +439,6 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 		ExcludeUserGroupsCSV: joinTrim(effExcludes),
 		ConfigJSON:           cfgJSON,
 	}
-	if err := s.db.WithContext(c.Request.Context()).Create(&ch).Error; err != nil {
-		fail(c, http.StatusInternalServerError, "create channel failed")
-		return
-	}
-	s.syncChannelSubCredentials(c.Request.Context(), ch.ID, subs)
-
 	meta := v1ChannelMeta{
 		RawProviderType:   strings.TrimSpace(req.ProviderType),
 		PresetID:          req.PresetID,
@@ -516,18 +449,73 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 		Config:            req.Config,
 	}
 	if err := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		if err := lockChannelRules(tx, req.DefaultForwardRuleID, req.ModelForwardRules, req.ModelBillingRules); err != nil {
+			return err
+		}
+		primary, subs, err := loadChannelTargets(tx, ch.PresetID, cfgJSON)
+		if err != nil {
+			return err
+		}
+		if !unmanagedChannelTargets(tx, primary, subs) {
+			return relay.ErrCredentialUnavailable
+		}
+		if primary != nil {
+			ch.BaseURL = cmp.Or(ch.BaseURL, primary.BaseURL)
+			ch.CredentialEnc = cmp.Or(ch.CredentialEnc, primary.APIKeyEnc)
+			if primary.ProviderType != "" && (req.ProviderType == "" || req.ProviderType == "high_availability_group" || req.ProviderType == "custom") {
+				ch.Provider = mapTkeProviderToRelay(primary.ProviderType)
+			}
+			if req.Rate <= 0 && primary.Rate > 0 {
+				ch.UpstreamCostRatio = decimal.NewFromFloat(primary.Rate)
+			}
+		}
+		ch.BaseURL = cmp.Or(ch.BaseURL, relay.DefaultBaseURLFor(ch.Provider), "https://api.openai.com")
+		// Unconfigured channels may be saved as drafts. Only an explicitly
+		// addressed self-hosted target may dispatch without authentication.
+		if primary == nil && key == nil && baseURL != "" {
+			switch ch.Provider {
+			case "ollama", "vllm", "xinference":
+				ch.CredentialEnc, err = s.keyring.Encrypt("")
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if err := tx.Create(&ch).Error; err != nil {
+			return err
+		}
+		if primary == nil && key != nil {
+			key.ChannelID = ch.ID
+			if err := tx.Create(key).Error; err != nil {
+				return err
+			}
+		}
 		aid, aerr := idgen.AllocateChannelAID(tx)
 		if aerr != nil || aid == "" {
 			aid = "A" + strconv.FormatUint(ch.ID, 10)
 		}
 		meta.GroupAID = aid
 		ch.GroupAID = aid
-		_ = tx.Model(&relay.Channel{}).Where("id = ?", ch.ID).Update("group_aid", aid).Error
+		if err := tx.Model(&relay.Channel{}).Where("id = ?", ch.ID).Update("group_aid", aid).Error; err != nil {
+			return err
+		}
 		if err := updateV1ChannelMeta(tx, ch.ID, func(current *v1ChannelMeta) { *current = meta }); err != nil {
 			return err
 		}
-		return s.syncChannelNormalizedRelations(c.Request.Context(), tx, &ch, effGroups, canonicalModels, req.ModelMapping, req.ModelForwardRules, req.ModelBillingRules, subIDs)
+		return s.patchChannelRelations(tx, &ch, channelPatch{groups: effGroups, models: canonicalModels, mapping: req.ModelMapping, forward: req.ModelForwardRules, billing: req.ModelBillingRules, subs: subs})
 	}); err != nil {
+		if errors.Is(err, relay.ErrCredentialUnavailable) {
+			fail(c, http.StatusConflict, "managed credential cannot be copied")
+			return
+		}
+		if errors.Is(err, errRuleConflict) {
+			fail(c, http.StatusConflict, err.Error())
+			return
+		}
+		if errors.Is(err, errChannelConfig) {
+			fail(c, 400, err.Error())
+			return
+		}
 		s.Log().Error("save channel metadata", "channel", ch.ID, "err", err)
 		fail(c, http.StatusInternalServerError, "save channel metadata failed")
 		return
@@ -546,12 +534,19 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		return
 	}
 	var ch relay.Channel
-	if err := s.db.WithContext(c.Request.Context()).Where("id = ?", id).First(&ch).Error; err != nil {
+	if err := s.db.WithContext(c.Request.Context()).Where("id = ? AND owner_org_id = 0", id).First(&ch).Error; err != nil {
 		fail(c, http.StatusNotFound, "channel not found")
+		return
+	}
+	// The compatibility editor merges presets and subtargets, and has no
+	// field for a pinned historical converter. Keep its key pool independent.
+	if relay.LegacyTextConverter(ch.Converter) {
+		fail(c, http.StatusBadRequest, "update this channel through the dedicated channel API")
 		return
 	}
 	var req struct {
 		Name                 *string            `json:"name"`
+		Remark               *string            `json:"remark"`
 		ProviderType         *string            `json:"provider_type"`
 		BaseURL              *string            `json:"base_url"`
 		APIKey               *string            `json:"api_key"`
@@ -579,6 +574,9 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 	}
 
 	updates := map[string]any{}
+	if req.Remark != nil {
+		updates["remark"] = *req.Remark
+	}
 	if req.Name != nil {
 		updates["name"] = strings.TrimSpace(*req.Name)
 	}
@@ -589,17 +587,12 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 	if req.BaseURL != nil && strings.TrimSpace(*req.BaseURL) != "" {
 		updates["base_url"] = strings.TrimSpace(*req.BaseURL)
 	}
-	if req.APIKey != nil && strings.TrimSpace(*req.APIKey) != "" && !strings.HasPrefix(*req.APIKey, "••••") {
-		if s.keyring == nil {
-			fail(c, http.StatusServiceUnavailable, "keyring unavailable")
-			return
-		}
-		enc, err := s.keyring.Encrypt(strings.TrimSpace(*req.APIKey))
-		if err != nil {
-			fail(c, http.StatusInternalServerError, "encrypt key failed")
-			return
-		}
-		updates["credential_enc"] = enc
+	key, ok := s.channelKeyEdit(c, req.APIKey)
+	if !ok {
+		return
+	}
+	if key != nil {
+		updates["credential_enc"] = key.CredentialEnc
 	}
 
 	var fwdCheckIDs []uint64
@@ -641,6 +634,10 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 	}
 	if req.ModelMapping != nil {
 		if b, err := json.Marshal(*req.ModelMapping); err == nil {
+			if err := relay.ValidateModelMapping(string(b)); err != nil {
+				fail(c, 400, err.Error())
+				return
+			}
 			updates["model_mapping"] = string(b)
 		}
 	}
@@ -676,9 +673,6 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		updatedGroups = s.normalizeChannelInputGroups(c.Request.Context(), *req.UserGroups)
 	}
 	if hasGroupUpdate {
-		if ch.OwnerOrgID == 0 && len(updatedGroups) == 0 {
-			updatedGroups = []string{"default"}
-		}
 		updates["user_groups_csv"] = joinTrim(updatedGroups)
 	}
 	var updatedExcludes []string
@@ -686,115 +680,165 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		updatedExcludes = normalizeGroupList(*req.ExcludeUserGroups)
 		updates["exclude_user_groups_csv"] = joinTrim(updatedExcludes)
 	}
-	if len(bytes.TrimSpace(req.Config)) > 0 {
-		updates["config_json"] = string(bytes.TrimSpace(req.Config))
-	}
-
 	ctx := c.Request.Context()
-	if len(updates) > 0 {
-		if err := s.db.WithContext(ctx).Model(&relay.Channel{}).Where("id = ?", id).Updates(updates).Error; err != nil {
-			fail(c, http.StatusInternalServerError, "update channel failed")
-			return
-		}
-	}
-
-	existingGroups := s.loadChannelGroupsMap(ctx)[id]
-	allFwdMap, allBillMap := s.loadChannelModelOverridesMap(ctx)
-	existingModelFwds := allFwdMap[id]
-	existingModelBills := allBillMap[id]
-
-	var meta v1ChannelMeta
+	meta := s.loadV1ChannelMetaMap()[id]
+	writeMeta := req.Models != nil || req.ProviderType != nil || req.PresetID != nil || req.SortOrder != nil || hasGroupUpdate || req.ExcludeUserGroups != nil || len(req.Config) > 0
 	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := updateV1ChannelMeta(tx, id, func(current *v1ChannelMeta) {
-			if req.Models != nil {
-				current.ModelMids = updatedModelMids
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=?", id).First(&ch).Error; err != nil {
+			return err
+		}
+		if ch.OwnerOrgID != 0 {
+			return gorm.ErrRecordNotFound
+		}
+		enabling := req.Status != nil && *req.Status == 1 && ch.Status != 1
+		patch := channelPatch{groups: updatedGroups, models: canonicalModels}
+		if req.ModelMapping != nil {
+			patch.mapping = *req.ModelMapping
+		}
+		if req.ModelForwardRules != nil {
+			patch.forward = *req.ModelForwardRules
+		}
+		if req.ModelBillingRules != nil {
+			patch.billing = *req.ModelBillingRules
+		}
+		if err := lockChannelRules(tx, derefUint64(req.DefaultForwardRuleID), patch.forward, patch.billing); err != nil {
+			return err
+		}
+		cfg := ch.ConfigJSON
+		var hasSubs bool
+		if len(req.Config) > 0 {
+			var err error
+			cfg, hasSubs, err = patchChannelConfig(ch.ConfigJSON, req.Config)
+			if err != nil {
+				return err
 			}
-			if req.ProviderType != nil {
-				current.RawProviderType = strings.TrimSpace(*req.ProviderType)
-			}
+			req.Config = json.RawMessage(cfg)
+			updates["config_json"] = cfg
+		}
+		if hasSubs || req.PresetID != nil {
+			preset := ch.PresetID
 			if req.PresetID != nil {
-				current.PresetID = req.PresetID
+				preset = *req.PresetID
 			}
-			if req.SortOrder != nil {
-				current.SortOrder = *req.SortOrder
+			primary, subs, err := loadChannelTargets(tx, preset, cfg)
+			if err != nil {
+				return err
 			}
-			if hasGroupUpdate {
-				current.UserGroups = updatedGroups
+			if !relay.NewCredentialManager(tx, nil).AllowsUnmanagedAccess(ctx, id, 0) || !unmanagedChannelTargets(tx, primary, subs) {
+				return relay.ErrCredentialUnavailable
 			}
-			if req.ExcludeUserGroups != nil {
-				current.ExcludeUserGroups = updatedExcludes
+			if hasSubs {
+				patch.subs = subs
 			}
-			if len(req.Config) > 0 {
-				current.Config = req.Config
+			raw := ch.RawProviderType
+			if req.ProviderType != nil {
+				raw = *req.ProviderType
 			}
-			meta = *current
-		}); err != nil {
-			return err
-		}
-
-		var refreshed relay.Channel
-		if err := tx.Where("id = ?", id).First(&refreshed).Error; err != nil {
-			return err
-		}
-		effGroups := existingGroups
-		if hasGroupUpdate {
-			effGroups = updatedGroups
-		} else if len(effGroups) == 0 {
-			effGroups = normalizeGroupList(meta.UserGroups)
-		}
-		effModels := canonicalModels
-		if req.Models == nil {
-			for item := range strings.SplitSeq(refreshed.Models, ",") {
-				if m := strings.TrimSpace(item); m != "" {
-					effModels = append(effModels, m)
+			if primary != nil && (preset != ch.PresetID || req.PresetID != nil && preset > 0 && raw != "high_availability_group" && (req.BaseURL != nil || req.APIKey != nil || req.ProviderType != nil) || hasSubs && !slices.Equal(parseSubChannelIDsJSON(ch.ConfigJSON), parseSubChannelIDsJSON(cfg))) {
+				direct := preset > 0 && raw != "high_availability_group"
+				if primary.BaseURL != "" && (direct || updates["base_url"] == nil) {
+					updates["base_url"] = primary.BaseURL
+				}
+				if direct && len(subs) == 0 {
+					// A switch to a keyless preset must not keep using the
+					// old account at the new provider's endpoint.
+					if preset != ch.PresetID || ch.CredentialEnc != primary.APIKeyEnc {
+						if err := s.syncPresetKeySlot(tx, id, primary.APIKeyEnc); err != nil {
+							return err
+						}
+					}
+					updates["credential_enc"] = primary.APIKeyEnc
+				} else if primary.APIKeyEnc != "" && (direct || updates["credential_enc"] == nil) {
+					updates["credential_enc"] = primary.APIKeyEnc
+				}
+				if primary.ProviderType != "" && (direct || raw == "" || raw == "high_availability_group") {
+					updates["provider"] = mapTkeProviderToRelay(primary.ProviderType)
 				}
 			}
 		}
-		effMapping := map[string]string{}
-		if req.ModelMapping != nil {
-			effMapping = *req.ModelMapping
-		} else if strings.TrimSpace(refreshed.ModelMapping) != "" {
-			_ = json.Unmarshal([]byte(refreshed.ModelMapping), &effMapping)
+		if key != nil && updates["credential_enc"] == key.CredentialEnc {
+			// An explicit detachment may supply the new standalone key in
+			// the same request. Validate the effective relationship.
+			ch.ConfigJSON = cfg
+			if req.PresetID != nil {
+				ch.PresetID = *req.PresetID
+			}
+			if err := syncSingleChannelKey(tx, &ch, key); err != nil {
+				return err
+			}
 		}
-		effModelFwds := existingModelFwds
-		if req.ModelForwardRules != nil {
-			effModelFwds = *req.ModelForwardRules
+		if len(updates) > 0 {
+			if err := tx.Model(&relay.Channel{}).Where("id=?", id).Updates(updates).Error; err != nil {
+				return err
+			}
 		}
-		effModelBills := existingModelBills
-		if req.ModelBillingRules != nil {
-			effModelBills = *req.ModelBillingRules
+		if writeMeta {
+			if err := updateV1ChannelMeta(tx, id, func(current *v1ChannelMeta) {
+				if req.Models != nil {
+					current.ModelMids = updatedModelMids
+				}
+				if req.ProviderType != nil {
+					current.RawProviderType = strings.TrimSpace(*req.ProviderType)
+				}
+				if req.PresetID != nil {
+					current.PresetID = req.PresetID
+				}
+				if req.SortOrder != nil {
+					current.SortOrder = *req.SortOrder
+				}
+				if hasGroupUpdate {
+					current.UserGroups = updatedGroups
+				}
+				if req.ExcludeUserGroups != nil {
+					current.ExcludeUserGroups = updatedExcludes
+				}
+				if len(req.Config) > 0 {
+					current.Config = req.Config
+				}
+				meta = *current
+			}); err != nil {
+				return err
+			}
+
 		}
-		subIDs := parseSubChannelIDsJSON(cmp.Or(string(meta.Config), refreshed.ConfigJSON))
-		return s.syncChannelNormalizedRelations(ctx, tx, &refreshed, effGroups, effModels, effMapping, effModelFwds, effModelBills, subIDs)
+		if err := tx.First(&ch, id).Error; err != nil {
+			return err
+		}
+		if err := s.patchChannelRelations(tx, &ch, patch); err != nil {
+			return err
+		}
+		if enabling {
+			var active []string
+			if err := tx.Model(&relay.ChannelModelMeta{}).Where("channel_id=? AND enabled=1", ch.ID).Pluck("model", &active).Error; err != nil {
+				return err
+			}
+			return promoteChannelModelsToListedTx(tx, &ch, active)
+		}
+		return nil
 	}); err != nil {
+		if errors.Is(err, relay.ErrCredentialUnavailable) {
+			fail(c, http.StatusConflict, "managed credential cannot be copied")
+			return
+		}
+		if errors.Is(err, errRuleConflict) {
+			fail(c, http.StatusConflict, err.Error())
+			return
+		}
+		if errors.Is(err, errChannelConfig) {
+			fail(c, 400, err.Error())
+			return
+		}
+		if errors.Is(err, errChannelKeyScope) {
+			fail(c, http.StatusBadRequest, err.Error())
+			return
+		}
 		s.Log().Error("update channel metadata", "channel", id, "err", err)
-		fail(c, http.StatusInternalServerError, "update channel metadata failed")
+		fail(c, 500, "update channel metadata failed")
 		return
 	}
-	s.invalidateSettingsCache()
-	primary, subs := s.resolveV1SubChannels(meta.PresetID, meta.Config)
-	if len(subs) > 0 {
-		s.syncChannelSubCredentials(ctx, id, subs)
+	if writeMeta {
+		s.invalidateSettingsCache()
 	}
-	if primary != nil {
-		isDirectPreset := meta.PresetID != nil && *meta.PresetID > 0 && meta.RawProviderType != "high_availability_group"
-		subUp := map[string]any{}
-		if primary.BaseURL != "" && (isDirectPreset || req.BaseURL == nil || strings.TrimSpace(*req.BaseURL) == "") {
-			subUp["base_url"] = primary.BaseURL
-		}
-		if primary.APIKeyEnc != "" && (isDirectPreset || req.APIKey == nil || strings.TrimSpace(*req.APIKey) == "" || strings.HasPrefix(strings.TrimSpace(*req.APIKey), "••••")) {
-			subUp["credential_enc"] = primary.APIKeyEnc
-		}
-		if primary.ProviderType != "" && (isDirectPreset || meta.RawProviderType == "" || meta.RawProviderType == "high_availability_group") {
-			subUp["provider"] = mapTkeProviderToRelay(primary.ProviderType)
-		}
-		if len(subUp) > 0 {
-			_ = s.db.WithContext(ctx).Model(&relay.Channel{}).Where("id = ?", id).Updates(subUp).Error
-		}
-	}
-
-	_ = s.db.WithContext(ctx).Where("id = ?", id).First(&ch).Error
-	s.invalidateSettingsCache()
 	s.invalidateCache(relay.KindChannel, "")
 	s.invalidateCache(relay.KindForwardRule, "")
 	s.invalidateCache(relay.KindBillingRule, "")
@@ -834,6 +878,13 @@ func (s *Server) v1DeleteChannel(c *gin.Context) {
 		return
 	}
 	if err := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		var ch relay.Channel
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").Where("id = ? AND owner_org_id = 0", id).Take(&ch).Error; err != nil {
+			return err
+		}
+		if err := relay.EraseCredentialLeases(tx, relay.CredentialTarget{ChannelID: id}); err != nil {
+			return err
+		}
 		if err := tx.Where("channel_id = ?", id).Delete(&relay.ChannelCredential{}).Error; err != nil {
 			return err
 		}
@@ -846,7 +897,7 @@ func (s *Server) v1DeleteChannel(c *gin.Context) {
 		if err := tx.Where("channel_id = ?", id).Delete(&ChannelSubTargetRow{}).Error; err != nil && !isMissingSchemaErr(err) {
 			return err
 		}
-		if err := tx.Delete(&relay.Channel{}, id).Error; err != nil {
+		if err := tx.Where("owner_org_id = 0").Delete(&relay.Channel{}, id).Error; err != nil {
 			return err
 		}
 		return updateSettingJSON(tx, v1SettingChannelMeta, map[uint64]v1ChannelMeta{}, func(m *map[uint64]v1ChannelMeta) error {
@@ -854,6 +905,14 @@ func (s *Server) v1DeleteChannel(c *gin.Context) {
 			return nil
 		})
 	}); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			fail(c, http.StatusNotFound, "channel not found")
+			return
+		}
+		if errors.Is(err, relay.ErrCredentialReferenced) {
+			fail(c, http.StatusConflict, "detach references to the managed configuration first")
+			return
+		}
 		s.Log().Error("delete channel", "channel", id, "err", err)
 		fail(c, http.StatusInternalServerError, "delete channel failed")
 		return
@@ -861,18 +920,6 @@ func (s *Server) v1DeleteChannel(c *gin.Context) {
 	s.invalidateSettingsCache()
 	s.invalidateCache(relay.KindChannel, "")
 	c.JSON(http.StatusOK, gin.H{"deleted": id})
-}
-
-func (s *Server) v1ChannelMeltdownStatus(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{"melted": false, "cooldown_remaining_sec": 0, "consecutive_failures": 0})
-}
-
-func (s *Server) v1ChannelMeltdownReset(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{"reset": true, "melted": false})
-}
-
-func (s *Server) v1ChannelQuotaReset(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{"reset": true})
 }
 
 func mapTkeProviderToRelay(p string) string {
@@ -1112,7 +1159,14 @@ func (s *Server) v1CreateChannelConfig(c *gin.Context) {
 		}
 		return trimmed
 	}
-	enc := encryptSecret(req.APIKey)
+	key, ok := s.channelKeyEdit(c, &req.APIKey)
+	if !ok {
+		return
+	}
+	var enc string
+	if key != nil {
+		enc = key.CredentialEnc
+	}
 	accessTokEnc := encryptSecret(req.UpstreamAccessToken)
 	volcSKEnc := encryptSecret(req.VolcSK)
 
@@ -1236,10 +1290,10 @@ func (s *Server) v1UpdateChannelConfig(c *gin.Context) {
 		trimmed := strings.TrimSpace(v)
 		if trimmed == "" {
 			updates["api_key_enc"] = ""
-		} else if !isMaskedSecret(trimmed) && s.keyring != nil {
-			if ciph, err := s.keyring.Encrypt(trimmed); err == nil {
-				updates["api_key_enc"] = ciph
-			}
+		} else if key, ok := s.channelKeyEdit(c, &trimmed); !ok {
+			return
+		} else if key != nil {
+			updates["api_key_enc"] = key.CredentialEnc
 		}
 	}
 	if v, ok := req["remark"].(string); ok {
@@ -1342,7 +1396,15 @@ func (s *Server) v1UpdateChannelConfig(c *gin.Context) {
 			}
 		}
 	}
-	if err := s.db.WithContext(ctx).Model(&row).Updates(updates).Error; err != nil {
+	if err := s.updateChannelConfig(s.db.WithContext(ctx), id, updates); err != nil {
+		if errors.Is(err, relay.ErrCredentialUnavailable) {
+			fail(c, http.StatusConflict, "use credential rotation")
+			return
+		}
+		if errors.Is(err, errChannelKeyScope) {
+			fail(c, http.StatusConflict, err.Error())
+			return
+		}
 		fail(c, http.StatusInternalServerError, "update channel config failed")
 		return
 	}
@@ -1352,58 +1414,68 @@ func (s *Server) v1UpdateChannelConfig(c *gin.Context) {
 			row = *syncedRow
 		}
 	}
-	s.syncBoundChannelsFromConfig(ctx, row)
+	s.invalidateCache(relay.KindChannel, "")
 	out := row.toV1()
 	out.APIKeyEnc = ""
 	c.JSON(http.StatusOK, gin.H{"data": out})
 }
 
-// syncBoundChannelsFromConfig propagates upstream preset updates (BaseURL, Key, Provider, Rate)
-// to non-HA channels bound via preset_id and invalidates relay channel routing cache.
-func (s *Server) syncBoundChannelsFromConfig(ctx context.Context, row channelConfigRow) {
-	if s.db == nil || row.ID == 0 {
-		return
-	}
-	updates := map[string]any{}
-	if base := strings.TrimSpace(row.BaseURL); base != "" {
-		updates["base_url"] = base
-	}
-	if strings.TrimSpace(row.APIKeyEnc) != "" {
-		updates["credential_enc"] = row.APIKeyEnc
-	}
-	if pt := strings.TrimSpace(row.ProviderType); pt != "" {
-		updates["provider"] = mapTkeProviderToRelay(pt)
-		updates["raw_provider_type"] = pt
-	}
-	if row.Rate > 0 {
-		updates["upstream_cost_ratio"] = decimal.NewFromFloat(row.Rate)
-	}
-	if len(updates) > 0 {
-		idSet := make(map[uint64]bool)
-		var colIDs []uint64
-		if err := s.db.WithContext(ctx).Model(&relay.Channel{}).
-			Where("preset_id = ? AND (raw_provider_type IS NULL OR raw_provider_type <> ?)", row.ID, "high_availability_group").
-			Pluck("id", &colIDs).Error; err == nil {
-			for _, cid := range colIDs {
-				if cid > 0 {
-					idSet[cid] = true
+// updateChannelConfig updates only explicitly supplied fields. The normalized
+// preset_id is authoritative after the offline backfill. Read-only metadata
+// and historical JSON cannot resurrect a removed relationship.
+func (s *Server) updateChannelConfig(db *gorm.DB, id uint64, up map[string]any) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		mgr := relay.NewCredentialManager(tx, nil)
+		if _, changed := up["api_key_enc"]; changed {
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").Take(&channelConfigRow{}, id).Error; err != nil {
+				return err
+			}
+			if !mgr.AllowsUnmanagedAccess(tx.Statement.Context, 0, id) {
+				return relay.ErrCredentialUnavailable
+			}
+		}
+		res := tx.Model(&channelConfigRow{}).Where("id=?", id).Updates(up)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		fields := map[string]any{}
+		if base, ok := up["base_url"]; ok {
+			fields["base_url"] = base
+		}
+		if enc, ok := up["api_key_enc"]; ok {
+			fields["credential_enc"] = enc
+		}
+		if provider, ok := up["provider_type"].(string); ok && provider != "" {
+			fields["provider"] = mapTkeProviderToRelay(provider)
+			fields["raw_provider_type"] = provider
+		}
+		if rate, ok := up["rate"].(float64); ok && rate > 0 {
+			fields["upstream_cost_ratio"] = decimal.NewFromFloat(rate)
+		}
+		if len(fields) == 0 {
+			return nil
+		}
+		parents := tx.Model(&relay.Channel{}).Where("owner_org_id=0 AND preset_id=? AND (raw_provider_type IS NULL OR raw_provider_type<>?)", id, "high_availability_group")
+		if enc, changed := fields["credential_enc"].(string); changed {
+			var ids []uint64
+			if err := parents.Session(&gorm.Session{}).Clauses(clause.Locking{Strength: "UPDATE"}).Order("id").Pluck("id", &ids).Error; err != nil {
+				return err
+			}
+			for _, cid := range ids {
+				if !mgr.AllowsUnmanagedAccess(tx.Statement.Context, cid, id) {
+					return relay.ErrCredentialUnavailable
+				}
+				if err := s.syncPresetKeySlot(tx, cid, enc); err != nil {
+					return err
 				}
 			}
+			parents = parents.Where("id IN ?", ids)
 		}
-		for chID, meta := range s.loadV1ChannelMetaMap() {
-			if meta.PresetID != nil && *meta.PresetID == row.ID && meta.RawProviderType != "high_availability_group" {
-				idSet[chID] = true
-			}
-		}
-		if len(idSet) > 0 {
-			ids := make([]uint64, 0, len(idSet))
-			for cid := range idSet {
-				ids = append(ids, cid)
-			}
-			_ = s.db.WithContext(ctx).Model(&relay.Channel{}).Where("id IN ?", ids).Updates(updates).Error
-		}
-	}
-	s.invalidateCache(relay.KindChannel, "")
+		return parents.Updates(fields).Error
+	})
 }
 
 func (s *Server) v1DeleteChannelConfig(c *gin.Context) {
@@ -1412,13 +1484,25 @@ func (s *Server) v1DeleteChannelConfig(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	res := s.db.WithContext(ctx).Delete(&channelConfigRow{}, id)
-	if res.Error != nil {
-		fail(c, http.StatusInternalServerError, "delete channel config failed")
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := relay.EraseCredentialLeases(tx, relay.CredentialTarget{ConfigID: id}); err != nil {
+			return err
+		}
+		res := tx.Delete(&channelConfigRow{}, id)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		fail(c, http.StatusNotFound, "channel config not found")
 		return
 	}
-	if res.RowsAffected == 0 {
-		fail(c, http.StatusNotFound, "channel config not found")
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "delete channel config failed")
 		return
 	}
 	_ = s.db.WithContext(ctx).Where("config_id = ?", id).Delete(&channelConfigSyncLogRow{}).Error
@@ -1639,15 +1723,6 @@ func (s *Server) upsertRawSetting(name, val string) error {
 	return err
 }
 
-func (s *Server) v1ChannelConfigQuotaReset(c *gin.Context) {
-	id, ok := parseUintIDParam(c, "id")
-	if !ok {
-		return
-	}
-	s.writeAudit(c, "v1_channel_config_quota_reset", strconv.FormatUint(id, 10), "reset channel config quota")
-	c.JSON(http.StatusOK, gin.H{"ok": true, "id": id})
-}
-
 func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 	id, ok := parseUintIDParam(c, "id")
 	if !ok {
@@ -1671,7 +1746,7 @@ func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 		CustomUpstreamRate *float64 `json:"custom_upstream_rate"`
 		SimulatedTime      string   `json:"simulated_time"`
 		MockUserBalance    *float64 `json:"mock_user_balance"`
-		Usage struct {
+		Usage              struct {
 			PromptTokens      int64 `json:"prompt_tokens"`
 			CompletionTokens  int64 `json:"completion_tokens"`
 			CachedTokens      int64 `json:"cached_tokens"`

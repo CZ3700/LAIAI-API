@@ -1,0 +1,192 @@
+// Only deterministic data, positions and result digests cross the fixture.
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+type g2RetrievalRow struct {
+	ID        int      `json:"id"`
+	Kind      string   `json:"kind"`
+	Operation string   `json:"operation"`
+	Status    int      `json:"status"`
+	MIME      string   `json:"mime"`
+	Model     string   `json:"model"`
+	Valid     bool     `json:"valid"`
+	Error     bool     `json:"error"`
+	Indices   []int    `json:"indices"`
+	Digest    string   `json:"digest"`
+	Calls     []g2Call `json:"calls"`
+}
+
+func g2RetrievalCases(p g2Channel) []string {
+	common := []string{"ok", "refused", "unauthorized", "unrouted"}
+	if p.Operation == "embeddings" {
+		return append(common, "reverse", "duplicate", "bounds", "missing", "width")
+	}
+	return append(common, "duplicate", "bounds", "excess", "document")
+}
+
+func g2RetrievalInput(p g2Channel, kind string) g2Value {
+	model := p.Model
+	if kind == "unrouted" {
+		model += "-unrouted"
+	}
+	if p.Operation == "embeddings" {
+		return g2Value{"model": model, "input": []any{"海风", "山雨"}}
+	}
+	return g2Value{"model": model, "query": "海", "documents": []any{"海", "风", "海"}, "top_n": float64(2), "return_documents": true}
+}
+
+func g2RetrievalOrigin(row *g2Row, p g2Channel, w http.ResponseWriter, r *http.Request, got g2Value, ok bool) {
+	call := g2Call{Path: r.URL.RequestURI(), Model: "unexpected", Post: r.Method == http.MethodPost, Auth: p.auth(r.Header)}
+	if call.Path != p.endpoint(row.Kind) {
+		call.Path = "unexpected"
+	}
+	if got["model"] == p.Model {
+		call.Model = p.Model
+	}
+	call.Stream, _ = got["stream"].(bool)
+	call.Matches = ok && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json")
+	for k, v := range g2RetrievalInput(p, row.Kind) {
+		if !reflect.DeepEqual(got[k], v) {
+			call.Matches = false
+		}
+	}
+	row.Calls = append(row.Calls, call)
+	w.Header().Set("Content-Type", "application/json")
+	if row.Kind == "refused" {
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `{"error":{"type":"invalid_request_error","message":"fixture rejected"}}`)
+		return
+	}
+	usage := g2Value{"prompt_tokens": 7, "total_tokens": 7}
+	if p.Operation == "embeddings" {
+		items := []g2Value{
+			{"object": "embedding", "index": 0, "embedding": []float64{0.25, -0.5}},
+			{"object": "embedding", "index": 1, "embedding": []float64{0.75, 0.125}},
+		}
+		switch row.Kind {
+		case "reverse":
+			items[0], items[1] = items[1], items[0]
+		case "duplicate":
+			items[1]["index"] = 0
+		case "bounds":
+			items[1]["index"] = 2
+		case "missing":
+			items = items[:1]
+		case "width":
+			items[1]["embedding"] = []float64{0.75, 0.125, 0.625}
+		}
+		_ = json.NewEncoder(w).Encode(g2Value{"object": "list", "model": p.Model, "data": items, "usage": usage})
+		return
+	}
+	result := func(i int, score float64, text string) g2Value {
+		return g2Value{"index": i, "relevance_score": score, "document": g2Value{"text": text}}
+	}
+	items := []g2Value{result(2, 0.875, "海"), result(0, 0.625, "海")}
+	switch row.Kind {
+	case "duplicate":
+		items[1] = result(2, 0.625, "海")
+	case "bounds":
+		items[1] = result(3, 0.625, "风")
+	case "excess":
+		items = append(items, result(1, 0.25, "风"))
+	case "document":
+		items[0] = result(2, 0.875, "风")
+	}
+	out := g2Value{"id": "g2-retrieval", "results": items}
+	if p.ID == 34 {
+		out["meta"] = g2Value{"billed_units": g2Value{"search_units": 1, "input_tokens": 7}}
+	} else {
+		out["usage"] = usage
+	}
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+func g2ReadRetrieval(base g2Row, p g2Channel, data []byte) g2RetrievalRow {
+	row := g2RetrievalRow{ID: p.ID, Kind: base.Kind, Operation: p.Operation, Status: base.Status, MIME: base.MIME, Calls: base.Calls, Indices: []int{}}
+	var payload struct {
+		Model string
+		Error *struct{ Message string }
+		Data  []struct {
+			Index     *int
+			Embedding []*float64
+		}
+		Results []struct {
+			Index    *int
+			Score    *float64 `json:"relevance_score"`
+			Document struct{ Text string }
+		}
+	}
+	if json.Unmarshal(data, &payload) != nil {
+		return row
+	}
+	row.Model = payload.Model
+	if row.Model != "" && row.Model != p.Model {
+		row.Model = "unexpected"
+	}
+	if payload.Error != nil {
+		row.Error = true
+		row.Valid = payload.Error.Message != "" && payload.Data == nil && payload.Results == nil
+		return row
+	}
+	var values []any
+	if p.Operation == "embeddings" {
+		if payload.Results != nil {
+			return row
+		}
+		for _, v := range payload.Data {
+			if v.Index == nil || len(v.Embedding) == 0 {
+				return row
+			}
+			for _, n := range v.Embedding {
+				if n == nil {
+					return row
+				}
+			}
+			row.Indices = append(row.Indices, *v.Index)
+			values = append(values, []any{*v.Index, v.Embedding})
+		}
+	} else {
+		if payload.Data != nil {
+			return row
+		}
+		for _, v := range payload.Results {
+			if v.Index == nil || v.Score == nil || v.Document.Text == "" {
+				return row
+			}
+			row.Indices = append(row.Indices, *v.Index)
+			values = append(values, []any{*v.Index, *v.Score, v.Document.Text})
+		}
+	}
+	b, err := json.Marshal(values)
+	if err != nil || len(values) == 0 {
+		return row
+	}
+	digest := sha256.Sum256(b)
+	row.Digest = hex.EncodeToString(digest[:])
+	row.Valid = true
+	return row
+}
+
+func TestG2RetrievalObserver(t *testing.T) {
+	p := g2Channel{ID: 38, Model: "fixture", Operation: "embeddings"}
+	for _, raw := range []string{
+		`{"data":[{"index":1,"embedding":[1,null]}]}`,
+		`{"data":[{"embedding":[1]}]}`,
+		`{"data":[],"error":{"message":"ambiguous"}}`,
+		`{"data":[],"results":[]}`,
+	} {
+		if g2ReadRetrieval(g2Row{}, p, []byte(raw)).Valid {
+			t.Fatal("invalid client result")
+		}
+	}
+}

@@ -13,7 +13,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"strings"
@@ -22,16 +21,22 @@ import (
 	"github.com/laiai/laiai-next/core/internal/relay"
 )
 
-type aliTask struct{}
+type aliTask struct {
+	image bool // fixed by the selected route, never inferred from the result
+}
 
 // aliResolutionUnits：分辨率档 → 计费单位（480P 基准 1；移植 New API ali 的 resolution-<RES> 因子近似）。
 var aliResolutionUnits = map[string]float64{"480p": 1, "720p": 2, "1080p": 5}
 
 // EstimateOutputTokens：duration(秒) × resolution 档（B 类=最终收费）。
 // 1,000,000 伪 token = 1 计费单位；未知分辨率按最低档（B 类不上界估，避免多收）。
-func (aliTask) EstimateOutputTokens(model string, content []any, params map[string]any) int64 {
+func (a aliTask) EstimateOutputTokens(model string, content []any, params map[string]any) int64 {
+	if a.image {
+		n, _ := params["n"].(int64)
+		return n
+	}
 	seconds := 5.0
-	if d, ok := params["duration"].(float64); ok && d > 0 {
+	if d, ok := jsonFloat(params["duration"]); ok && d > 0 {
 		seconds = d
 	}
 	resUnits := 1.0
@@ -47,14 +52,20 @@ func (aliTask) EstimateOutputTokens(model string, content []any, params map[stri
 	return int64(units * 1_000_000)
 }
 
-func (aliTask) SubmitRequestWithForward(
+func (a aliTask) SubmitRequestWithForward(
 	ctx context.Context,
 	ch *relay.Channel,
 	fwd *forward.ResolvedForward,
 	credential string,
 	in SubmitInput,
 ) (*http.Request, error) {
-	if fwd == nil && len(in.RawBody) == 0 {
+	if a.image {
+		if fwd == nil || !relay.IsDashScopeImage(fwd.UpstreamPath) || !in.protocol.Native || !in.versioned {
+			return nil, errUnsupportedAction
+		}
+		return dashScopeSubmit(ctx, ch, fwd, credential, fwd.UpstreamPath, rawNativeBody(in, in.wireModel(ch)))
+	}
+	if fwd == nil && len(in.RawBody) == 0 && in.protocol.Version == "" {
 		return (aliTask{}).SubmitRequest(ctx, ch, credential, in)
 	}
 	raw := maps.Clone(in.RawBody)
@@ -77,17 +88,36 @@ func (aliTask) SubmitRequestWithForward(
 			raw["images"] = anyImgs
 		}
 	}
-	upstreamModel := ch.UpstreamModel(in.Model)
+	upstreamModel := in.wireModel(ch)
+	if in.protocol.Version != "" && raw["input"] == nil {
+		raw = conversionInput(in)
+	}
 	payload := forward.BuildDashScopeVideoBody(upstreamModel, raw)
+	if in.protocol.Native {
+		payload = rawNativeBody(in, upstreamModel)
+	} else if in.protocol.Version != "" && raw["callback_url"] != nil {
+		payload["callback_url"] = raw["callback_url"]
+	}
+	upPath := relay.DashScopeVideo
+	if in.protocol.Native && in.InboundPath == relay.DashScopeImageVideo {
+		upPath = in.InboundPath
+	}
+	if fwd != nil && fwd.UpstreamPath != "" {
+		upPath = forward.ExpandUpstreamPath(fwd.UpstreamPath, upstreamModel, "")
+	}
+	return dashScopeSubmit(ctx, ch, fwd, credential, upPath, payload)
+}
+
+func dashScopeSubmit(ctx context.Context, ch *relay.Channel, fwd *forward.ResolvedForward, credential, upPath string, payload map[string]any) (*http.Request, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
-	upPath := "/api/v1/services/aigc/video-generation/video-synthesis"
-	if fwd != nil && fwd.UpstreamPath != "" {
-		upPath = forward.ExpandUpstreamPath(fwd.UpstreamPath, upstreamModel, "")
+	base := ch.BaseURL
+	if relay.VendorFamily(ctx) == "alibaba" {
+		base = relay.DashScopeBaseURL(base)
 	}
-	parsedURL, err := forward.JoinUpstreamURL(ch.BaseURL, upPath)
+	parsedURL, err := forward.JoinUpstreamURL(base, upPath)
 	if err != nil {
 		return nil, err
 	}
@@ -115,11 +145,18 @@ func (aliTask) QueryRequestWithForward(
 	credential string,
 	upstreamTaskID string,
 ) (*http.Request, error) {
+	if !relay.ValidDashScopeID(upstreamTaskID) {
+		return nil, errRemoteConflict
+	}
 	pollPath := "/api/v1/tasks/" + upstreamTaskID
 	if fwd != nil && fwd.PollPath != "" {
 		pollPath = forward.ExpandUpstreamPath(fwd.PollPath, "", upstreamTaskID)
 	}
-	parsedURL, err := forward.JoinUpstreamURL(ch.BaseURL, pollPath)
+	base := ch.BaseURL
+	if fwd != nil && (relay.IsDashScopeImage(fwd.UpstreamPath) || fwd.UpstreamPath == relay.DashScopeVideo || fwd.UpstreamPath == relay.DashScopeImageVideo) {
+		base = relay.DashScopeBaseURL(base)
+	}
+	parsedURL, err := forward.JoinUpstreamURL(base, pollPath)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +172,10 @@ func (aliTask) QueryRequestWithForward(
 	return req, nil
 }
 
-func (aliTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential string, in SubmitInput) (*http.Request, error) {
+func (a aliTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential string, in SubmitInput) (*http.Request, error) {
+	if a.image {
+		return nil, errUnsupportedAction
+	}
 	prompt, images := taskContentParts(in.Content)
 	// 阿里请求体是嵌套 {model, input:{prompt, img_url?}, parameters:{...}}。
 	input := map[string]any{}
@@ -154,7 +194,7 @@ func (aliTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential 
 			parameters[k] = v // 其余（size/resolution/duration/watermark/seed…）进 parameters
 		}
 	}
-	payload := map[string]any{"model": in.Model, "input": input}
+	payload := map[string]any{"model": in.wireModel(ch), "input": input}
 	if len(parameters) > 0 {
 		payload["parameters"] = parameters
 	}
@@ -175,25 +215,37 @@ func (aliTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential 
 
 // aliResp：提交/查询共用外壳。顶层 code 非空=请求级错误；output.task_status=任务态。
 type aliResp struct {
+	Usage struct {
+		VideoDuration       any `json:"video_duration"`
+		Duration            any `json:"duration"`
+		OutputVideoDuration any `json:"output_video_duration"`
+	} `json:"usage"`
 	Code    string `json:"code"`
 	Message string `json:"message"`
 	Output  struct {
-		TaskID     string `json:"task_id"`
-		TaskStatus string `json:"task_status"`
-		VideoURL   string `json:"video_url"`
-		Code       string `json:"code"`    // 任务级错误码
-		Message    string `json:"message"` // 任务级错误消息
+		TaskID     string          `json:"task_id"`
+		TaskStatus string          `json:"task_status"`
+		VideoURL   string          `json:"video_url"`
+		Results    json.RawMessage `json:"results"`
+		Code       string          `json:"code"`    // 任务级错误码
+		Message    string          `json:"message"` // 任务级错误消息
 	} `json:"output"`
 }
 
 func (aliTask) ParseSubmit(resp *http.Response) (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	rejection := func(reason string) error {
+		if resp.Request != nil && relay.VendorFamily(resp.Request.Context()) == "alibaba" {
+			reason = "DashScope rejected request parameters"
+		}
+		return &UpstreamRejectedError{StatusCode: http.StatusBadRequest, Message: reason}
+	}
+	raw, err := readCreateReceipt(resp)
 	if err != nil {
 		return "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if resp.StatusCode == http.StatusBadRequest {
-			return "", &UpstreamRejectedError{StatusCode: resp.StatusCode, Message: clipReason(string(raw), 300)}
+			return "", rejection(clipReason(string(raw), 300))
 		}
 		return "", fmt.Errorf("ali: submit status %d", resp.StatusCode)
 	}
@@ -204,12 +256,18 @@ func (aliTask) ParseSubmit(resp *http.Response) (string, error) {
 	// 成功判别：顶层 code 为空串（非空即请求级错误）。仅参数/内容类判客户端短路 failover；
 	// Throttling/InvalidApiKey/Quota 等渠道侧故障走换渠道（对抗 review 修）。
 	if parsed.Code != "" {
+		if parsed.Output.TaskID != "" || parsed.Output.TaskStatus != "" {
+			return "", errReceiptConflict
+		}
 		if submitErrorIsClientFault(parsed.Code + " " + parsed.Message) {
-			return "", &UpstreamRejectedError{StatusCode: http.StatusBadRequest, Message: parsed.Message}
+			return "", rejection(parsed.Message)
 		}
 		return "", fmt.Errorf("ali: submit failed upstream (code=%s)", parsed.Code)
 	}
-	if parsed.Output.TaskID == "" {
+	if parsed.Output.Code != "" || parsed.Output.TaskStatus == "FAILED" || parsed.Output.TaskStatus == "CANCELED" {
+		return "", errReceiptConflict
+	}
+	if !relay.ValidDashScopeID(parsed.Output.TaskID) {
 		return "", fmt.Errorf("ali: submit response missing task id")
 	}
 	return parsed.Output.TaskID, nil
@@ -225,8 +283,12 @@ func (aliTask) QueryRequest(ctx context.Context, ch *relay.Channel, credential, 
 	return req, nil
 }
 
-func (aliTask) ParseQuery(resp *http.Response) (QueryResult, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+func (a aliTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (a aliTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
+	raw, err := readQueryReceipt(resp, remote)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -237,6 +299,9 @@ func (aliTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("ali: query parse: %w", err)
 	}
+	if !matchesQueryID(remote, parsed.Output.TaskID) {
+		return QueryResult{}, errRemoteConflict
+	}
 	out := QueryResult{}
 	// 方言：成功态 SUCCEEDED（非 SUCCESS）；CANCELED 单 L；UNKNOWN 是合法上游终态（过期/查无）按失败。
 	switch parsed.Output.TaskStatus {
@@ -245,9 +310,26 @@ func (aliTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	case "RUNNING":
 		out.Status = StatusRunning
 	case "SUCCEEDED":
+		if parsed.Code != "" || parsed.Output.Code != "" {
+			return QueryResult{}, errUnavailable
+		}
+		if a.image {
+			return dashScopeImageResult(raw)
+		}
 		out.Status = StatusSucceeded
-		out.ResultURL = parsed.Output.VideoURL // OSS 直链，无需二跳
+		out.Duration, out.DurationSource = trustedDuration(firstAnyNonNil(parsed.Usage.VideoDuration, parsed.Usage.OutputVideoDuration, parsed.Usage.Duration), nil)
+		out.ResultURL = parsed.Output.VideoURL
+		if out.ResultURL == "" && len(parsed.Output.Results) > 0 {
+			var result struct {
+				VideoURL string `json:"video_url"`
+			}
+			if err := json.Unmarshal(parsed.Output.Results, &result); err != nil {
+				return QueryResult{}, errUnavailable
+			}
+			out.ResultURL = result.VideoURL
+		}
 	case "FAILED", "CANCELED", "UNKNOWN":
+		out.ProviderCancelled = parsed.Output.TaskStatus == "CANCELED"
 		out.Status = StatusFailed
 		// 失败原因：顶层 message 优先于 output.message
 		if parsed.Message != "" {
@@ -256,7 +338,7 @@ func (aliTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 			out.FailReason = parsed.Output.Message
 		}
 	default:
-		out.Status = StatusRunning // 未识别状态兜底（与 New API 防御性归入进行中同哲学）
+		out.unknown(parsed.Output.TaskStatus)
 	}
 	return out, nil
 }

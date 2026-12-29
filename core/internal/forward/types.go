@@ -89,6 +89,10 @@ type ForwardConfig struct {
 	AutoDowngrade          FlexBool            `json:"auto_downgrade,omitempty"`
 	Step                   *int                `json:"step,omitempty"`
 	MaxAspectRatio         *int                `json:"max_aspect_ratio,omitempty"`
+	CascadeVersion         int                 `json:"cascade_version,omitempty"`
+	ResShortEdgePX         map[string]int      `json:"res_short_edge_px,omitempty"`
+	ResConcurrency         map[string]int      `json:"res_concurrency,omitempty"`
+	ResBaseDefault         string              `json:"res_base_default,omitempty"`
 	IsCascade              FlexBool            `json:"is_cascade,omitempty"`
 	CascadeEngine          string              `json:"cascade_engine,omitempty"`
 	CascadeS2Model         string              `json:"cascade_s2_model,omitempty"`
@@ -133,6 +137,10 @@ type ResolvedForward struct {
 	AutoDowngrade          bool                       `json:"auto_downgrade,omitempty"`
 	Step                   *int                       `json:"step,omitempty"`
 	MaxAspectRatio         *int                       `json:"max_aspect_ratio,omitempty"`
+	CascadeVersion         int                        `json:"cascade_version,omitempty"`
+	ResShortEdgePX         map[string]int             `json:"res_short_edge_px,omitempty"`
+	ResConcurrency         map[string]int             `json:"res_concurrency,omitempty"`
+	ResBaseDefault         string                     `json:"res_base_default,omitempty"`
 	IsCascade              bool                       `json:"is_cascade,omitempty"`
 	CascadeEngine          string                     `json:"cascade_engine,omitempty"`
 	CascadeS2Model         string                     `json:"cascade_s2_model,omitempty"`

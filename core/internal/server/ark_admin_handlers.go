@@ -25,7 +25,12 @@ func (s *Server) wireTaskAssetConverter(ts *task.Service) {
 		return
 	}
 	ts.AssetConverter = func(ctx context.Context, fwd *forward.ResolvedForward, orgID, userID uint64, body map[string]any) ([]string, error) {
+		reservation := task.ReservationForAssets(ctx)
 		return ark.ConvertBodyAssets(ctx, s.db, s.arkHTTPClient, s.keyring, ark.ConvertRequestOptions{
+			TaskID:                 reservation.TaskID,
+			TaskEpoch:              reservation.Epoch,
+			DispatchScope:          reservation.Namespace,
+			DisableReuse:           reservation.DisableReuse,
 			OrgID:                  orgID,
 			UserID:                 userID,
 			AssetConvert:           fwd.AssetConvert,

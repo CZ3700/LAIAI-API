@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +26,12 @@ import (
 )
 
 func openIsolatedPGTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	return openPGTestPool(t, createIsolatedPGSchema(t))
+}
+
+// Pools registered after the schema are closed first by testing.T.Cleanup.
+func createIsolatedPGSchema(t *testing.T) string {
 	t.Helper()
 	baseDSN := os.Getenv("LAIAI_PG_TEST_DSN")
 	if baseDSN == "" {
@@ -53,7 +61,11 @@ func openIsolatedPGTestDB(t *testing.T) *gorm.DB {
 	if strings.Contains(baseDSN, "?") {
 		sep = "&"
 	}
-	scopedDSN := baseDSN + sep + "search_path=" + schemaName
+	return baseDSN + sep + "search_path=" + schemaName
+}
+
+func openPGTestPool(t *testing.T, scopedDSN string) *gorm.DB {
+	t.Helper()
 	db, err := dbopen.Open(scopedDSN, &gorm.Config{Logger: gormlogger.Default.LogMode(gormlogger.Silent)})
 	if err != nil {
 		t.Fatalf("open scoped pg: %v", err)
@@ -95,8 +107,10 @@ func TestPGFullMigrationsRulesChannelAndLedgerFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("migrate.Up failed: %v", err)
 	}
-	if len(ran) != 9 {
-		t.Fatalf("ran migrations = %v, want 9", ran)
+	want := checkedMigrationVersions(t, fsys)
+	applied, pending, err := migrate.Status(db, fsys)
+	if err != nil || len(pending) != 0 || !slices.Equal(ran, want) || !slices.Equal(applied, want) {
+		t.Fatalf("migrations: ran=%q applied=%q pending=%q want=%q err=%v", ran, applied, pending, want, err)
 	}
 	ran2, err := migrate.Up(db, fsys)
 	if err != nil || len(ran2) != 0 {
@@ -293,4 +307,29 @@ func TestPostgresDocsAPISmokeMatrix(t *testing.T) {
 	if err != nil || len(drifts) != 0 {
 		t.Fatalf("pg smoke drift = (%+v, %v), want empty", drifts, err)
 	}
+}
+
+// Keep the reviewed inventory independent of the directory and the applied rows.
+// A missing last file, duplicate prefix or accidental rename must fail, too.
+func checkedMigrationVersions(t *testing.T, dir fs.FS) []string {
+	t.Helper()
+	manifest, err := fs.ReadFile(dir, "versions.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := strings.Fields(string(manifest))
+	files, err := fs.Glob(dir, "*.sql")
+	if err != nil || len(files) == 0 || len(files) != len(expected) {
+		t.Fatalf("migrations: files=%q inventory=%q err=%v", files, expected, err)
+	}
+	for i, name := range expected {
+		if !strings.HasPrefix(name, fmt.Sprintf("%04d_", i+1)) || files[i] != name+".sql" {
+			t.Fatalf("migration %d: got %q want %q", i+1, files[i], name+".sql")
+		}
+	}
+	return expected
+}
+
+func TestMigrationInventory(t *testing.T) {
+	checkedMigrationVersions(t, os.DirFS(filepath.Join("..", "..", "..", "migrations")))
 }

@@ -4,9 +4,11 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/laiai/laiai-next/core/internal/crypto"
 	"github.com/laiai/laiai-next/core/internal/identity"
@@ -41,17 +43,18 @@ func (ChannelGroupMeta) TableName() string { return "channel_groups" }
 
 // ChannelSubTargetMeta combines channel_sub_targets with the target channel_configs row.
 type ChannelSubTargetMeta struct {
-	ChannelID        uint64
-	ConfigID         uint64
-	ProviderType     string
-	BaseURL          string
-	APIKeyEnc        string
-	Priority         int
-	Weight           int
-	Rate             decimal.Decimal
-	RPMLimit         int
-	ModelMappingJSON string
-	plainAPIKey      string
+	invalidCredential bool
+	ChannelID         uint64
+	ConfigID          uint64
+	ProviderType      string
+	BaseURL           string
+	APIKeyEnc         string
+	Priority          int
+	Weight            int
+	Rate              decimal.Decimal
+	RPMLimit          int
+	ModelMappingJSON  string
+	plainAPIKey       string
 }
 
 // GroupMeta holds normalized group_ratios metadata for access checks and display.
@@ -78,16 +81,19 @@ type routedCandidate struct {
 }
 
 type routeSnapshot struct {
-	channels        []Channel
-	autoDisabledIDs []uint64
-	byGroupModel    map[routeGroupModelKey][]*routedCandidate
-	autoByModel     map[string][]*routedCandidate
-	byokByOrg       map[uint64][]*Channel
-	explicitGroups  map[string]bool
-	groupsByName    map[string]GroupMeta
-	grantsByOrg     map[uint64]map[string]bool
-	orgGroups       map[uint64]string
-	excludeByCh     map[uint64]map[string]bool
+	extensions               *ExtensionSnapshot
+	revision, accessRevision uint64
+	catalog                  routeCatalog
+	channels                 []Channel
+	autoDisabledIDs          []uint64
+	byGroupModel             map[routeGroupModelKey][]*routedCandidate
+	autoByModel              map[string][]*routedCandidate
+	byokByOrg                map[uint64][]*Channel
+	explicitGroups           map[string]bool
+	groupsByName             map[string]GroupMeta
+	grantsByOrg              map[uint64]map[string]bool
+	orgGroups                map[uint64]string
+	excludeByCh              map[uint64]map[string]bool
 }
 
 func mapCompatProviderToRelay(p string) string {
@@ -143,27 +149,49 @@ func isIgnorableSchemaErr(err error) bool {
 }
 
 func (r *Relay) cachedRouteSnapshot() (*routeSnapshot, error) {
-	if r.routeSnap == nil {
-		snap, err := loadRouteSnapshotWithKeyring(r.DB, r.Keyring)
-		if err == nil && snap != nil {
-			r.syncAutoDisabled(snap.autoDisabledIDs)
+	snap, err := r.routeSnap.getOrLoad(func() (*routeSnapshot, error) {
+		if r.revisioned() && time.Now().UnixNano() < r.routeState.retryAt.Load() {
+			return nil, ErrRouteUnavailable
 		}
-		return snap, err
-	}
-	return r.routeSnap.getOrLoad(func() (*routeSnapshot, error) {
-		snap, err := loadRouteSnapshotWithKeyring(r.DB, r.Keyring)
-		if err == nil && snap != nil {
-			r.syncAutoDisabled(snap.autoDisabledIDs)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		next, err := loadRouteSnapshotFor(r.DB.WithContext(ctx), r.Keyring, r.Extensions)
+		if err != nil {
+			if r.revisioned() {
+				r.routeState.retryAt.Store(time.Now().Add(150 * time.Millisecond).UnixNano())
+			}
+			return nil, err
 		}
-		return snap, err
+		if next.revision < r.routeState.required.Load() {
+			return nil, ErrRouteUnavailable
+		}
+		if next.revision == 0 {
+			r.syncAutoDisabled(next.autoDisabledIDs)
+		}
+		return next, nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	if snap.revision < r.routeState.required.Load() {
+		return nil, ErrRouteUnavailable
+	}
+	if snap.revision > r.routeState.active.Load() {
+		r.routeState.mu.Lock()
+		if snap.revision > r.routeState.active.Load() && snap.revision >= r.routeState.required.Load() {
+			r.syncAutoDisabled(snap.autoDisabledIDs)
+			r.routeState.active.Store(snap.revision)
+		}
+		r.routeState.mu.Unlock()
+	}
+	return snap, nil
 }
 
 func loadRouteSnapshot(db *gorm.DB) (*routeSnapshot, error) {
 	return loadRouteSnapshotWithKeyring(db, nil)
 }
 
-func loadRouteSnapshotWithKeyring(db *gorm.DB, kr *crypto.Keyring) (*routeSnapshot, error) {
+func loadRouteIndex(db *gorm.DB, kr *crypto.Keyring) (*routeSnapshot, error) {
 	var allChs []Channel
 	if err := db.Where("status IN (1, 2)").Order("priority DESC, id ASC").Find(&allChs).Error; err != nil {
 		return nil, err
@@ -178,14 +206,21 @@ func loadRouteSnapshotWithKeyring(db *gorm.DB, kr *crypto.Keyring) (*routeSnapsh
 		chs = append(chs, ch)
 	}
 	var creds []ChannelCredential
-	if err := db.Where("status = ?", CredentialActive).Order("channel_id, id").Find(&creds).Error; err != nil {
+	if err := db.Order("channel_id, id").Find(&creds).Error; err != nil {
 		return nil, err
 	}
 	credByCh := make(map[uint64][]ChannelCredential, len(chs))
+	hasCredRows := make(map[uint64]bool)
 	for _, c := range creds {
+		hasCredRows[c.ChannelID] = true
+		if c.Status != CredentialActive || c.CredentialEnc == "" {
+			continue
+		}
 		if kr != nil && c.CredentialEnc != "" {
-			if p, err := kr.Decrypt(c.CredentialEnc); err == nil {
+			if p, err := kr.Decrypt(c.CredentialEnc); err == nil && usableCredential(p) {
 				c.plainCred = p
+			} else {
+				continue
 			}
 		}
 		credByCh[c.ChannelID] = append(credByCh[c.ChannelID], c)
@@ -193,7 +228,7 @@ func loadRouteSnapshotWithKeyring(db *gorm.DB, kr *crypto.Keyring) (*routeSnapsh
 
 	modelsByCh := make(map[uint64]map[string]ChannelModelMeta)
 	var cmRows []ChannelModelMeta
-	if err := db.Where("enabled = 1").Find(&cmRows).Error; err == nil {
+	if err := db.Find(&cmRows).Error; err == nil {
 		for _, cm := range cmRows {
 			mm := modelsByCh[cm.ChannelID]
 			if mm == nil {
@@ -208,7 +243,7 @@ func loadRouteSnapshotWithKeyring(db *gorm.DB, kr *crypto.Keyring) (*routeSnapsh
 
 	groupsByCh := make(map[uint64][]ChannelGroupMeta)
 	var cgRows []ChannelGroupMeta
-	if err := db.Where("status = 1").Find(&cgRows).Error; err == nil {
+	if err := db.Find(&cgRows).Error; err == nil {
 		for _, cg := range cgRows {
 			groupsByCh[cg.ChannelID] = append(groupsByCh[cg.ChannelID], cg)
 		}
@@ -217,7 +252,9 @@ func loadRouteSnapshotWithKeyring(db *gorm.DB, kr *crypto.Keyring) (*routeSnapsh
 	}
 
 	subTargetsByCh := make(map[uint64][]ChannelSubTargetMeta)
+	hasSubRows := make(map[uint64]bool)
 	type subJoinedRow struct {
+		Enabled          int     `gorm:"column:enabled"`
 		ChannelID        uint64  `gorm:"column:channel_id"`
 		ConfigID         uint64  `gorm:"column:config_id"`
 		PriorityOverride *int    `gorm:"column:priority_override"`
@@ -234,15 +271,19 @@ func loadRouteSnapshotWithKeyring(db *gorm.DB, kr *crypto.Keyring) (*routeSnapsh
 	var subRows []subJoinedRow
 	if err := db.Raw(`
 		SELECT st.channel_id, st.config_id, st.priority_override, st.weight_override,
+               CASE WHEN st.status=1 AND cc.status=1 THEN 1 ELSE 0 END AS enabled,
 		       st.rpm_limit, st.model_mapping_json,
 		       cc.provider_type, cc.base_url, cc.api_key_enc,
 		       cc.priority AS cfg_priority, cc.weight AS cfg_weight, cc.rate
 		FROM channel_sub_targets st
-		JOIN channel_configs cc ON cc.id = st.config_id
-		WHERE st.status = 1 AND cc.status = 1
+		LEFT JOIN channel_configs cc ON cc.id = st.config_id
 		ORDER BY cc.priority DESC, st.config_id ASC
 	`).Scan(&subRows).Error; err == nil {
 		for _, row := range subRows {
+			hasSubRows[row.ChannelID] = true
+			if row.Enabled != 1 {
+				continue
+			}
 			prio := row.CfgPriority
 			if row.PriorityOverride != nil {
 				prio = *row.PriorityOverride
@@ -257,22 +298,23 @@ func loadRouteSnapshotWithKeyring(db *gorm.DB, kr *crypto.Keyring) (*routeSnapsh
 			}
 			plainSubKey := ""
 			if kr != nil && row.APIKeyEnc != "" {
-				if p, err := kr.Decrypt(row.APIKeyEnc); err == nil {
+				if p, err := kr.Decrypt(row.APIKeyEnc); err == nil && usableCredential(p) {
 					plainSubKey = p
 				}
 			}
 			subTargetsByCh[row.ChannelID] = append(subTargetsByCh[row.ChannelID], ChannelSubTargetMeta{
-				ChannelID:        row.ChannelID,
-				ConfigID:         row.ConfigID,
-				ProviderType:     row.ProviderType,
-				BaseURL:          row.BaseURL,
-				APIKeyEnc:        row.APIKeyEnc,
-				Priority:         prio,
-				Weight:           weight,
-				Rate:             rate,
-				RPMLimit:         row.RPMLimit,
-				ModelMappingJSON: row.ModelMappingJSON,
-				plainAPIKey:      plainSubKey,
+				ChannelID:         row.ChannelID,
+				ConfigID:          row.ConfigID,
+				invalidCredential: kr != nil && row.APIKeyEnc != "" && plainSubKey == "",
+				ProviderType:      row.ProviderType,
+				BaseURL:           row.BaseURL,
+				APIKeyEnc:         row.APIKeyEnc,
+				Priority:          prio,
+				Weight:            weight,
+				Rate:              rate,
+				RPMLimit:          row.RPMLimit,
+				ModelMappingJSON:  row.ModelMappingJSON,
+				plainAPIKey:       plainSubKey,
 			})
 		}
 	} else if !isIgnorableSchemaErr(err) {
@@ -366,12 +408,24 @@ func loadRouteSnapshotWithKeyring(db *gorm.DB, kr *crypto.Keyring) (*routeSnapsh
 	for i := range snap.channels {
 		ch := &snap.channels[i]
 		ch.Credentials = credByCh[ch.ID]
+		ch.credentialUnavailable = len(ch.Credentials) == 0 && (hasCredRows[ch.ID] || strings.TrimSpace(ch.CredentialEnc) == "")
+		ch.hasSubRelations = hasSubRows[ch.ID]
 		ch.modelRuleMap = modelsByCh[ch.ID]
 		ch.subTargets = subTargetsByCh[ch.ID]
 		ch.compile()
+		if ch.compiled.mappingError != nil {
+			return nil, errInvalidMapping
+		}
+		for _, sub := range ch.subTargets {
+			if err := ValidateModelMapping(sub.ModelMappingJSON); err != nil {
+				return nil, err
+			}
+		}
 		if kr != nil && ch.CredentialEnc != "" && ch.compiled != nil {
-			if p, err := kr.Decrypt(ch.CredentialEnc); err == nil {
+			if p, err := kr.Decrypt(ch.CredentialEnc); err == nil && ch.AllowsCredentialValue(0, p) {
 				ch.compiled.plainCred = p
+			} else if len(ch.Credentials) == 0 {
+				ch.credentialUnavailable = true
 			}
 		}
 
@@ -399,6 +453,10 @@ func loadRouteSnapshotWithKeyring(db *gorm.DB, kr *crypto.Keyring) (*routeSnapsh
 		var bindings []grpBinding
 		if cgs := groupsByCh[ch.ID]; len(cgs) > 0 {
 			for _, cg := range cgs {
+				snap.explicitGroups[cmp.Or(strings.TrimSpace(cg.GroupName), "default")] = true
+				if cg.Status != 1 {
+					continue
+				}
 				prio := ch.Priority
 				if cg.PriorityOverride != nil {
 					prio = *cg.PriorityOverride
@@ -414,6 +472,9 @@ func loadRouteSnapshotWithKeyring(db *gorm.DB, kr *crypto.Keyring) (*routeSnapsh
 					bindings = append(bindings, grpBinding{name: g, priority: ch.Priority})
 				}
 			}
+		}
+		if len(bindings) == 0 && len(groupsByCh[ch.ID]) != 0 {
+			continue
 		}
 		if len(bindings) == 0 {
 			bindings = append(bindings, grpBinding{name: "default", priority: ch.Priority})
@@ -531,19 +592,17 @@ func (s *routeSnapshot) isExcludedForGroup(chID uint64, orgGroup, targetGroup st
 }
 
 func hydrateSubTarget(base *Channel, sub ChannelSubTargetMeta, cand *routedCandidate) *Channel {
+	slot, ok := targetCredentialSlot(base, sub)
+	if !ok || cand == nil {
+		return nil
+	}
 	clone := *base
 	clone.SelectedConfigID = sub.ConfigID
 	clone.SelectedGroup = cand.groupName
 	if sub.BaseURL != "" {
 		clone.BaseURL = sub.BaseURL
 	}
-	if sub.ProviderType != "" {
-		clone.Provider = mapCompatProviderToRelay(sub.ProviderType)
-	}
-	if sub.APIKeyEnc != "" {
-		clone.CredentialEnc = sub.APIKeyEnc
-		clone.Credentials = []ChannelCredential{} // Pin sub-target credential matching its BaseURL
-	}
+	clone.Provider = targetProvider(base, sub)
 	if sub.Rate.IsPositive() {
 		clone.UpstreamCostRatio = sub.Rate
 	}
@@ -551,18 +610,22 @@ func hydrateSubTarget(base *Channel, sub ChannelSubTargetMeta, cand *routedCandi
 		clone.Weight = cand.effectiveWeight
 	}
 	if sub.ModelMappingJSON != "" && sub.ModelMappingJSON != "{}" {
-		merged := make(map[string]string)
-		if base.compiled != nil && base.compiled.rawMapping != nil {
-			for k, v := range base.compiled.rawMapping {
-				merged[k] = v
-			}
+		merged := base.MappingPairs()
+		if merged == nil {
+			merged = make(map[string]string)
 		}
-		var subMap map[string]string
-		if json.Unmarshal([]byte(sub.ModelMappingJSON), &subMap) == nil {
-			for k, v := range subMap {
-				if v != "" {
-					merged[k] = v
-				}
+		subMapping, err := parseModelMapping(sub.ModelMappingJSON)
+		if err != nil {
+			return nil
+		}
+		// Preserve relation IDs, price and priority while overriding only
+		// the model of this independent child.
+		clone.modelRuleMap = maps.Clone(base.modelRuleMap)
+		for k, v := range subMapping.rawMapping {
+			merged[k] = v
+			if meta, ok := clone.modelRuleMap[k]; ok {
+				meta.UpstreamModel = v
+				clone.modelRuleMap[k] = meta
 			}
 		}
 		if b, err := json.Marshal(merged); err == nil {
@@ -570,17 +633,7 @@ func hydrateSubTarget(base *Channel, sub ChannelSubTargetMeta, cand *routedCandi
 			clone.compile()
 		}
 	}
-	if sub.plainAPIKey != "" {
-		if clone.compiled == base.compiled && base.compiled != nil {
-			cc := *base.compiled
-			cc.plainCred = sub.plainAPIKey
-			clone.compiled = &cc
-		} else if clone.compiled != nil {
-			clone.compiled.plainCred = sub.plainAPIKey
-		} else {
-			clone.compiled = &compiledChannel{plainCred: sub.plainAPIKey}
-		}
-	}
+	clone.bindSubCredential(base, sub, slot)
 	return &clone
 }
 
@@ -646,8 +699,8 @@ func MarkAttemptFailed(ch *Channel, exclude, failedSubs map[uint64]bool) {
 	if ch == nil {
 		return
 	}
-	if ch.SelectedConfigID != 0 && failedSubs != nil {
-		failedSubs[ch.SelectedConfigID] = true
+	if id := finalConfigID(ch); id != 0 && failedSubs != nil {
+		failedSubs[id] = true
 		for _, sub := range ch.subTargets {
 			if !failedSubs[sub.ConfigID] {
 				return
@@ -670,12 +723,10 @@ func (r *Relay) pickCandidateWithPolicy(
 	chs := make([]*Channel, 0, len(tier))
 	byChID := make(map[uint64]*routedCandidate, len(tier))
 	for _, c := range tier {
-		if len(c.ch.subTargets) > 0 {
-			if _, ok := pickSubTarget(c.ch.subTargets, failedSubs); !ok {
-				continue
-			}
-		}
 		cp := *c.ch
+		if cp.preferenceProvider != "" {
+			cp.Provider = cp.preferenceProvider
+		}
 		if c.effectiveWeight > 0 {
 			cp.Weight = c.effectiveWeight
 		}
@@ -693,7 +744,11 @@ func (r *Relay) pickCandidateWithPolicy(
 	}
 	var chosen *Channel
 	if pref != nil && len(pref.order) > 0 {
-		chosen = pickByPrefOrder(chs, pref, weightFn)
+		if attempt == 0 && stickyChannelID != 0 {
+			chosen = choosePreferred(chs, pref, weightFn, stickyChannelID)
+		} else {
+			chosen = pickByPrefOrder(chs, pref, weightFn)
+		}
 	}
 	if chosen == nil && attempt == 0 && stickyChannelID != 0 {
 		for _, ch := range chs {
@@ -702,6 +757,11 @@ func (r *Relay) pickCandidateWithPolicy(
 				break
 			}
 		}
+	}
+	if chosen == nil && (policy == AdaptiveLatency || policy == AdaptiveThroughput) {
+		// Cold, unavailable or stale v2 plans fall back to configured
+		// weights only. Do not add the legacy FRT/health penalty a second time.
+		chosen = weightedPick(chs, nil)
 	}
 	if chosen == nil && policy != "" && len(chs) > 1 {
 		chosen = pickByPolicy(chs, r.channelStats(), model, policy)
@@ -721,16 +781,16 @@ func (s *routeSnapshot) eligibleCandidates(
 	exclude, failedSubs map[uint64]bool,
 	pref *providerPref,
 ) []*routedCandidate {
+	if key == nil || !key.AllowsModel(model) || s.catalog.disabled[model] {
+		return nil
+	}
 	reqGroup := strings.TrimSpace(key.GroupName)
 	orgGroup := cmp.Or(s.orgGroups[key.OrgID], "default")
 
 	var raw []*routedCandidate
-	var strictGroup bool
-	var targetGroup string
 
 	switch reqGroup {
 	case "auto":
-		targetGroup = ""
 		seenCh := make(map[uint64]bool)
 		for _, cand := range s.autoByModel[model] {
 			if seenCh[cand.ch.ID] {
@@ -746,15 +806,14 @@ func (s *routeSnapshot) eligibleCandidates(
 			raw = append(raw, cand)
 		}
 	case "":
-		targetGroup = orgGroup
+		if !s.groupAllowedForOrg(orgGroup, key.OrgID, false) {
+			return nil
+		}
 		raw = s.byGroupModel[routeGroupModelKey{group: orgGroup, model: model}]
 		if len(raw) == 0 && orgGroup != "default" && !s.explicitGroups[orgGroup] {
-			targetGroup = "default"
 			raw = s.byGroupModel[routeGroupModelKey{group: "default", model: model}]
 		}
 	default:
-		strictGroup = true
-		targetGroup = reqGroup
 		if !s.groupAllowedForOrg(reqGroup, key.OrgID, true) {
 			return nil
 		}
@@ -763,21 +822,18 @@ func (s *routeSnapshot) eligibleCandidates(
 
 	out := make([]*routedCandidate, 0, len(raw))
 	for _, cand := range raw {
-		if exclude[cand.ch.ID] {
+		if cand == nil || cand.ch == nil || cand.ch.OwnerOrgID != 0 || exclude[cand.ch.ID] {
 			continue
 		}
-		if pref != nil && !pref.allows(cand.ch.Provider) {
+		if s.isExcludedForGroup(cand.ch.ID, orgGroup, cand.groupName) {
 			continue
 		}
-		if strictGroup && s.isExcludedForGroup(cand.ch.ID, orgGroup, targetGroup) {
-			continue
-		}
-		if len(cand.ch.subTargets) > 0 {
-			if _, ok := pickSubTarget(cand.ch.subTargets, failedSubs); !ok {
+		if usable := staticCandidate(cand, pref); usable != nil {
+			if len(failedSubs) > 0 && candidateForAttempt(usable, pref, failedSubs, nil) == nil {
 				continue
 			}
+			out = append(out, usable)
 		}
-		out = append(out, cand)
 	}
 	return out
 }
@@ -795,65 +851,7 @@ func (r *Relay) pickRoutedChannel(
 	pref *providerPref,
 	stickyChannelID uint64,
 ) (*Channel, error) {
-	if key == nil || snap == nil {
-		return nil, ErrNoChannel
-	}
-
-	var tiers [][]*routedCandidate
-
-	// Virtual tier 0: caller org's BYOK channels
-	if key.OrgID != 0 {
-		var byokTier []*routedCandidate
-		for _, ch := range snap.byokByOrg[key.OrgID] {
-			if exclude[ch.ID] || !ch.ServesModel(model) {
-				continue
-			}
-			if pref != nil && !pref.allows(ch.Provider) {
-				continue
-			}
-			byokTier = append(byokTier, &routedCandidate{
-				ch:                ch,
-				groupName:         "byok",
-				effectivePriority: ch.Priority,
-				effectiveWeight:   ch.Weight,
-			})
-		}
-		if len(byokTier) > 0 {
-			tiers = append(tiers, byokTier)
-		}
-	}
-
-	// Platform tiers
-	cands := snap.eligibleCandidates(key, model, exclude, failedSubs, pref)
-	var curPrio int
-	var curBucket []*routedCandidate
-	for _, c := range cands {
-		if len(curBucket) == 0 || c.effectivePriority != curPrio {
-			if len(curBucket) > 0 {
-				tiers = append(tiers, curBucket)
-			}
-			curPrio = c.effectivePriority
-			curBucket = []*routedCandidate{c}
-		} else {
-			curBucket = append(curBucket, c)
-		}
-	}
-	if len(curBucket) > 0 {
-		tiers = append(tiers, curBucket)
-	}
-
-	if len(tiers) == 0 {
-		return nil, ErrNoChannel
-	}
-	tierIdx := attempt
-	if tierIdx >= len(tiers) {
-		tierIdx = len(tiers) - 1
-	}
-	chosen := r.pickCandidateWithPolicy(tiers[tierIdx], model, policy, pref, stickyChannelID, attempt, failedSubs)
-	if chosen == nil {
-		return nil, ErrNoChannel
-	}
-	return chosen, nil
+	return newRouteCursor(r, key, snap, model, exclude, failedSubs, policy, pref, stickyChannelID).next(ctx)
 }
 
 // PickRoutedChannel is the exported group-aware routed channel selector for external callers (task service).
@@ -864,7 +862,7 @@ func (r *Relay) PickRoutedChannel(
 	attempt int,
 	exclude, failedSubs map[uint64]bool,
 ) (*Channel, error) {
-	snap, err := r.cachedRouteSnapshot()
+	snap, err := r.requestRoute(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -895,7 +893,7 @@ func LoadChannelForID(db *gorm.DB, channelID uint64) (*Channel, error) {
 		return nil, err
 	}
 	var cmRows []ChannelModelMeta
-	if err := db.Where("channel_id = ? AND enabled = 1", channelID).Find(&cmRows).Error; err == nil && len(cmRows) > 0 {
+	if err := db.Where("channel_id = ?", channelID).Find(&cmRows).Error; err == nil && len(cmRows) > 0 {
 		ch.modelRuleMap = make(map[string]ChannelModelMeta, len(cmRows))
 		for _, cm := range cmRows {
 			ch.modelRuleMap[cm.Model] = cm
@@ -911,38 +909,7 @@ func (r *Relay) VisibleModelsForKey(key *identity.APIKey) (map[string]string, er
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]string)
-	if key == nil {
-		return out, nil
-	}
-	if key.OrgID != 0 {
-		for _, ch := range snap.byokByOrg[key.OrgID] {
-			if len(ch.modelRuleMap) > 0 {
-				for m, cm := range ch.modelRuleMap {
-					if cm.Enabled == 1 && key.AllowsModel(m) {
-						out[m] = ch.Provider
-					}
-				}
-				continue
-			}
-			if ch.compiled != nil {
-				for m := range ch.compiled.modelSet {
-					if key.AllowsModel(m) {
-						out[m] = ch.Provider
-					}
-				}
-			}
-		}
-	}
-	for m := range snap.autoByModel {
-		if _, exists := out[m]; exists || !key.AllowsModel(m) {
-			continue
-		}
-		if cands := snap.eligibleCandidates(key, m, nil, nil, nil); len(cands) > 0 {
-			out[m] = cands[0].ch.Provider
-		}
-	}
-	return out, nil
+	return snap.visibleModels(key,r.Extensions), nil
 }
 
 // HydrateChannelConfig hydrates a Channel with a specific channel_configs target ID (used when polling tasks).
@@ -951,46 +918,77 @@ func HydrateChannelConfig(db *gorm.DB, ch *Channel, configID uint64) {
 		return
 	}
 	var cfg struct {
-		ProviderType string
-		BaseURL      string
-		APIKeyEnc    string
-		Rate         float64
+		ProviderType     string
+		BaseURL          string
+		APIKeyEnc        string
+		Rate             decimal.Decimal
+		RPMLimit         int
+		ModelMappingJSON string
 	}
-	if err := db.Table("channel_configs").
-		Select("provider_type, base_url, api_key_enc, rate").
-		Where("id = ?", configID).Take(&cfg).Error; err != nil {
-		return
+	err := db.Table("channel_configs AS cfg").
+		Select("cfg.provider_type, cfg.base_url, cfg.api_key_enc, cfg.rate, sub.rpm_limit, sub.model_mapping_json").
+		Joins("JOIN channel_sub_targets AS sub ON sub.config_id = cfg.id").
+		Where("cfg.id = ? AND sub.channel_id=? AND cfg.status=1 AND sub.status=1", configID, ch.ID).Take(&cfg).Error
+	if err == nil && cfg.APIKeyEnc == "" {
+		// Historical tasks and live source checks load an uncompiled parent.
+		// Include disabled rows to distinguish an empty pool from a legacy key.
+		ch.compile()
+		err = db.Where("channel_id = ?", ch.ID).Find(&ch.Credentials).Error
 	}
-	if cfg.BaseURL != "" {
-		ch.BaseURL = cfg.BaseURL
+	if err == nil {
+		sub := ChannelSubTargetMeta{ChannelID: ch.ID, ConfigID: configID, ProviderType: cfg.ProviderType, BaseURL: cfg.BaseURL, APIKeyEnc: cfg.APIKeyEnc, Rate: cfg.Rate, RPMLimit: cfg.RPMLimit, ModelMappingJSON: cfg.ModelMappingJSON}
+		if copy := hydrateSubTarget(ch, sub, &routedCandidate{ch: ch, groupName: ch.SelectedGroup}); copy != nil {
+			*ch = *copy
+			return
+		}
 	}
-	if cfg.ProviderType != "" {
-		ch.Provider = mapCompatProviderToRelay(cfg.ProviderType)
-	}
-	if cfg.APIKeyEnc != "" {
-		ch.CredentialEnc = cfg.APIKeyEnc
-		ch.Credentials = nil
-	}
-	if cfg.Rate > 0 {
-		ch.UpstreamCostRatio = decimal.NewFromFloat(cfg.Rate)
-	}
+	// Do not redirect a missing/disabled historical target to its parent.
+	ch.Status = 0
+	ch.BaseURL = ""
 	ch.SelectedConfigID = configID
+	ch.CredentialEnc = ""
+	ch.Credentials = []ChannelCredential{}
+	ch.compiled = nil
+	ch.credentialUnavailable = true
 }
 
-// resolveBillingGroup determines the billing multiplier group for key:
+// billingGroup determines the billing multiplier group for key:
 // explicit key.GroupName (other than "" or "auto") overrides org group.
-func (r *Relay) resolveBillingGroup(key *identity.APIKey) string {
+func (s *routeSnapshot) billingGroup(key *identity.APIKey) string {
 	if key == nil {
 		return "default"
 	}
-	g := strings.TrimSpace(key.GroupName)
-	if g != "" && g != "auto" {
+	if g := strings.TrimSpace(key.GroupName); g != "" && g != "auto" {
 		return g
 	}
-	if snap, err := r.cachedRouteSnapshot(); err == nil && snap != nil {
-		if og := strings.TrimSpace(snap.orgGroups[key.OrgID]); og != "" {
-			return og
+	return s.orgGroups[key.OrgID]
+}
+
+// groupRatio implements EffectiveRatioForGroup on the request's read view.
+// An implicit task group historically uses the organization's ratio directly.
+func (s *routeSnapshot) groupRatio(group, model string, requireActive bool) decimal.Decimal {
+	value := decimal.NewFromInt(1)
+	if g, ok := s.groupsByName[group]; ok && (!requireActive || g.Status == 1) && g.Ratio.IsPositive() {
+		value = g.Ratio
+	}
+	if group != "" {
+		if factor, ok := s.catalog.modelRatios[routeGroupModelKey{group, model}]; ok {
+			return value.Mul(factor)
 		}
 	}
-	return ""
+	return value
+}
+
+// RouteGroupRatio binds asynchronous reservations to the same generation
+// as the selected target. Direct, unrouted legacy jobs have no view.
+func (ch *Channel) RouteGroupRatio(orgID uint64, group, model string) (decimal.Decimal, bool) {
+	if ch == nil || ch.routeView == nil {
+		return decimal.Zero, false
+	}
+	group = strings.TrimSpace(group)
+	explicit := group != ""
+	if !explicit {
+		group = ch.routeView.orgGroups[orgID]
+	}
+	return ch.routeView.groupRatio(group, model, explicit), true
 }

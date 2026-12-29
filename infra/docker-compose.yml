@@ -54,6 +54,8 @@ services:
         GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
     restart: unless-stopped
     environment:
+      # Preserve explicit empty values so the entrypoint rejects them.
+      LAIAI_MIGRATION_MODE: "${LAIAI_MIGRATION_MODE-auto}"
       LAIAI_DSN: ${LAIAI_DSN:-postgres://laiai:${POSTGRES_PASSWORD:-}@postgres:5432/laiai?sslmode=disable}
       LAIAI_AUTH_SECRET: ${LAIAI_AUTH_SECRET:?set in .env (>=32 chars)}
       LAIAI_ADMIN_TOKEN: ${LAIAI_ADMIN_TOKEN:-}

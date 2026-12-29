@@ -11,14 +11,27 @@ import (
 	"strings"
 
 	"github.com/laiai/laiai-next/core/internal/forward"
+	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/laiai/laiai-next/core/internal/relay"
+	"gorm.io/gorm"
 )
 
 const maxCascadeS2Resubmit = 3
 
 // cascadeTaskMeta 持久化在 tasks.request_meta_json（json:"-"），绝不直吐给非管理员客户端。
 type cascadeTaskMeta struct {
+	Version            int     `json:"version,omitempty"`
+	Ratio              string  `json:"ratio,omitempty"`
+	ShortEdgePX        int     `json:"short_edge_px,omitempty"`
+	MaxConcurrent      int     `json:"max_concurrent,omitempty"`
+	S2ConfigID         uint64  `json:"s2_config_id,omitempty"`
+	S2Provider         string  `json:"s2_provider,omitempty"`
+	S2DispatchID       string  `json:"s2_dispatch_id,omitempty"`
+	S2CancelPending    bool    `json:"s2_cancel_pending,omitempty"`
+	S2Declined         bool    `json:"s2_declined,omitempty"`
+	S2RouteEnc         string  `json:"s2_route_enc,omitempty"`
+	S2CallbackBaseEnc  string  `json:"s2_callback_base_enc,omitempty"`
 	Stage              int     `json:"stage"` // 1 = 一阶段生成底稿，2 = 二阶段超分增强
 	Engine             string  `json:"engine"`
 	TargetResolution   string  `json:"target_resolution"`
@@ -43,6 +56,20 @@ type cascadeTaskMeta struct {
 
 // taskRequestMeta 封装 tasks.request_meta_json 的完整内部状态（向后兼容旧平铺 KV 字段）。
 type taskRequestMeta struct {
+	Host                  *hostProjection  `json:"media_host,omitempty"`
+	VendorCostTicks       int64            `json:"vendor_cost_ticks,omitempty"`
+	BillingVersion        int              `json:"billing_snapshot_version,omitempty"`
+	CreatedWithKey        bool             `json:"created_with_key,omitempty"`
+	RequestHash           string           `json:"request_hash,omitempty"`
+	AccountScope          string           `json:"account_scope,omitempty"`
+	LegacyRouteEnc        string           `json:"legacy_route_enc,omitempty"`
+	RejectedSubmissionID  *string          `json:"rejected_submission_id,omitempty"`
+	ConflictHash          string           `json:"conflict_hash,omitempty"`
+	DurationSource        string           `json:"duration_source,omitempty"`
+	DashScopeNative       bool             `json:"dashscope_native,omitempty"`
+	AdapterVersion        string           `json:"adapter_version,omitempty"`
+	ProtocolAction        string           `json:"protocol_action,omitempty"`
+	ExpectedOutputs       int              `json:"expected_outputs,omitempty"`
 	Duration              float64          `json:"duration,omitempty"`
 	Resolution            string           `json:"resolution,omitempty"`
 	Ratio                 string           `json:"ratio,omitempty"`
@@ -61,6 +88,7 @@ type taskRequestMeta struct {
 	CameraFixed           *bool            `json:"camera_fixed,omitempty"`
 	ReturnLastFrame       bool             `json:"return_last_frame,omitempty"`
 	ClientCallbackURL     string           `json:"client_callback_url,omitempty"`
+	CancelPending         bool             `json:"cancel_pending,omitempty"`
 	AwaitingCallbackBind  bool             `json:"awaiting_callback_bind,omitempty"`
 	SubmitAmbiguousReason string           `json:"submit_ambiguous_reason,omitempty"`
 	CallbackBoundAt       int64            `json:"callback_bound_at,omitempty"`
@@ -94,7 +122,11 @@ func encodeRequestMetaFullWithCallback(
 	safetyAuto bool,
 ) string {
 	meta := taskRequestMeta{
-		InboundPath:          strings.TrimSpace(in.InboundPath),
+		CreatedWithKey:  in.IdempotencyKey != "",
+		DashScopeNative: in.dashScopeNative,
+		InboundPath:     strings.TrimSpace(in.InboundPath),
+		Host:            in.host,
+		AdapterVersion:  in.protocol.Version, ProtocolAction: in.protocol.Action,
 		Cascade:              cascade,
 		ClientCallbackURL:    strings.TrimSpace(clientCallbackURL),
 		SafetyIdentifier:     strings.TrimSpace(effectiveSafetyID),
@@ -102,8 +134,15 @@ func encodeRequestMetaFullWithCallback(
 	}
 	if strings.Contains(strings.ToLower(in.InboundPath), "/ent/v2/") {
 		meta.ViduType = forward.InferViduType(in.InboundPath)
+	} else if in.protocol.Version == "vidu-v2" {
+		meta.ViduType = in.protocol.Action
 	}
 	pick := func(key string) any {
+		for _, nested := range []string{"settings", "parameters"} {
+			if obj, ok := in.RawBody[nested].(map[string]any); ok && obj[key] != nil {
+				return obj[key]
+			}
+		}
 		if in.Params != nil {
 			if v, ok := in.Params[key]; ok && v != nil {
 				return v
@@ -116,8 +155,11 @@ func encodeRequestMetaFullWithCallback(
 		}
 		return nil
 	}
-	if d, ok := anyFloat64(pick("duration")); ok && d > 0 {
+	if d, ok := anyFloat64(pick("duration")); ok && durationMS(d) > 0 {
 		meta.Duration = d
+		if in.versioned {
+			meta.DurationSource = "request"
+		}
 	}
 	if r, ok := pick("resolution").(string); ok {
 		meta.Resolution = strings.TrimSpace(r)
@@ -133,9 +175,15 @@ func encodeRequestMetaFullWithCallback(
 	if fps, ok := anyFloat64(firstAnyNonNil(pick("fps"), pick("framespersecond"))); ok && fps > 0 {
 		meta.FPS = fps
 	}
-	meta.GenerateAudio = forward.JSONTruthy(pick("generate_audio"))
+	meta.GenerateAudio = forward.JSONTruthy(firstAnyNonNil(pick("generate_audio"), pick("audio"))) || pick("audio") == "native"
 	meta.Watermark = forward.JSONTruthy(pick("watermark"))
 	meta.ReturnLastFrame = forward.JSONTruthy(pick("return_last_frame"))
+	if n, ok := anyFloat64(firstAnyNonNil(pick("n"), pick("sampleCount"), pick("num_videos"))); ok && n > 1 && n <= 256 {
+		// A DashScope image batch can include filtered items. n is a maximum.
+		if in.protocol.Version != "dashscope-image-v1" {
+			meta.ExpectedOutputs = int(n)
+		}
+	}
 	if st, ok := pick("service_tier").(string); ok {
 		meta.ServiceTier = strings.TrimSpace(st)
 	}
@@ -161,7 +209,7 @@ func encodeRequestMetaFullWithCallback(
 	if cf, ok := pick("camera_fixed").(bool); ok {
 		meta.CameraFixed = &cf
 	}
-	if meta.ClientCallbackURL == "" {
+	if meta.ClientCallbackURL == "" && !in.versioned {
 		meta.ClientCallbackURL = ExtractClientCallbackURL(in.RawBody)
 		if meta.ClientCallbackURL == "" {
 			meta.ClientCallbackURL = ExtractClientCallbackURL(in.Params)
@@ -180,6 +228,10 @@ func encodeRequestMetaFullWithCallback(
 func mergeQueryResultMeta(raw string, res QueryResult) string {
 	meta := parseTaskRequestMeta(raw)
 	changed := false
+	if res.VendorCostTicks > 0 && meta.VendorCostTicks != res.VendorCostTicks {
+		meta.VendorCostTicks = res.VendorCostTicks
+		changed = true
+	}
 	if s := strings.TrimSpace(res.LastFrameURL); s != "" && meta.LastFrameURL != s {
 		meta.LastFrameURL = s
 		changed = true
@@ -192,8 +244,9 @@ func mergeQueryResultMeta(raw string, res QueryResult) string {
 		meta.Ratio = s
 		changed = true
 	}
-	if res.Duration > 0 && meta.Duration != res.Duration {
-		meta.Duration = res.Duration
+	if ms := durationMS(res.Duration); ms > 0 && (meta.Duration != res.Duration || meta.DurationSource != res.DurationSource) {
+		meta.Duration = float64(ms) / 1000
+		meta.DurationSource = firstNonEmptyStr(res.DurationSource, "provider")
 		changed = true
 	}
 	if res.FramesPerSecond > 0 && meta.FPS != res.FramesPerSecond {
@@ -290,9 +343,7 @@ func rewriteDraftTaskIDInContent(content []any, upstreamID string) []any {
 	return newContent
 }
 
-// resolveDraftTaskPinning 处理 Seedance 2.5 draft_task_id：将平台 task_id 映射并钉回原任务渠道+配置+凭证，
-// 同步改写 Params/RawBody/Content/RawBody.content 中的上游 id，并继承阶段一的 HasVideo 计费特征。
-func (s *Service) resolveDraftTaskPinning(ctx context.Context, in SubmitInput) (SubmitInput, bool, error) {
+func draftParentID(in SubmitInput) string {
 	draftID, _ := in.Params["draft_task_id"].(string)
 	draftID = strings.TrimSpace(draftID)
 	if draftID == "" && in.RawBody != nil {
@@ -308,20 +359,45 @@ func (s *Service) resolveDraftTaskPinning(ctx context.Context, in SubmitInput) (
 			draftID = findDraftTaskIDInContent(rawContent)
 		}
 	}
+	return draftID
+}
+
+// Resolve a caller-visible draft and pin its original account and route.
+func (s *Service) resolveDraftTaskPinning(ctx context.Context, in SubmitInput) (SubmitInput, bool, error) {
+	draftID := draftParentID(in)
 	if draftID == "" || s.DB == nil {
 		return in, false, nil
 	}
-	var src Task
-	if err := s.DB.WithContext(ctx).
-		Where("org_id = ? AND task_id = ?", in.OrgID, draftID).
-		First(&src).Error; err != nil || src.UpstreamTaskID == "" {
-		if strings.HasPrefix(draftID, "tsk_") || strings.HasPrefix(draftID, "task_") {
-			return in, false, &UpstreamRejectedError{
-				StatusCode: 400,
-				Message:    "referenced draft task not found",
+	src, err := s.getForKey(ctx, &identity.APIKey{ID: in.APIKeyID, OrgID: in.OrgID, ModelLimits: in.modelLimits}, draftID, false)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		// Legacy malformed IDs are invalid parameters. A syntactically valid
+		// platform reference is always hidden outside its granted scope.
+		if !in.versioned && !strings.HasPrefix(draftID, "tsk_") {
+			return in, false, &UpstreamRejectedError{400, "invalid draft_task_id"}
+		}
+		return in, false, gorm.ErrRecordNotFound
+	}
+	if in.versioned || src != nil && src.WorkflowVersion == 2 {
+		if err != nil {
+			return in, false, errUnavailable
+		}
+		if src.Status != StatusSucceeded {
+			return in, false, errParentPending
+		}
+		if src.UpstreamTaskID == "" || !parseTaskRequestMeta(src.RequestMetaJSON).Draft {
+			return in, false, &UpstreamRejectedError{400, "draft_task_id must refer to a successful draft"}
+		}
+		if src.WorkflowVersion == 2 {
+			if _, _, _, _, err := s.continuationChannel(ctx, src); err != nil {
+				return in, false, errPinnedCredential
 			}
 		}
-		return in, false, nil
+	}
+	if err != nil || src.UpstreamTaskID == "" {
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return in, false, errUnavailable
+		}
+		return in, false, &UpstreamRejectedError{StatusCode: 400, Message: "referenced draft task not found"}
 	}
 	var srcFeat struct {
 		HasVideo bool `json:"has_video"`
@@ -330,6 +406,7 @@ func (s *Service) resolveDraftTaskPinning(ctx context.Context, in SubmitInput) (
 		_ = json.Unmarshal([]byte(src.FeaturesJSON), &srcFeat)
 	}
 	out := in
+	out.parent = src
 	out.PinChannelID = src.ChannelID
 	out.PinChannelConfigID = src.ChannelConfigID
 	out.PinCredentialID = src.CredentialID
@@ -394,6 +471,12 @@ func (s *Service) prepareCascadeSubmit(
 		}
 	}
 
+	if forward.ResolutionPixels(targetRes) == 0 {
+		return nil, in, &UpstreamRejectedError{400, "invalid target resolution"}
+	}
+	if fwd.CascadeVersion == 2 && !in.versioned {
+		return nil, in, errUnavailable
+	}
 	if err := cascadeCheckResolution(targetRes, bRule); err != nil {
 		return nil, in, err
 	}
@@ -403,9 +486,28 @@ func (s *Service) prepareCascadeSubmit(
 	if rat, ok := in.Params["ratio"].(string); ok {
 		ratioStr = strings.ToLower(strings.TrimSpace(rat))
 	}
-	if limitExceeded := s.checkCascadeResLimit(ctx, fwd, targetRes, ratioStr); limitExceeded {
+	if fwd.CascadeVersion == 2 {
+		if raw := in.Params["ratio"]; raw != nil {
+			if _, ok := raw.(string); !ok {
+				return nil, in, unsupportedField("ratio")
+			}
+		}
+		if ratioStr != "" && ratioStr != "adaptive" && ratioStr != "auto" {
+			ratioStr = forward.CascadeRatio(ratioStr)
+			if ratioStr == "" {
+				return nil, in, unsupportedField("ratio")
+			}
+		}
+	}
+	selected := fwd.CascadeFor(targetRes, ratioStr)
+	fwd = &selected
+	limitExceeded, err := s.checkCascadeResLimit(ctx, fwd, targetRes, ratioStr)
+	if err != nil {
+		return nil, in, err
+	}
+	if limitExceeded {
 		fb := strings.ToLower(strings.TrimSpace(fwd.ResLimitFallback))
-		if fb != "" && fb != targetRes {
+		if forward.ResolutionPixels(fb) > 0 && fb != targetRes && cascadeCheckResolution(fb, bRule) == nil {
 			targetRes = fb
 		} else {
 			return nil, in, ErrConcurrencyLimit
@@ -416,17 +518,29 @@ func (s *Service) prepareCascadeSubmit(
 	resMul := fwd.LookupResMul(targetRes)
 	skipS2 := isDraft || hasDraftTask || !fwd.IsResEnhanceEnabled(targetRes) || strings.EqualFold(baseRes, targetRes)
 
+	if skipS2 && in.versioned {
+		baseRes = targetRes
+	}
+	if forward.ResolutionPixels(baseRes) == 0 {
+		return nil, in, errUnavailable
+	}
 	if !skipS2 && fwd.CascadeEngine == "tencent" {
 		return nil, in, errors.New("Tencent MPS cascade enhancement is unavailable")
 	}
 
 	mode, s2Path, s2Model := fwd.ResolveVolcEnhanceTarget(targetRes)
 	var fps int64
-	if f, ok := anyFloat64(firstAnyNonNil(in.Params["fps"], in.Params["framespersecond"])); ok && f > 0 {
+	rawFPS := firstAnyNonNil(in.Params["fps"], in.Params["framespersecond"])
+	f, ok := anyFloat64(rawFPS)
+	if !skipS2 && fwd.CascadeVersion == 2 && rawFPS != nil && (!ok || f <= 0 || f != math.Trunc(f) || f > math.MaxInt32) {
+		return nil, in, unsupportedField("fps")
+	}
+	if ok && f > 0 {
 		fps = int64(f)
 	}
 
 	meta := &cascadeTaskMeta{
+		Version: fwd.CascadeVersion, Ratio: ratioStr, ShortEdgePX: cmp.Or(fwd.ResShortEdgePX[targetRes], forward.ResolutionPixels(targetRes)), MaxConcurrent: fwd.ResConcurrency[targetRes],
 		Stage:            1,
 		Engine:           cmp.Or(fwd.CascadeEngine, "volc"),
 		TargetResolution: targetRes,
@@ -479,9 +593,9 @@ func cascadeCheckResolution(targetRes string, bRule *pricing.BillingRule) error 
 	}
 }
 
-func (s *Service) checkCascadeResLimit(ctx context.Context, fwd *forward.ResolvedForward, targetRes, ratio string) bool {
-	if s.DB == nil || fwd == nil || len(fwd.ResLimit) == 0 {
-		return false
+func (s *Service) checkCascadeResLimit(ctx context.Context, fwd *forward.ResolvedForward, targetRes, ratio string) (bool, error) {
+	if s.DB == nil || fwd == nil || fwd.CascadeVersion == 2 || len(fwd.ResLimit) == 0 {
+		return false, nil
 	}
 	limit := 0
 	if ratio != "" {
@@ -495,13 +609,15 @@ func (s *Service) checkCascadeResLimit(ctx context.Context, fwd *forward.Resolve
 		}
 	}
 	if limit <= 0 {
-		return false
+		return false, nil
 	}
 	var active int64
-	_ = s.DB.WithContext(ctx).Model(&Task{}).
+	if err := s.DB.WithContext(ctx).Model(&Task{}).
 		Where("forward_rule_eid = ? AND status IN ?", fwd.EID, []string{StatusQueued, StatusRunning}).
-		Count(&active).Error
-	return int(active) >= limit
+		Count(&active).Error; err != nil {
+		return false, errUnavailable
+	}
+	return int(active) >= limit, nil
 }
 
 func scaleTokensByMul(tokens int64, mul float64) int64 {
@@ -509,16 +625,6 @@ func scaleTokensByMul(tokens int64, mul float64) int64 {
 		return tokens
 	}
 	return int64(math.Round(float64(tokens) * mul))
-}
-
-func (s *Service) persistCascadeMeta(t *Task, meta *taskRequestMeta) {
-	b, err := json.Marshal(meta)
-	if err != nil {
-		return
-	}
-	raw := string(b)
-	_ = s.DB.Model(&Task{}).Where("id = ?", t.ID).Update("request_meta_json", raw).Error
-	t.RequestMetaJSON = raw
 }
 
 func (s *Service) pollCascadeTask(
@@ -534,7 +640,14 @@ func (s *Service) pollCascadeTask(
 	}
 	if cm.Stage <= 1 {
 		if cm.S1VideoURL != "" {
-			s.submitCascadeStage2(ctx, t, fwd, meta)
+			if cm.S2CancelPending {
+				s.settleCancel(t, "cancelled before enhancement")
+				return
+			}
+			s.submitCascadeStage2(ctx, t, meta)
+			return
+		}
+		if !taskTargetMatches(t, s1Channel) || !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
 			return
 		}
 		ad, err := adaptorForTask(t.Provider, fwd)
@@ -542,24 +655,9 @@ func (s *Service) pollCascadeTask(
 			s.Log.Error("cascade stage1 adaptor missing", "task", t.TaskID, "provider", t.Provider)
 			return
 		}
-		cred, ok := s.resolveChannelCredential(s1Channel, t.CredentialID)
-		if !ok {
-			s.Log.Error("cascade stage1 credential unavailable", "task", t.TaskID)
-			return
-		}
-		upReq, err := buildTaskQueryRequest(ctx, ad, s1Channel, fwd, cred, t.UpstreamTaskID)
+		res, err := s.queryLegacy(ctx, t, ad, s1Channel, fwd, t.CredentialID, t.Model, t.UpstreamTaskID)
 		if err != nil {
-			return
-		}
-		resp, err := s.Client.Do(upReq)
-		if err != nil {
-			s.Log.Warn("cascade stage1 query unreachable", "task", t.TaskID, "err", err)
-			return
-		}
-		defer resp.Body.Close()
-		res, err := ad.ParseQuery(resp)
-		if err != nil {
-			s.Log.Warn("cascade stage1 query parse failed", "task", t.TaskID, "err", err)
+			s.Log.Warn("cascade stage1 query parse failed", "task", t.TaskID)
 			return
 		}
 		switch res.Status {
@@ -571,10 +669,16 @@ func (s *Service) pollCascadeTask(
 			}
 		case StatusFailed:
 			s.settleFailure(t, res.FailReason, true)
+		case StatusCancelled:
+			s.settleCancel(t, "cancelled upstream")
 		case StatusSucceeded:
+			if cm.S2CancelPending {
+				s.settleCancel(t, "cancelled before enhancement")
+				return
+			}
 			if res.ResultURL == "" && res.ResultRef != "" {
 				if fetcher, ok := ad.(ResultFetcher); ok {
-					u, ferr := fetcher.FetchResultURL(ctx, s.Client, s1Channel, cred, res.ResultRef)
+					u, ferr := s.fetchArtifactURL(ctx, t, s1Channel, fetcher, res.ResultRef)
 					if ferr != nil || u == "" {
 						s.Log.Warn("cascade stage1 fetch result not ready", "task", t.TaskID)
 						return
@@ -608,8 +712,10 @@ func (s *Service) pollCascadeTask(
 					Updates(map[string]any{"status": StatusRunning, "started_at": now}).Error
 				t.Status = StatusRunning
 			}
-			s.persistCascadeMeta(t, meta)
-			s.submitCascadeStage2(ctx, t, fwd, meta)
+			if err := saveLegacyTaskMeta(s.DB.WithContext(ctx), t, meta); err != nil {
+				return
+			}
+			s.submitCascadeStage2(ctx, t, meta)
 		}
 		return
 	}
@@ -619,22 +725,23 @@ func (s *Service) pollCascadeTask(
 		return
 	}
 
-	// Stage 2: 轮询超分通道
-	timeoutSecs := int64(cmp.Or(cm.S2TimeoutMins, uint64(10))) * 60
-	if cm.S2SubmittedAt > 0 && s.Now().Unix()-cm.S2SubmittedAt > timeoutSecs {
-		if cm.S2ResubmitCount < maxCascadeS2Resubmit {
-			cm.S2ResubmitCount++
-			cm.Stage = 1
-			cm.S2TaskID = ""
-			cm.S2ChannelID = 0
-			cm.S2CredentialID = 0
-			s.persistCascadeMeta(t, meta)
-			s.Log.Warn("cascade stage2 timeout, resubmitting", "task", t.TaskID, "attempt", cm.S2ResubmitCount)
-			s.submitCascadeStage2(ctx, t, fwd, meta)
+	if meta.ConflictHash != "" {
+		s.settleFailure(t, errRemoteConflict.Error(), false)
+		return
+	}
+	if cm.S2Declined {
+		s.settleLegacyDecline(t, cm)
+		return
+	}
+	// The per-provider timeout is not a negative acknowledgement. Keep the
+	// receipt and reconcile until completion or the task-wide deadline.
+	if cm.S2TaskID == "" || cm.S2DispatchID == "" {
+		if err := s.bindLegacyEnhancement(ctx, t, meta, cm.S2TaskID); err != nil {
+			if errors.Is(err, errRemoteConflict) {
+				s.settleFailure(t, errRemoteConflict.Error(), false)
+			}
 			return
 		}
-		s.settleFailure(t, "cascade stage2 super-resolution timeout", false)
-		return
 	}
 
 	s2Ch := &relay.Channel{}
@@ -642,26 +749,15 @@ func (s *Service) pollCascadeTask(
 		s.settleFailure(t, "cascade stage2 channel missing", false)
 		return
 	}
-	s2Cred, ok := s.resolveChannelCredential(s2Ch, cm.S2CredentialID)
-	if !ok {
-		s.Log.Warn("cascade stage2 credential unavailable", "task", t.TaskID)
+	if cm.S2ConfigID != 0 {
+		relay.HydrateChannelConfig(s.DB.WithContext(ctx), s2Ch, cm.S2ConfigID)
+	}
+	if s2Ch.Status != 1 || s2Ch.SelectedConfigID != cm.S2ConfigID || cm.S2Provider != "" && cm.S2Provider != s2Ch.Provider || !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
 		return
 	}
-	s2Fwd := buildCascadeS2Forward(cm)
-	ad := volcMediaEnhanceTask{}
-	upReq, err := buildTaskQueryRequest(ctx, ad, s2Ch, s2Fwd, s2Cred, cm.S2TaskID)
+	s2Res, err := s.queryLegacy(ctx, t, volcMediaEnhanceTask{}, s2Ch, buildCascadeS2Forward(cm), cm.S2CredentialID, cm.S2Model, cm.S2TaskID)
 	if err != nil {
-		return
-	}
-	resp, err := s.Client.Do(upReq)
-	if err != nil {
-		s.Log.Warn("cascade stage2 query unreachable", "task", t.TaskID, "err", err)
-		return
-	}
-	defer resp.Body.Close()
-	s2Res, err := ad.ParseQuery(resp)
-	if err != nil {
-		s.Log.Warn("cascade stage2 query parse failed", "task", t.TaskID, "err", err)
+		s.Log.Warn("cascade stage2 query parse failed", "task", t.TaskID)
 		return
 	}
 	switch s2Res.Status {
@@ -672,19 +768,16 @@ func (s *Service) pollCascadeTask(
 		}
 		scaled := scaleTokensByMul(cm.S1CompletionTokens, cm.ResMul)
 		s.scrubCascadeAndSettleSuccess(t, meta, s2Res.ResultURL, cm.S1LastFrameURL, scaled)
+	case StatusCancelled:
+		s.settleCancel(t, "enhancement cancelled upstream")
 	case StatusFailed:
 		s.settleFailure(t, "cascade stage2 failed: "+s2Res.FailReason, true)
 	}
 }
 
-func (s *Service) submitCascadeStage2(
-	ctx context.Context,
-	t *Task,
-	fwd *forward.ResolvedForward,
-	meta *taskRequestMeta,
-) {
+func (s *Service) submitCascadeStage2(ctx context.Context, t *Task, meta *taskRequestMeta) {
 	cm := meta.Cascade
-	if cm == nil || cm.S1VideoURL == "" {
+	if cm == nil || cm.Stage > 1 || cm.S2DispatchID != "" || cm.S2CancelPending || cm.S1VideoURL == "" {
 		return
 	}
 	if cm.Engine == "tencent" {
@@ -692,18 +785,22 @@ func (s *Service) submitCascadeStage2(
 		return
 	}
 
+	if !s.acceptsNativeTask(ctx, t.OrgID, t.APIKeyID, t.TaskID) {
+		return
+	}
 	s2Model := cmp.Or(cm.S2Model, "vve-sd")
+	cm.S2Model = s2Model
 	s2Ch, err := s.pickStage2Channel(s2Model)
 	if err != nil {
 		s.settleFailure(t, "cascade stage2 channel unavailable", false)
 		return
 	}
-	credID, credEnc, ok := relay.SelectCredential(s.DB, s2Ch)
+	credID, credEnc, ok := s.credentialForDispatch(ctx, s2Ch, t.OrgID, 0, s2Model)
 	if !ok {
 		s.settleFailure(t, "cascade stage2 channel has no credential", false)
 		return
 	}
-	cred, err := s.Keyring.Decrypt(credEnc)
+	cred, err := s.openTaskCredential(s2Ch, credID, credEnc)
 	if err != nil {
 		s.settleFailure(t, "cascade stage2 credential decrypt failed", false)
 		return
@@ -728,29 +825,46 @@ func (s *Service) submitCascadeStage2(
 		s.settleFailure(t, "cascade stage2 build request failed", false)
 		return
 	}
-	resp, err := s.Client.Do(upReq)
+	target := *t
+	target.Stage, target.CredentialID = 2, credID
+	slot, err := s.acquireDispatch(ctx, s2Ch, &target, cm.S2ResubmitCount, "media")
 	if err != nil {
-		s.Log.Warn("cascade stage2 submit unreachable, will retry", "task", t.TaskID, "err", err)
+		return
+	}
+	defer slot.Close()
+	if err := s.startLegacyEnhancement(slot.Context, t, meta, s2Ch, credID, cred); err != nil {
+		return
+	}
+	if !s.canSend(slot.Context, s2Ch, t) || slot.credential.Validate(slot.Context, s.DB, s2Ch, t.OrgID, credID, s2Model, credEnc) != nil {
+		s.rejectLegacyEnhancement(t, cm.S2DispatchID, true)
+		return
+	}
+	slot.sent = true
+	target.RequestMetaJSON = t.RequestMetaJSON
+	resp, err := s.createRequest(upReq.WithContext(slot.Context), s2Ch, &target, ad, credEnc, slot.credential)
+	if err != nil {
+		slot.outcome(nil, err)
+		if failedBeforeConnect(err) {
+			s.rejectLegacyEnhancement(t, cm.S2DispatchID, true)
+		}
 		return
 	}
 	defer resp.Body.Close()
-	s2TaskID, err := ad.ParseSubmit(resp)
+	id, _, err := parseCreateResponse(ad, resp)
+	slot.outcome(resp, err)
 	if err != nil {
-		var rej *UpstreamRejectedError
-		if errors.As(err, &rej) {
-			s.settleFailure(t, "cascade stage2 rejected: "+rej.Message, true)
-			return
+		var rejection *UpstreamRejectedError
+		switch {
+		case errors.As(err, &rejection):
+			s.rejectLegacyEnhancement(t, cm.S2DispatchID, false)
+		case retryDeclined(resp, err):
+			s.rejectLegacyEnhancement(t, cm.S2DispatchID, true)
 		}
-		s.Log.Warn("cascade stage2 submit failed, will retry", "task", t.TaskID, "err", err)
 		return
 	}
-	cm.Stage = 2
-	cm.S2ChannelID = s2Ch.ID
-	cm.S2CredentialID = credID
-	cm.S2TaskID = s2TaskID
-	cm.S2SubmittedAt = s.Now().Unix()
-	s.persistCascadeMeta(t, meta)
-	_ = fwd
+	if err := s.bindLegacyEnhancement(context.Background(), t, meta, id); errors.Is(err, errRemoteConflict) {
+		s.settleFailure(t, errRemoteConflict.Error(), false)
+	}
 }
 
 func (s *Service) pickStage2Channel(s2Model string) (*relay.Channel, error) {
@@ -781,22 +895,16 @@ func buildCascadeS2Forward(cm *cascadeTaskMeta) *forward.ResolvedForward {
 	}
 }
 
-func (s *Service) resolveChannelCredential(ch *relay.Channel, credID uint64) (string, bool) {
+func (s *Service) resolveChannelCredential(ctx context.Context, ch *relay.Channel, orgID, credID uint64, model string) (string, bool) {
 	if ch == nil || s.Keyring == nil {
 		return "", false
 	}
-	credEnc, credOK := ch.CredentialEnc, ch.CredentialEnc != ""
-	if credID != 0 {
-		credEnc, credOK = relay.CredentialByID(s.DB, credID)
-	}
-	if !credOK {
+	selected, enc, ok := s.credentialForContinuation(ctx, ch, orgID, credID, model)
+	if !ok || credID != 0 && selected != credID || s.validateDispatchCredential(ctx, ch, orgID, selected, model, enc) != nil {
 		return "", false
 	}
-	plain, err := s.Keyring.Decrypt(credEnc)
-	if err != nil {
-		return "", false
-	}
-	return plain, true
+	key, err := s.openTaskCredential(ch, selected, enc)
+	return key, err == nil
 }
 
 func (s *Service) scrubCascadeAndSettleSuccess(
@@ -809,18 +917,17 @@ func (s *Service) scrubCascadeAndSettleSuccess(
 	// 终态落库前清空内部 S1 临时链接与 S2 渠道信息，只保留对外安全字段（target_resolution/res_mul/last_frame_url）。
 	if meta.Cascade != nil {
 		meta.Cascade.S1VideoURL = ""
-		meta.Cascade.S2ChannelID = 0
-		meta.Cascade.S2CredentialID = 0
-		meta.Cascade.S2TaskID = ""
+		meta.Cascade.S1LastFrameURL = ""
+		meta.Cascade.clearEnhancer()
 	}
 	if lastFrameURL != "" {
 		meta.LastFrameURL = lastFrameURL
 	}
-	if b, err := json.Marshal(meta); err == nil {
-		_ = s.DB.Model(&Task{}).Where("id = ?", t.ID).Update("request_meta_json", string(b)).Error
-		t.RequestMetaJSON = string(b)
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return
 	}
-	s.settleSuccess(t, QueryResult{
+	s.settleSuccessWithMeta(t, string(b), QueryResult{
 		Status:           StatusSucceeded,
 		ResultURL:        finalVideoURL,
 		LastFrameURL:     lastFrameURL,

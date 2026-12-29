@@ -182,7 +182,7 @@ func TestReplicateFinalizeFailure(t *testing.T) {
 }
 
 func TestReplicateFinalizeB64(t *testing.T) {
-	imgBytes := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a}
+	imgBytes := tinyPNG(29)
 	img := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(imgBytes)
 	}))

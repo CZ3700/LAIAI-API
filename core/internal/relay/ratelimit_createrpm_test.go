@@ -8,8 +8,7 @@ import (
 // AllowModelCreateRPM（task.Gate，视频受理侧平台级窗口）：
 // 桶 `vm:<model>` 计数恰好在 limit 处截断；0=不限；与租户级 `m:` 桶互不干扰。
 func TestAllowModelCreateRPMCountsToLimit(t *testing.T) {
-	fc := &fakeCounter{m: map[string]int64{}}
-	r := rateTestRelay(fc, 3)
+	r := rateTestRelay(t, 3)
 	allowed := 0
 	for i := 0; i < 6; i++ {
 		if r.AllowModelCreateRPM("seedance-2.5", 3) {
@@ -22,21 +21,19 @@ func TestAllowModelCreateRPMCountsToLimit(t *testing.T) {
 }
 
 func TestAllowModelCreateRPMZeroIsUnlimited(t *testing.T) {
-	fc := &fakeCounter{m: map[string]int64{}}
-	r := rateTestRelay(fc, 1)
+	r := rateTestRelay(t, 1)
 	for i := 0; i < 50; i++ {
 		if !r.AllowModelCreateRPM("seedance-2.0", 0) {
 			t.Fatalf("request %d blocked; limit 0 must be unlimited", i)
 		}
 	}
-	if len(fc.m) != 0 {
-		t.Fatalf("unlimited path created window state: %v", fc.m)
+	if r.windows.Redis.DBSize(t.Context()).Val() != 0 {
+		t.Fatal("unlimited path created window state")
 	}
 }
 
 func TestAllowModelCreateRPMIsolation(t *testing.T) {
-	fc := &fakeCounter{m: map[string]int64{}}
-	r := rateTestRelay(fc, 1)
+	r := rateTestRelay(t, 1)
 	if !r.AllowModelCreateRPM("seedance-2.5", 1) {
 		t.Fatal("first 2.5 create must pass")
 	}
@@ -51,13 +48,8 @@ func TestAllowModelCreateRPMIsolation(t *testing.T) {
 	}
 }
 
-// fail-open 纪律与 allowModelRate 一致：窗口计数器故障时不拒绝受理。
-func TestAllowModelCreateRPMFailsOpenOnCounterError(t *testing.T) {
-	fc := &fakeCounter{m: map[string]int64{}, err: errors.New("redis unreachable")}
-	r := rateTestRelay(fc, 1)
-	for i := 0; i < 10; i++ {
-		if !r.AllowModelCreateRPM("seedance-2.5", 1) {
-			t.Fatalf("request %d blocked; must fail open on counter error", i)
-		}
+func TestHistoricalAllowModelCreateRPMFailsOpenOnCounterError(t *testing.T) {
+	if !beforeR10(10, 1, errors.New("redis unreachable")) {
+		t.Fatal("pre-R10 comparison changed")
 	}
 }

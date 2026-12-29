@@ -93,8 +93,18 @@ func candidateBaseURLsForProvider(raw, provider string) []string {
 	return append(prioritized, rest...)
 }
 
+// SupportsModelProbe preserves the legacy empty provider default only.
+// Explicit unknown providers have no declared discovery protocol.
+func SupportsModelProbe(provider string) bool {
+	if provider == "" {
+		return true
+	}
+	p, ok := ProfileFor(provider)
+	return ok && !CloudKeyProvider(provider) && p.Adapter != "vertex" && p.Adapter != "bedrock"
+}
+
 // probeFamily：把渠道 provider 归一到协议族（anthropic/gemini/openai），决定 /models 的
-// 鉴权方式与响应解析口径（P2-10：provider-aware probe）。未登记按 OpenAI 兼容。
+// 鉴权方式与响应解析口径（P2-10：provider-aware probe）。调用方先校验显式协议。
 func probeFamily(provider string) string {
 	if p, ok := ProfileFor(provider); ok {
 		switch p.Adapter {
@@ -110,6 +120,12 @@ func probeFamily(provider string) string {
 // guarded=true（advanced_custom）时经 SSRF 拨号守卫（对抗 review：probe 曾用裸 r.Client，
 // 绕过 SSRF 边界可打内网/metadata 并回显响应）。
 func (r *Relay) ProbeChannel(ctx context.Context, apiKey, rawURL, provider string, guarded bool) *ProbeResult {
+	if !usableCredential(apiKey) && !(apiKey == "" && selfHostedKeyless(provider)) {
+		return &ProbeResult{Message: "channel has no usable credential"}
+	}
+	if !SupportsModelProbe(provider) {
+		return &ProbeResult{Message: "provider does not support model discovery"}
+	}
 	res := &ProbeResult{}
 	candidates := candidateBaseURLsForProvider(rawURL, provider)
 	if len(candidates) == 0 {
@@ -256,15 +272,25 @@ func (r *Relay) ProbeExistingChannelGuarded(ctx context.Context, ch *Channel) *P
 }
 
 func (r *Relay) probeExisting(ctx context.Context, ch *Channel, guarded bool) *ProbeResult {
-	_, credEnc, credOK := r.selectCredential(ch) // 选 key（0034 Multi-key；probe 诊断不禁用）
-	if !credOK {
+	if usesExtension(ch) || ch.Provider == "vertex" || ch.Provider == "bedrock" || CloudKeyProvider(ch.Provider) || LegacyTextConverter(ch.Converter) {
+		return &ProbeResult{Message: "provider does not support model discovery"}
+	}
+	id, credEnc, cred, credOK := r.dispatchCredential(ctx, ch, ch.OwnerOrgID, 0, "")
+	if !credOK || ValidateDispatchCredential(ctx, r.DB, ch, ch.OwnerOrgID, id, "", credEnc) != nil {
 		return &ProbeResult{Message: "channel has no usable credential"}
 	}
-	cred, err := r.Keyring.Decrypt(credEnc)
-	if err != nil {
-		return &ProbeResult{Message: "credential decrypt failed"}
+	provider := ch.Provider
+	switch ch.Converter {
+	case ConverterNone, ConverterToOpenAIResp:
+		provider = "openai"
+	case ConverterToAnthropic:
+		provider = "anthropic"
+	case ConverterToGemini:
+		provider = "gemini"
+	case ConverterToOllama:
+		provider = "ollama"
 	}
-	return r.ProbeChannel(ctx, cred, ch.BaseURL, ch.Provider, guarded)
+	return r.ProbeChannel(ctx, cred, ch.BaseURL, provider, guarded)
 }
 
 // fetchModels：GET {base}/models 拉模型列表，按协议族选鉴权头与响应解析（P2-10）：

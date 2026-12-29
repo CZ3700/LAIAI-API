@@ -1,0 +1,331 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+const (
+	g2SparkCred = "demoApp|demoSecret|demoKey"
+	g2SparkHost = "spark-api.xf-yun.com"
+	g2SparkPath = "/v3.5/chat"
+)
+
+func g2SparkDialer(c *http.Client) websocket.Dialer {
+	tr := c.Transport.(*http.Transport)
+	return websocket.Dialer{NetDialContext: tr.DialContext, TLSClientConfig: tr.TLSClientConfig.Clone(), HandshakeTimeout: 5 * time.Second}
+}
+
+func g2SparkAuth(date string) string {
+	return g2SparkAuthorization(date, "api_key")
+}
+
+func g2SparkAuthorization(date, prefix string) string {
+	mac := hmac.New(sha256.New, []byte("demoSecret"))
+	fmt.Fprintf(mac, "host: %s\ndate: %s\nGET %s HTTP/1.1", g2SparkHost, date, g2SparkPath)
+	auth := fmt.Sprintf(`%s="demoKey", algorithm="hmac-sha256", headers="host date request-line", signature="%s"`, prefix, base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+	return base64.StdEncoding.EncodeToString([]byte(auth))
+}
+
+func g2SparkSignature(r *http.Request, prefix string) bool {
+	q := r.URL.Query()
+	if q.Get("host") != g2SparkHost || r.Host != g2SparkHost || r.Method != "GET" || r.URL.Path != g2SparkPath || len(q) != 3 || r.Header.Get("Authorization") != "" {
+		return false
+	}
+	for _, vs := range q {
+		if len(vs) != 1 {
+			return false
+		}
+	}
+	date := q.Get("date")
+	ts, err := time.Parse(time.RFC1123, date)
+	if !strings.HasSuffix(date, " GMT") && !strings.HasSuffix(date, " UTC") {
+		return false
+	}
+	return err == nil && time.Since(ts).Abs() < time.Minute && hmac.Equal([]byte(q.Get("authorization")), []byte(g2SparkAuthorization(date, prefix)))
+}
+
+func g2SparkFrame(code, status int, text string) g2Value {
+	h := g2Value{"code": code, "sid": "test-session", "status": status}
+	if code != 0 {
+		return g2Value{"header": h}
+	}
+	choices := g2Value{"seq": status / 2, "status": status, "text": []g2Value{{"role": "assistant", "content": text, "index": 0}}}
+	p := g2Value{"choices": choices}
+	if status == 2 {
+		p["usage"] = g2Value{"text": g2Value{"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5, "question_tokens": 2}}
+	}
+	return g2Value{"header": h, "payload": p}
+}
+
+// Single active request per case. All observations are taken at the
+// listener. No signed query or raw credential enters the evidence.
+type g2SparkFixture struct {
+	mu     sync.Mutex
+	active *g2Row
+	p      g2Channel
+	extra  bool
+}
+
+func (f *g2SparkFixture) serve(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.active == nil {
+		f.extra = true
+		w.WriteHeader(400)
+		return
+	}
+	row := f.active
+	call := g2Call{Path: r.URL.Path, Post: r.Method == "POST", Auth: "invalid", Stream: websocket.IsWebSocketUpgrade(r)}
+	defer func() { row.Calls = append(row.Calls, call) }()
+	if !call.Stream {
+		if r.Header.Get("Authorization") == "Bearer "+g2Credential+f.p.Model {
+			call.Auth = "bearer"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(400)
+		_, _ = io.WriteString(w, `{"error":{"message":"WebSocket required"}}`)
+		return
+	}
+	if g2SparkSignature(r, "api_key") {
+		call.Auth = "spark-signature"
+	} else if g2SparkSignature(r, "hmac username") {
+		// Keep the reference's alternate spelling visible. A syntactic
+		// difference alone is not evidence that the vendor rejects it.
+		call.Auth = "spark-username"
+	}
+	conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	conn.SetReadLimit(65536)
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var req struct {
+		Header struct {
+			App string `json:"app_id"`
+		}
+		Parameter struct {
+			Chat struct {
+				Domain string
+				Max    int `json:"max_tokens"`
+			}
+		}
+		Payload struct {
+			Message struct{ Text []map[string]string }
+		}
+	}
+	if conn.ReadJSON(&req) != nil {
+		return
+	}
+	if req.Parameter.Chat.Domain == "generalv3.5" {
+		call.Model = "SparkDesk-v3.5"
+	}
+	text := req.Payload.Message.Text
+	call.Matches = req.Header.App == "demoApp" && req.Parameter.Chat.Max == 64 && len(text) == 1 && len(text[0]) == 2 && text[0]["role"] == "user" && text[0]["content"] == "海风 \n"+f.p.Model+" "+row.Kind
+	if row.Kind == "refused" {
+		_ = conn.WriteJSON(g2SparkFrame(10013, 2, ""))
+	} else {
+		_ = conn.WriteJSON(g2SparkFrame(0, 0, "海风/"))
+		_ = conn.WriteJSON(g2SparkFrame(0, 2, f.p.Model))
+	}
+	// Keep observing until close or timeout so a second request on the same
+	// connection cannot masquerade as a single delivery.
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err = conn.ReadMessage(); err == nil {
+		f.extra = true
+	}
+}
+
+func g2DirectSpark(t *testing.T, p g2Channel, row *g2Row, client *http.Client) {
+	t.Helper()
+	now := time.Now().UTC().Format(http.TimeFormat)
+	q := url.Values{"host": {g2SparkHost}, "date": {now}, "authorization": {g2SparkAuth(now)}}
+	d := g2SparkDialer(client)
+	c, r, err := d.DialContext(t.Context(), "wss://"+g2SparkHost+g2SparkPath+"?"+q.Encode(), nil)
+	if err != nil {
+		t.Fatal("direct WebSocket connection failed")
+	}
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(4 * time.Second))
+	row.Status, row.MIME = r.StatusCode, "websocket"
+	req := g2Value{"header": g2Value{"app_id": "demoApp"}, "parameter": g2Value{"chat": g2Value{"domain": "generalv3.5", "max_tokens": 64}}, "payload": g2Value{"message": g2Value{"text": g2Body(p, row.Kind)["messages"]}}}
+	if c.WriteJSON(req) != nil {
+		t.Fatal("direct request failed")
+	}
+	for i := range 2 {
+		var frame struct {
+			Header struct {
+				SID          string
+				Code, Status *int
+			}
+			Payload struct {
+				Choices struct {
+					Seq, Status *int
+					Text        []struct {
+						Content, Role string
+						Index         *int
+					}
+				}
+				Usage struct{ Text map[string]int }
+			}
+		}
+		if c.ReadJSON(&frame) != nil {
+			return
+		}
+		h, x := frame.Header, frame.Payload.Choices
+		if h.SID != "test-session" || h.Code == nil || h.Status == nil {
+			return
+		}
+		if *h.Code != 0 {
+			row.Error = true
+			row.Valid = i == 0 && *h.Code == 10013 && len(x.Text) == 0
+			return
+		}
+		if *h.Status != 2*i || x.Seq == nil || *x.Seq != i || x.Status == nil || *x.Status != *h.Status || len(x.Text) != 1 {
+			return
+		}
+		item := x.Text[0]
+		if item.Role != "assistant" || item.Index == nil || *item.Index != 0 {
+			return
+		}
+		row.Role = item.Role
+		row.Text += item.Content
+		if *x.Status == 2 {
+			counts := frame.Payload.Usage.Text
+			row.Finish = append(row.Finish, "2")
+			row.Done++
+			row.Valid = counts["prompt_tokens"] == 2 && counts["completion_tokens"] == 3 && counts["total_tokens"] == 5
+		}
+	}
+}
+
+func g2SparkProbe(t *testing.T, arm string, install func(*testing.T, g2Channel, *http.Client) (string, string, func())) {
+	t.Helper()
+	data, err := os.ReadFile("cases.json")
+	var cases []g2Channel
+	if err != nil || json.Unmarshal(data, &cases) != nil || len(cases) != 1 || cases[0].ID != 18 || cases[0].Model != "SparkDesk-v3.5" {
+		t.Fatal("Spark registration missing")
+	}
+	f := &g2SparkFixture{p: cases[0]}
+	tls := httptest.NewTLSServer(http.HandlerFunc(f.serve))
+	defer tls.Close()
+	client := tls.Client()
+	tr := client.Transport.(*http.Transport).Clone()
+	tr.TLSClientConfig.ServerName = "example.com"
+	tr.Proxy = nil
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != g2SparkHost+":443" {
+			return nil, errors.New("unexpected destination")
+		}
+		return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp", tls.Listener.Addr().String())
+	}
+	client.Transport = tr
+	p := cases[0]
+	root, key, stop := "", "", func() {}
+	if arm != "direct" {
+		root, key, stop = install(t, p, client)
+	}
+	downstream := &http.Client{Timeout: 12 * time.Second, Transport: &http.Transport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	defer downstream.CloseIdleConnections()
+	var facts []g2Row
+	for _, kind := range []string{"json", "stream", "unauthorized", "unrouted", "refused"} {
+		if arm == "direct" && (kind == "unrouted" || kind == "unauthorized") {
+			continue
+		}
+		row := g2Row{ID: p.ID, Kind: kind, Calls: []g2Call{}, Finish: []string{}}
+		f.mu.Lock()
+		f.active = &row
+		f.mu.Unlock()
+		if arm == "direct" {
+			g2DirectSpark(t, p, &row, client)
+		} else {
+			in := g2Body(p, kind)
+			in["max_tokens"] = 64
+			content, _ := json.Marshal(in)
+			req, e := http.NewRequestWithContext(t.Context(), http.MethodPost, root+"/v1/chat/completions", bytes.NewReader(content))
+			if e != nil {
+				t.Fatal("malformed test input")
+			}
+			if kind != "unauthorized" {
+				req.Header.Set("Authorization", "Bearer "+key)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.GetBody = nil
+			res, e := downstream.Do(req)
+			if e != nil {
+				t.Fatalf("transport failed for %d/%s", p.ID, kind)
+			}
+			data, e := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+			res.Body.Close()
+			if e != nil {
+				t.Fatal("truncated client response")
+			}
+			row.Status = res.StatusCode
+			row.MIME, _, _ = strings.Cut(res.Header.Get("Content-Type"), ";")
+			row.Valid = row.decode(data)
+			if row.Text != "" && row.Text != "海风/"+p.Model {
+				row.Text = "unexpected"
+			}
+			if row.Model != "" && row.Model != p.Model {
+				row.Model = "unexpected"
+			}
+		}
+		f.mu.Lock()
+		f.active = nil
+		facts = append(facts, row)
+		f.mu.Unlock()
+	}
+	stop()
+	tls.Close()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.extra {
+		t.Fatal("additional Spark request")
+	}
+	out, err := json.Marshal(facts)
+	if err != nil || os.WriteFile(arm+".json", out, 0600) != nil {
+		t.Fatal("write Spark observations")
+	}
+}
+
+func TestG2SparkObserver(t *testing.T) {
+	date := time.Now().UTC().Format(http.TimeFormat)
+	q := url.Values{"host": {g2SparkHost}, "date": {date}, "authorization": {g2SparkAuth(date)}}
+	r := httptest.NewRequest("GET", "https://"+g2SparkHost+g2SparkPath+"?"+q.Encode(), nil)
+	if !g2SparkSignature(r, "api_key") || g2SparkSignature(r, "hmac username") {
+		t.Fatal("observer rejected documented handshake")
+	}
+	r.URL.Path = "/other"
+	if g2SparkSignature(r, "api_key") {
+		t.Fatal("observer accepted another path")
+	}
+	r.URL.Path = g2SparkPath
+	r.URL.RawQuery += "&host=second"
+	if g2SparkSignature(r, "api_key") {
+		t.Fatal("observer accepted two hosts")
+	}
+	q.Set("authorization", g2SparkAuthorization(date, "hmac username"))
+	r.URL.RawQuery = q.Encode()
+	if !g2SparkSignature(r, "hmac username") || g2SparkSignature(r, "api_key") {
+		t.Fatal("ambiguous authentication dialect")
+	}
+}

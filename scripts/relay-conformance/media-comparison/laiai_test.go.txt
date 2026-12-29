@@ -1,0 +1,184 @@
+// Mount only in a test build of core/internal/server.
+package server
+
+import (
+	"encoding/json"
+	"io"
+	"log/slog"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/laiai/laiai-next/core/internal/config"
+	"github.com/laiai/laiai-next/core/internal/dbopen"
+	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/invocation"
+	"github.com/laiai/laiai-next/core/internal/migrate"
+	"github.com/redis/go-redis/v9"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+func TestG2MediaComparison(t *testing.T) {
+	f := newMediaFixture(t)
+	t.Setenv("LAIAI_DSN", f.dsn)
+	t.Setenv("LAIAI_AUTH_SECRET", string(testSecret))
+	t.Setenv("LAIAI_REDIS_ADDR", f.redis)
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal("isolated configuration failed")
+	}
+	db, err := dbopen.Open(f.dsn, &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatal("opening private PostgreSQL failed")
+	}
+	sql, err := db.DB()
+	if err != nil {
+		t.Fatal("SQL pool unavailable")
+	}
+	defer sql.Close()
+	if _, err = migrate.Up(db, os.DirFS(os.Getenv("G2_MIGRATIONS"))); err != nil {
+		t.Fatal("migration failed")
+	}
+	cache := redis.NewClient(&redis.Options{Network: "unix", Addr: f.redis, ContextTimeoutEnabled: true})
+	defer cache.Close()
+	if cache.Ping(t.Context()).Err() != nil {
+		t.Fatal("private Redis unavailable")
+	}
+	// The local fixture has no email service. Downloads are served by the
+	// same loopback origin. The process sandbox forbids external access.
+	mediaSQL(t, db, `INSERT INTO ext_settings(name,value) VALUES
+		('email_verification_enabled','false'),('advanced_custom_allow_private','true')
+		ON CONFLICT(name) DO UPDATE SET value=excluded.value`)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	rec := invocation.NewRecorder(db, log)
+	defer rec.Close()
+	engine, srv := NewWithServer(db, Options{
+		AuthSecret: testSecret, AdminToken: []byte(testAdminToken), Keyring: testKeyring(t), Recorder: rec,
+		RedisRateLimiter: cache, Log: log, AuthRateBurst: 1000, MaxInflightRequests: cfg.MaxInflightRequests,
+		ChannelMaxConcurrent: cfg.ChannelMaxConcurrent, StreamMaxDuration: cfg.StreamMaxDuration,
+		UpstreamFirstByteTimeout: cfg.UpstreamFirstByteTimeout, StreamChunkIdleTimeout: cfg.StreamChunkIdleTimeout,
+		Rates: cfg.Rates, Capacity: cfg.Capacity, DispatchLimit: cfg.DispatchLimit, Telemetry: cfg.Telemetry,
+	})
+	defer srv.relay.StopInvalidations()
+	app := &gin999{engine: engine, srv: srv}
+	key, org := seedUserWithCredit(t, app, "g2-media@example.test", "100000")
+	other, _ := seedUserWithCredit(t, app, "g2-media-peer@example.test", "100000")
+	owner, err := identity.VerifyKey(db, key, time.Now())
+	if err != nil || owner.OrgID != uint64(org) {
+		t.Fatal("synthetic owner not provisioned")
+	}
+	for _, ch := range []struct {
+		provider string
+		models   []string
+		base     string
+	}{
+		{"openai", []string{"gpt-image-1", "tts-1", "whisper-1"}, "/v1"}, {f.video.Provider, []string{f.video.Model}, f.video.Base},
+	} {
+		if f.profile == "replicate" && ch.provider == "openai" {
+			ch.provider, ch.base, ch.models = "replicate", "", []string{mediaReplicate}
+		}
+		w, _ := app.doAdmin(t, "POST", "/api/admin/channels", mediaEntry{
+			"name": ch.provider, "provider": ch.provider, "api_key": mediaSynthetic,
+			"base_url": f.origin + ch.base, "models": ch.models,
+		})
+		if w.Code != 201 {
+			t.Fatalf("synthetic channel returned %d", w.Code)
+		}
+		for _, model := range ch.models {
+			input := mediaEntry{"model": model, "input_usd_per_1m": "1", "output_usd_per_1m": "1"}
+			if f.plugin != "" && model == f.video.Model {
+				input["per_call_usd"] = "0.03123456"
+			}
+			switch model {
+			case "gpt-image-1", mediaReplicate:
+				input["image_usd"] = "0.04"
+			case "tts-1":
+				input["tts_usd_per_1k_chars"] = "0.015"
+			case "whisper-1":
+				input["transcription_usd_per_call"] = "0.01"
+			}
+			w, _ := app.doAdmin(t, "POST", "/api/admin/model-prices", input)
+			if w.Code != 200 {
+				t.Fatalf("synthetic service setup returned %d", w.Code)
+			}
+		}
+	}
+	var channel uint64
+	if err := sql.QueryRow("SELECT id FROM channels WHERE provider=$1", f.video.Provider).Scan(&channel); err != nil {
+		t.Fatal("video channel missing")
+	}
+	version := 1
+	if f.profile == "configured" || f.plugin != "" {
+		version = 2
+		grant := func(action, encoding, ref string) mediaEntry {
+			return mediaEntry{"provider": f.video.Provider, "model": f.video.Model, "channel_id": channel, "channel_config_id": 0,
+				"adapter_version": "sora-v1", "action": action, "input": encoding, "output": encoding, "reference": ref}
+		}
+		grants := []mediaEntry{grant("generate", "multipart", "file"), grant("remix", "json", "parent_id")}
+		if f.plugin != "" {
+			rules, err := json.Marshal([]mediaEntry{{"vendor": f.plugin, "model": f.video.Model, "operations": []string{"video"}}})
+			if err != nil {
+				t.Fatal("video binding")
+			}
+			enableHostMedia(t, app, string(rules))
+			grants = []mediaEntry{}
+			switch f.plugin {
+			case "sora":
+				grants = append(grants, grant("generate", "multipart", "none"))
+			case "xai":
+				item := grant("generate", "json", "none")
+				item["adapter_version"] = "xai-v1"
+				grants = append(grants, item)
+			}
+		}
+		policy, err := json.Marshal(mediaEntry{"org_ids": []uint64{owner.OrgID}, "models": mediaEntry{f.video.Model: mediaEntry{}},
+			"capabilities": grants})
+		if err != nil {
+			t.Fatal("invalid media workflow policy")
+		}
+		mediaSQL(t, db, `INSERT INTO ext_settings(name,value) VALUES ('media.workflow',?)
+			ON CONFLICT(name) DO UPDATE SET value=excluded.value`, string(policy))
+	}
+
+	f.observe(srv.relay.Client, srv.taskService.Client)
+	settings := mediaEntry{"workflow": version, "profile": f.profile, "max_sends": cfg.DispatchLimit,
+		"redis": true, "driver": f.video.Provider, "channel_type": f.video.Provider}
+	if f.plugin != "" {
+		settings["model"], settings["code"] = f.video.Model, f.video.Code
+	}
+	if f.profile == "replicate" {
+		settings["model"], settings["channel_type"], settings["driver"] = mediaReplicate, "replicate", "replicate"
+	}
+	f.run(engine, "X-Request-ID", []string{key, other}, settings,
+		func() { srv.taskService.PollOnce(t.Context()) },
+		func() []mediaEntry {
+			return f.tasks(sql, `SELECT t.task_id,coalesce(t.upstream_task_id,''),t.status,coalesce(r.phase,''),
+				(t.org_id=$1 AND t.api_key_id=$2),(t.provider=$4 AND t.model=$5 AND t.channel_id=$3),
+				t.workflow_version,
+				CASE WHEN t.workflow_version=2 THEN (SELECT count(*) FROM task_events e
+					WHERE e.task_id=t.task_id AND e.kind='terminal') END,
+				CASE WHEN t.workflow_version=2 THEN (SELECT count(*) FROM task_artifacts a
+					WHERE a.task_id=t.task_id AND a.visibility='customer') END,
+				CASE WHEN t.workflow_version=2 THEN coalesce((SELECT max(a.byte_size) FROM task_artifacts a
+					WHERE a.task_id=t.task_id AND a.visibility='customer' AND a.state='downloaded'),0) END
+				FROM tasks t LEFT JOIN task_runs r ON r.task_id=t.task_id ORDER BY t.id`, owner.OrgID, owner.ID, channel, f.video.Provider, f.video.Model)
+		},
+		nil, // No rc.53 system overload monitor in this gateway.
+		func() mediaEntry {
+			rec.Close()
+			type trace struct{ RequestID, Status, Terminal, Delivery string }
+			var traces []trace
+			if err := db.Raw(`SELECT l.request_id,l.status,coalesce(a.terminal,'') AS terminal,
+				coalesce(a.delivery,'') AS delivery FROM logs l
+				LEFT JOIN invocation_attempts a ON a.request_id=l.request_id ORDER BY l.request_id,a.attempt`).Scan(&traces).Error; err != nil {
+				t.Fatal("invocation projection failed")
+			}
+			entries := []mediaEntry{}
+			for _, row := range traces {
+				entries = append(entries, mediaEntry{"request": mediaDigest(row.RequestID), "status": row.Status,
+					"terminal": row.Terminal, "delivery": row.Delivery})
+			}
+			return mediaEntry{"logs": entries, "drops": rec.Dropped(), "attempt_drops": rec.AttemptDrops()}
+		})
+}

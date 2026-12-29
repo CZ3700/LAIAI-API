@@ -414,7 +414,10 @@ func TestArkVideoFullModesDraftPinningAndCallbackFlow(t *testing.T) {
 	if cascDelivered.Body["id"] != cascID {
 		t.Fatalf("cascade callback id = %v, want %q", cascDelivered.Body["id"], cascID)
 	}
-	cascContent := cascDelivered.Body["content"].(map[string]any)
+	cascContent, ok := cascDelivered.Body["content"].(map[string]any)
+	if !ok {
+		t.Fatalf("cascade stage-2 callback missing content, status=%v", cascDelivered.Body["status"])
+	}
 	if cascContent["video_url"] != "https://cdn.example.com/final_enhanced.mp4" {
 		t.Fatalf("cascade callback must deliver S2 video, got %+v", cascContent)
 	}

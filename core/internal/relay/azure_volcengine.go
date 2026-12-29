@@ -9,10 +9,10 @@ import (
 
 // azureAdapter：Azure OpenAI 方言（知识库 §5/§7）。
 // 与 OpenAI 标准的差异只有两处：URL 走 deployments 路径 + 认证用 api-key 头。
-// model 即 deployment 名（Azure 侧自定义）；响应/流式与 OpenAI 完全一致，pipe 复用。
+// 部署名默认取物理模型名，可在渠道上另外指定。响应与流式复用 OpenAI 管线。
 type azureAdapter struct{ openaiAdapter }
 
-// AzureAPIVersion：默认 api-version；需要更新时改这里（渠道级覆盖留待 channel 配置扩展）。
+// AzureAPIVersion：渠道未提供 azure_api_version 时的兼容默认值。
 const AzureAPIVersion = "2024-08-01-preview"
 
 func (azureAdapter) buildRequest(ctx context.Context, ch *Channel, credential string, req map[string]any, stream bool) (*http.Request, error) {

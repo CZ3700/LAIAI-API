@@ -4,9 +4,9 @@ package relay
 // provider preferences）。策略只改「priority 层内的选择方式」，绝不跨层（硬分层是运营语义）；
 // 失败仍走既有 exclude 换渠道 + attempt 跨层降级——确定性排序下 exclude 自然使次优接棒。
 //
-// 策略语义：
+// 旧版按尝试样本择路，v2 需显式请求且运营开关允许。
 //   order（默认/空） = 现状层内 (weight+smoothing)×健康分 加权随机，行为逐字不变
-//   latency          = 层内按近 1h p50 升序确定性取最优
+//   latency          = 层内按最近 15 分钟的尝试 p50 升序确定性取最优
 //   throughput       = 层内按成功率降序、p50 升序 tie-break
 //   price            = 当前单一平台定价下渠道无差价 → 等价 order（枚举保留，BYOK/渠道差价时接真数据）
 // 样本 <chanStatsMinSample 的渠道视为无数据：排后不排除；层内全无数据 → 回落加权随机
@@ -29,7 +29,7 @@ const (
 // ValidRoutePolicy：写入侧白名单（keys API 校验用）。order/price 存原值（语义=默认路径）。
 func ValidRoutePolicy(p string) bool {
 	switch p {
-	case "", "order", "latency", "throughput", "price":
+	case "", "order", "latency", "throughput", "price", AdaptiveLatency, AdaptiveThroughput:
 		return true
 	}
 	return false
@@ -43,7 +43,7 @@ func resolveRoutePolicy(c *gin.Context, key *identity.APIKey) string {
 		p = strings.ToLower(strings.TrimSpace(key.RoutePolicy))
 	}
 	switch p {
-	case RoutePolicyLatency, RoutePolicyThroughput:
+	case RoutePolicyLatency, RoutePolicyThroughput, AdaptiveLatency, AdaptiveThroughput:
 		return p
 	}
 	return "" // order/price/未知 → 默认加权随机路径
@@ -63,7 +63,10 @@ func (r *Relay) pickSnapshotPolicyWithAffinity(channels []Channel, model string,
 		return nil, err
 	}
 	if pref != nil && len(pref.order) > 0 {
-		if ch := pickByPrefOrder(tier, pref, r.healthFactor); ch != nil {
+		if attempt != 0 {
+			stickyChannelID = 0
+		}
+		if ch := choosePreferred(tier, pref, r.healthFactor, stickyChannelID); ch != nil {
 			return ch, nil
 		}
 	}
@@ -103,7 +106,7 @@ func pickByPolicy(tier []*Channel, stats map[string]map[uint64]*ChanStat, model,
 	}
 	sampled := make([]cand, 0, len(tier))
 	for _, ch := range tier {
-		if st := byCh[ch.ID]; st.Sampled() {
+		if st := byCh[ch.ID]; st.Sampled() && st.Succeeded > 0 && st.P50Ms > 0 {
 			sampled = append(sampled, cand{ch, st})
 		}
 	}

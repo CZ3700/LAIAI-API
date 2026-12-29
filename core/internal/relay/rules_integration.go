@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"maps"
 	"net/http"
 	"strings"
@@ -113,6 +111,9 @@ func (r *Relay) cachedBillingRuleByID(id uint64) *pricing.BillingRule {
 }
 
 func (r *Relay) resolveBillingRuleForChannel(ch *Channel, model string) (*pricing.ModelRuleBinding, *pricing.BillingRule) {
+	if ch != nil && ch.routeView != nil {
+		return ch.routeView.binding(model, ch.ModelBillingRuleID(model))
+	}
 	binding, baseRule := r.cachedBillingRule(model)
 	if ch != nil {
 		if overID := ch.ModelBillingRuleID(model); overID > 0 {
@@ -125,12 +126,23 @@ func (r *Relay) resolveBillingRuleForChannel(ch *Channel, model string) (*pricin
 }
 
 func (r *Relay) peekHoldBillingRule(ctx context.Context, key *identity.APIKey, model string) (*pricing.ModelRuleBinding, *pricing.BillingRule) {
+	b, rule, _ := r.peekHoldChannel(ctx, key, model)
+	return b, rule
+}
+
+func (r *Relay) peekHoldChannel(ctx context.Context, key *identity.APIKey, model string) (*pricing.ModelRuleBinding, *pricing.BillingRule, *Channel) {
 	if key != nil && model != "" {
 		if ch, err := r.PickRoutedChannel(ctx, key, model, 0, nil, nil); err == nil && ch != nil {
-			return r.resolveBillingRuleForChannel(ch, model)
+			b, rule := r.resolveBillingRuleForChannel(ch, model)
+			return b, rule, ch
 		}
 	}
-	return r.cachedBillingRule(model)
+	if s, ok := ctx.Value(routeContextKey{r}).(*routeSnapshot); ok {
+		b, rule := s.binding(model, 0)
+		return b, rule, nil
+	}
+	b, rule := r.cachedBillingRule(model)
+	return b, rule, nil
 }
 
 func (r *Relay) settleBillingContext(
@@ -153,7 +165,9 @@ func (r *Relay) settleBillingContext(
 		return winBinding, winRule, price, tm
 	}
 	if price == nil {
-		if p, err := r.cachedPrice(model); err == nil {
+		if ch != nil && ch.routeView != nil {
+			price = ch.routeView.catalog.prices[model]
+		} else if p, err := r.cachedPrice(model); err == nil {
 			price = p
 		}
 	}
@@ -168,29 +182,32 @@ func (r *Relay) settleBillingContext(
 
 // resolveForwardRuleForChannel resolves forward rules using 4-tier hierarchy:
 // channel_models.forward_rule_id > channels.default_forward_rule_id > model_rule_bindings.forward_rule_ids.
-func (r *Relay) resolveForwardRuleForChannel(ctx context.Context, ch *Channel, model, category, reqPath string) *forward.ResolvedForward {
+func (r *Relay) resolveForwardRuleForChannel(ctx context.Context, ch *Channel, model, category, reqPath string) (*forward.ResolvedForward, error) {
 	if r.Forward == nil || model == "" {
-		return nil
+		return nil, nil
 	}
-	if ch == nil {
-		return r.resolveForwardRule(ctx, model, category, reqPath)
-	}
-	fwd, err := r.Forward.ResolveForChannelModel(ctx, r.DB, ch.ModelForwardRuleID(model), ch.DefaultForwardRuleID, model, category, reqPath)
-	if err != nil {
-		if !isMissingRuleTableErr(err) {
-			r.Log.Warn("channel forward rule resolve failed", "channel", ch.ID, "model", model, "err", err)
+	q := forward.RouteRequest{Model: model, UpstreamModel: r.ResolveUpstreamModel(ch, model), Category: category, Path: reqPath}
+	if ch != nil {
+		q.ModelRule = ch.ModelForwardRuleID(model)
+		q.ChannelRule = ch.DefaultForwardRuleID
+		if ch.routeView != nil {
+			if ch.routeView.catalog.rules == nil && q.ModelRule == 0 && q.ChannelRule == 0 {
+				return nil, nil
+			}
+			return ch.routeView.catalog.rules.Resolve(q)
 		}
-		return nil
 	}
-	return fwd
+	fwd, err := r.Forward.ResolveRoute(ctx, r.DB, q)
+	if isMissingRuleTableErr(err) && q.ModelRule == 0 && q.ChannelRule == 0 {
+		return nil, nil
+	}
+	return fwd, err
 }
 
 // ResolveUpstreamModel applies precedence: channel model/sub mapping > model_rule_bindings.model_alias > model.
 func (r *Relay) ResolveUpstreamModel(ch *Channel, model string) string {
-	if ch != nil {
-		if up := ch.UpstreamModel(model); up != "" && up != model {
-			return up
-		}
+	if up, resolved := ch.resolvedModel(model); resolved {
+		return up
 	}
 	if b, _ := r.cachedBillingRule(model); b != nil && strings.TrimSpace(b.ModelAlias) != "" {
 		return strings.TrimSpace(b.ModelAlias)
@@ -202,6 +219,20 @@ func (r *Relay) ResolveUpstreamModel(ch *Channel, model string) string {
 func (r *Relay) resolveForwardRule(ctx context.Context, model, category, reqPath string) *forward.ResolvedForward {
 	if r.Forward == nil || model == "" {
 		return nil
+	}
+	if snap, ok := ctx.Value(routeContextKey{r}).(*routeSnapshot); ok {
+		if snap.catalog.rules == nil {
+			return nil
+		}
+		upstream := model
+		if b := snap.catalog.bindings[model]; b != nil {
+			upstream = cmp.Or(strings.TrimSpace(b.ModelAlias), model)
+		}
+		fwd, err := snap.catalog.rules.Resolve(forward.RouteRequest{Model: model, UpstreamModel: upstream, Category: category, Path: reqPath})
+		if err != nil {
+			return nil
+		}
+		return fwd
 	}
 	fwd, err := r.Forward.ResolveForModel(ctx, r.DB, model, category, reqPath)
 	if err != nil {
@@ -309,44 +340,20 @@ func numFromAny(v any) int {
 }
 
 func countImageRefs(m map[string]any) int64 {
-	if m == nil {
-		return 0
-	}
+	var files int64
 	seen := make(map[string]struct{})
-	var total int64
-	addVal := func(v any) {
-		switch x := v.(type) {
-		case string:
-			if s := strings.TrimSpace(x); s != "" {
-				if _, ok := seen[s]; !ok {
-					seen[s] = struct{}{}
-					total++
-				}
-			}
-		case []any:
-			for _, item := range x {
-				if u := forward.AsMediaURL(item); u != "" {
-					if _, ok := seen[u]; !ok {
-						seen[u] = struct{}{}
-						total++
-					}
-				}
-			}
+	visitImageRefs(m, func(item any, mask bool) bool {
+		if mask {
+			return true
 		}
-	}
-	for _, k := range []string{"image", "images", "image_urls", "image_url"} {
-		if v, exists := m[k]; exists {
-			addVal(v)
+		if n, ok := item.(uploadedImages); ok {
+			files += int64(n)
+		} else if url, _ := forward.ParseMediaItem(item, ""); url != "" {
+			seen[url] = struct{}{}
 		}
-	}
-	if inp, ok := m["input"].(map[string]any); ok {
-		for _, k := range []string{"img_url", "image", "images"} {
-			if v, exists := inp[k]; exists {
-				addVal(v)
-			}
-		}
-	}
-	return total
+		return true
+	})
+	return files + int64(len(seen))
 }
 
 func isResolutionTierLike(s string) bool {
@@ -358,8 +365,8 @@ func isResolutionTierLike(s string) bool {
 }
 
 func extractImageFeaturesFromMap(m map[string]any, count int64) pricing.ExtractedFeatures {
-	sz := strFromMap(m, "size")
-	res := strFromMap(m, "resolution")
+	sz := imageOption(m, "size")
+	res := imageOption(m, "resolution")
 	if res == "" && isResolutionTierLike(sz) {
 		res = sz
 	}
@@ -367,7 +374,7 @@ func extractImageFeaturesFromMap(m map[string]any, count int64) pricing.Extracte
 		ImageCount:         &count,
 		Size:               sz,
 		Resolution:         res,
-		Quality:            strFromMap(m, "quality"),
+		Quality:            imageOption(m, "quality"),
 		LayerDecomposition: m != nil && forward.JSONTruthy(m["layer_decomposition"]),
 		PromptExtend:       m != nil && forward.JSONTruthy(m["prompt_extend"]),
 	}
@@ -523,6 +530,9 @@ func buildForwardAwareRequestWithRaw(
 		return upReq, ad, err
 	}
 
+	if ch.fixedChatTarget() {
+		return nil, nil, unavailableFeature("operation")
+	}
 	ad := adapterForTarget(fwd.TargetType, ch)
 	// 浅拷贝渠道视图（绝不原地修改共享渠道快照）
 	chCopy := *ch
@@ -637,11 +647,42 @@ func computeBillingRuleActual(
 }
 
 func buildGeminiImageBody(rawMap map[string]any, orig []byte, n int) []byte {
-	if rawMap == nil || rawMap["contents"] != nil {
+	if rawMap == nil {
 		return orig
 	}
+	if rawMap["contents"] != nil {
+		// A compatible n alongside native contents must reach the upstream
+		// even when the caller provided only part of generationConfig.
+		if n <= 1 {
+			return orig
+		}
+		cfgKey, countKey := "generationConfig", "candidateCount"
+		if _, ok := rawMap["generation_config"]; ok {
+			cfgKey, countKey = "generation_config", "candidate_count"
+		}
+		cfg, _ := rawMap[cfgKey].(map[string]any)
+		if _, exists := firstMapAny(cfg, "candidateCount", "candidate_count"); exists {
+			return orig
+		}
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(orig, &obj) != nil || obj == nil {
+			return orig
+		}
+		gen := map[string]json.RawMessage{}
+		if v, exists := obj[cfgKey]; exists && (json.Unmarshal(v, &gen) != nil || gen == nil) {
+			return orig
+		}
+		gen[countKey], _ = json.Marshal(n)
+		obj[cfgKey], _ = json.Marshal(gen)
+		body, err := json.Marshal(obj)
+		if err != nil {
+			return orig
+		}
+		return body
+	}
 	parts := []map[string]any{}
-	if p := strFromMap(rawMap, "prompt"); p != "" {
+	input, _ := rawMap["input"].(map[string]any)
+	if p := cmp.Or(strFromMap(rawMap, "prompt"), strFromMap(input, "prompt")); p != "" {
 		parts = append(parts, map[string]any{"text": p})
 	}
 	addDataURI := func(s string) {
@@ -657,24 +698,15 @@ func buildGeminiImageBody(rawMap map[string]any, orig []byte, n int) []byte {
 			"inline_data": map[string]any{"mime_type": mime, "data": b64},
 		})
 	}
-	for _, k := range []string{"image", "images", "image_urls", "image_url"} {
-		switch x := rawMap[k].(type) {
-		case string:
-			addDataURI(x)
-		case []any:
-			for _, item := range x {
-				if u := forward.AsMediaURL(item); u != "" {
-					addDataURI(u)
-				}
-			}
-		}
+	for _, ref := range imageReferences(rawMap) {
+		addDataURI(ref)
 	}
 	genCfg := map[string]any{"responseModalities": []string{"IMAGE"}}
 	if n > 1 {
 		genCfg["candidateCount"] = n
 	}
 	imgCfg := map[string]any{}
-	sz := strFromMap(rawMap, "size")
+	sz := imageOption(rawMap, "size")
 	ar := strFromMap(rawMap, "ratio", "aspect_ratio", "aspectRatio")
 	if ar == "" && strings.Contains(sz, ":") {
 		ar = sz
@@ -682,7 +714,7 @@ func buildGeminiImageBody(rawMap map[string]any, orig []byte, n int) []byte {
 	if ar != "" {
 		imgCfg["aspectRatio"] = ar
 	}
-	res := strFromMap(rawMap, "resolution")
+	res := imageOption(rawMap, "resolution")
 	if res == "" && isResolutionTierLike(sz) {
 		res = sz
 	}
@@ -708,37 +740,65 @@ func buildGeminiImageBody(rawMap map[string]any, orig []byte, n int) []byte {
 	return b
 }
 
-func extractGeminiInlineImages(candidates []json.RawMessage) []map[string]any {
-	type inlineData struct {
-		Data string `json:"data"`
+func extractGeminiInlineImages(candidates []json.RawMessage, limit ...int) []map[string]any {
+	maxImages := 0
+	if len(limit) > 0 {
+		maxImages = limit[0]
 	}
-	type part struct {
-		InlineDataCamel *inlineData `json:"inlineData"`
-		InlineDataSnake *inlineData `json:"inline_data"`
-	}
-	var items []map[string]any
-	for _, rawCand := range candidates {
-		var cand struct {
-			Content struct {
-				Parts []part `json:"parts"`
-			} `json:"content"`
-		}
-		if err := json.Unmarshal(rawCand, &cand); err != nil {
+	items, _ := scanGeminiImages(candidates, maxImages, false)
+	return items
+}
+
+// Validate the same parts for both dialects. For native output rewrite only
+// candidates that contain invalid or excess inline images. Keep text, roles,
+// safety metadata and the original relative order of every retained part.
+func scanGeminiImages(candidates []json.RawMessage, maxImages int, native bool) (items []map[string]any, changed bool) {
+	for i, raw := range candidates {
+		var candidate, content map[string]json.RawMessage
+		var parts []json.RawMessage
+		if json.Unmarshal(raw, &candidate) != nil || json.Unmarshal(candidate["content"], &content) != nil || json.Unmarshal(content["parts"], &parts) != nil {
 			continue
 		}
-		for _, p := range cand.Content.Parts {
-			var data string
-			if p.InlineDataCamel != nil && p.InlineDataCamel.Data != "" {
-				data = p.InlineDataCamel.Data
-			} else if p.InlineDataSnake != nil && p.InlineDataSnake.Data != "" {
-				data = p.InlineDataSnake.Data
+		keep := parts[:0]
+		for _, rawPart := range parts {
+			var part map[string]json.RawMessage
+			if json.Unmarshal(rawPart, &part) != nil {
+				continue
 			}
-			if data != "" {
-				items = append(items, map[string]any{"b64_json": data})
+			camel, snake := part["inlineData"], part["inline_data"]
+			if camel == nil && snake == nil {
+				keep = append(keep, rawPart)
+				continue
 			}
+			if maxImages > 0 && len(items) >= maxImages || camel != nil && snake != nil {
+				continue
+			}
+			if camel == nil {
+				camel = snake
+			}
+			var media struct {
+				Data      string `json:"data"`
+				Mime      string `json:"mimeType"`
+				MimeSnake string `json:"mime_type"`
+			}
+			if json.Unmarshal(camel, &media) != nil {
+				continue
+			}
+			mimeType := cmp.Or(media.Mime, media.MimeSnake)
+			if mimeType != "" && !strings.HasPrefix(mimeType, "image/") || !validImageBase64(media.Data, mimeType) {
+				continue
+			}
+			items = append(items, map[string]any{"b64_json": media.Data})
+			keep = append(keep, rawPart)
+		}
+		if native && len(keep) != len(parts) {
+			changed = true
+			content["parts"], _ = json.Marshal(keep)
+			candidate["content"], _ = json.Marshal(content)
+			candidates[i], _ = json.Marshal(candidate)
 		}
 	}
-	return items
+	return items, changed
 }
 
 func buildVolcengineImageBody(model string, rawMap map[string]any, orig []byte, n int) []byte {
@@ -749,17 +809,11 @@ func buildVolcengineImageBody(model string, rawMap map[string]any, orig []byte, 
 	if model != "" {
 		fwd["model"] = model
 	}
-	if strFromMap(fwd, "size") == "" {
-		res := cmp.Or(strFromMap(fwd, "resolution"), "2k")
-		fwd["size"] = res
-	}
+	fwd["size"] = cmp.Or(imageOption(rawMap, "size"), imageOption(rawMap, "resolution"), "2k")
 	delete(fwd, "resolution")
 
-	imgURLs := forward.CollectURLs(rawMap, []string{"image", "image_urls", "image_url", "images"})
-	delete(fwd, "images")
-	delete(fwd, "image_urls")
-	delete(fwd, "image_url")
-	delete(fwd, "image")
+	imgURLs := imageReferences(rawMap)
+	clearImageAliases(fwd)
 	if len(imgURLs) == 1 {
 		fwd["image"] = imgURLs[0]
 	} else if len(imgURLs) > 1 {
@@ -800,7 +854,7 @@ func buildDashScopeImageBody(model string, rawMap map[string]any, orig []byte, n
 	}
 
 	content := make([]map[string]any, 0, 4)
-	for _, u := range forward.CollectURLs(rawMap, []string{"image", "image_urls", "image_url", "images"}) {
+	for _, u := range imageReferences(rawMap) {
 		content = append(content, map[string]any{"image": u})
 	}
 	if p := strFromMap(rawMap, "prompt"); p != "" {
@@ -808,13 +862,16 @@ func buildDashScopeImageBody(model string, rawMap map[string]any, orig []byte, n
 	}
 
 	params := map[string]any{}
+	if nested, ok := rawMap["parameters"].(map[string]any); ok {
+		maps.Copy(params, nested)
+	}
 	if np := strFromMap(rawMap, "negative_prompt"); np != "" {
 		params["negative_prompt"] = np
 	}
 	if n > 0 {
 		params["n"] = n
 	}
-	if sz := strFromMap(rawMap, "size"); sz != "" {
+	if sz := imageOption(rawMap, "size"); sz != "" {
 		params["size"] = strings.ReplaceAll(sz, "x", "*")
 	}
 	for _, k := range []string{"style", "quality", "prompt_extend", "watermark", "seed"} {
@@ -849,9 +906,7 @@ func buildKlingImageBody(model string, rawMap map[string]any, orig []byte, upstr
 		return orig, upstreamPath
 	}
 	result := map[string]any{}
-	if mn := strFromMap(rawMap, "model_name"); mn != "" {
-		result["model_name"] = mn
-	} else if model != "" {
+	if model != "" {
 		result["model_name"] = model
 	}
 	for _, k := range klingImagePassthroughKeys {
@@ -868,12 +923,15 @@ func buildKlingImageBody(model string, rawMap map[string]any, orig []byte, upstr
 		}
 	}
 	if result["resolution"] == nil {
-		result["resolution"] = cmp.Or(strFromMap(rawMap, "size"), "1k")
+		result["resolution"] = cmp.Or(imageOption(rawMap, "resolution"), imageOption(rawMap, "size"), "1k")
+	}
+	if count, valid := requestedImageCount(rawMap); valid && count > 1 {
+		result["n"] = count
 	}
 
 	outPath := upstreamPath
 	if result["subject_image_list"] == nil && result["image_list"] == nil {
-		urls := forward.CollectURLs(rawMap, []string{"image", "image_urls", "image_url", "images"})
+		urls := imageReferences(rawMap)
 		delete(result, "image")
 		delete(result, "image_url")
 		delete(result, "images")
@@ -926,7 +984,7 @@ func buildGPTImageBody(model string, rawMap map[string]any, orig []byte) []byte 
 			return orig
 		}
 	}
-	urls := forward.CollectURLs(rawMap, []string{"image", "image_urls", "image_url", "images", "image[]"})
+	urls := imageReferences(rawMap)
 	if len(urls) == 0 {
 		return orig
 	}
@@ -938,11 +996,7 @@ func buildGPTImageBody(model string, rawMap map[string]any, orig []byte) []byte 
 	for _, u := range urls {
 		entries = append(entries, map[string]any{"image_url": u})
 	}
-	delete(fwd, "image")
-	delete(fwd, "image_url")
-	delete(fwd, "images")
-	delete(fwd, "image_urls")
-	delete(fwd, "image[]")
+	clearImageAliases(fwd)
 	delete(fwd, "response_format")
 	fwd["images"] = entries
 
@@ -957,17 +1011,29 @@ func buildVolcengineTTSBody(rawMap map[string]any, orig []byte) ([]byte, string)
 	if rawMap == nil {
 		return orig, "mp3"
 	}
-	respFormat := strFromMap(rawMap, "response_format")
+	text := extractInboundAudioText(rawMap)
+	respFormat := speechOutputFormat(rawMap)
 	if rp, ok := rawMap["req_params"].(map[string]any); ok {
-		if respFormat == "" {
-			if ap, ok := rp["audio_params"].(map[string]any); ok {
-				respFormat = strFromMap(ap, "format")
-			}
-		}
-		if respFormat == "" {
-			respFormat = "mp3"
-		}
 		fwd := maps.Clone(rawMap)
+		params := maps.Clone(rp)
+		params["text"] = text
+		if voice := strFromMap(rawMap, "voice"); voice != "" && strFromMap(params, "speaker") == "" {
+			params["speaker"] = voice
+		}
+		audio, _ := params["audio_params"].(map[string]any)
+		audio = maps.Clone(audio)
+		if audio == nil {
+			audio = make(map[string]any)
+		}
+		audio["format"] = respFormat
+		if rate := numFromAny(rawMap["sample_rate"]); rate > 0 && audio["sample_rate"] == nil {
+			audio["sample_rate"] = rate
+		}
+		if speed := rawMap["speed"]; speed != nil && audio["speech_rate"] == nil {
+			audio["speech_rate"] = speed
+		}
+		params["audio_params"] = audio
+		fwd["req_params"] = params
 		if fwd["user"] == nil {
 			fwd["user"] = map[string]any{"uid": "laiai"}
 		}
@@ -977,9 +1043,6 @@ func buildVolcengineTTSBody(rawMap map[string]any, orig []byte) ([]byte, string)
 		return orig, respFormat
 	}
 
-	if respFormat == "" {
-		respFormat = "mp3"
-	}
 	sampleRate := 24000
 	if sr := numFromAny(rawMap["sample_rate"]); sr > 0 {
 		sampleRate = sr
@@ -989,7 +1052,7 @@ func buildVolcengineTTSBody(rawMap map[string]any, orig []byte) ([]byte, string)
 		speechRate = sp
 	}
 	reqParams := map[string]any{
-		"text":    strFromMap(rawMap, "input"),
+		"text":    text,
 		"speaker": strFromMap(rawMap, "voice"),
 		"audio_params": map[string]any{
 			"format":      respFormat,
@@ -1012,51 +1075,7 @@ func buildVolcengineTTSBody(rawMap map[string]any, orig []byte) ([]byte, string)
 }
 
 func decodeVolcengineTTSSSE(raw []byte) ([]byte, error) {
-	var audioBuf bytes.Buffer
-	type ttsEvent struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Data    string `json:"data"`
-	}
-	parsePayload := func(payload string) error {
-		trimmed := strings.TrimSpace(payload)
-		if trimmed == "" || trimmed == "[DONE]" {
-			return nil
-		}
-		var ev ttsEvent
-		if err := json.Unmarshal([]byte(trimmed), &ev); err != nil {
-			return nil
-		}
-		if ev.Code != 0 && ev.Code != 20000000 {
-			return fmt.Errorf("volcengine_tts upstream error (code=%d): %s", ev.Code, ev.Message)
-		}
-		if strings.TrimSpace(ev.Data) != "" {
-			cleaned := strings.Join(strings.Fields(ev.Data), "")
-			dec, err := base64.StdEncoding.DecodeString(cleaned)
-			if err != nil {
-				return fmt.Errorf("volcengine_tts invalid base64 audio chunk: %w", err)
-			}
-			audioBuf.Write(dec)
-		}
-		return nil
-	}
-
-	sawDataLine := false
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		t := strings.TrimSpace(line)
-		if payload, ok := strings.CutPrefix(t, "data:"); ok {
-			sawDataLine = true
-			if err := parsePayload(payload); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if !sawDataLine {
-		if err := parsePayload(string(raw)); err != nil {
-			return nil, err
-		}
-	}
-	return audioBuf.Bytes(), nil
+	return decodeSpeechPayload(raw)
 }
 
 func audioMIMEType(format string) string {

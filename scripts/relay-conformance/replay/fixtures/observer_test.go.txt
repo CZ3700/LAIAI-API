@@ -1,0 +1,393 @@
+// Test-only instrumentation. The ingress wrapper observes the first
+// irreversible write. The transport wrapper never selects an upstream.
+package gateway
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"runtime/debug"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type observation map[string]any
+type streamLog struct {
+	mu      sync.Mutex
+	encoder *json.Encoder
+	writer  *bufio.Writer
+	file    *os.File
+	ids     []string
+	err     error
+}
+
+func (l *streamLog) record(v observation) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.encoder == nil {
+		l.err = errors.New("gateway activity outside a registered block")
+		return
+	}
+	if v["kind"] == "ingress" {
+		l.ids = append(l.ids, v["request_id"].(string))
+	}
+	if l.err == nil {
+		l.err = l.encoder.Encode(v)
+	}
+}
+
+func (l *streamLog) begin(t *testing.T, i int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	f, err := os.OpenFile(fmt.Sprintf("observations-%d.jsonl", i), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.file = f
+	l.writer = bufio.NewWriterSize(f, 1<<18)
+	l.encoder = json.NewEncoder(l.writer)
+}
+func (l *streamLog) close(t *testing.T) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.writer.Flush() != nil || l.file.Close() != nil || l.err != nil {
+		t.Fatal("could not seal observations")
+	}
+	l.encoder = nil
+	l.ids = nil
+}
+func (l *streamLog) requestIDs() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.ids...)
+}
+
+type replayEnv struct {
+	primary                          *sql.DB
+	flushUsage                       func() error
+	root, node, profile, dsn, socket string
+	first                            bool
+	urls                             map[string]string
+	pools                            map[string]string
+	log                              streamLog
+	start                            time.Time
+	active                           sync.Map
+	inflight, peak                   atomic.Int64
+}
+
+func loadEnv(t *testing.T) *replayEnv {
+	t.Helper()
+	root := os.Getenv("R14_OWNED_ROOT")
+	cwd, err := os.Getwd()
+	if err != nil || !regexp.MustCompile(`^(/private)?/tmp/r14-[a-zA-Z0-9_-]+$`).MatchString(root) || filepath.Dir(cwd) != root {
+		t.Fatal("expected private test root")
+	}
+	node := filepath.Base(cwd)
+	profile := os.Getenv("R14_PROFILE")
+	if node != "node1" && node != "node2" || profile != "default" && profile != "tuned" {
+		t.Fatal("invalid topology")
+	}
+	sock := filepath.Join(root, "sock")
+	r := &replayEnv{root: root, node: node, profile: profile, first: node == "node1", socket: filepath.Join(sock, "redis.sock"),
+		dsn:   "postgres://r14@/postgres?host=" + url.QueryEscape(sock) + "&port=55432&sslmode=disable",
+		start: time.Now(), pools: map[string]string{}}
+	for _, name := range []string{"redis.sock", ".s.PGSQL.55432"} {
+		if info, err := os.Stat(filepath.Join(sock, name)); err != nil || info.Mode()&os.ModeSocket == 0 {
+			t.Fatal("missing isolated socket")
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "upstreams.json"))
+	if err != nil || json.Unmarshal(raw, &r.urls) != nil || len(r.urls) != 4 {
+		t.Fatal("upstreams unavailable")
+	}
+	for _, id := range []string{"A", "B", "C", "D"} {
+		u, err := url.Parse(r.urls[id])
+		if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.String() != "http://"+u.Host || r.pools[u.Host] != "" {
+			t.Fatal("invalid fixture target")
+		}
+		r.pools[u.Host] = id
+	}
+	return r
+}
+
+type observedResponse struct {
+	http.ResponseWriter
+	id        string
+	start     time.Time
+	committed atomic.Int64
+	status    int
+}
+
+func (w *observedResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *observedResponse) mark(code int) {
+	if w.committed.CompareAndSwap(0, time.Since(w.start).Nanoseconds()) {
+		w.status = code
+	}
+}
+func (w *observedResponse) WriteHeader(code int) {
+	w.mark(code)
+	w.ResponseWriter.WriteHeader(code)
+}
+func (w *observedResponse) Write(b []byte) (int, error) {
+	w.mark(200)
+	return w.ResponseWriter.Write(b)
+}
+func (w *observedResponse) Flush() {
+	w.mark(200)
+	w.ResponseWriter.(http.Flusher).Flush()
+}
+func (w *observedResponse) CloseNotify() <-chan bool {
+	return w.ResponseWriter.(http.CloseNotifier).CloseNotify()
+}
+func (w *observedResponse) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.mark(101)
+	return w.ResponseWriter.(http.Hijacker).Hijack()
+}
+
+type flowKey struct{}
+
+var refPattern = regexp.MustCompile(`r14_[a-f0-9]{24}`)
+
+func (r *replayEnv) ingress(handler http.Handler, idHeader string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		ref := q.Header.Get("X-Replay-ID")
+		if len(ref) != 28 || !refPattern.MatchString(ref) || q.Method != "POST" || (q.URL.Path != "/v1/chat/completions" && q.URL.Path != "/v1/embeddings") {
+			http.Error(w, "fixture only", 400)
+			return
+		}
+		flow := &observedResponse{ResponseWriter: w, id: ref, start: r.start}
+		r.active.Store(ref, flow)
+		defer r.active.Delete(ref)
+		current := r.inflight.Add(1)
+		for n := r.peak.Load(); current > n; n = r.peak.Load() {
+			if r.peak.CompareAndSwap(n, current) {
+				break
+			}
+		}
+		defer r.inflight.Add(-1)
+		at := time.Since(r.start).Nanoseconds()
+		handler.ServeHTTP(flow, q.WithContext(context.WithValue(q.Context(), flowKey{}, flow)))
+		r.log.record(observation{"kind": "ingress", "ref": ref, "request_id": w.Header().Get(idHeader), "at_ns": at, "committed_ns": flow.committed.Load(), "end_ns": time.Since(r.start).Nanoseconds(), "status": flow.status, "active": current, "canceled": q.Context().Err() != nil})
+	})
+}
+
+type transportMonitor struct {
+	r    *replayEnv
+	next http.RoundTripper
+}
+type restoredReader struct {
+	io.Reader
+	io.Closer
+}
+
+func (m transportMonitor) flow(q *http.Request) *observedResponse {
+	if f, ok := q.Context().Value(flowKey{}).(*observedResponse); ok {
+		return f
+	}
+	// Some adapters detach the request context. Read only a small synthetic
+	// prefix and restore it byte-for-byte without creating a retryable body.
+	if q.Body == nil {
+		return nil
+	}
+	var prefix [2048]byte
+	n, err := io.ReadFull(q.Body, prefix[:])
+	r := io.Reader(bytes.NewReader(prefix[:n]))
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		q.Body = restoredReader{io.MultiReader(r, failedRead{err}), q.Body}
+		return nil
+	}
+	q.Body = restoredReader{io.MultiReader(r, q.Body), q.Body}
+	id := string(refPattern.Find(prefix[:n]))
+	state, _ := m.r.active.Load(id)
+	flow, _ := state.(*observedResponse)
+	return flow
+}
+
+type failedRead struct{ error }
+
+func (f failedRead) Read([]byte) (int, error) { return 0, f.error }
+
+func (m transportMonitor) RoundTrip(q *http.Request) (*http.Response, error) {
+	pool := m.r.pools[q.URL.Host]
+	flow := m.flow(q)
+	if pool == "" || q.URL.Scheme != "http" || flow == nil {
+		m.r.log.record(observation{"kind": "unattributed"})
+		if q.Body != nil {
+			_ = q.Body.Close()
+		}
+		return nil, errors.New("unrecognized synthetic dispatch")
+	}
+	var gets, writes, committed, connectErrors atomic.Int64
+	at := time.Since(m.r.start).Nanoseconds()
+	trace := &httptrace.ClientTrace{
+		GetConn: func(string) {
+			gets.Add(1)
+			if flow.committed.Load() != 0 {
+				committed.Add(1)
+			}
+		},
+		ConnectDone: func(_, _ string, err error) {
+			if err != nil {
+				connectErrors.Add(1)
+			}
+		},
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				writes.Add(1)
+			}
+		},
+	}
+	resp, err := m.next.RoundTrip(q.WithContext(httptrace.WithClientTrace(q.Context(), trace)))
+	status := 0
+	if resp != nil {
+		status = resp.StatusCode
+	}
+	m.r.log.record(observation{"kind": "transport", "ref": flow.id, "pool": pool, "at_ns": at, "end_ns": time.Since(m.r.start).Nanoseconds(), "gets": gets.Load(), "writes": writes.Load(), "connect_errors": connectErrors.Load(), "post_commit": committed.Load(), "status": status, "error": err != nil})
+	return resp, err
+}
+
+// Boundary snapshots use the same primary pool as the gateway. Stats
+// acquires no connection and issues no SQL.
+func (r *replayEnv) observePool(marker string) {
+	s := r.primary.Stats()
+	r.log.record(observation{
+		"kind": "primary_pool", "marker": marker, "node": r.node,
+		"values": observation{
+			"limit": s.MaxOpenConnections, "opened": s.OpenConnections,
+			"busy": s.InUse, "idle": s.Idle,
+			"waits": s.WaitCount, "wait_ns": s.WaitDuration.Nanoseconds(),
+			"idle_closed": s.MaxIdleClosed, "idle_time_closed": s.MaxIdleTimeClosed,
+			"lifetime_closed": s.MaxLifetimeClosed,
+		},
+	})
+}
+
+func (r *replayEnv) sample(marker string) {
+	var usage syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
+		panic(err)
+	}
+	var heap runtime.MemStats
+	runtime.ReadMemStats(&heap)
+	fds, err := os.ReadDir("/dev/fd")
+	if err != nil {
+		fds, err = os.ReadDir("/proc/self/fd")
+	}
+	rss := int64(usage.Maxrss)
+	if runtime.GOOS == "linux" {
+		rss *= 1024
+	}
+	s := observation{"kind": "sample", "marker": marker, "at_ns": time.Since(r.start).Nanoseconds(),
+		"cpu_ns": usage.Utime.Nano() + usage.Stime.Nano(), "peak_rss": rss, "goroutines": runtime.NumGoroutine(),
+		"total_alloc": heap.TotalAlloc, "heap_alloc": heap.HeapAlloc, "allocs": heap.Mallocs, "active": r.inflight.Load(), "peak": r.peak.Load()}
+	if err == nil {
+		s["fds"] = len(fds)
+	}
+	r.log.record(s)
+}
+
+func (r *replayEnv) run(t *testing.T, handler http.Handler, client *http.Client, key, idHeader string, settings observation, observe func(string), save func([]string)) {
+	t.Helper()
+	if client.Transport == nil {
+		t.Fatal("missing upstream transport")
+	}
+	settings["runtime_procs"] = runtime.GOMAXPROCS(0)
+	settings["memory_bytes"] = debug.SetMemoryLimit(-1)
+	settings["client_timeout_ns"] = client.Timeout
+	if tr, ok := client.Transport.(*http.Transport); ok {
+		settings["relay_idle"] = tr.MaxIdleConns
+		settings["relay_idle_host"] = tr.MaxIdleConnsPerHost
+		settings["relay_conn_host"] = tr.MaxConnsPerHost
+		settings["transport_header_ns"] = tr.ResponseHeaderTimeout
+	}
+	client.Transport = transportMonitor{r, client.Transport}
+	server := httptest.NewServer(r.ingress(handler, idHeader))
+	defer server.Close()
+	if r.first {
+		if key == "" || os.WriteFile("key", []byte(key), 0600) != nil {
+			t.Fatal("missing synthetic key")
+		}
+	}
+	if err := os.WriteFile("ready", []byte(server.URL), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	next := time.Now().Add(time.Second)
+	i, step := 0, 0
+	stage := [...]string{"pre", "begin", "end", "flush", "save"}
+	for range tick.C {
+		if _, err := os.Stat("stop"); err == nil {
+			if step != 0 || r.inflight.Load() != 0 {
+				t.Error("incomplete measurement at stop")
+			}
+			return
+		}
+		marker := fmt.Sprintf("%s-%d", stage[step], i)
+		if _, err := os.Stat(filepath.Join(r.root, marker)); err != nil {
+			if stage[step] == "end" && time.Now().After(next) {
+				r.sample("periodic")
+				next = time.Now().Add(time.Second)
+			}
+			continue
+		}
+		deadline := time.Now().Add(30 * time.Second)
+		for r.inflight.Load() != 0 {
+			if time.Now().After(deadline) {
+				t.Fatal("gateway failed to drain")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		switch stage[step] {
+		case "pre":
+			r.log.begin(t, i)
+			r.log.record(settings)
+			r.observePool(marker)
+			observe(marker)
+		case "begin", "end":
+			if stage[step] == "begin" {
+				r.peak.Store(0)
+			}
+			r.sample(marker)
+			r.observePool(marker)
+			observe(marker)
+			next = time.Now().Add(time.Second)
+		case "flush":
+			// After the driver closed the gateway clock. No node queries
+			// cumulative usage until all nodes acknowledge this barrier.
+			if r.flushUsage != nil && r.flushUsage() != nil {
+				t.Fatal("key usage did not drain")
+			}
+		case "save":
+			// Allow the recorder's 250 ms tick outside the load window.
+			// Missing or dropped rows invalidate the sample in the join.
+			time.Sleep(350 * time.Millisecond)
+			save(r.log.requestIDs())
+			r.log.close(t)
+		}
+		if err := os.WriteFile(marker+".ok", nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		step = (step + 1) % len(stage)
+		if step == 0 {
+			i++
+		}
+	}
+}

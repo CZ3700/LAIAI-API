@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -859,7 +860,7 @@ func TestSeedAudio15MigrationProbeGatewayAndBackfill(t *testing.T) {
 			_, _ = w.Write([]byte(`{"id":"cg-20261214-001","model":"doubao-seed-audio-1-5-261128","content":{"audios":[{"url":"` + mockURL + `/dl/out.opus"}]},"output_format":"` + cmpStr(body["output_format"], "wav") + `","usage":{"duration_ms":` + strconv.Itoa(durMs) + `,"final_duration_ms":` + strconv.Itoa(durMs-100) + `}}`))
 		case "/dl/out.opus":
 			w.Header().Set("Content-Type", "audio/ogg")
-			_, _ = w.Write([]byte("OGGS-FAKE-AUDIO-15"))
+			_, _ = w.Write(fixtureOpus())
 		default:
 			pollHits.Add(1)
 			http.NotFound(w, r)
@@ -958,7 +959,7 @@ func TestSeedAudio15MigrationProbeGatewayAndBackfill(t *testing.T) {
 		"response_format": "opus",
 		"speed":           1.0,
 	})
-	if wOAI.Code != http.StatusOK || wOAI.Body.String() != "OGGS-FAKE-AUDIO-15" {
+	if wOAI.Code != http.StatusOK || wOAI.Body.String() != string(fixtureOpus()) {
 		t.Fatalf("OpenAI /v1/audio/speech = %d ct=%q body=%q", wOAI.Code, wOAI.Header().Get("Content-Type"), wOAI.Body.String())
 	}
 	if lastGenBody["output_format"] != "ogg_opus" {
@@ -1176,6 +1177,13 @@ func TestEnableLogContentRecordsOnProbeAndRelayAndDetailPermissions(t *testing.T
 		t.Fatalf("query stream inv: %v", err)
 	}
 
+	for _, inv := range []invocation.Invocation{syncInv, streamInv} {
+		for _, field := range []string{inv.RequestContent, inv.ResponseContent, inv.UpstreamReqContent} {
+			if !strings.HasPrefix(field, "enc:v1:") || strings.Contains(field, "relay-") || strings.Contains(field, "-hello") {
+				t.Fatal("opt-in diagnostic content persisted without envelope encryption")
+			}
+		}
+	}
 	// List endpoint must stay slim (no content fields).
 	wList, listOut := f.do(t, http.MethodGet, "/api/v1/logs?log_id="+syncReqID, adminTok, nil)
 	if wList.Code != http.StatusOK {
@@ -1226,6 +1234,19 @@ func TestEnableLogContentRecordsOnProbeAndRelayAndDetailPermissions(t *testing.T
 	if _, hasUp := tenantDet["upstream_req_content"]; hasUp {
 		t.Fatalf("tenant owner must NOT see upstream_req_content: %+v", tenantDet)
 	}
+	var reads int64
+	if err := db.Model(&AuditLog{}).Where("action = ? AND target = ?", "invocation_content_read", strconv.FormatUint(syncInv.ID, 10)).Count(&reads).Error; err != nil || reads != 2 {
+		t.Fatalf("expected two audited reads: %d %v", reads, err)
+	}
+	p := "/api/v1/logs/" + strconv.FormatUint(syncInv.ID, 10) + "/content"
+	if w, _ := f.do(t, http.MethodDelete, p, sessionToken, nil); w.Code != http.StatusOK {
+		t.Fatalf("content deletion returned %d", w.Code)
+	}
+	_, after := f.do(t, http.MethodGet, "/api/v1/logs/"+strconv.FormatUint(syncInv.ID, 10)+"/detail", adminTok, nil)
+	if after["request_content"] != nil || after["upstream_req_content"] != nil || strings.Contains(fmt.Sprint(after), "sync-hello") || !strings.Contains(fmt.Sprint(after["usage_content"]), "prompt_tokens") {
+		t.Fatalf("deletion missed content or removed usage: %v", after)
+	}
+
 }
 
 func TestVideoProbe720pAndArkCustomBodyNormalization(t *testing.T) {
@@ -1479,22 +1500,20 @@ func TestUsageAlwaysVisibleInLogsAndTaskLogsWhenLogContentDisabled(t *testing.T)
 		}
 	}
 
-	// Sync & >256KiB stream detail: request/upstream_req remain empty when enable_log_content=0;
-	// superadmin receives full sanitized upstream response_content, non-superadmin receives usage only.
+	// Disabling content capture applies at persistence time, including to superadmins.
 	for _, tc := range []struct {
-		name             string
-		inv              invocation.Invocation
-		tok              string
-		want             string
-		deny             string
-		isSuperAdmin     bool
-		expectUsageInRaw bool
+		name            string
+		inv             invocation.Invocation
+		tok, want, deny string
 	}{
-		{"sync-admin", syncInv, adminTok, `"prompt_tokens":12`, "sync-secret", true, true},
-		{"sync-tenant", syncInv, sessionToken, `"completion_tokens":6`, "sync-secret", false, true},
-		{"stream-admin", streamInv, adminTok, `"prompt_tokens":10`, "stream-secret", true, false},
-		{"stream-tenant", streamInv, sessionToken, `"completion_tokens":4`, "stream-secret", false, true},
+		{"sync-admin", syncInv, adminTok, `"prompt_tokens":12`, "sync-secret"},
+		{"sync-tenant", syncInv, sessionToken, `"completion_tokens":6`, "sync-secret"},
+		{"stream-admin", streamInv, adminTok, `"prompt_tokens":10`, "stream-secret"},
+		{"stream-tenant", streamInv, sessionToken, `"completion_tokens":4`, "stream-secret"},
 	} {
+		if tc.inv.RequestContent != "" || tc.inv.UpstreamReqContent != "" || strings.Contains(tc.inv.ResponseContent, tc.deny) || !strings.Contains(tc.inv.ResponseContent, tc.want) {
+			t.Fatalf("%s content policy violated in logs", tc.name)
+		}
 		wDet, detOut := f.do(t, http.MethodGet, "/api/v1/logs/"+strconv.FormatUint(tc.inv.ID, 10)+"/detail", tc.tok, nil)
 		if wDet.Code != http.StatusOK {
 			t.Fatalf("%s detail = %d body=%v", tc.name, wDet.Code, detOut)
@@ -1505,14 +1524,8 @@ func TestUsageAlwaysVisibleInLogsAndTaskLogsWhenLogContentDisabled(t *testing.T)
 			}
 		}
 		respStr, _ := detOut["response_content"].(string)
-		if tc.isSuperAdmin {
-			if !strings.Contains(respStr, tc.deny) || (tc.expectUsageInRaw && (!strings.Contains(respStr, `"usage"`) || !strings.Contains(respStr, tc.want))) {
-				t.Fatalf("%s superadmin response_content should keep actual upstream body: %q", tc.name, respStr)
-			}
-		} else {
-			if !strings.Contains(respStr, `"usage"`) || !strings.Contains(respStr, tc.want) || strings.Contains(respStr, tc.deny) {
-				t.Fatalf("%s non-superadmin response_content should expose usage only: %q", tc.name, respStr)
-			}
+		if !strings.Contains(respStr, `"usage"`) || !strings.Contains(respStr, tc.want) || strings.Contains(respStr, tc.deny) {
+			t.Fatalf("%s expected only usage in response_content", tc.name)
 		}
 		usageStr, _ := detOut["usage_content"].(string)
 		if !strings.Contains(usageStr, `"usage"`) || !strings.Contains(usageStr, tc.want) || strings.Contains(usageStr, tc.deny) {

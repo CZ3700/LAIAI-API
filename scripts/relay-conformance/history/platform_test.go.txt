@@ -1,0 +1,71 @@
+// Capture a two-page synthetic export through the actual admin handler.
+// The owner-only row is between the pages and must not affect the cursor.
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestHistoryPlatformExport(t *testing.T) {
+	app, db := setupRelayServer(t)
+	insert := func(name, converter string, owner int) {
+		t.Helper()
+		if err := db.Exec("INSERT INTO channels(name,provider,converter,base_url,credential_enc,status,owner_org_id,models) VALUES('private-name',?,?,'https://private.invalid','fixture-ciphertext',1,?,'private-model')", name, converter, owner).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 199 {
+		insert("openai", "", 0)
+	}
+	insert("coze_chat", "none", 0)
+	insert("owner-only", "none", 9)
+	for _, name := range []string{"dify_chat", "bedrock_bearer", "vertex_express", "jimeng_gateway", "spark_ws", "xai_video", "openai_compatible", "openai_compat", "openai-compatible", "兼容", "private-custom"} {
+		insert(name, "", 0)
+	}
+	for _, converter := range []string{"none", "openai_chat_to_gemini_generate_content", "retired", "openai_chat_to_ollama_chat"} {
+		insert("private-custom", converter, 0)
+	}
+	const path = "/api/admin/extensions/compatibility"
+	if w, _ := app.do(t, "GET", path, "", nil); w.Code != 401 {
+		t.Fatal("unauthenticated inventory")
+	}
+	var pages []json.RawMessage
+	var after uint64
+	for _, expected := range []int{200, 15} {
+		w, _ := app.doAdmin(t, "GET", fmt.Sprintf("%s?after=%d", path, after), nil)
+		if w.Code != 200 {
+			t.Fatalf("inventory HTTP %d", w.Code)
+		}
+		var data struct {
+			Channels []json.RawMessage `json:"channels"`
+			Next     uint64            `json:"next_after"`
+		}
+		raw := w.Body.String()
+		if json.Unmarshal([]byte(raw), &data) != nil || len(data.Channels) != expected {
+			t.Fatal("inventory size")
+		}
+		for _, field := range []string{"owner-only", "private-name", "private.invalid", "fixture-ciphertext", "private-model"} {
+			if strings.Contains(raw, field) {
+				t.Fatal("unexpected inventory field")
+			}
+		}
+		pages = append(pages, json.RawMessage(raw))
+		after = data.Next
+	}
+	if after != 0 {
+		t.Fatal("unexpected additional page")
+	}
+	file, err := os.OpenFile(filepath.Join(os.TempDir(), "platform.json"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err = json.NewEncoder(file).Encode(pages); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -1030,16 +1030,6 @@ const ChannelConfigs: React.FC = () => {
     }
   };
 
-  const handleResetQuota = async (id: number) => {
-    try {
-      await request.post(`/channel-configs/${id}/quota/reset`);
-      message.success('已清零上游预设已用额度');
-      fetchConfigs();
-    } catch (e) {
-      console.error(e);
-    }
-  };
-
   const openDailyResetModal = () => {
     setDailyResetDraft({
       hour: Number(form.getFieldValue('daily_reset_hour') ?? 0),
@@ -1796,10 +1786,8 @@ const ChannelConfigs: React.FC = () => {
               onClick={() => handleToggleStatus(record)}
             />
           </Tooltip>
-          <Tooltip title="清零额度">
-            <Popconfirm title="确定清零该预设的总/日/周/月已用额度吗？" onConfirm={() => handleResetQuota(record.id)}>
-              <Button type="text" size="small" className="channel-table-action-btn" icon={<ClearOutlined />} />
-            </Popconfirm>
+          <Tooltip title="暂不支持清零额度">
+            <Button disabled aria-label="暂不支持清零额度" type="text" size="small" className="channel-table-action-btn" icon={<ClearOutlined />} />
           </Tooltip>
           <Tooltip title="复制">
             <Button
@@ -2353,10 +2341,8 @@ const ChannelConfigs: React.FC = () => {
                     onClick={() => handleToggleStatus(record)}
                   />
                 </Tooltip>
-                <Tooltip title="清零额度">
-                  <Popconfirm title="确定清零已用额度吗？" onConfirm={() => handleResetQuota(record.id)}>
-                    <Button type="text" size="small" icon={<ClearOutlined />} />
-                  </Popconfirm>
+                <Tooltip title="暂不支持清零额度">
+                  <Button disabled aria-label="暂不支持清零额度" type="text" size="small" icon={<ClearOutlined />} />
                 </Tooltip>
                 <Tooltip title="复制">
                   <Button

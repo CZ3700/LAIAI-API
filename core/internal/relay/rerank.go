@@ -11,6 +11,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/dberr"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/pricing"
@@ -73,33 +74,36 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
 		return
 	}
-	inv := &invocation.Invocation{OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, RequestID: newRequestID(), Modality: invocation.ModalityRerank}
-	setClientMeta(inv, c)
-	c.Header("X-Request-Id", inv.RequestID)
-	finish := func(status string, code int, brief string) {
-		if r.Rec == nil {
-			return
-		}
-		inv.Status, inv.StatusCode, inv.ErrorBrief = status, code, brief
-		inv.DurationMs = int(r.Now().Sub(t0).Milliseconds())
-		r.Rec.Record(inv)
-	}
+	entry := r.authenticatedLog(c, key, invocation.ModalityRerank, "", false, t0)
+	defer entry.rejected()
+	inv, finish := entry.inv, entry.finish
 
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize+1))
 	if err != nil {
 		relayErr(c, http.StatusBadRequest, "cannot read request body")
 		return
 	}
+	if len(body) > maxRequestBodySize {
+		relayErr(c, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
 	var req struct {
-		Model     string `json:"model"`
-		Query     string `json:"query"`
-		Documents []any  `json:"documents"`
-		Input     struct {
+		rerankOptions
+		Parameters rerankOptions `json:"parameters"`
+		Model      string        `json:"model"`
+		Query      string        `json:"query"`
+		Documents  []any         `json:"documents"`
+		Input      struct {
 			Query     string `json:"query"`
 			Documents []any  `json:"documents"`
 		} `json:"input"`
 	}
 	jerr := json.Unmarshal(body, &req)
+	options := req.rerankOptions.merge(req.Parameters)
+	if options.TopN != nil && *options.TopN <= 0 || options.TopK != nil && *options.TopK <= 0 {
+		relayErr(c, http.StatusBadRequest, "invalid rerank result limit")
+		return
+	}
 	query := cmp.Or(req.Query, req.Input.Query)
 	docs := req.Documents
 	if len(docs) == 0 {
@@ -109,19 +113,21 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		relayErr(c, http.StatusBadRequest, "model, query and documents are required")
 		return
 	}
+	inv.Model = req.Model
 	if code, msg, ok := r.gateRelayKey(c.Request.Context(), key, c.ClientIP(), req.Model); !ok {
 		relayErr(c, code, msg)
 		return
 	}
-	if ok, _ := r.allowModelRate(key.OrgID, req.Model); !ok {
-		c.Header("Retry-After", "60")
-		relayErr(c, http.StatusTooManyRequests, "model rate limit exceeded, slow down")
+	if !r.modelAdmission(c, key, req.Model) {
 		return
 	}
-	inv.Model = req.Model
 
+	view := r.pinMode(c, key, finish, modeDemand{model: req.Model, mode: ModeRerank})
+	if view == nil {
+		return
+	}
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, req.Model)
-	logContentEnabled := binding != nil && binding.EnableLogContent == 1
+	logContentEnabled := r.beginCapture(c.Request.Context(), key, binding)
 	var capturedReqContent, capturedUpstreamReqContent string
 	if logContentEnabled {
 		capturedReqContent = invocation.SanitizeLogContent(string(body), invocation.DefaultMaxLogContentBytes)
@@ -130,7 +136,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 	reqPath := c.Request.URL.Path
 
 	estIn := countRerankTokens(query, docs, len(body))
-	groupRatio := r.prepareGroupRatio(key, inv, req.Model)
+	groupRatio := r.prepareGroupRatio(c.Request.Context(), view, key, inv, req.Model)
 	timeMult := decimal.NewFromInt(1)
 	var price *ModelPrice
 	var holdAmount decimal.Decimal
@@ -140,7 +146,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		holdAmount = computeInputTokenRuleHold(binding, bRule, estIn, groupRatio, timeMult)
 	} else {
 		var perr error
-		price, perr = r.cachedPrice(req.Model)
+		price, perr = r.routePrice(c.Request.Context(), req.Model)
 		if perr != nil {
 			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", req.Model))
 			return
@@ -148,7 +154,7 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		holdAmount = price.ChatCost(estIn, 0, 0).Mul(groupRatio)
 	}
 	var hold *ledger.Hold
-	err = r.DB.Transaction(func(tx *gorm.DB) error {
+	err = dberr.RetryTransaction(r.DB, func(tx *gorm.DB) error {
 		// 分片感知 hold：org 未分片(n≤1)时与 CreateHold 逐字一致（零回归），分片后按 RequestID 散列打散写热点。
 		h, _, err := ledger.CreateHoldSharded(tx, key.OrgID, ledger.AccountUserCredit, inv.RequestID, ledger.HoldInput{
 			IdempotencyKey: "rerank:" + inv.RequestID,
@@ -167,22 +173,25 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		relayErr(c, http.StatusInternalServerError, "billing error")
 		return
 	}
-	if !r.reserveKeyQuota(key, holdAmount) {
-		r.release(hold.ID)
-		finish(invocation.StatusInsufficientBalance, http.StatusPaymentRequired, "api key quota exceeded")
-		relayErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
+	quotaHold, quotaCode := r.reserveKeyQuota(key, hold.ID, holdAmount)
+	if quotaCode != 0 {
+		rejectKeyQuota(c, quotaCode, finish)
 		return
 	}
 	quotaSettled := false
 	defer func() {
 		if !quotaSettled {
-			r.releaseKeyQuotaReservation(key, holdAmount)
+			r.releaseKeyQuotaReservation(quotaHold)
 		}
 	}()
 
 	// 换渠道重试（Adapter contract v2 第二期：统一 forwardWithFailover）
+	timer := retrievalTimer{start: t0}
 	build := func(ctx context.Context, ch *Channel, credential string) (*http.Request, error) {
-		fwd := r.resolveForwardRuleForChannel(ctx, ch, req.Model, reqCat, reqPath)
+		fwd, routeErr := r.resolveForwardRuleForChannel(ctx, ch, req.Model, reqCat, reqPath)
+		if routeErr != nil {
+			return nil, routeErr
+		}
 		if fwd != nil {
 			inv.ForwardRuleEID = fwd.EID
 		} else {
@@ -212,8 +221,9 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		if logContentEnabled {
 			capturedUpstreamReqContent = snapshotUpstreamRequestBody(upReq)
 		}
-		return upReq, nil
+		return r.traceRetrieval(upReq, &timer), nil
 	}
+	defer closeForward(c)
 	resp, ch, aborted := r.forwardWithFailover(c, inv, finish, forwardOpts{
 		model: req.Model, key: key, hold: hold, unsupported: errRerankUnsupported, modality: "rerank", logLabel: "rerank", policy: resolveRoutePolicy(c, key), build: build,
 	})
@@ -239,31 +249,22 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		relayErr(c, http.StatusBadGateway, "upstream read failed")
 		return
 	}
-	inv.FRTMs = int(r.Now().Sub(t0).Milliseconds())
-
-	// usage 解析：兼容 Jina/SiliconFlow/DashScope 的 usage.total_tokens / usage.prompt_tokens 与
-	// Cohere 的 meta.billed_units.search_units（无 token 时回退估算，宁少不多）。
-	var parsed struct {
-		Usage struct {
-			TotalTokens  int64 `json:"total_tokens"`
-			PromptTokens int64 `json:"prompt_tokens"`
-		} `json:"usage"`
-		Meta struct {
-			BilledUnits struct {
-				SearchUnits int64 `json:"search_units"`
-			} `json:"billed_units"`
-		} `json:"meta"`
+	raw, usage, valid := validateRerank(raw, docs, options, reqPath == "/api/v1/services/rerank/text-rerank/text-rerank")
+	if !valid {
+		r.release(hold.ID)
+		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "invalid rerank result")
+		relayErr(c, http.StatusBadGateway, "invalid rerank result")
+		return
 	}
-	_ = json.Unmarshal(raw, &parsed)
-	inTokens := cmp.Or(parsed.Usage.TotalTokens, parsed.Usage.PromptTokens, parsed.Meta.BilledUnits.SearchUnits)
+	r.retrievalParsed(inv, &timer, len(docs), 0)
+	// Search units describe provider work. They never stand in for tokens.
+	reported := cmp.Or(usage.Total, usage.Prompt, usage.Input)
+	inTokens := *cmp.Or(reported, &estIn)
 	inv.UsageSource = invocation.UsageSourceUpstream
-	if inTokens == 0 {
-		inTokens = estIn
+	if reported == nil {
 		inv.UsageSource = invocation.UsageSourceEstimated
 		r.Log.Warn("rerank usage missing from upstream, estimated", "model", req.Model)
 	}
-
-	c.Data(http.StatusOK, "application/json", raw)
 
 	byok := r.byokFactor(ch, key.OrgID)
 	binding, bRule, price, timeMult = r.settleBillingContext(ch, req.Model, bRule, timeMult, price, inv)
@@ -280,20 +281,20 @@ func (r *Relay) HandleRerank(c *gin.Context) {
 		actual = price.ChatCost(inTokens, 0, 0).Mul(groupRatio).Mul(byok).Round(8) // BYOK 费率（0044，非 BYOK=1）
 		billingDetail = pricing.FormatFallbackTokenDetail(inTokens, 0, 0, 0, 0, 0, 0, price.InputUSDPer1M, decimal.Zero, decimal.Zero, effDisc, srcLabel, holdAmount, actual, unit)
 	}
-	defer func() {
-		r.settleKeyQuota(context.Background(), key, holdAmount, actual)
-		quotaSettled = true
-	}()
 	reason := fmt.Sprintf("rerank model=%s in=%d ×%s", req.Model, inTokens, groupRatio)
-	if err := r.DB.Transaction(func(tx *gorm.DB) error {
+	if err := dberr.RetryCompletionTransaction(r.DB, func(tx *gorm.DB) error {
 		_, e := ledger.SettleHoldExact(tx, hold.ID, actual, "usage", req.Model, reason)
 		return e
 	}); err != nil {
 		r.Log.Error("RERANK SETTLE FAILED — manual reconcile needed", "hold", hold.ID, "err", err)
 	}
+	// Keep the balance and key quota visible when the client finishes reading.
+	r.settleKeyQuota(context.Background(), quotaHold, actual)
+	quotaSettled = true
+	writeForwardJSON(c, raw)
 	inv.PromptTokens, inv.CostUSD = inTokens, actual
 	inv.StatusCode = http.StatusOK
-	fallbackUsage := fmt.Sprintf(`{"usage":{"prompt_tokens":%d,"total_tokens":%d}}`, inTokens, inTokens)
-	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, fallbackUsage)
+	fallbackUsage := retrievalUsageJSON(*cmp.Or(usage.Prompt, usage.Input, &inTokens), usage.observedTotal, usage.SearchUnits)
+	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, string(raw), false, billingDetail, fallbackUsage)
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }

@@ -17,7 +17,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -53,6 +52,13 @@ func buildReplicateImagesRequest(ctx context.Context, ch *Channel, credential st
 	var req map[string]any
 	if err := json.Unmarshal(rawBody, &req); err != nil {
 		return nil, fmt.Errorf("replicate: bad request body: %w", err)
+	}
+	if wrappedFluxInput(req, upModel) {
+		var problem *relayInputError
+		req, problem = unpackFluxInput(rawBody)
+		if problem != nil {
+			return nil, problem
+		}
 	}
 	input := map[string]any{}
 	for k, v := range req {
@@ -130,15 +136,23 @@ func (p *replicatePrediction) outputURLs() []string {
 // 瞬时轮询失败（网络错/429/5xx/坏体）在预算内容错重试（对抗 review MEDIUM——180s ~90 次
 // GET 零容错会让一次抖动击杀已付费的成功生成）；仅确定性 4xx 与预算耗尽终止。
 // 返回错误 = 上游失败：调用方释放 hold、不收费。
-func replicateFinalizeImages(ctx context.Context, pollClient, dlClient *http.Client, base, credential string, raw []byte, wantB64 bool, maxImages int, now func() time.Time) ([]byte, error) {
+type predictionPoll struct {
+	allow  func(context.Context) bool
+	record func(context.Context, *http.Response)
+}
+
+func replicateFinalizeImages(ctx context.Context, pollClient, dlClient *http.Client, base, credential string, raw []byte, wantB64 bool, maxImages int, now func() time.Time, poll ...predictionPoll) ([]byte, error) {
 	var p replicatePrediction
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, fmt.Errorf("replicate: response not a prediction object")
 	}
+	ctx, cancel := context.WithTimeout(ctx, replicatePollBudget)
+	defer cancel()
 	deadline := now().Add(replicatePollBudget)
+	predictionID := p.ID
 	var lastPollErr error
 	for !p.terminal() {
-		if p.ID == "" {
+		if !mediaTaskID.MatchString(predictionID) || (p.Status != "starting" && p.Status != "processing") {
 			return nil, fmt.Errorf("replicate: non-terminal prediction without id")
 		}
 		if now().After(deadline) {
@@ -150,17 +164,28 @@ func replicateFinalizeImages(ctx context.Context, pollClient, dlClient *http.Cli
 		case <-time.After(replicatePollInterval):
 		}
 		pollReq, err := http.NewRequestWithContext(ctx, http.MethodGet,
-			strings.TrimRight(base, "/")+"/v1/predictions/"+p.ID, nil)
+			strings.TrimRight(base, "/")+"/v1/predictions/"+predictionID, nil)
 		if err != nil {
 			return nil, err
 		}
 		pollReq.Header.Set("Authorization", "Bearer "+credential)
-		resp, err := pollClient.Do(pollReq)
+		if len(poll) > 0 && !poll[0].allow(ctx) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			// A blocked lookup leaves the already-created prediction intact.
+			// Return only the validated ID, never re-enter the creation path.
+			return json.Marshal(map[string]string{"id": predictionID, "status": "processing"})
+		}
+		resp, _, err := sendOnce(pollClient, pollReq)
+		if len(poll) > 0 && resp != nil && poll[0].record != nil {
+			poll[0].record(ctx, resp)
+		}
 		if err != nil {
 			lastPollErr = err // 瞬时网络错误：预算内下一轮再试
 			continue
 		}
-		pollBody, rerr := io.ReadAll(io.LimitReader(resp.Body, maxRequestBodySize))
+		pollBody, rerr := readResponseBody(resp.Body, maxRequestBodySize)
 		_ = resp.Body.Close()
 		switch {
 		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
@@ -172,64 +197,103 @@ func replicateFinalizeImages(ctx context.Context, pollClient, dlClient *http.Cli
 			lastPollErr = fmt.Errorf("poll body read: %w", rerr)
 			continue
 		}
-		if err := json.Unmarshal(pollBody, &p); err != nil {
+		var next replicatePrediction
+		if err := json.Unmarshal(pollBody, &next); err != nil {
 			lastPollErr = fmt.Errorf("poll body not a prediction object")
 			continue
 		}
-	}
-	if p.Status != "succeeded" {
-		msg := ""
-		if p.Error != nil {
-			msg = fmt.Sprintf("%v", p.Error)
+		if next.ID != predictionID {
+			return nil, fmt.Errorf("replicate: prediction identity mismatch")
 		}
-		return nil, fmt.Errorf("replicate: prediction %s: %s", p.Status, gcpTruncate(msg, 300))
+		p = next
+	}
+	if p.Status != "succeeded" || p.Error != nil {
+		return nil, fmt.Errorf("replicate: prediction not successful")
 	}
 	urls := p.outputURLs()
 	if len(urls) == 0 {
 		return nil, fmt.Errorf("replicate: succeeded but empty output")
 	}
-	if maxImages > 0 && len(urls) > maxImages {
-		urls = urls[:maxImages] // 交付 = 计费口径（settle 也钳到 n，两边对齐）
+	if maxImages <= 0 {
+		maxImages = len(urls)
 	}
-	data := make([]map[string]any, 0, len(urls))
-	for _, u := range urls {
+	data := make([]map[string]any, 0, min(len(urls), maxImages))
+	// Bound candidate work, but cap delivery only after validation. A
+	// corrupt or unreachable entry cannot displace a later usable image.
+	const maxCandidates = 64
+	for _, u := range urls[:min(len(urls), maxCandidates)] {
+		if len(data) >= maxImages {
+			break
+		}
+		if !validMediaURL(u) {
+			continue
+		}
 		if wantB64 {
 			b64, err := replicateDownloadB64(ctx, dlClient, u)
-			if err != nil { // 已成功生成的图因单次下载抖动全盘 502 太脆：重试一次
-				b64, err = replicateDownloadB64(ctx, dlClient, u)
-			}
 			if err != nil {
-				return nil, err
+				// Never re-create the prediction, never abandon already received
+				// images. Only a failed network read may be retried, once.
+				if _, transient := err.(transientImageRead); transient && ctx.Err() == nil {
+					b64, err = replicateDownloadB64(ctx, dlClient, u)
+				}
+				if err != nil {
+					continue
+				}
 			}
 			data = append(data, map[string]any{"b64_json": b64})
 		} else {
 			data = append(data, map[string]any{"url": u})
 		}
 	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("replicate: no usable image")
+	}
 	return json.Marshal(map[string]any{"created": now().Unix(), "data": data})
 }
+
+type transientImageRead struct{ error }
 
 // replicateDownloadB64：下载产物图转 base64（response_format=b64_json 保真——replicate.delivery
 // 链接会过期，b64 语义是"给我字节"）。单图 32MB 上限；client 必须带 SSRF 守卫。
 func replicateDownloadB64(ctx context.Context, client *http.Client, imgURL string) (string, error) {
-	if !strings.HasPrefix(imgURL, "https://") && !strings.HasPrefix(imgURL, "http://") {
-		return "", fmt.Errorf("replicate: non-http output url")
+	b, err := downloadImageBytes(ctx, client, imgURL)
+	if err != nil {
+		wrapped := fmt.Errorf("replicate: %w", err)
+		if _, ok := err.(transientImageRead); ok {
+			return "", transientImageRead{wrapped}
+		}
+		return "", wrapped
+	}
+	return base64.StdEncoding.EncodeToString(b), nil
+}
+
+// downloadImageBytes accepts only decoded, size-bounded image formats.
+// Callers provide a guarded, credential-free HTTP client.
+func downloadImageBytes(ctx context.Context, client *http.Client, imgURL string) ([]byte, error) {
+	if !validMediaURL(imgURL) {
+		return nil, fmt.Errorf("non-http output url")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imgURL, nil)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("replicate: image download failed: %w", err)
+		return nil, transientImageRead{fmt.Errorf("image download failed")}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+		return nil, transientImageRead{fmt.Errorf("HTTP %d", resp.StatusCode)}
+	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("replicate: image download HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("image download HTTP %d", resp.StatusCode)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	if err != nil {
-		return "", fmt.Errorf("replicate: image download read failed: %w", err)
+	if resp.ContentLength > maxImageBytes || resp.ContentLength == 0 {
+		return nil, fmt.Errorf("invalid image length")
 	}
-	return base64.StdEncoding.EncodeToString(b), nil
+	b, err := readResponseBody(resp.Body, maxImageBytes)
+	if err != nil || resp.ContentLength > 0 && int64(len(b)) != resp.ContentLength || !validImageBytes(b, resp.Header.Get("Content-Type")) {
+		return nil, fmt.Errorf("invalid or incomplete image")
+	}
+	return b, nil
 }

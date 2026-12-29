@@ -10,9 +10,13 @@ func TestConfigLoadRolesAndRuntimeKnobs(t *testing.T) {
 	t.Setenv("LAIAI_AUTH_SECRET", "0123456789abcdef0123456789abcdef")
 
 	t.Run("default role all uses gateway pool and 600s stream limit", func(t *testing.T) {
+		t.Setenv("LAIAI_ADAPTIVE_MODE", "")
 		cfg, err := Load()
 		if err != nil {
 			t.Fatalf("Load: %v", err)
+		}
+		if cfg.AdaptiveMode != "off" {
+			t.Fatalf("unexpected adaptive work by default: %s", cfg.AdaptiveMode)
 		}
 		if cfg.Role != "all" || !cfg.ServesGateway() || !cfg.ServesAdmin() || !cfg.RunsWorker() {
 			t.Fatalf("unexpected role flags: %+v", cfg.Role)
@@ -67,4 +71,20 @@ func TestConfigLoadRolesAndRuntimeKnobs(t *testing.T) {
 			t.Fatalf("limits = %d/%d", cfg.MaxInflightRequests, cfg.ChannelMaxConcurrent)
 		}
 	})
+}
+
+func TestR06Config(t *testing.T) {
+	t.Setenv("LAIAI_DSN", "postgres://localhost/unused")
+	t.Setenv("LAIAI_AUTH_SECRET", "0123456789abcdef0123456789abcdef")
+	for _, v := range []string{"1", "0", "4"} {
+		t.Setenv("LAIAI_RELAY_MAX_DISPATCHES", v)
+		cfg, err := Load()
+		if v == "1" {
+			if err != nil || cfg.DispatchLimit != 1 {
+				t.Fatal("single dispatch switch broken")
+			}
+		} else if err == nil {
+			t.Errorf("accepted %s", v)
+		}
+	}
 }

@@ -10,64 +10,49 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/laiai/laiai-next/core/internal/idgen"
 )
 
-// Anthropic 原生入站端点（POST /anthropic/v1/messages）——让 Claude Code / Anthropic SDK
-// 把 base 指到 /anthropic 即可用本网关。
-//
-// 设计（双 agent 对抗后定，零资金红线风险）：
-//   - 复用**完全不改动**的 HandleChatCompletions（auth/定价/hold/quota/换渠道重试/capture 全套）。
-//   - ingress：Anthropic Messages 请求体 → OpenAI canonical 请求体，替换 c.Request.Body。
-//   - egress：用同步转换的 ResponseWriter 包住 c.Writer——适配器照常把 OpenAI 输出写给"客户端"，
-//     包装器在**同一 goroutine 内**实时把它转成 Anthropic 格式写给真实客户端（无 goroutine/无 io.Pipe，
-//     capture 仍内联在 HandleChatCompletions 末尾跑）。
-//   - 关键安全性质：计费只依赖上游 usage（适配器 pipe 抽取），与本包装器写什么给客户端**无关**——
-//     即便转换有 bug 也只是客户端展示问题，绝不影响入金/扣费（fund-path 一字未改）。
-//
-// 字段映射是 anthropic.go（出站 OpenAI↔Anthropic 适配器）的精确逆向，common 字段往返无损。
-//
-// 已知有损（OpenAI canonical 表达不了，或上游适配器本身会丢——非本端点 bug）：
-//   - system 块上的 cache_control：出站适配器把 system 折叠成纯字符串（anthropic.go:105-107），
-//     故系统提示的 prompt-caching 标记无法透到上游。消息级（user/assistant）text/image 的 cache_control 已保留。
-//   - stop_sequence（具体命中的停止串）：OpenAI 不回报，egress 恒为 null。
-//   - metadata / top_k / service_tier 等 Anthropic 专属字段：ingress 丢弃（管道不读）。
-// 以上均不影响计费（计费只认上游 usage），仅是 Anthropic 专属语义的取舍。
-
-// HandleAnthropicMessages 处理 /anthropic/v1/messages。
+// Native Messages preserve the ordered input. The legacy writer continues
+// to handle pre-dispatch errors and compatible Chat-only destinations.
 func (r *Relay) HandleAnthropicMessages(c *gin.Context) {
-	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
-	if err != nil {
-		anthropicErr(c, http.StatusBadRequest, "invalid_request_error", "cannot read request body")
-		return
-	}
-	openaiBody, stream, cerr := anthropicToOpenAIRequest(raw)
-	if cerr != nil {
-		anthropicErr(c, http.StatusBadRequest, "invalid_request_error", cerr.Error())
-		return
-	}
-	// 替换请求体为 OpenAI canonical，供未改动的 HandleChatCompletions 读取。
-	c.Request.Body = io.NopCloser(bytes.NewReader(openaiBody))
-	c.Request.ContentLength = int64(len(openaiBody))
-	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set(ingressProtocolKey, "anthropic")
+	v := &vendorIngress{family: "anthropic"}
+	r.handleProtocol(c, &protocolEnvelope{vendor: v, decode: v.prepare, sensitive: true})
+}
 
-	// 鉴权头桥接（丝滑度批 A）：原生 Anthropic 客户端（Claude Code / Anthropic SDK 默认
-	// ANTHROPIC_API_KEY）走 x-api-key 头，而下游 HandleChatCompletions 只认 Authorization: Bearer。
-	// 无 Authorization 时用 x-api-key 补上——否则"把 Anthropic 客户端 base 指过来即用"对最常见
-	// 用法直接 401。ANTHROPIC_AUTH_TOKEN（Bearer）用户不受影响（Authorization 已在则不覆盖）。
-	if c.GetHeader("Authorization") == "" {
-		if k := strings.TrimSpace(c.GetHeader("x-api-key")); k != "" {
-			c.Request.Header.Set("Authorization", "Bearer "+k)
+func (v *vendorIngress) decodeMessages(c *gin.Context, _ []byte) ([]byte, func()) {
+	if !v.inspectMessages(c, false) {
+		protocolIngressError(c, 400, "invalid Messages body, version or beta")
+		return nil, nil
+	}
+	var body []byte
+	var err error
+	if v.requireNative != "" {
+		// Governance still needs model, limits, stream and input estimates.
+		// Do not require a Chat representation for an exclusively native request.
+		admission := map[string]any{}
+		for _, k := range []string{"model", "max_tokens", "stream", "thinking", "messages", "system", "tools"} {
+			if value, ok := v.input[k]; ok {
+				admission[k] = value
+			}
+		}
+		body, err = json.Marshal(admission)
+	} else {
+		body, _, err = projectMessagesRequest(v.input)
+	}
+	if err != nil {
+		anthropicErr(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, nil
+	}
+	orig := c.Writer
+	aw := &anthropicWriter{ResponseWriter: orig, stream: v.stream}
+	c.Writer = aw
+	return body, func() {
+		c.Writer = orig
+		if c.Request.Context().Err() == nil {
+			aw.finalize()
 		}
 	}
-
-	orig := c.Writer
-	aw := &anthropicWriter{ResponseWriter: orig, stream: stream}
-	c.Writer = aw
-	c.Set(ingressProtocolKey, "anthropic") // 请求日志真实入站方言（排障闭环 0045）
-	r.HandleChatCompletions(c)
-	c.Writer = orig
-	aw.finalize()
 }
 
 // anthropicErr 写 Anthropic 形态错误包络（type/error.type/message）。
@@ -102,10 +87,14 @@ func anthropicErrTypeFor(status int) string {
 // anthropicToOpenAIRequest 把 Anthropic Messages 请求转成 OpenAI chat 请求体。返回 (openaiBody, stream, err)。
 // 精确逆向 anthropic.go buildRequest / anthropicContent / tool_choice 映射。
 func anthropicToOpenAIRequest(raw []byte) ([]byte, bool, error) {
-	var in map[string]any
-	if err := json.Unmarshal(raw, &in); err != nil {
+	in, ok := strictObject(raw)
+	if !ok {
 		return nil, false, fmt.Errorf("invalid json")
 	}
+	return projectMessagesRequest(in)
+}
+
+func projectMessagesRequest(in map[string]any) ([]byte, bool, error) {
 	out := map[string]any{}
 	model, _ := in["model"].(string)
 	if model == "" {
@@ -178,8 +167,10 @@ func anthropicToOpenAIRequest(raw []byte) ([]byte, bool, error) {
 				continue
 			}
 			fn := map[string]any{"name": t["name"], "parameters": t["input_schema"]}
-			if d, ok := t["description"]; ok {
-				fn["description"] = d
+			for _, field := range []string{"description", "strict"} {
+				if value, ok := t[field]; ok {
+					fn[field] = value
+				}
 			}
 			ots = append(ots, map[string]any{"type": "function", "function": fn})
 		}
@@ -189,6 +180,9 @@ func anthropicToOpenAIRequest(raw []byte) ([]byte, bool, error) {
 	}
 	// tool_choice：{type:auto|any|tool,name} → "auto"|"required"|{type:function,function:{name}}（逆 :131-145）。
 	if tc, ok := in["tool_choice"].(map[string]any); ok {
+		if disabled, ok := tc["disable_parallel_tool_use"].(bool); ok {
+			out["parallel_tool_calls"] = !disabled
+		}
 		switch tc["type"] {
 		case "auto":
 			out["tool_choice"] = "auto"
@@ -284,11 +278,7 @@ func anthropicAssistantToOpenAI(blocks []any) []map[string]any {
 				hasImage = true
 			}
 		case "tool_use":
-			input := b["input"]
-			if input == nil {
-				input = map[string]any{}
-			}
-			args, _ := json.Marshal(input)
+			args, _ := json.Marshal(b["input"])
 			toolCalls = append(toolCalls, map[string]any{
 				"id": b["id"], "type": "function",
 				"function": map[string]any{"name": b["name"], "arguments": string(args)},
@@ -297,7 +287,7 @@ func anthropicAssistantToOpenAI(blocks []any) []map[string]any {
 	}
 	msg := map[string]any{"role": "assistant"}
 	switch {
-	case hasImage || forceParts:
+	case hasImage || forceParts || len(textParts) > 1:
 		msg["content"] = contentParts
 	case len(textParts) > 0:
 		msg["content"] = strings.Join(textParts, "")
@@ -415,7 +405,7 @@ func flattenToolResultContent(content any) any {
 				}
 			}
 		}
-		if hasImage {
+		if hasImage || len(parts) > 1 {
 			return parts
 		}
 		return strings.Join(text, "")
@@ -445,14 +435,15 @@ func toInt(v any) (int, bool) {
 // anthropicWriter 包住真实 gin.ResponseWriter，把适配器写出的 OpenAI 响应实时转成 Anthropic 格式。
 // 嵌入原 writer：Header/Hijack/CloseNotify/Pusher 等直接透传；只覆写 body 写入与状态相关方法。
 type anthropicWriter struct {
+	finalized          bool
 	gin.ResponseWriter // orig
 	stream             bool
 	status             int
 	body               bytes.Buffer // error / 非流模式累积 OpenAI body
 	// SSE 模式：
-	sseStarted bool         // 已向 orig 写过 SSE 头
-	pending    bytes.Buffer // 未处理完的 OpenAI SSE 字节
-	st         anthropicSSE // SSE 状态机
+	done    bool         // 上游 Chat 结束标志，真正的消息终态在 finalize 时发送
+	pending bytes.Buffer // 未处理完的 OpenAI SSE 字节
+	st      anthropicSSE // SSE 状态机
 }
 
 func (w *anthropicWriter) Status() int {
@@ -461,7 +452,7 @@ func (w *anthropicWriter) Status() int {
 	}
 	return w.status
 }
-func (w *anthropicWriter) Written() bool                     { return w.sseStarted }
+func (w *anthropicWriter) Written() bool                     { return w.ResponseWriter.Written() }
 func (w *anthropicWriter) Size() int                         { return w.body.Len() }
 func (w *anthropicWriter) WriteHeader(code int)              { w.status = code }
 func (w *anthropicWriter) WriteHeaderNow()                   {}
@@ -471,7 +462,9 @@ func (w *anthropicWriter) WriteString(s string) (int, error) { return w.ingest([
 func (w *anthropicWriter) Flush() {
 	if w.isStreamSuccess() {
 		w.pumpSSE()
-		w.ResponseWriter.Flush()
+		if w.st.started {
+			w.ResponseWriter.Flush()
+		}
 	}
 }
 
@@ -485,7 +478,9 @@ func (w *anthropicWriter) ingest(b []byte) (int, error) {
 		return w.body.Write(b) // 错误：缓冲，finalize 转 Anthropic error 包络
 	}
 	if w.isStreamSuccess() {
-		w.startSSE()
+		if w.st.failed {
+			return len(b), nil
+		}
 		n, _ := w.pending.Write(b)
 		w.pumpSSE()
 		return n, nil
@@ -493,38 +488,38 @@ func (w *anthropicWriter) ingest(b []byte) (int, error) {
 	return w.body.Write(b) // 非流成功：缓冲，finalize 转 Anthropic Messages JSON
 }
 
-// startSSE：首次流式写入前，把状态码+头（适配器已设 text/event-stream + X-Request-Id 到 orig.Header）刷给 orig。
-func (w *anthropicWriter) startSSE() {
-	if w.sseStarted {
-		return
-	}
-	w.sseStarted = true
-	w.ResponseWriter.WriteHeader(http.StatusOK)
-}
-
-// pumpSSE：从 pending 提取完整行，逐个 OpenAI chunk 转 Anthropic 事件写给 orig；留尾部不完整行。
+// The Chat adapter emits canonical data lines. Keep the terminal private
+// until the adapter itself has finished without a projection error.
 func (w *anthropicWriter) pumpSSE() {
-	for {
+	for !w.st.failed {
 		line, err := w.pending.ReadString('\n')
-		if err != nil { // 没有完整行了：把读出的残片塞回
-			w.pending.Reset()
+		if err != nil {
+			if len(line) > sseMaxEventBytes {
+				w.st.failed = true
+				return
+			}
 			w.pending.WriteString(line)
 			return
 		}
-		data, ok := strings.CutPrefix(strings.TrimRight(line, "\r\n"), "data: ")
+		data, ok := strings.CutPrefix(strings.TrimSpace(line), "data:")
+		data = strings.TrimSpace(data)
 		if !ok || data == "" {
-			continue // event:/空行/非 data 行忽略
+			continue
+		}
+		if w.done {
+			w.st.failed = true
+			return
 		}
 		if data == "[DONE]" {
-			w.st.finishStream(w.ResponseWriter)
+			w.done = true
 			continue
 		}
-		// 适配器在流截断时注入 OpenAI error 帧（emitStreamError: {"error":{...,"type":"upstream_error"}}) + [DONE]。
-		// 必须转成 Anthropic error 事件并**标记 stopped 禁止**后续 [DONE] 伪造干净 message_stop——
-		// 截断绝不能被掩盖成成功响应（对抗评审 HIGH）。
 		if msg, ok := openaiErrorFrame(data); ok {
-			w.st.emitError(w.ResponseWriter, msg)
-			continue
+			w.st.failed = true
+			if w.ResponseWriter.Written() {
+				w.st.emitError(w.ResponseWriter, msg)
+			}
+			return
 		}
 		w.st.handleChunk(w.ResponseWriter, data)
 	}
@@ -548,16 +543,28 @@ func openaiErrorFrame(data string) (string, bool) {
 
 // finalize：HandleChatCompletions 返回后收尾。
 func (w *anthropicWriter) finalize() {
+	if w.finalized {
+		return
+	}
+	w.finalized = true
 	switch {
 	case w.Status() >= 400:
 		w.writeErrorEnvelope()
 	case w.stream:
-		w.startSSE() // 兜底：流式但一字未写（理论不至）
 		w.pumpSSE()
-		if !w.st.stopped { // 流被截断（无 [DONE]）：补 Anthropic error 事件，绝不伪造干净 message_stop
-			writeSSE(w.ResponseWriter, "error", gin.H{"type": "error",
-				"error": gin.H{"type": "api_error", "message": "upstream stream ended abnormally"}})
-			w.ResponseWriter.Flush()
+		if !w.done || w.pending.Len() != 0 {
+			w.st.failed = true
+		}
+		if !w.st.failed {
+			w.st.finishStream(w.ResponseWriter)
+		}
+		if w.st.failed && !w.st.stopped {
+			if w.ResponseWriter.Written() {
+				w.st.emitError(w.ResponseWriter, "upstream stream ended abnormally")
+			} else {
+				w.status = http.StatusBadGateway
+				w.writeErrorEnvelope()
+			}
 		}
 	default:
 		w.writeNonStreamJSON()
@@ -588,10 +595,13 @@ func (w *anthropicWriter) writeErrorEnvelope() {
 
 // writeNonStreamJSON：把缓冲的 OpenAI chat-completion JSON 转成 Anthropic Messages JSON 写给 orig。
 func (w *anthropicWriter) writeNonStreamJSON() {
-	out, ok := openaiRespToAnthropic(w.body.Bytes())
+	out, ok := w.st.projectJSON(w.body.Bytes())
 	h := w.ResponseWriter.Header()
 	h.Set("Content-Type", "application/json")
 	if !ok { // 解析失败：不向 Anthropic 客户端泄露 OpenAI JSON，回 Anthropic api_error
+		w.st.failed = true
+		w.st.modelBytes = 0
+		w.status = http.StatusBadGateway
 		errBody, _ := json.Marshal(gin.H{"type": "error",
 			"error": gin.H{"type": "api_error", "message": "upstream returned an unparseable response"}})
 		h.Set("Content-Length", strconv.Itoa(len(errBody)))
@@ -603,91 +613,6 @@ func (w *anthropicWriter) writeNonStreamJSON() {
 	h.Set("Content-Length", strconv.Itoa(len(out)))
 	w.ResponseWriter.WriteHeader(http.StatusOK)
 	_, _ = w.ResponseWriter.Write(out)
-}
-
-// openaiRespToAnthropic：OpenAI chat-completion → Anthropic Messages 响应 JSON（逆 anthropic.go pipeJSON）。
-func openaiRespToAnthropic(raw []byte) ([]byte, bool) {
-	var resp struct {
-		ID      string `json:"id"`
-		Model   string `json:"model"`
-		Choices []struct {
-			Message struct {
-				Content           string   `json:"content"`
-				ReasoningContent  string   `json:"reasoning_content"`   // 思考内容（批 A 保真闭环）
-				ThinkingSignature string   `json:"_thinking_signature"` // Anthropic 原生 thinking signature
-				RedactedThinking  []string `json:"_redacted_thinking"`  // Anthropic 原生 redacted_thinking
-				ToolCalls         []struct {
-					ID       string `json:"id"`
-					Function struct {
-						Name      string `json:"name"`
-						Arguments string `json:"arguments"`
-					} `json:"function"`
-				} `json:"tool_calls"`
-			} `json:"message"`
-			FinishReason string `json:"finish_reason"`
-		} `json:"choices"`
-		Usage struct {
-			PromptTokens        int64 `json:"prompt_tokens"`
-			CompletionTokens    int64 `json:"completion_tokens"`
-			PromptTokensDetails struct {
-				CachedTokens int64 `json:"cached_tokens"`
-			} `json:"prompt_tokens_details"`
-			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"` // adapter 扩展键（写缓存拆回）
-		} `json:"usage"`
-	}
-	if json.Unmarshal(raw, &resp) != nil || len(resp.Choices) == 0 {
-		return nil, false
-	}
-	ch := resp.Choices[0]
-	var content []any
-	// 思考内容还原（批 A 保真闭环）：当上游携带 Anthropic 原生 signature 时以 thinking 块无损透传；
-	// 其余 OpenAI/DeepSeek 形态无 signature 时按可见 text 块前置（保持批 A 前可见性与多轮兼容）。
-	if ch.Message.ReasoningContent != "" {
-		if ch.Message.ThinkingSignature != "" {
-			content = append(content, map[string]any{
-				"type":      "thinking",
-				"thinking":  ch.Message.ReasoningContent,
-				"signature": ch.Message.ThinkingSignature,
-			})
-		} else {
-			content = append(content, map[string]any{"type": "text", "text": ch.Message.ReasoningContent})
-		}
-	}
-	for _, rd := range ch.Message.RedactedThinking {
-		if rd != "" {
-			content = append(content, map[string]any{"type": "redacted_thinking", "data": rd})
-		}
-	}
-	if ch.Message.Content != "" {
-		content = append(content, map[string]any{"type": "text", "text": ch.Message.Content})
-	}
-	for _, tc := range ch.Message.ToolCalls {
-		var input any = map[string]any{}
-		if tc.Function.Arguments != "" {
-			if json.Unmarshal([]byte(tc.Function.Arguments), &input) != nil {
-				input = map[string]any{}
-			}
-		}
-		content = append(content, map[string]any{"type": "tool_use", "id": tc.ID, "name": tc.Function.Name, "input": input})
-	}
-	if content == nil {
-		content = []any{}
-	}
-	cached, cacheWrite := resp.Usage.PromptTokensDetails.CachedTokens, resp.Usage.CacheCreationInputTokens
-	inputTokens := resp.Usage.PromptTokens - cached - cacheWrite // Anthropic input_tokens=非缓存部分（逆 promptTotal）
-	if inputTokens < 0 {
-		inputTokens = 0
-	}
-	out := map[string]any{
-		"id": resp.ID, "type": "message", "role": "assistant", "model": resp.Model,
-		"content": content, "stop_reason": invStopReason(ch.FinishReason), "stop_sequence": nil,
-		"usage": map[string]any{
-			"input_tokens": inputTokens, "output_tokens": resp.Usage.CompletionTokens,
-			"cache_read_input_tokens": cached, "cache_creation_input_tokens": cacheWrite,
-		},
-	}
-	b, err := json.Marshal(out)
-	return b, err == nil
 }
 
 // invStopReason：OpenAI finish_reason → Anthropic stop_reason（逆 anthropic.go mapStopReason）。
@@ -707,22 +632,9 @@ func invStopReason(r string) string {
 // ════════════════════════ EGRESS SSE 状态机：OpenAI chunk 流 → Anthropic 事件流 ════════════════════════
 
 type anthropicSSE struct {
-	started    bool
-	id         string
-	model      string
-	thinkMode  bool
-	thinkOpen  bool
-	thinkIndex int
-	textOpen   bool
-	textIndex  int
-	toolBlock  map[int]int // OpenAI tool index → Anthropic content-block index
-	nextIndex  int
-	inTok      int64
-	cachedTok  int64
-	cacheWrTok int64 // 写缓存（adapter 扩展键 cache_creation_input_tokens 拆回）
-	outTok     int64
-	finish     string
-	stopped    bool
+	messagesBridge
+	started, stopped, textOpen bool
+	nextIndex                  int
 }
 
 type sseFlusher interface {
@@ -730,262 +642,112 @@ type sseFlusher interface {
 	Flush()
 }
 
-// handleChunk：处理一个 OpenAI chunk（data 行的 JSON），按需 emit Anthropic 事件。
 func (s *anthropicSSE) handleChunk(w sseFlusher, data string) {
-	if s.stopped {
+	if s.failed || s.stopped {
 		return
 	}
-	var ck struct {
-		ID      string `json:"id"`
-		Model   string `json:"model"`
-		Choices []struct {
-			Delta struct {
-				Content           string `json:"content"`
-				ReasoningContent  string `json:"reasoning_content"`   // 思考增量（批 A 保真闭环）
-				ThinkingStart     bool   `json:"_thinking_start"`     // 上游 Anthropic thinking 块起始标记
-				ThinkingSignature string `json:"_thinking_signature"` // 上游 Anthropic signature_delta
-				RedactedThinking  string `json:"_redacted_thinking"`  // 上游 Anthropic redacted_thinking 密文
-				ToolCalls         []struct {
-					Index    int    `json:"index"`
-					ID       string `json:"id"`
-					Function struct {
-						Name      string `json:"name"`
-						Arguments string `json:"arguments"`
-					} `json:"function"`
-				} `json:"tool_calls"`
-			} `json:"delta"`
-			FinishReason string `json:"finish_reason"`
-		} `json:"choices"`
-		Usage *struct {
-			PromptTokens        int64 `json:"prompt_tokens"`
-			CompletionTokens    int64 `json:"completion_tokens"`
-			PromptTokensDetails struct {
-				CachedTokens int64 `json:"cached_tokens"`
-			} `json:"prompt_tokens_details"`
-			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"` // adapter 扩展键
-		} `json:"usage"`
-	}
-	if json.Unmarshal([]byte(data), &ck) != nil {
+	blocks, err := s.consume([]byte(data), true)
+	if err != nil {
+		s.failed = true
 		return
 	}
-	if ck.ID != "" {
-		s.id = ck.ID
-	}
-	if ck.Model != "" {
-		s.model = ck.Model
-	}
-	if !s.started {
+	for _, block := range blocks {
 		s.start(w)
-	}
-	if ck.Usage != nil {
-		if ck.Usage.PromptTokens > 0 {
-			s.inTok = ck.Usage.PromptTokens
-		}
-		if ck.Usage.CompletionTokens > 0 {
-			s.outTok = ck.Usage.CompletionTokens
-		}
-		if ck.Usage.PromptTokensDetails.CachedTokens > 0 {
-			s.cachedTok = ck.Usage.PromptTokensDetails.CachedTokens
-		}
-		if ck.Usage.CacheCreationInputTokens > 0 {
-			s.cacheWrTok = ck.Usage.CacheCreationInputTokens
-		}
-	}
-	for _, choice := range ck.Choices {
-		if choice.Delta.ThinkingStart {
-			s.thinkMode = true
-		}
-		// 思考增量还原：若上游确认为 Anthropic thinking 块则保真为 thinking_delta/signature_delta，
-		// 否则作为可见 text_delta 流出以维持非 Anthropic 上游的可见性兼容。
-		if choice.Delta.ReasoningContent != "" {
-			if s.thinkMode {
-				if !s.thinkOpen {
-					if s.textOpen {
-						s.closeBlock(w, s.textIndex)
-						s.textOpen = false
-					}
-					s.openThinking(w)
-				}
-				writeSSE(w, "content_block_delta", map[string]any{
-					"type": "content_block_delta", "index": s.thinkIndex,
-					"delta": map[string]any{"type": "thinking_delta", "thinking": choice.Delta.ReasoningContent},
-				})
-			} else {
-				if !s.textOpen {
-					s.openText(w)
-				}
-				writeSSE(w, "content_block_delta", map[string]any{
-					"type": "content_block_delta", "index": s.textIndex,
-					"delta": map[string]any{"type": "text_delta", "text": choice.Delta.ReasoningContent},
-				})
-			}
-		}
-		if choice.Delta.ThinkingSignature != "" {
-			if !s.thinkOpen {
-				if s.textOpen {
-					s.closeBlock(w, s.textIndex)
-					s.textOpen = false
-				}
-				s.openThinking(w)
-			}
-			writeSSE(w, "content_block_delta", map[string]any{
-				"type": "content_block_delta", "index": s.thinkIndex,
-				"delta": map[string]any{"type": "signature_delta", "signature": choice.Delta.ThinkingSignature},
-			})
-		}
-		if choice.Delta.RedactedThinking != "" {
-			if s.thinkOpen {
-				s.closeBlock(w, s.thinkIndex)
-				s.thinkOpen = false
-			}
-			if s.textOpen {
-				s.closeBlock(w, s.textIndex)
-				s.textOpen = false
-			}
-			bi := s.nextIndex
-			s.nextIndex++
-			writeSSE(w, "content_block_start", map[string]any{
-				"type": "content_block_start", "index": bi,
-				"content_block": map[string]any{"type": "redacted_thinking", "data": choice.Delta.RedactedThinking},
-			})
-			s.closeBlock(w, bi)
-		}
-		// 文本增量
-		if choice.Delta.Content != "" {
-			if s.thinkOpen {
-				s.closeBlock(w, s.thinkIndex)
-				s.thinkOpen = false
-			}
+		s.modelBytes += messageBlockBytes(block)
+		switch block["type"] {
+		case "text":
 			if !s.textOpen {
-				s.openText(w)
+				s.openBlock(w, gin.H{"type": "text", "text": ""})
+				s.textOpen = true
 			}
-			writeSSE(w, "content_block_delta", map[string]any{
-				"type": "content_block_delta", "index": s.textIndex,
-				"delta": map[string]any{"type": "text_delta", "text": choice.Delta.Content},
-			})
-		}
-		// 工具调用增量
-		for _, tc := range choice.Delta.ToolCalls {
-			bi, exists := s.toolBlock[tc.Index]
-			if !exists { // 首次见此工具：开 tool_use 块
-				if s.thinkOpen {
-					s.closeBlock(w, s.thinkIndex)
-					s.thinkOpen = false
-				}
-				if s.textOpen { // 先闭文本块（Anthropic 块需严格闭合）
-					s.closeBlock(w, s.textIndex)
-					s.textOpen = false
-				}
-				bi = s.nextIndex
-				s.nextIndex++
-				s.toolBlock[tc.Index] = bi
-				writeSSE(w, "content_block_start", map[string]any{
-					"type": "content_block_start", "index": bi,
-					"content_block": map[string]any{"type": "tool_use", "id": tc.ID, "name": tc.Function.Name, "input": map[string]any{}},
-				})
-			}
-			if tc.Function.Arguments != "" {
-				writeSSE(w, "content_block_delta", map[string]any{
-					"type": "content_block_delta", "index": bi,
-					"delta": map[string]any{"type": "input_json_delta", "partial_json": tc.Function.Arguments},
-				})
-			}
-		}
-		if choice.FinishReason != "" {
-			s.finish = choice.FinishReason
+			s.delta(w, gin.H{"type": "text_delta", "text": block["text"]})
+		case "thinking":
+			s.closeText(w)
+			s.openBlock(w, gin.H{"type": "thinking", "thinking": ""})
+			s.delta(w, gin.H{"type": "thinking_delta", "thinking": block["thinking"]})
+			s.delta(w, gin.H{"type": "signature_delta", "signature": block["signature"]})
+			s.closeBlock(w)
+		case "redacted_thinking":
+			s.closeText(w)
+			s.openBlock(w, block)
+			s.closeBlock(w)
 		}
 	}
-	w.Flush()
+	if len(blocks) > 0 {
+		w.Flush()
+	}
 }
 
 func (s *anthropicSSE) start(w sseFlusher) {
-	s.started = true
-	s.toolBlock = map[int]int{}
-	if s.id == "" {
-		s.id = "msg_" + idgen.NewULID()
+	if s.started {
+		return
 	}
-	writeSSE(w, "message_start", map[string]any{
+	s.started = true
+	writeSSE(w, "message_start", gin.H{
 		"type": "message_start",
-		"message": map[string]any{
-			"id": s.id, "type": "message", "role": "assistant", "model": s.model,
+		"message": gin.H{
+			"id": s.identity(), "type": "message", "role": "assistant", "model": s.model,
 			"content": []any{}, "stop_reason": nil, "stop_sequence": nil,
-			// OpenAI 仅末帧给 usage；input 先占位 0，message_delta 里据末帧 usage 校正。
-			"usage": map[string]any{"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+			"usage": s.report.fields(),
 		},
 	})
 }
 
-func (s *anthropicSSE) openThinking(w sseFlusher) {
-	s.thinkOpen = true
-	s.thinkIndex = s.nextIndex
+func (s *anthropicSSE) openBlock(w sseFlusher, block gin.H) {
+	writeSSE(w, "content_block_start", gin.H{"type": "content_block_start", "index": s.nextIndex, "content_block": block})
+}
+
+func (s *anthropicSSE) delta(w sseFlusher, delta gin.H) {
+	writeSSE(w, "content_block_delta", gin.H{"type": "content_block_delta", "index": s.nextIndex, "delta": delta})
+}
+
+func (s *anthropicSSE) closeBlock(w sseFlusher) {
+	writeSSE(w, "content_block_stop", gin.H{"type": "content_block_stop", "index": s.nextIndex})
 	s.nextIndex++
-	writeSSE(w, "content_block_start", map[string]any{
-		"type": "content_block_start", "index": s.thinkIndex,
-		"content_block": map[string]any{"type": "thinking", "thinking": ""},
-	})
 }
-
-func (s *anthropicSSE) openText(w sseFlusher) {
-	s.textOpen = true
-	s.textIndex = s.nextIndex
-	s.nextIndex++
-	writeSSE(w, "content_block_start", map[string]any{
-		"type": "content_block_start", "index": s.textIndex,
-		"content_block": map[string]any{"type": "text", "text": ""},
-	})
-}
-
-func (s *anthropicSSE) closeBlock(w sseFlusher, index int) {
-	writeSSE(w, "content_block_stop", map[string]any{"type": "content_block_stop", "index": index})
-}
-
-// finishStream：收到 [DONE] → 闭合所有开块 + message_delta（stop_reason+usage）+ message_stop。
-func (s *anthropicSSE) finishStream(w sseFlusher) {
-	if s.stopped {
-		return
-	}
-	if !s.started {
-		s.start(w) // 空流兜底
-	}
-	if s.thinkOpen {
-		s.closeBlock(w, s.thinkIndex)
-		s.thinkOpen = false
-	}
+func (s *anthropicSSE) closeText(w sseFlusher) {
 	if s.textOpen {
-		s.closeBlock(w, s.textIndex)
+		s.closeBlock(w)
 		s.textOpen = false
 	}
-	for _, bi := range s.toolBlock {
-		s.closeBlock(w, bi)
+}
+
+func (s *anthropicSSE) finishStream(w sseFlusher) {
+	if s.stopped || s.failed {
+		return
 	}
-	s.toolBlock = map[int]int{}
-	inputTokens := s.inTok - s.cachedTok - s.cacheWrTok
-	if inputTokens < 0 {
-		inputTokens = 0
+	tools, err := s.complete()
+	if err != nil {
+		s.failed = true
+		return
 	}
-	writeSSE(w, "message_delta", map[string]any{
-		"type":  "message_delta",
-		"delta": map[string]any{"stop_reason": invStopReason(s.finish), "stop_sequence": nil},
-		"usage": map[string]any{"input_tokens": inputTokens, "output_tokens": s.outTok,
-			"cache_read_input_tokens": s.cachedTok, "cache_creation_input_tokens": s.cacheWrTok},
+	s.start(w)
+	s.closeText(w)
+	for i, tool := range tools {
+		tool["input"] = gin.H{}
+		s.openBlock(w, tool)
+		call := s.calls[i]
+		s.delta(w, gin.H{"type": "input_json_delta", "partial_json": string(call.args)})
+		s.modelBytes += len(call.args) + len(call.name)
+		s.closeBlock(w)
+	}
+	writeSSE(w, "message_delta", gin.H{
+		"type": "message_delta", "delta": gin.H{"stop_reason": invStopReason(s.finish), "stop_sequence": nil},
+		"usage": s.report.fields(),
 	})
-	writeSSE(w, "message_stop", map[string]any{"type": "message_stop"})
+	writeSSE(w, "message_stop", gin.H{"type": "message_stop"})
 	w.Flush()
 	s.stopped = true
 }
 
-// emitError：流中途上游错误 → 发 Anthropic error 事件，标记 stopped（禁止再发 message_stop/重复 error）。
 func (s *anthropicSSE) emitError(w sseFlusher, msg string) {
 	if s.stopped {
 		return
 	}
-	if !s.started { // 还没发过 message_start 也要先起头，客户端才认这是一个消息流
-		s.start(w)
-	}
-	writeSSE(w, "error", map[string]any{"type": "error",
-		"error": map[string]any{"type": "api_error", "message": msg}})
+	writeSSE(w, "error", gin.H{"type": "error", "error": gin.H{"type": "api_error", "message": msg}})
 	w.Flush()
 	s.stopped = true
+	s.failed = true
 }
 
 // writeSSE：写一条 Anthropic SSE 事件（event: 行 + data: 行）。

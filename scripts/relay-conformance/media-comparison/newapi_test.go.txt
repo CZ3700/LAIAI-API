@@ -1,0 +1,156 @@
+// Mount only in a test build of rc.53/router. Use the embedded Sora plugin,
+// native host protocols, token middleware, SQL models and real poll pass.
+package router
+
+import (
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/controller"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/model"
+	_ "github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/relay"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
+	"github.com/QuantumNous/new-api/service"
+	_ "github.com/QuantumNous/new-api/setting/performance_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/bytedance/gopkg/util/gopool"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+)
+
+func TestG2MediaComparison(t *testing.T) {
+	f := newMediaFixture(t)
+	t.Setenv("SQL_DSN", f.dsn)
+	t.Setenv("REDIS_CONN_STRING", "unix://"+f.redis)
+	common.InitEnv()
+	ratio_setting.InitRatioSettings()
+	service.InitHttpClient()
+	require.NoError(t, model.InitDB())
+	model.InitOptionMap()
+	require.NoError(t, model.InitLogDB())
+	defer model.CloseDB()
+	require.NoError(t, common.InitRedisClient())
+	require.True(t, common.RedisEnabled)
+	defer common.RDB.Close()
+	require.NoError(t, i18n.Init())
+	i18n.SetUserLangLoader(model.GetUserLanguage)
+	sql, err := model.DB.DB()
+	require.NoError(t, err)
+	keys := []string{relayTestToken, relayTestToken + "peer"}
+	var owner, ownerToken int
+	for i, name := range []string{"g2media", "g2mediapeer"} {
+		user := &model.User{Username: name, AffCode: name, Group: "default", Status: common.UserStatusEnabled, Quota: 1000000000}
+		require.NoError(t, model.DB.Create(user).Error)
+		token := &model.Token{Key: keys[i], UserId: user.Id, Group: "default", Status: common.TokenStatusEnabled,
+			ExpiredTime: -1, RemainQuota: 1000000000}
+		require.NoError(t, model.DB.Create(token).Error)
+		if i == 0 {
+			owner, ownerToken = user.Id, token.Id
+		}
+	}
+	// One route per model. The built-in Sora plugin declares both the
+	// OpenAI channel (1) and the dedicated Sora channel (55).
+	videoType, videoDriver := constant.ChannelTypeOpenAI, "openai"
+	if f.profile == "configured" {
+		videoType, videoDriver = constant.ChannelTypeSora, "sora"
+	}
+	plugin := "sora"
+	if f.plugin != "" {
+		plugin, videoType, videoDriver = f.plugin, f.video.Code, f.plugin
+	}
+	var channel int
+	for _, ch := range []struct {
+		name, models string
+		kind         int
+	}{
+		{"openai", "gpt-image-1,tts-1,whisper-1", constant.ChannelTypeOpenAI}, {plugin, f.video.Model, videoType},
+	} {
+		base := f.origin
+		if f.profile == "replicate" && ch.name == "openai" {
+			ch.kind, ch.name, ch.models = constant.ChannelTypeReplicate, "replicate", mediaReplicate
+		}
+		row := &model.Channel{Type: ch.kind, Name: ch.name, Group: "default", Models: ch.models,
+			Status: common.ChannelStatusEnabled, Key: mediaSynthetic, BaseURL: &base}
+		require.NoError(t, row.Insert())
+		if ch.name == plugin {
+			channel = row.Id
+		}
+	}
+	common.MemoryCacheEnabled = true // rc.53 main enables this whenever Redis is present.
+	model.InitChannelCache()
+	model.GetPricing()
+	require.NoError(t, controller.SyncTaskPluginsOnceContext(t.Context()))
+	service.GetTaskAdaptorFunc = func(platform constant.TaskPlatform) service.TaskPollingAdaptor {
+		a := relay.GetTaskAdaptor(platform)
+		if a == nil {
+			return nil
+		}
+		return a
+	}
+	service.ReportTaskFunc = requestplugin.ReportTask
+	common.StartSystemMonitor()
+	monitor := common.GetPerformanceMonitorConfig()
+	require.True(t, monitor.Enabled)
+	require.Eventually(t, func() bool {
+		return !common.GetSystemStatus().SampledAt.IsZero()
+	}, 15*time.Second, 50*time.Millisecond)
+	gin.SetMode(gin.ReleaseMode)
+	engine := gin.New()
+	require.NoError(t, middleware.ConfigureTrustedProxies(engine))
+	engine.Use(middleware.PanicRecover(), middleware.RequestId(), middleware.Version(), middleware.I18n())
+	middleware.SetUpLogger(engine)
+	SetRelayRouter(engine)
+	SetTaskPluginProtocolRouter(engine)
+	SetVideoRouter(engine)
+	SetTaskRouter(engine)
+	engine.NoRoute(SetPluginRouter(engine))
+	require.NotNil(t, relay.GetTaskAdaptor(constant.TaskPlatform(plugin)))
+	f.observe(service.GetHttpClient())
+	settings := mediaEntry{"profile": f.profile, "workflow": 0, "driver": plugin, "channel_type": videoDriver,
+		"max_sends": 1 + common.RetryTimes, "redis": common.RedisEnabled, "monitor": monitor.Enabled,
+		"disk_limit": monitor.DiskThreshold, "disk_pct": common.GetSystemStatus().DiskUsage}
+	if f.plugin != "" {
+		settings["model"], settings["code"] = f.video.Model, videoType
+	}
+	if f.profile == "replicate" {
+		settings["model"], settings["channel_type"], settings["driver"], settings["code"] = mediaReplicate, "replicate", "replicate", constant.ChannelTypeReplicate
+	}
+	f.run(engine, common.RequestIdKey, keys, settings,
+		func() { service.RunTaskPollingOnce(t.Context(), nil) },
+		func() []mediaEntry {
+			return f.tasks(sql, `SELECT task_id,coalesce(private_data->>'upstream_task_id',''),status,'',
+				(user_id=$1 AND coalesce(private_data->>'token_id','0')::bigint=$3),
+					(channel_id=$2 AND properties->>'origin_model_name'=$4),
+				0,NULL::int,NULL::int,NULL::bigint FROM tasks ORDER BY id`, owner, channel, ownerToken, f.video.Model)
+		},
+		func() bool { return common.CheckSystemOverload(common.GetSystemStatus(), monitor, time.Now()) != nil },
+		func() mediaEntry {
+			require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 10*time.Second, 5*time.Millisecond)
+			rows, err := model.LOG_DB.Raw("SELECT coalesce(request_id,''),type FROM logs ORDER BY id").Rows()
+			require.NoError(t, err)
+			defer rows.Close()
+			entries := []mediaEntry{}
+			for rows.Next() {
+				var id string
+				var kind int
+				require.NoError(t, rows.Scan(&id, &kind))
+				status := "other"
+				switch kind {
+				case model.LogTypeConsume:
+					status = "consume"
+				case model.LogTypeError:
+					status = "error"
+				}
+				// A usage log is not an independent delivery acknowledgement.
+				entries = append(entries, mediaEntry{"request": mediaDigest(id), "status": status,
+					"terminal": nil, "delivery": nil})
+			}
+			require.NoError(t, rows.Err())
+			return mediaEntry{"logs": entries, "drops": nil, "attempt_drops": nil}
+		})
+}

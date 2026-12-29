@@ -17,6 +17,7 @@ RUN cd core && go mod download
 COPY core/ ./core/
 RUN cd core && \
     go build -tags=sonic -trimpath -buildvcs=false -ldflags="-s -w" -o /out/core ./cmd/core && \
+    go build -tags=sonic -trimpath -buildvcs=false -ldflags="-s -w" -o /out/adapter-worker ./cmd/adapter-worker && \
     go build -tags=sonic -trimpath -buildvcs=false -ldflags="-s -w" -o /out/migrate ./cmd/migrate && \
     go build -tags=sonic -trimpath -buildvcs=false -ldflags="-s -w" -o /out/schema-doctor ./cmd/schema-doctor && \
     go build -tags=sonic -trimpath -buildvcs=false -ldflags="-s -w" -o /out/smoke ./cmd/smoke
@@ -24,12 +25,13 @@ RUN cd core && \
 FROM ${ALPINE_IMAGE}
 RUN apk add --no-cache ca-certificates tzdata wget && \
     adduser -D -u 10001 laiai
-COPY --from=builder /out/core /out/migrate /out/schema-doctor /out/smoke /app/
+COPY --from=builder /out/core /out/adapter-worker /out/migrate /out/schema-doctor /out/smoke /app/
 COPY migrations/ /app/migrations/
 COPY infra/entrypoint.sh /app/entrypoint.sh
 # Release checkouts use umask 077; COPY retains their private file modes.
 # Normalize only runtime code, never loosen the host's release/secret files.
-RUN chmod 0755 /app/entrypoint.sh && \
+RUN chmod 0555 /app/adapter-worker && \
+    chmod 0755 /app/entrypoint.sh && \
     find /app/migrations -type d -exec chmod 0755 {} + && \
     find /app/migrations -type f -exec chmod 0644 {} +
 USER laiai
