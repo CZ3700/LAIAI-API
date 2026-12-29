@@ -106,7 +106,7 @@ func Load() (*Config, error) {
 	if c.StreamChunkIdleTimeout, perr = getenvDuration("LAIAI_STREAM_CHUNK_IDLE_TIMEOUT", 120*time.Second, time.Second); perr != nil {
 		return nil, perr
 	}
-	c.AdaptiveMode = getenvDefault("LAIAI_ADAPTIVE_MODE", "shadow")
+	c.AdaptiveMode = getenvDefault("LAIAI_ADAPTIVE_MODE", "off")
 	switch c.AdaptiveMode {
 	case "off", "shadow", "active":
 	default:

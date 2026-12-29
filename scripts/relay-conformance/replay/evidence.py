@@ -599,7 +599,7 @@ def validate_pair(peers, conditions):
         profile = conditions["profile"]
         expected = {
             "new_api": ("native", None),
-            "candidate": ("active", "latency-v2") if profile == "tuned" else ("shadow", "order"),
+            "candidate": ("active", "latency-v2") if profile == "tuned" else ("off", "order"),
             "laiai_base": ("legacy", "latency" if profile == "tuned" else "order"),
         }
         if (
