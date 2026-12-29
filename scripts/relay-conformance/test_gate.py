@@ -29,7 +29,7 @@ class Results(unittest.TestCase):
 
     def test_postgres_regressions_are_separate_from_the_frozen_inventory(self):
         cases = gate.PG_REGRESSIONS
-        self.assertEqual(len(cases), 22)
+        self.assertEqual(len(cases), 25)
         self.assertEqual(len({(p, name) for _, p, name in cases}), len(cases))
         frozen = gate.inventory()
         self.assertFalse({name for _, _, name in cases} & {name for _, _, name in frozen})
@@ -37,7 +37,7 @@ class Results(unittest.TestCase):
         self.assertNotEqual(gate.inventory_digest(cases), gate.CASESET)
         cmd = gate.test_command(cases, race=True, workspace=False)
         self.assertIn("-race", cmd)
-        self.assertEqual(cmd[-1], "./core/internal/server")
+        self.assertEqual(cmd[-2:], ["./core/internal/relay", "./core/internal/server"])
         self.assertIn("^(TestPGDailyRecoveryScopes|TestPGRecorderDailyVisibility|"
                       "TestPGRecorderDailyRepairAfterWriteFailure|TestPGMigrationSession|"
                       "TestPGVerifyStartupDoesNotMigrate|TestM03PollMaintenance|"
@@ -47,18 +47,22 @@ class Results(unittest.TestCase):
                       "TestM05DeliveryBeforeSend|TestM03LockedSibling|TestM03BatchTail|"
                       "TestM03ProgressWrite|TestM13JournalReceipt|TestPGUsagePosting|"
                       "TestR14PGReserveUsage|TestR14PGReserveUsageBoundary|"
-                      "TestR14PGReserveUsageRace|TestR14PGReserveUsageAbort)$", cmd)
+                      "TestR14PGReserveUsageRace|TestR14PGReserveUsageAbort|"
+                      "TestPGCredentialRefreshLease|TestE10DispatchPrimaryAuthority|"
+                      "TestE10PGDispatchEnrollment)$", cmd)
 
     def test_postgres_regressions_require_every_selected_case(self):
         cases = gate.PG_REGRESSIONS
-        pkg = gate.MODULE + "server"
-        rows = [dict(Package=pkg, Test=test, Action=action)
-                for _, _, test in cases for action in ("run", "pass")]
-        end = [dict(Package=pkg, Action="pass")]
+        rows = [dict(Package=gate.MODULE + package, Test=test, Action=action)
+                for _, package, test in cases for action in ("run", "pass")]
+        packages = sorted({row["Package"] for row in rows})
+        end = [dict(Package=p, Action="pass") for p in packages]
         self.assertTrue(report(cases, rows + end)["passed"])
+        for p in packages:
+            self.assertFalse(report(cases, rows + [e for e in end if e["Package"] != p])["passed"])
         self.assertFalse(report(cases, rows[:-2] + end)["passed"])
         self.assertFalse(report(cases, rows[:-1] + [dict(rows[-1], Action="skip")] + end)["passed"])
-        child = [dict(Package=pkg, Test=cases[-1][2] + "/quiet", Action=action)
+        child = [dict(Package=rows[-1]["Package"], Test=cases[-1][2] + "/quiet", Action=action)
                  for action in ("run", "skip")]
         self.assertFalse(report(cases, rows[:-1] + child + rows[-1:] + end)["passed"])
 
