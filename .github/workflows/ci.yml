@@ -10,7 +10,7 @@ on:
       check:
         required: true
         type: choice
-        options: [stream-reference, chat, R08]
+        options: [stream-reference, chat, R08, routes]
 permissions:
   contents: read
 env:
@@ -56,6 +56,9 @@ jobs:
             chat)
               go test -tags=sonic -count=1 -v -run '^Test(StreamPayloadHeapUnpinning|OpenAIRawPassthroughFastPath|E10ByteParity|E10EarlyResponseDoesNotRecycleLiveUpload|E10ChatBodyAfterSettlement|P02ChatOverrideBoundary|P07ChatRawMessageBoundary|P07LargeHistoryExactProjection|P07LargeHistoryMalformed)$' ./core/internal/relay
               go test -tags=sonic -count=1 -v -run '^Test(P02AttemptIsolation|P03NativeJSON|P04BindingIsolation|P04PendingStreamThenContinue|P06WSOrdering|P07LosslessChatConversion)$' ./core/internal/server
+              ;;
+            routes)
+              go test -tags=sonic -count=1 -v -run '^Test(ConfigLoadRolesAndRuntimeKnobs|PickByPolicyLatency|PickByPolicyThroughput|PickByPolicyNoDataFallback|PolicyExcludeHandsOver|ResolveRoutePolicy|R13.*)$' ./core/internal/config ./core/internal/relay
               ;;
             R08)
               go test -tags=sonic -count=1 -v -run '^TestR08(ResetCAS|RealDispatchStopsAtOpen)$' ./core/internal/server
