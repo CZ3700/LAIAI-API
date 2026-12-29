@@ -1,4 +1,4 @@
-"""Pair every original Go test from be8e318 with its isolated replay on the current kernel."""
+"""Pair the complete tests of a pinned LAIAI revision with their isolated replay."""
 import argparse
 from collections import Counter
 from contextlib import ExitStack
@@ -9,12 +9,13 @@ import shlex
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from typing import NamedTuple
 from urllib.parse import urlencode
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from upgrade.run import spawn_pg
-from build import BASE, ENV, ROOT, digest, fingerprint, require, revision, run, write_json
+from build import BASE, ENV, ROOT, digest, fingerprint, require, revision, run, verify_source_tree, write_json
 from cluster import isolation
 
 RELAY = "core/internal/relay/"
@@ -23,6 +24,26 @@ RETIRED = {RELAY + name + "_test.go" for name in (
 WARMUP = RELAY + "bench_perf_test.go"
 MODULE = "github.com/laiai/laiai-next/"
 END = {"pass", "skip", "fail"}
+
+
+class Snapshot(NamedTuple):
+    commit: str
+    files: int
+    tests: int
+    inventory_hash: str
+
+
+SNAPSHOTS = {
+    "original": Snapshot(
+        BASE, 208, 798,
+        "2d649838ef147a5cdf11282290dccdb15ed8b6749f6e8e896d1d21f05bd40adf"),
+    "checkout-0fa5bc7e": Snapshot(
+        "0fa5bc7e3863eb3070eed2dd1d0b2a0042d67cd2", 205, 788,
+        "c8c856e75fe7b7ad09af15e0beb16447b1088a1d69cbbdfa9190448b5d19f916"),
+    "main-d1d265d2": Snapshot(
+        "d1d265d29bcda823d6dd62e5a1f04091dc197175", 210, 802,
+        "9f1ec2c370218b96d3a59c288c3a6f2d0a72034b42f0dd952c28f1e13475703c"),
+}
 
 
 def support(path):
@@ -36,8 +57,8 @@ def sources(tree):
             for p in (tree / module).rglob("*_test.go")}
 
 
-def inventory(files):
-    # Only this pinned snapshot is supported. No build tags, fuzzers or examples.
+def inventory(files, spec=SNAPSHOTS["original"]):
+    # No build tags, fuzzers or examples in these pinned snapshots.
     tests = {}
     for name, path in sorted(files.items()):
         package = MODULE + name.rsplit("/", 1)[0]
@@ -45,9 +66,10 @@ def inventory(files):
             key = package + ":" + f
             require(key not in tests, "duplicate legacy test " + key)
             tests[key] = name
-    require(len(files) == 208 and len(tests) == 798, "unexpected legacy inventory")
+    require(len(files) == spec.files and len(tests) == spec.tests, "unexpected legacy inventory")
+    require(fingerprint(tests) == spec.inventory_hash, "legacy inventory digest mismatch")
     require(Counter(map(support, tests.values())) == {
-        "original": 775, "retired-api": 16, "old-warmup": 7}, "legacy groups changed")
+        "original": spec.tests - 23, "retired-api": 16, "old-warmup": 7}, "legacy groups changed")
     return tests
 
 
@@ -195,6 +217,7 @@ def review(out, manifest, tests):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", type=Path, required=True)
+    parser.add_argument("--snapshot", choices=sorted(SNAPSHOTS), default="original")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--pg-bin", type=Path)
     parser.add_argument("--verify", action="store_true")
@@ -203,12 +226,21 @@ def main():
     mode.add_argument("--valid-inputs", action="store_true",
                       help="separate positive controls with matched fixtures, never original behavior")
     args = parser.parse_args()
+    if args.valid_inputs and args.snapshot != "original":
+        parser.error("--valid-inputs is available only for the original snapshot")
+    spec = SNAPSHOTS[args.snapshot]
     base, out = args.base.resolve(), args.out.resolve()
     roots = {"base": base, "candidate": ROOT}
-    revisions = {k: revision(v, "laiai_base" if k == "base" else k) for k, v in roots.items()}
-    require(revisions["candidate"] != BASE, "expected a separate candidate")
+
+    def pinned(arm):
+        if arm == "base":
+            return verify_source_tree(base, spec.commit)
+        return revision(ROOT, "candidate")
+
+    revisions = {arm: pinned(arm) for arm in roots}
+    require(revisions["candidate"] != spec.commit, "expected a separate candidate")
     old, new = sources(base), sources(ROOT)
-    tests = inventory(old)
+    tests = inventory(old, spec)
     if args.valid_inputs:
         import controls
         tests = controls.select(tests)
@@ -234,8 +266,7 @@ def main():
                 code = execute(Path(tmp).resolve(), tree, pg, old, new, target, arm == "candidate",
                                valid_inputs=args.valid_inputs)
             manifest[arm] = dict(code=code, events=digest(target))
-            require(revision(tree, "laiai_base" if arm == "base" else arm) == revisions[arm],
-                    "source changed during replay")
+            require(pinned(arm) == revisions[arm], "source changed during replay")
         write_json(meta, manifest)
     result = review(out, manifest, tests)
     if args.valid_inputs:

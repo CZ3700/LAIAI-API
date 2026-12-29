@@ -92,6 +92,24 @@ python3 -I -B "$D/ledger_snapshot.py" --before "$snapdir/before.json" --after "$
 
 在一次性测试库中执行 `go test -tags=sonic -race -count=1 -run '^TestPG(Ledger|Channel)UpgradeProjection$' ./core/internal/server`。另在本目录执行 `python3 -B -m unittest test_ledger_snapshot`。
 
+## 独立复核服务器检出与主线
+
+见[版本和判定范围](../../../docs/relay-kernel/三份历史版本的独立回放.md)。`--snapshot` 省略时仍选原版 `be8e3184`。新增两份完整清单，每份均使用新目录、新库和本版的源码。复算时再次指定同一份清单。若需强制每项均过且子项一致，复算命令另加 `--require-unchanged`。选用这两份清单时不能传入只适用于原版输入的 `--valid-inputs`。
+
+在下文的隔离环境中执行。Git 仓库须含三个完整提交及其树。命令不读取正式服务器。
+
+```sh
+set -eu
+H=scripts/relay-conformance/history/history.py
+for snapshot in checkout-0fa5bc7e main-d1d265d2; do
+    base=$(mktemp -d)
+    out=$(mktemp -d)/history
+    git archive "${snapshot#*-}" core relay migrations go.work go.work.sum | tar -x -C "$base"
+    python3 -B "$H" --snapshot "$snapshot" --base "$base" --out "$out" --pg-bin "$PG_BIN"
+    python3 -B "$H" --snapshot "$snapshot" --base "$base" --out "$out" --verify
+done
+```
+
 ## 历史回放
 
 使用 `be8e318` 的整个测试清单，对照旧版与当前内核。在本地普通用户、干净的候选工作树中运行。需要 Go 1.26.10、已有模块缓存、Git 对象和 PostgreSQL 16 工具。macOS 使用本机回环沙盒，Linux 需预先进入只有回环设备的独立网络命名空间。不要传入生产环境变量或真实密钥。

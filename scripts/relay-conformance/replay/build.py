@@ -78,10 +78,15 @@ def require(ok, message):
 
 
 def verify_archive(path):
-    # The original LAIAI archive may lack .git. Require a byte-exact
-    # manifest including all migration and module files from be8e318.
+    # The three-arm benchmark always uses its original LAIAI reference.
+    return verify_source_tree(path, BASE)
+
+
+def verify_source_tree(path, commit):
+    # Archives can omit .git. Verify the full source, migration and module
+    # file inventory against the selected immutable commit in this repo.
     listing = run(
-        "git", "ls-tree", "-r", "-z", BASE, "--", "core", "relay", "migrations", "go.work", "go.work.sum"
+        "git", "ls-tree", "-r", "-z", commit, "--", "core", "relay", "migrations", "go.work", "go.work.sum"
     )
     expected = {}
     for entry in listing.rstrip("\0").split("\0"):
@@ -101,7 +106,7 @@ def verify_archive(path):
             not p.is_symlink() and sha1(b"blob %d\0" % len(data) + data).hexdigest() == expected[name],
             f"legacy source mismatch in {name}",
         )
-    return BASE
+    return commit
 
 
 def revision(path, arm):
