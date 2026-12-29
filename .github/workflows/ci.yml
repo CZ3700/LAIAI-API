@@ -1,429 +1,94 @@
-# laiai-next v2 CI: main push 与 PR 的快速发版门禁。
-# 覆盖：Go 全量 `make ci` + 变更包增量 -race（支持手动触发全量 -race）、React 19 控制台（web-react）+ iOS 16.2 兼容检查、
-# PostgreSQL 16 迁移幂等与漂移体检、平台红线与 Caddy/Compose 基础设施校验。
-name: ci
-
+# Manual, non-release branch only. Never use these partial results as PR CI.
+name: relay scoped verification
+run-name: "Relay scope ${{ inputs.check }} on ${{ inputs.revision }}"
 on:
-  push:
-    branches: [main]
-  pull_request:
-    # Review each dependent relay change against the stage it builds on.
-    branches: [main, 'codex/relay-*']
   workflow_dispatch:
     inputs:
-      verify_image:
-        description: "Build a local core image and verify its container behavior on the runner"
-        type: boolean
-        required: false
-        default: false
-      full_race:
-        description: "Run full -race suite across ./core/... ./relay/..."
-        type: boolean
-        required: false
-        default: false
-
+      revision:
+        required: true
+        type: string
+      check:
+        required: true
+        type: choice
+        options: [stream-reference, chat, R08]
 permissions:
   contents: read
-  actions: read
-  pull-requests: read
-
-concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 env:
   GOTOOLCHAIN: local
-
+  GOMAXPROCS: '2'
+  GOPROXY: https://proxy.golang.org,direct
 jobs:
-  # 合并 PR 到 main 时若该 PR 对应 head SHA 的 ci.yml 已通过，则跳过 4 个重型 job 避免重复 CI；
-  # 直接 push 到 main、PR CI 未通过、或手动 workflow_dispatch 仍正常执行全量 CI。
-  # 保留 push workflow run 本身以兼容 infra/release/state.py 的 main CI 观测逻辑。
-  gate:
+  scope:
+    if: github.ref == 'refs/heads/codex/relay-rc-verification' && github.repository == 'CZ3700/LAIAI-API'
     runs-on: ubuntu-latest
-    outputs:
-      skip: ${{ steps.check.outputs.skip }}
+    timeout-minutes: 18
+    env:
+      PIN: ${{ inputs.revision }}
+      CHECK_SCOPE: ${{ inputs.check }}
     steps:
-      - id: check
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          if [ "${EVENT_NAME}" != "push" ]; then
-            echo "skip=false" >> "${GITHUB_OUTPUT}"
-            echo "Event is ${EVENT_NAME} — running CI."
-            exit 0
-          fi
-
-          prs_json=$(gh api -H "Accept: application/vnd.github+json" "repos/${REPO}/commits/${SHA}/pulls" 2>/dev/null || echo "[]")
-          pr_info=$(printf '%s' "${prs_json}" | jq -r --arg sha "${SHA}" '
-            [.[] | select(.merged_at != null and .base.ref == "main" and .merge_commit_sha == $sha)]
-            | first // empty
-            | "\(.number)\t\(.head.sha)"
-          ')
-
-          if [ -z "${pr_info}" ]; then
-            echo "skip=false" >> "${GITHUB_OUTPUT}"
-            echo "No merged PR found for ${SHA} — running CI."
-            exit 0
-          fi
-
-          pr_num=$(printf '%s' "${pr_info}" | cut -f1)
-          head_sha=$(printf '%s' "${pr_info}" | cut -f2)
-
-          runs_json=$(gh api -H "Accept: application/vnd.github+json" \
-            "repos/${REPO}/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${head_sha}&per_page=10" 2>/dev/null || echo '{"workflow_runs":[]}')
-          latest_conclusion=$(printf '%s' "${runs_json}" | jq -r '
-            [.workflow_runs[] | select(.status == "completed")]
-            | sort_by(.id)
-            | last // empty
-            | "\(.id)\t\(.conclusion)\t\(.html_url)"
-          ')
-
-          if [ -z "${latest_conclusion}" ]; then
-            echo "skip=false" >> "${GITHUB_OUTPUT}"
-            echo "PR #${pr_num} (${head_sha}) has no completed ci.yml run — running CI."
-            exit 0
-          fi
-
-          run_id=$(printf '%s' "${latest_conclusion}" | cut -f1)
-          conclusion=$(printf '%s' "${latest_conclusion}" | cut -f2)
-          run_url=$(printf '%s' "${latest_conclusion}" | cut -f3)
-
-          if [ "${conclusion}" = "success" ]; then
-            echo "skip=true" >> "${GITHUB_OUTPUT}"
-            echo "Skipping duplicate main CI: PR #${pr_num} (${head_sha}) already passed ci.yml (run #${run_id}: ${run_url})."
-          else
-            echo "skip=false" >> "${GITHUB_OUTPUT}"
-            echo "PR #${pr_num} (${head_sha}) latest ci.yml conclusion is '${conclusion}' (run #${run_id}) — running CI."
-          fi
-
-  go:
-    needs: gate
-    if: needs.gate.outputs.skip != 'true'
-    runs-on: ubuntu-latest
-    # This job has its own runner and database. Without a DSN, both normal
-    # tests and -race can silently skip PostgreSQL-only cases and subtests.
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: laiai
-          POSTGRES_PASSWORD: laiai-ci-password
-          POSTGRES_DB: laiai_go_ci
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U laiai -d laiai_go_ci"
-          --health-interval=5s --health-timeout=5s --health-retries=10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ inputs.revision }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - name: Verify selected release source
+        run: |
+          set -eu
+          [[ "$PIN" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$PIN"
+          git merge-base --is-ancestor 62dd3166af7038e5f3f8e6b8f59e3a3bc2ab66c6 "$PIN"
+          git diff --exit-code 62dd3166af7038e5f3f8e6b8f59e3a3bc2ab66c6 "$PIN" -- .github/workflows
+          echo "Relay source $PIN scope $CHECK_SCOPE"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.work
           cache: true
           cache-dependency-path: |
             core/go.sum
             relay/go.sum
-      - name: Verify installed Go security baseline
-        run: |
-          sh scripts/tests/test-go-toolchain.sh
-          sh scripts/check-go-toolchain.sh
-      - name: make ci (vet + migrate-lint + test + build)
-        run: make ci
-        env:
-          LAIAI_PG_TEST_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_go_ci?sslmode=disable
-          GOPROXY: https://proxy.golang.org,direct
-      - name: Go race detector (changed packages)
-        env:
-          LAIAI_PG_TEST_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_go_ci?sslmode=disable
-          GOPROXY: https://proxy.golang.org,direct
-          EVENT_NAME: ${{ github.event_name }}
-          FULL_RACE_INPUT: ${{ inputs.full_race }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE_SHA: ${{ github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
+      - name: Existing Go cases only
         run: |
           set -euo pipefail
-          RUN_FULL_RACE=0
-          CHANGED_FILES=""
-
-          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${FULL_RACE_INPUT}" = "true" ]; then
-            RUN_FULL_RACE=1
-            echo "Manual workflow_dispatch requested full -race suite."
-          elif [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
-            CHANGED_FILES=$(git diff --name-only "${PR_BASE_SHA}...${HEAD_SHA}")
-          elif [ "${EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE_SHA}" ] && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
-            CHANGED_FILES=$(git diff --name-only "${PUSH_BEFORE_SHA}..${HEAD_SHA}")
-          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            CHANGED_FILES=$(git diff --name-only HEAD~1..HEAD)
-          else
-            RUN_FULL_RACE=1
-            echo "No base commit available for diff — falling back to full -race suite."
-          fi
-
-          RAW_PKGS=()
-          if [ "${RUN_FULL_RACE}" = "0" ] && [ -n "${CHANGED_FILES}" ]; then
-            while IFS= read -r file; do
-              [ -n "${file}" ] || continue
-              case "${file}" in
-                go.work|go.work.sum|core/go.mod|core/go.sum|relay/go.mod|relay/go.sum)
-                  RUN_FULL_RACE=1
-                  echo "Module file changed (${file}) — running full -race suite."
-                  break
-                  ;;
-                core/*.go|relay/*.go)
-                  dir=$(dirname "${file}")
-                  if [ -d "${dir}" ] && find "${dir}" -maxdepth 1 -name '*.go' -print -quit | grep -q .; then
-                    RAW_PKGS+=("./${dir}")
-                  fi
-                  ;;
-              esac
-            done <<< "${CHANGED_FILES}"
-          fi
-
-          if [ "${RUN_FULL_RACE}" = "1" ]; then
-            echo "Running full -race suite: ./core/... ./relay/..."
-            go run scripts/relay-conformance/ci/groups.go -race ./core/... ./relay/...
-            exit 0
-          fi
-
-          if [ "${#RAW_PKGS[@]}" -eq 0 ]; then
-            echo "No Go packages changed — skipping -race detector."
-            exit 0
-          fi
-
-          mapfile -t RACE_PKGS < <(printf '%s\n' "${RAW_PKGS[@]}" | sort -u)
-          echo "Running incremental -race on changed package(s): ${RACE_PKGS[*]}"
-          go run scripts/relay-conformance/ci/groups.go -race "${RACE_PKGS[@]}"
-
-  web-react:
-    needs: gate
-    if: needs.gate.outputs.skip != 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+          case "$CHECK_SCOPE" in
+            stream-reference)
+              go test -tags=sonic -count=1 -v -run '^TestStreamPayloadHeapUnpinning$' ./core/internal/relay
+              ;;
+            chat)
+              go test -tags=sonic -count=1 -v -run '^Test(StreamPayloadHeapUnpinning|OpenAIRawPassthroughFastPath|E10ByteParity|E10EarlyResponseDoesNotRecycleLiveUpload|E10ChatBodyAfterSettlement|P02ChatOverrideBoundary|P07ChatRawMessageBoundary|P07LargeHistoryExactProjection|P07LargeHistoryMalformed)$' ./core/internal/relay
+              go test -tags=sonic -count=1 -v -run '^Test(P02AttemptIsolation|P03NativeJSON|P04BindingIsolation|P04PendingStreamThenContinue|P06WSOrdering|P07LosslessChatConversion)$' ./core/internal/server
+              ;;
+            R08)
+              go test -tags=sonic -count=1 -v -run '^TestR08(ResetCAS|RealDispatchStopsAtOpen)$' ./core/internal/server
+              ;;
+            *) exit 2 ;;
+          esac
+      - name: Existing Chat allocation benchmarks on the same runner
+        if: inputs.check == 'chat'
+        run: |
+          set -euo pipefail
+          ref=62dd3166af7038e5f3f8e6b8f59e3a3bc2ab66c6
+          out=$(mktemp -d "$RUNNER_TEMP/chat.XXXXXX")
+          git worktree add --detach "$out/base" "$ref"
+          for name in base candidate; do
+            src="$PWD"
+            if [ "$name" = base ]; then src="$out/base"; fi
+            (cd "$src" && go test -tags=sonic -c -o "$out/$name-relay" ./core/internal/relay && go test -tags=sonic -c -o "$out/$name-server" ./core/internal/server)
+          done
+          for name in base candidate candidate base; do
+            src="$PWD"
+            if [ "$name" = base ]; then src="$out/base"; fi
+            echo "Existing benchmarks $name"
+            (cd "$src/core/internal/relay" && "$out/$name-relay" -test.run='^$' -test.bench='^BenchmarkProtocolChatHistory$' -test.benchmem -test.benchtime=500ms)
+            (cd "$src/core/internal/server" && "$out/$name-server" -test.run='^$' -test.bench='^BenchmarkGatewayChatE2E$' -test.benchmem -test.benchtime=500ms)
+          done
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: inputs.check == 'R08'
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: web-react/package-lock.json
-      - name: Install React console dependencies
-        run: npm ci --prefix web-react
-      - name: Typecheck & build React console
-        run: npm run build --prefix web-react
-      - name: Verify iOS 16.2 compatibility & bundle hygiene
+      - name: Existing console typecheck and build
+        if: inputs.check == 'R08'
         run: |
-          node --input-type=module <<'EOF'
-          import fs from 'node:fs';
-          import path from 'node:path';
-          import { createRequire } from 'node:module';
-
-          const require = createRequire(import.meta.url);
-          const ts = require('./web-react/node_modules/typescript/lib/typescript.js');
-
-          const distDir = path.resolve('web-react/dist');
-          const assetsDir = path.join(distDir, 'assets');
-          const indexHtml = fs.readFileSync(path.join(distDir, 'index.html'), 'utf8');
-
-          for (const banned of ['markdown-vendor', 'recharts-vendor']) {
-            if (indexHtml.includes(banned)) {
-              console.error(`index.html unexpectedly references removed chunk: ${banned}`);
-              process.exit(1);
-            }
-          }
-
-          const files = fs.readdirSync(assetsDir).filter((f) => f.endsWith('.js'));
-          const hits = [];
-          for (const file of files) {
-            const full = path.join(assetsDir, file);
-            const src = fs.readFileSync(full, 'utf8');
-            const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
-            const visit = (node) => {
-              if (ts.isRegularExpressionLiteral(node)) {
-                const text = node.getText(sf);
-                if (text.includes('(?<=') || text.includes('(?<!')) {
-                  hits.push({ file, text: text.slice(0, 120) });
-                }
-              }
-              ts.forEachChild(node, visit);
-            };
-            visit(sf);
-          }
-
-          if (hits.length > 0) {
-            console.error('Found RegExp lookbehind literals unsupported on iOS < 16.4:', hits);
-            process.exit(1);
-          }
-          console.log(`OK: scanned ${files.length} JS chunks, 0 RegExp lookbehind literals, index.html clean`);
-          EOF
-
-  pg-migrate:
-    needs: gate
-    if: needs.gate.outputs.skip != 'true'
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: laiai
-          POSTGRES_PASSWORD: laiai-ci-password
-          POSTGRES_DB: laiai_ci
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U laiai -d laiai_ci"
-          --health-interval=5s --health-timeout=5s --health-retries=10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.work
-          cache: true
-          cache-dependency-path: |
-            core/go.sum
-            relay/go.sum
-      - name: PostgreSQL 16 migration idempotency & drift check
-        run: make pg-migrate-smoke
-        env:
-          LAIAI_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_ci?sslmode=disable
-          GOPROXY: https://proxy.golang.org,direct
-
-      - name: Check the current PostgreSQL layout and pending work
-        env:
-          PG_SERVICE: ${{ job.services.postgres.id }}
-        run: |
-          set -eu
-          root="$PWD/scripts/relay-conformance/upgrade"
-          # The service has the real migrations. Both production probes are read-only.
-          docker exec -i "$PG_SERVICE" psql -X -qAt -w -U laiai -d laiai_ci -v expected=27 -f - < "$root/pg-layout.sql"
-          docker exec -i "$PG_SERVICE" psql -X -qAt -w -U laiai -d laiai_ci -f - < "$root/pg-drain.sql"
-          # Keep negative fixtures on a fresh, socket-only cluster without service data.
-          docker run --rm --pull=never --network none --user postgres --read-only --cap-drop ALL \
-            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=166m,mode=1777 \
-            --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,nodev,size=1m \
-            --mount "type=bind,source=$root,target=/cases,readonly" \
-            --entrypoint /bin/sh postgres:16-alpine /cases/test-pg-drain.sh
-
-      - name: Exercise the 0011 to 0027 upgrade and recover both snapshots
-        timeout-minutes: 8
-        run: |
-          set -eu
-          binary="$RUNNER_TEMP/volume-migrate"
-          (cd core && CGO_ENABLED=0 go build -tags=sonic -trimpath -buildvcs=false -o "$binary" ./cmd/migrate)
-          chmod 0555 "$binary"
-          docker run --rm --pull=never --network none --user postgres --read-only --cap-drop ALL \
-            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=448m,mode=1777 \
-            --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,nodev,size=1m \
-            --mount "type=bind,source=$binary,target=/migrate,readonly" \
-            --mount "type=bind,source=$PWD/migrations,target=/migrations,readonly" \
-            --mount "type=bind,source=$PWD/scripts/relay-conformance/upgrade,target=/cases,readonly" \
-            --entrypoint /bin/sh postgres:16-alpine /cases/test-pg-volume.sh /migrate /migrations 1
-
-      - name: Check relay kernel inventory on the disposable PostgreSQL service
-        run: make relay-conformance
-        env:
-          LAIAI_PG_TEST_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_ci?sslmode=disable
-          GOPROXY: https://proxy.golang.org,direct
-
-      - name: Run usage, migration and scheduler regressions with PostgreSQL and -race
-        run: make relay-pg-regressions
-        env:
-          LAIAI_PG_TEST_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_ci?sslmode=disable
-          GOPROXY: https://proxy.golang.org,direct
-
-  redline-and-infra:
-    needs: gate
-    if: needs.gate.outputs.skip != 'true'
-    # CLAUDE.md 平台红线与基础设施静态校验
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: 禁止 GORM AutoMigrate（红线 5）
-        run: |
-          # 只匹配实际调用 .AutoMigrate(，不误伤注释里"禁用 AutoMigrate"的字面提及（如 migrate.go 的红线说明）
-          if grep -rnE '\.AutoMigrate\(' core/ relay/ --include="*.go"; then
-            echo "::error::检测到 AutoMigrate 调用 —— 违反红线 5，schema 只走 migrations/NNNN_*.sql"
-            exit 1
-          fi
-      - name: 金额禁止 float（工程约定）
-        run: |
-          if grep -rnE "(amount|balance|price|fee)[A-Za-z]*\s+(float32|float64)" core/ relay/ --include="*.go" | grep -v _test.go; then
-            echo "::error::金额字段疑似使用 float —— 一律 shopspring/decimal"
-            exit 1
-          fi
-      - name: 迁移文件命名顺序递增
-        run: |
-          ls migrations/ | grep -E '^[0-9]{4}_.*\.sql$' | sort -c || {
-            echo "::error::migrations/ 命名不符合 NNNN_*.sql 顺序"; exit 1; }
-      - name: 禁止 ledger 包外写 ledger_accounts（红线 1）
-        run: |
-          if grep -rnE 'UPDATE\s+ledger_accounts|Table\("ledger_accounts"\)' core/ relay/ --include="*.go" | grep -v "core/internal/ledger/" | grep -v "_test.go"; then
-            echo "::error::检测到 ledger 包外写 ledger_accounts —— 全库唯一写余额位置是 ledger.applyBalanceDelta（红线 1）"
-            exit 1
-          fi
-      - name: 数据面禁止裸 http.DefaultClient（超时/SSRF 纪律）
-        run: |
-          if grep -rn 'http\.DefaultClient' core/internal/relay/ core/internal/task/ --include="*.go" | grep -v "_test.go" | grep -v '//.*http\.DefaultClient'; then
-            echo "::error::数据面出现裸 http.DefaultClient —— 上游请求必须走带超时的框架 client / GuardedClient"
-            exit 1
-          fi
-      - name: Shell script syntax check
-        run: |
-          for script in infra/deploy.sh infra/backup.sh infra/backup-verify.sh infra/release-manifest.sh infra/entrypoint.sh \
-            scripts/relay-conformance/packaging/{image,ci-image}.sh; do
-            bash -n "$script"
-          done
-      - name: Caddyfile offline validation
-        run: |
-          docker run --rm -v "$PWD/infra/Caddyfile:/etc/caddy/Caddyfile:ro" \
-            -e LAIAI_DOMAIN=:80 \
-            -e LAIAI_GATEWAY_UPSTREAM=core \
-            -e LAIAI_ADMIN_UPSTREAM=core \
-            caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-          docker run --rm -v "$PWD/infra/Caddyfile:/etc/caddy/Caddyfile:ro" \
-            -e LAIAI_DOMAIN=laiai.example.com \
-            -e LAIAI_GATEWAY_UPSTREAM=core-gateway \
-            -e LAIAI_ADMIN_UPSTREAM=core-admin \
-            caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-      - name: Check opt-in kernel overlays without accessing a Docker daemon
-        run: python3 -B scripts/relay-conformance/packaging/check.py
-      - name: Set up the independent image verifier toolchain
-        if: github.event_name == 'workflow_dispatch' && inputs.verify_image
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.work
-          cache-dependency-path: core/go.sum
-      - name: Build and verify the core image without publishing
-        if: github.event_name == 'workflow_dispatch' && inputs.verify_image
-        timeout-minutes: 30
-        run: bash scripts/relay-conformance/packaging/ci-image.sh
-      - name: Docker Compose config validation
-        env:
-          POSTGRES_PASSWORD: ci
-          REDIS_PASSWORD: ci
-          LAIAI_AUTH_SECRET: 0123456789abcdef0123456789abcdef
-          LAIAI_DSN: postgres://laiai:ci@postgres:5432/laiai?sslmode=disable
-          POSTGRES_IMAGE: postgres:16-alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000
-          REDIS_IMAGE: redis:7-alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000
-        run: |
-          docker compose -f infra/docker-compose.yml config -q
-          docker compose -f infra/docker-compose.yml -f infra/docker-compose.prod.yml config -q
-          docker compose -f infra/docker-compose.yml -f infra/docker-compose.roles.yml config -q
-          docker compose -f infra/docker-compose.yml -f infra/docker-compose.external-pg.yml config -q
-          docker compose -f infra/docker-compose.yml -f infra/docker-compose.roles.yml -f infra/docker-compose.external-pg.yml -f infra/docker-compose.roles-external-pg.yml config -q
+          npm ci --prefix web-react
+          npm run build --prefix web-react
