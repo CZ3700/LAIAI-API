@@ -65,38 +65,7 @@ applied=$(query -c 'SELECT version FROM public.schema_migrations ORDER BY versio
 [ -n "$applied" ] || exit 16
 count=$(printf '%s\n' "$applied" | wc -l | tr -d ' ')
 [ -z "$2" ] || [ "$count" = "$2" ] || exit 17
-if printf '%s\n' "$applied" | grep -Ev '^[0-9]{4}_[a-z0-9_]+
-case "$3," in "$actual,"*) ;; *) exit 18 ;; esac
-query -c 'SELECT 1 FROM public.users, public.api_keys, public.channels,
-          public.ledger_accounts, public.ledger_holds, public.ledger_journal LIMIT 0' >/dev/null || exit 19
-case "$count" in
-  11|27) printf '%s\n' "$4" | query -v expected="$count" -f - >/dev/null || exit 20 ;;
-esac
-printf '%s\n' "$count"
-RESTORE
-)
-
-# A failing decoder may still have produced a valid SQL prefix. Do not print
-# success until every stage, including the producer, has exited successfully.
-if count=$(unpack | docker run --rm -i --pull=never --network none --user postgres \
-    --read-only --cap-drop ALL --security-opt no-new-privileges:true --log-driver none \
-    --memory "$memory" --memory-swap "$memory" --cpus 1 --pids-limit 96 \
-    --tmpfs "/var/lib/postgresql/data:rw,noexec,nosuid,nodev,size=$memory,mode=1777" \
-    --entrypoint /bin/sh "$image" -ec "$restore" restore "$owner" "$expected" "$versions" "$layout"); then
-  [[ $count =~ ^[1-9][0-9]{0,3}$ ]] || die 'unexpected restore output'
-  printf 'PASS PostgreSQL 16 restore, migration prefix=%s\n' "$count"
-else
-  case $? in
-    10) die 'expected a PostgreSQL 16 image' ;;
-    11|12) die 'missing PostgreSQL dump header or completion marker' ;;
-    13|14) die 'temporary PostgreSQL cluster did not start' ;;
-    15) die 'SQL import failed' ;;
-    16|17|18) die 'migration history missing or different from the expected version' ;;
-    19|20) die 'restored database layout check failed' ;;
-    *) die 'archive decoding or isolated restore failed' ;;
-  esac
-fi
- >/dev/null; then exit 18; fi
+if printf '%s\n' "$applied" | grep -Ev '^[0-9]{4}_[a-z0-9_]+$' >/dev/null; then exit 18; fi
 actual=$(printf '%s\n' "$applied" | paste -sd, -)
 case "$3," in "$actual,"*) ;; *) exit 18 ;; esac
 query -c 'SELECT 1 FROM public.users, public.api_keys, public.channels,
