@@ -16,26 +16,13 @@ import { ArrowLeftOutlined, CopyOutlined, DownloadOutlined } from '@ant-design/i
 import { useNavigate } from 'react-router-dom';
 import dayjs, { type Dayjs } from 'dayjs';
 import request from '../../../utils/request';
-import { useThemeStore } from '../../../store/theme';
-import useSettingsStore from '../../../store/settings';
 import { copyToClipboard } from '../../../utils/clipboard';
-import ModelSelector from '../../../components/ModelSelector';
+import { useTranslation } from 'react-i18next';
+import { FieldError, inlineErrors, reportMarketingError } from './MarketingFeedback';
+import { redemptionPayload, type RedemptionForm, type UsageLimit } from './redemptionRuntime';
+import './Marketing.css';
 
 const { Text } = Typography;
-
-type UsageLimit = { unlimited: boolean; count: number };
-
-function resolveUsageLimit(value: UsageLimit | undefined): number {
-  if (value?.unlimited) return 0; // laiai-v2 backend uses 0 = unlimited
-  const count = Math.trunc(Number(value?.count) || 1);
-  return count >= 1 ? count : 1;
-}
-
-function formatZhe(d: number | undefined | null): string {
-  const num = Number(d);
-  if (!Number.isFinite(num) || num <= 0 || num >= 1) return '无额外折扣 (1x)';
-  return `${Number((num * 10).toFixed(2))} 折 (${Number((num * 100).toFixed(1))}%)`;
-}
 
 function TwoChoiceButtons<T extends string | boolean | number>({
   value,
@@ -52,6 +39,7 @@ function TwoChoiceButtons<T extends string | boolean | number>({
       {options.map((opt) => (
         <Button
           key={String(opt.value)}
+          aria-pressed={activeValue === opt.value}
           type={activeValue === opt.value ? 'primary' : 'default'}
           onClick={() => onChange?.(opt.value)}
         >
@@ -66,11 +54,14 @@ function UsageLimitInput({
   value,
   onChange,
   max,
+  label,
 }: {
   value?: UsageLimit;
   onChange?: (next: UsageLimit) => void;
   max: number;
+  label: string;
 }) {
+  const { t } = useTranslation();
   const current: UsageLimit = value && value.count >= 1
     ? value
     : { unlimited: Boolean(value?.unlimited), count: 1 };
@@ -83,6 +74,7 @@ function UsageLimitInput({
     <div className={`rg-usage${current.unlimited ? ' is-unlimited' : ' is-count'}`}>
       <div className="rg-usage-count">
         <InputNumber
+          aria-label={label}
           variant="borderless"
           min={1}
           max={max}
@@ -94,9 +86,9 @@ function UsageLimitInput({
             onChange?.({ unlimited: false, count });
           }}
         />
-        <span className="rg-usage-unit">次</span>
+        <span className="rg-usage-unit">{t('ui_marketing.uses')}</span>
         {current.unlimited && (
-          <button type="button" className="rg-usage-mask" aria-label="设置具体次数" onClick={selectCount} />
+          <button type="button" className="rg-usage-mask" aria-label={t('ui_marketing.set_limit')} onClick={selectCount} />
         )}
       </div>
       <button
@@ -105,25 +97,24 @@ function UsageLimitInput({
         aria-pressed={current.unlimited}
         onClick={() => onChange?.({ unlimited: true, count: current.count })}
       >
-        不限
+        {t('redemptions.unlimited_short')}
       </button>
     </div>
   );
 }
 
 interface QuickTimePreset {
-  label: string;
   days: number;
   hours: number;
 }
 
 const TIME_PRESETS: QuickTimePreset[] = [
-  { label: '+12小时', days: 0, hours: 12 },
-  { label: '+1天', days: 1, hours: 0 },
-  { label: '+7天', days: 7, hours: 0 },
-  { label: '+30天', days: 30, hours: 0 },
-  { label: '+60天', days: 60, hours: 0 },
-  { label: '+180天', days: 180, hours: 0 },
+  { days: 0, hours: 12 },
+  { days: 1, hours: 0 },
+  { days: 7, hours: 0 },
+  { days: 30, hours: 0 },
+  { days: 60, hours: 0 },
+  { days: 180, hours: 0 },
 ];
 
 function QuickTimeInput({
@@ -139,6 +130,7 @@ function QuickTimeInput({
   disabledDate?: (current: Dayjs) => boolean;
   placeholder?: string;
 }) {
+  const { t } = useTranslation();
   const [days, setDays] = useState<number | null>(null);
   const [hours, setHours] = useState<number | null>(null);
 
@@ -193,39 +185,44 @@ function QuickTimeInput({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 6, width: '100%' }}>
       <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-        <Text type="secondary" style={{ fontSize: 12 }}>快捷时长：</Text>
+        <Text type="secondary" style={{ fontSize: 12 }}>{t('ui_marketing.duration')}</Text>
         <InputNumber
           size="small"
           min={0}
           precision={0}
+          aria-label={t('common.days')}
           value={days ?? undefined}
           onChange={(v) => handleDurationChange(typeof v === 'number' ? v : null, hours)}
           placeholder="0"
           style={{ width: 64 }}
         />
-        <Text style={{ fontSize: 12 }}>天</Text>
+        <Text style={{ fontSize: 12 }}>{t('common.days')}</Text>
         <InputNumber
           size="small"
           min={0}
           precision={0}
+          aria-label={t('ui_marketing.hours')}
           value={hours ?? undefined}
           onChange={(v) => handleDurationChange(days, typeof v === 'number' ? v : null)}
           placeholder="0"
           style={{ width: 64 }}
         />
-        <Text style={{ fontSize: 12 }}>小时</Text>
+        <Text style={{ fontSize: 12 }}>{t('ui_marketing.hours')}</Text>
         <Space size={4} wrap style={{ marginLeft: 4 }}>
           {TIME_PRESETS.map((preset) => {
             const isMatch = (days ?? 0) === preset.days && (hours ?? 0) === preset.hours && (days !== null || hours !== null);
             return (
               <Button
-                key={preset.label}
+                key={preset.days || 'hours'}
+                aria-pressed={isMatch}
                 size="small"
                 type={isMatch ? 'primary' : 'default'}
                 onClick={() => handleDurationChange(preset.days, preset.hours)}
-                style={{ fontSize: 12, padding: '0 8px', height: 24, borderRadius: 4 }}
+                style={{ fontSize: 12, padding: '0 8px', minHeight: 24, borderRadius: 4 }}
               >
-                {preset.label}
+                {preset.hours
+                  ? t('ui_marketing.plus_hours', { hours: preset.hours })
+                  : t('ui_marketing.plus_days', { days: preset.days })}
               </Button>
             );
           })}
@@ -238,45 +235,9 @@ function QuickTimeInput({
         disabledDate={disabledDate}
         value={value}
         onChange={handlePickerChange}
+        aria-label={placeholder}
         placeholder={placeholder}
       />
-    </div>
-  );
-}
-
-function GrantDurationInput({
-  value,
-  onChange,
-}: {
-  value?: number;
-  onChange?: (days: number) => void;
-}) {
-  const days = typeof value === 'number' && value >= 1 ? Math.trunc(value) : 30;
-  const presets = [
-    { label: '1天', days: 1 },
-    { label: '7天', days: 7 },
-    { label: '30天', days: 30 },
-    { label: '60天', days: 60 },
-    { label: '180天', days: 180 },
-  ];
-  const update = (next: number) => onChange?.(Math.min(36500, Math.max(1, Math.trunc(next) || 1)));
-
-  return (
-    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-      <InputNumber
-        min={1}
-        max={36500}
-        precision={0}
-        value={days}
-        onChange={(raw) => update(typeof raw === 'number' ? raw : 1)}
-        style={{ width: 120 }}
-      />
-      <span>天</span>
-      {presets.map((preset) => (
-        <Button key={preset.days} size="small" type={days === preset.days ? 'primary' : 'default'} onClick={() => update(preset.days)}>
-          {preset.label}
-        </Button>
-      ))}
     </div>
   );
 }
@@ -287,20 +248,24 @@ function GateAmount({
   amount,
   onAmount,
   currencySymbol,
+  label,
 }: {
   enabled: boolean;
   onToggle: (on: boolean) => void;
   amount?: number | null;
   onAmount: (amount: number | null) => void;
   currencySymbol: string;
+  label: string;
 }) {
+  const { t } = useTranslation();
   return (
     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-      <Button size="small" type={enabled ? 'default' : 'primary'} onClick={() => onToggle(false)}>
-        不限
+      <Button size="small" aria-pressed={!enabled} type={enabled ? 'default' : 'primary'} onClick={() => onToggle(false)}>
+        {t('redemptions.unlimited_short')}
       </Button>
       <Button
         size="small"
+        aria-pressed={enabled}
         type={enabled ? 'primary' : 'default'}
         onClick={() => {
           onToggle(true);
@@ -309,11 +274,12 @@ function GateAmount({
           }
         }}
       >
-        需达到
+        {t('ui_marketing.require_minimum')}
       </Button>
       {enabled && (
         <>
           <InputNumber
+            aria-label={label}
             min={0.01}
             precision={2}
             value={amount ?? undefined}
@@ -338,11 +304,8 @@ const FORM_INITIAL = {
   count: 10,
   quota: 10,
   worth_quota: 0,
-  voucher_discount: 1,
   effective_immediately: true,
   permanent: true,
-  grant_permanent: true,
-  valid_days: 30,
   max_uses_limit: { unlimited: false, count: 1 } as UsageLimit,
   per_user_limit_ctl: { unlimited: false, count: 1 } as UsageLimit,
   eligibility_enabled: false,
@@ -360,62 +323,35 @@ const FORM_INITIAL = {
 };
 
 export const RedemptionGenerate: React.FC = () => {
+  const { t } = useTranslation();
   const navigate = useNavigate();
-  const { themeMode } = useThemeStore();
-  const isLight = themeMode === 'light';
-  const { settings } = useSettingsStore();
-  const currencySymbol = settings?.currency?.currency_symbol || '$';
+  const currencySymbol = '$';
 
   const [form] = Form.useForm();
   const [submitting, setSubmitting] = useState(false);
-  const [selectedMids, setSelectedMids] = useState<string[]>([]);
   const [generated, setGenerated] = useState<{ name: string; remark?: string; codes: string[] } | null>(null);
 
   const codeType = Form.useWatch('code_type', form) || 'balance';
-  const voucherDiscount = Form.useWatch('voucher_discount', form);
   const effectiveNow = Form.useWatch('effective_immediately', form) ?? true;
   const startsAt = Form.useWatch('starts_at', form);
   const permanent = Form.useWatch('permanent', form) ?? true;
-  const grantPermanent = Form.useWatch('grant_permanent', form) ?? true;
   const baseForExpiry = !effectiveNow && startsAt && dayjs(startsAt).isValid() ? dayjs(startsAt) : dayjs();
 
-  const handleSubmit = async (vals: any) => {
-    if (vals.code_type === 'model_voucher' && selectedMids.length === 0) {
-      message.warning('请至少选择一个适用模型');
-      return;
-    }
+  const handleSubmit = async (vals: RedemptionForm) => {
     setSubmitting(true);
     try {
-      const eligOn = Boolean(vals.eligibility_enabled);
-      const payload: Record<string, any> = {
-        name: String(vals.name || '').trim(),
-        prefix: String(vals.prefix || 'LAIAI').trim(),
-        code_type: vals.code_type || 'balance',
-        count: Number(vals.count || 1),
-        quota: Number(vals.quota || 0),
-        worth_quota: vals.code_type === 'model_voucher' ? Number(vals.worth_quota || 0) : 0,
-        voucher_discount: vals.code_type === 'model_voucher' ? Number(vals.voucher_discount || 1) : 1,
-        allowed_models: vals.code_type === 'model_voucher' ? selectedMids : [],
-        max_uses: resolveUsageLimit(vals.max_uses_limit),
-        per_user_limit: resolveUsageLimit(vals.per_user_limit_ctl),
-        valid_days: vals.code_type === 'model_voucher' && vals.grant_permanent === false ? Number(vals.valid_days || 30) : 0,
-        starts_at: !vals.effective_immediately && vals.starts_at ? dayjs(vals.starts_at).toISOString() : '',
-        expires_at: !vals.permanent && vals.expires_at ? dayjs(vals.expires_at).toISOString() : '',
-        condition_match: Number(vals.condition_match || 0),
-        cond_min_balance: eligOn && vals.cond_min_balance_on ? Number(vals.cond_min_balance || 0) : 0,
-        cond_month_spend: eligOn && vals.cond_month_spend_on ? Number(vals.cond_month_spend || 0) : 0,
-        cond_total_spend: eligOn && vals.cond_total_spend_on ? Number(vals.cond_total_spend || 0) : 0,
-        cond_month_recharge: eligOn && vals.cond_month_recharge_on ? Number(vals.cond_month_recharge || 0) : 0,
-        cond_total_recharge: eligOn && vals.cond_total_recharge_on ? Number(vals.cond_total_recharge || 0) : 0,
-        remark: String(vals.remark || '').trim(),
-      };
-      const res: any = await request.post('/redemptions', payload);
+      const payload = redemptionPayload(vals);
+      const res = await request.post<unknown, { codes: string[]; name: string; count: number }>(
+        '/redemptions', payload, inlineErrors
+      );
       setGenerated({
         name: res?.name || payload.name,
         remark: payload.remark,
         codes: Array.isArray(res?.codes) ? res.codes : [],
       });
-      message.success(`成功生成 ${res?.count || 0} 个兑换码`);
+      message.success(t('ui_marketing.generated_count', { total: res?.count || 0 }));
+    } catch (error) {
+      reportMarketingError(error, 'ui_marketing.generate_failed');
     } finally {
       setSubmitting(false);
     }
@@ -437,11 +373,11 @@ export const RedemptionGenerate: React.FC = () => {
   return (
     <Card variant="borderless" className="redemption-generate" styles={{ body: { padding: 12 } }}>
       <div className="rg-page-head">
-        <Button size="small" icon={<ArrowLeftOutlined />} onClick={backToList} />
+        <Button aria-label={t('redemptions.back_to_list')} size="small" icon={<ArrowLeftOutlined />} onClick={backToList} />
         <div>
-          <div className="rg-page-title">批量生成兑换码</div>
+          <div className="rg-page-title">{t('ui_marketing.generate')}</div>
           <div className="rg-page-desc">
-            创建余额兑换码或限定模型的代金券活动，支持定时生效、有效期预设、核销限次及领取门槛。
+            {t('ui_marketing.generate_intro')}
           </div>
         </div>
       </div>
@@ -449,10 +385,10 @@ export const RedemptionGenerate: React.FC = () => {
       {generated ? (
         <section className="rg-section">
           <div className="rg-section-head">
-            <div className="rg-section-title">兑换码已生成</div>
+            <div className="rg-section-title">{t('ui_marketing.generated')}</div>
             <div className="rg-page-desc">
-              活动：{generated.name} · 共生成 {generated.codes.length} 个兑换码
-              {generated.remark ? ` · 备注：${generated.remark}` : ''}
+              {t('ui_marketing.generated_summary', { name: generated.name, total: generated.codes.length })}
+              {generated.remark && <div>{t('common.remark')} · {generated.remark}</div>}
             </div>
           </div>
           <div className="rg-section-body">
@@ -461,26 +397,26 @@ export const RedemptionGenerate: React.FC = () => {
                 size="small"
                 icon={<CopyOutlined />}
                 onClick={async () => {
-                  if (await copyToClipboard(generated.codes.join('\n'))) message.success('已复制全部兑换码');
+                  if (await copyToClipboard(generated.codes.join('\n'))) message.success(t('ui_marketing.all_copied'));
+                  else message.error(t('logs.copy_failed'));
                 }}
               >
-                复制全部兑换码
+                {t('ui_marketing.copy_all')}
               </Button>
               <Button size="small" icon={<DownloadOutlined />} onClick={downloadTxt}>
-                下载 TXT
+                {t('ui_marketing.download_txt')}
               </Button>
               <Button
                 size="small"
                 onClick={() => {
                   setGenerated(null);
-                  setSelectedMids([]);
                   form.resetFields();
                 }}
               >
-                继续生成
+                {t('ui_marketing.generate_more')}
               </Button>
               <Button size="small" type="primary" onClick={backToList}>
-                返回列表
+                {t('redemptions.back_to_list')}
               </Button>
             </div>
             <div className="rg-code-list">
@@ -491,8 +427,10 @@ export const RedemptionGenerate: React.FC = () => {
                     type="text"
                     size="small"
                     icon={<CopyOutlined />}
+                    aria-label={t('redemptions.copy_code')}
                     onClick={async () => {
-                      if (await copyToClipboard(code)) message.success('已复制');
+                      if (await copyToClipboard(code)) message.success(t('common.copied'));
+                      else message.error(t('logs.copy_failed'));
                     }}
                   />
                 </div>
@@ -508,121 +446,61 @@ export const RedemptionGenerate: React.FC = () => {
           onFinish={(v) => void handleSubmit(v)}
           className="rg-stack"
         >
-          {/* Section 1: 活动信息 */}
           <section className="rg-section">
             <div className="rg-section-head">
-              <div className="rg-section-title">活动信息</div>
+              <div className="rg-section-title">{t('ui_marketing.campaign_settings')}</div>
             </div>
             <div className="rg-section-body">
               <Row gutter={12}>
                 <Col xs={24} md={14}>
-                  <Form.Item name="name" label="活动名称 / 分组 ID" rules={[{ required: true, message: '请输入活动名称' }]}>
-                    <Input placeholder="例如：LAUNCH-2026" maxLength={64} />
+                  <Form.Item name="name" label={t('ui_marketing.campaign_name')} extra={t('ui_marketing.campaign_grouping')} rules={[{ required: true, whitespace: true, message: <FieldError token="name_required" /> }]}>
+                    <Input placeholder={t('ui_marketing.name_example')} maxLength={64} />
                   </Form.Item>
                 </Col>
                 <Col xs={24} md={10}>
-                  <Form.Item name="prefix" label="兑换码前缀">
+                  <Form.Item name="prefix" label={t('ui_marketing.code_prefix')}>
                     <Input placeholder="LAIAI" maxLength={16} />
                   </Form.Item>
                 </Col>
               </Row>
               <Form.Item
                 name="remark"
-                label="管理员备注"
-                extra="仅后台管理员可见，方便区分推广渠道或补偿批次。"
+                label={t('ui_marketing.admin_note')}
+                extra={t('ui_marketing.note_hint')}
               >
-                <Input maxLength={500} placeholder="例如：渠道推广发放 / 客户补偿" />
+                <Input maxLength={500} placeholder={t('ui_marketing.note_example')} />
               </Form.Item>
               <Form.Item
                 name="code_type"
-                label="兑换券类型"
-                rules={[{ required: true }]}
+                label={t('ui_marketing.code_type')}
+                rules={[{ required: true, message: <FieldError /> }]}
                 extra={
                   codeType === 'model_voucher'
-                    ? '模型代金券可限定适用模型并设置专属折扣倍率。'
-                    : '余额兑换码核销后直接充入用户账本钱包余额。'
+                    ? t('ui_marketing.voucher_credit')
+                    : t('ui_marketing.balance_credit')
                 }
               >
                 <TwoChoiceButtons
                   options={[
-                    { label: '余额兑换码', value: 'balance' },
-                    { label: '模型代金券', value: 'model_voucher' },
+                    { label: t('ui_marketing.balance_code'), value: 'balance' },
+                    { label: t('ui_marketing.model_voucher'), value: 'model_voucher' },
                   ]}
                 />
               </Form.Item>
             </div>
           </section>
 
-          {/* Section 2: 适用模型与折扣 */}
-          {codeType === 'model_voucher' && (
-            <section className="rg-section">
-              <div className="rg-section-head">
-                <div className="rg-section-title">适用模型与折扣</div>
-                <div className="rg-page-desc">选择该代金券可抵扣的模型，已选 {selectedMids.length} 个。</div>
-              </div>
-              <div className="rg-section-body">
-                <div
-                  style={{
-                    padding: '8px 10px',
-                    marginBottom: 10,
-                    borderRadius: 6,
-                    background: 'var(--ant-color-fill-quaternary)',
-                    border: '1px solid var(--ant-color-border-secondary)',
-                  }}
-                >
-                  <Row gutter={12} align="middle">
-                    <Col xs={24} sm={8}>
-                      <Form.Item
-                        name="voucher_discount"
-                        label="券折扣倍率"
-                        extra="例如 0.85 代表 8.5 折"
-                        style={{ marginBottom: 0 }}
-                      >
-                        <InputNumber
-                          min={0.01}
-                          max={2}
-                          step={0.05}
-                          precision={3}
-                          style={{ width: '100%' }}
-                          suffix="x"
-                        />
-                      </Form.Item>
-                    </Col>
-                    <Col xs={24} sm={16}>
-                      <div style={{ fontSize: 12, lineHeight: 1.5, color: 'var(--ant-color-text-secondary)' }}>
-                        <div>
-                          <Text strong style={{ fontSize: 12 }}>折扣生效规则：</Text>
-                          当前统一倍率预览为{' '}
-                          <Text strong style={{ fontSize: 12 }}>{formatZhe(voucherDiscount)}</Text>
-                        </div>
-                        <div>计费时仍受模型全站最低限价保护。</div>
-                      </div>
-                    </Col>
-                  </Row>
-                </div>
-                <ModelSelector
-                  selectedMids={selectedMids}
-                  onSelectionChange={setSelectedMids}
-                  allowDuplicateModelId={true}
-                  isLightTheme={isLight}
-                  title="选择适用模型"
-                />
-              </div>
-            </section>
-          )}
-
-          {/* Section 3: 面额与数量 */}
           <section className="rg-section">
             <div className="rg-section-head">
-              <div className="rg-section-title">面额与数量</div>
+              <div className="rg-section-title">{t('ui_marketing.face_quantity')}</div>
             </div>
             <div className="rg-section-body">
               <Row gutter={12}>
                 <Col xs={24} sm={codeType === 'model_voucher' ? 8 : 12}>
                   <Form.Item
                     name="quota"
-                    label={`单码面额 (${currencySymbol})`}
-                    rules={[{ required: true, message: '请输入面额' }]}
+                    label={`${t('ui_marketing.face_per_code')} (${currencySymbol})`}
+                    rules={[{ required: true, type: 'number', min: 0.01, message: <FieldError token="positive_value" /> }]}
                     style={{ marginBottom: 0 }}
                   >
                     <InputNumber min={0.01} step={1} precision={4} style={{ width: '100%' }} />
@@ -632,16 +510,16 @@ export const RedemptionGenerate: React.FC = () => {
                   <Col xs={24} sm={8}>
                     <Form.Item
                       name="worth_quota"
-                      label={`参考面值 (${currencySymbol})`}
-                      extra="仅作展示参考"
+                      label={`${t('ui_marketing.reference_value')} (${currencySymbol})`}
+                      extra={t('ui_marketing.reference_hint')}
                       style={{ marginBottom: 0 }}
                     >
-                      <InputNumber min={0} precision={4} style={{ width: '100%' }} placeholder="可选" />
+                      <InputNumber min={0} precision={4} style={{ width: '100%' }} placeholder={t('ui_marketing.optional')} />
                     </Form.Item>
                   </Col>
                 )}
                 <Col xs={24} sm={codeType === 'model_voucher' ? 8 : 12}>
-                  <Form.Item name="count" label="生成数量 (1–500)" rules={[{ required: true }]} style={{ marginBottom: 0 }}>
+                  <Form.Item name="count" label={t('ui_marketing.quantity')} rules={[{ required: true, type: 'integer', min: 1, max: 500, message: <FieldError token="count_range" /> }]} style={{ marginBottom: 0 }}>
                     <InputNumber min={1} max={500} precision={0} style={{ width: '100%' }} />
                   </Form.Item>
                 </Col>
@@ -649,120 +527,110 @@ export const RedemptionGenerate: React.FC = () => {
             </div>
           </section>
 
-          {/* Section 4: 生效与有效期 */}
           <section className="rg-section">
             <div className="rg-section-head">
-              <div className="rg-section-title">生效与有效期</div>
+              <div className="rg-section-title">{t('ui_marketing.schedule')}</div>
             </div>
             <div className="rg-section-body">
-              <Form.Item name="effective_immediately" label="生效时间" rules={[{ required: true }]}>
+              <Form.Item name="effective_immediately" label={t('ui_marketing.starts')} rules={[{ required: true, message: <FieldError /> }]}>
                 <TwoChoiceButtons
                   options={[
-                    { label: '立即生效', value: true },
-                    { label: '定时生效', value: false },
+                    { label: t('ui_marketing.immediate'), value: true },
+                    { label: t('ui_marketing.scheduled'), value: false },
                   ]}
                 />
               </Form.Item>
               {effectiveNow === false && (
                 <Form.Item
                   name="starts_at"
-                  label="开始生效时间"
-                  rules={[{ required: true, message: '请选择开始时间' }]}
+                  label={t('ui_marketing.starts')}
+                  rules={[{ required: true, message: <FieldError token="choose_start" /> }]}
                 >
                   <QuickTimeInput
                     baseTime={dayjs()}
                     disabledDate={(current) => Boolean(current) && current < dayjs().startOf('day')}
-                    placeholder="选择开始生效时间"
+                    placeholder={t('ui_marketing.choose_start')}
                   />
                 </Form.Item>
               )}
-              <Form.Item name="permanent" label="兑换码有效期" rules={[{ required: true }]}>
+              <Form.Item name="permanent" label={t('ui_marketing.redeem_until')} extra={codeType === 'model_voucher' ? t('ui_marketing.deadline_hint') : undefined} rules={[{ required: true, message: <FieldError /> }]}>
                 <TwoChoiceButtons
                   options={[
-                    { label: '永久有效', value: true },
-                    { label: '设置过期时间', value: false },
+                    { label: t('ui_marketing.no_expiry'), value: true },
+                    { label: t('ui_marketing.set_expiry'), value: false },
                   ]}
                 />
               </Form.Item>
               {permanent === false && (
                 <Form.Item
                   name="expires_at"
-                  label="过期时间"
-                  rules={[{ required: true, message: '请选择过期时间' }]}
+                  label={t('ui_marketing.redeem_until')}
+                  dependencies={['effective_immediately', 'starts_at']}
+                  validateFirst
+                  rules={[
+                    { required: true, message: <FieldError token="choose_expiry" /> },
+                    {
+                      validator: async (_, end: Dayjs) => {
+                        if (!end.isAfter(dayjs())) throw new Error();
+                      },
+                      message: <FieldError token="future_expiry" />,
+                    },
+                    ({ getFieldValue }) => ({
+                      validator: async (_, end: Dayjs) => {
+                        const start = getFieldValue('starts_at');
+                        if (!getFieldValue('effective_immediately') && start && !end.isAfter(start)) throw new Error();
+                      },
+                      message: <FieldError token="date_order" />,
+                    }),
+                  ]}
                 >
                   <QuickTimeInput
                     baseTime={baseForExpiry}
                     disabledDate={(current) => Boolean(current) && current < baseForExpiry.startOf('day')}
-                    placeholder="选择过期时间"
+                    placeholder={t('ui_marketing.choose_expiry')}
                   />
                 </Form.Item>
               )}
             </div>
           </section>
 
-          {/* Section 5: 核销后有效期（仅模型代金券） */}
-          {codeType === 'model_voucher' && (
-            <section className="rg-section">
-              <div className="rg-section-head">
-                <div className="rg-section-title">核销后有效期</div>
-              </div>
-              <div className="rg-section-body">
-                <Form.Item name="grant_permanent" label="代金券核销后" rules={[{ required: true }]}>
-                  <TwoChoiceButtons
-                    options={[
-                      { label: '永久有效', value: true },
-                      { label: '设置有效天数', value: false },
-                    ]}
-                  />
-                </Form.Item>
-                {grantPermanent === false && (
-                  <Form.Item name="valid_days" label="有效天数" rules={[{ required: true, message: '请设置有效天数' }]}>
-                    <GrantDurationInput />
-                  </Form.Item>
-                )}
-              </div>
-            </section>
-          )}
-
-          {/* Section 6: 核销次数规则 */}
           <section className="rg-section">
             <div className="rg-section-head">
-              <div className="rg-section-title">核销次数规则</div>
+              <div className="rg-section-title">{t('ui_marketing.rules')}</div>
             </div>
             <div className="rg-section-body">
-              <Form.Item name="max_uses_limit" label="单码可用次数" extra="单个兑换码最多被核销的总次数。">
-                <UsageLimitInput max={100000} />
+              <Form.Item name="max_uses_limit" label={t('ui_marketing.code_limit')} extra={t('ui_marketing.code_limit_hint')}>
+                <UsageLimitInput max={100000} label={t('ui_marketing.code_limit')} />
               </Form.Item>
-              <Form.Item name="per_user_limit_ctl" label="每人限领次数" extra="同一用户最多可使用该码的次数。">
-                <UsageLimitInput max={10000} />
+              <Form.Item name="per_user_limit_ctl" label={t('ui_marketing.user_limit')} extra={t('ui_marketing.user_limit_hint')}>
+                <UsageLimitInput max={10000} label={t('ui_marketing.user_limit')} />
               </Form.Item>
             </div>
           </section>
 
-          {/* Section 7: 领取门槛 */}
           <section className="rg-section">
             <div className="rg-section-head">
-              <div className="rg-section-title">领取门槛</div>
-              <div className="rg-page-desc">可按用户当前余额、消费或充值金额限制核销资格。</div>
+              <div className="rg-section-title">{t('ui_marketing.eligibility')}</div>
+              <div className="rg-page-desc" role="status">{t('ui_marketing.eligibility_hint')}</div>
             </div>
             <div className="rg-section-body">
               <Form.Item noStyle shouldUpdate>
                 {() => {
                   const enabled = Boolean(form.getFieldValue('eligibility_enabled'));
                   const rows = [
-                    { on: 'cond_min_balance_on', amount: 'cond_min_balance', label: '最低当前余额' },
-                    { on: 'cond_month_spend_on', amount: 'cond_month_spend', label: '本月最低消费' },
-                    { on: 'cond_total_spend_on', amount: 'cond_total_spend', label: '累计最低消费' },
-                    { on: 'cond_month_recharge_on', amount: 'cond_month_recharge', label: '本月最低充值' },
-                    { on: 'cond_total_recharge_on', amount: 'cond_total_recharge', label: '累计最低充值' },
+                    { on: 'cond_min_balance_on', amount: 'cond_min_balance', label: t('ui_marketing.min_balance') },
+                    { on: 'cond_month_spend_on', amount: 'cond_month_spend', label: t('ui_marketing.min_month_spend') },
+                    { on: 'cond_total_spend_on', amount: 'cond_total_spend', label: t('ui_marketing.min_spend') },
+                    { on: 'cond_month_recharge_on', amount: 'cond_month_recharge', label: t('ui_marketing.min_month_topup') },
+                    { on: 'cond_total_recharge_on', amount: 'cond_total_recharge', label: t('ui_marketing.min_topup') },
                   ];
                   return (
                     <>
-                      <Form.Item name="eligibility_enabled" label="门槛限制" rules={[{ required: true }]}>
+                      <Form.Item name="eligibility_enabled" label={t('ui_marketing.eligibility')} rules={[{ required: true, message: <FieldError /> }]}>
                         <TwoChoiceButtons
                           options={[
-                            { label: '不限制', value: false },
-                            { label: '设置领取条件', value: true },
+                            { label: t('redemptions.unlimited_short'), value: false },
+                            { label: t('ui_marketing.set_conditions'), value: true },
                           ]}
                         />
                       </Form.Item>
@@ -774,17 +642,18 @@ export const RedemptionGenerate: React.FC = () => {
                       ))}
                       {enabled && (
                         <>
-                          <Form.Item name="condition_match" label="条件匹配方式" rules={[{ required: true }]}>
+                          <Form.Item name="condition_match" label={t('ui_marketing.match')} rules={[{ required: true, message: <FieldError /> }]}>
                             <TwoChoiceButtons
                               options={[
-                                { label: '满足全部条件', value: 0 },
-                                { label: '满足任一条件', value: 1 },
+                                { label: t('ui_marketing.match_all'), value: 0 },
+                                { label: t('ui_marketing.match_any'), value: 1 },
                               ]}
                             />
                           </Form.Item>
                           {rows.map((row) => (
                             <Form.Item key={row.on} label={row.label}>
                               <GateAmount
+                                label={row.label}
                                 enabled={Boolean(form.getFieldValue(row.on))}
                                 onToggle={(on) => form.setFieldValue(row.on, on)}
                                 amount={form.getFieldValue(row.amount)}
@@ -803,9 +672,9 @@ export const RedemptionGenerate: React.FC = () => {
           </section>
 
           <div className="rg-footer">
-            <Button size="small" onClick={backToList}>取消</Button>
+            <Button size="small" onClick={backToList}>{t('common.cancel')}</Button>
             <Button size="small" type="primary" loading={submitting} onClick={() => form.submit()}>
-              批量生成兑换码
+              {t('ui_marketing.generate')}
             </Button>
           </div>
         </Form>
@@ -862,6 +731,7 @@ export const RedemptionGenerate: React.FC = () => {
         .redemption-generate .ant-form-item .ant-form-item-label > label {
           font-size: 13px;
           height: auto;
+          white-space: normal;
         }
         .redemption-generate .ant-form-item .ant-form-item-extra {
           margin-top: 2px;
@@ -920,8 +790,8 @@ export const RedemptionGenerate: React.FC = () => {
         }
         .redemption-generate .rg-usage-unit {
           font-size: 13px;
-          line-height: 32px;
-          white-space: nowrap;
+          line-height: 1.35;
+          white-space: normal;
         }
         .redemption-generate .rg-usage-unlimit {
           border: 0;
@@ -967,9 +837,14 @@ export const RedemptionGenerate: React.FC = () => {
           .redemption-generate .rg-usage-count {
             flex: 1;
           }
+          .redemption-generate .rg-usage-unlimit {
+            max-width: 45%;
+            line-height: 1.3;
+            padding: 4px 8px;
+          }
           .redemption-generate .rg-usage .ant-input-number {
-            width: 100%;
-            min-width: 64px;
+            flex: 1;
+            min-width: 76px;
           }
           .redemption-generate .rg-footer {
             flex-wrap: wrap;

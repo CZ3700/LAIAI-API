@@ -763,18 +763,18 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 		ChannelID *uint64  `json:"channel_id"`
 		ModelIDs  []string `json:"model_ids"`
 		Models    []struct {
-			ModelID        string   `json:"model_id"`
-			TargetModelID  string   `json:"target_model_id"`
-			OriginalID     string   `json:"original_id"`
-			ModelAlias     string   `json:"model_alias"`
-			Name           string   `json:"name"`
-			VendorName     string   `json:"vendor_name"`
-			ProviderID     uint64   `json:"provider_id"`
-			APIProviderID  uint64   `json:"api_provider_id"`
-			TypeID         uint64   `json:"type_id"`
-			Features       []string `json:"features"`
-			BillingRuleID  uint64   `json:"billing_rule_id"`
-			ForwardRuleID  uint64   `json:"forward_rule_id"`
+			ModelID        string           `json:"model_id"`
+			TargetModelID  string           `json:"target_model_id"`
+			OriginalID     string           `json:"original_id"`
+			ModelAlias     string           `json:"model_alias"`
+			Name           string           `json:"name"`
+			VendorName     string           `json:"vendor_name"`
+			ProviderID     uint64           `json:"provider_id"`
+			APIProviderID  uint64           `json:"api_provider_id"`
+			TypeID         uint64           `json:"type_id"`
+			Features       []string         `json:"features"`
+			BillingRuleID  uint64           `json:"billing_rule_id"`
+			ForwardRuleID  uint64           `json:"forward_rule_id"`
 			InputUSDPer1M  *decimal.Decimal `json:"input_usd_per_1m"`
 			OutputUSDPer1M *decimal.Decimal `json:"output_usd_per_1m"`
 			FixedUSD       *decimal.Decimal `json:"fixed_usd"`
@@ -1194,22 +1194,6 @@ func (s *Server) v1ImportProbedModels(c *gin.Context) {
 		"total_count":    len(results),
 		"models":         results,
 	})
-}
-
-func resolveChannelUpstreamModelWithMeta(meta v1ChannelMeta, ch *relay.Channel, subID *uint64, targetModel, targetMid string) string {
-	if len(meta.Config) > 0 {
-		var cfg struct {
-			HAModelMapping map[string]map[string]string `json:"ha_model_mapping"`
-		}
-		if json.Unmarshal(meta.Config, &cfg) == nil && subID != nil && *subID > 0 {
-			if subMap := cfg.HAModelMapping[strconv.FormatUint(*subID, 10)]; subMap != nil {
-				if mapped := cmp.Or(strings.TrimSpace(subMap[targetMid]), strings.TrimSpace(subMap[targetModel])); mapped != "" {
-					return mapped
-				}
-			}
-		}
-	}
-	return ch.UpstreamModel(targetModel)
 }
 
 func categoryProbeEndpoint(category string) string {
@@ -2034,38 +2018,25 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 
 	meta := s.loadV1ChannelMetaMap()[ch.ID]
 	chCopy := ch
+	primary, subs, targetErr := s.v1ProbeTargets(s.db.WithContext(ctx), &chCopy, meta, req.SubChannelID)
+	if targetErr != nil {
+		fail(c, http.StatusBadRequest, "channel upstream unavailable")
+		return
+	}
 	var activeSubID *uint64
 	upstreamSource := "渠道直连配置"
-	if req.SubChannelID != nil && *req.SubChannelID > 0 {
-		activeSubID = req.SubChannelID
-		if subCfg, found := s.findV1ChannelConfig(*req.SubChannelID); found {
-			upstreamSource = "高可用子渠道: " + subCfg.Name
-			if subCfg.BaseURL != "" {
-				chCopy.BaseURL = subCfg.BaseURL
-			}
-			if subCfg.APIKeyEnc != "" {
-				chCopy.CredentialEnc = subCfg.APIKeyEnc
-			}
-			if subCfg.ProviderType != "" {
-				chCopy.Provider = mapTkeProviderToRelay(subCfg.ProviderType)
-			}
-		}
-	} else if primary, _ := s.resolveV1SubChannels(meta.PresetID, meta.Config); primary != nil {
-		pID := primary.ID
-		activeSubID = &pID
-		isDirectPreset := meta.PresetID != nil && *meta.PresetID > 0 && meta.RawProviderType != "high_availability_group"
-		if isDirectPreset {
-			upstreamSource = "上游配置预设: " + primary.Name
+	if primary != nil {
+		activeSubID = &primary.ID
+		if len(subs) > 0 {
+			upstreamSource = "高可用子渠道: " + primary.Name
 		} else {
-			upstreamSource = "高可用首项子渠道: " + primary.Name
+			upstreamSource = "上游配置预设: " + primary.Name
 		}
-		if primary.BaseURL != "" && (isDirectPreset || chCopy.BaseURL == "" || chCopy.BaseURL == "https://api.openai.com") {
+		if primary.BaseURL != "" {
 			chCopy.BaseURL = primary.BaseURL
 		}
-		if primary.APIKeyEnc != "" {
-			chCopy.CredentialEnc = primary.APIKeyEnc
-		}
-		if isDirectPreset && primary.ProviderType != "" {
+		chCopy.CredentialEnc = primary.APIKeyEnc
+		if primary.ProviderType != "" {
 			chCopy.Provider = mapTkeProviderToRelay(primary.ProviderType)
 		}
 	}
@@ -2074,8 +2045,7 @@ func (s *Server) v1TestChannel(c *gin.Context) {
 	var binding pricing.ModelRuleBinding
 	_ = s.db.WithContext(ctx).Where("model = ?", targetModel).First(&binding).Error
 	captureEnabled := binding.IsActive == 1 && binding.EnableLogContent == 1
-	targetMid := cmp.Or(binding.Mid, ext.Mid, rawInputModel)
-	upstreamModel := resolveChannelUpstreamModelWithMeta(meta, &chCopy, activeSubID, targetModel, targetMid)
+	upstreamModel := chCopy.UpstreamModel(targetModel)
 
 	_, _, _, typeName, _ := v1compat.InferModelProviderAndType("", "", targetModel)
 	resolvedTypeID := cmp.Or(binding.TypeID, ext.TypeID)

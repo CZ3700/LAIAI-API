@@ -1,57 +1,30 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import {
-  Button,
-  Card,
-  Col,
-  DatePicker,
-  Grid,
-  Modal,
-  Radio,
-  Row,
-  Spin,
-  Statistic,
-  Table,
-  Tabs,
-  Tag,
-  Typography,
-} from 'antd';
-import dayjs, { type Dayjs } from 'dayjs';
+import React, { useEffect, useState } from 'react';
+import { Alert, Button, DatePicker, Grid, Modal, Select, Spin, Table, Typography } from 'antd';
+import { useTranslation } from 'react-i18next';
+import type { Dayjs } from 'dayjs';
 import { coreApi } from '../utils/request';
-import { useThemeStore } from '../store/theme';
-import useSettingsStore from '../store/settings';
-import { formatApiDateTime } from '../utils/timedisplay';
+import { formatApiDateTime, resolveTimedisplay } from '../utils/timedisplay';
+import { timedisplayNow, toCalendarDateRangeParams } from '../utils/dateRangeParams';
+import { toDisplayLocale } from '../utils/language';
 import type { WalletTabKey } from './WalletBalanceDisplay';
+import { walletAmount, walletEntryLabel } from './walletDisplay';
 import MobileCardList, { MobileCard, CardRow } from './MobileCardList';
+import './walletDetails.css';
 
-const { Text } = Typography;
-
-type PresetKey = 'today' | 'yesterday' | 'thisMonth' | 'lastMonth' | 'thisYear' | 'lastHalfYear' | 'lastYear' | 'all';
-
-const PRESET_OPTIONS: Array<{ key: PresetKey; label: string }> = [
-  { key: 'today', label: '当日' },
-  { key: 'yesterday', label: '前一日' },
-  { key: 'thisMonth', label: '当月' },
-  { key: 'lastMonth', label: '上月' },
-  { key: 'thisYear', label: '当年' },
-  { key: 'lastHalfYear', label: '最近半年' },
-  { key: 'lastYear', label: '最近一年' },
-  { key: 'all', label: '全部' },
-];
-
-const RECHARGE_TYPE_META: Record<string, { label: string; color: string }> = {
-  online_recharge: { label: '在线充值', color: 'green' },
-  admin_add: { label: '后台加款', color: 'blue' },
-  admin_deduct: { label: '后台扣款', color: 'red' },
-  admin_override: { label: '余额订正', color: 'gold' },
-  gift: { label: '活动赠送/补偿', color: 'purple' },
-  redemption: { label: '兑换码入账', color: 'cyan' },
-  redemption_refund: { label: '兑换码退回', color: 'volcano' },
-  ark_video_consume: { label: '方舟视频消费', color: 'default' },
-  ark_video_refund: { label: '方舟视频退款', color: 'lime' },
+const presetLabels = {
+  today: 'logs.range_today', yesterday: 'logs.range_yesterday',
+  thisMonth: 'logs.range_this_month', lastMonth: 'dashboard.last_month',
+  thisYear: 'ui_shared.wallet_since_jan', lastHalfYear: 'ui_shared.wallet_half',
+  lastYear: 'ui_shared.wallet_year', all: 'common.all',
 };
+type PresetKey = keyof typeof presetLabels;
+const tabLabels = {
+  system: 'ui_shared.wallet_credit', gift: 'ui_shared.wallet_gifts', commission: 'ui_shared.wallet_commission',
+};
+const pageSize = 10;
 
 function getPresetRange(key: PresetKey): [Dayjs, Dayjs] | null {
-  const now = dayjs();
+  const now = timedisplayNow();
   switch (key) {
     case 'today':
       return [now.startOf('day'), now.endOf('day')];
@@ -74,29 +47,6 @@ function getPresetRange(key: PresetKey): [Dayjs, Dayjs] | null {
     case 'all':
     default:
       return null;
-  }
-}
-
-function getPrefix(preset: PresetKey | null): string {
-  switch (preset) {
-    case 'today':
-      return '当日';
-    case 'yesterday':
-      return '前一日';
-    case 'thisMonth':
-      return '当月';
-    case 'lastMonth':
-      return '上月';
-    case 'thisYear':
-      return '当年';
-    case 'lastHalfYear':
-      return '近半年';
-    case 'lastYear':
-      return '近一年';
-    case 'all':
-      return '全部';
-    default:
-      return '筛选期内';
   }
 }
 
@@ -125,292 +75,195 @@ interface WalletDetailsPayload {
     period_commission_clawback: number;
     period_commission_transfer: number;
   };
+  system_total: number;
+  gift_total: number;
+  commission_total: number;
   system_entries: WalletEntry[];
   gift_entries: WalletEntry[];
   commission_entries: WalletEntry[];
 }
 
 export interface WalletDetailsModalProps {
-  user: any | null;
+  user: { id: number; display_name?: string; email?: string } | null;
   initialTab?: WalletTabKey;
   onClose: () => void;
 }
 
-export const WalletDetailsModal: React.FC<WalletDetailsModalProps> = ({
-  user,
-  initialTab = 'system',
-  onClose,
-}) => {
-  const { themeMode } = useThemeStore();
-  const isLight = themeMode === 'light';
-  const { settings } = useSettingsStore();
-  const currencySymbol = settings?.currency?.currency_symbol || '$';
-  const screens = Grid.useBreakpoint();
-  const isMobile = Boolean(screens.xs);
-
-  const [activeTab, setActiveTab] = useState<WalletTabKey>(initialTab);
-  const [activePreset, setActivePreset] = useState<PresetKey | null>('thisMonth');
-  const [range, setRange] = useState<[Dayjs, Dayjs] | null>(() => getPresetRange('thisMonth'));
-  const [loading, setLoading] = useState(false);
-  const [details, setDetails] = useState<WalletDetailsPayload | null>(null);
-
-  useEffect(() => {
-    if (user) {
-      setActiveTab(initialTab || 'system');
-    }
-  }, [user, initialTab]);
-
-  const fetchDetails = useCallback(async () => {
-    if (!user?.id) return;
-    setLoading(true);
-    try {
-      const params: Record<string, string> = {};
-      if (range && range[0] && range[1]) {
-        params.start_date = range[0].format('YYYY-MM-DD');
-        params.end_date = range[1].format('YYYY-MM-DD');
-      }
-      const res: any = await coreApi.get(`/admin/users/${user.id}/wallet-details`, { params });
-      setDetails(res as WalletDetailsPayload);
-    } catch {
-      setDetails(null);
-    } finally {
-      setLoading(false);
-    }
-  }, [user?.id, range]);
-
-  useEffect(() => {
-    if (user?.id) {
-      void fetchDetails();
-    }
-  }, [user?.id, fetchDetails]);
-
-  const handlePresetClick = (key: PresetKey) => {
-    setActivePreset(key);
-    setRange(getPresetRange(key));
-  };
-
-  const handleReset = () => {
-    setActivePreset('thisMonth');
-    setRange(getPresetRange('thisMonth'));
-  };
-
-  const prefix = getPrefix(activePreset);
-  const sum = details?.summary;
-  const statCardStyle: React.CSSProperties = {
-    background: isLight ? '#fafafa' : 'rgba(255,255,255,0.03)',
-    border: `1px solid ${isLight ? '#e4e4e7' : '#27272a'}`,
-    borderRadius: 8,
-  };
-  const statValStyle: React.CSSProperties = {
-    fontSize: 16,
-    fontWeight: 600,
-    fontFamily: 'ui-monospace, monospace',
-  };
-
-  const makeColumns = (isCommission = false) => [
-    {
-      title: '订单号',
-      dataIndex: 'order_no',
-      width: 170,
-      ellipsis: true,
-      render: (v: string) =>
-        v ? <Text code copyable={{ text: v }} style={{ fontSize: 11 }}>{v}</Text> : <Text type="secondary">-</Text>,
-    },
-    {
-      title: '类型',
-      dataIndex: 'recharge_type',
-      width: 120,
-      render: (v: string, r: WalletEntry) => {
-        if (isCommission) {
-          return <Tag color={r.amount >= 0 ? 'gold' : 'default'}>{r.ref_type || '佣金变动'}</Tag>;
-        }
-        const meta = RECHARGE_TYPE_META[v] || { label: r.ref_type || v || '流水', color: 'default' };
-        return <Tag color={meta.color} style={{ margin: 0 }}>{meta.label}</Tag>;
-      },
-    },
-    {
-      title: '金额',
-      dataIndex: 'amount',
-      width: 130,
-      render: (v: number) => {
-        const num = Number(v || 0);
-        const pos = num >= 0;
-        return (
-          <Text strong style={{ fontFamily: 'ui-monospace, monospace', color: pos ? '#16a34a' : '#dc2626' }}>
-            {pos ? '+' : ''}{currencySymbol}{num.toFixed(6)}
-          </Text>
-        );
-      },
-    },
-    {
-      title: '时间',
-      dataIndex: 'created_at',
-      width: 160,
-      render: (v: string) => (v ? formatApiDateTime(v) : '-'),
-    },
-    {
-      title: '备注',
-      dataIndex: 'remark',
-      ellipsis: true,
-      render: (v: string) => v || '-',
-    },
-  ];
-
-  const renderStatRow = (items: Array<{ title: string; value: number }>) => (
-    <Row gutter={[10, 10]} style={{ marginBottom: 14 }}>
-      {items.map((it) => (
-        <Col key={it.title} xs={12} md={6}>
-          <Card size="small" style={statCardStyle} styles={{ body: { padding: '10px 12px' } }}>
-            <Statistic
-              title={<span style={{ fontSize: 12 }}>{it.title}</span>}
-              value={Number(it.value || 0)}
-              precision={6}
-              prefix={currencySymbol}
-              styles={{ content: statValStyle }}
-            />
-          </Card>
-        </Col>
-      ))}
-    </Row>
-  );
-
-  const renderEntries = (entries: WalletEntry[], isCommission: boolean, emptyText: string) =>
-    isMobile ? (
-      <MobileCardList
-        rowKey="id"
-        dataSource={entries}
-        compact
-        pagination={{ pageSize: 8, size: 'small', showSizeChanger: false }}
-        renderCard={(r: WalletEntry) => {
-          const num = Number(r.amount || 0);
-          const pos = num >= 0;
-          const meta = isCommission
-            ? { label: r.ref_type || '佣金变动', color: pos ? 'gold' : 'default' }
-            : RECHARGE_TYPE_META[r.recharge_type] || { label: r.ref_type || r.recharge_type || '流水', color: 'default' };
-          return (
-            <MobileCard
-              compact
-              title={
-                <Text strong style={{ fontFamily: 'ui-monospace, monospace', fontSize: 13, color: pos ? '#16a34a' : '#dc2626' }}>
-                  {pos ? '+' : ''}{currencySymbol}{num.toFixed(6)}
-                </Text>
-              }
-              extra={<Tag color={meta.color} style={{ margin: 0, fontSize: 11 }}>{meta.label}</Tag>}
-            >
-              <CardRow compact label="订单号">
-                {r.order_no ? <Text code copyable={{ text: r.order_no }} style={{ fontSize: 11 }}>{r.order_no}</Text> : <Text type="secondary">-</Text>}
-              </CardRow>
-              <CardRow compact label="时间">{r.created_at ? formatApiDateTime(r.created_at) : '-'}</CardRow>
-              {r.remark && <CardRow compact label="备注"><span style={{ wordBreak: 'break-word' }}>{r.remark}</span></CardRow>}
-            </MobileCard>
-          );
-        }}
-      />
-    ) : (
-      <Table
-        size="small"
-        rowKey="id"
-        dataSource={entries}
-        columns={makeColumns(isCommission)}
-        scroll={{ x: 680 }}
-        pagination={{ pageSize: 8, size: 'small', showSizeChanger: false }}
-        locale={{ emptyText }}
-      />
-    );
-
+export function WalletDetailsModal({ user, initialTab = 'system', onClose }: WalletDetailsModalProps) {
+  const { t } = useTranslation();
   return (
     <Modal
-      title={`${user?.display_name || user?.email || ''} 的钱包明细`}
+      title={<div className="wallet-title">
+        {t('ui_shared.wallet_title')} <span>{user?.display_name || user?.email}</span>
+      </div>}
       open={Boolean(user)}
       onCancel={onClose}
       footer={null}
-      width={isMobile ? 'calc(100vw - 24px)' : 840}
+      width={840}
       centered
       destroyOnHidden
     >
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 12 }}>
-        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-          <Radio.Group
-            size="small"
-            value={activePreset || undefined}
-            onChange={(e) => handlePresetClick(e.target.value as PresetKey)}
-            style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}
-          >
-            {PRESET_OPTIONS.map((p) => (
-              <Radio.Button key={p.key} value={p.key}>
-                {p.label}
-              </Radio.Button>
-            ))}
-          </Radio.Group>
-          <Button type="link" size="small" onClick={handleReset} style={{ paddingInline: 4 }}>
-            重置
-          </Button>
-        </div>
-        <DatePicker.RangePicker
-          style={{ width: '100%' }}
-          value={range}
-          onChange={(vals) => {
-            setActivePreset(null);
-            setRange(vals && vals[0] && vals[1] ? [vals[0], vals[1]] : null);
-          }}
-        />
-      </div>
-
-      <Spin spinning={loading}>
-        <Tabs
-          activeKey={activeTab}
-          onChange={(k) => setActiveTab(k as WalletTabKey)}
-          items={[
-            {
-              key: 'system',
-              label: '账户钱包明细',
-              children: (
-                <>
-                  {renderStatRow([
-                    { title: '当前账户余额', value: sum?.balance ?? Number(user?.balance || 0) },
-                    { title: `${prefix}充值记录`, value: sum?.period_recharge ?? 0 },
-                    { title: `${prefix}消费合计`, value: sum?.period_spend ?? 0 },
-                    { title: '历史全部消费合计', value: sum?.total_spend ?? Number(user?.spend || 0) },
-                  ])}
-                  {renderEntries(details?.system_entries || [], false, '该期间暂无账户钱包明细')}
-                </>
-              ),
-            },
-            {
-              key: 'gift',
-              label: '赠额与活动明细',
-              children: (
-                <>
-                  {renderStatRow([
-                    { title: `${prefix}获赠合计`, value: sum?.period_gift ?? 0 },
-                    { title: '历史累计获赠', value: sum?.total_gift ?? Number(user?.gift_received || 0) },
-                    { title: `${prefix}兑换码入账`, value: sum?.period_redemption ?? 0 },
-                    { title: `${prefix}活动/补偿入账`, value: sum?.period_admin_gift ?? 0 },
-                  ])}
-                  {renderEntries(details?.gift_entries || [], false, '该期间暂无赠额与活动明细')}
-                </>
-              ),
-            },
-            {
-              key: 'commission',
-              label: '佣金钱包明细',
-              children: (
-                <>
-                  {renderStatRow([
-                    { title: '当前佣金余额', value: sum?.commission_balance ?? Number(user?.commission_balance || 0) },
-                    { title: `${prefix}返佣入账`, value: sum?.period_commission_earned ?? 0 },
-                    { title: `${prefix}佣金扣回`, value: sum?.period_commission_clawback ?? 0 },
-                    { title: `${prefix}划转支出`, value: sum?.period_commission_transfer ?? 0 },
-                  ])}
-                  {renderEntries(details?.commission_entries || [], true, '该期间暂无佣金钱包明细')}
-                </>
-              ),
-            },
-          ]}
-        />
-      </Spin>
+      {user && <WalletActivity key={user.id} userId={user.id} initialTab={initialTab} />}
     </Modal>
   );
-};
+}
+
+function WalletActivity({ userId, initialTab }: { userId: number; initialTab: WalletTabKey }) {
+  const { t, i18n } = useTranslation();
+  const locale = toDisplayLocale(i18n.language);
+  const mobile = !Grid.useBreakpoint().md;
+  const [tab, setTab] = useState(initialTab);
+  const [preset, setPreset] = useState<PresetKey | null>('thisMonth');
+  const [range, setRange] = useState(() => getPresetRange('thisMonth'));
+  const [page, setPage] = useState(1);
+  const [retry, setRetry] = useState(0);
+  const [details, setDetails] = useState<WalletDetailsPayload | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setFailed(false);
+    coreApi.get<unknown, WalletDetailsPayload>(`/admin/users/${userId}/wallet-details`, {
+      params: { tab, page, page_size: pageSize, ...toCalendarDateRangeParams(range) },
+      signal: controller.signal,
+      handleErrorInline: true,
+    }).then((result) => {
+      if (controller.signal.aborted) return;
+      if (!result?.summary || !Array.isArray(result[`${tab}_entries`]) ||
+          !Number.isInteger(result[`${tab}_total`])) {
+        setFailed(true);
+        return;
+      }
+      const last = Math.max(1, Math.ceil(result[`${tab}_total`] / pageSize));
+      if (page > last) setPage(last);
+      else setDetails(result);
+    }).catch(() => {
+      if (!controller.signal.aborted) setFailed(true);
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoading(false);
+    });
+    return () => controller.abort();
+  }, [userId, page, range, tab, retry]);
+
+  function selectPeriod(value: PresetKey) {
+    setPage(1);
+    setPreset(value);
+    setRange(getPresetRange(value));
+  }
+
+  function updateBoundary(side: 0 | 1, date: Dayjs | null) {
+    if (!date) return selectPeriod('all');
+    const start = side === 0 ? date : range?.[0];
+    const end = side === 1 ? date : range?.[1];
+    const valid = start && end && !start.isAfter(end, 'day');
+    setRange(valid ? [start, end] : [date, date]);
+    setPreset(null);
+    setPage(1);
+  }
+
+  const sum = details?.summary;
+  const stats = {
+    system: [
+      ['wallet_balance', sum?.balance], ['wallet_net', sum?.period_recharge],
+      ['wallet_used', sum?.period_spend], ['wallet_spend', sum?.total_spend],
+    ],
+    gift: [
+      ['wallet_net_gift', sum?.period_gift], ['wallet_credited', sum?.total_gift],
+      ['wallet_code', sum?.period_redemption], ['wallet_other_gift', sum?.period_admin_gift],
+    ],
+    commission: [
+      ['wallet_commission', sum?.commission_balance], ['wallet_earned', sum?.period_commission_earned],
+      ['wallet_claw', sum?.period_commission_clawback], ['wallet_out', sum?.period_commission_transfer],
+    ],
+  } as const;
+  const entries = details?.[`${tab}_entries`] || [];
+  const pagination = {
+    current: page, pageSize, total: details?.[`${tab}_total`], showSizeChanger: false,
+    onChange: setPage, size: 'small' as const, hideOnSinglePage: true,
+  };
+  const type = (r: WalletEntry) => t(walletEntryLabel(r, tab === 'commission'));
+  const order = (r: WalletEntry) => r.order_no
+    ? <Typography.Text code copyable={{ text: r.order_no }}>{r.order_no}</Typography.Text> : '—';
+  const amount = (r: WalletEntry) => (
+    <strong className={r.amount > 0 ? 'wallet-in' : r.amount < 0 ? 'wallet-out' : undefined}>
+      {walletAmount(r.amount, locale, true)}
+    </strong>
+  );
+
+  return (
+    <div className="wallet-activity">
+      <div className="wallet-range">
+        <Select
+          aria-label={t('ui_shared.wallet_period')}
+          placeholder={t('dashboard.custom')}
+          value={preset}
+          options={Object.entries(presetLabels).map(([value, key]) => ({ value, label: t(key) }))}
+          onChange={selectPeriod}
+          popupMatchSelectWidth={false}
+        />
+        <div className="wallet-bounds">
+          {([0, 1] as const).map((side) => {
+            const label = t(side === 0 ? 'logs.start_date' : 'logs.end_date');
+            return <DatePicker
+              key={side} aria-label={label} placeholder={label} value={range?.[side] || null}
+              onChange={(date) => updateBoundary(side, date)} inputReadOnly={mobile}
+              suffixIcon={mobile ? null : undefined}
+            />;
+          })}
+        </div>
+        <Button type="text" onClick={() => selectPeriod('thisMonth')}>{t('logs.reset')}</Button>
+      </div>
+      <div className="wallet-tabs">
+        {(Object.keys(tabLabels) as WalletTabKey[]).map((key) => (
+          <button key={key} type="button" aria-pressed={tab === key}
+            onClick={() => { setTab(key); setPage(1); }}>
+            {t(tabLabels[key])}
+          </button>
+        ))}
+      </div>
+      <div className="wallet-results" aria-busy={loading}>
+        {loading ? <Spin /> : failed ? (
+          <Alert type="error" message={t('ui_shared.wallet_error')} action={
+            <Button onClick={() => setRetry((x) => x + 1)}>{t('common.try_again')}</Button>
+          } />
+        ) : <>
+          <dl className="wallet-stats">
+            {stats[tab].map(([label, value]) => <div key={label}>
+              <dt>{t('ui_shared.' + label)}</dt><dd>{walletAmount(value, locale)}</dd>
+            </div>)}
+          </dl>
+          <p className="wallet-zone">
+            USD · {resolveTimedisplay()} {tab === 'system' && t('ui_shared.wallet_history')}
+          </p>
+          {mobile ? (
+            <MobileCardList
+              dataSource={entries} pagination={pagination} paginationMode="remote" rowKey="id" compact
+              renderCard={(entry) => (
+                <MobileCard title={type(entry)} extra={amount(entry)} compact>
+                  <CardRow compact label={t('wallet.order_no')}>{order(entry)}</CardRow>
+                  <CardRow compact label={t('common.time')}>{formatApiDateTime(entry.created_at)}</CardRow>
+                  {entry.remark && <CardRow compact label={t('common.remark')}>{entry.remark}</CardRow>}
+                </MobileCard>
+              )}
+            />
+          ) : (
+            <Table<WalletEntry> rowKey="id" size="small" scroll={{ x: 680 }} pagination={pagination}
+              dataSource={entries}
+              columns={[
+                { title: t('wallet.order_no'), render: (_, r) => order(r) },
+                { title: t('common.type'), render: (_, r) => type(r) },
+                { title: t('finance.amount'), align: 'right', render: (_, r) => amount(r) },
+                { title: t('common.time'), render: (_, r) => formatApiDateTime(r.created_at) },
+                { title: t('common.remark'), dataIndex: 'remark' },
+              ]}
+            />
+          )}
+        </>}
+      </div>
+    </div>
+  );
+}
 
 export default WalletDetailsModal;

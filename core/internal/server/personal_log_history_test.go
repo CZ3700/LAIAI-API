@@ -117,7 +117,9 @@ func checkPersonalLogHistory(t *testing.T, app *gin999, db *gorm.DB) {
 		if r.Code != 200 || err != nil || len(rows) != 4 || len(rows[0]) != 8 || rows[0][1] != "log_id" {
 			t.Fatalf("CSV status=%d rows=%d error=%v", r.Code, len(rows), err)
 		}
-		for i, want := range []string{"own-old", "own-tie", "own-recent"} {
+		// The CSV must contain the same newest records as the list, even
+		// when a backfilled archive entry has a larger ID.
+		for i, want := range all {
 			if rows[i+1][1] != want || rows[i+1][7] != "0.125" {
 				t.Errorf("CSV unexpected row %d", i+1)
 			}

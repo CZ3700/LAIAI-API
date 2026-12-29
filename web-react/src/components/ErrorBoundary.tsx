@@ -1,3 +1,5 @@
+import { chunkFailure, recoverRoute } from '../utils/recovery';
+import i18n from '../i18n';
 import React, { Component, type ReactNode, type ErrorInfo } from 'react';
 import { Result, Button } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
@@ -24,35 +26,10 @@ export class ErrorBoundary extends Component<Props, State> {
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error('ErrorBoundary caught an error:', error, errorInfo);
-    const msg = String(error?.message || '');
-    // 针对 Vite 开发环境下依赖重编译后客户端保留旧模块哈希导致的 React 双实例 / 钩子未绑定异常，执行自动防抖重载
-    if (
-      msg.includes('useSyncExternalStore') ||
-      msg.includes('Invalid hook call') ||
-      msg.includes('Outdated Optimize Dep') ||
-      msg.includes('Failed to fetch dynamically imported module')
-    ) {
-      try {
-        const key = '__tb_vite_dep_auto_reload__';
-        const last = sessionStorage.getItem(key);
-        const now = Date.now();
-        if (!last || now - parseInt(last, 10) > 4000) {
-          sessionStorage.setItem(key, String(now));
-          const url = new URL(window.location.href);
-          url.searchParams.set('_tb_ts', String(now));
-          window.location.replace(url.toString());
-        }
-      } catch {
-        // Ignore storage errors in restricted mobile WebViews
-      }
-    }
+    recoverRoute(error);
   }
 
-  private handleReload = () => {
-    const url = new URL(window.location.href);
-    url.searchParams.set('_tb_ts', String(Date.now()));
-    window.location.replace(url.toString());
-  };
+  private handleReload = () => window.location.reload();
 
   private handleReset = () => {
     this.setState({ hasError: false, error: null });
@@ -64,11 +41,8 @@ export class ErrorBoundary extends Component<Props, State> {
         <div style={{ padding: '32px 16px', display: 'flex', justifyContent: 'center' }}>
           <Result
             status="error"
-            title={this.props.fallbackTitle || '页面加载异常'}
-            subTitle={
-              this.state.error?.message ||
-              '当前页面加载失败，可能是组件缓存或资源更新导致，请点击刷新重试。'
-            }
+            title={this.props.fallbackTitle || i18n.t('common.page_error')}
+            subTitle={i18n.t('common.page_retry_hint')}
             extra={[
               <Button
                 type="primary"
@@ -76,10 +50,10 @@ export class ErrorBoundary extends Component<Props, State> {
                 icon={<ReloadOutlined />}
                 onClick={this.handleReload}
               >
-                刷新页面
+                {i18n.t('common.refresh')}
               </Button>,
-              <Button key="retry" onClick={this.handleReset}>
-                重试加载
+              !chunkFailure(this.state.error) && <Button key="retry" onClick={this.handleReset}>
+                {i18n.t('common.try_again')}
               </Button>,
             ]}
           />

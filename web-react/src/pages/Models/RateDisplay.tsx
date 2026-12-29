@@ -1,9 +1,15 @@
+import {
+  billingRuleKey, cachePrices, decodeConfig, decodeTiers, enabledPrices,
+  formatBillingMultiplier as formatRate, safeMultiplier, supportsWebSearch,
+} from './billingContract';
+import { billingLabels } from './billingI18n';
+import './billingEditor.css';
 import React from 'react';
 import { Space, Tag, Typography, Tooltip } from 'antd';
 import { useTranslation } from 'react-i18next';
 import { resolveFreeImageCount } from '../../utils/billingFreeImages';
-import { formatRate, formatWeekdayRange, isAllWeekdays, isFreeTimeMultiplier } from '../../utils/timeMultipliers';
-import { sortResolutionKeys } from './discountSchedule';
+import { formatWeekdayRange, isAllWeekdays, isFreeTimeMultiplier } from '../../utils/timeMultipliers';
+
 
 const ZH_WEEKDAY_LABELS = ['一', '二', '三', '四', '五', '六', '日'];
 const EN_WEEKDAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -37,40 +43,6 @@ const getWeekdayLabels = (lang?: string) => {
 
 const { Text } = Typography;
 
-// 子规则名称映射
-const RULE_LABELS: Record<string, string> = {
-  standard: '标准计费',
-  kimi_chat: 'Kimi 上下文缓存',
-  glm_5_3: 'glm 5.3',
-  multimodal: '多模态计费',
-  gpt_billing: 'GPT图片计费',
-  tiered: '阶梯计费',
-  doubao_chat: '豆包聊天阶梯',
-  volcengine: '火山多模态(旧)',
-  'seedance2.0': 'Seedance 2 规则',
-  'seedance1.5pro': 'Seedance 1.5 规则',
-  'seedance1.0': 'Seedance 1 规则',
-  volc_seedream_pro: '火山 Seedream 5.0 Pro',
-  fixed: '固定费率',
-  per_image: '按张收费',
-  image_resolution: '分辨率 K',
-  image_resolution_io: '分辨率 K(双向)',
-  image_size_pixel: '分辨率像素',
-  video_resolution: '分辨率阶梯',
-  minimax_h3: '海螺 (秒价+参考图)',
-  video_seconds_io: '双向秒价 + 参考图',
-  video_seconds_ref: '双向秒价 + 参考视频',
-  fal_ref_video: 'fal H3-MAX',
-  video_quality: '画质与帧率',
-  kling_video: '可灵视频',
-  kling4_video: '可灵 4.0 视频',
-  vidu_video: 'Vidu 视频',
-  vidu_image: 'Vidu 图片',
-  characters: '字符计费',
-  volc_audio_gen: '火山音频生成',
-  volc_enhance_cascade: '火山级联封装',
-};
-
 interface BillingRuleInfo {
   name: string;
   billing_type: string;
@@ -90,8 +62,7 @@ interface RateDisplayProps {
   rule: BillingRuleInfo;
   currencySymbol: string;
   formatPrice?: (price: number | string | undefined | null) => string;
-  siteDiscount?: number;
-  siteDiscountEnabled?: number | boolean;
+  multiplier?: number;
   /** 隐藏计费规则名称（如「标准计费」），仅展示费率明细 */
   hideRuleLabel?: boolean;
 }
@@ -102,17 +73,8 @@ interface RateDisplayProps {
 export const isClaudeRule = (rule: any): boolean => {
   if (!rule) return false;
   if (rule.billing_rule === 'claude') return true;
-  if (rule.billing_rule === 'standard') {
-    let ext: any = {};
-    if (typeof rule.extended_config === 'object' && rule.extended_config !== null) {
-      ext = rule.extended_config;
-    } else if (typeof rule.extended_config === 'string') {
-      try { ext = JSON.parse(rule.extended_config); } catch {}
-    }
-    const cc = Number(rule.claude_cache_creation_rate) || Number(ext.claude_cache_creation_rate) || 0;
-    const cr = Number(rule.claude_cache_read_rate) || Number(ext.claude_cache_read_rate) || 0;
-    const cc1h = Number(ext.claude_cache_creation_1h_rate) || 0;
-    return cc > 0 || cr > 0 || cc1h > 0;
+  if (rule.billing_type === 'tokens' && rule.billing_rule === 'standard') {
+    return Number(rule.claude_cache_creation_rate) > 0 || Number(rule.claude_cache_read_rate) > 0;
   }
   return false;
 };
@@ -121,31 +83,27 @@ export const isClaudeRule = (rule: any): boolean => {
  * 统一费率展示组件：计费名 → 子规则标签 → 费率明细
  * 用于 Models 列表和 BillingRules 列表
  */
-const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatPrice, siteDiscount, siteDiscountEnabled, hideRuleLabel }) => {
+const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatPrice, multiplier = 1, hideRuleLabel }) => {
   const { t, i18n } = useTranslation();
-  const isZh = i18n.language?.startsWith('zh');
-  const siteDiscountActive = !!(siteDiscountEnabled && siteDiscount !== undefined && siteDiscount !== null && siteDiscount >= 0 && siteDiscount < 1);
-  const fpWithDiscount = (val: number | string | undefined | null, disc?: number) => {
-    if (val === undefined || val === null || val === '') return '-';
-    let origStr = formatPrice ? formatPrice(val) : `${currencySymbol}${val}`;
-    const effDisc = disc !== undefined ? disc : siteDiscount;
-    const isActive = !!(siteDiscountEnabled && effDisc !== undefined && effDisc !== null && effDisc >= 0 && effDisc < 1);
-    if (isActive) {
-      const num = Number(val);
-      if (!isNaN(num)) {
-         const dNum = num * effDisc!;
-         const dStr = formatPrice ? formatPrice(Number.parseFloat(dNum.toFixed(6))) : `${currencySymbol}${Number.parseFloat(dNum.toFixed(6))}`;
-         return <><Text delete type="secondary" style={{ fontSize: 'inherit', opacity: 0.65 }}>{origStr}</Text> <Text type="danger" style={{ fontSize: 'inherit', fontWeight: 500 }}>{dStr}</Text></>;
-      }
-    }
-    return origStr;
+  const fp = (value: number | string | undefined | null) => {
+    if (value === undefined || value === null || value === '') return '—';
+    const amount = Number(value);
+    const base = formatPrice ? formatPrice(value) : currencySymbol + value;
+    if (multiplier === 1 || !Number.isFinite(amount) || amount === 0) return base;
+    const total = Number((amount * multiplier).toPrecision(15));
+    return (
+      <>
+        <Text delete type="secondary" style={{ fontSize: 'inherit' }}>{base}</Text>{' '}
+        <strong style={{ color: 'var(--ui-accent)' }}>{formatPrice ? formatPrice(total) : currencySymbol + total}</strong>
+      </>
+    );
   };
-  const fp = (val: number | string | undefined | null) => fpWithDiscount(val);
 
   const getRuleLabel = (billingRule: string): string => {
     switch (billingRule) {
       case 'claude': return t('rate_display.claude', 'Claude 计费');
       case 'standard': {
+        if (rule.billing_type === 'duration') return t('models.rule_fixed_duration');
         if (isClaudeRule(rule)) {
           return t('rate_display.claude', 'Claude 计费');
         }
@@ -158,10 +116,10 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
       case 'tiered': return t('rate_display.tiered', '阶梯计费');
       case 'doubao_chat': return t('rate_display.doubao_chat', '豆包聊天阶梯');
       case 'volcengine': return t('rate_display.volcengine', '火山多模态(旧)');
-      case 'seedance2.0': return 'Seedance 2 规则';
-      case 'seedance1.5pro': return 'Seedance 1.5 规则';
-      case 'seedance1.0': return 'Seedance 1 规则';
-      case 'volc_seedream_pro': return '火山 Seedream 5.0 Pro';
+      case 'seedance2.0': return t('models.rule_seedance2');
+      case 'seedance1.5pro': return t('models.rule_seedance15');
+      case 'seedance1.0': return t('models.rule_seedance1');
+      case 'volc_seedream_pro': return t('models.rule_volc_seedream_pro');
       case 'fixed': return t('rate_display.fixed', '固定费率');
       case 'per_image': return t('rate_display.per_image_rule', '按张收费');
       case 'image_resolution': return t('rate_display.image_resolution', '分辨率 K');
@@ -180,51 +138,30 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
       case 'characters': return t('rate_display.characters', '字符计费');
       case 'volc_audio_gen': return t('rate_display.volc_audio_gen', '火山音频生成');
       case 'volc_enhance_cascade': return t('rate_display.volc_enhance_cascade', '火山级联封装');
-      default: return RULE_LABELS[billingRule] || billingRule;
+      default: return billingRule;
     }
   };
 
-  const ruleLabel = getRuleLabel(rule.billing_rule);
+  const ruleLabel = getRuleLabel(billingRuleKey(rule.billing_type, rule.billing_rule));
   const weekdayLabels = getWeekdayLabels(i18n.language);
-  const s = { fontSize: '11px', lineHeight: 1.2 } as const;
+  const s = { fontSize: '12px', lineHeight: 1.5 } as const;
 
-  const discountLabel = isZh
-    ? `${Number.parseFloat((siteDiscount! * 10).toFixed(2))}折`
-    : `${Number(((1 - siteDiscount!) * 100).toFixed(1))}% OFF`;
-
-  const discountTag = siteDiscountActive 
-    ? <Tag color="error" variant="filled" style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '14px', marginLeft: 6 }}>{discountLabel}</Tag> 
+  const discountTag = multiplier !== 1
+    ? <Tag style={{ marginInlineStart: 6 }}>{t('models.model_multiplier')} ×{multiplier}</Tag>
     : null;
 
-  // 解析 extended_config
-  let ext: Record<string, any> = {};
+  let ext: Record<string, any>;
+  let tiers: Record<string, any>[];
   try {
-    if (typeof rule.extended_config === 'object' && rule.extended_config !== null) {
-      ext = rule.extended_config;
-    } else if (typeof rule.extended_config === 'string') {
-      ext = JSON.parse(rule.extended_config);
-    }
-  } catch { }
-
-  // 统一解析 pricing_tiers 数组
-  const tiers = (() => {
-    try {
-      if (Array.isArray(rule.pricing_tiers)) {
-        return rule.pricing_tiers;
-      }
-      if (typeof rule.pricing_tiers === 'string') {
-        const parsed = JSON.parse(rule.pricing_tiers);
-        if (Array.isArray(parsed)) return parsed;
-      }
-    } catch {}
-    return [];
-  })();
+    ext = decodeConfig(rule.extended_config);
+    tiers = decodeTiers(rule.pricing_tiers);
+  } catch {
+    return <Text type="warning">{billingLabels(i18n.language).invalidConfig}</Text>;
+  }
 
   // 查表类计费摘要（vidu_image / vidu_video 共用）
   const renderPriceTableSummary = (unit: string, extra?: React.ReactNode) => {
-    const pt = ext.price_table || {};
-    const disabledKeys: string[] = Array.isArray(ext.price_table_disabled) ? ext.price_table_disabled : [];
-    const activeValues = Object.entries(pt).filter(([k]) => !disabledKeys.includes(k)).map(([, v]) => v as number).filter(v => typeof v === 'number');
+    const activeValues = enabledPrices(ext, rule.billing_rule).filter(Number.isFinite);
     if (activeValues.length > 0) {
       const min = Math.min(...activeValues);
       const max = Math.max(...activeValues);
@@ -250,9 +187,10 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
           <div style={{ display: 'flex', flexDirection: 'column', gap: 0 }}>
             {tiers.map((tierItem, idx) => (
               <Text key={idx} type="secondary" style={s}>
-                {tierItem.max_prompt_tokens ? `≤${tierItem.max_prompt_tokens}k` : t('rate_display.unlimited', '不限')}{t('rate_display.in', '入')} | {tierItem.max_completion_tokens ? `≤${tierItem.max_completion_tokens}k` : t('rate_display.unlimited', '不限')}{t('rate_display.out', '出')} : {t('rate_display.input_label', '输入')} {fp(tierItem.prompt_rate)}/1M {t('rate_display.output_label', '输出')} {fp(tierItem.completion_rate)}/1M
-                {tierItem.cached_rate ? <> {t('rate_display.read', '读缓')} {fp(tierItem.cached_rate)}/1M</> : null}
-                {tierItem.cache_write_rate ? <> {t('rate_display.write', '写缓')} {fp(tierItem.cache_write_rate)}/1M</> : null}
+                {Number(tierItem.max_prompt_tokens) > 0 ? `≤${tierItem.max_prompt_tokens}k` : t('rate_display.unlimited', '不限')}{t('rate_display.in', '入')} | {Number(tierItem.max_completion_tokens) > 0 ? `≤${tierItem.max_completion_tokens}k` : t('rate_display.unlimited', '不限')}{t('rate_display.out', '出')} : {t('rate_display.input_label', '输入')} {fp(tierItem.prompt_rate)}/1M {t('rate_display.output_label', '输出')} {fp(tierItem.completion_rate)}/1M
+                {Number(tierItem.cached_rate) > 0 ? <> {t('rate_display.read', '读缓')} {fp(tierItem.cached_rate)}/1M</> : null}
+                {Number(tierItem.cache_write_rate) > 0 ? <> {t('rate_display.write', '写缓')} {fp(tierItem.cache_write_rate)}/1M</> : null}
+                {Number(tierItem.cache_write_1h_rate) > 0 ? <> {t('rate_display.cache_write_1h')} {fp(tierItem.cache_write_1h_rate)}/1M</> : null}
               </Text>
             ))}
           </div>
@@ -264,7 +202,7 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
         return (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 0 }}>
             {tiers.map((tierItem: any, idx: number) => {
-              const range = tierItem.max_prompt_tokens ? `≤${tierItem.max_prompt_tokens}k` : t('rate_display.unlimited', '无限制');
+              const range = Number(tierItem.max_prompt_tokens) > 0 ? `≤${tierItem.max_prompt_tokens}k` : t('rate_display.unlimited', '无限制');
               return (
                 <Text key={idx} type="secondary" style={s}>
                   {range} | {t('rate_display.input_label', '输入')}:{fp(tierItem.prompt_rate)}/1M {t('rate_display.output_label', '输出')}:{fp(tierItem.completion_rate)}/1M
@@ -288,13 +226,6 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
       if (rule.billing_rule === 'seedance2.0') {
         const rates = ext.resolution_rates || {};
         const activeRes = sortResolutionKeys(Object.keys(rates));
-        const resDiscMap = (rule as any).resolution_discounts && typeof (rule as any).resolution_discounts === 'object'
-          ? (rule as any).resolution_discounts as Record<string, number>
-          : null;
-        const baseDisc = (rule as any).base_global_discount !== undefined
-          ? Number((rule as any).base_global_discount)
-          : siteDiscount;
-
         if (activeRes.length === 0) {
           return <Text type="secondary" style={s}>{t('rate_display.seedance_fallback', '无独立分辨率设置(自动兜底计费)')}</Text>;
         }
@@ -302,12 +233,9 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
         return (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 0 }}>
             {activeRes.map(r => {
-              const rDisc = resDiscMap
-                ? (resDiscMap[r.toLowerCase()] !== undefined ? Number(resDiscMap[r.toLowerCase()]) : baseDisc)
-                : siteDiscount;
               return (
                 <Text key={r} type="secondary" style={s}>
-                  {r}: {fpWithDiscount(rates[r].without_video, rDisc)}({t('rate_display.without_video', '无视')}) / {fpWithDiscount(rates[r].with_video, rDisc)}({t('rate_display.with_video', '含视')})
+                  {r}: {fp(rates[r].without_video)}/1M ({t('rate_display.without_video', '无视')}) / {fp(rates[r].with_video)}/1M ({t('rate_display.with_video', '含视')})
                 </Text>
               );
             })}
@@ -381,22 +309,14 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
       }
       // standard / kimi_chat / claude / glm 5.3 (统一标准与缓存 Tokens 渲染)
       const isClaude = isClaudeRule(rule);
-      const isKimi = rule.billing_rule === 'kimi_chat';
-      const readRate = isClaude
-        ? (Number((rule as any).claude_cache_read_rate) || Number(ext.claude_cache_read_rate) || 0)
-        : (Number(rule.cached_rate) || 0);
-      const write5m = isKimi
-        ? (ext.cache_write_rate ?? rule.prompt_rate)
-        : (isClaude ? (Number((rule as any).claude_cache_creation_rate) || Number(ext.claude_cache_creation_rate) || 0) : 0);
-      const write1h = isKimi
-        ? (ext.cache_write_1h_rate ?? (rule.prompt_rate ? rule.prompt_rate * 2 : 0))
-        : (isClaude ? (Number(ext.claude_cache_creation_1h_rate) || 0) : 0);
+      const { readRate, write5m, write1h } = cachePrices(rule, ext, isClaude);
 
       return (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 0 }}>
-          <Text type="secondary" style={s}>
-            {t('rate_display.input_label', '输入')}: {fp(rule.prompt_rate)}/1M  {t('rate_display.output_label', '输出')}: {fp(rule.completion_rate)}/1M
-            {readRate > 0 ? <> {t('rate_display.cache_read', '读缓')}: {fp(readRate)}/1M</> : null}
+          <Text type="secondary" style={{ ...s, display: 'flex', flexWrap: 'wrap', columnGap: 8 }}>
+            <span>{t('rate_display.input_label', '输入')}: {fp(rule.prompt_rate)}/1M</span>
+            <span>{t('rate_display.output_label', '输出')}: {fp(rule.completion_rate)}/1M</span>
+            {readRate > 0 && <span>{t('rate_display.cache_read', '读缓')}: {fp(readRate)}/1M</span>}
           </Text>
           {(write5m > 0 || write1h > 0) && (
             <Text type="secondary" style={s}>
@@ -414,8 +334,8 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
     }
 
     if (rule.billing_type === 'requests') {
-      const imgRefStr = ext.image_ref_multiplier && ext.image_ref_multiplier !== 1 ? `${t('rate_display.img2img_mult', '图生图×')}${ext.image_ref_multiplier}` : '';
-      const promptExtStr = ext.prompt_extend_multiplier && ext.prompt_extend_multiplier !== 1 ? `${t('rate_display.prompt_extend_mult', '扩写×')}${ext.prompt_extend_multiplier}` : '';
+      const imgRefStr = ext.image_ref_multiplier != null && Number(ext.image_ref_multiplier) !== 1 ? `${t('rate_display.img2img_mult', '图生图×')}${ext.image_ref_multiplier}` : '';
+      const promptExtStr = ext.prompt_extend_multiplier != null && Number(ext.prompt_extend_multiplier) !== 1 ? `${t('rate_display.prompt_extend_mult', '扩写×')}${ext.prompt_extend_multiplier}` : '';
       // 合并倍率摘要（过滤空值，用空格分隔）
       const multiplierParts = [imgRefStr, promptExtStr].filter(Boolean);
       const multiplierStr = multiplierParts.length > 0 ? ` (${multiplierParts.join(' ')})` : '';
@@ -454,7 +374,7 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
             {activeTiers.map((tierItem: any, idx: number) => (
               <Text key={idx} type="secondary" style={s}>
                 {tierItem.size}: {tierItem.quality_pricing
-                  ? <>{t('rate_display.quality_low', '低')}{fp(tierItem.rate_low)} {t('rate_display.quality_med', '中')}{fp(tierItem.rate_high ? tierItem.rate_medium : tierItem.rate_medium)} {t('rate_display.quality_high', '高')}{fp(tierItem.rate_high)} {t('rate_display.per_image', '/ 张')}</>
+                  ? <>{t('rate_display.quality_low', '低')}{fp(tierItem.rate_low)} {t('rate_display.quality_med', '中')}{fp(tierItem.rate_medium)} {t('rate_display.quality_high', '高')}{fp(tierItem.rate_high)} {t('rate_display.per_image', '/ 张')}</>
                   : <>{fp(tierItem.rate)} {t('rate_display.per_image', '/ 张')}</>}
               </Text>
             ))}
@@ -603,16 +523,7 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
         const eMode = ext.enable_mode !== false;
         const eSound = ext.enable_sound !== false;
         const eVideo = ext.enable_video_ref === true;
-        const disabledKeys: string[] = Array.isArray(ext.price_table_disabled) ? ext.price_table_disabled : [];
-        const activeKeys = ptKeys.filter(key => {
-          if (disabledKeys.includes(key)) return false;
-          const parts = key.split('|');
-          if (!eMode && parts[0] !== 'std') return false;
-          if (!eSound && parts[1] !== 'off') return false;
-          if (!eVideo && parts[2] !== 'no') return false;
-          return true;
-        });
-        const activeValues = activeKeys.map(k => pt[k]).filter((v): v is number => typeof v === 'number');
+        const activeValues = enabledPrices(ext, rule.billing_rule).filter(Number.isFinite);
         if (activeValues.length > 0) {
           const min = Math.min(...activeValues);
           const max = Math.max(...activeValues);
@@ -631,13 +542,13 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
       }
       const mm = ext.mode_multipliers || {};
       const sm = ext.sound_multipliers || {};
-      const vm = ext.video_ref_multipliers || {};
       return (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 0 }}>
           <Text type="secondary" style={s}>{t('rate_display.base_rate', '基准')}: {fp(rule.duration_rate)}{t('rate_display.per_second', '/秒')}</Text>
-          <Text type="secondary" style={s}>mode: {t('rate_display.mode_std', '标准')}×{mm.std ?? 1} / {t('rate_display.mode_pro', '高品质')}×{mm.pro ?? 1.33} / 4k×{mm['4k'] ?? 2}</Text>
-          <Text type="secondary" style={s}>sound: off×{sm.off ?? 1} / on×{sm.on ?? 1.5}</Text>
-          <Text type="secondary" style={s}>{t('rate_display.dim_video', '参考视频')}: {t('rate_display.without_video', '无视')}×{vm.no ?? 1} / {t('rate_display.with_video', '含视')}×{vm.yes ?? 1.5}</Text>
+          <Text type="secondary" style={s}>mode: {t('rate_display.mode_std', '标准')}×{mm.std ?? 1}
+            {ext.enable_mode !== false && <> / {t('rate_display.mode_pro')}×{mm.pro ?? 1} / 2k×{mm['2k'] ?? 1} / 4k×{mm['4k'] ?? 1}</>}</Text>
+          <Text type="secondary" style={s}>sound: off×{sm.off ?? 1}{ext.enable_sound !== false && <> / on×{sm.on ?? 1}</>}</Text>
+
         </div>
       );
     }
@@ -658,8 +569,8 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
       return <Text type="secondary" style={s}>{t('rate_display.kling4_default', '720P: 1.0(无视)/0.6(含视) /秒')}</Text>;
     }
     if (rule.billing_rule === 'vidu_video') {
-      const discount = ext.offpeak_discount;
-      const extraNode = discount !== undefined && discount !== 1
+      const discount = safeMultiplier(ext.offpeak_discount);
+      const extraNode = discount < 1
         ? <Text type="secondary" style={s}>{t('rate_display.offpeak', '错峰')}: ×{discount}</Text>
         : undefined;
       return renderPriceTableSummary('s', extraNode);
@@ -668,9 +579,9 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
       return renderPriceTableSummary('s');
     }
     if (rule.billing_rule === 'volc_audio_gen') {
-      const unit = ext.duration_unit === 'second'
-        ? t('rate_display.per_second', '/秒')
-        : t('rate_display.per_minute', '/分钟');
+      const unit = ext.duration_unit === 'minute'
+        ? t('rate_display.per_minute')
+        : t('rate_display.per_second');
       const pt = ext.price_table || {};
       const disabledKeys: string[] = Array.isArray(ext.price_table_disabled) ? ext.price_table_disabled : [];
       const audioModes = [
@@ -707,9 +618,7 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
       }
       return <Text type="secondary" style={s}>{fp(rule.duration_rate)}{unit}</Text>;
     }
-    const fallbackDurUnit = ext.duration_unit === 'minute'
-      ? t('rate_display.per_minute', '/分钟')
-      : t('rate_display.per_second', '/秒');
+    const fallbackDurUnit = t('rate_display.per_second');
     return <Text type="secondary" style={s}>{fp(rule.duration_rate)}{fallbackDurUnit}</Text>;
   };
 
@@ -719,12 +628,12 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
   const titleLabel = hideRuleLabel ? t('rate_display.billing_title', '计费') : ruleLabel;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 0 }}>
+    <div className="billing-rate-display">
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-        <span style={{ fontSize: '11px', lineHeight: 1.2, margin: 0, color: 'var(--text-secondary, #595959)' }}>{titleLabel}</span>
+        <span style={{ fontSize: '12px', lineHeight: 1.5, margin: 0, color: 'var(--text-secondary, #595959)' }}>{titleLabel}</span>
         {discountTag}
         {hasTimeMultipliers && (
-          <Tooltip title={
+          <Tooltip trigger={['hover', 'focus', 'click']} title={
             <div>
               <div style={{ fontWeight: 600, marginBottom: 4 }}>
                 {t('rate_display.time_multiplier_title', { count: ext.time_multipliers.length, defaultValue: `已启用时段倍率 (共 ${ext.time_multipliers.length} 条，相对上方默认价)` })}
@@ -736,7 +645,7 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
               </div>
               {ext.time_multipliers.map((tm: any, i: number) => {
                 const daysText = isAllWeekdays(tm.days) ? t('rate_display.every_day', '每天') : formatWeekdayRange(tm.days, weekdayLabels);
-                const ratio = Number(tm.multiplier);
+                const ratio = safeMultiplier(tm.multiplier);
                 const allDay = !!tm.all_day;
                 const timesUnit = t('rate_display.times', '倍');
                 const ratioLabel = isFreeTimeMultiplier(ratio) ? t('rate_display.free', '免费') : `${formatRate(ratio)}${timesUnit}`;
@@ -749,14 +658,14 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
               })}
             </div>
           }>
-            <Tag color="volcano" style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '14px' }}>
-              {t('rate_display.time_multiplier_tag', '时段倍率')}
+            <Tag tabIndex={0} style={{ margin: 0, padding: '0 5px', fontSize: 11, lineHeight: '18px', cursor: 'help' }}>
+              {t('rate_display.time_multiplier_tag')} · UTC+8
             </Tag>
           </Tooltip>
         )}
       </div>
       {renderDetails()}
-      {rule.billing_type === 'tokens' && rule.billing_rule !== 'glm_5_3' && ext.web_search_rate !== undefined && ext.web_search_rate > 0 && (
+      {supportsWebSearch(rule.billing_type, rule.billing_rule) && ext.web_search_rate !== undefined && ext.web_search_rate > 0 && (
         <Text type="secondary" style={{ ...s, marginTop: 2 }}>{t('rate_display.web_search', '联网搜索')}: {fp(ext.web_search_rate)}{t('rate_display.per_1k_queries', '/千次')}</Text>
       )}
     </div>
@@ -764,3 +673,16 @@ const RateDisplay: React.FC<RateDisplayProps> = ({ rule, currencySymbol, formatP
 };
 
 export default RateDisplay;
+
+const RESOLUTION_SORT_ORDER = ['480p', '720p', '1080p', '2k', '4k'];
+
+function sortResolutionKeys(keys: string[]): string[] {
+  return [...keys].sort((a, b) => {
+    const ia = RESOLUTION_SORT_ORDER.indexOf(a.toLowerCase());
+    const ib = RESOLUTION_SORT_ORDER.indexOf(b.toLowerCase());
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a.localeCompare(b);
+  });
+}

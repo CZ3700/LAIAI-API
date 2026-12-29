@@ -52,8 +52,10 @@ type MarketplaceModel struct {
 	Description           string             `json:"description"`
 	DescriptionEn         string             `json:"description_en,omitempty"`
 	ModelDescription      string             `json:"model_description,omitempty"`
+	ContextLength         int                `json:"context_length,omitempty"`
 	FeatureAttributes     string             `json:"feature_attributes,omitempty"`
 	FeatureKeys           []string           `json:"feature_keys,omitempty"`
+	BindingDiscount       float64            `json:"binding_discount"`
 	SiteDiscount          float64            `json:"site_discount"`
 	SiteDiscountEnabled   int8               `json:"site_discount_enabled"`
 	GlobalDiscount        float64            `json:"global_discount"`
@@ -66,6 +68,7 @@ type MarketplaceModel struct {
 	BillingInvalid        bool               `json:"billing_invalid"`
 	CreatedAt             string             `json:"created_at"`
 	Groups                []string           `json:"groups"`
+	EffectiveGroupRatios  map[string]float64 `json:"effective_group_ratios,omitempty"`
 	VariantCount          int                `json:"variant_count,omitempty"`
 	Variants              []MarketplaceModel `json:"variants,omitempty"`
 }
@@ -125,7 +128,7 @@ type typeProfile struct {
 
 var standardTypeProfiles = []typeProfile{
 	{
-		ID: 1, Name: "聊天", NameEn: "Chat", Logo: "", Aliases: []string{"chat", "llm", "text", "reasoning", "聊天", "对话"}, SortRank: 100,
+		ID: 1, Name: "聊天", NameEn: "Chat", Logo: "", Aliases: []string{"chat", "llm", "text", "reasoning", "聊天", "对话", "文本"}, SortRank: 100,
 		DefaultFeatures: `["理解图片","理解音频","理解视频","理解文件","输入-文字输入","输入-语音输入","输入-视频输入","输出-文字输出"]`,
 	},
 	{
@@ -212,7 +215,7 @@ func ParseFeatureAttributes(raw string) []string {
 // InferModelProviderAndType 根据模型名称与上游线索推断官方服务商、模型类型与默认二级功能属性。
 func InferModelProviderAndType(rawVendor, rawCategory, model string) (providerID uint64, providerName string, typeID uint64, typeName string, defaultFeatures string) {
 	prov := resolveProvider(rawVendor, model)
-	tp := resolveType(rawCategory, "", "", model)
+	tp := resolveTypeByIDOrHint(0, rawCategory, "", "", model)
 	return prov.ID, prov.Name, tp.ID, tp.Name, tp.DefaultFeatures
 }
 
@@ -220,12 +223,34 @@ func resolveProvider(rawHint, model string) providerProfile {
 	combined := strings.ToLower(strings.TrimSpace(rawHint) + " " + strings.TrimSpace(model))
 	for _, p := range standardProviderProfiles {
 		for _, alias := range p.Aliases {
-			if strings.Contains(combined, alias) {
+			if matchesProviderAlias(combined, alias) {
 				return p
 			}
 		}
 	}
 	return standardProviderProfiles[len(standardProviderProfiles)-1]
+}
+
+func matchesProviderAlias(value, alias string) bool {
+	switch alias {
+	case "tts-":
+		// A family prefix like tts-1, not a capability in minimax-tts-1.
+		return strings.HasPrefix(value, alias) || strings.Contains(value, "/tts-") || strings.Contains(value, " tts-")
+	case "ark", "king", "ali", "wan", "o1", "o3", "o4":
+		// Only accept short aliases at word starts (veo3, thinking, quality).
+		for {
+			before, rest, ok := strings.Cut(value, alias)
+			if !ok {
+				return false
+			}
+			if len(before) == 0 || before[len(before)-1] < 'a' || before[len(before)-1] > 'z' {
+				return true
+			}
+			value = rest
+		}
+	default:
+		return strings.Contains(value, alias)
+	}
 }
 
 func resolveType(rawCategory, billingType, billingRule, model string) typeProfile {
@@ -345,32 +370,26 @@ func billingDTOFromPrice(p *relay.ModelPrice) map[string]any {
 	if p == nil {
 		return nil
 	}
-	if p.PerCallUSD.IsPositive() {
+	fixed := func(rule string, rate decimal.Decimal) map[string]any {
 		return map[string]any{
 			"billing_type":  pricing.BillingTypeRequests,
-			"billing_rule":  "fixed",
+			"billing_rule":  rule,
 			"pricing_type":  "fixed",
-			"fixed_rate":    p.PerCallUSD,
+			"fixed_rate":    rate,
 			"pricing_tiers": "[]",
 		}
 	}
-	if p.ImageUSD.IsPositive() {
-		return map[string]any{
-			"billing_type":  pricing.BillingTypeRequests,
-			"billing_rule":  "per_image",
-			"pricing_type":  "fixed",
-			"fixed_rate":    p.ImageUSD,
-			"pricing_tiers": "[]",
-		}
-	}
-	if p.TTSPer1KChars.IsPositive() {
-		return map[string]any{
-			"billing_type":  pricing.BillingTypeRequests,
-			"billing_rule":  "characters",
-			"pricing_type":  "fixed",
-			"fixed_rate":    p.TTSPer1KChars,
-			"pricing_tiers": "[]",
-		}
+	switch {
+	case p.PerCallUSD.IsPositive():
+		return fixed("fixed", p.PerCallUSD)
+	case p.ImageUSD.IsPositive():
+		return fixed("per_image", p.ImageUSD)
+	case p.TTSPer1KChars.IsPositive():
+		// Legacy prices are per 1,000 characters, but the public characters
+		// rule uses 10,000. Convert only the display value.
+		return fixed("characters", p.TTSPer1KChars.Mul(decimal.NewFromInt(10)))
+	case p.TranscriptionPerCall.IsPositive():
+		return fixed("fixed", p.TranscriptionPerCall)
 	}
 	return map[string]any{
 		"billing_type":    pricing.BillingTypeTokens,
@@ -416,7 +435,34 @@ func resolveTypeByIDOrHint(id uint64, rawCategory, billingType, billingRule, mod
 			}
 		}
 	}
-	return resolveType(rawCategory, billingType, billingRule, model)
+	// Public examples use this category to select an endpoint. Keep explicit
+	// metadata and dedicated rules ahead of broad provider and duration hints.
+	category := strings.ToLower(strings.TrimSpace(rawCategory))
+	for _, t := range standardTypeProfiles {
+		if strings.EqualFold(t.NameEn, category) || slices.Contains(t.Aliases, category) {
+			return t
+		}
+	}
+	switch billingRule {
+	case "volc_enhance_cascade":
+		return standardTypeProfiles[6]
+	case "characters", "volc_audio_gen":
+		return standardTypeProfiles[3]
+	case "per_image", "image_resolution", "image_resolution_io", "image_size_pixel", "vidu_image", "volc_seedream_pro", "gpt_billing":
+		return standardTypeProfiles[2]
+	}
+	name := strings.ToLower(strings.TrimSpace(model))
+	if strings.Contains(name, "rerank") {
+		return standardTypeProfiles[5]
+	}
+	fallback := resolveType(rawCategory, billingType, billingRule, model)
+	if fallback.ID == standardTypeProfiles[1].ID && billingType != pricing.BillingTypeDuration &&
+		!strings.Contains(name, "video") && !strings.Contains(name, "i2v") &&
+		(strings.Contains(name, "-image") || strings.Contains(name, "-img") ||
+			strings.Contains(name, "-t2i") || strings.Contains(name, "-i2i")) {
+		return standardTypeProfiles[2]
+	}
+	return fallback
 }
 
 type marketplaceDiscountSlot struct {
@@ -767,11 +813,14 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 		}
 	}
 	publicGroups := make(map[string]MarketplaceGroup, len(rawGroups)+1)
+	publicGroupRatios := make(map[string]decimal.Decimal, len(rawGroups))
 	for _, rg := range rawGroups {
-		rNum, _ := rg.Ratio.Float64()
-		if rNum <= 0 && rg.Ratio.IsZero() {
-			rNum = 1
+		base := rg.Ratio
+		if !base.IsPositive() {
+			base = decimal.NewFromInt(1)
 		}
+		publicGroupRatios[rg.Name] = base
+		rNum, _ := base.Float64()
 		publicGroups[rg.Name] = MarketplaceGroup{
 			Name:        rg.Name,
 			DisplayName: cmp.Or(strings.TrimSpace(rg.DisplayName), rg.Name),
@@ -791,6 +840,28 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 			RatioNum:    1,
 			SortOrder:   100,
 			IsDefault:   true,
+		}
+	}
+
+	// Match relay.groupRatio without a query per model. Only send the combined
+	// factor for a published variant's own visible, active groups.
+	type groupModel struct{ group, model string }
+	groupOverrides := make(map[groupModel]float64)
+	if len(publicGroupRatios) > 0 {
+		var rows []struct {
+			GroupName string
+			Model     string
+			Ratio     decimal.Decimal
+		}
+		err := db.WithContext(ctx).Table("model_group_ratios").Select("group_name, model, ratio").
+			Where("ratio > 0 AND ratio <> 1").Scan(&rows).Error
+		if err != nil && !isMissingSchemaError(err) {
+			return nil, fmt.Errorf("load model_group_ratios: %w", err)
+		}
+		for _, row := range rows {
+			if base, public := publicGroupRatios[row.GroupName]; public {
+				groupOverrides[groupModel{row.GroupName, row.Model}], _ = base.Mul(row.Ratio).Float64()
+			}
 		}
 	}
 
@@ -915,12 +986,22 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 
 		var billingObj map[string]any
 		billingInvalid := false
+		// Public rule factor only. Legacy model_prices do not apply it.
+		// Keep campaign fields below for older clients.
+		bindingDiscount := 1.0
 		billingType, billingRuleName := "", ""
+		typeIDVal := b.TypeID
+		category := meta.Category
+		legacyAudioFeature := ""
 		if hasBinding && b.BillingRuleID > 0 {
 			if rule, ok := ruleByID[b.BillingRuleID]; ok {
 				billingObj = billingDTOFromRule(&rule)
+				bindingDiscount, _ = b.EffectiveDiscount().Float64()
 				billingType = rule.BillingType
 				billingRuleName = rule.BillingRule
+				if typeIDVal == 0 && rule.TypeID != nil {
+					typeIDVal = *rule.TypeID
+				}
 			} else {
 				billingInvalid = true
 			}
@@ -928,16 +1009,20 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 			billingObj = billingDTOFromPrice(&p)
 			billingType, _ = billingObj["billing_type"].(string)
 			billingRuleName, _ = billingObj["billing_rule"].(string)
+			if billingRuleName == "characters" {
+				legacyAudioFeature = "语音合成"
+			} else if billingRuleName == "fixed" && !p.PerCallUSD.IsPositive() && p.TranscriptionPerCall.IsPositive() {
+				legacyAudioFeature = "语音识别"
+			}
+			if legacyAudioFeature != "" {
+				category = cmp.Or(strings.TrimSpace(category), "audio")
+			}
 		} else {
 			billingInvalid = true
 		}
 
 		provHint := cmp.Or(meta.Vendor, servedProviderHint[modelName])
-		var provIDVal, typeIDVal uint64
-		if hasBinding {
-			provIDVal = b.ProviderID
-			typeIDVal = b.TypeID
-		}
+		provIDVal := b.ProviderID
 		var provItem ClassificationItem
 		if provIDVal > 0 {
 			if ci, ok := dbProvByID[provIDVal]; ok {
@@ -968,7 +1053,7 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 			}
 		}
 		if typeItem.ID == 0 {
-			tp := resolveTypeByIDOrHint(typeIDVal, meta.Category, billingType, billingRuleName, modelName)
+			tp := resolveTypeByIDOrHint(typeIDVal, category, billingType, billingRuleName, modelName)
 			typeItem = ClassificationItem{
 				ID:        tp.ID,
 				Name:      tp.Name,
@@ -1025,6 +1110,10 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 			}
 		}
 
+		if len(featKeys) == 0 && legacyAudioFeature != "" && strings.EqualFold(typeItem.NameEn, "Audio") {
+			featKeys = []string{legacyAudioFeature}
+		}
+
 		effSite, effGlobal, effSiteEn, baseSite, baseGlobal, resDiscounts, outSched := evaluateMarketplaceDiscount(
 			siteDisc,
 			globalDisc,
@@ -1052,6 +1141,15 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 			return cmp.Compare(a, b)
 		})
 
+		var effectiveGroupRatios map[string]float64
+		for _, group := range cardGroups {
+			if ratio, ok := groupOverrides[groupModel{group, modelName}]; ok {
+				if effectiveGroupRatios == nil {
+					effectiveGroupRatios = make(map[string]float64)
+				}
+				effectiveGroupRatios[group] = ratio
+			}
+		}
 		logo := cmp.Or(strings.TrimSpace(meta.Icon), provItem.Logo)
 		outModels = append(outModels, MarketplaceModel{
 			ID:                    cardID,
@@ -1071,8 +1169,10 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 			SortOrder:             sortOrder,
 			Description:           meta.Description,
 			ModelDescription:      meta.Description,
+			ContextLength:         max(0, meta.ContextLength),
 			FeatureAttributes:     featAttrs,
 			FeatureKeys:           featKeys,
+			BindingDiscount:       bindingDiscount,
 			SiteDiscount:          effSite,
 			SiteDiscountEnabled:   effSiteEn,
 			GlobalDiscount:        effGlobal,
@@ -1085,6 +1185,7 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 			BillingInvalid:        billingInvalid,
 			CreatedAt:             createdAt,
 			Groups:                cardGroups,
+			EffectiveGroupRatios:  effectiveGroupRatios,
 		})
 	}
 
@@ -1151,6 +1252,10 @@ func BuildPublicMarketplace(ctx context.Context, db *gorm.DB) (map[string]any, e
 		if len(variants) > 1 {
 			unionMap := make(map[string]bool)
 			for _, v := range variants {
+				// Only advertise a shared window when all visible variants agree.
+				if v.ContextLength != item.ContextLength {
+					item.ContextLength = 0
+				}
 				for _, g := range v.Groups {
 					unionMap[g] = true
 				}

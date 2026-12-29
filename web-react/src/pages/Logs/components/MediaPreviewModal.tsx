@@ -7,7 +7,6 @@ import {
   Copy,
   Check,
   Download,
-  ExternalLink,
   Info,
   Clock,
   Cpu,
@@ -31,10 +30,9 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useThemeStore } from '../../../store/theme';
-import useSettingsStore from '../../../store/settings';
 import { formatApiDateTime } from '../../../utils/timedisplay';
 import { copyToClipboard } from '../../../utils/clipboard';
-import request from '../../../utils/request';
+import axios from 'axios';
 import ArtPlayerPreview from '../../../components/ArtPlayerPreview';
 
 const { useBreakpoint } = Grid;
@@ -68,6 +66,7 @@ interface TaskLogItem {
 }
 
 interface MediaPreviewModalProps {
+  formatMoney: (cost: number, precision: number) => string;
   open: boolean;
   onClose: () => void;
   record: TaskLogItem | null;
@@ -268,11 +267,10 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   record,
   urls,
   type,
+  formatMoney,
 }) => {
   const { t, i18n } = useTranslation();
   const { themeMode } = useThemeStore();
-  const { settings, fetchSettings } = useSettingsStore();
-  const currencySymbol = settings?.currency?.currency_symbol || '$';
   const isLight = themeMode === 'light';
   const screens = useBreakpoint();
   const isMobile = !screens.md;
@@ -286,12 +284,6 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
   const blobCacheRef = useRef<Map<string, Blob>>(new Map());
   const downloadTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (open && !settings) {
-      void fetchSettings();
-    }
-  }, [open, settings, fetchSettings]);
 
   const currentUrl = urls[currentIndex] || '';
 
@@ -646,7 +638,7 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
         }
       } catch {}
 
-      // (d) 若是图片，尝试直接拉取已在浏览器缓存中的 blob（无需二次从远端传输），失败则走后端同源中转兜底
+      // (d) 若是图片，尝试直接拉取已在浏览器缓存中的 blob（无需二次从远端传输）
       // 注意：视频文件体积较大，打开预览时不自动全量下载整个视频 Blob，避免抢占视频流加载带宽
       if (type === '图片') {
         try {
@@ -661,19 +653,6 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
           }
         } catch {}
 
-        try {
-          const data = await request.get('/playground/download-file', {
-            params: { url: currentUrl },
-            responseType: 'blob',
-            timeout: 10000,
-            ...({ skipErrorHandler: true } as any),
-          });
-          if (data instanceof Blob && data.size > 0 && !data.type?.includes('json')) {
-            blobCacheRef.current.set(currentUrl, data);
-            if (isMounted) setMediaAttrs((prev) => ({ ...prev, fileSize: formatFileSize(data.size) }));
-            return;
-          }
-        } catch {}
       }
     };
 
@@ -817,39 +796,18 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
           const res = await fetch(url);
           if (res.ok) blob = await res.blob();
         } else {
-          try {
-            const res = await fetch(url, { mode: 'cors', credentials: 'omit' });
-            if (res.ok) {
-              const b = await res.blob();
-              if (b.size > 0) blob = b;
-            }
-          } catch {}
-        }
-      }
-
-      if (!blob || !blob.size) {
-        const fallbackName = resolveDownloadFilename(url);
-        const resolvedUrl =
-          url.startsWith('http://') || url.startsWith('https://')
-            ? url
-            : new URL(url, window.location.origin).href;
-        try {
-          const data = await request.get('/playground/download-file', {
-            params: { url: resolvedUrl, filename: fallbackName },
+          // Use the media URL directly without the console's authorization
+          // interceptor. If cross-origin reads are blocked, open the original.
+          const { data } = await axios.get<Blob>(url, {
             responseType: 'blob',
             timeout: 300000,
-            onDownloadProgress: (evt) => {
-              if (evt.total && evt.total > 0) {
-                const pct = Math.min(99, Math.max(1, Math.round((evt.loaded / evt.total) * 100)));
-                setDownloadProgress(pct);
-              }
+            withCredentials: false,
+            onDownloadProgress: event => {
+              if (event.total) setDownloadProgress(Math.min(99, Math.round(event.loaded / event.total * 100)));
             },
-            ...({ skipErrorHandler: true } as any),
           });
-          if (data instanceof Blob && data.size > 0 && !data.type?.includes('json')) {
-            blob = data;
-          }
-        } catch {}
+          if (data.size > 0 && !/json|text\/html/i.test(data.type)) blob = data;
+        }
       }
 
       if (blob && blob.size > 0) {
@@ -917,10 +875,16 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
   if (!open) return null;
 
+  const previewLabel = type === '图片' ? t('task_logs.image_preview') : t('task_logs.video_preview');
+  const downloadLabel = downloadState === 'downloading'
+    ? t('task_logs.downloading_tip')
+    : downloadState === 'success' ? t('task_logs.download_started') : t('task_logs.download');
+
   return (
     <>
       <Modal
       title={null}
+      aria-label={previewLabel}
       open={open}
       onCancel={onClose}
       keyboard={!isFullscreen}
@@ -994,9 +958,10 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
             display: flex !important;
             flex-direction: column !important;
             height: auto !important;
-            max-height: calc(88vh - 52px) !important;
+            max-height: calc(100dvh - 136px) !important;
             min-height: auto !important;
             overflow-y: auto !important;
+            overflow-x: hidden;
             -webkit-overflow-scrolling: touch;
           }
           .task-preview-media-pane {
@@ -1035,12 +1000,14 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 8,
             padding: isMobile ? '10px 14px' : '12px 20px',
             borderBottom: `1px solid ${colors.border}`,
             background: colors.modalBg,
           }}
         >
-        <div style={{ display: 'flex', alignItems: 'center', gap: isMobile ? 8 : 12, overflow: 'hidden' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: isMobile ? 8 : 12, maxWidth: '100%', overflow: 'hidden' }}>
           <div
             style={{
               display: 'flex',
@@ -1057,9 +1024,9 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
           >
             {type === '图片' ? <ImageIcon size={15} /> : <Video size={15} />}
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, overflow: 'hidden' }}>
-            <span style={{ fontSize: isMobile ? 13 : 14, fontWeight: 600, color: colors.textPrimary, whiteSpace: 'nowrap', letterSpacing: '-0.01em' }}>
-              {type === '图片' ? t('task_logs.image_preview', '图片预览') : t('task_logs.video_preview', '视频预览')}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', overflow: 'hidden' }}>
+            <span style={{ fontSize: isMobile ? 13 : 14, fontWeight: 600, color: colors.textPrimary, overflowWrap: 'anywhere', letterSpacing: '-0.01em' }}>
+              {previewLabel}
             </span>
             {record?.model && (
               <span
@@ -1087,11 +1054,14 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
         </div>
 
         {/* 顶部操作按钮 (shadcn outline/ghost button) */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', width: isMobile ? '100%' : undefined, justifyContent: isMobile ? 'space-between' : undefined }}>
           {type === '图片' && (
             <>
               <Tooltip title={t('task_logs.mirror_image', '镜像图片')}>
                 <button
+                  type="button"
+                  aria-label={t('task_logs.mirror_image')}
+                  aria-pressed={isFlipped}
                   onClick={() => setIsFlipped((prev) => !prev)}
                   style={{
                     display: 'inline-flex',
@@ -1118,6 +1088,8 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
               <Tooltip title={t('task_logs.rotate_image', '旋转图片')}>
                 <button
+                  type="button"
+                  aria-label={t('task_logs.rotate_image')}
                   onClick={() => setRotation((prev) => prev + 90)}
                   style={{
                     display: 'inline-flex',
@@ -1146,6 +1118,8 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
           <Tooltip title={t('task_logs.fullscreen_hint', '全屏放大观看 (Esc 退出)')}>
             <button
+              type="button"
+              aria-label={t('task_logs.fullscreen_hint')}
               onClick={toggleFullscreen}
               style={{
                 display: 'inline-flex',
@@ -1172,6 +1146,8 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
           <Tooltip title={t('task_logs.copy_url', '复制媒体链接')}>
             <button
+              type="button"
+              aria-label={t('task_logs.copy_url')}
               onClick={() => handleCopy(currentUrl, 'url')}
               style={{
                 display: 'inline-flex',
@@ -1196,16 +1172,11 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
             </button>
           </Tooltip>
 
-          <Tooltip
-            title={
-              downloadState === 'downloading'
-                ? t('task_logs.downloading_tip', '正在下载媒体文件，请稍候...')
-                : downloadState === 'success'
-                  ? t('task_logs.download_started', '已开始下载')
-                  : t('task_logs.download', '下载媒体')
-            }
-          >
+          <Tooltip title={downloadLabel}>
             <button
+              type="button"
+              aria-label={downloadLabel}
+              aria-busy={downloadState === 'downloading'}
               disabled={downloadState === 'downloading'}
               onClick={() => handleDownload(currentUrl)}
               style={{
@@ -1254,6 +1225,8 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
           <Tooltip title={t('common.close', '关闭')}>
             <button
+              type="button"
+              aria-label={t('common.close')}
               onClick={onClose}
               style={{
                 display: 'inline-flex',
@@ -1347,7 +1320,7 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                   marginTop: 4,
                 }}
               >
-                <ExternalLink size={12} /> {t('task_logs.open_in_new_tab', '在新窗口中尝试打开')}
+                {t('task_logs.open_in_new_tab', '在新窗口中尝试打开')}
               </a>
             </div>
           ) : (
@@ -1365,7 +1338,7 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               {type === '图片' ? (
                 <img
                   src={currentUrl}
-                  alt="preview"
+                  alt={previewLabel}
                   onLoad={handleImageLoad}
                   onError={() => {
                     setMediaLoading(false);
@@ -1422,6 +1395,8 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               }}
             >
               <button
+                type="button"
+                aria-label={t('task_logs.prev')}
                 disabled={currentIndex === 0}
                 onClick={() => setCurrentIndex((prev) => Math.max(0, prev - 1))}
                 style={{
@@ -1442,10 +1417,14 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                 {urls.map((u, idx) => {
                   const isCur = idx === currentIndex;
                   return (
-                    <div
+                    <button
+                      type="button"
                       key={idx}
+                      aria-pressed={isCur}
+                      aria-label={t('ui_logs.preview_item', { index: idx + 1, total: urls.length })}
                       onClick={() => setCurrentIndex(idx)}
                       style={{
+                        padding: 0,
                         width: 30,
                         height: 30,
                         borderRadius: 6,
@@ -1466,12 +1445,14 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                       ) : (
                         <span style={{ fontSize: 10, fontWeight: 600, color: '#ffffff' }}>#{idx + 1}</span>
                       )}
-                    </div>
+                    </button>
                   );
                 })}
               </div>
 
               <button
+                type="button"
+                aria-label={t('task_logs.next')}
                 disabled={currentIndex === urls.length - 1}
                 onClick={() => setCurrentIndex((prev) => Math.min(urls.length - 1, prev + 1))}
                 style={{
@@ -1500,6 +1481,8 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
           className="task-preview-info-pane"
           style={{
             padding: '18px 20px',
+            minWidth: 0,
+            overflowWrap: 'anywhere',
             overflowY: 'auto',
             background: colors.modalBg,
             display: 'flex',
@@ -1529,7 +1512,7 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(2, 1fr)',
+                gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
                 gap: 8,
               }}
             >
@@ -1583,7 +1566,7 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                   <span>{t('task_logs.prop_format', '文件格式')}</span>
                 </div>
                 <div style={{ fontSize: 13, fontWeight: 600, color: colors.textPrimary, marginTop: 3, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace' }}>
-                  {mediaAttrs.format || '-'}
+                  {mediaAttrs.format === 'IMAGE' ? t('task_logs.image') : mediaAttrs.format === 'VIDEO' ? t('task_logs.video') : mediaAttrs.format || '-'}
                 </div>
               </div>
 
@@ -1663,13 +1646,15 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
             >
               {/* 用户 UID */}
               {(record?.user_uid || record?.user_id) && (
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 0', borderBottom: `1px solid ${colors.borderSubtle}` }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '6px 0', borderBottom: `1px solid ${colors.borderSubtle}` }}>
                   <span style={{ color: colors.textSecondary }}>{t('logs.user_uid', '用户 UID')}</span>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <span style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace', color: colors.textPrimary, fontSize: 11 }}>
                       {record.user_uid ? `UID: ${record.user_uid}` : record.user_id}
                     </span>
                     <button
+                      type="button"
+                      aria-label={t('ui_logs.copy_id', { field: t('logs.user_uid') })}
                       onClick={() => handleCopy(String(record.user_uid || record.user_id), 'user_uid')}
                       style={{
                         border: 'none',
@@ -1690,13 +1675,15 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
               {/* 任务 ID */}
               {record?.task_id && (
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 0', borderBottom: `1px solid ${colors.borderSubtle}` }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '6px 0', borderBottom: `1px solid ${colors.borderSubtle}` }}>
                   <span style={{ color: colors.textSecondary }}>{t('task_logs.task_id', '任务 ID')}</span>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <span style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace', color: colors.textPrimary, fontSize: 11 }}>
                       {record.task_id}
                     </span>
                     <button
+                      type="button"
+                      aria-label={t('ui_logs.copy_id', { field: t('task_logs.task_id') })}
                       onClick={() => handleCopy(record.task_id!, 'task_id')}
                       style={{
                         border: 'none',
@@ -1717,13 +1704,15 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
               {/* 日志 ID */}
               {record?.log_id && (
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 0', borderBottom: `1px solid ${colors.borderSubtle}` }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '6px 0', borderBottom: `1px solid ${colors.borderSubtle}` }}>
                   <span style={{ color: colors.textSecondary }}>{t('logs.log_id', '日志 ID')}</span>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <span style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace', color: colors.textPrimary, fontSize: 11 }}>
                       {record.log_id}
                     </span>
                     <button
+                      type="button"
+                      aria-label={t('ui_logs.copy_id', { field: t('logs.log_id') })}
                       onClick={() => handleCopy(record.log_id!, 'log_id')}
                       style={{
                         border: 'none',
@@ -1743,7 +1732,7 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               )}
 
               {/* 生成耗时 */}
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 0', borderBottom: `1px solid ${colors.borderSubtle}` }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '6px 0', borderBottom: `1px solid ${colors.borderSubtle}` }}>
                 <span style={{ color: colors.textSecondary }}>{t('task_logs.time_spent', '生成耗时')}</span>
                 <span style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace', color: colors.textPrimary, fontWeight: 500 }}>
                   {record?.latency_ms ? `${(record.latency_ms / 1000).toFixed(1)}s` : '-'}
@@ -1752,19 +1741,19 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
               {/* 扣费消耗 */}
               {record?.cost !== undefined && record.cost > 0 && (
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 0', borderBottom: `1px solid ${colors.borderSubtle}` }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '6px 0', borderBottom: `1px solid ${colors.borderSubtle}` }}>
                   <span style={{ color: colors.textSecondary, display: 'flex', alignItems: 'center', gap: 4 }}>
                     <Coins size={12} />
                     {t('task_logs.cost', '消耗费用')}
                   </span>
                   <span style={{ color: colors.textPrimary, fontWeight: 600, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace' }}>
-                    {currencySymbol}{Number(Number(record.cost).toFixed(6))}
+                    {formatMoney(record.cost, 6)}
                   </span>
                 </div>
               )}
 
               {/* 提交时间 */}
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 0' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '6px 0' }}>
                 <span style={{ color: colors.textSecondary }}>{t('task_logs.submit_time', '提交时间')}</span>
                 <span style={{ color: colors.textPrimary, fontSize: 11, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace' }}>
                   {record?.created_at ? formatApiDateTime(record.created_at) : '-'}
@@ -1795,6 +1784,8 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                 </div>
                 {parsedParams.prompt && (
                   <button
+                    type="button"
+                    aria-label={t('task_logs.copy_prompt')}
                     onClick={() => handleCopy(parsedParams.prompt, 'prompt')}
                     style={{
                       display: 'inline-flex',
@@ -1912,7 +1903,7 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
             right: 0,
             bottom: 0,
             width: '100vw',
-            height: '100vh',
+            height: '100dvh',
             zIndex: 100000,
             backgroundColor: '#050506',
             backdropFilter: 'blur(20px)',
@@ -1934,6 +1925,7 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               justifyContent: 'space-between',
               alignItems: 'center',
               zIndex: 120,
+              flexWrap: 'wrap',
               pointerEvents: 'none',
               gap: 8,
             }}
@@ -1971,6 +1963,10 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                     borderRadius: 4,
                     background: 'rgba(255, 255, 255, 0.1)',
                     color: '#e4e4e7',
+                    maxWidth: '20vw',
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
                     fontFamily: 'monospace',
                   }}
                 >
@@ -1988,6 +1984,8 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                   alignItems: 'center',
                   gap: 4,
                   padding: '4px 8px',
+                  order: isMobile ? 1 : undefined,
+                  marginInline: isMobile ? 'auto' : undefined,
                   borderRadius: 8,
                   background: 'rgba(24, 24, 27, 0.8)',
                   backdropFilter: 'blur(12px)',
@@ -1997,6 +1995,8 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               >
                 <Tooltip title={t('task_logs.zoom_out', '缩小 (-)')}>
                   <button
+                    type="button"
+                    aria-label={t('task_logs.zoom_out')}
                     onClick={() =>
                       setZoomScale((prev) => {
                         const next = Math.max(0.25, Number((prev - 0.25).toFixed(2)));
@@ -2024,6 +2024,8 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
                 <Tooltip title={t('task_logs.reset_zoom', '点击重置为 100% (0)')}>
                   <button
+                    type="button"
+                    aria-label={t('task_logs.reset_zoom')}
                     onClick={resetTransform}
                     style={{
                       border: 'none',
@@ -2047,6 +2049,8 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
                 <Tooltip title={t('task_logs.zoom_in', '放大 (+)')}>
                   <button
+                    type="button"
+                    aria-label={t('task_logs.zoom_in')}
                     onClick={() => setZoomScale((prev) => Math.min(5, Number((prev + 0.25).toFixed(2))))}
                     style={{
                       border: 'none',
@@ -2070,6 +2074,9 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
                 <Tooltip title={t('task_logs.mirror_image', '镜像图片')}>
                   <button
+                    type="button"
+                    aria-label={t('task_logs.mirror_image')}
+                    aria-pressed={isFlipped}
                     onClick={() => setIsFlipped((prev) => !prev)}
                     style={{
                       border: 'none',
@@ -2091,6 +2098,8 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
                 <Tooltip title={t('task_logs.rotate_cw', '顺时针旋转 90° (R)')}>
                   <button
+                    type="button"
+                    aria-label={t('task_logs.rotate_cw')}
                     onClick={() => setRotation((prev) => prev + 90)}
                     style={{
                       border: 'none',
@@ -2112,6 +2121,8 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
                 <Tooltip title={t('task_logs.reset_all', '复位原始画面')}>
                   <button
+                    type="button"
+                    aria-label={t('task_logs.reset_all')}
                     onClick={resetTransform}
                     style={{
                       border: 'none',
@@ -2150,6 +2161,8 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
             >
               <Tooltip title={t('task_logs.copy_url', '复制媒体链接')}>
                 <button
+                  type="button"
+                  aria-label={t('task_logs.copy_url')}
                   onClick={() => handleCopy(currentUrl, 'fs_url')}
                   style={{
                     border: 'none',
@@ -2171,16 +2184,11 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                 </button>
               </Tooltip>
 
-              <Tooltip
-                title={
-                  downloadState === 'downloading'
-                    ? t('task_logs.downloading_tip', '正在下载媒体文件，请稍候...')
-                    : downloadState === 'success'
-                      ? t('task_logs.download_started', '已开始下载')
-                      : t('task_logs.download', '下载媒体')
-                }
-              >
+              <Tooltip title={downloadLabel}>
                 <button
+                  type="button"
+                  aria-label={downloadLabel}
+                  aria-busy={downloadState === 'downloading'}
                   disabled={downloadState === 'downloading'}
                   onClick={() => handleDownload(currentUrl)}
                   style={{
@@ -2225,6 +2233,8 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               </Tooltip>
 
               <button
+                type="button"
+                aria-label={t('task_logs.exit_fullscreen')}
                 onClick={toggleFullscreen}
                 style={{
                   border: '1px solid rgba(255, 255, 255, 0.2)',
@@ -2249,7 +2259,7 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                 title={t('task_logs.exit_fullscreen_hint', '退出全屏 (Esc)')}
               >
                 <Minimize2 size={14} />
-                <span>{t('task_logs.exit_fullscreen', '退出全屏')}</span>
+                {!isMobile && <span>{t('task_logs.exit_fullscreen')}</span>}
               </button>
             </div>
           </div>
@@ -2287,7 +2297,7 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               >
                 <img
                   src={currentUrl}
-                  alt="fullscreen-preview"
+                  alt={previewLabel}
                   draggable={false}
                   style={{
                     maxWidth: '96vw',
@@ -2328,6 +2338,8 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
           {urls.length > 1 && (
             <>
               <button
+                type="button"
+                aria-label={t('task_logs.prev')}
                 disabled={currentIndex === 0}
                 onClick={() => setCurrentIndex((prev) => Math.max(0, prev - 1))}
                 style={{
@@ -2359,6 +2371,8 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               </button>
 
               <button
+                type="button"
+                aria-label={t('task_logs.next')}
                 disabled={currentIndex === urls.length - 1}
                 onClick={() => setCurrentIndex((prev) => Math.min(urls.length - 1, prev + 1))}
                 style={{
@@ -2413,10 +2427,14 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                 {urls.map((u, idx) => {
                   const isCur = idx === currentIndex;
                   return (
-                    <div
+                    <button
+                      type="button"
                       key={idx}
+                      aria-pressed={isCur}
+                      aria-label={t('ui_logs.preview_item', { index: idx + 1, total: urls.length })}
                       onClick={() => setCurrentIndex(idx)}
                       style={{
+                        padding: 0,
                         width: 36,
                         height: 36,
                         borderRadius: 8,
@@ -2437,7 +2455,7 @@ const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                       ) : (
                         <span style={{ fontSize: 11, fontWeight: 600, color: '#ffffff' }}>#{idx + 1}</span>
                       )}
-                    </div>
+                    </button>
                   );
                 })}
               </div>

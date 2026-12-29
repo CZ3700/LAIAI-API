@@ -28,7 +28,7 @@ import 'dayjs/locale/ms';
 import 'dayjs/locale/fr';
 import 'dayjs/locale/de';
 import 'dayjs/locale/es';
-import 'dayjs/locale/pt';
+import 'dayjs/locale/pt-br';
 import 'dayjs/locale/ru';
 import 'dayjs/locale/ar';
 import { AppMessageBridge } from './AppMessageBridge';
@@ -49,6 +49,7 @@ export const AppThemeProvider = ({ children }: { children: React.ReactNode }) =>
   useEffect(() => {
     const lang = i18n.language || 'zh';
     const contentLang = resolveContentLang(lang);
+    document.documentElement.lang = contentLang === 'zh' ? 'zh-CN' : contentLang === 'pt' ? 'pt-BR' : contentLang;
     if (contentLang === 'zh-TW') {
       dayjs.locale('zh-tw');
     } else if (contentLang === 'zh' || lang.startsWith('zh')) {
@@ -70,7 +71,7 @@ export const AppThemeProvider = ({ children }: { children: React.ReactNode }) =>
     } else if (lang.startsWith('es')) {
       dayjs.locale('es');
     } else if (lang.startsWith('pt')) {
-      dayjs.locale('pt');
+      dayjs.locale('pt-br');
     } else if (lang.startsWith('ru')) {
       dayjs.locale('ru');
     } else if (lang.startsWith('ar')) {
@@ -120,6 +121,7 @@ export const AppThemeProvider = ({ children }: { children: React.ReactNode }) =>
   return (
     <ConfigProvider
       locale={locale}
+      button={{ autoInsertSpace: false }}
       theme={{
         algorithm: mode === 'dark' ? theme.darkAlgorithm : theme.defaultAlgorithm,
         token,

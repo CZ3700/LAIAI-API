@@ -9,6 +9,8 @@ export interface User {
   username: string;
   email: string;
   nickname?: string;
+  display_name?: string;
+  totp_enabled?: boolean;
   /** 名 */
   first_name?: string;
   /** 姓氏 */
@@ -354,6 +356,7 @@ export interface WalletStats {
 export interface ServiceGroup {
   name: string;
   display_name: string;
+  display_name_en?: string;
   description?: string;
   ratio: string;
   ratio_num: number;
@@ -411,6 +414,7 @@ export interface ChannelCategory {
   id: number;
   name: string;
   name_en?: string;
+  description?: string;
   sort_order: number;
   is_active: number | boolean;
   is_system?: number;
@@ -432,13 +436,15 @@ export interface ApiToken {
   allowed_ips: string;
   rps_limit: number;
   rpm_limit: number;
+  tpm_limit?: number;
+  route_policy?: string;
   billing_rule: string;
   forward_rule_ids?: string;
   group_name?: string;
   is_active: number | boolean;
   only_playground?: number;
   only_playground_2026?: number;
-  high_availability?: number;
+  high_availability?: number | boolean;
 
   last_used_at?: string;
   created_at?: string;

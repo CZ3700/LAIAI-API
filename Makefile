@@ -55,8 +55,8 @@ build: toolchain-check ## 编译检查（不产出二进制）
 	cd core && go build -tags=sonic -o /dev/null ./...
 	cd relay && go build -tags=sonic -o /dev/null ./...
 
-web-react: ## React 19 控制台类型检查 + 构建（需要 Node 22+）
-	cd web-react && npm run build
+web-react: ## React 19 控制台单测、类型检查与构建（需要 Node 22.6+）
+	cd web-react && npm test && npm run build
 
 ci-all: ci web-react ## 全栈门禁（Go + React 19 控制台）
 

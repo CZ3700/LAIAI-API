@@ -1,5 +1,6 @@
 import React from 'react';
 import { Sparkles } from 'lucide-react';
+import { resolveBrandKey } from './brandIcons';
 
 export interface ProviderMarkProps {
   hint?: string;
@@ -90,37 +91,7 @@ const BRAND_PATHS: Record<string, { label: string; viewBox?: string; paths: stri
   },
 };
 
-export function resolveBrandKey(hint?: string): string {
-  const s = String(hint || '').toLowerCase();
-  if (s.includes('seedance') || s.includes('video')) return 'seedance';
-  if (s.includes('doubao') || s.includes('volc') || s.includes('ark') || s.includes('字节') || s.includes('豆包')) return 'doubao';
-  if (s.includes('claude') || s.includes('anthropic')) return 'claude';
-  if (s.includes('gemini') || s.includes('google') || s.includes('veo')) return 'gemini';
-  if (s.includes('deepseek')) return 'deepseek';
-  if (s.includes('wan') || s.includes('万相')) return 'wan';
-  if (s.includes('qwen') || s.includes('ali') || s.includes('阿里') || s.includes('千问') || s.includes('通义')) return 'qwen';
-  if (s.includes('minimax') || s.includes('hailuo')) return 'minimax';
-  if (s.includes('kimi') || s.includes('moonshot') || s.includes('月之暗面')) return 'kimi';
-  if (s.includes('glm') || s.includes('zhipu') || s.includes('智谱')) return 'glm';
-  if (s.includes('grok') || s.includes('xai')) return 'grok';
-  if (s.includes('openai') || s.includes('gpt') || s.includes('sora') || s.includes('o1') || s.includes('o3')) return 'openai';
-  return '';
-}
-
-export const ECOSYSTEM_TILES: { key: string; name: string; nameEn: string; roleZh: string; roleEn: string }[] = [
-  { key: 'openai', name: 'GPT / OpenAI', nameEn: 'GPT / OpenAI', roleZh: '推理与全模态对话', roleEn: 'Chat & Reasoning' },
-  { key: 'claude', name: 'Claude', nameEn: 'Claude', roleZh: '代码与长上下文分析', roleEn: 'Coding & Analysis' },
-  { key: 'gemini', name: 'Gemini', nameEn: 'Gemini', roleZh: '原生多模态理解', roleEn: 'Multimodal Native' },
-  { key: 'deepseek', name: 'DeepSeek', nameEn: 'DeepSeek', roleZh: '高性价比深度思考', roleEn: 'Reasoning & Code' },
-  { key: 'doubao', name: '火山豆包', nameEn: 'Volcengine', roleZh: '中文理解与极速响应', roleEn: 'ByteDance Ark' },
-  { key: 'seedance', name: 'Seedance 2.0', nameEn: 'Seedance 2.0', roleZh: '异步视频生成引擎', roleEn: 'Async Video Gen' },
-  { key: 'qwen', name: '阿里千问 Qwen', nameEn: 'Alibaba Qwen', roleZh: '全尺寸开源与商业闭源', roleEn: 'Qwen Series' },
-  { key: 'wan', name: '通义万相 Wan', nameEn: 'Alibaba Wan', roleZh: '视觉与文生视频模型', roleEn: 'Visual & Video' },
-  { key: 'kimi', name: 'Kimi', nameEn: 'Moonshot Kimi', roleZh: '超长文档与搜索推理', roleEn: 'Long Context' },
-  { key: 'glm', name: '智谱 GLM', nameEn: 'Zhipu GLM', roleZh: '工具调用与智能体', roleEn: 'Agents & Tools' },
-  { key: 'minimax', name: 'MiniMax', nameEn: 'MiniMax', roleZh: '文本、语音与海螺视频', roleEn: 'Text, Audio & Video' },
-  { key: 'grok', name: 'Grok', nameEn: 'xAI Grok', roleZh: '实时信息推理', roleEn: 'Real-Time Reasoning' },
-];
+export { resolveBrandKey } from './brandIcons';
 
 export const ProviderBrandMark: React.FC<ProviderMarkProps> = ({ hint, size = 22, className }) => {
   const key = resolveBrandKey(hint);

@@ -1,21 +1,31 @@
-import React, { useEffect, useState } from 'react';
-import { Table, Button, Space, Tag, Modal, Form, Input, InputNumber, message, Popconfirm, Card, Typography, Tooltip, Row, Col, Grid, theme, Spin, Dropdown, Progress, Checkbox, Select, Alert } from 'antd';
+import React, { useEffect, useRef, useState } from 'react';
+import { Table, Button, Space, Tag, Modal, Form, Input, InputNumber, message, Popconfirm, Card, Typography, Tooltip, Row, Col, Grid, theme, Spin, Dropdown, Progress, Select, Alert, DatePicker } from 'antd';
 import AppSwitch from '../../components/AppSwitch';
 import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
 import { listPagination } from '../../components/ListPagination';
 import { PlusOutlined, EditOutlined, DeleteOutlined, CopyOutlined, SyncOutlined, EyeOutlined, EyeInvisibleOutlined, KeyOutlined, CheckOutlined, ArrowLeftOutlined, DollarOutlined, BarChartOutlined, EllipsisOutlined, PieChartOutlined, InfoCircleOutlined, ClearOutlined, LockOutlined, StopOutlined, PlayCircleOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
-import { Link, useNavigate } from 'react-router-dom';
-import request from '../../utils/request';
+import { localizeGroupName } from '../../utils/language';
+import { KeyRound, Search } from 'lucide-react';
+import { ModelLink } from '../Shared/ConsoleFlow';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import request, { coreApi } from '../../utils/request';
+import { SKIP_ERR } from '../../utils/apiErr';
+import { accountError } from '../Auth/accountApi';
+import { accountCopy } from '../Auth/accountCopy';
+import { needsVerification, verifyAndCreate, type VerificationInput } from './tokenVerification';
+import VerifyCreation from './VerifyCreation';
+import { expirationAllowed, routePolicies, tokenEditValues, tokenPayload, type TokenValues } from './tokenForm';
+import { tokenCopy } from './tokenCopy';
 import { fetchActivePlugins } from '../../utils/activePlugins';
 import { useThemeStore } from '../../store/theme';
 import useSettingsStore from '../../store/settings';
 import useAuthStore from '../../store/auth';
 import type { ApiToken, ServiceGroup } from '../../types';
-import dayjs from 'dayjs';
+import dayjs, { type Dayjs } from 'dayjs';
 import { getPeriodicUsed, getQuotaRefreshText, hasPeriodicLimits } from './quotaUtils';
 import { QUOTA_RING_BLUE, quotaRingPercent } from '../../utils/quotaPeriod';
-import { resolveTimedisplay } from '../../utils/timedisplay';
+import { browserTimezone, formatApiDateTime, resolveSiteTimedisplay } from '../../utils/timedisplay';
 import { shouldBlockTokenCreate, tokenBindBlockI18nKey } from '../../utils/bindPolicy';
 import { copyToClipboard } from '../../utils/clipboard';
 
@@ -50,37 +60,51 @@ function isTokenActive(record: Pick<ApiToken, 'is_active'>): boolean {
 }
 
 const Tokens: React.FC = () => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const groupLabel = (group: ServiceGroup) => localizeGroupName(group, i18n.language, t('model_marketplace:default_group'));
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedModel = searchParams.get('model');
+  const [query, setQuery] = useState('');
   const { token: themeToken } = theme.useToken();
   const { themeMode } = useThemeStore();
   const { settings, fetchSettings } = useSettingsStore();
   const user = useAuthStore((s) => s.user);
-  const userTimezone = user?.timezone;
-  // 与后端令牌热路径一致：用户 timedisplay（个人时区 > 站点默认）
-  const quotaTz = (userTimezone?.trim() || resolveTimedisplay() || settings?.site?.default_timezone || 'Asia/Shanghai');
+  // Quota reset periods use the site's billing timezone, independent of display preferences.
+  const quotaTz = resolveSiteTimedisplay();
   const isLight = themeMode === 'light';
   const [tokens, setTokens] = useState<ApiToken[]>([]);
   const [loading, setLoading] = useState(true);
   const [detailRefreshing, setDetailRefreshing] = useState(false);
   const [isModalVisible, setIsModalVisible] = useState(false);
   const [editingToken, setEditingToken] = useState<ApiToken | null>(null);
-  const [form] = Form.useForm();
+  const [form] = Form.useForm<TokenValues>();
   const screens = useBreakpoint();
   const [saving, setSaving] = useState(false);
+  const saveRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => saveRequest.current?.abort(), []);
+  const [pendingCreation, setPendingCreation] = useState<TokenValues | null>(null);
+  const [verificationError, setVerificationError] = useState('');
+  const copy = accountCopy(i18n.language);
+  const tokenText = tokenCopy(i18n.language);
   const [enableModelFilter, setEnableModelFilter] = useState(false);
   const [availableModels, setAvailableModels] = useState<Array<{ model_id: string; name?: string }>>([]);
-  const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelsLoading, setModelsLoading] = useState(true);
+  const selectedModel = availableModels.find(model => model.model_id === requestedModel)?.model_id;
+  const keyword = query.trim().toLowerCase();
+  const visibleTokens = keyword
+    ? tokens.filter(token => [token.name, token.kid].some(value => value?.toLowerCase().includes(keyword)))
+    : tokens;
+  const clearModel = () => {
+    const next = new URLSearchParams(searchParams);
+    next.delete('model');
+    setSearchParams(next, { replace: true });
+  };
   const [availableGroups, setAvailableGroups] = useState<ServiceGroup[]>([]);
   const [limitQuotaEnabled, setLimitQuotaEnabled] = useState(false);
   const [periodicQuotaEnabled, setPeriodicQuotaEnabled] = useState(false);
   const [ipFilterEnabled, setIpFilterEnabled] = useState(false);
   const [copiedId, setCopiedId] = useState<number | null>(null);
-
-  // 高可用通道确认弹窗状态
-  const [isHAConfirmModalOpen, setIsHAConfirmModalOpen] = useState(false);
-  const [haConfirmDismiss, setHaConfirmDismiss] = useState(false);
-  const [tempValues, setTempValues] = useState<any>(null);
 
   const sectionContainerStyle: React.CSSProperties = {
     marginBottom: '16px',
@@ -156,7 +180,19 @@ const Tokens: React.FC = () => {
     }
   };
 
-  const baseUrl = window.location.origin;
+  // 只传递当前记录的公开 KID。完整密钥和掩码均不进入路由。
+  const usageLink = (record: ApiToken) => (
+    <Tooltip title={t('tokens.view_usage_logs')}>
+      <Link
+        to="/logs/all"
+        state={{ tokenKid: record.kid }}
+        aria-label={t('tokens.view_usage_logs')}
+        className="flow-usage-link"
+      >
+        <BarChartOutlined />
+      </Link>
+    </Tooltip>
+  );
 
   const [isHAPluginEnabled, setIsHAPluginEnabled] = useState(false);
 
@@ -183,7 +219,7 @@ const Tokens: React.FC = () => {
   const fetchAvailableModels = async () => {
     setModelsLoading(true);
     try {
-      // 与模型广场一致：仅加载广场中已展示的模型（隐藏/未启用的不出现）
+      // 与模型中心一致：仅加载已展示的模型（隐藏/未启用的不出现）
       const res = await (request.get('/marketplace/public') as Promise<{
         models?: Array<{ model_id: string; name?: string }>;
       }>);
@@ -246,12 +282,15 @@ const Tokens: React.FC = () => {
     form.setFieldsValue({
       is_active: true,
       high_availability: true,
+      route_policy: 'order',
+      expires_at: '',
       group_name: '',
       daily_quota_limit: -1,
       weekly_quota_limit: -1,
       monthly_quota_limit: -1,
+      allowed_models: selectedModel ? [selectedModel] : [],
     });
-    setEnableModelFilter(false);
+    setEnableModelFilter(Boolean(selectedModel));
     setLimitQuotaEnabled(false);
     setPeriodicQuotaEnabled(false);
     setIpFilterEnabled(false);
@@ -265,26 +304,12 @@ const Tokens: React.FC = () => {
     }
     setEditingToken(record);
     setSaving(false);
-    const models = record.allowed_models ? (typeof record.allowed_models === 'string' ? JSON.parse(record.allowed_models) : record.allowed_models) : [];
-    const hasModels = Array.isArray(models) && models.length > 0;
-    setEnableModelFilter(hasModels);
+    const values = tokenEditValues(record);
+    setEnableModelFilter(Boolean(values.allowed_models?.length));
     setLimitQuotaEnabled(record.quota_limit >= 0);
     setPeriodicQuotaEnabled(hasPeriodicLimits(record));
-    const hasIpLimit = record.allowed_ips !== undefined && record.allowed_ips !== null && record.allowed_ips.trim() !== '';
-    setIpFilterEnabled(hasIpLimit);
-    form.setFieldsValue({
-      ...record,
-      is_active: isTokenActive(record),
-      quota_limit: record.quota_limit === -1 ? undefined : record.quota_limit,
-      daily_quota_limit: record.daily_quota_limit === -1 ? undefined : record.daily_quota_limit,
-      weekly_quota_limit: record.weekly_quota_limit === -1 ? undefined : record.weekly_quota_limit,
-      monthly_quota_limit: record.monthly_quota_limit === -1 ? undefined : record.monthly_quota_limit,
-      rps_limit: record.rps_limit === 0 ? undefined : record.rps_limit,
-      rpm_limit: record.rpm_limit === 0 ? undefined : record.rpm_limit,
-      group_name: record.group_name ?? '',
-      high_availability: record.high_availability === 1,
-      allowed_models: Array.isArray(models) ? models : [],
-    });
+    setIpFilterEnabled(Boolean(values.allowed_ips?.trim()));
+    form.setFieldsValue(values);
     setIsModalVisible(true);
   };
 
@@ -405,67 +430,69 @@ const Tokens: React.FC = () => {
     );
   };
 
-  const executeSave = async (formValues: any, shouldDismissHA: boolean) => {
-    const data = {
-      ...formValues,
-      is_active: formValues.is_active === undefined ? (editingToken ? (isTokenActive(editingToken) ? 1 : 0) : 1) : (formValues.is_active ? 1 : 0),
-      quota_limit: (formValues.quota_limit === undefined || formValues.quota_limit === null) ? -1 : formValues.quota_limit,
-      daily_quota_limit: (formValues.daily_quota_limit === undefined || formValues.daily_quota_limit === null) ? -1 : formValues.daily_quota_limit,
-      weekly_quota_limit: (formValues.weekly_quota_limit === undefined || formValues.weekly_quota_limit === null) ? -1 : formValues.weekly_quota_limit,
-      monthly_quota_limit: (formValues.monthly_quota_limit === undefined || formValues.monthly_quota_limit === null) ? -1 : formValues.monthly_quota_limit,
-      rps_limit: (formValues.rps_limit === undefined || formValues.rps_limit === null) ? 0 : formValues.rps_limit,
-      rpm_limit: (formValues.rpm_limit === undefined || formValues.rpm_limit === null) ? 0 : formValues.rpm_limit,
-      group_name: String(formValues.group_name ?? '').trim(),
-      allowed_ips: ipFilterEnabled ? (formValues.allowed_ips || '') : '',
-      // 创作中心标识仅由创作中心创建令牌时自动写入；令牌管理页创建恒为 0，编辑时保留原值
-      only_playground: editingToken ? editingToken.only_playground : 0,
-      only_playground_2026: editingToken ? editingToken.only_playground_2026 : 0,
-      high_availability: formValues.high_availability ? 1 : 0,
-      allowed_models: enableModelFilter
-        ? (Array.isArray(formValues.allowed_models)
-            ? formValues.allowed_models.map((m: string) => String(m).trim()).filter(Boolean)
-            : [])
-        : [],
-    };
+  const executeSave = async (formValues: TokenValues, proof?: VerificationInput) => {
+    if (saveRequest.current) return;
+    const controller = new AbortController();
+    saveRequest.current = controller;
+    const config = { ...SKIP_ERR, signal: controller.signal };
+    setSaving(true);
+    setVerificationError('');
+    const data = tokenPayload(formValues, {
+      editing: Boolean(editingToken),
+      modelFilter: enableModelFilter,
+      ipFilter: ipFilterEnabled,
+    });
 
+    let verifying = Boolean(proof);
     try {
+      const create = (headers?: Record<string, string>) => {
+        verifying = false;
+        return request.post<unknown, ApiToken>('/tokens', data, { ...config, headers });
+      };
       const res = editingToken
-        ? await (request as any).put(`/tokens/${editingToken.id}`, data, { skipErrorHandler: true })
-        : await (request as any).post('/tokens', data, { skipErrorHandler: true });
-      if (shouldDismissHA) {
-        const tokenId = editingToken?.id ?? res?.id;
-        if (tokenId) localStorage.setItem(`ha_confirm_dismiss_${tokenId}`, 'true');
+        ? await request.put<unknown, ApiToken>(`/tokens/${editingToken.id}`, data, config)
+        : proof
+          ? await verifyAndCreate(proof, body => coreApi.post<unknown, { token?: string }>('/me/verify', body, config), create)
+          : await create();
+      if (controller.signal.aborted) return;
+      if (!res?.id || (!editingToken && !res.key)) throw new Error('Invalid token response');
+      setPendingCreation(null);
+      if (!editingToken) {
+        setQuery('');
+        if (requestedModel) clearModel();
       }
       if (!editingToken && res?.key) {
+        const key = res.key;
         if (res?.id) {
-          setRevealedKeys(prev => ({ ...prev, [res.id]: res.key }));
+          setRevealedKeys(prev => ({ ...prev, [res.id]: key }));
           setVisibleSessionKeys(prev => ({ ...prev, [res.id]: true }));
         }
-        setCreatedPlaintextModal({ name: res.name || data.name, kid: res.kid, key: res.key });
+        setCreatedPlaintextModal({ name: res.name || data.name, kid: res.kid, key });
       }
       message.success(t('common.success'));
       setIsModalVisible(false);
       fetchTokens();
-    } catch (e: any) {
-      const rawErr = e?.response?.data?.error;
-      const serverMsg = (typeof rawErr === 'string' ? rawErr : rawErr?.message) || e?.message || t('tokens.create_failed', '创建失败');
-      setIsModalVisible(false);
-      message.error(serverMsg);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (!editingToken && needsVerification(error)) {
+        setPendingCreation(formValues);
+        if (proof) setVerificationError(copy.verifyKey);
+      } else if (verifying) {
+        const reason = accountError(error, t('common.action_failed'));
+        setVerificationError(reason === 'verification failed'
+          ? (proof?.method === 'totp' ? copy.invalidCode : copy.invalidPassword) : reason);
+      } else {
+        setPendingCreation(null);
+        message.error(accountError(error, t('common.action_failed')));
+      }
     } finally {
+      saveRequest.current = null;
       setSaving(false);
     }
   };
 
-  const handleSave = async (values: { allowed_models?: string[]; allowed_ips?: string; [key: string]: unknown }) => {
-    const isDismissed = editingToken && localStorage.getItem(`ha_confirm_dismiss_${editingToken.id}`) === 'true';
-
-    if (values.high_availability && !isDismissed) {
-      setTempValues(values);
-      setHaConfirmDismiss(false);
-      setIsHAConfirmModalOpen(true);
-    } else {
-      executeSave(values, false);
-    }
+  const handleSave = (values: TokenValues) => {
+    if (!pendingCreation) return executeSave(values);
   };
 
   // 本次新建密钥仍在会话内存中时可切换明文/脱敏展示；历史密钥受红线 7 约束不再支持二次明文查看
@@ -655,7 +682,7 @@ const Tokens: React.FC = () => {
         const isSystem = isSystemDedicatedToken(record);
         const isPlayground = record.only_playground === 1;
         const isPlayground2026 = record.only_playground_2026 === 1;
-        const isHA = record.high_availability === 1 || (record.high_availability as any) === true;
+        const isHA = record.high_availability === 1 || record.high_availability === true;
         const scopeLabel = isPlayground && isPlayground2026
           ? t('tokens.playground_both')
           : isPlayground2026
@@ -682,7 +709,7 @@ const Tokens: React.FC = () => {
               )}
               {isMcpToken(record) && (
                 <Tag color="default" style={{ margin: 0, fontSize: '11px', padding: '0 4px', lineHeight: '16px' }}>
-                  MCP 专用
+                  {t('tokens.mcp_only')}
                 </Tag>
               )}
               {isHA && (
@@ -714,7 +741,7 @@ const Tokens: React.FC = () => {
         const meta = availableGroups.find((it) => it.name === g);
         return (
           <Tag color={g === 'default' ? 'geekblue' : 'purple'}>
-            {meta ? `${meta.display_name || g} (${meta.ratio_num ?? 1}x)` : g}
+            {meta ? `${groupLabel(meta)} (${meta.ratio_num ?? 1}x)` : g}
           </Tag>
         );
       },
@@ -733,6 +760,7 @@ const Tokens: React.FC = () => {
         <Space direction="vertical" size={1}>
           <Text type="secondary" style={{ fontSize: 12, lineHeight: 1.25 }}>RPS: {record.rps_limit || '∞'}</Text>
           <Text type="secondary" style={{ fontSize: 12, lineHeight: 1.25 }}>RPM: {record.rpm_limit || '∞'}</Text>
+          <Text type="secondary" style={{ fontSize: 12, lineHeight: 1.25 }}>TPM: {record.tpm_limit || '∞'}</Text>
         </Space>
       ),
     },
@@ -743,11 +771,16 @@ const Tokens: React.FC = () => {
       render: (record: ApiToken) => (
         <Space direction="vertical" size={1}>
           <Text type="secondary" style={{ fontSize: 12, lineHeight: 1.25 }}>
-            {t('tokens.created_at', '创建: ')}{dayjs(record.created_at).format('YYYY-MM-DD HH:mm')}
+            {t('tokens.created_at', '创建: ')}{formatApiDateTime(record.created_at, 'YYYY-MM-DD HH:mm')}
           </Text>
           <Text type="secondary" style={{ fontSize: 12, lineHeight: 1.25 }}>
-            {t('tokens.last_used_at', '最后使用: ')}{record.last_used_at ? record.last_used_at : t('tokens.never_used', '从未')}
+            {t('tokens.last_used_at', '最后使用: ')}{record.last_used_at ? formatApiDateTime(record.last_used_at, 'YYYY-MM-DD HH:mm') : t('tokens.never_used', '从未')}
           </Text>
+          {record.expires_at && (
+            <Text type="secondary" style={{ fontSize: 12, lineHeight: 1.25 }}>
+              {tokenText.expires} {formatApiDateTime(record.expires_at, 'YYYY-MM-DD HH:mm')}
+            </Text>
+          )}
         </Space>
       ),
     },
@@ -759,16 +792,17 @@ const Tokens: React.FC = () => {
         return (
           <Space size={4}>
             {renderActiveSwitch(record)}
-            <Button size="small" icon={<PieChartOutlined />} onClick={() => handleShowDetails(record)} />
+            {usageLink(record)}
+            <Button size="small" title={t('tokens.quota_details')} icon={<PieChartOutlined />} onClick={() => handleShowDetails(record)} />
             {isSystem ? (
               <Tooltip title={t('tokens.system_dedicated_locked', `${record.name || '系统'} 专用密钥不可修改或删除`)}>
                 <Button size="small" icon={<LockOutlined />} disabled />
               </Tooltip>
             ) : (
               <>
-                <Button size="small" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
+                <Button size="small" title={t('tokens.edit_token')} icon={<EditOutlined />} onClick={() => handleEdit(record)} />
                 <Popconfirm title={t('common.confirm_delete')} onConfirm={() => handleDelete(record.id)}>
-                  <Button size="small" icon={<DeleteOutlined />} />
+                  <Button size="small" title={t('tokens.delete_token')} icon={<DeleteOutlined />} />
                 </Popconfirm>
               </>
             )}
@@ -838,81 +872,6 @@ const Tokens: React.FC = () => {
         .tokens-compact-table.ant-table-wrapper .ant-table-tbody > tr:not(.ant-table-measure-row):last-child > td:last-child {
           border-bottom-right-radius: ${themeToken.borderRadius}px !important;
           border-end-end-radius: ${themeToken.borderRadius}px !important;
-        }
-
-        /* 醒目创建令牌按钮动效 */
-        .create-token-action-btn {
-          position: relative !important;
-          overflow: hidden !important;
-          transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1) !important;
-          animation: tokenBtnPulse 2.8s ease-in-out infinite;
-        }
-        .create-token-action-btn::after {
-          content: '';
-          position: absolute;
-          top: -50%;
-          left: -75%;
-          width: 50%;
-          height: 200%;
-          background: linear-gradient(
-            90deg,
-            transparent,
-            rgba(255, 255, 255, ${isLight ? '0.35' : '0.5'}),
-            transparent
-          );
-          transform: rotate(25deg);
-          animation: tokenBtnShimmer 3s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-          pointer-events: none;
-        }
-        .create-token-action-btn:hover {
-          transform: translateY(-1.5px) !important;
-          box-shadow: 0 6px 18px ${isLight ? 'rgba(0, 0, 0, 0.28)' : 'rgba(255, 255, 255, 0.22)'} !important;
-        }
-        .create-token-action-btn:active {
-          transform: translateY(0) !important;
-        }
-        .create-token-action-btn .anticon-key {
-          display: inline-block;
-          animation: tokenKeyWiggle 3.2s ease-in-out infinite;
-        }
-        @keyframes tokenBtnPulse {
-          0%, 100% {
-            box-shadow: 0 0 0 0 ${isLight ? 'rgba(9, 9, 11, 0.2)' : 'rgba(255, 255, 255, 0.25)'}, 0 2px 6px rgba(0, 0, 0, 0.08);
-          }
-          50% {
-            box-shadow: 0 0 0 5px ${isLight ? 'rgba(9, 9, 11, 0.08)' : 'rgba(255, 255, 255, 0.12)'}, 0 4px 16px ${isLight ? 'rgba(0, 0, 0, 0.22)' : 'rgba(255, 255, 255, 0.24)'};
-          }
-        }
-        @keyframes tokenBtnShimmer {
-          0% {
-            left: -75%;
-            opacity: 0;
-          }
-          15% {
-            opacity: 1;
-          }
-          45% {
-            left: 140%;
-            opacity: 0.85;
-          }
-          46%, 100% {
-            left: 140%;
-            opacity: 0;
-          }
-        }
-        @keyframes tokenKeyWiggle {
-          0%, 80%, 100% {
-            transform: rotate(0deg);
-          }
-          85% {
-            transform: rotate(-12deg);
-          }
-          90% {
-            transform: rotate(10deg);
-          }
-          95% {
-            transform: rotate(-6deg);
-          }
         }
 
         /* 操作列启用/禁用令牌切换按钮动效 */
@@ -1007,110 +966,58 @@ const Tokens: React.FC = () => {
         }
       `}</style>
       {!isModalVisible ? (
-        <>
-          {loading && tokens.length === 0 ? (
-        <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-          <Spin size="large" />
-        </div>
-      ) : tokens.length === 0 ? (
-        <div style={{ display: 'flex', flexDirection: 'column', flex: 1 }}>
-          <div style={{ marginBottom: 48 }}>
-             <Title level={screens.xs ? 4 : 2} style={{ margin: 0, marginBottom: 8, display: 'flex', alignItems: 'baseline' }}>
-               {t('tokens.title')}
-               <Text type="secondary" style={{ fontSize: 14, marginLeft: 12, fontWeight: 'normal' }}>{t('tokens.subtitle')}</Text>
-             </Title>
-             <div style={{ marginTop: 16, display: 'inline-flex', alignItems: 'center', flexWrap: 'wrap', gap: 12, background: isLight ? '#f5f5f5' : 'rgba(255,255,255,0.04)', padding: '8px 16px', borderRadius: 8, border: `1px solid ${isLight ? '#e5e5e5' : '#333'}` }}>
-                <Text type="secondary" style={{ fontSize: 13, fontWeight: 500, whiteSpace: 'nowrap' }}>{t('tokens.api_base_url', 'API Base URL:')}</Text>
-                <Text 
-                  style={{ fontFamily: 'monospace', fontSize: 14, fontWeight: 'bold', color: themeToken.colorText, wordBreak: 'break-all' }}
-                  copyable={{ 
-                    text: baseUrl,
-                    icon: [
-                      <CopyOutlined key="copy-icon" style={{ color: themeToken.colorTextSecondary }} />,
-                      <CheckOutlined key="copied-icon" style={{ color: themeToken.colorText }} />
-                    ]
-                  }}
-                >
-                  {baseUrl}
-                </Text>
-             </div>
-          </div>
-          
-          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', paddingBottom: '10vh' }}>
-             <div style={{
-                width: 48, 
-                height: 48, 
-                background: 'rgba(255, 255, 255, 0.08)',
-                borderRadius: 12,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                marginBottom: 24,
-                boxShadow: '0 2px 8px rgba(0,0,0,0.1)'
-             }}>
-               <KeyOutlined style={{ fontSize: 24, color: themeToken.colorText }} />
-             </div>
-             <Title level={4} style={{ margin: 0, marginBottom: 12 }}>{t('tokens.empty_title')}</Title>
-             <Text type="secondary" style={{ marginBottom: 24 }}>{t('tokens.empty_desc')}</Text>
-             <Button type="primary" size="large" className="create-token-action-btn" onClick={handleAdd} style={{ padding: '0 32px' }}>
-                {t('tokens.create')}
-             </Button>
-          </div>
-        </div>
-      ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', flex: 1 }}>
-          <div style={{ marginBottom: 24 }}>
-            <Title level={screens.xs ? 4 : 2} style={{ margin: 0, display: 'flex', alignItems: 'baseline' }}>
-              {t('tokens.title')}
-              <Text type="secondary" style={{ fontSize: 13, marginLeft: 12, fontWeight: 'normal' }}>{t('tokens.subtitle')}</Text>
-            </Title>
-            <div style={{ marginTop: 12, display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
-              <div style={{ display: 'inline-flex', alignItems: 'center', flexWrap: 'wrap', gap: 12, background: isLight ? '#f5f5f5' : 'rgba(255,255,255,0.04)', padding: '8px 16px', borderRadius: 8, border: `1px solid ${isLight ? '#e5e5e5' : '#333'}` }}>
-                <Text type="secondary" style={{ fontSize: 13, fontWeight: 500, whiteSpace: 'nowrap' }}>{t('tokens.api_base_url', 'API Base URL:')}</Text>
-                <Text 
-                  style={{ fontFamily: 'monospace', fontSize: 14, fontWeight: 'bold', color: themeToken.colorText, wordBreak: 'break-all' }}
-                  copyable={{ 
-                    text: baseUrl,
-                    icon: [
-                      <CopyOutlined key="copy-icon" style={{ color: themeToken.colorTextSecondary }} />,
-                      <CheckOutlined key="copied-icon" style={{ color: themeToken.colorText }} />
-                    ]
-                  }}
-                >
-                  {baseUrl}
-                </Text>
-              </div>
-              <Button 
-                type="primary" 
-                className="create-token-action-btn"
-                icon={<KeyOutlined style={{ fontSize: '15px' }} />} 
-                onClick={handleAdd}
-                style={{
-                  borderRadius: '6px',
-                  background: isLight ? '#09090b' : '#fafafa',
-                  color: isLight ? '#ffffff' : '#09090b',
-                  border: 'none',
-                  fontSize: '14px',
-                  fontWeight: 500,
-                  height: '38px',
-                  padding: '0 16px',
-                  display: 'inline-flex',
-                  alignItems: 'center'
-                }}
-              >
-                {t('tokens.create_api_token')}
-              </Button>
+        <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0 }}>
+          <header className="flow-bar">
+            <h1>{t('tokens.title')}</h1>
+            <Link className="flow-link" to={selectedModel
+              ? '/home/models?' + new URLSearchParams({ model: selectedModel, panel: 'api' }) : '/docs'}>
+              {selectedModel ? t('model_marketplace:model_api') : t('menu.docs')}
+            </Link>
+          </header>
+          {requestedModel && (
+            <div className="flow-key-scope">
+              {modelsLoading ? <Spin size="small" /> : selectedModel ? (
+                <>{t('tokens.models_filter_on')} <ModelLink model={selectedModel} /></>
+              ) : <>{t('model_marketplace:unavailable')} <ModelLink /></>}
+              <Button type="text" size="small" onClick={clearModel}>{t('common.clear')}</Button>
             </div>
-          </div>
-
+          )}
+          {loading && !tokens.length ? (
+            <Spin size="large" style={{ margin: 'auto' }} />
+          ) : !tokens.length ? (
+            <div className="flow-empty">
+              <KeyRound size={32} aria-hidden />
+              <h2>{t('tokens.empty_title')}</h2>
+              <p>{t('tokens.empty_desc')}</p>
+              <Button type="primary" disabled={Boolean(requestedModel && !selectedModel)} onClick={handleAdd}>
+                {t('tokens.create')}
+              </Button>
+              {!requestedModel && <div style={{ marginTop: 18 }}><ModelLink /></div>}
+            </div>
+          ) : (
+            <>
+              <div className="flow-key-actions">
+                <Input
+                  allowClear
+                  prefix={<Search size={15} aria-hidden />}
+                  placeholder={t('tokens.name') + ' / KID'}
+                  aria-label={t('common.search') + ' · ' + t('tokens.name') + ' / KID'}
+                  value={query}
+                  onChange={event => setQuery(event.target.value)}
+                />
+                {!requestedModel && <ModelLink />}
+                <Button type="primary" disabled={Boolean(requestedModel && !selectedModel)} icon={<KeyOutlined />} onClick={handleAdd}>
+                  {t('tokens.create_api_token')}
+                </Button>
+              </div>
           {screens.xs ? (
             <MobileCardList
-              dataSource={tokens}
+              dataSource={visibleTokens}
               loading={loading}
               rowKey="id"
               compact={true}
               gap={8}
-              pagination={tokens.length < 20 ? false : listPagination()}
+              pagination={visibleTokens.length < 20 ? false : listPagination()}
               renderCard={(record: any) => {
                 const isSystem = isSystemDedicatedToken(record);
                 const sessionPlaintext = !isSystem ? revealedKeys[record.id] : undefined;
@@ -1170,15 +1077,7 @@ const Tokens: React.FC = () => {
                         )}
                       </>
                     )}
-                    <Link to="/logs">
-                      <Tooltip title={t('tokens.view_usage_logs')}>
-                        <Button 
-                          type="text" 
-                          size="small" 
-                          icon={<BarChartOutlined style={{ fontSize: 15 }} />} 
-                        />
-                      </Tooltip>
-                    </Link>
+                    {usageLink(record)}
                     <Dropdown
                       menu={{
                         items: [
@@ -1288,10 +1187,10 @@ const Tokens: React.FC = () => {
                           )}
                           {isMcpToken(record) && (
                             <Tag color="default" style={{ fontSize: 11, margin: 0, padding: '0 4px', lineHeight: '16px' }}>
-                              MCP 专用
+                              {t('tokens.mcp_only')}
                             </Tag>
                           )}
-                          {(record.high_availability === 1 || (record.high_availability as any) === true) && (
+                          {(record.high_availability === 1 || record.high_availability === true) && (
                             <Tag color="default" style={{ fontSize: 11, margin: 0, padding: '0 4px', lineHeight: '16px' }}>
                               HA
                             </Tag>
@@ -1299,10 +1198,15 @@ const Tokens: React.FC = () => {
                         </Space>
                       </CardRow>
                       <CardRow label={t('tokens.rate_limits')} compact={true}>
-                        <Text type="secondary" style={{ fontSize: 12 }}>RPS: {record.rps_limit || '∞'} · RPM: {record.rpm_limit || '∞'}</Text>
+                        <Text type="secondary" style={{ fontSize: 12 }}>RPS: {record.rps_limit || '∞'} · RPM: {record.rpm_limit || '∞'} · TPM: {record.tpm_limit || '∞'}</Text>
                       </CardRow>
+                      {record.expires_at && (
+                        <CardRow label={tokenText.expires} compact>
+                          <Text type="secondary" style={{ fontSize: 12 }}>{formatApiDateTime(record.expires_at, 'YYYY-MM-DD HH:mm')}</Text>
+                        </CardRow>
+                      )}
                       <CardRow label={t('tokens.created_date')} compact={true}>
-                        <Text type="secondary" style={{ fontSize: 12 }}>{dayjs(record.created_at).format('YYYY-MM-DD')}</Text>
+                        <Text type="secondary" style={{ fontSize: 12 }}>{formatApiDateTime(record.created_at, 'YYYY-MM-DD')}</Text>
                       </CardRow>
                     </div>
                   </MobileCard>
@@ -1313,18 +1217,18 @@ const Tokens: React.FC = () => {
             <Table
               className="tokens-compact-table compact-table"
               size="small"
-              dataSource={tokens}
+              dataSource={visibleTokens}
               columns={columns}
               rowKey="id"
               loading={loading}
-              pagination={tokens.length < 20 ? false : listPagination()}
+              pagination={visibleTokens.length < 20 ? false : listPagination()}
               scroll={{ x: 'max-content' }}
               rowClassName={(record) => isSystemDedicatedToken(record) ? 'system-dedicated-token-row' : ''}
             />
           )}
+            </>
+          )}
         </div>
-      )}
-        </>
       ) : (
         <div style={{ 
           width: '100%',
@@ -1414,6 +1318,7 @@ const Tokens: React.FC = () => {
             <Button 
               type="text" 
               icon={<ArrowLeftOutlined style={{ fontSize: '15px' }} />} 
+              disabled={saving}
               onClick={() => setIsModalVisible(false)}
               style={{ 
                 display: 'flex', 
@@ -1448,18 +1353,18 @@ const Tokens: React.FC = () => {
               </Text>
             </div>
 
-            <Form form={form} layout="vertical" onFinish={handleSave} onFinishFailed={() => setSaving(false)}>
+            <Form form={form} layout="vertical" disabled={saving} onFinish={handleSave} scrollToFirstError>
               
               {/* 区块一：基础配置 */}
               <div style={sectionContainerStyle}>
 
                 <Row gutter={16}>
-                  <Col span={12}>
+                  <Col xs={24} sm={9}>
                     <Form.Item 
                       name="name" 
                       label={<Text style={{ fontSize: '14px', fontWeight: 500, color: isLight ? '#09090b' : '#fafafa' }}>{t('tokens.name')}</Text>} 
                       rules={[
-                        { required: true, message: t('tokens.name_required') },
+                        { required: true, whitespace: true, message: t('tokens.name_required') },
                         { max: 24, message: t('tokens.name_max_length') },
                         {
                           pattern: /^[\p{L}\p{N}\s_-]+$/u,
@@ -1469,11 +1374,11 @@ const Tokens: React.FC = () => {
                       initialValue="default"
                       style={{ marginBottom: '20px' }}
                     >
-                      <Input placeholder="e.g. Project A" size="large" style={inputStyle} className="shadcn-input" maxLength={24} />
+                      <Input placeholder={t('tokens.name')} size="large" style={inputStyle} className="shadcn-input" maxLength={24} />
                     </Form.Item>
                   </Col>
 
-                  <Col span={6}>
+                  <Col xs={8} sm={5}>
                     <Form.Item 
                       name="rps_limit" 
                       label={
@@ -1486,11 +1391,11 @@ const Tokens: React.FC = () => {
                       } 
                       style={{ marginBottom: '20px' }}
                     >
-                      <InputNumber min={1} size="large" style={{ ...inputStyle, width: '100%' }} className="shadcn-input" placeholder={t('tokens.unlimited')} />
+                      <InputNumber min={1} precision={0} size="large" style={{ ...inputStyle, width: '100%' }} className="shadcn-input" placeholder={t('tokens.unlimited')} />
                     </Form.Item>
                   </Col>
 
-                  <Col span={6}>
+                  <Col xs={8} sm={5}>
                     <Form.Item 
                       name="rpm_limit" 
                       label={
@@ -1503,7 +1408,35 @@ const Tokens: React.FC = () => {
                       } 
                       style={{ marginBottom: '20px' }}
                     >
-                      <InputNumber min={1} size="large" style={{ ...inputStyle, width: '100%' }} className="shadcn-input" placeholder={t('tokens.unlimited')} />
+                      <InputNumber min={1} precision={0} size="large" style={{ ...inputStyle, width: '100%' }} className="shadcn-input" placeholder={t('tokens.unlimited')} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={8} sm={5}>
+                    <Form.Item name="tpm_limit" label="TPM" tooltip={tokenText.tpm} style={{ marginBottom: '20px' }}>
+                      <InputNumber min={1} precision={0} size="large" style={{ ...inputStyle, width: '100%' }} className="shadcn-input" placeholder={t('tokens.unlimited')} />
+                    </Form.Item>
+                  </Col>
+                </Row>
+
+                <Row gutter={16}>
+                  <Col xs={24} sm={11}>
+                    <Form.Item name="route_policy" label={tokenText.policy}>
+                      <Select size="large" options={routePolicies.map(value => ({ value, label: tokenText[value] }))} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} sm={13}>
+                    <Form.Item
+                      name="expires_at"
+                      label={[tokenText.expires, browserTimezone()].filter(Boolean).join(' · ')}
+                      getValueProps={(raw?: string | null) => ({ value: raw ? dayjs(raw) : null })}
+                      normalize={(date: Dayjs | null) => date?.toISOString() ?? ''}
+                      rules={[{
+                        validator: (_, value) => expirationAllowed(value, editingToken?.expires_at)
+                          ? Promise.resolve()
+                          : Promise.reject(new Error(tokenText.future)),
+                      }]}
+                    >
+                      <DatePicker showTime allowClear size="large" style={{ width: '100%' }} placeholder={tokenText.never} />
                     </Form.Item>
                   </Col>
                 </Row>
@@ -1536,7 +1469,7 @@ const Tokens: React.FC = () => {
                       { value: 'auto', label: t('tokens.group_auto', 'Auto（智能跨可用分组自动容灾）') },
                       ...availableGroups.map((g) => ({
                         value: g.name,
-                        label: `${g.display_name || g.name} (${g.name}) · ${t('tokens.group_ratio', '倍率')} ${g.ratio_num ?? 1}x`,
+                        label: `${groupLabel(g)} (${g.name}) · ${t('tokens.group_ratio', '倍率')} ${g.ratio_num ?? 1}x`,
                       })),
                     ]}
                   />
@@ -1575,7 +1508,7 @@ const Tokens: React.FC = () => {
                   </div>
                 )}
 
-                {/* 高可用通道开关 */}
+                {/* HA 日志标记开关 */}
                 {isHAPluginEnabled && (
                   <div style={{
                     display: 'flex',
@@ -1587,13 +1520,10 @@ const Tokens: React.FC = () => {
                   }}>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', paddingRight: '12px' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <Text style={{ fontSize: '14px', fontWeight: 500, color: isLight ? '#09090b' : '#fafafa' }}>{t('tokens.high_availability_label')}</Text>
-                        <Tooltip title={t('tokens.high_availability_tooltip')}>
-                          <span style={{ cursor: 'pointer', color: isLight ? '#09090b' : '#fafafa', fontSize: '13px' }}>ⓘ</span>
-                        </Tooltip>
+                        <Text style={{ fontSize: '14px', fontWeight: 500, color: isLight ? '#09090b' : '#fafafa' }}>{tokenText.haLabel}</Text>
                       </div>
                       <Text style={{ fontSize: '13px', lineHeight: '1.4', color: isLight ? '#71717a' : '#a1a1aa' }}>
-                        {t('tokens.high_availability_desc')}
+                        {tokenText.haDesc}
                       </Text>
                     </div>
                     <Form.Item name="high_availability" valuePropName="checked" noStyle>
@@ -1635,7 +1565,8 @@ const Tokens: React.FC = () => {
 
                 {limitQuotaEnabled && (
                   <Form.Item 
-                    name="quota_limit" 
+                    name="quota_limit"
+                    rules={[{ required: true, type: 'number', min: Number.MIN_VALUE, message: copy.quotaPositive }]}
                     style={{ marginBottom: 0 }}
                   >
                     <InputNumber 
@@ -1643,7 +1574,7 @@ const Tokens: React.FC = () => {
                       size="large"
                       style={{ ...inputStyle, width: '100%' }} 
                       className="shadcn-input"
-                      placeholder={t('tokens.unlimited')}
+                      placeholder={t('tokens.total_quota_limit')}
                     />
                   </Form.Item>
                 )}
@@ -1810,6 +1741,7 @@ const Tokens: React.FC = () => {
 
                     <Form.Item
                       name="allowed_models"
+                      rules={[{ type: 'array', required: true, min: 1, message: t('tokens.select_models') }]}
                       style={{ marginBottom: 0 }}
                       extra={
                         <div style={{ fontSize: 12, color: isLight ? '#71717a' : '#a1a1aa', lineHeight: 1.6, marginTop: 6 }}>
@@ -1913,11 +1845,7 @@ const Tokens: React.FC = () => {
                 <Button
                   loading={saving}
                   size="large"
-                  onClick={() => {
-                    if (saving) return;
-                    setSaving(true);
-                    form.submit();
-                  }}
+                  htmlType="submit"
                   style={{ 
                     borderRadius: '6px', 
                     minWidth: '120px',
@@ -2150,32 +2078,16 @@ const Tokens: React.FC = () => {
         ) : null}
       </Modal>
 
-      {/* 开启高可用通道确认弹窗 */}
-      <Modal
-        title={t('tokens.ha_confirm_title')}
-        open={isHAConfirmModalOpen}
-        onCancel={() => {
-          setIsHAConfirmModalOpen(false);
-          setSaving(false);
-        }}
-        onOk={() => {
-          setIsHAConfirmModalOpen(false);
-          executeSave(tempValues, haConfirmDismiss);
-        }}
-        okText={t('common.confirm')}
-        cancelText={t('common.cancel')}
-      >
-        <div style={{ marginTop: '12px' }}>
-          <p style={{ margin: 0, lineHeight: '1.6', fontSize: '14px', color: isLight ? '#3f3f46' : '#d4d4d8' }}>
-            {t('tokens.ha_confirm_body')}
-          </p>
-          <div style={{ marginTop: '16px' }}>
-            <Checkbox checked={haConfirmDismiss} onChange={(e) => setHaConfirmDismiss(e.target.checked)}>
-              {t('tokens.ha_confirm_dont_ask')}
-            </Checkbox>
-          </div>
-        </div>
-      </Modal>
+      {pendingCreation && (
+        <VerifyCreation
+          canUseTotp={Boolean(user?.totp_enabled)}
+          busy={saving}
+          error={verificationError}
+          onCancel={() => { setPendingCreation(null); setVerificationError(''); }}
+          onSubmit={proof => void executeSave(pendingCreation, proof)}
+        />
+      )}
+
     </Card>
   );
 };

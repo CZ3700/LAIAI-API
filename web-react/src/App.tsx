@@ -1,10 +1,11 @@
+import { preferences } from './utils/preferences';
 import React, { Suspense, lazy, useEffect } from 'react';
 import { Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom';
-import { Spin } from 'antd';
 import useAuthStore from './store/auth';
 import useSettingsStore from './store/settings';
+import { PaymentReturn } from './pages/Console/PaymentReturn';
 import DashboardLayout from './layouts/DashboardLayout';
-import { canAccessAdminConsole, defaultAdminEntryPath, isFullAdminUser } from './utils/roles';
+import { canAccessAdminConsole, defaultAdminEntryPath, isFullAdminUser, isSuperAdminUser } from './utils/roles';
 
 const Login = lazy(() => import('./pages/Auth/Login'));
 const Register = lazy(() => import('./pages/Auth/Register'));
@@ -40,7 +41,6 @@ const RechargeRecords = lazy(() => import('./pages/Finance/RechargeRecords'));
 const OrderDetails = lazy(() => import('./pages/Finance/OrderDetails'));
 const FinanceDataAnalysis = lazy(() => import('./pages/Finance/FinanceDataAnalysis'));
 const Settings = lazy(() => import('./pages/Admin/Settings'));
-const PaymentSettings = lazy(() => import('./pages/Admin/PaymentSettings'));
 const MessageNotification = lazy(() => import('./pages/Admin/MessageNotification'));
 const OAuthSettings = lazy(() => import('./pages/Admin/OAuthSettings'));
 const SystemAbout = lazy(() => import('./pages/Admin/SystemAbout'));
@@ -52,15 +52,15 @@ const UserAnalytics = lazy(() => import('./pages/Admin/UserAnalytics'));
 // Retained laiai-specific Admin Modules
 const UsersOrgsPage = lazy(() => import('./pages/Admin/UsersOrgsPage'));
 const GroupRatiosPage = lazy(() => import('./pages/Admin/GroupRatiosPage'));
-const Finance = import('./pages/Admin/FinanceOpsPages');
-const PaymentChannelsPage = lazy(() => Finance.then((m) => ({ default: m.PaymentChannelsPage })));
-const AuditLogsPage = lazy(() => Finance.then((m) => ({ default: m.AuditLogsPage })));
+const loadFinance = () => import('./pages/Admin/FinanceOpsPages');
+const PaymentChannelsPage = lazy(() => loadFinance().then((m) => ({ default: m.PaymentChannelsPage })));
+const AuditLogsPage = lazy(() => loadFinance().then((m) => ({ default: m.AuditLogsPage })));
 const ArkMonitorPage = lazy(() => import('./pages/Admin/ArkMonitorPage'));
 const VolcAssetPage = lazy(() => import('./pages/Admin/VolcAssetPage'));
 
 const Loading = () => (
-  <div style={{ display: 'flex', justifyContent: 'center', padding: 80 }}>
-    <Spin size="large" />
+  <div className="app-loading" role="status" aria-busy="true">
+    <span>LAIAI</span>
   </div>
 );
 
@@ -72,17 +72,18 @@ const RequireAuth: React.FC<{ children: React.ReactElement; admin?: boolean; adm
   const { token, user } = useAuthStore();
   const location = useLocation();
   if (!token) {
-    return <Navigate to={admin ? `/${adminPath}` : '/login'} replace state={{ from: location.pathname }} />;
+    const from = admin ? location.pathname : location.pathname + location.search + location.hash;
+    return <Navigate to={admin ? `/${adminPath}` : '/login'} replace state={{ from }} />;
   }
   if (admin) {
     if (!canAccessAdminConsole(user)) return <Navigate to="/dashboard" replace />;
   }
-  return children;
+  return <React.Fragment key={JSON.stringify([user?.id, user?.org_id])}>{children}</React.Fragment>;
 };
 
-const RequireFullAdmin: React.FC<{ adminPath: string }> = ({ adminPath }) => {
+const RequireFullAdmin: React.FC<{ adminPath: string; superOnly?: boolean }> = ({ adminPath, superOnly }) => {
   const { user } = useAuthStore();
-  if (!isFullAdminUser(user)) {
+  if (superOnly ? !isSuperAdminUser(user) : !isFullAdminUser(user)) {
     return <Navigate to={defaultAdminEntryPath(adminPath, user)} replace />;
   }
   return <Outlet />;
@@ -93,7 +94,7 @@ const App: React.FC = () => {
   useEffect(() => {
     void fetchSettings();
   }, [fetchSettings]);
-  const adminPath = settings?.site?.admin_path || localStorage.getItem('laiai_admin_path') || 'admin';
+  const adminPath = settings?.site?.admin_path || preferences.getItem('laiai_admin_path') || 'admin';
   const a = (el: React.ReactElement) => (
     <RequireAuth admin adminPath={adminPath}>{el}</RequireAuth>
   );
@@ -103,6 +104,8 @@ const App: React.FC = () => {
       <Routes>
         <Route path="/" element={<Navigate to="/home" replace />} />
         <Route path="/login" element={<Login />} />
+        <Route path="/oauth" element={<Login />} />
+        <Route path="/app" element={<PaymentReturn />} />
         <Route path="/register" element={<Register />} />
 
         <Route path="/home" element={<PortalHome />} />
@@ -142,8 +145,8 @@ const App: React.FC = () => {
           <Route path={`/${adminPath}/task-logs/:logType`} element={<TaskLogs />} />
 
           <Route element={<RequireFullAdmin adminPath={adminPath} />}>
-            <Route path={`/${adminPath}/dashboard`} element={<Dashboard />} />
-            <Route path={`/${adminPath}/dashboard/model-distribution`} element={<ModelDistribution30dPage />} />
+            <Route path={`/${adminPath}/dashboard`} element={<Dashboard basePath={`/${adminPath}`} />} />
+            <Route path={`/${adminPath}/dashboard/model-distribution`} element={<ModelDistribution30dPage basePath={`/${adminPath}`} />} />
             <Route path={`/${adminPath}/apikeys`} element={<Tokens />} />
             <Route path={`/${adminPath}/tokens`} element={<Tokens />} />
 
@@ -154,7 +157,6 @@ const App: React.FC = () => {
             <Route path={`/${adminPath}/channels/:id/analysis`} element={<ChannelTest />} />
             <Route path={`/${adminPath}/channel-configs`} element={<ChannelConfigs />} />
             <Route path={`/${adminPath}/channel-configs/system/:systemKey`} element={<ChannelConfigs />} />
-            <Route path={`/${adminPath}/payment-channels`} element={<PaymentChannelsPage />} />
             <Route path={`/${adminPath}/ark-monitor`} element={<ArkMonitorPage mode="admin" />} />
             <Route path={`/${adminPath}/volc-assets`} element={<VolcAssetPage />} />
 
@@ -177,17 +179,20 @@ const App: React.FC = () => {
             <Route path={`/${adminPath}/users`} element={<UsersOrgsPage />} />
             <Route path={`/${adminPath}/admins`} element={<UsersOrgsPage />} />
             <Route path={`/${adminPath}/user-analytics`} element={<UserAnalytics />} />
-            <Route path={`/${adminPath}/group-ratios`} element={<GroupRatiosPage />} />
 
             <Route path={`/${adminPath}/finance/recharges`} element={<RechargeRecords />} />
             <Route path={`/${adminPath}/recharges`} element={<Navigate to={`/${adminPath}/finance/recharges`} replace />} />
             <Route path={`/${adminPath}/finance/orders`} element={<OrderDetails />} />
             <Route path={`/${adminPath}/finance/analysis`} element={<FinanceDataAnalysis />} />
 
+            <Route element={<RequireFullAdmin adminPath={adminPath} superOnly />}>
+              <Route path={`/${adminPath}/payment-channels`} element={<PaymentChannelsPage />} />
+              <Route path={`/${adminPath}/group-ratios`} element={<GroupRatiosPage />} />
+              <Route path={`/${adminPath}/payment-settings`} element={<Navigate to={`/${adminPath}/payment-channels`} replace />} />
+              <Route path={`/${adminPath}/message-notification`} element={<MessageNotification />} />
+              <Route path={`/${adminPath}/oauth-settings`} element={<OAuthSettings />} />
+            </Route>
             <Route path={`/${adminPath}/settings`} element={<Settings />} />
-            <Route path={`/${adminPath}/payment-settings`} element={<PaymentSettings />} />
-            <Route path={`/${adminPath}/message-notification`} element={<MessageNotification />} />
-            <Route path={`/${adminPath}/oauth-settings`} element={<OAuthSettings />} />
             <Route path={`/${adminPath}/docs-manager`} element={<DocsManager />} />
             <Route path={`/${adminPath}/docs`} element={<Navigate to={`/${adminPath}/docs-manager`} replace />} />
             <Route path={`/${adminPath}/audit-logs`} element={<AuditLogsPage />} />

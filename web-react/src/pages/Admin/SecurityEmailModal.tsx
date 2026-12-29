@@ -1,4 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
+import { useTranslation } from 'react-i18next';
+import adminI18n from '../../i18n';
+import './adminForms.css';
 import {
   Modal,
   Table,
@@ -105,7 +108,7 @@ function parseEmailRule(rawStr: string, index: number): EmailRuleItem {
   const id = `${index}-${trimmed}`;
 
   if (!trimmed) {
-    return { id, raw: '', type: 'invalid', scopeDesc: '空内容', isValid: false };
+    return { id, raw: '', type: 'invalid', scopeDesc: adminI18n.t('ui_admin.rules_empty_value'), isValid: false };
   }
 
   // 检测 @domain.com 形式
@@ -116,7 +119,7 @@ function parseEmailRule(rawStr: string, index: number): EmailRuleItem {
         id,
         raw: trimmed,
         type: 'domain',
-        scopeDesc: `允许 @${domainPart.toLowerCase()} 下所有邮箱`,
+        scopeDesc: adminI18n.t('ui_admin.rules_email_scope', { v0: domainPart.toLowerCase() }),
         isValid: true,
       };
     }
@@ -124,7 +127,7 @@ function parseEmailRule(rawStr: string, index: number): EmailRuleItem {
       id,
       raw: trimmed,
       type: 'invalid',
-      scopeDesc: '域名格式异常 (无法命中生效)',
+      scopeDesc: adminI18n.t('ui_admin.rules_invalid_domain'),
       isValid: false,
     };
   }
@@ -137,7 +140,7 @@ function parseEmailRule(rawStr: string, index: number): EmailRuleItem {
         id,
         raw: trimmed,
         type: 'wildcard_domain',
-        scopeDesc: `允许 *.${domainPart.toLowerCase()} 所有子域邮箱`,
+        scopeDesc: adminI18n.t('ui_admin.rules_wildcard_scope', { v0: domainPart.toLowerCase() }),
         isValid: true,
       };
     }
@@ -145,7 +148,7 @@ function parseEmailRule(rawStr: string, index: number): EmailRuleItem {
       id,
       raw: trimmed,
       type: 'invalid',
-      scopeDesc: '通配域名格式异常',
+      scopeDesc: adminI18n.t('ui_admin.rules_invalid_wildcard'),
       isValid: false,
     };
   }
@@ -160,7 +163,7 @@ function parseEmailRule(rawStr: string, index: number): EmailRuleItem {
           id,
           raw: trimmed,
           type: 'invalid',
-          scopeDesc: '不支持 + 号别名邮箱',
+          scopeDesc: adminI18n.t('ui_admin.rules_plus_alias'),
           isValid: false,
         };
       }
@@ -177,7 +180,7 @@ function parseEmailRule(rawStr: string, index: number): EmailRuleItem {
           id,
           raw: trimmed,
           type: 'exact_email',
-          scopeDesc: `仅允许该指定邮箱 (@${domainPart.toLowerCase()})`,
+          scopeDesc: adminI18n.t('ui_admin.rules_exact_scope', { v0: domainPart.toLowerCase() }),
           isValid: true,
         };
       }
@@ -186,7 +189,7 @@ function parseEmailRule(rawStr: string, index: number): EmailRuleItem {
       id,
       raw: trimmed,
       type: 'invalid',
-      scopeDesc: '邮箱地址格式异常 (无法命中生效)',
+      scopeDesc: adminI18n.t('ui_admin.rules_invalid_email'),
       isValid: false,
     };
   }
@@ -197,7 +200,7 @@ function parseEmailRule(rawStr: string, index: number): EmailRuleItem {
       id,
       raw: trimmed,
       type: 'domain',
-      scopeDesc: `允许 @${trimmed.toLowerCase()} 下所有邮箱`,
+      scopeDesc: adminI18n.t('ui_admin.rules_email_scope', { v0: trimmed.toLowerCase() }),
       isValid: true,
     };
   }
@@ -206,7 +209,7 @@ function parseEmailRule(rawStr: string, index: number): EmailRuleItem {
     id,
     raw: trimmed,
     type: 'invalid',
-    scopeDesc: '格式异常 (无法命中生效)',
+    scopeDesc: adminI18n.t('ui_admin.rules_invalid_rule'),
     isValid: false,
   };
 }
@@ -221,6 +224,7 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
   onSwitchToEdit,
 }) => {
   const { token } = theme.useToken();
+  const { t, i18n } = useTranslation();
 
   // 当前正在编辑的列表数据
   const [rules, setRules] = useState<string[]>([]);
@@ -270,7 +274,7 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
   // 解析所有的规则条目
   const parsedItems: EmailRuleItem[] = useMemo(() => {
     return rules.map((r, i) => parseEmailRule(r, i));
-  }, [rules]);
+  }, [rules, i18n.resolvedLanguage]);
 
   // 筛选后的展示列表
   const filteredItems = useMemo(() => {
@@ -313,27 +317,23 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
   const handleAddSingle = () => {
     const val = normalizeEmailRuleInput(singleInput);
     if (!val) {
-      setSingleInputError('请输入邮箱域名（如 qq.com）或完整邮箱地址');
+      setSingleInputError('ui_admin.rules_email_required');
       return;
     }
     if (rules.some((r) => normalizeEmailRuleInput(r) === val.toLowerCase())) {
-      setSingleInputError('该条规则已存在，请勿重复添加');
+      setSingleInputError('ui_admin.rules_duplicate');
       return;
     }
     const testItem = parseEmailRule(val, 0);
     if (!testItem.isValid) {
-      setSingleInputError(
-        val.includes('+')
-          ? '不支持使用 + 号别名邮箱，请填写标准邮箱或域名'
-          : '格式不符合邮箱域名（如 qq.com、*.edu.cn）或完整邮箱规范'
-      );
+      setSingleInputError(val.includes('+') ? 'ui_admin.rules_no_alias' : 'ui_admin.rules_email_format');
       return;
     }
 
     setRules([val, ...rules]);
     setSingleInput('');
     setSingleInputError(null);
-    message.success(`已添加规则：${val}`);
+    message.success(t('ui_admin.rules_added', { v0: val }));
   };
 
   // 快捷填入常用主流邮箱域名
@@ -341,27 +341,27 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
     const existingLower = new Set(rules.map((r) => r.toLowerCase()));
     const toAdd = DEFAULT_COMMON_EMAIL_DOMAINS.filter((d) => !existingLower.has(d));
     if (toAdd.length === 0) {
-      message.info('常用主流邮箱域名已全部在列表中');
+      message.info(t('ui_admin.rules_domains_present'));
       return;
     }
     setRules([...rules, ...toAdd]);
-    message.success(`已追加 ${toAdd.length} 个常用主流邮箱域名`);
+    message.success(t('ui_admin.rules_domains_added', { v0: toAdd.length }));
   };
 
   // 一键复制全部
   const handleCopyAll = () => {
     if (rules.length === 0) {
-      message.info('当前规则列表为空');
+      message.info(t('ui_admin.rules_empty'));
       return;
     }
     const content = rules.join('\n');
     navigator.clipboard
       .writeText(content)
       .then(() => {
-        message.success(`已成功复制全部 ${rules.length} 条规则至剪贴板`);
+        message.success(t('ui_admin.rules_copied', { v0: rules.length }));
       })
       .catch(() => {
-        message.error('复制失败，请手动选择复制');
+        message.error(t('tokens.copy_failed'));
       });
   };
 
@@ -370,7 +370,7 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
     const next = rules.filter((r) => r !== raw);
     setRules(next);
     setSelectedRowKeys(selectedRowKeys.filter((k) => !String(k).endsWith(`-${raw}`)));
-    message.success('已删除');
+    message.success(t('ui_admin.rules_removed'));
   };
 
   // 批量删除选中的项
@@ -382,29 +382,29 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
     const next = rules.filter((r) => !selectedRaws.has(r));
     setRules(next);
     setSelectedRowKeys([]);
-    message.success(`已成功删除选中的 ${selectedRaws.size} 条规则`);
+    message.success(t('ui_admin.rules_selected_removed', { v0: selectedRaws.size }));
   };
 
   // 清空全部
   const handleClearAll = () => {
     setRules([]);
     setSelectedRowKeys([]);
-    message.success('已清空全部规则');
+    message.success(t('ui_admin.rules_cleared'));
   };
 
   // 保存行内编辑
   const handleSaveEdit = (oldRaw: string) => {
     const val = normalizeEmailRuleInput(editingText);
     if (!val) {
-      message.error('域名或邮箱内容不能为空');
+      message.error(t('ui_admin.rules_domain_required'));
       return;
     }
     const testItem = parseEmailRule(val, 0);
     if (!testItem.isValid) {
       message.error(
         val.includes('+')
-          ? '不支持使用 + 号别名邮箱，请填写标准邮箱或域名'
-          : '格式不符合邮箱域名（如 qq.com、*.edu.cn）或完整邮箱规范'
+          ? t('ui_admin.rules_no_alias')
+          : t('ui_admin.rules_email_format')
       );
       return;
     }
@@ -412,7 +412,7 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
       val.toLowerCase() !== normalizeEmailRuleInput(oldRaw) &&
       rules.some((r) => normalizeEmailRuleInput(r) === val.toLowerCase())
     ) {
-      message.error('目标规则已存在，请勿重复');
+      message.error(t('ui_admin.rules_duplicate'));
       return;
     }
     const idx = rules.indexOf(oldRaw);
@@ -422,14 +422,14 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
       setRules(next);
       setEditingId(null);
       setEditingText('');
-      message.success('已更新规则');
+      message.success(t('ui_admin.rules_updated'));
     }
   };
 
   // 批量解析导入
   const handleConfirmImport = () => {
     if (!importText.trim()) {
-      message.warning('请输入要导入的内容');
+      message.warning(t('ui_admin.rules_import_required'));
       return;
     }
     const extractOnly = importParseMode === 'extract_domain';
@@ -439,7 +439,7 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
       .filter(Boolean);
 
     if (rawTokens.length === 0) {
-      message.warning('未识别到有效条目');
+      message.warning(t('ui_admin.rules_none_valid'));
       return;
     }
 
@@ -454,7 +454,7 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
     }
 
     if (validTokens.length === 0) {
-      message.error(`未能导入有效规则：共 ${invalidCount} 条格式不符合域名或邮箱规范`);
+      message.error(t('ui_admin.rules_bad_domains', { v0: invalidCount }));
       return;
     }
 
@@ -471,7 +471,7 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
       setRules(unique);
       setCurrentPage(1);
       message.success(
-        `已覆盖导入 ${unique.length} 条规则${invalidCount > 0 ? `（已自动忽略 ${invalidCount} 条格式异常项）` : ''}`
+        t('ui_admin.rules_replaced', { v0: unique.length, v1: invalidCount > 0 ? t('ui_admin.rules_skipped', { v0: invalidCount }) : '' })
       );
     } else {
       const seen = new Set(rules.map((r) => normalizeEmailRuleInput(r)));
@@ -487,7 +487,7 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
       }
       setRules(next);
       message.success(
-        `批量追加完成：新增 ${added} 条，已自动去重${invalidCount > 0 ? `（忽略 ${invalidCount} 条格式异常项）` : ''}`
+        t('ui_admin.rules_appended', { v0: added, v1: invalidCount > 0 ? t('ui_admin.rules_skipped', { v0: invalidCount }) : '' })
       );
     }
 
@@ -502,11 +502,7 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
     if (val) {
       const testItem = parseEmailRule(val, 0);
       if (!testItem.isValid) {
-        setSingleInputError(
-          val.includes('+')
-            ? '不支持使用 + 号别名邮箱，请填写标准邮箱或域名'
-            : '格式不符合邮箱域名（如 qq.com、*.edu.cn）或完整邮箱规范'
-        );
+        setSingleInputError(val.includes('+') ? 'ui_admin.rules_no_alias' : 'ui_admin.rules_email_format');
         return null;
       }
       if (!rules.some((r) => normalizeEmailRuleInput(r) === val.toLowerCase())) {
@@ -518,7 +514,7 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
     }
     const invalidItem = candidateRules.find((r, i) => !parseEmailRule(r, i).isValid);
     if (invalidItem) {
-      message.error(`列表中存在格式异常的规则「${invalidItem}」，请先修正或删除后再保存`);
+      message.error(t('ui_admin.rules_fix_rule', { v0: invalidItem }));
       return null;
     }
     return candidateRules;
@@ -556,17 +552,17 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
   // 渲染类型 Tag
   const renderTypeTag = (itemType: EmailRuleType, isValid: boolean) => {
     if (!isValid || itemType === 'invalid') {
-      return <Tag color="error">格式异常</Tag>;
+      return <Tag color="error">{t('ui_admin.rules_invalid')}</Tag>;
     }
     switch (itemType) {
       case 'domain':
-        return <Tag color="processing">邮箱域名</Tag>;
+        return <Tag color="processing">{t('ui_admin.rules_email_domain')}</Tag>;
       case 'wildcard_domain':
-        return <Tag color="cyan">子域通配</Tag>;
+        return <Tag color="cyan">{t('ui_admin.rules_wildcard')}</Tag>;
       case 'exact_email':
-        return <Tag color="purple">指定邮箱</Tag>;
+        return <Tag color="purple">{t('ui_admin.rules_exact')}</Tag>;
       default:
-        return <Tag>未知</Tag>;
+        return <Tag>{t('assets.unknown')}</Tag>;
     }
   };
 
@@ -585,7 +581,7 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
       ),
     },
     {
-      title: '允许的邮箱域名 / 邮箱地址',
+      title: t('ui_admin.rules_allowed_address'),
       dataIndex: 'raw',
       key: 'raw',
       render: (raw: string, record: EmailRuleItem) => {
@@ -594,22 +590,25 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
             <Space size={4}>
               <Input
                 size="small"
+                aria-label={t('ui_admin.rules_edit')}
                 value={editingText}
                 onChange={(e) => setEditingText(e.target.value)}
                 onPressEnter={() => handleSaveEdit(raw)}
                 style={{ width: 240 }}
                 autoFocus
               />
-              <Tooltip title="保存修改">
+              <Tooltip title={t('ui_admin.rules_save_changes')}>
                 <Button
+                  aria-label={t('ui_admin.rules_save_changes')}
                   size="small"
                   type="text"
                   icon={<CheckOutlined style={{ color: token.colorSuccess }} />}
                   onClick={() => handleSaveEdit(raw)}
                 />
               </Tooltip>
-              <Tooltip title="取消">
+              <Tooltip title={t('common.cancel')}>
                 <Button
+                  aria-label={t('common.cancel')}
                   size="small"
                   type="text"
                   icon={<CloseOutlined />}
@@ -633,14 +632,14 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
       },
     },
     {
-      title: '规则类型',
+      title: t('ui_admin.rules_rule_type'),
       dataIndex: 'type',
       key: 'type',
       width: 120,
       render: (_: any, record: EmailRuleItem) => renderTypeTag(record.type, record.isValid),
     },
     {
-      title: '作用范围说明',
+      title: t('ui_admin.rules_scope'),
       dataIndex: 'scopeDesc',
       key: 'scopeDesc',
       width: 240,
@@ -653,14 +652,15 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
     ...(mode === 'edit'
       ? [
           {
-            title: '操作',
+            title: t('common.actions'),
             key: 'action',
             width: 100,
             align: 'center' as const,
             render: (_: any, record: EmailRuleItem) => (
               <Space size={4}>
-                <Tooltip title="编辑此条">
+                <Tooltip title={t('ui_admin.rules_edit')}>
                   <Button
+                    aria-label={t('ui_admin.rules_edit')}
                     type="text"
                     size="small"
                     icon={<EditOutlined />}
@@ -670,15 +670,15 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
                     }}
                   />
                 </Tooltip>
-                <Tooltip title="删除">
+                <Tooltip title={t('common.delete')}>
                   <Popconfirm
-                    title="确定移除该规则？"
-                    okText="删除"
-                    cancelText="取消"
+                    title={t('ui_admin.rules_remove')}
+                    okText={t('common.delete')}
+                    cancelText={t('common.cancel')}
                     okButtonProps={{ danger: true }}
                     onConfirm={() => handleDeleteRow(record.raw)}
                   >
-                    <Button type="text" size="small" danger icon={<DeleteOutlined />} />
+                    <Button aria-label={t('common.delete')} type="text" size="small" danger icon={<DeleteOutlined />} />
                   </Popconfirm>
                 </Tooltip>
               </Space>
@@ -691,6 +691,7 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
   return (
     <>
       <Modal
+        className="admin-dialog admin-rules"
         open={open}
         title={
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, paddingBottom: 4 }}>
@@ -702,10 +703,10 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
             />
             <div>
               <div style={{ fontSize: 16, fontWeight: 600 }}>
-                {mode === 'view' ? '查看明细：允许的注册邮箱白名单' : '配置允许的注册邮箱白名单'}
+                {mode === 'view' ? t('ui_admin.rules_email_view') : t('ui_admin.rules_email_edit')}
               </div>
               <Text type="secondary" style={{ fontSize: 12, fontWeight: 'normal' }}>
-                仅允许匹配白名单规则的邮箱获取注册验证码与注册账号。支持填写邮箱域名（如 qq.com）、子域通配（如 *.edu.cn）或指定完整邮箱地址。
+                {t('ui_admin.rules_email_help')}
               </Text>
             </div>
           </div>
@@ -720,41 +721,41 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
           },
         }}
         footer={
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', flexWrap: 'wrap', gap: 8 }}>
             <div>
               <Text type="secondary" style={{ fontSize: 12 }}>
-                共 <Text strong>{rules.length}</Text> 条规则
+                {t('ui_admin.rules_total', { v0: rules.length })}
                 {stats.invalidCount > 0 && (
                   <Text type="danger" style={{ marginLeft: 8 }}>
-                    ({stats.invalidCount} 条格式异常)
+                    {t('ui_admin.rules_invalid_count', { v0: stats.invalidCount })}
                   </Text>
                 )}
               </Text>
             </div>
-            <Space>
+            <Space wrap>
               {mode === 'view' ? (
                 <>
                   <Button icon={<CopyOutlined />} onClick={handleCopyAll}>
-                    复制全部
+                    {t('ui_admin.rules_copy_all')}
                   </Button>
                   {onSwitchToEdit && (
                     <Button type="primary" icon={<EditOutlined />} onClick={onSwitchToEdit}>
-                      切换到配置编辑
+                      {t('ui_admin.rules_switch_edit')}
                     </Button>
                   )}
-                  <Button onClick={onClose}>关闭</Button>
+                  <Button onClick={onClose}>{t('common.close')}</Button>
                 </>
               ) : (
                 <>
                   <Button onClick={onClose} disabled={saving}>
-                    取消
+                    {t('common.cancel')}
                   </Button>
                   <Button
                     loading={savingMode === 'keep'}
                     disabled={saving}
                     onClick={() => handlePersistSave(false)}
                   >
-                    保存更新
+                    {t('ui_admin.rules_save')}
                   </Button>
                   <Button
                     type="primary"
@@ -762,7 +763,7 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
                     disabled={saving}
                     onClick={() => handlePersistSave(true)}
                   >
-                    保存更新关闭
+                    {t('ui_admin.rules_save_close')}
                   </Button>
                 </>
               )}
@@ -781,10 +782,11 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
                 borderRadius: 8,
               }}
             >
-              <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+              <div className="admin-rule-input">
                 <div style={{ flex: 1 }}>
                   <Input
-                    placeholder="输入邮箱域名（如 qq.com、*.edu.cn）或指定完整邮箱（如 user@example.com），按回车快速添加"
+                    aria-label={t('ui_admin.rules_email_hint')}
+                    placeholder={t('ui_admin.rules_email_hint')}
                     value={singleInput}
                     status={singleInputError ? 'error' : ''}
                     onChange={(e) => {
@@ -797,13 +799,13 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
                   {singleInputError && (
                     <div style={{ marginTop: 4 }}>
                       <Text type="danger" style={{ fontSize: 12 }}>
-                        {singleInputError}
+                        {t(singleInputError)}
                       </Text>
                     </div>
                   )}
                 </div>
                 <Button type="primary" icon={<PlusOutlined />} onClick={handleAddSingle}>
-                  添加规则
+                  {t('ui_admin.rules_add')}
                 </Button>
               </div>
             </div>
@@ -822,7 +824,8 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
             {/* 左侧搜索与分类过滤 */}
             <Space size="middle" wrap>
               <Input
-                placeholder="快速搜索域名 / 邮箱..."
+                aria-label={t('ui_admin.rules_search_email')}
+                    placeholder={t('ui_admin.rules_search_email')}
                 prefix={<SearchOutlined style={{ color: token.colorTextSecondary }} />}
                 value={searchText}
                 onChange={(e) => setSearchText(e.target.value)}
@@ -836,14 +839,14 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
                 optionType="button"
                 buttonStyle="solid"
               >
-                <Radio.Button value="all">全部 ({stats.total})</Radio.Button>
-                <Radio.Button value="domain">邮箱域名 ({stats.domainCount})</Radio.Button>
+                <Radio.Button value="all">{t('common.all')} ({stats.total})</Radio.Button>
+                <Radio.Button value="domain">{t('ui_admin.rules_email_domain')} ({stats.domainCount})</Radio.Button>
                 {stats.wildcardCount > 0 && (
-                  <Radio.Button value="wildcard_domain">子域通配 ({stats.wildcardCount})</Radio.Button>
+                  <Radio.Button value="wildcard_domain">{t('ui_admin.rules_wildcard')} ({stats.wildcardCount})</Radio.Button>
                 )}
-                <Radio.Button value="exact_email">指定邮箱 ({stats.emailCount})</Radio.Button>
+                <Radio.Button value="exact_email">{t('ui_admin.rules_exact')} ({stats.emailCount})</Radio.Button>
                 {stats.invalidCount > 0 && (
-                  <Radio.Button value="invalid">异常 ({stats.invalidCount})</Radio.Button>
+                  <Radio.Button value="invalid">{t('ui_admin.rules_invalid')} ({stats.invalidCount})</Radio.Button>
                 )}
               </Radio.Group>
             </Space>
@@ -852,14 +855,14 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
             <Space size="small" wrap>
               {selectedRowKeys.length > 0 && mode === 'edit' && (
                 <Popconfirm
-                  title={`确认批量删除选中的 ${selectedRowKeys.length} 条规则？`}
+                  title={t('ui_admin.rules_delete_selected', { v0: selectedRowKeys.length })}
                   onConfirm={handleBatchDelete}
-                  okText="删除"
-                  cancelText="取消"
+                  okText={t('common.delete')}
+                  cancelText={t('common.cancel')}
                   okButtonProps={{ danger: true }}
                 >
                   <Button danger size="small" icon={<DeleteOutlined />}>
-                    批量删除 ({selectedRowKeys.length})
+                    {t('ui_admin.rules_bulk_delete', { v0: selectedRowKeys.length })}
                   </Button>
                 </Popconfirm>
               )}
@@ -871,23 +874,23 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
                     icon={<ImportOutlined />}
                     onClick={() => setImportModalOpen(true)}
                   >
-                    批量导入
+                    {t('ui_admin.rules_bulk_import')}
                   </Button>
-                  <Tooltip title="一键将 qq.com、163.com、126.com、gmail.com、outlook.com 等常用主流邮箱域名追加至当前列表">
+                  <Tooltip title={t('ui_admin.rules_common_help')}>
                     <Button size="small" icon={<ReloadOutlined />} onClick={handleApplyCommonDomains}>
-                      填入常用域名
+                      {t('ui_admin.rules_common_domains')}
                     </Button>
                   </Tooltip>
                   {rules.length > 0 && (
                     <Popconfirm
-                      title="确定要清空全部规则？此操作不可逆！"
+                      title={t('ui_admin.rules_clear_question')}
                       onConfirm={handleClearAll}
-                      okText="确认清空"
-                      cancelText="取消"
+                      okText={t('ui_admin.rules_clear_confirm')}
+                      cancelText={t('common.cancel')}
                       okButtonProps={{ danger: true }}
                     >
                       <Button size="small" danger icon={<ClearOutlined />}>
-                        清空
+                        {t('common.clear')}
                       </Button>
                     </Popconfirm>
                   )}
@@ -895,7 +898,7 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
               )}
 
               <Button size="small" icon={<CopyOutlined />} onClick={handleCopyAll}>
-                一键复制全部
+                {t('ui_admin.rules_copy_all')}
               </Button>
             </Space>
           </div>
@@ -905,6 +908,7 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
             size="small"
             rowKey="id"
             columns={columns}
+            scroll={{ x: 760 }}
             dataSource={filteredItems}
             rowSelection={
               mode === 'edit'
@@ -920,7 +924,7 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
               pageSizeOptions: ['10', '20', '50', '100', '200'],
               showSizeChanger: true,
               showQuickJumper: true,
-              showTotal: (total) => `共 ${total} 条规则`,
+              showTotal: (total) => t('ui_admin.rules_total', { v0: total }),
               onChange: (page, size) => {
                 setCurrentPage(page);
                 setPageSize(size);
@@ -932,9 +936,9 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
                   image={Empty.PRESENTED_IMAGE_SIMPLE}
                   description={
                     searchText ? (
-                      <span>未匹配到符合 "{searchText}" 的规则</span>
+                      <span>{t('ui_admin.rules_no_match', { v0: searchText })}</span>
                     ) : (
-                      <span>暂未配置任何允许的邮箱域名或邮箱</span>
+                      <span>{t('ui_admin.rules_email_empty')}</span>
                     )
                   }
                 />
@@ -946,11 +950,12 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
 
       {/* 批量导入子对话框 */}
       <Modal
+        className="admin-dialog admin-rules"
         open={importModalOpen}
         title={
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <ImportOutlined style={{ color: token.colorPrimary }} />
-            <span>批量导入允许的邮箱域名 / 邮箱列表</span>
+            <span>{t('ui_admin.rules_email_import')}</span>
           </div>
         }
         width={640}
@@ -959,46 +964,46 @@ export const SecurityEmailModal: React.FC<SecurityEmailModalProps> = ({
           setImportText('');
         }}
         onOk={handleConfirmImport}
-        okText="确认导入"
-        cancelText="取消"
+        okText={t('ui_admin.rules_import')}
+        cancelText={t('common.cancel')}
       >
         <Space orientation="vertical" size="small" style={{ width: '100%' }}>
           <Alert
             type="info"
             showIcon
-            message="支持海量邮箱域名或完整邮箱地址一次性粘贴。支持每行一条，亦支持英文逗号、中文逗号、分号或空格分隔。"
+            message={t('ui_admin.rules_separators')}
           />
           <div style={{ margin: '8px 0 4px' }}>
-            <Text strong>导入方式：</Text>
+            <Text strong>{t('ui_admin.rules_method')}</Text>
             <Radio.Group
               style={{ marginLeft: 10 }}
               value={importMode}
               onChange={(e) => setImportMode(e.target.value)}
             >
-              <Radio value="append">追加到现有列表 (自动去重)</Radio>
-              <Radio value="overwrite">覆盖当前列表</Radio>
+              <Radio value="append">{t('ui_admin.rules_append')}</Radio>
+              <Radio value="overwrite">{t('ui_admin.rules_replace')}</Radio>
             </Radio.Group>
           </div>
           <div style={{ margin: '4px 0 6px' }}>
-            <Text strong>解析模式：</Text>
+            <Text strong>{t('ui_admin.rules_parse_mode')}</Text>
             <Radio.Group
               style={{ marginLeft: 10 }}
               value={importParseMode}
               onChange={(e) => setImportParseMode(e.target.value)}
             >
-              <Radio value="keep">保留原样 (同时支持域名与指定完整邮箱)</Radio>
-              <Radio value="extract_domain">仅提取域名后缀 (如 user@qq.com 自动转为 qq.com)</Radio>
+              <Radio value="keep">{t('ui_admin.rules_preserve')}</Radio>
+              <Radio value="extract_domain">{t('ui_admin.rules_domain_only')}</Radio>
             </Radio.Group>
           </div>
           <TextArea
             rows={10}
-            placeholder={`示例：\nqq.com\n163.com\n@gmail.com\n*.edu.cn\nvip_user@company.com`}
+            placeholder={`${t('ui_admin.rules_example')}\nqq.com\n163.com\n@gmail.com\n*.edu.cn\nvip_user@company.com`}
             value={importText}
             onChange={(e) => setImportText(e.target.value)}
             style={{ fontFamily: 'monospace', fontSize: 13 }}
           />
           <Paragraph type="secondary" style={{ fontSize: 12, margin: 0 }}>
-            粘贴后系统将自动剔除空行与重复项，带 @ 前缀的域名（如 @qq.com）会自动规范化为标准域名（qq.com）。
+            {t('ui_admin.rules_normalize')}
           </Paragraph>
         </Space>
       </Modal>

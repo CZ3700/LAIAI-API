@@ -1,76 +1,42 @@
-import React, { useEffect, useState } from 'react';
-import { Form, Input, InputNumber, Button, message, Typography, Space, Grid } from 'antd';
+import { Form, Input, Radio } from 'antd';
 import { useTranslation } from 'react-i18next';
-import request from '../../utils/request';
-import useSettingsStore from '../../store/settings';
+import RuntimeSettingsForm from './RuntimeSettingsForm';
 
-const EmailNotification: React.FC = () => {
+const fields = ['smtp_host', 'smtp_port', 'smtp_username', 'smtp_password', 'smtp_from', 'smtp_ssl'];
+
+export default function EmailNotification() {
   const { t } = useTranslation();
-  const screens = Grid.useBreakpoint();
-  const isMobile = Boolean(screens.xs);
-  const { updateStoreSettings } = useSettingsStore();
-  const [form] = Form.useForm();
-  const [loading, setLoading] = useState(false);
-  const [testEmail, setTestEmail] = useState('');
-  const [testLoading, setTestLoading] = useState(false);
-
-  useEffect(() => {
-    (async () => {
-      try {
-        const res = await (request.get('/settings/full') as any);
-        if (res.smtp) form.setFieldsValue(res.smtp);
-      } catch { /* ignore */ }
-    })();
-  }, []);
-
-  const handleSave = async () => {
-    setLoading(true);
-    try {
-      const values = await form.validateFields();
-      const res = await (request.post('/settings', { smtp: values }) as any);
-      message.success(t('settings.save_success'));
-      updateStoreSettings(res);
-    } catch { /* ignore */ }
-    finally {
-      setLoading(false);
-    }
-  };
-
-  const handleTest = async () => {
-    if (!testEmail) { message.warning(t('settings.test_email_placeholder')); return; }
-    setTestLoading(true);
-    try {
-      const res = await (request.post('/settings/email/test', { to: testEmail }) as any);
-      res.success ? message.success(res.message) : message.error(res.message);
-    } catch (e: any) {
-      console.error(e);
-    } finally {
-      setTestLoading(false);
-    }
-  };
-
   return (
-    <div style={{ paddingTop: 12 }}>
-      <Form form={form} layout="vertical" autoComplete="off" style={{ maxWidth: 600 }}>
-        <Form.Item label={t('settings.smtp_host')} name="host" rules={[{ required: true }]}><Input placeholder="smtp.gmail.com" /></Form.Item>
-        <Form.Item label={t('settings.smtp_port')} name="port" rules={[{ required: true }]}><InputNumber style={{ width: '100%' }} placeholder="465" /></Form.Item>
-        <Form.Item label={t('settings.smtp_user')} name="username" rules={[{ required: true }]}><Input placeholder="user@gmail.com" /></Form.Item>
-        <Form.Item label={t('settings.smtp_pass')} name="password"><Input.Password placeholder="留空保持不变" /></Form.Item>
-        <Form.Item label={t('settings.from_address')} name="from_address" rules={[{ required: true }]}><Input placeholder="noreply@example.com" /></Form.Item>
-        <Form.Item label={t('settings.from_name')} name="from_name" rules={[{ required: true }]}><Input placeholder="laiai" /></Form.Item>
-
-        <Space style={{ marginBottom: 24 }}>
-          <Button type="primary" onClick={handleSave} loading={loading}>{t('common.save')}</Button>
-        </Space>
-
-        <Typography.Title level={5} style={{ marginTop: 16 }}>{t('settings.test_email')}</Typography.Title>
-        <Space wrap style={{ width: '100%' }}>
-          <Input placeholder={t('settings.test_email_placeholder')} value={testEmail} onChange={e => setTestEmail(e.target.value)} style={{ width: isMobile ? '100%' : 300, maxWidth: '100%' }} />
-          <Button onClick={handleTest} loading={testLoading}>{t('settings.test_email')}</Button>
-        </Space>
-      </Form>
-    </div>
+    <RuntimeSettingsForm fields={fields}>
+      {(configured) => (
+        <>
+          <Form.Item name="smtp_host" label={t('settings.smtp_host')} rules={[{ required: true, whitespace: true }]}>
+            <Input placeholder="smtp.example.org" />
+          </Form.Item>
+          <Form.Item name="smtp_ssl" label={t('ui_admin.runtime_encryption')}>
+            <Radio.Group options={[{ value: 'false', label: 'STARTTLS' }, { value: 'true', label: 'TLS (SSL)' }]} />
+          </Form.Item>
+          <Form.Item name="smtp_port" label={t('settings.smtp_port')}
+            extra={t('ui_admin.runtime_port_hint')}
+            rules={[{ validator: async (_, v) => {
+              if (v && (!/^\d+$/.test(v) || Number(v) < 1 || Number(v) > 65535)) {
+                throw new Error(t('ui_admin.runtime_port_error'));
+              }
+            } }]}>
+            <Input inputMode="numeric" />
+          </Form.Item>
+          <Form.Item name="smtp_username" label={t('settings.smtp_user')} rules={[{ required: true, whitespace: true }]}>
+            <Input autoComplete="off" />
+          </Form.Item>
+          <Form.Item name="smtp_password" label={t('settings.smtp_pass')}>
+            <Input.Password autoComplete="new-password"
+              placeholder={configured.has('smtp_password') ? t('ui_admin.runtime_configured') : ''} />
+          </Form.Item>
+          <Form.Item name="smtp_from" label={t('settings.from_address')} rules={[{ required: true, type: 'email' }]}>
+            <Input placeholder="noreply@example.org" />
+          </Form.Item>
+        </>
+      )}
+    </RuntimeSettingsForm>
   );
-};
-
-export default EmailNotification;
+}

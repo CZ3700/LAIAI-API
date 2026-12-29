@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { preferences } from '../../utils/preferences';
+import React, { useEffect, useState } from 'react';
 import {
   Alert,
   Button,
@@ -21,7 +22,7 @@ import { useTranslation } from 'react-i18next';
 import { coreApi } from '../../utils/request';
 import useAuthStore from '../../store/auth';
 import useSettingsStore from '../../store/settings';
-import { formatApiDateTime } from '../../utils/timedisplay';
+import { consoleFormat } from '../../layouts/consoleFormat';
 import { isFullAdminUser, isSupportOnlyUser } from '../../utils/roles';
 import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
 
@@ -45,29 +46,33 @@ interface TicketItem {
   updated_at: string;
 }
 
-const STATUS_META: Record<string, { color: string; label: string }> = {
-  open: { color: 'orange', label: '待处理' },
-  replied: { color: 'blue', label: '已回复' },
-  closed: { color: 'default', label: '已关闭' },
-};
-
-const CATEGORY_LABELS: Record<string, string> = {
-  general: '常规咨询',
-  billing: '计费与账单',
-  api: '接口调用报错',
-  model: '模型接入/效果',
-  account: '账号与团队',
-  other: '其他问题',
-};
-
 export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const format = consoleFormat(i18n.language);
+  const statuses: Record<string, { color: string; label: string }> = {
+    open: { color: 'orange', label: t('tickets.open') },
+    replied: { color: 'blue', label: t('tickets.answered') },
+    closed: { color: 'default', label: t('tickets.closed') },
+  };
+  const categories: Record<string, string> = {
+    general: t('tickets.general'),
+    billing: t('tickets.billing'),
+    api: t('tickets.api'),
+    model: t('tickets.model'),
+    account: t('tickets.account'),
+    other: t('tickets.other'),
+  };
+  const categoryOptions = Object.entries(categories).map(([value, label]) => ({ value, label }));
+  const categoryLabel = (value: string) => categories[value] || value || categories.general;
+  const statusTag = (value: string) => (
+    <Tag color={statuses[value]?.color || 'default'}>{statuses[value]?.label || value}</Tag>
+  );
   const screens = Grid.useBreakpoint();
   const isMobile = Boolean(screens.xs);
   const navigate = useNavigate();
   const user = useAuthStore((s) => s.user);
   const { settings } = useSettingsStore();
-  const adminPath = settings?.site?.admin_path || localStorage.getItem('laiai_admin_path') || 'admin';
+  const adminPath = settings?.site?.admin_path || preferences.getItem('laiai_admin_path') || 'admin';
 
   const isAdminMode = mode === 'admin';
   const canReply = isAdminMode && isFullAdminUser(user);
@@ -89,36 +94,44 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
   const [replySubmitting, setReplySubmitting] = useState(false);
   const [replyForm] = Form.useForm();
 
-  const fetchTickets = useCallback(
-    async (p = page, st = statusFilter, cat = categoryFilter, q = keyword) => {
-      setLoading(true);
-      try {
-        const endpoint = isAdminMode ? '/admin/tickets' : '/tickets';
-        const res: any = await coreApi.get(endpoint, {
-          params: {
-            page: p,
-            page_size: 20,
-            ...(st ? { status: st } : {}),
-            ...(isAdminMode && cat ? { category: cat } : {}),
-            ...(isAdminMode && q.trim() ? { q: q.trim() } : {}),
-          },
-        });
-        setTickets(Array.isArray(res?.tickets) ? res.tickets : []);
-        setTotal(Number(res?.total || 0));
-      } finally {
-        setLoading(false);
-      }
-    },
-    [isAdminMode, page, statusFilter, categoryFilter, keyword],
-  );
+  const [search, setSearch] = useState('');
+  const [revision, setRevision] = useState(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const refresh = () => setRevision(n => n + 1);
 
   useEffect(() => {
-    void fetchTickets(1, statusFilter, categoryFilter, keyword);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isAdminMode, user?.org_id]);
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoading(true);
+    setLoadFailed(false);
+    const endpoint = isAdminMode ? '/admin/tickets' : '/tickets';
+    coreApi.get<unknown, { tickets: TicketItem[]; total: number }>(endpoint, {
+      signal,
+      params: {
+        page, page_size: 20, status: statusFilter,
+        category: isAdminMode ? categoryFilter : undefined,
+        q: isAdminMode && search ? search : undefined,
+      },
+    }).then(res => {
+      if (signal.aborted) return;
+      const lastPage = Math.max(1, Math.ceil(res.total / 20));
+      if (page > lastPage) {
+        setPage(lastPage);
+        return;
+      }
+      setTickets(res.tickets);
+      setTotal(res.total);
+    }).catch(() => {
+      if (!signal.aborted) setLoadFailed(true);
+    }).finally(() => {
+      if (!signal.aborted) setLoading(false);
+    });
+    return () => controller.abort();
+  }, [isAdminMode, user?.org_id, page, statusFilter, categoryFilter, search, revision]);
 
   const onCreateTicket = async () => {
-    const vals = await createForm.validateFields();
+    const vals = await createForm.validateFields().catch(() => null);
+    if (!vals) return;
     setCreateSubmitting(true);
     try {
       await coreApi.post('/tickets', {
@@ -127,11 +140,14 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
         related_log_id: String(vals.related_log_id || '').trim(),
         content: String(vals.content || '').trim(),
       });
-      message.success(t('tickets.created', '工单已提交'));
+      message.success(t('tickets.created'));
       setCreateOpen(false);
       createForm.resetFields();
       setPage(1);
-      await fetchTickets(1, statusFilter, categoryFilter, keyword);
+      setStatusFilter(undefined);
+      refresh();
+    } catch {
+      // The interceptor reports the failure. Keep the draft open.
     } finally {
       setCreateSubmitting(false);
     }
@@ -147,17 +163,20 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
 
   const onSubmitReply = async () => {
     if (!detailTicket || !canReply) return;
-    const vals = await replyForm.validateFields();
+    const vals = await replyForm.validateFields().catch(() => null);
+    if (!vals) return;
     setReplySubmitting(true);
     try {
       const res: any = await coreApi.post(`/admin/tickets/${detailTicket.id}/reply`, {
         admin_reply: String(vals.admin_reply || '').trim(),
         status: vals.status || 'replied',
       });
-      message.success(t('tickets.replied', '工单回复已保存'));
+      message.success(t('tickets.replied'));
       const updated = res?.ticket || detailTicket;
       setDetailTicket({ ...detailTicket, ...updated });
-      await fetchTickets(page, statusFilter, categoryFilter, keyword);
+      refresh();
+    } catch {
+      // Keep the ticket and unsaved reply intact on failure.
     } finally {
       setReplySubmitting(false);
     }
@@ -168,10 +187,12 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
     setReplySubmitting(true);
     try {
       const res: any = await coreApi.patch(`/admin/tickets/${detailTicket.id}/status`, { status });
-      message.success(t('tickets.status_updated', '工单状态已更新'));
+      message.success(t('tickets.status_updated'));
       const updated = res?.ticket || detailTicket;
       setDetailTicket({ ...detailTicket, ...updated });
-      await fetchTickets(page, statusFilter, categoryFilter, keyword);
+      refresh();
+    } catch {
+      // Keep the ticket and unsaved reply intact on failure.
     } finally {
       setReplySubmitting(false);
     }
@@ -179,7 +200,7 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
 
   const columns: any[] = [
     {
-      title: t('tickets.no', '工单号'),
+      title: t('tickets.no'),
       dataIndex: 'ticket_no',
       width: 130,
       render: (v: string) => <Typography.Text code>{v}</Typography.Text>,
@@ -187,14 +208,14 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
     ...(isAdminMode
       ? [
           {
-            title: t('tickets.submitter', '提交用户 / 组织'),
+            title: t('tickets.submitter_org'),
             key: 'submitter',
             width: 210,
             render: (_: unknown, r: TicketItem) => (
               <div style={{ lineHeight: 1.35 }}>
                 <div>{r.user_email || `UID:${r.user_id}`}</div>
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  {[r.org_name || `Org#${r.org_id}`, r.user_display_name].filter(Boolean).join(' · ')}
+                  {[r.org_name || t('tickets.org_id', { id: r.org_id }), r.user_display_name].filter(Boolean).join(' · ')}
                 </Typography.Text>
               </div>
             ),
@@ -202,18 +223,18 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
         ]
       : []),
     {
-      title: t('tickets.category', '分类'),
+      title: t('tickets.category'),
       dataIndex: 'category',
-      width: 120,
-      render: (v: string) => <Tag>{CATEGORY_LABELS[v] || v || 'general'}</Tag>,
+      width: 170,
+      render: (v: string) => <Tag style={{ whiteSpace: 'normal' }}>{categoryLabel(v)}</Tag>,
     },
     {
-      title: t('tickets.subject', '主题'),
+      title: t('tickets.subject'),
       dataIndex: 'subject',
       ellipsis: true,
     },
     {
-      title: t('tickets.related_log', '关联请求/任务 ID'),
+      title: t('tickets.related_log'),
       dataIndex: 'related_log_id',
       width: 170,
       ellipsis: true,
@@ -227,23 +248,20 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
         ),
     },
     {
-      title: t('common.status', '状态'),
+      title: t('common.status'),
       dataIndex: 'status',
-      width: 96,
-      render: (v: string) => {
-        const meta = STATUS_META[v] || { color: 'default', label: v };
-        return <Tag color={meta.color}>{meta.label}</Tag>;
-      },
+      width: 132,
+      render: statusTag,
     },
     {
-      title: t('common.updated_at', '更新时间'),
+      title: t('tickets.updated_at'),
       dataIndex: 'updated_at',
       width: 170,
-      render: (v: string) => formatApiDateTime(v),
+      render: (v: string) => format.timestamp(v),
     },
     {
-      title: t('common.actions', '操作'),
-      width: canReply ? 140 : 100,
+      title: t('common.actions'),
+      width: canReply ? 174 : 108,
       fixed: 'right' as const,
       render: (_: unknown, row: TicketItem) => (
         <Button
@@ -251,7 +269,7 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
           icon={canReply ? <MessageOutlined /> : <EyeOutlined />}
           onClick={() => openDetail(row)}
         >
-          {canReply ? t('tickets.handle', '查看 / 回复') : t('tickets.view', '查看')}
+          {canReply ? t('tickets.handle') : t('common.view')}
         </Button>
       ),
     },
@@ -263,25 +281,26 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
         <Alert
           type="info"
           showIcon
-          title="客服支持只读模式：当前账号可跨租户查看工单与调用/任务日志用于排查，无权更改渠道、模型、资金或系统设置。"
+          title={t('tickets.read_only_desc')}
         />
       )}
 
       <Card
+        styles={{ title: { flex: '1 1 auto', whiteSpace: 'normal' } }}
         title={
-          <Space>
+          <Space wrap>
             <CustomerServiceOutlined />
-            <span>{isAdminMode ? t('menu.admin_tickets', '客服工单只读台') : t('menu.tickets', '我的客服工单')}</span>
-            {isReadOnlySupport && <Tag color="cyan">Support 只读</Tag>}
+            <span>{isAdminMode ? t('tickets.admin_title') : t('tickets.my_title')}</span>
+            {isReadOnlySupport && <Tag color="cyan">{t('tickets.read_only')}</Tag>}
           </Space>
         }
         extra={
-          <Space>
+          <Space wrap>
             <Button
               icon={<ReloadOutlined />}
-              onClick={() => void fetchTickets(page, statusFilter, categoryFilter, keyword)}
+              onClick={refresh} loading={loading}
             >
-              {t('common.refresh', '刷新')}
+              {t('common.refresh')}
             </Button>
             {!isAdminMode && (
               <Button
@@ -293,7 +312,7 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
                   setCreateOpen(true);
                 }}
               >
-                {t('tickets.create', '提交工单')}
+                {t('tickets.create')}
               </Button>
             )}
           </Space>
@@ -310,50 +329,50 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
         >
           <Select
             allowClear
-            placeholder={t('tickets.filter_status', '工单状态')}
-            style={{ width: isMobile ? '100%' : 130 }}
+            placeholder={t('tickets.filter_status')}
+            style={{ width: isMobile ? '100%' : 162 }}
             value={statusFilter}
             onChange={(v) => {
               setStatusFilter(v);
               setPage(1);
-              void fetchTickets(1, v, categoryFilter, keyword);
             }}
-            options={[
-              { value: 'open', label: '待处理' },
-              { value: 'replied', label: '已回复' },
-              { value: 'closed', label: '已关闭' },
-            ]}
+            options={Object.entries(statuses).map(([value, { label }]) => ({ value, label }))}
           />
           {isAdminMode && (
             <>
               <Select
                 allowClear
-                placeholder={t('tickets.filter_category', '问题分类')}
-                style={{ width: isMobile ? '100%' : 150 }}
+                placeholder={t('tickets.filter_category')}
+                style={{ width: isMobile ? '100%' : 255 }}
                 value={categoryFilter}
                 onChange={(v) => {
                   setCategoryFilter(v);
                   setPage(1);
-                  void fetchTickets(1, statusFilter, v, keyword);
                 }}
-                options={Object.entries(CATEGORY_LABELS).map(([k, label]) => ({ value: k, label }))}
+                options={categoryOptions}
               />
               <Input.Search
                 allowClear
-                placeholder="工单号 / 主题 / 请求ID / 用户邮箱或UID"
-                style={{ width: isMobile ? '100%' : 290 }}
+                placeholder={t('tickets.search')}
+                style={{ width: isMobile ? '100%' : 390, maxWidth: '100%' }}
                 value={keyword}
                 onChange={(e) => setKeyword(e.target.value)}
                 onSearch={(v) => {
                   setPage(1);
-                  void fetchTickets(1, statusFilter, categoryFilter, v);
+                  setSearch(v.trim());
                 }}
               />
             </>
           )}
         </div>
 
-        {isMobile ? (
+        {loadFailed ? (
+          <Alert
+            type="error"
+            title={t('common.action_failed')}
+            action={<Button size="small" onClick={refresh}>{t('common.try_again')}</Button>}
+          />
+        ) : isMobile ? (
           <MobileCardList
             loading={loading}
             rowKey="id"
@@ -362,60 +381,51 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
               current: page,
               pageSize: 20,
               total,
-              onChange: (p) => {
-                setPage(p);
-                void fetchTickets(p, statusFilter, categoryFilter, keyword);
-              },
+              onChange: setPage,
             }}
-            renderCard={(row: TicketItem) => {
-              const meta = STATUS_META[row.status] || { color: 'default', label: row.status };
-              return (
-                <MobileCard
-                  title={<Typography.Text code style={{ fontSize: 12 }}>{row.ticket_no}</Typography.Text>}
-                  extra={<Tag color={meta.color}>{meta.label}</Tag>}
-                >
-                  <CardRow label={t('tickets.subject', '主题')}>
-                    <span style={{ wordBreak: 'break-word' }}>{row.subject}</span>
+            renderCard={(row: TicketItem) => (
+              <MobileCard
+                title={<Typography.Text code style={{ fontSize: 12 }}>{row.ticket_no}</Typography.Text>}
+                extra={statusTag(row.status)}
+              >
+                <CardRow label={t('tickets.subject')}>
+                  <span style={{ wordBreak: 'break-word' }}>{row.subject}</span>
+                </CardRow>
+                <CardRow label={t('tickets.category')}>
+                  <Tag style={{ margin: 0, whiteSpace: 'normal' }}>{categoryLabel(row.category)}</Tag>
+                </CardRow>
+                {isAdminMode && (
+                  <CardRow label={t('tickets.submitter')}>
+                    <span style={{ wordBreak: 'break-all' }}>
+                      {row.user_email || `UID:${row.user_id}`}
+                      {row.org_name ? ` · ${row.org_name}` : ''}
+                    </span>
                   </CardRow>
-                  <CardRow label={t('tickets.category', '分类')}>
-                    <Tag style={{ margin: 0 }}>{CATEGORY_LABELS[row.category] || row.category || 'general'}</Tag>
-                  </CardRow>
-                  {isAdminMode && (
-                    <CardRow label={t('tickets.submitter', '提交用户')}>
-                      <span style={{ wordBreak: 'break-all' }}>
-                        {row.user_email || `UID:${row.user_id}`}
-                        {row.org_name ? ` · ${row.org_name}` : ''}
-                      </span>
-                    </CardRow>
-                  )}
-                  <CardRow label={t('common.updated_at', '更新时间')}>{formatApiDateTime(row.updated_at)}</CardRow>
-                  <CardActions>
-                    <Button
-                      size="small"
-                      icon={canReply ? <MessageOutlined /> : <EyeOutlined />}
-                      onClick={() => openDetail(row)}
-                    >
-                      {canReply ? t('tickets.handle', '查看 / 回复') : t('tickets.view', '查看')}
-                    </Button>
-                  </CardActions>
-                </MobileCard>
-              );
-            }}
+                )}
+                <CardRow label={t('tickets.updated_at')}>{format.timestamp(row.updated_at)}</CardRow>
+                <CardActions>
+                  <Button
+                    size="small"
+                    icon={canReply ? <MessageOutlined /> : <EyeOutlined />}
+                    onClick={() => openDetail(row)}
+                  >
+                    {canReply ? t('tickets.handle') : t('common.view')}
+                  </Button>
+                </CardActions>
+              </MobileCard>
+            )}
           />
         ) : (
           <Table
             loading={loading}
             rowKey="id"
             dataSource={tickets}
-            scroll={{ x: 960 }}
+            scroll={{ x: isAdminMode ? 1360 : 1150 }}
             pagination={{
               current: page,
               pageSize: 20,
               total,
-              onChange: (p) => {
-                setPage(p);
-                void fetchTickets(p, statusFilter, categoryFilter, keyword);
-              },
+              onChange: setPage,
             }}
             columns={columns}
           />
@@ -423,77 +433,75 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
       </Card>
 
       <Modal
-        title={t('tickets.create', '提交工单')}
+        title={t('tickets.create')}
         open={createOpen}
         confirmLoading={createSubmitting}
         onCancel={() => setCreateOpen(false)}
         onOk={onCreateTicket}
       >
         <Form form={createForm} layout="vertical" initialValues={{ category: 'general' }}>
-          <Form.Item name="category" label={t('tickets.category', '问题分类')} rules={[{ required: true }]}>
-            <Select options={Object.entries(CATEGORY_LABELS).map(([k, label]) => ({ value: k, label }))} />
+          <Form.Item name="category" label={t('tickets.category')} rules={[{ required: true }]}>
+            <Select options={categoryOptions} />
           </Form.Item>
-          <Form.Item name="subject" label={t('tickets.subject', '工单标题')} rules={[{ required: true, message: '请输入问题标题' }]}>
-            <Input maxLength={200} placeholder="简要描述遇到的问题" />
+          <Form.Item name="subject" label={t('tickets.subject')} rules={[{ required: true, whitespace: true, message: t('tickets.subject_required') }]}>
+            <Input maxLength={200} placeholder={t('tickets.subject_hint')} />
           </Form.Item>
-          <Form.Item name="related_log_id" label={t('tickets.related_log', '关联请求 / 任务 ID（可选）')}>
-            <Input maxLength={128} placeholder="方便客服快速定位对应调用日志" />
+          <Form.Item name="related_log_id" label={t('tickets.related_log_optional')}>
+            <Input maxLength={128} placeholder={t('tickets.related_log_hint')} />
           </Form.Item>
-          <Form.Item name="content" label={t('tickets.content', '问题描述')} rules={[{ required: true, message: '请输入详细问题描述' }]}>
-            <Input.TextArea rows={4} maxLength={4000} showCount placeholder="请填写复现步骤、报错信息或诉求" />
+          <Form.Item name="content" label={t('tickets.content')} rules={[{ required: true, whitespace: true, message: t('tickets.content_required') }]}>
+            <Input.TextArea rows={4} maxLength={4000} showCount placeholder={t('tickets.content_hint')} />
           </Form.Item>
         </Form>
       </Modal>
 
       <Modal
-        title={detailTicket ? `${detailTicket.ticket_no} · ${detailTicket.subject}` : '工单详情'}
+        title={detailTicket ? `${detailTicket.ticket_no} · ${detailTicket.subject}` : t('tickets.detail')}
         open={Boolean(detailTicket)}
         width={isMobile ? 'calc(100vw - 24px)' : 680}
         onCancel={() => setDetailTicket(null)}
         footer={
           canReply && detailTicket ? (
-            <Space>
-              <Button onClick={() => setDetailTicket(null)}>{t('common.close', '关闭')}</Button>
+            <Space wrap>
+              <Button onClick={() => setDetailTicket(null)}>{t('common.close')}</Button>
               {detailTicket.status !== 'closed' && (
                 <Button loading={replySubmitting} onClick={() => void onUpdateStatus('closed')}>
-                  标记关闭
+                  {t('tickets.close')}
                 </Button>
               )}
               <Button type="primary" loading={replySubmitting} onClick={() => void onSubmitReply()}>
-                保存回复
+                {t('tickets.save_reply')}
               </Button>
             </Space>
           ) : (
-            <Button onClick={() => setDetailTicket(null)}>{t('common.close', '关闭')}</Button>
+            <Button onClick={() => setDetailTicket(null)}>{t('common.close')}</Button>
           )
         }
       >
         {detailTicket && (
           <Space direction="vertical" size={14} style={{ width: '100%' }}>
             <Descriptions size="small" bordered column={isMobile ? 1 : 2}>
-              <Descriptions.Item label="工单号">{detailTicket.ticket_no}</Descriptions.Item>
-              <Descriptions.Item label="状态">
-                <Tag color={(STATUS_META[detailTicket.status] || { color: 'default' }).color}>
-                  {(STATUS_META[detailTicket.status] || { label: detailTicket.status }).label}
-                </Tag>
+              <Descriptions.Item label={t('tickets.no')}>{detailTicket.ticket_no}</Descriptions.Item>
+              <Descriptions.Item label={t('common.status')}>
+                {statusTag(detailTicket.status)}
               </Descriptions.Item>
-              <Descriptions.Item label="分类">
-                {CATEGORY_LABELS[detailTicket.category] || detailTicket.category}
+              <Descriptions.Item label={t('tickets.category')}>
+                {categoryLabel(detailTicket.category)}
               </Descriptions.Item>
-              <Descriptions.Item label="提交时间">{formatApiDateTime(detailTicket.created_at)}</Descriptions.Item>
+              <Descriptions.Item label={t('tickets.submitted_at')}>{format.timestamp(detailTicket.created_at)}</Descriptions.Item>
               {isAdminMode && (
                 <>
-                  <Descriptions.Item label="提交用户">
+                  <Descriptions.Item label={t('tickets.submitter')}>
                     {detailTicket.user_email || `UID:${detailTicket.user_id}`}
                   </Descriptions.Item>
-                  <Descriptions.Item label="所属组织">
-                    {detailTicket.org_name || `Org#${detailTicket.org_id}`}
+                  <Descriptions.Item label={t('tickets.organization')}>
+                    {detailTicket.org_name || t('tickets.org_id', { id: detailTicket.org_id })}
                   </Descriptions.Item>
                 </>
               )}
-              <Descriptions.Item label="关联请求/任务 ID" span={isMobile ? 1 : 2}>
+              <Descriptions.Item label={t('tickets.related_log')} span={isMobile ? 1 : 2}>
                 {detailTicket.related_log_id ? (
-                  <Space>
+                  <Space wrap>
                     <Typography.Text copyable style={{ fontFamily: 'monospace' }}>
                       {detailTicket.related_log_id}
                     </Typography.Text>
@@ -506,7 +514,7 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
                           navigate(`/${adminPath}/logs`);
                         }}
                       >
-                        前往调用日志排查
+                        {t('tickets.open_logs')}
                       </Button>
                     )}
                   </Space>
@@ -516,7 +524,7 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
               </Descriptions.Item>
             </Descriptions>
 
-            <Card size="small" title="问题描述">
+            <Card size="small" title={t('tickets.content')}>
               <Typography.Paragraph style={{ whiteSpace: 'pre-wrap', marginBottom: 0 }}>
                 {detailTicket.content}
               </Typography.Paragraph>
@@ -525,7 +533,7 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
             {detailTicket.admin_reply && !canReply && (
               <Card
                 size="small"
-                title={`官方回复 ${detailTicket.replied_at ? `(${formatApiDateTime(detailTicket.replied_at)})` : ''}`}
+                title={`${t('tickets.support_reply')} ${detailTicket.replied_at ? `(${format.timestamp(detailTicket.replied_at)})` : ''}`}
               >
                 <Typography.Paragraph style={{ whiteSpace: 'pre-wrap', marginBottom: 0 }}>
                   {detailTicket.admin_reply}
@@ -535,17 +543,17 @@ export const SupportTicketsPage: React.FC<{ mode: 'user' | 'admin' }> = ({ mode 
 
             {canReply && (
               <Form form={replyForm} layout="vertical">
-                <Form.Item name="status" label="更新状态">
+                <Form.Item name="status" label={t('tickets.update_status')}>
                   <Select
                     options={[
-                      { value: 'replied', label: '已回复' },
-                      { value: 'open', label: '保持待处理' },
-                      { value: 'closed', label: '关闭工单' },
+                      { value: 'replied', label: statuses.replied.label },
+                      { value: 'open', label: t('tickets.keep_open') },
+                      { value: 'closed', label: t('tickets.close') },
                     ]}
                   />
                 </Form.Item>
-                <Form.Item name="admin_reply" label="管理员回复" rules={[{ required: true, message: '请输入回复内容' }]}>
-                  <Input.TextArea rows={3} maxLength={4000} showCount placeholder="输入处理结论或指引" />
+                <Form.Item name="admin_reply" label={t('tickets.admin_reply')} rules={[{ required: true, whitespace: true, message: t('tickets.reply_required') }]}>
+                  <Input.TextArea rows={3} maxLength={4000} showCount placeholder={t('tickets.reply_hint')} />
                 </Form.Item>
               </Form>
             )}

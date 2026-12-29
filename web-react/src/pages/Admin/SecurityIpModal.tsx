@@ -1,4 +1,8 @@
 import React, { useState, useMemo, useEffect } from 'react';
+import { useTranslation } from 'react-i18next';
+import adminI18n from '../../i18n';
+import { resolveContentLang } from '../../utils/language';
+import './adminForms.css';
 import {
   Modal,
   Table,
@@ -272,26 +276,26 @@ export function validateSiteIpLists(blacklist: string[], whitelist: string[]): s
       if (!trimmed) continue;
       const range = parseIpRange(trimmed);
       if (!range) {
-        return `${label}中存在格式无效的 IP 或网段：${trimmed}`;
+        return adminI18n.t('ui_admin.ip_invalid_entry', { v0: label, v1: trimmed });
       }
       const conflict = parsed.find((p) => ipRangeContains(p.range, range) || ipRangeContains(range, p.range));
       if (conflict) {
-        return `${label}中存在重复或包含关系的 IP/网段：「${conflict.raw}」与「${trimmed}」`;
+        return adminI18n.t('ui_admin.ip_overlap', { v0: label, v1: conflict.raw, v2: trimmed });
       }
       parsed.push({ raw: trimmed, range });
     }
     return parsed;
   };
 
-  const blackParsed = checkSelf(blacklist, '注册 IP 黑名单');
+  const blackParsed = checkSelf(blacklist, adminI18n.t('ui_admin.ip_deny'));
   if (typeof blackParsed === 'string') return blackParsed;
-  const whiteParsed = checkSelf(whitelist, '注册 IP 白名单');
+  const whiteParsed = checkSelf(whitelist, adminI18n.t('ui_admin.ip_allow'));
   if (typeof whiteParsed === 'string') return whiteParsed;
 
   for (const b of blackParsed) {
     const wConflict = whiteParsed.find((w) => ipRangesEqual(b.range, w.range));
     if (wConflict) {
-      return `注册 IP 黑白名单同级互斥：黑名单「${b.raw}」与白名单「${wConflict.raw}」表示完全相同的 IP 或网段，不能同时出现`;
+      return adminI18n.t('ui_admin.ip_duplicate_lists', { v0: b.raw, v1: wConflict.raw });
     }
   }
   return null;
@@ -302,7 +306,7 @@ function parseIpRule(rawStr: string, index: number): IpRuleItem {
   const id = `${index}-${trimmed}`;
 
   if (!trimmed) {
-    return { id, raw: '', type: 'invalid', scopeDesc: '空内容', isValid: false };
+    return { id, raw: '', type: 'invalid', scopeDesc: adminI18n.t('ui_admin.rules_empty_value'), isValid: false };
   }
 
   // 检测 IPv4 CIDR
@@ -313,12 +317,12 @@ function parseIpRule(rawStr: string, index: number): IpRuleItem {
       if (mask >= 0 && mask <= 32 && isValidIpv4(ipPart)) {
         let countText = '';
         if (mask === 32) {
-          countText = '1 个主机';
+          countText = adminI18n.t('ui_admin.ip_host');
         } else if (mask === 0) {
-          countText = '全网 IPv4 (42.9亿)';
+          countText = adminI18n.t('ui_admin.ip_all_v4');
         } else {
           const count = Math.pow(2, 32 - mask);
-          countText = `${count.toLocaleString()} 个地址`;
+          countText = adminI18n.t('ui_admin.ip_addresses', { v0: count.toLocaleString(resolveContentLang(adminI18n.resolvedLanguage)) });
         }
         return {
           id,
@@ -337,7 +341,7 @@ function parseIpRule(rawStr: string, index: number): IpRuleItem {
       id,
       raw: trimmed,
       type: 'ipv4',
-      scopeDesc: '1 个主机',
+      scopeDesc: adminI18n.t('ui_admin.ip_host'),
       isValid: true,
     };
   }
@@ -351,7 +355,7 @@ function parseIpRule(rawStr: string, index: number): IpRuleItem {
         id,
         raw: trimmed,
         type: 'ipv6_cidr',
-        scopeDesc: `IPv6 子网 (/${mask})`,
+        scopeDesc: adminI18n.t('ui_admin.ip_v6_subnet', { v0: mask }),
         isValid: true,
       };
     }
@@ -363,7 +367,7 @@ function parseIpRule(rawStr: string, index: number): IpRuleItem {
       id,
       raw: trimmed,
       type: 'ipv6',
-      scopeDesc: '1 个主机',
+      scopeDesc: adminI18n.t('ui_admin.ip_host'),
       isValid: true,
     };
   }
@@ -372,7 +376,7 @@ function parseIpRule(rawStr: string, index: number): IpRuleItem {
     id,
     raw: trimmed,
     type: 'invalid',
-    scopeDesc: '格式异常 (无法命中生效)',
+    scopeDesc: adminI18n.t('ui_admin.rules_invalid_rule'),
     isValid: false,
   };
 }
@@ -389,10 +393,11 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
   onSwitchToEdit,
 }) => {
   const { token } = theme.useToken();
+  const { t, i18n } = useTranslation();
 
   const isBlacklist = type === 'blacklist';
-  const titlePrefix = isBlacklist ? '注册 IP 黑名单' : '注册 IP 白名单';
-  const oppositeTitle = isBlacklist ? '注册 IP 白名单' : '注册 IP 黑名单';
+  const titlePrefix = isBlacklist ? t('ui_admin.ip_deny') : t('ui_admin.ip_allow');
+  const oppositeTitle = isBlacklist ? t('ui_admin.ip_allow') : t('ui_admin.ip_deny');
 
   // 当前正在编辑的列表数据
   const [rules, setRules] = useState<string[]>([]);
@@ -405,7 +410,7 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
 
   // 单条录入输入框状态
   const [singleInput, setSingleInput] = useState('');
-  const [singleInputError, setSingleInputError] = useState<string | null>(null);
+  const [singleInputError, setSingleInputError] = useState<{ key: string; range?: string } | null>(null);
 
   // 行内编辑状态
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -441,7 +446,7 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
   // 解析所有的规则条目
   const parsedItems: IpRuleItem[] = useMemo(() => {
     return rules.map((r, i) => parseIpRule(r, i));
-  }, [rules]);
+  }, [rules, i18n.resolvedLanguage]);
 
   // 筛选后的展示列表
   const filteredItems = useMemo(() => {
@@ -486,29 +491,23 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
   const handleAddSingle = () => {
     const rawVal = singleInput.trim();
     if (!rawVal) {
-      setSingleInputError('请输入 IP 或 CIDR 网段');
+      setSingleInputError({ key: 'ui_admin.ip_required_address' });
       return;
     }
     const val = canonicalizeIpOrCidr(rawVal);
     const testItem = parseIpRule(val, 0);
     if (!testItem.isValid) {
-      setSingleInputError('格式不符合 IPv4/IPv6 或 CIDR 规范');
+      setSingleInputError({ key: 'ui_admin.ip_format' });
       return;
     }
     const selfCovering = findCoveringIpRule(val, rules);
     if (selfCovering) {
-      setSingleInputError(
-        selfCovering === val
-          ? '该条规则已存在，请勿重复添加'
-          : `已被当前列表中的「${selfCovering}」包含覆盖，无需重复添加`
-      );
+      setSingleInputError(selfCovering === val ? { key: 'ui_admin.rules_duplicate' } : { key: 'ui_admin.ip_covered', range: selfCovering });
       return;
     }
     const oppositeExact = findExactIpRule(val, oppositeList);
     if (oppositeExact) {
-      setSingleInputError(
-        `黑白名单同级互斥：与${oppositeTitle}中的「${oppositeExact}」表示完全相同的 IP 或网段，不能同时出现`
-      );
+      setSingleInputError({ key: 'ui_admin.ip_same_range', range: oppositeExact });
       return;
     }
 
@@ -530,12 +529,12 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
     const oppDiff = findOverlappingDiffRule(val, oppositeList);
     const notes: string[] = [];
     if (absorbed.length > 0) {
-      notes.push(`已自动合并列表内被覆盖的 ${absorbed.length} 条子规则`);
+      notes.push(t('ui_admin.ip_merged', { v0: absorbed.length }));
     }
     if (oppDiff) {
-      notes.push(`与${oppositeTitle}「${oppDiff}」构成子网例外，按最长前缀精确匹配优先`);
+      notes.push(t('ui_admin.ip_exception', { v0: oppositeTitle, v1: oppDiff }));
     }
-    message.success(notes.length > 0 ? `已添加规则：${val}（${notes.join('；')}）` : `已添加规则：${val}`);
+    message.success(notes.length > 0 ? t('ui_admin.ip_added', { v0: val, v1: notes.join(' · ') }) : t('ui_admin.rules_added', { v0: val }));
   };
 
   // 快捷填入白名单默认网段
@@ -564,23 +563,23 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
     setRules(next);
     if (skippedOpposite.length > 0) {
       message.warning(
-        `已填入 ${addedCount} 条推荐网段；其中 ${skippedOpposite.join('、')} 与${oppositeTitle}同级互斥已跳过`
+        t('ui_admin.ip_recommended_skips', { v0: addedCount, v1: skippedOpposite.join(', '), v2: oppositeTitle })
       );
     } else if (addedCount > 0) {
-      message.success('已填入默认推荐内网段');
+      message.success(t('ui_admin.ip_recommended_added'));
     } else {
-      message.info('推荐内网段已全部在当前列表中');
+      message.info(t('ui_admin.ip_recommended_present'));
     }
   };
 
   // 一键复制全部
   const handleCopyAll = () => {
     if (rules.length === 0) {
-      message.info('当前规则列表为空');
+      message.info(t('ui_admin.rules_empty'));
       return;
     }
     const content = rules.join('\n');
-    void copyWithFeedback(content, `已成功复制全部 ${rules.length} 条规则至剪贴板`, '复制失败，请手动选择复制');
+    void copyWithFeedback(content, t('ui_admin.rules_copied', { v0: rules.length }), t('tokens.copy_failed'));
   };
 
   // 单项删除
@@ -588,7 +587,7 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
     const next = rules.filter((r) => r !== raw);
     setRules(next);
     setSelectedRowKeys(selectedRowKeys.filter((k) => !String(k).endsWith(`-${raw}`)));
-    message.success('已删除');
+    message.success(t('ui_admin.rules_removed'));
   };
 
   // 批量删除选中的项
@@ -600,27 +599,27 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
     const next = rules.filter((r) => !selectedRaws.has(r));
     setRules(next);
     setSelectedRowKeys([]);
-    message.success(`已成功删除选中的 ${selectedRaws.size} 条规则`);
+    message.success(t('ui_admin.rules_selected_removed', { v0: selectedRaws.size }));
   };
 
   // 清空全部
   const handleClearAll = () => {
     setRules([]);
     setSelectedRowKeys([]);
-    message.success('已清空全部规则');
+    message.success(t('ui_admin.rules_cleared'));
   };
 
   // 保存行内编辑
   const handleSaveEdit = (oldRaw: string) => {
     const rawVal = editingText.trim();
     if (!rawVal) {
-      message.error('IP 或网段内容不能为空');
+      message.error(t('ui_admin.ip_required'));
       return;
     }
     const val = canonicalizeIpOrCidr(rawVal);
     const testItem = parseIpRule(val, 0);
     if (!testItem.isValid) {
-      message.error('格式不符合 IPv4/IPv6 或 CIDR 规范');
+      message.error(t('ui_admin.ip_format'));
       return;
     }
     const idx = rules.indexOf(oldRaw);
@@ -630,15 +629,15 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
       if (selfCovering) {
         message.error(
           selfCovering === val
-            ? '目标规则已存在，请勿重复'
-            : `已被当前列表中的「${selfCovering}」包含覆盖`
+            ? t('ui_admin.rules_duplicate')
+            : t('ui_admin.ip_covered', { v0: selfCovering })
         );
         return;
       }
       const oppositeExact = findExactIpRule(val, oppositeList);
       if (oppositeExact) {
         message.error(
-          `黑白名单同级互斥：与${oppositeTitle}中的「${oppositeExact}」表示完全相同的 IP 或网段，不能同时出现`
+          t('ui_admin.ip_same_range', { v0: oppositeTitle, v1: oppositeExact })
         );
         return;
       }
@@ -658,14 +657,14 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
       setRules(next);
       setEditingId(null);
       setEditingText('');
-      message.success('已更新规则');
+      message.success(t('ui_admin.rules_updated'));
     }
   };
 
   // 批量解析导入
   const handleConfirmImport = () => {
     if (!importText.trim()) {
-      message.warning('请输入要导入的内容');
+      message.warning(t('ui_admin.rules_import_required'));
       return;
     }
     // 支持按换行、分号、逗号、空格分割
@@ -675,7 +674,7 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
       .filter(Boolean);
 
     if (lines.length === 0) {
-      message.warning('未识别到有效条目');
+      message.warning(t('ui_admin.rules_none_valid'));
       return;
     }
 
@@ -711,24 +710,24 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
 
     if (added === 0 && (invalidCount > 0 || overlapSelfCount > 0 || conflictOppositeCount > 0)) {
       const reasons: string[] = [];
-      if (conflictOppositeCount > 0) reasons.push(`${conflictOppositeCount} 条与${oppositeTitle}同级互斥冲突`);
-      if (overlapSelfCount > 0) reasons.push(`${overlapSelfCount} 条重复或已被现有网段覆盖`);
-      if (invalidCount > 0) reasons.push(`${invalidCount} 条格式无效`);
-      message.error(`未能导入有效规则：${reasons.join('，')}`);
+      if (conflictOppositeCount > 0) reasons.push(t('ui_admin.ip_conflicts', { v0: conflictOppositeCount, v1: oppositeTitle }));
+      if (overlapSelfCount > 0) reasons.push(t('ui_admin.ip_duplicates', { v0: overlapSelfCount }));
+      if (invalidCount > 0) reasons.push(t('ui_admin.ip_invalid', { v0: invalidCount }));
+      message.error(t('ui_admin.ip_none_added', { v0: reasons.join(' · ') }));
       return;
     }
 
     setRules(baseList);
     const skipParts: string[] = [];
-    if (conflictOppositeCount > 0) skipParts.push(`${conflictOppositeCount} 条与${oppositeTitle}同级互斥已跳过`);
-    if (overlapSelfCount > 0) skipParts.push(`${overlapSelfCount} 条重复/已被覆盖项已去重`);
-    if (invalidCount > 0) skipParts.push(`${invalidCount} 条格式无效已忽略`);
-    const suffix = skipParts.length > 0 ? `（${skipParts.join('，')}）` : '';
+    if (conflictOppositeCount > 0) skipParts.push(t('ui_admin.ip_skipped', { v0: conflictOppositeCount, v1: oppositeTitle }));
+    if (overlapSelfCount > 0) skipParts.push(t('ui_admin.ip_deduplicated', { v0: overlapSelfCount }));
+    if (invalidCount > 0) skipParts.push(t('ui_admin.ip_skipped_invalid', { v0: invalidCount }));
+    const suffix = skipParts.length > 0 ? `(${skipParts.join(' · ')})` : '';
 
     if (importMode === 'overwrite') {
-      message.success(`已覆盖导入 ${added} 条规则${suffix}`);
+      message.success(t('ui_admin.rules_replaced', { v0: added, v1: suffix }));
     } else {
-      message.success(`批量追加完成：新增 ${added} 条规则${suffix}`);
+      message.success(t('ui_admin.ip_appended', { v0: added, v1: suffix }));
     }
 
     setImportModalOpen(false);
@@ -743,23 +742,17 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
       const val = canonicalizeIpOrCidr(rawVal);
       const testItem = parseIpRule(val, 0);
       if (!testItem.isValid) {
-        setSingleInputError('格式不符合 IPv4/IPv6 或 CIDR 规范');
+        setSingleInputError({ key: 'ui_admin.ip_format' });
         return null;
       }
       const selfCovering = findCoveringIpRule(val, rules);
       if (selfCovering) {
-        setSingleInputError(
-          selfCovering === val
-            ? '该条规则已存在，请勿重复添加'
-            : `已被当前列表中的「${selfCovering}」包含覆盖`
-        );
+        setSingleInputError(selfCovering === val ? { key: 'ui_admin.rules_duplicate' } : { key: 'ui_admin.ip_covered', range: selfCovering });
         return null;
       }
       const oppositeExact = findExactIpRule(val, oppositeList);
       if (oppositeExact) {
-        setSingleInputError(
-          `黑白名单同级互斥：与${oppositeTitle}中的「${oppositeExact}」表示完全相同的 IP 或网段，不能同时出现`
-        );
+        setSingleInputError({ key: 'ui_admin.ip_same_range', range: oppositeExact });
         return null;
       }
       const candRange = parseIpRange(val)!;
@@ -819,19 +812,19 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
   // 渲染类型 Tag
   const renderTypeTag = (itemType: IpRuleType, isValid: boolean) => {
     if (!isValid || itemType === 'invalid') {
-      return <Tag color="error">格式异常</Tag>;
+      return <Tag color="error">{t('ui_admin.rules_invalid')}</Tag>;
     }
     switch (itemType) {
       case 'ipv4':
-        return <Tag color="processing">IPv4 单地址</Tag>;
+        return <Tag color="processing">{t('ui_admin.ip_v4')}</Tag>;
       case 'ipv4_cidr':
         return <Tag color="cyan">IPv4 CIDR</Tag>;
       case 'ipv6':
-        return <Tag color="purple">IPv6 单地址</Tag>;
+        return <Tag color="purple">{t('ui_admin.ip_v6')}</Tag>;
       case 'ipv6_cidr':
         return <Tag color="magenta">IPv6 CIDR</Tag>;
       default:
-        return <Tag>未知</Tag>;
+        return <Tag>{t('assets.unknown')}</Tag>;
     }
   };
 
@@ -850,7 +843,7 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
       ),
     },
     {
-      title: 'IP / CIDR 网段',
+      title: t('ui_admin.ip_range'),
       dataIndex: 'raw',
       key: 'raw',
       render: (raw: string, record: IpRuleItem) => {
@@ -859,22 +852,25 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
             <Space size={4}>
               <Input
                 size="small"
+                aria-label={t('ui_admin.rules_edit')}
                 value={editingText}
                 onChange={(e) => setEditingText(e.target.value)}
                 onPressEnter={() => handleSaveEdit(raw)}
                 style={{ width: 220 }}
                 autoFocus
               />
-              <Tooltip title="保存修改">
+              <Tooltip title={t('ui_admin.rules_save_changes')}>
                 <Button
+                  aria-label={t('ui_admin.rules_save_changes')}
                   size="small"
                   type="text"
                   icon={<CheckOutlined style={{ color: token.colorSuccess }} />}
                   onClick={() => handleSaveEdit(raw)}
                 />
               </Tooltip>
-              <Tooltip title="取消">
+              <Tooltip title={t('common.cancel')}>
                 <Button
+                  aria-label={t('common.cancel')}
                   size="small"
                   type="text"
                   icon={<CloseOutlined />}
@@ -898,14 +894,14 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
       },
     },
     {
-      title: '规则类型',
+      title: t('ui_admin.rules_rule_type'),
       dataIndex: 'type',
       key: 'type',
       width: 130,
       render: (_: any, record: IpRuleItem) => renderTypeTag(record.type, record.isValid),
     },
     {
-      title: '预估作用范围',
+      title: t('ui_admin.ip_scope'),
       dataIndex: 'scopeDesc',
       key: 'scopeDesc',
       width: 180,
@@ -918,14 +914,15 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
     ...(mode === 'edit'
       ? [
           {
-            title: '操作',
+            title: t('common.actions'),
             key: 'action',
             width: 100,
             align: 'center' as const,
             render: (_: any, record: IpRuleItem) => (
               <Space size={4}>
-                <Tooltip title="编辑此条">
+                <Tooltip title={t('ui_admin.rules_edit')}>
                   <Button
+                    aria-label={t('ui_admin.rules_edit')}
                     type="text"
                     size="small"
                     icon={<EditOutlined />}
@@ -935,15 +932,15 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
                     }}
                   />
                 </Tooltip>
-                <Tooltip title="删除">
+                <Tooltip title={t('common.delete')}>
                   <Popconfirm
-                    title="确定移除该规则？"
-                    okText="删除"
-                    cancelText="取消"
+                    title={t('ui_admin.rules_remove')}
+                    okText={t('common.delete')}
+                    cancelText={t('common.cancel')}
                     okButtonProps={{ danger: true }}
                     onConfirm={() => handleDeleteRow(record.raw)}
                   >
-                    <Button type="text" size="small" danger icon={<DeleteOutlined />} />
+                    <Button aria-label={t('common.delete')} type="text" size="small" danger icon={<DeleteOutlined />} />
                   </Popconfirm>
                 </Tooltip>
               </Space>
@@ -956,6 +953,7 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
   return (
     <>
       <Modal
+        className="admin-dialog admin-rules"
         open={open}
         title={
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, paddingBottom: 4 }}>
@@ -967,12 +965,12 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
             />
             <div>
               <div style={{ fontSize: 16, fontWeight: 600 }}>
-                {mode === 'view' ? `查看明细：${titlePrefix}` : `配置 ${titlePrefix} 规则`}
+                {mode === 'view' ? t('ui_admin.ip_view', { v0: titlePrefix }) : t('ui_admin.ip_edit', { v0: titlePrefix })}
               </div>
               <Text type="secondary" style={{ fontSize: 12, fontWeight: 'normal' }}>
                 {isBlacklist
-                  ? '拦截名单内的 IP 访问登录、注册与找回密码等高危接口。支持单个 IP 与 CIDR 网段；黑白名单重叠时按最长前缀精确匹配（LPM）优先生效。'
-                  : '白名单内的 IP 免受注册频次限制；与黑名单构成子网包含关系时按最长前缀精确匹配（LPM）决定放行或拦截。'}
+                  ? t('ui_admin.ip_deny_help')
+                  : t('ui_admin.ip_allow_help')}
               </Text>
             </div>
           </div>
@@ -987,41 +985,41 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
           },
         }}
         footer={
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', flexWrap: 'wrap', gap: 8 }}>
             <div>
               <Text type="secondary" style={{ fontSize: 12 }}>
-                共 <Text strong>{rules.length}</Text> 条规则
+                {t('ui_admin.rules_total', { v0: rules.length })}
                 {stats.invalidCount > 0 && (
                   <Text type="danger" style={{ marginLeft: 8 }}>
-                    ({stats.invalidCount} 条格式异常)
+                    {t('ui_admin.rules_invalid_count', { v0: stats.invalidCount })}
                   </Text>
                 )}
               </Text>
             </div>
-            <Space>
+            <Space wrap>
               {mode === 'view' ? (
                 <>
                   <Button icon={<CopyOutlined />} onClick={handleCopyAll}>
-                    复制全部
+                    {t('ui_admin.rules_copy_all')}
                   </Button>
                   {onSwitchToEdit && (
                     <Button type="primary" icon={<EditOutlined />} onClick={onSwitchToEdit}>
-                      切换到配置编辑
+                      {t('ui_admin.rules_switch_edit')}
                     </Button>
                   )}
-                  <Button onClick={onClose}>关闭</Button>
+                  <Button onClick={onClose}>{t('common.close')}</Button>
                 </>
               ) : (
                 <>
                   <Button onClick={onClose} disabled={saving}>
-                    取消
+                    {t('common.cancel')}
                   </Button>
                   <Button
                     loading={savingMode === 'keep'}
                     disabled={saving}
                     onClick={() => handlePersistSave(false)}
                   >
-                    保存更新
+                    {t('ui_admin.rules_save')}
                   </Button>
                   <Button
                     type="primary"
@@ -1029,7 +1027,7 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
                     disabled={saving}
                     onClick={() => handlePersistSave(true)}
                   >
-                    保存更新关闭
+                    {t('ui_admin.rules_save_close')}
                   </Button>
                 </>
               )}
@@ -1048,10 +1046,11 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
                 borderRadius: 8,
               }}
             >
-              <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+              <div className="admin-rule-input">
                 <div style={{ flex: 1 }}>
                   <Input
-                    placeholder="输入单个 IP 或 CIDR 网段，例如：192.168.1.100 或 10.0.0.0/8，按回车快速添加"
+                    aria-label={t('ui_admin.ip_placeholder')}
+                    placeholder={t('ui_admin.ip_placeholder')}
                     value={singleInput}
                     status={singleInputError ? 'error' : ''}
                     onChange={(e) => {
@@ -1064,13 +1063,13 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
                   {singleInputError && (
                     <div style={{ marginTop: 4 }}>
                       <Text type="danger" style={{ fontSize: 12 }}>
-                        {singleInputError}
+                        {t(singleInputError.key, { v0: singleInputError.key === 'ui_admin.ip_same_range' ? oppositeTitle : singleInputError.range, v1: singleInputError.range })}
                       </Text>
                     </div>
                   )}
                 </div>
                 <Button type="primary" icon={<PlusOutlined />} onClick={handleAddSingle}>
-                  添加规则
+                  {t('ui_admin.rules_add')}
                 </Button>
               </div>
             </div>
@@ -1089,7 +1088,8 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
             {/* 左侧搜索与分类过滤 */}
             <Space size="middle" wrap>
               <Input
-                placeholder="快速搜索 IP / 网段..."
+                aria-label={t('ui_admin.ip_search')}
+                    placeholder={t('ui_admin.ip_search')}
                 prefix={<SearchOutlined style={{ color: token.colorTextSecondary }} />}
                 value={searchText}
                 onChange={(e) => setSearchText(e.target.value)}
@@ -1103,12 +1103,12 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
                 optionType="button"
                 buttonStyle="solid"
               >
-                <Radio.Button value="all">全部 ({stats.total})</Radio.Button>
-                <Radio.Button value="ipv4">单 IP ({stats.ipv4Count})</Radio.Button>
-                <Radio.Button value="ipv4_cidr">CIDR 网段 ({stats.cidrCount})</Radio.Button>
+                <Radio.Button value="all">{t('common.all')} ({stats.total})</Radio.Button>
+                <Radio.Button value="ipv4">{t('ui_admin.ip_single')} ({stats.ipv4Count})</Radio.Button>
+                <Radio.Button value="ipv4_cidr">{t('ui_admin.ip_cidr')} ({stats.cidrCount})</Radio.Button>
                 {stats.ipv6Count > 0 && <Radio.Button value="ipv6">IPv6 ({stats.ipv6Count})</Radio.Button>}
                 {stats.invalidCount > 0 && (
-                  <Radio.Button value="invalid">异常 ({stats.invalidCount})</Radio.Button>
+                  <Radio.Button value="invalid">{t('ui_admin.rules_invalid')} ({stats.invalidCount})</Radio.Button>
                 )}
               </Radio.Group>
             </Space>
@@ -1117,14 +1117,14 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
             <Space size="small" wrap>
               {selectedRowKeys.length > 0 && mode === 'edit' && (
                 <Popconfirm
-                  title={`确认批量删除选中的 ${selectedRowKeys.length} 条规则？`}
+                  title={t('ui_admin.rules_delete_selected', { v0: selectedRowKeys.length })}
                   onConfirm={handleBatchDelete}
-                  okText="删除"
-                  cancelText="取消"
+                  okText={t('common.delete')}
+                  cancelText={t('common.cancel')}
                   okButtonProps={{ danger: true }}
                 >
                   <Button danger size="small" icon={<DeleteOutlined />}>
-                    批量删除 ({selectedRowKeys.length})
+                    {t('ui_admin.rules_bulk_delete', { v0: selectedRowKeys.length })}
                   </Button>
                 </Popconfirm>
               )}
@@ -1136,25 +1136,25 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
                     icon={<ImportOutlined />}
                     onClick={() => setImportModalOpen(true)}
                   >
-                    批量导入
+                    {t('ui_admin.rules_bulk_import')}
                   </Button>
                   {!isBlacklist && (
-                    <Tooltip title="一键将 10.0.0.0/24、192.168.1.0/24、172.16.0.0/24、127.0.0.0/24 追加至当前白名单">
+                    <Tooltip title={t('ui_admin.ip_recommended_help')}>
                       <Button size="small" icon={<ReloadOutlined />} onClick={handleApplyDefaultWhitelist}>
-                        填入推荐内网段
+                        {t('ui_admin.ip_recommended')}
                       </Button>
                     </Tooltip>
                   )}
                   {rules.length > 0 && (
                     <Popconfirm
-                      title="确定要清空全部规则？此操作不可逆！"
+                      title={t('ui_admin.rules_clear_question')}
                       onConfirm={handleClearAll}
-                      okText="确认清空"
-                      cancelText="取消"
+                      okText={t('ui_admin.rules_clear_confirm')}
+                      cancelText={t('common.cancel')}
                       okButtonProps={{ danger: true }}
                     >
                       <Button size="small" danger icon={<ClearOutlined />}>
-                        清空
+                        {t('common.clear')}
                       </Button>
                     </Popconfirm>
                   )}
@@ -1162,7 +1162,7 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
               )}
 
               <Button size="small" icon={<CopyOutlined />} onClick={handleCopyAll}>
-                一键复制全部
+                {t('ui_admin.rules_copy_all')}
               </Button>
             </Space>
           </div>
@@ -1172,6 +1172,7 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
             size="small"
             rowKey="id"
             columns={columns}
+            scroll={{ x: 760 }}
             dataSource={filteredItems}
             rowSelection={
               mode === 'edit'
@@ -1187,7 +1188,7 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
               pageSizeOptions: ['10', '20', '50', '100', '200'],
               showSizeChanger: true,
               showQuickJumper: true,
-              showTotal: (total) => `共 ${total} 条规则`,
+              showTotal: (total) => t('ui_admin.rules_total', { v0: total }),
               onChange: (page, size) => {
                 setCurrentPage(page);
                 setPageSize(size);
@@ -1199,9 +1200,9 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
                   image={Empty.PRESENTED_IMAGE_SIMPLE}
                   description={
                     searchText ? (
-                      <span>未匹配到符合 "{searchText}" 的规则</span>
+                      <span>{t('ui_admin.rules_no_match', { v0: searchText })}</span>
                     ) : (
-                      <span>暂未配置任何规则</span>
+                      <span>{t('ui_admin.ip_empty')}</span>
                     )
                   }
                 />
@@ -1213,11 +1214,12 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
 
       {/* 批量导入子对话框 */}
       <Modal
+        className="admin-dialog admin-rules"
         open={importModalOpen}
         title={
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <ImportOutlined style={{ color: token.colorPrimary }} />
-            <span>批量导入 IP / CIDR 网段规则</span>
+            <span>{t('ui_admin.ip_import')}</span>
           </div>
         }
         width={620}
@@ -1226,35 +1228,35 @@ export const SecurityIpModal: React.FC<SecurityIpModalProps> = ({
           setImportText('');
         }}
         onOk={handleConfirmImport}
-        okText="确认导入"
-        cancelText="取消"
+        okText={t('ui_admin.rules_import')}
+        cancelText={t('common.cancel')}
       >
         <Space orientation="vertical" size="small" style={{ width: '100%' }}>
           <Alert
             type="info"
             showIcon
-            message="支持海量数据一次性粘贴。支持每行一条，亦支持英文逗号、中文逗号、分号或空格分隔。"
+            message={t('ui_admin.rules_separators')}
           />
           <div style={{ margin: '8px 0 4px' }}>
-            <Text strong>导入方式：</Text>
+            <Text strong>{t('ui_admin.rules_method')}</Text>
             <Radio.Group
               style={{ marginLeft: 10 }}
               value={importMode}
               onChange={(e) => setImportMode(e.target.value)}
             >
-              <Radio value="append">追加到现有列表 (自动去重)</Radio>
-              <Radio value="overwrite">覆盖当前列表</Radio>
+              <Radio value="append">{t('ui_admin.rules_append')}</Radio>
+              <Radio value="overwrite">{t('ui_admin.rules_replace')}</Radio>
             </Radio.Group>
           </div>
           <TextArea
             rows={10}
-            placeholder={`示例：\n192.168.1.100\n10.0.0.0/8\n172.16.0.0/16\n2001:db8::/32`}
+            placeholder={`${t('ui_admin.rules_example')}\n192.168.1.100\n10.0.0.0/8\n172.16.0.0/16\n2001:db8::/32`}
             value={importText}
             onChange={(e) => setImportText(e.target.value)}
             style={{ fontFamily: 'monospace', fontSize: 13 }}
           />
           <Paragraph type="secondary" style={{ fontSize: 12, margin: 0 }}>
-            粘贴后系统将自动剔除空行并校验格式，异常或重复条目将给出友好统计。
+            {t('ui_admin.ip_import_help')}
           </Paragraph>
         </Space>
       </Modal>

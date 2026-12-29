@@ -1,13 +1,13 @@
 import React, { useState, useEffect } from 'react';
-import { Modal, Table, Button, Space, Form, Input, InputNumber, Switch, message, Popconfirm, Tag, Select } from 'antd';
+import { Modal, Table, Grid, Spin, Empty, Button, Space, Form, Input, InputNumber, Switch, message, Popconfirm, Tag, Select } from 'antd';
 import { PlusOutlined, EditOutlined, DeleteOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import request from '../../utils/request';
-import { type ModelProvider, type ModelType } from '../../types';
+import './classificationManager.css';
 import IconPicker from '../IconPicker';
 import SmartSvgIcon from '../SmartSvgIcon';
-import { Image as ImageIcon, Video, AudioLines, MessageSquare, Cuboid, ListOrdered, Sparkles } from 'lucide-react';
-import { localizeClassificationName, localizeFeatureTag } from '../../utils/language';
+import { Image as ImageIcon, Video, AudioLines, Type, Cuboid, ListOrdered, Sparkles } from 'lucide-react';
+import { isTextModelType, localizeClassificationName, localizeFeatureTag } from '../../utils/language';
 
 interface ClassificationItem {
   id: number;
@@ -36,7 +36,8 @@ const ClassificationManager: React.FC<ClassificationManagerProps> = ({
   onUpdate,
 }) => {
   const { t, i18n } = useTranslation();
-  const isEn = i18n.language === 'en';
+  const compact = !(Grid.useBreakpoint().md ?? window.innerWidth >= 768);
+  const [saving, setSaving] = useState(false);
   const [items, setItems] = useState<ClassificationItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [updatingIds, setUpdatingIds] = useState<Set<number>>(new Set());
@@ -62,7 +63,7 @@ const ClassificationManager: React.FC<ClassificationManagerProps> = ({
     if (visible) {
       fetchItems();
     }
-  }, [visible]);
+  }, [visible, type]);
 
   const handleToggleActive = async (record: ClassificationItem, checked: boolean) => {
     setUpdatingIds(prev => new Set(prev).add(record.id));
@@ -129,6 +130,8 @@ const ClassificationManager: React.FC<ClassificationManagerProps> = ({
   };
 
   const handleSave = async (values: any) => {
+    if (saving) return;
+    setSaving(true);
     try {
       const { default_features_list, ...rest } = values;
       const payload: Record<string, any> = {
@@ -153,6 +156,8 @@ const ClassificationManager: React.FC<ClassificationManagerProps> = ({
       onUpdate();
     } catch (e) {
       console.error(e);
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -162,84 +167,54 @@ const ClassificationManager: React.FC<ClassificationManagerProps> = ({
     if (lowerName.includes('图片') || lowerName.includes('image')) return <ImageIcon size={18} />;
     if (lowerName.includes('视频') || lowerName.includes('video')) return <Video size={18} />;
     if (lowerName.includes('音频') || lowerName.includes('audio')) return <AudioLines size={18} />;
-    if (lowerName.includes('聊天') || lowerName.includes('chat') || lowerName.includes('text')) return <MessageSquare size={18} />;
+    if (isTextModelType(lowerName)) return <Type size={18} />;
     if (lowerName.includes('embedding') || lowerName.includes('向量')) return <Cuboid size={18} />;
     if (lowerName.includes('rerank') || lowerName.includes('排序')) return <ListOrdered size={18} />;
     return null;
   };
 
+  const nameOf = (item: ClassificationItem) => localizeClassificationName(item, i18n.language, t);
+  const itemIcon = (item: ClassificationItem) => (
+    (type === 'type' && renderSystemIcon(item.name_en || item.name)) ||
+    (item.logo && <SmartSvgIcon src={`/assets/icons/lobe/${item.logo}.svg`} alt="" style={{ width: 22, height: 22 }} />)
+    || <span aria-hidden="true">—</span>
+  );
+  const toggle = (item: ClassificationItem) => (
+    <Switch
+      aria-label={t('common.status') + ' · ' + nameOf(item)}
+      checked={Boolean(item.is_active)}
+      loading={updatingIds.has(item.id)}
+      onChange={checked => handleToggleActive(item, checked)}
+      size={compact ? 'default' : 'small'}
+    />
+  );
+  const actions = (item: ClassificationItem) => (
+    <Space size={4}>
+      <Button
+        type="text" icon={<EditOutlined />} onClick={() => handleEdit(item)}
+        aria-label={t('common.edit') + ' · ' + nameOf(item)}
+        disabled={updatingIds.has(item.id)}
+      />
+      {item.is_system !== 1 && (
+        <Popconfirm title={t('common.confirm_delete')} onConfirm={() => handleDelete(item.id)}>
+          <Button
+            type="text" danger icon={<DeleteOutlined />}
+            aria-label={t('common.delete') + ' · ' + nameOf(item)}
+            disabled={updatingIds.has(item.id)}
+          />
+        </Popconfirm>
+      )}
+    </Space>
+  );
   const columns = [
     {
-      title: 'Logo',
-      dataIndex: 'logo',
-      key: 'logo',
-      width: 50,
-      render: (logo: string, record: ClassificationItem) => {
-        const sysIcon = renderSystemIcon(record.name_en || record.name);
-        if (sysIcon) {
-          return <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: 22, height: 22, opacity: 0.85 }}>{sysIcon}</div>;
-        }
-        return logo ? (
-          <SmartSvgIcon src={`/assets/icons/lobe/${logo}.svg`} alt="" style={{ width: 22, height: 22, objectFit: 'contain' }} onError={e => { (e.target as HTMLImageElement).style.display = 'none'; }} />
-        ) : <span style={{ color: 'rgba(255,255,255,0.15)' }}>—</span>;
-      },
+      title: t('common.name'), key: 'name',
+      render: (_: unknown, item: ClassificationItem) => <Space>{itemIcon(item)}{nameOf(item)}</Space>,
     },
-    {
-      title: t('common.name'),
-      dataIndex: 'name',
-      key: 'name',
-      render: (_: any, record: ClassificationItem) => localizeClassificationName(record, i18n.language, t),
-    },
-    {
-      title: t('models.model_count', '模型数量'),
-      dataIndex: 'model_count',
-      key: 'model_count',
-      width: 100,
-      render: (count: number) => (
-        <Tag color={(count && count > 0) ? 'blue' : 'default'} style={{ borderRadius: 10 }}>
-          {count ?? 0}
-        </Tag>
-      ),
-    },
-    {
-      title: t('models.sort_order'),
-      dataIndex: 'sort_order',
-      key: 'sort_order',
-      width: 100,
-    },
-    {
-      title: t('common.status'),
-      dataIndex: 'is_active',
-      key: 'is_active',
-      render: (active: boolean, record: ClassificationItem) => (
-        <Switch 
-          checked={Boolean(active)} 
-          loading={updatingIds.has(record.id)}
-          onChange={(checked) => handleToggleActive(record, checked)}
-          size="small"
-        />
-      ),
-      width: 100,
-    },
-    {
-      title: t('common.actions'),
-      key: 'actions',
-      render: (_: any, record: ClassificationItem) => {
-        return (
-          <Space>
-            <Button icon={<EditOutlined />} onClick={() => handleEdit(record)} size="small" />
-            <Popconfirm 
-              title={t('common.confirm_delete')} 
-              onConfirm={() => handleDelete(record.id)}
-              disabled={record.is_system === 1}
-            >
-              <Button icon={<DeleteOutlined />} danger size="small" disabled={record.is_system === 1} />
-            </Popconfirm>
-          </Space>
-        );
-      },
-      width: 120,
-    },
+    { title: t('models.model_count'), dataIndex: 'model_count', render: (count?: number) => count ?? 0 },
+    { title: t('models.sort_order'), dataIndex: 'sort_order' },
+    { title: t('common.status'), key: 'status', render: (_: unknown, item: ClassificationItem) => toggle(item) },
+    { title: t('common.actions'), key: 'actions', width: 94, render: (_: unknown, item: ClassificationItem) => actions(item) },
   ];
 
   return (
@@ -258,33 +233,50 @@ const ClassificationManager: React.FC<ClassificationManagerProps> = ({
             {t('common.add')}
           </Button>
         </div>
-        <Table
-          dataSource={items}
-          columns={columns}
-          rowKey="id"
-          loading={loading}
-          pagination={false}
-          size="small"
-        />
+        {compact ? (
+          <Spin spinning={loading}>
+            <ul className="classification-rows">
+              {items.map(item => (
+                <li key={item.id}>
+                  {itemIcon(item)}
+                  <div>
+                    <strong>{nameOf(item)}</strong>
+                    <small>
+                      <span>{t('models.model_count')} {item.model_count ?? 0}</span>
+                      <span>{t('models.sort_order')} {item.sort_order}</span>
+                    </small>
+                  </div>
+                  {toggle(item)}
+                  {actions(item)}
+                </li>
+              ))}
+            </ul>
+            {!loading && !items.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} />}
+          </Spin>
+        ) : (
+          <Table dataSource={items} columns={columns} rowKey="id" loading={loading} pagination={false} size="small" />
+        )}
       </Modal>
 
       <Modal
         title={editingItem ? t('common.edit') : t('common.add')}
         open={isEditModalVisible}
-        onCancel={() => setIsEditModalVisible(false)}
+        confirmLoading={saving}
+        onCancel={() => { if (!saving) setIsEditModalVisible(false); }}
         onOk={() => form.submit()}
       >
         <Form form={form} layout="vertical" onFinish={handleSave} initialValues={{ sort_order: 0, is_active: true }}>
           <Form.Item name="name" label={t('common.name')} rules={[{ required: true }]}>
-            <Input placeholder="例如：OpenAI" disabled={editingItem?.is_system === 1} />
+            <Input placeholder="OpenAI" disabled={editingItem?.is_system === 1} />
           </Form.Item>
           <Form.Item name="name_en" label={t('common.name_en', '英文名称')}>
-            <Input placeholder="e.g. OpenAI" />
+            <Input placeholder="OpenAI" />
           </Form.Item>
-          <Form.Item name="logo" label={t('models.logo_icon', 'Logo 图标')}>
+          <Form.Item
+            name="logo" label={t('models.logo_icon', 'Logo 图标')}
+            getValueFromEvent={icon => icon?.name ?? ''}
+          >
             <IconPicker
-              value={form.getFieldValue('logo')}
-              onChange={(icon) => form.setFieldsValue({ logo: icon?.name || undefined })}
               placeholder={
                 type === 'provider'
                   ? t('models.select_provider_icon', '选择服务商图标')

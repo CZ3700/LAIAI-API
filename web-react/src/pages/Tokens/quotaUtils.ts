@@ -11,7 +11,7 @@ export function hasPeriodicLimits(token: Pick<ApiToken, 'daily_quota_limit' | 'w
   return token.daily_quota_limit >= 0 || token.weekly_quota_limit >= 0 || token.monthly_quota_limit >= 0;
 }
 
-/** 优先用后端按用户 timedisplay 填充的当期已用；缺省时按传入时区本地推算 */
+/** 优先采用后端按站点时区计算的当期已用，缺省时按同一时区推算。 */
 export function getPeriodicUsed(token: ApiToken, tz = 'Asia/Shanghai') {
   const keys = getLocalPeriodKeys(tz);
   return {

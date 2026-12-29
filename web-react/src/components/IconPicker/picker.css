@@ -1,0 +1,42 @@
+.icon-field, .icon-field button, .icon-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.icon-field button, .icon-choice {
+  min-height: 40px;
+  padding: 6px 10px;
+  background: var(--ui-panel);
+  color: var(--ui-ink);
+  border: 1px solid var(--ui-line);
+  border-radius: 6px;
+  cursor: pointer;
+  font: inherit;
+}
+.icon-field > button:first-child { flex: 1; }
+.icon-field button:disabled { opacity: .55; cursor: default; }
+.icon-field button span, .icon-choice span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.icon-field img, .icon-choice img { object-fit: contain; flex-shrink: 0; }
+.icon-picker { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; margin-top: 20px; }
+.icon-picker h4 { color: var(--ui-muted); font-size: 13px; margin: 0 0 8px; }
+.icon-picker section { border-bottom: 1px solid var(--ui-line); padding-bottom: 16px; }
+.icon-pending { min-height: 200px; display: grid; place-content: center; }
+.icon-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(87px,100%), 1fr)); gap: 6px; }
+.icon-choice { flex-direction: column; justify-content: center; padding: 10px 5px; font-size: 12px; }
+.icon-choice[aria-pressed="true"], .icon-choice:hover, .icon-field button:enabled:hover {
+  background: var(--ui-tint);
+  border-color: var(--ui-accent);
+  color: var(--ui-accent);
+}
+.icon-choice:focus-visible, .icon-field button:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
+.icon-picker .ant-pagination { justify-content: center; }
+@media (max-width: 575px) {
+  .icon-picker .icon-options { grid-template-columns: repeat(3, minmax(0,1fr)); }
+  .icon-picker .icon-choice span { white-space: normal; overflow-wrap: anywhere; }
+}

@@ -1,8 +1,13 @@
-import React, { useEffect, useState } from 'react';
+import './channelControls.css';
+import { activateWithKeyboard } from './channelLabels';
+import { preferences } from '../../utils/preferences';
+import React, { useEffect, useRef, useState } from 'react';
+import { parseProbeBody, probeJobs, runProbeQueue, type ProbeJob } from './probeQueue';
 import { useParams, useNavigate, useLocation, useSearchParams } from 'react-router-dom';
 import { Card, Table, Typography, Tag, Button, Space, message, Row, Col, Divider, Select, Tooltip, Modal, Input, Grid } from 'antd';
 import { SyncOutlined, ArrowLeftOutlined, CalculatorOutlined, SettingOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import { localizeClassificationName } from '../../utils/language';
 import request from '../../utils/request';
 import type { Channel } from '../../types';
 import { ChannelBillingSimulator } from './components/ChannelBillingSimulator';
@@ -27,6 +32,7 @@ interface TestResult {
   status: TestStatus;
   latency?: number;
   message?: string;
+  connectionError?: boolean;
   request_data?: any;
   response_data?: any;
   curl_command?: string;
@@ -74,54 +80,6 @@ interface TestResult {
     status: 'pass' | 'error' | 'warn' | 'normal';
   }>;
 }
-
-const SCENARIO_LABELS: Record<string, string> = {
-  default: '默认场景',
-  stream: '流式对话 (SSE)',
-  anthropic_messages: 'Anthropic 原生',
-  gemini_native: 'Gemini 原生',
-  openai_responses: 'Responses 协议',
-  image_i2i: '图生图',
-  video_720p: '文生视频 (720p)',
-  video_1080p: '文生视频 (1080p)',
-  video_i2v: '图生视频',
-  stt: '语音转录 (STT)',
-};
-
-const SCENARIOS_BY_CATEGORY: Record<string, { label: string; value: string }[]> = {
-  图片: [
-    { label: '文生图 (T2I)', value: 'default' },
-    { label: '图生图 (I2I/素材转换)', value: 'image_i2i' },
-  ],
-  视频: [
-    { label: '文生视频 (480p)', value: 'default' },
-    { label: '文生视频 (720p)', value: 'video_720p' },
-    { label: '文生视频 (1080p)', value: 'video_1080p' },
-    { label: '图生视频 (I2V/素材转换)', value: 'video_i2v' },
-  ],
-  封装: [
-    { label: '文生视频 (480p)', value: 'default' },
-    { label: '文生视频 (720p)', value: 'video_720p' },
-    { label: '文生视频 (1080p)', value: 'video_1080p' },
-    { label: '图生视频 (I2V/素材转换)', value: 'video_i2v' },
-  ],
-  音频: [
-    { label: '语音合成 (TTS)', value: 'default' },
-    { label: '语音转录 (STT)', value: 'stt' },
-  ],
-  向量: [{ label: '向量嵌入 (Embedding)', value: 'default' }],
-  排序: [{ label: '文本重排 (Rerank)', value: 'default' }],
-};
-
-const DEFAULT_CHAT_SCENARIOS = [
-  { label: '常规对话 (Chat)', value: 'default' },
-  { label: '流式对话 (SSE)', value: 'stream' },
-  { label: 'Anthropic 原生 (/v1/messages)', value: 'anthropic_messages' },
-  { label: 'Gemini 原生 (/v1beta)', value: 'gemini_native' },
-  { label: 'Responses 协议 (/v1/responses)', value: 'openai_responses' },
-];
-
-const getAvailableScenarios = (category: string = '聊天') => SCENARIOS_BY_CATEGORY[category] || DEFAULT_CHAT_SCENARIOS;
 
 const isImageToolModel = (gModel?: any, rawKey?: string) =>
   isVolcImageToolModel(gModel) ||
@@ -241,7 +199,58 @@ const getDefaultPayloadTemplate = (category: string, targetType?: string, modelI
 };
 
 const ChannelTest: React.FC = () => {
-    const { t } = useTranslation();
+    const { t, i18n } = useTranslation();
+    const { SCENARIO_LABELS, getAvailableScenarios } = React.useMemo(() => {
+        const SCENARIO_LABELS: Record<string, string> = {
+          default: t('ui_channels.scenario_default'),
+          stream: t('ui_channels.stream_chat'),
+          anthropic_messages: t('ui_channels.native_anthropic'),
+          gemini_native: t('ui_channels.native_gemini'),
+          openai_responses: t('ui_channels.responses_protocol'),
+          image_i2i: t('models.feature_tags.image_to_image'),
+          video_720p: t('ui_channels.text_to_video', { resolution: '720p' }),
+          video_1080p: t('ui_channels.text_to_video', { resolution: '1080p' }),
+          video_i2v: t('models.feature_tags.image_to_video'),
+          stt: t('ui_channels.transcription'),
+        };
+
+        const SCENARIOS_BY_CATEGORY: Record<string, { label: string; value: string }[]> = {
+          图片: [
+            { label: t('ui_channels.text_to_image'), value: 'default' },
+            { label: t('ui_channels.image_transform'), value: 'image_i2i' },
+          ],
+          视频: [
+            { label: t('ui_channels.text_to_video', { resolution: '480p' }), value: 'default' },
+            { label: t('ui_channels.text_to_video', { resolution: '720p' }), value: 'video_720p' },
+            { label: t('ui_channels.text_to_video', { resolution: '1080p' }), value: 'video_1080p' },
+            { label: t('ui_channels.video_transform'), value: 'video_i2v' },
+          ],
+          封装: [
+            { label: t('ui_channels.text_to_video', { resolution: '480p' }), value: 'default' },
+            { label: t('ui_channels.text_to_video', { resolution: '720p' }), value: 'video_720p' },
+            { label: t('ui_channels.text_to_video', { resolution: '1080p' }), value: 'video_1080p' },
+            { label: t('ui_channels.video_transform'), value: 'video_i2v' },
+          ],
+          音频: [
+            { label: t('ui_channels.speech'), value: 'default' },
+            { label: t('ui_channels.transcription'), value: 'stt' },
+          ],
+          向量: [{ label: t('ui_channels.embedding'), value: 'default' }],
+          排序: [{ label: t('ui_channels.rerank'), value: 'default' }],
+        };
+
+        const DEFAULT_CHAT_SCENARIOS = [
+          { label: t('ui_channels.standard_chat'), value: 'default' },
+          { label: t('ui_channels.stream_chat'), value: 'stream' },
+          { label: t('ui_channels.native_anthropic') + ' (/v1/messages)', value: 'anthropic_messages' },
+          { label: t('ui_channels.native_gemini') + ' (/v1beta)', value: 'gemini_native' },
+          { label: t('ui_channels.responses_protocol') + ' (/v1/responses)', value: 'openai_responses' },
+        ];
+
+        const getAvailableScenarios = (category: string = '聊天') => SCENARIOS_BY_CATEGORY[category] || DEFAULT_CHAT_SCENARIOS;
+        return { SCENARIO_LABELS, getAvailableScenarios };
+    }, [t]);
+    const categoryLabel = (name?: string) => localizeClassificationName({ name: name || 'chat' }, i18n.language, t);
     const screens = Grid.useBreakpoint();
     const isMobile = !screens.lg;
     const params = useParams<{ id: string }>();
@@ -249,7 +258,7 @@ const ChannelTest: React.FC = () => {
     const navigate = useNavigate();
     const location = useLocation();
     const [searchParams] = useSearchParams();
-    const adminPath = localStorage.getItem('laiai_admin_path') || 'admin';
+    const adminPath = preferences.getItem('laiai_admin_path') || 'admin';
     const fromEdit = searchParams.get('from') === 'edit' || (location.state as { from?: string } | null)?.from === 'edit';
     const origin = (location.state as { origin?: string } | null)?.origin;
     const [channel, setChannel] = useState<Channel | null>(null);
@@ -268,6 +277,7 @@ const ChannelTest: React.FC = () => {
     
     const [activeModelLog, setActiveModelLog] = useState<string | null>(null);
     const [batchTesting, setBatchTesting] = useState(false);
+    const currentRun = useRef<AbortController | null>(null);
 
     // 高可用子渠道列表相关状态
     const [subChannels, setSubChannels] = useState<Channel[]>([]);
@@ -279,6 +289,17 @@ const ChannelTest: React.FC = () => {
     const [simModel, setSimModel] = useState<string | undefined>(undefined);
 
     useEffect(() => {
+        let disposed = false;
+        setLoading(true);
+        setBatchTesting(false);
+        setChannel(null);
+        setSubChannels([]);
+        setSelectedTestModels([]);
+        setSelectedScenarios({});
+        setCustomPayloads({});
+        setEditingPayloadModel(null);
+        setSimulatorOpen(false);
+        setActiveModelLog(null);
         const fetchChannelData = async () => {
             try {
                 // Parallel fetch resources needed for UI mappings (including both listed & repository models)
@@ -289,7 +310,7 @@ const ChannelTest: React.FC = () => {
                     request.get('/channel-configs') as unknown as Promise<{ data: any[] }>,
                     request.get('/forward-rules') as unknown as Promise<any[]>
                 ]);
-                
+                if (disposed) return;
                 const modMap: Record<string, any> = {};
                 [...(libraryResp?.data || []), ...(modelsResp?.data || [])].forEach(m => { 
                     modMap[String(m.model_id)] = m; 
@@ -363,46 +384,42 @@ const ChannelTest: React.FC = () => {
                         setExpandedRowKeys(target.models);
                     }
                 } else {
-                    message.error('渠道并未找到，请检查！');
+                    message.error(t('ui_channels.channel_not_found'));
                     navigate(channelListPath(adminPath));
                 }
             } catch (e) {
-                console.error(e);
+                if (!disposed) console.error(e);
             } finally {
-                setLoading(false);
+                if (!disposed) setLoading(false);
             }
         };
-        fetchChannelData();
+        void fetchChannelData();
+        return () => {
+            disposed = true;
+            currentRun.current?.abort();
+            currentRun.current = null;
+        };
     }, [id, navigate, adminPath]);
 
-    const runSingleModelTest = async (channelId: number, model: string, ruleId?: number, autoFocus: boolean = true, statusKey?: string, subChannelId?: number) => {
-        const key = statusKey || model;
-        if (autoFocus) {
-            setActiveModelLog(key);
-        }
+    const activeMembers = subChannels.filter(sc => (sc.status ?? 1) === 1);
+    const canTest = !isHaMode || activeMembers.length > 0;
+    const runSingleModelTest = async (channelId: number, { key, model, subId }: ProbeJob, signal: AbortSignal) => {
         setTestStatuses(prev => ({ ...prev, [key]: { status: 'testing', timestamp: new Date().toISOString() } }));
         try {
             const gModel = globalModels[String(model)];
             const actualModelId = gModel ? gModel.model_id : model;
             const scenario = selectedScenarios[model];
             const customStr = customPayloads[model];
-            let custom_body: any = undefined;
-            if (customStr && customStr.trim()) {
-                try {
-                    custom_body = JSON.parse(customStr);
-                } catch {
-                    message.warning('自定义请求体非合法 JSON，已按默认场景发送');
-                }
-            }
-
-            const payload: any = { 
-                model: actualModelId, 
-                forward_rule_id: ruleId,
+            const payload = {
+                model: actualModelId,
+                forward_rule_id: selectedRules[model],
                 scenario: scenario && scenario !== 'default' ? scenario : undefined,
-                custom_body: custom_body,
+                custom_body: customStr?.trim() ? parseProbeBody(customStr) : undefined,
+                sub_channel_id: subId,
             };
-            if (subChannelId) payload.sub_channel_id = subChannelId;
-            const resp = await (request.post(`/channels/${channelId}/test`, payload, { timeout: 360000 }) as unknown as Promise<{ 
+            const resp = await (request.post(`/channels/${channelId}/test`, payload, {
+                timeout: 360000, handleErrorInline: true, signal,
+            }) as unknown as Promise<{
                 success: boolean; 
                 err_msg?: string; 
                 latency?: number; 
@@ -425,105 +442,50 @@ const ChannelTest: React.FC = () => {
                 usage?: any;
                 trace_steps?: any[];
             }>);
-            if (resp.success) {
-                setTestStatuses(prev => ({ 
-                    ...prev, 
-                    [key]: { 
-                        status: 'success', 
-                        latency: resp.latency, 
-                        request_data: resp.request_data, 
-                        response_data: resp.response_data, 
-                        curl_command: resp.curl_command, 
-                        matched_rule: resp.matched_rule,
-                        cascade_preflight: resp.cascade_preflight,
-                        entry_path: resp.entry_path,
-                        upstream_url: resp.upstream_url,
-                        upstream_model: resp.upstream_model,
-                        category: resp.category,
-                        scenario: resp.scenario,
-                        task_id: resp.task_id,
-                        log_id: resp.log_id,
-                        invocation_id: resp.invocation_id,
-                        cost_usd: resp.cost_usd,
-                        billing_rule_pid: resp.billing_rule_pid,
-                        billing_detail: resp.billing_detail,
-                        usage: resp.usage,
-                        trace_steps: resp.trace_steps,
-                        timestamp: new Date().toISOString() 
-                    } 
-                }));
-            } else {
-                setTestStatuses(prev => ({ 
-                    ...prev, 
-                    [key]: { 
-                        status: 'error', 
-                        message: resp.err_msg, 
-                        latency: resp.latency, 
-                        request_data: resp.request_data, 
-                        response_data: resp.response_data, 
-                        curl_command: resp.curl_command, 
-                        matched_rule: resp.matched_rule,
-                        cascade_preflight: resp.cascade_preflight,
-                        entry_path: resp.entry_path,
-                        upstream_url: resp.upstream_url,
-                        upstream_model: resp.upstream_model,
-                        category: resp.category,
-                        scenario: resp.scenario,
-                        task_id: resp.task_id,
-                        log_id: resp.log_id,
-                        invocation_id: resp.invocation_id,
-                        cost_usd: resp.cost_usd,
-                        billing_rule_pid: resp.billing_rule_pid,
-                        billing_detail: resp.billing_detail,
-                        usage: resp.usage,
-                        trace_steps: resp.trace_steps,
-                        timestamp: new Date().toISOString() 
-                    } 
-                }));
-            }
-        } catch (e: any) {
-            setTestStatuses(prev => ({ 
-                ...prev, 
-                [key]: { status: 'error', message: e.message || '网关连接断开或超时', timestamp: new Date().toISOString() } 
+            if (signal.aborted) return false;
+            const { success, err_msg, ...result } = resp;
+            setTestStatuses(prev => ({
+                ...prev,
+                [key]: { ...result, status: success ? 'success' : 'error', message: err_msg, timestamp: new Date().toISOString() },
             }));
+            return success;
+        } catch (e: any) {
+            if (signal.aborted) return false;
+            const error = e.response?.data?.error;
+            const detail = typeof error === 'string' ? error : error?.message;
+            setTestStatuses(prev => ({
+                ...prev,
+                [key]: {
+                    status: 'error',
+                    message: detail === 'channel upstream unavailable' ? t('ui_channels.test_disabled') : detail,
+                    connectionError: !e.response,
+                    timestamp: new Date().toISOString(),
+                },
+            }));
+            return false;
         }
     };
 
-    const handleBatchTest = async () => {
-        if (!channel || selectedTestModels.length === 0) return;
-        
+    const startTests = async (models: string[], member?: Channel) => {
+        if (currentRun.current || !channel) return;
+        const jobs = probeJobs(models, isHaMode ? (member ? [member] : subChannels) : undefined);
+        if (!jobs.length) return;
+        const controller = new AbortController();
+        currentRun.current = controller;
         setBatchTesting(true);
+        setActiveModelLog(jobs[0].key);
         try {
-            const promises: Promise<void>[] = [];
-            
-            if (isHaMode) {
-                if (subChannels.length > 0) {
-                    setActiveModelLog(`${selectedTestModels[0]}_${subChannels[0].id}`);
-                }
-                
-                selectedTestModels.forEach(modelKey => {
-                    const model = modelKey as string;
-                    subChannels.forEach(sc => {
-                        promises.push(runSingleModelTest(channel!.id, model, selectedRules[model], false, `${model}_${sc.id}`, sc.id));
-                    });
-                });
-            } else {
-                setActiveModelLog(selectedTestModels[0] as string);
-                selectedTestModels.forEach(modelKey => {
-                    const model = modelKey as string;
-                    promises.push(runSingleModelTest(channel.id, model, selectedRules[model], false));
-                });
-            }
-
-            await Promise.all(promises);
-            message.success('勾选模型的批量拨测已完成');
-        } catch (error) {
-            message.error('批量拨测发生异常');
+            const failed = await runProbeQueue(jobs, controller.signal, job => runSingleModelTest(channel.id, job, controller.signal));
+            if (controller.signal.aborted || jobs.length === 1) return;
+            if (failed) message.warning(t('ui_channels.probe_failures', { failed, total: jobs.length }));
+            else message.success(t('ui_channels.all_succeeded'));
         } finally {
-            setBatchTesting(false);
+            if (currentRun.current === controller) {
+                currentRun.current = null;
+                setBatchTesting(false);
+            }
         }
     };
-
     // UI renderer for logs
     const _isLight = document.documentElement.getAttribute('data-theme') !== 'dark';
     const activeLogData = activeModelLog ? testStatuses[activeModelLog] : null;
@@ -538,10 +500,186 @@ const ChannelTest: React.FC = () => {
             displayLogTarget = modelName;
             const sc = subChannels.find(c => c.id === subId);
             if (sc) {
-                displaySubChannelName = ` (物理上游: ${sc.name})`;
+                displaySubChannelName = t('ui_channels.physical_upstream', { name: sc.name });
             }
         }
     }
+
+    const compactQueue = !screens.md;
+
+    const resultMessage = (result: TestResult) => result.connectionError
+        ? t('ui_channels.gateway_timeout')
+        : result.message || (result.status === 'error' ? t('ui_channels.no_response') : undefined);
+    const successLabel = (result: TestResult) => Number.isFinite(result.latency)
+        ? t('common.success') + ` (${result.latency} ms)`
+        : t('common.success');
+
+    const renderQueueModel = (text: string) => {
+        const gModel = globalModels[String(text)];
+        if (gModel) {
+            return (
+                <Space direction="vertical" size={0}>
+                    <Text strong>{gModel.name || gModel.model_id}</Text>
+                    <Tag color="blue" style={{ fontSize: 10, margin: 0, marginTop: 4, borderRadius: 3 }}>{gModel.model_id}</Tag>
+                </Space>
+            );
+        }
+        return <Text strong>{text}</Text>;
+    };
+
+    const renderQueueStatus = (record: { model: string }) => {
+        if (isHaMode) {
+            const statuses = activeMembers.map(sc => testStatuses[`${record.model}_${sc.id}`]?.status);
+            if (statuses.every(s => s === 'idle' || !s)) return <Tag color="default" style={{ borderRadius: 3 }}>{t('ui_channels.idle')}</Tag>;
+            if (statuses.some(s => s === 'testing')) return <Tag color="processing" icon={<SyncOutlined spin />} style={{ borderRadius: 3 }}>{t('ui_channels.testing')}</Tag>;
+            if (statuses.every(s => s === 'success')) return <Tag color="success" style={{ borderRadius: 3 }}>{t('ui_channels.all_succeeded')}</Tag>;
+            if (statuses.every(s => s === 'error')) return <Tag color="error" style={{ borderRadius: 3 }}>{t('ui_channels.all_failed')}</Tag>;
+            if (statuses.some(s => s === 'error')) {
+                const errCount = statuses.filter(s => s === 'error').length;
+                return <Tag color="warning" style={{ borderRadius: 3 }}>{t('ui_channels.partly_failed', { total: errCount })}</Tag>;
+            }
+            return <Tag color="success" style={{ borderRadius: 3 }}>{t('ui_channels.partly_succeeded')}</Tag>;
+        }
+
+        const st = testStatuses[record.model];
+        if (!st || st.status === 'idle') return <Tag color="default" style={{ borderRadius: 3 }}>{t('ui_channels.idle')}</Tag>;
+        if (st.status === 'testing') return <Tag color="processing" icon={<SyncOutlined spin />} style={{ borderRadius: 3 }}>{t('ui_channels.testing')}</Tag>;
+        if (st.status === 'success') return <Tag color="success" style={{ borderRadius: 3 }}>{successLabel(st)}</Tag>;
+        return (
+            <Tooltip title={resultMessage(st)}>
+                <Tag color="error" style={{ maxWidth: 150, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', verticalAlign: 'middle', borderRadius: 3 }}>
+                    {t('ui_channels.failed_prefix')} {resultMessage(st)}
+                </Tag>
+            </Tooltip>
+        );
+    };
+
+    const renderQueueActions = (record: { model: string }) => {
+        const gModel = globalModels[String(record.model)];
+        const curRuleId = selectedRules[record.model];
+        const category = resolveTestCategory(gModel, record.model, curRuleId ? forwardRules[curRuleId]?.category : undefined);
+        const scenarioOptions = getAvailableScenarios(category);
+
+        const { chModelRuleId, chDefaultRuleId, globalRuleIds } = resolveEffectiveChannelRule(
+            channel,
+            record.model,
+            gModel,
+            forwardRules,
+        );
+        const ruleOptions: {label: string, value: number}[] = [];
+        const addedRuleIds = new Set<number>();
+        const pushRuleOption = (rid: number, suffix = '') => {
+            if (!rid || addedRuleIds.has(rid)) return;
+            const r = forwardRules[rid];
+            if (!r) return;
+            addedRuleIds.add(rid);
+            ruleOptions.push({ label: `${categoryLabel(r.category)} · ${r.name}${suffix}`, value: rid });
+        };
+        pushRuleOption(chModelRuleId, t('ui_channels.channel_override'));
+        pushRuleOption(chDefaultRuleId, t('ui_channels.channel_default'));
+        globalRuleIds.forEach((rid) => pushRuleOption(rid));
+        if (curRuleId) pushRuleOption(curRuleId);
+        const compatOpenAIRule = Object.values(forwardRules).find(
+            (r: any) => r && r.is_active !== 0 && r.rule_type === 'openai' && r.category === category,
+        );
+        if (compatOpenAIRule) pushRuleOption(Number(compatOpenAIRule.id));
+
+        const isAnySubTesting = isHaMode
+            ? subChannels.some(sc => testStatuses[`${record.model}_${sc.id}`]?.status === 'testing')
+            : testStatuses[record.model]?.status === 'testing';
+
+        return (
+            <Space className="channel-test-actions" direction="horizontal" size="small" wrap>
+                {/* 1. 先定转发规则：明晰调用协议与网关链路 */}
+                {ruleOptions.length > 0 && (
+                    <Tooltip title={t('ui_channels.forward_rule_hint')}>
+                        <Select disabled={batchTesting}
+                            aria-label={t('ui_channels.select_forward_rule') + ' · ' + record.model}
+                            size="small"
+                            style={compactQueue ? { width: '100%' } : { minWidth: 160 }}
+                            placeholder={t('ui_channels.select_forward_rule')}
+                            value={curRuleId || undefined}
+                            onChange={(val) => {
+                                setSelectedRules(prev => ({ ...prev, [record.model]: val }));
+                                const nextCat = resolveTestCategory(gModel, record.model, val ? forwardRules[val]?.category : undefined);
+                                const nextScenarios = getAvailableScenarios(nextCat);
+                                if (!nextScenarios.some(s => s.value === selectedScenarios[record.model])) {
+                                    setSelectedScenarios(prev => ({ ...prev, [record.model]: 'default' }));
+                                }
+                            }}
+                            options={ruleOptions}
+                            onClick={(e) => e.stopPropagation()}
+                        />
+                    </Tooltip>
+                )}
+                {/* 2. 再选规则分类下的业务场景预设 */}
+                <Tooltip title={t('ui_channels.preset_for', { category: categoryLabel(category) })}>
+                    <Select disabled={batchTesting}
+                        aria-label={t('channels.simulator.presets') + ' · ' + record.model}
+                        size="small"
+                        style={compactQueue ? { width: '100%' } : { minWidth: 140 }}
+                        placeholder={t('channels.simulator.presets')}
+                        value={selectedScenarios[record.model] || 'default'}
+                        onChange={(val) => {
+                            setSelectedScenarios(prev => ({ ...prev, [record.model]: val }));
+                            if (category === '视频' || category === '封装') {
+                                const nextRes = videoScenarioToResolution(val);
+                                if (nextRes) {
+                                    setCustomPayloads(prev => {
+                                        const raw = prev[record.model];
+                                        if (!raw || !raw.trim()) return prev;
+                                        try {
+                                            const parsed = JSON.parse(raw);
+                                            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                                                return {
+                                                    ...prev,
+                                                    [record.model]: JSON.stringify({ ...parsed, resolution: nextRes }, null, 2),
+                                                };
+                                            }
+                                        } catch {
+                                            // Keep unparsable draft untouched for manual edit
+                                        }
+                                        return prev;
+                                    });
+                                }
+                            }
+                        }}
+                        options={scenarioOptions}
+                        onClick={(e) => e.stopPropagation()}
+                    />
+                </Tooltip>
+                {/* 3. 微调请求入参 */}
+                <Tooltip title={customPayloads[record.model] ? t('ui_channels.edit_payload') : t('ui_channels.customize_request')}>
+                    <Button
+                        aria-label={(customPayloads[record.model] ? t('ui_channels.edit_payload') : t('ui_channels.customize_request')) + ' · ' + record.model}
+                        size="small"
+                        type={customPayloads[record.model] ? 'primary' : 'default'}
+                        icon={<SettingOutlined />}
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            const existing = customPayloads[record.model];
+                            const selectedTargetType = curRuleId ? forwardRules[curRuleId]?.parsedConfig?.target_type : undefined;
+                            setEditingPayloadDraft(existing && existing.trim() ? existing : getDefaultPayloadTemplate(category, selectedTargetType, gModel?.model_id || record.model, selectedScenarios[record.model]));
+                            setEditingPayloadModel(record.model);
+                        }}
+                    />
+                </Tooltip>
+                {/* 4. 发起拨测 */}
+                <Button
+                    size="small"
+                    type="dashed"
+                    loading={isAnySubTesting}
+                    disabled={batchTesting || !canTest}
+                    onClick={(e) => {
+                        e.stopPropagation();
+                        void startTests([record.model]);
+                    }}
+                >
+                    {isHaMode ? t('ui_channels.test_all') : t('ui_channels.run_test')}
+                </Button>
+            </Space>
+        );
+    };
 
     const handleBackAction = () => {
         if (fromEdit && id) {
@@ -552,19 +690,19 @@ const ChannelTest: React.FC = () => {
     };
 
     return (
-        <Card bordered={false} styles={{ body: { padding: isMobile ? 12 : 24 } }}>
+        <Card className="channel-local channel-test" bordered={false} styles={{ body: { padding: isMobile ? 12 : 24 } }}>
             <div style={{ marginBottom: isMobile ? 16 : 24, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                     <Button icon={<ArrowLeftOutlined />} onClick={handleBackAction}>
-                        {fromEdit ? '返回编辑' : '返回列表'}
+                        {fromEdit ? t('ui_channels.back_edit') : t('tokens.back_to_list')}
                     </Button>
                     <div>
                         <Title level={3} style={{ margin: 0 }}>
-                            {channel?.name ? `渠道日志抓取分析：${channel.name}` : '渠道日志抓取分析'}
+                            {channel?.name ? t('ui_channels.logs_for', { name: channel.name }) : t('ui_channels.channel_logs')}
                         </Title>
                         {channel?.base_url && (
                             <Text type="secondary" style={{ marginTop: 2, display: 'block', fontSize: 12 }}>
-                                Base URL: {channel.base_url}
+                                {t('ui_channels.base_url', { url: channel.base_url })}
                             </Text>
                         )}
                     </div>
@@ -587,9 +725,9 @@ const ChannelTest: React.FC = () => {
             <Row gutter={24}>
                 {/* Left Panel: Models Table */}
                 <Col xs={24} lg={12} xl={14} style={{ marginBottom: 24 }}>
-                    <Card size="small" title="模型拨测队列" extra={
-                        <Button type="primary" onClick={handleBatchTest} disabled={selectedTestModels.length === 0 || batchTesting} loading={batchTesting}>
-                            {batchTesting ? '批量拨测中...' : `批量拨测 ${selectedTestModels.length} 个模型`}
+                    <Card size="small" title={t('ui_channels.test_queue')} extra={
+                        <Button type="primary" onClick={() => void startTests(selectedTestModels.map(String))} disabled={!selectedTestModels.length || batchTesting || !canTest} loading={batchTesting}>
+                            {batchTesting ? t('ui_channels.batch_testing') : t('ui_channels.test_selected', { total: selectedTestModels.length })}
                         </Button>
                     }>
                        <Table
@@ -597,13 +735,15 @@ const ChannelTest: React.FC = () => {
                             rowKey="model"
                             loading={loading}
                             pagination={false}
-                            scroll={{ x: 'max-content', y: 'calc(100vh - 350px)' }}
+                            scroll={compactQueue ? { y: 'max(300px, 55vh)' } : { x: 'max-content', y: 'calc(100vh - 350px)' }}
                             onRow={(record) => {
                                 const isActiveRow = !isHaMode && activeModelLog === record.model;
                                 return {
+                                    tabIndex: 0,
+                                    onKeyDown: activateWithKeyboard,
                                     onClick: () => {
-                                        if (isHaMode && subChannels.length > 0) {
-                                            setActiveModelLog(`${record.model}_${subChannels[0].id}`);
+                                    if (isHaMode && activeMembers.length > 0) {
+                                        setActiveModelLog(`${record.model}_${activeMembers[0].id}`);
                                         } else {
                                             setActiveModelLog(record.model);
                                         }
@@ -611,12 +751,13 @@ const ChannelTest: React.FC = () => {
                                     style: {
                                         cursor: 'pointer',
                                         background: isActiveRow
-                                            ? (_isLight ? 'rgba(22, 119, 255, 0.08)' : 'rgba(22, 119, 255, 0.16)')
+                                        ? 'var(--ui-tint)'
                                             : undefined,
                                     }
                                 };
                             }}
                             rowSelection={{
+                                getCheckboxProps: record => ({ 'aria-label': record.model, disabled: batchTesting || !canTest }),
                                 selectedRowKeys: selectedTestModels,
                                 onChange: (newSelectedRowKeys) => setSelectedTestModels(newSelectedRowKeys),
                             }}
@@ -627,7 +768,7 @@ const ChannelTest: React.FC = () => {
                                     return (
                                         <div style={{ padding: '8px 12px', background: _isLight ? 'rgba(0,0,0,0.01)' : 'rgba(255,255,255,0.01)', borderRadius: 6, border: _isLight ? '1px dashed rgba(0,0,0,0.08)' : '1px dashed rgba(255,255,255,0.08)' }}>
                                             <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 6, fontWeight: 'bold' }}>
-                                                ↳ 物理上游子通道拨测队列 ({subChannels.length})
+                                                {t('ui_channels.sub_test_queue')} ({subChannels.length})
                                             </div>
                                             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                                                 {subChannels.map(sc => {
@@ -636,7 +777,8 @@ const ChannelTest: React.FC = () => {
                                                     const isTesting = st?.status === 'testing';
                                                     
                                                     return (
-                                                        <div 
+                                                        <div
+                                                            className="channel-test-subrow"
                                                             key={sc.id} 
                                                             onClick={(e) => {
                                                                 e.stopPropagation();
@@ -655,31 +797,33 @@ const ChannelTest: React.FC = () => {
                                                             }}
                                                         >
                                                             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, minWidth: 0, flexWrap: 'wrap' }}>
-                                                                <span style={{ fontSize: 12, fontWeight: 600 }}>{sc.name}</span>
+                                                                <button type="button" className="channel-test-log" aria-label={t('ui_channels.channel_logs') + ' · ' + sc.name}>
+                                                                    {sc.name}
+                                                                </button>
                                                                 <span style={{ fontSize: 10, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-                                                                    {sc.provider_type ? `(${sc.provider_type})` : ''} {(sc as any).yid ? `YID: ${(sc as any).yid}` : `ID: ${sc.id}`}
+                                                                    {sc.provider_type ? `(${localizeClassificationName({ name: sc.provider_type }, i18n.language, t)})` : ''} {(sc as any).yid ? `YID: ${(sc as any).yid}` : `ID: ${sc.id}`}
                                                                 </span>
                                                                 {(sc as any).status !== undefined && (sc as any).status !== 1 && (
-                                                                    <Tag color="error" style={{ margin: 0, fontSize: 10, borderRadius: 4 }}>已禁用</Tag>
+                                                                    <Tag color="error" style={{ margin: 0, fontSize: 10, borderRadius: 4 }}>{t('common.disabled')}</Tag>
                                                                 )}
                                                                 <Space size={4} style={{ marginLeft: 8 }}>
-                                                                    <Tag color="cyan" style={{ margin: 0, fontSize: 10, borderRadius: 4 }}>倍率: {(sc as any).rate ?? 1}x</Tag>
-                                                                    <Tag color="blue" style={{ margin: 0, fontSize: 10, borderRadius: 4 }}>优先级: {(sc as any).priority ?? 0}</Tag>
-                                                                    <Tag color="cyan" style={{ margin: 0, fontSize: 10, borderRadius: 4 }}>权重: {(sc as any).weight ?? 1}</Tag>
+                                                                    <Tag color="cyan" style={{ margin: 0, fontSize: 10, borderRadius: 4 }}>{t('ui_channels.rate_prefix')} {(sc as any).rate ?? 1}x</Tag>
+                                                                    <Tag color="blue" style={{ margin: 0, fontSize: 10, borderRadius: 4 }}>{t('ui_channels.priority_prefix')} {(sc as any).priority ?? 0}</Tag>
+                                                                    <Tag color="cyan" style={{ margin: 0, fontSize: 10, borderRadius: 4 }}>{t('ui_channels.weight_prefix')} {(sc as any).weight ?? 1}</Tag>
                                                                 </Space>
                                                             </div>
                                                             
                                                             <Space size={8} style={{ flexShrink: 0 }}>
                                                                 {!st || st.status === 'idle' ? (
-                                                                    <Tag color="default" style={{ margin: 0, fontSize: 10, borderRadius: 3 }}>未开始</Tag>
+                                                                    <Tag color="default" style={{ margin: 0, fontSize: 10, borderRadius: 3 }}>{t('ui_channels.idle')}</Tag>
                                                                 ) : isTesting ? (
-                                                                    <Tag color="processing" icon={<SyncOutlined spin />} style={{ margin: 0, fontSize: 10, borderRadius: 3 }}>拨测中</Tag>
+                                                                    <Tag color="processing" icon={<SyncOutlined spin />} style={{ margin: 0, fontSize: 10, borderRadius: 3 }}>{t('ui_channels.testing')}</Tag>
                                                                 ) : st.status === 'success' ? (
-                                                                    <Tag color="success" style={{ margin: 0, fontSize: 10, borderRadius: 3 }}>成功 ({st.latency}ms)</Tag>
+                                                                    <Tag color="success" style={{ margin: 0, fontSize: 10, borderRadius: 3 }}>{successLabel(st)}</Tag>
                                                                 ) : (
-                                                                    <Tooltip title={st.message}>
+                                                                    <Tooltip title={resultMessage(st)}>
                                                                         <Tag color="error" style={{ margin: 0, fontSize: 10, borderRadius: 3, maxWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                                                            失败: {st.message}
+                                                                            {t('ui_channels.failed_prefix')} {resultMessage(st)}
                                                                         </Tag>
                                                                     </Tooltip>
                                                                 )}
@@ -689,17 +833,13 @@ const ChannelTest: React.FC = () => {
                                                                     type="dashed"
                                                                     style={{ fontSize: 11 }}
                                                                     loading={isTesting}
-                                                                    disabled={(sc as any).status !== undefined && (sc as any).status !== 1}
+                                                                    disabled={batchTesting || (sc.status ?? 1) !== 1}
                                                                     onClick={(e) => {
                                                                         e.stopPropagation();
-                                                                        if ((sc as any).status !== undefined && (sc as any).status !== 1) {
-                                                                            message.warning('该上游渠道配置已禁用，无法拨测');
-                                                                            return;
-                                                                        }
-                                                                        runSingleModelTest(channel!.id, record.model, selectedRules[record.model], true, statusKey, sc.id);
+                                                                        void startTests([record.model], sc);
                                                                     }}
                                                                 >
-                                                                    发起拨测
+                                                                    {t('ui_channels.run_test')}
                                                                 </Button>
                                                             </Space>
                                                         </div>
@@ -712,198 +852,32 @@ const ChannelTest: React.FC = () => {
                                 rowExpandable: () => true,
                                 defaultExpandAllRows: true,
                             } : undefined}
-                            columns={[
-                                {
-                                    title: '接入模型',
-                                    dataIndex: 'model',
-                                    key: 'model',
-                                    render: (text) => {
-                                        const gModel = globalModels[String(text)];
-                                        if (gModel) {
-                                            return (
-                                                <Space direction="vertical" size={0}>
-                                                    <Text strong>{gModel.name || gModel.model_id}</Text>
-                                                    <Tag color="blue" style={{ fontSize: 10, margin: 0, marginTop: 4, borderRadius: 3 }}>{gModel.model_id}</Tag>
-                                                </Space>
-                                            );
-                                        }
-                                        return <Text strong>{text}</Text>;
-                                    }
-                                },
-                                {
-                                    title: '探测状态',
-                                    key: 'status',
-                                    render: (_, record) => {
-                                        if (isHaMode) {
-                                            const statuses = subChannels.map(sc => testStatuses[`${record.model}_${sc.id}`]?.status);
-                                            if (statuses.every(s => s === 'idle' || !s)) return <Tag color="default" style={{ borderRadius: 3 }}>未开始</Tag>;
-                                            if (statuses.some(s => s === 'testing')) return <Tag color="processing" icon={<SyncOutlined spin />} style={{ borderRadius: 3 }}>拨测中</Tag>;
-                                            if (statuses.every(s => s === 'success')) return <Tag color="success" style={{ borderRadius: 3 }}>全部通道成功</Tag>;
-                                            if (statuses.every(s => s === 'error')) return <Tag color="error" style={{ borderRadius: 3 }}>全部通道异常</Tag>;
-                                            if (statuses.some(s => s === 'error')) {
-                                                const errCount = statuses.filter(s => s === 'error').length;
-                                                return <Tag color="warning" style={{ borderRadius: 3 }}>部分通道异常 ({errCount}失败)</Tag>;
-                                            }
-                                            return <Tag color="success" style={{ borderRadius: 3 }}>部分通道成功</Tag>;
-                                        }
-
-                                        const st = testStatuses[record.model];
-                                        if (!st || st.status === 'idle') return <Tag color="default" style={{ borderRadius: 3 }}>未开始</Tag>;
-                                        if (st.status === 'testing') return <Tag color="processing" icon={<SyncOutlined spin />} style={{ borderRadius: 3 }}>拨测中</Tag>;
-                                        if (st.status === 'success') return <Tag color="success" style={{ borderRadius: 3 }}>成功 ({st.latency}ms)</Tag>;
-                                        return (
-                                            <Tooltip title={st.message}>
-                                                <Tag color="error" style={{ maxWidth: 150, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', verticalAlign: 'middle', borderRadius: 3 }}>
-                                                    失败: {st.message}
-                                                </Tag>
-                                            </Tooltip>
-                                        );
-                                    }
-                                },
-                                {
-                                    title: '操作',
-                                    key: 'action',
-                                    render: (_, record) => {
-                                        const gModel = globalModels[String(record.model)];
-                                        const curRuleId = selectedRules[record.model];
-                                        const category = resolveTestCategory(gModel, record.model, curRuleId ? forwardRules[curRuleId]?.category : undefined);
-                                        const scenarioOptions = getAvailableScenarios(category);
-
-                                        const { chModelRuleId, chDefaultRuleId, globalRuleIds } = resolveEffectiveChannelRule(
-                                            channel,
-                                            record.model,
-                                            gModel,
-                                            forwardRules,
-                                        );
-                                        const ruleOptions: {label: string, value: number}[] = [];
-                                        const addedRuleIds = new Set<number>();
-                                        const pushRuleOption = (rid: number, suffix = '') => {
-                                            if (!rid || addedRuleIds.has(rid)) return;
-                                            const r = forwardRules[rid];
-                                            if (!r) return;
-                                            addedRuleIds.add(rid);
-                                            ruleOptions.push({ label: `${r.category}: ${r.name}${suffix}`, value: rid });
-                                        };
-                                        pushRuleOption(chModelRuleId, ' (渠道覆写)');
-                                        pushRuleOption(chDefaultRuleId, ' (渠道默认)');
-                                        globalRuleIds.forEach((rid) => pushRuleOption(rid));
-                                        if (curRuleId) pushRuleOption(curRuleId);
-                                        const compatOpenAIRule = Object.values(forwardRules).find(
-                                            (r: any) => r && r.is_active !== 0 && r.rule_type === 'openai' && r.category === category,
-                                        );
-                                        if (compatOpenAIRule) pushRuleOption(Number(compatOpenAIRule.id));
-
-                                        const isAnySubTesting = isHaMode 
-                                            ? subChannels.some(sc => testStatuses[`${record.model}_${sc.id}`]?.status === 'testing') 
-                                            : testStatuses[record.model]?.status === 'testing';
-
-                                        return (
-                                            <Space direction="horizontal" size="small" wrap>
-                                                {/* 1. 先定转发规则：明晰调用协议与网关链路 */}
-                                                {ruleOptions.length > 0 && (
-                                                    <Tooltip title="选择拨测所匹配的转发规则（决定调用协议与网关链路）">
-                                                        <Select
-                                                            size="small"
-                                                            style={{ minWidth: 160 }}
-                                                            placeholder="选择转发规则"
-                                                            value={curRuleId || undefined}
-                                                            onChange={(val) => {
-                                                                setSelectedRules(prev => ({ ...prev, [record.model]: val }));
-                                                                const nextCat = resolveTestCategory(gModel, record.model, val ? forwardRules[val]?.category : undefined);
-                                                                const nextScenarios = getAvailableScenarios(nextCat);
-                                                                if (!nextScenarios.some(s => s.value === selectedScenarios[record.model])) {
-                                                                    setSelectedScenarios(prev => ({ ...prev, [record.model]: 'default' }));
-                                                                }
-                                                            }}
-                                                            options={ruleOptions}
-                                                            onClick={(e) => e.stopPropagation()}
-                                                        />
-                                                    </Tooltip>
-                                                )}
-                                                {/* 2. 再选规则分类下的业务场景预设 */}
-                                                <Tooltip title={`当前「${category}」分类业务场景预设`}>
-                                                    <Select
-                                                        size="small"
-                                                        style={{ minWidth: 140 }}
-                                                        placeholder="场景预设"
-                                                        value={selectedScenarios[record.model] || 'default'}
-                                                        onChange={(val) => {
-                                                            setSelectedScenarios(prev => ({ ...prev, [record.model]: val }));
-                                                            if (category === '视频' || category === '封装') {
-                                                                const nextRes = videoScenarioToResolution(val);
-                                                                if (nextRes) {
-                                                                    setCustomPayloads(prev => {
-                                                                        const raw = prev[record.model];
-                                                                        if (!raw || !raw.trim()) return prev;
-                                                                        try {
-                                                                            const parsed = JSON.parse(raw);
-                                                                            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                                                                                return {
-                                                                                    ...prev,
-                                                                                    [record.model]: JSON.stringify({ ...parsed, resolution: nextRes }, null, 2),
-                                                                                };
-                                                                            }
-                                                                        } catch {
-                                                                            // Keep unparsable draft untouched for manual edit
-                                                                        }
-                                                                        return prev;
-                                                                    });
-                                                                }
-                                                            }
-                                                        }}
-                                                        options={scenarioOptions}
-                                                        onClick={(e) => e.stopPropagation()}
-                                                    />
-                                                </Tooltip>
-                                                {/* 3. 微调请求入参 */}
-                                                <Tooltip title={customPayloads[record.model] ? '已配置自定义入参 (点击修改)' : '微调请求入参报文 (JSON)'}>
-                                                    <Button
-                                                        size="small"
-                                                        type={customPayloads[record.model] ? 'primary' : 'default'}
-                                                        icon={<SettingOutlined />}
-                                                        onClick={(e) => {
-                                                            e.stopPropagation();
-                                                            const existing = customPayloads[record.model];
-                                                            const selectedTargetType = curRuleId ? forwardRules[curRuleId]?.parsedConfig?.target_type : undefined;
-                                                            setEditingPayloadDraft(existing && existing.trim() ? existing : getDefaultPayloadTemplate(category, selectedTargetType, gModel?.model_id || record.model, selectedScenarios[record.model]));
-                                                            setEditingPayloadModel(record.model);
-                                                        }}
-                                                    />
-                                                </Tooltip>
-                                                {/* 4. 发起拨测 */}
-                                                <Button 
-                                                    size="small" 
-                                                    type="dashed"
-                                                    loading={isAnySubTesting}
-                                                    onClick={(e) => {
-                                                        e.stopPropagation();
-                                                        if (isHaMode) {
-                                                            subChannels.forEach(sc => {
-                                                                runSingleModelTest(channel!.id, record.model, selectedRules[record.model], true, `${record.model}_${sc.id}`, sc.id);
-                                                            });
-                                                        } else {
-                                                            runSingleModelTest(channel!.id, record.model, selectedRules[record.model]);
-                                                        }
-                                                    }}
-                                                >
-                                                    {isHaMode ? '全部拨测' : '发起拨测'}
-                                                </Button>
-                                            </Space>
-                                        );
-                                    }
-                                }
-                            ]}
+                            columns={[{
+                                title: t('ui_channels.connected_model'),
+                                dataIndex: 'model',
+                                key: 'model',
+                                render: (text, record) => compactQueue ? (
+                                    <div className="channel-test-queue-item">
+                                        {renderQueueModel(text)}
+                                        {renderQueueStatus(record)}
+                                        {renderQueueActions(record)}
+                                    </div>
+                                ) : renderQueueModel(text),
+                            }, ...(compactQueue ? [] : [
+                                { title: t('ui_channels.test_status'), key: 'status', render: (_: unknown, record: { model: string }) => renderQueueStatus(record) },
+                                { title: t('common.actions'), key: 'action', render: (_: unknown, record: { model: string }) => renderQueueActions(record) },
+                            ])]}
                         />
                     </Card>
                 </Col>
 
                 {/* Right Panel: Data Layout Rendering */}
                 <Col xs={24} lg={12} xl={10}>
-                    <Card size="small" title={activeModelLog ? `链路解包跟踪 - ${globalModels[String(displayLogTarget)]?.model_id || displayLogTarget}${displaySubChannelName}` : '链路解包跟踪'}>
+                    <Card size="small" title={activeModelLog ? t('ui_channels.trace_for', { model: globalModels[String(displayLogTarget)]?.model_id || displayLogTarget, upstream: displaySubChannelName }) : t('ui_channels.request_trace')}>
                         {!activeModelLog ? (
                             <div style={{ padding: isMobile ? 24 : 40, textAlign: 'center', color: '#666', display: 'flex', flexDirection: 'column', justifyContent: 'center', height: isMobile ? 240 : 'calc(100vh - 350px)' }}>
-                                <div style={{ fontSize: 16, marginBottom: 12 }}>等待查看底层链路</div>
-                                <div>请点击左侧任一模型，或发起拨测，<br/>即可实时显示底层发出与接收的真实 Payload。</div>
+                                <div style={{ fontSize: 16, marginBottom: 12 }}>{t('ui_channels.trace_idle')}</div>
+                                <div>{t('ui_channels.trace_hint')}</div>
                             </div>
                         ) : (
                             <div style={{
@@ -918,16 +892,16 @@ const ChannelTest: React.FC = () => {
                                 fontSize: 13,
                             }}>
                                 <div style={{ marginBottom: 16, color: '#4ec9b0', fontWeight: 'bold' }}>
-                                    {`[${activeLogData?.timestamp || '队列外'}]`} 【Target】: {globalModels[String(displayLogTarget)]?.model_id || displayLogTarget}{displaySubChannelName}
+                                    {`[${activeLogData?.timestamp || t('ui_channels.outside_queue')}]`} {t('ui_channels.target')}: {globalModels[String(displayLogTarget)]?.model_id || displayLogTarget}{displaySubChannelName}
                                 </div>
                                 
                                 {activeLogData?.status === 'idle' && (
-                                    <div style={{ color: '#ce9178' }}>... 等待指令，暂无建立 of TPC/HTTP 数据交换记录 ...</div>
+                                    <div style={{ color: '#ce9178' }}>{t('ui_channels.no_exchange')}</div>
                                 )}
                                 
                                 {activeLogData?.status === 'testing' && (
-                                    <div style={{ color: '#569cd6' }}>&gt; 正在拨号并执行网关校验... 
-                                      <span style={{ color: '#9cdcfe', paddingLeft: 8, fontSize: 12 }}>(若是视频/图片/音频等异步任务，将自动等待轮询终态，预计 1-5 分钟，请耐心等待)</span>
+                                    <div style={{ color: '#569cd6' }}>{t('ui_channels.connecting')}
+                                      <span style={{ color: '#9cdcfe', paddingLeft: 8, fontSize: 12 }}>{t('ui_channels.async_wait')}</span>
                                     </div>
                                 )}
 
@@ -936,22 +910,22 @@ const ChannelTest: React.FC = () => {
                                         {/* 命中的转发规则元信息徽章 */}
                                         {activeLogData.matched_rule && (
                                             <div style={{ marginBottom: 12, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                                                <Tag color="purple">协议: {activeLogData.matched_rule.target_type || 'openai'}</Tag>
-                                                <Tag color="cyan">鉴权: {activeLogData.matched_rule.auth_type || 'bearer'}</Tag>
+                                                <Tag color="purple">{t('ui_channels.protocol_label')} {activeLogData.matched_rule.target_type || 'openai'}</Tag>
+                                                <Tag color="cyan">{t('ui_channels.auth')} {activeLogData.matched_rule.auth_type || 'bearer'}</Tag>
                                                 {activeLogData.entry_path && (
-                                                    <Tag color="geekblue">入口: {activeLogData.entry_path}</Tag>
+                                                    <Tag color="geekblue">{t('ui_channels.entry')} {activeLogData.entry_path}</Tag>
                                                 )}
                                                 {activeLogData.matched_rule.upstream_path && (
-                                                    <Tag color="blue">上游: {activeLogData.matched_rule.upstream_path}</Tag>
+                                                    <Tag color="blue">{t('ui_channels.upstream_label')} {activeLogData.matched_rule.upstream_path}</Tag>
                                                 )}
                                                 {activeLogData.matched_rule.is_cascade && (
-                                                    <Tag color="magenta">级联: {activeLogData.matched_rule.cascade_engine}</Tag>
+                                                    <Tag color="magenta">{t('ui_channels.cascade')} {activeLogData.matched_rule.cascade_engine}</Tag>
                                                 )}
                                                 {activeLogData.matched_rule.asset_convert && (
-                                                    <Tag color="orange">素材转换开启</Tag>
+                                                    <Tag color="orange">{t('ui_channels.asset_conversion')}</Tag>
                                                 )}
                                                 {activeLogData.scenario && (
-                                                    <Tag color="green">场景: {SCENARIO_LABELS[activeLogData.scenario] || activeLogData.scenario}</Tag>
+                                                    <Tag color="green">{t('ui_channels.scenario')} {SCENARIO_LABELS[activeLogData.scenario] || activeLogData.scenario}</Tag>
                                                 )}
                                             </div>
                                         )}
@@ -960,7 +934,7 @@ const ChannelTest: React.FC = () => {
                                         {Array.isArray(activeLogData.trace_steps) && activeLogData.trace_steps.length > 0 && (
                                             <div style={{ marginBottom: 14, padding: '10px 12px', borderRadius: 6, background: '#252526', border: '1px solid #333' }}>
                                                 <div style={{ color: '#4ec9b0', fontSize: 12, fontWeight: 600, marginBottom: 8 }}>
-                                                    ### [TRACE] 全链路解包跟踪 ({activeLogData.category || '聊天'}) ###
+                                                    {t('ui_channels.trace_header')} ({categoryLabel(activeLogData.category)})
                                                 </div>
                                                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                                                     {activeLogData.trace_steps.map((st) => (
@@ -984,19 +958,19 @@ const ChannelTest: React.FC = () => {
                                                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
                                                     {activeLogData.cost_usd !== undefined && (
                                                         <span>
-                                                            <span style={{ color: '#8c8c8c' }}>实际计费: </span>
+                                                            <span style={{ color: '#8c8c8c' }}>{t('ui_channels.actual_charge')} </span>
                                                             <strong style={{ color: '#ffd666' }}>${activeLogData.cost_usd}</strong>
                                                         </span>
                                                     )}
                                                     {activeLogData.billing_rule_pid && (
                                                         <span>
-                                                            <span style={{ color: '#8c8c8c' }}>计费规则: </span>
+                                                            <span style={{ color: '#8c8c8c' }}>{t('ui_channels.billing_rule')} </span>
                                                             <code style={{ color: '#9cdcfe' }}>{activeLogData.billing_rule_pid}</code>
                                                         </span>
                                                     )}
                                                     {activeLogData.log_id && (
                                                         <span>
-                                                            <span style={{ color: '#8c8c8c' }}>使用日志: </span>
+                                                            <span style={{ color: '#8c8c8c' }}>{t('ui_channels.usage_log')} </span>
                                                             <code style={{ color: '#73d13d' }}>{activeLogData.log_id}</code>
                                                         </span>
                                                     )}
@@ -1017,10 +991,10 @@ const ChannelTest: React.FC = () => {
                                                 border: `1px solid ${activeLogData.cascade_preflight.ready ? '#52c41a' : '#faad14'}`
                                             }}>
                                                 <div style={{ fontSize: 12, color: activeLogData.cascade_preflight.ready ? '#73d13d' : '#ffc53d', fontWeight: 600 }}>
-                                                    {activeLogData.cascade_preflight.ready ? '✓' : '⚠'} 级联超分预检: {activeLogData.cascade_preflight.message}
+                                                    {activeLogData.cascade_preflight.ready ? '✓' : '⚠'} {t('ui_channels.cascade_check')} {activeLogData.cascade_preflight.message}
                                                 </div>
                                                 <div style={{ fontSize: 11, color: '#aaa', marginTop: 2 }}>
-                                                    裁剪 480p: {activeLogData.cascade_preflight.crop_480p ? '开启' : '关闭'} | 时机: {activeLogData.cascade_preflight.crop_timing}
+                                                    {t('ui_channels.crop_480')} {activeLogData.cascade_preflight.crop_480p ? t('common.on') : t('common.off')} {t('ui_channels.timing')} {activeLogData.cascade_preflight.crop_timing}
                                                 </div>
                                             </div>
                                         )}
@@ -1028,18 +1002,18 @@ const ChannelTest: React.FC = () => {
                                         {/* 排查诊断建议 */}
                                         {activeLogData.status === 'error' && (
                                             <div style={{ marginTop: 8, marginBottom: 16, padding: '8px 12px', borderRadius: 6, background: 'rgba(245, 34, 45, 0.15)', border: '1px solid #ff4d4f' }}>
-                                                <div style={{ color: '#ff7875', fontWeight: 'bold', fontSize: 12, marginBottom: 4 }}>💡 拨测诊断建议:</div>
+                                                <div style={{ color: '#ff7875', fontWeight: 'bold', fontSize: 12, marginBottom: 4 }}>{t('ui_channels.troubleshooting')}</div>
                                                 <div style={{ color: '#ffccc7', fontSize: 12 }}>
-                                                    {activeLogData.response_data?._upstream_status === 404 && 'HTTP 404: 上游未命中该请求路径。请检查转发规则中的路径重写 (path_rewrite) 是否匹配上游官方文档，或尝试切换场景为特定原生协议。'}
-                                                    {activeLogData.response_data?._upstream_status === 401 && 'HTTP 401: 鉴权失败。请检查渠道的 API Key 是否有效，或转发规则配置的鉴权模式 (auth_type) 是否匹配。'}
-                                                    {activeLogData.response_data?._upstream_status === 400 && 'HTTP 400: 入参不合法。可能是上游需要的入参格式不一致，请检查下方构造的请求报文，或尝试切换测试场景/自定义入参微调。'}
-                                                    {activeLogData.response_data?._upstream_status === 403 && 'HTTP 403: 权限不足或被云厂商风控拦截。请检查上游账号额度、IP 白名单或免审核策略设置。'}
-                                                    {(!activeLogData.response_data?._upstream_status || ![400, 401, 403, 404].includes(activeLogData.response_data?._upstream_status)) && (activeLogData.message || '网关上游未正常响应，请查看下方代理回包快照详情')}
+                                                    {activeLogData.response_data?._upstream_status === 404 && t('ui_channels.http404')}
+                                                    {activeLogData.response_data?._upstream_status === 401 && t('ui_channels.http401')}
+                                                    {activeLogData.response_data?._upstream_status === 400 && t('ui_channels.http400')}
+                                                    {activeLogData.response_data?._upstream_status === 403 && t('ui_channels.http403')}
+                                                    {(!activeLogData.response_data?._upstream_status || ![400, 401, 403, 404].includes(activeLogData.response_data?._upstream_status)) && (resultMessage(activeLogData) || t('ui_channels.no_response'))}
                                                 </div>
                                             </div>
                                         )}
 
-                                        <div style={{ color: '#9cdcfe', marginTop: 8 }}>### [OUTGOING] 构造的请求报文 (Request Config) ###</div>
+                                        <div style={{ color: '#9cdcfe', marginTop: 8 }}>{t('ui_channels.outgoing')}</div>
                                         <div style={{ borderLeft: '3px solid #569cd6', marginTop: 8, marginBottom: 24, background: '#252526', padding: 12 }}>
                                            <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
                                                 {JSON.stringify(activeLogData.request_data || {}, null, 2)}
@@ -1048,7 +1022,7 @@ const ChannelTest: React.FC = () => {
 
                                         {activeLogData.curl_command && (
                                             <>
-                                                <div style={{ color: '#ce9178', marginTop: 8 }}>### [CURL] 通道 REST 同构请求 (cURL Equivalent) ###</div>
+                                                <div style={{ color: '#ce9178', marginTop: 8 }}>{t('ui_channels.curl')}</div>
                                                 <div style={{ borderLeft: '3px solid #ce9178', marginTop: 8, marginBottom: 24, background: '#252526', padding: 12 }}>
                                                    <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
                                                          {activeLogData.curl_command}
@@ -1060,7 +1034,7 @@ const ChannelTest: React.FC = () => {
                                         {/* 流式聚合文本展示 */}
                                         {activeLogData.response_data?.stream && activeLogData.response_data?.text && (
                                             <>
-                                                <div style={{ color: '#6a9955', marginTop: 8 }}>### [STREAM] 流式聚合回答文本 ###</div>
+                                                <div style={{ color: '#6a9955', marginTop: 8 }}>{t('ui_channels.streamed_reply')}</div>
                                                 <div style={{ borderLeft: '3px solid #6a9955', marginTop: 8, marginBottom: 16, background: '#252526', padding: 12, color: '#ececec', whiteSpace: 'pre-wrap', maxHeight: 200, overflowY: 'auto' }}>
                                                     {activeLogData.response_data.text}
                                                 </div>
@@ -1068,15 +1042,19 @@ const ChannelTest: React.FC = () => {
                                         )}
 
                                         <div style={{ color: activeLogData.status === 'success' ? '#6a9955' : '#f44336' }}>
-                                            ### [INCOMING] 代理回包快照 (Response Snapshot) ###
-                                            <span style={{ marginLeft: 8, background: '#333', padding: '2px 8px', borderRadius: 4 }}>
-                                                Round-Trip Time: {activeLogData.latency} ms
-                                                {activeLogData.response_data?._upstream_status && ` | HTTP ${activeLogData.response_data._upstream_status}`}
-                                            </span>
+                                            {t('ui_channels.incoming')}
+                                            {(Number.isFinite(activeLogData.latency) || Boolean(activeLogData.response_data?._upstream_status)) && (
+                                                <span style={{ marginLeft: 8, background: '#333', padding: '2px 8px', borderRadius: 4 }}>
+                                                    {[
+                                                        Number.isFinite(activeLogData.latency) && `${t('ui_channels.latency')} ${activeLogData.latency} ms`,
+                                                        activeLogData.response_data?._upstream_status && `HTTP ${activeLogData.response_data._upstream_status}`,
+                                                    ].filter(Boolean).join(' · ')}
+                                                </span>
+                                            )}
                                         </div>
                                         <div style={{ borderLeft: `3px solid ${activeLogData.status === 'success' ? '#6a9955' : '#f44336'}`, marginTop: 8, background: '#252526', padding: 12 }}>
                                            <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
-                                                {JSON.stringify(activeLogData.response_data || { intercept_err: activeLogData.message }, null, 2)}
+                                                {JSON.stringify(activeLogData.response_data || { intercept_err: resultMessage(activeLogData) }, null, 2)}
                                            </pre>
                                         </div>
                                     </>
@@ -1097,7 +1075,8 @@ const ChannelTest: React.FC = () => {
             />
 
             <Modal
-                title={`微调测试报文 - ${editingPayloadModel || ''}`}
+                className="channel-dialog"
+                title={t('ui_channels.edit_test_payload', { model: editingPayloadModel || '' })}
                 open={!!editingPayloadModel}
                 onCancel={() => setEditingPayloadModel(null)}
                 footer={[
@@ -1115,10 +1094,10 @@ const ChannelTest: React.FC = () => {
                             setEditingPayloadModel(null);
                         }}
                     >
-                        恢复默认
+                        {t('common.restore_defaults')}
                     </Button>,
                     <Button key="cancel" onClick={() => setEditingPayloadModel(null)}>
-                        取消
+                        {t('common.cancel')}
                     </Button>,
                     <Button
                         key="ok"
@@ -1129,9 +1108,9 @@ const ChannelTest: React.FC = () => {
                                 if (val) {
                                     let parsed: any;
                                     try {
-                                        parsed = JSON.parse(val);
+                                    parsed = parseProbeBody(val);
                                     } catch {
-                                        message.error('请输入合法的 JSON 格式字符串');
+                                        message.error(t('ui_channels.invalid_json'));
                                         return;
                                     }
                                     setCustomPayloads(prev => ({ ...prev, [editingPayloadModel]: editingPayloadDraft }));
@@ -1152,15 +1131,16 @@ const ChannelTest: React.FC = () => {
                             setEditingPayloadModel(null);
                         }}
                     >
-                        确定并保存
+                        {t('common.save')}
                     </Button>,
                 ]}
                 destroyOnClose
             >
                 <div style={{ marginBottom: 8, fontSize: 12, color: 'var(--text-secondary)' }}>
-                    支持在此输入覆盖或新增的 JSON 字段（例如自定义 prompt、size、duration、resolution、image 等），拨测将以深层合并方式组装并提交上游：
+                    {t('ui_channels.edit_json_hint')}
                 </div>
                 <Input.TextArea
+                    aria-label={t('ui_channels.edit_test_payload', { model: editingPayloadModel || '' })}
                     rows={8}
                     value={editingPayloadDraft}
                     onChange={(e) => setEditingPayloadDraft(e.target.value)}

@@ -14,6 +14,7 @@ import (
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/shopspring/decimal"
+	"gorm.io/gorm"
 )
 
 func (s *Server) v1FinanceRechargeTypes(c *gin.Context) {
@@ -333,7 +334,10 @@ func (s *Server) v1FinanceOrderAction(c *gin.Context) {
 func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 	ctx := c.Request.Context()
 	rdb := s.readOnly().WithContext(ctx)
-	loc := s.requestLocation(c)
+	// usage_daily_stats is rolled up in the site's calendar. Use its day
+	// boundaries for live rows, paid amounts and model rankings as well.
+	// X-Timezone remains a display filter for individual transactions.
+	loc := s.siteLocation()
 
 	nowLocal := s.now().In(loc)
 	todayStart := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, loc)
@@ -355,14 +359,17 @@ func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 	if endDay.Before(startDay) {
 		endDay = startDay
 	}
-	days := int(endDay.Sub(startDay).Hours()/24) + 1
-	if days > 180 {
-		startDay = endDay.AddDate(0, 0, -179)
-		days = 180
+	// Count calendar dates, not 24-hour intervals across a DST transition.
+	if earliest := endDay.AddDate(0, 0, -179); startDay.Before(earliest) {
+		startDay = earliest
+	}
+	days := 0
+	for d := startDay; !d.After(endDay); d = d.AddDate(0, 0, 1) {
+		days++
 	}
 
 	today := todayStart
-	todayStr := today.Format("2006-01-02")
+	hotStart := today
 	rangeStartUTC := startDay.UTC()
 	rangeEndUTC := endDay.AddDate(0, 0, 1).UTC()
 
@@ -403,7 +410,7 @@ func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 			ActTok   int64           `gorm:"column:act_tok"`
 			ActUsr   int64           `gorm:"column:act_usr"`
 		}
-		_ = rdb.Model(&invocation.UsageDailyStat{}).
+		if err := rdb.Model(&invocation.UsageDailyStat{}).
 			Select(`stat_date, COALESCE(SUM(request_count), 0) AS reqs,
 				COALESCE(SUM(COALESCE(NULLIF(total_tokens, 0), prompt_tokens + completion_tokens)), 0) AS toks,
 				COALESCE(SUM(cost_usd), 0) AS cost,
@@ -411,7 +418,10 @@ func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 				COUNT(DISTINCT org_id) AS act_usr`).
 			Where("stat_date >= ? AND stat_date < ?", histStartStr, histEndStr).
 			Group("stat_date").
-			Scan(&histDays).Error
+			Scan(&histDays).Error; err != nil {
+			fail(c, http.StatusInternalServerError, "query finance statistics failed")
+			return
+		}
 		for _, hd := range histDays {
 			g := ensureDay(hd.StatDate)
 			g.requests += hd.Reqs
@@ -420,17 +430,27 @@ func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 			g.actTok = hd.ActTok
 			g.actUsr = hd.ActUsr
 		}
-		if hasDateFilter {
+		// At local midnight the daily rollup may not have run yet. Choose
+		// the same cutoff for both the daily series and the model totals.
+		yesterday := today.AddDate(0, 0, -1)
+		if !yesterday.Before(startDay) && !yesterday.After(endDay) && byDay[yesterday.Format(time.DateOnly)] == nil {
+			hotStart = yesterday
+			histEndStr = yesterday.Format(time.DateOnly)
+		}
+		if hasDateFilter && histStartStr < histEndStr {
 			var histModels []struct {
 				Model string          `gorm:"column:model"`
 				Cnt   int64           `gorm:"column:cnt"`
 				Cost  decimal.Decimal `gorm:"column:cost"`
 			}
-			_ = rdb.Model(&invocation.UsageDailyStat{}).
+			if err := rdb.Model(&invocation.UsageDailyStat{}).
 				Select("model, COALESCE(SUM(request_count), 0) AS cnt, COALESCE(SUM(cost_usd), 0) AS cost").
 				Where("stat_date >= ? AND stat_date < ?", histStartStr, histEndStr).
 				Group("model").
-				Scan(&histModels).Error
+				Scan(&histModels).Error; err != nil {
+				fail(c, http.StatusInternalServerError, "query finance statistics failed")
+				return
+			}
 			for _, hm := range histModels {
 				modelCount[hm.Model] += hm.Cnt
 				modelCost[hm.Model] = modelCost[hm.Model].Add(hm.Cost)
@@ -438,31 +458,35 @@ func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 		}
 	}
 
-	//   2) Today (>= today): query hot logs table ONLY
-	if !endDay.Before(today) {
-		var todayRow struct {
+	//   2) Unrolled days use the same settled rows as SyncDailyStatsRange.
+	hotLogs := invocation.HotTable(rdb).Where("status <> ?", "pending").Session(&gorm.Session{})
+	for day := hotStart; !day.After(endDay) && !day.After(today) && !day.Before(startDay); day = day.AddDate(0, 0, 1) {
+		var dayRow struct {
 			Reqs   int64           `gorm:"column:reqs"`
 			Toks   int64           `gorm:"column:toks"`
 			Cost   decimal.Decimal `gorm:"column:cost"`
 			ActTok int64           `gorm:"column:act_tok"`
 			ActUsr int64           `gorm:"column:act_usr"`
 		}
-		tEndUTC := today.AddDate(0, 0, 1).UTC()
-		_ = invocation.HotTable(rdb).
+		tEndUTC := day.AddDate(0, 0, 1).UTC()
+		if err := hotLogs.
 			Select(`COUNT(*) AS reqs,
 				COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS toks,
 				COALESCE(SUM(cost_usd), 0) AS cost,
 				COUNT(DISTINCT NULLIF(api_key_id, 0)) AS act_tok,
 				COUNT(DISTINCT org_id) AS act_usr`).
-			Where("created_at >= ? AND created_at < ?", today.UTC(), tEndUTC).
-			Scan(&todayRow).Error
-		if todayRow.Reqs > 0 {
-			g := ensureDay(todayStr)
-			g.requests += todayRow.Reqs
-			g.tokens += todayRow.Toks
-			g.cost = g.cost.Add(todayRow.Cost)
-			g.actTok = todayRow.ActTok
-			g.actUsr = todayRow.ActUsr
+			Where("created_at >= ? AND created_at < ?", day.UTC(), tEndUTC).
+			Scan(&dayRow).Error; err != nil {
+			fail(c, http.StatusInternalServerError, "query finance statistics failed")
+			return
+		}
+		if dayRow.Reqs > 0 {
+			g := ensureDay(day.Format(time.DateOnly))
+			g.requests += dayRow.Reqs
+			g.tokens += dayRow.Toks
+			g.cost = g.cost.Add(dayRow.Cost)
+			g.actTok = dayRow.ActTok
+			g.actUsr = dayRow.ActUsr
 		}
 		if hasDateFilter {
 			var tModels []struct {
@@ -470,11 +494,14 @@ func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 				Cnt   int64           `gorm:"column:cnt"`
 				Cost  decimal.Decimal `gorm:"column:cost"`
 			}
-			_ = invocation.HotTable(rdb).
+			if err := hotLogs.
 				Select("model, COUNT(*) AS cnt, COALESCE(SUM(cost_usd), 0) AS cost").
-				Where("created_at >= ? AND created_at < ?", today.UTC(), tEndUTC).
+				Where("created_at >= ? AND created_at < ?", day.UTC(), tEndUTC).
 				Group("model").
-				Scan(&tModels).Error
+				Scan(&tModels).Error; err != nil {
+				fail(c, http.StatusInternalServerError, "query finance statistics failed")
+				return
+			}
 			for _, tm := range tModels {
 				modelCount[tm.Model] += tm.Cnt
 				modelCost[tm.Model] = modelCost[tm.Model].Add(tm.Cost)
@@ -483,10 +510,13 @@ func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 	}
 
 	var topups []TopupOrder
-	_ = rdb.Model(&TopupOrder{}).
+	if err := rdb.Model(&TopupOrder{}).
 		Select("paid_at, amount_usd").
 		Where("status = ? AND paid_at >= ? AND paid_at < ?", topupPaid, rangeStartUTC.Unix(), rangeEndUTC.Unix()).
-		Find(&topups).Error
+		Find(&topups).Error; err != nil {
+		fail(c, http.StatusInternalServerError, "query finance statistics failed")
+		return
+	}
 	for _, tp := range topups {
 		d := time.Unix(tp.PaidAt, 0).In(loc).Format("2006-01-02")
 		g := ensureDay(d)
@@ -494,10 +524,16 @@ func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 	}
 
 	var totalUsers int64
-	_ = rdb.Model(&identity.User{}).Count(&totalUsers).Error
+	if err := rdb.Model(&identity.User{}).Count(&totalUsers).Error; err != nil {
+		fail(c, http.StatusInternalServerError, "query finance statistics failed")
+		return
+	}
 	var retainedTotal decimal.Decimal
-	_ = rdb.Model(&ledger.Account{}).Where("type = ?", ledger.AccountUserCredit).
-		Select("COALESCE(SUM(posted_balance), 0)").Scan(&retainedTotal).Error
+	if err := rdb.Model(&ledger.Account{}).Where("type = ?", ledger.AccountUserCredit).
+		Select("COALESCE(SUM(posted_balance), 0)").Scan(&retainedTotal).Error; err != nil {
+		fail(c, http.StatusInternalServerError, "query finance statistics failed")
+		return
+	}
 
 	if !hasDateFilter {
 		var allHist []struct {
@@ -505,26 +541,32 @@ func (s *Server) v1FinanceDailyStats(c *gin.Context) {
 			Count     int64           `gorm:"column:count"`
 			TotalCost decimal.Decimal `gorm:"column:total_cost"`
 		}
-		_ = rdb.Model(&invocation.UsageDailyStat{}).
+		if err := rdb.Model(&invocation.UsageDailyStat{}).
 			Select("model, COALESCE(SUM(request_count), 0) AS count, COALESCE(SUM(cost_usd), 0) AS total_cost").
-			Where("stat_date < ?", todayStr).
+			Where("stat_date < ?", hotStart.Format(time.DateOnly)).
 			Group("model").
-			Scan(&allHist).Error
+			Scan(&allHist).Error; err != nil {
+			fail(c, http.StatusInternalServerError, "query finance statistics failed")
+			return
+		}
 		for _, r := range allHist {
 			modelCount[r.Model] += r.Count
 			modelCost[r.Model] = modelCost[r.Model].Add(r.TotalCost)
 		}
-		var allToday []struct {
+		var allHot []struct {
 			Model     string          `gorm:"column:model"`
 			Count     int64           `gorm:"column:count"`
 			TotalCost decimal.Decimal `gorm:"column:total_cost"`
 		}
-		_ = invocation.HotTable(rdb).
+		if err := hotLogs.
 			Select("model, COUNT(*) AS count, COALESCE(SUM(cost_usd), 0) AS total_cost").
-			Where("created_at >= ?", today.UTC()).
+			Where("created_at >= ? AND created_at < ?", hotStart.UTC(), rangeEndUTC).
 			Group("model").
-			Scan(&allToday).Error
-		for _, r := range allToday {
+			Scan(&allHot).Error; err != nil {
+			fail(c, http.StatusInternalServerError, "query finance statistics failed")
+			return
+		}
+		for _, r := range allHot {
 			modelCount[r.Model] += r.Count
 			modelCost[r.Model] = modelCost[r.Model].Add(r.TotalCost)
 		}

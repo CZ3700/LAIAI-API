@@ -1,0 +1,17 @@
+{
+  "status_code": "狀態碼",
+  "latency_ms": "耗時（毫秒）",
+  "preview_item": "預覽第 {{index}} 項，共 {{total}} 項",
+  "copy_id": "複製{{field}}",
+  "export_tip": "依目前的篩選條件匯出 CSV，最多 {{limit}} 筆。",
+  "export_columns": "匯出檔案包含以下 {{total}} 欄",
+  "export_limit": "目前清單共 {{total}} 筆，最多匯出 {{limit}} 筆。若要匯出全部，請縮小日期範圍或增加篩選條件。",
+  "task_missing": "找不到任務，請重新整理清單。",
+  "task_unavailable": "任務服務暫時無法使用，請稍後再試。",
+  "sync_failed": "同步任務狀態失敗",
+  "cancel_failed": "取消任務失敗",
+  "cancel_unavailable": "目前狀態下無法取消任務，請重新整理後查看。",
+  "cancel_requested": "已送出取消請求，等待任務更新。",
+  "cancel_refunded": "任務已取消，預扣金額已退回。",
+  "cancelled": "已取消"
+}

@@ -1,274 +1,4 @@
-/* ==========================================================================
-   插件 DocsApi 文档 - 独立 CSS 样式表 (DocsApi.css)
-   说明：修改本文件仅影响 插件 DocsApi 系统 (路由 /docs 及 插件文档管理)
-   绝不会影响 站点插件/站点门户增强插件 (Site Portal DOCS)
-   ========================================================================== */
-
-/* 1. 基础容器与头部按钮 */
-.docs-api-system .docs-header-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  border: none;
-  border-radius: 0;
-  background: transparent;
-  color: #71717a;
-  cursor: pointer;
-  transition: color 0.2s ease, filter 0.2s ease;
-  text-decoration: none;
-  padding: 0;
-  flex-shrink: 0;
-  box-shadow: none;
-}
-.docs-api-system .docs-header-icon-btn:hover {
-  color: #18181b;
-  background: transparent;
-}
-.dark .docs-api-system .docs-header-icon-btn {
-  color: #a1a1aa;
-}
-.dark .docs-api-system .docs-header-icon-btn:hover {
-  color: #fafafa;
-  background: transparent;
-}
-
-/* 2. 分类标签按钮 — 与页面 zinc 中性主色一致 */
-.docs-api-system .docs-category-btn {
-  color: var(--muted-foreground, #71717a);
-  background: transparent;
-  border: 1px solid transparent;
-  transition: all 0.25s ease;
-}
-.docs-api-system .docs-category-btn:hover {
-  color: var(--foreground, #09090b);
-  background: rgba(24, 24, 27, 0.06);
-}
-.dark .docs-api-system .docs-category-btn:hover,
-body[data-theme='dark'] .docs-api-system .docs-category-btn:hover {
-  color: #fafafa;
-  background: rgba(250, 250, 250, 0.08);
-}
-.docs-api-system .docs-category-btn.active,
-.docs-api-system .docs-category-btn.active:hover {
-  background: #18181b;
-  color: #fafafa;
-  font-weight: 600;
-  box-shadow: none;
-}
-.dark .docs-api-system .docs-category-btn.active,
-.dark .docs-api-system .docs-category-btn.active:hover,
-body[data-theme='dark'] .docs-api-system .docs-category-btn.active,
-body[data-theme='dark'] .docs-api-system .docs-category-btn.active:hover {
-  background: #fafafa;
-  color: #18181b;
-}
-
-/* 顶栏毛玻璃：与控制台及模型广场对齐 */
-.docs-api-system .docs-top-nav-glass,
-.cyber-hacker-docs .docs-top-nav-glass {
-  -webkit-backdrop-filter: blur(18px) saturate(180%) !important;
-  backdrop-filter: blur(18px) saturate(180%) !important;
-}
-
-[data-theme='light'] .docs-api-system .docs-top-nav-glass,
-body[data-theme='light'] .docs-api-system .docs-top-nav-glass,
-[data-theme='light'] .cyber-hacker-docs .docs-top-nav-glass,
-body[data-theme='light'] .cyber-hacker-docs .docs-top-nav-glass {
-  -webkit-backdrop-filter: blur(16px) !important;
-  backdrop-filter: blur(16px) !important;
-}
-
-/* 3. Markdown 文章视觉排版 (Fumadocs 极简科技风) */
-.docs-api-system #docs-main-content {
-  scroll-behavior: smooth;
-  scroll-padding-top: 72px;
-}
-.docs-api-system .docs-content-article h1 {
-  font-size: 2.1rem;
-  font-weight: 800;
-  letter-spacing: -0.03em;
-  margin-top: 0;
-  margin-bottom: 0;
-  padding-bottom: 0;
-  border-bottom: none;
-  color: #0f172a;
-  background: linear-gradient(135deg, #0f172a 0%, #334155 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-}
-body[data-theme='dark'] .docs-api-system .docs-content-article h1 {
-  background: linear-gradient(135deg, #f8fafc 0%, #cbd5e1 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-}
-.docs-api-system .docs-content-article h2 {
-  font-size: 1.4rem;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  margin-top: 2.2rem;
-  margin-bottom: 1rem;
-  color: #1e293b;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid rgba(226, 232, 240, 0.8);
-}
-body[data-theme='dark'] .docs-api-system .docs-content-article h2 {
-  color: #f1f5f9;
-  border-bottom-color: rgba(39, 39, 42, 0.8);
-}
-.docs-api-system .docs-content-article h2::before {
-  content: '';
-  display: inline-block;
-  width: 4px;
-  height: 1.1em;
-  background: linear-gradient(180deg, #18181b 0%, #71717a 100%);
-  border-radius: 4px;
-}
-body[data-theme='dark'] .docs-api-system .docs-content-article h2::before {
-  background: linear-gradient(180deg, #fafafa 0%, #a1a1aa 100%);
-}
-.docs-api-system .docs-content-article h3 {
-  font-size: 1.12rem;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  margin-top: 1.8rem;
-  margin-bottom: 0.75rem;
-  color: #334155;
-}
-body[data-theme='dark'] .docs-api-system .docs-content-article h3 {
-  color: #cbd5e1;
-}
-.docs-api-system .docs-content-article p {
-  margin-top: 0;
-  margin-bottom: 1.25rem;
-  line-height: 1.75;
-  color: #334155;
-}
-body[data-theme='dark'] .docs-api-system .docs-content-article p {
-  color: #cbd5e1;
-}
-.docs-api-system .docs-content-article :not(pre) > code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.84em;
-  padding: 0.2rem 0.45rem;
-  border-radius: 6px;
-  background: rgba(24, 24, 27, 0.06);
-  border: 1px solid rgba(24, 24, 27, 0.12);
-  color: #3f3f46;
-  font-weight: 500;
-}
-body[data-theme='dark'] .docs-api-system .docs-content-article :not(pre) > code {
-  background: rgba(250, 250, 250, 0.08);
-  border-color: rgba(250, 250, 250, 0.14);
-  color: #d4d4d8;
-}
-.docs-api-system .docs-content-article table {
-  display: block;
-  width: max-content;
-  min-width: 100%;
-  max-width: 100%;
-  border-collapse: separate;
-  border-spacing: 0;
-  margin-top: 1.5rem;
-  margin-bottom: 1.5rem;
-  font-size: 13.5px;
-  border: 1px solid #e2e8f0;
-  border-radius: 12px;
-  overflow-x: auto;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
-}
-body[data-theme='dark'] .docs-api-system .docs-content-article table {
-  border-color: #27272a;
-}
-.docs-api-system .docs-content-article th {
-  background: #f1f5f9;
-  border-bottom: 1px solid #e2e8f0;
-  padding: 10px 14px;
-  font-weight: 600;
-  text-align: left;
-  color: #0f172a !important;
-}
-body[data-theme='dark'] .docs-api-system .docs-content-article th {
-  background: #1f1f23;
-  border-bottom-color: #27272a;
-  color: #f8fafc !important;
-}
-.docs-api-system .docs-content-article td {
-  border-bottom: 1px solid #e2e8f0;
-  padding: 10px 14px;
-  color: #334155 !important;
-  transition: background 0.15s ease;
-}
-body[data-theme='dark'] .docs-api-system .docs-content-article td {
-  border-bottom-color: #27272a;
-  color: #cbd5e1 !important;
-}
-.docs-api-system .docs-content-article td code,
-.docs-api-system .docs-content-article th code {
-  color: #3f3f46 !important;
-  background: rgba(24, 24, 27, 0.06) !important;
-  border: 1px solid rgba(24, 24, 27, 0.12) !important;
-}
-body[data-theme='dark'] .docs-api-system .docs-content-article td code,
-body[data-theme='dark'] .docs-api-system .docs-content-article th code {
-  color: #d4d4d8 !important;
-  background: rgba(250, 250, 250, 0.08) !important;
-  border-color: rgba(250, 250, 250, 0.14) !important;
-}
-.docs-api-system .docs-content-article tr:last-child td {
-  border-bottom: none;
-}
-.docs-api-system .docs-content-article tr:hover td {
-  background: rgba(24, 24, 27, 0.03);
-}
-body[data-theme='dark'] .docs-api-system .docs-content-article tr:hover td {
-  background: rgba(250, 250, 250, 0.04);
-}
-.docs-api-system .docs-content-article blockquote {
-  border-left: 4px solid #a1a1aa;
-  background: linear-gradient(135deg, rgba(24, 24, 27, 0.04) 0%, rgba(24, 24, 27, 0.02) 100%);
-  padding: 12px 18px;
-  margin: 1.5rem 0;
-  border-radius: 0 8px 8px 0;
-}
-body[data-theme='dark'] .docs-api-system .docs-content-article blockquote {
-  border-left-color: #52525b;
-  background: linear-gradient(135deg, rgba(250, 250, 250, 0.05) 0%, rgba(250, 250, 250, 0.02) 100%);
-}
-.docs-api-system .docs-content-article blockquote p,
-.docs-api-system .docs-content-article blockquote span,
-.docs-api-system .docs-content-article blockquote div {
-  margin: 0;
-  color: #334155 !important;
-  font-style: normal;
-}
-body[data-theme='dark'] .docs-api-system .docs-content-article blockquote p,
-body[data-theme='dark'] .docs-api-system .docs-content-article blockquote span,
-body[data-theme='dark'] .docs-api-system .docs-content-article blockquote div {
-  color: #cbd5e1 !important;
-}
-.docs-api-system .docs-content-article a {
-  color: #3b82f6;
-  text-decoration: none;
-}
-.docs-api-system .docs-content-article a:hover {
-  text-decoration: underline;
-}
-.docs-api-system .docs-content-article ul,
-.docs-api-system .docs-content-article ol {
-  margin-bottom: 16px;
-  padding-left: 20px;
-}
-.docs-api-system .docs-content-article li {
-  margin-bottom: 6px;
-  line-height: 1.6;
-}
-
-/* 4. 滚动条与步骤条 */
+/* Styles for the document editor. Public articles use docsReader.css. */
 .docs-api-system .docs-sidebar-scroll::-webkit-scrollbar {
   width: 4px;
   height: 4px;
@@ -291,40 +21,6 @@ body[data-theme='dark'] .docs-api-system .docs-sidebar-scroll::-webkit-scrollbar
   scrollbar-width: none !important;
 }
 
-.docs-api-system .docs-steps-container {
-  counter-reset: step-counter;
-  border-left: 2px solid var(--border-custom);
-  margin-left: 1rem;
-  padding-left: 1.5rem;
-  position: relative;
-  margin-top: 1.5rem;
-  margin-bottom: 1.5rem;
-}
-.docs-api-system .docs-steps-container h3,
-.docs-api-system .docs-steps-container h2 {
-  counter-increment: step-counter;
-  position: relative;
-}
-.docs-api-system .docs-steps-container h3::before,
-.docs-api-system .docs-steps-container h2::before {
-  content: counter(step-counter);
-  position: absolute;
-  left: -2.25rem;
-  top: 0.15rem;
-  width: 1.5rem;
-  height: 1.5rem;
-  background: var(--background);
-  border: 2px solid var(--border-custom);
-  border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 0.75rem;
-  font-weight: 700;
-  color: var(--foreground);
-}
-
-/* 5. 后台文档管理 (DocsManager) 独立样式 */
 .docs-api-system .ant-tree .ant-tree-treenode {
   display: flex !important;
   align-items: center !important;
@@ -381,6 +77,9 @@ body[data-theme='dark'] .docs-api-system .docs-sidebar-scroll::-webkit-scrollbar
   width: 100% !important;
   min-width: 0 !important;
 }
+.docs-api-system .ant-tree-title { flex: 1; min-width: 0; }
+.docs-api-system .docs-sidebar-scroll { min-height: 0; overscroll-behavior: contain; }
+.docs-api-system .docs-outline-create button { min-width: 0; }
 .docs-api-system .tree-actions-btn {
   opacity: 0;
   transition: opacity 0.15s, transform 0.15s;
@@ -478,269 +177,81 @@ body:has(.docs-api-system .medium-zoom-image--opened) .docs-api-system .md-edito
   overflow: hidden;
 }
 
-/* ==========================================================================
-   6. DocsApi Warm Paper & Terracotta Theme Sync (.docs-warm-paper)
-   Strictly scoped to RelayAPI documentation view; leaves DocsManager & portal untouched.
-   ========================================================================== */
-.docs-api-system.docs-warm-paper {
-  --laiai-mark-a: #D97757;
-  --laiai-mark-b: #C96442;
-  --laiai-mark-c: #B5502E;
-  --laiai-mark-d: #8F3D22;
-  --laiai-mark-glint: #FAF9F5;
+.docs-api-system .docs-languages {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 230px;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ui-border) transparent;
+}
+.docs-api-system .docs-languages button:hover { color: var(--ui-accent) !important; }
+.docs-api-system .docs-edit-head > button:disabled { cursor: progress !important; opacity: .65; }
+.docs-api-system .docs-edit-head input { min-width: 0; }
+.docs-api-system .docs-edit-meta > div { max-width: 100%; }
+.docs-api-system .docs-edit-meta select { max-width: 100%; text-overflow: ellipsis; }
+.docs-api-system :is(.docs-edit-head,.docs-edit-meta,.docs-languages) :is(input,select,button):focus-visible {
+  outline: 2px solid var(--ui-accent) !important;
+  outline-offset: -2px;
+}
+.docs-api-system .tree-node-row:focus-within .tree-actions-btn { opacity: 1; transform: none; }
+.docs-api-system .md-editor { --md-bk-color: var(--ui-panel); --md-color: var(--ui-ink); --md-border-color: var(--ui-line); }
+
+/* Keep endpoints, request methods and identifiers readable in narrow previews. */
+.docs-api-system .md-editor-preview table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+.docs-api-system .md-editor-preview :is(th, td) {
+  min-width: 7.5em;
+  max-width: 32rem;
+  vertical-align: top;
+}
+.docs-api-system .md-editor-preview th { white-space: nowrap; }
+.docs-api-system .md-editor-preview :is(th,td) code {
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+@media (hover: none) {
+  .docs-api-system .tree-node-row .tree-actions-btn { opacity: 1; transform: none; }
+}
+@media (max-width: 767px) {
+  .docs-api-system .docs-outline-create button { min-height: 40px; height: auto !important; padding-block: 8px !important; }
+  .docs-api-system .docs-outline-create button:last-child { background: var(--ui-ink) !important; color: var(--ui-panel) !important; }
+  .docs-api-system .docs-outline-create button:focus-visible,
+  .docs-api-system input[type="search"]:focus-visible { outline: 2px solid var(--ui-accent) !important; }
+  .docs-api-system input[type="search"] { font-size: 16px !important; }
+  .docs-api-system .ant-tree .ant-tree-treenode { min-height: 44px !important; border-bottom: 1px solid var(--ui-line); border-radius: 0; }
+  .docs-api-system .ant-tree .ant-tree-switcher { width: 28px !important; height: 40px !important; }
+  .docs-api-system .ant-tree .ant-tree-switcher-noop { width: 10px !important; }
+  .docs-api-system .ant-tree .ant-tree-node-content-wrapper { height: auto !important; min-height: 40px; }
+  .docs-api-system .tree-node-row > span[title] { white-space: normal !important; overflow-wrap: anywhere; line-height: 1.4; }
+  .docs-api-system .tree-node-row .tree-actions-btn { opacity: 1; transform: none; }
+  .docs-api-system .tree-actions-btn button { width: 30px !important; height: 36px !important; }
+  .docs-api-system .tree-actions-btn button .anticon { font-size: 14px !important; }
+  .docs-api-system .docs-edit-head > div { flex-basis: 100% !important; }
+  .docs-api-system .docs-edit-head > button { flex: 1; }
+  .docs-api-system .docs-edit-meta > div { width: 100%; justify-content: space-between; }
+  .docs-api-system .docs-edit-meta :is(select,input) { min-width: 0 !important; max-width: 58%; }
+  .docs-api-system .docs-languages button { min-height: 38px; }
 }
 
-html[data-theme='dark'] .docs-api-system.docs-warm-paper,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper,
-.dark .docs-api-system.docs-warm-paper {
-  --laiai-mark-a: #F1B397;
-  --laiai-mark-b: #DC7A54;
-  --laiai-mark-c: #C96442;
-  --laiai-mark-d: #A34D30;
-  --laiai-mark-glint: #1B1A18;
+.docs-translation-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ui-muted);
+  font-size: 13px;
 }
-
-.docs-api-system.docs-warm-paper .docs-header-icon-btn {
-  color: rgba(20, 20, 19, 0.56);
-}
-.docs-api-system.docs-warm-paper .docs-header-icon-btn:hover {
-  color: #141413;
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-header-icon-btn,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-header-icon-btn,
-.dark .docs-api-system.docs-warm-paper .docs-header-icon-btn {
-  color: rgba(249, 248, 244, 0.58);
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-header-icon-btn:hover,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-header-icon-btn:hover,
-.dark .docs-api-system.docs-warm-paper .docs-header-icon-btn:hover {
-  color: #F9F8F4;
-}
-
-.docs-api-system.docs-warm-paper .docs-category-btn {
-  color: rgba(20, 20, 19, 0.62);
-}
-.docs-api-system.docs-warm-paper .docs-category-btn:hover {
-  color: #141413;
-  background: rgba(20, 20, 19, 0.05);
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-category-btn,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-category-btn,
-.dark .docs-api-system.docs-warm-paper .docs-category-btn {
-  color: rgba(249, 248, 244, 0.62);
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-category-btn:hover,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-category-btn:hover,
-.dark .docs-api-system.docs-warm-paper .docs-category-btn:hover {
-  color: #F9F8F4;
-  background: rgba(249, 248, 244, 0.08);
-}
-
-.docs-api-system.docs-warm-paper .docs-category-btn.active,
-.docs-api-system.docs-warm-paper .docs-category-btn.active:hover {
-  background: #C96442;
-  color: #ffffff;
-  font-weight: 600;
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-category-btn.active,
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-category-btn.active:hover,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-category-btn.active,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-category-btn.active:hover,
-.dark .docs-api-system.docs-warm-paper .docs-category-btn.active,
-.dark .docs-api-system.docs-warm-paper .docs-category-btn.active:hover {
-  background: #DC7A54;
-  color: #ffffff;
-}
-
-.docs-api-system.docs-warm-paper .docs-content-article h1 {
-  color: #141413;
-  background: none;
-  -webkit-background-clip: border-box;
-  -webkit-text-fill-color: currentColor;
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article h1,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article h1,
-.dark .docs-api-system.docs-warm-paper .docs-content-article h1 {
-  color: #F9F8F4;
-  background: none;
-  -webkit-text-fill-color: currentColor;
-}
-
-.docs-api-system.docs-warm-paper .docs-content-article h2 {
-  color: #141413;
-  border-bottom-color: #E7E3DA;
-}
-.docs-api-system.docs-warm-paper .docs-content-article h2::before {
-  background: linear-gradient(180deg, #C96442 0%, #B5502E 100%);
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article h2,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article h2,
-.dark .docs-api-system.docs-warm-paper .docs-content-article h2 {
-  color: #F9F8F4;
-  border-bottom-color: rgba(255, 255, 255, 0.10);
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article h2::before,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article h2::before,
-.dark .docs-api-system.docs-warm-paper .docs-content-article h2::before {
-  background: linear-gradient(180deg, #DC7A54 0%, #E69A78 100%);
-}
-
-.docs-api-system.docs-warm-paper .docs-content-article h3 {
-  color: #2A2825;
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article h3,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article h3,
-.dark .docs-api-system.docs-warm-paper .docs-content-article h3 {
-  color: #ECEAE3;
-}
-
-.docs-api-system.docs-warm-paper .docs-content-article p,
-.docs-api-system.docs-warm-paper .docs-content-article li {
-  color: rgba(20, 20, 19, 0.78);
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article p,
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article li,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article p,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article li,
-.dark .docs-api-system.docs-warm-paper .docs-content-article p,
-.dark .docs-api-system.docs-warm-paper .docs-content-article li {
-  color: rgba(249, 248, 244, 0.78);
-}
-
-.docs-api-system.docs-warm-paper .docs-content-article :not(pre) > code,
-.docs-api-system.docs-warm-paper .docs-content-article td code,
-.docs-api-system.docs-warm-paper .docs-content-article th code {
-  background: #F0EDE6 !important;
-  border-color: #E7E3DA !important;
-  color: #B5502E !important;
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article :not(pre) > code,
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article td code,
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article th code,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article :not(pre) > code,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article td code,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article th code,
-.dark .docs-api-system.docs-warm-paper .docs-content-article :not(pre) > code,
-.dark .docs-api-system.docs-warm-paper .docs-content-article td code,
-.dark .docs-api-system.docs-warm-paper .docs-content-article th code {
-  background: #32302C !important;
-  border-color: rgba(255, 255, 255, 0.12) !important;
-  color: #E69A78 !important;
-}
-
-.docs-api-system.docs-warm-paper .docs-content-article .docs-table-wrap table {
-  display: table !important;
-  width: 100% !important;
-  min-width: 100% !important;
-  max-width: none !important;
-  margin: 0 !important;
-  border: 0 !important;
-  border-radius: 0 !important;
-  box-shadow: none !important;
-  background: transparent !important;
-}
-.docs-api-system.docs-warm-paper .docs-content-article table {
-  border-color: #E7E3DA;
-  background: #FDFCF9;
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article table,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article table,
-.dark .docs-api-system.docs-warm-paper .docs-content-article table {
-  border-color: rgba(255, 255, 255, 0.10);
-  background: #242320;
-}
-
-.docs-api-system.docs-warm-paper .docs-content-article th {
-  background: #F0EDE6;
-  border-bottom-color: #E7E3DA;
-  color: #141413 !important;
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article th,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article th,
-.dark .docs-api-system.docs-warm-paper .docs-content-article th {
-  background: #2B2925;
-  border-bottom-color: rgba(255, 255, 255, 0.10);
-  color: #F9F8F4 !important;
-}
-
-.docs-api-system.docs-warm-paper .docs-content-article td {
-  border-bottom-color: #E7E3DA;
-  color: rgba(20, 20, 19, 0.78) !important;
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article td,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article td,
-.dark .docs-api-system.docs-warm-paper .docs-content-article td {
-  border-bottom-color: rgba(255, 255, 255, 0.08);
-  color: rgba(249, 248, 244, 0.78) !important;
-}
-
-.docs-api-system.docs-warm-paper .docs-content-article tr:hover td {
-  background: rgba(201, 100, 66, 0.04);
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article tr:hover td,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article tr:hover td,
-.dark .docs-api-system.docs-warm-paper .docs-content-article tr:hover td {
-  background: rgba(220, 122, 84, 0.06);
-}
-
-.docs-api-system.docs-warm-paper .docs-content-article a {
-  color: #B5502E;
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article a,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article a,
-.dark .docs-api-system.docs-warm-paper .docs-content-article a {
-  color: #E69A78;
-}
-
-.docs-api-system.docs-warm-paper .docs-content-article blockquote {
-  border-left: 4px solid rgba(201, 100, 66, 0.65);
-  background: rgba(240, 237, 230, 0.72);
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article blockquote,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article blockquote,
-.dark .docs-api-system.docs-warm-paper .docs-content-article blockquote {
-  border-left-color: rgba(220, 122, 84, 0.65);
-  background: rgba(36, 35, 32, 0.9);
-}
-.docs-api-system.docs-warm-paper .docs-content-article blockquote p,
-.docs-api-system.docs-warm-paper .docs-content-article blockquote span,
-.docs-api-system.docs-warm-paper .docs-content-article blockquote div {
-  color: rgba(20, 20, 19, 0.8) !important;
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article blockquote p,
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article blockquote span,
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article blockquote div,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article blockquote p,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article blockquote span,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-content-article blockquote div,
-.dark .docs-api-system.docs-warm-paper .docs-content-article blockquote p,
-.dark .docs-api-system.docs-warm-paper .docs-content-article blockquote span,
-.dark .docs-api-system.docs-warm-paper .docs-content-article blockquote div {
-  color: rgba(249, 248, 244, 0.8) !important;
-}
-
-.docs-api-system.docs-warm-paper .docs-steps-container {
-  border-left-color: #E7E3DA;
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-steps-container,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-steps-container,
-.dark .docs-api-system.docs-warm-paper .docs-steps-container {
-  border-left-color: rgba(255, 255, 255, 0.14);
-}
-
-.docs-api-system.docs-warm-paper .docs-steps-container h3::before,
-.docs-api-system.docs-warm-paper .docs-steps-container h2::before {
-  background: #FAF9F5;
-  border-color: #C96442;
-  color: #B5502E;
-}
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-steps-container h3::before,
-html[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-steps-container h2::before,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-steps-container h3::before,
-body[data-theme='dark'] .docs-api-system.docs-warm-paper .docs-steps-container h2::before,
-.dark .docs-api-system.docs-warm-paper .docs-steps-container h3::before,
-.dark .docs-api-system.docs-warm-paper .docs-steps-container h2::before {
-  background: #1B1A18;
-  border-color: #DC7A54;
-  color: #E69A78;
+.docs-translation-status > span { min-width: 0; overflow-wrap: anywhere; }
+.docs-translation-error {
+  flex-basis: 100%;
+  font-size: 13px;
+  color: var(--ant-color-error-text, var(--ui-accent));
 }

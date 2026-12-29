@@ -1,0 +1,102 @@
+.ed-models-nav { display: flex; align-items: center; position: relative; }
+.ed-directory-toggle {
+  display: grid;
+  place-items: center;
+  color: var(--ui-muted);
+  width: 23px;
+  height: 44px;
+  margin-right: -10px;
+  cursor: pointer;
+}
+.ed-directory-toggle[aria-expanded=true] { color: var(--ui-accent); }
+.ed-directory-toggle[aria-expanded=true] svg { transform: rotate(180deg); }
+.ed-directory {
+  --directory-body: min(420px, 62svh, calc(100svh - var(--nav-size) - 108px));
+  position: absolute;
+  width: min(700px, 62vw);
+  left: 50%;
+  top: calc(100% + 13px);
+  z-index: 1;
+  transform: translateX(-50%);
+  border-radius: 12px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-canvas);
+  box-shadow: 0 18px 52px -14px #1518122b;
+  color: var(--ui-ink);
+  font: 14px/1.45 var(--sans);
+}
+.ed-directory::before { content: ''; position: absolute; inset: -15px 0 100%; }
+.ed-directory-main { display: grid; grid-template-columns: minmax(130px, 24%) minmax(0,1fr); padding: 16px; gap: 18px; }
+.ed-directory-kinds {
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--ui-line);
+  padding-right: 16px;
+  overflow-y: auto;
+  max-height: var(--directory-body);
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.ed-directory-kinds button, .ed-directory-model, .ed-directory-api, .ed-directory-results li,
+.ed-directory-heading, .ed-directory-foot, .ed-directory-foot a { display: flex; align-items: center; }
+.ed-directory-kinds button {
+  justify-content: space-between;
+  gap: 6px;
+  padding: 10px 12px;
+  min-height: 44px;
+  flex: none;
+  text-align: start;
+  color: var(--ed-fg-75);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.ed-directory-kinds button[aria-pressed=true] { background: var(--ui-tint); color: var(--ui-accent); }
+.ed-directory-kinds small { font: 12px var(--mono); }
+.ed-directory-results { display: flex; flex-direction: column; min-width: 0; max-height: var(--directory-body); }
+.ed-directory-heading {
+  color: var(--ui-muted);
+  font-size: 12px;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--ui-line);
+  padding: 6px 66px 10px 8px;
+}
+.ed-directory-results ul {
+  padding: 0;
+  margin: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ui-border) transparent;
+}
+.ed-directory-results li { min-height: 58px; border-bottom: 1px solid var(--ui-line); }
+.ed-directory-results li:last-child { border: none; }
+.ed-directory-model { flex: 1; min-width: 0; gap: 10px; padding: 9px 6px 9px 8px; min-height: inherit; }
+.ed-directory-model > :first-child, .ed-directory-foot a { flex: none; }
+.ed-directory-name { font-weight: 550; overflow-wrap: anywhere; }
+.ed-directory .relay-rate { margin-left: auto; flex: none; max-width: 50%; justify-content: flex-end; text-align: end; }
+.ed-directory .relay-rate b { font-size: 13px; }
+.ed-directory .relay-rate small { font-size: 11px; }
+.ed-directory .relay-rate span { white-space: nowrap; }
+.ed-directory .relay-rate:has(span + span) small { width: 100%; }
+.ed-directory-api { color: var(--ui-muted); gap: 3px; justify-content: center; width: 58px; min-height: 44px; font: 12px var(--mono); }
+.ed-directory-foot { min-height: 54px; justify-content: space-between; gap: 16px; padding: 0 22px; border-top: 1px solid var(--ui-line); }
+.ed-directory-foot small { font-size: 12px; color: var(--ui-muted); }
+.ed-directory-foot a { min-height: 44px; gap: 8px; font-weight: 550; }
+.ed-directory a:hover, .ed-directory-kinds button:hover { color: var(--ui-accent); }
+.ed-directory-results li:is(:hover,:focus-within) { background: var(--ui-hover); }
+.ed-nav .ed-directory :focus-visible { outline-offset: -2px; }
+/* Long translations move the trigger toward the left edge on smaller screens.
+   Anchor the panel to the full header there, keeping the pointer bridge. */
+@media (max-width: 1280px) {
+  .ed-models-nav { position: static; }
+  .ed-directory { top: 100%; width: min(700px, 86vw); }
+}
+@media (max-height: 480px) {
+  .ed-directory-main { padding-block: 8px; }
+  .ed-directory-heading { display: none; }
+}
+@media (prefers-reduced-motion:no-preference) {
+  .ed-directory-toggle svg { transition: transform .2s; }
+  .ed-directory { animation: ed-directory-in .2s var(--ed-ease); }
+  @keyframes ed-directory-in { from { transform: translate(-50%,-6px); opacity: 0; } }
+}

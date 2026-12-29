@@ -1,0 +1,17 @@
+{
+  "status_code": "Mã trạng thái",
+  "latency_ms": "Thời gian xử lý (ms)",
+  "preview_item": "Xem trước mục {{index}} trên {{total}}",
+  "copy_id": "Sao chép {{field}}",
+  "export_tip": "Xuất tối đa {{limit}} dòng khớp bộ lọc ra tệp CSV.",
+  "export_columns": "Tệp gồm {{total}} cột sau",
+  "export_limit": "Danh sách có {{total}} dòng. Mỗi lần chỉ xuất được tối đa {{limit}} dòng. Hãy rút ngắn khoảng thời gian hoặc thêm bộ lọc để xuất đầy đủ kết quả.",
+  "task_missing": "Không tìm thấy tác vụ. Hãy tải lại danh sách.",
+  "task_unavailable": "Dịch vụ tác vụ tạm thời không khả dụng. Hãy thử lại sau.",
+  "sync_failed": "Không thể đồng bộ trạng thái tác vụ",
+  "cancel_failed": "Không thể hủy tác vụ",
+  "cancel_unavailable": "Không thể hủy tác vụ ở trạng thái hiện tại. Hãy tải lại để kiểm tra trạng thái.",
+  "cancel_requested": "Đã gửi yêu cầu hủy. Đang chờ cập nhật trạng thái.",
+  "cancel_refunded": "Đã hủy tác vụ và hoàn lại khoản tiền tạm giữ.",
+  "cancelled": "Đã hủy"
+}

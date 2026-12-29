@@ -1,0 +1,67 @@
+// Administrative billing text only. Database names, rule keys and administrator notes remain verbatim.
+const languages = ['zh', 'zh-tw', 'en', 'es', 'pt', 'ja', 'ko', 'th', 'vi'] as const;
+const copy = {
+  nameRequired: '请填写规则名称|請填寫規則名稱|Enter a rule name|Escribe el nombre de la regla|Informe o nome da regra|ルール名を入力してください|규칙 이름을 입력하세요|กรอกชื่อกฎ|Nhập tên quy tắc',
+  duplicateName: '规则名称已存在|規則名稱已存在|This name is already in use|Este nombre ya existe|Este nome já existe|この名前は使用中です|이미 사용 중인 이름입니다|ชื่อนี้ถูกใช้แล้ว|Tên này đã được dùng',
+  missingRule: '未找到计费规则|找不到計費規則|Rule not found|No se encontró la regla|Regra não encontrada|ルールが見つかりません|규칙을 찾을 수 없습니다|ไม่พบกฎ|Không tìm thấy quy tắc',
+  invalidConfig: '配置格式有误，无法编辑或复制|設定格式錯誤，無法編輯或複製|Invalid configuration. Editing and copying are unavailable.|Configuración inválida. No se puede editar ni copiar.|Configuração inválida. Não é possível editar ou copiar.|設定が無効なため編集・複製できません|설정이 잘못되어 편집 및 복사할 수 없습니다|การตั้งค่าไม่ถูกต้อง แก้ไขหรือคัดลอกไม่ได้|Cấu hình không hợp lệ. Không thể sửa hoặc sao chép.',
+  unsupported: '当前计费类型不支持此规则|目前計費類型不支援此規則|Unsupported rule for this billing type|Regla incompatible con este tipo de cobro|Regra incompatível com este tipo de cobrança|この課金方式では使えないルールです|지원하지 않는 과금 규칙입니다|กฎไม่รองรับการคิดเงินแบบนี้|Loại tính phí này không hỗ trợ quy tắc này',
+  invalidRate: '请填写非负单价，最多 8 位小数|請填寫非負單價，最多 8 位小數|Enter a non-negative price with up to 8 decimals|Introduce un precio no negativo con hasta 8 decimales|Insira um preço não negativo com até 8 casas decimais|0 以上の単価を小数 8 桁以内で入力してください|0 이상 단가를 소수점 8자리까지 입력하세요|กรอกราคาไม่ติดลบ ทศนิยมไม่เกิน 8 ตำแหน่ง|Nhập giá không âm với tối đa 8 chữ số thập phân',
+  invalidSort: '排序必须是整数|排序必須是整數|Use a whole number for sort order|Usa un entero para el orden|Use um inteiro para a ordem|表示順は整数で指定してください|정렬 순서에 정수를 입력하세요|กรอกลำดับเป็นจำนวนเต็ม|Nhập thứ tự bằng số nguyên',
+  tiersRequired: '请至少启用一个完整的计费项|請至少啟用一個完整的計費項|Enable at least one complete price row|Activa al menos una tarifa completa|Ative ao menos uma tarifa completa|料金を 1 件以上設定し有効にしてください|요금을 하나 이상 설정하고 활성화하세요|เปิดใช้ราคาอย่างน้อยหนึ่งรายการให้ครบ|Bật ít nhất một mục giá đầy đủ',
+  invalidTier: '请补全阶梯范围和规格|請補全級距和規格|Complete the tier limits and specifications|Completa los límites y las especificaciones|Preencha os limites e as especificações|段階の上限と仕様を入力してください|구간 범위와 사양을 입력하세요|กรอกช่วงและข้อมูลจำเพาะให้ครบ|Nhập đủ giới hạn và thông số',
+  duplicateTier: '计费项规格重复|計費項規格重複|Duplicate pricing tier|Tramo de precio duplicado|Faixa de preço duplicada|料金の条件が重複しています|중복된 요금 구간입니다|ช่วงราคาซ้ำกัน|Bậc giá trùng lặp',
+  unconfirmed: '未能确认操作结果，请刷新后核对|無法確認操作結果，請重新整理後核對|Update unconfirmed. Refresh to check.|Cambio sin confirmar. Actualiza para comprobar.|Alteração sem confirmação. Atualize para conferir.|結果を確認できません。再読み込みしてください|결과를 확인하려면 새로고침하세요|ยังไม่ยืนยันผล โปรดรีเฟรชเพื่อตรวจสอบ|Chưa xác nhận được. Tải lại để kiểm tra.',
+  unchanged: '没有改动|沒有變更|No changes|Sin cambios|Sem alterações|変更はありません|변경 사항 없음|ไม่มีการเปลี่ยนแปลง|Không có thay đổi',
+  restoreWarning: '默认值将覆盖当前单价、阶梯和配置，无法撤销。|預設值將覆蓋目前單價、級距和設定，無法復原。|This permanently replaces all prices, tiers and settings with their defaults.|Se restablecerán los precios, tramos y ajustes. No se puede deshacer.|Os preços, faixas e ajustes voltarão aos padrões. Não é possível desfazer.|単価、段階、設定を初期値に戻します。元に戻せません。|단가, 구간, 설정을 초기화합니다. 되돌릴 수 없습니다.|ราคา ช่วง และการตั้งค่าจะคืนค่าเริ่มต้น ย้อนกลับไม่ได้|Thay giá, bậc và cài đặt bằng mặc định. Không thể hoàn tác.',
+  scheduleScope: '已保留原有折扣计划，结算不使用这些计划。分时计费请在计费规则中设置。|已保留原有折扣計畫，結算不使用這些計畫。分時計費請在計費規則中設定。|Legacy discount schedules are preserved and excluded from charges. Configure time-based pricing in the billing rule.|Los descuentos programados anteriores se conservan sin aplicarse al cobro. Configura las tarifas horarias en la regla de facturación.|Os descontos agendados antigos são mantidos sem afetar a cobrança. Configure os preços por horário na regra de cobrança.|従来の割引スケジュールは保存されますが、請求には反映されません。時間帯別料金は料金ルールで設定してください。|기존 할인 일정은 보관되며 요금에 적용되지 않습니다. 시간대별 가격은 요금 규칙에서 설정하세요.|ระบบเก็บตารางส่วนลดเดิมไว้โดยไม่นำมาคิดค่าบริการ ตั้งราคาตามช่วงเวลาในกฎการเรียกเก็บเงิน|Lịch giảm giá cũ được giữ lại và không ảnh hưởng đến số tiền phải trả. Đặt giá theo giờ trong quy tắc tính phí.',
+  origin: '规则来源|規則來源|Rule source|Origen|Origem|ルールの種類|규칙 출처|แหล่งที่มา|Nguồn quy tắc',
+  preset: '系统预设|系統預設|Preset|Predefinida|Predefinida|プリセット|기본 규칙|ค่าเริ่มต้น|Có sẵn',
+  manual: '手动添加|手動新增|Manual|Manual|Manual|手動|수동|กำหนดเอง|Thủ công',
+  locked: '系统规则不可删除|系統規則無法刪除|Presets cannot be deleted|No se pueden eliminar las reglas predefinidas|Não é possível excluir regras predefinidas|プリセットは削除できません|기본 규칙은 삭제할 수 없습니다|ลบกฎเริ่มต้นไม่ได้|Không thể xóa quy tắc có sẵn',
+  search: '搜索名称或 PID|搜尋名稱或 PID|Search by name or PID|Buscar por nombre o PID|Buscar por nome ou PID|名前または PID で検索|이름 또는 PID 검색|ค้นหาชื่อหรือ PID|Tìm tên hoặc PID',
+  copy: '复制计费规则|複製計費規則|Copy pricing rule|Copiar regla de precios|Copiar regra de preço|料金ルールを複製|요금 규칙 복사|คัดลอกกฎราคา|Sao chép quy tắc giá',
+  copyHint: '复制全部计费设置并生成新 PID。|複製全部計費設定並產生新 PID。|Copies all settings and generates a new PID.|Copia todos los ajustes y genera un PID nuevo.|Copia todas as configurações e gera um novo PID.|全設定を複製し、新しい PID を生成します。|모든 설정을 복사하고 새 PID를 생성합니다.|คัดลอกการตั้งค่าทั้งหมดและสร้าง PID ใหม่|Sao chép mọi cài đặt và tạo PID mới.',
+  general: '通用|通用|General|General|Geral|共通|일반|ทั่วไป|Chung',
+  vendor: '模型专属|模型專用|Model-specific|Por modelo|Por modelo|モデル専用|모델별|เฉพาะโมเดล|Theo mô hình',
+  searchRule: '搜索规则或备注|搜尋規則或備註|Find a rule or note|Buscar regla o nota|Buscar regra ou nota|ルールやメモを検索|규칙 또는 메모 검색|ค้นหากฎหรือบันทึก|Tìm quy tắc hoặc ghi chú',
+  expand: '展开全部|展開全部|Show all|Ver todo|Mostrar tudo|すべて表示|모두 보기|แสดงทั้งหมด|Hiện tất cả',
+  collapse: '收起|收合|Show less|Ver menos|Mostrar menos|折りたたむ|접기|แสดงน้อยลง|Thu gọn',
+  chart: '一周倍率图|每週倍率圖|Weekly multipliers|Multiplicadores semanales|Multiplicadores semanais|週間倍率|주간 배율|ตัวคูณรายสัปดาห์|Hệ số theo tuần',
+  chartHint: '1 为原价，0 为免费。具体时段优先于全天倍率。|1 為原價，0 為免費。指定時段優先於全天倍率。|1 is the base rate and 0 is free. Time slots override all-day rates.|1 es la tarifa base y 0 es gratis. Los horarios prevalecen sobre el día completo.|1 é a tarifa base e 0 é grátis. Os horários têm prioridade sobre o dia inteiro.|1 は基本料金、0 は無料です。時間帯が終日より優先されます。|1은 기본 요금, 0은 무료입니다. 시간대가 종일 요금보다 우선합니다.|1 คือราคาปกติ 0 คือฟรี ช่วงเวลามีผลก่อนอัตราทั้งวัน|1 là giá gốc, 0 là miễn phí. Khung giờ ưu tiên hơn giá cả ngày.',
+  billingTime: '计费时区|計費時區|Billing time|Hora de cobro|Hora de cobrança|課金時刻|과금 시간|เวลาคิดเงิน|Giờ tính phí',
+  clockHint: '计费按 UTC+8。后台时区录入的时段会自动换算，全天规则按 UTC+8 的星期执行。|計費採 UTC+8。後台時段自動換算，全天規則依 UTC+8 的星期執行。|Billing uses UTC+8. Admin times are converted. All-day rules follow UTC+8 weekdays.|El cobro usa UTC+8. Se convierten las horas de administración. Los días completos siguen UTC+8.|A cobrança usa UTC+8. Os horários administrativos são convertidos. Dias inteiros seguem UTC+8.|課金は UTC+8 基準です。管理時刻は変換され、終日設定は UTC+8 の曜日に従います。|과금은 UTC+8 기준입니다. 관리자 시간은 변환되고 종일 규칙은 UTC+8 요일을 따릅니다.|คิดเงินตาม UTC+8 เวลาแอดมินจะแปลงอัตโนมัติ กฎทั้งวันยึดวันตาม UTC+8|Tính phí theo UTC+8. Giờ quản trị được quy đổi. Ngày trọn vẹn tính theo UTC+8.',
+  remainder: '未规划时段|未規劃時段|Outside slots|Fuera de horario|Fora dos horários|時間帯外|지정 시간 외|นอกช่วงเวลา|Ngoài khung giờ',
+  timeRequired: '请至少添加一条时段或全天规则|請至少新增一條時段或全天規則|Add a time slot or an all-day rule|Añade un horario o una regla de día completo|Adicione um horário ou uma regra diária|時間帯または終日を追加してください|시간대 또는 종일 규칙을 추가하세요|เพิ่มช่วงเวลาหรือกฎทั้งวัน|Thêm khung giờ hoặc quy tắc cả ngày',
+  invalidTime: '请选择有效且不同的起止时间|請選擇有效且不同的起迄時間|Select valid, different start and end times|Elige horas de inicio y fin válidas y distintas|Escolha um início e fim válidos e diferentes|異なる有効な開始・終了時刻を設定してください|시작과 종료 시간을 다르게 설정하세요|เลือกเวลาเริ่มและสิ้นสุดที่ถูกต้องและต่างกัน|Chọn giờ bắt đầu và kết thúc hợp lệ, khác nhau',
+  invalidMultiplier: '请填写非负倍率|請填寫非負倍率|Enter a non-negative multiplier|Introduce un multiplicador no negativo|Informe um multiplicador não negativo|0 以上の倍率を入力してください|0 이상의 배율을 입력하세요|กรอกตัวคูณไม่ติดลบ|Nhập hệ số không âm',
+  overlap: '时段重叠，请调整|時段重疊，請調整|Adjust overlapping slots|Ajusta los horarios superpuestos|Ajuste os horários sobrepostos|重複する時間帯を修正してください|겹치는 시간대를 조정하세요|ปรับช่วงเวลาที่ทับซ้อน|Điều chỉnh khung giờ trùng nhau',
+  claude1h: '未设或为 0 时按 5 分钟写入价的 1.5 倍计算。|未設定或為 0 時採 5 分鐘寫入價的 1.5 倍。|Blank or zero uses 1.5 × the 5-minute write rate.|Vacío o cero usa 1,5 × la tarifa de escritura de 5 minutos.|Em branco ou zero usa 1,5 × o preço de gravação de 5 minutos.|空欄または 0 は 5 分書込単価の 1.5 倍です。|비어 있거나 0이면 5분 쓰기 단가의 1.5배입니다.|หากว่างหรือ 0 ใช้ 1.5 เท่าของราคาเขียน 5 นาที|Để trống hoặc 0 dùng 1,5 lần giá ghi 5 phút.',
+  kimiHint: '填 0 使用默认价。读取按输入价的 0.1 倍，5 分钟写入按输入价，1 小时写入按 5 分钟价的两倍。|填 0 使用預設價。讀取按輸入價的 0.1 倍，5 分鐘寫入按輸入價，1 小時為 5 分鐘價的兩倍。|Zero uses defaults. Read is 0.1 × input. A 5-minute write costs the input rate and 1 hour costs twice the 5-minute rate.|Con 0 se usa la tarifa predeterminada. Lectura 0,1 × entrada. Escritura 5 min = entrada, 1 h = 2 × 5 min.|Zero usa os padrões. Leitura 0,1 × entrada. Gravação 5 min = entrada, 1 h = 2 × 5 min.|0 は既定値です。読取は入力の 0.1 倍、5 分書込は入力単価、1 時間は 5 分の 2 倍です。|0이면 기본값입니다. 읽기는 입력의 0.1배, 5분 쓰기는 입력 단가, 1시간은 5분의 2배입니다.|0 ใช้ค่าเริ่มต้น อ่าน 0.1 เท่าของอินพุต เขียน 5 นาทีเท่าราคาอินพุต 1 ชั่วโมงเท่ากับ 2 เท่าของ 5 นาที|0 dùng giá mặc định. Đọc bằng 0,1 lần đầu vào. Ghi 5 phút bằng giá đầu vào và 1 giờ gấp đôi giá 5 phút.',
+  tierHint: '上限单位为千 Token，0 表示不限。输入和输出均需符合上限。|上限單位為千 Token，0 表示不限。輸入和輸出均需符合上限。|Limits are in thousands of tokens. Both must match. Zero means unlimited.|Límites en miles de tokens. Ambos deben cumplirse. Cero indica sin límite.|Limites em milhares de tokens. Ambos devem corresponder. Zero é ilimitado.|上限は千トークン単位です。入出力両方が対象で、0 は無制限です。|천 토큰 단위입니다. 입력과 출력 모두 일치해야 하며 0은 무제한입니다.|จำกัดเป็นพันโทเคน ต้องตรงทั้งขาเข้าและขาออก 0 คือไม่จำกัด|Giới hạn tính bằng nghìn token. Cần khớp cả hai. 0 là không giới hạn.',
+  freeImages: '免费输入图数量|免費輸入圖數量|Free input images|Imágenes de entrada gratis|Imagens de entrada grátis|無料の入力画像数|무료 입력 이미지 수|จำนวนภาพขาเข้าฟรี|Số ảnh đầu vào miễn phí',
+  extraImage: '超额输入图单价|超額輸入圖單價|Extra input image price|Precio por imagen adicional|Preço por imagem adicional|超過入力画像の単価|추가 입력 이미지 단가|ราคาต่อภาพส่วนเกิน|Giá mỗi ảnh đầu vào vượt mức',
+  quality: '画质|畫質|Quality|Calidad|Qualidade|画質|화질|คุณภาพ|Chất lượng',
+  text: '文本|文字|Text|Texto|Texto|テキスト|텍스트|ข้อความ|Văn bản',
+  reference: '参考素材|參考素材|References|Referencias|Referências|参照素材|참조 자료|สื่ออ้างอิง|Tư liệu tham chiếu',
+  lowLatency: '低延迟|低延遲|Low latency|Baja latencia|Baixa latência|低遅延|저지연|หน่วงต่ำ|Độ trễ thấp',
+  copyPrices: '将此类型的价格和状态复制给其他类型|將此類型的價格和狀態複製給其他類型|Copy prices and status to other types|Copiar precios y estado a otros tipos|Copiar preços e estado para os demais tipos|他の種類に料金と状態をコピー|다른 유형에 가격과 상태 복사|คัดลอกราคาและสถานะไปยังประเภทอื่น|Sao chép giá và trạng thái sang các loại khác',
+  copiedPrices: '已复制到表单，保存后生效|已複製至表單，儲存後生效|Copied to form. Save to apply.|Copiado. Guarda para aplicar.|Copiado. Salve para aplicar.|フォームにコピー済み。保存で反映されます。|복사했습니다. 저장하면 적용됩니다.|คัดลอกแล้ว บันทึกเพื่อใช้งาน|Đã sao chép. Lưu để áp dụng.',
+  tableHint: '打开一项后填写单价，0 表示免费。停用项可能按兜底价计费。|開啟後填寫單價，0 表示免費。停用項可能依備援價計費。|Enable a row and enter a price. Zero is free. Disabled rows may use fallback pricing.|Activa una fila e indica un precio. Cero es gratis. Las filas desactivadas pueden usar precios alternativos.|Ative uma linha e informe o preço. Zero é grátis. Linhas desativadas podem usar preços alternativos.|行を有効にして単価を設定します。0 は無料です。無効な行は代替価格が適用される場合があります。|행을 활성화하고 단가를 입력하세요. 0은 무료입니다. 비활성 행은 대체 가격이 적용될 수 있습니다.|เปิดแถวและกรอกราคา 0 คือฟรี แถวที่ปิดอาจใช้ราคาสำรอง|Bật mục và nhập giá. 0 là miễn phí. Mục tắt có thể dùng giá dự phòng.',
+  durationUnit: '时长单位|時長單位|Time unit|Unidad de tiempo|Unidade de tempo|時間単位|시간 단위|หน่วยเวลา|Đơn vị thời gian',
+  rateLimit: '上限|上限|Limit|Límite|Limite|上限|한도|ขีดจำกัด|Giới hạn',
+  serverDefault: '默认价|預設價|Base price|Precio base|Preço base|基本料金|기본 요금|ราคาพื้นฐาน|Giá gốc',
+  cacheFive: '需先设置正数的 5 分钟缓存写入价|需先設定正數的 5 分鐘快取寫入價|Set a positive 5-minute cache write price first|Primero indica un precio positivo para la escritura de 5 minutos|Primeiro informe um preço positivo para gravação de 5 minutos|先に 5 分書込単価を正の値にしてください|먼저 5분 쓰기 단가를 양수로 설정하세요|ตั้งราคาเขียนแคช 5 นาทีให้มากกว่าศูนย์ก่อน|Đặt giá ghi bộ nhớ đệm 5 phút lớn hơn 0 trước',
+  audioUnitHint: '更换时长单位不会换算单价。保存前请核对。|更換時長單位不會換算單價。儲存前請核對。|Switching units keeps the entered prices. Review before saving.|Los precios no cambian al cambiar de unidad. Revísalos antes de guardar.|Trocar a unidade mantém os preços. Confira antes de salvar.|単位を変えても単価は変わりません。保存前に確認してください。|시간 단위를 바꿔도 단가는 유지됩니다. 저장 전에 확인하세요.|เปลี่ยนหน่วยแล้วราคาเดิมยังคงอยู่ โปรดตรวจสอบก่อนบันทึก|Đổi đơn vị giữ nguyên giá đã nhập. Kiểm tra trước khi lưu.',
+};
+
+type Labels = Record<keyof typeof copy, string>;
+const rows = Object.entries(copy).map(([key, value]) => [key, value.split('|')] as const);
+const labels = languages.map((_, index) => Object.fromEntries(rows.map(([key, values]) => [key, values[index]])) as Labels);
+
+export function billingLabels(language: string) {
+  const locale = language?.toLowerCase().replace('_', '-') || 'en';
+  if (['zhtw', 'zh-tw', 'zh-hant', 'zh-hk'].includes(locale)) return labels[1];
+  const index = languages.findIndex(lang => lang === locale.split('-')[0]);
+  return labels[index < 0 ? 2 : index];
+}

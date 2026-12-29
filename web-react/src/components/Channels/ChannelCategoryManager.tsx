@@ -1,7 +1,9 @@
-import React, { useState, useEffect } from 'react';
-import { Modal, Table, Button, Space, Form, Input, InputNumber, Switch, message, Popconfirm, Tag } from 'antd';
-import { PlusOutlined, EditOutlined, DeleteOutlined } from '@ant-design/icons';
+import { useEffect, useState } from 'react';
+import { Button, Form, Grid, Input, InputNumber, Modal, Popconfirm, Space, Switch, Table } from 'antd';
+import { DeleteOutlined, EditOutlined, PlusOutlined } from '@ant-design/icons';
+import { isAxiosError } from 'axios';
 import { useTranslation } from 'react-i18next';
+import { localizeClassificationName, toDisplayLocale } from '../../utils/language';
 import request from '../../utils/request';
 import type { ChannelCategory } from '../../types';
 
@@ -12,184 +14,178 @@ interface ChannelCategoryManagerProps {
   mode?: 'category' | 'provider';
 }
 
-const ChannelCategoryManager: React.FC<ChannelCategoryManagerProps> = ({
-  visible,
-  onClose,
-  onUpdate,
-  mode = 'category',
-}) => {
+type Fields = Pick<ChannelCategory, 'name' | 'description' | 'sort_order' | 'is_active'>;
+
+export default function ChannelCategoryManager({
+  visible, onClose, onUpdate, mode = 'category',
+}: ChannelCategoryManagerProps) {
   const { t, i18n } = useTranslation();
-  const isEn = i18n.language === 'en';
-  const isProvider = mode === 'provider';
-  const apiBase = isProvider ? '/channel-configs/providers' : '/channel-categories';
+  const compact = !Grid.useBreakpoint().sm;
+  const provider = mode === 'provider';
+  const path = provider ? '/channel-configs/providers' : '/channel-categories';
   const [items, setItems] = useState<ChannelCategory[]>([]);
   const [loading, setLoading] = useState(false);
-  const [isEditModalVisible, setIsEditModalVisible] = useState(false);
-  const [editingItem, setEditingItem] = useState<ChannelCategory | null>(null);
-  const [form] = Form.useForm();
-
-  const fetchItems = async () => {
-    setLoading(true);
-    try {
-      const resp = await (request.get(apiBase) as any);
-      setItems(Array.isArray(resp) ? resp : (resp?.data || []));
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const [revision, setRevision] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [editor, setEditor] = useState<ChannelCategory | 'new' | null>(null);
+  const [form] = Form.useForm<Fields>();
+  const existing = editor === 'new' ? null : editor;
+  const display = (row: ChannelCategory) => localizeClassificationName(row, i18n.language, t);
 
   useEffect(() => {
-    if (visible) {
-      fetchItems();
-    }
-  }, [visible, apiBase]);
+    if (!visible) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoading(true);
+    setError('');
+    request.get<unknown, ChannelCategory[]>(path, { signal, handleErrorInline: true })
+      .then(rows => {
+        if (!Array.isArray(rows)) throw new Error('Invalid category list');
+        if (!signal.aborted) setItems(rows);
+      })
+      .catch(() => {
+        if (!signal.aborted) {
+          setError('common.request_failed');
+          setItems([]);
+        }
+      })
+      .finally(() => { if (!signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [visible, path, revision]);
 
-  const handleAdd = () => {
-    setEditingItem(null);
-    form.resetFields();
-    setIsEditModalVisible(true);
+  const openEditor = (row?: ChannelCategory) => {
+    setError('');
+    setEditor(row ?? 'new');
   };
 
-  const handleEdit = (item: ChannelCategory) => {
-    setEditingItem(item);
-    form.setFieldsValue({
-      ...item,
-      is_active: !!item.is_active,
-    });
-    setIsEditModalVisible(true);
+  const closeEditor = () => {
+    setEditor(null);
+    setError('');
   };
 
-  const handleDelete = async (id: number) => {
+  const submit = async (remove?: ChannelCategory, values?: Fields) => {
+    if (saving) return;
+    setSaving(true);
+    setError('');
+    const options = { handleErrorInline: true };
     try {
-      await request.delete(`${apiBase}/${id}`);
-      message.success(t('common.success'));
-      await fetchItems();
-      onUpdate();
-    } catch (e) {
-      console.error(e);
-    }
-  };
-
-  const handleSave = async (values: any) => {
-    try {
-      const payload = {
-        ...values,
-        is_active: values.is_active ? 1 : 0,
-      };
-      if (editingItem) {
-        await request.put(`${apiBase}/${editingItem.id}`, payload);
-      } else {
-        await request.post(apiBase, payload);
+      if (remove) {
+        await request.delete(`${path}/${remove.id}`, options);
+      } else if (values) {
+        const payload = {
+          name: values.name.trim(),
+          sort_order: values.sort_order ?? 0,
+          is_active: values.is_active ? 1 : 0,
+          ...(!provider && { description: values.description?.trim() ?? '' }),
+        };
+        if (existing) await request.put(`${path}/${existing.id}`, payload, options);
+        else await request.post(path, payload, options);
       }
-      message.success(t('common.success'));
-      setIsEditModalVisible(false);
-      await fetchItems();
+      setEditor(null);
+      setRevision(n => n + 1);
       onUpdate();
-    } catch (e) {
-      console.error(e);
+    } catch (cause) {
+      if (isAxiosError(cause) && cause.response?.status === 409) {
+        const reason = cause.response.data?.error;
+        if (remove && !provider) setError('ui_shared.category_used');
+        else if (remove || (reason?.message ?? reason) === 'provider is in use') setError('ui_shared.provider_used');
+        else setError('ui_shared.provider_exists');
+      } else setError('common.request_failed');
+    } finally {
+      setSaving(false);
     }
   };
 
-  const columns = [
+  const failure = error && <div role="alert" style={{ color: 'var(--ui-error)', marginBlock: 12 }}>{t(error)}</div>;
+  const status = (active: Fields['is_active']) => t(active ? 'common.enabled' : 'common.disabled');
+  const title = t(provider ? 'ui_channels.manage_providers' : 'ui_channels.manage_categories');
+  const extraColumns = compact ? [] : [
     {
-      title: t('common.name'),
-      dataIndex: 'name',
-      key: 'name',
-      sorter: (a: ChannelCategory, b: ChannelCategory) => (a.name || '').localeCompare(b.name || '', 'zh'),
-      render: (_: any, record: ChannelCategory) => (
-        <Space>
-          <span>{isEn && record.name_en ? record.name_en : record.name}</span>
-          {record.is_system === 1 && <Tag color="blue">系统</Tag>}
-        </Space>
-      ),
+      title: t('models.sort_order'), dataIndex: 'sort_order', width: 96,
+      sorter: (a: ChannelCategory, b: ChannelCategory) => a.sort_order - b.sort_order,
     },
     {
-      title: t('models.sort_order', '排序'),
-      dataIndex: 'sort_order',
-      key: 'sort_order',
-      width: 100,
-      sorter: (a: ChannelCategory, b: ChannelCategory) => (a.sort_order || 0) - (b.sort_order || 0),
-    },
-    {
-      title: t('common.status'),
-      dataIndex: 'is_active',
-      key: 'is_active',
-      width: 100,
-      sorter: (a: ChannelCategory, b: ChannelCategory) => (Number(a.is_active || 0)) - (Number(b.is_active || 0)),
-      render: (active: number | boolean) => (
-        <Switch checked={!!active} disabled />
-      ),
-    },
-    {
-      title: t('common.actions'),
-      key: 'actions',
-      render: (_: any, record: ChannelCategory) => (
-        <Space>
-          <Button icon={<EditOutlined />} onClick={() => handleEdit(record)} size="small" />
-          <Popconfirm
-            title={t('common.confirm_delete')}
-            onConfirm={() => handleDelete(record.id)}
-            disabled={!isProvider && record.is_system === 1}
-          >
-            <Button icon={<DeleteOutlined />} danger size="small" disabled={!isProvider && record.is_system === 1} />
-          </Popconfirm>
-        </Space>
-      ),
-      width: 120,
+      title: t('common.status'), dataIndex: 'is_active', width: 112,
+      sorter: (a: ChannelCategory, b: ChannelCategory) => Number(a.is_active) - Number(b.is_active),
+      render: status,
     },
   ];
 
   return (
-    <>
-      <Modal
-        title={isProvider ? '管理服务商' : '管理渠道分类'}
-        open={visible}
-        onCancel={onClose}
-        footer={[
-          <Button key="close" onClick={onClose}>{t('common.close')}</Button>
-        ]}
-        width={600}
-      >
-        <div style={{ marginBottom: 16 }}>
-          <Button type="primary" icon={<PlusOutlined />} onClick={handleAdd}>
-            {t('common.add')}
-          </Button>
-        </div>
-        <Table
-          dataSource={items}
-          columns={columns}
-          rowKey="id"
-          loading={loading}
-          pagination={false}
-          size="small"
-        />
-      </Modal>
-
-      <Modal
-        title={editingItem ? t('common.edit') : t('common.add')}
-        open={isEditModalVisible}
-        onCancel={() => setIsEditModalVisible(false)}
-        onOk={() => form.submit()}
-      >
-        <Form form={form} layout="vertical" onFinish={handleSave} initialValues={{ sort_order: 0, is_active: true }}>
-          <Form.Item name="name" label={t('common.name')} rules={[{ required: true }]}>
-            <Input placeholder={isProvider ? '例如：openai / custom' : '例如：图片'} disabled={!isProvider && editingItem?.is_system === 1} />
-          </Form.Item>
-          <Form.Item name="name_en" label={t('common.name_en', '英文名称')}>
-            <Input placeholder={isProvider ? '例如：OpenAI' : '例如：Image'} />
-          </Form.Item>
-          <Form.Item name="sort_order" label={t('models.sort_order', '排序')}>
-            <InputNumber style={{ width: '100%' }} />
-          </Form.Item>
-          <Form.Item name="is_active" label={t('common.status')} valuePropName="checked">
-            <Switch />
-          </Form.Item>
+    <Modal
+      title={editor ? `${t(existing ? 'common.edit' : 'common.add')} · ${title}` : title}
+      open={visible} width={600} centered destroyOnHidden
+      closable={!saving} keyboard={!saving} maskClosable={!saving && !editor}
+      onCancel={editor ? closeEditor : onClose} cancelButtonProps={{ disabled: saving }}
+      onOk={() => form.submit()} okText={t('common.save')} confirmLoading={saving}
+      footer={editor ? undefined : <Button disabled={saving} onClick={onClose}>{t('common.close')}</Button>}
+    >
+      {editor ? (
+        <Form form={form} layout="vertical" onFinish={values => submit(undefined, values)}
+          disabled={saving} clearOnDestroy initialValues={{
+            name: existing?.name ?? '',
+            description: existing?.description ?? '',
+            sort_order: existing?.sort_order ?? 0,
+            is_active: existing ? !!existing.is_active : true,
+          }}>
+            <Form.Item name="name" label={t('common.name')} rules={[{ required: true, whitespace: true }]}>
+              <Input maxLength={provider ? 64 : 128} disabled={!provider && existing?.is_system === 1} />
+            </Form.Item>
+            {!provider && <Form.Item name="description" label={t('models.forward_description')}>
+              <Input.TextArea autoSize={{ minRows: 2, maxRows: 5 }} />
+            </Form.Item>}
+            <Form.Item name="sort_order" label={t('models.sort_order')}>
+              <InputNumber style={{ width: '100%' }} precision={0} min={-2147483648} max={2147483647} />
+            </Form.Item>
+            <Form.Item name="is_active" label={t('common.status')} valuePropName="checked"><Switch /></Form.Item>
+            {failure}
         </Form>
-      </Modal>
-    </>
+      ) : (
+        <>
+          <Space wrap style={{ marginBlock: 12 }}>
+            <Button type="primary" disabled={loading || saving} icon={<PlusOutlined />} onClick={() => openEditor()}>
+              {t('common.add')}
+            </Button>
+            {error && <Button onClick={() => setRevision(n => n + 1)}>{t('common.refresh')}</Button>}
+          </Space>
+          {failure}
+          <Table<ChannelCategory>
+            dataSource={items} rowKey="id" loading={loading} pagination={false} size="small" tableLayout="fixed"
+            columns={[
+              {
+                title: t('common.name'), dataIndex: 'name',
+                sorter: (a, b) => display(a).localeCompare(display(b), toDisplayLocale(i18n.language)),
+                render: (_, row) => (
+                  <div style={{ overflowWrap: 'anywhere' }}>
+                    <strong>{display(row)}</strong>
+                    {row.description && <div style={{ color: 'var(--ui-muted)' }}>{row.description}</div>}
+                    {compact && <div style={{ fontSize: 12, color: 'var(--ui-muted)' }}>
+                      {status(row.is_active)} · {t('models.sort_order')} {row.sort_order}
+                    </div>}
+                  </div>
+                ),
+              },
+              ...extraColumns,
+              {
+                title: t('common.actions'), key: 'actions', width: 104,
+                render: (_, row) => {
+                  const locked = saving || (!provider && row.is_system === 1);
+                  return <Space size={4}>
+                    <Button type="text" disabled={saving} icon={<EditOutlined />}
+                      aria-label={`${t('common.edit')} · ${display(row)}`} onClick={() => openEditor(row)} />
+                    <Popconfirm title={t('common.confirm_delete')} description={display(row)}
+                      onConfirm={() => submit(row)} disabled={locked}>
+                      <Button type="text" danger disabled={locked} icon={<DeleteOutlined />}
+                        aria-label={`${t('common.delete')} · ${display(row)}`} />
+                    </Popconfirm>
+                  </Space>;
+                },
+              },
+            ]}
+          />
+        </>
+      )}
+    </Modal>
   );
-};
-
-export default ChannelCategoryManager;
+}

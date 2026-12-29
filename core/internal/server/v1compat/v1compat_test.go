@@ -15,6 +15,7 @@ import (
 )
 
 const compatTestSchema = `
+CREATE TABLE ext_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE api_docs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     parent_id INTEGER DEFAULT NULL,
@@ -522,5 +523,44 @@ func TestBuildPublicMarketplaceDiscountsAndDefaultGroup(t *testing.T) {
 	}
 	if len(sd.Groups) != 1 || sd.Groups[0] != "vip" {
 		t.Fatalf("expected vip channel model strictly in vip group, got %v", sd.Groups)
+	}
+}
+
+func TestPresetDocsKeepAdditionalLocalesAcrossRestart(t *testing.T) {
+	ctx, db := t.Context(), openCompatDB(t)
+	tree, err := v1compat.ListDocTree(ctx, db, "zh", true)
+	if err != nil || len(tree) == 0 || len(tree[0].Children) == 0 {
+		t.Fatalf("load presets: %v", err)
+	}
+	dir, article := tree[0].ID, tree[0].Children[0].ID
+	for _, id := range []uint64{dir, article} {
+		row, err := v1compat.GetDocDetail(ctx, db, id, "zh", false, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = v1compat.UpdateDoc(ctx, db, id, v1compat.DocMutationRequest{
+			Title: row.Title, Slug: row.Slug, ParentID: row.ParentID, Content: row.Content,
+			IsActive: 1, IsDir: row.IsDir, SortOrder: row.SortOrder,
+			Translations: map[string]v1compat.DocTranslationInput{"es": {Title: "Inicio", Content: "Primeros pasos"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	v1compat.ResetPresetSyncMark(db)
+	tree, err = v1compat.ListDocTree(ctx, db, "es", true)
+	if err != nil || len(tree) == 0 || tree[0].Title != "Inicio" {
+		t.Errorf("lost directory translation on restart: %v", err)
+	}
+	detail, err := v1compat.GetDocDetail(ctx, db, article, "es", true, true)
+	if err != nil || detail.Title != "Inicio" || detail.Content != "Primeros pasos" {
+		t.Errorf("lost article translation on restart: %v", err)
+	}
+	if err := v1compat.EnsurePresetDocs(ctx, db, true); err != nil {
+		t.Fatal(err)
+	}
+	detail, err = v1compat.GetDocDetail(ctx, db, article, "es", true, true)
+	if err != nil || detail.Title == "Inicio" {
+		t.Fatalf("explicit reset did not restore preset translations: %v", err)
 	}
 }

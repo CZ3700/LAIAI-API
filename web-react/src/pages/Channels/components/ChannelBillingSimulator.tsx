@@ -13,7 +13,6 @@ import {
   Tag,
   Typography,
   Alert,
-  Segmented,
   Tooltip,
   Divider,
   Spin,
@@ -37,10 +36,12 @@ import {
   UserOutlined
 } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import { useLocalizedErrors } from '../channelLabels';
+import { ChannelOptions } from './ChannelOptions';
+import { localizedBalanceCheck, localizedBillingFormula, localizedDiscountIdentity, traceRate } from './billingTraceLabels';
+import '../channelControls.css';
 import request from '../../../utils/request';
 import { copyWithFeedback } from '../../../utils/clipboard';
-import { formatRate } from '../../../utils/timeMultipliers';
-import useSettingsStore from '../../../store/settings';
 import type { Channel, UserLevel } from '../../../types';
 
 const { Text, Title, Paragraph } = Typography;
@@ -166,11 +167,11 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
 }) => {
   const { t } = useTranslation();
   const { token } = theme.useToken();
-  const { settings } = useSettingsStore();
-  const currencyUnit = settings?.currency?.currency_unit || '¤';
-  const currencySymbol = settings?.currency?.currency_symbol || '¥';
+  const currencyUnit = 'USD';
+  const currencySymbol = '$';
 
   const [form] = Form.useForm();
+  useLocalizedErrors(form, t, open);
   const [loading, setLoading] = useState(false);
   const [userLevels, setUserLevels] = useState<UserLevel[]>([]);
   const [globalModels, setGlobalModels] = useState<any[]>([]);
@@ -179,7 +180,6 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
   const [modalityMode, setModalityMode] = useState<ModalityType>('text');
   const [selectedScenario, setSelectedScenario] = useState<ScenarioType>('chat');
   const watchedSubChannelId = Form.useWatch('sub_channel_id', form);
-  const initializedKeyRef = useRef<string | null>(null);
   const simSeqRef = useRef(0);
 
   const inferScenarioForModel = (modelKey: string, list: any[] = globalModels): ScenarioType => {
@@ -253,12 +253,14 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
   // 加载系统用户等级列表与全局模型列表（含运营模型与模型仓库，用于将 mid 翻译为友好名称与 model_id）
   useEffect(() => {
     if (!open) return;
+    let disposed = false;
     const fetchMetadata = async () => {
       const [levelsRes, listedRes, libraryRes] = await Promise.allSettled([
         request.get('/user_levels') as unknown as Promise<{ data: UserLevel[] }>,
         request.get('/models') as unknown as Promise<{ data: any[] }>,
         request.get('/models', { params: { source: 'library' } }) as unknown as Promise<{ data: any[] }>,
       ]);
+      if (disposed) return;
       if (levelsRes.status === 'fulfilled' && Array.isArray(levelsRes.value?.data)) {
         setUserLevels(levelsRes.value.data);
       }
@@ -288,7 +290,8 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
       }
     };
     void fetchMetadata();
-  }, [open]);
+    return () => { disposed = true; };
+  }, [open, channelId, form]);
 
   // 构建模型下拉选项：将单纯的 mid（如 300801）映射为真实 model_id、中文名及别名
   const modelOptions = useMemo(() => {
@@ -323,7 +326,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
             </div>
             {mappedTarget && (
               <Tag style={{ fontSize: 10, margin: 0, padding: '0 4px', lineHeight: '16px' }} color="blue">
-                ➞ {mappedTarget}
+                {mappedTarget}
               </Tag>
             )}
           </div>
@@ -383,15 +386,9 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
 
   // 抽屉开启时仅初始化一次，避免元数据加载或父组件刷新重置用户已切换的模型
   useEffect(() => {
-    if (!open) {
-      initializedKeyRef.current = null;
-      return;
-    }
-    if (!channelId) return;
-    const initKey = `${channelId}:${initialModel || ''}`;
-    if (initializedKeyRef.current === initKey) return;
-    initializedKeyRef.current = initKey;
-
+    if (!open || !channelId) return;
+    setLoading(true);
+    setSimResult(null);
     const defaultModel = getDefaultModel();
     const initScenario = inferScenarioForModel(defaultModel);
     const preset = SCENARIO_PRESETS[initScenario] || SCENARIO_PRESETS.chat;
@@ -414,7 +411,10 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
     const timer = setTimeout(() => {
       void executeSimulation(initialValues, preset.modality);
     }, 40);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      simSeqRef.current++;
+    };
   }, [open, channelId, initialModel]);
 
   // 执行沙盒模拟请求（支持显式 overrides 避免 AntD Form.Item onChange 读取旧值）
@@ -463,7 +463,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
         },
       };
 
-      const resp = await (request.post(`/channels/${channelId}/simulate-billing`, payload) as unknown as Promise<SimulateBillingResponse>);
+      const resp = await (request.post(`/channels/${channelId}/simulate-billing`, payload, { handleErrorInline: true }) as unknown as Promise<SimulateBillingResponse>);
       if (resp && seq === simSeqRef.current) {
         setSimResult(resp);
         setSelectedSubChannels(resp.available_sub_channels || []);
@@ -471,7 +471,9 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
     } catch (err: any) {
       if (err?.errorFields) return; // 校验失败
       if (seq === simSeqRef.current) {
-        message.error(err?.message || '计费沙盒试算异常');
+        setSimResult(null);
+        const error = err?.response?.data?.error;
+        message.error(error === 'channel upstream unavailable' ? t('ui_channels.test_disabled') : t('ui_channels.simulation_error'));
       }
     } finally {
       if (seq === simSeqRef.current) {
@@ -481,19 +483,21 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
   };
 
   const getTraceItemDisplay = (trace: PipelineTraceStep) => {
-    const title = trace.title.includes('按秒') ? trace.title : t(`channels.simulator.stage_${trace.stage}_title`, trace.title);
+    const title = trace.stage === 'pre_deduct' && trace.title.includes('按秒')
+      ? t('channels.simulator.stage_pre_deduct_title') + t('ui_channels.per_second_hold')
+      : t(`channels.simulator.stage_${trace.stage}_title`, trace.title);
     let formula = trace.formula;
     let description = trace.description;
 
     if (simResult) {
       switch (trace.stage) {
         case 'routing': {
-          formula = `${simResult.routing.requested_model} ➞ ${simResult.routing.resolved_model}`;
-          const mappingSource = simResult.routing.mapping_source.includes('精确')
-            ? t('channels.simulator.mapping_source_exact', '渠道模型映射(精确匹配)')
-            : simResult.routing.mapping_source.includes('正则')
-            ? t('channels.simulator.mapping_source_regex', '渠道模型映射(正则规则匹配)')
-            : simResult.routing.mapping_source;
+          formula = t('ui_channels.from_to', { from: simResult.routing.requested_model, to: simResult.routing.resolved_model });
+          const source = simResult.routing.mapping_source;
+          let mappingSource = source;
+          if (source === '高可用子渠道模型映射(精确匹配)') mappingSource = t('ui_channels.ha_exact_match');
+          else if (source.includes('精确')) mappingSource = t('channels.simulator.mapping_source_exact');
+          else if (source.includes('正则')) mappingSource = t('channels.simulator.mapping_source_regex');
           description = simResult.routing.model_mapping_hit
             ? t('channels.simulator.desc_routing_hit', {
                 source: mappingSource,
@@ -504,8 +508,8 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
           break;
         }
         case 'pre_deduct':
-          formula = trace.formula || `${t('channels.simulator.pre_deducted', '预扣冻结')}: ${simResult.settlement.pre_deducted.toFixed(6)} ${currencyUnit}`;
-          description = trace.description;
+          formula = localizedBillingFormula(t, trace.formula) || `${t('channels.simulator.pre_deducted')} · ${simResult.settlement.pre_deducted.toFixed(6)} ${currencyUnit}`;
+          description = localizedBalanceCheck(t, trace.description);
           break;
         case 'base_cost': {
           formula = `${t('channels.simulator.formula_base_cost', '基础算力原价')} = ${(trace.value ?? 0).toFixed(6)} ${currencyUnit}`;
@@ -521,32 +525,30 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
           break;
         }
         case 'discount':
-          formula = trace.formula || `${t('channels.simulator.formula_discount', '有效折扣率')} = ${formatRate(trace.value ?? 1)}x`;
-          description = trace.description || t('channels.simulator.desc_discount', '在用户等级已勾选的折扣项中匹配最低值（最大优惠）');
+          formula = localizedBillingFormula(t, trace.formula) || `${t('channels.simulator.formula_discount')} = ${trace.value ?? 1}x`;
+          description = localizedDiscountIdentity(t, trace.description) || t('channels.simulator.desc_discount');
           break;
-        case 'channel_rate_and_floor':
+        case 'channel_rate_and_floor': {
+          const rate = traceRate(trace.formula, trace.value ?? 1);
           formula = trace.status === 'warn'
-            ? t('channels.simulator.formula_floor_clamped', {
-                floor: formatRate(trace.value ?? 1),
-                defaultValue: `触碰保底限价 ➞ 强制保底 ${formatRate(trace.value ?? 1)}x`,
-              })
-            : t('channels.simulator.formula_rate_normal', {
-                rate: formatRate(trace.value ?? 1),
-                defaultValue: `有效倍率 = ${formatRate(trace.value ?? 1)}x`,
-              });
+            ? t('channels.simulator.formula_floor_clamped', { floor: rate })
+            : t('channels.simulator.formula_rate_normal', { rate });
           description = trace.status === 'warn'
             ? t('channels.simulator.desc_floor_clamped', '⚠️ 触及模型设置的保底限价，系统自动触发安全拦截兜底防倒贴')
             : t('channels.simulator.desc_rate_normal', '匹配到的折扣倍率不低于模型保底限价，按该最低折扣倍率结算');
           break;
-        case 'time_multiplier':
-          formula = `${t('channels.simulator.formula_time', '时段倍率')} = ${formatRate(trace.value ?? 1)}x`;
+        }
+        case 'time_multiplier': {
+          const rate = traceRate(trace.formula, trace.value ?? 1);
+          formula = `${t('channels.simulator.formula_time', '时段倍率')} = ${rate}x`;
           description = Math.abs((trace.value ?? 1) - 1.0) > 0.001
             ? t('channels.simulator.desc_time_active', {
-                mult: formatRate(trace.value ?? 1),
+                mult: rate,
                 defaultValue: trace.description,
               })
             : t('channels.simulator.desc_time_default', '当前时段处于基准常价格区间或未启用时段倍率，无额外时段乘数');
           break;
+        }
         case 'settlement': {
           const delta = simResult.settlement.refund_amount > 0 ? simResult.settlement.refund_amount : simResult.settlement.additional_deduct;
           const sign = simResult.settlement.refund_amount > 0 ? '+' : delta > 0 ? '-' : '';
@@ -615,8 +617,9 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
 
   return (
     <Drawer
+      rootClassName="channel-simulator"
       title={
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', paddingRight: 16 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', paddingRight: 16, gap: 8, flexWrap: 'wrap' }}>
           <Space size="middle">
             <CalculatorOutlined style={{ fontSize: 18, color: token.colorPrimary }} />
             <div>
@@ -624,7 +627,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                 {t('channels.simulator.title', '渠道计费模拟沙盒')}
               </span>
               <Tag color="blue" style={{ marginLeft: 8 }}>
-                {channelName || `渠道 #${channelId}`}
+                {channelName || t('ui_channels.channel_id', { id: channelId })}
               </Tag>
               {channelData?.rate && (
                 <Tag color="purple">{t('channels.simulator.channel_rate_tag', '渠道倍率')}: {channelData.rate}x</Tag>
@@ -660,11 +663,12 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
               <Text type="secondary" style={{ fontSize: 13, marginRight: 4, whiteSpace: 'nowrap' }}>
                 <ThunderboltOutlined style={{ color: token.colorWarning }} /> {t('channels.simulator.presets', '场景预设')}:
               </Text>
-              <Segmented<ScenarioType>
+              <ChannelOptions<ScenarioType>
+                label={t('channels.simulator.presets')}
                 value={selectedScenario}
                 onChange={handleScenarioSelect}
                 options={[
-                  { label: t('channels.simulator.chat', '对话'), value: 'chat' },
+                  { label: t('channels.simulator.chat', '文本'), value: 'chat' },
                   { label: t('channels.simulator.image', '图片'), value: 'image' },
                   { label: t('channels.simulator.video', '视频'), value: 'video' },
                   { label: t('channels.simulator.audio', '音频'), value: 'audio' },
@@ -674,7 +678,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
             </Space>
           </Col>
           <Col xs={24} lg={7} xl={6} style={{ textAlign: 'right' }}>
-            <Space size="small">
+            <Space size="small" wrap>
               <Button
                 size="small"
                 icon={<ReloadOutlined />}
@@ -744,8 +748,9 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                       void executeSimulation({ sub_channel_id: val });
                     }}
                     options={selectedSubChannels.map((sub) => ({
-                      label: `${sub.name} (上游倍率: ${sub.rate}x)`,
+                      label: t('ui_channels.channel_with_rate', { name: sub.name, rate: sub.rate }),
                       value: sub.id,
+                      disabled: sub.status !== 1,
                     }))}
                   />
                 </Form.Item>
@@ -796,7 +801,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                     const mask = v >= 16 ? (v & 15) : (v === 1 ? 6 : v === 2 ? 3 : 15);
                     const hasLevelDisc = (mask & 1) !== 0;
                     return {
-                      label: `${lvl.name} (${hasLevelDisc ? `折扣: ${lvl.discount}x` : '等级折扣未启用'})`,
+                      label: `${lvl.name} (${hasLevelDisc ? t('ui_channels.discount_rate', { rate: lvl.discount }) : t('ui_channels.level_rate_off')})`,
                       value: lvl.id,
                     };
                   })}
@@ -824,7 +829,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
               </Form.Item>
 
               <Row gutter={8}>
-                <Col span={12}>
+                <Col xs={24} sm={12}>
                   <Form.Item
                     label={t('channels.simulator.mock_balance', '模拟钱包余额')}
                     name="mock_user_balance"
@@ -844,7 +849,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                     />
                   </Form.Item>
                 </Col>
-                <Col span={12}>
+                <Col xs={24} sm={12}>
                   <Form.Item
                     label={t('channels.simulator.simulated_time', '模拟调用时刻')}
                     name="simulated_time"
@@ -859,11 +864,11 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                         void executeSimulation({ simulated_time: val });
                       }}
                       options={[
-                        { label: '当前系统时间 (实时)', value: '' },
-                        { label: '凌晨谷时特惠 (02:30:00)', value: '02:30:00' },
-                        { label: '早间平谷时段 (07:30:00)', value: '07:30:00' },
-                        { label: '下午常规时段 (14:30:00)', value: '14:30:00' },
-                        { label: '晚间高峰时段 (21:30:00)', value: '21:30:00' },
+                        { label: t('ui_channels.system_time'), value: '' },
+                        { label: t('ui_channels.overnight'), value: '02:30:00' },
+                        { label: t('ui_channels.early'), value: '07:30:00' },
+                        { label: t('ui_channels.afternoon'), value: '14:30:00' },
+                        { label: t('ui_channels.peak'), value: '21:30:00' },
                       ]}
                     />
                   </Form.Item>
@@ -877,7 +882,8 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
               style={{ borderRadius: 8, borderColor: token.colorBorder }}
               styles={{ body: { padding: 14 } }}
             >
-              <Segmented<ModalityType>
+              <ChannelOptions<ModalityType>
+                label={t('channels.simulator.modality_features')}
                 block
                 size="small"
                 value={modalityMode}
@@ -906,36 +912,36 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
               {modalityMode === 'text' && (
                 <>
                   <Row gutter={8}>
-                    <Col span={12}>
+                    <Col xs={24} sm={12}>
                       <Form.Item label={t('channels.simulator.prompt_tokens', '提示词 (Prompt)')} name="prompt_tokens" style={{ marginBottom: 10 }}>
                         <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
-                    <Col span={12}>
+                    <Col xs={24} sm={12}>
                       <Form.Item label={t('channels.simulator.completion_tokens', '补全 (Completion)')} name="completion_tokens" style={{ marginBottom: 10 }}>
                         <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                   </Row>
                   <Row gutter={8}>
-                    <Col span={12}>
+                    <Col xs={24} sm={12}>
                       <Form.Item label={t('channels.simulator.cached_tokens', '缓存命中 (Cache Read)')} name="cached_tokens" style={{ marginBottom: 10 }}>
                         <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
-                    <Col span={12}>
+                    <Col xs={24} sm={12}>
                       <Form.Item label={t('channels.simulator.cache_write_tokens', '缓存写入 (Cache Write)')} name="cache_write_tokens" style={{ marginBottom: 10 }}>
                         <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
                   </Row>
                   <Row gutter={8}>
-                    <Col span={12}>
+                    <Col xs={24} sm={12}>
                       <Form.Item label={t('channels.simulator.web_search', '联网搜索 (次)')} name="web_search" style={{ marginBottom: 4 }}>
                         <InputNumber min={0} max={10} step={1} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
-                    <Col span={12}>
+                    <Col xs={24} sm={12}>
                       <Form.Item label={t('channels.simulator.audio_tokens', '音频 Tokens')} name="audio_tokens" tooltip={t('channels.simulator.audio_tokens_tip', '原生语音音频 Tokens 消耗')} style={{ marginBottom: 4 }}>
                         <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
@@ -947,7 +953,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
               {modalityMode === 'image' && (
                 <>
                   <Row gutter={8}>
-                    <Col span={16}>
+                    <Col xs={24} sm={16}>
                       <Form.Item
                         label={t('channels.simulator.image_resolution', '分辨率 / 尺寸')}
                         name="resolution"
@@ -959,14 +965,14 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                           filterOption={false}
                           defaultActiveFirstOption={false}
                           options={[
-                            { value: '1k', label: '1K (1024x1024 常用方图)' },
-                            { value: '2k', label: '2K (2048x2048 高清方图)' },
-                            { value: '4k', label: '4K (4096x4096 极清像素)' },
-                            { value: '1024x1024', label: '1024x1024 (标准 1:1)' },
-                            { value: '1024x768', label: '1024x768 (横屏 4:3)' },
-                            { value: '768x1024', label: '768x1024 (竖屏 3:4)' },
-                            { value: '1280x720', label: '1280x720 (宽屏 16:9)' },
-                            { value: '720x1280', label: '720x1280 (竖屏 9:16)' },
+                            { value: '1k', label: t('ui_channels.square_size', { size: '1K', dimensions: '1024x1024' }) },
+                            { value: '2k', label: t('ui_channels.square_size', { size: '2K', dimensions: '2048x2048' }) },
+                            { value: '4k', label: t('ui_channels.square_size', { size: '4K', dimensions: '4096x4096' }) },
+                            { value: '1024x1024', label: t('ui_channels.square_standard') },
+                            { value: '1024x768', label: t('ui_channels.landscape', { dimensions: '1024x768', ratio: '4:3' }) },
+                            { value: '768x1024', label: t('ui_channels.portrait', { dimensions: '768x1024', ratio: '3:4' }) },
+                            { value: '1280x720', label: t('ui_channels.landscape', { dimensions: '1280x720', ratio: '16:9' }) },
+                            { value: '720x1280', label: t('ui_channels.portrait', { dimensions: '720x1280', ratio: '9:16' }) },
                           ]}
                           placeholder={t('channels.simulator.image_resolution_placeholder', '选择或输入尺寸 (如 1k, 1024x1024)')}
                           onChange={(val) => {
@@ -980,7 +986,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                         />
                       </Form.Item>
                     </Col>
-                    <Col span={8}>
+                    <Col xs={24} sm={8}>
                       <Form.Item
                         label={t('channels.simulator.image_count', '生成张数')}
                         name="image_count"
@@ -992,7 +998,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                     </Col>
                   </Row>
                   <Row gutter={8}>
-                    <Col span={12}>
+                    <Col xs={24} sm={12}>
                       <Form.Item
                         label={t('channels.simulator.prompt_tokens', '提示词 (Prompt)')}
                         name="prompt_tokens"
@@ -1002,7 +1008,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                         <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
-                    <Col span={12}>
+                    <Col xs={24} sm={12}>
                       <Form.Item
                         label={t('channels.simulator.completion_tokens', '生成/补全 (Completion)')}
                         name="completion_tokens"
@@ -1019,17 +1025,17 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
               {modalityMode === 'video' && (
                 <>
                   <Row gutter={8}>
-                    <Col span={12}>
+                    <Col xs={24} sm={12}>
                       <Form.Item
                         label={t('channels.simulator.duration_seconds', '视频时长 (秒)')}
                         name="duration_seconds"
                         tooltip={t('channels.simulator.duration_seconds_tip', '视频秒数 (默认 5 秒，按秒预扣与时长计费)')}
                         style={{ marginBottom: 10 }}
                       >
-                        <InputNumber min={0.5} max={600} step={1} addonAfter="秒" style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
+                        <InputNumber min={0.5} max={600} step={1} addonAfter={t('ui_channels.seconds')} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
-                    <Col span={12}>
+                    <Col xs={24} sm={12}>
                       <Form.Item
                         label={t('channels.simulator.video_resolution', '视频清晰度')}
                         name="resolution"
@@ -1041,10 +1047,10 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                           filterOption={false}
                           defaultActiveFirstOption={false}
                           options={[
-                            { value: '480p', label: '480p (标清流畅)' },
-                            { value: '720p', label: '720p (高清主流)' },
-                            { value: '1080p', label: '1080p (全高清视效)' },
-                            { value: '4k', label: '4K (超清电影级)' },
+                            { value: '480p', label: t('ui_channels.standard_video') },
+                            { value: '720p', label: t('ui_channels.high_video') },
+                            { value: '1080p', label: t('ui_channels.full_video') },
+                            { value: '4k', label: t('ui_channels.ultra_video') },
                           ]}
                           placeholder={t('channels.simulator.video_resolution_placeholder', '选择或输入清晰度 (如 720p, 1080p)')}
                           onChange={(val) => {
@@ -1060,7 +1066,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                     </Col>
                   </Row>
                   <Row gutter={8}>
-                    <Col span={12}>
+                    <Col xs={24} sm={12}>
                       <Form.Item
                         label={t('channels.simulator.prompt_tokens', '提示词 (Prompt)')}
                         name="prompt_tokens"
@@ -1070,7 +1076,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                         <InputNumber min={0} step={500} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
-                    <Col span={12}>
+                    <Col xs={24} sm={12}>
                       <Form.Item
                         label={t('channels.simulator.completion_tokens', '生成/补全 (Completion)')}
                         name="completion_tokens"
@@ -1087,7 +1093,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
               {modalityMode === 'audio' && (
                 <>
                   <Row gutter={8}>
-                    <Col span={12}>
+                    <Col xs={24} sm={12}>
                       <Form.Item
                         label={t('channels.simulator.audio_tokens', '音频 Tokens')}
                         name="audio_tokens"
@@ -1097,7 +1103,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                         <InputNumber min={0} step={100} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
-                    <Col span={12}>
+                    <Col xs={24} sm={12}>
                       <Form.Item
                         label={t('channels.simulator.text_characters', '文本字符数 (TTS)')}
                         name="text_characters"
@@ -1109,17 +1115,17 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                     </Col>
                   </Row>
                   <Row gutter={8}>
-                    <Col span={12}>
+                    <Col xs={24} sm={12}>
                       <Form.Item
                         label={t('channels.simulator.audio_duration', '音频时长 (秒)')}
                         name="duration_seconds"
                         tooltip={t('channels.simulator.audio_duration_tip', '按秒/分计费的语音时长')}
                         style={{ marginBottom: 4 }}
                       >
-                        <InputNumber min={0} step={1} addonAfter="秒" style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
+                        <InputNumber min={0} step={1} addonAfter={t('ui_channels.seconds')} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
-                    <Col span={12}>
+                    <Col xs={24} sm={12}>
                       <Form.Item
                         label={t('channels.simulator.prompt_tokens', '提示词 (Prompt)')}
                         name="prompt_tokens"
@@ -1136,7 +1142,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
               {modalityMode === 'embedding' && (
                 <>
                   <Row gutter={8}>
-                    <Col span={12}>
+                    <Col xs={24} sm={12}>
                       <Form.Item
                         label={t('channels.simulator.embedding_tokens', '向量 Tokens (Prompt)')}
                         name="prompt_tokens"
@@ -1146,7 +1152,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                         <InputNumber min={1} step={100} style={{ width: '100%' }} onChange={() => setTimeout(() => void executeSimulation(), 0)} />
                       </Form.Item>
                     </Col>
-                    <Col span={12}>
+                    <Col xs={24} sm={12}>
                       <Form.Item
                         label={t('channels.simulator.cached_tokens', '缓存命中 (Cache Read)')}
                         name="cached_tokens"
@@ -1184,7 +1190,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                   message={
                     simResult.channel_info.is_disabled
                       ? t('channels.simulator.warn_disabled', '当前渠道处于禁用状态，线上调用将被拦截；此处仅演算理论计费。')
-                      : simResult.warning
+                        : localizedBalanceCheck(t, simResult.warning)
                   }
                   style={{ borderRadius: 6 }}
                 />
@@ -1211,13 +1217,13 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
               {/* 模块 A: 最终结算总览与平台毛利核心卡片 */}
               <Card size="small" style={{ borderRadius: 8, borderColor: token.colorBorder }} styles={{ body: { padding: 16 } }}>
                 <Row gutter={[16, 16]}>
-                  <Col span={8}>
+                  <Col xs={24} sm={8}>
                     <Statistic
                       title={
                         <span style={{ fontSize: 12 }}>
                           {t('channels.simulator.pre_deducted', '预扣冻结金额')}
                           {simResult.pipeline_trace.some((p) => p.stage === 'pre_deduct' && p.title.includes('按秒'))
-                            ? ' (按秒预扣)'
+                            ? t('ui_channels.per_second_hold')
                             : ''}
                         </span>
                       }
@@ -1227,7 +1233,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                       valueStyle={{ fontSize: 18 }}
                     />
                   </Col>
-                  <Col span={8}>
+                  <Col xs={24} sm={8}>
                     <Statistic
                       title={<span style={{ fontSize: 12 }}>{t('channels.simulator.actual_cost', '实际结算扣费 (终端实收)')}</span>}
                       value={simResult.settlement.actual_cost}
@@ -1236,7 +1242,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                       valueStyle={{ fontSize: 18, color: token.colorPrimary, fontWeight: 600 }}
                     />
                   </Col>
-                  <Col span={8}>
+                  <Col xs={24} sm={8}>
                     <Statistic
                       title={<span style={{ fontSize: 12 }}>{t('channels.simulator.refund', '预扣差额返还')}</span>}
                       value={simResult.settlement.refund_amount}
@@ -1254,7 +1260,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                 <Divider style={{ margin: '12px 0' }} />
 
                 <Row gutter={[16, 16]}>
-                  <Col span={8}>
+                  <Col xs={24} sm={8}>
                     <Statistic
                       title={<span style={{ fontSize: 12 }}>{t('channels.simulator.upstream_cost', '上游采购成本')} ({simResult.cost_and_margin.upstream_rate}x)</span>}
                       value={simResult.cost_and_margin.upstream_cost}
@@ -1266,7 +1272,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                       {formatUpstreamName(simResult.cost_and_margin.upstream_name)}
                     </Text>
                   </Col>
-                  <Col span={8}>
+                  <Col xs={24} sm={8}>
                     <Statistic
                       title={<span style={{ fontSize: 12 }}>{t('channels.simulator.gross_profit', '平台毛利润')}</span>}
                       value={simResult.cost_and_margin.gross_profit}
@@ -1283,7 +1289,7 @@ export const ChannelBillingSimulator: React.FC<ChannelBillingSimulatorProps> = (
                       {t('channels.simulator.gross_profit_hint', '终端实扣 - 采购成本')}
                     </Text>
                   </Col>
-                  <Col span={8}>
+                  <Col xs={24} sm={8}>
                     <Statistic
                       title={<span style={{ fontSize: 12 }}>{t('channels.simulator.margin_percent', '单次综合毛利率')}</span>}
                       value={simResult.cost_and_margin.margin_percent}

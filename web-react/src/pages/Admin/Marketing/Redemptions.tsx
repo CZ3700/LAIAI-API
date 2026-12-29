@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Button,
   Card,
@@ -30,6 +30,7 @@ import {
   EyeOutlined,
   PlusOutlined,
   RollbackOutlined,
+  SearchOutlined,
   SafetyCertificateOutlined,
   StopOutlined,
   SyncOutlined,
@@ -37,12 +38,16 @@ import {
   WalletOutlined,
 } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
 import dayjs from 'dayjs';
 import request from '../../../utils/request';
-import useSettingsStore from '../../../store/settings';
 import { copyToClipboard } from '../../../utils/clipboard';
-import { formatApiDateTime } from '../../../utils/timedisplay';
+import { formatApiDateTime, parseApiTimeAsUtc } from '../../../utils/timedisplay';
 import MobileCardList, { MobileCard, CardRow, CardActions } from '../../../components/MobileCardList';
+import { toDisplayLocale } from '../../../utils/language';
+import { inlineErrors, reportMarketingError } from './MarketingFeedback';
+import { redemptionReversal, voucherRecordDeadline, type ReversalTarget } from './redemptionRuntime';
+import './Marketing.css';
 
 const { Text, Title } = Typography;
 
@@ -120,28 +125,6 @@ interface ModelInfo {
   remark?: string;
 }
 
-function fmtMoney(val: number, sym: string): string {
-  const num = Number(val) || 0;
-  return `${sym}${num.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`;
-}
-
-function formatDiscountLabel(d?: number | null): string {
-  const num = Number(d);
-  if (!Number.isFinite(num) || num <= 0 || num >= 1) return '';
-  return `${Number((num * 10).toFixed(2))}折 (${Number((num * 100).toFixed(1))}%)`;
-}
-
-function eligibilityText(g: RedemptionGroup, sym: string): string {
-  const parts: string[] = [];
-  if (g.cond_min_balance && g.cond_min_balance > 0) parts.push(`余额≥${sym}${g.cond_min_balance}`);
-  if (g.cond_month_spend && g.cond_month_spend > 0) parts.push(`月消费≥${sym}${g.cond_month_spend}`);
-  if (g.cond_total_spend && g.cond_total_spend > 0) parts.push(`总消费≥${sym}${g.cond_total_spend}`);
-  if (g.cond_month_recharge && g.cond_month_recharge > 0) parts.push(`月充值≥${sym}${g.cond_month_recharge}`);
-  if (g.cond_total_recharge && g.cond_total_recharge > 0) parts.push(`总充值≥${sym}${g.cond_total_recharge}`);
-  if (!parts.length) return '';
-  return `${g.condition_match === 1 ? '满足任一' : '满足全部'}: ${parts.join(' / ')}`;
-}
-
 function hasOpenUses(r: RedemptionItem): boolean {
   if (r.status === -2) return false;
   return (r.redeemers || []).some((rd) => (rd.uses || []).some((u) => (u.refunded ?? 0) === 0));
@@ -151,8 +134,47 @@ export const Redemptions: React.FC = () => {
   const navigate = useNavigate();
   const screens = Grid.useBreakpoint();
   const isMobile = Boolean(screens.xs);
-  const { settings } = useSettingsStore();
-  const currencySymbol = settings?.currency?.currency_symbol || '$';
+  const { t, i18n } = useTranslation();
+  const money = useMemo(() => new Intl.NumberFormat(toDisplayLocale(i18n.language), {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 4,
+  }), [i18n.language]);
+  const fmtMoney = (value: number) => money.format(Number(value) || 0);
+
+  const formatDiscountLabel = (rate?: number | null) => {
+    const num = Number(rate);
+    if (!Number.isFinite(num) || num <= 0 || num === 1) return '';
+    return t('ui_marketing.legacy_multiplier', {
+      rate: num.toLocaleString(toDisplayLocale(i18n.language), { maximumFractionDigits: 4 }),
+    });
+  };
+
+  const eligibilityText = (g: RedemptionGroup) => {
+    const conditions: [string, number | undefined][] = [
+      [t('ui_marketing.min_balance'), g.cond_min_balance],
+      [t('ui_marketing.min_month_spend'), g.cond_month_spend],
+      [t('ui_marketing.min_spend'), g.cond_total_spend],
+      [t('ui_marketing.min_month_topup'), g.cond_month_recharge],
+      [t('ui_marketing.min_topup'), g.cond_total_recharge],
+    ];
+    const parts = conditions.flatMap(([label, amount]) =>
+      amount && amount > 0 ? [label + ' ' + fmtMoney(amount)] : []
+    );
+    if (!parts.length) return '';
+    const match = g.condition_match === 1 ? t('ui_marketing.match_any') : t('ui_marketing.match_all');
+    return [match, ...parts].join(' · ');
+  };
+
+  // A legacy voucher may expire a fixed number of days after redemption.
+  // Otherwise its record inherits the code deadline. Neither affects the wallet.
+  const voucherExpiry = (item: RedemptionItem | RedemptionGroup) => {
+    if (item.valid_days && item.valid_days > 0) {
+      return t('ui_marketing.voucher_days', { days: item.valid_days });
+    }
+    return item.expires_at ? t('ui_marketing.voucher_deadline') : t('ui_marketing.no_expiry');
+  };
 
   const [enabled, setEnabled] = useState(false);
   const [toggleLoading, setToggleLoading] = useState(false);
@@ -185,7 +207,7 @@ export const Redemptions: React.FC = () => {
 
   const fetchModels = useCallback(async () => {
     try {
-      const res: any = await request.get('/models');
+      const res: any = await request.get('/models', inlineErrors);
       const arr: ModelInfo[] = Array.isArray(res?.data) ? res.data : Array.isArray(res) ? res : [];
       const map: Record<string, ModelInfo> = {};
       for (const m of arr) {
@@ -203,6 +225,7 @@ export const Redemptions: React.FC = () => {
       setLoading(true);
       try {
         const res: any = await request.get('/redemptions/groups', {
+          ...inlineErrors,
           params: {
             page: p,
             page_size: 20,
@@ -215,6 +238,8 @@ export const Redemptions: React.FC = () => {
         setTotal(Number(res?.total || 0));
         if (typeof res?.enabled === 'boolean') setEnabled(res.enabled);
         setSelectedGroup((prev) => (prev ? list.find((it) => it.name === prev.name) || prev : null));
+      } catch (error) {
+        reportMarketingError(error, 'common.fetch_failed');
       } finally {
         setLoading(false);
       }
@@ -226,6 +251,7 @@ export const Redemptions: React.FC = () => {
     setDetailLoading(true);
     try {
       const res: any = await request.get('/redemptions', {
+        ...inlineErrors,
         params: {
           name: groupName,
           page: p,
@@ -237,6 +263,8 @@ export const Redemptions: React.FC = () => {
       setDetailCodes(list);
       setDetailTotal(Number(res?.total || 0));
       setActiveLogCode((prev) => (prev ? list.find((it) => it.id === prev.id) || prev : null));
+    } catch (error) {
+      reportMarketingError(error, 'common.fetch_failed');
     } finally {
       setDetailLoading(false);
     }
@@ -251,9 +279,11 @@ export const Redemptions: React.FC = () => {
   const handleToggleEnabled = async (checked: boolean) => {
     setToggleLoading(true);
     try {
-      await request.put('/redemptions/settings', { enabled: checked });
+      await request.put('/redemptions/settings', { enabled: checked }, inlineErrors);
       setEnabled(checked);
-      message.success(checked ? '已开启兑换码功能' : '已关闭兑换码功能');
+      message.success(checked ? t('ui_marketing.redemption_enabled') : t('ui_marketing.redemption_disabled'));
+    } catch (error) {
+      reportMarketingError(error);
     } finally {
       setToggleLoading(false);
     }
@@ -262,53 +292,65 @@ export const Redemptions: React.FC = () => {
   const handleSaveRemark = async (name: string) => {
     setSavingRemark(true);
     try {
-      await request.put('/redemptions/groups/remark', { name, remark: editingRemarkVal });
-      message.success('备注已更新');
+      await request.put('/redemptions/groups/remark', { name, remark: editingRemarkVal }, inlineErrors);
+      message.success(t('ui_marketing.note_updated'));
       setEditingRemarkName(null);
       await fetchGroups();
+    } catch (error) {
+      reportMarketingError(error);
     } finally {
       setSavingRemark(false);
     }
   };
 
   const handleDeleteGroup = async (name: string) => {
-    await request.delete('/redemptions/groups', { params: { name } });
-    message.success('已删除活动分组');
-    if (selectedGroup?.name === name) setSelectedGroup(null);
-    await fetchGroups();
-  };
-
-  const handleCodeStatus = async (item: RedemptionItem, status: number) => {
-    await request.put(`/redemptions/${item.id}/status`, { status });
-    message.success('状态已更新');
-    if (selectedGroup) {
-      await Promise.all([fetchDetailCodes(selectedGroup.name, detailPage, codeKw), fetchGroups()]);
+    try {
+      await request.delete('/redemptions/groups', { ...inlineErrors, params: { name } });
+      message.success(t('ui_marketing.campaign_removed'));
+      if (selectedGroup?.name === name) setSelectedGroup(null);
+      await fetchGroups();
+    } catch (error) {
+      reportMarketingError(error);
     }
   };
 
-  const handleRefundBalance = async (item: RedemptionItem, opts?: { log_id?: number; user_id?: number }) => {
-    await request.post(`/redemptions/${item.id}/refund-balance`, opts || {});
-    message.success('已撤回并扣回账本余额');
-    if (selectedGroup) {
-      await Promise.all([fetchDetailCodes(selectedGroup.name, detailPage, codeKw), fetchGroups()]);
+  const updateCode = async (run: () => Promise<unknown>, successKey: string) => {
+    try {
+      const result = await run() as { revoked_count?: number; refunded_count?: number };
+      if (result?.revoked_count === 0 || result?.refunded_count === 0) {
+        message.info(t('ui_marketing.unchanged_record'));
+      } else {
+        message.success(i18n.t(successKey));
+      }
+      if (selectedGroup) {
+        await Promise.all([fetchDetailCodes(selectedGroup.name, detailPage, codeKw), fetchGroups()]);
+      }
+    } catch (error) {
+      reportMarketingError(error);
     }
   };
 
-  const handleRevokeVoucher = async (item: RedemptionItem, opts?: { log_id?: number; user_id?: number }) => {
-    await request.post(`/redemptions/${item.id}/revoke-voucher`, opts || {});
-    message.success('已作废模型券记录');
-    if (selectedGroup) {
-      await Promise.all([fetchDetailCodes(selectedGroup.name, detailPage, codeKw), fetchGroups()]);
+  const handleCodeStatus = (item: RedemptionItem, status: -1 | 0 | 1) => updateCode(
+    () => request.put('/redemptions/' + item.id + '/status', { status }, inlineErrors),
+    'ui_marketing.status_updated',
+  );
+
+  const handleReversal = (item: RedemptionItem, target: ReversalTarget) => {
+    const action = redemptionReversal(item, target);
+    if (!action) {
+      message.error(t('ui_marketing.invalid_target'));
+      return;
     }
+    return updateCode(
+      () => request.post(action.url, action.body, inlineErrors),
+      item.code_type === 'model_voucher' ? 'ui_marketing.record_voided' : 'ui_marketing.credit_reversed',
+    );
   };
 
-  const handleDeleteCode = async (item: RedemptionItem) => {
-    await request.delete(`/redemptions/${item.id}`);
-    message.success('已删除兑换码');
-    if (selectedGroup) {
-      await Promise.all([fetchDetailCodes(selectedGroup.name, detailPage, codeKw), fetchGroups()]);
-    }
-  };
+  const handleDeleteCode = (item: RedemptionItem) => updateCode(
+    () => request.delete('/redemptions/' + item.id, inlineErrors),
+    'ui_marketing.code_deleted',
+  );
 
   const openGroupDetail = (g: RedemptionGroup) => {
     setSelectedGroup(g);
@@ -318,42 +360,70 @@ export const Redemptions: React.FC = () => {
   };
 
   const renderModelTooltip = (modelKeys: string[]) => (
-    <div style={{ maxHeight: 280, overflowY: 'auto', fontSize: 12, lineHeight: 1.5, minWidth: 240 }}>
+    <div style={{ maxHeight: 280, overflowY: 'auto', fontSize: 12, lineHeight: 1.5, width: 'min(215px, 72vw)', overflowWrap: 'anywhere' }}>
       <div style={{ fontWeight: 600, marginBottom: 6, borderBottom: '1px solid rgba(255,255,255,0.16)', paddingBottom: 4 }}>
-        适用模型 ({modelKeys.length})
+        {t('ui_marketing.legacy_models')}
       </div>
       {modelKeys.map((rawKey) => {
         const info = modelMap[rawKey];
         return (
           <div key={rawKey} style={{ padding: '3px 0', borderBottom: '1px dashed rgba(255,255,255,0.12)' }}>
             <div><span style={{ opacity: 0.72 }}>MID: </span><span style={{ fontFamily: 'monospace' }}>{info?.mid || rawKey}</span></div>
-            <div><span style={{ opacity: 0.72 }}>名称: </span><span>{info?.name || '-'}</span></div>
-            <div><span style={{ opacity: 0.72 }}>Model ID: </span><span style={{ fontFamily: 'monospace' }}>{info?.model_id || rawKey}</span></div>
+            <div><span style={{ opacity: 0.72 }}>{t('common.name')}: </span><span>{info?.name || '-'}</span></div>
+            <div><span style={{ opacity: 0.72 }}>{t('ui_marketing.model_id')}: </span><span style={{ fontFamily: 'monospace' }}>{info?.model_id || rawKey}</span></div>
           </div>
         );
       })}
     </div>
   );
 
-  const renderValidity = (startsAt?: string | null, expiresAt?: string | null) => {
+  const renderVoucherDetails = (item: RedemptionItem | RedemptionGroup) => {
+    if (item.code_type !== 'model_voucher') return null;
+    const rate = formatDiscountLabel(item.voucher_discount);
+    const models = item.allowed_models || [];
+    if (!rate && !models.length && !(item.worth_quota > 0)) return null;
+    return (
+      <div className="marketing-voucher-details">
+        {item.worth_quota > 0 && <span>{t('ui_marketing.reference', { value: fmtMoney(item.worth_quota) })}</span>}
+        {rate && <span>{rate}</span>}
+        {models.length > 0 && (
+          <details>
+            <summary>{t('ui_marketing.legacy_count', { total: models.length })}</summary>
+            <Space size={4} wrap>
+              {models.map((key) => {
+                const info = modelMap[key];
+                return (
+                  <Tooltip key={key} title={renderModelTooltip([key])}>
+                    <Tag>{info?.name || info?.model_id || key}</Tag>
+                  </Tooltip>
+                );
+              })}
+            </Space>
+          </details>
+        )}
+      </div>
+    );
+  };
+
+  const renderValidity = (startsAt?: string | null, expiresAt?: string | null, showStart = true) => {
     const now = dayjs();
     const notStarted = Boolean(startsAt && dayjs(startsAt).isAfter(now));
     const expired = Boolean(expiresAt && dayjs(expiresAt).isBefore(now));
     return (
       <div style={{ fontSize: 12, lineHeight: 1.45 }}>
         <Space size={4} wrap>
-          <span>{expiresAt ? formatApiDateTime(expiresAt) : '永久有效'}</span>
+          <span>{expiresAt ? formatApiDateTime(expiresAt) : t('ui_marketing.no_expiry')}</span>
           {notStarted ? (
-            <Tag color="warning" style={{ margin: 0, fontSize: 10, padding: '0 4px' }}>未开始</Tag>
+            <Tag color="warning" style={{ margin: 0, fontSize: 10, padding: '0 4px' }}>{t('ui_marketing.not_started')}</Tag>
           ) : expired ? (
-            <Tag color="default" style={{ margin: 0, fontSize: 10, padding: '0 4px' }}>已过期</Tag>
+            <Tag color="default" style={{ margin: 0, fontSize: 10, padding: '0 4px' }}>{t('ui_marketing.expired')}</Tag>
           ) : (
-            <Tag color="success" style={{ margin: 0, fontSize: 10, padding: '0 4px' }}>有效</Tag>
+            <Tag color="success" style={{ margin: 0, fontSize: 10, padding: '0 4px' }}>{t('ui_marketing.in_window')}</Tag>
           )}
         </Space>
-        {startsAt && (
+        {showStart && startsAt && (
           <div>
-            <Text type="secondary" style={{ fontSize: 11 }}>起: {formatApiDateTime(startsAt)}</Text>
+            <Text type="secondary" style={{ fontSize: 11 }}>{t('ui_marketing.starts')}: {formatApiDateTime(startsAt)}</Text>
           </div>
         )}
       </div>
@@ -365,14 +435,14 @@ export const Redemptions: React.FC = () => {
     const remarkText = (remark || '').trim();
     if (isEditing) {
       return (
-        <Space size={4}>
-          <Input
+        <Space size={4} wrap className="marketing-remark">
+          <Input aria-label={t('ui_marketing.edit_note')}
             size="small"
             value={editingRemarkVal}
             maxLength={500}
             disabled={savingRemark}
             autoFocus
-            placeholder="输入备注..."
+            placeholder={t('ui_marketing.note_placeholder')}
             onChange={(e) => setEditingRemarkVal(e.target.value)}
             onPressEnter={() => void handleSaveRemark(name)}
             onKeyDown={(e) => {
@@ -381,9 +451,9 @@ export const Redemptions: React.FC = () => {
                 setEditingRemarkName(null);
               }
             }}
-            style={{ width: 150, fontSize: 12 }}
+            style={{ width: 150, maxWidth: '100%', fontSize: 12 }}
           />
-          <Button
+          <Button aria-label={t('common.save')}
             type="text"
             size="small"
             loading={savingRemark}
@@ -391,7 +461,7 @@ export const Redemptions: React.FC = () => {
             onClick={() => void handleSaveRemark(name)}
             style={{ width: 22, height: 22, padding: 0 }}
           />
-          <Button
+          <Button aria-label={t('common.cancel')}
             type="text"
             size="small"
             disabled={savingRemark}
@@ -403,57 +473,54 @@ export const Redemptions: React.FC = () => {
       );
     }
     return (
-      <span
-        role="button"
-        tabIndex={0}
+      <button
+        type="button"
+        aria-label={remarkText ? t('ui_marketing.edit_note') + ' · ' + remarkText : t('ui_marketing.add_note')}
         onClick={() => {
           setEditingRemarkName(name);
           setEditingRemarkVal(remark || '');
-        }}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            setEditingRemarkName(name);
-            setEditingRemarkVal(remark || '');
-          }
         }}
         style={{
           display: 'inline-flex',
           alignItems: 'center',
           gap: 4,
-          maxWidth: 175,
+          maxWidth: 'min(100%, 175px)',
+          background: 'none',
+          border: 0,
+          padding: 0,
+          font: 'inherit',
           cursor: 'pointer',
           fontSize: 12,
           color: remarkText ? 'var(--ant-color-text-secondary)' : 'var(--ant-color-text-quaternary)',
         }}
       >
         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {remarkText || '添加备注'}
+          {remarkText || t('ui_marketing.add_note')}
         </span>
         <EditOutlined style={{ fontSize: 11, opacity: 0.75, flexShrink: 0 }} />
-      </span>
+      </button>
     );
   };
 
   const renderStatusPill = (r: RedemptionItem) => {
     const now = dayjs();
     if (r.status === -2) {
-      return <Tag style={{ border: 'none', background: 'var(--ant-color-fill-secondary)', color: 'var(--ant-color-text-secondary)', fontSize: 12 }}>已退回关闭</Tag>;
+      return <Tag style={{ border: 'none', background: 'var(--ant-color-fill-secondary)', color: 'var(--ant-color-text-secondary)', fontSize: 12 }}>{r.code_type === 'model_voucher' ? t('ui_marketing.void_closed') : t('ui_marketing.reverse_closed')}</Tag>;
     }
     if (r.status === -1) {
-      return <Tag style={{ border: 'none', background: 'var(--ant-color-fill-secondary)', color: 'var(--ant-color-text-tertiary)', fontSize: 12 }}>已作废</Tag>;
+      return <Tag style={{ border: 'none', background: 'var(--ant-color-fill-secondary)', color: 'var(--ant-color-text-tertiary)', fontSize: 12 }}>{t('ui_marketing.voided')}</Tag>;
     }
     if (r.status === 0) {
-      return <Tag style={{ border: 'none', background: 'var(--ant-color-fill-secondary)', color: 'var(--ant-color-text-secondary)', fontSize: 12 }}>已暂停</Tag>;
+      return <Tag style={{ border: 'none', background: 'var(--ant-color-fill-secondary)', color: 'var(--ant-color-text-secondary)', fontSize: 12 }}>{t('ui_marketing.paused')}</Tag>;
     }
     if (r.starts_at && dayjs(r.starts_at).isAfter(now)) {
-      return <Tag style={{ border: '1px solid var(--ant-color-border-secondary)', background: 'var(--ant-color-fill-quaternary)', color: 'var(--ant-color-text-secondary)', fontSize: 12 }}>未开始</Tag>;
+      return <Tag style={{ border: '1px solid var(--ant-color-border-secondary)', background: 'var(--ant-color-fill-quaternary)', color: 'var(--ant-color-text-secondary)', fontSize: 12 }}>{t('ui_marketing.not_started')}</Tag>;
     }
     if (r.expires_at && dayjs(r.expires_at).isBefore(now)) {
-      return <Tag style={{ border: 'none', background: 'var(--ant-color-fill-secondary)', color: 'var(--ant-color-text-tertiary)', fontSize: 12 }}>已过期</Tag>;
+      return <Tag style={{ border: 'none', background: 'var(--ant-color-fill-secondary)', color: 'var(--ant-color-text-tertiary)', fontSize: 12 }}>{t('ui_marketing.expired')}</Tag>;
     }
     if (r.max_uses > 0 && r.used_count >= r.max_uses) {
-      return <Tag style={{ border: 'none', background: 'var(--ant-color-fill-secondary)', color: 'var(--ant-color-text-secondary)', fontSize: 12 }}>已用完</Tag>;
+      return <Tag style={{ border: 'none', background: 'var(--ant-color-fill-secondary)', color: 'var(--ant-color-text-secondary)', fontSize: 12 }}>{t('ui_marketing.exhausted')}</Tag>;
     }
     return (
       <Tag
@@ -467,7 +534,7 @@ export const Redemptions: React.FC = () => {
           borderRadius: 4,
         }}
       >
-        启用中
+        {t('common.enabled')}
       </Tag>
     );
   };
@@ -477,21 +544,23 @@ export const Redemptions: React.FC = () => {
     const isVoucher = selectedGroup.code_type === 'model_voucher';
     const totalQuota = (Number(selectedGroup.quota) || 0) * (Number(selectedGroup.total_count) || 0);
     const closedOrVoid = (Number(selectedGroup.void_count) || 0);
-    const elig = eligibilityText(selectedGroup, currencySymbol);
+    const elig = eligibilityText(selectedGroup);
     const copyPageCodes = async () => {
       const codes = detailCodes.map((c) => c.code).filter(Boolean);
       if (codes.length === 0) {
-        message.warning('当前页暂无兑换码');
+        message.warning(t('ui_marketing.no_codes'));
         return;
       }
       if (await copyToClipboard(codes.join('\n'))) {
-        message.success(`已复制本页 ${codes.length} 个兑换码`);
+        message.success(t('ui_marketing.copied_count', { total: codes.length }));
+      } else {
+        message.error(t('logs.copy_failed'));
       }
     };
 
     const detailColumns = [
       {
-        title: '兑换码',
+        title: t('redemptions.code'),
         dataIndex: 'code',
         key: 'code',
         render: (code: string) => (
@@ -510,13 +579,14 @@ export const Redemptions: React.FC = () => {
             >
               {code}
             </Text>
-            <Tooltip title="复制兑换码">
-              <Button
+            <Tooltip title={t('redemptions.copy_code')}>
+              <Button aria-label={t('redemptions.copy_code')}
                 type="text"
                 size="small"
                 icon={<CopyOutlined style={{ fontSize: 13 }} />}
                 onClick={async () => {
-                  if (await copyToClipboard(code)) message.success('已复制');
+                  if (await copyToClipboard(code)) message.success(t('common.copied'));
+                  else message.error(t('logs.copy_failed'));
                 }}
               />
             </Tooltip>
@@ -524,37 +594,48 @@ export const Redemptions: React.FC = () => {
         ),
       },
       {
-        title: '面额',
+        title: t('ui_marketing.face_value'),
         dataIndex: 'quota',
         key: 'quota',
-        render: (q: number, r: RedemptionItem) => {
-          const disc = r.code_type === 'model_voucher' ? formatDiscountLabel(r.voucher_discount) : '';
-          return (
-            <div style={{ lineHeight: 1.35 }}>
-              <Text strong style={{ fontFamily: 'ui-monospace, monospace', fontSize: 13 }}>
-                {fmtMoney(q, currencySymbol)}
-              </Text>
-              {r.code_type === 'model_voucher' && (r.worth_quota > 0 || disc) && (
-                <div style={{ fontSize: 11, color: 'var(--ant-color-text-secondary)' }}>
-                  {[r.worth_quota > 0 ? `参考 ${fmtMoney(r.worth_quota, currencySymbol)}` : '', disc].filter(Boolean).join(' · ')}
-                </div>
-              )}
-            </div>
-          );
-        },
+        render: (q: number, r: RedemptionItem) => (
+          <div style={{ lineHeight: 1.35 }}>
+            <Text strong style={{ fontFamily: 'ui-monospace, monospace', fontSize: 13 }}>
+              {fmtMoney(q)}
+            </Text>
+            {r.code_type !== selectedGroup.code_type && (
+              <div>{r.code_type === 'model_voucher' ? t('ui_marketing.model_voucher') : t('ui_marketing.balance_code')}</div>
+            )}
+            {renderVoucherDetails(r)}
+          </div>
+        ),
       },
       {
-        title: '可用 / 已用',
+        title: t('ui_marketing.redeem_until'),
+        key: 'redemption_window',
+        width: 196,
+        render: (_: unknown, r: RedemptionItem) => (
+          <div>
+            {renderValidity(r.starts_at, r.expires_at)}
+            {r.code_type === 'model_voucher' && (
+              <Text type="secondary" style={{ fontSize: 11 }}>
+                {t('ui_marketing.voucher_expiry')}: {voucherExpiry(r)}
+              </Text>
+            )}
+          </div>
+        ),
+      },
+      {
+        title: t('ui_marketing.limit_used'),
         key: 'uses',
         width: 110,
         render: (_: unknown, r: RedemptionItem) => (
           <Text strong style={{ fontFamily: 'ui-monospace, monospace', fontSize: 13 }}>
-            {r.max_uses === 0 ? '不限' : r.max_uses}/{r.used_count}
+            {r.max_uses === 0 ? t('redemptions.unlimited_short') : r.max_uses}/{r.used_count}
           </Text>
         ),
       },
       {
-        title: '核销用户',
+        title: t('ui_marketing.redeemers'),
         key: 'used_by',
         render: (_: unknown, r: RedemptionItem) => {
           const people = r.redeemers || [];
@@ -588,8 +669,8 @@ export const Redemptions: React.FC = () => {
                       UID: {person.user_uid || person.user_id}
                     </Tag>
                   </Space>
-                  <Tooltip title="查看核销明细">
-                    <Button
+                  <Tooltip title={t('ui_marketing.redemption_details')}>
+                    <Button aria-label={t('ui_marketing.redemption_details')}
                       size="small"
                       type="text"
                       icon={<EyeOutlined />}
@@ -619,32 +700,28 @@ export const Redemptions: React.FC = () => {
                         borderTop: '1px dashed var(--ant-color-border-secondary)',
                       }}
                     >
-                      <Space size={6}>
+                      <Space size={6} wrap>
                         <Text type="secondary" style={{ fontSize: 11, fontFamily: 'ui-monospace, monospace' }}>
-                          {dayjs(u.created_at).format('MM-DD HH:mm')}
+                          {formatApiDateTime(u.created_at, 'MM-DD HH:mm')}
                         </Text>
                         <Text style={{ fontSize: 12, fontFamily: 'ui-monospace, monospace', fontWeight: 500 }}>
-                          {fmtMoney(u.amount, currencySymbol)}
+                          {fmtMoney(u.amount)}
                         </Text>
                       </Space>
                       {returned ? (
                         <Tag style={{ border: 'none', margin: 0, fontSize: 10, padding: '0 4px', background: 'var(--ant-color-fill-secondary)' }}>
-                          {voucher ? '已作废' : '已退回'}
+                          {voucher ? t('ui_marketing.voided') : t('ui_marketing.reversed')}
                         </Tag>
                       ) : (
-                        <Popconfirm
-                          title={voucher ? '作废此笔券记录？' : '退回此笔账本余额？'}
-                          okText="确认"
-                          cancelText="取消"
+                        <Popconfirm classNames={{ root: 'marketing-confirmation' }}
+                          title={voucher ? t('ui_marketing.confirm_void_record') : t('ui_marketing.confirm_reverse_credit')}
+                          okText={t('common.confirm')}
+                          cancelText={t('common.cancel')}
                           okButtonProps={{ danger: true }}
-                          onConfirm={() =>
-                            void (voucher
-                              ? handleRevokeVoucher(r, { log_id: u.id })
-                              : handleRefundBalance(r, { log_id: u.id }))
-                          }
+                          onConfirm={() => handleReversal(r, { log_id: u.id })}
                         >
                           <Button danger size="small" type="link" style={{ padding: 0, height: 'auto', fontSize: 11 }}>
-                            {voucher ? '作废' : '退回'}
+                            {voucher ? t('ui_marketing.void_record') : t('ui_marketing.reverse_credit')}
                           </Button>
                         </Popconfirm>
                       )}
@@ -671,22 +748,22 @@ export const Redemptions: React.FC = () => {
               }}
             >
               <div style={{ minWidth: 0, flex: 1 }}>
-                <Space size={6}>
+                <Space size={6} wrap>
                   <TeamOutlined style={{ fontSize: 13, color: 'var(--ant-color-text-secondary)' }} />
-                  <Text strong style={{ fontSize: 12 }}>共 {people.length} 位用户</Text>
+                  <Text strong style={{ fontSize: 12 }}>{t('ui_marketing.users_count', { total: people.length })}</Text>
                   <Tag style={{ border: 'none', margin: 0, padding: '0 5px', fontSize: 11, background: 'var(--ant-color-fill-secondary)', fontFamily: 'ui-monospace, monospace' }}>
-                    {totalUses} 次
+                    {t('ui_marketing.uses_count', { total: totalUses })}
                   </Tag>
                   {totalRefunded > 0 && (
                     <Tag style={{ border: 'none', margin: 0, padding: '0 4px', fontSize: 10, background: 'var(--ant-color-fill-secondary)' }}>
-                      退 {totalRefunded}
+                      {r.code_type === 'model_voucher' ? t('ui_marketing.voided') : t('ui_marketing.reversed')} {totalRefunded}
                     </Tag>
                   )}
                 </Space>
                 <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   <Text type="secondary" style={{ fontSize: 11 }}>
                     {people.slice(0, 2).map((p) => p.display_name || p.email).join(', ')}
-                    {people.length > 2 ? ' 等' : ''}
+                    {people.length > 2 ? '…' : ''}
                   </Text>
                 </div>
               </div>
@@ -701,14 +778,14 @@ export const Redemptions: React.FC = () => {
                   setLogPage(1);
                 }}
               >
-                核销明细
+                {t('ui_marketing.redemption_details')}
               </Button>
             </div>
           );
         },
       },
       {
-        title: '最后核销时间',
+        title: t('ui_marketing.last_redeemed'),
         key: 'used_at',
         width: 145,
         render: (_: unknown, r: RedemptionItem) => {
@@ -720,7 +797,7 @@ export const Redemptions: React.FC = () => {
           }
           return latest ? (
             <Text style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12 }}>
-              {dayjs(latest).format('YYYY-MM-DD HH:mm')}
+              {formatApiDateTime(latest, 'YYYY-MM-DD HH:mm')}
             </Text>
           ) : (
             <Text type="secondary">-</Text>
@@ -728,13 +805,13 @@ export const Redemptions: React.FC = () => {
         },
       },
       {
-        title: '状态',
+        title: t('common.status'),
         key: 'status',
         width: 105,
         render: (_: unknown, r: RedemptionItem) => renderStatusPill(r),
       },
       {
-        title: '操作',
+        title: t('common.actions'),
         key: 'actions',
         width: 170,
         fixed: 'right' as const,
@@ -744,51 +821,51 @@ export const Redemptions: React.FC = () => {
           return (
             <Space size={6}>
               {r.status === 1 && (
-                <Tooltip title="暂停核销">
-                  <Button size="small" icon={<StopOutlined />} onClick={() => void handleCodeStatus(r, 0)} />
+                <Tooltip title={t('ui_marketing.pause')}>
+                  <Button aria-label={t('ui_marketing.pause')} size="small" icon={<StopOutlined />} onClick={() => void handleCodeStatus(r, 0)} />
                 </Tooltip>
               )}
               {r.status === 0 && (
-                <Tooltip title="恢复核销">
-                  <Button size="small" icon={<CheckCircleOutlined />} onClick={() => void handleCodeStatus(r, 1)} />
+                <Tooltip title={t('ui_marketing.resume')}>
+                  <Button aria-label={t('ui_marketing.resume')} size="small" icon={<CheckCircleOutlined />} onClick={() => void handleCodeStatus(r, 1)} />
                 </Tooltip>
               )}
               {r.used_count > 0 && openUses && (
-                <Popconfirm
-                  title={voucher ? '作废该码全部核销记录并关闭？' : '撤回该码全部未退回余额并关闭？'}
-                  okText="确认"
-                  cancelText="取消"
+                <Popconfirm classNames={{ root: 'marketing-confirmation' }}
+                  title={voucher ? t('ui_marketing.confirm_void_all') : t('ui_marketing.confirm_reverse_all')}
+                  okText={t('common.confirm')}
+                  cancelText={t('common.cancel')}
                   okButtonProps={{ danger: true }}
-                  onConfirm={() => void (voucher ? handleRevokeVoucher(r) : handleRefundBalance(r))}
+                  onConfirm={() => handleReversal(r, 'code')}
                 >
-                  <Tooltip title={voucher ? '全部作废并关闭' : '全部退回并关闭'}>
-                    <Button size="small" icon={<RollbackOutlined />} danger />
+                  <Tooltip title={voucher ? t('ui_marketing.void_close') : t('ui_marketing.reverse_close')}>
+                    <Button aria-label={voucher ? t('ui_marketing.void_close') : t('ui_marketing.reverse_close')} size="small" icon={<RollbackOutlined />} danger />
                   </Tooltip>
                 </Popconfirm>
               )}
               {(r.status === 1 || r.status === 0) && (
-                <Popconfirm
-                  title="确认永久作废该兑换码？"
-                  okText="作废"
-                  cancelText="取消"
+                <Popconfirm classNames={{ root: 'marketing-confirmation' }}
+                  title={t('ui_marketing.confirm_void_code')}
+                  okText={t('ui_marketing.void_code')}
+                  cancelText={t('common.cancel')}
                   okButtonProps={{ danger: true }}
-                  onConfirm={() => void handleCodeStatus(r, -1)}
+                  onConfirm={() => handleCodeStatus(r, -1)}
                 >
-                  <Tooltip title="永久作废">
-                    <Button size="small" icon={<CloseCircleOutlined />} danger />
+                  <Tooltip title={t('ui_marketing.void_code')}>
+                    <Button aria-label={t('ui_marketing.void_code')} size="small" icon={<CloseCircleOutlined />} danger />
                   </Tooltip>
                 </Popconfirm>
               )}
               {r.used_count === 0 && (
-                <Popconfirm
-                  title="确认物理删除该未核销兑换码？"
-                  okText="删除"
-                  cancelText="取消"
+                <Popconfirm classNames={{ root: 'marketing-confirmation' }}
+                  title={t('ui_marketing.confirm_delete_code')}
+                  okText={t('common.delete')}
+                  cancelText={t('common.cancel')}
                   okButtonProps={{ danger: true }}
-                  onConfirm={() => void handleDeleteCode(r)}
+                  onConfirm={() => handleDeleteCode(r)}
                 >
-                  <Tooltip title="删除">
-                    <Button size="small" icon={<DeleteOutlined />} danger />
+                  <Tooltip title={t('common.delete')}>
+                    <Button aria-label={t('common.delete')} size="small" icon={<DeleteOutlined />} danger />
                   </Tooltip>
                 </Popconfirm>
               )}
@@ -836,7 +913,7 @@ export const Redemptions: React.FC = () => {
     const pagedPeople = filteredPeople.slice((logPage - 1) * LOG_PAGE_SIZE, logPage * LOG_PAGE_SIZE);
 
     return (
-      <Card variant="borderless" styles={{ body: { padding: isMobile ? '12px' : '20px 24px' } }}>
+      <Card className="marketing-redemptions" variant="borderless" styles={{ body: { padding: isMobile ? '12px' : '20px 24px' } }}>
         {/* Header Bar */}
         <div
           style={{
@@ -852,7 +929,7 @@ export const Redemptions: React.FC = () => {
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', minWidth: 0 }}>
             <Button icon={<ArrowLeftOutlined />} onClick={() => setSelectedGroup(null)} style={{ borderRadius: 6, fontWeight: 500 }}>
-              返回列表
+              {t('redemptions.back_to_list')}
             </Button>
             <Title level={4} style={{ margin: 0, fontWeight: 700, fontSize: 18 }}>
               {selectedGroup.name}
@@ -869,7 +946,7 @@ export const Redemptions: React.FC = () => {
                 margin: 0,
               }}
             >
-              {isVoucher ? '模型代金券' : '余额兑换码'}
+              {isVoucher ? t('ui_marketing.model_voucher') : t('ui_marketing.balance_code')}
             </Tag>
             <Tag
               style={{
@@ -881,13 +958,15 @@ export const Redemptions: React.FC = () => {
                 margin: 0,
               }}
             >
-              ID: {selectedGroup.activity_id || selectedGroup.name}
+              {t('ui_marketing.campaign_id')}: {selectedGroup.activity_id || selectedGroup.name}
             </Tag>
           </div>
 
-          <Space size={8} wrap style={isMobile ? { width: '100%' } : undefined}>
+          <Space className="marketing-search" size={8} wrap>
             <Input.Search
-              placeholder="搜索兑换码..."
+              aria-label={t('ui_marketing.code_search')}
+              enterButton={<Button icon={<SearchOutlined />} aria-label={t('common.search')} />}
+              placeholder={t('ui_marketing.code_search')}
               allowClear
               value={codeKw}
               onChange={(e) => {
@@ -905,12 +984,19 @@ export const Redemptions: React.FC = () => {
               style={{ width: isMobile ? '100%' : 220 }}
             />
             <Button icon={<CopyOutlined />} onClick={() => void copyPageCodes()}>
-              {isMobile ? '复制本页' : '复制本页全部兑换码'}
+              {t('ui_marketing.copy_page')}
             </Button>
             <Button icon={<SyncOutlined />} onClick={() => void fetchDetailCodes(selectedGroup.name, detailPage, codeKw)}>
-              刷新
+              {t('common.refresh')}
             </Button>
           </Space>
+        </div>
+
+        <div className="marketing-group-info">
+          <div>{t('ui_marketing.group_info')}</div>
+          {(isVoucher || detailCodes.some((r) => r.code_type === 'model_voucher')) && (
+            <div>{t('ui_marketing.voucher_credit')} {t('ui_marketing.legacy_explanation')}</div>
+          )}
         </div>
 
         {/* 4 KPI Metric Cards */}
@@ -919,16 +1005,16 @@ export const Redemptions: React.FC = () => {
             <div style={{ background: 'var(--ant-color-fill-quaternary)', border: '1px solid var(--ant-color-border-secondary)', borderRadius: 10, padding: isMobile ? '12px' : '16px 18px', height: '100%', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-                  <Text type="secondary" style={{ fontSize: 12, fontWeight: 500 }}>单码面额</Text>
+                  <Text type="secondary" style={{ fontSize: 12, fontWeight: 500 }}>{t('ui_marketing.face_per_code')}</Text>
                   <WalletOutlined style={{ color: 'var(--ant-color-text-tertiary)', fontSize: 14 }} />
                 </div>
                 <div style={{ fontSize: isMobile ? 18 : 24, fontWeight: 700, fontFamily: 'ui-monospace, monospace', letterSpacing: '-0.03em' }}>
-                  {fmtMoney(selectedGroup.quota, currencySymbol)}
+                  {fmtMoney(selectedGroup.quota)}
                 </div>
               </div>
               <div style={{ fontSize: 11, color: 'var(--ant-color-text-secondary)', marginTop: 8, paddingTop: 6, borderTop: '1px solid var(--ant-color-border-secondary)', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 4 }}>
-                <span>总面额: <strong style={{ color: 'var(--ant-color-text)', fontFamily: 'ui-monospace, monospace' }}>{fmtMoney(totalQuota, currencySymbol)}</strong></span>
-                <span>共 <strong style={{ color: 'var(--ant-color-text)' }}>{selectedGroup.total_count}</strong> 码</span>
+                <span>{t('ui_marketing.total_estimate')}: <strong style={{ color: 'var(--ant-color-text)', fontFamily: 'ui-monospace, monospace' }}>{fmtMoney(totalQuota)}</strong></span>
+                <span>{t('ui_marketing.codes')}: <strong style={{ color: 'var(--ant-color-text)' }}>{selectedGroup.total_count}</strong></span>
               </div>
             </div>
           </Col>
@@ -937,17 +1023,16 @@ export const Redemptions: React.FC = () => {
             <div style={{ background: 'var(--ant-color-fill-quaternary)', border: '1px solid var(--ant-color-border-secondary)', borderRadius: 10, padding: isMobile ? '12px' : '16px 18px', height: '100%', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-                  <Text type="secondary" style={{ fontSize: 12, fontWeight: 500 }}>累计核销</Text>
+                  <Text type="secondary" style={{ fontSize: 12, fontWeight: 500 }}>{t('ui_marketing.stat_uses')}</Text>
                   <CheckCircleOutlined style={{ color: 'var(--ant-color-text-tertiary)', fontSize: 14 }} />
                 </div>
                 <div style={{ fontSize: isMobile ? 18 : 24, fontWeight: 700, fontFamily: 'ui-monospace, monospace' }}>
                   {selectedGroup.used_count}
-                  <span style={{ fontSize: 12, fontWeight: 400, marginLeft: 4, color: 'var(--ant-color-text-tertiary)' }}>次</span>
                 </div>
               </div>
               <div style={{ fontSize: 11, color: 'var(--ant-color-text-secondary)', marginTop: 8, paddingTop: 6, borderTop: '1px solid var(--ant-color-border-secondary)', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 4 }}>
-                <span>单码: <strong style={{ color: 'var(--ant-color-text)' }}>{selectedGroup.max_uses > 0 ? selectedGroup.max_uses : '不限'}</strong></span>
-                <span>每人: <strong style={{ color: 'var(--ant-color-text)' }}>{selectedGroup.per_user_limit > 0 ? selectedGroup.per_user_limit : '不限'}</strong></span>
+                <span>{t('ui_marketing.per_code')}: <strong style={{ color: 'var(--ant-color-text)' }}>{selectedGroup.max_uses > 0 ? selectedGroup.max_uses : t('redemptions.unlimited_short')}</strong></span>
+                <span>{t('ui_marketing.per_user')}: <strong style={{ color: 'var(--ant-color-text)' }}>{selectedGroup.per_user_limit > 0 ? selectedGroup.per_user_limit : t('redemptions.unlimited_short')}</strong></span>
               </div>
             </div>
           </Col>
@@ -956,7 +1041,7 @@ export const Redemptions: React.FC = () => {
             <div style={{ background: 'var(--ant-color-fill-quaternary)', border: '1px solid var(--ant-color-border-secondary)', borderRadius: 10, padding: isMobile ? '12px' : '16px 18px', height: '100%', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-                  <Text type="secondary" style={{ fontSize: 12, fontWeight: 500 }}>有效可用码</Text>
+                  <Text type="secondary" style={{ fontSize: 12, fontWeight: 500 }}>{t('ui_marketing.enabled_codes')}</Text>
                   <SafetyCertificateOutlined style={{ color: 'var(--ant-color-text-tertiary)', fontSize: 14 }} />
                 </div>
                 <div style={{ fontSize: isMobile ? 18 : 24, fontWeight: 700, fontFamily: 'ui-monospace, monospace' }}>
@@ -965,7 +1050,7 @@ export const Redemptions: React.FC = () => {
                 </div>
               </div>
               <div style={{ fontSize: 11, color: 'var(--ant-color-text-secondary)', marginTop: 8, paddingTop: 6, borderTop: '1px solid var(--ant-color-border-secondary)' }}>
-                暂停 {selectedGroup.paused_count} · 关闭 {closedOrVoid}
+                {t('ui_marketing.status_counts', { paused: selectedGroup.paused_count, closed: closedOrVoid })}
               </div>
             </div>
           </Col>
@@ -974,24 +1059,13 @@ export const Redemptions: React.FC = () => {
             <div style={{ background: 'var(--ant-color-fill-quaternary)', border: '1px solid var(--ant-color-border-secondary)', borderRadius: 10, padding: isMobile ? '12px' : '16px 18px', height: '100%', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-                  <Text type="secondary" style={{ fontSize: 12, fontWeight: 500 }}>有效期</Text>
+                  <Text type="secondary" style={{ fontSize: 12, fontWeight: 500 }}>{t('ui_marketing.redeem_until')}</Text>
                   <ClockCircleOutlined style={{ color: 'var(--ant-color-text-tertiary)', fontSize: 14 }} />
                 </div>
-                {selectedGroup.expires_at ? (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: isMobile ? 12 : 15, fontWeight: 600, fontFamily: 'ui-monospace, monospace' }}>
-                      {dayjs(selectedGroup.expires_at).format('YYYY-MM-DD HH:mm')}
-                    </span>
-                    <Tag color={dayjs(selectedGroup.expires_at).isBefore(dayjs()) ? 'default' : 'success'} style={{ margin: 0, fontSize: 11 }}>
-                      {dayjs(selectedGroup.expires_at).isBefore(dayjs()) ? '已过期' : '有效'}
-                    </Tag>
-                  </div>
-                ) : (
-                  <div style={{ fontSize: isMobile ? 16 : 18, fontWeight: 700 }}>永久有效</div>
-                )}
+                {renderValidity(selectedGroup.starts_at, selectedGroup.expires_at, false)}
               </div>
               <div style={{ fontSize: 11, color: 'var(--ant-color-text-secondary)', marginTop: 8, paddingTop: 6, borderTop: '1px solid var(--ant-color-border-secondary)' }}>
-                生效: <span style={{ color: 'var(--ant-color-text)' }}>{selectedGroup.starts_at ? formatApiDateTime(selectedGroup.starts_at) : '立即生效'}</span>
+                {t('ui_marketing.starts')}: <span style={{ color: 'var(--ant-color-text)' }}>{selectedGroup.starts_at ? formatApiDateTime(selectedGroup.starts_at) : t('ui_marketing.immediate')}</span>
               </div>
             </div>
           </Col>
@@ -1015,18 +1089,18 @@ export const Redemptions: React.FC = () => {
         >
           <Space size={14} wrap>
             <Text type="secondary" style={{ fontSize: 12 }}>
-              创建时间: <span style={{ color: 'var(--ant-color-text)', fontFamily: 'ui-monospace, monospace' }}>{selectedGroup.created_at ? formatApiDateTime(selectedGroup.created_at) : '-'}</span>
+              {t('ui_marketing.created')}: <span style={{ color: 'var(--ant-color-text)', fontFamily: 'ui-monospace, monospace' }}>{selectedGroup.created_at ? formatApiDateTime(selectedGroup.created_at) : '-'}</span>
             </Text>
             <span style={{ color: 'var(--ant-color-border)' }}>|</span>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <Text type="secondary" style={{ fontSize: 12 }}>管理员备注:</Text>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', maxWidth: '100%' }}>
+              <Text type="secondary" style={{ fontSize: 12 }}>{t('ui_marketing.admin_note')}:</Text>
               {renderInlineRemark(selectedGroup.name, selectedGroup.remark)}
             </div>
             {elig && (
               <>
                 <span style={{ color: 'var(--ant-color-border)' }}>|</span>
                 <Text type="secondary" style={{ fontSize: 12 }}>
-                  领取门槛: <span style={{ color: 'var(--ant-color-text)', fontWeight: 500 }}>{elig}</span>
+                  {t('ui_marketing.eligibility')}: <span style={{ color: 'var(--ant-color-text)', fontWeight: 500 }}>{elig}</span>
                 </Text>
               </>
             )}
@@ -1034,34 +1108,14 @@ export const Redemptions: React.FC = () => {
               <>
                 <span style={{ color: 'var(--ant-color-border)' }}>|</span>
                 <Text type="secondary" style={{ fontSize: 12 }}>
-                  券后有效期: <span style={{ color: 'var(--ant-color-text)', fontWeight: 500 }}>{(selectedGroup.valid_days || 0) > 0 ? `${selectedGroup.valid_days} 天` : '永久有效'}</span>
+                  {t('ui_marketing.voucher_expiry')}: <span style={{ color: 'var(--ant-color-text)', fontWeight: 500 }}>{voucherExpiry(selectedGroup)}</span>
                 </Text>
               </>
             )}
-            {isVoucher && selectedGroup.allowed_models?.length > 0 && (
-              <>
-                <span style={{ color: 'var(--ant-color-border)' }}>|</span>
-                <Space size={4} wrap>
-                  <Text type="secondary" style={{ fontSize: 12 }}>适用模型:</Text>
-                  {formatDiscountLabel(selectedGroup.voucher_discount) && (
-                    <Tag color="green" style={{ margin: 0, fontSize: 11 }}>{formatDiscountLabel(selectedGroup.voucher_discount)}</Tag>
-                  )}
-                  {selectedGroup.allowed_models.map((m) => {
-                    const info = modelMap[m];
-                    return (
-                      <Tooltip key={m} title={renderModelTooltip([m])}>
-                        <Tag style={{ border: 'none', margin: 0, fontSize: 11, background: 'var(--ant-color-fill-secondary)', cursor: 'help' }}>
-                          {info?.name || info?.model_id || m}
-                        </Tag>
-                      </Tooltip>
-                    );
-                  })}
-                </Space>
-              </>
-            )}
+            {renderVoucherDetails(selectedGroup)}
           </Space>
           <Text type="secondary" style={{ fontSize: 12 }}>
-            共展示 {detailCodes.length} / {detailTotal} 个兑换码
+            {t('ui_marketing.codes_shown', { shown: detailCodes.length, total: detailTotal })}
           </Text>
         </div>
 
@@ -1089,13 +1143,25 @@ export const Redemptions: React.FC = () => {
                   title={<Text code copyable={{ text: r.code }} style={{ fontSize: 12 }}>{r.code}</Text>}
                   extra={renderStatusPill(r)}
                 >
-                  <CardRow compact label="面额">
-                    <Text strong style={{ fontFamily: 'ui-monospace, monospace' }}>{fmtMoney(r.quota, currencySymbol)}</Text>
+                  <CardRow compact label={t('ui_marketing.face_value')}>
+                    <Text strong style={{ fontFamily: 'ui-monospace, monospace' }}>{fmtMoney(r.quota)}</Text>
+                    {renderVoucherDetails(r)}
                   </CardRow>
-                  <CardRow compact label="可用 / 已用">
-                    <Text style={{ fontFamily: 'ui-monospace, monospace' }}>{r.max_uses === 0 ? '不限' : r.max_uses}/{r.used_count}</Text>
+                  {r.code_type !== selectedGroup.code_type && (
+                    <CardRow compact label={t('ui_marketing.code_type')}>
+                      {voucher ? t('ui_marketing.model_voucher') : t('ui_marketing.balance_code')}
+                    </CardRow>
+                  )}
+                  <CardRow compact label={t('ui_marketing.redeem_until')}>
+                    {renderValidity(r.starts_at, r.expires_at)}
                   </CardRow>
-                  <CardRow compact label="核销用户">{r.redeemers?.length || 0} 人</CardRow>
+                  {voucher && (
+                    <CardRow compact label={t('ui_marketing.voucher_expiry')}>{voucherExpiry(r)}</CardRow>
+                  )}
+                  <CardRow compact label={t('ui_marketing.limit_used')}>
+                    <Text style={{ fontFamily: 'ui-monospace, monospace' }}>{r.max_uses === 0 ? t('redemptions.unlimited_short') : r.max_uses}/{r.used_count}</Text>
+                  </CardRow>
+                  <CardRow compact label={t('ui_marketing.redeemers')}>{r.redeemers?.length || 0}</CardRow>
                   <CardActions>
                     {r.redeemers?.length > 0 && (
                       <Button
@@ -1108,22 +1174,31 @@ export const Redemptions: React.FC = () => {
                           setLogPage(1);
                         }}
                       >
-                        明细
+                        {t('common.detail')}
                       </Button>
                     )}
-                    {r.status === 1 && <Button size="small" icon={<StopOutlined />} onClick={() => void handleCodeStatus(r, 0)}>暂停</Button>}
-                    {r.status === 0 && <Button size="small" icon={<CheckCircleOutlined />} onClick={() => void handleCodeStatus(r, 1)}>恢复</Button>}
+                    {r.status === 1 && <Button size="small" icon={<StopOutlined />} onClick={() => void handleCodeStatus(r, 0)}>{t('ui_marketing.pause')}</Button>}
+                    {r.status === 0 && <Button size="small" icon={<CheckCircleOutlined />} onClick={() => void handleCodeStatus(r, 1)}>{t('ui_marketing.resume')}</Button>}
                     {r.used_count > 0 && openUses && (
-                      <Popconfirm
-                        title={voucher ? '作废该码全部核销记录并关闭？' : '撤回该码全部未退回余额并关闭？'}
-                        onConfirm={() => void (voucher ? handleRevokeVoucher(r) : handleRefundBalance(r))}
+                      <Popconfirm classNames={{ root: 'marketing-confirmation' }}
+                        title={voucher ? t('ui_marketing.confirm_void_all') : t('ui_marketing.confirm_reverse_all')}
+                        okText={t('common.confirm')}
+                        cancelText={t('common.cancel')}
+                        okButtonProps={{ danger: true }}
+                        onConfirm={() => handleReversal(r, 'code')}
                       >
-                        <Button size="small" icon={<RollbackOutlined />} danger />
+                        <Button aria-label={voucher ? t('ui_marketing.void_close') : t('ui_marketing.reverse_close')} size="small" icon={<RollbackOutlined />} danger />
                       </Popconfirm>
                     )}
                     {r.used_count === 0 && (
-                      <Popconfirm title="确认物理删除该未核销兑换码？" onConfirm={() => void handleDeleteCode(r)}>
-                        <Button size="small" icon={<DeleteOutlined />} danger />
+                      <Popconfirm classNames={{ root: 'marketing-confirmation' }}
+                        okText={t('common.delete')}
+                        cancelText={t('common.cancel')}
+                        okButtonProps={{ danger: true }}
+                        title={t('ui_marketing.confirm_delete_code')}
+                        onConfirm={() => handleDeleteCode(r)}
+                      >
+                        <Button aria-label={t('common.delete')} size="small" icon={<DeleteOutlined />} danger />
                       </Popconfirm>
                     )}
                   </CardActions>
@@ -1155,20 +1230,22 @@ export const Redemptions: React.FC = () => {
 
         {/* Right-Side Redemption Logs Drawer */}
         <Drawer
+          className="marketing-redemption-drawer"
           title={
             <Space size={8} wrap>
-              <Text strong style={{ fontSize: 16 }}>核销明细</Text>
+              <Text strong style={{ fontSize: 16 }}>{t('ui_marketing.redemption_details')}</Text>
               {activeLogCode && (
                 <>
                   <Tag style={{ border: 'none', margin: 0, fontFamily: 'ui-monospace, monospace', fontSize: 12, background: 'var(--ant-color-fill-secondary)' }}>
                     {activeLogCode.code}
                   </Tag>
-                  <Button
+                  <Button aria-label={t('redemptions.copy_code')}
                     type="text"
                     size="small"
                     icon={<CopyOutlined />}
                     onClick={async () => {
-                      if (await copyToClipboard(activeLogCode.code)) message.success('已复制');
+                      if (await copyToClipboard(activeLogCode.code)) message.success(t('common.copied'));
+                      else message.error(t('logs.copy_failed'));
                     }}
                   />
                 </>
@@ -1191,35 +1268,40 @@ export const Redemptions: React.FC = () => {
         >
           {activeLogCode && (
             <>
+              {drawerVoucher && (
+                <div className="marketing-voucher-info">
+                  <div>{t('ui_marketing.voucher_credit')}</div>
+                  <div>{t('ui_marketing.redeem_until')}: {activeLogCode.expires_at ? formatApiDateTime(activeLogCode.expires_at) : t('ui_marketing.no_expiry')}</div>
+                  <div>{t('ui_marketing.voucher_expiry')}: {voucherExpiry(activeLogCode)}</div>
+                  {renderVoucherDetails(activeLogCode)}
+                </div>
+              )}
               {/* 4 Top Stat Cards */}
               <Row gutter={[10, 10]}>
                 <Col xs={12} sm={6}>
                   <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--ant-color-bg-container)', border: '1px solid var(--ant-color-border-secondary)' }}>
-                    <Text type="secondary" style={{ fontSize: 11, display: 'block', marginBottom: 2 }}>核销人数</Text>
+                    <Text type="secondary" style={{ fontSize: 11, display: 'block', marginBottom: 2 }}>{t('ui_marketing.stat_redeemers')}</Text>
                     <Text strong style={{ fontSize: 16, fontFamily: 'ui-monospace, monospace' }}>{drawerPeople.length}</Text>
-                    <Text type="secondary" style={{ fontSize: 12, marginLeft: 4 }}>人</Text>
                   </div>
                 </Col>
                 <Col xs={12} sm={6}>
                   <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--ant-color-bg-container)', border: '1px solid var(--ant-color-border-secondary)' }}>
-                    <Text type="secondary" style={{ fontSize: 11, display: 'block', marginBottom: 2 }}>总核销次数</Text>
+                    <Text type="secondary" style={{ fontSize: 11, display: 'block', marginBottom: 2 }}>{t('ui_marketing.stat_uses')}</Text>
                     <Text strong style={{ fontSize: 16, fontFamily: 'ui-monospace, monospace' }}>{statTotalUses}</Text>
-                    <Text type="secondary" style={{ fontSize: 12, marginLeft: 4 }}>次</Text>
                   </div>
                 </Col>
                 <Col xs={12} sm={6}>
                   <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--ant-color-bg-container)', border: '1px solid var(--ant-color-border-secondary)' }}>
-                    <Text type="secondary" style={{ fontSize: 11, display: 'block', marginBottom: 2 }}>有效入账金额</Text>
-                    <Text strong style={{ fontSize: 16, fontFamily: 'ui-monospace, monospace' }}>{fmtMoney(statCredited, currencySymbol)}</Text>
+                    <Text type="secondary" style={{ fontSize: 11, display: 'block', marginBottom: 2 }}>{drawerVoucher ? t('ui_marketing.stat_unvoided') : t('ui_marketing.stat_net')}</Text>
+                    <Text strong style={{ fontSize: 16, fontFamily: 'ui-monospace, monospace' }}>{fmtMoney(statCredited)}</Text>
                   </div>
                 </Col>
                 <Col xs={12} sm={6}>
                   <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--ant-color-bg-container)', border: '1px solid var(--ant-color-border-secondary)' }}>
-                    <Text type="secondary" style={{ fontSize: 11, display: 'block', marginBottom: 2 }}>已退回笔数</Text>
+                    <Text type="secondary" style={{ fontSize: 11, display: 'block', marginBottom: 2 }}>{drawerVoucher ? t('ui_marketing.stat_voided') : t('ui_marketing.stat_reversed')}</Text>
                     <Text strong style={{ fontSize: 16, fontFamily: 'ui-monospace, monospace', color: statRefundedUses > 0 ? 'var(--ant-color-text-tertiary)' : undefined }}>
                       {statRefundedUses}
                     </Text>
-                    <Text type="secondary" style={{ fontSize: 12, marginLeft: 4 }}>笔</Text>
                   </div>
                 </Col>
               </Row>
@@ -1239,9 +1321,9 @@ export const Redemptions: React.FC = () => {
                 }}
               >
                 <Space wrap>
-                  <Input
+                  <Input aria-label={t('ui_marketing.search_people')}
                     allowClear
-                    placeholder="搜索用户邮箱 / 昵称 / UID"
+                    placeholder={t('ui_marketing.search_people')}
                     value={logSearch}
                     onChange={(e) => {
                       setLogSearch(e.target.value);
@@ -1249,27 +1331,27 @@ export const Redemptions: React.FC = () => {
                     }}
                     style={{ width: isMobile ? '100%' : 220 }}
                   />
-                  <Radio.Group
+                  <Radio.Group aria-label={t('common.status')}
                     value={logFilter}
                     onChange={(e) => {
                       setLogFilter(e.target.value);
                       setLogPage(1);
                     }}
                   >
-                    <Radio.Button value="all">全部</Radio.Button>
-                    <Radio.Button value="open">有效</Radio.Button>
-                    <Radio.Button value="refunded">{drawerVoucher ? '已作废' : '已退回'}</Radio.Button>
+                    <Radio.Button value="all">{t('common.all')}</Radio.Button>
+                    <Radio.Button value="open">{drawerVoucher ? t('ui_marketing.unvoided') : t('ui_marketing.unreversed')}</Radio.Button>
+                    <Radio.Button value="refunded">{drawerVoucher ? t('ui_marketing.all_voided') : t('ui_marketing.all_reversed')}</Radio.Button>
                   </Radio.Group>
                 </Space>
                 {statOpenUses > 0 && !drawerClosed && (
-                  <Popconfirm
-                    title={drawerVoucher ? '确认作废全部核销记录？' : '确认退回全部未退回余额？'}
-                    okText="确认"
-                    cancelText="取消"
+                  <Popconfirm classNames={{ root: 'marketing-confirmation' }}
+                    title={drawerVoucher ? t('ui_marketing.confirm_void_all') : t('ui_marketing.confirm_reverse_all')}
+                    okText={t('common.confirm')}
+                    cancelText={t('common.cancel')}
                     okButtonProps={{ danger: true }}
-                    onConfirm={() => void (drawerVoucher ? handleRevokeVoucher(activeLogCode) : handleRefundBalance(activeLogCode))}
+                    onConfirm={() => handleReversal(activeLogCode, 'code')}
                   >
-                    <Button danger>{drawerVoucher ? '全部作废' : '全部退回'}</Button>
+                    <Button danger>{drawerVoucher ? t('ui_marketing.void_close') : t('ui_marketing.reverse_close')}</Button>
                   </Popconfirm>
                 )}
               </div>
@@ -1277,7 +1359,7 @@ export const Redemptions: React.FC = () => {
               {/* Per-user grouped log cards */}
               {pagedPeople.length === 0 ? (
                 <div style={{ padding: '40px 0', textAlign: 'center', background: 'var(--ant-color-bg-container)', borderRadius: 8, border: '1px solid var(--ant-color-border-secondary)' }}>
-                  <Text type="secondary">暂无匹配的核销记录</Text>
+                  <Text type="secondary">{t('ui_marketing.no_matches')}</Text>
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -1305,26 +1387,21 @@ export const Redemptions: React.FC = () => {
                               <Text type="secondary" style={{ fontSize: 12 }}>{person.email}</Text>
                             )}
                           </Space>
-                          <Space size={8}>
-                            <Text type="secondary" style={{ fontSize: 12 }}>核销 {uses.length} 次</Text>
-                            <Text type="secondary" style={{ fontSize: 12 }}>·</Text>
+                          <Space size={8} wrap>
+                            <Text type="secondary" style={{ fontSize: 12 }}>{t('ui_marketing.uses_count', { total: uses.length })}</Text>
                             <Text strong style={{ fontSize: 13, fontFamily: 'ui-monospace, monospace' }}>
-                              有效: {fmtMoney(openAmount, currencySymbol)}
+                              {drawerVoucher ? t('ui_marketing.stat_unvoided') : t('ui_marketing.stat_net')}: {fmtMoney(openAmount)}
                             </Text>
                             {openUses.length > 1 && (
-                              <Popconfirm
-                                title={drawerVoucher ? '作废该用户全部核销？' : '退回该用户全部余额？'}
-                                okText="确认"
-                                cancelText="取消"
+                              <Popconfirm classNames={{ root: 'marketing-confirmation' }}
+                                title={drawerVoucher ? t('ui_marketing.confirm_void_user') : t('ui_marketing.confirm_reverse_user')}
+                                okText={t('common.confirm')}
+                                cancelText={t('common.cancel')}
                                 okButtonProps={{ danger: true }}
-                                onConfirm={() =>
-                                  void (drawerVoucher
-                                    ? handleRevokeVoucher(activeLogCode, { user_id: person.user_id })
-                                    : handleRefundBalance(activeLogCode, { user_id: person.user_id }))
-                                }
+                                onConfirm={() => handleReversal(activeLogCode, { user_id: person.user_id })}
                               >
                                 <Button danger size="small" type="link" style={{ padding: '0 4px', height: 'auto', fontSize: 12 }}>
-                                  {drawerVoucher ? '作废该用户' : '退回该用户'}
+                                  {drawerVoucher ? t('ui_marketing.void_user') : t('ui_marketing.reverse_user')}
                                 </Button>
                               </Popconfirm>
                             )}
@@ -1333,11 +1410,21 @@ export const Redemptions: React.FC = () => {
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                           {uses.map((u) => {
                             const returned = drawerClosed || u.refunded !== 0;
+                            const deadline = drawerVoucher
+                              ? voucherRecordDeadline(
+                                  activeLogCode.valid_days,
+                                  parseApiTimeAsUtc(u.created_at),
+                                  parseApiTimeAsUtc(activeLogCode.expires_at),
+                                )
+                              : null;
+                            const expired = deadline && deadline.getTime() <= Date.now();
                             return (
                               <div
                                 key={u.id}
                                 style={{
                                   display: 'flex',
+                                  flexWrap: 'wrap',
+                                  gap: 6,
                                   justifyContent: 'space-between',
                                   alignItems: 'center',
                                   padding: '6px 12px',
@@ -1346,34 +1433,38 @@ export const Redemptions: React.FC = () => {
                                   border: '1px solid var(--ant-color-border-secondary)',
                                 }}
                               >
-                                <Space size={12}>
+                                <Space size={12} wrap>
                                   <Text type="secondary" style={{ fontSize: 12, fontFamily: 'ui-monospace, monospace' }}>
-                                    {dayjs(u.created_at).format('YYYY-MM-DD HH:mm:ss')}
+                                    {formatApiDateTime(u.created_at, 'YYYY-MM-DD HH:mm:ss')}
                                   </Text>
                                   <Text strong style={{ fontSize: 13, fontFamily: 'ui-monospace, monospace' }}>
-                                    +{fmtMoney(u.amount, currencySymbol)}
+                                    +{fmtMoney(u.amount)}
                                   </Text>
+                                  {drawerVoucher && !returned && (
+                                    <Tag>{expired ? t('ui_marketing.expired') : t('redemptions.status_valid')}</Tag>
+                                  )}
                                 </Space>
                                 {returned ? (
                                   <Tag style={{ border: 'none', margin: 0, fontSize: 11, background: 'var(--ant-color-fill-secondary)' }}>
-                                    {drawerVoucher ? '已作废' : '已退回'}
+                                    {drawerVoucher ? t('ui_marketing.voided') : t('ui_marketing.reversed')}
                                   </Tag>
                                 ) : (
-                                  <Popconfirm
-                                    title={drawerVoucher ? '作废此笔券记录？' : '退回此笔账本余额？'}
-                                    okText="确认"
-                                    cancelText="取消"
+                                  <Popconfirm classNames={{ root: 'marketing-confirmation' }}
+                                    title={drawerVoucher ? t('ui_marketing.confirm_void_record') : t('ui_marketing.confirm_reverse_credit')}
+                                    okText={t('common.confirm')}
+                                    cancelText={t('common.cancel')}
                                     okButtonProps={{ danger: true }}
-                                    onConfirm={() =>
-                                      void (drawerVoucher
-                                        ? handleRevokeVoucher(activeLogCode, { log_id: u.id })
-                                        : handleRefundBalance(activeLogCode, { log_id: u.id }))
-                                    }
+                                    onConfirm={() => handleReversal(activeLogCode, { log_id: u.id })}
                                   >
                                     <Button danger size="small" type="link" style={{ padding: 0, height: 'auto', fontSize: 12 }}>
-                                      {drawerVoucher ? '作废此笔' : '退回此笔'}
+                                      {drawerVoucher ? t('ui_marketing.void_record') : t('ui_marketing.reverse_credit')}
                                     </Button>
                                   </Popconfirm>
+                                )}
+                                {deadline && (
+                                  <Text type="secondary" style={{ flexBasis: '100%', fontSize: 12 }}>
+                                    {t('ui_marketing.voucher_expiry')}: {formatApiDateTime(deadline)}
+                                  </Text>
                                 )}
                               </div>
                             );
@@ -1390,7 +1481,7 @@ export const Redemptions: React.FC = () => {
                       total={filteredPeople.length}
                       showSizeChanger={false}
                       onChange={setLogPage}
-                      showTotal={(tot) => `共 ${tot} 位用户`}
+                      showTotal={(tot) => t('ui_marketing.users_count', { total: tot })}
                     />
                   </div>
                 </div>
@@ -1405,7 +1496,7 @@ export const Redemptions: React.FC = () => {
   // ==================== LIST VIEW (aligned with tkeapi Redemptions.tsx) ====================
   const groupColumns = [
     {
-      title: '活动 ID / 备注',
+      title: t('ui_marketing.campaign_id_note'),
       dataIndex: 'name',
       key: 'name_remark',
       width: 195,
@@ -1417,22 +1508,22 @@ export const Redemptions: React.FC = () => {
       ),
     },
     {
-      title: '类型',
+      title: t('common.type'),
       dataIndex: 'code_type',
       key: 'code_type',
       width: 132,
       filters: [
-        { text: '全部', value: 'all' },
-        { text: '余额', value: 'balance' },
-        { text: '模型代金券', value: 'model_voucher' },
+        { text: t('common.all'), value: 'all' },
+        { text: t('redemptions.type_balance'), value: 'balance' },
+        { text: t('ui_marketing.model_voucher'), value: 'model_voucher' },
       ],
       filterMultiple: false,
       filteredValue: [codeType],
       render: (ct: string) =>
-        ct === 'model_voucher' ? <Tag color="purple">模型代金券</Tag> : <Tag color="blue">余额</Tag>,
+        ct === 'model_voucher' ? <Tag color="purple">{t('ui_marketing.model_voucher')}</Tag> : <Tag color="blue">{t('redemptions.type_balance')}</Tag>,
     },
     {
-      title: '活动名称',
+      title: t('ui_marketing.campaign_name'),
       dataIndex: 'name',
       key: 'activity_name',
       render: (name: string, g: RedemptionGroup) => (
@@ -1442,20 +1533,20 @@ export const Redemptions: React.FC = () => {
       ),
     },
     {
-      title: '总码数',
+      title: t('ui_marketing.codes'),
       key: 'total_count',
       width: 145,
       render: (_: unknown, g: RedemptionGroup) => (
-        <Space size={8} style={{ whiteSpace: 'nowrap' }}>
+        <Space size={8} wrap>
           <Tag color="geekblue" style={{ margin: 0 }}>{g.total_count}</Tag>
           <Text type="secondary" style={{ fontSize: 12 }}>
-            已核销: <Text strong>{g.used_count}</Text>
+            {t('ui_marketing.stat_uses')}: <Text strong>{g.used_count}</Text>
           </Text>
         </Space>
       ),
     },
     {
-      title: '总面额',
+      title: t('ui_marketing.total_estimate'),
       key: 'total_quota',
       width: 210,
       render: (_: unknown, g: RedemptionGroup) => {
@@ -1465,18 +1556,18 @@ export const Redemptions: React.FC = () => {
         return (
           <div style={{ lineHeight: 1.35 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              <Text strong style={{ fontFamily: 'ui-monospace, monospace' }}>{fmtMoney(totalQ, currencySymbol)}</Text>
+              <Text strong style={{ fontFamily: 'ui-monospace, monospace' }}>{fmtMoney(totalQ)}</Text>
               {isVoucher && g.allowed_models?.length > 0 && (
                 <Tooltip title={renderModelTooltip(g.allowed_models)}>
                   <Tag color="cyan" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px', cursor: 'help' }}>
-                    限 {g.allowed_models.length} 个模型
+                    {t('ui_marketing.legacy_count', { total: g.allowed_models.length })}
                   </Tag>
                 </Tooltip>
               )}
             </div>
             {isVoucher && (g.worth_quota > 0 || disc) && (
               <div style={{ fontSize: 11, color: 'var(--ant-color-text-secondary)' }}>
-                {[g.worth_quota > 0 ? `参考 ${fmtMoney(g.worth_quota, currencySymbol)}` : '', disc].filter(Boolean).join(' · ')}
+                {[g.worth_quota > 0 ? t('ui_marketing.reference', { value: fmtMoney(g.worth_quota) }) : '', disc].filter(Boolean).join(' · ')}
               </div>
             )}
           </div>
@@ -1484,42 +1575,48 @@ export const Redemptions: React.FC = () => {
       },
     },
     {
-      title: '核销规则',
+      title: t('ui_marketing.rules'),
       key: 'rule',
       width: 125,
       render: (_: unknown, g: RedemptionGroup) => (
         <div style={{ fontSize: 12, color: 'var(--ant-color-text-secondary)', lineHeight: 1.5 }}>
-          <div>单码: <Text strong>{g.max_uses > 0 ? g.max_uses : '不限'}</Text></div>
-          <div>每人: <Text strong>{g.per_user_limit > 0 ? g.per_user_limit : '不限'}</Text></div>
+          <div>{t('ui_marketing.per_code')}: <Text strong>{g.max_uses > 0 ? g.max_uses : t('redemptions.unlimited_short')}</Text></div>
+          <div>{t('ui_marketing.per_user')}: <Text strong>{g.per_user_limit > 0 ? g.per_user_limit : t('redemptions.unlimited_short')}</Text></div>
         </div>
       ),
     },
     {
-      title: '有效期',
+      title: t('ui_marketing.redeem_until'),
       key: 'validity',
       width: 185,
       render: (_: unknown, g: RedemptionGroup) => renderValidity(g.starts_at, g.expires_at),
     },
     {
-      title: '创建时间',
+      title: t('ui_marketing.created'),
       dataIndex: 'created_at',
       key: 'created_at',
       width: 145,
-      render: (dt: string) => (dt ? dayjs(dt).format('YYYY-MM-DD HH:mm') : '-'),
+      render: (dt: string) => (dt ? formatApiDateTime(dt, 'YYYY-MM-DD HH:mm') : '-'),
     },
     {
-      title: '操作',
+      title: t('common.actions'),
       key: 'actions',
       width: 100,
       fixed: 'right' as const,
       render: (_: unknown, g: RedemptionGroup) => (
         <Space size={6}>
-          <Tooltip title="查看活动明细">
-            <Button size="small" icon={<EyeOutlined />} onClick={() => openGroupDetail(g)} />
+          <Tooltip title={t('ui_marketing.campaign_details')}>
+            <Button aria-label={t('ui_marketing.campaign_details')} size="small" icon={<EyeOutlined />} onClick={() => openGroupDetail(g)} />
           </Tooltip>
-          <Popconfirm title={`确认删除活动「${g.name}」全部兑换码？`} onConfirm={() => void handleDeleteGroup(g.name)}>
-            <Tooltip title="删除整组">
-              <Button size="small" icon={<DeleteOutlined />} danger />
+          <Popconfirm classNames={{ root: 'marketing-confirmation' }}
+            title={t('ui_marketing.confirm_delete_campaign', { name: g.name })}
+            okText={t('common.delete')}
+            cancelText={t('common.cancel')}
+            okButtonProps={{ danger: true }}
+            onConfirm={() => handleDeleteGroup(g.name)}
+          >
+            <Tooltip title={t('ui_marketing.delete_campaign')}>
+              <Button aria-label={t('ui_marketing.delete_campaign')} size="small" icon={<DeleteOutlined />} danger />
             </Tooltip>
           </Popconfirm>
         </Space>
@@ -1528,12 +1625,14 @@ export const Redemptions: React.FC = () => {
   ];
 
   return (
-    <Card variant="borderless">
+    <Card className="marketing-redemptions" variant="borderless" styles={{ body: { padding: isMobile ? 12 : 24 } }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexWrap: 'wrap', gap: 12 }}>
-        <Title level={isMobile ? 4 : 2} style={{ margin: 0 }}>兑换券管理</Title>
-        <Space wrap>
+        <Title level={isMobile ? 4 : 2} style={{ margin: 0 }}>{t('ui_marketing.campaigns')}</Title>
+        <Space className="marketing-search" wrap>
           <Input.Search
-            placeholder="搜索活动名称 / 备注..."
+            aria-label={t('ui_marketing.campaign_search')}
+            enterButton={<Button icon={<SearchOutlined />} aria-label={t('common.search')} />}
+            placeholder={t('ui_marketing.campaign_search')}
             allowClear
             value={search}
             onChange={(e) => {
@@ -1548,13 +1647,13 @@ export const Redemptions: React.FC = () => {
               setPage(1);
               void fetchGroups(1, v, codeType);
             }}
-            style={{ width: isMobile ? 200 : 260 }}
+            style={{ width: isMobile ? '100%' : 260 }}
           />
           <Button icon={<SyncOutlined />} onClick={() => void fetchGroups()} loading={loading}>
-            刷新
+            {t('common.refresh')}
           </Button>
           <Button type="primary" icon={<PlusOutlined />} onClick={() => navigate('new')}>
-            批量生成兑换码
+            {t('ui_marketing.generate')}
           </Button>
         </Space>
       </div>
@@ -1574,22 +1673,23 @@ export const Redemptions: React.FC = () => {
         }}
       >
         <div>
-          <Text strong>兑换码功能开关</Text>
+          <Text strong>{t('ui_marketing.redemption_switch')}</Text>
           <div>
             <Text type="secondary" style={{ fontSize: 12 }}>
-              开启后用户端钱包将显示兑换码充值入口，关闭后用户端隐藏入口并拒绝核销请求。
+              {t('ui_marketing.redemption_switch_hint')}
             </Text>
           </div>
         </div>
-        <Switch
+        <Switch aria-label={t('ui_marketing.redemption_switch')}
           checked={enabled}
           loading={toggleLoading}
           onChange={(checked) => void handleToggleEnabled(checked)}
-          checkedChildren="已开启"
-          unCheckedChildren="已关闭"
+          checkedChildren={t('common.on')}
+          unCheckedChildren={t('common.off')}
         />
       </div>
 
+      <div className="marketing-group-info">{t('ui_marketing.group_info')}</div>
       {isMobile ? (
         <MobileCardList
           loading={loading}
@@ -1610,17 +1710,23 @@ export const Redemptions: React.FC = () => {
             return (
               <MobileCard
                 title={<Button type="link" style={{ padding: 0, fontWeight: 600 }} onClick={() => openGroupDetail(g)}>{g.name}</Button>}
-                extra={<Tag color={isVoucher ? 'purple' : 'blue'}>{isVoucher ? '模型代金券' : '余额'}</Tag>}
+                extra={<Tag color={isVoucher ? 'purple' : 'blue'}>{isVoucher ? t('ui_marketing.model_voucher') : t('redemptions.type_balance')}</Tag>}
               >
-                <CardRow label="活动 ID"><Text code>{g.activity_id || g.name}</Text></CardRow>
-                <CardRow label="总码数 / 已核销">{g.total_count} / {g.used_count}</CardRow>
-                <CardRow label="总面额"><Text strong style={{ fontFamily: 'ui-monospace, monospace' }}>{fmtMoney(totalQ, currencySymbol)}</Text></CardRow>
-                <CardRow label="规则">单码 {g.max_uses > 0 ? g.max_uses : '不限'} · 每人 {g.per_user_limit > 0 ? g.per_user_limit : '不限'}</CardRow>
-                <CardRow label="备注">{renderInlineRemark(g.name, g.remark)}</CardRow>
+                <CardRow label={t('ui_marketing.campaign_id')}><Text code>{g.activity_id || g.name}</Text></CardRow>
+                <CardRow label={t('ui_marketing.codes_used')}>{g.total_count} / {g.used_count}</CardRow>
+                <CardRow label={t('ui_marketing.total_estimate')}><Text strong style={{ fontFamily: 'ui-monospace, monospace' }}>{fmtMoney(totalQ)}</Text></CardRow>
+                <CardRow label={t('ui_marketing.rules')}>{t('ui_marketing.per_code')} {g.max_uses > 0 ? g.max_uses : t('redemptions.unlimited_short')} · {t('ui_marketing.per_user')} {g.per_user_limit > 0 ? g.per_user_limit : t('redemptions.unlimited_short')}</CardRow>
+                <CardRow label={t('common.remark')}>{renderInlineRemark(g.name, g.remark)}</CardRow>
                 <CardActions>
-                  <Button size="small" icon={<EyeOutlined />} onClick={() => openGroupDetail(g)}>查看明细</Button>
-                  <Popconfirm title="确认删除整组兑换码？" onConfirm={() => void handleDeleteGroup(g.name)}>
-                    <Button size="small" icon={<DeleteOutlined />} danger>删除</Button>
+                  <Button size="small" icon={<EyeOutlined />} onClick={() => openGroupDetail(g)}>{t('ui_marketing.campaign_details')}</Button>
+                  <Popconfirm classNames={{ root: 'marketing-confirmation' }}
+                    title={t('ui_marketing.confirm_delete_campaign', { name: g.name })}
+                    okText={t('common.delete')}
+                    cancelText={t('common.cancel')}
+                    okButtonProps={{ danger: true }}
+                    onConfirm={() => handleDeleteGroup(g.name)}
+                  >
+                    <Button size="small" icon={<DeleteOutlined />} danger>{t('common.delete')}</Button>
                   </Popconfirm>
                 </CardActions>
               </MobileCard>

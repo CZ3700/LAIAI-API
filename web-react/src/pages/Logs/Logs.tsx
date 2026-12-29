@@ -1,12 +1,18 @@
+import { preferences } from '../../utils/preferences';
+import { useDisplayCurrency } from '../Console/useDisplayCurrency';
+import { LedgerLink, ModelLink } from '../Shared/ConsoleFlow';
+import { consoleFormat } from '../../layouts/consoleFormat';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Navigate, useLocation, useSearchParams } from 'react-router-dom';
-import { Table, Tag, Card, Typography, Space, Input, Button, Row, Col, Descriptions, theme, Grid, Tooltip, message, Modal, Spin, Select, Checkbox, Segmented, Dropdown, Alert } from 'antd';
+import { Table, Tag, Card, Typography, Space, Input, Button, Row, Col, Descriptions, theme, Grid, Tooltip, message, Modal, Spin, Select, Segmented, Dropdown, Alert } from 'antd';
 import { QuestionCircleOutlined } from '@ant-design/icons';
 import MobileCardList, { MobileCard, CardRow } from '../../components/MobileCardList';
 import { listPagination, useListPager } from '../../components/ListPagination';
 import { RefreshCw, Search, Download, Copy, MoreHorizontal } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import request from '../../utils/request';
+import { downloadLogExport, exportCounts, inlineLogErrors, reportLogError } from './logFeedback';
+import { exportQuery, LOG_EXPORT_FIELDS, LOG_EXPORT_LIMIT } from './logRuntime';
 import { QueryGuard, isRequestAborted } from '../../utils/queryGuard';
 import useSettingsStore from '../../store/settings';
 import useAuthStore from '../../store/auth';
@@ -22,7 +28,7 @@ import { useDragScroll } from '../../hooks/useDragScroll';
 import { parsePluginTagMeta } from '../../utils/pluginTagMeta';
 import { copyToClipboard } from '../../utils/clipboard';
 import { LOG_ERROR_STATUS_CODES } from '../../constants/relayStatusCodes';
-import { isFullAdminUser, isSupportOnlyUser } from '../../utils/roles';
+import { isFullAdminUser, isSuperAdminUser, isSupportOnlyUser } from '../../utils/roles';
 import { useLogTypeRoute } from './logTypeRoutes';
 import { LogTypeTabs, buildLogTypeTabOptions } from './LogTypeTabs';
 dayjs.extend(utc);
@@ -31,45 +37,6 @@ const { Text } = Typography;
 const { useBreakpoint } = Grid;
 
 const STATUS_CODE_FILTER_VALUES = LOG_ERROR_STATUS_CODES;
-
-const LOG_EXPORT_LIMIT = 100_000;
-
-/** 与后端 `LOG_EXPORT_COLUMNS` 及列表列序对齐 */
-const LOG_EXPORT_FIELDS: { key: string; label: string }[] = [
-  { key: 'created_at', label: '时间' },
-  { key: 'log_id', label: '日志ID' },
-  { key: 'task_id', label: '任务ID' },
-  { key: 'upstream_request_id', label: '厂商排查ID' },
-  { key: 'id', label: 'ID' },
-  { key: 'channel_group_aid', label: '渠道AID' },
-  { key: 'is_ha', label: '渠道HA' },
-  { key: 'yid', label: '上游YID' },
-  { key: 'sub_channel_name', label: '实际上游' },
-  { key: 'user_nickname', label: '用户昵称' },
-  { key: 'user_uid', label: 'UID' },
-  { key: 'user_id', label: '用户ID' },
-  { key: 'user_admin_remark', label: '管理员备注' },
-  { key: 'token_name', label: '令牌' },
-  { key: 'token_kid', label: '密钥KID' },
-  { key: 'token_ha', label: '令牌HA' },
-  { key: 'token_pg', label: '令牌PG' },
-  { key: 'status_code', label: '状态码' },
-  { key: 'model', label: '模型' },
-  { key: 'billing_pid', label: '计费PID' },
-  { key: 'forward_eid', label: '转发EID' },
-  { key: 'latency_ms', label: '耗时(ms)' },
-  { key: 'is_stream', label: '类型' },
-  { key: 'prompt_tokens', label: '输入Tokens' },
-  { key: 'completion_tokens', label: '输出Tokens' },
-  { key: 'cached_tokens', label: '缓存Tokens' },
-  { key: 'cost', label: '费用' },
-  { key: 'billing_detail', label: '计费明细' },
-  { key: 'error_message', label: '错误信息' },
-  { key: 'action_type', label: '动作类型' },
-  { key: 'endpoint', label: '请求路径' },
-];
-
-const LOG_EXPORT_ALL_KEYS = LOG_EXPORT_FIELDS.map((f) => f.key);
 
 /** 筛选栏错误码 → 请求参数；仅非负整数，否则不传 */
 function parseStatusCodeFilter(raw?: string): number | undefined {
@@ -109,6 +76,7 @@ function formatTokenTotal(n: number | undefined | null, unit: TokenUnit): string
 }
 
 type LogListFilters = {
+  tokenKid?: string;
   modelFilter?: string;
   searchKeyword?: string;
   userFilter?: string;
@@ -125,6 +93,7 @@ type LogListFilters = {
 /** 列表/导出共用查询条件（不含 page/per_page） */
 function buildLogListParams(f: LogListFilters): Record<string, unknown> {
   const params: Record<string, unknown> = {};
+  if (f.tokenKid) params.token_kid = f.tokenKid;
   const model = f.modelFilter?.trim();
   if (model) params.model = model;
   if (f.routerEp) params.router_ep = f.routerEp;
@@ -170,6 +139,8 @@ const CopyButton: React.FC<{ text: string, color?: string }> = ({ text, color })
           if (ok) {
             setCopied(true);
             setTimeout(() => setCopied(false), 2000);
+          } else {
+            message.error(t('logs.copy_failed'));
           }
         }} 
         style={{ color: color, height: 22, padding: '0 8px' }}
@@ -244,12 +215,16 @@ function clientCtColor(ct: string) {
 }
 
 const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const format = consoleFormat(i18n.language);
   const { token: themeToken } = theme.useToken();
   const { settings } = useSettingsStore();
   const { themeMode } = useThemeStore();
   const _isLight = themeMode === 'light';
-  const currencySymbol = settings?.currency?.currency_symbol || '$';
+  const location = useLocation();
+  const adminPath = settings?.site?.admin_path || preferences.getItem('laiai_admin_path') || 'admin';
+  const isAdminRoute = location.pathname.startsWith(`/${adminPath}/`);
+  const { symbol: currencySymbol, format: displayMoney } = useDisplayCurrency(!isAdminRoute);
   const auxiliaryCurrencies = useMemo(() => {
     const list = settings?.currency?.auxiliary_currencies;
     return Array.isArray(list) ? list.filter(c => c.enabled) : [];
@@ -257,15 +232,15 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
   const [selectedCurrencyCode, setSelectedCurrencyCode] = useState<string>('');
   const formatDisplayCost = useCallback((cost: number | undefined | null): string => {
     const num = Number(cost);
-    if (cost === undefined || cost === null || isNaN(num)) return `${currencySymbol}0`;
+    if (cost == null || !Number.isFinite(num)) return '—';
     if (selectedCurrencyCode) {
       const curr = auxiliaryCurrencies.find(c => c.code === selectedCurrencyCode);
       if (curr) {
         return `${curr.symbol}${formatCleanCost(num * curr.exchange_rate)}`;
       }
     }
-    return `${currencySymbol}${formatCleanCost(num)}`;
-  }, [currencySymbol, selectedCurrencyCode, auxiliaryCurrencies]);
+    return displayMoney(cost, 6);
+  }, [displayMoney, selectedCurrencyCode, auxiliaryCurrencies]);
   const statusCodeOptions = STATUS_CODE_FILTER_VALUES.map((value) => ({
     value,
     label: t(`logs.status_code_${value}`),
@@ -274,9 +249,9 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
   const [loading, setLoading] = useState(true);
   const [total, setTotal] = useState(0);
   const { page, pageSize, setPage, onChange } = useListPager();
-  const [modelFilter, setModelFilter] = useState('');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [modelFilter, setModelFilter] = useState(() => searchParams.get('model')?.trim() ?? '');
   const [searchKeyword, setSearchKeyword] = useState('');
-  const [searchParams] = useSearchParams();
   const { actionTypeFilter, redirectTo, goLogType, defaultLogType, setDefaultLogType } = useLogTypeRoute('logs');
   const logTypeOptions = useMemo(() => buildLogTypeTabOptions(t), [t]);
   const [userFilter, setUserFilter] = useState<string | undefined>(searchParams.get('user_id') || undefined);
@@ -290,7 +265,6 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
   const [dateRange, setDateRange] = useState<[any, any] | null>(() => defaultLogDayRange());
   const [exporting, setExporting] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
-  const [exportFieldKeys, setExportFieldKeys] = useState<string[]>(LOG_EXPORT_ALL_KEYS);
   const [stats, setStats] = useState<{
     total_cost: number;
     success_count: number;
@@ -313,13 +287,13 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
   const [tokenUnit, setTokenUnit] = useState<TokenUnit>(readTokenUnit);
   const [logScope, setLogScope] = useState<'hot' | 'archive'>('hot');
   const { user } = useAuthStore();
-  const location = useLocation();
-  const adminPath = settings?.site?.admin_path || localStorage.getItem('laiai_admin_path') || 'admin';
-  const isAdminRoute = location.pathname.startsWith(`/${adminPath}/`);
+  const [tokenKid, setTokenKid] = useState<string | undefined>(() =>
+    typeof location.state?.tokenKid === 'string' ? location.state.tokenKid.trim() : undefined
+  );
   const isFullAdmin = isFullAdminUser(user);
   const isReadOnlySupport = isAdminRoute && isSupportOnlyUser(user);
   const isAdmin = (isFullAdmin && isAdminRoute) || isReadOnlySupport;
-  const isSuperAdmin = isFullAdmin && !user?.admin_group_id;
+  const isSuperAdmin = isAdminRoute && isSuperAdminUser(user);
   const screens = useBreakpoint();
   const [isSettingsModalVisible, setIsSettingsModalVisible] = useState(false);
   const [tempDefaultType, setTempDefaultType] = useState<string>('视觉');
@@ -348,25 +322,10 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
 
   useEffect(() => {
     if (!isAdmin) return;
-    request.get('/user_levels').then((res: any) => setUserLevels(res.data || [])).catch(console.error);
+    request.get('/user_levels', inlineLogErrors).then((res: any) => setUserLevels(res.data || [])).catch((error) => reportLogError(error));
   }, [isAdmin]);
 
-  const buildParams = useCallback(
-    () => buildLogListParams({
-      modelFilter,
-      searchKeyword,
-      userFilter,
-      statusFilter,
-      tokenTypeFilter,
-      statusCodeFilter,
-      dateRange,
-      actionTypeFilter,
-      subTypeFilter,
-      routerEp,
-      userGroupFilter,
-    }),
-    [modelFilter, searchKeyword, userFilter, statusFilter, tokenTypeFilter, statusCodeFilter, dateRange, actionTypeFilter, subTypeFilter, routerEp, userGroupFilter],
-  );
+  const exportFilters = useRef<Record<string, unknown>>({});
 
   const fetchLogs = useCallback(async (overrides?: {
     page?: number;
@@ -399,6 +358,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
         page: targetPage,
         per_page: targetPageSize,
         ...buildLogListParams({
+          tokenKid,
           modelFilter: pickFilter(o, 'modelFilter', modelFilter),
           searchKeyword: pickFilter(o, 'searchKeyword', searchKeyword),
           userFilter: pickFilter(o, 'userFilter', userFilter),
@@ -420,7 +380,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
       params.scope = isAdminRoute ? targetScope : 'self';
 
       const logsEndpoint = isReadOnlySupport ? '/support/logs' : '/logs';
-      const resp = await (request.get(logsEndpoint, { params, signal }) as unknown as Promise<{
+      const resp = await (request.get(logsEndpoint, { ...inlineLogErrors, params, signal }) as unknown as Promise<{
         data: RequestLog[];
         total: number;
         allow_details?: boolean;
@@ -434,6 +394,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
         live_rpm?: number;
       }>);
       if (!queryGuardRef.current.isCurrent(signal)) return;
+      exportFilters.current = exportQuery(params);
       setLogs(resp.data);
       if (typeof resp.total === 'number' && resp.total >= 0) {
         setTotal(resp.total);
@@ -457,63 +418,22 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
       }
     } catch (e) {
       if (isRequestAborted(e)) return;
-      console.error(e);
+      reportLogError(e);
     } finally {
       if (queryGuardRef.current.isCurrent(signal)) {
         setLoading(false);
       }
     }
-  }, [page, pageSize, total, modelFilter, searchKeyword, userFilter, statusFilter, tokenTypeFilter, statusCodeFilter, dateRange, routerEp, actionTypeFilter, subTypeFilter, userGroupFilter, logScope, isAdminRoute, resetDetailCache]);
-
-  const openExportModal = () => {
-    setExportFieldKeys(LOG_EXPORT_ALL_KEYS);
-    setExportModalOpen(true);
-  };
+  }, [page, pageSize, total, tokenKid, modelFilter, searchKeyword, userFilter, statusFilter, tokenTypeFilter, statusCodeFilter, dateRange, routerEp, actionTypeFilter, subTypeFilter, userGroupFilter, logScope, isAdminRoute, isReadOnlySupport, resetDetailCache]);
 
   const handleExport = async () => {
-    if (exportFieldKeys.length === 0) {
-      message.warning(t('logs.export_need_field', '请至少选择一个字段'));
-      return;
-    }
     setExporting(true);
     try {
-      const params = buildParams();
-      if (exportFieldKeys.length !== LOG_EXPORT_FIELDS.length) {
-        params.export_fields = exportFieldKeys.join(',');
-      }
-      const resp = await request.get('/logs/export', {
-        params,
-        responseType: 'blob',
-        skipErrorHandler: true,
-      } as any) as any;
-      // 如果返回的是 JSON 错误（blob mimetype 为 application/json），解析提示
-      if (resp instanceof Blob && resp.type?.includes('json')) {
-        const text = await resp.text();
-        const json = JSON.parse(text);
-        message.error(json.error || t('logs.export_fail', '导出失败'));
-        return;
-      }
-      const blob = resp instanceof Blob ? resp : new Blob([resp], { type: 'text/csv' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `usage_logs_${dayjs().format('YYYYMMDDHHmmss')}.csv`;
-      a.click();
-      URL.revokeObjectURL(url);
-      message.success(t('logs.export_success', '导出成功'));
+      await downloadLogExport('logs', exportFilters.current);
+      message.success(t('logs.export_success'));
       setExportModalOpen(false);
-    } catch (e: any) {
-      // 尝试从 axios 错误响应中提取后端消息
-      if (e?.response?.data) {
-        try {
-          const blob = e.response.data;
-          const text = blob instanceof Blob ? await blob.text() : JSON.stringify(blob);
-          const json = JSON.parse(text);
-          message.error(json.error || t('logs.export_fail', '导出失败'));
-        } catch { message.error(t('logs.export_fail', '导出失败')); }
-      } else {
-        message.error(t('logs.export_fail', '导出失败'));
-      }
+    } catch (error) {
+      reportLogError(error, 'logs.export_fail');
     } finally {
       setExporting(false);
     }
@@ -527,7 +447,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
     }
     fetchLogs();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pageSize, actionTypeFilter, subTypeFilter, statusFilter, tokenTypeFilter, userGroupFilter, statusCodeFilter, dateRange, logScope, redirectTo]);
+  }, [page, pageSize, tokenKid, actionTypeFilter, subTypeFilter, statusFilter, tokenTypeFilter, userGroupFilter, statusCodeFilter, dateRange, logScope, redirectTo]);
 
   const columns = ([
     {
@@ -561,7 +481,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
           )}
           {record.archived_at && (
             <Text type="secondary" style={{ fontSize: 10 }}>
-              归档于 {formatApiDateTime(record.archived_at)}
+              {t('logs.archived_at', { date: formatApiDateTime(record.archived_at) })}
             </Text>
           )}
         </Space>
@@ -683,7 +603,9 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
       render: (text: string, record: RequestLog) => (
         <Space direction="vertical" size={0} style={{ width: '100%', alignItems: 'flex-start' }}>
           <Space size={4} align="center">
-            <Text style={{ fontSize: 12 }}>{text}</Text>
+            <div style={{ maxWidth: 166 }}>
+              {text && !isAdminRoute ? <ModelLink model={text} /> : <Text style={{ fontSize: 12 }}>{text || '—'}</Text>}
+            </div>
             {record.endpoint?.startsWith('test|') && (
               <Tag color="cyan" style={{ fontSize: 10, margin: 0, padding: '0 4px', lineHeight: '16px', borderRadius: 3 }}>
                 {t('logs.channel_test_tag', '拨测')}
@@ -729,7 +651,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
             </Text>
             {cacheCreation > 0 && <Text type="secondary" style={{ fontSize: 11, color: '#faad14' }}>{t('logs.cache_creation', '缓存创建')}: {cacheCreation}</Text>}
             {cacheRead > 0 && <Text type="secondary" style={{ fontSize: 11, color: '#52c41a' }}>{t('logs.cache_read', '缓存读取')}: {cacheRead}</Text>}
-            {webSearch > 0 && <Text type="secondary" style={{ fontSize: 11, color: '#1677ff' }}>联网搜索: {webSearch}次</Text>}
+            {webSearch > 0 && <Text type="secondary" style={{ fontSize: 11, color: '#1677ff' }}>{t('models.feature_tags.web_search')}: {webSearch}</Text>}
           </Space>
         );
       },
@@ -777,7 +699,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
         maxWidth: screens.xs ? 'calc(100vw - 64px)' : 'calc(100vw - 320px)',
         overflowX: 'auto', boxSizing: 'border-box'
       }}>
-        <Descriptions size="small" column={1} styles={{ label: { width: 110, whiteSpace: 'nowrap', color: themeToken.colorTextSecondary }, content: { wordBreak: 'break-all', whiteSpace: 'pre-wrap' } }}>
+        <Descriptions size="small" column={1} styles={{ label: { width: screens.xs ? '35%' : 110, whiteSpace: 'normal', overflowWrap: 'anywhere', color: themeToken.colorTextSecondary }, content: { wordBreak: 'break-all', whiteSpace: 'pre-wrap' } }}>
           <Descriptions.Item label={t('logs.system_endpoint', '系统请求路径')}>
             {record.endpoint.startsWith('http') ? record.endpoint : `${window.location.origin}${record.endpoint.startsWith('/') ? '' : '/'}${record.endpoint}`}
           </Descriptions.Item>
@@ -966,10 +888,11 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
   }
 
   return (
-    <Card 
-      variant="borderless" 
+    <Card
+      className="log-page"
+      variant="borderless"
       style={{ 
-        background: screens.xs ? 'transparent' : (_isLight ? '#fff' : 'rgba(255,255,255,0.02)'), 
+        background: screens.xs ? 'transparent' : 'var(--ui-panel)',
         borderRadius: 12,
         boxShadow: screens.xs ? 'none' : undefined,
         maxWidth: '100%',
@@ -983,7 +906,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
             <Typography.Title level={4} style={{ margin: 0, fontSize: 18 }}>
               {t('menu.usage_logs', '使用日志')}
             </Typography.Title>
-            {isReadOnlySupport && <Tag color="cyan">客服只读模式</Tag>}
+            {isReadOnlySupport && <Tag color="cyan">{t('logs.support_read_only')}</Tag>}
             {isAdminRoute && (
               <Segmented
                 size="small"
@@ -994,17 +917,15 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
                   setPage(1);
                 }}
                 options={[
-                  { label: '在线日志 (热表)', value: 'hot' },
-                  { label: '历史归档 (冷表)', value: 'archive' },
+                  { label: t('logs.live_records'), value: 'hot' },
+                  { label: t('logs.archive_records'), value: 'archive' },
                 ]}
               />
             )}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div className="log-types-bar">
               <LogTypeTabs
                 value={actionTypeFilter}
                 defaultFirst={defaultLogType}
-                isLight={_isLight}
-                themeToken={themeToken}
                 options={logTypeOptions}
                 onChange={(v: string) => {
                   setSubTypeFilter(undefined);
@@ -1015,6 +936,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
               <Tooltip title={t('logs.configure_default_type', '配置默认视图')}>
                 <Button
                   type="text"
+                  aria-label={t('logs.configure_default_type')}
                   icon={<MoreHorizontal size={16} />}
                   onClick={() => setIsSettingsModalVisible(true)}
                   style={{
@@ -1034,67 +956,80 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
             </div>
           </div>
         </div>
-        <div style={{ marginTop: 8 }}>
-          <Space size={12} wrap split={<span style={{ color: themeToken.colorBorder }}>|</span>}>
-            <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.requests', '请求')} <strong style={{ color: themeToken.colorText }}>{total}</strong></Text>
-            <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.success', '成功')} <strong style={{ color: themeToken.colorText }}>{stats.success_count}</strong></Text>
-            <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.fail', '失败')} <strong style={{ color: themeToken.colorText }}>{stats.fail_count}</strong></Text>
-            <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.success_rate', '成功率')} <strong style={{ color: themeToken.colorText }}>{total > 0 ? ((stats.success_count / total) * 100).toFixed(1) : '0.0'}%</strong></Text>
-            <Text type="secondary" style={{ fontSize: 12 }}>{t('logs.total_cost', '成本合计')} <strong style={{ color: themeToken.colorText }}>{formatDisplayCost(stats.total_cost)}</strong></Text>
-            <Tooltip title={t('logs.rpm_tooltip', { live: stats.live_rpm ?? 0, defaultValue: `当前筛选时间窗口平均每分钟请求数（近 1 分钟实时: ${stats.live_rpm ?? 0}）` })}>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                {t('logs.rpm', 'RPM')}{' '}
-                <strong style={{ color: themeToken.colorText }}>{formatRpm(stats.rpm)}</strong>
-              </Text>
+        <dl className="flow-log-summary" aria-busy={loading}>
+          <div>
+            <dt>{t('logs.total_cost')}</dt>
+            <dd>{formatDisplayCost(stats.total_cost)}</dd>
+          </div>
+          <div>
+            <dt>{t('logs.requests')}</dt>
+            <dd>{format.number(total)}</dd>
+          </div>
+          <div>
+            <dt>{t('logs.success')}</dt>
+            <dd>
+              {format.number(stats.success_count)}
+              {total > 0 && <small title={t('logs.success_rate')}>{format.fixed(stats.success_count / total * 100, 1)}%</small>}
+            </dd>
+          </div>
+          <div>
+            <dt>{t('logs.fail')}</dt>
+            <dd style={{ color: stats.fail_count ? 'var(--ui-accent)' : undefined }}>{format.number(stats.fail_count)}</dd>
+          </div>
+          <div>
+            <dt>{t('logs.rpm')}</dt>
+            <Tooltip title={t('logs.rpm_tooltip', { live: stats.live_rpm ?? 0 })}>
+              <dd>{formatRpm(stats.rpm)}</dd>
             </Tooltip>
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12, color: themeToken.colorTextSecondary }}>
-              <Tooltip title={`${Number(stats.total_prompt_tokens || 0).toLocaleString()} Token`}>
+          </div>
+        </dl>
+        <div className="flow-log-counts">
+          <Tooltip title={`${Number(stats.total_prompt_tokens || 0).toLocaleString()} Token`}>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              {t('logs.total_prompt_tokens', '输入 Token')}{' '}
+              <strong style={{ color: themeToken.colorText }}>{formatTokenTotal(stats.total_prompt_tokens, tokenUnit)}</strong>
+            </Text>
+          </Tooltip>
+          <span style={{ color: themeToken.colorBorder }}>|</span>
+          <Tooltip title={`${Number(stats.total_completion_tokens || 0).toLocaleString()} Token`}>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              {t('logs.total_completion_tokens', '输出 Token')}{' '}
+              <strong style={{ color: themeToken.colorText }}>{formatTokenTotal(stats.total_completion_tokens, tokenUnit)}</strong>
+            </Text>
+          </Tooltip>
+          {(stats.total_with_video_tokens || 0) > 0 && (
+            <>
+              <span style={{ color: themeToken.colorBorder }}>|</span>
+              <Tooltip title={`${Number(stats.total_with_video_tokens || 0).toLocaleString()} Token`}>
                 <Text type="secondary" style={{ fontSize: 12 }}>
-                  {t('logs.total_prompt_tokens', '输入 Token')}{' '}
-                  <strong style={{ color: themeToken.colorText }}>{formatTokenTotal(stats.total_prompt_tokens, tokenUnit)}</strong>
+                  {t('logs.with_video_short', '含视')}{' '}
+                  <strong style={{ color: themeToken.colorText }}>{formatTokenTotal(stats.total_with_video_tokens, tokenUnit)}</strong>
                 </Text>
               </Tooltip>
               <span style={{ color: themeToken.colorBorder }}>|</span>
-              <Tooltip title={`${Number(stats.total_completion_tokens || 0).toLocaleString()} Token`}>
+              <Tooltip title={`${Number(Math.max(0, (stats.total_completion_tokens || 0) - (stats.total_with_video_tokens || 0))).toLocaleString()} Token`}>
                 <Text type="secondary" style={{ fontSize: 12 }}>
-                  {t('logs.total_completion_tokens', '输出 Token')}{' '}
-                  <strong style={{ color: themeToken.colorText }}>{formatTokenTotal(stats.total_completion_tokens, tokenUnit)}</strong>
+                  {t('logs.without_video_short', '无视')}{' '}
+                  <strong style={{ color: themeToken.colorText }}>{formatTokenTotal(Math.max(0, (stats.total_completion_tokens || 0) - (stats.total_with_video_tokens || 0)), tokenUnit)}</strong>
                 </Text>
               </Tooltip>
-              {(stats.total_with_video_tokens || 0) > 0 && (
-                <>
-                  <span style={{ color: themeToken.colorBorder }}>|</span>
-                  <Tooltip title={`${Number(stats.total_with_video_tokens || 0).toLocaleString()} Token`}>
-                    <Text type="secondary" style={{ fontSize: 12 }}>
-                      {t('logs.with_video_short', '含视')}{' '}
-                      <strong style={{ color: themeToken.colorText }}>{formatTokenTotal(stats.total_with_video_tokens, tokenUnit)}</strong>
-                    </Text>
-                  </Tooltip>
-                  <span style={{ color: themeToken.colorBorder }}>|</span>
-                  <Tooltip title={`${Number(Math.max(0, (stats.total_completion_tokens || 0) - (stats.total_with_video_tokens || 0))).toLocaleString()} Token`}>
-                    <Text type="secondary" style={{ fontSize: 12 }}>
-                      {t('logs.without_video_short', '无视')}{' '}
-                      <strong style={{ color: themeToken.colorText }}>{formatTokenTotal(Math.max(0, (stats.total_completion_tokens || 0) - (stats.total_with_video_tokens || 0)), tokenUnit)}</strong>
-                    </Text>
-                  </Tooltip>
-                </>
-              )}
-              <Segmented
-                size="small"
-                value={tokenUnit}
-                onChange={(val) => {
-                  const next = val as TokenUnit;
-                  setTokenUnit(next);
-                  try { localStorage.setItem(TOKEN_UNIT_STORAGE_KEY, next); } catch { /* ignore */ }
-                }}
-                options={[
-                  { label: t('logs.token_unit_k', '千'), value: 'k' },
-                  { label: t('logs.token_unit_m', '百万'), value: 'm' },
-                  { label: t('logs.token_unit_yi', '亿'), value: 'yi' },
-                ]}
-              />
-            </span>
-          </Space>
+            </>
+          )}
+          <Segmented
+            size="small"
+            value={tokenUnit}
+            onChange={(val) => {
+              const next = val as TokenUnit;
+              setTokenUnit(next);
+              try { localStorage.setItem(TOKEN_UNIT_STORAGE_KEY, next); } catch { /* ignore */ }
+            }}
+            options={[
+              { label: t('logs.token_unit_k', '千'), value: 'k' },
+              { label: t('logs.token_unit_m', '百万'), value: 'm' },
+              { label: t('logs.token_unit_yi', '亿'), value: 'yi' },
+            ]}
+          />
+          {!isAdminRoute && <div style={{ marginInlineStart: 'auto' }}><LedgerLink /></div>}
         </div>
       </div>
 
@@ -1103,15 +1038,20 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
           type="info"
           showIcon
           style={{ marginBottom: 10 }}
-          message="当前正在查询历史冷归档表（logs_archive），默认仅展示超期归档数据；在线实时日志请切换回「在线日志 (热表)」。"
+          title={t('logs.archive_notice')}
         />
       )}
 
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginBottom: 12, width: '100%' }}>
+          {tokenKid && (
+            <Tag closable onClose={() => { setTokenKid(undefined); setPage(1); }}>
+              KID · {tokenKid}
+            </Tag>
+          )}
           {isAdmin && (
             <>
               <Input
-                placeholder={t('logs.search_user_id', '搜索用户 UID/用户名')}
+                aria-label={t('logs.search_user_id')} placeholder={t('logs.search_user_id', '搜索用户 UID/用户名')}
                 prefix={<Search size={16} />}
                 value={userFilter || ''}
                 onChange={e => {
@@ -1126,7 +1066,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
                 allowClear
               />
               <Select
-                placeholder={t('logs.search_user_group', '用户等级')}
+                aria-label={t('logs.search_user_group')} placeholder={t('logs.search_user_group', '用户等级')}
                 value={userGroupFilter}
                 onChange={(v) => {
                   setUserGroupFilter(v ?? undefined);
@@ -1144,12 +1084,13 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
           {!isAdmin && userFilter && (
             <Input
               value={userFilter}
+              aria-label={t('logs.search_user_id')}
               style={{ width: screens.xs ? '100%' : 120, fontSize: 12, height: 32 }}
               disabled
             />
           )}
           <Input
-            placeholder={t('logs.search_keyword', '日志ID/任务ID/渠道AID/密钥KID/上游YID')}
+            aria-label={t('logs.search_keyword')} placeholder={t('logs.search_keyword', '日志ID/任务ID/渠道AID/密钥KID/上游YID')}
             prefix={<Search size={16} />}
             value={searchKeyword}
             onChange={e => {
@@ -1164,12 +1105,19 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
             allowClear
           />
           <Input
-            placeholder={t('logs.model_name', '模型名称')}
+            aria-label={t('logs.model_name')} placeholder={t('logs.model_name', '模型名称')}
             prefix={<Search size={16} />}
             value={modelFilter}
             onChange={e => {
               const val = e.target.value;
               setModelFilter(val);
+              // Once edited, discard the incoming link's preset so that a
+              // reload or log-type change doesn't restore a cleared filter.
+              if (searchParams.has('model')) {
+                const next = new URLSearchParams(searchParams);
+                next.delete('model');
+                setSearchParams(next, { replace: true, state: location.state });
+              }
               if (!val && (e.type === 'click' || (e.nativeEvent as Event)?.type === 'click')) {
                 void fetchLogs({ page: 1, modelFilter: '' });
               }
@@ -1179,7 +1127,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
             allowClear
           />
           <Select
-            placeholder={t('logs.search_status_code', '错误码')}
+            aria-label={t('logs.search_status_code')} placeholder={t('logs.search_status_code', '错误码')}
             value={statusCodeFilter}
             onChange={(v) => {
               setStatusCodeFilter(v ?? undefined);
@@ -1201,7 +1149,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
             isAdmin={isAdmin}
             className="font-size-12"
           />
-          <Space size={8} style={{ marginLeft: screens.xs ? 0 : 'auto' }}>
+          <Space size={8} wrap>
             {auxiliaryCurrencies.length > 0 && (
               <Dropdown
                 menu={{
@@ -1225,8 +1173,8 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
             )}
             <Button type="primary" icon={<Search size={14} />} onClick={() => fetchLogs({ page: 1 })} loading={loading} disabled={loading} style={{ height: 32, borderRadius: 6, fontSize: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{t('logs.query', '查询')}</Button>
             {isFullAdmin && isAdminRoute && (
-              <Tooltip title={t('logs.export_tooltip', '按当前筛选与列表顺序导出 CSV，可勾选字段（上限10万条）')}>
-                <Button icon={<Download size={14} />} loading={exporting} disabled={loading} onClick={openExportModal} style={{ height: 32, borderRadius: 6, fontSize: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{t('logs.export', '导出')}</Button>
+              <Tooltip title={t('ui_logs.export_tip', exportCounts(total))}>
+                <Button icon={<Download size={14} />} loading={exporting} disabled={loading} onClick={() => setExportModalOpen(true)} style={{ height: 32, borderRadius: 6, fontSize: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{t('logs.export', '导出')}</Button>
               </Tooltip>
             )}
           </Space>
@@ -1250,8 +1198,10 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
             return (
               <MobileCard
                 compact={true}
-                style={{ background: _isLight ? '#fff' : '#141414', border: 'none' }}
-                title={<Tag color="blue">{record.model}</Tag>}
+                style={{ background: 'var(--ui-panel)', border: 'none' }}
+                title={record.model && !isAdminRoute
+                  ? <ModelLink model={record.model} />
+                  : <Tag>{record.model || '—'}</Tag>}
                 extra={record.status_code === 0
                   ? <Tag icon={<RefreshCw size={14} className="anticon-spin" />} color="processing" style={{ display: 'inline-flex', alignItems: 'center' }}>{t('logs.processing', '处理中')}</Tag>
                   : <Tag color={record.status_code === 200 ? 'success' : 'error'}>{record.status_code || 400}</Tag>
@@ -1272,7 +1222,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
                     )}
                     {record.archived_at && (
                       <Text type="secondary" style={{ fontSize: 10 }}>
-                        归档于 {formatApiDateTime(record.archived_at)}
+                        {t('logs.archived_at', { date: formatApiDateTime(record.archived_at) })}
                       </Text>
                     )}
                   </Space>
@@ -1323,7 +1273,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
                 <CardRow label={t('logs.usage', '用量')}>
                   <Space direction="vertical" size={0} align="end">
                     <Text type="secondary" style={{ fontSize: 12 }}>
-                      输入:{record.prompt_tokens} / 输出:{record.completion_tokens}
+                      {t('logs.input')}: {record.prompt_tokens} / {t('logs.output')}: {record.completion_tokens}
                       {(record.action_type === '视频' || (record.action_type === '封装' && !record.endpoint?.includes('image'))) && (record.has_video === 1 ? ` ${t('logs.with_video_short', '含视')}` : ` ${t('logs.without_video_short', '无视')}`)}
                     </Text>
                     {(() => {
@@ -1436,12 +1386,14 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
           </p>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 10, marginBottom: 24 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 136px), 1fr))', gap: 10, marginBottom: 24 }}>
           {logTypeOptions.map((opt) => {
             const isSelected = tempDefaultType === opt.value;
             return (
-              <div
+              <button
+                type="button"
                 key={opt.value}
+                aria-pressed={isSelected}
                 onClick={() => setTempDefaultType(opt.value)}
                 style={{
                   display: 'flex',
@@ -1471,13 +1423,13 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
                 }}
               >
                 <span>{opt.icon}</span>
-                <span style={{ fontSize: 13, fontWeight: isSelected ? 500 : 400 }}>{opt.label}</span>
-              </div>
+                <span style={{ fontSize: 13, fontWeight: isSelected ? 500 : 400, overflowWrap: 'anywhere' }}>{opt.label}</span>
+              </button>
             );
           })}
         </div>
 
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 12 }}>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 12 }}>
           <Button
             onClick={() => setIsSettingsModalVisible(false)}
             style={{
@@ -1523,7 +1475,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
         width={screens.xs ? '100%' : 640}
       >
         <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 12 }}>
-          {t('logs.export_modal_hint', '默认导出当前列表全部数据，共 {{total}} 条，按列表时间倒序。可取消勾选不需要的字段。', { total })}
+          {t('ui_logs.export_tip', exportCounts(total))}
         </Text>
         {total === 0 && (
           <Text type="warning" style={{ fontSize: 12, display: 'block', marginBottom: 12 }}>
@@ -1531,44 +1483,28 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
           </Text>
         )}
         {total > LOG_EXPORT_LIMIT && (
-          <Text type="danger" style={{ fontSize: 12, display: 'block', marginBottom: 12 }}>
-            {t('logs.export_limit_warn', '当前筛选超过 10 万条，请缩小时间范围或增加筛选后再导出')}
+          <Text type="warning" style={{ fontSize: 12, display: 'block', marginBottom: 12 }}>
+            {t('ui_logs.export_limit', exportCounts(total))}
           </Text>
         )}
-        <Space size={8} style={{ marginBottom: 12 }}>
-          <Button size="small" onClick={() => setExportFieldKeys(LOG_EXPORT_ALL_KEYS)}>{t('logs.export_select_all', '全选')}</Button>
-          <Button
-            size="small"
-            onClick={() => {
-              const selected = new Set(exportFieldKeys);
-              setExportFieldKeys(LOG_EXPORT_ALL_KEYS.filter((k) => !selected.has(k)));
-            }}
-          >
-            {t('logs.export_invert', '反选')}
-          </Button>
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            {t('logs.export_selected_count', '已选 {{count}} / {{total}} 个字段', { count: exportFieldKeys.length, total: LOG_EXPORT_FIELDS.length })}
-          </Text>
-        </Space>
-        <Checkbox.Group
-          value={exportFieldKeys}
-          onChange={(v) => setExportFieldKeys(v as string[])}
-          style={{ width: '100%' }}
-        >
-          <div style={{
-            display: 'grid',
-            gridTemplateColumns: screens.xs ? '1fr 1fr' : '1fr 1fr 1fr',
-            gap: '8px 12px',
-            maxHeight: 360,
-            overflowY: 'auto',
-            padding: '4px 0',
-          }}>
-            {LOG_EXPORT_FIELDS.map((f) => (
-              <Checkbox key={f.key} value={f.key}>{f.label}</Checkbox>
-            ))}
-          </div>
-        </Checkbox.Group>
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 12, marginTop: 16 }}>
+        <Text strong>{t('ui_logs.export_columns', { total: LOG_EXPORT_FIELDS.length })}</Text>
+        <ul style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 210px), 1fr))',
+          gap: '8px 16px',
+          listStyle: 'none',
+          padding: 0,
+          margin: '12px 0',
+          overflowWrap: 'anywhere',
+        }}>
+          {LOG_EXPORT_FIELDS.map(({ key, labelKey, unit }) => (
+            <li key={key}>
+              <div>{t(labelKey)}{unit && ' (' + unit + ')'}</div>
+              <Text type="secondary" code>{key}</Text>
+            </li>
+          ))}
+        </ul>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 12, marginTop: 16 }}>
           <Button onClick={() => setExportModalOpen(false)} disabled={exporting}>
             {t('common.cancel', '取消')}
           </Button>
@@ -1576,7 +1512,7 @@ const Logs: React.FC<{ routerEp?: string }> = ({ routerEp }) => {
             type="primary"
             icon={<Download size={14} />}
             loading={exporting}
-            disabled={total === 0 || total > LOG_EXPORT_LIMIT || exportFieldKeys.length === 0}
+            disabled={total === 0}
             onClick={handleExport}
           >
             {t('logs.export_confirm', '导出 CSV')}

@@ -1,0 +1,17 @@
+{
+  "status_code": "Código de status",
+  "latency_ms": "Latência (ms)",
+  "preview_item": "Visualizar arquivo {{index}} de {{total}}",
+  "copy_id": "Copiar {{field}}",
+  "export_tip": "Exporte até {{limit}} linhas filtradas em CSV.",
+  "export_columns": "O arquivo inclui estas {{total}} colunas",
+  "export_limit": "A lista tem {{total}} linhas. É possível exportar até {{limit}} por vez. Reduza o intervalo de datas ou aplique mais filtros para exportar todos os resultados.",
+  "task_missing": "Tarefa não encontrada. Atualize a lista.",
+  "task_unavailable": "Serviço de tarefas indisponível. Tente novamente mais tarde.",
+  "sync_failed": "Não foi possível sincronizar o status da tarefa",
+  "cancel_failed": "Não foi possível cancelar a tarefa",
+  "cancel_unavailable": "Não é possível cancelar a tarefa neste estado. Atualize a lista para verificar o status.",
+  "cancel_requested": "Cancelamento solicitado. Aguardando a atualização do status.",
+  "cancel_refunded": "Tarefa cancelada. O valor reservado foi devolvido.",
+  "cancelled": "Cancelada"
+}

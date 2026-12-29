@@ -45,7 +45,7 @@ export interface StorageProviderMeta {
   allRegions: RegionItem[];
   detectNetworkType: (endpoint?: string) => 'external' | 'internal';
   resolveEndpoint: (region: string, networkType: 'external' | 'internal', endpointHint?: string) => string;
-  isConfigured: (values: Record<string, any>) => boolean;
+  isConfigured: (values: Record<string, unknown>, masks?: Record<string, string>) => boolean;
 }
 
 export interface TestConnectionResult {

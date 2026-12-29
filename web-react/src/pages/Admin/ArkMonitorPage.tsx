@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Alert,
   Button,
   Card,
   Col,
@@ -14,7 +15,6 @@ import {
   Space,
   Statistic,
   Table,
-  Tabs,
   Tag,
   Typography,
   message,
@@ -27,7 +27,11 @@ import {
   SyncOutlined,
 } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import { isAxiosError } from 'axios';
 import request from '../../utils/request';
+import { QueryGuard } from '../../utils/queryGuard';
+import { useAdminFormLanguage } from './useAdminFormLanguage';
+import AdminSectionTabs from './AdminSectionTabs';
 import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
 
 const { Title, Text } = Typography;
@@ -83,51 +87,74 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
   const [accounts, setAccounts] = useState<ArkAccountRow[]>([]);
   const [bindings, setBindings] = useState<ArkBindingRow[]>([]);
   const [tasks, setTasks] = useState<ArkTaskRow[]>([]);
-  const [orgAvailableUSD, setOrgAvailableUSD] = useState<string>('0');
+  const [orgAvailableUSD, setOrgAvailableUSD] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [toggling, setToggling] = useState<number | null>(null);
+  const [failed, setFailed] = useState(false);
+  const query = useRef(new QueryGuard());
   const [endpointFilter, setEndpointFilter] = useState('');
 
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [bindingModalOpen, setBindingModalOpen] = useState(false);
   const [accountForm] = Form.useForm();
   const [bindingForm] = Form.useForm();
+  useAdminFormLanguage(accountForm, accountModalOpen);
+  useAdminFormLanguage(bindingForm, bindingModalOpen);
 
   const loadData = async (epOverride?: string) => {
+    const signal = query.current.begin();
     setLoading(true);
     try {
       if (mode === 'user') {
-        const res: any = await request.get('/ark-monitor/overview');
-        setOrgAvailableUSD(String(res?.org_available_usd ?? '0'));
+        const res: any = await request.get('/ark-monitor/overview', { signal });
+        if (signal.aborted) return;
+        if (res?.org_available_usd == null || !Number.isFinite(Number(res.org_available_usd))) {
+          setFailed(true);
+          setOrgAvailableUSD(null);
+          return;
+        }
+        setFailed(false);
+        setOrgAvailableUSD(String(res.org_available_usd));
         setBindings(Array.isArray(res?.bindings) ? res.bindings : []);
         setTasks(Array.isArray(res?.tasks) ? res.tasks : []);
         return;
       }
       const ep = (epOverride !== undefined ? epOverride : endpointFilter).trim();
       const [accRes, bindRes, taskRes]: any[] = await Promise.all([
-        request.get('/plugins/volcengine_ark_monitor/accounts'),
-        request.get('/plugins/volcengine_ark_monitor/bindings'),
+        request.get('/plugins/volcengine_ark_monitor/accounts', { signal }),
+        request.get('/plugins/volcengine_ark_monitor/bindings', { signal }),
         request.get('/plugins/volcengine_ark_monitor/tasks', {
+          signal,
           params: ep ? { endpoint_id: ep } : undefined,
         }),
       ]);
+      if (signal.aborted) return;
+      setFailed(false);
       setAccounts(Array.isArray(accRes?.data) ? accRes.data : []);
       setBindings(Array.isArray(bindRes?.data) ? bindRes.data : []);
       setTasks(Array.isArray(taskRes?.data) ? taskRes.data : []);
     } catch {
-      // handled by interceptor
+      if (!signal.aborted) setFailed(true);
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   };
 
   useEffect(() => {
+    const current = query.current;
     void loadData();
+    return () => current.dispose();
   }, [mode]);
 
   const handleSyncNow = async () => {
     setSyncing(true);
     try {
       const res: any = await request.post('/plugins/volcengine_ark_monitor/sync');
-      const s = res?.summary || {};
+      const s = res?.summary;
+      if (res?.ok !== true || !s || ![s.accounts_processed, s.tasks_upserted, s.bills_reconciled, s.endpoints_fused, s.endpoints_recovered].every(Number.isInteger)) {
+        message.error(t('ui_admin.runtime_unconfirmed'));
+        return;
+      }
       message.success(
         t('ark_monitor.sync_summary', {
           accounts: s.accounts_processed ?? 0,
@@ -150,6 +177,10 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
     try {
       const res: any = await request.post(`/plugins/volcengine_ark_monitor/accounts/${id}/balance`);
       const bal = res?.balance;
+      if (!Number.isFinite(bal?.available_balance) || !Number.isFinite(bal?.cash_balance)) {
+        message.error(t('ui_admin.runtime_balance_error'));
+        return;
+      }
       message.info(
         t('ark_monitor.balance_info', {
           name,
@@ -163,34 +194,96 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
     }
   };
 
-  const handleCreateAccount = async () => {
-    const values = await accountForm.validateFields();
-    await request.post('/plugins/volcengine_ark_monitor/accounts', values);
-    message.success(t('ark_monitor.account_saved', '火山方舟主账号已保存'));
-    setAccountModalOpen(false);
-    accountForm.resetFields();
-    await loadData();
+  const create = async (kind: 'accounts' | 'bindings', values: Record<string, unknown>) => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      const res = await request.post<unknown, { data?: { id: number } }>(`/plugins/volcengine_ark_monitor/${kind}`, values);
+      if (!res?.data?.id) {
+        message.error(t('ui_admin.runtime_unconfirmed'));
+        return;
+      }
+      if (kind === 'accounts') {
+        message.success(t('ark_monitor.account_saved'));
+        setAccountModalOpen(false);
+      } else {
+        message.success(t('ark_monitor.binding_saved'));
+        setBindingModalOpen(false);
+      }
+      await loadData();
+    } catch {
+      // Keep the form available. HTTP errors are displayed by the interceptor.
+    } finally {
+      setSaving(false);
+    }
   };
 
-  const handleCreateBinding = async () => {
-    const values = await bindingForm.validateFields();
-    await request.post('/plugins/volcengine_ark_monitor/bindings', values);
-    message.success(t('ark_monitor.binding_saved', '接入点绑定已保存'));
-    setBindingModalOpen(false);
-    bindingForm.resetFields();
-    await loadData();
+  const remove = async (kind: 'accounts' | 'bindings', id: number) => {
+    try {
+      const res = await request.delete<unknown, { deleted?: number }>(`/plugins/volcengine_ark_monitor/${kind}/${id}`);
+      if (res?.deleted !== id) {
+        message.error(t('ui_admin.finance_delete_unknown'));
+        return;
+      }
+      message.success(t(kind === 'accounts' ? 'ark_monitor.account_deleted' : 'ark_monitor.binding_deleted'));
+      await loadData();
+    } catch {
+      // The request interceptor displays HTTP errors.
+    }
   };
 
   const handleToggleBinding = async (row: ArkBindingRow) => {
+    if (toggling !== null) return;
     const target = row.status === 1 ? 0 : 1;
-    await request.post(`/plugins/volcengine_ark_monitor/bindings/${row.id}/toggle`, { status: target });
-    message.success(
-      target === 1
-        ? t('ark_monitor.binding_enabled', '接入点已恢复启用')
-        : t('ark_monitor.binding_disabled', '接入点已手动停用（不会自动拉起）'),
-    );
-    await loadData();
+    setToggling(row.id);
+    try {
+      const res = await request.post<unknown, { data?: ArkBindingRow }>(
+        `/plugins/volcengine_ark_monitor/bindings/${row.id}/toggle`, { status: target }, { handleErrorInline: target === 1 },
+      );
+      if (res?.data?.id !== row.id || res.data.status !== target) {
+        message.error(t('ui_admin.runtime_unconfirmed'));
+        return;
+      }
+      message.success(t(target === 1 ? 'ark_monitor.binding_enabled' : 'ark_monitor.binding_disabled'));
+      await loadData();
+    } catch (error) {
+      if (target !== 1) return;
+      const response = isAxiosError(error) ? error.response : undefined;
+      if (!response) {
+        message.error(t('common.network_error'));
+        return;
+      }
+      if (response.status === 401) return; // Session handling stays global.
+      const detail = response.data?.error?.message || response.data?.error || response.data?.message;
+      const reason = typeof detail === 'string' ? detail : '';
+      if (response.status === 429) {
+        message.warning(reason || t('common.rate_limit_wait'));
+        return;
+      }
+      if (response.status === 400 && reason) {
+        // v1ArkBindingsToggle returns this exact message without a stable error code.
+        const source = await import('./locales/zh.json').catch(() => undefined);
+        if (reason === source?.default.runtime_balance_required) {
+          message.error(t('ui_admin.runtime_balance_required'));
+          return;
+        }
+      }
+      message.error(reason || t('common.request_failed'));
+    } finally {
+      setToggling(null);
+    }
   };
+
+  const renderBindingStatus = (row: ArkBindingRow) =>
+    row.status === 1 ? (
+      <Tag color="green" style={{ margin: 0 }}>{t('ark_monitor.status_running', '运行中')}</Tag>
+    ) : (
+      <Tag color={row.fuse_reason === 'manual' ? 'default' : 'red'} style={{ margin: 0 }}>
+        {row.fuse_reason === 'manual'
+          ? t('ark_monitor.status_manual_stopped', '已手动停用')
+          : t('ark_monitor.status_fused', '余额熔断停用')}
+      </Tag>
+    );
 
   const bindingColumns = [
     ...(mode === 'admin' ? [{ title: 'ID', dataIndex: 'id', width: 70 }] : []),
@@ -224,16 +317,7 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
     {
       title: t('common.status', '状态'),
       dataIndex: 'status',
-      render: (v: number, row: ArkBindingRow) =>
-        v === 1 ? (
-          <Tag color="green">{t('ark_monitor.status_running', '运行中')}</Tag>
-        ) : (
-          <Tag color={row.fuse_reason === 'manual' ? 'default' : 'red'}>
-            {row.fuse_reason === 'manual'
-              ? t('ark_monitor.status_manual_stopped', '已手动停用')
-              : t('ark_monitor.status_fused', '余额熔断停用')}
-          </Tag>
-        ),
+      render: (_: unknown, row: ArkBindingRow) => renderBindingStatus(row),
     },
     ...(mode === 'admin'
       ? [
@@ -242,18 +326,14 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
             width: 170,
             render: (_: any, row: ArkBindingRow) => (
               <Space>
-                <Button size="small" onClick={() => void handleToggleBinding(row)}>
+                <Button size="small" loading={toggling === row.id} disabled={toggling !== null} onClick={() => void handleToggleBinding(row)}>
                   {row.status === 1 ? t('ark_monitor.btn_disable', '停用') : t('ark_monitor.btn_enable', '启用')}
                 </Button>
                 <Popconfirm
                   title={t('ark_monitor.confirm_delete_binding', '确认删除该绑定?')}
-                  onConfirm={async () => {
-                    await request.delete(`/plugins/volcengine_ark_monitor/bindings/${row.id}`);
-                    message.success(t('ark_monitor.binding_deleted', '已删除绑定'));
-                    await loadData();
-                  }}
+                  onConfirm={() => remove('bindings', row.id)}
                 >
-                  <Button size="small" danger icon={<DeleteOutlined />} />
+                  <Button aria-label={t('common.delete')} size="small" danger icon={<DeleteOutlined />} />
                 </Popconfirm>
               </Space>
             ),
@@ -262,6 +342,20 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
       : []),
   ];
 
+  const taskStatuses: Record<string, [string, string]> = {
+    success: ['green', t('common.success')],
+    succeeded: ['green', t('common.success')],
+    failed: ['red', t('task_logs.fail')],
+    running: ['blue', t('logs.status_processing')],
+    queued: ['blue', t('ui_admin.runtime_queued')],
+    canceled: ['default', t('ui_admin.runtime_cancelled')],
+    cancelled: ['default', t('ui_admin.runtime_cancelled')],
+  };
+  const renderTaskStatus = (status: string) => {
+    const [color, label] = Object.hasOwn(taskStatuses, status) ? taskStatuses[status] : ['blue', status];
+    return <Tag color={color} title={status} style={{ margin: 0 }}>{label}</Tag>;
+  };
+
   const taskColumns = [
     { title: t('ark_monitor.col_task_id', '方舟任务 ID'), dataIndex: 'task_id', render: (v: string) => <Text code>{v}</Text> },
     { title: t('ark_monitor.col_endpoint', '接入点'), dataIndex: 'endpoint_id' },
@@ -269,9 +363,7 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
     {
       title: t('common.status', '状态'),
       dataIndex: 'status',
-      render: (v: string) => (
-        <Tag color={v === 'succeeded' || v === 'success' ? 'green' : v === 'failed' ? 'red' : 'blue'}>{v}</Tag>
-      ),
+      render: renderTaskStatus,
     },
     { title: t('ark_monitor.col_spec', '规格'), render: (_: any, r: ArkTaskRow) => `${r.resolution || '-'} / ${r.duration || 0}s` },
     { title: 'Token', dataIndex: 'total_tokens' },
@@ -290,22 +382,11 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
     { title: t('ark_monitor.col_created_time', '方舟创建时间'), dataIndex: 'created_time' },
   ];
 
-  const renderBindingStatus = (row: ArkBindingRow) =>
-    row.status === 1 ? (
-      <Tag color="green" style={{ margin: 0 }}>{t('ark_monitor.status_running', '运行中')}</Tag>
-    ) : (
-      <Tag color={row.fuse_reason === 'manual' ? 'default' : 'red'} style={{ margin: 0 }}>
-        {row.fuse_reason === 'manual'
-          ? t('ark_monitor.status_manual_stopped', '已手动停用')
-          : t('ark_monitor.status_fused', '余额熔断停用')}
-      </Tag>
-    );
-
   const renderBindingCard = (row: ArkBindingRow) => (
     <MobileCard title={<Text code>{row.endpoint_id}</Text>} extra={renderBindingStatus(row)}>
       {mode === 'admin' && (
         <>
-          <CardRow label="ID / 主账号 / 组织">{`#${row.id} · 账号 #${row.account_id} · Org #${row.org_id}`}</CardRow>
+          <CardRow label={t('ui_admin.runtime_search')}>{t('ui_admin.runtime_account', { v0: row.id, v1: row.account_id, v2: row.org_id })}</CardRow>
           <CardRow label="API Key">{row.api_key_mask || '-'}</CardRow>
         </>
       )}
@@ -318,18 +399,14 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
       )}
       {mode === 'admin' && (
         <CardActions>
-          <Button size="small" onClick={() => void handleToggleBinding(row)}>
+          <Button size="small" loading={toggling === row.id} disabled={toggling !== null} onClick={() => void handleToggleBinding(row)}>
             {row.status === 1 ? t('ark_monitor.btn_disable', '停用') : t('ark_monitor.btn_enable', '启用')}
           </Button>
           <Popconfirm
             title={t('ark_monitor.confirm_delete_binding', '确认删除该绑定?')}
-            onConfirm={async () => {
-              await request.delete(`/plugins/volcengine_ark_monitor/bindings/${row.id}`);
-              message.success(t('ark_monitor.binding_deleted', '已删除绑定'));
-              await loadData();
-            }}
+            onConfirm={() => remove('bindings', row.id)}
           >
-            <Button size="small" danger icon={<DeleteOutlined />} />
+            <Button aria-label={t('common.delete')} size="small" danger icon={<DeleteOutlined />} />
           </Popconfirm>
         </CardActions>
       )}
@@ -339,7 +416,7 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
   const renderTaskCard = (row: ArkTaskRow) => (
     <MobileCard
       title={<Text code style={{ fontSize: 12 }}>{row.task_id}</Text>}
-      extra={<Tag color={row.status === 'succeeded' || row.status === 'success' ? 'green' : row.status === 'failed' ? 'red' : 'blue'}>{row.status}</Tag>}
+      extra={renderTaskStatus(row.status)}
     >
       <CardRow label={t('ark_monitor.col_endpoint', '接入点')}>{row.endpoint_id}</CardRow>
       <CardRow label={t('common.model', '模型')}>{row.model}</CardRow>
@@ -359,11 +436,12 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
 
   if (mode === 'user') {
     return (
-      <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      <Space className="admin-localized admin-assets admin-ops" direction="vertical" size={16} style={{ width: '100%' }}>
+        {failed && <Alert type="error" showIcon title={t('ui_admin.runtime_data_error')} />}
         <Row gutter={isMobile ? [10, 10] : [16, 16]}>
           <Col xs={24} sm={8}>
             <Card>
-              <Statistic title={t('ark_monitor.user_org_balance', '组织钱包可用余额 (USD)')} value={Number(orgAvailableUSD || 0)} precision={4} prefix="$" />
+              <Statistic title={t('ark_monitor.user_org_balance', '组织钱包可用余额 (USD)')} value={orgAvailableUSD === null ? '—' : Number(orgAvailableUSD)} precision={4} prefix={orgAvailableUSD === null ? undefined : '$'} loading={loading} />
             </Card>
           </Col>
           <Col xs={12} sm={8}>
@@ -403,7 +481,8 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
   }
 
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+    <Space className="admin-localized admin-assets admin-ops" direction="vertical" size={16} style={{ width: '100%' }}>
+      {failed && <Alert type="error" showIcon title={t('ui_admin.runtime_data_error')} />}
       <Card>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
           <div>
@@ -426,7 +505,7 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
       </Card>
 
       <Card>
-        <Tabs
+        <AdminSectionTabs label={t('ark_monitor.page_title')}
           items={[
             {
               key: 'accounts',
@@ -463,13 +542,9 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
                             </Button>
                             <Popconfirm
                               title={t('ark_monitor.confirm_delete_account', '确认删除主账号及其绑定?')}
-                              onConfirm={async () => {
-                                await request.delete(`/plugins/volcengine_ark_monitor/accounts/${row.id}`);
-                                message.success(t('ark_monitor.account_deleted', '已删除主账号'));
-                                await loadData();
-                              }}
+                              onConfirm={() => remove('accounts', row.id)}
                             >
-                              <Button size="small" danger icon={<DeleteOutlined />} />
+                              <Button aria-label={t('common.delete')} size="small" danger icon={<DeleteOutlined />} />
                             </Popconfirm>
                           </CardActions>
                         </MobileCard>
@@ -504,13 +579,9 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
                               </Button>
                               <Popconfirm
                                 title={t('ark_monitor.confirm_delete_account', '确认删除主账号及其绑定?')}
-                                onConfirm={async () => {
-                                  await request.delete(`/plugins/volcengine_ark_monitor/accounts/${row.id}`);
-                                  message.success(t('ark_monitor.account_deleted', '已删除主账号'));
-                                  await loadData();
-                                }}
+                                onConfirm={() => remove('accounts', row.id)}
                               >
-                                <Button size="small" danger icon={<DeleteOutlined />} />
+                                <Button aria-label={t('common.delete')} size="small" danger icon={<DeleteOutlined />} />
                               </Popconfirm>
                             </Space>
                           ),
@@ -546,6 +617,7 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
                 <>
                   <div style={{ display: 'flex', flexDirection: isMobile ? 'column' : 'row', gap: 8, marginBottom: 12 }}>
                     <Input
+                      aria-label={t('ark_monitor.filter_endpoint_placeholder')}
                       placeholder={t('ark_monitor.filter_endpoint_placeholder', '按接入点 ep-xxx 过滤')}
                       value={endpointFilter}
                       onChange={(e) => {
@@ -574,26 +646,29 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
       </Card>
 
       <Modal
+        className="admin-dialog"
+        confirmLoading={saving}
         title={t('ark_monitor.modal_add_account', '新增火山方舟主账号')}
         open={accountModalOpen}
-        onOk={() => void handleCreateAccount()}
-        onCancel={() => setAccountModalOpen(false)}
+        onOk={() => accountForm.submit()}
+        onCancel={() => { if (!saving) setAccountModalOpen(false); }}
         destroyOnHidden
       >
-        <Form form={accountForm} layout="vertical" initialValues={{ region: 'cn-beijing' }}>
-          <Form.Item name="name" label={t('ark_monitor.field_account_alias', '账号别名')} rules={[{ required: true }]}>
+        <Form form={accountForm} layout="vertical" disabled={saving} clearOnDestroy autoComplete="off"
+          onFinish={values => create('accounts', values)} initialValues={{ region: 'cn-beijing' }}>
+          <Form.Item name="name" label={t('ark_monitor.field_account_alias', '账号别名')} rules={[{ required: true, whitespace: true }]}>
             <Input placeholder={t('ark_monitor.ph_account_alias', '例如：主账号-华北')} />
           </Form.Item>
           <Form.Item name="volc_account_id" label={t('ark_monitor.field_volc_account_id', '火山官方 AccountID')}>
             <Input placeholder={t('ark_monitor.ph_volc_account_id', '可选，用于标识')} />
           </Form.Item>
-          <Form.Item name="access_key" label="AccessKey (AK)" rules={[{ required: true }]}>
+          <Form.Item name="access_key" label="AccessKey (AK)" rules={[{ required: true, whitespace: true }]}>
             <Input />
           </Form.Item>
-          <Form.Item name="secret_key" label="SecretKey (SK)" rules={[{ required: true }]}>
-            <Input.Password />
+          <Form.Item name="secret_key" label="SecretKey (SK)" rules={[{ required: true, whitespace: true }]}>
+            <Input.Password autoComplete="new-password" />
           </Form.Item>
-          <Form.Item name="region" label="Region">
+          <Form.Item name="region" label={t('ui_admin.runtime_region')}>
             <Select
               options={[
                 { value: 'cn-beijing', label: t('ark_monitor.region_cn', 'cn-beijing (国内)') },
@@ -608,24 +683,27 @@ const ArkMonitorPage: React.FC<{ mode?: 'admin' | 'user' }> = ({ mode = 'admin' 
       </Modal>
 
       <Modal
+        className="admin-dialog"
+        confirmLoading={saving}
         title={t('ark_monitor.modal_add_binding', '新增 Endpoint 接入点绑定')}
         open={bindingModalOpen}
-        onOk={() => void handleCreateBinding()}
-        onCancel={() => setBindingModalOpen(false)}
+        onOk={() => bindingForm.submit()}
+        onCancel={() => { if (!saving) setBindingModalOpen(false); }}
         destroyOnHidden
       >
-        <Form form={bindingForm} layout="vertical" initialValues={{ org_id: 1 }}>
+        <Form form={bindingForm} layout="vertical" disabled={saving} clearOnDestroy autoComplete="off"
+          onFinish={values => create('bindings', values)} initialValues={{ org_id: 1 }}>
           <Form.Item name="account_id" label={t('ark_monitor.field_parent_account', '所属主账号')} rules={[{ required: true }]}>
             <Select options={accounts.map((a) => ({ value: a.id, label: `${a.name} (#${a.id})` }))} />
           </Form.Item>
-          <Form.Item name="endpoint_id" label={t('ark_monitor.field_endpoint_id', '接入点 Endpoint ID')} rules={[{ required: true }]}>
-            <Input placeholder="e.g. ep-2026xxxx-xxxx" />
+          <Form.Item name="endpoint_id" label={t('ark_monitor.field_endpoint_id', '接入点 Endpoint ID')} rules={[{ required: true, whitespace: true }]}>
+            <Input placeholder="ep-2026xxxx-xxxx" />
           </Form.Item>
           <Form.Item name="org_id" label={t('ark_monitor.field_org_id', '关联扣费组织 ID')} rules={[{ required: true }]}>
-            <InputNumber min={1} style={{ width: '100%' }} />
+            <InputNumber precision={0} min={1} style={{ width: '100%' }} />
           </Form.Item>
-          <Form.Item name="api_key" label={t('ark_monitor.field_api_key', '方舟静态 Bearer API Key')} rules={[{ required: true }]}>
-            <Input.Password placeholder={t('ark_monitor.ph_api_key', '用于 ListVideos 拉取任务状态与 token 估算')} />
+          <Form.Item name="api_key" label={t('ark_monitor.field_api_key', '方舟静态 Bearer API Key')} rules={[{ required: true, whitespace: true }]}>
+            <Input.Password autoComplete="new-password" placeholder={t('ark_monitor.ph_api_key', '用于 ListVideos 拉取任务状态与 token 估算')} />
           </Form.Item>
           <Form.Item name="remark" label={t('common.remark', '备注')}>
             <Input />

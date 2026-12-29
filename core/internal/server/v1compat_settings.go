@@ -43,7 +43,7 @@ func (s *Server) buildFullSettingsPayload() map[string]any {
 			"enable_theme_toggle":    true,
 			"default_theme":          "light",
 			"default_language":       "zh",
-			"supported_languages":    []string{"zh", "en", "zh-TW"},
+			"supported_languages":    []string{"zh", "zh-TW", "en", "es", "pt", "ja", "ko", "th", "vi"},
 			"default_timezone":       "Asia/Shanghai",
 			"admin_display_timezone": "Asia/Shanghai",
 			"copyright":              s.getSetting("footer_text"),
@@ -434,6 +434,7 @@ func (s *Server) v1AdminListPlugins(c *gin.Context) {
 		"plugins": []gin.H{
 			{"name": "model_marketplace", "title": "模型广场", "is_enabled": 1, "allowed_levels": "all"},
 			{"name": "docs_api", "title": "API 文档", "is_enabled": 1, "allowed_levels": "all"},
+			{"name": "high_availability_channel", "title": "高可用渠道组", "is_enabled": 1, "allowed_levels": "all"},
 		},
 	})
 }

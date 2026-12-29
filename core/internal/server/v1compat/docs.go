@@ -41,7 +41,9 @@ func decodeTranslations(raw string) map[string]DocTranslationInput {
 		return map[string]DocTranslationInput{}
 	}
 	out := map[string]DocTranslationInput{}
-	_ = json.Unmarshal([]byte(raw), &out)
+	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
+		return map[string]DocTranslationInput{}
+	}
 	return out
 }
 
@@ -53,7 +55,7 @@ func encodeTranslations(in map[string]DocTranslationInput) string {
 			continue
 		}
 		clean[l] = DocTranslationInput{
-			Title:   cmp.Or(strings.TrimSpace(tr.Title), "Untitled"),
+			Title:   strings.TrimSpace(tr.Title),
 			Content: tr.Content,
 		}
 	}
@@ -136,6 +138,29 @@ func normalizeDocLang(lang string) string {
 	}
 }
 
+// Resolve title and body independently. Chinese readers stay on the Chinese
+// source when a Traditional Chinese translation is incomplete.
+func localizeDoc(doc APIDoc, translations map[string]DocTranslationInput, lang string) DocTranslationInput {
+	result := DocTranslationInput{Title: doc.Title, Content: doc.Content}
+	if lang == "" {
+		return result
+	}
+	apply := func(tr DocTranslationInput) {
+		if strings.TrimSpace(tr.Title) != "" {
+			result.Title = tr.Title
+		}
+		if strings.TrimSpace(tr.Content) != "" {
+			result.Content = tr.Content
+		}
+	}
+	if lang != "en" && !strings.HasPrefix(lang, "zh") {
+		apply(translations["en"])
+		apply(presetDisplayTranslation(doc, translations["en"], lang))
+	}
+	apply(translations[lang])
+	return result
+}
+
 // ListDocTree 查询文档树（activeOnly=true 用于公开阅读，false 用于管理后台）。
 func ListDocTree(ctx context.Context, db *gorm.DB, lang string, activeOnly bool) ([]DocTreeNode, error) {
 	if err := EnsurePresetDocs(ctx, db, false); err != nil {
@@ -160,9 +185,7 @@ func ListDocTree(ctx context.Context, db *gorm.DB, lang string, activeOnly bool)
 		}
 		title := d.Title
 		if normLang != "" {
-			if tr, ok := decodeTranslations(d.TranslationsJSON)[normLang]; ok && strings.TrimSpace(tr.Title) != "" {
-				title = tr.Title
-			}
+			title = localizeDoc(d, decodeTranslations(d.TranslationsJSON), normLang).Title
 		}
 		node := DocTreeNode{
 			ID:              d.ID,
@@ -228,19 +251,8 @@ func GetDocDetail(ctx context.Context, db *gorm.DB, id uint64, lang string, incl
 		return nil, err
 	}
 
-	title := doc.Title
-	content := doc.Content
 	allTrs := decodeTranslations(doc.TranslationsJSON)
-	if normLang := normalizeDocLang(lang); normLang != "" {
-		if tr, ok := allTrs[normLang]; ok {
-			if strings.TrimSpace(tr.Title) != "" {
-				title = tr.Title
-			}
-			if strings.TrimSpace(tr.Content) != "" {
-				content = tr.Content
-			}
-		}
-	}
+	localized := localizeDoc(doc, allTrs, normalizeDocLang(lang))
 
 	var translations map[string]DocTranslationInput
 	if includeTranslations {
@@ -250,8 +262,8 @@ func GetDocDetail(ctx context.Context, db *gorm.DB, id uint64, lang string, incl
 	return &DocDetailDTO{
 		ID:           doc.ID,
 		ParentID:     doc.ParentID,
-		Title:        title,
-		Content:      content,
+		Title:        localized.Title,
+		Content:      localized.Content,
 		IsDir:        doc.IsDir,
 		SortOrder:    doc.SortOrder,
 		IsActive:     doc.IsActive,
@@ -374,7 +386,12 @@ func UpdateDoc(ctx context.Context, db *gorm.DB, id uint64, req DocMutationReque
 
 	var updated APIDoc
 	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("id = ?", id).First(&updated).Error; err != nil {
+		state, err := lockDocPresetState(tx)
+		if err != nil {
+			return err
+		}
+		var before APIDoc
+		if err := tx.Where("id = ?", id).First(&before).Error; err != nil {
 			return err
 		}
 		if err := validateParentDir(ctx, tx, id, parentID); err != nil {
@@ -392,12 +409,19 @@ func UpdateDoc(ctx context.Context, db *gorm.DB, id uint64, req DocMutationReque
 			"is_active":         isActive,
 			"slug":              strings.TrimSpace(req.Slug),
 			"category_id":       req.CategoryID,
-			"translations_json": mergeTranslationsJSON(updated.TranslationsJSON, req.Translations),
+			"translations_json": mergeTranslationsJSON(before.TranslationsJSON, req.Translations),
 		}
 		if err := tx.Model(&APIDoc{}).Where("id = ?", id).Updates(updates).Error; err != nil {
 			return err
 		}
-		return tx.Where("id = ?", id).First(&updated).Error
+		if err := tx.Where("id = ?", id).First(&updated).Error; err != nil {
+			return err
+		}
+		if updated.IsPreset == 1 {
+			state.recordChanges(before, updated, false)
+			return state.save(tx)
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -436,12 +460,16 @@ func SetDocDefaultExpanded(ctx context.Context, db *gorm.DB, id uint64, expanded
 // DeleteDoc 删除文档节点（若删除目录，级联清理子预设并将手写文档提级到父目录，防止意外丢失）。
 func DeleteDoc(ctx context.Context, db *gorm.DB, id uint64) error {
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		state, err := lockDocPresetState(tx)
+		if err != nil {
+			return err
+		}
 		var target APIDoc
 		if err := tx.Where("id = ?", id).First(&target).Error; err != nil {
 			return err
 		}
 		var all []APIDoc
-		if err := tx.Select("id, parent_id, is_preset").Find(&all).Error; err != nil {
+		if err := tx.Select("id, parent_id, is_preset, slug").Find(&all).Error; err != nil {
 			return err
 		}
 		descendants := make(map[uint64]bool)
@@ -457,6 +485,7 @@ func DeleteDoc(ctx context.Context, db *gorm.DB, id uint64) error {
 		collect(id)
 
 		deleteIDs := []uint64{id}
+		state.recordDeletion(target)
 		for _, item := range all {
 			if !descendants[item.ID] {
 				continue
@@ -467,14 +496,25 @@ func DeleteDoc(ctx context.Context, db *gorm.DB, id uint64) error {
 				}
 				continue
 			}
+			state.recordDeletion(item)
 			deleteIDs = append(deleteIDs, item.ID)
 		}
-		return tx.Where("id IN ?", deleteIDs).Delete(&APIDoc{}).Error
+		if err := tx.Where("id IN ?", deleteIDs).Delete(&APIDoc{}).Error; err != nil {
+			return err
+		}
+		return state.save(tx)
 	})
 }
 
 // ClearAllDocs 清空全部文档与译文（管理员重置用）。
 func ClearAllDocs(ctx context.Context, db *gorm.DB) error {
-	ResetPresetSyncMark(db)
-	return db.WithContext(ctx).Where("1 = 1").Delete(&APIDoc{}).Error
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if _, err := lockDocPresetState(tx); err != nil {
+			return err
+		}
+		if err := tx.Where("1 = 1").Delete(&APIDoc{}).Error; err != nil {
+			return err
+		}
+		return docPresetState{Initialized: true, Cleared: true}.save(tx)
+	})
 }

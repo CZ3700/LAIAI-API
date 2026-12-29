@@ -1,0 +1,118 @@
+.atlas {
+  position: relative;
+  width: min(100%, 73svh, 770px);
+  aspect-ratio: 1;
+  justify-self: end;
+  isolation: isolate;
+  user-select: none;
+}
+.atlas::before {
+  content: '';
+  position: absolute;
+  inset: -5% -8%;
+  z-index: -1;
+  background: radial-gradient(var(--ui-muted) .58px, transparent .76px) center / 5px 5px;
+  opacity: .16;
+  mask-image: radial-gradient(ellipse closest-side,black 57%,transparent 100%);
+}
+.atlas-orbit,.atlas canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.atlas canvas { cursor: grab; touch-action: pan-y; }
+.atlas canvas:active { cursor: grabbing; }
+.atlas-orbit { pointer-events: none; }
+.atlas-pin {
+  display: grid;
+  place-items: center;
+  position: absolute;
+  transform: translate(-50%,-50%);
+  max-width: 32px;
+  aspect-ratio: 1;
+  color: var(--ui-ink);
+  border-radius: 50%;
+}
+.atlas-pin i {
+  background: currentColor;
+  border-radius: 50%;
+  width: min(6px,50%);
+  aspect-ratio: 1;
+  box-shadow: 0 0 0 3px var(--ui-canvas);
+  transition: transform .26s var(--ed-ease), background .25s, opacity .2s;
+}
+/* On touch screens the dots are the only indication of a tap target. */
+@media (hover: hover) and (pointer: fine) {
+  .atlas:not(:hover):not(:focus-within) .atlas-pin[data-focus=false] i { opacity: 0; }
+}
+.atlas-pin[data-focus=true] { z-index: 2; }
+.atlas-pin[data-focus=true] i {
+  transform: scale(1.5);
+  background: #c25e38;
+  box-shadow: 0 0 0 3px var(--ui-canvas),0 0 0 3.9px var(--ui-accent);
+}
+.atlas-pin > span {
+  position: absolute;
+  bottom: calc(50% + 13px);
+  display: flex;
+  width: max-content;
+  max-width: min(194px,18vw);
+  align-items: center;
+  gap: 8px;
+  padding: 7px 11px;
+  color: var(--ui-ink);
+  background: var(--ui-panel);
+  border: 1px solid var(--ui-ink);
+  border-radius: 5px;
+  font: 520 13px/1.25 var(--mono);
+  letter-spacing: -.01em;
+  overflow-wrap: anywhere;
+  box-shadow: 0 3px 7px #211b0a0b,0 8px 24px #211b0a08;
+}
+.atlas-pin > span::after { content: ''; position: absolute; height: 16px; top: 100%; left: 0; right: 0; }
+.atlas-pin > span span {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.atlas-pin[data-below=true] > span { bottom: auto; top: calc(50% + 11px); }
+.atlas-pin[data-below=true] > span::after { top: auto; bottom: 100%; }
+.atlas-pin[data-side=left] > span { left: -18px; }
+.atlas-pin[data-side=right] > span { right: -16px; }
+.atlas-pin img { flex: none; }
+[data-theme=dark] .atlas-pin img { background: white; border-radius: 4px; }
+.atlas-play {
+  position: absolute;
+  right: 6.8%;
+  bottom: 10.3%;
+  transform: translate(50%,50%);
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  background: var(--ui-canvas);
+  color: var(--ui-ink);
+  border: 1px solid var(--ui-border);
+  border-radius: 50%;
+  cursor: pointer;
+}
+.atlas-play:hover { background: var(--ui-ink); color: var(--ui-panel); }
+@media (prefers-reduced-motion:no-preference) {
+  .atlas-pin > span { animation: atlas-caption .16s var(--ed-ease); }
+  @keyframes atlas-caption { from { opacity: 0; transform: translateY(3px); } }
+  .atlas-comet { animation: arc-flight 4s infinite linear; }
+  .atlas-dispatch { animation-duration: 1.35s; }
+  .atlas[data-paused=true] .atlas-comet { animation-play-state: paused; }
+  @keyframes arc-flight { to { stroke-dashoffset: -1.05; } }
+}
+@media (prefers-reduced-motion:reduce) {
+  .atlas-pin i { transition: none; }
+  .atlas-play { display: none; }
+}
+@media(max-width: 1050px) {
+  .atlas-pin > span { font-size: 12px; padding: 5px 8px; gap: 6px; }
+}
+@media(max-width: 760px) {
+  .atlas { width: min(95%, 49svh, 460px); justify-self: center; }
+  .atlas-pin > span { font-size: 11px; max-width: 34vw; bottom: calc(50% + 9px); }
+  .atlas-pin i { width: min(4px,50%); }
+  .atlas-pin[data-side=left] > span { left: -8px; }
+  .atlas-pin[data-side=right] > span { right: -8px; }
+}

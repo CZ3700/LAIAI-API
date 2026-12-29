@@ -114,9 +114,7 @@ export const STORAGE_PROVIDERS: StorageProviderMeta[] = [
       if (!found) return '';
       return networkType === 'internal' ? found.endpointInternal : found.endpointExternal;
     },
-    isConfigured: (values: Record<string, any>) => {
-      return !!(values?.tos_access_key && (values?.tos_bucket || values?.tos_endpoint));
-    },
+    isConfigured: (values, masks) => storageReady('tos', values, masks),
   },
   {
     key: 'cos',
@@ -156,12 +154,38 @@ export const STORAGE_PROVIDERS: StorageProviderMeta[] = [
         ? `https://cos-internal.${region}.tencentcos.cn`
         : `https://cos.${region}.myqcloud.com`;
     },
-    isConfigured: (values: Record<string, any>) => {
-      return !!(values?.cos_secret_id && (values?.cos_bucket || values?.cos_endpoint));
-    },
+    isConfigured: (values, masks) => storageReady('cos', values, masks),
   },
 ];
 
 export function getStorageProvider(key: string): StorageProviderMeta {
   return STORAGE_PROVIDERS.find(p => p.key === key) || STORAGE_PROVIDERS[0];
+}
+
+const masked = (value: string) => value.includes('****') || value.includes('••••');
+
+// Test/list requests go to a single provider. A missing secret lets the server
+// use the stored value, just like objectstore.IsMaskedSecret.
+export function storagePayload(provider: StorageProviderMeta, values: Record<string, unknown>) {
+  const fields = provider.fieldKeys;
+  const payload: Record<string, string> = { provider: provider.key };
+  for (const key of [fields.keyId, fields.keySecret, fields.region, fields.bucket, fields.endpoint, fields.pathPrefix, fields.customDomain]) {
+    const value = String(values[key] ?? '').trim();
+    if (!value || (key === fields.keySecret && masked(value))) continue;
+    payload[key] = key === fields.region && provider.key === 'tos' ? value.replace(/^bp-/, '') : value;
+  }
+  return payload;
+}
+
+function storageReady(key: string, values: Record<string, unknown>, masks?: Record<string, string>) {
+  const provider = getStorageProvider(key);
+  const data = storagePayload(provider, values);
+  const { keyId, keySecret, region, endpoint, bucket } = provider.fieldKeys;
+  return Boolean(data[keyId] && (data[keySecret] || masks?.[keySecret]) && data[region] && data[endpoint] && data[bucket]);
+}
+
+export function storageCity(region: string): string {
+  if (region === 'ap-southeast-1') return 'johor';
+  if (region === 'ap-southeast-3') return 'jakarta';
+  return region.replace(/^(cn|ap|eu|na)-/, '');
 }

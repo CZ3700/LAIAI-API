@@ -219,6 +219,8 @@ jobs:
           cache-dependency-path: web-react/package-lock.json
       - name: Install React console dependencies
         run: npm ci --prefix web-react
+      - name: Run React console contract tests
+        run: npm test --prefix web-react
       - name: Typecheck & build React console
         run: npm run build --prefix web-react
       - name: Verify iOS 16.2 compatibility & bundle hygiene
@@ -347,13 +349,13 @@ jobs:
   redline-and-infra:
     needs: gate
     if: needs.gate.outputs.skip != 'true'
-    # Reuse this PR's full CI for the relay release image. No registry push.
+    # Verify the locally built core image for release candidates without publishing it.
     env:
       VERIFY_CORE_IMAGE: >-
         ${{ (github.event_name == 'workflow_dispatch' && inputs.verify_image) ||
             (github.event_name == 'pull_request' && github.base_ref == 'main' &&
              github.event.pull_request.head.repo.full_name == github.repository &&
-             github.head_ref == 'codex/relay-release-candidate') }}
+             (github.head_ref == 'codex/relay-release-candidate' || github.head_ref == 'codex/ui-release')) }}
     # CLAUDE.md 平台红线与基础设施静态校验
     runs-on: ubuntu-latest
     steps:

@@ -14,6 +14,8 @@ Call the following endpoints with your platform API Key:
 | Async Video Task Status Query | `/v1/video/generations/{task_id}` | `GET` | OpenAI Compatible |
 | Async Video Task Cancellation | `/v1/video/generations/{task_id}` | `DELETE` | OpenAI Compatible |
 | Text-to-Speech (TTS) | `/v1/audio/speech` | `POST` | OpenAI Compatible |
+| Speech transcription (`multipart/form-data`, `file` + `model`) | `/v1/audio/transcriptions` | `POST` | OpenAI Compatible |
+| Speech translation to English (`multipart/form-data`, `file` + `model`) | `/v1/audio/translations` | `POST` | OpenAI Compatible |
 | Token Balance Query | `/v1/balance` | `GET` | Account Info |
 | Total Account Balance Query | `/v1/user/balance` | `GET` | Account Info |
 | Available Models List | `/v1/models` | `GET` | Account Info |

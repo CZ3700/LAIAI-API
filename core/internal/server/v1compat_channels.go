@@ -198,6 +198,10 @@ func (s *Server) v1ListChannels(c *gin.Context) {
 		return
 	}
 	metaMap := s.loadV1ChannelMetaMap()
+	if err := loadV1TargetSettings(s.readOnly().WithContext(ctx), channels, metaMap); err != nil {
+		fail(c, http.StatusInternalServerError, "list channel targets failed")
+		return
+	}
 	grpMap := s.loadChannelGroupsMap(ctx)
 	modelFwdMap, modelBillMap := s.loadChannelModelOverridesMap(ctx)
 	out := make([]gin.H, 0, len(channels))
@@ -330,6 +334,7 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 		ModelForwardRules    map[string]uint64 `json:"model_forward_rules"`
 		ModelBillingRules    map[string]uint64 `json:"model_billing_rules"`
 		Config               json.RawMessage   `json:"config"`
+		TargetChanges        []v1TargetChange  `json:"target_changes"`
 		Status               *int8             `json:"status"`
 		ThinkingToContent    bool              `json:"thinking_to_content"`
 	}
@@ -502,13 +507,16 @@ func (s *Server) v1CreateChannel(c *gin.Context) {
 		if err := updateV1ChannelMeta(tx, ch.ID, func(current *v1ChannelMeta) { *current = meta }); err != nil {
 			return err
 		}
-		return s.patchChannelRelations(tx, &ch, channelPatch{groups: effGroups, models: canonicalModels, mapping: req.ModelMapping, forward: req.ModelForwardRules, billing: req.ModelBillingRules, subs: subs})
+		if err := s.patchChannelRelations(tx, &ch, channelPatch{groups: effGroups, models: canonicalModels, mapping: req.ModelMapping, forward: req.ModelForwardRules, billing: req.ModelBillingRules, subs: subs}); err != nil {
+			return err
+		}
+		return applyV1TargetChanges(tx, ch, &meta, req.TargetChanges)
 	}); err != nil {
 		if errors.Is(err, relay.ErrCredentialUnavailable) {
 			fail(c, http.StatusConflict, "managed credential cannot be copied")
 			return
 		}
-		if errors.Is(err, errRuleConflict) {
+		if errors.Is(err, errRuleConflict) || errors.Is(err, errTargetConflict) {
 			fail(c, http.StatusConflict, err.Error())
 			return
 		}
@@ -565,6 +573,8 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		ModelForwardRules    *map[string]uint64 `json:"model_forward_rules"`
 		ModelBillingRules    *map[string]uint64 `json:"model_billing_rules"`
 		Config               json.RawMessage    `json:"config"`
+		TargetChanges        []v1TargetChange   `json:"target_changes"`
+		ExpectedSubChannels  *[]uint64          `json:"expected_sub_channels"`
 		Status               *int8              `json:"status"`
 		ThinkingToContent    *bool              `json:"thinking_to_content"`
 	}
@@ -690,6 +700,9 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		if ch.OwnerOrgID != 0 {
 			return gorm.ErrRecordNotFound
 		}
+		if req.ExpectedSubChannels != nil && !slices.Equal(compactUintIDs(*req.ExpectedSubChannels), parseSubChannelIDsJSON(ch.ConfigJSON)) {
+			return errTargetConflict
+		}
 		enabling := req.Status != nil && *req.Status == 1 && ch.Status != 1
 		patch := channelPatch{groups: updatedGroups, models: canonicalModels}
 		if req.ModelMapping != nil {
@@ -807,6 +820,9 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 		if err := s.patchChannelRelations(tx, &ch, patch); err != nil {
 			return err
 		}
+		if err := applyV1TargetChanges(tx, ch, &meta, req.TargetChanges); err != nil {
+			return err
+		}
 		if enabling {
 			var active []string
 			if err := tx.Model(&relay.ChannelModelMeta{}).Where("channel_id=? AND enabled=1", ch.ID).Pluck("model", &active).Error; err != nil {
@@ -820,7 +836,7 @@ func (s *Server) v1UpdateChannel(c *gin.Context) {
 			fail(c, http.StatusConflict, "managed credential cannot be copied")
 			return
 		}
-		if errors.Is(err, errRuleConflict) {
+		if errors.Is(err, errRuleConflict) || errors.Is(err, errTargetConflict) {
 			fail(c, http.StatusConflict, err.Error())
 			return
 		}
@@ -1550,58 +1566,123 @@ func (s *Server) v1CopyChannelConfig(c *gin.Context) {
 	c.JSON(http.StatusCreated, gin.H{"data": out})
 }
 
-func (s *Server) v1ChannelConfigProviders(c *gin.Context) {
-	raw := s.getSetting(v1SettingChannelProviders)
-	if strings.TrimSpace(raw) == "" {
-		c.JSON(http.StatusOK, []gin.H{
-			{"id": 1, "name": "兼容", "sort_order": 1, "is_active": 1},
-			{"id": 2, "name": "官方", "sort_order": 2, "is_active": 1},
-			{"id": 3, "name": "火山引擎", "sort_order": 3, "is_active": 1},
-			{"id": 4, "name": "阿里云", "sort_order": 4, "is_active": 1},
-			{"id": 5, "name": "newapi", "sort_order": 5, "is_active": 1},
-		})
-		return
+func defaultChannelConfigProviders() []forward.ChannelCategory {
+	names := [...]string{"兼容", "官方", "火山引擎", "阿里云", "newapi"}
+	list := make([]forward.ChannelCategory, len(names))
+	for i, name := range names {
+		list[i] = forward.ChannelCategory{ID: uint64(i + 1), Name: name, SortOrder: i + 1, IsActive: 1}
 	}
-	c.Data(http.StatusOK, "application/json", []byte(raw))
+	return list
+}
+
+func (s *Server) v1ChannelConfigProviders(c *gin.Context) {
+	var providers []forward.ChannelCategory
+	if raw := strings.TrimSpace(s.getSetting(v1SettingChannelProviders)); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &providers); err != nil {
+			fail(c, http.StatusInternalServerError, "read channel providers failed")
+			return
+		}
+	}
+	if providers == nil {
+		providers = defaultChannelConfigProviders()
+	}
+	slices.SortFunc(providers, func(a, b forward.ChannelCategory) int {
+		return cmp.Or(cmp.Compare(a.SortOrder, b.SortOrder), cmp.Compare(a.ID, b.ID))
+	})
+	c.JSON(http.StatusOK, providers)
 }
 
 func (s *Server) v1SaveChannelConfigProvider(c *gin.Context) {
+	create := c.Request.Method == http.MethodPost
+	remove := c.Request.Method == http.MethodDelete
+	id, err := strconv.ParseUint(strings.TrimSpace(c.Param("id")), 10, 64)
+	if !create && (err != nil || id == 0) {
+		fail(c, http.StatusBadRequest, "invalid provider id")
+		return
+	}
 	var req struct {
 		Name      string `json:"name" binding:"required"`
 		SortOrder int    `json:"sort_order"`
-		IsActive  int8   `json:"is_active"`
+		IsActive  int8   `json:"is_active" binding:"oneof=0 1"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		fail(c, http.StatusBadRequest, "name is required")
-		return
+	if !remove {
+		if c.ShouldBindJSON(&req) != nil || strings.TrimSpace(req.Name) == "" || len([]rune(strings.TrimSpace(req.Name))) > 64 {
+			fail(c, http.StatusBadRequest, "invalid provider name or status")
+			return
+		}
 	}
-	id, _ := strconv.ParseUint(strings.TrimSpace(c.Param("id")), 10, 64)
 	item := forward.ChannelCategory{Name: strings.TrimSpace(req.Name), SortOrder: req.SortOrder, IsActive: req.IsActive}
-	status := http.StatusCreated
-	err := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
-		return updateSettingJSON(tx, v1SettingChannelProviders, []forward.ChannelCategory{}, func(list *[]forward.ChannelCategory) error {
+	duplicate := errors.New("provider name already exists")
+	inUse := errors.New("provider is in use")
+	err = s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		return updateSettingJSON(tx, v1SettingChannelProviders, []forward.ChannelCategory(nil), func(list *[]forward.ChannelCategory) error {
+			// Only a missing setting inherits the presets. An explicitly saved [] stays empty.
+			if *list == nil {
+				*list = defaultChannelConfigProviders()
+			}
+			index := -1
 			var maxID uint64
 			for i, existing := range *list {
-				if id != 0 && existing.ID == id {
-					item.ID = id
-					(*list)[i] = item
-					status = http.StatusOK
-					return nil
+				if !create && existing.ID == id {
+					index = i
+				} else if !remove && strings.EqualFold(existing.Name, item.Name) {
+					return duplicate
 				}
 				maxID = max(maxID, existing.ID)
 			}
-			item.ID = maxID + 1
-			*list = append(*list, item)
+			now := s.now()
+			if create {
+				item.ID = maxID + 1
+				item.CreatedAt = now
+				item.UpdatedAt = now
+				*list = append(*list, item)
+				return nil
+			}
+			if index < 0 {
+				return gorm.ErrRecordNotFound
+			}
+			current := (*list)[index]
+			// channel_configs references the provider by name, not its display order or ID.
+			if remove || current.Name != item.Name {
+				var count int64
+				if err := tx.Table("channel_configs").Where("provider_type = ?", current.Name).Count(&count).Error; err != nil {
+					return err
+				}
+				if count != 0 {
+					return inUse
+				}
+			}
+			if remove {
+				item = current
+				*list = slices.Delete(*list, index, index+1)
+				return nil
+			}
+			item.ID = id
+			item.CreatedAt = current.CreatedAt
+			item.UpdatedAt = now
+			(*list)[index] = item
 			return nil
 		})
 	})
 	if err != nil {
-		s.Log().Error("save channel provider", "err", err)
-		fail(c, http.StatusInternalServerError, "save channel provider failed")
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			fail(c, http.StatusNotFound, "provider not found")
+		case errors.Is(err, duplicate), errors.Is(err, inUse):
+			fail(c, http.StatusConflict, err.Error())
+		default:
+			s.Log().Error("save channel provider", "err", err)
+			fail(c, http.StatusInternalServerError, "save channel provider failed")
+		}
 		return
 	}
 	s.invalidateSettingsCache()
-	c.JSON(status, item)
+	s.writeAudit(c, "v1_channel_provider_"+strings.ToLower(c.Request.Method), strconv.FormatUint(item.ID, 10), item.Name)
+	if create {
+		c.JSON(http.StatusCreated, item)
+		return
+	}
+	c.JSON(http.StatusOK, item)
 }
 
 func (s *Server) v1ListUpstreams(c *gin.Context) {
@@ -1697,6 +1778,9 @@ func (s *Server) loadV1ChannelMetaMap() map[uint64]v1ChannelMeta {
 	}
 	out := map[uint64]v1ChannelMeta{}
 	_ = json.Unmarshal([]byte(raw), &out)
+	if out == nil {
+		return map[uint64]v1ChannelMeta{}
+	}
 	return out
 }
 
@@ -1793,7 +1877,11 @@ func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 
 	metaMap := s.loadV1ChannelMetaMap()
 	meta := metaMap[ch.ID]
-	primary, subs := s.resolveV1SubChannels(meta.PresetID, meta.Config)
+	primary, subs, targetErr := s.v1ProbeTargets(rdb, &ch, meta, req.SubChannelID)
+	if targetErr != nil {
+		fail(c, http.StatusBadRequest, "channel upstream unavailable")
+		return
+	}
 
 	subOptions := make([]gin.H, 0, len(subs))
 	for _, sub := range subs {
@@ -1815,30 +1903,12 @@ func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 	if !upstreamRateDec.IsPositive() {
 		upstreamRateDec = decimal.NewFromInt(1)
 	}
-	var activeSubID *uint64
-	if req.SubChannelID != nil && *req.SubChannelID > 0 {
-		for _, sub := range subs {
-			if sub.ID == *req.SubChannelID {
-				sid := sub.ID
-				activeSubID = &sid
-				upstreamName = "HA子渠道: " + sub.Name
-				if sub.Rate > 0 {
-					upstreamRateDec = decimal.NewFromFloat(sub.Rate)
-				}
-				break
-			}
+	if primary != nil {
+		if len(subs) > 0 {
+			upstreamName = "HA子渠道: " + primary.Name
+		} else {
+			upstreamName = "上游预设: " + primary.Name
 		}
-	} else if len(subs) > 0 {
-		sid := subs[0].ID
-		activeSubID = &sid
-		upstreamName = "HA子渠道(默认首项): " + subs[0].Name
-		if subs[0].Rate > 0 {
-			upstreamRateDec = decimal.NewFromFloat(subs[0].Rate)
-		}
-	} else if primary != nil {
-		pid := primary.ID
-		activeSubID = &pid
-		upstreamName = "上游预设: " + primary.Name
 		if primary.Rate > 0 {
 			upstreamRateDec = decimal.NewFromFloat(primary.Rate)
 		}
@@ -1850,13 +1920,11 @@ func (s *Server) v1SimulateChannelBilling(c *gin.Context) {
 
 	var binding pricing.ModelRuleBinding
 	hasBinding := rdb.Where("model = ?", reqModel).First(&binding).Error == nil
-	extMap := s.loadV1ModelExtMap()
-	targetMid := cmp.Or(binding.Mid, extMap[reqModel].Mid, strings.TrimSpace(req.Model))
-	resolvedModel := resolveChannelUpstreamModelWithMeta(meta, &ch, activeSubID, reqModel, targetMid)
+	resolvedModel := ch.UpstreamModel(reqModel)
 	mappingHit := resolvedModel != reqModel
 	mappingSource := "无映射(直通模型名)"
 	if mappingHit {
-		if activeSubID != nil && meta.RawProviderType == "high_availability_group" {
+		if len(subs) > 0 {
 			mappingSource = "高可用子渠道模型映射(精确匹配)"
 		} else {
 			mappingSource = "渠道模型映射(精确匹配)"

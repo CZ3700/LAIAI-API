@@ -1,13 +1,12 @@
 import React from 'react';
 import { Typography } from 'antd';
-import { useThemeStore } from '../store/theme';
 
 const { Title, Text } = Typography;
 
 export interface PageHeaderProps {
-  /** 页面主标题（对应 Title level={2}, 700 粗体, -0.025em 字间距） */
+  /** 页面主标题 */
   title: React.ReactNode;
-  /** 页面副标题/解释说明文本（字号严格固定为 15px, subText 颜色） */
+  /** 页面副标题/解释说明文本 */
   description?: React.ReactNode;
   /** 头部右侧操作区（如按钮、操作组等） */
   extra?: React.ReactNode;
@@ -23,11 +22,6 @@ export interface PageHeaderProps {
   descriptionStyle?: React.CSSProperties;
 }
 
-/**
- * 全站统一标准页面头部组件 (PageHeader)
- * 严格以「个人中心」标题（Title level 2, 700, -0.025em）与副标题（fontSize: 15, subText）为基准规范。
- * 后续新加页面或调整样式只需修改本组件，全站各页面头部统一联动生效。
- */
 export const PageHeader: React.FC<PageHeaderProps> = ({
   title,
   description,
@@ -38,25 +32,21 @@ export const PageHeader: React.FC<PageHeaderProps> = ({
   titleStyle,
   descriptionStyle,
 }) => {
-  const { themeMode } = useThemeStore();
-  const isLight = themeMode === 'light';
-
-  // 严格参照 Profile.tsx「个人中心」的标准配色规范
-  const mainText = isLight ? '#09090b' : '#fafafa';
-  const subText = isLight ? '#71717a' : '#a1a1aa';
-
   return (
     <div
-      className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${className}`}
+      className={`flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-3 ${className}`}
       style={{ marginBottom, ...style }}
     >
-      <div className="min-w-0 flex-1">
+      <div className="min-w-0 sm:flex-[1_1_18rem]">
         <Title
           level={2}
           style={{
             margin: 0,
-            fontWeight: 700,
-            color: mainText,
+            fontFamily: 'var(--ui-serif)',
+            fontSize: 'clamp(24px, 2.2vw, 31px)',
+            fontWeight: 600,
+            overflowWrap: 'anywhere',
+            color: 'var(--ui-ink)',
             letterSpacing: '-0.025em',
             lineHeight: 1.25,
             ...titleStyle,
@@ -67,8 +57,10 @@ export const PageHeader: React.FC<PageHeaderProps> = ({
         {description && (
           <Text
             style={{
-              color: subText,
-              fontSize: 15,
+              color: 'var(--ui-muted)',
+              fontSize: 14,
+              overflowWrap: 'anywhere',
+              maxWidth: '72ch',
               marginTop: 4,
               display: 'block',
               lineHeight: 1.5,
@@ -79,7 +71,7 @@ export const PageHeader: React.FC<PageHeaderProps> = ({
           </Text>
         )}
       </div>
-      {extra && <div className="flex items-center gap-2.5 shrink-0 flex-wrap">{extra}</div>}
+      {extra && <div className="flex items-center gap-2.5 min-w-0 max-w-full flex-wrap">{extra}</div>}
     </div>
   );
 };

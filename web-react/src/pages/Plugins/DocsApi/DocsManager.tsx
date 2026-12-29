@@ -9,9 +9,14 @@ import {
   SettingOutlined, SearchOutlined, FolderAddOutlined, FileAddOutlined, MenuOutlined
 } from '@ant-design/icons';
 import { MdEditor } from 'md-editor-rt';
+import { docOutline } from './docOutline';
+import { mergeDocumentTranslations, translateDocument, translationLanguages } from './docTranslation';
 import 'md-editor-rt/lib/style.css';
 import './DocsApi.css';
 import request from '../../../utils/request';
+import useAuthStore from '../../../store/auth';
+import { isSuperAdminUser } from '../../../utils/roles';
+import { LANG_NAME_MAP, resolveContentLang, uiLanguages } from '../../../utils/language';
 import { useThemeStore } from '../../../store/theme';
 import { useTranslation } from 'react-i18next';
 
@@ -57,9 +62,9 @@ interface DocsManagerProps {
 }
 
 const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-api' }) => {
-  const { t } = useTranslation('docs_api');
+  const { t, i18n } = useTranslation('docs_api');
+  const canUploadImage = useAuthStore(state => isSuperAdminUser(state.user));
   const { themeMode } = useThemeStore();
-  const isLight = themeMode === 'light';
   const screens = Grid.useBreakpoint();
   const isMobile =
     typeof screens.md === 'boolean'
@@ -67,28 +72,35 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
       : typeof window !== 'undefined' && window.innerWidth < 768;
   const [mobileOutlineOpen, setMobileOutlineOpen] = useState(false);
 
-  const LANGUAGES = useMemo(() => [
-    { key: 'zh', label: t('lang_zh_default') },
-    { key: 'zh-TW', label: '繁體中文' },
-    { key: 'en', label: 'English' },
-    { key: 'ja', label: '日本語' },
-    { key: 'ko', label: '한국어' },
-    { key: 'vi', label: 'Tiếng Việt' },
-  ], [t]);
-
   const editorRef = useRef<any>(null);
 
   const [treeData, setTreeData] = useState<DocNode[]>([]);
   const [flatDocs, setFlatDocs] = useState<any[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [selectedKey, setSelectedKey] = useState<number | null>(null);
   const [editingDoc, setEditingDoc] = useState<DocDetail | null>(null);
-  const [activeLang, setActiveLang] = useState<'zh' | 'zh-TW' | 'en' | 'ja' | 'ko' | 'vi'>('zh');
-  const [translating, setTranslating] = useState(false);
+  const [activeLang, setActiveLang] = useState('zh');
+  const [publishing, setPublishing] = useState(false);
+  const translation = useRef<AbortController | null>(null);
+  const [translatedCount, setTranslatedCount] = useState<number | null>(null);
+  const [translationFailed, setTranslationFailed] = useState(false);
+  const translating = translatedCount !== null;
+  useEffect(() => {
+    setTranslationFailed(false);
+    setTranslatedCount(null);
+    return () => {
+      translation.current?.abort();
+      translation.current = null;
+    };
+  }, [editingDoc?.id, editingDoc?.title, editingDoc?.content, editingDoc?.is_dir]);
+
   const [searchQuery, setSearchQuery] = useState('');
-  const [expandedKeys, setExpandedKeys] = useState<React.Key[]>([]);
+  const [expandedKeys, setExpandedKeys] = useState<React.Key[]>();
+  const [searchExpanded, setSearchExpanded] = useState<React.Key[]>();
   const [detailLoading, setDetailLoading] = useState(false);
+  const mobileIndex = isMobile && !editingDoc && !detailLoading;
   const selectReqSeqRef = useRef(0);
+  const treeReqSeqRef = useRef(0);
 
   // 模态框：创建新节点
   const [createModalVisible, setCreateModalVisible] = useState(false);
@@ -104,19 +116,18 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
   const [categoryForm] = Form.useForm();
   const [editingCategory, setEditingCategory] = useState<DocCategory | null>(null);
 
-  // Shadcn 调色板
   const colors = {
-    background: isLight ? '#ffffff' : '#09090b',
-    foreground: isLight ? '#09090b' : '#f4f4f5',
-    card: isLight ? '#ffffff' : '#09090b',
-    cardMuted: isLight ? '#f4f4f5' : '#18181b',
-    border: isLight ? '#e4e4e7' : '#27272a',
-    input: isLight ? '#ffffff' : '#09090b',
-    muted: isLight ? '#71717a' : '#a1a1aa',
-    accent: isLight ? '#f4f5f6' : '#1a1a1c',
-    primary: isLight ? '#18181b' : '#ffffff',
-    primaryText: isLight ? '#ffffff' : '#09090b',
-    ring: isLight ? '#cbd5e1' : '#3f3f46',
+    background: 'var(--ui-panel)',
+    foreground: 'var(--ui-ink)',
+    card: 'var(--ui-panel)',
+    cardMuted: 'var(--ui-canvas)',
+    border: 'var(--ui-line)',
+    input: 'var(--ui-panel)',
+    muted: 'var(--ui-muted)',
+    accent: 'var(--ui-tint)',
+    primary: 'var(--ui-ink)',
+    primaryText: 'var(--ui-panel)',
+    ring: 'var(--ui-border)',
   };
 
   const styleSheet = {
@@ -124,27 +135,27 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
       display: 'flex',
       flexDirection: 'column' as const,
       gap: '12px',
-      height: isMobile ? 'auto' : 'calc(100vh - 160px)',
+      height: isMobile ? 'auto' : 'max(630px, calc(100dvh - 160px))',
       minHeight: isMobile ? 'calc(100dvh - 108px)' : undefined,
       color: colors.foreground,
       fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
     },
     body: {
       display: 'flex',
-      gap: '24px',
+      gap: 'clamp(12px, 1.7vw, 24px)',
       flex: 1,
       minHeight: 0,
     },
     sidebar: {
-      width: '320px',
-      minWidth: '320px',
+      width: isMobile ? '100%' : 'clamp(236px, 23vw, 320px)',
+      flexShrink: 0,
       display: 'flex',
       flexDirection: 'column' as const,
       border: `1px solid ${colors.border}`,
       borderRadius: '8px',
       background: colors.card,
       padding: '12px 8px',
-      height: '100%',
+      height: isMobile ? 'calc(100dvh - 96px)' : '100%',
     },
     main: {
       flex: 1,
@@ -245,7 +256,7 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
       display: 'flex',
       flexDirection: 'column' as const,
       height: isMobile ? 'auto' : 'calc(100% - 110px)',
-      minHeight: isMobile ? '440px' : undefined,
+      minHeight: isMobile ? '440px' : '220px',
       background: colors.background,
       overflow: 'hidden',
     }
@@ -378,7 +389,7 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
 
   // 载入或切换文档时，默认开启单独预览模式
   useEffect(() => {
-    if (editingDoc && editingDoc.is_dir === 0) {
+    if (editingDoc?.is_dir === 0 && editingDoc.content.trim()) {
       const timer = setTimeout(() => {
         if (editorRef.current) {
           editorRef.current.togglePreviewOnly(true);
@@ -389,9 +400,11 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
   }, [editingDoc?.id, editorMountKey]);
 
   const fetchDocs = async () => {
+    const reqSeq = ++treeReqSeqRef.current;
     try {
       setLoading(true);
       const res = await (request.get(`${apiPrefix}/docs`) as any);
+      if (reqSeq !== treeReqSeqRef.current) return;
       if (res.tree) {
         setTreeData(res.tree);
         const flat: any[] = [];
@@ -418,22 +431,26 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
     } catch (error) {
       console.error(error);
     } finally {
-      setLoading(false);
+      if (reqSeq === treeReqSeqRef.current) setLoading(false);
     }
   };
 
+  const clearSelection = () => {
+    selectReqSeqRef.current += 1;
+    setSelectedKey(null);
+    setEditingDoc(null);
+    setDetailLoading(false);
+  };
+
   const handleSelect = async (keys: any[]) => {
+    if (isMobile) setMobileOutlineOpen(false);
     if (keys.length === 0) {
-      selectReqSeqRef.current += 1;
-      setSelectedKey(null);
-      setEditingDoc(null);
-      setDetailLoading(false);
+      clearSelection();
       return;
     }
     const docId = Number(keys[0]);
     const reqSeq = ++selectReqSeqRef.current;
     setSelectedKey(docId);
-    if (isMobile) setMobileOutlineOpen(false);
     // 先清空，避免切换时标题/内容残留上一篇
     setEditingDoc(null);
     setActiveLang('zh');
@@ -463,7 +480,8 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
   };
 
   const handleSave = async () => {
-    if (!editingDoc) return;
+    if (!editingDoc || publishing || translation.current) return;
+    setPublishing(true);
     try {
       const resolvedCategoryId = isSitePortalPro
         ? (editingDoc.category_id ?? resolveDocCategoryId(editingDoc.parent_id) ?? null)
@@ -487,73 +505,40 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
       fetchDocs();
     } catch (error) {
       console.error(error);
+    } finally {
+      setPublishing(false);
     }
   };
 
   const handleAiTranslateAll = async () => {
-    if (!editingDoc) return;
-    const sourceDocId = editingDoc.id;
-    const sourceTitle = editingDoc.title;
-    const sourceContent = editingDoc.content;
-    const isArticle = editingDoc.is_dir === 0;
-
-    if (!sourceTitle && !sourceContent) {
+    if (!editingDoc || publishing || translation.current) return;
+    if (!editingDoc.title?.trim() && (editingDoc.is_dir || !editingDoc.content?.trim())) {
       message.warning(t('translate_warning'));
       return;
     }
 
-    setTranslating(true);
-    message.loading({ content: t('translate_loading'), key: 'translate-status', duration: 0 });
-
+    const controller = new AbortController();
+    translation.current = controller;
+    setTranslatedCount(0);
+    setTranslationFailed(false);
     try {
-      const targetLangs = ['zh-TW', 'en', 'ja', 'ko', 'vi'];
-      const newTranslations: Record<string, { title: string; content?: string }> = {
-        ...(editingDoc.translations || {}),
-      };
-
-      for (const lang of targetLangs) {
-        let translatedTitle = '';
-        let translatedContent = '';
-
-        if (sourceTitle) {
-          const resTitle = await request.post(`${apiPrefix}/docs/translate`, {
-            text: sourceTitle,
-            to_lang: lang,
-          }) as any;
-          translatedTitle = resTitle.translated || '';
-        }
-
-        if (sourceContent && isArticle) {
-          const resContent = await request.post(`${apiPrefix}/docs/translate`, {
-            text: sourceContent,
-            to_lang: lang,
-          }) as any;
-          translatedContent = resContent.translated || '';
-        }
-
-        newTranslations[lang] = {
-          title: translatedTitle || newTranslations[lang]?.title || '',
-          content: translatedContent || newTranslations[lang]?.content || '',
-        };
-      }
-
-      setEditingDoc(prev => {
-        if (!prev || prev.id !== sourceDocId) return prev;
-        // 合并写入，保留翻译期间用户对其他语言的手动修改
-        return {
-          ...prev,
-          translations: {
-            ...(prev.translations || {}),
-            ...newTranslations,
-          },
-        };
-      });
-
-      message.success({ content: t('translate_success'), key: 'translate-status', duration: 3 });
-    } catch (error: any) {
-      console.error(error);
+      const updates = await translateDocument(editingDoc, async (text, lang) => {
+        const data = await request.post<unknown, { translated: string }>(
+          `${apiPrefix}/docs/translate`, { text, to_lang: lang },
+          { signal: controller.signal, handleErrorInline: true },
+        );
+        return data.translated;
+      }, controller.signal, setTranslatedCount);
+      if (controller.signal.aborted) return;
+      setEditingDoc(current => mergeDocumentTranslations(editingDoc, current, updates));
+      message.success(t('translate_success'));
+    } catch {
+      if (!controller.signal.aborted) setTranslationFailed(true);
     } finally {
-      setTranslating(false);
+      if (translation.current === controller) {
+        translation.current = null;
+        setTranslatedCount(null);
+      }
     }
   };
 
@@ -562,8 +547,7 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
       await request.delete(`${apiPrefix}/docs/${id}`);
       message.success(t('msg_delete_success'));
       if (selectedKey === id) {
-        setSelectedKey(null);
-        setEditingDoc(null);
+        clearSelection();
       }
       fetchDocs();
     } catch (error) {
@@ -645,18 +629,22 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
     }
   };
 
+  const refreshLibrary = async () => {
+    clearSelection();
+    setSearchQuery('');
+    setExpandedKeys(undefined);
+    setTreeData([]);
+    setFlatDocs([]);
+    await fetchDocs();
+    if (isSitePortalPro) await fetchCategories();
+  };
+
   const handleResetInitializeDocs = async () => {
     try {
       setLoading(true);
       await request.post(`${apiPrefix}/docs/import-default`);
       message.success(t('msg_reset_success'));
-      setSelectedKey(null);
-      setEditingDoc(null);
-      setSearchQuery('');
-      await fetchDocs();
-      if (isSitePortalPro) {
-        await fetchCategories();
-      }
+      await refreshLibrary();
     } catch (error) {
       console.error(error);
     } finally {
@@ -669,13 +657,7 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
       setLoading(true);
       await request.post(`${apiPrefix}/docs/clear-all`);
       message.success(t('clear_success', '已成功清空所有数据'));
-      setSelectedKey(null);
-      setEditingDoc(null);
-      setSearchQuery('');
-      await fetchDocs();
-      if (isSitePortalPro) {
-        await fetchCategories();
-      }
+      await refreshLibrary();
     } catch (error: any) {
       console.error(error);
     } finally {
@@ -716,11 +698,11 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
       }
       const form = new FormData();
       form.append('file', file);
+      form.append('slot', 'docs');
       try {
-        const res = await (request.post(`${apiPrefix}/docs/images`, form, {
-          headers: { 'Content-Type': 'multipart/form-data' },
+        const res = await request.post<unknown, { file_url?: string }>('/settings/upload', form, {
           skipErrorHandler: true,
-        } as any) as Promise<{ file_url?: string }>);
+        } as any);
         if (!res?.file_url) {
           message.error(t('msg_upload_img_fail'));
           continue;
@@ -747,7 +729,7 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
         : (values.category_id != null && values.category_id !== ''
           ? Number(values.category_id)
           : null);
-      await request.post(`${apiPrefix}/docs`, {
+      const created = await request.post<unknown, { doc: { id: number } }>(`${apiPrefix}/docs`, {
         parent_id: parentId,
         title: values.title,
         content: values.content || '',
@@ -759,7 +741,11 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
       });
       message.success(t('msg_add_success'));
       setCreateModalVisible(false);
-      fetchDocs();
+      void fetchDocs();
+      if (isMobile && (!editingDoc || editingDoc.is_dir) && created?.doc?.id) {
+        setSearchQuery('');
+        void handleSelect([created.doc.id]);
+      }
     } catch (error: any) {
       if (error?.errorFields) return;
       console.error(error);
@@ -896,13 +882,6 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
   const renderTreeNodes = (data: DocNode[]): any[] => {
     return data
       .map(item => {
-        const titleMatch = item.title.toLowerCase().includes(searchQuery.toLowerCase());
-        const hasChildrenMatch = item.children && renderTreeNodes(item.children).length > 0;
-
-        if (searchQuery && !titleMatch && !hasChildrenMatch) {
-          return null;
-        }
-
         const icon = item.is_dir 
           ? <FolderOutlined style={{ color: colors.muted, fontSize: '16px' }} /> 
           : <FileTextOutlined style={{ color: colors.muted, fontSize: '16px' }} />;
@@ -912,7 +891,7 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
             <span style={{ display: 'inline-flex', alignItems: 'center', flexShrink: 0 }}>
               {icon}
             </span>
-            <Tag style={{ fontSize: '10px', padding: '0 4px', lineHeight: '16px', margin: 0, borderRadius: '3px', border: 'none', background: item.is_preset ? (isLight ? '#e0f2fe' : 'rgba(14, 165, 233, 0.15)') : (isLight ? '#f3e8ff' : 'rgba(168, 85, 247, 0.15)'), color: item.is_preset ? (isLight ? '#0284c7' : '#38bdf8') : (isLight ? '#7e22ce' : '#c084fc'), flexShrink: 0 }}>
+            <Tag style={{ fontSize: '10px', padding: '0 4px', lineHeight: '16px', margin: 0, borderRadius: '3px', border: 'none', background: item.is_preset ? colors.cardMuted : colors.accent, color: item.is_preset ? colors.muted : 'var(--ui-accent)', flexShrink: 0 }}>
               {item.is_preset ? t('badge_preset') : t('badge_custom')}
             </Tag>
             <span style={{ 
@@ -927,7 +906,7 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
               color: colors.foreground
             }} title={item.title}>
               {item.title}
-              {item.slug && (
+              {!isMobile && item.slug && (
                 <span style={{ fontSize: '11px', color: colors.muted, marginLeft: '6px', fontStyle: 'italic', fontWeight: 'normal' }}>
                   ({item.slug})
                 </span>
@@ -937,6 +916,7 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
               <span onClick={e => e.stopPropagation()} style={{ display: 'inline-flex', flexShrink: 0 }}>
                 <Switch
                   size="small"
+                  aria-label={item.title + ' · ' + t('public_visible')}
                   checked={!!item.is_active}
                   onChange={(checked) => { void handleToggleActive(item, checked); }}
                 />
@@ -949,6 +929,7 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
                     type="text"
                     size="small"
                     icon={<FileAddOutlined style={{ fontSize: '11px', color: colors.muted }} />}
+                    aria-label={item.title + ' · ' + t('new_subdoc')}
                     onClick={(e) => { e.stopPropagation(); openCreateModal(item.id, 0); }}
                     style={{ width: '20px', height: '20px', display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: '4px' }}
                   />
@@ -965,6 +946,7 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
                   type="text"
                   size="small"
                   icon={<DeleteOutlined style={{ fontSize: '11px', color: '#ef4444' }} />}
+                  aria-label={item.title + ' · ' + t('delete_btn')}
                   onClick={(e) => e.stopPropagation()}
                   style={{ width: '20px', height: '20px', display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: '4px' }}
                 />
@@ -978,8 +960,7 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
           title: titleNode,
           children: item.children ? renderTreeNodes(item.children) : [],
         };
-      })
-      .filter(item => item !== null);
+      });
   };
 
   const displayTreeData = useMemo(() => {
@@ -1039,7 +1020,9 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
       .sort((a, b) => a.label.localeCompare(b.label, 'zh'));
   }, [flatDocs]);
 
-  const formattedTreeData = renderTreeNodes(displayTreeData);
+  const outline = useMemo(() => docOutline(displayTreeData, searchQuery), [displayTreeData, searchQuery]);
+  const searching = Boolean(searchQuery.trim());
+  const formattedTreeData = renderTreeNodes(outline.tree);
 
   const systemClass = 'docs-api-system';
 
@@ -1091,7 +1074,7 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
         )}
       </div>
 
-      <div style={{ display: 'flex', gap: '8px', marginBottom: '10px' }}>
+      <div className="docs-outline-create" style={{ display: 'flex', gap: '8px', marginBottom: '10px' }}>
         <button
           style={{ ...styleSheet.buttonOutline, flex: 1 }}
           onClick={() => openCreateModal(null, 1)}
@@ -1110,16 +1093,20 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
         <SearchOutlined style={{ position: 'absolute', left: '10px', top: '11px', color: colors.muted, zIndex: 2 }} />
         <input
           className="shadcn-input"
+          type="search"
+          aria-label={t('search_placeholder')}
           style={{ ...styleSheet.input, paddingLeft: '30px' }}
           placeholder={t('search_placeholder')}
           value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
+          onChange={(e) => { setSearchExpanded(undefined); setSearchQuery(e.target.value); }}
         />
       </div>
 
       <div className="docs-sidebar-scroll" style={{ flex: 1, overflowY: 'auto' }}>
-        {formattedTreeData.length === 0 ? (
-          <Empty description={t('no_docs')} image={Empty.PRESENTED_IMAGE_SIMPLE} style={{ marginTop: '20px' }} />
+        {loading && !treeData.length ? (
+          <div role="status" style={{ textAlign: 'center', padding: '24px' }}><Spin size="small" /></div>
+        ) : formattedTreeData.length === 0 ? (
+          <Empty description={t(searching ? 'client_palette_no_results' : 'no_docs')} image={Empty.PRESENTED_IMAGE_SIMPLE} style={{ marginTop: '20px' }} />
         ) : (
           <Tree
             draggable
@@ -1134,8 +1121,8 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
             selectedKeys={selectedKey ? [String(selectedKey)] : []}
             onDrop={onDrop}
             treeData={formattedTreeData}
-            expandedKeys={expandedKeys}
-            onExpand={(keys) => setExpandedKeys(keys)}
+            expandedKeys={(searching ? searchExpanded : expandedKeys) ?? outline.open}
+            onExpand={searching ? setSearchExpanded : setExpandedKeys}
             style={{ background: 'transparent', color: colors.foreground }}
           />
         )}
@@ -1223,9 +1210,10 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
       )}
 
       <div style={styleSheet.body}>
-      {isMobile ? (
+      {isMobile && !mobileIndex ? (
         <Drawer
-          title={t('doc_outline')}
+          rootClassName="docs-api-system"
+          aria-label={t('doc_outline')}
           placement="left"
           open={mobileOutlineOpen}
           onClose={() => setMobileOutlineOpen(false)}
@@ -1238,13 +1226,13 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
           {outlinePanelContent}
         </Drawer>
       ) : (
-        <div style={styleSheet.sidebar}>
+        <nav style={styleSheet.sidebar} aria-label={t('doc_outline')}>
           {outlinePanelContent}
-        </div>
+        </nav>
       )}
 
       {/* 右侧主编辑工作区 */}
-      <div style={styleSheet.main}>
+      {!mobileIndex && <div style={styleSheet.main}>
         {detailLoading && !editingDoc ? (
           <div style={{ display: 'flex', flex: 1, alignItems: 'center', justifyContent: 'center', height: '100%' }}>
             <Spin tip={t('loading_doc')} />
@@ -1252,7 +1240,7 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
         ) : editingDoc ? (
           <div key={`doc-workspace-${editingDoc.id}`} style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
             {/* 工作区 Header */}
-            <div style={styleSheet.header}>
+            <div className="docs-edit-head" style={styleSheet.header}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
                 {isMobile && (
                   <button
@@ -1269,7 +1257,7 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
                 ) : (
                   <FileTextOutlined style={{ color: colors.muted, fontSize: '18px' }} />
                 )}
-                <Tag style={{ fontSize: '11px', lineHeight: '18px', margin: 0, borderRadius: '4px', border: 'none', background: editingDoc.is_preset ? (isLight ? '#e0f2fe' : 'rgba(14, 165, 233, 0.15)') : (isLight ? '#f3e8ff' : 'rgba(168, 85, 247, 0.15)'), color: editingDoc.is_preset ? (isLight ? '#0284c7' : '#38bdf8') : (isLight ? '#7e22ce' : '#c084fc'), flexShrink: 0 }}>
+                <Tag style={{ fontSize: '11px', lineHeight: '18px', margin: 0, borderRadius: '4px', border: 'none', background: editingDoc.is_preset ? colors.cardMuted : colors.accent, color: editingDoc.is_preset ? colors.muted : 'var(--ui-accent)', flexShrink: 0 }}>
                   {editingDoc.is_preset ? t('badge_preset') : t('badge_custom')}
                 </Tag>
                 <input
@@ -1310,14 +1298,16 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
               </div>
               <button 
                 style={styleSheet.buttonPrimary} 
+                disabled={publishing || translating}
+                aria-busy={publishing}
                 onClick={handleSave}
               >
-                <SaveOutlined /> {t('save_publish')}
+                {publishing ? <ReloadOutlined spin /> : <SaveOutlined />} {t('save_publish')}
               </button>
             </div>
 
             {/* 精简属性行 */}
-            <div style={styleSheet.metaRow}>
+            <div className="docs-edit-meta" style={styleSheet.metaRow}>
               {/* 文档分类（门户增强）：先选分类，再选该分类下的上级目录 */}
               {isSitePortalPro && (
                 <div style={styleSheet.metaItem}>
@@ -1430,15 +1420,17 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
               borderBottom: `1px solid ${colors.border}`,
               background: colors.card,
             }}>
-              <div style={{ display: 'flex', gap: '8px', overflowX: 'auto', maxWidth: '100%', flexWrap: isMobile ? 'nowrap' : 'wrap' }}>
-                {LANGUAGES.map(lang => {
-                  const isActive = activeLang === lang.key;
+              <div className="docs-languages">
+                {uiLanguages.map(lang => {
+                  const isActive = activeLang === lang;
                   return (
                     <button
-                      key={lang.key}
-                      onClick={() => setActiveLang(lang.key as any)}
+                      key={lang}
+                      aria-pressed={isActive}
+                      onClick={() => setActiveLang(lang)}
                       style={{
                         padding: '6px 12px',
+                        whiteSpace: 'nowrap',
                         borderRadius: '4px',
                         fontSize: '13px',
                         fontWeight: 500,
@@ -1449,33 +1441,30 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
                         transition: 'all 0.2s',
                       }}
                     >
-                      {lang.label}
+                      {lang === 'zh' ? t('lang_zh_default') : LANG_NAME_MAP[lang]}
                     </button>
                   );
                 })}
               </div>
 
-              {activeLang === 'zh' && (
-                <button
-                  style={{
-                    ...styleSheet.buttonOutline,
-                    height: '28px',
-                    borderColor: '#10b981',
-                    color: '#10b981',
-                    fontSize: '12px',
-                  }}
-                  onClick={handleAiTranslateAll}
-                  disabled={translating}
-                >
+              {translating ? (
+                <div className="docs-translation-status">
+                  <span role="status">{t('translate_loading')} {translatedCount} / {translationLanguages.length}</span>
+                  <Button onClick={() => translation.current?.abort()}>{t('cancel_btn')}</Button>
+                </div>
+              ) : activeLang === 'zh' && (
+                <Button disabled={publishing} onClick={handleAiTranslateAll}>
                   {t('ai_translate_btn')}
-                </button>
+                </Button>
               )}
+              {translationFailed && <span role="alert" className="docs-translation-error">{t('translate_error')}</span>}
             </div>
 
             {/* 编辑与预览面板 (集成 md-editor-rt) */}
             {editingDoc.is_dir === 0 ? (
               <div style={styleSheet.editorWrapper}>
                 <MdEditor
+                  language={resolveContentLang(i18n.language).startsWith('zh') ? 'zh-CN' : 'en-US'}
                   key={`doc-editor-${editingDoc.id}-${activeLang}-${editorMountKey}`}
                   ref={editorRef}
                   modelValue={activeLang === 'zh' ? editingDoc.content : (editingDoc.translations?.[activeLang]?.content || '')}
@@ -1536,11 +1525,12 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
                   ]}
                   style={{ height: '100%', border: 'none', background: 'transparent' }}
                   placeholder={t('editor_placeholder')}
-                  onUploadImg={handleUploadImg}
+                  noUploadImg={!canUploadImage}
+                  onUploadImg={canUploadImage ? handleUploadImg : undefined}
                 />
               </div>
             ) : (
-              <div style={{ flex: 1, display: 'flex', flexDirection: 'column', background: colors.background, padding: '40px', overflowY: 'auto' }}>
+              <div style={{ flex: 1, display: 'flex', flexDirection: 'column', background: colors.background, padding: isMobile ? '16px' : '40px', overflowY: 'auto' }}>
                 <div style={{ maxWidth: '600px', margin: '0 auto', width: '100%' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '24px', borderBottom: `1px solid ${colors.border}`, paddingBottom: '16px' }}>
                     <FolderOutlined style={{ fontSize: '32px', color: colors.muted }} />
@@ -1594,7 +1584,7 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
                       </span>
                     </div>
 
-                    <div style={{ display: 'flex', gap: '16px', marginTop: '12px' }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '16px', marginTop: '12px' }}>
                       <div style={{ flex: 1 }}>
                         <label style={{ ...styleSheet.label, display: 'block', marginBottom: '8px' }}>{t('sort_order')}</label>
                         <InputNumber
@@ -1626,39 +1616,32 @@ const DocsManager: React.FC<DocsManagerProps> = ({ apiPrefix = '/plugins/docs-ap
                     </div>
 
                     {/* 提示信息 */}
-                    <div style={{ marginTop: '24px', padding: '16px', borderRadius: '8px', background: colors.cardMuted, border: `1px solid ${colors.border}` }}>
+                    {isMobile ? (
+                      <Button icon={<FileAddOutlined />} onClick={() => openCreateModal(editingDoc.id, 0)}>{t('new_subdoc')}</Button>
+                    ) : <div style={{ marginTop: '24px', padding: '16px', borderRadius: '8px', background: colors.cardMuted, border: `1px solid ${colors.border}` }}>
                       <h4 style={{ fontSize: '13px', fontWeight: 600, color: colors.foreground, margin: '0 0 6px 0' }}>{t('tips_title')}</h4>
                       <p style={{ fontSize: '12px', color: colors.muted, margin: 0, lineHeight: 1.6 }}>
                         {t('tips_desc')}
                       </p>
-                    </div>
+                    </div>}
                   </div>
                 </div>
               </div>
             )}
           </div>
         ) : (
-          <div style={{ display: 'flex', flex: 1, alignItems: 'center', justifyContent: 'center', height: '100%', minHeight: isMobile ? '320px' : undefined, padding: isMobile ? '24px 16px' : '40px' }}>
+          <div style={{ display: 'flex', flex: 1, alignItems: 'center', justifyContent: 'center', height: '100%', padding: '40px' }}>
             <Empty
               description={
                 <div style={{ color: colors.muted }}>
                   <h3 style={{ fontSize: '16px', fontWeight: 600, color: colors.foreground, margin: 0 }}>{t('system_title')}</h3>
                   <p style={{ fontSize: '13px', margin: '8px 0 0 0' }}>{t('system_desc')}</p>
-                  {isMobile && (
-                    <Button
-                      icon={<MenuOutlined />}
-                      onClick={() => setMobileOutlineOpen(true)}
-                      style={{ marginTop: 14 }}
-                    >
-                      {t('doc_outline')}
-                    </Button>
-                  )}
                 </div>
               }
             />
           </div>
         )}
-      </div>
+      </div>}
       </div>
 
       {/* 模态框：新建分类/文档 */}

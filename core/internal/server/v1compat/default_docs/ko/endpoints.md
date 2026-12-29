@@ -13,6 +13,8 @@
 | 비동기 비디오 작업 상태 조회 | `/v1/video/generations/{task_id}` | `GET` | OpenAI 호환 |
 | 비동기 비디오 작업 취소 | `/v1/video/generations/{task_id}` | `DELETE` | OpenAI 호환 |
 | 텍스트 음성 합성 (Text-to-Speech) | `/v1/audio/speech` | `POST` | OpenAI 호환 |
+| 음성 받아쓰기 (`multipart/form-data`, `file` + `model`) | `/v1/audio/transcriptions` | `POST` | OpenAI 호환 |
+| 음성을 영어로 번역 (`multipart/form-data`, `file` + `model`) | `/v1/audio/translations` | `POST` | OpenAI 호환 |
 | 토큰 사용 가능 한도 조회 | `/v1/balance` | `GET` | 계정 정보 |
 | 계정 총 잔액 조회 | `/v1/user/balance` | `GET` | 계정 정보 |
 | 사용 가능한 모델 목록 | `/v1/models` | `GET` | 계정 정보 |

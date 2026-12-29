@@ -4,167 +4,119 @@ import type { User } from '../types';
 export type { User } from '../types';
 
 const AUTH_STORAGE_KEY = 'laiai_auth';
-const SESSION_TAB_KEY = 'laiai_session_tab_id';
 const SESSION_ONLY_KEY = 'laiai_session_only';
+export const noticeSessionKey = (account: string) => 'laiai_console_notices:' + account;
+type Snapshot = { user: User | null; token: string | null };
+const empty: Snapshot = { user: null, token: null };
 
-function isSessionOnlyTab(): boolean {
+// Resolve each token with the user from the same store. A different tab may
+// change the remembered organization while this tab still has a form open.
+function readSnapshot(storage: Storage): Snapshot | null {
+  const raw = storage.getItem(AUTH_STORAGE_KEY);
+  if (raw !== null) {
+    const snapshot = JSON.parse(raw);
+    if (typeof snapshot?.token !== 'string' || !snapshot.token) return empty;
+    return { token: snapshot.token, user: snapshot.user ?? null };
+  }
+  const token = storage.getItem('token');
+  if (!token) return null;
+  const user = storage.getItem('user');
+  return { token, user: user ? JSON.parse(user) : null };
+}
+
+function tabMode() {
+  try { return sessionStorage.getItem(SESSION_ONLY_KEY); } catch { return null; }
+}
+
+export function getAuthFromStorage(): Snapshot {
   try {
-    return sessionStorage.getItem(SESSION_ONLY_KEY) === '1';
+    const own = readSnapshot(sessionStorage);
+    if (own) return own;
+    if (tabMode()) return empty;
+    return readSnapshot(localStorage) ?? empty;
   } catch {
-    return false;
+    // An unavailable or corrupt tab cannot safely inherit another identity.
+    return empty;
   }
 }
 
-function ensureTabId(): string {
+function writeSnapshot(storage: Storage, snapshot: Snapshot, direct: boolean) {
+  const { token, user } = snapshot;
+  if (token) storage.setItem(AUTH_STORAGE_KEY, JSON.stringify(snapshot));
+  else storage.removeItem(AUTH_STORAGE_KEY);
+  if (direct && token) storage.setItem('token', token);
+  else storage.removeItem('token');
+  if (direct && user) storage.setItem('user', JSON.stringify(user));
+  else storage.removeItem('user');
+}
+
+function saveTab(snapshot: Snapshot, sessionOnly: boolean) {
   try {
-    let id = sessionStorage.getItem(SESSION_TAB_KEY);
-    if (!id) {
-      id = `tab_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      sessionStorage.setItem(SESSION_TAB_KEY, id);
-    }
-    return id;
+    if (!snapshot.token) sessionStorage.setItem(SESSION_ONLY_KEY, 'signed-out');
+    else if (sessionOnly) sessionStorage.setItem(SESSION_ONLY_KEY, '1');
+    else sessionStorage.removeItem(SESSION_ONLY_KEY);
+    writeSnapshot(sessionStorage, snapshot, sessionOnly);
   } catch {
-    return 'default';
+    // Private WebViews can run entirely in memory.
   }
 }
 
-export function getAuthFromStorage(): { user: User | null; token: string | null } {
+function saveShared(snapshot: Snapshot, previous?: string | null) {
   try {
-    const directToken = sessionStorage.getItem('token') || localStorage.getItem('token');
-    const directUserRaw = sessionStorage.getItem('user') || localStorage.getItem('user');
-    const raw = sessionStorage.getItem(AUTH_STORAGE_KEY) || localStorage.getItem(AUTH_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as { user?: User | null; token?: string | null };
-      const tok = parsed.token ?? directToken ?? null;
-      const usr = parsed.user ?? (directUserRaw ? (JSON.parse(directUserRaw) as User) : null);
-      if (tok) return { user: usr, token: tok };
-    }
-    if (directToken) {
-      return {
-        user: directUserRaw ? (JSON.parse(directUserRaw) as User) : null,
-        token: directToken,
-      };
-    }
-    return { user: null, token: null };
+    if (previous !== undefined && readSnapshot(localStorage)?.token !== previous) return;
+    writeSnapshot(localStorage, snapshot, true);
   } catch {
-    return { user: null, token: null };
+    // The current tab remains authoritative if persistence is unavailable.
   }
 }
 
-function saveAuthToStorage(user: User | null, token: string | null) {
-  try {
-    ensureTabId();
-    const sessionOnly = isSessionOnlyTab();
-    if (!token) {
-      sessionStorage.removeItem(AUTH_STORAGE_KEY);
-      sessionStorage.removeItem('token');
-      sessionStorage.removeItem('user');
-      sessionStorage.removeItem(SESSION_ONLY_KEY);
-      if (!sessionOnly) {
-        localStorage.removeItem(AUTH_STORAGE_KEY);
-        localStorage.removeItem('token');
-        localStorage.removeItem('user');
-      }
-      return;
-    }
-    sessionStorage.removeItem(SESSION_ONLY_KEY);
-    const payload = JSON.stringify({ user, token });
-    sessionStorage.setItem(AUTH_STORAGE_KEY, payload);
-    localStorage.setItem(AUTH_STORAGE_KEY, payload);
-    localStorage.setItem('token', token);
-    if (user) {
-      localStorage.setItem('user', JSON.stringify(user));
-    } else {
-      localStorage.removeItem('user');
-    }
-  } catch {
-    // ignore storage quota errors
-  }
-}
-
-interface AuthState {
-  user: User | null;
-  token: string | null;
+interface AuthState extends Snapshot {
   isLoggedIn: boolean;
-  setUser: (user: User | null, useSession?: boolean) => void;
-  setToken: (token: string | null, useSession?: boolean) => void;
+  setUser: (user: User | null) => void;
   setAuth: (user: User | null, token: string | null, useSession?: boolean) => void;
   logout: () => void;
 }
 
+let sessionOnly = tabMode() === '1';
 const initial = getAuthFromStorage();
+if (initial.token) saveTab(initial, sessionOnly);
 
 export const useAuthStore = create<AuthState>((set, get) => ({
-  user: initial.user,
-  token: initial.token,
+  ...initial,
   isLoggedIn: Boolean(initial.token),
-  setUser: (user, useSession = false) => {
-    const token = get().token;
-    const sessionOnly = useSession || isSessionOnlyTab();
-    if (sessionOnly) {
-      if (user) {
-        sessionStorage.setItem('user', JSON.stringify(user));
-      } else {
-        sessionStorage.removeItem('user');
-      }
-      if (token) {
-        sessionStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ user, token }));
-      }
-    } else {
-      saveAuthToStorage(user, token);
+  setUser: (user) => {
+    const { token, user: current } = get();
+    if (!token) return;
+    if (user && current) {
+      if (String(current.id) !== String(user.id)) return;
+      if (current.org_id != null && user.org_id != null && current.org_id !== user.org_id) return;
+      if (current.org_id != null && user.org_id == null) user = { ...user, org_id: current.org_id };
     }
+    saveTab({ user, token }, sessionOnly);
+    if (!sessionOnly) saveShared({ user, token }, token);
     set({ user });
   },
-  setToken: (token, useSession = false) => {
-    const user = get().user;
-    const sessionOnly = useSession || isSessionOnlyTab();
-    if (sessionOnly) {
-      if (token) {
-        sessionStorage.setItem('token', token);
-        sessionStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ user, token }));
-      } else {
-        sessionStorage.removeItem('token');
-        sessionStorage.removeItem(AUTH_STORAGE_KEY);
-      }
-    } else {
-      saveAuthToStorage(user, token);
-    }
-    set({ token, isLoggedIn: Boolean(token) });
-  },
-  setAuth: (user, token, useSession = false) => {
-    const sessionOnly = useSession || isSessionOnlyTab();
-    if (sessionOnly) {
-      if (token) {
-        sessionStorage.setItem(SESSION_ONLY_KEY, '1');
-        sessionStorage.setItem('token', token);
-        if (user) {
-          sessionStorage.setItem('user', JSON.stringify(user));
-        } else {
-          sessionStorage.removeItem('user');
-        }
-        sessionStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ user, token }));
-      } else {
-        sessionStorage.removeItem('token');
-        sessionStorage.removeItem('user');
-        sessionStorage.removeItem(AUTH_STORAGE_KEY);
-        sessionStorage.removeItem(SESSION_ONLY_KEY);
-      }
-    } else {
-      saveAuthToStorage(user, token);
-    }
-    set({ user, token, isLoggedIn: Boolean(token) });
+  setAuth: (user, token, useSession = sessionOnly) => {
+    if (!token) return get().logout();
+    sessionOnly = useSession;
+    saveTab({ user, token }, sessionOnly);
+    if (!sessionOnly) saveShared({ user, token });
+    set({ user, token, isLoggedIn: true });
   },
   logout: () => {
-    if (isSessionOnlyTab()) {
-      sessionStorage.removeItem('token');
-      sessionStorage.removeItem('user');
-      sessionStorage.removeItem(AUTH_STORAGE_KEY);
-      sessionStorage.removeItem(SESSION_ONLY_KEY);
-    } else {
-      saveAuthToStorage(null, null);
+    const account = get().user?.id;
+    if (account) {
+      try { sessionStorage.removeItem(noticeSessionKey(String(account))); } catch { /* tab storage may be unavailable */ }
     }
-    set({ user: null, token: null, isLoggedIn: false });
+    saveTab(empty, false);
+    if (!sessionOnly) saveShared(empty, get().token);
+    sessionOnly = false;
+    set({ ...empty, isLoggedIn: false });
   },
 }));
+
+export function currentRequestToken() {
+  return useAuthStore.getState().token;
+}
 
 export default useAuthStore;

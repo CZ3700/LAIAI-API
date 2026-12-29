@@ -1,0 +1,89 @@
+/* These printable documents also open independently of the application. */
+:root {
+  --paper: #f8f7f2;
+  --ink: #20221d;
+  --muted: #6d7164;
+  --rule: #cecec2;
+  --accent: #a34c30;
+  --serif: 'Times New Roman', 'Songti SC', 'Noto Serif CJK SC', STSong, SimSun, serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --paper: #181916; --ink: #f3f1e8; --muted: #b0b2a6; --rule: #4c4e44; --accent: #eba785; }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 16px/1.9 -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+header, footer {
+  width: min(1360px, 83%);
+  margin-inline: auto;
+  display: flex;
+  gap: 20px;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 14px;
+}
+header { min-height: 72px; border-bottom: 1px solid var(--rule); }
+header > a { font: italic 700 27px var(--serif); letter-spacing: -.048em; }
+nav { margin-left: auto; display: flex; gap: clamp(14px,2.35vw,42px); }
+header select {
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  font: inherit;
+  padding: 5px 9px;
+  cursor: pointer;
+}
+.legal-language {
+  width: min(92%, 760px);
+  margin: clamp(38px,7vw,96px) auto 20px;
+  color: var(--muted);
+  font-size: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 16px;
+}
+a { color: var(--accent); text-underline-offset: 4px; }
+header a { text-decoration: none; color: var(--ink); padding: 7px 0; }
+a:hover { color: var(--accent); text-decoration: underline; }
+footer { justify-content: center; border-top: 1px solid var(--rule); padding: 24px 0 32px; }
+.container { width: min(92%, 760px); margin: 0 auto 80px; }
+.page-title { font: 500 clamp(32px, 4.2vw, 56px)/1.18 var(--serif); letter-spacing: -.035em; text-wrap: balance; margin: 0 0 .8em; }
+.ql-editor :is(h1,h2,h3,h4) { font: 500 1.6em/1.45 var(--serif); margin: 1.8em 0 .7em; border-top: 1px solid var(--rule); padding-top: 1em; break-after: avoid; }
+.ql-editor :is(p,ol,ul) { margin: .7em 0; }
+.ql-editor :is(ol,ul) { padding-left: 1.6em; }
+li { margin-bottom: .45em; }
+li::marker { color: var(--accent); }
+strong { font-weight: 600; }
+blockquote { padding-left: 1.2em; margin: 1em 0; border-left: 2px solid var(--accent); }
+table { width: 100%; border-collapse: collapse; }
+th,td { text-align: left; padding: .7em; border: 1px solid var(--rule); }
+pre, code { font: .9em/1.6 ui-monospace, monospace; overflow: auto; }
+.ql-align-center { text-align: center; }
+.ql-align-right { text-align: right; }
+.ql-align-justify { text-align: justify; }
+.ql-size-small { font-size: .8em; }
+.ql-size-large { font-size: 1.15em; }
+.ql-size-huge { font-size: 1.5em; }
+@media (max-width: 940px) {
+  header, footer, .container, .legal-language { width: calc(100% - 40px); }
+  header { flex-wrap: wrap; gap: 3px; padding-block: 8px; }
+  nav { order: 1; min-width: 0; width: 100%; font-size: 13px; gap: 0 16px; flex-wrap: wrap; }
+  nav a { flex-shrink: 0; }
+  .ql-editor :is(h1,h2,h3,h4) { font-size: 1.3em; }
+}
+@media (max-width: 510px) {
+  header:not(:lang(zh)) nav { display: grid; grid-template-columns: repeat(2, 1fr); }
+}
+@media print {
+  header, footer, .legal-language { display: none; }
+  body { color: black; background: white; font-size: 11pt; }
+  .container { width: 100%; margin: 0; }
+}

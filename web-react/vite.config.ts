@@ -123,8 +123,12 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('/locales/') && id.endsWith('.json')) {
-            return 'locales';
+          // Keep each language's app and plugin dictionaries together without
+          // pulling the on-demand languages into the initial page load.
+          const locale = id.match(/\/locales\/([^/]+)\.json$/);
+          if (locale) {
+            const consoleOnly = id.includes('/src/pages/') && !id.includes('/src/pages/Plugins/');
+            return (consoleOnly ? 'console-locales-' : 'locales-') + locale[1];
           }
         },
       },

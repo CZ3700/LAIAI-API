@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -11,7 +11,6 @@ import {
   Select,
   Space,
   Table,
-  Tabs,
   Tag,
   Typography,
   message,
@@ -26,6 +25,10 @@ import {
 } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import request from '../../utils/request';
+import { QueryGuard } from '../../utils/queryGuard';
+import { useAdminFormLanguage } from './useAdminFormLanguage';
+import { normalizeAssetConfig, savedAssetConfig, type AssetConfigFields, type AssetNamespace } from './adminAssets';
+import AdminSectionTabs from './AdminSectionTabs';
 import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
 
 const { Title, Text } = Typography;
@@ -79,8 +82,20 @@ const VolcAssetPage: React.FC = () => {
   const [assets, setAssets] = useState<PluginAssetRow[]>([]);
   const [sourceFilter, setSourceFilter] = useState('');
 
-  const [assetNS, setAssetNS] = useState<'asset_manager' | 'asset_manager_intl'>('asset_manager');
-  const [cfgForm] = Form.useForm();
+  const [assetNS, setAssetNS] = useState<AssetNamespace>('asset_manager');
+  const [cfgForm] = Form.useForm<AssetConfigFields>();
+  const [cfgStatus, setCfgStatus] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [hasSecret, setHasSecret] = useState(false);
+  const [cfgDirty, setCfgDirty] = useState(false);
+  const [savingConfig, setSavingConfig] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [querying, setQuerying] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [modal, modalContext] = Modal.useModal();
+  const configQuery = useRef(new QueryGuard());
+  const listQuery = useRef(new QueryGuard());
+  const [generating, setGenerating] = useState<number | null>(null);
+  const [moderationOpen, setModerationOpen] = useState(false);
   const [uarForm] = Form.useForm();
   const [uarModalOpen, setUarModalOpen] = useState(false);
   const sourceTypeWatch = Form.useWatch('source_type', uarForm);
@@ -88,68 +103,180 @@ const VolcAssetPage: React.FC = () => {
   const [modForm] = Form.useForm();
   const [modResult, setModResult] = useState<string>('');
 
+  useAdminFormLanguage(cfgForm, cfgStatus === 'ready');
+  useAdminFormLanguage(uarForm, uarModalOpen);
+  useAdminFormLanguage(modForm, moderationOpen);
+
+  // Filtering assets and refreshing bindings must not overwrite credential edits.
+  const loadConfig = useCallback(async () => {
+    const signal = configQuery.current.begin();
+    setCfgStatus('loading');
+    setHasSecret(false);
+    cfgForm.resetFields();
+    try {
+      const data = await request.get('/assets/admin/config', { params: { ns: assetNS }, signal });
+      if (signal.aborted) return;
+      const loaded = normalizeAssetConfig(assetNS, data);
+      if (!loaded) {
+        setCfgStatus('failed');
+        return;
+      }
+      cfgForm.setFieldsValue(loaded.fields);
+      setHasSecret(loaded.hasSecret);
+      setCfgDirty(false);
+      setCfgStatus('ready');
+    } catch {
+      if (!signal.aborted) setCfgStatus('failed');
+    }
+  }, [assetNS, cfgForm]);
+
+  useEffect(() => {
+    const query = configQuery.current;
+    void loadConfig();
+    return () => query.dispose();
+  }, [loadConfig]);
+
+  const changeNamespace = (next: AssetNamespace) => {
+    if (next === assetNS || savingConfig) return;
+    const select = () => {
+      setCfgDirty(false);
+      setCfgStatus('loading');
+      setAssetNS(next);
+    };
+    if (cfgDirty) {
+      modal.confirm({ title: t('ui_admin.runtime_reset_namespace'), onOk: select });
+    } else {
+      select();
+    }
+  };
+
+  const handleSaveAssetConfig = async (values: AssetConfigFields) => {
+    if (savingConfig || cfgStatus !== 'ready') return;
+    setSavingConfig(true);
+    try {
+      const result = await request.put<unknown, { ok: boolean; ns: string }>('/assets/admin/config', { ns: assetNS, ...values });
+      const data = await request.get('/assets/admin/config', { params: { ns: assetNS } });
+      const loaded = normalizeAssetConfig(assetNS, data);
+      if (!loaded || !savedAssetConfig(assetNS, result, values, loaded)) {
+        message.error(t('ui_admin.settings_unconfirmed'));
+        return;
+      }
+      cfgForm.setFieldsValue(loaded.fields);
+      setCfgDirty(false);
+      setHasSecret(loaded.hasSecret);
+      // ns is an i18next option. Pass the server's namespace as interpolation data.
+      message.success(t('volc_assets.config_saved', { replace: { ns: assetNS } }));
+    } catch {
+      // Keep the draft on request failure. The interceptor explains the error.
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
   const loadAll = async () => {
+    const signal = listQuery.current.begin();
     setLoading(true);
     try {
-      const [uarRes, cfgRes, assetsRes, chCfgRes]: any[] = await Promise.all([
-        request.get('/plugins/upstream_asset_relay/bindings'),
-        request.get('/assets/admin/config', { params: { ns: assetNS } }),
-        request.get('/assets/admin/list', { params: sourceFilter ? { source: sourceFilter } : undefined }),
-        request.get('/channel-configs'),
+      const [uarRes, assetsRes, chCfgRes]: any[] = await Promise.all([
+        request.get('/plugins/upstream_asset_relay/bindings', { signal }),
+        request.get('/assets/admin/list', { signal, params: sourceFilter ? { source: sourceFilter } : undefined }),
+        request.get('/channel-configs', { signal }),
       ]);
-      setUarBindings(Array.isArray(uarRes?.data) ? uarRes.data : []);
-      cfgForm.setFieldsValue({
-        volc_access_key: cfgRes?.volc_access_key || '',
-        volc_secret_key: '',
-        volc_project_name: cfgRes?.volc_project_name || 'default',
-        volc_region: cfgRes?.volc_region || (assetNS === 'asset_manager_intl' ? 'ap-southeast-1' : 'cn-beijing'),
-        volc_group_id: cfgRes?.volc_group_id || '',
-      });
-      setAssets(Array.isArray(assetsRes?.data) ? assetsRes.data : []);
+      if (signal.aborted) return;
+      if ((uarRes?.data !== null && !Array.isArray(uarRes?.data)) || !Array.isArray(assetsRes?.data)) {
+        setFailed(true);
+        return;
+      }
+      setFailed(false);
+      setUarBindings(uarRes.data ?? []);
+      setAssets(assetsRes.data);
       const chRows = Array.isArray(chCfgRes) ? chCfgRes : Array.isArray(chCfgRes?.data) ? chCfgRes.data : [];
       setChannelConfigs(chRows);
     } catch {
-      // handled by interceptor
+      if (!signal.aborted) setFailed(true);
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   };
 
   useEffect(() => {
+    const query = listQuery.current;
     void loadAll();
-  }, [assetNS, sourceFilter]);
+    return () => query.dispose();
+  }, [sourceFilter]);
 
-  const handleSaveAssetConfig = async () => {
-    const values = await cfgForm.validateFields();
-    await request.put('/assets/admin/config', { ns: assetNS, ...values });
-    message.success(t('volc_assets.config_saved', { ns: assetNS, defaultValue: `素材管理凭证 (${assetNS}) 已保存` }));
-    await loadAll();
-  };
-
-  const handleCreateUarBinding = async () => {
-    const values = await uarForm.validateFields();
-    await request.post('/plugins/upstream_asset_relay/bindings', values);
-    message.success(t('volc_assets.binding_created', '上游视频转素材绑定已创建'));
-    setUarModalOpen(false);
-    uarForm.resetFields();
-    await loadAll();
+  const handleCreateUarBinding = async (values: Record<string, unknown>) => {
+    if (creating) return;
+    setCreating(true);
+    try {
+      const res = await request.post<unknown, { data?: { id: number } }>('/plugins/upstream_asset_relay/bindings', values);
+      if (!res?.data?.id) {
+        message.error(t('ui_admin.runtime_unconfirmed'));
+        return;
+      }
+      message.success(t('volc_assets.binding_created'));
+      setUarModalOpen(false);
+      await loadAll();
+    } catch {
+      // Preserve the form on failure. The interceptor displays HTTP errors.
+    } finally {
+      setCreating(false);
+    }
   };
 
   const handleGenerateRule = async (id: number) => {
-    const res: any = await request.post(`/plugins/upstream_asset_relay/bindings/${id}/generate-rule`);
-    message.success(t('volc_assets.rule_generated', { id: res?.data?.id ?? '', eid: res?.data?.eid ?? '', defaultValue: `已生成转发规则 #${res?.data?.id ?? ''} (${res?.data?.eid ?? ''})` }));
-    await loadAll();
+    if (generating !== null) return;
+    setGenerating(id);
+    try {
+      const res = await request.post<unknown, { data?: { id: number; eid: string } }>(
+        `/plugins/upstream_asset_relay/bindings/${id}/generate-rule`,
+      );
+      if (!res?.data?.id) {
+        message.error(t('ui_admin.runtime_unconfirmed'));
+        return;
+      }
+      message.success(t('volc_assets.rule_generated', { id: res.data.id, eid: res.data.eid || '—' }));
+      await loadAll();
+    } catch {
+      // The request interceptor displays the failure.
+    } finally {
+      setGenerating(null);
+    }
   };
 
-  const handleQueryModeration = async () => {
-    const values = await modForm.validateFields();
-    const res: any = await request.post('/assets/admin/moderation-result', values);
-    setModResult(JSON.stringify(res, null, 2));
+  const remove = async (id: number, kind: 'binding' | 'asset') => {
+    const path = kind === 'binding' ? '/plugins/upstream_asset_relay/bindings/' : '/assets/admin/';
+    try {
+      const res = await request.delete<unknown, { deleted?: number }>(path + id);
+      if (res?.deleted !== id) {
+        message.error(t('ui_admin.finance_delete_unknown'));
+        return;
+      }
+      message.success(t(kind === 'binding' ? 'volc_assets.binding_deleted' : 'common.success'));
+      await loadAll();
+    } catch {
+      // The request interceptor displays the failure.
+    }
+  };
+
+  const handleQueryModeration = async (values: Record<string, unknown>) => {
+    if (querying) return;
+    setQuerying(true);
+    setModResult('');
+    try {
+      const res = await request.post('/assets/admin/moderation-result', values);
+      setModResult(JSON.stringify(res, null, 2));
+    } catch {
+      // The request interceptor displays the failure.
+    } finally {
+      setQuerying(false);
+    }
   };
 
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+    <Space className="admin-localized admin-assets" direction="vertical" size={16} style={{ width: '100%' }}>
       <Card>
+        {modalContext}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
           <div>
             <Title level={4} style={{ margin: 0 }}>
@@ -159,14 +286,18 @@ const VolcAssetPage: React.FC = () => {
               {t('volc_assets.page_desc', '支持 asset_convert（主账号 AK/SK）与 upstream_asset_relay（渠道 Bearer 代理 + /v1/plugin/{rid}/assets）自动将请求媒体 URL 转为 asset://')}
             </Text>
           </div>
-          <Button icon={<ReloadOutlined />} onClick={() => void loadAll()} loading={loading}>
+          <Button icon={<ReloadOutlined />} onClick={() => {
+            void loadAll();
+            if (!cfgDirty && !savingConfig) void loadConfig();
+          }} loading={loading}>
             {t('common.refresh', '刷新')}
           </Button>
         </div>
       </Card>
 
       <Card>
-        <Tabs
+        {failed && <Alert type="error" showIcon title={t('ui_admin.runtime_data_error')} />}
+        <AdminSectionTabs label={t('volc_assets.page_title')} onChange={key => setModerationOpen(key === 'moderation')}
           items={[
             {
               key: 'uar_bindings',
@@ -213,19 +344,16 @@ const VolcAssetPage: React.FC = () => {
                               type="primary"
                               ghost
                               icon={<ThunderboltOutlined />}
+                              loading={generating === row.id} disabled={generating !== null}
                               onClick={() => void handleGenerateRule(row.id)}
                             >
                               {t('volc_assets.btn_generate_rule', '生成规则')}
                             </Button>
                             <Popconfirm
                               title={t('volc_assets.confirm_delete_binding', '确认删除该上游绑定?')}
-                              onConfirm={async () => {
-                                await request.delete(`/plugins/upstream_asset_relay/bindings/${row.id}`);
-                                message.success(t('volc_assets.binding_deleted', '已删除绑定'));
-                                await loadAll();
-                              }}
+                              onConfirm={() => remove(row.id, 'binding')}
                             >
-                              <Button size="small" danger icon={<DeleteOutlined />} />
+                              <Button aria-label={t('common.delete')} size="small" danger icon={<DeleteOutlined />} />
                             </Popconfirm>
                           </CardActions>
                         </MobileCard>
@@ -273,19 +401,16 @@ const VolcAssetPage: React.FC = () => {
                                 type="primary"
                                 ghost
                                 icon={<ThunderboltOutlined />}
+                                loading={generating === row.id} disabled={generating !== null}
                                 onClick={() => void handleGenerateRule(row.id)}
                               >
                                 {t('volc_assets.btn_generate_rule', '生成规则')}
                               </Button>
                               <Popconfirm
                                 title={t('volc_assets.confirm_delete_binding', '确认删除该上游绑定?')}
-                                onConfirm={async () => {
-                                  await request.delete(`/plugins/upstream_asset_relay/bindings/${row.id}`);
-                                  message.success(t('volc_assets.binding_deleted', '已删除绑定'));
-                                  await loadAll();
-                                }}
+                                onConfirm={() => remove(row.id, 'binding')}
                               >
-                                <Button size="small" danger icon={<DeleteOutlined />} />
+                                <Button aria-label={t('common.delete')} size="small" danger icon={<DeleteOutlined />} />
                               </Popconfirm>
                             </Space>
                           ),
@@ -298,6 +423,7 @@ const VolcAssetPage: React.FC = () => {
             },
             {
               key: 'asset_config',
+              forceRender: true,
               label: t('volc_assets.tab_config', '系统素材审核凭证'),
               children: (
                 <Space direction="vertical" size={16} style={{ width: '100%', maxWidth: 640 }}>
@@ -310,20 +436,29 @@ const VolcAssetPage: React.FC = () => {
                     <Text strong>{t('volc_assets.namespace_label', '命名空间：')}</Text>
                     <Select
                       value={assetNS}
-                      onChange={(v) => setAssetNS(v)}
-                      style={{ width: isMobile ? '100%' : 260, minWidth: isMobile ? 220 : 260 }}
+                      aria-label={t('volc_assets.namespace_label')}
+                      onChange={changeNamespace}
+                      disabled={savingConfig}
+                      style={{ width: 260, maxWidth: '100%' }}
                       options={[
                         { value: 'asset_manager', label: t('volc_assets.ns_cn', '国内版 (asset_manager)') },
                         { value: 'asset_manager_intl', label: t('volc_assets.ns_intl', '国际版 (asset_manager_intl)') },
                       ]}
                     />
                   </Space>
-                  <Form form={cfgForm} layout="vertical">
-                    <Form.Item name="volc_access_key" label="AccessKey ID" rules={[{ required: true }]}>
+                  {cfgStatus === 'failed' && (
+                    <Alert type="error" title={t('ui_admin.settings_load_failed')}
+                      action={<Button onClick={() => void loadConfig()}>{t('common.refresh')}</Button>} />
+                  )}
+                  <Form form={cfgForm} layout="vertical" onFinish={handleSaveAssetConfig}
+                    autoComplete="off" onValuesChange={() => setCfgDirty(true)}
+                    disabled={cfgStatus !== 'ready' || savingConfig}>
+                    <Form.Item name="volc_access_key" label="AccessKey ID" rules={[{ required: true, whitespace: true }]}>
                       <Input />
                     </Form.Item>
-                    <Form.Item name="volc_secret_key" label={t('volc_assets.field_secret_key', 'SecretAccessKey（留空保持不变）')}>
-                      <Input.Password placeholder={t('volc_assets.ph_secret_key', '新建时必填，更新时留空保留原密钥')} />
+                    <Form.Item name="volc_secret_key" label={hasSecret ? t('volc_assets.field_secret_key') : 'SecretAccessKey'}
+                      rules={[{ required: !hasSecret, whitespace: true, message: t('ui_admin.runtime_secret_required') }]}>
+                      <Input.Password autoComplete="new-password" placeholder={t('volc_assets.ph_secret_key', '新建时必填，更新时留空保留原密钥')} />
                     </Form.Item>
                     <Form.Item name="volc_project_name" label={t('volc_assets.field_project_name', '方舟 ProjectName')}>
                       <Input placeholder="default" />
@@ -334,7 +469,7 @@ const VolcAssetPage: React.FC = () => {
                     <Form.Item name="volc_group_id" label={t('volc_assets.field_group_id', '默认素材组 GroupId（留空自动 CreateAssetGroup）')}>
                       <Input />
                     </Form.Item>
-                    <Button type="primary" onClick={() => void handleSaveAssetConfig()}>
+                    <Button type="primary" htmlType="submit" loading={savingConfig}>
                       {t('common.save', '保存配置')}
                     </Button>
                   </Form>
@@ -349,6 +484,7 @@ const VolcAssetPage: React.FC = () => {
                   <div style={{ marginBottom: 12 }}>
                     <Select
                       allowClear
+                      aria-label={t('volc_assets.filter_source_placeholder')}
                       placeholder={t('volc_assets.filter_source_placeholder', '按来源过滤')}
                       style={{ width: isMobile ? '100%' : 240 }}
                       value={sourceFilter || undefined}
@@ -382,13 +518,9 @@ const VolcAssetPage: React.FC = () => {
                           <CardActions>
                             <Popconfirm
                               title={t('volc_assets.confirm_delete_cache', '确认删除缓存记录?')}
-                              onConfirm={async () => {
-                                await request.delete(`/assets/admin/${row.id}`);
-                                message.success(t('common.success', '已删除'));
-                                await loadAll();
-                              }}
+                              onConfirm={() => remove(row.id, 'asset')}
                             >
-                              <Button size="small" danger icon={<DeleteOutlined />} />
+                              <Button aria-label={t('common.delete')} size="small" danger icon={<DeleteOutlined />} />
                             </Popconfirm>
                           </CardActions>
                         </MobileCard>
@@ -419,13 +551,9 @@ const VolcAssetPage: React.FC = () => {
                           render: (_: any, row: PluginAssetRow) => (
                             <Popconfirm
                               title={t('volc_assets.confirm_delete_cache', '确认删除缓存记录?')}
-                              onConfirm={async () => {
-                                await request.delete(`/assets/admin/${row.id}`);
-                                message.success(t('common.success', '已删除'));
-                                await loadAll();
-                              }}
+                              onConfirm={() => remove(row.id, 'asset')}
                             >
-                              <Button size="small" danger icon={<DeleteOutlined />} />
+                              <Button aria-label={t('common.delete')} size="small" danger icon={<DeleteOutlined />} />
                             </Popconfirm>
                           ),
                         },
@@ -442,6 +570,9 @@ const VolcAssetPage: React.FC = () => {
                 <Space direction="vertical" size={16} style={{ width: '100%', maxWidth: 640 }}>
                   <Form
                     form={modForm}
+                    disabled={querying}
+                    onFinish={handleQueryModeration}
+                    onValuesChange={() => setModResult('')}
                     layout="vertical"
                     initialValues={{ ns: 'asset_manager', type: 'asset_id' }}
                   >
@@ -462,10 +593,10 @@ const VolcAssetPage: React.FC = () => {
                         ]}
                       />
                     </Form.Item>
-                    <Form.Item name="id" label={t('volc_assets.field_target_id', '目标 ID')} rules={[{ required: true }]}>
+                    <Form.Item name="id" label={t('volc_assets.field_target_id', '目标 ID')} rules={[{ required: true, whitespace: true }]}>
                       <Input placeholder={t('volc_assets.ph_target_id', '输入 asset-xxxx 或 cgt-xxxx')} />
                     </Form.Item>
-                    <Button type="primary" icon={<SearchOutlined />} onClick={() => void handleQueryModeration()}>
+                    <Button type="primary" icon={<SearchOutlined />} htmlType="submit" loading={querying}>
                       {t('volc_assets.btn_query_moderation', '查询审核原因 (GetModerationResult)')}
                     </Button>
                   </Form>
@@ -482,18 +613,25 @@ const VolcAssetPage: React.FC = () => {
       </Card>
 
       <Modal
+        className="admin-dialog"
         title={t('volc_assets.modal_add_binding', '新增上游素材中转绑定')}
         open={uarModalOpen}
-        onOk={() => void handleCreateUarBinding()}
-        onCancel={() => setUarModalOpen(false)}
+        confirmLoading={creating}
+        onOk={() => uarForm.submit()}
+        onCancel={() => { if (!creating) setUarModalOpen(false); }}
         destroyOnHidden
       >
         <Form
           form={uarForm}
+          clearOnDestroy
+          preserve={false}
+          disabled={creating}
+          onFinish={handleCreateUarBinding}
+          autoComplete="off"
           layout="vertical"
           initialValues={{ source_type: 'channel', asset_protocol: 'ark_action', volc_project_name: 'default', volc_region: 'cn-beijing' }}
         >
-          <Form.Item name="name" label={t('volc_assets.field_binding_name', '绑定名称')} rules={[{ required: true }]}>
+          <Form.Item name="name" label={t('volc_assets.field_binding_name', '绑定名称')} rules={[{ required: true, whitespace: true }]}>
             <Input placeholder={t('volc_assets.ph_binding_name', '例如：火山转素材主通道')} />
           </Form.Item>
           <Form.Item name="source_type" label={t('volc_assets.field_source_mode', '凭证来源模式')}>
@@ -531,16 +669,16 @@ const VolcAssetPage: React.FC = () => {
             </>
           ) : (
             <>
-              <Form.Item name="volc_ak" label="Volcengine AccessKey" rules={[{ required: true }]}>
+              <Form.Item name="volc_ak" label="Volcengine AccessKey" rules={[{ required: true, whitespace: true }]}>
                 <Input />
               </Form.Item>
-              <Form.Item name="volc_sk" label="Volcengine SecretKey" rules={[{ required: true }]}>
-                <Input.Password />
+              <Form.Item name="volc_sk" label="Volcengine SecretKey" rules={[{ required: true, whitespace: true }]}>
+                <Input.Password autoComplete="new-password" />
               </Form.Item>
-              <Form.Item name="volc_project_name" label="ProjectName">
+              <Form.Item name="volc_project_name" label={t('ui_admin.runtime_project')}>
                 <Input />
               </Form.Item>
-              <Form.Item name="volc_region" label="Region">
+              <Form.Item name="volc_region" label={t('ui_admin.runtime_region')}>
                 <Input />
               </Form.Item>
             </>

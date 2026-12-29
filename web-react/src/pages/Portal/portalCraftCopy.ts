@@ -1,1041 +1,247 @@
 import { useTranslation } from 'react-i18next';
 import { resolveContentLang } from '../../utils/language';
 
-export const WORKFLOW_LANG_TABS = ['Claude Code', 'Codex', 'Gemini CLI', 'OpenAI · Ark'] as const;
-
-export interface TerminalTabItem {
-  id: string;
-  label: string;
-  filename: string;
-  code: string;
-}
-
-export interface RoutingChannelCopyItem {
-  id: string;
-  label: string;
-  region: string;
-  latency: string;
-  role: string;
-}
-
-export interface UsageRowItem {
-  time: string;
-  model: string;
-  keyName: string;
-  tokens: string;
-  cost: string;
-  costNum: number;
-  duration: string;
-}
-
-export interface PortalCopyBundle {
+const zh = {
   nav: {
-    home: string;
-    models: string;
-    docs: string;
-    partners: string;
-    about: string;
-    contact: string;
-    login: string;
-    register: string;
-    dashboard: string;
-    searchPlaceholder: string;
-    searchTrigger: string;
-    themeSwitchTitle: string;
-    themeLightLabel: string;
-    themeDarkLabel: string;
-  };
-  footer: {
-    tagline: string;
-    terms: string;
-    privacy: string;
-  };
+    home: '主页', models: '模型中心', docs: '接口文档', partners: '生态合作',
+    about: '关于我们', contact: '联系我们', login: '登录', register: '注册', dashboard: '进入控制台',
+    searchTrigger: '搜索模型', searchPlaceholder: '搜索模型名称、ID 或厂商',
+    themeSwitchTitle: '切换明暗主题', menu: '打开导航菜单', navigation: '主导航',
+  },
+  footer: { tagline: 'AI 模型中转站', terms: '服务条款', privacy: '隐私政策' },
   home: {
-    hero: {
-      status: string;
-      titleLine1: string;
-      titleLine2: string;
-      subtitle: string;
-      primaryCta: string;
-      dashboardCta: string;
-      secondaryCta: string;
-      clients: readonly string[];
-    };
-    connect: {
-      index: string;
-      title: string;
-      subtitle: string;
-      bullets: readonly string[];
-      copyBtn: string;
-      copiedBtn: string;
-      footNote: string;
-      tabs: readonly TerminalTabItem[];
-    };
-    routing: {
-      index: string;
-      title: string;
-      subtitle: string;
-      bullets: readonly string[];
-      entries: readonly string[];
-      hubLabel: string;
-      activeNotePrefix: string;
-      channels: readonly RoutingChannelCopyItem[];
-    };
-    usage: {
-      index: string;
-      title: string;
-      subtitle: string;
-      bullets: readonly string[];
-      liveLabel: string;
-      pauseLabel: string;
-      resumeLabel: string;
-      sampleLabel: string;
-      columns: {
-        time: string;
-        model: string;
-        key: string;
-        tokens: string;
-        cost: string;
-        duration: string;
-      };
-      rows: readonly UsageRowItem[];
-      streamPool: readonly UsageRowItem[];
-      summaryRequestsLabel: string;
-      summaryTotalLabel: string;
-      summaryAvgLabel: string;
-    };
-    capabilities: {
-      index: string;
-      title: string;
-      metrics: readonly { value: string; label: string }[];
-      modelCountLabel: string;
-      features: readonly { icon: 'wallet' | 'trace' | 'key'; title: string; desc: string }[];
-    };
-    quickstart: {
-      index: string;
-      title: string;
-      steps: readonly { num: string; title: string; desc: string }[];
-    };
-    cta: {
-      title: string;
-      subtitle: string;
-      primary: string;
-      dashboardCta: string;
-      secondary: string;
-    };
-    railLabels: readonly string[];
-  };
-  about: {
-    title: string;
-    subtitle: string;
-    primaryCta: string;
-    secondaryCta: string;
-    statsLabels: {
-      models: string;
-      providers: string;
-      groups: string;
-    };
-    modalities: {
-      index: string;
-      title: string;
-      items: readonly { title: string; desc: string }[];
-    };
-    ecosystem: {
-      index: string;
-      title: string;
-      subtitle: string;
-    };
-    principles: {
-      index: string;
-      title: string;
-      items: readonly { num: string; title: string; desc: string }[];
-    };
-    cta: {
-      title: string;
-      subtitle: string;
-      primary: string;
-      secondary: string;
-    };
-  };
-  partners: {
-    title: string;
-    subtitle: string;
-    primaryCta: string;
-    secondaryCta: string;
-    tracks: {
-      index: string;
-      title: string;
-      items: readonly {
-        num: string;
-        title: string;
-        desc: string;
-        bullets: readonly [string, string];
-      }[];
-    };
-    steps: {
-      index: string;
-      title: string;
-      items: readonly { num: string; title: string; desc: string }[];
-    };
-    cta: {
-      title: string;
-      subtitle: string;
-      primary: string;
-      secondary: string;
-    };
-  };
-  contact: {
-    title: string;
-    subtitle: string;
-    directTitle: string;
-    emailLabel: string;
-    emailDefaultHint: string;
-    phoneLabel: string;
-    addressLabel: string;
-    addressFallback: string;
-    copyBtn: string;
-    copiedBtn: string;
-    briefCopiedToast: string;
-    docsCta: string;
-    composerTitle: string;
-    topicLabel: string;
-    modalityLabel: string;
-    scaleLabel: string;
-    orgLabel: string;
-    orgPlaceholder: string;
-    replyLabel: string;
-    replyPlaceholder: string;
-    noteLabel: string;
-    notePlaceholder: string;
-    previewLabel: string;
-    copyBriefBtn: string;
-    mailtoBtn: string;
-    topics: readonly { id: 'enterprise' | 'partner' | 'supply' | 'support'; label: string }[];
-    modalities: readonly string[];
-    scales: readonly string[];
-  };
-}
-
-const SHARED_TERMINAL_TABS: readonly TerminalTabItem[] = [
-  {
-    id: 'claude',
-    label: 'Claude Code',
-    filename: '~/.zshrc',
-    code: [
-      'export ANTHROPIC_BASE_URL="https://api.laiai.ai"',
-      'export ANTHROPIC_AUTH_TOKEN="sk-laiai-xxxxxxxx"',
-      'claude',
-    ].join('\n'),
-  },
-  {
-    id: 'codex',
-    label: 'Codex',
-    filename: '~/.codex/config.toml',
-    code: [
-      'base_url = "https://api.laiai.ai/v1"',
-      'api_key  = "sk-laiai-xxxxxxxx"',
-      'model    = "gpt-5.4"',
-    ].join('\n'),
-  },
-  {
-    id: 'gemini',
-    label: 'Gemini CLI',
-    filename: '.env',
-    code: [
-      'GEMINI_API_BASE_URL="https://api.laiai.ai/v1beta"',
-      'GEMINI_API_KEY="sk-laiai-xxxxxxxx"',
-      'gemini -m gemini-2.5-pro',
-    ].join('\n'),
-  },
-  {
-    id: 'openai',
-    label: 'OpenAI · Ark',
-    filename: 'client.ts',
-    code: [
-      'const client = new OpenAI({',
-      '  baseURL: "https://api.laiai.ai/v1",',
-      '  apiKey: process.env.LAIAI_API_KEY,',
-      '});',
-    ].join('\n'),
-  },
-];
-
-const SHARED_AUDIT_ROWS: readonly UsageRowItem[] = [
-  { time: '14:22:08', model: 'claude-sonnet-4.6', keyName: 'agent-prod', tokens: '18.4k / 2.1k', cost: '$0.0867', costNum: 0.0867, duration: '2.4s' },
-  { time: '14:21:45', model: 'gpt-5.4', keyName: 'copilot-dev', tokens: '9.2k / 1.4k', cost: '$0.0385', costNum: 0.0385, duration: '1.8s' },
-  { time: '14:20:19', model: 'gemini-2.5-pro', keyName: 'docs-rag', tokens: '32.0k / 3.8k', cost: '$0.0912', costNum: 0.0912, duration: '3.1s' },
-  { time: '14:18:52', model: 'seed-audio-1.5', keyName: 'voice-rtc', tokens: '1,240s audio', cost: '$0.0248', costNum: 0.0248, duration: '0.9s' },
-  { time: '14:16:11', model: 'seedance-2.0', keyName: 'studio-task', tokens: '1080p · 5s', cost: '$0.1400', costNum: 0.14, duration: 'async' },
-];
-
-const SHARED_AUDIT_STREAM_POOL: readonly UsageRowItem[] = [
-  { time: '14:22:14', model: 'claude-opus-4.6', keyName: 'arch-review', tokens: '24.6k / 3.2k', cost: '$0.1420', costNum: 0.142, duration: '2.9s' },
-  { time: '14:22:19', model: 'seed-audio-1.5', keyName: 'live-voice', tokens: '860s audio', cost: '$0.0172', costNum: 0.0172, duration: '0.7s' },
-  { time: '14:22:24', model: 'gpt-5.4-mini', keyName: 'ci-runner', tokens: '6.4k / 980', cost: '$0.0114', costNum: 0.0114, duration: '1.1s' },
-  { time: '14:22:30', model: 'deepseek-r1', keyName: 'math-eval', tokens: '14.2k / 4.6k', cost: '$0.0285', costNum: 0.0285, duration: '3.4s' },
-  { time: '14:22:35', model: 'seedance-2.0', keyName: 'render-q1', tokens: '1080p · 8s', cost: '$0.2100', costNum: 0.21, duration: 'async' },
-  { time: '14:22:41', model: 'gemini-2.5-pro', keyName: 'vision-ocr', tokens: '19.8k / 1.9k', cost: '$0.0562', costNum: 0.0562, duration: '1.9s' },
-  { time: '14:22:46', model: 'claude-sonnet-4.6', keyName: 'agent-prod', tokens: '12.1k / 1.6k', cost: '$0.0598', costNum: 0.0598, duration: '1.7s' },
-  { time: '14:22:52', model: 'gpt-5.4', keyName: 'copilot-dev', tokens: '11.4k / 2.0k', cost: '$0.0492', costNum: 0.0492, duration: '2.1s' },
-];
-
-const ZH_COPY: PortalCopyBundle = {
-  nav: {
-    home: '首页',
-    models: '模型广场',
-    docs: '接口文档',
-    partners: '生态合作',
-    about: '关于我们',
-    contact: '联系我们',
-    login: '登录',
-    register: '立即开始',
-    dashboard: '控制台',
-    searchPlaceholder: '搜索模型，如 claude / gpt / seed...',
-    searchTrigger: '搜索模型',
-    themeSwitchTitle: '切换明暗主题',
-    themeLightLabel: '亮色',
-    themeDarkLabel: '暗色',
-  },
-  footer: {
-    tagline: '全球多模态大模型中转网关',
-    terms: '服务条款',
-    privacy: '隐私政策',
-  },
-  home: {
-    hero: {
-      status: 'Claude Code · Codex · Gemini CLI · Seed-Audio',
-      titleLine1: '一个 API Key',
-      titleLine2: '接入全球多模态大模型',
-      subtitle: 'OpenAI、Anthropic、Gemini 与音视频模型，统一地址直连。',
-      primaryCta: '立即开始',
-      dashboardCta: '进入控制台',
-      secondaryCta: '查看接入方式',
-      clients: ['Claude Code', 'Codex', 'Gemini CLI', 'OpenAI SDK'],
-    },
-    connect: {
-      index: '01',
-      title: '只改一个地址，工作流照旧',
-      subtitle: '保留你熟悉的客户端与 SDK，替换 Base URL 与 Key 即可切换。',
-      bullets: [
-        '原生兼容 OpenAI、Anthropic 与 Gemini 协议',
-        '完整透传流式输出、推理字段与工具调用',
-        '文本、语音、图像与视频共用同一套凭证',
-      ],
-      copyBtn: '复制',
-      copiedBtn: '已复制',
-      footNote: '零 SDK 改造 · 直接替换 Base URL',
-      tabs: SHARED_TERMINAL_TABS,
-    },
-    routing: {
-      index: '02',
-      title: '换渠道，不用改配置',
-      subtitle: '网关自动完成健康探测与容灾切换，业务代码零感知。',
-      bullets: [
-        '多区域节点毫秒级故障转移',
-        '按模型与分组独立策略调度',
-        '主线路恢复后自动平滑回切',
-      ],
-      entries: ['Messages API', 'Responses API', 'Gemini Native', 'Chat · Audio · Video'],
-      hubLabel: '统一调度',
-      activeNotePrefix: '当前优选路径：',
-      channels: [
-        { id: 'sg', label: '新加坡主池', region: 'ap-southeast-1', latency: '28ms', role: '默认主线' },
-        { id: 'tyo', label: '东京节点', region: 'ap-northeast-1', latency: '34ms', role: '东亚低延迟' },
-        { id: 'sjc', label: '硅谷备池', region: 'us-west-1', latency: '62ms', role: '北美容灾' },
-      ],
-    },
-    usage: {
-      index: '03',
-      title: '每一次调用，都有据可查',
-      subtitle: '按密钥、模型与 Token 维度实时记账，消耗与耗时一目了然。',
-      bullets: [
-        '输入、输出与缓存命中分开计量',
-        '首字延迟与总耗时逐条记录',
-        '支持按团队与项目独立签发密钥',
-      ],
-      liveLabel: '实时',
-      pauseLabel: '暂停示例',
-      resumeLabel: '继续示例',
-      sampleLabel: '示例数据',
-      columns: {
-        time: '时间',
-        model: '模型',
-        key: '密钥',
-        tokens: 'Token (入/出)',
-        cost: '费用',
-        duration: '耗时',
-      },
-      rows: SHARED_AUDIT_ROWS,
-      streamPool: SHARED_AUDIT_STREAM_POOL,
-      summaryRequestsLabel: '今日请求',
-      summaryTotalLabel: '实时合计',
-      summaryAvgLabel: '平均首字 410ms',
-    },
-    capabilities: {
-      index: '04',
-      title: '为高并发与多模态而建',
-      metrics: [
-        { value: '<35ms', label: '网关调度开销' },
-        { value: '600s', label: '长推理流式保活' },
-        { value: '4 模态', label: '文本 · 语音 · 视频 · 视觉' },
-      ],
-      modelCountLabel: '已接入在线模型',
-      features: [
-        { icon: 'wallet', title: '统一计费账本', desc: '单账户覆盖全模型，明细随时核对。' },
-        { icon: 'trace', title: '全链路 Trace', desc: '每次请求保留状态码与耗时轨迹。' },
-        { icon: 'key', title: '分权密钥管控', desc: '按业务隔离额度、模型与有效期。' },
-      ],
-    },
-    quickstart: {
-      index: '05',
-      title: '三步完成接入',
-      steps: [
-        { num: '01', title: '注册账号', desc: '邮箱注册即可进入控制台。' },
-        { num: '02', title: '创建密钥', desc: '按需配置额度与可用模型组。' },
-        { num: '03', title: '替换地址', desc: '将 Base URL 指向 LAIAI 即可调用。' },
-      ],
-    },
-    cta: {
-      title: '把所有模型，收敛到一个网关',
-      subtitle: '现在创建账号，几分钟内接入全球主流模型。',
-      primary: '创建账号',
-      dashboardCta: '打开控制台',
-      secondary: '浏览模型广场',
-    },
-    railLabels: ['首页概览', '01 接入', '02 路由', '03 用量', '04 能力', '05 上手', '立即开始'],
-  },
-  about: {
-    title: '稳定的多模态模型入口',
-    subtitle: '把全球主流文本、语音与视频接口收敛为一套兼容标准。',
-    primaryCta: '浏览模型广场',
-    secondaryCta: '联系团队',
-    statsLabels: {
-      models: '上线模型',
-      providers: '上游厂商',
-      groups: '计费分组',
-    },
-    modalities: {
-      index: '01',
-      title: '四大原生能力域',
-      items: [
-        { title: '文本与深度推理', desc: '兼容 Chat、Responses 与 Messages。' },
-        { title: '实时音频交互', desc: '支持 Seed-Audio 1.5 与语音流式对话。' },
-        { title: '异步视频生成', desc: '统一异步任务与状态轮询接口。' },
-        { title: '多模态视觉理解', desc: '图文混合与长上下文直接透传。' },
-      ],
-    },
-    ecosystem: {
-      index: '02',
-      title: '主流厂商原生覆盖',
-      subtitle: '同一账户跨厂商调度，随业务场景自由切换。',
-    },
-    principles: {
-      index: '03',
-      title: '工程运行原则',
-      items: [
-        { num: '01', title: '协议原样透传', desc: '不裁剪流式块与扩展字段。' },
-        { num: '02', title: '多区冗余兜底', desc: '健康探测异常自动隔离切换。' },
-        { num: '03', title: '实时透明记账', desc: '每次调用与账单条目严格对应。' },
-      ],
-    },
-    cta: {
-      title: '随时查看接口或试用',
-      subtitle: '在控制台生成测试密钥，即刻发起首条请求。',
-      primary: '查看接口文档',
-      secondary: '浏览模型',
-    },
-  },
-  partners: {
-    title: '与生态伙伴共建算力入口',
-    subtitle: '面向算力供给方、系统集成商与 AI 产品团队提供轻量对接。',
-    primaryCta: '提交合作意向',
-    secondaryCta: '查看接口文档',
-    tracks: {
-      index: '01',
-      title: '三类合作方向',
-      items: [
-        {
-          num: '01',
-          title: '算力与模型供给',
-          desc: '接入稳定合规的区域推理资源与专有模型。',
-          bullets: ['标准化上游健康探针', '按实际调用量周期对账'],
-        },
-        {
-          num: '02',
-          title: '企业集成交付',
-          desc: '为出海团队与 SaaS 应用提供多区域中转底座。',
-          bullets: ['分权密钥与独立分组策略', '联合沙箱测试与技术支持'],
-        },
-        {
-          num: '03',
-          title: '应用生态联合',
-          desc: '为 IDE 插件、Agent 与工作流工具提供预置配置。',
-          bullets: ['OpenAI 与 Anthropic 即插兼容', '快速开通测试配额'],
-        },
-      ],
-    },
-    steps: {
-      index: '02',
-      title: '合作对接流程',
-      items: [
-        { num: '01', title: '需求对齐', desc: '确认接入方向与模型范围。' },
-        { num: '02', title: '沙箱联调', desc: '完成密钥、协议与延迟验收。' },
-        { num: '03', title: '正式上线', desc: '投入生产并持续监控保障。' },
-      ],
-    },
-    cta: {
-      title: '有合作想法，直接沟通',
-      subtitle: '填写简短意向，技术团队将在一个工作日内响应。',
-      primary: '前往联系我们',
-      secondary: '浏览模型广场',
-    },
-  },
-  contact: {
-    title: '联系我们',
-    subtitle: '商业合作、算力接入或技术咨询，随时与我们取得联系。',
-    directTitle: '直接联系',
-    emailLabel: '支持邮箱',
-    emailDefaultHint: '默认支持通道',
-    phoneLabel: '联系电话',
-    addressLabel: '服务支持范围',
-    addressFallback: '新加坡 · 东京 · 硅谷全天候运维支持',
-    copyBtn: '复制',
-    copiedBtn: '已复制',
-    briefCopiedToast: '简报内容已复制到剪贴板',
-    docsCta: '先看接口文档',
-    composerTitle: '快速生成沟通简报',
-    topicLabel: '咨询类型',
-    modalityLabel: '涉及模态',
-    scaleLabel: '预估并发量级',
-    orgLabel: '团队或公司名称',
-    orgPlaceholder: '例如：Acme AI Studio',
-    replyLabel: '回复邮箱或联系方式',
-    replyPlaceholder: 'name@company.com',
-    noteLabel: '补充说明',
-    notePlaceholder: '简述目标模型、期望延迟区域或特殊协议需求...',
-    previewLabel: '简报预览',
-    copyBriefBtn: '复制简报',
-    mailtoBtn: '用邮件客户端发送',
-    topics: [
-      { id: 'enterprise', label: '企业专线与高并发' },
-      { id: 'partner', label: '生态与集成合作' },
-      { id: 'supply', label: '上游算力供给' },
-      { id: 'support', label: '接入技术支持' },
+    headline: ['一个接口', '调用', '多种模型'], greeting: '你好！',
+    filter: '模型类型', other: '其他厂商', terms: '实际费用以分组和计费规则为准。',
+    rate: { input: '输入', output: '输出', request: '次', image: '张', second: '秒', tokens: '百万 Token', details: '查看计费规则' },
+    pause: '暂停动画', play: '继续动画',
+    search: '搜索模型或厂商',
+    directory: '模型与价格', all: '全部', price: '基础价',
+    start: '接入你的第一个模型',
+    steps: [
+      ['创建 API 密钥', '在控制台设置可用分组、额度与有效期。'],
+      ['确认模型权限', '使用密钥查询可调用的模型 ID。'],
+      ['模型请求示例', '选择可用的模型，在本地运行示例后查看调用日志。'],
     ],
-    modalities: ['文本推理', 'Seed-Audio 语音', '异步视频', '多模态视觉'],
-    scales: ['测试与原型', '日均 10万+ Token', '百万级高并发', '私有化评估'],
+    logs: '查看日志',
+    env: '先在本机环境变量 LAIAI_API_KEY 中设置密钥。', docs: '查看接口文档',
+    model: '选择模型', apiDetails: '模型 API 详情', copy: '复制代码', copied: '已复制', failed: '复制失败，请手动选择',
+    try: '查看匹配的模型', provider: '查看厂商模型', example: '接入示例',
   },
 };
-
-const ZH_TW_COPY: PortalCopyBundle = {
+const tw: typeof zh = {
   nav: {
-    home: '首頁',
-    models: '模型廣場',
-    docs: '介面文件',
-    partners: '生態合作',
-    about: '關於我們',
-    contact: '聯絡我們',
-    login: '登入',
-    register: '立即開始',
-    dashboard: '控制台',
-    searchPlaceholder: '搜尋模型，如 claude / gpt / seed...',
-    searchTrigger: '搜尋模型',
-    themeSwitchTitle: '切換明暗主題',
-    themeLightLabel: '亮色',
-    themeDarkLabel: '暗色',
+    home: '主頁', models: '模型中心', docs: '介面文件', partners: '生態合作',
+    about: '關於我們', contact: '聯絡我們', login: '登入', register: '註冊', dashboard: '進入控制台',
+    searchTrigger: '搜尋模型', searchPlaceholder: '搜尋模型名稱、ID 或廠商',
+    themeSwitchTitle: '切換明暗主題', menu: '開啟導覽選單', navigation: '主導覽',
   },
-  footer: {
-    tagline: '全球多模態大模型中轉閘道',
-    terms: '服務條款',
-    privacy: '隱私政策',
-  },
+  footer: { tagline: 'AI 模型中轉站', terms: '服務條款', privacy: '隱私權政策' },
   home: {
-    hero: {
-      status: 'Claude Code · Codex · Gemini CLI · Seed-Audio',
-      titleLine1: '一個 API Key',
-      titleLine2: '接入全球多模態大模型',
-      subtitle: 'OpenAI、Anthropic、Gemini 與音視訊模型，統一位址直連。',
-      primaryCta: '立即開始',
-      dashboardCta: '進入控制台',
-      secondaryCta: '查看接入方式',
-      clients: ['Claude Code', 'Codex', 'Gemini CLI', 'OpenAI SDK'],
-    },
-    connect: {
-      index: '01',
-      title: '只改一個位址，工作流照舊',
-      subtitle: '保留您熟悉的用戶端與 SDK，替換 Base URL 與 Key 即可切換。',
-      bullets: [
-        '原生相容 OpenAI、Anthropic 與 Gemini 協定',
-        '完整透傳串流輸出、推理欄位與工具呼叫',
-        '文本、語音、圖像與視訊共用同一套憑證',
-      ],
-      copyBtn: '複製',
-      copiedBtn: '已複製',
-      footNote: '零 SDK 改造 · 直接替換 Base URL',
-      tabs: SHARED_TERMINAL_TABS,
-    },
-    routing: {
-      index: '02',
-      title: '換通路，不用改設定',
-      subtitle: '閘道自動完成健康偵測與容災切換，業務程式碼零感知。',
-      bullets: [
-        '多區域節點毫秒級故障轉移',
-        '依模型與分組獨立策略調度',
-        '主線路恢復後自動平滑回切',
-      ],
-      entries: ['Messages API', 'Responses API', 'Gemini Native', 'Chat · Audio · Video'],
-      hubLabel: '統一調度',
-      activeNotePrefix: '目前優選路徑：',
-      channels: [
-        { id: 'sg', label: '新加坡主池', region: 'ap-southeast-1', latency: '28ms', role: '預設主線' },
-        { id: 'tyo', label: '東京節點', region: 'ap-northeast-1', latency: '34ms', role: '東亞低延遲' },
-        { id: 'sjc', label: '矽谷備池', region: 'us-west-1', latency: '62ms', role: '北美容災' },
-      ],
-    },
-    usage: {
-      index: '03',
-      title: '每一次呼叫，都有據可查',
-      subtitle: '依金鑰、模型與 Token 維度即時記帳，消耗與耗時一目瞭然。',
-      bullets: [
-        '輸入、輸出與快取命中分開計量',
-        '首字延遲與總耗時逐條記錄',
-        '支援依團隊與專案獨立簽發金鑰',
-      ],
-      liveLabel: '即時',
-      pauseLabel: '暫停範例',
-      resumeLabel: '繼續範例',
-      sampleLabel: '範例資料',
-      columns: {
-        time: '時間',
-        model: '模型',
-        key: '金鑰',
-        tokens: 'Token (入/出)',
-        cost: '費用',
-        duration: '耗時',
-      },
-      rows: SHARED_AUDIT_ROWS,
-      streamPool: SHARED_AUDIT_STREAM_POOL,
-      summaryRequestsLabel: '今日請求',
-      summaryTotalLabel: '即時合計',
-      summaryAvgLabel: '平均首字 410ms',
-    },
-    capabilities: {
-      index: '04',
-      title: '為高併發與多模態而建',
-      metrics: [
-        { value: '<35ms', label: '閘道調度開銷' },
-        { value: '600s', label: '長推理串流保活' },
-        { value: '4 模態', label: '文本 · 語音 · 視訊 · 視覺' },
-      ],
-      modelCountLabel: '已接入線上模型',
-      features: [
-        { icon: 'wallet', title: '統一計費帳本', desc: '單帳戶覆蓋全模型，明細隨時核對。' },
-        { icon: 'trace', title: '全鏈路 Trace', desc: '每次請求保留狀態碼與耗時軌跡。' },
-        { icon: 'key', title: '分權金鑰管控', desc: '依業務隔離額度、模型與有效期。' },
-      ],
-    },
-    quickstart: {
-      index: '05',
-      title: '三步完成接入',
-      steps: [
-        { num: '01', title: '註冊帳號', desc: '信箱註冊即可進入控制台。' },
-        { num: '02', title: '建立金鑰', desc: '依需求設定額度與可用模型組。' },
-        { num: '03', title: '替換位址', desc: '將 Base URL 指向 LAIAI 即可呼叫。' },
-      ],
-    },
-    cta: {
-      title: '把所有模型，收斂到一個閘道',
-      subtitle: '現在建立帳號，幾分鐘內接入全球主流模型。',
-      primary: '建立帳號',
-      dashboardCta: '開啟控制台',
-      secondary: '瀏覽模型廣場',
-    },
-    railLabels: ['首頁概覽', '01 接入', '02 路由', '03 用量', '04 能力', '05 上手', '立即開始'],
-  },
-  about: {
-    title: '穩定的多模態模型入口',
-    subtitle: '把全球主流文本、語音與視訊介面收斂為一套相容標準。',
-    primaryCta: '瀏覽模型廣場',
-    secondaryCta: '聯絡團隊',
-    statsLabels: {
-      models: '上線模型',
-      providers: '上游廠商',
-      groups: '計費分組',
-    },
-    modalities: {
-      index: '01',
-      title: '四大原生能力域',
-      items: [
-        { title: '文本與深度推理', desc: '相容 Chat、Responses 與 Messages。' },
-        { title: '即時音訊互動', desc: '支援 Seed-Audio 1.5 與語音串流對話。' },
-        { title: '非同步視訊生成', desc: '統一非同步任務與狀態輪詢介面。' },
-        { title: '多模態視覺理解', desc: '圖文混合與長上下文直接透傳。' },
-      ],
-    },
-    ecosystem: {
-      index: '02',
-      title: '主流廠商原生覆蓋',
-      subtitle: '同一帳戶跨廠商調度，隨業務場景自由切換。',
-    },
-    principles: {
-      index: '03',
-      title: '工程運行原則',
-      items: [
-        { num: '01', title: '協定原樣透傳', desc: '不裁剪串流區塊與擴充欄位。' },
-        { num: '02', title: '多區冗餘兜底', desc: '健康偵測異常自動隔離切換。' },
-        { num: '03', title: '即時透明記帳', desc: '每次呼叫與帳單條目嚴格對應。' },
-      ],
-    },
-    cta: {
-      title: '隨時查看介面或試用',
-      subtitle: '在控制台產生測試金鑰，即刻發起首條請求。',
-      primary: '查看介面文件',
-      secondary: '瀏覽模型',
-    },
-  },
-  partners: {
-    title: '與生態夥伴共建算力入口',
-    subtitle: '面向算力供給方、系統整合商與 AI 產品團隊提供輕量對接。',
-    primaryCta: '提交合作意向',
-    secondaryCta: '查看介面文件',
-    tracks: {
-      index: '01',
-      title: '三類合作方向',
-      items: [
-        {
-          num: '01',
-          title: '算力與模型供給',
-          desc: '接入穩定合規的區域推理資源與專有模型。',
-          bullets: ['標準化上游健康探針', '依實際呼叫量週期對帳'],
-        },
-        {
-          num: '02',
-          title: '企業整合交付',
-          desc: '為出海團隊與 SaaS 應用提供多區域中轉底座。',
-          bullets: ['分權金鑰與獨立分組策略', '聯合沙盒測試與技術支援'],
-        },
-        {
-          num: '03',
-          title: '應用生態聯合',
-          desc: '為 IDE 外掛、Agent 與工作流工具提供預置設定。',
-          bullets: ['OpenAI 與 Anthropic 即插相容', '快速開通測試配額'],
-        },
-      ],
-    },
-    steps: {
-      index: '02',
-      title: '合作對接流程',
-      items: [
-        { num: '01', title: '需求對齊', desc: '確認接入方向與模型範圍。' },
-        { num: '02', title: '沙盒聯調', desc: '完成金鑰、協定與延遲驗收。' },
-        { num: '03', title: '正式上線', desc: '投入生產並持續監控保障。' },
-      ],
-    },
-    cta: {
-      title: '有合作想法，直接溝通',
-      subtitle: '填寫簡短意向，技術團隊將在一個工作日內回應。',
-      primary: '前往聯絡我們',
-      secondary: '瀏覽模型廣場',
-    },
-  },
-  contact: {
-    title: '聯絡我們',
-    subtitle: '商業合作、算力接入或技術諮詢，隨時與我們取得聯繫。',
-    directTitle: '直接聯絡',
-    emailLabel: '支援信箱',
-    emailDefaultHint: '預設支援通道',
-    phoneLabel: '聯絡電話',
-    addressLabel: '服務支援範圍',
-    addressFallback: '新加坡 · 東京 · 矽谷全天候維運支援',
-    copyBtn: '複製',
-    copiedBtn: '已複製',
-    briefCopiedToast: '簡報內容已複製到剪貼簿',
-    docsCta: '先看介面文件',
-    composerTitle: '快速產生溝通簡報',
-    topicLabel: '諮詢類型',
-    modalityLabel: '涉及模態',
-    scaleLabel: '預估併發量級',
-    orgLabel: '團隊或公司名稱',
-    orgPlaceholder: '例如：Acme AI Studio',
-    replyLabel: '回覆信箱或聯絡方式',
-    replyPlaceholder: 'name@company.com',
-    noteLabel: '補充說明',
-    notePlaceholder: '簡述目標模型、期望延遲區域或特殊協定需求...',
-    previewLabel: '簡報預覽',
-    copyBriefBtn: '複製簡報',
-    mailtoBtn: '用郵件用戶端傳送',
-    topics: [
-      { id: 'enterprise', label: '企業專線與高併發' },
-      { id: 'partner', label: '生態與整合合作' },
-      { id: 'supply', label: '上游算力供給' },
-      { id: 'support', label: '接入技術支援' },
+    headline: ['一個介面', '呼叫', '多種模型'], greeting: '你好！',
+    filter: '模型類型', other: '其他廠商', terms: '實際費用以群組和計費規則為準。',
+    rate: { input: '輸入', output: '輸出', request: '次', image: '張', second: '秒', tokens: '百萬 Token', details: '查看計費規則' },
+    pause: '暫停動畫', play: '繼續動畫',
+    search: '搜尋模型或廠商',
+    directory: '模型與價格', all: '全部', price: '基礎價',
+    start: '接入你的第一個模型',
+    steps: [
+      ['建立 API 金鑰', '在控制台設定可用群組、額度與有效期限。'],
+      ['確認模型權限', '使用金鑰查詢可呼叫的模型 ID。'],
+      ['模型請求範例', '選擇可用的模型，在本機執行範例後查看呼叫紀錄。'],
     ],
-    modalities: ['文本推理', 'Seed-Audio 語音', '非同步視訊', '多模態視覺'],
-    scales: ['測試與原型', '日均 10萬+ Token', '百萬級高併發', '私有化評估'],
+    logs: '查看紀錄',
+    env: '先在本機環境變數 LAIAI_API_KEY 中設定金鑰。', docs: '查看介面文件',
+    model: '選擇模型', apiDetails: '模型 API 詳情', copy: '複製程式碼', copied: '已複製', failed: '複製失敗，請手動選擇',
+    try: '查看符合的模型', provider: '查看廠商模型', example: '接入範例',
   },
 };
-
-const EN_COPY: PortalCopyBundle = {
+const en: typeof zh = {
   nav: {
-    home: 'Home',
-    models: 'Models',
-    docs: 'Docs',
-    partners: 'Partners',
-    about: 'About',
-    contact: 'Contact',
-    login: 'Sign in',
-    register: 'Get started',
-    dashboard: 'Console',
-    searchPlaceholder: 'Search models, e.g. claude / gpt / seed...',
-    searchTrigger: 'Search models',
-    themeSwitchTitle: 'Toggle theme',
-    themeLightLabel: 'Light',
-    themeDarkLabel: 'Dark',
+    home: 'Home', models: 'Model Center', docs: 'API Docs', partners: 'Partners',
+    about: 'About Us', contact: 'Contact', login: 'Sign in', register: 'Sign up', dashboard: 'Open Console',
+    searchTrigger: 'Find a model', searchPlaceholder: 'Search by model, ID or provider',
+    themeSwitchTitle: 'Switch theme', menu: 'Open navigation', navigation: 'Primary navigation',
   },
-  footer: {
-    tagline: 'Global Multimodal Model Gateway',
-    terms: 'Terms',
-    privacy: 'Privacy',
-  },
+  footer: { tagline: 'AI model gateway', terms: 'Terms', privacy: 'Privacy' },
   home: {
-    hero: {
-      status: 'Claude Code · Codex · Gemini CLI · Seed-Audio',
-      titleLine1: 'One API Key',
-      titleLine2: 'Every Multimodal Model',
-      subtitle: 'Direct unified endpoint for OpenAI, Anthropic, Gemini, audio, and video.',
-      primaryCta: 'Get started',
-      dashboardCta: 'Open console',
-      secondaryCta: 'See how it connects',
-      clients: ['Claude Code', 'Codex', 'Gemini CLI', 'OpenAI SDK'],
-    },
-    connect: {
-      index: '01',
-      title: 'Change one URL, keep your workflow',
-      subtitle: 'Keep your existing CLI tools and SDKs. Swap only the Base URL and key.',
-      bullets: [
-        'Native OpenAI, Anthropic, and Gemini compatibility',
-        'Full pass-through for streaming, reasoning, and tools',
-        'Shared credentials across text, audio, and video',
-      ],
-      copyBtn: 'Copy',
-      copiedBtn: 'Copied',
-      footNote: 'Zero SDK rewrites · Drop-in Base URL',
-      tabs: SHARED_TERMINAL_TABS,
-    },
-    routing: {
-      index: '02',
-      title: 'Switch channels without touching config',
-      subtitle: 'Automatic health checks and failover happen silently inside the gateway.',
-      bullets: [
-        'Sub-second multi-region failover',
-        'Per-model and per-group routing policies',
-        'Automatic recovery when primary links heal',
-      ],
-      entries: ['Messages API', 'Responses API', 'Gemini Native', 'Chat · Audio · Video'],
-      hubLabel: 'Unified Router',
-      activeNotePrefix: 'Active route: ',
-      channels: [
-        { id: 'sg', label: 'Singapore Core', region: 'ap-southeast-1', latency: '28ms', role: 'Primary' },
-        { id: 'tyo', label: 'Tokyo Edge', region: 'ap-northeast-1', latency: '34ms', role: 'East Asia' },
-        { id: 'sjc', label: 'Silicon Valley', region: 'us-west-1', latency: '62ms', role: 'US Failover' },
-      ],
-    },
-    usage: {
-      index: '03',
-      title: 'Every request accounted for',
-      subtitle: 'Track cost, latency, and token breakdown across keys and models in real time.',
-      bullets: [
-        'Separate input, output, and cache-hit accounting',
-        'TTFT and total latency logged per request',
-        'Scoped API keys for each team and project',
-      ],
-      liveLabel: 'Live',
-      pauseLabel: 'Pause stream',
-      resumeLabel: 'Resume stream',
-      sampleLabel: 'Sample data',
-      columns: {
-        time: 'Time',
-        model: 'Model',
-        key: 'Key',
-        tokens: 'Tokens (In/Out)',
-        cost: 'Cost',
-        duration: 'Latency',
-      },
-      rows: SHARED_AUDIT_ROWS,
-      streamPool: SHARED_AUDIT_STREAM_POOL,
-      summaryRequestsLabel: 'Today',
-      summaryTotalLabel: 'Live total',
-      summaryAvgLabel: 'Avg TTFT 410ms',
-    },
-    capabilities: {
-      index: '04',
-      title: 'Built for concurrency and multimodality',
-      metrics: [
-        { value: '<35ms', label: 'Router overhead' },
-        { value: '600s', label: 'Long-stream keepalive' },
-        { value: '4 Modes', label: 'Text · Audio · Video · Vision' },
-      ],
-      modelCountLabel: 'Live models indexed',
-      features: [
-        { icon: 'wallet', title: 'Unified ledger', desc: 'One balance across all vendors with clean logs.' },
-        { icon: 'trace', title: 'End-to-end trace', desc: 'Status codes and latency stored per call.' },
-        { icon: 'key', title: 'Scoped keys', desc: 'Isolate quotas, allowed models, and expiry.' },
-      ],
-    },
-    quickstart: {
-      index: '05',
-      title: 'Live in three steps',
-      steps: [
-        { num: '01', title: 'Create account', desc: 'Sign up with email to open your workspace.' },
-        { num: '02', title: 'Issue API key', desc: 'Set budget caps and model group access.' },
-        { num: '03', title: 'Point Base URL', desc: 'Route any CLI or SDK through LAIAI.' },
-      ],
-    },
-    cta: {
-      title: 'Bring every model into one gateway',
-      subtitle: 'Create an account and ship your first request in minutes.',
-      primary: 'Create account',
-      dashboardCta: 'Open console',
-      secondary: 'Browse models',
-    },
-    railLabels: ['Overview', '01 Connect', '02 Routing', '03 Usage', '04 Capabilities', '05 Quickstart', 'Get started'],
-  },
-  about: {
-    title: 'Reliable multimodal AI ingress',
-    subtitle: 'Converging frontier text, speech, and video models behind one clean standard.',
-    primaryCta: 'Browse models',
-    secondaryCta: 'Contact team',
-    statsLabels: {
-      models: 'Live Models',
-      providers: 'Providers',
-      groups: 'Pricing Groups',
-    },
-    modalities: {
-      index: '01',
-      title: 'Four native capability domains',
-      items: [
-        { title: 'Text & reasoning', desc: 'Compatible with Chat, Responses, and Messages.' },
-        { title: 'Real-time audio', desc: 'Seed-Audio 1.5 and streaming voice sessions.' },
-        { title: 'Async video generation', desc: 'Unified task submission and status polling.' },
-        { title: 'Multimodal vision', desc: 'Pass-through vision and long context payloads.' },
-      ],
-    },
-    ecosystem: {
-      index: '02',
-      title: 'Native upstream coverage',
-      subtitle: 'Route across model families under one unified account.',
-    },
-    principles: {
-      index: '03',
-      title: 'Engineering principles',
-      items: [
-        { num: '01', title: 'Faithful protocol', desc: 'No stripped chunks or vendor fields.' },
-        { num: '02', title: 'Multi-region resilience', desc: 'Automatic isolation on upstream faults.' },
-        { num: '03', title: 'Transparent metering', desc: 'Every call maps cleanly to its ledger row.' },
-      ],
-    },
-    cta: {
-      title: 'Ready to inspect the API',
-      subtitle: 'Read the quickstart guide or explore supported models.',
-      primary: 'Read API docs',
-      secondary: 'Browse models',
-    },
-  },
-  partners: {
-    title: 'Build AI infrastructure together',
-    subtitle: 'Lightweight integration for compute suppliers, system integrators, and AI tools.',
-    primaryCta: 'Partner with us',
-    secondaryCta: 'Read API docs',
-    tracks: {
-      index: '01',
-      title: 'Three partnership tracks',
-      items: [
-        {
-          num: '01',
-          title: 'Compute & Model Supply',
-          desc: 'Connect regional inference clusters and specialized endpoints.',
-          bullets: ['Standard upstream health probes', 'Usage-verified settlement logs'],
-        },
-        {
-          num: '02',
-          title: 'Enterprise Integration',
-          desc: 'Deliver reliable multi-region model routing for global teams.',
-          bullets: ['Scoped keys and group policies', 'Dedicated sandbox validation'],
-        },
-        {
-          num: '03',
-          title: 'Ecosystem Tooling',
-          desc: 'Pre-wire IDEs, agents, and developer workflows cleanly.',
-          bullets: ['Drop-in OpenAI and Anthropic URLs', 'Fast developer test quotas'],
-        },
-      ],
-    },
-    steps: {
-      index: '02',
-      title: 'Onboarding flow',
-      items: [
-        { num: '01', title: 'Align scope', desc: 'Confirm model coverage and regions.' },
-        { num: '02', title: 'Sandbox verify', desc: 'Validate keys, latency, and payloads.' },
-        { num: '03', title: 'Go live', desc: 'Launch with continuous health monitoring.' },
-      ],
-    },
-    cta: {
-      title: 'Have an integration in mind',
-      subtitle: 'Share a short brief and our engineering team will follow up.',
-      primary: 'Contact us',
-      secondary: 'Browse models',
-    },
-  },
-  contact: {
-    title: 'Contact us',
-    subtitle: 'Enterprise routing, partner integrations, or technical questions.',
-    directTitle: 'Direct channels',
-    emailLabel: 'Support email',
-    emailDefaultHint: 'Default support desk',
-    phoneLabel: 'Phone',
-    addressLabel: 'Operations',
-    addressFallback: 'Singapore · Tokyo · Silicon Valley 24/7 Ops',
-    copyBtn: 'Copy',
-    copiedBtn: 'Copied',
-    briefCopiedToast: 'Inquiry brief copied to clipboard',
-    docsCta: 'Read API docs',
-    composerTitle: 'Compose a quick brief',
-    topicLabel: 'Topic',
-    modalityLabel: 'Modalities',
-    scaleLabel: 'Estimated volume',
-    orgLabel: 'Team or company',
-    orgPlaceholder: 'e.g. Acme AI Studio',
-    replyLabel: 'Reply email or contact',
-    replyPlaceholder: 'name@company.com',
-    noteLabel: 'Notes',
-    notePlaceholder: 'Target models, preferred regions, or protocol needs...',
-    previewLabel: 'Brief preview',
-    copyBriefBtn: 'Copy brief',
-    mailtoBtn: 'Send via email app',
-    topics: [
-      { id: 'enterprise', label: 'Enterprise & High QPS' },
-      { id: 'partner', label: 'Ecosystem Partnership' },
-      { id: 'supply', label: 'Compute Supply' },
-      { id: 'support', label: 'Technical Support' },
+    headline: ['One API.', 'Every', 'model.'], greeting: 'Hello!',
+    filter: 'Model type', other: 'Other providers', terms: 'Actual charges depend on your group and billing rules.',
+    rate: { input: 'Input', output: 'Output', request: 'request', image: 'image', second: 'second', tokens: '1M tokens', details: 'View pricing rules' },
+    pause: 'Pause animation', play: 'Resume animation',
+    search: 'Search models and providers',
+    directory: 'Models & pricing', all: 'All', price: 'Base rate',
+    start: 'Make your first API call',
+    steps: [
+      ['Create an API key', 'Choose a group, spending limit and expiration date.'],
+      ['Check your access', 'List the model IDs available to your key.'],
+      ['Example request', 'Choose a model you can access, run the example locally and check your logs.'],
     ],
-    modalities: ['Text Reasoning', 'Seed-Audio Speech', 'Async Video', 'Vision'],
-    scales: ['Prototype', '100k+ Tokens/day', 'Million+ Scale', 'Dedicated Setup'],
+    logs: 'View logs',
+    env: 'Set LAIAI_API_KEY in your local environment first.', docs: 'Read API docs',
+    model: 'Choose a model', apiDetails: 'Model API details', copy: 'Copy code', copied: 'Copied', failed: 'Copy failed. Select manually.',
+    try: 'Browse matching models', provider: 'View provider models', example: 'Example',
   },
 };
-
-const BUNDLES: Record<string, PortalCopyBundle> = {
-  zh: ZH_COPY,
-  'zh-TW': ZH_TW_COPY,
-  en: EN_COPY,
+const es: typeof zh = {
+  nav: {
+    home: 'Inicio', models: 'Centro de modelos', docs: 'Documentación API', partners: 'Colaboraciones',
+    about: 'Nosotros', contact: 'Contacto', login: 'Iniciar sesión', register: 'Registrarse', dashboard: 'Abrir consola',
+    searchTrigger: 'Buscar modelos', searchPlaceholder: 'Busca por modelo, ID o proveedor',
+    themeSwitchTitle: 'Cambiar tema', menu: 'Abrir menú', navigation: 'Navegación principal',
+  },
+  footer: { tagline: 'Pasarela de modelos de IA', terms: 'Condiciones de uso', privacy: 'Privacidad' },
+  home: {
+    headline: ['Una API.', 'Todos los', 'modelos.'], greeting: '¡Hola!',
+    filter: 'Tipo de modelo', other: 'Otros proveedores', terms: 'El coste final depende del grupo y las reglas de facturación.',
+    rate: { input: 'Entrada', output: 'Salida', request: 'solicitud', image: 'imagen', second: 'segundo', tokens: '1 M de tokens', details: 'Ver tarifas' },
+    pause: 'Pausar animación', play: 'Reanudar animación',
+    search: 'Buscar modelos o proveedores',
+    directory: 'Modelos y precios', all: 'Todos', price: 'Tarifa base',
+    start: 'Tu primera llamada a la API',
+    steps: [
+      ['Crear una clave API', 'Elige un grupo, un límite de gasto y una fecha de caducidad.'],
+      ['Comprobar el acceso', 'Consulta los identificadores de los modelos disponibles para tu clave.'],
+      ['Ejemplo de solicitud', 'Elige un modelo disponible, ejecuta el ejemplo en tu equipo y revisa los registros.'],
+    ],
+    logs: 'Ver registros', env: 'Define la variable de entorno LAIAI_API_KEY con tu clave.', docs: 'Ver documentación',
+    model: 'Elegir un modelo', apiDetails: 'API del modelo', copy: 'Copiar código', copied: 'Copiado', failed: 'No se pudo copiar. Selecciona el texto.',
+    try: 'Ver coincidencias', provider: 'Ver modelos del proveedor', example: 'Ejemplo',
+  },
 };
+const pt: typeof zh = {
+  nav: {
+    home: 'Início', models: 'Central de modelos', docs: 'Documentação da API', partners: 'Parcerias',
+    about: 'Sobre nós', contact: 'Contato', login: 'Entrar', register: 'Criar conta', dashboard: 'Abrir console',
+    searchTrigger: 'Buscar modelos', searchPlaceholder: 'Busque por modelo, ID ou provedor',
+    themeSwitchTitle: 'Alternar tema', menu: 'Abrir menu', navigation: 'Navegação principal',
+  },
+  footer: { tagline: 'Gateway de modelos de IA', terms: 'Termos de uso', privacy: 'Privacidade' },
+  home: {
+    headline: ['Uma API.', 'Todos os', 'modelos.'], greeting: 'Olá!',
+    filter: 'Tipo de modelo', other: 'Outros provedores', terms: 'O valor final depende do grupo e das regras de cobrança.',
+    rate: { input: 'Entrada', output: 'Saída', request: 'solicitação', image: 'imagem', second: 'segundo', tokens: '1 mi de tokens', details: 'Ver tarifas' },
+    pause: 'Pausar animação', play: 'Retomar animação',
+    search: 'Buscar modelos ou provedores',
+    directory: 'Modelos e preços', all: 'Todos', price: 'Tarifa base',
+    start: 'Sua primeira chamada à API',
+    steps: [
+      ['Criar chave de API', 'Escolha o grupo, o limite de gastos e a data de validade.'],
+      ['Verificar o acesso', 'Consulte os IDs dos modelos disponíveis para a sua chave.'],
+      ['Exemplo de solicitação', 'Escolha um modelo disponível, execute o exemplo localmente e confira os registros.'],
+    ],
+    logs: 'Ver registros', env: 'Defina a variável de ambiente LAIAI_API_KEY com sua chave.', docs: 'Ver documentação',
+    model: 'Escolher um modelo', apiDetails: 'API do modelo', copy: 'Copiar código', copied: 'Copiado', failed: 'Não foi possível copiar. Selecione o texto.',
+    try: 'Ver resultados', provider: 'Ver modelos do provedor', example: 'Exemplo',
+  },
+};
+const ja: typeof zh = {
+  nav: {
+    home: 'ホーム', models: 'モデルセンター', docs: 'API ドキュメント', partners: 'パートナー',
+    about: '私たちについて', contact: 'お問い合わせ', login: 'ログイン', register: '新規登録', dashboard: 'コンソールを開く',
+    searchTrigger: 'モデルを検索', searchPlaceholder: 'モデル名、ID、提供元で検索',
+    themeSwitchTitle: 'テーマを切り替え', menu: 'メニューを開く', navigation: 'メインナビゲーション',
+  },
+  footer: { tagline: 'AI モデルゲートウェイ', terms: '利用規約', privacy: 'プライバシーポリシー' },
+  home: {
+    headline: ['ひとつのAPIで', '全モデル', 'へ。'], greeting: 'こんにちは！',
+    filter: 'モデルの種類', other: 'その他の提供元', terms: '実際の料金はグループと課金ルールによって異なります。',
+    rate: { input: '入力', output: '出力', request: '回', image: '枚', second: '秒', tokens: '100万トークン', details: '料金の詳細' },
+    pause: 'アニメーションを一時停止', play: 'アニメーションを再開',
+    search: 'モデルや提供元を検索',
+    directory: 'モデルと料金', all: 'すべて', price: '基本料金',
+    start: 'はじめての API 呼び出し',
+    steps: [
+      ['API キーを作成', 'コンソールでグループ、利用上限、有効期限を設定します。'],
+      ['利用できるモデルを確認', 'このキーで使えるモデルの ID を取得します。'],
+      ['モデルの呼び出し例', '利用できるモデルを選び、手元でサンプルを実行してログを確認します。'],
+    ],
+    logs: 'ログを見る', env: '環境変数 LAIAI_API_KEY にキーを設定してください。', docs: 'ドキュメントを読む',
+    model: 'モデルを選択', apiDetails: 'モデル API の詳細', copy: 'コードをコピー', copied: 'コピーしました', failed: 'コピーできませんでした。手動で選択してください。',
+    try: '検索結果を見る', provider: '提供元のモデルを見る', example: '実行例',
+  },
+};
+const ko: typeof zh = {
+  nav: {
+    home: '홈', models: '모델 센터', docs: 'API 문서', partners: '파트너십',
+    about: '소개', contact: '문의', login: '로그인', register: '회원가입', dashboard: '콘솔 열기',
+    searchTrigger: '모델 검색', searchPlaceholder: '모델 이름, ID 또는 제공업체로 검색',
+    themeSwitchTitle: '테마 전환', menu: '메뉴 열기', navigation: '기본 탐색',
+  },
+  footer: { tagline: 'AI 모델 게이트웨이', terms: '이용약관', privacy: '개인정보 처리방침' },
+  home: {
+    headline: ['하나의 API로', '모든', '모델을.'], greeting: '안녕하세요!',
+    filter: '모델 유형', other: '기타 제공업체', terms: '실제 요금은 그룹 및 과금 정책에 따라 달라집니다.',
+    rate: { input: '입력', output: '출력', request: '요청', image: '장', second: '초', tokens: '100만 토큰', details: '요금 안내' },
+    pause: '애니메이션 일시 정지', play: '애니메이션 재생',
+    search: '모델 또는 제공업체 검색',
+    directory: '모델 및 요금', all: '전체', price: '기본 요금',
+    start: '첫 API 호출하기',
+    steps: [
+      ['API 키 만들기', '콘솔에서 그룹, 지출 한도, 만료일을 설정하세요.'],
+      ['접근 권한 확인', '이 키로 호출할 수 있는 모델 ID를 조회하세요.'],
+      ['모델 요청 예시', '사용 가능한 모델을 선택하고 로컬에서 예제를 실행한 뒤 로그를 확인하세요.'],
+    ],
+    logs: '로그 보기', env: '먼저 환경 변수 LAIAI_API_KEY에 키를 설정하세요.', docs: 'API 문서 보기',
+    model: '모델 선택', apiDetails: '모델 API 상세 정보', copy: '코드 복사', copied: '복사됨', failed: '복사하지 못했습니다. 직접 선택하세요.',
+    try: '검색 결과 보기', provider: '제공업체의 모델 보기', example: '사용 예시',
+  },
+};
+const th: typeof zh = {
+  nav: {
+    home: 'หน้าแรก', models: 'ศูนย์โมเดล', docs: 'เอกสาร API', partners: 'พันธมิตร',
+    about: 'เกี่ยวกับเรา', contact: 'ติดต่อเรา', login: 'เข้าสู่ระบบ', register: 'สมัครสมาชิก', dashboard: 'เปิดคอนโซล',
+    searchTrigger: 'ค้นหาโมเดล', searchPlaceholder: 'ค้นหาด้วยชื่อโมเดล ID หรือผู้ให้บริการ',
+    themeSwitchTitle: 'เปลี่ยนธีม', menu: 'เปิดเมนู', navigation: 'เมนูหลัก',
+  },
+  footer: { tagline: 'เกตเวย์โมเดล AI', terms: 'ข้อกำหนดการใช้งาน', privacy: 'นโยบายความเป็นส่วนตัว' },
+  home: {
+    headline: ['API เดียว', 'เชื่อมต่อ', 'ทุกโมเดล'], greeting: 'สวัสดี!',
+    filter: 'ประเภทโมเดล', other: 'ผู้ให้บริการอื่น', terms: 'ค่าใช้จ่ายจริงขึ้นอยู่กับกลุ่มและเงื่อนไขการคิดค่าบริการ',
+    rate: { input: 'ขาเข้า', output: 'ขาออก', request: 'คำขอ', image: 'ภาพ', second: 'วินาที', tokens: '1 ล้านโทเคน', details: 'ดูอัตราค่าบริการ' },
+    pause: 'หยุดภาพเคลื่อนไหวชั่วคราว', play: 'เล่นภาพเคลื่อนไหวต่อ',
+    search: 'ค้นหาโมเดลหรือผู้ให้บริการ',
+    directory: 'โมเดลและราคา', all: 'ทั้งหมด', price: 'ราคาพื้นฐาน',
+    start: 'เรียกใช้ API ครั้งแรก',
+    steps: [
+      ['สร้างคีย์ API', 'เลือกกลุ่ม กำหนดวงเงินและวันหมดอายุในคอนโซล'],
+      ['ตรวจสอบสิทธิ์', 'ดูรายการ ID ของโมเดลที่เรียกใช้ได้ด้วยคีย์นี้'],
+      ['ตัวอย่างคำขอ', 'เลือกโมเดลที่ใช้ได้ เรียกใช้โค้ดตัวอย่างในเครื่อง แล้วตรวจสอบบันทึก'],
+    ],
+    logs: 'ดูบันทึก', env: 'ตั้งค่าคีย์ในตัวแปรสภาพแวดล้อม LAIAI_API_KEY ก่อน', docs: 'อ่านเอกสาร API',
+    model: 'เลือกโมเดล', apiDetails: 'รายละเอียด API ของโมเดล', copy: 'คัดลอกโค้ด', copied: 'คัดลอกแล้ว', failed: 'คัดลอกไม่สำเร็จ โปรดเลือกข้อความเอง',
+    try: 'ดูผลการค้นหา', provider: 'ดูโมเดลของผู้ให้บริการ', example: 'ตัวอย่าง',
+  },
+};
+const vi: typeof zh = {
+  nav: {
+    home: 'Trang chủ', models: 'Trung tâm mô hình', docs: 'Tài liệu API', partners: 'Đối tác',
+    about: 'Giới thiệu', contact: 'Liên hệ', login: 'Đăng nhập', register: 'Đăng ký', dashboard: 'Mở bảng điều khiển',
+    searchTrigger: 'Tìm mô hình', searchPlaceholder: 'Tìm theo tên, ID hoặc nhà cung cấp',
+    themeSwitchTitle: 'Đổi giao diện', menu: 'Mở trình đơn', navigation: 'Điều hướng chính',
+  },
+  footer: { tagline: 'Cổng kết nối mô hình AI', terms: 'Điều khoản sử dụng', privacy: 'Quyền riêng tư' },
+  home: {
+    headline: ['Một API.', 'Mọi', 'mô hình.'], greeting: 'Xin chào!',
+    filter: 'Loại mô hình', other: 'Nhà cung cấp khác', terms: 'Chi phí thực tế tùy thuộc vào nhóm và quy tắc tính phí.',
+    rate: { input: 'Đầu vào', output: 'Đầu ra', request: 'yêu cầu', image: 'ảnh', second: 'giây', tokens: '1 triệu token', details: 'Xem cách tính phí' },
+    pause: 'Tạm dừng hoạt ảnh', play: 'Tiếp tục hoạt ảnh',
+    search: 'Tìm mô hình hoặc nhà cung cấp',
+    directory: 'Mô hình và giá', all: 'Tất cả', price: 'Giá cơ bản',
+    start: 'Gọi API lần đầu',
+    steps: [
+      ['Tạo khóa API', 'Chọn nhóm, hạn mức chi tiêu và ngày hết hạn trong bảng điều khiển.'],
+      ['Kiểm tra quyền truy cập', 'Xem ID của các mô hình mà khóa của bạn có thể gọi.'],
+      ['Ví dụ gọi mô hình', 'Chọn mô hình bạn có quyền sử dụng, chạy mã mẫu trên máy rồi kiểm tra nhật ký.'],
+    ],
+    logs: 'Xem nhật ký', env: 'Đặt khóa vào biến môi trường LAIAI_API_KEY trước khi chạy.', docs: 'Đọc tài liệu API',
+    model: 'Chọn mô hình', apiDetails: 'Chi tiết API của mô hình', copy: 'Sao chép mã', copied: 'Đã sao chép', failed: 'Không thể sao chép. Hãy chọn văn bản thủ công.',
+    try: 'Xem kết quả', provider: 'Xem mô hình của nhà cung cấp', example: 'Ví dụ',
+  },
+};
+export const portalCopy: Record<string, typeof zh> = { zh, 'zh-TW': tw, en, es, pt, ja, ko, th, vi };
 
 export function usePortalCraftCopy() {
   const { i18n } = useTranslation();
   const lang = resolveContentLang(i18n.language);
-  const copy = BUNDLES[lang] || ZH_COPY;
-  return {
-    lang,
-    isEn: lang === 'en',
-    copy,
-  };
+  return { lang, isEn: lang === 'en', copy: portalCopy[lang] || en };
 }

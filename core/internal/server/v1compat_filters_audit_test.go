@@ -192,7 +192,7 @@ func TestV1LogsFiltersAndRPM(t *testing.T) {
 		adminOrg, adminUID, vipKeyID, twoDaysAgoTS)
 
 	// 15-minute datetime range in Asia/Shanghai should exclude 2-day-old archive row and yield rpm = 6 / 15 = 0.4
-	winStartLocal := nowUTC.Add(-15*time.Minute).In(shanghai).Format("2006-01-02 15:04:05")
+	winStartLocal := nowUTC.Add(-15 * time.Minute).In(shanghai).Format("2006-01-02 15:04:05")
 	winEndLocal := nowUTC.In(shanghai).Format("2006-01-02 15:04:05")
 	baseQuery := fmt.Sprintf("/api/v1/logs?page=1&per_page=20&start_date=%s&end_date=%s",
 		url.QueryEscape(winStartLocal), url.QueryEscape(winEndLocal))
@@ -585,5 +585,54 @@ func TestV1FinanceAdminAndArkFilters(t *testing.T) {
 	}
 	if _, ok := emptyUsr["items"].([]any); !ok {
 		t.Fatalf("expected non-null [] items in admin users response, got %T", emptyUsr["items"])
+	}
+}
+
+func TestV1FinanceLocalMidnightAndCalendarDays(t *testing.T) {
+	srv, db := setupRelayServer(t)
+	token, user, org := registerAdminWithOrg(t, srv, db, "midnight@example.com", "Midnight")
+	loc, _ := parseRequestTimezone("Asia/Shanghai")
+	now := time.Now().In(loc)
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	srv.srv.now = func() time.Time { return today.Add(2 * time.Minute).UTC() }
+	yesterday := today.AddDate(0, 0, -1)
+	ymd := yesterday.Format(time.DateOnly)
+	if err := db.Exec(`INSERT INTO logs (org_id, user_id, api_key_id, request_id, model, modality, channel_id, provider, status, status_code, prompt_tokens, completion_tokens, cost_usd, group_name, created_at)
+		VALUES (?, ?, 0, 'late', 'midnight', 'chat', 1, 'openai', 'success', 200, 10, 9, 1.25, 'default', ?),
+		(?, ?, 0, 'unsettled', 'pending', 'chat', 1, 'openai', 'pending', 200, 10, 0, 0, 'default', ?)`,
+		org, user, today.Add(-time.Minute).UTC(), org, user, today.Add(-time.Minute).UTC()).Error; err != nil {
+		t.Fatal(err)
+	}
+	const path = "/api/v1/finance/daily-stats"
+	for _, stage := range []string{"before-rollup", "after-rollup"} {
+		if stage == "after-rollup" {
+			if _, err := invocation.SyncDailyStatsRange(context.Background(), db, loc, yesterday, today); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, query := range []string{"", "?start_date=" + ymd + "&end_date=" + ymd} {
+			w, data := doWithTimezone(t, srv, "GET", path+query, token, loc.String())
+			if w.Code != http.StatusOK {
+				t.Fatalf("finance %s %s: status %d", stage, query, w.Code)
+			}
+			models := data["model_stats"].([]any)
+			if len(models) != 1 || models[0].(map[string]any)["count"] != float64(1) || models[0].(map[string]any)["total_cost"] != 1.25 {
+				t.Errorf("finance %s %s: models = %v", stage, query, models)
+			}
+			found := false
+			for _, value := range data["daily_stats"].([]any) {
+				day := value.(map[string]any)
+				if day["date"] == ymd {
+					found = day["total_requests"] == float64(1) && day["total_tokens"] == float64(19) && day["total_cost"] == 1.25
+				}
+			}
+			if !found {
+				t.Errorf("finance %s %s: expected one settled request on %s", stage, query, ymd)
+			}
+		}
+	}
+	_, spring := doWithTimezone(t, srv, "GET", path+"?start_date=2025-03-08&end_date=2025-03-10", token, "America/New_York")
+	if rows := spring["daily_stats"].([]any); len(rows) != 3 || rows[2].(map[string]any)["date"] != "2025-03-10" {
+		t.Errorf("calendar days spanning spring DST: got %d, want 3", len(rows))
 	}
 }

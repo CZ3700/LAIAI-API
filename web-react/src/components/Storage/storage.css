@@ -1,0 +1,51 @@
+.storage-panel { max-width: 1000px; min-width: 0; overflow-wrap: anywhere; }
+.storage-panel section, .storage-panel details {
+  padding-block: 20px;
+  border-block-start: 1px solid var(--ui-line);
+}
+.storage-panel section .ant-form-item { margin-block: 12px 0; }
+.storage-panel h3, .storage-panel summary { margin: 0; font-size: 16px; font-weight: 600; color: var(--ui-ink); }
+.storage-panel summary { cursor: pointer; }
+.storage-panel details p, .storage-panel dd { margin: 8px 0 12px; color: var(--ui-muted); }
+.storage-heading, .storage-check, .storage-buckets, .storage-providers {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.storage-heading { justify-content: space-between; }
+.storage-providers { align-items: stretch; margin-block: 8px 22px; }
+.storage-providers button, .storage-buckets button {
+  min-height: 44px;
+  padding: 12px;
+  text-align: start;
+  border: 1px solid var(--ui-line);
+  border-radius: 7px;
+  color: var(--ui-ink);
+  background-color: var(--ui-panel);
+  font: inherit;
+  cursor: pointer;
+}
+.storage-providers button { flex: 1 1 125px; }
+.storage-buckets { max-height: 240px; overflow: auto; margin-top: 8px; padding: 2px; }
+.storage-buckets button { max-width: 100%; padding-block: 6px; }
+.storage-panel button[aria-pressed="true"] {
+  background: var(--ui-tint);
+  color: var(--ui-accent);
+  border-color: currentColor;
+}
+.storage-panel button[aria-pressed]:is(:hover, :focus-visible) { border-color: var(--ui-accent); }
+.storage-panel button[aria-pressed] span { display: block; margin-top: 3px; font-size: 13px; color: var(--ui-muted); }
+.storage-panel button[aria-pressed="true"] span { color: var(--ui-accent); }
+.storage-pair { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 16px; }
+.storage-pair .ant-radio-group { display: flex; flex-wrap: wrap; }
+.storage-pair .ant-radio-wrapper { min-height: 34px; align-items: center; }
+.storage-check { margin-block-start: 16px; }
+.storage-check > span { flex: 1 1 200px; }
+.storage-warning { color: var(--ui-error); margin: 8px 0 0; }
+.storage-success { color: var(--ui-success); }
+@media (max-width: 767px) {
+  .storage-pair { grid-template-columns: minmax(0,1fr); gap: 4px; }
+  .storage-pair .ant-radio-wrapper { min-height: 40px; }
+  .storage-panel button[aria-pressed] { padding: 10px; }
+}

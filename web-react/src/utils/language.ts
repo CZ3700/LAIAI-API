@@ -1,15 +1,41 @@
+import { preferences } from './preferences.ts';
 /** 语言代码 → 显示名称 */
 export const LANG_NAME_MAP: Record<string, string> = {
   zh: '简体中文',
   'zh-TW': '繁體中文',
   en: 'English',
+  es: 'Español',
+  pt: 'Português',
+  ja: '日本語',
+  ko: '한국어',
+  th: 'ไทย',
+  vi: 'Tiếng Việt',
 };
+
+export const uiLanguages = Object.keys(LANG_NAME_MAP);
 
 export function normalizeLanguage(lang?: string): string {
   const c = resolveContentLang(lang);
   if (c === 'zh-TW') return 'zhTW';
-  if (c === 'en') return 'en';
-  return 'zh';
+  return uiLanguages.includes(c) ? c : 'zh';
+}
+
+type LanguageSettings = {
+  supported_languages?: string[];
+  enable_multilingual?: boolean;
+  default_language?: string;
+};
+
+export function availableLanguages(site?: LanguageSettings): string[] {
+  if (site?.enable_multilingual === false) return [resolveContentLang(normalizeLanguage(site.default_language))];
+  const enabled = (site?.supported_languages || []).map(resolveContentLang).filter(code => uiLanguages.includes(code));
+  return enabled.length ? [...new Set(enabled)] : uiLanguages;
+}
+
+export function preferredLanguage(site: LanguageSettings, preference?: string | null) {
+  const languages = availableLanguages(site);
+  const ordered = [preference, site.default_language].filter(Boolean).map(raw => resolveContentLang(raw ?? undefined));
+  return normalizeLanguage(ordered.find(code => languages.includes(code)) || languages[0]);
 }
 
 /** 内容/文档语言：保留 zh-TW，其余区域码收成主语言（zh-CN → zh） */
@@ -39,8 +65,22 @@ export function isTraditionalChineseLang(lang?: string): boolean {
   return resolveContentLang(lang) === 'zh-TW';
 }
 
+// Text generation is a product category. Older servers still return Chat
+// and use it for route names, billing rules and log filters.
+export const textModelAliases = [
+  'chat', 'llm', 'text', '聊天', '对话', '對話', '文本对话', '文本對話', '文本', '文字', '大语言模型', '大語言模型',
+  'texto', 'テキスト', '텍스트', 'ข้อความ', 'văn bản',
+];
+
+export function isTextModelType(name?: string | null): boolean {
+  return !!name && textModelAliases.includes(name.trim().toLowerCase());
+}
+
 const SYS_CLASSIFICATION_KEY_MAP: Record<string, string> = {
-  聊天: 'chat',
+  图像: 'image',
+  圖像: 'image',
+  语音: 'audio',
+  語音: 'audio',
   视频: 'video',
   图片: 'image',
   音频: 'audio',
@@ -144,16 +184,44 @@ export function localizeClassificationName(
 ): string {
   if (!item) return '';
   const name = item.name || '';
-  if (isEnglishLang(lang)) {
+  const code = resolveContentLang(lang);
+  if (isTextModelType(name) || isTextModelType(item.name_en)) {
+    return t('models.sys_names.chat', code.startsWith('zh') ? '文本' : 'LLM');
+  }
+  if (code !== 'zh' && code !== 'zh-TW') {
     if (name === '未分类') return t('common.unclassified', 'Unclassified');
     if (name === '其他') return t('common.other', 'Other');
+    const key = SYS_CLASSIFICATION_KEY_MAP[name];
+    if (key && code !== 'en') return t(`models.sys_names.${key}`, item.name_en || name);
     if (item.name_en && item.name_en.trim()) return item.name_en;
+    if (key) return t(`models.sys_names.${key}`, name);
   }
   if (isTraditionalChineseLang(lang)) {
+    const traditional: Record<string, string> = { 图像: '圖像', 语音: '語音' };
+    if (traditional[name]) return traditional[name];
     const sysKey = SYS_CLASSIFICATION_KEY_MAP[name];
     if (sysKey) return t(`models.sys_names.${sysKey}`, name);
   }
   return name || item.name_en || '';
+}
+
+export function localizeGroupName(
+  group: { name?: string; display_name?: string; display_name_en?: string; is_default?: boolean },
+  lang: string,
+  defaultLabel: string,
+) {
+  const name = group.name?.trim() || '';
+  const display = group.display_name?.trim() || '';
+  const code = resolveContentLang(lang);
+  if (group.is_default || name.toLowerCase() === 'default' || ['默认分组', '預設分組'].includes(display)) {
+    return code === 'zh' && display ? display : defaultLabel;
+  }
+  if (code !== 'zh' && code !== 'zh-TW') {
+    const translated = group.display_name_en?.trim();
+    if (translated) return translated;
+    if (name && !/[\u3400-\u9fff]/.test(name) && /[\u3400-\u9fff]/.test(display)) return name;
+  }
+  return display || name;
 }
 
 export function localizeFeatureTag(
@@ -192,13 +260,13 @@ const USER_LANGUAGE_KEY = 'laiai_user_language';
 
 /** 读取用户手动选择的语言；无记录返回 null */
 export function getUserLanguagePreference(): string | null {
-  const preferred = localStorage.getItem(USER_LANGUAGE_KEY);
-  return preferred && preferred.trim() ? preferred : null;
+  const preferred = preferences.getItem(USER_LANGUAGE_KEY);
+  return preferred && uiLanguages.includes(resolveContentLang(preferred)) ? preferred : null;
 }
 
 /** 持久化用户手动语言偏好，并清理旧 detector 缓存键 */
 export function persistUserLanguagePreference(lng: string): void {
-  localStorage.setItem(USER_LANGUAGE_KEY, lng);
+  preferences.setItem(USER_LANGUAGE_KEY, lng);
   // 旧版 LanguageDetector 会把浏览器语言写入此键，干扰「站点默认语言」逻辑
-  localStorage.removeItem('i18nextLng');
+  preferences.removeItem('i18nextLng');
 }

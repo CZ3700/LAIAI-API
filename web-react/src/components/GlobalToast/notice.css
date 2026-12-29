@@ -1,0 +1,35 @@
+.laiai-notice {
+  position: fixed;
+  z-index: 100000;
+  pointer-events: none;
+  inset-inline: 0;
+  bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(30rem, 100% - 28px);
+  margin-inline: auto;
+  padding: 11px 16px;
+  border: 1px solid var(--ui-border);
+  border-radius: 9px;
+  font: 500 14px/1.5 var(--sans);
+  color: var(--ui-ink);
+  background: var(--ui-panel);
+  box-shadow: 0 6px 28px #1819131c, 0 1px 4px #1819130d;
+}
+.laiai-notice > span { display: flex; flex: none; color: var(--ui-muted); }
+.laiai-notice[data-type="success"] > span { color: #367260; }
+[data-theme="dark"] .laiai-notice[data-type="success"] > span { color: #87c8b1; }
+.laiai-notice:is([data-type="warning"], [data-type="error"]) > span { color: var(--ui-accent); }
+.laiai-notice > div { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.laiai-notice p { margin: 3px 0 0; font-size: 13px; font-weight: 400; color: var(--ui-muted); }
+@media (prefers-reduced-motion: no-preference) {
+  .laiai-notice { animation: notice-in 160ms ease-out; }
+  .laiai-notice.is-leaving { animation: notice-in 140ms ease-in reverse forwards; }
+  @keyframes notice-in {
+    from { opacity: 0; transform: translateY(5px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+}

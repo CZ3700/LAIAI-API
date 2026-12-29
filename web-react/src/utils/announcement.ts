@@ -1,4 +1,5 @@
 import i18n from 'i18next';
+import type { Announcement } from '../types';
 import { sanitizeHtml } from './sanitize';
 
 /**
@@ -43,4 +44,10 @@ export function getAnnouncementDisplayTime(item: {
     return item.updated_at;
   }
   return item.created_at || '';
+}
+
+export function sortAnnouncements<T extends Pick<Announcement, 'id' | 'is_pinned' | 'sort_order'>>(items: T[]): T[] {
+  return [...items].sort((a, b) =>
+    b.is_pinned - a.is_pinned || (b.sort_order ?? 0) - (a.sort_order ?? 0) || b.id - a.id,
+  );
 }

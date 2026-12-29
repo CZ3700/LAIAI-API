@@ -1168,7 +1168,7 @@ func (s *Server) v1ExportLogs(c *gin.Context) {
 	var rows []invocation.Invocation
 	if err := s.applyV1LogFilters(c, isAdmin, claims.OrgID).
 		Select("created_at, request_id, model, status_code, duration_ms, prompt_tokens, completion_tokens, cost_usd").
-		Order("id DESC").Limit(5000).Find(&rows).Error; err != nil {
+		Order("created_at DESC, id DESC").Limit(5000).Find(&rows).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "export logs failed")
 		return
 	}
@@ -1179,7 +1179,7 @@ func (s *Server) v1ExportLogs(c *gin.Context) {
 	_ = w.Write([]string{"time", "log_id", "model", "status_code", "latency_ms", "prompt_tokens", "completion_tokens", "cost_usd"})
 	for _, r := range rows {
 		_ = w.Write([]string{
-			r.CreatedAt.UTC().Format(time.RFC3339), r.RequestID, r.Model,
+			r.CreatedAt.UTC().Format(time.RFC3339), csvSafe(r.RequestID), csvSafe(r.Model),
 			strconv.Itoa(r.StatusCode), strconv.Itoa(r.DurationMs),
 			strconv.FormatInt(r.PromptTokens, 10), strconv.FormatInt(r.CompletionTokens, 10), r.CostUSD.String(),
 		})
@@ -1384,7 +1384,11 @@ func (s *Server) applyV1TaskInvocationFilters(c *gin.Context, isAdmin bool, orgI
 		q = q.Where(`LOWER(request_id) LIKE ? ESCAPE '\' OR LOWER(upstream_request_id) LIKE ? ESCAPE '\'`, pat, pat)
 	}
 	// Exclude invocation rows already represented by an async tasks row.
-	q = q.Where("NOT EXISTS (SELECT 1 FROM tasks tk WHERE tk.task_id = logs.request_id)")
+	if source == archivedLogList {
+		q = q.Where("NOT EXISTS (SELECT 1 FROM tasks tk WHERE tk.task_id = logs_archive.request_id)")
+	} else {
+		q = q.Where("NOT EXISTS (SELECT 1 FROM tasks tk WHERE tk.task_id = logs.request_id)")
+	}
 	return q
 }
 
@@ -1451,9 +1455,65 @@ func (s *Server) formatInvocationRowsForTaskLogs(c *gin.Context, rows []invocati
 
 type mergedTaskLogItem struct {
 	inv *invocation.Invocation
-	ts  time.Time
-	id  uint64
 	row gin.H
+}
+
+type historyKey struct {
+	ID     uint64
+	Origin int
+}
+
+// The 5,000-row CSV cap must not limit navigation. Sort only IDs and
+// timestamps from both already scoped queries, then hydrate at most one
+// page. Origin is a stable tie breaker for matching IDs across tables.
+func (s *Server) taskLogPage(c *gin.Context, tasks, logs *gorm.DB, offset, size int, staff bool) ([]mergedTaskLogItem, error) {
+	var keys []historyKey
+	err := s.readOnly().WithContext(c.Request.Context()).
+		Table("(? UNION ALL ?) AS history",
+			tasks.Session(&gorm.Session{}).Select("id, submitted_at AS event_at, 0 AS origin"),
+			logs.Session(&gorm.Session{}).Select("id, created_at AS event_at, 1 AS origin")).
+		Select("id, origin").Order("event_at DESC, id DESC, origin ASC").
+		Offset(offset).Limit(size).Scan(&keys).Error
+	if err != nil {
+		return nil, err
+	}
+
+	var taskIDs, logIDs []uint64
+	for _, key := range keys {
+		if key.Origin == 0 {
+			taskIDs = append(taskIDs, key.ID)
+		} else {
+			logIDs = append(logIDs, key.ID)
+		}
+	}
+	byKey := make(map[historyKey]mergedTaskLogItem, len(keys))
+	if len(taskIDs) > 0 {
+		var rows []task.Task
+		if err := tasks.Where("id IN ?", taskIDs).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		formatted := s.formatV1TaskRows(s.readOnly().WithContext(c.Request.Context()), rows, staff)
+		for i, r := range rows {
+			byKey[historyKey{ID: r.ID}] = mergedTaskLogItem{row: formatted[i]}
+		}
+	}
+	if len(logIDs) > 0 {
+		var rows []invocation.Invocation
+		if err := logs.Where("id IN ?", logIDs).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		formatted := s.formatInvocationRowsForTaskLogs(c, rows, staff)
+		for i, r := range rows {
+			byKey[historyKey{ID: r.ID, Origin: 1}] = mergedTaskLogItem{row: formatted[i], inv: &rows[i]}
+		}
+	}
+	page := make([]mergedTaskLogItem, 0, len(keys))
+	for _, key := range keys {
+		if item, ok := byKey[key]; ok {
+			page = append(page, item)
+		}
+	}
+	return page, nil
 }
 
 func (s *Server) v1ListTaskLogs(c *gin.Context) {
@@ -1489,49 +1549,15 @@ func (s *Server) v1ListTaskLogs(c *gin.Context) {
 		return
 	}
 	total := taskTotal + invTotal
-	offset := (page - 1) * pageSize
-	fetchLimit := min(5000, page*pageSize)
-
-	merged := make([]mergedTaskLogItem, 0, min(fetchLimit, int(total)))
-	if taskTotal > 0 && offset < int(total) {
-		var taskRows []task.Task
-		if err := taskQ.Order("submitted_at DESC, id DESC").Limit(fetchLimit).Find(&taskRows).Error; err != nil {
-			fail(c, http.StatusInternalServerError, "query task logs failed")
-			return
-		}
-		formatted := s.formatV1TaskRows(s.readOnly().WithContext(c.Request.Context()), taskRows, isStaff)
-		for i, t := range taskRows {
-			merged = append(merged, mergedTaskLogItem{ts: t.SubmittedAt, id: t.ID, row: formatted[i]})
-		}
-	}
-	if invTotal > 0 && offset < int(total) {
-		var invRows []invocation.Invocation
-		if err := invQ.Order("created_at DESC, id DESC").Limit(fetchLimit).Find(&invRows).Error; err != nil {
-			fail(c, http.StatusInternalServerError, "query task logs failed")
-			return
-		}
-		formatted := s.formatInvocationRowsForTaskLogs(c, invRows, isStaff)
-		for i, inv := range invRows {
-			merged = append(merged, mergedTaskLogItem{inv: &invRows[i], ts: inv.CreatedAt, id: inv.ID, row: formatted[i]})
-		}
-	}
-	slices.SortFunc(merged, func(a, b mergedTaskLogItem) int {
-		if c := b.ts.Compare(a.ts); c != 0 {
-			return c
-		}
-		if b.id > a.id {
-			return 1
-		}
-		if b.id < a.id {
-			return -1
-		}
-		return 0
-	})
 	out := make([]gin.H, 0, pageSize)
-	if offset < len(merged) {
-		end := min(offset+pageSize, len(merged))
-		s.attachLegacyPreviews(c, merged[offset:end], rank)
-		for _, item := range merged[offset:end] {
+	if total > 0 && int64(page-1) <= (total-1)/int64(pageSize) {
+		merged, err := s.taskLogPage(c, taskQ, invQ, (page-1)*pageSize, pageSize, isStaff)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, "query task logs failed")
+			return
+		}
+		s.attachLegacyPreviews(c, merged, rank)
+		for _, item := range merged {
 			out = append(out, item.row)
 		}
 	}
@@ -1811,6 +1837,7 @@ func (s *Server) v1ExportTaskLogs(c *gin.Context) {
 	claims := mustClaims(c)
 	isAdmin := s.callerIsAdmin(c) && !strings.EqualFold(c.Query("scope"), "self")
 	type exportItem struct {
+		rowID  uint64
 		ts     time.Time
 		id     string
 		model  string
@@ -1821,23 +1848,34 @@ func (s *Server) v1ExportTaskLogs(c *gin.Context) {
 	}
 	items := make([]exportItem, 0, 256)
 	var taskRows []task.Task
-	_ = s.applyV1TaskFilters(c, isAdmin, claims.OrgID).Order("submitted_at DESC, id DESC").Limit(5000).Find(&taskRows).Error
+	if err := s.applyV1TaskFilters(c, isAdmin, claims.OrgID).
+		Select("id, submitted_at, task_id, model, status, est_tokens, actual_tokens, cost_usd").Order("submitted_at DESC, id DESC").Limit(5000).Find(&taskRows).Error; err != nil {
+		fail(c, http.StatusInternalServerError, "export task logs failed")
+		return
+	}
 	for _, r := range taskRows {
 		items = append(items, exportItem{
-			ts: r.SubmittedAt, id: r.TaskID, model: r.Model, status: r.Status,
+			rowID: r.ID, ts: r.SubmittedAt, id: r.TaskID, model: r.Model, status: r.Status,
 			est: r.EstTokens, actual: r.ActualTokens, cost: r.CostUSD.String(),
 		})
 	}
 	var invRows []invocation.Invocation
-	_ = s.applyV1TaskInvocationFilters(c, isAdmin, claims.OrgID).Order("created_at DESC, id DESC").Limit(5000).Find(&invRows).Error
+	if err := s.applyV1TaskInvocationFilters(c, isAdmin, claims.OrgID).
+		Select("id, created_at, request_id, model, status, prompt_tokens, completion_tokens, cost_usd").Order("created_at DESC, id DESC").Limit(5000).Find(&invRows).Error; err != nil {
+		fail(c, http.StatusInternalServerError, "export task logs failed")
+		return
+	}
 	for _, r := range invRows {
 		items = append(items, exportItem{
-			ts: r.CreatedAt, id: r.RequestID, model: r.Model, status: r.Status,
+			rowID: r.ID, ts: r.CreatedAt, id: r.RequestID, model: r.Model, status: r.Status,
 			est: r.PromptTokens, actual: r.CompletionTokens, cost: r.CostUSD.String(),
 		})
 	}
-	slices.SortFunc(items, func(a, b exportItem) int {
-		return b.ts.Compare(a.ts)
+	slices.SortStableFunc(items, func(a, b exportItem) int {
+		if order := b.ts.Compare(a.ts); order != 0 {
+			return order
+		}
+		return cmp.Compare(b.rowID, a.rowID)
 	})
 	if len(items) > 5000 {
 		items = items[:5000]
@@ -1849,7 +1887,7 @@ func (s *Server) v1ExportTaskLogs(c *gin.Context) {
 	_ = w.Write([]string{"submitted_at", "task_id", "model", "status", "est_tokens", "actual_tokens", "cost_usd"})
 	for _, r := range items {
 		_ = w.Write([]string{
-			r.ts.UTC().Format(time.RFC3339), r.id, r.model, r.status,
+			r.ts.UTC().Format(time.RFC3339), csvSafe(r.id), csvSafe(r.model), csvSafe(r.status),
 			strconv.FormatInt(r.est, 10), strconv.FormatInt(r.actual, 10), r.cost,
 		})
 	}

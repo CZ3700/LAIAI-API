@@ -67,7 +67,7 @@ const BindPromptModal: React.FC = () => {
         const boot = await fetchConsoleBootstrap();
         if (boot?.user && !cancelled) {
           latest = { ...user, ...boot.user };
-          setUser(latest, !!sessionStorage.getItem('token'));
+          setUser(latest);
           setDisplayUser(latest);
         }
       } catch {
@@ -85,6 +85,7 @@ const BindPromptModal: React.FC = () => {
   }, [
     isLoggedIn,
     user?.id,
+    user?.org_id,
     user?.role,
     reg?.require_bind_mobile,
     reg?.require_bind_email,

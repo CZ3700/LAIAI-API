@@ -1,0 +1,66 @@
+.console-content .flow-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ui-ink);
+  transition: color .15s;
+}
+.flow-link > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.console-content .flow-link:is(:hover, :focus-visible) { color: var(--ui-accent); text-decoration: underline; }
+.flow-bar, .flow-key-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+.flow-bar { justify-content: space-between; margin-bottom: 16px; }
+.flow-bar h1 { margin: 0; font: 600 20px/1.4 var(--ui-serif); color: var(--ui-ink); }
+.flow-key-actions { padding-block: 14px; border-top: 1px solid var(--ui-line); }
+.flow-key-actions .ant-input-affix-wrapper { width: min(100%, 280px); }
+.flow-key-actions > button { margin-inline-start: auto; }
+.flow-key-scope {
+  display: flex; align-items: center; gap: 8px; max-width: 100%;
+  padding: 8px 12px; background: var(--ui-tint); font-size: 13px;
+  border-inline-start: 2px solid var(--ui-accent);
+}
+.flow-key-scope > button { margin-inline-start: auto; }
+.flow-empty { margin: auto; padding-block: 44px; text-align: center; max-width: 480px; }
+.flow-empty > svg { margin-inline: auto; color: var(--ui-accent); }
+.flow-empty h2 { margin-block: 12px 6px; font: 600 22px/1.4 var(--ui-serif); }
+.flow-empty p { margin: 0 0 20px; color: var(--ui-muted); }
+.flow-log-summary {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(145px,100%), 1fr));
+  border-block: 1px solid var(--ui-line); gap: 14px;
+  padding: 14px 0; margin: 14px 0 10px;
+}
+.flow-log-summary > div { min-width: 0; padding-inline-start: 12px; border-inline-start: 1px solid var(--ui-line); }
+.flow-log-summary > div:first-child { border-color: var(--ui-accent); }
+.flow-log-summary dt { font-size: 12px; color: var(--ui-muted); }
+.flow-log-summary dd {
+  margin: 2px 0 0; font-size: 18px; color: var(--ui-ink); line-height: 1.4;
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.flow-log-summary dd > small { color: var(--ui-muted); margin-inline-start: 8px; font-size: 12px; }
+.flow-log-counts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+.flow-ledger .ant-statistic-content { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.flow-ledger .ant-card { height: 100%; }
+@media (max-width: 575px) {
+  .flow-log-summary { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px 0; }
+  .flow-log-summary > div { grid-column: span 2; padding-inline-start: 10px; }
+  .flow-log-summary > div:nth-child(-n+2) { grid-column: span 3; }
+  .flow-log-summary dd { font-size: 16px; }
+  .flow-log-summary dd > small { display: inline-block; font-size: 11px; margin-inline-start: 4px; }
+  .flow-key-actions .ant-input-affix-wrapper { width: 100%; }
+  .flow-key-actions > button { width: 100%; }
+  .flow-key-scope { flex-wrap: wrap; }
+  .flow-ledger .ant-card-body { padding: 12px; }
+}
+.console-content .flow-usage-link {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px; border-radius: 5px; color: var(--ui-muted); font-size: 15px;
+}
+.console-content .flow-usage-link:is(:hover, :focus-visible) { color: var(--ui-accent); background: var(--ui-tint); }

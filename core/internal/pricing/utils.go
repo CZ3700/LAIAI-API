@@ -90,20 +90,24 @@ func freeImageCountFromExt(extJSON string, def int64) int64 {
 	return def
 }
 
+// Disabled rows stay in the editor for later reactivation. Neither direct
+// matches nor fallback lookups may use their prices.
+func disabledPriceKeys(ext map[string]json.RawMessage) []string {
+	var keys []string
+	if raw, ok := ext["price_table_disabled"]; ok && json.Unmarshal(raw, &keys) == nil {
+		return keys
+	}
+	return nil
+}
+
+func priceKeyDisabled(keys []string, key string) bool {
+	return slices.ContainsFunc(keys, func(k string) bool { return strings.EqualFold(k, key) })
+}
+
 // lookupPriceTable 从 extended_config.price_table 精确或大小写不敏感查价。
 func lookupPriceTable(ext map[string]json.RawMessage, tableKey string) (decimal.Decimal, bool) {
-	if ext == nil {
+	if priceKeyDisabled(disabledPriceKeys(ext), tableKey) {
 		return decimal.Zero, false
-	}
-	if rawDisabled, ok := ext["price_table_disabled"]; ok {
-		var disabled []string
-		if json.Unmarshal(rawDisabled, &disabled) == nil {
-			if slices.ContainsFunc(disabled, func(k string) bool {
-				return strings.EqualFold(k, tableKey)
-			}) {
-				return decimal.Zero, false
-			}
-		}
 	}
 	rawPT, ok := ext["price_table"]
 	if !ok {
@@ -140,20 +144,24 @@ func lookupPriceTablePrefixMax(ext map[string]json.RawMessage, prefix string) (s
 	if err := json.Unmarshal(rawPT, &pt); err != nil {
 		return "", decimal.Zero, false
 	}
-	prefixLower := strings.ToLower(prefix) + "|"
+	return maxEnabledPrice(pt, disabledPriceKeys(ext), strings.ToLower(prefix)+"|")
+}
+
+func maxEnabledPrice(pt map[string]json.RawMessage, disabled []string, prefixLower string) (string, decimal.Decimal, bool) {
 	var bestKey string
 	var bestVal decimal.Decimal
 	found := false
 	for k, raw := range pt {
-		if !strings.HasPrefix(strings.ToLower(k), prefixLower) {
+		if !strings.HasPrefix(strings.ToLower(k), prefixLower) || priceKeyDisabled(disabled, k) {
 			continue
 		}
-		if d, ok := parseJSONDecimal(raw); ok {
-			if !found || d.GreaterThan(bestVal) {
-				bestKey = k
-				bestVal = d
-				found = true
-			}
+		d, ok := parseJSONDecimal(raw)
+		if !ok || d.IsNegative() {
+			continue
+		}
+		// Stable descriptions when two tiers share the same highest rate.
+		if !found || d.GreaterThan(bestVal) || (d.Equal(bestVal) && k < bestKey) {
+			bestKey, bestVal, found = k, d, true
 		}
 	}
 	return bestKey, bestVal, found

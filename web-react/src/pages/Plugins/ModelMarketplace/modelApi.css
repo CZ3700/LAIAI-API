@@ -1,0 +1,187 @@
+.mp-api {
+  min-width: 0;
+  container-type: inline-size;
+  color: var(--ed-fg);
+}
+.mp-api-layout {
+  display: grid;
+  grid-template-columns: minmax(265px, 1fr) minmax(0, 1.7fr);
+  align-items: start;
+  gap: clamp(28px, 4cqi, 76px);
+}
+.mp-api-info { min-width: 0; padding-top: 5px; }
+.mp-api-info h2 {
+  margin: 0 0 20px;
+  color: inherit;
+  font: 500 clamp(23px, 2.4cqi, 32px)/1.25 var(--ed-serif);
+  letter-spacing: -.025em;
+  text-wrap: balance;
+}
+.mp-api-info p {
+  max-width: 46ch;
+  margin: 14px 0;
+  font-size: 14px;
+  line-height: 1.8;
+  color: var(--ed-fg-75);
+}
+.mp-api-info kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--ed-accent);
+  background: var(--ed-accent-soft);
+  font: 12px/1.6 var(--ed-font-mono);
+}
+.mp-api-info nav { display: flex; flex-wrap: wrap; gap: 8px 24px; margin-top: 16px; }
+.mp-api-info a, .mp-api button {
+  display: inline-flex;
+  gap: 7px;
+  align-items: center;
+  min-height: 34px;
+  color: inherit;
+  transition: color .16s, background-color .16s;
+}
+.mp-api button { justify-content: center; padding: 0; }
+.mp-api-info a { font-size: 13px; font-weight: 530; text-decoration: none; }
+.mp-api :is(a, button):hover { color: var(--ed-accent); }
+.mp-api :is(a, button, pre):focus-visible { outline: 2px solid var(--ed-accent); outline-offset: 2px; }
+.mp-api-protocols { display: inline-flex; margin-bottom: 12px; gap: 4px; }
+.mp-api-protocols button { color: var(--ui-muted); border-radius: 6px; font-size: 13px; padding-inline: 12px; }
+.mp-api-protocols [aria-pressed=true] { background: var(--ed-accent-soft); color: var(--ed-accent); }
+.mp-api-route {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 49px;
+  padding: 6px 0;
+  border-block: 1px solid var(--ui-line);
+}
+.mp-api-route b {
+  font: 600 12px var(--ed-font-mono);
+  color: var(--ed-accent);
+  flex: none;
+}
+.mp-api .mp-api-route code {
+  padding: 0;
+  color: inherit;
+  font: 13px/1.6 var(--ed-font-mono);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.mp-api-route button { width: 34px; margin-inline-start: auto; flex: none; color: var(--ui-muted); }
+.mp-api-editor { display: grid; gap: 8px; margin-block: 16px; }
+.mp-api-editor > div { display: flex; align-items: center; justify-content: space-between; min-height: 34px; }
+.mp-api-editor label { color: var(--ed-fg-75); font: 500 14px/1.55 var(--sans); }
+.mp-api-editor :is(button, small) { font: 13px/1.5 var(--sans); color: var(--ui-muted); }
+.mp-api-editor :is(input, textarea) {
+  display: block;
+  width: 100%;
+  padding: 12px 14px;
+  border: 1px solid var(--ui-border);
+  border-radius: 6px;
+  background: var(--ui-panel);
+  font: 15px/1.55 var(--sans);
+  color: var(--ui-ink);
+  resize: vertical;
+}
+.mp-api-editor input { margin-top: 8px; }
+.mp-api-editor :is(input,textarea)::placeholder { color: var(--ui-muted); }
+.mp-api-editor :is(input,textarea):focus { outline: none; border-color: var(--ui-accent); }
+.mp-api-example {
+  min-width: 0;
+  container-type: inline-size;
+  border: 1px solid var(--ui-border);
+  border-radius: 10px;
+  background: var(--ed-surface);
+}
+.mp-api-controls, .mp-api-controls > div, .mp-api-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.mp-api-controls {
+  padding: 0 18px;
+  border-bottom: 1px solid var(--ui-line);
+  color: var(--ui-muted);
+  gap: 8px;
+  font-size: 13px;
+}
+.mp-api-controls > div { gap: clamp(12px, 4cqi, 26px); }
+.mp-api-controls [aria-pressed] { position: relative; min-height: 48px; }
+.mp-api-controls [aria-pressed=true] { color: var(--ui-ink); font-weight: 560; }
+.mp-api-controls [aria-pressed]::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 -1px;
+  height: 2px;
+  background: var(--ed-accent);
+  transform: scaleX(0);
+  transition: transform .2s var(--ed-ease);
+}
+.mp-api-controls [aria-pressed=true]::after { transform: scaleX(1); }
+.mp-api-copy { min-width: 32px; }
+.mp-api-example pre {
+  margin: 0;
+  border: 0;
+  padding: 20px 0;
+  overflow: auto;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ed-fg-75);
+  counter-reset: line;
+  tab-size: 2;
+}
+.mp-api .mp-api-example code {
+  background: transparent;
+  display: block;
+  padding: 0;
+  color: inherit;
+  font: 13px/1.83 var(--ed-font-mono);
+  font-variant-ligatures: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mp-api-line { display: block; position: relative; padding: 0 18px 0 53px; counter-increment: line; }
+.mp-api-line:hover { background: color-mix(in srgb, var(--ed-accent-soft) 55%, transparent); }
+.mp-api-line::before {
+  content: counter(line);
+  position: absolute;
+  left: 0;
+  width: 32px;
+  text-align: right;
+  user-select: none;
+  color: var(--ui-muted);
+  font-size: 11px;
+  line-height: 2.16;
+}
+.mp-api-value { color: color-mix(in srgb, var(--ed-accent) 76%, var(--ed-fg)); }
+.mp-api-keyword { color: var(--ui-ink); font-weight: 600; }
+.mp-api-footer {
+  min-height: 38px;
+  padding: 6px 18px;
+  gap: 14px;
+  border-top: 1px solid var(--ui-line);
+  color: var(--ui-muted);
+  font-size: 12px;
+}
+.mp-api-footer > span:first-child { font: 11px var(--ed-font-mono); }
+.mp-api-footer [role=status] { color: var(--ed-accent); text-align: end; }
+@container (max-width: 780px) {
+  .mp-api-editor :is(input,textarea) { font-size: 16px; }
+  .mp-api-layout { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+  .mp-api-info h2 { margin-bottom: 12px; }
+  .mp-api-info p { max-width: none; margin: 10px 0; }
+  .mp-api-info nav { margin-top: 6px; }
+}
+@container (max-width: 440px) {
+  .mp-api-controls, .mp-api-footer { padding-inline: 12px; }
+  .mp-api-copy span { display: none; }
+  .mp-api .mp-api-example code, .mp-api .mp-api-route code { font-size: 12px; }
+  .mp-api-line { padding-inline: 36px 10px; }
+  .mp-api-line::before { width: 24px; line-height: 2; }
+  .mp-api-info nav { gap: 3px 18px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .mp-api-example pre { animation: mp-api-in 200ms var(--ed-ease); }
+  @keyframes mp-api-in { from { opacity: .45; transform: translateY(3px); } }
+}

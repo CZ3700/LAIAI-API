@@ -2,11 +2,13 @@ import React, { useEffect, useState, useMemo, useRef } from 'react';
 import { Table, Button, Space, Tag, Modal, Form, Input, InputNumber, message, Popconfirm, Card, Typography, Select, Row, Col, Switch, Grid, Radio, Empty, Tooltip, Checkbox, Segmented, Alert } from 'antd';
 import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
 import ListPagination, { listPagination, useListPager } from '../../components/ListPagination';
-import { PlusOutlined, EditOutlined, DeleteOutlined, SearchOutlined, RightOutlined, ArrowLeftOutlined, ArrowRightOutlined, CloseOutlined, FilterOutlined, FolderOutlined, UnorderedListOutlined, SettingOutlined, CheckSquareOutlined, CheckCircleOutlined, StopOutlined, FileTextOutlined, FileOutlined, CloudUploadOutlined, CloudDownloadOutlined, CopyOutlined, SyncOutlined } from '@ant-design/icons';
+import { PlusOutlined, EditOutlined, DeleteOutlined, SearchOutlined, RightOutlined, CloseOutlined, FilterOutlined, FolderOutlined, UnorderedListOutlined, SettingOutlined, CheckSquareOutlined, CheckCircleOutlined, StopOutlined, FileTextOutlined, FileOutlined, CloudUploadOutlined, CloudDownloadOutlined, CopyOutlined, SyncOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
-import { localizeClassificationName, localizeFeatureTag } from '../../utils/language';
+import { isTextModelType, localizeClassificationName, localizeFeatureTag } from '../../utils/language';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { isAxiosError } from 'axios';
 import request from '../../utils/request';
+import { changedSurcharge, copyModelId, finishModelWrites, modelMultiplier, keepUnchangedRules, modelWritePath, preDeduction, readForwardIds, toggleForwardId } from './modelEditor';
 import { QueryGuard, isRequestAborted } from '../../utils/queryGuard';
 import { getModelGmid, modelMatchesKeyword, normalizeGmidQuery } from '../../utils/modelKeywordMatch';
 import { buildClassificationParams, unclassifiedChip, type ModelSourceFilter } from '../../utils/classificationParams';
@@ -16,15 +18,13 @@ import ClassificationFilter from '../../components/Models/ClassificationFilter';
 import ClassificationManager from '../../components/Models/ClassificationManager';
 import IconPicker from '../../components/IconPicker';
 import RateDisplay, { isClaudeRule } from './RateDisplay';
-import DiscountScheduleEditor from './DiscountScheduleEditor';
-import { discountOverOneItems, discountScheduleOn, getSeedance2Resolutions, isDiscountScheduleExpired, isLimitedDiscountExpired, limitedDiscountOn, limitedDiscountRiskItems, packDiscountSchedule, readDiscountSchedule, sortResolutionKeys, unpackDiscountSchedule, validateDiscountScheduleForm, validateLimitedDiscountForm } from './discountSchedule';
-import { formatRate } from '../../utils/timeMultipliers';
-import { convertScheduleSlots, convertWallDateTime, scheduleInputTzName } from './scheduleTzConvert';
-import dayjs from 'dayjs';
-import { billingRulesEditPath, modelEditPath, modelListPath, modelNewPath } from './modelPaths';
+import ModelMultipliers from './ModelMultipliers';
+import { modelRateNumber } from '../../utils/modelRateNumber';
+import { billingRulesEditPath, billingRulesNewPath, forwardRulesNewPath, modelEditPath, modelListPath, modelNewPath } from './modelPaths';
+import { ModelChoice, EditorOptions, ReloadChoices, useRefreshOnReturn } from '../../components/Models/EditorOptions';
 import { useThemeStore } from '../../store/theme';
 import SmartSvgIcon from '../../components/SmartSvgIcon';
-import { Image as ImageIcon, Video, AudioLines, MessageSquare, Cuboid, ListOrdered, Sparkles } from 'lucide-react';
+import { Image as ImageIcon, Video, AudioLines, Type, Cuboid, ListOrdered, Sparkles } from 'lucide-react';
 import { imageFeatureOptions, normalizeImageFeatureAttrs } from '../Plugins/components/scheme/modelFeatures';
 
 
@@ -36,14 +36,14 @@ const renderTypeSystemIcon = (name: string, size = 18) => {
   if (lowerName.includes('图片') || lowerName.includes('image')) return <ImageIcon size={size} />;
   if (lowerName.includes('视频') || lowerName.includes('video')) return <Video size={size} />;
   if (lowerName.includes('音频') || lowerName.includes('audio')) return <AudioLines size={size} />;
-  if (lowerName.includes('聊天') || lowerName.includes('chat') || lowerName.includes('text')) return <MessageSquare size={size} />;
+  if (isTextModelType(lowerName)) return <Type size={size} />;
   if (lowerName.includes('embedding') || lowerName.includes('向量')) return <Cuboid size={size} />;
   if (lowerName.includes('rerank') || lowerName.includes('排序')) return <ListOrdered size={size} />;
   return null;
 }
 
 function modelRowKey(record: ModelModel) {
-  return record.library_kind ? `${record.library_kind}-${record.id}` : String(record.id);
+  return JSON.stringify([record.library_kind, record.id, record.mid, record.model_id]);
 }
 
 const ResizableHeaderCell = (props: any) => {
@@ -184,6 +184,7 @@ const GroupedModelTable: React.FC<{
   isLibrary,
   onOpenGroupSettings,
 }) => {
+  const { t } = useTranslation();
   const [expanded, setExpanded] = useState(true);
 
   useEffect(() => {
@@ -198,10 +199,10 @@ const GroupedModelTable: React.FC<{
   const groupDesc = firstChild?.description || '';
 
   const applyGroupPatch = async (patch: { is_active?: number; enable_log_content?: number }) => {
-    const ids = group.children.map(c => c.id);
-    setModels?.(prev => prev.map(m => (ids.includes(m.id) ? { ...m, ...patch } : m)));
+    const rows = new Set(group.children.map(modelRowKey));
+    setModels?.(prev => prev.map(m => (rows.has(modelRowKey(m)) ? { ...m, ...patch } : m)));
     try {
-      await Promise.all(ids.map(id => request.put(`/models/${id}`, patch)));
+      await finishModelWrites(group.children.map(model => request.put(modelWritePath(model), patch)));
     } catch (err) {
       console.error(err);
       onRefresh?.();
@@ -299,7 +300,7 @@ const GroupedModelTable: React.FC<{
                 color: isLight ? '#595959' : '#a6a6a6',
                 border: isLight ? '1px solid #e8e8e8' : '1px solid #303030'
               }}>
-                {group.count} 个变体
+                {t('ui_models.variants', { count: group.count })}
               </span>
             </div>
 
@@ -317,17 +318,17 @@ const GroupedModelTable: React.FC<{
                 }}
                 title={groupDesc}
               >
-                简介: {groupDesc}
+                {groupDesc}
               </div>
             )}
           </div>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, paddingRight: 8, flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
-          <Tooltip title="设置模型组简介说明">
+          <Tooltip title={t('ui_models.edit_group_description')}>
             <Button
               type="text"
-              aria-label="设置模型组简介说明"
+              aria-label={t('ui_models.edit_group_description')}
               icon={<SettingOutlined style={{ fontSize: 16 }} />}
               onClick={(e) => {
                 e.preventDefault();
@@ -347,13 +348,13 @@ const GroupedModelTable: React.FC<{
           </Tooltip>
           {!isLibrary && (
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <Text type="secondary" style={{ fontSize: 12, lineHeight: '20px', whiteSpace: 'nowrap' }}>启用</Text>
+              <Text type="secondary" style={{ fontSize: 12, lineHeight: '20px', whiteSpace: 'nowrap' }}>{t('common.active')}</Text>
               <Switch size="small" checked={group.children.every(m => m.is_active === 1)} onChange={(on) => applyGroupPatch({ is_active: on ? 1 : 0 })} />
             </div>
           )}
           {!isLibrary && (
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <Text type="secondary" style={{ fontSize: 12, lineHeight: '20px', whiteSpace: 'nowrap' }}>上下文</Text>
+              <Text type="secondary" style={{ fontSize: 12, lineHeight: '20px', whiteSpace: 'nowrap' }}>{t('models.enable_log_content')}</Text>
               <Switch size="small" checked={group.children.every(m => m.enable_log_content === 1)} onChange={(on) => applyGroupPatch({ enable_log_content: on ? 1 : 0 })} />
             </div>
           )}
@@ -503,11 +504,10 @@ const Models: React.FC = () => {
   const { t, i18n } = useTranslation();
   const tableContainerRef = useRef<HTMLDivElement>(null);
   const { page: currentPage, pageSize, setPage: setCurrentPage, onChange } = useListPager();
-  const isEn = i18n.language === 'en';
+
   const { settings } = useSettingsStore();
   const adminPath = settings?.site?.admin_path || 'admin';
-  const operationTz = settings?.site?.default_timezone?.trim() || 'Asia/Shanghai';
-  const adminTz = settings?.site?.admin_display_timezone?.trim() || operationTz;
+  const [dialog, dialogContext] = Modal.useModal();
   const navigate = useNavigate();
   const location = useLocation();
   const { id: routeParamId } = useParams<{ id?: string }>();
@@ -520,7 +520,7 @@ const Models: React.FC = () => {
   const isEditorOpen = isNewRoute || isEditRoute || isLibraryEditRoute;
   const { themeMode } = useThemeStore();
   const isLight = themeMode === 'light';
-  const currencySymbol = settings?.currency?.currency_symbol || '$';
+  const currencySymbol = '$';
   const auxiliaryCurrencies = useMemo(() => {
     const list = settings?.currency?.auxiliary_currencies;
     return Array.isArray(list) ? list.filter(c => c.enabled) : [];
@@ -561,7 +561,7 @@ const Models: React.FC = () => {
   const [sourceCounts, setSourceCounts] = useState<{ custom: number; library: number } | null>(null);
   const [syncModalOpen, setSyncModalOpen] = useState(false);
   const [syncingMarketplace, setSyncingMarketplace] = useState(false);
-  const [syncSourceUrl, setSyncSourceUrl] = useState('https://ai.artsapi.com/models');
+  const [syncSourceUrl, setSyncSourceUrl] = useState('');
   const [syncSourceFormat, setSyncSourceFormat] = useState<'auto' | 'marketplace' | 'newapi'>('auto');
   const [syncExcludeArts, setSyncExcludeArts] = useState(true);
   const [syncIconsEnabled, setSyncIconsEnabled] = useState(true);
@@ -573,9 +573,32 @@ const Models: React.FC = () => {
   const [groupDescValue, setGroupDescValue] = useState('');
   const [groupDescSaving, setGroupDescSaving] = useState(false);
   const isLibrary = sourceFilter === 'library';
-  type ActiveRightPanel = 'billing' | 'forwarding' | 'provider' | 'api_provider' | 'type' | 'billing_rule' | 'forward_rules';
-  const [activeRightPanel, setActiveRightPanel] = useState<ActiveRightPanel | null>('provider');
-  const [billingTypeFilter, setBillingTypeFilter] = useState<string>('tokens');
+  const choiceTitles = {
+    provider: t('models.select_provider'),
+    api_provider: t('models.select_api_provider'),
+    type: t('models.select_type'),
+    billing_rule: t('models.select_billing_template'),
+    forward_rules: t('models.mount_forward_rules'),
+  };
+  type ActiveRightPanel = keyof typeof choiceTitles;
+  const [activeRightPanel, setActiveRightPanel] = useState<ActiveRightPanel>('provider');
+  const mobileEditor = !(screens.md ?? window.innerWidth >= 768);
+  const [choiceOpen, setChoiceOpen] = useState(false);
+  const rulesQueryGuard = useRef(new QueryGuard());
+  const [rulesLoading, setRulesLoading] = useState(false);
+  function choiceProps(panel: ActiveRightPanel) {
+    const active = activeRightPanel === panel && (!mobileEditor || choiceOpen);
+    return {
+      active,
+      'aria-haspopup': mobileEditor ? 'dialog' as const : undefined,
+      'aria-expanded': mobileEditor ? active : undefined,
+      onClick: () => {
+        setActiveRightPanel(panel);
+        setChoiceOpen(mobileEditor);
+      },
+    };
+  }
+  const [billingTypeFilter, setBillingTypeFilter] = useState<string>('all');
   const [billingRuleFilter, setBillingRuleFilter] = useState<string>('all');
   const [billingSearchKeyword, setBillingSearchKeyword] = useState<string>('');
   const [forwardRuleSearchKeyword, setForwardRuleSearchKeyword] = useState<string>('');
@@ -633,14 +656,17 @@ const Models: React.FC = () => {
   };
 
   const fetchAllClassifications = async () => {
+    const signal = rulesQueryGuard.current.begin();
+    setRulesLoading(true);
     try {
       const [provResp, apiProvResp, typeResp, rules, brs] = await Promise.all([
-        request.get('/model-providers') as Promise<any>,
-        request.get('/model-api-providers') as Promise<any>,
-        request.get('/model-types') as Promise<any>,
-        request.get('/forward-rules') as Promise<any>,
-        request.get('/billing-rules') as Promise<any>
+        request.get('/model-providers', { signal }) as Promise<any>,
+        request.get('/model-api-providers', { signal }) as Promise<any>,
+        request.get('/model-types', { signal }) as Promise<any>,
+        request.get('/forward-rules', { signal }) as Promise<any>,
+        request.get('/billing-rules', { signal }) as Promise<any>
       ]);
+      if (signal.aborted) return null;
       const activeProviders = Array.isArray(provResp) ? provResp.filter(p => p.is_active) : [];
       const activeApiProviders = Array.isArray(apiProvResp) ? apiProvResp.filter(p => p.is_active) : [];
       const activeTypes = Array.isArray(typeResp) ? typeResp.filter(t => t.is_active) : [];
@@ -651,13 +677,23 @@ const Models: React.FC = () => {
       setAllBillingRules(Array.isArray(brs) ? brs.filter(b => b.is_active === 1) : []);
       return { providers: activeProviders, apiProviders: activeApiProviders, types: activeTypes };
     } catch (e) {
-      console.error(e);
+      if (!isRequestAborted(e)) console.error(e);
       return null;
     } finally {
-      setClassificationsReady(true);
+      if (!signal.aborted) {
+        setClassificationsReady(true);
+        setRulesLoading(false);
+      }
     }
   };
+  const refreshRulesOnReturn = useRefreshOnReturn(isEditorOpen, fetchAllClassifications);
 
+  useEffect(() => {
+    setChoiceOpen(false);
+    setBillingSearchKeyword('');
+    setForwardRuleSearchKeyword('');
+    setForwardRuleCategoryFilter('all');
+  }, [normalizedPath]);
   const handleClassificationUpdate = async (kind: 'provider' | 'api_provider' | 'type') => {
     const fresh = await fetchAllClassifications();
     if (fresh) {
@@ -689,6 +725,7 @@ const Models: React.FC = () => {
     return () => {
       modelsQueryGuard.current.dispose();
       statsQueryGuard.current.dispose();
+      rulesQueryGuard.current.dispose();
     };
   }, []);
 
@@ -704,21 +741,16 @@ const Models: React.FC = () => {
     }
   }, [isLibraryEditRoute, isEditRoute, searchParams]);
 
-
+  const formatNumber = modelRateNumber(i18n.language);
   const formatPrice = (price: number | string | undefined | null) => {
-    if (price === undefined || price === null || price === '') return '-';
+    if (price === undefined || price === null || price === '') return '—';
     const num = Number(price);
-    if (isNaN(num)) return String(price);
-    if (selectedCurrencyCode === '') {
-      return `${currencySymbol}${num}`;
-    }
-    const curr = auxiliaryCurrencies.find(c => c.code === selectedCurrencyCode);
-    if (curr) {
-      return `${curr.symbol}${(num * curr.exchange_rate).toFixed(6).replace(/\\.?0+$/, '')}`;
-    }
-    return `${currencySymbol}${num}`;
+    if (!Number.isFinite(num)) return String(price);
+    const currency = auxiliaryCurrencies.find(c => c.code === selectedCurrencyCode);
+    return currency && currency.exchange_rate > 0
+      ? currency.symbol + formatNumber(num * currency.exchange_rate)
+      : currencySymbol + formatNumber(num);
   };
-
   const handleCloseEditor = () => {
     navigate(modelListPath(adminPath, sourceFilter));
   };
@@ -726,7 +758,7 @@ const Models: React.FC = () => {
   const initNewModelForm = () => {
     setEditingModel(null);
     setBillingType('tokens');
-    setBillingTypeFilter('tokens');
+    setBillingTypeFilter('all');
     setBillingRuleFilter('all');
     setSaving(false);
     setAliasEnabled(false);
@@ -753,21 +785,14 @@ const Models: React.FC = () => {
     setEditingModel(record);
     setBillingType('tokens');
     const matchedBr = allBillingRules.find((item) => item.id === record.billing_rule_id);
-    setBillingTypeFilter(matchedBr?.billing_type || 'tokens');
+    setBillingTypeFilter(matchedBr?.billing_type || 'all');
     setBillingRuleFilter('all');
     setSaving(false);
     setActiveRightPanel('provider');
     const currentProvider = allProviders.find((item) => item.id === record.provider_id);
     logoManuallyEditedRef.current = Boolean(record.logo && (!currentProvider || currentProvider.logo !== record.logo));
 
-    let ruleIds: number[] = [];
-    try {
-      if (record.forward_rule_ids) {
-        const parsed = JSON.parse(record.forward_rule_ids);
-        // 过滤掉已删除/禁用的规则 ID，消除脏数据
-        ruleIds = Array.isArray(parsed) ? parsed.filter((id: number) => allForwardRules.some(r => r.id === id)) : [];
-      }
-    } catch (e) { }
+    const ruleIds = readForwardIds(record.forward_rule_ids);
 
     let featureAttributes: string[] = [];
     try {
@@ -779,7 +804,6 @@ const Models: React.FC = () => {
     const typeName = allTypes.find((item) => item.id === record.type_id)?.name || '';
     if (typeName.includes('图片')) featureAttributes = normalizeImageFeatureAttrs(featureAttributes);
 
-    const discountSchedule = unpackDiscountSchedule(record.discount_schedule);
     form.setFieldsValue({
       ...record,
       forward_rule_ids: ruleIds,
@@ -788,38 +812,10 @@ const Models: React.FC = () => {
       is_active: record.is_active === 1,
       enable_log_content: record.enable_log_content === 1,
       site_discount_enabled: record.site_discount_enabled === 1,
-      pre_deduction: record.pre_deduction != null && Number(record.pre_deduction) > 0 ? Number(record.pre_deduction) : 1,
+      pre_deduction: preDeduction(record.pre_deduction) ?? 0,
       site_discount: record.site_discount != null && Number(record.site_discount) > 0 ? Number(record.site_discount) : 1.0,
       global_discount_enabled: record.global_discount_enabled === 1,
       global_discount: record.global_discount != null && Number(record.global_discount) > 0 ? Number(record.global_discount) : 1.0,
-      limited_discount_enabled: discountSchedule.limited.enabled,
-      limited_discount_rate: discountSchedule.limited.discount,
-      limited_site_discount: discountSchedule.limited.site_discount,
-      limited_resolution_discounts: discountSchedule.limited.resolution_discounts,
-      limited_discount_has_end: discountSchedule.limited.has_end,
-      limited_discount_input_tz: discountSchedule.limited.edit_tz,
-      limited_discount_end_at: discountSchedule.limited.has_end
-        ? dayjs(convertWallDateTime(
-          discountSchedule.limited.end_at_raw,
-          operationTz,
-          scheduleInputTzName(discountSchedule.limited.edit_tz, operationTz, adminTz),
-        ))
-        : null,
-      discount_schedule_enabled: discountSchedule.enabled,
-      discount_schedule_input_tz: discountSchedule.edit_tz,
-      discount_schedule_has_end: !!discountSchedule.end_at_raw,
-      discount_schedule_end_at: discountSchedule.end_at_raw
-        ? dayjs(convertWallDateTime(
-          discountSchedule.end_at_raw,
-          operationTz,
-          scheduleInputTzName(discountSchedule.edit_tz, operationTz, adminTz),
-        ))
-        : null,
-      discount_slots: convertScheduleSlots(
-        discountSchedule.slots,
-        operationTz,
-        scheduleInputTzName(discountSchedule.edit_tz, operationTz, adminTz),
-      ),
       logo: record.logo || undefined,
       remark: record.remark,
       description: record.description,
@@ -870,7 +866,7 @@ const Models: React.FC = () => {
         setSelectedType(null);
         return;
       }
-      message.error('未找到指定模型');
+      message.error(t('ui_models.missing'));
       handleCloseEditor();
     }
   }, [routeEditId, models, loading, classificationsReady, isLibraryEditRoute, isEditRoute, sourceFilter, searchParams, selectedProvider, selectedApiProvider, selectedType]);
@@ -880,7 +876,7 @@ const Models: React.FC = () => {
 
   const handleDelete = async (record: ModelModel) => {
     try {
-      const url = record.library_kind === 'catalog' ? `/models/library/${record.id}` : `/models/${record.id}`;
+      const url = modelWritePath(record);
       await request.delete(url);
       message.success(t('common.success'));
       fetchModels();
@@ -892,14 +888,9 @@ const Models: React.FC = () => {
   };
 
   const handlePublish = async (record: ModelModel) => {
-    const isUnlisted = record.library_kind === 'unlisted';
     setPublishingId(modelRowKey(record));
     try {
-      if (isUnlisted) {
-        await request.post(`/models/${record.id}/relist`);
-      } else {
-        await request.post(`/models/library/${record.id}/publish`);
-      }
+      await request.post(modelWritePath(record, 'relist'));
       fetchModels();
       fetchClassificationsStats();
     } catch (e) {
@@ -912,7 +903,7 @@ const Models: React.FC = () => {
   const handleUnlist = async (record: ModelModel) => {
     setPublishingId(modelRowKey(record));
     try {
-      await request.post(`/models/${record.id}/unlist`);
+      await request.post(modelWritePath(record, 'unlist'));
       fetchModels();
       fetchClassificationsStats();
     } catch (e) {
@@ -925,49 +916,51 @@ const Models: React.FC = () => {
   const [copyTarget, setCopyTarget] = useState<ModelModel | null>(null);
   const [copyName, setCopyName] = useState('');
   const [copying, setCopying] = useState(false);
+  const [copyError, setCopyError] = useState('');
 
   const openCopyModal = (record: ModelModel) => {
     setCopyTarget(record);
-    setCopyName(record.name ? `${record.name} 副本` : '副本');
+    setCopyError('');
+    setCopyName(copyModelId(record.model_id, models.map(item => item.model_id)));
   };
 
   const handleCopy = async () => {
     if (!copyTarget || copying) return;
+    if (!copyName.trim() || copyName.trim() === copyTarget.model_id) {
+      setCopyError(t(copyName.trim() ? 'models.model_exists' : 'models.model_id_required'));
+      return;
+    }
     setCopying(true);
     try {
-      const url = copyTarget.library_kind === 'catalog'
-        ? `/models/library/${copyTarget.id}/copy`
-        : `/models/${copyTarget.id}/copy`;
-      await request.post(url, { name: copyName.trim() });
+      await request.post(modelWritePath(copyTarget, 'copy'), { name: copyName.trim(), as_draft: true }, { handleConflictInline: true });
       message.success(t('models.copy_ok'));
       setCopyTarget(null);
       fetchModels();
       fetchClassificationsStats();
     } catch (e) {
-      console.error(e);
+      if (isAxiosError(e) && e.response?.status === 409) {
+        const reason = e.response.data?.error;
+        setCopyError(t(reason === 'model target changed' ? 'models.target_changed'
+          : reason === 'model id already exists' ? 'models.model_exists' : 'common.action_failed'));
+      }
     } finally {
       setCopying(false);
     }
   };
 
   const handleSave = async (values: any) => {
+    if (saving) return;
+    const preDeductionNum = preDeduction(values.pre_deduction);
+    if (preDeductionNum === null) {
+      form.setFields([{ name: 'pre_deduction', errors: [t('ui_models.pre_amount')] }]);
+      return;
+    }
+    setSaving(true);
     try {
-      const preDeductionNum = Number(values.pre_deduction);
-      if (
-        values.pre_deduction === undefined ||
-        values.pre_deduction === null ||
-        values.pre_deduction === '' ||
-        !Number.isFinite(preDeductionNum) ||
-        preDeductionNum <= 0
-      ) {
-        message.error('预扣费必须大于 0');
-        return;
-      }
       values.pre_deduction = preDeductionNum;
       // Cleanup arrays internally managed
       values.is_active = values.is_active ? 1 : 0;
       values.enable_log_content = values.enable_log_content ? 1 : 0;
-      // 统一折扣限价 / 全站折扣：必须大于 0，不填跟随计费规则原价 1.0（免费只能在高级设置里配置）
       const positiveRate = (v: unknown): number | null => {
         if (v == null || v === '') return null;
         const n = Number(v);
@@ -977,223 +970,35 @@ const Models: React.FC = () => {
       const prevGlobalDiscount = positiveRate(editingModel?.global_discount) ?? 1.0;
       values.site_discount = positiveRate(values.site_discount) ?? (values.site_discount_enabled ? 1.0 : prevSiteDiscount);
       values.global_discount = positiveRate(values.global_discount) ?? (values.global_discount_enabled ? 1.0 : prevGlobalDiscount);
-      const br = allBillingRules.find(b => b.id === values.billing_rule_id);
-      const isSeedance2 = br?.billing_rule === 'seedance2.0';
-      const activeSd2Res = isSeedance2 ? getSeedance2Resolutions(br) : [];
-      const filteredResDiscounts: Record<string, number | null | undefined> = {};
-      if (isSeedance2 && values.limited_resolution_discounts && typeof values.limited_resolution_discounts === 'object') {
-        activeSd2Res.forEach((k) => {
-          if (values.limited_resolution_discounts[k] !== undefined) {
-            filteredResDiscounts[k] = values.limited_resolution_discounts[k];
-          }
+      // The relay uses the active positive multipliers. Preserve legacy
+      // discount_schedule JSON on the server, including unknown extensions.
+      delete values.discount_schedule;
+      if (changedSurcharge(values, editingModel)) {
+        const confirmed = await dialog.confirm({
+          title: t('models.confirm_multiplier'),
+          content: t('models.confirm_multiplier_body', { rate: modelMultiplier(values) }),
+          okText: t('common.save'),
+          cancelText: t('common.cancel'),
+          okButtonProps: { danger: true },
         });
+        if (!confirmed) return;
       }
-      const limitedOn = !!values.global_discount_enabled && !!values.limited_discount_enabled;
-      const limitedError = validateLimitedDiscountForm(
-        limitedOn,
-        !!values.global_discount_enabled,
-        isSeedance2,
-        values.limited_discount_rate,
-        filteredResDiscounts,
-        !!values.limited_discount_has_end,
-        values.limited_discount_end_at,
-      );
-      if (limitedError) {
-        message.error(limitedError);
-        return;
-      }
-      const rawLimitedSite = values.limited_site_discount;
-      const limitedSiteDiscount = rawLimitedSite == null || rawLimitedSite === '' ? null : Number(rawLimitedSite);
-      if (limitedOn && limitedSiteDiscount != null && !(Number.isFinite(limitedSiteDiscount) && limitedSiteDiscount >= 0)) {
-        message.error('限时折扣期间折扣限价必须大于等于 0（0 为免费）');
-        return;
-      }
-      // 倍率大于 1 即高于原价收费：新出现的项需二次确认（已保存过的同样配置不重复弹）
-      {
-        const prevSchedule = editingModel ? unpackDiscountSchedule(editingModel.discount_schedule) : null;
-        const overNow = discountOverOneItems({
-          siteOn: !!values.site_discount_enabled,
-          globalOn: !!values.global_discount_enabled,
-          site: values.site_discount,
-          global: values.global_discount,
-          limitedOn,
-          isSeedance2,
-          limitedRate: values.limited_discount_rate,
-          limitedSite: limitedSiteDiscount,
-          resolutionDiscounts: filteredResDiscounts,
-          scheduleOn: !limitedOn && !!values.global_discount_enabled && !!values.discount_schedule_enabled,
-          slots: values.discount_slots,
-        });
-        const overPrev = editingModel && prevSchedule
-          ? discountOverOneItems({
-            siteOn: editingModel.site_discount_enabled === 1,
-            globalOn: editingModel.global_discount_enabled === 1,
-            site: editingModel.site_discount,
-            global: editingModel.global_discount,
-            limitedOn: editingModel.global_discount_enabled === 1 && prevSchedule.limited.enabled,
-            isSeedance2,
-            limitedRate: prevSchedule.limited.discount,
-            limitedSite: prevSchedule.limited.site_discount,
-            resolutionDiscounts: prevSchedule.limited.resolution_discounts,
-            scheduleOn: prevSchedule.enabled,
-            slots: prevSchedule.slots,
-          })
-          : [];
-        const newOver = overNow.filter((item) => !overPrev.includes(item));
-        if (newOver.length > 0) {
-          const confirmed = await new Promise<boolean>((resolve) => {
-            Modal.confirm({
-              title: '确认高于原价的倍率',
-              content: (
-                <div>
-                  <div style={{ marginBottom: 6 }}>以下倍率大于 1，将按高于计费规则原价向用户收费，请确认不是误填（如 0.1 填成 10）：</div>
-                  {newOver.map((item) => (
-                    <div key={item}>· {item}</div>
-                  ))}
-                </div>
-              ),
-              okText: '确认保存',
-              cancelText: '返回修改',
-              okButtonProps: { danger: true },
-              onOk: () => resolve(true),
-              onCancel: () => resolve(false),
-            });
-          });
-          if (!confirmed) return;
-        }
-      }
-      if (limitedOn) {
-        const siteOn = !!values.site_discount_enabled;
-        const prev = editingModel ? unpackDiscountSchedule(editingModel.discount_schedule).limited : null;
-        const floorNow = limitedSiteDiscount ?? values.site_discount;
-        const floorPrev = prev?.site_discount ?? values.site_discount;
-        const riskItems = limitedDiscountRiskItems(isSeedance2, values.limited_discount_rate, filteredResDiscounts, siteOn, floorNow);
-        // 已保存过的同样配置不再重复确认
-        const prevItems = prev?.enabled
-          ? limitedDiscountRiskItems(isSeedance2, prev.discount, prev.resolution_discounts, siteOn, floorPrev)
-          : [];
-        const newItems = riskItems.filter((item) => !prevItems.includes(item));
-        if (newItems.length > 0) {
-          const confirmed = await new Promise<boolean>((resolve) => {
-            Modal.confirm({
-              title: '确认限时折扣倍率',
-              content: (
-                <div>
-                  <div style={{ marginBottom: 6 }}>以下限时折扣为免费或低于折扣限价，生效期间所有调用将按此结算：</div>
-                  {newItems.map((item) => (
-                    <div key={item}>· {item}</div>
-                  ))}
-                </div>
-              ),
-              okText: '确认保存',
-              cancelText: '返回修改',
-              okButtonProps: { danger: true },
-              onOk: () => resolve(true),
-              onCancel: () => resolve(false),
-            });
-          });
-          if (!confirmed) return;
-        }
-      }
-      const scheduleOn = !limitedOn && !!values.global_discount_enabled && !!values.discount_schedule_enabled;
-      const scheduleError = validateDiscountScheduleForm(
-        scheduleOn,
-        values.discount_slots,
-        !!values.site_discount_enabled,
-        true,
-        values.site_discount,
-        values.global_discount,
-      );
-      if (scheduleError) {
-        message.error(scheduleError);
-        return;
-      }
-      const editTz = values.discount_schedule_input_tz === 'admin_display' ? 'admin_display' : 'operation';
-      const storedSlots = convertScheduleSlots(
-        values.discount_slots,
-        scheduleInputTzName(editTz, operationTz, adminTz),
-        operationTz,
-      );
-      const storedError = validateDiscountScheduleForm(
-        scheduleOn,
-        storedSlots,
-        !!values.site_discount_enabled,
-        true,
-        values.site_discount,
-        values.global_discount,
-      );
-      if (storedError) {
-        message.error(`时段折算到站点运营时区后无效：${storedError}`);
-        return;
-      }
-      // 按天规划结束时间与时段共用所选时区，落库统一折算为站点运营时区
-      const rawScheduleEnd = values.discount_schedule_has_end ? values.discount_schedule_end_at : null;
-      const scheduleEndInput = rawScheduleEnd && typeof rawScheduleEnd.format === 'function'
-        ? rawScheduleEnd.format('YYYY-MM-DD HH:mm:ss')
-        : String(rawScheduleEnd ?? '').trim();
-      if (scheduleOn && values.discount_schedule_has_end && (!scheduleEndInput || !dayjs(scheduleEndInput).isValid())) {
-        message.error('请选择有效的时段折扣结束时间，或切换为长期有效');
-        return;
-      }
-      const scheduleEndStored = scheduleEndInput
-        ? convertWallDateTime(scheduleEndInput, scheduleInputTzName(editTz, operationTz, adminTz), operationTz)
-        : '';
-      // 限时折扣结束时间按所选时区填写，落库统一折算为站点运营时区
-      const limitedTzMode = values.limited_discount_input_tz === 'admin_display' ? 'admin_display' : 'operation';
-      const rawLimitedEnd = values.limited_discount_end_at;
-      const limitedEndInput = rawLimitedEnd && typeof rawLimitedEnd.format === 'function'
-        ? rawLimitedEnd.format('YYYY-MM-DD HH:mm:ss')
-        : String(rawLimitedEnd ?? '').trim();
-      const limitedEndStored = limitedEndInput
-        ? convertWallDateTime(limitedEndInput, scheduleInputTzName(limitedTzMode, operationTz, adminTz), operationTz)
-        : '';
-      values.discount_schedule = packDiscountSchedule(
-        scheduleOn,
-        storedSlots,
-        editTz,
-        {
-          enabled: limitedOn,
-          isSeedance2,
-          discount: values.limited_discount_rate,
-          siteDiscount: values.site_discount_enabled ? limitedSiteDiscount : null,
-          resolutionDiscounts: filteredResDiscounts,
-          hasEnd: !!values.limited_discount_has_end,
-          endAt: limitedEndStored,
-          editTz: limitedTzMode,
-        },
-        values.site_discount,
-        values.global_discount,
-        scheduleEndStored,
-      );
-      delete values.limited_discount_enabled;
-      delete values.limited_discount_rate;
-      delete values.limited_site_discount;
-      delete values.limited_resolution_discounts;
-      delete values.limited_discount_has_end;
-      delete values.limited_discount_end_at;
-      delete values.limited_discount_input_tz;
-      delete values.discount_schedule_enabled;
-      delete values.discount_schedule_input_tz;
-      delete values.discount_schedule_has_end;
-      delete values.discount_schedule_end_at;
-      delete values.discount_slots;
       values.site_discount_enabled = values.site_discount_enabled ? 1 : 0;
       values.global_discount_enabled = values.global_discount_enabled ? 1 : 0;
-      values.feature_attributes = JSON.stringify(values.feature_attributes || []);
+      // The type picker can be unmounted while the form retains its selected features.
+      values.feature_attributes = JSON.stringify(form.getFieldValue('feature_attributes') ?? []);
       values.sort_order = typeof values.sort_order === 'number' ? values.sort_order : (Number(values.sort_order) || 0);
       // 模型ID别名映射：开关关闭时清空值
       if (!aliasEnabled) {
         values.model_id_alias = '';
       }
 
+      const payload = keepUnchangedRules(values, editingModel);
+      const config = { handleConflictInline: true };
       if (editingModel) {
-        if (editingModel.library_kind === 'catalog') {
-          await request.put(`/models/library/${editingModel.id}`, values);
-        } else {
-          await request.put(`/models/${editingModel.id}`, values);
-        }
+        await request.put(modelWritePath(editingModel), payload, config);
       } else {
-        const created = await request.post('/models', values) as ModelModel;
+        const created = await request.post('/models', payload, config) as ModelModel;
         setRecentlyAddedId(created?.id ?? null);
         setCurrentPage(1);
       }
@@ -1203,28 +1008,40 @@ const Models: React.FC = () => {
       fetchClassificationsStats();
       fetchAllClassifications();
     } catch (e) {
-      console.error(e);
+      if (isAxiosError(e) && e.response?.status === 409) {
+        if (e.response.data?.error === 'model target changed') {
+          message.error(t('models.target_changed'));
+          return;
+        }
+        const taken = e.response.data?.error === 'model id already exists';
+        const name = taken ? 'model_id' : 'forward_rule_ids';
+        form.setFields([{ name, errors: [t(taken ? 'models.model_exists' : 'models.check_active_rules')] }]);
+        form.scrollToField(name, { block: 'center', focus: true });
+        if (!taken) void fetchAllClassifications();
+      } else {
+        console.error(e);
+      }
     } finally {
       setSaving(false);
     }
   };
 
-  const handleUpdateRemark = async (id: number, remark: string) => {
+  const handleUpdateRemark = async (record: ModelModel, remark: string) => {
     // 乐观更新：本地状态立刻变更，达到瞬时生效且页面绝无闪烁的绝佳体验
-    setModels(prev => prev.map(m => m.id === id ? { ...m, remark } : m));
+    setModels(prev => prev.map(m => modelRowKey(m) === modelRowKey(record) ? { ...m, remark } : m));
     try {
-      await request.put(`/models/${id}`, { remark });
+      await request.put(modelWritePath(record), { remark });
     } catch (e) {
       console.error(e);
       fetchModels();
     }
   };
 
-  const handleUpdateSortOrder = async (id: number, sort_order: number) => {
+  const handleUpdateSortOrder = async (record: ModelModel, sort_order: number) => {
     // 乐观更新：本地状态立刻变更，瞬时生效
-    setModels(prev => prev.map(m => m.id === id ? { ...m, sort_order } : m));
+    setModels(prev => prev.map(m => modelRowKey(m) === modelRowKey(record) ? { ...m, sort_order } : m));
     try {
-      await request.put(`/models/${id}`, { sort_order });
+      await request.put(modelWritePath(record), { sort_order });
     } catch (e) {
       console.error(e);
       fetchModels();
@@ -1238,7 +1055,7 @@ const Models: React.FC = () => {
 
   const getSelectedModels = (): ModelModel[] => {
     const keySet = new Set(selectedRowKeys.map(String));
-    return models.filter(m => keySet.has(modelRowKey(m)) || keySet.has(String(m.id)));
+    return models.filter(m => keySet.has(modelRowKey(m)));
   };
 
   const handleBatchUnlist = async () => {
@@ -1246,8 +1063,8 @@ const Models: React.FC = () => {
     if (targetModels.length === 0) return;
     setBatchLoading(true);
     try {
-      await Promise.all(
-        targetModels.map(m => request.post(`/models/${m.id}/unlist`))
+      await finishModelWrites(
+        targetModels.map(m => request.post(modelWritePath(m, 'unlist')))
       );
       setSelectedRowKeys([]);
       fetchModels();
@@ -1265,14 +1082,8 @@ const Models: React.FC = () => {
     if (targetModels.length === 0) return;
     setBatchLoading(true);
     try {
-      await Promise.all(
-        targetModels.map(m => {
-          if (m.library_kind === 'unlisted') {
-            return request.post(`/models/${m.id}/relist`);
-          } else {
-            return request.post(`/models/library/${m.id}/publish`);
-          }
-        })
+      await finishModelWrites(
+        targetModels.map(m => request.post(modelWritePath(m, 'relist')))
       );
       setSelectedRowKeys([]);
       fetchModels();
@@ -1290,13 +1101,13 @@ const Models: React.FC = () => {
     if (targetModels.length === 0) return;
     setBatchLoading(true);
     try {
-      await Promise.all(
+      await finishModelWrites(
         targetModels.map(m => {
-          const url = m.library_kind === 'catalog' ? `/models/library/${m.id}` : `/models/${m.id}`;
+          const url = modelWritePath(m);
           return request.put(url, { is_active: active });
         })
       );
-      message.success(`已成功${active === 1 ? '启用' : '禁用'} ${targetModels.length} 个模型`);
+      message.success(t('common.success'));
       const targetRowKeySet = new Set(targetModels.map(modelRowKey));
       setModels(prev => prev.map(m => targetRowKeySet.has(modelRowKey(m)) ? { ...m, is_active: active } : m));
       fetchClassificationsStats();
@@ -1313,13 +1124,13 @@ const Models: React.FC = () => {
     if (targetModels.length === 0) return;
     setBatchLoading(true);
     try {
-      await Promise.all(
+      await finishModelWrites(
         targetModels.map(m => {
-          const url = m.library_kind === 'catalog' ? `/models/library/${m.id}` : `/models/${m.id}`;
+          const url = modelWritePath(m);
           return request.put(url, { enable_log_content: enable });
         })
       );
-      message.success(`已成功${enable === 1 ? '开启' : '关闭'} ${targetModels.length} 个模型的日志记录`);
+      message.success(t('common.success'));
       const targetRowKeySet = new Set(targetModels.map(modelRowKey));
       setModels(prev => prev.map(m => targetRowKeySet.has(modelRowKey(m)) ? { ...m, enable_log_content: enable } : m));
     } catch (e) {
@@ -1336,22 +1147,22 @@ const Models: React.FC = () => {
     const kept = targetModels.length - deletable.length;
     if (deletable.length === 0) {
       if (kept > 0) {
-        message.warning('来自模型仓库的模型不能删除，请下架');
+        message.warning(t('ui_models.retire_library'));
       }
       return;
     }
     setBatchLoading(true);
     try {
-      await Promise.all(
+      await finishModelWrites(
         deletable.map(m => {
-          const url = m.library_kind === 'catalog' ? `/models/library/${m.id}` : `/models/${m.id}`;
+          const url = modelWritePath(m);
           return request.delete(url);
         })
       );
       message.success(
         kept > 0
-          ? `已删除 ${deletable.length} 个模型，${kept} 个来自模型仓库的模型已保留，请下架`
-          : `已成功删除 ${deletable.length} 个模型`
+          ? t('ui_models.partial_delete', { removed: deletable.length, kept })
+          : t('common.success')
       );
       const targetRowKeySet = new Set(deletable.map(modelRowKey));
       setModels(prev => prev.filter(m => !targetRowKeySet.has(modelRowKey(m))));
@@ -1485,7 +1296,7 @@ const Models: React.FC = () => {
 
   const columns = [
     {
-      title: '模型(MID)',
+      title: t('ui_models.model_mid'),
       dataIndex: 'mid',
       key: 'mid',
       width: 100,
@@ -1522,10 +1333,10 @@ const Models: React.FC = () => {
                 tooltip: false,
                 text: record.remark || '',
                 triggerType: ['icon', 'text'],
-                onChange: (val) => handleUpdateRemark(record.id, val),
+                onChange: (val) => handleUpdateRemark(record, val),
               }}
             >
-              {record.remark || (isLibrary ? '-' : '添加备注')}
+              {record.remark || (isLibrary ? '-' : t('redemptions.add_remark'))}
             </Text>
           </div>
         </div>
@@ -1548,11 +1359,11 @@ const Models: React.FC = () => {
             value={sortType}
             style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
           >
-            <Radio value="order_desc">按排序权重 (从大到小)</Radio>
-            <Radio value="name_asc">按名称 (A-Z)</Radio>
-            <Radio value="name_desc">按名称 (Z-A)</Radio>
-            <Radio value="time_desc">按添加时间 (最新)</Radio>
-            <Radio value="time_asc">按添加时间 (最早)</Radio>
+            <Radio value="order_desc">{t('ui_models.by_weight')}</Radio>
+            <Radio value="name_asc">{t('ui_models.by_name_asc')}</Radio>
+            <Radio value="name_desc">{t('ui_models.by_name_desc')}</Radio>
+            <Radio value="time_desc">{t('ui_models.by_new')}</Radio>
+            <Radio value="time_asc">{t('ui_models.by_old')}</Radio>
           </Radio.Group>
         </div>
       ),
@@ -1640,7 +1451,7 @@ const Models: React.FC = () => {
                       display: 'flex', alignItems: 'center', fontSize: 11, lineHeight: 1.2, color: 'var(--text-secondary, #595959)', 
                       width: 'fit-content', maxWidth: '100%'
                     }}>
-                      <span style={{ flexShrink: 0 }}>已挂载: </span>
+                      <span style={{ flexShrink: 0 }}>{t('ui_models.bound')} </span>
                       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', margin: '0 4px' }} title={rule.name}>
                         {rule.name}
                       </span>
@@ -1656,7 +1467,7 @@ const Models: React.FC = () => {
             )}
             {record.model_id_alias && (
               <div style={{ fontSize: 11, lineHeight: 1.2, color: 'var(--text-secondary, #8c8c8c)' }}>
-                别名: <span style={{ fontFamily: 'monospace' }}>{record.model_id_alias}</span>
+                {t('ui_models.alias')} <span style={{ fontFamily: 'monospace' }}>{record.model_id_alias}</span>
               </div>
             )}
           </Space>
@@ -1678,10 +1489,10 @@ const Models: React.FC = () => {
             value={tableBillingTypeFilter}
             style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
           >
-            <Radio value="all">全部</Radio>
-            <Radio value="tokens">按量 (Tokens)</Radio>
-            <Radio value="requests">按次 (Requests)</Radio>
-            <Radio value="duration">按时 (Duration)</Radio>
+            <Radio value="all">{t('common.all')}</Radio>
+            <Radio value="tokens">{t('models.type_tokens')}</Radio>
+            <Radio value="requests">{t('models.type_requests')}</Radio>
+            <Radio value="duration">{t('models.type_duration')}</Radio>
           </Radio.Group>
         </div>
       ),
@@ -1728,79 +1539,22 @@ const Models: React.FC = () => {
       width: 250,
       render: (_: any, record: ModelModel) => {
         const br = allBillingRules.find((b: any) => b.id === record.billing_rule_id);
-        if (!br) return <Text type="secondary" italic>未挂载费用模板</Text>;
+        if (!br) return <Text type="secondary" italic>{t('ui_models.unbound')}</Text>;
 
         return (
           <Space direction="vertical" size={0}>
-            <RateDisplay rule={br} currencySymbol={currencySymbol} formatPrice={formatPrice} />
+            <RateDisplay rule={br} multiplier={modelMultiplier(record)} currencySymbol={currencySymbol} formatPrice={formatPrice} />
             {(record.pre_deduction ?? 0) > 0 && (
-              <Text style={{ fontSize: '11px', lineHeight: 1.2, color: 'var(--text-secondary, #8c8c8c)' }}>
-                预扣: {formatPrice(record.pre_deduction)}{record.type_id && getTypeName(record.type_id)?.includes('视频') ? '/秒 (按秒预扣)' : ''}
+              <Text style={{ fontSize: 12, lineHeight: 1.5, color: 'var(--ui-muted)' }}>
+                {t('models.pre_deduction_with_currency', { currency: selectedCurrencyCode || 'USD' })} {formatPrice(record.pre_deduction)}
               </Text>
-            )}
-            {(record.site_discount_enabled === 1 || record.global_discount_enabled === 1 || discountScheduleOn(record.discount_schedule) || limitedDiscountOn(record.discount_schedule)) && (
-              <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-                {record.site_discount_enabled === 1 && (
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2, padding: '0 4px', borderRadius: 3, fontSize: 10, background: 'rgba(250, 84, 28, 0.08)', color: '#fa541c', border: '1px solid rgba(250, 84, 28, 0.2)', lineHeight: '16px' }}>
-                    {`折扣限价 ${formatRate(Number(record.site_discount || 1))} 倍率`}
-                  </span>
-                )}
-                {record.global_discount_enabled === 1 && (
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2, padding: '0 4px', borderRadius: 3, fontSize: 10, background: 'rgba(114, 46, 209, 0.08)', color: '#722ed1', border: '1px solid rgba(114, 46, 209, 0.2)', lineHeight: '16px' }}>
-                    {`全站折扣 ${formatRate(Number(record.global_discount || 1))} 倍率`}
-                  </span>
-                )}
-                {record.global_discount_enabled === 1 && limitedDiscountOn(record.discount_schedule) && (() => {
-                  const lim = readDiscountSchedule(record.discount_schedule).limited;
-                  const resKeys = sortResolutionKeys(Object.keys(lim.resolution_discounts || {}));
-                  const baseDesc = resKeys.length > 0
-                    ? resKeys.map((k) => `${k}:${formatRate(Number(lim.resolution_discounts[k]))}`).join(' / ')
-                    : (lim.discount != null ? `${formatRate(Number(lim.discount))} 倍率` : '');
-                  const desc = record.site_discount_enabled === 1 && lim.site_discount != null
-                    ? `${baseDesc}${baseDesc ? ' · ' : ''}限价 ${lim.site_discount === 0 ? '免费' : formatRate(lim.site_discount)}`
-                    : baseDesc;
-                  const isExpired = isLimitedDiscountExpired(record.discount_schedule, operationTz);
-                  const endText = lim.end_at_raw ? (isExpired ? `已于 ${lim.end_at_raw} 到期` : `截止 ${lim.end_at_raw}`) : '长期有效';
-                  return (
-                    <Tooltip title={isExpired ? `限时折扣已到期 (${endText})，当前已恢复全站折扣倍率` : `已启用限时折扣 (${desc ? `${desc} · ` : ''}${endText})`}>
-                      <span style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 2,
-                        padding: '0 4px',
-                        borderRadius: 3,
-                        fontSize: 10,
-                        background: isExpired ? 'rgba(140, 140, 140, 0.08)' : 'rgba(235, 47, 150, 0.08)',
-                        color: isExpired ? '#8c8c8c' : '#eb2f96',
-                        border: isExpired ? '1px solid rgba(140, 140, 140, 0.25)' : '1px solid rgba(235, 47, 150, 0.25)',
-                        lineHeight: '16px',
-                        cursor: 'default',
-                      }}>
-                        {isExpired ? '限时折扣已到期' : '限时折扣'}
-                      </span>
-                    </Tooltip>
-                  );
-                })()}
-                {record.global_discount_enabled === 1 && discountScheduleOn(record.discount_schedule) && (() => {
-                  const expired = isDiscountScheduleExpired(record.discount_schedule, operationTz);
-                  const endRaw = readDiscountSchedule(record.discount_schedule).end_at_raw;
-                  const endText = endRaw ? (expired ? `已于 ${endRaw} 到期` : `截止 ${endRaw}`) : '长期有效';
-                  return (
-                    <Tooltip title={expired ? `分时段折扣已到期 (${endText})，当前已恢复全站折扣倍率` : `已启用模型分时段折扣规划 (${endText})`}>
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2, padding: '0 4px', borderRadius: 3, fontSize: 10, background: expired ? 'rgba(140, 140, 140, 0.08)' : 'rgba(19, 194, 194, 0.08)', color: expired ? '#8c8c8c' : '#13c2c2', border: expired ? '1px solid rgba(140, 140, 140, 0.25)' : '1px solid rgba(19, 194, 194, 0.25)', lineHeight: '16px', cursor: 'default' }}>
-                        {expired ? '分时段折扣已到期' : '分时段折扣'}
-                      </span>
-                    </Tooltip>
-                  );
-                })()}
-              </div>
             )}
           </Space>
         );
       }
     },
     {
-      title: '页面排序',
+      title: t('channels.order_label'),
       dataIndex: 'sort_order',
       key: 'sort_order',
       width: 96,
@@ -1818,7 +1572,7 @@ const Models: React.FC = () => {
                 text: String(order),
                 onChange: (newVal) => {
                   const num = parseInt(newVal.trim(), 10);
-                  handleUpdateSortOrder(record.id, isNaN(num) ? 0 : num);
+                  handleUpdateSortOrder(record, isNaN(num) ? 0 : num);
                 },
               }}
               style={{
@@ -1841,7 +1595,7 @@ const Models: React.FC = () => {
       },
     },
     ...(isLibrary ? [] : [{
-      title: '模型状态',
+      title: t('common.status'),
       dataIndex: 'is_active',
       key: 'is_active',
       width: 104,
@@ -1856,9 +1610,9 @@ const Models: React.FC = () => {
             value={tableStatusFilter}
             style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
           >
-            <Radio value="all">全部</Radio>
-            <Radio value="active">激活</Radio>
-            <Radio value="disabled">禁用</Radio>
+            <Radio value="all">{t('common.all')}</Radio>
+            <Radio value="active">{t('common.active')}</Radio>
+            <Radio value="disabled">{t('common.disabled')}</Radio>
           </Radio.Group>
         </div>
       ),
@@ -1875,19 +1629,19 @@ const Models: React.FC = () => {
             border: active ? '1px solid rgba(128,128,128,0.15)' : '1px dashed rgba(128,128,128,0.3)'
           }}>
             <span style={{ width: 6, height: 6, borderRadius: '50%', background: active ? '#8c8c8c' : 'transparent', border: active ? 'none' : '1px solid #8c8c8c' }} />
-            {active ? '激活' : '禁用'}
+            {active ? t('common.active') : t('common.disabled')}
           </span>
           {record.enable_log_content === 1 && (
             <span style={{
               display: 'inline-flex', alignItems: 'center',
               padding: '1px 6px', borderRadius: 4, fontSize: 10,
-              background: 'rgba(22,119,255,0.08)',
-              color: '#1677ff',
-              border: '1px solid rgba(22,119,255,0.2)',
+              background: 'var(--ui-tint)',
+              color: 'var(--ui-accent)',
+              border: '1px solid var(--ui-line)',
               fontWeight: 500,
               lineHeight: 1.2
             }}>
-              上下文
+              {t('ui_models.context')}
             </span>
           )}
         </Space>
@@ -1901,9 +1655,9 @@ const Models: React.FC = () => {
         <Space size={4}>
           {isLibrary ? (
             <>
-              <Button icon={<EditOutlined />} onClick={() => handleEdit(record)} />
+              <Button aria-label={t('common.edit')} icon={<EditOutlined />} onClick={() => handleEdit(record)} />
               <Tooltip title={t('models.copy_model')}>
-                <Button icon={<CopyOutlined />} onClick={() => openCopyModal(record)} />
+                <Button aria-label={t('models.copy_model')} icon={<CopyOutlined />} onClick={() => openCopyModal(record)} />
               </Tooltip>
               <Tooltip title={t('models.publish_model')}>
                 <Button
@@ -1913,14 +1667,14 @@ const Models: React.FC = () => {
                 />
               </Tooltip>
               <Popconfirm title={t('common.confirm_delete')} onConfirm={() => handleDelete(record)}>
-                <Button icon={<DeleteOutlined />} danger />
+                <Button aria-label={t('common.delete')} icon={<DeleteOutlined />} danger />
               </Popconfirm>
             </>
           ) : (
             <>
-              <Button icon={<EditOutlined />} onClick={() => handleEdit(record)} />
+              <Button aria-label={t('common.edit')} icon={<EditOutlined />} onClick={() => handleEdit(record)} />
               <Tooltip title={t('models.copy_model')}>
-                <Button icon={<CopyOutlined />} onClick={() => openCopyModal(record)} />
+                <Button aria-label={t('models.copy_model')} icon={<CopyOutlined />} onClick={() => openCopyModal(record)} />
               </Tooltip>
               <Tooltip title={t('models.unlist_model')}>
                 <Button
@@ -1931,7 +1685,7 @@ const Models: React.FC = () => {
               </Tooltip>
               {!isFromLibrary(record) && (
                 <Popconfirm title={t('common.confirm_delete')} onConfirm={() => handleDelete(record)}>
-                  <Button icon={<DeleteOutlined />} danger />
+                  <Button aria-label={t('common.delete')} icon={<DeleteOutlined />} danger />
                 </Popconfirm>
               )}
             </>
@@ -2161,6 +1915,7 @@ const Models: React.FC = () => {
 
   return (
     <Card variant="borderless" style={{ width: '100%', minWidth: 0 }}>
+      {dialogContext}
       <style>{`
         .monochrome-copy .ant-typography-copy {
           color: var(--text-secondary, #8c8c8c) !important;
@@ -2299,10 +2054,10 @@ const Models: React.FC = () => {
               />
             </Space>
           </div>
-          <Space wrap size={6}>
+          <Space className="catalog-actions" wrap size={6}>
             <Input
               prefix={<SearchOutlined />}
-              placeholder="搜索模型名 / Model ID / MID / 备注"
+              placeholder={t('models.list_search')}
               allowClear
               value={searchKeyword}
               onChange={e => setSearchKeyword(e.target.value)}
@@ -2319,7 +2074,7 @@ const Models: React.FC = () => {
                 onChange={setSelectedCurrencyCode}
                 style={{ width: 140 }}
                 options={[
-                  { value: '', label: `默认货币 (${currencySymbol})` },
+                  { value: '', label: 'USD ($)' },
                   ...auxiliaryCurrencies.map(c => ({ value: c.code, label: `${c.code} (${c.symbol})` }))
                 ]}
               />
@@ -2328,7 +2083,7 @@ const Models: React.FC = () => {
               icon={showGroupsOnly ? <UnorderedListOutlined /> : <FolderOutlined />}
               onClick={() => setShowGroupsOnly(!showGroupsOnly)}
             >
-              {showGroupsOnly ? "显示全部模型" : "显示模型组"}
+              {showGroupsOnly ? t('models.view_all_models') : t('models.view_groups')}
             </Button>
             <Button
               icon={<CheckSquareOutlined />}
@@ -2339,12 +2094,12 @@ const Models: React.FC = () => {
                 if (isBatchEditMode) setSelectedRowKeys([]);
               }}
             >
-              {isBatchEditMode ? "退出选择" : "选择编辑"}
+              {isBatchEditMode ? t('common.exit_selection') : t('common.edit_selection')}
             </Button>
             {!isLibrary && (
               <>
                 <Button icon={<SyncOutlined />} onClick={() => setSyncModalOpen(true)}>
-                  同步模型广场
+                  {t('models.sync_catalog')}
                 </Button>
                 <Button type="primary" icon={<PlusOutlined />} onClick={handleAdd}>{t('models.add_model')}</Button>
               </>
@@ -2393,17 +2148,17 @@ const Models: React.FC = () => {
                 setSelectedRowKeys(prev => Array.from(new Set([...prev, ...currentPageModelIds])));
               }}
             >
-              全选
+              {t('common.select_all')}
             </Button>
             <Button
               size="small"
               disabled={selectedRowKeys.length === 0}
               onClick={() => setSelectedRowKeys([])}
             >
-              取消选择
+              {t('assets.cancel_selection')}
             </Button>
             <Text strong style={{ fontSize: 13, color: isLight ? '#0958d9' : '#1677ff', marginLeft: 4 }}>
-              已选择 <span style={{ fontSize: 15, fontWeight: 700 }}>{selectedRowKeys.length}</span> 项
+              {t('ui_models.selected', { count: selectedRowKeys.length })}
             </Text>
           </Space>
 
@@ -2416,7 +2171,7 @@ const Models: React.FC = () => {
               loading={batchLoading}
               onClick={() => handleBatchChangeStatus(1)}
             >
-              模型激活
+              {t('ui_models.enable')}
             </Button>
             <Button
               size="small"
@@ -2425,7 +2180,7 @@ const Models: React.FC = () => {
               loading={batchLoading}
               onClick={() => handleBatchChangeStatus(0)}
             >
-              模型禁用
+              {t('ui_models.disable')}
             </Button>
             <Button
               size="small"
@@ -2434,7 +2189,7 @@ const Models: React.FC = () => {
               loading={batchLoading}
               onClick={() => handleBatchChangeLogContent(1)}
             >
-              上下文开启
+              {t('ui_models.log_on')}
             </Button>
             <Button
               size="small"
@@ -2443,7 +2198,7 @@ const Models: React.FC = () => {
               loading={batchLoading}
               onClick={() => handleBatchChangeLogContent(0)}
             >
-              上下文关闭
+              {t('ui_models.log_off')}
             </Button>
             {isLibrary ? (
               <Button
@@ -2454,7 +2209,7 @@ const Models: React.FC = () => {
                 loading={batchLoading}
                 onClick={handleBatchPublish}
               >
-                上架模型
+                {t('models.relist_model')}
               </Button>
             ) : (
               <Button
@@ -2464,15 +2219,15 @@ const Models: React.FC = () => {
                 loading={batchLoading}
                 onClick={handleBatchUnlist}
               >
-                下架模型
+                {t('models.unlist_model')}
               </Button>
             )}
             <Popconfirm
-              title="确定要批量删除选中的模型吗？"
-              description={`将一次性删除选中的 ${selectedRowKeys.length} 个模型，此操作不可撤销。`}
+              title={t('ui_models.confirm_delete')}
+              description={t('ui_models.delete_warning', { count: selectedRowKeys.length })}
               onConfirm={handleBatchDelete}
-              okText="确认删除"
-              cancelText="取消"
+              okText={t('assets.confirm_delete')}
+              cancelText={t('common.cancel')}
               okButtonProps={{ danger: true, loading: batchLoading }}
               disabled={selectedRowKeys.length === 0}
             >
@@ -2484,7 +2239,7 @@ const Models: React.FC = () => {
                 disabled={selectedRowKeys.length === 0}
                 loading={batchLoading}
               >
-                批量删除
+                {t('assets.batch_delete')}
               </Button>
             </Popconfirm>
           </Space>
@@ -2529,8 +2284,8 @@ const Models: React.FC = () => {
                     <div>
                       <Text strong>{record.name}</Text>
                       <div style={{ marginTop: 4 }}>
-                        {record.provider_id && <Tag color="default" style={{ fontSize: 10 }}>{getProviderName(record.provider_id)}</Tag>}
-                        {record.type_id && <Tag color="blue" style={{ fontSize: 10 }}>{getTypeName(record.type_id)}</Tag>}
+                        {!!record.provider_id && <Tag color="default" style={{ fontSize: 10 }}>{getProviderName(record.provider_id)}</Tag>}
+                        {!!record.type_id && <Tag color="blue" style={{ fontSize: 10 }}>{getTypeName(record.type_id)}</Tag>}
                       </div>
                     </div>
                   </div>
@@ -2544,7 +2299,7 @@ const Models: React.FC = () => {
                   </Space>
                 }
               >
-                <CardRow label="模型(MID)">
+                <CardRow label={t('ui_models.model_mid')}>
                   <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 4, maxWidth: '100%', minWidth: 0 }}>
                     <Tag color="purple" style={{ fontFamily: 'monospace', fontSize: 11, margin: 0, marginLeft: -7 }}>{record.mid || '-'}</Tag>
                     <div style={{ display: 'flex', alignItems: 'center', marginLeft: 1, maxWidth: '100%', minWidth: 0 }}>
@@ -2561,15 +2316,15 @@ const Models: React.FC = () => {
                           tooltip: false,
                           text: record.remark || '',
                           triggerType: ['icon', 'text'],
-                          onChange: (val) => handleUpdateRemark(record.id, val),
+                          onChange: (val) => handleUpdateRemark(record, val),
                         }}
                       >
-                        {record.remark || (isLibrary ? '-' : '添加备注')}
+                        {record.remark || (isLibrary ? '-' : t('redemptions.add_remark'))}
                       </Text>
                     </div>
                   </div>
                 </CardRow>
-                <CardRow label="模型ID">
+                <CardRow label={t('models.model_id')}>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4 }}>
                       <Tag color="blue" style={{ fontSize: 11, width: 'fit-content', maxWidth: '100%', margin: 0, whiteSpace: 'normal', wordBreak: 'break-all' }}>{record.model_id}</Tag>
@@ -2595,7 +2350,7 @@ const Models: React.FC = () => {
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                             {rules.map((rule, idx) => (
                               <div key={idx} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                                <div style={{ fontSize: 11, color: '#1677ff' }}>已挂载: {rule.name}</div>
+                                <div style={{ fontSize: 12, color: 'var(--ui-accent)' }}>{rule.name}</div>
                                 {rule.eid && (
                                   <div style={{ fontSize: 11, color: 'var(--text-secondary, #8c8c8c)' }}>
                                     EID: <span style={{ fontFamily: 'monospace' }}>{rule.eid}</span>
@@ -2610,7 +2365,7 @@ const Models: React.FC = () => {
                     })()}
                   </div>
                 </CardRow>
-                <CardRow label="计费类型">
+                <CardRow label={t('models.billing_type')}>
                   <Space direction="vertical" size={4}>
                     <Tag color={colors[billingTypeVal]} style={{ margin: 0 }}>{t(`models.type_${billingTypeVal}`)}</Tag>
                     {br && (
@@ -2628,45 +2383,19 @@ const Models: React.FC = () => {
                     )}
                   </Space>
                 </CardRow>
-                <CardRow label="费率">
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    {br ? <RateDisplay rule={br} currencySymbol={currencySymbol} formatPrice={formatPrice} /> : <Text type="secondary" italic>未挂载</Text>}
-                    {(record.site_discount_enabled === 1 || record.global_discount_enabled === 1 || discountScheduleOn(record.discount_schedule) || limitedDiscountOn(record.discount_schedule)) && (
-                      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
-                        {record.site_discount_enabled === 1 && (
-                          <Tag color="volcano" variant="filled" style={{ fontSize: '10px', margin: 0, padding: '0 4px', lineHeight: '16px' }}>
-                            {`折扣限价 ${formatRate(Number(record.site_discount || 1))} 倍率`}
-                          </Tag>
-                        )}
-                        {record.global_discount_enabled === 1 && (
-                          <Tag color="purple" variant="filled" style={{ fontSize: '10px', margin: 0, padding: '0 4px', lineHeight: '16px' }}>
-                            {`全站折扣 ${formatRate(Number(record.global_discount || 1))} 倍率`}
-                          </Tag>
-                        )}
-                        {record.global_discount_enabled === 1 && limitedDiscountOn(record.discount_schedule) && (
-                          <Tag color={isLimitedDiscountExpired(record.discount_schedule, operationTz) ? 'default' : 'magenta'} variant="filled" style={{ fontSize: '10px', margin: 0, padding: '0 4px', lineHeight: '16px' }}>
-                            {isLimitedDiscountExpired(record.discount_schedule, operationTz) ? '限时折扣已到期' : '限时折扣'}
-                          </Tag>
-                        )}
-                        {record.global_discount_enabled === 1 && discountScheduleOn(record.discount_schedule) && (
-                          <Tooltip title="已启用模型分时段折扣规划">
-                            <Tag color={isDiscountScheduleExpired(record.discount_schedule, operationTz) ? 'default' : 'cyan'} variant="filled" style={{ fontSize: '10px', margin: 0, padding: '0 4px', lineHeight: '16px' }}>
-                              {isDiscountScheduleExpired(record.discount_schedule, operationTz) ? '分时段折扣已到期' : '分时段折扣'}
-                            </Tag>
-                          </Tooltip>
-                        )}
-                      </div>
-                    )}
+                <CardRow label={t('models.rates')}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-end' }}>
+                    {br ? <RateDisplay rule={br} multiplier={modelMultiplier(record)} currencySymbol={currencySymbol} formatPrice={formatPrice} /> : <Text type="secondary" italic>{t('ui_models.unbound')}</Text>}
                   </div>
                 </CardRow>
                 {(record.pre_deduction ?? 0) > 0 && (
-                  <CardRow label="预扣">
-                    <Text style={{ fontSize: 11, color: '#faad14' }}>
-                      {formatPrice(record.pre_deduction)}{record.type_id && getTypeName(record.type_id)?.includes('视频') ? '/秒 (按秒预扣)' : ''}
+                  <CardRow label={t('models.pre_deduction_with_currency', { currency: selectedCurrencyCode || 'USD' })}>
+                    <Text style={{ fontSize: 12, color: 'var(--ui-muted)' }}>
+                      {formatPrice(record.pre_deduction)}
                     </Text>
                   </CardRow>
                 )}
-                <CardRow label="页面排序">
+                <CardRow label={t('channels.order_label')}>
                   <div style={{ display: 'flex', alignItems: 'center' }}>
                     <Text
                       editable={isLibrary ? undefined : {
@@ -2674,7 +2403,7 @@ const Models: React.FC = () => {
                         text: String(record.sort_order ?? 0),
                         onChange: (val) => {
                           const num = parseInt(val.trim(), 10);
-                          handleUpdateSortOrder(record.id, isNaN(num) ? 0 : num);
+                          handleUpdateSortOrder(record, isNaN(num) ? 0 : num);
                         },
                       }}
                       style={{
@@ -2691,8 +2420,8 @@ const Models: React.FC = () => {
                 <CardActions>
                   {isLibrary ? (
                     <>
-                      <Button size="small" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
-                      <Button size="small" icon={<CopyOutlined />} onClick={() => openCopyModal(record)} />
+                      <Button size="small" aria-label={t('common.edit')} icon={<EditOutlined />} onClick={() => handleEdit(record)} />
+                      <Button size="small" aria-label={t('models.copy_model')} icon={<CopyOutlined />} onClick={() => openCopyModal(record)} />
                       <Button
                         size="small"
                         icon={<CloudUploadOutlined />}
@@ -2702,13 +2431,13 @@ const Models: React.FC = () => {
                         {t('models.publish_model')}
                       </Button>
                       <Popconfirm title={t('common.confirm_delete')} onConfirm={() => handleDelete(record)}>
-                        <Button size="small" icon={<DeleteOutlined />} danger />
+                        <Button size="small" aria-label={t('common.delete')} icon={<DeleteOutlined />} danger />
                       </Popconfirm>
                     </>
                   ) : (
                     <>
-                      <Button size="small" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
-                      <Button size="small" icon={<CopyOutlined />} onClick={() => openCopyModal(record)} />
+                      <Button size="small" aria-label={t('common.edit')} icon={<EditOutlined />} onClick={() => handleEdit(record)} />
+                      <Button size="small" aria-label={t('models.copy_model')} icon={<CopyOutlined />} onClick={() => openCopyModal(record)} />
                       <Button
                         size="small"
                         icon={<CloudDownloadOutlined />}
@@ -2719,7 +2448,7 @@ const Models: React.FC = () => {
                       </Button>
                       {!isFromLibrary(record) && (
                         <Popconfirm title={t('common.confirm_delete')} onConfirm={() => handleDelete(record)}>
-                          <Button size="small" icon={<DeleteOutlined />} danger />
+                          <Button size="small" aria-label={t('common.delete')} icon={<DeleteOutlined />} danger />
                         </Popconfirm>
                       )}
                     </>
@@ -2846,24 +2575,17 @@ const Models: React.FC = () => {
       )}
       </>
       ) : (
-        <div style={{ animation: 'fadeIn 0.3s' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
-              <Button icon={<ArrowLeftOutlined />} onClick={handleCloseEditor}>{t('common.back', '返回')}</Button>
-              <Title level={3} style={{ margin: 0 }}>
-                {editingModel ? t('models.edit_model') : t('models.add_model')}
-              </Title>
-            </div>
+        <div className="model-editor">
+          <div className="model-editor-header">
+            <Title level={3} style={{ margin: 0 }}>
+              {editingModel ? t('models.edit_model') : t('models.add_model')}
+            </Title>
             <Space>
-              <Button onClick={handleCloseEditor}>{t('common.cancel', '取消')}</Button>
+              <Button disabled={saving} onClick={handleCloseEditor}>{t('common.cancel', '取消')}</Button>
               <Button
                 type="primary"
                 loading={saving}
-                onClick={() => {
-                  if (saving) return;
-                  setSaving(true);
-                  form.submit();
-                }}
+                onClick={() => form.submit()}
               >
                 {t('models.save_model', '保存模型')}
               </Button>
@@ -2874,49 +2596,20 @@ const Models: React.FC = () => {
               form={form} 
               layout="vertical" 
               onFinish={handleSave} 
-              onFinishFailed={(info) => {
-                setSaving(false);
-                if (info.errorFields && info.errorFields.length > 0) {
-                  message.error(info.errorFields[0].errors[0]);
-                }
-              }} 
+              scrollToFirstError={{ behavior: 'auto', block: 'center', focus: true }}
               initialValues={{ is_active: true, enable_log_content: 0, pre_deduction: 1 }}
             >
-              {/* Hidden inputs to preserve form data for the custom fields */}
-              <Form.Item name="provider_id" hidden><Input /></Form.Item>
-              <Form.Item name="api_provider_id" hidden><Input /></Form.Item>
-              <Form.Item name="type_id" hidden rules={[{ required: true, message: t('models.type_required', '请选择模型类型') }]}><Input /></Form.Item>
-              <Form.Item name="billing_rule_id" hidden rules={[{ required: true, message: t('models.billing_rule_required', '请选择计费模版') }]}><Input /></Form.Item>
-              <Form.Item 
-                name="forward_rule_ids" 
-                hidden 
-                rules={[
-                  {
-                    validator: async (_, value) => {
-                      if (!value || !Array.isArray(value) || value.length === 0) {
-                        return Promise.reject(new Error(t('models.forward_rule_required', '请选择挂载转发规则组合')));
-                      }
-                      if (value.length > 1) {
-                        return Promise.reject(new Error(t('models.forward_rule_single', '只能选择一个转发规则组合')));
-                      }
-                      return Promise.resolve();
-                    }
-                  }
-                ]}
-              >
-                <Input />
-              </Form.Item>
 
               <Row gutter={24}>
                 {/* 左侧基本配置栏 */}
                 <Col xs={24} md={10} xl={10}>
-                  <div style={{ padding: 16, background: isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)', borderRadius: 8, height: 'calc(100vh - 220px)', overflowY: 'auto' }}>
+                  <div className="model-main-pane">
                     <Form.Item name="name" label={<Text strong>{t('models.model_name')}</Text>} rules={[{ required: true }]} style={{ marginBottom: 12 }}>
                       <Input placeholder="e.g. GPT-4o" />
                     </Form.Item>
                     
-                    <Form.Item name="model_id" label={<Text strong>{t('models.model_request_id_label', `${t('models.model_id')}(模型请求ID)`)}</Text>} rules={[{ required: true }]} style={{ marginBottom: 12 }}>
-                      <Input placeholder="e.g. gpt-4o" />
+                    <Form.Item name="model_id" label={<Text strong>{t('models.model_request_id_label', `${t('models.model_id')}(模型请求ID)`)}</Text>} rules={[{ required: true, whitespace: true, message: t('models.model_id_required') }]} style={{ marginBottom: 12 }}>
+                      <Input readOnly={Boolean(editingModel)} placeholder="e.g. gpt-4o" />
                     </Form.Item>
 
                     {/* 模型ID别名映射 */}
@@ -2944,15 +2637,16 @@ const Models: React.FC = () => {
                     <Form.Item noStyle shouldUpdate={(prevValues, currentValues) => prevValues.model_id !== currentValues.model_id || prevValues.original_id !== currentValues.original_id}>
                       {({ getFieldValue }) => {
                         if (editingModel) return null;
-                        const currentModelId = getFieldValue('model_id');
-                        const currentOriginalId = getFieldValue('original_id');
+                        const currentModelId = getFieldValue('model_id')?.trim();
+                        if (models.some(m => m.model_id === currentModelId)) return null;
+                        const currentOriginalId = getFieldValue('original_id')?.trim();
                         const targetId = currentOriginalId || currentModelId;
                         if (targetId) {
                           const existingCount = models.filter(m => (m.original_id || m.model_id) === targetId).length;
                           if (existingCount > 0) {
                             return (
-                              <div style={{ marginTop: -8, marginBottom: 12, padding: '6px 10px', borderRadius: 6, background: 'rgba(22,119,255,0.08)', border: '1px solid rgba(22,119,255,0.2)', fontSize: 12, color: '#1677ff' }}>
-                                {t('models.original_id_merge_tip', { id: targetId, count: existingCount, defaultValue: `💡 该ID (${targetId}) 已有 ${existingCount} 个模型，新模型将在模型广场中与其自动归为同组显示。` })}
+                              <div role="status" style={{ marginBottom: 12, fontSize: 12, color: "var(--ant-color-text-secondary)" }}>
+                                {t('models.original_id_merge_tip', { id: targetId, count: existingCount, defaultValue: `该 ID (${targetId}) 已有 ${existingCount} 个模型，新模型将在模型中心中与其自动归为同组显示。` })}
                               </div>
                             );
                           }
@@ -2961,44 +2655,25 @@ const Models: React.FC = () => {
                       }}
                     </Form.Item>
 
-                    {/* 官方服务商与 API 服务商选择 */}
-                    <Row gutter={8} style={{ marginBottom: 12 }}>
+                    <Row gutter={10}>
                       <Col span={12}>
-                        <Form.Item shouldUpdate={(prev, cur) => prev.provider_id !== cur.provider_id} noStyle>
-                          {() => {
-                            const val = form.getFieldValue('provider_id');
-                            const provider = allProviders.find(p => p.id === val);
-                            const isActive = activeRightPanel === 'provider';
-                            return (
-                              <div onClick={() => setActiveRightPanel('provider')} style={{ padding: '8px 12px', borderRadius: 6, border: isActive ? '1px solid var(--text)' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), background: isActive ? (isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)') : (isLight ? '#fff' : 'rgba(255,255,255,0.02)'), cursor: 'pointer', transition: 'all 0.2s' }}>
-                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                                  <Text strong={isActive} style={{ color: isActive ? 'var(--text)' : 'inherit', flexShrink: 0 }}>{t('models.provider', '官方服务商')}</Text>
-                                  <span style={{ fontSize: 13, color: isActive ? 'var(--text)' : 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                    {provider ? localizeClassificationName(provider, i18n.language, t) : <span style={{ opacity: 0.5 }}>{t('models.click_to_select', '点击选择')}</span>} <ArrowRightOutlined style={{ marginLeft: 4 }} />
-                                  </span>
-                                </div>
-                              </div>
-                            );
-                          }}
+                        <Form.Item name="provider_id" className="model-chooser">
+                          <ModelChoice label={t('models.provider')} {...choiceProps('provider')}
+                            renderValue={id => {
+                              const item = allProviders.find(p => p.id === id);
+                              return item && localizeClassificationName(item, i18n.language, t);
+                            }}
+                          />
                         </Form.Item>
                       </Col>
                       <Col span={12}>
-                        <Form.Item shouldUpdate={(prev, cur) => prev.api_provider_id !== cur.api_provider_id} noStyle>
-                          {() => {
-                            const val = form.getFieldValue('api_provider_id');
-                            const isActive = activeRightPanel === 'api_provider';
-                            const apiProvider = allApiProviders.find(p => p.id === val);
-                            return (
-                              <div onClick={() => setActiveRightPanel('api_provider')} style={{ padding: '8px 12px', borderRadius: 6, border: isActive ? '1px solid var(--text)' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), background: isActive ? (isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)') : (isLight ? '#fff' : 'rgba(255,255,255,0.02)'), cursor: 'pointer', transition: 'all 0.2s' }}>
-                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                                  <Text strong={isActive} style={{ color: isActive ? 'var(--text)' : 'inherit', flexShrink: 0 }}>{t('models.api_provider', 'API服务商')}</Text>
-                                  <span style={{ fontSize: 13, color: isActive ? 'var(--text)' : 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                    {apiProvider ? localizeClassificationName(apiProvider, i18n.language, t) : <span style={{ opacity: 0.5 }}>{t('models.click_to_select', '点击选择')}</span>} <ArrowRightOutlined style={{ marginLeft: 4 }} />
-                                  </span>
-                                </div>
-                              </div>
-                            );
-                          }}
+                        <Form.Item name="api_provider_id" className="model-chooser">
+                          <ModelChoice label={t('models.api_provider')} {...choiceProps('api_provider')}
+                            renderValue={id => {
+                              const item = allApiProviders.find(p => p.id === id);
+                              return item && localizeClassificationName(item, i18n.language, t);
+                            }}
+                          />
                         </Form.Item>
                       </Col>
                     </Row>
@@ -3007,12 +2682,11 @@ const Models: React.FC = () => {
                       name="logo"
                       label={<Text strong>{t('models.model_logo', '模型 Logo')}</Text>}
                       style={{ marginBottom: 12 }}
-                      getValueFromEvent={(icon) => icon?.name || undefined}
+                      getValueFromEvent={(icon) => icon?.name ?? ''}
                     >
                       <IconPicker
                         onChange={(icon) => {
                           logoManuallyEditedRef.current = Boolean(icon?.name);
-                          form.setFieldsValue({ logo: icon?.name || undefined });
                         }}
                         placeholder={t('models.select_model_icon', '选择模型图标')}
                       />
@@ -3031,83 +2705,36 @@ const Models: React.FC = () => {
                     <div style={{ marginBottom: 16 }}>
                       <Text strong style={{ display: 'block', marginBottom: 8 }}>{t('models.association_settings', '关联设置')}</Text>
 
-                      {/* Type */}
-                      <Form.Item shouldUpdate={(prev, cur) => prev.type_id !== cur.type_id} noStyle>
-                        {() => {
-                          const val = form.getFieldValue('type_id');
-                          const type = allTypes.find(p => p.id === val);
-                          const isActive = activeRightPanel === 'type';
-                          return (
-                            <div onClick={() => setActiveRightPanel('type')} style={{ padding: '8px 12px', borderRadius: 6, marginBottom: 6, border: isActive ? '1px solid var(--text)' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), background: isActive ? (isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)') : (isLight ? '#fff' : 'rgba(255,255,255,0.02)'), cursor: 'pointer', transition: 'all 0.2s' }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <Text strong={isActive} style={{ color: isActive ? 'var(--text)' : 'inherit' }}>
-                                  <span style={{ color: '#ff4d4f', marginRight: 4, fontFamily: 'SimSun, sans-serif' }}>*</span>{t('models.type', '模型类型')}
-                                </Text>
-                                <span style={{ fontSize: 13, color: isActive ? 'var(--text)' : 'var(--text-secondary)' }}>
-                                  {type ? localizeClassificationName(type, i18n.language, t) : <span style={{ opacity: 0.5 }}>{t('models.click_to_select', '点击选择')}</span>} <ArrowRightOutlined style={{ marginLeft: 4 }} />
-                                </span>
-                              </div>
-                            </div>
-                          );
-                        }}
+                      <Form.Item name="type_id" className="model-chooser" rules={[
+                        { required: true, message: t('models.type_required') },
+                      ]}>
+                        <ModelChoice label={t('models.type')} required {...choiceProps('type')}
+                          renderValue={id => {
+                            const item = allTypes.find(p => p.id === id);
+                            return item && localizeClassificationName(item, i18n.language, t);
+                          }}
+                        />
                       </Form.Item>
-
-                      {/* Billing Rule */}
-                      <Form.Item shouldUpdate={(prev, cur) => prev.billing_rule_id !== cur.billing_rule_id} noStyle>
-                        {() => {
-                          const val = form.getFieldValue('billing_rule_id');
-                          const br = allBillingRules.find(p => p.id === val);
-                          const isActive = activeRightPanel === 'billing_rule';
-                          return (
-                            <div onClick={() => setActiveRightPanel('billing_rule')} style={{ padding: '8px 12px', borderRadius: 6, marginBottom: 6, border: isActive ? '1px solid var(--text)' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), background: isActive ? (isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)') : (isLight ? '#fff' : 'rgba(255,255,255,0.02)'), cursor: 'pointer', transition: 'all 0.2s' }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <Text strong={isActive} style={{ color: isActive ? 'var(--text)' : 'inherit' }}>
-                                  <span style={{ color: '#ff4d4f', marginRight: 4, fontFamily: 'SimSun, sans-serif' }}>*</span>{t('models.billing_template', '计费模板')}
-                                </Text>
-                                <span style={{ fontSize: 13, color: isActive ? 'var(--text)' : 'var(--text-secondary)' }}>
-                                  {br ? (
-                                    <>
-                                      {br.name}
-                                      {br.pid && <span style={{ opacity: 0.6, marginLeft: 6 }}>(PID: {br.pid})</span>}
-                                    </>
-                                  ) : val ? (
-                                    <span style={{ color: '#ff4d4f' }}>{t('models.billing_template_invalid', '原模板已停用或不存在，请重新选择')}</span>
-                                  ) : (
-                                    <span style={{ opacity: 0.5 }}>{t('models.click_to_select', '点击选择')}</span>
-                                  )} <ArrowRightOutlined style={{ marginLeft: 4 }} />
-                                </span>
-                              </div>
-                            </div>
-                          );
-                        }}
+                      <Form.Item name="billing_rule_id" className="model-chooser" rules={[
+                        { required: true, message: t('models.billing_rule_required') },
+                      ]}>
+                        <ModelChoice label={t('models.billing_template')} required {...choiceProps('billing_rule')}
+                          renderValue={id => {
+                            const rule = allBillingRules.find(r => r.id === id);
+                            return rule ? <>{rule.name} {rule.pid && <small>PID {rule.pid}</small>}</>
+                              : <Text type="danger">{t('models.billing_template_invalid')}</Text>;
+                          }}
+                        />
                       </Form.Item>
-
-                      {/* Forward Rules */}
-                      <Form.Item shouldUpdate={(prev, cur) => prev.forward_rule_ids !== cur.forward_rule_ids} noStyle>
-                        {() => {
-                          const val = form.getFieldValue('forward_rule_ids') || [];
-                          const selectedRule = allForwardRules.find(r => val.includes(r.id));
-                          const isActive = activeRightPanel === 'forward_rules';
-                          return (
-                            <div onClick={() => setActiveRightPanel('forward_rules')} style={{ padding: '8px 12px', borderRadius: 6, marginBottom: 6, border: isActive ? '1px solid var(--text)' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), background: isActive ? (isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)') : (isLight ? '#fff' : 'rgba(255,255,255,0.02)'), cursor: 'pointer', transition: 'all 0.2s' }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <Text strong={isActive} style={{ color: isActive ? 'var(--text)' : 'inherit' }}>
-                                  <span style={{ color: '#ff4d4f', marginRight: 4, fontFamily: 'SimSun, sans-serif' }}>*</span>{t('models.mount_forward_rules', '挂载转发规则组合')}
-                                </Text>
-                                <span style={{ fontSize: 13, color: isActive ? 'var(--text)' : 'var(--text-secondary)' }}>
-                                  {selectedRule ? (
-                                    <>
-                                      {selectedRule.name}
-                                      {selectedRule.eid && <span style={{ opacity: 0.6, marginLeft: 6 }}>(EID: {selectedRule.eid})</span>}
-                                    </>
-                                  ) : (
-                                    <span style={{ opacity: 0.5 }}>{t('models.click_to_select', '点击选择')}</span>
-                                  )} <ArrowRightOutlined style={{ marginLeft: 4 }} />
-                                </span>
-                              </div>
-                            </div>
-                          );
-                        }}
+                      <Form.Item name="forward_rule_ids" className="model-chooser" rules={[
+                        { required: true, type: 'array', min: 1, message: t('models.forward_rule_required') },
+                      ]}>
+                        <ModelChoice label={t('models.mount_forward_rules')} required {...choiceProps('forward_rules')}
+                          renderValue={id => {
+                            const rule = allForwardRules.find(r => r.id === id);
+                            return rule ? <>{rule.name} {rule.eid && <small>EID {rule.eid}</small>}</> : <Text type="danger">#{id} · {t('common.disabled')}</Text>;
+                          }}
+                        />
                       </Form.Item>
                     </div>
 
@@ -3118,40 +2745,15 @@ const Models: React.FC = () => {
                            </Form.Item>
                        </Col>
                        <Col span={12}>
-                          <Form.Item noStyle shouldUpdate={(prev: any, cur: any) => prev.type_id !== cur.type_id}>
-                            {({ getFieldValue }: any) => {
-                              const typeId = getFieldValue('type_id');
-                              const matchedType = allTypes.find(item => item.id === typeId) || typesStats.find(item => item.id === typeId);
-                              const isVideo = Boolean(
-                                matchedType && (matchedType.name?.includes('视频') || matchedType.name_en?.toLowerCase().includes('video'))
-                              );
-                              return (
-                                <Form.Item
-                                  name="pre_deduction"
-                                  label={<Text strong>{t('models.pre_deduction_with_currency', { currency: settings?.currency?.default_currency || 'USD', defaultValue: `预扣费 (${settings?.currency?.default_currency || 'USD'})` })}</Text>}
-                                  initialValue={1}
-                                  rules={[
-                                    { required: true, message: t('models.pre_deduction_required', '请填写预扣费') },
-                                    {
-                                      validator: async (_, value) => {
-                                        if (value === undefined || value === null || value === '') {
-                                          return Promise.resolve();
-                                        }
-                                        const num = Number(value);
-                                        if (!Number.isFinite(num) || num <= 0) {
-                                          return Promise.reject(new Error(t('models.pre_deduction_gt_zero', '预扣费必须大于 0')));
-                                        }
-                                        return Promise.resolve();
-                                      },
-                                    },
-                                  ]}
-                                  extra={isVideo ? <span style={{ fontSize: 11, color: '#faad14' }}>{t('models.pre_deduction_video_tip', '提示：视频模型按「预扣费 × 视频秒数」进行预扣冻结，防止透支')}</span> : undefined}
-                                >
-                                  <InputNumber style={{ width: '100%' }} precision={6} min={0} placeholder="1" />
-                                </Form.Item>
-                              );
-                            }}
-                          </Form.Item>
+                         <Form.Item
+                           name="pre_deduction"
+                           label={<Text strong>{t('models.pre_deduction_with_currency', { currency: 'USD' })}</Text>}
+                           rules={[{ validator: async (_, value) => {
+                             if (preDeduction(value) === null) throw new Error(t('ui_models.pre_amount'));
+                           } }]}
+                         >
+                           <InputNumber stringMode style={{ width: '100%' }} step={0.01} placeholder="1" />
+                         </Form.Item>
                        </Col>
                        <Col span={12}>
                            <Form.Item name="is_active" htmlFor={undefined} label={<Text strong>{t('common.status')}</Text>} valuePropName="checked" initialValue={true}>
@@ -3163,117 +2765,19 @@ const Models: React.FC = () => {
                               <Switch />
                            </Form.Item>
                        </Col>
-                       <Col span={12}>
-                           <Form.Item name="site_discount_enabled" htmlFor={undefined} label={<Text strong>{t('models.site_discount_floor', '折扣限价')}</Text>} valuePropName="checked" initialValue={true}>
-                              <Switch checkedChildren={t('common.on', '开启')} unCheckedChildren={t('common.off', '关闭')} />
-                           </Form.Item>
-                       </Col>
                     </Row>
-
-                    <Form.Item noStyle shouldUpdate={(prev: any, cur: any) => prev.site_discount_enabled !== cur.site_discount_enabled}>
-                      {({ getFieldValue }: any) => getFieldValue('site_discount_enabled') ? (
-                        <Form.Item
-                          name="site_discount"
-                          label={<Text strong>{t('models.site_discount_rate', '折扣限价倍率')}</Text>}
-                          initialValue={1.0}
-                          extra={t('models.site_discount_rate_hint', '已勾选折扣项取最低值后，不低于此倍率保底。不填为原价 1.0，不可填 0（免费请用下方高级设置）')}
-                          rules={[{
-                            validator: (_: any, value: number) => {
-                              if (value == null || (value as unknown) === '') {
-                                return Promise.resolve();
-                              }
-                              const num = Number(value);
-                              if (!Number.isFinite(num) || num <= 0) {
-                                return Promise.reject(t('models.site_discount_rate_gt_zero', '折扣限价倍率必须大于 0（不填代表跟随计费规则原价；免费请在下方高级设置中配置）'));
-                              }
-                              return Promise.resolve();
-                            },
-                          }]}
-                        >
-                          <InputNumber style={{ width: '100%' }} precision={3} step={0.1} min={0} placeholder={t('models.discount_rate_placeholder', '不填为原价 1.0')} />
-                        </Form.Item>
-                      ) : null}
-                    </Form.Item>
-
-                    <Row gutter={16}>
-                       <Col span={12}>
-                           <Form.Item name="global_discount_enabled" htmlFor={undefined} label={<Text strong>{t('models.global_discount', '全站折扣')}</Text>} valuePropName="checked" initialValue={false}>
-                              <Switch checkedChildren={t('common.on', '开启')} unCheckedChildren={t('common.off', '关闭')} />
-                           </Form.Item>
-                       </Col>
-                    </Row>
-
-                    <Form.Item noStyle shouldUpdate={(prev: any, cur: any) => prev.global_discount_enabled !== cur.global_discount_enabled || prev.global_discount !== cur.global_discount || prev.site_discount_enabled !== cur.site_discount_enabled || prev.site_discount !== cur.site_discount}>
-                      {({ getFieldValue }: any) => {
-                        if (!getFieldValue('global_discount_enabled')) return null;
-                        const siteEnabled = getFieldValue('site_discount_enabled');
-                        const rawSiteDiscount = getFieldValue('site_discount');
-                        const siteDiscount = rawSiteDiscount != null && rawSiteDiscount !== '' && Number.isFinite(Number(rawSiteDiscount)) && Number(rawSiteDiscount) > 0
-                          ? Number(rawSiteDiscount)
-                          : 1.0;
-                        const rawGlobal = getFieldValue('global_discount');
-                        const isGlobalEmpty = rawGlobal === undefined || rawGlobal === null || rawGlobal === '';
-                        const globalNum = isGlobalEmpty ? 1.0 : Number(rawGlobal);
-                        const belowSiteFloor = Boolean(siteEnabled && Number.isFinite(globalNum) && globalNum > 0 && globalNum < siteDiscount);
-                        return (
-                          <Form.Item
-                            name="global_discount"
-                            label={<Text strong>{t('models.global_discount_rate', '全站折扣倍率')}</Text>}
-                            initialValue={1.0}
-                            dependencies={['site_discount', 'site_discount_enabled']}
-                            extra={
-                              <div>
-                                {belowSiteFloor && (
-                                  <div style={{ marginBottom: 4 }}>
-                                    <Button
-                                      type="link"
-                                      size="small"
-                                      style={{ padding: 0, height: 'auto', fontSize: 12 }}
-                                      onClick={() => {
-                                        form.setFieldValue('site_discount', globalNum);
-                                        form.validateFields(['site_discount', 'global_discount']).catch(() => {});
-                                      }}
-                                    >
-                                      {t('models.sync_site_discount_tip', { rate: globalNum, defaultValue: `👉 点击将上方「折扣限价倍率」同步设为 ${globalNum}` })}
-                                    </Button>
-                                  </div>
-                                )}
-                                <div>{t('models.global_discount_rate_hint', '与用户等级已勾选折扣项取最低值，再受折扣限价保底。不填为原价 1.0，不可填 0（免费请用下方高级设置）')}</div>
-                              </div>
-                            }
-                            rules={[{
-                              validator: (_: any, value: number) => {
-                                const isEmpty = value == null || (value as unknown) === '';
-                                const num = isEmpty ? 1.0 : Number(value);
-                                if (!isEmpty && (!Number.isFinite(num) || num <= 0)) {
-                                  return Promise.reject(t('models.global_discount_rate_gt_zero', '全站折扣倍率必须大于 0（不填代表跟随计费规则原价；免费请在下方高级设置中配置）'));
-                                }
-                                if (siteEnabled && num < siteDiscount) {
-                                  return Promise.reject(t('models.global_discount_below_floor', { global: num, floor: siteDiscount, defaultValue: `全站折扣 ${num} 低于折扣限价 ${siteDiscount}，设置后将被限价覆盖，请调整` }));
-                                }
-                                return Promise.resolve();
-                              },
-                            }]}
-                          >
-                            <InputNumber style={{ width: '100%' }} precision={3} step={0.1} min={0} placeholder={t('models.discount_rate_placeholder', '不填为原价 1.0')} />
-                          </Form.Item>
-                        );
-                      }}
-                    </Form.Item>
-
-                    <DiscountScheduleEditor
-                      isLight={isLight}
-                      operationTz={operationTz}
-                      adminTz={adminTz}
-                      allBillingRules={allBillingRules}
-                    />
-                    
+                    <ModelMultipliers legacy={editingModel?.discount_schedule} />
                   </div>
                 </Col>
 
                 {/* 右侧交互选择栏 */}
                 <Col xs={24} md={14} xl={14}>
-                  <div style={{ padding: '24px', background: isLight ? '#f9fafb' : 'rgba(255,255,255,0.02)', borderRadius: 8, height: 'calc(100vh - 220px)', overflowY: 'auto', border: isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.05)' }}>
+                  <EditorOptions
+                    mobile={mobileEditor}
+                    open={choiceOpen}
+                    title={choiceTitles[activeRightPanel]}
+                    onClose={() => setChoiceOpen(false)}
+                  >
                     <Form.Item shouldUpdate noStyle>
                       {() => {
                         if (activeRightPanel === 'provider') {
@@ -3285,59 +2789,61 @@ const Models: React.FC = () => {
                               </div>
                               <Row gutter={[6, 6]}>
                                 <Col xs={6} sm={4} md={3}>
-                                  <div 
+                                  <button type="button" className="model-choice-option" aria-pressed={!form.getFieldValue('provider_id')}
                                     onClick={() => {
                                       const nextValues: Record<string, any> = { provider_id: null };
                                       if (!logoManuallyEditedRef.current) {
-                                        nextValues.logo = undefined;
+                                        nextValues.logo = '';
                                       }
                                       form.setFieldsValue(nextValues);
+                                      setChoiceOpen(false);
                                     }}
-                                    style={{ 
-                                      aspectRatio: '1 / 1', 
-                                      padding: '6px 4px', 
-                                      borderRadius: 6, 
-                                      cursor: 'pointer', 
-                                      border: !form.getFieldValue('provider_id') ? '1.5px solid #1677ff' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), 
-                                      background: !form.getFieldValue('provider_id') ? (isLight ? '#e6f4ff' : 'rgba(22,119,255,0.15)') : (isLight ? '#fff' : 'rgba(255,255,255,0.03)'), 
-                                      display: 'flex', 
-                                      flexDirection: 'column', 
-                                      alignItems: 'center', 
-                                      justifyContent: 'center', 
-                                      gap: 4, 
-                                      transition: 'all 0.2s' 
+                                    style={{
+                                      aspectRatio: '1 / 1',
+                                      padding: '6px 4px',
+                                      borderRadius: 6,
+                                      cursor: 'pointer',
+                                      border: !form.getFieldValue('provider_id') ? '1.5px solid var(--ui-accent)' : '1px solid var(--ui-border)',
+                                      background: !form.getFieldValue('provider_id') ? 'var(--ui-tint)' : 'var(--ui-panel)',
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      gap: 4,
+                                      transition: 'border-color .16s, background-color .16s'
                                     }}
                                   >
                                     <CloseOutlined style={{ fontSize: 16, color: 'var(--text-secondary)' }} />
                                     <span style={{ fontWeight: !form.getFieldValue('provider_id') ? 600 : 400, fontSize: 11, color: 'var(--text-secondary)', textAlign: 'center' }}>{t('models.clear_selection', '清除选择')}</span>
-                                  </div>
+                                  </button>
                                 </Col>
                                 {allProviders.map(p => {
                                   const selected = form.getFieldValue('provider_id') === p.id;
                                   const label = localizeClassificationName(p, i18n.language, t);
                                   return (
                                     <Col xs={6} sm={4} md={3} key={p.id}>
-                                      <div 
+                                      <button type="button" className="model-choice-option" aria-pressed={selected}
                                         onClick={() => {
                                           const nextValues: Record<string, any> = { provider_id: p.id };
                                           if (!logoManuallyEditedRef.current) {
-                                            nextValues.logo = p.logo || undefined;
+                                            nextValues.logo = p.logo ?? '';
                                           }
                                           form.setFieldsValue(nextValues);
+                                          setChoiceOpen(false);
                                         }}
-                                        style={{ 
-                                          aspectRatio: '1 / 1', 
-                                          padding: '6px 4px', 
-                                          borderRadius: 6, 
-                                          cursor: 'pointer', 
-                                          border: selected ? '1.5px solid #1677ff' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), 
-                                          background: selected ? (isLight ? '#e6f4ff' : 'rgba(22,119,255,0.15)') : (isLight ? '#fff' : 'rgba(255,255,255,0.03)'), 
-                                          display: 'flex', 
-                                          flexDirection: 'column', 
-                                          alignItems: 'center', 
-                                          justifyContent: 'center', 
-                                          gap: 4, 
-                                          transition: 'all 0.2s' 
+                                        style={{
+                                          aspectRatio: '1 / 1',
+                                          padding: '6px 4px',
+                                          borderRadius: 6,
+                                          cursor: 'pointer',
+                                          border: selected ? '1.5px solid var(--ui-accent)' : '1px solid var(--ui-border)',
+                                          background: selected ? 'var(--ui-tint)' : 'var(--ui-panel)',
+                                          display: 'flex',
+                                          flexDirection: 'column',
+                                          alignItems: 'center',
+                                          justifyContent: 'center',
+                                          gap: 4,
+                                          transition: 'border-color .16s, background-color .16s'
                                         }}
                                       >
                                         {p.logo ? (
@@ -3346,7 +2852,7 @@ const Models: React.FC = () => {
                                           <div style={{ width: 20, height: 20, borderRadius: 4, flexShrink: 0, background: 'rgba(128,128,128,0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, fontWeight: 600 }}>{(p.name_en || p.name).charAt(0)}</div>
                                         )}
                                         <span title={label} style={{ fontWeight: selected ? 600 : 400, fontSize: 11.5, textAlign: 'center', width: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
-                                      </div>
+                                      </button>
                                     </Col>
                                   );
                                 })}
@@ -3365,47 +2871,47 @@ const Models: React.FC = () => {
                               </div>
                               <Row gutter={[6, 6]}>
                                 <Col xs={6} sm={4} md={3}>
-                                  <div
-                                    onClick={() => form.setFieldsValue({ api_provider_id: null })}
-                                    style={{ 
-                                      aspectRatio: '1 / 1', 
-                                      padding: '6px 4px', 
-                                      borderRadius: 6, 
-                                      cursor: 'pointer', 
-                                      border: form.getFieldValue('api_provider_id') === null ? '1.5px solid #1677ff' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), 
-                                      background: form.getFieldValue('api_provider_id') === null ? (isLight ? '#e6f4ff' : 'rgba(22,119,255,0.15)') : (isLight ? '#fff' : 'rgba(255,255,255,0.03)'), 
-                                      display: 'flex', 
-                                      flexDirection: 'column', 
-                                      alignItems: 'center', 
-                                      justifyContent: 'center', 
-                                      gap: 4, 
-                                      transition: 'all 0.2s' 
+                                  <button type="button" className="model-choice-option" aria-pressed={!form.getFieldValue('api_provider_id')}
+                                    onClick={() => { form.setFieldsValue({ api_provider_id: null }); setChoiceOpen(false); }}
+                                    style={{
+                                      aspectRatio: '1 / 1',
+                                      padding: '6px 4px',
+                                      borderRadius: 6,
+                                      cursor: 'pointer',
+                                      border: form.getFieldValue('api_provider_id') === null ? '1.5px solid var(--ui-accent)' : '1px solid var(--ui-border)',
+                                      background: form.getFieldValue('api_provider_id') === null ? 'var(--ui-tint)' : 'var(--ui-panel)',
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      gap: 4,
+                                      transition: 'border-color .16s, background-color .16s'
                                     }}
                                   >
                                     <CloseOutlined style={{ fontSize: 16, color: 'var(--text-secondary)' }} />
                                     <span style={{ fontSize: 11, fontWeight: form.getFieldValue('api_provider_id') === null ? 600 : 400, color: 'var(--text-secondary)', textAlign: 'center' }}>{t('models.clear_selection', '清除选择')}</span>
-                                  </div>
+                                  </button>
                                 </Col>
                                 {allApiProviders.map(p => {
                                   const selected = form.getFieldValue('api_provider_id') === p.id;
                                   const label = localizeClassificationName(p, i18n.language, t);
                                   return (
                                     <Col xs={6} sm={4} md={3} key={p.id}>
-                                      <div
-                                        onClick={() => form.setFieldsValue({ api_provider_id: p.id })}
-                                        style={{ 
-                                          aspectRatio: '1 / 1', 
-                                          padding: '6px 4px', 
-                                          borderRadius: 6, 
-                                          cursor: 'pointer', 
-                                          border: selected ? '1.5px solid #1677ff' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), 
-                                          background: selected ? (isLight ? '#e6f4ff' : 'rgba(22,119,255,0.15)') : (isLight ? '#fff' : 'rgba(255,255,255,0.03)'), 
-                                          display: 'flex', 
-                                          flexDirection: 'column', 
-                                          alignItems: 'center', 
-                                          justifyContent: 'center', 
-                                          gap: 4, 
-                                          transition: 'all 0.2s' 
+                                      <button type="button" className="model-choice-option" aria-pressed={selected}
+                                        onClick={() => { form.setFieldsValue({ api_provider_id: p.id }); setChoiceOpen(false); }}
+                                        style={{
+                                          aspectRatio: '1 / 1',
+                                          padding: '6px 4px',
+                                          borderRadius: 6,
+                                          cursor: 'pointer',
+                                          border: selected ? '1.5px solid var(--ui-accent)' : '1px solid var(--ui-border)',
+                                          background: selected ? 'var(--ui-tint)' : 'var(--ui-panel)',
+                                          display: 'flex',
+                                          flexDirection: 'column',
+                                          alignItems: 'center',
+                                          justifyContent: 'center',
+                                          gap: 4,
+                                          transition: 'border-color .16s, background-color .16s'
                                         }}
                                       >
                                         {p.logo ? (
@@ -3416,7 +2922,7 @@ const Models: React.FC = () => {
                                         <div title={label} style={{ fontSize: 11.5, fontWeight: selected ? 600 : 400, textAlign: 'center', width: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                           {label}
                                         </div>
-                                      </div>
+                                      </button>
                                     </Col>
                                   );
                                 })}
@@ -3439,29 +2945,29 @@ const Models: React.FC = () => {
                                   const label = localizeClassificationName(item, i18n.language, t);
                                   return (
                                     <Col xs={6} sm={4} md={3} key={item.id}>
-                                      <div 
+                                      <button type="button" className="model-choice-option" aria-pressed={selected}
                                         onClick={() => {
                                           if (form.getFieldValue('type_id') !== item.id) {
                                             form.setFieldsValue({ type_id: item.id, feature_attributes: [] });
                                           }
                                         }}
-                                        style={{ 
-                                          aspectRatio: '1 / 1', 
-                                          padding: '6px 4px', 
-                                          borderRadius: 6, 
-                                          cursor: 'pointer', 
-                                          border: selected ? '1.5px solid #1677ff' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), 
-                                          background: selected ? (isLight ? '#e6f4ff' : 'rgba(22,119,255,0.15)') : (isLight ? '#fff' : 'rgba(255,255,255,0.03)'), 
-                                          display: 'flex', 
-                                          flexDirection: 'column', 
-                                          alignItems: 'center', 
-                                          justifyContent: 'center', 
-                                          gap: 4, 
-                                          transition: 'all 0.2s' 
+                                        style={{
+                                          aspectRatio: '1 / 1',
+                                          padding: '6px 4px',
+                                          borderRadius: 6,
+                                          cursor: 'pointer',
+                                          border: selected ? '1.5px solid var(--ui-accent)' : '1px solid var(--ui-border)',
+                                          background: selected ? 'var(--ui-tint)' : 'var(--ui-panel)',
+                                          display: 'flex',
+                                          flexDirection: 'column',
+                                          alignItems: 'center',
+                                          justifyContent: 'center',
+                                          gap: 4,
+                                          transition: 'border-color .16s, background-color .16s'
                                         }}
                                       >
                                         {sysIcon ? (
-                                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: 20, height: 20, color: selected ? '#1677ff' : (isLight ? 'rgba(0,0,0,0.7)' : 'rgba(255,255,255,0.8)') }}>
+                                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: 20, height: 20, color: selected ? 'var(--ui-accent)' : (isLight ? 'rgba(0,0,0,0.7)' : 'rgba(255,255,255,0.8)') }}>
                                             {sysIcon}
                                           </div>
                                         ) : item.logo ? (
@@ -3470,7 +2976,7 @@ const Models: React.FC = () => {
                                           <div style={{ width: 20, height: 20, borderRadius: 4, flexShrink: 0, background: 'rgba(128,128,128,0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, fontWeight: 600 }}>{(item.name_en || item.name).charAt(0)}</div>
                                         )}
                                         <span title={label} style={{ fontWeight: selected ? 600 : 400, fontSize: 11.5, textAlign: 'center', width: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
-                                      </div>
+                                      </button>
                                     </Col>
                                   );
                                 })}
@@ -3484,7 +2990,7 @@ const Models: React.FC = () => {
 
                                   const typeObj = allTypes.find(tp => tp.id === typeId);
                                   let options: {label: string, value: string}[] = [];
-                                  
+
                                   if (typeObj && typeObj.default_features) {
                                     try {
                                       const defaultFeatures = JSON.parse(typeObj.default_features);
@@ -3549,26 +3055,27 @@ const Models: React.FC = () => {
                           return (
                             <div style={{ animation: 'fadeIn 0.2s' }}>
                               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
-                                <Title level={4} style={{ margin: 0 }}>{t('models.select_billing_template', '选择计费基础定价模板')}</Title>
-                                <Input 
-                                  placeholder={t('models.search_template_placeholder', '搜索模板名称...')} 
-                                  prefix={<SearchOutlined style={{ color: 'var(--text-secondary)' }} />} 
-                                  style={{ width: 170 }} 
+                                {!mobileEditor && <Title level={4} style={{ margin: 0 }}>{t('models.select_billing_template', '选择计费基础定价模板')}</Title>}
+                                <Input
+                                  placeholder={t('models.search_template_placeholder', '搜索模板名称...')}
+                                  prefix={<SearchOutlined style={{ color: 'var(--text-secondary)' }} />}
+                                  style={{ flex: '1 1 160px', minWidth: 0 }}
                                   value={billingSearchKeyword}
                                   onChange={e => setBillingSearchKeyword(e.target.value)}
                                   allowClear
                                 />
+                                <ReloadChoices loading={rulesLoading} onReload={fetchAllClassifications} />
                               </div>
                               <div style={{ marginBottom: 8 }}>
                                 <div style={{ color: 'var(--text-secondary)', fontSize: 12, lineHeight: '18px', marginBottom: 4 }}>
                                   <span style={{ color: '#ff4d4f', marginRight: 3, fontFamily: 'SimSun, sans-serif' }}>*</span>{t('models.billing_type_label', '计费类型')}
                                 </div>
-                                <Radio.Group 
-                                  value={billingTypeFilter} 
+                                <Radio.Group
+                                  value={billingTypeFilter}
                                   onChange={e => {
                                     setBillingTypeFilter(e.target.value);
                                     setBillingRuleFilter('all');
-                                  }} 
+                                  }}
                                   buttonStyle="solid"
                                   size="small"
                                 >
@@ -3648,24 +3155,24 @@ const Models: React.FC = () => {
                                 {filteredBillingRules.length > 0 ? filteredBillingRules.map(b => {
                                   const selected = form.getFieldValue('billing_rule_id') === b.id;
                                   return (
-                                    <div 
+                                    <button type="button" className="model-choice-option" aria-pressed={selected}
                                       key={b.id}
-                                      onClick={() => form.setFieldsValue({ billing_rule_id: b.id })}
-                                      style={{ 
-                                        padding: '7px 12px', 
-                                        borderRadius: 6, 
-                                        cursor: 'pointer', 
-                                        border: selected ? '1.5px solid #1677ff' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), 
-                                        background: selected ? (isLight ? '#e6f4ff' : 'rgba(22,119,255,0.15)') : (isLight ? '#fff' : 'rgba(255,255,255,0.03)'), 
-                                        display: 'flex', 
-                                        justifyContent: 'space-between', 
-                                        alignItems: 'center', 
-                                        transition: 'all 0.2s' 
+                                      onClick={() => { form.setFieldsValue({ billing_rule_id: b.id }); setChoiceOpen(false); }}
+                                      style={{
+                                        padding: '7px 12px',
+                                        borderRadius: 6,
+                                        cursor: 'pointer',
+                                        border: selected ? '1.5px solid var(--ui-accent)' : '1px solid var(--ui-border)',
+                                        background: selected ? 'var(--ui-tint)' : 'var(--ui-panel)',
+                                        display: 'flex',
+                                        justifyContent: 'space-between',
+                                        alignItems: 'center',
+                                        transition: 'border-color .16s, background-color .16s'
                                       }}
                                     >
                                       <div style={{ display: 'flex', flexDirection: 'column', gap: 4, flex: 1, overflow: 'hidden' }}>
                                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                                          <span style={{ fontWeight: selected ? 600 : 500, fontSize: 13.5, color: selected ? '#1677ff' : 'inherit' }}>{b.name}</span>
+                                          <span style={{ fontWeight: selected ? 600 : 500, fontSize: 13.5, color: selected ? 'var(--ui-accent)' : 'inherit' }}>{b.name}</span>
                                           {b.pid && <Tag color="blue" variant="filled" style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '16px' }}>PID: {b.pid}</Tag>}
                                           <Tag color={b.billing_type === 'tokens' ? 'green' : (b.billing_type === 'requests' ? 'orange' : 'purple')} variant="filled" style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '16px' }}>
                                             {b.billing_type === 'tokens'
@@ -3679,26 +3186,39 @@ const Models: React.FC = () => {
                                           <RateDisplay rule={b} currencySymbol={currencySymbol} formatPrice={formatPrice} />
                                         </div>
                                       </div>
-                                      <div style={{ 
-                                        width: 16, 
-                                        height: 16, 
-                                        borderRadius: '50%', 
-                                        border: selected ? '4.5px solid #1677ff' : (isLight ? '1px solid #d9d9d9' : '1px solid rgba(255,255,255,0.2)'), 
-                                        background: selected ? '#fff' : 'transparent', 
-                                        transition: 'all 0.2s', 
-                                        flexShrink: 0, 
-                                        marginLeft: 12 
+                                      <div style={{
+                                        width: 16,
+                                        height: 16,
+                                        borderRadius: '50%',
+                                        border: selected ? '4.5px solid var(--ui-accent)' : (isLight ? '1px solid #d9d9d9' : '1px solid rgba(255,255,255,0.2)'),
+                                        background: selected ? '#fff' : 'transparent',
+                                        transition: 'border-color .16s, background-color .16s',
+                                        flexShrink: 0,
+                                        marginLeft: 12
                                       }} />
-                                    </div>
+                                    </button>
                                   );
-                                }) : <Empty description={t('models.no_matching_billing_templates', '未找到匹配的计费模板')} style={{ margin: '40px 0' }} />}
+                                }) : (
+                                  <Empty description={t('models.no_matching_billing_templates')} style={{ margin: '40px 0' }}>
+                                    {!rulesLoading && !allBillingRules.length && (
+                                      <Button
+                                        href={billingRulesNewPath(adminPath)}
+                                        target="_blank"
+                                        rel="noopener"
+                                        onClick={refreshRulesOnReturn}
+                                      >
+                                        {t('models.create_billing_rule')}
+                                      </Button>
+                                    )}
+                                  </Empty>
+                                )}
                               </div>
                             </div>
                           );
                         }
 
                         if (activeRightPanel === 'forward_rules') {
-                          const val = form.getFieldValue('forward_rule_ids') || [];
+                          const val = readForwardIds(form.getFieldValue('forward_rule_ids'));
                           const categories = Array.from(new Set(allForwardRules.map(r => r.category).filter(Boolean)));
 
                           const filteredForwardRules = allForwardRules.filter(r => {
@@ -3707,7 +3227,7 @@ const Models: React.FC = () => {
                             if (!forwardRuleSearchKeyword) return true;
                             const keyword = forwardRuleSearchKeyword.toLowerCase();
                             return (
-                              r.name.toLowerCase().includes(keyword) || 
+                              r.name.toLowerCase().includes(keyword) ||
                               (r.eid && String(r.eid).toLowerCase().includes(keyword)) ||
                               (r.category && String(r.category).toLowerCase().includes(keyword))
                             );
@@ -3716,30 +3236,47 @@ const Models: React.FC = () => {
                           return (
                             <div style={{ animation: 'fadeIn 0.2s' }}>
                               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
-                                <Title level={4} style={{ margin: 0 }}>{t('models.mount_forward_rules', '挂载转发规则组合')}</Title>
-                                <Input 
-                                  placeholder={t('models.search_name_or_eid', '搜索名称或 EID...')} 
-                                  prefix={<SearchOutlined style={{ color: 'var(--text-secondary)' }} />} 
-                                  style={{ width: 170 }} 
+                                {!mobileEditor && <Title level={4} style={{ margin: 0 }}>{t('models.mount_forward_rules', '挂载转发规则组合')}</Title>}
+                                <Input
+                                  placeholder={t('models.search_name_or_eid', '搜索名称或 EID...')}
+                                  prefix={<SearchOutlined style={{ color: 'var(--text-secondary)' }} />}
+                                  style={{ flex: '1 1 160px', minWidth: 0 }}
                                   value={forwardRuleSearchKeyword}
                                   onChange={e => setForwardRuleSearchKeyword(e.target.value)}
                                   allowClear
                                 />
+                                <ReloadChoices loading={rulesLoading} onReload={fetchAllClassifications} />
+                              </div>
+                              <div className="forward-selections">
+                                <p>{t('models.forward_priority')}</p>
+                                {val.map((id, index) => {
+                                  const rule = allForwardRules.find(item => item.id === id);
+                                  const name = rule?.name ?? ('#' + id + ' · ' + t('common.disabled'));
+                                  return (
+                                    <button
+                                      key={id} type="button" aria-label={t('common.remove') + ' · ' + name}
+                                      data-missing={!rule}
+                                      onClick={() => form.setFieldValue('forward_rule_ids', toggleForwardId(val, id))}
+                                    >
+                                      {index + 1}. {name} <CloseOutlined />
+                                    </button>
+                                  );
+                                })}
                               </div>
                               {categories.length > 0 && (
                                 <div style={{ marginBottom: 12, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                                   <span style={{ color: 'var(--text-secondary)', fontSize: 13, flexShrink: 0 }}>
                                     {t('models.category_label', '所属分类')}
                                   </span>
-                                  <Radio.Group 
-                                    value={forwardRuleCategoryFilter} 
-                                    onChange={e => setForwardRuleCategoryFilter(e.target.value)} 
+                                  <Radio.Group
+                                    value={forwardRuleCategoryFilter}
+                                    onChange={e => setForwardRuleCategoryFilter(e.target.value)}
                                     buttonStyle="solid"
                                     size="small"
                                   >
                                     <Radio.Button value="all">{t('common.all', '全部')}</Radio.Button>
                                     {categories.map(cat => (
-                                       <Radio.Button key={String(cat)} value={String(cat)}>{String(cat)}</Radio.Button>
+                                       <Radio.Button key={String(cat)} value={String(cat)}>{localizeClassificationName({ name: String(cat) }, i18n.language, t)}</Radio.Button>
                                     ))}
                                   </Radio.Group>
                                 </div>
@@ -3748,22 +3285,22 @@ const Models: React.FC = () => {
                                 {filteredForwardRules.length > 0 ? filteredForwardRules.map(r => {
                                   const isSelected = val.includes(r.id);
                                   return (
-                                    <div 
+                                    <button type="button" className="model-choice-option" aria-pressed={isSelected}
                                       key={r.id}
                                       onClick={() => {
-                                        form.setFieldsValue({ forward_rule_ids: [r.id] });
+                                        form.setFieldValue('forward_rule_ids', toggleForwardId(val, r.id));
                                       }}
-                                      style={{ 
-                                        padding: '6px 12px', 
-                                        borderRadius: 6, 
-                                        cursor: 'pointer', 
-                                        border: isSelected ? '1.5px solid #1677ff' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), 
-                                        background: isSelected ? (isLight ? '#e6f4ff' : 'rgba(22,119,255,0.15)') : (isLight ? '#fff' : 'rgba(255,255,255,0.03)'), 
-                                        display: 'flex', 
-                                        justifyContent: 'space-between', 
-                                        alignItems: 'center', 
+                                      style={{
+                                        padding: '6px 12px',
+                                        borderRadius: 6,
+                                        cursor: 'pointer',
+                                        border: isSelected ? '1.5px solid var(--ui-accent)' : '1px solid var(--ui-border)',
+                                        background: isSelected ? 'var(--ui-tint)' : 'var(--ui-panel)',
+                                        display: 'flex',
+                                        justifyContent: 'space-between',
+                                        alignItems: 'center',
                                         minHeight: 36,
-                                        transition: 'all 0.2s' 
+                                        transition: 'border-color .16s, background-color .16s'
                                       }}
                                     >
                                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, overflow: 'hidden', flex: 1, marginRight: 12 }}>
@@ -3774,25 +3311,30 @@ const Models: React.FC = () => {
                                         )}
                                         {r.category && (
                                           <Tag color="purple" variant="filled" style={{ margin: 0, fontSize: 10, padding: '0 5px', lineHeight: '18px', flexShrink: 0 }}>
-                                            {r.category}
+                                            {localizeClassificationName({ name: r.category }, i18n.language, t)}
                                           </Tag>
                                         )}
-                                        <span style={{ fontWeight: isSelected ? 600 : 500, fontSize: 13.5, color: isSelected ? '#1677ff' : 'inherit', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                        <span style={{ fontWeight: isSelected ? 600 : 500, fontSize: 13.5, color: isSelected ? 'var(--ui-accent)' : 'inherit', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                           {r.name}
                                         </span>
                                       </div>
-                                      <div style={{ 
-                                        width: 16, 
-                                        height: 16, 
-                                        borderRadius: '50%', 
-                                        border: isSelected ? '4.5px solid #1677ff' : (isLight ? '1px solid #d9d9d9' : '1px solid rgba(255,255,255,0.2)'), 
-                                        background: isSelected ? '#fff' : 'transparent', 
-                                        transition: 'all 0.2s', 
-                                        flexShrink: 0 
-                                      }} />
-                                    </div>
+                                      <span className="rule-order">{isSelected ? val.indexOf(r.id) + 1 : null}</span>
+                                    </button>
                                   );
-                                }) : <Empty description={t('models.no_matching_forward_rules', '未找到匹配的转发规则')} style={{ margin: '40px 0' }} />}
+                                }) : (
+                                  <Empty description={t('models.no_matching_forward_rules')} style={{ margin: '40px 0' }}>
+                                    {!rulesLoading && !allForwardRules.length && (
+                                      <Button
+                                        href={forwardRulesNewPath(adminPath)}
+                                        target="_blank"
+                                        rel="noopener"
+                                        onClick={refreshRulesOnReturn}
+                                      >
+                                        {t('models.create_forward_rule')}
+                                      </Button>
+                                    )}
+                                  </Empty>
+                                )}
                               </div>
                             </div>
                           );
@@ -3809,7 +3351,7 @@ const Models: React.FC = () => {
                         );
                       }}
                     </Form.Item>
-                  </div>
+                  </EditorOptions>
                 </Col>
               </Row>
             </Form>
@@ -3818,14 +3360,14 @@ const Models: React.FC = () => {
       )}
 
       <Modal
-        title="设置模型组简介说明"
+        title={t('ui_models.edit_group_description')}
         open={Boolean(groupDescModal)}
         onCancel={() => {
           if (!groupDescSaving) setGroupDescModal(null);
         }}
         confirmLoading={groupDescSaving}
-        okText="保存"
-        cancelText="取消"
+        okText={t('common.save')}
+        cancelText={t('common.cancel')}
         onOk={async () => {
           if (!groupDescModal) return;
           setGroupDescSaving(true);
@@ -3836,18 +3378,18 @@ const Models: React.FC = () => {
             prev.map((m) => (childrenKeys.has(modelRowKey(m)) ? { ...m, description: nextDesc } : m)),
           );
           try {
-            await Promise.all(
+            await finishModelWrites(
               targetGroup.children.map((m) =>
-                request.put(m.library_kind === 'catalog' ? `/models/library/${m.id}` : `/models/${m.id}`, {
+                request.put(modelWritePath(m), {
                   description: nextDesc,
                 }),
               ),
             );
-            message.success('模型组简介已更新');
+            message.success(t('common.success'));
             setGroupDescModal(null);
           } catch (err) {
-            console.error('更新模型组简介失败:', err);
-            message.error('更新模型组简介失败');
+            console.error('Model group update failed', err);
+            message.error(t('common.action_failed'));
             await fetchModels();
           } finally {
             setGroupDescSaving(false);
@@ -3861,14 +3403,14 @@ const Models: React.FC = () => {
           <div style={{ padding: '12px 0' }}>
             <div style={{ marginBottom: 8 }}>
               <Text type="secondary">
-                此说明将同步应用到模型组 {groupDescModal.model_id}（GMID: {getModelGmid(groupDescModal.model_id)}）下的所有模型变体 ({groupDescModal.count} 个)：
+                {t('ui_models.group_applies', { name: groupDescModal.model_id, id: getModelGmid(groupDescModal.model_id), count: groupDescModal.count })}
               </Text>
             </div>
             <Input.TextArea
               rows={4}
               value={groupDescValue}
               onChange={(e) => setGroupDescValue(e.target.value)}
-              placeholder="请输入模型组的简介说明..."
+              placeholder={t('ui_models.group_placeholder')}
               maxLength={1000}
               showCount
             />
@@ -3877,13 +3419,13 @@ const Models: React.FC = () => {
       </Modal>
 
       <Modal
-        title="同步采集模型广场"
+        title={t('ui_models.sync')}
         open={syncModalOpen}
         onCancel={() => { if (!syncingMarketplace) setSyncModalOpen(false); }}
         onOk={async () => {
           const url = syncSourceUrl.trim();
           if (!url) {
-            message.warning('请输入采集源地址');
+            message.warning(t('ui_models.sync_url_required'));
             return;
           }
           setSyncingMarketplace(true);
@@ -3900,19 +3442,23 @@ const Models: React.FC = () => {
             }, { timeout: 60000 });
             const d = resp?.data || {};
             message.success(
-              resp?.message ||
-              `已采集 ${d.deduplicated_models ?? 0} 个模型至「模型仓库」（新增 ${d.created_models ?? 0} / 更新 ${d.updated_models ?? 0}，剔除自研 ${d.skipped_arts_models ?? 0} 个）、品牌 ${d.synced_providers ?? 0} 个、SVG 图标 ${d.synced_icons ?? 0} 个、计费规则 ${(d.created_billing_rules ?? 0) + (d.reused_billing_rules ?? 0)} 条`
+              <>
+              {t('ui_models.sync_result', { total: d.deduplicated_models ?? 0, created: d.created_models ?? 0, updated: d.updated_models ?? 0, skipped: d.skipped_arts_models ?? 0 })}
+                <br />
+                {t('ui_models.sync_items', { brands: d.synced_providers ?? 0, icons: d.synced_icons ?? 0, rules: (d.created_billing_rules ?? 0) + (d.reused_billing_rules ?? 0) })}
+              </>
             );
             setSyncModalOpen(false);
             await Promise.all([fetchAllClassifications(), fetchClassificationsStats(), fetchModels()]);
           } catch (e: any) {
-            message.error(e?.response?.data?.message || e?.response?.data?.error || e?.message || '同步模型广场失败');
+            message.error(e?.response?.data?.message || e?.response?.data?.error || e?.message || t('common.action_failed'));
           } finally {
             setSyncingMarketplace(false);
           }
         }}
         confirmLoading={syncingMarketplace}
-        okText="开始采集同步"
+        okButtonProps={{ disabled: !syncSourceUrl.trim() }}
+        okText={t('ui_models.sync_start')}
         cancelText={t('common.cancel')}
         destroyOnHidden
         centered
@@ -3922,51 +3468,52 @@ const Models: React.FC = () => {
           <Alert
             type="info"
             showIcon
-            message="支持 LAIAI 广场与 NewAPI/mux.la 价格页（按源站原始货币采集基础价位与分档价格表，自动忽略分组定价，不同步模型折扣、折扣由本地自行设置）；采集的模型默认入库至「模型仓库」（未上架），待渠道接入对应模型后自动投入使用。"
+            message={t('ui_models.sync_help')}
           />
           <div>
-            <Text strong style={{ display: 'block', marginBottom: 6 }}>采集源地址</Text>
+            <Text strong style={{ display: 'block', marginBottom: 6 }}>{t('ui_models.sync_url')}</Text>
             <Input
               value={syncSourceUrl}
               onChange={(e) => setSyncSourceUrl(e.target.value)}
-              placeholder="https://ai.artsapi.com/models 或 https://mux.la/pricing"
+              placeholder="https://example.com/models"
+                aria-label={t('ui_models.sync_url')}
               disabled={syncingMarketplace}
             />
           </div>
           <div>
-            <Text strong style={{ display: 'block', marginBottom: 6 }}>采集源协议</Text>
+            <Text strong style={{ display: 'block', marginBottom: 6 }}>{t('ui_models.sync_type')}</Text>
             <Select
               value={syncSourceFormat}
               onChange={setSyncSourceFormat}
               disabled={syncingMarketplace}
               style={{ width: '100%' }}
               options={[
-                { value: 'auto', label: '自动识别（推荐：/pricing 优先按 NewAPI，其余按 LAIAI 广场）' },
-                { value: 'marketplace', label: 'LAIAI / TKEAPI 广场 (/api/v1/marketplace/public)' },
-                { value: 'newapi', label: 'NewAPI / mux.la 价格页 (/api/pricing 基础分档)' },
+                { value: 'auto', label: t('ui_models.sync_auto') },
+                { value: 'marketplace', label: 'LAIAI / TKEAPI (/api/v1/marketplace/public)' },
+                { value: 'newapi', label: 'NewAPI / mux.la (/api/pricing)' },
               ]}
             />
           </div>
           <Checkbox checked={syncExcludeArts} onChange={(e) => setSyncExcludeArts(e.target.checked)} disabled={syncingMarketplace}>
-            剔除自研 (arts / 自研 / Artsintl) 品牌与模型
+            {t('ui_models.sync_exclude')}
           </Checkbox>
           <Checkbox checked={syncIconsEnabled} onChange={(e) => setSyncIconsEnabled(e.target.checked)} disabled={syncingMarketplace}>
-            同步品牌、类型与模型 SVG 图标
+            {t('ui_models.sync_icons')}
             {(syncSourceFormat === 'newapi' || syncSourceUrl.toLowerCase().includes('/pricing')) && (
-              <Text type="secondary" style={{ fontSize: 12, marginLeft: 6 }}>(NewAPI 源自动复用本地内置图标)</Text>
+              <Text type="secondary" style={{ fontSize: 12, marginLeft: 6 }}>{t('ui_models.sync_local_icons')}</Text>
             )}
           </Checkbox>
           <Checkbox checked={syncBillingEnabled} onChange={(e) => setSyncBillingEnabled(e.target.checked)} disabled={syncingMarketplace}>
-            同步去重计价规则（自动映射阶梯/按次/按秒计费）
+            {t('ui_models.sync_billing')}
           </Checkbox>
           <Checkbox checked={syncForwardEnabled} onChange={(e) => setSyncForwardEnabled(e.target.checked)} disabled={syncingMarketplace}>
-            按品牌与类型自动匹配转发协议规则
+            {t('ui_models.sync_forward')}
           </Checkbox>
           <Checkbox checked={syncOverwriteExisting} onChange={(e) => setSyncOverwriteExisting(e.target.checked)} disabled={syncingMarketplace}>
-            更新已存在模型的计费规则、协议绑定与展示元数据
+            {t('ui_models.sync_existing')}
           </Checkbox>
           <Checkbox checked={syncResetDiscounts} onChange={(e) => setSyncResetDiscounts(e.target.checked)} disabled={syncingMarketplace}>
-            重置已存在模型的全站/统一折扣与折扣计划为原价 1.0 / 关闭（清理此前同步的上游折扣）
+            {t('ui_models.sync_reset')}
           </Checkbox>
         </Space>
       </Modal>
@@ -3974,7 +3521,7 @@ const Models: React.FC = () => {
       <Modal
         title={t('models.copy_model')}
         open={!!copyTarget}
-        onCancel={() => setCopyTarget(null)}
+        onCancel={() => { if (!copying) setCopyTarget(null); }}
         onOk={handleCopy}
         confirmLoading={copying}
         okText={t('common.confirm')}
@@ -3984,14 +3531,19 @@ const Models: React.FC = () => {
         width={460}
       >
         <div style={{ padding: '8px 0' }}>
-          <Text type="secondary">{t('models.copy_hint')}</Text>
+          <Text type="secondary">{t('models.copy_as_draft')}</Text>
           <Input
             style={{ marginTop: 12 }}
             value={copyName}
-            onChange={(e) => setCopyName(e.target.value)}
-            placeholder={copyTarget?.name}
+            aria-label={t('models.model_request_id_label')}
+            status={copyError ? 'error' : undefined}
+            onChange={e => { setCopyName(e.target.value); setCopyError(''); }}
+            aria-invalid={!!copyError}
+            aria-describedby={copyError ? 'copy-model-error' : undefined}
+            placeholder={t('models.model_request_id_label')}
             onPressEnter={handleCopy}
           />
+          {copyError && <div id="copy-model-error" role="alert"><Text type="danger">{copyError}</Text></div>}
         </div>
       </Modal>
 

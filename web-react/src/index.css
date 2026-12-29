@@ -23,7 +23,7 @@
   --color-chart-5: var(--chart-5);
   --color-popover: var(--popover);
   --color-popover-foreground: var(--popover-foreground);
-  /* 控制台内容区灰底（与 DashboardLayout 一致） */
+  /* 控制台内容区底色 */
   --color-dashboard: var(--dashboard);
 
   --radius-lg: var(--radius);
@@ -32,30 +32,38 @@
 }
 
 :root {
-  --text: #6b6375;
-  --text-h: #08060d;
-  --bg: #fff;
-  --border: #e5e4e7;
-  --code-bg: #f4f3ec;
-  --accent: #09090b;
-  --accent-bg: rgba(9, 9, 11, 0.06);
-  --accent-border: rgba(9, 9, 11, 0.2);
-  --social-bg: rgba(244, 243, 236, 0.5);
-  --laiai-mark-a: #D97757;
-  --laiai-mark-b: #C96442;
-  --laiai-mark-c: #B5502E;
-  --laiai-mark-d: #8F3D22;
+  --ui-canvas: #f8f7f2;
+  --ui-panel: #fffefa;
+  --ui-ink: #20221d;
+  --ui-muted: #6d7164;
+  --ui-line: #e4e2d8;
+  --ui-border: #cecec2;
+  --ui-hover: #f4f3ed;
+  --ui-accent: #a34c30;
+  --ui-tint: #f6e9df;
+  --ui-success: #397452;
+  --ui-info: #476b80;
+  --ui-warning: #8a5d1d;
+  --ui-error: #ac3c31;
+  --accent-bg: rgb(32 34 29 / 6%);
+  --accent-border: rgb(32 34 29 / 20%);
+  --social-bg: rgb(244 243 237 / 50%);
+  --laiai-mark-a: #ff824d;
+  --laiai-mark-b: #f15725;
+  --laiai-mark-c: #e44816;
+  --laiai-mark-d: #ce3915;
   --laiai-mark-glint: #FAF9F5;
   --shadow:
     rgba(0, 0, 0, 0.1) 0 10px 15px -3px, rgba(0, 0, 0, 0.05) 0 4px 6px -2px;
 
-  --sans: system-ui, 'Segoe UI', Roboto, sans-serif;
-  --heading: system-ui, 'Segoe UI', Roboto, sans-serif;
+  --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+  --ui-serif: 'Times New Roman', 'Songti SC', 'Songti TC', 'Noto Serif CJK SC', STSong, SimSun, serif;
+  --heading: var(--sans);
   --mono: ui-monospace, Consolas, monospace;
 
   font: 18px/145% var(--sans);
-  letter-spacing: 0.18px;
-  color-scheme: light dark;
+  letter-spacing: normal;
+  color-scheme: light;
   color: var(--text);
   background: var(--bg);
   font-synthesis: none;
@@ -63,32 +71,12 @@
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 
-  /* 新增 Fumadocs / Shadcn HSL 变量 */
-  --background: hsl(0, 0%, 100%);
-  --foreground: hsl(240, 10%, 3.9%);
-  --card: hsl(0, 0%, 100%);
-  --card-foreground: hsl(240, 10%, 3.9%);
-  --popover: hsl(0, 0%, 100%);
-  --popover-foreground: hsl(240, 10%, 3.9%);
-  --primary: hsl(240, 5.9%, 10%);
-  --primary-foreground: hsl(0, 0%, 98%);
-  /* 控制台仪表盘灰底；muted/secondary/accent 与之对齐，保证全局灰一致 */
-  --dashboard: #f0f4f9;
-  --secondary: #f0f4f9;
-  --secondary-foreground: hsl(240, 5.9%, 10%);
-  --muted: #f0f4f9;
-  --muted-foreground: hsl(240, 3.8%, 46.1%);
-  --accent-custom: #f0f4f9;
-  --accent-custom-foreground: hsl(240, 5.9%, 10%);
-  --border-custom: hsl(240, 5.9%, 90%);
-  --input: hsl(240, 5.9%, 90%);
-  --ring: hsl(240, 5.9%, 10%);
-  --radius: 0.5rem;
-  --chart-1: hsl(12, 76%, 61%);
-  --chart-2: hsl(173, 58%, 39%);
-  --chart-3: hsl(197, 37%, 24%);
-  --chart-4: hsl(43, 74%, 66%);
-  --chart-5: hsl(27, 87%, 67%);
+  --radius: 7px;
+  --chart-1: #ae5537;
+  --chart-2: #35786c;
+  --chart-3: #526a94;
+  --chart-4: #a37a24;
+  --chart-5: #89608a;
 }
 
 @media (max-width: 1024px) {
@@ -98,47 +86,64 @@
 }
 
 [data-theme='dark'] {
-  --text: #9ca3af;
-  --text-h: #f3f4f6;
-  --bg: #16171d;
-  --border: #2e303a;
-  --code-bg: #1f2028;
-  --accent: #fafafa;
-  --accent-bg: rgba(250, 250, 250, 0.12);
-  --accent-border: rgba(250, 250, 250, 0.3);
-  --social-bg: rgba(47, 48, 58, 0.5);
+  color-scheme: dark;
+  --ui-canvas: #181916;
+  --ui-panel: #22231f;
+  --ui-ink: #f3f1e8;
+  --ui-muted: #b0b2a6;
+  --ui-line: #383a32;
+  --ui-border: #4c4e44;
+  --ui-hover: #2e3029;
+  --ui-accent: #eba785;
+  --ui-tint: #3b2b23;
+  --ui-success: #89cbaa;
+  --ui-info: #94bed4;
+  --ui-warning: #edc38e;
+  --ui-error: #ff9386;
+  --accent-bg: rgb(243 241 232 / 12%);
+  --accent-border: rgb(243 241 232 / 30%);
+  --social-bg: rgb(46 48 41 / 50%);
   --laiai-mark-a: #F1B397;
   --laiai-mark-b: #DC7A54;
-  --laiai-mark-c: #C96442;
+  --laiai-mark-c: #f15725;
   --laiai-mark-d: #A34D30;
   --laiai-mark-glint: #1B1A18;
   --shadow:
     rgba(0, 0, 0, 0.4) 0 10px 15px -3px, rgba(0, 0, 0, 0.25) 0 4px 6px -2px;
 
-  /* 新增 Fumadocs / Shadcn HSL 变量 */
-  --background: hsl(240, 10%, 3.9%);
-  --foreground: hsl(0, 0%, 98%);
-  --card: hsl(240, 10%, 3.9%);
-  --card-foreground: hsl(0, 0%, 98%);
-  --popover: hsl(240, 10%, 3.9%);
-  --popover-foreground: hsl(0, 0%, 98%);
-  --primary: hsl(0, 0%, 98%);
-  --primary-foreground: hsl(240, 5.9%, 10%);
-  --dashboard: #000000;
-  --secondary: hsl(240, 3.7%, 15.9%);
-  --secondary-foreground: hsl(0, 0%, 98%);
-  --muted: hsl(240, 3.7%, 15.9%);
-  --muted-foreground: hsl(240, 5%, 64.9%);
-  --accent-custom: hsl(240, 3.7%, 15.9%);
-  --accent-custom-foreground: hsl(0, 0%, 98%);
-  --border-custom: hsl(240, 3.7%, 15.9%);
-  --input: hsl(240, 3.7%, 15.9%);
-  --ring: hsl(240, 4.9%, 83.9%);
-  --chart-1: hsl(220, 70%, 50%);
-  --chart-2: hsl(160, 60%, 45%);
-  --chart-3: hsl(30, 80%, 55%);
-  --chart-4: hsl(280, 65%, 60%);
-  --chart-5: hsl(340, 75%, 55%);
+  --chart-1: #eb9b73;
+  --chart-2: #70c3ad;
+  --chart-3: #91b0e5;
+  --chart-4: #dfbb68;
+  --chart-5: #d0a0d5;
+}
+
+/* Keep the legacy and Tailwind surfaces on the same palette as Ant Design. */
+:root, [data-theme='dark'] {
+  --text: var(--ui-muted);
+  --text-h: var(--ui-ink);
+  --bg: var(--ui-canvas);
+  --border: var(--ui-line);
+  --code-bg: var(--ui-hover);
+  --accent: var(--ui-ink);
+  --background: var(--ui-canvas);
+  --foreground: var(--ui-ink);
+  --card: var(--ui-panel);
+  --card-foreground: var(--ui-ink);
+  --popover: var(--ui-panel);
+  --popover-foreground: var(--ui-ink);
+  --primary: var(--ui-ink);
+  --primary-foreground: var(--ui-panel);
+  --dashboard: var(--ui-canvas);
+  --secondary: var(--ui-hover);
+  --secondary-foreground: var(--ui-ink);
+  --muted: var(--ui-hover);
+  --muted-foreground: var(--ui-muted);
+  --accent-custom: var(--ui-tint);
+  --accent-custom-foreground: var(--ui-ink);
+  --border-custom: var(--ui-line);
+  --input: var(--ui-border);
+  --ring: var(--ui-accent);
 }
 
 [data-theme='dark'] #social .button-icon {
@@ -299,19 +304,6 @@ code {
   overflow: hidden;
 }
 
-/* 控制台顶栏毛玻璃（用户端 / 管理端 DashboardLayout） */
-.dashboard-top-nav-glass.ant-layout-header {
-  line-height: inherit;
-  -webkit-backdrop-filter: blur(18px) saturate(180%) !important;
-  backdrop-filter: blur(18px) saturate(180%) !important;
-}
-
-[data-theme='light'] .dashboard-top-nav-glass.ant-layout-header,
-body[data-theme='light'] .dashboard-top-nav-glass.ant-layout-header {
-  -webkit-backdrop-filter: blur(16px) !important;
-  backdrop-filter: blur(16px) !important;
-}
-
 /* 修复亮色模式下 Radio.Button 选中状态（shadcn zinc，非蓝） */
 body[data-theme='light'] .ant-radio-button-wrapper-checked:not(.ant-radio-button-wrapper-disabled) {
   color: #18181b !important;
@@ -340,75 +332,6 @@ body[data-theme='dark'] .ant-tag-checkable-checked:active,
 body[data-theme='dark'] .ant-tag-checkable:active {
   color: #18181b !important;
   background-color: #fafafa !important;
-}
-
-/* 侧栏菜单选中：仅叶子项有背景；上级 submenu-title 无背景 */
-html:not([data-theme='dark']) body:not([data-theme='dark']) .custom-sider .ant-menu-light .ant-menu-item-selected {
-  background-color: rgba(0, 0, 0, 0.06) !important;
-  color: #18181b !important;
-}
-
-.custom-sider .ant-menu-dark .ant-menu-item-selected,
-.custom-sider .ant-menu-dark.ant-menu-inline .ant-menu-item-selected,
-[data-theme='dark'] .custom-sider .ant-menu-light .ant-menu-item-selected {
-  background-color: rgba(255, 255, 255, 0.14) !important;
-  color: #ffffff !important;
-}
-
-.custom-sider .ant-menu-dark .ant-menu-item-selected .anticon,
-.custom-sider .ant-menu-dark .ant-menu-item-selected .ant-menu-title-content,
-.custom-sider .ant-menu-dark .ant-menu-item-selected a,
-[data-theme='dark'] .custom-sider .ant-menu-light .ant-menu-item-selected .anticon,
-[data-theme='dark'] .custom-sider .ant-menu-light .ant-menu-item-selected .ant-menu-title-content,
-[data-theme='dark'] .custom-sider .ant-menu-light .ant-menu-item-selected a {
-  color: #ffffff !important;
-}
-
-.custom-sider .ant-menu-light .ant-menu-submenu-selected > .ant-menu-submenu-title,
-.custom-sider .ant-menu-dark .ant-menu-submenu-selected > .ant-menu-submenu-title {
-  background-color: transparent !important;
-}
-
-html:not([data-theme='dark']) body:not([data-theme='dark']) .custom-sider .ant-menu-light .ant-menu-submenu-selected > .ant-menu-submenu-title {
-  color: #18181b !important;
-}
-
-.custom-sider .ant-menu-dark .ant-menu-submenu-selected > .ant-menu-submenu-title,
-.custom-sider .ant-menu-dark .ant-menu-submenu-selected > .ant-menu-submenu-title .anticon,
-.custom-sider .ant-menu-dark .ant-menu-submenu-selected > .ant-menu-submenu-title .ant-menu-title-content,
-[data-theme='dark'] .custom-sider .ant-menu-light .ant-menu-submenu-selected > .ant-menu-submenu-title,
-[data-theme='dark'] .custom-sider .ant-menu-light .ant-menu-submenu-selected > .ant-menu-submenu-title .anticon,
-[data-theme='dark'] .custom-sider .ant-menu-light .ant-menu-submenu-selected > .ant-menu-submenu-title .ant-menu-title-content {
-  color: #ffffff !important;
-}
-
-.custom-sider .ant-menu-dark .ant-menu-item:hover,
-.custom-sider .ant-menu-dark .ant-menu-submenu-title:hover,
-.custom-sider .ant-menu-dark .ant-menu-item-active,
-.custom-sider .ant-menu-dark .ant-menu-submenu-title:active {
-  background-color: rgba(255, 255, 255, 0.08) !important;
-  color: #ffffff !important;
-}
-
-/* 上级标题悬停后离开，若仍为 submenu-selected，恢复无背景 */
-.custom-sider .ant-menu-dark .ant-menu-submenu-selected > .ant-menu-submenu-title:not(:hover) {
-  background-color: transparent !important;
-}
-
-.custom-sider .ant-menu-light .ant-menu-submenu-selected > .ant-menu-submenu-title:not(:hover) {
-  background-color: transparent !important;
-}
-
-.custom-sider .ant-menu-dark .ant-menu-item:hover .anticon,
-.custom-sider .ant-menu-dark .ant-menu-submenu-title:hover .anticon,
-.custom-sider .ant-menu-dark .ant-menu-item:hover a,
-.custom-sider .ant-menu-dark .ant-menu-submenu-title:hover a {
-  color: #ffffff !important;
-}
-
-/* 二级菜单展开箭头：收起向右、展开向下（旋转动画） */
-.custom-sider .ant-menu-submenu-expand-icon > svg {
-  transition: transform 0.2s ease;
 }
 
 /*
@@ -760,132 +683,17 @@ body[data-theme='light'] .ant-switch.ant-switch-checked .ant-switch-handle::befo
   background-color: #ffffff !important;
 }
 
-/* 黑白灰主题 Modal.confirm（antd 6 .ant-modal-container） */
-[data-theme='light'] .ant-modal-confirm .ant-modal-container,
-[data-theme='light'] .ant-modal-confirm .ant-modal-content {
-  background: #ffffff !important;
-  border: 1px solid #e4e4e7 !important;
-  border-radius: 16px !important;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.08), 0 2px 6px rgba(0, 0, 0, 0.04) !important;
+/* Inherit the same paper and ink palette in dialogs rendered outside the page. */
+.ant-modal-root:not(.custom-premium-announcement-modal-root, .task-preview-modal-root)
+  .ant-modal:not(.custom-premium-bind-modal, .custom-premium-bind-modal-shell, .task-preview-modal)
+  :is(.ant-modal-container, .ant-modal-content) {
+  background-color: var(--ui-panel);
+  border: 1px solid var(--ui-line);
+  box-shadow: 0 16px 48px -12px #18191333;
 }
-
-[data-theme='light'] .ant-modal-confirm .ant-modal-body {
-  background: transparent !important;
-}
-
-[data-theme='light'] .ant-modal-confirm .ant-modal-confirm-body > .anticon {
-  color: #52525b !important;
-}
-
-[data-theme='light'] .ant-modal-confirm-title {
-  color: #18181b !important;
-}
-
-[data-theme='light'] .ant-modal-confirm-content {
-  color: #52525b !important;
-}
-
-[data-theme='light'] .ant-modal-confirm .ant-btn-default:not(.ant-btn-dangerous) {
-  background: #ffffff !important;
-  border: 1px solid #e4e4e7 !important;
-  color: #18181b !important;
-  border-radius: 8px !important;
-  box-shadow: none !important;
-}
-
-[data-theme='light'] .ant-modal-confirm .ant-btn-default:not(.ant-btn-dangerous):hover {
-  background: #f4f4f5 !important;
-  border-color: #d4d4d8 !important;
-  color: #18181b !important;
-}
-
-[data-theme='light'] .ant-modal-confirm .ant-btn-primary:not(.ant-btn-dangerous) {
-  background: #18181b !important;
-  border: 1px solid #18181b !important;
-  color: #fafafa !important;
-  border-radius: 8px !important;
-  box-shadow: none !important;
-}
-
-[data-theme='light'] .ant-modal-confirm .ant-btn-primary:not(.ant-btn-dangerous):hover {
-  background: #27272a !important;
-  border-color: #27272a !important;
-  color: #fafafa !important;
-}
-
-[data-theme='dark'] .ant-modal-confirm .ant-modal-container,
-[data-theme='dark'] .ant-modal-confirm .ant-modal-content {
-  background: #18181b !important;
-  border: 1px solid #27272a !important;
-  border-radius: 16px !important;
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55) !important;
-}
-
-[data-theme='dark'] .ant-modal-confirm .ant-modal-body {
-  background: transparent !important;
-}
-
-[data-theme='dark'] .ant-modal-confirm .ant-modal-confirm-body > .anticon {
-  color: #a1a1aa !important;
-}
-
-[data-theme='dark'] .ant-modal-confirm-title {
-  color: #fafafa !important;
-}
-
-[data-theme='dark'] .ant-modal-confirm-content {
-  color: #a1a1aa !important;
-}
-
-[data-theme='dark'] .ant-modal-confirm .ant-btn-default:not(.ant-btn-dangerous) {
-  background: transparent !important;
-  border: 1px solid #3f3f46 !important;
-  color: #e4e4e7 !important;
-  border-radius: 8px !important;
-  box-shadow: none !important;
-}
-
-[data-theme='dark'] .ant-modal-confirm .ant-btn-default:not(.ant-btn-dangerous):hover {
-  background: rgba(255, 255, 255, 0.08) !important;
-  border-color: #52525b !important;
-  color: #fafafa !important;
-}
-
-[data-theme='dark'] .ant-modal-confirm .ant-btn-primary:not(.ant-btn-dangerous) {
-  background: #fafafa !important;
-  border: 1px solid #fafafa !important;
-  color: #18181b !important;
-  border-radius: 8px !important;
-  box-shadow: none !important;
-}
-
-[data-theme='dark'] .ant-modal-confirm .ant-btn-primary:not(.ant-btn-dangerous):hover {
-  background: #e4e4e7 !important;
-  border-color: #e4e4e7 !important;
-  color: #18181b !important;
-}
-
-[data-theme='dark'] .ant-modal-confirm .ant-btn-primary.ant-btn-dangerous {
-  background: rgba(255, 77, 79, 0.15) !important;
-  border: 1px solid rgba(255, 77, 79, 0.3) !important;
-  color: #ff4d4f !important;
-  border-radius: 8px !important;
-  box-shadow: none !important;
-}
-
-/* 标准 AntD v6 Modal 不透明实色背景（排除自定义毛玻璃与透明预览弹窗） */
-[data-theme='light'] .ant-modal-root:not(.custom-premium-announcement-modal-root):not(.task-preview-modal-root) .ant-modal:not(.custom-premium-bind-modal):not(.custom-premium-bind-modal-shell):not(.task-preview-modal) .ant-modal-container,
-[data-theme='light'] .ant-modal-root:not(.custom-premium-announcement-modal-root):not(.task-preview-modal-root) .ant-modal:not(.custom-premium-bind-modal):not(.custom-premium-bind-modal-shell):not(.task-preview-modal) .ant-modal-content,
-:root:not([data-theme='dark']) .ant-modal-root:not(.custom-premium-announcement-modal-root):not(.task-preview-modal-root) .ant-modal:not(.custom-premium-bind-modal):not(.custom-premium-bind-modal-shell):not(.task-preview-modal) .ant-modal-container,
-:root:not([data-theme='dark']) .ant-modal-root:not(.custom-premium-announcement-modal-root):not(.task-preview-modal-root) .ant-modal:not(.custom-premium-bind-modal):not(.custom-premium-bind-modal-shell):not(.task-preview-modal) .ant-modal-content {
-  background-color: #ffffff !important;
-}
-
-[data-theme='dark'] .ant-modal-root:not(.custom-premium-announcement-modal-root):not(.task-preview-modal-root) .ant-modal:not(.custom-premium-bind-modal):not(.custom-premium-bind-modal-shell):not(.task-preview-modal) .ant-modal-container,
-[data-theme='dark'] .ant-modal-root:not(.custom-premium-announcement-modal-root):not(.task-preview-modal-root) .ant-modal:not(.custom-premium-bind-modal):not(.custom-premium-bind-modal-shell):not(.task-preview-modal) .ant-modal-content {
-  background-color: #1c1c20 !important;
-  border: 1px solid #27272a;
-}
+.ant-modal .ant-modal-header { background: transparent; }
+.ant-modal-confirm .ant-modal-confirm-title { color: var(--ui-ink); }
+.ant-modal-confirm .ant-modal-confirm-content { color: var(--ui-muted); }
 
 /* Typography Inline Edit Smooth Transition */
 .ant-typography-edit-content {
@@ -934,28 +742,6 @@ tr.ant-table-measure-row .ant-table-cell {
   line-height: 0 !important;
   border: none !important;
   visibility: hidden !important;
-}
-
-/* 当左侧菜单处于折叠（图标显示）模式时，使菜单项和子菜单项背景区域为正方形并水平居中 */
-.custom-sider .ant-menu-inline-collapsed .ant-menu-item,
-.custom-sider .ant-menu-inline-collapsed .ant-menu-submenu-title {
-  width: 46px !important;
-  height: 46px !important;
-  line-height: 46px !important;
-  margin-left: auto !important;
-  margin-right: auto !important;
-  padding: 0 !important;
-  display: flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  border-radius: 8px !important;
-}
-
-/* 确保折叠状态下，菜单项的图标在正方形中居中且无多余的 inline 偏移 */
-.custom-sider .ant-menu-inline-collapsed .ant-menu-item .anticon,
-.custom-sider .ant-menu-inline-collapsed .ant-menu-submenu-title .anticon {
-  margin: 0 !important;
-  font-size: 22px !important;
 }
 
 /* 当模型广场的侧边栏折叠时，使筛选菜单项为 46px x 46px 的正方形并水平居中 */
@@ -1382,7 +1168,7 @@ tr.ant-table-measure-row .ant-table-cell {
 }
 
 /*
- * 全站提示已统一走 GlobalToast（页面正中黑白灰风格）。
+ * 全站提示已统一走 GlobalToast。
  * 隐藏 antd 原生 message，避免偶发双弹或旧白底样式漏出。
  */
 .ant-message {
@@ -1447,6 +1233,40 @@ tr.ant-table-measure-row .ant-table-cell {
   box-shadow: none !important;
 }
 
+.list-page-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--ui-muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.list-page-count strong { color: var(--ui-ink); font-weight: 600; }
+.mobile-list-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--ui-line);
+  gap: 8px;
+}
+.mobile-list-heading :is(.ant-tag, .ant-space) { max-width: 100%; }
+.mobile-list-heading .ant-tag { white-space: normal; overflow-wrap: anywhere; }
+.mobile-list-heading .ant-space-item { min-width: 0; }
+.mobile-list-pager { margin-top: 16px; }
+.mobile-list-pager .ant-pagination { justify-content: center; flex-wrap: wrap; row-gap: 8px; }
+.mobile-list-pager .ant-pagination-total-text {
+  flex-basis: 100%;
+  margin-inline: 0;
+  text-align: center;
+}
+.mobile-list-pager .ant-pagination-mini :is(.ant-pagination-item, .ant-pagination-next, .ant-pagination-prev) {
+  min-width: 32px;
+  height: 32px;
+  line-height: 30px;
+}
+
 /* 控制台 / 管理后台移动端响应式兜底 (.laiai-console-shell) */
 @media (max-width: 767px) {
   .laiai-console-shell .ant-card-head {
@@ -1465,7 +1285,9 @@ tr.ant-table-measure-row .ant-table-cell {
   .laiai-console-shell .ant-card-extra {
     padding: 2px 0;
     margin-inline-start: 0;
+    max-width: 100%;
   }
+  .laiai-console-shell .ant-card-extra > .ant-space { flex-wrap: wrap; }
   .laiai-console-shell .ant-card-body {
     padding: 12px;
   }
@@ -1518,4 +1340,96 @@ tr.ant-table-measure-row .ant-table-cell {
   .laiai-console-shell .ant-pagination-options-quick-jumper {
     display: none !important;
   }
+}
+/* Keep status labels legible against the paper and charcoal surfaces. */
+body:has(.laiai-console-shell) .ant-tag:is(.ant-tag-success, .ant-tag-green, .ant-tag-lime) { --tag-ink: var(--ui-success); --tag-wash: rgba(78, 144, 106, .1); }
+body:has(.laiai-console-shell) .ant-tag:is(.ant-tag-error, .ant-tag-red, .ant-tag-volcano) { --tag-ink: var(--ui-error); --tag-wash: rgba(194, 77, 60, .1); }
+body:has(.laiai-console-shell) .ant-tag:is(.ant-tag-warning, .ant-tag-gold, .ant-tag-orange, .ant-tag-yellow) { --tag-ink: var(--ui-warning); --tag-wash: rgba(179, 123, 57, .1); }
+body:has(.laiai-console-shell) .ant-tag:is(.ant-tag-processing, .ant-tag-blue, .ant-tag-cyan, .ant-tag-geekblue) { --tag-ink: var(--ui-info); --tag-wash: rgba(83, 127, 157, .1); }
+body:has(.laiai-console-shell) .ant-tag:is(.ant-tag-purple, .ant-tag-magenta) { --tag-ink: var(--ui-accent); --tag-wash: rgba(180, 105, 72, .1); }
+body:has(.laiai-console-shell) .ant-tag:not(.ant-tag-checkable, .ant-tag-has-color, .ant-tag-solid) {
+  color: var(--tag-ink, var(--ui-ink));
+  background: var(--tag-wash, var(--ui-hover));
+  border-color: var(--tag-wash, var(--ui-line));
+}
+.laiai-console-shell :is(.ant-table, .ant-statistic, .ant-pagination) {
+  font-variant-numeric: tabular-nums;
+}
+.laiai-console-shell :is(button, a):focus-visible,
+.portal-editorial-shell :is(button, a):focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 3px;
+}
+.mobile-card-actions .ant-btn {
+  min-height: 34px;
+}
+@media (max-width: 767px), (pointer: coarse) {
+  .laiai-console-shell .ant-btn > span:not(.ant-btn-icon) {
+    text-wrap: balance;
+  }
+  .laiai-console-shell .mobile-card-actions .ant-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .mobile-card-actions .ant-btn-icon-only {
+    font-size: 16px;
+  }
+  .mobile-card-actions .ant-space {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+  .mobile-list-pager .ant-pagination-mini :is(.ant-pagination-item, .ant-pagination-next, .ant-pagination-prev) {
+    min-width: 38px;
+    height: 38px;
+    line-height: 36px;
+  }
+}
+
+/* Console forms also render in portals. Keep dense tables compact, enlarge
+   only interactive targets in forms, dialogs and drawers on small screens. */
+@media (max-width: 767px) {
+  body:has(.laiai-console-shell) .ant-modal-root .ant-modal:not(.task-preview-modal, .ant-modal-centered .ant-modal) {
+    top: clamp(4px, 7vh, 56px);
+  }
+  body:has(.laiai-console-shell) .ant-modal:not(.task-preview-modal) .ant-modal-container {
+    padding: 18px clamp(14px, 4vw, 20px);
+  }
+  body:has(.laiai-console-shell) .ant-modal-title {
+    padding-inline-end: 28px;
+    overflow-wrap: anywhere;
+    line-height: 1.45;
+  }
+  body:has(.laiai-console-shell) .ant-modal .ant-modal-close {
+    min-width: 40px;
+    min-height: 40px;
+    inset-inline-end: 6px;
+    top: 6px;
+  }
+  body:has(.laiai-console-shell) :is(.ant-modal-footer, .ant-popconfirm-buttons) {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 8px;
+  }
+  body:has(.laiai-console-shell) :is(.ant-modal-footer, .ant-popconfirm-buttons) .ant-btn + .ant-btn { margin-inline-start: 0; }
+  body:has(.laiai-console-shell) :is(.ant-modal, .ant-drawer, .ant-popconfirm, .ant-form-item)
+    .ant-btn:not(.ant-btn-link, .ant-btn-circle, .ant-input-search-button, .ant-table .ant-btn-sm) {
+    min-height: 40px;
+    height: auto;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  body:has(.laiai-console-shell) .ant-modal .ant-btn-icon-only:not(.ant-btn-sm) { min-width: 40px; }
+  body:has(.laiai-console-shell) :is(.ant-form, .ant-modal-body, .ant-drawer-body)
+    :is(input.ant-input, textarea.ant-input, .ant-input-number-input, .ant-select-input, .ant-picker-input input) {
+    font-size: 16px;
+  }
+  body:has(.laiai-console-shell) .ant-form-item-control-input-content
+    > :is(input.ant-input, .ant-input-affix-wrapper, .ant-select-single, .ant-picker, .ant-input-number) {
+    min-height: 40px;
+  }
+  body:has(.laiai-console-shell) .ant-form-item-control-input-content > .ant-input-number .ant-input-number-input { min-height: 38px; }
+  body:has(.laiai-console-shell) .ant-popconfirm { max-width: calc(100vw - 24px); }
 }

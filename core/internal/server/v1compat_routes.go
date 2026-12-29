@@ -240,7 +240,7 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 		admin.GET("/system/about", s.v1SystemAbout)
 		admin.GET("/plugins", s.v1AdminListPlugins)
 		admin.GET("/plugins/high_availability_channel/ha-config", func(c *gin.Context) {
-			c.JSON(http.StatusOK, gin.H{"enabled": false, "items": []any{}})
+			c.JSON(http.StatusOK, gin.H{"enabled": true, "items": []any{}, "rules": []any{}})
 		})
 		admin.GET("/plugins/volcengine_enhance/volcengine-enhance-config", func(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{"enabled": true, "credentials": []any{}, "config": gin.H{}})

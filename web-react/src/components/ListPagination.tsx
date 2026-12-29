@@ -2,17 +2,29 @@ import React, { useCallback, useState } from 'react';
 import { Pagination } from 'antd';
 import type { PaginationProps } from 'antd';
 import i18n from '../i18n';
+import { toDisplayLocale } from '../utils/language';
 
 const LIST_DEFAULT_PAGE_SIZE = 20;
 
 /** Table / List 共用分页配置（改条数、跳页、共 N 条） */
 export function listPagination(overrides?: PaginationProps): PaginationProps {
   return {
+    responsive: true,
     showSizeChanger: true,
     showQuickJumper: true,
     pageSize: LIST_DEFAULT_PAGE_SIZE,
     pageSizeOptions: ['10', '20', '50', '100'],
-    showTotal: (total) => i18n.t('common.total_records', { total }),
+    showTotal: (total, [start, end]) => {
+      const locale = toDisplayLocale(i18n.language);
+      const count = i18n.t('common.total_records', { total: total.toLocaleString(locale) });
+      if (!total || (start === 1 && end === total)) return count;
+      return (
+        <span className="list-page-count">
+          <strong>{start.toLocaleString(locale)}–{end.toLocaleString(locale)}</strong>
+          {count}
+        </span>
+      );
+    },
     ...overrides,
   };
 }

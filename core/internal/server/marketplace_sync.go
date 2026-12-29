@@ -1395,10 +1395,10 @@ func (s *Server) v1SiteIconsPublic(c *gin.Context) {
 		})
 	}
 	total := len(items)
-	start := (page - 1) * size
-	if start >= total {
+	if total == 0 || page-1 > (total-1)/size {
 		items = []siteIconDTO{}
 	} else {
+		start := (page - 1) * size
 		end := min(start+size, total)
 		items = items[start:end]
 	}

@@ -1,19 +1,31 @@
+import useAuthStore, { currentRequestToken } from '../store/auth';
+import { installSessionGuard } from './requestSession';
+import { preferences } from './preferences';
 import axios, { type AxiosInstance } from 'axios';
 import { message } from 'antd';
+import i18n from 'i18next';
 import { resolveTimedisplay } from './timedisplay';
 import { isAwaitingFreshSetup } from './freshSetup';
+
+declare module 'axios' {
+  interface AxiosRequestConfig {
+    handleConflictInline?: boolean;
+    handleErrorInline?: boolean;
+  }
+}
 
 message.config({ maxCount: 3 });
 
 function resolveAuthRedirectPath(): string | null {
   const pathname = window.location.pathname;
-  const adminPath = localStorage.getItem('laiai_admin_path') || 'admin';
+  const adminPath = preferences.getItem('laiai_admin_path') || 'admin';
   const adminBase = `/${adminPath}`;
   const isAdminLogin = pathname === adminBase || pathname === `${adminBase}/`;
   const isUserAuthPage =
     pathname === '/login' ||
     pathname.startsWith('/login/') ||
     pathname === '/register' ||
+    pathname === '/oauth' ||
     pathname === '/forgot-password';
 
   if (isAdminLogin || isUserAuthPage) return null;
@@ -22,41 +34,10 @@ function resolveAuthRedirectPath(): string | null {
   return isAdminArea ? adminBase : '/login';
 }
 
-function readStoredToken(): string | null {
-  const direct = sessionStorage.getItem('token') || localStorage.getItem('token');
-  if (direct) return direct;
-  try {
-    const raw = sessionStorage.getItem('laiai_auth') || localStorage.getItem('laiai_auth');
-    if (raw) {
-      const parsed = JSON.parse(raw) as { token?: string | null };
-      if (parsed?.token) return parsed.token;
-    }
-  } catch {
-    // ignore malformed storage
-  }
-  return null;
-}
-
-function clearStoredAuth() {
-  sessionStorage.removeItem('token');
-  sessionStorage.removeItem('user');
-  sessionStorage.removeItem('laiai_auth');
-  if (sessionStorage.getItem('laiai_session_only') === '1') {
-    sessionStorage.removeItem('laiai_session_only');
-    return;
-  }
-  localStorage.removeItem('token');
-  localStorage.removeItem('user');
-  localStorage.removeItem('laiai_auth');
-}
-
 function attachInterceptors(instance: AxiosInstance) {
+  installSessionGuard(instance, currentRequestToken);
   instance.interceptors.request.use(
     (config) => {
-      const token = readStoredToken();
-      if (token && !config.headers.Authorization && !config.headers.authorization) {
-        config.headers.Authorization = `Bearer ${token}`;
-      }
       try {
         config.headers['x-timezone'] = resolveTimedisplay();
       } catch {
@@ -64,7 +45,8 @@ function attachInterceptors(instance: AxiosInstance) {
       }
       return config;
     },
-    (error) => Promise.reject(error),
+    (error) => { throw error; },
+    { synchronous: true },
   );
 
   instance.interceptors.response.use(
@@ -81,7 +63,9 @@ function attachInterceptors(instance: AxiosInstance) {
         return Promise.reject(error);
       }
 
-      if ((config as any)?.skipErrorHandler) {
+      if ((config as any)?.skipErrorHandler ||
+      (config?.handleErrorInline && response?.status !== 401) ||
+      (config?.handleConflictInline && response?.status === 409)) {
         return Promise.reject(error);
       }
 
@@ -95,7 +79,7 @@ function attachInterceptors(instance: AxiosInstance) {
 
         if (status === 429) {
           message.warning({
-            content: serverMsg || '操作过于频繁，请稍后再试',
+            content: serverMsg || i18n.t('common.rate_limit_wait'),
             key: 'global-rate-limit-warning',
             duration: 3,
           });
@@ -106,14 +90,14 @@ function attachInterceptors(instance: AxiosInstance) {
           if (isAwaitingFreshSetup()) {
             return Promise.reject(error);
           }
-          const hadToken = !!readStoredToken();
+          const hadToken = !!currentRequestToken();
           if (hadToken) {
-            clearStoredAuth();
+            useAuthStore.getState().logout();
           }
           const redirectTo = resolveAuthRedirectPath();
           if (redirectTo) {
             if (hadToken) {
-              message.error('登录状态已过期，请重新登录');
+              message.error(i18n.t('common.session_expired'));
             }
             window.location.href = redirectTo;
           } else if (serverMsg && serverMsg !== 'Authentication required') {
@@ -122,9 +106,13 @@ function attachInterceptors(instance: AxiosInstance) {
           return Promise.reject(error);
         }
 
-        message.error(serverMsg || 'Request failed');
+        if (serverMsg === 'upstream settings changed, reload the channel') {
+          message.error(i18n.t('ui_channels.target_changed'));
+        } else {
+          message.error(serverMsg === 'model target changed' ? i18n.t('models.target_changed') : serverMsg || i18n.t('common.request_failed'));
+        }
       } else {
-        message.error('Network error');
+        message.error({ key: 'global-network-error', content: i18n.t('common.network_error') });
       }
       return Promise.reject(error);
     },

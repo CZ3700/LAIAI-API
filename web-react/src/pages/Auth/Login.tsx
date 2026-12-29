@@ -1,172 +1,144 @@
-import React, { useEffect, useState } from 'react';
-import { Button, Form, Input, Space, message } from 'antd';
-import { LockOutlined, MailOutlined, SafetyCertificateOutlined } from '@ant-design/icons';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Button, Form, Input, Spin, message } from 'antd';
+import { LockKeyhole, Mail } from 'lucide-react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import request from '../../utils/request';
+import { coreApi } from '../../utils/request';
+import { SKIP_ERR } from '../../utils/apiErr';
 import useAuthStore from '../../store/auth';
-import AuthEditorialShell from './AuthEditorialShell';
+import useSettingsStore from '../../store/settings';
+import AuthEditorialShell, { AuthSubmit } from './AuthEditorialShell';
+import { loginStep, oauthProviders, oauthReturn, providerLabels, type OAuthProvider } from './accountApi';
+import { useLogin, type Credentials } from './useLogin';
+import { loadLoginUser } from './session';
 
-export const Login: React.FC = () => {
+const oauthReturnKey = 'laiai_oauth_return';
+
+function OAuthLinks({ from, remember }: { from: string; remember: boolean }) {
+  const [providers, setProviders] = useState<OAuthProvider[]>([]);
+  const lookup = useRef<Promise<OAuthProvider[]> | null>(null);
+  useEffect(() => {
+    let active = true;
+    lookup.current ??= coreApi.get<unknown, { providers?: string[] }>('/auth/oauth', { ...SKIP_ERR, timeout: 8000 })
+      .then(oauthProviders).catch(() => []);
+    void lookup.current.then(available => { if (active) setProviders(available); });
+    return () => { active = false; };
+  }, []);
+  if (!providers.length) return null;
+  return (
+    <div className="auth-providers">
+      {providers.map(name => (
+        <Button key={name} href={coreApi.getUri({ url: `/auth/oauth/${name}/start` })}
+          onClick={() => {
+            try { sessionStorage.setItem(oauthReturnKey, JSON.stringify({ from, remember })); } catch { /* Default to this tab. */ }
+          }}>
+          {providerLabels[name]}
+        </Button>
+      ))}
+    </div>
+  );
+}
+
+async function readHandoff(oauth: boolean, query: string) {
+  const params = new URLSearchParams(query);
+  let token = '';
+  let destination = oauthReturn(null);
+  if (oauth) {
+    token = params.get('token') || '';
+    try {
+      destination = oauthReturn(sessionStorage.getItem(oauthReturnKey));
+      sessionStorage.removeItem(oauthReturnKey);
+    } catch { /* Storage is optional for the return path. */ }
+  } else {
+    const key = params.get('handoff');
+    if (key?.startsWith('imp_handoff_')) {
+      token = sessionStorage.getItem(key) || localStorage.getItem(key) || '';
+      sessionStorage.removeItem(key);
+      localStorage.removeItem(key);
+    }
+  }
+  if (!token) return null;
+  const session = await loginStep({ token }, loadLoginUser);
+  return session.kind === 'session' ? { ...session, ...destination } : null;
+}
+
+function LoginHandoff({ oauth }: { oauth: boolean }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
-  const { setAuth } = useAuthStore();
+  const setAuth = useAuthStore(state => state.setAuth);
+  const pending = useRef<{ key: string; result: ReturnType<typeof readHandoff> } | null>(null);
 
-  const [loading, setLoading] = useState(false);
-  const [twofaToken, setTwofaToken] = useState<string | null>(null);
-  const [totpCode, setTotpCode] = useState('');
-
-  const from = (location.state as { from?: string } | null)?.from || '/dashboard';
-
-  useEffect(() => {
-    const params = new URLSearchParams(location.search);
-    if (params.get('impersonate') !== '1') return;
-    const handoffKey = params.get('handoff');
-    if (!handoffKey) return;
-    let tok = sessionStorage.getItem(handoffKey);
-    if (!tok) {
-      tok = localStorage.getItem(handoffKey);
-      if (tok) {
-        sessionStorage.setItem(handoffKey, tok);
-        localStorage.removeItem(handoffKey);
-      }
+  useLayoutEffect(() => {
+    let active = true;
+    // Strip callback parameters before rendering the portal or loading any user data.
+    if (pending.current?.key !== location.key) {
+      window.history.replaceState(window.history.state, '', '/login');
+      pending.current = { key: location.key, result: readHandoff(oauth, location.search) };
     }
-    if (!tok) {
-      message.error(t('auth.impersonate_expired', '模拟登录凭证已失效，请重新从后台发起'));
-      return;
-    }
-    let cancelled = false;
-    setLoading(true);
-    setAuth(null, tok, true);
-    request
-      .get('/console/bootstrap')
-      .then((boot: any) => {
-        if (cancelled) return;
-        sessionStorage.removeItem(handoffKey);
-        if (boot?.user) {
-          setAuth(boot.user, tok, true);
-        }
-        message.success(t('auth.impersonate_success', '已切换至模拟登录用户视图（仅当前标签页有效）'));
-        navigate('/dashboard', { replace: true });
-      })
-      .catch(() => {
-        if (!cancelled) {
-          sessionStorage.removeItem(handoffKey);
-          message.error(t('auth.impersonate_failed', '模拟登录会话加载失败'));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [location.search, navigate, setAuth, t]);
-
-  const onFinish = async (values: { email: string; password: string }) => {
-    setLoading(true);
-    try {
-      const res: any = await request.post('/auth/login', {
-        email: values.email.trim(),
-        password: values.password,
-      });
-      if (res?.requires_2fa && res?.token) {
-        setTwofaToken(res.token);
-        message.info(t('auth.enter_2fa', '请输入两步验证码'));
+    void pending.current.result.then(session => {
+      if (!active) return;
+      if (!session) {
+        message.error(t(oauth ? 'common.action_failed' : 'auth.impersonate_expired'));
+        navigate('/login', { replace: true });
         return;
       }
-      if (res?.token) {
-        setAuth(res.user ?? null, res.token);
-        message.success(t('auth.login_success', '登录成功'));
-        navigate(from, { replace: true });
-      }
-    } catch {
-      // handled by interceptor
-    } finally {
-      setLoading(false);
-    }
-  };
+      setAuth(session.user, session.token, session.sessionOnly);
+      message.success(t(oauth ? 'auth.login_success' : 'auth.impersonate_success'));
+      navigate(session.target, { replace: true });
+    }).catch(() => {
+      if (!active) return;
+      message.error(t(oauth ? 'common.fetch_failed' : 'auth.impersonate_failed'));
+      navigate('/login', { replace: true });
+    });
+    return () => { active = false; };
+  }, [location.key, location.search, navigate, oauth, setAuth, t]);
 
-  const onVerify2FA = async () => {
-    if (!twofaToken || !totpCode.trim()) return;
-    setLoading(true);
-    try {
-      const res: any = await request.post('/auth/2fa', {
-        token: twofaToken,
-        code: totpCode.trim(),
-      });
-      const tok = res?.access_token || res?.token;
-      if (tok) {
-        setAuth(res.user ?? null, tok);
-        const boot: any = await request.get('/console/bootstrap');
-        if (boot?.user) {
-          setAuth(boot.user, tok);
-        }
-        message.success(t('auth.login_success', '登录成功'));
-        navigate(from, { replace: true });
-      }
-    } catch {
-      // handled by interceptor
-    } finally {
-      setLoading(false);
-    }
-  };
+  return <div className="auth-checking"><Spin /></div>;
+}
+
+export const Login: React.FC = () => {
+  const { t } = useTranslation();
+  const location = useLocation();
+  const from = (location.state as { from?: string } | null)?.from || '/dashboard';
+  const { loading, login, errorText, verification, remember, rememberChoice } = useLogin({ from });
+  const canRegister = useSettingsStore(state => state.settings?.registration?.enable_email_registration !== false);
+  const oauth = location.pathname === '/oauth';
+  if (oauth || new URLSearchParams(location.search).get('impersonate') === '1') return <LoginHandoff oauth={oauth} />;
 
   return (
     <AuthEditorialShell
-      title={!twofaToken ? t('auth.sign_in', '登录') : t('auth.twofa_title', '两步验证')}
-      subtitle={
-        !twofaToken
-          ? t('auth.login_subtitle', '使用邮箱和密码登录您的账户')
-          : t('auth.enter_2fa', '请输入两步验证码完成登录')
-      }
-      bottomSlot={
+      title={verification ? t('auth.twofa_title') : t('auth.login_title')}
+      subtitle={verification ? t('auth.twofa_hint') : canRegister && (
         <>
-          {t('auth.no_account', '还没有账号？')}{' '}
-          <Link to="/register" className="auth-accent-link">
-            {t('auth.register_now', '立即注册')}
-          </Link>
+          {t('auth.no_account')}{' '}
+          <Link to="/register" state={{ from }}>{t('auth.register_now')}</Link>
         </>
-      }
+      )}
     >
-      {!twofaToken ? (
-        <Form layout="vertical" onFinish={onFinish} size="large">
-          <Form.Item
-            name="email"
-            label={t('auth.email', '邮箱')}
-            rules={[{ required: true, message: t('auth.email_required', '请输入邮箱') }]}
-          >
-            <Input prefix={<MailOutlined />} placeholder="you@example.com" autoComplete="email" />
-          </Form.Item>
-          <Form.Item
-            name="password"
-            label={t('auth.password', '密码')}
-            rules={[{ required: true, message: t('auth.password_required', '请输入密码') }]}
-          >
-            <Input.Password prefix={<LockOutlined />} placeholder={t('auth.login_password_placeholder', '请输入密码')} autoComplete="current-password" />
-          </Form.Item>
-          <Button type="primary" htmlType="submit" loading={loading} block>
-            {t('auth.sign_in', '登录')}
-          </Button>
-        </Form>
-      ) : (
-        <Space orientation="vertical" size={12} style={{ width: '100%' }}>
-          <Input
-            size="large"
-            prefix={<SafetyCertificateOutlined />}
-            placeholder={t('auth.totp_placeholder', '输入 6 位 TOTP 或恢复码')}
-            value={totpCode}
-            onChange={(e) => setTotpCode(e.target.value)}
-            onPressEnter={onVerify2FA}
-          />
-          <Button type="primary" size="large" loading={loading} block onClick={onVerify2FA}>
-            {t('auth.verify_2fa', '验证并登录')}
-          </Button>
-          <Button type="text" block onClick={() => setTwofaToken(null)}>
-            {t('common.back', '返回')}
-          </Button>
-        </Space>
+      {verification || (
+        <>
+          <Form key="login" layout="vertical" onFinish={(values: Credentials) => login(values)} size="large">
+            <Form.Item
+              name="email"
+              label={t('auth.email')}
+              rules={[{ required: true, whitespace: true, message: t('auth.email_required') }]}
+            >
+              <Input inputMode="email" prefix={<Mail size={17} />} placeholder="you@example.com" autoComplete="email" />
+            </Form.Item>
+            <Form.Item
+              name="password"
+              label={t('auth.password')}
+              rules={[{ required: true, message: t('auth.password_required') }]}
+            >
+              <Input.Password prefix={<LockKeyhole size={17} />} placeholder={t('auth.login_password_placeholder')} autoComplete="current-password" />
+            </Form.Item>
+            {rememberChoice}
+            {errorText}
+            <AuthSubmit loading={loading}>{t('auth.sign_in')}</AuthSubmit>
+          </Form>
+          <OAuthLinks from={from} remember={remember} />
+        </>
       )}
     </AuthEditorialShell>
   );

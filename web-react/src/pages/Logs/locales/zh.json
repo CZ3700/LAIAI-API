@@ -1,0 +1,17 @@
+{
+  "status_code": "状态码",
+  "latency_ms": "耗时（毫秒）",
+  "preview_item": "预览第 {{index}} 项，共 {{total}} 项",
+  "copy_id": "复制{{field}}",
+  "export_tip": "按当前筛选导出 CSV，最多 {{limit}} 条。",
+  "export_columns": "导出文件包含以下 {{total}} 列",
+  "export_limit": "当前列表共 {{total}} 条，最多导出 {{limit}} 条。若要导出全部，请缩小日期范围或增加筛选条件。",
+  "task_missing": "找不到任务，请刷新列表。",
+  "task_unavailable": "任务服务暂不可用，请稍后重试。",
+  "sync_failed": "同步任务状态失败",
+  "cancel_failed": "取消任务失败",
+  "cancel_unavailable": "当前状态下无法取消任务，请刷新后查看。",
+  "cancel_requested": "已提交取消请求，等待任务更新。",
+  "cancel_refunded": "任务已取消，预扣金额已退回。",
+  "cancelled": "已取消"
+}

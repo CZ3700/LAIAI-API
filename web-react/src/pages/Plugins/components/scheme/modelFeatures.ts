@@ -1,4 +1,5 @@
 /** 创作中心2026 功能特性目录。用户端视频分类按模型绑定方案的 IO 启用口展示。 */
+import { isTextModelType } from '../../../../utils/language.ts';
 
 export type ModelFeatureKind = 'image' | 'video' | 'audio' | 'chat';
 
@@ -64,7 +65,7 @@ export function imageFeatureOptions(attrs: string[]): string[] {
 export function featureKindFromTypeName(typeName?: string | null): ModelFeatureKind | null {
   const n = typeName || '';
   if (n.includes('图片')) return 'image';
-  if (n.includes('聊天') || n.includes('对话')) return 'chat';
+  if (isTextModelType(n) || n.includes('聊天') || n.includes('对话')) return 'chat';
   if (n.includes('视频')) return 'video';
   if (n.includes('音频')) return 'audio';
   return null;

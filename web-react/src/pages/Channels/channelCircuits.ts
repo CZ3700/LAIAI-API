@@ -1,3 +1,5 @@
+import type { TFunction } from 'i18next';
+
 // The console uses the version it displayed. A refresh must never silently
 // turn a stale reset into permission to clear a newer failure.
 export interface Circuit {
@@ -42,10 +44,10 @@ export function indexCircuits(rows: ChannelCircuits[]): CircuitMap {
   return map;
 }
 
-export function circuitObservation(row?: ChannelCircuits) {
-  if (!row) return '熔断状态未知';
+export function circuitObservation(t: TFunction, row?: ChannelCircuits, locale?: string) {
+  if (!row) return t('ui_channels.circuit_unknown');
   const { source, observed_at } = row.channel_meltdown;
-  return `${source === 'redis' ? 'Redis' : '本机'} · ${new Date(observed_at).toLocaleTimeString()}`;
+  return `${source === 'redis' ? 'Redis' : t('ui_channels.local_node')} · ${new Date(observed_at).toLocaleTimeString(locale)}`;
 }
 
 export function openCircuits(row?: ChannelCircuits): Circuit[] {
@@ -53,9 +55,9 @@ export function openCircuits(row?: ChannelCircuits): Circuit[] {
   return [row.channel_meltdown, ...row.sub_channels].filter(s => s.is_melted);
 }
 
-export function circuitAction(row?: ChannelCircuits) {
+export function circuitAction(t: TFunction, row?: ChannelCircuits) {
   return row && (row.channel_meltdown.is_melted || row.sub_channels.some(s => s.is_melted))
-    ? '重置已熔断目标（含共享预设）' : '刷新熔断状态';
+    ? t('ui_channels.reset_open') : t('ui_channels.refresh_circuit');
 }
 
 export function resetBody(row: ChannelCircuits, state: Circuit) {

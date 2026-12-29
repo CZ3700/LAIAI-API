@@ -1015,6 +1015,87 @@ func (s *Server) v1AdminListModels(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": out, "total": total})
 }
 
+var (
+	errModelIDTaken       = errors.New("model id already exists")
+	errModelTargetChanged = errors.New("model target changed")
+	errModelTargetMissing = errors.New("model not found")
+)
+
+// Numeric UIDs may be reused after deletion. Match the editor's original
+// identity on the primary and hold the row lock for the whole mutation.
+// Clients predating the guard can still use the existing name/UID routes.
+func lockModelTarget(tx *gorm.DB, c *gin.Context, model string, requireExisting bool) (pricing.ModelRuleBinding, error) {
+	var b pricing.ModelRuleBinding
+	expected, guarded := c.GetQuery("expected_model_id")
+	if guarded && (model == "" || expected != model) {
+		return b, errModelTargetChanged
+	}
+	lock := clause.Locking{Strength: "UPDATE"}
+	err := tx.Clauses(lock).Where("model = ?", model).Take(&b).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return b, err
+	}
+	if guarded {
+		uid := cmp.Or(b.UID, modelNumericID(model))
+		if id := c.Param("id"); id != model && id != strconv.FormatUint(uid, 10) {
+			return b, errModelTargetChanged
+		}
+		if mid := c.Query("expected_mid"); mid != "" && b.Mid != "" && mid != b.Mid {
+			return b, errModelTargetChanged
+		}
+	}
+	if err == nil || (!requireExisting && !guarded) {
+		return b, nil
+	}
+	// Legacy imports may have a standalone price without a rule binding.
+	var price relay.ModelPrice
+	if err := tx.Clauses(lock).Select("model").Where("model = ?", model).Take(&price).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return b, err
+		}
+		if guarded {
+			return b, errModelTargetChanged
+		}
+		return b, errModelTargetMissing
+	}
+	return b, nil
+}
+
+func modelTargetError(c *gin.Context, err error) bool {
+	switch {
+	case errors.Is(err, errModelTargetChanged):
+		fail(c, http.StatusConflict, errModelTargetChanged.Error())
+	case errors.Is(err, errModelTargetMissing):
+		fail(c, http.StatusNotFound, errModelTargetMissing.Error())
+	default:
+		return false
+	}
+	return true
+}
+
+// Reserve the unique model name inside the same transaction as the write.
+// Older catalogs can have only a price or a binding and no model_meta row.
+func reserveModelID(tx *gorm.DB, model string) error {
+	res := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "model"}}, DoNothing: true}).
+		Create(&ModelMeta{Model: model})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return errModelIDTaken
+	}
+	for _, row := range []any{&pricing.ModelRuleBinding{}, &relay.ModelPrice{}} {
+		var count int64
+		if err := tx.Model(row).Where("model = ?", model).Count(&count).Error; err != nil {
+			return err
+		}
+		if count > 0 {
+			return errModelIDTaken
+		}
+	}
+	return nil
+}
+
 func (s *Server) v1AdminUpsertModel(c *gin.Context) {
 	ctx := c.Request.Context()
 	rawBody, readErr := io.ReadAll(c.Request.Body)
@@ -1028,6 +1109,7 @@ func (s *Server) v1AdminUpsertModel(c *gin.Context) {
 		return
 	}
 	var req struct {
+		CreateOnly            bool             `json:"create_only"`
 		Model                 string           `json:"model"`
 		ModelID               string           `json:"model_id"`
 		OriginalID            *string          `json:"original_id"`
@@ -1109,21 +1191,22 @@ func (s *Server) v1AdminUpsertModel(c *gin.Context) {
 		}
 	}
 
-	var existingB pricing.ModelRuleBinding
-	_ = db.Where("model = ?", model).First(&existingB).Error
-	var existingMeta ModelMeta
-	_ = db.Where("model = ?", model).First(&existingMeta).Error
 	curExt := s.loadV1ModelExtMap()[model]
 
-	_, hasVendorField := rawFields["vendor"]
-	_, hasCategoryField := rawFields["category"]
-	_, hasDescField := rawFields["description"]
-	_, hasContextLenField := rawFields["context_length"]
 	_, hasLogoField := rawFields["logo"]
 	_, hasIconField := rawFields["icon"]
 	_, hasSortOrderField := rawFields["sort_order"]
 
 	err := db.Transaction(func(tx *gorm.DB) error {
+		if req.CreateOnly {
+			if err := reserveModelID(tx, model); err != nil {
+				return err
+			}
+		}
+		existingB, err := lockModelTarget(tx, c, model, false)
+		if err != nil {
+			return err
+		}
 		dVal := func(p *decimal.Decimal) decimal.Decimal {
 			if p == nil || p.IsNegative() {
 				return decimal.Zero
@@ -1153,36 +1236,23 @@ func (s *Server) v1AdminUpsertModel(c *gin.Context) {
 				return err
 			}
 		}
-		vendor := existingMeta.Vendor
-		if hasVendorField {
-			vendor = strings.TrimSpace(req.Vendor)
-		}
-		category := existingMeta.Category
-		if hasCategoryField {
-			category = strings.TrimSpace(req.Category)
-		}
-		description := existingMeta.Description
-		if hasDescField {
-			description = strings.TrimSpace(req.Description)
-		}
-		contextLength := existingMeta.ContextLength
-		if hasContextLenField {
-			contextLength = max(0, req.ContextLength)
-		}
-		icon := existingMeta.Icon
-		if hasLogoField || hasIconField {
-			icon = cmp.Or(strings.TrimSpace(req.Logo), strings.TrimSpace(req.Icon))
-		}
 		meta := ModelMeta{
-			Model:         model,
-			Vendor:        vendor,
-			Category:      category,
-			Description:   description,
-			ContextLength: contextLength,
-			Icon:          icon,
-			UpdatedAt:     s.now().UnixMilli(),
+			Model: model, Vendor: strings.TrimSpace(req.Vendor), Category: strings.TrimSpace(req.Category),
+			Description: strings.TrimSpace(req.Description), ContextLength: max(0, req.ContextLength),
+			Icon:      cmp.Or(strings.TrimSpace(req.Logo), strings.TrimSpace(req.Icon)),
+			UpdatedAt: s.now().UnixMilli(),
 		}
-		if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "model"}}, UpdateAll: true}).Create(&meta).Error; err != nil {
+		// Tags belong to the metadata editor. Only patch fields actually sent by this editor.
+		metaColumns := []string{"updated_at"}
+		for _, field := range []string{"vendor", "category", "description", "context_length"} {
+			if _, ok := rawFields[field]; ok {
+				metaColumns = append(metaColumns, field)
+			}
+		}
+		if hasLogoField || hasIconField {
+			metaColumns = append(metaColumns, "icon")
+		}
+		if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "model"}}, DoUpdates: clause.AssignmentColumns(metaColumns)}).Create(&meta).Error; err != nil {
 			return err
 		}
 
@@ -1338,6 +1408,13 @@ func (s *Server) v1AdminUpsertModel(c *gin.Context) {
 		})
 	})
 	if err != nil {
+		if modelTargetError(c, err) {
+			return
+		}
+		if errors.Is(err, errModelIDTaken) || errors.Is(err, errRuleConflict) {
+			fail(c, http.StatusConflict, err.Error())
+			return
+		}
 		s.Log().Error("save model", "model", model, "err", err)
 		fail(c, http.StatusInternalServerError, "save model failed")
 		return
@@ -1360,6 +1437,9 @@ func (s *Server) v1AdminDeleteModel(c *gin.Context) {
 		return
 	}
 	err := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		if _, err := lockModelTarget(tx, c, model, false); err != nil {
+			return err
+		}
 		if err := tx.Where("model = ?", model).Delete(&pricing.ModelRuleBinding{}).Error; err != nil && !v1compat.IsMissingTable(err) {
 			return err
 		}
@@ -1375,6 +1455,9 @@ func (s *Server) v1AdminDeleteModel(c *gin.Context) {
 		})
 	})
 	if err != nil {
+		if modelTargetError(c, err) {
+			return
+		}
 		s.Log().Error("delete model", "model", model, "err", err)
 		fail(c, http.StatusInternalServerError, "delete model failed")
 		return
@@ -1394,13 +1477,43 @@ func (s *Server) v1ModelSetListed(c *gin.Context, listed int8) {
 		fail(c, http.StatusBadRequest, "model not found")
 		return
 	}
-	if err := s.db.WithContext(c.Request.Context()).Model(&pricing.ModelRuleBinding{}).Where("model = ?", model).Update("is_listed", listed).Error; err != nil {
+	ctx := c.Request.Context()
+	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		b, err := lockModelTarget(tx, c, model, true)
+		if err != nil {
+			return err
+		}
+		if b.Model != "" {
+			return tx.Model(&b).Where("model = ?", model).Update("is_listed", listed).Error
+		}
+		b = legacyModelBinding(model)
+		b.IsListed = listed
+		s.assignModelIdentity(tx, &b)
+		return tx.Create(&b).Error
+	}); err != nil {
+		if modelTargetError(c, err) {
+			return
+		}
 		s.Log().Error("update model listed state", "model", model, "err", err)
 		fail(c, http.StatusInternalServerError, "update model listed state failed")
 		return
 	}
 	s.invalidateCache(relay.KindPrice, model)
 	c.JSON(http.StatusOK, gin.H{"model": model, "is_listed": listed})
+}
+
+func legacyModelBinding(model string) pricing.ModelRuleBinding {
+	return pricing.ModelRuleBinding{Model: model, DisplayName: model, OriginalID: model, ForwardRuleIDs: "[]",
+		IsActive: 1, IsListed: 1, SiteDiscount: decimal.NewFromInt(1), GlobalDiscount: decimal.NewFromInt(1)}
+}
+
+func (s *Server) assignModelIdentity(tx *gorm.DB, b *pricing.ModelRuleBinding) {
+	b.UID = s.nextModelUID(tx.Statement.Context, tx)
+	if mid, err := idgen.AllocateModelMID(tx, b.IsListed == 0); err == nil && mid != "" {
+		b.Mid = mid
+	} else {
+		b.Mid = fmt.Sprintf("m-%d", b.UID)
+	}
 }
 
 func (s *Server) v1ModelCopy(c *gin.Context) {
@@ -1410,59 +1523,84 @@ func (s *Server) v1ModelCopy(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Name string `json:"name"`
+		Name    string `json:"name"`
+		AsDraft bool   `json:"as_draft"`
 	}
-	_ = c.ShouldBindJSON(&req)
+	if c.Request.ContentLength != 0 && c.ShouldBindJSON(&req) != nil {
+		fail(c, http.StatusBadRequest, "invalid request body")
+		return
+	}
 	newModel := cmp.Or(strings.TrimSpace(req.Name), srcModel+"-copy")
 	ctx := c.Request.Context()
 	var src pricing.ModelRuleBinding
-	if err := s.db.WithContext(ctx).Where("model = ?", srcModel).First(&src).Error; err != nil {
-		fail(c, http.StatusNotFound, "source model not found")
-		return
-	}
-	src.Model = newModel
-	src.DisplayName = cmp.Or(strings.TrimSpace(req.Name), src.DisplayName+" (Copy)")
 	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		uidVal := s.nextModelUID(ctx, tx)
-		src.UID = uidVal
-		if alloc, aerr := idgen.AllocateModelMID(tx, true); aerr == nil && alloc != "" {
-			src.Mid = alloc
-		} else {
-			src.Mid = fmt.Sprintf("m-%d", uidVal)
+		b, err := lockModelTarget(tx, c, srcModel, true)
+		if err != nil {
+			return err
 		}
+		if b.Model == "" {
+			b = legacyModelBinding(srcModel)
+		}
+		if err := reserveModelID(tx, newModel); err != nil {
+			return err
+		}
+		src = b
+		src.Model = newModel
+		src.DisplayName = cmp.Or(strings.TrimSpace(req.Name), src.DisplayName+" (Copy)")
+		if req.AsDraft {
+			src.IsActive = 0
+		}
+		src.CreatedAt, src.UpdatedAt = s.now(), s.now()
+		s.assignModelIdentity(tx, &src)
 		if err := tx.Create(&src).Error; err != nil {
 			return err
 		}
 		var srcMeta ModelMeta
-		if tx.Where("model = ?", srcModel).First(&srcMeta).Error == nil {
+		if err := tx.Where("model = ?", srcModel).First(&srcMeta).Error; err == nil {
 			srcMeta.Model = newModel
 			srcMeta.UpdatedAt = s.now().UnixMilli()
 			if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "model"}}, UpdateAll: true}).Create(&srcMeta).Error; err != nil {
 				return err
 			}
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
 		}
 		var srcPrice relay.ModelPrice
-		if tx.Where("model = ?", srcModel).First(&srcPrice).Error == nil {
+		if err := tx.Where("model = ?", srcModel).First(&srcPrice).Error; err == nil {
+			srcPrice.ID = 0
 			srcPrice.Model = newModel
-			if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "model"}}, UpdateAll: true}).Create(&srcPrice).Error; err != nil {
+			if err := tx.Create(&srcPrice).Error; err != nil {
 				return err
 			}
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
 		}
 		return updateSettingJSON(tx, v1KeyModelExt, map[string]v1ModelExt{}, func(m *map[string]v1ModelExt) error {
 			if ext, ok := (*m)[srcModel]; ok {
-				ext.Mid = ""
+				ext.Mid = src.Mid
 				(*m)[newModel] = ext
 			}
 			return nil
 		})
 	}); err != nil {
+		if modelTargetError(c, err) {
+			return
+		}
+		if errors.Is(err, errModelIDTaken) {
+			fail(c, http.StatusConflict, errModelIDTaken.Error())
+			return
+		}
 		s.Log().Error("copy model", "model", srcModel, "err", err)
 		fail(c, http.StatusConflict, "could not copy model")
 		return
 	}
 	s.invalidateSettingsCache()
 
-	c.JSON(http.StatusCreated, gin.H{"id": modelNumericID(newModel), "model": newModel})
+	s.writeAudit(c, "v1_model_copy", newModel, "copied model metadata & rule binding")
+	s.invalidateCache(relay.KindPrice, newModel)
+	s.invalidateCache(relay.KindForwardRule, newModel)
+	s.invalidateCache(relay.KindBillingRule, newModel)
+	c.JSON(http.StatusCreated, gin.H{"id": src.UID, "model": newModel})
 }
 
 var errAnnouncementNotFound = errors.New("announcement not found")

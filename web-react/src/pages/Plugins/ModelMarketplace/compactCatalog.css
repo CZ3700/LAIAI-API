@@ -1,0 +1,224 @@
+/* Use the same two rails for the masthead, tools and model rows. */
+@media (max-width: 991px) {
+  .mp-heading:not(.is-detail) { gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+  .mp-heading h1 { min-width: 0; flex: 1; font-size: clamp(25px, 7.4vw, 32px); }
+  .mp-heading sup {
+    top: -.85em;
+    margin-left: 8px;
+    color: var(--ui-accent);
+    font: 500 12px/1 var(--ed-font-mono);
+    letter-spacing: 0;
+  }
+  .mp-heading .mp-notices { width: 44px; height: 44px; margin-right: -10px; }
+  .mp-heading .ant-badge-dot { background: var(--ui-accent); box-shadow: 0 0 0 2px var(--ed-bg); }
+  .mp-heading .mp-tabs { order: 1; flex: 1 1 100%; }
+
+  .mp-compact-tools {
+    position: sticky;
+    top: var(--nav-size);
+    z-index: 4;
+    background: var(--ed-bg);
+    border-bottom: 1px solid var(--ui-border);
+  }
+  .mp-find {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    min-height: 48px;
+    padding: 0 0 1px;
+    border-bottom: 1px solid var(--ui-line);
+  }
+  .mp-find:focus-within { border-color: var(--ui-muted); }
+  .mp-results .mp-find .mp-search.ant-input-affix-wrapper {
+    flex: 1 1 0;
+    max-width: none;
+    padding: 0;
+    border-bottom: 0;
+    font-size: 16px;
+  }
+  .mp-find .mp-search input::placeholder { font-size: 14px; }
+  .mp-sheet-trigger {
+    display: flex;
+    gap: 7px;
+    align-items: center;
+    min-height: 44px;
+    font-size: 14px;
+    font-weight: 550;
+    color: var(--ui-ink);
+  }
+  .mp-sheet-trigger:has(b), .mp-sheet-trigger:hover { color: var(--ui-accent); }
+  .mp-sheet-trigger b { font: 600 12px var(--ed-font-mono); }
+  .mp-category-strip { gap: clamp(20px, 5vw, 36px); }
+  .mp-category-strip .ed-category-track {
+    min-width: min(100%, 460px);
+    justify-content: space-between;
+  }
+  .mp-category-strip button {
+    flex: none;
+    min-height: 48px;
+    padding: 1px 0 0;
+    border-bottom: 2px solid transparent;
+    color: var(--ui-muted);
+    font-size: 14px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .mp-category-strip button[aria-pressed=true] {
+    color: var(--ui-ink);
+    font-weight: 620;
+    border-bottom-color: currentColor;
+  }
+  .mp-category-strip button:focus-visible { outline-offset: -2px; }
+  .mp-selection { margin: 8px 0; gap: 5px; }
+  .mp-selection button { min-height: 36px; padding: 4px 8px; }
+  .mp-selection button:not(.mp-reset) { color: var(--ui-accent); background: var(--ui-tint); border: none; }
+}
+
+@media (max-width: 767px) {
+  .mp-wrap { padding-top: 16px; padding-bottom: 36px; }
+  .mp-results > :is(.mp-grid,.mp-list), .mp-related .mp-grid {
+    margin-top: 0;
+    gap: 0;
+    border-top: 0;
+    grid-template-columns: minmax(0,1fr);
+  }
+  .mp-related .mp-grid { border-top: 1px solid var(--ui-border); }
+  .mp-card {
+    --text-inset: 40px;
+    gap: 9px;
+    padding: 21px 0;
+    border-radius: 0;
+    border-width: 0 0 1px;
+    background: transparent;
+    animation: none;
+  }
+  .mp-card:is(:hover, :focus-within) { background: transparent; border-color: var(--ui-line); }
+  .mp-card:hover h3 { color: inherit; }
+  .mp-card:active h3, .mp-card h3:focus-within { color: var(--ui-accent); }
+  .mp-card:is(:hover, :focus-within) .mp-card-logo img { transform: none; }
+  .mp-identity { align-items: flex-start; gap: 12px; }
+  .mp-card-logo { flex: none; width: 28px; height: 28px; }
+  .mp-card-logo img, .mp-card-logo svg { width: 26px; height: 26px; }
+  .mp-model-name h3 { font-size: 18px; font-weight: 610; line-height: 1.4; }
+  .mp-model-name .mp-model-meta { margin-top: 3px; gap: 4px 8px; font-size: 12px; }
+  .mp-identity .mp-copy { width: 44px; height: 44px; margin: -9px -10px 0 0; }
+  .mp-detail .mp-identity .mp-copy { width: 44px; height: 44px; }
+  .mp-copy svg { width: 16px; height: 16px; }
+  .mp-card-intro, .mp-card-pricing { padding-left: var(--text-inset); }
+  .mp-card-intro { font-size: 14px; line-height: 1.6; }
+  .mp-card .mp-card-pricing { padding-top: 0; border: none; }
+  .mp-card .mp-prices { flex-direction: row; flex-wrap: wrap; gap: 4px 16px; }
+  .mp-card .mp-rate { gap: 0 5px; }
+  .mp-card .mp-rate > span { font-size: 12px; }
+  .mp-card .mp-rate > strong { font-size: 14px; margin: 0; }
+  .mp-card .mp-rate small { margin-left: 6px; }
+  .mp-card .mp-original-price { display: none; }
+  .mp-list .mp-card {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: 16px 0;
+    gap: 6px;
+  }
+  .mp-list .mp-identity { grid-column: 1/-1; }
+  .mp-list .mp-card-pricing { grid-area: 2/1; }
+  .mp-list .mp-rate > span + strong { margin-left: 0; }
+  .mp-list .mp-row-actions { grid-area: 2/2; margin-right: -8px; }
+  .mp-row-actions button { padding: 0 8px; min-width: 36px; min-height: 38px; border: 0; color: var(--ui-muted); }
+  .mp-expanded { grid-template-columns: minmax(0,1fr); padding: 12px; }
+  .mp-rail-cards .mp-card { --text-inset: 0px; padding-inline: 12px; }
+  .mp-empty { padding-block: 48px; text-align: center; }
+  .mp-model-info { gap: 20px; padding-block: 22px 26px; }
+  .mp-headline-price .mp-prices { gap: 6px 16px; }
+  .mp-headline-price .mp-rate { gap: 6px; }
+  .mp-headline-price .mp-rate strong { font-size: 17px; }
+  .mp-model-info .mp-detail-providers { gap: 8px; font-size: 13px; margin-bottom: 9px; }
+  .mp-model-info .mp-detail-providers > span + span:not(.mp-offline)::before { content: '·'; }
+  .mp-model-info .mp-detail-providers > span svg { display: none; }
+  .mp-detail .mp-model-info .mp-formats { margin-top: 12px; gap: 8px 14px; }
+  .mp-model-info .mp-formats svg { display: none; }
+  .mp-model-info .mp-formats-group { gap: 6px; }
+  .mp-model-info .mp-formats-group span + span::before { content: '·'; color: var(--ui-muted); }
+}
+@media (max-width: 360px) {
+  .mp-wrap { --mp-edge: 12px; }
+  .mp-card .mp-prices { column-gap: 10px; }
+  .mp-category-strip { gap: 16px; }
+}
+
+/* One sheet for secondary filters and view preferences. */
+.mp-filter-sheet .ant-drawer-section,
+.mp-filter-sheet :is(.ant-drawer-header, .ant-drawer-body, .ant-drawer-footer) {
+  color: var(--ui-ink);
+  background: var(--ed-bg);
+  border-color: var(--ui-line);
+}
+.mp-filter-sheet .ant-drawer-section { border-radius: 16px 16px 0 0; overflow: hidden; }
+.mp-filter-sheet .ant-drawer-header { padding: 14px 20px; }
+.mp-filter-sheet .ant-drawer-header-title { flex-direction: row-reverse; }
+.mp-filter-sheet .ant-drawer-close { width: 40px; height: 40px; margin: 0 -8px 0 0; }
+.mp-filter-sheet .ant-drawer-title { font: 500 23px/1.3 var(--ed-serif); }
+.mp-filter-sheet .ant-drawer-body { padding: 0 20px 20px; overscroll-behavior: contain; }
+.mp-filter-sheet .mp-sort-field {
+  min-height: 58px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 600;
+  gap: 12px;
+}
+.mp-sort-field select {
+  background-color: transparent;
+  padding-right: 4px;
+  color: var(--ui-ink);
+  min-height: 44px;
+  font-size: 16px;
+  max-width: 70%;
+  font-weight: 450;
+  text-align: right;
+}
+.mp-filter-sheet .mp-filters section {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 16px 0 18px;
+  border-top: 1px solid var(--ui-line);
+}
+.mp-filter-sheet section > :is(h2,.mp-category-title) {
+  flex: 1 1 100%;
+  margin: 0 0 4px;
+  min-height: 22px;
+  line-height: 1.5;
+  font-size: 14px;
+}
+.mp-filter-sheet .mp-filters section > button {
+  flex: 0 1 auto;
+  max-width: 100%;
+  width: auto;
+  border: 1px solid var(--ui-line);
+  font-weight: 470;
+  font-size: 13px;
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  gap: 6px;
+  background: var(--ui-panel);
+  overflow-wrap: anywhere;
+}
+.mp-filter-sheet .mp-filters section > button[aria-pressed=true] {
+  border-color: var(--ed-accent);
+  color: var(--ed-accent);
+  background: var(--ui-tint);
+}
+.mp-filter-sheet .mp-views, .mp-filter-sheet .mp-settings { width: 100%; }
+.mp-filter-sheet .mp-views .mp-tool { flex: 1; width: auto; min-height: 40px; white-space: normal; }
+.mp-filter-sheet .mp-switch, .mp-filter-sheet .mp-currency { min-height: 40px; }
+.mp-filter-sheet .ant-drawer-footer { padding: 12px 20px max(12px, env(safe-area-inset-bottom)); }
+.mp-drawer-actions button { min-height: 46px; cursor: pointer; font-size: 15px; }
+.mp-drawer-actions button:disabled { color: var(--ui-muted); cursor: default; }
+.mp-drawer-actions button:last-child {
+  flex: 1;
+  border-radius: 7px;
+  color: var(--ed-bg);
+  background: var(--ui-ink);
+  font-weight: 550;
+}

@@ -1,0 +1,19 @@
+.ocean-print {
+  display: block;
+  overflow: hidden;
+  position: absolute;
+  inset: 0;
+  container-type: size;
+  background: var(--ui-hover);
+  pointer-events: none;
+}
+.ocean-print img {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: max(202%, 359cqh);
+  height: auto;
+  max-width: none;
+}
+[data-theme=dark] .ocean-print img { filter: brightness(.86) saturate(.94); }
+@keyframes print-reveal { from { opacity: .3; } }

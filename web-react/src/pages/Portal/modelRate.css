@@ -1,0 +1,11 @@
+.relay-rate {
+  display: flex;
+  align-items: center;
+  gap: 0 7px;
+  flex-wrap: wrap;
+  color: var(--ui-muted);
+  font: 12px/1.7 var(--sans);
+  font-variant-numeric: tabular-nums;
+}
+.relay-rate b { font: 560 14px/1.4 var(--sans); color: var(--ui-ink); }
+.relay-rate small { font-size: 12px; }

@@ -1,10 +1,14 @@
+import { preferences } from '../../utils/preferences';
 import React, { useEffect, useState, useMemo, useCallback } from 'react';
 import { Typography, List, Spin, Button, Space, Tooltip, Input, Dropdown, Popconfirm, message, Segmented, Select, Empty } from 'antd';
 import { useNavigate } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
+import { isTextModelType, localizeClassificationName } from '../../utils/language';
 import request from '../../utils/request';
 import type { Channel, ModelModel } from '../../types';
 import { getModelGmid, modelMatchesKeyword, normalizeGmidQuery } from '../../utils/modelKeywordMatch';
 import { channelEditPath } from './channelPaths';
+import './channelControls.css';
 import { copyToClipboard } from '../../utils/clipboard';
 import SmartSvgIcon from '../../components/SmartSvgIcon';
 import { listPagination } from '../../components/ListPagination';
@@ -12,7 +16,7 @@ import {
   Image as ImageIcon, 
   Video, 
   AudioLines, 
-  MessageSquare, 
+  Type,
   Cuboid, 
   ListOrdered, 
   Sparkles, 
@@ -421,6 +425,12 @@ const styles = `
 }
 
 .matrix-channel-name {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
   font-size: 11.5px;
   font-weight: 500;
   color: var(--ant-color-text, #09090b);
@@ -505,11 +515,16 @@ const styles = `
   transition: opacity 0.15s ease;
 }
 
-.matrix-channel-row:hover .matrix-channel-actions {
+.matrix-channel-row:hover .matrix-channel-actions,
+.matrix-channel-row:focus-within .matrix-channel-actions {
   opacity: 1;
 }
 
 .matrix-action-btn {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
   width: 16px;
   height: 16px;
   border-radius: 3px;
@@ -523,6 +538,16 @@ const styles = `
 .matrix-action-btn:hover {
   background: rgba(239, 68, 68, 0.15);
   color: #ef4444;
+}
+
+@media (hover: none), (max-width: 767px) {
+  .matrix-channel-actions { opacity: 1; }
+  .matrix-action-btn { width: 30px; height: 30px; }
+  .matrix-id-badge, .matrix-channel-name { min-height: 30px; }
+  .matrix-channel-row { flex-wrap: wrap; }
+  .matrix-channel-row > div:first-child { min-width: min(110px, 100%) !important; }
+  .matrix-channel-chips { margin-inline-start: auto; }
+  .matrix-bind-btn { min-height: 34px; height: auto; }
 }
 
 /* Card Bottom Bind Button */
@@ -582,6 +607,7 @@ const styles = `
 `;
 
 const ModelChannelsDisplay: React.FC = () => {
+  const { t, i18n } = useTranslation();
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<ModelChannelGroup[]>([]);
   const [allChannels, setAllChannels] = useState<Channel[]>([]);
@@ -592,7 +618,7 @@ const ModelChannelsDisplay: React.FC = () => {
   const [copiedMid, setCopiedMid] = useState<string | null>(null);
 
   const navigate = useNavigate();
-  const adminPath = localStorage.getItem('laiai_admin_path') || 'admin';
+  const adminPath = preferences.getItem('laiai_admin_path') || 'admin';
 
   const fetchData = useCallback(async () => {
     setLoading(true);
@@ -677,7 +703,7 @@ const ModelChannelsDisplay: React.FC = () => {
       setData(groupedData);
     } catch (error) {
       console.error(error);
-      message.error('获取模型渠道拓扑数据失败，请检查网络');
+      message.error(i18n.t('ui_channels.topology_error'));
     } finally {
       setLoading(false);
     }
@@ -756,10 +782,10 @@ const ModelChannelsDisplay: React.FC = () => {
     copyToClipboard(mid).then((ok) => {
       if (ok) {
         setCopiedMid(mid);
-        message.success(`已复制模型标识: ${mid}`);
+        message.success(t('ui_channels.model_copied', { id: mid }));
         setTimeout(() => setCopiedMid(null), 1800);
       } else {
-        message.info(`模型标识: ${mid}`);
+        message.info(t('ui_channels.model_id', { id: mid }));
       }
     });
   };
@@ -773,7 +799,7 @@ const ModelChannelsDisplay: React.FC = () => {
     setLoading(true);
     try {
       await request.put(`/channels/${channel.id}`, { models: updatedModels });
-      message.success(`已成功从渠道 [${channel.name}] 中移除了该模型`);
+      message.success(t('ui_channels.model_removed', { channel: channel.name }));
       await fetchData();
     } catch (e) {
       console.error(e);
@@ -790,7 +816,7 @@ const ModelChannelsDisplay: React.FC = () => {
     setLoading(true);
     try {
       await request.put(`/channels/${channel.id}`, { models: updatedModels });
-      message.success(`已成功为渠道 [${channel.name}] 绑定了该模型`);
+      message.success(t('ui_channels.model_linked', { channel: channel.name }));
       await fetchData();
     } catch (e) {
       console.error(e);
@@ -817,8 +843,8 @@ const ModelChannelsDisplay: React.FC = () => {
       IconComp = Video;
     } else if (lower.includes('图片') || lower.includes('image')) {
       IconComp = ImageIcon;
-    } else if (lower.includes('聊天') || lower.includes('chat') || lower.includes('text')) {
-      IconComp = MessageSquare;
+    } else if (isTextModelType(lower)) {
+      IconComp = Type;
     } else if (lower.includes('音频') || lower.includes('audio')) {
       IconComp = AudioLines;
     } else if (lower.includes('embedding') || lower.includes('向量')) {
@@ -849,23 +875,23 @@ const ModelChannelsDisplay: React.FC = () => {
   };
 
   return (
-    <div className="matrix-container">
+    <div className="matrix-container channel-local">
       <style>{styles}</style>
       
       {/* Top Header Navigation & Controls */}
       <div style={{ marginBottom: 20, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 16 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', minWidth: 0 }}>
           <Button 
             icon={<ArrowLeft style={{ width: 14, height: 14 }} />} 
             onClick={() => navigate(`/${adminPath}/channels`)}
             style={{ borderRadius: 8, display: 'inline-flex', alignItems: 'center', gap: 6 }}
           >
-            返回渠道
+            {t('ui_channels.back_channels')}
           </Button>
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ flex: '1 1 240px', minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <Title level={4} style={{ margin: 0, fontSize: 20, fontWeight: 700, letterSpacing: '-0.02em' }}>
-                模型对应可用渠道
+                {t('ui_channels.channel_directory')}
               </Title>
               <span style={{ 
                 fontSize: 11, 
@@ -875,11 +901,11 @@ const ModelChannelsDisplay: React.FC = () => {
                 background: 'var(--ant-color-fill-secondary, #f4f4f5)',
                 color: 'var(--ant-color-text-secondary, #71717a)'
               }}>
-                {searchQuery.trim() ? `${filteredData.length} 个模型` : '搜索后展示'}
+                {searchQuery.trim() ? t('ui_channels.model_count', { total: filteredData.length }) : t('ui_channels.after_search')}
               </span>
             </div>
             <Text type="secondary" style={{ fontSize: 13 }}>
-              全局拓扑概览：实时透视各模型承载渠道分布、高可用容灾冗余与调度优先级权重
+              {t('ui_channels.topology_intro')}
             </Text>
           </div>
         </div>
@@ -890,35 +916,39 @@ const ModelChannelsDisplay: React.FC = () => {
             value={sortOption}
             onChange={setSortOption}
             size="small"
-            style={{ width: 130 }}
+            aria-label={t('ui_channels.sort')}
+            style={{ width: 180, maxWidth: '100%' }}
             options={[
-              { label: '模型名称 A-Z', value: 'name_asc' },
-              { label: '渠道数 (多到少)', value: 'channels_desc' },
-              { label: '渠道数 (少到多)', value: 'channels_asc' },
+              { label: t('ui_channels.name_ascending'), value: 'name_asc' },
+              { label: t('ui_channels.most_channels'), value: 'channels_desc' },
+              { label: t('ui_channels.least_channels'), value: 'channels_asc' },
             ]}
           />
 
           <Segmented
+            aria-label={t('common.search')}
             size="small"
             value={searchMode}
             onChange={(val) => setSearchMode(val as SearchMode)}
             options={[
-              { label: '模糊', value: 'fuzzy' },
-              { label: '精准', value: 'exact' },
+              { label: t('ui_channels.fuzzy'), value: 'fuzzy' },
+              { label: t('ui_channels.exact'), value: 'exact' },
             ]}
           />
 
           <Button
             size="small"
             type={showUnbound ? 'primary' : 'default'}
+            aria-pressed={showUnbound}
             onClick={() => setShowUnbound((prev) => !prev)}
             style={{ borderRadius: 6 }}
           >
-            {showUnbound ? '含未绑定/仓库' : '仅已绑定'}
+            {showUnbound ? t('ui_channels.include_unbound') : t('ui_channels.linked_only')}
           </Button>
 
           <Input
-            placeholder={searchMode === 'exact' ? '精确匹配名称、ID 或 GMID...' : '搜索名称、ID、MID 或 GMID...'}
+            aria-label={searchMode === 'exact' ? t('ui_channels.exact_placeholder') : t('ui_channels.partial_placeholder')}
+            placeholder={searchMode === 'exact' ? t('ui_channels.exact_placeholder') : t('ui_channels.partial_placeholder')}
             allowClear
             size="small"
             value={searchQuery}
@@ -927,14 +957,14 @@ const ModelChannelsDisplay: React.FC = () => {
             prefix={<Search style={{ width: 14, height: 14, opacity: 0.45 }} />}
           />
 
-          <Tooltip title="重新同步渠道拓扑数据">
+          <Tooltip title={t('ui_channels.refresh_directory')}>
             <Button 
               icon={<RefreshCw style={{ width: 14, height: 14 }} className={loading ? "animate-spin" : ""} />} 
               onClick={fetchData}
               size="small"
               style={{ borderRadius: 6, display: 'inline-flex', alignItems: 'center', gap: 6 }}
             >
-              刷新
+              {t('common.refresh')}
             </Button>
           </Tooltip>
         </Space>
@@ -948,28 +978,28 @@ const ModelChannelsDisplay: React.FC = () => {
               description={
                 searchQuery.trim() ? (
                   <div>
-                    <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 6 }}>未找到已绑定渠道的匹配模型</div>
+                    <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 6 }}>{t('ui_channels.no_linked')}</div>
                     <Text type="secondary" style={{ fontSize: 13 }}>
                       {unboundMatchCount > 0
-                        ? `另有 ${unboundMatchCount} 个未绑定渠道的匹配模型（含模型仓库），可点击下方按钮展示并快速绑定`
-                        : '请尝试清空搜索词或切换模糊/精准模式'}
+                        ? t('ui_channels.unbound_matches', { total: unboundMatchCount })
+                        : t('ui_channels.change_search')}
                     </Text>
                   </div>
                 ) : (
                   <div>
-                    <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 6 }}>搜索后展示可用渠道</div>
+                    <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 6 }}>{t('ui_channels.search_to_view')}</div>
                     <Text type="secondary" style={{ fontSize: 13 }}>
-                      输入模型名称、模型ID、MID 或 GMID
+                      {t('ui_channels.partial_placeholder')}
                     </Text>
                   </div>
                 )
               }
             >
               {searchQuery.trim() ? (
-                <Space>
+                <Space wrap>
                   {unboundMatchCount > 0 && (
                     <Button type="primary" size="small" onClick={() => setShowUnbound(true)}>
-                      展示未绑定/仓库模型 ({unboundMatchCount})
+                      {t('ui_channels.show_unbound')} ({unboundMatchCount})
                     </Button>
                   )}
                   <Button
@@ -978,7 +1008,7 @@ const ModelChannelsDisplay: React.FC = () => {
                       setSearchQuery('');
                     }}
                   >
-                    清空搜索
+                    {t('ui_channels.clear_search')}
                   </Button>
                 </Space>
               ) : null}
@@ -1018,8 +1048,10 @@ const ModelChannelsDisplay: React.FC = () => {
                           {/* Meta strip with MID on left and redundancy status chip on right */}
                           <div className="matrix-meta-strip">
                             <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0, overflow: 'hidden', flex: 1 }}>
-                              <Tooltip title={copiedMid === item.model ? "已复制！" : "点击复制模型 ID (mid)"}>
-                                <span 
+                              <Tooltip title={copiedMid === item.model ? t('common.copied') : t('ui_channels.copy_mid')}>
+                                <button
+                                  type="button"
+                                  aria-label={t('ui_channels.copy_mid') + ' · ' + item.model}
                                   className="matrix-id-badge"
                                   onClick={(e) => handleCopyModelId(item.model, e)}
                                 >
@@ -1029,7 +1061,7 @@ const ModelChannelsDisplay: React.FC = () => {
                                     <Copy style={{ width: 10, height: 10, opacity: 0.6 }} />
                                   )}
                                   {item.model}
-                                </span>
+                                </button>
                               </Tooltip>
 
                               {item.typeName && (
@@ -1042,7 +1074,7 @@ const ModelChannelsDisplay: React.FC = () => {
                                   color: 'var(--ant-color-text-secondary, #71717a)',
                                   whiteSpace: 'nowrap'
                                 }}>
-                                  {item.typeName}
+                                  {localizeClassificationName({ name: item.typeName }, i18n.language, t)}
                                 </span>
                               )}
 
@@ -1062,7 +1094,7 @@ const ModelChannelsDisplay: React.FC = () => {
                               )}
 
                               {item.isListed === false && (
-                                <Tooltip title="来自模型仓库，绑定渠道后将自动上架至运营模型">
+                                <Tooltip title={t('ui_channels.library_hint')}>
                                   <span style={{
                                     fontSize: 9.5,
                                     fontWeight: 600,
@@ -1072,13 +1104,13 @@ const ModelChannelsDisplay: React.FC = () => {
                                     color: '#1677ff',
                                     whiteSpace: 'nowrap'
                                   }}>
-                                    模型仓库
+                                    {t('models.source_system')}
                                   </span>
                                 </Tooltip>
                               )}
 
                               {item.remark && (
-                                <Tooltip title={`备注: ${item.remark}`}>
+                                <Tooltip title={t('ui_channels.remarks', { text: item.remark })}>
                                   <span className="matrix-remark-badge">
                                     {item.remark}
                                   </span>
@@ -1088,24 +1120,24 @@ const ModelChannelsDisplay: React.FC = () => {
 
                             {/* Redundancy status chip in MID row */}
                             {isMulti && (
-                              <Tooltip title={`高可用保障：当前由 ${item.channels.length} 个渠道集群共同承载，具备负载分担与故障转移`}>
+                              <Tooltip title={t('ui_channels.redundancy', { total: item.channels.length })}>
                                 <span className="matrix-status-pill multi">
                                   <ShieldCheck style={{ width: 10, height: 10 }} />
-                                  {item.channels.length} 渠容灾
+                                  {item.channels.length} {t('ui_channels.redundant')}
                                 </span>
                               </Tooltip>
                             )}
                             {isSingle && (
-                              <Tooltip title="单点风险：仅由 1 条渠道承载，若渠道额度耗尽或故障将无备用线路">
+                              <Tooltip title={t('ui_channels.single_risk')}>
                                 <span className="matrix-status-pill single">
                                   <AlertTriangle style={{ width: 10, height: 10 }} />
-                                  单渠
+                                  {t('ui_channels.single_channel')}
                                 </span>
                               </Tooltip>
                             )}
                             {isUnbound && (
                               <span className="matrix-status-pill unbound">
-                                未绑
+                                {t('ui_channels.unbound')}
                               </span>
                             )}
                           </div>
@@ -1117,7 +1149,7 @@ const ModelChannelsDisplay: React.FC = () => {
                         <div className="matrix-channels-header">
                           <span className="matrix-channels-label">
                             <Layers style={{ width: 11, height: 11 }} />
-                            支持渠道 ({item.channels.length})
+                            {t('ui_channels.supporting_channels')} ({item.channels.length})
                           </span>
 
                           {unassociated.length > 0 && (
@@ -1151,7 +1183,7 @@ const ModelChannelsDisplay: React.FC = () => {
                                 icon={<Plus style={{ width: 11, height: 11 }} />} 
                                 style={{ fontSize: 11, padding: '0 4px', height: 20, color: 'var(--ant-color-text-secondary)', display: 'inline-flex', alignItems: 'center' }}
                               >
-                                添加
+                                {t('common.add')}
                               </Button>
                             </Dropdown>
                           )}
@@ -1161,7 +1193,7 @@ const ModelChannelsDisplay: React.FC = () => {
                         {item.channels.length === 0 ? (
                           <div className="matrix-unbound-card">
                             <Text type="secondary" style={{ fontSize: 11.5, display: 'block', marginBottom: 8 }}>
-                              ⚠️ 暂未关联可用渠道，模型无法被调用
+                              {t('ui_channels.no_channel_warn')}
                             </Text>
                             {unassociated.length > 0 && (
                               <Dropdown
@@ -1183,7 +1215,7 @@ const ModelChannelsDisplay: React.FC = () => {
                                 trigger={['click']}
                               >
                                 <Button type="primary" size="small" icon={<Plus style={{ width: 12, height: 12 }} />} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                                  立即绑定渠道
+                                  {t('ui_channels.link_channel')}
                                 </Button>
                               </Dropdown>
                             )}
@@ -1199,49 +1231,49 @@ const ModelChannelsDisplay: React.FC = () => {
                                   key={channel.id} 
                                   className={`matrix-channel-row ${isActive ? '' : 'disabled'}`}
                                   onClick={() => navigate(channelEditPath(adminPath, channel.id), { state: { from: 'model-display' } })}
-                                  title="点击进入渠道编辑配置"
+                                  title={t('ui_channels.edit_channel')}
                                 >
                                   {/* Left: Status & Name */}
                                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
-                                    <Tooltip title={isActive ? "渠道运行正常 (启用)" : "渠道当前处于停用状态"}>
+                                    <Tooltip title={isActive ? t('ui_channels.running') : t('ui_channels.stopped')}>
                                       <div className={`matrix-beacon-dot ${isActive ? 'online' : 'offline'}`} />
                                     </Tooltip>
 
-                                    <span className="matrix-channel-name">
+                                    <button type="button" className="matrix-channel-name" aria-label={t('ui_channels.edit_channel') + ' · ' + channel.name}>
                                       {channel.name}
-                                    </span>
+                                    </button>
                                   </div>
 
                                   {/* Right: Chips & Actions */}
                                   <div className="matrix-channel-chips">
                                     {isHa && (
-                                      <Tooltip title="高可用故障转移分组渠道 (HA Group)">
+                                      <Tooltip title={t('ui_channels.ha_failover')}>
                                         <span className="matrix-ha-badge">HA</span>
                                       </Tooltip>
                                     )}
 
-                                    <Tooltip title={`调度优先级 P: ${channel.priority ?? 0} (数值越大越优先调用)`}>
+                                    <Tooltip title={t('ui_channels.priority_value', { priority: channel.priority ?? 0 })}>
                                       <span className="matrix-chip-p">P{channel.priority ?? 0}</span>
                                     </Tooltip>
 
-                                    <Tooltip title={`分发权重 W: ${channel.weight ?? 1} (同优先级下的加权轮询比率)`}>
+                                    <Tooltip title={t('ui_channels.weight_value', { weight: channel.weight ?? 1 })}>
                                       <span className="matrix-chip-w">W{channel.weight ?? 1}</span>
                                     </Tooltip>
 
                                     {/* Action Buttons */}
                                     <div className="matrix-channel-actions" onClick={e => e.stopPropagation()}>
                                       <Popconfirm
-                                        title={`确定从渠道 [${channel.name}] 中移除模型吗？`}
-                                        description={item.channels.length === 1 ? "⚠️ 这是当前模型的唯一支持渠道，移除后该模型将暂不可用。" : undefined}
+                                        title={t('ui_channels.unlink_confirm', { name: channel.name })}
+                                        description={item.channels.length === 1 ? t('ui_channels.last_channel') : undefined}
                                         onConfirm={() => handleRemoveModelFromChannel(channel, item)}
-                                        okText="确定移除"
-                                        cancelText="取消"
+                                        okText={t('common.remove')}
+                                        cancelText={t('common.cancel')}
                                         okButtonProps={{ danger: true }}
                                       >
-                                        <Tooltip title="解绑此渠道">
-                                          <span className="matrix-action-btn">
+                                        <Tooltip title={t('ui_channels.unlink')}>
+                                          <button type="button" className="matrix-action-btn" aria-label={t('ui_channels.unlink') + ' · ' + channel.name}>
                                             <X style={{ width: 10, height: 10 }} />
-                                          </span>
+                                          </button>
                                         </Tooltip>
                                       </Popconfirm>
                                     </div>
@@ -1284,7 +1316,7 @@ const ModelChannelsDisplay: React.FC = () => {
                           >
                             <button className="matrix-bind-btn" type="button">
                               <Plus style={{ width: 11, height: 11 }} />
-                              绑定新渠道
+                              {t('ui_channels.link_new')}
                             </button>
                           </Dropdown>
                         ) : (
@@ -1299,7 +1331,7 @@ const ModelChannelsDisplay: React.FC = () => {
                             gap: 4
                           }}>
                             <CheckCircle2 style={{ color: 'var(--ant-color-text-secondary, #71717a)', width: 12, height: 12 }} />
-                            已绑定全部可用渠道
+                            {t('ui_channels.all_linked')}
                           </div>
                         )}
                       </div>

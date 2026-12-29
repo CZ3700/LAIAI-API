@@ -1,34 +1,16 @@
-/**
- * ModelSelector — 公共模型选择器组件（自加载数据）
- *
- * 功能：自动加载模型/服务商/类型数据、搜索、按官方服务商/API服务商/类型筛选、全选/清空、卡片式多选
- * 复用场景：渠道编辑页（选择模型）、用户编辑页（模型折扣设置）
- *
- * Props:
- *   - selectedMids: 已选模型的 mid 数组
- *   - onSelectionChange: 选中模型变更回调
- *   - onModelsLoaded: 模型数据加载完成回调（可选，父组件需要模型信息时使用）
- *   - allowDuplicateModelId: 是否允许同一 model_id 的多个 mid 同时选中
- *     - false（默认）: 渠道模式，同一 model_id 只能选一个 mid
- *     - true: 用户折扣模式，同一 model_id 的不同 mid 可独立选择
- *   - isLightTheme: 当前是否亮色主题
- *   - title: 自定义标题（默认"选择模型"）
- *
- * 修改记录：
- *   - 2026-05-22: 从 Channels.tsx 提炼为独立公共组件，支持 allowDuplicateModelId 模式
- *   - 2026-05-22: 新增 API 服务商筛选，标题与模型列表对齐（官方服务商/API服务商）
- *   - 2026-05-22: 数据加载内聚到组件内部，消除父组件冗余代码；筛选数量改为交叉实时计数
- */
-
 import React, { useState, useMemo, useEffect } from 'react';
-import { Input, Button, Space, Row, Col, Tag, Typography, Spin, Segmented, Tooltip } from 'antd';
+import { Input, Button, Empty, Typography, Spin, Segmented, Alert } from 'antd';
 import { useTranslation } from 'react-i18next';
 import request from '../utils/request';
 import { localizeClassificationName } from '../utils/language';
 import { getModelGmid, modelMatchesKeyword, normalizeGmidQuery } from '../utils/modelKeywordMatch';
+import { Check, Search } from 'lucide-react';
+import ClassificationFilter from './Models/ClassificationFilter';
+import { addMatches, filterOptions } from './Models/selection';
+import './Models/modelSelector.css';
 import ListPagination from './ListPagination';
 
-const { Title, Text } = Typography;
+const { Title } = Typography;
 
 interface ModelSelectorModel {
   mid: string;
@@ -68,7 +50,7 @@ interface ModelSelectorProps {
   onModelsLoaded?: (models: ModelSelectorModel[]) => void;
   /** false: 同一 model_id 只能选一个 mid（渠道模式）; true: 可选多个（用户折扣模式） */
   allowDuplicateModelId?: boolean;
-  isLightTheme?: boolean;
+  hideTitle?: boolean;
   /** 自定义标题（默认"选择模型"） */
   title?: string;
   /** 只收窄面板里看得见的模型和筛选标签。不传则与原来一样。不影响 onModelsLoaded。 */
@@ -88,7 +70,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   onSelectionChange,
   onModelsLoaded,
   allowDuplicateModelId = false,
-  isLightTheme = false,
+  hideTitle = false,
   title,
   includeModel,
   pageSize,
@@ -106,20 +88,26 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const [allApiProviders, setAllApiProviders] = useState<ModelSelectorProvider[]>([]);
   const [allTypes, setAllTypes] = useState<ModelSelectorType[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
     const fetchData = async () => {
+      setLoadFailed(false);
       setLoading(true);
       try {
         const [modelsResp, libResp, providers, apiProviders, types] = await Promise.all([
-          request.get('/models') as any,
+          request.get('/models', { signal }) as any,
           enableLibrarySource
-            ? (request.get('/models', { params: { source: 'library' } }) as any).catch(() => ({ data: [] }))
+            ? request.get('/models', { params: { source: 'library' }, signal }) as any
             : Promise.resolve(null),
-          request.get('/model-providers') as any,
-          request.get('/model-api-providers') as any,
-          request.get('/model-types') as any,
+          request.get('/model-providers', { signal }) as any,
+          request.get('/model-api-providers', { signal }) as any,
+          request.get('/model-types', { signal }) as any,
         ]);
+        if (signal.aborted) return;
         // 与模型列表和渠道页对齐：运营模型仅保留已激活项，仓库模式按需并入 unlisted 模型
         const rawModels: ModelSelectorModel[] = modelsResp?.data || modelsResp || [];
         const models = rawModels.filter((m: any) => m.is_active === 1);
@@ -135,15 +123,16 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         setAllTypes((types || []).filter((t: any) => t.is_active));
         // 通知父组件模型数据已加载（含仓库模型，确保渠道保存与回显能识别 MID <-> model_id）
         onModelsLoaded?.(enableLibrarySource ? [...rawModels, ...unlisted] : rawModels);
-      } catch (e) {
-        console.error('ModelSelector: 数据加载失败', e);
+      } catch {
+        if (!signal.aborted) setLoadFailed(true);
       } finally {
-        setLoading(false);
+        if (!signal.aborted) setLoading(false);
       }
     };
-    fetchData();
+    void fetchData();
+    return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshKey, enableLibrarySource]);
+  }, [refreshKey, enableLibrarySource, retry]);
 
   // ── 筛选状态 ──
   const [modelSearch, setModelSearch] = useState('');
@@ -204,24 +193,24 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
    */
   const providerCountBase = useMemo(() => {
     return searchFiltered.filter(m => {
-      if (selectedApiProvider != null && m.api_provider_id !== selectedApiProvider) return false;
-      if (selectedType != null && m.type_id !== selectedType) return false;
+      if (selectedApiProvider != null && (m.api_provider_id ?? 0) !== selectedApiProvider) return false;
+      if (selectedType != null && (m.type_id ?? 0) !== selectedType) return false;
       return true;
     });
   }, [searchFiltered, selectedApiProvider, selectedType]);
 
   const apiProviderCountBase = useMemo(() => {
     return searchFiltered.filter(m => {
-      if (selectedProvider != null && m.provider_id !== selectedProvider) return false;
-      if (selectedType != null && m.type_id !== selectedType) return false;
+      if (selectedProvider != null && (m.provider_id ?? 0) !== selectedProvider) return false;
+      if (selectedType != null && (m.type_id ?? 0) !== selectedType) return false;
       return true;
     });
   }, [searchFiltered, selectedProvider, selectedType]);
 
   const typeCountBase = useMemo(() => {
     return searchFiltered.filter(m => {
-      if (selectedProvider != null && m.provider_id !== selectedProvider) return false;
-      if (selectedApiProvider != null && m.api_provider_id !== selectedApiProvider) return false;
+      if (selectedProvider != null && (m.provider_id ?? 0) !== selectedProvider) return false;
+      if (selectedApiProvider != null && (m.api_provider_id ?? 0) !== selectedApiProvider) return false;
       return true;
     });
   }, [searchFiltered, selectedProvider, selectedApiProvider]);
@@ -229,9 +218,9 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   // 最终筛选结果：所有条件叠加
   const filteredModels = useMemo(() => {
     return searchFiltered.filter(m => {
-      if (selectedProvider != null && m.provider_id !== selectedProvider) return false;
-      if (selectedApiProvider != null && m.api_provider_id !== selectedApiProvider) return false;
-      if (selectedType != null && m.type_id !== selectedType) return false;
+      if (selectedProvider != null && (m.provider_id ?? 0) !== selectedProvider) return false;
+      if (selectedApiProvider != null && (m.api_provider_id ?? 0) !== selectedApiProvider) return false;
+      if (selectedType != null && (m.type_id ?? 0) !== selectedType) return false;
       return true;
     });
   }, [searchFiltered, selectedProvider, selectedApiProvider, selectedType]);
@@ -247,75 +236,22 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     ? filteredModels.slice((safePage - 1) * pageSize, safePage * pageSize)
     : filteredModels;
 
-  // 全选当前筛选结果
-  const handleSelectAll = () => {
-    const newSelection = [...selectedMids];
-    const currentSelectedModelIds = new Set(selectedModelIds);
+  const providers = filterOptions('provider_id', allProviders, scopeModels, providerCountBase, selectedProvider);
+  const apiProviders = filterOptions('api_provider_id', allApiProviders, scopeModels, apiProviderCountBase, selectedApiProvider);
+  const types = filterOptions('type_id', allTypes, scopeModels, typeCountBase, selectedType);
+  const hasFilters = providers.length + apiProviders.length + types.length > 0;
+  const allSelected = new Set(selectedMids);
+  const selectedIds = new Set(selectedModelIds);
+  const nextSelection = addMatches(selectedMids, selectedModelIds, filteredModels, allowDuplicateModelId);
 
-    filteredModels.forEach(m => {
-      if (allowDuplicateModelId) {
-        if (!newSelection.includes(m.mid)) {
-          newSelection.push(m.mid);
-        }
-      } else {
-        if (!currentSelectedModelIds.has(m.model_id) && !newSelection.includes(m.mid)) {
-          newSelection.push(m.mid);
-          currentSelectedModelIds.add(m.model_id);
-        }
-      }
-    });
-
-    onSelectionChange(newSelection);
-  };
-
-  /** 渲染一行筛选标签（公共函数，消除重复代码） */
-  const renderFilterRow = (
-    label: string,
-    items: { id: number; name: string; name_en?: string; logo?: string }[],
-    selected: number | null,
-    onSelect: (id: number | null) => void,
-    countBase: ModelSelectorModel[],
-    countField: 'provider_id' | 'api_provider_id' | 'type_id',
-  ) => (
-    <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
-      <Text type="secondary" style={{ fontSize: 12, paddingTop: 3, width: 76, whiteSpace: 'nowrap', flexShrink: 0 }}>{label}</Text>
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-        <div
-          onClick={() => onSelect(null)}
-          style={{
-            padding: '1px 10px', borderRadius: 10, fontSize: 12,
-            backgroundColor: selected === null ? '#1677ff' : 'transparent',
-            color: selected === null ? '#fff' : 'var(--text-secondary)',
-            border: `1px solid ${selected === null ? '#1677ff' : (isLightTheme ? '#e5e4e7' : 'rgba(255,255,255,0.15)')}`,
-            cursor: 'pointer', transition: 'all 0.2s',
-          }}
-        >{t('common.all', '全部')}</div>
-        {items.map(p => {
-          const hasModels = scopeModels.some(m => m[countField] === p.id);
-          if (!hasModels && selected !== p.id) return null;
-          // 交叉筛选后的实时计数
-          const count = countBase.filter(m => m[countField] === p.id).length;
-          const isSelected = selected === p.id;
-          return (
-            <div
-              key={p.id}
-              onClick={() => onSelect(p.id)}
-              style={{
-                padding: '1px 10px', borderRadius: 10, fontSize: 12,
-                backgroundColor: isSelected ? '#1677ff' : 'transparent',
-                color: isSelected ? '#fff' : 'var(--text)',
-                border: `1px solid ${isSelected ? '#1677ff' : (isLightTheme ? '#e5e4e7' : 'rgba(255,255,255,0.15)')}`,
-                cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4, transition: 'all 0.2s',
-              }}
-            >
-              {p.logo && <img src={`/assets/icons/lobe/${p.logo}.svg`} alt="" style={{ width: 12, height: 12 }} onError={e => { (e.target as HTMLImageElement).style.display = 'none'; }} />}
-              <span>{localizeClassificationName(p, i18n.language, t)} <span style={{ opacity: isSelected ? 0.8 : 0.45, fontSize: 11, marginLeft: 2 }}>{count}</span></span>
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
+  if (loadFailed) {
+    return (
+      <Alert
+        type="error" title={t('common.fetch_failed')}
+        action={<Button onClick={() => setRetry(n => n + 1)}>{t('common.try_again')}</Button>}
+      />
+    );
+  }
 
   if (loading) {
     return (
@@ -326,117 +262,95 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   }
 
   return (
-    <div style={{ animation: 'fadeIn 0.2s' }}>
-      {/* 标题和操作栏 */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, gap: 8, flexWrap: 'wrap' }}>
-        <Space wrap size={10} align="center">
-          <Title level={4} style={{ margin: 0 }}>{resolvedTitle}</Title>
-          {enableLibrarySource && (
-            <Segmented
-              size="small"
-              value={sourceTab}
-              onChange={(val) => setSourceTab(val as 'listed' | 'library' | 'all')}
-              options={[
-                { label: `运营模型 (${availableModels.length})`, value: 'listed' },
-                { label: `模型仓库 (${warehouseModels.length})`, value: 'library' },
-                { label: `全部 (${allLoadedModels.length})`, value: 'all' },
-              ]}
-            />
-          )}
-        </Space>
-        <Space wrap>
-          {headerExtra}
-          <Input.Search
-            placeholder={t('models.search_name_or_id', '搜索名称 / ID / MID / GMID')}
-            value={modelSearch}
-            onChange={(e) => setModelSearch(e.target.value)}
-            style={{ width: 220 }}
-            allowClear
-          />
-          <Button onClick={handleSelectAll}>{t('common.select_all', '全选')}</Button>
-          <Button onClick={() => onSelectionChange([])} disabled={selectedMids.length === 0}>{t('common.clear', '清空')}</Button>
-        </Space>
+    <div className="model-selector">
+      {!hideTitle && <Title level={4}>{resolvedTitle}</Title>}
+      {enableLibrarySource && (
+        <Segmented
+          value={sourceTab}
+          onChange={val => setSourceTab(val as typeof sourceTab)}
+          options={[
+            { label: t('models.source_custom') + ' (' + availableModels.length + ')', value: 'listed' },
+            { label: t('models.source_system') + ' (' + warehouseModels.length + ')', value: 'library' },
+            { label: t('common.all') + ' (' + allLoadedModels.length + ')', value: 'all' },
+          ]}
+        />
+      )}
+      <div className="model-select-tools">
+        <Input
+          prefix={<Search size={15} />}
+          placeholder={t('models.search_name_or_id')}
+          aria-label={t('models.search_name_or_id')}
+          value={modelSearch}
+          onChange={e => setModelSearch(e.target.value)}
+          onPressEnter={e => e.preventDefault()}
+          allowClear
+        />
+        {headerExtra}
+        <span className="model-select-shortcuts">
+          <Button type="text" disabled={nextSelection.length === selectedMids.length} onClick={() => onSelectionChange(nextSelection)}>
+            {t('common.select_all')}
+          </Button>
+          <Button type="text" disabled={!selectedMids.length} onClick={() => onSelectionChange([])}>
+            {t('common.clear')}{selectedMids.length > 0 && ' (' + selectedMids.length + ')'}
+          </Button>
+        </span>
       </div>
-
-      {/* 筛选面板 */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 16, padding: '12px', background: isLightTheme ? 'rgba(0,0,0,0.02)' : 'rgba(255,255,255,0.02)', borderRadius: 6 }}>
-        {renderFilterRow(t('models.provider', '官方服务商'), allProviders, selectedProvider, setSelectedProvider, providerCountBase, 'provider_id')}
-        {allApiProviders.length > 0 &&
-          renderFilterRow(t('models.api_provider', 'API服务商'), allApiProviders, selectedApiProvider, setSelectedApiProvider, apiProviderCountBase, 'api_provider_id')
-        }
-        {renderFilterRow(t('models.type', '类型'), allTypes, selectedType, setSelectedType, typeCountBase, 'type_id')}
-      </div>
-
-      {/* 模型卡片列表 */}
-      <div style={{ maxHeight: pageSize ? undefined : 600, overflowY: pageSize ? undefined : 'auto', paddingRight: 8, marginTop: 12 }}>
-        {filteredModels.length === 0 && warehouseMatchCount > 0 && (
-          <div style={{ padding: '20px 16px', marginBottom: 12, textAlign: 'center', borderRadius: 8, border: '1px dashed rgba(22,119,255,0.4)', background: 'rgba(22,119,255,0.05)' }}>
-            <Text type="secondary" style={{ display: 'block', marginBottom: 8 }}>
-              运营模型中暂无匹配项，但在「模型仓库」中找到 {warehouseMatchCount} 个匹配模型（绑定并保存渠道后自动上架）。
-            </Text>
-            <Button type="primary" size="small" onClick={() => setSourceTab('library')}>
-              切换至模型仓库查看并绑定 ({warehouseMatchCount})
+      {hasFilters && (
+        <ClassificationFilter
+          compact hideEmpty
+          providers={providers} apiProviders={apiProviders} types={types}
+          selectedProvider={selectedProvider} selectedApiProvider={selectedApiProvider} selectedType={selectedType}
+          onProviderChange={setSelectedProvider} onApiProviderChange={setSelectedApiProvider} onTypeChange={setSelectedType}
+        />
+      )}
+      {filteredModels.length === 0 && (
+        warehouseMatchCount > 0 ? (
+          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('models.warehouse_matches', { count: warehouseMatchCount })}>
+            <Button type="primary" onClick={() => {
+              setSourceTab('library');
+              setSelectedProvider(null);
+              setSelectedApiProvider(null);
+              setSelectedType(null);
+            }}>
+              {t('models.source_system')}
             </Button>
-          </div>
-        )}
-        <Row gutter={[12, 12]}>
-          {shownModels.map((m) => {
-            const isModelIdSelected = selectedModelIds.includes(m.model_id);
-            const isCurrentMidSelected = selectedMids.includes(m.mid);
-            const isDisabled = !allowDuplicateModelId && isModelIdSelected && !isCurrentMidSelected;
-            const origId = (m.original_id || '').trim();
-            const gmid = getModelGmid(origId);
-            const groupCount = origId ? (groupCounts.get(origId) || 0) : 0;
-            const showGmid = Boolean(gmid) && (groupCount > 1 || Boolean(normalizeGmidQuery(modelSearch)));
-            const isWarehouse = m.library_kind === 'unlisted' || m.is_listed === 0;
-            return (
-              <Col xs={24} sm={12} lg={12} key={m.mid}>
-                <div
-                  onClick={() => {
-                    if (isDisabled) return;
-                    const next = isCurrentMidSelected
-                      ? selectedMids.filter(id => id !== m.mid)
-                      : [...selectedMids, m.mid];
-                    onSelectionChange(next);
-                  }}
-                  style={{
-                    padding: '8px 12px', borderRadius: 6,
-                    border: isCurrentMidSelected ? '1px solid var(--text)' : (isLightTheme ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'),
-                    background: isCurrentMidSelected ? (isLightTheme ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.08)') : 'transparent',
-                    cursor: isDisabled ? 'not-allowed' : 'pointer',
-                    opacity: isDisabled ? 0.5 : 1,
-                    display: 'flex', alignItems: 'center', gap: 8, transition: 'all 0.2s',
-                  }}
-                >
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ fontWeight: 500, fontSize: 14, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                      {m.name}
-                      {m.remark && <span style={{ fontSize: 12, color: 'var(--text-secondary)', fontWeight: 'normal', marginLeft: 6 }}>({m.remark})</span>}
-                    </div>
-                    <div style={{ fontSize: 12, color: 'var(--text)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{m.model_id}</div>
-                    <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2, display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
-                      <span>MID: {m.mid}</span>
-                      {showGmid && (
-                        <Tag style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '14px', border: 'none', background: isLightTheme ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.1)', color: 'var(--text-secondary)' }}>
-                          GMID: {gmid}
-                        </Tag>
-                      )}
-                      {isWarehouse && (
-                        <Tooltip title="来自模型仓库，勾选并保存渠道后将自动上架至运营模型">
-                          <Tag color="blue" style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '14px' }}>
-                            模型仓库
-                          </Tag>
-                        </Tooltip>
-                      )}
-                      {m.provider_id && <Tag style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '14px', border: 'none', background: isLightTheme ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.08)' }}>{localizeClassificationName(allProviders.find(p => p.id === m.provider_id), i18n.language, t) || m.provider_id}</Tag>}
-                      {m.type_id && <Tag style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '14px', border: 'none', background: isLightTheme ? 'rgba(22,119,255,0.08)' : 'rgba(22,119,255,0.15)', color: '#1677ff' }}>{localizeClassificationName(allTypes.find(tp => tp.id === m.type_id), i18n.language, t) || m.type_id}</Tag>}
-                    </div>
-                  </div>
-                </div>
-              </Col>
-            );
-          })}
-        </Row>
+          </Empty>
+        ) : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('models.no_match_in_picker')} />
+      )}
+      <div className="model-select-list" data-paged={!!pageSize}>
+        {shownModels.map(model => {
+          const selected = allSelected.has(model.mid);
+          const original = (model.original_id || '').trim();
+          const gmid = getModelGmid(original);
+          const showGmid = gmid && ((groupCounts.get(original) ?? 0) > 1 || normalizeGmidQuery(modelSearch));
+          const warehouse = model.library_kind === 'unlisted' || model.is_listed === 0;
+          const provider = allProviders.find(item => item.id === model.provider_id);
+          const type = allTypes.find(item => item.id === model.type_id);
+          return (
+            <button
+              type="button"
+              className="model-select-item"
+              key={model.mid}
+              aria-pressed={selected}
+              disabled={!allowDuplicateModelId && !selected && selectedIds.has(model.model_id)}
+              onClick={() => onSelectionChange(selected
+                ? selectedMids.filter(id => id !== model.mid)
+                : [...selectedMids, model.mid])}
+            >
+              <strong>{model.name || model.model_id}</strong>
+              {model.name && model.model_id !== model.name && <code>{model.model_id}</code>}
+              {model.remark && <span>{model.remark}</span>}
+              <small>
+                <span>MID {model.mid}</span>
+                {showGmid && <span>GMID {gmid}</span>}
+                {provider && <span>{localizeClassificationName(provider, i18n.language, t)}</span>}
+                {type && <span>{localizeClassificationName(type, i18n.language, t)}</span>}
+              </small>
+              {warehouse && <span className="model-select-note">{t('models.warehouse_publish')}</span>}
+              {selected && <Check size={17} aria-hidden="true" />}
+            </button>
+          );
+        })}
       </div>
       {pageSize ? (
         <ListPagination

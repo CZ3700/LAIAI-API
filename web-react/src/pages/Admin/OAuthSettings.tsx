@@ -1,122 +1,73 @@
-import React, { useEffect, useState } from 'react';
-import { Card, Form, Input, Button, message, Typography, Tabs, Space } from 'antd';
-import { CopyOutlined, LinkOutlined } from '@ant-design/icons';
+import { Card, Form, Input, Typography } from 'antd';
+import AdminSectionTabs from './AdminSectionTabs';
 import { useTranslation } from 'react-i18next';
-import request from '../../utils/request';
-import useSettingsStore from '../../store/settings';
-import { copyWithFeedback } from '../../utils/clipboard';
+import RuntimeSettingsForm from './RuntimeSettingsForm';
+import { oauthRedirectUri } from './adminRuntime';
 
-const { Text } = Typography;
+const oidcEndpoints = ['oidc_auth_url', 'oidc_token_url', 'oidc_userinfo_url'];
+const providers = [
+  { key: 'google', label: 'Google' },
+  { key: 'github', label: 'GitHub' },
+  { key: 'discord', label: 'Discord' },
+  { key: 'oidc', label: 'OpenID Connect' },
+].map((provider) => ({
+  ...provider,
+  fields: [
+    provider.key + '_client_id', provider.key + '_client_secret',
+    ...(provider.key === 'oidc' ? [...oidcEndpoints, 'oidc_scope'] : []),
+  ],
+}));
 
-const OAuthSettings: React.FC = () => {
+export default function OAuthSettings() {
   const { t } = useTranslation();
-  const { updateStoreSettings } = useSettingsStore();
-  const [googleForm] = Form.useForm();
-  const [wechatForm] = Form.useForm();
-  const [loading, setLoading] = useState(false);
-  const [siteUrl, setSiteUrl] = useState('');
-
-  useEffect(() => {
-    (async () => {
-      try {
-        const res = await (request.get('/settings/full') as any);
-        if (res.google_oauth) googleForm.setFieldsValue(res.google_oauth);
-        if (res.wechat_oauth) wechatForm.setFieldsValue(res.wechat_oauth);
-        setSiteUrl(window.location.origin);
-      } catch { /* ignore */ }
-    })();
-  }, []);
-
-  const handleSaveGoogle = async () => {
-    setLoading(true);
-    try {
-      const values = await googleForm.validateFields();
-      const res = await (request.post('/settings', { google_oauth: values }) as any);
-      message.success(t('settings.save_success'));
-      updateStoreSettings(res);
-    } catch { /* ignore */ }
-    finally { setLoading(false); }
-  };
-
-  const handleSaveWechat = async () => {
-    setLoading(true);
-    try {
-      const values = await wechatForm.validateFields();
-      const res = await (request.post('/settings', { wechat_oauth: values }) as any);
-      message.success(t('settings.save_success'));
-      updateStoreSettings(res);
-    } catch { /* ignore */ }
-    finally { setLoading(false); }
-  };
-
-  const copyToClipboard = async (text: string) => {
-    await copyWithFeedback(text, '已复制到剪贴板', '复制失败');
-  };
-
-  const googleCallbackUrl = `${siteUrl}/api/v1/auth/oauth/google/callback`;
-  const wechatCallbackDomain = siteUrl.replace(/^https?:\/\//, '');
-
-  const googleTab = (
-    <Form form={googleForm} layout="vertical" autoComplete="off" style={{ maxWidth: 600 }}>
-      <Form.Item label={t('settings.google_client_id')} name="client_id" rules={[{ required: true }]}>
-        <Input placeholder="xxxx.apps.googleusercontent.com" />
-      </Form.Item>
-      <Form.Item label={t('settings.google_client_secret')} name="client_secret" rules={[{ required: true }]}>
-        <Input.Password placeholder="请输入 Client Secret" />
-      </Form.Item>
-      <Form.Item label={t('settings.callback_url')}>
-        <Space.Compact style={{ display: 'flex' }}>
-          <Input value={googleCallbackUrl} readOnly />
-          <Button icon={<CopyOutlined />} onClick={() => copyToClipboard(googleCallbackUrl)}>{t('settings.copy_callback_url')}</Button>
-        </Space.Compact>
-        <Text type="secondary" style={{ display: 'block', marginTop: 4 }}>请将此地址添加到 Google Cloud Console 的「已授权的重定向 URI」中</Text>
-      </Form.Item>
-      <Space>
-        <Button type="primary" onClick={handleSaveGoogle} loading={loading}>{t('common.save')}</Button>
-        <Button type="link" icon={<LinkOutlined />} href="https://console.cloud.google.com/apis/credentials" target="_blank">
-          {t('settings.doc_link')}
-        </Button>
-      </Space>
-    </Form>
-  );
-
-  const wechatTab = (
-    <Form form={wechatForm} layout="vertical" autoComplete="off" style={{ maxWidth: 600 }}>
-      <Form.Item label={t('settings.wechat_app_id')} name="app_id" rules={[{ required: true }]}>
-        <Input placeholder="wxxxxxxxxxxx" />
-      </Form.Item>
-      <Form.Item label={t('settings.wechat_app_secret')} name="app_secret" rules={[{ required: true }]}>
-        <Input.Password placeholder="请输入网站应用密钥" />
-      </Form.Item>
-      <Form.Item
-        label={t('settings.wechat_callback_domain_config', '授权回调域名')}
-        name="callback_domain"
-        extra={
-          <Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 4 }}>
-            当前访问域名：<Text copyable={{ text: wechatCallbackDomain }}>{wechatCallbackDomain}</Text>
-            （<a onClick={() => wechatForm.setFieldValue('callback_domain', wechatCallbackDomain)}>填入</a>）。留空默认跟随当前访问域名；多域名站点请填微信开放平台绑定的老域名。
-          </Text>
-        }
-      >
-        <Input placeholder={wechatCallbackDomain} allowClear />
-      </Form.Item>
-      <Space>
-        <Button type="primary" onClick={handleSaveWechat} loading={loading}>{t('common.save')}</Button>
-        <Button type="link" icon={<LinkOutlined />} href="https://developers.weixin.qq.com/doc/oplatform/Website_App/WeChat_Login/Wechat_Login.html" target="_blank">
-          {t('settings.doc_link')}
-        </Button>
-      </Space>
-    </Form>
-  );
+  const labels = [t('ui_admin.runtime_authorize'), t('ui_admin.runtime_token'), t('ui_admin.runtime_userinfo')];
 
   return (
-    <Card bordered={false} title={t('settings.oauth_title')} style={{ borderRadius: 12 }}>
-      <Tabs items={[
-        { key: 'google', label: t('settings.google_oauth_tab'), children: googleTab },
-        { key: 'wechat', label: t('settings.wechat_oauth_tab'), children: wechatTab },
-      ]} />
+    <Card className="admin-localized" variant="borderless" title={t('settings.oauth_title')}>
+      <AdminSectionTabs label={t('settings.oauth_title')} items={providers.map(({ key, label, fields }) => {
+        const [clientId, clientSecret] = fields;
+        const callback = oauthRedirectUri(window.location.host, key);
+        return {
+          key,
+          label,
+          children: (
+            <RuntimeSettingsForm fields={fields}>
+              {(configured) => (
+                <>
+                  <Form.Item name={clientId} label={t('ui_admin.runtime_client_id')}
+                    extra={t('ui_admin.runtime_disable')}>
+                    <Input autoComplete="off" allowClear />
+                  </Form.Item>
+                  <Form.Item name={clientSecret} label={t('ui_admin.runtime_client_secret')} dependencies={[clientId]}
+                    rules={[({ getFieldValue }) => ({
+                      required: Boolean(getFieldValue(clientId)?.trim()) && !configured.has(clientSecret),
+                      whitespace: true,
+                    })]}>
+                    <Input.Password autoComplete="new-password"
+                      placeholder={configured.has(clientSecret) ? t('ui_admin.runtime_configured') : ''} />
+                  </Form.Item>
+                  {key === 'oidc' && (
+                    <>
+                      {oidcEndpoints.map((endpoint, index) => (
+                        <Form.Item key={endpoint} name={endpoint} label={labels[index]} dependencies={[clientId]}
+                          rules={[({ getFieldValue }) => ({ required: Boolean(getFieldValue(clientId)?.trim()), type: 'url' })]}>
+                          <Input type="url" />
+                        </Form.Item>
+                      ))}
+                      <Form.Item name="oidc_scope" label={t('ui_admin.runtime_scope')}>
+                        <Input placeholder="openid email" />
+                      </Form.Item>
+                    </>
+                  )}
+                  <Form.Item label={t('settings.callback_url')}>
+                    <Typography.Text copyable style={{ overflowWrap: 'anywhere' }}>{callback}</Typography.Text>
+                  </Form.Item>
+                </>
+              )}
+            </RuntimeSettingsForm>
+          ),
+        };
+      })} />
     </Card>
   );
-};
-
-export default OAuthSettings;
+}

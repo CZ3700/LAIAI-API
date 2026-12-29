@@ -1,0 +1,82 @@
+.provider-rail {
+  --min-pitch: 98px;
+  --fade: min(36px, 10%);
+  flex: 1;
+  min-width: 0;
+  overflow: clip;
+  touch-action: pan-y pinch-zoom;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.provider-rail[data-scroll=true]:not(:focus-within) {
+  mask-image: linear-gradient(90deg, transparent, #000 var(--fade), #000 calc(100% - var(--fade)), transparent);
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 var(--fade), #000 calc(100% - var(--fade)), transparent);
+}
+.provider-track {
+  --pitch: clamp(var(--min-pitch), 100% / max(1, var(--providers)), 200px);
+  display: flex;
+  align-items: center;
+  min-height: 56px;
+}
+.provider-track[data-scroll=false] { justify-content: center; }
+.provider-track[data-scroll=true] {
+  animation: provider-slide linear infinite;
+}
+@keyframes provider-slide {
+  to { transform: translateX(calc(-1 * var(--providers) * var(--pitch))); }
+}
+.provider-rail:is([data-paused=true], :active, :focus-within) .provider-track {
+  animation-play-state: paused;
+}
+@media (hover:hover) {
+  .provider-rail:hover .provider-track { animation-play-state: paused; }
+}
+.provider-track a {
+  display: flex;
+  width: var(--pitch);
+  min-height: 44px;
+  flex: none;
+  justify-content: center;
+  align-items: center;
+}
+.provider-track a > * { pointer-events: none; }
+.provider-track a:only-child {
+  width: auto;
+  gap: 10px;
+  min-width: 0;
+  max-width: calc(100% - 24px);
+}
+.provider-track a:only-child > :first-child { flex: none; }
+.provider-track a:only-child span {
+  color: var(--ui-ink);
+  font: 550 16px/1.4 var(--sans);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-underline-offset: .22em;
+}
+.provider-track a:only-child:is(:hover,:focus-visible) span { text-decoration: underline; }
+[data-theme=dark] .provider-track img:not(.catalog-silhouette, [src^="/assets/icons/lobe/kimi-dark.svg"]) {
+  background: #f3f1e8;
+  border-radius: 5px;
+}
+/* Only these monochrome files render as solid black when loaded through img. */
+[data-theme=dark] .provider-track img:is(
+  [src="/assets/icons/lobe/anthropic.svg"],
+  [src="/assets/icons/lobe/moonshot.svg"],
+  [src="/assets/icons/lobe/xai.svg"]
+) {
+  filter: invert(1);
+  background: transparent;
+}
+.provider-rail:active .provider-track[data-scroll=true] a { cursor: grabbing; }
+@media (max-width: 760px) {
+  .provider-rail { --min-pitch: 68px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .provider-track a { transition: transform .3s var(--ed-ease); }
+  .provider-track a:not(:only-child):is(:hover,:focus-visible) { transform: translateY(-2px) scale(1.05); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .provider-rail .provider-track { animation-play-state: paused; }
+}

@@ -8,7 +8,7 @@ const MessageNotification: React.FC = () => {
   const { t } = useTranslation();
 
   return (
-    <Card bordered={false} title="消息通知" style={{ borderRadius: 12 }}>
+    <Card variant="borderless" title={t('menu.message_notification')} style={{ borderRadius: 12 }}>
       <Tabs
         defaultActiveKey="email"
         items={[

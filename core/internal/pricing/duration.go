@@ -537,17 +537,8 @@ func computeDurationCost(
 		}
 		if tr, ok := lookupPriceTable(ext, modeKey); ok {
 			rate = tr
-		} else if len(pt) > 0 {
-			bestRate := decimal.Zero
-			for k := range pt {
-				if d, ok := lookupPriceTable(ext, k); ok && d.GreaterThan(bestRate) {
-					bestRate = d
-					modeKey = k
-				}
-			}
-			if bestRate.IsPositive() {
-				rate = bestRate
-			}
+		} else if key, best, ok := maxEnabledPrice(pt, disabledPriceKeys(ext), ""); ok {
+			modeKey, rate = key, best
 		}
 		unitLabel := "秒"
 		durInUnit := dur

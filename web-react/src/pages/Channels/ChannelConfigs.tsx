@@ -1,3 +1,5 @@
+import { localizeClassificationName } from '../../utils/language';
+import { preferences } from '../../utils/preferences';
 import React, { useEffect, useState, useMemo } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { Table, Button, Space, Tag, Modal, Form, Input, InputNumber, Switch, Segmented, message, Popconfirm, Card, Typography, AutoComplete, Grid, Tooltip, Progress, Select, Divider, TimePicker, Popover, Checkbox } from 'antd';
@@ -6,6 +8,9 @@ import { listPagination, useListPager } from '../../components/ListPagination';
 import { TableStickyHorizontalScroll } from '../../components/TableStickyHorizontalScroll';
 import { PlusOutlined, EditOutlined, DeleteOutlined, SyncOutlined, ClearOutlined, StopOutlined, PlayCircleOutlined, SettingOutlined, CheckSquareOutlined, CheckCircleOutlined, CopyOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
+import { activateWithKeyboard, localizedQuotaError, matchesProviderName, quotaOrder, useLocalizedErrors } from './channelLabels';
+import './channelControls.css';
 import dayjs from 'dayjs';
 import request from '../../utils/request';
 import { formatApiDateTime, timedisplayOffsetSuffix } from '../../utils/timedisplay';
@@ -31,26 +36,6 @@ import {
 
 const { Title, Text } = Typography;
 const { useBreakpoint } = Grid;
-
-const UPSTREAM_SYSTEM_OPTIONS = [
-  { value: '兼容', label: '兼容' },
-  { value: '官方', label: '官方' },
-  { value: 'newapi', label: 'newapi' },
-  { value: 'Tkeapi', label: 'Tkeapi' },
-  { value: '火山引擎', label: '火山引擎' },
-  { value: '阿里云', label: '阿里云' },
-];
-
-const UPSTREAM_CURRENCY_OPTIONS = [
-  { value: 'CNY', label: 'CNY (人民币 ¥ / RMB)' },
-  { value: 'USD', label: 'USD (美元 $)' },
-  { value: '', label: '同本站 / 无需换算' },
-];
-
-const SITE_CURRENCY_OPTIONS = [
-  { value: 'USD', label: 'USD (美元 $)' },
-  { value: 'CNY', label: 'CNY (人民币 ¥ / RMB)' },
-];
 
 type UpstreamGroupOption = { name: string; ratio: number; label: string };
 
@@ -110,6 +95,7 @@ function isVolcengineBaseUrl(url?: string): boolean {
 
 /** 紧凑展示在「日额度」标签后：01:00 (UTC+8) · 冷30分 */
 function formatDailyResetInline(
+  t: TFunction,
   hour: number,
   minute: number,
   cooldown: number,
@@ -119,11 +105,31 @@ function formatDailyResetInline(
   const mm = String(Math.min(59, Math.max(0, minute))).padStart(2, '0');
   const cool = Math.max(0, cooldown);
   const timeText = `${hh}:${mm}${tzSuffix}`;
-  return cool > 0 ? `${timeText} · 冷${cool}分` : timeText;
+  return cool > 0 ? t('ui_channels.cooldown_inline', { time: timeText, minutes: cool }) : timeText;
 }
 
 const ChannelConfigs: React.FC = () => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const upstreamSystemOptions = useMemo(() => [
+    { value: '兼容', label: t('ui_channels.compatible') },
+    { value: '官方', label: t('ui_channels.official') },
+    { value: 'newapi', label: 'newapi' },
+    { value: 'Tkeapi', label: 'Tkeapi' },
+    { value: '火山引擎', label: t('models.sys_names.volcengine') },
+    { value: '阿里云', label: t('models.sys_names.aliyun') },
+  ], [t]);
+
+  const upstreamCurrencyOptions = [
+    { value: 'CNY', label: t('ui_channels.cny') },
+    { value: 'USD', label: t('ui_channels.usd') },
+    { value: '', label: t('ui_channels.same_currency') },
+  ];
+
+  const siteCurrencyOptions = [
+    { value: 'USD', label: t('ui_channels.usd') },
+    { value: 'CNY', label: t('ui_channels.cny') },
+  ];
+  const systemName = (value: string) => upstreamSystemOptions.find(option => option.value === value)?.label || value;
   const navigate = useNavigate();
   const { systemKey: routeSystemKey } = useParams<{ systemKey?: string }>();
   const activeDetailSystem = useMemo(
@@ -135,7 +141,7 @@ const ChannelConfigs: React.FC = () => {
   const isLight = themeMode === 'light';
   const { settings } = useSettingsStore();
   const quotaTz = settings?.site?.default_timezone || 'Asia/Shanghai';
-  const adminPath = localStorage.getItem('laiai_admin_path') || 'admin';
+  const adminPath = preferences.getItem('laiai_admin_path') || 'admin';
   const [configs, setConfigs] = useState<ChannelConfig[]>([]);
   const [categories, setCategories] = useState<ChannelCategory[]>([]);
   const [providers, setProviders] = useState<ChannelCategory[]>([]);
@@ -169,6 +175,7 @@ const ChannelConfigs: React.FC = () => {
   const [quotaSortMetric, setQuotaSortMetric] = useState<QuotaSortMetric>('rate');
   const [quotaSortOrder, setQuotaSortOrder] = useState<'ascend' | 'descend' | null>(null);
   const [form] = Form.useForm();
+  useLocalizedErrors(form, t, isModalVisible);
   const baseUrlWatch = Form.useWatch('base_url', form);
   const upstreamSystem = Form.useWatch('upstream_system', form);
   const upstreamGroup = Form.useWatch('upstream_group', form);
@@ -206,7 +213,7 @@ const ChannelConfigs: React.FC = () => {
           setModalVolcBalance(resp.available_balance!);
         }
         if (!silent) {
-          message.success(`火山引擎账户可用余额: ¥${Number(resp.available_balance).toFixed(2)}`);
+          message.success(t('ui_channels.volc_balance', { balance: Number(resp.available_balance).toFixed(2) }));
         }
       }
     } catch (e) {
@@ -220,11 +227,11 @@ const ChannelConfigs: React.FC = () => {
     const ak = String(form.getFieldValue('volc_ak') || '').trim();
     const sk = String(form.getFieldValue('volc_sk') || '').trim();
     if (!ak && !editingConfig?.volc_ak) {
-      message.warning('请先填写火山引擎 Access Key ID');
+      message.warning(t('ui_channels.enter_ak'));
       return;
     }
     if (!sk && !editingConfig?.has_volc_credentials) {
-      message.warning('请先填写火山引擎 Secret Access Key');
+      message.warning(t('ui_channels.enter_sk'));
       return;
     }
     setModalVolcLoading(true);
@@ -248,7 +255,7 @@ const ChannelConfigs: React.FC = () => {
             upstream_balance_updated_at: nowStr,
           } : c));
         }
-        message.success(`已获取火山引擎账户余额: ¥${Number(resp.available_balance).toFixed(2)}`);
+        message.success(t('ui_channels.volc_balance', { balance: Number(resp.available_balance).toFixed(2) }));
       }
     } catch (e) {
       console.error(e);
@@ -295,7 +302,7 @@ const ChannelConfigs: React.FC = () => {
           form.setFieldsValue({ rate: resp.rate });
         }
       }
-      message.success(`已同步分组倍率，当前渠道倍率: ${resp.rate}x`);
+      message.success(t('ui_channels.rate_synced', { rate: resp.rate }));
       await fetchSyncLogs(record.id);
     } catch (e) {
       console.error(e);
@@ -310,11 +317,11 @@ const ChannelConfigs: React.FC = () => {
     const isSyncing = Boolean(syncTriggerLoadingMap[record.id]);
     const isLoading = Boolean(syncLogsLoadingMap[record.id]);
     return (
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, fontSize: 12, fontWeight: 600, paddingBottom: 4 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', maxWidth: 'calc(100vw - 56px)', gap: 8, fontSize: 12, fontWeight: 600, paddingBottom: 4 }}>
         <Space size={6} wrap>
-          <span>同步分组倍率历史记录</span>
+          <span>{t('ui_channels.sync_history_group')}</span>
           <Tag color="cyan" style={{ margin: 0, padding: '0 5px', fontSize: 10, lineHeight: '15px', height: 17, borderRadius: 3 }}>
-            {interval > 0 ? `每 ${interval} 分钟` : '手动同步'}
+            {interval > 0 ? t('ui_channels.every_minutes', { minutes: interval }) : t('ui_channels.manual_sync')}
           </Tag>
         </Space>
         <Space size={4}>
@@ -329,7 +336,7 @@ const ChannelConfigs: React.FC = () => {
             }}
             style={{ padding: '0 4px', fontSize: 11, height: 20 }}
           >
-            立即同步
+            {t('ui_channels.sync_now')}
           </Button>
           <Button
             type="link"
@@ -341,7 +348,7 @@ const ChannelConfigs: React.FC = () => {
             }}
             style={{ padding: '0 4px', fontSize: 11, height: 20 }}
           >
-            刷新
+            {t('common.refresh')}
           </Button>
         </Space>
       </div>
@@ -353,22 +360,22 @@ const ChannelConfigs: React.FC = () => {
     const isLoading = Boolean(syncLogsLoadingMap[record.id]);
     if (isLoading && logs.length === 0) {
       return (
-        <div style={{ padding: '16px 12px', textAlign: 'center', minWidth: 320 }}>
-          <Text type="secondary" style={{ fontSize: 12 }}>加载同步记录中...</Text>
+        <div style={{ padding: '16px 12px', textAlign: 'center', width: 'min(320px, calc(100vw - 56px))' }}>
+          <Text type="secondary" style={{ fontSize: 12 }}>{t('ui_channels.loading_sync')}</Text>
         </div>
       );
     }
     if (logs.length === 0) {
       return (
-        <div style={{ padding: '14px 12px', textAlign: 'center', minWidth: 320 }}>
+        <div style={{ padding: '14px 12px', textAlign: 'center', width: 'min(320px, calc(100vw - 56px))' }}>
           <Text type="secondary" style={{ fontSize: 12 }}>
-            暂无同步历史记录（将按同步间隔自动记录或点击右上角「立即同步」）
+            {t('ui_channels.sync_history_empty')}
           </Text>
         </div>
       );
     }
     return (
-      <div style={{ maxHeight, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, minWidth: 340, maxWidth: 480 }}>
+      <div style={{ maxHeight, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, width: 'min(480px, calc(100vw - 56px))' }}>
         {logs.map((log) => {
           const isSuccess = log.status === 1;
           const upCurr = (log.upstream_currency || '').trim();
@@ -398,15 +405,15 @@ const ChannelConfigs: React.FC = () => {
                     color={isSuccess ? 'success' : 'error'}
                     style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '14px', height: 16, borderRadius: 3 }}
                   >
-                    {isSuccess ? '成功' : '失败'}
+                    {isSuccess ? t('common.success') : t('logs.fail')}
                   </Tag>
                   <Tag
                     color={log.trigger_type === 'manual' ? 'purple' : 'cyan'}
                     style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '14px', height: 16, borderRadius: 3 }}
                   >
                     {log.trigger_type === 'manual'
-                      ? '手动同步'
-                      : (log.sync_interval_minutes > 0 ? `定时(${log.sync_interval_minutes}分)` : '自动同步')}
+                      ? t('ui_channels.manual_sync')
+                      : (log.sync_interval_minutes > 0 ? t('ui_channels.timed_sync', { minutes: log.sync_interval_minutes }) : t('ui_channels.auto_sync'))}
                   </Tag>
                   <Tag style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '14px', height: 16, borderRadius: 3 }}>
                     {log.upstream_group || record.upstream_group || '-'}
@@ -414,7 +421,7 @@ const ChannelConfigs: React.FC = () => {
                   </Tag>
                   {hasConv && (
                     <Tag color="geekblue" style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '14px', height: 16, borderRadius: 3 }}>
-                      {upCurr}→{stCurr} ({log.currency_rate})
+                      {t('ui_channels.from_to', { from: upCurr, to: stCurr })} ({log.currency_rate})
                     </Tag>
                   )}
                   {log.rate_add > 0 && (
@@ -430,19 +437,19 @@ const ChannelConfigs: React.FC = () => {
               {isSuccess ? (
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11 }}>
                   <span style={{ color: isLight ? '#595959' : 'rgba(255,255,255,0.65)' }}>
-                    上游分组倍率 <strong>{log.upstream_ratio}x</strong>
-                    {rateChanged ? ` · 原渠道倍率 ${log.previous_rate}x` : ' · 倍率保持一致'}
+                    {t('ui_channels.upstream_group_rate')} <strong>{log.upstream_ratio}x</strong>
+                    {rateChanged ? t('ui_channels.previous_rate', { rate: log.previous_rate }) : t('ui_channels.rate_unchanged')}
                   </span>
                   <Tag
                     color={rateChanged ? 'blue' : 'default'}
                     style={{ margin: 0, padding: '0 5px', fontSize: 10, lineHeight: '15px', height: 17, borderRadius: 3, fontWeight: 600 }}
                   >
-                    {rateChanged ? `${log.previous_rate}x → ${log.applied_rate}x` : `渠道倍率 ${log.applied_rate}x`}
+                    {rateChanged ? t('ui_channels.from_to', { from: log.previous_rate + 'x', to: log.applied_rate + 'x' }) : t('ui_channels.channel_factor', { rate: log.applied_rate })}
                   </Tag>
                 </div>
               ) : (
                 <div style={{ fontSize: 11, color: '#ff4d4f', wordBreak: 'break-all' }}>
-                  {log.error_message || '同步失败'}
+                  {log.error_message || t('ui_channels.sync_failed')}
                 </div>
               )}
             </div>
@@ -462,24 +469,25 @@ const ChannelConfigs: React.FC = () => {
     if (!group && isVolc) {
       const balNum = hasVolcBalance ? Number(record.upstream_balance) : null;
       const tip = [
-        `上游 ${system || '火山引擎'}`,
-        balNum !== null ? `账户可用余额: ¥${balNum.toFixed(2)}` : (record.has_volc_credentials ? '已配置火山引擎 AK/SK' : null),
-        record.upstream_balance_updated_at ? `上次查询: ${formatApiDateTime(record.upstream_balance_updated_at)}` : null,
+        t('ui_channels.upstream_value', { system: systemName(system || '火山引擎') }),
+        balNum !== null ? t('ui_channels.balance_value', { balance: balNum.toFixed(2) }) : (record.has_volc_credentials ? t('ui_channels.volc_configured') : null),
+        record.upstream_balance_updated_at ? t('ui_channels.last_check', { time: formatApiDateTime(record.upstream_balance_updated_at) }) : null,
       ].filter(Boolean).join('\n');
       return (
         <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 1, minWidth: 0 }}>
           <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tip}</span>}>
-            <Tag color="volcano" style={tagStyle}>{system || '火山引擎'}</Tag>
+            <Tag color="volcano" style={tagStyle}>{systemName(system || '火山引擎')}</Tag>
           </Tooltip>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
             {balNum !== null && (
               <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tip}</span>}>
                 <Tag color={balNum > 0 ? 'green' : 'error'} style={tagStyle}>
-                  余额 ¥{balNum.toFixed(2)}
+                  {t('ui_channels.balance_yuan')}{balNum.toFixed(2)}
                 </Tag>
               </Tooltip>
             )}
             <Tag
+              role="button" tabIndex={0} onKeyDown={activateWithKeyboard} aria-label={t('ui_channels.details') + ' · ' + record.name}
               color="processing"
               style={{ ...tagStyle, cursor: 'pointer' }}
               onClick={(e) => {
@@ -487,7 +495,7 @@ const ChannelConfigs: React.FC = () => {
                 navigate(`/${adminPath}/channel-configs/system/${encodeURIComponent(system || '火山引擎')}`);
               }}
             >
-              详细
+              {t('ui_channels.details')}
             </Tag>
           </div>
         </div>
@@ -504,25 +512,25 @@ const ChannelConfigs: React.FC = () => {
     const currRate = Number(record.upstream_currency_rate) > 0 ? Number(record.upstream_currency_rate) : 7.2;
 
     const tip = [
-      `上游 ${system}`,
-      `分组 ${group}（渠道倍率 ${rate}x）`,
-      hasConversion ? `货币换算: ${upCurr} → ${stCurr} (汇率 ${currRate})` : null,
-      interval > 0 ? `每 ${interval} 分钟同步` : '不自动同步',
-      add > 0 ? `同步增量 +${add}` : null,
-      record.upstream_synced_at ? `上次同步 ${formatApiDateTime(record.upstream_synced_at)}` : null,
+      t('ui_channels.upstream_value', { system: systemName(system) }),
+      t('ui_channels.group_and_rate', { group, rate }),
+      hasConversion ? t('ui_channels.conversion', { from: upCurr, to: stCurr, rate: currRate }) : null,
+      interval > 0 ? t('ui_channels.sync_every', { minutes: interval }) : t('ui_channels.auto_sync_off'),
+      add > 0 ? t('ui_channels.sync_increment', { amount: add }) : null,
+      record.upstream_synced_at ? t('ui_channels.last_sync_time', { time: formatApiDateTime(record.upstream_synced_at) }) : null,
     ].filter(Boolean).join('\n');
     return (
       <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 1, minWidth: 0 }}>
         <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tip}</span>}>
-          <Tag color="blue" style={tagStyle}>{system}</Tag>
+          <Tag color="blue" style={tagStyle}>{systemName(system)}</Tag>
         </Tooltip>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
           <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tip}</span>}>
             <span style={{ display: 'inline-flex', flexWrap: 'wrap', gap: 4 }}>
               <Tag style={tagStyle}>{group} {rate}x</Tag>
-              {hasConversion ? <Tag color="geekblue" style={tagStyle}>{upCurr}→{stCurr}</Tag> : null}
+              {hasConversion ? <Tag color="geekblue" style={tagStyle}>{t('ui_channels.from_to', { from: upCurr, to: stCurr })}</Tag> : null}
               {add > 0 ? <Tag color="orange" style={tagStyle}>+{add}</Tag> : null}
-              {interval > 0 ? <Tag color="cyan" style={tagStyle}>每{interval}分</Tag> : null}
+              {interval > 0 ? <Tag color="cyan" style={tagStyle}>{t('ui_channels.every_minutes', { minutes: interval })}</Tag> : null}
             </span>
           </Tooltip>
           <Popover
@@ -537,11 +545,12 @@ const ChannelConfigs: React.FC = () => {
             content={renderSyncLogsList(record)}
           >
             <Tag
+              role="button" tabIndex={0} onKeyDown={activateWithKeyboard}
               color="processing"
               style={{ ...tagStyle, cursor: 'pointer' }}
               onClick={(e) => e.stopPropagation()}
             >
-              详细
+              {t('ui_channels.details')}
             </Tag>
           </Popover>
         </div>
@@ -642,7 +651,7 @@ const ChannelConfigs: React.FC = () => {
   }, [allProviders, providerFilter]);
 
   const allUpstreamSystems = useMemo(() => {
-    const seen = new Set(UPSTREAM_SYSTEM_OPTIONS.map(o => o.value));
+    const seen = new Set(upstreamSystemOptions.map(o => o.value));
     const extra: { value: string; label: string }[] = [];
     configs.forEach(c => {
       const sys = (c.upstream_system || '').trim();
@@ -651,8 +660,8 @@ const ChannelConfigs: React.FC = () => {
         extra.push({ value: sys, label: sys });
       }
     });
-    return [...UPSTREAM_SYSTEM_OPTIONS, ...extra];
-  }, [configs]);
+    return [...upstreamSystemOptions, ...extra];
+  }, [configs, upstreamSystemOptions]);
 
   useEffect(() => {
     if (
@@ -683,11 +692,11 @@ const ChannelConfigs: React.FC = () => {
       })),
       {
         key: '__unclassified__',
-        label: '未分类',
+        label: t('common.unclassified'),
         count: configs.filter(ch => !resolveConfigUpstreamSystem(ch)).length,
       },
     ],
-    [allUpstreamSystems, configs],
+    [allUpstreamSystems, configs, t],
   );
 
   const detailSystemConfigs = useMemo(() => {
@@ -757,14 +766,14 @@ const ChannelConfigs: React.FC = () => {
     const upstreamUserId = String(cfg?.upstream_user_id ?? form.getFieldValue('upstream_user_id') ?? '').trim();
     const upstreamAccessToken = String(cfg?.upstream_access_token ?? form.getFieldValue('upstream_access_token') ?? '');
     if (!baseUrl) {
-      if (!silent) message.warning('请先填写端点基础地址');
+      if (!silent) message.warning(t('ui_channels.enter_endpoint'));
       return;
     }
     const cleanToken = upstreamAccessToken && !upstreamAccessToken.startsWith('••••') && !upstreamAccessToken.startsWith('****')
       ? upstreamAccessToken.trim()
       : '';
     if ((cleanToken && !upstreamUserId) || (!cleanToken && upstreamUserId)) {
-      if (!silent) message.warning('使用系统访问令牌拉取私有分组时，请同时填写 NewAPI 用户 ID 和系统访问令牌');
+      if (!silent) message.warning(t('ui_channels.private_group_credentials'));
       return;
     }
     setFetchingGroups(true);
@@ -791,9 +800,9 @@ const ChannelConfigs: React.FC = () => {
       }
       if (!silent) {
         if (list.length === 0) {
-          message.info('上游未返回分组倍率');
+          message.info(t('ui_channels.no_rates'));
         } else {
-          message.success(`已拉取 ${list.length} 个分组`);
+          message.success(t('ui_channels.groups_fetched', { total: list.length }));
         }
       }
     } catch (e) {
@@ -911,20 +920,20 @@ const ChannelConfigs: React.FC = () => {
 
   const openCopyModal = (record: ChannelConfig) => {
     setCopyTarget(record);
-    setCopyName(record.name ? `${record.name} 副本` : '副本');
+    setCopyName(record.name ? t('ui_channels.copy_name', { name: record.name }) : t('models.forward_suffix'));
   };
 
   const handleCopy = async () => {
     if (!copyTarget || copying) return;
     const trimmedName = copyName.trim();
     if (!trimmedName) {
-      message.warning('请输入新的配置名称');
+      message.warning(t('ui_channels.new_config_name'));
       return;
     }
     setCopying(true);
     try {
       await request.post(`/channel-configs/${copyTarget.id}/copy`, { name: trimmedName });
-      message.success('复制成功');
+      message.success(t('common.copy_success'));
       setCopyTarget(null);
       fetchConfigs();
     } catch (e) {
@@ -939,7 +948,7 @@ const ChannelConfigs: React.FC = () => {
       const newStatus = (record.status ?? 1) === 1 ? 0 : 1;
       await request.put(`/channel-configs/${record.id}`, { status: newStatus });
       setConfigs(prev => prev.map(c => c.id === record.id ? { ...c, status: newStatus } : c));
-      message.success(newStatus === 1 ? '已启用上游渠道' : '已禁用上游渠道');
+      message.success(newStatus === 1 ? t('ui_channels.upstream_enabled') : t('ui_channels.upstream_disabled'));
     } catch (e) {
       console.error(e);
     }
@@ -984,7 +993,7 @@ const ChannelConfigs: React.FC = () => {
       await Promise.all(targets.map(c => request.put(`/channel-configs/${c.id}`, { status })));
       const done = new Set(targets.map(c => c.id));
       setConfigs(prev => prev.map(c => done.has(c.id) ? { ...c, status } : c));
-      message.success(status === 1 ? `已激活 ${targets.length} 个上游渠道` : `已禁用 ${targets.length} 个上游渠道`);
+      message.success(status === 1 ? t('ui_channels.upstreams_enabled', { total: targets.length }) : t('ui_channels.upstreams_disabled', { total: targets.length }));
     } catch (e) {
       console.error(e);
       fetchConfigs();
@@ -1003,8 +1012,8 @@ const ChannelConfigs: React.FC = () => {
       await Promise.all(targets.map(c => request.put(`/channel-configs/${c.id}`, { category_id: categoryId, category_ids })));
       const done = new Set(targets.map(c => c.id));
       setConfigs(prev => prev.map(c => done.has(c.id) ? { ...c, category_id: categoryId, category_ids } : c));
-      const name = categoryId == null ? '未分类' : (categories.find(c => c.id === categoryId)?.name || '所选分类');
-      message.success(`已将 ${targets.length} 个上游渠道改为「${name}」`);
+      const name = categoryId == null ? t('common.unclassified') : (categories.find(c => c.id === categoryId)?.name || t('ui_channels.selected_category'));
+      message.success(t('ui_channels.moved_upstreams', { total: targets.length, category: name }));
     } catch (e) {
       console.error(e);
       fetchConfigs();
@@ -1019,7 +1028,7 @@ const ChannelConfigs: React.FC = () => {
     setBatchLoading(true);
     try {
       await Promise.all(ids.map(id => request.delete(`/channel-configs/${id}`)));
-      message.success(`已删除 ${ids.length} 个上游渠道`);
+      message.success(t('ui_channels.upstreams_deleted', { total: ids.length }));
       setSelectedRowKeys([]);
       setConfigs(prev => prev.filter(c => !ids.includes(c.id)));
     } catch (e) {
@@ -1109,7 +1118,7 @@ const ChannelConfigs: React.FC = () => {
       if (enableQuota) {
         const hierarchyErr = validateQuotaHierarchy(payload);
         if (hierarchyErr) {
-          message.error(hierarchyErr);
+          message.error(localizedQuotaError(t, hierarchyErr));
           setSubmitting(false);
           return;
         }
@@ -1166,12 +1175,12 @@ const ChannelConfigs: React.FC = () => {
     setQuotaSortOrder(metric === 'remain' || metric === 'limit' ? 'ascend' : 'descend');
   };
 
-  const quotaMetricLabel = QUOTA_SORT_METRICS.find((m) => m.key === quotaSortMetric)!.label;
+  const quotaMetricLabel = t('ui_channels.sort_' + quotaSortMetric);
   const quotaSortMark = (period: QuotaSortPeriod) =>
     quotaSortOrder && quotaSortPeriod === period ? (quotaSortOrder === 'ascend' ? '↑' : '↓') : '';
 
   const renderQuotaCell = (record: ChannelConfig) => {
-    const items = quotaPeriodItems(record, quotaTz);
+    const items = quotaPeriodItems(record, quotaTz).map(item => ({ ...item, label: t('ui_channels.period_' + item.key) }));
     const fmt = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(6));
     const hasAnyConfigured = items.some((item) => item.limit >= 0);
 
@@ -1180,11 +1189,11 @@ const ChannelConfigs: React.FC = () => {
     const ringStroke = 5;
 
     const slotStyle: React.CSSProperties = {
-      width: slotWidth,
+      width: hasAnyConfigured ? slotWidth : 'auto',
       display: 'flex',
-      flexDirection: 'column',
+      flexDirection: hasAnyConfigured ? 'column' : 'row',
       alignItems: 'center',
-      gap: 1,
+      gap: hasAnyConfigured ? 1 : 6,
       cursor: 'default',
     };
     const labelStyle: React.CSSProperties = {
@@ -1198,14 +1207,14 @@ const ChannelConfigs: React.FC = () => {
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: `repeat(4, ${slotWidth}px)`,
+          gridTemplateColumns: hasAnyConfigured ? `repeat(4, ${slotWidth}px)` : 'auto',
           gap: 3,
           alignItems: 'center',
           justifyContent: 'start',
-          width: 122,
+          width: hasAnyConfigured ? 122 : 'fit-content',
         }}
       >
-        {items.map((item, index) => {
+        {(hasAnyConfigured ? items : items.slice(0, 1)).map((item, index) => {
           const configured = item.limit >= 0;
           const showUnlimited = !hasAnyConfigured && index === 0;
           const showRing = configured || showUnlimited;
@@ -1222,8 +1231,8 @@ const ChannelConfigs: React.FC = () => {
 
           const pct = configured ? quotaRingPercent(item.used, item.limit) : 0;
           const tip = showUnlimited
-            ? `额度：${fmt(item.used)} / ∞（无限） · 点击按总·${quotaMetricLabel}排序`
-            : `${item.label}额度：${fmt(item.used)} / ${fmt(Number(item.limit))}（${pct}%） · 点击按${item.label}·${quotaMetricLabel}排序`;
+            ? t('ui_channels.quota_unlimited_sort', { used: fmt(item.used), metric: quotaMetricLabel })
+            : t('ui_channels.quota_sort', { period: item.label, used: fmt(item.used), limit: fmt(Number(item.limit)), percent: pct, target: item.label, metric: quotaMetricLabel });
           const stroke = showUnlimited
             ? (isLight ? '#a1a1aa' : 'rgba(255,255,255,0.28)')
             : (pct >= 100 ? '#ef4444' : QUOTA_RING_BLUE[item.key]);
@@ -1231,6 +1240,7 @@ const ChannelConfigs: React.FC = () => {
           return (
             <Tooltip key={item.key} title={tip}>
               <div
+                role="button" tabIndex={0} onKeyDown={activateWithKeyboard} aria-label={tip}
                 style={{ ...slotStyle, cursor: 'pointer' }}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -1262,7 +1272,7 @@ const ChannelConfigs: React.FC = () => {
                   color: mark ? '#1677ff' : labelStyle.color,
                   fontWeight: mark ? 700 : undefined,
                 }}>
-                  {showUnlimited ? '无限' : item.label}{mark}
+                  {showUnlimited ? t('common.unlimited') : item.label}{mark}
                 </span>
               </div>
             </Tooltip>
@@ -1277,7 +1287,7 @@ const ChannelConfigs: React.FC = () => {
     return (
       <Space size={5} style={{ color: active ? '#52c41a' : '#ff4d4f' }}>
         <div style={{ width: 6, height: 6, borderRadius: '50%', backgroundColor: active ? '#52c41a' : '#ff4d4f' }} />
-        <span style={{ fontSize: 12 }}>{active ? t('common.active') : t('common.disabled')}</span>
+        <span style={{ fontSize: 12 }}>{active ? t('common.enabled') : t('common.disabled')}</span>
       </Space>
     );
   };
@@ -1314,7 +1324,7 @@ const ChannelConfigs: React.FC = () => {
       const searchLower = searchText.toLowerCase();
       const nameMatch = config.name?.toLowerCase().includes(searchLower);
       const yidMatch = config.yid?.toLowerCase().includes(searchLower);
-      const providerMatch = config.provider_type?.toLowerCase().includes(searchLower);
+      const providerMatch = matchesProviderName(config.provider_type, searchLower, i18n.language, t);
       return nameMatch || yidMatch || providerMatch;
     }
     return true;
@@ -1356,13 +1366,13 @@ const ChannelConfigs: React.FC = () => {
 
     return (
       <Space size={4} wrap={false} style={{ alignItems: 'center' }}>
-        <Tooltip title="默认优先级（渠道分组未单独设置时采用）">
+        <Tooltip title={t('ui_channels.default_priority_tip')}>
           <Text type="secondary" style={{ fontSize: 12 }}>P{defPriority}</Text>
         </Tooltip>
-        <Tooltip title="默认权重（渠道分组未单独设置时采用）">
+        <Tooltip title={t('ui_channels.default_weight_tip')}>
           <Text type="secondary" style={{ fontSize: 12 }}>W{defWeight}</Text>
         </Tooltip>
-        <Tooltip title="渠道倍率">
+        <Tooltip title={t('channels.simulator.channel_rate_tag')}>
           <Tag color="orange" style={{ margin: 0, padding: '0 4px', lineHeight: '16px', height: 18, fontSize: 11, borderRadius: 4 }}>
             {defRate}x
           </Tag>
@@ -1373,16 +1383,16 @@ const ChannelConfigs: React.FC = () => {
             trigger={['hover', 'click']}
             title={
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, fontSize: 12, fontWeight: 600, paddingBottom: 4 }}>
-                <span>分组调度详情 ({customChannels.length}/{boundChannels.length} 自定义)</span>
+                <span>{t('ui_channels.scheduling_details', { custom: customChannels.length, total: boundChannels.length })}</span>
                 <Space size={4}>
-                  <Text type="secondary" style={{ fontSize: 11, fontWeight: 400 }}>默认:</Text>
+                  <Text type="secondary" style={{ fontSize: 11, fontWeight: 400 }}>{t('settings.default_label')}</Text>
                   <Tag style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '14px', height: 16, borderRadius: 3 }}>P{defPriority}</Tag>
                   <Tag style={{ margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '14px', height: 16, borderRadius: 3 }}>W{defWeight}</Tag>
                 </Space>
               </div>
             }
             content={
-              <div style={{ maxHeight: 260, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, minWidth: 300, maxWidth: 420 }}>
+              <div style={{ maxHeight: 260, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, width: 'min(420px, calc(100vw - 56px))' }}>
                 {sortedBound.map((ch) => {
                   const effP = ch.effective_priority ?? defPriority;
                   const effW = ch.effective_weight ?? defWeight;
@@ -1427,27 +1437,27 @@ const ChannelConfigs: React.FC = () => {
                           </Tag>
                         ) : (
                           <Tag style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 16, borderRadius: 2, flexShrink: 0 }}>
-                            预设
+                            {t('ui_channels.preset')}
                           </Tag>
                         )}
                         {ch.status === 0 && (
                           <Tag color="error" style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 16, borderRadius: 2, flexShrink: 0 }}>
-                            已禁用
+                            {t('common.disabled')}
                           </Tag>
                         )}
                         {ch.custom_status === 0 && (
                           <Tag color="warning" style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 16, borderRadius: 2, flexShrink: 0 }}>
-                            本组已关
+                            {t('ui_channels.group_off')}
                           </Tag>
                         )}
                         {!ch.has_custom_schedule && (
                           <Tag style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 16, borderRadius: 2, flexShrink: 0, opacity: 0.75 }}>
-                            默认
+                            {t('settings.default_label')}
                           </Tag>
                         )}
                       </div>
                       <Space size={4} style={{ flexShrink: 0, alignItems: 'center' }}>
-                        <Tooltip title={isCustomP ? `当前分组独立设置优先级 P${effP}（默认 P${defPriority}）` : `继承默认优先级 P${defPriority}`}>
+                        <Tooltip title={isCustomP ? t('ui_channels.group_priority', { value: effP, base: defPriority }) : t('ui_channels.inherited_priority', { value: defPriority })}>
                           <Tag
                             color={isCustomP ? 'blue' : undefined}
                             style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 16, borderRadius: 3, fontWeight: isCustomP ? 600 : 400 }}
@@ -1455,7 +1465,7 @@ const ChannelConfigs: React.FC = () => {
                             P{effP}
                           </Tag>
                         </Tooltip>
-                        <Tooltip title={isCustomW ? `当前分组独立设置权重 W${effW}（默认 W${defWeight}）` : `继承默认权重 W${defWeight}`}>
+                        <Tooltip title={isCustomW ? t('ui_channels.group_weight', { value: effW, base: defWeight }) : t('ui_channels.inherited_weight', { value: defWeight })}>
                           <Tag
                             color={isCustomW ? 'blue' : undefined}
                             style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 16, borderRadius: 3, fontWeight: isCustomW ? 600 : 400 }}
@@ -1464,7 +1474,7 @@ const ChannelConfigs: React.FC = () => {
                           </Tag>
                         </Tooltip>
                         {typeof ch.custom_rpm_limit === 'number' && ch.custom_rpm_limit > 0 && (
-                          <Tooltip title={`当前分组独立限制每分钟最多 ${ch.custom_rpm_limit} 次请求`}>
+                          <Tooltip title={t('ui_channels.group_limit', { limit: ch.custom_rpm_limit })}>
                             <Tag
                               color="blue"
                               style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 16, borderRadius: 3, fontWeight: 600 }}
@@ -1477,7 +1487,7 @@ const ChannelConfigs: React.FC = () => {
                           to={channelEditPath(adminPath, ch.id)}
                           style={{ fontSize: 11, color: '#1677ff', flexShrink: 0, textDecoration: 'none', marginLeft: 2 }}
                         >
-                          编辑
+                          {t('common.edit')}
                         </Link>
                       </Space>
                     </div>
@@ -1487,6 +1497,7 @@ const ChannelConfigs: React.FC = () => {
             }
           >
             <Tag
+              role="button" tabIndex={0} onKeyDown={activateWithKeyboard}
               color="blue"
               style={{
                 margin: 0,
@@ -1498,7 +1509,7 @@ const ChannelConfigs: React.FC = () => {
                 cursor: 'pointer',
               }}
             >
-              自定义({customChannels.length})
+              {t('ui_channels.custom_count', { total: customChannels.length })}
             </Tag>
           </Popover>
         )}
@@ -1508,7 +1519,7 @@ const ChannelConfigs: React.FC = () => {
 
   const columns = [
     {
-      title: '配置',
+      title: t('ui_channels.configuration'),
       key: 'name',
       width: 280,
       ellipsis: false,
@@ -1530,20 +1541,20 @@ const ChannelConfigs: React.FC = () => {
       },
     },
     {
-      title: '状态',
+      title: t('common.status'),
       dataIndex: 'status',
       key: 'status',
       width: 75,
       render: (status: number) => renderStatusBadge(status),
     },
     {
-      title: '上游分类',
+      title: t('ui_channels.upstream_category'),
       key: 'category_ids',
       width: 120,
       render: (_: unknown, record: ChannelConfig) => {
         const catIds = resolveRecordCategoryIds(record);
         if (catIds.length === 0) {
-          return <Text type="secondary" style={{ fontSize: 12 }}>未分类</Text>;
+          return <Text type="secondary" style={{ fontSize: 12 }}>{t('common.unclassified')}</Text>;
         }
         return (
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
@@ -1561,7 +1572,7 @@ const ChannelConfigs: React.FC = () => {
       },
     },
     {
-      title: '绑定分组',
+      title: t('ui_channels.linked_groups'),
       key: 'bound_channels',
       width: 105,
       align: 'center' as const,
@@ -1569,18 +1580,18 @@ const ChannelConfigs: React.FC = () => {
       render: (_: unknown, record: ChannelConfig) => {
         const count = record.bound_channel_count || 0;
         if (count === 0) {
-          return <Text type="secondary" style={{ fontSize: 12 }}>未绑定</Text>;
+          return <Text type="secondary" style={{ fontSize: 12 }}>{t('ui_channels.unbound')}</Text>;
         }
         const channels = record.bound_channels || [];
         return (
           <Popover
             title={
               <div style={{ fontSize: 12, fontWeight: 600, paddingBottom: 4 }}>
-                已绑定的模型渠道分组 ({count})
+                {t('ui_channels.linked_channel_groups')} ({count})
               </div>
             }
             content={
-              <div style={{ maxHeight: 240, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, minWidth: 260, maxWidth: 360 }}>
+              <div style={{ maxHeight: 240, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, width: 'min(360px, calc(100vw - 56px))' }}>
                 {channels.map((ch) => (
                   <div
                     key={ch.id}
@@ -1611,7 +1622,7 @@ const ChannelConfigs: React.FC = () => {
                       </span>
                       {ch.status === 0 && (
                         <Tag color="error" style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 16, borderRadius: 2 }}>
-                          已禁用
+                          {t('common.disabled')}
                         </Tag>
                       )}
                       {ch.is_ha && (
@@ -1621,7 +1632,7 @@ const ChannelConfigs: React.FC = () => {
                       )}
                       {ch.has_custom_schedule && (
                         <Tag color="blue" style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 16, borderRadius: 2 }}>
-                          独立调度
+                          {t('ui_channels.custom_routing')}
                         </Tag>
                       )}
                     </div>
@@ -1629,7 +1640,7 @@ const ChannelConfigs: React.FC = () => {
                       to={channelEditPath(adminPath, ch.id)}
                       style={{ fontSize: 11, color: '#1677ff', flexShrink: 0, textDecoration: 'none' }}
                     >
-                      编辑
+                      {t('common.edit')}
                     </Link>
                   </div>
                 ))}
@@ -1639,6 +1650,7 @@ const ChannelConfigs: React.FC = () => {
             trigger={['hover', 'click']}
           >
             <Tag
+              role="button" tabIndex={0} onKeyDown={activateWithKeyboard}
               color="processing"
               style={{
                 margin: 0,
@@ -1650,14 +1662,14 @@ const ChannelConfigs: React.FC = () => {
                 cursor: 'pointer',
               }}
             >
-              {count} 个分组
+              {t('ui_channels.linked_groups')} {count}
             </Tag>
           </Popover>
         );
       },
     },
     {
-      title: '调度',
+      title: t('ui_channels.routing'),
       key: 'schedule',
       width: 158,
       sorter: (a: ChannelConfig, b: ChannelConfig) =>
@@ -1669,18 +1681,20 @@ const ChannelConfigs: React.FC = () => {
     {
       title: (
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-          <Tooltip title={`点击按最紧档${quotaMetricLabel}排序`}>
+          <Tooltip title={t('ui_channels.tightest', { metric: quotaMetricLabel })}>
             <span
+              role="button" tabIndex={0} onKeyDown={activateWithKeyboard} aria-label={t('ui_channels.tightest', { metric: quotaMetricLabel })}
               style={{ cursor: 'pointer' }}
               onClick={() => applyQuotaSort('auto')}
             >
-              额度{quotaSortMark('auto')}
+              {t('ui_channels.quota')}{quotaSortMark('auto')}
             </span>
           </Tooltip>
           <Select
             size="small"
+            aria-label={t('ui_channels.sort')}
             value={quotaSortMetric}
-            options={QUOTA_SORT_METRICS.map((m) => ({ value: m.key, label: m.label }))}
+            options={QUOTA_SORT_METRICS.map((m) => ({ value: m.key, label: t('ui_channels.sort_' + m.key) }))}
             onChange={(m: QuotaSortMetric) => applyQuotaSort(quotaSortPeriod, m)}
             popupMatchSelectWidth={false}
             style={{ width: 78, fontSize: 12 }}
@@ -1693,7 +1707,7 @@ const ChannelConfigs: React.FC = () => {
       render: (_: unknown, record: ChannelConfig) => renderQuotaCell(record),
     },
     {
-      title: 'Base URL',
+      title: t('ui_channels.endpoint_url'),
       dataIndex: 'base_url',
       key: 'base_url',
       width: 180,
@@ -1706,7 +1720,7 @@ const ChannelConfigs: React.FC = () => {
       ),
     },
     {
-      title: '排序',
+      title: t('ui_channels.sort'),
       dataIndex: 'sort_order',
       key: 'sort_order',
       width: 80,
@@ -1745,7 +1759,7 @@ const ChannelConfigs: React.FC = () => {
       },
     },
     {
-      title: '最新更新时间',
+      title: t('ui_channels.updated'),
       dataIndex: 'updated_at',
       key: 'updated_at',
       width: 150,
@@ -1761,7 +1775,7 @@ const ChannelConfigs: React.FC = () => {
       },
     },
     {
-      title: '备注',
+      title: t('common.remark'),
       dataIndex: 'remark',
       key: 'remark',
       width: 100,
@@ -1775,8 +1789,9 @@ const ChannelConfigs: React.FC = () => {
       fixed: 'right' as const,
       render: (_: unknown, record: ChannelConfig) => (
         <Space size={2} style={{ justifyContent: 'center', width: '100%' }}>
-          <Tooltip title={(record.status ?? 1) === 1 ? '点击禁用' : '点击启用'}>
+          <Tooltip title={(record.status ?? 1) === 1 ? t('ui_channels.disable_tip') : t('ui_channels.enable_tip')}>
             <Button
+              aria-label={((record.status ?? 1) === 1 ? t('ui_channels.disable_tip') : t('ui_channels.enable_tip')) + ' · ' + record.name}
               type="text"
               size="small"
               className="channel-table-action-btn"
@@ -1786,11 +1801,12 @@ const ChannelConfigs: React.FC = () => {
               onClick={() => handleToggleStatus(record)}
             />
           </Tooltip>
-          <Tooltip title="暂不支持清零额度">
-            <Button disabled aria-label="暂不支持清零额度" type="text" size="small" className="channel-table-action-btn" icon={<ClearOutlined />} />
+          <Tooltip title={t('ui_channels.reset_unsupported')}>
+            <Button disabled aria-label={t('ui_channels.reset_unsupported')} type="text" size="small" className="channel-table-action-btn" icon={<ClearOutlined />} />
           </Tooltip>
-          <Tooltip title="复制">
+          <Tooltip title={t('common.copy')}>
             <Button
+              aria-label={t('common.copy') + ' · ' + record.name}
               type="text"
               size="small"
               className="channel-table-action-btn"
@@ -1798,12 +1814,12 @@ const ChannelConfigs: React.FC = () => {
               onClick={() => openCopyModal(record)}
             />
           </Tooltip>
-          <Tooltip title="编辑">
-            <Button type="text" size="small" className="channel-table-action-btn" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
+          <Tooltip title={t('common.edit')}>
+            <Button aria-label={t('common.edit') + ' · ' + record.name} type="text" size="small" className="channel-table-action-btn" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
           </Tooltip>
-          <Tooltip title="删除">
+          <Tooltip title={t('common.delete')}>
             <Popconfirm title={t('common.confirm_delete')} onConfirm={() => handleDelete(record.id)}>
-              <Button type="text" size="small" className="channel-table-action-btn" icon={<DeleteOutlined />} danger />
+              <Button aria-label={t('common.delete') + ' · ' + record.name} type="text" size="small" className="channel-table-action-btn" icon={<DeleteOutlined />} danger />
             </Popconfirm>
           </Tooltip>
         </Space>
@@ -1812,7 +1828,7 @@ const ChannelConfigs: React.FC = () => {
   ];
 
   return (
-    <Card bordered={false}>
+    <Card className="channel-local" bordered={false}>
       <style>{`
         .channel-configs-table .ant-table,
         .channel-configs-table .ant-table-container,
@@ -1956,19 +1972,21 @@ const ChannelConfigs: React.FC = () => {
       ) : (
       <>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 16, marginBottom: 24 }}>
-        <Title level={4} style={{ margin: 0, fontSize: screens.xs ? 18 : 20, fontWeight: 600 }}>上游渠道配置预设</Title>
-        <Space wrap>
+        <Title level={4} style={{ margin: 0, fontSize: screens.xs ? 18 : 20, fontWeight: 600 }}>{t('ui_channels.upstream_configs')}</Title>
+        <Space wrap className="catalog-actions">
           <Segmented
+            aria-label={t('common.status')}
             options={[
-              { label: `全部 (${configs.length})`, value: 'all' },
-              { label: `激活 (${configs.filter(c => Number(c.status ?? 1) === 1).length})`, value: '1' },
-              { label: `已禁用 (${configs.filter(c => Number(c.status ?? 1) !== 1).length})`, value: '0' },
+              { label: t('common.all') + ' (' + configs.length + ')', value: 'all' },
+              { label: t('common.enabled') + ' (' + configs.filter(c => Number(c.status ?? 1) === 1).length + ')', value: '1' },
+              { label: t('common.disabled') + ' (' + configs.filter(c => Number(c.status ?? 1) !== 1).length + ')', value: '0' },
             ]}
             value={statusFilter === 'all' ? 'all' : statusFilter.toString()}
             onChange={(val) => setStatusFilter(val === 'all' ? 'all' : parseInt(val as string, 10))}
           />
           <Input.Search
-            placeholder="名称、YID或服务商"
+            aria-label={t('ui_channels.search_upstream')}
+            placeholder={t('ui_channels.search_upstream')}
             allowClear
             onSearch={setSearchText}
             onChange={(e) => !e.target.value && setSearchText('')}
@@ -1983,27 +2001,18 @@ const ChannelConfigs: React.FC = () => {
               if (isBatchEditMode) setSelectedRowKeys([]);
             }}
           >
-            {isBatchEditMode ? '退出选择' : '选择编辑'}
+            {isBatchEditMode ? t('common.exit_selection') : t('common.edit_selection')}
           </Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={handleAdd}>添加配置</Button>
+          <Button type="primary" icon={<PlusOutlined />} onClick={handleAdd}>{t('ui_channels.add_config')}</Button>
         </Space>
       </div>
 
-      <div style={{
-        backgroundColor: isLight ? 'rgba(0, 0, 0, 0.04)' : 'rgba(255, 255, 255, 0.04)',
-        padding: '12px 16px',
-        borderRadius: 8,
-        marginBottom: 16,
-        border: isLight ? '1px solid rgba(0, 0, 0, 0.06)' : '1px solid rgba(255, 255, 255, 0.08)',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 10,
-      }}>
-        <div style={{ display: 'flex', alignItems: 'center', padding: 0 }}>
-          <Text type="secondary" style={{ width: 80, flexShrink: 0, fontSize: 13 }}>上游分类</Text>
+      <div className="channel-facets">
+        <div className="channel-filter-row">
+          <Text type="secondary" style={{ width: 80, flexShrink: 0, fontSize: 13 }}>{t('ui_channels.upstream_category')}</Text>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, flexGrow: 1 }}>
             {([
-              { key: 'all' as const, label: '全部', count: statusScopedConfigs.length },
+              { key: 'all' as const, label: t('common.all'), count: statusScopedConfigs.length },
               ...categories.map(c => ({
                 key: c.id,
                 label: c.name,
@@ -2011,37 +2020,25 @@ const ChannelConfigs: React.FC = () => {
               })),
               {
                 key: 'unclassified' as const,
-                label: '未分类',
+                label: t('common.unclassified'),
                 count: statusScopedConfigs.filter(ch => resolveRecordCategoryIds(ch).length === 0).length,
               },
             ] as { key: number | 'all' | 'unclassified'; label: string; count: number }[]).map(item => {
               const selected = categoryFilter === item.key;
               return (
-                <div
+                <button
+                  type="button" className="channel-filter" aria-pressed={selected}
                   key={String(item.key)}
                   onClick={() => setCategoryFilter(item.key)}
-                  style={{
-                    padding: '3px 10px',
-                    borderRadius: 6,
-                    fontSize: 13,
-                    fontWeight: selected ? 500 : 400,
-                    backgroundColor: selected ? (isLight ? '#18181b' : '#f4f4f5') : (isLight ? '#ffffff' : '#141414'),
-                    color: selected ? (isLight ? '#ffffff' : '#09090b') : (isLight ? '#52525b' : 'rgba(255, 255, 255, 0.65)'),
-                    border: selected ? (isLight ? '1px solid #18181b' : '1px solid #f4f4f5') : (isLight ? '1px solid rgba(0, 0, 0, 0.08)' : '1px solid rgba(255, 255, 255, 0.12)'),
-                    cursor: 'pointer',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    transition: 'all 0.15s ease',
-                  }}
                 >
                   {item.label}
-                  <span style={{ opacity: 0.6, fontSize: 11 }}>{item.count}</span>
-                </div>
+                  <span className="channel-count">{item.count}</span>
+                </button>
               );
             })}
             <Tooltip title={t('common.manage', '管理')}>
               <Button
+                aria-label={t('ui_channels.manage_categories')}
                 type="text"
                 size="small"
                 icon={<SettingOutlined style={{ color: isLight ? '#71717a' : '#a1a1aa' }} />}
@@ -2051,49 +2048,37 @@ const ChannelConfigs: React.FC = () => {
             </Tooltip>
           </div>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', padding: 0 }}>
-          <Text type="secondary" style={{ width: 80, flexShrink: 0, fontSize: 13 }}>服务商</Text>
+        <div className="channel-filter-row">
+          <Text type="secondary" style={{ width: 80, flexShrink: 0, fontSize: 13 }}>{t('ui_channels.provider')}</Text>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, flexGrow: 1 }}>
             {([
-              { key: 'all', label: '全部', count: configs.length },
+              { key: 'all', label: t('common.all'), count: configs.length },
               ...allProviders.map(p => ({
                 key: p.name,
-                label: p.name,
+                label: localizeClassificationName(p, i18n.language, t),
                 count: configs.filter(ch => (ch.provider_type || '').trim() === p.name).length,
               })),
               {
                 key: '__unclassified__',
-                label: '未分类',
+                label: t('common.unclassified'),
                 count: configs.filter(ch => !(ch.provider_type || '').trim()).length,
               },
             ]).map(item => {
               const selected = providerFilter === item.key;
               return (
-                <div
+                <button
+                  type="button" className="channel-filter" aria-pressed={selected}
                   key={item.key}
                   onClick={() => setProviderFilter(item.key)}
-                  style={{
-                    padding: '3px 10px',
-                    borderRadius: 6,
-                    fontSize: 13,
-                    fontWeight: selected ? 500 : 400,
-                    backgroundColor: selected ? (isLight ? '#18181b' : '#f4f4f5') : (isLight ? '#ffffff' : '#141414'),
-                    color: selected ? (isLight ? '#ffffff' : '#09090b') : (isLight ? '#52525b' : 'rgba(255, 255, 255, 0.65)'),
-                    border: selected ? (isLight ? '1px solid #18181b' : '1px solid #f4f4f5') : (isLight ? '1px solid rgba(0, 0, 0, 0.08)' : '1px solid rgba(255, 255, 255, 0.12)'),
-                    cursor: 'pointer',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    transition: 'all 0.15s ease',
-                  }}
                 >
                   {item.label}
-                  <span style={{ opacity: 0.6, fontSize: 11 }}>{item.count}</span>
-                </div>
+                  <span className="channel-count">{item.count}</span>
+                </button>
               );
             })}
             <Tooltip title={t('common.manage', '管理')}>
               <Button
+                aria-label={t('ui_channels.manage_providers')}
                 type="text"
                 size="small"
                 icon={<SettingOutlined style={{ color: isLight ? '#71717a' : '#a1a1aa' }} />}
@@ -2103,65 +2088,38 @@ const ChannelConfigs: React.FC = () => {
             </Tooltip>
           </div>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', padding: 0 }}>
-          <Text type="secondary" style={{ width: 80, flexShrink: 0, fontSize: 13 }}>上游系统</Text>
+        <div className="channel-filter-row">
+          <Text type="secondary" style={{ width: 80, flexShrink: 0, fontSize: 13 }}>{t('ui_channels.upstream_system')}</Text>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, flexGrow: 1 }}>
             {([
-              { key: 'all', label: '全部', count: configs.length },
+              { key: 'all', label: t('common.all'), count: configs.length },
               ...upstreamSystemOptionItems,
             ]).map(item => {
               const selected = upstreamSystemFilter === item.key;
               return (
                 <div
                   key={item.key}
-                  onClick={() => setUpstreamSystemFilter(item.key)}
-                  style={{
-                    padding: '3px 10px',
-                    borderRadius: 6,
-                    fontSize: 13,
-                    fontWeight: selected ? 500 : 400,
-                    backgroundColor: selected ? (isLight ? '#18181b' : '#f4f4f5') : (isLight ? '#ffffff' : '#141414'),
-                    color: selected ? (isLight ? '#ffffff' : '#09090b') : (isLight ? '#52525b' : 'rgba(255, 255, 255, 0.65)'),
-                    border: selected ? (isLight ? '1px solid #18181b' : '1px solid #f4f4f5') : (isLight ? '1px solid rgba(0, 0, 0, 0.08)' : '1px solid rgba(255, 255, 255, 0.12)'),
-                    cursor: 'pointer',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    transition: 'all 0.15s ease',
-                  }}
+                  className="channel-system-filter"
+                  data-selected={selected}
                 >
-                  {item.label}
-                  <span style={{ opacity: 0.6, fontSize: 11 }}>{item.count}</span>
+                  <button
+                    type="button"
+                    className="channel-filter"
+                    aria-pressed={selected}
+                    onClick={() => setUpstreamSystemFilter(item.key)}
+                  >
+                    {item.label}
+                    <span className="channel-count">{item.count}</span>
+                  </button>
                   {item.key !== 'all' && (
-                    <span
-                      role="button"
-                      tabIndex={0}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        navigate(`/${adminPath}/channel-configs/system/${encodeURIComponent(item.key)}`);
-                      }}
-                      style={{
-                        marginLeft: 2,
-                        padding: '1px 6px',
-                        fontSize: 11,
-                        lineHeight: '16px',
-                        borderRadius: 4,
-                        fontWeight: 500,
-                        color: selected
-                          ? (isLight ? '#91caff' : '#1677ff')
-                          : '#1677ff',
-                        backgroundColor: selected
-                          ? (isLight ? 'rgba(255, 255, 255, 0.16)' : 'rgba(22, 119, 255, 0.14)')
-                          : (isLight ? '#e6f4ff' : 'rgba(22, 119, 255, 0.15)'),
-                        border: selected
-                          ? (isLight ? '1px solid rgba(145, 202, 255, 0.4)' : '1px solid rgba(22, 119, 255, 0.35)')
-                          : (isLight ? '1px solid #91caff' : '1px solid rgba(22, 119, 255, 0.35)'),
-                        cursor: 'pointer',
-                        transition: 'all 0.15s ease',
-                      }}
+                    <button
+                      type="button"
+                      className="channel-filter"
+                      aria-label={t('ui_channels.details') + ' · ' + item.label}
+                      onClick={() => navigate(`/${adminPath}/channel-configs/system/${encodeURIComponent(item.key)}`)}
                     >
-                      详细
-                    </span>
+                      {t('ui_channels.details')}
+                    </button>
                   )}
                 </div>
               );
@@ -2191,24 +2149,25 @@ const ChannelConfigs: React.FC = () => {
                 setSelectedRowKeys(prev => Array.from(new Set([...prev.map(k => Number(k)), ...ids])));
               }}
             >
-              全选
+              {t('common.select_all')}
             </Button>
             <Button size="small" disabled={selectedRowKeys.length === 0} onClick={() => setSelectedRowKeys([])}>
-              取消选择
+              {t('assets.cancel_selection')}
             </Button>
             <Text strong style={{ fontSize: 13, color: isLight ? '#0958d9' : '#1677ff', marginLeft: 4 }}>
-              已选择 <span style={{ fontSize: 15, fontWeight: 700 }}>{selectedRowKeys.length}</span> 项
+              {t('channels.selected_number', { count: selectedRowKeys.length })}
             </Text>
           </Space>
           <Space wrap size={8}>
             <Select
+              aria-label={t('ui_channels.change_category')}
               key={batchCategoryKey}
               size="small"
-              placeholder="修改分类"
+              placeholder={t('ui_channels.change_category')}
               style={{ width: 140 }}
               disabled={selectedRowKeys.length === 0 || batchLoading}
               options={[
-                { label: '未分类', value: 0 },
+                { label: t('common.unclassified'), value: 0 },
                 ...activeCategories.map(c => ({ label: c.name, value: c.id })),
               ]}
               onChange={(value) => {
@@ -2217,22 +2176,22 @@ const ChannelConfigs: React.FC = () => {
               }}
             />
             <Button size="small" type="primary" icon={<CheckCircleOutlined />} disabled={selectedRowKeys.length === 0} loading={batchLoading} onClick={() => handleBatchChangeStatus(1)}>
-              激活
+              {t('ui_channels.enable_tip')}
             </Button>
             <Button size="small" icon={<StopOutlined />} disabled={selectedRowKeys.length === 0} loading={batchLoading} onClick={() => handleBatchChangeStatus(0)}>
-              禁用
+              {t('ui_channels.disable_tip')}
             </Button>
             <Popconfirm
-              title="确定要批量删除选中的上游渠道吗？"
-              description={`将一次性删除选中的 ${selectedRowKeys.length} 个上游渠道，此操作不可撤销。`}
+              title={t('ui_channels.delete_upstreams')}
+              description={t('ui_channels.delete_upstreams_warning', { total: selectedRowKeys.length })}
               onConfirm={handleBatchDelete}
-              okText="确认删除"
-              cancelText="取消"
+              okText={t('assets.confirm_delete')}
+              cancelText={t('common.cancel')}
               okButtonProps={{ danger: true, loading: batchLoading }}
               disabled={selectedRowKeys.length === 0}
             >
               <Button size="small" danger type="primary" icon={<DeleteOutlined />} disabled={selectedRowKeys.length === 0} loading={batchLoading}>
-                批量删除
+                {t('assets.batch_delete')}
               </Button>
             </Popconfirm>
           </Space>
@@ -2258,6 +2217,7 @@ const ChannelConfigs: React.FC = () => {
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   {isBatchEditMode && (
                     <Checkbox
+                      aria-label={record.name}
                       checked={batchChecked(record.id)}
                       onClick={(e) => e.stopPropagation()}
                       onChange={(e) => toggleBatchKey(record.id, e.target.checked)}
@@ -2268,12 +2228,12 @@ const ChannelConfigs: React.FC = () => {
               }
               extra={<Typography.Text keyboard style={{ color: '#1677ff' }}>{record.yid || '-'}</Typography.Text>}
             >
-              {sync ? <CardRow label="上游同步">{sync}</CardRow> : null}
-              <CardRow label="状态">{renderStatusBadge(record.status)}</CardRow>
-              <CardRow label="上游分类">
+              {sync ? <CardRow label={t('ui_channels.upstream_sync')}>{sync}</CardRow> : null}
+              <CardRow label={t('common.status')}>{renderStatusBadge(record.status)}</CardRow>
+              <CardRow label={t('ui_channels.upstream_category')}>
                 {(() => {
                   const catIds = resolveRecordCategoryIds(record);
-                  if (catIds.length === 0) return <Text type="secondary" style={{ fontSize: 12 }}>未分类</Text>;
+                  if (catIds.length === 0) return <Text type="secondary" style={{ fontSize: 12 }}>{t('common.unclassified')}</Text>;
                   return (
                     <Space size={4} wrap>
                       {catIds.map(id => {
@@ -2289,20 +2249,22 @@ const ChannelConfigs: React.FC = () => {
                   );
                 })()}
               </CardRow>
-              <CardRow label="绑定渠道分组">
+              <CardRow label={t('ui_channels.channel_groups')}>
                 {record.bound_channel_count && record.bound_channel_count > 0 ? (
                   <Tag color="processing" style={{ margin: 0, fontSize: 11, borderRadius: 4 }}>
-                    {record.bound_channel_count} 个模型渠道分组
+                    {t('ui_channels.channel_groups')} {record.bound_channel_count}
                   </Tag>
                 ) : (
-                  <Text type="secondary" style={{ fontSize: 12 }}>未绑定</Text>
+                  <Text type="secondary" style={{ fontSize: 12 }}>{t('ui_channels.unbound')}</Text>
                 )}
               </CardRow>
-              <CardRow label="服务商广场展示">{record.provider_type || '-'}</CardRow>
-              <CardRow label="调度">{renderScheduleCell(record)}</CardRow>
-              <CardRow label="Base URL"><Text code style={{ fontSize: 12 }}>{record.base_url}</Text></CardRow>
-              <CardRow label="额度">{renderQuotaCell(record)}</CardRow>
-              <CardRow label="页面排序">
+              <CardRow label={t('ui_channels.provider_listing')}>
+                {localizeClassificationName({ name: record.provider_type }, i18n.language, t) || '-'}
+              </CardRow>
+              <CardRow label={t('ui_channels.routing')}>{renderScheduleCell(record)}</CardRow>
+              <CardRow label={t('ui_channels.endpoint_url')}><Text code style={{ fontSize: 12 }}>{record.base_url}</Text></CardRow>
+              <CardRow label={t('ui_channels.quota')} style={{ flexWrap: 'wrap', rowGap: 6 }}>{renderQuotaCell(record)}</CardRow>
+              <CardRow label={t('channels.order_label')}>
                 <div style={{ display: 'flex', alignItems: 'center' }}>
                   <Text
                     editable={{
@@ -2324,15 +2286,16 @@ const ChannelConfigs: React.FC = () => {
                   </Text>
                 </div>
               </CardRow>
-              <CardRow label="最新更新时间">
+              <CardRow label={t('ui_channels.updated')}>
                 <Text type="secondary" style={{ fontSize: 12 }}>
                   {record.updated_at || record.created_at ? formatApiDateTime(record.updated_at || record.created_at) : '-'}
                 </Text>
               </CardRow>
-              <CardRow label="备注">{record.remark || '-'}</CardRow>
+              <CardRow label={t('common.remark')}>{record.remark || '-'}</CardRow>
               <CardActions>
-                <Tooltip title={(record.status ?? 1) === 1 ? '点击禁用' : '点击启用'}>
+                <Tooltip title={(record.status ?? 1) === 1 ? t('ui_channels.disable_tip') : t('ui_channels.enable_tip')}>
                   <Button
+                    aria-label={((record.status ?? 1) === 1 ? t('ui_channels.disable_tip') : t('ui_channels.enable_tip')) + ' · ' + record.name}
                     type="text"
                     size="small"
                     icon={(record.status ?? 1) === 1
@@ -2341,20 +2304,21 @@ const ChannelConfigs: React.FC = () => {
                     onClick={() => handleToggleStatus(record)}
                   />
                 </Tooltip>
-                <Tooltip title="暂不支持清零额度">
-                  <Button disabled aria-label="暂不支持清零额度" type="text" size="small" icon={<ClearOutlined />} />
+                <Tooltip title={t('ui_channels.reset_unsupported')}>
+                  <Button disabled aria-label={t('ui_channels.reset_unsupported')} type="text" size="small" icon={<ClearOutlined />} />
                 </Tooltip>
-                <Tooltip title="复制">
+                <Tooltip title={t('common.copy')}>
                   <Button
+                    aria-label={t('common.copy') + ' · ' + record.name}
                     type="text"
                     size="small"
                     icon={<CopyOutlined />}
                     onClick={() => openCopyModal(record)}
                   />
                 </Tooltip>
-                <Button type="text" size="small" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
+                <Button aria-label={t('common.edit') + ' · ' + record.name} type="text" size="small" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
                 <Popconfirm title={t('common.confirm_delete')} onConfirm={() => handleDelete(record.id)}>
-                  <Button type="text" size="small" icon={<DeleteOutlined />} danger />
+                  <Button aria-label={t('common.delete') + ' · ' + record.name} type="text" size="small" icon={<DeleteOutlined />} danger />
                 </Popconfirm>
               </CardActions>
             </MobileCard>
@@ -2378,6 +2342,7 @@ const ChannelConfigs: React.FC = () => {
             })}
             scroll={{ x: 1480 }}
             rowSelection={isBatchEditMode ? {
+              getCheckboxProps: record => ({ 'aria-label': record.name }),
               selectedRowKeys,
               preserveSelectedRowKeys: true,
               onChange: (keys) => setSelectedRowKeys(keys),
@@ -2393,7 +2358,8 @@ const ChannelConfigs: React.FC = () => {
       )}
 
       <Modal
-        title={editingConfig ? "编辑上游渠道配置" : "添加上游渠道配置"}
+        className="channel-dialog"
+        title={editingConfig ? t('ui_channels.edit_upstream') : t('ui_channels.add_upstream')}
         open={isModalVisible}
         onCancel={closeConfigModal}
         onOk={() => form.submit()}
@@ -2409,31 +2375,31 @@ const ChannelConfigs: React.FC = () => {
           autoComplete="off"
           style={{ marginBottom: 0 }}
         >
-          <div style={{ display: 'flex', gap: 12 }}>
+          <div className="channel-settings-row" style={{ display: 'flex', gap: 12 }}>
             <Form.Item
               name="name"
               label={
                 <Space size={6}>
-                  <span>配置名称</span>
+                  <span>{t('ui_channels.config_name')}</span>
                   {editingConfig?.yid && (
                     <Text type="secondary" style={{ fontSize: 11 }}>YID: {editingConfig.yid}</Text>
                   )}
                 </Space>
               }
-              rules={[{ required: true, message: '请输入配置名称' }]}
+              rules={[{ required: true, message: t('ui_channels.enter_config_name') }]}
               style={{ flex: 1.4, marginBottom: 10 }}
             >
-              <Input placeholder="例如：OpenAI 官方渠道" autoComplete="off" />
+              <Input placeholder={t('ui_channels.openai_example')} autoComplete="off" />
             </Form.Item>
             <Form.Item
               name="provider_type"
-              label="服务商类型(模型广场展示)"
+              label={t('ui_channels.provider_type')}
               style={{ flex: 1, marginBottom: 10 }}
             >
               <Select
                 allowClear
-                placeholder="选择服务商"
-                options={activeProviders.map(p => ({ label: p.name, value: p.name }))}
+                placeholder={t('ui_channels.select_provider')}
+                options={activeProviders.map(p => ({ label: localizeClassificationName(p, i18n.language, t), value: p.name }))}
                 dropdownRender={(menu) => (
                   <>
                     {menu}
@@ -2445,7 +2411,7 @@ const ChannelConfigs: React.FC = () => {
                       onClick={() => setIsProviderManagerVisible(true)}
                       style={{ width: '100%' }}
                     >
-                      管理服务商
+                      {t('ui_channels.manage_providers')}
                     </Button>
                   </>
                 )}
@@ -2453,13 +2419,13 @@ const ChannelConfigs: React.FC = () => {
             </Form.Item>
           </div>
 
-          <div style={{ display: 'flex', gap: 12, alignItems: 'flex-start' }}>
-            <Form.Item name="category_ids" label="上游分类" style={{ flex: 1, marginBottom: 10 }}>
+          <div className="channel-settings-row" style={{ display: 'flex', gap: 12, alignItems: 'flex-start' }}>
+            <Form.Item name="category_ids" label={t('ui_channels.upstream_category')} style={{ flex: 1, marginBottom: 10 }}>
               <Select
                 mode="multiple"
                 allowClear
                 maxTagCount="responsive"
-                placeholder="选择分类"
+                placeholder={t('ui_channels.select_category')}
                 options={activeCategories.map(c => ({ label: c.name, value: c.id }))}
                 dropdownRender={(menu) => (
                   <>
@@ -2472,7 +2438,7 @@ const ChannelConfigs: React.FC = () => {
                       onClick={() => setIsCategoryManagerVisible(true)}
                       style={{ width: '100%' }}
                     >
-                      管理分类
+                      {t('ui_channels.manage_categories')}
                     </Button>
                   </>
                 )}
@@ -2481,8 +2447,8 @@ const ChannelConfigs: React.FC = () => {
             <Form.Item
               name="sort_order"
               label={
-                <Tooltip title="数字越大在页面中越靠前">
-                  <span>页面排序</span>
+                <Tooltip title={t('ui_channels.order_hint')}>
+                  <span>{t('channels.order_label')}</span>
                 </Tooltip>
               }
               style={{ width: 96, marginBottom: 10 }}
@@ -2491,21 +2457,22 @@ const ChannelConfigs: React.FC = () => {
             </Form.Item>
           </div>
 
-          <div style={{ display: 'flex', gap: 12 }}>
-            <Form.Item name="rate" label="渠道倍率" rules={[{ required: true }]} style={{ flex: 1, marginBottom: 10 }}>
+          <div className="channel-settings-row" style={{ display: 'flex', gap: 12 }}>
+            <Form.Item name="rate" label={t('channels.simulator.channel_rate_tag')} rules={[{ required: true, message: t('ui_channels.enter_rate') }]} style={{ flex: 1, marginBottom: 10 }}>
               <InputNumber min={0} step={0.0001} precision={4} placeholder="1.0000" style={{ width: '100%' }} />
             </Form.Item>
-            <Form.Item name="priority" label="默认优先级" tooltip="绑定到渠道分组时的默认调度优先级；若渠道分组内未单独设置，则按此默认值生效" rules={[{ required: true }]} style={{ flex: 1, marginBottom: 10 }}>
+            <Form.Item name="priority" label={t('ui_channels.default_priority')} tooltip={t('ui_channels.default_priority_tip')} rules={[{ required: true, message: t('ui_channels.enter_priority') }]} style={{ flex: 1, marginBottom: 10 }}>
               <InputNumber min={0} placeholder="0" style={{ width: '100%' }} />
             </Form.Item>
-            <Form.Item name="weight" label="默认权重" tooltip="绑定到渠道分组时的默认分流权重；若渠道分组内未单独设置，则按此默认值生效" rules={[{ required: true }]} style={{ flex: 1, marginBottom: 10 }}>
+            <Form.Item name="weight" label={t('ui_channels.default_weight')} tooltip={t('ui_channels.default_weight_tip')} rules={[{ required: true, message: t('ui_channels.enter_weight') }]} style={{ flex: 1, marginBottom: 10 }}>
               <InputNumber min={1} placeholder="1" style={{ width: '100%' }} />
             </Form.Item>
           </div>
 
-          <Form.Item label="额度限额" style={{ marginBottom: 10 }}>
+          <Form.Item label={t('ui_channels.quota_limits')} style={{ marginBottom: 10 }}>
             <Switch
-              checked={enableQuota}
+              aria-label={t('ui_channels.quota_limits')}
+            checked={enableQuota}
               onChange={(checked) => {
                 setEnableQuota(checked);
                 form.setFieldsValue({
@@ -2515,8 +2482,8 @@ const ChannelConfigs: React.FC = () => {
                   monthly_quota_limit: -1,
                 });
               }}
-              checkedChildren="已开启限额"
-              unCheckedChildren="默认不限额"
+              checkedChildren={t('ui_channels.limits_on')}
+              unCheckedChildren={t('ui_channels.no_default_limit')}
             />
           </Form.Item>
 
@@ -2542,7 +2509,7 @@ const ChannelConfigs: React.FC = () => {
                 const fieldValidator = (field: typeof quotaDeps[number]) => ({
                   validator: async (_: unknown, value: number | null) => {
                     if (value != null && Number(value) < -1) {
-                      throw new Error('额度不能小于 -1');
+                      throw new Error(t('ui_channels.invalid_quota'));
                     }
                     const latest = {
                       ...form.getFieldsValue([...quotaDeps]),
@@ -2558,24 +2525,24 @@ const ChannelConfigs: React.FC = () => {
                     };
 
                     if (field === 'daily_quota_limit' && isFiniteQuotaLimit(day)) {
-                      if (isFiniteQuotaLimit(week) && day > week) fail('日额度不能大于周额度');
-                      if (isFiniteQuotaLimit(month) && day > month) fail('日额度不能大于月额度');
-                      if (isFiniteQuotaLimit(total) && day > total) fail('日额度不能大于总额度');
+                      if (isFiniteQuotaLimit(week) && day > week) fail(quotaOrder(t, 'day', 'week'));
+                      if (isFiniteQuotaLimit(month) && day > month) fail(quotaOrder(t, 'day', 'month'));
+                      if (isFiniteQuotaLimit(total) && day > total) fail(quotaOrder(t, 'day', 'total'));
                     }
                     if (field === 'weekly_quota_limit' && isFiniteQuotaLimit(week)) {
-                      if (isFiniteQuotaLimit(month) && week > month) fail('周额度不能大于月额度');
-                      if (isFiniteQuotaLimit(total) && week > total) fail('周额度不能大于总额度');
-                      if (isFiniteQuotaLimit(day) && day > week) fail('周额度不能小于日额度');
+                      if (isFiniteQuotaLimit(month) && week > month) fail(quotaOrder(t, 'week', 'month'));
+                      if (isFiniteQuotaLimit(total) && week > total) fail(quotaOrder(t, 'week', 'total'));
+                      if (isFiniteQuotaLimit(day) && day > week) fail(quotaOrder(t, 'day', 'week'));
                     }
                     if (field === 'monthly_quota_limit' && isFiniteQuotaLimit(month)) {
-                      if (isFiniteQuotaLimit(total) && month > total) fail('月额度不能大于总额度');
-                      if (isFiniteQuotaLimit(week) && week > month) fail('月额度不能小于周额度');
-                      if (isFiniteQuotaLimit(day) && day > month) fail('月额度不能小于日额度');
+                      if (isFiniteQuotaLimit(total) && month > total) fail(quotaOrder(t, 'month', 'total'));
+                      if (isFiniteQuotaLimit(week) && week > month) fail(quotaOrder(t, 'week', 'month'));
+                      if (isFiniteQuotaLimit(day) && day > month) fail(quotaOrder(t, 'day', 'month'));
                     }
                     if (field === 'quota_limit' && isFiniteQuotaLimit(total)) {
-                      if (isFiniteQuotaLimit(month) && month > total) fail('总额度不能小于月额度');
-                      if (isFiniteQuotaLimit(week) && week > total) fail('总额度不能小于周额度');
-                      if (isFiniteQuotaLimit(day) && day > total) fail('总额度不能小于日额度');
+                      if (isFiniteQuotaLimit(month) && month > total) fail(quotaOrder(t, 'month', 'total'));
+                      if (isFiniteQuotaLimit(week) && week > total) fail(quotaOrder(t, 'week', 'total'));
+                      if (isFiniteQuotaLimit(day) && day > total) fail(quotaOrder(t, 'day', 'total'));
                     }
                   },
                 });
@@ -2584,24 +2551,24 @@ const ChannelConfigs: React.FC = () => {
                 const resetMinute = Number(form.getFieldValue('daily_reset_minute') ?? 0);
                 const resetCooldown = Number(form.getFieldValue('daily_reset_cooldown_minutes') ?? 0);
                 const tzSuffix = timedisplayOffsetSuffix(quotaTz);
-                const resetInline = formatDailyResetInline(resetHour, resetMinute, resetCooldown, tzSuffix);
+                const resetInline = formatDailyResetInline(t, resetHour, resetMinute, resetCooldown, tzSuffix);
                 const hh = String(Math.min(23, Math.max(0, resetHour))).padStart(2, '0');
                 const mm = String(Math.min(59, Math.max(0, resetMinute))).padStart(2, '0');
                 const resetTooltip = resetCooldown > 0
-                  ? `每天 ${hh}:${mm}${tzSuffix} 起，再冷却 ${resetCooldown} 分钟后清零日已用`
-                  : `每天 ${hh}:${mm}${tzSuffix} 清零日已用`;
+                  ? t('ui_channels.reset_after', { hour: hh, minute: mm, zone: tzSuffix, delay: resetCooldown })
+                  : t('ui_channels.reset_at', { hour: hh, minute: mm, zone: tzSuffix });
                 return (
                   <div
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: '1fr 1fr',
+                      gridTemplateColumns: screens.xs ? 'minmax(0, 1fr)' : '1fr 1fr',
                       columnGap: 12,
                       marginBottom: 4,
                     }}
                   >
                     <Form.Item
                       name="quota_limit"
-                      label="总额度"
+                      label={t('ui_channels.quota_total')}
                       initialValue={-1}
                       style={quotaItemStyle}
                       dependencies={quotaDeps as unknown as string[]}
@@ -2611,13 +2578,13 @@ const ChannelConfigs: React.FC = () => {
                       <InputNumber
                         min={-1}
                         style={{ width: '100%' }}
-                        formatter={formatQuotaLimitDisplay}
+                        formatter={value => Number(value) === -1 ? t('common.unlimited') : formatQuotaLimitDisplay(value)}
                         parser={parseQuotaLimitInput}
                       />
                     </Form.Item>
                     <Form.Item
                       name="monthly_quota_limit"
-                      label="月额度"
+                      label={t('ui_channels.quota_month')}
                       initialValue={-1}
                       style={quotaItemStyle}
                       dependencies={quotaDeps as unknown as string[]}
@@ -2627,13 +2594,13 @@ const ChannelConfigs: React.FC = () => {
                       <InputNumber
                         min={-1}
                         style={{ width: '100%' }}
-                        formatter={formatQuotaLimitDisplay}
+                        formatter={value => Number(value) === -1 ? t('common.unlimited') : formatQuotaLimitDisplay(value)}
                         parser={parseQuotaLimitInput}
                       />
                     </Form.Item>
                     <Form.Item
                       name="weekly_quota_limit"
-                      label="周额度"
+                      label={t('ui_channels.quota_week')}
                       initialValue={-1}
                       style={quotaItemStyle}
                       dependencies={quotaDeps as unknown as string[]}
@@ -2643,7 +2610,7 @@ const ChannelConfigs: React.FC = () => {
                       <InputNumber
                         min={-1}
                         style={{ width: '100%' }}
-                        formatter={formatQuotaLimitDisplay}
+                        formatter={value => Number(value) === -1 ? t('common.unlimited') : formatQuotaLimitDisplay(value)}
                         parser={parseQuotaLimitInput}
                       />
                     </Form.Item>
@@ -2659,7 +2626,7 @@ const ChannelConfigs: React.FC = () => {
                             verticalAlign: 'middle',
                           }}
                         >
-                          <span>日额度</span>
+                          <span>{t('ui_channels.quota_day')}</span>
                           <Tooltip title={resetTooltip}>
                             <Text
                               type="secondary"
@@ -2676,12 +2643,12 @@ const ChannelConfigs: React.FC = () => {
                               {resetInline}
                             </Text>
                           </Tooltip>
-                          <Tooltip title="配置日额度刷新时间与冷却">
+                          <Tooltip title={t('ui_channels.reset_hint')}>
                             <Button
                               type="link"
                               size="small"
                               icon={<SettingOutlined />}
-                              aria-label="配置日额度刷新"
+                              aria-label={t('ui_channels.configure_reset')}
                               onClick={(e) => {
                                 e.preventDefault();
                                 e.stopPropagation();
@@ -2708,7 +2675,7 @@ const ChannelConfigs: React.FC = () => {
                       <InputNumber
                         min={-1}
                         style={{ width: '100%' }}
-                        formatter={formatQuotaLimitDisplay}
+                        formatter={value => Number(value) === -1 ? t('common.unlimited') : formatQuotaLimitDisplay(value)}
                         parser={parseQuotaLimitInput}
                       />
                     </Form.Item>
@@ -2718,18 +2685,18 @@ const ChannelConfigs: React.FC = () => {
             </Form.Item>
           )}
 
-          <Form.Item name="base_url" label="端点基础地址 (Base URL)" rules={[{ required: true }]} style={{ marginBottom: 10 }}>
+          <Form.Item name="base_url" label={t('ui_channels.endpoint')} rules={[{ required: true, message: t('ui_channels.enter_endpoint') }]} style={{ marginBottom: 10 }}>
             <AutoComplete
               options={[
-                { value: 'https://ark.cn-beijing.volces.com', label: '火山方舟 (https://ark.cn-beijing.volces.com)' },
+                { value: 'https://ark.cn-beijing.volces.com', label: t('ui_channels.ark') + ' (https://ark.cn-beijing.volces.com)' },
                 { value: 'https://ark.ap-southeast.bytepluses.com', label: 'BytePlus(ap-southeast-1) (https://ark.ap-southeast.bytepluses.com)' },
                 { value: 'https://ark.eu-west.bytepluses.com', label: 'BytePlus(eu-west-1) (https://ark.eu-west.bytepluses.com)' },
-                { value: 'https://api-beijing.klingai.com', label: '可灵 (https://api-beijing.klingai.com)' },
-                { value: 'https://dashscope.aliyuncs.com', label: '阿里百炼 (https://dashscope.aliyuncs.com)' },
-                { value: 'https://vod.tencentcloudapi.com', label: '腾讯云 VOD AIGC (https://vod.tencentcloudapi.com)' },
-                { value: 'https://visual.volcengineapi.com', label: '即梦AI/火山CV (https://visual.volcengineapi.com)' },
+                { value: 'https://api-beijing.klingai.com', label: t('models.sys_names.kling') + ' (https://api-beijing.klingai.com)' },
+                { value: 'https://dashscope.aliyuncs.com', label: t('models.sys_names.bailian') + ' (https://dashscope.aliyuncs.com)' },
+                { value: 'https://vod.tencentcloudapi.com', label: t('models.sys_names.tencent') + ' VOD AIGC' + ' (https://vod.tencentcloudapi.com)' },
+                { value: 'https://visual.volcengineapi.com', label: t('models.sys_names.jimeng') + ' / ' + t('models.sys_names.volcengine') + ' CV' + ' (https://visual.volcengineapi.com)' },
               ]}
-              placeholder="选择预设或自由输入"
+              placeholder={t('ui_channels.pick_or_enter')}
               onChange={(val) => {
                 if (isVolcengineBaseUrl(val) && !form.getFieldValue('upstream_system')) {
                   form.setFieldsValue({ upstream_system: '火山引擎' });
@@ -2743,19 +2710,19 @@ const ChannelConfigs: React.FC = () => {
           </Form.Item>
           <Form.Item
             name="api_key"
-            label="请求鉴权密钥 (API Key)"
+            label={t('ui_channels.request_key')}
             style={{ marginBottom: 10 }}
           >
             <Input.Password
               autoComplete="new-password"
-              placeholder={editingConfig ? '保持当前密钥或输入新值覆盖' : 'API Key / sk-... / access_key:secret_key'}
+              placeholder={editingConfig ? t('ui_channels.keep_key') : 'API Key / sk-... / access_key:secret_key'}
             />
           </Form.Item>
-          <Form.Item name="upstream_system" label="上游系统" style={{ marginBottom: 10 }}>
+          <Form.Item name="upstream_system" label={t('ui_channels.upstream_system')} style={{ marginBottom: 10 }}>
             <Select
               allowClear
-              placeholder="可选"
-              options={UPSTREAM_SYSTEM_OPTIONS}
+              placeholder={t('ui_channels.optional')}
+              options={upstreamSystemOptions}
               onChange={(val) => {
                 form.setFieldsValue({ upstream_system: val });
                 if (val === 'newapi') {
@@ -2799,14 +2766,14 @@ const ChannelConfigs: React.FC = () => {
               >
                 <Space size={6} wrap>
                   <span style={{ fontSize: 13, fontWeight: 600, color: isLight ? '#262626' : '#d9d9d9' }}>
-                    火山引擎账户凭证（查询上游账户余额）
+                    {t('ui_channels.volc_credentials')}
                   </span>
                   {modalVolcBalance !== null && modalVolcBalance !== undefined && (
                     <Tag
                       color={modalVolcBalance > 0 ? 'success' : 'error'}
                       style={{ margin: 0, fontWeight: 600, fontSize: 11, borderRadius: 4 }}
                     >
-                      可用余额: ¥{Number(modalVolcBalance).toFixed(2)}
+                      {t('ui_channels.available_yuan')}{Number(modalVolcBalance).toFixed(2)}
                     </Tag>
                   )}
                 </Space>
@@ -2819,27 +2786,27 @@ const ChannelConfigs: React.FC = () => {
                   onClick={handleModalQueryVolcBalance}
                   style={{ height: 22, fontSize: 11, padding: '0 8px' }}
                 >
-                  查询账户余额
+                  {t('ui_channels.check_balance')}
                 </Button>
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: screens.xs ? '1fr' : '1fr 1fr', gap: 12 }}>
                 <Form.Item
                   name="volc_ak"
-                  label="Access Key ID (AK)"
-                  tooltip="火山引擎访问控制 (IAM) 密钥管理中的 Access Key ID，用于调用 QueryBalanceAcct 接口获取账户可用余额"
+                  label={t('ui_channels.access_id')}
+                  tooltip={t('ui_channels.ak_hint')}
                   style={{ marginBottom: 4 }}
                 >
-                  <Input placeholder="例如：AKLT..." allowClear autoComplete="off" />
+                  <Input placeholder={t('ui_channels.ak_example')} allowClear autoComplete="off" />
                 </Form.Item>
                 <Form.Item
                   name="volc_sk"
-                  label="Secret Access Key (SK)"
-                  tooltip="火山引擎访问控制 (IAM) 密钥管理中的 Secret Access Key"
+                  label={t('ui_channels.access_secret')}
+                  tooltip={t('ui_channels.sk_hint')}
                   style={{ marginBottom: 4 }}
                 >
                   <Input.Password
                     autoComplete="new-password"
-                    placeholder={editingConfig?.has_volc_credentials ? '保持当前 Secret Key 或输入新值覆盖' : '填写 Secret Access Key'}
+                    placeholder={editingConfig?.has_volc_credentials ? t('ui_channels.keep_secret') : t('ui_channels.enter_secret')}
                     allowClear
                   />
                 </Form.Item>
@@ -2851,31 +2818,31 @@ const ChannelConfigs: React.FC = () => {
               <div style={{ display: 'grid', gridTemplateColumns: screens.xs ? '1fr' : '180px 1fr', gap: 12 }}>
                 <Form.Item
                   name="upstream_user_id"
-                  label="上游用户 ID"
-                  tooltip="NewAPI 个人设置中的用户数字 ID（作为 New-Api-User 请求头，配合系统访问令牌拉取账号私有分组与 VIP 专属折扣倍率）"
+                  label={t('ui_channels.upstream_user_id')}
+                  tooltip={t('ui_channels.upstream_user_id_hint')}
                   style={{ marginBottom: 10 }}
                 >
-                  <Input placeholder="可选，如 509" allowClear />
+                  <Input placeholder={t('ui_channels.example_id')} allowClear />
                 </Form.Item>
                 <Form.Item
                   name="upstream_access_token"
-                  label="系统访问令牌 (拉取专属分组倍率)"
-                  tooltip="NewAPI「个人设置 → 安全设置 → 系统访问令牌」；填写后将通过 /api/user/self/groups 拉取当前账号专属分组与 VIP 折后倍率，不影响上方模型转发密钥"
+                  label={t('ui_channels.system_token')}
+                  tooltip={t('ui_channels.token_hint')}
                   style={{ marginBottom: 10 }}
                 >
                   <Input.Password
                     autoComplete="new-password"
-                    placeholder={editingConfig?.has_upstream_access_token ? '保持当前系统访问令牌或输入新值覆盖' : '可选，填写后拉取账号私有/VIP专属分组倍率'}
+                    placeholder={editingConfig?.has_upstream_access_token ? t('ui_channels.keep_token') : t('ui_channels.token_placeholder')}
                     allowClear
                   />
                 </Form.Item>
               </div>
-              <div style={{ display: 'flex', gap: 12, alignItems: 'flex-start' }}>
+              <div className="channel-settings-row" style={{ display: 'flex', gap: 12, alignItems: 'flex-start' }}>
                 <Form.Item
                   name="upstream_group"
                   label={
                     <Space size={6} wrap>
-                      <span>同步分组倍率</span>
+                      <span>{t('ui_channels.sync_groups')}</span>
                       {editingConfig?.id ? (
                         <Popover
                           placement="bottomLeft"
@@ -2892,27 +2859,28 @@ const ChannelConfigs: React.FC = () => {
                           content={renderSyncLogsList(editingConfig)}
                         >
                           <Tag
+                            role="button" tabIndex={0} onKeyDown={activateWithKeyboard}
                             color="processing"
                             style={{ margin: 0, padding: '0 5px', fontSize: 11, height: 18, lineHeight: '16px', borderRadius: 4, cursor: 'pointer' }}
                           >
-                            历史记录 ({(syncLogsMap[editingConfig.id] || []).length})
+                            {t('ui_channels.history')} ({(syncLogsMap[editingConfig.id] || []).length})
                           </Tag>
                         </Popover>
                       ) : null}
                       {editingConfig?.upstream_synced_at ? (
                         <Text type="secondary" style={{ fontSize: 11, fontWeight: 400 }}>
-                          上次同步: {formatApiDateTime(editingConfig.upstream_synced_at)}
+                          {t('ui_channels.last_sync')} {formatApiDateTime(editingConfig.upstream_synced_at)}
                         </Text>
                       ) : null}
                     </Space>
                   }
-                  extra="选中后写入上方「渠道倍率」"
+                  extra={t('ui_channels.apply_selected')}
                   style={{ flex: 1, marginBottom: 10 }}
                 >
                   <Select
                     allowClear
                     showSearch
-                    placeholder={upstreamGroups.length ? '选择要同步的分组' : '先拉取分组倍率'}
+                    placeholder={upstreamGroups.length ? t('ui_channels.select_sync_group') : t('ui_channels.fetch_first')}
                     optionFilterProp="label"
                     onChange={(value) => {
                       form.setFieldsValue({ upstream_group: value || '' });
@@ -2937,7 +2905,7 @@ const ChannelConfigs: React.FC = () => {
                     onClick={() => loadUpstreamGroups(undefined, false)}
                     style={{ width: '100%' }}
                   >
-                    拉取分组
+                    {t('ui_channels.fetch_groups')}
                   </Button>
                 </Form.Item>
               </div>
@@ -2951,21 +2919,21 @@ const ChannelConfigs: React.FC = () => {
                 }}
               >
                 <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 8, color: isLight ? '#262626' : '#d9d9d9', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <span>计价货币换算设置</span>
-                  <Tooltip title="针对 NewAPI 上游以人民币定价（如 GPT 3倍率 代表 3元/刀）或美元定价，折算为本站对应货币实际倍率/折扣">
+                  <span>{t('ui_channels.currency_conversion')}</span>
+                  <Tooltip title={t('ui_channels.conversion_hint')}>
                     <span style={{ fontSize: 12, fontWeight: 'normal', color: '#1890ff', cursor: 'pointer' }}>
-                      换算说明
+                      {t('ui_channels.conversion_info')}
                     </span>
                   </Tooltip>
                 </div>
                 <div style={{ display: 'grid', gridTemplateColumns: screens.xs ? '1fr' : 'repeat(3, 1fr)', gap: 12 }}>
                   <Form.Item
                     name="upstream_currency"
-                    label="上游计价货币"
+                    label={t('ui_channels.upstream_currency')}
                     style={{ marginBottom: 6 }}
                   >
                     <Select
-                      options={UPSTREAM_CURRENCY_OPTIONS}
+                      options={upstreamCurrencyOptions}
                       style={{ width: '100%' }}
                       onChange={(val) => {
                         form.setFieldsValue({ upstream_currency: val });
@@ -2975,11 +2943,11 @@ const ChannelConfigs: React.FC = () => {
                   </Form.Item>
                   <Form.Item
                     name="site_currency"
-                    label="本站计价货币"
+                    label={t('ui_channels.site_currency')}
                     style={{ marginBottom: 6 }}
                   >
                     <Select
-                      options={SITE_CURRENCY_OPTIONS}
+                      options={siteCurrencyOptions}
                       style={{ width: '100%' }}
                       onChange={(val) => {
                         form.setFieldsValue({ site_currency: val });
@@ -2989,15 +2957,15 @@ const ChannelConfigs: React.FC = () => {
                   </Form.Item>
                   <Form.Item
                     name="upstream_currency_rate"
-                    label="换算汇率"
-                    tooltip="上游货币兑换本站货币的汇率，例如 1 USD = 7.2 CNY 时填 7.2"
+                    label={t('ui_channels.exchange_rate')}
+                    tooltip={t('ui_channels.exchange_rate_hint')}
                     style={{ marginBottom: 6 }}
                   >
                     <InputNumber
                       min={0.0001}
                       step={0.1}
                       precision={4}
-                      placeholder="如 7.2000"
+                      placeholder={t('ui_channels.exchange_example')}
                       style={{ width: '100%' }}
                       onChange={(val) => {
                         const num = Number(val);
@@ -3036,22 +3004,22 @@ const ChannelConfigs: React.FC = () => {
                       }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span style={{ fontWeight: 600 }}>换算规则：</span>
+                        <span style={{ fontWeight: 600 }}>{t('ui_channels.conversion_rule')}</span>
                         <span>
                           {isCnyToUsd ? (
-                            `上游 RMB 倍率 ÷ 汇率 (${cRate}) = 本站 USD 折扣倍率`
+                            t('ui_channels.to_usd', { rate: cRate })
                           ) : isUsdToCny ? (
-                            `上游 USD 倍率 × 汇率 (${cRate}) = 本站 CNY 倍率`
+                            t('ui_channels.to_cny', { rate: cRate })
                           ) : !uCurr || !sCurr || uCurr === sCurr ? (
-                            '上游与本站币种一致，按 1:1 原样继承，无需换算'
+                            t('ui_channels.inherit_currency')
                           ) : (
-                            `上游倍率 ÷ 汇率 (${cRate}) = 本站折算倍率`
+                            t('ui_channels.converted_rate', { rate: cRate })
                           )}
                         </span>
                       </div>
                       <div style={{ marginTop: 4, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         <span style={{ fontWeight: 600 }}>
-                          {currentGroup ? `分组核算 (${currentGroup.name})：` : (upstreamGroup ? `分组核算 (${upstreamGroup})：` : '核算预览：')}
+                          {currentGroup ? t('ui_channels.group_estimate', { group: currentGroup.name }) : (upstreamGroup ? t('ui_channels.group_estimate', { group: upstreamGroup }) : t('ui_channels.preview'))}
                         </span>
                         <span>
                           {sampleRatio}x
@@ -3060,42 +3028,44 @@ const ChannelConfigs: React.FC = () => {
                         </span>
                         {isCnyToUsd && (
                           <Tag color="blue" style={{ margin: 0, padding: '0 5px', fontSize: 11, height: 20, lineHeight: '18px', borderRadius: 4 }}>
-                            相当于官方 {(converted * 10).toFixed(2)} 折
+                            {t('ui_channels.list_price', { percent: (converted * 100).toFixed(2) })}
                           </Tag>
                         )}
                         {addVal > 0 && (
                           <Tag color="orange" style={{ margin: 0, padding: '0 5px', fontSize: 11, height: 20, lineHeight: '18px', borderRadius: 4 }}>
-                            ＋增量 {addVal} ➔ 最终 {finalFormatted}x
+                            {t('ui_channels.adjusted_rate', { increment: addVal, final: finalFormatted })}
                           </Tag>
                         )}
                         <Tag
+                          role="button" tabIndex={0} onKeyDown={activateWithKeyboard}
                           color="green"
                           style={{ margin: 0, padding: '0 6px', fontSize: 11, height: 20, lineHeight: '18px', borderRadius: 4, cursor: 'pointer' }}
                           onClick={() => updateCalculatedRate()}
-                          title="点击可重新触发写入上方渠道倍率"
+                          title={t('ui_channels.reapply_rate')}
                         >
-                          已实时更新到渠道倍率: {finalFormatted}x
+                          {t('ui_channels.applied_rate')} {finalFormatted}x
                         </Tag>
                       </div>
                     </div>
                   );
                 })()}
               </div>
-              <div style={{ display: 'flex', gap: 12 }}>
+              <div className="channel-settings-row" style={{ display: 'flex', gap: 12 }}>
                 <Form.Item
                   name="upstream_sync_interval_minutes"
-                  label="同步间隔（分钟）"
-                  extra="0 为不自动同步"
+                  label={t('ui_channels.sync_interval')}
+                  extra={t('ui_channels.zero_sync')}
                   style={{ flex: 1, marginBottom: 10 }}
                 >
                   <InputNumber min={0} max={10080} precision={0} placeholder="0" style={{ width: '100%' }} />
                 </Form.Item>
-                <Form.Item label="同步后叠加增量" style={{ flex: 1, marginBottom: 10 }}>
+                <Form.Item label={t('ui_channels.add_after_sync')} style={{ flex: 1, marginBottom: 10 }}>
                   <Space.Compact style={{ width: '100%' }}>
                     <div style={{ display: 'flex', alignItems: 'center', paddingRight: 8 }}>
                       <Switch
                         size="small"
-                        checked={syncAddEnabled}
+                        aria-label={t('ui_channels.add_after_sync')}
+                      checked={syncAddEnabled}
                         onChange={(checked) => {
                           setSyncAddEnabled(checked);
                           const nextAdd = checked ? Number(form.getFieldValue('upstream_sync_rate_add') || 0) : 0;
@@ -3106,6 +3076,7 @@ const ChannelConfigs: React.FC = () => {
                     </div>
                     <Form.Item name="upstream_sync_rate_add" noStyle>
                       <InputNumber
+                        aria-label={t('ui_channels.add_after_sync')}
                         min={0}
                         step={0.01}
                         precision={4}
@@ -3146,35 +3117,36 @@ const ChannelConfigs: React.FC = () => {
           <Form.Item
             name="remark"
             label={
-              <Tooltip title="记录渠道归属、适用场景等，方便查阅">
-                <span>备注说明</span>
+              <Tooltip title={t('ui_channels.notes_hint')}>
+                <span>{t('common.remark')}</span>
               </Tooltip>
             }
             style={{ marginBottom: 10 }}
           >
-            <Input.TextArea rows={1} placeholder="例如：图片生成主通道..." autoSize={{ minRows: 1, maxRows: 3 }} />
+            <Input.TextArea rows={1} placeholder={t('ui_channels.notes_example')} autoSize={{ minRows: 1, maxRows: 3 }} />
           </Form.Item>
           <Form.Item
             name="status"
-            label="状态"
+            label={t('common.status')}
             initialValue={1}
             valuePropName="checked"
             getValueFromEvent={(checked: boolean) => (checked ? 1 : 0)}
             getValueProps={(value) => ({ checked: value !== 0 })}
             style={{ marginBottom: 0 }}
           >
-            <Switch checkedChildren={t('common.active')} unCheckedChildren={t('common.disabled')} />
+            <Switch aria-label={t('common.status')} checkedChildren={t('common.enabled')} unCheckedChildren={t('common.disabled')} />
           </Form.Item>
         </Form>
       </Modal>
 
       <Modal
-        title="日额度刷新设置"
+        className="channel-dialog"
+        title={t('ui_channels.daily_reset')}
         open={dailyResetModalOpen}
         onCancel={() => setDailyResetModalOpen(false)}
         onOk={saveDailyResetModal}
-        okText="保存"
-        cancelText="取消"
+        okText={t('common.save')}
+        cancelText={t('common.cancel')}
         width={360}
         destroyOnHidden
         getContainer={() => document.body}
@@ -3182,35 +3154,37 @@ const ChannelConfigs: React.FC = () => {
       >
         <Form layout="vertical" size="small" style={{ marginTop: 8 }}>
           <Form.Item
-            label={`每天刷新时间点${timedisplayOffsetSuffix(quotaTz)}`}
+            label={t('ui_channels.reset_time', { zone: timedisplayOffsetSuffix(quotaTz) })}
             style={{ marginBottom: 12 }}
           >
             <TimePicker
+              aria-label={t('ui_channels.reset_time', { zone: timedisplayOffsetSuffix(quotaTz) })}
               format="HH:mm"
               allowClear={false}
               style={{ width: '100%' }}
               getPopupContainer={(node) => node.parentElement || document.body}
               value={dayjs().hour(dailyResetDraft.hour).minute(dailyResetDraft.minute).second(0)}
-              onChange={(t) => {
+              onChange={(time) => {
                 setDailyResetDraft((prev) => ({
                   ...prev,
-                  hour: t ? t.hour() : 0,
-                  minute: t ? t.minute() : 0,
+                  hour: time ? time.hour() : 0,
+                  minute: time ? time.minute() : 0,
                 }));
               }}
             />
           </Form.Item>
           <Form.Item
-            label="刷新冷却（分钟）"
-            extra="到达时间点后再等待该时长才清零日已用"
+            label={t('ui_channels.reset_delay')}
+            extra={t('ui_channels.delay_hint')}
             style={{ marginBottom: 8 }}
           >
             <InputNumber
+              aria-label={t('ui_channels.reset_delay')}
               min={0}
               max={1440}
               placeholder="0"
               style={{ width: '100%' }}
-              addonAfter="分钟"
+              addonAfter={t('ui_channels.minutes')}
               value={dailyResetDraft.cooldown}
               onChange={(v) => setDailyResetDraft((prev) => ({
                 ...prev,
@@ -3219,13 +3193,14 @@ const ChannelConfigs: React.FC = () => {
             />
           </Form.Item>
           <Text type="secondary" style={{ fontSize: 11 }}>
-            按站点运营时区计算（非系统底层 UTC）；默认 00:00 / 冷却 0 即自然日刷新
+            {t('ui_channels.reset_hint_zone')}
           </Text>
         </Form>
       </Modal>
 
       <Modal
-        title="复制上游渠道配置"
+        className="channel-dialog"
+        title={t('ui_channels.copy_upstream')}
         open={!!copyTarget}
         onCancel={() => setCopyTarget(null)}
         onOk={handleCopy}
@@ -3237,12 +3212,13 @@ const ChannelConfigs: React.FC = () => {
         width={440}
       >
         <div style={{ padding: '8px 0' }}>
-          <Text type="secondary">请输入复制后的新上游渠道配置名称，其余参数与密钥将完整保留：</Text>
+          <Text type="secondary">{t('ui_channels.copy_hint')}</Text>
           <Input
             style={{ marginTop: 12 }}
+            aria-label={t('ui_channels.new_config_name')}
             value={copyName}
             onChange={(e) => setCopyName(e.target.value)}
-            placeholder={copyTarget?.name || '请输入新的配置名称'}
+            placeholder={copyTarget?.name || t('ui_channels.new_config_name')}
             onPressEnter={handleCopy}
             autoFocus
           />

@@ -13,6 +13,8 @@ Hệ thống đã đóng gói toàn diện các giao diện xử lý đa phươn
 | Tra cứu Trạng thái Nhiệm vụ Video Bất đồng bộ | `/v1/video/generations/{task_id}` | `GET` | Tương thích OpenAI |
 | Hủy Nhiệm vụ Video Bất đồng bộ | `/v1/video/generations/{task_id}` | `DELETE` | Tương thích OpenAI |
 | Tổng hợp Giọng nói từ Văn bản (Text-to-Speech) | `/v1/audio/speech` | `POST` | Tương thích OpenAI |
+| Chuyển âm thanh thành văn bản (`multipart/form-data`, `file` + `model`) | `/v1/audio/transcriptions` | `POST` | Tương thích OpenAI |
+| Dịch âm thanh sang tiếng Anh (`multipart/form-data`, `file` + `model`) | `/v1/audio/translations` | `POST` | Tương thích OpenAI |
 | Tra cứu Hạn mức Khả dụng của Token | `/v1/balance` | `GET` | Thông tin Tài khoản |
 | Tra cứu Tổng Số dư Tài khoản | `/v1/user/balance` | `GET` | Thông tin Tài khoản |
 | Danh sách Mô hình Khả dụng | `/v1/models` | `GET` | Thông tin Tài khoản |

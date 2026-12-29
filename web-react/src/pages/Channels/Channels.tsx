@@ -1,11 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ModelSelector from '../../components/ModelSelector';
-import { Table, Button, Space, Tag, Modal, Form, Input, InputNumber, message, Popconfirm, Card, Typography, Select, Row, Col, Switch, Grid, Segmented, Tooltip, Divider, Alert, List, Progress, Checkbox, Spin, Radio, Popover } from 'antd';
+import { EditorOptions, ReloadChoices, useRefreshOnReturn } from '../../components/Models/EditorOptions';
+import { QueryGuard, isRequestAborted } from '../../utils/queryGuard';
+import { Table, Button, Space, Tag, Modal, Form, Input, InputNumber, message, Popconfirm, Card, Typography, Select, Row, Col, Switch, Grid, Segmented, Tooltip, Divider, Alert, List, Checkbox, Spin, Radio, Popover } from 'antd';
 import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
 import { listPagination, useListPager } from '../../components/ListPagination';
 import { TableStickyHorizontalScroll } from '../../components/TableStickyHorizontalScroll';
-import { PlusOutlined, EditOutlined, DeleteOutlined, ArrowLeftOutlined, ArrowRightOutlined, CloseOutlined, UnorderedListOutlined, AppstoreOutlined, PlayCircleOutlined, SearchOutlined, ApartmentOutlined, CloudServerOutlined, CloudDownloadOutlined, SettingOutlined, ThunderboltOutlined, ReloadOutlined, ClearOutlined, StopOutlined, ExperimentOutlined, VideoCameraOutlined, CalculatorOutlined, CheckSquareOutlined, CheckCircleOutlined } from '@ant-design/icons';
+import { PlusOutlined, EditOutlined, DeleteOutlined, CloseOutlined, UnorderedListOutlined, AppstoreOutlined, PlayCircleOutlined, SearchOutlined, ApartmentOutlined, CloudServerOutlined, CloudDownloadOutlined, SettingOutlined, ThunderboltOutlined, ReloadOutlined, ClearOutlined, StopOutlined, ExperimentOutlined, VideoCameraOutlined, CalculatorOutlined, CheckSquareOutlined, CheckCircleOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
+import { activateWithKeyboard, matchesProviderName, useLocalizedErrors } from './channelLabels';
+import './channelControls.css';
 import { useNavigate, useLocation, useParams, useSearchParams, Navigate } from 'react-router-dom';
 import { isAxiosError, type AxiosRequestConfig } from 'axios';
 import request from '../../utils/request';
@@ -13,71 +18,23 @@ import {
   type ChannelCircuits, type CircuitMap, type ResetResult,
   circuitAction, circuitObservation, clearedCount, indexCircuits, openCircuits, resetBody,
 } from './channelCircuits';
-import { localizeFeatureTag } from '../../utils/language';
+import { localizeClassificationName, localizeFeatureTag, toDisplayLocale } from '../../utils/language';
 import { modelMatchesKeyword } from '../../utils/modelKeywordMatch';
 import useSettingsStore from '../../store/settings';
-import type { Channel, ChannelCategory, ServiceGroup } from '../../types';
+import type { Channel, ChannelCategory, ChannelConfig, ServiceGroup } from '../../types';
 import { useThemeStore } from '../../store/theme';
 import ChannelCategoryManager from '../../components/Channels/ChannelCategoryManager';
 import { ChannelBillingSimulator } from './components/ChannelBillingSimulator';
 import { channelAnalysisPath, channelEditPath, channelListPath, channelNewPath } from './channelPaths';
-import { getStorageProvider, STORAGE_PROVIDERS } from '../../components/Storage';
-import {
-  parseQuotaLimitInput,
-  formatQuotaLimitDisplay,
-  validateQuotaHierarchy,
-  isFiniteQuotaLimit,
-  quotaPeriodItems,
-  quotaRingPercent,
-  QUOTA_RING_BLUE,
-} from '../../utils/quotaPeriod';
-
-/** 站点已配齐凭证的对象存储（按 STORAGE_PROVIDERS 扩展；字段与后端 from_settings_for 一致） */
-function siteConfiguredProviders(storage: Record<string, any> | null | undefined) {
-  if (!storage) return [];
-  return STORAGE_PROVIDERS.filter((p) => {
-    const f = p.fieldKeys;
-    return [f.keyId, f.keySecret, f.endpoint, f.region, f.bucket]
-      .every((k) => String(storage[k] || '').trim());
-  });
-}
+import { AliasEditor, LimitFields, RuleEditor } from './components/ChannelRuntimeEditor';
+import { limitPatch, readLimits, selectRules } from './channelRuntime';
+import { selectedTargetIds, targetChanges, updateTargetStatus } from './targetSettings';
 
 const { Title, Text } = Typography;
 const { Option } = Select;
 const { useBreakpoint } = Grid;
 
-// 暂时在渠道新建/编辑页隐藏「调度与协议策略」与「转发协议与计费覆盖」，统一在 /admin/models 模型列表配置。
-const SHOW_CHANNEL_PROTOCOL_AND_STRATEGY = false;
-
-/** 视频/图片默认基准分辨率档与快捷扩展池 */
-const VIDEO_RES_PRESETS = ['480p', '720p', '1080p'] as const;
-const IMAGE_RES_PRESETS = ['1k', '2k', '4k'] as const;
-const VIDEO_EXTRA_TAGS = ['540p', '2k', '4k'] as const;
-
-/** 与后端 normalize_resolution_label 对齐，保证存库 key 能命中请求分辨率 */
-function normalizeResKey(raw: string): string {
-  let res = raw.trim().toLowerCase().replace(/\*/g, 'x');
-  if (res && /^[0-9]+$/.test(res)) res += 'p';
-  return res;
-}
-
-/** 高级分辨率输入框占位指引：仅对视频核心档位提示底座，图片模型保持简明 */
-function resPlaceholder(res: string, isVideo?: boolean): string {
-  if (isVideo) {
-    if (res === '480p') return '480p 上游模型名（出 480p 原画）';
-    if (res === '720p') return '720p 对应上游模型（级联通常为 480p 底座模型）';
-    if (res === '1080p') return '1080p 对应上游模型（级联通常为 720p 底座模型）';
-    if (res === '2k' || res === '4k') return `${res} 对应上游模型（级联通常为 1080p 底座模型）`;
-  }
-  return `${res} 上游模型名`;
-}
-
-type ResModelMapping = Record<string, Record<string, Record<string, string>>>;
-
 const isFilled = (v: unknown) => !!v && String(v).trim().length > 0;
-const countFilled = (obj?: Record<string, unknown> | null) =>
-  Object.values(obj || {}).filter(isFilled).length;
-
 const COMFYUI_DISPATCH_DEFAULT = 'priority_weight';
 
 function parseComfyuiServerIds(cfg: Record<string, any> | undefined): number[] {
@@ -92,77 +49,14 @@ function parseComfyuiServerIds(cfg: Record<string, any> | undefined): number[] {
   return n > 0 ? [n] : [];
 }
 
-function formatMeltdownRemain(sec: number): string {
+function formatMeltdownRemain(t: TFunction, sec: number): string {
   const n = Math.max(0, Math.floor(sec));
   const h = Math.floor(n / 3600);
   const m = Math.floor((n % 3600) / 60);
   const s = n % 60;
-  if (h > 0) return `${h}小时${m}分${String(s).padStart(2, '0')}秒`;
-  if (m > 0) return `${m}分${String(s).padStart(2, '0')}秒`;
-  return `${s}秒`;
-}
-
-/** 设置/删除某模型某 scope 的分辨率映射表 */
-function patchResScope(
-  prev: ResModelMapping,
-  modelId: string,
-  scope: string,
-  map: Record<string, string> | null,
-): ResModelMapping {
-  const scopes = { ...(prev[modelId] || {}) };
-  if (!map || Object.keys(map).length === 0) delete scopes[scope];
-  else scopes[scope] = map;
-  if (Object.keys(scopes).length === 0) {
-    const next = { ...prev };
-    delete next[modelId];
-    return next;
-  }
-  return { ...prev, [modelId]: scopes };
-}
-
-/** 读入/保存共用：规范化分辨率 key、去掉空值；按当前模式（HA 子渠 vs 普通单渠 default）严格隔离并过滤已解绑子渠 */
-function cleanResModelMapping(
-  raw: ResModelMapping | Record<string, any> | null | undefined,
-  allowedSubIds?: number[],
-  isHaGroup?: boolean,
-): ResModelMapping {
-  const cleaned: ResModelMapping = {};
-  for (const [modelId, scopes] of Object.entries(raw || {})) {
-    const validScopes: Record<string, Record<string, string>> = {};
-    for (const [scope, resMap] of Object.entries((scopes || {}) as Record<string, Record<string, string>>)) {
-      if (isHaGroup === true) {
-        if (scope === 'default') continue;
-        if (allowedSubIds && !allowedSubIds.includes(Number(scope))) continue;
-      } else if (isHaGroup === false) {
-        if (scope !== 'default') continue;
-      } else if (scope !== 'default' && allowedSubIds && !allowedSubIds.includes(Number(scope))) {
-        continue;
-      }
-      const validRes: Record<string, string> = {};
-      for (const [res, alias] of Object.entries(resMap || {})) {
-        const key = normalizeResKey(String(res || ''));
-        if (key && isFilled(alias)) validRes[key] = String(alias).trim();
-      }
-      if (Object.keys(validRes).length > 0) validScopes[scope] = validRes;
-    }
-    if (Object.keys(validScopes).length > 0) cleaned[modelId] = validScopes;
-  }
-  return cleaned;
-}
-
-/** 按模型类型推荐基准分辨率档（优先模型类型，其次名称/id，最后渠道分类） */
-function resPresetsForHint(...hints: Array<string | null | undefined>): string[] {
-  for (const h of hints) {
-    const n = (h || '').toLowerCase();
-    if (!n) continue;
-    if (/视|video|seedance|kling|runway|luma|minimax.?video/.test(n)) return [...VIDEO_RES_PRESETS];
-    if (/图|image|dall|flux|midjourney|sdxl|gpt-image|imagen/.test(n)) return [...IMAGE_RES_PRESETS];
-  }
-  return [...IMAGE_RES_PRESETS];
-}
-
-function resScopeKey(modelId: string, scope: string) {
-  return `${modelId}:${scope}`;
+  if (h > 0) return t('ui_channels.hours_left', { hours: h, minutes: m, seconds: String(s).padStart(2, '0') });
+  if (m > 0) return t('ui_channels.minutes_left', { minutes: m, seconds: String(s).padStart(2, '0') });
+  return t('ui_channels.seconds_left', { seconds: s });
 }
 
 /** 已选条目对应的当前模型请求 ID；模型表还没对上时保持原 key */
@@ -311,11 +205,18 @@ function locateChannelIdsByModel(
 const Channels: React.FC = () => {
   const { themeMode } = useThemeStore();
   const isLight = themeMode === 'light';
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const displayLocale = toDisplayLocale(i18n.language);
+  const observedAt = (row?: ChannelCircuits) => circuitObservation(t, row, displayLocale);
+  const formatChannelTime = (raw?: string | null) => {
+    if (!raw) return '-';
+    const date = new Date(raw);
+    return Number.isNaN(date.getTime()) ? raw : date.toLocaleString(displayLocale, {
+      year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+    });
+  };
   const { settings } = useSettingsStore();
-  const currencySymbol = settings?.currency?.currency_symbol || '$';
   const adminPath = settings?.site?.admin_path || 'admin';
-  const quotaTz = settings?.site?.default_timezone || 'Asia/Shanghai';
   const [channels, setChannels] = useState<Channel[]>([]);
   const [viewMode, setViewMode] = useState<'list' | 'card'>(() => {
     return (localStorage.getItem('channels_view_mode') as 'list' | 'card') || 'card';
@@ -327,6 +228,8 @@ const Channels: React.FC = () => {
   const [unlistedModels, setUnlistedModels] = useState<any[]>([]);
   const [availableUserLevels, setAvailableUserLevels] = useState<any[]>([]);
   const [presets, setPresets] = useState<any[]>([]);
+  const [presetsLoading, setPresetsLoading] = useState(false);
+  const presetQuery = useRef(new QueryGuard());
   const [activePlugins, setActivePlugins] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [editingChannel, setEditingChannel] = useState<Channel | null>(null);
@@ -340,6 +243,7 @@ const Channels: React.FC = () => {
   const isEditRoute = /\/channels\/edit\/[^/]+$/.test(normalizedPath);
   const routeEditId = isEditRoute ? routeParamId : undefined;
   const isEditorOpen = isNewRoute || isEditRoute;
+  useLocalizedErrors(form, t, isEditorOpen);
   const editQueryId = searchParams.get('edit');
 
   const handleCloseModal = () => {
@@ -350,34 +254,44 @@ const Channels: React.FC = () => {
     }
   };
   const [showMapping, setShowMapping] = useState(false);
-  const [activeMappingInputs, setActiveMappingInputs] = useState<string[]>([]);
   const [modelMappingState, setModelMappingState] = useState<Record<string, string>>({});
   // 高可用渠道组：编辑态按已选 mid 存 { mid: { sub_channel_id: alias } }，保存时写成 model_id
   const [haModelMappingState, setHaModelMappingState] = useState<Record<string, Record<string, string>>>({});
-  // 分辨率映射：编辑态 { mid: { "default"|subId: { "480p"|"1k": alias } } }
-  const [resModelMappingState, setResModelMappingState] = useState<ResModelMapping>({});
-  const [expandedHaModels, setExpandedHaModels] = useState<string[]>([]);
-  // 展开的分辨率高级面板 key：`${modelId}:${scopeKey}`
-  const [expandedResScopes, setExpandedResScopes] = useState<string[]>([]);
-  // 用户动态添加的分辨率项：{ `${modelId}:${scope}`: ['540p', '1024x1024'] }
-  const [customResScopes, setCustomResScopes] = useState<Record<string, string[]>>({});
   const [submitting, setSubmitting] = useState(false);
   const screens = useBreakpoint();
   const [isExcludeMode, setIsExcludeMode] = useState(false);
-  const [activeRightPanel, setActiveRightPanel] = useState<'models' | 'levels' | 'protocol' | 'mapping' | 'presets'>('models');
+  const panelTitles = {
+    models: t('channels.select_models'),
+    presets: t('channels.select_upstream_channel'),
+    mapping: t('channels.mapping_title'),
+    protocol: t('channels.policy_overrides'),
+    levels: t('tokens.routing_group'),
+  };
+  type ChannelPanel = keyof typeof panelTitles;
+  const [activeRightPanel, setActiveRightPanel] = useState<ChannelPanel>('models');
+  const mobileEditor = !(screens.md ?? window.innerWidth >= 768);
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [upstreamRequired, setUpstreamRequired] = useState(false);
+  const upstreamTrigger = useRef<HTMLButtonElement>(null);
+  function openPanel(panel: ChannelPanel) {
+    setActiveRightPanel(panel);
+    setPanelOpen(mobileEditor);
+    if (panel === 'presets') setUpstreamRequired(false);
+  }
+  useEffect(() => {
+    setPanelOpen(false);
+    setUpstreamRequired(false);
+  }, [location.pathname]);
   const [presetSearchText, setPresetSearchText] = useState('');
   /** 选择上游渠道 / 高可用绑定物理上游：全部 | 激活 | 禁用 */
   const [upstreamStatusFilter, setUpstreamStatusFilter] = useState<'all' | 1 | 0>('all');
-  const [enableQuota, setEnableQuota] = useState(false);
   const [upstreamTab, setUpstreamTab] = useState<'preset' | 'volcengine_enhance' | 'comfyui'>('preset');
   const [volcengineEnhanceKeys, setVolcengineEnhanceKeys] = useState<any[]>([]);
   const [comfyuiServers, setComfyuiServers] = useState<any[]>([]);
   const [comfyuiDispatchRules, setComfyuiDispatchRules] = useState<any[]>([]);
   /** 模型选择的桥接状态，同步 form store 与 ModelSelector 双向数据 */
   const [channelModelMids, setChannelModelMids] = useState<string[]>([]);
-  const [selectedSubChannelAids, setSelectedSubChannelAids] = useState<any[]>([]);
-  const [haRules, setHaRules] = useState<{ id: string; name: string; retries: number }[]>([]);
-  const [haDef, setHaDef] = useState('');
+  const [selectedSubChannelAids, setSelectedSubChannelAids] = useState<number[]>([]);
   const [meltdownMap, setMeltdownMap] = useState<CircuitMap>({});
   const circuitRead = useRef(0);
   const [meltdownLoading, setMeltdownLoading] = useState<Record<number, boolean>>({});
@@ -399,7 +313,13 @@ const Channels: React.FC = () => {
   const [probeCustomKey, setProbeCustomKey] = useState('');
   const [modelSelectorRefreshKey, setModelSelectorRefreshKey] = useState(0);
   const [forwardRules, setForwardRules] = useState<any[]>([]);
+  const categorizedRules = useMemo(() => selectRules(forwardRules, rule => {
+    const category = localizeClassificationName({ name: rule.category || rule.rule_type }, i18n.language, t);
+    return `${rule.name} (${rule.eid})${category ? ' · ' + category : ''}`;
+  }), [forwardRules, i18n.language, t]);
   const [billingRules, setBillingRules] = useState<any[]>([]);
+  const billingChoices = useMemo(() => selectRules(billingRules, rule =>
+    rule.pid ? `${rule.name} (${rule.pid})` : rule.name), [billingRules]);
   const [modelForwardRulesState, setModelForwardRulesState] = useState<Record<string, number>>({});
   const [modelBillingRulesState, setModelBillingRulesState] = useState<Record<string, number>>({});
   const [probedOverrides, setProbedOverrides] = useState<Record<string, { forward_rule_id?: number; target_model_id?: string }>>({});
@@ -407,12 +327,13 @@ const Channels: React.FC = () => {
   const [groupSaving, setGroupSaving] = useState(false);
   const [editingGroupName, setEditingGroupName] = useState<string | null>(null);
   const [groupForm] = Form.useForm();
+  useLocalizedErrors(groupForm, t, groupModalOpen);
 
   // 快速编辑上游渠道在当前渠道分组下的优先级、权重
   const [quickEditModalOpen, setQuickEditModalOpen] = useState(false);
   const [quickEditTarget, setQuickEditTarget] = useState<any>(null);
-  const [quickEditLoading, setQuickEditLoading] = useState(false);
   const [quickEditForm] = Form.useForm();
+  useLocalizedErrors(quickEditForm, t, quickEditModalOpen);
 
   const getEffectiveUpstreamSchedule = (preset: any, cfgObj: Record<string, any> = configObj) => {
     const defaultRate = Number(preset?.rate ?? 1.0);
@@ -457,29 +378,23 @@ const Channels: React.FC = () => {
     onlyRate = false,
   ) => {
     const sched = getEffectiveUpstreamSchedule(preset, configObj);
-    const baseStyle: React.CSSProperties = size === 'xs'
-      ? { margin: 0, fontSize: 10, lineHeight: '14px', height: 16, padding: '0 4px', borderRadius: 2 }
-      : { margin: 0, fontSize: 11, borderRadius: 4, padding: '0 4px', lineHeight: '18px' };
     const defaultTagStyle: React.CSSProperties = {
-      ...baseStyle,
-      background: isLight ? '#f4f4f5' : '#27272a',
-      color: isLight ? '#18181b' : '#f4f4f5',
-      border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}`,
+      margin: 0, padding: 0, fontSize: size === 'xs' ? 11 : 12, lineHeight: 1.5,
+      fontVariantNumeric: 'tabular-nums', background: 'transparent',
+      color: 'var(--text-secondary)', border: 0,
     };
     const rateTag = (
-      <Tooltip title={`上游渠道倍率 ${sched.rate}x（全局统一）`}>
+      <Tooltip title={t('ui_channels.global_multiplier', { rate: sched.rate })}>
         <Tag style={defaultTagStyle}>
-          倍率: {sched.rate}x
+          {t('ui_channels.rate_prefix')} {sched.rate}x
         </Tag>
       </Tooltip>
     );
     if (onlyRate) return rateTag;
 
     const customTagStyle: React.CSSProperties = {
-      ...baseStyle,
-      background: isLight ? '#e6f4ff' : 'rgba(22,119,255,0.16)',
-      color: isLight ? '#0958d9' : '#69b1ff',
-      border: `1px solid ${isLight ? '#91caff' : 'rgba(22,119,255,0.45)'}`,
+      ...defaultTagStyle,
+      color: 'var(--ui-accent)',
       fontWeight: 600,
     };
 
@@ -489,29 +404,29 @@ const Channels: React.FC = () => {
         <Tooltip
           title={
             sched.customPriority !== undefined
-              ? `当前渠道分组独立优先级 ${sched.priority}（预设默认: ${sched.defaultPriority}）`
-              : `跟随上游预设默认优先级 ${sched.defaultPriority}`
+              ? t('ui_channels.group_priority', { value: sched.priority, base: sched.defaultPriority })
+              : t('ui_channels.inherited_priority', { value: sched.defaultPriority })
           }
         >
           <Tag style={sched.customPriority !== undefined ? customTagStyle : defaultTagStyle}>
-            优先级: {sched.priority}
+            {t('ui_channels.priority_prefix')} {sched.priority}
           </Tag>
         </Tooltip>
         <Tooltip
           title={
             sched.customWeight !== undefined
-              ? `当前渠道分组独立权重 ${sched.weight}（预设默认: ${sched.defaultWeight}）`
-              : `跟随上游预设默认权重 ${sched.defaultWeight}`
+              ? t('ui_channels.group_weight', { value: sched.weight, base: sched.defaultWeight })
+              : t('ui_channels.inherited_weight', { value: sched.defaultWeight })
           }
         >
           <Tag style={sched.customWeight !== undefined ? customTagStyle : defaultTagStyle}>
-            权重: {sched.weight}
+            {t('ui_channels.weight_prefix')} {sched.weight}
           </Tag>
         </Tooltip>
         {sched.rpmLimit > 0 && (
-          <Tooltip title={`当前渠道分组限制每分钟最多 ${sched.rpmLimit} 次请求（满额自动切同组备选，不计入故障熔断）`}>
+          <Tooltip title={t('ui_channels.rpm_tooltip', { limit: sched.rpmLimit })}>
             <Tag style={customTagStyle}>
-              RPM: {sched.rpmLimit}/分
+              RPM: {sched.rpmLimit}{t('ui_channels.per_minute')}
             </Tag>
           </Tooltip>
         )}
@@ -532,73 +447,22 @@ const Channels: React.FC = () => {
     setQuickEditModalOpen(true);
   };
 
-  const applyQuickEditSchedule = async (newPriority: number, newWeight: number, newRpmLimit: number = 0) => {
+  const applyQuickEditSchedule = (newPriority: number, newWeight: number, newRpmLimit = 0) => {
     if (!quickEditTarget?.id) return;
-    setQuickEditLoading(true);
-    try {
-      const defaultPriority = Number(quickEditTarget.priority ?? 0);
-      const defaultWeight = Number(quickEditTarget.weight ?? 1);
-      const targetKey = String(quickEditTarget.id);
-      const prevOv = configObj.upstream_overrides?.[targetKey];
-
+    const id = String(quickEditTarget.id);
+    setConfigObj(prev => {
+      const overrides = { ...prev.upstream_overrides };
       const entry: Record<string, number> = {};
-      if (newPriority !== defaultPriority) entry.priority = newPriority;
-      if (newWeight !== defaultWeight) entry.weight = newWeight;
+      if (newPriority !== Number(quickEditTarget.priority ?? 0)) entry.priority = newPriority;
+      if (newWeight !== Number(quickEditTarget.weight ?? 1)) entry.weight = newWeight;
       if (newRpmLimit > 0) entry.rpm_limit = newRpmLimit;
-      if (prevOv?.status === 0) entry.status = 0;
-
-      const nextOverrides: Record<string, Record<string, number>> = {
-        ...(configObj.upstream_overrides || {}),
-      };
-      const hasCustom = Object.keys(entry).length > 0;
-      if (hasCustom) {
-        nextOverrides[targetKey] = entry;
-      } else {
-        delete nextOverrides[targetKey];
-      }
-
-      const nextConfigObj: Record<string, any> = { ...configObj };
-      if (Object.keys(nextOverrides).length > 0) {
-        nextConfigObj.upstream_overrides = nextOverrides;
-      } else {
-        delete nextConfigObj.upstream_overrides;
-      }
-      setConfigObj(nextConfigObj);
-
-      if (editingChannel?.id) {
-        const persistedConfig: Record<string, any> = {
-          ...parseChannelConfig(editingChannel),
-        };
-        if (Object.keys(nextOverrides).length > 0) {
-          persistedConfig.upstream_overrides = nextOverrides;
-        } else {
-          delete persistedConfig.upstream_overrides;
-        }
-        const saved: any = await request.put(`/channels/${editingChannel.id}`, {
-          config: persistedConfig,
-        });
-        const updatedChannel = (saved?.data || saved) as Channel;
-        if (updatedChannel?.id) {
-          setChannels((prev) =>
-            prev.map((c) => (c.id === updatedChannel.id ? { ...c, ...updatedChannel } : c)),
-          );
-          setEditingChannel((prev) => (prev ? { ...prev, ...updatedChannel } : prev));
-        }
-      }
-
-      message.success(
-        hasCustom
-          ? '已保存当前渠道分组的独立调度参数'
-          : '已恢复跟随上游预设默认调度参数',
-      );
-      setQuickEditModalOpen(false);
-      setQuickEditTarget(null);
-    } catch (err: any) {
-      console.error('更新当前分组上游调度配置失败:', err);
-      message.error(err?.message || '更新当前分组上游调度配置失败');
-    } finally {
-      setQuickEditLoading(false);
-    }
+      if (overrides[id]?.status === 0) entry.status = 0;
+      if (Object.keys(entry).length) overrides[id] = entry;
+      else delete overrides[id];
+      return { ...prev, upstream_overrides: overrides };
+    });
+    setQuickEditModalOpen(false);
+    setQuickEditTarget(null);
   };
 
   const handleSaveQuickEdit = async () => {
@@ -608,13 +472,13 @@ const Channels: React.FC = () => {
       const newPriority = Math.round(Number(values.priority ?? 0));
       const newWeight = Math.max(1, Math.round(Number(values.weight ?? 1)));
       const newRpmLimit = Math.max(0, Math.round(Number(values.rpm_limit ?? 0)));
-      await applyQuickEditSchedule(newPriority, newWeight, newRpmLimit);
+      applyQuickEditSchedule(newPriority, newWeight, newRpmLimit);
     } catch (err: any) {
       if (err?.errorFields) return;
     }
   };
 
-  const handleResetQuickEdit = async () => {
+  const handleResetQuickEdit = () => {
     if (!quickEditTarget?.id) return;
     const defaultRate = Number(quickEditTarget.rate ?? 1.0);
     const defaultPriority = Number(quickEditTarget.priority ?? 0);
@@ -625,7 +489,7 @@ const Channels: React.FC = () => {
       weight: defaultWeight,
       rpm_limit: 0,
     });
-    await applyQuickEditSchedule(defaultPriority, defaultWeight, 0);
+    applyQuickEditSchedule(defaultPriority, defaultWeight, 0);
   };
 
   // useRef to hold reliable copies of models/levels/category outside AntD form store
@@ -644,12 +508,7 @@ const Channels: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [modelLocateQuery, setModelLocateQuery] = useState('');
   const [configObj, setConfigObj] = useState<Record<string, any>>({});
-  /** 站点存储设置（仅用于渠道 TOS 厂商选择；无密钥展示需求） */
-  const [siteStorage, setSiteStorage] = useState<Record<string, any> | null>(null);
-  const siteStorageProviders = useMemo(() => siteConfiguredProviders(siteStorage), [siteStorage]);
-  const siteDefaultProvider = String(siteStorage?.default_provider || 'tos');
-  const multiSiteStorage = siteStorageProviders.length > 1;
-  const haMaxRetries = haRules.find(r => r.id === (configObj.rule || haDef))?.retries || 3;
+  const limitsRef = useRef<HTMLDivElement>(null);
   const [categories, setCategories] = useState<ChannelCategory[]>([]);
   const [isCategoryManagerVisible, setIsCategoryManagerVisible] = useState(false);
   const [boundEditor, setBoundEditor] = useState<{ id: number; keys: string[]; checked: string[] } | null>(null);
@@ -835,20 +694,12 @@ const Channels: React.FC = () => {
     }
   };
 
-  const fetchHaRules = async () => {
-    try {
-      const res = await (request.get('/plugins/high_availability_channel/ha-config') as Promise<any>);
-      const rules = Array.isArray(res?.rules) ? res.rules : [];
-      setHaRules(rules.map((r: any) => ({ id: r.id, name: r.name, retries: r.retries || 3 })));
-      setHaDef(res?.def || rules[0]?.id || '');
-    } catch (e) {
-      console.error('加载高可用插件配置失败:', e);
-    }
-  };
-
   const fetchPresets = async () => {
+    const signal = presetQuery.current.begin();
+    setPresetsLoading(true);
     try {
-      const resp = await (request.get('/channel-configs') as unknown as Promise<{ data: any[] }>);
+      const resp = await (request.get('/channel-configs', { signal }) as unknown as Promise<{ data: any[] }>);
+      if (signal.aborted) return;
       const data = resp.data || [];
       const haPreset = {
         id: -99,
@@ -859,9 +710,12 @@ const Channels: React.FC = () => {
       };
       setPresets([haPreset, ...data]);
     } catch (e) {
-      console.error(e);
+      if (!isRequestAborted(e)) console.error(e);
+    } finally {
+      if (!signal.aborted) setPresetsLoading(false);
     }
   };
+  const refreshPresetsOnReturn = useRefreshOnReturn(isEditorOpen, fetchPresets);
 
   const fetchCategories = async () => {
     try {
@@ -902,8 +756,8 @@ const Channels: React.FC = () => {
         ulid,
         isNumeric,
         name: isNumeric ? `ULID: ${ulid}` : idStr,
-        tagText: `${baseLabel} (已删除)`,
-        statusTag: '已删除' as const,
+        tagText: t('ui_channels.removed', { name: baseLabel }),
+        statusTag: t('ui_channels.deleted'),
         discountText: '',
       };
     }
@@ -912,7 +766,7 @@ const Channels: React.FC = () => {
     const mask = v >= 16 ? (v & 15) : (v === 1 ? 6 : v === 2 ? 3 : 15);
     const hasLevelDisc = (mask & 1) !== 0;
     const isDisabled = lv.status === 0 || lv.is_active === 0 || lv.enabled === false;
-    const statusTag = isDisabled ? ('已禁用' as const) : (!hasLevelDisc ? ('倍率未启用' as const) : null);
+    const statusTag = isDisabled ? (t('common.disabled')) : (!hasLevelDisc ? (t('ui_channels.multiplier_off')) : null);
     return {
       level: lv,
       exists: true,
@@ -921,7 +775,7 @@ const Channels: React.FC = () => {
       ulid,
       isNumeric: /^\d+$/.test(String(lv.ulid_num ?? lv.id)),
       name: lv.name,
-      tagText: isDisabled ? `${lv.name} (已禁用)` : lv.name,
+      tagText: isDisabled ? t('ui_channels.disabled_name', { name: lv.name }) : lv.name,
       statusTag,
       discountText: `${lv.discount}x`,
     };
@@ -971,6 +825,14 @@ const Channels: React.FC = () => {
     return map;
   }, [availableModels]);
 
+  const editorChoices = useMemo(() => {
+    const byMid = new Map(availableModels.map(item => [String(item.mid), item]));
+    return channelModelMids.map(key => {
+      const item = byMid.get(key) || unlistedByKey.get(key);
+      const model = String(item?.model_id || key);
+      return { key, model, name: String(item?.name || model) };
+    });
+  }, [availableModels, channelModelMids, unlistedByKey]);
   const resolveBoundModel = (key: string) => {
     const hit = modelByKey.get(key);
     if (hit) return hit;
@@ -1002,7 +864,7 @@ const Channels: React.FC = () => {
             : c,
         ),
       );
-      message.success(`已解除绑定 ${remove.size} 个模型`);
+      message.success(t('ui_channels.models_unlinked', { total: remove.size }));
       setBoundEditor(null);
     } catch (e) {
       console.error(e);
@@ -1027,7 +889,7 @@ const Channels: React.FC = () => {
       : { margin: 0, padding: '0 6px', fontSize: 11, height: 20, lineHeight: '18px', borderRadius: 4, cursor: count ? 'pointer' : 'default' };
     if (count === 0) {
       if (compact) return null;
-      return <Text type="secondary" style={{ fontSize: 12 }}>未绑定</Text>;
+      return <Text type="secondary" style={{ fontSize: 12 }}>{t('ui_channels.unbound')}</Text>;
     }
     const editing = boundEditor?.id === record.id;
     const listKeys = editing ? boundEditor.keys : savedKeys;
@@ -1043,12 +905,12 @@ const Channels: React.FC = () => {
         }}
         title={
           <div style={{ fontSize: 12, fontWeight: 600 }}>
-            已绑定模型 ({listKeys.length})
+            {t('ui_channels.bound_models')} ({listKeys.length})
           </div>
         }
         content={
           <div
-            style={{ minWidth: 280, maxWidth: 380 }}
+            style={{ width: 'min(340px, calc(100vw - 56px))' }}
             onClick={(e) => e.stopPropagation()}
           >
             <div style={{ maxHeight: 220, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -1074,6 +936,7 @@ const Channels: React.FC = () => {
                     }}
                   >
                     <Checkbox
+                      aria-label={item.modelId}
                       checked={checked}
                       disabled={boundSaving}
                       onClick={(e) => e.stopPropagation()}
@@ -1101,11 +964,11 @@ const Channels: React.FC = () => {
                     </span>
                     {!item.listed ? (
                       <Tag style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 16, borderRadius: 2, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#71717a' : '#a1a1aa', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>
-                        已下架
+                        {t('models.unlisted_tag')}
                       </Tag>
                     ) : !item.isActive ? (
                       <Tag style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 16, borderRadius: 2, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#71717a' : '#a1a1aa', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>
-                        已禁用
+                        {t('common.disabled')}
                       </Tag>
                     ) : null}
                   </div>
@@ -1118,7 +981,7 @@ const Channels: React.FC = () => {
                 disabled={boundSaving}
                 onClick={() => setBoundEditor(null)}
               >
-                取消
+                {t('common.cancel')}
               </Button>
               <Button
                 type="primary"
@@ -1129,7 +992,7 @@ const Channels: React.FC = () => {
                 disabled={!checkedCount || boundSaving}
                 onClick={() => { void confirmBoundModels(); }}
               >
-                删除{checkedCount > 0 ? ` ${checkedCount}` : ''}
+                {t('common.delete')}{checkedCount > 0 ? ` ${checkedCount}` : ''}
               </Button>
             </div>
           </div>
@@ -1137,14 +1000,14 @@ const Channels: React.FC = () => {
         placement="bottom"
         trigger="click"
       >
-        <Tag style={{
+        <Tag role="button" tabIndex={0} onKeyDown={activateWithKeyboard} aria-expanded={editing} style={{
           ...tagStyle,
           background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.06)',
           color: isLight ? '#18181b' : '#f4f4f5',
           border: isLight ? '1px solid #e4e4e7' : '1px solid rgba(255,255,255,0.1)',
           fontWeight: 500
         }}>
-          {compact ? `${count} 模型` : `${count} 个模型`}
+          {t('ui_channels.model_count', { total: count })}
         </Tag>
       </Popover>
     );
@@ -1215,10 +1078,10 @@ const Channels: React.FC = () => {
         );
         cleared += clearedCount(result, state.revision);
       }
-      message.success(`已清除 ${cleared} 条熔断记录`);
+      message.success(t('ui_channels.cleared', { total: cleared }));
     } catch (error) {
       const conflict = isAxiosError(error) && error.response?.status === 409;
-      message.warning(`${conflict ? '熔断状态已变更' : '重置未全部确认'}，已确认清除 ${cleared} 条，请核对最新状态`);
+      message.warning(t('ui_channels.partial_reset', { reason: conflict ? t('ui_channels.circuit_changed') : t('ui_channels.reset_unconfirmed'), total: cleared }));
     } finally {
       await refreshCircuits();
       setMeltdownLoading(prev => ({ ...prev, [channelId]: false }));
@@ -1226,89 +1089,103 @@ const Channels: React.FC = () => {
   };
 
   const handleToggleSubChannelStatus = async (
-    channelId: number | undefined,
+    channelId: number,
     configId: number,
     enabled: boolean,
   ) => {
-    const targetKey = String(configId);
-    const updateOverridesMap = (baseCfg: Record<string, any>) => {
-      const nextOverrides: Record<string, Record<string, number>> = {
-        ...(baseCfg.upstream_overrides || {}),
-      };
-      const entry: Record<string, number> = {
-        ...(nextOverrides[targetKey] || {}),
-      };
-      if (enabled) {
-        delete entry.status;
-      } else {
-        entry.status = 0;
-      }
-      if (Object.keys(entry).length > 0) {
-        nextOverrides[targetKey] = entry;
-      } else {
-        delete nextOverrides[targetKey];
-      }
-      const nextCfg: Record<string, any> = { ...baseCfg };
-      if (Object.keys(nextOverrides).length > 0) {
-        nextCfg.upstream_overrides = nextOverrides;
-      } else {
-        delete nextCfg.upstream_overrides;
-      }
-      return nextCfg;
-    };
-
-    if (!channelId || editingChannel?.id === channelId) {
-      setConfigObj((prev) => updateOverridesMap(prev));
-    }
-
-    if (!channelId) {
-      message.success(
-        enabled
-          ? '已在当前渠道分组启用该上游（保存后生效）'
-          : '已在当前渠道分组关闭该上游（不参与调用，保存后生效）',
-      );
-      return;
-    }
 
     const loadKey = `${channelId}-${configId}`;
     setSubMeltLoading((prev) => ({ ...prev, [loadKey]: true }));
     try {
-      const targetChannel =
-        editingChannel?.id === channelId
-          ? editingChannel
-          : channels.find((c) => c.id === channelId);
+      const targetChannel = channels.find(c => c.id === channelId);
       if (!targetChannel) return;
-      const basePersisted =
-        editingChannel?.id === channelId
-          ? { ...parseChannelConfig(editingChannel), ...configObj }
-          : parseChannelConfig(targetChannel);
-      const persistedConfig = updateOverridesMap(basePersisted);
-
+      const before = parseChannelConfig(targetChannel);
+      const next = updateTargetStatus(before, configId, enabled);
       const saved: any = await request.put(`/channels/${channelId}`, {
-        config: persistedConfig,
+        expected_sub_channels: selectedTargetIds(before),
+        target_changes: targetChanges(before, next),
       });
       const updatedChannel = (saved?.data || saved) as Channel;
       if (updatedChannel?.id) {
         setChannels((prev) =>
           prev.map((c) => (c.id === updatedChannel.id ? { ...c, ...updatedChannel } : c)),
         );
-        if (editingChannel?.id === updatedChannel.id) {
-          setEditingChannel((prev) => (prev ? { ...prev, ...updatedChannel } : prev));
-        }
       }
       message.success(
         enabled
-          ? '已在当前渠道分组启用该上游（熔断遵循高可用策略）'
-          : '已在当前渠道分组关闭该上游（不参与上游调用）',
+          ? t('ui_channels.active_upstream')
+          : t('ui_channels.inactive_upstream'),
       );
-      if (!updatedChannel?.id) await refreshCircuits();
-    } catch (e) {
-      console.error(e);
+      await refreshCircuits();
+    } catch {
+      await fetchChannels();
+      await refreshCircuits();
     } finally {
       setSubMeltLoading((prev) => ({ ...prev, [loadKey]: false }));
     }
   };
 
+  const changeGroupMembers = (members: number[]) => {
+    setSelectedSubChannelAids(members);
+    setConfigObj(prev => ({ ...prev, sub_channels: members }));
+  };
+
+  const renderGroupMember = (target: ChannelConfig, selectable: boolean) => {
+    const { id, name, yid, provider_type } = target;
+    const selected = selectedSubChannelAids.includes(id);
+    const grouped = getEffectiveUpstreamSchedule(target).isGroupEnabled;
+    const available = (target.status ?? 1) === 1;
+    const observed = editingChannel ? meltdownMap[editingChannel.id] : undefined;
+    const circuit = observed?.sub_channels.find(item => item.config_id === id);
+    const remaining = Number(circuit?.remaining_seconds ?? 0);
+    const demoted = !circuit?.is_melted && circuit?.is_demoted;
+    const toggleLabel = grouped ? t('ui_channels.disable_in_group') : t('ui_channels.enable_in_group');
+    const remove = () => changeGroupMembers(selectedSubChannelAids.filter(value => value !== id));
+    const identity = (
+      <span className="group-upstream-name">
+        <strong>{name}</strong>
+        <span>
+          {selectable && provider_type && localizeClassificationName({ name: provider_type }, i18n.language, t)}
+          {yid && <code>YID {yid}</code>}
+          {!available && <em>{t('common.disabled')}</em>}
+          {selected && !grouped && <em>{t('ui_channels.group_off')}</em>}
+          {selected && grouped && available && editingChannel && !circuit && <em>{t('ui_channels.circuit_unknown')}</em>}
+          {selected && grouped && available && (circuit?.is_melted || demoted) && (
+            <em title={observedAt(observed)}>
+              {demoted ? t('ui_channels.demoted') : circuit?.probing ? t('ui_channels.probing')
+                : remaining > 0 ? t('ui_channels.circuit_time', { time: formatMeltdownRemain(t, remaining) }) : t('ui_channels.awaiting_probe')}
+            </em>
+          )}
+        </span>
+      </span>
+    );
+    return (
+      <div key={id} className="group-upstream" data-selected={selectable && selected}>
+        {selectable ? (
+          <Checkbox checked={selected} onChange={() => selected ? remove() : changeGroupMembers([...selectedSubChannelAids, id])}>
+            {identity}
+          </Checkbox>
+        ) : identity}
+        <div className="group-upstream-actions">
+          {selected && available && (
+            <Tooltip title={toggleLabel}>
+              <Switch aria-label={toggleLabel + ' · ' + name} checked={grouped}
+                onChange={enabled => setConfigObj(prev => updateTargetStatus(prev, id, enabled))} />
+            </Tooltip>
+          )}
+          {selected && (
+            <Button aria-label={t('ui_channels.configure_group') + ' · ' + name} type="text"
+              icon={<EditOutlined />} onClick={() => handleQuickEditPreset(target)} />
+          )}
+          {!selectable && (
+            <Button aria-label={t('common.remove') + ' · ' + name} type="text"
+              icon={<CloseOutlined />} onClick={remove} />
+          )}
+        </div>
+        <div className="group-upstream-stats">{renderUpstreamScheduleTags(target)}</div>
+      </div>
+    );
+  };
   useEffect(() => {
     fetchChannels();
     fetchModels();
@@ -1319,7 +1196,7 @@ const Channels: React.FC = () => {
     fetchPresets();
     fetchCategories();
     fetchPluginsAndPools();
-    fetchHaRules();
+    return () => presetQuery.current.dispose();
   }, []);
 
   useEffect(() => {
@@ -1365,31 +1242,16 @@ const Channels: React.FC = () => {
     if (!stillExists) setTypeFilter('all');
   }, [categoryScopedChannels, typeFilter]);
 
-  const loadSiteStorage = async () => {
-    try {
-      const res: any = await request.get('/settings/full');
-      setSiteStorage(res?.storage && typeof res.storage === 'object' ? res.storage : null);
-    } catch {
-      setSiteStorage(null);
-    }
-  };
-
   const initNewChannelForm = () => {
     setEditingChannel(null);
-    setEnableQuota(false);
     form.resetFields();
     setConfigObj({});
     setSelectedSubChannelAids([]);
     setShowMapping(false);
-    setActiveMappingInputs([]);
     setModelMappingState({});
     setModelForwardRulesState({});
     setModelBillingRulesState({});
     setHaModelMappingState({});
-    setResModelMappingState({});
-    setExpandedHaModels([]);
-    setExpandedResScopes([]);
-    setCustomResScopes({});
     setIsExcludeMode(false);
     setChannelModelMids([]);
     setActiveRightPanel('models');
@@ -1403,7 +1265,6 @@ const Channels: React.FC = () => {
       ? stateCategoryId
       : (typeof categoryFilter === 'number' ? categoryFilter : null);
     categoryIdRef.current = defaultCategoryId;
-    void loadSiteStorage();
 
     setTimeout(() => {
       form.setFieldsValue({
@@ -1417,12 +1278,6 @@ const Channels: React.FC = () => {
         status: 1,
         weight: 1,
         rate: 1.0,
-        max_rps: 0,
-        quota_limit: -1,
-        quota_used: 0,
-        daily_quota_limit: -1,
-        weekly_quota_limit: -1,
-        monthly_quota_limit: -1,
         preset_id: null,
         default_forward_rule_id: 0,
         model_mapping: {},
@@ -1487,13 +1342,7 @@ const Channels: React.FC = () => {
 
     const hasMapping = !isHaRecord && Object.values(mapping).some(v => v && String(v).trim());
     setShowMapping(hasMapping);
-    const q = record.quota_limit ?? -1;
-    const dq = record.daily_quota_limit ?? -1;
-    const wq = record.weekly_quota_limit ?? -1;
-    const mq = record.monthly_quota_limit ?? -1;
-    setEnableQuota(q >= 0 || dq >= 0 || wq >= 0 || mq >= 0);
     setModelMappingState(mappingBySel);
-    setActiveMappingInputs(Object.keys(mappingBySel).filter(k => mappingBySel[k] && String(mappingBySel[k]).trim()));
     setIsExcludeMode(!!record.exclude_user_groups && record.exclude_user_groups.length > 0);
     setActiveRightPanel('models');
     setPresetSearchText('');
@@ -1509,18 +1358,10 @@ const Channels: React.FC = () => {
     }
 
 
-    // 解析 config JSON 初始化存储设置状态
-    let parsedConfig: Record<string, any> = {};
-    try {
-      parsedConfig = record.config
-        ? (typeof record.config === 'string' ? JSON.parse(record.config) : record.config)
-        : {};
-    } catch { parsedConfig = {}; }
+    const parsedConfig = parseChannelConfig(record);
     setConfigObj(parsedConfig);
-    const subAids = parsedConfig.sub_channels || [];
-    const subAidNums = subAids.map((id: any) => Number(id));
-    setSelectedSubChannelAids(subAids);
-    void loadSiteStorage();
+    const subAidNums = selectedTargetIds(parsedConfig);
+    setSelectedSubChannelAids(subAidNums);
 
     // 恢复高可用子渠道独立映射（必须在 parsedConfig 解析之后，仅保留当前仍绑定子渠道）
     const rawHaMapping: Record<string, Record<string, string>> = {};
@@ -1544,35 +1385,7 @@ const Channels: React.FC = () => {
     );
     setHaModelMappingState(haMapping);
     // 恢复分辨率映射（读入时按当前模式规范化 key 与作用域，与后端命中规则一致），再按已选 mid 回挂
-    const resMapping = rekeyMappingToSelection(
-      cleanResModelMapping(parsedConfig?.res_model_mapping, isHaRecord ? subAidNums : [], isHaRecord),
-      modelsForForm,
-      availableModels,
-    );
-    setResModelMappingState(resMapping);
-    // 自动展开：有明文 HA 映射或分辨率映射的模型 + 已配置的分辨率高级面板
-    const resExpanded = Object.entries(resMapping).flatMap(([mid, scopes]) =>
-      Object.entries(scopes || {})
-        .filter(([, map]) => countFilled(map) > 0)
-        .map(([scope]) => resScopeKey(mid, scope)),
-    );
-    setExpandedResScopes(resExpanded);
-    setCustomResScopes({});
-    setExpandedHaModels(Array.from(new Set([
-      ...Object.keys(haMapping).filter(k => countFilled(haMapping[k]) > 0),
-      ...Object.keys(resMapping).filter(mid =>
-        Object.values(resMapping[mid] || {}).some(m => countFilled(m) > 0),
-      ),
-    ])));
-    const resConfiguredModelIds = !isHaRecord
-      ? Object.keys(resMapping).filter(mid => countFilled(resMapping[mid]?.default) > 0)
-      : [];
-    if (resConfiguredModelIds.length > 0) {
-      setActiveMappingInputs(prev => Array.from(new Set([...prev, ...resConfiguredModelIds])));
-    }
-    if (resExpanded.length > 0 || (isHaRecord && Object.values(haMapping).some(sub => countFilled(sub as Record<string, unknown>) > 0))) {
-      setShowMapping(true);
-    }
+    if (isHaRecord) setShowMapping(Object.keys(haMapping).length > 0);
 
     const singlePreset =
       record.provider_type !== 'high_availability_group' && record.preset_id
@@ -1584,6 +1397,7 @@ const Channels: React.FC = () => {
       form.setFieldsValue({
         name: record.name,
         provider_type: record.provider_type || 'custom',
+        limits: readLimits(parsedConfig),
         base_url: singlePreset?.base_url || record.base_url,
         api_key: (record as any).api_key || '',
         sort_order: record.sort_order || 0,
@@ -1593,11 +1407,6 @@ const Channels: React.FC = () => {
         weight: effSched ? effSched.weight : (record.weight ?? 1),
         rate: effSched ? effSched.rate : (record.rate ?? 1.0),
         max_rps: (record as any).max_rps || 0,
-        quota_limit: record.quota_limit ?? -1,
-        quota_used: record.quota_used || 0,
-        daily_quota_limit: record.daily_quota_limit ?? -1,
-        weekly_quota_limit: record.weekly_quota_limit ?? -1,
-        monthly_quota_limit: record.monthly_quota_limit ?? -1,
         preset_id: record.preset_id || null,
         model_mapping: mapping,
         models: modelsForForm,
@@ -1627,7 +1436,7 @@ const Channels: React.FC = () => {
       hydratedEditIdRef.current = routeEditId;
       hydrateChannelEditor(ch);
     } else if (!loading) {
-      message.error('渠道并未找到，请检查！');
+      message.error(t('ui_channels.channel_not_found'));
       navigate(channelListPath(adminPath));
     }
   }, [channels, availableModels, routeEditId, loading]);
@@ -1657,12 +1466,12 @@ const Channels: React.FC = () => {
     try {
       const newStatus = record.status === 1 ? 0 : 1;
       if (newStatus === 1 && record.provider_type === 'high_availability_group' && !activePlugins['high_availability_channel']) {
-        message.warning('高可用上游渠道系统插件未开启，无法启用此渠道');
+        message.warning(t('ui_channels.ha_required'));
         return;
       }
       await request.put(`/channels/${record.id}`, { status: newStatus });
       setChannels(prev => prev.map(c => c.id === record.id ? { ...c, status: newStatus } : c));
-      message.success(newStatus === 1 ? '已启用渠道' : '已禁用渠道');
+      message.success(newStatus === 1 ? t('ui_channels.channel_enabled') : t('ui_channels.channel_disabled'));
     } catch (e) {
       console.error(e);
     }
@@ -1693,7 +1502,7 @@ const Channels: React.FC = () => {
     const skippedIds = new Set(skipped.map(c => c.id));
     const actionable = targets.filter(c => !skippedIds.has(c.id));
     if (actionable.length === 0) {
-      message.warning('高可用上游渠道系统插件未开启，无法启用所选渠道');
+      message.warning(t('ui_channels.ha_required'));
       return;
     }
     setBatchLoading(true);
@@ -1701,9 +1510,9 @@ const Channels: React.FC = () => {
       await Promise.all(actionable.map(c => request.put(`/channels/${c.id}`, { status })));
       const done = new Set(actionable.map(c => c.id));
       setChannels(prev => prev.map(c => done.has(c.id) ? { ...c, status } : c));
-      message.success(status === 1 ? `已激活 ${actionable.length} 个渠道分组` : `已禁用 ${actionable.length} 个渠道分组`);
+      message.success(status === 1 ? t('ui_channels.groups_enabled', { total: actionable.length }) : t('ui_channels.groups_disabled', { total: actionable.length }));
       if (skipped.length > 0) {
-        message.warning(`已跳过 ${skipped.length} 个高可用渠道（插件未开启）`);
+        message.warning(t('ui_channels.ha_skipped', { total: skipped.length }));
       }
     } catch (e) {
       console.error(e);
@@ -1722,8 +1531,8 @@ const Channels: React.FC = () => {
       await Promise.all(targets.map(c => request.put(`/channels/${c.id}`, { category_id: categoryId })));
       const done = new Set(targets.map(c => c.id));
       setChannels(prev => prev.map(c => done.has(c.id) ? { ...c, category_id: categoryId } : c));
-      const name = categoryId == null ? '未分类' : (categories.find(c => c.id === categoryId)?.name || '所选分类');
-      message.success(`已将 ${targets.length} 个渠道分组改为「${name}」`);
+      const name = categoryId == null ? t('common.unclassified') : (categories.find(c => c.id === categoryId)?.name || t('ui_channels.selected_category'));
+      message.success(t('ui_channels.moved_groups', { total: targets.length, category: name }));
     } catch (e) {
       console.error(e);
       fetchChannels();
@@ -1738,7 +1547,7 @@ const Channels: React.FC = () => {
     setBatchLoading(true);
     try {
       await Promise.all(ids.map(id => request.delete(`/channels/${id}`)));
-      message.success(`已删除 ${ids.length} 个渠道分组`);
+      message.success(t('ui_channels.groups_deleted', { total: ids.length }));
       setSelectedRowKeys([]);
       setChannels(prev => prev.filter(c => !ids.includes(c.id)));
     } catch (e) {
@@ -1799,11 +1608,7 @@ const Channels: React.FC = () => {
 
     // 只删掉这次取消勾选的模型，模型请求 ID 变化不会把仍选中的别名清掉
     setModelMappingState(prev => dropRecordKeys(prev, removed));
-    setActiveMappingInputs(prev => prev.filter(id => !removed.has(id)));
     setHaModelMappingState(prev => dropRecordKeys(prev, removed));
-    setResModelMappingState(prev => dropRecordKeys(prev, removed));
-    setExpandedHaModels(prev => prev.filter(id => !removed.has(id)));
-    setExpandedResScopes(prev => prev.filter(k => !removed.has(k.split(':')[0])));
   };
 
   const getCurrentChannelOwnedModelKeys = () => {
@@ -2023,7 +1828,7 @@ const Channels: React.FC = () => {
 
     const name = String(values.name || '').trim();
     if (!name) {
-      message.error('请填写渠道名称');
+      message.error(t('channels.channel_name_required'));
       return null;
     }
 
@@ -2056,7 +1861,9 @@ const Channels: React.FC = () => {
           : isVolcEnhance || isComfyui || Boolean(preset_id && Number(preset_id) > 0);
 
     if (!hasUpstream) {
-      message.error('请选择上游渠道');
+      setUpstreamRequired(true);
+      upstreamTrigger.current?.focus({ preventScroll: true });
+      upstreamTrigger.current?.scrollIntoView({ block: 'center' });
       return null;
     }
 
@@ -2080,35 +1887,13 @@ const Channels: React.FC = () => {
       }
     }
 
-    // 构建分辨率映射（HA 仅保留仍绑定的子渠作用域；非 HA 仅保留 default 作用域）
-    let finalResModelMapping: ResModelMapping | undefined;
-    if (showMapping) {
-      const cleaned = cleanResModelMapping(
-        rekeyMappingToModelId(resModelMappingState, availableModels, modelsRef.current),
-        isHaGroup ? selectedSubChannelAids.map(Number) : [],
-        isHaGroup,
-      );
-      if (Object.keys(cleaned).length > 0) {
-        finalResModelMapping = cleaned;
-      }
-    }
-
     // 清理并构建分组内独立上游调度覆盖参数 (upstream_overrides，优先级、权重、本组启用状态与 RPM 限制)
     const cleanedUpstreamOverrides: Record<string, Record<string, number>> = {};
     const singlePresetTarget = !isHaGroup && preset_id ? presets.find((p) => Number(p.id) === Number(preset_id)) : null;
     if (isHaGroup) {
       for (const tid of selectedSubChannelAids) {
-        const targetPreset = presets.find((p) => Number(p.id) === Number(tid));
-        if (!targetPreset) continue;
-        const sched = getEffectiveUpstreamSchedule(targetPreset, configObj);
-        if (sched.hasCustom) {
-          const entry: Record<string, number> = {};
-          if (sched.customPriority !== undefined) entry.priority = sched.customPriority;
-          if (sched.customWeight !== undefined) entry.weight = sched.customWeight;
-          if (sched.customRpmLimit !== undefined && sched.customRpmLimit > 0) entry.rpm_limit = sched.customRpmLimit;
-          if (sched.customStatus === 0) entry.status = 0;
-          if (Object.keys(entry).length > 0) cleanedUpstreamOverrides[String(tid)] = entry;
-        }
+        const entry = configObj.upstream_overrides?.[String(tid)];
+        if (entry) cleanedUpstreamOverrides[String(tid)] = entry;
       }
     } else if (singlePresetTarget) {
       const entry: Record<string, number> = {};
@@ -2120,31 +1905,13 @@ const Channels: React.FC = () => {
     }
     const hasUpstreamOverrides = Object.keys(cleanedUpstreamOverrides).length > 0;
 
-    const tosProvider =
-      configObj.tos_storage_enabled && multiSiteStorage && configObj.tos_storage_provider
-        ? String(configObj.tos_storage_provider)
-        : undefined;
-
-    const finalConfig = isHaGroup 
+    const finalConfig = isHaGroup
       ? {
-          ...configObj,
-          tos_storage_provider: tosProvider,
           sub_channels: selectedSubChannelAids,
-          volcengine_enhance_credential_id: undefined,
-          comfyui_workflow_id: undefined,
-          comfyui_server_id: undefined,
-          comfyui_server_ids: undefined,
-          comfyui_dispatch: undefined,
-          ...(finalHaModelMapping ? { ha_model_mapping: finalHaModelMapping } : { ha_model_mapping: undefined }),
-          ...(finalResModelMapping ? { res_model_mapping: finalResModelMapping } : { res_model_mapping: undefined }),
-          ...(hasUpstreamOverrides ? { upstream_overrides: cleanedUpstreamOverrides } : { upstream_overrides: undefined }),
+          ha_model_mapping: finalHaModelMapping ?? null,
+          upstream_overrides: hasUpstreamOverrides ? cleanedUpstreamOverrides : null,
         }
       : {
-          tos_storage_enabled: configObj.tos_storage_enabled,
-          tos_storage_days: configObj.tos_storage_days,
-          tos_storage_b64_enabled: configObj.tos_storage_b64_enabled !== false,
-          ...(tosProvider ? { tos_storage_provider: tosProvider } : {}),
-          // 媒体封装/画质增强凭证关联：通过凭证 ID 实时查询最新密钥，保证数据一致性
           ...((isVolcEnhance || (values.provider_type === 'volcengine' && configObj.volcengine_enhance_credential_id))
             ? { volcengine_enhance_credential_id: configObj.volcengine_enhance_credential_id }
             : {}),
@@ -2155,8 +1922,7 @@ const Channels: React.FC = () => {
                 comfyui_dispatch: configObj.comfyui_dispatch || COMFYUI_DISPATCH_DEFAULT,
               }
             : {}),
-          ...(finalResModelMapping ? { res_model_mapping: finalResModelMapping } : {}),
-          ...(hasUpstreamOverrides ? { upstream_overrides: cleanedUpstreamOverrides } : {}),
+          upstream_overrides: hasUpstreamOverrides ? cleanedUpstreamOverrides : null,
         };
 
     const canonicalGroups = reliableLevels
@@ -2195,6 +1961,7 @@ const Channels: React.FC = () => {
       }
     }
 
+    const original = editingChannel ? parseChannelConfig(editingChannel) : {};
     const data = {
       ...values,
       name,
@@ -2214,26 +1981,18 @@ const Channels: React.FC = () => {
       default_forward_rule_id: Number(values.default_forward_rule_id || 0),
       model_forward_rules: finalModelForwardRules,
       model_billing_rules: finalModelBillingRules,
-      config: finalConfig,
+      config: { ...finalConfig, ...limitPatch(original, values.limits) },
       sort_order: values.sort_order || 0,
       category_id: reliableCategoryId,
       priority: values.priority || 0,
       weight: values.weight || 1,
       rate: singlePresetTarget ? Number(singlePresetTarget.rate ?? 1.0) : (typeof values.rate === 'number' ? values.rate : 1.0),
-      quota_limit: (!enableQuota || values.quota_limit === undefined || values.quota_limit === null) ? -1 : Number(values.quota_limit),
-      daily_quota_limit: (!enableQuota || values.daily_quota_limit === undefined || values.daily_quota_limit === null) ? -1 : Number(values.daily_quota_limit),
-      weekly_quota_limit: (!enableQuota || values.weekly_quota_limit === undefined || values.weekly_quota_limit === null) ? -1 : Number(values.weekly_quota_limit),
-      monthly_quota_limit: (!enableQuota || values.monthly_quota_limit === undefined || values.monthly_quota_limit === null) ? -1 : Number(values.monthly_quota_limit),
-      preset_id,
+      preset_id: isHaGroup ? 0 : preset_id,
+      expected_sub_channels: isHaGroup && editingChannel ? selectedTargetIds(original) : undefined,
+      target_changes: isHaGroup ? targetChanges(original, finalConfig) : undefined,
     };
-    if (enableQuota) {
-      const hierarchyErr = validateQuotaHierarchy(data);
-      if (hierarchyErr) {
-        message.error(hierarchyErr);
-        return null;
-      }
-    }
     delete data.level_select;
+    delete data.limits;
     data.models = reliableModels;
 
     // 插件上游不落库密钥/基址，选渠时按凭证或服务节点实时覆盖
@@ -2330,7 +2089,7 @@ const Channels: React.FC = () => {
     const cred = volcengineEnhanceKeys.find((k) => k.id === credId);
     return {
       credId,
-      name: cred?.name || (credId ? `凭证 #${credId}` : '未绑定凭证'),
+      name: cred?.name || (credId ? t('ui_channels.credential', { id: credId }) : t('ui_channels.no_credential')),
       baseUrl: cred?.base_url || '',
     };
   };
@@ -2342,8 +2101,8 @@ const Channels: React.FC = () => {
       const names = ids.map((id) => comfyuiServers.find((s) => s.id === id)?.name || `#${id}`);
       const dispatch = comfyuiDispatchRules.find((r) => r.code === cfg.comfyui_dispatch)?.name
         || cfg.comfyui_dispatch
-        || '权重优先';
-      return { name: `${ids.length} 个节点 · ${dispatch}`, baseUrl: names.join('、') };
+        || t('ui_channels.weight_first');
+      return { name: t('ui_channels.nodes', { total: ids.length, rule: dispatch }), baseUrl: names.join('、') };
     }
     const sid = ids[0];
     const server = comfyuiServers.find((s) => s.id === sid);
@@ -2351,14 +2110,14 @@ const Channels: React.FC = () => {
       return { name: server.name, baseUrl: server.base_url || '' };
     }
     return {
-      name: sid ? `节点 #${sid}` : '未绑定服务节点',
+      name: sid ? t('ui_channels.node', { id: sid }) : t('ui_channels.no_node'),
       baseUrl: '',
     };
   };
 
   const columns = [
     {
-      title: '渠道分组名称',
+      title: t('ui_channels.group_name'),
       key: 'name_and_aid',
       width: 180,
       render: (_: any, record: Channel) => (
@@ -2371,19 +2130,19 @@ const Channels: React.FC = () => {
       ),
     },
     {
-      title: '状态',
+      title: t('common.status'),
       dataIndex: 'status',
       key: 'status',
       width: 75,
       render: (status: number) => (
         <Space size={6} style={{ color: status === 1 ? (isLight ? '#18181b' : '#f4f4f5') : (isLight ? '#a1a1aa' : '#71717a') }}>
           <div style={{ width: 6, height: 6, borderRadius: '50%', backgroundColor: status === 1 ? (isLight ? '#18181b' : '#f4f4f5') : (isLight ? '#d4d4d8' : '#3f3f46') }} />
-          <span style={{ fontSize: 12, fontWeight: status === 1 ? 500 : 400 }}>{status === 1 ? '启用' : '禁用'}</span>
+          <span style={{ fontSize: 12, fontWeight: status === 1 ? 500 : 400 }}>{status === 1 ? t('common.enabled') : t('common.disabled')}</span>
         </Space>
       ),
     },
     {
-      title: '绑定模型',
+      title: t('ui_channels.bound_models'),
       key: 'bound_models',
       width: 105,
       align: 'center' as const,
@@ -2391,7 +2150,7 @@ const Channels: React.FC = () => {
       render: (_: unknown, record: Channel) => renderBoundModels(record),
     },
     {
-      title: '优先级',
+      title: t('channels.priority'),
       dataIndex: 'priority',
       key: 'priority',
       width: 75,
@@ -2399,7 +2158,7 @@ const Channels: React.FC = () => {
       render: (priority: number) => <Text type="secondary" style={{ fontSize: 12 }}>{priority || 0}</Text>,
     },
     {
-      title: '支持等级',
+      title: t('ui_channels.user_levels'),
       key: 'user_groups',
       width: 150,
       render: (_: any, record: Channel) => {
@@ -2415,10 +2174,10 @@ const Channels: React.FC = () => {
               ? { ...tagStyle, background: 'transparent', color: isLight ? '#71717a' : '#a1a1aa', border: isLight ? '1px dashed #d4d4d8' : '1px dashed #3f3f46' }
               : { ...tagStyle, background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.06)', color: isLight ? '#27272a' : '#e4e4e7', border: isLight ? '1px solid #e4e4e7' : '1px solid rgba(255,255,255,0.1)' };
           const tip = !meta.exists
-            ? `该用户等级已删除 (${meta.name})`
+            ? t('ui_channels.level_deleted', { id: meta.name })
             : meta.isDisabled
-              ? `${meta.name} (ULID: ${meta.ulid} · 已禁用)`
-              : `${meta.name} (ULID: ${meta.ulid} · ${meta.discountText}${meta.hasLevelDisc ? '' : ' 倍率未启用'})`;
+              ? t('ui_channels.level_disabled', { name: meta.name, id: meta.ulid })
+              : `${meta.name} (ULID: ${meta.ulid} · ${meta.discountText}${meta.hasLevelDisc ? '' : ' ' + t('ui_channels.multiplier_off')})`;
           return (
             <Tooltip key={id} title={tip}>
               <Tag style={style}>{meta.tagText}</Tag>
@@ -2431,10 +2190,10 @@ const Channels: React.FC = () => {
           const allNames = excludeGroups.map((id: string) => resolveUserLevelMeta(id).tagText).join(', ');
           return (
             <div style={{ display: 'flex', flexWrap: 'nowrap', gap: 3, alignItems: 'center' }}>
-              <Tag style={{ ...tagStyle, background: isLight ? '#18181b' : '#f4f4f5', color: isLight ? '#ffffff' : '#18181b', border: 'none', fontWeight: 600 }}>排除</Tag>
+              <Tag style={{ ...tagStyle, background: isLight ? '#18181b' : '#f4f4f5', color: isLight ? '#ffffff' : '#18181b', border: 'none', fontWeight: 600 }}>{t('channels.exclude_mode')}</Tag>
               {visible.map((id: string) => renderLevelTag(id, true))}
               {hiddenCount > 0 && (
-                <Tooltip title={`排除等级: ${allNames}`}>
+                <Tooltip title={t('ui_channels.excluded', { levels: allNames })}>
                   <Tag style={{ ...tagStyle, background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.06)', color: isLight ? '#71717a' : '#a1a1aa', border: isLight ? '1px solid #e4e4e7' : '1px solid rgba(255,255,255,0.1)', cursor: 'pointer' }}>+{hiddenCount}</Tag>
                 </Tooltip>
               )}
@@ -2442,7 +2201,7 @@ const Channels: React.FC = () => {
           );
         }
         if (!groups || groups.length === 0) {
-          return <Tag style={{ ...tagStyle, background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.06)', color: isLight ? '#18181b' : '#f4f4f5', border: isLight ? '1px solid #e4e4e7' : '1px solid rgba(255,255,255,0.1)', fontWeight: 500 }}>全部等级</Tag>;
+          return <Tag style={{ ...tagStyle, background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.06)', color: isLight ? '#18181b' : '#f4f4f5', border: isLight ? '1px solid #e4e4e7' : '1px solid rgba(255,255,255,0.1)', fontWeight: 500 }}>{t('ui_channels.all_levels')}</Tag>;
         }
         const visible = groups.slice(0, 2);
         const hiddenCount = groups.length - visible.length;
@@ -2451,7 +2210,7 @@ const Channels: React.FC = () => {
           <div style={{ display: 'flex', flexWrap: 'nowrap', gap: 3, alignItems: 'center' }}>
             {visible.map((id: string) => renderLevelTag(id, false))}
             {hiddenCount > 0 && (
-              <Tooltip title={`允许等级: ${allNames}`}>
+              <Tooltip title={t('ui_channels.allowed', { levels: allNames })}>
                 <Tag style={{ ...tagStyle, background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.06)', color: isLight ? '#71717a' : '#a1a1aa', border: isLight ? '1px solid #e4e4e7' : '1px solid rgba(255,255,255,0.1)', cursor: 'pointer' }}>+{hiddenCount}</Tag>
               </Tooltip>
             )}
@@ -2460,18 +2219,12 @@ const Channels: React.FC = () => {
       },
     },
     {
-      title: '消耗 / 额度',
-      key: 'quota',
-      width: 140,
-      render: (_: any, record: Channel) => renderQuotaRings(record, true),
-    },
-    {
-      title: '使用上游',
+      title: t('ui_channels.selected_upstream'),
       key: 'upstream',
       width: 240,
       filters: [
-        { text: '预设渠道', value: 'preset' },
-        { text: '高可用渠道', value: 'ha' },
+        { text: t('ui_channels.preset_channel'), value: 'preset' },
+        { text: t('ui_channels.ha_channel'), value: 'ha' },
       ],
       onFilter: (value: any, record: Channel) => {
         if (value === 'preset') {
@@ -2509,12 +2262,12 @@ const Channels: React.FC = () => {
                   trigger={['hover', 'click']}
                   title={
                     <div style={{ fontSize: 12, fontWeight: 600, paddingBottom: 4 }}>
-                      已绑定的上游渠道 ({subCount})
+                      {t('ui_channels.linked_upstreams')} ({subCount})
                     </div>
                   }
                   content={
                     subCount > 0 ? (
-                      <div style={{ maxHeight: 260, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, minWidth: 280, maxWidth: 420 }}>
+                      <div style={{ maxHeight: 260, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, width: 'min(420px, calc(100vw - 56px))' }}>
                         {subIds.map((id: any) => {
                           const p = presets.find((x: any) => Number(x.id) === Number(id));
                           const disabled = p && (p.status ?? 1) !== 1;
@@ -2556,25 +2309,25 @@ const Channels: React.FC = () => {
                                     whiteSpace: 'nowrap',
                                     color: disabled || !isGroupEnabled ? 'var(--text-secondary, #8c8c8c)' : undefined,
                                   }}
-                                  title={p ? p.name : `未知渠道 (ID: ${id})`}
+                                  title={p ? p.name : t('ui_channels.unknown_channel', { id })}
                                 >
-                                  {p ? p.name : `未知渠道 (ID: ${id})`}
+                                  {p ? p.name : t('ui_channels.unknown_channel', { id })}
                                 </span>
                                 {disabled && (
                                   <Tag style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 16, borderRadius: 2, flexShrink: 0, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#71717a' : '#a1a1aa', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>
-                                    已禁用
+                                    {t('common.disabled')}
                                   </Tag>
                                 )}
                                 {!isGroupEnabled && (
                                   <Tag color="warning" style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 16, borderRadius: 2, flexShrink: 0 }}>
-                                    本组已关
+                                    {t('ui_channels.group_off')}
                                   </Tag>
                                 )}
-                                {!subMelt && isGroupEnabled && <Tag>熔断状态未知</Tag>}
+                                {!subMelt && isGroupEnabled && <Tag>{t('ui_channels.circuit_unknown')}</Tag>}
                                 {isSubMelted && (
-                                  <Tooltip title={circuitObservation(meltdown)}>
+                                  <Tooltip title={observedAt(meltdown)}>
                                     <Tag color={isSubDemoted ? 'warning' : 'error'} style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 16, borderRadius: 2, flexShrink: 0 }}>
-                                      {isSubDemoted ? '降级' : subMelt?.probing ? '探测中' : subRemaining > 0 ? `熔断 ${subRemaining}s` : '熔断待探'}
+                                      {isSubDemoted ? t('ui_channels.demoted') : subMelt?.probing ? t('ui_channels.probing') : subRemaining > 0 ? t('ui_channels.tripped_seconds', { seconds: subRemaining }) : t('ui_channels.awaiting_probe')}
                                     </Tag>
                                   </Tooltip>
                                 )}
@@ -2606,8 +2359,9 @@ const Channels: React.FC = () => {
                                 >
                                   {p?.yid ? `YID: ${p.yid}` : `ID: ${id}`}
                                 </Text>
-                                <Tooltip title={isGroupEnabled ? '当前分组已启用该上游（熔断遵循高可用策略），点击关闭后不参与本组调用' : '当前分组已关闭该上游（不参与调用），点击在当前分组启用'}>
+                                <Tooltip title={isGroupEnabled ? t('ui_channels.disable_in_group') : t('ui_channels.enable_in_group')}>
                                   <Switch
+                                    aria-label={(isGroupEnabled ? t('ui_channels.disable_in_group') : t('ui_channels.enable_in_group')) + ' · ' + (p?.name || id)}
                                     size="small"
                                     checked={isGroupEnabled}
                                     loading={Boolean(subMeltLoading[loadKey])}
@@ -2620,11 +2374,11 @@ const Channels: React.FC = () => {
                         })}
                       </div>
                     ) : (
-                      <Text type="secondary" style={{ fontSize: 12 }}>未绑定上游渠道</Text>
+                      <Text type="secondary" style={{ fontSize: 12 }}>{t('ui_channels.no_upstreams')}</Text>
                     )
                   }
                 >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                  <span role="button" tabIndex={0} onKeyDown={activateWithKeyboard} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
                     <Tag style={{
                       ...tagStyle,
                       background: activePlugins['high_availability_channel'] ? (isLight ? '#18181b' : '#f4f4f5') : 'transparent',
@@ -2633,13 +2387,13 @@ const Channels: React.FC = () => {
                       fontWeight: 600,
                       cursor: 'pointer',
                     }}>
-                      {activePlugins['high_availability_channel'] ? '高可用' : '高可用未开启'}
+                      {activePlugins['high_availability_channel'] ? t('ui_channels.high_availability') : t('ui_channels.ha_off')}
                     </Tag>
                     <Tag style={{ ...tagStyle, fontWeight: 600, cursor: 'pointer' }}>HA {subCount}</Tag>
                   </span>
                 </Popover>
-                <Tag style={tagStyle}>{circuitObservation(meltdown)}</Tag>
-                {open.length > 0 && <Tag color="error" style={{ margin: 0 }}>熔断 {open.length}</Tag>}
+                <Tag style={tagStyle}>{observedAt(meltdown)}</Tag>
+                {open.length > 0 && <Tag color="error" style={{ margin: 0 }}>{t('ui_channels.circuit_open')} {open.length}</Tag>}
               </div>
             </div>
           );
@@ -2649,7 +2403,7 @@ const Channels: React.FC = () => {
           return (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 1, maxWidth: 260 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                <Tag style={tagStyle}>封装</Tag>
+                <Tag style={tagStyle}>{t('models.sys_names.encapsulation')}</Tag>
                 <Text strong style={{ fontSize: 12, lineHeight: 1.25 }} ellipsis={{ tooltip: name }}>{name}</Text>
               </div>
               {baseUrl ? (
@@ -2682,17 +2436,17 @@ const Channels: React.FC = () => {
           return (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
-                <Tag style={tagStyle}>预设渠道</Tag>
+                <Tag style={tagStyle}>{t('ui_channels.preset_channel')}</Tag>
                 <Tag style={{ ...tagStyle, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>
                   {preset?.yid ? `YID: ${preset.yid}` : `ID: ${record.preset_id}`}
                 </Tag>
                 {presetDisabled && (
                   <Tag style={{ ...tagStyle, background: 'transparent', color: isLight ? '#a1a1aa' : '#71717a', border: isLight ? '1px dashed #d4d4d8' : '1px dashed #3f3f46' }}>
-                    已禁用
+                    {t('common.disabled')}
                   </Tag>
                 )}
               </div>
-              <Text strong style={{ fontSize: 12, lineHeight: 1.25 }}>{preset ? preset.name : '未知预设'}</Text>
+              <Text strong style={{ fontSize: 12, lineHeight: 1.25 }}>{preset ? preset.name : t('ui_channels.unknown_preset')}</Text>
             </div>
           );
         }
@@ -2700,7 +2454,7 @@ const Channels: React.FC = () => {
       }
     },
     {
-      title: '渠道分类',
+      title: t('channels.category_label'),
       dataIndex: 'category_id',
       key: 'category_id',
       width: 90,
@@ -2714,7 +2468,7 @@ const Channels: React.FC = () => {
       },
     },
     {
-      title: '修改使用时间',
+      title: t('ui_channels.activity'),
       dataIndex: 'updated_at',
       key: 'updated_at',
       width: 225,
@@ -2723,30 +2477,23 @@ const Channels: React.FC = () => {
         const tb = b.updated_at || b.created_at || '';
         return ta.localeCompare(tb);
       },
-      render: (t: string, record: Channel) => {
-        const fmt = (raw?: string | null) => {
-          if (!raw) return '-';
-          const d = new Date(raw);
-          return Number.isNaN(d.getTime())
-            ? raw
-            : d.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
-        };
-        const modTime = t || record.created_at;
+      render: (updatedAt: string, record: Channel) => {
+        const modTime = updatedAt || record.created_at;
         const usedTime = record.last_used_at;
         return (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
             <Text type="secondary" style={{ fontSize: 12, lineHeight: 1.25, whiteSpace: 'nowrap' }}>
-              修改: {modTime ? fmt(modTime) : '-'}
+              {t('ui_channels.edited')} {formatChannelTime(modTime)}
             </Text>
             <Text type="secondary" style={{ fontSize: 12, lineHeight: 1.25, whiteSpace: 'nowrap' }}>
-              使用: {usedTime ? fmt(usedTime) : '未使用'}
+              {t('ui_channels.used')} {usedTime ? formatChannelTime(usedTime) : t('ui_channels.never_used')}
             </Text>
           </div>
         );
       },
     },
     {
-      title: '页面排序',
+      title: t('channels.order_label'),
       dataIndex: 'sort_order',
       key: 'sort_order',
       width: 90,
@@ -2786,15 +2533,16 @@ const Channels: React.FC = () => {
       },
     },
     {
-      title: '操作',
+      title: t('common.actions'),
       key: 'actions',
       align: 'center' as const,
       width: 170,
       fixed: 'right' as const,
       render: (_: unknown, record: Channel) => (
         <Space size={2} style={{ justifyContent: 'center', width: '100%' }}>
-          <Tooltip title={record.status === 1 ? '点击禁用' : '点击启用'}>
+          <Tooltip title={record.status === 1 ? t('ui_channels.disable_tip') : t('ui_channels.enable_tip')}>
             <Button
+              aria-label={(record.status === 1 ? t('ui_channels.disable_tip') : t('ui_channels.enable_tip')) + ' · ' + record.name}
               type="text"
               size="small"
               className="channel-table-action-btn"
@@ -2805,8 +2553,9 @@ const Channels: React.FC = () => {
             />
           </Tooltip>
           {record.provider_type === 'high_availability_group' && (
-            <Tooltip title={circuitAction(meltdownMap[record.id])}>
+            <Tooltip title={circuitAction(t, meltdownMap[record.id])}>
               <Button
+                aria-label={circuitAction(t, meltdownMap[record.id]) + ' · ' + record.name}
                 type="text"
                 size="small"
                 className="channel-table-action-btn"
@@ -2816,8 +2565,9 @@ const Channels: React.FC = () => {
               />
             </Tooltip>
           )}
-          <Tooltip title="测试">
+          <Tooltip title={t('common.test')}>
             <Button
+              aria-label={t('common.test') + ' · ' + record.name}
               type="text"
               size="small"
               className="channel-table-action-btn"
@@ -2827,6 +2577,7 @@ const Channels: React.FC = () => {
           </Tooltip>
           <Tooltip title={t('channels.simulate_billing_short', '计费模拟')}>
             <Button
+              aria-label={t('channels.simulate_billing_short') + ' · ' + record.name}
               type="text"
               size="small"
               className="channel-table-action-btn"
@@ -2834,15 +2585,15 @@ const Channels: React.FC = () => {
               onClick={() => setSimulatingChannel(record)}
             />
           </Tooltip>
-          <Tooltip title="暂不支持清零额度">
-            <Button disabled aria-label="暂不支持清零额度" type="text" size="small" className="channel-table-action-btn" icon={<ClearOutlined />} />
+          <Tooltip title={t('ui_channels.reset_unsupported')}>
+            <Button disabled aria-label={t('ui_channels.reset_unsupported')} type="text" size="small" className="channel-table-action-btn" icon={<ClearOutlined />} />
           </Tooltip>
-          <Tooltip title="编辑">
-            <Button type="text" size="small" className="channel-table-action-btn" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
+          <Tooltip title={t('common.edit')}>
+            <Button aria-label={t('common.edit') + ' · ' + record.name} type="text" size="small" className="channel-table-action-btn" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
           </Tooltip>
-          <Tooltip title="删除">
+          <Tooltip title={t('common.delete')}>
             <Popconfirm title={t('common.confirm_delete')} onConfirm={() => handleDelete(record.id)}>
-              <Button type="text" size="small" className="channel-table-action-btn" icon={<DeleteOutlined />} danger />
+              <Button aria-label={t('common.delete') + ' · ' + record.name} type="text" size="small" className="channel-table-action-btn" icon={<DeleteOutlined />} danger />
             </Popconfirm>
           </Tooltip>
         </Space>
@@ -2850,101 +2601,12 @@ const Channels: React.FC = () => {
     },
   ];
 
-  const renderQuotaRings = (record: Channel, compact = false) => {
-    const fmt = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(6));
-    const items = quotaPeriodItems(record, quotaTz);
-    const hasAnyConfigured = items.some((item) => item.limit >= 0);
-
-    const slotWidth = compact ? 28 : 40;
-    const ringSize = compact ? 24 : 36;
-    const ringStroke = compact ? 5 : 10;
-    const slotStyle: React.CSSProperties = {
-      width: slotWidth,
-      display: 'flex',
-      flexDirection: 'column',
-      alignItems: 'center',
-      gap: compact ? 1 : 2,
-      cursor: 'default',
-    };
-    const labelStyle: React.CSSProperties = {
-      fontSize: compact ? 9 : 10,
-      color: isLight ? 'rgba(0,0,0,0.4)' : 'rgba(255,255,255,0.45)',
-      lineHeight: 1,
-      transform: compact ? 'scale(0.92)' : undefined,
-    };
-
-    return (
-      <div
-        className="channel-quota-rings"
-        style={{
-          display: 'grid',
-          gridTemplateColumns: `repeat(4, ${slotWidth}px)`,
-          gap: compact ? 3 : 4,
-          alignItems: 'center',
-          justifyContent: 'start',
-          width: compact ? 122 : 172,
-        }}
-      >
-        {items.map((item, index) => {
-          const configured = item.limit >= 0;
-          const showUnlimited = !hasAnyConfigured && index === 0;
-          const showRing = configured || showUnlimited;
-
-          if (!showRing) {
-            return (
-              <div key={item.key} style={{ ...slotStyle, visibility: 'hidden' }} aria-hidden>
-                <div style={{ width: ringSize, height: ringSize }} />
-                <span style={labelStyle}>{item.label}</span>
-              </div>
-            );
-          }
-
-          const pct = configured ? quotaRingPercent(item.used, item.limit) : 0;
-          const tip = showUnlimited
-            ? `额度：${currencySymbol}${fmt(item.used)} / ∞（无限）`
-            : `${item.label}额度：${currencySymbol}${fmt(item.used)} / ${currencySymbol}${fmt(Number(item.limit))}（${pct}%）`;
-          const stroke = showUnlimited
-            ? (isLight ? '#d4d4d8' : 'rgba(255,255,255,0.2)')
-            : (pct >= 100 ? (isLight ? '#71717a' : '#a1a1aa') : (isLight ? '#18181b' : '#f4f4f5'));
-
-          return (
-            <Tooltip key={item.key} title={tip}>
-              <div style={slotStyle}>
-                <Progress
-                  type="circle"
-                  percent={showUnlimited ? 100 : pct}
-                  size={ringSize}
-                  strokeWidth={ringStroke}
-                  strokeColor={stroke}
-                  trailColor={isLight ? '#e4e4e7' : 'rgba(255,255,255,0.12)'}
-                  format={() => (
-                    <span
-                      style={{
-                        fontSize: compact ? (showUnlimited ? 9 : 8) : (showUnlimited ? 11 : 10),
-                        fontWeight: 600,
-                        color: isLight ? 'rgba(0,0,0,0.72)' : 'rgba(255,255,255,0.88)',
-                        lineHeight: 1,
-                      }}
-                    >
-                      {showUnlimited ? '∞' : `${pct}%`}
-                    </span>
-                  )}
-                />
-                <span style={labelStyle}>{showUnlimited ? '无限' : item.label}</span>
-              </div>
-            </Tooltip>
-          );
-        })}
-      </div>
-    );
-  };
-
   if (editQueryId && !isEditRoute) {
     return <Navigate to={channelEditPath(adminPath, editQueryId)} replace state={location.state} />;
   }
 
   return (
-    <Card variant="borderless">
+    <Card variant="borderless" className="channel-local">
       <style>{`
         .channel-card-disabled {
           opacity: 0.62;
@@ -3126,20 +2788,22 @@ const Channels: React.FC = () => {
         <div style={{ width: '100%' }}>
           <div style={{ display: 'flex', flexDirection: screens.xs ? 'column' : 'row', justifyContent: 'space-between', marginBottom: 24, gap: 12 }}>
             <Title level={4} style={{ margin: 0, fontSize: screens.xs ? 18 : 20, fontWeight: 600 }}>{t('channels.title')}</Title>
-            <Space wrap>
+            <Space wrap className="catalog-actions channel-actions">
               <Segmented
+                aria-label={t('common.status')}
                 options={[
-                  { label: `全部 (${channels.length})`, value: 'all' },
-                  { label: `激活 (${channels.filter(isChannelActive).length})`, value: '1' },
-                  { label: `已禁用 (${channels.filter(c => !isChannelActive(c)).length})`, value: '0' },
+                  { label: `${t('common.all')} (${channels.length})`, value: 'all' },
+                  { label: `${t('common.enabled')} (${channels.filter(isChannelActive).length})`, value: '1' },
+                  { label: `${t('common.disabled')} (${channels.filter(c => !isChannelActive(c)).length})`, value: '0' },
                 ]}
                 value={statusFilter === 'all' ? 'all' : statusFilter.toString()}
                 onChange={(val) => setStatusFilter(val === 'all' ? 'all' : parseInt(val as string, 10))}
               />
               <Segmented
+                aria-label={t('common.view')}
                 options={[
-                  { value: 'card', icon: <AppstoreOutlined /> },
-                  { value: 'list', icon: <UnorderedListOutlined /> }
+                  { value: 'card', title: t('ui_channels.card_view'), label: <><AppstoreOutlined /><span className="channel-sr-only">{t('ui_channels.card_view')}</span></> },
+                  { value: 'list', title: t('ui_channels.list_view'), label: <><UnorderedListOutlined /><span className="channel-sr-only">{t('ui_channels.list_view')}</span></> },
                 ]}
                 value={viewMode}
                 onChange={(val) => {
@@ -3151,14 +2815,16 @@ const Channels: React.FC = () => {
                 }}
               />
               <Input.Search
-                placeholder="AID或名称"
+                aria-label={t('channels.name_or_aid')}
+                placeholder={t('channels.name_or_aid')}
                 allowClear
                 onSearch={setSearchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 style={{ width: 160 }}
               />
               <Input.Search
-                placeholder="模型名称/模型ID/MID"
+                aria-label={t('channels.model_or_mid')}
+                placeholder={t('channels.model_or_mid')}
                 allowClear
                 value={modelLocateQuery}
                 onChange={(e) => setModelLocateQuery(e.target.value)}
@@ -3173,9 +2839,9 @@ const Channels: React.FC = () => {
                   if (isBatchEditMode) setSelectedRowKeys([]);
                 }}
               >
-                {isBatchEditMode ? '退出选择' : '选择编辑'}
+                {isBatchEditMode ? t('common.exit_selection') : t('common.edit_selection')}
               </Button>
-              <Button type="default" icon={<ApartmentOutlined />} onClick={() => navigate(`/${adminPath}/channels/model-display`)}>模型渠道显示</Button>
+              <Button type="default" icon={<ApartmentOutlined />} onClick={() => navigate(`/${adminPath}/channels/model-display`)}>{t('channels.display_models')}</Button>
               <Button type="primary" icon={<PlusOutlined />} onClick={handleAdd}>{t('channels.add_channel')}</Button>
             </Space>
           </div>
@@ -3190,11 +2856,11 @@ const Channels: React.FC = () => {
             flexDirection: 'column',
             gap: 10,
           }}>
-            <div style={{ display: 'flex', alignItems: 'center', padding: 0 }}>
-              <Text type="secondary" style={{ width: 80, flexShrink: 0, fontSize: 13 }}>渠道分类</Text>
+            <div className="channel-filter-row" style={{ display: 'flex', alignItems: 'center', padding: 0 }}>
+              <Text type="secondary" style={{ width: 80, flexShrink: 0, fontSize: 13 }}>{t('channels.category_label')}</Text>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, flexGrow: 1 }}>
                 {([
-                  { key: 'all' as const, label: '全部', count: statusScopedChannels.length },
+                  { key: 'all' as const, label: t('common.all'), count: statusScopedChannels.length },
                   ...categories.map(c => ({
                     key: c.id,
                     label: c.name,
@@ -3202,13 +2868,14 @@ const Channels: React.FC = () => {
                   })),
                   {
                     key: 'unclassified' as const,
-                    label: '未分类',
+                    label: t('common.unclassified'),
                     count: statusScopedChannels.filter(ch => !ch.category_id || Number(ch.category_id) === 0).length,
                   },
                 ] as { key: number | 'all' | 'unclassified'; label: string; count: number }[]).map(item => {
                   const selected = categoryFilter === item.key;
                   return (
-                    <div
+                    <button
+                      type="button" className="channel-filter" aria-pressed={selected}
                       key={String(item.key)}
                       onClick={() => setCategoryFilter(item.key)}
                       style={{
@@ -3228,11 +2895,12 @@ const Channels: React.FC = () => {
                     >
                       {item.label}
                       <span style={{ opacity: 0.6, fontSize: 11 }}>{item.count}</span>
-                    </div>
+                    </button>
                   );
                 })}
                 <Tooltip title={t('common.manage', '管理')}>
                   <Button
+                    aria-label={t('ui_channels.manage_categories')}
                     type="text"
                     size="small"
                     icon={<SettingOutlined style={{ color: isLight ? '#71717a' : '#a1a1aa' }} />}
@@ -3252,24 +2920,25 @@ const Channels: React.FC = () => {
               };
               const typeOptions = (
                 [
-                  { key: 'all' as const, label: '全部', count: categoryScopedChannels.length },
-                  { key: 'default' as const, label: '预设', count: typeCounts.default },
-                  { key: 'volcengine' as const, label: '封装', count: typeCounts.volcengine },
+                  { key: 'all' as const, label: t('common.all'), count: categoryScopedChannels.length },
+                  { key: 'default' as const, label: t('ui_channels.preset'), count: typeCounts.default },
+                  { key: 'volcengine' as const, label: t('models.sys_names.encapsulation'), count: typeCounts.volcengine },
                   { key: 'comfyui' as const, label: 'ComfyUI', count: typeCounts.comfyui },
-                  { key: 'ha' as const, label: '高可用', count: typeCounts.ha },
+                  { key: 'ha' as const, label: t('ui_channels.high_availability'), count: typeCounts.ha },
                 ] as { key: 'all' | 'default' | 'volcengine' | 'ha' | 'comfyui'; label: string; count: number }[]
               ).filter((item) => item.key === 'all' || item.count > 0);
 
               if (typeOptions.length <= 1) return null;
 
               return (
-                <div style={{ display: 'flex', alignItems: 'center', padding: 0 }}>
-                  <Text type="secondary" style={{ width: 80, flexShrink: 0, fontSize: 13 }}>渠道类型</Text>
+                <div className="channel-filter-row" style={{ display: 'flex', alignItems: 'center', padding: 0 }}>
+                  <Text type="secondary" style={{ width: 80, flexShrink: 0, fontSize: 13 }}>{t('ui_channels.channel_type')}</Text>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, flexGrow: 1 }}>
                     {typeOptions.map((item) => {
                       const selected = typeFilter === item.key;
                       return (
-                        <div
+                        <button
+                          type="button" className="channel-filter" aria-pressed={selected}
                           key={item.key}
                           onClick={() => setTypeFilter(item.key)}
                           style={{
@@ -3289,7 +2958,7 @@ const Channels: React.FC = () => {
                         >
                           {item.label}
                           <span style={{ opacity: 0.6, fontSize: 11 }}>{item.count}</span>
-                        </div>
+                        </button>
                       );
                     })}
                   </div>
@@ -3319,24 +2988,25 @@ const Channels: React.FC = () => {
                     setSelectedRowKeys(prev => Array.from(new Set([...prev.map(k => Number(k)), ...ids])));
                   }}
                 >
-                  全选
+                  {t('common.select_all')}
                 </Button>
                 <Button size="small" disabled={selectedRowKeys.length === 0} onClick={() => setSelectedRowKeys([])}>
-                  取消选择
+                  {t('assets.cancel_selection')}
                 </Button>
                 <Text strong style={{ fontSize: 13, color: isLight ? '#0958d9' : '#1677ff', marginLeft: 4 }}>
-                  已选择 <span style={{ fontSize: 15, fontWeight: 700 }}>{selectedRowKeys.length}</span> 项
+                  {t('channels.selected_number', { count: selectedRowKeys.length })}
                 </Text>
               </Space>
               <Space wrap size={8}>
                 <Select
+                  aria-label={t('ui_channels.change_category')}
                   key={batchCategoryKey}
                   size="small"
-                  placeholder="修改分类"
+                  placeholder={t('ui_channels.change_category')}
                   style={{ width: 140 }}
                   disabled={selectedRowKeys.length === 0 || batchLoading}
                   options={[
-                    { label: '未分类', value: 0 },
+                    { label: t('common.unclassified'), value: 0 },
                     ...activeCategories.map(c => ({ label: c.name, value: c.id })),
                   ]}
                   onChange={(value) => {
@@ -3345,22 +3015,22 @@ const Channels: React.FC = () => {
                   }}
                 />
                 <Button size="small" type="primary" icon={<CheckCircleOutlined />} disabled={selectedRowKeys.length === 0} loading={batchLoading} onClick={() => handleBatchChangeStatus(1)}>
-                  激活
+                  {t('ui_channels.enable_tip')}
                 </Button>
                 <Button size="small" icon={<StopOutlined />} disabled={selectedRowKeys.length === 0} loading={batchLoading} onClick={() => handleBatchChangeStatus(0)}>
-                  禁用
+                  {t('ui_channels.disable_tip')}
                 </Button>
                 <Popconfirm
-                  title="确定要批量删除选中的渠道分组吗？"
-                  description={`将一次性删除选中的 ${selectedRowKeys.length} 个渠道分组，此操作不可撤销。`}
+                  title={t('ui_channels.delete_groups')}
+                  description={t('ui_channels.delete_groups_warning', { total: selectedRowKeys.length })}
                   onConfirm={handleBatchDelete}
-                  okText="确认删除"
-                  cancelText="取消"
+                  okText={t('assets.confirm_delete')}
+                  cancelText={t('common.cancel')}
                   okButtonProps={{ danger: true, loading: batchLoading }}
                   disabled={selectedRowKeys.length === 0}
                 >
                   <Button size="small" danger type="primary" icon={<DeleteOutlined />} disabled={selectedRowKeys.length === 0} loading={batchLoading}>
-                    批量删除
+                    {t('assets.batch_delete')}
                   </Button>
                 </Popconfirm>
               </Space>
@@ -3387,6 +3057,7 @@ const Channels: React.FC = () => {
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                         {isBatchEditMode && (
                           <Checkbox
+                            aria-label={record.name}
                             checked={batchChecked(record.id)}
                             onClick={(e) => e.stopPropagation()}
                             onChange={(e) => toggleBatchKey(record.id, e.target.checked)}
@@ -3398,22 +3069,22 @@ const Channels: React.FC = () => {
                     extra={
                       <Space size={6} style={{ color: record.status === 1 ? (isLight ? '#18181b' : '#f4f4f5') : (isLight ? '#a1a1aa' : '#71717a') }}>
                         <div style={{ width: 6, height: 6, borderRadius: '50%', backgroundColor: record.status === 1 ? (isLight ? '#18181b' : '#f4f4f5') : (isLight ? '#d4d4d8' : '#3f3f46') }} />
-                        <span style={{ fontSize: 12 }}>{record.status === 1 ? t('common.active') : t('common.disabled')}</span>
+                        <span style={{ fontSize: 12 }}>{record.status === 1 ? t('common.enabled') : t('common.disabled')}</span>
                       </Space>
                     }
                   >
                     {record.group_aid && <CardRow label="AID"><Text type="secondary">{record.group_aid}</Text></CardRow>}
-                    <CardRow label="支持等级">
+                    <CardRow label={t('ui_channels.user_levels')}>
                       {excludeGroups && excludeGroups.length > 0 ? (
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
-                          <Tag style={{ borderRadius: 4, margin: 0, fontSize: 11, background: isLight ? '#18181b' : '#f4f4f5', color: isLight ? '#ffffff' : '#18181b', border: 'none', fontWeight: 600 }}>排除</Tag>
+                          <Tag style={{ borderRadius: 4, margin: 0, fontSize: 11, background: isLight ? '#18181b' : '#f4f4f5', color: isLight ? '#ffffff' : '#18181b', border: 'none', fontWeight: 600 }}>{t('channels.exclude_mode')}</Tag>
                           {excludeGroups.map((id: string) => {
                             const meta = resolveUserLevelMeta(id);
                             return <Tag key={id} style={{ borderRadius: 4, margin: 0, fontSize: 11, background: 'transparent', color: (!meta.exists || meta.isDisabled) ? (isLight ? '#a1a1aa' : '#71717a') : (isLight ? '#71717a' : '#a1a1aa'), border: isLight ? '1px dashed #d4d4d8' : '1px dashed #3f3f46' }}>{meta.tagText}</Tag>;
                           })}
                         </div>
                       ) : (!groups || groups.length === 0) ? (
-                        <Tag style={{ borderRadius: 4, margin: 0, fontSize: 11, background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.06)', color: isLight ? '#18181b' : '#f4f4f5', border: isLight ? '1px solid #e4e4e7' : '1px solid rgba(255,255,255,0.1)', fontWeight: 500 }}>全部等级</Tag>
+                        <Tag style={{ borderRadius: 4, margin: 0, fontSize: 11, background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.06)', color: isLight ? '#18181b' : '#f4f4f5', border: isLight ? '1px solid #e4e4e7' : '1px solid rgba(255,255,255,0.1)', fontWeight: 500 }}>{t('ui_channels.all_levels')}</Tag>
                       ) : (
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                           {groups.map((id: string) => {
@@ -3424,42 +3095,20 @@ const Channels: React.FC = () => {
                         </div>
                       )}
                     </CardRow>
-                    <CardRow label="绑定模型">
+                    <CardRow label={t('ui_channels.bound_models')}>
                       {renderBoundModels(record)}
                     </CardRow>
-                    <CardRow label="已用/额度">
-                      {renderQuotaRings(record)}
-                    </CardRow>
-                    <CardRow label="使用上游">
+                    <CardRow label={t('ui_channels.selected_upstream')}>
                       {record.provider_type === 'high_availability_group' ? (
-                        (() => {
-                          const parsed = parseChannelConfig(record);
-                          const subCount = parsed.sub_channels ? parsed.sub_channels.length : 0;
-                          return (
-                            <Space size={4}>
-                              <Tag style={{
-                                borderRadius: 4,
-                                margin: 0,
-                                fontSize: 10,
-                                background: activePlugins['high_availability_channel'] ? (isLight ? '#18181b' : '#f4f4f5') : 'transparent',
-                                color: activePlugins['high_availability_channel'] ? (isLight ? '#ffffff' : '#18181b') : (isLight ? '#71717a' : '#a1a1aa'),
-                                border: activePlugins['high_availability_channel'] ? 'none' : (isLight ? '1px dashed #d4d4d8' : '1px dashed #3f3f46'),
-                                fontWeight: 600
-                              }}>
-                                {activePlugins['high_availability_channel'] ? '高可用' : '高可用插件未开启'}
-                              </Tag>
-                              <Text style={{ fontSize: 12 }}>
-                                高可用虚拟渠道组 (已绑定 {subCount} 个渠道)
-                              </Text>
-                            </Space>
-                          );
-                        })()
+                        <Text>{activePlugins['high_availability_channel']
+                          ? t('ui_channels.ha_info', { info: selectedTargetIds(parseChannelConfig(record)).length })
+                          : t('ui_channels.ha_off')}</Text>
                       ) : record.provider_type === 'volcengine' ? (
                         (() => {
                           const { name, baseUrl } = resolveVolcEnhanceUpstream(record);
                           return (
                             <Space size={4} wrap>
-                              <Tag style={{ borderRadius: 4, margin: 0, fontSize: 10, background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.06)', color: isLight ? '#18181b' : '#f4f4f5', border: isLight ? '1px solid #e4e4e7' : '1px solid rgba(255,255,255,0.1)' }}>封装</Tag>
+                              <Tag style={{ borderRadius: 4, margin: 0, fontSize: 10, background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.06)', color: isLight ? '#18181b' : '#f4f4f5', border: isLight ? '1px solid #e4e4e7' : '1px solid rgba(255,255,255,0.1)' }}>{t('models.sys_names.encapsulation')}</Tag>
                               <Text style={{ fontSize: 12 }}>
                                 {name}{baseUrl ? ` (${baseUrl})` : ''}
                               </Text>
@@ -3484,10 +3133,10 @@ const Channels: React.FC = () => {
                           const presetDisabled = preset && (preset.status ?? 1) !== 1;
                           return (
                             <Space size={4} wrap>
-                              <Tag style={{ borderRadius: 4, margin: 0, fontSize: 10, background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.06)', color: isLight ? '#18181b' : '#f4f4f5', border: isLight ? '1px solid #e4e4e7' : '1px solid rgba(255,255,255,0.1)' }}>预设</Tag>
-                              {presetDisabled && <Tag style={{ borderRadius: 4, margin: 0, fontSize: 10, background: 'transparent', color: isLight ? '#a1a1aa' : '#71717a', border: isLight ? '1px dashed #d4d4d8' : '1px dashed #3f3f46' }}>上游已禁用</Tag>}
+                              <Tag style={{ borderRadius: 4, margin: 0, fontSize: 10, background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.06)', color: isLight ? '#18181b' : '#f4f4f5', border: isLight ? '1px solid #e4e4e7' : '1px solid rgba(255,255,255,0.1)' }}>{t('ui_channels.preset')}</Tag>
+                              {presetDisabled && <Tag style={{ borderRadius: 4, margin: 0, fontSize: 10, background: 'transparent', color: isLight ? '#a1a1aa' : '#71717a', border: isLight ? '1px dashed #d4d4d8' : '1px dashed #3f3f46' }}>{t('ui_channels.upstream_off')}</Tag>}
                               <Text style={{ fontSize: 12 }}>
-                                {preset?.name || '未知预设'} ({preset?.yid ? `YID: ${preset.yid}` : `ID: ${record.preset_id}`})
+                                {preset?.name || t('ui_channels.unknown_preset')} ({preset?.yid ? `YID: ${preset.yid}` : `ID: ${record.preset_id}`})
                               </Text>
                             </Space>
                           );
@@ -3496,7 +3145,7 @@ const Channels: React.FC = () => {
                         <Text type="secondary">-</Text>
                       )}
                     </CardRow>
-                    <CardRow label="页面排序">
+                    <CardRow label={t('channels.order_label')}>
                       <div style={{ display: 'flex', alignItems: 'center' }}>
                         <Text
                           editable={{
@@ -3518,21 +3167,21 @@ const Channels: React.FC = () => {
                         </Text>
                       </div>
                     </CardRow>
-                    <CardRow label="渠道分类">
+                    <CardRow label={t('channels.category_label')}>
                       {resolveCategoryName(record.category_id) ? (
                         <Tag style={{ margin: 0 }}>{resolveCategoryName(record.category_id)}</Tag>
                       ) : (
                         <Text type="secondary">-</Text>
                       )}
                     </CardRow>
-                    <CardRow label="优先级">
+                    <CardRow label={t('channels.priority')}>
                       <Text type="secondary">{record.priority || 0}</Text>
                     </CardRow>
 
-                    <CardRow label="修改使用时间">
+                    <CardRow label={t('ui_channels.activity')}>
                       <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 1 }}>
-                        <Text type="secondary" style={{ fontSize: 12 }}>修改: {new Date(record.updated_at || record.created_at).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}</Text>
-                        <Text type="secondary" style={{ fontSize: 12 }}>使用: {record.last_used_at ? new Date(record.last_used_at).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '未使用'}</Text>
+                      <Text type="secondary" style={{ fontSize: 12 }}>{t('ui_channels.edited')} {formatChannelTime(record.updated_at || record.created_at)}</Text>
+                      <Text type="secondary" style={{ fontSize: 12 }}>{t('ui_channels.used')} {record.last_used_at ? formatChannelTime(record.last_used_at) : t('ui_channels.never_used')}</Text>
                       </div>
                     </CardRow>
 
@@ -3540,7 +3189,7 @@ const Channels: React.FC = () => {
                     {record.provider_type === 'high_availability_group' && (() => {
                       const meltdown = meltdownMap[record.id];
                       const open = openCircuits(meltdown);
-                      if (!open.length) return <Text type="secondary">{circuitObservation(meltdown)}</Text>;
+                      if (!open.length) return <Text type="secondary">{observedAt(meltdown)}</Text>;
                       return (
                         <div style={{
                           background: isLight ? 'rgba(255, 77, 79, 0.04)' : 'rgba(255, 77, 79, 0.08)',
@@ -3554,15 +3203,15 @@ const Channels: React.FC = () => {
                               <div className="meltdown-pulse-dot" style={{ width: 7, height: 7, borderRadius: '50%', backgroundColor: '#ff4d4f', flexShrink: 0 }} />
                               <Text style={{ fontSize: 12, color: '#ff4d4f', fontWeight: 500 }}>
                                 <ThunderboltOutlined style={{ marginRight: 3 }} />
-                                熔断 {open.length} · {circuitObservation(meltdown)}
+                                {t('ui_channels.circuit_open')} {open.length} · {observedAt(meltdown)}
                               </Text>
                             </div>
                             <Popconfirm
-                              title="确定要重置所有熔断状态吗？"
-                              description="只清除当前熔断记录，共享预设会同步生效"
+                              title={t('ui_channels.reset_all')}
+                              description={t('ui_channels.reset_scope')}
                               onConfirm={() => handleResetMeltdown(record.id)}
-                              okText="重置"
-                              cancelText="取消"
+                              okText={t('channels.simulator.reset')}
+                              cancelText={t('common.cancel')}
                             >
                               <Button
                                 type="link"
@@ -3572,17 +3221,17 @@ const Channels: React.FC = () => {
                                 icon={<ReloadOutlined />}
                                 style={{ padding: 0, fontSize: 12, height: 20 }}
                               >
-                                重置熔断
+                                {t('ui_channels.reset_circuit')}
                               </Button>
                             </Popconfirm>
                           </div>
                           {open.map(sub => (
                             <div key={sub.config_id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12, padding: '2px 0' }}>
                               <Text style={{ fontSize: 12, color: isLight ? 'rgba(0,0,0,0.65)' : 'rgba(255,255,255,0.65)' }} ellipsis>
-                                {sub === meltdown?.channel_meltdown ? '主渠道' : presets.find(p => p.id === sub.config_id)?.name || `预设 #${sub.config_id}`}
+                                {sub === meltdown?.channel_meltdown ? t('ui_channels.main_channel') : presets.find(p => p.id === sub.config_id)?.name || t('ui_channels.preset_id', { id: sub.config_id })}
                               </Text>
                               <Tag style={{ borderRadius: 4, margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '16px', background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>
-                                {sub.probing ? '探测中' : sub.remaining_seconds > 0 ? `剩余 ${sub.remaining_seconds}s` : '熔断待探'}
+                                {sub.probing ? t('ui_channels.probing') : sub.remaining_seconds > 0 ? t('ui_channels.remaining', { seconds: sub.remaining_seconds }) : t('ui_channels.awaiting_probe')}
                               </Tag>
                             </div>
                           ))}
@@ -3591,8 +3240,9 @@ const Channels: React.FC = () => {
                     })()}
 
                     <CardActions>
-                      <Tooltip title={record.status === 1 ? '点击禁用' : '点击启用'}>
+                      <Tooltip title={record.status === 1 ? t('ui_channels.disable_tip') : t('ui_channels.enable_tip')}>
                         <Button
+                          aria-label={(record.status === 1 ? t('ui_channels.disable_tip') : t('ui_channels.enable_tip')) + ' · ' + record.name}
                           type="text"
                           size="small"
                           icon={record.status === 1
@@ -3602,8 +3252,9 @@ const Channels: React.FC = () => {
                         />
                       </Tooltip>
                       {record.provider_type === 'high_availability_group' && (
-                        <Tooltip title={circuitAction(meltdownMap[record.id])}>
+                        <Tooltip title={circuitAction(t, meltdownMap[record.id])}>
                           <Button
+                            aria-label={circuitAction(t, meltdownMap[record.id]) + ' · ' + record.name}
                             type="text"
                             size="small"
                             icon={<ReloadOutlined style={{ color: isLight ? '#52525b' : '#a1a1aa' }} />}
@@ -3612,21 +3263,21 @@ const Channels: React.FC = () => {
                           />
                         </Tooltip>
                       )}
-                      <Tooltip title="测试">
-                        <Button type="text" size="small" icon={<ExperimentOutlined />} onClick={() => handleTest(record)} />
+                      <Tooltip title={t('common.test')}>
+                        <Button aria-label={t('common.test') + ' · ' + record.name} type="text" size="small" icon={<ExperimentOutlined />} onClick={() => handleTest(record)} />
                       </Tooltip>
                       <Tooltip title={t('channels.simulate_billing_short', '计费模拟')}>
-                        <Button type="text" size="small" icon={<CalculatorOutlined />} onClick={() => setSimulatingChannel(record)} />
+                        <Button aria-label={t('channels.simulate_billing_short') + ' · ' + record.name} type="text" size="small" icon={<CalculatorOutlined />} onClick={() => setSimulatingChannel(record)} />
                       </Tooltip>
-                      <Tooltip title="暂不支持清零额度">
-                        <Button disabled aria-label="暂不支持清零额度" type="text" size="small" icon={<ClearOutlined />} />
+                      <Tooltip title={t('ui_channels.reset_unsupported')}>
+                        <Button disabled aria-label={t('ui_channels.reset_unsupported')} type="text" size="small" icon={<ClearOutlined />} />
                       </Tooltip>
-                      <Tooltip title="编辑">
-                        <Button type="text" size="small" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
+                      <Tooltip title={t('common.edit')}>
+                        <Button aria-label={t('common.edit') + ' · ' + record.name} type="text" size="small" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
                       </Tooltip>
-                      <Tooltip title="删除">
+                      <Tooltip title={t('common.delete')}>
                         <Popconfirm title={t('common.confirm_delete')} onConfirm={() => handleDelete(record.id)}>
-                          <Button type="text" size="small" icon={<DeleteOutlined />} danger />
+                          <Button aria-label={t('common.delete') + ' · ' + record.name} type="text" size="small" icon={<DeleteOutlined />} danger />
                         </Popconfirm>
                       </Tooltip>
                     </CardActions>
@@ -3651,6 +3302,7 @@ const Channels: React.FC = () => {
                 })}
                 scroll={{ x: 1540 }}
                 rowSelection={isBatchEditMode ? {
+                  getCheckboxProps: record => ({ 'aria-label': record.name }),
                   selectedRowKeys,
                   preserveSelectedRowKeys: true,
                   onChange: (keys) => setSelectedRowKeys(keys),
@@ -3686,18 +3338,18 @@ const Channels: React.FC = () => {
                 const categoryName = resolveCategoryName(record.category_id);
 
                 let upstreamTag: React.ReactNode = (
-                  <Tag style={{ margin: 0, padding: '0 5px', fontSize: 10, lineHeight: '18px', borderRadius: 4 }}>无上游</Tag>
+                  <Tag style={{ margin: 0, padding: '0 5px', fontSize: 10, lineHeight: '18px', borderRadius: 4 }}>{t('ui_channels.no_upstream')}</Tag>
                 );
                 if (isHa) {
                   const parsed = parseChannelConfig(record);
                   const subIds = parsed.sub_channels || [];
                   const boundChannels = subIds.map((id: any) => {
                     const p = presets.find((x: any) => x.id === id);
-                    return p ? `- ${p.name} (YID: ${p.yid || '无'})` : `- 未知渠道 (ID: ${id})`;
+                    return p ? `- ${p.name} (YID: ${p.yid || t('rate_display.none')})` : '- ' + t('ui_channels.unknown_channel', { id });
                   });
                   const tip = boundChannels.length > 0
-                    ? `高可用虚拟渠道组，已绑定:\n${boundChannels.join('\n')}`
-                    : '高可用虚拟渠道组 (未绑定上游)';
+                    ? t('ui_channels.ha_links', { names: boundChannels.join('\n') })
+                    : t('ui_channels.empty_ha');
                   upstreamTag = (
                     <Tooltip title={<div style={{ whiteSpace: 'pre-wrap' }}>{tip}</div>}>
                       <Tag style={{
@@ -3711,15 +3363,15 @@ const Channels: React.FC = () => {
                         border: activePlugins['high_availability_channel'] ? 'none' : (isLight ? '1px dashed #d4d4d8' : '1px dashed #3f3f46'),
                         fontWeight: 600
                       }}>
-                        {activePlugins['high_availability_channel'] ? `高可用 · ${subIds.length}` : '高可用未开启'}
+                        {activePlugins['high_availability_channel'] ? t('ui_channels.ha_info', { info: subIds.length }) : t('ui_channels.ha_off')}
                       </Tag>
                     </Tooltip>
                   );
                 } else if (record.provider_type === 'volcengine') {
                   const { name, baseUrl } = resolveVolcEnhanceUpstream(record);
                   upstreamTag = (
-                    <Tooltip title={<div style={{ whiteSpace: 'pre-wrap' }}>{baseUrl ? `封装: ${name}\n${baseUrl}` : `封装: ${name}`}</div>}>
-                      <Tag style={{ margin: 0, padding: '0 5px', fontSize: 10, lineHeight: '18px', borderRadius: 4, background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.06)', color: isLight ? '#18181b' : '#f4f4f5', border: isLight ? '1px solid #e4e4e7' : '1px solid rgba(255,255,255,0.1)' }}>封装</Tag>
+                    <Tooltip title={<div style={{ whiteSpace: 'pre-wrap' }}>{baseUrl ? t('ui_channels.wrapper_details', { name, url: baseUrl }) : t('ui_channels.wrapper', { name })}</div>}>
+                      <Tag style={{ margin: 0, padding: '0 5px', fontSize: 10, lineHeight: '18px', borderRadius: 4, background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.06)', color: isLight ? '#18181b' : '#f4f4f5', border: isLight ? '1px solid #e4e4e7' : '1px solid rgba(255,255,255,0.1)' }}>{t('models.sys_names.encapsulation')}</Tag>
                     </Tooltip>
                   );
                 } else if (record.provider_type === 'comfyui') {
@@ -3733,9 +3385,9 @@ const Channels: React.FC = () => {
                   const preset = presets.find(p => p.id === record.preset_id);
                   const presetDisabled = preset && (preset.status ?? 1) !== 1;
                   upstreamTag = (
-                    <Tooltip title={preset ? `预设: ${preset.name} (YID: ${preset.yid || '无'})${presetDisabled ? ' · 已禁用' : ''}` : '未知预设'}>
+                    <Tooltip title={preset ? t('ui_channels.preset_info', { name: preset.name, id: preset.yid || t('rate_display.none'), status: presetDisabled ? ' · ' + t('common.disabled') : '' }) : t('ui_channels.unknown_preset')}>
                       <Tag style={{ margin: 0, padding: '0 5px', fontSize: 10, lineHeight: '18px', borderRadius: 4, background: presetDisabled ? 'transparent' : (isLight ? '#f4f4f5' : 'rgba(255,255,255,0.06)'), color: presetDisabled ? (isLight ? '#a1a1aa' : '#71717a') : (isLight ? '#18181b' : '#f4f4f5'), border: presetDisabled ? (isLight ? '1px dashed #d4d4d8' : '1px dashed #3f3f46') : (isLight ? '1px solid #e4e4e7' : '1px solid rgba(255,255,255,0.1)') }}>
-                        {presetDisabled ? '上游已禁用' : '预设'}
+                        {presetDisabled ? t('ui_channels.upstream_off') : t('ui_channels.preset')}
                       </Tag>
                     </Tooltip>
                   );
@@ -3763,14 +3415,16 @@ const Channels: React.FC = () => {
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, minHeight: 24 }}>
                         {isBatchEditMode && (
                           <Checkbox
+                            aria-label={record.name}
                             checked={batchChecked(record.id)}
                             onClick={(e) => e.stopPropagation()}
                             onChange={(e) => toggleBatchKey(record.id, e.target.checked)}
                           />
                         )}
-                        <Tooltip title={record.status === 1 ? '点击禁用' : '点击启用'}>
+                        <Tooltip title={record.status === 1 ? t('ui_channels.disable_tip') : t('ui_channels.enable_tip')}>
                           <button
                             type="button"
+                            className="channel-state-dot"
                             onClick={(e) => { e.stopPropagation(); handleToggleStatus(record); }}
                             style={{
                               width: 8,
@@ -3782,11 +3436,12 @@ const Channels: React.FC = () => {
                               cursor: 'pointer',
                               backgroundColor: record.status === 1 ? (isLight ? '#18181b' : '#f4f4f5') : (isLight ? '#d1d5db' : 'rgba(255,255,255,0.28)'),
                             }}
-                            aria-label={record.status === 1 ? '禁用' : '启用'}
+                            aria-label={(record.status === 1 ? t('ui_channels.disable_tip') : t('ui_channels.enable_tip')) + ' · ' + record.name}
                           />
                         </Tooltip>
-                        <Tooltip title={`${record.name}${record.group_aid ? ` · AID ${record.group_aid}` : ''}（双击编辑）`}>
+                        <Tooltip title={t('ui_channels.edit_name', { name: record.name, detail: record.group_aid ? ` · AID ${record.group_aid}` : '' })}>
                           <Text
+                            role="button" tabIndex={0} onKeyDown={activateWithKeyboard} aria-label={t('common.edit') + ' · ' + record.name}
                             strong
                             onClick={() => handleEdit(record)}
                             style={{
@@ -3811,11 +3466,11 @@ const Channels: React.FC = () => {
                         {upstreamTag}
                         {renderBoundModels(record, true)}
                         {levelMode === 'all' ? (
-                          <Tag style={{ margin: 0, padding: '0 5px', fontSize: 10, lineHeight: '18px', borderRadius: 4, background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.06)', color: isLight ? '#18181b' : '#f4f4f5', border: isLight ? '1px solid #e4e4e7' : '1px solid rgba(255,255,255,0.1)' }}>全部等级</Tag>
+                          <Tag style={{ margin: 0, padding: '0 5px', fontSize: 10, lineHeight: '18px', borderRadius: 4, background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.06)', color: isLight ? '#18181b' : '#f4f4f5', border: isLight ? '1px solid #e4e4e7' : '1px solid rgba(255,255,255,0.1)' }}>{t('ui_channels.all_levels')}</Tag>
                         ) : (
                           <>
                             {levelMode === 'exclude' && (
-                              <Tag style={{ margin: 0, padding: '0 5px', fontSize: 10, lineHeight: '18px', borderRadius: 4, background: isLight ? '#18181b' : '#f4f4f5', color: isLight ? '#ffffff' : '#18181b', border: 'none', fontWeight: 600 }}>排除</Tag>
+                              <Tag style={{ margin: 0, padding: '0 5px', fontSize: 10, lineHeight: '18px', borderRadius: 4, background: isLight ? '#18181b' : '#f4f4f5', color: isLight ? '#ffffff' : '#18181b', border: 'none', fontWeight: 600 }}>{t('channels.exclude_mode')}</Tag>
                             )}
                             {visibleLevels.map((id: string) => {
                               const meta = resolveUserLevelMeta(id);
@@ -3863,13 +3518,13 @@ const Channels: React.FC = () => {
                           minHeight: 16,
                         }}
                       >
-                        <span>优先级 {record.priority || 0}</span>
+                        <span>{t('channels.priority')} {record.priority || 0}</span>
                         <span style={{ opacity: 0.45 }}>·</span>
                         <span
                           style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
                           onClick={(e) => e.stopPropagation()}
                         >
-                          <span>排序</span>
+                          <span>{t('ui_channels.sort')}</span>
                           <Text
                             editable={{
                               tooltip: false,
@@ -3903,7 +3558,7 @@ const Channels: React.FC = () => {
                         )}
                       </div>
 
-                      {isHa && <Text type="secondary" style={{ fontSize: 11 }}>{circuitObservation(meltdown)}</Text>}
+                      {isHa && <Text type="secondary" style={{ fontSize: 11 }}>{observedAt(meltdown)}</Text>}
                       {hasMeltdown && (
                         <div
                           style={{
@@ -3919,26 +3574,21 @@ const Channels: React.FC = () => {
                           <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
                             <div className="meltdown-pulse-dot" style={{ width: 6, height: 6, borderRadius: '50%', backgroundColor: '#ff4d4f', flexShrink: 0 }} />
                             <Text style={{ fontSize: 11, color: '#ff4d4f', fontWeight: 500 }} ellipsis>
-                              熔断 {open.length}
+                              {t('ui_channels.circuit_open')} {open.length}
                             </Text>
                           </div>
                           <Popconfirm
-                            title="确认重置已熔断目标（含共享预设）？"
+                            title={t('ui_channels.reset_targets')}
                             onConfirm={() => handleResetMeltdown(record.id)}
-                            okText="重置"
-                            cancelText="取消"
+                            okText={t('channels.simulator.reset')}
+                            cancelText={t('common.cancel')}
                           >
                             <Button type="link" size="small" danger loading={meltdownLoading[record.id]} style={{ padding: 0, height: 18, fontSize: 11 }}>
-                              重置
+                              {t('channels.simulator.reset')}
                             </Button>
                           </Popconfirm>
                         </div>
                       )}
-
-                      {/* 额度环图（仅已配置） */}
-                      <div style={{ marginTop: 'auto' }}>
-                        {renderQuotaRings(record)}
-                      </div>
 
                       {/* 底栏：AID + 操作 */}
                       <div
@@ -3948,7 +3598,7 @@ const Channels: React.FC = () => {
                           alignItems: 'center',
                           justifyContent: 'space-between',
                           gap: 6,
-                          marginTop: 2,
+                          marginTop: 'auto',
                           paddingTop: 6,
                           borderTop: isLight ? '1px solid rgba(0,0,0,0.06)' : '1px solid rgba(255,255,255,0.08)',
                         }}
@@ -3972,8 +3622,9 @@ const Channels: React.FC = () => {
                         </Text>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
                           {isHa && (
-                            <Tooltip title={circuitAction(meltdownMap[record.id])}>
+                            <Tooltip title={circuitAction(t, meltdownMap[record.id])}>
                               <Button
+                                aria-label={circuitAction(t, meltdownMap[record.id]) + ' · ' + record.name}
                                 className="channel-dash-action-btn"
                                 type="text"
                                 size="small"
@@ -3983,8 +3634,9 @@ const Channels: React.FC = () => {
                               />
                             </Tooltip>
                           )}
-                          <Tooltip title="测试">
+                          <Tooltip title={t('common.test')}>
                             <Button
+                              aria-label={t('common.test') + ' · ' + record.name}
                               className="channel-dash-action-btn"
                               type="text"
                               size="small"
@@ -3994,6 +3646,7 @@ const Channels: React.FC = () => {
                           </Tooltip>
                           <Tooltip title={t('channels.simulate_billing_short', '计费模拟')}>
                             <Button
+                              aria-label={t('channels.simulate_billing_short') + ' · ' + record.name}
                               className="channel-dash-action-btn"
                               type="text"
                               size="small"
@@ -4001,16 +3654,17 @@ const Channels: React.FC = () => {
                               onClick={() => setSimulatingChannel(record)}
                             />
                           </Tooltip>
-                          <Tooltip title="暂不支持清零额度">
-                            <Button disabled aria-label="暂不支持清零额度"
+                          <Tooltip title={t('ui_channels.reset_unsupported')}>
+                            <Button disabled aria-label={t('ui_channels.reset_unsupported')}
                               className="channel-dash-action-btn"
                               type="text"
                               size="small"
                               icon={<ClearOutlined style={{ fontSize: 12 }} />}
                             />
                           </Tooltip>
-                          <Tooltip title="编辑">
+                          <Tooltip title={t('common.edit')}>
                             <Button
+                              aria-label={t('common.edit') + ' · ' + record.name}
                               className="channel-dash-action-btn"
                               type="text"
                               size="small"
@@ -4019,8 +3673,9 @@ const Channels: React.FC = () => {
                             />
                           </Tooltip>
                           <Popconfirm title={t('common.confirm_delete')} onConfirm={() => handleDelete(record.id)}>
-                            <Tooltip title="删除">
+                            <Tooltip title={t('common.delete')}>
                               <Button
+                                aria-label={t('common.delete') + ' · ' + record.name}
                                 className="channel-dash-action-btn"
                                 type="text"
                                 size="small"
@@ -4039,9 +3694,9 @@ const Channels: React.FC = () => {
           )}
         </div>
       ) : (
-        <div style={{ animation: 'fadeIn 0.3s' }}>
-          <div style={{ display: 'flex', alignItems: 'center', marginBottom: 24, gap: 16 }}>
-            <Button icon={<ArrowLeftOutlined />} onClick={() => handleCloseModal()}>返回</Button>
+        <div className="channel-editor">
+          <div className="model-editor-header">
+            <Button onClick={handleCloseModal} disabled={submitting}>{t('common.back')}</Button>
             <Title level={3} style={{ margin: 0 }}>
               {editingChannel ? t('channels.edit_channel') : t('channels.add_channel')}
             </Title>
@@ -4061,16 +3716,19 @@ const Channels: React.FC = () => {
                 form={form}
                 layout="vertical"
                 onFinish={handleSave}
-                onFinishFailed={(info) => {
-                  const nameErr = info.errorFields?.find((f) => f.name?.[0] === 'name');
-                  if (nameErr) message.error(nameErr.errors?.[0] || '请填写名称');
+                onFinishFailed={({ errorFields }) => {
+                  if (errorFields.some(field => field.name[0] === 'limits')) {
+                    const details = limitsRef.current?.querySelector('details');
+                    if (details) details.open = true;
+                  }
                 }}
+                scrollToFirstError={{ block: 'center', focus: true }}
                 preserve={true}
               >
               <Row gutter={24}>
                 {/* 左侧基本配置栏 */}
                 <Col xs={24} md={10} xl={10}>
-                  <div style={{ padding: 16, background: isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)', borderRadius: 8, height: '100%', position: 'sticky', top: 24 }}>
+                  <div className="model-main-pane">
                     <Form.Item
                       name="name"
                       className="channel-name-form-item"
@@ -4101,26 +3759,26 @@ const Channels: React.FC = () => {
                               flexShrink: 0,
                             }}
                           >
-                            测试
+                            {t('common.test')}
                           </Button>
                         </div>
                       }
-                      rules={[{ required: true, whitespace: true, message: '请填写名称' }]}
+                      rules={[{ required: true, whitespace: true, message: t('channels.channel_name_required') }]}
                     >
-                      <Input placeholder="e.g. OpenAI Primary" />
+                      <Input placeholder={t('ui_channels.primary_example')} />
                     </Form.Item>
 
                     <Row gutter={16}>
-                      <Col span={8}>
-                        <Form.Item name="sort_order" label={<Text strong>页面排序</Text>} initialValue={0}>
-                          <InputNumber min={0} max={9999} style={{ width: '100%' }} placeholder="越大越靠前" />
+                      <Col xs={12} sm={8}>
+                        <Form.Item name="sort_order" label={<Text strong>{t('channels.order_label')}</Text>} initialValue={0}>
+                          <InputNumber min={0} max={9999} style={{ width: '100%' }} placeholder={t('models.sort_order_placeholder')} />
                         </Form.Item>
                       </Col>
-                      <Col span={10}>
-                        <Form.Item name="category_id" label={<Text strong>渠道分类</Text>}>
+                      <Col xs={12} sm={10}>
+                        <Form.Item name="category_id" label={<Text strong>{t('channels.category_label')}</Text>}>
                           <Select
                             allowClear
-                            placeholder="选择分类"
+                            placeholder={t('common.select_placeholder')}
                             onChange={(v) => { categoryIdRef.current = v ?? null; }}
                             options={categories
                               .filter(c => !!c.is_active || c.id === form.getFieldValue('category_id') || c.id === editingChannel?.category_id)
@@ -4135,24 +3793,24 @@ const Channels: React.FC = () => {
                                   onClick={() => setIsCategoryManagerVisible(true)}
                                   style={{ width: '100%' }}
                                 >
-                                  管理分类
+                                  {t('common.manage')} · {t('channels.category_label')}
                                 </Button>
                               </>
                             )}
                           />
                         </Form.Item>
                       </Col>
-                      <Col span={6}>
+                      <Col xs={24} sm={6}>
                         <Form.Item
                           name="status"
-                          label={<Text strong>状态</Text>}
+                          label={<Text strong>{t('common.status')}</Text>}
                           valuePropName="checked"
                           getValueProps={(value) => ({ checked: (value ?? 1) === 1 })}
                           getValueFromEvent={(checked: boolean) => (checked ? 1 : 0)}
                           normalize={(value) => (value ? 1 : 0)}
                           initialValue={1}
                         >
-                          <Switch checkedChildren="启用" unCheckedChildren="禁用" style={{ marginTop: 4 }} />
+                          <Switch aria-label={t('common.status')} checkedChildren={t('common.on')} unCheckedChildren={t('common.off')} style={{ marginTop: 4 }} />
                         </Form.Item>
                       </Col>
                     </Row>
@@ -4170,72 +3828,61 @@ const Channels: React.FC = () => {
                       {() => {
                         const providerType = form.getFieldValue('provider_type');
                         const currentPreset = form.getFieldValue('preset_id');
-                        const isActive = activeRightPanel === 'presets';
+                        const isActive = (!mobileEditor || panelOpen) && activeRightPanel === 'presets';
 
-                        let displayType = '无';
-                        let displayName = '未选择';
+                        let displayType = '';
+                        let displayName = t('channels.no_selection');
                         let displayDetail: React.ReactNode = '';
                         let displayRate: React.ReactNode = null;
 
                         if (providerType === 'high_availability_group') {
-                          displayType = '高可用组';
-                          displayName = '高可用虚拟渠道组';
-                          displayDetail = `已绑定 ${selectedSubChannelAids.length} 个渠道`;
+                          displayType = t('ui_channels.ha_group');
+                          displayName = t('ui_channels.virtual_ha');
+                          displayDetail = t('ui_channels.linked_channels', { total: selectedSubChannelAids.length });
                         } else if (currentPreset) {
                           const preset = presets.find(p => p.id === currentPreset);
-                          displayType = '预设渠道';
-                          displayName = preset ? preset.name : '未知预设';
+                          displayType = t('ui_channels.preset_channel');
+                          displayName = preset ? preset.name : t('ui_channels.unknown_preset');
                           displayDetail = preset?.yid ? `YID: ${preset.yid}` : `ID: ${currentPreset}`;
                           if (preset) {
                             displayRate = (
                               <Space size={4} style={{ alignItems: 'center' }}>
-                                {(preset.status ?? 1) !== 1 && <Tag style={{ margin: 0, borderRadius: 4, fontSize: 10, padding: '0 4px', lineHeight: '18px', background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#71717a' : '#a1a1aa', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>已禁用</Tag>}
+                                {(preset.status ?? 1) !== 1 && <Tag style={{ margin: 0, borderRadius: 4, fontSize: 10, padding: '0 4px', lineHeight: '18px', background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#71717a' : '#a1a1aa', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>{t('common.disabled')}</Tag>}
                                 {renderUpstreamScheduleTags(preset, 'xs', true)}
                               </Space>
                             );
                           }
                         } else if (providerType === 'volcengine') {
-                          displayType = '封装';
+                          displayType = t('models.sys_names.encapsulation');
                           const credId = configObj.volcengine_enhance_credential_id;
                           const cred = volcengineEnhanceKeys.find(k => k.id === credId);
-                          displayName = cred ? cred.name : '封装密钥';
-                          displayDetail = cred ? `基址: ${cred.base_url || '-'}` : '';
+                          displayName = cred ? cred.name : t('ui_channels.wrapper_key');
+                          displayDetail = cred ? t('ui_channels.base_url', { url: cred.base_url || '-' }) : '';
                         } else if (providerType === 'comfyui') {
                           displayType = 'ComfyUI';
                           const comfyIds = parseComfyuiServerIds(configObj);
                           const dispatchName = comfyuiDispatchRules.find((r) => r.code === (configObj.comfyui_dispatch || COMFYUI_DISPATCH_DEFAULT))?.name
-                            || '权重优先';
+                            || t('ui_channels.weight_first');
                           if (comfyIds.length > 1) {
-                            displayName = `已选 ${comfyIds.length} 个服务节点`;
+                            displayName = t('ui_channels.selected_nodes', { total: comfyIds.length });
                             displayDetail = dispatchName;
                           } else {
                             const sid = comfyIds[0];
                             const server = comfyuiServers.find(s => s.id === sid);
-                            displayName = server ? server.name : (sid ? `节点 #${sid}` : '未选择服务节点');
-                            displayDetail = server?.base_url ? `基址: ${server.base_url}` : (sid ? dispatchName : '');
+                            displayName = server ? server.name : (sid ? t('ui_channels.node', { id: sid }) : t('ui_channels.no_selection_nodes'));
+                            displayDetail = server?.base_url ? t('ui_channels.base_url', { url: server.base_url }) : (sid ? dispatchName : '');
                           }
                         }
 
                         return (
-                          <div 
-                            onClick={() => setActiveRightPanel('presets')} 
-                            style={{ 
-                              padding: '12px 16px', 
-                              borderRadius: 8, 
-                              border: isActive ? '1px solid var(--text)' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), 
-                              background: isActive ? (isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)') : (isLight ? '#fff' : 'rgba(255,255,255,0.02)'), 
-                              cursor: 'pointer', 
-                              transition: 'all 0.2s',
-                              marginBottom: 12
-                            }}
-                          >
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <div className="channel-choice" data-active={isActive} data-invalid={upstreamRequired} style={{ marginBottom: 12 }}>
+                            <button type="button" className="channel-choice-trigger" aria-haspopup={mobileEditor ? 'dialog' : undefined} onClick={() => openPanel('presets')} ref={upstreamTrigger} aria-invalid={upstreamRequired} aria-describedby={upstreamRequired ? "missing-upstream" : undefined}>
                               <Text strong={isActive} style={{ color: isActive ? 'var(--text)' : 'inherit' }}>
                                 <span style={{ color: '#ff4d4f', marginRight: 4, fontFamily: 'SimSun, sans-serif' }}>*</span>
-                                选择上游渠道
+                                {t('channels.select_upstream_channel')}
                               </Text>
                               <span style={{ fontSize: 12, color: isActive ? 'var(--text)' : 'var(--text-secondary)' }}>
-                                {displayType !== '无' ? (
+                                {displayType ? (
                                   <Tag
                                     style={{
                                       margin: 0,
@@ -4247,11 +3894,12 @@ const Channels: React.FC = () => {
                                   >
                                     {displayType}
                                   </Tag>
-                                ) : '未选择'}
-                                <ArrowRightOutlined style={{ marginLeft: 4 }} />
+                                ) : t('channels.no_selection')}
+
                               </span>
-                            </div>
-                            {displayType !== '无' && (
+                            </button>
+                              {upstreamRequired && <div id="missing-upstream" role="alert">{t('channels.need_upstream')}</div>}
+                            {displayType && (
                               <>
                                 <div style={{ marginTop: 8, padding: '6px 8px', background: isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)', borderRadius: 4, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                                   <span style={{ fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, marginRight: 8 }}>
@@ -4260,7 +3908,8 @@ const Channels: React.FC = () => {
                                   <Space size={6} style={{ flexShrink: 0, alignItems: 'center' }}>
                                     {displayRate}
                                     <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>{displayDetail}</span>
-                                    <Button 
+                                    <Button
+                                      aria-label={t('common.clear') + ' · ' + t('channels.select_upstream_channel')}
                                       type="text" 
                                       size="small" 
                                       icon={<CloseOutlined style={{ fontSize: 10 }} />} 
@@ -4268,6 +3917,10 @@ const Channels: React.FC = () => {
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         setSelectedSubChannelAids([]);
+                                        if (editingChannel?.provider_type === 'high_availability_group') {
+                                          setConfigObj(prev => ({ ...prev, sub_channels: [] }));
+                                          return;
+                                        }
                                         form.setFieldsValue({
                                           preset_id: null,
                                           provider_type: 'custom'
@@ -4282,101 +3935,11 @@ const Channels: React.FC = () => {
                                   </Space>
                                 </div>
                                 {providerType === 'high_availability_group' && selectedSubChannelAids.length > 0 && (
-                                  <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 4 }} onClick={(e) => e.stopPropagation()}>
+                                  <div className="group-upstreams" onClick={e => e.stopPropagation()}>
                                     {presets
                                       .filter(p => selectedSubChannelAids.includes(p.id))
                                       .sort((a, b) => getEffectiveUpstreamSchedule(b, configObj).priority - getEffectiveUpstreamSchedule(a, configObj).priority)
-                                      .map((p) => {
-                                        const eff = getEffectiveUpstreamSchedule(p, configObj);
-                                        const isGroupEnabled = eff.isGroupEnabled;
-                                        const observed = editingChannel ? meltdownMap[editingChannel.id] : undefined;
-                                        const meltInfo = observed?.sub_channels.find(s => s.config_id === p.id);
-                                        const isMelted = isGroupEnabled && !!(meltInfo?.is_melted || meltInfo?.is_demoted);
-                                        const isDemoted = isMelted && !meltInfo?.is_melted;
-                                        const remain = Number(meltInfo?.remaining_seconds || 0);
-                                        const loadKey = editingChannel ? `${editingChannel.id}-${p.id}` : '';
-                                        return (
-                                        <div 
-                                          key={p.id} 
-                                          style={{ 
-                                            display: 'flex', 
-                                            flexWrap: 'wrap',
-                                            alignItems: 'center',
-                                            justifyContent: 'space-between',
-                                            rowGap: 3,
-                                            columnGap: 8,
-                                            padding: '4px 8px', 
-                                            background: isMelted
-                                              ? (isDemoted
-                                                  ? (isLight ? 'rgba(250, 140, 22, 0.08)' : 'rgba(250, 140, 22, 0.12)')
-                                                  : (isLight ? 'rgba(255, 77, 79, 0.08)' : 'rgba(255, 77, 79, 0.12)'))
-                                              : (isLight ? 'rgba(0,0,0,0.015)' : 'rgba(255,255,255,0.015)'),
-                                            borderRadius: 4,
-                                            border: isMelted
-                                              ? (isDemoted ? '1px solid rgba(250, 140, 22, 0.45)' : '1px solid rgba(255, 77, 79, 0.45)')
-                                              : (isLight ? '1px dashed rgba(0,0,0,0.06)' : '1px dashed rgba(255,255,255,0.06)'),
-                                            opacity: (p.status ?? 1) !== 1 || !isGroupEnabled ? 0.72 : 1,
-                                          }}
-                                        >
-                                          <div style={{ display: 'flex', alignItems: 'center', overflow: 'hidden', maxWidth: '100%', lineHeight: '16px' }}>
-                                            <span style={{ fontSize: 12, fontWeight: 500, lineHeight: '16px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: isMelted ? (isDemoted ? '#fa8c16' : '#ff4d4f') : (!isGroupEnabled ? 'var(--text-secondary)' : undefined) }} title={p.name}>
-                                              {p.name}
-                                            </span>
-                                            {p.yid && (
-                                              <Typography.Text keyboard style={{ color: isMelted ? (isLight ? '#18181b' : '#f4f4f5') : 'var(--text-secondary)', fontSize: 10, margin: 0, padding: '0 4px', lineHeight: '14px', marginLeft: 6, flexShrink: 0 }}>YID: {p.yid}</Typography.Text>
-                                            )}
-                                            {(p.status ?? 1) !== 1 && (
-                                              <Tag style={{ margin: '0 0 0 6px', fontSize: 10, lineHeight: '14px', height: 16, padding: '0 4px', borderRadius: 2, flexShrink: 0, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#71717a' : '#a1a1aa', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>已禁用</Tag>
-                                            )}
-                                            {!isGroupEnabled && (
-                                              <Tag color="warning" style={{ margin: '0 0 0 6px', fontSize: 10, lineHeight: '14px', height: 16, padding: '0 4px', borderRadius: 2, flexShrink: 0 }}>本组已关</Tag>
-                                            )}
-                                            {editingChannel && !meltInfo && isGroupEnabled && <Tag>熔断状态未知</Tag>}
-                                            {isMelted && (
-                                              <Tag title={circuitObservation(observed)} color={isDemoted ? 'warning' : 'error'} style={{ margin: '0 0 0 6px', fontSize: 10, lineHeight: '14px', height: 16, padding: '0 4px', borderRadius: 2, flexShrink: 0 }}>
-                                                {isDemoted ? '降级' : meltInfo?.probing ? '探测中' : remain > 0 ? `熔断 ${formatMeltdownRemain(remain)}` : '熔断待探'}
-                                              </Tag>
-                                            )}
-                                          </div>
-                                          <div style={{ display: 'flex', flexShrink: 0, alignItems: 'center', justifyContent: 'flex-end', gap: 4, flexWrap: 'wrap', marginLeft: 'auto', lineHeight: '16px' }}>
-                                            {renderUpstreamScheduleTags(p, 'xs')}
-                                            <Tooltip title={isGroupEnabled ? '当前分组已启用该上游（熔断遵循高可用策略），点击关闭后不参与本组调用' : '当前分组已关闭该上游（不参与调用），点击在当前分组启用'}>
-                                              <Switch
-                                                size="small"
-                                                checked={isGroupEnabled}
-                                                loading={!!subMeltLoading[loadKey]}
-                                                style={{ transform: 'scale(0.78)', transformOrigin: 'center' }}
-                                                onChange={(checked) => handleToggleSubChannelStatus(editingChannel?.id, p.id, checked)}
-                                              />
-                                            </Tooltip>
-                                            <Button
-                                              type="text"
-                                              size="small"
-                                              icon={<EditOutlined style={{ fontSize: 11 }} />}
-                                              style={{ width: 18, height: 16, minWidth: 18, display: 'flex', alignItems: 'center', justifyContent: 'center', margin: 0, padding: 0 }}
-                                              onClick={(e) => {
-                                                e.stopPropagation();
-                                                handleQuickEditPreset(p);
-                                              }}
-                                            />
-                                            <Button
-                                              type="text"
-                                              size="small"
-                                              danger
-                                              icon={<CloseOutlined style={{ fontSize: 10 }} />}
-                                              style={{ width: 18, height: 16, minWidth: 18, display: 'flex', alignItems: 'center', justifyContent: 'center', margin: 0, padding: 0 }}
-                                              onClick={(e) => {
-                                                e.stopPropagation();
-                                                const next = selectedSubChannelAids.filter((id: number) => id !== p.id);
-                                                setSelectedSubChannelAids(next);
-                                                setConfigObj(prev => ({ ...prev, sub_channels: next }));
-                                              }}
-                                            />
-                                          </div>
-                                        </div>
-                                        );
-                                      })
-                                    }
+                                      .map(preset => renderGroupMember(preset, false))}
                                   </div>
                                 )}
                                 {providerType === 'comfyui' && parseComfyuiServerIds(configObj).length > 0 && (
@@ -4398,13 +3961,14 @@ const Channels: React.FC = () => {
                                           }}
                                         >
                                           <span style={{ fontSize: 11, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                            {s?.name || `节点 #${id}`}
+                                            {s?.name || t('ui_channels.node', { id })}
                                           </span>
                                           <Space size={4} style={{ flexShrink: 0, alignItems: 'center' }}>
-                                            <Tag style={{ margin: 0, fontSize: 10, lineHeight: '14px', height: 16, padding: '0 4px', borderRadius: 2, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>优先级: {s?.priority ?? 0}</Tag>
-                                            <Tag style={{ margin: 0, fontSize: 10, lineHeight: '14px', height: 16, padding: '0 4px', borderRadius: 2, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>权重: {s?.weight ?? 1}</Tag>
-                                            <Tooltip title="移除此节点">
+                                            <Tag style={{ margin: 0, fontSize: 10, lineHeight: '14px', height: 16, padding: '0 4px', borderRadius: 2, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>{t('ui_channels.priority_prefix')} {s?.priority ?? 0}</Tag>
+                                            <Tag style={{ margin: 0, fontSize: 10, lineHeight: '14px', height: 16, padding: '0 4px', borderRadius: 2, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>{t('ui_channels.weight_prefix')} {s?.weight ?? 1}</Tag>
+                                            <Tooltip title={t('ui_channels.remove_node')}>
                                               <Button
+                                                aria-label={t('ui_channels.remove_node') + ' · ' + (s?.name || id)}
                                                 type="text"
                                                 size="small"
                                                 danger
@@ -4443,20 +4007,20 @@ const Channels: React.FC = () => {
                     </Form.Item>
 
 
-                    <Form.Item label={<Text strong>路由与范围配置</Text>} style={{ marginBottom: 0 }}>
+                    <Form.Item label={<Text strong>{t('channels.range_title')}</Text>} style={{ marginBottom: 0 }}>
                       <Space direction="vertical" style={{ width: '100%' }} size={12}>
                         {/* Models */}
                         <Form.Item shouldUpdate={(prev, curr) => prev.models !== curr.models} noStyle>
                            {() => {
                             const m = form.getFieldValue('models') || [];
-                            const isActive = activeRightPanel === 'models';
+                            const isActive = (!mobileEditor || panelOpen) && activeRightPanel === 'models';
 
                             return (
-                              <div onClick={() => setActiveRightPanel('models')} style={{ padding: '12px 16px', borderRadius: 8, border: isActive ? '1px solid var(--text)' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), background: isActive ? (isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)') : (isLight ? '#fff' : 'rgba(255,255,255,0.02)'), cursor: 'pointer', transition: 'all 0.2s' }}>
-                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: m.length > 0 ? 8 : 0 }}>
-                                  <Text strong={isActive} style={{ color: isActive ? 'var(--text)' : 'inherit' }}>选择模型</Text>
-                                  <span style={{ fontSize: 12, color: isActive ? 'var(--text)' : 'var(--text-secondary)' }}>已选 {m.length} 个 <ArrowRightOutlined style={{ marginLeft: 4 }} /></span>
-                                </div>
+                              <div className="channel-choice" data-active={isActive}>
+                                <button type="button" className="channel-choice-trigger" aria-haspopup={mobileEditor ? 'dialog' : undefined} onClick={() => openPanel('models')}>
+                                  <Text strong={isActive} style={{ color: isActive ? 'var(--text)' : 'inherit' }}>{t('channels.select_models')}</Text>
+                                  <span style={{ fontSize: 12, color: isActive ? 'var(--text)' : 'var(--text-secondary)' }}>{t('channels.selected_number', { count: m.length })}</span>
+                                </button>
                                 {m.length > 0 && (
                                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 300, overflowY: 'auto', paddingRight: 4 }}>
                                     {m.map((mid: string) => {
@@ -4472,12 +4036,13 @@ const Channels: React.FC = () => {
                                           <span style={{ fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, marginRight: 8, color: delisted ? 'var(--text-secondary)' : undefined }}>
                                             {label}
                                             {remark ? <span style={{ color: 'var(--text-secondary)', fontWeight: 'normal', marginLeft: 4 }}>({remark})</span> : null}
-                                            {delisted && <Tag style={mutedTagStyle}>已下架</Tag>}
-                                            {match && match.is_active === 0 && <Tag style={mutedTagStyle}>已禁用</Tag>}
+                                            {delisted && <Tag style={mutedTagStyle}>{t('models.unlisted_tag')}</Tag>}
+                                            {match && match.is_active === 0 && <Tag style={mutedTagStyle}>{t('common.disabled')}</Tag>}
                                           </span>
                                           <Space size={4} style={{ flexShrink: 0 }}>
                                             <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>MID: {shownMid}</span>
-                                            <Button 
+                                            <Button
+                                              aria-label={t('common.remove') + ' · ' + label}
                                               type="text" 
                                               size="small" 
                                               icon={<CloseOutlined style={{ fontSize: 10 }} />} 
@@ -4503,7 +4068,7 @@ const Channels: React.FC = () => {
                         <Form.Item shouldUpdate noStyle>
                           {() => {
                             const mapping = modelMappingState || {};
-                            const isActive = activeRightPanel === 'mapping';
+                            const isActive = (!mobileEditor || panelOpen) && activeRightPanel === 'mapping';
                             const providerType = form.getFieldValue('provider_type');
                             const isHaMode = providerType === 'high_availability_group';
                             const mappedEntries = isHaMode
@@ -4521,26 +4086,15 @@ const Channels: React.FC = () => {
                                   0,
                                 )
                               : 0;
-                            const resMappingCount = Object.values(resModelMappingState).reduce(
-                              (sum, scopes) =>
-                                sum +
-                                Object.entries(scopes || {}).reduce((s, [scopeKey, m]) => {
-                                  if (isHaMode) {
-                                    return boundSubIdSet.has(scopeKey) ? s + countFilled(m) : s;
-                                  }
-                                  return scopeKey === 'default' ? s + countFilled(m) : s;
-                                }, 0),
-                              0,
-                            );
                             const primaryCount = isHaMode ? haMappingCount : mappedEntries.length;
                             return (
-                              <div onClick={() => setActiveRightPanel('mapping')} style={{ padding: '12px 16px', borderRadius: 8, border: isActive ? '1px solid var(--text)' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), background: isActive ? (isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)') : (isLight ? '#fff' : 'rgba(255,255,255,0.02)'), cursor: 'pointer', transition: 'all 0.2s' }}>
-                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: (showMapping && (primaryCount > 0 || resMappingCount > 0)) ? 8 : 0 }}>
-                                  <Text strong={isActive} style={{ color: isActive ? 'var(--text)' : 'inherit' }}>模型别名映射</Text>
+                              <div className="channel-choice" data-active={isActive}>
+                                <button type="button" className="channel-choice-trigger" aria-haspopup={mobileEditor ? 'dialog' : undefined} onClick={() => openPanel('mapping')}>
+                                  <Text strong={isActive} style={{ color: isActive ? 'var(--text)' : 'inherit' }}>{t('channels.mapping_title')}</Text>
                                   <span style={{ fontSize: 12, color: isActive ? 'var(--text)' : 'var(--text-secondary)' }}>
-                                    {showMapping ? <span style={{ fontWeight: 500 }}>已开启 {(primaryCount + resMappingCount) > 0 ? `(${primaryCount}${resMappingCount > 0 ? `+R${resMappingCount}` : ''})` : ''}</span> : <span>未开启</span>} <ArrowRightOutlined style={{ marginLeft: 4 }} />
+                                    {showMapping ? <span>{t('common.enabled')} {primaryCount || ''}</span> : t('common.not_enabled')}
                                   </span>
-                                </div>
+                                </button>
                                 {showMapping && mappedEntries.length > 0 && (
                                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                                     {mappedEntries.slice(0, 8).map(([k, v]) => {
@@ -4548,15 +4102,15 @@ const Channels: React.FC = () => {
                                       return (
                                       <div key={k} style={{ padding: '6px 8px', background: isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)', borderRadius: 4, display: 'flex', alignItems: 'center' }}>
                                         <span style={{ fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, marginRight: 8 }} title={label}>{label}</span>
-                                        <span style={{ fontSize: 11, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, marginRight: 8, textAlign: 'right' }} title={String(v)}>➔ {String(v)}</span>
-                                        <Button 
+                                        <span style={{ fontSize: 11, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, marginRight: 8, textAlign: 'right' }} title={String(v)}>{String(v)}</span>
+                                        <Button
+                                          aria-label={t('common.remove') + ' · ' + label}
                                           type="text" 
                                           size="small" 
                                           icon={<CloseOutlined style={{ fontSize: 10 }} />} 
                                           style={{ width: 20, height: 20, minWidth: 20, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)', margin: 0, padding: 0, flexShrink: 0 }}
                                           onClick={(e) => {
                                             e.stopPropagation();
-                                            setActiveMappingInputs(prev => prev.filter(id => id !== k));
                                             setModelMappingState(prev => {
                                               const next = { ...prev };
                                               delete next[k];
@@ -4568,19 +4122,13 @@ const Channels: React.FC = () => {
                                       </div>
                                       );
                                     })}
-                                    {mappedEntries.length > 8 && <div style={{ fontSize: 11, color: 'var(--text-secondary)', textAlign: 'center', marginTop: 2 }}>...还有 {mappedEntries.length - 8} 个</div>}
+                                    {mappedEntries.length > 8 && <div style={{ fontSize: 11, color: 'var(--text-secondary)', textAlign: 'center', marginTop: 2 }}>{t('ui_channels.more', { total: mappedEntries.length - 8 })}</div>}
                                   </div>
                                 )}
                                 {showMapping && isHaMode && haMappingCount > 0 && (
                                   <div style={{ padding: '6px 8px', background: isLight ? '#f4f4f5' : '#27272a', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}`, borderRadius: 4, marginTop: mappedEntries.length > 0 ? 6 : 0, display: 'flex', alignItems: 'center', gap: 4 }}>
                                     <ApartmentOutlined style={{ fontSize: 11, color: isLight ? '#18181b' : '#f4f4f5' }} />
-                                    <span style={{ fontSize: 11, color: isLight ? '#18181b' : '#f4f4f5', fontWeight: 500 }}>子渠道独立映射: {haMappingCount} 条</span>
-                                  </div>
-                                )}
-                                {showMapping && resMappingCount > 0 && (
-                                  <div style={{ padding: '6px 8px', background: isLight ? '#f4f4f5' : '#27272a', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}`, borderRadius: 4, marginTop: (mappedEntries.length > 0 || haMappingCount > 0) ? 6 : 0, display: 'flex', alignItems: 'center', gap: 4 }}>
-                                    <SettingOutlined style={{ fontSize: 11, color: isLight ? '#18181b' : '#f4f4f5' }} />
-                                    <span style={{ fontSize: 11, color: isLight ? '#18181b' : '#f4f4f5', fontWeight: 500 }}>分辨率映射: {resMappingCount} 档</span>
+                                    <span style={{ fontSize: 11, color: isLight ? '#18181b' : '#f4f4f5', fontWeight: 500 }}>{t('ui_channels.custom_maps', { total: haMappingCount })}</span>
                                   </div>
                                 )}
                               </div>
@@ -4592,16 +4140,16 @@ const Channels: React.FC = () => {
                         <Form.Item shouldUpdate={(prev, curr) => prev.level_select !== curr.level_select} noStyle>
                           {() => {
                             const levels = form.getFieldValue('level_select') || [];
-                            const isActive = activeRightPanel === 'levels';
+                            const isActive = (!mobileEditor || panelOpen) && activeRightPanel === 'levels';
                             return (
-                              <div onClick={() => setActiveRightPanel('levels')} style={{ padding: '12px 16px', borderRadius: 8, border: isActive ? '1px solid var(--text)' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), background: isActive ? (isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)') : (isLight ? '#fff' : 'rgba(255,255,255,0.02)'), cursor: 'pointer', transition: 'all 0.2s' }}>
-                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: levels.length > 0 ? 8 : 0 }}>
-                                  <Text strong={isActive} style={{ color: isActive ? 'var(--text)' : 'inherit' }}>{isExcludeMode ? '不支持路由分组' : '支持路由分组'}</Text>
+                              <div className="channel-choice" data-active={isActive}>
+                                <button type="button" className="channel-choice-trigger" aria-haspopup={mobileEditor ? 'dialog' : undefined} onClick={() => openPanel('levels')}>
+                                  <Text strong={isActive} style={{ color: isActive ? 'var(--text)' : 'inherit' }}>{isExcludeMode ? t('channels.excluded_groups') : t('channels.allowed_groups')}</Text>
                                   <span style={{ fontSize: 12, color: isActive ? 'var(--text)' : 'var(--text-secondary)' }}>
-                                    <Tag style={{ marginRight: 4, border: 'none', background: isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.1)', color: 'var(--text)' }}>{isExcludeMode ? '排除模式' : '允许模式'}</Tag>
-                                    <ArrowRightOutlined />
+                                    <Tag style={{ marginRight: 4, border: 'none', background: isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.1)', color: 'var(--text)' }}>{isExcludeMode ? t('channels.exclude_mode') : t('channels.allow_mode')}</Tag>
+
                                   </span>
-                                </div>
+                                </button>
                                 {levels.length > 0 ? (
                                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                                     {levels.slice(0, 8).map((idStr: string) => {
@@ -4612,13 +4160,14 @@ const Channels: React.FC = () => {
                                       <div key={idStr} style={{ padding: '6px 8px', background: isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)', borderRadius: 4, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                                         <span style={{ fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, marginRight: 8, color: isInvalid ? 'var(--text-secondary)' : undefined }}>
                                           {meta.exists ? `${meta.name} (${meta.discountText})` : meta.name}
-                                          {!meta.exists && <Tag style={mutedTagStyle}>已删除</Tag>}
-                                          {meta.exists && meta.isDisabled && <Tag style={mutedTagStyle}>已禁用</Tag>}
-                                          {meta.exists && !meta.isDisabled && !meta.hasLevelDisc && <Tag style={mutedTagStyle}>倍率未启用</Tag>}
+                                          {!meta.exists && <Tag style={mutedTagStyle}>{t('ui_channels.deleted')}</Tag>}
+                                          {meta.exists && meta.isDisabled && <Tag style={mutedTagStyle}>{t('common.disabled')}</Tag>}
+                                          {meta.exists && !meta.isDisabled && !meta.hasLevelDisc && <Tag style={mutedTagStyle}>{t('ui_channels.multiplier_off')}</Tag>}
                                         </span>
                                         <Space size={4} style={{ flexShrink: 0 }}>
-                                          <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>{meta.isNumeric ? `ULID: ${meta.ulid}` : `标识: ${idStr}`}</span>
-                                          <Button 
+                                          <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>{meta.isNumeric ? `ULID: ${meta.ulid}` : t('ui_channels.identifier', { id: idStr })}</span>
+                                          <Button
+                                            aria-label={t('common.remove') + ' · ' + meta.name}
                                             type="text" 
                                             size="small" 
                                             icon={<CloseOutlined style={{ fontSize: 10 }} />} 
@@ -4634,428 +4183,67 @@ const Channels: React.FC = () => {
                                       </div>
                                       );
                                     })}
-                                    {levels.length > 8 && <div style={{ fontSize: 11, color: 'var(--text-secondary)', textAlign: 'center', marginTop: 2 }}>...还有 {levels.length - 8} 个</div>}
+                                    {levels.length > 8 && <div style={{ fontSize: 11, color: 'var(--text-secondary)', textAlign: 'center', marginTop: 2 }}>{t('ui_channels.more', { total: levels.length - 8 })}</div>}
                                   </div>
                                 ) : (
-                                  <Text type="secondary" style={{ fontSize: 12 }}>{isExcludeMode ? '未排除任何路由分组 (全部允许)' : '当前全部路由分组允许'}</Text>
+                                  <Text type="secondary" style={{ fontSize: 12 }}>{isExcludeMode ? t('ui_channels.none_excluded') : t('ui_channels.all_allowed')}</Text>
                                 )}
                               </div>
                             );
                           }}
                         </Form.Item>
 
-                        {/* Forwarding Protocol Rules Summary Card */}
-                        {SHOW_CHANNEL_PROTOCOL_AND_STRATEGY && (
-                        <Form.Item shouldUpdate={(prev, curr) => prev.default_forward_rule_id !== curr.default_forward_rule_id || prev.models !== curr.models} noStyle>
+                        <Form.Item shouldUpdate noStyle>
                           {() => {
-                            const isActive = activeRightPanel === 'protocol';
-                            const defaultFwdId = Number(form.getFieldValue('default_forward_rule_id') || 0);
-                            const defaultRule = forwardRules.find((fr: any) => Number(fr.id) === defaultFwdId);
-                            const selectedModelIds = new Set(
-                              (channelModelMids || []).map((midVal: string) => {
-                                const m = availableModels.find((item: any) => String(item.mid) === String(midVal)) || unlistedByKey.get(String(midVal));
-                                return String(m?.model_id || midVal);
-                              }),
-                            );
-                            const overrideEntries = Object.entries(modelForwardRulesState || {}).filter(
-                              ([mId, rId]) => Number(rId) > 0 && selectedModelIds.has(String(mId)),
-                            );
-                            const billingOverrideEntries = Object.entries(modelBillingRulesState || {}).filter(
-                              ([mId, rId]) => Number(rId) > 0 && selectedModelIds.has(String(mId)),
-                            );
-                            const totalOverrides = overrideEntries.length + billingOverrideEntries.length;
-                            const statusText = defaultFwdId > 0 || totalOverrides > 0
-                              ? `${defaultFwdId > 0 ? '已设渠道默认' : '跟随模型默认'}${overrideEntries.length > 0 ? ` · ${overrideEntries.length} 项协议覆盖` : ''}${billingOverrideEntries.length > 0 ? ` · ${billingOverrideEntries.length} 项计费覆盖` : ''}`
-                              : '跟随模型默认';
+                            const active = (!mobileEditor || panelOpen) && activeRightPanel === 'protocol';
+                            const hasDefault = Boolean(Number(form.getFieldValue('default_forward_rule_id')));
+                            const protocolCount = editorChoices.filter(({ model }) => modelForwardRulesState[model]).length;
+                            const billingCount = editorChoices.filter(({ model }) => modelBillingRulesState[model]).length;
                             return (
-                              <div onClick={() => setActiveRightPanel('protocol')} style={{ padding: '12px 16px', borderRadius: 8, border: isActive ? '1px solid var(--text)' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'), background: isActive ? (isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)') : (isLight ? '#fff' : 'rgba(255,255,255,0.02)'), cursor: 'pointer', transition: 'all 0.2s' }}>
-                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: (defaultRule || totalOverrides > 0) ? 8 : 0 }}>
-                                  <Text strong={isActive} style={{ color: isActive ? 'var(--text)' : 'inherit' }}>转发协议与计费覆盖</Text>
-                                  <span style={{ fontSize: 12, color: isActive ? 'var(--text)' : 'var(--text-secondary)' }}>
-                                    {statusText} <ArrowRightOutlined style={{ marginLeft: 4 }} />
+                              <div className="channel-choice" data-active={active}>
+                                <button type="button" className="channel-choice-trigger"
+                                  aria-haspopup={mobileEditor ? 'dialog' : undefined} onClick={() => openPanel('protocol')}>
+                                  <Text strong={active}>{t('channels.policy_overrides')}</Text>
+                                  <span className="channel-rule-status">
+                                    {hasDefault ? t('ui_channels.channel_set') : t('ui_channels.inherit_model')}
+                                    {protocolCount > 0 && t('ui_channels.protocol_count', { total: protocolCount })}
+                                    {billingCount > 0 && t('ui_channels.billing_count', { total: billingCount })}
                                   </span>
-                                </div>
-                                {(defaultRule || totalOverrides > 0) ? (
-                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                                    {defaultRule && (
-                                      <div style={{ padding: '6px 8px', background: isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)', borderRadius: 4, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                        <span style={{ fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, marginRight: 8 }}>
-                                          渠道默认: {defaultRule.name} ({defaultRule.eid})
-                                        </span>
-                                        <Button
-                                          type="text"
-                                          size="small"
-                                          icon={<CloseOutlined style={{ fontSize: 10 }} />}
-                                          style={{ width: 20, height: 20, minWidth: 20, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)', margin: 0, padding: 0 }}
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            form.setFieldsValue({ default_forward_rule_id: 0 });
-                                          }}
-                                        />
-                                      </div>
-                                    )}
-                                    {overrideEntries.slice(0, 4).map(([mId, rId]) => {
-                                      const fr = forwardRules.find((x: any) => Number(x.id) === Number(rId));
-                                      return (
-                                        <div key={`fwd-${mId}`} style={{ padding: '6px 8px', background: isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)', borderRadius: 4, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                          <span style={{ fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, marginRight: 8 }} title={`协议 ${mId} ➔ ${fr ? `${fr.name} (${fr.eid})` : `#${rId}`}`}>
-                                            协议 {mId} ➔ {fr ? `${fr.name} (${fr.eid})` : `#${rId}`}
-                                          </span>
-                                          <Button
-                                            type="text"
-                                            size="small"
-                                            icon={<CloseOutlined style={{ fontSize: 10 }} />}
-                                            style={{ width: 20, height: 20, minWidth: 20, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)', margin: 0, padding: 0 }}
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              setModelForwardRulesState((prev) => {
-                                                const next = { ...prev };
-                                                delete next[mId];
-                                                return next;
-                                              });
-                                            }}
-                                          />
-                                        </div>
-                                      );
-                                    })}
-                                    {billingOverrideEntries.slice(0, 4).map(([mId, rId]) => {
-                                      const br = billingRules.find((x: any) => Number(x.id) === Number(rId));
-                                      return (
-                                        <div key={`bill-${mId}`} style={{ padding: '6px 8px', background: isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)', borderRadius: 4, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                          <span style={{ fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, marginRight: 8 }} title={`计费 ${mId} ➔ ${br ? `${br.name} (${br.pid})` : `#${rId}`}`}>
-                                            计费 {mId} ➔ {br ? `${br.name} (${br.pid})` : `#${rId}`}
-                                          </span>
-                                          <Button
-                                            type="text"
-                                            size="small"
-                                            icon={<CloseOutlined style={{ fontSize: 10 }} />}
-                                            style={{ width: 20, height: 20, minWidth: 20, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)', margin: 0, padding: 0 }}
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              setModelBillingRulesState((prev) => {
-                                                const next = { ...prev };
-                                                delete next[mId];
-                                                return next;
-                                              });
-                                            }}
-                                          />
-                                        </div>
-                                      );
-                                    })}
-                                    {(overrideEntries.length > 4 || billingOverrideEntries.length > 4) && (
-                                      <div style={{ fontSize: 11, color: 'var(--text-secondary)', textAlign: 'center', marginTop: 2 }}>
-                                        ...共 {overrideEntries.length} 项协议覆盖 / {billingOverrideEntries.length} 项计费覆盖
-                                      </div>
-                                    )}
-                                  </div>
-                                ) : (
-                                  <Text type="secondary" style={{ fontSize: 12 }}>点击右侧配置渠道默认协议、单模型协议及计费覆盖</Text>
-                                )}
+                                </button>
                               </div>
                             );
                           }}
                         </Form.Item>
-                        )}
                       </Space>
                     </Form.Item>
 
-                    <div style={{ marginTop: 24 }}>
-                      <div style={{ display: SHOW_CHANNEL_PROTOCOL_AND_STRATEGY ? 'block' : 'none' }}>
-                      <Text strong style={{ display: 'block', marginBottom: 12 }}>调度与协议策略</Text>
-                      <Form.Item
-                        name="default_forward_rule_id"
-                        label="渠道默认转发协议规则"
-                        initialValue={0}
-                        tooltip="同一模型 ID 在不同渠道（如火山国内版 vs 国际版 BytePlus）可在此绑定不同的转发规则；未指定时回退模型默认规则。"
-                      >
-                        <Select
-                          allowClear
-                          showSearch
-                          optionFilterProp="label"
-                          placeholder="跟随模型默认转发规则"
-                          options={[
-                            { value: 0, label: '跟随模型默认转发规则' },
-                            ...forwardRules.map((fr: any) => ({
-                              value: fr.id,
-                              label: `${fr.name} (${fr.eid})`,
-                            })),
-                          ]}
-                        />
-                      </Form.Item>
-                      <Row gutter={12}>
-                        <Col span={12}>
-                          <Form.Item name="priority" label="优先级" initialValue={0}>
-                            <InputNumber style={{ width: '100%' }} />
-                          </Form.Item>
-                        </Col>
-                        <Col span={12}>
-                          <Form.Item name="weight" label="权重" initialValue={1}>
-                            <InputNumber min={1} style={{ width: '100%' }} />
-                          </Form.Item>
-                        </Col>
-                        <Col span={24}>
-                          <Form.Item label="额度配置" style={{ marginBottom: 12 }}>
-                            <Switch 
-                              checked={enableQuota}
-                              onChange={(checked) => {
-                                setEnableQuota(checked);
-                                if (!checked) {
-                                  form.setFieldsValue({
-                                    quota_limit: -1,
-                                    daily_quota_limit: -1,
-                                    weekly_quota_limit: -1,
-                                    monthly_quota_limit: -1,
-                                  });
-                                } else {
-                                  form.setFieldsValue({
-                                    quota_limit: -1,
-                                    daily_quota_limit: -1,
-                                    weekly_quota_limit: -1,
-                                    monthly_quota_limit: -1,
-                                  });
-                                }
-                              }}
-                              checkedChildren="已开启限额"
-                              unCheckedChildren="默认不限额"
-                            />
-                          </Form.Item>
-                        </Col>
-                        {enableQuota && (
-                          <Col span={24}>
-                            <Form.Item
-                              noStyle
-                              shouldUpdate={(prev, curr) =>
-                                prev.quota_limit !== curr.quota_limit ||
-                                prev.daily_quota_limit !== curr.daily_quota_limit ||
-                                prev.weekly_quota_limit !== curr.weekly_quota_limit ||
-                                prev.monthly_quota_limit !== curr.monthly_quota_limit
-                              }
-                            >
-                              {() => {
-                                const quotaDeps = ['quota_limit', 'daily_quota_limit', 'weekly_quota_limit', 'monthly_quota_limit'] as const;
-                                const fieldValidator = (field: typeof quotaDeps[number]) => ({
-                                  validator: async (_: unknown, value: number | null) => {
-                                    if (value != null && Number(value) < -1) {
-                                      throw new Error('额度不能小于 -1');
-                                    }
-                                    const latest = {
-                                      ...form.getFieldsValue([...quotaDeps]),
-                                      [field]: value,
-                                    };
-                                    const total = latest.quota_limit;
-                                    const day = latest.daily_quota_limit;
-                                    const week = latest.weekly_quota_limit;
-                                    const month = latest.monthly_quota_limit;
-
-                                    const fail = (msg: string) => {
-                                      throw new Error(msg);
-                                    };
-
-                                    if (field === 'daily_quota_limit' && isFiniteQuotaLimit(day)) {
-                                      if (isFiniteQuotaLimit(week) && day > week) fail('日额度不能大于周额度');
-                                      if (isFiniteQuotaLimit(month) && day > month) fail('日额度不能大于月额度');
-                                      if (isFiniteQuotaLimit(total) && day > total) fail('日额度不能大于总额度');
-                                    }
-                                    if (field === 'weekly_quota_limit' && isFiniteQuotaLimit(week)) {
-                                      if (isFiniteQuotaLimit(month) && week > month) fail('周额度不能大于月额度');
-                                      if (isFiniteQuotaLimit(total) && week > total) fail('周额度不能大于总额度');
-                                      if (isFiniteQuotaLimit(day) && day > week) fail('周额度不能小于日额度');
-                                    }
-                                    if (field === 'monthly_quota_limit' && isFiniteQuotaLimit(month)) {
-                                      if (isFiniteQuotaLimit(total) && month > total) fail('月额度不能大于总额度');
-                                      if (isFiniteQuotaLimit(week) && week > month) fail('月额度不能小于周额度');
-                                      if (isFiniteQuotaLimit(day) && day > month) fail('月额度不能小于日额度');
-                                    }
-                                    if (field === 'quota_limit' && isFiniteQuotaLimit(total)) {
-                                      if (isFiniteQuotaLimit(month) && month > total) fail('总额度不能小于月额度');
-                                      if (isFiniteQuotaLimit(week) && week > total) fail('总额度不能小于周额度');
-                                      if (isFiniteQuotaLimit(day) && day > total) fail('总额度不能小于日额度');
-                                    }
-                                  },
-                                });
-                                return (
-                                  <Row gutter={12}>
-                                    <Col span={12}>
-                                      <Form.Item
-                                        name="quota_limit"
-                                        label="总额度"
-                                        initialValue={-1}
-                                        dependencies={quotaDeps as unknown as string[]}
-                                        validateTrigger={['onChange', 'onBlur']}
-                                        rules={[fieldValidator('quota_limit')]}
-                                      >
-                                        <InputNumber
-                                          min={-1}
-                                          style={{ width: '100%' }}
-                                          formatter={formatQuotaLimitDisplay}
-                                          parser={parseQuotaLimitInput}
-                                        />
-                                      </Form.Item>
-                                    </Col>
-                                    <Col span={12}>
-                                      <Form.Item
-                                        name="monthly_quota_limit"
-                                        label="月额度"
-                                        initialValue={-1}
-                                        dependencies={quotaDeps as unknown as string[]}
-                                        validateTrigger={['onChange', 'onBlur']}
-                                        rules={[fieldValidator('monthly_quota_limit')]}
-                                      >
-                                        <InputNumber
-                                          min={-1}
-                                          style={{ width: '100%' }}
-                                          formatter={formatQuotaLimitDisplay}
-                                          parser={parseQuotaLimitInput}
-                                        />
-                                      </Form.Item>
-                                    </Col>
-                                    <Col span={12}>
-                                      <Form.Item
-                                        name="weekly_quota_limit"
-                                        label="周额度"
-                                        initialValue={-1}
-                                        dependencies={quotaDeps as unknown as string[]}
-                                        validateTrigger={['onChange', 'onBlur']}
-                                        rules={[fieldValidator('weekly_quota_limit')]}
-                                      >
-                                        <InputNumber
-                                          min={-1}
-                                          style={{ width: '100%' }}
-                                          formatter={formatQuotaLimitDisplay}
-                                          parser={parseQuotaLimitInput}
-                                        />
-                                      </Form.Item>
-                                    </Col>
-                                    <Col span={12}>
-                                      <Form.Item
-                                        name="daily_quota_limit"
-                                        label="日额度"
-                                        initialValue={-1}
-                                        dependencies={quotaDeps as unknown as string[]}
-                                        validateTrigger={['onChange', 'onBlur']}
-                                        rules={[fieldValidator('daily_quota_limit')]}
-                                      >
-                                        <InputNumber
-                                          min={-1}
-                                          style={{ width: '100%' }}
-                                          formatter={formatQuotaLimitDisplay}
-                                          parser={parseQuotaLimitInput}
-                                        />
-                                      </Form.Item>
-                                    </Col>
-                                  </Row>
-                                );
-                              }}
-                            </Form.Item>
-                          </Col>
-                        )}
-                      </Row>
-                      <Form.Item name="rate" initialValue={1.0} style={{ display: 'none' }}><InputNumber /></Form.Item>
-                      </div>
-
-                      {/* ─── 存储设置 ─── */}
-                      <Divider style={{ margin: '12px 0 8px' }}>存储设置</Divider>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                        <div>
-                          <Text strong style={{ fontSize: 13 }}>开启对象存储转存</Text>
-                          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
-                            开启后，图片/视频响应资源自动上传到对象存储并返回永久 URL
-                          </div>
-                        </div>
-                        <Switch
-                          checked={configObj.tos_storage_enabled || false}
-                          onChange={(v) => setConfigObj({
-                            ...configObj,
-                            tos_storage_enabled: v,
-                            tos_storage_days: configObj.tos_storage_days ?? 1,
-                            tos_storage_provider: v && multiSiteStorage
-                              ? (configObj.tos_storage_provider || siteDefaultProvider)
-                              : undefined,
-                          })}
-                        />
-                      </div>
-                      {configObj.tos_storage_enabled && (
-                        <div style={{ marginTop: 8 }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, padding: '6px 0', borderBottom: isLight ? '1px dashed #f0f0f0' : '1px dashed rgba(255,255,255,0.08)' }}>
-                            <div>
-                              <Text strong style={{ fontSize: 13 }}>Base64 数据转存</Text>
-                              <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
-                                开启后 Base64 转存至对象存储返回 URL，关闭则直接原样返回（若用户请求参数显式指定 response_format 则优先遵循用户意图）
-                              </div>
-                            </div>
-                            <Switch
-                              checked={configObj.tos_storage_b64_enabled !== false}
-                              onChange={(v) => setConfigObj({
-                                ...configObj,
-                                tos_storage_b64_enabled: v,
-                              })}
-                            />
-                          </div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, flexWrap: 'wrap' }}>
-                            <Text style={{ fontSize: 13, whiteSpace: 'nowrap' }}>存储有效期</Text>
-                            <InputNumber
-                              min={0} max={365}
-                              value={configObj.tos_storage_days ?? 1}
-                              onChange={(v) => setConfigObj({ ...configObj, tos_storage_days: v })}
-                              addonAfter="天"
-                              style={{ width: 140 }}
-                            />
-                            <Text type="secondary" style={{ fontSize: 11 }}>0 = 永久保留</Text>
-                          </div>
-                          {multiSiteStorage && (
-                            <div style={{ marginBottom: 8 }}>
-                              <Text style={{ fontSize: 13, display: 'block', marginBottom: 6 }}>存储方式</Text>
-                              <Radio.Group
-                                value={
-                                  siteStorageProviders.some((p) => p.key === configObj.tos_storage_provider)
-                                    ? configObj.tos_storage_provider
-                                    : siteDefaultProvider
-                                }
-                                onChange={(e) => setConfigObj({ ...configObj, tos_storage_provider: e.target.value })}
-                                style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 16px' }}
-                              >
-                                {siteStorageProviders.map((p) => (
-                                  <Radio key={p.key} value={p.key} style={{ marginInlineEnd: 0 }}>
-                                    {p.name}
-                                    {p.key === siteDefaultProvider ? '（默认）' : ''}
-                                  </Radio>
-                                ))}
-                              </Radio.Group>
-                            </div>
-                          )}
-                          <Alert
-                            type="info"
-                            showIcon
-                            style={{ fontSize: 12, padding: '6px 12px' }}
-                            message={
-                              multiSiteStorage
-                                ? `凭证来自「系统设置 → 存储设置」；默认「${getStorageProvider(siteDefaultProvider).name}」，可切换。`
-                                : siteStorageProviders.length === 1
-                                  ? `使用站点已配置的「${siteStorageProviders[0].name}」（系统设置 → 存储设置）。`
-                                  : '请先在「系统设置 → 存储设置」完成对象存储配置后再开启转存。'
-                            }
-                          />
-                        </div>
-                      )}
-                    </div>
+                      <Form.Item name="default_forward_rule_id" initialValue={0} hidden><InputNumber /></Form.Item>
+                      <Form.Item name="rate" initialValue={1} hidden><InputNumber /></Form.Item>
+                      <div ref={limitsRef}><LimitFields /></div>
                   </div>
                 </Col>
 
                 {/* 右侧动态面板 */}
                 <Col xs={24} md={14} xl={14}>
-                  <div style={{ padding: 24, background: isLight ? '#fff' : 'rgba(255,255,255,0.02)', border: isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)', borderRadius: 8, minHeight: 600 }}>
+                  <EditorOptions
+                    title={panelTitles[activeRightPanel]}
+                    mobile={mobileEditor}
+                    open={panelOpen}
+                    onClose={() => setPanelOpen(false)}
+                    keepMounted
+                  >
                     
                     <div style={{ display: activeRightPanel === 'models' ? 'block' : 'none', animation: 'fadeIn 0.2s' }}>
                           <Form.Item name="models" style={{ marginBottom: 0 }} hidden>
                             <Select mode="multiple" />
                           </Form.Item>
                           <ModelSelector
+                            hideTitle={mobileEditor}
                             selectedMids={channelModelMids}
                             onSelectionChange={handleModelsChange}
                             onModelsLoaded={(models) => setAvailableModels(models)}
                             allowDuplicateModelId={false}
                             enableLibrarySource={true}
-                            isLightTheme={isLight}
                             title={t('channels.select_models', '选择模型')}
                             refreshKey={modelSelectorRefreshKey}
                             headerExtra={
@@ -5072,7 +4260,7 @@ const Channels: React.FC = () => {
                           />
                     </div>
 
-                    <div style={{ display: activeRightPanel === 'presets' ? 'block' : 'none', animation: 'fadeIn 0.2s' }}>
+                    <div className="channel-options" style={{ display: activeRightPanel === 'presets' ? 'block' : 'none', animation: 'fadeIn 0.2s' }}>
                       <Form.Item shouldUpdate={(prev, curr) => 
                         prev.provider_type !== curr.provider_type || 
                         prev.preset_id !== curr.preset_id ||
@@ -5093,50 +4281,29 @@ const Channels: React.FC = () => {
                                   {t('channels.probe_upstream_models', '探测上游模型')}
                                 </Button>
                                 {/* 按钮一：高可用虚拟渠道组 */}
-                                <Tooltip title={!activePlugins['high_availability_channel'] ? '高可用上游渠道系统插件未开启' : ''}>
+                                <Tooltip title={editingChannel?.provider_type === 'high_availability_group' ? t('ui_channels.ha_existing') : !activePlugins['high_availability_channel'] ? t('ui_channels.plugin_off') : ''}>
                                   <Button
                                     type={providerType === 'high_availability_group' ? 'primary' : 'dashed'}
                                     icon={<ApartmentOutlined />}
                                     size="small"
-                                    disabled={!activePlugins['high_availability_channel'] && providerType !== 'high_availability_group'}
+                                    disabled={editingChannel?.provider_type === 'high_availability_group' || (!activePlugins['high_availability_channel'] && providerType !== 'high_availability_group')}
                                     onClick={() => {
                                       if (providerType === 'high_availability_group') {
                                         // 若已是高可用组，点击则取消选择并清理 HA 专属映射状态
                                         setSelectedSubChannelAids([]);
                                         setHaModelMappingState({});
-                                        setExpandedHaModels([]);
-                                        setResModelMappingState(prev => {
-                                          const next: Record<string, Record<string, Record<string, string>>> = {};
-                                          Object.entries(prev).forEach(([mid, scopes]) => {
-                                            if (scopes?.default && Object.keys(scopes.default).length > 0) {
-                                              next[mid] = { default: scopes.default };
-                                            }
-                                          });
-                                          return next;
-                                        });
                                         form.setFieldsValue({
                                           preset_id: null,
                                           provider_type: 'custom'
                                         });
                                       } else {
                                         if (!activePlugins['high_availability_channel']) {
-                                          message.warning('高可用上游渠道系统插件未开启');
+                                          message.warning(t('ui_channels.plugin_off'));
                                           return;
                                         }
                                         // 一键设置为高可用虚拟组，隔离并清理单渠道残留的模型别名映射
                                         setSelectedSubChannelAids([]);
                                         setModelMappingState({});
-                                        setActiveMappingInputs([]);
-                                        setResModelMappingState(prev => {
-                                          const next: Record<string, Record<string, Record<string, string>>> = {};
-                                          Object.entries(prev).forEach(([mid, scopes]) => {
-                                            const rest = { ...(scopes || {}) };
-                                            delete rest.default;
-                                            if (Object.keys(rest).length > 0) next[mid] = rest;
-                                          });
-                                          return next;
-                                        });
-                                        setExpandedHaModels(channelModelMids.map(String));
                                         clearComfyui();
                                         clearVolcengineEnhance();
                                         form.setFieldsValue({
@@ -5148,7 +4315,7 @@ const Channels: React.FC = () => {
                                       }
                                     }}
                                   >
-                                    {providerType === 'high_availability_group' ? '已开启高可用上游渠道' : '开启高可用上游渠道'}
+                                    {providerType === 'high_availability_group' ? t('ui_channels.ha_active') : t('ui_channels.enable_ha')}
                                   </Button>
                                 </Tooltip>
 
@@ -5172,7 +4339,7 @@ const Channels: React.FC = () => {
                                       }
                                     }}
                                   >
-                                    {upstreamTab === 'volcengine_enhance' ? '已开启火山封装渠道' : '开启火山封装渠道'}
+                                    {upstreamTab === 'volcengine_enhance' ? t('ui_channels.volc_on') : t('ui_channels.enable_volc')}
                                   </Button>
                                 )}
                                 {activePlugins['comfyui_bridge'] && (
@@ -5194,7 +4361,7 @@ const Channels: React.FC = () => {
                                       }
                                     }}
                                   >
-                                    {upstreamTab === 'comfyui' ? '已开启 ComfyUI 渠道' : '开启 ComfyUI 渠道'}
+                                    {upstreamTab === 'comfyui' ? t('ui_channels.comfy_on') : t('ui_channels.enable_comfy')}
                                   </Button>
                                 )}
                               </Space>
@@ -5208,12 +4375,12 @@ const Channels: React.FC = () => {
                           const providerType = form.getFieldValue('provider_type');
                           const currentPreset = form.getFieldValue('preset_id');
 
+                          const matchPresetSearch = (p: any) =>
+                            p.name?.toLowerCase().includes(presetSearchText.toLowerCase()) ||
+                            matchesProviderName(p.provider_type, presetSearchText, i18n.language, t) ||
+                            String(p.id).includes(presetSearchText) ||
+                            (p.yid && String(p.yid).includes(presetSearchText));
                           if (providerType === 'high_availability_group') {
-                            const matchPresetSearch = (p: any) =>
-                              p.name?.toLowerCase().includes(presetSearchText.toLowerCase()) ||
-                              p.provider_type?.toLowerCase().includes(presetSearchText.toLowerCase()) ||
-                              String(p.id).includes(presetSearchText) ||
-                              (p.yid && String(p.yid).includes(presetSearchText));
                             const searchedPresets = presets.filter(p => p.id !== -99 && matchPresetSearch(p));
                             const statusCounts = {
                               all: searchedPresets.length,
@@ -5229,65 +4396,33 @@ const Channels: React.FC = () => {
                                 {/* 搜索 + 状态筛选 */}
                                 <div style={{ marginBottom: 10, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                                   <Input
-                                    placeholder="输入关键字搜索上游渠道配置名称、类型或 YID/ID..."
+                                    aria-label={t('channels.find_upstream')}
+                                    placeholder={t('channels.find_upstream')}
                                     allowClear
                                     prefix={<SearchOutlined style={{ color: 'var(--text-secondary)' }} />}
                                     value={presetSearchText}
                                     onChange={(e) => setPresetSearchText(e.target.value)}
-                                    style={{ flex: 1, minWidth: 200 }}
+                                    style={{ flex: '1 1 170px', minWidth: 0 }}
                                   />
+                                  <ReloadChoices loading={presetsLoading} onReload={fetchPresets} />
                                   <Segmented
+                                    aria-label={t('common.status')}
                                     size="small"
                                     options={[
-                                      { label: `全部 (${statusCounts.all})`, value: 'all' },
-                                      { label: `激活 (${statusCounts.active})`, value: '1' },
-                                      { label: `禁用 (${statusCounts.disabled})`, value: '0' },
+                                      { label: `${t('common.all')} (${statusCounts.all})`, value: 'all' },
+                                      { label: `${t('common.enabled')} (${statusCounts.active})`, value: '1' },
+                                      { label: `${t('common.disabled')} (${statusCounts.disabled})`, value: '0' },
                                     ]}
                                     value={upstreamStatusFilter === 'all' ? 'all' : String(upstreamStatusFilter)}
                                     onChange={(val) => setUpstreamStatusFilter(val === 'all' ? 'all' : parseInt(val as string, 10) as 0 | 1)}
                                   />
                                 </div>
 
-                                <div style={{ marginBottom: 8 }}>
-                                  <Text strong style={{ display: 'block', marginBottom: 6 }}>高可用策略模板</Text>
-                                  <Select
-                                    style={{ width: '100%', marginBottom: 10 }}
-                                    value={configObj.rule || ''}
-                                    onChange={(v: string) => {
-                                      const retries = haRules.find(r => r.id === (v || haDef))?.retries || 3;
-                                      const trimmed = selectedSubChannelAids.slice(0, retries);
-                                      if (selectedSubChannelAids.length > retries) {
-                                        message.info(`已按策略上限保留前 ${retries} 个绑定渠道`);
-                                      }
-                                      setSelectedSubChannelAids(trimmed);
-                                      setConfigObj(prev => {
-                                        const next: Record<string, any> = { ...prev, sub_channels: trimmed };
-                                        if (v) next.rule = v; else delete next.rule;
-                                        return next;
-                                      });
-                                    }}
-                                    options={[
-                                      { value: '', label: `使用默认（${haRules.find(r => r.id === haDef)?.name || '默认'}）` },
-                                      ...haRules.map(r => ({ value: r.id, label: `${r.name}（切换 ${r.retries} 次）` })),
-                                    ]}
-                                  />
-                                  <Alert
-                                    message="高可用上游多选绑定"
-                                    description={`您可以选择最多 ${haMaxRetries} 个上游配置绑定到该虚拟组（禁用渠道也可选，绑定后运行时不可用）。系统优先使用「优先级priority」最高的一组渠道；若最高优先级渠道有多个，则按它们各自的「权重weight」比例随机分流。选满 ${haMaxRetries} 个后，其余配置将被置灰。`}
-                                    type="info"
-                                    showIcon
-                                    style={{ borderRadius: 6, padding: '6px 10px' }}
-                                    styles={{
-                                      icon: { marginInlineEnd: 8, fontSize: 14, marginTop: 1 },
-                                      title: { marginBottom: 2, fontSize: 13, lineHeight: 1.3 },
-                                      description: { fontSize: 12, lineHeight: 1.45 },
-                                    }}
-                                  />
-                                </div>
+                                <p className="group-upstream-help">{t('ui_channels.ha_limit')}</p>
 
                                 <div style={{ marginBottom: 6, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                                   <Text strong>
-                                    绑定物理上游 ({selectedSubChannelAids.length} / {haMaxRetries})
+                                    {t('ui_channels.physical_links')} ({selectedSubChannelAids.length})
                                   </Text>
                                   <Button
                                     size="small"
@@ -5295,18 +4430,15 @@ const Channels: React.FC = () => {
                                     onClick={() => {
                                       const eligibleIds = subCandidates.map(c => c.id);
                                       if (eligibleIds.length === 0) {
-                                        message.warning('当前列表没有可绑定的上游配置');
+                                        message.warning(t('ui_channels.no_available'));
                                         return;
                                       }
-                                      const next = eligibleIds.slice(0, haMaxRetries);
+                                      const next = [...new Set([...selectedSubChannelAids, ...eligibleIds])];
                                       setSelectedSubChannelAids(next);
                                       setConfigObj(prev => ({ ...prev, sub_channels: next }));
-                                      if (eligibleIds.length > haMaxRetries) {
-                                        message.info(`已按上限选中 ${haMaxRetries} 个上游配置`);
-                                      }
                                     }}
                                   >
-                                    全选
+                                    {t('common.select_all')}
                                   </Button>
                                   <Button
                                     size="small"
@@ -5316,112 +4448,22 @@ const Channels: React.FC = () => {
                                       setConfigObj(prev => ({ ...prev, sub_channels: [] }));
                                     }}
                                   >
-                                    取消选择
+                                    {t('assets.cancel_selection')}
                                   </Button>
                                   {selectedSubChannelAids.length === 0 && (
                                     <span style={{ color: '#ff4d4f', fontSize: 12, fontWeight: 500 }}>
-                                      请至少绑定一个上游配置
+                                      {t('ui_channels.upstream_required')}
                                     </span>
                                   )}
                                 </div>
 
                                 {subCandidates.length === 0 ? (
                                   <div style={{ padding: '40px 0', textAlign: 'center', color: 'var(--text-secondary)', border: '1px dashed #e5e4e7', borderRadius: 8 }}>
-                                    暂无可绑定的上游渠道配置（请检查并先在左侧选择或者全局配置中创建）
+                                    {t('ui_channels.no_config')}
                                   </div>
                                 ) : (
-                                  <div style={{ 
-                                    maxHeight: 'calc(100vh - 320px)', minHeight: '400px', 
-                                    overflowY: 'auto', 
-                                    background: isLight ? 'rgba(0,0,0,0.01)' : 'rgba(255,255,255,0.01)', 
-                                    padding: '6px', 
-                                    borderRadius: 8, 
-                                    border: isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)' 
-                                  }}>
-                                    <Space direction="vertical" style={{ width: '100%' }} size={4}>
-                                      {subCandidates.map(c => {
-                                        const aid = c.id;
-                                        const isChecked = selectedSubChannelAids.includes(aid);
-                                        const isFull = selectedSubChannelAids.length >= haMaxRetries;
-                                        const isConfigDisabled = (c.status ?? 1) !== 1;
-                                        const isSlotFull = isFull && !isChecked;
-                                        const eff = getEffectiveUpstreamSchedule(c, configObj);
-                                        const isGroupEnabled = eff.isGroupEnabled;
-                                        const loadKey = editingChannel ? `${editingChannel.id}-${aid}` : '';
-
-                                        return (
-                                          <div 
-                                            key={aid} 
-                                            style={{ 
-                                              display: 'flex', 
-                                              alignItems: 'center', 
-                                              justifyContent: 'space-between',
-                                              padding: '6px 10px', 
-                                              borderRadius: 6,
-                                              background: isChecked ? (isLight ? 'rgba(22,119,255,0.08)' : 'rgba(22,119,255,0.15)') : 'transparent',
-                                              border: isChecked ? '1px solid #91caff' : (isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)'),
-                                              opacity: isSlotFull ? 0.5 : (isConfigDisabled || (isChecked && !isGroupEnabled) ? 0.72 : 1),
-                                              transition: 'all 0.15s'
-                                            }}
-                                          >
-                                            <Checkbox
-                                              checked={isChecked}
-                                              disabled={isSlotFull}
-                                              onChange={(e) => {
-                                                let next = [...selectedSubChannelAids];
-                                                if (e.target.checked) {
-                                                  if (!next.includes(aid)) next.push(aid);
-                                                } else {
-                                                  next = next.filter(a => a !== aid);
-                                                }
-                                                setSelectedSubChannelAids(next);
-                                                setConfigObj(prev => ({ ...prev, sub_channels: next }));
-                                              }}
-                                              style={{ flex: 1, marginRight: 8 }}
-                                            >
-                                              <span style={{ fontWeight: 600, fontSize: 13, color: isChecked ? 'var(--text)' : 'inherit' }}>{c.name}</span>
-                                              <span style={{ fontSize: 11, color: 'var(--text-secondary)', marginLeft: 8 }}>
-                                                {c.provider_type ? `(${c.provider_type})` : ''}
-                                              </span>
-                                              <Typography.Text keyboard style={{ color: 'var(--text-secondary)', fontSize: 11, marginLeft: 8 }}>YID: {c.yid || '-'}</Typography.Text>
-                                              {isConfigDisabled && (
-                                                <Tag style={{ margin: '0 0 0 8px', fontSize: 11, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#71717a' : '#a1a1aa', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>已禁用</Tag>
-                                              )}
-                                              {isChecked && !isGroupEnabled && (
-                                                <Tag color="warning" style={{ margin: '0 0 0 8px', fontSize: 11, borderRadius: 4 }}>本组已关</Tag>
-                                              )}
-                                            </Checkbox>
-                                             <Space size={4} style={{ alignItems: 'center' }}>
-                                                {renderUpstreamScheduleTags(c, 'sm')}
-                                                {isChecked && (
-                                                  <Tooltip title={isGroupEnabled ? '当前分组已启用该上游（熔断遵循高可用策略），点击关闭后不参与本组调用' : '当前分组已关闭该上游（不参与调用），点击在当前分组启用'}>
-                                                    <Switch
-                                                      size="small"
-                                                      checked={isGroupEnabled}
-                                                      loading={!!subMeltLoading[loadKey]}
-                                                      style={{ transform: 'scale(0.82)', transformOrigin: 'center' }}
-                                                      onChange={(checked, e) => {
-                                                        e.stopPropagation();
-                                                        handleToggleSubChannelStatus(editingChannel?.id, aid, checked);
-                                                      }}
-                                                    />
-                                                  </Tooltip>
-                                                )}
-                                                  <Button
-                                                    type="text"
-                                                    size="small"
-                                                    icon={<EditOutlined style={{ fontSize: 11 }} />}
-                                                    style={{ width: 22, height: 22, minWidth: 22, display: 'flex', alignItems: 'center', justifyContent: 'center', margin: 0, padding: 0 }}
-                                                    onClick={(e) => {
-                                                      e.stopPropagation();
-                                                      handleQuickEditPreset(c);
-                                                    }}
-                                                  />
-                                             </Space>
-                                          </div>
-                                        );
-                                      })}
-                                    </Space>
+                                  <div className="group-upstreams group-upstreams-select">
+                                    {subCandidates.map(preset => renderGroupMember(preset, true))}
                                   </div>
                                 )}
                               </>
@@ -5431,12 +4473,7 @@ const Channels: React.FC = () => {
                           let items: any[] = [];
                           let statusCounts = { all: 0, active: 0, disabled: 0 };
                           if (upstreamTab === 'preset') {
-                            const searched = presets.filter(p => p.id !== -99 && p.provider_type !== 'high_availability_group' && (
-                              p.name?.toLowerCase().includes(presetSearchText.toLowerCase()) || 
-                              p.provider_type?.toLowerCase().includes(presetSearchText.toLowerCase()) || 
-                              String(p.id).includes(presetSearchText) ||
-                              (p.yid && String(p.yid).includes(presetSearchText))
-                            ));
+                            const searched = presets.filter(p => p.id !== -99 && p.provider_type !== 'high_availability_group' && matchPresetSearch(p));
                             statusCounts = {
                               all: searched.length,
                               active: searched.filter(p => (p.status ?? 1) === 1).length,
@@ -5465,20 +4502,23 @@ const Channels: React.FC = () => {
                               {/* 2. 搜索框 + 状态筛选 */}
                               <div style={{ marginBottom: 10, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                                 <Input
-                                  placeholder="输入关键字搜索名称或 ID..."
+                                  aria-label={t('channels.find_upstream')}
+                                  placeholder={t('channels.find_upstream')}
                                   allowClear
                                   prefix={<SearchOutlined style={{ color: 'var(--text-secondary)' }} />}
                                   value={presetSearchText}
                                   onChange={(e) => setPresetSearchText(e.target.value)}
-                                  style={{ flex: 1, minWidth: 200 }}
+                                  style={{ flex: '1 1 170px', minWidth: 0 }}
                                 />
+                                {upstreamTab === 'preset' && <ReloadChoices loading={presetsLoading} onReload={fetchPresets} />}
                                 {upstreamTab === 'preset' && (
                                   <Segmented
+                                    aria-label={t('common.status')}
                                     size="small"
                                     options={[
-                                      { label: `全部 (${statusCounts.all})`, value: 'all' },
-                                      { label: `激活 (${statusCounts.active})`, value: '1' },
-                                      { label: `禁用 (${statusCounts.disabled})`, value: '0' },
+                                      { label: `${t('common.all')} (${statusCounts.all})`, value: 'all' },
+                                      { label: `${t('common.enabled')} (${statusCounts.active})`, value: '1' },
+                                      { label: `${t('common.disabled')} (${statusCounts.disabled})`, value: '0' },
                                     ]}
                                     value={upstreamStatusFilter === 'all' ? 'all' : String(upstreamStatusFilter)}
                                     onChange={(val) => setUpstreamStatusFilter(val === 'all' ? 'all' : parseInt(val as string, 10) as 0 | 1)}
@@ -5488,28 +4528,36 @@ const Channels: React.FC = () => {
 
                               {upstreamTab === 'comfyui' && (
                                 <div style={{ marginBottom: 10, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                                  <Text strong style={{ whiteSpace: 'nowrap' }}>调用规则</Text>
+                                  <Text strong style={{ whiteSpace: 'nowrap' }}>{t('ui_channels.dispatch_rule')}</Text>
                                   <Select
+                                    aria-label={t('ui_channels.dispatch_rule')}
                                     style={{ minWidth: 220, flex: 1 }}
                                     value={configObj.comfyui_dispatch || COMFYUI_DISPATCH_DEFAULT}
                                     onChange={(v) => setConfigObj((prev) => ({ ...prev, comfyui_dispatch: v }))}
                                     options={comfyuiDispatchRules
                                       .filter((r) => r.is_active === 1)
                                       .map((r) => ({ value: r.code, label: r.name, title: r.remark || undefined }))}
-                                    placeholder="选择调用规则"
+                                    placeholder={t('ui_channels.select_dispatch')}
                                   />
                                   <Text type="secondary" style={{ fontSize: 12 }}>
                                     {comfyuiDispatchRules.find((r) => r.code === (configObj.comfyui_dispatch || COMFYUI_DISPATCH_DEFAULT))?.remark
-                                      || '可多选节点；每次请求按规则选一台'}
+                                      || t('ui_channels.dispatch_hint')}
                                   </Text>
                                 </div>
                               )}
 
                               {items.length === 0 ? (
                                 <div style={{ padding: '40px 0', textAlign: 'center', color: 'var(--text-secondary)' }}>
-                                  {upstreamTab === 'comfyui'
-                                    ? '请先在「站点插件 → ComfyUI 接入」中新增服务节点'
-                                    : '暂无匹配的上游渠道配置'}
+                                  {upstreamTab === 'comfyui' ? t('channels.empty_comfy')
+                                    : upstreamTab === 'preset' && presetsLoading ? <Spin />
+                                    : upstreamTab === 'preset' && !presets.some(p => p.id > 0 && p.provider_type !== 'high_availability_group') ? (
+                                      <Button
+                                        href={`/${adminPath}/channel-configs`}
+                                        target="_blank" rel="noopener" onClick={refreshPresetsOnReturn}
+                                      >
+                                        {t('channels.manage_upstreams')}
+                                      </Button>
+                                    ) : t('channels.no_upstream_match')}
                                 </div>
                               ) : (
                                 <div style={{ 
@@ -5532,25 +4580,25 @@ const Channels: React.FC = () => {
                                         cardSubtitle = item.yid ? `YID: ${item.yid}` : 'YID: -';
                                         extraTag = (
                                           <Space size={4} style={{ alignItems: 'center' }}>
-                                              {isConfigDisabled && <Tag style={{ margin: 0, fontSize: 11, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#71717a' : '#a1a1aa', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>已禁用</Tag>}
-                                              <Tag style={{ margin: 0, fontSize: 11, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>{item.provider_type}</Tag>
+                                              {isConfigDisabled && <Tag style={{ margin: 0, fontSize: 11, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#71717a' : '#a1a1aa', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>{t('common.disabled')}</Tag>}
+                                              <Tag style={{ margin: 0, fontSize: 11, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>{localizeClassificationName({ name: item.provider_type }, i18n.language, t)}</Tag>
                                               {renderUpstreamScheduleTags(item, 'sm', true)}
                                           </Space>
                                         );
                                       } else if (upstreamTab === 'volcengine_enhance') {
                                         isSelected = configObj.volcengine_enhance_credential_id === item.id;
-                                        cardSubtitle = `基址: ${item.base_url || '-'}`;
-                                        extraTag = <Tag style={{ margin: 0, fontSize: 11, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>火山凭证</Tag>;
+                                        cardSubtitle = t('ui_channels.base_url', { url: item.base_url || '-' });
+                                        extraTag = <Tag style={{ margin: 0, fontSize: 11, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>{t('ui_channels.volc_key')}</Tag>;
                                       } else if (upstreamTab === 'comfyui') {
                                         const selectedIds = parseComfyuiServerIds(configObj);
                                         isSelected = selectedIds.includes(item.id);
-                                        cardSubtitle = item.base_url ? `基址: ${item.base_url}` : '';
+                                        cardSubtitle = item.base_url ? t('ui_channels.base_url', { url: item.base_url }) : '';
                                         extraTag = (
                                           <Space size={4}>
-                                            {item.is_active !== 1 && <Tag style={{ margin: 0, fontSize: 11, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#71717a' : '#a1a1aa', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>停用</Tag>}
-                                            <Tag style={{ margin: 0, fontSize: 11, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>优先级: {item.priority ?? 0}</Tag>
-                                            <Tag style={{ margin: 0, fontSize: 11, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>权重: {item.weight ?? 1}</Tag>
-                                            <Tag style={{ margin: 0, fontSize: 11, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>服务节点</Tag>
+                                            {item.is_active !== 1 && <Tag style={{ margin: 0, fontSize: 11, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#71717a' : '#a1a1aa', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>{t('common.disabled')}</Tag>}
+                                            <Tag style={{ margin: 0, fontSize: 11, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>{t('ui_channels.priority_prefix')} {item.priority ?? 0}</Tag>
+                                            <Tag style={{ margin: 0, fontSize: 11, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>{t('ui_channels.weight_prefix')} {item.weight ?? 1}</Tag>
+                                            <Tag style={{ margin: 0, fontSize: 11, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>{t('ui_channels.service_node')}</Tag>
                                           </Space>
                                         );
                                       }
@@ -5558,6 +4606,7 @@ const Channels: React.FC = () => {
                                       return (
 
                                           <div
+                                            role="button" tabIndex={0} onKeyDown={activateWithKeyboard} className="channel-upstream-choice" aria-pressed={isSelected}
                                             onClick={() => {
                                               if (upstreamTab === 'preset') {
                                                 const isHa = item.provider_type === 'high_availability_group';
@@ -5655,19 +4704,19 @@ const Channels: React.FC = () => {
                       </Form.Item>
                     </div>
 
-                    <div style={{ display: activeRightPanel === 'levels' ? 'block' : 'none', animation: 'fadeIn 0.2s' }}>
+                    <div className="channel-options" style={{ display: activeRightPanel === 'levels' ? 'block' : 'none', animation: 'fadeIn 0.2s' }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 12 }}>
                           <Space size={16} align="center" wrap>
-                            <Title level={4} style={{ margin: 0, whiteSpace: 'nowrap' }}>{isExcludeMode ? '不支持路由分组' : '支持路由分组'}</Title>
+                            <Title level={4} style={{ margin: 0, whiteSpace: 'nowrap' }}>{isExcludeMode ? t('channels.excluded_groups') : t('channels.allowed_groups')}</Title>
                             <Form.Item shouldUpdate={(prev, curr) => prev.level_select !== curr.level_select} noStyle>
                               {() => {
                                 const selected = form.getFieldValue('level_select') || [];
                                 const allLevelIds = availableUserLevels.map(l => String(l.group_key || l.id));
                                 return (
                                   <Space>
-                                    <Button onClick={() => { levelsRef.current = allLevelIds; form.setFieldsValue({ level_select: allLevelIds }); }}>全选</Button>
+                                    <Button onClick={() => { levelsRef.current = allLevelIds; form.setFieldsValue({ level_select: allLevelIds }); }}>{t('common.select_all')}</Button>
                                     <Button onClick={() => { levelsRef.current = []; form.setFieldsValue({ level_select: [] }); }} disabled={selected.length === 0}>
-                                      清空
+                                      {t('common.clear')}
                                     </Button>
                                     <Button
                                       icon={<SettingOutlined />}
@@ -5678,7 +4727,7 @@ const Channels: React.FC = () => {
                                         setGroupModalOpen(true);
                                       }}
                                     >
-                                      管理路由分组
+                                      {t('ui_channels.manage_groups')}
                                     </Button>
                                   </Space>
                                 );
@@ -5686,9 +4735,13 @@ const Channels: React.FC = () => {
                             </Form.Item>
                           </Space>
                           <Space size={4} align="center">
-                            <Text type="secondary" style={{ fontSize: 13, display: screens.xs ? 'none' : 'inline-block' }}>访问控制模式：</Text>
+                            <Text type="secondary" style={{ fontSize: 13, display: screens.xs ? 'none' : 'inline-block' }}>{t('ui_channels.access_mode')}</Text>
                             <Segmented
-                              options={['允许模式', '排除模式']}
+                              aria-label={t('ui_channels.access_mode')}
+                              options={[
+                                { value: '允许模式', label: t('ui_channels.allow_mode') },
+                                { value: '排除模式', label: t('ui_channels.exclude_mode') },
+                              ]}
                               value={isExcludeMode ? '排除模式' : '允许模式'}
                               onChange={(val) => setIsExcludeMode(val === '排除模式')}
                             />
@@ -5696,7 +4749,7 @@ const Channels: React.FC = () => {
                         </div>
                         <div style={{ marginBottom: 24 }}>
                           <Text type="secondary" style={{ fontSize: 13 }}>
-                            {isExcludeMode ? '选中排除的等级将【不可】使用该渠道。' : '选中允许的等级才【可以】使用该渠道。'}
+                            {isExcludeMode ? t('ui_channels.exclude_help') : t('ui_channels.allow_help')}
                           </Text>
                         </div>
                         
@@ -5719,7 +4772,8 @@ const Channels: React.FC = () => {
                                     const isSelected = selectedLevels.some((k: string) => matchKeys.includes(String(k)));
                                     return (
                                       <Col xs={24} sm={12} lg={12} key={idStr}>
-                                        <div 
+                                        <div
+                                          role="button" tabIndex={0} onKeyDown={activateWithKeyboard} aria-pressed={isSelected}
                                           onClick={() => {
                                             const filtered = selectedLevels.filter((id: string) => !matchKeys.includes(String(id)));
                                             const next = isSelected ? filtered : [...filtered, idStr];
@@ -5741,12 +4795,12 @@ const Channels: React.FC = () => {
                                           <div style={{ flex: 1, minWidth: 0 }}>
                                             <div style={{ fontWeight: 500, fontSize: 14, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', color: isSelected ? 'var(--text)' : 'inherit' }}>
                                               {l.name} ({l.discount}x)
-                                              {meta.isDisabled && <Tag style={mutedTagStyle}>已禁用</Tag>}
-                                              {!meta.isDisabled && !meta.hasLevelDisc && <Tag style={mutedTagStyle}>倍率未启用</Tag>}
+                                              {meta.isDisabled && <Tag style={mutedTagStyle}>{t('common.disabled')}</Tag>}
+                                              {!meta.isDisabled && !meta.hasLevelDisc && <Tag style={mutedTagStyle}>{t('ui_channels.multiplier_off')}</Tag>}
                                             </div>
                                             <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
                                               {l.ulid_num ? `GID: ${String(l.ulid_num).padStart(4, '0')} | ` : ''}{l.group_key}
-                                              {l.is_public === 0 ? ' · 私有' : ' · 公开'}
+                                              {l.is_public === 0 ? ' · ' + t('ui_channels.private') : ' · ' + t('ui_channels.public')}
                                             </div>
                                           </div>
                                         </div>
@@ -5758,6 +4812,7 @@ const Channels: React.FC = () => {
                                     return (
                                       <Col xs={24} sm={12} lg={12} key={`orphan-${idStr}`}>
                                         <div
+                                          role="button" tabIndex={0} onKeyDown={activateWithKeyboard} aria-label={t('common.remove') + ' · ' + meta.name}
                                           onClick={() => {
                                             const next = selectedLevels.filter((id: string) => id !== idStr);
                                             levelsRef.current = next;
@@ -5778,10 +4833,10 @@ const Channels: React.FC = () => {
                                           <div style={{ flex: 1, minWidth: 0 }}>
                                             <div style={{ fontWeight: 500, fontSize: 14, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', color: 'var(--text-secondary)' }}>
                                               {meta.name}
-                                              <Tag style={mutedTagStyle}>已删除</Tag>
+                                              <Tag style={mutedTagStyle}>{t('ui_channels.deleted')}</Tag>
                                             </div>
                                             <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
-                                              {meta.isNumeric ? `ULID: ${meta.ulid}` : `标识: ${idStr}`} · 点击移除失效绑定
+                                              {meta.isNumeric ? `ULID: ${meta.ulid}` : t('ui_channels.identifier', { id: idStr })} {t('ui_channels.remove_inactive')}
                                             </div>
                                           </div>
                                         </div>
@@ -5795,633 +4850,29 @@ const Channels: React.FC = () => {
                         </Form.Item>
                       </div>
 
-                    <div style={{ display: SHOW_CHANNEL_PROTOCOL_AND_STRATEGY && activeRightPanel === 'protocol' ? 'block' : 'none', animation: 'fadeIn 0.2s' }}>
-                      <Title level={4} style={{ margin: 0, marginBottom: 12 }}>转发协议与计费覆盖</Title>
-                      <Alert
-                        type="info"
-                        showIcon
-                        style={{ marginBottom: 20, borderRadius: 6 }}
-                        message="同名模型按分组走不同转发协议与差异化计费（如火山国内 vs 火山国际）"
-                        description="只需建两个渠道：分别在「支持路由分组」勾选不同分组（如 volc-cn / volc-intl），再在此处为渠道或单个模型覆盖转发协议与计费规则即可，无需复制重复模型。"
-                      />
-                      <div style={{ marginBottom: 24 }}>
-                        <Text strong style={{ display: 'block', marginBottom: 8 }}>渠道默认转发协议规则</Text>
-                        <Text type="secondary" style={{ display: 'block', fontSize: 12, marginBottom: 10 }}>
-                          当本渠道下的模型未单独设置协议覆盖时，将优先使用此处绑定的转发规则（优先级：模型覆盖 &gt; 渠道默认 &gt; 模型全局默认）。
-                        </Text>
-                        <Form.Item shouldUpdate={(prev, curr) => prev.default_forward_rule_id !== curr.default_forward_rule_id} noStyle>
-                          {() => (
-                            <Select
-                              style={{ width: '100%' }}
-                              allowClear
-                              showSearch
-                              optionFilterProp="label"
-                              placeholder="跟随模型全局默认转发规则"
-                              value={Number(form.getFieldValue('default_forward_rule_id') || 0)}
-                              onChange={(val) => form.setFieldsValue({ default_forward_rule_id: val ? Number(val) : 0 })}
-                              options={[
-                                { value: 0, label: '跟随模型全局默认转发规则' },
-                                ...forwardRules.map((fr: any) => ({
-                                  value: fr.id,
-                                  label: `${fr.name} (${fr.eid})${fr.category || fr.rule_type ? ` · ${fr.category || fr.rule_type}` : ''}`,
-                                })),
-                              ]}
-                            />
-                          )}
-                        </Form.Item>
-                      </div>
-
-                      <div>
-                        <Text strong style={{ display: 'block', marginBottom: 8 }}>按模型单独覆盖转发协议 / 计费规则（可选）</Text>
-                        <Text type="secondary" style={{ display: 'block', fontSize: 12, marginBottom: 12 }}>
-                          若同一模型在不同区域或渠道上游使用不同的转发协议或计费公式，可在此为单个模型独立覆盖：
-                        </Text>
-                        {channelModelMids.length === 0 ? (
-                          <div style={{ padding: 32, textAlign: 'center', color: 'var(--text-secondary)', background: isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)', borderRadius: 8 }}>
-                            请先在左侧「选择模型」中添加模型
-                          </div>
-                        ) : (
-                          <Space direction="vertical" style={{ width: '100%' }} size={10}>
-                            {channelModelMids.map((midOrId: string) => {
-                              const mapKey = String(midOrId);
-                              const match = availableModels.find((m: any) => String(m.mid) === mapKey) || unlistedByKey.get(mapKey);
-                              const actualModelId = match?.model_id ? String(match.model_id) : mapKey;
-                              return (
-                                <div
-                                  key={mapKey}
-                                  style={{
-                                    padding: '10px 12px',
-                                    borderRadius: 8,
-                                    border: isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)',
-                                    background: isLight ? '#fff' : 'rgba(255,255,255,0.02)',
-                                    display: 'flex',
-                                    flexDirection: 'column',
-                                    gap: 10,
-                                  }}
-                                >
-                                  <div>
-                                    <div style={{ fontWeight: 500, fontSize: 13 }}>{match?.name || actualModelId}</div>
-                                    <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>ID: {actualModelId} | MID: {match?.mid || mapKey}</div>
-                                  </div>
-                                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
-                                    <div>
-                                      <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 4 }}>转发协议覆盖</div>
-                                      <Select
-                                        allowClear
-                                        showSearch
-                                        optionFilterProp="label"
-                                        style={{ width: '100%' }}
-                                        placeholder="跟随渠道默认 / 模型全局规则"
-                                        value={modelForwardRulesState[actualModelId] || undefined}
-                                        onChange={(val) => {
-                                          setModelForwardRulesState((prev) => {
-                                            const next = { ...prev };
-                                            if (!val) delete next[actualModelId];
-                                            else next[actualModelId] = Number(val);
-                                            return next;
-                                          });
-                                        }}
-                                        options={forwardRules.map((fr: any) => ({
-                                          value: fr.id,
-                                          label: `${fr.name} (${fr.eid})${fr.category || fr.rule_type ? ` · ${fr.category || fr.rule_type}` : ''}`,
-                                        }))}
-                                      />
-                                    </div>
-                                    <div>
-                                      <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 4 }}>计费规则覆盖</div>
-                                      <Select
-                                        allowClear
-                                        showSearch
-                                        optionFilterProp="label"
-                                        style={{ width: '100%' }}
-                                        placeholder="跟随模型全局默认计费规则"
-                                        value={modelBillingRulesState[actualModelId] || undefined}
-                                        onChange={(val) => {
-                                          setModelBillingRulesState((prev) => {
-                                            const next = { ...prev };
-                                            if (!val) delete next[actualModelId];
-                                            else next[actualModelId] = Number(val);
-                                            return next;
-                                          });
-                                        }}
-                                        options={billingRules.map((br: any) => ({
-                                          value: br.id,
-                                          label: `${br.name} (${br.pid})${br.billing_type ? ` · ${br.billing_type}` : ''}`,
-                                        }))}
-                                      />
-                                    </div>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </Space>
+                        {activeRightPanel === 'protocol' && (
+                          <RuleEditor choices={editorChoices} forward={categorizedRules} billing={billingChoices}
+                            modelForward={modelForwardRulesState} setModelForward={setModelForwardRulesState}
+                            modelBilling={modelBillingRulesState} setModelBilling={setModelBillingRulesState} />
                         )}
-                      </div>
-                    </div>
-
-
-                    <div style={{ display: activeRightPanel === 'mapping' ? 'block' : 'none', animation: 'fadeIn 0.2s' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24 }}>
-                          <Title level={4} style={{ margin: 0 }}>模型别名映射</Title>
-                          <Switch checked={showMapping} onChange={setShowMapping} />
-                        </div>
-                        <Text type="secondary" style={{ display: 'block', marginBottom: 24 }}>开启后可为每个模型指定上游别名，解决上下游模型名称不一致的问题。</Text>
-                        
-                        {showMapping ? (
-                          <Form.Item shouldUpdate={(prev, curr) => prev.provider_type !== curr.provider_type || prev.category_id !== curr.category_id} noStyle>
-                            {() => {
-                              const providerType = form.getFieldValue('provider_type');
-                              const isHaMode = providerType === 'high_availability_group';
-                              const selectedModels = channelModelMids;
-                              if (selectedModels.length === 0) {
-                                return <div style={{ padding: 40, textAlign: 'center', color: 'var(--text)', background: isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)', borderRadius: 8 }}>请先在左侧选择模型</div>;
-                              }
-
-                              // HA 模式下获取已绑定的子渠道信息
-                              const haSubChannels = isHaMode
-                                ? presets.filter((p: any) => selectedSubChannelAids.includes(p.id))
-                                : [];
-                              if (isHaMode && haSubChannels.length === 0) {
-                                return (
-                                  <div style={{ padding: 40, textAlign: 'center', color: 'var(--text)', background: isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)', borderRadius: 8 }}>
-                                    请先在左侧「选择上游渠道」中绑定高可用子渠道
-                                  </div>
-                                );
-                              }
-                              const channelCategoryName = resolveCategoryName(form.getFieldValue('category_id'));
-
-                              const toggleResScope = (modelId: string, scope: string) => {
-                                const key = resScopeKey(modelId, scope);
-                                setExpandedResScopes(prev =>
-                                  prev.includes(key) ? prev.filter(k => k !== key) : [...prev, key]
-                                );
-                              };
-
-                              const updateResAlias = (modelId: string, scope: string, res: string, alias: string) => {
-                                const resKey = normalizeResKey(res);
-                                if (!resKey) return;
-                                setResModelMappingState(prev => {
-                                  const map = { ...(prev[modelId]?.[scope] || {}) };
-                                  if (!alias.trim()) delete map[resKey];
-                                  else map[resKey] = alias;
-                                  return patchResScope(prev, modelId, scope, Object.keys(map).length ? map : null);
-                                });
-                              };
-
-                              const clearResScope = (modelId: string, scope: string) => {
-                                setResModelMappingState(prev => patchResScope(prev, modelId, scope, null));
-                                const key = resScopeKey(modelId, scope);
-                                setExpandedResScopes(prev => prev.filter(k => k !== key));
-                                setCustomResScopes(prev => {
-                                  const next = { ...prev };
-                                  delete next[key];
-                                  return next;
-                                });
-                              };
-
-                              const renderResAdvancedBtn = (modelId: string, scope: string) => {
-                                const scopeMap = resModelMappingState[modelId]?.[scope] || {};
-                                const scopeKey = resScopeKey(modelId, scope);
-                                const isOpen = expandedResScopes.includes(scopeKey);
-                                const count = countFilled(scopeMap);
-                                return (
-                                  <Tooltip title={isOpen ? '收起分辨率映射' : '高级：按分辨率映射不同模型名'}>
-                                    <Button
-                                      type={count > 0 || isOpen ? 'primary' : 'default'}
-                                      size="small"
-                                      icon={<SettingOutlined />}
-                                      onClick={() => toggleResScope(modelId, scope)}
-                                      style={{
-                                        height: 24,
-                                        padding: '0 8px',
-                                        fontSize: 12,
-                                        flexShrink: 0,
-                                        ...(!(count > 0 || isOpen) ? {
-                                          color: 'var(--text-secondary)',
-                                          borderColor: isLight ? 'rgba(0,0,0,0.15)' : 'rgba(255,255,255,0.22)',
-                                          background: isLight ? '#fff' : 'rgba(255,255,255,0.06)',
-                                        } : {}),
-                                      }}
-                                    >
-                                      高级{count > 0 ? ` ${count}` : ''}
-                                    </Button>
-                                  </Tooltip>
-                                );
-                              };
-
-                              const renderResAdvancedPanel = (modelId: string, scope: string, presets: string[], indent: boolean = true) => {
-                                const scopeMap = resModelMappingState[modelId]?.[scope] || {};
-                                const scopeKey = resScopeKey(modelId, scope);
-                                if (!expandedResScopes.includes(scopeKey)) return null;
-                                const configured = Object.keys(scopeMap).filter(k => isFilled(scopeMap[k]));
-                                const activeRows = customResScopes[scopeKey] ?? (configured.length > 0 ? configured : presets);
-
-                                const updateAlias = (res: string, val: string) => {
-                                  if (customResScopes[scopeKey] === undefined) {
-                                    setCustomResScopes(prev => ({ ...prev, [scopeKey]: activeRows }));
-                                  }
-                                  updateResAlias(modelId, scope, res, val);
-                                };
-
-                                const handleAddRes = (raw: string) => {
-                                  const res = normalizeResKey(raw);
-                                  if (!res || activeRows.includes(res)) return;
-                                  setCustomResScopes(prev => ({
-                                    ...prev,
-                                    [scopeKey]: [...(prev[scopeKey] ?? activeRows), res],
-                                  }));
-                                };
-
-                                const handleRemoveRes = (res: string) => {
-                                  updateResAlias(modelId, scope, res, '');
-                                  setCustomResScopes(prev => ({
-                                    ...prev,
-                                    [scopeKey]: (prev[scopeKey] ?? activeRows).filter(k => k !== res),
-                                  }));
-                                };
-
-                                const isVideo = presets.includes('480p');
-                                const quickPool = isVideo ? [...presets, ...VIDEO_EXTRA_TAGS] : presets;
-                                const remainingQuickTags = quickPool.filter(t => !activeRows.includes(t));
-
-                                return (
-                                  <div style={{
-                                    marginTop: 6,
-                                    marginLeft: indent ? 128 : 0,
-                                    padding: '8px 10px',
-                                    borderRadius: 6,
-                                    background: isLight ? 'rgba(22,119,255,0.04)' : 'rgba(22,119,255,0.08)',
-                                    border: isLight ? '1px solid rgba(22,119,255,0.15)' : '1px solid rgba(105,177,255,0.2)',
-                                  }}>
-                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                                      <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                                        {isVideo ? '目标分辨率 → 上游实际模型（级联通常填对应底座模型，未填回退别名）' : '分辨率/尺寸 → 上游模型（未填回退明文别名）'}
-                                      </span>
-                                      {countFilled(scopeMap) > 0 && (
-                                        <Button type="link" size="small" danger style={{ padding: 0, height: 'auto', fontSize: 11 }} onClick={() => clearResScope(modelId, scope)}>
-                                          清空
-                                        </Button>
-                                      )}
-                                    </div>
-                                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                                      {activeRows.map(res => (
-                                        <div key={res} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                                          <Tag style={{ margin: 0, minWidth: 48, textAlign: 'center', fontSize: 11 }}>{res}</Tag>
-                                          <Input
-                                            size="small"
-                                            placeholder={resPlaceholder(res, isVideo)}
-                                            value={scopeMap[res] || ''}
-                                            onChange={(e) => updateAlias(res, e.target.value)}
-                                            style={{ flex: 1 }}
-                                          />
-                                          <Tooltip title="移除此映射档位">
-                                            <Button
-                                              type="text"
-                                              size="small"
-                                              icon={<CloseOutlined style={{ fontSize: 10 }} />}
-                                              style={{ width: 20, height: 20, minWidth: 20, padding: 0, color: 'var(--text-secondary)' }}
-                                              onClick={() => handleRemoveRes(res)}
-                                            />
-                                          </Tooltip>
-                                        </div>
-                                      ))}
-                                    </div>
-                                    <div style={{
-                                      display: 'flex',
-                                      alignItems: 'center',
-                                      gap: 6,
-                                      flexWrap: 'wrap',
-                                      marginTop: activeRows.length > 0 ? 8 : 2,
-                                      paddingTop: activeRows.length > 0 ? 6 : 0,
-                                      borderTop: activeRows.length > 0
-                                        ? (isLight ? '1px dashed rgba(0,0,0,0.08)' : '1px dashed rgba(255,255,255,0.08)')
-                                        : 'none',
-                                    }}>
-                                      {remainingQuickTags.length > 0 && (
-                                        <>
-                                          <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>快捷添加:</span>
-                                          {remainingQuickTags.map(tag => (
-                                            <Tag
-                                              key={tag}
-                                              style={{ cursor: 'pointer', margin: 0, fontSize: 11 }}
-                                              onClick={() => handleAddRes(tag)}
-                                            >
-                                              +{tag}
-                                            </Tag>
-                                          ))}
-                                        </>
-                                      )}
-                                      <Input
-                                        size="small"
-                                        placeholder="+ 自定义档位回车"
-                                        style={{ width: 145, height: 22, fontSize: 11 }}
-                                        onKeyDown={(e) => {
-                                          if (e.key === 'Enter') {
-                                            e.preventDefault();
-                                            e.stopPropagation();
-                                          }
-                                        }}
-                                        onPressEnter={(e) => {
-                                          e.preventDefault();
-                                          e.stopPropagation();
-                                          const inputEl = e.currentTarget as HTMLInputElement;
-                                          const val = (inputEl.value || '').trim();
-                                          if (val) {
-                                            handleAddRes(val);
-                                            inputEl.value = '';
-                                          }
-                                        }}
-                                      />
-                                    </div>
-                                  </div>
-                                );
-                              };
-
-                              const isHaModeWithSubs = isHaMode && haSubChannels.length > 0;
-
-                              const updateModelAlias = (modelId: string, val: string) => {
-                                setModelMappingState(prev => {
-                                  if (!val.trim()) {
-                                    const next = { ...prev };
-                                    delete next[modelId];
-                                    return next;
-                                  }
-                                  return { ...prev, [modelId]: val };
-                                });
-                              };
-
-                              const clearModelAlias = (modelId: string) => {
-                                setModelMappingState(prev => {
-                                  const next = { ...prev };
-                                  delete next[modelId];
-                                  return next;
-                                });
-                              };
-
-                              const updateSubAlias = (modelId: string, subId: string, val: string) => {
-                                setHaModelMappingState(prev => {
-                                  const next = { ...prev };
-                                  const subMap = { ...(next[modelId] || {}) };
-                                  if (!val.trim()) {
-                                    delete subMap[subId];
-                                  } else {
-                                    subMap[subId] = val;
-                                  }
-                                  if (Object.keys(subMap).length === 0) delete next[modelId];
-                                  else next[modelId] = subMap;
-                                  return next;
-                                });
-                              };
-
-                              const clearSubAlias = (modelId: string, subId: string) => {
-                                setHaModelMappingState(prev => {
-                                  const next = { ...prev };
-                                  const subMap = { ...(next[modelId] || {}) };
-                                  delete subMap[subId];
-                                  if (Object.keys(subMap).length === 0) delete next[modelId];
-                                  else next[modelId] = subMap;
-                                  return next;
-                                });
-                              };
-
-                              const renderMappingRow = (
-                                modelId: string,
-                                scope: string,
-                                label: React.ReactNode,
-                                value: string,
-                                placeholder: string,
-                                presets: string[],
-                                onChange: (val: string) => void,
-                                onClear: () => void,
-                                showTrash?: boolean,
-                              ) => (
-                                <div key={scope} style={{ marginBottom: 4 }}>
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                                    {label}
-                                    <Input
-                                      size="small"
-                                      placeholder={placeholder}
-                                      value={value}
-                                      onChange={(e) => onChange(e.target.value)}
-                                      style={{ flex: 1 }}
-                                    />
-                                    {renderResAdvancedBtn(modelId, scope)}
-                                    {showTrash ? (
-                                      <Button icon={<DeleteOutlined />} size="small" onClick={onClear} />
-                                    ) : value ? (
-                                      <Button
-                                        type="text"
-                                        size="small"
-                                        icon={<CloseOutlined style={{ fontSize: 10 }} />}
-                                        style={{ width: 20, height: 20, minWidth: 20, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)', margin: 0, padding: 0 }}
-                                        onClick={onClear}
-                                      />
-                                    ) : null}
-                                  </div>
-                                  {renderResAdvancedPanel(modelId, scope, presets, Boolean(label))}
-                                </div>
-                              );
-
-                              return (
-                                <div style={{ maxHeight: 'calc(100vh - 340px)', minHeight: 300, overflowY: 'auto', paddingRight: 12 }}>
-                                  {isHaModeWithSubs ? (
-                                    <Alert
-                                      message="高可用子渠道独立映射"
-                                      description="可为每个子渠道设置独立的模型别名；开启高级设置可按分辨率（视频 480p/…、图片 1k/…）映射不同上游模型名。优先级：子渠该分辨率 → 该子渠明文别名（未填档位即回退）。"
-                                      type="info"
-                                      showIcon
-                                      style={{ borderRadius: 6, marginBottom: 16 }}
-                                    />
-                                  ) : (
-                                    <Alert
-                                      message="模型别名与分辨率映射"
-                                      description="可为模型指定上游别名；开启【高级】可按分辨率（视频 480p/720p/1080p…、图片 1k/2k/4k…）分别映射不同上游模型名，未填档位自动回退到明文别名。"
-                                      type="info"
-                                      showIcon
-                                      style={{ borderRadius: 6, marginBottom: 16 }}
-                                    />
-                                  )}
-                                  <Row gutter={16}>
-                                    {selectedModels.map((midOrId: string) => {
-                                      const mapKey = String(midOrId);
-                                      const match = availableModels.find(m => String(m.mid) === mapKey);
-                                      const actualModelId = match?.model_id ? String(match.model_id) : mapKey;
-                                      const resPresets = resPresetsForHint(
-                                        match?.type_name,
-                                        match?.name,
-                                        actualModelId,
-                                        channelCategoryName,
-                                      );
-                                      const isActive = activeMappingInputs.includes(mapKey);
-                                      const hasValue = Boolean(modelMappingState[mapKey] && String(modelMappingState[mapKey]).trim());
-                                      const resDefaultCount = countFilled(resModelMappingState[mapKey]?.default);
-                                      const hasAnyMapping = Boolean(hasValue || resDefaultCount > 0);
-                                      const isHaExpanded = expandedHaModels.includes(mapKey);
-                                      const haSubMapping = haModelMappingState[mapKey] || {};
-                                      const boundSubIdSet = new Set(haSubChannels.map((s: any) => String(s.id)));
-                                      const haSubMappingCount = Object.entries(haSubMapping).filter(
-                                        ([sid, v]) => boundSubIdSet.has(sid) && isFilled(v),
-                                      ).length;
-                                      const haResCount = Object.entries(resModelMappingState[mapKey] || {}).reduce(
-                                        (sum, [sid, rmap]) => sum + (boundSubIdSet.has(sid) ? countFilled(rmap) : 0),
-                                        0,
-                                      );
-
-                                      return (
-                                        <Col span={24} key={midOrId}>
-                                          <div style={{ 
-                                            padding: '12px', 
-                                            marginBottom: 12, 
-                                            borderRadius: 8, 
-                                            border: isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)',
-                                            background: isActive ? (isLight ? 'rgba(0,0,0,0.02)' : 'rgba(255,255,255,0.02)') : 'transparent',
-                                            transition: 'all 0.2s'
-                                          }}>
-                                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                              <div style={{ flex: 1, minWidth: 0, paddingRight: 16 }}>
-                                                <div style={{ fontWeight: 500, fontSize: 14, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{match?.name || actualModelId}</div>
-                                                <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>ID: {actualModelId} | MID: {midOrId}</div>
-                                              </div>
-                                              
-                                              <Space size={4}>
-                                                {!isActive && !isHaModeWithSubs && (
-                                                  <Button 
-                                                    type={hasAnyMapping ? "default" : "dashed"} 
-                                                    size="small" 
-                                                    icon={<PlusOutlined />}
-                                                    onClick={() => setActiveMappingInputs(prev => [...prev, mapKey])}
-                                                    style={{ flexShrink: 0 }}
-                                                  >
-                                                    {hasAnyMapping ? `编辑别名${resDefaultCount > 0 ? ` (${resDefaultCount}档)` : ''}` : "添加映射"}
-                                                  </Button>
-                                                )}
-                                                {isHaModeWithSubs && (
-                                                  <Button
-                                                    type={isHaExpanded ? 'primary' : 'default'}
-                                                    size="small"
-                                                    icon={<ApartmentOutlined />}
-                                                    onClick={() => {
-                                                      setExpandedHaModels(prev =>
-                                                        prev.includes(mapKey)
-                                                          ? prev.filter(id => id !== mapKey)
-                                                          : [...prev, mapKey]
-                                                      );
-                                                    }}
-                                                    style={{
-                                                      flexShrink: 0,
-                                                      ...(!isHaExpanded ? {
-                                                        color: 'var(--text)',
-                                                        borderColor: isLight ? 'rgba(0,0,0,0.15)' : 'rgba(255,255,255,0.22)',
-                                                        background: isLight ? '#fff' : 'rgba(255,255,255,0.06)',
-                                                      } : {}),
-                                                    }}
-                                                  >
-                                                    {isHaExpanded ? '收起' : '子渠道映射'}{(haSubMappingCount + haResCount) > 0 ? ` (${haSubMappingCount}${haResCount > 0 ? `+R${haResCount}` : ''})` : ''}
-                                                  </Button>
-                                                )}
-                                              </Space>
-                                            </div>
-
-                                            <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                                              <Text type="secondary" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>本渠道转发协议覆盖：</Text>
-                                              <Select
-                                                size="small"
-                                                allowClear
-                                                showSearch
-                                                optionFilterProp="label"
-                                                style={{ minWidth: 220, maxWidth: 320 }}
-                                                placeholder="跟随渠道/模型默认规则"
-                                                value={modelForwardRulesState[actualModelId] || undefined}
-                                                onChange={(val) => {
-                                                  setModelForwardRulesState((prev) => {
-                                                    const next = { ...prev };
-                                                    if (!val) delete next[actualModelId];
-                                                    else next[actualModelId] = Number(val);
-                                                    return next;
-                                                  });
-                                                }}
-                                                options={forwardRules.map((fr: any) => ({
-                                                  value: fr.id,
-                                                  label: `${fr.name} (${fr.eid})`,
-                                                }))}
-                                              />
-                                            </div>
-
-                                            {/* 普通渠道别名与高级分辨率设置 */}
-                                            {isActive && !isHaModeWithSubs && (
-                                              <div style={{ marginTop: 12, animation: 'fadeIn 0.2s' }}>
-                                                {renderMappingRow(
-                                                  mapKey,
-                                                  'default',
-                                                  null,
-                                                  modelMappingState[mapKey] || '',
-                                                  `请输入上游调用的实际名称，不填则默认：${actualModelId}`,
-                                                  resPresets,
-                                                  (val) => updateModelAlias(mapKey, val),
-                                                  () => {
-                                                    setActiveMappingInputs(prev => prev.filter(id => id !== mapKey));
-                                                    clearModelAlias(mapKey);
-                                                    clearResScope(mapKey, 'default');
-                                                  },
-                                                  true,
-                                                )}
-                                              </div>
-                                            )}
-
-                                            {/* HA 子渠道独立映射 */}
-                                            {isHaModeWithSubs && isHaExpanded && (
-                                              <div style={{ 
-                                                marginTop: 12, 
-                                                padding: '10px 12px', 
-                                                background: isLight ? 'rgba(0,0,0,0.02)' : 'rgba(255,255,255,0.02)', 
-                                                borderRadius: 6, 
-                                                border: isLight ? '1px dashed #d9d9d9' : '1px dashed rgba(255,255,255,0.12)',
-                                                animation: 'fadeIn 0.2s'
-                                              }}>
-                                                <div style={{ marginBottom: 8, fontSize: 12, color: 'var(--text-secondary)', fontWeight: 500 }}>
-                                                  <ApartmentOutlined style={{ marginRight: 4 }} />
-                                                  子渠道独立映射
-                                                </div>
-                                                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                                                  {haSubChannels.map((sub: any) => {
-                                                    const subIdStr = String(sub.id);
-                                                    return renderMappingRow(
-                                                      mapKey,
-                                                      subIdStr,
-                                                      <div style={{ minWidth: 120, maxWidth: 160, flexShrink: 0, fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={`${sub.name} (YID: ${sub.yid || '-'})`}>
-                                                        <CloudServerOutlined style={{ marginRight: 4, color: 'var(--text-secondary)' }} />
-                                                        {sub.name}
-                                                      </div>,
-                                                      haSubMapping[subIdStr] || '',
-                                                      actualModelId,
-                                                      resPresets,
-                                                      (val) => updateSubAlias(mapKey, subIdStr, val),
-                                                      () => clearSubAlias(mapKey, subIdStr),
-                                                    );
-                                                  })}
-                                                </div>
-                                              </div>
-                                            )}
-                                          </div>
-                                        </Col>
-                                      );
-                                    })}
-                                  </Row>
-                                </div>
-                              );
-                            }}
+                        {activeRightPanel === 'mapping' && (
+                          <Form.Item shouldUpdate noStyle>
+                            {() => (
+                              <AliasEditor choices={editorChoices} enabled={showMapping} onEnable={setShowMapping}
+                                aliases={modelMappingState} setAliases={setModelMappingState}
+                                targetAliases={haModelMappingState} setTargetAliases={setHaModelMappingState}
+                                targets={form.getFieldValue('provider_type') === 'high_availability_group'
+                                  ? presets.filter(preset => selectedSubChannelAids.includes(preset.id)) : null} />
+                            )}
                           </Form.Item>
-                        ) : (
-                          <div style={{ padding: 40, textAlign: 'center', color: 'var(--text)', background: isLight ? '#f9fafb' : 'rgba(255,255,255,0.04)', borderRadius: 8 }}>别名映射功能已关闭</div>
                         )}
-                      </div>
 
-                  </div>
+                  </EditorOptions>
                 </Col>
               </Row>
 
-              <div style={{ marginTop: 24, paddingTop: 24, borderTop: isLight ? '1px solid #e5e4e7' : '1px solid rgba(255,255,255,0.08)', display: 'flex', justifyContent: 'flex-end', gap: 12 }}>
-                <Button size="large" onClick={() => handleCloseModal()}>取消</Button>
+              <div className="editor-save-actions channel-save-actions">
+                <Button size="large" disabled={submitting} onClick={handleCloseModal}>{t('common.cancel')}</Button>
                 <Button
                   size="large"
                   htmlType="button"
@@ -6433,12 +4884,12 @@ const Channels: React.FC = () => {
                       await handleSave(values);
                     } catch (err: any) {
                       saveIntentRef.current = 'exit';
-                      const nameErr = err?.errorFields?.find((f: { name?: (string | number)[] }) => f.name?.[0] === 'name');
-                      if (nameErr) message.error(nameErr.errors?.[0] || '请填写名称');
+                      const first = err?.errorFields?.[0]?.name;
+                      if (first) form.scrollToField(first, { block: 'center', focus: true });
                     }
                   }}
                 >
-                  保存更新
+                  {t('common.save')}
                 </Button>
                 <Button
                   size="large"
@@ -6446,9 +4897,9 @@ const Channels: React.FC = () => {
                   htmlType="submit"
                   loading={submitting}
                   onClick={() => { saveIntentRef.current = 'exit'; }}
-                  style={{ minWidth: 120 }}
+
                 >
-                  保存退出
+                  {t('common.save_close')}
                 </Button>
               </div>
             </Form>
@@ -6468,10 +4919,11 @@ const Channels: React.FC = () => {
 
       {/* 快速编辑上游配置倍率、优先级、权重（仅当前渠道组生效，未设置项继承默认） */}
       <Modal
+        className="channel-dialog"
         title={
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <EditOutlined style={{ fontSize: 15 }} />
-            <span>配置上游渠道调度参数（当前渠道组）</span>
+            <span>{t('ui_channels.configure_group')}</span>
             {quickEditTarget?.name && (
               <Tag style={{ margin: 0, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>
                 {quickEditTarget.name}
@@ -6486,36 +4938,31 @@ const Channels: React.FC = () => {
         }
         open={quickEditModalOpen}
         onCancel={() => {
-          if (!quickEditLoading) {
             setQuickEditModalOpen(false);
             setQuickEditTarget(null);
-          }
         }}
         footer={[
           <Button
             key="reset"
-            disabled={quickEditLoading}
             onClick={handleResetQuickEdit}
           >
-            恢复默认
+            {t('common.restore_defaults')}
           </Button>,
           <Button
             key="cancel"
-            disabled={quickEditLoading}
             onClick={() => {
               setQuickEditModalOpen(false);
               setQuickEditTarget(null);
             }}
           >
-            取消
+            {t('common.cancel')}
           </Button>,
           <Button
             key="ok"
             type="primary"
-            loading={quickEditLoading}
             onClick={handleSaveQuickEdit}
           >
-            保存
+              {t('common.confirm')}
           </Button>,
         ]}
         width={680}
@@ -6554,20 +5001,24 @@ const Channels: React.FC = () => {
             }}
           >
             <span>
-              默认参数：优先级 <b>{quickEditTarget.priority ?? 0}</b> ｜ 权重 <b>{quickEditTarget.weight ?? 1}</b> ｜ RPM <b>不限(0)</b>（倍率 <b>{quickEditTarget.rate ?? 1.0}x</b> 全局统一）
+              {t('ui_channels.default_parameters', {
+                  priority: quickEditTarget.priority ?? 0,
+                  weight: quickEditTarget.weight ?? 1,
+                  rate: quickEditTarget.rate ?? 1.0,
+                })}
             </span>
             <span style={{ fontSize: 11 }}>
-              支持按渠道分组独立设置优先级、权重与每分钟请求上限，未修改项自动继承默认
+              {t('ui_channels.draft_schedule')}
             </span>
           </div>
         )}
         <Form form={quickEditForm} layout="vertical">
-          <Row gutter={12} wrap={false}>
-            <Col flex="1">
+          <Row gutter={[12, 12]}>
+            <Col xs={24} sm={12} md={6}>
               <Form.Item
                 name="rate"
-                label={<span style={{ fontWeight: 500, fontSize: 13, whiteSpace: 'nowrap' }}>渠道倍率 (Rate)</span>}
-                tooltip="渠道倍率由上游配置全局统一决定，不可针对不同渠道分组单独设置"
+                label={<span style={{ fontWeight: 500, fontSize: 13, whiteSpace: 'nowrap' }}>{t('channels.simulator.channel_rate_tag')}</span>}
+                tooltip={t('ui_channels.rate_global')}
                 style={{ marginBottom: 0 }}
               >
                 <InputNumber
@@ -6580,51 +5031,51 @@ const Channels: React.FC = () => {
                 />
               </Form.Item>
             </Col>
-            <Col flex="1">
+            <Col xs={24} sm={12} md={6}>
               <Form.Item
                 name="priority"
-                label={<span style={{ fontWeight: 500, fontSize: 13, whiteSpace: 'nowrap' }}>调度优先级 (Priority)</span>}
-                tooltip="当前渠道分组下的调度优先级；数字越大优先级越高"
-                rules={[{ required: true, message: '请输入优先级' }]}
+                label={<span style={{ fontWeight: 500, fontSize: 13, whiteSpace: 'nowrap' }}>{t('channels.priority')}</span>}
+                tooltip={t('ui_channels.priority_hint_group')}
+                rules={[{ required: true, message: t('ui_channels.enter_priority') }]}
                 style={{ marginBottom: 0 }}
               >
                 <InputNumber
-                  step={1}
+                  min={-2147483648} max={2147483647} precision={0}
                   style={{ width: '100%', borderRadius: 6 }}
                   placeholder="0"
                 />
               </Form.Item>
             </Col>
-            <Col flex="1">
+            <Col xs={24} sm={12} md={6}>
               <Form.Item
                 name="weight"
-                label={<span style={{ fontWeight: 500, fontSize: 13, whiteSpace: 'nowrap' }}>分流权重 (Weight)</span>}
-                tooltip="当前渠道分组下同一优先级的分流权重比例，必须大于等于 1"
-                rules={[{ required: true, message: '请输入权重' }]}
+                label={<span style={{ fontWeight: 500, fontSize: 13, whiteSpace: 'nowrap' }}>{t('channels.weight')}</span>}
+                tooltip={t('ui_channels.weight_hint')}
+                rules={[{ required: true, message: t('ui_channels.enter_weight') }]}
                 style={{ marginBottom: 0 }}
               >
                 <InputNumber
                   min={1}
-                  step={1}
+                  max={2147483647} precision={0}
                   style={{ width: '100%', borderRadius: 6 }}
                   placeholder="1"
                 />
               </Form.Item>
             </Col>
-            <Col flex="1">
+            <Col xs={24} sm={12} md={6}>
               <Form.Item
                 name="rpm_limit"
-                label={<span style={{ fontWeight: 500, fontSize: 13, whiteSpace: 'nowrap' }}>每分钟上限 (RPM)</span>}
-                tooltip="0 表示不限制；设置 >0（如 3）时按 60 秒滑动窗口计数，同优先级优先选剩余配额最多的子渠道，满额自动跳过切备选且不触发故障熔断"
+                label={<span style={{ fontWeight: 500, fontSize: 13, whiteSpace: 'nowrap' }}>{t('ui_channels.rpm')}</span>}
+                tooltip={t('ui_channels.rpm_hint')}
                 style={{ marginBottom: 0 }}
               >
                 <InputNumber
                   min={0}
                   max={100000}
-                  step={1}
+                  precision={0}
                   style={{ width: '100%', borderRadius: 6 }}
-                  placeholder="0 (不限)"
-                  addonAfter="/分"
+                  placeholder={t('ui_channels.unlimited_zero')}
+                  addonAfter={t('ui_channels.per_minute')}
                 />
               </Form.Item>
             </Col>
@@ -6641,6 +5092,7 @@ const Channels: React.FC = () => {
       />
 
       <Modal
+        className="channel-dialog"
         title={t('channels.probe_modal_title', '从上游探测并导入模型')}
         open={probeModalOpen}
         onCancel={() => setProbeModalOpen(false)}
@@ -6667,9 +5119,10 @@ const Channels: React.FC = () => {
         ]}
       >
         <Space direction="vertical" style={{ width: '100%' }} size={12}>
-          <Row gutter={8} align="middle">
+          <Row gutter={[8, 8]} align="middle">
             <Col xs={24} md={11}>
               <Input
+                aria-label={t('channels.probe_url_placeholder')}
                 placeholder={t('channels.probe_url_placeholder', '探测地址 (如 https://mux.la 或 https://api.openai.com)')}
                 value={probeCustomUrl}
                 onChange={(e) => setProbeCustomUrl(e.target.value)}
@@ -6678,6 +5131,7 @@ const Channels: React.FC = () => {
             </Col>
             <Col xs={24} md={9}>
               <Input.Password
+                aria-label={t('channels.probe_key_placeholder')}
                 placeholder={t('channels.probe_key_placeholder', 'API Key（留空则复用所选上游渠道密钥，探测 /v1/models）')}
                 value={probeCustomKey}
                 onChange={(e) => setProbeCustomKey(e.target.value)}
@@ -6727,7 +5181,10 @@ const Channels: React.FC = () => {
             const filtered = probedModels.filter((m) => {
               if (probeFilterStatus === 'new' && m.exists) return false;
               if (probeFilterStatus === 'exists' && !m.exists) return false;
-              if (kw && !String(m.model_id || '').toLowerCase().includes(kw) && !String(m.vendor_name || '').toLowerCase().includes(kw)) {
+              if (kw &&
+                !String(m.model_id || '').toLowerCase().includes(kw) &&
+                !String(m.vendor_name || '').toLowerCase().includes(kw) &&
+                !matchesProviderName(m.provider_name || m.vendor_name, kw, i18n.language, t)) {
                 return false;
               }
               return true;
@@ -6739,6 +5196,7 @@ const Channels: React.FC = () => {
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                   <Space wrap>
                     <Segmented
+                      aria-label={t('common.status')}
                       size="small"
                       options={[
                         { label: `${t('common.all', '全部')} (${probedModels.length})`, value: 'all' },
@@ -6749,6 +5207,7 @@ const Channels: React.FC = () => {
                       onChange={(val) => setProbeFilterStatus(val as 'all' | 'new' | 'exists')}
                     />
                     <Input.Search
+                      aria-label={t('channels.probe_filter_placeholder', '过滤模型 ID / 厂商...')}
                       size="small"
                       placeholder={t('channels.probe_filter_placeholder', '过滤模型 ID / 厂商...')}
                       value={probeKeyword}
@@ -6757,7 +5216,7 @@ const Channels: React.FC = () => {
                       allowClear
                     />
                   </Space>
-                  <Space>
+                  <Space wrap>
                     <Button size="small" onClick={() => setSelectedProbedIds((prev) => Array.from(new Set([...prev, ...newOnly])))} disabled={newOnly.length === 0}>{t('channels.probe_select_new', '全选未入库')}</Button>
                     <Button size="small" onClick={() => setSelectedProbedIds((prev) => Array.from(new Set([...prev, ...allFilteredIds])))} disabled={allFilteredIds.length === 0}>{t('channels.probe_select_current', '全选当前')}</Button>
                     <Button size="small" onClick={() => setSelectedProbedIds([])} disabled={selectedProbedIds.length === 0}>
@@ -6771,9 +5230,10 @@ const Channels: React.FC = () => {
                   loading={probingModels}
                   rowKey="model_id"
                   dataSource={filtered}
-                  scroll={{ y: 360 }}
+                  scroll={{ x: 880, y: 360 }}
                   pagination={{ pageSize: 50, size: 'small', showSizeChanger: false }}
                   rowSelection={{
+                    getCheckboxProps: record => ({ 'aria-label': record.model_id }),
                     preserveSelectedRowKeys: true,
                     selectedRowKeys: selectedProbedIds,
                     onChange: (keys) => setSelectedProbedIds(keys.map(String)),
@@ -6795,17 +5255,18 @@ const Channels: React.FC = () => {
                               <Text strong style={{ fontSize: 13 }}>{v}</Text>
                               {rec.exists && <Tag color="green" style={{ marginLeft: 6, fontSize: 11 }}>{t('channels.probe_tag_exists', '已入库')}</Tag>}
                               {!rec.exists && <Tag color="blue" style={{ marginLeft: 6, fontSize: 11 }}>{t('channels.probe_tag_new', '新模型')}</Tag>}
-                              {isOwned && <Tag color="cyan" style={{ marginLeft: 4, fontSize: 11 }}>已绑定</Tag>}
+                              {isOwned && <Tag color="cyan" style={{ marginLeft: 4, fontSize: 11 }}>{t('ui_channels.linked')}</Tag>}
                               {rec.protocol_conflict && (
-                                <Tooltip title="该模型在模型库中已存在不同的转发协议规则；若留空另存为，将仅为本渠道绑定独立协议规则，不覆盖全局模型库。">
-                                  <Tag color="warning" style={{ marginLeft: 4, fontSize: 11 }}>协议冲突</Tag>
+                                <Tooltip title={t('ui_channels.conflict_hint')}>
+                                  <Tag color="warning" style={{ marginLeft: 4, fontSize: 11 }}>{t('ui_channels.protocol_conflict')}</Tag>
                                 </Tooltip>
                               )}
                             </div>
                             {rec.exists && (
                               <Input
+                                aria-label={t('ui_channels.variant_hint') + ' · ' + v}
                                 size="small"
-                                placeholder="可选: 另存变体 ID (如 seedance-intl)"
+                                placeholder={t('ui_channels.variant_hint')}
                                 value={ov.target_model_id || ''}
                                 onChange={(e) => {
                                   const val = e.target.value;
@@ -6822,17 +5283,18 @@ const Channels: React.FC = () => {
                       },
                     },
                     {
-                      title: '转发协议规则',
+                      title: t('ui_channels.forwarding_rule'),
                       key: 'forward_rule_id',
                       width: 210,
                       render: (_: any, rec: any) => (
                         <Select
+                          aria-label={t('ui_channels.forwarding_rule') + ' · ' + rec.model_id}
                           size="small"
                           allowClear
                           showSearch
                           optionFilterProp="label"
                           style={{ width: '100%' }}
-                          placeholder="默认"
+                          placeholder={t('settings.default_label')}
                           value={probedOverrides[rec.model_id]?.forward_rule_id ?? (rec.suggested_forward_rule_id || undefined)}
                           onChange={(val) => {
                             setProbedOverrides((prev) => ({
@@ -6852,9 +5314,9 @@ const Channels: React.FC = () => {
                       key: 'meta',
                       width: 170,
                       render: (_: any, rec: any) => (
-                        <Space size={4}>
-                          <Tag style={{ margin: 0 }}>{rec.provider_name || rec.vendor_name || t('common.other', '其他')}</Tag>
-                          <Tag color="geekblue" style={{ margin: 0 }}>{rec.type_name || t('models.sys_names.chat', '聊天')}</Tag>
+                        <Space size={4} wrap>
+                          <Tag style={{ margin: 0 }}>{localizeClassificationName({ name: rec.provider_name || rec.vendor_name }, i18n.language, t) || t('common.other')}</Tag>
+                          <Tag color="geekblue" style={{ margin: 0 }}>{localizeClassificationName({ name: rec.type_name || 'chat' }, i18n.language, t)}</Tag>
                         </Space>
                       ),
                     },
@@ -6880,7 +5342,8 @@ const Channels: React.FC = () => {
       </Modal>
 
       <Modal
-        title="路由分组管理"
+        className="channel-dialog"
+        title={t('ui_channels.manage_groups')}
         open={groupModalOpen}
         onCancel={() => {
           setGroupModalOpen(false);
@@ -6923,25 +5386,25 @@ const Channels: React.FC = () => {
             }}
           >
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'flex-start' }}>
-              <Form.Item label="分组标识" name="name" rules={[{ required: true, message: '请输入分组标识' }]} style={{ marginBottom: 8 }}>
-                <Input placeholder="标识 (如 volc-cn)" disabled={!!editingGroupName} style={{ width: 150 }} />
+              <Form.Item label={t('ui_channels.group_key')} name="name" rules={[{ required: true, message: t('ui_channels.enter_group_key') }]} style={{ marginBottom: 8 }}>
+                <Input placeholder={t('ui_channels.key_example')} disabled={!!editingGroupName} style={{ width: 150 }} />
               </Form.Item>
-              <Form.Item label="显示名称" name="display_name" rules={[{ required: true, message: '请输入显示名称' }]} style={{ marginBottom: 8 }}>
-                <Input placeholder="名称 (如 火山国内)" style={{ width: 150 }} />
+              <Form.Item label={t('auth.display_name')} name="display_name" rules={[{ required: true, message: t('ui_channels.enter_display_name') }]} style={{ marginBottom: 8 }}>
+                <Input placeholder={t('ui_channels.display_example')} style={{ width: 150 }} />
               </Form.Item>
-              <Form.Item label="计费倍率" name="ratio" initialValue="1" style={{ marginBottom: 8 }}>
-                <Input placeholder="倍率 (如 1)" style={{ width: 95 }} />
+              <Form.Item label={t('ui_channels.billing_multiplier')} name="ratio" initialValue="1" style={{ marginBottom: 8 }}>
+                <Input placeholder={t('ui_channels.multiplier_example')} style={{ width: 95 }} />
               </Form.Item>
-              <Form.Item label="公开可见" name="is_public" valuePropName="checked" initialValue={true} style={{ marginBottom: 8 }}>
-                <Switch checkedChildren="公开" unCheckedChildren="私有" />
+              <Form.Item label={t('ui_channels.publicly_visible')} name="is_public" valuePropName="checked" initialValue={true} style={{ marginBottom: 8 }}>
+                <Switch aria-label={t('ui_channels.publicly_visible')} checkedChildren={t('ui_channels.public')} unCheckedChildren={t('ui_channels.private')} />
               </Form.Item>
-              <Form.Item label="排序权重" name="sort_order" initialValue={0} style={{ marginBottom: 8 }}>
+              <Form.Item label={t('models.sort_order')} name="sort_order" initialValue={0} style={{ marginBottom: 8 }}>
                 <InputNumber placeholder="0" style={{ width: 85 }} />
               </Form.Item>
               <Form.Item label=" " style={{ marginBottom: 8 }}>
                 <Space>
                   <Button type="primary" htmlType="submit" loading={groupSaving}>
-                    {editingGroupName ? '保存分组' : '新增分组'}
+                    {editingGroupName ? t('ui_channels.save_group') : t('ui_channels.add_group')}
                   </Button>
                   {editingGroupName && (
                     <Button
@@ -6951,7 +5414,7 @@ const Channels: React.FC = () => {
                         groupForm.setFieldsValue({ ratio: '1', is_public: true, sort_order: 0 });
                       }}
                     >
-                      取消编辑
+                      {t('ui_channels.cancel_edit')}
                     </Button>
                   )}
                 </Space>
@@ -6962,21 +5425,22 @@ const Channels: React.FC = () => {
           <Table
             size="small"
             rowKey="group_key"
+            scroll={{ x: 600 }}
             pagination={false}
             dataSource={availableUserLevels}
             columns={[
-              { title: '标识', dataIndex: 'group_key', key: 'group_key', width: 130 },
-              { title: '名称', dataIndex: 'name', key: 'name' },
-              { title: '倍率', dataIndex: 'discount', key: 'discount', width: 80, render: (v: number) => `${v ?? 1}x` },
+              { title: t('ui_channels.key'), dataIndex: 'group_key', key: 'group_key', width: 130 },
+              { title: t('common.name'), dataIndex: 'name', key: 'name' },
+              { title: t('ui_channels.multiplier'), dataIndex: 'discount', key: 'discount', width: 80, render: (v: number) => `${v ?? 1}x` },
               {
-                title: '可见性',
+                title: t('ui_channels.visibility'),
                 dataIndex: 'is_public',
                 key: 'is_public',
                 width: 80,
-                render: (v: number) => (v === 0 ? <Tag color="orange">私有</Tag> : <Tag color="green">公开</Tag>),
+                render: (v: number) => (v === 0 ? <Tag color="orange">{t('ui_channels.private')}</Tag> : <Tag color="green">{t('ui_channels.public')}</Tag>),
               },
               {
-                title: '操作',
+                title: t('common.actions'),
                 key: 'actions',
                 width: 140,
                 render: (_: any, rec: any) => (
@@ -6994,18 +5458,18 @@ const Channels: React.FC = () => {
                         });
                       }}
                     >
-                      编辑
+                      {t('common.edit')}
                     </Button>
                     {rec.group_key !== 'default' && (
                       <Popconfirm
-                        title="确定删除该路由分组？"
+                        title={t('ui_channels.delete_route_group')}
                         onConfirm={async () => {
                           await request.delete(`/groups/${encodeURIComponent(rec.group_key)}`);
                           message.success(t('common.success'));
                           await fetchUserLevels();
                         }}
                       >
-                        <Button size="small" danger>删除</Button>
+                        <Button size="small" danger>{t('common.delete')}</Button>
                       </Popconfirm>
                     )}
                   </Space>

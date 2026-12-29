@@ -1,0 +1,17 @@
+{
+  "status_code": "상태 코드",
+  "latency_ms": "소요 시간(ms)",
+  "preview_item": "전체 {{total}}개 중 {{index}}번째 항목 미리보기",
+  "copy_id": "{{field}} 복사",
+  "export_tip": "필터에 맞는 결과를 최대 {{limit}}건까지 CSV로 내보냅니다.",
+  "export_columns": "파일에 포함되는 열 {{total}}개",
+  "export_limit": "목록에 {{total}}건이 있습니다. 한 번에 최대 {{limit}}건까지 내보낼 수 있습니다. 전체 결과를 내보내려면 기간을 줄이거나 필터를 추가하세요.",
+  "task_missing": "작업을 찾을 수 없습니다. 목록을 새로 고치세요.",
+  "task_unavailable": "현재 작업 서비스를 사용할 수 없습니다. 잠시 후 다시 시도하세요.",
+  "sync_failed": "작업 상태를 동기화하지 못했습니다",
+  "cancel_failed": "작업을 취소하지 못했습니다",
+  "cancel_unavailable": "현재 상태에서는 작업을 취소할 수 없습니다. 새로 고침하여 상태를 확인하세요.",
+  "cancel_requested": "취소를 요청했습니다. 상태 업데이트를 기다리는 중입니다.",
+  "cancel_refunded": "작업이 취소되고 사전 차감 금액이 반환되었습니다.",
+  "cancelled": "취소됨"
+}

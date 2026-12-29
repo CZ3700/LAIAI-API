@@ -14,9 +14,11 @@ import {
   CalendarDays,
   ArrowRight,
 } from 'lucide-react';
-import type { Dayjs } from 'dayjs';
+import dayjs, { type Dayjs } from 'dayjs';
+import { rangeLines } from './logRangeLabel';
+import { resolveTimedisplay } from '../utils/timedisplay';
 import { useTranslation } from 'react-i18next';
-import { Popover, theme } from 'antd';
+import { Button, Grid, Modal, Popover, theme } from 'antd';
 import {
   LOG_DATETIME_FORMAT,
   clampUserLogRange,
@@ -398,8 +400,8 @@ const MonthCalendar: React.FC<MonthCalendarProps> = ({
     if (isZh || isJa) return viewMonth.format('YYYY年 M月');
     if (isKo) return viewMonth.format('YYYY년 M월');
     if (isVi) return viewMonth.format('MM/YYYY');
-    return viewMonth.format('MMM YYYY');
-  }, [viewMonth, isZh, isJa, isKo, isVi]);
+    return viewMonth.locale(lang === 'pt' ? 'pt-br' : lang).format('MMM YYYY');
+  }, [viewMonth, isZh, isJa, isKo, isVi, lang]);
 
   // 生成该月份日历网格
   const calendarCells = useMemo(() => {
@@ -604,6 +606,8 @@ const LogDateTimeRangePicker: React.FC<Props> = ({
 }) => {
   const { t } = useTranslation();
   const { token } = theme.useToken();
+  const viewport = Grid.useBreakpoint();
+  const compact = !(viewport.md ?? window.innerWidth >= 768);
   const [open, setOpen] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
 
@@ -763,7 +767,7 @@ const LogDateTimeRangePicker: React.FC<Props> = ({
       return (
         <span className="flex items-center gap-1.5 font-mono text-[12px] tabular-nums text-zinc-900 dark:text-[rgba(255,255,255,0.85)]">
           <span>{value[0].format(LOG_DATETIME_FORMAT)}</span>
-          <span className="text-[rgba(0,0,0,0.45)] dark:text-[rgba(255,255,255,0.45)] font-sans text-[12px]">至</span>
+          <span className="text-[rgba(0,0,0,0.45)] dark:text-[rgba(255,255,255,0.45)] font-sans text-[12px]">–</span>
           <span>{value[1].format(LOG_DATETIME_FORMAT)}</span>
         </span>
       );
@@ -792,9 +796,78 @@ const LogDateTimeRangePicker: React.FC<Props> = ({
     backgroundColor: disabled
       ? (token.colorBgContainerDisabled || token.colorFillTertiary)
       : token.colorBgContainer,
-    transition: 'all 0.2s cubic-bezier(0.645, 0.045, 0.355, 1)',
+    transition: 'border-color 160ms ease, box-shadow 160ms ease',
     ...style,
   };
+
+  if (compact) {
+    const zone = resolveTimedisplay();
+    const label = value?.[0] && value[1]
+      ? rangeLines(value[0].format(LOG_DATETIME_FORMAT), value[1].format(LOG_DATETIME_FORMAT))
+      : [placeholder?.[0] || t('logs.start_time'), placeholder?.[1] || t('logs.end_time')];
+    const local = (time: Dayjs) => time.format('YYYY-MM-DD[T]HH:mm:ss');
+    const input = (title: string, draft: Dayjs | null, update: (v: Dayjs | null) => void) => (
+      <label className="log-time-field">
+        {title}
+        <input
+          type="datetime-local"
+          step={1}
+          value={draft ? local(draft) : ''}
+          min={isAdmin ? undefined : local(now.subtract(1, 'year').startOf('day'))}
+          max={isAdmin ? undefined : local(now.endOf('day'))}
+          onChange={event => {
+            const raw = event.currentTarget.value;
+            update(raw ? dayjs.tz(raw, zone) : null);
+          }}
+        />
+      </label>
+    );
+
+    return (
+      <>
+        <button
+          type="button"
+          className="log-range-trigger"
+          style={style}
+          disabled={disabled}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          onClick={() => handleOpenChange(true)}
+        >
+          <CalendarIcon size={16} />
+          <span>{label[0]}<br />{label[1]}</span>
+          <ChevronDown size={15} />
+        </button>
+        <Modal
+          open={open}
+          title={t('logs.please_select_range')}
+          className="log-time-sheet"
+          centered
+          onCancel={() => handleOpenChange(false)}
+          footer={[
+            <Button key="clear" type="text" onClick={() => { handleClear(); setOpen(false); }}>
+              {isAdmin ? t('common.clear') : t('logs.today')}
+            </Button>,
+            <Button key="cancel" onClick={() => handleOpenChange(false)}>{t('common.cancel')}</Button>,
+            <Button key="apply" type="primary" onClick={handleApply} disabled={!draftStart || !draftEnd}>
+              {t('common.confirm')}
+            </Button>,
+          ]}
+        >
+          <div className="log-time-presets">
+            {presets.map(p => (
+              <button type="button" key={p.key} aria-pressed={activePresetKey === p.key} onClick={() => handleApplyPreset(p)}>
+                {p.label}
+              </button>
+            ))}
+          </div>
+          {input(t('logs.start_time'), draftStart, setDraftStart)}
+          {input(t('logs.end_time'), draftEnd, setDraftEnd)}
+          <small>{zone}{!isAdmin && ' · ' + t('logs.user_date_range_hint')}</small>
+        </Modal>
+      </>
+    );
+  }
 
   const popoverContent = (
     <div

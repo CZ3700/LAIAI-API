@@ -13,6 +13,8 @@
 | 非同期ビデオタスクステータス確認 | `/v1/video/generations/{task_id}` | `GET` | OpenAI 互換 |
 | 非同期ビデオタスクキャンセル | `/v1/video/generations/{task_id}` | `DELETE` | OpenAI 互換 |
 | テキスト音声合成 (Text-to-Speech) | `/v1/audio/speech` | `POST` | OpenAI 互換 |
+| 音声の文字起こし (`multipart/form-data`, `file` + `model`) | `/v1/audio/transcriptions` | `POST` | OpenAI 互換 |
+| 音声の英訳 (`multipart/form-data`, `file` + `model`) | `/v1/audio/translations` | `POST` | OpenAI 互換 |
 | トークン利用可能残高照会 | `/v1/balance` | `GET` | アカウント情報 |
 | アカウント総残高照会 | `/v1/user/balance` | `GET` | アカウント情報 |
 | 利用可能モデル一覧 | `/v1/models` | `GET` | アカウント情報 |

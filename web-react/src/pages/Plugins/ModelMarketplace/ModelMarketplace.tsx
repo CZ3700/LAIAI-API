@@ -1,67 +1,60 @@
-/**
- * 模型广场 - 用户端独立全屏页面
- * 参考 NeuralGrid 设计风格：深色主题 + 左侧筛选 + 模型卡片网格
- */
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { useDisplayCurrency } from '../../Console/useDisplayCurrency';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { getAnnouncementLabel, getAnnouncementDisplayTime } from '../../../utils/announcement';
 import { modelMatchesKeyword } from '../../../utils/modelKeywordMatch';
+import { usePublicAnnouncements } from './usePublicAnnouncements';
 import {
-  parseNotificationPreferences,
-  shouldShowWebNotifications,
-  maybeShowBrowserPush,
-} from '../../../utils/notificationPrefs';
-import { Sidebar as SidebarIcon } from 'lucide-react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+  ArrowDownAZ, Bell, Check, ChevronDown, Copy, Image as ImageIcon, Video,
+  AudioLines, Type, Cuboid, ListOrdered, Code, LayoutGrid, Sparkles, Clock, Info,
+  Store, PanelLeft, Search, SlidersHorizontal, List as ListIcon, Settings2, X, Tags, Boxes,
+} from 'lucide-react';
+import PortalLayout from '../../Portal/PortalLayout';
+import CategoryStrip from '../../Portal/CategoryStrip';
+import ModelPicker from '../../Portal/ModelPicker';
+import { modelChoices, textCategoryFilter } from '../../Portal/catalog';
+import { monochromeMark } from '../../Portal/CatalogMark';
+import { catalogIconSource, defaultIcon } from '../../Portal/brandIcons';
+import { modelBrand } from '../../Portal/usePortalData';
+import { isAlibaba, providerMatches, publicModel, publicProvider } from '../../Portal/providerBrand';
+import './marketplace.css';
+import './compactCatalog.css';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ConfigProvider, theme, Input, Checkbox, Avatar, Dropdown, Empty, Tooltip, Popover, Button, Layout, Grid, Result, Descriptions, Tag, Breadcrumb, Badge, List, message, Switch } from 'antd';
+import { Input, Dropdown, Drawer, Tooltip, Popover, Button, Grid, Result, Badge, List, message, Switch } from 'antd';
 import {
-  RocketOutlined, CompassOutlined, SearchOutlined, ArrowLeftOutlined, AppstoreOutlined,
-  MessageOutlined, PictureOutlined, VideoCameraOutlined,
-  AudioOutlined, CodeOutlined, ApiOutlined, ShopOutlined,
-  FilterOutlined, SortAscendingOutlined, MenuOutlined, CloseOutlined,
-  DashboardOutlined, WalletOutlined, LogoutOutlined, MenuUnfoldOutlined, MenuFoldOutlined,
-  LockOutlined, InfoCircleOutlined, UnorderedListOutlined, GlobalOutlined, BellOutlined, ScheduleOutlined,
-  CopyOutlined, DollarOutlined, SettingOutlined
+  ArrowLeftOutlined, LockOutlined, BellOutlined, ScheduleOutlined,
 } from '@ant-design/icons';
 
-const { Header, Sider, Content } = Layout;
 const { useBreakpoint } = Grid;
 import request from '../../../utils/request';
+import { isTextModelType, localizeFeatureTag, localizeGroupName, resolveContentLang, toDisplayLocale } from '../../../utils/language';
 import { setLobeIconVersions, withLobeIconVersion } from '../../../components/SmartSvgIcon';
-import { fetchActivePlugins, peekActivePlugins } from '../../../utils/activePlugins';
-import { persistUserLanguagePreference, LANG_NAME_MAP } from '../../../utils/language';
-import { useThemeStore } from '../../../store/theme';
 import useSettingsStore from '../../../store/settings';
-import useAuthStore from '../../../store/auth';
-import UserAvatarMenu from '../../../components/UserAvatarMenu';
-import LaiaiBrandMark from '../../../components/LaiaiBrandMark';
-import { SunOutlined, MoonOutlined, FireOutlined } from '@ant-design/icons';
 import { formatApiDateTime, parseApiTimeAsUtc } from '../../../utils/timedisplay';
-import { resolveFreeImageCount } from '../../../utils/billingFreeImages';
+import { tokenPricing } from './tokenPricing';
 import {
+  formatClockMinutes,
   formatRate,
   formatWeekdayRange,
-  invertRemainderFromExt,
   isFreeTimeMultiplier,
-  normalizeWeekdays,
-  resolveTimeMultiplierAt,
-  type TimeMultiplierRule,
 } from '../../../utils/timeMultipliers';
+import ModelApi from './ModelApi';
+import { modelModalities, type Modality } from './modelModalities';
+import {
+  billingSchedule, billingTimeZone, durationUnitKey, extraImagePrice, falReferenceRates, getEffectiveMarketplaceDiscount, kling4Rates, klingMultipliers,
+  modelGroupRatio, requestUnitKey, tableRates, usesPricingTiers, videoSecondPrices,
+  type MarketplaceDiscount, type PublicGroupPricing,
+} from './modelPricing';
+import { FormatIcon, formats, ModelFormats, parseFormat } from './ModelFormats';
+import { ModelSpotlight } from './ModelSpotlight';
+import { filterDetailGroup, marketplaceNumber, peersFor, selectRoutes, showcase, type Selection } from './catalogue';
+import { modelRateNumber } from '../../../utils/modelRateNumber';
 import TrendingPage from './TrendingPage';
+import { descriptionFor } from './modelDescriptions';
+import { modelLinkParams, modelLogsHref, resolveModelLink } from './modelLinks';
 import { copyToClipboard } from '../../../utils/clipboard';
 
-interface Announcement {
-  id: number;
-  title: string;
-  content: string;
-  is_pinned: number;
-  sort_order?: number;
-  created_at: string;
-  updated_at?: string;
-  display_time_mode?: string;
-}
-
-interface MarketplaceModel {
+interface MarketplaceModel extends MarketplaceDiscount, PublicGroupPricing {
   id: number | string;
   mid: string;
   name: string;
@@ -80,24 +73,17 @@ interface MarketplaceModel {
   description: string;
   description_en?: string;
   model_description?: string;
-  global_discount?: number;
-  global_discount_enabled?: number | boolean;
-  base_global_discount?: number;
-  base_site_discount?: number;
-  site_discount?: number;
-  site_discount_enabled?: number | boolean;
-  discount_schedule?: string;
-  resolution_discounts?: Record<string, number>;
   billing: any;
   /** 未挂计费模板或模板已停用/删除：调用会被拒绝，展示计费失效 */
   billing_invalid?: boolean;
   created_at: string;
-  groups?: string[];
   has_ha?: boolean;
   ha_sub_count?: number;
   variant_count?: number;
   variants?: MarketplaceModel[];
   feature_attributes?: string | string[];
+  feature_keys?: string[];
+  context_length?: number;
 }
 
 interface MarketplaceGroup {
@@ -120,11 +106,14 @@ interface FilterItem {
   provider_type?: string;
 }
 
-const MP_GRID_COL_MIN = 340;
-const MP_GRID_GAP = 12;
-const MP_GRID_MAX_COLS = 5;
-const MP_GRID_MAX_WIDTH = MP_GRID_MAX_COLS * 420 + (MP_GRID_MAX_COLS - 1) * MP_GRID_GAP;
-const MP_GRID_TEMPLATE_COLUMNS = `repeat(auto-fill, minmax(max(${MP_GRID_COL_MIN}px, calc((100% - ${(MP_GRID_MAX_COLS - 1) * MP_GRID_GAP}px) / ${MP_GRID_MAX_COLS})), 1fr))`;
+// Family names such as Qwen remain model searches, even when an older
+// provider_type still uses the original family name.
+function matchesProviderQuery(provider: FilterItem, query: string) {
+  if (isAlibaba(provider.name)) return isAlibaba(query, false);
+  const keyword = query.trim().toLowerCase();
+  return [provider.name, provider.name_en, provider.provider_type].some(name => name?.toLowerCase() === keyword);
+}
+
 const MARKETPLACE_BATCH = 30;
 
 type MarketplaceQueryPatch = {
@@ -132,70 +121,15 @@ type MarketplaceQueryPatch = {
   type?: number | string | null;
   provider?: number | string | null;
   group?: string | null;
-  discount?: 'special' | 'resolution' | null;
+  discount?: 'special' | null;
   q?: string | null;
   closeModel?: boolean;
+  input?: Modality | null;
+  output?: Modality | null;
 };
 
 function marketplaceVariants(model: MarketplaceModel): MarketplaceModel[] {
   return model.variants && model.variants.length > 0 ? model.variants : [model];
-}
-
-function marketplaceModelMatchesFilters(
-  model: MarketplaceModel,
-  typeId: number | string | null,
-  providerId: number | string | null,
-  groupName: string | null = null,
-): boolean {
-  return marketplaceVariants(model).some(
-    (v) =>
-      (typeId === null || String(v.type_id) === String(typeId)) &&
-      (providerId === null || String(v.provider_id) === String(providerId)) &&
-      (!groupName || groupName === 'all' || (Array.isArray(v.groups) && v.groups.includes(groupName))),
-  );
-}
-
-function getEffectiveMarketplaceDiscount(m?: MarketplaceModel | null): number | null {
-  if (!m) return null;
-  const hasGlobal = (Number(m.global_discount_enabled) === 1 || m.global_discount_enabled === true) && m.global_discount !== undefined && m.global_discount !== null;
-  const hasSite = (Number(m.site_discount_enabled) === 1 || m.site_discount_enabled === true) && m.site_discount !== undefined && m.site_discount !== null;
-  const g = hasGlobal ? Number(m.global_discount) : null;
-  const s = hasSite ? Number(m.site_discount) : null;
-  const floor = s !== null && Number.isFinite(s) && s >= 0 ? s : null;
-  if (g !== null && Number.isFinite(g) && g >= 0) {
-    const eff = floor !== null ? Math.max(g, floor) : g;
-    return Math.abs(eff - 1) > 1e-6 ? eff : null;
-  }
-  if (floor !== null && floor > 1 + 1e-6) {
-    return floor;
-  }
-  return null;
-}
-
-function collectModelDiscountRates(m?: MarketplaceModel | null): { rates: number[]; hasResolutionDiscount: boolean } {
-  if (!m) return { rates: [], hasResolutionDiscount: false };
-  const rates: number[] = [];
-  let hasResolutionDiscount = false;
-  for (const v of marketplaceVariants(m)) {
-    const eff = getEffectiveMarketplaceDiscount(v);
-    if (eff !== null) rates.push(eff);
-    const hasGlobal = Number(v.global_discount_enabled) === 1 || v.global_discount_enabled === true;
-    const hasSite = Number(v.site_discount_enabled) === 1 || v.site_discount_enabled === true;
-    const siteFloor = hasSite && v.site_discount != null && Number.isFinite(Number(v.site_discount)) && Number(v.site_discount) >= 0
-      ? Number(v.site_discount)
-      : null;
-    if (hasGlobal && v.resolution_discounts && typeof v.resolution_discounts === 'object') {
-      const entries = Object.values(v.resolution_discounts);
-      if (entries.length > 0) hasResolutionDiscount = true;
-      for (const rawRate of entries) {
-        const r = Number(rawRate);
-        if (!Number.isFinite(r) || r < 0) continue;
-        const clamped = siteFloor !== null ? Math.max(r, siteFloor) : r;
-        if (Math.abs(clamped - 1) > 1e-6) rates.push(clamped);
-      }
-    }
-  }
-  return { rates, hasResolutionDiscount };
 }
 
 function firstQueryToken(raw: string | null): string {
@@ -206,9 +140,8 @@ function firstQueryToken(raw: string | null): string {
 type MarketplaceLang = 'zh' | 'zh-TW' | 'en' | 'ja' | 'ko' | 'vi' | 'th' | 'ms' | 'fr' | 'de' | 'es' | 'pt' | 'ru' | 'ar';
 
 function marketplaceLang(language?: string): MarketplaceLang {
-  const lang = (language || 'zh').toLowerCase();
-  if (lang.startsWith('zh-tw') || lang.startsWith('zh-hk') || lang.startsWith('zh-mo') || lang.includes('hant')) return 'zh-TW';
-  if (lang.startsWith('zh')) return 'zh';
+  const lang = resolveContentLang(language);
+  if (lang === 'zh' || lang === 'zh-TW') return lang;
   if (lang.startsWith('ja')) return 'ja';
   if (lang.startsWith('ko')) return 'ko';
   if (lang.startsWith('vi')) return 'vi';
@@ -261,51 +194,6 @@ function marketplaceWeekdayLabels(lang: string): string[] {
   return WEEKDAY_LABELS[marketplaceLang(lang)];
 }
 
-function marketplaceMultiplierMeta(tm: any, invert: boolean, lang: string, remainder?: number) {
-  const labels = marketplaceWeekdayLabels(lang);
-  const allLabel = ALL_DAY_LABEL[marketplaceLang(lang)];
-  const daysText = formatWeekdayRange(tm.days, labels, allLabel);
-  const ratio = Number(tm.multiplier);
-  const allDay = !!tm.all_day;
-  const remOk = remainder != null && Number.isFinite(remainder) && remainder >= 0;
-  const selected = (!allDay && invert && !remOk) ? 1 : ratio;
-  const rest = !allDay && invert
-    ? (remOk ? remainder as number : (ratio > 0 ? 1 / ratio : 1))
-    : 1;
-  return { daysText, selected, rest, invert: !allDay && invert, allDay, rawMultiplier: ratio };
-}
-
-function parseClockMin(v: unknown): number | null {
-  if (v == null || v === '') return null;
-  const m = /^(\d{1,2}):(\d{2})/.exec(String(v).trim());
-  if (!m) return null;
-  return Number(m[1]) * 60 + Number(m[2]);
-}
-
-function findActiveTimeRuleIndex(items: TimeMultiplierRule[], weekday: number, minutes: number): number {
-  const prevDay = weekday === 1 ? 7 : weekday - 1;
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    if (!item || item.all_day) continue;
-    const start = parseClockMin(item.start);
-    const end = parseClockMin(item.end);
-    if (start == null || end == null || start === end) continue;
-    const days = normalizeWeekdays(item.days);
-    if (start > end) {
-      if (minutes >= start && days.includes(weekday)) return i;
-      if (minutes < end && days.includes(prevDay)) return i;
-    } else if (minutes >= start && minutes < end && days.includes(weekday)) {
-      return i;
-    }
-  }
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    if (!item || !item.all_day) continue;
-    if (normalizeWeekdays(item.days).includes(weekday)) return i;
-  }
-  return -1;
-}
-
 function getSiteClockParts(tz: string): { weekday: number; minutes: number } {
   const mapWeekday = (shortDay: string): number => {
     const k = shortDay.slice(0, 3).toLowerCase();
@@ -343,67 +231,48 @@ function getSiteClockParts(tz: string): { weekday: number; minutes: number } {
   }
 }
 
-type ParsedMarketplaceDiscountSlot = {
-  all_day: boolean;
-  start: string;
-  end: string;
-  days: number[];
-  daysText: string;
-  global_discount: number;
-  site_discount: number;
-};
-
-function parseVariantDiscountSchedule(variant: any, lang: string): {
-  enabled: boolean;
-  slots: ParsedMarketplaceDiscountSlot[];
-  baseGlobalDiscount: number;
-  hasUnplannedPeriod: boolean;
-} {
-  const globalEnabled = Number(variant?.global_discount_enabled) === 1 || variant?.global_discount_enabled === true;
-  const rawBase = variant?.base_global_discount != null
-    ? Number(variant.base_global_discount)
-    : (variant?.global_discount != null ? Number(variant.global_discount) : 1);
-  const baseGlobalDiscount = Number.isFinite(rawBase) && rawBase >= 0 ? rawBase : 1;
-  if (!globalEnabled || !variant?.discount_schedule) {
-    return { enabled: false, slots: [], baseGlobalDiscount, hasUnplannedPeriod: false };
-  }
-  const parsed = safeParseJson(variant.discount_schedule, null);
-  if (!parsed || !parsed.enabled || !Array.isArray(parsed.slots)) {
-    return { enabled: false, slots: [], baseGlobalDiscount, hasUnplannedPeriod: false };
-  }
+function BillingSchedule({ ext, brief }: { ext: Record<string, unknown>; brief?: boolean }) {
+  const { t, i18n } = useTranslation('model_marketplace');
+  const periods = useMemo(() => billingSchedule(ext), [ext]);
+  const [minute, setMinute] = useState(() => Math.floor(Date.now() / 60000));
+  useEffect(() => {
+    const refresh = () => setMinute(Math.floor(Date.now() / 60000));
+    const timer = window.setTimeout(refresh, 60000 - Date.now() % 60000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [minute]);
+  if (!periods.length) return null;
+  const { weekday, minutes } = getSiteClockParts(billingTimeZone(true));
+  const lang = i18n.language;
   const labels = marketplaceWeekdayLabels(lang);
-  const allLabel = ALL_DAY_LABEL[marketplaceLang(lang)];
-  const slots: ParsedMarketplaceDiscountSlot[] = parsed.slots
-    .map((s: any) => {
-      const days = normalizeWeekdays(s?.days);
-      return {
-        all_day: !!s?.all_day,
-        start: String(s?.start || '').trim(),
-        end: String(s?.end || '').trim(),
-        days,
-        daysText: formatWeekdayRange(days, labels, allLabel),
-        global_discount: Number.isFinite(Number(s?.global_discount)) && Number(s?.global_discount) >= 0
-          ? Number(s.global_discount)
-          : baseGlobalDiscount,
-        site_discount: Number.isFinite(Number(s?.site_discount)) && Number(s?.site_discount) >= 0
-          ? Number(s.site_discount)
-          : 1,
-      };
-    })
-    .filter((s: ParsedMarketplaceDiscountSlot) => s.all_day || (s.start && s.end));
-  if (slots.length === 0) {
-    return { enabled: false, slots: [], baseGlobalDiscount, hasUnplannedPeriod: false };
-  }
-  const coveredAllDayDays = new Set<number>();
-  slots.forEach((s) => {
-    if (s.all_day) s.days.forEach((d) => coveredAllDayDays.add(d));
-  });
-  return {
-    enabled: true,
-    slots,
-    baseGlobalDiscount,
-    hasUnplannedPeriod: coveredAllDayDays.size < 7,
-  };
+  const everyday = ALL_DAY_LABEL[marketplaceLang(lang)];
+  return (
+    <div className="mp-schedule" data-brief={!!brief}>
+      <div className="mp-schedule-title">
+        <Clock size={13} aria-hidden />
+        <strong>{t('time_multiplier_schedule')}</strong>
+        <span>{t('time_multiplier_formula')}</span>
+      </div>
+      {periods.map(({ startMin, endMin, days, rate }, index) => {
+        const active = days.includes(weekday) && startMin <= minutes && minutes < endMin;
+        return (
+          <div className="mp-slot-row" key={index} aria-current={active || undefined}>
+            <span>{startMin === 0 && endMin === 1440
+              ? t('all_day') : formatClockMinutes(startMin) + ' – ' + formatClockMinutes(endMin)}</span>
+            <span>{formatWeekdayRange(days, labels, everyday)}</span>
+            {active && <span>{t('current_active_slot')}</span>}
+            <strong>{isFreeTimeMultiplier(rate) ? t('free') : formatRate(rate) + '×'}</strong>
+          </div>
+        );
+      })}
+      <div className="mp-schedule-time">
+        <Info size={12} aria-hidden />{t('live_timezone_current_time')} {formatClockMinutes(minutes)} UTC+8
+      </div>
+    </div>
+  );
 }
 
 function resolveFilterId(
@@ -427,14 +296,12 @@ function resolveFilterId(
   return null;
 }
 
-import { Image as ImageIcon, Video, AudioLines, MessageSquare, Cuboid, ListOrdered, Code, LayoutGrid, Sparkles, Clock, Info, Store } from 'lucide-react';
-
 // 类型图标映射
-const getTypeIcon = (typeName: string) => {
+const getTypeIcon = (typeName = '') => {
   const style = { width: '1em', height: '1em' };
   const normalized = typeName.toLowerCase();
   if (typeName.includes('封装') || normalized.includes('encapsulation')) return <Sparkles style={style} />;
-  if (typeName.includes('聊天') || typeName.includes('对话') || normalized.includes('chat') || normalized.includes('llm')) return <MessageSquare style={style} />;
+  if (isTextModelType(typeName)) return <Type style={style} />;
   if (typeName.includes('图片') || typeName.includes('图像') || normalized.includes('image')) return <ImageIcon style={style} />;
   if (typeName.includes('视频') || normalized.includes('video')) return <Video style={style} />;
   if (typeName.includes('音频') || typeName.includes('语音') || normalized.includes('audio') || normalized.includes('speech')) return <AudioLines style={style} />;
@@ -457,8 +324,6 @@ const CLASSIFICATION_NAMES: Record<Exclude<MarketplaceLang, 'zh'>, Record<string
     视频: 'Video',
     图片: 'Image',
     图像: 'Image',
-    聊天: 'Chat',
-    对话: 'Chat',
     音频: 'Audio',
     语音: 'Speech',
     代码: 'Code',
@@ -471,6 +336,7 @@ const CLASSIFICATION_NAMES: Record<Exclude<MarketplaceLang, 'zh'>, Record<string
     字节: 'ByteDance',
     谷歌: 'Google',
     阿里云: 'Alibaba Cloud',
+    阿里巴巴: 'Alibaba',
     阿里: 'Alibaba',
     通义千问: 'Qwen',
     通义: 'Qwen',
@@ -541,8 +407,6 @@ const CLASSIFICATION_NAMES: Record<Exclude<MarketplaceLang, 'zh'>, Record<string
     视频: '影片',
     图片: '圖片',
     图像: '圖像',
-    聊天: '對話',
-    对话: '對話',
     音频: '音訊',
     语音: '語音',
     代码: '程式碼',
@@ -555,7 +419,7 @@ const CLASSIFICATION_NAMES: Record<Exclude<MarketplaceLang, 'zh'>, Record<string
     字节: '字節跳動',
     谷歌: 'Google',
     阿里云: '阿里雲',
-    阿里: '阿里雲',
+    阿里: '阿里巴巴',
     通义千问: '通義千問',
     通义: '通義',
     腾讯云: '騰訊雲',
@@ -625,8 +489,6 @@ const CLASSIFICATION_NAMES: Record<Exclude<MarketplaceLang, 'zh'>, Record<string
     视频: '動画',
     图片: '画像',
     图像: '画像',
-    聊天: 'チャット',
-    对话: 'チャット',
     音频: '音声',
     语音: '音声',
     代码: 'コード',
@@ -708,8 +570,6 @@ const CLASSIFICATION_NAMES: Record<Exclude<MarketplaceLang, 'zh'>, Record<string
     视频: '영상',
     图片: '이미지',
     图像: '이미지',
-    聊天: '채팅',
-    对话: '채팅',
     音频: '오디오',
     语音: '음성',
     代码: '코드',
@@ -791,8 +651,6 @@ const CLASSIFICATION_NAMES: Record<Exclude<MarketplaceLang, 'zh'>, Record<string
     视频: 'Video',
     图片: 'Hình ảnh',
     图像: 'Hình ảnh',
-    聊天: 'Trò chuyện',
-    对话: 'Trò chuyện',
     音频: 'Âm thanh',
     语音: 'Giọng nói',
     代码: 'Mã nguồn',
@@ -874,8 +732,6 @@ const CLASSIFICATION_NAMES: Record<Exclude<MarketplaceLang, 'zh'>, Record<string
     视频: 'วิดีโอ',
     图片: 'รูปภาพ',
     图像: 'รูปภาพ',
-    聊天: 'แชท',
-    对话: 'แชท',
     音频: 'เสียง',
     语音: 'เสียงพูด',
     代码: 'โค้ด',
@@ -957,8 +813,6 @@ const CLASSIFICATION_NAMES: Record<Exclude<MarketplaceLang, 'zh'>, Record<string
     视频: 'Video',
     图片: 'Imej',
     图像: 'Imej',
-    聊天: 'Sembang',
-    对话: 'Sembang',
     音频: 'Audio',
     语音: 'Suara',
     代码: 'Kod',
@@ -1040,8 +894,6 @@ const CLASSIFICATION_NAMES: Record<Exclude<MarketplaceLang, 'zh'>, Record<string
     视频: 'Vidéo',
     图片: 'Image',
     图像: 'Image',
-    聊天: 'Chat',
-    对话: 'Chat',
     音频: 'Audio',
     语音: 'Voix',
     代码: 'Code',
@@ -1123,8 +975,6 @@ const CLASSIFICATION_NAMES: Record<Exclude<MarketplaceLang, 'zh'>, Record<string
     视频: 'Video',
     图片: 'Bild',
     图像: 'Bild',
-    聊天: 'Chat',
-    对话: 'Chat',
     音频: 'Audio',
     语音: 'Sprache',
     代码: 'Code',
@@ -1198,16 +1048,14 @@ const CLASSIFICATION_NAMES: Record<Exclude<MarketplaceLang, 'zh'>, Record<string
     '语音合成': 'Sprachsynthese',
   },
   es: {
-    '视频 [NSFW]': 'Video [NSFW]',
-    '视频［NSFW］': 'Video [NSFW]',
+    '视频 [NSFW]': 'Vídeo [NSFW]',
+    '视频［NSFW］': 'Vídeo [NSFW]',
     '图片 [NSFW]': 'Imagen [NSFW]',
     '图片［NSFW］': 'Imagen [NSFW]',
     封装: 'Encapsulado',
-    视频: 'Video',
+    视频: 'Vídeo',
     图片: 'Imagen',
     图像: 'Imagen',
-    聊天: 'Chat',
-    对话: 'Chat',
     音频: 'Audio',
     语音: 'Voz',
     代码: 'Código',
@@ -1289,8 +1137,6 @@ const CLASSIFICATION_NAMES: Record<Exclude<MarketplaceLang, 'zh'>, Record<string
     视频: 'Vídeo',
     图片: 'Imagem',
     图像: 'Imagem',
-    聊天: 'Chat',
-    对话: 'Chat',
     音频: 'Áudio',
     语音: 'Voz',
     代码: 'Código',
@@ -1372,8 +1218,6 @@ const CLASSIFICATION_NAMES: Record<Exclude<MarketplaceLang, 'zh'>, Record<string
     视频: 'Видео',
     图片: 'Изображения',
     图像: 'Изображения',
-    聊天: 'Чат',
-    对话: 'Чат',
     音频: 'Аудио',
     语音: 'Речь',
     代码: 'Код',
@@ -1455,8 +1299,6 @@ const CLASSIFICATION_NAMES: Record<Exclude<MarketplaceLang, 'zh'>, Record<string
     视频: 'فيديو',
     图片: 'صور',
     图像: 'صور',
-    聊天: 'محادثة',
-    对话: 'محادثة',
     音频: 'صوتيات',
     语音: 'صوت',
     代码: 'برمجة',
@@ -1531,12 +1373,20 @@ const CLASSIFICATION_NAMES: Record<Exclude<MarketplaceLang, 'zh'>, Record<string
   },
 };
 
+// Some catalogues expose only the English name for standard modalities.
+const ENGLISH_MODALITIES = new Map([
+  ['image', '图片'], ['video', '视频'], ['audio', '音频'],
+  ['speech', '语音'], ['embedding', '向量'], ['rerank', '排序'], ['code', '代码'],
+]);
+
 function localizedClassificationName(name: string | undefined, nameEn: string | undefined, language: string | undefined, fallback: string) {
   const lang = marketplaceLang(language);
   const source = (name || '').trim();
   const english = (nameEn || '').trim();
   if (lang === 'zh') return source || english || fallback;
-  const mapped = CLASSIFICATION_NAMES[lang]?.[source] || (english ? CLASSIFICATION_NAMES[lang]?.[english] : undefined);
+  const category = ENGLISH_MODALITIES.get((source || english).toLowerCase());
+  const names = CLASSIFICATION_NAMES[lang];
+  const mapped = names[source] || names[english] || (category && names[category]);
   if (mapped) return mapped;
   if (lang !== 'zh-TW') {
     if (english) return english;
@@ -1547,62 +1397,6 @@ function localizedClassificationName(name: string | undefined, nameEn: string | 
   }
   return source || english || fallback;
 }
-
-// 智能兜底计费规则生成
-const getFallbackBilling = (variant: any) => {
-  if (variant.billing) return variant.billing;
-  const mid = variant.mid || '';
-  const typeName = variant.type_name || '';
-
-  // 1. 火山引擎画质增强与字幕擦除预置模型兜底
-  if (mid.startsWith('vve-') || mid.startsWith('vvs-')) {
-    const isErase = mid.startsWith('vvs-');
-    return {
-      billing_type: 'duration',
-      billing_rule: isErase ? 'per_second' : 'video_quality',
-      fixed_rate: 0,
-      duration_rate: 0,
-      pricing_tiers: '[]',
-      extended_config: '{}',
-      name: isErase ? '火山字幕擦除默认规则' : '火山画质增强默认规则',
-    };
-  }
-
-  // 2. 图像/生图/视频等其它模型按类型智能推断
-  if (typeName.includes('图') || typeName.includes('封装') || typeName.includes('Image') || typeName.includes('image')) {
-    return {
-      billing_type: 'requests',
-      billing_rule: 'per_image',
-      fixed_rate: 0,
-      pricing_tiers: '[]',
-      extended_config: '{}',
-      name: '图片按张计费默认规则',
-    };
-  }
-
-  if (typeName.includes('视频') || typeName.includes('Video') || typeName.includes('video')) {
-    return {
-      billing_type: 'duration',
-      billing_rule: 'video_resolution',
-      fixed_rate: 0,
-      duration_rate: 0,
-      pricing_tiers: '[]',
-      extended_config: '{}',
-      name: '视频按秒计费默认规则',
-    };
-  }
-
-  // 3. 默认兜底为 tokens
-  return {
-    billing_type: 'tokens',
-    billing_rule: 'standard',
-    prompt_rate: 0,
-    completion_rate: 0,
-    pricing_tiers: '[]',
-    extended_config: '{}',
-    name: 'Tokens计费默认规则',
-  };
-};
 
 // 计费类型中文
 const getBillingLabel = (billing: any, tp: any) => {
@@ -1616,160 +1410,26 @@ const getBillingLabel = (billing: any, tp: any) => {
   }
 };
 
-const LOBE_DEFAULT_ICON = '/assets/icons/lobe/default-model.svg';
-
-const KNOWN_BRAND_LOGO_MAP: Record<string, string> = {
-  // 中文厂商与品牌
-  火山引擎: 'volcengine',
-  字节跳动: 'bytedance',
-  字节: 'bytedance',
-  谷歌: 'google',
-  阿里云: 'alibaba',
-  阿里: 'alibaba',
-  通义千问: 'qwen',
-  通义: 'qwen',
-  腾讯云: 'tencent',
-  腾讯: 'tencent',
-  '可灵 ai': 'kling',
-  可灵: 'kling',
-  快手: 'kling',
-  智谱: 'zhipu',
-  智谱ai: 'zhipu',
-  百川: 'baichuan',
-  百川智能: 'baichuan',
-  百度: 'baidu',
-  文心一言: 'baidu',
-  文心: 'baidu',
-  月之暗面: 'kimi',
-  阶跃星辰: 'stepfun',
-  零一万物: 'yi',
-  商汤: 'sensenova',
-  日日新: 'sensenova',
-  深度求索: 'deepseek',
-  海螺: 'minimax',
-  海螺ai: 'minimax',
-  // 常见英文与别名（含空格与连字符变体）
-  volcengine: 'volcengine',
-  bytedance: 'bytedance',
-  byteplus: 'byteplus',
-  alibaba: 'alibaba',
-  alibabacloud: 'alibabacloud',
-  'alibaba cloud': 'alibaba',
-  tencent: 'tencent',
-  'tencent cloud': 'tencent',
-  google: 'google',
-  'google cloud': 'google',
-  kling: 'kling',
-  'kling ai': 'kling',
-  zhipu: 'zhipu',
-  'zhipu ai': 'zhipu',
-  chatglm: 'chatglm',
-  glm: 'glm',
-  baichuan: 'baichuan',
-  baidu: 'baidu',
-  stepfun: 'stepfun',
-  sensenova: 'sensenova',
-  deepseek: 'deepseek',
-  minimax: 'minimax',
-  openai: 'openai',
-  anthropic: 'anthropic',
-  claude: 'claude',
-  meta: 'meta',
-  mistral: 'mistral',
-  cohere: 'cohere',
-  stability: 'stability',
-  midjourney: 'midjourney',
-  runway: 'runway',
-  suno: 'suno',
-  udio: 'udio',
-};
-
-let iconVersions: Record<string, string> = {};
-
-const withIconVersion = (src: string) => {
-  if (!src.startsWith('/assets/icons/')) return src;
-  const file = src.split('/').pop() || '';
-  const name = file.replace(/\.svg(?:\?.*)?$/i, '');
-  const version = iconVersions[name];
-  if (version && !src.includes('v=')) {
-    return `${src}${src.includes('?') ? '&' : '?'}v=${encodeURIComponent(version)}`;
-  }
-  return withLobeIconVersion(src);
-};
-
-const resolveDirectLobeIcon = (candidate?: string | null): string | null => {
-  const raw = (candidate || '').trim();
-  if (!raw) return null;
-  if (
-    raw.startsWith('http://') ||
-    raw.startsWith('https://') ||
-    raw.startsWith('/') ||
-    raw.startsWith('data:')
-  ) {
-    return withIconVersion(raw);
-  }
-  const cleaned = raw.replace(/\.svg$/i, '').trim();
-  if (/^[a-z0-9_-]+$/i.test(cleaned)) {
-    const slug = iconVersions[cleaned] ? cleaned : cleaned.toLowerCase();
-    return withIconVersion(`/assets/icons/lobe/${slug}.svg`);
-  }
-  return null;
-};
-
-const lobeIconSrc = (
-  logo?: string | null,
-  providerLogo?: string | null,
-  _isLight: boolean = true,
-  fallbackName?: string | null
-) => {
-  const direct = resolveDirectLobeIcon(logo) || resolveDirectLobeIcon(providerLogo);
-  if (direct) return direct;
-
-  const rawCandidate = (logo || providerLogo || fallbackName || '').trim();
-  if (!rawCandidate) return LOBE_DEFAULT_ICON;
-
-  // 完整 URL、Data URI 或站内绝对路径直接返回。图标文件与站点图标库预览同一份，不另换资源。
-  if (
-    rawCandidate.startsWith('http://') ||
-    rawCandidate.startsWith('https://') ||
-    rawCandidate.startsWith('/') ||
-    rawCandidate.startsWith('data:')
-  ) {
-    return withIconVersion(rawCandidate);
-  }
-
-  // 常见品牌中英文别名智能映射
-  const cleaned = rawCandidate.replace(/\.svg$/i, '').trim().toLowerCase();
-  const matchedLogo = KNOWN_BRAND_LOGO_MAP[cleaned]
-    || KNOWN_BRAND_LOGO_MAP[rawCandidate.trim()]
-    || Object.keys(KNOWN_BRAND_LOGO_MAP).find(k => {
-      if (k.length < 2) return false;
-      if (/^[a-z0-9_-]+$/i.test(k)) {
-        const idx = cleaned.indexOf(k);
-        if (idx === -1) return false;
-        const before = idx === 0 ? '' : cleaned[idx - 1];
-        if (before && /[a-z]/i.test(before)) return false;
-        return true;
-      }
-      return cleaned.includes(k);
-    });
-  const name = matchedLogo ? (KNOWN_BRAND_LOGO_MAP[matchedLogo] || matchedLogo) : cleaned.replace(/\s+/g, '');
-  return withIconVersion(`/assets/icons/lobe/${name}.svg`);
-};
+const lobeIconSrc = (logo?: string | null, providerLogo?: string | null, hint?: string | null) =>
+  catalogIconSource(logo, providerLogo, hint, withLobeIconVersion);
 
 /** 图标加载失败时降级到默认图；保持默认图标显示 */
 const handleLobeIconError = (e: React.SyntheticEvent<HTMLImageElement>) => {
   const img = e.currentTarget;
   img.onerror = null;
   img.style.filter = 'none';
-  if (!img.src.endsWith(LOBE_DEFAULT_ICON)) {
-    img.src = LOBE_DEFAULT_ICON;
+  if (!img.src.endsWith(defaultIcon)) {
+    img.src = defaultIcon;
   }
 };
 
+function MarketplaceIcon({ src, size }: { src: string; size: number }) {
+  return monochromeMark(src, size) ?? <img src={src} alt="" onError={handleLobeIconError} />;
+}
+
 /** 所有变体显式返回空绑定渠道时视为暂不可用（未下发 ha_subchannels 字段的目录模型不误报） */
 const isModelUnavailable = (model: any) =>
-  (model?.variants || [model]).every(
+  marketplaceVariants(model).every(
     (v: any) => Array.isArray(v?.ha_subchannels) && v.ha_subchannels.length === 0
   );
 
@@ -1795,79 +1455,166 @@ const isNewModel = (model: { created_at?: string; variants?: { created_at?: stri
   });
 };
 
-/** 与站点图标库预览一致，不按主题反色。 */
-const getLogoFilter = (_logoName?: string, _isLight = true, _resolvedSrc?: string) => 'none';
-
-interface CopyModelIdButtonProps {
-  modelId: string;
-  isLight: boolean;
-  c: any;
-}
-
-const CopyModelIdButton: React.FC<CopyModelIdButtonProps> = ({ modelId, isLight, c }) => {
+const CopyModelIdButton = ({ modelId }: { modelId: string }) => {
+  const { t } = useTranslation();
   const { t: tp } = useTranslation('model_marketplace');
   const [copied, setCopied] = useState(false);
 
-  const handleCopy = async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    const ok = await copyToClipboard(modelId);
-    if (ok) {
-      setCopied(true);
-      setTimeout(() => {
-        setCopied(false);
-      }, 1500);
-    }
-  };
+  useEffect(() => {
+    if (!copied) return;
+    const reset = window.setTimeout(() => setCopied(false), 1500);
+    return () => window.clearTimeout(reset);
+  }, [copied]);
 
   return (
-    <Tooltip title={copied ? tp('copied') : tp('copy_model_id')}>
-      <Button
-        type="text"
-        size="small"
-        icon={<CopyOutlined style={{ fontSize: 11 }} />}
-        onClick={handleCopy}
-        style={{
-          color: c.text3,
-          padding: 0,
-          width: 18,
-          height: 18,
-          minWidth: 18,
-          display: 'inline-flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          borderRadius: 4
+    <Tooltip title={copied ? tp('copied') : tp('copy_model_id') + ' · ' + modelId}>
+      <button
+        className="mp-copy"
+        type="button"
+        aria-label={copied ? tp('copied') : tp('copy_model_id') + ' · ' + modelId}
+        onClick={async (event) => {
+          event.stopPropagation();
+          if (await copyToClipboard(modelId)) setCopied(true);
+          else message.error(t('tokens.copy_failed'));
         }}
-      />
+      >
+        {copied ? <Check size={15} /> : <Copy size={14} />}
+      </button>
     </Tooltip>
   );
 };
+
+function featureLabels(raw: MarketplaceModel['feature_attributes']): string[] {
+  if (!raw) return [];
+  let values: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      values = JSON.parse(raw);
+    } catch {
+      values = raw.split(',');
+    }
+  }
+  return Array.isArray(values)
+    ? values.filter((value): value is string => typeof value === 'string').map(value => value.trim()).filter(Boolean)
+    : [];
+}
+
+function ModelSummary({ model, groups, price, displayName, description, switcher }: {
+  model: MarketplaceModel;
+  groups: string[];
+  price: React.ReactNode;
+  displayName: (name?: string, english?: string, fallback?: string) => string;
+  description: string;
+  switcher: React.ReactNode;
+}) {
+  const { t: tp, i18n } = useTranslation('model_marketplace');
+  const { t } = useTranslation();
+  const route = marketplaceVariants(model)[0];
+  const title = route.name || model.name || model.original_id || route.model_id;
+  const type = displayName(route.type_name, route.type_name_en, '');
+  const provider = displayName(route.provider_name, route.provider_name_en, '');
+  const attributes = featureLabels(route.feature_attributes)
+    .map(value => localizeFeatureTag(value, (key, raw) => t(key, displayName(raw, undefined, raw))));
+  return (
+    <div className="mp-model-info">
+      <div>
+        <div className="mp-detail-providers">
+          {provider && <span>{provider}</span>}
+          {type && <span>{getTypeIcon(route.type_name)}{type}</span>}
+          {isModelUnavailable(route) && <span className="mp-offline">{tp('unavailable')}</span>}
+        </div>
+        <div className="mp-detail-title">
+          <MarketplaceIcon src={lobeIconSrc(route.logo || model.logo, route.provider_logo, modelBrand(route))} size={44} />
+          <h1>{title}</h1>
+        </div>
+        <div className="mp-model-id">
+          <code>{route.model_id}</code>
+          {route.model_id && <CopyModelIdButton key={route.model_id} modelId={route.model_id} />}
+          {switcher}
+        </div>
+        {description && <p>{description}</p>}
+        <ModelFormats {...modelModalities(route)} expanded />
+      </div>
+      <div className="mp-detail-overview">
+        {price && <div className="mp-headline-price">{price}</div>}
+        <dl className="mp-specs">
+          {route.billing && !route.billing_invalid && <div>
+            <dt>{tp('billing_type_col')}</dt><dd>{getBillingLabel(route.billing, tp)}</dd>
+          </div>}
+          {route.context_length != null && route.context_length > 0 && <div>
+            <dt>{tp('context_window')}</dt>
+            <dd>{route.context_length.toLocaleString(toDisplayLocale(i18n.language))}</dd>
+          </div>}
+          {!!attributes.length && <div>
+            <dt>{tp('capability_attributes')}</dt><dd>{attributes.join(' · ')}</dd>
+          </div>}
+          {!!groups.length && <div>
+            <dt>{tp('routes')}</dt><dd>{groups.join(' · ')}</dd>
+          </div>}
+          {route.created_at && <div>
+            <dt>{tp('listed_on')}</dt><dd>{formatApiDateTime(route.created_at, 'YYYY-MM-DD')}</dd>
+          </div>}
+        </dl>
+      </div>
+    </div>
+  );
+}
+
+// Keep long provider lists to a single scrollable line until explicitly expanded.
+function MarketplaceFacet({ label, selected, children }: {
+  label: string;
+  selected: string | number | null;
+  children: React.ReactNode;
+}) {
+  const id = React.useId();
+  const row = useRef<HTMLDivElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [overflow, setOverflow] = useState(false);
+  useLayoutEffect(() => {
+    const list = row.current;
+    if (!list || expanded) return;
+    const measure = () => {
+      setOverflow(list.scrollWidth > list.clientWidth + 1);
+      const active = list.querySelector<HTMLButtonElement>('[aria-pressed="true"]');
+      if (!active) return;
+      if (active.offsetLeft < list.scrollLeft || active.offsetLeft + active.offsetWidth > list.scrollLeft + list.clientWidth) {
+        list.scrollLeft = active.offsetLeft - 8;
+      }
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [selected, expanded, label]);
+
+  return (
+    <div className="mp-facet" role="group" aria-label={label}>
+      <span>{label}</span>
+      <div id={id} className="mp-options" data-expanded={expanded} ref={row}>{children}</div>
+      {(overflow || expanded) && (
+        <button type="button" className="mp-expand" aria-label={label} aria-controls={id}
+          aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          <ChevronDown size={16} aria-hidden />
+        </button>
+      )}
+    </div>
+  );
+}
 
 const MpSkel = ({ width, height, radius = 8, style }: { width: number | string; height: number; radius?: number; style?: React.CSSProperties }) => (
   <div className="mp-skel" style={{ width, height, borderRadius: radius, flexShrink: 0, ...style }} />
 );
 
-const cardRevealDelayMs = (index: number, id: number | string) => {
-  const numId = typeof id === 'number' ? id : parseInt(String(id), 10) || 0;
-  const n = Math.imul(numId | 0, 2654435761) >>> 0;
-  return index * 26 + (n % 16);
-};
-
 const MarketplaceModelsSkeleton = ({ isGrid, isXs }: { isGrid: boolean; isXs: boolean }) => {
   const count = isXs ? 4 : 9;
   return (
-    <div>
+    <div className="mp-skeleton" aria-busy="true">
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 16 }}>
         <MpSkel width={18} height={18} radius={6} />
         <MpSkel width={72} height={16} radius={6} />
         <MpSkel width={40} height={20} radius={10} />
       </div>
-      <div
-        className="mp-grid"
-        style={isGrid
-          ? { display: 'grid', gridTemplateColumns: isXs ? '1fr' : MP_GRID_TEMPLATE_COLUMNS, gap: MP_GRID_GAP }
-          : { display: 'flex', flexDirection: 'column', gap: 12 }
-        }
-      >
+      <div className={isGrid ? 'mp-grid' : 'mp-list'}>
         {Array.from({ length: count }, (_, i) => (
           <div
             key={i}
@@ -1877,7 +1624,6 @@ const MarketplaceModelsSkeleton = ({ isGrid, isXs }: { isGrid: boolean; isXs: bo
               flexDirection: 'column',
               padding: isGrid ? 15 : '16px 20px',
               minHeight: isGrid ? undefined : 88,
-              borderRadius: 5,
               cursor: 'default',
               pointerEvents: 'none',
             }}
@@ -1919,55 +1665,26 @@ const ModelMarketplace: React.FC = () => {
   const { t: _t, i18n } = useTranslation();
   const { t: tp } = useTranslation('model_marketplace');
   const uiLang = marketplaceLang(i18n.language);
+  const locale = toDisplayLocale(uiLang);
+  const formatDecimal = useMemo(() => marketplaceNumber(locale), [locale]);
+  const formatRate = modelRateNumber(locale);
+  const rateUnit = (unit: string) => unit === '/1M' || unit === '/ 1M' ? tp('unit_per_million_tokens') : unit;
   const displayClassName = (
     name?: string,
     nameEn?: string,
     fallback = tp('other_category', 'Other')
-  ) => localizedClassificationName(name, nameEn, i18n.language, fallback);
-  const localizedModelDescription = (model: MarketplaceModel | any) => {
-    if (uiLang !== 'zh' && uiLang !== 'zh-TW') {
-      if (model.description_en) return model.description_en;
-      const sourceDescription = model.description || model.model_description || '';
-      return CJK_PATTERN.test(sourceDescription) ? '' : sourceDescription;
-    }
-    return model.description || model.model_description || '';
-  };
-  const localizedGroupName = (g: MarketplaceGroup) => {
-    const rawDisplay = (g.display_name || '').trim();
-    const rawName = (g.name || '').trim();
-    const isDefaultGroup =
-      g.is_default === true ||
-      rawName.toLowerCase() === 'default' ||
-      rawDisplay === '默认分组' ||
-      rawDisplay === '預設分組';
-    if (isDefaultGroup) {
-      return uiLang === 'zh' ? (rawDisplay || tp('default_group', '默认分组')) : tp('default_group', '默认分组');
-    }
-    if (uiLang !== 'zh' && uiLang !== 'zh-TW') {
-      const enName = (g.display_name_en || '').trim();
-      if (enName) return enName;
-      if (rawDisplay && !CJK_PATTERN.test(rawDisplay)) return rawDisplay;
-      if (rawName && !CJK_PATTERN.test(rawName)) return rawName;
-    }
-    return rawDisplay || rawName;
-  };
-  const { themeMode, toggleTheme } = useThemeStore();
+  ) => isTextModelType(name) || isTextModelType(nameEn)
+    ? _t('models.sys_names.chat')
+    : localizedClassificationName(name, nameEn, i18n.language, fallback);
+  const localizedModelDescription = (model: MarketplaceModel) => descriptionFor(model, uiLang);
+  const localizedGroupName = (group: MarketplaceGroup) =>
+    localizeGroupName(group, uiLang, tp('default_group', '默认分组'));
   const { settings } = useSettingsStore();
-  const enableThemeToggle = settings?.site?.enable_theme_toggle !== false;
-  const enableMultilingual = settings?.site?.enable_multilingual !== false;
   const navigate = useNavigate();
-  const { user, logout } = useAuthStore();
   const [selectedCurrencyCode, setSelectedCurrencyCode] = useState<string>('');
-  const [agreement, setAgreement] = useState<any>(settings?.agreement || null);
-
-  const [announcementsDrawerVisible, setAnnouncementsDrawerVisible] = useState(false);
-  const [announcements, setAnnouncements] = useState<Announcement[]>([]);
-  const [unreadCount, setUnreadCount] = useState(0);
-  const [activePlugins, setActivePlugins] = useState<any[]>(() => peekActivePlugins() ?? []);
-  const [pluginsReady, setPluginsReady] = useState<boolean>(() => peekActivePlugins() !== null);
-  const headerNavReady = true;
-
+  const { announcements, unreadCount, announcementsDrawerVisible, setAnnouncementsDrawerVisible } = usePublicAnnouncements();
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [forbidden, setForbidden] = useState(false);
   const [models, setModels] = useState<MarketplaceModel[]>([]);
   const [groupedModels, setGroupedModels] = useState<MarketplaceModel[]>([]);
@@ -1975,46 +1692,73 @@ const ModelMarketplace: React.FC = () => {
   const [types, setTypes] = useState<FilterItem[]>([]);
   const [groups, setGroups] = useState<MarketplaceGroup[]>([]);
   const [trendingConfig, setTrendingConfig] = useState<any>(null);
+  const [trendingQuery, setTrendingQuery] = useState('');
   const [sortBy, setSortBy] = useState<'popular' | 'name' | 'newest'>('popular');
   const [searchParams, setSearchParams] = useSearchParams();
-  const [selectedModel, _setSelectedModel] = useState<MarketplaceModel | null>(null);
+  const modelParam = searchParams.get('model');
+  const detail = useMemo(
+    () => resolveModelLink(modelParam, groupedModels, models),
+    [modelParam, groupedModels, models],
+  );
+  const groupParam = searchParams.get('group');
+  const selectedModel = useMemo(() => filterDetailGroup(detail?.model, groupParam), [detail, groupParam]);
+  const selectedVariantId = detail?.selectedVariantId;
+  const selectedRoute = selectedModel && marketplaceVariants(selectedModel)[0];
+  const [expandedPrice, setExpandedPrice] = useState<string | null>(null);
+  const [spotlight, setSpotlight] = useState(0);
+  const [switching, setSwitching] = useState(false);
+  const panel = searchParams.get('panel');
+  const showApi = panel === 'api' || (!panel && selectedModel && marketplaceVariants(selectedModel).length === 1);
   const [visibleCount, setVisibleCount] = useState(MARKETPLACE_BATCH);
-  const modelsScrollRef = useRef<HTMLElement>(null);
+  const [mobileFilters, setMobileFilters] = useState(false);
+  const listScrollY = useRef(0);
+  const listTrigger = useRef('');
   const loadMoreRef = useRef<HTMLDivElement>(null);
 
   const typeParam = searchParams.get('type') || searchParams.get('category') || searchParams.get('type_id');
   const providerParam = searchParams.get('provider') || searchParams.get('providers') || searchParams.get('provider_id');
-  const groupParam = searchParams.get('group');
   const discountParam = searchParams.get('discount');
   const qParam = searchParams.get('q') || searchParams.get('keyword');
   const tabParam = searchParams.get('tab') || searchParams.get('view');
-  const selectedType = resolveFilterId(typeParam, types);
+  const selectedType = resolveFilterId(typeParam, types, (type, token) =>
+    isTextModelType(token) && (isTextModelType(type.name) || isTextModelType(type.name_en)),
+  );
   const selectedProvider = resolveFilterId(providerParam, providers, (item, token) =>
-    item.provider_type?.toLowerCase() === token,
+    item.provider_type?.toLowerCase() === token || item.name_en?.toLowerCase() === token ||
+      (isAlibaba(item.name) && isAlibaba(token)),
   );
   const selectedGroup = groupParam && groupParam.trim() ? groupParam.trim() : 'all';
-  const discountFilter: 'special' | 'resolution' | null =
-    discountParam === 'special' || discountParam === 'resolution' ? discountParam : null;
+  const discountFilter = discountParam === 'special' ? 'special' : null;
+  const input = parseFormat(searchParams.get('input'));
+  const output = parseFormat(searchParams.get('output'));
+  const selection = useMemo<Selection>(() => ({
+    type: selectedType, provider: selectedProvider, group: selectedGroup, input, output,
+  }), [selectedType, selectedProvider, selectedGroup, input, output]);
   const searchKeyword = qParam ?? '';
-  const activeView: 'trending' | 'models' =
-    tabParam === 'trending'
-      ? 'trending'
-      : tabParam === 'models' || typeParam || providerParam || groupParam || discountParam || qParam
-        ? 'models'
-        : trendingConfig?.enabled !== false
-          ? 'trending'
-          : 'models';
+  // 带筛选的旧链接一律展示目录，避免推荐页对全部模型套用不可见的分组倍率。
+  const hasCatalogParams = Boolean(input || output || typeParam || providerParam || groupParam || discountParam || qParam);
+  const activeView = !hasCatalogParams && tabParam !== 'models' && trendingConfig?.enabled === true
+    ? 'trending'
+    : 'models';
 
   const activeGroupObj = useMemo(
     () => (selectedGroup !== 'all' ? groups.find((g) => g.name === selectedGroup) : undefined),
     [groups, selectedGroup],
   );
-  const activeGroupRatio = activeGroupObj && Number(activeGroupObj.ratio_num) > 0 ? Number(activeGroupObj.ratio_num) : 1;
+  const groupApplies = activeGroupObj && (!selectedRoute || selectedRoute.groups?.includes(activeGroupObj.name));
+  const activeGroupRatio = groupApplies && Number(activeGroupObj.ratio_num) > 0 ? Number(activeGroupObj.ratio_num) : 1;
+
+  const choices = useMemo(() => modelChoices(groupedModels.length ? groupedModels : models, groupApplies ? selectedGroup : undefined),
+    [groupedModels, models, groupApplies, selectedGroup]);
+  const related = useMemo(() => selectedModel && !showApi
+    ? peersFor(choices, marketplaceVariants(selectedModel), item => item.billing && !item.billing_invalid && !isModelUnavailable(item))
+    : [], [choices, selectedModel, showApi]);
+  useEffect(() => { setSwitching(false); }, [modelParam]);
 
   const patchMarketplaceParams = (patch: MarketplaceQueryPatch) => {
     const next = new URLSearchParams(searchParams);
-    if (patch.tab) {
-      next.set('tab', patch.tab);
+    if (patch.tab || activeView === 'models') {
+      next.set('tab', patch.tab ?? 'models');
       next.delete('view');
     }
     if (patch.type !== undefined) {
@@ -2042,41 +1786,51 @@ const ModelMarketplace: React.FC = () => {
       if (patch.q) next.set('q', patch.q);
       else next.delete('q');
     }
+    for (const key of ['input', 'output'] as const) {
+      const value = patch[key];
+      if (value === null) next.delete(key);
+      else if (value) next.set(key, value);
+    }
     if (patch.closeModel) {
       next.delete('model');
-      _setSelectedModel(null);
+      next.delete('panel');
     }
+    setSearchParams(next, { replace: patch.q !== undefined && !patch.closeModel });
+  };
+
+  const setSelectedModel = (model: MarketplaceModel | null, panel?: 'api' | 'pricing') => {
+    if (model && !selectedModel) {
+      listScrollY.current = window.scrollY;
+      listTrigger.current = document.activeElement?.closest('.mp-card, .mp-spotlight')
+        ? document.activeElement.id : '';
+    }
+    // Directory cards already represent one concrete, matched route.
+    // Configured topics may instead link to a whole family.
+    let target = model;
+    if (model && activeView === 'trending') {
+      const options = marketplaceVariants(model);
+      const query = trendingQuery.trim();
+      target = options.find(v => v.model_id === query)
+        ?? options.find(v => v.model_id?.toLowerCase() === query.toLowerCase())
+        ?? options.find(v => modelMatchesKeyword(v, query))
+        ?? options[0];
+    }
+    const next = modelLinkParams(searchParams, target);
+    if (panel) next.set('panel', panel);
+    else next.delete('panel');
     setSearchParams(next);
   };
 
-  const setSelectedModel = (model: MarketplaceModel | null) => {
-    _setSelectedModel(model);
-    const newParams = new URLSearchParams(searchParams);
-    if (model) {
-      const modelParam = model.original_id || model.model_id || model.mid || (model.id ? model.id.toString() : '');
-      newParams.set('model', modelParam);
-    } else {
-      newParams.delete('model');
-    }
-    setSearchParams(newParams);
-  };
-
-  const handleNavHome = () => {
-    _setSelectedModel(null);
-    const newParams = new URLSearchParams();
-    if (trendingConfig?.enabled !== false) {
-      newParams.set('tab', 'trending');
-    } else {
-      newParams.set('tab', 'models');
-    }
-    setSearchParams(newParams);
-  };
-
   const handleNavTrending = () => {
+    setTrendingQuery('');
     patchMarketplaceParams({
       tab: 'trending',
       type: null,
       provider: null,
+      group: null,
+      input: null,
+      output: null,
+      discount: null,
       q: null,
       closeModel: true,
     });
@@ -2098,54 +1852,6 @@ const ModelMarketplace: React.FC = () => {
     });
   };
 
-  useEffect(() => {
-    const modelIdInUrl = searchParams.get('model');
-    if (modelIdInUrl && (groupedModels.length > 0 || models.length > 0)) {
-      const targetIdStr = modelIdInUrl.toString().trim().toLowerCase();
-
-      // 1. Search in groupedModels (including its variants)
-      let found: MarketplaceModel | undefined = groupedModels.find(m => 
-        m.id?.toString().toLowerCase() === targetIdStr ||
-        m.mid?.toString().toLowerCase() === targetIdStr ||
-        m.model_id?.toLowerCase() === targetIdStr || 
-        m.original_id?.toLowerCase() === targetIdStr || 
-        m.name?.toLowerCase() === targetIdStr ||
-        (m.variants && m.variants.some(v => 
-          v.id?.toString().toLowerCase() === targetIdStr || 
-          v.mid?.toString().toLowerCase() === targetIdStr || 
-          v.original_id?.toLowerCase() === targetIdStr || 
-          v.model_id?.toLowerCase() === targetIdStr ||
-          v.name?.toLowerCase() === targetIdStr
-        ))
-      );
-
-      // 2. If not found in groupedModels, check flat models array
-      if (!found && models.length > 0) {
-        const flatFound = models.find(m => 
-          m.id?.toString().toLowerCase() === targetIdStr ||
-          m.mid?.toString().toLowerCase() === targetIdStr ||
-          m.model_id?.toLowerCase() === targetIdStr || 
-          m.original_id?.toLowerCase() === targetIdStr || 
-          m.name?.toLowerCase() === targetIdStr
-        );
-
-        if (flatFound) {
-          found = groupedModels.find(g => 
-            String(g.id) === String(flatFound.id) || 
-            g.variants?.some(v => String(v.id) === String(flatFound.id) || v.original_id === flatFound.original_id)
-          ) || flatFound;
-        }
-      }
-
-      if (found) {
-        if (!selectedModel || (String(selectedModel.id) !== String(found.id) && selectedModel.original_id !== found.original_id && selectedModel.mid !== found.mid)) {
-          _setSelectedModel(found);
-        }
-      }
-    } else if (!modelIdInUrl && selectedModel) {
-      _setSelectedModel(null);
-    }
-  }, [searchParams, groupedModels, models]);
   const [viewMode, setViewMode] = useState<'list' | 'grid'>('grid');
   const [showDiscount, setShowDiscount] = useState(() => {
     try {
@@ -2163,52 +1869,36 @@ const ModelMarketplace: React.FC = () => {
     }
   };
   const screens = useBreakpoint();
+  const compact = !screens.lg;
+  const phone = !screens.md;
+  useEffect(() => {
+    if (!compact) setMobileFilters(false);
+  }, [compact]);
   const [collapsed, setCollapsed] = useState(() => {
-    try {
-      if (typeof window !== 'undefined' && window.innerWidth <= 576) {
-        return true;
-      }
-      const saved = localStorage.getItem('model_marketplace_sidebar_collapsed');
-      return saved !== null ? JSON.parse(saved) : false;
-    } catch (e) {
-      return false;
-    }
+    try { return localStorage.getItem('model_marketplace_sidebar_collapsed') === 'true'; }
+    catch { return false; }
   });
 
-  useEffect(() => {
-    if (screens.xs) {
-      setCollapsed(true);
+  const toggleFilters = () => {
+    if (!screens.lg) {
+      setMobileFilters(true);
+      return;
     }
-  }, [screens.xs]);
-
-  const handleCollapsedChange = (val: boolean) => {
-    setCollapsed(val);
-    localStorage.setItem('model_marketplace_sidebar_collapsed', JSON.stringify(val));
+    setCollapsed(!collapsed);
+    try {
+      localStorage.setItem('model_marketplace_sidebar_collapsed', JSON.stringify(!collapsed));
+    } catch { /* Private browsing may disable storage. */ }
   };
 
-  // 从 settings store 派生站点信息，不再独立调 /settings 接口
   const siteName = settings?.site?.name || 'LAIAI';
-  const siteLogo = settings?.site?.logo || '';
-  const currencySymbol = settings?.currency?.currency_symbol || '¥';
+  const { symbol: currencySymbol, convert } = useDisplayCurrency();
   const auxiliaryCurrencies = useMemo(() => {
     const list = settings?.currency?.auxiliary_currencies;
     return Array.isArray(list) ? list.filter(c => c.enabled) : [];
   }, [settings?.currency?.auxiliary_currencies]);
 
   useEffect(() => {
-    if (settings?.agreement) setAgreement(settings.agreement);
-  }, [settings?.agreement]);
-
-  useEffect(() => {
     fetchData();
-    fetchActivePlugins()
-      .then((res) => {
-        if (res?.active_plugins) setActivePlugins(res.active_plugins);
-        setPluginsReady(true);
-      })
-      .catch(() => {
-        setPluginsReady(true);
-      });
   }, []);
 
   useEffect(() => {
@@ -2219,98 +1909,67 @@ const ModelMarketplace: React.FC = () => {
     }
   }, [selectedModel, siteName, tp]);
 
-  useEffect(() => {
-    const fetchAnnouncements = async () => {
-      const prefs = parseNotificationPreferences(
-        user?.notification_preferences,
-        settings?.notification?.low_balance_threshold ?? 100.0,
-      );
-      if (!shouldShowWebNotifications(prefs, settings?.notification)) {
-        setAnnouncements([]);
-        setUnreadCount(0);
-        return;
-      }
-      try {
-        const response = await (request.get('/announcements/public') as any);
-        if (response.data) {
-          setAnnouncements(response.data);
-          setUnreadCount(response.data.length);
-          if (response.data.length > 0) {
-            const first = response.data[0];
-            const seenKey = `notif_push_seen_${first.id}`;
-            if (!sessionStorage.getItem(seenKey)) {
-              sessionStorage.setItem(seenKey, '1');
-              const title = getAnnouncementLabel(first.title || '') || tp('new_notification', '新通知');
-              const body = getAnnouncementLabel(first.content || '').replace(/<[^>]+>/g, '').slice(0, 120);
-              maybeShowBrowserPush(title, body, prefs, settings?.notification);
-            }
-          }
-        }
-      } catch (error) {
-        console.error('Failed to fetch announcements:', error);
-      }
-    };
-    fetchAnnouncements();
-  }, [user?.notification_preferences, settings?.notification?.low_balance_threshold, i18n.language]);
-
   const fetchData = async () => {
     try {
       setLoading(true);
+      setLoadError(false);
 
       const res = await (request.get('/marketplace/public') as Promise<any>);
       if (res) {
-        setModels(res.models || []);
-        setGroupedModels(res.grouped_models || res.models || []);
-        setProviders(res.providers || []);
+        const entries = (res.models || []).map(publicModel);
+        setModels(entries);
+        setGroupedModels(res.grouped_models?.length ? res.grouped_models.map(publicModel) : entries);
+        setProviders((res.providers || []).map(publicProvider));
         setTypes(res.types || []);
         setGroups(Array.isArray(res.groups) ? res.groups : []);
         if (res.trending_config) {
           setTrendingConfig(res.trending_config);
         }
-        iconVersions = res.icon_versions && typeof res.icon_versions === 'object' ? res.icon_versions : {};
-        setLobeIconVersions(iconVersions);
+        if (res.icon_versions && typeof res.icon_versions === 'object') setLobeIconVersions(res.icon_versions, true);
       }
     } catch (e: any) {
       if (e?.response?.status === 403 || e?.status === 403) {
         setForbidden(true);
       } else {
-        console.error('加载模型广场失败', e);
+        setLoadError(true);
       }
     } finally {
       setLoading(false);
     }
   };
 
-  const matchesDiscountFilter = (m: MarketplaceModel, df: 'special' | 'resolution' | null = discountFilter) => {
-    if (!df) return true;
-    const info = collectModelDiscountRates(m);
-    if (df === 'resolution') return info.hasResolutionDiscount;
-    return info.rates.some((r) => r < 1 - 1e-6);
+  const matchesDiscountFilter = (model: MarketplaceModel, offer = discountFilter) => {
+    if (!offer) return true;
+    return !!model.billing && !model.billing_invalid && (getEffectiveMarketplaceDiscount(model) ?? 1) < 1;
   };
 
-  const filteredModels = useMemo(() => {
-    let result = groupedModels.filter((m) =>
-      marketplaceModelMatchesFilters(m, selectedType, selectedProvider, selectedGroup) &&
-      matchesDiscountFilter(m, discountFilter),
-    );
+  const matchingModels = useMemo(() => {
+    const kw = searchKeyword.trim().toLowerCase();
+    if (!kw) return groupedModels;
+    const matchesSearch = textCategoryFilter(kw) ?? ((m: MarketplaceModel) =>
+      modelMatchesKeyword(m, searchKeyword) || providerMatches(m, kw) ||
+      [m.original_id, m.model_id, m.name, m.type_name_en, m.description, m.description_en, m.model_description,
+        localizedModelDescription(m),
+        displayClassName(m.type_name, m.type_name_en, ''), displayClassName(m.provider_name, m.provider_name_en, '')]
+        .some(value => value?.toLowerCase().includes(kw)));
+    return groupedModels.flatMap(family => {
+      const variants = marketplaceVariants(family).filter(matchesSearch);
+      return variants.length ? [{ ...family, variants }] : [];
+    });
+  }, [groupedModels, searchKeyword, uiLang]);
 
-    if (searchKeyword.trim()) {
-      const kw = searchKeyword.trim().toLowerCase();
-      result = result.filter(m =>
-        modelMatchesKeyword(m, searchKeyword) ||
-        (m.original_id && m.original_id.toLowerCase().includes(kw)) ||
-        (m.provider_name || '').toLowerCase().includes(kw) ||
-        (m.provider_name_en || '').toLowerCase().includes(kw) ||
-        (m.type_name_en || '').toLowerCase().includes(kw) ||
-        m.description?.toLowerCase()?.includes(kw) ||
-        m.description_en?.toLowerCase()?.includes(kw) ||
-        m.variants?.some(v =>
-          modelMatchesKeyword(v, searchKeyword) ||
-          (v.original_id && v.original_id.toLowerCase().includes(kw)) ||
-          (v.provider_name || '').toLowerCase().includes(kw) ||
-          (v.provider_name_en || '').toLowerCase().includes(kw)
-        ) || false
-      );
+  const filteredModels = useMemo(() => {
+    const result: MarketplaceModel[] = [];
+    for (const family of matchingModels) {
+      const candidates = selectRoutes(family, selection, v => matchesDiscountFilter(v));
+      if (!candidates.length) continue;
+      const first = candidates.find(v => v.model_id === searchKeyword.trim())
+        ?? candidates.find(v => v.model_id?.toLowerCase() === searchKeyword.trim().toLowerCase())
+        ?? candidates.find(v => !isModelUnavailable(v)) ?? candidates[0];
+      result.push({
+        ...first, variants: [first, ...candidates.filter(v => v !== first)],
+        variant_count: candidates.length,
+      });
     }
 
     if (sortBy === 'popular') {
@@ -2331,274 +1990,63 @@ const ModelMarketplace: React.FC = () => {
     }
 
     return result;
-  }, [groupedModels, providers, selectedType, selectedProvider, selectedGroup, discountFilter, searchKeyword, sortBy]);
+  }, [matchingModels, providers, selection, discountFilter, searchKeyword, sortBy]);
 
-  // 全部模型和各个类型菜单都按品牌分组，品牌顺序与顶部品牌标签一致；全部模型下各品牌内部再按模型类型分类
-  const groupedModelsByType = useMemo(() => {
-    const modelsToGroup = filteredModels;
-    if (modelsToGroup.length === 0) return [];
-
-    const buildTypeGroups = (list: MarketplaceModel[]) => {
-      const typeMap = new Map<string, MarketplaceModel[]>();
-      const uncategorized: MarketplaceModel[] = [];
-
-      list.forEach(m => {
-        const typeId = m.type_id ? String(m.type_id) : (m.variants && m.variants.find(v => v.type_id)?.type_id ? String(m.variants.find(v => v.type_id)!.type_id) : null);
-        if (typeId) {
-          if (!typeMap.has(typeId)) typeMap.set(typeId, []);
-          typeMap.get(typeId)!.push(m);
-        } else if (m.type_name) {
-          const found = types.find(t => t.name.toLowerCase() === m.type_name.toLowerCase());
-          const key = found ? String(found.id) : m.type_name;
-          if (!typeMap.has(key)) typeMap.set(key, []);
-          typeMap.get(key)!.push(m);
-        } else {
-          uncategorized.push(m);
-        }
-      });
-
-      const groups: { typeId: number | string; typeName: string; typeNameEn?: string; models: MarketplaceModel[] }[] = [];
-
-      // 严格按照管理后台 types 的实际排序对各类型依次列出
-      types.forEach(t => {
-        const tid = String(t.id);
-        if (typeMap.has(tid)) {
-          groups.push({
-            typeId: t.id,
-            typeName: t.name,
-            typeNameEn: t.name_en,
-            models: typeMap.get(tid)!
-          });
-          typeMap.delete(tid);
-        }
-      });
-
-      typeMap.forEach((modelList, key) => {
-        const typeObj = types.find(t => String(t.id) === String(key) || t.name === key);
-        groups.push({
-          typeId: key,
-          typeName: typeObj ? typeObj.name : String(key),
-          typeNameEn: typeObj?.name_en,
-          models: modelList
-        });
-      });
-
-      if (uncategorized.length > 0) {
-        groups.push({
-          typeId: 'uncategorized',
-          typeName: tp('other_category', '其他分类'),
-          models: uncategorized
-        });
-      }
-
-      return groups;
-    };
-
-    if (sortBy === 'popular') {
-      const byBrand = new Map<string, MarketplaceModel[]>();
-      modelsToGroup.forEach((m) => {
-        const key = selectedProvider !== null
-          ? String(selectedProvider)
-          : (m.provider_id ? String(m.provider_id) : 'none');
-        const list = byBrand.get(key);
-        if (list) list.push(m);
-        else byBrand.set(key, [m]);
-      });
-      const sections: {
-        typeId: number | string;
-        typeName: string;
-        typeNameEn?: string;
-        brand?: boolean;
-        logo?: string | null;
-        models: MarketplaceModel[];
-        typeGroups?: { typeId: number | string; typeName: string; typeNameEn?: string; models: MarketplaceModel[] }[];
-      }[] = [];
-      const pushBrandSection = (
-        typeId: string,
-        typeName: string,
-        typeNameEn: string | undefined,
-        logo: string | null | undefined,
-        brandModels: MarketplaceModel[],
-      ) => {
-        if (selectedType === null) {
-          const typeGroups = buildTypeGroups(brandModels);
-          sections.push({
-            typeId,
-            typeName,
-            typeNameEn,
-            brand: true,
-            logo,
-            models: typeGroups.flatMap((g) => g.models),
-            typeGroups,
-          });
-        } else {
-          sections.push({
-            typeId,
-            typeName,
-            typeNameEn,
-            brand: true,
-            logo,
-            models: brandModels,
-          });
-        }
-      };
-      providers.forEach((p) => {
-        const brandModels = byBrand.get(String(p.id));
-        if (!brandModels?.length) return;
-        pushBrandSection(`brand-${p.id}`, p.name, p.name_en, p.logo, brandModels);
-        byBrand.delete(String(p.id));
-      });
-      byBrand.forEach((brandModels, key) => {
-        const named = (brandModels[0]?.provider_name || '').trim();
-        pushBrandSection(
-          `brand-${key}`,
-          named || tp('unknown_provider', '服务商'),
-          brandModels[0]?.provider_name_en,
-          named ? brandModels[0]?.provider_logo : null,
-          brandModels,
-        );
-      });
-      return sections;
-    }
-
-    return buildTypeGroups(modelsToGroup) as {
-      typeId: number | string;
-      typeName: string;
-      typeNameEn?: string;
-      brand?: boolean;
-      logo?: string | null;
-      models: MarketplaceModel[];
-      typeGroups?: { typeId: number | string; typeName: string; typeNameEn?: string; models: MarketplaceModel[] }[];
-    }[];
-  }, [filteredModels, types, providers, tp, selectedType, selectedProvider, sortBy]);
-
-  const visibleSections = useMemo(() => {
-    let left = visibleCount;
-    const sections: {
-      sec: (typeof groupedModelsByType)[number];
-      shown: MarketplaceModel[];
-      total: number;
-      visibleTypeGroups?: {
-        typeId: number | string;
-        typeName: string;
-        typeNameEn?: string;
-        shown: MarketplaceModel[];
-        total: number;
-      }[];
-    }[] = [];
-    for (const sec of groupedModelsByType) {
-      if (left <= 0) break;
-      const shown = sec.models.slice(0, left);
-      left -= shown.length;
-      let visibleTypeGroups: {
-        typeId: number | string;
-        typeName: string;
-        typeNameEn?: string;
-        shown: MarketplaceModel[];
-        total: number;
-      }[] | undefined;
-      if (sec.typeGroups && sec.typeGroups.length > 0) {
-        let subLeft = shown.length;
-        visibleTypeGroups = [];
-        for (const tg of sec.typeGroups) {
-          if (subLeft <= 0) break;
-          const tgShown = tg.models.slice(0, subLeft);
-          subLeft -= tgShown.length;
-          visibleTypeGroups.push({
-            typeId: tg.typeId,
-            typeName: tg.typeName,
-            typeNameEn: tg.typeNameEn,
-            shown: tgShown,
-            total: tg.models.length,
-          });
-        }
-      }
-      sections.push({ sec, shown, total: sec.models.length, visibleTypeGroups });
-    }
-    return sections;
-  }, [groupedModelsByType, visibleCount]);
+  const highlights = useMemo(() => showcase(filteredModels.filter(m => !isModelUnavailable(m))), [filteredModels]);
 
   useEffect(() => {
+    setExpandedPrice(null);
     setVisibleCount(MARKETPLACE_BATCH);
-    if (modelsScrollRef.current) modelsScrollRef.current.scrollTop = 0;
-  }, [selectedType, selectedProvider, selectedGroup, discountFilter, searchKeyword, sortBy]);
+    listScrollY.current = 0;
+    listTrigger.current = '';
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }, [selection, discountFilter, searchKeyword, sortBy, activeView]);
+
+  // The shorter detail DOM clamps scrollY before layout cleanup. Track it
+  // while the long list is actually visible, including browser back/forward.
+  useLayoutEffect(() => {
+    if (selectedModel) {
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      return;
+    }
+    window.scrollTo({ top: listScrollY.current, behavior: 'instant' });
+    if (listTrigger.current) document.getElementById(listTrigger.current)?.focus({ preventScroll: true });
+    const remember = () => { listScrollY.current = window.scrollY; };
+    window.addEventListener('scroll', remember, { passive: true });
+    return () => window.removeEventListener('scroll', remember);
+  }, [selectedModel]);
 
   useEffect(() => {
-    const root = modelsScrollRef.current;
     const target = loadMoreRef.current;
-    if (!root || !target || visibleCount >= filteredModels.length) return;
+    if (!target || visibleCount >= filteredModels.length) return;
     const observer = new IntersectionObserver((entries) => {
       if (!entries.some((entry) => entry.isIntersecting)) return;
       setVisibleCount((count) => Math.min(count + MARKETPLACE_BATCH, filteredModels.length));
-    }, { root, rootMargin: '320px' });
+    }, { rootMargin: '320px' });
     observer.observe(target);
     return () => observer.disconnect();
-  }, [visibleCount, filteredModels.length, selectedModel, loading]);
+  }, [visibleCount, filteredModels.length, selectedModel, loading, activeView]);
 
-  const modelsMatchingProviders = useMemo(
-    () => groupedModels.filter((m) => marketplaceModelMatchesFilters(m, null, selectedProvider, selectedGroup) && matchesDiscountFilter(m, discountFilter)),
-    [groupedModels, selectedProvider, selectedGroup, discountFilter],
-  );
-
-  const typeCounts = useMemo(() => {
-    const counts: Record<string | number, number> = {};
-    types.forEach((t) => {
-      counts[t.id] = groupedModels.filter((m) =>
-        marketplaceModelMatchesFilters(m, t.id, selectedProvider, selectedGroup) &&
-        matchesDiscountFilter(m, discountFilter),
-      ).length;
-    });
-    return counts;
-  }, [groupedModels, types, selectedProvider, selectedGroup, discountFilter]);
-
-  const providerCounts = useMemo(() => {
-    const counts: Record<string | number, number> = {};
-    providers.forEach((p) => {
-      counts[p.id] = groupedModels.filter((m) =>
-        marketplaceModelMatchesFilters(m, selectedType, p.id, selectedGroup) &&
-        matchesDiscountFilter(m, discountFilter),
-      ).length;
-    });
-    return counts;
-  }, [groupedModels, providers, selectedType, selectedGroup, discountFilter]);
-
-  const modelsForDiscountCounts = useMemo(
-    () => groupedModels.filter((m) => marketplaceModelMatchesFilters(m, selectedType, selectedProvider, selectedGroup)),
-    [groupedModels, selectedType, selectedProvider, selectedGroup],
-  );
-
-  const resolutionDiscountCount = useMemo(
-    () => modelsForDiscountCounts.filter((m) => collectModelDiscountRates(m).hasResolutionDiscount).length,
-    [modelsForDiscountCounts],
-  );
-
-  const specialDiscountCount = useMemo(
-    () => modelsForDiscountCounts.filter((m) => collectModelDiscountRates(m).rates.some((r) => r < 1 - 1e-6)).length,
-    [modelsForDiscountCounts],
-  );
-
-  const allGroupsCount = useMemo(
-    () => groupedModels.filter((m) => marketplaceModelMatchesFilters(m, selectedType, selectedProvider, 'all') && matchesDiscountFilter(m, discountFilter)).length,
-    [groupedModels, selectedType, selectedProvider, discountFilter],
-  );
-
-  const groupCounts = useMemo(() => {
-    const counts: Record<string, number> = {};
-    groups.forEach((g) => {
-      counts[g.name] = groupedModels.filter((m) =>
-        marketplaceModelMatchesFilters(m, selectedType, selectedProvider, g.name) &&
-        matchesDiscountFilter(m, discountFilter),
-      ).length;
-    });
-    return counts;
-  }, [groupedModels, groups, selectedType, selectedProvider, discountFilter]);
+  const counts = useMemo(() => {
+    const count = (patch: Partial<Selection>, offer = discountFilter) => {
+      const next = { ...selection, ...patch };
+      return matchingModels.filter(m => selectRoutes(m, next, v => matchesDiscountFilter(v, offer)).length).length;
+    };
+    const entries = (items: FilterItem[], key: 'type' | 'provider') =>
+      Object.fromEntries(items.map(({ id }) => [id, count({ [key]: id })]));
+    return {
+      all: count({ type: null }), types: entries(types, 'type'), providers: entries(providers, 'provider'),
+      groups: Object.fromEntries(groups.map(({ name }) => [name, count({ group: name })])),
+      anyGroup: count({ group: 'all' }), special: count({}, 'special'),
+      input: formats.map(format => ({ format, total: count({ input: format }) })),
+      output: formats.map(format => ({ format, total: count({ output: format }) })),
+    };
+  }, [matchingModels, selection, discountFilter, types, providers, groups]);
 
   const handleProviderToggle = (id: number | string) => {
     const nextProvider = selectedProvider !== null && String(selectedProvider) === String(id) ? null : id;
     const kw = searchKeyword.trim().toLowerCase();
-    const qIsProviderName = kw.length > 0 && providers.some(
-      (p) => p.name.toLowerCase() === kw || (p.name_en || '').toLowerCase() === kw || p.provider_type?.toLowerCase() === kw,
-    );
+    const qIsProviderName = !!kw && providers.some(p => matchesProviderQuery(p, kw));
     patchMarketplaceParams({
       tab: 'models',
       provider: nextProvider,
@@ -2607,7 +2055,7 @@ const ModelMarketplace: React.FC = () => {
     });
   };
 
-  const hasActiveFilters = selectedType !== null || selectedProvider !== null || selectedGroup !== 'all' || discountFilter !== null || !!searchKeyword.trim();
+  const hasActiveFilters = !!input || !!output || selectedType !== null || selectedProvider !== null || selectedGroup !== 'all' || discountFilter !== null || !!searchKeyword.trim();
 
   const clearFilters = () => {
     patchMarketplaceParams({
@@ -2615,125 +2063,88 @@ const ModelMarketplace: React.FC = () => {
       type: null,
       provider: null,
       group: null,
+      input: null,
+      output: null,
       discount: null,
       q: null,
       closeModel: true,
     });
   };
 
-  const isLight = themeMode === 'light';
   const c = {
-    bg: isLight ? '#FAF9F5' : '#1B1A18',
-    siderBg: isLight ? '#FDFCF9' : '#201F1C',
-    cardBg: isLight ? '#FDFCF9' : '#242320',
-    cardBorder: isLight ? '#E7E3DA' : 'rgba(255, 255, 255, 0.10)',
-    cardHoverBg: isLight ? '#FAF9F5' : '#2B2925',
-    panelBg: isLight ? '#F0EDE6' : '#242320',
-    text1: isLight ? '#141413' : '#F9F8F4',
-    text2: isLight ? 'rgba(20, 20, 19, 0.74)' : 'rgba(249, 248, 244, 0.76)',
-    text3: isLight ? 'rgba(20, 20, 19, 0.56)' : 'rgba(249, 248, 244, 0.56)',
-    textMuted: isLight ? 'rgba(20, 20, 19, 0.42)' : 'rgba(249, 248, 244, 0.38)',
-    searchBg: isLight ? '#FDFCF9' : '#242320',
-    searchBorder: isLight ? '#E7E3DA' : 'rgba(255, 255, 255, 0.10)',
-    focusBorder: isLight ? '#C96442' : '#DC7A54',
-    hoverBg: isLight ? 'rgba(20, 20, 19, 0.04)' : 'rgba(255, 255, 255, 0.06)',
-    sidebarText: isLight ? 'rgba(20, 20, 19, 0.72)' : 'rgba(249, 248, 244, 0.74)',
-    scrollThumb: isLight ? 'rgba(20, 20, 19, 0.10)' : 'rgba(249, 248, 244, 0.12)',
-    sortBorder: isLight ? '#E7E3DA' : 'rgba(255, 255, 255, 0.10)',
-    accent: isLight ? '#C96442' : '#DC7A54',
-    link: isLight ? '#B5502E' : '#E69A78',
-    active: isLight ? '#B5502E' : '#E69A78',
-    activeBg: isLight ? 'rgba(201, 100, 66, 0.11)' : 'rgba(220, 122, 84, 0.16)',
-    activeBorder: isLight ? 'rgba(201, 100, 66, 0.45)' : 'rgba(220, 122, 84, 0.48)',
-    codeBg: isLight ? '#F0EDE6' : '#32302C',
-    codeText: isLight ? '#B5502E' : '#E69A78',
-    detailBg: isLight ? '#FDFCF9' : '#242320',
-    shadow: isLight ? 'rgba(20, 20, 19, 0.07)' : 'rgba(0, 0, 0, 0.42)',
+    cardBg: 'var(--ui-panel)',
+    cardBorder: 'var(--ui-line)',
+    text1: 'var(--ui-ink)',
+    text2: 'var(--ed-fg-75)',
+    text3: 'var(--ui-muted)',
+    textMuted: 'var(--ui-muted)',
+    accent: 'var(--ui-accent)',
+    link: 'var(--ui-accent)',
+    activeBg: 'var(--ui-tint)',
+    activeBorder: 'var(--ed-border-strong)',
   };
 
-  const changeLanguage = (lng: string) => {
-    i18n.changeLanguage(lng);
-    persistUserLanguagePreference(lng);
-  };
+  const resolveDurationUnit = (rule: string, ext: any) => tp(durationUnitKey(rule, ext?.duration_unit));
 
-  const resolveDurationUnit = (billingRule?: string, ext?: any) =>
-    (billingRule === 'volc_audio_gen' || ext?.duration_unit === 'minute')
-      ? tp('unit_per_minute', '/分钟')
-      : tp('unit_per_second');
-
-  const formatMarketplaceDiscountBadgeText = (discount: number, isFrom = false): string => {
+  const formatMarketplaceDiscountBadgeText = (discount: number): string => {
     if (discount <= 0) return tp('free');
     if (discount > 1) return `${Number(discount.toFixed(3))}${tp('unit_multiplier')}`;
     const params = {
-      percent: Number(((1 - discount) * 100).toFixed(1)),
+      percent: formatDecimal(Number(((1 - discount) * 100).toFixed(1))),
       discount: Number((discount * 10).toFixed(2)),
     };
-    return isFrom
-      ? tp('discount_percent_off_from', params)
-      : tp('discount_percent_off', params);
+    return tp('discount_percent_off', params);
   };
 
-  const formatMarketplacePrice = (price: number | string | undefined | null, discountModel?: MarketplaceModel, digits = 6) => {
+  const formatPrice = (price: number | string | undefined | null, discountModel: MarketplaceModel) => {
     if (price === undefined || price === null || price === '') return '-';
-    const rawNum = Number(price);
-    const num = !isNaN(rawNum) ? rawNum * activeGroupRatio : rawNum;
-
-    const getRaw = (n: number) => {
-      if (isNaN(n)) return String(price);
-
-      const formatNumber = (val: number) => parseFloat(val.toFixed(digits));
-
-      if (selectedCurrencyCode === '') {
-        return `${currencySymbol}${formatNumber(n)}`;
-      }
-      const curr = auxiliaryCurrencies.find(c => c.code === selectedCurrencyCode);
-      if (curr) {
-        return `${curr.symbol}${formatNumber(n * curr.exchange_rate)}`;
-      }
-      return `${currencySymbol}${formatNumber(n)}`;
+    const num = Number(price) * modelGroupRatio(discountModel, groupApplies ? activeGroupObj : undefined);
+    if (!Number.isFinite(num)) return '—';
+    const currency = auxiliaryCurrencies.find(curr => curr.code === selectedCurrencyCode);
+    const getRaw = (value: number) => {
+      if (currency) return currency.symbol + formatRate(value * currency.exchange_rate);
+      const display = convert(value);
+      return display === null ? '—' : currencySymbol + formatRate(Number(display));
     };
-
     const raw = getRaw(num);
 
     const effectiveDiscount = getEffectiveMarketplaceDiscount(discountModel);
     if (effectiveDiscount !== null) {
-      if (isNaN(num)) return raw;
       const discountedNum = num * effectiveDiscount;
       const discountedRaw = getRaw(discountedNum);
+      if (!showDiscount || effectiveDiscount >= 1 || discountedRaw === raw) return discountedRaw;
       return (
-        <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: 6, whiteSpace: 'nowrap' }}>
-          <span style={{
+        <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: 6, flexWrap: 'wrap', maxWidth: '100%' }}>
+          <span className="mp-original-price" style={{
             textDecorationLine: 'line-through',
-            textDecorationColor: isLight ? 'rgba(100, 116, 139, 0.55)' : 'rgba(255, 255, 255, 0.45)',
+            textDecorationColor: c.text3,
             textDecorationThickness: '1px',
-            color: isLight ? '#4b5563' : 'rgba(255, 255, 255, 0.72)',
+            color: c.text3,
             fontSize: '0.95em',
             fontWeight: 500,
           }}>{raw}</span>
-          <span style={{ color: '#ff4d4f', fontWeight: 700 }}>{discountedRaw}</span>
+          <span style={{ color: c.accent, fontWeight: 650 }}>{discountedRaw}</span>
         </span>
       );
     }
     return raw;
   };
 
-  const renderPriceGridTable = (title: string, items: { label: string, price: number | undefined | null, unit: string, itemDiscount?: number }[], variant: any, discount?: number, discountLabel: string = tp('offpeak_discount_prefix'), subRate: number = 1) => {
-    const validItems = items.filter(item => item.price !== undefined && item.price !== null && Number(item.price) > 0);
+  const renderPriceGridTable = (title: string, items: { label: string, price: number | undefined | null, unit: string, showZero?: boolean }[], variant: any, discount?: number, discountLabel: string = tp('offpeak_discount_prefix'), subRate: number = 1) => {
+    const validItems = items.filter(item => Number(item.price) > 0 || (item.showZero && item.price === 0));
     if (!validItems || validItems.length === 0) return null;
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 2, width: '100%', maxWidth: 560 }}>
         {title && <div style={{ fontSize: 12, fontWeight: 600, color: c.text2, marginBottom: 1 }}>{title}</div>}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', columnGap: 12, rowGap: 2 }}>
+        <div className="mp-detail-rates">
           {validItems.map((item, idx) => (
-            <div key={idx} style={{ display: 'flex', alignItems: 'center', fontSize: 12, padding: '1px 0', gap: 4 }}>
-              <span style={{ color: c.text3, whiteSpace: 'nowrap' }} title={item.label}>{item.label}:</span>
+            <div key={idx} style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', fontSize: 12, padding: '1px 0', gap: 4 }}>
+              <span style={{ color: c.text3, whiteSpace: 'normal' }} title={item.label}>{item.label}:</span>
               <span style={{ color: c.text1, fontWeight: 600, flexShrink: 0 }}>
                 {item.unit === tp('unit_multiplier')
-                  ? `${Number(item.price).toFixed(2)}`
-                  : formatMarketplacePrice(
-                      Number(item.price) * subRate,
-                      item.itemDiscount !== undefined ? { ...variant, global_discount: item.itemDiscount } : variant,
-                    )}<span style={{ fontSize: 11, fontWeight: 400, marginLeft: 2, color: c.text3 }}>{item.unit}</span>
+                  ? formatRate(Number(item.price))
+                  : formatPrice(Number(item.price) * subRate, variant)}
+                <span style={{ fontSize: 11, fontWeight: 400, marginLeft: 2, color: c.text3 }}>{rateUnit(item.unit)}</span>
               </span>
             </div>
           ))}
@@ -2745,171 +2156,70 @@ const ModelMarketplace: React.FC = () => {
     );
   };
 
+  const falPriceItems = (duration: number, ext: Record<string, unknown>) => {
+    const { free, rate } = falReferenceRates(ext);
+    const items = [{ label: _t('rate_display.video_output_gen'), price: duration, unit: tp('unit_per_second') }];
+    if (rate > 0) {
+      const label = [
+        _t('rate_display.ref_assets'),
+        free > 0 && _t('rate_display.free_tokens', { tokens: formatDecimal(free) }),
+        free > 0 && _t('rate_display.extra'),
+      ].filter(Boolean).join(' · ');
+      items.push({ label, price: rate, unit: _t('rate_display.per_1k_tokens') });
+    }
+    return items.filter(item => item.price > 0);
+  };
+
+  const searchPriceItem = (price: number) => ({
+    label: _t('rate_display.web_search'), unit: _t('rate_display.per_1k_queries'), price,
+  });
+  const extraImageItem = (billing: Record<string, unknown>, ext: Record<string, unknown>) => {
+    const extra = extraImagePrice(billing, ext);
+    return extra && {
+      label: tp('extra_input_image_from_n', { n: extra.start }), unit: tp('unit_per_image'), price: extra.price,
+    };
+  };
+
   const renderCardPrice = (model: MarketplaceModel, featured = false) => {
     if (model.billing_invalid) return renderBillingInvalid();
-    const formatPrice = (price: number | string | undefined | null, discountModel?: MarketplaceModel) => {
-      const effectiveDiscount = getEffectiveMarketplaceDiscount(discountModel);
-      if (!showDiscount) {
-        const n = Number(price);
-        if (effectiveDiscount !== null && !isNaN(n)) return formatMarketplacePrice(n * effectiveDiscount, undefined, 4);
-        return formatMarketplacePrice(price, undefined, 4);
-      }
-      return formatMarketplacePrice(price, discountModel, 4);
-    };
-    const billing = model.billing || getFallbackBilling(model);
-    if (!billing) return null;
-    const { billing_type, prompt_rate, completion_rate, fixed_rate, duration_rate, billing_rule, extended_config, pricing_tiers } = billing;
+    const billing = model.billing;
+    if (!billing) return <span className="mp-offline">{tp('unconfigured')}</span>;
+    const { billing_type, fixed_rate, duration_rate, billing_rule, extended_config, pricing_tiers } = billing;
 
     const ext = safeParseJson(extended_config);
-    const tiers = safeParseJson(pricing_tiers, []);
+    const tiers = usesPricingTiers(billing_rule) ? safeParseJson(pricing_tiers, []) : [];
 
-    const priceStyle: React.CSSProperties = {
-      fontSize: 12,
-      fontWeight: 400,
-      color: isLight ? '#1f2937' : 'rgba(255,255,255,0.92)',
-      display: 'flex',
-      alignItems: 'baseline',
-      flexWrap: 'wrap',
-      justifyContent: 'flex-start',
-      columnGap: 6,
-      rowGap: 2,
-      lineHeight: 1.5,
-      maxWidth: '100%',
-      minWidth: 0,
-    };
     const priceLine = (label: string, amount: React.ReactNode, unit: string) => (
-      <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: 6, maxWidth: '100%', whiteSpace: 'nowrap', fontSize: 12, color: priceStyle.color }}>
-        <span style={{ color: isLight ? '#6b7280' : 'rgba(255,255,255,0.5)' }}>{label}</span>
-        <span style={{ fontWeight: 400 }}>{amount}</span>
-        <span style={{ color: isLight ? '#6b7280' : 'rgba(255,255,255,0.45)', fontSize: 11 }}>{unit}</span>
+      <span className="mp-rate" data-unit={unit}>
+        {label && <span>{label}</span>}
+        <strong>{amount}<small>{rateUnit(unit)}</small></strong>
       </span>
     );
 
-    const freeBadge = (
-      <span style={{
-        fontSize: 11,
-        fontWeight: 500,
-        padding: '2px 8px',
-        borderRadius: 4,
-        background: isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.06)',
-        color: isLight ? '#1f2937' : 'rgba(255,255,255,0.88)',
-        border: `1px solid ${isLight ? 'rgba(0,0,0,0.08)' : 'rgba(255,255,255,0.15)'}`
-      }}>
-        {tp('free')}
-      </span>
-    );
+    const freeBadge = <span className="mp-deal">{tp('free')}</span>;
 
-    let priceItems: React.ReactNode[] = [];
-    let isFree = false;
+    const priceItems: React.ReactNode[] = [];
+    let extra = extraImageItem(billing, ext);
 
     const pushMinPrice = (rates: (number | undefined | null)[], unit: string) => {
       const activeRates = rates.map(r => Number(r)).filter(r => !isNaN(r) && r > 0);
       if (activeRates.length > 0) {
-        const amount = <span style={{ fontWeight: 400 }}>{formatPrice(Math.min(...activeRates), model)}</span>;
-        priceItems.push(featured ? <>{amount}{unit}</> : <>{tp('starts_at')}: {amount}{unit}</>);
+        priceItems.push(priceLine(tp('starts_at'), formatPrice(Math.min(...activeRates), model), unit));
       }
     };
 
     if (billing_type === 'tokens') {
-      if ((billing_rule === 'tiered' || billing_rule === 'doubao_chat') && Array.isArray(tiers) && tiers.length > 0) {
-        const firstTier = tiers[0];
-        const pRate = firstTier.prompt_rate !== undefined && firstTier.prompt_rate !== null ? Number(firstTier.prompt_rate) : 0;
-        const cRate = firstTier.completion_rate !== undefined && firstTier.completion_rate !== null ? Number(firstTier.completion_rate) : 0;
-        if (pRate === 0 && cRate === 0) isFree = true;
-        if (pRate > 0) priceItems.push(priceLine(tp('input'), formatPrice(pRate, model), '/1M'));
-        if (cRate > 0) priceItems.push(priceLine(tp('output'), formatPrice(cRate, model), '/1M'));
+      const quote = tokenPricing(billing, ext, tiers);
+      if (quote.disabled) return <span>{tp('gpt_billing_disabled')}</span>;
+      if (quote.free) return freeBadge;
+      for (const { label, min, max } of quote.summary) {
+        const range = min !== max && (label !== 'starts_at' || min === 0);
+        const amount = range
+          ? <>{formatPrice(min, model)} – {formatPrice(max, model)}</>
+          : formatPrice(min, model);
+        priceItems.push(priceLine(tp(label), amount, '/1M'));
       }
-      else if (billing_rule === 'kimi_chat' || billing_rule === 'claude') {
-        const pRate = Number(prompt_rate) || 0;
-        const cRate = Number(completion_rate) || 0;
-        const isKimi = billing_rule === 'kimi_chat';
-        const cacheRead = isKimi ? (Number(billing.cached_rate) || 0) : (Number(billing.claude_cache_read_rate) || Number(ext.claude_cache_read_rate) || 0);
-        const write5m = isKimi ? (ext.cache_write_rate !== undefined ? Number(ext.cache_write_rate) : pRate) : (Number(billing.claude_cache_creation_rate) || Number(ext.claude_cache_creation_rate) || 0);
-        const write1h = isKimi ? (ext.cache_write_1h_rate !== undefined ? Number(ext.cache_write_1h_rate) : (pRate * 2)) : (Number(ext.claude_cache_creation_1h_rate) || 0);
-        if (pRate === 0 && cRate === 0 && cacheRead === 0 && write5m === 0 && write1h === 0) {
-          isFree = true;
-        } else {
-          if (pRate > 0) priceItems.push(priceLine(tp('input'), formatPrice(pRate, model), '/1M'));
-          if (cRate > 0) priceItems.push(priceLine(tp('output'), formatPrice(cRate, model), '/1M'));
-          if (cacheRead > 0) priceItems.push(priceLine(tp('cache_read_short', '读缓'), formatPrice(cacheRead, model), '/1M'));
-          if (write5m > 0) priceItems.push(priceLine(write1h > 0 ? tp('cache_write_5m_short', '写缓(5m)') : tp('cache_write_short', '写缓'), formatPrice(write5m, model), '/1M'));
-          if (write1h > 0) priceItems.push(priceLine(tp('cache_write_1h_short', '写缓(1h)'), formatPrice(write1h, model), '/1M'));
-        }
-      }
-      else if (billing_rule === 'gpt_billing') {
-        const gptConfig = (ext && typeof ext.gpt_config === 'object' && ext.gpt_config !== null) ? ext.gpt_config : {};
-        const items = [
-          { key: 'input_text', label: tp('input_text_short') },
-          { key: 'cached_input_text', label: tp('cached_input_text_short') },
-          { key: 'input_image', label: tp('input_image_short') },
-          { key: 'cached_input_image', label: tp('cached_input_image_short') },
-          { key: 'output_image', label: tp('output_image_short') },
-        ];
-        const enabledItems = items.filter(item => gptConfig[item.key]?.enabled);
-        if (enabledItems.length === 0) {
-           priceItems.push(<span>{tp('gpt_billing_disabled')}</span>);
-        } else {
-           enabledItems.forEach(item => {
-             priceItems.push(priceLine(item.label, formatPrice(gptConfig[item.key].rate, model), '/1M'));
-           });
-        }
-      }
-      else if (billing_rule === 'multimodal') {
-        const pRate = prompt_rate !== undefined && prompt_rate !== null ? Number(prompt_rate) : 0;
-        const imgRate = ext.image_prompt_rate !== undefined && ext.image_prompt_rate !== null ? Number(ext.image_prompt_rate) : 0;
-        const cRate = completion_rate !== undefined && completion_rate !== null ? Number(completion_rate) : 0;
-        const imgCompRate = ext.image_completion_rate !== undefined && ext.image_completion_rate !== null ? Number(ext.image_completion_rate) : 0;
-        if (pRate === 0 && imgRate === 0 && cRate === 0 && imgCompRate === 0) isFree = true;
-        if (pRate > 0) priceItems.push(priceLine(tp('text_prompt_short'), formatPrice(pRate, model), '/1M'));
-        if (imgRate > 0) priceItems.push(priceLine(tp('image_prompt_short'), formatPrice(imgRate, model), '/1M'));
-        if (cRate > 0) priceItems.push(priceLine(tp('text_completion_short', '文本出'), formatPrice(cRate, model), '/1M'));
-        if (imgCompRate > 0) priceItems.push(priceLine(tp('image_completion_short', '图片出'), formatPrice(imgCompRate, model), '/1M'));
-      }
-      else if (billing_rule === 'seedance2.0' && ext.resolution_rates) {
-        const rates = ext.resolution_rates || {};
-        const resDiscMap = (model?.resolution_discounts && typeof model.resolution_discounts === 'object')
-          ? model.resolution_discounts as Record<string, number>
-          : null;
-        if (resDiscMap && model?.global_discount_enabled === 1) {
-          const baseDisc = model?.base_global_discount != null ? Number(model.base_global_discount) : (model?.global_discount ?? 1);
-          let bestRaw: number | null = null;
-          let bestDisc = baseDisc;
-          let bestEff = Infinity;
-          Object.keys(rates).forEach((k) => {
-            const d = resDiscMap[k.toLowerCase()] !== undefined ? Number(resDiscMap[k.toLowerCase()]) : baseDisc;
-            [rates[k]?.with_video, rates[k]?.without_video].forEach((r) => {
-              const num = Number(r);
-              if (!isNaN(num) && num > 0) {
-                const eff = num * d;
-                if (eff < bestEff) {
-                  bestEff = eff;
-                  bestRaw = num;
-                  bestDisc = d;
-                }
-              }
-            });
-          });
-          if (bestRaw !== null) {
-            const amount = <span style={{ fontWeight: 400 }}>{formatPrice(bestRaw, { ...model, global_discount: bestDisc })}</span>;
-            priceItems.push(featured ? <>{amount}/1M</> : <>{tp('starts_at')}: {amount}/1M</>);
-          }
-        } else {
-          const values: number[] = [];
-          Object.keys(rates).forEach(k => {
-            values.push(rates[k]?.with_video, rates[k]?.without_video);
-          });
-          pushMinPrice(values, '/1M');
-        }
-      }
-      else if (billing_rule === 'seedance1.5pro') {
-        pushMinPrice([ext.base_rate, ext.audio_rate], '/1M');
-      }
-      else if (billing_rule === 'seedance1.0') {
-        pushMinPrice([ext.online_rate, ext.offline_rate], '/1M');
-      }
-      else if (billing_rule === 'volcengine') {
-        pushMinPrice([ext.volc_base_rate, ext.volc_audio_rate, ext.volc_video_rate], '/1M');
-      }
+      if (quote.searchRate) extra = searchPriceItem(quote.searchRate);
     } else if (billing_type === 'requests') {
       if (billing_rule === 'image_resolution' && Array.isArray(tiers) && tiers.length > 0) {
         pushMinPrice(tiers.filter(t => t.enabled !== false).map(t => t.rate), tp('unit_per_image'));
@@ -2918,10 +2228,8 @@ const ModelMarketplace: React.FC = () => {
         pushMinPrice(tiers.filter(t => t.enabled !== false).flatMap(t => [t.input_rate, t.rate]), tp('unit_per_image'));
       }
       else if (billing_rule === 'image_size_pixel' && Array.isArray(tiers) && tiers.length > 0) {
-        const rates: number[] = [];
-        tiers.filter(t => t.enabled !== false).forEach(t => {
-          rates.push(t.quality_pricing ? t.rate_low : t.rate);
-        });
+        const rates = tiers.filter(t => t.enabled !== false)
+          .flatMap(t => t.quality_pricing ? [t.rate_low, t.rate_medium, t.rate_high] : [t.rate]);
         pushMinPrice(rates, tp('unit_per_image'));
       }
       else if (billing_rule === 'volc_seedream_pro' && Array.isArray(tiers) && tiers.length > 0) {
@@ -2929,272 +2237,76 @@ const ModelMarketplace: React.FC = () => {
         pushMinPrice(rates, tp('unit_per_image'));
       }
       else if (billing_rule === 'vidu_image') {
-        const pt = ext.price_table || {};
-        const disabledKeys: string[] = Array.isArray(ext.price_table_disabled) ? ext.price_table_disabled : [];
-        const values = Object.entries(pt).filter(([k]) => !disabledKeys.includes(k)).map(([, v]) => v as number);
-        pushMinPrice(values, tp('unit_per_image'));
-      }
-      else if (billing_rule === 'characters') {
-        const fRate = fixed_rate !== undefined && fixed_rate !== null ? Number(fixed_rate) : 0;
-        if (fRate === 0) isFree = true;
-        else priceItems.push(<><span style={{ fontWeight: 400 }}>{formatPrice(fRate, model)}</span>{tp('unit_per_10k_chars')}</>);
+        pushMinPrice(tableRates(ext, billing_rule).map(([, rate]) => rate), tp('unit_per_image'));
       }
     } else if (billing_type === 'duration') {
       if ((billing_rule === 'video_resolution' || billing_rule === 'minimax_h3') && Array.isArray(tiers) && tiers.length > 0) {
         pushMinPrice(tiers.filter(t => t.enabled !== false).map(t => t.rate), tp('unit_per_second'));
       }
       else if ((billing_rule === 'video_seconds_io' || billing_rule === 'video_seconds_ref') && Array.isArray(tiers) && tiers.length > 0) {
-        pushMinPrice(
-          tiers.filter(t => t.enabled !== false).flatMap(t => [
-            t.input_rate,
-            t.rate,
-            t.rate_no_ref,
-            t.rate_ref,
-            t.input_rate_ref,
-          ].filter((p): p is number => typeof p === 'number' && p > 0)),
-          tp('unit_per_second')
-        );
-      }
-      else if (billing_rule === 'kling_video') {
-        const pt = ext.price_table || {};
-        const disabledKeys: string[] = Array.isArray(ext.price_table_disabled) ? ext.price_table_disabled : [];
-        const values = Object.entries(pt).filter(([k]) => !disabledKeys.includes(k)).map(([, v]) => v as number);
-        pushMinPrice(values, tp('unit_per_second'));
+        const rates = tiers.filter(t => t.enabled !== false)
+          .flatMap(t => videoSecondPrices(t, billing_rule, ext).map(([, price]) => price));
+        pushMinPrice(rates, tp('unit_per_second'));
       }
       else if (billing_rule === 'kling4_video') {
-        const rates = ext.resolution_rates || {};
-        const values: number[] = [];
-        Object.keys(rates).forEach(k => {
-          if (rates[k]?.with_input !== undefined) values.push(rates[k].with_input);
-          if (rates[k]?.no_input !== undefined) values.push(rates[k].no_input);
-        });
+        const values = kling4Rates(ext).flatMap(rates => [rates.withInput, rates.noInput]);
         pushMinPrice(values, tp('unit_per_second'));
       }
-      else if (billing_rule === 'vidu_video' || billing_rule === 'volc_enhance_cascade' || billing_rule === 'volc_audio_gen') {
-        const pt = ext.price_table || {};
-        const disabledKeys: string[] = Array.isArray(ext.price_table_disabled) ? ext.price_table_disabled : [];
-        const values = Object.entries(pt).filter(([k]) => !disabledKeys.includes(k)).map(([, v]) => v as number);
-        pushMinPrice(values, resolveDurationUnit(billing_rule, ext));
+      else if (['kling_video', 'vidu_video', 'volc_enhance_cascade', 'volc_audio_gen'].includes(billing_rule)) {
+        pushMinPrice(tableRates(ext, billing_rule).map(([, rate]) => rate), resolveDurationUnit(billing_rule, ext));
       }
       else if (billing_rule === 'video_quality' && Array.isArray(tiers) && tiers.length > 0) {
         pushMinPrice(tiers.filter(t => t.enabled !== false).map(t => t.rate), tp('unit_per_second'));
       }
       else if (billing_rule === 'fal_ref_video') {
-        const dRate = duration_rate !== undefined && duration_rate !== null ? Number(duration_rate) : 0;
-        if (dRate > 0) {
-          priceItems.push(<><span style={{ fontWeight: 400 }}>{formatPrice(dRate, model)}</span>{tp('unit_per_second')}</>);
+        for (const item of falPriceItems(Number(duration_rate), ext)) {
+          priceItems.push(priceLine(item.label, formatPrice(item.price, model), item.unit));
         }
       }
     }
 
-    if (priceItems.length === 0 && !isFree) {
-      if (billing_type === 'tokens') {
-        const pRate = Number(prompt_rate) || 0;
-        const cRate = Number(completion_rate) || 0;
-        const cacheVal = Number(billing.cached_rate) || 0;
-        const ccCreate = Number(billing.claude_cache_creation_rate) || Number(ext.claude_cache_creation_rate) || 0;
-        const ccCreate1h = Number(ext.claude_cache_creation_1h_rate) || 0;
-        const ccRead = Number(billing.claude_cache_read_rate) || Number(ext.claude_cache_read_rate) || 0;
-        if (pRate === 0 && cRate === 0 && cacheVal === 0 && ccCreate === 0 && ccCreate1h === 0 && ccRead === 0) isFree = true;
-        else {
-          if (pRate > 0) priceItems.push(priceLine(tp('input'), formatPrice(pRate, model), '/1M'));
-          if (cRate > 0) priceItems.push(priceLine(tp('output'), formatPrice(cRate, model), '/1M'));
-          const effRead = cacheVal > 0 ? cacheVal : ccRead;
-          if (effRead > 0) priceItems.push(priceLine(tp('cache_read_short', '读缓'), formatPrice(effRead, model), '/1M'));
-          if (ccCreate > 0) {
-            priceItems.push(priceLine(ccCreate1h > 0 ? tp('cache_write_5m_short', '写缓(5m)') : tp('cache_write_short', '写缓'), formatPrice(ccCreate, model), '/1M'));
-          }
-          if (ccCreate1h > 0) {
-            priceItems.push(priceLine(tp('cache_write_1h_short', '写缓(1h)'), formatPrice(ccCreate1h, model), '/1M'));
-          }
-        }
-      } else if (billing_type === 'requests') {
-        const fRate = fixed_rate !== undefined && fixed_rate !== null ? Number(fixed_rate) : 0;
-        if (fRate === 0) isFree = true;
-        else {
-          const isImageRule = ['per_image', 'vidu_image', 'image_resolution', 'image_size_pixel', 'volc_seedream_pro'].includes(billing_rule || '') ||
-            (billing_rule || '').includes('image') || (model.type_name || '').includes('图片') || (model.type_name || '').includes('图像') || (model.type_name || '').includes('Image');
-          const unit = isImageRule ? tp('unit_per_image') : tp('unit_per_request');
-          priceItems.push(<><span style={{ fontWeight: 400 }}>{formatPrice(fRate, model)}</span>{unit}</>);
-        }
-      } else if (billing_type === 'duration') {
-        const dRate = duration_rate !== undefined && duration_rate !== null ? Number(duration_rate) : 0;
-        if (dRate === 0) isFree = true;
-        else {
-          priceItems.push(<><span style={{ fontWeight: 400 }}>{formatPrice(dRate, model)}</span>{resolveDurationUnit(billing_rule, ext)}</>);
-        }
-      }
+    const baseRate = billing_type === 'requests' ? fixed_rate : billing_type === 'duration' ? duration_rate : null;
+    if (!priceItems.length && Number(baseRate) > 0) {
+      const unit = billing_type === 'requests' ? tp(requestUnitKey(billing_rule)) : resolveDurationUnit(billing_rule, ext);
+      priceItems.push(priceLine('', formatPrice(baseRate, model), unit));
     }
-
-    if (isFree) return freeBadge;
+    // Keep a different billing unit visible even in the compact two-price view.
+    const extraLine = extra && priceLine(extra.label, formatPrice(extra.price, model), extra.unit);
+    if (extraLine) priceItems.push(extraLine);
+    if (!priceItems.length && baseRate != null && baseRate !== '' && Number(baseRate) === 0) return freeBadge;
 
     if (priceItems.length > 0) {
       const visibleItems = priceItems.slice(0, featured ? 2 : 3);
+      if (extraLine && !visibleItems.includes(extraLine)) visibleItems.push(extraLine);
       const hasMore = priceItems.length > visibleItems.length;
       
       return (
-        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: 4, width: '100%', minWidth: 0, fontSize: 12, color: priceStyle.color }}>
+        <div className="mp-prices" data-summary={featured}>
           {visibleItems.map((item, idx) => (
              <div key={idx} style={{ maxWidth: '100%', lineHeight: 1.5 }}>{item}</div>
           ))}
           {hasMore && (
-             <div style={{ fontSize: 11, color: isLight ? '#6b7280' : '#9ca3af', marginTop: 2 }}>
+             <div style={{ fontSize: 11, color: c.text3, marginTop: 2 }}>
                +{priceItems.length - visibleItems.length} {tp('more', '更多')}...
              </div>
           )}
         </div>
       );
     }
-    return null;
+    return <span className="mp-offline">{tp('unconfigured')}</span>;
   };
 
-  const renderOffpeakBadge = (model: MarketplaceModel) => {
-    const variants = marketplaceVariants(model);
-    let billingExt: any = null;
-    for (const v of [model, ...variants]) {
-      const b = v.billing || getFallbackBilling(v);
-      const parsedExt = safeParseJson(b?.extended_config);
-      if (parsedExt?.enable_time_multipliers && Array.isArray(parsedExt.time_multipliers) && parsedExt.time_multipliers.length > 0) {
-        billingExt = parsedExt;
-        break;
-      }
-    }
-    let discountSched = parseVariantDiscountSchedule(model, i18n.language);
-    if (!discountSched.enabled) {
-      for (const v of variants) {
-        const ds = parseVariantDiscountSchedule(v, i18n.language);
-        if (ds.enabled) {
-          discountSched = ds;
-          break;
-        }
-      }
-    }
-
-    const hasMultipliers = !!billingExt;
-    const hasDiscountSchedule = discountSched.enabled;
-    if (!hasMultipliers && !hasDiscountSchedule) return null;
-
-    const isDual = hasMultipliers && hasDiscountSchedule;
-    const multipliers: any[] = billingExt?.time_multipliers || [];
-    const billingRemOk = billingExt?.invert_remainder_multiplier != null
-      && Number.isFinite(Number(billingExt.invert_remainder_multiplier))
-      && Number(billingExt.invert_remainder_multiplier) >= 0;
-    const billingCoveredDays = new Set<number>();
-    multipliers.forEach((tm: any) => {
-      if (tm?.all_day) normalizeWeekdays(tm?.days).forEach((d) => billingCoveredDays.add(d));
-    });
-    const showBillingRem = hasMultipliers && (billingRemOk || !!billingExt?.invert_time_multipliers || billingCoveredDays.size < 7);
-    const billingRemRate = billingRemOk ? Number(billingExt.invert_remainder_multiplier) : invertRemainderFromExt(billingExt);
-
-    const formatTooltipRate = (rate: number) => {
-      if (isFreeTimeMultiplier(rate)) return tp('free');
-      return `${formatRate(rate)}${tp('unit_multiplier')}${rate < 1 ? ` (${tp('discount_percent_off', { percent: Number(((1 - rate) * 100).toFixed(1)), discount: Number((rate * 10).toFixed(2)) })})` : ''}`;
-    };
-
+  const renderScheduleBadge = (model: MarketplaceModel) => {
+    const ext = safeParseJson(model.billing?.extended_config);
+    if (ext?.enable_time_multipliers !== true || !Array.isArray(ext.time_multipliers) || !ext.time_multipliers.length) return null;
     return (
-      <Tooltip title={
-        <div style={{ padding: '6px 4px', minWidth: 230 }}>
-          <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 4, display: 'flex', alignItems: 'center', gap: 4 }}>
-            <Clock style={{ width: 12, height: 12 }} />
-            <span>
-              {isDual
-                ? tp('dual_schedule_enabled', '双重分时段优惠已启用')
-                : hasMultipliers
-                  ? tp('time_multiplier_enabled')
-                  : tp('discount_schedule_enabled', '模型时段折扣已启用')}
-            </span>
-          </div>
-          {isDual && (
-            <div style={{ fontSize: 11, marginBottom: 6, opacity: 0.85, lineHeight: 1.4 }}>
-              {tp('dual_schedule_formula', '实际结算价 = 默认原价 × 计费时段倍率 × 模型时段折扣')}
-            </div>
-          )}
-          {hasMultipliers && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-              {isDual && (
-                <div style={{ fontSize: 11, fontWeight: 600, opacity: 0.9, marginTop: 2 }}>
-                  {tp('billing_time_multiplier_sub', '计费规则 · 时段倍率')}
-                </div>
-              )}
-              {!isDual && billingExt.invert_time_multipliers ? (
-                <div style={{ fontSize: 11, marginBottom: 4, opacity: 0.85, lineHeight: 1.4 }}>{tp('time_multiplier_invert_note')}</div>
-              ) : null}
-              {multipliers.map((tm: any, idx: number) => {
-                const meta = marketplaceMultiplierMeta(tm, !!billingExt.invert_time_multipliers, i18n.language, Number(billingExt.invert_remainder_multiplier));
-                return (
-                  <div key={idx} style={{ fontSize: 11, display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-                    <span>{meta.allDay ? tp('all_day') : `${tm.start} ~ ${tm.end}`} {meta.daysText ? `(${meta.daysText})` : ''}</span>
-                    <span style={{ color: meta.selected < 1 ? '#52c41a' : '#faad14', fontWeight: 600 }}>
-                      {formatTooltipRate(meta.selected)}
-                    </span>
-                  </div>
-                );
-              })}
-              {showBillingRem && (
-                <div style={{ fontSize: 11, display: 'flex', justifyContent: 'space-between', gap: 12, paddingTop: 3, borderTop: '1px dashed rgba(255,255,255,0.15)' }}>
-                  <span>{tp('unplanned_period', '标准时间段')}</span>
-                  <span style={{ color: billingRemRate < 1 ? '#52c41a' : '#faad14', fontWeight: 600 }}>
-                    {formatTooltipRate(billingRemRate)}
-                  </span>
-                </div>
-              )}
-            </div>
-          )}
-          {hasDiscountSchedule && (
-            <div style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 3,
-              marginTop: isDual ? 6 : 0,
-              paddingTop: isDual ? 6 : 0,
-              borderTop: isDual ? '1px solid rgba(255,255,255,0.18)' : 'none',
-            }}>
-              {isDual && (
-                <div style={{ fontSize: 11, fontWeight: 600, opacity: 0.9 }}>
-                  {tp('model_discount_schedule_sub', '模型配置 · 时段折扣')}
-                </div>
-              )}
-              {discountSched.slots.map((slot, idx) => (
-                <div key={idx} style={{ fontSize: 11, display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-                  <span>{slot.all_day ? tp('all_day') : `${slot.start} ~ ${slot.end}`} {slot.daysText ? `(${slot.daysText})` : ''}</span>
-                  <span style={{ color: slot.global_discount < 1 ? '#52c41a' : '#faad14', fontWeight: 600 }}>
-                    {formatTooltipRate(slot.global_discount)}
-                  </span>
-                </div>
-              ))}
-              {discountSched.hasUnplannedPeriod && (
-                <div style={{ fontSize: 11, display: 'flex', justifyContent: 'space-between', gap: 12, paddingTop: 3, borderTop: '1px dashed rgba(255,255,255,0.15)' }}>
-                  <span>{tp('unplanned_period', '标准时间段')}</span>
-                  <span style={{ color: discountSched.baseGlobalDiscount < 1 ? '#52c41a' : '#faad14', fontWeight: 600 }}>
-                    {formatTooltipRate(discountSched.baseGlobalDiscount)}
-                  </span>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      }>
-        <Tag
-          onClick={(e) => e.stopPropagation()}
-          style={{
-            margin: 0,
-            padding: '0 7px',
-            fontSize: 11,
-            lineHeight: '18px',
-            height: 20,
-            borderRadius: 8,
-            background: isLight ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.08)',
-            color: isLight ? '#374151' : 'rgba(255,255,255,0.82)',
-            border: isLight ? '1px solid rgba(0,0,0,0.08)' : '1px solid rgba(255,255,255,0.14)',
-            flexShrink: 0,
-          }}
-        >
-          {tp('offpeak_discount')}
-        </Tag>
+      <Tooltip trigger={['hover', 'focus', 'click']} title={() => <BillingSchedule ext={ext} brief />}>
+        <button type="button" className="mp-schedule-toggle" aria-label={tp('time_multiplier') + ' · ' + model.model_id}>
+          <Clock size={12} aria-hidden />{tp('time_multiplier')}
+        </button>
       </Tooltip>
     );
   };
-
 
   const renderBillingInvalid = () => (
     <Tooltip title={tp('billing_invalid_tip', '该模型未配置有效计费，暂不可调用')}>
@@ -3204,7 +2316,7 @@ const ModelMarketplace: React.FC = () => {
         padding: '2px 8px',
         borderRadius: 4,
         background: 'rgba(255,77,79,0.08)',
-        color: '#ff4d4f',
+        color: 'var(--ui-error)',
         border: '1px solid rgba(255,77,79,0.3)',
         whiteSpace: 'nowrap',
       }}>
@@ -3215,7 +2327,7 @@ const ModelMarketplace: React.FC = () => {
 
   const renderUniversalPriceDetailsInner = (variant: any, subRate: number = 1) => {
     if (variant.billing_invalid) return renderBillingInvalid();
-    const billing = variant.billing || getFallbackBilling(variant);
+    const billing = variant.billing;
     if (!billing) return <span style={{ color: c.text3, fontSize: 13 }}>{tp('unconfigured', 'Unconfigured')}</span>;
 
     const isTokens = billing.billing_type === 'tokens';
@@ -3224,59 +2336,50 @@ const ModelMarketplace: React.FC = () => {
     const br = billing.billing_rule;
 
     const ext = safeParseJson(billing.extended_config);
-    const tiers = safeParseJson(billing.pricing_tiers, []);
+    const tiers = usesPricingTiers(br) ? safeParseJson(billing.pricing_tiers, []) : [];
+    const billingLabel = (key: string) => translateBillingKey(key, tp, uiLang !== 'zh' && uiLang !== 'zh-TW');
 
-    const imgRefStr = ext.image_ref_multiplier && ext.image_ref_multiplier !== 1 ? ` (${tp('img2img', '图生图')}×${ext.image_ref_multiplier})` : '';
+    if (isTokens) {
+      const quote = tokenPricing(billing, ext, tiers);
+      if (quote.disabled) return <span>{tp('gpt_billing_disabled')}</span>;
+      if (quote.free) return <span>{tp('free')}</span>;
+      if (!quote.summary.length && !quote.searchRate) return <span>{tp('unconfigured')}</span>;
+      return (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {quote.sections.map(({ rows, limit }, index) => {
+            let title = br === 'kimi_chat' ? tp('kimi_chat_rates') : br === 'claude' ? tp('claude_rates') : '';
+            if (limit) {
+              const input = limit.input > 0 ? '≤' + formatDecimal(limit.input) + 'K' : tp('unlimited');
+              title = tp('tier') + ' ' + (index + 1) + ' · ' + tp('input') + ' ' + input;
+              if (limit.output > 0) title += ' · ' + tp('output') + ' ≤' + formatDecimal(limit.output) + 'K';
+            }
+            const items = rows.map(({ label, price, resolution, when, compact }) => {
+              const context = resolution ? billingLabel(resolution) : when ? tp(when) : '';
+              return {
+                label: context ? context + ' (' + tp(label) + ')' : tp(label),
+                price, unit: '/ 1M',
+                showZero: !!limit || br === 'multimodal' || br === 'gpt_billing' || compact === 'starts_at',
+              };
+            });
+            const offline = br === 'seedance1.5pro' ? ext.offline_discount ?? 0.5 : undefined;
+            return (
+              <React.Fragment key={index}>
+                {renderPriceGridTable(title, items, variant, offline, tp('offline_discount_prefix'), subRate)}
+              </React.Fragment>
+            );
+          })}
+          {quote.searchRate > 0 && renderPriceGridTable('', [searchPriceItem(quote.searchRate)], variant, undefined, undefined, subRate)}
+        </div>
+      );
+    }
 
-    // 1. 如果有阶梯定价
+    const extra = extraImageItem(billing, ext);
+    const imgRefStr = br === 'per_image' && ext.image_ref_multiplier != null && Number(ext.image_ref_multiplier) !== 1
+      ? ` (${tp('img2img', '图生图')}×${ext.image_ref_multiplier})` : '';
+
     if (tiers.length > 0) {
-      // 如果是 tokens 相关的已知阶梯
-      if (isTokens && (br === 'tiered' || br === 'doubao_chat')) {
-        const hasFast = br === 'doubao_chat' && tiers.some((t: any) => t.fast_prompt_rate > 0 || t.fast_completion_rate > 0);
-        return (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {tiers.map((tier: any, idx: number) => {
-              const pLabel = tier.max_prompt_tokens ? `≤${tier.max_prompt_tokens}k` : tp('unlimited');
-              const cLabel = tier.max_completion_tokens ? `≤${tier.max_completion_tokens}k` : tp('unlimited');
-              let title = `${tp('tier')} ${idx + 1}: ${tp('input')} ${pLabel}`;
-              if (tier.max_completion_tokens) {
-                title += ` | ${tp('output')} ${cLabel}`;
-              }
-              const items: any[] = [];
-              items.push({ label: tp('text_input'), price: tier.prompt_rate, unit: '/ 1M' });
-              items.push({ label: tp('text_output'), price: tier.completion_rate, unit: '/ 1M' });
-              if (tier.audio_prompt_rate > 0) items.push({ label: tp('audio_input'), price: tier.audio_prompt_rate, unit: '/ 1M' });
-              if (tier.cached_rate > 0) items.push({ label: tp('cache_read'), price: tier.cached_rate, unit: '/ 1M' });
-              if (tier.cache_write_rate > 0) items.push({ label: tier.cache_write_1h_rate > 0 ? tp('cache_write_5m_short', '写缓(5m)') : tp('cache_write'), price: tier.cache_write_rate, unit: '/ 1M' });
-              if (tier.cache_write_1h_rate > 0) items.push({ label: tp('cache_write_1h_short', '写缓(1h)'), price: tier.cache_write_1h_rate, unit: '/ 1M' });
-              if (tier.audio_cached_rate > 0) items.push({ label: tp('audio_cache'), price: tier.audio_cached_rate, unit: '/ 1M' });
-              if (hasFast) {
-                if (tier.fast_prompt_rate > 0) items.push({ label: tp('low_latency_prompt'), price: tier.fast_prompt_rate || tier.prompt_rate, unit: '/ 1M' });
-                if (tier.fast_completion_rate > 0) items.push({ label: tp('low_latency_completion'), price: tier.fast_completion_rate || tier.completion_rate, unit: '/ 1M' });
-                if (tier.fast_cached_rate > 0) items.push({ label: tp('low_latency_cache'), price: tier.fast_cached_rate, unit: '/ 1M' });
-                if (tier.fast_audio_prompt_rate > 0) items.push({ label: tp('low_latency_audio_prompt'), price: tier.fast_audio_prompt_rate, unit: '/ 1M' });
-                if (tier.fast_audio_cached_rate > 0) items.push({ label: tp('low_latency_audio_cache'), price: tier.fast_audio_cached_rate, unit: '/ 1M' });
-              }
-              return <div key={idx}>{renderPriceGridTable(title, items, variant, undefined, undefined, subRate)}</div>;
-            })}
-          </div>
-        );
-      }
-
-      // 其它阶梯情况，如 image_resolution, image_size_pixel, video_resolution, video_quality 等
       const items: any[] = [];
-      const unit = isDuration ? resolveDurationUnit(br, ext) : (isRequests ? tp('unit_per_image') : tp('unit_per_request'));
-      let freeImageLine: React.ReactNode = null;
-      if ((br === 'volc_seedream_pro' || br === 'minimax_h3' || br === 'video_seconds_io' || br === 'video_seconds_ref') && Number(billing.prompt_rate) > 0) {
-        const freeCount = resolveFreeImageCount(ext.free_image_count, br);
-        freeImageLine = (
-          <>
-            {tp('free_images_then_extra', { n: freeCount })}
-            {formatMarketplacePrice(Number(billing.prompt_rate) * subRate, variant)}
-            {tp('unit_per_image')}
-          </>
-        );
-      }
+      const unit = isDuration ? resolveDurationUnit(br, ext) : tp(requestUnitKey(br));
       tiers.filter((tier: any) => tier.enabled !== false).forEach((tier: any) => {
         let label = tp('specification');
         if (tier.resolution && tier.fps_range) {
@@ -3286,7 +2389,10 @@ const ModelMarketplace: React.FC = () => {
         } else if (tier.size) {
           label = tier.size;
         } else if (tier.max_pixels_wan !== undefined) {
-          label = `${tp('output_total_pixels')} <= ${tier.max_pixels_wan}${tp('ten_thousand_suffix')}`;
+          const limit = ['zh', 'zh-TW', 'ja', 'ko'].includes(uiLang)
+            ? `${tier.max_pixels_wan}${tp('ten_thousand_suffix')}`
+            : (Number(tier.max_pixels_wan) * 10000).toLocaleString(locale);
+          label = `${tp('output_total_pixels')} ≤ ${limit}`;
         }
         if (tier.quality_pricing) {
           items.push({ label: `${label} (${tp('quality_low')})`, price: tier.rate_low, unit });
@@ -3295,17 +2401,9 @@ const ModelMarketplace: React.FC = () => {
         } else if (br === 'image_resolution_io') {
           items.push({ label: `${label} ${tp('image_input')}`, price: tier.input_rate, unit });
           items.push({ label: `${label} ${tp('image_generation')}`, price: tier.rate, unit });
-        } else if (br === 'video_seconds_io') {
-          items.push({ label: `${label} ${tp('video_input')}`, price: tier.input_rate, unit });
-          items.push({ label: `${label} ${tp('video_generation')}`, price: tier.rate, unit });
-        } else if (br === 'video_seconds_ref') {
-          if (ext.enable_video_ref !== false && (tier.rate_no_ref !== undefined || tier.rate_ref !== undefined)) {
-            items.push({ label: `${label} ${tp('no_ref_generation', '无参考-生成')}`, price: tier.rate_no_ref ?? tier.rate, unit });
-            items.push({ label: `${label} ${tp('with_ref_input', '有参考-输入')}`, price: tier.input_rate_ref ?? tier.input_rate, unit });
-            items.push({ label: `${label} ${tp('with_ref_generation', '有参考-生成')}`, price: tier.rate_ref ?? tier.rate, unit });
-          } else {
-            items.push({ label: `${label} ${tp('video_input')}`, price: tier.input_rate, unit });
-            items.push({ label: `${label} ${tp('video_generation')}`, price: tier.rate, unit });
+        } else if (br === 'video_seconds_io' || br === 'video_seconds_ref') {
+          for (const [key, price] of videoSecondPrices(tier, br, ext)) {
+            items.push({ label: `${label} ${tp(key)}`, price, unit });
           }
         } else {
           items.push({ label, price: tier.rate, unit });
@@ -3314,208 +2412,62 @@ const ModelMarketplace: React.FC = () => {
           }
         }
       });
-      if (freeImageLine || items.length > 0) {
-        return (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            {freeImageLine && (
-              <div style={{ fontSize: 11, color: c.text1, whiteSpace: 'normal', lineHeight: 1.5 }}>{freeImageLine}</div>
-            )}
-            {renderPriceGridTable(isDuration ? tp('duration_by_resolution') : '', items, variant, undefined, undefined, subRate)}
-            {imgRefStr && <div style={{ fontSize: 11, color: c.text3, marginTop: 2 }}>{imgRefStr}</div>}
-          </div>
-        );
+      if (items.some(item => Number(item.price) > 0)) {
+        if (extra) items.push(extra);
+        return renderPriceGridTable(isDuration ? tp('duration_by_resolution') : '', items, variant, undefined, undefined, subRate);
       }
     }
 
-    // 2. 如果有自定义价格表 (price_table 或 resolution_rates)
-    const pt = ext.price_table || ext.resolution_rates;
-    if (pt && typeof pt === 'object') {
-      const disabledKeys: string[] = Array.isArray(ext.price_table_disabled) ? ext.price_table_disabled : [];
-      const items: any[] = [];
-      const unit = isDuration ? resolveDurationUnit(br, ext) : (variant.type_name?.includes('图') || isRequests ? tp('unit_per_image') : tp('unit_per_request'));
-
-      // 扁平化遍历 price_table 或 resolution_rates
-      const resDiscountMap = (br === 'seedance2.0' && variant?.resolution_discounts && typeof variant.resolution_discounts === 'object')
-        ? variant.resolution_discounts as Record<string, number>
-        : null;
-      const baseGlobalDisc = variant?.base_global_discount != null ? Number(variant.base_global_discount) : variant?.global_discount;
-      const audioOrder = ['text', 'ref_no_video', 'ref_video', 'dubbing', 'separate'];
-      const sortEntries = (obj: any, prefix: string) => {
-        const entries = Object.entries(obj);
-        if (prefix === '' && br === 'volc_audio_gen') {
-          entries.sort(([a], [b]) => {
-            const ia = audioOrder.indexOf(a.trim().toLowerCase());
-            const ib = audioOrder.indexOf(b.trim().toLowerCase());
-            return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || a.localeCompare(b);
-          });
-        }
-        return entries;
-      };
-      const traverseTable = (obj: any, prefix = '') => {
-        sortEntries(obj, prefix).forEach(([key, val]) => {
-          if (disabledKeys.includes(key)) return;
-          const label = prefix ? `${prefix} | ${key}` : key;
-          const isAudioText = br === 'volc_audio_gen' && !prefix && key.trim().toLowerCase() === 'text';
-          const friendlyLabel = isAudioText
-            ? tp('billing_key_audio_text', '文生音频')
-            : translateBillingKey(label, tp, uiLang !== 'zh' && uiLang !== 'zh-TW');
-          if (typeof val === 'number') {
-            items.push({ label: friendlyLabel, price: val, unit });
-          } else if (val && typeof val === 'object') {
-            const valAny = val as any;
-            // 针对 resolution_rates 中 with_video / without_video 的特殊处理
-            if (valAny.with_video !== undefined || valAny.without_video !== undefined) {
-              const normKey = key.trim().toLowerCase();
-              const resDisc = resDiscountMap
-                ? (resDiscountMap[normKey] !== undefined ? Number(resDiscountMap[normKey]) : baseGlobalDisc)
-                : undefined;
-              if (valAny.with_video !== undefined) items.push({ label: `${friendlyLabel} (${tp('with_video_short')})`, price: valAny.with_video, unit: '/ 1M', itemDiscount: resDisc });
-              if (valAny.without_video !== undefined) items.push({ label: `${friendlyLabel} (${tp('without_video_short')})`, price: valAny.without_video, unit: '/ 1M', itemDiscount: resDisc });
-            } else {
-              traverseTable(val, label);
-            }
-          }
-        });
-      };
-
-      traverseTable(pt);
-      const discount = br === 'vidu_video' ? ext.offpeak_discount : undefined;
-      if (items.length > 0) {
-        return renderPriceGridTable('', items, variant, discount, undefined, subRate);
+    const table = tableRates(ext, br);
+    if (table.length > 0) {
+      const unit = isDuration ? resolveDurationUnit(br, ext) : tp(requestUnitKey(br));
+      if (br === 'volc_audio_gen') {
+        const order = ['text', 'ref_no_video', 'ref_video', 'dubbing', 'separate'];
+        const rank = (key: string) => {
+          const index = order.indexOf(key.trim().toLowerCase());
+          return index < 0 ? order.length : index;
+        };
+        table.sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b));
       }
+      const items = table.map(([key, price]) => ({
+        label: br === 'volc_audio_gen' && key.trim().toLowerCase() === 'text'
+          ? tp('billing_key_audio_text', '文生音频') : billingLabel(key),
+        price, unit,
+      }));
+      const discount = br === 'vidu_video' && Number(ext.offpeak_discount) < 1 ? ext.offpeak_discount : undefined;
+      return renderPriceGridTable('', items, variant, discount, undefined, subRate);
     }
 
-    // 针对特定规则且无大表的特探 (seedance1.5pro, seedance1.0, volcengine)
-    if (isTokens) {
-      if (br === 'kimi_chat' || br === 'claude') {
-        const isKimi = br === 'kimi_chat';
-        const pRate = Number(billing.prompt_rate) || 0;
-        const cRate = Number(billing.completion_rate) || 0;
-        const cacheRead = isKimi ? (Number(billing.cached_rate) || 0) : (Number(billing.claude_cache_read_rate) || Number(ext.claude_cache_read_rate) || 0);
-        const write5m = isKimi ? (ext.cache_write_rate !== undefined ? Number(ext.cache_write_rate) : pRate) : (Number(billing.claude_cache_creation_rate) || Number(ext.claude_cache_creation_rate) || 0);
-        const write1h = isKimi ? (ext.cache_write_1h_rate !== undefined ? Number(ext.cache_write_1h_rate) : (pRate * 2)) : (Number(ext.claude_cache_creation_1h_rate) || 0);
-        const items: { label: string; price: number; unit: string }[] = [];
-        if (pRate > 0) items.push({ label: tp('input', '输入'), price: pRate, unit: '/ 1M' });
-        if (cRate > 0) items.push({ label: tp('output', '输出'), price: cRate, unit: '/ 1M' });
-        if (cacheRead > 0) items.push({ label: tp('cache_read_short', '读缓'), price: cacheRead, unit: '/ 1M' });
-        if (write5m > 0) items.push({ label: write1h > 0 ? tp('cache_write_5m_short', '写缓(5m)') : tp('cache_write_short', '写缓'), price: write5m, unit: '/ 1M' });
-        if (write1h > 0) items.push({ label: tp('cache_write_1h_short', '写缓(1h)'), price: write1h, unit: '/ 1M' });
-        const tableTitle = isKimi ? tp('kimi_chat_rates', 'Kimi 上下文缓存计费') : tp('claude_rates', 'Claude 计费');
-        return renderPriceGridTable(tableTitle, items, variant, undefined, undefined, subRate);
-      }
-      if (br === 'gpt_billing') {
-        const gptConfig = (ext && typeof ext.gpt_config === 'object' && ext.gpt_config !== null) ? ext.gpt_config : {};
-        const items: { label: string; price: number; unit: string }[] = [];
-        const configKeys = [
-          { key: 'input_text', label: tp('input_text') },
-          { key: 'cached_input_text', label: tp('input_text_cache') },
-          { key: 'input_image', label: tp('input_image') },
-          { key: 'cached_input_image', label: tp('input_image_cache') },
-          { key: 'output_image', label: tp('output_image') },
-        ];
-        configKeys.forEach(item => {
-          const cfg = gptConfig[item.key];
-          if (cfg && cfg.enabled) {
-            items.push({ label: item.label, price: cfg.rate, unit: '/ 1M' });
-          }
-        });
-        return renderPriceGridTable('', items, variant, undefined, undefined, subRate);
-      }
-      if (br === 'multimodal') {
-        const items = [
-          { label: tp('text_input'), price: billing.prompt_rate, unit: '/ 1M' },
-          { label: tp('image_input'), price: ext.image_prompt_rate, unit: '/ 1M' },
-          { label: tp('text_output'), price: billing.completion_rate, unit: '/ 1M' },
-          { label: tp('image_output', '图片输出'), price: ext.image_completion_rate, unit: '/ 1M' },
-        ];
-        return renderPriceGridTable('', items, variant, undefined, undefined, subRate);
-      }
-      if (br === 'seedance1.5pro') {
-        const items = [
-          { label: tp('with_audio'), price: ext.audio_rate, unit: '/ 1M' },
-          { label: tp('without_audio'), price: ext.base_rate, unit: '/ 1M' }
-        ];
-        return renderPriceGridTable('', items, variant, ext.offline_discount, tp('offline_discount_prefix'), subRate);
-      }
-      if (br === 'seedance1.0') {
-        const items = [
-          { label: tp('online'), price: ext.online_rate, unit: '/ 1M' },
-          { label: tp('offline'), price: ext.offline_rate, unit: '/ 1M' }
-        ];
-        return renderPriceGridTable('', items, variant, undefined, undefined, subRate);
-      }
-      if (br === 'volcengine') {
-        const items = [];
-        if (ext.volc_video_enabled) items.push({ label: tp('with_video'), price: ext.volc_video_rate, unit: '/ 1M' });
-        if (ext.volc_audio_enabled) items.push({ label: tp('with_audio'), price: ext.volc_audio_rate, unit: '/ 1M' });
-        if (ext.volc_base_enabled) items.push({ label: tp('text_only'), price: ext.volc_base_rate, unit: '/ 1M' });
-        return renderPriceGridTable('', items, variant, undefined, undefined, subRate);
-      }
+    if (isDuration && br === 'fal_ref_video') {
+      const items = falPriceItems(Number(billing.duration_rate), ext);
+      if (items.length) return renderPriceGridTable('', items, variant, undefined, undefined, subRate);
     }
 
     if (isDuration && br === 'kling_video') {
-      const mm = ext.mode_multipliers || {};
-      const sm = ext.sound_multipliers || {};
-      const vm = ext.video_ref_multipliers || {};
       const items = [
         { label: tp('base_unit_price'), price: billing.duration_rate, unit: tp('unit_per_second') },
-        { label: tp('standard_mode_multiplier'), price: mm.std ?? 1.0, unit: tp('unit_multiplier') },
-        { label: tp('pro_mode_multiplier'), price: mm.pro ?? 1.33, unit: tp('unit_multiplier') },
-        { label: tp('resolution_2k_multiplier'), price: mm['2k'] ?? 1.5, unit: tp('unit_multiplier') },
-        { label: tp('resolution_4k_multiplier'), price: mm['4k'] ?? 2.0, unit: tp('unit_multiplier') },
-        { label: tp('sound_on_multiplier'), price: sm.on ?? 1.5, unit: tp('unit_multiplier') },
-        { label: tp('sound_off_multiplier'), price: sm.off ?? 1.0, unit: tp('unit_multiplier') },
-        { label: tp('with_reference_video_multiplier'), price: vm.yes ?? 1.5, unit: tp('unit_multiplier') },
-        { label: tp('without_reference_video_multiplier'), price: vm.no ?? 1.0, unit: tp('unit_multiplier') }
+        ...klingMultipliers(ext).map(([key, price]) => ({ label: tp(key), price, unit: tp('unit_multiplier') })),
       ];
       return renderPriceGridTable(tp('kling_video_multiplier_details'), items, variant, undefined, undefined, subRate);
     }
 
     if (isDuration && br === 'kling4_video') {
-      const resRates = ext.resolution_rates || {};
-      const items: any[] = [];
-      Object.entries(resRates).forEach(([res, rates]: [string, any]) => {
-        if (rates?.with_input !== undefined) {
-          items.push({ label: `${res.toUpperCase()} (含视频输入)`, price: rates.with_input, unit: tp('unit_per_second') });
-        }
-        if (rates?.no_input !== undefined) {
-          items.push({ label: `${res.toUpperCase()} (无视频输入)`, price: rates.no_input, unit: tp('unit_per_second') });
-        }
-      });
-      return renderPriceGridTable('可灵 4.0 视频计费阶梯', items, variant, undefined, undefined, subRate);
+      const items = kling4Rates(ext).flatMap(({ resolution, withInput, noInput }) => [
+        { label: `${resolution.toUpperCase()} (${tp('with_input_video')})`, price: withInput, unit: tp('unit_per_second') },
+        { label: `${resolution.toUpperCase()} (${tp('without_input_video')})`, price: noInput, unit: tp('unit_per_second') },
+      ]);
+      return renderPriceGridTable(tp('kling4_rates'), items, variant, undefined, undefined, subRate);
     }
 
-    // 3. 兜底，展示所有的非零基础单价
     const items: any[] = [];
-    const pRate = billing.prompt_rate ? Number(billing.prompt_rate) : 0;
-    const cRate = billing.completion_rate ? Number(billing.completion_rate) : 0;
-    const fRate = billing.fixed_rate ? Number(billing.fixed_rate) : 0;
-    const dRate = billing.duration_rate ? Number(billing.duration_rate) : 0;
-    const cacheVal = Number(billing.cached_rate) || 0;
-    const ccCreate = Number(billing.claude_cache_creation_rate) || Number(ext.claude_cache_creation_rate) || Number(ext.cache_write_rate) || 0;
-    const ccCreate1h = Number(ext.claude_cache_creation_1h_rate) || Number(ext.cache_write_1h_rate) || 0;
-    const ccRead = Number(billing.claude_cache_read_rate) || Number(ext.claude_cache_read_rate) || 0;
-    const videoOutRate = Number(ext.video_output_rate) || 0;
-
-    if (pRate > 0 || cRate > 0 || cacheVal > 0 || ccCreate > 0 || ccCreate1h > 0 || ccRead > 0 || videoOutRate > 0) {
-      if (pRate > 0) items.push({ label: tp('input', '输入'), price: pRate, unit: '/ 1M' });
-      if (cRate > 0) items.push({ label: tp('output', '输出'), price: cRate, unit: '/ 1M' });
-      const effRead = cacheVal > 0 ? cacheVal : ccRead;
-      if (effRead > 0) items.push({ label: tp('cache_read_short', '读缓'), price: effRead, unit: '/ 1M' });
-      if (ccCreate > 0) items.push({ label: ccCreate1h > 0 ? tp('cache_write_5m_short', '写缓(5m)') : tp('cache_write_short', '写缓'), price: ccCreate, unit: '/ 1M' });
-      if (ccCreate1h > 0) items.push({ label: tp('cache_write_1h_short', '写缓(1h)'), price: ccCreate1h, unit: '/ 1M' });
-      if (videoOutRate > 0) items.push({ label: tp('video_generation', '视频输出'), price: videoOutRate, unit: '/ 1M' });
-    } else if (fRate > 0) {
-      const isImageRule = ['per_image', 'vidu_image', 'image_resolution', 'image_size_pixel', 'volc_seedream_pro'].includes(br || '') ||
-        (br || '').includes('image') ||
-        (variant.type_name || '').includes('图片') ||
-        (variant.type_name || '').includes('图像') ||
-        (variant.type_name || '').includes('Image');
-      const unit = isImageRule ? tp('unit_per_image') : (br === 'characters' ? tp('unit_per_10k_chars') : tp('unit_per_request'));
-      items.push({ label: tp('fixed_rate'), price: fRate, unit });
-    } else if (dRate > 0) {
+    const fRate = Number(billing.fixed_rate);
+    const dRate = Number(billing.duration_rate);
+    if (isRequests && fRate > 0) {
+      items.push({ label: tp('fixed_rate'), price: fRate, unit: tp(requestUnitKey(br)) });
+    } else if (isDuration && dRate > 0) {
       items.push({ label: tp('duration_rate'), price: dRate, unit: resolveDurationUnit(br, ext) });
     }
+    if (extra) items.push(extra);
 
     if (items.length > 0) {
       return (
@@ -3526,506 +2478,11 @@ const ModelMarketplace: React.FC = () => {
       );
     }
 
-    // 啥费率都没有
+    const baseRate = isRequests ? billing.fixed_rate : isDuration ? billing.duration_rate : null;
+    const free = baseRate != null && baseRate !== '' && Number(baseRate) === 0;
     return (
       <div style={{ display: 'flex', alignItems: 'baseline', gap: 6 }}>
-        <span style={{ fontSize: 16, fontWeight: 600 }}>{tp('free')}</span>
-      </div>
-    );
-  };
-
-  const getClockTimeInTz = (tz: string): string => {
-    try {
-      return new Date().toLocaleTimeString('zh-CN', {
-        timeZone: tz,
-        hour12: false,
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-      });
-    } catch (e) {
-      return new Date().toLocaleTimeString('zh-CN', { hour12: false });
-    }
-  };
-
-  const LiveTimeMultiplierFooter: React.FC<{
-    siteTimezone: string;
-    siteTimezoneOffset: string;
-    isLight: boolean;
-    c: any;
-  }> = ({ siteTimezone, siteTimezoneOffset, isLight, c }) => {
-    const [liveClock, setLiveClock] = useState(() => getClockTimeInTz(siteTimezone));
-
-    useEffect(() => {
-      const timer = setInterval(() => {
-        setLiveClock(getClockTimeInTz(siteTimezone));
-      }, 1000);
-      return () => clearInterval(timer);
-    }, [siteTimezone]);
-
-    return (
-      <div style={{
-        display: 'flex',
-        alignItems: 'center',
-        gap: 6,
-        padding: '5px 12px',
-        background: isLight ? '#f9fafb' : 'rgba(255,255,255,0.015)',
-        borderTop: `1px solid ${c.cardBorder}`,
-        fontSize: 11,
-        color: c.text3,
-        lineHeight: 1.4,
-      }}>
-        <Info style={{ width: 11, height: 11, flexShrink: 0, color: c.text3 }} />
-        <span>
-          {tp('live_timezone_note_prefix', '计费时间段按站点运营时区')} ({tp('live_timezone_current_time', '当前时间')} <span style={{ color: c.text2 }} title={siteTimezone}>{liveClock} {siteTimezoneOffset}</span>)
-        </span>
-      </div>
-    );
-  };
-
-  const renderTimeScheduleCard = (variant: any, ext: any) => {
-    const multipliers = ext?.enable_time_multipliers && Array.isArray(ext?.time_multipliers) ? ext.time_multipliers : [];
-    const showMultipliers = multipliers.length > 0;
-    const lang = i18n.language;
-    const discountSchedule = parseVariantDiscountSchedule(variant, lang);
-    const showDiscountSchedule = discountSchedule.enabled;
-    if (!showMultipliers && !showDiscountSchedule) return null;
-
-    const isDual = showMultipliers && showDiscountSchedule;
-    const isInvert = !!ext?.invert_time_multipliers;
-    const remOk = ext?.invert_remainder_multiplier != null && Number.isFinite(Number(ext.invert_remainder_multiplier)) && Number(ext.invert_remainder_multiplier) >= 0;
-    const billingCoveredDays = new Set<number>();
-    multipliers.forEach((tm: any) => {
-      if (tm?.all_day) normalizeWeekdays(tm?.days).forEach((d) => billingCoveredDays.add(d));
-    });
-    const hasRemainderRow = showMultipliers && (remOk || isInvert || billingCoveredDays.size < 7);
-    const effectiveRemainderRate = remOk ? Number(ext.invert_remainder_multiplier) : invertRemainderFromExt(ext);
-
-    const siteTimezone = settings?.site?.default_timezone?.trim() || 'Asia/Shanghai';
-    const siteTimezoneOffset = (() => {
-      if (!siteTimezone) return 'UTC+8';
-      if (siteTimezone === 'UTC') return 'UTC+0';
-      if (siteTimezone.startsWith('UTC') || siteTimezone.startsWith('GMT')) {
-        return siteTimezone.replace('GMT', 'UTC');
-      }
-      if (siteTimezone.match(/^[+-]\d/)) {
-        return `UTC${siteTimezone}`;
-      }
-      try {
-        const date = new Date();
-        const str = date.toLocaleString('en-US', { timeZone: siteTimezone, timeZoneName: 'shortOffset' });
-        const match = str.match(/(GMT|UTC)([+-]\d{1,2}(:\d{2})?)/);
-        if (match && match[2]) return `UTC${match[2]}`;
-        if (str.includes('GMT') || str.includes('UTC')) return 'UTC+0';
-      } catch (e) {}
-      return 'UTC+8';
-    })();
-
-    const { weekday: curWeekday, minutes: curMinutes } = getSiteClockParts(siteTimezone);
-    const activeMultiplierIdx = showMultipliers ? findActiveTimeRuleIndex(multipliers, curWeekday, curMinutes) : -2;
-    const currentBillingRate = showMultipliers
-      ? resolveTimeMultiplierAt(multipliers, isInvert, curWeekday, curMinutes, remOk ? Number(ext.invert_remainder_multiplier) : null)
-      : 1;
-
-    const discountRules: TimeMultiplierRule[] = discountSchedule.slots.map((s) => ({
-      all_day: s.all_day,
-      start: s.start,
-      end: s.end,
-      days: s.days,
-      multiplier: s.global_discount,
-    }));
-    const activeDiscountIdx = showDiscountSchedule ? findActiveTimeRuleIndex(discountRules, curWeekday, curMinutes) : -2;
-    const currentDiscountRate = showDiscountSchedule
-      ? resolveTimeMultiplierAt(discountRules, false, curWeekday, curMinutes, discountSchedule.baseGlobalDiscount)
-      : 1;
-    const combinedRate = currentBillingRate * currentDiscountRate;
-    const renderActiveSlotPill = () => (
-      <span style={{
-        fontSize: 10,
-        fontWeight: 600,
-        lineHeight: '15px',
-        padding: '0 5px',
-        borderRadius: 3,
-        background: isLight ? 'rgba(0, 0, 0, 0.06)' : 'rgba(255, 255, 255, 0.12)',
-        color: c.text1,
-        border: `1px solid ${isLight ? 'rgba(0, 0, 0, 0.15)' : 'rgba(255, 255, 255, 0.2)'}`,
-        whiteSpace: 'nowrap',
-      }}>
-        {tp('current_active_slot', '当前生效')}
-      </span>
-    );
-
-    const renderRateBadge = (rate: number, _isRemainder = false) => {
-      if (isFreeTimeMultiplier(rate)) {
-        return (
-          <span style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 5,
-            fontSize: 11,
-            padding: '1px 7px',
-            borderRadius: 4,
-            background: isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)',
-            color: c.text1,
-            border: `1px solid ${c.cardBorder}`,
-            lineHeight: '16px',
-            whiteSpace: 'nowrap',
-            fontWeight: 600,
-          }}>
-            {tp('free')}
-          </span>
-        );
-      }
-      const isDiscount = rate < 1;
-      const isBaseline = Math.abs(rate - 1) < 0.001;
-
-      if (isDiscount) {
-        return (
-          <span style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            fontSize: 11,
-            padding: '1px 7px',
-            borderRadius: 4,
-            background: isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)',
-            color: c.text1,
-            border: `1px solid ${c.cardBorder}`,
-            lineHeight: '16px',
-            whiteSpace: 'nowrap',
-          }}>
-            <span style={{ fontWeight: 600 }}>
-              {formatRate(rate)}x
-            </span>
-          </span>
-        );
-      }
-
-      if (isBaseline) {
-        return (
-          <span style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 5,
-            fontSize: 11,
-            padding: '1px 7px',
-            borderRadius: 4,
-            background: 'transparent',
-            color: c.text3,
-            border: `1px solid ${c.cardBorder}`,
-            lineHeight: '16px',
-            whiteSpace: 'nowrap',
-          }}>
-            <span>
-              1.00x
-            </span>
-          </span>
-        );
-      }
-
-      return (
-        <span style={{
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: 5,
-          fontSize: 11,
-          padding: '1px 7px',
-          borderRadius: 4,
-          background: isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.08)',
-          color: c.text1,
-          border: `1px solid ${c.cardBorder}`,
-          lineHeight: '16px',
-          whiteSpace: 'nowrap',
-        }}>
-          <span style={{ fontWeight: 600 }}>
-            {formatRate(rate)}x
-          </span>
-          <span style={{ color: c.text3, fontSize: 10.5 }}>
-            {tp('peak_rate', '高峰')}
-          </span>
-        </span>
-      );
-    };
-
-    return (
-      <div style={{
-        marginTop: 8,
-        borderRadius: 6,
-        border: `1px solid ${c.cardBorder}`,
-        background: isLight ? '#FAF9F5' : c.cardBg,
-        overflow: 'hidden',
-        whiteSpace: 'normal',
-        minWidth: 280,
-      }}>
-        {/* 双重分时段同时生效时的顶部综合说明栏 */}
-        {isDual && (
-          <div style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: 8,
-            padding: '7px 10px',
-            background: isLight ? 'rgba(0, 0, 0, 0.02)' : 'rgba(255, 255, 255, 0.03)',
-            borderBottom: `1px solid ${c.cardBorder}`,
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-              <Clock style={{ width: 12, height: 12, color: c.text2 }} />
-              <span style={{ fontSize: 12, fontWeight: 600, color: c.text1 }}>
-                {tp('dual_schedule_title', '双重分时段规则同时生效')}
-              </span>
-              <span style={{ fontSize: 11, color: c.text3 }}>
-                · {tp('dual_schedule_formula', '实际结算价 = 默认原价 × 计费时段倍率 × 模型时段折扣')}
-              </span>
-            </div>
-
-            <span style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 5,
-              fontSize: 11,
-              padding: '2px 8px',
-              borderRadius: 4,
-              background: isLight ? '#ffffff' : 'rgba(255,255,255,0.06)',
-              color: c.text1,
-              border: `1px solid ${c.cardBorder}`,
-              lineHeight: '16px',
-              whiteSpace: 'nowrap',
-              marginLeft: 'auto',
-            }}>
-              <span style={{ color: c.text3 }}>{tp('current_combined_rate', '当前综合')}:</span>
-              <span style={{ fontWeight: 600 }}>
-                {isFreeTimeMultiplier(combinedRate)
-                  ? tp('free')
-                  : `${formatRate(currentBillingRate)}x × ${formatRate(currentDiscountRate)}x = ${formatRate(combinedRate)}x`}
-              </span>
-            </span>
-          </div>
-        )}
-
-        {/* 1. 计费规则 · 时段倍率 */}
-        {showMultipliers && (
-          <div>
-            <div style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: 6,
-              padding: '6px 10px',
-              background: isLight ? '#f9fafb' : 'rgba(255,255,255,0.02)',
-              borderBottom: `1px solid ${c.cardBorder}`,
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                {!isDual && <Clock style={{ width: 12, height: 12, color: c.text3 }} />}
-                <span style={{ fontSize: 12, fontWeight: 600, color: c.text1 }}>
-                  {isDual
-                    ? tp('billing_time_multiplier_sub', '计费规则 · 时段倍率')
-                    : tp('time_multiplier_schedule', '时段倍率规划')}
-                </span>
-                {!isDual && (
-                  <span style={{ fontSize: 11, color: c.text3 }}>
-                    · {tp('time_multiplier_formula', '实际价 = 默认价 × 当时倍率')}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column' }}>
-              {multipliers.map((tm: any, idx: number) => {
-                const meta = marketplaceMultiplierMeta(tm, isInvert, lang, Number(ext.invert_remainder_multiplier));
-                const isLast = idx === multipliers.length - 1 && !hasRemainderRow;
-                const isActive = idx === activeMultiplierIdx;
-
-                return (
-                  <div
-                    key={idx}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 10,
-                      padding: '6px 10px',
-                      borderBottom: isLast ? 'none' : `1px solid ${isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.03)'}`,
-                      transition: 'background 0.15s ease',
-                    }}
-                    onMouseEnter={(e) => {
-                      e.currentTarget.style.background = isLight ? '#f9fafb' : 'rgba(255,255,255,0.02)';
-                    }}
-                    onMouseLeave={(e) => {
-                      e.currentTarget.style.background = 'transparent';
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
-                      <span style={{
-                        fontSize: 12,
-                        fontWeight: 500,
-                        color: c.text1,
-                        whiteSpace: 'nowrap',
-                      }}>
-                        {meta.allDay ? tp('all_day', '全天') : `${tm.start} ~ ${tm.end}`}
-                      </span>
-                      <span style={{ color: c.textMuted, fontSize: 11 }}>·</span>
-                      <span style={{ fontSize: 11.5, color: c.text3, whiteSpace: 'nowrap' }}>
-                        {meta.daysText || tp('everyday', '每天')}
-                      </span>
-                      {isActive && renderActiveSlotPill()}
-                    </div>
-
-                    <div style={{ flexShrink: 0, marginLeft: 'auto' }}>
-                      {renderRateBadge(meta.selected)}
-                    </div>
-                  </div>
-                );
-              })}
-
-              {hasRemainderRow && (
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 10,
-                    padding: '6px 10px',
-                    borderTop: `1px dashed ${c.cardBorder}`,
-                    transition: 'background 0.15s ease',
-                  }}
-                  onMouseEnter={(e) => {
-                    e.currentTarget.style.background = isLight ? '#f9fafb' : 'rgba(255,255,255,0.02)';
-                  }}
-                  onMouseLeave={(e) => {
-                    e.currentTarget.style.background = 'transparent';
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                    <span style={{ fontSize: 12, color: c.text3, whiteSpace: 'nowrap' }}>
-                      {tp('unplanned_period', '标准时间段')}
-                    </span>
-                    {activeMultiplierIdx === -1 && renderActiveSlotPill()}
-                  </div>
-                  <div style={{ flexShrink: 0, marginLeft: 'auto' }}>
-                    {renderRateBadge(effectiveRemainderRate, true)}
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* 2. 模型配置 · 时段折扣 */}
-        {showDiscountSchedule && (
-          <div style={{ borderTop: isDual ? `1px solid ${c.cardBorder}` : 'none' }}>
-            <div style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: 6,
-              padding: '6px 10px',
-              background: isLight ? '#f9fafb' : 'rgba(255,255,255,0.02)',
-              borderBottom: `1px solid ${c.cardBorder}`,
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                {!isDual && <Clock style={{ width: 12, height: 12, color: c.text3 }} />}
-                <span style={{ fontSize: 12, fontWeight: 600, color: c.text1 }}>
-                  {isDual
-                    ? tp('model_discount_schedule_sub', '模型配置 · 时段折扣')
-                    : tp('discount_schedule_title', '时段规划')}
-                </span>
-                {!isDual && (
-                  <span style={{ fontSize: 11, color: c.text3 }}>
-                    · {tp('discount_schedule_formula', '实际价 = 默认价 × 当时折扣（上方价格已实时折算）')}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column' }}>
-              {discountSchedule.slots.map((slot, idx) => {
-                const isLast = idx === discountSchedule.slots.length - 1 && !discountSchedule.hasUnplannedPeriod;
-                const isActive = idx === activeDiscountIdx;
-
-                return (
-                  <div
-                    key={idx}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 10,
-                      padding: '6px 10px',
-                      borderBottom: isLast ? 'none' : `1px solid ${isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.03)'}`,
-                      transition: 'background 0.15s ease',
-                    }}
-                    onMouseEnter={(e) => {
-                      e.currentTarget.style.background = isLight ? '#f9fafb' : 'rgba(255,255,255,0.02)';
-                    }}
-                    onMouseLeave={(e) => {
-                      e.currentTarget.style.background = 'transparent';
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
-                      <span style={{
-                        fontSize: 12,
-                        fontWeight: 500,
-                        color: c.text1,
-                        whiteSpace: 'nowrap',
-                      }}>
-                        {slot.all_day ? tp('all_day', '全天') : `${slot.start} ~ ${slot.end}`}
-                      </span>
-                      <span style={{ color: c.textMuted, fontSize: 11 }}>·</span>
-                      <span style={{ fontSize: 11.5, color: c.text3, whiteSpace: 'nowrap' }}>
-                        {slot.daysText || tp('everyday', '每天')}
-                      </span>
-                      {isActive && renderActiveSlotPill()}
-                    </div>
-
-                    <div style={{ flexShrink: 0, marginLeft: 'auto' }}>
-                      {renderRateBadge(slot.global_discount)}
-                    </div>
-                  </div>
-                );
-              })}
-
-              {discountSchedule.hasUnplannedPeriod && (
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 10,
-                    padding: '6px 10px',
-                    borderTop: `1px dashed ${c.cardBorder}`,
-                    transition: 'background 0.15s ease',
-                  }}
-                  onMouseEnter={(e) => {
-                    e.currentTarget.style.background = isLight ? '#f9fafb' : 'rgba(255,255,255,0.02)';
-                  }}
-                  onMouseLeave={(e) => {
-                    e.currentTarget.style.background = 'transparent';
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                    <span style={{ fontSize: 12, color: c.text3, whiteSpace: 'nowrap' }}>
-                      {tp('unplanned_period', '标准时间段')}
-                    </span>
-                    {activeDiscountIdx === -1 && renderActiveSlotPill()}
-                  </div>
-                  <div style={{ flexShrink: 0, marginLeft: 'auto' }}>
-                    {renderRateBadge(discountSchedule.baseGlobalDiscount, true)}
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* 底部实时时区时钟说明 */}
-        <LiveTimeMultiplierFooter
-          siteTimezone={siteTimezone}
-          siteTimezoneOffset={siteTimezoneOffset}
-          isLight={isLight}
-          c={c}
-        />
+        <span style={{ fontSize: 16, fontWeight: 600 }}>{tp(free ? 'free' : 'unconfigured')}</span>
       </div>
     );
   };
@@ -4034,13 +2491,10 @@ const ModelMarketplace: React.FC = () => {
     if (variant.billing_invalid) return renderBillingInvalid();
     const node = renderUniversalPriceDetailsInner(variant);
     const effectiveDiscount = getEffectiveMarketplaceDiscount(variant);
-    const hasDiscount = effectiveDiscount !== null;
-    const billing = variant.billing || getFallbackBilling(variant);
+    const hasDiscount = showDiscount && effectiveDiscount !== null;
+    const billing = variant.billing;
     const ext = safeParseJson(billing?.extended_config);
-    const showMultipliers = Boolean(ext?.enable_time_multipliers && Array.isArray(ext.time_multipliers) && ext.time_multipliers.length > 0);
-    const discountSchedule = parseVariantDiscountSchedule(variant, i18n.language);
-    const showDiscountSchedule = discountSchedule.enabled;
-    const showScheduleCard = showMultipliers || showDiscountSchedule;
+    const showScheduleCard = ext?.enable_time_multipliers === true && Array.isArray(ext.time_multipliers) && ext.time_multipliers.length > 0;
     const allUpstreamChannels = uniqueSubchannelsByRate(
       (Array.isArray(variant.ha_subchannels) ? variant.ha_subchannels : []).filter((sub: any) => sub.is_ha || Number(sub.rate) !== 1)
     );
@@ -4056,23 +2510,9 @@ const ModelMarketplace: React.FC = () => {
     const showDefaultPricingHeader = hasDefaultHa || upstreamChannels.length > 0;
     const showUpstreamChannels = upstreamChannels.length > 0;
 
-    const discountText = effectiveDiscount !== null
-      ? formatMarketplaceDiscountBadgeText(effectiveDiscount)
-      : '';
-
     const discountBadgeNode = hasDiscount ? (
-      <span style={{
-        fontSize: 10, fontWeight: 600, lineHeight: '16px',
-        padding: '1px 6px', borderRadius: 4,
-        background: 'linear-gradient(135deg, #ff4d4f 0%, #ff7875 100%)',
-        color: '#fff',
-        border: 'none',
-        boxShadow: '0 1px 3px rgba(255,77,79,0.2)',
-        display: 'inline-block'
-      }}>
-        {showDiscountSchedule
-          ? tp('current_slot_discount', '当前时段 {{label}}', { label: discountText })
-          : discountText}
+      <span className={effectiveDiscount < 1 ? 'mp-deal' : 'mp-rate-label'}>
+        {formatMarketplaceDiscountBadgeText(effectiveDiscount)}
       </span>
     ) : null;
 
@@ -4080,38 +2520,17 @@ const ModelMarketplace: React.FC = () => {
       <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
         {(showDefaultPricingHeader || hasDiscount) && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 2 }}>
-            {showDefaultPricingHeader && (
-              <span style={{
-                fontSize: 11, fontWeight: 600, padding: '2px 8px', borderRadius: 4,
-                background: c.accent,
-                color: '#ffffff',
-                display: 'inline-block', lineHeight: '16px'
-              }}>
-                {tp('default_pricing', 'Default pricing')}
-              </span>
-            )}
+            {showDefaultPricingHeader && <span className="mp-rate-label">{tp('default_pricing', 'Default pricing')}</span>}
             {hasDefaultHa && (
               <Tooltip title={tp('high_availability', '高可用')}>
-                <span style={{
-                  fontSize: 11,
-                  padding: '1px 6px',
-                  borderRadius: 4,
-                  background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.05)',
-                  color: isLight ? '#52525b' : c.text2,
-                  border: `1px solid ${c.cardBorder}`,
-                  lineHeight: '16px',
-                  display: 'inline-block',
-                  cursor: 'default',
-                }}>
-                  HA
-                </span>
+                <span className="mp-rate-label">HA</span>
               </Tooltip>
             )}
             {discountBadgeNode}
           </div>
         )}
         {node}
-        {showScheduleCard && renderTimeScheduleCard(variant, ext)}
+        {showScheduleCard && <BillingSchedule ext={ext} />}
         {showUpstreamChannels && (
           <div style={{
             marginTop: showScheduleCard ? 8 : 10,
@@ -4132,35 +2551,12 @@ const ModelMarketplace: React.FC = () => {
                     borderBottom: idx === upstreamChannels.length - 1 ? 'none' : `1px dashed ${c.cardBorder}`
                   }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <Tooltip title={tp('high_availability', '高可用')}>
-                          <span style={{ 
-                            fontSize: 11, 
-                            padding: '1px 6px', 
-                            borderRadius: 4, 
-                            background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.05)',
-                            color: isLight ? '#52525b' : c.text2,
-                            border: `1px solid ${c.cardBorder}`,
-                            lineHeight: '16px',
-                            display: 'inline-block',
-                            cursor: 'default',
-                          }}>
-                            HA
-                          </span>
-                        </Tooltip>
-                        <span style={{ 
-                          fontSize: 11, 
-                          padding: '1px 6px', 
-                          borderRadius: 4, 
-                          background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.05)',
-                          color: isLight ? '#52525b' : c.text2,
-                          border: `1px solid ${c.cardBorder}`,
-                          lineHeight: '16px',
-                          display: 'inline-block',
-                        }}>
-                          {formatRate(subRate)}x
-                        </span>
+                      <Tooltip title={tp('high_availability', '高可用')}>
+                        <span className="mp-rate-label">HA</span>
+                      </Tooltip>
+                      <span className="mp-rate-label">{formatRate(subRate)}x</span>
                     </div>
-                    <div style={{ background: isLight ? 'rgba(0,0,0,0.02)' : 'rgba(255,255,255,0.02)', padding: '6px 10px', borderRadius: 6 }}>
+                    <div style={{ background: 'var(--ui-hover)', padding: '6px 10px', borderRadius: 6 }}>
                       {renderUniversalPriceDetailsInner(variant, subRate)}
                     </div>
                   </div>
@@ -4173,21 +2569,8 @@ const ModelMarketplace: React.FC = () => {
     );
   };
 
-  const supportedLanguages = settings?.site?.supported_languages?.length ? settings.site.supported_languages : ['zh', 'en'];
-  const implementedLangs = i18n.options.resources ? Object.keys(i18n.options.resources) : ['zh', 'en'];
-
-  const langItems = supportedLanguages
-    .filter(lng => implementedLangs.includes(lng))
-    .map(lng => ({
-      key: lng,
-      label: LANG_NAME_MAP[lng] || lng,
-      onClick: () => changeLanguage(lng),
-    }));
-
-
-
   const announcementContent = (
-    <div style={{ width: 360, display: 'flex', flexDirection: 'column' }}>
+    <div style={{ width: 'min(360px, calc(100vw - 52px))', display: 'flex', flexDirection: 'column' }}>
       <div style={{
         display: 'flex', alignItems: 'center', justifyContent: 'space-between',
         padding: '16px 20px', borderBottom: `1px solid ${c.cardBorder}`
@@ -4196,7 +2579,7 @@ const ModelMarketplace: React.FC = () => {
       </div>
 
       <div style={{
-        maxHeight: 480, overflowY: 'auto', padding: announcements.length > 0 ? '16px' : '60px 20px',
+        maxHeight: 'min(480px, 62svh)', overflowY: 'auto', padding: announcements.length > 0 ? '16px' : '60px 20px',
         display: 'flex', flexDirection: 'column',
       }}>
         {announcements.length > 0 ? (
@@ -4208,18 +2591,11 @@ const ModelMarketplace: React.FC = () => {
               <div
                 key={item.id}
                 style={{
-                  background: isLight ? '#F0EDE6' : 'rgba(255, 255, 255, 0.04)',
+                  background: 'var(--ui-canvas)',
                   border: `1px solid ${c.cardBorder}`,
                   borderRadius: 12,
                   padding: '16px',
                   marginBottom: 12,
-                  transition: 'background-color 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
-                }}
-                onMouseEnter={(e) => {
-                  e.currentTarget.style.background = isLight ? '#E7E3DA' : 'rgba(255, 255, 255, 0.08)';
-                }}
-                onMouseLeave={(e) => {
-                  e.currentTarget.style.background = isLight ? '#F0EDE6' : 'rgba(255, 255, 255, 0.04)';
                 }}
               >
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
@@ -4259,9 +2635,9 @@ const ModelMarketplace: React.FC = () => {
           />
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center' }}>
-            <BellOutlined style={{ fontSize: 64, color: isLight ? '#e5e7eb' : 'rgba(255,255,255,0.1)', marginBottom: 24 }} />
-            <div style={{ color: isLight ? '#6b7280' : '#e5e5e5', fontSize: 15, fontWeight: 500, marginBottom: 8 }}>{_t('header.no_notifications', '你的通知将出现在这里')}</div>
-            <div style={{ color: isLight ? '#9ca3af' : 'rgba(255,255,255,0.45)', fontSize: 13, lineHeight: 1.6, maxWidth: 260 }}>
+            <BellOutlined style={{ fontSize: 32, color: c.text3, marginBottom: 18 }} />
+            <div style={{ color: c.text1, fontSize: 15, fontWeight: 500, marginBottom: 8 }}>{_t('header.no_notifications', '你的通知将出现在这里')}</div>
+            <div style={{ color: c.text3, fontSize: 13, lineHeight: 1.6, maxWidth: 260 }}>
               {_t('header.no_notifications_desc', '平台重要公告及更新内容将在这里展示，即可第一时间收到通知。')}
             </div>
           </div>
@@ -4272,811 +2648,497 @@ const ModelMarketplace: React.FC = () => {
 
   const showModelsSkeleton = loading && groupedModels.length === 0 && !forbidden;
 
-  return (
-    <>
-      <style>{`
-        .mp-warm-paper {
-          --laiai-mark-a: ${isLight ? '#D97757' : '#F1B397'};
-          --laiai-mark-b: ${isLight ? '#C96442' : '#DC7A54'};
-          --laiai-mark-c: ${isLight ? '#B5502E' : '#C96442'};
-          --laiai-mark-d: ${isLight ? '#8F3D22' : '#A34D30'};
-          --laiai-mark-glint: ${isLight ? '#FAF9F5' : '#1B1A18'};
-        }
-        .mp-top-nav-glass.ant-layout-header {
-          line-height: inherit;
-          -webkit-backdrop-filter: ${isLight ? 'blur(16px)' : 'blur(18px) saturate(180%)'} !important;
-          backdrop-filter: ${isLight ? 'blur(16px)' : 'blur(18px) saturate(180%)'} !important;
-        }
-        .mp-search .ant-input-affix-wrapper { background: ${c.searchBg} !important; border: 1px solid ${c.searchBorder} !important; border-radius: 8px !important; height: 40px; font-size: 14px; }
-        .mp-search .ant-input-affix-wrapper:hover, .mp-search .ant-input-affix-wrapper:focus-within { border-color: ${c.focusBorder} !important; }
-        .mp-search .ant-input { background: transparent !important; color: ${c.text2} !important; }
-        .mp-models-page { width: 100%; max-width: ${MP_GRID_MAX_WIDTH}px; margin-left: auto; margin-right: auto; }
-        .mp-card { border: 1px solid ${c.cardBorder}; border-radius: 5px; padding: 15px; cursor: pointer; transition: border-color 0.22s cubic-bezier(0.4, 0, 0.2, 1), background-color 0.22s cubic-bezier(0.4, 0, 0.2, 1), transform 0.22s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.22s cubic-bezier(0.4, 0, 0.2, 1); background: ${c.cardBg}; position: relative; font-size: 14px; font-weight: 400; }
-        .mp-card h3 { font-size: 14px; font-weight: 400; }
-        .mp-card:hover { border-color: ${c.activeBorder} !important; background: ${c.cardHoverBg}; transform: translateY(-4px); box-shadow: 0 12px 30px ${c.shadow}; }
-        .mp-card-icon { width: 36px; height: 36px; border-radius: 5px; display: flex; align-items: center; justify-content: center; font-size: 16px; flex-shrink: 0; }
-        .mp-card-logo {
-          width: 48px;
-          height: 48px;
-          border-radius: 5px;
-          background: ${isLight ? '#FAF9F5' : '#1B1A18'};
-          border: 1px solid ${c.cardBorder};
-          box-shadow: ${isLight ? '0 1px 3px rgba(20, 20, 19, 0.04)' : '0 2px 6px rgba(0, 0, 0, 0.22)'};
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          flex-shrink: 0;
-          overflow: hidden;
-          transition: border-color 0.2s ease, background-color 0.2s ease;
-        }
-        .mp-new-badge { font-size: 11px; font-weight: 600; line-height: 18px; padding: 1px 8px; border-radius: 8px; background: ${c.accent}; color: #ffffff; flex-shrink: 0; }
-        @keyframes mp-skel-shimmer {
-          0% { background-position: 100% 0; }
-          100% { background-position: -100% 0; }
-        }
-        .mp-skel {
-          background-image: linear-gradient(90deg, ${isLight ? '#EFECE5 25%, #F8F6F1 50%, #EFECE5 75%' : 'rgba(255,255,255,0.05) 25%, rgba(255,255,255,0.10) 50%, rgba(255,255,255,0.05) 75%'});
-          background-size: 200% 100%;
-          animation: mp-skel-shimmer 1.15s ease-in-out infinite;
-        }
-        .mp-card.mp-skel-card:hover {
-          transform: none !important;
-          box-shadow: none !important;
-          border-color: ${c.cardBorder} !important;
-          background: ${c.cardBg} !important;
-        }
-        @keyframes mp-card-reveal {
-          from { opacity: 0; transform: translateY(8px); }
-          to { opacity: 1; transform: none; }
-        }
-        .mp-grid-reveal .mp-card {
-          animation: mp-card-reveal 0.28s ease-out both;
-        }
-        .mp-sidebar-content { padding: 8px 0; overflow-y: auto; height: 100%; }
-        .mp-sidebar-content::-webkit-scrollbar { width: 4px; }
-        .mp-sidebar-content::-webkit-scrollbar-thumb { background: ${c.scrollThumb}; border-radius: 4px; }
-        .mp-sidebar-title { font-size: 11px; font-weight: 600; color: ${c.text3}; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 12px; padding: 0 20px; }
-        .mp-sidebar-item { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px; margin: 4px 8px; border-radius: 8px; border: 1px solid transparent; cursor: pointer; transition: background-color 0.14s, color 0.14s, border-color 0.14s; font-size: 13.5px; color: ${c.sidebarText}; }
-        .mp-sidebar-item:hover { background: ${c.hoverBg}; color: ${c.text1}; }
-        .mp-sidebar-item:active { background: ${c.activeBg}; }
-        .mp-sidebar-item.active { background: ${c.activeBg} !important; border-color: ${c.activeBorder}; color: ${c.active} !important; font-weight: 600; }
-        .mp-sidebar-item.active .mp-sidebar-count { color: ${c.active}; }
-        .mp-sidebar-count { margin-left: auto; font-size: 12px; color: ${c.textMuted}; font-weight: 500; }
-        .mp-sidebar-divider { height: 1px; background: ${c.cardBorder}; margin: 20px 8px; }
-        
-        @media (max-width: 767px) {
-          .responsive-table-wrapper { border: none !important; background: transparent !important; box-shadow: none !important; overflow: visible !important; }
-          .responsive-table-wrapper > div { overflow-x: visible !important; }
-          .responsive-table { min-width: 100% !important; display: block; }
-          .responsive-table thead { display: none; }
-          .responsive-table tbody { display: block; }
-          .responsive-table tr { display: block; background: ${c.cardBg} !important; border: 1px solid ${c.cardBorder} !important; border-radius: 8px; margin-bottom: 16px; padding: 0; box-shadow: 0 4px 12px rgba(0,0,0,0.05); }
-          .responsive-table tr:hover { transform: none !important; }
-          .responsive-table td { display: block; padding: 16px !important; border-bottom: 1px solid ${isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.06)'} !important; width: 100%; box-sizing: border-box; }
-          .responsive-table td:last-child { border-bottom: none !important; }
-          .responsive-table td::before { 
-            content: attr(data-label); 
-            display: block; 
-            font-size: 11px; 
-            font-weight: 600; 
-            color: ${c.text3}; 
-            margin-bottom: 8px; 
-            text-transform: uppercase; 
-          }
-        }
-      `}</style>
+  const renderModel = (model: MarketplaceModel, index: number, list = false) => {
+    const billing = model.billing_invalid ? null : model.billing;
+    const modelTitle = model.name || model.original_id || model.model_id;
+    const description = localizedModelDescription(model);
+    const route = marketplaceVariants(model)[0];
+    const copyId = route.model_id;
+    const expanded = list && expandedPrice === copyId;
+    const discount = billing ? getEffectiveMarketplaceDiscount(route) : null;
+    const billingLabel = billing?.billing_type === 'requests' ? tp('billing_requests')
+      : billing?.billing_type === 'duration' ? (
+        ['video_seconds_io', 'video_seconds_ref', 'kling4_video'].includes(billing?.billing_rule || '')
+          ? tp('billing_duration_io', '按输入/输出时长')
+          : tp('billing_duration')
+      )
+        : getBillingLabel(billing, tp);
+    const icon = lobeIconSrc(route.logo || model.logo, route.provider_logo, modelBrand(route));
+    const type = displayClassName(model.type_name, model.type_name_en, model.type_name);
+    const provider = displayClassName(model.provider_name, model.provider_name_en, model.provider_name);
+    const flags = (
+      <>
+        {showDiscount && discount !== null && (
+          <span className={discount < 1 ? 'mp-deal' : 'mp-rate-label'}>{formatMarketplaceDiscountBadgeText(discount)}</span>
+        )}
+        {isNewModel(model) && <span className="mp-deal">{tp('new_badge')}</span>}
+        {isModelUnavailable(model) && <span className="mp-offline">{tp('unavailable')}</span>}
+        {billing && renderScheduleBadge(route)}
+      </>
+    );
 
-      <Layout className="mp-warm-paper" style={{ height: '100vh', overflow: 'hidden', background: c.bg }}>
-        <Sider
-          trigger={null}
-          collapsible
-          collapsed={collapsed}
-          theme={themeMode}
-          width={240}
-          collapsedWidth={screens.xs ? 0 : 68}
-          style={{
-            boxShadow: 'none',
-            borderRight: `1px solid ${c.cardBorder}`,
-            zIndex: screens.xs ? 1050 : 10,
-            position: screens.xs ? 'fixed' : 'relative',
-            height: '100%',
-            left: 0,
-            top: 0,
-            bottom: 0,
-            overflow: 'hidden',
-            background: c.siderBg,
-          }}
-          className="custom-sider"
-        >
-          <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
-            {/* Logo Area：展开态固定宽度裁切 + 与图标轨交叉淡入，同步暖陶土品牌色 */}
-            <div
-              style={{
-                height: screens.xs ? 48 : 56,
-                position: 'relative',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                padding: '0 8px',
-                borderBottom: `1px solid ${c.cardBorder}`,
-                cursor: 'pointer',
-                overflow: 'hidden',
-                flexShrink: 0,
-              }}
-              onClick={() => navigate(user ? '/dashboard' : '/home')}
-            >
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  justifyContent: 'center',
-                  width: 224,
-                  minWidth: 224,
-                  maxWidth: 224,
-                  opacity: collapsed ? 0 : 1,
-                  transition: collapsed
-                    ? 'opacity 0.1s ease'
-                    : 'opacity 0.18s ease 0.12s',
-                  pointerEvents: collapsed ? 'none' : 'auto',
-                }}
-              >
-                {siteLogo ? (
-                  <img src={siteLogo} alt="logo" style={{ width: 22, height: 22, objectFit: 'contain', flexShrink: 0 }} />
-                ) : (
-                  <LaiaiBrandMark size={22} />
-                )}
-                <div
-                  style={{
-                    color: c.link,
-                    margin: 0,
-                    fontSize: siteName.length > 14 ? 12 : siteName.length > 10 ? 13 : siteName.length > 6 ? 14 : 16,
-                    fontWeight: 700,
-                    letterSpacing: '-0.02em',
-                    lineHeight: 1.2,
-                    whiteSpace: 'nowrap',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    minWidth: 0,
-                  }}
-                  title={siteName}
-                >
-                  {siteName}
-                </div>
-              </div>
-              {!screens.xs && (
-                <div
-                  style={{
-                    position: 'absolute',
-                    inset: 0,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    opacity: collapsed ? 1 : 0,
-                    transition: collapsed
-                      ? 'opacity 0.18s ease 0.12s'
-                      : 'opacity 0.1s ease',
-                    pointerEvents: collapsed ? 'auto' : 'none',
-                  }}
-                >
-                  {siteLogo ? (
-                    <img src={siteLogo} alt="logo" style={{ width: 24, height: 24, objectFit: 'contain' }} />
-                  ) : (
-                    <LaiaiBrandMark size={24} />
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* Sidebar Content (Filters) */}
-            <div className="mp-sidebar-content" style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '8px 0' }}>
-              {trendingConfig?.enabled && (
+    return (
+      <article
+        key={copyId || model.id || model.mid}
+        className="mp-card"
+        style={{ animationDelay: index < 9 ? `${index * 18}ms` : '0ms' }}
+      >
+        <div className="mp-identity">
+          <div className="mp-card-logo">
+            <MarketplaceIcon src={icon} size={30} />
+          </div>
+          <div className="mp-model-name">
+            <h3>
+              <button type="button" id={'mp-route-' + copyId}
+                onClick={() => setSelectedModel(model, selectedModel ? 'pricing' : undefined)} title={modelTitle}>
+                <span>{!phone && provider && <small>{provider} / </small>}{modelTitle}</span>
+              </button>
+            </h3>
+            <div className={phone ? 'mp-model-meta' : 'mp-model-id'}>
+              {phone ? (
                 <>
-                  <Tooltip title={collapsed && !screens.xs ? tp('trending_recommendations') : ""} placement="right">
-                    <div
-                      className={`mp-sidebar-item ${activeView === 'trending' ? 'active' : ''}`}
-                      onClick={handleNavTrending}
-                    >
-                      <FireOutlined style={{ fontSize: 18 }} />
-                      {!(collapsed && !screens.xs) && (
-                        <>
-                          {tp('trending_recommendations')}
-                        </>
-                      )}
-                    </div>
-                  </Tooltip>
-                  <div className="mp-sidebar-divider" />
+                  <span>{[provider, type].filter(Boolean).join(' · ')}</span>
+                  {flags}
+                </>
+              ) : (
+                <>
+                  <code title={copyId}>{copyId}</code>
+                  {copyId && <CopyModelIdButton modelId={copyId} />}
                 </>
               )}
-
-              <Tooltip title={collapsed && !screens.xs ? tp('all_models') : ""} placement="right">
-                <div
-                  className={`mp-sidebar-item ${activeView === 'models' && selectedType === null ? 'active' : ''}`}
-                  onClick={handleNavAllModels}
-                >
-                  <AppstoreOutlined style={{ fontSize: 18 }} />
-                  {!(collapsed && !screens.xs) && (
-                    <>
-                      {tp('all_models')}
-                      <span className="mp-sidebar-count">{showModelsSkeleton ? '' : modelsMatchingProviders.length}</span>
-                    </>
-                  )}
-                </div>
-              </Tooltip>
-              {showModelsSkeleton
-                ? [0, 1, 2, 3].map(i => (
-                  <div key={`skel-nav-${i}`} className="mp-sidebar-item" style={{ pointerEvents: 'none' }}>
-                    <MpSkel width={16} height={16} radius={6} />
-                    {!(collapsed && !screens.xs) && <MpSkel width={`${52 + (i % 3) * 10}%`} height={12} radius={6} />}
-                  </div>
-                ))
-                : types.map(t => {
-                const typeLabel = displayClassName(t.name, t.name_en, t.name);
-                return (
-                <Tooltip key={t.id} title={collapsed && !screens.xs ? typeLabel : ""} placement="right">
-                  <div
-                    className={`mp-sidebar-item ${activeView === 'models' && selectedType !== null && String(selectedType) === String(t.id) ? 'active' : ''}`}
-                    onClick={() => handleNavType(t)}
-                  >
-                    <span style={{ fontSize: 18, display: 'flex', alignItems: 'center' }}>{getTypeIcon(t.name)}</span>
-                    {!(collapsed && !screens.xs) && (
-                      <>
-                        {typeLabel}
-                        <span className="mp-sidebar-count">{typeCounts[t.id] || 0}</span>
-                      </>
-                    )}
-                  </div>
-                </Tooltip>
-                );
-              })}
+              {model.variant_count != null && model.variant_count > 1 && <span>+{model.variant_count - 1}</span>}
             </div>
           </div>
-        </Sider>
-
-        <Layout style={{
-          marginLeft: (screens.xs || collapsed) ? 0 : 0,
-          background: c.bg,
-          position: 'relative',
-          overflow: 'hidden',
-          display: 'flex',
-          flexDirection: 'column',
-        }}>
-          <Header
-            className="mp-top-nav-glass"
-            style={{
-              position: 'absolute',
-              top: 0,
-              left: 0,
-              right: 0,
-              zIndex: 100,
-              padding: '0 12px',
-              background: isLight ? 'rgba(253, 252, 249, 0.88)' : 'rgba(27, 26, 24, 0.82)',
-              backdropFilter: isLight ? 'blur(16px)' : 'blur(18px) saturate(180%)',
-              WebkitBackdropFilter: isLight ? 'blur(16px)' : 'blur(18px) saturate(180%)',
-              height: screens.xs ? 48 : 56,
-              lineHeight: (screens.xs ? 48 : 56) + 'px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              paddingRight: screens.xs ? 8 : 24,
-              borderBottom: `1px solid ${c.cardBorder}`,
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', minWidth: 0, flexShrink: 1, overflow: 'hidden' }}>
-              <Button
-                type="text"
-                icon={<SidebarIcon size={16} />}
-                onClick={() => handleCollapsedChange(!collapsed)}
-                style={{
-                  width: 32,
-                  height: 32,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  color: c.text2,
-                  borderRadius: 6,
-                  flexShrink: 0
-                }}
-              />
-              {screens.xs && (
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 7,
-                    marginLeft: 6,
-                    minWidth: 0,
-                    overflow: 'hidden',
-                    cursor: 'pointer'
-                  }}
-                  onClick={() => navigate(user ? '/dashboard' : '/home')}
-                >
-                  {siteLogo ? (
-                    <img src={siteLogo} alt="logo" style={{ width: 20, height: 20, objectFit: 'contain', flexShrink: 0 }} />
-                  ) : (
-                    <LaiaiBrandMark size={20} />
-                  )}
-                  <span
-                    style={{
-                      color: c.link,
-                      fontSize: siteName.length > 14 ? 11 : siteName.length > 10 ? 12 : 14,
-                      fontWeight: 700,
-                      letterSpacing: '-0.02em',
-                      whiteSpace: 'nowrap',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      lineHeight: 1.2
-                    }}
-                    title={siteName}
-                  >
-                    {siteName}
-                  </span>
-                </div>
-              )}
+          {phone && copyId && <CopyModelIdButton modelId={copyId} />}
+        </div>
+        {description && <p className="mp-card-intro" title={description}>{description}</p>}
+        {!phone && (
+          <div className="mp-model-meta">
+            {type && <span className="mp-type-title">{getTypeIcon(model.type_name)}{type}</span>}
+            {billingLabel && <span>{billingLabel}</span>}
+            {model.context_length != null && model.context_length > 0 && <span>{tp('context_window')} {model.context_length.toLocaleString(locale)}</span>}
+            {list && model.created_at && <span>{tp('listed_on')} {formatApiDateTime(model.created_at, 'YYYY-MM-DD')}</span>}
+            {flags}
+            <ModelFormats {...modelModalities(route)} />
+          </div>
+        )}
+        <div className="mp-card-pricing">{renderCardPrice(route, phone || !list) || '—'}</div>
+        {list && (
+          <div className="mp-row-actions">
+            <button type="button" id={'mp-open-api-' + copyId} aria-label={tp('model_api') + ' · ' + copyId}
+              onClick={() => setSelectedModel(route, 'api')}>API</button>
+            <button type="button" aria-expanded={expanded} title={tp('price_details_col')}
+              aria-label={tp('price_details_col') + ' · ' + copyId}
+              onClick={() => setExpandedPrice(expanded ? null : copyId)}><ChevronDown size={16} /></button>
+          </div>
+        )}
+        {expanded && (
+          <div className="mp-expanded">
+            <div>
+              <strong>{tp('price_details_col')}</strong>
+              {description && <p>{description}</p>}
             </div>
+            <div>{renderUniversalPriceDetails(route)}</div>
+          </div>
+        )}
+      </article>
+    );
+  };
 
-            <div
-              className="header-nav-actions"
-              style={{ position: 'relative', display: 'flex', alignItems: 'center', gap: screens.xs ? 2 : 6, flexShrink: 0, lineHeight: 1 }}
-              ref={(container) => {
-                if (!container) return;
-                requestAnimationFrame(() => {
-                  if (!container.isConnected) return;
-                  const pill = container.querySelector('.header-nav-hover-pill') as HTMLElement | null;
-                  if (!pill) return;
-                  const pt = (window as any).__tkeHeaderPointer as { x: number; y: number } | undefined;
-                  const hovered = (
-                    (pt ? document.elementFromPoint(pt.x, pt.y)?.closest('.ant-btn') : null) ||
-                    container.querySelector('.ant-btn:hover')
-                  ) as HTMLElement | null;
-                  if (hovered && container.contains(hovered) && !hovered.closest('.header-avatar-wrap')) {
-                    const cRect = container.getBoundingClientRect();
-                    const bRect = hovered.getBoundingClientRect();
-                    if (bRect.width > 0 && bRect.height > 0) {
-                      const x = bRect.left - cRect.left;
-                      const y = bRect.top - cRect.top;
-                      const isCircle = hovered.classList.contains('ant-btn-circle');
-                      const radius = isCircle ? `${bRect.height / 2}px` : '10px';
-                      const baseTransform = `translate3d(${x}px, ${y}px, 0)`;
-                      pill.dataset.lastTransform = baseTransform;
-                      if (pill.dataset.visible !== '1') {
-                        pill.style.transition = 'none';
-                      }
-                      pill.style.width = `${bRect.width}px`;
-                      pill.style.height = `${bRect.height}px`;
-                      pill.style.borderRadius = radius;
-                      pill.style.transform = `${baseTransform} scale(1)`;
-                      pill.style.opacity = '1';
-                      pill.dataset.visible = '1';
-                    }
-                  }
-                });
-              }}
-              onMouseDown={(e) => {
-                (window as any).__tkeHeaderPointer = { x: e.clientX, y: e.clientY };
-              }}
-              onMouseMove={(e) => {
-                (window as any).__tkeHeaderPointer = { x: e.clientX, y: e.clientY };
-              }}
-              onMouseOver={(e) => {
-                (window as any).__tkeHeaderPointer = { x: e.clientX, y: e.clientY };
-                const container = e.currentTarget;
-                const pill = container.querySelector('.header-nav-hover-pill') as HTMLElement | null;
-                if (!pill) return;
-                const btn = (e.target as HTMLElement).closest('.ant-btn') as HTMLElement | null;
-                if (!btn || !container.contains(btn) || btn.closest('.header-avatar-wrap')) {
-                  if ((e.target as HTMLElement).closest('.header-avatar-wrap')) {
-                    pill.dataset.visible = '0';
-                    pill.style.opacity = '0';
-                    if (pill.dataset.lastTransform) {
-                      pill.style.transform = `${pill.dataset.lastTransform} scale(0.92)`;
-                    }
-                  }
-                  return;
-                }
-                const cRect = container.getBoundingClientRect();
-                const bRect = btn.getBoundingClientRect();
-                const x = bRect.left - cRect.left;
-                const y = bRect.top - cRect.top;
-                const isCircle = btn.classList.contains('ant-btn-circle');
-                const radius = isCircle ? `${bRect.height / 2}px` : '10px';
-                const baseTransform = `translate3d(${x}px, ${y}px, 0)`;
-                pill.dataset.lastTransform = baseTransform;
-                if (pill.dataset.visible !== '1') {
-                  pill.style.transition = 'none';
-                  pill.style.width = `${bRect.width}px`;
-                  pill.style.height = `${bRect.height}px`;
-                  pill.style.borderRadius = radius;
-                  pill.style.transform = `${baseTransform} scale(0.92)`;
-                  void pill.offsetWidth;
-                  pill.style.transition = 'transform 0.32s cubic-bezier(0.22, 1, 0.36, 1), width 0.32s cubic-bezier(0.22, 1, 0.36, 1), height 0.32s cubic-bezier(0.22, 1, 0.36, 1), border-radius 0.32s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease';
-                  pill.style.transform = `${baseTransform} scale(1)`;
-                  pill.style.opacity = '1';
-                  pill.dataset.visible = '1';
-                } else {
-                  pill.style.transition = 'transform 0.32s cubic-bezier(0.22, 1, 0.36, 1), width 0.32s cubic-bezier(0.22, 1, 0.36, 1), height 0.32s cubic-bezier(0.22, 1, 0.36, 1), border-radius 0.32s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease';
-                  pill.style.width = `${bRect.width}px`;
-                  pill.style.height = `${bRect.height}px`;
-                  pill.style.borderRadius = radius;
-                  pill.style.transform = `${baseTransform} scale(1)`;
-                  pill.style.opacity = '1';
-                }
-              }}
-              onMouseLeave={(e) => {
-                (window as any).__tkeHeaderPointer = { x: e.clientX, y: e.clientY };
-                const pill = e.currentTarget.querySelector('.header-nav-hover-pill') as HTMLElement | null;
-                if (!pill) return;
-                pill.dataset.visible = '0';
-                pill.style.opacity = '0';
-                if (pill.dataset.lastTransform) {
-                  pill.style.transform = `${pill.dataset.lastTransform} scale(0.92)`;
-                }
-              }}
-            >
-              <style>{`
-                .header-badge.ant-badge {
-                  display: flex !important;
-                  align-items: center;
-                  justify-content: center;
-                  height: 40px;
-                }
-                .header-nav-hover-pill {
-                  position: absolute;
-                  top: 0;
-                  left: 0;
-                  opacity: 0;
-                  pointer-events: none;
-                  z-index: 0;
-                  will-change: transform, width, height, border-radius, opacity;
-                  background: ${
-                    themeMode === 'light'
-                      ? 'rgba(201, 100, 66, 0.09)'
-                      : 'rgba(220, 122, 84, 0.14)'
-                  };
-                  backdrop-filter: blur(10px) saturate(150%);
-                  -webkit-backdrop-filter: blur(10px) saturate(150%);
-                }
-                .header-nav-actions .ant-btn:not(.ant-btn-primary) {
-                  position: relative;
-                  z-index: 1;
-                  display: inline-flex !important;
-                  align-items: center !important;
-                  justify-content: center !important;
-                  line-height: 1 !important;
-                  background: transparent !important;
-                  transition: color 0.22s ease, transform 0.22s ease !important;
-                }
-                .header-nav-actions .ant-btn:not(.ant-btn-primary):hover,
-                .header-nav-actions .ant-btn:not(.ant-btn-primary):focus,
-                .header-nav-actions .ant-btn:not(.ant-btn-primary):active {
-                  background: transparent !important;
-                }
-                .header-nav-actions .ant-btn .ant-btn-icon {
-                  display: inline-flex !important;
-                  align-items: center !important;
-                  justify-content: center !important;
-                  line-height: 1 !important;
-                  margin-inline-end: 0 !important;
-                }
-                .header-nav-actions .ant-btn > span:not(.ant-btn-icon) {
-                  display: inline-flex !important;
-                  align-items: center !important;
-                  line-height: 1 !important;
-                  margin-inline-start: 0 !important;
-                }
-                .header-nav-actions .ant-btn svg {
-                  display: block;
-                  transition: transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1);
-                }
-                .header-nav-actions .ant-btn:hover svg {
-                  transform: scale(1.06);
-                }
-                .header-nav-actions .ant-btn:active svg {
-                  transform: scale(0.95);
-                }
-              `}</style>
-              <div className="header-nav-hover-pill" />
-              <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                {headerNavReady && (
-                  <Button
-                    type="text"
-                    href="/home"
-                    icon={
-                      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                        <path d="M12 3L3 10.2V20.5C3 20.8 3.2 21 3.5 21H9.5V14.5H14.5V21H20.5C20.8 21 21 20.8 21 20.5V10.2L12 3Z" fill={themeMode === 'light' ? '#b0b0b0' : '#555555'} />
-                        <path d="M12 3L21 10.2V11.2L12 4L3 11.2V10.2L12 3Z" fill={themeMode === 'light' ? '#757575' : '#9e9e9e'} />
-                      </svg>
-                    }
-                    style={{
-                      color: c.text1,
-                      gap: 4,
-                      fontSize: 14,
-                      fontWeight: 500,
-                      height: screens.xs ? 34 : 40,
-                      width: screens.xs ? 34 : undefined,
-                      padding: screens.xs ? 0 : '0 10px 0 7px',
-                    }}
-                    onClick={(e) => {
-                      if (!e.metaKey && !e.ctrlKey) {
-                        e.preventDefault();
-                        navigate('/home');
-                      }
-                    }}
-                  >
-                    {!screens.xs && <span>{_t('menu.portal_home', '首页')}</span>}
-                  </Button>
-                )}
-
-                {headerNavReady && (
-                  <Button
-                    type="text"
-                    href="/home/models"
-                    icon={
-                      <svg
-                        width="20"
-                        height="20"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        xmlns="http://www.w3.org/2000/svg"
-                      >
-                        <path d="M12 2.5L19.5 6.5L12 10.5L4.5 6.5Z" fill={themeMode === 'light' ? '#e0e0e0' : '#424242'} />
-                        <path d="M3.5 8L11 12V20.5L3.5 16.5Z" fill={themeMode === 'light' ? '#b0b0b0' : '#555555'} />
-                        <path d="M13 12L20.5 8V16.5L13 20.5Z" fill={themeMode === 'light' ? '#757575' : '#9e9e9e'} />
-                      </svg>
-                    }
-                    style={{
-                      color: c.link,
-                      gap: 4,
-                      fontSize: 14,
-                      fontWeight: 600,
-                      height: screens.xs ? 34 : 40,
-                      width: screens.xs ? 34 : undefined,
-                      padding: screens.xs ? 0 : '0 10px 0 7px',
-                    }}
-                    onClick={(e) => {
-                      if (!e.metaKey && !e.ctrlKey) {
-                        e.preventDefault();
-                        handleNavHome();
-                      }
-                    }}
-                  >
-                    {!screens.xs && (
-                      <span>{_t('menu.model_marketplace', '模型广场')}</span>
-                    )}
-                  </Button>
-                )}
-
-                {headerNavReady && (
-                  <Button
-                    type="text"
-                    href="/docs"
-                    icon={
-                      <svg
-                        width="20"
-                        height="20"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        xmlns="http://www.w3.org/2000/svg"
-                      >
-                        <rect x="8" y="2.5" width="2.6" height="5.8" rx="1.2" fill={themeMode === 'light' ? '#757575' : '#9e9e9e'} />
-                        <rect x="13.4" y="2.5" width="2.6" height="5.8" rx="1.2" fill={themeMode === 'light' ? '#757575' : '#9e9e9e'} />
-                        <path d="M4.5 7.5H19.5V10H4.5V7.5Z" fill={themeMode === 'light' ? '#e0e0e0' : '#2e2e2e'} />
-                        <path d="M5 10H12V21C7.8 21 5 18.6 5 15.2V10Z" fill={themeMode === 'light' ? '#b0b0b0' : '#555555'} />
-                        <path d="M12 10H19V15.2C19 18.6 16.2 21 12 21V10Z" fill={themeMode === 'light' ? '#757575' : '#9e9e9e'} />
-                        <path d="M8.5 12.2V16.8" stroke={themeMode === 'light' ? '#757575' : '#2e2e2e'} strokeWidth="1.4" strokeLinecap="round" />
-                        <path d="M15.5 12.2V16.8" stroke={themeMode === 'light' ? '#b0b0b0' : '#555555'} strokeWidth="1.4" strokeLinecap="round" />
-                      </svg>
-                    }
-                    style={{
-                      color: c.text1,
-                      gap: 4,
-                      fontSize: 14,
-                      fontWeight: 500,
-                      height: screens.xs ? 34 : 40,
-                      width: screens.xs ? 34 : undefined,
-                      padding: screens.xs ? 0 : '0 10px 0 7px',
-                    }}
-                    onClick={(e) => {
-                      if (!e.metaKey && !e.ctrlKey) {
-                        e.preventDefault();
-                        navigate('/docs');
-                      }
-                    }}
-                  >
-                    {!screens.xs && (
-                      <span>{_t('menu.relay_api', 'API教程')}</span>
-                    )}
-                  </Button>
-                )}
-
-                {headerNavReady && screens.lg && (
-                  <>
-                    <Button
-                      type="text"
-                      href="/home/partners"
-                      style={{
-                        color: c.text1,
-                        fontSize: 14,
-                        fontWeight: 500,
-                        height: 40,
-                        padding: '0 10px',
-                      }}
-                      onClick={(e) => {
-                        if (!e.metaKey && !e.ctrlKey) {
-                          e.preventDefault();
-                          navigate('/home/partners');
-                        }
-                      }}
-                    >
-                      <span>{_t('menu.partners', '生态合作')}</span>
-                    </Button>
-                    <Button
-                      type="text"
-                      href="/home/about"
-                      style={{
-                        color: c.text1,
-                        fontSize: 14,
-                        fontWeight: 500,
-                        height: 40,
-                        padding: '0 10px',
-                      }}
-                      onClick={(e) => {
-                        if (!e.metaKey && !e.ctrlKey) {
-                          e.preventDefault();
-                          navigate('/home/about');
-                        }
-                      }}
-                    >
-                      <span>{_t('menu.about_us', '关于我们')}</span>
-                    </Button>
-                    <Button
-                      type="text"
-                      href="/home/contact"
-                      style={{
-                        color: c.text1,
-                        fontSize: 14,
-                        fontWeight: 500,
-                        height: 40,
-                        padding: '0 10px',
-                      }}
-                      onClick={(e) => {
-                        if (!e.metaKey && !e.ctrlKey) {
-                          e.preventDefault();
-                          navigate('/home/contact');
-                        }
-                      }}
-                    >
-                      <span>{_t('menu.contact_us', '联系我们')}</span>
-                    </Button>
-                  </>
-                )}
-              </div>
-
-              {enableThemeToggle && (
-                <Tooltip
-                  title={themeMode === 'light' ? _t('header.switch_dark_mode', '切换暗色模式') : _t('header.switch_light_mode', '切换亮色模式')}
-                  placement="bottom"
-                  color={isLight ? '#FDFCF9' : '#242320'}
-                  styles={{ container: { color: c.text1 } }}
-                >
-                  <Button
-                    type="text"
-                    shape="circle"
-                    onClick={toggleTheme}
-                    icon={
-                      themeMode === 'light'
-                        ? (
-                          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                            <path d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79Z" fill="#757575" />
-                          </svg>
-                        )
-                        : (
-                          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                            <circle cx="12" cy="12" r="6" fill="#555555" />
-                            <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41" stroke="#9e9e9e" strokeWidth="2.2" strokeLinecap="round" />
-                          </svg>
-                        )
-                    }
-                    style={{ color: c.text1, width: screens.xs ? 34 : 40, height: screens.xs ? 34 : 40, padding: 0 }}
-                  />
-                </Tooltip>
-              )}
-
-              {enableMultilingual && (
-                <Dropdown menu={{ items: langItems, style: { maxHeight: 176, overflowY: 'auto' } }} placement="bottomRight">
-                  <Button
-                    type="text"
-                    shape="circle"
-                    icon={
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                        <circle cx="12" cy="12" r="8.5" stroke={themeMode === 'light' ? '#757575' : '#9e9e9e'} strokeWidth="2" />
-                        <path d="M3.5 12h17" stroke={themeMode === 'light' ? '#b0b0b0' : '#555555'} strokeWidth="2" strokeLinecap="round" />
-                        <ellipse cx="12" cy="12" rx="3.5" ry="8.5" stroke={themeMode === 'light' ? '#b0b0b0' : '#555555'} strokeWidth="2" />
-                      </svg>
-                    }
-                    style={{ color: c.text1, width: screens.xs ? 34 : 40, height: screens.xs ? 34 : 40, padding: 0 }}
-                  />
-                </Dropdown>
-              )}
-
-              <Popover
-                content={announcementContent}
-                trigger="click"
-                placement="bottomRight"
-                overlayClassName="custom-premium-popover"
-                open={announcementsDrawerVisible}
-                onOpenChange={setAnnouncementsDrawerVisible}
-                styles={{ container: { padding: 0, background: 'transparent', boxShadow: 'none' } }}
-                motion={{ motionName: '' }}
-                arrow={false}
-              >
-                <Tooltip
-                  title={_t('header.notifications', '通知')}
-                  placement="bottom"
-                  color={isLight ? '#FDFCF9' : '#242320'}
-                  styles={{ container: { color: c.text1 } }}
-                >
-                  <Badge count={unreadCount} overflowCount={99} offset={[-4, 4]} className="header-badge">
-                    <Button
-                      type="text"
-                      shape="circle"
-                      icon={
-                        <svg
-                          width="20"
-                          height="20"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          xmlns="http://www.w3.org/2000/svg"
-                        >
-                          <path d="M19 16v-6a7 7 0 00-14 0v6l-2 2h18l-2-2z" fill={themeMode === 'light' ? '#757575' : '#9e9e9e'} stroke={themeMode === 'light' ? '#757575' : '#9e9e9e'} strokeWidth="1.5" strokeLinejoin="round" />
-                          <path d="M10 19a2 2 0 004 0" stroke={themeMode === 'light' ? '#b0b0b0' : '#555555'} strokeWidth="2.5" strokeLinecap="round" />
-                        </svg>
-                      }
-                      style={{ color: c.text1, width: screens.xs ? 34 : 40, height: screens.xs ? 34 : 40, padding: 0 }}
-                      onClick={() => {
-                        setUnreadCount(0);
-                      }}
-                    />
-                  </Badge>
-                </Tooltip>
-              </Popover>
-
-              <div className="header-avatar-wrap" style={{ display: 'flex', alignItems: 'center' }}>
-                <UserAvatarMenu isUserEnd={true} agreement={agreement} />
-              </div>
+  const selectedProviderItem = providers.find(p => String(p.id) === String(selectedProvider));
+  const selectedTypeItem = types.find(t => String(t.id) === String(selectedType));
+  const filterLabel = _t('assets.filter');
+  const formatOptions = (
+    <>
+      {(['input', 'output'] as const).map(side => {
+        const available = counts[side].filter(item => item.total || item.format === selection[side]);
+        if (!available.length) return null;
+        return (
+          <section key={side}>
+            <div className="mp-category-title">
+              <h2>{tp(side === 'input' ? 'input_formats' : 'output_formats')}</h2>
+              {selection[side] && <button type="button" aria-label={tp('clear_option')}
+                onClick={() => patchMarketplaceParams({ [side]: null })}><X size={15} /></button>}
             </div>
-          </Header>
+            {available.map(({ format, total }) => (
+              <button type="button" key={format} aria-pressed={format === selection[side]}
+                onClick={() => patchMarketplaceParams({ [side]: selection[side] === format ? null : format })}>
+                <FormatIcon format={format} /><span>{tp('format_' + format)}</span><small>{total}</small>
+              </button>
+            ))}
+          </section>
+        );
+      })}
+    </>
+  );
 
-          <Content ref={modelsScrollRef} style={{
-            margin: 0,
-            padding: !showModelsSkeleton && activeView === 'trending' && !selectedModel ? 0 : (screens.xs ? '12px 16px' : '20px 32px'),
-            paddingTop: !showModelsSkeleton && activeView === 'trending' && !selectedModel
-              ? (screens.xs ? 48 : 56)
-              : (screens.xs ? 48 + 12 : 56 + 20),
-            minHeight: 280,
-            background: c.bg,
-            borderRadius: 0,
-            overflowY: 'auto',
-            position: 'relative',
-            zIndex: 1,
-            flex: 1,
-            height: '100%',
+  const filters = (
+    <div className="mp-filters">
+      <section>
+        <div className="mp-category-title">
+          <h2>{tp('category')}</h2>
+          <button type="button" onClick={toggleFilters} title={filterLabel} aria-label={filterLabel} aria-expanded>
+            <PanelLeft size={17} />
+          </button>
+        </div>
+        <button type="button" aria-pressed={selectedType === null} onClick={handleNavAllModels}>
+          <Boxes size={17} /><span>{tp('all_models')}</span><small>{counts.all}</small>
+        </button>
+        {types.map(type => (
+          <button type="button" key={type.id} aria-pressed={type === selectedTypeItem} onClick={() => handleNavType(type)}>
+            {getTypeIcon(type.name)}
+            <span>{displayClassName(type.name, type.name_en, type.name)}</span>
+            <small>{counts.types[type.id] || 0}</small>
+          </button>
+        ))}
+      </section>
+      {formatOptions}
+    </div>
+  );
+
+  const providerOptions = (
+    <>
+      <button type="button" aria-pressed={selectedProvider === null}
+        onClick={() => patchMarketplaceParams({ provider: null })}>
+        {_t('common.all')}
+      </button>
+      {providers.filter(provider => !compact || counts.providers[provider.id] || provider === selectedProviderItem).map(provider => (
+        <button
+          type="button"
+          key={provider.id}
+          aria-pressed={provider === selectedProviderItem}
+          onClick={() => handleProviderToggle(provider.id)}
+        >
+          <MarketplaceIcon src={lobeIconSrc(provider.logo, null, provider.name_en || provider.name)} size={17} />
+          {displayClassName(provider.name, provider.name_en, provider.name)}
+          <small>{counts.providers[provider.id] || 0}</small>
+        </button>
+      ))}
+    </>
+  );
+
+  const offers = (counts.special > 0 || discountFilter) && (
+    <button type="button" className="mp-tool mp-offer" aria-pressed={!!discountFilter}
+      onClick={() => patchMarketplaceParams({ discount: discountFilter ? null : 'special' })}>
+      {!compact && <Tags size={14} />}{tp('special_discount')} <small>{counts.special}</small>
+    </button>
+  );
+
+  const sortOptions = [
+    { key: 'popular', label: tp('sort_popular') },
+    { key: 'newest', label: tp('sort_newest') },
+    { key: 'name', label: tp('sort_name_az') },
+  ];
+  const selectedCurrency = auxiliaryCurrencies.find(currency => currency.code === selectedCurrencyCode);
+  const currencyLabel = selectedCurrency
+    ? `${selectedCurrency.code} (${selectedCurrency.symbol})`
+    : `${tp('default_currency')} (${currencySymbol})`;
+
+  const settingsLabel = auxiliaryCurrencies.length > 0
+    ? [tp('discount_display'), tp('switch_currency')].join(' · ')
+    : tp('discount_display');
+
+  const notices = (
+    <Popover
+      content={announcementContent}
+      trigger="click"
+      placement="bottomRight"
+      open={announcementsDrawerVisible}
+      onOpenChange={setAnnouncementsDrawerVisible}
+    >
+      <button
+        type="button"
+        className="mp-notices"
+        aria-label={_t('header.notifications')}
+        title={_t('header.notifications')}
+      >
+        <Badge dot={compact && unreadCount > 0} count={unreadCount} overflowCount={99}><Bell size={18} /></Badge>
+      </button>
+    </Popover>
+  );
+
+  const search = (
+    <Input
+      className="mp-search"
+      aria-label={tp('search_placeholder')}
+      placeholder={tp(compact ? 'quick_search' : 'search_placeholder')}
+      prefix={<Search size={17} />}
+      value={searchKeyword}
+      onChange={event => patchMarketplaceParams({ tab: 'models', q: event.target.value || null })}
+      allowClear
+    />
+  );
+
+  const settingsContent = (
+    <div className="mp-settings">
+      <label className="mp-switch">
+        {tp('discount_display')}
+        <Switch aria-label={tp('discount_display')} checked={showDiscount} onChange={setDiscountDisplay} />
+      </label>
+      {auxiliaryCurrencies.length > 0 && (
+        <Dropdown
+          menu={{
+            items: [
+              { key: '', label: `${tp('default_currency')} (${currencySymbol})` },
+              ...auxiliaryCurrencies.map(curr => ({ key: curr.code, label: `${curr.code} (${curr.symbol})` })),
+            ],
+            style: { maxHeight: 230, overflowY: 'auto' },
+            selectable: true,
+            selectedKeys: [selectedCurrencyCode],
+            onClick: ({ key }) => setSelectedCurrencyCode(key),
+          }}
+          placement="bottomRight"
+          trigger={['click']}
+        >
+          <button type="button" className="mp-currency" title={tp('switch_currency')}>{currencyLabel}<ChevronDown size={14} /></button>
+        </Dropdown>
+      )}
+    </div>
+  );
+
+  const viewTitle = (mode: 'grid' | 'list') => compact
+    ? tp(mode === 'grid' ? 'view_detailed' : 'view_compact')
+    : tp(mode === 'grid' ? 'grid_layout' : 'list_layout');
+
+  const views = (
+    <div className="mp-views">
+      {(['grid', 'list'] as const).map(mode => (
+        <button
+          key={mode}
+          type="button"
+          className="mp-tool"
+          title={viewTitle(mode)}
+          aria-label={viewTitle(mode)}
+          aria-pressed={viewMode === mode}
+          onClick={() => setViewMode(mode)}
+        >
+          {mode === 'grid' ? <LayoutGrid size={16} /> : <ListIcon size={17} />}
+          {compact && viewTitle(mode)}
+        </button>
+      ))}
+    </div>
+  );
+
+  const toolbar = (
+    <>
+      <div className="mp-toolbar">
+        {collapsed && (
+          <button type="button" className="mp-tool mp-filter-toggle" title={filterLabel} aria-label={filterLabel}
+            aria-expanded={false} onClick={toggleFilters}>
+            <PanelLeft size={17} />
+          </button>
+        )}
+        {search}
+        {groups.length > 0 && (
+          <Dropdown trigger={['click']} menu={{
+            selectable: true, selectedKeys: [selectedGroup],
+            items: [
+              { key: 'all', label: tp('group') + ' · ' + _t('common.all') + ' (' + counts.anyGroup + ')' },
+              ...groups.map(g => ({ key: g.name, label: localizedGroupName(g) + '  ' + g.ratio_num + '×  (' + counts.groups[g.name] + ')' })),
+            ],
+            onClick: ({ key }) => patchMarketplaceParams({ group: key === 'all' ? null : key }),
           }}>
-            {showModelsSkeleton ? (
-              <div className="mp-models-page" style={{ flex: 1, minWidth: 0 }}>
-                <div className="mp-toolbar" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 20, flexWrap: 'wrap' }}>
-                  <MpSkel width={screens.xs ? '100%' : 420} height={40} radius={8} />
-                  <MpSkel width={36} height={36} radius={8} />
-                  <MpSkel width={36} height={36} radius={8} />
-                </div>
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 24 }}>
-                  {[88, 72, 96, 64, 80, 70].map((w, i) => (
-                    <MpSkel key={i} width={w} height={30} radius={5} />
-                  ))}
-                </div>
-                <MarketplaceModelsSkeleton isGrid={viewMode === 'grid'} isXs={!!screens.xs} />
-              </div>
-            ) : forbidden ? (
+            <button type="button" className="mp-tool mp-group" aria-pressed={!!activeGroupObj}
+              aria-label={activeGroupObj ? tp('group') + ' · ' + localizedGroupName(activeGroupObj) : tp('group')}>
+              <span>{activeGroupObj ? localizedGroupName(activeGroupObj) + ' ' + activeGroupRatio + '×' : tp('group')}</span>
+              <ChevronDown size={14} />
+            </button>
+          </Dropdown>
+        )}
+        {offers}
+        <div className="mp-tools">
+          {views}
+          <Dropdown
+            menu={{
+              items: sortOptions, selectable: true, selectedKeys: [sortBy],
+              onClick: ({ key }) => setSortBy(key as typeof sortBy),
+            }}
+            trigger={['click']}
+            placement="bottomRight"
+          >
+            <button type="button" className="mp-tool mp-sort" aria-label={sortOptions.find(item => item.key === sortBy)?.label}>
+              <ArrowDownAZ size={16} /><span>{sortOptions.find(item => item.key === sortBy)?.label}</span><ChevronDown size={14} />
+            </button>
+          </Dropdown>
+          <Popover
+            trigger="click"
+            placement="bottomRight"
+            content={settingsContent}
+          >
+            <button type="button" className="mp-tool" aria-label={settingsLabel} title={settingsLabel}>
+              <Settings2 size={17} />
+            </button>
+          </Popover>
+          {notices}
+        </div>
+      </div>
+      {providers.length > 0 && (
+        <div className="mp-facets">
+          <MarketplaceFacet label={tp('provider')} selected={selectedProvider}>
+            {providerOptions}
+          </MarketplaceFacet>
+        </div>
+      )}
+    </>
+  );
+
+  // The search field and category stay visible. Only count filters inside the sheet.
+  const hiddenFilters = [selectedProvider !== null, selectedGroup !== 'all', discountFilter, input, output].filter(Boolean).length;
+  const compactToolbar = (
+    <>
+      <div className="mp-compact-tools">
+        <div className="mp-find">
+          {search}
+          <button className="mp-sheet-trigger" type="button" aria-expanded={mobileFilters} aria-haspopup="dialog"
+            onClick={toggleFilters}>
+            <SlidersHorizontal size={16} />{filterLabel}
+            {hiddenFilters > 0 && <b>{hiddenFilters}</b>}
+          </button>
+        </div>
+        {types.length > 0 && (
+          <CategoryStrip className="mp-category-strip" label={tp('category')} selected={selectedType}>
+            <button type="button" aria-pressed={selectedType === null} onClick={handleNavAllModels}>
+              {tp('filter_all')}
+            </button>
+            {types.map(type => (
+              <button key={type.id} type="button" aria-pressed={type === selectedTypeItem} onClick={() => handleNavType(type)}>
+                {displayClassName(type.name, type.name_en, type.name)}
+              </button>
+            ))}
+          </CategoryStrip>
+        )}
+      </div>
+      <Drawer
+        rootClassName="mp-filter-sheet"
+        title={filterLabel}
+        open={mobileFilters}
+        placement="bottom"
+        onClose={() => setMobileFilters(false)}
+        closeIcon={<X size={19} />}
+        destroyOnHidden
+        size="min(86dvh, 760px)"
+        footer={
+          <div className="mp-drawer-actions">
+            <button type="button" onClick={clearFilters} disabled={!hasActiveFilters}>{tp('clear')}</button>
+            <button type="button" onClick={() => setMobileFilters(false)}>
+              {tp('show_results')} · {filteredModels.length}
+            </button>
+          </div>
+        }
+      >
+        <div className="mp-filters">
+          <label className="mp-sort-field">
+            {tp('sort_by')}
+            <select value={sortBy} onChange={event => setSortBy(event.target.value as typeof sortBy)}>
+              {sortOptions.map(({ key, label }) => <option key={key} value={key}>{label}</option>)}
+            </select>
+          </label>
+          {providers.length > 0 && (
+            <section>
+              <h2>{tp('provider')}</h2>
+              {providerOptions}
+            </section>
+          )}
+          {offers && (
+            <section>
+              <h2>{tp('offers')}</h2>
+              {offers}
+            </section>
+          )}
+          {groups.length > 0 && (
+            <section>
+              <h2>{tp('group')}</h2>
+              <button type="button" aria-pressed={selectedGroup === 'all'} onClick={() => patchMarketplaceParams({ group: null })}>
+                {tp('filter_all')}
+              </button>
+              {groups.filter(group => counts.groups[group.name] || activeGroupObj === group).map(group => (
+                <button type="button" key={group.name} aria-pressed={activeGroupObj === group}
+                  onClick={() => patchMarketplaceParams({ group: activeGroupObj === group ? null : group.name })}>
+                  {localizedGroupName(group)} {group.ratio_num}× <small>{counts.groups[group.name]}</small>
+                </button>
+              ))}
+            </section>
+          )}
+          {formatOptions}
+          <section>
+            <h2>{tp('display_options')}</h2>
+            {views}
+            {settingsContent}
+          </section>
+        </div>
+      </Drawer>
+    </>
+  );
+
+  const resultCount = tp('pagination_total', { count: filteredModels.length });
+  const activeOptions = (compact ? hiddenFilters > 0 : hasActiveFilters) && (
+    <div className="mp-selection">
+      {!compact && <span role="status">{resultCount}</span>}
+      {compact && selectedProviderItem && (
+        <button type="button" onClick={() => patchMarketplaceParams({ provider: null })}>
+          {displayClassName(selectedProviderItem.name, selectedProviderItem.name_en)}<X size={13} />
+        </button>
+      )}
+      {compact && discountFilter && (
+        <button type="button" onClick={() => patchMarketplaceParams({ discount: null })}>
+          {tp('special_discount')}<X size={13} />
+        </button>
+      )}
+      {activeGroupObj && (compact || collapsed) && (
+        <button type="button" aria-pressed="true" onClick={() => patchMarketplaceParams({ group: null })}>
+          {localizedGroupName(activeGroupObj)} {activeGroupRatio}×<X size={13} />
+        </button>
+      )}
+      {!compact && selectedTypeItem && collapsed && (
+        <button type="button" aria-pressed="true" onClick={handleNavAllModels}>
+          {displayClassName(selectedTypeItem.name, selectedTypeItem.name_en, selectedTypeItem.name)}<X size={13} />
+        </button>
+      )}
+      {(['input', 'output'] as const).map(key => selection[key] && (
+        <button key={key} type="button" aria-pressed="true" onClick={() => patchMarketplaceParams({ [key]: null })}>
+          {tp(key)} · {tp('format_' + selection[key])}<X size={13} />
+        </button>
+      ))}
+      {(!compact || hiddenFilters > 1) && <button className="mp-reset" type="button" onClick={clearFilters}>{tp('clear_all_filters')}</button>}
+    </div>
+  );
+  const browsing = activeView === 'models' && !selectedModel && !loadError && !forbidden;
+
+  return (
+    <PortalLayout activeKey="models" hasInlineSearch={compact && browsing}>
+      <div className="mp-catalog">
+        <div className="mp-wrap">
+          <div className={selectedModel ? 'mp-heading is-detail' : 'mp-heading'}>
+            {!selectedModel && (
+              <h1>
+                {tp('page_title')}{' '}
+                {compact && browsing && !loading && (
+                  <sup role="status" aria-label={resultCount}>
+                    {filteredModels.length}
+                  </sup>
+                )}
+              </h1>
+            )}
+            {!selectedModel && trendingConfig?.enabled === true && (
+              <nav className="mp-tabs" aria-label={tp('browse')}>
+                <button type="button" aria-pressed={activeView === 'trending'} onClick={handleNavTrending}>
+                  {tp('trending_recommendations')}
+                </button>
+                <button type="button" aria-pressed={activeView === 'models'} onClick={handleNavAllModels}>
+                  {tp('all_models')}
+                </button>
+              </nav>
+            )}
+            {(compact || !browsing) && notices}
+          </div>
+          {showModelsSkeleton ? (
+            <MarketplaceModelsSkeleton isGrid={viewMode === 'grid'} isXs={!!screens.xs} />
+          ) : loadError ? (
+            <div className="mp-empty">
+              <h2>{_t('common.fetch_failed')}</h2>
+              <Button onClick={fetchData}>{_t('common.refresh')}</Button>
+            </div>
+          ) : forbidden ? (
               <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100%', minHeight: 400 }}>
                 <Result
                   icon={<LockOutlined style={{ color: c.text3 }} />}
@@ -5087,353 +3149,61 @@ const ModelMarketplace: React.FC = () => {
                   }
                 />
               </div>
-            ) : selectedModel ? (
-              <div style={{ animation: 'fadeIn 0.3s ease-in-out' }}>
-                <style>{`
-                  @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
-                  .mp-detail-desc-table.ant-descriptions {
-                    border: none !important;
-                  }
-                  .mp-detail-desc-table table {
-                    table-layout: fixed !important;
-                    width: 100% !important;
-                    border-collapse: separate !important;
-                    border-spacing: 0 !important;
-                  }
-                  .mp-detail-desc-table .ant-descriptions-view {
-                    border: 1px solid ${c.cardBorder} !important;
-                    border-radius: 6px !important;
-                    overflow: hidden !important;
-                  }
-                  .mp-detail-desc-table .ant-descriptions-row {
-                    border-bottom: 1px solid ${c.cardBorder} !important;
-                  }
-                  .mp-detail-desc-table .ant-descriptions-item-label,
-                  .mp-detail-desc-table .ant-descriptions-item-content {
-                    border-right: 1px solid ${c.cardBorder} !important;
-                    border-bottom: 1px solid ${c.cardBorder} !important;
-                    border-top: none !important;
-                    border-left: none !important;
-                  }
-                  .mp-detail-desc-table .ant-descriptions-row:last-child > .ant-descriptions-item-label,
-                  .mp-detail-desc-table .ant-descriptions-row:last-child > .ant-descriptions-item-content {
-                    border-bottom: none !important;
-                  }
-                  .mp-detail-desc-table .ant-descriptions-row > td:last-child,
-                  .mp-detail-desc-table .ant-descriptions-row > th:last-child {
-                    border-right: none !important;
-                  }
-                  /* 确保4个角部单元格的弧度与外边框内径完美贴合，彻底消除月牙缝隙 */
-                  .mp-detail-desc-table .ant-descriptions-row:first-child > .ant-descriptions-item-label:first-child {
-                    border-top-left-radius: 5px !important;
-                  }
-                  .mp-detail-desc-table .ant-descriptions-row:first-child > .ant-descriptions-item-content:last-child {
-                    border-top-right-radius: 5px !important;
-                  }
-                  .mp-detail-desc-table .ant-descriptions-row:last-child > .ant-descriptions-item-label:first-child {
-                    border-bottom-left-radius: 5px !important;
-                  }
-                  .mp-detail-desc-table .ant-descriptions-row:last-child > .ant-descriptions-item-content:last-child {
-                    border-bottom-right-radius: 5px !important;
-                  }
-                `}</style>
-                <div style={{ marginBottom: 14, display: 'flex', alignItems: 'center', gap: 12 }}>
-                  <Button
-                    type="text"
-                    icon={<ArrowLeftOutlined />}
-                    onClick={() => setSelectedModel(null)}
-                    style={{ color: c.text2, fontSize: 13, display: 'inline-flex', alignItems: 'center', borderRadius: 5, border: `1px solid ${c.cardBorder}`, padding: '4px 12px', height: 32, background: 'transparent' }}
-                  >
-                    {tp('back_list')}
-                  </Button>
-                  <Breadcrumb
-                    items={[
-                      { title: <span style={{ color: c.text3, cursor: 'pointer' }} onClick={() => setSelectedModel(null)}>{tp('page_title')}</span> },
-                      { title: <span style={{ color: c.text1 }}>{selectedModel.original_id || selectedModel.name}</span> },
-                    ]}
-                  />
-                </div>
-
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, alignItems: 'flex-start' }}>
-                  {/* 左侧详情 */}
-                  <div style={{ flex: '1 1 500px', background: c.cardBg, border: `1px solid ${c.cardBorder}`, borderRadius: 8, padding: screens.xs ? '14px' : '20px', boxShadow: isLight ? '0 4px 20px rgba(0,0,0,0.02)' : '0 4px 24px rgba(0,0,0,0.3)' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 16 }}>
-                      <div style={{
-                        width: 46,
-                        height: 46,
-                        borderRadius: 10,
-                        background: isLight ? 'rgba(0,0,0,0.03)' : 'rgba(255,255,255,0.04)',
-                        border: `1px solid ${c.cardBorder}`,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        flexShrink: 0,
-                      }}>
-                        {(() => {
-                          const resolvedModelLogo = selectedModel.logo || selectedModel.variants?.find(v => v.logo)?.logo;
-                          const iconSrc = lobeIconSrc(
-                            resolvedModelLogo,
-                            selectedModel.provider_logo,
-                            isLight,
-                            selectedModel.original_id || selectedModel.name
-                          );
-                          return (
-                            <img
-                              src={iconSrc}
-                              alt=""
-                              style={{
-                                width: 28,
-                                height: 28,
-                                objectFit: 'contain',
-                                filter: getLogoFilter(
-                                  resolvedModelLogo || selectedModel.provider_logo || selectedModel.name,
-                                  isLight,
-                                  iconSrc
-                                ),
-                              }}
-                              onError={handleLobeIconError}
-                            />
-                          );
-                        })()}
-                      </div>
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                          <h1 style={{ margin: 0, fontSize: screens.xs ? 18 : 22, fontWeight: 700, color: c.text1, letterSpacing: '-0.3px', lineHeight: 1.3 }}>{selectedModel.original_id || selectedModel.name}</h1>
-                          {isModelUnavailable(selectedModel) && (
-                              <span style={{
-                                fontSize: 12, fontWeight: 500, lineHeight: '20px',
-                                padding: '1px 8px', borderRadius: 4,
-                                background: 'rgba(255,77,79,0.1)',
-                                color: '#ff4d4f',
-                                border: `1px solid rgba(255,77,79,0.3)`
-                              }}>
-                                {tp('unavailable', 'Unavailable')}
-                              </span>
-                          )}
-                              {(selectedModel.variant_count || 0) > 1 && (
-                            <span style={{
-                              fontSize: 12, fontWeight: 500, lineHeight: '20px',
-                              padding: '1px 8px', borderRadius: 4,
-                              background: isLight ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.08)',
-                              color: isLight ? '#1f2937' : 'rgba(255,255,255,0.85)',
-                              border: `1px solid ${c.cardBorder}`
-                            }}>
-                              {tp('pricing_count', { count: selectedModel.variant_count })}
-                            </span>
-                          )}
-                        </div>
-                        {/* 服务商微徽章 */}
-                        <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                          {(() => {
-                            const variants = selectedModel.variants || [selectedModel];
-                            const uniqueProviders = Array.from(new Set(variants.map(v => v.provider_name).filter(Boolean)));
-                            return uniqueProviders.map((pn) => {
-                              const v = variants.find(vv => vv.provider_name === pn);
-                              const pLogo = v?.logo || v?.provider_logo || (pn?.toLowerCase().includes('kimi') ? 'kimi' : undefined);
-                              const pSrc = pLogo ? lobeIconSrc(pLogo, undefined, isLight, pn) : null;
-                              return (
-                                <span key={pn} style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: 6,
-                                  padding: '2px 8px',
-                                  borderRadius: 4,
-                                  background: isLight ? 'rgba(0,0,0,0.03)' : 'rgba(255,255,255,0.04)',
-                                  border: `1px solid ${c.cardBorder}`,
-                                  fontSize: 12,
-                                  color: c.text2,
-                                }}>
-                                  {pSrc && (
-                                    <img
-                                      src={pSrc}
-                                      alt=""
-                                      style={{
-                                        width: 14,
-                                        height: 14,
-                                        objectFit: 'contain',
-                                        filter: getLogoFilter(pLogo || pn, isLight, pSrc),
-                                      }}
-                                      onError={handleLobeIconError}
-                                    />
-                                  )}
-                                  {displayClassName(pn, v?.provider_name_en, pn)}
-                                </span>
-                              );
-                            });
-                          })()}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div style={{ marginTop: 14, marginBottom: 14 }}>
-                      <div style={{ fontSize: 13, fontWeight: 600, color: c.text1, marginBottom: 6, display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <InfoCircleOutlined style={{ color: c.text3 }} /> {tp('model_desc', '模型简介')}
-                      </div>
-                      <div style={{ fontSize: 13, color: c.text2, lineHeight: 1.6, whiteSpace: 'pre-wrap' }}>
-                        {(() => {
-                          const modelDesc = localizedModelDescription(selectedModel)
-                            || (selectedModel.variants || []).map(localizedModelDescription).find(Boolean);
-                          return modelDesc || tp('no_desc');
-                        })()}
-                      </div>
-                      <div style={{
-                        marginTop: 10,
-                        padding: '8px 12px',
-                        borderRadius: 6,
-                        background: isLight ? 'rgba(0,0,0,0.015)' : 'rgba(255,255,255,0.02)',
-                        border: `1px dashed ${c.cardBorder}`,
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 8,
-                      }}>
-                        <GlobalOutlined style={{ color: c.text3, fontSize: 13, flexShrink: 0 }} />
-                        <div style={{ fontSize: 12.5, color: c.text3, lineHeight: 1.5, flex: 1 }}>
-                          {tp('model_online_desc1', '该模型目前已在全平台上线。您可以直接在 API 调用或')}{_t('menu.dashboard')}{tp('model_online_desc2', '中使用。如果您有大规模调用需求，请联系客服获取专属优惠。')}
-                        </div>
-                      </div>
-                    </div>
-
-                    <Descriptions
-                      className="mp-detail-desc-table"
-                      column={screens.xs ? 1 : 2}
-                      bordered
-                      size="small"
-                      styles={{
-                        label: {
-                          background: isLight ? '#F0EDE6' : '#2B2925',
-                          color: c.text3,
-                          width: screens.xs ? 85 : 92,
-                          minWidth: screens.xs ? 85 : 92,
-                          maxWidth: screens.xs ? 85 : 92,
-                          fontSize: 12,
-                          padding: '7px 12px',
-                          fontWeight: 500,
-                        },
-                        content: {
-                          background: 'transparent',
-                          color: c.text1,
-                          fontSize: 12.5,
-                          padding: '7px 12px',
-                          width: screens.xs ? undefined : 'calc(50% - 92px)',
-                        }
-                      }}
-                      style={{ marginBottom: 4 }}
-                    >
-                      <Descriptions.Item label={tp('model_type', '模型类型')}>
-                        {(() => {
-                          const baseVariants = selectedModel.variants && selectedModel.variants.length > 0 ? selectedModel.variants : [selectedModel];
-                          const groupKey = (selectedModel.original_id || selectedModel.model_id || '').trim().toLowerCase();
-                          const sameGroupModels = groupKey
-                            ? models.filter((m) => (m.original_id || m.model_id || '').trim().toLowerCase() === groupKey)
-                            : [];
-                          const variants = sameGroupModels.length > baseVariants.length ? [...baseVariants, ...sameGroupModels] : baseVariants;
-                          const modelTypes: string[] = [];
-                          const seenTypes = new Set<string>();
-                          variants.forEach((v) => {
-                            const typeName = displayClassName(v.type_name, v.type_name_en, v.type_name)?.trim();
-                            if (typeName && !seenTypes.has(typeName)) {
-                              seenTypes.add(typeName);
-                              modelTypes.push(typeName);
-                            }
-                          });
-                          if (modelTypes.length === 0) return '-';
-                          return (
-                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-                              {modelTypes.map((typeName) => (
-                                <Tag
-                                  key={typeName}
-                                  bordered={false}
-                                  style={{ margin: 0, borderRadius: 4, padding: '2px 8px', background: isLight ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.08)', color: c.text1, fontWeight: 600, border: `1px solid ${c.cardBorder}` }}
-                                >
-                                  {typeName}
-                                </Tag>
-                              ))}
-                            </div>
-                          );
-                        })()}
-                      </Descriptions.Item>
-                      <Descriptions.Item label={tp('capability_attributes', '模型功能')}>
-                        {(() => {
-                          const baseVariants = selectedModel.variants && selectedModel.variants.length > 0 ? selectedModel.variants : [selectedModel];
-                          const groupKey = (selectedModel.original_id || selectedModel.model_id || '').trim().toLowerCase();
-                          const sameGroupModels = groupKey
-                            ? models.filter((m) => (m.original_id || m.model_id || '').trim().toLowerCase() === groupKey)
-                            : [];
-                          const variants = sameGroupModels.length > baseVariants.length ? [...baseVariants, ...sameGroupModels] : baseVariants;
-                          const featureAttributes: string[] = [];
-                          const seenAttrs = new Set<string>();
-                          variants.forEach((v) => {
-                            const raw = v.feature_attributes;
-                            if (!raw) return;
-                            let arr: any[] = [];
-                            if (Array.isArray(raw)) {
-                              arr = raw;
-                            } else if (typeof raw === 'string' && raw.trim()) {
-                              try {
-                                const parsed = JSON.parse(raw);
-                                if (Array.isArray(parsed)) arr = parsed;
-                              } catch {
-                                arr = raw.split(',').map((s) => s.trim()).filter(Boolean);
-                              }
-                            }
-                            arr.forEach((item) => {
-                              if (typeof item === 'string') {
-                                const trimmed = item.trim();
-                                if (trimmed && !seenAttrs.has(trimmed)) {
-                                  seenAttrs.add(trimmed);
-                                  featureAttributes.push(trimmed);
-                                }
-                              }
-                            });
-                          });
-
-                          if (featureAttributes.length === 0) {
-                            return '-';
-                          }
-
-                          return (
-                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-                              {featureAttributes.map((attr) => (
-                                <Tag
-                                  key={attr}
-                                  bordered={false}
-                                  style={{
-                                    margin: 0,
-                                    borderRadius: 4,
-                                    padding: '2px 8px',
-                                    background: isLight ? 'rgba(0,0,0,0.02)' : 'rgba(255,255,255,0.03)',
-                                    color: c.text2,
-                                    border: `1px solid ${c.cardBorder}`,
-                                    fontSize: 12,
-                                  }}
-                                >
-                                  {displayClassName(attr, undefined, attr)}
-                                </Tag>
-                              ))}
-                            </div>
-                          );
-                        })()}
-                      </Descriptions.Item>
-                      <Descriptions.Item label={tp('pricing_plan', '定价方案')}>
-                        <Tag bordered={false} style={{ margin: 0, borderRadius: 4, padding: '2px 8px', background: isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.08)', color: c.text2, border: `1px solid ${c.cardBorder}` }}>
-                          {tp('pricing_count', { count: selectedModel.variant_count || 1 })}
-                        </Tag>
-                      </Descriptions.Item>
-                      <Descriptions.Item label={tp('updated_at', '更新时间')}>
-                        {selectedModel.created_at ? formatApiDateTime(selectedModel.created_at, 'YYYY-MM-DD') : '-'}
-                      </Descriptions.Item>
-                    </Descriptions>
-                  </div>
-                </div>
-
-                {/* 各定价方案 (高级专业圆角表格风格) */}
-                <div style={{ marginTop: 16 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
-                    <h3 style={{ fontSize: 16, fontWeight: 600, color: c.text1, margin: 0, display: 'flex', alignItems: 'center', gap: 8, letterSpacing: '-0.3px' }}>
-                      {tp('pricing', 'Pricing')}
-                    </h3>
+            ) : modelParam && !selectedModel ? (
+              <div className="mp-empty">
+                <h2>{tp('unavailable')}</h2>
+                <code>{modelParam}</code>
+                <Button onClick={() => setSelectedModel(null)}>{tp('back_list')}</Button>
+              </div>
+            ) : selectedModel && selectedRoute ? (
+              <>
+              <div className="mp-detail">
+                <button type="button" className="mp-back" onClick={() => setSelectedModel(null)}>
+                  <ArrowLeftOutlined />{tp('back_list')}
+                </button>
+                <ModelSummary
+                  model={selectedModel}
+                  groups={groups.filter(g => selectedRoute.groups?.includes(g.name))
+                    .map(g => localizedGroupName(g) + (groupApplies && g.name === selectedGroup ? ' · ' + modelGroupRatio(selectedRoute, g) + '×' : ''))}
+                  displayName={displayClassName}
+                  price={renderCardPrice(selectedRoute)}
+                  description={localizedModelDescription(selectedRoute) || localizedModelDescription(selectedModel)}
+                  switcher={choices.length > 1 && (
+                    <button type="button" className="mp-change" aria-haspopup="dialog" onClick={() => setSwitching(true)}>
+                      {tp('change_model')}<ChevronDown size={14} />
+                    </button>
+                  )}
+                />
+                {switching && (
+                  <ModelPicker models={choices} types={types} selected={selectedRoute.model_id}
+                    price={route => renderCardPrice(route, true)} onClose={() => setSwitching(false)}
+                    onPick={route => {
+                      setSwitching(false);
+                      if (route.model_id === selectedRoute.model_id) return;
+                      const next = modelLinkParams(searchParams, route);
+                      next.set('panel', showApi ? 'api' : 'pricing');
+                      setSearchParams(next);
+                    }}/>
+                )}
+                <section>
+                  <div className="mp-price-heading">
+                    <nav className="mp-tabs" aria-label={tp('model_details')}>
+                      {(['pricing', 'api'] as const).map(panel => (
+                        <button key={panel} type="button" aria-pressed={showApi === (panel === 'api')}
+                          onClick={() => {
+                            const next = new URLSearchParams(searchParams);
+                            next.set('panel', panel);
+                            setSearchParams(next, { replace: true });
+                          }}>
+                          {tp(panel === 'api' ? 'model_api' : 'pricing')}
+                        </button>
+                      ))}
+                      <Link className="mp-log-link" to={modelLogsHref(selectedRoute.model_id)}>
+                        {_t('menu.logs')}
+                      </Link>
+                    </nav>
                     {auxiliaryCurrencies.length > 0 && (
-                      <Dropdown menu={{
+                      <Dropdown trigger={['click']} menu={{
                         items: [
                           { key: '', label: `${tp('default_currency', '默认货币')} (${currencySymbol})` },
                           ...auxiliaryCurrencies.map(curr => ({ key: curr.code, label: `${curr.code} (${curr.symbol})` }))
@@ -5441,81 +3211,57 @@ const ModelMarketplace: React.FC = () => {
                         style: { maxHeight: 176, overflowY: 'auto' },
                         onClick: ({ key }) => setSelectedCurrencyCode(key)
                       }}>
-                        <Button size="small">
-                          {(() => {
-                            if (!selectedCurrencyCode) return `${tp('default_currency', '默认货币')} (${currencySymbol})`;
-                            const curr = auxiliaryCurrencies.find(c => c.code === selectedCurrencyCode);
-                            return curr ? `${curr.code} (${curr.symbol})` : tp('switch_currency', '切换货币显示');
-                          })()}
-                        </Button>
+                        <Button size="small">{currencyLabel}<ChevronDown size={14} /></Button>
                       </Dropdown>
                     )}
                   </div>
-                  <div className="responsive-table-wrapper" style={{
-                    border: `1px solid ${c.cardBorder}`,
-                    borderRadius: 8,
-                    overflow: 'hidden',
-                    background: c.cardBg,
-                    boxShadow: isLight ? '0 4px 20px rgba(0,0,0,0.02)' : '0 4px 24px rgba(0,0,0,0.3)'
-                  }}>
+                  {/* Keep a local draft while checking prices, but never carry it to another model. */}
+                  <React.Activity mode={showApi ? 'visible' : 'hidden'}>
+                    <ModelApi key={selectedRoute.model_id} model={selectedRoute} />
+                  </React.Activity>
+                  {!showApi && (
+                  <div className="responsive-table-wrapper">
                     <div style={{ overflowX: 'auto' }}>
-                      <table className="responsive-table" style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: 14, minWidth: 600 }}>
+                      <table className="responsive-table">
                         <thead>
-                          <tr style={{ background: isLight ? '#F0EDE6' : '#2B2925', borderBottom: `1px solid ${c.cardBorder}` }}>
-                            <th style={{ padding: '10px 16px', fontWeight: 600, color: c.text3, whiteSpace: 'nowrap', fontSize: 12, textTransform: 'uppercase', letterSpacing: '0.5px' }}>{tp('provider_col', 'Provider')}</th>
-                            <th style={{ padding: '10px 16px', fontWeight: 600, color: c.text3, whiteSpace: 'nowrap', fontSize: 12, textTransform: 'uppercase', letterSpacing: '0.5px' }}>{tp('billing_type_col', 'Billing Type')}</th>
-                            <th style={{ padding: '10px 16px', fontWeight: 600, color: c.text3, whiteSpace: 'nowrap', fontSize: 12, textTransform: 'uppercase', letterSpacing: '0.5px' }}>{tp('price_details_col', '价格明细')}</th>
+                          <tr>
+                            <th scope="col">{tp('model_id')}</th>
+                            <th scope="col">{tp('billing_type_col', 'Billing Type')}</th>
+                            <th scope="col">{tp('price_details_col', '价格明细')}</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {(selectedModel.variants || [selectedModel]).map((variant, vIdx) => {
-                            const billing = variant.billing_invalid ? null : (variant.billing || getFallbackBilling(variant));
-                            const isTokens = billing?.billing_type === 'tokens';
-                            const isRequests = billing?.billing_type === 'requests';
-                            const isDuration = billing?.billing_type === 'duration';
-                            const br = billing?.billing_rule;
-
-                            const ext = safeParseJson(billing?.extended_config);
-                            const tiers = safeParseJson(billing?.pricing_tiers, []);
-
+                          {marketplaceVariants(selectedModel).map((variant, vIdx) => {
+                            const selected = !!selectedVariantId && variant.model_id === selectedVariantId;
+                            const billing = variant.billing_invalid ? null : variant.billing;
                             return (
-                              <tr key={variant.id || vIdx} style={{
-                                borderBottom: vIdx === (selectedModel.variants || [selectedModel]).length - 1 ? 'none' : `1px solid ${c.cardBorder}`,
-                              }}>
-                                <td data-label={tp('provider_col', 'Provider')} style={{ padding: '8px 16px', verticalAlign: 'middle', minWidth: 240, maxWidth: 400 }}>
-                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                                    <div style={{
-                                      fontSize: 13,
-                                      color: c.text1,
-                                      display: 'inline-flex',
-                                      alignItems: 'center',
-                                      width: 'fit-content',
-                                      gap: 6,
-                                      whiteSpace: 'nowrap'
-                                    }}>
-                                      <span style={{ color: c.text3, fontSize: 12, marginRight: 2 }}>{tp('model_id')}:</span>
-                                      {variant.model_id}
-                                      <CopyModelIdButton modelId={variant.model_id} isLight={isLight} c={c} />
+                              <tr
+                                key={variant.model_id || variant.id || vIdx}
+                                id={selected ? 'mp-selected-variant' : undefined}
+                                className={selected ? 'mp-selected-variant' : undefined}
+                                aria-current={selected || undefined}
+                              >
+                                <td data-label={tp('model_id')}>
+                                  <div>
+                                    <div className="mp-model-id">
+                                      <code>{variant.model_id}</code>
+                                      {variant.model_id && <CopyModelIdButton modelId={variant.model_id} />}
                                     </div>
                                     {(() => {
                                       const desc = localizedModelDescription(variant);
-                                      if (!desc) return null;
+                                      if (!desc || desc === localizedModelDescription(selectedModel)) return null;
                                       return (
-                                        <div style={{ fontSize: 13, color: c.text2, lineHeight: 1.5, whiteSpace: 'pre-wrap', wordBreak: 'break-all', marginLeft: 62 }}>
+                                        <div style={{ fontSize: 13, color: c.text2, lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>
                                           {desc}
                                         </div>
                                       );
                                     })()}
                                   </div>
                                 </td>
-                                <td data-label={tp('billing_type_col', 'Billing Type')} style={{ padding: '8px 16px', verticalAlign: 'middle', whiteSpace: 'nowrap' }}>
-                                  {billing ? (
-                                    <Tag bordered={false} style={{ margin: 0, borderRadius: 5, padding: '4px 10px', background: isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.08)', color: c.text2, border: `1px solid ${c.cardBorder}`, fontWeight: 500, fontSize: 12 }}>
-                                      {getBillingLabel(billing, tp)}
-                                    </Tag>
-                                  ) : <span style={{ color: c.text3, fontSize: 13 }}>{tp('unconfigured', 'Unconfigured')}</span>}
+                                <td data-label={tp('billing_type_col', 'Billing Type')}>
+                                  {billing ? getBillingLabel(billing, tp) : tp('unconfigured', 'Unconfigured')}
                                 </td>
-                                <td data-label={tp('price_details_col', '价格明细')} style={{ padding: '8px 16px', verticalAlign: 'middle', color: c.text1, whiteSpace: 'nowrap' }}>
+                                <td data-label={tp('price_details_col', '价格明细')}>
                                   {renderUniversalPriceDetails(variant)}
                                 </td>
                               </tr>
@@ -5525,15 +3271,28 @@ const ModelMarketplace: React.FC = () => {
                       </table>
                     </div>
                   </div>
-                </div>
+                  )}
+                </section>
               </div>
+              {related.length > 0 && (
+                <section className="mp-topic mp-related">
+                  <h2>{tp('related_models')}</h2>
+                  <div className="mp-grid">
+                    {related.map((item, index) => renderModel(item, index))}
+                  </div>
+                </section>
+              )}
+              </>
             ) : activeView === 'trending' ? (
               <div style={{ flex: 1, minWidth: 0, height: '100%' }}>
                 <TrendingPage
                   config={trendingConfig}
+                  searchQuery={trendingQuery}
+                  setSearchQuery={setTrendingQuery}
                   models={groupedModels.length > 0 ? groupedModels : models}
                   providers={providers}
                   onSelectModel={setSelectedModel}
+                  renderModel={renderModel}
                   onSelectProvider={(lab) => {
                     const labId = lab.id;
                     const matched = providers.find(p =>
@@ -5550,21 +3309,11 @@ const ModelMarketplace: React.FC = () => {
                       closeModel: true,
                     });
                   }}
-                  isLight={isLight}
-                  c={c}
-                  lobeIconSrc={(l, p, fallback) => lobeIconSrc(l, p, isLight, fallback)}
+                  lobeIconSrc={lobeIconSrc}
                   handleLobeIconError={handleLobeIconError}
-                  getLogoFilter={(logo, light, src) => getLogoFilter(logo, light !== undefined ? light : isLight, src)}
-                  formatPrice={formatMarketplacePrice}
                   displayClassName={displayClassName}
-                  localizedModelDescription={localizedModelDescription}
                   onViewAllModels={(query) => {
-                    const matched = query
-                      ? providers.find(p =>
-                          p.name?.toLowerCase() === query.toLowerCase() ||
-                          p.provider_type?.toLowerCase() === query.toLowerCase()
-                        )
-                      : undefined;
+                    const matched = query && providers.find(p => matchesProviderQuery(p, query));
                     patchMarketplaceParams({
                       tab: 'models',
                       type: null,
@@ -5576,788 +3325,56 @@ const ModelMarketplace: React.FC = () => {
                 />
               </div>
             ) : (
-              <div className="mp-models-page" style={{ flex: 1, minWidth: 0 }}>
-                <div className="mp-toolbar" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
-                  <div className="mp-search" style={{ flex: 1, minWidth: 200, maxWidth: screens.xs ? '100%' : 420 }}>
-                    <Input
-                      placeholder={tp('search_placeholder')}
-                      prefix={<SearchOutlined style={{ color: c.text3, marginRight: 8 }} />}
-                      value={searchKeyword}
-                      onChange={e => {
-                        const val = e.target.value;
-                        patchMarketplaceParams({
-                          tab: 'models',
-                          q: val.length > 0 ? val : null,
-                        });
-                      }}
-                      allowClear
-                    />
-                  </div>
-                  {(resolutionDiscountCount > 0 || specialDiscountCount > 0 || discountFilter !== null) && (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      {(resolutionDiscountCount > 0 || discountFilter === 'resolution') && (
-                        <button
-                          type="button"
-                          onClick={() => patchMarketplaceParams({
-                            tab: 'models',
-                            discount: discountFilter === 'resolution' ? null : 'resolution',
-                            closeModel: true,
-                          })}
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 5,
-                            padding: '5px 11px',
-                            borderRadius: 8,
-                            fontSize: 12.5,
-                            lineHeight: '18px',
-                            border: `1px solid ${discountFilter === 'resolution' ? c.activeBorder : c.sortBorder}`,
-                            background: discountFilter === 'resolution' ? c.activeBg : 'transparent',
-                            color: discountFilter === 'resolution' ? c.active : c.text2,
-                            fontWeight: discountFilter === 'resolution' ? 500 : 400,
-                            cursor: 'pointer',
-                            transition: 'all 0.2s',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          <span>{tp('resolution_discount', '分辨率折扣')}</span>
-                          <span style={{ fontSize: 11, opacity: 0.7, fontVariantNumeric: 'tabular-nums' }}>{resolutionDiscountCount}</span>
-                        </button>
-                      )}
-                      {(specialDiscountCount > 0 || discountFilter === 'special') && (
-                        <button
-                          type="button"
-                          onClick={() => patchMarketplaceParams({
-                            tab: 'models',
-                            discount: discountFilter === 'special' ? null : 'special',
-                            closeModel: true,
-                          })}
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 5,
-                            padding: '5px 11px',
-                            borderRadius: 8,
-                            fontSize: 12.5,
-                            lineHeight: '18px',
-                            border: `1px solid ${discountFilter === 'special' ? c.activeBorder : c.sortBorder}`,
-                            background: discountFilter === 'special' ? c.activeBg : 'transparent',
-                            color: discountFilter === 'special' ? c.active : c.text2,
-                            fontWeight: discountFilter === 'special' ? 500 : 400,
-                            cursor: 'pointer',
-                            transition: 'all 0.2s',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          <span>{tp('special_discount', '特惠折扣')}</span>
-                          <span style={{ fontSize: 11, opacity: 0.7, fontVariantNumeric: 'tabular-nums' }}>{specialDiscountCount}</span>
-                        </button>
-                      )}
-                    </div>
+              <div className={screens.lg && !collapsed ? 'mp-layout has-filters' : 'mp-layout'}>
+                {screens.lg && !collapsed && <aside className="mp-sidebar" aria-label={filterLabel}>{filters}</aside>}
+                <div className="mp-results">
+                  {!compact && !hasActiveFilters && highlights.length > 0 && (
+                    <ModelSpotlight index={spotlight} setIndex={setSpotlight} entries={highlights} onSelect={setSelectedModel} render={m => {
+                      const name = m.name || m.original_id || m.model_id;
+                      return {
+                        name, description: localizedModelDescription(m),
+                        prices: renderCardPrice(m, true),
+                        meta: <>
+                          <MarketplaceIcon src={lobeIconSrc(m.logo, m.provider_logo, modelBrand(m))} size={21} />
+                          {displayClassName(m.provider_name, m.provider_name_en, '')}
+                          <i />{displayClassName(m.type_name, m.type_name_en, '')}
+                        </>,
+                      };
+                    }} />
                   )}
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginLeft: screens.xs ? 0 : 'auto' }}>
-                    <Tooltip title={tp('list_layout')} placement="top">
-                      <button
-                        onClick={() => setViewMode('list')}
-                        style={{
-                          display: 'flex', alignItems: 'center', justifyContent: 'center',
-                          width: 36, height: 36, borderRadius: 5,
-                          border: `1px solid ${viewMode === 'list' ? c.activeBorder : c.sortBorder}`,
-                          background: viewMode === 'list' ? c.activeBg : 'transparent',
-                          color: viewMode === 'list' ? c.active : c.text3,
-                          cursor: 'pointer', fontSize: 16, transition: 'all 0.2s',
-                        }}
-                      >
-                        <UnorderedListOutlined />
-                      </button>
-                    </Tooltip>
-                    <Tooltip title={tp('grid_layout')} placement="top">
-                      <button
-                        onClick={() => setViewMode('grid')}
-                        style={{
-                          display: 'flex', alignItems: 'center', justifyContent: 'center',
-                          width: 36, height: 36, borderRadius: 5,
-                          border: `1px solid ${viewMode === 'grid' ? c.activeBorder : c.sortBorder}`,
-                          background: viewMode === 'grid' ? c.activeBg : 'transparent',
-                          color: viewMode === 'grid' ? c.active : c.text3,
-                          cursor: 'pointer', fontSize: 16, transition: 'all 0.2s',
-                        }}
-                      >
-                        <AppstoreOutlined />
-                      </button>
-                    </Tooltip>
-                  </div>
-                  {auxiliaryCurrencies.length > 0 && (
-                    <Dropdown
-                      menu={{
-                        items: [
-                          { key: '', label: `${tp('default_currency', '默认货币')} (${currencySymbol})` },
-                          ...auxiliaryCurrencies.map(curr => ({ key: curr.code, label: `${curr.code} (${curr.symbol})` }))
-                        ],
-                        style: { maxHeight: 176, overflowY: 'auto' },
-                        onClick: ({ key }) => setSelectedCurrencyCode(key)
-                      }}
-                      placement="bottomRight"
-                    >
-                      <button style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 14px', borderRadius: 5, border: `1px solid ${c.sortBorder}`, background: 'transparent', color: c.text3, fontSize: 13, cursor: 'pointer' }}>
-                        {(() => {
-                          if (!selectedCurrencyCode) return `${tp('default_currency', '默认货币')} (${currencySymbol})`;
-                          const curr = auxiliaryCurrencies.find(c => c.code === selectedCurrencyCode);
-                          return curr ? `${curr.code} (${curr.symbol})` : tp('switch_currency', '切换货币显示');
-                        })()}
-                      </button>
-                    </Dropdown>
-                  )}
-                  <Dropdown
-                    menu={{
-                      items: [
-                        { key: 'popular', label: tp('sort_popular') },
-                        { key: 'newest', label: tp('sort_newest') },
-                        { key: 'name', label: tp('sort_name_az') },
-                      ],
-                      onClick: ({ key }) => setSortBy(key as any)
-                    }}
-                    placement="bottomRight"
-                  >
-                    <button style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 14px', borderRadius: 5, border: `1px solid ${c.sortBorder}`, background: 'transparent', color: c.text3, fontSize: 13, cursor: 'pointer' }}>
-                      <SortAscendingOutlined />
-                      {sortBy === 'popular' ? tp('sort_popular') : sortBy === 'newest' ? tp('sort_newest') : tp('sort_name')}
-                    </button>
-                  </Dropdown>
-                  <Popover
-                    trigger="click"
-                    placement="bottomRight"
-                    content={
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16, minWidth: 168 }}>
-                        <span style={{ fontSize: 13, color: c.text1 }}>{tp('discount_display', '折扣展示')}</span>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                          <span style={{ fontSize: 12, color: c.text3 }}>{showDiscount ? tp('discount_display_on', '开启') : tp('discount_display_off', '关闭')}</span>
-                          <Switch size="small" checked={showDiscount} onChange={setDiscountDisplay} />
-                        </span>
+                  {compact ? compactToolbar : toolbar}
+                  {activeOptions}
+                  {filteredModels.length > 0 ? (
+                    <>
+                      <div className={viewMode === 'grid' ? 'mp-grid' : 'mp-list'}>
+                        {viewMode === 'list' && (
+                          <div className="mp-list-head">
+                            <span>{tp('model_id')}</span><span>{tp('billing_type_col')}</span>
+                            <span>{tp('price_details_col')}</span><span>{tp('model_api')}</span>
+                          </div>
+                        )}
+                        {filteredModels.slice(0, visibleCount).map((model, index) => renderModel(model, index, viewMode === 'list'))}
                       </div>
-                    }
-                  >
-                    <Tooltip title={tp('discount_display', '折扣展示')} placement="top">
-                      <button
-                        type="button"
-                        aria-label={tp('discount_display', '折扣展示')}
-                        style={{
-                          display: 'flex', alignItems: 'center', justifyContent: 'center',
-                          width: 36, height: 36, borderRadius: 5,
-                          border: `1px solid ${showDiscount ? c.sortBorder : c.activeBorder}`,
-                          background: showDiscount ? 'transparent' : c.activeBg,
-                          color: showDiscount ? c.text3 : c.active,
-                          cursor: 'pointer', fontSize: 16,
-                        }}
-                      >
-                        <SettingOutlined />
-                      </button>
-                    </Tooltip>
-                  </Popover>
+                      {visibleCount < filteredModels.length && <div ref={loadMoreRef} style={{ height: 48 }} />}
+                    </>
+                  ) : (
+                    <div className="mp-empty">
+                      <Search size={30} strokeWidth={1.45} />
+                      <h2>{hasActiveFilters ? tp('no_matching_models') : tp('no_models')}</h2>
+                      <p>{hasActiveFilters ? tp('adjust_filters_hint') : tp('no_models_hint')}</p>
+                      {hasActiveFilters && <Button onClick={clearFilters}>{tp('clear_all_filters')}</Button>}
+                    </div>
+                  )}
                 </div>
-
-                {/* 路由/计费分组横向筛选栏 */}
-                {groups.length > 0 && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: 13, color: c.text3, fontWeight: 500, marginRight: 4, whiteSpace: 'nowrap' }}>
-                      {tp('group', '路由分组')}
-                    </span>
-                    <button
-                      onClick={() => patchMarketplaceParams({ tab: 'models', group: null, closeModel: true })}
-                      style={{
-                        display: 'inline-flex', alignItems: 'center', gap: 6,
-                        padding: '4px 12px', borderRadius: 8, fontSize: 13,
-                        border: `1px solid ${selectedGroup === 'all' ? c.activeBorder : c.sortBorder}`,
-                        background: selectedGroup === 'all' ? c.activeBg : 'transparent',
-                        color: selectedGroup === 'all' ? c.active : c.text2,
-                        cursor: 'pointer', transition: 'all 0.2s', fontWeight: selectedGroup === 'all' ? 500 : 400,
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      <span>{tp('all_groups', '全部分组')}</span>
-                      <span style={{ fontSize: 11, opacity: 0.7 }}>{allGroupsCount}</span>
-                    </button>
-                    {groups.map((g) => {
-                      const isActive = selectedGroup === g.name;
-                      const gCount = groupCounts[g.name] ?? g.model_count ?? 0;
-                      return (
-                        <button
-                          key={g.name}
-                          onClick={() => patchMarketplaceParams({ tab: 'models', group: isActive ? null : g.name, closeModel: true })}
-                          style={{
-                            display: 'inline-flex', alignItems: 'center', gap: 6,
-                            padding: '4px 12px', borderRadius: 8, fontSize: 13,
-                            border: `1px solid ${isActive ? c.activeBorder : c.sortBorder}`,
-                            background: isActive ? c.activeBg : 'transparent',
-                            color: isActive ? c.active : c.text2,
-                            cursor: 'pointer', transition: 'all 0.2s', fontWeight: isActive ? 500 : 400,
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          <span>{localizedGroupName(g)}</span>
-                          <span style={{ fontSize: 11, opacity: 0.78 }}>{g.ratio_num}x</span>
-                          <span style={{ fontSize: 11, opacity: 0.65 }}>{gCount}</span>
-                        </button>
-                      );
-                    })}
-                    {selectedGroup !== 'all' && (
-                      <button
-                        onClick={() => patchMarketplaceParams({ tab: 'models', group: null, closeModel: true })}
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 10px', borderRadius: 8, fontSize: 12, border: 'none', background: 'transparent', color: c.link, cursor: 'pointer' }}
-                      >
-                        <CloseOutlined style={{ fontSize: 10 }} /> {tp('clear')}
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {/* 官方服务商横向筛选标签 */}
-                {providers.length > 0 && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 20, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: 13, color: c.text3, fontWeight: 500, marginRight: 4, whiteSpace: 'nowrap' }}>{tp('provider')}</span>
-                    {providers.map(p => {
-                      const isActive = selectedProvider !== null && String(selectedProvider) === String(p.id);
-                      return (
-                        <button
-                          key={p.id}
-                          onClick={() => handleProviderToggle(p.id)}
-                          style={{
-                            display: 'inline-flex', alignItems: 'center', gap: 6,
-                            padding: '4px 12px', borderRadius: 8, fontSize: 13,
-                            border: `1px solid ${isActive ? c.activeBorder : c.sortBorder}`,
-                            background: isActive ? c.activeBg : 'transparent',
-                            color: isActive ? c.active : c.text2,
-                            cursor: 'pointer', transition: 'all 0.2s', fontWeight: isActive ? 500 : 400,
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {(() => {
-                            const pLogo = p.logo || (p.name?.toLowerCase().includes('kimi') ? 'kimi' : undefined);
-                            const pSrc = pLogo ? lobeIconSrc(pLogo, undefined, isLight, p.name) : null;
-                            if (!pSrc) return null;
-                            return (
-                              <img 
-                                src={pSrc} 
-                                alt="" 
-                                style={{
-                                  width: 14,
-                                  height: 14,
-                                  objectFit: 'contain',
-                                  filter: getLogoFilter(pLogo || p.name, isLight, pSrc),
-                                }} 
-                                onError={handleLobeIconError} 
-                              />
-                            );
-                          })()}
-                          {displayClassName(p.name, p.name_en, p.name)}
-                          <span style={{ fontSize: 11, opacity: 0.7 }}>{providerCounts[p.id] || 0}</span>
-                        </button>
-                      );
-                    })}
-                    {selectedProvider !== null && (
-                      <button
-                        onClick={() => patchMarketplaceParams({
-                          tab: 'models',
-                          provider: null,
-                          closeModel: true,
-                        })}
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 10px', borderRadius: 8, fontSize: 12, border: 'none', background: 'transparent', color: c.link, cursor: 'pointer' }}
-                      >
-                        <CloseOutlined style={{ fontSize: 10 }} /> {tp('clear')}
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {filteredModels.length > 0 ? (
-                  <div className="mp-grid-reveal">
-                    {visibleSections.map(({ sec, shown, total, visibleTypeGroups }, secIdx) => {
-                      const secBaseRevealIndex = visibleSections.slice(0, secIdx).reduce((n, s) => n + s.shown.length, 0);
-                      const renderModelItems = (modelList: MarketplaceModel[], baseIndex: number) => (
-                        <div className="mp-grid" style={{
-                          display: viewMode === 'grid' ? 'grid' : 'flex',
-                          ...(viewMode === 'grid'
-                            ? { gridTemplateColumns: screens.xs ? '1fr' : MP_GRID_TEMPLATE_COLUMNS, gap: MP_GRID_GAP }
-                            : { flexDirection: 'column' as const, gap: 12 }
-                          ),
-                        }}>
-                          {modelList.map((model, modelIdx) => {
-                        const revealIndex = baseIndex + modelIdx;
-                        const billing = model.billing_invalid ? null : (model.billing || getFallbackBilling(model));
-                        const modelTitle = model.original_id || model.name;
-                        const copyId = model.original_id && model.variants?.length ? model.variants[0].model_id : model.model_id;
-                        const { rates: discountRates, hasResolutionDiscount } = collectModelDiscountRates(model);
-                        const minDiscount = discountRates.length > 0 ? Math.min(...discountRates) : null;
-                        const maxDiscount = discountRates.length > 0 ? Math.max(...discountRates) : null;
-                        const hasVariableDiscount = discountRates.length > 1 && minDiscount !== null && maxDiscount !== null && Math.abs(maxDiscount - minDiscount) > 1e-4;
-                        const billingLabel = billing?.billing_type === 'requests' ? tp('billing_requests')
-                          : billing?.billing_type === 'duration' ? (
-                            ['video_seconds_io', 'video_seconds_ref', 'kling4_video'].includes(billing?.billing_rule || '')
-                              ? tp('billing_duration_io', '按输入/输出时长')
-                              : tp('billing_duration')
-                          )
-                            : billing?.billing_type ? tp('billing_tokens') : null;
-                        const metricValueStyle: React.CSSProperties = {
-                          fontSize: 12,
-                          fontWeight: 400,
-                          color: c.text1,
-                          lineHeight: 1.5,
-                          minHeight: 18,
-                        };
-                        const discountBadge = showDiscount && minDiscount !== null ? (
-                          <span style={{
-                            fontSize: 11, fontWeight: 600, lineHeight: '18px',
-                            padding: '1px 8px', borderRadius: 8, flexShrink: 0,
-                            background: 'linear-gradient(135deg, #ff4d4f 0%, #ff7875 100%)',
-                            color: '#fff',
-                            border: 'none',
-                            boxShadow: '0 2px 4px rgba(255,77,79,0.2)'
-                          }}>
-                            {formatMarketplaceDiscountBadgeText(minDiscount, hasVariableDiscount || hasResolutionDiscount)}
-                          </span>
-                        ) : null;
-                        const resolutionDiscountBadge = showDiscount && hasResolutionDiscount ? (
-                          <span style={{
-                            fontSize: 11, fontWeight: 600, lineHeight: '18px',
-                            padding: '1px 8px', borderRadius: 8, flexShrink: 0,
-                            background: c.panelBg,
-                            color: c.text2,
-                            border: `1px solid ${c.cardBorder}`,
-                          }}>
-                            {tp('resolution_discount', '分辨率折扣')}
-                          </span>
-                        ) : null;
-                        const unavailableBadge = isModelUnavailable(model) ? (
-                          <span style={{
-                            fontSize: 11, fontWeight: 500, lineHeight: '18px',
-                            padding: '1px 8px', borderRadius: 8, flexShrink: 0,
-                            background: c.panelBg,
-                            color: c.text3,
-                            border: `1px solid ${c.cardBorder}`,
-                          }}>
-                            {tp('unavailable', 'Unavailable')}
-                          </span>
-                        ) : null;
-                        const badgeCluster = (discountBadge || isNewModel(model) || resolutionDiscountBadge || unavailableBadge) ? (
-                          <div style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            justifyContent: 'flex-end',
-                            flexWrap: 'wrap',
-                            gap: 4,
-                            marginLeft: 'auto',
-                          }}>
-                            {discountBadge}
-                            {isNewModel(model) && (
-                              <span className="mp-new-badge">{tp('new_badge', 'New')}</span>
-                            )}
-                            {resolutionDiscountBadge}
-                            {unavailableBadge}
-                          </div>
-                        ) : null;
-
-                        if (viewMode === 'grid') {
-                          return (
-                            <div
-                              key={model.id}
-                              className="mp-card"
-                              onClick={() => setSelectedModel(model)}
-                              style={{
-                                display: 'flex',
-                                flexDirection: 'column',
-                                position: 'relative',
-                                padding: 15,
-                                background: c.cardBg,
-                                borderColor: c.cardBorder,
-                                borderRadius: 5,
-                                animationDelay: `${cardRevealDelayMs(revealIndex, model.id)}ms`,
-                              }}
-                            >
-                              <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
-                                <div className="mp-card-logo" style={{ marginLeft: -7 }}>
-                                  {(() => {
-                                    const resolvedLogo = model.logo || model.variants?.find(v => v.logo)?.logo;
-                                    const cardIconSrc = lobeIconSrc(resolvedLogo, model.provider_logo, isLight, modelTitle);
-                                    return (
-                                      <img
-                                        src={cardIconSrc}
-                                        alt=""
-                                        style={{
-                                          width: 32,
-                                          height: 32,
-                                          objectFit: 'contain',
-                                          filter: getLogoFilter(resolvedLogo || model.provider_logo || modelTitle, isLight, cardIconSrc),
-                                        }}
-                                        onError={handleLobeIconError}
-                                      />
-                                    );
-                                  })()}
-                                </div>
-                                <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, paddingTop: 1 }}>
-                                  <div style={{ display: 'flex', alignItems: 'center', width: '100%' }}>
-                                    <h3 style={{
-                                      margin: 0,
-                                      fontSize: 14,
-                                      fontWeight: 400,
-                                      color: c.text1,
-                                      overflow: 'hidden',
-                                      textOverflow: 'ellipsis',
-                                      whiteSpace: 'nowrap',
-                                      width: '100%',
-                                      lineHeight: 1.5,
-                                    }}>
-                                      {modelTitle}
-                                    </h3>
-                                  </div>
-                                  <div style={{
-                                    marginTop: 2,
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    gap: 4,
-                                    maxWidth: '100%',
-                                  }}>
-                                    {(model.variant_count || 0) > 1 ? (
-                                      <span style={{ color: c.text3, fontSize: 12, fontWeight: 400 }}>
-                                        {tp('model_id_count', { count: model.variant_count })}
-                                      </span>
-                                    ) : (
-                                      <>
-                                        <span style={{
-                                          overflow: 'hidden',
-                                          textOverflow: 'ellipsis',
-                                          whiteSpace: 'nowrap',
-                                          color: c.text3,
-                                          fontSize: 12,
-                                          fontWeight: 400,
-                                          maxWidth: 'calc(100% - 22px)',
-                                        }}>
-                                          {copyId}
-                                        </span>
-                                        <CopyModelIdButton modelId={copyId} isLight={isLight} c={c} />
-                                      </>
-                                    )}
-                                  </div>
-                                </div>
-                              </div>
-
-                              <div style={{ flex: 1, minHeight: 10 }} />
-
-                              <div style={{
-                                display: 'flex',
-                                flexDirection: 'column',
-                                gap: 8,
-                                paddingTop: 10,
-                                borderTop: `1px solid ${c.cardBorder}`,
-                                minWidth: 0,
-                              }}>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                                  <span style={{ display: 'inline-flex', color: c.text2, flexShrink: 0, fontSize: 12 }}>{getTypeIcon(model.type_name)}</span>
-                                  <span style={{ ...metricValueStyle, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
-                                    {displayClassName(model.type_name, model.type_name_en, model.type_name)}{billingLabel ? ` · ${billingLabel}` : ''}
-                                  </span>
-                                  {renderOffpeakBadge(model)}
-                                </div>
-                                <div style={{
-                                  display: 'flex',
-                                  alignItems: 'flex-end',
-                                  justifyContent: 'space-between',
-                                  flexWrap: 'wrap',
-                                  gap: '6px 8px',
-                                  minWidth: 0,
-                                }}>
-                                  <div style={{ ...metricValueStyle, minWidth: 0 }}>
-                                    {renderCardPrice(model, true) || '—'}
-                                  </div>
-                                  {badgeCluster}
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        }
-
-                        return (
-                          <div
-                            key={model.id}
-                            className="mp-card"
-                            onClick={() => setSelectedModel(model)}
-                            style={{
-                              display: 'flex',
-                              flexDirection: screens.xs ? 'column' : 'row',
-                              alignItems: screens.xs ? 'stretch' : 'center',
-                              justifyContent: 'space-between',
-                              gap: screens.xs ? 10 : 18,
-                              position: 'relative',
-                              padding: screens.xs ? '12px 14px' : '10px 16px',
-                              background: c.cardBg,
-                              borderColor: c.cardBorder,
-                              borderRadius: 7,
-                              animationDelay: `${cardRevealDelayMs(revealIndex, model.id)}ms`,
-                            }}
-                          >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 12, flex: 1, minWidth: 0 }}>
-                              {(() => {
-                                const resolvedLogo = model.logo || model.variants?.find(v => v.logo)?.logo;
-                                const listIconSrc = lobeIconSrc(resolvedLogo, model.provider_logo, isLight, modelTitle);
-                                return (
-                                  <div className="mp-card-logo" style={{ width: 38, height: 38, borderRadius: 7 }}>
-                                    <img
-                                      src={listIconSrc}
-                                      alt=""
-                                      style={{
-                                        width: 22,
-                                        height: 22,
-                                        objectFit: 'contain',
-                                        filter: getLogoFilter(model.logo || model.provider_logo || modelTitle, isLight, listIconSrc),
-                                      }}
-                                      onError={handleLobeIconError}
-                                    />
-                                  </div>
-                                );
-                              })()}
-
-                              <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, gap: 3 }}>
-                                <h3 style={{
-                                  margin: 0,
-                                  fontSize: 14.5,
-                                  fontWeight: 500,
-                                  color: c.text1,
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                  whiteSpace: 'nowrap',
-                                  lineHeight: 1.4,
-                                }}>
-                                  {modelTitle}
-                                </h3>
-                                <div style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  flexWrap: 'wrap',
-                                  gap: 8,
-                                  fontSize: 12,
-                                  color: c.text3,
-                                }}>
-                                  {(model.variant_count || 0) > 1 ? (
-                                    <span>{tp('model_id_count', { count: model.variant_count })}</span>
-                                  ) : (
-                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, maxWidth: '100%' }}>
-                                      <span style={{
-                                        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-                                        color: c.text2,
-                                        overflow: 'hidden',
-                                        textOverflow: 'ellipsis',
-                                        whiteSpace: 'nowrap',
-                                        maxWidth: 260,
-                                      }}>
-                                        {copyId}
-                                      </span>
-                                      <CopyModelIdButton modelId={copyId} isLight={isLight} c={c} />
-                                    </span>
-                                  )}
-                                  <span style={{ color: c.textMuted }}>•</span>
-                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                                    {getTypeIcon(model.type_name)}
-                                    <span>{displayClassName(model.type_name, model.type_name_en, model.type_name)}</span>
-                                    {billingLabel ? <span>· {billingLabel}</span> : null}
-                                    {renderOffpeakBadge(model)}
-                                  </span>
-                                  <span style={{ color: c.textMuted }}>•</span>
-                                  <span>{tp('updated_at', 'Updated')} {formatApiDateTime(model.created_at, 'YYYY-MM-DD')}</span>
-                                </div>
-                              </div>
-                            </div>
-
-                            <div style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: screens.xs ? 'space-between' : 'flex-end',
-                              flexWrap: 'wrap',
-                              gap: 10,
-                              flexShrink: 0,
-                            }}>
-                              {billing && (
-                                <div style={{ fontSize: 12, color: c.text1, minWidth: 0 }}>
-                                  {renderCardPrice(model)}
-                                </div>
-                              )}
-                              {badgeCluster}
-                            </div>
-                          </div>
-                        );
-                      })}
-                        </div>
-                      );
-
-                      const brandIdFromSection = sec.brand && String(sec.typeId).startsWith('brand-')
-                        ? String(sec.typeId).slice(6)
-                        : null;
-                      return (
-                        <div key={sec.typeId || secIdx} style={{ marginBottom: secIdx === visibleSections.length - 1 ? 0 : 20 }}>
-                          <div
-                            data-mp-brand-sticky={sec.brand ? '1' : undefined}
-                            style={{
-                              position: 'sticky',
-                              top: screens.xs ? -12 : -20,
-                              zIndex: 20,
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              gap: 10,
-                              margin: 0,
-                              padding: '10px 0',
-                              background: c.bg,
-                            }}
-                          >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                              <span style={{ fontSize: 16, color: c.active, display: 'inline-flex', alignItems: 'center' }}>
-                                {sec.brand && sec.logo ? (
-                                  <img
-                                    src={lobeIconSrc(sec.logo, null, isLight, sec.typeName)}
-                                    alt=""
-                                    style={{ width: 18, height: 18, objectFit: 'contain' }}
-                                    onError={handleLobeIconError}
-                                  />
-                                ) : sec.brand ? (
-                                  <Store style={{ width: '1em', height: '1em' }} />
-                                ) : getTypeIcon(sec.typeName)}
-                              </span>
-                              <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: c.text1 }}>
-                                {displayClassName(sec.typeName, sec.typeNameEn, sec.typeName)}
-                              </h3>
-                              <span style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                height: 28,
-                                fontSize: 12,
-                                padding: '0 9px',
-                                borderRadius: 8,
-                                border: `1px solid ${c.cardBorder}`,
-                                background: isLight ? 'rgba(0,0,0,0.03)' : 'rgba(255,255,255,0.05)',
-                                color: c.text2,
-                                fontWeight: 600,
-                              }}>
-                                {total} {tp('kinds', '种')}
-                              </span>
-                            </div>
-                            {sec.typeGroups && sec.typeGroups.length > 1 && (
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
-                                {sec.typeGroups.map((tg) => (
-                                  <Tooltip key={`${sec.typeId}-nav-${tg.typeId}`} title={`${displayClassName(tg.typeName, tg.typeNameEn, tg.typeName)} (${tg.models.length})`}>
-                                    <button
-                                      type="button"
-                                      onClick={() => patchMarketplaceParams({
-                                        tab: 'models',
-                                        type: tg.typeId,
-                                        provider: brandIdFromSection || undefined,
-                                        closeModel: true,
-                                      })}
-                                      style={{
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        justifyContent: 'center',
-                                        width: 28,
-                                        height: 28,
-                                        borderRadius: 8,
-                                        border: `1px solid ${c.cardBorder}`,
-                                        background: isLight ? 'rgba(0,0,0,0.02)' : 'rgba(255,255,255,0.04)',
-                                        color: c.text2,
-                                        cursor: 'pointer',
-                                        fontSize: 13,
-                                        transition: 'all 0.2s',
-                                      }}
-                                    >
-                                      {getTypeIcon(tg.typeName)}
-                                    </button>
-                                  </Tooltip>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-
-                          {visibleTypeGroups && visibleTypeGroups.length > 0 ? (
-                            visibleTypeGroups.map((tg, tgIdx) => {
-                              const tgBaseIndex = secBaseRevealIndex + visibleTypeGroups.slice(0, tgIdx).reduce((n, g) => n + g.shown.length, 0);
-                              return (
-                                <div
-                                  key={`${sec.typeId}-type-${tg.typeId || tgIdx}`}
-                                  style={{ marginBottom: tgIdx === visibleTypeGroups.length - 1 ? 0 : 14 }}
-                                >
-                                  <div style={{
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    gap: 6,
-                                    padding: '4px 0 8px 0',
-                                  }}>
-                                    <span style={{ fontSize: 14, color: c.text2, display: 'inline-flex', alignItems: 'center' }}>
-                                      {getTypeIcon(tg.typeName)}
-                                    </span>
-                                    <span style={{ fontSize: 13.5, fontWeight: 600, color: c.text2 }}>
-                                      {displayClassName(tg.typeName, tg.typeNameEn, tg.typeName)}
-                                    </span>
-                                    <span style={{
-                                      fontSize: 11,
-                                      padding: '1px 7px',
-                                      borderRadius: 8,
-                                      background: isLight ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.07)',
-                                      color: c.text3,
-                                      fontWeight: 500,
-                                    }}>
-                                      {tg.total} {tp('kinds', '种')}
-                                    </span>
-                                  </div>
-                                  {renderModelItems(tg.shown, tgBaseIndex)}
-                                </div>
-                              );
-                            })
-                          ) : (
-                            renderModelItems(shown, secBaseRevealIndex)
-                          )}
-                        </div>
-                      );
-                    })}
-                    {visibleCount < filteredModels.length && (
-                      <div ref={loadMoreRef} style={{ height: 48 }} />
-                    )}
-                  </div>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '80px 20px', color: c.textMuted }}>
-                    <ShopOutlined style={{ fontSize: 48, marginBottom: 16, opacity: 0.5 }} />
-                    <div style={{ fontSize: 16, fontWeight: 500, marginBottom: 8, color: c.text3 }}>
-                      {hasActiveFilters ? tp('no_matching_models') : tp('no_models')}
-                    </div>
-                    <div style={{ fontSize: 14 }}>
-                      {hasActiveFilters ? tp('adjust_filters_hint') : tp('no_models_hint')}
-                    </div>
-                    {hasActiveFilters && (
-                      <button onClick={clearFilters} style={{ marginTop: 16, fontSize: 14, display: 'inline-flex', alignItems: 'center', gap: 6, padding: '4px 10px', borderRadius: 6, color: c.link, cursor: 'pointer', background: 'transparent', border: 'none' }}>
-                        <FilterOutlined /> {tp('clear_all_filters')}
-                      </button>
-                    )}
-                  </div>
-                )}
               </div>
             )}
-          </Content>
-          {screens.xs && !collapsed && (
-            <div
-              style={{
-                position: 'fixed',
-                top: 0,
-                left: 0,
-                right: 0,
-                bottom: 0,
-                background: 'rgba(0,0,0,0.5)',
-                zIndex: 1040,
-              }}
-              onClick={() => setCollapsed(true)}
-            />
-          )}
-        </Layout>
-      </Layout>
-    </>
+        </div>
+      </div>
+    </PortalLayout>
   );
 };
 
-const translateBillingKey = (key: string, tp: any, isEnglish = false): string => {
+const translateBillingKey = (key: string, tp: any, nonChinese = false): string => {
   const translationKeys: Record<string, string> = {
     std: 'billing_key_std',
     pro: 'billing_key_pro',
@@ -6385,7 +3402,7 @@ const translateBillingKey = (key: string, tp: any, isEnglish = false): string =>
       const rawPart = part.trim();
       const trimmed = rawPart.toLowerCase();
       if (translationKeys[trimmed]) return tp(translationKeys[trimmed]);
-      if (isEnglish && CJK_PATTERN.test(rawPart)) return tp('specification', 'Specification');
+      if (nonChinese && CJK_PATTERN.test(rawPart)) return tp('specification', 'Specification');
       return rawPart;
     })
     .join(delimiter);

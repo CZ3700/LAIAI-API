@@ -24,7 +24,7 @@ import (
 )
 
 func TestV1CompatE2EContractsAndSecurityRedlines(t *testing.T) {
-	f, db, _, userTokenA, _ := setupStage2Server(t)
+	f, db, tasks, userTokenA, _ := setupStage2Server(t)
 	if err := db.Exec(`
 		CREATE TABLE IF NOT EXISTS api_docs (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -180,6 +180,9 @@ func TestV1CompatE2EContractsAndSecurityRedlines(t *testing.T) {
 		t.Fatalf("expected full hold release (posted=%s->%s, held=%s->%s)", postedBefore, postedAfter, heldBefore, heldAfter)
 	}
 
+	// Drain the cancelled task's buffered invocation before listing both records.
+	// Otherwise the result depends on the recorder's 250ms flush interval.
+	tasks.Rec.Close()
 	// 4. Non-admin logs never expose channel_id or upstream_cost_ratio
 	if err := db.Create(&invocation.Invocation{
 		OrgID:             orgIDA,
@@ -203,15 +206,24 @@ func TestV1CompatE2EContractsAndSecurityRedlines(t *testing.T) {
 	var logsResp struct {
 		Data []map[string]any `json:"data"`
 	}
-	_ = json.Unmarshal(wLogsA.Body.Bytes(), &logsResp)
-	if len(logsResp.Data) != 1 {
-		t.Fatalf("expected 1 log entry, got %d", len(logsResp.Data))
+	if err := json.Unmarshal(wLogsA.Body.Bytes(), &logsResp); err != nil {
+		t.Fatal(err)
 	}
-	if _, leaked := logsResp.Data[0]["channel_id"]; leaked {
-		t.Fatalf("tenant logs leaked channel_id")
+	expected := map[string]bool{"task-v1compat-1": true, "req-v1compat-1": true}
+	for _, entry := range logsResp.Data {
+		id, _ := entry["request_id"].(string)
+		if !expected[id] {
+			t.Fatal("unexpected or duplicate tenant invocation")
+		}
+		delete(expected, id)
+		for _, field := range []string{"channel_id", "upstream_cost_ratio"} {
+			if _, leaked := entry[field]; leaked {
+				t.Fatalf("tenant logs leaked %s", field)
+			}
+		}
 	}
-	if _, leaked := logsResp.Data[0]["upstream_cost_ratio"]; leaked {
-		t.Fatalf("tenant logs leaked upstream_cost_ratio")
+	if len(expected) != 0 {
+		t.Fatalf("missing tenant invocation(s): %v", expected)
 	}
 
 	// 5. v1 BillingRules & ForwardRules coercion (array pricing_tiers + integer is_active = 1)
@@ -444,9 +456,23 @@ func TestV1CompatChannelSubmitSimulateAndRelayBilling(t *testing.T) {
 		t.Fatalf("exec model_meta: %v", err)
 	}
 
-	var gotUpstreamAuth string
+	const upstreamSecret = "sk-mock-upstream-123"
+	const upstreamAlias = "tidal-mock-4o"
+	requests := make(chan bool, 4)
+	checkRequest := func() {
+		t.Helper()
+		select {
+		case ok := <-requests:
+			if !ok {
+				t.Error("upstream did not receive the group's alias and selected credential")
+			}
+		default:
+			t.Fatal("missing upstream request")
+		}
+	}
 	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotUpstreamAuth = r.Header.Get("Authorization")
+		var body struct{ Model string }
+		requests <- (json.NewDecoder(r.Body).Decode(&body) == nil && body.Model == upstreamAlias && r.Header.Get("Authorization") == "Bearer "+upstreamSecret)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
 			"id":"chatcmpl-v1compat-sim",
@@ -506,7 +532,6 @@ func TestV1CompatChannelSubmitSimulateAndRelayBilling(t *testing.T) {
 	_ = json.Unmarshal(wBR.Body.Bytes(), &brOut)
 
 	// 2. Create upstream channel-config with rate=0.5 & secret key.
-	const upstreamSecret = "sk-mock-upstream-123"
 	wCfg := adminDo(t, f, http.MethodPost, "/api/v1/channel-configs", map[string]any{
 		"name":          "v1compat-mock-upstream",
 		"provider_type": "openai",
@@ -569,6 +594,18 @@ func TestV1CompatChannelSubmitSimulateAndRelayBilling(t *testing.T) {
 	if chOut.Data.ID == 0 || chOut.Data.ProviderType != "high_availability_group" || len(chOut.Data.Models) != 1 || chOut.Data.Models[0] != modelMid {
 		t.Fatalf("unexpected channel response: %+v body=%s", chOut, wCh.Body.String())
 	}
+	// 4. Match the editor's explicit change without storing a second copy of the aliases in config.
+	edit := adminDo(t, f, http.MethodPut, "/api/v1/channels/"+strconv.FormatUint(chOut.Data.ID, 10), map[string]any{
+		"expected_sub_channels": []uint64{cfgOut.Data.ID},
+		"target_changes": []map[string]any{{
+			"config_id": cfgOut.Data.ID,
+			"before":    map[string]any{"status": 1, "rpm_limit": 0, "model_mapping": map[string]string{}},
+			"after":     map[string]any{"status": 1, "rpm_limit": 0, "model_mapping": map[string]string{"gpt-4o-sim-test": upstreamAlias}},
+		}},
+	}, true)
+	if edit.Code != 200 {
+		t.Fatalf("edit group target: %d", edit.Code)
+	}
 
 	// 5. Run POST /api/v1/channels/:id/test and verify success & zero secret key leak.
 	wTest := adminDo(t, f, http.MethodPost, "/api/v1/channels/"+strconv.FormatUint(chOut.Data.ID, 10)+"/test", map[string]any{
@@ -589,6 +626,7 @@ func TestV1CompatChannelSubmitSimulateAndRelayBilling(t *testing.T) {
 	if !testResp.Success || testResp.MatchedRule == nil {
 		t.Fatalf("expected channel test success with matched_rule, got %+v body=%s", testResp, wTest.Body.String())
 	}
+	checkRequest()
 
 	// 6. Run POST /api/v1/channels/:id/simulate-billing and check exact math.
 	// Base: 1000*2/1M + 500*6/1M = 0.002 + 0.003 = 0.005
@@ -602,7 +640,10 @@ func TestV1CompatChannelSubmitSimulateAndRelayBilling(t *testing.T) {
 		t.Fatalf("POST /api/v1/channels/:id/simulate-billing status=%d body=%s", wSim.Code, wSim.Body.String())
 	}
 	var simResp struct {
-		Success    bool `json:"success"`
+		Success bool `json:"success"`
+		Routing struct {
+			ResolvedModel string `json:"resolved_model"`
+		} `json:"routing"`
 		Settlement struct {
 			PreDeducted  float64 `json:"pre_deducted"`
 			ActualCost   float64 `json:"actual_cost"`
@@ -615,6 +656,9 @@ func TestV1CompatChannelSubmitSimulateAndRelayBilling(t *testing.T) {
 		PipelineTrace []map[string]any `json:"pipeline_trace"`
 	}
 	_ = json.Unmarshal(wSim.Body.Bytes(), &simResp)
+	if simResp.Routing.ResolvedModel != upstreamAlias {
+		t.Errorf("simulator saw %q, expected alias", simResp.Routing.ResolvedModel)
+	}
 	approx := func(got, want float64) bool { return math.Abs(got-want) < 1e-6 }
 	if !simResp.Success || len(simResp.PipelineTrace) != 8 ||
 		!approx(simResp.Settlement.PreDeducted, 0.05) ||
@@ -640,9 +684,7 @@ func TestV1CompatChannelSubmitSimulateAndRelayBilling(t *testing.T) {
 	if wRelay.Code != http.StatusOK || !strings.Contains(wRelay.Body.String(), "v1compat billing ok") {
 		t.Fatalf("POST /v1/chat/completions failed: %d %s", wRelay.Code, wRelay.Body.String())
 	}
-	if gotUpstreamAuth != "Bearer "+upstreamSecret {
-		t.Fatalf("expected relay to use sub_channel credential %q, got %q", "Bearer "+upstreamSecret, gotUpstreamAuth)
-	}
+	checkRequest()
 
 	reqID := wRelay.Header().Get("X-Request-Id")
 	inv := waitInvocation(t, db, "request_id = ?", reqID)

@@ -1,0 +1,48 @@
+.classification-filter {
+  border-block: 1px solid var(--ui-line);
+  margin-block-end: 14px;
+  container: classifications / inline-size;
+}
+.classification-trigger { display: none; }
+.classification-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(235px, 100%), 1fr));
+  gap: 10px 22px;
+  padding-block: 14px;
+}
+.classification-filter[data-compact="true"] .classification-fields { padding-block: 10px; }
+.classification-field { display: flex; gap: 8px; align-items: center; min-width: 0; }
+.classification-field .ant-select { flex: 1; min-width: 0; }
+.classification-name { max-width: 40%; font-size: 13px; color: var(--ui-muted); overflow-wrap: anywhere; }
+.classification-choice { display: flex; align-items: center; gap: 8px; }
+.classification-choice span { overflow: hidden; text-overflow: ellipsis; }
+.classification-choice small { margin-inline-start: auto; font-variant-numeric: tabular-nums; color: var(--ui-muted); }
+@container classifications (max-width: 745px) {
+  .classification-trigger {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 0;
+    min-height: 44px;
+    background: transparent;
+    border: 0;
+    color: var(--ui-ink);
+    text-align: start;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .classification-trigger span {
+    flex: 1;
+    color: var(--ui-muted);
+    text-align: end;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .classification-trigger[aria-expanded="true"] svg:last-child { transform: rotate(180deg); }
+  .classification-fields { grid-template-columns: minmax(0, 1fr); padding-block-start: 0; }
+  .classification-fields[data-expanded="false"] { display: none; }
+  .classification-name { width: min(32%, 110px); }
+}

@@ -1,177 +1,119 @@
-/**
- * LAIAI 主题设计令牌：保留 Shadcn / Zinc 黑白灰极简质感，融入 Indigo-Slate 细微品牌强调色
- */
-const PALETTE = {
-  zinc50: '#fafafa',
-  zinc100: '#f4f4f5',
-  zinc200: '#e4e4e7',
-  zinc300: '#d4d4d8',
-  zinc400: '#a1a1aa',
-  zinc500: '#71717a',
-  zinc600: '#52525b',
-  zinc700: '#3f3f46',
-  zinc800: '#27272a',
-  zinc900: '#18181b',
-  zinc950: '#09090b',
-  indigo500: '#4f46e5',
-  indigo400: '#818cf8',
-} as const;
-
+/** Shared by Ant Design and the custom surfaces in index.css. */
 export type ThemeMode = 'light' | 'dark';
 
+const light = {
+  canvas: '#f8f7f2', panel: '#fffefa', raised: '#fffefa', ink: '#20221d',
+  muted: '#6d7164', line: '#e4e2d8', border: '#cecec2', hover: '#f4f3ed',
+  accent: '#a34c30', tint: '#f6e9df', tintHover: '#f3e2d6', focus: '#97452c',
+  primaryHover: '#383b32', primaryActive: '#12130f', menu: '#505348', info: '#476b80',
+  success: '#397452', warning: '#8a5d1d', error: '#ac3c31',
+};
+const dark = {
+  canvas: '#181916', panel: '#22231f', raised: '#2b2d27', ink: '#f3f1e8',
+  muted: '#b0b2a6', line: '#383a32', border: '#4c4e44', hover: '#2e3029',
+  accent: '#eba785', tint: '#3b2b23', tintHover: '#50372a', focus: '#f5b695',
+  primaryHover: '#e2e1d6', primaryActive: '#fffefa', menu: '#d0d1c6', info: '#94bed4',
+  success: '#89cbaa', warning: '#edc38e', error: '#ff9386',
+};
+
+const palette = (mode: ThemeMode) => mode === 'light' ? light : dark;
+
 export function getAntdThemeTokens(mode: ThemeMode) {
-  if (mode === 'light') {
-    return {
-      colorPrimary: PALETTE.zinc900,
-      colorPrimaryHover: PALETTE.zinc800,
-      colorPrimaryActive: PALETTE.zinc950,
-      colorPrimaryBg: 'rgba(79, 70, 229, 0.06)',
-      colorPrimaryBgHover: 'rgba(79, 70, 229, 0.10)',
-      colorPrimaryBorder: 'rgba(79, 70, 229, 0.22)',
-      colorPrimaryBorderHover: 'rgba(79, 70, 229, 0.35)',
-      colorLink: PALETTE.indigo500,
-      colorInfo: PALETTE.indigo500,
-      colorTextLightSolid: PALETTE.zinc50,
-      borderRadius: 8,
-      colorBgLayout: '#f8fafc',
-      colorBgContainer: '#ffffff',
-      colorBgElevated: '#ffffff',
-      colorTextBase: PALETTE.zinc900,
-      colorBorder: PALETTE.zinc300,
-      colorBorderSecondary: PALETTE.zinc200,
-      controlOutline: 'rgba(79, 70, 229, 0.14)',
-      controlItemBgActive: 'rgba(79, 70, 229, 0.07)',
-      controlItemBgActiveHover: 'rgba(79, 70, 229, 0.11)',
-      controlItemBgHover: 'rgba(24, 24, 27, 0.04)',
-    };
-  }
-
+  const p = palette(mode);
   return {
-    colorPrimary: PALETTE.zinc50,
-    colorPrimaryHover: PALETTE.zinc200,
-    colorPrimaryActive: '#ffffff',
-    colorPrimaryBg: 'rgba(129, 140, 248, 0.10)',
-    colorPrimaryBgHover: 'rgba(129, 140, 248, 0.15)',
-    colorPrimaryBorder: 'rgba(129, 140, 248, 0.26)',
-    colorPrimaryBorderHover: 'rgba(129, 140, 248, 0.38)',
-    colorLink: PALETTE.indigo400,
-    colorInfo: PALETTE.indigo400,
-    colorTextLightSolid: '#ffffff',
-    borderRadius: 8,
-    colorBgLayout: PALETTE.zinc950,
-    colorBgContainer: '#141416',
-    colorBgElevated: '#1c1c20',
-    controlOutline: 'rgba(129, 140, 248, 0.20)',
-    controlItemBgActive: 'rgba(255, 255, 255, 0.12)',
-    controlItemBgActiveHover: 'rgba(255, 255, 255, 0.16)',
-    controlItemBgHover: 'rgba(255, 255, 255, 0.08)',
-  };
-}
-
-export function getAntdComponentTokens(mode: ThemeMode) {
-  const isLight = mode === 'light';
-  const primary = isLight ? PALETTE.zinc900 : PALETTE.zinc50;
-  const onPrimary = isLight ? PALETTE.zinc50 : PALETTE.zinc900;
-  const darkMenuBg = '#141416';
-  const darkMenuElevated = '#1c1c20';
-
-  return {
-    Layout: {
-      siderBg: isLight ? '#fcfcfd' : darkMenuBg,
-      headerBg: isLight ? '#ffffff' : darkMenuBg,
-      bodyBg: isLight ? '#f8fafc' : PALETTE.zinc950,
-    },
-    Menu: {
-      itemHeight: 44,
-      iconSize: 18,
-      itemMarginInline: 10,
-      darkItemBg: darkMenuBg,
-      darkPopupBg: darkMenuElevated,
-      darkSubMenuItemBg: darkMenuBg,
-      darkItemColor: 'rgba(255, 255, 255, 0.65)',
-      darkItemHoverColor: '#ffffff',
-      darkItemHoverBg: 'rgba(255, 255, 255, 0.08)',
-      darkItemSelectedBg: 'rgba(129, 140, 248, 0.14)',
-      darkItemSelectedColor: '#ffffff',
-      darkGroupTitleColor: 'rgba(255, 255, 255, 0.45)',
-      itemHoverBg: isLight ? 'rgba(0, 0, 0, 0.04)' : 'rgba(255, 255, 255, 0.08)',
-      itemSelectedBg: isLight ? 'rgba(79, 70, 229, 0.08)' : 'rgba(129, 140, 248, 0.14)',
-      itemActiveBg: isLight ? 'rgba(79, 70, 229, 0.12)' : 'rgba(129, 140, 248, 0.18)',
-      itemSelectedColor: isLight ? PALETTE.indigo500 : '#ffffff',
-      itemHoverColor: isLight ? PALETTE.zinc900 : '#ffffff',
-    },
-    Button: {
-      primaryShadow: 'none',
-      defaultShadow: 'none',
-      primaryColor: onPrimary,
-    },
-    Tooltip: {
-      colorTextLightSolid: '#ffffff',
-    },
-    Radio: {
-      buttonSolidCheckedBg: primary,
-      buttonSolidCheckedColor: onPrimary,
-      buttonSolidCheckedHoverBg: isLight ? PALETTE.zinc800 : PALETTE.zinc200,
-    },
-    Card: {
-      colorBorderSecondary: isLight ? PALETTE.zinc200 : '#2b2b30',
-    },
-    Modal: {
-      contentBg: isLight ? '#ffffff' : '#1c1c20',
-      headerBg: isLight ? '#ffffff' : '#1c1c20',
-      footerBg: 'transparent',
-    },
-    Select: {
-      optionSelectedBg: isLight ? 'rgba(79, 70, 229, 0.07)' : 'rgba(255, 255, 255, 0.12)',
-      optionSelectedColor: isLight ? PALETTE.zinc900 : '#ffffff',
-      optionActiveBg: isLight ? 'rgba(24, 24, 27, 0.04)' : 'rgba(255, 255, 255, 0.08)',
-    },
+    colorPrimary: p.ink,
+    colorPrimaryHover: p.primaryHover,
+    colorPrimaryActive: p.primaryActive,
+    colorPrimaryBg: p.tint,
+    colorPrimaryBgHover: p.tintHover,
+    colorPrimaryBorder: p.focus + '55',
+    colorPrimaryBorderHover: p.focus,
+    colorLink: p.accent,
+    colorLinkHover: p.focus,
+    colorLinkActive: p.ink,
+    colorInfo: p.info,
+    colorSuccess: p.success,
+    colorWarning: p.warning,
+    colorError: p.error,
+    colorSuccessText: p.success,
+    colorWarningText: p.warning,
+    colorErrorText: p.error,
+    colorInfoText: p.info,
+    colorTextLightSolid: '#fff',
+    borderRadius: 7,
+    borderRadiusLG: 10,
+    colorBgLayout: p.canvas,
+    colorBgContainer: p.panel,
+    colorBgElevated: p.raised,
+    colorTextBase: p.ink,
+    colorText: p.ink,
+    colorTextSecondary: p.muted,
+    colorTextDescription: p.muted,
+    colorTextPlaceholder: p.muted,
+    colorBorder: p.border,
+    colorBorderSecondary: p.line,
+    controlOutline: p.focus + '2e',
+    controlItemBgActive: p.tint,
+    controlItemBgActiveHover: p.tintHover,
+    controlItemBgHover: p.hover,
+    fontFamily: 'var(--sans)',
   };
 }
 
 export function getSiderMenuTokens(mode: ThemeMode) {
-  const isLight = mode === 'light';
-  const darkMenuBg = '#141416';
-  const darkMenuElevated = '#1c1c20';
+  const p = palette(mode);
   return {
     itemHeight: 38,
     itemMarginInline: 8,
     itemMarginBlock: 2,
-    itemHoverBg: isLight ? 'rgba(0, 0, 0, 0.04)' : 'rgba(255, 255, 255, 0.08)',
-    itemSelectedBg: isLight ? 'rgba(79, 70, 229, 0.08)' : 'rgba(129, 140, 248, 0.16)',
-    itemActiveBg: isLight ? 'rgba(79, 70, 229, 0.12)' : 'rgba(129, 140, 248, 0.22)',
-    itemSelectedColor: isLight ? PALETTE.indigo500 : '#ffffff',
-    itemHoverColor: isLight ? PALETTE.zinc900 : '#ffffff',
-    itemColor: isLight ? PALETTE.zinc600 : 'rgba(255, 255, 255, 0.65)',
-    darkItemBg: darkMenuBg,
-    darkPopupBg: darkMenuElevated,
-    darkSubMenuItemBg: darkMenuBg,
-    darkItemSelectedBg: 'rgba(129, 140, 248, 0.16)',
-    darkItemSelectedColor: '#ffffff',
-    darkItemHoverBg: 'rgba(255, 255, 255, 0.08)',
-    darkItemHoverColor: '#ffffff',
-    darkItemColor: 'rgba(255, 255, 255, 0.65)',
-    darkGroupTitleColor: 'rgba(255, 255, 255, 0.45)',
+    itemHoverBg: p.hover,
+    itemSelectedBg: p.tint,
+    itemActiveBg: p.tintHover,
+    itemSelectedColor: p.accent,
+    itemHoverColor: p.ink,
+    itemColor: p.menu,
+    darkItemBg: dark.panel,
+    darkPopupBg: dark.raised,
+    darkSubMenuItemBg: dark.panel,
+    darkItemSelectedBg: dark.tint,
+    darkItemSelectedColor: dark.accent,
+    darkItemHoverBg: dark.hover,
+    darkItemHoverColor: dark.ink,
+    darkItemColor: dark.menu,
+    darkGroupTitleColor: dark.muted,
+  };
+}
+
+export function getAntdComponentTokens(mode: ThemeMode) {
+  const p = palette(mode);
+  return {
+    Layout: { siderBg: p.panel, headerBg: p.panel, bodyBg: p.canvas },
+    Menu: { ...getSiderMenuTokens(mode), itemHeight: 42, iconSize: 17 },
+    Button: { primaryShadow: 'none', defaultShadow: 'none', primaryColor: p.panel, fontWeight: 500 },
+    Tooltip: { colorTextLightSolid: '#fff' },
+    Radio: {
+      buttonSolidCheckedBg: p.ink,
+      buttonSolidCheckedColor: p.panel,
+      buttonSolidCheckedHoverBg: p.primaryHover,
+    },
+    Card: { colorBorderSecondary: p.line, headerFontSize: 16 },
+    Modal: { contentBg: p.raised, headerBg: p.raised, footerBg: 'transparent' },
+    Select: { optionSelectedBg: p.tint, optionSelectedColor: p.ink, optionActiveBg: p.hover },
+    Table: {
+      headerBg: p.canvas, headerColor: p.muted, borderColor: p.line,
+      rowHoverBg: p.canvas, rowSelectedBg: p.tint, rowSelectedHoverBg: p.tintHover,
+      headerSplitColor: 'transparent',
+    },
+    Tabs: { inkBarColor: p.accent, itemSelectedColor: p.ink, itemHoverColor: p.accent },
   };
 }
 
 export function softAccent(mode: ThemeMode) {
-  if (mode === 'light') {
-    return {
-      background: 'rgba(79, 70, 229, 0.08)',
-      color: PALETTE.indigo500,
-      border: '1px solid rgba(79, 70, 229, 0.18)',
-    };
-  }
-  return {
-    background: 'rgba(129, 140, 248, 0.14)',
-    color: '#c7d2fe',
-    border: '1px solid rgba(129, 140, 248, 0.28)',
-  };
+  const p = palette(mode);
+  return { background: p.tint, color: p.accent, border: '1px solid ' + p.focus + '44' };
 }
 
 export function solidAccent(mode: ThemeMode) {
-  return mode === 'light'
-    ? { background: PALETTE.zinc900, color: PALETTE.zinc50 }
-    : { background: PALETTE.zinc200, color: PALETTE.zinc900 };
+  const p = palette(mode);
+  return { background: p.ink, color: p.panel };
 }

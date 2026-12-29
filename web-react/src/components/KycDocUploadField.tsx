@@ -1,115 +1,90 @@
-import React, { useState } from 'react';
-import { Button, Image, Space, Typography, Upload, message } from 'antd';
-import { DeleteOutlined, FilePdfOutlined, UploadOutlined } from '@ant-design/icons';
+import React, { useEffect, useRef, useState } from 'react';
+import { Button } from 'antd';
+import { useTranslation } from 'react-i18next';
+import { Upload } from 'lucide-react';
 import request from '../utils/request';
-
-const { Text } = Typography;
+import { kycDocumentLink } from './kycRecord';
 
 export interface KycDocUploadFieldProps {
-  label: string;
   value?: string;
-  onChange?: (url?: string) => void;
+  onChange?: (url: string) => void;
   docField: string;
-  targetUserId?: string;
+  targetUserId: string;
+  onUploading: (field: string, busy: boolean) => void;
+  label: string;
   disabled?: boolean;
+  id?: string;
 }
 
-const extractUploadError = (err: any): string =>
-  err?.response?.data?.error?.message ||
-  (typeof err?.response?.data?.error === 'string' ? err.response.data.error : '') ||
-  err?.message ||
-  '证件上传失败，请稍后重试';
-
 export const KycDocUploadField: React.FC<KycDocUploadFieldProps> = ({
-  label,
-  value,
-  onChange,
-  docField,
-  targetUserId,
-  disabled,
+  id, label, docField, targetUserId, onUploading, value, onChange, disabled,
 }) => {
+  const { t } = useTranslation();
+  const input = useRef<HTMLInputElement>(null);
+  const upload = useRef<AbortController | null>(null);
+  const [error, setError] = useState('');
   const [uploading, setUploading] = useState(false);
-  const isPdf = Boolean(value && /\.pdf($|\?)/i.test(value));
+  const link = kycDocumentLink(value);
+
+  useEffect(() => () => {
+    if (!upload.current) return;
+    upload.current.abort();
+    onUploading(docField, false);
+  }, [docField, onUploading]);
+
+  async function selectFile(file?: File) {
+    if (!file || upload.current || disabled) return;
+    if (!file.size || file.size > 12 * 1024 * 1024 ||
+        (file.type && !file.type.startsWith('image/') && file.type !== 'application/pdf')) {
+      setError('ui_shared.kyc_upload');
+      return;
+    }
+    const controller = new AbortController();
+    upload.current = controller;
+    setError('');
+    setUploading(true);
+    onUploading(docField, true);
+    try {
+      const data = new FormData();
+      data.append('file', file);
+      data.append('target_user_id', targetUserId);
+      data.append('doc_field', docField);
+      const result = await request.post<unknown, { file_url?: string }>('/user/kyc/upload', data, {
+        signal: controller.signal, handleErrorInline: true,
+      });
+      if (controller.signal.aborted) return;
+      const url = kycDocumentLink(result?.file_url);
+      if (url) onChange?.(url);
+      else setError('profile.kyc_upload_failed');
+    } catch (err: any) {
+      if (controller.signal.aborted) return;
+      const raw = err?.response?.data?.error;
+      const storage = /对象存储|存储设置/.test(String(raw?.message || raw || ''));
+      setError(storage ? 'ui_shared.kyc_storage' : 'profile.kyc_upload_failed');
+    } finally {
+      if (!controller.signal.aborted) {
+        upload.current = null;
+        onUploading(docField, false);
+        setUploading(false);
+      }
+    }
+  }
 
   return (
-    <div style={{ marginBottom: 14 }}>
-      <div style={{ marginBottom: 6 }}>
-        <Text>{label}</Text>
-      </div>
-      <Space direction="vertical" size={8} style={{ width: '100%' }}>
-        {value ? (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-            {isPdf ? (
-              <a
-                href={value}
-                target="_blank"
-                rel="noopener noreferrer"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 13 }}
-              >
-                <FilePdfOutlined style={{ color: '#ff4d4f' }} />
-                查看 PDF 附件
-              </a>
-            ) : (
-              <Image
-                src={value}
-                width={120}
-                height={76}
-                style={{ borderRadius: 6, objectFit: 'cover', border: '1px solid rgba(140, 140, 140, 0.25)' }}
-              />
-            )}
-            {!disabled && (
-              <Button
-                danger
-                type="text"
-                size="small"
-                icon={<DeleteOutlined />}
-                onClick={() => onChange?.(undefined)}
-              >
-                删除
-              </Button>
-            )}
-          </div>
-        ) : null}
-
-        {!disabled && (
-          <Upload
-            showUploadList={false}
-            accept="image/*,.pdf,application/pdf"
-            beforeUpload={async (file) => {
-              if (file.size > 12 * 1024 * 1024) {
-                message.error('证件文件不能超过 12MB');
-                return Upload.LIST_IGNORE;
-              }
-              try {
-                setUploading(true);
-                const formData = new FormData();
-                formData.append('file', file as File);
-                formData.append('doc_field', docField);
-                if (targetUserId) {
-                  formData.append('target_user_id', targetUserId);
-                }
-                const res = await (request.post('/user/kyc/upload', formData, {
-                  skipErrorHandler: true,
-                } as any) as unknown as Promise<{ file_url?: string }>);
-                if (!res?.file_url) {
-                  throw new Error('上传成功，但未返回有效的文件链接');
-                }
-                onChange?.(res.file_url);
-                message.success('证件上传成功');
-              } catch (err: any) {
-                message.error(extractUploadError(err));
-              } finally {
-                setUploading(false);
-              }
-              return Upload.LIST_IGNORE;
-            }}
-          >
-            <Button icon={<UploadOutlined />} loading={uploading}>
-              {value ? '重新上传附件' : '上传证件附件（图片 / PDF，≤12MB）'}
-            </Button>
-          </Upload>
-        )}
-      </Space>
+    <div className="kyc-attachment">
+      <input hidden type="file" ref={input} accept="image/*,.pdf,application/pdf" onChange={(event) => {
+        void selectFile(event.target.files?.[0]);
+        event.target.value = '';
+      }} />
+      <Button id={id} icon={<Upload size={15} />} loading={uploading} disabled={disabled}
+        aria-label={label + ' · ' + t(value ? 'profile.kyc_reupload_btn' : 'profile.kyc_upload_btn')}
+        onClick={() => input.current?.click()}>
+        {t(value ? 'profile.kyc_reupload_btn' : 'profile.kyc_upload_btn')}
+      </Button>
+      {link && <a href={link} target="_blank" rel="noopener noreferrer">{t('ui_shared.kyc_file')}</a>}
+      {value && <Button danger type="text" disabled={disabled || uploading}
+        onClick={() => { setError(''); onChange?.(''); }}>{t('profile.kyc_remove_file')}</Button>}
+      {error && <span role="alert">{t(error)}</span>}
     </div>
   );
 };

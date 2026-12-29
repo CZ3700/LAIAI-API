@@ -1,11 +1,16 @@
+import { preferences } from '../../utils/preferences';
+import { useDisplayCurrency } from '../Console/useDisplayCurrency';
+import { isTextModelType } from '../../utils/language';
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { Table, Tag, Button, Space, Typography, Input, Select, Row, Col, Form, message, Grid, Descriptions, Card, Tooltip, theme, Radio, Popconfirm, Modal, Image, Carousel, Spin } from 'antd';
 import { QuestionCircleOutlined } from '@ant-design/icons';
 import MobileCardList, { MobileCard, CardRow } from '../../components/MobileCardList';
 import { listPagination, useListPager } from '../../components/ListPagination';
-import { RefreshCw, Search, Download, Eye, Image as ImageIcon, MessageSquare, Video, Wrench, XCircle, Cuboid, ListOrdered, Mic, MoreHorizontal } from 'lucide-react';
+import { RefreshCw, Search, Download, Eye, Image as ImageIcon, Type, Video, Wrench, XCircle, Cuboid, ListOrdered, Mic, MoreHorizontal } from 'lucide-react';
 import request from '../../utils/request';
+import { downloadLogExport, exportCounts, inlineLogErrors, reportLogError } from './logFeedback';
+import { exportQuery, getAsyncFinalStatus, LOG_EXPORT_LIMIT } from './logRuntime';
 import { QueryGuard, isRequestAborted } from '../../utils/queryGuard';
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc';
@@ -20,7 +25,7 @@ import { useTranslation } from 'react-i18next';
 import useAuthStore from '../../store/auth';
 import useSettingsStore from '../../store/settings';
 import { useThemeStore } from '../../store/theme';
-import { isFullAdminUser, isSupportOnlyUser } from '../../utils/roles';
+import { isFullAdminUser, isSuperAdminUser, isSupportOnlyUser } from '../../utils/roles';
 import { useLogTypeRoute } from './logTypeRoutes';
 import { LogTypeTabs, buildLogTypeTabOptions } from './LogTypeTabs';
 dayjs.extend(utc);
@@ -45,6 +50,7 @@ interface TaskLog {
   cost: number;
   latency_ms: number;
   status_code: number;
+  status?: string;
   error_message: string | null;
   request_content: string | null;
   response_content: string | null;
@@ -72,6 +78,20 @@ interface TaskLog {
   created_at: string;
 }
 
+const mapTaskActionTypeParam = (raw: string): string => {
+  switch (raw) {
+    case '视觉': return 'vision';
+    case '图片': return 'image';
+    case '视频': return 'video';
+    case '聊天': return 'chat';
+    case '音频': return 'audio';
+    case '向量': return 'embedding';
+    case '排序': return 'rerank';
+    case '其它': return 'other';
+    default: return raw;
+  }
+};
+
 // ── 工具函数：从记录中获取任务类型（直接读取后端返回的 action_type） ──────────────────────────
 const getTaskType = (r: TaskLog, t?: any) => {
   const tr = (k: string, def?: string) => {
@@ -83,8 +103,8 @@ const getTaskType = (r: TaskLog, t?: any) => {
     }
   };
   const actionType = r.action_type || '';
-  if (actionType === '聊天' || actionType === 'chat') {
-    return { label: tr('logs.type_chat', '聊天'), color: 'blue', icon: <MessageSquare size={14} /> };
+  if (isTextModelType(actionType)) {
+    return { label: tr('logs.type_chat', '文本'), color: 'blue', icon: <Type size={14} /> };
   }
   if (actionType === '图片' || actionType === '图像' || actionType === 'image') {
     return { label: tr('logs.type_image', '图片'), color: 'purple', icon: <ImageIcon size={14} /> };
@@ -104,53 +124,15 @@ const getTaskType = (r: TaskLog, t?: any) => {
   if (actionType === '排序' || actionType === 'rerank') {
     return { label: tr('logs.type_rerank', '排序'), color: 'geekblue', icon: <ListOrdered size={14} /> };
   }
-  return { label: actionType || tr('logs.type_other', '其它'), color: 'default', icon: <Wrench size={14} /> };
+  if (actionType === '视觉' || actionType === 'vision') {
+    return { label: tr('logs.type_vision', '视觉'), color: 'default', icon: <ImageIcon size={14} /> };
+  }
+  const other = !actionType || ['other', '其它', '其他'].includes(actionType);
+  return { label: other ? tr('logs.type_other', '其它') : actionType, color: 'default', icon: <Wrench size={14} /> };
 };
 
 // ── 工具函数：判断是否异步任务（后端 task_id 非空即为异步） ─────────────────
 const isAsyncPost = (r: TaskLog) => !!r.task_id;
-
-// ── 工具函数：获取异步任务终态 ─────────────────────────
-const getAsyncFinalStatus = (r: TaskLog): 'pending' | 'succeeded' | 'failed' => {
-  if (!isAsyncPost(r)) {
-    if (r.status_code === 0) return 'pending';
-    if (r.status_code >= 200 && r.status_code < 400) return 'succeeded';
-    return 'failed';
-  }
-  
-  // 1. 优先从最新的响应结果中解析状态
-  if (r.response_content) {
-    try {
-      const v = JSON.parse(r.response_content);
-      const status = v.status || v.data?.status || v.data?.task_status
-        || v.output?.status || v.output?.task_status;
-      if (status === 'succeeded' || status === 'succeed' || status === 'SUCCESS' || status === 'completed') return 'succeeded';
-      if (status === 'failed' || status === 'FAILED') return 'failed';
-      // 上游仍在跑：勿被下方「有计费明细且未冻结 → 成功」误判（如渠道测试轮询中）
-      const s = String(status || '').toLowerCase();
-      if (
-        s === 'pending' || s === 'running' || s === 'processing' || s === 'queued'
-        || s === 'submitted' || s === 'in_progress' || s === 'in-progress'
-      ) {
-        return 'pending';
-      }
-    } catch { /* ignore */ }
-  }
-
-  // 2. 列表标记优先；billing_detail 仅兼容旧缓存/展开合并
-  if (r.billing_failed || r.status_code >= 400) return 'failed';
-  if (r.billing_frozen || r.status_code === 0) return 'pending';
-  if (r.billing_present) return 'succeeded';
-  if (r.billing_detail) {
-    if (r.billing_detail.includes('失败')) return 'failed';
-    if (r.billing_detail.includes('冻结')) return 'pending';
-    return 'succeeded';
-  }
-
-  return 'pending';
-};
-
-
 
 // ── 工具函数：获取任务 ID ──────────────────
 const getTaskId = (record: TaskLog): string => record.task_id || '-';
@@ -236,19 +218,20 @@ const TaskLogs: React.FC = () => {
   const { user } = useAuthStore();
   const { settings } = useSettingsStore();
   const location = useLocation();
-  const adminPath = settings?.site?.admin_path || localStorage.getItem('laiai_admin_path') || 'admin';
+  const adminPath = settings?.site?.admin_path || preferences.getItem('laiai_admin_path') || 'admin';
   const isAdminRoute = location.pathname.startsWith(`/${adminPath}/`);
   const isFullAdmin = isFullAdminUser(user);
+  const money = useDisplayCurrency(!isAdminRoute);
   const isReadOnlySupport = isAdminRoute && isSupportOnlyUser(user);
-  const isSuperAdmin = isFullAdmin && !user?.admin_group_id;
+  const isSuperAdmin = isAdminRoute && isSuperAdminUser(user);
   const isAdmin = (isFullAdmin && isAdminRoute) || isReadOnlySupport;
   const { themeMode } = useThemeStore();
   const { token: themeToken } = theme.useToken();
   const isLight = themeMode === 'light';
-  const panelBg = isLight ? '#fafafa' : '#141414';
-  const labelBg = isLight ? '#f5f5f5' : '#1a1a1a';
-  const labelColor = isLight ? '#6b7280' : '#8c8c8c';
-  const contentBg = isLight ? '#fff' : '#141414';
+  const panelBg = 'var(--ui-canvas)';
+  const labelBg = 'var(--ui-hover)';
+  const labelColor = 'var(--ui-muted)';
+  const contentBg = 'var(--ui-panel)';
   const timeBadgeBg = isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)';
   const [data, setData] = useState<TaskLog[]>([]);
   const [loading, setLoading] = useState(false);
@@ -277,19 +260,6 @@ const TaskLogs: React.FC = () => {
     }
     return `${invBase}/${r.id}/detail`;
   }, [isReadOnlySupport]);
-  const mapTaskActionTypeParam = (raw: string): string => {
-    switch (raw) {
-      case '视觉': return 'vision';
-      case '图片': return 'image';
-      case '视频': return 'video';
-      case '聊天': return 'chat';
-      case '音频': return 'audio';
-      case '向量': return 'embedding';
-      case '排序': return 'rerank';
-      case '其它': return 'other';
-      default: return raw;
-    }
-  };
   const rowIds = useMemo(() => data.map((l) => getTaskRowKey(l)), [data, getTaskRowKey]);
   const {
     detailCache,
@@ -310,7 +280,7 @@ const TaskLogs: React.FC = () => {
 
   useEffect(() => {
     if (isAdmin) {
-      request.get('/user_levels').then((res: any) => setUserLevels(res.data || [])).catch(console.error);
+      request.get('/user_levels', inlineLogErrors).then((res: any) => setUserLevels(res.data || [])).catch((error) => reportLogError(error));
     }
   }, [isAdmin]);
 
@@ -372,6 +342,28 @@ const TaskLogs: React.FC = () => {
     setPreviewOpen(true);
   };
 
+  const exportFilters = useRef<Record<string, unknown>>({});
+  const buildTaskParams = useCallback(() => {
+    const v = form.getFieldsValue();
+    const params: Record<string, unknown> = {};
+    if (subTypeFilter) {
+      params.action_type = mapTaskActionTypeParam(subTypeFilter);
+    } else if (actionTypeFilter && actionTypeFilter !== '全部') {
+      params.action_type = mapTaskActionTypeParam(actionTypeFilter);
+    }
+    if (v.model && v.model.trim()) params.model = v.model.trim();
+    if (v.search_keyword && v.search_keyword.trim()) params.search_keyword = v.search_keyword.trim();
+    if (v.user_id && v.user_id.trim()) params.user_id = v.user_id.trim();
+    if (v.user_group) params.user_group = v.user_group;
+    if (statusFilter) params.status = statusFilter;
+    Object.assign(params, toDateRangeParams(v.dateRange));
+
+    if (!isAdminRoute) {
+      params.scope = 'self';
+    }
+    return params;
+  }, [form, subTypeFilter, actionTypeFilter, statusFilter, isAdminRoute]);
+
   const fetchLogs = useCallback(async (current = 1, size = pageSize) => {
     const signal = queryGuardRef.current.begin();
     if (current !== page || size !== pageSize) {
@@ -381,26 +373,11 @@ const TaskLogs: React.FC = () => {
     }
     setLoading(true);
     try {
-      const v = form.getFieldsValue();
-      const params: any = { page: current, per_page: size };
-      if (subTypeFilter) {
-        params.action_type = mapTaskActionTypeParam(subTypeFilter);
-      } else if (actionTypeFilter && actionTypeFilter !== '全部') {
-        params.action_type = mapTaskActionTypeParam(actionTypeFilter);
-      }
-      if (v.model && v.model.trim()) params.model = v.model.trim();
-      if (v.search_keyword && v.search_keyword.trim()) params.search_keyword = v.search_keyword.trim();
-      if (v.user_id && v.user_id.trim()) params.user_id = v.user_id.trim();
-      if (v.user_group) params.user_group = v.user_group;
-      if (statusFilter) params.status = statusFilter;
-      Object.assign(params, toDateRangeParams(v.dateRange));
-
-      if (!isAdminRoute) {
-        params.scope = 'self';
-      }
+      const params = { ...buildTaskParams(), page: current, per_page: size };
       const taskEndpoint = isReadOnlySupport ? '/support/task_logs' : '/task_logs';
-      const res = await (request.get(taskEndpoint, { params, signal }) as any);
+      const res = await (request.get(taskEndpoint, { ...inlineLogErrors, params, signal }) as any);
       if (!queryGuardRef.current.isCurrent(signal)) return;
+      exportFilters.current = exportQuery(params);
       setData(res.data);
       setTotal(res.total);
       resetDetailCache();
@@ -409,32 +386,37 @@ const TaskLogs: React.FC = () => {
       }
     } catch (e) {
       if (isRequestAborted(e)) return;
-      console.error(e);
-      message.error(t('task_logs.fetch_fail', '获取任务日志失败'));
+      reportLogError(e, 'task_logs.fetch_fail');
     } finally {
       if (queryGuardRef.current.isCurrent(signal)) {
         setLoading(false);
       }
     }
-  }, [form, actionTypeFilter, subTypeFilter, statusFilter, t, page, pageSize, setPage, setPageSize, resetDetailCache]);
+  }, [buildTaskParams, isReadOnlySupport, page, pageSize, setPage, setPageSize, resetDetailCache]);
 
 
   const handleSyncTask = async (log_id: string) => {
     try {
-      const res = await (request.post(`/task_logs/${log_id}/sync`) as any);
-      message.success(res.message || t('task_logs.sync_success', '任务状态已同步'));
-      fetchLogs(page, pageSize);
-    } catch (e) {
-      console.error(e);
+      await request.post('/task_logs/' + encodeURIComponent(log_id) + '/sync', undefined, inlineLogErrors);
+      message.success(t('task_logs.sync_success'));
+      void fetchLogs(page, pageSize);
+    } catch (error) {
+      reportLogError(error, 'ui_logs.sync_failed');
     }
   };
 
   const handleCancelTask = async (log_id: string) => {
     try {
-      const res = await (request.post(`/task_logs/${log_id}/cancel`) as any);
-      message.success(res.message || t('task_logs.cancel_success', '任务已取消'));
-      fetchLogs(page, pageSize);
-    } catch (e) { console.error(e); }
+      const res = await request.post<unknown, { message?: string }>(
+        '/task_logs/' + encodeURIComponent(log_id) + '/cancel', undefined, inlineLogErrors
+      );
+      message.success(res.message === 'task cancelled and hold refunded'
+        ? t('ui_logs.cancel_refunded')
+        : t('ui_logs.cancel_requested'));
+      void fetchLogs(page, pageSize);
+    } catch (error) {
+      reportLogError(error, 'ui_logs.cancel_failed');
+    }
   };
 
   useEffect(() => {
@@ -450,49 +432,10 @@ const TaskLogs: React.FC = () => {
   const handleExport = async () => {
     setExporting(true);
     try {
-      const v = form.getFieldsValue();
-      const params: any = {};
-      if (subTypeFilter) {
-        params.action_type = mapTaskActionTypeParam(subTypeFilter);
-      } else if (actionTypeFilter && actionTypeFilter !== '全部') {
-        params.action_type = mapTaskActionTypeParam(actionTypeFilter);
-      }
-      if (v.model && v.model.trim()) params.model = v.model.trim();
-      if (v.search_keyword && v.search_keyword.trim()) params.search_keyword = v.search_keyword.trim();
-      if (v.user_id && v.user_id.trim()) params.user_id = v.user_id.trim();
-      if (v.user_group) params.user_group = v.user_group;
-      if (statusFilter) params.status = statusFilter;
-      Object.assign(params, toDateRangeParams(v.dateRange));
-      const resp = await request.get('/task_logs/export', {
-        params,
-        responseType: 'blob',
-        skipErrorHandler: true,
-      } as any) as any;
-      if (resp instanceof Blob && resp.type?.includes('json')) {
-        const text = await resp.text();
-        const json = JSON.parse(text);
-        message.error(json.error || t('task_logs.export_fail', '导出失败'));
-        return;
-      }
-      const blob = resp instanceof Blob ? resp : new Blob([resp], { type: 'text/csv' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `task_logs_${dayjs().format('YYYYMMDDHHmmss')}.csv`;
-      a.click();
-      URL.revokeObjectURL(url);
-      message.success(t('task_logs.export_success', '导出成功'));
-    } catch (e: any) {
-      if (e?.response?.data) {
-        try {
-          const blob = e.response.data;
-          const text = blob instanceof Blob ? await blob.text() : JSON.stringify(blob);
-          const json = JSON.parse(text);
-          message.error(json.error || t('task_logs.export_fail', '导出失败'));
-        } catch { message.error(t('task_logs.export_fail', '导出失败')); }
-      } else {
-        message.error(t('task_logs.export_fail', '导出失败'));
-      }
+      await downloadLogExport('task_logs', exportFilters.current);
+      message.success(t('task_logs.export_success'));
+    } catch (error) {
+      reportLogError(error, 'task_logs.export_fail');
     } finally {
       setExporting(false);
     }
@@ -520,7 +463,7 @@ const TaskLogs: React.FC = () => {
       <div style={{ padding: '8px 0' }}>
         <Descriptions size="small" column={1} bordered
           styles={{
-            label: { width: 120, whiteSpace: 'nowrap', color: labelColor, background: labelBg },
+            label: { width: screens.xs ? '35%' : 120, whiteSpace: 'normal', overflowWrap: 'anywhere', color: labelColor, background: labelBg },
             content: { background: contentBg, whiteSpace: 'pre-wrap', wordBreak: 'break-all', fontFamily: 'monospace', fontSize: 12, maxHeight: 300, overflow: 'auto' }
           }}
         >
@@ -566,7 +509,7 @@ const TaskLogs: React.FC = () => {
             {t('logs.input', '输入')} {record.prompt_tokens} / {t('logs.output', '输出')} {record.completion_tokens}{record.action_type === '视频' && (record.has_video === 1 ? ` ${t('logs.with_video_short', '含视')}` : ` ${t('logs.without_video_short', '无视')}`)}{(record.cached_tokens ?? 0) > 0 ? ` / ${t('logs.cache_read', '缓存读取')} ${record.cached_tokens}` : ''}
           </Descriptions.Item>
           <Descriptions.Item label={t('task_logs.cost', '费用')}>
-            {record.cost > 0 ? Number(Number(record.cost).toFixed(6)) : '0'}
+            {money.format(record.cost, 6)}
           </Descriptions.Item>
           {merged.billing_detail && (
             <Descriptions.Item label={t('logs.billing_detail', '计费明细')}>{merged.billing_detail}</Descriptions.Item>
@@ -661,7 +604,7 @@ const TaskLogs: React.FC = () => {
       ] : actionTypeFilter === '全部' ? [
         { text: t('logs.type_image', '图片'), value: '图片' },
         { text: t('logs.type_video', '视频'), value: '视频' },
-        { text: t('logs.type_chat', '聊天'), value: '聊天' },
+        { text: t('logs.type_chat', '文本'), value: '聊天' },
         { text: t('logs.type_audio', '音频'), value: '音频' },
         { text: t('logs.type_embedding', '向量'), value: '向量' },
         { text: t('logs.type_rerank', '排序'), value: '排序' },
@@ -717,11 +660,13 @@ const TaskLogs: React.FC = () => {
         { text: t('task_logs.success', '成功'), value: 'success' },
         { text: t('task_logs.status_processing', '进行中'), value: 'processing' },
         { text: t('task_logs.fail', '失败'), value: 'fail' },
+        { text: t('ui_logs.cancelled'), value: 'cancelled' },
       ],
       filterMultiple: false,
       filteredValue: statusFilter ? [statusFilter] : null,
       render: (_: any, r: TaskLog) => {
         const status = getAsyncFinalStatus(r);
+        if (status === 'cancelled') return <Tag>{t('ui_logs.cancelled')}</Tag>;
         if (status === 'pending') {
           // 视频任务支持取消（后端 cancel_task_log 会校验具体任务类型）
           const canCancel = r.action_type === '视频';
@@ -730,7 +675,8 @@ const TaskLogs: React.FC = () => {
               <Tag color="processing">{t('task_logs.pending', '进行中')}</Tag>
               {!isReadOnlySupport && isAsyncPost(r) && (
                 <Button 
-                  type="text" 
+                  aria-label={t('logs.manual_sync')}
+                  type="text"
                   size="small" 
                   icon={<RefreshCw size={14} />} 
                   onClick={(e) => { e.stopPropagation(); handleSyncTask(r.log_id!); }} 
@@ -740,13 +686,13 @@ const TaskLogs: React.FC = () => {
               {!isReadOnlySupport && canCancel && (
                 <Popconfirm
                   title={t('task_logs.confirm_cancel', '确认取消此视频任务？')}
-                  onConfirm={(e) => { e?.stopPropagation(); handleCancelTask(r.log_id!); }}
+                  onConfirm={(e) => { e?.stopPropagation(); return handleCancelTask(r.log_id!); }}
                   onCancel={(e) => e?.stopPropagation()}
                   okText={t('common.confirm', '确认')}
                   cancelText={t('common.cancel', '取消')}
                 >
                   <Button
-                    type="text"
+                    aria-label={t('task_logs.cancel_task')} type="text"
                     size="small"
                     danger
                     icon={<XCircle size={14} />}
@@ -866,16 +812,16 @@ const TaskLogs: React.FC = () => {
           {isAdmin && (
             <>
               <Form.Item name="user_id" noStyle>
-                <Input placeholder={t('task_logs.search_user_id', '搜索用户 UID/用户名')} prefix={<Search size={16} />} allowClear style={{ width: 180, fontSize: 12, height: 32 }} />
+                <Input aria-label={t('task_logs.search_user_id')} placeholder={t('task_logs.search_user_id', '搜索用户 UID/用户名')} prefix={<Search size={16} />} allowClear style={{ width: screens.xs ? '100%' : 180, fontSize: 12, height: 32 }} />
               </Form.Item>
               <Form.Item name="user_group" noStyle>
                 <Select
-                  placeholder={t('logs.search_user_group', '用户等级')}
+                  aria-label={t('logs.search_user_group')} placeholder={t('logs.search_user_group', '用户等级')}
                   allowClear
                   showSearch
                   optionFilterProp="label"
                   onChange={() => fetchLogs(1, pageSize)}
-                  style={{ width: 130, fontSize: 12, height: 32 }}
+                  style={{ width: screens.xs ? '100%' : 130, fontSize: 12, height: 32 }}
                   popupMatchSelectWidth={false}
                   options={userLevels.map((l: any) => ({ value: l.group_key, label: `${l.name} (${l.discount}x)` }))}
                 />
@@ -883,20 +829,37 @@ const TaskLogs: React.FC = () => {
             </>
           )}
           <Form.Item name="search_keyword" noStyle>
-            <Input placeholder={t('logs.search_keyword', '日志ID/任务ID/渠道AID/密钥KID/上游YID')} prefix={<Search size={16} />} allowClear style={{ width: 270, fontSize: 12, height: 32 }} />
+            <Input aria-label={t('logs.search_keyword')} placeholder={t('logs.search_keyword', '日志ID/任务ID/渠道AID/密钥KID/上游YID')} prefix={<Search size={16} />} allowClear style={{ width: screens.xs ? '100%' : 270, fontSize: 12, height: 32 }} />
           </Form.Item>
           <Form.Item name="model" noStyle>
-            <Input placeholder={t('logs.model_name', '模型名称')} prefix={<Search size={16} />} allowClear style={{ width: 220, fontSize: 12, height: 32 }} />
+            <Input aria-label={t('logs.model_name')} placeholder={t('logs.model_name', '模型名称')} prefix={<Search size={16} />} allowClear style={{ width: screens.xs ? '100%' : 220, fontSize: 12, height: 32 }} />
           </Form.Item>
           <Form.Item name="dateRange" noStyle>
             <LogDateTimeRangePicker isAdmin={isAdmin} className="font-size-12" />
           </Form.Item>
-          <Space size={8} style={{ marginLeft: screens.xs ? 0 : 'auto' }}>
+          <Space size={8} wrap style={{ marginLeft: screens.xs ? 0 : 'auto' }}>
             <Button type="primary" htmlType="submit" icon={<Search size={14} />} loading={loading} disabled={loading} style={{ height: 32, borderRadius: 6, fontSize: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{t('task_logs.query', '查询')}</Button>
             {isFullAdmin && isAdminRoute && (
-              <Tooltip title={t('logs.export_tooltip', '根据当前筛选条件导出 CSV（上限10万条）')}>
-                <Button icon={<Download size={14} />} loading={exporting} disabled={loading} onClick={handleExport} style={{ height: 32, borderRadius: 6, fontSize: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{t('task_logs.export', '导出')}</Button>
-              </Tooltip>
+              <Popconfirm
+                title={t('ui_logs.export_limit', exportCounts(total))}
+                styles={{ root: { maxWidth: 'min(360px, calc(100vw - 24px))' } }}
+                disabled={total <= LOG_EXPORT_LIMIT || loading || exporting}
+                okText={t('logs.export_confirm')}
+                cancelText={t('common.cancel')}
+                onConfirm={handleExport}
+              >
+                <Tooltip title={t('ui_logs.export_tip', exportCounts(total))}>
+                  <Button
+                    icon={<Download size={14} />}
+                    loading={exporting}
+                    disabled={loading || total === 0}
+                    onClick={total <= LOG_EXPORT_LIMIT ? handleExport : undefined}
+                    style={{ height: 32, borderRadius: 6, fontSize: 12 }}
+                  >
+                    {t('task_logs.export')}
+                  </Button>
+                </Tooltip>
+              </Popconfirm>
             )}
           </Space>
         </div>
@@ -912,7 +875,7 @@ const TaskLogs: React.FC = () => {
     return (
       <MobileCard
         compact={true}
-        style={{ background: isLight ? '#fff' : '#141414', border: 'none' }}
+        style={{ background: 'var(--ui-panel)', border: 'none' }}
         title={
           <Space vertical size={2}>
             <Space>
@@ -932,19 +895,21 @@ const TaskLogs: React.FC = () => {
           status === 'pending' ? (
             <Space>
               <Tag color="processing">{t('task_logs.pending', '进行中')}</Tag>
-              {!isReadOnlySupport && isAsyncPost(record) && <Button type="text" size="small" icon={<RefreshCw size={14} />} onClick={(e) => { e.stopPropagation(); handleSyncTask(record.log_id!); }} />}
+              {!isReadOnlySupport && isAsyncPost(record) && <Button aria-label={t('logs.manual_sync')} type="text" size="small" icon={<RefreshCw size={14} />} onClick={(e) => { e.stopPropagation(); handleSyncTask(record.log_id!); }} />}
               {!isReadOnlySupport && record.action_type === '视频' && (
                 <Popconfirm
                   title={t('task_logs.confirm_cancel', '确认取消此视频任务？')}
-                  onConfirm={(e) => { e?.stopPropagation(); handleCancelTask(record.log_id!); }}
+                  onConfirm={(e) => { e?.stopPropagation(); return handleCancelTask(record.log_id!); }}
                   onCancel={(e) => e?.stopPropagation()}
                   okText={t('common.confirm', '确认')}
                   cancelText={t('common.cancel', '取消')}
                 >
-                  <Button type="text" size="small" danger icon={<XCircle size={14} />} onClick={(e) => e.stopPropagation()} />
+                  <Button aria-label={t('task_logs.cancel_task')} type="text" size="small" danger icon={<XCircle size={14} />} onClick={(e) => e.stopPropagation()} />
                 </Popconfirm>
               )}
             </Space>
+          ) : status === 'cancelled' ? (
+            <Tag>{t('ui_logs.cancelled')}</Tag>
           ) : status === 'failed' ? (
             <Tag color="error" style={{ margin: 0 }}>{t('task_logs.fail', '失败')}</Tag>
           ) : (
@@ -1032,7 +997,7 @@ const TaskLogs: React.FC = () => {
           return sec >= 60 ? `${(sec / 60).toFixed(1)}m` : `${sec.toFixed(1)}s`;
         })()}</Text></CardRow>
         {tid !== '-' && <CardRow label={t('task_logs.task_id', '任务ID')}><Text style={{ fontSize: 11, fontFamily: 'monospace' }}>{tid}</Text></CardRow>}
-        {record.cost > 0 && <CardRow label={t('task_logs.cost', '费用')}><Text style={{ fontSize: 12 }}>{Number(Number(record.cost).toFixed(6))}</Text></CardRow>}
+        {record.cost > 0 && <CardRow label={t('task_logs.cost', '费用')}><Text style={{ fontSize: 12 }}>{money.format(record.cost, 6)}</Text></CardRow>}
       </MobileCard>
     );
   };
@@ -1042,10 +1007,11 @@ const TaskLogs: React.FC = () => {
   }
 
   return (
-    <Card 
-      variant="borderless" 
+    <Card
+      className="log-page"
+      variant="borderless"
       style={{ 
-        background: screens.xs ? 'transparent' : (isLight ? '#fff' : 'rgba(255,255,255,0.02)'), 
+        background: screens.xs ? 'transparent' : 'var(--ui-panel)',
         borderRadius: 12,
         boxShadow: screens.xs ? 'none' : undefined,
         maxWidth: '100%',
@@ -1058,13 +1024,11 @@ const TaskLogs: React.FC = () => {
           <Typography.Title level={4} style={{ margin: 0, fontSize: 18 }}>
             {t('menu.task_logs', '任务日志')}
           </Typography.Title>
-          {isReadOnlySupport && <Tag color="cyan">客服只读模式</Tag>}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          {isReadOnlySupport && <Tag color="cyan">{t('logs.support_read_only')}</Tag>}
+          <div className="log-types-bar">
             <LogTypeTabs
               value={actionTypeFilter}
               defaultFirst={defaultLogType}
-              isLight={isLight}
-              themeToken={themeToken}
               options={logTypeOptions}
               onChange={(v: string) => {
                 setSubTypeFilter(null);
@@ -1075,7 +1039,8 @@ const TaskLogs: React.FC = () => {
             <Tooltip title={t('logs.configure_default_type', '配置默认视图')}>
               <Button
                 type="text"
-                icon={<MoreHorizontal size={16} />}
+                aria-label={t('logs.configure_default_type')}
+                  icon={<MoreHorizontal size={16} />}
                 onClick={() => setIsSettingsModalVisible(true)}
                 style={{
                   display: 'inline-flex',
@@ -1171,6 +1136,7 @@ const TaskLogs: React.FC = () => {
       {/* 媒体预览 Modal */}
       <MediaPreviewModal
         open={previewOpen}
+        formatMoney={money.format}
         onClose={() => {
           setPreviewOpen(false);
           setPreviewUrls([]);
@@ -1211,12 +1177,14 @@ const TaskLogs: React.FC = () => {
           </p>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 10, marginBottom: 24 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 136px), 1fr))', gap: 10, marginBottom: 24 }}>
           {logTypeOptions.map((opt) => {
             const isSelected = tempDefaultType === opt.value;
             return (
-              <div
+              <button
+                type="button"
                 key={opt.value}
+                aria-pressed={isSelected}
                 onClick={() => setTempDefaultType(opt.value)}
                 style={{
                   display: 'flex',
@@ -1246,13 +1214,13 @@ const TaskLogs: React.FC = () => {
                 }}
               >
                 <span>{opt.icon}</span>
-                <span style={{ fontSize: 13, fontWeight: isSelected ? 500 : 400 }}>{opt.label}</span>
-              </div>
+                <span style={{ fontSize: 13, fontWeight: isSelected ? 500 : 400, overflowWrap: 'anywhere' }}>{opt.label}</span>
+              </button>
             );
           })}
         </div>
 
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 12 }}>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 12 }}>
           <Button
             onClick={() => setIsSettingsModalVisible(false)}
             style={{

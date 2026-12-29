@@ -1,536 +1,222 @@
-import React, { useEffect, useState, useCallback } from 'react';
-import { Card, DatePicker, Row, Col, Typography, Spin, Segmented, Grid } from 'antd';
+import { toDisplayLocale } from '../../utils/language';
+import { useEffect, useMemo, useState } from 'react';
+import { Alert, Button, Card, Col, DatePicker, Empty, Grid, Row, Segmented, Spin, Typography } from 'antd';
 import { useTranslation } from 'react-i18next';
-import request from '../../utils/request';
-import dayjs from 'dayjs';
-import { toCalendarDateParam } from '../../utils/dateRangeParams';
+import type { Dayjs } from 'dayjs';
 import {
-  LineChart,
-  Line,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  Legend,
-  ResponsiveContainer,
-  BarChart,
-  Bar,
-  ComposedChart,
+  Bar, CartesianGrid, ComposedChart, Legend, Line, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts';
-import { useThemeStore } from '../../store/theme';
+import PageHeader from '../../components/PageHeader';
+import request from '../../utils/request';
 import useSettingsStore from '../../store/settings';
-
-const { RangePicker } = DatePicker;
-const { Title } = Typography;
+import { toCalendarDateParam } from '../../utils/dateRangeParams';
+import { financeDailyCalendar } from './financeDailyCalendar';
+import { financeDailyCopy } from './financeDailyCopy';
+import { formatLedgerUsd } from './financeDisplay';
 
 interface DailyStat {
   date: string;
   total_requests: number;
   total_tokens: number;
-  total_cost: number;
   active_tokens: number;
   active_users: number;
-  new_users: number;
-  total_users: number;
   system_recharge_total: number;
   system_cost_total: number;
-  system_retained_total: number;
-  online_recharge: number;
-  daily_system_balance: number;
-  daily_gift_recharge: number;
-  daily_system_recharge: number;
-}
-
-interface FinanceModelDailyStatInfo {
-  date: string;
-  count: number;
-  total_cost: number;
 }
 
 interface FinanceModelStat {
   model: string;
   count: number;
   total_cost: number;
-  last_three_days: FinanceModelDailyStatInfo[];
 }
 
-const COLORS = ['#1677ff', '#52c41a', '#faad14', '#f5222d', '#722ed1', '#13c2c2', '#eb2f96', '#fa8c16', '#a0d911', '#2f54eb'];
+interface FinanceStats {
+  daily_stats: DailyStat[];
+  model_stats: FinanceModelStat[];
+}
 
-const FinanceDataAnalysis: React.FC = () => {
-  const { t } = useTranslation();
-  const screens = Grid.useBreakpoint();
-  const isMobile = Boolean(screens.xs);
-  const [data, setData] = useState<DailyStat[]>([]);
-  const [modelData, setModelData] = useState<FinanceModelStat[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [dates, setDates] = useState<[dayjs.Dayjs, dayjs.Dayjs]>([
-    dayjs().subtract(30, 'day'),
-    dayjs(),
-  ]);
-  const { themeMode } = useThemeStore();
-  const isDark = themeMode === 'dark';
-  const { settings } = useSettingsStore();
-  const currencySymbol = settings?.currency?.currency_symbol || '￥';
-  const currencyUnit = settings?.currency?.currency_unit || '元';
+type ModelRange = 'range' | 'month' | 'all';
 
-  const textColor = isDark ? 'rgba(255, 255, 255, 0.85)' : 'rgba(0, 0, 0, 0.85)';
-  const gridColor = isDark ? '#434343' : '#f0f0f0';
-  const cardBg = isDark ? 'rgba(255, 255, 255, 0.04)' : '#ffffff';
+function useFinanceStats(enabled: boolean, calendarKey: string, start?: string, end?: string) {
+  const [response, setResponse] = useState<{ key: string; report: FinanceStats | null }>();
+  const [version, setVersion] = useState(0);
+  const key = [calendarKey, start, end, version].join('|');
 
-  // 模型排行榜独立筛选
-  const [modelRangeMode, setModelRangeMode] = useState<'range' | 'month' | 'all'>('range');
-  const [independentModelData, setIndependentModelData] = useState<FinanceModelStat[] | null>(null);
-  const [modelLoading, setModelLoading] = useState(false);
-
-  const fetchData = async (start: string, end: string) => {
-    setLoading(true);
-    try {
-      const res: any = await request.get(
-        `/finance/daily-stats?start_date=${encodeURIComponent(start)}&end_date=${encodeURIComponent(end)}`,
-      );
-      if (res && res.daily_stats) {
-        setData(res.daily_stats);
-        setModelData(res.model_stats || []);
-      } else if (res && res.data && res.data.daily_stats) {
-        setData(res.data.daily_stats);
-        setModelData(res.data.model_stats || []);
-      }
-    } catch (error) {
-      console.error('Failed to fetch daily stats:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const fetchModelStats = useCallback(async (mode: 'range' | 'month' | 'all') => {
-    if (mode === 'range') {
-      setIndependentModelData(null);
+  useEffect(() => {
+    if (!enabled) {
+      setResponse(undefined);
       return;
     }
-    setModelLoading(true);
-    try {
-      let url = '/finance/daily-stats';
-      if (mode === 'month') {
-        const start = encodeURIComponent(toCalendarDateParam(dayjs().startOf('month')));
-        const end = encodeURIComponent(toCalendarDateParam(dayjs().endOf('month')));
-        url += `?start_date=${start}&end_date=${end}`;
-      }
-      // mode === 'all' 时不传日期参数
-      const res: any = await request.get(url);
-      const stats = res?.model_stats || res?.data?.model_stats || [];
-      setIndependentModelData(stats);
-    } catch (error) {
-      console.error('Failed to fetch model stats:', error);
-    } finally {
-      setModelLoading(false);
-    }
-  }, []);
+    const controller = new AbortController();
+    const { signal } = controller;
+    request.get<unknown, FinanceStats>('/finance/daily-stats', {
+      params: { start_date: start, end_date: end }, signal,
+    })
+      .then((report) => {
+        if (signal.aborted) return;
+        if (!Array.isArray(report?.daily_stats) || !Array.isArray(report?.model_stats)) {
+          throw new Error('Incomplete finance statistics');
+        }
+        setResponse({ key, report });
+      })
+      .catch(() => { if (!signal.aborted) setResponse({ key, report: null }); });
+    return () => controller.abort();
+  }, [enabled, key, start, end]);
 
+  // Never show data from an earlier period under the new date or time zone.
+  const result = enabled && response?.key === key ? response.report : undefined;
+  return { result, failed: result === null, loading: enabled && result === undefined, retry: () => setVersion(n => n + 1) };
+}
+
+export default function FinanceDataAnalysis() {
+  const { t, i18n } = useTranslation();
+  const copy = financeDailyCopy(i18n.language);
+  const isMobile = Boolean(Grid.useBreakpoint().xs);
+  const site = useSettingsStore(state => state.settings?.site);
+  const settingsLoaded = useSettingsStore(state => state.initialSettingsLoaded);
+  const [clock, setClock] = useState(Date.now);
+  const calendar = useMemo(
+    () => financeDailyCalendar(site?.default_timezone, clock),
+    [site?.default_timezone, clock],
+  );
+
+  // Roll the default range and model rankings at the next site midnight.
+  // Manually selected date labels remain fixed across that transition.
   useEffect(() => {
-    if (dates && dates[0] && dates[1]) {
-      fetchData(toCalendarDateParam(dates[0]), toCalendarDateParam(dates[1]));
-    }
-  }, [dates]);
+    const timer = window.setTimeout(() => setClock(Date.now()), Math.max(100, calendar.nextMidnight - Date.now() + 25));
+    return () => window.clearTimeout(timer);
+  }, [calendar.nextMidnight, clock]);
 
-  useEffect(() => {
-    fetchModelStats(modelRangeMode);
-  }, [modelRangeMode, fetchModelStats]);
+  const [selected, setSelected] = useState<[Dayjs, Dayjs] | null>(null);
+  const dates = selected ?? calendar.dates;
+  const [modelRange, setModelRange] = useState<ModelRange>('range');
+  const start = toCalendarDateParam(dates[0]);
+  const end = toCalendarDateParam(dates[1]);
+  const calendarKey = `${calendar.timeZone}/${calendar.nextMidnight}`;
+  const main = useFinanceStats(Boolean(site), calendarKey, start, end);
+  // With no dates the Go endpoint returns all-time model rankings, but only 30 daily rows.
+  const independent = useFinanceStats(
+    Boolean(site) && modelRange !== 'range',
+    calendarKey,
+    modelRange === 'month' ? toCalendarDateParam(calendar.month[0]) : undefined,
+    modelRange === 'month' ? toCalendarDateParam(calendar.month[1]) : undefined,
+  );
+  const ranking = modelRange === 'range' ? main : independent;
+  const models = ranking.result?.model_stats ?? [];
+  const maxCost = Math.max(0, ...models.map((item) => item.total_cost)) || 1;
+  const modelTime = modelRange === 'range' ? start + ' – ' + end
+    : modelRange === 'month' ? calendar.month[0].format('YYYY-MM') : copy.allTime;
+  const counters = [
+    { key: 'total_requests', label: copy.requests, color: '#527488' },
+    { key: 'total_tokens', label: copy.tokens, color: '#92764b' },
+    { key: 'active_tokens', label: copy.activeTokens, color: '#827397' },
+    { key: 'active_users', label: copy.activeOrgs, color: '#55837f' },
+  ] as const;
+  const reports = [
+    { key: 'money', label: copy.money },
+    ...counters,
+  ] as const;
+  const retryAlert = (retry: () => void) => (
+    <Alert type="error" title={copy.failed}
+      action={<Button size="small" onClick={retry}>{t('common.refresh')}</Button>} />
+  );
 
-  // 当前模型排行榜显示的数据和时间描述
-  const displayModelData = independentModelData !== null ? independentModelData : modelData;
-  const modelTimeLabel = modelRangeMode === 'all'
-    ? '全部时间'
-    : modelRangeMode === 'month'
-      ? `${dayjs().format('YYYY年M月')}`
-      : `${dates[0].format('YYYY-MM-DD')} ~ ${dates[1].format('YYYY-MM-DD')}`;
+  if (!site) {
+    return settingsLoaded
+      ? retryAlert(() => void useSettingsStore.getState().fetchSettings(true))
+      : <Spin />;
+  }
 
   return (
-    <div style={{ padding: isMobile ? 4 : 24, minHeight: '100%' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: isMobile ? 'stretch' : 'center', flexWrap: 'wrap', gap: 12, marginBottom: isMobile ? 14 : 24 }}>
-        <Title level={4} style={{ margin: 0, color: textColor }}>
-          {t('menu.finance_analysis', '财务数据分析')}
-        </Title>
-        <RangePicker
-          style={{ width: isMobile ? '100%' : undefined }}
+    <div>
+      <PageHeader title={t('menu.finance_analysis')} description={`${copy.timeZone} · ${calendar.timeZone}`} extra={
+        <DatePicker.RangePicker
+          style={{ width: isMobile ? '100%' : undefined, maxWidth: '100%' }}
           value={dates}
-          onChange={(val) => {
-            if (val && val[0] && val[1]) {
-              setDates([val[0], val[1]]);
-            }
-          }}
+          onChange={(val) => { if (val?.[0] && val[1]) setSelected([val[0], val[1]]); }}
+          disabledDate={(current, { from }) => Boolean(from && Math.abs(current.startOf('day').diff(from.startOf('day'), 'day')) > 179)}
           allowClear={false}
         />
-      </div>
-
-      <Spin spinning={loading}>
-        <Row gutter={isMobile ? [12, 12] : [24, 24]}>
-          <Col span={24} lg={12}>
-            <Card 
-              title="系统余额与赠送增加趋势 (Balance & Gift Trends)" 
-              variant="borderless" 
-              style={{ background: cardBg, borderRadius: 12, boxShadow: '0 1px 2px 0 rgba(0, 0, 0, 0.03)' }}
-              styles={{ header: { borderBottom: isDark ? '1px solid rgba(255,255,255,0.08)' : '1px solid #f0f0f0' } }}
-            >
-              <div style={{ height: isMobile ? 260 : 350 }}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={data} margin={{ top: 10, right: isMobile ? 8 : 30, left: isMobile ? -12 : 0, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
-                    <XAxis dataKey="date" stroke={textColor} tick={{fill: textColor}} tickLine={false} axisLine={false} />
-                    <YAxis 
-                      stroke={textColor} 
-                      tick={{fill: textColor}} 
-                      tickLine={false} 
-                      axisLine={false} 
-                      tickFormatter={(value: number) => parseFloat(Number(value).toFixed(6)).toString()}
-                    />
-                    <Tooltip 
-                      contentStyle={{ backgroundColor: isDark ? '#1f1f1f' : '#fff', color: textColor, borderRadius: 8, border: 'none', boxShadow: '0 4px 12px rgba(0,0,0,0.15)' }} 
-                      itemStyle={{ color: textColor }}
-                      formatter={(value: any) => parseFloat(Number(value).toFixed(6))}
-                    />
-                    <Legend iconType="circle" wrapperStyle={{ paddingTop: 20 }} />
-                    <Line type="monotone" dataKey="daily_system_recharge" stroke="#1677ff" strokeWidth={3} activeDot={{ r: 6 }} name={`每日系统钱包余额增加 (${currencyUnit})`} dot={false} />
-                    <Line type="monotone" dataKey="daily_gift_recharge" stroke="#faad14" strokeWidth={3} activeDot={{ r: 6 }} name={`赠送余额增加数 (${currencyUnit})`} dot={false} />
-                  </LineChart>
-                </ResponsiveContainer>
-              </div>
-            </Card>
-          </Col>
-
-          <Col span={24} lg={12}>
-            <Card 
-              title="每日系统在线充值合计趋势 (Daily Online Recharge)" 
-              variant="borderless" 
-              style={{ background: cardBg, borderRadius: 12, boxShadow: '0 1px 2px 0 rgba(0, 0, 0, 0.03)' }}
-              styles={{ header: { borderBottom: isDark ? '1px solid rgba(255,255,255,0.08)' : '1px solid #f0f0f0' } }}
-            >
-              <div style={{ height: isMobile ? 260 : 350 }}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={data} margin={{ top: 10, right: isMobile ? 8 : 30, left: isMobile ? -12 : 0, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
-                    <XAxis dataKey="date" stroke={textColor} tick={{fill: textColor}} tickLine={false} axisLine={false} />
-                    <YAxis 
-                      stroke={textColor} 
-                      tick={{fill: textColor}} 
-                      tickLine={false} 
-                      axisLine={false} 
-                      tickFormatter={(value: number) => parseFloat(Number(value).toFixed(6)).toString()}
-                    />
-                    <Tooltip 
-                      contentStyle={{ backgroundColor: isDark ? '#1f1f1f' : '#fff', color: textColor, borderRadius: 8, border: 'none', boxShadow: '0 4px 12px rgba(0,0,0,0.15)' }} 
-                      formatter={(value: any) => parseFloat(Number(value).toFixed(6))}
-                    />
-                    <Legend iconType="circle" wrapperStyle={{ paddingTop: 20 }} />
-                    <Line type="monotone" dataKey="online_recharge" stroke="#52c41a" strokeWidth={3} activeDot={{ r: 6 }} name={`在线充值金额 (${currencyUnit})`} dot={false} />
-                  </LineChart>
-                </ResponsiveContainer>
-              </div>
-            </Card>
-          </Col>
-
-          <Col span={24} lg={12}>
-            <Card 
-              title="站点资金趋势 (Site Funds Trend)" 
-              variant="borderless" 
-              style={{ background: cardBg, borderRadius: 12, boxShadow: '0 1px 2px 0 rgba(0, 0, 0, 0.03)' }}
-              styles={{ header: { borderBottom: isDark ? '1px solid rgba(255,255,255,0.08)' : '1px solid #f0f0f0' } }}
-            >
-              <div style={{ height: isMobile ? 260 : 350 }}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={data} margin={{ top: 10, right: isMobile ? 8 : 30, left: isMobile ? -12 : 0, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
-                    <XAxis dataKey="date" stroke={textColor} tick={{fill: textColor}} tickLine={false} axisLine={false} />
-                    <YAxis 
-                      stroke={textColor} 
-                      tick={{fill: textColor}} 
-                      tickLine={false} 
-                      axisLine={false} 
-                      tickFormatter={(value: number) => parseFloat(Number(value).toFixed(6)).toString()}
-                    />
-                    <Tooltip 
-                      contentStyle={{ backgroundColor: isDark ? '#1f1f1f' : '#fff', color: textColor, borderRadius: 8, border: 'none', boxShadow: '0 4px 12px rgba(0,0,0,0.15)' }} 
-                      formatter={(value: any) => parseFloat(Number(value).toFixed(6))}
-                    />
-                    <Legend iconType="circle" wrapperStyle={{ paddingTop: 20 }} />
-                    <Line type="monotone" dataKey="system_recharge_total" stroke="#52c41a" strokeWidth={3} activeDot={{ r: 6 }} name={`系统充值金额总和 (${currencyUnit})`} dot={false} />
-                    <Line type="monotone" dataKey="system_cost_total" stroke="#f5222d" strokeWidth={3} activeDot={{ r: 6 }} name={`系统消费金额总和 (${currencyUnit})`} dot={false} />
-                    <Line type="monotone" dataKey="system_retained_total" stroke="#1677ff" strokeWidth={3} activeDot={{ r: 6 }} name={`系统沉淀资金总和 (${currencyUnit})`} dot={false} />
-                  </LineChart>
-                </ResponsiveContainer>
-              </div>
-            </Card>
-          </Col>
-
-          <Col span={24} lg={12}>
-            <Card 
-              title="活跃令牌数 (Active Tokens)" 
-              variant="borderless" 
-              style={{ background: cardBg, borderRadius: 12, boxShadow: '0 1px 2px 0 rgba(0, 0, 0, 0.03)' }}
-              styles={{ header: { borderBottom: isDark ? '1px solid rgba(255,255,255,0.08)' : '1px solid #f0f0f0' } }}
-            >
-              <div style={{ height: isMobile ? 260 : 350 }}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={data} margin={{ top: 10, right: isMobile ? 8 : 30, left: isMobile ? -12 : 0, bottom: 0 }} barSize={20}>
-                    <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
-                    <XAxis dataKey="date" stroke={textColor} tick={{fill: textColor}} tickLine={false} axisLine={false} />
-                    <YAxis stroke={textColor} tick={{fill: textColor}} tickLine={false} axisLine={false} />
-                    <Tooltip 
-                      contentStyle={{ backgroundColor: isDark ? '#1f1f1f' : '#fff', color: textColor, borderRadius: 8, border: 'none', boxShadow: '0 4px 12px rgba(0,0,0,0.15)' }} 
-                      cursor={{fill: isDark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.04)'}}
-                    />
-                    <Legend iconType="circle" wrapperStyle={{ paddingTop: 20 }} />
-                    <Bar dataKey="active_tokens" fill="#722ed1" radius={[4, 4, 0, 0]} name="活跃令牌数" />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </Card>
-          </Col>
-
-          <Col span={24} lg={12}>
-            <Card 
-              title="用户数据趋势 (User Trends)" 
-              variant="borderless" 
-              style={{ background: cardBg, borderRadius: 12, boxShadow: '0 1px 2px 0 rgba(0, 0, 0, 0.03)' }}
-              styles={{ header: { borderBottom: isDark ? '1px solid rgba(255,255,255,0.08)' : '1px solid #f0f0f0' } }}
-            >
-              <div style={{ height: isMobile ? 260 : 350 }}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <ComposedChart data={data} margin={{ top: 10, right: isMobile ? 8 : 30, left: isMobile ? -12 : 0, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
-                    <XAxis dataKey="date" stroke={textColor} tick={{fill: textColor}} tickLine={false} axisLine={false} />
-                    <YAxis yAxisId="left" stroke={textColor} tick={{fill: textColor}} tickLine={false} axisLine={false} />
-                    <YAxis yAxisId="right" orientation="right" stroke={textColor} tick={{fill: textColor}} tickLine={false} axisLine={false} />
-                    <Tooltip 
-                      contentStyle={{ backgroundColor: isDark ? '#1f1f1f' : '#fff', color: textColor, borderRadius: 8, border: 'none', boxShadow: '0 4px 12px rgba(0,0,0,0.15)' }} 
-                      cursor={{fill: isDark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.04)'}}
-                    />
-                    <Legend iconType="circle" wrapperStyle={{ paddingTop: 20 }} />
-                    <Bar yAxisId="left" dataKey="new_users" fill="#faad14" radius={[4, 4, 0, 0]} name="新增用户" barSize={15} />
-                    <Bar yAxisId="left" dataKey="active_users" fill="#13c2c2" radius={[4, 4, 0, 0]} name="活跃用户" barSize={15} />
-                    <Line yAxisId="right" type="monotone" dataKey="total_users" stroke="#eb2f96" strokeWidth={3} name="平台总用户" dot={false} />
-                  </ComposedChart>
-                </ResponsiveContainer>
-              </div>
-            </Card>
-          </Col>
-
-          <Col span={24} lg={12}>
-            <Card 
-              title={
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                  <div>
-                    <span>模型分布排行榜 (按成本)</span>
-                    <div style={{ fontSize: 11, fontWeight: 400, color: isDark ? 'rgba(255,255,255,0.45)' : 'rgba(0,0,0,0.45)', marginTop: 2 }}>
-                      📅 {modelTimeLabel}
-                    </div>
-                  </div>
-                  <Segmented
-                    size="small"
-                    value={modelRangeMode}
-                    onChange={(val) => setModelRangeMode(val as 'range' | 'month' | 'all')}
-                    options={[
-                      { label: '自选范围', value: 'range' },
-                      { label: '当月', value: 'month' },
-                      { label: '全部', value: 'all' },
-                    ]}
-                  />
+      } />
+      {main.failed && retryAlert(main.retry)}
+      <Row gutter={isMobile ? [12, 12] : [20, 20]}>
+        {!main.failed && reports.map((report) => (
+          <Col key={report.key} span={24} lg={12}>
+            <Card title={report.label} variant="borderless" styles={{ title: { whiteSpace: 'normal', paddingBlock: 10 } }}>
+              <Spin spinning={main.loading}>
+                <div style={{ height: isMobile ? 242 : 298 }}>
+                  <ResponsiveContainer width="100%" height="100%">
+                    <ComposedChart data={main.result?.daily_stats ?? []}
+                      margin={{ top: 8, right: 8, bottom: 0, left: isMobile ? -8 : 0 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="var(--ant-color-border-secondary)" vertical={false} />
+                      <XAxis dataKey="date" tickFormatter={(v: string) => v.slice(5)} minTickGap={18}
+                        stroke="var(--ant-color-text-secondary)" tickLine={false} axisLine={false} fontSize={11} />
+                      <YAxis width={72} allowDecimals={report.key === 'money'}
+                        stroke="var(--ant-color-text-secondary)" tickLine={false} axisLine={false} fontSize={11}
+                        tickFormatter={(v: number) => v.toLocaleString(toDisplayLocale(i18n.language), { maximumFractionDigits: 8 })} />
+                      <Tooltip
+                        contentStyle={{ background: 'var(--ant-color-bg-elevated)', borderRadius: 8, borderColor: 'var(--ant-color-border)' }}
+                        cursor={{ fill: 'var(--ant-color-fill-quaternary)' }}
+                        formatter={(v) => report.key === 'money' ? formatLedgerUsd(Number(v)) : Number(v).toLocaleString(toDisplayLocale(i18n.language))} />
+                      {report.key === 'money' ? (
+                        <>
+                          <Legend iconType="plainline" wrapperStyle={{ paddingTop: 12 }} />
+                          <Line dataKey="system_recharge_total" stroke="#527488" strokeWidth={2}
+                            name={copy.recharge} dot={dates[0].isSame(dates[1], 'day')} />
+                          <Line dataKey="system_cost_total" stroke="#b4674c" strokeWidth={2}
+                            name={copy.cost} dot={dates[0].isSame(dates[1], 'day')} />
+                        </>
+                      ) : (
+                        <Bar dataKey={report.key} fill={report.color} radius={[3, 3, 0, 0]} name={report.label} maxBarSize={24} />
+                      )}
+                    </ComposedChart>
+                  </ResponsiveContainer>
                 </div>
-              }
-              variant="borderless" 
-              style={{ background: cardBg, borderRadius: 12, boxShadow: '0 1px 2px 0 rgba(0, 0, 0, 0.03)' }}
-              styles={{ header: { borderBottom: isDark ? '1px solid rgba(255,255,255,0.08)' : '1px solid #f0f0f0' } }}
-            >
-              <style>{`
-                .custom-scrollbar::-webkit-scrollbar {
-                  width: 6px;
-                }
-                .custom-scrollbar::-webkit-scrollbar-track {
-                  background: transparent;
-                }
-                .custom-scrollbar::-webkit-scrollbar-thumb {
-                  background: ${isDark ? 'rgba(255,255,255,0.15)' : 'rgba(0,0,0,0.15)'};
-                  border-radius: 3px;
-                }
-                .custom-scrollbar::-webkit-scrollbar-thumb:hover {
-                  background: ${isDark ? 'rgba(255,255,255,0.3)' : 'rgba(0,0,0,0.3)'};
-                }
-              `}</style>
-              <Spin spinning={modelLoading}>
-              <div 
-                className="custom-scrollbar"
-                style={{ 
-                  height: 380, 
-                  overflowY: 'auto', 
-                  paddingRight: 8 
-                }}
-              >
-                {displayModelData.length > 0 ? (
-                  (() => {
-                    const maxCost = displayModelData.reduce((max, item) => Math.max(max, item.total_cost), 0) || 1;
-                    const getRankBadgeStyle = (index: number) => {
-                      const base = {
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        width: 20,
-                        height: 20,
-                        borderRadius: '50%',
-                        fontWeight: 'bold',
-                        fontSize: 10,
-                        marginRight: 8,
-                        color: '#fff',
-                        flexShrink: 0,
-                      };
-                      if (index === 0) {
-                        return {
-                          ...base,
-                          background: 'linear-gradient(135deg, #FFE066 0%, #F5A623 100%)',
-                          boxShadow: '0 1px 4px rgba(245, 166, 35, 0.3)',
-                        };
-                      }
-                      if (index === 1) {
-                        return {
-                          ...base,
-                          background: 'linear-gradient(135deg, #E2E8F0 0%, #94A3B8 100%)',
-                          boxShadow: '0 1px 4px rgba(148, 163, 184, 0.3)',
-                        };
-                      }
-                      if (index === 2) {
-                        return {
-                          ...base,
-                          background: 'linear-gradient(135deg, #FDBA74 0%, #C2410C 100%)',
-                          boxShadow: '0 1px 4px rgba(194, 65, 12, 0.3)',
-                        };
-                      }
-                      return {
-                        ...base,
-                        background: isDark ? 'rgba(255, 255, 255, 0.15)' : '#e8e8e8',
-                        color: textColor,
-                      };
-                    };
-
-                    const getBarColor = (index: number) => {
-                      if (index === 0) return 'linear-gradient(90deg, #F5A623 0%, #FFE066 100%)';
-                      if (index === 1) return 'linear-gradient(90deg, #94A3B8 0%, #CBD5E1 100%)';
-                      if (index === 2) return 'linear-gradient(90deg, #C2410C 0%, #FDBA74 100%)';
-                      return 'linear-gradient(90deg, #1677ff 0%, #40a9ff 100%)';
-                    };
-
-                    return displayModelData.map((item, index) => {
-                      const percentage = (item.total_cost / maxCost) * 100;
-                      return (
-                        <div 
-                          key={item.model} 
-                          style={{ 
-                            display: 'flex', 
-                            flexDirection: 'column',
-                            padding: '5px 2px',
-                            borderBottom: index === displayModelData.length - 1 
-                              ? 'none' 
-                              : (isDark ? '1px dashed rgba(255, 255, 255, 0.08)' : '1px dashed #e8e8e8'),
-                            transition: 'all 0.3s ease',
-                          }}
-                        >
-                          {/* Main Row */}
-                          <div style={{ display: 'flex', alignItems: 'center' }}>
-                            {/* Rank Badge */}
-                            <div style={getRankBadgeStyle(index)}>{index + 1}</div>
-                            
-                            {/* Info & Progress bar */}
-                            <div style={{ flex: 1, minWidth: 0, marginRight: 12 }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 2, alignItems: 'center' }}>
-                                <span style={{ fontWeight: 600, color: textColor, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', fontSize: 13 }}>
-                                  {item.model}
-                                </span>
-                                <span style={{ fontSize: 11, color: isDark ? 'rgba(255,255,255,0.45)' : 'rgba(0,0,0,0.45)', flexShrink: 0 }}>
-                                  共 {item.count.toLocaleString()} 次
-                                </span>
-                              </div>
-                              {/* Progress Bar Container */}
-                              <div style={{ 
-                                height: 4, 
-                                borderRadius: 2, 
-                                background: isDark ? 'rgba(255,255,255,0.06)' : '#f5f5f5', 
-                                overflow: 'hidden' 
-                              }}>
-                                <div style={{ 
-                                  height: '100%', 
-                                  width: `${percentage}%`, 
-                                  borderRadius: 2, 
-                                  background: getBarColor(index),
-                                  transition: 'width 0.8s cubic-bezier(0.4, 0, 0.2, 1)' 
-                                }} />
-                              </div>
-                            </div>
-
-                            {/* Cost Display */}
-                            <div style={{ width: isMobile ? 88 : 110, textAlign: 'right', flexShrink: 0 }}>
-                              <span style={{ 
-                                fontFamily: 'SFMono-Regular, Consolas, "Liberation Mono", Menlo, Courier, monospace', 
-                                fontWeight: 700, 
-                                color: index === 0 ? '#F5A623' : textColor,
-                                fontSize: 14 
-                              }}>
-                                {currencySymbol}{Number(item.total_cost).toFixed(6)}
-                              </span>
-                            </div>
-                          </div>
-
-                          {/* Last 3 Days Row */}
-                          {item.last_three_days && item.last_three_days.length > 0 && (
-                            <div style={{ 
-                              display: 'flex', 
-                              gap: 6, 
-                              marginTop: 4, 
-                              paddingLeft: 28, 
-                              flexWrap: 'wrap' 
-                            }}>
-                              {item.last_three_days.map((day) => {
-                                const dateLabel = day.date.slice(5);
-                                return (
-                                  <div 
-                                    key={day.date} 
-                                    style={{ 
-                                      background: isDark ? 'rgba(255, 255, 255, 0.04)' : 'rgba(0, 0, 0, 0.03)',
-                                      borderRadius: 4,
-                                      padding: '1px 6px',
-                                      display: 'flex',
-                                      alignItems: 'center',
-                                      gap: 4,
-                                      fontSize: 10,
-                                    }}
-                                  >
-                                    <span style={{ color: isDark ? 'rgba(255,255,255,0.45)' : 'rgba(0,0,0,0.45)', fontWeight: 500 }}>
-                                      {dateLabel}
-                                    </span>
-                                    <span style={{ color: index === 0 ? '#faad14' : textColor, fontFamily: 'monospace', fontWeight: 600 }}>
-                                      {currencySymbol}{day.total_cost.toFixed(6)}
-                                    </span>
-                                    <span style={{ color: isDark ? 'rgba(255,255,255,0.35)' : 'rgba(0,0,0,0.35)', fontSize: 9 }}>
-                                      ({day.count}次)
-                                    </span>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    });
-                  })()
-                ) : (
-                  <div style={{ height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: isDark ? 'rgba(255,255,255,0.45)' : 'rgba(0,0,0,0.45)' }}>
-                    暂无数据
-                  </div>
-                )}
-              </div>
               </Spin>
             </Card>
           </Col>
-        </Row>
-      </Spin>
+        ))}
+        <Col span={24} lg={12}>
+          <Card variant="borderless" title={copy.ranking} styles={{ title: { whiteSpace: 'normal', paddingBlock: 10 } }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>{modelTime}</Typography.Text>
+              <Segmented<ModelRange> size="small" value={modelRange} onChange={setModelRange}
+                options={[
+                  { label: copy.selected, value: 'range' },
+                  { label: copy.month, value: 'month' },
+                  { label: copy.all, value: 'all' },
+                ]} />
+            </div>
+            <Spin spinning={ranking.loading}>
+              <div style={{ height: isMobile ? 204 : 260, overflowY: 'auto', marginTop: 12 }}>
+                {ranking.failed ? retryAlert(ranking.retry) : !ranking.loading && !models.length ? (
+                  <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} />
+                ) : models.map((item, index) => (
+                  <div key={item.model} style={{ marginBottom: 12, display: 'flex', gap: 10, alignItems: 'baseline' }}>
+                    <Typography.Text type="secondary" style={{ width: 20, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
+                      {index + 1}
+                    </Typography.Text>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'baseline', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                        <Typography.Text strong style={{ fontSize: 13, overflowWrap: 'anywhere' }}>{item.model}</Typography.Text>
+                        <Typography.Text style={{ fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>
+                          {formatLedgerUsd(item.total_cost)}
+                        </Typography.Text>
+                      </div>
+                      <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                        {copy.calls} · {item.count.toLocaleString(toDisplayLocale(i18n.language))}
+                      </Typography.Text>
+                      <div style={{ marginTop: 3, height: 4, borderRadius: 2, background: 'var(--ant-color-fill-tertiary)' }}>
+                        <div style={{ width: Math.max(0, item.total_cost / maxCost * 100) + '%', height: '100%', borderRadius: 2, background: '#527488' }} />
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Spin>
+          </Card>
+        </Col>
+      </Row>
     </div>
   );
-};
-
-export default FinanceDataAnalysis;
+}

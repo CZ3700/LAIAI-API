@@ -1,27 +1,30 @@
-import React, { useEffect, useState } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
-import useSettingsStore from '../../store/settings';
+import { dashboardScope } from './dashboardScope';
+import React, { useEffect, useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { useDisplayCurrency } from '../Console/useDisplayCurrency';
+import { displayTrend } from './displayCosts';
 import request from '../../utils/request';
 import type { ModelTrend30dResponse } from '../../types';
 import ModelDistribution30d from './ModelDistribution30d';
 
-const ModelDistribution30dPage: React.FC = () => {
+const ModelDistribution30dPage: React.FC<{ basePath?: string }> = ({ basePath = '' }) => {
   const navigate = useNavigate();
-  const location = useLocation();
-  const { settings } = useSettingsStore();
-  const currencySymbol = settings?.currency?.currency_symbol || '$';
-  const [data, setData] = useState<ModelTrend30dResponse | null>(null);
+  const money = useDisplayCurrency(!basePath);
+  const currencySymbol = money.symbol;
+  const [rawData, setData] = useState<ModelTrend30dResponse | null>(null);
+  const data = useMemo(() => displayTrend(rawData, money), [rawData, money]);
   const [loading, setLoading] = useState(true);
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    request.get<ModelTrend30dResponse>('/dashboard/models_30d')
-      .then((res) => {
-        if (!cancelled) setData(res as unknown as ModelTrend30dResponse);
+    request.get<ModelTrend30dResponse, ModelTrend30dResponse>('/dashboard/models_30d', { params: dashboardScope(basePath) })
+      .then(res => {
+        if (!cancelled) setData(res);
       })
-      .catch((e) => {
-        console.error(e);
+      .catch(() => {
+        if (!cancelled) setData(null);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -29,17 +32,18 @@ const ModelDistribution30dPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [basePath, retry]);
 
-  const firstSegment = location.pathname.split('/')[1] || '';
-  const backTo = firstSegment === 'dashboard' ? '/dashboard' : `/${firstSegment}/dashboard`;
+  const backTo = basePath + '/dashboard';
 
   return (
     <ModelDistribution30d
+      basePath={basePath}
       data={data}
       loading={loading}
       currencySymbol={currencySymbol}
       onBack={() => navigate(backTo)}
+      onRetry={() => setRetry(value => value + 1)}
     />
   );
 };

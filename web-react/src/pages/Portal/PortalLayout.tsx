@@ -1,399 +1,222 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { Drawer, Dropdown, Grid, Input } from 'antd';
-import { ArrowRight, Globe, LayoutDashboard, Menu, Moon, Search, Sun, X } from 'lucide-react';
+import { useDisplayCurrency } from '../Console/useDisplayCurrency';
+import { PortalCurrency } from './portalCurrency';
+import { useEffect, useLayoutEffect, useState, type ReactNode } from 'react';
+import { Link, useLocation, useNavigationType } from 'react-router-dom';
+import { Drawer, Dropdown, Grid } from 'antd';
+import { ArrowRight, Globe, LayoutDashboard, LogIn, Menu, Moon, Search, Sun, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import useAuthStore from '../../store/auth';
+import { usePortalConsole } from './usePortalConsole';
+import ModelSearch from './ModelSearch';
+import ModelsNav from './ModelsNav';
 import useSettingsStore from '../../store/settings';
 import { useThemeStore } from '../../store/theme';
 import {
   LANG_NAME_MAP,
+  availableLanguages,
+  normalizeLanguage,
   persistUserLanguagePreference,
-  resolveContentLang,
 } from '../../utils/language';
-import UserAvatarMenu from '../../components/UserAvatarMenu';
 import LaiaiBrandMark from '../../components/LaiaiBrandMark';
 import { usePortalCraftCopy } from './portalCraftCopy';
+import { portalNavigation } from './portalNavigation';
 import './portalStyles.css';
 
-const { useBreakpoint } = Grid;
-
-export type PortalNavKey = 'home' | 'models' | 'docs' | 'partners' | 'about' | 'contact';
+export type PortalNavKey = typeof portalNavigation[number]['key'] | 'partners' | 'contact' | 'auth';
 
 interface PortalLayoutProps {
   activeKey: PortalNavKey;
-  children: React.ReactNode;
+  title?: string;
+  hasInlineSearch?: boolean;
+  children: ReactNode;
 }
 
-export const PortalLayout: React.FC<PortalLayoutProps> = ({ activeKey, children }) => {
-  const navigate = useNavigate();
-  const screens = useBreakpoint();
-  const { i18n } = useTranslation();
-  const { isEn, copy } = usePortalCraftCopy();
+export function PortalLayout({ activeKey, title, hasInlineSearch, children }: PortalLayoutProps) {
+  const { pathname, hash, state } = useLocation();
+  const authOrigin = activeKey === 'auth' && state?.from ? { from: state.from } : undefined;
+  const navigation = useNavigationType();
+  const screens = Grid.useBreakpoint();
+  const { t, i18n } = useTranslation();
+  const { lang, copy } = usePortalCraftCopy();
   const { themeMode, toggleTheme } = useThemeStore();
-  const { settings } = useSettingsStore();
-  const { user, token } = useAuthStore();
-
+  const site = useSettingsStore(state => state.settings?.site);
+  const { isLoggedIn, consolePath } = usePortalConsole();
+  const money = useDisplayCurrency(isLoggedIn);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [searchValue, setSearchValue] = useState('');
   const [scrolled, setScrolled] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const siteName = site?.name || 'LAIAI';
+  const siteLogo = site?.logo;
+  const wideMenu = (lang === 'es' || lang === 'pt' || lang === 'vi') ? screens.xl : screens.lg;
+  const legalSuffix = lang.startsWith('zh') ? '.html' : '_en.html';
+  const onCover = activeKey === 'home' && !scrolled;
+  const isDocs = activeKey === 'docs';
 
-  // Scope Warm Paper & Terracotta styles strictly while Portal pages are mounted
+  useLayoutEffect(() => {
+    if (navigation === 'PUSH' && !hash) window.scrollTo({ top: 0, behavior: 'instant' });
+  }, [pathname, hash, navigation]);
+
+  useEffect(() => {
+    // Document and model detail pages own their titles, including deep links.
+    if (activeKey === 'models' || activeKey === 'docs') return;
+    const pageTitle = activeKey === 'auth' ? title : copy.nav[activeKey];
+    document.title = activeKey === 'home' || !pageTitle
+      ? site?.title?.trim() && site.title !== siteName + ' AI Gateway'
+        ? site.title : siteName + ' · ' + copy.footer.tagline
+      : pageTitle + ' - ' + siteName;
+  }, [activeKey, copy.nav, copy.footer.tagline, site?.title, siteName, title]);
+
   useEffect(() => {
     const root = document.documentElement;
     root.classList.add('portal-editorial-active');
+    // Trackpad bounce near the boundary shouldn't toggle the floating frame.
+    const onScroll = () => {
+      const y = window.scrollY;
+      setScrolled(compact => compact ? y > 12 : y > 36);
+    };
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
     return () => {
+      window.removeEventListener('scroll', onScroll);
       root.classList.remove('portal-editorial-active');
     };
   }, []);
 
   useEffect(() => {
-    const onScroll = () => setScrolled(window.scrollY > 36);
-    onScroll();
-    window.addEventListener('scroll', onScroll, { passive: true });
-    return () => window.removeEventListener('scroll', onScroll);
-  }, []);
-
-  const isLight = themeMode === 'light';
-  const site = settings?.site;
-  const siteName = site?.name || 'LAIAI';
-  const siteLogo = site?.logo || '';
-
-  useEffect(() => {
-    const baseTitle = site?.title?.trim() || `${siteName} AI Gateway`;
-    if (activeKey === 'about') {
-      document.title = `${copy.nav.about} - ${siteName}`;
-    } else if (activeKey === 'contact') {
-      document.title = `${copy.nav.contact} - ${siteName}`;
-    } else if (activeKey === 'partners') {
-      document.title = `${copy.nav.partners} - ${siteName}`;
-    } else {
-      document.title = baseTitle;
+    if (isDocs) return;
+    function onKey(event: KeyboardEvent) {
+      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'k' || event.isComposing) return;
+      if (document.querySelector('dialog[open], .ant-modal-wrap:not([style*="display: none"]), .ant-drawer-open')) return;
+      event.preventDefault();
+      const field = document.getElementById('gateway-search');
+      if (field && field.getBoundingClientRect().top > 80) field.focus();
+      else setSearchOpen(true);
     }
-  }, [activeKey, copy.nav.about, copy.nav.contact, copy.nav.partners, site?.title, siteName]);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isDocs]);
 
-  const enableThemeToggle = site?.enable_theme_toggle !== false;
-  const enableMultilingual = site?.enable_multilingual !== false;
-  const adminPath = site?.admin_path || localStorage.getItem('laiai_admin_path') || 'admin';
-  const isAdmin =
-    user?.role === 'admin' || user?.plat_role === 'admin' || user?.plat_role === 'superadmin';
-  const consolePath = isAdmin ? `/${adminPath}/dashboard` : '/dashboard';
-
-  const supportedLanguages = site?.supported_languages?.length
-    ? site.supported_languages
-    : ['zh', 'zh-TW', 'en'];
-  const implementedLangs = i18n.options.resources
-    ? Object.keys(i18n.options.resources)
-    : ['zh', 'zh-TW', 'en'];
-
-  const langMenuItems = useMemo(
-    () =>
-      supportedLanguages
-        .filter((lng) => implementedLangs.includes(lng) || lng === 'zh-TW')
-        .map((lng) => ({
-          key: lng,
-          label: LANG_NAME_MAP[lng] || lng,
-          onClick: () => {
-            const normalized = lng === 'zh-TW' ? 'zh-TW' : lng;
-            void i18n.changeLanguage(normalized);
-            persistUserLanguagePreference(lng);
-          },
-        })),
-    [i18n, implementedLangs, supportedLanguages],
+  const supportedLanguages = availableLanguages(site);
+  const langMenuItems = supportedLanguages.filter(lng => LANG_NAME_MAP[lng]).map(lng => ({
+    key: lng,
+    label: LANG_NAME_MAP[lng],
+    onClick: () => {
+      persistUserLanguagePreference(lng);
+      void i18n.changeLanguage(normalizeLanguage(lng));
+      setMobileOpen(false);
+    },
+  }));
+  const languagePicker = langMenuItems.length > 1 && (
+    <Dropdown trigger={['click']} placement="bottomRight"
+      menu={{ items: langMenuItems, selectable: true, selectedKeys: [lang],
+        style: { maxHeight: 'min(68svh, 440px)', overflowY: 'auto' } }}>
+      <button type="button" className="ed-btn-icon" aria-label={t('header.language', '切换语言')}
+        title={LANG_NAME_MAP[lang]}>
+        <Globe size={18} aria-hidden />
+      </button>
+    </Dropdown>
+  );
+  const closeMenu = () => setMobileOpen(false);
+  const compactLabel = isLoggedIn ? copy.nav.dashboard : copy.nav.login;
+  const primaryAction = isLoggedIn
+    ? { to: consolePath, label: copy.nav.dashboard }
+    : { to: '/register', label: copy.nav.register };
+  const primaryLink = (
+    <Link to={primaryAction.to} state={authOrigin} className="ed-btn-primary" onClick={closeMenu}>
+      {primaryAction.label}<ArrowRight size={15} aria-hidden />
+    </Link>
   );
 
-  const currentLang = resolveContentLang(i18n.language);
-  const currentLangLabel = LANG_NAME_MAP[currentLang] || '简体中文';
-
-  const desktopNavItems: { key: PortalNavKey; label: string; to: string }[] = [
-    { key: 'models', label: copy.nav.models, to: '/home/models' },
-    { key: 'docs', label: copy.nav.docs, to: '/docs' },
-    { key: 'partners', label: copy.nav.partners, to: '/home/partners' },
-    { key: 'about', label: copy.nav.about, to: '/home/about' },
-    { key: 'contact', label: copy.nav.contact, to: '/home/contact' },
-  ];
-
-  const mobileNavItems: { key: PortalNavKey; label: string; to: string }[] = [
-    { key: 'home', label: copy.nav.home, to: '/home' },
-    ...desktopNavItems,
-  ];
-
-  const handleSearchSubmit = () => {
-    const q = searchValue.trim();
-    setMobileOpen(false);
-    navigate(q ? `/home/models?q=${encodeURIComponent(q)}` : '/home/models');
-  };
-
-  const termsUrl = isEn ? '/legal/terms_en.html' : '/legal/terms.html';
-  const privacyUrl = isEn ? '/legal/privacy_en.html' : '/legal/privacy.html';
-  const copyrightText = site?.copyright?.trim() || `© 2026 ${siteName}`;
+  const links = (
+    <nav className="ed-nav-links" aria-label={copy.nav.navigation}>
+      {portalNavigation.map(({ key, to }) => key === 'models' && wideMenu ?
+        <ModelsNav key={key} to={to} active={activeKey === key}/> : (
+        <Link key={key} to={to} className="ed-nav-link" onClick={closeMenu}
+          aria-current={activeKey === key ? 'page' : undefined}>
+          {copy.nav[key]}
+        </Link>
+      ))}
+    </nav>
+  );
+  const brand = (
+    <Link to="/home" className="ed-brand-link" aria-label={siteName} onClick={closeMenu}>
+      {siteLogo ? <img src={siteLogo} alt="" width={27} height={27} /> : <LaiaiBrandMark size={27} />}
+      <span className="ed-brand-word">{siteName}</span>
+    </Link>
+  );
 
   return (
-    <div className="portal-editorial-shell">
-      {/* Centered Floating Frosted-Pill Topbar */}
-      <div className="ed-nav-wrap">
-        <header className={`ed-nav ${scrolled ? 'is-scrolled' : ''}`}>
-          <Link to="/home" className="ed-brand-link" aria-label={siteName}>
-            {siteLogo ? (
-              <img
-                src={siteLogo}
-                alt={siteName}
-                width={24}
-                height={24}
-                style={{ width: 24, height: 24, borderRadius: 6, objectFit: 'contain' }}
-              />
-            ) : (
-              <LaiaiBrandMark size={24} />
-            )}
-            <span className="ed-brand-word">{siteName}</span>
-          </Link>
-
-          {screens.lg && (
-            <nav className="ed-nav-links" aria-label="Portal Navigation">
-              {desktopNavItems.map((item) => (
-                <Link
-                  key={item.key}
-                  to={item.to}
-                  className={`ed-nav-link ${activeKey === item.key ? 'is-active' : ''}`}
-                >
-                  {item.label}
-                </Link>
-              ))}
-            </nav>
-          )}
-
+    <PortalCurrency.Provider value={money}>
+    <div className="portal-editorial-shell" data-gateway={activeKey === 'home'} data-page={activeKey}>
+      <div className={scrolled ? 'ed-nav-wrap is-scrolled' : 'ed-nav-wrap'}>
+        <header className="ed-nav">
+          {brand}
+          {wideMenu && links}
           <div className="ed-nav-actions">
-            {enableThemeToggle && (
-              <button
-                type="button"
-                aria-label={copy.nav.themeSwitchTitle}
-                title={copy.nav.themeSwitchTitle}
-                onClick={toggleTheme}
-                className="ed-btn-icon"
-              >
-                {isLight ? <Sun size={15} /> : <Moon size={15} />}
+            {!hasInlineSearch && (
+              <button type="button" aria-label={copy.nav.searchTrigger}
+                aria-keyshortcuts={isDocs ? undefined : 'Meta+k Control+k'}
+                title={copy.nav.searchTrigger} onClick={() => setSearchOpen(true)}
+                className="ed-btn-icon ed-find-trigger" data-covered={onCover && !searchOpen}>
+                <Search size={18} />
               </button>
             )}
-
-            {enableMultilingual && langMenuItems.length > 0 && screens.sm && (
-              <Dropdown menu={{ items: langMenuItems }} placement="bottomRight">
-                <button
-                  type="button"
-                  className="ed-btn-icon"
-                  aria-label="Switch language"
-                  title={currentLangLabel}
-                >
-                  <Globe size={15} />
-                </button>
-              </Dropdown>
+            {site?.enable_theme_toggle !== false && (
+              <button type="button" aria-label={copy.nav.themeSwitchTitle}
+                title={copy.nav.themeSwitchTitle} onClick={toggleTheme} className="ed-btn-icon">
+                {themeMode === 'light' ? <Moon size={18} /> : <Sun size={18} />}
+              </button>
             )}
-
-            {screens.lg && (
+            {languagePicker}
+            {wideMenu ? (
+              <div className="ed-account-links">
+                {!isLoggedIn && <Link to="/login" state={authOrigin} className="ed-signin">{copy.nav.login}</Link>}
+                {primaryLink}
+              </div>
+            ) : (
               <>
-                {token && user ? (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <button
-                      type="button"
-                      onClick={() => navigate(consolePath)}
-                      className="ed-btn-primary is-nav"
-                    >
-                      <LayoutDashboard size={14} />
-                      <span>{copy.nav.dashboard}</span>
-                    </button>
-                    <UserAvatarMenu isUserEnd={!isAdmin} agreement={settings?.agreement} />
-                  </div>
-                ) : (
-                  <Link to="/login" className="ed-btn-primary is-nav">
-                    <span>{copy.nav.login}</span>
-                    <ArrowRight size={14} />
-                  </Link>
-                )}
+                <Link state={authOrigin} className="ed-compact-login" data-console={isLoggedIn}
+                  aria-label={compactLabel} title={compactLabel} to={isLoggedIn ? consolePath : '/login'}>
+                  {isLoggedIn ? <LayoutDashboard size={18} aria-hidden /> : <LogIn size={18} aria-hidden />}
+                  <span>{compactLabel}</span>
+                </Link>
+                <button type="button" aria-label={copy.nav.menu} aria-expanded={mobileOpen}
+                  onClick={() => setMobileOpen(true)} className="ed-btn-icon">
+                  <Menu size={21} />
+                </button>
               </>
-            )}
-
-            {!screens.lg && (
-              <button
-                type="button"
-                aria-label="Open navigation menu"
-                onClick={() => setMobileOpen(true)}
-                className="ed-btn-icon"
-              >
-                <Menu size={16} />
-              </button>
             )}
           </div>
         </header>
       </div>
 
-      {/* Mobile Navigation Drawer */}
-      <Drawer
-        open={mobileOpen}
-        onClose={() => setMobileOpen(false)}
-        closeIcon={<X size={16} style={{ color: 'var(--ed-fg)' }} />}
-        size={300}
-        styles={{
-          header: {
-            background: 'var(--ed-surface)',
-            color: 'var(--ed-fg)',
-            borderBottom: '1px solid var(--ed-border)',
-          },
-          body: {
-            background: 'var(--ed-bg)',
-            color: 'var(--ed-fg)',
-          },
-        }}
-        title={
-          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-            {siteLogo ? (
-              <img
-                src={siteLogo}
-                alt={siteName}
-                width={22}
-                height={22}
-                style={{ width: 22, height: 22, borderRadius: 6, objectFit: 'contain' }}
-              />
-            ) : (
-              <LaiaiBrandMark size={22} />
-            )}
-            <span className="ed-brand-word">{siteName}</span>
+      <ModelSearch open={searchOpen} onClose={() => setSearchOpen(false)} />
+      {!wideMenu && (
+        <Drawer open={mobileOpen} onClose={closeMenu} size="min(340px, 91vw)"
+          rootClassName="ed-menu" title={brand} closeIcon={<X size={18} />} destroyOnHidden>
+          {links}
+          <div className="ed-menu-account">
+            {primaryLink}
+            {!isLoggedIn && <Link to="/login" state={authOrigin} className="ed-btn-secondary" onClick={closeMenu}>{copy.nav.login}</Link>}
           </div>
-        }
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-          <Input
-            value={searchValue}
-            onChange={(e) => setSearchValue(e.target.value)}
-            onPressEnter={handleSearchSubmit}
-            placeholder={copy.nav.searchPlaceholder}
-            prefix={<Search size={14} />}
-            allowClear
-          />
+        </Drawer>
+      )}
 
-          <nav style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            {mobileNavItems.map((item) => (
-              <Link
-                key={item.key}
-                to={item.to}
-                onClick={() => setMobileOpen(false)}
-                className={`ed-nav-link ${activeKey === item.key ? 'is-active' : ''}`}
-                style={{ padding: '10px 14px' }}
-              >
-                {item.label}
-              </Link>
-            ))}
-          </nav>
-
-          {enableMultilingual && langMenuItems.length > 0 && (
-            <div className="ed-choice-row" style={{ paddingTop: 12, borderTop: '1px solid var(--ed-border)' }}>
-              {langMenuItems.map((item) => (
-                <button
-                  key={item.key}
-                  type="button"
-                  onClick={() => item.onClick?.()}
-                  className={`ed-choice-btn ${currentLang === item.key ? 'is-active' : ''}`}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-          )}
-
-          <div
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 10,
-              paddingTop: 12,
-              borderTop: '1px solid var(--ed-border)',
-            }}
-          >
-            {token && user ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileOpen(false);
-                  navigate(consolePath);
-                }}
-                className="ed-btn-primary"
-                style={{ width: '100%' }}
-              >
-                <LayoutDashboard size={14} />
-                <span>{copy.nav.dashboard}</span>
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileOpen(false);
-                    navigate('/register');
-                  }}
-                  className="ed-btn-primary"
-                  style={{ width: '100%' }}
-                >
-                  <span>{copy.nav.register}</span>
-                  <ArrowRight size={14} />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileOpen(false);
-                    navigate('/login');
-                  }}
-                  className="ed-btn-secondary"
-                  style={{ width: '100%' }}
-                >
-                  {copy.nav.login}
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-      </Drawer>
-
-      {/* Main Content */}
       <main className="portal-editorial-main">{children}</main>
-
-      {/* Single-Row Editorial Footer */}
       <footer className="ed-footer">
-        <div className="ed-wrap">
-          <div className="ed-footer-row">
-            <div className="ed-footer-brand">
-              {siteLogo ? (
-                <img
-                  src={siteLogo}
-                  alt={siteName}
-                  width={18}
-                  height={18}
-                  style={{ width: 18, height: 18, borderRadius: 4, objectFit: 'contain' }}
-                />
-              ) : (
-                <LaiaiBrandMark size={18} />
-              )}
-              <strong style={{ color: 'var(--ed-fg)', fontWeight: 600 }}>{siteName}</strong>
-              <span>·</span>
-              <span>{copy.footer.tagline}</span>
-            </div>
-
-            <div className="ed-footer-links">
-              <Link to="/home/models">{copy.nav.models}</Link>
-              <Link to="/docs">{copy.nav.docs}</Link>
-              <Link to="/home/partners">{copy.nav.partners}</Link>
-              <Link to="/home/about">{copy.nav.about}</Link>
-              <Link to="/home/contact">{copy.nav.contact}</Link>
-              <a href={termsUrl} target="_blank" rel="noreferrer">
-                {copy.footer.terms}
-              </a>
-              <a href={privacyUrl} target="_blank" rel="noreferrer">
-                {copy.footer.privacy}
-              </a>
-              <span style={{ color: 'var(--ed-fg-60)' }}>{copyrightText}</span>
-            </div>
+        <div className="ed-wrap ed-footer-row">
+          <div className="ed-footer-signature">
+            {brand}
+            <span>{site?.copyright?.trim() || '© ' + new Date().getFullYear() + ' ' + siteName}</span>
+          </div>
+          <div className="ed-footer-legal">
+            <a href={'/legal/terms' + legalSuffix} target="_blank" rel="noreferrer">{copy.footer.terms}</a>
+            <a href={'/legal/privacy' + legalSuffix} target="_blank" rel="noreferrer">{copy.footer.privacy}</a>
           </div>
         </div>
       </footer>
     </div>
+    </PortalCurrency.Provider>
   );
-};
+}
 
 export default PortalLayout;

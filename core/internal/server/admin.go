@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -973,8 +974,8 @@ func (s *Server) adminListOrgs(c *gin.Context) {
 		Spend         decimal.Decimal `json:"spend"`       // 生涯消耗
 		LastActive    string          `json:"last_active"` // 最近一次调用时间（空=从未调用）
 		// Entitlements（P0-2 功能调配）：无配置行 → COALESCE 回平台默认（全开/不限）。
-		FeatureImages bool `json:"feature_images"`
-		FeatureVideo  bool `json:"feature_video"`
+		FeatureImages   bool   `json:"feature_images"`
+		FeatureVideo    bool   `json:"feature_video"`
 		MaxMembers      int    `json:"max_members"`
 		MaxAPIKeys      int    `json:"max_api_keys"`
 		ShardCount      int    `json:"shard_count"` // 规模化：余额账户物理分片数（无配置=1）
@@ -1710,9 +1711,14 @@ type adminUserRow struct {
 	UpdatedAt         time.Time       `gorm:"column:updated_at" json:"updated_at"`
 }
 
-func (s *Server) hydrateAdminUserRows(ctx context.Context, rows []adminUserRow) {
+func (s *Server) siteMonthStartUTC() time.Time {
+	now := s.now().In(s.siteLocation())
+	return time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()).UTC()
+}
+
+func (s *Server) hydrateAdminUserRows(ctx context.Context, rows []adminUserRow) error {
 	if len(rows) == 0 {
-		return
+		return nil
 	}
 	userIDs := make([]uint64, 0, len(rows))
 	orgIDs := make([]uint64, 0, len(rows))
@@ -1724,58 +1730,36 @@ func (s *Server) hydrateAdminUserRows(ctx context.Context, rows []adminUserRow) 
 	}
 	rdb := s.db.WithContext(ctx)
 	if len(orgIDs) > 0 {
-		var stats []struct {
-			OrgID uint64
-			Calls int64
-			Spend decimal.Decimal
+		monthStart := s.siteMonthStartUTC()
+		type usage struct {
+			OrgID      uint64
+			Calls      int64
+			Spend      decimal.Decimal
+			MonthSpend decimal.Decimal
 		}
-		_ = rdb.Table("logs").
-			Select("org_id, COUNT(*) AS calls, COALESCE(SUM(cost_usd), 0) AS spend").
+		var stats []usage
+		if err := invocation.WithArchive(rdb).
+			Select("org_id, COUNT(*) AS calls, COALESCE(SUM(cost_usd),0) AS spend, COALESCE(SUM(CASE WHEN created_at >= ? THEN cost_usd ELSE 0 END),0) AS month_spend", monthStart).
 			Where("org_id IN ?", orgIDs).
-			Group("org_id").
-			Scan(&stats).Error
-		statMap := make(map[uint64]struct {
-			calls int64
-			spend decimal.Decimal
-		}, len(stats))
+			Group("org_id").Scan(&stats).Error; err != nil {
+			return err
+		}
+		byOrg := make(map[uint64]usage, len(stats))
 		for _, st := range stats {
-			statMap[st.OrgID] = struct {
-				calls int64
-				spend decimal.Decimal
-			}{calls: st.Calls, spend: st.Spend}
-		}
-		for i := range rows {
-			if st, ok := statMap[rows[i].OrgID]; ok {
-				rows[i].Calls = st.calls
-				rows[i].Spend = st.spend
-			}
-		}
-
-		now := s.now().UTC()
-		monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-		var mStats []struct {
-			OrgID uint64
-			Spend decimal.Decimal
-		}
-		_ = rdb.Table("logs").
-			Select("org_id, COALESCE(SUM(cost_usd), 0) AS spend").
-			Where("org_id IN ? AND created_at >= ?", orgIDs, monthStart).
-			Group("org_id").
-			Scan(&mStats).Error
-		mMap := make(map[uint64]decimal.Decimal, len(mStats))
-		for _, ms := range mStats {
-			mMap[ms.OrgID] = ms.Spend
+			byOrg[st.OrgID] = st
 		}
 
 		var commRows []struct {
 			OrgID   uint64
 			Balance decimal.Decimal
 		}
-		_ = rdb.Model(&ledger.Account{}).
+		if err := rdb.Model(&ledger.Account{}).
 			Select("org_id, COALESCE(SUM(posted_balance), 0) AS balance").
 			Where("org_id IN ? AND type = ?", orgIDs, ledger.AccountUserCommission).
 			Group("org_id").
-			Scan(&commRows).Error
+			Scan(&commRows).Error; err != nil {
+			return err
+		}
 		commMap := make(map[uint64]decimal.Decimal, len(commRows))
 		for _, cr := range commRows {
 			commMap[cr.OrgID] = cr.Balance
@@ -1785,19 +1769,24 @@ func (s *Server) hydrateAdminUserRows(ctx context.Context, rows []adminUserRow) 
 			OrgID uint64
 			Total decimal.Decimal
 		}
-		_ = rdb.Table("ledger_journal j").
+		if err := rdb.Table("ledger_journal j").
 			Joins("JOIN ledger_accounts a ON a.id = j.account_id").
 			Select("a.org_id, COALESCE(SUM(j.delta), 0) AS total").
 			Where("a.org_id IN ? AND a.type = ? AND j.delta > 0 AND j.ref_type IN ?", orgIDs, ledger.AccountUserCredit, giftCreditRefTypes).
 			Group("a.org_id").
-			Scan(&giftRows).Error
+			Scan(&giftRows).Error; err != nil {
+			return err
+		}
 		giftMap := make(map[uint64]decimal.Decimal, len(giftRows))
 		for _, gr := range giftRows {
 			giftMap[gr.OrgID] = gr.Total
 		}
 
 		for i := range rows {
-			rows[i].MonthSpend = mMap[rows[i].OrgID]
+			st := byOrg[rows[i].OrgID]
+			rows[i].Calls = st.Calls
+			rows[i].Spend = st.Spend
+			rows[i].MonthSpend = st.MonthSpend
 			rows[i].CommissionBalance = commMap[rows[i].OrgID]
 			rows[i].GiftReceived = giftMap[rows[i].OrgID]
 		}
@@ -1810,7 +1799,9 @@ func (s *Server) hydrateAdminUserRows(ctx context.Context, rows []adminUserRow) 
 		Select("user_id, COUNT(*) AS cnt").
 		Where("user_id IN ?", userIDs).
 		Group("user_id").
-		Scan(&kycStats).Error; err == nil {
+		Scan(&kycStats).Error; err != nil {
+		return err
+	} else {
 		kycMap := make(map[uint64]int64, len(kycStats))
 		for _, ks := range kycStats {
 			kycMap[ks.UserID] = ks.Cnt
@@ -1827,6 +1818,7 @@ func (s *Server) hydrateAdminUserRows(ctx context.Context, rows []adminUserRow) 
 			rows[i].ModelDiscounts = "{}"
 		}
 	}
+	return nil
 }
 
 func (s *Server) queryAdminUserRowByID(ctx context.Context, id uint64) (*adminUserRow, error) {
@@ -1854,8 +1846,47 @@ func (s *Server) queryAdminUserRowByID(ctx context.Context, id uint64) (*adminUs
 	if len(rows) == 0 {
 		return nil, gorm.ErrRecordNotFound
 	}
-	s.hydrateAdminUserRows(ctx, rows)
+	if err := s.hydrateAdminUserRows(ctx, rows); err != nil {
+		return nil, err
+	}
 	return &rows[0], nil
+}
+
+// Count users without touching the log tables. Only the two usage sorts
+// need an aggregate over all matching organizations before LIMIT/OFFSET.
+func (s *Server) adminUserOrder(rdb *gorm.DB, sort, period string) (order, join string, args []any, ok bool) {
+	if period != "" && period != "all" && period != "month" {
+		return
+	}
+	if sort == "" || sort == "default" {
+		return "u.id DESC", "", nil, true
+	}
+	metric, direction, _ := strings.Cut(sort, "_")
+	if direction != "asc" && direction != "desc" {
+		return
+	}
+	switch metric {
+	case "created":
+		order = "u.created_at"
+	case "balance":
+		order = "balance"
+	case "calls", "spend":
+		usage := invocation.WithArchive(rdb).Group("org_id")
+		if metric == "calls" {
+			usage = usage.Select("org_id, COUNT(*) AS value")
+		} else {
+			usage = usage.Select("org_id, SUM(cost_usd) AS value")
+			if period == "month" {
+				usage = usage.Where("created_at >= ?", s.siteMonthStartUTC())
+			}
+		}
+		join = " LEFT JOIN (?) AS activity ON activity.org_id = o.id"
+		args = []any{usage}
+		order = "COALESCE(activity.value, 0)"
+	default:
+		return
+	}
+	return order + " " + strings.ToUpper(direction) + ", u.id DESC", join, args, true
 }
 
 // adminListUsers：GET /api/admin/users?page=&page_size=&scope=&role=&status=&group=&q=
@@ -1873,6 +1904,22 @@ func (s *Server) adminListUsers(c *gin.Context) {
 
 	conds := make([]string, 0, 5)
 	args := make([]any, 0, 8)
+	order, activityJoin, orderArgs, valid := s.adminUserOrder(rdb, c.Query("sort"), c.Query("period"))
+	if !valid || page > math.MaxInt/pageSize {
+		fail(c, http.StatusBadRequest, "invalid user list order or page")
+		return
+	}
+	switch c.Query("feature") {
+	case "", "all":
+	case "pay_disabled":
+		conds = append(conds, "u.pay_enabled = 0")
+	case "model_discount":
+		// Writes use normalizeModelDiscountsJSON and store empty maps as {}.
+		conds = append(conds, "TRIM(COALESCE(u.model_discounts, '')) NOT IN ('', '{}', 'null')")
+	default:
+		fail(c, http.StatusBadRequest, "invalid user feature filter")
+		return
+	}
 	switch strings.ToLower(strings.TrimSpace(c.Query("scope"))) {
 	case "users":
 		conds = append(conds, "(u.role = 'user' OR u.role = '' OR u.role IS NULL)")
@@ -1925,7 +1972,7 @@ func (s *Server) adminListUsers(c *gin.Context) {
 	}
 
 	rows := make([]adminUserRow, 0, pageSize)
-	pageArgs := append(append([]any{}, args...), pageSize, (page-1)*pageSize)
+	pageArgs := append(append(orderArgs, args...), pageSize, (page-1)*pageSize)
 	if err := rdb.Raw(`
 		SELECT u.id, COALESCE(u.uid, '') AS uid, u.email, u.display_name, u.status, u.role, u.admin_remark,
 		       u.mobile, u.wechat_id, u.wechat_name, u.pay_enabled, u.model_discounts,
@@ -1936,13 +1983,15 @@ func (s *Server) adminListUsers(c *gin.Context) {
 		       COALESCE(o.group_name, 'default') AS "group",
 		       COALESCE(o.inviter_org_id, 0) AS inviter_org_id,
 		       (SELECT COUNT(*) FROM organizations oi WHERE oi.inviter_org_id = o.id) AS invited`+
-		baseJoin+where+` ORDER BY u.id DESC LIMIT ? OFFSET ?`, pageArgs...).Scan(&rows).Error; err != nil {
+		baseJoin+activityJoin+where+" ORDER BY "+order+" LIMIT ? OFFSET ?", pageArgs...).Scan(&rows).Error; err != nil {
 		s.Log().Error("adminListUsers scan failed", "err", err)
 		fail(c, http.StatusInternalServerError, "query users failed")
 		return
 	}
-	s.hydrateAdminUserRows(ctx, rows)
-
+	if err := s.hydrateAdminUserRows(ctx, rows); err != nil {
+		fail(c, http.StatusInternalServerError, "query user statistics failed")
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"total": total, "page": page, "page_size": pageSize, "items": rows})
 }
 
@@ -1977,175 +2026,6 @@ func (s *Server) adminGetUser(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"user":       row,
 		"audit_logs": auditLogs,
-	})
-}
-
-// adminGetUserWalletDetails：GET /api/admin/users/:id/wallet-details?start_date=&end_date=
-// 方案一：单一高并发消费账本 + 流水口径隔离（账户钱包 / 赠额与活动 / 独立佣金账本）。
-func (s *Server) adminGetUserWalletDetails(c *gin.Context) {
-	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
-	if err != nil || id == 0 {
-		fail(c, http.StatusBadRequest, "invalid user id")
-		return
-	}
-	ctx := c.Request.Context()
-	row, err := s.queryAdminUserRowByID(ctx, id)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		fail(c, http.StatusNotFound, "user not found")
-		return
-	}
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "query user failed")
-		return
-	}
-
-	startUTC, hasStart, endUTC, hasEnd := s.parseFinanceTimeRange(c)
-	rdb := s.readOnly().WithContext(ctx)
-
-	type journalRow struct {
-		ID        uint64          `gorm:"column:id"`
-		Kind      string          `gorm:"column:kind"`
-		Delta     decimal.Decimal `gorm:"column:delta"`
-		RefType   string          `gorm:"column:ref_type"`
-		RefID     string          `gorm:"column:ref_id"`
-		Reason    string          `gorm:"column:reason"`
-		CreatedAt time.Time       `gorm:"column:created_at"`
-	}
-
-	queryEntries := func(accType string, whereExtra string, extraArgs ...any) []journalRow {
-		if row.OrgID == 0 {
-			return []journalRow{}
-		}
-		conds := []string{"a.org_id = ?", "a.type = ?"}
-		args := []any{row.OrgID, accType}
-		if whereExtra != "" {
-			conds = append(conds, whereExtra)
-			args = append(args, extraArgs...)
-		}
-		if hasStart {
-			conds = append(conds, "j.created_at >= ?")
-			args = append(args, startUTC)
-		}
-		if hasEnd {
-			conds = append(conds, "j.created_at < ?")
-			args = append(args, endUTC)
-		}
-		out := make([]journalRow, 0)
-		_ = rdb.Table("ledger_journal j").
-			Joins("JOIN ledger_accounts a ON a.id = j.account_id").
-			Select("j.id, j.kind, j.delta, j.ref_type, j.ref_id, j.reason, j.created_at").
-			Where(strings.Join(conds, " AND "), args...).
-			Order("j.id DESC").
-			Limit(200).
-			Scan(&out).Error
-		return out
-	}
-
-	toItems := func(rows []journalRow) []gin.H {
-		items := make([]gin.H, 0, len(rows))
-		for _, jr := range rows {
-			amt, _ := jr.Delta.Float64()
-			items = append(items, gin.H{
-				"id":            jr.ID,
-				"order_no":      jr.RefID,
-				"recharge_type": mapLedgerKindToRechargeType(jr.Kind, jr.RefType, jr.Delta),
-				"amount":        amt,
-				"created_at":    jr.CreatedAt.UTC().Format(time.RFC3339),
-				"remark":        jr.Reason,
-				"ref_type":      jr.RefType,
-			})
-		}
-		return items
-	}
-
-	sysRows := queryEntries(
-		ledger.AccountUserCredit,
-		"j.kind IN ('credit', 'grant', 'debit') AND COALESCE(j.ref_type, '') NOT IN ('video', 'task', 'rebalance', 'admin_gift', 'topup_bonus', 'welcome_grant', 'invite_grant', 'redemption', 'redemption_refund')",
-	)
-	giftRows := queryEntries(
-		ledger.AccountUserCredit,
-		"COALESCE(j.ref_type, '') IN ?",
-		giftLedgerRefTypes,
-	)
-	commRows := queryEntries(ledger.AccountUserCommission, "")
-
-	periodSpend := decimal.Zero
-	if row.OrgID > 0 {
-		q := rdb.Table("logs").Select("COALESCE(SUM(cost_usd), 0)").Where("org_id = ?", row.OrgID)
-		if hasStart {
-			q = q.Where("created_at >= ?", startUTC)
-		}
-		if hasEnd {
-			q = q.Where("created_at < ?", endUTC)
-		}
-		_ = q.Scan(&periodSpend).Error
-	}
-
-	periodRecharge := decimal.Zero
-	for _, sr := range sysRows {
-		if sr.RefType == "ark_video_consume" || sr.RefType == "ark_video_refund" {
-			continue
-		}
-		periodRecharge = periodRecharge.Add(sr.Delta)
-	}
-	periodGift := decimal.Zero
-	periodRedemption := decimal.Zero
-	periodAdminGift := decimal.Zero
-	for _, gr := range giftRows {
-		periodGift = periodGift.Add(gr.Delta)
-		if gr.RefType == "redemption" || gr.RefType == "redemption_refund" {
-			periodRedemption = periodRedemption.Add(gr.Delta)
-		} else {
-			periodAdminGift = periodAdminGift.Add(gr.Delta)
-		}
-	}
-	commEarned := decimal.Zero
-	commClawback := decimal.Zero
-	commTransfer := decimal.Zero
-	for _, cr := range commRows {
-		if cr.Delta.IsPositive() {
-			commEarned = commEarned.Add(cr.Delta)
-		} else if cr.Delta.IsNegative() {
-			if strings.Contains(strings.ToLower(cr.RefType), "transfer") {
-				commTransfer = commTransfer.Add(cr.Delta.Abs())
-			} else {
-				commClawback = commClawback.Add(cr.Delta.Abs())
-			}
-		}
-	}
-
-	balF, _ := row.Balance.Float64()
-	commBalF, _ := row.CommissionBalance.Float64()
-	totSpendF, _ := row.Spend.Float64()
-	perSpendF, _ := periodSpend.Float64()
-	perRechF, _ := periodRecharge.Float64()
-	perGiftF, _ := periodGift.Float64()
-	totGiftF, _ := row.GiftReceived.Float64()
-	perRedF, _ := periodRedemption.Float64()
-	perAdmGiftF, _ := periodAdminGift.Float64()
-	commEarnedF, _ := commEarned.Float64()
-	commClawF, _ := commClawback.Float64()
-	commTransF, _ := commTransfer.Float64()
-
-	c.JSON(http.StatusOK, gin.H{
-		"user": row,
-		"summary": gin.H{
-			"balance":                  balF,
-			"commission_balance":       commBalF,
-			"total_spend":              totSpendF,
-			"period_spend":             perSpendF,
-			"period_recharge":          perRechF,
-			"period_gift":              perGiftF,
-			"total_gift":               totGiftF,
-			"period_redemption":        perRedF,
-			"period_admin_gift":        perAdmGiftF,
-			"period_commission_earned": commEarnedF,
-			"period_commission_clawback": commClawF,
-			"period_commission_transfer": commTransF,
-		},
-		"system_entries":     toItems(sysRows),
-		"gift_entries":       toItems(giftRows),
-		"commission_entries": toItems(commRows),
 	})
 }
 

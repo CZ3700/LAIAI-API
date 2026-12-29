@@ -1,5 +1,6 @@
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
+import { preferences } from '../utils/preferences';
+import { createJSONStorage, persist } from 'zustand/middleware';
 
 type ThemePreference = 'light' | 'dark' | 'system';
 export type ThemeMode = 'light' | 'dark';
@@ -36,6 +37,7 @@ export const useThemeStore = create<ThemeState>()(
     }),
     {
       name: 'laiai-theme-storage',
+      storage: createJSONStorage(() => preferences),
       onRehydrateStorage: () => (state) => {
         if (state && state.themePreference === 'system') {
           state.themeMode = getSystemTheme();

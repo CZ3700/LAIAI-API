@@ -1,0 +1,17 @@
+{
+  "status_code": "ステータスコード",
+  "latency_ms": "所要時間（ミリ秒）",
+  "preview_item": "{{total}} 件中 {{index}} 件目をプレビュー",
+  "copy_id": "{{field}}をコピー",
+  "export_tip": "絞り込み結果を最大 {{limit}} 件まで CSV で出力します。",
+  "export_columns": "出力する {{total}} 列",
+  "export_limit": "一覧は {{total}} 件です。一度に出力できるのは {{limit}} 件までです。全件を出力するには、期間を短くするか条件を追加してください。",
+  "task_missing": "タスクが見つかりません。一覧を更新してください。",
+  "task_unavailable": "タスクサービスを利用できません。しばらくしてからお試しください。",
+  "sync_failed": "タスクの状態を同期できませんでした",
+  "cancel_failed": "タスクをキャンセルできませんでした",
+  "cancel_unavailable": "現在の状態ではタスクをキャンセルできません。一覧を更新して状態を確認してください。",
+  "cancel_requested": "キャンセルをリクエストしました。状態の更新を待っています。",
+  "cancel_refunded": "タスクをキャンセルし、仮押さえした金額を返還しました。",
+  "cancelled": "キャンセル済み"
+}

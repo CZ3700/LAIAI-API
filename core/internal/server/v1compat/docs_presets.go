@@ -10,7 +10,7 @@ import (
 	"gorm.io/gorm"
 )
 
-//go:embed default_docs/zh/*.md default_docs/en/*.md default_docs/ja/*.md default_docs/ko/*.md default_docs/vi/*.md
+//go:embed default_docs/zh/*.md default_docs/en/*.md default_docs/ja/*.md default_docs/ko/*.md default_docs/vi/*.md default_docs/es/*.md default_docs/pt/*.md default_docs/th/*.md
 var defaultDocsFS embed.FS
 
 type presetArticle struct {
@@ -355,6 +355,88 @@ var presetDocs = []presetCategory{
 	},
 }
 
+// These translations are read-only. Keeping them out of presetDocs prevents
+// language selection from changing the database or the admin translation form.
+var presetDisplayTitles = map[string]map[string]string{
+	"quickstart":           {"es": "1. Primeros pasos", "pt": "1. Primeiros passos", "th": "1. เริ่มต้นใช้งาน"},
+	"auth-guide":           {"es": "Primeros pasos y autenticación", "pt": "Primeiros passos e autenticação", "th": "เริ่มต้นใช้งานและยืนยันตัวตน"},
+	"endpoints":            {"es": "Lista de endpoints", "pt": "Lista de endpoints", "th": "รายการปลายทาง API"},
+	"examples":             {"es": "2. Ejemplos de uso", "pt": "2. Exemplos de uso", "th": "2. ตัวอย่างการเรียกใช้"},
+	"chat":                 {"es": "Conversación con Chat Completions", "pt": "Conversa com Chat Completions", "th": "การสนทนาด้วย Chat Completions"},
+	"chat-anthropic":       {"es": "Mensajes de chat (Anthropic)", "pt": "Mensagens de chat (Anthropic)", "th": "ข้อความสนทนา (Anthropic)"},
+	"gpt-image":            {"es": "Generación de imágenes con GPT", "pt": "Geração de imagens com GPT", "th": "สร้างภาพด้วย GPT"},
+	"google-image":         {"es": "Generación de imágenes con Gemini", "pt": "Geração de imagens com Gemini", "th": "สร้างภาพด้วย Gemini"},
+	"volc-image":           {"es": "Generación de imágenes con Seedream", "pt": "Geração de imagens com Seedream", "th": "สร้างภาพด้วย Seedream"},
+	"volc-video":           {"es": "Generación de vídeo con Seedance", "pt": "Geração de vídeo com Seedance", "th": "สร้างวิดีโอด้วย Seedance"},
+	"kling-image":          {"es": "Generación de imágenes con Kling", "pt": "Geração de imagens com Kling", "th": "สร้างภาพด้วย Kling"},
+	"kling-video":          {"es": "Generación de vídeo con Kling", "pt": "Geração de vídeo com Kling", "th": "สร้างวิดีโอด้วย Kling"},
+	"wan-image":            {"es": "Generación de imágenes con Qwen", "pt": "Geração de imagens com Qwen", "th": "สร้างภาพด้วย Qwen"},
+	"wan-video":            {"es": "Generación de vídeo con Wan", "pt": "Geração de vídeo com Wan", "th": "สร้างวิดีโอด้วย Wan"},
+	"vidu-video":           {"es": "Generación de vídeo con Vidu", "pt": "Geração de vídeo com Vidu", "th": "สร้างวิดีโอด้วย Vidu"},
+	"minimax-video":        {"es": "Generación de vídeo con MiniMax", "pt": "Geração de vídeo com MiniMax", "th": "สร้างวิดีโอด้วย MiniMax"},
+	"openai":               {"es": "3. Compatibilidad con OpenAI", "pt": "3. Compatibilidade com a OpenAI", "th": "3. API ที่เข้ากันได้กับ OpenAI"},
+	"chat-completions":     {"es": "Chat y respuestas", "pt": "Chat e respostas", "th": "การสนทนาและการตอบกลับ"},
+	"images":               {"es": "Generación y edición de imágenes", "pt": "Geração e edição de imagens", "th": "สร้างและแก้ไขภาพ"},
+	"video":                {"es": "Generación de vídeo", "pt": "Geração de vídeo", "th": "สร้างวิดีโอ"},
+	"text-to-speech":       {"es": "Síntesis de voz (TTS)", "pt": "Síntese de voz (TTS)", "th": "แปลงข้อความเป็นเสียงพูด (TTS)"},
+	"volcengine-ark":       {"es": "4. Volcengine Ark", "pt": "4. Volcengine Ark", "th": "4. Volcengine Ark"},
+	"volcengine-api":       {"es": "API nativa de Ark", "pt": "API nativa do Ark", "th": "API ดั้งเดิมของ Ark"},
+	"volcengine-mediakit":  {"es": "Volcengine MediaKit", "pt": "Volcengine MediaKit", "th": "Volcengine MediaKit"},
+	"ali-kling":            {"es": "5. API nativas de los proveedores", "pt": "5. APIs nativas dos provedores", "th": "5. API ดั้งเดิมของผู้ให้บริการ"},
+	"ali-dashscope":        {"es": "Alibaba DashScope", "pt": "Alibaba DashScope", "th": "Alibaba DashScope"},
+	"kling-ai":             {"es": "Kling AI", "pt": "Kling AI", "th": "Kling AI"},
+	"minimax-native":       {"es": "API nativa de MiniMax", "pt": "API nativa do MiniMax", "th": "API ดั้งเดิมของ MiniMax"},
+	"vidu-native":          {"es": "API nativa de Vidu", "pt": "API nativa do Vidu", "th": "API ดั้งเดิมของ Vidu"},
+	"google-anthropic":     {"es": "6. Google y Anthropic", "pt": "6. Google e Anthropic", "th": "6. Google และ Anthropic"},
+	"google-gemini":        {"es": "Google Gemini", "pt": "Google Gemini", "th": "Google Gemini"},
+	"anthropic-claude":     {"es": "Anthropic Claude", "pt": "Anthropic Claude", "th": "Anthropic Claude"},
+	"errors":               {"es": "7. Códigos de error", "pt": "7. Códigos de erro", "th": "7. รหัสข้อผิดพลาด"},
+	"error-codes":          {"es": "Códigos de error de la puerta de enlace", "pt": "Códigos de erro do gateway", "th": "รหัสข้อผิดพลาดของเกตเวย์"},
+	"site-api":             {"es": "8. API de la plataforma", "pt": "8. API da plataforma", "th": "8. API ของแพลตฟอร์ม"},
+	"site-api-overview":    {"es": "Introducción y autenticación", "pt": "Visão geral e autenticação", "th": "ภาพรวมและการยืนยันตัวตน"},
+	"site-api-user":        {"es": "Cuenta y monedero", "pt": "Conta e carteira", "th": "บัญชีและกระเป๋าเงิน"},
+	"site-api-tokens-logs": {"es": "Tokens y registros", "pt": "Tokens e registros", "th": "โทเคนและบันทึกการใช้งาน"},
+	"site-api-models":      {"es": "Lista de modelos", "pt": "Lista de modelos", "th": "รายการโมเดล"},
+	"best-practices":       {"es": "9. Buenas prácticas", "pt": "9. Boas práticas", "th": "9. แนวทางปฏิบัติที่แนะนำ"},
+	"codex-claude-guide":   {"es": "Codex y Claude Code", "pt": "Codex e Claude Code", "th": "Codex และ Claude Code"},
+	"workbuddy-guide":      {"es": "Guía de integración de WorkBuddy", "pt": "Guia de integração do WorkBuddy", "th": "คู่มือการเชื่อมต่อ WorkBuddy"},
+}
+
+func presetDisplayTranslation(doc APIDoc, english DocTranslationInput, lang string) DocTranslationInput {
+	if doc.IsPreset != 1 {
+		return DocTranslationInput{}
+	}
+	title := presetDisplayTitles[doc.Slug][lang]
+	if title == "" {
+		return DocTranslationInput{}
+	}
+	// Only offer built-in copy for an unedited source. A customized English
+	// or Chinese field should remain the fallback for its translated field.
+	for _, cat := range presetDocs {
+		if doc.IsDir == 1 {
+			if cat.Slug == doc.Slug && doc.Title == cat.Title && (english.Title == "" || english.Title == cat.Translations["en"]) {
+				return DocTranslationInput{Title: title}
+			}
+			continue
+		}
+		for _, art := range cat.Articles {
+			if art.Slug != doc.Slug {
+				continue
+			}
+			var result DocTranslationInput
+			en := art.Translations["en"]
+			if doc.Title == art.Title && (english.Title == "" || english.Title == en.Title) {
+				result.Title = title
+			}
+			if doc.Content == art.Content && (english.Content == "" || english.Content == en.Content) {
+				result.Content = readEmbeddedDoc(lang, doc.Slug)
+			}
+			return result
+		}
+	}
+	return DocTranslationInput{}
+}
+
 func expectedPresetDocCount() int64 {
 	var n int64
 	for _, cat := range presetDocs {
@@ -369,7 +451,7 @@ var (
 	syncedPresetDBs sync.Map // *sql.DB -> struct{}
 )
 
-// ResetPresetSyncMark 清除指定 DB 的预设同步完成标记（用于 ClearAllDocs 或测试重建后允许重新导入）。
+// ResetPresetSyncMark 仅清除进程内缓存，数据库中保存的清空和编辑记录仍然有效。
 func ResetPresetSyncMark(db *gorm.DB) {
 	if db == nil {
 		return
@@ -379,7 +461,7 @@ func ResetPresetSyncMark(db *gorm.DB) {
 	}
 }
 
-// EnsurePresetDocs 幂等初始化与增量补齐/升级系统预设 API 文档（保留管理员自定义启停与默认展开设置）。
+// EnsurePresetDocs 首次读取时升级未修改的预设，只有显式恢复才重置管理员的改动。
 func EnsurePresetDocs(ctx context.Context, db *gorm.DB, forceReset bool) error {
 	if db == nil {
 		return nil
@@ -398,105 +480,69 @@ func EnsurePresetDocs(ctx context.Context, db *gorm.DB, forceReset bool) error {
 		}
 	}
 
-	var total int64
-	if err := db.WithContext(ctx).Model(&APIDoc{}).Count(&total).Error; err != nil {
-		return err
-	}
-	if total > 0 && !forceReset {
-		var presetCount int64
-		if err := db.WithContext(ctx).Model(&APIDoc{}).Where("is_preset = 1").Count(&presetCount).Error; err != nil {
+	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		state, err := lockDocPresetState(tx)
+		if err != nil || (state.Cleared && !forceReset) {
 			return err
 		}
-		// 管理员主动执行过“清空全部”时跳过自动写入（需手动“恢复默认文档”或 forceReset）。
-		if presetCount == 0 {
-			if sqlDBKey != nil {
-				syncedPresetDBs.Store(sqlDBKey, struct{}{})
-			}
-			return nil
+		var stored []APIDoc
+		if err := tx.Where("is_preset = 1").Order("id ASC").Find(&stored).Error; err != nil {
+			return err
 		}
-	}
+		if len(stored) == 0 && !forceReset {
+			var total int64
+			if err := tx.Model(&APIDoc{}).Count(&total).Error; err != nil {
+				return err
+			}
+			// Existing libraries containing only manually created documents stay that way.
+			if total > 0 {
+				return nil
+			}
+		}
 
-	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Use the original slug after a rename, so neither startup nor an
+		// explicit restore creates a second copy under a different ID.
+		byKey := make(map[presetDocKey]APIDoc, len(stored))
+		for _, row := range stored {
+			key := presetDocKey{state.originalSlug(row), row.IsDir}
+			if _, ok := byKey[key]; !ok {
+				byKey[key] = row
+			}
+		}
 		for _, cat := range presetDocs {
+			if !forceReset && state.Deleted[cat.Slug] {
+				continue
+			}
 			dirTr := make(map[string]DocTranslationInput, len(cat.Translations))
 			for lang, title := range cat.Translations {
 				dirTr[lang] = DocTranslationInput{Title: title}
 			}
-			dirTrJSON := encodeTranslations(dirTr)
-
-			dirDoc := APIDoc{
-				ParentID:         nil,
-				Title:            cat.Title,
-				Slug:             cat.Slug,
-				Content:          "",
-				IsDir:            1,
-				SortOrder:        cat.SortOrder,
-				IsActive:         1,
-				IsPreset:         1,
-				DefaultExpanded:  b2i8(cat.DefaultExpanded),
-				TranslationsJSON: dirTrJSON,
+			dir := APIDoc{
+				Title: cat.Title, Slug: cat.Slug, IsDir: 1, SortOrder: cat.SortOrder,
+				IsActive: 1, IsPreset: 1, DefaultExpanded: b2i8(cat.DefaultExpanded),
 			}
-			var found APIDoc
-			err := tx.Where("is_preset = 1 AND slug = ? AND is_dir = 1", cat.Slug).Order("id ASC").First(&found).Error
-			if err == nil {
-				dirDoc.ID = found.ID
-				updates := map[string]any{
-					"title":             cat.Title,
-					"sort_order":        cat.SortOrder,
-					"translations_json": dirTrJSON,
-				}
-				if forceReset {
-					updates["is_active"] = 1
-					updates["default_expanded"] = b2i8(cat.DefaultExpanded)
-				}
-				if uerr := tx.Model(&APIDoc{}).Where("id = ?", found.ID).Updates(updates).Error; uerr != nil {
-					return uerr
-				}
-			} else {
-				if cerr := tx.Create(&dirDoc).Error; cerr != nil {
-					return cerr
-				}
+			if err := state.syncDoc(tx, byKey, &dir, dirTr, forceReset); err != nil {
+				return err
 			}
-
-			pid := dirDoc.ID
 			for _, art := range cat.Articles {
-				artTrJSON := encodeTranslations(art.Translations)
-				artDoc := APIDoc{
-					ParentID:         &pid,
-					Title:            art.Title,
-					Slug:             art.Slug,
-					Content:          cmp.Or(art.Content, art.Title),
-					IsDir:            0,
-					SortOrder:        art.SortOrder,
-					IsActive:         1,
-					IsPreset:         1,
-					TranslationsJSON: artTrJSON,
+				if !forceReset && state.Deleted[art.Slug] {
+					continue
 				}
-				var existingArt APIDoc
-				aerr := tx.Where("is_preset = 1 AND slug = ? AND is_dir = 0", art.Slug).Order("id ASC").First(&existingArt).Error
-				if aerr == nil {
-					artDoc.ID = existingArt.ID
-					updates := map[string]any{
-						"parent_id":         pid,
-						"title":             art.Title,
-						"content":           artDoc.Content,
-						"sort_order":        art.SortOrder,
-						"translations_json": artTrJSON,
-					}
-					if forceReset {
-						updates["is_active"] = 1
-					}
-					if uerr := tx.Model(&APIDoc{}).Where("id = ?", existingArt.ID).Updates(updates).Error; uerr != nil {
-						return uerr
-					}
-				} else {
-					if cerr := tx.Create(&artDoc).Error; cerr != nil {
-						return cerr
-					}
+				doc := APIDoc{
+					ParentID: &dir.ID, Title: art.Title, Slug: art.Slug,
+					Content: cmp.Or(art.Content, art.Title), SortOrder: art.SortOrder,
+					IsActive: 1, IsPreset: 1,
+				}
+				if err := state.syncDoc(tx, byKey, &doc, art.Translations, forceReset); err != nil {
+					return err
 				}
 			}
 		}
-		return nil
+		if forceReset {
+			state = docPresetState{}
+		}
+		state.Initialized = true
+		return state.save(tx)
 	})
 	if err != nil {
 		return err
@@ -563,7 +609,8 @@ const zhEndpointsMD = `# 开放端点一览表
 | 异步视频任务状态查询 | ` + "`/v1/video/generations/{task_id}`" + ` | ` + "`GET`" + ` | OpenAI 兼容 |
 | 异步视频任务取消 | ` + "`/v1/video/generations/{task_id}`" + ` | ` + "`DELETE`" + ` | OpenAI 兼容 |
 | 文本语音合成 (Text-to-Speech) | ` + "`/v1/audio/speech`" + ` | ` + "`POST`" + ` | OpenAI 兼容 |
-| 语音转写 (STT) | ` + "`/v1/audio/transcriptions`" + ` | ` + "`POST`" + ` | OpenAI 兼容 |
+| 语音转文字 (` + "`multipart/form-data`" + `, ` + "`file`" + ` + ` + "`model`" + `) | ` + "`/v1/audio/transcriptions`" + ` | ` + "`POST`" + ` | OpenAI 兼容 |
+| 语音翻译为英文 (` + "`multipart/form-data`" + `, ` + "`file`" + ` + ` + "`model`" + `) | ` + "`/v1/audio/translations`" + ` | ` + "`POST`" + ` | OpenAI 兼容 |
 | 令牌可用额度查询 | ` + "`/v1/balance`" + ` | ` + "`GET`" + ` | 账户信息 |
 | 账户总余额查询 | ` + "`/v1/user/balance`" + ` | ` + "`GET`" + ` | 账户信息 |
 | 可用模型列表 | ` + "`/v1/models`" + ` · ` + "`/v1beta/models`" + ` | ` + "`GET`" + ` | 账户信息 |

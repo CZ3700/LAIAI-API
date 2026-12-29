@@ -1,0 +1,66 @@
+const zh = {
+  title: '请求示例', protocol: '接口协议', client: '示例语言', endpoint: '复制接口地址',
+  scene: '清晨的山谷，薄雾缓缓散开。', poll: '用返回的 id 查询进度',
+  voice: '将 <VOICE_ID> 替换为该模型支持的音色 ID。',
+  transcription: '将待转写的音频文件放在当前目录，文件名为 audio.mp3。',
+  discovery: '先在返回列表中确认当前密钥能否调用此型号，再按文档选择请求格式。',
+};
+export const apiCopy: Record<string, typeof zh> = {
+  zh,
+  'zh-TW': {
+    title: '請求範例', protocol: '介面協定', client: '範例語言', endpoint: '複製介面網址',
+    scene: '清晨的山谷，薄霧緩緩散開。', poll: '用回傳的 id 查詢進度',
+    voice: '將 <VOICE_ID> 換成此模型支援的音色 ID。',
+    transcription: '將要轉寫的音訊檔案放在目前目錄，檔名為 audio.mp3。',
+    discovery: '先在回傳的清單中確認目前的金鑰能否呼叫此型號，再依文件選擇請求格式。',
+  },
+  en: {
+    title: 'Example request', protocol: 'API protocol', client: 'Example language', endpoint: 'Copy endpoint URL',
+    scene: 'Morning mist slowly lifts from a mountain valley.', poll: 'Check progress with the returned id',
+    voice: 'Replace <VOICE_ID> with a voice ID supported by this model.',
+    transcription: 'Save your recording as audio.mp3 in the current directory.',
+    discovery: 'Check that the model is listed for your key, then see the docs for the request format.',
+  },
+  es: {
+    title: 'Ejemplo de solicitud', protocol: 'Protocolo de API', client: 'Lenguaje del ejemplo', endpoint: 'Copiar URL del endpoint',
+    scene: 'La niebla de la mañana se disipa lentamente en un valle.', poll: 'Consulta el progreso con el id recibido',
+    voice: 'Sustituye <VOICE_ID> por un ID de voz compatible con el modelo.',
+    transcription: 'Guarda tu grabación como audio.mp3 en la carpeta actual.',
+    discovery: 'Comprueba que el modelo figure en la lista de tu clave y consulta el formato de solicitud en la documentación.',
+  },
+  pt: {
+    title: 'Exemplo de solicitação', protocol: 'Protocolo da API', client: 'Linguagem do exemplo', endpoint: 'Copiar URL do endpoint',
+    scene: 'A névoa da manhã se dissipa lentamente em um vale.', poll: 'Consulte o andamento com o id recebido',
+    voice: 'Substitua <VOICE_ID> por um ID de voz compatível com este modelo.',
+    transcription: 'Salve sua gravação como audio.mp3 na pasta atual.',
+    discovery: 'Confira se o modelo aparece na lista da sua chave e consulte o formato da solicitação na documentação.',
+  },
+  ja: {
+    title: 'リクエスト例', protocol: 'API プロトコル', client: 'サンプル言語', endpoint: 'エンドポイント URL をコピー',
+    scene: '早朝の山あいで、霧がゆっくりと晴れていく。', poll: '返された id で進捗を確認',
+    voice: '<VOICE_ID> をモデルが対応する音声 ID に置き換えてください。',
+    transcription: '文字起こしする音声を現在のフォルダーに audio.mp3 という名前で保存してください。',
+    discovery: 'このキーで使えるモデル一覧に対象の ID があるか確認し、ドキュメントでリクエスト形式をご確認ください。',
+  },
+  ko: {
+    title: '요청 예시', protocol: 'API 프로토콜', client: '예시 언어', endpoint: '엔드포인트 URL 복사',
+    scene: '이른 아침 산골짜기에서 안개가 서서히 걷힙니다.', poll: '반환된 id로 진행 상황 확인',
+    voice: '<VOICE_ID>를 이 모델이 지원하는 음성 ID로 바꾸세요.',
+    transcription: '변환할 녹음을 현재 폴더에 audio.mp3로 저장하세요.',
+    discovery: '이 키로 사용할 수 있는 모델 목록에서 해당 ID를 확인한 뒤 문서에서 요청 형식을 확인하세요.',
+  },
+  th: {
+    title: 'ตัวอย่างคำขอ', protocol: 'โปรโตคอล API', client: 'ภาษาของตัวอย่าง', endpoint: 'คัดลอก URL ของปลายทาง',
+    scene: 'หมอกยามเช้าค่อย ๆ จางหายจากหุบเขา', poll: 'ใช้ id ที่ได้รับเพื่อตรวจสอบความคืบหน้า',
+    voice: 'แทนที่ <VOICE_ID> ด้วย ID เสียงที่โมเดลนี้รองรับ',
+    transcription: 'บันทึกไฟล์เสียงที่จะถอดเสียงเป็น audio.mp3 ในโฟลเดอร์ปัจจุบัน',
+    discovery: 'ตรวจสอบว่าคีย์นี้มีสิทธิ์ใช้โมเดลนี้ในรายการที่ได้รับ แล้วดูรูปแบบคำขอในเอกสาร',
+  },
+  vi: {
+    title: 'Yêu cầu mẫu', protocol: 'Giao thức API', client: 'Ngôn ngữ mẫu', endpoint: 'Sao chép URL điểm cuối',
+    scene: 'Sương sớm dần tan trong thung lũng.', poll: 'Kiểm tra tiến độ bằng id trả về',
+    voice: 'Thay <VOICE_ID> bằng ID giọng nói mà mô hình này hỗ trợ.',
+    transcription: 'Lưu bản ghi âm cần chép lời dưới tên audio.mp3 trong thư mục hiện tại.',
+    discovery: 'Kiểm tra xem mô hình có trong danh sách mà khóa của bạn được phép dùng, sau đó xem định dạng yêu cầu trong tài liệu.',
+  },
+};

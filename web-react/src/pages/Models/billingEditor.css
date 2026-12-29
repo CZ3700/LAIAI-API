@@ -1,0 +1,178 @@
+.billing-editor .billing-rule-block,
+.billing-editor .ant-form-item-control,
+.billing-rules-list .ant-card-body,
+.billing-rate-display {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.billing-editor .billing-rule-block {
+  border-radius: 9px !important;
+  margin-bottom: 16px !important;
+}
+.billing-editor .billing-unit {
+  font-variant-numeric: tabular-nums;
+  color: var(--ui-accent);
+  background: var(--ui-tint);
+  border: 0;
+}
+.billing-editor .billing-choice {
+  min-width: 0;
+  color: var(--ui-ink);
+  background: var(--ui-hover) !important;
+  border-color: var(--ui-line) !important;
+}
+.billing-choice[aria-checked="true"] {
+  color: var(--ui-accent);
+  background: var(--ui-tint) !important;
+  border-color: var(--ui-accent) !important;
+}
+.billing-choice:focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 2px;
+}
+.billing-editor .billing-choice > div:first-child > .ant-typography {
+  white-space: normal !important;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.billing-editor .billing-choice[aria-disabled="true"] {
+  pointer-events: none;
+  cursor: default !important;
+}
+.billing-rules-list .ant-table-cell {
+  overflow-wrap: anywhere;
+}
+.billing-rate-display {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.billing-editor .billing-rule-block .ant-form-item-label > label {
+  height: auto;
+  min-height: 22px;
+  line-height: 1.45;
+  white-space: normal;
+}
+.billing-editor .ant-col,
+.billing-editor .ant-form-item,
+.billing-editor .ant-input-number-wrapper,
+.billing-editor .ant-input-number-group-wrapper {
+  min-width: 0;
+  max-width: 100%;
+}
+.billing-editor .billing-rule-block .ant-input-number-input {
+  font-variant-numeric: tabular-nums;
+}
+.billing-scope {
+  display: block;
+  border-inline-start: 3px solid var(--ui-accent);
+  background: var(--ui-tint);
+  padding: 10px 12px;
+  margin-block: 12px;
+  color: var(--ui-ink);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.billing-chart { background: var(--ui-panel); border-color: var(--ui-line); }
+.billing-chart-tooltip { max-height: 224px; overflow-y: auto; }
+.billing-chart .recharts-surface { overflow: visible; }
+
+@media (max-width: 767px) {
+  .billing-rules-list > .ant-card-body { padding-inline: 12px; }
+  .billing-rules-list .billing-filters { gap: 12px !important; }
+  .billing-rules-list .billing-filters > * { min-width: 0; max-width: 100%; }
+  .billing-rules-list .billing-filters > .ant-input-search { flex: 1 1 175px; }
+  .billing-editor .billing-rule-block { padding: 12px !important; }
+  .billing-editor .billing-rule-block .ant-row { row-gap: 8px; }
+  .billing-editor .billing-rule-block .ant-input-number-group-addon,
+  .billing-editor .billing-rule-block .ant-input-number-addon {
+    padding-inline: 5px;
+    font-size: 11px;
+  }
+  .billing-editor .billing-rule-block .ant-input-number-input { padding-inline: 7px; }
+  .billing-editor .billing-rule-block .ant-input-number-handler-wrap { display: none; }
+  .billing-editor .billing-rule-block .ant-input-number,
+  .billing-editor .billing-rule-block .ant-input,
+  .billing-editor .billing-rule-block .ant-picker { min-height: 36px; }
+  .billing-editor .billing-choices {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 6px !important;
+  }
+  .billing-editor .billing-choice { padding: 8px !important; }
+  .billing-editor .billing-choice > div { min-width: 0; }
+  .billing-editor .billing-choice > div:nth-child(2) { padding-inline-start: 0 !important; }
+  .billing-editor .billing-price-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    padding-block: 6px;
+    border-bottom: 1px solid var(--ui-line);
+  }
+  .billing-editor .billing-price-row > .ant-col { max-width: 100%; }
+  .billing-editor .billing-price-row > .ant-col:first-child { grid-column: 1 / -1; }
+  .billing-editor .billing-headings { display: none; }
+  .billing-editor .billing-tier {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: end;
+    margin-inline: 0 !important;
+    padding: 10px 0 !important;
+    border-block-start: 1px solid var(--ui-line);
+  }
+  .billing-editor .billing-tier > div:not(.ant-col) { display: none !important; }
+  .billing-editor .billing-tier > .ant-col {
+    width: 100%;
+    max-width: 100%;
+    align-self: end;
+    min-width: 0;
+    padding-inline: 4px !important;
+  }
+  .billing-editor .billing-tier > .ant-col:has(.ant-space-compact) { grid-column: 1 / -1; }
+  .billing-editor .billing-tier > [data-label]::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 4px;
+    color: var(--ui-muted);
+    font-size: 12px;
+    line-height: 1.4;
+  }
+  .billing-editor .billing-tier > .ant-col:has(.ant-switch) {
+    align-self: end;
+    min-height: 36px;
+  }
+  .billing-editor .billing-time-actions { flex-wrap: wrap; }
+  .billing-editor .billing-rule-block .ant-radio-group,
+  .billing-editor .billing-rule-block .ant-segmented-group,
+  .billing-rules-list .ant-radio-group {
+    display: flex;
+    flex-wrap: wrap;
+    max-width: 100%;
+    row-gap: 4px;
+  }
+  .billing-editor .billing-rule-block .ant-radio-button-wrapper,
+  .billing-rules-list .ant-radio-button-wrapper {
+    height: auto;
+    min-height: 36px;
+    padding: 7px 9px;
+    font-size: 12px;
+    line-height: 1.4;
+    text-align: center;
+    white-space: normal;
+  }
+  .billing-editor .billing-rule-block .ant-segmented-item-label {
+    white-space: normal;
+    line-height: 1.4;
+    padding: 7px;
+  }
+  .billing-editor .ant-btn:not(.ant-btn-icon-only) {
+    height: auto;
+    min-height: 34px;
+    white-space: normal;
+    max-width: 100%;
+  }
+}
+@media (max-width: 350px) {
+  .billing-editor .billing-choices,
+  .billing-editor .billing-tier { grid-template-columns: minmax(0, 1fr) !important; }
+}

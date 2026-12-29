@@ -69,8 +69,8 @@ const UserAvatarMenu: React.FC<UserAvatarMenuProps> = ({ isUserEnd = true, agree
   const showAgreement = (type: 'tos' | 'privacy') => {
     const isZh = Boolean(i18n.language && i18n.language.toLowerCase().startsWith('zh'));
     const fallbackPath = type === 'tos'
-      ? (isZh ? '/legal/terms' : '/legal/terms?lang=en')
-      : (isZh ? '/legal/privacy' : '/legal/privacy?lang=en');
+      ? (isZh ? '/legal/terms.html' : '/legal/terms_en.html')
+      : (isZh ? '/legal/privacy.html' : '/legal/privacy_en.html');
 
     if (!agreement) {
       window.open(fallbackPath, '_blank');
@@ -110,27 +110,26 @@ const UserAvatarMenu: React.FC<UserAvatarMenuProps> = ({ isUserEnd = true, agree
   };
 
   const userInitial = user?.nickname?.charAt(0)?.toUpperCase() || user?.username?.charAt(0)?.toUpperCase() || '?';
-  const displayName = user?.nickname || user?.username || 'User';
+  const displayName = user?.nickname || user?.username || t('dashboard.recent_activity_user');
 
-  // Theme-aware colors
   const tc = {
-    text: isLight ? '#1f2937' : '#e5e5e5',
-    textSub: isLight ? '#6b7280' : 'rgba(255,255,255,0.45)',
-    textMuted: isLight ? '#9ca3af' : 'rgba(255,255,255,0.2)',
-    btnBg: isLight ? 'rgba(0,0,0,0.03)' : 'rgba(255,255,255,0.04)',
-    btnBorder: isLight ? '#e5e7eb' : 'rgba(255,255,255,0.1)',
-    btnText: isLight ? '#374151' : '#e5e5e5',
-    btnHoverBg: isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.1)',
-    btnHoverBorder: isLight ? '#d1d5db' : 'rgba(255,255,255,0.2)',
-    btnHoverText: isLight ? '#111827' : '#fff',
+    text: 'var(--ui-ink)',
+    textSub: 'var(--ui-muted)',
+    textMuted: 'var(--ui-muted)',
+    btnBg: 'var(--ui-canvas)',
+    btnBorder: 'var(--ui-line)',
+    btnText: 'var(--ui-ink)',
+    btnHoverBg: 'var(--ui-hover)',
+    btnHoverBorder: 'var(--ui-border)',
+    btnHoverText: 'var(--ui-accent)',
     avatarHoverBg,
-    levelBg: isLight ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.08)',
-    levelBorder: isLight ? 'rgba(0,0,0,0.1)' : 'rgba(255,255,255,0.2)',
-    levelText: isLight ? '#4b5563' : '#e5e5e5',
+    levelBg: 'var(--ui-hover)',
+    levelBorder: 'var(--ui-border)',
+    levelText: 'var(--ui-ink)',
   };
 
   const profileContent = (
-    <div style={{ width: 300, padding: '12px 8px', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+    <div style={{ width: 'min(340px, calc(100vw - 28px))', padding: '12px 8px', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
       <div style={{ marginTop: 8, marginBottom: 20, display: 'flex', alignItems: 'center', gap: 16, width: '100%', padding: '0 8px' }}>
         <Avatar 
           size={56} 
@@ -208,7 +207,7 @@ const UserAvatarMenu: React.FC<UserAvatarMenuProps> = ({ isUserEnd = true, agree
         </Button>
       </div>
 
-      <div style={{ marginTop: 24, display: 'flex', justifyContent: 'center', gap: 24, width: '100%' }}>
+      <div style={{ marginTop: 24, display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: '2px 10px', width: '100%' }}>
         <Button type="link" onClick={() => showAgreement('privacy')} style={{ color: tc.textSub, fontSize: 12, padding: 0 }}>{t('common.privacy_policy', '隐私政策')}</Button>
         <span style={{ color: tc.textMuted }}>•</span>
         <Button type="link" onClick={() => showAgreement('tos')} style={{ color: tc.textSub, fontSize: 12, padding: 0 }}>{t('common.terms_of_service', '服务条款')}</Button>

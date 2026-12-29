@@ -1,4 +1,6 @@
 import React, { useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 import { Link } from 'react-router-dom';
 import {
   Button,
@@ -47,7 +49,10 @@ import dayjs from 'dayjs';
 import ErrorBoundary from '../../../components/ErrorBoundary';
 import type { ChannelCategory, ChannelConfig } from '../../../types';
 import { formatApiDateTime } from '../../../utils/timedisplay';
+import { localizeClassificationName } from '../../../utils/language';
 import { channelEditPath } from '../channelPaths';
+import { matchesProviderName } from '../channelLabels';
+import { ChannelOptions } from './ChannelOptions';
 
 const { Text } = Typography;
 const { useBreakpoint } = Grid;
@@ -129,13 +134,13 @@ interface ChartPointItem {
 }
 
 const SYSTEM_DESCRIPTIONS: Record<string, string> = {
-  newapi: '支持拉取上游 /api/pricing 公开分组或通过「系统访问令牌 + 上游用户ID」拉取 /api/user/self/groups 账号私有专属分组倍率、跨币种汇率换算、叠加增量与定时自动同步',
-  Tkeapi: 'TokensByte (Tkeapi) 标准上游系统接入，支持多模型渠道分组高可用调度与额度管控',
-  官方: '官方原生 API 端点直连，提供稳定标准协议鉴权与多维度配额保护',
-  兼容: 'OpenAI 兼容格式通用上游端点接入，灵活适配第三方聚合与自建推理服务',
-  火山引擎: '火山方舟 / 豆包 / 即梦视频等字节跳动云原生大模型与多媒体任务端点',
-  阿里云: '阿里云百炼 (DashScope) 大模型与通义万相多模态服务接入端点',
-  __unclassified__: '尚未指定具体上游系统分类的渠道预设配置',
+  newapi: 'ui_channels.newapi_hint',
+  Tkeapi: 'ui_channels.tke_hint',
+  官方: 'ui_channels.official_hint',
+  兼容: 'ui_channels.compatible_hint',
+  火山引擎: 'ui_channels.volc_hint',
+  阿里云: 'ui_channels.aliyun_hint',
+  __unclassified__: 'ui_channels.uncategorized_hint',
 };
 
 function resolveCategoryIds(record: { category_ids?: number[]; category_id?: number | null }): number[] {
@@ -155,6 +160,7 @@ function formatNum(n?: number): string {
 }
 
 function buildChannelChartPoints(
+  t: TFunction,
   cfg: ChannelConfig,
   rawLogs: ChannelConfigSyncLog[],
   daysRange: ChartDaysRange,
@@ -173,7 +179,7 @@ function buildChannelChartPoints(
   const chronological = [...successLogs].reverse();
 
   const currentRate = Number((cfg.rate ?? 1).toFixed(4));
-  const defaultGroup = (cfg.upstream_group || '').trim() || '默认';
+  const defaultGroup = (cfg.upstream_group || '').trim() || t('settings.default_label');
   const defaultUpCurr = (cfg.upstream_currency || '').trim();
   const defaultStCurr = (cfg.site_currency || '').trim();
   const defaultCurrRate = Number(cfg.upstream_currency_rate) > 0 ? Number(cfg.upstream_currency_rate) : 7.2;
@@ -272,7 +278,7 @@ function buildChannelChartPoints(
     points.push({
       dateKey,
       timeLabel,
-      fullTime: isToday ? `${dateKey}（今日）` : dateKey,
+      fullTime: isToday ? t('ui_channels.today', { date: dateKey }) : dateKey,
       applied_rate: runningApplied,
       upstream_ratio: runningUpstream,
       previous_rate: dayStartRate,
@@ -322,6 +328,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
   onSwitchSystem,
   onBackToList,
 }) => {
+  const { t, i18n } = useTranslation();
   const screens = useBreakpoint();
   const [searchKeyword, setSearchKeyword] = useState('');
   const [statusFilter, setStatusFilter] = useState<RowStatusFilter>('all');
@@ -333,9 +340,11 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
   const [batchSyncing, setBatchSyncing] = useState(false);
   const [batchVolcRefreshing, setBatchVolcRefreshing] = useState(false);
 
-  const systemLabel = systemKey === '__unclassified__' ? '未分类系统' : systemKey;
+  const systemLabel = systemKey === '__unclassified__'
+    ? t('ui_channels.uncategorized_system')
+    : systemOptions?.find(item => item.key === systemKey)?.label || systemKey;
   const systemDesc =
-    SYSTEM_DESCRIPTIONS[systemKey] || `绑定「${systemLabel}」的上游渠道配置详情与分组倍率变动监控`;
+    SYSTEM_DESCRIPTIONS[systemKey] ? t(SYSTEM_DESCRIPTIONS[systemKey]) : t('ui_channels.system_hint', { system: systemLabel });
 
   const resolveCategoryName = (id: number) => categories.find(c => c.id === id)?.name || '';
 
@@ -477,7 +486,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
         const matchName = (cfg.name || '').toLowerCase().includes(kw);
         const matchYid = (cfg.yid || '').toLowerCase().includes(kw);
         const matchGroup = (cfg.upstream_group || '').toLowerCase().includes(kw);
-        const matchProvider = (cfg.provider_type || '').toLowerCase().includes(kw);
+        const matchProvider = matchesProviderName(cfg.provider_type, kw, i18n.language, t);
         const matchUrl = (cfg.base_url || '').toLowerCase().includes(kw);
         const matchRemark = (cfg.remark || '').toLowerCase().includes(kw);
         if (!matchName && !matchYid && !matchGroup && !matchProvider && !matchUrl && !matchRemark) {
@@ -521,7 +530,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
     }
 
     return sorted;
-  }, [configs, searchKeyword, statusFilter, groupFilter, sortMode, syncLogsMap]);
+  }, [configs, searchKeyword, statusFilter, groupFilter, sortMode, syncLogsMap, i18n.language, t]);
 
   const syncableNewapiConfigs = useMemo(
     () =>
@@ -598,7 +607,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
         >
           <Space size={10} wrap style={{ alignItems: 'center' }}>
             <Button icon={<ArrowLeftOutlined />} onClick={onBackToList}>
-              返回列表
+              {t('tokens.back_to_list')}
             </Button>
             <Tag
               style={{
@@ -613,7 +622,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
               }}
             >
               <ApiOutlined style={{ marginRight: 6, color: axisColor }} />
-              上游系统监控：{systemLabel}
+              {t('ui_channels.upstream_monitor', { system: systemLabel })}
             </Tag>
             <Text type="secondary" style={{ fontSize: 13 }}>
               {systemDesc}
@@ -625,7 +634,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
               icon={<ReloadOutlined spin={anyLoadingLogs} />}
               onClick={() => onRefreshSystemLogs(configs)}
             >
-              刷新全部记录
+              {t('ui_channels.refresh_all')}
             </Button>
             {syncableVolcConfigs.length > 0 && onRefreshVolcBalance && (
               <Button
@@ -634,7 +643,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                 loading={batchVolcRefreshing}
                 onClick={handleBatchRefreshVolcBalances}
               >
-                一键刷新账户余额 ({syncableVolcConfigs.length})
+                {t('ui_channels.refresh_balances')} ({syncableVolcConfigs.length})
               </Button>
             )}
             {syncableNewapiConfigs.length > 0 && (
@@ -644,7 +653,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                 loading={batchSyncing}
                 onClick={handleBatchSyncAll}
               >
-                一键同步全部分组倍率 ({syncableNewapiConfigs.length})
+                {t('ui_channels.sync_all')} ({syncableNewapiConfigs.length})
               </Button>
             )}
           </Space>
@@ -662,12 +671,13 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
             }}
           >
             <Text type="secondary" style={{ fontSize: 12, marginRight: 6 }}>
-              切换上游系统：
+              {t('ui_channels.switch_system')}
             </Text>
             {systemOptions.map(item => {
               const selected = item.key === systemKey;
               return (
-                <div
+                <button
+                  type="button" className="channel-filter" aria-pressed={selected}
                   key={item.key}
                   onClick={() => {
                     setGroupFilter('all');
@@ -694,7 +704,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                 >
                   <span>{item.label}</span>
                   <span style={{ opacity: 0.65, fontSize: 11 }}>{item.count}</span>
-                </div>
+                </button>
               );
             })}
           </div>
@@ -705,7 +715,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(215px, 1fr))',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(min(215px, 100%), 1fr))',
           gap: 10,
         }}
       >
@@ -717,15 +727,15 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
             padding: '10px 14px',
           }}
         >
-          <Text type="secondary" style={{ fontSize: 12 }}>绑定该系统的上游渠道</Text>
+          <Text type="secondary" style={{ fontSize: 12 }}>{t('ui_channels.upstream_bindings')}</Text>
           <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginTop: 4 }}>
             <span style={{ fontSize: 20, fontWeight: 700, color: textPrimary }}>
-              {summary.total} <span style={{ fontSize: 12, fontWeight: 400, color: axisColor }}>个预设</span>
+              {summary.total} <span style={{ fontSize: 12, fontWeight: 400, color: axisColor }}>{summary.total === 1 ? t('ui_channels.preset_unit') : t('ui_channels.presets')}</span>
             </span>
             <Space size={4}>
-              <Tag style={{ margin: 0, fontSize: 11, padding: '0 5px' }}>激活 {summary.active}</Tag>
+              <Tag style={{ margin: 0, fontSize: 11, padding: '0 5px' }}>{t('common.enabled')} {summary.active}</Tag>
               {summary.disabled > 0 && (
-                <Tag style={{ margin: 0, fontSize: 11, padding: '0 5px', color: axisColor }}>禁用 {summary.disabled}</Tag>
+                <Tag style={{ margin: 0, fontSize: 11, padding: '0 5px', color: axisColor }}>{t('common.disabled')} {summary.disabled}</Tag>
               )}
             </Space>
           </div>
@@ -739,14 +749,14 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
             padding: '10px 14px',
           }}
         >
-          <Text type="secondary" style={{ fontSize: 12 }}>关联下游模型渠道分组</Text>
+          <Text type="secondary" style={{ fontSize: 12 }}>{t('ui_channels.downstream_groups')}</Text>
           <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginTop: 4 }}>
             <span style={{ fontSize: 20, fontWeight: 700, color: textPrimary }}>
-              {summary.uniqueBoundGroups} <span style={{ fontSize: 12, fontWeight: 400, color: axisColor }}>个模型组</span>
+              {summary.uniqueBoundGroups} <span style={{ fontSize: 12, fontWeight: 400, color: axisColor }}>{t('ui_channels.model_groups')}</span>
             </span>
             <Space size={4}>
               <Tag style={{ margin: 0, fontSize: 11, padding: '0 5px' }}>HA {summary.haGroupBindings}</Tag>
-              <Tag style={{ margin: 0, fontSize: 11, padding: '0 5px' }}>预设直连 {summary.directBindings}</Tag>
+              <Tag style={{ margin: 0, fontSize: 11, padding: '0 5px' }}>{t('ui_channels.direct')} {summary.directBindings}</Tag>
             </Space>
           </div>
         </div>
@@ -759,7 +769,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
             padding: '10px 14px',
           }}
         >
-          <Text type="secondary" style={{ fontSize: 12 }}>当前生效渠道倍率与绑定分组</Text>
+          <Text type="secondary" style={{ fontSize: 12 }}>{t('ui_channels.rates_groups')}</Text>
           <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginTop: 4 }}>
             <span style={{ fontSize: 19, fontWeight: 700, color: textPrimary }}>
               {summary.total === 0
@@ -770,8 +780,8 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
             </span>
             <Tag style={{ margin: 0, fontSize: 11, padding: '0 6px' }}>
               {summary.uniqueUpstreamGroups.length > 0
-                ? `覆盖 ${summary.uniqueUpstreamGroups.length} 个上游分组`
-                : '标准固定倍率'}
+                ? t('ui_channels.upstream_count', { total: summary.uniqueUpstreamGroups.length })
+                : t('ui_channels.fixed_rate')}
             </Tag>
           </div>
         </div>
@@ -785,7 +795,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
               padding: '10px 14px',
             }}
           >
-            <Text type="secondary" style={{ fontSize: 12 }}>火山引擎上游账户余额</Text>
+            <Text type="secondary" style={{ fontSize: 12 }}>{t('ui_channels.volc_account')}</Text>
             <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginTop: 4 }}>
               <span
                 style={{
@@ -798,19 +808,19 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
               >
                 {summary.hasAnyVolcBalance
                   ? `¥${summary.volcTotalBalance.toFixed(2)}`
-                  : (summary.volcConfiguredCount > 0 ? '查询中 / 待刷新' : '未配置 AK/SK')}
+                  : (summary.volcConfiguredCount > 0 ? t('ui_channels.pending_balance') : t('ui_channels.no_volc_key'))}
               </span>
               <Space size={4}>
                 {summary.volcUniqueAccountCount > 1 && (
                   <Tag color="blue" style={{ margin: 0, fontSize: 11, padding: '0 5px' }}>
-                    {summary.volcUniqueAccountCount} 个账户汇总
+                    {summary.volcUniqueAccountCount} {t('ui_channels.accounts')}
                   </Tag>
                 )}
                 <Tag
                   color={summary.volcConfiguredCount > 0 ? 'success' : 'default'}
                   style={{ margin: 0, fontSize: 11, padding: '0 5px' }}
                 >
-                  已配凭证 {summary.volcConfiguredCount}/{summary.total}
+                  {t('ui_channels.credentials_set')} {summary.volcConfiguredCount}/{summary.total}
                 </Tag>
               </Space>
             </div>
@@ -825,22 +835,22 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
             padding: '10px 14px',
           }}
         >
-          <Text type="secondary" style={{ fontSize: 12 }}>倍率同步与变动巡检统计</Text>
+          <Text type="secondary" style={{ fontSize: 12 }}>{t('ui_channels.sync_overview')}</Text>
           <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginTop: 4 }}>
             <span style={{ fontSize: 19, fontWeight: 700, color: textPrimary }}>
-              {summary.changedLogsCount} <span style={{ fontSize: 12, fontWeight: 400, color: axisColor }}>次倍率变动</span>
+              {summary.changedLogsCount} <span style={{ fontSize: 12, fontWeight: 400, color: axisColor }}>{t('ui_channels.rate_changes')}</span>
             </span>
             <Space size={4}>
               <Tag style={{ margin: 0, fontSize: 11, padding: '0 5px' }}>
-                定时 {summary.autoSyncCount}/{summary.syncedGroupCount}
+                {t('ui_channels.scheduled')} {summary.autoSyncCount}/{summary.syncedGroupCount}
               </Tag>
               {summary.errorChannelsCount > 0 ? (
                 <Tag color="error" style={{ margin: 0, fontSize: 11, padding: '0 5px' }}>
-                  异常 {summary.errorChannelsCount}
+                  {t('ui_channels.errors')} {summary.errorChannelsCount}
                 </Tag>
               ) : (
                 <Tag style={{ margin: 0, fontSize: 11, padding: '0 5px' }}>
-                  记录 {summary.totalLogs}
+                  {t('ui_channels.records')} {summary.totalLogs}
                 </Tag>
               )}
             </Space>
@@ -872,7 +882,8 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
           >
             <Space size={8} wrap style={{ alignItems: 'center' }}>
               <Input
-                placeholder="搜索渠道名称、YID、上游分组、服务商或 Base URL..."
+                aria-label={t('ui_channels.search_monitor')}
+                placeholder={t('ui_channels.search_monitor')}
                 allowClear
                 prefix={<SearchOutlined style={{ color: axisColor }} />}
                 value={searchKeyword}
@@ -880,29 +891,31 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                 style={{ width: screens.xs ? '100%' : 280 }}
                 size="small"
               />
-              <Segmented
+              <ChannelOptions
+                label={t('common.status')}
                 size="small"
                 value={statusFilter}
                 onChange={val => setStatusFilter(val as RowStatusFilter)}
                 options={[
-                  { label: `全部 (${configs.length})`, value: 'all' },
-                  { label: `激活 (${summary.active})`, value: 'active' },
-                  ...(summary.disabled > 0 ? [{ label: `已禁用 (${summary.disabled})`, value: 'disabled' }] : []),
-                  ...(summary.autoSyncCount > 0 ? [{ label: `定时同步 (${summary.autoSyncCount})`, value: 'auto_sync' }] : []),
+                  { label: t('common.all') + ' (' + configs.length + ')', value: 'all' },
+                  { label: t('common.enabled') + ' (' + summary.active + ')', value: 'active' },
+                  ...(summary.disabled > 0 ? [{ label: t('common.disabled') + ' (' + summary.disabled + ')', value: 'disabled' }] : []),
+                  ...(summary.autoSyncCount > 0 ? [{ label: t('ui_channels.scheduled_count', { total: summary.autoSyncCount }), value: 'auto_sync' }] : []),
                   ...(summary.changedChannelsCount > 0
-                    ? [{ label: `有变动 (${summary.changedChannelsCount})`, value: 'changed' }]
+                    ? [{ label: t('ui_channels.changed_count', { total: summary.changedChannelsCount }), value: 'changed' }]
                     : []),
                   ...(summary.errorChannelsCount > 0
-                    ? [{ label: `同步异常 (${summary.errorChannelsCount})`, value: 'error' }]
+                    ? [{ label: t('ui_channels.sync_error_count', { total: summary.errorChannelsCount }), value: 'error' }]
                     : []),
                 ]}
               />
             </Space>
 
             <Space size={10} wrap style={{ alignItems: 'center' }}>
-              <Space size={5}>
-                <Text type="secondary" style={{ fontSize: 12 }}>按天周期：</Text>
+              <Space size={5} wrap>
+                <Text type="secondary" style={{ fontSize: 12 }}>{t('ui_channels.days_range')}</Text>
                 <Segmented
+                  aria-label={t('ui_channels.days_range')}
                   size="small"
                   value={globalChartDays}
                   onChange={val => {
@@ -910,26 +923,27 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                     setRowChartDaysMap({});
                   }}
                   options={[
-                    { label: '近15天', value: 15 },
-                    { label: '近30天', value: 30 },
-                    { label: '近60天', value: 60 },
+                    { label: t('ui_channels.last_days', { days: 15 }), value: 15 },
+                    { label: t('ui_channels.last_days', { days: 30 }), value: 30 },
+                    { label: t('ui_channels.last_days', { days: 60 }), value: 60 },
                   ]}
                 />
               </Space>
 
               <Select
+                aria-label={t('ui_channels.sort')}
                 size="small"
                 value={sortMode}
                 onChange={(val: RowSortMode) => setSortMode(val)}
                 style={{ width: 195 }}
                 options={[
-                  { value: 'default', label: '排序：按渠道排序（从大到小）' },
-                  { value: 'sort_asc', label: '排序：按渠道排序（从小到大）' },
-                  { value: 'rate_asc', label: '排序：渠道倍率从低到高' },
-                  { value: 'rate_desc', label: '排序：渠道倍率从高到低' },
-                  { value: 'changes_desc', label: '排序：变动次数从多到少' },
-                  { value: 'sync_recent', label: '排序：最近同步时间优先' },
-                  { value: 'bound_desc', label: '排序：绑定模型组从多到少' },
+                  { value: 'default', label: t('ui_channels.order_desc') },
+                  { value: 'sort_asc', label: t('ui_channels.order_asc') },
+                  { value: 'rate_asc', label: t('ui_channels.rate_asc') },
+                  { value: 'rate_desc', label: t('ui_channels.rate_desc') },
+                  { value: 'changes_desc', label: t('ui_channels.changes_desc') },
+                  { value: 'sync_recent', label: t('ui_channels.latest_sync') },
+                  { value: 'bound_desc', label: t('ui_channels.groups_desc') },
                 ]}
               />
             </Space>
@@ -948,10 +962,10 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
             >
               <Text type="secondary" style={{ fontSize: 12, marginRight: 2 }}>
                 <FilterOutlined style={{ marginRight: 4 }} />
-                按上游同步分组筛选：
+                {t('ui_channels.filter_group')}
               </Text>
               {([
-                { key: 'all', label: `全部分组 (${configs.length})` },
+                { key: 'all', label: t('ui_channels.all_groups_count', { total: configs.length }) },
                 ...summary.uniqueUpstreamGroups.map(g => ({
                   key: g.name,
                   label: `${g.name} (${g.count})`,
@@ -960,14 +974,15 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                   ? [
                       {
                         key: '__none__',
-                        label: `未绑定分组 (${configs.filter(c => !(c.upstream_group || '').trim()).length})`,
+                        label: t('ui_channels.no_group_count', { total: configs.filter(c => !(c.upstream_group || '').trim()).length }),
                       },
                     ]
                   : []),
               ]).map(item => {
                 const selected = groupFilter === item.key;
                 return (
-                  <div
+                  <button
+                    type="button" className="channel-filter" aria-pressed={selected}
                     key={item.key}
                     onClick={() => setGroupFilter(selected && item.key !== 'all' ? 'all' : item.key)}
                     style={{
@@ -986,7 +1001,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                     }}
                   >
                     {item.label}
-                  </div>
+                  </button>
                 );
               })}
             </div>
@@ -999,14 +1014,14 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
         <Card size="small" style={{ background: cardBg, borderRadius: 8 }}>
           <Empty
             image={Empty.PRESENTED_IMAGE_SIMPLE}
-            description={`当前暂无绑定「${systemLabel}」的上游渠道配置预设`}
+            description={t('ui_channels.no_system_links', { system: systemLabel })}
           />
         </Card>
       ) : displayedConfigs.length === 0 ? (
         <Card size="small" style={{ background: cardBg, borderRadius: 8 }}>
           <Empty
             image={Empty.PRESENTED_IMAGE_SIMPLE}
-            description="当前筛选或搜索条件下暂无匹配的上游渠道配置"
+            description={t('ui_channels.no_matches')}
           />
         </Card>
       ) : (
@@ -1022,7 +1037,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
 
             const rowChartDays: ChartDaysRange = rowChartDaysMap[cfg.id] || globalChartDays;
 
-            const chartInfo = buildChannelChartPoints(cfg, rawLogs, rowChartDays);
+            const chartInfo = buildChannelChartPoints(t, cfg, rawLogs, rowChartDays);
 
             const rowLogFilter: RowLogFilter = rowLogFilterMap[cfg.id] || 'all';
             const changedLogsCount = rawLogs.filter(
@@ -1059,10 +1074,10 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
             const showVolcSection = systemKey === '火山引擎' || hasVolcCreds || hasVolcBalance;
 
             const quotaItems = [
-              { label: '总额度', used: Number(cfg.quota_used ?? 0), limit: Number(cfg.quota_limit ?? -1) },
-              { label: '日额度', used: Number(cfg.daily_quota_used ?? 0), limit: Number(cfg.daily_quota_limit ?? -1) },
-              { label: '周额度', used: Number(cfg.weekly_quota_used ?? 0), limit: Number(cfg.weekly_quota_limit ?? -1) },
-              { label: '月额度', used: Number(cfg.monthly_quota_used ?? 0), limit: Number(cfg.monthly_quota_limit ?? -1) },
+              { label: t('ui_channels.quota_total'), used: Number(cfg.quota_used ?? 0), limit: Number(cfg.quota_limit ?? -1) },
+              { label: t('ui_channels.quota_day'), used: Number(cfg.daily_quota_used ?? 0), limit: Number(cfg.daily_quota_limit ?? -1) },
+              { label: t('ui_channels.quota_week'), used: Number(cfg.weekly_quota_used ?? 0), limit: Number(cfg.weekly_quota_limit ?? -1) },
+              { label: t('ui_channels.quota_month'), used: Number(cfg.monthly_quota_used ?? 0), limit: Number(cfg.monthly_quota_limit ?? -1) },
             ];
             const configuredQuotas = quotaItems.filter(q => q.limit >= 0);
 
@@ -1073,6 +1088,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
             return (
               <div
                 key={cfg.id}
+                className="channel-monitor-record"
                 style={{
                   background: cardBg,
                   border: `1px solid ${rowBorderColor}`,
@@ -1123,7 +1139,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                           backgroundColor: isActive ? '#10b981' : '#a1a1aa',
                         }}
                       />
-                      {isActive ? '激活' : '已禁用'}
+                      {isActive ? t('common.enabled') : t('common.disabled')}
                     </span>
                     <span
                       style={{
@@ -1157,7 +1173,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                         border: `1px solid ${borderColor}`,
                       }}
                     >
-                      生效倍率 {cfg.rate ?? 1}x
+                      {t('channels.simulator.channel_rate_tag')} {cfg.rate ?? 1}x
                     </Tag>
 
                     {showVolcSection && (
@@ -1172,36 +1188,36 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                             borderRadius: 5,
                           }}
                         >
-                          账户余额 ¥{volcBalanceNum.toFixed(2)}
+                          {t('ui_channels.balance_yuan')}{volcBalanceNum.toFixed(2)}
                         </Tag>
                       ) : hasVolcCreds ? (
                         <Tag
                           color="processing"
                           style={{ margin: 0, fontSize: 11, padding: '1px 7px', borderRadius: 4 }}
                         >
-                          {isVolcBalanceLoading ? '余额查询中...' : '待查询余额'}
+                          {isVolcBalanceLoading ? t('ui_channels.checking_balance') : t('ui_channels.awaiting_balance')}
                         </Tag>
                       ) : (
                         <Tag style={{ margin: 0, fontSize: 11, padding: '1px 7px', borderRadius: 4, color: axisColor }}>
-                          未配置火山 AK/SK
+                          {t('ui_channels.no_volc_key')}
                         </Tag>
                       )
                     )}
 
                     {upGroup && (
                       <Tag style={{ margin: 0, fontSize: 11, padding: '1px 7px', borderRadius: 4 }}>
-                        上游分组: {upGroup}
+                        {t('ui_channels.upstream_group')} {upGroup}
                         {latestSuccessLog ? ` (${latestSuccessLog.upstream_ratio}x)` : ''}
                       </Tag>
                     )}
 
                     <Tag style={{ margin: 0, fontSize: 11, padding: '1px 7px', borderRadius: 4 }}>
-                      优先级 P{cfg.priority ?? 0} · 权重 W{cfg.weight ?? 1}
+                      {t('ui_channels.priority_p')}{cfg.priority ?? 0} {t('ui_channels.weight_w')}{cfg.weight ?? 1}
                     </Tag>
 
                     {cfg.provider_type && (
                       <Tag style={{ margin: 0, fontSize: 11, padding: '1px 6px', borderRadius: 4 }}>
-                        {cfg.provider_type}
+                        {localizeClassificationName({ name: cfg.provider_type }, i18n.language, t)}
                       </Tag>
                     )}
 
@@ -1215,10 +1231,10 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                     })}
 
                     {hasSyncError && (
-                      <Tooltip title={latestLog?.error_message || '最近一次倍率同步失败'}>
+                      <Tooltip title={latestLog?.error_message || t('ui_channels.last_sync_failed')}>
                         <Tag color="error" style={{ margin: 0, fontSize: 11, padding: '1px 6px', borderRadius: 4 }}>
                           <ExclamationCircleOutlined style={{ marginRight: 3 }} />
-                          最近同步失败
+                          {t('ui_channels.last_sync_failed')}
                         </Tag>
                       </Tooltip>
                     )}
@@ -1228,7 +1244,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                     {cfg.upstream_synced_at && (
                       <Text type="secondary" style={{ fontSize: 11 }}>
                         <ClockCircleOutlined style={{ marginRight: 4 }} />
-                        最近同步: {formatApiDateTime(cfg.upstream_synced_at)}
+                        {t('ui_channels.last_sync')} {formatApiDateTime(cfg.upstream_synced_at)}
                       </Text>
                     )}
                     {hasVolcCreds && onRefreshVolcBalance && (
@@ -1239,7 +1255,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                         onClick={() => onRefreshVolcBalance(cfg, false)}
                         style={{ fontSize: 12, height: 24, padding: '0 8px' }}
                       >
-                        刷新余额
+                        {t('ui_channels.refresh_balance')}
                       </Button>
                     )}
                     {canManualSync && (
@@ -1250,17 +1266,17 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                         onClick={() => onManualSyncRate(cfg)}
                         style={{ fontSize: 12, height: 24, padding: '0 8px' }}
                       >
-                        立即同步倍率
+                        {t('ui_channels.sync_rate_now')}
                       </Button>
                     )}
-                    <Tooltip title="刷新该渠道同步历史记录">
+                    <Tooltip title={t('ui_channels.refresh_channel_history')}>
                       <Button
                         size="small"
                         icon={<ReloadOutlined spin={isLoadingLogs} />}
                         onClick={() => onRefreshSystemLogs([cfg])}
                         style={{ fontSize: 12, height: 24, padding: '0 8px' }}
                       >
-                        刷新记录
+                        {t('ui_channels.refresh_history')}
                       </Button>
                     </Tooltip>
                     <Button
@@ -1269,20 +1285,16 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                       onClick={() => onEditConfig(cfg)}
                       style={{ fontSize: 12, height: 24, padding: '0 8px' }}
                     >
-                      编辑配置
+                      {t('ui_channels.edit_config')}
                     </Button>
                   </Space>
                 </div>
 
                 {/* 横排主体三栏布局：左（渠道配置与绑定明细） | 中（倍率变动趋势曲线） | 右（分组同步历史记录） */}
                 <div
+                  className="channel-monitor-grid"
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: screens.xl
-                      ? 'minmax(290px, 0.95fr) minmax(460px, 2.2fr) minmax(245px, 0.85fr)'
-                      : screens.lg
-                        ? 'minmax(265px, 0.95fr) minmax(380px, 2.05fr) minmax(235px, 0.85fr)'
-                        : 'repeat(auto-fit, minmax(300px, 1fr))',
                     gap: 12,
                     padding: '12px 14px',
                     alignItems: 'stretch',
@@ -1306,15 +1318,15 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                         <Space size={5}>
                           <ThunderboltOutlined style={{ color: axisColor, fontSize: 13 }} />
-                          <span style={{ fontWeight: 600, fontSize: 12 }}>渠道配置与倍率链路信息</span>
+                          <span style={{ fontWeight: 600, fontSize: 12 }}>{t('ui_channels.rate_info')}</span>
                         </Space>
                         <Space size={4} style={{ alignItems: 'center' }}>
-                          <Text type="secondary" style={{ fontSize: 11 }}>排序</Text>
+                          <Text type="secondary" style={{ fontSize: 11 }}>{t('ui_channels.sort')}</Text>
                           <Text
                             editable={
                               onUpdateSortOrder
                                 ? {
-                                    tooltip: '点击直接修改渠道排序值（数字越大越靠前）',
+                                    tooltip: t('ui_channels.click_reorder'),
                                     text: String(cfg.sort_order ?? 0),
                                     onChange: newVal => {
                                       const num = parseInt(newVal.trim(), 10);
@@ -1355,33 +1367,33 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                       >
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 4 }}>
                           <span style={{ color: axisColor }}>
-                            同步分组：<strong style={{ color: textPrimary }}>{upGroup || '未配置自动同步分组'}</strong>
+                            {t('ui_channels.sync_group')}<strong style={{ color: textPrimary }}>{upGroup || t('ui_channels.no_auto_group')}</strong>
                           </span>
                           <Tag style={{ margin: 0, fontSize: 10, padding: '0 5px', lineHeight: '15px', height: 17 }}>
-                            {syncInterval > 0 ? `每 ${syncInterval} 分钟自动同步` : '手动同步模式'}
+                            {syncInterval > 0 ? t('ui_channels.sync_every', { minutes: syncInterval }) : t('ui_channels.manual_sync')}
                           </Tag>
                         </div>
 
                         <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
                           <Tag style={{ margin: 0, fontSize: 10, padding: '0 5px', lineHeight: '15px', height: 17 }}>
-                            上游原始: {latestSuccessLog ? `${latestSuccessLog.upstream_ratio}x` : `${cfg.rate ?? 1}x`}
+                            {t('ui_channels.original')} {latestSuccessLog ? `${latestSuccessLog.upstream_ratio}x` : `${cfg.rate ?? 1}x`}
                           </Tag>
                           {hasConv ? (
                             <Tag style={{ margin: 0, fontSize: 10, padding: '0 5px', lineHeight: '15px', height: 17 }}>
-                              换算: {upCurr}→{stCurr} (汇率 {currRate})
+                              {t('ui_channels.conversion_rule')} {t('ui_channels.from_to', { from: upCurr, to: stCurr })} ({t('ui_channels.exchange_rate')} {currRate})
                             </Tag>
                           ) : (
                             <Tag style={{ margin: 0, fontSize: 10, padding: '0 5px', lineHeight: '15px', height: 17 }}>
-                              币种: 同本站 ({stCurr || 'USD'})
+                              {t('ui_channels.same_as_site')} ({stCurr || 'USD'})
                             </Tag>
                           )}
                           {rateAdd > 0 && (
                             <Tag style={{ margin: 0, fontSize: 10, padding: '0 5px', lineHeight: '15px', height: 17 }}>
-                              叠加增量 +{rateAdd}
+                              {t('ui_channels.added')}{rateAdd}
                             </Tag>
                           )}
                           <span style={{ fontWeight: 700, color: textPrimary, marginLeft: 'auto' }}>
-                            = 本站 {cfg.rate ?? 1}x
+                            {t('ui_channels.site_result')} {cfg.rate ?? 1}x
                           </span>
                         </div>
                       </div>
@@ -1400,7 +1412,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                         }}
                       >
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                          <Text type="secondary" style={{ fontSize: 11, flexShrink: 0 }}>端点地址</Text>
+                          <Text type="secondary" style={{ fontSize: 11, flexShrink: 0 }}>{t('ui_channels.endpoint_url')}</Text>
                           <Tooltip title={cfg.base_url || '-'}>
                             <Text
                               code
@@ -1420,17 +1432,17 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
                           <span style={{ color: axisColor }}>
                             <KeyOutlined style={{ marginRight: 3 }} />
-                            凭证状态
+                            {t('ui_channels.credential_status')}
                           </span>
                           <Space size={6} wrap>
                             <span style={{ color: hasApiKey ? textPrimary : axisColor, fontSize: 11 }}>
-                              {hasApiKey ? <><CheckCircleOutlined style={{ color: '#10b981' }} /> API密钥已配</> : <><CloseCircleOutlined /> 未配API密钥</>}
+                              {hasApiKey ? <><CheckCircleOutlined style={{ color: '#10b981' }} /> {t('ui_channels.key_ready')}</> : <><CloseCircleOutlined /> {t('ui_channels.key_missing')}</>}
                             </span>
                             {cfg.upstream_system === 'newapi' && (
                               <span style={{ color: axisColor, fontSize: 11 }}>
                                 {hasAccessToken
-                                  ? `· 令牌已配 (UID: ${cfg.upstream_user_id || '-'})`
-                                  : '· 公开分组模式'}
+                                  ? t('ui_channels.token_ready', { uid: cfg.upstream_user_id || '-' })
+                                  : t('ui_channels.public_groups')}
                               </span>
                             )}
                           </Space>
@@ -1453,7 +1465,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                         >
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                             <span style={{ color: axisColor, fontWeight: 500 }}>
-                              火山引擎账户可用余额
+                              {t('ui_channels.volc_account')}
                             </span>
                             <Space size={6} style={{ alignItems: 'center' }}>
                               <span
@@ -1467,7 +1479,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                               >
                                 {volcBalanceNum !== null
                                   ? `¥${volcBalanceNum.toFixed(2)}`
-                                  : (hasVolcCreds ? (isVolcBalanceLoading ? '查询中...' : '待查询') : '未配置')}
+                                  : (hasVolcCreds ? (isVolcBalanceLoading ? t('ui_channels.checking') : t('ui_channels.pending')) : t('storage_unconfigured'))}
                               </span>
                               {hasVolcCreds && onRefreshVolcBalance ? (
                                 <Button
@@ -1478,7 +1490,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                                   onClick={() => onRefreshVolcBalance(cfg, false)}
                                   style={{ padding: 0, height: 18, fontSize: 11 }}
                                 >
-                                  刷新
+                                  {t('common.refresh')}
                                 </Button>
                               ) : (
                                 <Button
@@ -1487,7 +1499,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                                   onClick={() => onEditConfig(cfg)}
                                   style={{ padding: 0, height: 18, fontSize: 11 }}
                                 >
-                                  去配置 AK/SK
+                                  {t('ui_channels.configure_ak')}
                                 </Button>
                               )}
                             </Space>
@@ -1495,18 +1507,18 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
 
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 4 }}>
                             <span style={{ color: axisColor }}>
-                              AK/SK 凭证：
+                              {t('ui_channels.aksk')}
                               {hasVolcCreds ? (
                                 <span style={{ color: textPrimary, fontFamily: 'monospace' }}>
-                                  {cfg.volc_ak ? `${cfg.volc_ak.slice(0, 10)}...` : '已配置'}
+                                  {cfg.volc_ak ? `${cfg.volc_ak.slice(0, 10)}...` : t('storage_configured')}
                                 </span>
                               ) : (
-                                <span>未填写</span>
+                                <span>{t('ui_channels.unset')}</span>
                               )}
                             </span>
                             {cfg.upstream_balance_updated_at && (
                               <Text type="secondary" style={{ fontSize: 10 }}>
-                                查询于 {formatApiDateTime(cfg.upstream_balance_updated_at)}
+                                {t('ui_channels.checked')} {formatApiDateTime(cfg.upstream_balance_updated_at)}
                               </Text>
                             )}
                           </div>
@@ -1528,9 +1540,9 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                       >
                         {configuredQuotas.length === 0 ? (
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                            <Text type="secondary" style={{ fontSize: 11 }}>额度限制</Text>
+                            <Text type="secondary" style={{ fontSize: 11 }}>{t('ui_channels.quota_limits')}</Text>
                             <span>
-                              无限额度 · 累计已用 <strong>{formatNum(cfg.quota_used)}</strong>
+                              {t('ui_channels.unlimited_usage')} <strong>{formatNum(cfg.quota_used)}</strong>
                             </span>
                           </div>
                         ) : (
@@ -1572,17 +1584,17 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                           <span style={{ color: axisColor }}>
                             <LinkOutlined style={{ marginRight: 4 }} />
-                            关联下游模型渠道分组 ({boundChannels.length})
+                            {t('ui_channels.downstream_groups')} ({boundChannels.length})
                           </span>
                           {boundChannels.some(ch => ch.has_custom_schedule) && (
                             <Tag style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 16 }}>
-                              含独立调度
+                              {t('ui_channels.includes_custom')}
                             </Tag>
                           )}
                         </div>
 
                         {boundChannels.length === 0 ? (
-                          <Text type="secondary" style={{ fontSize: 11 }}>暂未绑定任何下游模型渠道分组</Text>
+                          <Text type="secondary" style={{ fontSize: 11 }}>{t('ui_channels.no_downstream')}</Text>
                         ) : (
                           <div
                             style={{
@@ -1626,16 +1638,16 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                                       {ch.name}
                                     </span>
                                     <Tag style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 15, flexShrink: 0 }}>
-                                      {ch.is_ha ? 'HA' : '预设'}
+                                      {ch.is_ha ? 'HA' : t('ui_channels.preset')}
                                     </Tag>
                                     {ch.status === 0 && (
                                       <Tag style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 15, flexShrink: 0, color: axisColor }}>
-                                        禁用
+                                        {t('common.disabled')}
                                       </Tag>
                                     )}
                                     {ch.custom_status === 0 && (
                                       <Tag style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 15, flexShrink: 0, color: axisColor }}>
-                                        本组关
+                                        {t('ui_channels.group_off')}
                                       </Tag>
                                     )}
                                   </div>
@@ -1647,7 +1659,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                                       to={channelEditPath(adminPath, ch.id)}
                                       style={{ fontSize: 11, color: axisColor }}
                                     >
-                                      编辑
+                                      {t('common.edit')}
                                     </Link>
                                   </Space>
                                 </div>
@@ -1660,7 +1672,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
 
                     {cfg.remark && (
                       <div style={{ fontSize: 11, color: axisColor, borderTop: `1px dashed ${borderColor}`, paddingTop: 5 }}>
-                        备注：{cfg.remark}
+                        {t('common.remark')} · {cfg.remark}
                       </div>
                     )}
                   </div>
@@ -1691,22 +1703,23 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                       >
                         <Space size={5} wrap>
                           <LineChartOutlined style={{ color: axisColor, fontSize: 13 }} />
-                          <span style={{ fontWeight: 600, fontSize: 12 }}>倍率变动趋势曲线（按天）</span>
+                          <span style={{ fontWeight: 600, fontSize: 12 }}>{t('ui_channels.daily_trend')}</span>
                           <Tag style={{ margin: 0, fontSize: 10, padding: '0 5px', lineHeight: '15px', height: 17 }}>
-                            区间 {chartInfo.minRate === chartInfo.maxRate ? `${chartInfo.minRate}x` : `${chartInfo.minRate}x ~ ${chartInfo.maxRate}x`}
+                            {t('ui_channels.range')} {chartInfo.minRate === chartInfo.maxRate ? `${chartInfo.minRate}x` : `${chartInfo.minRate}x ~ ${chartInfo.maxRate}x`}
                           </Tag>
                           {chartInfo.changedDaysCount > 0 ? (
                             <Tag style={{ margin: 0, fontSize: 10, padding: '0 5px', lineHeight: '15px', height: 17 }}>
-                              变动 {chartInfo.changedDaysCount} 天 / {chartInfo.changedCount} 次
+                              {t('ui_channels.changes', { days: chartInfo.changedDaysCount, total: chartInfo.changedCount })}
                             </Tag>
                           ) : (
                             <Tag style={{ margin: 0, fontSize: 10, padding: '0 5px', lineHeight: '15px', height: 17 }}>
-                              近 {rowChartDays} 天倍率平稳
+                              {t('ui_channels.stable', { days: rowChartDays })}
                             </Tag>
                           )}
                         </Space>
 
                         <Segmented
+                          aria-label={t('ui_channels.days_range') + ' · ' + cfg.name}
                           size="small"
                           value={rowChartDays}
                           onChange={val =>
@@ -1716,9 +1729,9 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                             }))
                           }
                           options={[
-                            { label: '15天', value: 15 },
-                            { label: '30天', value: 30 },
-                            { label: '60天', value: 60 },
+                            { label: t('ui_channels.day_count', { days: 15 }), value: 15 },
+                            { label: t('ui_channels.day_count', { days: 30 }), value: 30 },
+                            { label: t('ui_channels.day_count', { days: 60 }), value: 60 },
                           ]}
                         />
                       </div>
@@ -1778,25 +1791,25 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                                         <div style={{ color: axisColor, fontSize: 11, marginBottom: 6 }}>
                                           {row.fullTime} ·{' '}
                                           {row.syncCount > 0
-                                            ? `当日同步 ${row.syncCount} 次${row.changeCount > 0 ? `（变动 ${row.changeCount} 次）` : ''}`
-                                            : '当日无新同步记录（延续生效倍率）'}
+                                            ? t('ui_channels.syncs_today', { total: row.syncCount, changes: row.changeCount > 0 ? t('ui_channels.daily_changes', { total: row.changeCount }) : '' })
+                                            : t('ui_channels.unchanged_sync')}
                                         </div>
                                         <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
                                           <div>
-                                            同步分组：<Tag style={{ margin: 0, fontSize: 11 }}>{row.upstream_group}</Tag>
+                                            {t('ui_channels.sync_group')}<Tag style={{ margin: 0, fontSize: 11 }}>{row.upstream_group}</Tag>
                                           </div>
                                           <div>
-                                            上游分组原始倍率：<strong>{row.upstream_ratio}x</strong>
+                                            {t('ui_channels.upstream_group_rate')}<strong>{row.upstream_ratio}x</strong>
                                           </div>
                                           {rowHasConv && (
                                             <div>
-                                              汇率换算：{row.upstream_currency} → {row.site_currency} (汇率 {row.currency_rate})
+                                              {t('ui_channels.conversion_rule')} {t('ui_channels.from_to', { from: row.upstream_currency, to: row.site_currency })} ({t('ui_channels.exchange_rate')} {row.currency_rate})
                                             </div>
                                           )}
-                                          {Number(row.rate_add) > 0 && <div>叠加增量：+{row.rate_add}</div>}
+                                          {Number(row.rate_add) > 0 && <div>{t('ui_channels.added')}{row.rate_add}</div>}
                                           {row.minDayRate !== row.maxDayRate && (
                                             <div>
-                                              当日波动区间：{row.minDayRate}x ~ {row.maxDayRate}x
+                                              {t('ui_channels.daily_range')} {row.minDayRate}x ~ {row.maxDayRate}x
                                             </div>
                                           )}
                                           <div
@@ -1806,7 +1819,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                                               borderTop: `1px dashed ${borderColor}`,
                                             }}
                                           >
-                                            当日生效倍率：<strong style={{ color: primaryLineColor, fontSize: 13 }}>{row.applied_rate}x</strong>
+                                            {t('ui_channels.daily_rate')}<strong style={{ color: primaryLineColor, fontSize: 13 }}>{row.applied_rate}x</strong>
                                             <span
                                               style={{
                                                 marginLeft: 6,
@@ -1814,7 +1827,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                                                 color: axisColor,
                                               }}
                                             >
-                                              ({delta !== 0 ? `日初 ${row.previous_rate}x, ${delta > 0 ? `+${delta}` : delta}x` : '当日保持不变'})
+                                              ({delta !== 0 ? t('ui_channels.day_start', { initial: row.previous_rate, delta: delta > 0 ? `+${delta}` : delta }) : t('ui_channels.unchanged_day')})
                                             </span>
                                           </div>
                                         </div>
@@ -1826,7 +1839,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                                 <Line
                                   type="monotone"
                                   dataKey="applied_rate"
-                                  name="本站生效渠道倍率"
+                                  name={t('ui_channels.effective_channel_rate')}
                                   stroke={primaryLineColor}
                                   strokeWidth={2.2}
                                   dot={{ r: rowChartDays >= 60 ? 2 : rowChartDays >= 30 ? 2.5 : 3 }}
@@ -1835,7 +1848,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                                 <Line
                                   type="monotone"
                                   dataKey="upstream_ratio"
-                                  name="上游分组原始倍率"
+                                  name={t('ui_channels.upstream_group_rate')}
                                   stroke={secondaryLineColor}
                                   strokeWidth={1.8}
                                   strokeDasharray="5 4"
@@ -1874,10 +1887,11 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                     >
                       <Space size={4} wrap>
                         <ClockCircleOutlined style={{ color: axisColor, fontSize: 12 }} />
-                        <span style={{ fontWeight: 600, fontSize: 12 }}>同步历史记录</span>
+                        <span style={{ fontWeight: 600, fontSize: 12 }}>{t('ui_channels.sync_history_group')}</span>
                       </Space>
 
                       <Segmented
+                        aria-label={t('ui_channels.sync_history_group') + ' · ' + cfg.name}
                         size="small"
                         value={rowLogFilter}
                         onChange={val =>
@@ -1887,9 +1901,9 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                           }))
                         }
                         options={[
-                          { label: `全部 (${rawLogs.length})`, value: 'all' },
-                          { label: `变动 (${changedLogsCount})`, value: 'changed' },
-                          ...(errorLogsCount > 0 ? [{ label: `异常 (${errorLogsCount})`, value: 'error' }] : []),
+                          { label: t('common.all') + ' (' + rawLogs.length + ')', value: 'all' },
+                          { label: t('ui_channels.changed_count', { total: changedLogsCount }), value: 'changed' },
+                          ...(errorLogsCount > 0 ? [{ label: t('ui_channels.sync_error_count', { total: errorLogsCount }), value: 'error' }] : []),
                         ]}
                       />
                     </div>
@@ -1906,7 +1920,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                     >
                       {isLoadingLogs && rawLogs.length === 0 ? (
                         <div style={{ height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                          <Text type="secondary" style={{ fontSize: 12 }}>正在加载同步记录...</Text>
+                          <Text type="secondary" style={{ fontSize: 12 }}>{t('ui_channels.loading_sync')}</Text>
                         </div>
                       ) : filteredRowLogs.length === 0 ? (
                         <div
@@ -1924,9 +1938,9 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                           <Text type="secondary" style={{ fontSize: 12 }}>
                             {rawLogs.length === 0
                               ? upGroup
-                                ? `分组「${upGroup}」暂无同步历史记录`
-                                : '该渠道尚未绑定自动同步分组'
-                              : '当前筛选下暂无匹配记录'}
+                                ? t('ui_channels.empty_group', { group: upGroup })
+                                : t('ui_channels.no_auto_group')
+                              : t('ui_channels.no_logs')}
                           </Text>
                           {rawLogs.length === 0 && canManualSync && (
                             <Button
@@ -1936,7 +1950,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                               onClick={() => onManualSyncRate(cfg)}
                               style={{ fontSize: 12, padding: 0 }}
                             >
-                              点击立即拉取并记录首次倍率
+                              {t('ui_channels.fetch_initial_rate')}
                             </Button>
                           )}
                         </div>
@@ -1998,14 +2012,14 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                                         backgroundColor: isSuccess ? '#10b981' : '#ef4444',
                                       }}
                                     />
-                                    {isSuccess ? '成功' : '失败'}
+                                    {isSuccess ? t('common.success') : t('logs.fail')}
                                   </span>
                                   <Tag style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 15 }}>
                                     {log.trigger_type === 'manual'
-                                      ? '手动'
+                                      ? t('ui_channels.manual')
                                       : log.sync_interval_minutes > 0
-                                        ? `定时(${log.sync_interval_minutes}分)`
-                                        : '自动'}
+                                        ? t('ui_channels.timed_sync', { minutes: log.sync_interval_minutes })
+                                        : t('ui_channels.automatic')}
                                   </Tag>
                                   <Tag style={{ margin: 0, fontSize: 10, padding: '0 5px', lineHeight: '14px', height: 15 }}>
                                     {log.upstream_group || upGroup || '-'}
@@ -2028,8 +2042,8 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                                   }}
                                 >
                                   <span style={{ color: axisColor, fontSize: 10 }}>
-                                    上游 {log.upstream_ratio}x
-                                    {logHasConv ? ` · ${logUpCurr}→${logStCurr}(${log.currency_rate})` : ''}
+                                    {t('ui_channels.selected_upstream')} {log.upstream_ratio}x
+                                    {logHasConv ? ` · ${t('ui_channels.from_to', { from: logUpCurr, to: logStCurr })} (${log.currency_rate})` : ''}
                                     {log.rate_add > 0 ? ` · +${log.rate_add}` : ''}
                                   </span>
 
@@ -2046,13 +2060,13 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
                                     </span>
                                   ) : (
                                     <span style={{ fontSize: 10, color: axisColor }}>
-                                      保持 {log.applied_rate}x
+                                      {t('ui_channels.held')} {log.applied_rate}x
                                     </span>
                                   )}
                                 </div>
                               ) : (
                                 <div style={{ fontSize: 11, color: '#ef4444', wordBreak: 'break-all' }}>
-                                  {log.error_message || '同步失败'}
+                                  {log.error_message || t('ui_channels.sync_failed')}
                                 </div>
                               )}
                             </div>

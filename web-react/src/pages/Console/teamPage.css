@@ -1,0 +1,113 @@
+.team-console {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  overflow-wrap: anywhere;
+  color: var(--ui-ink);
+}
+.team-console .team-shell .ant-card-head-title {
+  white-space: normal;
+  text-overflow: clip;
+}
+.team-heading { display: grid; gap: 5px; padding-block: 5px; }
+.team-heading h1 { font: 600 22px/1.3 var(--ui-serif); margin: 0; }
+.team-heading > span { font-size: 13px; line-height: 1.55; font-weight: 400; color: var(--ui-muted); }
+.team-sr { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap; }
+.team-console .ant-space-item, .team-console .ant-form, .team-dialog .ant-list-item-meta { min-width: 0; }
+.team-console :is(button, .ant-tabs-tab-btn):focus-visible,
+.team-dialog button:focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 2px;
+}
+.team-actions, .team-invited { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.team-member, .team-org {
+  min-width: 0;
+  border: 1px solid var(--ui-line);
+  border-radius: 10px;
+  padding: 14px 16px;
+  color: var(--ui-ink);
+}
+.team-email { display: block; max-width: 100%; overflow-wrap: anywhere; word-break: normal; text-wrap: balance; }
+.team-member .team-email, .team-org strong { font-size: 15px; line-height: 1.5; font-weight: 600; }
+.team-member-meta, .team-org { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
+.team-member-meta { margin-top: 9px; color: var(--ui-muted); font-size: 13px; }
+.team-role { display: inline-block; padding: 2px 8px; border-radius: 6px; background: var(--ui-hover); color: var(--ui-ink); font-size: 13px; }
+.team-orgs { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(270px, 100%), 1fr)); gap: 10px; }
+.team-org > div { display: grid; gap: 4px; flex: 1; min-width: 0; }
+.team-org > div > span { color: var(--ui-muted); font-size: 13px; }
+.team-org[aria-current] { background: var(--ui-hover); }
+.team-current { display: flex; gap: 7px; align-items: center; color: var(--ui-accent); font-size: 13px; font-weight: 500; }
+.team-current::before { content: ''; flex: 0 0 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.team-join-settings { padding-top: 18px; border-top: 1px solid var(--ui-line); }
+.team-join-settings h3 { margin: 0 0 12px; font: 600 18px/1.4 var(--ui-serif); }
+.team-join-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 8px 24px; }
+.team-join-controls .ant-form-item { margin-bottom: 12px; }
+.team-join-controls .ant-form-item-label > label, .team-dialog .ant-form-item-label > label { white-space: normal; height: auto; }
+.team-code { display: grid; gap: 8px; margin-top: 16px; }
+.team-code code { font-size: 14px; margin-inline-start: 4px; }
+.team-email-toggle { display: flex; align-items: center; gap: 10px; }
+.team-email-toggle label { cursor: pointer; }
+.team-email-toggle:has([disabled]) label { cursor: default; }
+.team-dialog { overflow-wrap: anywhere; }
+.team-dialog .ant-modal-footer { display: flex; justify-content: end; flex-wrap: wrap; gap: 8px; }
+.team-dialog .ant-modal-footer .ant-btn + .ant-btn { margin-inline-start: 0; }
+
+@media (max-width: 991px) {
+  .team-console .team-tabs > .ant-tabs-nav .ant-tabs-nav-list { width: calc(100% - 2px); }
+  .team-console .team-tabs > .ant-tabs-nav .ant-tabs-tab {
+    flex: 1 1 0;
+    justify-content: center;
+    min-width: 0;
+    min-height: 46px;
+    padding: 8px 2px;
+    margin-inline-start: 0;
+  }
+  .team-console .team-tabs .ant-tabs-tab-btn { white-space: normal; text-align: center; overflow-wrap: anywhere; }
+  .team-actions { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 7px; }
+  .team-actions .ant-btn { min-width: 0; padding-inline: 4px; }
+}
+
+@media (max-width: 767px) {
+  .team-heading h1 { font-size: 20px; }
+  .team-console .team-shell > .ant-card-body { padding-block-start: 4px; }
+  .team-console .ant-btn:not(.ant-btn-icon-only), .team-dialog .ant-btn {
+    height: auto;
+    min-height: 42px;
+    white-space: normal;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+    text-align: center;
+  }
+  .team-dialog .ant-btn { min-width: 72px; }
+  .team-console .ant-switch { min-width: 44px; }
+  .team-console .ant-switch::after { content: ''; position: absolute; inset: -11px 0; }
+  .team-console .team-notices, .team-console .team-notice-row { gap: 12px; }
+  .team-console .team-notice-row { margin-top: 4px; }
+  .team-console .team-notice-row .ant-form-item { margin-bottom: 14px; }
+  .team-console .team-notice-row .team-notice-events { display: grid; gap: 0; }
+  .team-console .team-notice-events .ant-checkbox-wrapper, .team-email-toggle label {
+    display: flex;
+    align-items: center;
+    min-height: 42px;
+    font-size: 15px;
+  }
+  .team-console .team-notice-row .ant-btn { min-width: 84px; }
+  .team-console .team-notice-row .ant-form-item-extra { line-height: 1.65; }
+  .team-console .team-notice-row .ant-form-item-label:has(#team-events-label) { padding-bottom: 0; }
+  .team-console .team-join-controls { display: block; }
+  .team-console .team-join-controls .ant-form-item:has(.ant-switch) .ant-form-item-row {
+    display: grid;
+    align-items: center;
+    grid-template-columns: 1fr auto;
+    gap: 12px;
+    min-height: 42px;
+  }
+  .team-join-controls .ant-form-item:has(.ant-switch) .ant-form-item-label { padding: 0; }
+  .team-console .team-code .ant-space { display: grid; grid-template-columns: 1fr; }
+  .team-console .team-code .ant-btn { width: 100%; }
+  .team-console :is(.ant-input, .ant-input-number-input, .ant-input-affix-wrapper, .ant-select),
+  .team-dialog :is(.ant-input, .ant-input-affix-wrapper, .ant-select) { font-size: 16px; min-height: 42px; }
+  .team-console .ant-input-affix-wrapper > .ant-input, .team-dialog .ant-input-affix-wrapper > .ant-input { min-height: 0; }
+  .team-dialog .ant-form-item { margin-bottom: 16px; }
+  .team-dialog .ant-modal-title { white-space: normal; padding-inline-end: 28px; }
+}

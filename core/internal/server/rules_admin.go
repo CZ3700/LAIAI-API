@@ -210,6 +210,33 @@ func (s *Server) adminDeleteChannelCategory(c *gin.Context) {
 		})
 		return
 	}
+	// Upstream configurations can store a primary ID or several IDs as JSON.
+	// Narrow the candidates first, then compare actual IDs (7 must not match 71).
+	var refs []channelConfigRow
+	err := db.Select("id", "category_id", "category_ids_json").
+		Where("category_id = ? OR category_ids_json LIKE ?", id, "%"+strconv.FormatUint(id, 10)+"%").
+		FindInBatches(&refs, 128, func(_ *gorm.DB, _ int) error {
+			for _, ref := range refs {
+				var ids []uint64
+				if raw := strings.TrimSpace(ref.CategoryIDsJSON); raw != "" {
+					if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+						return err
+					}
+				}
+				if (ref.CategoryID != nil && *ref.CategoryID == id) || slices.Contains(ids, id) {
+					used++
+				}
+			}
+			return nil
+		}).Error
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "check configuration category usage failed")
+		return
+	}
+	if used > 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "category is referenced by upstream configurations", "configs_in_use": used})
+		return
+	}
 	res := db.Where("id = ?", id).Delete(&forward.ChannelCategory{})
 	if res.Error != nil {
 		fail(c, http.StatusInternalServerError, "delete channel category failed")

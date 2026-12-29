@@ -1,0 +1,247 @@
+.marketing-notices > .ant-card-head .ant-card-head-wrapper {
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-block: 12px;
+}
+
+.marketing-notices .ant-card-head-title,
+.marketing-notices .ant-table-cell,
+.marketing-notice-form .ant-form-item-label label,
+.marketing-notice-form .ant-form-item-extra {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.marketing-notices .ant-card-extra,
+.marketing-notice-form .ant-space-item {
+  max-width: 100%;
+}
+
+.marketing-notices .ant-card-extra .ant-btn {
+  white-space: normal;
+  height: auto;
+  overflow-wrap: anywhere;
+}
+
+.marketing-editor {
+  background: var(--ant-color-bg-container);
+  color: var(--ant-color-text);
+}
+
+.marketing-editor .ql-editor {
+  min-height: 220px;
+  max-height: max(220px, 50dvh);
+  overflow-wrap: anywhere;
+}
+
+.marketing-editor .ql-toolbar.ql-snow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.marketing-editor .ql-toolbar.ql-snow .ql-formats {
+  margin-right: 0;
+}
+
+.marketing-editor .ql-snow .ql-picker.ql-header {
+  width: 126px;
+}
+
+.marketing-editor .ql-snow .ql-picker.ql-header :is(.ql-picker-label, .ql-picker-item)::before {
+  content: var(--notice-normal);
+}
+
+.marketing-editor .ql-snow .ql-picker.ql-header :is(.ql-picker-label, .ql-picker-item)[data-value="1"]::before { content: var(--notice-h1); }
+.marketing-editor .ql-snow .ql-picker.ql-header :is(.ql-picker-label, .ql-picker-item)[data-value="2"]::before { content: var(--notice-h2); }
+.marketing-editor .ql-snow .ql-picker.ql-header :is(.ql-picker-label, .ql-picker-item)[data-value="3"]::before { content: var(--notice-h3); }
+.marketing-editor .ql-snow .ql-tooltip::before { content: var(--notice-link); }
+.marketing-editor .ql-snow .ql-tooltip[data-mode="link"]::before { content: var(--notice-link-input); }
+.marketing-editor .ql-snow .ql-tooltip a.ql-action::after { content: var(--notice-edit); }
+.marketing-editor .ql-snow .ql-tooltip.ql-editing a.ql-action::after { content: var(--notice-save); }
+.marketing-editor .ql-snow .ql-tooltip a.ql-remove::before { content: var(--notice-remove); }
+
+@media (max-width: 576px) {
+  .marketing-notices > .ant-card-head { padding-inline: 12px; }
+  .marketing-notices > .ant-card-body { padding: 12px; }
+  .marketing-notices .ant-card-head-title { flex-basis: 100%; }
+  .marketing-notice-form .ant-modal-footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+  .marketing-editor .ql-snow .ql-tooltip {
+    left: 0 !important;
+    width: 100%;
+    box-sizing: border-box;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .marketing-editor .ql-snow .ql-tooltip input[type="text"] { max-width: 100%; }
+}
+
+:is(.marketing-redemptions, .marketing-redemption-drawer, .redemption-generate) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+:is(.marketing-redemptions, .marketing-redemption-drawer, .redemption-generate) :is(.ant-space, .ant-space-item, .ant-tag) {
+  min-width: 0;
+  max-width: 100%;
+}
+
+:is(.marketing-redemptions, .marketing-redemption-drawer, .redemption-generate) :is(.ant-tag, .ant-typography code) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+:is(.marketing-redemptions, .marketing-redemption-drawer, .redemption-generate, .marketing-confirmation) .ant-btn:not(.ant-btn-icon-only) {
+  max-width: 100%;
+  height: auto;
+  min-height: 32px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+
+:is(.marketing-redemptions, .marketing-redemption-drawer, .redemption-generate, .marketing-confirmation) .ant-btn-sm:not(.ant-btn-icon-only) {
+  min-height: 24px;
+}
+
+.marketing-redemptions .ant-table-cell :is(.ant-btn, .ant-tag) {
+  text-align: start;
+}
+
+.marketing-group-info,
+.marketing-voucher-info {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--ant-color-text-secondary);
+}
+
+.marketing-group-info {
+  margin-bottom: 16px;
+}
+
+.marketing-voucher-info {
+  background: var(--ant-color-bg-container);
+  border: 1px solid var(--ant-color-border-secondary);
+  border-radius: 8px;
+  padding: 10px 14px;
+}
+
+.marketing-redemption-drawer .ant-drawer-body > * {
+  flex-shrink: 0;
+}
+
+.marketing-redemption-drawer .ant-radio-group {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.marketing-redemption-drawer .ant-radio-button-wrapper {
+  display: inline-flex;
+  align-items: center;
+  height: auto;
+  min-height: 32px;
+  max-width: 100%;
+  padding: 5px 10px;
+  white-space: normal;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.marketing-confirmation.ant-popover {
+  max-width: min(360px, calc(100vw - 24px));
+  overflow-wrap: anywhere;
+}
+
+.marketing-confirmation .ant-popconfirm-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.redemption-generate .rg-page-head > :last-child,
+.redemption-generate .rg-code-row .ant-typography {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.redemption-generate .rg-usage button:focus-visible {
+  outline: 2px solid var(--ant-color-primary);
+  outline-offset: -2px;
+}
+
+@media (max-width: 576px) {
+  .marketing-search,
+  .marketing-search > .ant-space-item:first-child {
+    width: 100%;
+  }
+
+  .marketing-redemptions .mobile-list-heading .ant-btn {
+    padding-inline: 0;
+    text-align: start;
+  }
+
+  .marketing-redemption-drawer .ant-drawer-title,
+  .marketing-redemption-drawer .ant-drawer-header-title {
+    min-width: 0;
+  }
+
+  .marketing-redemption-drawer .ant-radio-group {
+    flex-direction: column;
+  }
+
+  .marketing-redemption-drawer .ant-radio-button-wrapper {
+    border: 1px solid var(--ant-color-border);
+    border-radius: 4px;
+    margin-block: 2px;
+  }
+
+  .marketing-redemption-drawer .ant-radio-button-wrapper-checked {
+    border-color: var(--ant-color-primary);
+  }
+
+  .marketing-redemption-drawer .ant-radio-button-wrapper::before {
+    display: none;
+  }
+
+  .redemption-generate .rg-section-body .ant-row {
+    row-gap: 6px;
+  }
+}
+
+.marketing-voucher-details {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ant-color-text-secondary);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.marketing-voucher-details summary {
+  cursor: pointer;
+}
+
+.marketing-voucher-details details[open] {
+  max-width: min(100%, 250px);
+}
+
+.notice-row { padding-block: 16px; border-top: 1px solid var(--ui-line); overflow-wrap: anywhere; }
+.notice-row header, .notice-controls, .notice-controls > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.notice-row header { align-items: baseline; }
+.notice-row header strong { font-size: 15px; flex: 1; min-width: 0; }
+.notice-row header .ant-tag { white-space: normal; margin: 0 6px 4px 0; }
+.notice-row small, .notice-dates { color: var(--ui-muted); font-variant-numeric: tabular-nums; font-size: 12px; }
+.notice-controls { margin-block: 10px; column-gap: 22px; }
+.notice-dates { display: grid; gap: 3px; margin-bottom: 14px; }
+.marketing-notice-form .ant-modal-body { max-height: 64dvh; overflow: auto; padding: 4px; }
+@media (max-width: 767px) {
+  .marketing-notices .ant-card-head .ant-card-head-title { flex: 1 1 6em; }
+  .marketing-notices .ant-btn { height: auto; min-height: 40px; white-space: normal; }
+  .marketing-notices .ant-card-extra { max-width: 100%; }
+  .marketing-notices .ant-card-extra .ant-btn { padding-inline: 12px; }
+  .marketing-notices .ant-list .ant-list-item { padding: 0; }
+  .marketing-notice-form .ql-toolbar.ql-snow button { min-height: 34px; min-width: 34px; padding: 7px; }
+  .marketing-notice-form .ql-editor { min-height: 144px; font-size: 16px; }
+}

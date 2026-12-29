@@ -1,0 +1,17 @@
+{
+  "status_code": "Status code",
+  "latency_ms": "Latency (ms)",
+  "preview_item": "Preview item {{index}} of {{total}}",
+  "copy_id": "Copy {{field}}",
+  "export_tip": "Export up to {{limit}} matching rows as CSV.",
+  "export_columns": "The file includes these {{total}} columns",
+  "export_limit": "The list has {{total}} rows. Only {{limit}} can be exported at a time. Narrow the date range or add filters to export all results.",
+  "task_missing": "Task not found. Refresh the list.",
+  "task_unavailable": "Task service is unavailable. Try again later.",
+  "sync_failed": "Couldn’t sync task status",
+  "cancel_failed": "Couldn’t cancel the task",
+  "cancel_unavailable": "The task can’t be cancelled in its current state. Refresh to check its status.",
+  "cancel_requested": "Cancellation requested. Waiting for a status update.",
+  "cancel_refunded": "Task cancelled. The reserved amount was returned.",
+  "cancelled": "Cancelled"
+}
