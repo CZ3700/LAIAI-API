@@ -1338,8 +1338,9 @@ const Channels: React.FC = () => {
     const timer = setInterval(() => {
       setMeltdownMap(prev => {
         const cur = prev[channelId];
-        const subs = cur?.sub_channels;
-        if (!subs?.some(s => s.is_melted && (s.remaining_seconds || 0) > 0)) return prev;
+        if (!cur) return prev;
+        const subs = cur.sub_channels;
+        if (!subs.some(s => s.is_melted && s.remaining_seconds > 0)) return prev;
         return {
           ...prev,
           [channelId]: {
@@ -4288,9 +4289,8 @@ const Channels: React.FC = () => {
                                       .map((p) => {
                                         const eff = getEffectiveUpstreamSchedule(p, configObj);
                                         const isGroupEnabled = eff.isGroupEnabled;
-                                        const meltInfo = editingChannel
-                                          ? meltdownMap[editingChannel.id]?.sub_channels.find(s => s.config_id === p.id)
-                                          : undefined;
+                                        const observed = editingChannel ? meltdownMap[editingChannel.id] : undefined;
+                                        const meltInfo = observed?.sub_channels.find(s => s.config_id === p.id);
                                         const isMelted = isGroupEnabled && !!(meltInfo?.is_melted || meltInfo?.is_demoted);
                                         const isDemoted = isMelted && !meltInfo?.is_melted;
                                         const remain = Number(meltInfo?.remaining_seconds || 0);
@@ -4333,7 +4333,7 @@ const Channels: React.FC = () => {
                                             )}
                                             {editingChannel && !meltInfo && isGroupEnabled && <Tag>熔断状态未知</Tag>}
                                             {isMelted && (
-                                              <Tag title={circuitObservation(meltdownMap[editingChannel.id])} color={isDemoted ? 'warning' : 'error'} style={{ margin: '0 0 0 6px', fontSize: 10, lineHeight: '14px', height: 16, padding: '0 4px', borderRadius: 2, flexShrink: 0 }}>
+                                              <Tag title={circuitObservation(observed)} color={isDemoted ? 'warning' : 'error'} style={{ margin: '0 0 0 6px', fontSize: 10, lineHeight: '14px', height: 16, padding: '0 4px', borderRadius: 2, flexShrink: 0 }}>
                                                 {isDemoted ? '降级' : meltInfo?.probing ? '探测中' : remain > 0 ? `熔断 ${formatMeltdownRemain(remain)}` : '熔断待探'}
                                               </Tag>
                                             )}
