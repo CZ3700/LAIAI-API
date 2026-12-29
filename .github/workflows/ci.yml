@@ -92,3 +92,19 @@ jobs:
         run: |
           npm ci --prefix web-react
           npm run build --prefix web-react
+          node --experimental-strip-types --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import { indexCircuits, circuitObservation, openCircuits, resetBody, clearedCount } from './web-react/src/pages/Channels/channelCircuits.ts'
+          const parent = {config_id:0, is_melted:true, is_demoted:true, remaining_seconds:5, revision:7, source:'redis', observed_at:'2026-12-29T00:00:00Z', probing:false}
+          const child = {...parent, config_id:8, remaining_seconds:0, revision:9}
+          const row = {channel_id:3, channel_meltdown:parent, sub_channels:[child, {...child,config_id:9,is_melted:false,is_demoted:false}]}
+          const shown = indexCircuits([row])[3]
+          assert.match(circuitObservation(shown), /Redis/)
+          assert.deepEqual(openCircuits(shown).map(s=>resetBody(shown,s)), [{config_id:0,expected_revision:7},{config_id:8,expected_revision:9}])
+          assert.equal(clearedCount({reset:true, revision:10, cleared_count:1},9),1)
+          assert.throws(()=>clearedCount({error:'circuit revision changed',revision:10},9))
+          const missing = indexCircuits([{...row,channel_meltdown:{...parent,source:'unknown'}}])[3]
+          assert.match(circuitObservation(missing),/未知/)
+          assert.deepEqual(openCircuits(missing),[])
+          console.log('R08 console contract OK')
+          NODE
