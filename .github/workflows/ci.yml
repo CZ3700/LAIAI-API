@@ -385,7 +385,7 @@ jobs:
           fi
       - name: Shell script syntax check
         run: |
-          for script in infra/deploy.sh infra/backup.sh infra/release-manifest.sh infra/entrypoint.sh \
+          for script in infra/deploy.sh infra/backup.sh infra/backup-verify.sh infra/release-manifest.sh infra/entrypoint.sh \
             scripts/relay-conformance/packaging/{image,ci-image}.sh; do
             bash -n "$script"
           done
