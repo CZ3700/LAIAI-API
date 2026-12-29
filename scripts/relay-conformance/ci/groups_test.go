@@ -199,3 +199,60 @@ func TestGroupPollTiming(t *testing.T) {
 		t.Fatal("ambiguous or unrelated measurement")
 	}
 }
+
+func TestGroupProviderWindow(t *testing.T) {
+	const top = "TestSpecR10SharedRates"
+	const sample = "    media_review_test.go:299: PROVIDER_SAMPLE statuses=202,202,429,503 minutes=1 used=2 before=2 after=2\n"
+	const want = "r10-provider statuses=202,202,429,503 minutes=1 used=2 before=2 after=2\n"
+	run := func(name, action string, samples ...string) string {
+		t.Helper()
+		var stream, summary strings.Builder
+		enc := json.NewEncoder(&stream)
+		write := func(test, kind, output string) {
+			t.Helper()
+			if err := enc.Encode(map[string]string{"Action": kind, "Test": test, "Output": output}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		base, _, child := strings.Cut(name, "/")
+		write(base, "run", "")
+		if child {
+			write(name, "run", "")
+		}
+		for _, line := range samples {
+			write(name, "output", line)
+		}
+		write(name, action, "")
+		if child {
+			write(base, "pass", "")
+		}
+		write("", "pass", "")
+		_, err := receipts(strings.NewReader(stream.String()), []string{base}, &summary, ".")
+		if (err != nil) != (action == "fail") || err != nil && strings.Contains(err.Error(), "PRIVATE") ||
+			strings.Contains(summary.String(), "PRIVATE") {
+			t.Fatal("unexpected verdict or raw provider detail")
+		}
+		return summary.String()
+	}
+	if run(top, "pass", sample) != want {
+		t.Fatal("missing dispatch outcome")
+	}
+	bad := "media_review_test.go:275: PROVIDER_SAMPLE statuses=202,202,202,503 minutes=2 used=3 before=3 after=3"
+	if run(top, "fail", "PRIVATE", bad) != "r10-provider statuses=202,202,202,503 minutes=2 used=3 before=3 after=3\n" {
+		t.Fatal("lost pre-disconnect evidence")
+	}
+	for _, line := range []string{
+		sample + "PRIVATE", "PRIVATE" + sample, strings.Replace(sample, "299:", "0:", 1),
+		strings.Replace(sample, "media_review", "other", 1), strings.Replace(sample, "429", "999", 1),
+		strings.Replace(sample, "2 after", "2 PRIVATE after", 1), strings.Replace(sample, "used=2", "used=20", 1),
+		strings.Replace(sample, "503", "PRIVATE", 1), strings.Replace(sample, "1 used", "-1 used", 1),
+	} {
+		if run(top, "fail", line) != "" {
+			t.Fatal("unexpected provider diagnostics")
+		}
+	}
+	if run(top+"/PRIVATE", "fail", sample) != "" || run("TestAnother", "pass", sample) != "" ||
+		run(top, "pass", sample, sample) != "" || strings.Contains(run(top, "skip", sample), "r10-provider") {
+		t.Fatal("sample outside its single completed fixture")
+	}
+}
