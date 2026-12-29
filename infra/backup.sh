@@ -33,7 +33,7 @@ decode() {
 }
 
 # Check every producer status even when a downstream command received valid bytes.
-docker exec "$container" pg_dump -w --lock-wait-timeout=3s -U "$owner" -d "$database" |
+docker exec -e PGOPTIONS=-cdefault_transaction_read_only=on "$container" pg_dump -w --lock-wait-timeout=3s -U "$owner" -d "$database" |
   gzip | encode > "$tmp"
 if ! decode | gzip -dc | tail -n 10 | grep -Fx -- '-- PostgreSQL database dump complete' >/dev/null; then
   echo 'PostgreSQL dump incomplete or undecodable' >&2
