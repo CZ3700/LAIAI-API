@@ -190,6 +190,37 @@ const pollCase = "TestM03Leases/1000_without_wakeups"
 
 var pollSample = regexp.MustCompile(`^[ \t]*media_m03_test\.go:[1-9][0-9]{0,6}: POLL_SAMPLE p95_ns=([1-9][0-9]{0,10}) max_ns=([1-9][0-9]{0,10})\n?$`)
 
+const providerCase = "TestSpecR10SharedRates"
+
+var providerSample = regexp.MustCompile(`^[ \t]*media_review_test\.go:[1-9][0-9]{0,6}: PROVIDER_SAMPLE statuses=([1-5][0-9]{2}),([1-5][0-9]{2}),([1-5][0-9]{2}),([1-5][0-9]{2}) minutes=([0-4]) used=([0-4]) before=([0-4]) after=([0-4])\n?$`)
+
+// A shared rate failure can predate the disconnect. Rebuild only this
+// four-request fixture's numeric outcome, even if its final verdict is fail.
+type providerProgress struct {
+	samples int
+	values  [8]int
+}
+
+func (p *providerProgress) record(action, output string, summary io.Writer) error {
+	switch action {
+	case "output":
+		if m := providerSample.FindStringSubmatch(output); m != nil {
+			p.samples++
+			for i := range p.values {
+				p.values[i], _ = strconv.Atoi(m[i+1])
+			}
+		}
+	case "pass", "fail":
+		if p.samples == 1 {
+			v := p.values
+			_, err := fmt.Fprintf(summary, "r10-provider statuses=%d,%d,%d,%d minutes=%d used=%d before=%d after=%d\n",
+				v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7])
+			return err
+		}
+	}
+	return nil
+}
+
 type testProgress struct {
 	child        int
 	sites        []string
@@ -251,6 +282,7 @@ func receipts(stream io.Reader, tests []string, summary io.Writer, cwd string) (
 	for _, name := range tests {
 		state[name] = "pending"
 	}
+	var provider providerProgress
 	active := make(map[string]*testProgress)
 	children := make(map[string]int)
 	decoder := json.NewDecoder(stream)
@@ -265,8 +297,14 @@ func receipts(stream io.Reader, tests []string, summary io.Writer, cwd string) (
 			return 0, errors.New("malformed or trailing server event")
 		}
 		name, _, child := strings.Cut(event.Test, "/")
-		if p := active[event.Test]; event.Test == pollCase && p != nil {
-			if err := p.poll(event.Action, event.Output, summary); err != nil {
+		if p := active[event.Test]; p != nil {
+			switch event.Test {
+			case pollCase:
+				err = p.poll(event.Action, event.Output, summary)
+			case providerCase:
+				err = provider.record(event.Action, event.Output, summary)
+			}
+			if err != nil {
 				return 0, err
 			}
 		}
