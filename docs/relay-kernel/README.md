@@ -1,6 +1,6 @@
 # 模型中转内核实施清单
 
-本批先看[交付范围与停止条件](组合版本1570060e验收.md#本批的交付范围与停止条件)。从[组合验收与放行](组合验收与放行.md)查看受检版本、CI 结果、已知失败和上线条件。早期分支与修复经过见[分阶段交付记录](交付记录.md)。
+本轮以[交付候选与人工批准条件](交付候选.md)为准。上轮的[交付范围与停止条件](组合版本1570060e验收.md#本批的交付范围与停止条件)及[组合验收与放行](组合验收与放行.md)记录历史受检版本、CI 结果、已知失败和上线条件。早期分支与修复经过见[分阶段交付记录](交付记录.md)。
 
 原 51 项内核计划的 [202 条核对明细](验收明细/README.md) 保留历史提交、固定测试回执及仍需验证的三项指标。
 
@@ -8,7 +8,7 @@
 
 内核以 `be8e318` 为旧版对照，合并候选纳入了主线 `d1d265d2`。架构与运行时约定见[整体架构设计](../整体架构设计.md#2026-12-27-中转内核增量改造契约)。这里按原 56 项计划定位实现、验收与剩余边界。提交、测试通过、第三方真实可用和线上放量是四件独立的事。
 
-- P、R、M、E 共 51 项有实现或验收设施。R14 的交付物是可复核的对照实验，判定由实际观测决定。F01 至 F05 保持暂停，未进入首页和 UI 开发。
+- P、R、M、E 共 51 项有实现或验收设施。R14 的交付物是可复核的对照实验，判定由实际观测决定。F01 至 F05 保持暂停。管理端只修复 [R08 原有操作](渠道熔断重置.md)。
 - 每项的用例链接指向源码。完整名称为 `Test` 加编号和链接文字。另有 24 个历史用例。对应关系见 [固定清单](../../scripts/relay-conformance/cases.tsv)，版本、结果、异常与缺口见 [本轮验收记录](验收记录-20261227.md)。
 - [验证与回退手册](验证与回退.md)列出默认开关、行为变化、迁移演练和复跑命令。演练使用独立的合成数据和模拟上游。
 - 若旧库停在 0011，先看[从 0011 到 0027](从0011到0027.md)，用[只读结构检查](../../scripts/relay-conformance/upgrade/pg-layout.sql)确认版本与关键关系。旧进程无法直接向 0014 的新结构写入。
@@ -45,7 +45,7 @@
 | **R05　从有效终态判断成功，单独记录交付**<br>[attempt_result](../../core/internal/relay/attempt_result.go) · [complete_json](../../core/internal/relay/complete_json.go) · [protocol_event](../../core/internal/relay/protocol_event.go) · [translated_events](../../core/internal/relay/translated_events.go) | 把供应商终态、已写出、实际交付和重试许可分别记录。 | 半段正常 EOF、空事件、客户端写失败和错误工具索引均不能假成功，已交付的字节必须保留事实。<br>用例　[TerminalMatrix](../../core/internal/relay/attempt_result_test.go) · [CommitBoundary](../../core/internal/relay/attempt_result_test.go) |
 | **R06　统一提交边界、可重放判定和重试预算**<br>[retry_policy](../../core/internal/relay/retry_policy.go) · [credential_dispatch](../../core/internal/relay/credential_dispatch.go) | 同一逻辑请求共用派发预算，按操作、错误来源、已提交状态、凭据和池判断能否重放。 | 显式拒绝、接收池耗尽、提交后截断和副作用不明分开验。上限调低也不重发不可逆动作。<br>用例　[ReplaySafety](../../core/internal/relay/retry_policy_test.go) · [GlobalBudget](../../core/internal/relay/retry_policy_test.go) · [DelayedError](../../core/internal/relay/retry_policy_test.go) |
 | **R07　首有效帧、取消传播和慢客户端隔离**<br>[stream_watch](../../core/internal/relay/stream_watch.go) · [frame_admission](../../core/internal/relay/frame_admission.go) | 首个有效内容、空闲期限、下行写入和客户端取消分别控制。 | 响应头、注释及无意义增量不抵首帧。慢读受限，不妨碍同场正常连接，检查 HTTP/1 与 HTTP/2。<br>用例　[HeaderThenStall](../../core/internal/relay/stream_watch_test.go) · [SlowConsumerIsolation](../../core/internal/relay/stream_watch_test.go) |
-| **R08　两实例共用熔断状态，管理端真实控制**<br>[breaker](../../core/internal/relay/breaker.go) · [breaker_admin](../../core/internal/server/breaker_admin.go) | 共享冷却与探测所有权，凭据与渠道分层。管理操作核对版本。 | 两节点半开只发一探，旧管理请求不能覆盖新状态。客户端错误不清空目标失败历史。<br>用例　[SingleProbeAcrossNodes](../../core/internal/relay/breaker_test.go) · [ResetCAS](../../core/internal/server/breaker_admin_test.go) |
+| **R08　两实例共用熔断状态，管理端真实控制**<br>[breaker](../../core/internal/relay/breaker.go) · [breaker_admin](../../core/internal/server/breaker_admin.go) | 共享冷却与探测所有权，凭据与渠道分层。[管理操作](渠道熔断重置.md)核对目标和版本。 | 两节点半开只发一探，旧管理请求不能覆盖新状态。客户端错误不清空目标失败历史。<br>用例　[SingleProbeAcrossNodes](../../core/internal/relay/breaker_test.go) · [ResetCAS](../../core/internal/server/breaker_admin_test.go) |
 | **R09　统一容量令牌，限制过载传播**<br>[capacity](../../core/internal/admission/capacity.go) · [entrance](../../core/internal/admission/entrance.go) · [bulkhead](../../core/internal/relay/bulkhead.go) | 总量、组织、目标与工作负载分池，可选本机、静态分片或 Redis 租约。 | 覆盖解析期、排队、流、任务、轮询、WS。丢租停止工作，静态分片须正确分配唯一节点号。<br>用例　[LeaseLifetime](../../core/internal/server/inflight_lease_test.go) · [PoolIsolation](../../core/internal/relay/bulkhead_test.go) |
 | **R10　覆盖子配置的并发速率控制**<br>[windows](../../core/internal/admission/windows.go) · [reservation](../../core/internal/admission/reservation.go) · [token_window](../../core/internal/relay/token_window.go) | 按窗口原子授权，覆盖子配置、计数、厂商和令牌预留。 | 校验冷启动、并发、跨分钟和断连。依赖故障时保护共享额度，可能拒绝原来会放行的请求。<br>用例　[AdmissionWindows](../../core/internal/relay/tpm_test.go) · [RedisDegraded](../../core/internal/relay/tpm_test.go) |
 | **R11　分离会话续接与缓存亲和**<br>[affinity](../../core/internal/relay/affinity.go) · [affinity_rule](../../core/internal/relay/affinity_rule.go) · [response_binding](../../core/internal/relay/response_binding.go) | 严格续接和可退让的亲和分别维护，驱逐按实际目标及范围生效。 | 并发首次绑定、跨节点失效、凭据变化与重连分别回放。严格绑定不得静默换目标。<br>用例　[StrictVsSoft](../../core/internal/relay/affinity_test.go) · [CrossNodeEviction](../../core/internal/relay/affinity_test.go) |
