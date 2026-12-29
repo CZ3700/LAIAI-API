@@ -47,6 +47,9 @@ PG_REGRESSIONS = (
     ("settlement", "server", "TestR14PGReserveUsageBoundary"),
     ("settlement", "server", "TestR14PGReserveUsageRace"),
     ("settlement", "server", "TestR14PGReserveUsageAbort"),
+    ("dispatch", "relay", "TestPGCredentialRefreshLease"),
+    ("dispatch", "relay", "TestE10DispatchPrimaryAuthority"),
+    ("dispatch", "relay", "TestE10PGDispatchEnrollment"),
 )
 
 
