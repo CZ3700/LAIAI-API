@@ -151,6 +151,15 @@ interface AliasEditorProps {
 export function AliasEditor({ choices, targets, enabled, onEnable, aliases, targetAliases, setAliases, setTargetAliases }: AliasEditorProps) {
   const { t } = useTranslation();
   const heading = useId();
+  // Keep an existing rule's input mounted while its value is cleared or replaced.
+  const [savedKeys] = useState(() => {
+    const selected = new Set(choices.flatMap(item => [item.key, item.model]));
+    return Object.keys(targets ? targetAliases : aliases).filter(key => !selected.has(key));
+  });
+  const selected = new Set(choices.flatMap(item => [item.key, item.model]));
+  const extraRules = savedKeys.filter(key => !selected.has(key)).map(key => ({
+    key, model: key, name: t('ui_channels.other_mapping'),
+  }));
   return (
     <section className="channel-options channel-editor-panel" aria-labelledby={heading}>
       <div className="channel-model-toggle">
@@ -158,11 +167,12 @@ export function AliasEditor({ choices, targets, enabled, onEnable, aliases, targ
         <Switch aria-label={t('channels.mapping_title')} checked={enabled} onChange={onEnable} />
       </div>
       <p className="channel-help">
-        {!enabled ? t('ui_channels.mapping_disabled') : targets ? t('ui_channels.ha_mapping_hint') : t('ui_channels.mapping_hint')}
+        {!enabled ? t('ui_channels.mapping_disabled') : extraRules.length ? t('ui_channels.rules_hint')
+          : targets ? t('ui_channels.ha_mapping_hint') : t('ui_channels.mapping_hint')}
       </p>
       {enabled && (targets?.length === 0
         ? <p className="channel-help">{t('ui_channels.select_ha_first')}</p>
-        : <ModelFields choices={choices} render={({ key, model }) => targets ? (
+        : <ModelFields choices={[...choices, ...extraRules]} render={({ key, model }) => targets ? (
           <div className="channel-field-grid">
             {targets.map(({ id, name }) => (
               <label className="channel-field" key={id}>

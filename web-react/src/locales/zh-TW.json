@@ -2270,7 +2270,7 @@
     "balance_after": "結餘 ($)",
     "delta": "變動 ($)",
     "held": "凍結中 ($)",
-    "ledger": "資金流水 (Ledger)",
+    "ledger": "資金流水",
     "method": "支付方式",
     "order_created": "儲值訂單已建立",
     "pay_disabled_notice": "目前帳戶已禁止線上儲值，如需儲值請聯繫管理員處理。",

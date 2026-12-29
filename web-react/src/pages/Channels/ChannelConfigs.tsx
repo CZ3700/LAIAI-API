@@ -1,4 +1,3 @@
-import { localizeClassificationName } from '../../utils/language';
 import { preferences } from '../../utils/preferences';
 import React, { useEffect, useState, useMemo } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
@@ -9,7 +8,7 @@ import { TableStickyHorizontalScroll } from '../../components/TableStickyHorizon
 import { PlusOutlined, EditOutlined, DeleteOutlined, SyncOutlined, ClearOutlined, StopOutlined, PlayCircleOutlined, SettingOutlined, CheckSquareOutlined, CheckCircleOutlined, CopyOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
-import { activateWithKeyboard, localizedQuotaError, matchesProviderName, quotaOrder, useLocalizedErrors } from './channelLabels';
+import { channelProviderLabel, activateWithKeyboard, localizedQuotaError, matchesProviderName, quotaOrder, useLocalizedErrors } from './channelLabels';
 import './channelControls.css';
 import dayjs from 'dayjs';
 import request from '../../utils/request';
@@ -1845,44 +1844,6 @@ const ChannelConfigs: React.FC = () => {
           display: none !important;
           height: 0 !important;
         }
-        .channel-configs-table .ant-table-thead {
-          background: ${isLight ? '#f9fafb' : '#18181b'} !important;
-        }
-        .channel-configs-table .ant-table-thead > tr {
-          height: 28px !important;
-          background: ${isLight ? '#f9fafb' : '#18181b'} !important;
-        }
-        .channel-configs-table .ant-table-thead > tr > th,
-        .channel-configs-table .ant-table-thead > tr > th.ant-table-cell {
-          padding: 3px 8px !important;
-          height: 28px !important;
-          line-height: 20px !important;
-          font-size: 12px !important;
-          font-weight: 600 !important;
-          white-space: nowrap !important;
-          background: ${isLight ? '#f9fafb' : '#18181b'} !important;
-          border-bottom: 1px solid ${isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.08)'} !important;
-          color: ${isLight ? '#64748b' : '#a1a1aa'} !important;
-        }
-        .channel-configs-table .ant-table-thead .ant-table-column-sorters {
-          padding: 0 !important;
-          margin: 0 !important;
-          height: 20px !important;
-          display: inline-flex !important;
-          align-items: center !important;
-        }
-        .channel-configs-table .ant-table-thead .ant-table-column-title {
-          line-height: 20px !important;
-          font-size: 12px !important;
-          font-weight: 600 !important;
-        }
-        .channel-configs-table .ant-table-thead .ant-table-column-sorter {
-          margin-inline-start: 3px !important;
-          font-size: 9px !important;
-        }
-        .channel-configs-table .ant-table-thead > tr > th::before {
-          display: none !important;
-        }
         .channel-configs-table .ant-table-tbody {
           margin: 0 !important;
           padding: 0 !important;
@@ -2055,7 +2016,7 @@ const ChannelConfigs: React.FC = () => {
               { key: 'all', label: t('common.all'), count: configs.length },
               ...allProviders.map(p => ({
                 key: p.name,
-                label: localizeClassificationName(p, i18n.language, t),
+                label: channelProviderLabel(p, i18n.language, t),
                 count: configs.filter(ch => (ch.provider_type || '').trim() === p.name).length,
               })),
               {
@@ -2259,7 +2220,7 @@ const ChannelConfigs: React.FC = () => {
                 )}
               </CardRow>
               <CardRow label={t('ui_channels.provider_listing')}>
-                {localizeClassificationName({ name: record.provider_type }, i18n.language, t) || '-'}
+                {channelProviderLabel({ name: record.provider_type }, i18n.language, t) || '-'}
               </CardRow>
               <CardRow label={t('ui_channels.routing')}>{renderScheduleCell(record)}</CardRow>
               <CardRow label={t('ui_channels.endpoint_url')}><Text code style={{ fontSize: 12 }}>{record.base_url}</Text></CardRow>
@@ -2399,7 +2360,7 @@ const ChannelConfigs: React.FC = () => {
               <Select
                 allowClear
                 placeholder={t('ui_channels.select_provider')}
-                options={activeProviders.map(p => ({ label: localizeClassificationName(p, i18n.language, t), value: p.name }))}
+                options={activeProviders.map(p => ({ label: channelProviderLabel(p, i18n.language, t), value: p.name }))}
                 dropdownRender={(menu) => (
                   <>
                     {menu}

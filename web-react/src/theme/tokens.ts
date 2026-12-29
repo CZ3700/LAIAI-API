@@ -7,6 +7,8 @@ const light = {
   accent: '#a34c30', tint: '#f6e9df', tintHover: '#f3e2d6', focus: '#97452c',
   primaryHover: '#383b32', primaryActive: '#12130f', menu: '#505348', info: '#476b80',
   success: '#397452', warning: '#8a5d1d', error: '#ac3c31',
+  infoBg: '#edf2f4', successBg: '#eef5ef', warningBg: '#faf2e4', errorBg: '#fbeeea',
+  infoLine: '#c7d7df', successLine: '#c2d9ca', warningLine: '#e5d2ae', errorLine: '#ebc6be',
 };
 const dark = {
   canvas: '#181916', panel: '#22231f', raised: '#2b2d27', ink: '#f3f1e8',
@@ -14,6 +16,8 @@ const dark = {
   accent: '#eba785', tint: '#3b2b23', tintHover: '#50372a', focus: '#f5b695',
   primaryHover: '#e2e1d6', primaryActive: '#fffefa', menu: '#d0d1c6', info: '#94bed4',
   success: '#89cbaa', warning: '#edc38e', error: '#ff9386',
+  infoBg: '#232e33', successBg: '#222f28', warningBg: '#332d22', errorBg: '#392724',
+  infoLine: '#3d535e', successLine: '#375747', warningLine: '#614c31', errorLine: '#704139',
 };
 
 const palette = (mode: ThemeMode) => mode === 'light' ? light : dark;
@@ -35,6 +39,14 @@ export function getAntdThemeTokens(mode: ThemeMode) {
     colorSuccess: p.success,
     colorWarning: p.warning,
     colorError: p.error,
+    colorInfoBg: p.infoBg,
+    colorSuccessBg: p.successBg,
+    colorWarningBg: p.warningBg,
+    colorErrorBg: p.errorBg,
+    colorInfoBorder: p.infoLine,
+    colorSuccessBorder: p.successLine,
+    colorWarningBorder: p.warningLine,
+    colorErrorBorder: p.errorLine,
     colorSuccessText: p.success,
     colorWarningText: p.warning,
     colorErrorText: p.error,

@@ -16,6 +16,7 @@ const pages = ['./', './components/'].flatMap(dir => readdirSync(new URL(dir, im
 const sources = pages.map(file => ts.createSourceFile(file, read(file), ts.ScriptTarget.Latest, true));
 const resources = Object.fromEntries(uiLanguages.map(language => [language, {
   translation: JSON.parse(read('../../locales/' + language + '.json')),
+  model_marketplace: JSON.parse(read('../Plugins/ModelMarketplace/locales/' + language + '.json')),
   console: { ui_channels: labels(language) },
 }]));
 const at = node => {
@@ -58,12 +59,14 @@ test('Channel screens translate visible labels, excluding wire values and exampl
 });
 
 test('Static translation calls resolve in every language and supply the required parameters', () => {
-  const dictionaries = Object.values(resources).map(pack => ({ ...pack.translation, ...pack.console }));
+  const dictionaries = Object.values(resources).map(pack => ({
+    ...pack.translation, ...pack.console, model_marketplace: pack.model_marketplace,
+  }));
   function visit(node) {
     if (ts.isCallExpression(node) && ['t', 'i18n.t'].includes(node.expression.getText()) &&
         node.arguments[0] && ts.isStringLiteralLike(node.arguments[0])) {
       const [key, options] = node.arguments;
-      const values = dictionaries.map(dict => key.text.split('.').reduce((value, part) => value?.[part], dict));
+      const values = dictionaries.map(dict => key.text.split(/[.:]/).reduce((value, part) => value?.[part], dict));
       assert.ok(values.every(value => typeof value === 'string'), at(key) + ' missing ' + key.text);
       const params = options && ts.isObjectLiteralExpression(options) ? options.properties.map(p => p.name?.getText()) : [];
       for (const name of fields(values[0])) assert.ok(params.includes(name), at(key) + ' missing ' + name);
@@ -87,6 +90,9 @@ test('Switching language resolves shared and channel-specific labels without rep
     assert.equal(t('common.save'), resources[language].translation.common.save);
     assert.equal(matchesProviderName('火山引擎', t('models.sys_names.volcengine'), language, t), true);
     assert.equal(matchesProviderName('火山引擎', '火山', language, t), true);
+    assert.equal(matchesProviderName('兼容', local.compatible, language, t), true, language);
+    assert.equal(matchesProviderName('官方', local.official, language, t), true, language);
+    assert.equal(matchesProviderName('官方服务 A&B', 'A&B', language, t), true);
     assert.equal(matchesProviderName('Custom A&B', 'custom', language, t), true);
     assert.equal(matchesProviderName('Custom A&B', 'volcengine', language, t), false);
     assert.ok(t('ui_channels.model_linked', { channel: '客户分组 A&B' }).includes('客户分组 A&B'));

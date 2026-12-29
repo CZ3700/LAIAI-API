@@ -396,12 +396,10 @@ a.console-brand {
   .log-page form:has(.log-range-trigger) > div > :is(.ant-input-affix-wrapper, .ant-select) { width: 100% !important; }
   .console-content .catalog-actions.ant-space { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; gap: 8px; }
   .catalog-actions > .ant-space-item { min-width: 0; }
-  .catalog-actions > .ant-space-item:has(.ant-input, .ant-select, .ant-segmented),
-  .channel-actions > .ant-space-item:last-child { grid-column: 1 / -1; }
+  .catalog-actions > .ant-space-item:has(.ant-input, .ant-select, .ant-segmented) { grid-column: 1 / -1; }
   .catalog-actions > .ant-space-item > :is(.ant-input-affix-wrapper,.ant-input-search,.ant-select,.ant-btn) { width: 100% !important; }
   .catalog-actions > .ant-space-item > .ant-btn { min-height: 38px; height: auto; white-space: normal; line-height: 1.25; }
   .catalog-actions .ant-segmented { max-width: 100%; overflow-x: auto; }
-  .channel-actions > .ant-space-item:nth-child(2) { grid-area: 2 / 1 / 3 / 3; }
 }
 
 .console-notices article { padding: 16px 0; overflow-wrap: anywhere; }

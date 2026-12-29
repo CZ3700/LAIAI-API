@@ -691,5 +691,14 @@
   "stream_max_duration": "串流請求總時長上限",
   "limit_invalid_count": "請輸入正整數",
   "limit_invalid_duration": "請輸入大於零的時長，例如 30 或 500ms",
-  "rule_for_channel": "僅影響此渠道。個別模型的設定優先。"
+  "rule_for_channel": "僅影響此渠道。個別模型的設定優先。",
+  "check_mapping": "檢查對應規則",
+  "scanned_channels": "已檢查 {{total}} 個平台渠道",
+  "mapping_conflicts": "以下模型符合多條舊規則，指向不同上游名稱。編輯模型的精確別名即可排除衝突。",
+  "no_mapping_conflicts": "未發現舊版正規表示式對應衝突。",
+  "routes_changed": "檢查期間路由已更新，請重新檢查。",
+  "other_mapping": "其他已存規則",
+  "existing_direct": "沿用原直連設定",
+  "rules_hint": "精確別名優先。模型別名留空時沿用符合的規則，清空現有規則的值會移除該規則。",
+  "direct_connection": "直連"
 }

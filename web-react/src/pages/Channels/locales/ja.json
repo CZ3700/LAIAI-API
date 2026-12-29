@@ -691,5 +691,14 @@
   "stream_max_duration": "最大ストリーム時間",
   "limit_invalid_count": "正の整数を入力してください",
   "limit_invalid_duration": "30 や 500ms など、正の時間を入力してください",
-  "rule_for_channel": "このチャネルのみに適用し、モデルごとの設定を優先します。"
+  "rule_for_channel": "このチャネルのみに適用し、モデルごとの設定を優先します。",
+  "check_mapping": "マッピングを確認",
+  "scanned_channels": "確認済みのプラットフォームチャネル数 · {{total}}",
+  "mapping_conflicts": "複数の旧ルールで上流のモデル名が異なります。対象のモデルに完全一致の別名を設定してください。",
+  "no_mapping_conflicts": "従来の正規表現ルールに競合は見つかりませんでした。",
+  "routes_changed": "確認中にルーティングが更新されました。再度確認してください。",
+  "other_mapping": "その他の保存済みルール",
+  "existing_direct": "既存の直接接続を使用",
+  "rules_hint": "完全一致の別名が優先されます。空欄の場合は一致するルールを使用します。保存済みルールの値を消すとそのルールが削除されます。",
+  "direct_connection": "直接接続"
 }

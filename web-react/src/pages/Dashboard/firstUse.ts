@@ -2,6 +2,7 @@ import type { DashboardStats } from '../../types';
 
 export type AccountUsage = {
   balance: string | number;
+  available_balance?: string | number;
   held: string | number;
   total_recharged: string | number;
   total_consumed: string | number;

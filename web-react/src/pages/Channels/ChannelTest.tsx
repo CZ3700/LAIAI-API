@@ -1,5 +1,5 @@
 import './channelControls.css';
-import { activateWithKeyboard } from './channelLabels';
+import { channelProviderLabel, activateWithKeyboard } from './channelLabels';
 import { preferences } from '../../utils/preferences';
 import React, { useEffect, useRef, useState } from 'react';
 import { parseProbeBody, probeJobs, runProbeQueue, type ProbeJob } from './probeQueue';
@@ -801,7 +801,7 @@ const ChannelTest: React.FC = () => {
                                                                     {sc.name}
                                                                 </button>
                                                                 <span style={{ fontSize: 10, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-                                                                    {sc.provider_type ? `(${localizeClassificationName({ name: sc.provider_type }, i18n.language, t)})` : ''} {(sc as any).yid ? `YID: ${(sc as any).yid}` : `ID: ${sc.id}`}
+                                                                    {sc.provider_type ? `(${channelProviderLabel({ name: sc.provider_type }, i18n.language, t)})` : ''} {(sc as any).yid ? `YID: ${(sc as any).yid}` : `ID: ${sc.id}`}
                                                                 </span>
                                                                 {(sc as any).status !== undefined && (sc as any).status !== 1 && (
                                                                     <Tag color="error" style={{ margin: 0, fontSize: 10, borderRadius: 4 }}>{t('common.disabled')}</Tag>

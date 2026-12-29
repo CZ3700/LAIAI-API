@@ -1366,6 +1366,9 @@ body:has(.laiai-console-shell) .ant-tag:not(.ant-tag-checkable, .ant-tag-has-col
 .mobile-card-actions .ant-btn {
   min-height: 34px;
 }
+.mobile-list-loading { text-align: center; padding: 48px 0; }
+.mobile-list-results { scroll-margin-block-start: 72px; }
+.mobile-list-results:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 3px; }
 @media (max-width: 767px), (pointer: coarse) {
   .laiai-console-shell .ant-btn > span:not(.ant-btn-icon) {
     text-wrap: balance;

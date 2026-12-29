@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { targetChanges, updateTargetStatus, selectedTargetIds } from './targetSettings.ts';
+import { channelSource, canRetainDirect, targetChanges, updateTargetStatus, selectedTargetIds } from './targetSettings.ts';
 
 const base = { status: 1, rpm_limit: 0, model_mapping: {} };
 const config = {
@@ -35,4 +35,30 @@ test('switching one upstream never overwrites another setting or mutates a draft
   assert.deepEqual(targetChanges(config, updateTargetStatus(draft, 10, false)), []);
   assert.deepEqual(targetChanges(config, { ...config, ha_model_mapping: { abyss: config.ha_model_mapping.abyss, tidal: config.ha_model_mapping.tidal } }), []);
   assert.deepEqual(updateTargetStatus({ upstream_overrides: { 3: { status: 0 } } }, 3, true).upstream_overrides, {});
+});
+
+test('only an unchanged legacy direct channel can retain its original upstream', () => {
+  const url = 'https://example.invalid';
+  const saved = { provider_type: 'openai', base_url: url };
+  assert.equal(canRetainDirect(saved, 'openai', null, url), true);
+  for (const channel of [null, { ...saved, preset_id: 1 }, { ...saved, base_url: '' }]) {
+    assert.equal(canRetainDirect(channel, 'openai', null, url), false);
+  }
+  assert.equal(canRetainDirect(saved, 'openai', 1, url), false);
+  assert.equal(canRetainDirect(saved, 'openai', null, url + '/new'), false);
+  assert.equal(canRetainDirect(saved, 'custom', null, url), false);
+  for (const type of ['high_availability_group', 'volcengine', 'comfyui']) {
+    assert.equal(canRetainDirect({ ...saved, provider_type: type }, type, null, url), false);
+  }
+});
+
+test('source badges and filters distinguish direct connections from preset and empty channels', () => {
+  const direct = { provider_type: 'openai', base_url: 'https://example.invalid' };
+  assert.equal(channelSource(direct), 'direct');
+  assert.equal(channelSource({ ...direct, base_url: '' }), 'unbound');
+  assert.equal(channelSource({ ...direct, preset_id: 9 }), 'preset');
+  assert.equal(channelSource({ ...direct, provider_type: 'high_availability_group', preset_id: 9 }), 'ha');
+  assert.equal(channelSource({ ...direct, provider_type: 'volcengine' }), 'volcengine');
+  assert.equal(channelSource({ ...direct, provider_type: 'comfyui' }), 'comfyui');
+  assert.equal(channelSource({ ...direct, provider_type: 'volcengine', preset_id: 9 }), 'preset');
 });

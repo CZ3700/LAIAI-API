@@ -1,6 +1,25 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { currencyOffer, currencyFormatter, currencyScope } from './displayCurrency.ts';
+import { currencyOffer, currencyFormatter, currencyScope, walletPlaces } from './displayCurrency.ts';
+import { currencyCopy } from './currencyCopy.ts';
+
+test('USD wallet figures preserve ledger precision without adding unnecessary trailing zeroes', () => {
+  const usd = currencyFormatter('USD', null);
+  for (const [raw, expected] of [
+    ['1.20000000', '$1.20'], ['-0.00000008', '−$0.00000008'], [8e-8, '$0.00000008'],
+    ['123456789123.00000112', '$123456789123.00000112'], ['0', '$0.00'], [null, '—'],
+  ]) assert.equal(usd.format(raw, walletPlaces(raw)), expected);
+});
+
+test('all languages identify spendable credit and non-transfer entries', () => {
+  const labels = new Set();
+  for (const lang of ['zh', 'zh-TW', 'en', 'es', 'pt', 'ja', 'ko', 'th', 'vi']) {
+    const copy = currencyCopy(lang);
+    for (const key of ['available', 'capture', 'grant', 'expire']) assert.ok(copy[key]?.trim());
+    labels.add(copy.available);
+  }
+  assert.equal(labels.size, 9);
+});
 import { createCurrencyStore } from './currencyStore.ts';
 
 const config = { currency_display_enabled: true, cny_per_usd: '7.3' };

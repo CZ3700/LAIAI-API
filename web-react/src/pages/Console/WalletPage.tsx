@@ -12,8 +12,10 @@ import {
 import { estimateCredit, checkoutCredit, type BonusTier } from './topupBonus';
 import { accountCopy } from '../Auth/accountCopy';
 import { currencyCopy } from './currencyCopy';
+import { useOrderHistory } from './useOrderHistory';
 import { useDisplayCurrency, type MoneyValue } from './useDisplayCurrency';
-import { currencyFormatter } from './displayCurrency';
+import { currencyFormatter, walletPlaces } from './displayCurrency';
+import type { AccountUsage } from '../Dashboard/firstUse';
 import { rememberPaymentOrder } from './PaymentReturn';
 import {
   Button,
@@ -40,6 +42,7 @@ import { formatApiDateTime } from '../../utils/timedisplay';
 import MobileCardList, { MobileCard, CardRow } from '../../components/MobileCardList';
 
 const usd = currencyFormatter('USD', null);
+type Wallet = AccountUsage & { pay_enabled?: boolean; redemption_enabled?: boolean };
 
 type Checkout = PaymentAction & {
   credit: ReturnType<typeof checkoutCredit>;
@@ -88,7 +91,8 @@ export const WalletPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const isMobile = screens.md === false;
   const activeTab = searchParams.get('tab') === 'ledger' ? 'ledger' : 'recharges';
-  const returnedOrder = searchParams.get('order_no');
+  const rawOrder = searchParams.get('order_no') ?? '';
+  const returnedOrder = /^[\w.-]{1,128}$/.test(rawOrder) ? rawOrder : undefined;
   const cancelled = searchParams.get('status') === 'cancel';
   const [dateRange, setDateRange] = useState<[Dayjs, Dayjs] | null>(null);
   const [provider, setProvider] = useState<string>();
@@ -96,8 +100,8 @@ export const WalletPage: React.FC = () => {
   const [loadError, setLoadError] = useState(false);
   const [showRedeem, setShowRedeem] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [wallet, setWallet] = useState<any>({});
-  const [recharges, setRecharges] = useState<RechargeRecord[]>([]);
+  const [wallet, setWallet] = useState<Partial<Wallet>>({});
+  const [orderPage, setOrderPage] = useState(1);
   const [ledger, setLedger] = useState<LedgerPage>({ rows: [] });
   const [ledgerLoading, setLedgerLoading] = useState(false);
   const [ledgerError, setLedgerError] = useState(false);
@@ -106,13 +110,22 @@ export const WalletPage: React.FC = () => {
   const [catalog, setCatalog] = useState(() => paymentCatalog({ methods: [] }));
   const { methods, amounts, tiers } = catalog;
   const [methodsError, setMethodsError] = useState(false);
-  const [ordersError, setOrdersError] = useState(false);
   const [checkout, setCheckout] = useState<Checkout | null>(null);
   const [topupOpen, setTopupOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [redeemCode, setRedeemCode] = useState('');
   const [redeeming, setRedeeming] = useState(false);
   const [form] = Form.useForm();
+  const { history, loading: ordersLoading, error: ordersError, refresh: refreshOrders } = useOrderHistory({
+    page: orderPage, provider, status,
+    start_date: dateRange?.[0].format('YYYY-MM-DD'),
+    end_date: dateRange?.[1].format('YYYY-MM-DD'),
+    focus_order: checkout?.order || returnedOrder,
+  });
+  const focused = history?.focused;
+  const checkoutRecord = checkout && focused?.order_no === checkout.order ? focused : undefined;
+  const returnedRecord = focused?.order_no === returnedOrder ? focused : undefined;
+  const filtered = history?.rows ?? [];
 
   const loadLedger = async (page: number) => {
     const version = ++ledgerRequest.current;
@@ -134,22 +147,12 @@ export const WalletPage: React.FC = () => {
     try {
       setLoadError(false);
       void loadLedger(1);
-      const [wRes, rRes, mRes] = await Promise.all([
-        request.get('/user/wallet'),
-        request.get<unknown, { data: RechargeRecord[] }>('/user/recharge_records').catch(() => null),
-        coreApi.get<unknown, PaymentMethods>('/payment/methods').then(paymentCatalog).catch(() => null),
+      const [wRes, mRes] = await Promise.all([
+        request.get<unknown, Wallet>('/user/wallet', { handleErrorInline: true }),
+        coreApi.get<unknown, PaymentMethods>('/payment/methods', { handleErrorInline: true }).then(paymentCatalog).catch(() => null),
       ]);
       if (version !== walletRequest.current) return;
       setWallet(wRes || {});
-      setOrdersError(!Array.isArray(rRes?.data));
-      if (Array.isArray(rRes?.data)) {
-        setRecharges(rRes.data);
-        setCheckout(previous => {
-          if (!previous) return null;
-          const entry = rRes.data.find(row => row.order_no === previous.order);
-          return entry && orderStatus(entry.status) !== 'pending' ? null : previous;
-        });
-      }
       setCatalog(mRes ?? paymentCatalog({ methods: [] }));
       setMethodsError(!mRes);
     } catch {
@@ -164,12 +167,26 @@ export const WalletPage: React.FC = () => {
     return () => { walletRequest.current++; ledgerRequest.current++; };
   }, []);
 
+  const refreshWallet = () => {
+    void loadData();
+    refreshOrders();
+  };
+
   useEffect(() => {
     if (!checkout) return;
-    const refreshAfterPayment = () => void loadData();
-    window.addEventListener('focus', refreshAfterPayment);
-    return () => window.removeEventListener('focus', refreshAfterPayment);
-  }, [checkout]);
+    if (checkoutRecord && orderStatus(checkoutRecord.status) !== 'pending') {
+      setCheckout(null);
+      setSearchParams(previous => {
+        const next = new URLSearchParams(previous);
+        next.set('order_no', checkout.order);
+        next.delete('status');
+        return next;
+      }, { replace: true });
+      return;
+    }
+    window.addEventListener('focus', refreshWallet);
+    return () => window.removeEventListener('focus', refreshWallet);
+  }, [checkout, checkoutRecord]);
 
   const handleTopup = async (values: Parameters<typeof topupPayload>[0]) => {
     if (creating || !payEnabled || !methods.some(method => method.value === values.provider)) return;
@@ -235,8 +252,6 @@ export const WalletPage: React.FC = () => {
     const key = orderStatus(value);
     return <Tag color={key === 'paid' ? 'success' : key === 'failed' ? 'error' : 'default'}>{orderStatuses[key] ?? key}</Tag>;
   };
-  const returnedRecord = returnedOrder ? recharges.find(row => row.order_no === returnedOrder) : undefined;
-  const checkoutRecord = checkout && recharges.find(row => row.order_no === checkout.order);
   const returnedStatus = returnedRecord && orderStatus(returnedRecord.status);
   const clearReturn = () => {
     const next = new URLSearchParams(searchParams);
@@ -244,15 +259,6 @@ export const WalletPage: React.FC = () => {
     next.delete('status');
     setSearchParams(next, { replace: true });
   };
-  const start = dateRange?.[0].format('YYYY-MM-DD');
-  const end = dateRange?.[1].format('YYYY-MM-DD');
-  const filtered = recharges.filter(row => {
-    if (provider && row.provider !== provider) return false;
-    if (status && orderStatus(row.status) !== status) return false;
-    if (!start || !end) return true;
-    const day = formatApiDateTime(walletTime(row.created_at), 'YYYY-MM-DD');
-    return day >= start && day <= end;
-  });
   const ledgerPagination = listPagination({
     ...ledger.pagination,
     showSizeChanger: false,
@@ -262,17 +268,20 @@ export const WalletPage: React.FC = () => {
   });
   const orderPagination = listPagination({
     pageSize: 10,
+    ...history?.pagination,
+    onChange: history?.pagination ? setOrderPage : undefined,
     showSizeChanger: false,
-    showQuickJumper: false,
+    showQuickJumper: !isMobile,
     hideOnSinglePage: true,
   });
   const formatTime = (value: number | string) => formatApiDateTime(walletTime(value));
   const ledgerKind = (kind?: string) => {
     if (kind === 'credit') return t('wallet.filter_increase');
     if (kind === 'debit') return t('wallet.filter_decrease');
+    if (kind === 'capture' || kind === 'grant' || kind === 'expire') return labels[kind];
     return kind || '—';
   };
-  const summaryAmount = (label: string, value: MoneyValue, precision: number) => (
+  const summaryAmount = (label: string, value: MoneyValue, precision = walletPlaces(value)) => (
     <Statistic
       title={label.replace(/\s*[(（]\$[)）]$/, '')}
       value={value ?? '—'}
@@ -284,17 +293,17 @@ export const WalletPage: React.FC = () => {
       )}
     />
   );
-  const ledgerAmount = (value: MoneyValue, precision: number, signed = false) => (
+  const ledgerAmount = (value: MoneyValue, signed = false) => (
     <span className="wallet-amount">
-      {usd.format(value, precision, signed)}
+      {usd.format(value, walletPlaces(value), signed)}
       {converted && value != null && (
-        <small className="wallet-reference">≈{preference.format(value, precision, signed)}</small>
+        <small className="wallet-reference">≈{preference.format(value, walletPlaces(value), signed)}</small>
       )}
     </span>
   );
   const ledgerDelta = (value: string | number) => (
     <strong className="wallet-delta" data-credit={Number(value) > 0}>
-      {ledgerAmount(value, 6, true)}
+      {ledgerAmount(value, true)}
     </strong>
   );
 
@@ -302,7 +311,10 @@ export const WalletPage: React.FC = () => {
     <div className="wallet-filters">
       <DatePicker.RangePicker
         value={dateRange}
-        onChange={dates => setDateRange(dates?.[0] && dates[1] ? [dates[0], dates[1]] : null)}
+        onChange={dates => {
+          setOrderPage(1);
+          setDateRange(dates?.[0] && dates[1] ? [dates[0], dates[1]] : null);
+        }}
         inputReadOnly={isMobile}
         placeholder={[t('logs.start_date'), t('logs.end_date')]}
       />
@@ -311,30 +323,28 @@ export const WalletPage: React.FC = () => {
         aria-label={t('wallet.provider')}
         placeholder={t('wallet.provider')}
         value={provider}
-        onChange={setProvider}
-        options={[...new Set(recharges.map(row => row.provider).filter(Boolean))].map(value => ({ value, label: value }))}
+        onChange={value => { setOrderPage(1); setProvider(value); }}
+        options={history?.providers.map(value => ({ value, label: value }))}
       />
       <Select
         allowClear
         aria-label={t('common.status')}
         placeholder={t('common.status')}
         value={status}
-        onChange={setStatus}
-        options={[...new Set(recharges.map(row => orderStatus(row.status)).filter(Boolean))]
-          .map(value => ({ value, label: orderStatuses[value] ?? value }))}
+        onChange={value => { setOrderPage(1); setStatus(value); }}
+        options={history?.statuses.map(value => ({ value, label: orderStatuses[value] ?? value }))}
       />
       {(provider || status || dateRange) && (
         <Button type="text" onClick={() => {
+          setOrderPage(1);
           setProvider(undefined);
           setStatus(undefined);
           setDateRange(null);
         }}>{t('logs.reset')}</Button>
       )}
-      {recharges.length > 0 && (
+      {!ordersLoading && !ordersError && (
         <small aria-live="polite">
-          {provider || status || dateRange
-            ? t('common.total_records', { total: filtered.length }) + ' / ' + recharges.length
-            : t('dashboard.recent_logs_count', { count: recharges.length })}
+          {t('common.total_records', { total: history?.pagination?.total ?? filtered.length })}
         </small>
       )}
     </div>
@@ -347,10 +357,10 @@ export const WalletPage: React.FC = () => {
         <Space size={12}>
           <Link to="/logs/all" className="flow-link">{t('tokens.view_usage_logs')}</Link>
           <Button type="text" aria-label={t('common.refresh')} title={t('common.refresh')} icon={<RefreshCw size={16} />}
-            loading={loading || preference.loading} onClick={() => { void loadData(); void preference.reload(); }} />
+            loading={loading || ordersLoading || preference.loading} onClick={() => { refreshWallet(); void preference.reload(); }} />
         </Space>
       </header>
-      {!checkout && !loadError && !loading && !ordersError && (returnedOrder || cancelled) && (
+      {!checkout && !loadError && !loading && !ordersError && !ordersLoading && (returnedOrder || cancelled) && (
         <Alert
           type={returnedStatus === 'paid' ? 'success' : 'info'}
           title={returnedRecord
@@ -358,7 +368,7 @@ export const WalletPage: React.FC = () => {
             : t('wallet.recharge_records')}
           description={cancelled && (!returnedStatus || returnedStatus === 'pending')
             ? copy.paymentInterrupted : !returnedRecord ? copy.paymentUnconfirmed : undefined}
-          action={returnedStatus !== 'paid' && <Button onClick={loadData}>{t('common.refresh')}</Button>}
+          action={returnedStatus !== 'paid' && <Button onClick={refreshWallet}>{t('common.refresh')}</Button>}
           closable
           onClose={clearReturn}
         />
@@ -397,10 +407,17 @@ export const WalletPage: React.FC = () => {
           <section className="wallet-summary flow-ledger" aria-label={t('wallet.balance')}>
             <Skeleton active loading={loading} paragraph={{ rows: 2 }}>
               <div className="wallet-funds">
-                {summaryAmount(t('wallet.balance'), wallet.balance, 4)}
+                <div>
+                  {wallet.available_balance == null
+                    ? summaryAmount(t('wallet.balance'), wallet.balance)
+                    : summaryAmount(labels.available, wallet.available_balance)}
+                  {wallet.available_balance != null && Number(wallet.held) > 0 && (
+                    <small className="wallet-reference">{t('wallet.balance')} {usd.format(wallet.balance, walletPlaces(wallet.balance))}</small>
+                  )}
+                </div>
                 <Space wrap>
-                  {payEnabled && (
-                    <Button type="primary" icon={<Plus size={16} />} disabled={!methods.length} onClick={() => setTopupOpen(true)}>
+                  {payEnabled && methods.length > 0 && (
+                    <Button type="primary" icon={<Plus size={16} />} onClick={() => setTopupOpen(true)}>
                       {t('wallet.topup')}
                     </Button>
                   )}
@@ -412,9 +429,9 @@ export const WalletPage: React.FC = () => {
                 </Space>
               </div>
               <div className="wallet-totals">
-                {summaryAmount(t('wallet.held'), wallet.held, 4)}
-                {summaryAmount(t('wallet.total_recharged'), wallet.total_recharged, 2)}
-                {summaryAmount(t('wallet.total_consumed'), wallet.total_consumed, 4)}
+                {summaryAmount(t('wallet.held'), wallet.held)}
+                {summaryAmount(t('wallet.total_recharged'), wallet.total_recharged)}
+                {summaryAmount(t('wallet.total_consumed'), wallet.total_consumed)}
               </div>
             </Skeleton>
           </section>
@@ -427,10 +444,9 @@ export const WalletPage: React.FC = () => {
             <Alert type="warning" showIcon message={t('wallet.pay_disabled_notice')} />
           )}
           {payEnabled && !loading && !methods.length && (
-            <Alert type={methodsError ? 'warning' : 'info'} showIcon
-              title={methodsError ? t('recharge.pay_info_fail') : copy.noMethods}
-              action={<Button onClick={loadData}>{t('common.try_again')}</Button>}
-            />
+            methodsError ? <Alert type="warning" showIcon title={t('recharge.pay_info_fail')}
+              action={<Button onClick={loadData}>{t('common.try_again')}</Button>} />
+              : <Typography.Text type="secondary" className="wallet-rate">{copy.noMethods}</Typography.Text>
           )}
           {redemptionEnabled && showRedeem && (
             <Space.Compact className="wallet-redeem">
@@ -460,14 +476,14 @@ export const WalletPage: React.FC = () => {
                 key: 'recharges',
                 label: t('wallet.recharge_records', '充值订单'),
                 children: ordersError ? (
-                  <Alert type="error" title={t('common.fetch_failed')} action={<Button onClick={loadData}>{t('common.try_again')}</Button>} />
+                  <Alert type="error" title={t('common.fetch_failed')} action={<Button onClick={refreshOrders}>{t('common.try_again')}</Button>} />
                 ) : (
                   <>
-                    {recharges.length >= 100 && <Typography.Paragraph type="secondary">{copy.recentOrders}</Typography.Paragraph>}
+                    {history?.limited && <Typography.Paragraph type="secondary">{copy.recentOrders}</Typography.Paragraph>}
                     {orderFilters}
                     {isMobile ? (
                       <MobileCardList
-                        loading={loading}
+                        loading={ordersLoading}
                         rowKey="id"
                         dataSource={filtered}
                         pagination={orderPagination}
@@ -487,7 +503,7 @@ export const WalletPage: React.FC = () => {
                       />
                     ) : (
                       <Table
-                        loading={loading}
+                        loading={ordersLoading}
                         rowKey="id"
                         dataSource={filtered}
                         pagination={orderPagination}
@@ -520,7 +536,7 @@ export const WalletPage: React.FC = () => {
               },
               {
                 key: 'ledger',
-                label: t('wallet.ledger', '资金流水 (Ledger)'),
+                label: t('wallet.ledger', '资金流水'),
                 children: ledgerError ? (
                   <Alert type="error" message={t('common.fetch_failed')} action={<Button onClick={() => loadLedger(1)}>{t('common.try_again')}</Button>} />
                 ) : isMobile ? (
@@ -534,7 +550,7 @@ export const WalletPage: React.FC = () => {
                         title={<Tag>{ledgerKind(row.kind || row.entry_type)}</Tag>}
                         extra={ledgerDelta(row.delta)}
                       >
-                        <CardRow label={t('wallet.balance_after', '结余 ($)')}>{ledgerAmount(row.balance_after, 4)}</CardRow>
+                        <CardRow label={t('wallet.balance_after', '结余 ($)')}>{ledgerAmount(row.balance_after)}</CardRow>
                         <CardRow label={t('common.remark', '说明')}>
                           <span style={{ wordBreak: 'break-word' }}>{row.reason || row.description || '—'}</span>
                         </CardRow>
@@ -562,7 +578,7 @@ export const WalletPage: React.FC = () => {
                         title: t('wallet.balance_after', '结余 ($)'),
                         dataIndex: 'balance_after',
                         align: 'right',
-                        render: (v: string | number) => ledgerAmount(v, 4),
+                        render: (v: string | number) => ledgerAmount(v),
                       },
                       { title: t('common.remark', '说明'), render: (_, row) => <span className="wallet-reason">{row.reason || row.description || '—'}</span> },
                     ]}

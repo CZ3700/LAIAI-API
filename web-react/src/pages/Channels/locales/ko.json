@@ -691,5 +691,14 @@
   "stream_max_duration": "최대 스트림 지속 시간",
   "limit_invalid_count": "양의 정수를 입력하세요",
   "limit_invalid_duration": "30 또는 500ms처럼 양수로 입력하세요",
-  "rule_for_channel": "이 채널에만 적용되며 모델별 설정이 우선합니다."
+  "rule_for_channel": "이 채널에만 적용되며 모델별 설정이 우선합니다.",
+  "check_mapping": "매핑 검사",
+  "scanned_channels": "검사한 플랫폼 채널 수 · {{total}}",
+  "mapping_conflicts": "기존 규칙이 서로 다른 업스트림 이름을 지정합니다. 해당 모델에 정확히 일치하는 별칭을 지정하세요.",
+  "no_mapping_conflicts": "기존 정규식 매핑 간에 충돌이 없습니다.",
+  "routes_changed": "검사 중 라우팅이 변경되었습니다. 다시 검사하세요.",
+  "other_mapping": "저장된 다른 규칙",
+  "existing_direct": "기존 직접 연결 유지",
+  "rules_hint": "정확히 일치하는 별칭이 우선합니다. 별칭을 비우면 일치하는 규칙이 적용됩니다. 기존 규칙의 값을 지우면 해당 규칙이 삭제됩니다.",
+  "direct_connection": "직접 연결"
 }

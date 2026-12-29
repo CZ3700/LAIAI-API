@@ -53,14 +53,32 @@ function MobileCardList<T extends Record<string, any>>({
     ? dataSource.slice((current - 1) * size, current * size)
     : dataSource;
 
+  const list = React.useRef<HTMLDivElement>(null);
+  const requestedPage = React.useRef<number | null>(null);
+  React.useLayoutEffect(() => {
+    if (loading || requestedPage.current !== current) return;
+    requestedPage.current = null;
+    const element = list.current;
+    if (!element || !element.getClientRects().length) return;
+    // Only a user-initiated page change can move the viewport. Background
+    // refreshes and filter changes should leave the current control in place.
+    if (element.getBoundingClientRect().top < 64) {
+      element.scrollIntoView({ block: 'start', behavior: 'instant' });
+    }
+    if (document.activeElement === document.body || element.contains(document.activeElement)) {
+      element.focus({ preventScroll: true });
+    }
+  }, [current, loading]);
+
   const handlePageChange = (page: number, pageSize: number) => {
+    if (page !== current) requestedPage.current = page;
     if (!controlled) local.onChange(page, pageSize);
     pager?.onChange?.(page, pageSize);
   };
 
   if (loading) {
     return (
-      <div style={{ textAlign: 'center', padding: '48px 0' }}>
+      <div className="mobile-list-loading" aria-busy="true" style={{ minHeight: dataSource.length ? '75dvh' : undefined }}>
         <Spin size="large" />
       </div>
     );
@@ -79,7 +97,7 @@ function MobileCardList<T extends Record<string, any>>({
   }
 
   return (
-    <div>
+    <div className="mobile-list-results" ref={list} tabIndex={-1}>
       <div style={{ display: 'flex', flexDirection: 'column', gap: gap !== undefined ? gap : (compact ? 6 : 10) }}>
         {displayData.map((item, index) => (
           <div key={getKey(item, index)}>

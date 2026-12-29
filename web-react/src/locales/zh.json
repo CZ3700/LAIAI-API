@@ -2270,7 +2270,7 @@
     "balance_after": "结余 ($)",
     "delta": "变动 ($)",
     "held": "冻结中 ($)",
-    "ledger": "资金流水 (Ledger)",
+    "ledger": "资金流水",
     "method": "支付方式",
     "order_created": "充值订单已创建",
     "pay_disabled_notice": "当前账户已禁止在线充值，如需充值请联系管理员处理。",

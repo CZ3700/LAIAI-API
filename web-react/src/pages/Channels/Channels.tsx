@@ -1,15 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ModelSelector from '../../components/ModelSelector';
 import { EditorOptions, ReloadChoices, useRefreshOnReturn } from '../../components/Models/EditorOptions';
-import { QueryGuard, isRequestAborted } from '../../utils/queryGuard';
+import { useChannelCollection } from './useChannelCollection';
+import { MappingCheck } from './components/MappingCheck';
 import { Table, Button, Space, Tag, Modal, Form, Input, InputNumber, message, Popconfirm, Card, Typography, Select, Row, Col, Switch, Grid, Segmented, Tooltip, Divider, Alert, List, Checkbox, Spin, Radio, Popover } from 'antd';
 import MobileCardList, { MobileCard, CardRow, CardActions } from '../../components/MobileCardList';
 import { listPagination, useListPager } from '../../components/ListPagination';
 import { TableStickyHorizontalScroll } from '../../components/TableStickyHorizontalScroll';
-import { PlusOutlined, EditOutlined, DeleteOutlined, CloseOutlined, UnorderedListOutlined, AppstoreOutlined, PlayCircleOutlined, SearchOutlined, ApartmentOutlined, CloudServerOutlined, CloudDownloadOutlined, SettingOutlined, ThunderboltOutlined, ReloadOutlined, ClearOutlined, StopOutlined, ExperimentOutlined, VideoCameraOutlined, CalculatorOutlined, CheckSquareOutlined, CheckCircleOutlined } from '@ant-design/icons';
+import { FilterOutlined, PlusOutlined, EditOutlined, DeleteOutlined, CloseOutlined, UnorderedListOutlined, AppstoreOutlined, PlayCircleOutlined, SearchOutlined, ApartmentOutlined, CloudServerOutlined, CloudDownloadOutlined, SettingOutlined, ThunderboltOutlined, ReloadOutlined, ClearOutlined, StopOutlined, ExperimentOutlined, VideoCameraOutlined, CalculatorOutlined, CheckSquareOutlined, CheckCircleOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
-import { activateWithKeyboard, matchesProviderName, useLocalizedErrors } from './channelLabels';
+import { channelProviderLabel, activateWithKeyboard, matchesProviderName, useLocalizedErrors } from './channelLabels';
 import './channelControls.css';
 import { useNavigate, useLocation, useParams, useSearchParams, Navigate } from 'react-router-dom';
 import { isAxiosError, type AxiosRequestConfig } from 'axios';
@@ -18,7 +19,7 @@ import {
   type ChannelCircuits, type CircuitMap, type ResetResult,
   circuitAction, circuitObservation, clearedCount, indexCircuits, openCircuits, resetBody,
 } from './channelCircuits';
-import { localizeClassificationName, localizeFeatureTag, toDisplayLocale } from '../../utils/language';
+import { localizeClassificationName, localizeFeatureTag, localizeGroupName, toDisplayLocale } from '../../utils/language';
 import { modelMatchesKeyword } from '../../utils/modelKeywordMatch';
 import useSettingsStore from '../../store/settings';
 import type { Channel, ChannelCategory, ChannelConfig, ServiceGroup } from '../../types';
@@ -26,9 +27,10 @@ import { useThemeStore } from '../../store/theme';
 import ChannelCategoryManager from '../../components/Channels/ChannelCategoryManager';
 import { ChannelBillingSimulator } from './components/ChannelBillingSimulator';
 import { channelAnalysisPath, channelEditPath, channelListPath, channelNewPath } from './channelPaths';
+import { rekeyMappingToSelection, rekeyMappingToModelId, selectionModelId } from './channelMappings';
 import { AliasEditor, LimitFields, RuleEditor } from './components/ChannelRuntimeEditor';
 import { limitPatch, readLimits, selectRules } from './channelRuntime';
-import { selectedTargetIds, targetChanges, updateTargetStatus } from './targetSettings';
+import { type ChannelSource, canRetainDirect, channelSource, selectedTargetIds, targetChanges, updateTargetStatus } from './targetSettings';
 
 const { Title, Text } = Typography;
 const { Option } = Select;
@@ -57,73 +59,6 @@ function formatMeltdownRemain(t: TFunction, sec: number): string {
   if (h > 0) return t('ui_channels.hours_left', { hours: h, minutes: m, seconds: String(s).padStart(2, '0') });
   if (m > 0) return t('ui_channels.minutes_left', { minutes: m, seconds: String(s).padStart(2, '0') });
   return t('ui_channels.seconds_left', { seconds: s });
-}
-
-/** 已选条目对应的当前模型请求 ID；模型表还没对上时保持原 key */
-function selectionModelId(models: any[], midOrId: string): string {
-  const key = String(midOrId);
-  const match = models.find(m => String(m?.mid) === key);
-  const id = match?.model_id != null ? String(match.model_id).trim() : '';
-  return id || key;
-}
-
-/**
- * 渠道映射在库里按 model_id 存。编辑态改挂到已选 mid 上，
- * 这样模型请求 ID 被改掉之后，输入框不会因为 key 对不上把刚填的值丢掉。
- * 渠道只绑定一个模型、且只剩一个已不存在的旧 key 时，把旧 key 回挂到这个 mid。
- */
-function rekeyMappingToSelection<T>(
-  stored: Record<string, T> | null | undefined,
-  selected: string[],
-  models: any[],
-): Record<string, T> {
-  const src = stored || {};
-  const next: Record<string, T> = {};
-  const consumed = new Set<string>();
-  for (const raw of selected) {
-    const mid = String(raw);
-    const modelId = selectionModelId(models, mid);
-    if (modelId !== mid && Object.prototype.hasOwnProperty.call(src, modelId) && !consumed.has(modelId)) {
-      next[mid] = src[modelId];
-      consumed.add(modelId);
-      continue;
-    }
-    if (Object.prototype.hasOwnProperty.call(src, mid) && !consumed.has(mid)) {
-      next[mid] = src[mid];
-      consumed.add(mid);
-    }
-  }
-  const live = new Set<string>();
-  for (const m of models) {
-    if (m?.mid) live.add(String(m.mid));
-    if (m?.model_id) live.add(String(m.model_id));
-  }
-  const pending = selected.map(String).filter(mid => !Object.prototype.hasOwnProperty.call(next, mid));
-  const dead = Object.keys(src).filter(k => !consumed.has(k) && !live.has(k));
-  // 渠道只绑了一个模型时，旧请求 ID 只能属于它；多个模型时不猜测，避免把别名挂错
-  if (selected.length === 1 && pending.length === 1 && dead.length === 1) {
-    next[pending[0]] = src[dead[0]];
-    consumed.add(dead[0]);
-  }
-  for (const [k, v] of Object.entries(src)) {
-    if (!consumed.has(k) && !live.has(k) && !Object.prototype.hasOwnProperty.call(next, k)) next[k] = v;
-  }
-  return next;
-}
-
-/** 保存时把已选 mid 写回当前 model_id；对不上的旧 key 原样保留 */
-function rekeyMappingToModelId<T>(
-  bySelection: Record<string, T>,
-  models: any[],
-  selected: string[],
-): Record<string, T> {
-  const selectedSet = new Set(selected.map(String));
-  const next: Record<string, T> = {};
-  for (const [key, value] of Object.entries(bySelection)) {
-    const outKey = selectedSet.has(key) ? selectionModelId(models, key) : key;
-    if (!Object.prototype.hasOwnProperty.call(next, outKey)) next[outKey] = value;
-  }
-  return next;
 }
 
 function dropRecordKeys<T>(prev: Record<string, T>, drop: Set<string>): Record<string, T> {
@@ -217,21 +152,34 @@ const Channels: React.FC = () => {
   };
   const { settings } = useSettingsStore();
   const adminPath = settings?.site?.admin_path || 'admin';
-  const [channels, setChannels] = useState<Channel[]>([]);
+  const { rows: channels, setRows: setChannels, phase: channelsPhase, refresh: fetchChannels } = useChannelCollection<Channel>('/channels');
+  const loading = channelsPhase === 'loading';
   const [viewMode, setViewMode] = useState<'list' | 'card'>(() => {
     return (localStorage.getItem('channels_view_mode') as 'list' | 'card') || 'card';
   });
   const { page: currentPage, pageSize, setPage: setCurrentPage, setPageSize, onChange: onPageChange } = useListPager(
     (localStorage.getItem('channels_view_mode') as 'list' | 'card') === 'list' ? 20 : 24
   );
-  const [availableModels, setAvailableModels] = useState<any[]>([]);
+  const { rows: availableModels, setRows: setAvailableModels, phase: modelsPhase, refresh: fetchModels } = useChannelCollection<any>('/models');
   const [unlistedModels, setUnlistedModels] = useState<any[]>([]);
   const [availableUserLevels, setAvailableUserLevels] = useState<any[]>([]);
-  const [presets, setPresets] = useState<any[]>([]);
-  const [presetsLoading, setPresetsLoading] = useState(false);
-  const presetQuery = useRef(new QueryGuard());
   const [activePlugins, setActivePlugins] = useState<Record<string, boolean>>({});
-  const [loading, setLoading] = useState(true);
+  const { rows: upstreams, phase: presetsPhase, refresh: fetchPresets } = useChannelCollection<any>('/channel-configs');
+  const presetsLoading = presetsPhase === 'loading';
+  const presets = useMemo(() => [
+    { id: -99, name: t('ui_channels.virtual_ha'), provider_type: 'high_availability_group', yid: 'HA', rate: 1 },
+    ...upstreams,
+  ], [t, upstreams]);
+  const missingData = [
+    channelsPhase === 'failed' && t('menu.channels'),
+    modelsPhase === 'failed' && t('menu.models'),
+    presetsPhase === 'failed' && t('menu.channel_configs'),
+  ].filter(Boolean);
+  const retryData = () => {
+    if (channelsPhase === 'failed') void fetchChannels();
+    if (modelsPhase === 'failed') void fetchModels();
+    if (presetsPhase === 'failed') void fetchPresets();
+  };
   const [editingChannel, setEditingChannel] = useState<Channel | null>(null);
   const [form] = Form.useForm();
   const navigate = useNavigate();
@@ -503,8 +451,9 @@ const Channels: React.FC = () => {
   const keepEditorIdRef = useRef<string | null>(null);
 
   const [statusFilter, setStatusFilter] = useState<number | 'all'>('all');
+  const [facetsOpen, setFacetsOpen] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState<number | 'all' | 'unclassified'>('all');
-  const [typeFilter, setTypeFilter] = useState<'all' | 'default' | 'volcengine' | 'ha' | 'comfyui'>('all');
+  const [typeFilter, setTypeFilter] = useState<'all' | ChannelSource>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [modelLocateQuery, setModelLocateQuery] = useState('');
   const [configObj, setConfigObj] = useState<Record<string, any>>({});
@@ -533,13 +482,6 @@ const Channels: React.FC = () => {
     });
   };
 
-  const getChannelTypeKey = (c: Channel): 'default' | 'volcengine' | 'ha' | 'comfyui' => {
-    if (c.provider_type === 'high_availability_group') return 'ha';
-    if (c.provider_type === 'volcengine') return 'volcengine';
-    if (c.provider_type === 'comfyui') return 'comfyui';
-    return 'default';
-  };
-
   const modelLocateIds = useMemo(
     () => locateChannelIdsByModel(modelLocateQuery, availableModels, unlistedModels, channels),
     [modelLocateQuery, availableModels, unlistedModels, channels],
@@ -562,6 +504,29 @@ const Channels: React.FC = () => {
     }
     return statusScopedChannels.filter((c) => Number(c.category_id) === Number(categoryFilter));
   }, [statusScopedChannels, categoryFilter]);
+
+  const sourceNames: Record<ChannelSource, string> = {
+    preset: t('ui_channels.preset'),
+    direct: t('ui_channels.direct_connection'),
+    volcengine: t('models.sys_names.encapsulation'),
+    comfyui: 'ComfyUI',
+    ha: t('ui_channels.high_availability'),
+    unbound: t('ui_channels.no_upstream'),
+  };
+  const sourceCounts = useMemo(() => {
+    const counts = new Map<ChannelSource, number>();
+    for (const channel of categoryScopedChannels) {
+      const source = channelSource(channel);
+      counts.set(source, (counts.get(source) ?? 0) + 1);
+    }
+    return counts;
+  }, [categoryScopedChannels]);
+  const typeOptions = [
+    { key: 'all' as const, label: t('common.all'), count: categoryScopedChannels.length },
+    ...(Object.keys(sourceNames) as ChannelSource[]).map(key => ({
+      key, label: sourceNames[key], count: sourceCounts.get(key) ?? 0,
+    })).filter(item => item.count),
+  ];
 
   const filteredChannels = channels.filter(c => {
     if (modelLocateIds && !modelLocateIds.has(c.id)) return false;
@@ -589,7 +554,7 @@ const Channels: React.FC = () => {
 
     let matchType = true;
     if (typeFilter !== 'all') {
-      matchType = getChannelTypeKey(c) === typeFilter;
+      matchType = channelSource(c) === typeFilter;
     }
 
     return matchStatus && matchSearch && matchCategory && matchType;
@@ -612,27 +577,6 @@ const Channels: React.FC = () => {
     }
   }, [filteredChannels.length, pageSize, currentPage]);
 
-  const fetchChannels = async () => {
-    setLoading(true);
-    try {
-      const resp = await (request.get('/channels') as unknown as Promise<{ data: Channel[] }>);
-      setChannels(resp.data || []);
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const fetchModels = async () => {
-    try {
-      const resp = await (request.get('/models') as unknown as Promise<{ data: any[] }>);
-      setAvailableModels(resp.data || []);
-    } catch (e) {
-      console.error(e);
-    }
-  };
-
   const fetchUnlistedModels = async () => {
     try {
       const resp = await (request.get('/models', { params: { source: 'library' } }) as unknown as Promise<{ data: any[] }>);
@@ -653,6 +597,7 @@ const Channels: React.FC = () => {
             id: g.name,
             ulid_num: idx + 1,
             name: g.display_name || g.name,
+            display_name_en: g.display_name_en,
             group_key: g.name,
             description: g.description || '',
             is_public: g.is_public,
@@ -694,27 +639,6 @@ const Channels: React.FC = () => {
     }
   };
 
-  const fetchPresets = async () => {
-    const signal = presetQuery.current.begin();
-    setPresetsLoading(true);
-    try {
-      const resp = await (request.get('/channel-configs', { signal }) as unknown as Promise<{ data: any[] }>);
-      if (signal.aborted) return;
-      const data = resp.data || [];
-      const haPreset = {
-        id: -99,
-        name: '高可用虚拟渠道组',
-        provider_type: 'high_availability_group',
-        yid: 'HA',
-        rate: 1.0,
-      };
-      setPresets([haPreset, ...data]);
-    } catch (e) {
-      if (!isRequestAborted(e)) console.error(e);
-    } finally {
-      if (!signal.aborted) setPresetsLoading(false);
-    }
-  };
   const refreshPresetsOnReturn = useRefreshOnReturn(isEditorOpen, fetchPresets);
 
   const fetchCategories = async () => {
@@ -733,6 +657,13 @@ const Channels: React.FC = () => {
   };
 
   const activeCategories = categories.filter(c => !!c.is_active);
+
+  const levelName = (level: any) => localizeGroupName({
+    name: level.group_key,
+    display_name: level.name,
+    display_name_en: level.display_name_en,
+    is_default: !!level.is_default,
+  }, i18n.language, t('model_marketplace:default_group'));
 
   const resolveUserLevelMeta = (rawKey: string) => {
     const idStr = String(rawKey ?? '').trim();
@@ -766,6 +697,7 @@ const Channels: React.FC = () => {
     const mask = v >= 16 ? (v & 15) : (v === 1 ? 6 : v === 2 ? 3 : 15);
     const hasLevelDisc = (mask & 1) !== 0;
     const isDisabled = lv.status === 0 || lv.is_active === 0 || lv.enabled === false;
+    const name = levelName(lv);
     const statusTag = isDisabled ? (t('common.disabled')) : (!hasLevelDisc ? (t('ui_channels.multiplier_off')) : null);
     return {
       level: lv,
@@ -774,8 +706,8 @@ const Channels: React.FC = () => {
       hasLevelDisc,
       ulid,
       isNumeric: /^\d+$/.test(String(lv.ulid_num ?? lv.id)),
-      name: lv.name,
-      tagText: isDisabled ? t('ui_channels.disabled_name', { name: lv.name }) : lv.name,
+      name,
+      tagText: isDisabled ? t('ui_channels.disabled_name', { name }) : name,
       statusTag,
       discountText: `${lv.discount}x`,
     };
@@ -1145,7 +1077,7 @@ const Channels: React.FC = () => {
       <span className="group-upstream-name">
         <strong>{name}</strong>
         <span>
-          {selectable && provider_type && localizeClassificationName({ name: provider_type }, i18n.language, t)}
+          {selectable && provider_type && channelProviderLabel({ name: provider_type }, i18n.language, t)}
           {yid && <code>YID {yid}</code>}
           {!available && <em>{t('common.disabled')}</em>}
           {selected && !grouped && <em>{t('ui_channels.group_off')}</em>}
@@ -1187,16 +1119,12 @@ const Channels: React.FC = () => {
     );
   };
   useEffect(() => {
-    fetchChannels();
-    fetchModels();
     fetchUnlistedModels();
     fetchUserLevels();
     fetchForwardRules();
     fetchBillingRules();
-    fetchPresets();
     fetchCategories();
     fetchPluginsAndPools();
-    return () => presetQuery.current.dispose();
   }, []);
 
   useEffect(() => {
@@ -1238,9 +1166,8 @@ const Channels: React.FC = () => {
   // 选中的渠道类型在当前状态/分类下已不存在时，回退到「全部」
   useEffect(() => {
     if (typeFilter === 'all') return;
-    const stillExists = categoryScopedChannels.some((ch) => getChannelTypeKey(ch) === typeFilter);
-    if (!stillExists) setTypeFilter('all');
-  }, [categoryScopedChannels, typeFilter]);
+    if (!sourceCounts.has(typeFilter)) setTypeFilter('all');
+  }, [sourceCounts, typeFilter]);
 
   const initNewChannelForm = () => {
     setEditingChannel(null);
@@ -1344,7 +1271,8 @@ const Channels: React.FC = () => {
     setShowMapping(hasMapping);
     setModelMappingState(mappingBySel);
     setIsExcludeMode(!!record.exclude_user_groups && record.exclude_user_groups.length > 0);
-    setActiveRightPanel('models');
+    if (searchParams.get('panel') === 'mapping') openPanel('mapping');
+    else setActiveRightPanel('models');
     setPresetSearchText('');
     setUpstreamStatusFilter('all');
     if (record.preset_id) {
@@ -1429,17 +1357,17 @@ const Channels: React.FC = () => {
       keepEditorIdRef.current = null;
       return;
     }
-    if (channels.length === 0 || availableModels.length === 0) return;
-    const channelId = parseInt(routeEditId, 10);
+    if (channelsPhase !== 'ready' || modelsPhase !== 'ready' || presetsPhase !== 'ready') return;
+    const channelId = Number(routeEditId);
     const ch = channels.find(c => c.id === channelId);
     if (ch) {
       hydratedEditIdRef.current = routeEditId;
       hydrateChannelEditor(ch);
-    } else if (!loading) {
+    } else {
       message.error(t('ui_channels.channel_not_found'));
-      navigate(channelListPath(adminPath));
+      navigate(channelListPath(adminPath), { replace: true });
     }
-  }, [channels, availableModels, routeEditId, loading]);
+  }, [channels, availableModels, routeEditId, channelsPhase, modelsPhase, presetsPhase]);
 
   useEffect(() => {
     if (!editingChannel || availableUserLevels.length === 0) return;
@@ -1604,11 +1532,11 @@ const Channels: React.FC = () => {
     modelsRef.current = nextModels;
     setChannelModelMids(nextModels);
 
-    if (removed.size === 0) return;
-
-    // 只删掉这次取消勾选的模型，模型请求 ID 变化不会把仍选中的别名清掉
-    setModelMappingState(prev => dropRecordKeys(prev, removed));
-    setHaModelMappingState(prev => dropRecordKeys(prev, removed));
+    // Keep unrelated rules, and surface any alias attached to a newly added model.
+    const syncMappings = <T,>(previous: Record<string, T>) =>
+      rekeyMappingToSelection(dropRecordKeys(previous, removed), nextModels, availableModels, 'change');
+    setModelMappingState(syncMappings);
+    setHaModelMappingState(syncMappings);
   };
 
   const getCurrentChannelOwnedModelKeys = () => {
@@ -1807,7 +1735,11 @@ const Channels: React.FC = () => {
     }
   };
 
+  const editPending = isEditRoute && (!editingChannel || String(editingChannel.id) !== routeEditId ||
+    hydratedEditIdRef.current !== routeEditId);
+
   const performSaveChannel = async (values: any): Promise<Channel | null> => {
+    if (editPending || (isNewRoute && editingChannel)) return null;
     const isHaGroup = values.provider_type === 'high_availability_group';
     const finalMapping: Record<string, string> = {};
     if (!isHaGroup && showMapping) {
@@ -1851,7 +1783,7 @@ const Channels: React.FC = () => {
       preset_id = null;
     }
 
-    // 校验必须选中上游渠道
+    const retainDirect = canRetainDirect(editingChannel, values.provider_type, preset_id, values.base_url);
     const hasUpstream = isHaGroup
       ? selectedSubChannelAids.length > 0
       : upstreamTab === 'volcengine_enhance'
@@ -1860,7 +1792,7 @@ const Channels: React.FC = () => {
           ? comfyServerIds.length > 0
           : isVolcEnhance || isComfyui || Boolean(preset_id && Number(preset_id) > 0);
 
-    if (!hasUpstream) {
+    if (!hasUpstream && !retainDirect) {
       setUpstreamRequired(true);
       upstreamTrigger.current?.focus({ preventScroll: true });
       upstreamTrigger.current?.scrollIntoView({ block: 'center' });
@@ -2008,6 +1940,12 @@ const Channels: React.FC = () => {
         if (data.provider_type !== 'volcengine' && data.provider_type !== 'comfyui' && (!data.api_key || data.api_key === (editingChannel as any).api_key)) {
           delete data.api_key;
         }
+        if (retainDirect) {
+          delete data.api_key;
+          delete data.base_url;
+          delete data.preset_id;
+          delete data.provider_type;
+        }
         saved = await request.put(`/channels/${editingChannel.id}`, data);
       } else {
         saved = await request.post('/channels', data);
@@ -2153,7 +2091,7 @@ const Channels: React.FC = () => {
       title: t('channels.priority'),
       dataIndex: 'priority',
       key: 'priority',
-      width: 75,
+      width: 110,
       sorter: (a: Channel, b: Channel) => (a.priority || 0) - (b.priority || 0),
       render: (priority: number) => <Text type="secondary" style={{ fontSize: 12 }}>{priority || 0}</Text>,
     },
@@ -2222,19 +2160,8 @@ const Channels: React.FC = () => {
       title: t('ui_channels.selected_upstream'),
       key: 'upstream',
       width: 240,
-      filters: [
-        { text: t('ui_channels.preset_channel'), value: 'preset' },
-        { text: t('ui_channels.ha_channel'), value: 'ha' },
-      ],
-      onFilter: (value: any, record: Channel) => {
-        if (value === 'preset') {
-          return record.provider_type !== 'high_availability_group' && !!record.preset_id;
-        }
-        if (value === 'ha') {
-          return record.provider_type === 'high_availability_group';
-        }
-        return true;
-      },
+      filters: typeOptions.slice(1).map(option => ({ text: option.label, value: option.key })),
+      onFilter: (value: unknown, record: Channel) => value === channelSource(record),
       render: (_: any, record: Channel) => {
         const tagStyle: React.CSSProperties = {
           borderRadius: 4,
@@ -2398,7 +2325,7 @@ const Channels: React.FC = () => {
             </div>
           );
         }
-        if (record.provider_type === 'volcengine') {
+        if (channelSource(record) === 'volcengine') {
           const { name, baseUrl } = resolveVolcEnhanceUpstream(record);
           return (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 1, maxWidth: 260 }}>
@@ -2414,7 +2341,7 @@ const Channels: React.FC = () => {
             </div>
           );
         }
-        if (record.provider_type === 'comfyui') {
+        if (channelSource(record) === 'comfyui') {
           const { name, baseUrl } = resolveComfyuiUpstream(record);
           return (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 1, maxWidth: 260 }}>
@@ -2450,7 +2377,7 @@ const Channels: React.FC = () => {
             </div>
           );
         }
-        return <Text type="secondary" style={{ fontSize: 12 }}>-</Text>;
+        return <Text type="secondary" style={{ fontSize: 12 }}>{sourceNames[channelSource(record)]}</Text>;
       }
     },
     {
@@ -2627,17 +2554,9 @@ const Channels: React.FC = () => {
           transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
           cursor: default;
         }
-        .channel-dash-card:hover {
-          border-color: ${isLight ? 'rgba(22,119,255,0.35)' : 'rgba(105,177,255,0.35)'} !important;
+        .channel-dash-card:hover, .channel-dash-card:focus-within {
+          border-color: color-mix(in srgb, var(--ui-accent) 44%, var(--ui-line)) !important;
           box-shadow: ${isLight ? '0 4px 14px rgba(15,23,42,0.08)' : '0 4px 16px rgba(0,0,0,0.35)'} !important;
-          transform: translateY(-1px);
-        }
-        .channel-dash-card .channel-dash-actions {
-          opacity: 0.72;
-          transition: opacity 0.15s ease;
-        }
-        .channel-dash-card:hover .channel-dash-actions {
-          opacity: 1;
         }
         .channel-dash-card .channel-dash-action-btn {
           width: 24px !important;
@@ -2673,44 +2592,6 @@ const Channels: React.FC = () => {
         .channel-groups-table .ant-table-content::-webkit-scrollbar {
           display: none !important;
           height: 0 !important;
-        }
-        .channel-groups-table .ant-table-thead {
-          background: ${isLight ? '#f9fafb' : '#18181b'} !important;
-        }
-        .channel-groups-table .ant-table-thead > tr {
-          height: 28px !important;
-          background: ${isLight ? '#f9fafb' : '#18181b'} !important;
-        }
-        .channel-groups-table .ant-table-thead > tr > th,
-        .channel-groups-table .ant-table-thead > tr > th.ant-table-cell {
-          padding: 3px 8px !important;
-          height: 28px !important;
-          line-height: 20px !important;
-          font-size: 12px !important;
-          font-weight: 600 !important;
-          white-space: nowrap !important;
-          background: ${isLight ? '#f9fafb' : '#18181b'} !important;
-          border-bottom: 1px solid ${isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.08)'} !important;
-          color: ${isLight ? '#64748b' : '#a1a1aa'} !important;
-        }
-        .channel-groups-table .ant-table-thead .ant-table-column-sorters {
-          padding: 0 !important;
-          margin: 0 !important;
-          height: 20px !important;
-          display: inline-flex !important;
-          align-items: center !important;
-        }
-        .channel-groups-table .ant-table-thead .ant-table-column-title {
-          line-height: 20px !important;
-          font-size: 12px !important;
-          font-weight: 600 !important;
-        }
-        .channel-groups-table .ant-table-thead .ant-table-column-sorter {
-          margin-inline-start: 3px !important;
-          font-size: 9px !important;
-        }
-        .channel-groups-table .ant-table-thead > tr > th::before {
-          display: none !important;
         }
         .channel-groups-table .ant-table-tbody {
           margin: 0 !important;
@@ -2784,11 +2665,36 @@ const Channels: React.FC = () => {
           width: 100%;
         }
       `}</style>
+      {missingData.length > 0 && (
+        <Alert type="error" message={t('common.fetch_failed') + ' · ' + missingData.join(' / ')} className="channel-collection-error"
+          action={<Button onClick={retryData}>{t('common.try_again')}</Button>} />
+      )}
       {!isEditorOpen ? (
-        <div style={{ width: '100%' }}>
-          <div style={{ display: 'flex', flexDirection: screens.xs ? 'column' : 'row', justifyContent: 'space-between', marginBottom: 24, gap: 12 }}>
-            <Title level={4} style={{ margin: 0, fontSize: screens.xs ? 18 : 20, fontWeight: 600 }}>{t('channels.title')}</Title>
-            <Space wrap className="catalog-actions channel-actions">
+        <div className="channel-list">
+          <div className="channel-toolbar">
+            <div className="channel-list-heading">
+              <Title level={4} style={{ margin: 0, fontSize: screens.xs ? 18 : 20, fontWeight: 600 }}>{t('channels.title')}</Title>
+              <MappingCheck channels={channels} targets={upstreams}
+                onEdit={id => navigate(channelEditPath(adminPath, id) + '?panel=mapping')} />
+            </div>
+            <div className="channel-list-actions">
+              <Button
+                icon={<CheckSquareOutlined />}
+                type={isBatchEditMode ? 'primary' : 'default'}
+                danger={isBatchEditMode}
+                onClick={() => {
+                  setIsBatchEditMode(!isBatchEditMode);
+                  if (isBatchEditMode) setSelectedRowKeys([]);
+                }}
+              >
+                {isBatchEditMode ? t('common.exit_selection') : t('common.edit_selection')}
+              </Button>
+              <Button type="default" icon={<ApartmentOutlined />} onClick={() => navigate(`/${adminPath}/channels/model-display`)}>{t('channels.display_models')}</Button>
+              <Button type="primary" icon={<PlusOutlined />} onClick={handleAdd}>{t('channels.add_channel')}</Button>
+            </div>
+          </div>
+          <div className="channel-search">
+            <div className="channel-list-status">
               <Segmented
                 aria-label={t('common.status')}
                 options={[
@@ -2814,13 +2720,15 @@ const Channels: React.FC = () => {
                   setPageSize(nextMode === 'card' ? 24 : 20);
                 }}
               />
+            </div>
+            <div className="channel-lookups">
               <Input.Search
                 aria-label={t('channels.name_or_aid')}
                 placeholder={t('channels.name_or_aid')}
                 allowClear
                 onSearch={setSearchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                style={{ width: 160 }}
+                value={searchQuery}
               />
               <Input.Search
                 aria-label={t('channels.model_or_mid')}
@@ -2828,36 +2736,19 @@ const Channels: React.FC = () => {
                 allowClear
                 value={modelLocateQuery}
                 onChange={(e) => setModelLocateQuery(e.target.value)}
-                style={{ width: 240 }}
               />
-              <Button
-                icon={<CheckSquareOutlined />}
-                type={isBatchEditMode ? 'primary' : 'default'}
-                danger={isBatchEditMode}
-                onClick={() => {
-                  setIsBatchEditMode(!isBatchEditMode);
-                  if (isBatchEditMode) setSelectedRowKeys([]);
-                }}
-              >
-                {isBatchEditMode ? t('common.exit_selection') : t('common.edit_selection')}
-              </Button>
-              <Button type="default" icon={<ApartmentOutlined />} onClick={() => navigate(`/${adminPath}/channels/model-display`)}>{t('channels.display_models')}</Button>
-              <Button type="primary" icon={<PlusOutlined />} onClick={handleAdd}>{t('channels.add_channel')}</Button>
-            </Space>
+            </div>
           </div>
-
-          <div style={{
-            backgroundColor: isLight ? 'rgba(0, 0, 0, 0.04)' : 'rgba(255, 255, 255, 0.04)',
-            padding: '12px 16px',
-            borderRadius: 8,
-            marginBottom: 16,
-            border: isLight ? '1px solid rgba(0, 0, 0, 0.06)' : '1px solid rgba(255, 255, 255, 0.08)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 10,
-          }}>
-            <div className="channel-filter-row" style={{ display: 'flex', alignItems: 'center', padding: 0 }}>
-              <Text type="secondary" style={{ width: 80, flexShrink: 0, fontSize: 13 }}>{t('channels.category_label')}</Text>
+          <button type="button" className="channel-toggle-facets" aria-expanded={facetsOpen}
+            aria-controls="channel-categories" onClick={() => setFacetsOpen(!facetsOpen)}>
+            <FilterOutlined />
+            <span>{t('channels.category_label')} · {t('ui_channels.channel_type')}</span>
+            {(categoryFilter !== 'all' || typeFilter !== 'all') &&
+              <strong>{Number(categoryFilter !== 'all') + Number(typeFilter !== 'all')}</strong>}
+          </button>
+          <div id="channel-categories" className="channel-facets" data-open={facetsOpen}>
+            <div className="channel-filter-row">
+              <Text type="secondary" className="channel-filter-label">{t('channels.category_label')}</Text>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, flexGrow: 1 }}>
                 {([
                   { key: 'all' as const, label: t('common.all'), count: statusScopedChannels.length },
@@ -2878,23 +2769,9 @@ const Channels: React.FC = () => {
                       type="button" className="channel-filter" aria-pressed={selected}
                       key={String(item.key)}
                       onClick={() => setCategoryFilter(item.key)}
-                      style={{
-                        padding: '3px 10px',
-                        borderRadius: 6,
-                        fontSize: 13,
-                        fontWeight: selected ? 500 : 400,
-                        backgroundColor: selected ? (isLight ? '#18181b' : '#f4f4f5') : (isLight ? '#ffffff' : '#141414'),
-                        color: selected ? (isLight ? '#ffffff' : '#09090b') : (isLight ? '#52525b' : 'rgba(255, 255, 255, 0.65)'),
-                        border: selected ? (isLight ? '1px solid #18181b' : '1px solid #f4f4f5') : (isLight ? '1px solid rgba(0, 0, 0, 0.08)' : '1px solid rgba(255, 255, 255, 0.12)'),
-                        cursor: 'pointer',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 6,
-                        transition: 'all 0.15s ease',
-                      }}
                     >
                       {item.label}
-                      <span style={{ opacity: 0.6, fontSize: 11 }}>{item.count}</span>
+                      <span className="channel-count">{item.count}</span>
                     </button>
                   );
                 })}
@@ -2911,60 +2788,26 @@ const Channels: React.FC = () => {
               </div>
             </div>
 
-            {(() => {
-              const typeCounts = {
-                default: categoryScopedChannels.filter(ch => getChannelTypeKey(ch) === 'default').length,
-                volcengine: categoryScopedChannels.filter(ch => getChannelTypeKey(ch) === 'volcengine').length,
-                ha: categoryScopedChannels.filter(ch => getChannelTypeKey(ch) === 'ha').length,
-                comfyui: categoryScopedChannels.filter(ch => getChannelTypeKey(ch) === 'comfyui').length,
-              };
-              const typeOptions = (
-                [
-                  { key: 'all' as const, label: t('common.all'), count: categoryScopedChannels.length },
-                  { key: 'default' as const, label: t('ui_channels.preset'), count: typeCounts.default },
-                  { key: 'volcengine' as const, label: t('models.sys_names.encapsulation'), count: typeCounts.volcengine },
-                  { key: 'comfyui' as const, label: 'ComfyUI', count: typeCounts.comfyui },
-                  { key: 'ha' as const, label: t('ui_channels.high_availability'), count: typeCounts.ha },
-                ] as { key: 'all' | 'default' | 'volcengine' | 'ha' | 'comfyui'; label: string; count: number }[]
-              ).filter((item) => item.key === 'all' || item.count > 0);
-
-              if (typeOptions.length <= 1) return null;
-
-              return (
-                <div className="channel-filter-row" style={{ display: 'flex', alignItems: 'center', padding: 0 }}>
-                  <Text type="secondary" style={{ width: 80, flexShrink: 0, fontSize: 13 }}>{t('ui_channels.channel_type')}</Text>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, flexGrow: 1 }}>
-                    {typeOptions.map((item) => {
-                      const selected = typeFilter === item.key;
-                      return (
-                        <button
-                          type="button" className="channel-filter" aria-pressed={selected}
-                          key={item.key}
-                          onClick={() => setTypeFilter(item.key)}
-                          style={{
-                            padding: '3px 10px',
-                            borderRadius: 6,
-                            fontSize: 13,
-                            fontWeight: selected ? 500 : 400,
-                            backgroundColor: selected ? (isLight ? '#18181b' : '#f4f4f5') : (isLight ? '#ffffff' : '#141414'),
-                            color: selected ? (isLight ? '#ffffff' : '#09090b') : (isLight ? '#52525b' : 'rgba(255, 255, 255, 0.65)'),
-                            border: selected ? (isLight ? '1px solid #18181b' : '1px solid #f4f4f5') : (isLight ? '1px solid rgba(0, 0, 0, 0.08)' : '1px solid rgba(255, 255, 255, 0.12)'),
-                            cursor: 'pointer',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 6,
-                            transition: 'all 0.15s ease',
-                          }}
-                        >
-                          {item.label}
-                          <span style={{ opacity: 0.6, fontSize: 11 }}>{item.count}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
+            {typeOptions.length > 1 && (
+              <div className="channel-filter-row">
+                <Text type="secondary" className="channel-filter-label">{t('ui_channels.channel_type')}</Text>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, flexGrow: 1 }}>
+                  {typeOptions.map((item) => {
+                    const selected = typeFilter === item.key;
+                    return (
+                      <button
+                        type="button" className="channel-filter" aria-pressed={selected}
+                        key={item.key}
+                        onClick={() => setTypeFilter(item.key)}
+                      >
+                        {item.label}
+                        <span className="channel-count">{item.count}</span>
+                      </button>
+                    );
+                  })}
                 </div>
-              );
-            })()}
+              </div>
+            )}
           </div>
 
           {isBatchEditMode && (
@@ -2977,8 +2820,8 @@ const Channels: React.FC = () => {
               padding: '8px 14px',
               marginBottom: 12,
               borderRadius: 8,
-              backgroundColor: isLight ? '#e6f4ff' : '#111b26',
-              border: isLight ? '1px solid #91caff' : '1px solid #154173',
+              background: 'var(--ui-tint)',
+              border: '1px solid var(--ui-line)',
             }}>
               <Space wrap size={10} style={{ alignItems: 'center' }}>
                 <Button
@@ -2993,7 +2836,7 @@ const Channels: React.FC = () => {
                 <Button size="small" disabled={selectedRowKeys.length === 0} onClick={() => setSelectedRowKeys([])}>
                   {t('assets.cancel_selection')}
                 </Button>
-                <Text strong style={{ fontSize: 13, color: isLight ? '#0958d9' : '#1677ff', marginLeft: 4 }}>
+                <Text strong style={{ fontSize: 13, color: 'var(--ui-accent)', marginLeft: 4 }}>
                   {t('channels.selected_number', { count: selectedRowKeys.length })}
                 </Text>
               </Space>
@@ -3103,7 +2946,7 @@ const Channels: React.FC = () => {
                         <Text>{activePlugins['high_availability_channel']
                           ? t('ui_channels.ha_info', { info: selectedTargetIds(parseChannelConfig(record)).length })
                           : t('ui_channels.ha_off')}</Text>
-                      ) : record.provider_type === 'volcengine' ? (
+                      ) : channelSource(record) === 'volcengine' ? (
                         (() => {
                           const { name, baseUrl } = resolveVolcEnhanceUpstream(record);
                           return (
@@ -3115,7 +2958,7 @@ const Channels: React.FC = () => {
                             </Space>
                           );
                         })()
-                      ) : record.provider_type === 'comfyui' ? (
+                      ) : channelSource(record) === 'comfyui' ? (
                         (() => {
                           const { name, baseUrl } = resolveComfyuiUpstream(record);
                           return (
@@ -3142,7 +2985,7 @@ const Channels: React.FC = () => {
                           );
                         })()
                       ) : (
-                        <Text type="secondary">-</Text>
+                        <Text type="secondary">{sourceNames[channelSource(record)]}</Text>
                       )}
                     </CardRow>
                     <CardRow label={t('channels.order_label')}>
@@ -3338,7 +3181,7 @@ const Channels: React.FC = () => {
                 const categoryName = resolveCategoryName(record.category_id);
 
                 let upstreamTag: React.ReactNode = (
-                  <Tag style={{ margin: 0, padding: '0 5px', fontSize: 10, lineHeight: '18px', borderRadius: 4 }}>{t('ui_channels.no_upstream')}</Tag>
+                  <Tag style={{ margin: 0, padding: '0 5px', fontSize: 11, lineHeight: '18px', borderRadius: 4 }}>{sourceNames[channelSource(record)]}</Tag>
                 );
                 if (isHa) {
                   const parsed = parseChannelConfig(record);
@@ -3367,14 +3210,14 @@ const Channels: React.FC = () => {
                       </Tag>
                     </Tooltip>
                   );
-                } else if (record.provider_type === 'volcengine') {
+                } else if (channelSource(record) === 'volcengine') {
                   const { name, baseUrl } = resolveVolcEnhanceUpstream(record);
                   upstreamTag = (
                     <Tooltip title={<div style={{ whiteSpace: 'pre-wrap' }}>{baseUrl ? t('ui_channels.wrapper_details', { name, url: baseUrl }) : t('ui_channels.wrapper', { name })}</div>}>
                       <Tag style={{ margin: 0, padding: '0 5px', fontSize: 10, lineHeight: '18px', borderRadius: 4, background: isLight ? '#f4f4f5' : 'rgba(255,255,255,0.06)', color: isLight ? '#18181b' : '#f4f4f5', border: isLight ? '1px solid #e4e4e7' : '1px solid rgba(255,255,255,0.1)' }}>{t('models.sys_names.encapsulation')}</Tag>
                     </Tooltip>
                   );
-                } else if (record.provider_type === 'comfyui') {
+                } else if (channelSource(record) === 'comfyui') {
                   const { name, baseUrl } = resolveComfyuiUpstream(record);
                   upstreamTag = (
                     <Tooltip title={<div style={{ whiteSpace: 'pre-wrap' }}>{baseUrl ? `ComfyUI: ${name}\n${baseUrl}` : `ComfyUI: ${name}`}</div>}>
@@ -3513,7 +3356,7 @@ const Channels: React.FC = () => {
                           alignItems: 'center',
                           gap: 6,
                           fontSize: 11,
-                          color: isLight ? 'rgba(0,0,0,0.4)' : 'rgba(255,255,255,0.4)',
+                          color: 'var(--ui-muted)',
                           lineHeight: 1.2,
                           minHeight: 16,
                         }}
@@ -3540,9 +3383,9 @@ const Channels: React.FC = () => {
                               fontWeight: 600,
                               padding: '0 5px',
                               borderRadius: 4,
-                              background: (record.sort_order ?? 0) > 0 ? 'rgba(59, 130, 246, 0.08)' : 'rgba(128, 128, 128, 0.06)',
-                              color: (record.sort_order ?? 0) > 0 ? '#2563eb' : 'var(--text-secondary, #8c8c8c)',
-                              border: (record.sort_order ?? 0) > 0 ? '1px solid rgba(59, 130, 246, 0.2)' : '1px solid rgba(128, 128, 128, 0.15)',
+                              background: (record.sort_order ?? 0) > 0 ? 'var(--ui-tint)' : 'var(--ui-hover)',
+                              color: (record.sort_order ?? 0) > 0 ? 'var(--ui-accent)' : 'var(--ui-muted)',
+                              border: '1px solid var(--ui-line)',
                               cursor: 'pointer',
                               lineHeight: '16px',
                             }}
@@ -3611,7 +3454,7 @@ const Channels: React.FC = () => {
                             minWidth: 0,
                             fontSize: 11,
                             fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-                            opacity: 0.75,
+                            color: 'var(--ui-muted)',
                             overflow: 'hidden',
                             textOverflow: 'ellipsis',
                             whiteSpace: 'nowrap',
@@ -3693,6 +3536,12 @@ const Channels: React.FC = () => {
             />
           )}
         </div>
+      ) : editPending ? (
+        <div className="model-editor-header">
+          <Button onClick={handleCloseModal}>{t('common.back')}</Button>
+          <Title level={3} style={{ margin: 0 }}>{t('channels.edit_channel')}</Title>
+          {!missingData.length && <Spin aria-label={t('common.loading')} />}
+        </div>
       ) : (
         <div className="channel-editor">
           <div className="model-editor-header">
@@ -3711,7 +3560,6 @@ const Channels: React.FC = () => {
             )}
           </div>
           <div style={{ maxWidth: 1600, width: '100%' }}>
-            <Spin spinning={isEditRoute && !editingChannel} size="large">
               <Form
                 form={form}
                 layout="vertical"
@@ -3894,7 +3742,8 @@ const Channels: React.FC = () => {
                                   >
                                     {displayType}
                                   </Tag>
-                                ) : t('channels.no_selection')}
+                                ) : canRetainDirect(editingChannel, providerType, currentPreset, form.getFieldValue('base_url'))
+                                  ? t('ui_channels.existing_direct') : t('channels.no_selection')}
 
                               </span>
                             </button>
@@ -4581,7 +4430,7 @@ const Channels: React.FC = () => {
                                         extraTag = (
                                           <Space size={4} style={{ alignItems: 'center' }}>
                                               {isConfigDisabled && <Tag style={{ margin: 0, fontSize: 11, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#71717a' : '#a1a1aa', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>{t('common.disabled')}</Tag>}
-                                              <Tag style={{ margin: 0, fontSize: 11, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>{localizeClassificationName({ name: item.provider_type }, i18n.language, t)}</Tag>
+                                              <Tag style={{ margin: 0, fontSize: 11, borderRadius: 4, background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>{channelProviderLabel({ name: item.provider_type }, i18n.language, t)}</Tag>
                                               {renderUpstreamScheduleTags(item, 'sm', true)}
                                           </Space>
                                         );
@@ -4794,7 +4643,7 @@ const Channels: React.FC = () => {
                                         >
                                           <div style={{ flex: 1, minWidth: 0 }}>
                                             <div style={{ fontWeight: 500, fontSize: 14, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', color: isSelected ? 'var(--text)' : 'inherit' }}>
-                                              {l.name} ({l.discount}x)
+                                              {levelName(l)} ({l.discount}x)
                                               {meta.isDisabled && <Tag style={mutedTagStyle}>{t('common.disabled')}</Tag>}
                                               {!meta.isDisabled && !meta.hasLevelDisc && <Tag style={mutedTagStyle}>{t('ui_channels.multiplier_off')}</Tag>}
                                             </div>
@@ -4858,7 +4707,7 @@ const Channels: React.FC = () => {
                         {activeRightPanel === 'mapping' && (
                           <Form.Item shouldUpdate noStyle>
                             {() => (
-                              <AliasEditor choices={editorChoices} enabled={showMapping} onEnable={setShowMapping}
+                              <AliasEditor key={editingChannel?.id ?? 'new'} choices={editorChoices} enabled={showMapping} onEnable={setShowMapping}
                                 aliases={modelMappingState} setAliases={setModelMappingState}
                                 targetAliases={haModelMappingState} setTargetAliases={setHaModelMappingState}
                                 targets={form.getFieldValue('provider_type') === 'high_availability_group'
@@ -4903,7 +4752,6 @@ const Channels: React.FC = () => {
                 </Button>
               </div>
             </Form>
-          </Spin>
         </div>
         </div>
       )}
@@ -5430,7 +5278,7 @@ const Channels: React.FC = () => {
             dataSource={availableUserLevels}
             columns={[
               { title: t('ui_channels.key'), dataIndex: 'group_key', key: 'group_key', width: 130 },
-              { title: t('common.name'), dataIndex: 'name', key: 'name' },
+              { title: t('common.name'), dataIndex: 'name', key: 'name', render: (_, row) => levelName(row) },
               { title: t('ui_channels.multiplier'), dataIndex: 'discount', key: 'discount', width: 80, render: (v: number) => `${v ?? 1}x` },
               {
                 title: t('ui_channels.visibility'),

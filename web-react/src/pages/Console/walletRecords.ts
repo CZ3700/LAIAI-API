@@ -60,6 +60,53 @@ export function orderStatus(raw: RechargeRecord['status']) {
   }
 }
 
+export interface OrderQuery {
+  page: number;
+  start_date?: string;
+  end_date?: string;
+  provider?: string;
+  status?: string;
+  focus_order?: string;
+}
+
+export interface OrderResponse {
+  data: RechargeRecord[];
+  total?: number;
+  page?: number;
+  page_size?: number;
+  providers?: string[];
+  statuses?: RechargeRecord['status'][];
+  focused?: RechargeRecord;
+}
+
+export function readOrderPage(response: OrderResponse, query: OrderQuery, day: (time: RechargeRecord['created_at']) => string) {
+  const { data, page, page_size: size, total } = response;
+  if (!Array.isArray(data)) throw new Error('Invalid order list');
+  const focused = query.focus_order
+    ? [response.focused, ...data].find(order => order?.order_no === query.focus_order)
+    : undefined;
+  const providers = [...new Set((response.providers ?? data.map(row => row.provider)).filter(Boolean))];
+  const statuses = [...new Set((response.statuses ?? data.map(row => row.status)).map(orderStatus).filter(Boolean))];
+  const common = { focused, providers, statuses };
+  if (page != null || size != null) {
+    if (page !== query.page || !size || !Number.isSafeInteger(size) || size < 1 || data.length > size ||
+        total == null || !Number.isSafeInteger(total) || total < data.length) {
+      throw new Error('Invalid order page');
+    }
+    return { ...common, rows: data, pagination: { current: page, pageSize: size, total }, limited: false };
+  }
+
+  // A pre-pagination server ignores the query string and returns only its last 100 rows.
+  const rows = data.filter(row => {
+    if (query.provider && row.provider !== query.provider) return false;
+    if (query.status && orderStatus(row.status) !== query.status) return false;
+    if (!query.start_date && !query.end_date) return true;
+    const date = day(row.created_at);
+    return (!query.start_date || date >= query.start_date) && (!query.end_date || date <= query.end_date);
+  });
+  return { ...common, rows, pagination: undefined, limited: data.length >= 100 };
+}
+
 export interface PaymentMethod {
   provider: string;
   label?: string;

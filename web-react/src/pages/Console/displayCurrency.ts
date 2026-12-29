@@ -10,6 +10,16 @@ export interface CurrencyOffer { currency: Currency; available: boolean; cnyPerU
 
 export const usdOnly: CurrencyOffer = { currency: 'USD', available: false, cnyPerUsd: null };
 
+// The ledger stores up to eight decimals. Keep the significant digits even for
+// a tiny charge or a large balance that cannot round-trip through Number.
+export function walletPlaces(input: MoneyValue) {
+  const source = String(input ?? '');
+  const value = source.length <= 256 && decimal(source.replace(/^-/, ''));
+  if (!value) return 2;
+  const digits = display(value).split('.')[1]?.length ?? 0;
+  return Math.max(2, Math.min(8, digits));
+}
+
 export function currencyScope(enabled: boolean, authenticated: boolean, userId?: string | number | null, orgId?: number) {
   if (!enabled || !authenticated || !userId || !orgId) return null;
   return { userId: String(userId), orgId: String(orgId) };

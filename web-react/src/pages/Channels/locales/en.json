@@ -691,5 +691,14 @@
   "stream_max_duration": "Maximum stream duration",
   "limit_invalid_count": "Enter a positive integer",
   "limit_invalid_duration": "Enter a positive duration like 30 or 500ms",
-  "rule_for_channel": "Applies only to this channel. Model overrides take precedence."
+  "rule_for_channel": "Applies only to this channel. Model overrides take precedence.",
+  "check_mapping": "Check mappings",
+  "scanned_channels": "Platform channels checked · {{total}}",
+  "mapping_conflicts": "Older rules map these models to different upstream names. Set an exact alias for each affected model.",
+  "no_mapping_conflicts": "No conflicting legacy regex mappings found.",
+  "routes_changed": "Routing changed during the check. Run it again.",
+  "other_mapping": "Other saved rule",
+  "existing_direct": "Keep existing direct connection",
+  "rules_hint": "Exact aliases take priority. A blank alias uses matching rules. Clearing a saved rule’s value removes that rule.",
+  "direct_connection": "Direct"
 }

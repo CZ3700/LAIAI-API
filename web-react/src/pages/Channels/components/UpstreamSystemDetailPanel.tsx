@@ -49,9 +49,8 @@ import dayjs from 'dayjs';
 import ErrorBoundary from '../../../components/ErrorBoundary';
 import type { ChannelCategory, ChannelConfig } from '../../../types';
 import { formatApiDateTime } from '../../../utils/timedisplay';
-import { localizeClassificationName } from '../../../utils/language';
 import { channelEditPath } from '../channelPaths';
-import { matchesProviderName } from '../channelLabels';
+import { channelProviderLabel, matchesProviderName } from '../channelLabels';
 import { ChannelOptions } from './ChannelOptions';
 
 const { Text } = Typography;
@@ -1217,7 +1216,7 @@ const UpstreamSystemDetailPanel: React.FC<UpstreamSystemDetailPanelProps> = ({
 
                     {cfg.provider_type && (
                       <Tag style={{ margin: 0, fontSize: 11, padding: '1px 6px', borderRadius: 4 }}>
-                        {localizeClassificationName({ name: cfg.provider_type }, i18n.language, t)}
+                        {channelProviderLabel({ name: cfg.provider_type }, i18n.language, t)}
                       </Tag>
                     )}
 

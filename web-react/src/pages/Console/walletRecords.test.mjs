@@ -1,6 +1,40 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { orderStatus, readLedgerPage, walletTime, topupPayload, paymentOptions, paymentAction, walletReturnPath, paymentAmount } from './walletRecords.ts';
+import { orderStatus, readLedgerPage, readOrderPage, walletTime, topupPayload, paymentOptions, paymentAction, walletReturnPath, paymentAmount } from './walletRecords.ts';
+
+const old = { id: 1, status: 1, order_no: 'first', provider: 'old', created_at: 1704067200 };
+const paid = { id: 2, status: 'paid', order_no: 'second', provider: 'new', created_at: 1704153600 };
+const pending = { ...paid, id: 3, status: 0, order_no: 'pending' };
+const day = raw => new Date(walletTime(raw)).toISOString().slice(0, 10);
+
+test('the wallet keeps server filters, count and a returned order outside this page separate', () => {
+  const data = {data: [old], page: 11, page_size: 10, total: 101,
+    providers: ['new', 'old'], statuses: [0, 1], focused: pending };
+  const page = readOrderPage(data, { page: 11, status: 'paid', focus_order: 'pending' }, day);
+  assert.deepEqual(page.rows, [old]);
+  assert.deepEqual(page.providers, ['new', 'old']);
+  assert.deepEqual(page.statuses, ['pending', 'paid']);
+  assert.equal(page.focused.order_no, 'pending');
+  assert.deepEqual(page.pagination, {current: 11, pageSize: 10, total: 101});
+  assert.equal(readOrderPage(data, { page: 11, focus_order: 'other' }, day).focused, undefined);
+  assert.throws(() => readOrderPage({ ...data, total: -1 }, {page:11}, day));
+  assert.throws(() => readOrderPage({ ...data, page: 12 }, {page:11}, day));
+  assert.throws(() => readOrderPage({ data: null }, {page:1}, day));
+});
+
+test('a legacy server still gets local filtering without dropping the payment return or implying complete history', () => {
+  const source = [old, paid, pending];
+  const page = readOrderPage({ data: source, total: source.length }, {
+    page: 1, status: 'paid', provider: 'new', start_date: '2024-01-02', end_date: '2024-01-02', focus_order:'first',
+  }, day);
+  assert.deepEqual(page.rows, [paid]);
+  assert.deepEqual(page.providers, ['old', 'new']);
+  assert.deepEqual(page.statuses, ['paid', 'pending']);
+  assert.equal(page.focused.order_no, 'first');
+  assert.equal(page.pagination, undefined);
+  assert.equal(page.limited, false);
+  assert.equal(readOrderPage({data:Array(100).fill(old)}, {page:1}, day).limited,true);
+});
 
 test('ledger preserves server totals, kind, reason and decimal strings on later pages', () => {
   const items = [{ id: 44, kind: 'capture', reason: 'usage', delta: '-0.000003', balance_after: '1.010001' }];

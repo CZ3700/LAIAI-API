@@ -3,11 +3,17 @@ import type { FormInstance } from 'antd';
 import type { TFunction } from 'i18next';
 import { localizeClassificationName } from '../../utils/language.ts';
 
+export function channelProviderLabel(provider: { name?: string; name_en?: string }, language: string, t: TFunction) {
+  if (provider.name === '兼容') return t('ui_channels.compatible');
+  if (provider.name === '官方') return t('ui_channels.official');
+  return localizeClassificationName(provider, language, t);
+}
+
 export function matchesProviderName(name: string | undefined, query: string, language: string, t: TFunction) {
   if (!name) return false;
   const needle = query.toLowerCase();
   if (name.toLowerCase().includes(needle)) return true;
-  return localizeClassificationName({ name }, language, t).toLowerCase().includes(needle);
+  return channelProviderLabel({ name }, language, t).toLowerCase().includes(needle);
 }
 
 // A language switch replaces the rules, but Ant Design retains their previous

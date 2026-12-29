@@ -1320,22 +1320,28 @@ func (s *Server) v1UserWallet(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "wallet query failed")
 		return
 	}
-	commPosted, commHeld, _ := ledger.OrgBalances(s.db.WithContext(ctx), claims.OrgID, ledger.AccountUserCommission)
+	commPosted, commHeld, err := ledger.OrgBalances(s.db.WithContext(ctx), claims.OrgID, ledger.AccountUserCommission)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "wallet query failed")
+		return
+	}
 	availComm := commPosted.Sub(commHeld)
 	if availComm.IsNegative() {
 		availComm = decimal.Zero
 	}
-	var totalRecharged decimal.Decimal
-	_ = s.readOnly().WithContext(ctx).Model(&TopupOrder{}).
-		Where("org_id = ? AND status = ?", claims.OrgID, topupPaid).
-		Select("COALESCE(SUM(amount_usd), 0)").Scan(&totalRecharged).Error
-	var totalConsumed decimal.Decimal
-	_ = s.readOnly().WithContext(ctx).Model(&invocation.Invocation{}).
-		Where("org_id = ?", claims.OrgID).
-		Select("COALESCE(SUM(cost_usd), 0)").Scan(&totalConsumed).Error
+	var totalRecharged, totalConsumed decimal.Decimal
+	db := s.readOnly().WithContext(ctx)
+	if db.Model(&TopupOrder{}).Where("org_id = ? AND status = ?", claims.OrgID, topupPaid).
+		Select("COALESCE(SUM(amount_usd), 0)").Scan(&totalRecharged).Error != nil ||
+		invocation.WithArchive(db).Where("org_id = ?", claims.OrgID).
+			Select("COALESCE(SUM(cost_usd), 0)").Scan(&totalConsumed).Error != nil {
+		fail(c, http.StatusInternalServerError, "wallet totals query failed")
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"balance":              posted,
+		"available_balance":    posted.Sub(held),
 		"held":                 held,
 		"spent":                totalConsumed,
 		"total_recharged":      totalRecharged,
@@ -1346,34 +1352,6 @@ func (s *Server) v1UserWallet(c *gin.Context) {
 		"pay_enabled":          s.userPayEnabled(ctx, claims.UserID),
 		"redemption_enabled":   strings.EqualFold(s.getSetting("redemption_enabled"), "true"),
 	})
-}
-
-func (s *Server) v1UserRechargeRecords(c *gin.Context) {
-	claims := mustClaims(c)
-	var rows []TopupOrder
-	if err := s.readOnly().WithContext(c.Request.Context()).Where("org_id = ?", claims.OrgID).Order("id DESC").Limit(100).Find(&rows).Error; err != nil {
-		fail(c, http.StatusInternalServerError, "query recharge records failed")
-		return
-	}
-	items := make([]gin.H, 0, len(rows))
-	for _, r := range rows {
-		items = append(items, gin.H{
-			"id":           r.ID,
-			"order_no":     r.OrderNo,
-			"org_id":       r.OrgID,
-			"provider":     r.Provider,
-			"method":       r.Provider,
-			"amount":       r.AmountUSD,
-			"amount_usd":   r.AmountUSD,
-			"pay_amount":   r.PayAmount,
-			"pay_currency": r.PayCurrency,
-			"status":       r.Status,
-			"trade_no":     r.TradeNo,
-			"created_at":   r.CreatedAt,
-			"paid_at":      r.PaidAt,
-		})
-	}
-	c.JSON(http.StatusOK, gin.H{"data": items, "total": len(items)})
 }
 
 var errInsufficientCommissionBalance = errors.New("insufficient commission balance")

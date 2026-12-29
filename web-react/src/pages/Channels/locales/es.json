@@ -691,5 +691,14 @@
   "stream_max_duration": "Duración máxima del flujo",
   "limit_invalid_count": "Introduce un entero positivo",
   "limit_invalid_duration": "Introduce una duración positiva, como 30 o 500ms",
-  "rule_for_channel": "Solo se aplica a este canal. La regla por modelo tiene prioridad."
+  "rule_for_channel": "Solo se aplica a este canal. La regla por modelo tiene prioridad.",
+  "check_mapping": "Revisar asignaciones",
+  "scanned_channels": "Canales de la plataforma revisados · {{total}}",
+  "mapping_conflicts": "Varias reglas antiguas asignan nombres de destino distintos a estos modelos. Define un alias exacto para cada uno.",
+  "no_mapping_conflicts": "No hay conflictos entre las expresiones regulares antiguas.",
+  "routes_changed": "Las rutas cambiaron durante la revisión. Vuelve a intentarlo.",
+  "other_mapping": "Otra regla guardada",
+  "existing_direct": "Conservar la conexión directa actual",
+  "rules_hint": "Los alias exactos tienen prioridad. Si dejas el alias en blanco, se aplican las reglas coincidentes. Al borrar el valor de una regla, la eliminas.",
+  "direct_connection": "Conexión directa"
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"math"
 	"net/http"
 	"strconv"
 	"time"
@@ -31,10 +32,14 @@ func (s *Server) getLedger(c *gin.Context) {
 	claims := mustClaims(c)
 	rdb := s.db.WithContext(c.Request.Context())
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	const pageSize = 20
 	if page < 1 {
 		page = 1
 	}
-	const pageSize = 20
+	if page > math.MaxInt/pageSize {
+		fail(c, http.StatusBadRequest, "invalid ledger page")
+		return
+	}
 
 	// 跨所有分片账户的流水（account_id IN 各分片 id）：未分片(n=1)时即单账户，逐字一致。
 	ids, err := ledger.ShardAccountIDs(rdb, claims.OrgID, ledger.AccountUserCredit)
@@ -47,7 +52,10 @@ func (s *Server) getLedger(c *gin.Context) {
 		return
 	}
 	var total int64
-	rdb.Table("ledger_journal").Where("account_id IN ?", ids).Count(&total)
+	if err := rdb.Table("ledger_journal").Where("account_id IN ?", ids).Count(&total).Error; err != nil {
+		fail(c, http.StatusInternalServerError, "ledger count failed")
+		return
+	}
 	var rows []struct {
 		ID           uint64          `json:"id"`
 		Kind         string          `json:"kind"`
@@ -58,9 +66,12 @@ func (s *Server) getLedger(c *gin.Context) {
 		Reason       string          `json:"reason"`
 		CreatedAt    time.Time       `json:"created_at"` // RFC3339；前端 new Date() 直接可解析（修复 ZZ 崩溃）
 	}
-	rdb.Raw(`SELECT id, kind, delta, balance_after, ref_type, ref_id, reason, created_at
+	if err := rdb.Raw(`SELECT id, kind, delta, balance_after, ref_type, ref_id, reason, created_at
 		FROM ledger_journal WHERE account_id IN ?
-		ORDER BY id DESC LIMIT ? OFFSET ?`, ids, pageSize, (page-1)*pageSize).Scan(&rows)
+		ORDER BY id DESC LIMIT ? OFFSET ?`, ids, pageSize, (page-1)*pageSize).Scan(&rows).Error; err != nil {
+		fail(c, http.StatusInternalServerError, "ledger query failed")
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"total": total, "page": page, "page_size": pageSize, "items": rows})
 }
 

@@ -45,3 +45,25 @@ export function targetChanges(previous: TargetConfig, next: TargetConfig) {
     return JSON.stringify(before) === JSON.stringify(after) ? [] : [{ config_id, before, after }];
   });
 }
+
+type StoredChannel = { preset_id?: number | null; provider_type: string; base_url: string };
+export type ChannelSource = 'ha' | 'preset' | 'direct' | 'volcengine' | 'comfyui' | 'unbound';
+
+export function channelSource(channel: StoredChannel): ChannelSource {
+  if (channel.provider_type === 'high_availability_group') return 'ha';
+  if (channel.preset_id) return 'preset';
+  if (channel.provider_type === 'volcengine' || channel.provider_type === 'comfyui') return channel.provider_type;
+  return channel.base_url?.trim() ? 'direct' : 'unbound';
+}
+
+// Existing direct channels predate upstream presets. Keeping one is an
+// edit-only operation and must never authorize a new destination.
+export function canRetainDirect(
+  saved: StoredChannel | null,
+  provider: string,
+  preset: number | null,
+  url: string,
+) {
+  return !!saved && channelSource(saved) === 'direct' && !preset &&
+    url === saved.base_url && saved.provider_type === provider;
+}

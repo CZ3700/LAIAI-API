@@ -691,5 +691,14 @@
   "stream_max_duration": "Thời lượng luồng tối đa",
   "limit_invalid_count": "Nhập số nguyên dương",
   "limit_invalid_duration": "Nhập thời lượng lớn hơn 0 như 30 hoặc 500ms",
-  "rule_for_channel": "Chỉ áp dụng cho kênh này. Quy tắc riêng cho mô hình được ưu tiên."
+  "rule_for_channel": "Chỉ áp dụng cho kênh này. Quy tắc riêng cho mô hình được ưu tiên.",
+  "check_mapping": "Kiểm tra ánh xạ",
+  "scanned_channels": "Số kênh nền tảng đã kiểm tra · {{total}}",
+  "mapping_conflicts": "Các quy tắc cũ trỏ những mô hình này tới các tên nguồn khác nhau. Hãy đặt bí danh khớp chính xác cho từng mô hình.",
+  "no_mapping_conflicts": "Không phát hiện xung đột giữa các quy tắc biểu thức chính quy cũ.",
+  "routes_changed": "Định tuyến đã thay đổi trong lúc kiểm tra. Vui lòng kiểm tra lại.",
+  "other_mapping": "Quy tắc khác đã lưu",
+  "existing_direct": "Giữ kết nối trực tiếp hiện có",
+  "rules_hint": "Bí danh khớp chính xác được ưu tiên. Nếu để trống, hệ thống áp dụng quy tắc phù hợp. Xóa giá trị của quy tắc đã lưu sẽ xóa quy tắc đó.",
+  "direct_connection": "Kết nối trực tiếp"
 }

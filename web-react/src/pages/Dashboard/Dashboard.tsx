@@ -1,5 +1,7 @@
 import { tabPreferences } from '../../utils/preferences';
 import { useDisplayCurrency } from '../Console/useDisplayCurrency';
+import { currencyCopy } from '../Console/currencyCopy';
+import { walletPlaces } from '../Console/displayCurrency';
 import { displayStats } from './displayCosts';
 import { dashboardScope } from './dashboardScope';
 import { shouldBlockTokenCreate } from '../../utils/bindPolicy';
@@ -230,7 +232,7 @@ const Dashboard: React.FC<{ basePath?: string }> = ({ basePath = '' }) => {
   const [chartRefresh, setChartRefresh] = useState(0);
   const [wallet, setWallet] = useState<AccountUsage | null>(null);
   const personal = !isAdmin;
-  const balance = personal ? amount(wallet?.balance) : undefined;
+  const balance = personal ? wallet?.available_balance ?? wallet?.balance : undefined;
   const showSetup = personal && needsSetup(stats, wallet);
 
   // 账务信息只随首次打开、切换账户和手动刷新读取，不加入吞吐量轮询。
@@ -530,8 +532,8 @@ const Dashboard: React.FC<{ basePath?: string }> = ({ basePath = '' }) => {
           )}
           {personal && (
             <Link to="/wallet?tab=ledger">
-              {balance == null ? t('menu.wallet_ledger') : (
-                <>{t('wallet.balance')} <b>{money.format(balance, 4)}</b></>
+              {amount(balance) == null ? t('menu.wallet_ledger') : (
+                <>{wallet?.available_balance != null ? currencyCopy(i18n.language).available : t('wallet.balance')} <b>{money.format(balance, walletPlaces(balance))}</b></>
               )}
               <ArrowRight size={13} aria-hidden />
             </Link>

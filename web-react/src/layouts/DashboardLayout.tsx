@@ -74,8 +74,9 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
   }, [isMobile, location.pathname, location.search]);
 
   useEffect(() => {
+    // Changing a tab or a filter in the current view should keep it in sight.
     window.scrollTo(0, 0);
-  }, [location.pathname, location.search]);
+  }, [location.pathname]);
 
   const [switchingOrg, setSwitchingOrg] = useState(false);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
