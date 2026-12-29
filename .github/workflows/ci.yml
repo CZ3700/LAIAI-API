@@ -347,6 +347,13 @@ jobs:
   redline-and-infra:
     needs: gate
     if: needs.gate.outputs.skip != 'true'
+    # Reuse this PR's full CI for the relay release image. No registry push.
+    env:
+      VERIFY_CORE_IMAGE: >-
+        ${{ (github.event_name == 'workflow_dispatch' && inputs.verify_image) ||
+            (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+             github.event.pull_request.head.repo.full_name == github.repository &&
+             github.head_ref == 'codex/relay-release-candidate') }}
     # CLAUDE.md 平台红线与基础设施静态校验
     runs-on: ubuntu-latest
     steps:
@@ -404,13 +411,13 @@ jobs:
       - name: Check opt-in kernel overlays without accessing a Docker daemon
         run: python3 -B scripts/relay-conformance/packaging/check.py
       - name: Set up the independent image verifier toolchain
-        if: github.event_name == 'workflow_dispatch' && inputs.verify_image
+        if: env.VERIFY_CORE_IMAGE == 'true'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.work
           cache-dependency-path: core/go.sum
       - name: Build and verify the core image without publishing
-        if: github.event_name == 'workflow_dispatch' && inputs.verify_image
+        if: env.VERIFY_CORE_IMAGE == 'true'
         timeout-minutes: 30
         run: bash scripts/relay-conformance/packaging/ci-image.sh
       - name: Docker Compose config validation

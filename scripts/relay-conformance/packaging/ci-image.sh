@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Manual check on a fresh GitHub-hosted Linux VM. Never push or export an image.
+# Run on a fresh GitHub-hosted Linux VM. Never push or export an image.
 set -euo pipefail
 [[ "$#" == 0 && "$GITHUB_ACTIONS" == true && "$(uname -sm)" == "Linux x86_64" ]]
 cd "$(git rev-parse --show-toplevel)"
