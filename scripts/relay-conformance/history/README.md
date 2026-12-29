@@ -110,6 +110,21 @@ for snapshot in checkout-0fa5bc7e main-d1d265d2; do
 done
 ```
 
+### 历史服务端提前退出时的逐项对照
+
+`checkout-0fa5bc7e` 的旧服务端测试共享初始化逻辑。一个用例导致进程提前退出时，包内其余用例不会启动。整包回放仍按缺失处理。需要另外对照时，使用新的空目录。在两侧均预先选定逐项模式，保留原始测试、旧表定义和相同的环境隔离。此模式仅适用于该历史检出，不能与原版的有效输入对照混用。
+
+```sh
+H=scripts/relay-conformance/history/history.py
+base=$(mktemp -d)
+out=$(mktemp -d)/isolated
+git archive 0fa5bc7e3863eb3070eed2dd1d0b2a0042d67cd2 core relay migrations go.work go.work.sum | tar -x -C "$base"
+python3 -B "$H" --snapshot checkout-0fa5bc7e --base "$base" --out "$out" --isolate-server --pg-bin "$PG_BIN"
+python3 -B "$H" --snapshot checkout-0fa5bc7e --base "$base" --out "$out" --isolate-server --verify
+```
+
+先单独编译该版本的服务端测试。除 `core/internal/server` 外，其余包仍用 `go test` 运行。服务端按已登记名称排序，每个顶层用例在新进程中执行一次。两侧各 355 次，不按照失败结果选择重试。每侧各使用自己的临时 PostgreSQL 实例，服务端用例内的 SQLite 仍按原测试初始化。记录各进程的退出状态和已保留的事件数，事件只含包名、测试名和状态。复核时需使用相同选项。任何漏项、位置不符、额外运行或退出状态冲突都会阻止出具结果。逐项模式改变了进程边界，不能证明所有用例在一个进程中按原顺序运行也会通过。
+
 ## 历史回放
 
 使用 `be8e318` 的整个测试清单，对照旧版与当前内核。在本地普通用户、干净的候选工作树中运行。需要 Go 1.26.10、已有模块缓存、Git 对象和 PostgreSQL 16 工具。macOS 使用本机回环沙盒，Linux 需预先进入只有回环设备的独立网络命名空间。不要传入生产环境变量或真实密钥。
