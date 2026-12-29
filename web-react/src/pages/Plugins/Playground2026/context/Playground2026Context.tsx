@@ -22,6 +22,10 @@ interface HandoffPayload {
   referenceUrls?: string[];
   audioSubMode?: 'generate' | 'tts';
   voiceId?: string;
+  ratio?: string;
+  resolution?: string;
+  duration?: number;
+  format?: string;
   skillId?: string;
   editImageUrl?: string;
   autoSubmit?: boolean;

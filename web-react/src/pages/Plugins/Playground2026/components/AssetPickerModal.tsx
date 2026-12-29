@@ -113,7 +113,6 @@ const AssetPickerModal: React.FC<AssetPickerModalProps> = ({
       onCancel={onClose}
       title={title}
       width={760}
-      destroyOnHidden
       footer={[
         <span key="cnt" style={{ float: 'left', lineHeight: '32px', fontSize: 13, opacity: 0.75 }}>
           已选 {selected.size}

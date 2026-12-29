@@ -1,27 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { App, Button, Empty, Radio, Segmented, Select, Slider, Space, Spin, Tabs, Tag } from 'antd';
+import { App, Button, Empty, Popover, Radio, Segmented, Select, Slider, Space, Spin, Tabs, Tag } from 'antd';
 import {
   AudioOutlined,
   DeleteOutlined,
-  PauseCircleOutlined,
-  PlayCircleOutlined,
   ReloadOutlined,
+  RightOutlined,
   SoundOutlined,
-  StarFilled,
-  StarOutlined,
 } from '@ant-design/icons';
 import officialVoicesRaw from '../../components/scheme/data/doubaoTts2Voices.json';
 import { usePlayground2026 } from '../context/Playground2026Context';
-import { pgApi, type PGAsset } from '../services/pg2026Api';
+import { pgApi, translatePGError, type PGAsset } from '../services/pg2026Api';
+import {
+  ModelPickerCompactPanel,
+  ProviderMark,
+  VoiceAvatar,
+  VoiceLibraryBrowser,
+  type StudioVoiceItem,
+} from '../components/StudioPopovers';
 
-interface VoiceItem {
-  id: string;
-  name: string;
-  category?: string;
-  gender?: string;
-  sample_url?: string;
-  tags?: string[];
-}
+interface VoiceItem extends StudioVoiceItem {}
 
 const VOICES: VoiceItem[] = (() => {
   const raw: any = officialVoicesRaw;
@@ -40,17 +37,17 @@ const AUDIO_STYLES = ['电影配乐', '环境雨声', '温暖木吉他', '科技
 
 const AudiosView: React.FC = () => {
   const { message } = App.useApp();
-  const { modelsByType, prefs, updatePrefs, consumeHandoff, assetsVersion, bumpAssetsVersion, refreshStorageStats } = usePlayground2026();
+  const { modelsByType, favoriteModelMids, toggleFavoriteModel, prefs, updatePrefs, consumeHandoff, assetsVersion, bumpAssetsVersion, refreshStorageStats, errorMappings } = usePlayground2026();
   const audioModels = useMemo(() => modelsByType('audio'), [modelsByType]);
 
   const [topTab, setTopTab] = useState<'create' | 'history'>('create');
   const [subMode, setSubMode] = useState<'tts' | 'generate'>('tts');
   const [modelMid, setModelMid] = useState('');
+  const [modelPopOpen, setModelPopOpen] = useState(false);
   const [text, setText] = useState('');
   const [styleTags, setStyleTags] = useState<string[]>([]);
   const [voiceId, setVoiceId] = useState(VOICES[0]?.id || 'zh_female_vv_uranus_bigtts');
-  const [voiceCat, setVoiceCat] = useState('全部');
-  const [voiceGender, setVoiceGender] = useState('不限');
+  const [lastError, setLastError] = useState('');
   const [speed, setSpeed] = useState(1.0);
   const [format, setFormat] = useState<'mp3' | 'wav' | 'pcm'>('mp3');
   const [sampleRate, setSampleRate] = useState<number>(24000);
@@ -73,24 +70,10 @@ const AudiosView: React.FC = () => {
     if (!modelMid && audioModels.length > 0) setModelMid(audioModels[0].mid);
   }, [audioModels, modelMid]);
 
-  const categories = useMemo(() => {
-    const s = new Set<string>(['全部', '已收藏']);
-    for (const v of VOICES) {
-      if (v.category) s.add(v.category);
-    }
-    return Array.from(s);
-  }, []);
-
-  const filteredVoices = useMemo(() => {
-    return VOICES.filter((v) => {
-      if (voiceCat === '已收藏' && !favVoices.has(v.id)) return false;
-      if (voiceCat !== '全部' && voiceCat !== '已收藏' && v.category !== voiceCat) return false;
-      if (voiceGender === '女声' && !/female|女/i.test(v.gender || v.id)) return false;
-      if (voiceGender === '男声' && !/male|男/i.test(v.gender || v.id) && /female|女/i.test(v.gender || v.id)) return false;
-      if (voiceGender === '男声' && /female|女/i.test(v.gender || v.id)) return false;
-      return true;
-    }).slice(0, 80);
-  }, [voiceCat, voiceGender, favVoices]);
+  const activeVoice = useMemo(
+    () => VOICES.find((v) => v.id === voiceId) || VOICES[0],
+    [voiceId],
+  );
 
   const loadHistory = useCallback(async () => {
     setLoading(true);
@@ -145,6 +128,7 @@ const AudiosView: React.FC = () => {
       return;
     }
     setSubmitting(true);
+    setLastError('');
     try {
       const finalPrompt = subMode === 'generate' && styleTags.length > 0
         ? `${content}（风格：${styleTags.join('、')}）`
@@ -196,7 +180,9 @@ const AudiosView: React.FC = () => {
       await loadHistory();
       message.success('音频生成完成');
     } catch (e: any) {
-      message.error(e?.message || '音频生成失败');
+      const errMsg = translatePGError(e?.message || '音频生成失败', errorMappings);
+      setLastError(errMsg);
+      message.error(errMsg);
     } finally {
       setSubmitting(false);
     }
@@ -207,6 +193,8 @@ const AudiosView: React.FC = () => {
     if (!h) return;
     if (h.audioSubMode) setSubMode(h.audioSubMode);
     if (h.modelMid) setModelMid(h.modelMid);
+    if (h.voiceId) setVoiceId(h.voiceId);
+    if (h.format && ['mp3', 'wav', 'pcm'].includes(h.format)) setFormat(h.format as 'mp3' | 'wav' | 'pcm');
     if (h.prompt) setText(h.prompt);
     if (h.autoSubmit && h.prompt && audioModels.length > 0) {
       void handleGenerate(h.prompt);
@@ -296,15 +284,64 @@ const AudiosView: React.FC = () => {
               />
 
               <div>
-                <div style={{ fontSize: 12, opacity: 0.7, marginBottom: 6 }}>音频模型</div>
-                <Select
-                  style={{ width: '100%' }}
-                  value={activeModel?.mid}
-                  onChange={setModelMid}
-                  placeholder="暂无可用音频模型"
-                  options={audioModels.map((m) => ({ label: m.name, value: m.mid }))}
-                />
+                <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--pg-text-secondary)', marginBottom: 6 }}>音频模型</div>
+                <Popover
+                  open={modelPopOpen}
+                  onOpenChange={setModelPopOpen}
+                  trigger="click"
+                  placement="rightTop"
+                  arrow={false}
+                  classNames={{ root: 'pg26-pop-reset' }}
+                  content={
+                    <ModelPickerCompactPanel
+                      title="选择音频模型"
+                      models={audioModels}
+                      activeModel={activeModel}
+                      favoriteMids={favoriteModelMids}
+                      onSelectModel={setModelMid}
+                      onToggleFavorite={(mid) => void toggleFavoriteModel(mid)}
+                      onClose={() => setModelPopOpen(false)}
+                    />
+                  }
+                >
+                  <button type="button" className="pg26-model-row-btn">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                      <ProviderMark name={activeModel?.provider_name} modelId={activeModel?.model_id} size={20} />
+                      <span style={{ fontSize: 13, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {activeModel?.name || '暂无可用音频模型'}
+                      </span>
+                    </span>
+                    <RightOutlined style={{ fontSize: 10, opacity: 0.6 }} />
+                  </button>
+                </Popover>
               </div>
+
+              {subMode === 'tts' && activeVoice && (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 10,
+                    padding: '8px 10px',
+                    borderRadius: 12,
+                    background: 'var(--pg-surface)',
+                    border: '1px solid var(--pg-border)',
+                  }}
+                >
+                  <VoiceAvatar
+                    name={activeVoice.name}
+                    size={34}
+                    playing={playingVoice === activeVoice.id}
+                    onClick={() => auditionVoice(activeVoice)}
+                  />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: 11, color: 'var(--pg-text-muted)' }}>当前音色</div>
+                    <div style={{ fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {activeVoice.name}
+                    </div>
+                  </div>
+                </div>
+              )}
 
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, opacity: 0.7, marginBottom: 6 }}>
@@ -386,6 +423,32 @@ const AudiosView: React.FC = () => {
 
           {/* Right pane: Voice library & player */}
           <section className="pg26-studio-stage" style={{ padding: 18, overflowY: 'auto', gap: 16 }}>
+            {lastError && (
+              <div
+                role="alert"
+                style={{
+                  padding: '10px 14px',
+                  borderRadius: 10,
+                  background: 'rgba(239, 68, 68, 0.12)',
+                  border: '1px solid rgba(239, 68, 68, 0.35)',
+                  color: 'var(--pg-danger)',
+                  fontSize: 13,
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 10,
+                }}
+              >
+                <span>{lastError}</span>
+                <button
+                  type="button"
+                  onClick={() => setLastError('')}
+                  style={{ border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 16, lineHeight: 1 }}
+                >
+                  ×
+                </button>
+              </div>
+            )}
             {latestAudioUrl && (
               <div style={{ padding: 14, borderRadius: 14, background: 'var(--pg-surface)', border: '1px solid var(--pg-border-strong)' }}>
                 <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 8 }}>最新生成预览</div>
@@ -394,57 +457,15 @@ const AudiosView: React.FC = () => {
             )}
 
             {subMode === 'tts' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'space-between', alignItems: 'center' }}>
-                  <strong style={{ fontSize: 14 }}>音色库（{filteredVoices.length}）</strong>
-                  <Radio.Group size="small" value={voiceGender} onChange={(e) => setVoiceGender(e.target.value)} options={['不限', '女声', '男声']} optionType="button" />
-                </div>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                  {categories.map((cat) => (
-                    <button
-                      key={cat}
-                      className="pg26-chip"
-                      style={voiceCat === cat ? { background: 'var(--pg-pill-active)', fontWeight: 600 } : undefined}
-                      onClick={() => setVoiceCat(cat)}
-                    >
-                      {cat}
-                    </button>
-                  ))}
-                </div>
-                <div className="pg26-voice-grid">
-                  {filteredVoices.map((v) => (
-                    <div
-                      key={v.id}
-                      className={`pg26-voice-card ${voiceId === v.id ? 'is-active' : ''}`}
-                      onClick={() => setVoiceId(v.id)}
-                    >
-                      <button
-                        className="pg26-icon-btn-sm"
-                        style={{ width: 32, height: 32, borderRadius: '50%', background: 'var(--pg-accent-soft)', color: 'var(--pg-accent)', flexShrink: 0 }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          auditionVoice(v);
-                        }}
-                      >
-                        {playingVoice === v.id ? <PauseCircleOutlined /> : <PlayCircleOutlined />}
-                      </button>
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ fontSize: 13, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{v.name}</div>
-                        <div style={{ fontSize: 11, opacity: 0.65 }}>{v.category}</div>
-                      </div>
-                      <button
-                        className="pg26-icon-btn-sm"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleFavVoice(v.id);
-                        }}
-                      >
-                        {favVoices.has(v.id) ? <StarFilled style={{ color: '#f59e0b' }} /> : <StarOutlined />}
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
+              <VoiceLibraryBrowser
+                voices={VOICES}
+                selectedVoiceId={voiceId}
+                favoriteVoiceIds={favVoices}
+                playingVoiceId={playingVoice}
+                onSelectVoice={setVoiceId}
+                onToggleFavorite={toggleFavVoice}
+                onAudition={auditionVoice}
+              />
             )}
           </section>
         </div>

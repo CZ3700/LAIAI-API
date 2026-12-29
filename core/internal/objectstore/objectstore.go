@@ -255,6 +255,53 @@ func (s *ObjectStore) PresignPutURL(objectKey, contentType string, expires time.
 	return PresignedPut{}, errors.New("object store not initialized")
 }
 
+// PresignGetURL generates a presigned GET URL for private-bucket reads of objectKey.
+func (s *ObjectStore) PresignGetURL(objectKey string, expires time.Duration) (string, error) {
+	if s == nil {
+		return "", errors.New("object store not initialized")
+	}
+	if expires <= 0 {
+		expires = time.Hour
+	}
+	expires = min(max(expires, 60*time.Second), 3600*time.Second)
+	now := time.Now().UTC()
+	if s.kind == KindCOS && s.cosCfg != nil {
+		return s.cosCfg.PresignGetURL(objectKey, expires, now)
+	}
+	if s.tosCfg != nil {
+		return s.tosCfg.PresignGetURL(objectKey, expires, now)
+	}
+	return "", errors.New("object store not initialized")
+}
+
+// ResolveReadableURL returns a signed GET URL when objectKey or fallbackURL belongs to this store.
+// Non-bucket external URLs and signing errors pass through fallbackURL unchanged.
+func (s *ObjectStore) ResolveReadableURL(objectKey, fallbackURL string, expires time.Duration) string {
+	rawURL := strings.TrimSpace(fallbackURL)
+	if s == nil {
+		return rawURL
+	}
+	key := strings.TrimSpace(objectKey)
+	if key == "" && rawURL != "" {
+		// Strip query string before matching canonical store URL prefixes.
+		base := rawURL
+		if qIdx := strings.IndexByte(base, '?'); qIdx >= 0 {
+			base = base[:qIdx]
+		}
+		if extracted, ok := s.ExtractObjectKey(base); ok {
+			key = extracted
+		}
+	}
+	if key == "" {
+		return rawURL
+	}
+	signed, err := s.PresignGetURL(key, expires)
+	if err != nil || signed == "" {
+		return rawURL
+	}
+	return signed
+}
+
 // DeleteFile deletes objectKey; HTTP 404 is treated as success.
 func (s *ObjectStore) DeleteFile(ctx context.Context, objectKey string) error {
 	if s.kind == KindCOS && s.cosCfg != nil {

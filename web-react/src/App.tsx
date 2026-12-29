@@ -150,6 +150,8 @@ const App: React.FC = () => {
           <Route path="chats/:conversationId" element={null} />
           <Route path="skills" element={null} />
           <Route path="skills/:skillId" element={null} />
+          <Route path="workflows" element={null} />
+          <Route path="workflows/:workflowId" element={null} />
           <Route path="assets/all" element={null} />
           <Route path="assets/works" element={null} />
           <Route path="assets/favorites" element={null} />

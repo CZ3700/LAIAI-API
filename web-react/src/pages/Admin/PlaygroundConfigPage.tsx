@@ -539,8 +539,8 @@ const PlaygroundConfigPage: React.FC = () => {
 
       <Modal open={schemeModalOpen} onCancel={() => setSchemeModalOpen(false)} title="编辑体验方案" onOk={() => void handleSaveScheme()} width={640}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <Input addonBefore="ID" value={schemeForm.id} onChange={(e) => setSchemeForm((s) => ({ ...s, id: e.target.value }))} placeholder="例如：custom_image_v1" />
-          <Input addonBefore="名称" value={schemeForm.name} onChange={(e) => setSchemeForm((s) => ({ ...s, name: e.target.value }))} />
+          <Input prefix={<span style={{ opacity: 0.6, fontSize: 12, marginRight: 4 }}>ID</span>} value={schemeForm.id} onChange={(e) => setSchemeForm((s) => ({ ...s, id: e.target.value }))} placeholder="例如：custom_image_v1" />
+          <Input prefix={<span style={{ opacity: 0.6, fontSize: 12, marginRight: 4 }}>名称</span>} value={schemeForm.name} onChange={(e) => setSchemeForm((s) => ({ ...s, name: e.target.value }))} />
           <Select value={schemeForm.type} onChange={(v) => setSchemeForm((s) => ({ ...s, type: v }))} options={[
             { label: '图片 (image)', value: 'image' },
             { label: '视频 (video)', value: 'video' },
@@ -548,8 +548,8 @@ const PlaygroundConfigPage: React.FC = () => {
             { label: '音频 (audio)', value: 'audio' },
             { label: '聊天 (chat)', value: 'chat' },
           ]} />
-          <Input addonBefore="路径" value={schemeForm.endpoint} onChange={(e) => setSchemeForm((s) => ({ ...s, endpoint: e.target.value }))} />
-          <Input addonBefore="简介" value={schemeForm.description} onChange={(e) => setSchemeForm((s) => ({ ...s, description: e.target.value }))} />
+          <Input prefix={<span style={{ opacity: 0.6, fontSize: 12, marginRight: 4 }}>路径</span>} value={schemeForm.endpoint} onChange={(e) => setSchemeForm((s) => ({ ...s, endpoint: e.target.value }))} />
+          <Input prefix={<span style={{ opacity: 0.6, fontSize: 12, marginRight: 4 }}>简介</span>} value={schemeForm.description} onChange={(e) => setSchemeForm((s) => ({ ...s, description: e.target.value }))} />
           <div>
             <div style={{ fontSize: 12, opacity: 0.7, marginBottom: 4 }}>参数定义 JSON (params[])</div>
             <Input.TextArea rows={8} value={schemeForm.paramsJson} onChange={(e) => setSchemeForm((s) => ({ ...s, paramsJson: e.target.value }))} style={{ fontFamily: 'monospace', fontSize: 12 }} />

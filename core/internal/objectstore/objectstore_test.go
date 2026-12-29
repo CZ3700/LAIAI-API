@@ -276,3 +276,45 @@ func TestPresignPutURLTOSAndCOS(t *testing.T) {
 		t.Fatalf("unexpected COS presign meta: %+v", cosPut)
 	}
 }
+
+func TestPresignGetURLAndResolveReadableURL(t *testing.T) {
+	tosStore, ok := FromSettings(StorageSettings{
+		DefaultProvider: "tos",
+		TOSAccessKey:    "ak-get",
+		TOSSecretKey:    "sk-get",
+		TOSEndpoint:     "https://tos-cn-beijing.volces.com",
+		TOSRegion:       "cn-beijing",
+		TOSBucket:       "pg-bucket",
+		TOSPathPrefix:   "assets",
+	})
+	if !ok {
+		t.Fatal("expected valid TOS store")
+	}
+	key := tosStore.UserKey("100001", UserFolderPlayground, "works/img.png")
+	plainURL := tosStore.FileURL(key)
+	signed := tosStore.ResolveReadableURL("", plainURL, time.Hour)
+	if !strings.Contains(signed, "X-Tos-Algorithm=TOS4-HMAC-SHA256") || !strings.Contains(signed, "X-Tos-Signature=") {
+		t.Fatalf("expected signed TOS GET URL, got %s", signed)
+	}
+	extURL := "https://other.example.com/public.png"
+	if got := tosStore.ResolveReadableURL("", extURL, time.Hour); got != extURL {
+		t.Fatalf("expected external URL passthrough, got %s", got)
+	}
+
+	cosStore, ok := FromSettings(StorageSettings{
+		DefaultProvider: "cos",
+		COSSecretID:     "sid-get",
+		COSSecretKey:    "skey-get",
+		COSEndpoint:     "https://cos.ap-guangzhou.myqcloud.com",
+		COSRegion:       "ap-guangzhou",
+		COSBucket:       "pg-1250000000",
+	})
+	if !ok {
+		t.Fatal("expected valid COS store")
+	}
+	cosKey := cosStore.UserKey("100001", UserFolderPlayground, "works/img.png")
+	cosSigned := cosStore.ResolveReadableURL(cosKey, "", 30*time.Minute)
+	if !strings.Contains(cosSigned, "q-sign-algorithm=sha1") || !strings.Contains(cosSigned, "q-signature=") {
+		t.Fatalf("expected signed COS GET URL, got %s", cosSigned)
+	}
+}

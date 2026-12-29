@@ -38,6 +38,23 @@ func (s *Server) pg2026CallerUID(ctx context.Context, userID uint64) string {
 	return cmp.Or(strings.TrimSpace(uid), strconv.FormatUint(userID, 10))
 }
 
+func (s *Server) pg2026SignAsset(store *objectstore.ObjectStore, a *playground.Asset) {
+	if store == nil || a == nil {
+		return
+	}
+	a.FileURL = store.ResolveReadableURL(a.ObjectKey, a.FileURL, time.Hour)
+	if a.ThumbnailURL != "" {
+		a.ThumbnailURL = store.ResolveReadableURL("", a.ThumbnailURL, time.Hour)
+	}
+}
+
+func (s *Server) pg2026SignWorkflow(store *objectstore.ObjectStore, wf *playground.Workflow) {
+	if store == nil || wf == nil || wf.CoverURL == "" {
+		return
+	}
+	wf.CoverURL = store.ResolveReadableURL("", wf.CoverURL, time.Hour)
+}
+
 func pg2026ParseIntDefault(raw string, def int) int {
 	n, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil {
@@ -442,8 +459,10 @@ func (s *Server) v1PG2026ListAssets(c *gin.Context) {
 		}
 	}
 
+	store, _ := s.loadSystemObjectStore()
 	out := make([]playground.AssetView, 0, len(rows))
 	for _, r := range rows {
+		s.pg2026SignAsset(store, &r)
 		aids := albumMap[r.ID]
 		if aids == nil {
 			aids = []uint64{}
@@ -552,6 +571,8 @@ func (s *Server) v1PG2026CreateAssetRecord(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "failed to create asset record")
 		return
 	}
+	store, _ := s.loadSystemObjectStore()
+	s.pg2026SignAsset(store, &row)
 	c.JSON(http.StatusCreated, playground.AssetView{
 		Asset:    row,
 		AlbumIDs: []uint64{},
@@ -609,6 +630,8 @@ func (s *Server) v1PG2026PatchAssetRecord(c *gin.Context) {
 		return
 	}
 	_ = s.db.WithContext(c.Request.Context()).First(&existing, existing.ID).Error
+	store, _ := s.loadSystemObjectStore()
+	s.pg2026SignAsset(store, &existing)
 	c.JSON(http.StatusOK, existing)
 }
 
@@ -724,6 +747,7 @@ func (s *Server) v1PG2026ConfirmUpload(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "failed to confirm upload")
 		return
 	}
+	s.pg2026SignAsset(store, &row)
 	c.JSON(http.StatusCreated, playground.AssetView{Asset: row, AlbumIDs: []uint64{}})
 }
 
@@ -801,6 +825,7 @@ func (s *Server) v1PG2026UploadAsset(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "failed to save asset record")
 		return
 	}
+	s.pg2026SignAsset(store, &row)
 	c.JSON(http.StatusCreated, playground.AssetView{Asset: row, AlbumIDs: []uint64{}})
 }
 
@@ -894,9 +919,10 @@ func (s *Server) v1PG2026PersistAsset(c *gin.Context) {
 				"updated_at": s.now().UTC(),
 			}).Error
 	}
+	respURL := store.ResolveReadableURL(key, urlStr, time.Hour)
 	c.JSON(http.StatusOK, gin.H{
 		"persisted":  true,
-		"file_url":   urlStr,
+		"file_url":   respURL,
 		"object_key": key,
 		"file_size":  int64(len(data)),
 	})

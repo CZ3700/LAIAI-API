@@ -111,6 +111,27 @@ CREATE TABLE IF NOT EXISTS playground_2026_space_grants (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS playground_2026_workflows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    org_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    uid TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '未命名工作流',
+    description TEXT NOT NULL DEFAULT '',
+    cover_url TEXT NOT NULL DEFAULT '',
+    canvas_data TEXT NOT NULL DEFAULT '{}',
+    is_deleted INTEGER NOT NULL DEFAULT 0,
+    is_pinned INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS playground_2026_workflow_assets (
+    workflow_id INTEGER NOT NULL,
+    asset_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (workflow_id, asset_id)
+);
 `
 
 func setupPG2026Tables(t *testing.T, db *gorm.DB) {

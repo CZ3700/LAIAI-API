@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { App, Button, Drawer, Empty, Popover, Radio, Select, Slider, Space, Tooltip } from 'antd';
+import { App, Button, Drawer, Empty, Popover, Select, Slider, Space } from 'antd';
 import {
   ArrowUpOutlined,
   DeleteOutlined,
   DownloadOutlined,
+  DownOutlined,
   HistoryOutlined,
   PlusOutlined,
-  SettingOutlined,
   StopOutlined,
 } from '@ant-design/icons';
 import ReactMarkdown from 'react-markdown';
@@ -14,13 +14,16 @@ import remarkGfm from 'remark-gfm';
 import { usePlayground2026 } from '../context/Playground2026Context';
 import { pgApi, translatePGError, type PGAsset, type PGConversation, type PGMessage } from '../services/pg2026Api';
 import AssetPickerModal from '../components/AssetPickerModal';
+import { ModelSettingsPanel, ProviderMark, QuickChoicePopover } from '../components/StudioPopovers';
 
 const ChatsView: React.FC = () => {
   const { message } = App.useApp();
-  const { modelsByType, skills, consumeHandoff, errorMappings } = usePlayground2026();
+  const { modelsByType, favoriteModelMids, toggleFavoriteModel, skills, consumeHandoff, errorMappings } = usePlayground2026();
   const chatModels = useMemo(() => modelsByType('chat'), [modelsByType]);
 
   const [modelMid, setModelMid] = useState('');
+  const [modelPopOpen, setModelPopOpen] = useState(false);
+  const [thinkPopOpen, setThinkPopOpen] = useState(false);
   const [skillId, setSkillId] = useState<string | undefined>(undefined);
   const [conversations, setConversations] = useState<PGConversation[]>([]);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
@@ -34,11 +37,12 @@ const ChatsView: React.FC = () => {
   const [temperature, setTemperature] = useState(1.0);
   const [maxTokens, setMaxTokens] = useState(4096);
   const [topP, setTopP] = useState(0.95);
-  const [thinking, setThinking] = useState<'high' | 'medium' | 'off'>('medium');
+  const [thinking, setThinking] = useState<'high' | 'medium' | 'low' | 'off'>('medium');
 
   const [streaming, setStreaming] = useState(false);
   const [streamContent, setStreamContent] = useState('');
   const [streamReasoning, setStreamReasoning] = useState('');
+  const [lastError, setLastError] = useState('');
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -85,6 +89,7 @@ const ChatsView: React.FC = () => {
       setMessages(Array.isArray(res?.messages) ? res.messages : []);
       if (res?.conversation?.model_mid) setModelMid(res.conversation.model_mid);
       setSkillId(res?.conversation?.skill_id || undefined);
+      setLastError('');
       setHistoryOpen(false);
     } catch {
       message.error('加载会话失败');
@@ -96,6 +101,7 @@ const ChatsView: React.FC = () => {
     setStreaming(false);
     setStreamContent('');
     setStreamReasoning('');
+    setLastError('');
     setActiveConvId(null);
     setMessages([]);
     setAttachments([]);
@@ -168,6 +174,7 @@ const ChatsView: React.FC = () => {
     setAttachments([]);
     setStreamContent('');
     setStreamReasoning('');
+    setLastError('');
     setStreaming(true);
     scrollToBottom();
 
@@ -225,7 +232,9 @@ const ChatsView: React.FC = () => {
       });
     } catch (e: any) {
       if (e?.name !== 'AbortError') {
-        message.error(translatePGError(e?.response?.data?.error?.message || e?.message || '流式对话失败', errorMappings));
+        const errMsg = translatePGError(e?.response?.data?.error?.message || e?.message || '流式对话失败', errorMappings);
+        setLastError(errMsg);
+        message.error(errMsg);
       }
     } finally {
       setStreaming(false);
@@ -260,60 +269,59 @@ const ChatsView: React.FC = () => {
     }
   };
 
-  const optionsPopover = (
-    <div style={{ width: 290, display: 'flex', flexDirection: 'column', gap: 12 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <strong style={{ fontSize: 13 }}>更多选项</strong>
-        <Button
-          size="small"
-          type="text"
-          onClick={() => {
-            setTemperature(1.0);
-            setMaxTokens(4096);
-            setTopP(0.95);
-          }}
-        >
-          重置
-        </Button>
-      </div>
+  const renderChatParams = () => (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--pg-text-secondary)' }}>更多选项</div>
       <div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, opacity: 0.75 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, marginBottom: 4 }}>
           <span>创意度 (temperature)</span>
-          <strong>{temperature.toFixed(2)}</strong>
+          <strong style={{ fontVariantNumeric: 'tabular-nums' }}>{temperature.toFixed(2)}</strong>
         </div>
-        <Slider min={0} max={1} step={0.05} value={temperature} onChange={setTemperature} />
+        <Slider min={0} max={2} step={0.05} value={temperature} onChange={setTemperature} />
       </div>
       <div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, opacity: 0.75 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, marginBottom: 6 }}>
           <span>最大回复长度</span>
-          <strong>{maxTokens} tokens</strong>
+          <strong style={{ fontVariantNumeric: 'tabular-nums' }}>{maxTokens} tokens</strong>
         </div>
-        <Slider min={256} max={131072} step={256} value={maxTokens} onChange={setMaxTokens} />
+        <Select
+          size="small"
+          style={{ width: '100%' }}
+          value={maxTokens}
+          onChange={setMaxTokens}
+          options={[1024, 2048, 4096, 8192, 16384, 32768].map((n) => ({ label: `${n} tokens`, value: n }))}
+        />
       </div>
       <div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, opacity: 0.75 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, marginBottom: 4 }}>
           <span>核采样 (top_p)</span>
-          <strong>{topP.toFixed(2)}</strong>
+          <strong style={{ fontVariantNumeric: 'tabular-nums' }}>{topP.toFixed(2)}</strong>
         </div>
         <Slider min={0.01} max={1} step={0.01} value={topP} onChange={setTopP} />
       </div>
     </div>
   );
 
+  const thinkingLabelMap: Record<typeof thinking, string> = {
+    high: '高',
+    medium: '中',
+    low: '低',
+    off: '关闭思考',
+  };
+
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-      {/* Top Bar */}
-      <div style={{ padding: '10px 18px', borderBottom: '1px solid var(--pg-border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-        <Space size={8}>
-          <strong style={{ fontSize: 14 }}>
-            {activeConvId ? conversations.find((c) => c.id === activeConvId)?.title || '对话' : '新对话'}
-          </strong>
-          <Button size="small" icon={<HistoryOutlined />} onClick={() => setHistoryOpen(true)}>历史</Button>
-        </Space>
-        <Space size={8}>
-          <Button size="small" icon={<DownloadOutlined />} disabled={messages.length === 0} onClick={handleExport}>下载</Button>
+      {/* Top Sub-Header */}
+      <div style={{ height: 56, padding: '0 18px', borderBottom: '1px solid var(--pg-border)', display: 'grid', gridTemplateColumns: '1fr auto 1fr', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+        <Space size={6}>
           <Button size="small" type="primary" icon={<PlusOutlined />} onClick={handleNewChat}>新对话</Button>
+          <Button size="small" icon={<HistoryOutlined />} onClick={() => setHistoryOpen(true)}>历史</Button>
+          <Button size="small" icon={<DownloadOutlined />} disabled={messages.length === 0} onClick={handleExport}>下载</Button>
         </Space>
+        <strong style={{ fontSize: 14, textAlign: 'center', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 320 }}>
+          {activeConvId ? conversations.find((c) => c.id === activeConvId)?.title || '对话' : '新对话'}
+        </strong>
+        <div />
       </div>
 
       {/* Messages */}
@@ -356,6 +364,32 @@ const ChatsView: React.FC = () => {
                 <ReactMarkdown remarkPlugins={[remarkGfm]}>{streamContent || '...'}</ReactMarkdown>
               </div>
             )}
+            {lastError && (
+              <div
+                role="alert"
+                style={{
+                  padding: '10px 14px',
+                  borderRadius: 10,
+                  background: 'rgba(239, 68, 68, 0.12)',
+                  border: '1px solid rgba(239, 68, 68, 0.35)',
+                  color: 'var(--pg-danger)',
+                  fontSize: 13,
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 10,
+                }}
+              >
+                <span>{lastError}</span>
+                <button
+                  type="button"
+                  onClick={() => setLastError('')}
+                  style={{ border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 16, lineHeight: 1 }}
+                >
+                  ×
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -393,54 +427,93 @@ const ChatsView: React.FC = () => {
             }}
           />
 
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginTop: 6 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
             <Space wrap size={6}>
-              <Tooltip title="上传附件">
-                <button className="pg26-chip" style={{ width: 30, padding: 0, justifyContent: 'center' }} onClick={() => setPickerOpen(true)}>
-                  <PlusOutlined />
+              <button
+                type="button"
+                title="上传附件"
+                aria-label="上传附件"
+                className="pg26-circle-btn"
+                onClick={() => setPickerOpen(true)}
+              >
+                <PlusOutlined />
+              </button>
+              <Popover
+                open={modelPopOpen}
+                onOpenChange={setModelPopOpen}
+                trigger="click"
+                placement="top"
+                arrow={false}
+                classNames={{ root: 'pg26-pop-reset' }}
+                content={
+                  <ModelSettingsPanel
+                    models={chatModels}
+                    activeModel={activeModel}
+                    favoriteMids={favoriteModelMids}
+                    onSelectModel={setModelMid}
+                    onToggleFavorite={(mid) => void toggleFavoriteModel(mid)}
+                    onReset={() => {
+                      setTemperature(1.0);
+                      setMaxTokens(4096);
+                      setTopP(0.95);
+                    }}
+                    onClose={() => setModelPopOpen(false)}
+                    renderParams={renderChatParams}
+                  />
+                }
+              >
+                <button type="button" className="pg26-chip">
+                  <ProviderMark name={activeModel?.provider_name} modelId={activeModel?.model_id} size={16} />
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: 185 }}>
+                    {activeModel?.name || '暂无聊天模型'}
+                  </span>
+                  <DownOutlined style={{ fontSize: 10, opacity: 0.6 }} />
                 </button>
-              </Tooltip>
-              <Select
-                size="small"
-                value={activeModel?.mid}
-                onChange={setModelMid}
-                style={{ minWidth: 160 }}
-                placeholder="暂无聊天模型"
-                options={chatModels.map((m) => ({ label: m.name, value: m.mid }))}
-              />
+              </Popover>
               <Select
                 size="small"
                 allowClear
                 value={skillId}
                 onChange={setSkillId}
-                style={{ minWidth: 140 }}
+                style={{ minWidth: 132 }}
                 placeholder="选择技能"
                 options={skills.filter((s) => s.enabled !== 0).map((s) => ({ label: s.name, value: s.id }))}
               />
-              <Radio.Group
-                size="small"
-                value={thinking}
-                onChange={(e) => setThinking(e.target.value)}
-                optionType="button"
-                options={[
-                  { label: '高', value: 'high' },
-                  { label: '中', value: 'medium' },
-                  { label: '关闭思考', value: 'off' },
-                ]}
-              />
-              <Popover trigger="click" placement="topLeft" content={optionsPopover}>
-                <button className="pg26-chip">
-                  <SettingOutlined style={{ fontSize: 11 }} /> 更多选项
+              <Popover
+                open={thinkPopOpen}
+                onOpenChange={setThinkPopOpen}
+                trigger="click"
+                placement="topLeft"
+                arrow={false}
+                classNames={{ root: 'pg26-pop-reset' }}
+                content={
+                  <QuickChoicePopover
+                    width={160}
+                    value={thinking}
+                    onChange={(v) => setThinking(v as typeof thinking)}
+                    onClose={() => setThinkPopOpen(false)}
+                    options={[
+                      { value: 'high', label: '高' },
+                      { value: 'medium', label: '中' },
+                      { value: 'low', label: '低' },
+                      { value: 'off', label: '关闭思考' },
+                    ]}
+                  />
+                }
+              >
+                <button type="button" className="pg26-chip">
+                  <span>思考深度: {thinkingLabelMap[thinking]}</span>
+                  <DownOutlined style={{ fontSize: 10, opacity: 0.6 }} />
                 </button>
               </Popover>
             </Space>
 
             {streaming ? (
-              <button className="pg26-submit-btn" style={{ background: 'var(--pg-danger)' }} onClick={() => abortRef.current?.abort()}>
+              <button type="button" className="pg26-cta-blue" style={{ background: 'var(--pg-danger)' }} onClick={() => abortRef.current?.abort()}>
                 <StopOutlined /> 停止
               </button>
             ) : (
-              <button className="pg26-submit-btn" disabled={!input.trim() && attachments.length === 0} onClick={() => void handleSend()}>
+              <button type="button" className="pg26-cta-blue" disabled={!input.trim() && attachments.length === 0} onClick={() => void handleSend()}>
                 <ArrowUpOutlined /> 发送
               </button>
             )}

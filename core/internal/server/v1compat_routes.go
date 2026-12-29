@@ -174,6 +174,16 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 				pg.PATCH("/skills/:id", s.v1PG2026PatchSkill)
 				pg.DELETE("/skills/:id", s.v1PG2026DeleteSkill)
 				pg.POST("/prompt-optimize", s.v1PG2026PromptOptimize)
+				pg.GET("/workflows", s.v1PG2026ListWorkflows)
+				pg.POST("/workflows", s.v1PG2026CreateWorkflow)
+				pg.GET("/workflows/:id", s.v1PG2026GetWorkflow)
+				pg.PATCH("/workflows/:id", s.v1PG2026UpdateWorkflow)
+				pg.PUT("/workflows/:id", s.v1PG2026UpdateWorkflow)
+				pg.POST("/workflows/:id/duplicate", s.v1PG2026DuplicateWorkflow)
+				pg.DELETE("/workflows/:id", s.v1PG2026DeleteWorkflow)
+				pg.GET("/workflows/:id/assets", s.v1PG2026ListWorkflowAssets)
+				pg.POST("/workflows/:id/assets", s.v1PG2026AttachWorkflowAssets)
+				pg.DELETE("/workflows/:id/assets/:assetId", s.v1PG2026DetachWorkflowAsset)
 			}
 		}
 	}

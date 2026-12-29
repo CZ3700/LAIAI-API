@@ -1,18 +1,28 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { App, Button, Empty, Radio, Segmented, Select, Slider, Space, Spin, Switch, Tag } from 'antd';
+import { App, Button, Empty, Popover, Segmented, Space, Spin, Switch, Tag } from 'antd';
 import {
   DeleteOutlined,
+  DownOutlined,
   HeartFilled,
   HeartOutlined,
   PlayCircleOutlined,
   PlusOutlined,
   ReloadOutlined,
+  RightOutlined,
+  SwapOutlined,
   VideoCameraOutlined,
 } from '@ant-design/icons';
 import { usePlayground2026 } from '../context/Playground2026Context';
 import { pgApi, translatePGError, type PGAsset } from '../services/pg2026Api';
 import AssetPickerModal from '../components/AssetPickerModal';
 import MediaPreviewModal from '../components/MediaPreviewModal';
+import {
+  AspectRatioIcon,
+  ModelPickerCompactPanel,
+  ProviderMark,
+  QuickChoicePopover,
+  QuickSliderPopover,
+} from '../components/StudioPopovers';
 
 type VideoMode = 'reference' | 'text2video' | 'image2video' | 'first_last_frame' | 'edit' | 'extend';
 
@@ -31,6 +41,8 @@ const VideosView: React.FC = () => {
   const { message } = App.useApp();
   const {
     modelsByType,
+    favoriteModelMids,
+    toggleFavoriteModel,
     consumeHandoff,
     assetsVersion,
     registerPendingTask,
@@ -42,6 +54,10 @@ const VideosView: React.FC = () => {
 
   const [mode, setMode] = useState<VideoMode>('reference');
   const [modelMid, setModelMid] = useState('');
+  const [modelPopOpen, setModelPopOpen] = useState(false);
+  const [durPopOpen, setDurPopOpen] = useState(false);
+  const [ratioPopOpen, setRatioPopOpen] = useState(false);
+  const [resPopOpen, setResPopOpen] = useState(false);
   const [prompt, setPrompt] = useState('');
   const [optimizing, setOptimizing] = useState(false);
   const [duration, setDuration] = useState(5);
@@ -182,6 +198,9 @@ const VideosView: React.FC = () => {
       setMode(h.videoMode as VideoMode);
     }
     if (h.modelMid) setModelMid(h.modelMid);
+    if (h.ratio) setRatio(h.ratio);
+    if (h.resolution) setResolution(h.resolution);
+    if (h.duration) setDuration(h.duration);
     if (h.prompt) setPrompt(h.prompt);
     if (h.autoSubmit && h.prompt && videoModels.length > 0) {
       void handleSubmit(h.prompt, h.referenceUrls);
@@ -199,51 +218,87 @@ const VideosView: React.FC = () => {
       <aside className="pg26-studio-panel">
         <div className="pg26-studio-panel-body">
           <div>
-            <div style={{ fontSize: 12, fontWeight: 600, opacity: 0.7, marginBottom: 6 }}>视频工具</div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 6 }}>
+            <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--pg-text-secondary)', marginBottom: 8 }}>视频工具</div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
               {VIDEO_MODES.map((vm) => (
-                <Button
+                <button
                   key={vm.value}
-                  size="small"
-                  type={mode === vm.value ? 'primary' : 'default'}
+                  type="button"
+                  className={`pg26-chip ${mode === vm.value ? 'is-active' : ''}`}
+                  style={{ height: 30, fontSize: 12 }}
                   onClick={() => setMode(vm.value)}
                 >
                   {vm.label}
-                </Button>
+                </button>
               ))}
             </div>
           </div>
 
           <div>
-            <div style={{ fontSize: 12, fontWeight: 600, opacity: 0.7, marginBottom: 6 }}>视频模型</div>
-            <Select
-              style={{ width: '100%' }}
-              value={activeModel?.mid}
-              onChange={setModelMid}
-              placeholder="暂无可用视频模型"
-              options={videoModels.map((m) => ({ label: m.name, value: m.mid }))}
-            />
+            <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--pg-text-secondary)', marginBottom: 6 }}>视频模型</div>
+            <Popover
+              open={modelPopOpen}
+              onOpenChange={setModelPopOpen}
+              trigger="click"
+              placement="rightTop"
+              arrow={false}
+              classNames={{ root: 'pg26-pop-reset' }}
+              content={
+                <ModelPickerCompactPanel
+                  title="选择视频模型"
+                  models={videoModels}
+                  activeModel={activeModel}
+                  favoriteMids={favoriteModelMids}
+                  onSelectModel={setModelMid}
+                  onToggleFavorite={(mid) => void toggleFavoriteModel(mid)}
+                  onClose={() => setModelPopOpen(false)}
+                />
+              }
+            >
+              <button type="button" className="pg26-model-row-btn">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                  <ProviderMark name={activeModel?.provider_name} modelId={activeModel?.model_id} size={20} />
+                  <span style={{ fontSize: 13, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {activeModel?.name || '暂无可用视频模型'}
+                  </span>
+                </span>
+                <RightOutlined style={{ fontSize: 10, opacity: 0.6 }} />
+              </button>
+            </Popover>
           </div>
 
           {/* Reference slots */}
           {mode !== 'text2video' && (
             <div>
-              <div style={{ fontSize: 12, fontWeight: 600, opacity: 0.7, marginBottom: 6 }}>
+              <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--pg-text-secondary)', marginBottom: 6 }}>
                 {mode === 'first_last_frame' ? '首尾帧' : '@参考素材（点击编号插入提示词）'}
               </div>
               {mode === 'first_last_frame' ? (
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr auto 1fr', gap: 6, alignItems: 'center' }}>
                   <div
                     onClick={() => setPickerTarget('first')}
-                    style={{ height: 96, borderRadius: 10, border: '1px dashed var(--pg-border-strong)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', overflow: 'hidden' }}
+                    style={{ height: 96, borderRadius: 12, border: '1px dashed var(--pg-border-strong)', background: 'var(--pg-surface)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', overflow: 'hidden' }}
                   >
-                    {firstFrame ? <img src={firstFrame.file_url} alt="首帧" style={{ width: '100%', height: '100%', objectFit: 'cover' }} /> : <span style={{ fontSize: 12, opacity: 0.7 }}>+ 选择首帧</span>}
+                    {firstFrame ? <img src={firstFrame.file_url} alt="首帧" style={{ width: '100%', height: '100%', objectFit: 'cover' }} /> : <span style={{ fontSize: 12, opacity: 0.7 }}>+ 首帧</span>}
                   </div>
+                  <button
+                    type="button"
+                    className="pg26-circle-btn"
+                    style={{ width: 28, height: 28 }}
+                    title="互换首尾帧"
+                    onClick={() => {
+                      const tmp = firstFrame;
+                      setFirstFrame(lastFrame);
+                      setLastFrame(tmp);
+                    }}
+                  >
+                    <SwapOutlined style={{ fontSize: 12 }} />
+                  </button>
                   <div
                     onClick={() => setPickerTarget('last')}
-                    style={{ height: 96, borderRadius: 10, border: '1px dashed var(--pg-border-strong)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', overflow: 'hidden' }}
+                    style={{ height: 96, borderRadius: 12, border: '1px dashed var(--pg-border-strong)', background: 'var(--pg-surface)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', overflow: 'hidden' }}
                   >
-                    {lastFrame ? <img src={lastFrame.file_url} alt="尾帧" style={{ width: '100%', height: '100%', objectFit: 'cover' }} /> : <span style={{ fontSize: 12, opacity: 0.7 }}>+ 选择尾帧</span>}
+                    {lastFrame ? <img src={lastFrame.file_url} alt="尾帧" style={{ width: '100%', height: '100%', objectFit: 'cover' }} /> : <span style={{ fontSize: 12, opacity: 0.7 }}>+ 尾帧</span>}
                   </div>
                 </div>
               ) : (
@@ -306,47 +361,92 @@ const VideosView: React.FC = () => {
             />
           </div>
 
-          <div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, opacity: 0.75, marginBottom: 4 }}>
-              <span>视频时长</span>
-              <strong>{duration}s</strong>
-            </div>
-            <Slider min={4} max={30} value={duration} onChange={setDuration} />
+          {/* 3-Column QuickBar Popovers (ArtsAPI aligned) */}
+          <div className="pg26-qbar">
+            <Popover
+              open={durPopOpen}
+              onOpenChange={setDurPopOpen}
+              trigger="click"
+              placement="topLeft"
+              arrow={false}
+              classNames={{ root: 'pg26-pop-reset' }}
+              content={
+                <QuickSliderPopover
+                  title="视频时长"
+                  min={4}
+                  max={30}
+                  unit="s"
+                  value={duration}
+                  onChange={setDuration}
+                />
+              }
+            >
+              <button type="button" className="pg26-qbar-chip">
+                <span>{duration}s</span>
+                <DownOutlined style={{ fontSize: 9, opacity: 0.6 }} />
+              </button>
+            </Popover>
+
+            <Popover
+              open={ratioPopOpen}
+              onOpenChange={setRatioPopOpen}
+              trigger="click"
+              placement="top"
+              arrow={false}
+              classNames={{ root: 'pg26-pop-reset' }}
+              content={
+                <QuickChoicePopover
+                  value={ratio}
+                  onChange={setRatio}
+                  onClose={() => setRatioPopOpen(false)}
+                  options={VIDEO_RATIOS.map((r) => ({
+                    value: r,
+                    label: r === 'adaptive' ? '自适应' : r,
+                    ratioIcon: true,
+                  }))}
+                />
+              }
+            >
+              <button type="button" className="pg26-qbar-chip">
+                <AspectRatioIcon ratio={ratio} size={13} />
+                <span>{ratio === 'adaptive' ? '自适应' : ratio}</span>
+              </button>
+            </Popover>
+
+            <Popover
+              open={resPopOpen}
+              onOpenChange={setResPopOpen}
+              trigger="click"
+              placement="topRight"
+              arrow={false}
+              classNames={{ root: 'pg26-pop-reset' }}
+              content={
+                <QuickChoicePopover
+                  width={180}
+                  value={resolution}
+                  onChange={setResolution}
+                  onClose={() => setResPopOpen(false)}
+                  options={['480p', '720p', '1080p'].map((r) => ({ value: r, label: r }))}
+                />
+              }
+            >
+              <button type="button" className="pg26-qbar-chip">
+                <span>{resolution}</span>
+                <DownOutlined style={{ fontSize: 9, opacity: 0.6 }} />
+              </button>
+            </Popover>
           </div>
 
-          <div>
-            <div style={{ fontSize: 12, opacity: 0.75, marginBottom: 6 }}>画面比例</div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-              {VIDEO_RATIOS.map((r) => (
-                <Button key={r} size="small" type={ratio === r ? 'primary' : 'default'} onClick={() => setRatio(r)}>
-                  {r === 'adaptive' ? '自适应' : r}
-                </Button>
-              ))}
-            </div>
-          </div>
-
-          <div>
-            <div style={{ fontSize: 12, opacity: 0.75, marginBottom: 6 }}>输出分辨率</div>
-            <Radio.Group
-              size="small"
-              value={resolution}
-              onChange={(e) => setResolution(e.target.value)}
-              optionType="button"
-              buttonStyle="solid"
-              options={['480p', '720p', '1080p']}
-            />
-          </div>
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 4 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
               <span>生成音频</span>
               <Switch size="small" checked={generateAudio} onChange={setGenerateAudio} />
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
               <span>返回最后一帧</span>
               <Switch size="small" checked={returnLastFrame} onChange={setReturnLastFrame} />
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
               <span>水印</span>
               <Switch size="small" checked={watermark} onChange={setWatermark} />
             </div>
@@ -355,8 +455,9 @@ const VideosView: React.FC = () => {
 
         <div className="pg26-studio-panel-foot">
           <button
-            className="pg26-submit-btn"
-            style={{ width: '100%', height: 40 }}
+            type="button"
+            className="pg26-cta-blue"
+            style={{ width: '100%', height: 44 }}
             disabled={submitting || !activeModel}
             onClick={() => void handleSubmit()}
           >
@@ -367,7 +468,15 @@ const VideosView: React.FC = () => {
 
       {/* Right Stage */}
       <section className="pg26-studio-stage">
-        <div style={{ padding: '10px 18px', borderBottom: '1px solid var(--pg-border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div style={{ padding: '10px 18px', borderBottom: '1px solid var(--pg-border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+          <Space size={8} wrap>
+            <Tag style={{ margin: 0, borderRadius: 999, padding: '1px 10px' }}>
+              {VIDEO_MODES.find((m) => m.value === mode)?.label}
+            </Tag>
+            <span style={{ fontSize: 12, color: 'var(--pg-text-muted)', fontVariantNumeric: 'tabular-nums' }}>
+              {activeModel?.name || '未选模型'} | {ratio === 'adaptive' ? '自适应' : ratio} | {duration}s | {resolution}
+            </span>
+          </Space>
           <Segmented
             value={stageTab}
             onChange={(v) => setStageTab(v as any)}
@@ -397,7 +506,12 @@ const VideosView: React.FC = () => {
               {items.map((v) => (
                 <div key={v.id} className="pg26-asset-card" onClick={() => v.status === 'done' && setPreview(v)}>
                   <div className="pg26-asset-thumb" style={stageTab === 'stage' ? { aspectRatio: '16 / 9' } : undefined}>
-                    {v.status === 'pending' && <Spin tip="任务排队/生成中..." />}
+                    {v.status === 'pending' && (
+                      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
+                        <Spin />
+                        <span style={{ fontSize: 12, opacity: 0.72 }}>任务排队/生成中...</span>
+                      </div>
+                    )}
                     {v.status === 'error' && (
                       <div style={{ padding: 16, textAlign: 'center', color: 'var(--pg-danger)', fontSize: 12.5 }}>
                         生成失败：{v.error_message || '未知错误'}

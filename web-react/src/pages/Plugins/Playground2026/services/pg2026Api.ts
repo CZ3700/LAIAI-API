@@ -144,7 +144,87 @@ export interface PGUserPrefs {
   [key: string]: any;
 }
 
+export type WFPortModality = 'text' | 'image' | 'video' | 'audio' | 'any';
+export type WFNodeKind = 'prompt' | 'asset' | 'director' | 'ai_image' | 'ai_video' | 'volc_enhance' | 'preview';
+
+export interface WFNode {
+  id: string;
+  type: WFNodeKind;
+  label?: string;
+  x: number;
+  y: number;
+  data: Record<string, any>;
+}
+
+export interface WFEdge {
+  id: string;
+  source: string;
+  sourceHandle: string;
+  target: string;
+  targetHandle: string;
+}
+
+export interface WFViewport {
+  x: number;
+  y: number;
+  zoom: number;
+}
+
+export interface WFCanvasData {
+  nodes: WFNode[];
+  edges: WFEdge[];
+  viewport: WFViewport;
+}
+
+export interface PGWorkflow {
+  id: number;
+  org_id: number;
+  user_id: number;
+  uid: string;
+  name: string;
+  description: string;
+  cover_url: string;
+  canvas_data: string;
+  is_deleted: number;
+  is_pinned: number;
+  node_count: number;
+  edge_count: number;
+  asset_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
 const PG = '/playground-2026';
+
+function readPGAuthToken(): string {
+  const direct = sessionStorage.getItem('token') || localStorage.getItem('token');
+  if (direct) return direct;
+  try {
+    const raw = sessionStorage.getItem('laiai_auth') || localStorage.getItem('laiai_auth');
+    if (raw) {
+      const parsed = JSON.parse(raw) as { token?: string | null };
+      if (parsed?.token) return parsed.token;
+    }
+  } catch {
+    // ignore malformed storage
+  }
+  return '';
+}
+
+function extractPGErrorMessage(rawText: string, fallback: string): string {
+  const trimmed = (rawText || '').trim();
+  if (!trimmed) return fallback;
+  try {
+    const parsed = JSON.parse(trimmed);
+    const extracted = parsed?.error?.message || parsed?.message || parsed?.detail;
+    if (typeof extracted === 'string' && extracted.trim()) {
+      return extracted.trim();
+    }
+  } catch {
+    // plain-text error body
+  }
+  return trimmed;
+}
 
 export const pgApi = {
   getPublicConfig: () => request.get(`${PG}/public-config`) as Promise<PGPublicConfig>,
@@ -315,6 +395,28 @@ export const pgApi = {
   deleteSpaceGrant: (userId: number) =>
     request.delete(`/admin/playground-2026/space-grants/${userId}`),
 
+  // M3: Workflows CRUD & linked assets
+  listWorkflows: (params?: { q?: string; pinned?: number; page?: number; per_page?: number }) =>
+    request.get(`${PG}/workflows`, { params }) as Promise<{ data: PGWorkflow[]; total: number; page: number; per_page: number }>,
+  createWorkflow: (payload: { name?: string; description?: string; cover_url?: string; canvas_data?: WFCanvasData | string }) =>
+    request.post(`${PG}/workflows`, payload) as Promise<PGWorkflow>,
+  getWorkflow: (id: number) =>
+    request.get(`${PG}/workflows/${id}`) as Promise<{ workflow: PGWorkflow; assets: PGAsset[] }>,
+  updateWorkflow: (
+    id: number,
+    payload: Partial<{ name: string; description: string; cover_url: string; canvas_data: WFCanvasData | string; is_pinned: number }>,
+  ) => request.patch(`${PG}/workflows/${id}`, payload) as Promise<PGWorkflow>,
+  duplicateWorkflow: (id: number) =>
+    request.post(`${PG}/workflows/${id}/duplicate`) as Promise<PGWorkflow>,
+  deleteWorkflow: (id: number) =>
+    request.delete(`${PG}/workflows/${id}`) as Promise<{ deleted: boolean; id: number }>,
+  listWorkflowAssets: (id: number) =>
+    request.get(`${PG}/workflows/${id}/assets`) as Promise<{ data: PGAsset[] }>,
+  attachWorkflowAssets: (id: number, assetIds: number[]) =>
+    request.post(`${PG}/workflows/${id}/assets`, { asset_ids: assetIds }) as Promise<{ attached: number }>,
+  detachWorkflowAsset: (id: number, assetId: number) =>
+    request.delete(`${PG}/workflows/${id}/assets/${assetId}`) as Promise<{ detached: boolean }>,
+
   // Zero-plaintext session-authenticated relay proxy calls
   generateImages: (body: Record<string, any>) =>
     request.post(`${PG}/relay/v1/images/generations`, body, { timeout: 180000 }) as Promise<any>,
@@ -330,7 +432,7 @@ export const pgApi = {
   cancelTask: (taskId: string) =>
     request.delete(`${PG}/relay/v1/tasks/${encodeURIComponent(taskId)}`) as Promise<any>,
   generateAudioBlob: async (body: Record<string, any>, endpoint: 'speech' | 'generations' = 'speech'): Promise<Blob> => {
-    const token = localStorage.getItem('token') || '';
+    const token = readPGAuthToken();
     const resp = await fetch(`/api/v1${PG}/relay/v1/audio/${endpoint}`, {
       method: 'POST',
       headers: {
@@ -341,7 +443,7 @@ export const pgApi = {
     });
     if (!resp.ok) {
       const text = await resp.text().catch(() => '');
-      throw new Error(text || `音频生成失败 (${resp.status})`);
+      throw new Error(extractPGErrorMessage(text, `音频生成失败 (${resp.status})`));
     }
     return resp.blob();
   },
@@ -350,7 +452,7 @@ export const pgApi = {
     signal: AbortSignal,
     onDelta: (delta: { content?: string; reasoning?: string; usage?: any }) => void,
   ) => {
-    const token = localStorage.getItem('token') || '';
+    const token = readPGAuthToken();
     const resp = await fetch(`/api/v1${PG}/relay/v1/chat/completions`, {
       method: 'POST',
       headers: {
@@ -362,7 +464,7 @@ export const pgApi = {
     });
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
-      throw new Error(errText || `对话请求失败 (${resp.status})`);
+      throw new Error(extractPGErrorMessage(errText, `对话请求失败 (${resp.status})`));
     }
     const reader = resp.body?.getReader();
     if (!reader) return;

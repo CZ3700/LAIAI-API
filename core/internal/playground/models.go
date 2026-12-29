@@ -187,3 +187,21 @@ type Workflow struct {
 }
 
 func (Workflow) TableName() string { return "playground_2026_workflows" }
+
+// WorkflowAsset maps playground_2026_workflow_assets (many-to-many link between workflows and assets).
+type WorkflowAsset struct {
+	WorkflowID uint64    `gorm:"primaryKey;column:workflow_id" json:"workflow_id"`
+	AssetID    uint64    `gorm:"primaryKey;column:asset_id" json:"asset_id"`
+	UserID     uint64    `gorm:"column:user_id" json:"user_id"`
+	CreatedAt  time.Time `gorm:"column:created_at" json:"created_at"`
+}
+
+func (WorkflowAsset) TableName() string { return "playground_2026_workflow_assets" }
+
+// WorkflowView enriches Workflow with computed graph and linked-asset counts.
+type WorkflowView struct {
+	Workflow
+	NodeCount  int   `json:"node_count"`
+	EdgeCount  int   `json:"edge_count"`
+	AssetCount int64 `json:"asset_count"`
+}

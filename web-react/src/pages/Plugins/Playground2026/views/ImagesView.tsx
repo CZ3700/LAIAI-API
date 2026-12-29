@@ -1,22 +1,28 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { App, Button, Empty, Input, InputNumber, Popover, Radio, Select, Space, Spin, Switch, Tag, Tooltip } from 'antd';
+import { App, Button, Dropdown, InputNumber, Popover, Radio, Space, Spin, Switch, Tag } from 'antd';
 import {
   ArrowUpOutlined,
   DeleteOutlined,
+  DownOutlined,
   EditOutlined,
   HeartFilled,
   HeartOutlined,
+  PictureOutlined,
   PlusOutlined,
   ReloadOutlined,
-  SettingOutlined,
-  StarFilled,
-  StarOutlined,
 } from '@ant-design/icons';
 import { usePlayground2026 } from '../context/Playground2026Context';
 import { pgApi, translatePGError, type PGAsset } from '../services/pg2026Api';
 import AssetPickerModal from '../components/AssetPickerModal';
 import MediaPreviewModal from '../components/MediaPreviewModal';
+import {
+  AspectRatioGrid,
+  AspectRatioIcon,
+  ModelAttributesPanel,
+  ModelSettingsPanel,
+  ProviderMark,
+} from '../components/StudioPopovers';
 
 const RATIOS = ['smart', '1:1', '4:3', '3:4', '16:9', '9:16', '3:2', '2:3', '21:9'];
 const RESOLUTIONS = ['1K', '1.5K', '2K', '4K'];
@@ -45,8 +51,8 @@ const ImagesView: React.FC = () => {
 
   const imageModels = useMemo(() => modelsByType('image'), [modelsByType]);
   const [modelMid, setModelMid] = useState<string>('');
-  const [onlyFavModels, setOnlyFavModels] = useState(false);
-  const [modelSearch, setModelSearch] = useState('');
+  const [modelPopOpen, setModelPopOpen] = useState(false);
+  const [paramPopOpen, setParamPopOpen] = useState(false);
   const [scope, setScope] = useState<'session' | 'work' | 'upload' | 'favorites'>('work');
   const [items, setItems] = useState<PGAsset[]>([]);
   const [loading, setLoading] = useState(false);
@@ -79,15 +85,6 @@ const ImagesView: React.FC = () => {
       setModelMid(imageModels[0].mid);
     }
   }, [imageModels, modelMid]);
-
-  const filteredModels = useMemo(() => {
-    const q = modelSearch.trim().toLowerCase();
-    return imageModels.filter((m) => {
-      if (onlyFavModels && !favoriteModelMids.has(m.mid)) return false;
-      if (q && !m.name.toLowerCase().includes(q) && !m.model_id.toLowerCase().includes(q)) return false;
-      return true;
-    });
-  }, [imageModels, onlyFavModels, favoriteModelMids, modelSearch]);
 
   const loadAssets = useCallback(async () => {
     if (scope === 'session') return;
@@ -240,6 +237,8 @@ const ImagesView: React.FC = () => {
     const h = consumeHandoff();
     if (!h) return;
     if (h.modelMid) setModelMid(h.modelMid);
+    if (h.ratio) setRatio(h.ratio);
+    if (h.resolution) setResolution(h.resolution);
     if (h.prompt) setPrompt(h.prompt);
     if (h.autoSubmit && h.prompt && imageModels.length > 0) {
       void handleGenerate(h.prompt, h.referenceUrls);
@@ -275,77 +274,23 @@ const ImagesView: React.FC = () => {
     message.success('已保存为该模型默认预设');
   };
 
-  const modelPopover = (
-    <div style={{ width: 290, display: 'flex', flexDirection: 'column', gap: 10 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <strong style={{ fontSize: 13 }}>模型设置</strong>
-        <Space size={6}>
-          <span style={{ fontSize: 12, opacity: 0.7 }}>默认展示我的收藏</span>
-          <Switch size="small" checked={onlyFavModels} onChange={setOnlyFavModels} />
-        </Space>
-      </div>
-      <Input size="small" placeholder="搜索模型..." value={modelSearch} onChange={(e) => setModelSearch(e.target.value)} allowClear />
-      <div style={{ maxHeight: 280, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
-        {filteredModels.length === 0 ? (
-          <div style={{ fontSize: 12, opacity: 0.6, padding: 16, textAlign: 'center' }}>暂无匹配模型</div>
-        ) : (
-          filteredModels.map((m) => (
-            <div
-              key={m.mid}
-              className={`pg26-nav-item ${activeModel?.mid === m.mid ? 'is-active' : ''}`}
-              onClick={() => setModelMid(m.mid)}
-              style={{ height: 34 }}
-            >
-              <span className="pg26-nav-label" style={{ fontSize: 12.5 }}>{m.name}</span>
-              <button
-                className="pg26-icon-btn-sm"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void toggleFavoriteModel(m.mid);
-                }}
-              >
-                {favoriteModelMids.has(m.mid) ? <StarFilled style={{ color: '#f59e0b' }} /> : <StarOutlined />}
-              </button>
-            </div>
-          ))
-        )}
-      </div>
-    </div>
-  );
-
-  const paramsPopover = (
-    <div style={{ width: 320, display: 'flex', flexDirection: 'column', gap: 12 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <strong style={{ fontSize: 13 }}>模型属性</strong>
-        <Space size={4}>
-          <Button size="small" type="text" onClick={handleResetParams}>重置</Button>
-          <Button size="small" type="link" onClick={handleSavePreset}>保存预设</Button>
-        </Space>
+  const renderParamsContent = () => (
+    <>
+      <div>
+        <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--pg-text-secondary)', marginBottom: 8 }}>图片比例</div>
+        <AspectRatioGrid
+          options={RATIOS}
+          value={ratio}
+          onChange={(r) => {
+            setRatio(r);
+            setCustomW(null);
+            setCustomH(null);
+          }}
+        />
       </div>
 
       <div>
-        <div style={{ fontSize: 12, opacity: 0.7, marginBottom: 6 }}>图片比例</div>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 4 }}>
-          {RATIOS.map((r) => (
-            <Button
-              key={r}
-              size="small"
-              type={ratio === r ? 'primary' : 'default'}
-              onClick={() => {
-                setRatio(r);
-                setCustomW(null);
-                setCustomH(null);
-              }}
-              style={{ padding: '0 4px', fontSize: 11.5 }}
-            >
-              {r === 'smart' ? '智能' : r}
-            </Button>
-          ))}
-        </div>
-      </div>
-
-      <div>
-        <div style={{ fontSize: 12, opacity: 0.7, marginBottom: 6 }}>分辨率</div>
+        <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--pg-text-secondary)', marginBottom: 8 }}>分辨率</div>
         <Radio.Group
           size="small"
           value={resolution}
@@ -357,7 +302,7 @@ const ImagesView: React.FC = () => {
       </div>
 
       <div>
-        <div style={{ fontSize: 12, opacity: 0.7, marginBottom: 6 }}>图片尺寸 (自定义 W × H)</div>
+        <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--pg-text-secondary)', marginBottom: 8 }}>图片尺寸 (自定义 W × H)</div>
         <Space size={6}>
           <InputNumber size="small" min={256} max={4096} step={16} placeholder="宽" value={customW} onChange={setCustomW} />
           <span>×</span>
@@ -365,50 +310,68 @@ const ImagesView: React.FC = () => {
         </Space>
       </div>
 
-      <div style={{ borderTop: '1px solid rgba(128,128,128,0.18)', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5 }}>
+      <div style={{ borderTop: '1px solid var(--pg-border)', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--pg-text-secondary)' }}>更多选项</div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
           <span>生成数量</span>
           <Radio.Group size="small" value={nCount} onChange={(e) => setNCount(e.target.value)} options={[1, 2, 4]} optionType="button" />
         </div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
           <span>输出格式</span>
           <Radio.Group size="small" value={outputFormat} onChange={(e) => setOutputFormat(e.target.value)} options={[{ label: 'PNG', value: 'png' }, { label: 'JPEG', value: 'jpeg' }]} optionType="button" />
         </div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
           <span>背景</span>
           <Radio.Group size="small" value={background} onChange={(e) => setBackground(e.target.value)} options={[{ label: '不透明', value: 'opaque' }, { label: '透明', value: 'transparent' }]} optionType="button" />
         </div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
           <span>提示词优化</span>
           <Radio.Group size="small" value={promptExtend} onChange={(e) => setPromptExtend(e.target.value)} options={[{ label: '标准', value: 'standard' }, { label: '快速', value: 'fast' }]} optionType="button" />
         </div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
           <span>水印</span>
           <Switch size="small" checked={watermark} onChange={setWatermark} />
         </div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5 }}>
-          <span>自动拆分图层</span>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
+          <div>
+            <div>自动拆分图层</div>
+            <div style={{ fontSize: 11, color: 'var(--pg-text-muted)' }}>把参考图拆成底图 + 透明图层</div>
+          </div>
           <Switch size="small" checked={autoSplitLayers} onChange={setAutoSplitLayers} />
         </div>
       </div>
-    </div>
+    </>
   );
+
+  const scopeLabelMap: Record<typeof scope, string> = {
+    work: '所有图片作品',
+    session: '本次制作',
+    upload: '资产素材库',
+    favorites: '收藏夹',
+  };
 
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-      {/* Top scope bar */}
-      <div style={{ padding: '10px 18px', borderBottom: '1px solid var(--pg-border)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-        <Select
-          value={scope}
-          onChange={setScope}
-          style={{ width: 170 }}
-          options={[
-            { label: '所有图片作品', value: 'work' },
-            { label: '本次制作', value: 'session' },
-            { label: '资产素材库', value: 'upload' },
-            { label: '收藏夹', value: 'favorites' },
-          ]}
-        />
+      {/* Top floating folder bar */}
+      <div style={{ padding: '12px 18px', borderBottom: '1px solid var(--pg-border)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+        <Dropdown
+          trigger={['click']}
+          menu={{
+            selectedKeys: [scope],
+            onClick: ({ key }) => setScope(key as typeof scope),
+            items: [
+              { key: 'work', label: '所有图片作品' },
+              { key: 'session', label: '本次制作' },
+              { key: 'upload', label: '资产素材库' },
+              { key: 'favorites', label: '收藏夹' },
+            ],
+          }}
+        >
+          <button type="button" className="pg26-folder-trigger">
+            <span>{scopeLabelMap[scope]}</span>
+            <DownOutlined style={{ fontSize: 10, opacity: 0.65 }} />
+          </button>
+        </Dropdown>
         <Space size={8}>
           <Button size="small" icon={<EditOutlined />} onClick={() => navigate('/playground-2026/images?view=edit')}>
             编辑图片
@@ -418,25 +381,26 @@ const ImagesView: React.FC = () => {
       </div>
 
       {/* Stage / Gallery */}
-      <div style={{ flex: 1, overflowY: 'auto', padding: 18 }}>
+      <div style={{ flex: 1, overflowY: 'auto', padding: 18, display: 'flex', flexDirection: 'column' }}>
         {loading ? (
           <div style={{ display: 'flex', justifyContent: 'center', padding: 80 }}><Spin /></div>
         ) : items.length === 0 ? (
-          <Empty
-            description={
-              <span>
-                还没有生成图片<br />
-                <span style={{ opacity: 0.65, fontSize: 12.5 }}>在底部选择图片模型与方案参数，输入提示词后点击生成。</span>
-              </span>
-            }
-            style={{ marginTop: 90 }}
-          />
+          <div className="pg26-empty">
+            <PictureOutlined style={{ fontSize: 44, opacity: 0.25 }} />
+            <div className="pg26-empty-title">还没有生成图片</div>
+            <div style={{ fontSize: 13, opacity: 0.72 }}>在底部选择图片模型与方案参数，输入提示词后点击生成。</div>
+          </div>
         ) : (
           <div className="pg26-gallery">
             {items.map((a) => (
               <div key={a.id} className="pg26-asset-card" onClick={() => a.status === 'done' && setPreview(a)}>
                 <div className="pg26-asset-thumb">
-                  {a.status === 'pending' && <Spin tip="生成中..." />}
+                  {a.status === 'pending' && (
+                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
+                      <Spin />
+                      <span style={{ fontSize: 12, opacity: 0.72 }}>生成中...</span>
+                    </div>
+                  )}
                   {a.status === 'error' && (
                     <div style={{ padding: 12, textAlign: 'center', color: 'var(--pg-danger)', fontSize: 12 }}>
                       生成失败：{a.error_message || '未知错误'}
@@ -518,33 +482,84 @@ const ImagesView: React.FC = () => {
             }}
           />
 
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginTop: 6 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
             <Space wrap size={6}>
-              <Tooltip title="上传参考图">
-                <button className="pg26-chip" style={{ width: 30, padding: 0, justifyContent: 'center' }} onClick={() => setPickerOpen(true)}>
-                  <PlusOutlined />
-                </button>
-              </Tooltip>
-              <Popover trigger="click" placement="topLeft" content={modelPopover}>
-                <button className="pg26-chip">
-                  <span>{activeModel?.name || '暂无图片模型'}</span>
+              <button
+                type="button"
+                title="上传参考图"
+                aria-label="上传参考图"
+                className="pg26-circle-btn"
+                onClick={() => setPickerOpen(true)}
+              >
+                <PlusOutlined />
+              </button>
+              <Popover
+                open={modelPopOpen}
+                onOpenChange={setModelPopOpen}
+                trigger="click"
+                placement="topLeft"
+                arrow={false}
+                classNames={{ root: 'pg26-pop-reset' }}
+                content={
+                  <ModelSettingsPanel
+                    models={imageModels}
+                    activeModel={activeModel}
+                    favoriteMids={favoriteModelMids}
+                    onSelectModel={setModelMid}
+                    onToggleFavorite={(mid) => void toggleFavoriteModel(mid)}
+                    onReset={handleResetParams}
+                    onSavePreset={() => void handleSavePreset()}
+                    onClose={() => setModelPopOpen(false)}
+                    renderParams={renderParamsContent}
+                  />
+                }
+              >
+                <button type="button" className="pg26-chip">
+                  <ProviderMark name={activeModel?.provider_name} modelId={activeModel?.model_id} size={16} />
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: 195 }}>
+                    {activeModel?.name || '暂无图片模型'}
+                  </span>
+                  <DownOutlined style={{ fontSize: 10, opacity: 0.6 }} />
                 </button>
               </Popover>
-              <Popover trigger="click" placement="topLeft" content={paramsPopover}>
-                <button className="pg26-chip">
-                  <SettingOutlined style={{ fontSize: 11 }} />
-                  <span>{ratio === 'smart' ? '智能' : ratio} | {resolution}</span>
+              <Popover
+                open={paramPopOpen}
+                onOpenChange={setParamPopOpen}
+                trigger="click"
+                placement="topLeft"
+                arrow={false}
+                classNames={{ root: 'pg26-pop-reset' }}
+                content={
+                  <ModelAttributesPanel
+                    model={activeModel}
+                    isFavorite={Boolean(activeModel && favoriteModelMids.has(activeModel.mid))}
+                    onToggleFavorite={activeModel ? () => void toggleFavoriteModel(activeModel.mid) : undefined}
+                    onReset={handleResetParams}
+                    onSavePreset={() => void handleSavePreset()}
+                    onClose={() => setParamPopOpen(false)}
+                  >
+                    {renderParamsContent()}
+                  </ModelAttributesPanel>
+                }
+              >
+                <button type="button" className="pg26-chip">
+                  <AspectRatioIcon ratio={ratio} size={14} />
+                  <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+                    {ratio === 'smart' ? '智能' : ratio} | {resolution}
+                  </span>
+                  <DownOutlined style={{ fontSize: 10, opacity: 0.6 }} />
                 </button>
               </Popover>
               <button
-                className="pg26-chip"
+                type="button"
+                className={`pg26-chip ${autoSplitLayers ? 'is-active' : ''}`}
                 onClick={() => setAutoSplitLayers((v) => !v)}
-                style={autoSplitLayers ? { borderColor: 'var(--pg-accent)', color: 'var(--pg-accent)' } : undefined}
               >
                 自动拆分图层
               </button>
               {promptOptimizeEnabled && (
                 <button
+                  type="button"
                   className="pg26-chip"
                   disabled={!prompt.trim() || optimizing}
                   onClick={() => void handleOptimizePrompt()}
@@ -556,7 +571,8 @@ const ImagesView: React.FC = () => {
             </Space>
 
             <button
-              className="pg26-submit-btn"
+              type="button"
+              className="pg26-cta-blue"
               disabled={submitting || (!prompt.trim() && !autoSplitLayers && refs.length === 0)}
               onClick={() => void handleGenerate()}
             >

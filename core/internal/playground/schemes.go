@@ -173,7 +173,7 @@ func DefaultUserNavModules() []UserNavModule {
 		{ID: "chat", Enabled: true, Title: "聊天"},
 		{ID: "image_edit", Enabled: true, Title: "图片编辑"},
 		{ID: "skills", Enabled: true, Title: "Skills 技能"},
-		{ID: "workflow", Enabled: false, Title: "工作流"},
+		{ID: "workflow", Enabled: true, Title: "工作流"},
 	}
 }
 
@@ -190,6 +190,8 @@ func DefaultErrorMappings() []ErrorMapping {
 		{Pattern: "model_not_found", Code: "model_unavailable", Message: "所选模型暂不可用，请切换其他模型重试。"},
 		{Pattern: "not available", Code: "model_unavailable", Message: "当前模型通道暂不可用，请稍后或切换模型重试。"},
 		{Pattern: "invalid_image_url", Code: "invalid_media", Message: "参考图片地址无效或无法访问，请重新上传后再试。"},
+		{Pattern: "invalid api key", Code: "invalid_api_key", Message: "上游渠道 API 密钥无效或未配置，请联系管理员检查渠道配置。"},
+		{Pattern: "unauthorized", Code: "invalid_api_key", Message: "上游渠道鉴权失败，请联系管理员检查渠道密钥配置。"},
 	}
 }
 

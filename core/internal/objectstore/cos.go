@@ -203,6 +203,32 @@ func (c *COSConfig) PresignPutURL(objectKey, contentType string, expires time.Du
 	}, nil
 }
 
+// PresignGetURL generates a Tencent COS query-string presigned GET URL for private-bucket reads.
+func (c *COSConfig) PresignGetURL(objectKey string, expires time.Duration, now time.Time) (string, error) {
+	if c == nil {
+		return "", fmt.Errorf("cos config is nil")
+	}
+	key := strings.TrimLeft(strings.TrimSpace(objectKey), "/")
+	if key == "" {
+		return "", fmt.Errorf("cos object key is empty")
+	}
+	if expires <= 0 {
+		expires = time.Hour
+	}
+	expSec := int(min(max(int64(expires/time.Second), 60), 3600))
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	startUnix := now.Unix()
+	signTime := fmt.Sprintf("%d;%d", startUnix, startUnix+int64(expSec))
+	scheme, host := c.requestSchemeHost()
+	uriPath := cosObjectPath(key)
+	sig := cosSignRequest(c, http.MethodGet, host, uriPath, nil, nil, signTime)
+	return scheme + "://" + host + uriPath + "?" + sig, nil
+}
+
 func cosSignedRequest(
 	ctx context.Context,
 	client *http.Client,

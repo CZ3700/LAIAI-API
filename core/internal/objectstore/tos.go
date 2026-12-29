@@ -192,6 +192,56 @@ func (c *TOSConfig) PresignPutURL(objectKey, contentType string, expires time.Du
 	}, nil
 }
 
+// PresignGetURL generates a TOS4 query-string presigned GET URL for private-bucket reads.
+func (c *TOSConfig) PresignGetURL(objectKey string, expires time.Duration, now time.Time) (string, error) {
+	if c == nil {
+		return "", fmt.Errorf("tos config is nil")
+	}
+	key := strings.TrimLeft(strings.TrimSpace(objectKey), "/")
+	if key == "" {
+		return "", fmt.Errorf("tos object key is empty")
+	}
+	if expires <= 0 {
+		expires = time.Hour
+	}
+	expSec := int(min(max(int64(expires/time.Second), 60), 3600))
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	dateStr := now.Format("20060102T150405Z")
+	dateShort := now.Format("20060102")
+	credScope := dateShort + "/" + c.Region + "/tos/request"
+	scheme, host, path := c.requestHostPath(key)
+	parsed, err := url.Parse(scheme + "://" + host + path)
+	if err != nil {
+		return "", fmt.Errorf("tos invalid presign get url: %w", err)
+	}
+	escPath := parsed.EscapedPath()
+	if escPath == "" {
+		escPath = "/"
+	}
+
+	q := url.Values{}
+	q.Set("X-Tos-Algorithm", "TOS4-HMAC-SHA256")
+	q.Set("X-Tos-Credential", c.AccessKey+"/"+credScope)
+	q.Set("X-Tos-Date", dateStr)
+	q.Set("X-Tos-Expires", strconv.Itoa(expSec))
+	q.Set("X-Tos-SignedHeaders", "host")
+	canonicalQuery := q.Encode()
+	canonicalHdrs := "host:" + host + "\n"
+	canonicalReq := fmt.Sprintf("GET\n%s\n%s\n%s\nhost\nUNSIGNED-PAYLOAD",
+		escPath, canonicalQuery, canonicalHdrs)
+	canonicalHash := sha256.Sum256([]byte(canonicalReq))
+	stringToSign := fmt.Sprintf("TOS4-HMAC-SHA256\n%s\n%s\n%s",
+		dateStr, credScope, hex.EncodeToString(canonicalHash[:]))
+	sig := tos4Signature(c.SecretKey, dateShort, c.Region, stringToSign)
+	q.Set("X-Tos-Signature", sig)
+
+	return scheme + "://" + host + escPath + "?" + q.Encode(), nil
+}
+
 func tosSignedRequest(
 	ctx context.Context,
 	client *http.Client,

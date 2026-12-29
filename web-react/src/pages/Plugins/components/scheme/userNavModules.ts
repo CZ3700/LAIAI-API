@@ -24,7 +24,7 @@ const NAV_DEFS: {
   { id: 'video', defaultTitle: '视频', defaultEnabled: true, path: '/playground-2026/videos', tab: 'videos', i18nKey: 'playground_2026:videos' },
   { id: 'audio', defaultTitle: '音频', defaultEnabled: false, path: '/playground-2026/audios', tab: 'audios', i18nKey: 'playground_2026:audios' },
   { id: 'chat', defaultTitle: '聊天', defaultEnabled: true, path: '/playground-2026/chats', tab: 'chats', i18nKey: 'playground_2026:chats' },
-  { id: 'workflow', defaultTitle: '工作流', defaultEnabled: false, path: '/playground-2026/workflows', tab: 'workflows', i18nKey: 'playground_2026:workflows' },
+  { id: 'workflow', defaultTitle: '工作流', defaultEnabled: true, path: '/playground-2026/workflows', tab: 'workflows', i18nKey: 'playground_2026:workflows' },
 ];
 
 const NAV_DEF_MAP = Object.fromEntries(NAV_DEFS.map((d) => [d.id, d])) as Record<
