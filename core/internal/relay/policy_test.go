@@ -244,6 +244,31 @@ func TestR13ThroughputAndStability(t *testing.T) {
 }
 
 func TestR13AttemptFacts(t *testing.T) {
+	// With adaptive routing off, still publish the original per-model
+	// channel stats without building a tokenizer key or an adaptive plan.
+	var r Relay
+	bus := newFeedback("off")
+	r.feedback.Store(bus)
+	ch := &Channel{ID: 7, Provider: "openai", SelectedConfigID: 11}
+	trace := r.newAttemptTrace(t.Context(), 1, ch, attemptSpec{model: "m", operation: "chat"}, 1, nil, "legacy")
+	trace.row.FirstContentUs = trace.row.DispatchUs + 11000
+	trace.row.LastContentUs = trace.row.FirstContentUs
+	trace.complete(attemptResult{terminal: "completed", delivery: "delivered"}, 200, 1, true)
+	trace.release()
+	select {
+	case fact := <-bus.facts:
+		bus.refresh(time.Now(), []routeObservation{fact}, nil)
+		stat := r.channelStats()["m"][ch.ID]
+		if stat == nil || stat.Succeeded != 1 || stat.AvgFRTMs != 11 {
+			t.Fatalf("legacy route stats missing: %+v", stat)
+		}
+		if fact.key.target.tokenizer != "" || bus.latest.Load().choices != nil {
+			t.Fatal("unused adaptive state on legacy path")
+		}
+	default:
+		t.Fatal("missing original channel observation")
+	}
+
 	a := invocation.Attempt{Terminal: "completed", Delivery: "delivered", FirstContentUs: 110_000, DispatchUs: 10_000, LastContentUs: 1_110_000, FirstWriteUs: 111_000, OutputTokens: 81, UsagePresent: true, Frames: 8, Stream: true}
 	f := observedFact(time.Now(), sampleKey{}, a)
 	if f.firstMS != 100 || f.tps != 80 || f.outcome != sampleSuccess {

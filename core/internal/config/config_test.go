@@ -10,9 +10,13 @@ func TestConfigLoadRolesAndRuntimeKnobs(t *testing.T) {
 	t.Setenv("LAIAI_AUTH_SECRET", "0123456789abcdef0123456789abcdef")
 
 	t.Run("default role all uses gateway pool and 600s stream limit", func(t *testing.T) {
+		t.Setenv("LAIAI_ADAPTIVE_MODE", "")
 		cfg, err := Load()
 		if err != nil {
 			t.Fatalf("Load: %v", err)
+		}
+		if cfg.AdaptiveMode != "off" {
+			t.Fatalf("unexpected adaptive work by default: %s", cfg.AdaptiveMode)
 		}
 		if cfg.Role != "all" || !cfg.ServesGateway() || !cfg.ServesAdmin() || !cfg.RunsWorker() {
 			t.Fatalf("unexpected role flags: %+v", cfg.Role)
