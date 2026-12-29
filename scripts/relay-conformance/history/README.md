@@ -92,6 +92,52 @@ python3 -I -B "$D/ledger_snapshot.py" --before "$snapdir/before.json" --after "$
 
 在一次性测试库中执行 `go test -tags=sonic -race -count=1 -run '^TestPG(Ledger|Channel)UpgradeProjection$' ./core/internal/server`。另在本目录执行 `python3 -B -m unittest test_ledger_snapshot`。
 
+## 独立复核服务器检出与主线
+
+见[版本和判定范围](../../../docs/relay-kernel/三份历史版本的独立回放.md)。`--snapshot` 省略时仍选原版 `be8e3184`。新增两份完整清单，每份均使用新目录、新库和本版的源码。复算时再次指定同一份清单。若需强制每项均过且子项一致，复算命令另加 `--require-unchanged`。选用这两份清单时不能传入只适用于原版输入的 `--valid-inputs`。
+
+在下文的隔离环境中执行。Git 仓库须含三个完整提交及其树。命令不读取正式服务器。
+
+```sh
+set -eu
+H=scripts/relay-conformance/history/history.py
+for snapshot in checkout-0fa5bc7e main-d1d265d2; do
+    base=$(mktemp -d)
+    out=$(mktemp -d)/history
+    git archive "${snapshot#*-}" core relay migrations go.work go.work.sum | tar -x -C "$base"
+    python3 -B "$H" --snapshot "$snapshot" --base "$base" --out "$out" --pg-bin "$PG_BIN"
+    python3 -B "$H" --snapshot "$snapshot" --base "$base" --out "$out" --verify
+done
+```
+
+### 历史服务端提前退出时的逐项对照
+
+`checkout-0fa5bc7e` 的旧服务端测试共享初始化逻辑。一个用例导致进程提前退出时，包内其余用例不会启动。整包回放仍按缺失处理。需要另外对照时，使用新的空目录。在两侧均预先选定逐项模式，保留原始测试、旧表定义和相同的环境隔离。此模式仅适用于该历史检出，不能与原版的有效输入对照混用。
+
+```sh
+H=scripts/relay-conformance/history/history.py
+base=$(mktemp -d)
+out=$(mktemp -d)/isolated
+git archive 0fa5bc7e3863eb3070eed2dd1d0b2a0042d67cd2 core relay migrations go.work go.work.sum | tar -x -C "$base"
+python3 -B "$H" --snapshot checkout-0fa5bc7e --base "$base" --out "$out" --isolate-server --pg-bin "$PG_BIN"
+python3 -B "$H" --snapshot checkout-0fa5bc7e --base "$base" --out "$out" --isolate-server --verify
+```
+
+先单独编译该版本的服务端测试。除 `core/internal/server` 外，其余包仍用 `go test` 运行。服务端按已登记名称排序，每个顶层用例在新进程中执行一次。两侧各 355 次，不按照失败结果选择重试。每侧各使用自己的临时 PostgreSQL 实例，服务端用例内的 SQLite 仍按原测试初始化。记录各进程的退出状态和已保留的事件数，事件只含包名、测试名和状态。复核时需使用相同选项。任何漏项、位置不符、额外运行或退出状态冲突都会阻止出具结果。逐项模式改变了进程边界，不能证明所有用例在一个进程中按原顺序运行也会通过。
+
+### 单独查看缺少包结束事件的记录
+
+标准回放会拒绝缺少包结束事件的运行。仅针对 `checkout-0fa5bc7e` 的逐项模式，可用以下只读诊断。保留最初的清单及其独立记录的 SHA-256，结果文件置于归档目录之外。
+
+```sh
+D=scripts/relay-conformance/history/interrupted.py
+args=(--base "$base" --candidate "$candidate" --archive "$out" --manifest-sha256 "$digest" --report "$report")
+python3 -B "$D" "${args[@]}"
+python3 -B "$D" "${args[@]}" --verify
+```
+
+`candidate` 是采集时的干净工作树。诊断工具和当时的 `history.py` 必须使用相同的采集器摘要。正常报告和复核均以 **3** 退出并写明 `INCOMPLETE`，不满足要求则拒绝生成结果。诊断只识别独立进程返回 1、包已启动、指定用例启动并报告失败、没有包结束事件的记录。可有一个同父且启动后失败的子用例。其他进程仍需通过完整的事件校验。诊断不生成缺失的包事件，不计算为普通失败或通过，不改变原严格命令的结果。
+
 ## 历史回放
 
 使用 `be8e318` 的整个测试清单，对照旧版与当前内核。在本地普通用户、干净的候选工作树中运行。需要 Go 1.26.10、已有模块缓存、Git 对象和 PostgreSQL 16 工具。macOS 使用本机回环沙盒，Linux 需预先进入只有回环设备的独立网络命名空间。不要传入生产环境变量或真实密钥。
