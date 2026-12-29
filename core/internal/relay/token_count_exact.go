@@ -23,6 +23,12 @@ var (
 	cl100kRanks map[string]int
 )
 
+// WarmTokenizer moves the one-time offline vocabulary load off the first
+// request. Counts still use encoder's existing fallback if loading fails.
+func WarmTokenizer() {
+	encoder()
+}
+
 func encoder() *tiktoken.Tiktoken {
 	encOnce.Do(func() {
 		loader := &vocabularyLoader{BpeLoader: tiktoken_loader.NewOfflineLoader()}
