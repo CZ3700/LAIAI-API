@@ -251,6 +251,7 @@ func TestP08CountIsIndependent(t *testing.T) {
 	testProfile(t, s, up.URL+"/v1", vendorProfile("anthropic", "claude-a", "messages.count_tokens", "2023-06-01"))
 	s.srv.relay.ConfigureRates(admission.RatePolicy{CountRPM: 1}, nil)
 	m := wireMap{"model": "claude-a", "messages": []any{wireMap{"role": "user", "content": "test"}}}
+	beginRateMinute(t)
 	for _, code := range []int{200, 429} {
 		w := vendorRequest(t, s, messagesAliases[0]+"/count_tokens", key, m, nil)
 		if w.Code != code {
