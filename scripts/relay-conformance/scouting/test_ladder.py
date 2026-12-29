@@ -1,4 +1,8 @@
+import argparse
 import unittest
+from unittest.mock import call, patch
+
+import ladder
 from ladder import classify, choose, LEVELS, PROFILES, SCENES
 
 
@@ -8,6 +12,39 @@ class Ladder(unittest.TestCase):
                         false_successes=0, post_commit_replays=0), missing=[],
                     stats=dict(warm_offers=100, warm_successes=100, lag_violations=0,
                                upstream_received=1000, attempts=1000, target_correct=1))
+
+    def test_group_idle_seconds(self):
+        self.assertEqual(ladder.idle_seconds("0"), 0)
+        self.assertEqual(ladder.idle_seconds("300"), 300)
+        for value in ("-1", "301", "1.5", "NaN"):
+            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
+                ladder.idle_seconds(value)
+
+    def test_group_schedule(self):
+        with (patch.object(ladder, "invoke") as invoke, patch.object(ladder.time, "sleep") as sleep,
+              patch.object(ladder.time, "monotonic_ns", side_effect=[100, 75000000100] * 2),
+              patch("builtins.print") as info):
+            ladder.run_group(["base"], "level4-default-1", 3)
+            for index in range(4):
+                label = f"level{index + 1}-default-1"
+                if index == 3:
+                    label += ladder.RESERVE
+                ladder.run_group(["test"], label, index, 75)
+            self.assertEqual(sleep.call_args_list, [call(75)] * 2)
+            self.assertEqual(invoke.call_args_list, [
+                call([name], "--registered", allow=(0, 2)) for name in ["base"] + ["test"] * 4
+            ])
+            self.assertEqual(info.call_args_list, [
+                call(f"PAUSE {label} seconds=75 elapsed_ns=75000000000", flush=True)
+                for label in ("level3-default-1", "level4-default-1" + ladder.RESERVE)
+            ])
+
+    def test_interrupted_pause(self):
+        with (patch.object(ladder, "invoke") as invoke, patch.object(ladder.time, "sleep"),
+              patch.object(ladder.time, "monotonic_ns", side_effect=[0, 74999999999]),
+              self.assertRaises(RuntimeError)):
+            ladder.run_group(["test"], "level3-default-1", 2, 75)
+        invoke.assert_not_called()
 
     def test_clean(self):
         self.assertEqual([], classify("json", self.arm()))
