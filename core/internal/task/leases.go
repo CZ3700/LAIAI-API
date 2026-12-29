@@ -464,6 +464,10 @@ func noteVendorStatus(updates map[string]any, r *taskRun, result QueryResult, po
 	return reason
 }
 
+func writePollProgress(tx *gorm.DB, r *taskRun, values map[string]any) *gorm.DB {
+	return ownedRun(tx, r).Updates(values)
+}
+
 func (s *Service) finishPoll(ctx context.Context, t *Task, result QueryResult, after time.Duration, reason string) error {
 	r := t.run
 	phase := r.Phase
@@ -496,7 +500,7 @@ func (s *Service) finishPoll(ctx context.Context, t *Task, result QueryResult, a
 			"lease_owner": "", "lease_until": nil,
 		}
 		progress["reason_code"] = noteVendorStatus(progress, r, result, true, reason)
-		if err := requireChange(ownedRun(tx, r).Updates(progress)); err != nil {
+		if err := requireChange(writePollProgress(tx, r, progress)); err != nil {
 			return err
 		}
 		if running {
