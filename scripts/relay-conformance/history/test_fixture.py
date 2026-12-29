@@ -72,7 +72,8 @@ class FixtureComparison(unittest.TestCase):
         report = study.summarize(tests, results)
         self.assertEqual(report["matching_pass"], {"uid": 0, "users": 0, "tables": 0})
         self.assertEqual(report["transitions"], {"interrupted/pass/skip/fail": 1})
-        self.assertEqual(report["comparisons"]["uid"]["rows"][0]["added_children"], ["new"])
+        rows = report["comparisons"]["uid"]["rows"]
+        self.assertEqual(next(r["added_children"] for r in rows if r["path"] == study.FILE), ["new"])
 
     def test_missing_run_or_wrong_case_set_rejected(self):
         for arm in study.ARMS:
