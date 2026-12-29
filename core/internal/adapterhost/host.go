@@ -195,7 +195,7 @@ func (s *Session) exchangeFrame(in *wire.Request, out *wire.Reply) error {
 		if s.scanner.Text() != "adapter-sandbox-v1" {
 			return ErrIsolation
 		}
-	} else if forward.DecodeAdapterJSON(s.scanner.Bytes(), out) != nil {
+	} else if decodeReply(s.scanner.Bytes(), out) != nil {
 		return ErrInvalid
 	}
 	return nil
