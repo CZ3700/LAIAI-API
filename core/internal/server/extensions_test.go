@@ -471,7 +471,35 @@ func (f *extensionFixture) taskPkg(t *testing.T, version string) relay.SignedAda
 	return f.sign(t, relay.SignedAdapter{KeyID: "release", ExpiresAt: time.Now().Add(2 * time.Hour).Unix(), Manifest: raw, Script: script})
 }
 
+// Only consult the asynchronous recorder after the four callers have
+// returned. Match this exact call and keep the upstream response, request
+// ID and unclassified error text out of the test summary.
+func (f *extensionFixture) explainPinnedChat(t *testing.T, path, requestID string, status int) {
+	if requestID == "" {
+		t.Errorf("pinned %s response has no request ID", path)
+		return
+	}
+	inv := waitInvocation(t, f.db, "org_id = ? AND request_id = ?", f.org, requestID)
+	if inv.StatusCode != status || inv.IsStream != (path == "sse") {
+		t.Errorf("pinned %s invocation does not match the response", path)
+		return
+	}
+	switch inv.UpstreamErrorCode {
+	case "adapter_transform_timeout":
+		t.Errorf("pinned %s transform timed out", path)
+	case "adapter_transform_failed":
+		t.Errorf("pinned %s transform failed", path)
+	case "adapter_worker_unavailable":
+		t.Errorf("pinned %s worker unavailable", path)
+	case "adapter_output_invalid":
+		t.Errorf("pinned %s adapter output invalid", path)
+	default:
+		t.Errorf("pinned %s result has no matching adapter diagnostic", path)
+	}
+}
+
 func exerciseFourPinnedCalls(t *testing.T) {
+	var opened atomic.Bool
 	ready := make(chan string, 12)
 	release := make(chan struct{})
 	var submissions atomic.Int32
@@ -487,6 +515,9 @@ func exerciseFourPinnedCalls(t *testing.T) {
 			select {
 			case <-release:
 			case <-r.Context().Done():
+			}
+			if !opened.Load() {
+				t.Errorf("pinned %s upstream left before release", label)
 			}
 		}
 		switch r.URL.Path {
@@ -526,7 +557,6 @@ func exerciseFourPinnedCalls(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	var opened atomic.Bool
 	open := func() {
 		if opened.CompareAndSwap(false, true) {
 			close(release)
@@ -567,54 +597,95 @@ func exerciseFourPinnedCalls(t *testing.T) {
 	}
 	pending := submit("second")
 	before := requests.Load()
-	outcomes := make(chan bool, 4)
+	type result struct {
+		path, requestID string
+		status          int
+		released, valid bool
+	}
+	got := map[string]bool{}
+	outcomes := make(chan result, 4)
+	finish := func(r result) {
+		r.released = opened.Load()
+		outcomes <- r
+	}
+	// Release and join all callers even if an arrival or switch assertion
+	// fails. Closing the upstream alone doesn't wait for local settlement.
+	defer func() {
+		open()
+		var failedChats []result
+		for range 4 {
+			select {
+			case r := <-outcomes:
+				t.Logf("pin path=%s ready=%t released=%t valid=%t status=%d", r.path, got[r.path], r.released, r.valid, r.status)
+				if !r.released {
+					t.Errorf("pinned %s call finished before release", r.path)
+				}
+				if !r.valid {
+					t.Errorf("v1 inflight %s returned unexpected result (status %d)", r.path, r.status)
+					if r.path == "sse" || r.path == "session" {
+						failedChats = append(failedChats, r)
+					}
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("inflight path stuck")
+				return
+			}
+		}
+		if requests.Load() != before+4 || submissions.Load() != 2 {
+			t.Error("version change triggered an unexpected dispatch count")
+		}
+		for _, r := range failedChats {
+			f.explainPinnedChat(t, r.path, r.requestID, r.status)
+		}
+	}()
 	go func() {
 		task, err := svc.SyncTask(t.Context(), f.org, pending, false)
-		outcomes <- err == nil && task.Status == "succeeded"
+		finish(result{path: "task", valid: err == nil && task != nil && task.Status == "succeeded"})
 	}()
 	go func() {
 		w := f.srv.doRaw(t, "GET", "/v1/video/generations/"+downloadID+"/content", f.apiKey)
-		outcomes <- w.Code == 200 && w.Body.String() == "v1-content"
+		finish(result{path: "download", status: w.Code, valid: w.Code == 200 && w.Body.String() == "v1-content"})
 	}()
 	for _, stream := range []bool{true, false} {
 		go func() {
 			input := textInput()
 			input["stream"] = stream
-			session := "session-1"
+			path, session := "session", "session-1"
 			if stream {
-				session = ""
+				path, session = "sse", ""
 			}
 			w := f.chat(t, session, input)
-			outcomes <- w.Code == 200 && strings.Contains(w.Body.String(), "original-1.0.0")
+			finish(result{
+				path: path, status: w.Code, requestID: w.Header().Get("X-Request-ID"),
+				valid: w.Code == 200 && strings.Contains(w.Body.String(), "original-1.0.0"),
+			})
 		}()
 	}
-	got := map[string]bool{}
 	for len(got) < 4 {
 		select {
 		case label := <-ready:
 			got[label] = true
 		case <-time.After(5 * time.Second):
-			t.Fatalf("expected four suspended paths, got %v", got)
+			// The CI summary keeps assertion sites but omits raw log text.
+			if !got["task"] {
+				t.Error("task sync did not reach the version barrier")
+			}
+			if !got["download"] {
+				t.Error("download did not reach the version barrier")
+			}
+			if !got["sse"] {
+				t.Error("stream did not reach the version barrier")
+			}
+			if !got["session"] {
+				t.Error("session did not reach the version barrier")
+			}
+			return
 		}
 	}
 	f.switchVersion(t, c2, "activate", 1, 200)
 	f.switchVersion(t, v2, "activate", 1, 200)
 	f.switchVersion(t, c2, "rollback", 2, 200)
 	f.switchVersion(t, v2, "rollback", 2, 200)
-	open()
-	for i := 0; i < 4; i++ {
-		select {
-		case ok := <-outcomes:
-			if !ok {
-				t.Error("v1 inflight call changed while suspended")
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("inflight path stuck")
-		}
-	}
-	if requests.Load() != before+4 || submissions.Load() != 2 {
-		t.Fatal("version change triggered an extra dispatch")
-	}
 }
 
 func TestExtensionCompatibilityInventory(t *testing.T) {
