@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func (s *Service) leaseDuration() time.Duration {
@@ -265,15 +266,36 @@ func waitForPollSlots(finished <-chan struct{}, busy int) int {
 // A WHERE time predicate alone can be evaluated before a row-lock wait.
 // Keep the clock check outside the materialized lock acquisition, including
 // on lease renewal. A peer that only locks the row need not change its version.
-func ownedRun(db *gorm.DB, r *taskRun) *gorm.DB {
-	return db.Model(&taskRun{}).Where(`task_id=(
+type runOwner struct {
+	taskID, leaseOwner string
+	epoch, revision    uint64
+}
+
+// Write the fixed SQL in blocks. Let the active dialect bind each value after
+// the preceding SET clause so the placeholder indices also work for renewals.
+func (owner runOwner) Build(b clause.Builder) {
+	b.WriteString(`task_id=(
     WITH held AS MATERIALIZED (
       SELECT task_id,lease_until,deadline FROM task_runs
-      WHERE task_id=? AND lease_owner=? AND lease_epoch=? AND revision=? AND phase<>'terminal'
+      WHERE task_id=`)
+	b.AddVar(b, owner.taskID)
+	b.WriteString(" AND lease_owner=")
+	b.AddVar(b, owner.leaseOwner)
+	b.WriteString(" AND lease_epoch=")
+	b.AddVar(b, owner.epoch)
+	b.WriteString(" AND revision=")
+	b.AddVar(b, owner.revision)
+	b.WriteString(` AND phase<>'terminal'
       FOR UPDATE
     ) SELECT task_id FROM held
       WHERE lease_until>clock_timestamp() AND deadline>clock_timestamp()
-    )`, r.TaskID, r.LeaseOwner, r.LeaseEpoch, r.Revision)
+    )`)
+}
+
+func ownedRun(db *gorm.DB, r *taskRun) *gorm.DB {
+	return db.Model(&taskRun{}).Where(runOwner{
+		taskID: r.TaskID, leaseOwner: r.LeaseOwner, epoch: r.LeaseEpoch, revision: r.Revision,
+	})
 }
 
 func (s *Service) pollLeased(parent context.Context, t *Task, reads *pollReads) {
