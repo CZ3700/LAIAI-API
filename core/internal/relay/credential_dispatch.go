@@ -95,26 +95,47 @@ type directSlot struct {
 	enc               string
 }
 
+// directSlotQuery writes the fixed parts in blocks. AddVar still delegates
+// both parameters to GORM and the active PostgreSQL binder.
+type directSlotQuery struct {
+	channelID, ownerOrgID uint64
+	withGeneration        bool
+}
+
+func (q directSlotQuery) Build(b clause.Builder) {
+	const columns = `SELECT c.status,c.provider,c.base_url,COALESCE(k.id,0),
+            CASE WHEN k.id IS NULL THEN 1 ELSE k.status END,
+            CASE WHEN k.id IS NULL THEN c.credential_enc ELSE k.credential_enc END`
+	const sources = ` channels c LEFT JOIN channel_credentials k ON k.channel_id=c.id
+        WHERE c.id=`
+	// Include disabled entries when testing cardinality. A revoked lease,
+	// another owner's lease or even an inactive child forbids the mirror.
+	const unmanaged = ` AND (k.id IS NULL OR k.id>0)
+          AND NOT EXISTS (SELECT 1 FROM credential_leases WHERE channel_id=c.id)
+          AND NOT EXISTS (SELECT 1 FROM channel_credentials WHERE channel_id=c.id OFFSET 1)`
+	if q.withGeneration {
+		b.WriteString(columns + ",g.revision,g.access_revision FROM route_generation g CROSS JOIN" + sources)
+	} else {
+		b.WriteString(columns + " FROM" + sources)
+	}
+	b.AddVar(b, q.channelID)
+	b.WriteString(" AND c.owner_org_id=")
+	b.AddVar(b, q.ownerOrgID)
+	if q.withGeneration {
+		b.WriteString(unmanaged + " AND g.singleton=1")
+	} else {
+		b.WriteString(unmanaged)
+	}
+}
+
 func readDirectSlot(db *gorm.DB, ch *Channel, generation *routeGeneration) (directSlot, bool, error) {
 	var slot directSlot
 	if db.Dialector.Name() != "postgres" || ch.SelectedConfigID != 0 || ch.inheritedCredential || len(ch.Credentials) > 1 {
 		return slot, false, nil
 	}
-	// Include disabled entries when testing cardinality. A revoked lease,
-	// another owner's lease or even an inactive child forbids the mirror.
-	// Complex authorities keep the complete lease and rotation protocol.
-	const columns = `SELECT c.status,c.provider,c.base_url,COALESCE(k.id,0),
-            CASE WHEN k.id IS NULL THEN 1 ELSE k.status END,
-            CASE WHEN k.id IS NULL THEN c.credential_enc ELSE k.credential_enc END`
-	const sources = ` channels c LEFT JOIN channel_credentials k ON k.channel_id=c.id
-        WHERE c.id=? AND c.owner_org_id=? AND (k.id IS NULL OR k.id>0)
-          AND NOT EXISTS (SELECT 1 FROM credential_leases WHERE channel_id=c.id)
-          AND NOT EXISTS (SELECT 1 FROM channel_credentials WHERE channel_id=c.id OFFSET 1)`
-	query := columns + " FROM" + sources
-	if generation != nil {
-		query = columns + ",g.revision,g.access_revision FROM route_generation g CROSS JOIN" + sources + " AND g.singleton=1"
-	}
-	row := db.Raw(query, ch.ID, ch.OwnerOrgID).Row()
+	row := db.Raw("?", directSlotQuery{
+		channelID: ch.ID, ownerOrgID: ch.OwnerOrgID, withGeneration: generation != nil,
+	}).Row()
 	if row == nil {
 		return slot, false, ErrCredentialUnavailable
 	}
