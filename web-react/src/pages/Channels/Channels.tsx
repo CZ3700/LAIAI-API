@@ -7,7 +7,12 @@ import { TableStickyHorizontalScroll } from '../../components/TableStickyHorizon
 import { PlusOutlined, EditOutlined, DeleteOutlined, ArrowLeftOutlined, ArrowRightOutlined, CloseOutlined, UnorderedListOutlined, AppstoreOutlined, PlayCircleOutlined, SearchOutlined, ApartmentOutlined, CloudServerOutlined, CloudDownloadOutlined, SettingOutlined, ThunderboltOutlined, ReloadOutlined, ClearOutlined, StopOutlined, ExperimentOutlined, VideoCameraOutlined, CalculatorOutlined, CheckSquareOutlined, CheckCircleOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useLocation, useParams, useSearchParams, Navigate } from 'react-router-dom';
+import { isAxiosError, type AxiosRequestConfig } from 'axios';
 import request from '../../utils/request';
+import {
+  type ChannelCircuits, type CircuitMap, type ResetResult,
+  circuitAction, circuitObservation, clearedCount, indexCircuits, openCircuits, resetBody,
+} from './channelCircuits';
 import { localizeFeatureTag } from '../../utils/language';
 import { modelMatchesKeyword } from '../../utils/modelKeywordMatch';
 import useSettingsStore from '../../store/settings';
@@ -373,8 +378,8 @@ const Channels: React.FC = () => {
   const [selectedSubChannelAids, setSelectedSubChannelAids] = useState<any[]>([]);
   const [haRules, setHaRules] = useState<{ id: string; name: string; retries: number }[]>([]);
   const [haDef, setHaDef] = useState('');
-  // 熔断状态 Map: { channelId: { channel_meltdown, sub_channels } }
-  const [meltdownMap, setMeltdownMap] = useState<Record<number, any>>({});
+  const [meltdownMap, setMeltdownMap] = useState<CircuitMap>({});
+  const circuitRead = useRef(0);
   const [meltdownLoading, setMeltdownLoading] = useState<Record<number, boolean>>({});
   const [subMeltLoading, setSubMeltLoading] = useState<Record<string, boolean>>({});
 
@@ -1183,46 +1188,41 @@ const Channels: React.FC = () => {
   };
 
 
-  // 批量加载所有 HA 渠道的熔断状态
-  const fetchAllMeltdownStatus = async (channelList?: Channel[]) => {
-    const list = channelList || channels;
-    const haChannels = list.filter(c => c.provider_type === 'high_availability_group');
-    if (haChannels.length === 0) return;
-    const results: Record<number, any> = {};
-    await Promise.allSettled(
-      haChannels.map(async (ch) => {
-        try {
-          const resp = await request.get(`/channels/${ch.id}/meltdown`) as any;
-          results[ch.id] = resp;
-        } catch { /* ignore */ }
-      })
-    );
-    setMeltdownMap(prev => ({ ...prev, ...results }));
-  };
-
-  // 手动重置单个渠道的熔断
-  const handleResetMeltdown = async (channelId: number) => {
-    setMeltdownLoading(prev => ({ ...prev, [channelId]: true }));
+  // 一次读取包含共享预设的所有目标。迟到的旧读不能覆盖重置后的新版本。
+  const refreshCircuits = async () => {
+    const seq = ++circuitRead.current;
     try {
-      const resp = await request.post(`/channels/${channelId}/meltdown/reset`) as any;
-      message.success(`已重置熔断状态，清除了 ${resp.cleared_count || 0} 条记录`);
-      // 刷新该渠道的熔断状态
-      try {
-        const updated = await request.get(`/channels/${channelId}/meltdown`) as any;
-        setMeltdownMap(prev => ({ ...prev, [channelId]: updated }));
-      } catch { /* ignore */ }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setMeltdownLoading(prev => ({ ...prev, [channelId]: false }));
+      const result = await request.get<unknown, { data: ChannelCircuits[] }>('/channels/meltdowns');
+      if (seq === circuitRead.current) setMeltdownMap(indexCircuits(result.data));
+    } catch {
+      if (seq === circuitRead.current) setMeltdownMap({});
     }
   };
 
-  const refreshChannelMeltdown = async (channelId: number) => {
+  const handleResetMeltdown = async (channelId: number) => {
+    const row = meltdownMap[channelId];
+    const targets = openCircuits(row);
+    if (meltdownLoading[channelId]) return;
+    setMeltdownLoading(prev => ({ ...prev, [channelId]: true }));
+    let cleared = 0;
     try {
-      const updated = await request.get(`/channels/${channelId}/meltdown`) as any;
-      setMeltdownMap(prev => ({ ...prev, [channelId]: updated }));
-    } catch { /* ignore */ }
+      // 未知或没有熔断时只刷新。重置只使用点击时的版本，冲突后不自动重试。
+      if (!row || !targets.length) return;
+      for (const state of targets) {
+        const result = await request.post<unknown, ResetResult>(
+          `/channels/${channelId}/meltdown/reset`, resetBody(row, state),
+          { skipErrorHandler: true } as AxiosRequestConfig,
+        );
+        cleared += clearedCount(result, state.revision);
+      }
+      message.success(`已清除 ${cleared} 条熔断记录`);
+    } catch (error) {
+      const conflict = isAxiosError(error) && error.response?.status === 409;
+      message.warning(`${conflict ? '熔断状态已变更' : '重置未全部确认'}，已确认清除 ${cleared} 条，请核对最新状态`);
+    } finally {
+      await refreshCircuits();
+      setMeltdownLoading(prev => ({ ...prev, [channelId]: false }));
+    }
   };
 
   const handleToggleSubChannelStatus = async (
@@ -1301,22 +1301,11 @@ const Channels: React.FC = () => {
           ? '已在当前渠道分组启用该上游（熔断遵循高可用策略）'
           : '已在当前渠道分组关闭该上游（不参与上游调用）',
       );
-      await refreshChannelMeltdown(channelId);
+      if (!updatedChannel?.id) await refreshCircuits();
     } catch (e) {
       console.error(e);
     } finally {
       setSubMeltLoading((prev) => ({ ...prev, [loadKey]: false }));
-    }
-  };
-
-  // 手动清零渠道已用额度（总/日/月）
-  const handleResetQuota = async (channelId: number) => {
-    try {
-      await request.post(`/channels/${channelId}/quota/reset`);
-      message.success('已清零渠道已用额度');
-      fetchChannels();
-    } catch (e) {
-      console.error(e);
     }
   };
 
@@ -1333,11 +1322,13 @@ const Channels: React.FC = () => {
     fetchHaRules();
   }, []);
 
-  // 渠道列表加载后自动获取 HA 渠道熔断状态
   useEffect(() => {
-    if (channels.length > 0) {
-      fetchAllMeltdownStatus(channels);
+    if (channels.some(c => c.provider_type === 'high_availability_group')) {
+      void refreshCircuits();
+    } else {
+      setMeltdownMap({});
     }
+    return () => { circuitRead.current++; };
   }, [channels]);
 
   // 编辑高可用组时，熔断倒计时每秒递减
@@ -1347,18 +1338,18 @@ const Channels: React.FC = () => {
     const timer = setInterval(() => {
       setMeltdownMap(prev => {
         const cur = prev[channelId];
-        const subs = cur?.sub_channels;
-        if (!subs?.some((s: any) => s.is_melted && (s.remaining_seconds || 0) > 0)) return prev;
+        if (!cur) return prev;
+        const subs = cur.sub_channels;
+        if (!subs.some(s => s.is_melted && s.remaining_seconds > 0)) return prev;
         return {
           ...prev,
           [channelId]: {
             ...cur,
-            sub_channels: subs.map((s: any) => {
+            sub_channels: subs.map(s => {
               if (!s.is_melted || (s.remaining_seconds || 0) <= 0) return s;
               const remaining = Math.max(0, (s.remaining_seconds || 0) - 1);
-              return remaining <= 0 && !s.is_demoted
-                ? { ...s, is_melted: false, remaining_seconds: 0 }
-                : { ...s, remaining_seconds: remaining };
+              // 冷却结束后仍须由网关探测，不能按本机倒计时判定恢复。
+              return { ...s, remaining_seconds: remaining, probing: remaining > 0 && s.probing };
             }),
           },
         };
@@ -1461,7 +1452,7 @@ const Channels: React.FC = () => {
     setEditingChannel(record);
     const isHaRecord = record.provider_type === 'high_availability_group';
     if (isHaRecord) {
-      void refreshChannelMeltdown(record.id);
+      void refreshCircuits();
     }
     let mapping: Record<string, string> = {};
     if (!isHaRecord) {
@@ -2509,8 +2500,7 @@ const Channels: React.FC = () => {
           const subIds: any[] = Array.isArray(parsed.sub_channels) ? parsed.sub_channels : [];
           const subCount = subIds.length;
           const meltdown = meltdownMap[record.id];
-          const meltedSubs = (meltdown?.sub_channels || []).filter((s: any) => s.is_melted);
-          const totalSubs = (meltdown?.sub_channels || []).length || subCount;
+          const open = openCircuits(meltdown);
           return (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
@@ -2530,9 +2520,9 @@ const Channels: React.FC = () => {
                           const disabled = p && (p.status ?? 1) !== 1;
                           const eff = p ? getEffectiveUpstreamSchedule(p, parsed) : null;
                           const isGroupEnabled = eff ? eff.isGroupEnabled : parsed?.upstream_overrides?.[String(id)]?.status !== 0;
-                          const subMelt = (meltdown?.sub_channels || []).find((s: any) => Number(s.config_id) === Number(id));
-                          const isSubMelted = isGroupEnabled && Boolean(subMelt?.is_melted);
-                          const isSubDemoted = isSubMelted && Boolean(subMelt?.is_demoted);
+                          const subMelt = meltdown?.sub_channels.find(s => s.config_id === Number(id));
+                          const isSubMelted = isGroupEnabled && Boolean(subMelt?.is_melted || subMelt?.is_demoted);
+                          const isSubDemoted = isSubMelted && !subMelt?.is_melted;
                           const subRemaining = subMelt?.remaining_seconds || 0;
                           const loadKey = `${record.id}-${id}`;
                           return (
@@ -2580,16 +2570,11 @@ const Channels: React.FC = () => {
                                     本组已关
                                   </Tag>
                                 )}
+                                {!subMelt && isGroupEnabled && <Tag>熔断状态未知</Tag>}
                                 {isSubMelted && (
-                                  <Tooltip
-                                    title={
-                                      isSubDemoted
-                                        ? '连续软故障已自动降级（排在正常渠道之后兜底；冷却到期后单飞探测连续 2 次成功自动恢复正常优先级）'
-                                        : '鉴权/余额硬熔断或手动熔断隔离中'
-                                    }
-                                  >
+                                  <Tooltip title={circuitObservation(meltdown)}>
                                     <Tag color={isSubDemoted ? 'warning' : 'error'} style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '14px', height: 16, borderRadius: 2, flexShrink: 0 }}>
-                                      {isSubDemoted ? (subRemaining > 0 ? `降级 ${subRemaining}s` : '降级待探') : `熔断 ${subRemaining}s`}
+                                      {isSubDemoted ? '降级' : subMelt?.probing ? '探测中' : subRemaining > 0 ? `熔断 ${subRemaining}s` : '熔断待探'}
                                     </Tag>
                                   </Tooltip>
                                 )}
@@ -2653,25 +2638,8 @@ const Channels: React.FC = () => {
                     <Tag style={{ ...tagStyle, fontWeight: 600, cursor: 'pointer' }}>HA {subCount}</Tag>
                   </span>
                 </Popover>
-                {meltedSubs.length > 0 && (() => {
-                  const allDemoted = meltedSubs.every((s: any) => s.is_demoted);
-                  return (
-                    <Tag
-                      color={allDemoted ? 'warning' : 'error'}
-                      style={{
-                        margin: 0,
-                        padding: '0 5px',
-                        fontSize: 10,
-                        height: 18,
-                        lineHeight: '16px',
-                        borderRadius: 4,
-                        fontWeight: 500,
-                      }}
-                    >
-                      {allDemoted ? '降级' : '熔断'} {meltedSubs.length}/{totalSubs}
-                    </Tag>
-                  );
-                })()}
+                <Tag style={tagStyle}>{circuitObservation(meltdown)}</Tag>
+                {open.length > 0 && <Tag color="error" style={{ margin: 0 }}>熔断 {open.length}</Tag>}
               </div>
             </div>
           );
@@ -2837,7 +2805,7 @@ const Channels: React.FC = () => {
             />
           </Tooltip>
           {record.provider_type === 'high_availability_group' && (
-            <Tooltip title="重置熔断">
+            <Tooltip title={circuitAction(meltdownMap[record.id])}>
               <Button
                 type="text"
                 size="small"
@@ -2866,10 +2834,8 @@ const Channels: React.FC = () => {
               onClick={() => setSimulatingChannel(record)}
             />
           </Tooltip>
-          <Tooltip title="清零额度">
-            <Popconfirm title="确定清零该渠道的总/日/周/月已用额度吗？" onConfirm={() => handleResetQuota(record.id)}>
-              <Button type="text" size="small" className="channel-table-action-btn" icon={<ClearOutlined />} />
-            </Popconfirm>
+          <Tooltip title="暂不支持清零额度">
+            <Button disabled aria-label="暂不支持清零额度" type="text" size="small" className="channel-table-action-btn" icon={<ClearOutlined />} />
           </Tooltip>
           <Tooltip title="编辑">
             <Button type="text" size="small" className="channel-table-action-btn" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
@@ -3573,12 +3539,8 @@ const Channels: React.FC = () => {
                     {/* 熔断状态可视化（仅 HA 渠道且有熔断时显示） */}
                     {record.provider_type === 'high_availability_group' && (() => {
                       const meltdown = meltdownMap[record.id];
-                      if (!meltdown) return null;
-                      const meltedSubs = (meltdown.sub_channels || []).filter((s: any) => s.is_melted);
-                      const channelMelted = meltdown.channel_meltdown?.is_melted;
-                      const totalMelted = meltedSubs.length + (channelMelted ? 1 : 0);
-                      if (totalMelted === 0) return null;
-                      const totalSubs = (meltdown.sub_channels || []).length;
+                      const open = openCircuits(meltdown);
+                      if (!open.length) return <Text type="secondary">{circuitObservation(meltdown)}</Text>;
                       return (
                         <div style={{
                           background: isLight ? 'rgba(255, 77, 79, 0.04)' : 'rgba(255, 77, 79, 0.08)',
@@ -3592,12 +3554,12 @@ const Channels: React.FC = () => {
                               <div className="meltdown-pulse-dot" style={{ width: 7, height: 7, borderRadius: '50%', backgroundColor: '#ff4d4f', flexShrink: 0 }} />
                               <Text style={{ fontSize: 12, color: '#ff4d4f', fontWeight: 500 }}>
                                 <ThunderboltOutlined style={{ marginRight: 3 }} />
-                                熔断中 {meltedSubs.length}/{totalSubs} 个子渠道
+                                熔断 {open.length} · {circuitObservation(meltdown)}
                               </Text>
                             </div>
                             <Popconfirm
                               title="确定要重置所有熔断状态吗？"
-                              description="重置后所有子渠道将立即恢复可用"
+                              description="只清除当前熔断记录，共享预设会同步生效"
                               onConfirm={() => handleResetMeltdown(record.id)}
                               okText="重置"
                               cancelText="取消"
@@ -3614,13 +3576,13 @@ const Channels: React.FC = () => {
                               </Button>
                             </Popconfirm>
                           </div>
-                          {meltedSubs.map((sub: any) => (
+                          {open.map(sub => (
                             <div key={sub.config_id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12, padding: '2px 0' }}>
                               <Text style={{ fontSize: 12, color: isLight ? 'rgba(0,0,0,0.65)' : 'rgba(255,255,255,0.65)' }} ellipsis>
-                                {sub.name}
+                                {sub === meltdown?.channel_meltdown ? '主渠道' : presets.find(p => p.id === sub.config_id)?.name || `预设 #${sub.config_id}`}
                               </Text>
                               <Tag style={{ borderRadius: 4, margin: 0, padding: '0 4px', fontSize: 10, lineHeight: '16px', background: isLight ? '#f4f4f5' : '#27272a', color: isLight ? '#18181b' : '#f4f4f5', border: `1px solid ${isLight ? '#e4e4e7' : '#3f3f46'}` }}>
-                                剩余 {sub.remaining_seconds}s
+                                {sub.probing ? '探测中' : sub.remaining_seconds > 0 ? `剩余 ${sub.remaining_seconds}s` : '熔断待探'}
                               </Tag>
                             </div>
                           ))}
@@ -3640,7 +3602,7 @@ const Channels: React.FC = () => {
                         />
                       </Tooltip>
                       {record.provider_type === 'high_availability_group' && (
-                        <Tooltip title="重置熔断">
+                        <Tooltip title={circuitAction(meltdownMap[record.id])}>
                           <Button
                             type="text"
                             size="small"
@@ -3656,10 +3618,8 @@ const Channels: React.FC = () => {
                       <Tooltip title={t('channels.simulate_billing_short', '计费模拟')}>
                         <Button type="text" size="small" icon={<CalculatorOutlined />} onClick={() => setSimulatingChannel(record)} />
                       </Tooltip>
-                      <Tooltip title="清零额度">
-                        <Popconfirm title="确定清零该渠道的总/日/周/月已用额度吗？" onConfirm={() => handleResetQuota(record.id)}>
-                          <Button type="text" size="small" icon={<ClearOutlined />} />
-                        </Popconfirm>
+                      <Tooltip title="暂不支持清零额度">
+                        <Button disabled aria-label="暂不支持清零额度" type="text" size="small" icon={<ClearOutlined />} />
                       </Tooltip>
                       <Tooltip title="编辑">
                         <Button type="text" size="small" icon={<EditOutlined />} onClick={() => handleEdit(record)} />
@@ -3720,10 +3680,9 @@ const Channels: React.FC = () => {
                 const moreLevels = levelIds.length - visibleLevels.length;
 
                 const isHa = record.provider_type === 'high_availability_group';
-                const hasMeltdown = isHa && meltdownMap[record.id] && (
-                  (meltdownMap[record.id].sub_channels || []).some((s: any) => s.is_melted)
-                  || meltdownMap[record.id].channel_meltdown?.is_melted
-                );
+                const meltdown = isHa ? meltdownMap[record.id] : undefined;
+                const open = openCircuits(meltdown);
+                const hasMeltdown = open.length > 0;
                 const categoryName = resolveCategoryName(record.category_id);
 
                 let upstreamTag: React.ReactNode = (
@@ -3944,42 +3903,37 @@ const Channels: React.FC = () => {
                         )}
                       </div>
 
-                      {/* 熔断条（仅有熔断时） */}
-                      {hasMeltdown && (() => {
-                        const meltdown = meltdownMap[record.id];
-                        const meltedSubs = (meltdown.sub_channels || []).filter((s: any) => s.is_melted);
-                        const totalSubs = (meltdown.sub_channels || []).length;
-                        return (
-                          <div
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              gap: 6,
-                              background: isLight ? 'rgba(255,77,79,0.05)' : 'rgba(255,77,79,0.1)',
-                              borderRadius: 6,
-                              padding: '4px 8px',
-                            }}
-                          >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
-                              <div className="meltdown-pulse-dot" style={{ width: 6, height: 6, borderRadius: '50%', backgroundColor: '#ff4d4f', flexShrink: 0 }} />
-                              <Text style={{ fontSize: 11, color: '#ff4d4f', fontWeight: 500 }} ellipsis>
-                                熔断 {meltedSubs.length}/{totalSubs}
-                              </Text>
-                            </div>
-                            <Popconfirm
-                              title="确定重置所有熔断？"
-                              onConfirm={() => handleResetMeltdown(record.id)}
-                              okText="重置"
-                              cancelText="取消"
-                            >
-                              <Button type="link" size="small" danger loading={meltdownLoading[record.id]} style={{ padding: 0, height: 18, fontSize: 11 }}>
-                                重置
-                              </Button>
-                            </Popconfirm>
+                      {isHa && <Text type="secondary" style={{ fontSize: 11 }}>{circuitObservation(meltdown)}</Text>}
+                      {hasMeltdown && (
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 6,
+                            background: isLight ? 'rgba(255,77,79,0.05)' : 'rgba(255,77,79,0.1)',
+                            borderRadius: 6,
+                            padding: '4px 8px',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                            <div className="meltdown-pulse-dot" style={{ width: 6, height: 6, borderRadius: '50%', backgroundColor: '#ff4d4f', flexShrink: 0 }} />
+                            <Text style={{ fontSize: 11, color: '#ff4d4f', fontWeight: 500 }} ellipsis>
+                              熔断 {open.length}
+                            </Text>
                           </div>
-                        );
-                      })()}
+                          <Popconfirm
+                            title="确认重置已熔断目标（含共享预设）？"
+                            onConfirm={() => handleResetMeltdown(record.id)}
+                            okText="重置"
+                            cancelText="取消"
+                          >
+                            <Button type="link" size="small" danger loading={meltdownLoading[record.id]} style={{ padding: 0, height: 18, fontSize: 11 }}>
+                              重置
+                            </Button>
+                          </Popconfirm>
+                        </div>
+                      )}
 
                       {/* 额度环图（仅已配置） */}
                       <div style={{ marginTop: 'auto' }}>
@@ -4018,7 +3972,7 @@ const Channels: React.FC = () => {
                         </Text>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
                           {isHa && (
-                            <Tooltip title="重置熔断">
+                            <Tooltip title={circuitAction(meltdownMap[record.id])}>
                               <Button
                                 className="channel-dash-action-btn"
                                 type="text"
@@ -4047,19 +4001,14 @@ const Channels: React.FC = () => {
                               onClick={() => setSimulatingChannel(record)}
                             />
                           </Tooltip>
-                          <Popconfirm
-                            title="确定清零该渠道的总/日/周/月已用额度吗？"
-                            onConfirm={() => handleResetQuota(record.id)}
-                          >
-                            <Tooltip title="清零额度">
-                              <Button
-                                className="channel-dash-action-btn"
-                                type="text"
-                                size="small"
-                                icon={<ClearOutlined style={{ fontSize: 12 }} />}
-                              />
-                            </Tooltip>
-                          </Popconfirm>
+                          <Tooltip title="暂不支持清零额度">
+                            <Button disabled aria-label="暂不支持清零额度"
+                              className="channel-dash-action-btn"
+                              type="text"
+                              size="small"
+                              icon={<ClearOutlined style={{ fontSize: 12 }} />}
+                            />
+                          </Tooltip>
                           <Tooltip title="编辑">
                             <Button
                               className="channel-dash-action-btn"
@@ -4340,11 +4289,10 @@ const Channels: React.FC = () => {
                                       .map((p) => {
                                         const eff = getEffectiveUpstreamSchedule(p, configObj);
                                         const isGroupEnabled = eff.isGroupEnabled;
-                                        const meltInfo = editingChannel
-                                          ? (meltdownMap[editingChannel.id]?.sub_channels || []).find((s: any) => Number(s.config_id) === p.id)
-                                          : undefined;
-                                        const isMelted = isGroupEnabled && !!meltInfo?.is_melted;
-                                        const isDemoted = isMelted && !!meltInfo?.is_demoted;
+                                        const observed = editingChannel ? meltdownMap[editingChannel.id] : undefined;
+                                        const meltInfo = observed?.sub_channels.find(s => s.config_id === p.id);
+                                        const isMelted = isGroupEnabled && !!(meltInfo?.is_melted || meltInfo?.is_demoted);
+                                        const isDemoted = isMelted && !meltInfo?.is_melted;
                                         const remain = Number(meltInfo?.remaining_seconds || 0);
                                         const loadKey = editingChannel ? `${editingChannel.id}-${p.id}` : '';
                                         return (
@@ -4383,9 +4331,10 @@ const Channels: React.FC = () => {
                                             {!isGroupEnabled && (
                                               <Tag color="warning" style={{ margin: '0 0 0 6px', fontSize: 10, lineHeight: '14px', height: 16, padding: '0 4px', borderRadius: 2, flexShrink: 0 }}>本组已关</Tag>
                                             )}
+                                            {editingChannel && !meltInfo && isGroupEnabled && <Tag>熔断状态未知</Tag>}
                                             {isMelted && (
-                                              <Tag color={isDemoted ? 'warning' : 'error'} style={{ margin: '0 0 0 6px', fontSize: 10, lineHeight: '14px', height: 16, padding: '0 4px', borderRadius: 2, flexShrink: 0 }}>
-                                                {isDemoted ? (remain > 0 ? `降级 ${formatMeltdownRemain(remain)}` : '降级待探') : `熔断 ${formatMeltdownRemain(remain)}`}
+                                              <Tag title={circuitObservation(observed)} color={isDemoted ? 'warning' : 'error'} style={{ margin: '0 0 0 6px', fontSize: 10, lineHeight: '14px', height: 16, padding: '0 4px', borderRadius: 2, flexShrink: 0 }}>
+                                                {isDemoted ? '降级' : meltInfo?.probing ? '探测中' : remain > 0 ? `熔断 ${formatMeltdownRemain(remain)}` : '熔断待探'}
                                               </Tag>
                                             )}
                                           </div>
