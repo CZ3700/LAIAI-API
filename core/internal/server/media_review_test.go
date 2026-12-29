@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -259,17 +260,41 @@ func TestSpecR10SharedRates(t *testing.T) {
 	for _, app := range []*gin999{r.app, r.other} {
 		app.srv.relay.ConfigureRates(admission.RatePolicy{ProviderRPM: map[string]int{"volcengine": 2}}, red)
 	}
+	beginRateMinute(t)
 	w1, _ := createMedia(r, "rate1", mediaBody)
 	w2, _ := mediaReq(r.other, "POST", mediaPath, r.key, mediaBody, map[string]string{"Idempotency-Key": "rate2"})
 	w3, _ := createMedia(r, "rate3", mediaBody)
-	if w1.Code != 202 || w2.Code != 202 || w3.Code != 429 || ark.submits.Load() != 2 {
-		t.Errorf("first=%d second=%d third=%d upstream=%d", w1.Code, w2.Code, w3.Code, ark.submits.Load())
+	before := ark.submits.Load()
+	if w1.Code != 202 || w2.Code != 202 || w3.Code != 429 || before != 2 {
+		t.Errorf("first=%d second=%d third=%d upstream=%d", w1.Code, w2.Code, w3.Code, before)
 	}
-	_ = red.Close()
+	// The private fixture may also contain model counters and operation
+	// receipts. Count only this provider, including any adjacent minutes.
+	scope := sha256.Sum256([]byte("provider:volcengine"))
+	keys, err := red.Keys(t.Context(), fmt.Sprintf("laiai:{rate}:v2:%x:*", scope[:16])).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var used int
+	for _, key := range keys {
+		n, err := red.Get(t.Context(), key).Int()
+		if err != nil {
+			t.Fatal(err)
+		}
+		used += n
+	}
+	if len(keys) != 1 || used != 2 {
+		t.Errorf("provider minutes=%d used=%d", len(keys), used)
+	}
+	if err := red.Close(); err != nil {
+		t.Fatal(err)
+	}
 	w4, _ := createMedia(r, "rate4", mediaBody)
-	if w4.Code != 503 || ark.submits.Load() != 2 {
-		t.Errorf("strict Redis offline got %d, creates=%d", w4.Code, ark.submits.Load())
+	after := ark.submits.Load()
+	if w4.Code != 503 || after != 2 || after != before {
+		t.Errorf("strict Redis offline got %d, before=%d after=%d", w4.Code, before, after)
 	}
+	t.Logf("PROVIDER_SAMPLE statuses=%d,%d,%d,%d minutes=%d used=%d before=%d after=%d", w1.Code, w2.Code, w3.Code, w4.Code, len(keys), used, before, after)
 }
 
 func TestSpecNativeAmbiguousSubmission(t *testing.T) {

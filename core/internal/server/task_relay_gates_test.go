@@ -39,6 +39,7 @@ func TestMediaDispatchGates(t *testing.T) {
 			app.srv.relay.ConfigureCapacity(admission.Policy{Shared: true, Total: 2, Media: 1, Org: 1}, cli)
 			app.srv.relay.ConfigureRates(admission.RatePolicy{ProviderRPM: map[string]int{provider: 1}}, cli)
 		}
+		beginRateMinute(t)
 		first, _ := createMedia(rig, "shared-a", mediaBody)
 		if first.Code < 200 || first.Code >= 300 {
 			t.Errorf("first %d %.180s", first.Code, first.Body.String())
@@ -75,6 +76,7 @@ func TestArtifactDispatchGate(t *testing.T) {
 	for _, app := range []*gin999{r.app, r.other} {
 		app.srv.relay.ConfigureRates(admission.RatePolicy{ProviderRPM: map[string]int{"vidu": 1}}, cli)
 	}
+	beginRateMinute(t)
 	a, _ := mediaReq(r.app, "GET", path, r.key, "", nil)
 	b, _ := mediaReq(r.other, "GET", path, r.key, "", nil)
 	if a.Code != 200 || b.Code != 429 || downloads.Load() != 1 {
