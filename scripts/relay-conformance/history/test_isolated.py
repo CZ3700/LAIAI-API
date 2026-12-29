@@ -51,6 +51,17 @@ class IsolatedServerHistory(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.review()
 
+    def test_enumeration_preserves_the_overlay_without_vcs_stamping(self):
+        options = ["-tags=sonic", "-p=1", "-overlay=fixture.json"]
+        packages = self.other + "\n" + self.pkg + "\n"
+        with patch.object(h.subprocess, "check_output", return_value=packages) as run:
+            self.assertEqual(h.list_packages("/copy", {}, options), [self.other, self.pkg])
+        run.assert_called_once_with(
+            ["go", "list", "-buildvcs=false", *options, "./core/...", "./relay/..."],
+            env={}, cwd="/copy", text=True,
+        )
+        self.assertNotIn("-buildvcs=false", options)
+
     def test_default_archive_and_control_modes_do_not_opt_in(self):
         for key in ("original", "main-d1d265d2"):
             argv = ["history", "--base", ".", "--out", ".", "--snapshot", key, "--isolate-server"]

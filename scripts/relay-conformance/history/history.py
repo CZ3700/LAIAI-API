@@ -209,13 +209,20 @@ def capture(cmd, cwd, env, log):
     return dict(code=proc.returncode, count=count)
 
 
+def list_packages(tree, env, common):
+    # A read-only copy may be owned by the build user. Source provenance is
+    # checked separately before and after execution. Only enumerate names here.
+    return subprocess.check_output(
+        ["go", "list", "-buildvcs=false", *common, "./core/...", "./relay/..."],
+        env=env, cwd=tree, text=True,
+    ).splitlines()
+
+
 def isolated_server(folder, tree, env, wrapper, options, tests, log):
     # An abrupt failure in this historical fixture can terminate the package.
     # Apply the same process boundaries to both sources before observing either.
     common = ["-tags=sonic", "-p=1", *options]
-    packages = subprocess.check_output(
-        ["go", "list", *common, "./core/...", "./relay/..."], env=env, cwd=tree, text=True
-    ).splitlines()
+    packages = list_packages(tree, env, common)
     require(packages.count(SERVER) == 1, "unexpected server package")
     packages.remove(SERVER)
     target = folder / "server.test"
