@@ -6,6 +6,20 @@ import (
 	"strings"
 )
 
+// A direct OpenAI upload reads nested message and tool values without mutating
+// them. Keep top-level changes (including prompt cache scoping) local to this
+// attempt. Overrides, SDKs and protocol conversions still get independent trees.
+func (e *protocolEnvelope) attemptBase(req map[string]any, ch *Channel, direct bool) map[string]any {
+	if direct && e.operation == ModeChat && e.vendor == nil && ch.ParamOverride == "" &&
+		(ch.compiled == nil || len(ch.compiled.paramOverride) == 0) &&
+		e.decisions[endpointOf(ch)].level != levelConverted {
+		if _, openai := adapterForChannel(ch).(openaiAdapter); openai {
+			return maps.Clone(req)
+		}
+	}
+	return cloneProtocolValue(req).(map[string]any)
+}
+
 // Only scalar sampling defaults may change on a Responses attempt. A channel
 // override is never a source of consent to add a tool, object, or storage.
 // Chat retains its legacy vendor parameters and internal converter metadata.

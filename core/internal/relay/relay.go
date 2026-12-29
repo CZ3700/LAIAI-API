@@ -969,6 +969,7 @@ func (p *chatPayload) release() {
 	p.raw = nil
 	p.req = nil
 	if p.protocol != nil {
+		p.protocol.chatInput = nil
 		p.protocol.blocks = nil
 		p.protocol.demand.body = nil
 		if p.protocol.vendor != nil {
@@ -1650,13 +1651,17 @@ func (r *Relay) serveChatModel(c *gin.Context, key *identity.APIKey, inv *invoca
 				break
 			}
 		}
-		payload.protocol.targetProfile = payload.protocol.decisions[endpointOf(ch)].profile
-		payload.protocol.target = newResponseBinding(payload.protocol, ch, payload.protocol.targetProfile, credID, credEnc)
+		// Ordinary Chat has no Responses or vendor continuation to bind.
+		if e := payload.protocol; e.operation != ModeChat || e.vendor != nil {
+			e.targetProfile = e.decisions[endpointOf(ch)].profile
+			e.target = newResponseBinding(e, ch, e.targetProfile, credID, credEnc)
+		}
 		// 模型映射（0009）：channel_models/model_mapping > model_rule_bindings.model_alias > 原名；
 		// 每次 attempt 按当前渠道覆盖写，计费/记录/对外响应仍用对外名（inv.Model / price 已定）。
 		upModel := r.ResolveUpstreamModel(ch, model)
 		selectedUpstream = upModel
-		attemptBase := cloneProtocolValue(req).(map[string]any)
+		direct := modelRawClean && upModel == model && extension == nil && attemptFwd == nil
+		attemptBase := payload.protocol.attemptBase(req, ch, direct)
 		attemptBase["model"] = upModel
 		attemptReq, attemptMutated := payload.protocol.prepareAttempt(attemptBase, ch, upModel, suffixBudget)
 		effectiveStream, _ := attemptReq["stream"].(bool)
