@@ -167,6 +167,42 @@ func cosSignRequest(cfg *COSConfig, method, host, uriPath string, queryPairs, ex
 	)
 }
 
+// PresignPutURL generates a Tencent COS query-string presigned PUT URL.
+func (c *COSConfig) PresignPutURL(objectKey, contentType string, expires time.Duration, now time.Time) (PresignedPut, error) {
+	if c == nil {
+		return PresignedPut{}, fmt.Errorf("cos config is nil")
+	}
+	key := strings.TrimLeft(strings.TrimSpace(objectKey), "/")
+	if key == "" {
+		return PresignedPut{}, fmt.Errorf("cos object key is empty")
+	}
+	if expires <= 0 {
+		expires = 15 * time.Minute
+	}
+	expSec := int(min(max(int64(expires/time.Second), 60), 3600))
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	startUnix := now.Unix()
+	signTime := fmt.Sprintf("%d;%d", startUnix, startUnix+int64(expSec))
+	scheme, host := c.requestSchemeHost()
+	uriPath := cosObjectPath(key)
+	sig := cosSignRequest(c, http.MethodPut, host, uriPath, nil, nil, signTime)
+	headers := map[string]string{}
+	if ct := strings.TrimSpace(contentType); ct != "" {
+		headers["Content-Type"] = ct
+	}
+	return PresignedPut{
+		UploadURL: scheme + "://" + host + uriPath + "?" + sig,
+		FileURL:   c.FileURL(key),
+		ObjectKey: key,
+		Headers:   headers,
+		ExpiresIn: expSec,
+	}, nil
+}
+
 func cosSignedRequest(
 	ctx context.Context,
 	client *http.Client,

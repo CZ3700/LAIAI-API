@@ -790,9 +790,9 @@ func (s *Server) applyV1LogFiltersBase(c *gin.Context, isAdmin bool, orgID uint6
 		case "ha":
 			q = q.Where("api_key_id IN (SELECT id FROM api_keys WHERE high_availability = 1)")
 		case "normal":
-			q = q.Where("(api_key_id = 0 OR api_key_id IN (SELECT id FROM api_keys WHERE COALESCE(high_availability, 0) = 0 AND name <> ?))", "创作中心2026")
+			q = q.Where("(api_key_id = 0 OR api_key_id IN (SELECT id FROM api_keys WHERE COALESCE(high_availability, 0) = 0 AND COALESCE(only_playground_2026, 0) = 0 AND name <> ?))", "创作中心2026")
 		case "pg":
-			q = q.Where("api_key_id IN (SELECT id FROM api_keys WHERE name = ?)", "创作中心2026")
+			q = q.Where("api_key_id IN (SELECT id FROM api_keys WHERE only_playground_2026 = 1 OR name = ?)", "创作中心2026")
 		}
 	}
 	switch at := mapTkeActionToModality(c.Query("action_type")); at {
@@ -890,7 +890,7 @@ func (s *Server) formatInvocationRowsForV1(c *gin.Context, rows []invocation.Inv
 		}
 		if len(keyIDs) > 0 {
 			var ks []identity.APIKey
-			_ = rdb.Select("id, name, prefix, kid, group_name, high_availability").Where("id IN ?", keyIDs).Find(&ks).Error
+			_ = rdb.Select("id, name, prefix, kid, group_name, high_availability, only_playground_2026").Where("id IN ?", keyIDs).Find(&ks).Error
 			for _, k := range ks {
 				keyMap[k.ID] = k
 			}
@@ -919,7 +919,7 @@ func (s *Server) formatInvocationRowsForV1(c *gin.Context, rows []invocation.Inv
 			streamInt = 1
 		}
 		tokenPG := 0
-		if k.Name == "创作中心2026" {
+		if k.OnlyPlayground2026 == 1 || k.Name == "创作中心2026" {
 			tokenPG = 1
 		}
 		tokenName := k.Name

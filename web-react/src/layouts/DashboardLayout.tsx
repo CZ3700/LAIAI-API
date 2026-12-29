@@ -32,6 +32,7 @@ import {
   DashboardOutlined,
   DatabaseOutlined,
   DollarOutlined,
+  ExperimentOutlined,
   FileTextOutlined,
   FundOutlined,
   GiftOutlined,
@@ -208,6 +209,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
   const userMenuItems: MenuProps['items'] = useMemo(
     () => [
       { key: '/dashboard', icon: <DashboardOutlined />, label: t('menu.dashboard', '概览') },
+      { key: '/playground-2026/home', icon: <ExperimentOutlined />, label: t('menu.playground_2026', '创作中心') },
       { key: '/apikeys', icon: <KeyOutlined />, label: t('menu.apikeys', 'API 令牌') },
       {
         key: 'grp-user-logs',
@@ -315,6 +317,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
         label: t('menu.site_settings', '站点设置'),
         children: [
           { key: `${adminBase}/settings`, icon: <SettingOutlined />, label: t('menu.system_settings', '基础与安全设置') },
+          { key: `${adminBase}/playground-config`, icon: <ExperimentOutlined />, label: t('menu.playground_config', '创作中心配置') },
           { key: `${adminBase}/payment-settings`, icon: <PayCircleOutlined />, label: t('menu.payment_settings', '收款支付设置') },
           { key: `${adminBase}/message-notification`, icon: <MailOutlined />, label: t('menu.message_notification', '消息通知配置') },
           { key: `${adminBase}/oauth-settings`, icon: <SafetyCertificateOutlined />, label: t('menu.oauth_settings', '第三方登录(OAuth)') },
@@ -356,6 +359,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
       if (p.includes('/finance/orders')) return `${adminBase}/finance/orders`;
       if (p.includes('/finance/analysis')) return `${adminBase}/finance/analysis`;
       if (p.includes('/docs')) return `${adminBase}/docs-manager`;
+      if (p.includes('/playground-config')) return `${adminBase}/playground-config`;
       if (p === `${adminBase}/settings`) {
         const tab = new URLSearchParams(location.search).get('tab');
         if (tab === 'database' || tab === 'storage' || tab === 'cleanup') {
@@ -390,6 +394,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
     if (selectedKey.includes('/finance/')) return 'sub-finance';
     if (
       selectedKey.includes('/settings') ||
+      selectedKey.includes('/playground-config') ||
       selectedKey.includes('/payment-settings') ||
       selectedKey.includes('/message-notification') ||
       selectedKey.includes('/oauth-settings') ||

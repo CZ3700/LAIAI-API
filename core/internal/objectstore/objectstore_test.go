@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type rewriteHostTransport struct {
@@ -216,5 +217,62 @@ func TestCOSAndTOSXMLListBucketsAndRoundTrip(t *testing.T) {
 	}
 	if _, err := store.TestConnection(context.Background()); err != nil {
 		t.Fatalf("COS TestConnection: %v", err)
+	}
+}
+
+func TestPresignPutURLTOSAndCOS(t *testing.T) {
+	tosStore, ok := FromSettings(StorageSettings{
+		DefaultProvider: "tos",
+		TOSAccessKey:    "ak-presign",
+		TOSSecretKey:    "sk-presign",
+		TOSEndpoint:     "https://tos-cn-beijing.volces.com",
+		TOSRegion:       "cn-beijing",
+		TOSBucket:       "pg-bucket",
+		TOSPathPrefix:   "assets",
+		TOSCustomDomain: "https://cdn.example.com",
+	})
+	if !ok {
+		t.Fatal("expected valid TOS store")
+	}
+	key := tosStore.UserKey("100001", UserFolderPlayground, "uploads/clip 1.mp4")
+	tosPut, err := tosStore.PresignPutURL(key, "video/mp4", 10*time.Minute)
+	if err != nil {
+		t.Fatalf("TOS PresignPutURL: %v", err)
+	}
+	if !strings.Contains(tosPut.UploadURL, "X-Tos-Algorithm=TOS4-HMAC-SHA256") ||
+		!strings.Contains(tosPut.UploadURL, "X-Tos-Signature=") ||
+		!strings.Contains(tosPut.UploadURL, "X-Tos-Expires=600") {
+		t.Fatalf("unexpected TOS presign url: %s", tosPut.UploadURL)
+	}
+	if tosPut.Headers["Content-Type"] != "video/mp4" || tosPut.ExpiresIn != 600 {
+		t.Fatalf("unexpected TOS presign meta: %+v", tosPut)
+	}
+	if !strings.HasPrefix(tosPut.FileURL, "https://cdn.example.com/assets/users/100001/playground/") {
+		t.Fatalf("unexpected TOS FileURL: %s", tosPut.FileURL)
+	}
+
+	cosStore, ok := FromSettings(StorageSettings{
+		DefaultProvider: "cos",
+		COSSecretID:     "sid-presign",
+		COSSecretKey:    "skey-presign",
+		COSEndpoint:     "https://cos.ap-guangzhou.myqcloud.com",
+		COSRegion:       "ap-guangzhou",
+		COSBucket:       "pg-1250000000",
+	})
+	if !ok {
+		t.Fatal("expected valid COS store")
+	}
+	cosKey := cosStore.UserKey("100001", UserFolderPlayground, "uploads/pic.png")
+	cosPut, err := cosStore.PresignPutURL(cosKey, "image/png", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("COS PresignPutURL: %v", err)
+	}
+	if !strings.Contains(cosPut.UploadURL, "q-sign-algorithm=sha1") ||
+		!strings.Contains(cosPut.UploadURL, "q-ak=sid-presign") ||
+		!strings.Contains(cosPut.UploadURL, "q-signature=") {
+		t.Fatalf("unexpected COS presign url: %s", cosPut.UploadURL)
+	}
+	if cosPut.Headers["Content-Type"] != "image/png" || cosPut.ExpiresIn != 300 {
+		t.Fatalf("unexpected COS presign meta: %+v", cosPut)
 	}
 }

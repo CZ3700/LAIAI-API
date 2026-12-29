@@ -39,9 +39,19 @@ const (
 type UserFolder string
 
 const (
-	UserFolderKYC    UserFolder = "kyc"
-	UserFolderAvatar UserFolder = "avatar"
+	UserFolderKYC        UserFolder = "kyc"
+	UserFolderAvatar     UserFolder = "avatar"
+	UserFolderPlayground UserFolder = "playground"
 )
+
+// PresignedPut describes a client-side direct PUT upload URL and required headers.
+type PresignedPut struct {
+	UploadURL string            `json:"upload_url"`
+	FileURL   string            `json:"file_url"`
+	ObjectKey string            `json:"object_key"`
+	Headers   map[string]string `json:"headers"`
+	ExpiresIn int               `json:"expires_in"`
+}
 
 const (
 	usersDir = "users"
@@ -224,6 +234,25 @@ func (s *ObjectStore) UploadFile(ctx context.Context, objectKey string, data []b
 		return tosUploadFile(ctx, s.httpClient(), s.tosCfg, objectKey, data, contentType, tags)
 	}
 	return "", errors.New("object store not initialized")
+}
+
+// PresignPutURL generates a presigned PUT URL for direct client uploads to objectKey.
+func (s *ObjectStore) PresignPutURL(objectKey, contentType string, expires time.Duration) (PresignedPut, error) {
+	if s == nil {
+		return PresignedPut{}, errors.New("object store not initialized")
+	}
+	if expires <= 0 {
+		expires = 15 * time.Minute
+	}
+	expires = min(max(expires, 60*time.Second), 3600*time.Second)
+	now := time.Now().UTC()
+	if s.kind == KindCOS && s.cosCfg != nil {
+		return s.cosCfg.PresignPutURL(objectKey, contentType, expires, now)
+	}
+	if s.tosCfg != nil {
+		return s.tosCfg.PresignPutURL(objectKey, contentType, expires, now)
+	}
+	return PresignedPut{}, errors.New("object store not initialized")
 }
 
 // DeleteFile deletes objectKey; HTTP 404 is treated as success.

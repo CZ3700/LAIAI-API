@@ -2,6 +2,7 @@ package identity
 
 import (
 	"cmp"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -58,9 +59,10 @@ type APIKey struct {
 	RPMLimit          int             `gorm:"column:rpm_limit"`    // key 级每分钟请求上限，0=不限
 	TPMLimit          int             `gorm:"column:tpm_limit"`    // key 级每分钟 Token 上限，0=不限
 	RoutePolicy       string          `gorm:"column:route_policy"` // key 级路由策略，空=order 默认
-	GroupName         string          `gorm:"column:group_name"`   // 路由分组（空=跟随 org/default；'auto'=自动跨组；其他=严格锁定该分组）
-	HighAvailability  int8            `gorm:"column:high_availability"`
-	LastUsedAt        *time.Time      `gorm:"column:last_used_at"`
+	GroupName          string          `gorm:"column:group_name"`   // 路由分组（空=跟随 org/default；'auto'=自动跨组；其他=严格锁定该分组）
+	HighAvailability   int8            `gorm:"column:high_availability"`
+	OnlyPlayground2026 int8            `gorm:"column:only_playground_2026"`
+	LastUsedAt         *time.Time      `gorm:"column:last_used_at"`
 	CreatedAt         time.Time       `gorm:"column:created_at"`
 	UpdatedAt         time.Time       `gorm:"column:updated_at"`
 }
@@ -247,8 +249,9 @@ type IssueKeyInput struct {
 	TPMLimit          int             // key 级每分钟 Token 上限，0=不限
 	RoutePolicy       string          // key 级路由策略，调用方先过白名单校验
 	GroupName         string          // 路由分组，空=跟随 org/default
-	HighAvailability  *int8           // nil 默认为 1
-	MaxKeys           int             // org 活跃 Key 上限（entitlements），0=不限
+	HighAvailability   *int8           // nil 默认为 1
+	OnlyPlayground2026 int8            // 1=仅限创作中心2026使用
+	MaxKeys            int             // org 活跃 Key 上限（entitlements），0=不限
 }
 
 func resolvePeriodicLimit(v *float64) decimal.Decimal {
@@ -333,8 +336,9 @@ func issueKeyTx(tx *gorm.DB, in IssueKeyInput) (string, *APIKey, error) {
 		RPMLimit:          max(0, in.RPMLimit),
 		TPMLimit:          max(0, in.TPMLimit),
 		RoutePolicy:       in.RoutePolicy,
-		GroupName:         strings.TrimSpace(in.GroupName),
-		HighAvailability:  ha,
+		GroupName:          strings.TrimSpace(in.GroupName),
+		HighAvailability:   ha,
+		OnlyPlayground2026: in.OnlyPlayground2026,
 	}
 	if err := tx.Create(k).Error; err != nil {
 		return "", nil, err
@@ -503,6 +507,95 @@ func RecordUnlimitedKeyUsage(db *gorm.DB, keyID uint64, delta decimal.Decimal, n
 		day, week, month,
 		keyID,
 	).Error
+}
+
+type preVerifiedAPIKeyCtxKey struct{}
+
+// ManagedPlaygroundKeyName is the reserved name for auto-managed Playground 2026 tokens.
+const ManagedPlaygroundKeyName = "创作中心2026"
+
+// WithPreVerifiedAPIKey attaches an already-authorized APIKey to a request context.
+// Only internal session-authenticated proxies (e.g. Playground 2026) may call this;
+// external HTTP traffic can never populate this context key.
+func WithPreVerifiedAPIKey(ctx context.Context, k *APIKey) context.Context {
+	if ctx == nil || k == nil {
+		return ctx
+	}
+	cp := *k
+	return context.WithValue(ctx, preVerifiedAPIKeyCtxKey{}, &cp)
+}
+
+// PreVerifiedAPIKeyFromContext returns the internal pre-verified APIKey attached to ctx, if any.
+func PreVerifiedAPIKeyFromContext(ctx context.Context) (*APIKey, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	k, ok := ctx.Value(preVerifiedAPIKeyCtxKey{}).(*APIKey)
+	if !ok || k == nil {
+		return nil, false
+	}
+	cp := *k
+	return &cp, true
+}
+
+// EnsureManagedPlaygroundKey finds or atomically creates the user's zero-plaintext
+// managed API key for Playground 2026. The generated plaintext secret is discarded immediately.
+func EnsureManagedPlaygroundKey(ctx context.Context, db *gorm.DB, orgID, userID uint64, now time.Time) (*APIKey, error) {
+	if db == nil || orgID == 0 || userID == 0 {
+		return nil, ErrInvalidInput
+	}
+	var existing APIKey
+	err := db.WithContext(ctx).
+		Where("org_id = ? AND user_id = ? AND (only_playground_2026 = 1 OR name = ?) AND status = ?",
+			orgID, userID, ManagedPlaygroundKeyName, StatusActive).
+		Order("only_playground_2026 DESC, id ASC").
+		First(&existing).Error
+	if err == nil {
+		if existing.OnlyPlayground2026 != 1 {
+			_ = db.WithContext(ctx).Model(&APIKey{}).Where("id = ?", existing.ID).
+				Update("only_playground_2026", int8(1)).Error
+			existing.OnlyPlayground2026 = 1
+		}
+		return &existing, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, fmt.Errorf("lookup playground managed key: %w", err)
+	}
+	ha := int8(0)
+	uid := userID
+	var created *APIKey
+	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Re-check inside transaction to avoid duplicates under concurrent first requests.
+		if e := tx.Where("org_id = ? AND user_id = ? AND (only_playground_2026 = 1 OR name = ?) AND status = ?",
+			orgID, userID, ManagedPlaygroundKeyName, StatusActive).
+			Order("only_playground_2026 DESC, id ASC").
+			First(&existing).Error; e == nil {
+			created = &existing
+			return nil
+		}
+		// Discard plaintext immediately (zero-plaintext security redline).
+		_, k, e := issueKeyTx(tx, IssueKeyInput{
+			OrgID:              orgID,
+			UserID:             &uid,
+			Name:               ManagedPlaygroundKeyName,
+			Scopes:             "relay",
+			HighAvailability:   &ha,
+			OnlyPlayground2026: 1,
+		})
+		if e != nil {
+			return e
+		}
+		created = k
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("ensure playground managed key: %w", err)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	_ = now
+	return created, nil
 }
 
 // ReserveKeyQuota 在请求受理前原子预留总额度与日/周/月周期额度（P0-3：消解 quota 并发超支）。

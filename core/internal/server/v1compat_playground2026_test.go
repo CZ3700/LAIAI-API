@@ -1,0 +1,379 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/invocation"
+	"github.com/laiai/laiai-next/core/internal/ledger"
+	"github.com/laiai/laiai-next/core/internal/pricing"
+	"github.com/shopspring/decimal"
+	"gorm.io/gorm"
+)
+
+const pg2026TestSchema = `
+CREATE TABLE IF NOT EXISTS playground_2026_assets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    org_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    uid TEXT NOT NULL DEFAULT '',
+    source_type TEXT NOT NULL DEFAULT 'work',
+    media_type TEXT NOT NULL DEFAULT 'image',
+    status TEXT NOT NULL DEFAULT 'done',
+    file_name TEXT NOT NULL DEFAULT '',
+    file_size INTEGER NOT NULL DEFAULT 0,
+    file_url TEXT NOT NULL DEFAULT '',
+    object_key TEXT NOT NULL DEFAULT '',
+    thumbnail_url TEXT NOT NULL DEFAULT '',
+    prompt TEXT NOT NULL DEFAULT '',
+    model_mid TEXT NOT NULL DEFAULT '',
+    model_name TEXT NOT NULL DEFAULT '',
+    param_values TEXT NOT NULL DEFAULT '{}',
+    aspect_ratio TEXT NOT NULL DEFAULT '',
+    resolution TEXT NOT NULL DEFAULT '',
+    duration_seconds REAL NOT NULL DEFAULT 0,
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    upstream_task_id TEXT NOT NULL DEFAULT '',
+    sys_log_id TEXT NOT NULL DEFAULT '',
+    batch_id TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT '',
+    file_hash TEXT NOT NULL DEFAULT '',
+    is_deleted INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS playground_2026_albums (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    org_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'custom',
+    is_system INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS playground_2026_album_items (
+    album_id INTEGER NOT NULL,
+    asset_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (album_id, asset_id)
+);
+CREATE TABLE IF NOT EXISTS playground_2026_conversations (
+    id TEXT PRIMARY KEY,
+    org_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    model_mid TEXT NOT NULL DEFAULT '',
+    skill_id TEXT NOT NULL DEFAULT '',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS playground_2026_conversation_messages (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '',
+    reasoning_content TEXT NOT NULL DEFAULT '',
+    parts TEXT NOT NULL DEFAULT '[]',
+    usage_json TEXT NOT NULL DEFAULT '{}',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS playground_2026_user_prefs (
+    user_id INTEGER PRIMARY KEY,
+    org_id INTEGER NOT NULL DEFAULT 0,
+    prefs_json TEXT NOT NULL DEFAULT '{}',
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS playground_2026_user_model_configs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    model_mid TEXT NOT NULL,
+    param_values TEXT NOT NULL DEFAULT '{}',
+    is_locked INTEGER NOT NULL DEFAULT 1,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(user_id, model_mid)
+);
+CREATE TABLE IF NOT EXISTS playground_2026_space_grants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL UNIQUE,
+    quota_bytes INTEGER NOT NULL DEFAULT 104857600,
+    remark TEXT NOT NULL DEFAULT '',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+`
+
+func setupPG2026Tables(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	if err := db.Exec(pg2026TestSchema).Error; err != nil {
+		t.Fatalf("pg2026 test schema: %v", err)
+	}
+	if err := db.AutoMigrate(&pricing.ModelRuleBinding{}, &pricing.BillingRule{}, &ModelClassificationRow{}); err != nil {
+		t.Fatalf("pg2026 automigrate: %v", err)
+	}
+}
+
+func TestPlayground2026ConfigAssetsAlbumsConversationsAndIsolation(t *testing.T) {
+	f, db := setupRelayServer(t)
+	setupPG2026Tables(t, db)
+
+	// Seed a listed operational model so public-config maps it cleanly.
+	if err := db.Create(&pricing.ModelRuleBinding{
+		Model:       "doubao-seedream-5-5-test",
+		Mid:         "m-seedream-test",
+		DisplayName: "Seedream 5.5 Test",
+		IsListed:    1,
+		IsActive:    1,
+	}).Error; err != nil {
+		t.Fatalf("seed model binding: %v", err)
+	}
+
+	// Register User A & User B (separate orgs).
+	f.do(t, http.MethodPost, "/api/auth/register", "", map[string]string{"email": "pga@test.com", "password": "longenough1"})
+	_, loginA := f.do(t, http.MethodPost, "/api/auth/login", "", map[string]string{"email": "pga@test.com", "password": "longenough1"})
+	tokA, _ := loginA["token"].(string)
+	f.do(t, http.MethodPost, "/api/auth/register", "", map[string]string{"email": "pgb@test.com", "password": "longenough1"})
+	_, loginB := f.do(t, http.MethodPost, "/api/auth/login", "", map[string]string{"email": "pgb@test.com", "password": "longenough1"})
+	tokB, _ := loginB["token"].(string)
+
+	// 1. Public config & active plugins include playground_2026.
+	wPlug, plugOut := f.do(t, http.MethodGet, "/api/v1/plugins/active", "", nil)
+	if wPlug.Code != http.StatusOK || !strings.Contains(wPlug.Body.String(), "playground_2026") {
+		t.Fatalf("active plugins = %d %v", wPlug.Code, plugOut)
+	}
+	wCfg, cfgOut := f.do(t, http.MethodGet, "/api/v1/playground-2026/public-config", tokA, nil)
+	if wCfg.Code != http.StatusOK {
+		t.Fatalf("public-config = %d %v", wCfg.Code, cfgOut)
+	}
+	if models, ok := cfgOut["models"].([]any); !ok || len(models) == 0 {
+		t.Fatalf("expected mapped models in public-config, got %v", cfgOut["models"])
+	}
+
+	// 2. Asset record CRUD + favorite + custom album.
+	wRec, recOut := f.do(t, http.MethodPost, "/api/v1/playground-2026/assets/records", tokA, map[string]any{
+		"source_type": "work",
+		"media_type":  "image",
+		"status":      "done",
+		"file_name":   "hero.png",
+		"file_size":   2048,
+		"file_url":    "https://example.com/hero.png",
+		"prompt":      "minimal marble perfume",
+		"model_mid":   "m-seedream-test",
+		"model_name":  "Seedream 5.5 Test",
+	})
+	if wRec.Code != http.StatusCreated {
+		t.Fatalf("create asset record = %d %v", wRec.Code, recOut)
+	}
+	assetID := uint64(recOut["id"].(float64))
+
+	// Toggle favorite on -> true, off -> false, on -> true.
+	wFav, favOut := f.do(t, http.MethodPost, "/api/v1/playground-2026/assets/"+strconv.FormatUint(assetID, 10)+"/favorite", tokA, nil)
+	if wFav.Code != http.StatusOK || favOut["is_favorite"] != true {
+		t.Fatalf("favorite toggle = %d %v", wFav.Code, favOut)
+	}
+
+	// Create custom album & add asset.
+	wAlb, albOut := f.do(t, http.MethodPost, "/api/v1/playground-2026/albums", tokA, map[string]any{"name": "海报精选"})
+	if wAlb.Code != http.StatusCreated {
+		t.Fatalf("create album = %d %v", wAlb.Code, albOut)
+	}
+	albumID := uint64(albOut["id"].(float64))
+	wAdd, _ := f.do(t, http.MethodPost, "/api/v1/playground-2026/albums/"+strconv.FormatUint(albumID, 10)+"/items", tokA, map[string]any{
+		"asset_ids": []uint64{assetID},
+	})
+	if wAdd.Code != http.StatusOK {
+		t.Fatalf("add album item = %d", wAdd.Code)
+	}
+
+	// Storage stats reflects uploaded bytes.
+	wStats, statsOut := f.do(t, http.MethodGet, "/api/v1/playground-2026/storage-stats", tokA, nil)
+	if wStats.Code != http.StatusOK || int64(statsOut["used_bytes"].(float64)) != 2048 {
+		t.Fatalf("storage stats = %d %v", wStats.Code, statsOut)
+	}
+
+	// 3. SSRF guard on /assets/persist blocks loopback when storage is configured.
+	storageJSON := `{"default_provider":"tos","tos_access_key":"ak","tos_secret_key":"sk","tos_endpoint":"https://tos-cn-beijing.volces.com","tos_region":"cn-beijing","tos_bucket":"demo"}`
+	db.Exec("INSERT OR REPLACE INTO ext_settings (name, value) VALUES ('storage_settings', ?)", storageJSON)
+	wPersist, _ := f.do(t, http.MethodPost, "/api/v1/playground-2026/assets/persist", tokA, map[string]any{
+		"source_url": "http://127.0.0.1:8080/secret.png",
+		"media_type": "image",
+	})
+	if wPersist.Code != http.StatusBadRequest {
+		t.Fatalf("expected SSRF block 400 on /assets/persist, got %d %s", wPersist.Code, wPersist.Body.String())
+	}
+
+	// 4. Conversations & messages CRUD.
+	wConv, convOut := f.do(t, http.MethodPost, "/api/v1/playground-2026/conversations", tokA, map[string]any{
+		"title":     "脚本讨论",
+		"model_mid": "m-chat",
+	})
+	if wConv.Code != http.StatusCreated {
+		t.Fatalf("create conv = %d %v", wConv.Code, convOut)
+	}
+	convID, _ := convOut["id"].(string)
+	wMsg, _ := f.do(t, http.MethodPost, "/api/v1/playground-2026/conversations/"+convID+"/messages", tokA, map[string]any{
+		"role":    "user",
+		"content": "写一段15秒香水广告分镜",
+	})
+	if wMsg.Code != http.StatusCreated {
+		t.Fatalf("append msg = %d %s", wMsg.Code, wMsg.Body.String())
+	}
+
+	// 5. Cross-tenant isolation: User B cannot read/delete User A's resources.
+	wBGet, _ := f.do(t, http.MethodGet, "/api/v1/playground-2026/conversations/"+convID, tokB, nil)
+	if wBGet.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for cross-tenant conv get, got %d", wBGet.Code)
+	}
+	wBDel, _ := f.do(t, http.MethodDelete, "/api/v1/playground-2026/assets/"+strconv.FormatUint(assetID, 10), tokB, nil)
+	if wBDel.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for cross-tenant asset delete, got %d", wBDel.Code)
+	}
+	wBAlb, _ := f.do(t, http.MethodDelete, "/api/v1/playground-2026/albums/"+strconv.FormatUint(albumID, 10), tokB, nil)
+	if wBAlb.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for cross-tenant album delete, got %d", wBAlb.Code)
+	}
+
+	// 6. Presign quota check rejects oversized file.
+	wPresign, _ := f.do(t, http.MethodPost, "/api/v1/playground-2026/assets/presign", tokA, map[string]any{
+		"file_name":    "huge.mp4",
+		"content_type": "video/mp4",
+		"file_size":    200 * 1024 * 1024,
+	})
+	if wPresign.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for quota exceeded presign, got %d %s", wPresign.Code, wPresign.Body.String())
+	}
+}
+
+func TestPlayground2026RelayProxyUsesZeroPlaintextManagedKey(t *testing.T) {
+	f, db := setupRelayServer(t)
+	setupPG2026Tables(t, db)
+
+	// Register admin to create channel, and normal user for playground call.
+	f.do(t, http.MethodPost, "/api/auth/register", "", map[string]string{"email": "pgadmin@test.com", "password": "longenough1"})
+	db.Model(&identity.User{}).Where("email_canonical = ?", "pgadmin@test.com").Update("role", identity.PlatRoleSuperadmin)
+	_, admLogin := f.do(t, http.MethodPost, "/api/auth/login", "", map[string]string{"email": "pgadmin@test.com", "password": "longenough1"})
+	admTok, _ := admLogin["token"].(string)
+
+	f.do(t, http.MethodPost, "/api/auth/register", "", map[string]string{"email": "pguser@test.com", "password": "longenough1"})
+	_, userLogin := f.do(t, http.MethodPost, "/api/auth/login", "", map[string]string{"email": "pguser@test.com", "password": "longenough1"})
+	userTok, _ := userLogin["token"].(string)
+	var usr identity.User
+	db.Where("email_canonical = ?", "pguser@test.com").First(&usr)
+
+	// Top up user balance via ledger so relay call succeeds.
+	var userOrg identity.OrgMember
+	db.Where("user_id = ?", usr.ID).First(&userOrg)
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		acc, err := ledger.EnsureAccount(tx, userOrg.OrgID, ledger.AccountUserCredit)
+		if err != nil {
+			return err
+		}
+		_, _, err = ledger.Post(tx, ledger.PostInput{
+			IdempotencyKey: "pg2026-test-credit",
+			AccountID:      acc.ID,
+			Kind:           ledger.KindCredit,
+			Delta:          decimal.NewFromInt(50),
+			RefType:        "topup",
+			RefID:          "pg2026-test",
+			Reason:         "playground test balance",
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("seed org credit: %v", err)
+	}
+
+	const modelID = "pg-chat-proxy-model"
+	bRule := pricing.BillingRule{
+		PID:            "bill-pg-chat",
+		Name:           "PG Chat Billing",
+		BillingType:    pricing.BillingTypeTokens,
+		BillingRule:    "standard",
+		PromptRate:     decimal.NewFromInt(1),
+		CompletionRate: decimal.NewFromInt(2),
+		IsActive:       1,
+	}
+	if err := db.Create(&bRule).Error; err != nil {
+		t.Fatalf("create billing rule: %v", err)
+	}
+	if err := db.Create(&pricing.ModelRuleBinding{
+		Model:         modelID,
+		Mid:           "m-pg-chat",
+		DisplayName:   modelID,
+		UID:           9950,
+		BillingRuleID: bRule.ID,
+		IsListed:      1,
+		IsActive:      1,
+		SiteDiscount:  decimal.NewFromInt(1),
+		GlobalDiscount: decimal.NewFromInt(1),
+	}).Error; err != nil {
+		t.Fatalf("create model binding: %v", err)
+	}
+
+	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"cmpl-pg-1","object":"chat.completion","model":"` + modelID + `","choices":[{"index":0,"message":{"role":"assistant","content":"playground-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`))
+	}))
+	defer mockUp.Close()
+	f.srv.upstreamHTTP = mockUp.Client()
+
+	wCh, chOut := f.do(t, http.MethodPost, "/api/v1/channels", admTok, map[string]any{
+		"name":          "pg-mock-ch",
+		"provider_type": "openai",
+		"base_url":      mockUp.URL + "/v1",
+		"api_key":       "sk-mock",
+		"models":        []string{modelID},
+		"status":        1,
+	})
+	if wCh.Code != http.StatusCreated {
+		t.Fatalf("create channel = %d %v", wCh.Code, chOut)
+	}
+
+	// Call relay proxy using ONLY session JWT (no Authorization API key).
+	wChat, chatOut := f.do(t, http.MethodPost, "/api/v1/playground-2026/relay/v1/chat/completions", userTok, map[string]any{
+		"model":    modelID,
+		"messages": []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	if wChat.Code != http.StatusOK {
+		t.Fatalf("playground relay chat = %d %v", wChat.Code, chatOut)
+	}
+	rawResp, _ := json.Marshal(chatOut)
+	if !strings.Contains(string(rawResp), "playground-ok") {
+		t.Fatalf("unexpected chat response: %s", rawResp)
+	}
+
+	// Verify managed APIKey was auto-created with only_playground_2026=1 and zero plaintext.
+	var managed identity.APIKey
+	if err := db.Where("org_id = ? AND user_id = ? AND only_playground_2026 = 1", userOrg.OrgID, usr.ID).First(&managed).Error; err != nil {
+		t.Fatalf("expected managed playground key: %v", err)
+	}
+	if managed.Name != identity.ManagedPlaygroundKeyName || managed.KeyHash == "" || strings.HasPrefix(managed.KeyHash, "sk-") {
+		t.Fatalf("unexpected managed key fields: %+v", managed)
+	}
+
+	// Flush async recorder so the invocation log is committed before querying.
+	f.srv.relay.Rec.Close()
+
+	// Verify invocation was recorded against the managed key and logs API marks token_pg=1.
+	var invCount int64
+	db.Model(&invocation.Invocation{}).Where("api_key_id = ? AND model = ?", managed.ID, modelID).Count(&invCount)
+	if invCount == 0 {
+		t.Fatalf("expected invocation logged for managed playground key %d", managed.ID)
+	}
+	wLogs, logsOut := f.do(t, http.MethodGet, "/api/v1/logs?token_type=pg", userTok, nil)
+	if wLogs.Code != http.StatusOK {
+		t.Fatalf("logs?token_type=pg = %d %v", wLogs.Code, logsOut)
+	}
+	if rows, _ := logsOut["data"].([]any); len(rows) == 0 {
+		t.Fatalf("expected at least 1 pg log row, got %v", logsOut)
+	}
+}

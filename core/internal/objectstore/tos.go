@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -129,6 +130,66 @@ func tosRequestURL(scheme, host, path string, query url.Values) (string, error) 
 		u.RawQuery = query.Encode()
 	}
 	return u.String(), nil
+}
+
+// PresignPutURL generates a TOS4 query-string presigned PUT URL (UNSIGNED-PAYLOAD).
+func (c *TOSConfig) PresignPutURL(objectKey, contentType string, expires time.Duration, now time.Time) (PresignedPut, error) {
+	if c == nil {
+		return PresignedPut{}, fmt.Errorf("tos config is nil")
+	}
+	key := strings.TrimLeft(strings.TrimSpace(objectKey), "/")
+	if key == "" {
+		return PresignedPut{}, fmt.Errorf("tos object key is empty")
+	}
+	if expires <= 0 {
+		expires = 15 * time.Minute
+	}
+	expSec := int(min(max(int64(expires/time.Second), 60), 3600))
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	dateStr := now.Format("20060102T150405Z")
+	dateShort := now.Format("20060102")
+	credScope := dateShort + "/" + c.Region + "/tos/request"
+	scheme, host, path := c.requestHostPath(key)
+	parsed, err := url.Parse(scheme + "://" + host + path)
+	if err != nil {
+		return PresignedPut{}, fmt.Errorf("tos invalid presign url: %w", err)
+	}
+	escPath := parsed.EscapedPath()
+	if escPath == "" {
+		escPath = "/"
+	}
+
+	q := url.Values{}
+	q.Set("X-Tos-Algorithm", "TOS4-HMAC-SHA256")
+	q.Set("X-Tos-Credential", c.AccessKey+"/"+credScope)
+	q.Set("X-Tos-Date", dateStr)
+	q.Set("X-Tos-Expires", strconv.Itoa(expSec))
+	q.Set("X-Tos-SignedHeaders", "host")
+	canonicalQuery := q.Encode()
+	canonicalHdrs := "host:" + host + "\n"
+	canonicalReq := fmt.Sprintf("PUT\n%s\n%s\n%s\nhost\nUNSIGNED-PAYLOAD",
+		escPath, canonicalQuery, canonicalHdrs)
+	canonicalHash := sha256.Sum256([]byte(canonicalReq))
+	stringToSign := fmt.Sprintf("TOS4-HMAC-SHA256\n%s\n%s\n%s",
+		dateStr, credScope, hex.EncodeToString(canonicalHash[:]))
+	sig := tos4Signature(c.SecretKey, dateShort, c.Region, stringToSign)
+	q.Set("X-Tos-Signature", sig)
+
+	headers := map[string]string{}
+	if ct := strings.TrimSpace(contentType); ct != "" {
+		headers["Content-Type"] = ct
+	}
+	return PresignedPut{
+		UploadURL: scheme + "://" + host + escPath + "?" + q.Encode(),
+		FileURL:   c.FileURL(key),
+		ObjectKey: key,
+		Headers:   headers,
+		ExpiresIn: expSec,
+	}, nil
 }
 
 func tosSignedRequest(

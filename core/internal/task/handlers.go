@@ -393,6 +393,11 @@ func (s *Service) proxyDirectContent(c *gin.Context, t *Task, guarded *http.Clie
 }
 
 func (s *Service) authRawKey(c *gin.Context, raw string, fresh bool) (*identity.APIKey, bool) {
+	if c != nil && c.Request != nil {
+		if k, ok := identity.PreVerifiedAPIKeyFromContext(c.Request.Context()); ok && k != nil {
+			return k, true
+		}
+	}
 	if raw == "" {
 		taskErr(c, http.StatusUnauthorized, "missing api key")
 		return nil, false

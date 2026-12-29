@@ -29,10 +29,48 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 	v1 := r.Group("/api/v1")
 	v1.Use(bodyLimit(controlPlaneBodyLimit))
 
-	// 文件上传端点（5MB / 12MB）独立于控制面 1MB JSON bodyLimit，各自施加精准请求体上限
+	// 文件上传端点（5MB / 12MB / 55MB）独立于控制面 1MB JSON bodyLimit，各自施加精准请求体上限
 	v1Upload := r.Group("/api/v1")
 	v1Upload.POST("/user/kyc/upload", bodyLimit(maxKYCBodyBytes), s.authRequired(), s.requireActiveUser(), s.v1UploadKYCDocument)
 	v1Upload.POST("/settings/upload", bodyLimit(maxSettingsBodyBytes), s.adminRequired(identity.PlatRoleAdmin), s.requireSuperadmin(), s.v1SettingsUploadImage)
+	v1Upload.POST("/playground-2026/assets/upload", bodyLimit(pg2026MaxUploadBody), s.authRequired(), s.requireActiveUser(), s.requireActiveMembership(), s.v1PG2026UploadAsset)
+
+	// 创作中心 2026 零明文密钥内部中继代理（复用数据面 10MB bodyLimit，直连现有 relay/task 处理器）
+	pgRelay := r.Group("/api/v1/playground-2026/relay", bodyLimit(relay.MaxRequestBodySize), s.authRequired(), s.requireActiveUser(), s.requireActiveMembership(), s.injectPlaygroundManagedKey())
+	if s.relay != nil {
+		pgRelay.POST("/v1/chat/completions", s.relay.HandleChatCompletions)
+		pgRelay.POST("/v1/images/generations", s.relay.HandleImages)
+		pgRelay.POST("/v1/images/edits", s.relay.HandleImageEdits)
+		pgRelay.POST("/v1/audio/speech", s.relay.HandleAudioSpeech)
+		pgRelay.POST("/v1/audio/generations", s.relay.HandleAudioSpeech)
+		pgRelay.POST("/v1/audio/transcriptions", s.relay.HandleAudioTranscription)
+		pgRelay.POST("/api/v1/tools-sync/enhance-image", s.relay.HandleImages)
+		pgRelay.POST("/api/v1/tools-sync/remove-image-background", s.relay.HandleImages)
+	} else {
+		pgRelay.POST("/v1/chat/completions", s.pg2026RelayUnavailable)
+		pgRelay.POST("/v1/images/generations", s.pg2026RelayUnavailable)
+		pgRelay.POST("/v1/images/edits", s.pg2026RelayUnavailable)
+		pgRelay.POST("/v1/audio/speech", s.pg2026RelayUnavailable)
+		pgRelay.POST("/v1/audio/generations", s.pg2026RelayUnavailable)
+		pgRelay.POST("/v1/audio/transcriptions", s.pg2026RelayUnavailable)
+		pgRelay.POST("/api/v1/tools-sync/enhance-image", s.pg2026RelayUnavailable)
+		pgRelay.POST("/api/v1/tools-sync/remove-image-background", s.pg2026RelayUnavailable)
+	}
+	if s.taskService != nil {
+		pgRelay.POST("/v1/video/generations", s.taskService.HandleCreate)
+		pgRelay.POST("/api/v1/tools/enhance-video", s.taskService.HandleMediaKitNativeCreate)
+		pgRelay.POST("/api/v1/tools/enhance-video-fast", s.taskService.HandleMediaKitNativeCreate)
+		pgRelay.POST("/api/v1/tools/enhance-video-generative", s.taskService.HandleMediaKitNativeCreate)
+		pgRelay.GET("/v1/tasks/:id", s.taskService.HandleGet)
+		pgRelay.DELETE("/v1/tasks/:id", s.taskService.HandleCancel)
+	} else {
+		pgRelay.POST("/v1/video/generations", s.pg2026RelayUnavailable)
+		pgRelay.POST("/api/v1/tools/enhance-video", s.pg2026RelayUnavailable)
+		pgRelay.POST("/api/v1/tools/enhance-video-fast", s.pg2026RelayUnavailable)
+		pgRelay.POST("/api/v1/tools/enhance-video-generative", s.pg2026RelayUnavailable)
+		pgRelay.GET("/v1/tasks/:id", s.pg2026RelayUnavailable)
+		pgRelay.DELETE("/v1/tasks/:id", s.pg2026RelayUnavailable)
+	}
 
 	// ── 公开免登录端点 ────────────────────────
 	v1.GET("/auth/init-status", s.v1InitStatus)
@@ -98,6 +136,45 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 			org.GET("/assets/user/storage-info", s.v1AssetsUserStorageInfo)
 			org.GET("/my/tickets", s.listMyTickets)
 			org.POST("/my/tickets", s.createTicket)
+
+			// 创作中心 2026（Playground 2026）业务接口
+			pg := org.Group("/playground-2026")
+			{
+				pg.GET("/public-config", s.v1PG2026PublicConfig)
+				pg.GET("/prefs", s.v1PG2026GetPrefs)
+				pg.PUT("/prefs", s.v1PG2026PutPrefs)
+				pg.GET("/model-configs/:mid", s.v1PG2026GetModelConfig)
+				pg.PUT("/model-configs/:mid", s.v1PG2026PutModelConfig)
+				pg.DELETE("/model-configs/:mid", s.v1PG2026DeleteModelConfig)
+				pg.GET("/storage-stats", s.v1PG2026StorageStats)
+				pg.GET("/assets", s.v1PG2026ListAssets)
+				pg.POST("/assets/records", s.v1PG2026CreateAssetRecord)
+				pg.PATCH("/assets/records/:id", s.v1PG2026PatchAssetRecord)
+				pg.POST("/assets/presign", s.v1PG2026PresignUpload)
+				pg.POST("/assets/confirm", s.v1PG2026ConfirmUpload)
+				pg.POST("/assets/persist", s.v1PG2026PersistAsset)
+				pg.POST("/assets/batch-delete", s.v1PG2026BatchDeleteAssets)
+				pg.DELETE("/assets/:id", s.v1PG2026DeleteAsset)
+				pg.POST("/assets/:id/favorite", s.v1PG2026ToggleFavorite)
+				pg.GET("/albums", s.v1PG2026ListAlbums)
+				pg.POST("/albums", s.v1PG2026CreateAlbum)
+				pg.PATCH("/albums/:id", s.v1PG2026PatchAlbum)
+				pg.DELETE("/albums/:id", s.v1PG2026DeleteAlbum)
+				pg.POST("/albums/:id/items", s.v1PG2026AddAlbumItems)
+				pg.DELETE("/albums/:id/items/:assetId", s.v1PG2026RemoveAlbumItem)
+				pg.GET("/conversations", s.v1PG2026ListConversations)
+				pg.POST("/conversations", s.v1PG2026CreateConversation)
+				pg.GET("/conversations/:id", s.v1PG2026GetConversation)
+				pg.PATCH("/conversations/:id", s.v1PG2026PatchConversation)
+				pg.DELETE("/conversations/:id", s.v1PG2026DeleteConversation)
+				pg.POST("/conversations/:id/messages", s.v1PG2026AppendMessage)
+				pg.GET("/skill-categories", s.v1PG2026ListSkillCategories)
+				pg.GET("/skills", s.v1PG2026ListSkills)
+				pg.POST("/skills", s.v1PG2026CreateSkill)
+				pg.PATCH("/skills/:id", s.v1PG2026PatchSkill)
+				pg.DELETE("/skills/:id", s.v1PG2026DeleteSkill)
+				pg.POST("/prompt-optimize", s.v1PG2026PromptOptimize)
+			}
 		}
 	}
 
@@ -267,6 +344,21 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 		admin.PUT("/assets/admin/config", s.v1AssetsAdminConfigPut)
 		admin.GET("/assets/admin/list", s.v1AssetsAdminList)
 		admin.DELETE("/assets/admin/:id", s.v1AssetsAdminDelete)
+
+		// 创作中心 2026 管理端配置
+		adminPG := admin.Group("/admin/playground-2026")
+		{
+			adminPG.GET("/config", s.v1AdminPG2026GetConfig)
+			adminPG.PUT("/config", s.v1AdminPG2026PutConfig)
+			adminPG.GET("/schemes", s.v1AdminPG2026ListSchemes)
+			adminPG.POST("/schemes", s.v1AdminPG2026UpsertScheme)
+			adminPG.PUT("/schemes/:id", s.v1AdminPG2026UpsertScheme)
+			adminPG.DELETE("/schemes/:id", s.v1AdminPG2026DeleteScheme)
+			adminPG.POST("/schemes/seed-official", s.v1AdminPG2026SeedOfficialSchemes)
+			adminPG.GET("/space-grants", s.v1AdminPG2026ListSpaceGrants)
+			adminPG.POST("/space-grants", s.v1AdminPG2026UpsertSpaceGrant)
+			adminPG.DELETE("/space-grants/:userId", s.v1AdminPG2026DeleteSpaceGrant)
+		}
 		admin.POST("/assets/admin/moderation-result", s.v1AssetsAdminModerationResult)
 
 		admin.GET("/announcements", s.v1AdminListAnnouncements)
@@ -494,6 +586,7 @@ func v1BuiltinActivePlugins() []gin.H {
 		{"name": "asset_manager", "is_enabled": true, "allowed_levels": "all"},
 		{"name": "asset_manager_intl", "is_enabled": true, "allowed_levels": "all"},
 		{"name": "upstream_asset_relay", "is_enabled": true, "allowed_levels": "all"},
+		{"name": "playground_2026", "is_enabled": true, "allowed_levels": "all"},
 	}
 }
 
