@@ -159,7 +159,7 @@
   margin: 0 0 28px;
   text-wrap: balance;
 }
-.docs-content-article :is(h2,h3,h4,h5,h6) {
+.docs-content-article :where(h2,h3,h4,h5,h6) {
   scroll-margin-top: calc(var(--nav-size) + 35px);
   margin: 36px 0 12px;
   line-height: 1.45;
@@ -315,7 +315,7 @@
   .doc-tool { min-height: 40px; min-width: 38px; }
   .doc-tool span { white-space: nowrap; }
   .doc-byline { border: none; padding: 0; margin-bottom: 6px; }
-  .docs-content-article :is(h2,h3,h4,h5,h6) { scroll-margin-top: calc(var(--nav-size) + 72px); }
+  .docs-content-article :where(h2,h3,h4,h5,h6) { scroll-margin-top: calc(var(--nav-size) + 72px); }
   .docs-content-article h1 { margin-bottom: 18px; }
   .docs-content-article h2 { margin-top: 34px; font-size: 19px; }
   .docs-content-article > h1 + p { font-size: 15px; }

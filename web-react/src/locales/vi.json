@@ -50,6 +50,8 @@
     "reply_hint": "Nhập kết quả xử lý hoặc hướng dẫn tiếp theo"
   },
   "common": {
+    "panel_error": "Không thể hiển thị mục này",
+    "reload_page_hint": "Hãy kiểm tra kết nối rồi tải lại trang.",
     "remove": "Bỏ",
     "save_close": "Lưu và đóng",
     "restore_defaults": "Khôi phục mặc định",

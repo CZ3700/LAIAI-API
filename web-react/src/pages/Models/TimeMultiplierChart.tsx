@@ -159,7 +159,7 @@ const TimeMultiplierChart: React.FC<{
         </div>
       </div>
       <div className="h-[280px] w-full px-2 pt-2 pb-1">
-        <ErrorBoundary fallbackTitle={t('common.page_error')}>
+        <ErrorBoundary>
           <ResponsiveContainer width="100%" height="100%">
             <BarChart
               accessibilityLayer

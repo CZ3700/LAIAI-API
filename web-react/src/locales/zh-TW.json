@@ -50,6 +50,8 @@
     "reply_hint": "填寫處理結果或操作指引"
   },
   "common": {
+    "panel_error": "此處內容暫時無法顯示",
+    "reload_page_hint": "請檢查網路連線，然後重新整理頁面。",
     "remove": "移除",
     "save_close": "儲存並離開",
     "restore_defaults": "還原預設",

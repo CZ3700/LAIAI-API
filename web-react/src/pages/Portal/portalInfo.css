@@ -15,8 +15,9 @@
   position: sticky;
   top: calc(var(--nav-size) + 40px);
 }
-.info-page :is(h1,h2,h3,p) { margin: 0; color: inherit; }
-.info-page :is(h1,h2,h3) { text-wrap: balance; font-weight: 620; line-height: 1.2; }
+/* Keep the base rules weaker than individual heading and intro styles, even after prefixing. */
+.info-page :where(h1,h2,h3,p) { margin: 0; color: inherit; }
+.info-page :where(h1,h2,h3) { text-wrap: balance; font-weight: 620; line-height: 1.2; }
 .info-page h1 { font: 500 clamp(44px,4.8vw,78px)/1.08 var(--ed-serif); letter-spacing: -.045em; }
 .info-page h1 em { color: var(--ui-muted); padding-right: .06em; }
 .info-orbit { display: block; width: min(100%, 460px); margin: clamp(30px, 4svh, 50px) 0 0 -3%; }

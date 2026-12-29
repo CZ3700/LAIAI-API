@@ -50,6 +50,8 @@
     "reply_hint": "처리 결과나 다음 단계를 입력하세요"
   },
   "common": {
+    "panel_error": "이 내용을 표시할 수 없습니다",
+    "reload_page_hint": "네트워크 연결을 확인한 후 페이지를 새로 고치세요.",
     "remove": "제거",
     "save_close": "저장 후 닫기",
     "restore_defaults": "기본값 복원",

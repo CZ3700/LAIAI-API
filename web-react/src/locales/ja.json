@@ -50,6 +50,8 @@
     "reply_hint": "対応結果や次の手順を入力"
   },
   "common": {
+    "panel_error": "この項目を表示できません",
+    "reload_page_hint": "接続を確認してから、ページを更新してください。",
     "remove": "外す",
     "save_close": "保存して閉じる",
     "restore_defaults": "初期値に戻す",

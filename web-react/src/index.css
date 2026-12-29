@@ -1,4 +1,7 @@
-@import "tailwindcss";
+/* Use the same source files with or without a repository-level .gitignore in the image build. */
+@import "tailwindcss" source(none);
+@source "./**/*.{ts,tsx}";
+@source "../index.html";
 
 @custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));
 

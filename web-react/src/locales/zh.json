@@ -50,6 +50,8 @@
     "reply_hint": "填写处理结果或操作指引"
   },
   "common": {
+    "panel_error": "此处内容暂时无法显示",
+    "reload_page_hint": "请检查网络连接，然后刷新页面。",
     "remove": "移除",
     "save_close": "保存并退出",
     "restore_defaults": "恢复默认",

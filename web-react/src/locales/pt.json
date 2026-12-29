@@ -50,6 +50,8 @@
     "reply_hint": "Informe o resultado ou os próximos passos"
   },
   "common": {
+    "panel_error": "Esta seção está indisponível",
+    "reload_page_hint": "Confira sua conexão e atualize a página.",
     "remove": "Remover",
     "save_close": "Salvar e sair",
     "restore_defaults": "Restaurar padrão",

@@ -21,7 +21,7 @@
   flex-wrap: wrap;
 }
 
-.db-overview :is(h1,h2), .db-distribution h1 {
+.db-overview :where(h1,h2), .db-distribution h1 {
   font: 600 19px/1.4 var(--ui-serif);
   color: inherit;
   letter-spacing: -.02em;

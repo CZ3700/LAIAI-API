@@ -50,6 +50,8 @@
     "reply_hint": "Indica el resultado o los pasos a seguir"
   },
   "common": {
+    "panel_error": "Esta sección no está disponible",
+    "reload_page_hint": "Comprueba tu conexión y actualiza la página.",
     "remove": "Quitar",
     "save_close": "Guardar y salir",
     "restore_defaults": "Restaurar valores",

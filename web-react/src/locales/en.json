@@ -50,6 +50,8 @@
     "reply_hint": "Enter the outcome or next steps"
   },
   "common": {
+    "panel_error": "This section is unavailable",
+    "reload_page_hint": "Check your connection, then refresh the page.",
     "remove": "Remove",
     "save_close": "Save & close",
     "restore_defaults": "Restore defaults",

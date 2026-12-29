@@ -18,7 +18,7 @@ window.addEventListener('error', event => recoverRoute(event.error ?? event.mess
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <ErrorBoundary>
+    <ErrorBoundary page>
       <AppThemeProvider>
         <BrowserRouter>
           <App />
