@@ -239,9 +239,32 @@ const ImagesView: React.FC = () => {
     if (h.modelMid) setModelMid(h.modelMid);
     if (h.ratio) setRatio(h.ratio);
     if (h.resolution) setResolution(h.resolution);
+    if (h.referenceAssets && h.referenceAssets.length > 0) {
+      setRefs(h.referenceAssets);
+    }
+    const pv = h.paramValues;
+    if (pv) {
+      if (typeof pv.watermark === 'boolean') setWatermark(pv.watermark);
+      if (pv.output_format === 'png' || pv.output_format === 'jpeg') setOutputFormat(pv.output_format);
+      if (pv.background === 'opaque' || pv.background === 'transparent') setBackground(pv.background);
+      if (typeof pv.auto_split_layers === 'boolean') setAutoSplitLayers(pv.auto_split_layers);
+      if (pv.prompt_extend === 'standard' || pv.prompt_extend === 'fast') setPromptExtend(pv.prompt_extend);
+      if (typeof pv.n === 'number' && pv.n >= 1) setNCount(pv.n);
+      if (typeof pv.size === 'string') {
+        const m = pv.size.match(/^(\d+)x(\d+)$/);
+        if (m) {
+          setCustomW(Number(m[1]));
+          setCustomH(Number(m[2]));
+        }
+      }
+    }
     if (h.prompt) setPrompt(h.prompt);
-    if (h.autoSubmit && h.prompt && imageModels.length > 0) {
-      void handleGenerate(h.prompt, h.referenceUrls);
+    const mergedRefs =
+      h.referenceUrls && h.referenceUrls.length > 0
+        ? h.referenceUrls
+        : (h.referenceAssets || []).map((a) => a.file_url);
+    if (h.autoSubmit && (h.prompt || mergedRefs.length > 0) && imageModels.length > 0) {
+      void handleGenerate(h.prompt || '', mergedRefs);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [imageModels.length]);

@@ -16,9 +16,15 @@ import {
 } from '../services/pg2026Api';
 
 interface HandoffPayload {
+  homeMode?: string;
   prompt?: string;
   modelMid?: string;
   videoMode?: string;
+  paramValues?: Record<string, any>;
+  sourceAsset?: PGAsset;
+  firstFrame?: PGAsset;
+  lastFrame?: PGAsset;
+  referenceAssets?: PGAsset[];
   referenceUrls?: string[];
   audioSubMode?: 'generate' | 'tts';
   voiceId?: string;

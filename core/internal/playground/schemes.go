@@ -210,12 +210,18 @@ func DefaultPromptPresets() []PromptPreset {
 		{ID: "p1", Label: "大理石产品照", Modality: "image", Prompt: "极简北欧风格白色大理石台面上的琥珀色玻璃香水瓶，清晨自然斜射光，柔和焦外，商业静物摄影，8K高清质感"},
 		{ID: "p2", Label: "电影感人像", Modality: "image", Prompt: "雨夜东京霓虹街头撑透明雨伞的年轻女性半身肖像，青橙电影色调，湿润路面反光，35mm镜头浅景深"},
 		{ID: "p3", Label: "阅读角落", Modality: "image", Prompt: "阳光洒进落地窗的温暖木质阅读角落，奶油色懒人沙发，龟背竹绿植，一杯冒热气的咖啡，胶片摄影颗粒感"},
-		{ID: "p4", Label: "赛博城市航拍", Modality: "video", Prompt: "无人机低空穿越未来感雾霭赛博都市峡谷，玻璃幕墙反射金色晚霞与流动车灯，电影级运镜缓慢推近"},
-		{ID: "p5", Label: "海浪日落慢镜", Modality: "video", Prompt: "黄金时刻海边黑色火山岩上的慢动作海浪拍岸，浪花在逆光下化作金色水雾，平稳横移镜头"},
-		{ID: "p6", Label: "温暖电台旁白", Modality: "audio", Prompt: "欢迎来到今晚的夜间电台。放下白天的忙碌，让我们在轻柔的雨声里，聊聊关于灵感与创造的故事。"},
-		{ID: "p7", Label: "极简几何海报", Modality: "image", Prompt: "瑞士国际主义排版风格建筑展览海报，深邃钛黑背景搭配拉丝银灰与电光蓝几何切面，干净留白"},
-		{ID: "p8", Label: "微距咖啡萃取", Modality: "video", Prompt: "微距特写浓缩咖啡从无底手柄缓缓萃出，丝滑油脂层在暖光下泛着琥珀光泽，缓慢升格摄影"},
-		{ID: "p9", Label: "产品发布口播", Modality: "audio", Prompt: "新一代多模态创作平台现已上线，在一个工作台里无缝完成文本构思、高清生图、电影级视频与自然语音合成。"},
+		{ID: "p4", Label: "极简几何海报", Modality: "image", Prompt: "瑞士国际主义排版风格建筑展览海报，深邃钛黑背景搭配拉丝银灰与电光蓝几何切面，干净留白"},
+		{ID: "p5", Label: "微距清晨咖啡", Modality: "image", Prompt: "清晨窗边木桌上的手工陶瓷杯拿铁微距特写，绵密奶泡与细腻拉花，金色侧逆光穿透蒸汽"},
+		{ID: "p6", Label: "未来建筑透视", Modality: "image", Prompt: "流线型白色参数化美术馆中庭仰视广角，天窗洒下几何光束，极简混凝土与玻璃材质，建筑摄影"},
+		{ID: "p7", Label: "黄昏航拍掠过", Modality: "video", Prompt: "无人机平稳航拍一座海滨城市的黄昏，金色晚霞映照着海面与玻璃幕墙高楼，镜头缓慢向前掠过海岸线"},
+		{ID: "p8", Label: "慢镜头倒咖啡", Modality: "video", Prompt: "微距慢动作镜头下，丝滑浓缩咖啡从无底手柄缓缓流入玻璃杯，琥珀色油脂层翻涌，暖调咖啡馆灯光"},
+		{ID: "p9", Label: "霓虹雨夜街道", Modality: "video", Prompt: "雨夜霓虹闪烁的赛博都市街头，积水倒映流光溢彩的招牌，行人撑伞缓步穿行，电影级低机位跟拍"},
+		{ID: "p10", Label: "海浪日落慢镜", Modality: "video", Prompt: "黄金时刻海边黑色火山岩上的慢动作海浪拍岸，浪花在逆光下化作金色水雾，平稳横移镜头"},
+		{ID: "p11", Label: "微距咖啡萃取", Modality: "video", Prompt: "微距特写浓缩咖啡从无底手柄缓缓萃出，丝滑油脂层在暖光下泛着琥珀光泽，缓慢升格摄影"},
+		{ID: "p12", Label: "新品发布", Modality: "audio", Prompt: "大家好。今天介绍我们的最新作品：新一代多模态创作平台现已上线，在一个工作台里无缝完成高清生图、电影级视频与自然语音合成。"},
+		{ID: "p13", Label: "睡前故事开头", Modality: "audio", Prompt: "很久很久以前，在一座被星光与云海包围的小山谷里，住着一只总喜欢在夜晚收集回声的小狐狸。"},
+		{ID: "p14", Label: "播客开场", Modality: "audio", Prompt: "欢迎收听本期的灵感电台，我是你的主播。今天我们要聊一个很有意思的话题：当工具越来越懂审美，创作者的时间该花在哪里？"},
+		{ID: "p15", Label: "温暖电台旁白", Modality: "audio", Prompt: "欢迎来到今晚的夜间电台。放下白天的忙碌，让我们在轻柔的雨声里，聊聊关于灵感与创造的故事。"},
 	}
 }
 
@@ -277,7 +283,7 @@ func OfficialSchemes17() []Scheme {
 				{Key: "watermark", Label: "水印", Type: "switch", Default: false, Group: "更多选项"},
 				{Key: "output_format", Label: "输出格式", Type: "radio", Options: []any{"png", "jpeg"}, OptionLabels: map[string]string{"png": "PNG", "jpeg": "JPEG"}, Default: "png", Group: "更多选项"},
 				{Key: "background", Label: "背景", Type: "radio", Options: []any{"opaque", "transparent"}, OptionLabels: map[string]string{"opaque": "不透明", "transparent": "透明"}, Default: "opaque", Group: "更多选项"},
-				{Key: "auto_split_layers", Label: "自动拆分图层", Type: "switch", Default: false, Quick: true, Description: "把参考图拆成底图 + 透明图层；提示词可空", Group: "更多选项"},
+				{Key: "auto_split_layers", Label: "自动拆分图层", Type: "switch", Default: false, Description: "把参考图拆成底图 + 透明图层；提示词可空", Group: "更多选项"},
 				{Key: "prompt_extend", Label: "提示词优化", Type: "radio", Options: []any{"standard", "fast"}, OptionLabels: map[string]string{"standard": "标准", "fast": "快速"}, Default: "standard", Group: "更多选项"},
 			},
 		},
@@ -286,14 +292,16 @@ func OfficialSchemes17() []Scheme {
 			Name:               "Seedream 5.0 图片生成方案",
 			Type:               "image",
 			IsSystem:           true,
-			Description:        "高质量 AI 图片生成，默认 1.5K 分辨率",
+			Description:        "高质量 AI 图片生成，默认 1.5K 分辨率，支持参考图编辑、背景透明与自动拆分图层",
 			Endpoint:           "/v1/images/generations",
 			MaxReferenceImages: 6,
 			ImageSpecialParams: seedreamSpecial,
 			Params: []SchemeParam{
-				{Key: "n", Label: "生成数量", Type: "select", Options: []any{1, 2, 4}, Default: 1, Unit: "张", Quick: true},
 				{Key: "watermark", Label: "水印", Type: "switch", Default: false, Group: "更多选项"},
-				{Key: "output_format", Label: "输出格式", Type: "select", Options: []any{"png", "jpeg"}, Default: "jpeg", Group: "更多选项"},
+				{Key: "output_format", Label: "输出格式", Type: "radio", Options: []any{"png", "jpeg"}, OptionLabels: map[string]string{"png": "PNG", "jpeg": "JPEG"}, Default: "png", Required: boolp(false), Group: "更多选项"},
+				{Key: "background", Label: "背景", Type: "radio", Options: []any{"opaque", "transparent"}, OptionLabels: map[string]string{"opaque": "不透明", "transparent": "透明"}, Default: "opaque", Group: "更多选项"},
+				{Key: "auto_split_layers", Label: "自动拆分图层", Type: "switch", Default: false, Description: "把参考图拆成底图 + 透明图层；提示词可空", Group: "更多选项"},
+				{Key: "prompt_extend", Label: "提示词优化", Type: "radio", Options: []any{"standard", "fast"}, OptionLabels: map[string]string{"standard": "标准", "fast": "快速"}, Default: "standard", Required: boolp(false), Group: "更多选项"},
 			},
 		},
 		{
@@ -410,12 +418,13 @@ func OfficialSchemes17() []Scheme {
 			PollEndpoint:       "/v1/tasks/{id}",
 			MaxReferenceImages: 9,
 			Params: []SchemeParam{
-				{Key: "duration", Label: "视频时长", Type: "slider", Min: f64p(4), Max: f64p(30), Step: f64p(1), Default: 5, Unit: "秒", Quick: true},
-				{Key: "ratio", Label: "画面比例", Type: "radio", Options: ratiosVideo, Default: "16:9", Quick: true},
-				{Key: "resolution", Label: "输出分辨率", Type: "radio", Options: []any{"480p", "720p", "1080p"}, Default: "720p", Quick: true},
+				{Key: "ratio", Label: "画面比例", Type: "radio", Options: ratiosVideo, Default: "16:9", Required: boolp(false), Quick: true, Hint: "文生、全能参考可选固定比例。首帧/首尾帧、编辑、延长必须 adaptive"},
+				{Key: "duration", Label: "视频时长", Type: "slider", Min: f64p(4), Max: f64p(30), Step: f64p(1), Default: 5, Unit: "秒", Quick: true, Hint: "文生/图生/全能参考支持 4–30 秒；编辑由模型自选时长，延长可选总时长"},
+				{Key: "resolution", Label: "输出分辨率", Type: "select", Options: []any{"480p", "720p", "1080p"}, Default: "720p", Required: boolp(false), Quick: true},
 				{Key: "watermark", Label: "水印", Type: "switch", Default: false},
 				{Key: "return_last_frame", Label: "返回最后一帧", Type: "switch", Default: false},
-				{Key: "generate_audio", Label: "生成音频", Type: "switch", Default: true},
+				{Key: "generate_audio", Label: "生成音频", Type: "switch", Default: true, Hint: "原生有声视频"},
+				{Key: "web_search", Label: "联网搜索", Type: "switch", Default: false, Hint: "仅文生视频生效"},
 			},
 		},
 		{
@@ -513,7 +522,7 @@ func OfficialSchemes17() []Scheme {
 				{Key: "resolution", Label: "输出分辨率", Type: "radio", Options: []any{"768p", "1080p"}, Default: "768p", Quick: true},
 			},
 		},
-		// 16-17: Audio schemes
+		// 16-19: Audio schemes (TTS & Audio Generation)
 		{
 			ID:          "doubao_tts_2",
 			Name:        "Doubao 语音合成 2.0",
@@ -527,24 +536,59 @@ func OfficialSchemes17() []Scheme {
 				Default: "zh_female_vv_uranus_bigtts",
 			},
 			Params: []SchemeParam{
-				{Key: "speed", Label: "语速", Type: "slider", Min: f64p(0.5), Max: f64p(2.0), Step: f64p(0.1), Default: 1.0, Unit: "x"},
-				{Key: "response_format", Label: "输出格式", Type: "select", Options: []any{"mp3", "wav", "pcm"}, Default: "mp3", Quick: true},
+				{Key: "response_format", Label: "输出格式", Type: "select", Options: []any{"mp3", "wav", "pcm", "ogg_opus"}, OptionLabels: map[string]string{"mp3": "MP3", "wav": "WAV", "pcm": "PCM", "ogg_opus": "Ogg Opus"}, Default: "mp3", Quick: true},
 				{Key: "sample_rate", Label: "采样率", Type: "select", Options: []any{24000, 48000}, OptionLabels: map[string]string{"24000": "24 kHz", "48000": "48 kHz"}, Default: 24000},
-				{Key: "n", Label: "生成数量", Type: "radio", Options: []any{1, 2, 4}, Default: 1, Unit: "条"},
+				{Key: "speed", Label: "语速", Type: "slider", Min: f64p(-50), Max: f64p(100), Step: f64p(1), Default: 0, Unit: "%", Hint: "语速调节（-50% ~ +100%，0 为标准语速）"},
+			},
+		},
+		{
+			ID:          "qwen_tts_3",
+			Name:        "Qwen 语音合成 3.1",
+			Type:        "audio",
+			IsSystem:    true,
+			Description: "通义千问自然语音合成 3.1 系列，支持多角色高质量播报",
+			Endpoint:    "/v1/audio/speech",
+			VoiceLibrary: &VoiceLibraryConfig{
+				Enabled: true,
+				Catalog: "qwen_tts_3",
+				Default: "qwen_longanhuan_3_1",
+			},
+			Params: []SchemeParam{
+				{Key: "response_format", Label: "输出格式", Type: "select", Options: []any{"mp3", "wav", "pcm", "ogg_opus"}, OptionLabels: map[string]string{"mp3": "MP3", "wav": "WAV", "pcm": "PCM", "ogg_opus": "Ogg Opus"}, Default: "mp3", Quick: true},
+				{Key: "sample_rate", Label: "采样率", Type: "select", Options: []any{24000, 48000}, OptionLabels: map[string]string{"24000": "24 kHz", "48000": "48 kHz"}, Default: 24000},
 			},
 		},
 		{
 			ID:          "doubao_audio_1",
-			Name:        "AI 音频生成方案",
+			Name:        "Doubao 音频生成方案",
 			Type:        "audio",
 			IsSystem:    true,
-			Description: "支持提示词与参考音频生成音效、背景配乐与人声",
+			Description: "支持提示词、参考图与参考音频生成音效、背景配乐与人声对白",
+			Endpoint:    "/v1/audio/generations",
+			VoiceLibrary: &VoiceLibraryConfig{
+				Enabled: true,
+				Catalog: "doubao_tts_2",
+				Default: "",
+			},
+			Params: []SchemeParam{
+				{Key: "response_format", Label: "输出格式", Type: "select", Options: []any{"mp3", "wav", "pcm"}, OptionLabels: map[string]string{"mp3": "MP3", "wav": "WAV", "pcm": "PCM"}, Default: "mp3", Quick: true},
+				{Key: "sample_rate", Label: "采样率", Type: "select", Options: []any{44100, 24000, 48000}, OptionLabels: map[string]string{"44100": "44.1 kHz", "24000": "24 kHz", "48000": "48 kHz"}, Default: 44100},
+				{Key: "speed", Label: "语速", Type: "slider", Min: f64p(-50), Max: f64p(100), Step: f64p(1), Default: 0},
+				{Key: "volume", Label: "音量", Type: "slider", Min: f64p(-50), Max: f64p(100), Step: f64p(1), Default: 0},
+				{Key: "pitch", Label: "音调", Type: "slider", Min: f64p(-12), Max: f64p(12), Step: f64p(1), Default: 0},
+			},
+		},
+		{
+			ID:          "qwen_audio_gen",
+			Name:        "Qwen 音频生成方案",
+			Type:        "audio",
+			IsSystem:    true,
+			Description: "通义千问多场景音频与音效生成方案，支持立体声输出",
 			Endpoint:    "/v1/audio/generations",
 			Params: []SchemeParam{
-				{Key: "response_format", Label: "输出格式", Type: "select", Options: []any{"mp3", "wav", "pcm"}, Default: "mp3", Quick: true},
-				{Key: "sample_rate", Label: "采样率", Type: "select", Options: []any{24000, 48000}, OptionLabels: map[string]string{"24000": "24 kHz", "48000": "48 kHz"}, Default: 24000},
-				{Key: "channels", Label: "声道", Type: "select", Options: []any{1, 2}, OptionLabels: map[string]string{"1": "单声道 (1)", "2": "立体声双声道 (2)"}, Default: 1},
-				{Key: "n", Label: "生成数量", Type: "radio", Options: []any{1, 2, 4}, Default: 1, Unit: "条"},
+				{Key: "response_format", Label: "输出格式", Type: "select", Options: []any{"wav", "mp3", "pcm"}, OptionLabels: map[string]string{"wav": "WAV", "mp3": "MP3", "pcm": "PCM"}, Default: "wav", Required: boolp(false), Quick: true},
+				{Key: "sample_rate", Label: "采样率", Type: "select", Options: []any{48000, 24000}, OptionLabels: map[string]string{"48000": "48 kHz", "24000": "24 kHz"}, Default: 48000},
+				{Key: "channels", Label: "声道", Type: "select", Options: []any{1, 2}, OptionLabels: map[string]string{"1": "单声道 (1)", "2": "立体声双声道 (2)"}, Default: 2},
 			},
 		},
 		// Supporting standard chat & video enhance schemes
@@ -691,7 +735,16 @@ func MatchScheme(modelID, typeName string, schemes []Scheme) Scheme {
 			return s
 		}
 	case "audio":
-		if strings.Contains(ml, "tts") || strings.Contains(ml, "语音") || strings.Contains(ml, "doubao-tts") {
+		switch {
+		case strings.Contains(ml, "qwen") && (strings.Contains(ml, "next") || strings.Contains(ml, "audio-gen") || strings.Contains(tl, "音频生成")):
+			if s, ok := pick("qwen_audio_gen"); ok {
+				return s
+			}
+		case strings.Contains(ml, "qwen") && (strings.Contains(ml, "tts") || strings.Contains(tl, "语音合成")):
+			if s, ok := pick("qwen_tts_3"); ok {
+				return s
+			}
+		case strings.Contains(ml, "tts") || strings.Contains(ml, "语音合成") || strings.Contains(ml, "doubao-tts") || strings.Contains(ml, "seed-tts"):
 			if s, ok := pick("doubao_tts_2"); ok {
 				return s
 			}

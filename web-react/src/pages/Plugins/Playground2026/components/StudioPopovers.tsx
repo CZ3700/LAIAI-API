@@ -1,5 +1,7 @@
-import React, { useMemo, useState } from 'react';
-import { App, Input, Modal, Radio, Slider, Space } from 'antd';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { App, Button, Input, Modal, Radio, Slider, Space } from 'antd';
+import officialVoicesRaw from '../../components/scheme/data/doubaoTts2Voices.json';
 import {
   CheckOutlined,
   CloseOutlined,
@@ -132,6 +134,99 @@ export const AspectRatioGrid: React.FC<{
   </div>
 );
 
+export interface AnchoredStudioPopoverProps {
+  open: boolean;
+  anchorRef: React.RefObject<HTMLElement | null>;
+  align?: 'left' | 'center';
+  preferredWidth: number;
+  preferredHeight: number;
+  onClose: () => void;
+  children: React.ReactNode;
+}
+
+export const AnchoredStudioPopover: React.FC<AnchoredStudioPopoverProps> = ({
+  open,
+  anchorRef,
+  align = 'left',
+  preferredWidth,
+  preferredHeight,
+  onClose,
+  children,
+}) => {
+  const popRef = useRef<HTMLDivElement>(null);
+  const [coords, setCoords] = useState<{ left: number; bottom: number; width: number; maxHeight: number } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setCoords(null);
+      return;
+    }
+    const update = () => {
+      const anchor = anchorRef.current;
+      if (!anchor) return;
+      const rect = anchor.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const width = Math.min(preferredWidth, Math.max(280, vw - 24));
+      const desiredLeft = align === 'center' ? rect.left + rect.width / 2 - width / 2 : rect.left;
+      const left = Math.min(Math.max(12, desiredLeft), Math.max(12, vw - width - 12));
+      const bottom = Math.max(12, vh - rect.top + 10);
+      const maxHeight = Math.min(preferredHeight, Math.max(240, rect.top - 24));
+      setCoords({ left, bottom, width, maxHeight });
+    };
+    update();
+    window.addEventListener('resize', update, { passive: true });
+    window.addEventListener('scroll', update, true);
+    return () => {
+      window.removeEventListener('resize', update);
+      window.removeEventListener('scroll', update, true);
+    };
+  }, [open, anchorRef, align, preferredWidth, preferredHeight]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (popRef.current?.contains(target)) return;
+      if (anchorRef.current?.contains(target)) return;
+      if (target.closest('.ant-select-dropdown, .ant-dropdown, .ant-modal-root, .ant-picker-dropdown')) return;
+      onClose();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open, anchorRef, onClose]);
+
+  if (!open || !coords) return null;
+
+  return createPortal(
+    <div
+      ref={popRef}
+      className="pg26-msp-portal"
+      style={{
+        position: 'fixed',
+        left: coords.left,
+        bottom: coords.bottom,
+        width: coords.width,
+        maxHeight: coords.maxHeight,
+        zIndex: 1050,
+        display: 'flex',
+        flexDirection: 'column',
+      }}
+    >
+      {children}
+    </div>,
+    document.body,
+  );
+};
+
 interface ModelSettingsPanelProps {
   title?: string;
   models: PlaygroundModel[];
@@ -142,6 +237,8 @@ interface ModelSettingsPanelProps {
   onClose?: () => void;
   onReset?: () => void;
   onSavePreset?: () => void;
+  isLocked?: boolean;
+  compactHeight?: number;
   renderParams: () => React.ReactNode;
 }
 
@@ -155,6 +252,8 @@ export const ModelSettingsPanel: React.FC<ModelSettingsPanelProps> = ({
   onClose,
   onReset,
   onSavePreset,
+  isLocked,
+  compactHeight,
   renderParams,
 }) => {
   const { themeMode } = useThemeStore();
@@ -172,7 +271,11 @@ export const ModelSettingsPanel: React.FC<ModelSettingsPanelProps> = ({
   }, [models, tab, search, favoriteMids]);
 
   return (
-    <div className="pg26-theme-scope pg26-msp-panel" data-pg-theme={themeMode === 'light' ? 'light' : 'dark'}>
+    <div
+      className="pg26-theme-scope pg26-msp-panel"
+      data-pg-theme={themeMode === 'light' ? 'light' : 'dark'}
+      style={compactHeight ? { width: '100%', height: '100%', maxHeight: compactHeight } : undefined}
+    >
       <div className="pg26-msp-header">
         <span>{title}</span>
         {onClose && (
@@ -211,34 +314,62 @@ export const ModelSettingsPanel: React.FC<ModelSettingsPanelProps> = ({
               filtered.map((m) => {
                 const isAct = activeModel?.mid === m.mid;
                 const isFav = favoriteMids.has(m.mid);
+                const hasDiscount =
+                  m.global_discount_enabled === 1 &&
+                  typeof m.global_discount === 'number' &&
+                  m.global_discount > 0 &&
+                  m.global_discount < 1;
                 return (
                   <div
                     key={m.mid}
-                    className={`pg26-msp-row ${isAct ? 'is-active' : ''}`}
-                    onClick={() => onSelectModel(m.mid)}
+                    className={`pg26-msp-row-wrap ${isAct ? 'is-active' : ''}`}
                   >
-                    <ProviderMark name={m.provider_name} modelId={m.model_id} size={22} />
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontSize: 13.5, fontWeight: isAct ? 600 : 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {m.name}
-                      </div>
-                      {m.model_id !== m.name && (
-                        <div style={{ fontSize: 11, color: 'var(--pg-text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {m.model_id}
-                        </div>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      className="pg26-icon-btn-sm"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleFavorite(m.mid);
-                      }}
-                      aria-label="收藏模型"
+                    <div
+                      className={`pg26-msp-row ${isAct ? 'is-active' : ''}`}
+                      onClick={() => onSelectModel(m.mid)}
                     >
-                      {isFav ? <StarFilled style={{ color: '#f59e0b', fontSize: 13 }} /> : <StarOutlined style={{ fontSize: 13 }} />}
-                    </button>
+                      <ProviderMark name={m.provider_name} modelId={m.model_id} size={22} />
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontSize: 13.5, fontWeight: isAct ? 600 : 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {m.name}
+                        </div>
+                        {m.model_id !== m.name && (
+                          <div style={{ fontSize: 11, color: 'var(--pg-text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {m.model_id}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="pg26-icon-btn-sm"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleFavorite(m.mid);
+                        }}
+                        aria-label="收藏模型"
+                      >
+                        {isFav ? <StarFilled style={{ color: '#f59e0b', fontSize: 13 }} /> : <StarOutlined style={{ fontSize: 13 }} />}
+                      </button>
+                    </div>
+                    {isAct && (
+                      <div className="pg26-msp-confirm-bar">
+                        <span className="pg26-msp-confirm-meta">
+                          {hasDiscount ? `${(m.global_discount! * 10).toFixed(1)}折` : m.scheme_name || m.scheme_id}
+                        </span>
+                        {onClose && (
+                          <button
+                            type="button"
+                            className="pg26-msp-confirm-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onClose();
+                            }}
+                          >
+                            确认
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })
@@ -278,7 +409,13 @@ export const ModelSettingsPanel: React.FC<ModelSettingsPanelProps> = ({
                     {favoriteMids.has(activeModel.mid) ? <StarFilled style={{ color: '#f59e0b' }} /> : <StarOutlined />}
                   </button>
                   {onSavePreset && (
-                    <button type="button" className="pg26-icon-btn-sm" title="保存参数预设" onClick={onSavePreset}>
+                    <button
+                      type="button"
+                      className="pg26-icon-btn-sm"
+                      title={isLocked ? '已锁定参数预设（点击更新）' : '保存并锁定参数预设'}
+                      style={isLocked ? { color: 'var(--pg-accent)', background: 'var(--pg-accent-soft)' } : undefined}
+                      onClick={onSavePreset}
+                    >
                       <LockOutlined style={{ fontSize: 12 }} />
                     </button>
                   )}
@@ -399,16 +536,22 @@ export const ModelAttributesPanel: React.FC<{
   title?: string;
   model?: PlaygroundModel;
   isFavorite?: boolean;
+  isLocked?: boolean;
+  compactHeight?: number;
   onToggleFavorite?: () => void;
   onReset?: () => void;
   onSavePreset?: () => void;
   onClose?: () => void;
   children: React.ReactNode;
-}> = ({ title = '模型属性', model, isFavorite, onToggleFavorite, onReset, onSavePreset, onClose, children }) => {
+}> = ({ title = '模型属性', model, isFavorite, isLocked, compactHeight, onToggleFavorite, onReset, onSavePreset, onClose, children }) => {
   const { themeMode } = useThemeStore();
   const { message } = App.useApp();
   return (
-    <div className="pg26-theme-scope pg26-attr-panel" data-pg-theme={themeMode === 'light' ? 'light' : 'dark'}>
+    <div
+      className="pg26-theme-scope pg26-attr-panel"
+      data-pg-theme={themeMode === 'light' ? 'light' : 'dark'}
+      style={compactHeight ? { width: '100%', height: '100%', maxHeight: compactHeight } : undefined}
+    >
       <div className="pg26-msp-header">
         <span>{title}</span>
         {onClose && (
@@ -443,7 +586,13 @@ export const ModelAttributesPanel: React.FC<{
                 </button>
               )}
               {onSavePreset && (
-                <button type="button" className="pg26-icon-btn-sm" title="保存参数预设" onClick={onSavePreset}>
+                <button
+                  type="button"
+                  className="pg26-icon-btn-sm"
+                  title={isLocked ? '已锁定参数预设（点击更新）' : '保存并锁定参数预设'}
+                  style={isLocked ? { color: 'var(--pg-accent)', background: 'var(--pg-accent-soft)' } : undefined}
+                  onClick={onSavePreset}
+                >
                   <LockOutlined style={{ fontSize: 12 }} />
                 </button>
               )}
@@ -541,6 +690,39 @@ export interface StudioVoiceItem {
   tags?: string[];
 }
 
+export const DOUBAO_TTS_VOICES: StudioVoiceItem[] = (() => {
+  const raw: any = officialVoicesRaw;
+  const arr = Array.isArray(raw) ? raw : Array.isArray(raw?.voices) ? raw.voices : [];
+  return arr
+    .map((v: any) => ({
+      id: String(v.id || v.voice_type || v.code || ''),
+      name: String(v.name || v.label || v.id || ''),
+      category: String(v.category || v.scene || '通用'),
+      gender: String(v.gender || ''),
+      sample_url: String(v.sample_url || v.preview_url || ''),
+      tags: Array.isArray(v.tags) ? v.tags : [],
+    }))
+    .filter((v: StudioVoiceItem) => v.id);
+})();
+
+export const QWEN_TTS_VOICES: StudioVoiceItem[] = [
+  { id: 'qwen_longanhuan_3_1', name: '龙安欢 3.1', category: '通用', gender: '女声', tags: ['亲切', '自然'] },
+  { id: 'qwen_zhiyue_3_1', name: '知悦 3.1', category: '配音', gender: '女声', tags: ['温柔', '叙事'] },
+  { id: 'qwen_qingyang_3_1', name: '清扬 3.1', category: '通用', gender: '男声', tags: ['播报', '清晰'] },
+  { id: 'qwen_wenrun_3_1', name: '温润男声 3.1', category: '有声', gender: '男声', tags: ['沉稳', '电台'] },
+  { id: 'qwen_chuxia_3_1', name: '初夏 3.1', category: '角色', gender: '女声', tags: ['活力', '青春'] },
+  { id: 'qwen_xinyue_3_1', name: '心悦 3.1', category: '客服', gender: '女声', tags: ['专业', '礼貌'] },
+  { id: 'qwen_mochen_3_1', name: '墨尘 3.1', category: '角色', gender: '男声', tags: ['故事', '低沉'] },
+  { id: 'qwen_lingxi_3_1', name: '灵溪 3.1', category: '教育', gender: '女声', tags: ['舒缓', '讲解'] },
+];
+
+export function getVoicesForCatalog(catalog?: string): StudioVoiceItem[] {
+  if (String(catalog || '').toLowerCase().includes('qwen')) {
+    return QWEN_TTS_VOICES;
+  }
+  return DOUBAO_TTS_VOICES;
+}
+
 const AVATAR_GRADIENTS = [
   'linear-gradient(135deg, #3b82f6, #06b6d4)',
   'linear-gradient(135deg, #8b5cf6, #ec4899)',
@@ -555,21 +737,33 @@ export const VoiceAvatar: React.FC<{ name: string; index?: number; playing?: boo
   playing,
   size = 38,
   onClick,
-}) => (
-  <button
-    type="button"
-    onClick={onClick}
-    className="pg26-voice-avatar"
-    style={{
-      width: size,
-      height: size,
-      background: AVATAR_GRADIENTS[index % AVATAR_GRADIENTS.length],
-    }}
-    title={playing ? '暂停试听' : '试听音色'}
-  >
-    {playing ? <PauseOutlined style={{ fontSize: 14 }} /> : (name || 'V').slice(0, 1)}
-  </button>
-);
+}) => {
+  const style: React.CSSProperties = {
+    width: size,
+    height: size,
+    fontSize: size <= 20 ? 10 : 14,
+    background: AVATAR_GRADIENTS[index % AVATAR_GRADIENTS.length],
+  };
+  const content = playing ? <PauseOutlined style={{ fontSize: 14 }} /> : (name || 'V').slice(0, 1);
+  if (!onClick) {
+    return (
+      <span className="pg26-voice-avatar" style={{ ...style, cursor: 'inherit' }} aria-hidden="true">
+        {content}
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="pg26-voice-avatar"
+      style={style}
+      title={playing ? '暂停试听' : '试听音色'}
+    >
+      {content}
+    </button>
+  );
+};
 
 export const VoiceLibraryBrowser: React.FC<{
   voices: StudioVoiceItem[];
@@ -719,14 +913,31 @@ export const VoiceLibraryModal: React.FC<{
   selectedVoiceId: string;
   favoriteVoiceIds: Set<string>;
   playingVoiceId: string | null;
+  allowClear?: boolean;
   onSelectVoice: (voiceId: string) => void;
   onToggleFavorite: (voiceId: string) => void;
   onAudition: (voice: StudioVoiceItem) => void;
-}> = ({ open, onClose, ...rest }) => (
+}> = ({ open, onClose, allowClear, ...rest }) => (
   <Modal
     open={open}
     onCancel={onClose}
-    title="音色库"
+    title={
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingRight: 28 }}>
+        <span>音色库</span>
+        {allowClear && (
+          <Button
+            size="small"
+            type={!rest.selectedVoiceId ? 'primary' : 'default'}
+            onClick={() => {
+              rest.onSelectVoice('');
+              onClose();
+            }}
+          >
+            不指定音色
+          </Button>
+        )}
+      </div>
+    }
     width={720}
     footer={null}
   >

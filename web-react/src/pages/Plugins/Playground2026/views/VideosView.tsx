@@ -200,10 +200,36 @@ const VideosView: React.FC = () => {
     if (h.modelMid) setModelMid(h.modelMid);
     if (h.ratio) setRatio(h.ratio);
     if (h.resolution) setResolution(h.resolution);
-    if (h.duration) setDuration(h.duration);
+    if (typeof h.duration === 'number') setDuration(h.duration);
+    if (h.firstFrame) setFirstFrame(h.firstFrame);
+    if (h.lastFrame) setLastFrame(h.lastFrame);
+    const combinedRefs: PGAsset[] = [];
+    if (h.sourceAsset) combinedRefs.push(h.sourceAsset);
+    if (h.referenceAssets && h.referenceAssets.length > 0) {
+      for (const a of h.referenceAssets) {
+        if (!combinedRefs.some((x) => x.id === a.id)) combinedRefs.push(a);
+      }
+    }
+    if (combinedRefs.length > 0) {
+      setRefAssets(combinedRefs);
+    }
+    const pv = h.paramValues;
+    if (pv) {
+      if (typeof pv.watermark === 'boolean') setWatermark(pv.watermark);
+      if (typeof pv.return_last_frame === 'boolean') setReturnLastFrame(pv.return_last_frame);
+      if (typeof pv.generate_audio === 'boolean') setGenerateAudio(pv.generate_audio);
+      if (typeof pv.duration === 'number') setDuration(pv.duration);
+      if (typeof pv.ratio === 'string' && pv.ratio) setRatio(pv.ratio);
+      if (typeof pv.resolution === 'string' && pv.resolution) setResolution(pv.resolution);
+    }
     if (h.prompt) setPrompt(h.prompt);
-    if (h.autoSubmit && h.prompt && videoModels.length > 0) {
-      void handleSubmit(h.prompt, h.referenceUrls);
+    const hasMedia = Boolean(h.sourceAsset || h.firstFrame || combinedRefs.length > 0 || (h.referenceUrls && h.referenceUrls.length > 0));
+    if (h.autoSubmit && (h.prompt || hasMedia) && videoModels.length > 0) {
+      const refUrls = [
+        ...(h.sourceAsset ? [h.sourceAsset.file_url] : []),
+        ...(h.referenceUrls || []),
+      ];
+      void handleSubmit(h.prompt || '', refUrls.length > 0 ? refUrls : undefined);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [videoModels.length]);

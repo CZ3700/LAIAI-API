@@ -193,8 +193,17 @@ const AudiosView: React.FC = () => {
     if (!h) return;
     if (h.audioSubMode) setSubMode(h.audioSubMode);
     if (h.modelMid) setModelMid(h.modelMid);
-    if (h.voiceId) setVoiceId(h.voiceId);
+    if (h.voiceId !== undefined) setVoiceId(h.voiceId);
     if (h.format && ['mp3', 'wav', 'pcm'].includes(h.format)) setFormat(h.format as 'mp3' | 'wav' | 'pcm');
+    const pv = h.paramValues;
+    if (pv) {
+      if (typeof pv.speed === 'number') setSpeed(pv.speed);
+      if (typeof pv.sample_rate === 'number') setSampleRate(pv.sample_rate);
+      if (typeof pv.channels === 'number') setChannels(pv.channels);
+      if (pv.response_format === 'mp3' || pv.response_format === 'wav' || pv.response_format === 'pcm') {
+        setFormat(pv.response_format);
+      }
+    }
     if (h.prompt) setText(h.prompt);
     if (h.autoSubmit && h.prompt && audioModels.length > 0) {
       void handleGenerate(h.prompt);
