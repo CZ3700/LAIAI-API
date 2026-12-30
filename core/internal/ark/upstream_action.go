@@ -78,7 +78,7 @@ func CallUpstreamActionRaw(
 		if rerr != nil {
 			return nil, status, rerr
 		}
-		if (status < 200 || status >= 300) && attempt < MaxRateLimitRetries && IsAPIRateLimited(status, string(respBytes)) {
+		if (status < 200 || status >= 300) && !durableAssetDispatch(ctx) && attempt < MaxRateLimitRetries && IsAPIRateLimited(status, string(respBytes)) {
 			ActivateRateLimitThrottle(scope, action)
 			if jerr := cl.sleepRateLimitJitter(ctx, attempt+1); jerr != nil {
 				return respBytes, status, jerr

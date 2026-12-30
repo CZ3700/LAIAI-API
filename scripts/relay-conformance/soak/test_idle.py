@@ -1,0 +1,50 @@
+import json
+import unittest
+
+import idle
+
+
+class PollingAfterIdle(unittest.TestCase):
+    def setUp(self):
+        self.example = dict(
+            entry_ns=998000000, empty_ns=2000000, count=1000, advanced=1000,
+            slots=16, first_ns=1010000000, p95_ns=1800000000, max_ns=2130000000,
+        )
+
+    def test_uses_existing_scheduler_and_fixture(self):
+        loop = (idle.ROOT / idle.LOOP).read_text()
+        test = (idle.ROOT / idle.TEST).read_text()
+        patched = idle.patch(loop, test)
+        self.assertIn("func runTaskLoop(", patched)
+        self.assertIn("runTaskLoop(runCtx, nil,", patched)
+        self.assertIn('t.Errorf("first-poll p95=', patched)
+        self.assertEqual(1, patched.count("time.NewTicker(time.Second)"))
+        for wrong in (
+            test.replace("PollConcurrency = 16", "PollConcurrency = 32"),
+            test.replace("latencies[949] > 2*time.Second", "false"),
+            test.replace("1000 without wakeups", "1000"),
+        ):
+            with self.assertRaises(ValueError):
+                idle.patch(loop, wrong)
+        with self.assertRaises(ValueError):
+            idle.patch(loop.replace("time.NewTicker(time.Second)", "time.NewTicker(0)"), test)
+
+    def test_unobserved_or_incomplete_rounds(self):
+        a = self.example
+        self.assertTrue(idle.passed([a] * idle.ROUNDS, 0))
+        self.assertFalse(idle.passed([a] * idle.ROUNDS, 1))
+        for rows in ([], [a], [a] * (idle.ROUNDS + 1)):
+            self.assertFalse(idle.passed(rows, 0))
+        for k, v in (("count", 999), ("slots", 17), ("advanced", 999), ("entry_ns", 1000),
+                     ("p95_ns", 2000000001), ("max_ns", 122), ("empty_ns", False),
+                     ("first_ns", 450000000)):
+            with self.subTest(k=k):
+                self.assertFalse(idle.passed([dict(a, **{k: v})] * idle.ROUNDS, 0))
+        self.assertTrue(idle.passed([dict(a, p95_ns=2000000000)] * idle.ROUNDS, 0))
+
+    def test_event_filter(self):
+        event = {"Action": "output", "Test": idle.LEAF, "Output": "    file.go:1: IDLE_SAMPLE " + json.dumps(self.example) + "\n"}
+        self.assertEqual(idle.rows([event]), [self.example])
+        self.assertEqual(idle.rows([dict(event, Test="TestSomethingElse"), dict(event, Action="skip")]), [])
+        with self.assertRaises(ValueError):
+            idle.rows([dict(event, Output="IDLE_SAMPLE not-json")])

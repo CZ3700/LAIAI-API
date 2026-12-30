@@ -5,11 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -24,12 +22,6 @@ var (
 	sseReader4KPool = sync.Pool{
 		New: func() any {
 			return bufio.NewReaderSize(nil, sseSmallReadBufSize)
-		},
-	}
-	sseLargeLinePool = sync.Pool{
-		New: func() any {
-			b := make([]byte, 0, 64*1024)
-			return &b
 		},
 	}
 	sseKeepAliveComment = []byte(": keep-alive\n\n")
@@ -84,6 +76,11 @@ var (
 )
 
 type streamRuntimeCfg struct {
+	tailUsage      func(*protocolEvent)
+	grace          time.Duration
+	firstProgress  time.Duration
+	wire           *wireWriter
+	cancelUpstream context.CancelFunc
 	maxDuration    time.Duration
 	chunkIdle      time.Duration
 	heartbeatEvery time.Duration
@@ -122,12 +119,11 @@ func streamRuntimeFrom(ctx context.Context) streamRuntimeCfg {
 	}
 }
 
-// emitStreamError 在流中途异常时给客户端补一个 OpenAI 形态的 error 帧 + [DONE]，
+// emitStreamError 在流中途异常时给客户端补一个 OpenAI 形态的 error 帧，
 // 避免客户端把截断的流误当完整响应（与前端 Playground 的 error 帧探测一致）。
 func emitStreamError(w gin.ResponseWriter, msg string) {
 	b, _ := json.Marshal(gin.H{"error": gin.H{"message": msg, "type": "upstream_error"}})
 	_, _ = w.WriteString("data: " + string(b) + "\n\n")
-	_, _ = w.WriteString("data: [DONE]\n\n")
 	w.Flush()
 }
 
@@ -137,13 +133,15 @@ const (
 	ConverterToAnthropic   = "openai_chat_to_anthropic_messages"
 	ConverterToGemini      = "openai_chat_to_gemini_generate_content"
 	ConverterToOpenAIResp  = "openai_chat_to_openai_responses"
+	ConverterToOllama      = "openai_chat_to_ollama_chat"
 	ProviderAdvancedCustom = "advanced_custom"
 )
 
 // ValidConverter：converter 是否合法（空 = 不用 converter，按 provider）。
 func ValidConverter(c string) bool {
 	switch c {
-	case "", ConverterNone, ConverterToAnthropic, ConverterToGemini, ConverterToOpenAIResp:
+	case "", ConverterNone, ConverterToAnthropic, ConverterToGemini, ConverterToOpenAIResp, ConverterToOllama,
+		ConverterToWenxin, ConverterToZhipuV3, ConverterToPalm:
 		return true
 	}
 	return false
@@ -152,6 +150,11 @@ func ValidConverter(c string) bool {
 // adapterForChannel：渠道级适配器选择。converter 非空（advanced_custom）→ 按 converter 分发；
 // 否则回退按 provider（adapterFor）。
 func adapterForChannel(ch *Channel) adapter {
+	// Registration identifies the family before the target is hydrated.
+	// Fixed-key adapters reject invalid targets at preflight and build time.
+	if CloudKeyProvider(ch.Provider) {
+		return adapterFor(ch.Provider)
+	}
 	switch ch.Converter {
 	case "", ConverterNone:
 		if ch.Converter == ConverterNone { // 显式 none：openai 透传（advanced_custom 常用）
@@ -164,19 +167,29 @@ func adapterForChannel(ch *Channel) adapter {
 		return geminiAdapter{}
 	case ConverterToOpenAIResp:
 		return openaiResponsesAdapter{}
+	case ConverterToOllama:
+		return &ollamaAdapter{}
+	case ConverterToWenxin, ConverterToZhipuV3, ConverterToPalm:
+		return &legacyTextAdapter{converter: ch.Converter}
 	default:
-		return adapterFor(ch.Provider) // 未知 converter：保守回退 provider（admin 写入已校验）
+		return unavailableAdapter{}
 	}
 }
 
 // adapterFor 按渠道 provider 选择适配器：先查档案注册表（providers.go）的 Adapter 字段，
-// 未登记的 provider 按 OpenAI 兼容处理（自建/聚合上游大多说 OpenAI 方言）。
+// 未登记的 provider 必须有显式协议或经过验签的扩展。
 func adapterFor(provider string) adapter {
-	name := provider
-	if p, ok := ProfileFor(provider); ok {
-		name = p.Adapter
+	p, ok := ProfileFor(provider)
+	if !ok {
+		return unavailableAdapter{}
 	}
-	switch name {
+	switch p.Adapter {
+	case "spark_ws":
+		return &sparkAdapter{}
+	case "coze":
+		return &cozeChatAdapter{}
+	case "dify":
+		return &difyChatAdapter{}
 	case "anthropic":
 		return anthropicAdapter{}
 	case "gemini":
@@ -197,12 +210,15 @@ func adapterFor(provider string) adapter {
 }
 
 func sseHeaders(c *gin.Context) {
+	if c.Request != nil && c.Request.TLS != nil && c.Request.ProtoMajor == 1 {
+		streamRuntimeFrom(c.Request.Context()).wire.bindTransport(c.Request)
+	}
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Status(http.StatusOK)
 }
 
-// StreamChunkTimeout：流式 per-chunk 空闲超时（每收到一行重置）。测试可缩短。
+// StreamChunkTimeout：流式 per-chunk 空闲超时（仅合法进度重置）。测试可缩短。
 var StreamChunkTimeout = 120 * time.Second
 
 // StreamMaxDuration：聊天 SSE 会话默认总时长上限（默认 600s，可配置或按渠道覆盖）。
@@ -213,406 +229,3 @@ var StreamHeartbeatInterval = 15 * time.Second
 
 // UpstreamFirstByteTimeout：上游首个响应头到达超时（默认 120s，超时前可切换备用渠道）。
 var UpstreamFirstByteTimeout = 120 * time.Second
-
-const (
-	abortNone int32 = iota
-	abortStall
-	abortMaxDuration
-	abortCanceled
-)
-
-const sseWatchdogShards = 8
-
-type sseWatchEntry struct {
-	startedNano    int64
-	lastActiveNano atomic.Int64
-	lastHBNano     atomic.Int64
-	maxDur         time.Duration
-	chunkIdle      time.Duration
-	heartbeat      time.Duration
-	origClientCtx  context.Context
-	hbWriter       gin.ResponseWriter
-	writeMu        *sync.Mutex
-	closer         io.Closer
-	abortReason    *atomic.Int32
-	closed         atomic.Bool
-}
-
-type sseWatchShard struct {
-	mu      sync.Mutex
-	entries map[*sseWatchEntry]struct{}
-	wakeCh  chan struct{}
-	once    sync.Once
-}
-
-var (
-	globalSSEWatchShards [sseWatchdogShards]sseWatchShard
-	globalSSEWatchSeq    atomic.Uint64
-)
-
-func registerSSEWatch(e *sseWatchEntry) *sseWatchShard {
-	sh := &globalSSEWatchShards[globalSSEWatchSeq.Add(1)%sseWatchdogShards]
-	sh.once.Do(func() {
-		sh.entries = make(map[*sseWatchEntry]struct{}, 64)
-		sh.wakeCh = make(chan struct{}, 1)
-		go sh.run()
-	})
-	sh.mu.Lock()
-	sh.entries[e] = struct{}{}
-	sh.mu.Unlock()
-	select {
-	case sh.wakeCh <- struct{}{}:
-	default:
-	}
-	return sh
-}
-
-func (sh *sseWatchShard) unregister(e *sseWatchEntry) {
-	e.writeMu.Lock()
-	e.closed.Store(true)
-	e.writeMu.Unlock()
-	sh.mu.Lock()
-	delete(sh.entries, e)
-	sh.mu.Unlock()
-}
-
-func (sh *sseWatchShard) run() {
-	timer := time.NewTimer(time.Second)
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
-	}
-	defer timer.Stop()
-
-	var snapshot []*sseWatchEntry
-	for {
-		sh.mu.Lock()
-		n := len(sh.entries)
-		if n == 0 {
-			sh.mu.Unlock()
-			<-sh.wakeCh
-			continue
-		}
-		snapshot = snapshot[:0]
-		if cap(snapshot) < n {
-			snapshot = make([]*sseWatchEntry, 0, n)
-		}
-		for e := range sh.entries {
-			snapshot = append(snapshot, e)
-		}
-		sh.mu.Unlock()
-
-		now := time.Now().UnixNano()
-		nextDelay := time.Second
-		for _, e := range snapshot {
-			if e.closed.Load() {
-				continue
-			}
-			if e.maxDur > 0 {
-				if elapsed := now - e.startedNano; elapsed >= e.maxDur.Nanoseconds() {
-					if e.abortReason.CompareAndSwap(abortNone, abortMaxDuration) {
-						e.writeMu.Lock()
-						if !e.closed.Load() {
-							_ = e.closer.Close()
-						}
-						e.writeMu.Unlock()
-					}
-					continue
-				} else if rem := e.maxDur - time.Duration(elapsed); rem < nextDelay {
-					nextDelay = rem
-				}
-			}
-			lastAct := e.lastActiveNano.Load()
-			if e.chunkIdle > 0 {
-				if idle := now - lastAct; idle >= e.chunkIdle.Nanoseconds() {
-					if e.abortReason.CompareAndSwap(abortNone, abortStall) {
-						e.writeMu.Lock()
-						if !e.closed.Load() {
-							_ = e.closer.Close()
-						}
-						e.writeMu.Unlock()
-					}
-					continue
-				} else if rem := e.chunkIdle - time.Duration(idle); rem < nextDelay {
-					nextDelay = rem
-				}
-			}
-			if e.heartbeat > 0 && e.hbWriter != nil {
-				lastHB := e.lastHBNano.Load()
-				idleAnchor := max(lastAct, lastHB)
-				if since := now - idleAnchor; since >= e.heartbeat.Nanoseconds() {
-					if e.origClientCtx == nil || e.origClientCtx.Err() == nil {
-						if e.writeMu.TryLock() {
-							var werr error
-							if !e.closed.Load() {
-								_, werr = e.hbWriter.Write(sseKeepAliveComment)
-								if werr == nil {
-									e.hbWriter.Flush()
-								}
-							}
-							e.writeMu.Unlock()
-							e.lastHBNano.Store(time.Now().UnixNano())
-							if werr != nil && e.abortReason.CompareAndSwap(abortNone, abortCanceled) {
-								e.writeMu.Lock()
-								if !e.closed.Load() {
-									_ = e.closer.Close()
-								}
-								e.writeMu.Unlock()
-								continue
-							}
-						} else {
-							e.lastHBNano.Store(now)
-						}
-					} else {
-						e.lastHBNano.Store(now)
-					}
-					if e.heartbeat < nextDelay {
-						nextDelay = e.heartbeat
-					}
-				} else if rem := e.heartbeat - time.Duration(since); rem < nextDelay {
-					nextDelay = rem
-				}
-			}
-		}
-		for i := range snapshot {
-			snapshot[i] = nil
-		}
-
-		if nextDelay < 2*time.Millisecond {
-			nextDelay = 2 * time.Millisecond
-		}
-		timer.Reset(nextDelay)
-		select {
-		case <-timer.C:
-		case <-sh.wakeCh:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-		}
-	}
-}
-
-func pumpLines(ctx context.Context, body io.Reader, handle func(line string)) error {
-	return pumpLineBytes(ctx, body, nil, func(raw []byte) error {
-		handle(string(raw))
-		return nil
-	})
-}
-
-// pumpLineBytes streams newline-delimited lines from body with a pooled 4KB bufio.Reader,
-// single-goroutine hot-path reading, optional 15s SSE keep-alive heartbeat, per-chunk idle timeout,
-// and configurable session max duration cutoff.
-func pumpLineBytes(ctx context.Context, body io.Reader, hbWriter gin.ResponseWriter, onLine func(rawLine []byte) error) error {
-	cfg := streamRuntimeFrom(ctx)
-	if hbWriter != nil && cfg.hbWriter == nil {
-		cfg.hbWriter = hbWriter
-	}
-	chunkIdle := cfg.chunkIdle
-	if chunkIdle <= 0 {
-		chunkIdle = StreamChunkTimeout
-	}
-	maxDur := cfg.maxDuration
-	heartbeat := cfg.heartbeatEvery
-
-	closer, hasCloser := body.(io.Closer)
-	if !hasCloser {
-		return pumpLineBytesNoCloser(ctx, body, chunkIdle, maxDur, onLine)
-	}
-
-	startedNano := time.Now().UnixNano()
-	var abortReason atomic.Int32
-	var writeMu sync.Mutex
-
-	watchEntry := &sseWatchEntry{
-		startedNano:   startedNano,
-		maxDur:        maxDur,
-		chunkIdle:     chunkIdle,
-		heartbeat:     heartbeat,
-		origClientCtx: cfg.origClientCtx,
-		hbWriter:      cfg.hbWriter,
-		writeMu:       &writeMu,
-		closer:        closer,
-		abortReason:   &abortReason,
-	}
-	watchEntry.lastActiveNano.Store(startedNano)
-	watchEntry.lastHBNano.Store(startedNano)
-
-	stopCtxCancel := context.AfterFunc(ctx, func() {
-		if abortReason.CompareAndSwap(abortNone, abortCanceled) {
-			writeMu.Lock()
-			if !watchEntry.closed.Load() {
-				_ = closer.Close()
-			}
-			writeMu.Unlock()
-		}
-	})
-	watchShard := registerSSEWatch(watchEntry)
-
-	defer func() {
-		stopCtxCancel()
-		watchShard.unregister(watchEntry)
-	}()
-
-	br := acquireSSEReader4K(body)
-	defer releaseSSEReader4K(br)
-
-	for {
-		line, err := br.ReadSlice('\n')
-		if errors.Is(err, bufio.ErrBufferFull) {
-			bufPtr := sseLargeLinePool.Get().(*[]byte)
-			full := (*bufPtr)[:0]
-			full = append(full, line...)
-			for errors.Is(err, bufio.ErrBufferFull) && len(full) < sseMaxLineBytes {
-				line, err = br.ReadSlice('\n')
-				full = append(full, line...)
-			}
-			if len(full) > sseMaxLineBytes {
-				full = full[:sseMaxLineBytes]
-			}
-			watchEntry.lastActiveNano.Store(time.Now().UnixNano())
-			trimmed := trimLineCRLF(full)
-			writeMu.Lock()
-			cbErr := onLine(trimmed)
-			writeMu.Unlock()
-			if cap(full) <= sseMaxLineBytes {
-				*bufPtr = full[:0]
-				sseLargeLinePool.Put(bufPtr)
-			}
-			if cbErr != nil {
-				if abortReason.CompareAndSwap(abortNone, abortCanceled) {
-					_ = closer.Close()
-				}
-				return nil
-			}
-			if err == io.EOF {
-				return nil
-			}
-			if err != nil {
-				break
-			}
-			continue
-		}
-
-		if len(line) > 0 {
-			watchEntry.lastActiveNano.Store(time.Now().UnixNano())
-			trimmed := trimLineCRLF(line)
-			writeMu.Lock()
-			cbErr := onLine(trimmed)
-			writeMu.Unlock()
-			if cbErr != nil {
-				if abortReason.CompareAndSwap(abortNone, abortCanceled) {
-					_ = closer.Close()
-				}
-				return nil
-			}
-		}
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			switch abortReason.Load() {
-			case abortMaxDuration:
-				return errStreamMaxDuration
-			case abortStall:
-				return errStreamStalled
-			case abortCanceled:
-				return nil
-			}
-			if ctx.Err() != nil {
-				return nil
-			}
-			return fmt.Errorf("%w: %v", errStreamReadFail, err)
-		}
-	}
-
-	switch abortReason.Load() {
-	case abortMaxDuration:
-		return errStreamMaxDuration
-	case abortStall:
-		return errStreamStalled
-	case abortCanceled:
-		return nil
-	}
-	if ctx.Err() != nil {
-		return nil
-	}
-	return nil
-}
-
-func pumpLineBytesNoCloser(ctx context.Context, body io.Reader, chunkIdle, maxDur time.Duration, onLine func(rawLine []byte) error) error {
-	type lineRes struct {
-		data []byte
-		err  error
-	}
-	lines := make(chan lineRes, 16)
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		defer close(lines)
-		br := acquireSSEReader4K(body)
-		defer releaseSSEReader4K(br)
-		for {
-			raw, err := br.ReadBytes('\n')
-			if len(raw) > 0 {
-				select {
-				case lines <- lineRes{data: trimLineCRLF(raw)}:
-				case <-stop:
-					return
-				}
-			}
-			if err != nil {
-				select {
-				case lines <- lineRes{err: err}:
-				case <-stop:
-				}
-				return
-			}
-		}
-	}()
-
-	idleTimer := time.NewTimer(chunkIdle)
-	defer idleTimer.Stop()
-	var maxTimerCh <-chan time.Time
-	if maxDur > 0 {
-		mt := time.NewTimer(maxDur)
-		defer mt.Stop()
-		maxTimerCh = mt.C
-	}
-	for {
-		select {
-		case item, ok := <-lines:
-			if !ok {
-				return nil
-			}
-			if item.data != nil {
-				if cbErr := onLine(item.data); cbErr != nil {
-					return nil
-				}
-				if !idleTimer.Stop() {
-					select {
-					case <-idleTimer.C:
-					default:
-					}
-				}
-				idleTimer.Reset(chunkIdle)
-			}
-			if item.err != nil {
-				if item.err == io.EOF {
-					return nil
-				}
-				return fmt.Errorf("%w: %v", errStreamReadFail, item.err)
-			}
-		case <-idleTimer.C:
-			return errStreamStalled
-		case <-maxTimerCh:
-			return errStreamMaxDuration
-		case <-ctx.Done():
-			return nil
-		}
-	}
-}

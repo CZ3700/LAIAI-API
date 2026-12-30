@@ -13,6 +13,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+
+	"github.com/laiai/laiai-next/core/internal/relay"
 )
 
 // —— 运营设置（0013，运行时可配项） ——
@@ -149,8 +151,13 @@ type settingsCache struct {
 	expiresAt time.Time
 }
 
-// WarmCaches preloads operational settings into memory to eliminate per-request lookups.
+// WarmCaches prepares operational settings and, on gateways, the offline
+// tokenizer before accepting traffic.
 func (s *Server) WarmCaches(ctx context.Context) error {
+	return s.warmCaches(ctx, relay.WarmTokenizer)
+}
+
+func (s *Server) warmCaches(ctx context.Context, warmTokenizer func()) error {
 	if s == nil || s.db == nil {
 		return nil
 	}
@@ -160,7 +167,10 @@ func (s *Server) WarmCaches(ctx context.Context) error {
 	if err := s.refreshSettingsCache(ctx); err != nil {
 		return err
 	}
-	return s.EnsureRoutingNormalizedBackfill(ctx)
+	if s.relay != nil && (s.role == "gateway" || s.role == "all") {
+		warmTokenizer()
+	}
+	return nil
 }
 
 func (s *Server) refreshSettingsCache(ctx context.Context) error {

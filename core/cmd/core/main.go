@@ -20,11 +20,13 @@ import (
 
 	"github.com/laiai/laiai-next/core/internal/alert"
 	"github.com/laiai/laiai-next/core/internal/config"
+	"github.com/laiai/laiai-next/core/internal/dberr"
 	"github.com/laiai/laiai-next/core/internal/dbopen"
 	"github.com/laiai/laiai-next/core/internal/invocation"
 	"github.com/laiai/laiai-next/core/internal/leader"
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/mailer"
+	"github.com/laiai/laiai-next/core/internal/relay"
 	"github.com/laiai/laiai-next/core/internal/server"
 	"github.com/laiai/laiai-next/core/internal/task"
 	"github.com/redis/go-redis/v9"
@@ -43,6 +45,21 @@ func runCore(log *slog.Logger) (code int) {
 	cfg, err := config.Load()
 	if err != nil {
 		log.Error("config load failed", "err", err)
+		return 1
+	}
+	affinityRules, err := relay.ParseAffinityRules(os.Getenv("LAIAI_AFFINITY_RULES_JSON"))
+	if err != nil {
+		log.Error("invalid LAIAI_AFFINITY_RULES_JSON", "err", err)
+		return 1
+	}
+	protocolPolicy, err := relay.ParseProtocolPolicy(os.Getenv("LAIAI_PROTOCOL_DISABLED"), os.Getenv("LAIAI_PROTOCOL_PROBE"))
+	if err != nil {
+		log.Error("protocol configuration invalid", "err", err)
+		return 1
+	}
+	vendors, err := server.ParseVendorIngress(os.Getenv("LAIAI_VENDOR_INGRESS"))
+	if err != nil {
+		log.Error("vendor ingress configuration invalid", "err", err)
 		return 1
 	}
 	cfg.ApplyRuntimeTuning(log)
@@ -80,6 +97,14 @@ func runCore(log *slog.Logger) (code int) {
 		}
 	}
 
+	if cfg.DBCompletionReserve {
+		reserve, err := dberr.EnableCompletionReserve(db)
+		if err != nil {
+			log.Error("unable to reserve one primary PostgreSQL connection for completion writes")
+			return 1
+		}
+		defer reserve.Close()
+	}
 	rec := invocation.NewRecorder(db, log)
 	jobs := newMainJobs()
 	requests := newDrainTracker()
@@ -95,9 +120,11 @@ func runCore(log *slog.Logger) (code int) {
 	var srv *http.Server
 	var apiSrv *server.Server
 	defer func() {
-		log.Info("shutting down")
+		apiSrv.BeginDrain()
+		log.Info("shutting down", "requests", requests.active(), "jobs", jobs.tracker.active())
 		closeAll := func() {
 			apiSrv.CloseUsageCoalescer()
+			apiSrv.StopInvalidations()
 			rec.Close()
 		}
 		if err := shutdownCore(srv, jobs, requests, cancelRequests, closeAll, shutdownBudgets); err != nil {
@@ -113,6 +140,7 @@ func runCore(log *slog.Logger) (code int) {
 	if cfg.RedisAddr != "" {
 		redisPoolSize := max(64, 16*runtime.GOMAXPROCS(0))
 		redisRL = redis.NewClient(&redis.Options{
+			ContextTimeoutEnabled: true,
 			Addr:         cfg.RedisAddr,
 			Password:     cfg.RedisPassword,
 			PoolSize:     redisPoolSize,
@@ -136,23 +164,20 @@ func runCore(log *slog.Logger) (code int) {
 		jobs.goRun(leaderLease.Run)
 	}
 
+	mediaHosts, err := task.ParseMediaHosts(os.Getenv("LAIAI_MEDIA_HOSTS"))
+	if err != nil {
+		log.Error("media host configuration invalid", "err", err)
+		return 1
+	}
 	var taskSvc *task.Service
 	if cfg.Keyring != nil && (cfg.ServesGateway() || cfg.RunsWorker()) {
 		taskSvc = task.NewService(db, cfg.Keyring, log.With("component", "task"))
-		if cfg.RunsWorker() {
-			isPG := db.Dialector.Name() == "postgres"
-			jobs.goRun(func(ctx context.Context) {
-				runWakeLoop(ctx, taskSvc.WakeChan(), 20*time.Second, 2*time.Second, func(ctx context.Context) bool {
-					if !isPG && !leaderLease.IsLeader() {
-						return false
-					}
-					return taskSvc.PollOnce(ctx) > 0
-				})
-			})
-		}
+		taskSvc.MediaHosts = mediaHosts
 	}
 
 	handler, srvInst := server.NewWithServer(db, server.Options{
+		ProtocolPolicy: protocolPolicy,
+		VendorIngress:  vendors,
 		AuthSecret:  cfg.AuthSecret,
 		AdminToken:  cfg.AdminToken,
 		Keyring:     cfg.Keyring,
@@ -169,8 +194,13 @@ func runCore(log *slog.Logger) (code int) {
 		TrustedProxies:           cfg.TrustedProxies,
 		ListenAddr:               cfg.ListenAddr,
 		Role:                     cfg.Role,
+		AffinityRules:            affinityRules,
+		Telemetry:                cfg.Telemetry,
+		Rates:                    cfg.Rates,
+		Capacity:                 cfg.Capacity,
 		MaxInflightRequests:      cfg.MaxInflightRequests,
 		ChannelMaxConcurrent:     cfg.ChannelMaxConcurrent,
+		DispatchLimit:            cfg.DispatchLimit,
 		StreamMaxDuration:        cfg.StreamMaxDuration,
 		UpstreamFirstByteTimeout: cfg.UpstreamFirstByteTimeout,
 		StreamChunkIdleTimeout:   cfg.StreamChunkIdleTimeout,
@@ -180,7 +210,34 @@ func runCore(log *slog.Logger) (code int) {
 	})
 	apiSrv = srvInst
 	rec.SetLocation(apiSrv.SiteLocation)
+	if cfg.RunsWorker() && taskSvc != nil {
+		if !taskSvc.WorkerReady() {
+			log.Error("worker task dependencies unavailable")
+			return 1
+		}
+		isPG := db.Dialector.Name() == "postgres"
+		jobs.goRun(func(ctx context.Context) {
+			runTaskLoop(ctx, taskSvc.WakeChan(), func(ctx context.Context) {
+				if ctx.Err() == nil && (isPG || leaderLease.IsLeader()) {
+					taskSvc.PollOnce(requestCtx)
+				}
+			})
+		})
+		if isPG {
+			jobs.goRun(func(ctx context.Context) {
+				runTaskLoop(ctx, nil, func(ctx context.Context) {
+					if ctx.Err() == nil {
+						taskSvc.DeliverOnce(requestCtx, 32)
+					}
+				})
+			})
+		}
+	}
 	jobs.goRun(apiSrv.RunClusterHeartbeat)
+	jobs.goRun(apiSrv.RunRouteSync)
+	if cfg.ServesGateway() {
+		jobs.goRun(func(ctx context.Context) { apiSrv.RunRouteFeedback(ctx, cfg.AdaptiveMode) })
+	}
 	if cfg.ServesGateway() || cfg.ServesAdmin() {
 		apiSrv.EnableUsageCoalescing(200 * time.Millisecond)
 		if err := apiSrv.WarmCaches(stopCtx); err != nil {
@@ -189,6 +246,7 @@ func runCore(log *slog.Logger) (code int) {
 	}
 
 	if cfg.RunsWorker() {
+		jobs.goRun(apiSrv.RunResponseRecovery)
 		jobs.goRun(func(ctx context.Context) {
 			runWakeLoop(ctx, apiSrv.NotifyWakeChan(), 60*time.Second, 5*time.Second, func(ctx context.Context) bool {
 				if !leaderLease.IsLeader() {
@@ -204,9 +262,6 @@ func runCore(log *slog.Logger) (code int) {
 
 		jobs.goRun(func(ctx context.Context) {
 			runStartupLeaderInit(ctx, leaderLease, log, func(ctx context.Context) {
-				if err := apiSrv.EnsureRoutingNormalizedBackfill(ctx); err != nil {
-					log.Warn("startup routing normalized backfill failed", "err", err)
-				}
 				stuckCutoff := stuckHoldCutoff(time.Now(), cfg.StreamMaxDuration)
 				if n, err := ledger.SweepStuckHolds(db.WithContext(ctx), "usage", stuckCutoff, 500); err != nil {
 					log.Error("startup stuck hold sweep failed", "err", err)
@@ -271,16 +326,7 @@ func runCore(log *slog.Logger) (code int) {
 				} else if n > 0 {
 					log.Warn("released stuck relay holds", "count", n)
 				}
-				if drifts, err := ledger.CheckDrift(db.WithContext(ctx)); err != nil {
-					log.Error("ledger drift check failed", "err", err)
-				} else {
-					for _, d := range drifts {
-						log.Error("LEDGER DRIFT DETECTED — manual reconcile needed",
-							"account", d.AccountID, "org", d.OrgID, "type", d.Type,
-							"posted_stored", d.PostedStored.String(), "posted_derived", d.PostedDerived.String(), "posted_drift", d.PostedDrift().String(),
-							"held_stored", d.HeldStored.String(), "held_derived", d.HeldDerived.String(), "held_drift", d.HeldDrift().String())
-					}
-				}
+				checkLedgerDrift(db.WithContext(ctx), log)
 			})
 		})
 
@@ -359,6 +405,29 @@ func runCore(log *slog.Logger) (code int) {
 	return shutdownExitCode(err, nil)
 }
 
+func checkLedgerDrift(db *gorm.DB, log *slog.Logger) {
+	drifts, err := ledger.CheckDrift(db)
+	if err != nil {
+		log.Error("ledger drift check failed", "err", err)
+		return
+	}
+	for _, d := range drifts {
+		logAccountDrift(log, d)
+	}
+}
+
+func logAccountDrift(log *slog.Logger, d ledger.AccountDrift) {
+	if d.MissingAccount {
+		log.Error("LEDGER ACCOUNT MISSING — manual reconcile needed", "account", d.AccountID,
+			"posted_derived", d.PostedDerived.String(), "held_derived", d.HeldDerived.String())
+		return
+	}
+	log.Error("LEDGER DRIFT DETECTED — manual reconcile needed",
+		"account", d.AccountID, "org", d.OrgID, "type", d.Type,
+		"posted_stored", d.PostedStored.String(), "posted_derived", d.PostedDerived.String(), "posted_drift", d.PostedDrift().String(),
+		"held_stored", d.HeldStored.String(), "held_derived", d.HeldDerived.String(), "held_drift", d.HeldDrift().String())
+}
+
 func stuckHoldCutoff(now time.Time, streamMax time.Duration) time.Time {
 	window := max(30*time.Minute, streamMax+15*time.Minute)
 	return now.UTC().Add(-window)
@@ -385,16 +454,7 @@ func runHourlyMaintenance(ctx context.Context, db *gorm.DB, apiSrv *server.Serve
 	if ctx.Err() != nil {
 		return
 	}
-	if drifts, err := ledger.CheckDrift(db.WithContext(ctx)); err != nil {
-		log.Error("ledger drift check failed", "err", err)
-	} else {
-		for _, d := range drifts {
-			log.Error("LEDGER DRIFT DETECTED — manual reconcile needed",
-				"account", d.AccountID, "org", d.OrgID, "type", d.Type,
-				"posted_stored", d.PostedStored.String(), "posted_derived", d.PostedDerived.String(), "posted_drift", d.PostedDrift().String(),
-				"held_stored", d.HeldStored.String(), "held_derived", d.HeldDerived.String(), "held_drift", d.HeldDrift().String())
-		}
-	}
+	checkLedgerDrift(db.WithContext(ctx), log)
 	if ctx.Err() != nil {
 		return
 	}
@@ -431,6 +491,21 @@ func runHourlyMaintenance(ctx context.Context, db *gorm.DB, apiSrv *server.Serve
 		log.Warn("ark asset retention cleanup failed", "err", err)
 	} else if deleted > 0 {
 		log.Info("ark expired assets cleaned", "deleted", deleted)
+	}
+}
+
+// Wake-ups are optional. A fixed idle scan always recovers due jobs.
+func runTaskLoop(ctx context.Context, wake <-chan struct{}, step func(context.Context)) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		step(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-wake:
+		case <-ticker.C:
+		}
 	}
 }
 

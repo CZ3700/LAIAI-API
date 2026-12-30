@@ -1,0 +1,427 @@
+// Build in an isolated test namespace alongside the two gateway versions.
+// Only a harness-generated SAMPLE_ADMIN and synthetic users are accepted.
+// No production hosts, credentials, response bodies or snapshots are used.
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/csv"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	admin  = "127.0.0.1:19111"
+	gw1    = "127.0.0.1:19112"
+	gw2    = "127.0.0.1:19113"
+	worker = "127.0.0.1:19114"
+	mock   = "127.0.0.1:19119"
+	model  = "test-model"
+)
+
+var client = &http.Client{
+	Timeout:       12 * time.Second,
+	Transport:     &http.Transport{Proxy: nil, DisableCompression: true},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+type record = map[string]any
+
+var dispatches, streams, malformed atomic.Int32
+
+func require(ok bool, msg string, args ...any) {
+	if !ok {
+		fmt.Fprintf(os.Stderr, "FAIL "+msg+"\n", args...)
+		os.Exit(1)
+	}
+}
+
+func sample() string {
+	b := make([]byte, 24)
+	_, err := rand.Read(b)
+	require(err == nil, "sample entropy unavailable")
+	return hex.EncodeToString(b)
+}
+
+func request(target, path string, body record, auth string) (int, string) {
+	var buf []byte
+	method := http.MethodGet
+	if body != nil {
+		method = http.MethodPost
+		buf, _ = json.Marshal(body)
+	}
+	r, err := http.NewRequest(method, "http://"+target+path, bytes.NewReader(buf))
+	require(err == nil, "fixed request construction failed")
+	if auth == "sample-admin" {
+		r.Header.Set("X-Admin-Token", os.Getenv("SAMPLE_ADMIN"))
+	} else if auth != "" {
+		r.Header.Set("Authorization", "Bearer "+auth)
+	}
+	if body != nil {
+		r.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := client.Do(r)
+	if err != nil {
+		return 0, ""
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return -1, ""
+	}
+	return resp.StatusCode, string(data)
+}
+
+func expect(target, path string, body record, auth string, want int) string {
+	code, s := request(target, path, body, auth)
+	require(code == want, "%s %s want=%d got=%d", target, path, want, code)
+	return s
+}
+
+func jsonBody(s string) record {
+	m := record{}
+	require(json.Unmarshal([]byte(s), &m) == nil, "malformed JSON")
+	return m
+}
+
+func stringKey(v any, label string) string {
+	s, ok := v.(string)
+	require(ok && len(s) >= 12, "missing %s", label)
+	return s
+}
+
+func ready(addr, role string) {
+	deadline := time.Now().Add(34 * time.Second)
+	last := 0
+	for time.Now().Before(deadline) {
+		n, data := request(addr, "/readyz", nil, "")
+		last = n
+		if n == 200 {
+			state := jsonBody(data)
+			require(state["role"] == role && state["status"] == "ready", "wrong role %s at %s", role, addr)
+			require(jsonBody(expect(addr, "/healthz", nil, "", 200))["status"] == "ok", "liveness %s", role)
+			fmt.Println("PASS live ready", role, addr)
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	require(false, "readiness role=%s status=%d", role, last)
+}
+
+func stub(secret string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		dispatches.Add(1)
+		var payload record
+		if r.Method != "POST" || r.URL.Path != "/v1/chat/completions" ||
+			r.Header.Get("Authorization") != "Bearer "+secret ||
+			json.NewDecoder(io.LimitReader(r.Body, 32768)).Decode(&payload) != nil || payload["model"] != model {
+			malformed.Add(1)
+			http.Error(w, "invalid synthetic dispatch", 400)
+			return
+		}
+		usage := record{"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28}
+		if payload["stream"] == true {
+			streams.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			frame := func(choices []record, u record) {
+				data := record{"id": "chatcmpl-sample", "object": "chat.completion.chunk", "model": model, "choices": choices}
+				if u != nil {
+					data["usage"] = u
+				}
+				raw, _ := json.Marshal(data)
+				fmt.Fprintf(w, "data: %s\n\n", raw)
+				w.(http.Flusher).Flush()
+			}
+			frame([]record{{"index": 0, "delta": record{"role": "assistant", "content": "part-one"}}}, nil)
+			frame([]record{{"index": 0, "delta": record{"content": "part-two"}, "finish_reason": "stop"}}, nil)
+			frame([]record{}, usage)
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(record{
+			"id": "chatcmpl-sample", "object": "chat.completion", "model": model,
+			"choices": []record{{"index": 0, "message": record{"role": "assistant", "content": "synthetic-answer"}, "finish_reason": "stop"}},
+			"usage":   usage,
+		})
+	}
+}
+
+// The test process remains in an isolated loopback namespace during the
+// cutover. Its synthetic credentials never leave process memory.
+func checkpoint(tag string) {
+	flag := "/tmp/" + tag
+	out, err := os.OpenFile(flag+".done", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	require(err == nil && out.Close() == nil, "marker phase %s", tag)
+	deadline := time.Now().Add(180 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(flag + ".next"); err == nil {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	require(false, "phase %s did not advance", tag)
+}
+
+func checkReady() {
+	ready(admin, "admin")
+	ready(gw1, "gateway")
+	ready(gw2, "gateway")
+	ready(worker, "worker")
+}
+
+func seeBalance(token, want string) {
+	data := jsonBody(expect(admin, "/api/balance", nil, token, 200))
+	require(fmt.Sprint(data["balance"]) == want && fmt.Sprint(data["held"]) == "0", "synthetic balance or hold mismatch want=%s", want)
+}
+
+func catalogs(key string) {
+	for _, gw := range []string{gw1, gw2} {
+		until := time.Now().Add(20 * time.Second)
+		for {
+			n, data := request(gw, "/v1/models", nil, key)
+			if n == 200 && strings.Contains(data, "\""+model+"\"") {
+				break
+			}
+			require(time.Now().Before(until), "catalog %s status=%d", gw, n)
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
+}
+
+func verifyKnownUser(login record, org float64, first, key, balance string) {
+	user := jsonBody(expect(admin, "/api/auth/login", login, "", 200))
+	token := stringKey(user["token"], "account login")
+	require(user["org_id"] == org, "organization changed")
+	seeBalance(first, balance)
+	seeBalance(token, balance)
+	require(strings.Contains(expect(admin, "/api/keys", nil, token, 200), "kernel-isolated"), "existing key not listed")
+	expect(admin, "/api/me", nil, token, 200)
+	catalogs(key)
+}
+
+func deliver(gw, key string, stream bool, desired int32) {
+	body := record{"model": model, "max_tokens": 100, "messages": []record{{"role": "user", "content": "synthetic continuity check"}}}
+	if stream {
+		body["stream"] = true
+		body["stream_options"] = record{"include_usage": true}
+	}
+	answer := expect(gw, "/v1/chat/completions", body, key, 200)
+	if stream {
+		first, second, done := strings.Index(answer, "part-one"), strings.Index(answer, "part-two"), strings.Index(answer, "[DONE]")
+		require(first >= 0 && second > first && done > second && strings.Count(answer, "[DONE]") == 1, "stream incomplete")
+	} else {
+		require(strings.Contains(answer, "synthetic-answer"), "json response missing")
+		usage, ok := jsonBody(answer)["usage"].(map[string]any)
+		require(ok && usage["prompt_tokens"] == float64(20) && usage["completion_tokens"] == float64(8), "usage mismatch")
+	}
+	require(dispatches.Load() == desired && malformed.Load() == 0, "upstream count mismatch at %d", desired)
+}
+
+type publicEntry struct {
+	ID         uint64
+	LogID      string `json:"log_id"`
+	RequestID  string `json:"request_id"`
+	KeyID      uint64 `json:"api_key_id"`
+	Model      string
+	Status     string
+	HTTP       int `json:"status_code"`
+	Stream     int `json:"is_stream"`
+	Prompt     int `json:"prompt_tokens"`
+	Completion int `json:"completion_tokens"`
+	Cost       float64
+}
+
+type logPage struct {
+	Data   []publicEntry
+	Total  int
+	Cost   float64 `json:"total_cost"`
+	Source string  `json:"data_source"`
+}
+
+type sessionPair struct{ owner, other string }
+
+func (p sessionPair) readPage(auth string) logPage {
+	code, body := request(admin, "/api/v1/logs?scope=self", nil, auth)
+	var result logPage
+	require(code == http.StatusOK && json.Unmarshal([]byte(body), &result) == nil && len(result.Data) == result.Total, "personal log list status=%d", code)
+	for _, key := range []string{"request_content", "response_content", "upstream_req_content", "billing_detail", "org_id", "upstream_request_id"} {
+		require(!strings.Contains(body, "\""+key+"\""), "personal log list contains a private field")
+	}
+	return result
+}
+
+func checkCSV(auth string, rows map[string]publicEntry) {
+	code, body := request(admin, "/api/v1/logs/export?scope=self", nil, auth)
+	csvRows, err := csv.NewReader(strings.NewReader(body)).ReadAll()
+	require(code == 200 && err == nil && len(csvRows) == len(rows)+1 && len(csvRows[0]) == 8 && csvRows[0][1] == "log_id", "export inconsistent")
+	seen := map[string]bool{}
+	for _, r := range csvRows[1:] {
+		item, ok := rows[r[1]]
+		fee, e := strconv.ParseFloat(r[7], 64)
+		require(ok && !seen[r[1]] && r[2] == item.Model && r[3] == strconv.Itoa(item.HTTP) &&
+			r[5] == strconv.Itoa(item.Prompt) && r[6] == strconv.Itoa(item.Completion) && e == nil && fee == item.Cost, "export row mismatch")
+		seen[r[1]] = true
+	}
+}
+
+func (p sessionPair) detail(row publicEntry) {
+	path := "/api/v1/logs/" + strconv.FormatUint(row.ID, 10) + "/detail"
+	status, body := request(admin, path, nil, p.owner)
+	var detail publicEntry
+	require(status == 200 && json.Unmarshal([]byte(body), &detail) == nil && row == detail, "owner detail mismatch status=%d", status)
+	require(!strings.Contains(body, "\"upstream_req_content\""), "owner saw private provider payload")
+	status, other := request(admin, path, nil, p.other)
+	require(status == 404 && !strings.Contains(other, row.RequestID), "other organization detail status=%d", status)
+}
+
+// The first database and the upgraded one will be independently restored.
+// Copies of the request identities are kept only in this process.
+func (p sessionPair) history(phase string, known map[string]publicEntry, additional int, upgraded bool) map[string]publicEntry {
+	want := len(known)
+	if additional >= 0 {
+		want++
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	var list logPage
+	for {
+		list = p.readPage(p.owner)
+		if list.Total >= want || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	require(list.Total == want, "log count phase=%s want=%d got=%d", phase, want, list.Total)
+	if upgraded {
+		require(list.Source == "combined", "unexpected upgraded log source")
+	}
+	require(list.Cost == float64((want-1)*88)/1e6, "log cost phase=%s", phase)
+	seen := map[string]publicEntry{}
+	ids := map[uint64]bool{}
+	var keyID uint64
+	for _, item := range list.Data {
+		_, exists := seen[item.RequestID]
+		require(!exists && !ids[item.ID] && item.ID > 0 && item.RequestID != "" && item.LogID == item.RequestID, "duplicate or missing log identity")
+		if prior, found := known[item.RequestID]; found {
+			require(prior == item, "log changed across phases")
+		} else {
+			require(additional >= 0 && item.Stream == additional, "unexpected new log")
+			additional = -1
+		}
+		if item.ID != 900003 {
+			require(item.Model == model && item.KeyID > 0 && item.Status == "success" && item.HTTP == 200 && item.Prompt == 20 && item.Completion == 8 && item.Cost == 0.000088, "unexpected chat metadata")
+			require(keyID == 0 || keyID == item.KeyID, "owner key changed")
+			keyID = item.KeyID
+		}
+		p.detail(item)
+		seen[item.RequestID] = item
+		ids[item.ID] = true
+	}
+	for id := range known {
+		_, ok := seen[id]
+		require(ok, "old log missing")
+	}
+	require(additional == -1 && ids[900003], "missing delivery or archive")
+	checkCSV(p.owner, seen)
+	require(p.readPage(p.other).Total == 0, "unexpected logs for second organization")
+	checkCSV(p.other, nil)
+	fmt.Printf("PASS history phase=%s rows=%d\n", phase, want)
+	return seen
+}
+
+func isolated() {
+	interfaces, err := net.Interfaces()
+	require(err == nil && len(interfaces) > 0, "missing loopback namespace")
+	for _, iface := range interfaces {
+		require(iface.Flags&net.FlagLoopback != 0, "loopback-only namespace required")
+	}
+}
+
+func main() {
+	isolated()
+	control, err := hex.DecodeString(os.Getenv("SAMPLE_ADMIN"))
+	require(len(os.Args) == 1 && err == nil && len(control) == 32, "isolated harness only")
+	secret := "sample-" + sample()
+	ln, err := net.Listen("tcp", mock)
+	require(err == nil, "synthetic provider listener")
+	up := &http.Server{Handler: stub(secret), ReadHeaderTimeout: 2 * time.Second, WriteTimeout: 5 * time.Second}
+	go func() { _ = up.Serve(ln) }()
+	defer up.Close()
+	checkReady()
+	expect(admin, "/api/admin/channels", record{
+		"name": "kernel-isolated", "provider": "openai", "base_url": "http://" + mock + "/v1",
+		"api_key": secret, "models": []string{model}, "weight": 100, "priority": 1,
+	}, "sample-admin", 201)
+	expect(admin, "/api/admin/model-prices", record{"model": model, "input_usd_per_1m": "2", "output_usd_per_1m": "6"}, "sample-admin", 200)
+	login := record{"email": "continuity@example.test", "password": "Sample-" + sample()}
+	expect(admin, "/api/auth/register", login, "", 201)
+	user := jsonBody(expect(admin, "/api/auth/login", login, "", 200))
+	token := stringKey(user["token"], "sample login")
+	org, ok := user["org_id"].(float64)
+	require(ok && org > 0, "sample org")
+	key := stringKey(jsonBody(expect(admin, "/api/keys", record{"name": "kernel-isolated"}, token, 201))["key"], "sample key")
+	grant := record{"org_id": org, "amount_usd": "10", "reason": "isolated continuity check", "idempotency_key": "continuity-credit-01"}
+	expect(admin, "/api/admin/credits", grant, "sample-admin", 200)
+	verifyKnownUser(login, org, token, key, "10")
+	second := record{"email": "unrelated@example.test", "password": "Sample-" + sample()}
+	expect(admin, "/api/auth/register", second, "", 201)
+	profile := jsonBody(expect(admin, "/api/auth/login", second, "", 200))
+	otherOrg, ok := profile["org_id"].(float64)
+	require(ok && otherOrg > 0 && otherOrg != org, "missing second organization")
+	pair := sessionPair{token, stringKey(profile["token"], "second user")}
+	checkpoint("registered")
+	archive := publicEntry{ID: 900003, RequestID: "kernel-owner-archive", LogID: "kernel-owner-archive", Model: "prior-model", Status: "success", HTTP: 200}
+	deliver(gw1, key, false, 1)
+	original := pair.history("old", map[string]publicEntry{archive.RequestID: archive}, 0, false)
+	seeBalance(token, "9.999912")
+	fmt.Println("PASS original image login, credit, key and JSON at 0011")
+	checkpoint("old")
+	checkReady()
+	verifyKnownUser(login, org, token, key, "9.999912")
+	pair.history("upgraded", original, -1, true)
+	deliver(gw2, key, true, 2)
+	current := pair.history("current", original, 1, true)
+	seeBalance(token, "9.999824")
+	require(streams.Load() == 1, "SSE count")
+	fmt.Println("PASS preserved auth, user, org, key, channel and SSE after upgrade")
+	checkpoint("new")
+	checkReady()
+	verifyKnownUser(login, org, token, key, "9.999912")
+	pair.history("restored", original, -1, false)
+	deliver(gw2, key, false, 3)
+	recovery := pair.history("recovery", original, 0, false)
+	for id := range recovery {
+		if _, ok := original[id]; !ok {
+			_, found := current[id]
+			require(!found, "new request overwritten")
+		}
+	}
+	seeBalance(token, "9.999824")
+	require(streams.Load() == 1, "unexpected restore dispatch")
+	fmt.Println("PASS pre-cutover backup restored to a separate 0011 sample, original image and key delivered JSON")
+	checkpoint("restored")
+	checkReady()
+	verifyKnownUser(login, org, token, key, "9.999824")
+	pair.history("latest", current, -1, true)
+	deliver(gw1, key, false, 4)
+	final := pair.history("final", current, 0, true)
+	for id := range final {
+		if _, ok := original[id]; !ok {
+			_, found := recovery[id]
+			require(!found, "restore histories crossed")
+		}
+	}
+	seeBalance(token, "9.999736")
+	require(streams.Load() == 1, "unexpected post-write dispatch")
+	fmt.Println("PASS current snapshot includes upgraded SSE and a new independent JSON debit")
+}

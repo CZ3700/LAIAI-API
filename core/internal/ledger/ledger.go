@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -205,6 +206,7 @@ const (
 
 var (
 	ErrInsufficientBalance = errors.New("ledger: insufficient available balance")
+	ErrAccountBinding      = errors.New("ledger: account binding changed during reservation")
 	ErrHoldNotActive       = errors.New("ledger: hold is not active")
 	ErrCaptureExceedsHold  = errors.New("ledger: capture amount exceeds hold amount")
 	ErrInvalidInput        = errors.New("ledger: invalid input")
@@ -278,16 +280,18 @@ func ensureAccountAt(tx *gorm.DB, orgID uint64, accType string, shard int) (*Acc
 	acc := &Account{OrgID: orgID, Type: accType, Shard: shard}
 	err := tx.Where("org_id = ? AND type = ? AND shard = ?", orgID, accType, shard).First(acc).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		if cerr := tx.Create(acc).Error; cerr != nil {
-			if isDuplicate(cerr) { // 并发创建竞态：另一事务先建成，重读
-				err = tx.Where("org_id = ? AND type = ? AND shard = ?", orgID, accType, shard).First(acc).Error
-			} else {
-				return nil, cerr
-			}
-		} else {
-			putOrgMetaCached(tx, orgID, accType, 0, shard, acc.ID)
+		// A duplicate insert aborts a PostgreSQL transaction. Let the
+		// unique key arbitrate concurrent first use, then re-read the winner.
+		created := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(acc)
+		if created.Error != nil {
+			return nil, created.Error
+		}
+		if created.RowsAffected != 0 {
+			// An enclosing transaction may still roll back the new ID. Only
+			// publish hints on a successful lookup of an existing account.
 			return acc, nil
 		}
+		err = tx.Where("org_id = ? AND type = ? AND shard = ?", orgID, accType, shard).First(acc).Error
 	}
 	if err != nil {
 		return nil, err
@@ -364,26 +368,7 @@ func CreateHoldSharded(tx *gorm.DB, orgID uint64, accType, shardKey string, in H
 		putOrgMetaCached(tx, orgID, accType, n, 0, 0)
 	}
 	if n <= 1 {
-		if cachedAcc0 != 0 {
-			in.AccountID = cachedAcc0
-			h, already, herr := CreateHold(tx, in)
-			if herr == nil || !errors.Is(herr, ErrInsufficientBalance) {
-				return h, already, herr
-			}
-			// Guard against stale cached account_id: verify row exists; if missing, invalidate and fall through.
-			var existID uint64
-			if tx.Model(&Account{}).Select("id").Where("id = ?", cachedAcc0).Take(&existID).Error == nil && existID != 0 {
-				return nil, false, ErrInsufficientBalance
-			}
-			InvalidateOrgMetaCache(tx, orgID)
-		}
-		acc, e := ensureAccountAt(tx, orgID, accType, 0)
-		if e != nil {
-			return nil, false, e
-		}
-		putOrgMetaCached(tx, orgID, accType, n, 0, acc.ID)
-		in.AccountID = acc.ID
-		return CreateHold(tx, in)
+		return reserveOnShard(tx, orgID, accType, 0, cachedAcc0, in)
 	}
 	for attempt, shard := range shardOrder(shardForKey(shardKey, n), n) {
 		accID := getOrgShardAccountCached(tx, orgID, accType, shard)
@@ -393,14 +378,12 @@ func CreateHoldSharded(tx *gorm.DB, orgID uint64, accType, shardKey string, in H
 				return nil, false, e
 			}
 			accID = acc.ID
-			putOrgMetaCached(tx, orgID, accType, n, shard, accID)
 		}
-		in.AccountID = accID
 		sp := "sp_" + strconv.Itoa(attempt) // 受控字符（绝不拼 shardKey）
 		if e := tx.SavePoint(sp).Error; e != nil {
 			return nil, false, e
 		}
-		h, already, herr := CreateHold(tx, in)
+		h, already, herr := reserveOnShard(tx, orgID, accType, shard, accID, in)
 		if herr == nil {
 			return h, already, nil // 成功 或 幂等命中：直接返回，不再换片
 		}
@@ -412,6 +395,37 @@ func CreateHoldSharded(tx *gorm.DB, orgID uint64, accType, shardKey string, in H
 		}
 	}
 	return nil, false, ErrInsufficientBalance // 各片皆不足 = 全 org 真不足
+}
+
+// A cached row can have come from an uncommitted account creation. Treat
+// it as a hint only. A miss must leave no newly inserted hold in this
+// transaction before retrying the authoritative account lookup.
+func reserveOnShard(tx *gorm.DB, orgID uint64, accType string, shard int, cachedID uint64, in HoldInput) (*Hold, bool, error) {
+	if cachedID != 0 && !tx.DryRun && (tx.Dialector.Name() == "postgres" || tx.Dialector.Name() == "sqlite") {
+		in.AccountID = cachedID
+		binding := &Account{OrgID: orgID, Type: accType, Shard: shard}
+		h, replay, err := createHold(tx, in, binding)
+		if !errors.Is(err, errStaleAccountHint) {
+			return h, replay, err
+		}
+		InvalidateOrgMetaCache(tx, orgID)
+		// An ID that still exists but no longer authorizes the insert is
+		// not a missing account. Do not provision a new zero balance and
+		// turn an ownership conflict into an insufficient-funds response.
+		err = tx.Select("id").Where("id = ?", cachedID).Take(&Account{}).Error
+		if err == nil {
+			return nil, false, ErrAccountBinding
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, false, err
+		}
+	}
+	acc, err := ensureAccountAt(tx, orgID, accType, shard)
+	if err != nil {
+		return nil, false, err
+	}
+	in.AccountID = acc.ID
+	return CreateHold(tx, in)
 }
 
 // OrgAvailable 返回 (org,type) 跨所有分片的可用余额之和（Σ posted - held）。读路径与回退判定复用。
@@ -538,12 +552,16 @@ func Post(tx *gorm.DB, in PostInput) (*JournalEntry, bool, error) {
 	}
 	// 先插 journal（UNIQUE(idempotency_key) 是并发幂等 tripwire），再条件过账：
 	// 只有赢得 INSERT 的事务才继续改余额，杜绝并发同键双重过账。
-	if err := tx.Create(entry).Error; err != nil {
+	result := tx.Create(entry)
+	if err := result.Error; err != nil {
 		if isDuplicate(err) {
 			prior, ferr := findEntryByIdem(tx, in.IdempotencyKey)
 			return prior, true, ferr
 		}
 		return nil, false, err
+	}
+	if result.RowsAffected != 1 {
+		return nil, false, errors.New("ledger: posting missing journal entry")
 	}
 	// 条件过账：posted += delta。debit 且不允许负 → 守卫 posted+delta-held>=0（held 已预留，
 	// 不可被 debit 挪用）；credit/grant/AllowNegative → 无守卫必成功。守卫把参数折进算术（见 applyBalanceDelta）。
@@ -578,6 +596,63 @@ type HoldInput struct {
 
 // CreateHold 三原语之一：冻结可用余额。返回 (hold, alreadyApplied, error)。
 func CreateHold(tx *gorm.DB, in HoldInput) (*Hold, bool, error) {
+	return createHold(tx, in, nil)
+}
+
+var errStaleAccountHint = errors.New("ledger: account hint no longer resolves")
+
+func reserveHoldBalance(tx *gorm.DB, h *Hold, binding *Account) (bool, error) {
+	// A warm credit-account hint can be checked in the insert. Only use the
+	// stored amount for the delta when it is exactly representable at scale 8.
+	if binding != nil && (h.RefType == "usage" || h.RefType == "realtime") && binding.Type == AccountUserCredit &&
+		tx.Dialector.Name() == "postgres" && h.Amount.Equal(h.Amount.Round(8)) {
+		n, _, err := applyBalanceDeltaInternal(tx, balanceDelta{reserve: &usageReservation{hold: h, binding: binding}})
+		return n != 0, err
+	}
+	inserted, err := insertHold(tx, h, binding)
+	if err != nil || !inserted {
+		return false, err
+	}
+	n, err := applyBalanceDelta(tx, h.AccountID, decimal.Zero, h.Amount,
+		"ROUND(posted_balance - held_amount - ?, 8) >= 0", h.Amount)
+	if err != nil {
+		return false, err
+	}
+	if n == 0 {
+		return false, ErrInsufficientBalance
+	}
+	return true, nil
+}
+
+func insertHold(tx *gorm.DB, h *Hold, binding *Account) (bool, error) {
+	if binding == nil {
+		res := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "idempotency_key"}},
+			DoNothing: true,
+		}).Create(h)
+		if res.Error != nil && isDuplicate(res.Error) {
+			return false, nil
+		}
+		return res.RowsAffected != 0, res.Error
+	}
+	// Validate the complete identity in the insertion itself. A stale
+	// hint must not insert a provisional row that looks like a replay.
+	row := tx.Raw(`INSERT INTO ledger_holds (idempotency_key, account_id, amount, status, ref_type, ref_id)
+		SELECT ?, id, ?, ?, ?, ? FROM ledger_accounts
+		WHERE id=? AND org_id=? AND type=? AND shard=?
+		ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
+		h.IdempotencyKey, h.Amount, h.Status, h.RefType, h.RefID, h.AccountID, binding.OrgID, binding.Type, binding.Shard).Row()
+	if row == nil {
+		return false, errors.New("ledger: no result for hold reservation")
+	}
+	err := row.Scan(&h.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func createHold(tx *gorm.DB, in HoldInput, binding *Account) (*Hold, bool, error) {
 	if in.IdempotencyKey == "" || in.AccountID == 0 || !in.Amount.IsPositive() {
 		return nil, false, fmt.Errorf("%w: idempotency_key/account_id/positive amount required", ErrInvalidInput)
 	}
@@ -592,32 +667,17 @@ func CreateHold(tx *gorm.DB, in HoldInput) (*Hold, bool, error) {
 		RefType:        in.RefType,
 		RefID:          in.RefID,
 	}
-	res := tx.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "idempotency_key"}},
-		DoNothing: true,
-	}).Create(h)
-	if res.Error != nil {
-		if isDuplicate(res.Error) {
-			prior := &Hold{}
-			ferr := tx.Where("idempotency_key = ?", in.IdempotencyKey).First(prior).Error
-			return prior, true, ferr
-		}
-		return nil, false, res.Error
-	}
-	if res.RowsAffected == 0 {
-		prior := &Hold{}
-		ferr := tx.Where("idempotency_key = ?", in.IdempotencyKey).First(prior).Error
-		return prior, true, ferr
-	}
-	// 条件冻结：held += amount，守卫 available(=posted-held) >= amount。
-	// 守卫把 amount 折进算术（- ? >= 0）而非直接比较（>= ?）——见 applyBalanceDelta 注释（SQLite 方言）。
-	n, err := applyBalanceDelta(tx, in.AccountID, decimal.Zero, in.Amount,
-		"ROUND(posted_balance - held_amount - ?, 8) >= 0", in.Amount)
+	inserted, err := reserveHoldBalance(tx, h, binding)
 	if err != nil {
 		return nil, false, err
 	}
-	if n == 0 {
-		return nil, false, ErrInsufficientBalance // 余额不足 → 上层回滚，hold 行随之撤销
+	if !inserted {
+		prior := &Hold{}
+		ferr := tx.Where("idempotency_key = ?", in.IdempotencyKey).First(prior).Error
+		if binding != nil && errors.Is(ferr, gorm.ErrRecordNotFound) {
+			return nil, false, errStaleAccountHint
+		}
+		return prior, true, ferr
 	}
 	return h, false, nil
 }
@@ -655,6 +715,11 @@ func captureLocked(tx *gorm.DB, h *Hold, actual decimal.Decimal, reason string) 
 	if res.RowsAffected == 0 {
 		return nil, ErrHoldNotActive // 并发已抢走该 hold
 	}
+	return postCaptured(tx, h, actual, reason)
+}
+
+// postCaptured runs only after claiming an active hold in this transaction.
+func postCaptured(tx *gorm.DB, h *Hold, actual decimal.Decimal, reason string) (*JournalEntry, error) {
 	var (
 		n      int64
 		posted decimal.Decimal
@@ -693,8 +758,14 @@ func captureLocked(tx *gorm.DB, h *Hold, actual decimal.Decimal, reason string) 
 			RefID:          h.RefID,
 			Reason:         reason,
 		}
-		if err := tx.Create(entry).Error; err != nil {
-			return nil, err
+		// An insert suppressed by a database trigger can return no error
+		// and no row. The caller must roll the claim and balance back.
+		result := tx.Create(entry)
+		if result.Error != nil {
+			return nil, result.Error
+		}
+		if result.RowsAffected != 1 {
+			return nil, errors.New("ledger: capture missing journal entry")
 		}
 	}
 	return entry, nil
@@ -707,6 +778,19 @@ func captureLocked(tx *gorm.DB, h *Hold, actual decimal.Decimal, reason string) 
 //
 // 返回 overage 金额（零值表示未发生超额），调用方据此告警。
 func SettleHoldExact(tx *gorm.DB, holdID uint64, actual decimal.Decimal, refType, refID, reason string) (decimal.Decimal, error) {
+	// Covered usage and realtime charges share this path. RETURNING links
+	// claim, balance guard and journal insert within the caller's transaction.
+	// A missed claim may use the original lock path. A partial result must
+	// roll back, never be retried against the same transaction.
+	_, inTx := tx.Statement.ConnPool.(*sql.Tx)
+	if inTx && tx.Error == nil && !tx.DryRun && tx.Dialector.Name() == "postgres" &&
+		(refType == "usage" || refType == "realtime") && refID != "" && actual.IsPositive() && actual.Exponent() >= -8 {
+		claim := usageCapture{holdID: holdID, actual: actual, refType: refType, refID: refID, reason: reason}
+		n, _, err := applyBalanceDeltaInternal(tx, balanceDelta{usage: &claim})
+		if err != nil || n != 0 {
+			return decimal.Zero, err
+		}
+	}
 	h, err := lockHold(tx, holdID)
 	if err != nil {
 		return decimal.Zero, err
@@ -718,10 +802,17 @@ func SettleHoldExact(tx *gorm.DB, holdID uint64, actual decimal.Decimal, refType
 		_, err := captureLocked(tx, h, actual, reason)
 		return decimal.Zero, err
 	}
+	overage := actual.Sub(h.Amount)
+	if inTx && tx.Error == nil && !tx.DryRun && tx.Dialector.Name() == "postgres" &&
+		refType == "usage" && h.RefType == refType && refID != "" && h.RefID == refID &&
+		h.Amount.IsPositive() && actual.Exponent() >= -8 {
+		excess := usageExcess{hold: h, extra: overage, reason: reason}
+		_, _, err := applyBalanceDeltaInternal(tx, balanceDelta{excess: &excess})
+		return overage, err
+	}
 	if _, err := captureLocked(tx, h, h.Amount, reason); err != nil {
 		return decimal.Zero, err
 	}
-	overage := actual.Sub(h.Amount)
 	_, _, err = Post(tx, PostInput{
 		IdempotencyKey: fmt.Sprintf("overage:%d", holdID),
 		AccountID:      h.AccountID,
@@ -769,12 +860,21 @@ func Release(tx *gorm.DB, holdID uint64) error {
 // 否则这类 hold 永久冻结用户余额、无人回收。按 ref_type 过滤，避免误伤 task hold
 // （task 有自己的 sweepTimedOut）。返回释放数量。
 //
-// 注意：这是"宁可漏收不可冻死"——结算失败的那笔 usage 收不回了（journal 漂移自检会标记），
-// 但用户余额必须解冻。relay 结算失败是罕见事件（DB 瞬断），漏收可接受。
+// 仅自动处理账户存在且冻结总额相符的情况。解冻本身不生成过账，
+// 不能靠余额恒等式证明上游实际消耗已经入账。
 func SweepStuckHolds(db *gorm.DB, refType string, olderThan time.Time, limit int) (int, error) {
+	// 在 LIMIT 前筛选，避免坏记录反复占用整批。聚合包含同一账户的
+	// 任务和未超时冻结，防止历史异常 usage 借用其他在途请求的冻结。
+	balanced := db.Session(&gorm.Session{NewDB: true}).Model(&Hold{}).
+		Select("ledger_holds.account_id").
+		Joins("JOIN ledger_accounts a ON a.id = ledger_holds.account_id").
+		Where("ledger_holds.status = ?", HoldActive).
+		Group("ledger_holds.account_id, a.held_amount").
+		Having("ROUND(a.held_amount - SUM(ledger_holds.amount), 8) = 0")
 	var holds []Hold
 	if err := db.Where("status = ? AND ref_type = ? AND created_at < ?",
-		HoldActive, refType, olderThan).Limit(limit).Find(&holds).Error; err != nil {
+		HoldActive, refType, olderThan).Where("account_id IN (?)", balanced).
+		Limit(limit).Find(&holds).Error; err != nil {
 		return 0, err
 	}
 	released := 0
@@ -794,14 +894,16 @@ func SweepStuckHolds(db *gorm.DB, refType string, olderThan time.Time, limit int
 
 // AccountDrift 描述单个账户的余额漂移（CheckDrift 结果）。Stored=账户列现值，
 // Derived=由 journal / 活跃 holds 重算的应然值；两者之差即漂移量。
+// MissingAccount 时只有 ID 和派生值可信，不报告账户归属、存储余额或差值。
 type AccountDrift struct {
-	AccountID     uint64
-	OrgID         uint64
-	Type          string
-	PostedStored  decimal.Decimal
-	PostedDerived decimal.Decimal // Σ journal.delta
-	HeldStored    decimal.Decimal
-	HeldDerived   decimal.Decimal // Σ holds.amount WHERE active
+	AccountID      uint64
+	MissingAccount bool
+	OrgID          uint64
+	Type           string
+	PostedStored   decimal.Decimal
+	PostedDerived  decimal.Decimal // Σ journal.delta
+	HeldStored     decimal.Decimal
+	HeldDerived    decimal.Decimal // Σ holds.amount WHERE active
 }
 
 func (d AccountDrift) PostedDrift() decimal.Decimal { return d.PostedStored.Sub(d.PostedDerived) }
@@ -817,8 +919,12 @@ const driftScale = 8
 // 两条聚合查询 + 内存比对，按 account 分组；账户无 journal/hold 时派生值视为 0。
 func CheckDrift(db *gorm.DB) ([]AccountDrift, error) {
 	var drifts []AccountDrift
-	// 三次读包进只读事务取同一快照（对抗评审 low）：消除持续资金写流量下「账户行 vs journal SUM
-	// vs holds SUM」跨语句撕裂读导致的瞬时假阳/假阴一拍。MySQL REPEATABLE READ 下事务首读即固定快照。
+	// PostgreSQL 的默认 READ COMMITTED 会为三次读选取不同快照。
+	// 周期巡检从连接池发起；若调用方已开启事务，嵌套事务继承外层隔离级别。
+	opts := &sql.TxOptions{ReadOnly: true}
+	if db.Dialector.Name() == "postgres" {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var accounts []Account
 		if err := tx.Find(&accounts).Error; err != nil {
@@ -853,6 +959,8 @@ func CheckDrift(db *gorm.DB) ([]AccountDrift, error) {
 		for i := range accounts {
 			a := &accounts[i]
 			pd, hd := postedSum[a.ID], heldSum[a.ID] // 缺省零值 decimal 即 0
+			delete(postedSum, a.ID)
+			delete(heldSum, a.ID)
 			if a.PostedBalance.Sub(pd).Round(driftScale).IsZero() &&
 				a.HeldAmount.Sub(hd).Round(driftScale).IsZero() {
 				continue
@@ -863,8 +971,25 @@ func CheckDrift(db *gorm.DB) ([]AccountDrift, error) {
 				HeldStored: a.HeldAmount, HeldDerived: hd,
 			})
 		}
+		// 余下的分组没有账户可核对。即便多笔流水相抵净额为零也要保留。
+		missing := make([]uint64, 0, len(postedSum)+len(heldSum))
+		for id := range postedSum {
+			missing = append(missing, id)
+		}
+		for id := range heldSum {
+			if _, seen := postedSum[id]; !seen {
+				missing = append(missing, id)
+			}
+		}
+		slices.Sort(missing)
+		for _, id := range missing {
+			drifts = append(drifts, AccountDrift{
+				AccountID: id, MissingAccount: true,
+				PostedDerived: postedSum[id], HeldDerived: heldSum[id],
+			})
+		}
 		return nil
-	}, &sql.TxOptions{ReadOnly: true})
+	}, opts)
 	return drifts, err
 }
 
@@ -893,16 +1018,174 @@ func lockHold(tx *gorm.DB, id uint64) (*Hold, error) {
 // 会强制 text→numeric 数值化，MySQL/SQLite 均得正确比较。直接比较形式在 MySQL 工作、SQLite 失效，
 // 是最隐蔽的护栏盲区，绝不可用。
 func applyBalanceDelta(tx *gorm.DB, accID uint64, postedDelta, heldDelta decimal.Decimal, guard string, guardArgs ...any) (int64, error) {
-	n, _, err := applyBalanceDeltaInternal(tx, accID, postedDelta, heldDelta, guard, false, guardArgs...)
+	n, _, err := applyBalanceDeltaInternal(tx, balanceDelta{
+		accountID: accID, posted: postedDelta, held: heldDelta,
+		guard: guard, args: guardArgs,
+	})
 	return n, err
 }
 
 func applyBalanceDeltaReturningPosted(tx *gorm.DB, accID uint64, postedDelta, heldDelta decimal.Decimal, guard string, guardArgs ...any) (int64, decimal.Decimal, error) {
-	return applyBalanceDeltaInternal(tx, accID, postedDelta, heldDelta, guard, true, guardArgs...)
+	return applyBalanceDeltaInternal(tx, balanceDelta{
+		accountID: accID, posted: postedDelta, held: heldDelta,
+		guard: guard, args: guardArgs, returnPosted: true,
+	})
 }
 
-func applyBalanceDeltaInternal(tx *gorm.DB, accID uint64, postedDelta, heldDelta decimal.Decimal, guard string, returnPosted bool, guardArgs ...any) (int64, decimal.Decimal, error) {
-	if returnPosted && tx.Dialector.Name() == "postgres" && !postedDelta.IsZero() {
+// A covered PG usage charge derives both deltas from the claimed
+// hold. Other postings supply their own amounts and SQL guard.
+type usageCapture struct {
+	holdID                 uint64
+	actual                 decimal.Decimal
+	refType, refID, reason string
+}
+
+type usageReservation struct {
+	hold    *Hold
+	binding *Account
+}
+
+type usageExcess struct {
+	hold   *Hold
+	extra  decimal.Decimal
+	reason string
+}
+
+type balanceDelta struct {
+	excess       *usageExcess
+	reserve      *usageReservation
+	accountID    uint64
+	posted, held decimal.Decimal
+	guard        string
+	args         []any
+	returnPosted bool
+	usage        *usageCapture
+}
+
+func applyBalanceDeltaInternal(tx *gorm.DB, d balanceDelta) (int64, decimal.Decimal, error) {
+	if v := d.reserve; v != nil {
+		h, b := v.hold, v.binding
+		row := tx.Raw(`WITH inserted AS (
+   INSERT INTO ledger_holds (idempotency_key, account_id, amount, status, ref_type, ref_id)
+   SELECT ?, id, ?, ?, ?, ? FROM ledger_accounts
+   WHERE id=? AND org_id=? AND type=? AND shard=?
+   ON CONFLICT (idempotency_key) DO NOTHING
+   RETURNING id,account_id,amount
+ ), frozen AS (
+   UPDATE ledger_accounts a SET held_amount=ROUND(a.held_amount+h.amount,8)
+   FROM inserted h WHERE a.id=h.account_id AND a.org_id=? AND a.type=? AND a.shard=?
+     AND ROUND(a.posted_balance-a.held_amount-h.amount,8)>=0
+   RETURNING a.id
+ )
+ SELECT id,EXISTS(SELECT 1 FROM frozen) FROM inserted`, h.IdempotencyKey, h.Amount, h.Status, h.RefType, h.RefID, h.AccountID, b.OrgID, b.Type, b.Shard,
+			b.OrgID, b.Type, b.Shard).Row()
+		if row == nil {
+			return 0, decimal.Zero, errors.New("ledger: no result for usage reservation")
+		}
+		var frozen bool
+		err := row.Scan(&h.ID, &frozen)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return 0, decimal.Zero, nil
+		case err != nil:
+			return 0, decimal.Zero, err
+		case !frozen:
+			// As in the general path the outer transaction (or shard savepoint)
+			// must roll back the inserted hold before retrying a different shard.
+			return 0, decimal.Zero, ErrInsufficientBalance
+		}
+		return 1, decimal.Zero, nil
+	}
+	if c := d.excess; c != nil {
+		// The caller already owns this hold. Update the hot account once.
+		// Link the two receipts through RETURNING so the second cannot be
+		// written before the first. Each stores its own running balance.
+		row := tx.Raw(`WITH claimed AS (
+			UPDATE ledger_holds SET status=?, captured_amount=amount
+			WHERE id=? AND status=? AND account_id=? AND amount=?
+			  AND ref_type='usage' AND ref_id=?
+			RETURNING id, account_id, amount, ref_id
+		), charged AS (
+			UPDATE ledger_accounts a
+			SET posted_balance=ROUND(a.posted_balance-h.amount-?,8),
+				held_amount=ROUND(a.held_amount-h.amount,8)
+			FROM claimed h WHERE a.id=h.account_id AND ROUND(a.held_amount-h.amount,8)>=0
+			RETURNING a.id AS account_id, a.posted_balance, h.id AS hold_id, h.amount, h.ref_id
+		), captured AS (
+			INSERT INTO ledger_journal (idempotency_key, account_id, kind, delta, balance_after,
+				hold_id, ref_type, ref_id, reason)
+			SELECT 'capture:'||hold_id::text, account_id, ?, -amount, posted_balance+?,
+				hold_id, 'usage', ref_id, ? FROM charged
+			RETURNING hold_id
+		), posted AS (
+			INSERT INTO ledger_journal (idempotency_key, account_id, kind, delta, balance_after,
+				ref_type, ref_id, reason)
+			SELECT 'overage:'||hold_id::text, account_id, ?, -CAST(? AS numeric), posted_balance,
+				'usage_overage', ref_id, ? FROM charged JOIN captured USING (hold_id)
+			RETURNING id
+		)
+		SELECT EXISTS(SELECT FROM claimed), EXISTS(SELECT FROM charged),
+			EXISTS(SELECT FROM captured), EXISTS(SELECT FROM posted)`,
+			HoldCaptured, c.hold.ID, HoldActive, c.hold.AccountID, c.hold.Amount, c.hold.RefID,
+			c.extra, KindCapture, c.extra, c.reason, KindDebit, c.extra, c.reason).Row()
+		if row == nil {
+			return 0, decimal.Zero, errors.New("ledger: no result for excess charge")
+		}
+		var claimed, charged, captured, posted bool
+		if err := row.Scan(&claimed, &charged, &captured, &posted); err != nil {
+			return 0, decimal.Zero, err
+		}
+		if !claimed {
+			return 0, decimal.Zero, ErrHoldNotActive
+		}
+		if !charged || !captured || !posted {
+			return 0, decimal.Zero, errors.New("ledger: incomplete excess charge")
+		}
+		return 1, decimal.Zero, nil
+	}
+	if c := d.usage; c != nil {
+		row := tx.Raw(`WITH claimed AS (
+			UPDATE ledger_holds SET status=?, captured_amount=?
+			WHERE id=? AND status=? AND ref_type=? AND ref_id=? AND amount>=?
+			RETURNING id, account_id, amount, captured_amount, ref_type, ref_id
+		), debited AS (
+			UPDATE ledger_accounts a
+			SET posted_balance=ROUND(a.posted_balance-h.captured_amount,8),
+				held_amount=ROUND(a.held_amount-h.amount,8)
+			FROM claimed h WHERE a.id=h.account_id AND ROUND(a.held_amount-h.amount,8)>=0
+			RETURNING a.id AS account_id, a.posted_balance, h.id AS hold_id,
+				h.captured_amount, h.ref_type, h.ref_id
+		), posted AS (
+			INSERT INTO ledger_journal (idempotency_key, account_id, kind, delta, balance_after,
+				hold_id, ref_type, ref_id, reason)
+			SELECT 'capture:' || hold_id::text, account_id, ?, -captured_amount, posted_balance,
+				hold_id, ref_type, ref_id, ? FROM debited
+			RETURNING hold_id
+		)
+		SELECT c.account_id, EXISTS(SELECT 1 FROM debited), EXISTS(SELECT 1 FROM posted)
+		FROM claimed c`, HoldCaptured, c.actual, c.holdID, HoldActive, c.refType, c.refID, c.actual, KindCapture, c.reason).Row()
+		if row == nil {
+			return 0, decimal.Zero, errors.New("ledger: no result for usage hold claim")
+		}
+		var accountID uint64
+		var debited, posted bool
+		err := row.Scan(&accountID, &debited, &posted)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return 0, decimal.Zero, nil
+		case err != nil:
+			return 0, decimal.Zero, err
+		case !debited:
+			return 0, decimal.Zero, fmt.Errorf("ledger: capture would drive held_amount negative on account %d (invariant violation)", accountID)
+		case !posted:
+			return 0, decimal.Zero, errors.New("ledger: usage capture missing journal entry")
+		}
+		return 1, decimal.Zero, nil
+	}
+
+	accID, postedDelta, heldDelta := d.accountID, d.posted, d.held
+	guard, guardArgs := d.guard, d.args
+	if d.returnPosted && tx.Dialector.Name() == "postgres" && !postedDelta.IsZero() {
 		var sets []string
 		args := make([]any, 0, 4+len(guardArgs))
 		if !postedDelta.IsZero() {

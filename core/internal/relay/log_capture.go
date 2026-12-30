@@ -2,21 +2,78 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
+	"github.com/laiai/laiai-next/core/internal/pricing"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
-	logCaptureJSONLimitBytes  = 64 << 10
-	logCaptureSSELimitBytes   = 256 << 10
-	logCaptureUsageLimitBytes = 16 << 10
-	logCaptureLineMaxBytes    = 32 << 10
-	logUpstreamReqReadLimit   = 128 << 10
+	logCaptureJSONLimitBytes = 64 << 10
+	logCaptureSSELimitBytes  = 256 << 10
+	logUpstreamReqReadLimit  = 128 << 10
 )
+
+// DiagnosticCaptureEnabled checks a current model grant on the primary.
+// Detail reads and probe writes pass their transaction to hold the grant
+// through the audit or insert. Missing/inactive bindings never authorize.
+func DiagnosticCaptureEnabled(db *gorm.DB, model string) bool {
+	if db == nil || strings.TrimSpace(model) == "" {
+		return false
+	}
+	var binding pricing.ModelRuleBinding
+	result := db.Clauses(clause.Locking{Strength: "SHARE"}).Select("enable_log_content").
+		Where("model = ? AND is_active = 1", strings.TrimSpace(model)).Limit(1).Find(&binding)
+	return result.Error == nil && result.RowsAffected == 1 && binding.EnableLogContent == 1
+}
+
+func (r *Relay) beginCapture(ctx context.Context, key *identity.APIKey, binding *pricing.ModelRuleBinding) bool {
+	return binding != nil && binding.EnableLogContent == 1 && r.captureAuthorized(ctx, key, binding.Model)
+}
+
+// A cached grant is only a candidate. PostgreSQL ties changes in the model
+// opt-in and key permissions to the pinned access revision. Rechecking that
+// revision also catches a disable/re-enable while the upstream is in flight.
+func (r *Relay) captureAuthorized(ctx context.Context, key *identity.APIKey, model string) bool {
+	if r == nil || r.DB == nil || key == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 250*time.Millisecond)
+	defer cancel()
+	if !r.revisioned() {
+		return DiagnosticCaptureEnabled(r.DB.WithContext(ctx), model)
+	}
+	view, _ := ctx.Value(routeContextKey{r}).(*routeSnapshot)
+	if view == nil {
+		return false
+	}
+	binding, _ := view.binding(model, 0)
+	return binding != nil && binding.EnableLogContent == 1 && r.checkViewAccess(ctx, key, view) == nil
+}
+
+// The handoff to the asynchronous recorder closes this request. A later
+// change must not retroactively change an already completed call. Never
+// enqueue a retired grant or leave a copy of the body in PendingContent.
+func (r *Relay) prepareInvocation(ctx context.Context, key *identity.APIKey, inv *invocation.Invocation) {
+	projectLogMetadata(inv)
+	if inv.PendingContent == nil {
+		return
+	}
+	if !r.captureAuthorized(ctx, key, inv.Model) {
+		inv.RequestContent, inv.UpstreamReqContent = "", ""
+		inv.ResponseContent = inv.PendingContent.ResponseContent
+	}
+	inv.PendingContent = nil
+}
 
 // logCaptureWriter tees client-facing response bytes into a bounded buffer
 // without ever blocking streaming writes or allocating past limit.
@@ -26,8 +83,6 @@ type logCaptureWriter struct {
 	isStream    bool
 	captureBody bool
 	buf         bytes.Buffer
-	usageBuf    bytes.Buffer
-	linePending bytes.Buffer
 }
 
 func newLogCaptureWriter(inner gin.ResponseWriter, limit int, isStream, captureBody bool) *logCaptureWriter {
@@ -42,66 +97,9 @@ func newLogCaptureWriter(inner gin.ResponseWriter, limit int, isStream, captureB
 	}
 }
 
-func lineHasUsageMarker(line []byte) bool {
-	return bytes.Contains(line, []byte(`"usage"`)) ||
-		bytes.Contains(line, []byte(`"usageMetadata"`)) ||
-		bytes.Contains(line, []byte(`"tokenhub_usage"`))
-}
-
-func (w *logCaptureWriter) appendUsageLine(line []byte) {
-	if len(line) == 0 || !lineHasUsageMarker(line) || w.usageBuf.Len() >= logCaptureUsageLimitBytes {
-		return
-	}
-	remain := logCaptureUsageLimitBytes - w.usageBuf.Len()
-	if len(line) > remain {
-		line = line[:remain]
-	}
-	_, _ = w.usageBuf.Write(line)
-	if w.usageBuf.Len() < logCaptureUsageLimitBytes {
-		_ = w.usageBuf.WriteByte('\n')
-	}
-}
-
-func (w *logCaptureWriter) scanUsageLines(b []byte) {
-	for len(b) > 0 {
-		idx := bytes.IndexByte(b, '\n')
-		if idx < 0 {
-			if w.linePending.Len() < logCaptureLineMaxBytes {
-				remain := logCaptureLineMaxBytes - w.linePending.Len()
-				if len(b) > remain {
-					b = b[:remain]
-				}
-				_, _ = w.linePending.Write(b)
-			}
-			return
-		}
-		chunk := b[:idx]
-		if w.linePending.Len() > 0 {
-			if w.linePending.Len() < logCaptureLineMaxBytes {
-				remain := logCaptureLineMaxBytes - w.linePending.Len()
-				if len(chunk) > remain {
-					chunk = chunk[:remain]
-				}
-				_, _ = w.linePending.Write(chunk)
-			}
-			w.appendUsageLine(w.linePending.Bytes())
-			w.linePending.Reset()
-		} else {
-			w.appendUsageLine(chunk)
-		}
-		b = b[idx+1:]
-	}
-}
-
 func (w *logCaptureWriter) capture(b []byte) {
-	if w == nil || len(b) == 0 {
+	if w == nil || !w.captureBody || len(b) == 0 {
 		return
-	}
-	if w.isStream {
-		w.scanUsageLines(b)
-		if !w.captureBody {
-			return
-		}
 	}
 	if w.buf.Len() >= w.limit {
 		return
@@ -134,22 +132,6 @@ func (w *logCaptureWriter) String() string {
 	return w.buf.String()
 }
 
-func (w *logCaptureWriter) UsageString() string {
-	if w == nil {
-		return ""
-	}
-	if !w.isStream {
-		return w.buf.String()
-	}
-	if w.linePending.Len() > 0 && lineHasUsageMarker(w.linePending.Bytes()) {
-		var out bytes.Buffer
-		out.Write(w.usageBuf.Bytes())
-		out.Write(w.linePending.Bytes())
-		return out.String()
-	}
-	return w.usageBuf.String()
-}
-
 func snapshotUpstreamRequestBody(upReq *http.Request) string {
 	if upReq == nil || upReq.GetBody == nil {
 		return ""
@@ -169,8 +151,8 @@ func snapshotUpstreamRequestBody(upReq *http.Request) string {
 func buildUsageOnlyJSON(u usage) string {
 	cached := u.Cached()
 	reasoning := u.CompletionTokensDetails.ReasoningTokens
-	cw5m, cw1h := u.CacheWrites()
-	if u.PromptTokens == 0 && u.CompletionTokens == 0 && cached == 0 && reasoning == 0 && cw5m == 0 && cw1h == 0 {
+	observation := u.cacheObservation()
+	if !u.Present && u.PromptTokens == 0 && u.CompletionTokens == 0 && cached == 0 && reasoning == 0 && observation.total() == 0 {
 		return ""
 	}
 	payload := map[string]any{
@@ -198,16 +180,9 @@ func buildUsageOnlyJSON(u usage) string {
 		}
 		payload["completion_tokens_details"] = cd
 	}
-	if cw5m > 0 || cw1h > 0 {
-		payload["cache_creation_input_tokens"] = cw5m + cw1h
-		cc := map[string]any{}
-		if cw5m > 0 {
-			cc["ephemeral_5m_input_tokens"] = cw5m
-		}
-		if cw1h > 0 {
-			cc["ephemeral_1h_input_tokens"] = cw1h
-		}
-		payload["cache_creation"] = cc
+	if observation.total() > 0 {
+		payload["cache_creation_input_tokens"] = observation.total()
+		payload["cache_creation"] = observation.fields()
 	}
 	b, err := json.Marshal(map[string]any{"usage": payload})
 	if err != nil {
@@ -230,7 +205,7 @@ func buildCountUsageJSON(promptTokens, completionTokens int64) string {
 	return string(b)
 }
 
-func attachInvocationContent(
+func (r *Relay) attachInvocationContent(
 	inv *invocation.Invocation,
 	enabled bool,
 	reqContent, upstreamReqContent, respContent string,
@@ -243,16 +218,15 @@ func attachInvocationContent(
 	}
 	fallbackUsage := ""
 	if len(fallbackUsageJSON) > 0 {
-		fallbackUsage = fallbackUsageJSON[0]
+		fallbackUsage = invocation.ExtractUsageJSON(fallbackUsageJSON[0], false)
 	}
 	var reqOut, upReqOut, respOut string
 	if enabled {
 		reqOut = invocation.SanitizeLogContent(reqContent, invocation.DefaultMaxLogContentBytes)
 		upReqOut = invocation.SanitizeLogContent(upstreamReqContent, invocation.DefaultMaxLogContentBytes)
 	}
-	// Always persist the sanitized actual upstream response body in logs.response_content
-	// (default UI view shows only the extracted usage envelope unless toggled to raw response).
-	if respContent != "" {
+	// Explicit opt-in applies equally to requests, responses and error samples.
+	if enabled && respContent != "" {
 		if isStream {
 			respOut = invocation.AggregateSSEResponse(respContent, invocation.DefaultMaxLogContentBytes)
 			if respOut == "" {
@@ -269,15 +243,23 @@ func attachInvocationContent(
 	if reqOut == "" && upReqOut == "" && respOut == "" && billingDetail == "" {
 		return
 	}
+	if enabled {
+		now := r.Now()
+		reqOut = invocation.SealDiagnostic(r.Keyring, inv.OrgID, inv.RequestID, "request", reqOut, now)
+		upReqOut = invocation.SealDiagnostic(r.Keyring, inv.OrgID, inv.RequestID, "upstream", upReqOut, now)
+		respOut = invocation.SealDiagnostic(r.Keyring, inv.OrgID, inv.RequestID, "response", respOut, now)
+		if respOut == "" {
+			respOut = fallbackUsage
+		}
+	}
 	inv.RequestContent = reqOut
 	inv.ResponseContent = respOut
 	inv.UpstreamReqContent = upReqOut
 	inv.BillingDetail = billingDetail
-	inv.PendingContent = &invocation.InvocationContent{
-		RequestID:          inv.RequestID,
-		RequestContent:     reqOut,
-		ResponseContent:    respOut,
-		UpstreamReqContent: upReqOut,
-		BillingDetail:      billingDetail,
+	// The only alternate payload is the strictly numeric usage fallback.
+	// It stays local until the final authorization decision.
+	inv.PendingContent = nil
+	if enabled {
+		inv.PendingContent = &invocation.InvocationContent{ResponseContent: fallbackUsage}
 	}
 }

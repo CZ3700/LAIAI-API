@@ -2,9 +2,49 @@ package ledger
 
 import (
 	"testing"
+	"time"
 
 	"gorm.io/gorm"
 )
+
+func TestSweepStuckHoldsWithAccountDrift(t *testing.T) {
+	db := setupDB(t)
+	stale := seedAccount(t, db, 20, "50")
+	healthy := seedAccount(t, db, 21, "50")
+	// A legacy reservation never incremented held_amount. A later task's
+	// legitimate hold is large enough that a blind release would succeed.
+	for _, h := range []Hold{
+		{AccountID: stale.ID, Amount: d("2"), RefType: "usage", IdempotencyKey: "old"},
+		{AccountID: 900, Amount: d("3"), RefType: "usage", IdempotencyKey: "orphan"},
+	} {
+		if err := db.Create(&h).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	reserve := func(id uint64, key, ref string) {
+		mustTx(t, db, func(tx *gorm.DB) error {
+			_, _, err := CreateHold(tx, HoldInput{AccountID: id, Amount: d("8"), RefType: ref, IdempotencyKey: key})
+			return err
+		})
+	}
+	reserve(stale.ID, "stale-task", "task")
+	reserve(healthy.ID, "healthy-task", "task")
+	reserve(healthy.ID, "healthy-usage", "usage")
+	for _, want := range []int{1, 0} {
+		n, err := SweepStuckHolds(db, "usage", time.Now().UTC().Add(time.Hour), 1)
+		if err != nil || n != want {
+			t.Fatalf("released=%d want=%d err=%v", n, want, err)
+		}
+		for _, a := range []*Account{stale, healthy} {
+			if got := reload(t, db, a.ID); !got.HeldAmount.Equal(d("8")) {
+				t.Fatalf("account %d held=%s", a.ID, got.HeldAmount)
+			}
+		}
+	}
+	if d, err := CheckDrift(db); err != nil || len(d) != 2 || d[0].AccountID != stale.ID || d[0].MissingAccount || !d[1].MissingAccount || d[1].AccountID != 900 {
+		t.Fatalf("manual review evidence=%+v err=%v", d, err)
+	}
+}
 
 // 健康账本（hold→capture + post + 一个活跃 hold + 一个已 release 的 hold）→ 无漂移。
 func TestCheckDriftClean(t *testing.T) {
@@ -101,5 +141,47 @@ func mustTx(t *testing.T, db *gorm.DB, fn func(tx *gorm.DB) error) {
 	t.Helper()
 	if err := db.Transaction(fn); err != nil {
 		t.Fatalf("tx: %v", err)
+	}
+}
+
+// Only the journal and active holds take part in the two balance equations.
+// Include accounts appearing solely in either aggregate and preserve net-zero groups.
+func TestCheckDriftMissingAccounts(t *testing.T) {
+	db := setupDB(t)
+	seedAccount(t, db, 1, "50")
+	for _, j := range []JournalEntry{
+		{IdempotencyKey: "orphan-1", AccountID: 12, Delta: d("5"), Kind: KindCredit},
+		{IdempotencyKey: "orphan-2", AccountID: 12, Delta: d("-5"), Kind: KindDebit},
+		{IdempotencyKey: "orphan-3", AccountID: 11, Delta: d("2.25"), Kind: KindCredit},
+	} {
+		if err := db.Create(&j).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, h := range []Hold{
+		{IdempotencyKey: "orphan-h1", AccountID: 11, Amount: d("2")},
+		{IdempotencyKey: "orphan-h2", AccountID: 10, Amount: d("0.25")},
+		{IdempotencyKey: "orphan-h3", AccountID: 10, Amount: d("1.5")},
+		{IdempotencyKey: "orphan-h4", AccountID: 10, Amount: d("1.5"), Status: HoldReleased},
+		{IdempotencyKey: "orphan-h5", AccountID: 13, Amount: d("3"), Status: HoldReleased},
+	} {
+		if err := db.Create(&h).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		got, err := CheckDrift(db)
+		if err != nil || len(got) != 3 {
+			t.Fatalf("missing accounts %+v err=%v", got, err)
+		}
+		for i, want := range []struct {
+			id           uint64
+			posted, held string
+		}{{10, "0", "1.75"}, {11, "2.25", "2"}, {12, "0", "0"}} {
+			g := got[i]
+			if !g.MissingAccount || g.AccountID != want.id || !g.PostedDerived.Equal(d(want.posted)) || !g.HeldDerived.Equal(d(want.held)) {
+				t.Fatalf("missing account %d: %+v", want.id, g)
+			}
+		}
 	}
 }

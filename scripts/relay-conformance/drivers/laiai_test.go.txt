@@ -1,0 +1,65 @@
+package server
+
+import (
+	"net/http/httptest"
+	"testing"
+
+	"github.com/laiai/laiai-next/core/internal/relay"
+)
+
+func TestG2Channels(t *testing.T) {
+	g2Probe(t, "direct", nil)
+	g2Probe(t, "observed", func(t *testing.T, cases []g2Channel, origin string) (string, string, func()) {
+		srv, db := setupRelayServer(t)
+		if cases[0].cloud() {
+			client := *srv.srv.relay.Client
+			g2CloudLoopback(t, &client, origin)
+			srv.srv.relay.Client = &client
+		}
+		// Permit the two custom fixtures to use the same private loopback origin.
+		if cases[0].Operation == "" && !cases[0].cloud() {
+			if err := db.Exec("INSERT INTO ext_settings(name,value) VALUES('advanced_custom_allow_private','true') ON CONFLICT(name) DO UPDATE SET value=excluded.value").Error; err != nil {
+				t.Fatal("loopback fixture failed")
+			}
+		}
+		key, _ := seedUserWithCredit(t, srv, "gateway@example.invalid", "500")
+		for _, p := range cases {
+			input := g2Value{
+				"name": p.Model, "provider": p.Provider, "api_key": g2Credential + p.Model,
+				"models": []string{p.Model}, "base_url": origin + p.Target,
+			}
+			if p.cloud() {
+				input["base_url"] = p.Target
+			}
+			if p.ID == 49 {
+				input["model_mapping"] = g2Value{p.Model: g2CozeBot}
+			}
+			if p.scoped() {
+				input["app_user_mode"] = "scoped"
+			}
+			if p.Override != "" {
+				input["converter"], input["upstream_path"] = "none", p.Override
+			}
+			// Baseline has the same provider but only OpenAI compatibility.
+			// Exercise its existing path, never add an adapter in the overlay.
+			const native = "openai_chat_to_ollama_chat"
+			if p.ollama() && relay.ValidConverter(native) {
+				input["converter"] = native
+			}
+			res, _ := srv.doAdmin(t, "POST", "/api/admin/channels", input)
+			if res.Code != 201 {
+				t.Fatalf("driver %d creation failed: %d", p.ID, res.Code)
+			}
+			for _, name := range []string{p.Model, p.Model + "-unrouted"} {
+				res, _ = srv.doAdmin(t, "POST", "/api/admin/model-prices", g2Value{
+					"model": name, "input_usd_per_1m": "1", "output_usd_per_1m": "1",
+				})
+				if res.Code != 200 {
+					t.Fatalf("driver %d pricing failed: %d", p.ID, res.Code)
+				}
+			}
+		}
+		gw := httptest.NewServer(srv.engine)
+		return gw.URL, key, gw.Close
+	})
+}

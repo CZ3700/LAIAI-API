@@ -1,0 +1,28 @@
+package server
+
+import (
+	"context"
+	"testing"
+
+	"github.com/laiai/laiai-next/core/internal/config"
+	"github.com/redis/go-redis/v9"
+)
+
+func replayPolicy(r *replayEnv, _ *config.Config, _ *Options) (string, string) {
+	if r.profile == "tuned" {
+		return "legacy", "latency"
+	}
+	return "legacy", "order"
+}
+
+func replaySettings(_ *config.Config, settings observation) {
+	// be8e318 core/internal/relay/relay.go fixes this at compile time.
+	settings["max_sends"] = 3
+}
+
+func replayObservers(_ *testing.T, _ context.Context, r *replayEnv, _ *Server, _ *redis.Client, _ string) (func(string), func([]string), func()) {
+	return func(marker string) {
+		// be8e318 enforces a per-call attempt limit, no pooled token stock.
+		r.log.record(observation{"kind": "budget", "marker": marker, "source": "no-pooled-budget"})
+	}, func([]string) {}, func() {}
+}

@@ -5,6 +5,7 @@ package relay
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"regexp"
@@ -22,47 +23,57 @@ var (
 )
 
 type Channel struct {
-	ID                   uint64          `gorm:"primaryKey"`
-	Name                 string          `gorm:"column:name"`
-	Provider             string          `gorm:"column:provider"`
-	BaseURL              string          `gorm:"column:base_url"`
-	CredentialEnc        string          `gorm:"column:credential_enc"`
-	Models               string          `gorm:"column:models"` // 逗号分隔
-	Weight               int             `gorm:"column:weight"`
-	Priority             int             `gorm:"column:priority"`               // 大者先用（0004）
-	MaxConcurrentTasks   int             `gorm:"column:max_concurrent_tasks"`   // 任务并发闸（0006，Seedance 公测 3）
-	StrictResponse       int8            `gorm:"column:strict_response"`        // 1=校验上游响应 content-type（0008）
-	ModelMapping         string          `gorm:"column:model_mapping"`          // JSON {对外名:上游名}（0009，空=不映射）
-	Proxy                string          `gorm:"column:proxy"`                  // 渠道级出网代理（0019，空=直连）
-	ParamOverride        string          `gorm:"column:param_override"`         // JSON 请求体深合并，null 删字段（0033，空=无）
-	HeaderOverride       string          `gorm:"column:header_override"`        // JSON 请求头覆盖，{{credential}} 占位（0033，空=无）
-	CredentialMode       string          `gorm:"column:credential_mode"`        // random|polling|weighted 选 key（0034）
-	Converter            string          `gorm:"column:converter"`              // 格式转换器（0036 advanced_custom，空=按 provider）
-	UpstreamPath         string          `gorm:"column:upstream_path"`          // 自定义端点路径，覆盖 adapter 默认（0036，空=默认）
-	ModelSyncEnabled     int8            `gorm:"column:model_sync_enabled"`     // opt-in 周期自动检测上游模型（0037，默认关）
-	LastSyncAt           *time.Time      `gorm:"column:last_sync_at"`           // 上次自动检测时刻（0037）
-	DetectedModels       string          `gorm:"column:detected_models"`        // 上次检测出的上游新增模型 CSV（0037）
-	IgnoredModels        string          `gorm:"column:ignored_models"`         // 忽略清单 CSV，detect 不再提示（0037）
-	OwnerOrgID           uint64          `gorm:"column:owner_org_id"`           // BYOK 归属 org，0=平台渠道（0044）
-	SuggestDisableReason string          `gorm:"column:suggest_disable_reason"` // 禁用建议原因（0047 B-2，硬故障，空=无建议）
-	SuggestDisabledAt    *time.Time      `gorm:"column:suggest_disabled_at"`    // 建议产生时间（成功请求即清）
-	Status               int8            `gorm:"column:status"`
-	ThinkingToContent    int8            `gorm:"column:thinking_to_content"`
-	CategoryID           uint64          `gorm:"column:category_id"`
-	UpstreamCostRatio    decimal.Decimal `gorm:"column:upstream_cost_ratio"`
-	ConfigCID            string          `gorm:"column:config_cid"`
-	SubChannelsJSON      string          `gorm:"column:sub_channels_json"`
-	QuotaLimitUSD        decimal.Decimal `gorm:"column:quota_limit_usd"`
-	UsedQuotaUSD         decimal.Decimal `gorm:"column:used_quota_usd"`
-	Remark               string          `gorm:"column:remark"`
-	RawProviderType      string          `gorm:"column:raw_provider_type"`
-	PresetID             uint64          `gorm:"column:preset_id"`
-	GroupAID             string          `gorm:"column:group_aid"`
-	SortOrder            int             `gorm:"column:sort_order"`
-	DefaultForwardRuleID uint64          `gorm:"column:default_forward_rule_id"`
-	UserGroupsCSV        string          `gorm:"column:user_groups_csv"`
-	ExcludeUserGroupsCSV string          `gorm:"column:exclude_user_groups_csv"`
-	ConfigJSON           string          `gorm:"column:config_json"`
+	routeView             *routeSnapshot
+	taskDeployment        *taskDeployment
+	hasSubRelations       bool
+	credentialUnavailable bool
+	inheritedCredential   bool
+	inheritedSlot         uint64
+	inheritedScope        string
+	preferenceProvider    string
+	credentialVersion     string
+	TargetRPM             int             `gorm:"-" json:"-"`
+	ID                    uint64          `gorm:"primaryKey"`
+	Name                  string          `gorm:"column:name"`
+	Provider              string          `gorm:"column:provider"`
+	BaseURL               string          `gorm:"column:base_url"`
+	CredentialEnc         string          `gorm:"column:credential_enc"`
+	Models                string          `gorm:"column:models"` // 逗号分隔
+	Weight                int             `gorm:"column:weight"`
+	Priority              int             `gorm:"column:priority"`               // 大者先用（0004）
+	MaxConcurrentTasks    int             `gorm:"column:max_concurrent_tasks"`   // 任务并发闸（0006，Seedance 公测 3）
+	StrictResponse        int8            `gorm:"column:strict_response"`        // 1=校验上游响应 content-type（0008）
+	ModelMapping          string          `gorm:"column:model_mapping"`          // JSON {对外名:上游名}（0009，空=不映射）
+	Proxy                 string          `gorm:"column:proxy"`                  // 渠道级出网代理（0019，空=直连）
+	ParamOverride         string          `gorm:"column:param_override"`         // JSON 请求体深合并，null 删字段（0033，空=无）
+	HeaderOverride        string          `gorm:"column:header_override"`        // JSON 请求头覆盖，{{credential}} 占位（0033，空=无）
+	CredentialMode        string          `gorm:"column:credential_mode"`        // random|polling|weighted 选 key（0034）
+	Converter             string          `gorm:"column:converter"`              // 格式转换器（0036 advanced_custom，空=按 provider）
+	UpstreamPath          string          `gorm:"column:upstream_path"`          // 自定义端点路径，覆盖 adapter 默认（0036，空=默认）
+	ModelSyncEnabled      int8            `gorm:"column:model_sync_enabled"`     // opt-in 周期自动检测上游模型（0037，默认关）
+	LastSyncAt            *time.Time      `gorm:"column:last_sync_at"`           // 上次自动检测时刻（0037）
+	DetectedModels        string          `gorm:"column:detected_models"`        // 上次检测出的上游新增模型 CSV（0037）
+	IgnoredModels         string          `gorm:"column:ignored_models"`         // 忽略清单 CSV，detect 不再提示（0037）
+	OwnerOrgID            uint64          `gorm:"column:owner_org_id"`           // BYOK 归属 org，0=平台渠道（0044）
+	SuggestDisableReason  string          `gorm:"column:suggest_disable_reason"` // 禁用建议原因（0047 B-2，硬故障，空=无建议）
+	SuggestDisabledAt     *time.Time      `gorm:"column:suggest_disabled_at"`    // 建议产生时间（成功请求即清）
+	Status                int8            `gorm:"column:status"`
+	ThinkingToContent     int8            `gorm:"column:thinking_to_content"`
+	CategoryID            uint64          `gorm:"column:category_id"`
+	UpstreamCostRatio     decimal.Decimal `gorm:"column:upstream_cost_ratio"`
+	ConfigCID             string          `gorm:"column:config_cid"`
+	SubChannelsJSON       string          `gorm:"column:sub_channels_json"`
+	QuotaLimitUSD         decimal.Decimal `gorm:"column:quota_limit_usd"`
+	UsedQuotaUSD          decimal.Decimal `gorm:"column:used_quota_usd"`
+	Remark                string          `gorm:"column:remark"`
+	RawProviderType       string          `gorm:"column:raw_provider_type"`
+	PresetID              uint64          `gorm:"column:preset_id"`
+	GroupAID              string          `gorm:"column:group_aid"`
+	SortOrder             int             `gorm:"column:sort_order"`
+	DefaultForwardRuleID  uint64          `gorm:"column:default_forward_rule_id"`
+	UserGroupsCSV         string          `gorm:"column:user_groups_csv"`
+	ExcludeUserGroupsCSV  string          `gorm:"column:exclude_user_groups_csv"`
+	ConfigJSON            string          `gorm:"column:config_json"`
 
 	// Credentials：该渠道的启用 key 列表（非持久列；快照/选择器按需填充，0034 Multi-key）。
 	// 空 = 回退 CredentialEnc 单 key（legacy）。调用方只读，绝不原地改。
@@ -75,6 +86,8 @@ type Channel struct {
 }
 
 type patternMapping struct {
+	key    string
+	order  int
 	prefix string
 	re     *regexp.Regexp
 	target string
@@ -89,17 +102,22 @@ type headerOverrideOp struct {
 }
 
 type compiledChannel struct {
-	modelSet          map[string]struct{}
-	exactMap          map[string]string
-	patternMaps       []patternMapping
-	rawMapping        map[string]string
-	paramOverride     map[string]any
-	headerOverrides   []headerOverrideOp
-	plainCred         string
-	maxConcurrent     int
-	streamMaxDuration time.Duration
-	firstByteTimeout  time.Duration
-	streamChunkIdle   time.Duration
+	cloud                cloudTargetConfig
+	contextWindows       map[string]contextWindow
+	inheritCredentialIDs []uint64
+	mappingError         error
+	mappingSource        string
+	modelSet             map[string]struct{}
+	exactMap             map[string]string
+	patternMaps          []patternMapping
+	rawMapping           map[string]string
+	paramOverride        map[string]any
+	headerOverrides      []headerOverrideOp
+	plainCred            string
+	maxConcurrent        int
+	streamMaxDuration    time.Duration
+	firstByteTimeout     time.Duration
+	streamChunkIdle      time.Duration
 }
 
 // compile pre-parses Models, ModelMapping, ParamOverride, and HeaderOverride once at snapshot load
@@ -116,27 +134,11 @@ func (c *Channel) compile() {
 			cc.modelSet[m] = struct{}{}
 		}
 	}
-	if strings.TrimSpace(c.ModelMapping) != "" {
-		var m map[string]string
-		if json.Unmarshal([]byte(c.ModelMapping), &m) == nil && len(m) > 0 {
-			cc.rawMapping = m
-			cc.exactMap = make(map[string]string, len(m))
-			for k, v := range m {
-				if v == "" {
-					continue
-				}
-				if expr, ok := strings.CutPrefix(k, "re:"); ok {
-					if re, err := regexp.Compile(expr); err == nil {
-						cc.patternMaps = append(cc.patternMaps, patternMapping{re: re, target: v})
-						continue
-					}
-				} else if prefix, ok := strings.CutSuffix(k, "*"); ok && prefix != "" {
-					cc.patternMaps = append(cc.patternMaps, patternMapping{prefix: prefix, target: v})
-					continue
-				}
-				cc.exactMap[k] = v
-			}
-		}
+	mapping, err := parseModelMapping(c.ModelMapping)
+	cc.mappingSource = c.ModelMapping
+	cc.mappingError = err
+	if err == nil {
+		cc.exactMap, cc.patternMaps, cc.rawMapping = mapping.exactMap, mapping.patternMaps, mapping.rawMapping
 	}
 	if strings.TrimSpace(c.ParamOverride) != "" {
 		var po map[string]any
@@ -166,8 +168,21 @@ func (c *Channel) compile() {
 		}
 	}
 	if rawCfg := strings.TrimSpace(c.ConfigJSON); rawCfg != "" && rawCfg != "{}" {
+		var grant struct {
+			Configs []uint64 `json:"inherit_credential_config_ids"`
+		}
+		if json.Unmarshal([]byte(rawCfg), &grant) == nil {
+			cc.inheritCredentialIDs = grant.Configs
+		}
+		var windows struct {
+			Values map[string]contextWindow `json:"context_windows"`
+		}
+		if json.Unmarshal([]byte(rawCfg), &windows) == nil {
+			cc.contextWindows = windows.Values
+		}
 		var cfg map[string]any
 		if json.Unmarshal([]byte(rawCfg), &cfg) == nil && len(cfg) > 0 {
+			cc.cloud = parseCloudTarget(rawCfg, cfg)
 			cc.maxConcurrent = parseChannelIntOpt(cfg, "max_concurrent", "max_concurrent_streams", "concurrency_limit")
 			cc.streamMaxDuration = parseChannelDurationOpt(cfg, "stream_max_duration", "stream_max_duration_seconds")
 			cc.firstByteTimeout = parseChannelDurationOpt(cfg, "first_byte_timeout", "first_byte_timeout_seconds")
@@ -296,42 +311,31 @@ func (c *Channel) upstreamURL(defaultPath string) string {
 }
 
 // UpstreamModel 返回该渠道上游实际使用的模型名（无映射/解析失败 → 原名）。
-// 优先级：channel_models.upstream_model / channel.model_mapping > 原名。
+// 优先级：channel_models.upstream_model / channel.model_mapping > 快照模型别名 > 原名。
 // 计费、调用记录、对外响应一律用对外名；映射只影响上游请求体。
 func (c *Channel) UpstreamModel(model string) string {
-	if c == nil {
-		return model
+	v, _ := c.resolvedModel(model)
+	return v
+}
+
+// Explicit mappings (including identity mappings) win. The bool tells
+// callers with no route snapshot whether a catalog fallback is still needed.
+func (c *Channel) resolvedModel(model string) (string, bool) {
+	if up, ok := c.mappedModel(model); ok {
+		return up, true
 	}
-	if len(c.modelRuleMap) > 0 {
-		if cm, ok := c.modelRuleMap[model]; ok && cm.UpstreamModel != "" {
-			return cm.UpstreamModel
-		}
-	}
-	if c.compiled != nil {
-		if v, ok := c.compiled.exactMap[model]; ok && v != "" {
-			return v
-		}
-		for _, pm := range c.compiled.patternMaps {
-			if pm.prefix != "" && strings.HasPrefix(model, pm.prefix) {
-				return pm.target
-			}
-			if pm.re != nil && pm.re.MatchString(model) {
-				return pm.target
+	if c != nil && c.routeView != nil {
+		if b := c.routeView.catalog.bindings[model]; b != nil {
+			if alias := strings.TrimSpace(b.ModelAlias); alias != "" {
+				return alias, true
 			}
 		}
-		return model
+		return model, true
 	}
-	if c.ModelMapping == "" {
-		return model
+	if c != nil && c.taskDeployment != nil && c.taskDeployment.public == model {
+		return c.taskDeployment.actual, true
 	}
-	var m map[string]string
-	if err := json.Unmarshal([]byte(c.ModelMapping), &m); err != nil {
-		return model
-	}
-	if v, ok := m[model]; ok && v != "" {
-		return v
-	}
-	return model
+	return model, false
 }
 
 // ModelForwardRuleID returns any explicit per-channel per-model forward_rule_id override.
@@ -360,7 +364,7 @@ func (c *Channel) ModelBillingRuleID(model string) uint64 {
 // 模型同步 diff 用：channels.models 存对外名，上游 /models 返回上游原名，需按此表对齐两轴。
 func (c *Channel) MappingPairs() map[string]string {
 	if c.compiled != nil && c.compiled.rawMapping != nil {
-		return c.compiled.rawMapping
+		return maps.Clone(c.compiled.rawMapping)
 	}
 	if c.ModelMapping == "" {
 		return nil
@@ -382,11 +386,11 @@ func mappedBodyWithName(rawBody []byte, model, up string) ([]byte, string) {
 	if up == "" || up == model {
 		return rawBody, model
 	}
-	var m map[string]any
-	if err := json.Unmarshal(rawBody, &m); err != nil {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(rawBody, &m); err != nil || m == nil {
 		return rawBody, model
 	}
-	m["model"] = up
+	m["model"], _ = json.Marshal(up)
 	b, err := json.Marshal(m)
 	if err != nil {
 		return rawBody, model

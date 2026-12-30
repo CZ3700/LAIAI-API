@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -58,6 +57,9 @@ func anthropicRequestBody(req map[string]any, stream bool) (map[string]any, erro
 		maxTokens = float64(v)
 	}
 	out["max_tokens"] = maxTokens
+	if marker, ok := req["cache_control"]; ok {
+		out["cache_control"] = marker
+	}
 
 	// 消息转换：system 提升；assistant tool_calls → tool_use 块；
 	// role=tool → tool_result 块，且必须附在 user 消息上（知识库 §5 边角 6：
@@ -141,11 +143,9 @@ func anthropicRequestBody(req map[string]any, stream bool) (map[string]any, erro
 					if fn == nil {
 						continue
 					}
-					var input any = map[string]any{}
-					if args, ok := fn["arguments"].(string); ok && args != "" {
-						if json.Unmarshal([]byte(args), &input) != nil {
-							input = map[string]any{} // 历史里的坏 JSON 不致命：给空入参
-						}
+					input, valid := strictObject([]byte(stringValue(fn["arguments"])))
+					if !valid || !nonblank(tc["id"]) || !nonblank(fn["name"]) {
+						return nil, invalidField("messages.tool_calls")
 					}
 					blocks = append(blocks, map[string]any{
 						"type": "tool_use", "id": tc["id"], "name": fn["name"], "input": input,
@@ -181,6 +181,9 @@ func anthropicRequestBody(req map[string]any, stream bool) (map[string]any, erro
 				continue
 			}
 			ct := map[string]any{"name": fn["name"], "input_schema": fn["parameters"]}
+			if marker, ok := t["cache_control"]; ok {
+				ct["cache_control"] = marker
+			}
 			if d, ok := fn["description"]; ok {
 				ct["description"] = d
 			}
@@ -393,7 +396,7 @@ func anthropicContent(content any) any {
 
 func mapStopReason(r string) string {
 	switch r {
-	case "max_tokens":
+	case "max_tokens", "model_context_window_exceeded":
 		return "length"
 	case "tool_use":
 		return "tool_calls"
@@ -410,8 +413,9 @@ func (anthropicAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, er
 		return usage{}, 0, fmt.Errorf("%w: %v", errStreamReadFail, err)
 	}
 	var resp struct {
-		ID      string `json:"id"`
-		Model   string `json:"model"`
+		Error   json.RawMessage `json:"error"`
+		ID      string          `json:"id"`
+		Model   string          `json:"model"`
 		Content []struct {
 			Type      string          `json:"type"`
 			Text      string          `json:"text"`
@@ -422,19 +426,18 @@ func (anthropicAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, er
 			Name      string          `json:"name"`
 			Input     json.RawMessage `json:"input"`
 		} `json:"content"`
-		StopReason string         `json:"stop_reason"`
-		Usage      anthropicUsage `json:"usage"`
+		StopReason string `json:"stop_reason"`
 	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		// 解析失败原样透传（不丢上游信息），usage 走兜底估算
-		c.Data(http.StatusOK, "application/json", raw)
-		return usage{}, len(raw), nil
+	obj, ok := strictObject(raw)
+	if !ok || json.Unmarshal(raw, &resp) != nil || !validMessageStop(resp.StopReason) || presentJSON(resp.Error) || obj["type"] != nil && obj["type"] != "message" || obj["role"] != nil && obj["role"] != "assistant" {
+		return usage{}, 0, errInvalidOutput
 	}
 	var text strings.Builder
 	var reasoning strings.Builder // 扩展思考内容 → reasoning_content（A-2）
 	var thinkingSig string
 	var redactedThinking []string
 	var toolCalls []gin.H
+	ids := map[string]bool{}
 	jsonEmu := false
 	for _, block := range resp.Content {
 		switch block.Type {
@@ -450,10 +453,11 @@ func (anthropicAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, er
 				redactedThinking = append(redactedThinking, block.Data)
 			}
 		case "tool_use":
-			args := string(block.Input)
-			if args == "" {
-				args = "{}"
+			if !nonblank(block.ID) || !nonblank(block.Name) || ids[block.ID] || !validJSONObject(block.Input) {
+				return usage{}, 0, errInvalidOutput
 			}
+			ids[block.ID] = true
+			args := string(block.Input)
 			if block.Name == anthropicJSONEmuTool {
 				// response_format json_schema 模拟：哨兵工具的 input 就是结构化输出本体，
 				// 重写回 content（客户端并没有要工具，它要的是 JSON 内容）。
@@ -469,7 +473,13 @@ func (anthropicAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, er
 					"arguments": args, // OpenAI 形态：JSON 字符串而非对象
 				},
 			})
+		default:
+			return usage{}, 0, errInvalidOutput
 		}
+	}
+	if resp.StopReason == "tool_use" && len(ids) == 0 ||
+		text.Len() == 0 && reasoning.Len() == 0 && len(toolCalls) == 0 && len(redactedThinking) == 0 && resp.StopReason != "refusal" && mapStopReason(resp.StopReason) != "length" {
+		return usage{}, 0, errInvalidOutput
 	}
 	message := gin.H{"role": "assistant", "content": text.String()}
 	if reasoning.Len() > 0 {
@@ -496,30 +506,36 @@ func (anthropicAdapter) pipeJSON(c *gin.Context, body io.Reader) (usage, int, er
 	if jsonEmu && len(toolCalls) == 0 && finishReason == "tool_calls" {
 		finishReason = "stop"
 	}
-	cw5m, cw1h := resp.Usage.cacheWrites() // 写缓存（对账后口径）：计费与回显同源
+	u := usage{completed: true, missingInput: true, missingOutput: true, FinishReason: finishReason}
+	report, ok := obj["usage"].(map[string]any)
+	if !ok && obj["usage"] != nil {
+		return usage{}, 0, errInvalidOutput
+	}
+	if err := mergeMessagesUsage(&u, report); err != nil {
+		return usage{}, 0, err
+	}
+	observed := u.cacheObserved
 	converted := gin.H{
 		"id":     resp.ID,
 		"object": "chat.completion",
-		"model":  resp.Model,
+		"model":  publicModel(c, resp.Model),
 		"choices": []gin.H{{
 			"index":         0,
 			"message":       message,
 			"finish_reason": finishReason,
 		}},
 		"usage": gin.H{
-			"prompt_tokens":         resp.Usage.promptTotal(),
-			"completion_tokens":     resp.Usage.OutputTokens,
-			"total_tokens":          resp.Usage.promptTotal() + resp.Usage.OutputTokens,
-			"prompt_tokens_details": gin.H{"cached_tokens": resp.Usage.CacheReadInputTokens},
+			"prompt_tokens":         u.PromptTokens,
+			"completion_tokens":     u.CompletionTokens,
+			"total_tokens":          u.PromptTokens + u.CompletionTokens,
+			"prompt_tokens_details": gin.H{"cached_tokens": u.Cached()},
 			// 扩展键（非 OpenAI 标准，标准客户端忽略）：anthropic_inbound 靠它把写缓存拆回
 			// 原生 usage（否则 native 客户端看到 cache_creation 恒 0、被并进 input——回显失真）。
-			"cache_creation_input_tokens": cw5m + cw1h,
+			"cache_creation_input_tokens": observed.total(),
+			"cache_creation":              observed.fields(),
 		},
 	}
 	c.JSON(http.StatusOK, converted)
-	u := usage{PromptTokens: resp.Usage.promptTotal(), CompletionTokens: resp.Usage.OutputTokens, FinishReason: finishReason}
-	u.PromptTokensDetails.CachedTokens = resp.Usage.CacheReadInputTokens // 缓存读按折扣价计费（P2-9）
-	u.CacheWrite5m, u.CacheWrite1h = cw5m, cw1h                          // 写缓存溢价补收
 	return u, len(raw), nil
 }
 
@@ -527,21 +543,10 @@ func (anthropicAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 	sseHeaders(c)
 	w := c.Writer
 
-	var u usage
-	outBytes := 0
-	emit := func(payload any) {
-		raw, err := marshalJSON(payload)
-		if err != nil {
-			return
-		}
-		outBytes += len(raw)
-		_, _ = w.Write(sseDataPrefixBytes)
-		_, _ = w.Write(raw)
-		_, _ = w.WriteString("\n\n")
-		w.Flush()
-	}
-
-	finishReason := "stop"
+	sink := chunkSink{w: w}
+	stamp := chatChunkIdentity(c)
+	emit := func(chunk gin.H) { sink.emit(stamp(chunk)) }
+	var progress messagesProgress
 	// 并发 tool calls 状态机（知识库 §5 边角 1，NewAPI rc.10 同款问题）：
 	// Claude 的 content block index 含 text 块，OpenAI 的 tool_calls index 只数工具——
 	// 必须维护 block index → tool index 映射，多工具并行时各自累积 arguments。
@@ -549,55 +554,42 @@ func (anthropicAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 	toolCount := 0
 	jsonEmuBlocks := map[int]bool{} // response_format json_schema 模拟：哨兵工具块 → 重写为 content 流
 	isAnthropicIngress := ingressProtocol(c) == "anthropic"
-	err := pumpLineBytes(c.Request.Context(), body, w, func(rawLine []byte) error {
-		data, ok := bytes.CutPrefix(rawLine, sseDataPrefixBytes)
-		if !ok {
-			return nil // event: 行与空行不需要（data JSON 自带 type）
-		}
-		var ev struct {
-			Type    string `json:"type"`
-			Index   int    `json:"index"`
-			Message struct {
-				Usage anthropicUsage `json:"usage"`
-			} `json:"message"`
-			ContentBlock struct {
-				Type string `json:"type"`
-				ID   string `json:"id"`
-				Name string `json:"name"`
-				Data string `json:"data"` // redacted_thinking 密文块
-			} `json:"content_block"`
-			Delta struct {
-				Type        string `json:"type"`
-				Text        string `json:"text"`
-				Thinking    string `json:"thinking"`  // thinking_delta 增量（A-2）
-				Signature   string `json:"signature"` // signature_delta 签名
-				PartialJSON string `json:"partial_json"`
-				StopReason  string `json:"stop_reason"`
-			} `json:"delta"`
-			Usage anthropicUsage `json:"usage"`
-		}
-		if unmarshalJSON(data, &ev) != nil {
+	err := pumpProtocol(c.Request.Context(), body, w, func(event *protocolEvent) error {
+		if len(event.data) == 0 {
 			return nil
+		}
+		var ev messagesEvent
+		if err := progress.accept(event, &ev); err != nil {
+			return err
 		}
 		switch ev.Type {
 		case "message_start":
-			u.PromptTokens = ev.Message.Usage.promptTotal()
-			u.PromptTokensDetails.CachedTokens = ev.Message.Usage.CacheReadInputTokens // 缓存读折扣计费（P2-9）
-			u.CacheWrite5m, u.CacheWrite1h = ev.Message.Usage.cacheWrites()            // 写缓存溢价补收
 			emit(gin.H{"object": "chat.completion.chunk",
 				"choices": []gin.H{{"index": 0, "delta": gin.H{"role": "assistant"}}}})
 		case "content_block_start":
 			switch ev.ContentBlock.Type {
+			case "text":
+				if ev.ContentBlock.Text != "" {
+					emit(gin.H{"object": "chat.completion.chunk", "choices": []gin.H{{"index": 0, "delta": gin.H{"content": ev.ContentBlock.Text}}}})
+				}
 			case "thinking":
 				if isAnthropicIngress {
 					emit(gin.H{"object": "chat.completion.chunk",
 						"choices": []gin.H{{"index": 0, "delta": gin.H{"_thinking_start": true}}}})
+				}
+				if ev.ContentBlock.Thinking != "" {
+					emit(gin.H{"object": "chat.completion.chunk", "choices": []gin.H{{"index": 0, "delta": gin.H{"reasoning_content": ev.ContentBlock.Thinking}}}})
+				}
+				if isAnthropicIngress && ev.ContentBlock.Signature != "" {
+					emit(gin.H{"object": "chat.completion.chunk", "choices": []gin.H{{"index": 0, "delta": gin.H{"_thinking_signature": ev.ContentBlock.Signature}}}})
 				}
 			case "redacted_thinking":
 				if isAnthropicIngress && ev.ContentBlock.Data != "" {
 					emit(gin.H{"object": "chat.completion.chunk",
 						"choices": []gin.H{{"index": 0, "delta": gin.H{"_redacted_thinking": ev.ContentBlock.Data}}}})
 				}
+			case "server_tool_use":
+				return errInvalidOutput
 			case "tool_use":
 				if ev.ContentBlock.Name == anthropicJSONEmuTool {
 					jsonEmuBlocks[ev.Index] = true // 哨兵：不发 tool_call 起始帧，input 将作为 content 流出
@@ -612,6 +604,13 @@ func (anthropicAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 						"function": gin.H{"name": ev.ContentBlock.Name, "arguments": ""},
 					}}}}}})
 			}
+		case "content_block_stop":
+			if len(ev.inlineInput) == 0 {
+				break
+			}
+			ev.Delta.Type = "input_json_delta"
+			ev.Delta.PartialJSON = string(ev.inlineInput)
+			fallthrough
 		case "content_block_delta":
 			switch ev.Delta.Type {
 			case "text_delta":
@@ -644,37 +643,26 @@ func (anthropicAdapter) pipeSSE(c *gin.Context, body io.Reader) (usage, int, err
 						}}}}}})
 				}
 			}
-		case "message_delta":
-			if ev.Usage.OutputTokens > 0 {
-				u.CompletionTokens = ev.Usage.OutputTokens
-			}
-			if ev.Delta.StopReason != "" {
-				finishReason = mapStopReason(ev.Delta.StopReason)
-				if finishReason == "tool_calls" && len(jsonEmuBlocks) > 0 && toolCount == 0 {
-					finishReason = "stop" // 只有哨兵工具在跑：对客户端是正常文本收尾
-				}
-			}
-		case "message_stop":
-			emit(gin.H{"object": "chat.completion.chunk",
-				"choices": []gin.H{{"index": 0, "delta": gin.H{}, "finish_reason": finishReason}},
-				"usage": gin.H{"prompt_tokens": u.PromptTokens, "completion_tokens": u.CompletionTokens,
-					"total_tokens": u.PromptTokens + u.CompletionTokens,
-					// 缓存读/写随末帧带出（对抗 review：此前流式丢 cached_tokens，inbound 回显失真）
-					"prompt_tokens_details":       gin.H{"cached_tokens": u.PromptTokensDetails.CachedTokens},
-					"cache_creation_input_tokens": u.CacheWrite5m + u.CacheWrite1h}})
-			_, _ = w.WriteString("data: [DONE]\n\n")
-			w.Flush()
 		}
-		return nil
+		return sink.err
 	})
-	// 排障闭环（0045）：只在真收到过上游 stop_reason 时记 finish_reason；截断/断连（err!=nil，
-	// 从未走到 message_delta）留空，不把默认 "stop" 伪造成真实收尾（对抗 review，对齐 openai/gemini 口径）。
-	if err == nil {
-		u.FinishReason = finishReason
-	} else if errors.Is(err, errStreamMaxDuration) {
-		emitStreamError(w, "stream exceeded max duration")
-	} else { // 截断流（无 message_stop）：补 error 帧，不可计 success
-		emitStreamError(w, "upstream stream ended abnormally")
+	if err == nil && !progress.stopped {
+		err = errMissingTerminal
 	}
-	return u, outBytes, err
+	u := progress.streamUsage()
+	if err != nil {
+		return u, progress.modelBytes, endStream(c, err)
+	}
+	if u.FinishReason == "tool_calls" && len(jsonEmuBlocks) > 0 && toolCount == 0 {
+		u.FinishReason = "stop"
+	}
+	emit(gin.H{"object": "chat.completion.chunk",
+		"choices": []gin.H{{"index": 0, "delta": gin.H{}, "finish_reason": u.FinishReason}},
+		"usage": gin.H{"prompt_tokens": u.PromptTokens, "completion_tokens": u.CompletionTokens,
+			"total_tokens":                u.PromptTokens + u.CompletionTokens,
+			"prompt_tokens_details":       gin.H{"cached_tokens": u.PromptTokensDetails.CachedTokens},
+			"cache_creation_input_tokens": u.cacheObserved.total(), "cache_creation": u.cacheObserved.fields()}})
+	u.completed = true
+	sink.done()
+	return u, progress.modelBytes, endStream(c, sink.err)
 }

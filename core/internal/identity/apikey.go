@@ -23,24 +23,26 @@ import (
 const keyPrefix = "sk-laiai-"
 
 var (
-	ErrKeyInvalid = errors.New("identity: api key invalid")
-	ErrKeyExpired = errors.New("identity: api key expired")
-	ErrKeyRevoked = errors.New("identity: api key revoked")
+	ErrKeyInvalid          = errors.New("identity: api key invalid")
+	ErrKeyExpired          = errors.New("identity: api key expired")
+	ErrKeyRevoked          = errors.New("identity: api key revoked")
+	ErrQuotaPeriodAdvanced = errors.New("identity: quota period advanced before reservation")
 
 	defaultCSTZone = time.FixedZone("CST", 8*3600)
 )
 
 type APIKey struct {
-	ID        uint64     `gorm:"primaryKey"`
-	OrgID     uint64     `gorm:"column:org_id"`
-	UserID    *uint64    `gorm:"column:user_id"`
-	Name      string     `gorm:"column:name"`
-	Prefix    string     `gorm:"column:prefix"`
-	KID       string     `gorm:"column:kid"`
-	KeyHash   string     `gorm:"column:key_hash"`
-	Scopes    string     `gorm:"column:scopes"`
-	Status    int8       `gorm:"column:status"`
-	ExpiresAt *time.Time `gorm:"column:expires_at"`
+	VerifiedAccessRevision uint64     `gorm:"-" json:"-"`
+	ID                     uint64     `gorm:"primaryKey"`
+	OrgID                  uint64     `gorm:"column:org_id"`
+	UserID                 *uint64    `gorm:"column:user_id"`
+	Name                   string     `gorm:"column:name"`
+	Prefix                 string     `gorm:"column:prefix"`
+	KID                    string     `gorm:"column:kid"`
+	KeyHash                string     `gorm:"column:key_hash"`
+	Scopes                 string     `gorm:"column:scopes"`
+	Status                 int8       `gorm:"column:status"`
+	ExpiresAt              *time.Time `gorm:"column:expires_at"`
 	// 精细管控与周期限额（对标 tkeapi ApiToken）
 	QuotaLimit        decimal.Decimal `gorm:"column:quota_limit"` // 累计消费上限 USD，<=0=无限
 	UsedAmount        decimal.Decimal `gorm:"column:used_amount"` // 已消费 USD
@@ -347,10 +349,11 @@ func issueKeyTx(tx *gorm.DB, in IssueKeyInput) (string, *APIKey, error) {
 }
 
 type verifyJoinedRow struct {
-	APIKey     `gorm:"embedded"`
-	OrgStatus  *int8   `gorm:"column:org_status"`
-	UserStatus *int8   `gorm:"column:user_status"`
-	MemberID   *uint64 `gorm:"column:member_id"`
+	GrantRevision uint64 `gorm:"column:grant_revision"`
+	APIKey        `gorm:"embedded"`
+	OrgStatus     *int8   `gorm:"column:org_status"`
+	UserStatus    *int8   `gorm:"column:user_status"`
+	MemberID      *uint64 `gorm:"column:member_id"`
 }
 
 func isMissingVerifyJoinTableErr(err error) bool {
@@ -372,8 +375,15 @@ func VerifyKey(db *gorm.DB, plaintext string, now time.Time) (*APIKey, error) {
 	keyHash := KeyHash(plaintext)
 
 	var joined verifyJoinedRow
+	// Select the primary permission epoch in the same MVCC statement as
+	// the identity. A separate later read could attach a newer grant to
+	// an already revoked cached key.
+	grant := "0"
+	if db.Dialector.Name() == "postgres" {
+		grant = "(SELECT access_revision FROM route_generation WHERE singleton=1)"
+	}
 	tx := db.Raw(
-		`SELECT k.*, o.status AS org_status, u.status AS user_status, m.id AS member_id
+		`SELECT k.*, `+grant+` AS grant_revision,o.status AS org_status, u.status AS user_status, m.id AS member_id
 		 FROM api_keys k
 		 LEFT JOIN organizations o ON o.id = k.org_id
 		 LEFT JOIN users u ON u.id = k.user_id
@@ -382,7 +392,7 @@ func VerifyKey(db *gorm.DB, plaintext string, now time.Time) (*APIKey, error) {
 		 LIMIT 1`,
 		keyHash,
 	).Scan(&joined)
-	if tx.Error != nil && isMissingVerifyJoinTableErr(tx.Error) {
+	if tx.Error != nil && db.Dialector.Name() != "postgres" && isMissingVerifyJoinTableErr(tx.Error) {
 		return verifyKeyFallback(db, keyHash, now)
 	}
 	if tx.Error != nil {
@@ -392,6 +402,7 @@ func VerifyKey(db *gorm.DB, plaintext string, now time.Time) (*APIKey, error) {
 		return nil, ErrKeyInvalid
 	}
 	k := &joined.APIKey
+	k.VerifiedAccessRevision = joined.GrantRevision
 	if k.Status != StatusActive {
 		return nil, ErrKeyRevoked
 	}
@@ -459,24 +470,46 @@ func RevokeKeyScoped(tx *gorm.DB, keyID, orgID uint64) error {
 
 // AddKeyUsageSigned 原子调整 used_amount 与当前活跃周期用量（允许负 delta），用于 reserve->actual 对账与失败退还。
 func AddKeyUsageSigned(db *gorm.DB, keyID uint64, delta decimal.Decimal) error {
+	return adjustKeyUsage(db, 0, keyID, delta, time.Now())
+}
+
+// AdjustReservedKeyUsage applies the difference to the period in which the
+// reservation was made. A later reset must not absorb an earlier refund.
+func AdjustReservedKeyUsage(db *gorm.DB, orgID, keyID uint64, delta decimal.Decimal, reservedAt time.Time) error {
+	if db == nil || orgID == 0 || keyID == 0 {
+		return ErrKeyInvalid
+	}
+	return adjustKeyUsage(db, orgID, keyID, delta, reservedAt)
+}
+
+func adjustKeyUsage(db *gorm.DB, orgID, keyID uint64, delta decimal.Decimal, reservedAt time.Time) error {
 	if delta.IsZero() {
 		return nil
 	}
-	day, week, month := QuotaPeriodKeys(time.Now().UTC(), defaultCSTZone)
-	return db.Exec(
-		`UPDATE api_keys
+	day, week, month := QuotaPeriodKeys(reservedAt, defaultCSTZone)
+	query := `UPDATE api_keys
 		 SET used_amount = used_amount + ?,
 		     daily_quota_used = CASE WHEN last_reset_day = ? THEN CASE WHEN daily_quota_used + ? < 0 THEN 0 ELSE daily_quota_used + ? END ELSE daily_quota_used END,
 		     weekly_quota_used = CASE WHEN last_reset_week = ? THEN CASE WHEN weekly_quota_used + ? < 0 THEN 0 ELSE weekly_quota_used + ? END ELSE weekly_quota_used END,
 		     monthly_quota_used = CASE WHEN last_reset_month = ? THEN CASE WHEN monthly_quota_used + ? < 0 THEN 0 ELSE monthly_quota_used + ? END ELSE monthly_quota_used END,
 		     updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ?`,
+		 WHERE id = ?`
+	args := []any{
 		delta,
 		day, delta, delta,
 		week, delta, delta,
 		month, delta, delta,
 		keyID,
-	).Error
+	}
+	if orgID != 0 {
+		query += " AND org_id = ?"
+		args = append(args, orgID)
+	}
+	result := db.Exec(query, args...)
+	if result.Error == nil && orgID != 0 && result.RowsAffected != 1 {
+		return ErrKeyInvalid
+	}
+	return result.Error
 }
 
 // RecordUnlimitedKeyUsage atomically adds settled usage to an unlimited key in a single UPDATE without pre-lock.
@@ -487,24 +520,29 @@ func RecordUnlimitedKeyUsage(db *gorm.DB, keyID uint64, delta decimal.Decimal, n
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	day, week, month := QuotaPeriodKeys(now, defaultCSTZone)
+	return recordUsageWindow(db, keyID, newUsageWindow(now, delta))
+}
+
+func recordUsageWindow(db *gorm.DB, keyID uint64, usage usageWindow) error {
+	day, week, month := QuotaPeriodKeys(usage.day, defaultCSTZone)
+	p := usage.periods()
 	return db.Exec(
 		`UPDATE api_keys
 		 SET used_amount = used_amount + ?,
-		     daily_quota_used = CASE WHEN last_reset_day = ? THEN daily_quota_used + ? ELSE ? END,
-		     weekly_quota_used = CASE WHEN last_reset_week = ? THEN weekly_quota_used + ? ELSE ? END,
-		     monthly_quota_used = CASE WHEN last_reset_month = ? THEN monthly_quota_used + ? ELSE ? END,
-		     last_reset_day = ?,
-		     last_reset_week = ?,
-		     last_reset_month = ?,
+		     daily_quota_used = CASE WHEN last_reset_day > ? THEN daily_quota_used WHEN last_reset_day = ? THEN daily_quota_used + ? ELSE ? END,
+		     weekly_quota_used = CASE WHEN last_reset_week > ? THEN weekly_quota_used WHEN last_reset_week = ? THEN weekly_quota_used + ? ELSE ? END,
+		     monthly_quota_used = CASE WHEN last_reset_month > ? THEN monthly_quota_used WHEN last_reset_month = ? THEN monthly_quota_used + ? ELSE ? END,
+		     last_reset_day = CASE WHEN last_reset_day > ? THEN last_reset_day ELSE ? END,
+		     last_reset_week = CASE WHEN last_reset_week > ? THEN last_reset_week ELSE ? END,
+		     last_reset_month = CASE WHEN last_reset_month > ? THEN last_reset_month ELSE ? END,
 		     last_used_at = CURRENT_TIMESTAMP,
 		     updated_at = CURRENT_TIMESTAMP
 		 WHERE id = ?`,
-		delta,
-		day, delta, delta,
-		week, delta, delta,
-		month, delta, delta,
-		day, week, month,
+		usage.total,
+		day, day, p.daily, p.daily,
+		week, week, p.weekly, p.weekly,
+		month, month, p.monthly, p.monthly,
+		day, day, week, week, month, month,
 		keyID,
 	).Error
 }
@@ -601,12 +639,38 @@ func EnsureManagedPlaygroundKey(ctx context.Context, db *gorm.DB, orgID, userID 
 // ReserveKeyQuota 在请求受理前原子预留总额度与日/周/月周期额度（P0-3：消解 quota 并发超支）。
 // 软上限语义：仅当累计及各已启用周期额度均未触顶时才原子增量放行；无限额度（总 <=0、周期 <0）不拦。
 func ReserveKeyQuota(db *gorm.DB, keyID uint64, amount decimal.Decimal) bool {
-	if !amount.IsPositive() {
-		return true
+	ok, err := reserveKeyQuota(db, 0, keyID, amount, time.Now().UTC())
+	return err == nil && ok
+}
+
+// ReserveKeyQuotaForOrg applies the same soft limits inside a caller-owned
+// settlement transaction. An unavailable database is distinct from refusal.
+func ReserveKeyQuotaForOrg(tx *gorm.DB, orgID, keyID uint64, amount decimal.Decimal, now time.Time) (bool, error) {
+	if tx == nil || orgID == 0 || keyID == 0 {
+		return false, ErrKeyInvalid
 	}
-	day, week, month := QuotaPeriodKeys(time.Now().UTC(), defaultCSTZone)
-	res := db.Exec(
-		`UPDATE api_keys
+	ok, err := reserveKeyQuota(tx, orgID, keyID, amount, now)
+	if err != nil || ok {
+		return ok, err
+	}
+	// No matching key must never look like a confirmed quota refusal.
+	var key APIKey
+	err = tx.Select("id", "last_reset_day", "last_reset_week", "last_reset_month").Where("id = ? AND org_id = ?", keyID, orgID).Take(&key).Error
+	if err == nil {
+		day, week, month := QuotaPeriodKeys(now, defaultCSTZone)
+		if key.LastResetDay > day || key.LastResetWeek > week || key.LastResetMonth > month {
+			return false, ErrQuotaPeriodAdvanced
+		}
+	}
+	return false, err
+}
+
+func reserveKeyQuota(db *gorm.DB, orgID, keyID uint64, amount decimal.Decimal, now time.Time) (bool, error) {
+	if !amount.IsPositive() {
+		return true, nil
+	}
+	day, week, month := QuotaPeriodKeys(now, defaultCSTZone)
+	query := `UPDATE api_keys
 		 SET used_amount = used_amount + ?,
 		     daily_quota_used = CASE WHEN last_reset_day = ? THEN daily_quota_used + ? ELSE ? END,
 		     weekly_quota_used = CASE WHEN last_reset_week = ? THEN weekly_quota_used + ? ELSE ? END,
@@ -617,10 +681,14 @@ func ReserveKeyQuota(db *gorm.DB, keyID uint64, amount decimal.Decimal) bool {
 		     last_used_at = CURRENT_TIMESTAMP,
 		     updated_at = CURRENT_TIMESTAMP
 		 WHERE id = ?
+		   AND COALESCE(last_reset_day, '') <= ?
+		   AND COALESCE(last_reset_week, '') <= ?
+		   AND COALESCE(last_reset_month, '') <= ?
 		   AND (quota_limit <= 0 OR used_amount < quota_limit)
 		   AND (daily_quota_limit < 0 OR (CASE WHEN last_reset_day = ? THEN daily_quota_used ELSE 0 END) < daily_quota_limit)
 		   AND (weekly_quota_limit < 0 OR (CASE WHEN last_reset_week = ? THEN weekly_quota_used ELSE 0 END) < weekly_quota_limit)
-		   AND (monthly_quota_limit < 0 OR (CASE WHEN last_reset_month = ? THEN monthly_quota_used ELSE 0 END) < monthly_quota_limit)`,
+		   AND (monthly_quota_limit < 0 OR (CASE WHEN last_reset_month = ? THEN monthly_quota_used ELSE 0 END) < monthly_quota_limit)`
+	args := []any{
 		amount,
 		day, amount, amount,
 		week, amount, amount,
@@ -628,6 +696,12 @@ func ReserveKeyQuota(db *gorm.DB, keyID uint64, amount decimal.Decimal) bool {
 		day, week, month,
 		keyID,
 		day, week, month,
-	)
-	return res.Error == nil && res.RowsAffected == 1
+		day, week, month,
+	}
+	if orgID != 0 {
+		query += " AND org_id = ?"
+		args = append(args, orgID)
+	}
+	res := db.Exec(query, args...)
+	return res.RowsAffected == 1, res.Error
 }

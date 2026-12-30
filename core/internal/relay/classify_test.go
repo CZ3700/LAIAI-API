@@ -100,3 +100,22 @@ func TestMapStopReason(t *testing.T) {
 		}
 	}
 }
+
+func TestE08DiagnosticCode(t *testing.T) {
+	for _, tc := range []struct{ body, want string }{
+		{`{"error":{"code":"opaque-debug-marker","type":"invalid_request_error"}}`, "invalid_request_error"},
+		{`{"error":{"code":"opaque_debug_marker","type":"free-form-marker"}}`, "upstream_error"},
+		{`{"error":{"type":"arbitrary-text"}}`, "upstream_error"},
+		{`{"error":{"code":"https://example.invalid/?sig=marker","type":"rate_limit_error"}}`, "rate_limit_error"},
+		{`{"error":{"code":"invalid_api_key"}}`, "invalid_api_key"},
+		{`{"error":{"code":"content_policy_violation"}}`, "content_policy_violation"},
+		{`{"error":{"code":123456789012345678900,"type":"invalid_request_error"}}`, "123456789012345678900"},
+		{`{"error":{"code":"-32001"}}`, "-32001"},
+		{`{"error":{"code":"400","status":"INVALID_ARGUMENT"}}`, "400"},
+		{`{"error":{"code":"invalid_argument"}}`, "invalid_argument"},
+	} {
+		if got := upstreamErrorCode("", []byte(tc.body)); got != tc.want {
+			t.Errorf("diagnostic=%q, want %q", got, tc.want)
+		}
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -63,17 +64,32 @@ func vertexClaudeFromCtx(c *gin.Context) bool {
 
 func (vertexAdapter) buildRequest(ctx context.Context, ch *Channel, credential string, req map[string]any, stream bool) (*http.Request, error) {
 	model, _ := req["model"].(string)
-	if model == "" {
-		return nil, fmt.Errorf("vertex: 缺 model")
+	if ch.Provider == ProviderVertexExpress {
+		return vertexExpressRequest(ctx, ch, credential, model, req, stream)
+	}
+	if vertexPublisher(model) == "" {
+		return nil, unavailableFeature("model")
 	}
 	region, sa, err := parseVertexCred(credential)
 	if err != nil {
 		return nil, err
 	}
 
+	if !cloudLocation.MatchString(region) || !cloudProject.MatchString(sa.ProjectID) {
+		return nil, unavailableFeature("deployment")
+	}
 	base := strings.TrimRight(ch.BaseURL, "/")
+	if base != "" {
+		origin, parseErr := url.Parse(base)
+		if parseErr != nil || origin.Host == "" || origin.Scheme != "http" && origin.Scheme != "https" || origin.User != nil || origin.RawQuery != "" || origin.Fragment != "" {
+			return nil, unavailableFeature("deployment")
+		}
+	}
 	if base == "" {
 		base = "https://" + region + "-aiplatform.googleapis.com"
+		if region == "global" {
+			base = "https://aiplatform.googleapis.com"
+		}
 	}
 
 	var out map[string]any
@@ -118,6 +134,32 @@ func (vertexAdapter) buildRequest(ctx context.Context, ch *Channel, credential s
 	upReq.Header.Set("Content-Type", "application/json")
 	upReq.Header.Set("Authorization", "Bearer "+token)
 	return upReq, nil
+}
+
+func vertexExpressRequest(ctx context.Context, ch *Channel, credential, model string, req map[string]any, stream bool) (*http.Request, error) {
+	if !ch.admitsFixedChat(model) || !ValidCloudAPIKey(credential) || vertexPublisher(model) != "google" {
+		return nil, unavailableFeature("deployment")
+	}
+	out, err := geminiRequestBody(req)
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(out)
+	if err != nil {
+		return nil, err
+	}
+	op := "generateContent"
+	if stream {
+		op = "streamGenerateContent?alt=sse"
+	}
+	endpoint := vertexExpressRoot + "/v1/publishers/google/models/" + model + ":" + op
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-Goog-Api-Key", credential)
+	return r, nil
 }
 
 // pipeJSON/pipeSSE 委托：Vertex 回的就是原生 Gemini/Anthropic 响应体，按上游 model 名选解析器。

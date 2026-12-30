@@ -1074,6 +1074,9 @@ func TestBillingRulesClassificationBackfillAndCRUD(t *testing.T) {
 		}
 	}
 
+	if err := RunRoutingMaintenance(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
 	wList := adminDo(t, f, http.MethodGet, "/api/v1/billing-rules", nil, true)
 	if wList.Code != http.StatusOK {
 		t.Fatalf("GET /api/v1/billing-rules = %d body=%s", wList.Code, wList.Body.String())

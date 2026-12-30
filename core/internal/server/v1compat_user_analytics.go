@@ -26,16 +26,39 @@ type analyticsRankItem struct {
 }
 
 func analyticsMonthBounds(raw string, now time.Time) (time.Time, time.Time) {
-	if t, err := time.Parse("2006-01", strings.TrimSpace(raw)); err == nil {
-		start := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC)
-		return start, start.AddDate(0, 1, 0)
+	year, month, _ := now.Date()
+	if parsed, err := time.Parse("2006-01", strings.TrimSpace(raw)); err == nil {
+		year, month = parsed.Year(), parsed.Month()
 	}
-	start := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	start := time.Date(year, month, 1, 0, 0, 0, 0, now.Location())
 	return start, start.AddDate(0, 1, 0)
 }
 
 func analyticsDayStart(now time.Time) time.Time {
-	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+}
+
+// Rollups have site-local date keys. Raw logs have instants. Query only one
+// source per local day and keep all three usage ranks on the same clock.
+type usageRankWindow struct {
+	today, from, until time.Time
+}
+
+func (q usageRankWindow) historicalEnd() time.Time {
+	if q.until.Before(q.today) {
+		return q.until
+	}
+	return q.today
+}
+
+func (q usageRankWindow) includesToday() bool {
+	return !q.from.After(q.today) && q.today.Before(q.until)
+}
+
+func (q usageRankWindow) recent(days int) usageRankWindow {
+	q.from = q.today.AddDate(0, 0, 1-days)
+	q.until = q.today.AddDate(0, 0, 1)
+	return q
 }
 
 func (s *Server) analyticsUserLabels(ctx context.Context, userIDs []uint64) map[uint64]string {
@@ -167,29 +190,17 @@ func (s *Server) queryDailyNewArrears(ctx context.Context, now time.Time) []anal
 	return out
 }
 
-func (s *Server) queryConsumptionRank(ctx context.Context, start time.Time, end *time.Time) []analyticsRankItem {
+func (s *Server) queryConsumptionRank(ctx context.Context, q usageRankWindow) []analyticsRankItem {
 	type uKey struct {
 		userID uint64
 		orgID  uint64
 	}
 	totals := map[uKey]decimal.Decimal{}
 	rdb := s.readOnly().WithContext(ctx)
-	today := analyticsDayStart(s.now().In(s.siteLocation()))
-	todayStr := today.Format("2006-01-02")
-
-	// 1) Historical days (< today) from usage_daily_stats
-	if start.Before(today) {
+	if end := q.historicalEnd(); q.from.Before(end) {
 		sq := rdb.Model(&invocation.UsageDailyStat{}).
 			Select("user_id, org_id, COALESCE(SUM(cost_usd), 0) AS total").
-			Where("stat_date >= ? AND stat_date < ?", start.In(s.siteLocation()).Format("2006-01-02"), todayStr)
-		if end != nil {
-			endStr := end.In(s.siteLocation()).Format("2006-01-02")
-			if endStr < todayStr {
-				sq = rdb.Model(&invocation.UsageDailyStat{}).
-					Select("user_id, org_id, COALESCE(SUM(cost_usd), 0) AS total").
-					Where("stat_date >= ? AND stat_date < ?", start.In(s.siteLocation()).Format("2006-01-02"), endStr)
-			}
-		}
+			Where("stat_date >= ? AND stat_date < ?", q.from.Format(time.DateOnly), end.Format(time.DateOnly))
 		var histRows []struct {
 			UserID uint64
 			OrgID  uint64
@@ -202,14 +213,10 @@ func (s *Server) queryConsumptionRank(ctx context.Context, start time.Time, end 
 		}
 	}
 
-	// 2) Today (>= today) from hot logs table
-	if end == nil || end.After(today) {
+	if q.includesToday() {
 		lq := invocation.HotTable(rdb).
 			Select("COALESCE(user_id, 0) AS user_id, org_id, COALESCE(SUM(cost_usd), 0) AS total").
-			Where("created_at >= ?", today.UTC())
-		if end != nil {
-			lq = lq.Where("created_at < ?", end.UTC())
-		}
+			Where("created_at >= ? AND created_at < ?", q.today.UTC(), q.today.AddDate(0, 0, 1).UTC())
 		var liveRows []struct {
 			UserID uint64
 			OrgID  uint64
@@ -331,41 +338,25 @@ func (s *Server) queryRechargeRank(ctx context.Context, start *time.Time, end *t
 	return out
 }
 
-func (s *Server) queryModelConsumptionRank(ctx context.Context, modelRange string, monthStart, monthEnd, now time.Time) []analyticsRankItem {
+func (s *Server) queryModelConsumptionRank(ctx context.Context, modelRange string, q usageRankWindow) []analyticsRankItem {
 	rdb := s.readOnly().WithContext(ctx)
-	today := analyticsDayStart(now.In(s.siteLocation()))
-	todayStr := today.Format("2006-01-02")
-	var start time.Time
-	var end *time.Time
-	hasStart := true
 	switch modelRange {
 	case "today":
-		start = today
+		q = q.recent(1)
 	case "30d":
-		start = today.AddDate(0, 0, -29)
+		q = q.recent(30)
 	case "all":
-		hasStart = false
-	default: // month
-		start = monthStart
-		e := monthEnd
-		end = &e
+		q = q.recent(1)
+		q.from = time.Time{}
 	}
 	totals := map[string]decimal.Decimal{}
-	if !hasStart || start.Before(today) {
+	if end := q.historicalEnd(); q.from.Before(end) {
 		sq := rdb.Model(&invocation.UsageDailyStat{}).
 			Select("model, COALESCE(SUM(cost_usd), 0) AS total").
-			Where("model <> ''")
-		if hasStart {
-			sq = sq.Where("stat_date >= ?", start.In(s.siteLocation()).Format("2006-01-02"))
+			Where("model <> '' AND stat_date < ?", end.Format(time.DateOnly))
+		if !q.from.IsZero() {
+			sq = sq.Where("stat_date >= ?", q.from.Format(time.DateOnly))
 		}
-		limitDate := todayStr
-		if end != nil {
-			es := end.In(s.siteLocation()).Format("2006-01-02")
-			if es < limitDate {
-				limitDate = es
-			}
-		}
-		sq = sq.Where("stat_date < ?", limitDate)
 		var hRows []struct {
 			Model string
 			Total decimal.Decimal
@@ -375,13 +366,10 @@ func (s *Server) queryModelConsumptionRank(ctx context.Context, modelRange strin
 			totals[r.Model] = totals[r.Model].Add(r.Total)
 		}
 	}
-	if end == nil || end.After(today) {
+	if q.includesToday() {
 		lq := invocation.HotTable(rdb).
 			Select("model, COALESCE(SUM(cost_usd), 0) AS total").
-			Where("model <> '' AND created_at >= ?", today.UTC())
-		if end != nil {
-			lq = lq.Where("created_at < ?", end.UTC())
-		}
+			Where("model <> '' AND created_at >= ? AND created_at < ?", q.today.UTC(), q.today.AddDate(0, 0, 1).UTC())
 		var lRows []struct {
 			Model string
 			Total decimal.Decimal
@@ -413,21 +401,18 @@ func (s *Server) queryModelConsumptionRank(ctx context.Context, modelRange strin
 	return out
 }
 
-func (s *Server) queryModelUserRank(ctx context.Context, modelUserRange string, now time.Time) []analyticsRankItem {
+func (s *Server) queryModelUserRank(ctx context.Context, modelUserRange string, q usageRankWindow) []analyticsRankItem {
 	rdb := s.readOnly().WithContext(ctx)
-	today := analyticsDayStart(now.In(s.siteLocation()))
-	todayStr := today.Format("2006-01-02")
-	var start time.Time
+	days := 3
 	switch modelUserRange {
 	case "today":
-		start = today
+		days = 1
 	case "7d":
-		start = today.AddDate(0, 0, -6)
+		days = 7
 	case "30d":
-		start = today.AddDate(0, 0, -29)
-	default: // 3d
-		start = today.AddDate(0, 0, -2)
+		days = 30
 	}
+	q = q.recent(days)
 	userSets := map[string]map[uint64]struct{}{}
 	addPair := func(model string, id uint64) {
 		if model == "" || id == 0 {
@@ -438,7 +423,7 @@ func (s *Server) queryModelUserRank(ctx context.Context, modelUserRange string, 
 		}
 		userSets[model][id] = struct{}{}
 	}
-	if start.Before(today) {
+	if q.from.Before(q.today) {
 		var hRows []struct {
 			Model  string
 			UserID uint64
@@ -446,7 +431,7 @@ func (s *Server) queryModelUserRank(ctx context.Context, modelUserRange string, 
 		}
 		_ = rdb.Model(&invocation.UsageDailyStat{}).
 			Select("model, user_id, org_id").
-			Where("model <> '' AND stat_date >= ? AND stat_date < ?", start.In(s.siteLocation()).Format("2006-01-02"), todayStr).
+			Where("model <> '' AND stat_date >= ? AND stat_date < ?", q.from.Format(time.DateOnly), q.today.Format(time.DateOnly)).
 			Group("model, user_id, org_id").
 			Scan(&hRows).Error
 		for _, r := range hRows {
@@ -459,7 +444,7 @@ func (s *Server) queryModelUserRank(ctx context.Context, modelUserRange string, 
 	}
 	_ = invocation.HotTable(rdb).
 		Select("model, COALESCE(user_id, org_id) AS uid").
-		Where("model <> '' AND created_at >= ?", today.UTC()).
+		Where("model <> '' AND created_at >= ? AND created_at < ?", q.today.UTC(), q.until.UTC()).
 		Group("model, COALESCE(user_id, org_id)").
 		Scan(&lRows).Error
 	for _, r := range lRows {
@@ -527,6 +512,9 @@ func (s *Server) v1AdminUserAnalytics(c *gin.Context) {
 	ctx := c.Request.Context()
 	now := s.now().UTC()
 	monthStart, monthEnd := analyticsMonthBounds(c.Query("month"), now)
+	siteNow := now.In(s.siteLocation())
+	from, until := analyticsMonthBounds(c.Query("month"), siteNow)
+	usage := usageRankWindow{today: analyticsDayStart(siteNow), from: from, until: until}
 	regRange := cmp.Or(strings.TrimSpace(c.Query("reg_range")), "30d")
 	modelRange := cmp.Or(strings.TrimSpace(c.Query("model_range")), "month")
 	modelUserRange := cmp.Or(strings.TrimSpace(c.Query("model_user_range")), "3d")
@@ -549,24 +537,21 @@ func (s *Server) v1AdminUserAnalytics(c *gin.Context) {
 	}
 	if scope == "" || scope == "all" {
 		resp["daily_new_arrears"] = s.queryDailyNewArrears(ctx, now)
-		resp["daily_consumption_rank"] = s.queryConsumptionRank(ctx, analyticsDayStart(now), nil)
+		resp["daily_consumption_rank"] = s.queryConsumptionRank(ctx, usage.recent(1))
 		resp["total_recharge_rank"] = s.queryRechargeRank(ctx, nil, nil)
 	}
 	if scope == "" || scope == "all" || scope == "month" {
-		resp["monthly_consumption_rank"] = s.queryConsumptionRank(ctx, monthStart, &monthEnd)
+		resp["monthly_consumption_rank"] = s.queryConsumptionRank(ctx, usage)
 		resp["monthly_recharge_rank"] = s.queryRechargeRank(ctx, &monthStart, &monthEnd)
-		if modelRange == "month" {
-			resp["model_consumption_rank"] = s.queryModelConsumptionRank(ctx, modelRange, monthStart, monthEnd, now)
-		}
 		if refRange == "month" {
 			resp["referral_user_rank"] = s.queryReferralRank(ctx, refRange, monthStart, monthEnd, now)
 		}
 	}
-	if scope == "" || scope == "all" || scope == "model" {
-		resp["model_consumption_rank"] = s.queryModelConsumptionRank(ctx, modelRange, monthStart, monthEnd, now)
+	if scope == "" || scope == "all" || scope == "model" || (scope == "month" && modelRange == "month") {
+		resp["model_consumption_rank"] = s.queryModelConsumptionRank(ctx, modelRange, usage)
 	}
 	if scope == "" || scope == "all" || scope == "model_user" {
-		resp["model_user_rank"] = s.queryModelUserRank(ctx, modelUserRange, now)
+		resp["model_user_rank"] = s.queryModelUserRank(ctx, modelUserRange, usage)
 	}
 	if scope == "" || scope == "all" || scope == "referral" {
 		resp["referral_user_rank"] = s.queryReferralRank(ctx, refRange, monthStart, monthEnd, now)

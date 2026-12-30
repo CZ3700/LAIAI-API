@@ -280,54 +280,53 @@ Seedance 视频模型按火山官方方式逐模型限流，superadmin 在后台
 - [ ] 备份任务在跑（§5 cron 已装）+ 至少一次恢复演练记录（§5.3）
 - [ ] /status 状态页返回 operational；/healthz 200
 
-## 5. 备份与恢复（2026-07 起用，上线冲刺批次 0.2）
+## 5. PostgreSQL 备份与恢复
 
-脚本：`infra/backup.sh`（每日备份）+ `infra/backup-verify.sh`（恢复演练）。
-纪律：口令走容器内 `$MYSQL_ROOT_PASSWORD` 环境变量绝不上命令行（红线 7）；
-完整性双检（gzip -t + "Dump completed" 哨兵）；半截文件不落地；保留 14 份。
+适用于 PostgreSQL 16 单库。旧 MySQL 演练仅保留为历史记录。使用 [backup.sh](../infra/backup.sh) 生成压缩 SQL，使用 [backup-verify.sh](../infra/backup-verify.sh) 在无外联的临时 PostgreSQL 中还原。后者不接收正式库的连接参数。需要 Bash、Docker、gzip 和仓库对应版本的迁移清单。加密备份还需要 OpenSSL。
 
-### 5.1 安装（每台生产/调试机一次）
+### 5.1 生成备份
 
-```bash
-chmod +x /opt/laiai-next/infra/backup.sh /opt/laiai-next/infra/backup-verify.sh
-# 手动跑一次确认通过：
-/opt/laiai-next/infra/backup.sh
-# 装 cron（每日 04:10 UTC）：
-( crontab -l 2>/dev/null; echo '10 4 * * * /opt/laiai-next/infra/backup.sh >> /var/log/laiai-backup.log 2>&1' ) | crontab -
-crontab -l   # 确认
-```
-
-生产必开加密：把 `export LAIAI_BACKUP_PASSPHRASE='<强口令>'` 写入 root 只读文件（如
-`/root/.laiai-backup-env`，0600），cron 行改为
-`10 4 * * * . /root/.laiai-backup-env && /opt/laiai-next/infra/backup.sh >> /var/log/laiai-backup.log 2>&1`。
-必须 export，让备份子进程收到口令；仅 source 普通赋值不能保证导出。检查最终生成 `.enc` 文件并验证解密退出码，不能只看 `backup ok`。**口令丢失 = 备份不可解，务必另处保管**（与 .env 同级纪律）。
-
-### 5.2 监控口径
-
-- 备份日志：`tail /var/log/laiai-backup.log`——每日应有 `backup ok` 行
-- 目录体检：`ls -lh /var/backups/laiai/`——文件数 ≤14、最新文件日期为今日
-- 磁盘：备份目录与 MySQL 同盘时注意容量（本项目 dump 很小，但 build cache 会挤占——见 memory 部署坑）
-
-### 5.3 恢复演练（季度一次；输出留档在本节下方）
+仅在受控主机上操作。使用专用目录，目录模式 0700。生产先从受控的运维环境加载并导出 `LAIAI_BACKUP_PASSPHRASE`，口令和业务密钥分开保管，不写在命令行、日志、仓库或备份目录。独立保留角色、配置和解密渠道凭据所需的密钥。数据库备份不含这些外部依赖。
 
 ```bash
-/opt/laiai-next/infra/backup-verify.sh   # 恢复进一次性临时容器并断言，绝不碰生产
+cd /opt/laiai-next
+: "${LAIAI_BACKUP_PASSPHRASE:?请先加载备份口令}"
+export LAIAI_BACKUP_PASSPHRASE
+bash infra/backup.sh
 ```
 
-脚本的 PASS 和 `max_migration` 仅作辅助：其解密/解压管道未完整传播失败，且表数下限不能证明全量恢复。正式放行还需分别校验解密、gzip、导入退出码，并比对完整迁移清单、关键表与账务/任务基线；见[发版方案恢复门禁](production-release-plan-20261021.md#4-镜像配置与恢复准备)。
+默认容器是 `laiai-postgres`，用户和库名均为 `laiai`。以实际部署的 `POSTGRES_CONTAINER`、`POSTGRES_USER`、`POSTGRES_DB` 和 `BACKUP_DIR` 为准。连接由数据库容器内的本地套接字提供。限制等待表锁的时间为三秒，失败时不会发布本次文件。沿用默认目录 `/var/backups/laiai`，保留最近 `RETAIN` 份符合命名规则的备份，默认 14 份。不要在含其他实例或历史库的目录中试跑轮转。未提供口令时生成明文压缩包，此模式只用于隔离样本。
 
-**演练记录**：
+### 5.2 核对恢复点
+
+核对实际使用的目录、最后一次成功时间、可用空间、文件权限和备份日志。按预期迁移编号验证恢复点。旧文件能解压或目录里有备份，均无法证明当前版本已备份。只用来源可信的文件，恢复前单独核对原始摘要。
+
+### 5.3 隔离还原
+
+按照原版或候选版本指定迁移数量。下例针对 0011。请使用已安装的 PostgreSQL 16 镜像，指定确切备份路径。留存退出码、版本和摘要。
+
+```bash
+cd /opt/laiai-next
+: "${BACKUP_FILE:?请选择可信的 PostgreSQL 归档}"
+export POSTGRES_IMAGE="$(docker inspect --format '{{.Image}}' laiai-postgres)"
+LAIAI_BACKUP_EXPECTED=11 bash infra/backup-verify.sh "$BACKUP_FILE"
+```
+
+不传文件时按修改时间选择备份目录中最新的常规文件，限 `laiai-*.sql.gz` 和 `laiai-*.sql.gz.enc`。不指定目标时只检查历史是否为当前[迁移清单](../migrations/versions.txt)的完整前缀。恢复到 0011 或 0027 时自动运行[布局核对](../scripts/relay-conformance/upgrade/pg-layout.sql)。已有归档含对象所有者时，需要设置匹配的 `POSTGRES_USER`。多角色或跨库备份需要对应的独立环境。
+
+临时库和解压 SQL 共用容器内存。默认上限 1 GiB，实际需要包含索引和 WAL 的空间。大库在专用恢复机按实际容量配置 `LAIAI_RESTORE_MEMORY`，如 `4g`。工具不拉取镜像，不挂载业务目录，不开放端口。只有解密、解压、导入、版本及结构核对都成功才输出通过。另行核对停写点的表与序列、账务和任务，不把旧记录当成当前恢复点。详见[本次修复](relay-kernel/PostgreSQL恢复.md)。
+
+**以下为旧 MySQL 环境的历史记录**
 - **2026-07-10（首次，DMIT 调试机，部署 97e5311 后）**：`PASS：恢复演练通过（25 张表）` — tables=25 / journal_rows=45 / users_rows=3 / max_migration=0044_channel_owner_org。备份文件 laiai-20260710-015731.sql.gz（20K），恢复进一次性 mysql:8.4 容器断言通过，与生产迁移号一致。灾备链路（备份 → 恢复 → 断言）首次端到端验证可用。cron 已装（04:10 UTC 每日）。
 - **2026-07-10 UTC 23:58（部署 6fd7834 后，迁移 0045+0046）**：`PASS：恢复演练通过（27 张表）` — tables=27（+invocations 增列 +notify_settings/notify_outbox 两新表）/ journal_rows=48 / users_rows=4 / max_migration=0046_notify。备份文件 laiai-20260710-235818.sql.gz（20K）。release-manifest 已 generate 留档（git_commit=6fd7834、git_dirty=false）。**已知运维债**：mysql/redis 仍跑可变 tag（prod overlay 的 MYSQL_IMAGE/REDIS_IMAGE digest 未配 .env），下次维护窗口按 docker-compose.prod.yml 头注补齐。
 
-### 5.4 真恢复（事故时）——先想清楚再动手
+### 5.4 故障恢复
 
-1. 停 core（`docker compose stop core`）防新写入；**绝不**直接删 mysql 数据卷
-2. 先把当前坏库也 dump 一份留档（哪怕损坏——事后取证用）
-3. 新起临时容器按 §5.3 方式验证目标备份可恢复、迁移号正确
-4. 确认后再恢复进生产 mysql（`zcat 备份 | docker exec -i laiai-mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot'`）
-5. 起 core，跑 §1.3 冒烟 + 账本漂移自检无告警后才恢复对外
-6. 事故与恢复过程记进本节
+1. 停止接流并排空全部写入端，包括网关、管理端和后台进程。记录在途任务和未确认的外部提交，保留故障时完整数据与配置。
+2. 用第 5.3 节核对目标恢复点。旧结构仅能配套旧程序。恢复点以后产生过写入时，先保全最新库，核对并追平新增数据。
+3. 将可信备份恢复至独立空库，核对迁移、角色、表与序列、凭据可用性、余额与冻结、日志和任务状态。不得直接覆盖在用数据库或删除原卷。
+4. 按[版本切换说明](relay-kernel/从0011到0027.md)选择匹配的镜像及数据库。跨 0014 时旧版与新版不能共用一个可写库。通过启动、关键请求和账务检查后方可恢复流量。
+5. 记录停写点、实际恢复时间和是否存在未闭合的写入。
 
 ### 5.5 异地副本（第二层，上线后接入）
 

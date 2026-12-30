@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 
@@ -12,9 +13,11 @@ import (
 //
 //	② 是否换渠道重试（M2 接重试循环时用）。
 type upstreamDisposition struct {
-	DisableChannel bool   // 该渠道应自动禁用（凭证/配额类硬故障）
-	Retryable      bool   // 可换渠道重试（M2）
-	Reason         string // 禁用/分类原因，入 audit
+	AccountRejected bool   // explicit pre-execution account or funding rejection
+	DisableChannel  bool   // 该渠道应自动禁用（凭证/配额类硬故障）
+	Retryable       bool   // 可换渠道重试（M2）
+	Reason          string // 禁用/分类原因，入 audit
+	replayCode      string // only the original code/type token relevant to R06
 }
 
 // classifyUpstreamError 按 HTTP 状态码 + 上游错误体判定处置。
@@ -27,14 +30,19 @@ func classifyUpstreamError(provider string, statusCode int, body []byte) upstrea
 	var parsed struct {
 		Error struct {
 			Type    string `json:"type"`
+			Status  string `json:"status"`
 			Code    any    `json:"code"`
 			Message string `json:"message"`
 		} `json:"error"`
 		Title  string `json:"title"`
 		Detail string `json:"detail"`
 	}
-	_ = json.Unmarshal(body, &parsed)
-	errType := strings.ToLower(parsed.Error.Type)
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if json.Valid(body) {
+		_ = dec.Decode(&parsed)
+	}
+	errType := strings.ToLower(strings.TrimSpace(parsed.Error.Type))
 	errCode := strings.ToLower(toStr(parsed.Error.Code))
 	msg := strings.ToLower(parsed.Error.Message)
 	if msg == "" {
@@ -82,6 +90,32 @@ func classifyUpstreamError(provider string, statusCode int, body []byte) upstrea
 		}
 	}
 
+	// Some providers return invalid_request_error for exhausted accounts.
+	// A broad keyword match alone is not sufficient to replay a POST.
+	d.AccountRejected = d.DisableChannel && (disableCodes[errCode] ||
+		errType == "insufficient_quota" || errType == "insufficient_user_quota" ||
+		errType == "billing_error" || errType == "authentication_error" ||
+		strings.Contains(msg, "credit balance is too low") || strings.Contains(msg, "insufficient balance") ||
+		strings.Contains(msg, "insufficient credit") || strings.Contains(msg, "余额不足"))
+	// Explicit content and validation failures supersede generic HTTP and
+	// account hints. Anthropic also uses the generic invalid_request_error
+	// type for a definitive 400 balance rejection.
+	account400 := statusCode == 400 && d.AccountRejected && errType == "invalid_request_error"
+	if terminalClientCode(errCode) || terminalClientCode(parsed.Error.Status) ||
+		(terminalClientCode(errType) && !account400) || strings.Contains(msg, "maximum context length") {
+		return upstreamDisposition{}
+	}
+	// Keep R06's original code-before-type precedence. A vendor token may be
+	// opaque to diagnostics, but replacing it with the more descriptive type
+	// must not authorize a replay. Never retain an opaque token here.
+	policyCode := sanitizeErrCode(toStr(parsed.Error.Code))
+	if policyCode == "" {
+		policyCode = sanitizeErrCode(parsed.Error.Type)
+	}
+	if policyCode == "insufficient_quota" || policyCode == "invalid_api_key" || terminalClientCode(policyCode) {
+		d.replayCode = policyCode
+	}
+
 	// —— 可重试性（知识库 §2.1 ShouldRetry）——
 	// 504/524 网关超时、400/408 永不重试；其余 5xx 与 429 可换渠道重试。
 	switch {
@@ -100,9 +134,33 @@ func classifyUpstreamError(provider string, statusCode int, body []byte) upstrea
 	return d
 }
 
-// upstreamErrorCode：排障闭环（0045）的上游错误码提取——**只**取上游错误体的 code/type 枚举
-// 字段（context_length_exceeded / rate_limit_error 等），字符白名单过滤 + 截断，绝不落自由文本
-// message（红线 7/8：message 可能回显 prompt 碎片/org 标识）。两者皆空回退分类 reason（合成串，安全）。
+// Diagnostic-only projection. Character checks alone would admit prompts,
+// IDs and URLs encoded as provider-specific tokens. Keep known protocol
+// labels and exact integer codes, then fall back to a stable classification.
+func diagnosticErrorToken(token string) string {
+	if token == "" || len(token) > 64 {
+		return ""
+	}
+	if digits := strings.TrimPrefix(token, "-"); digits != "" && strings.Trim(digits, "0123456789") == "" {
+		return token
+	}
+	switch strings.ToLower(token) {
+	case "bad_request", "invalid_request_error", "invalid_request", "invalid_argument", "invalid_parameter",
+		"missing_required_parameter", "unsupported_parameter", "unsupported_value", "invalid_value",
+		"context_length_exceeded", "max_tokens_exceeded", "prompt_too_long", "request_too_large",
+		"content_filter", "content_policy_violation", "safety", "refusal",
+		"authentication_error", "invalid_api_key", "permission_error", "permission_denied",
+		"unauthenticated", "unauthorized", "forbidden", "account_deactivated",
+		"insufficient_quota", "insufficient_user_quota", "billing_error", "billing_not_active",
+		"billing_hard_limit_reached", "rate_limit", "rate_limit_error", "rate_limit_exceeded",
+		"resource_exhausted", "model_not_found", "not_found", "not_found_error",
+		"conflict", "overloaded_error", "server_error", "internal_error", "internal_server_error",
+		"api_error", "upstream_error", "service_unavailable", "unavailable", "timeout", "deadline_exceeded":
+		return token
+	}
+	return ""
+}
+
 func upstreamErrorCode(dispReason string, body []byte) string {
 	var parsed struct {
 		Error struct {
@@ -110,18 +168,24 @@ func upstreamErrorCode(dispReason string, body []byte) string {
 			Code any    `json:"code"`
 		} `json:"error"`
 	}
-	_ = json.Unmarshal(body, &parsed)
-	code := sanitizeErrCode(toStr(parsed.Error.Code))
-	if code == "" {
-		code = sanitizeErrCode(parsed.Error.Type)
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if json.Valid(body) {
+		_ = dec.Decode(&parsed)
 	}
-	if code == "" {
-		// dispReason 是分类器合成串，可能含 provider 名（如 "gemini 403 forbidden"）——该字段对
-		// 请求所有者可见（invocations.upstream_error_code），不得泄露渠道 provider（设计上 json:"-"）。
-		// 映射为**不含 provider 的通用状态类**（对抗 review），绝不回退原始 dispReason。
-		code = genericErrClass(dispReason)
+	if code := diagnosticErrorToken(toStr(parsed.Error.Code)); code != "" {
+		return code
 	}
-	return code
+	if code := diagnosticErrorToken(parsed.Error.Type); code != "" {
+		return code
+	}
+	if class := genericErrClass(dispReason); class != "" {
+		return class
+	}
+	if parsed.Error.Code != nil || parsed.Error.Type != "" {
+		return "upstream_error"
+	}
+	return ""
 }
 
 // genericErrClass：把分类器 reason 折叠为不含 provider 名的通用状态类（HTTP 语义粒度）。
@@ -143,8 +207,7 @@ func genericErrClass(reason string) string {
 	}
 }
 
-// sanitizeErrCode：仅放行枚举样式字符（字母/数字/_/-/.），含其他字符（空格/引号等自由文本征兆）
-// 即整体丢弃；截断 64。
+// Only a syntax check for wire tokens. Not sufficient for diagnostic storage.
 func sanitizeErrCode(s string) string {
 	if s == "" || len(s) > 64 {
 		return ""
@@ -182,7 +245,9 @@ func toStr(v any) string {
 	case string:
 		return x
 	case float64:
-		return strings.TrimSuffix(strings.TrimRight(jsonNumber(x), "0"), ".")
+		return jsonNumber(x)
+	case json.Number:
+		return x.String()
 	default:
 		return ""
 	}

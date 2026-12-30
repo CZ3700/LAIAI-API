@@ -21,7 +21,7 @@
 # 「动态 DNS upstream」(dynamic a) 跟随 Docker 内嵌 DNS 解析出的全部副本 IP 做轮询负载均衡；
 # 每 5s 重解析，副本增减自动跟随。
 # ⚠️ 动态 upstream 只支持「被动」健康检查（fail_duration/unhealthy_status），不支持主动 health_uri
-#    （Caddy 限制，对抗评审命中点）——故用被动：连续 5xx/拨号失败的副本临时摘除一段时间。
+#    （Caddy 限制，对抗评审命中点）——故用被动：仅拨号失败/不可达的副本暂时摘除，业务 5xx 正常透传。
 
 # Docker 默认仅映射 TCP 80/443（未映射 443/udp），显式关闭 HTTP/3 防止向手机浏览器下发无效 Alt-Svc: h3 导致 QUIC 超时卡顿。
 {
@@ -40,7 +40,15 @@
 		}
 		lb_policy least_conn
 		lb_try_duration 5s
-		flush_interval -1
+		# 仅连接尚未建立或以下明确只读请求可以重选，避免上游已接收的任务重复执行。
+		lb_retry_match {
+			method GET HEAD
+			path /v1/models /v1/models/* /v1beta/models /v1beta/models/*
+		}
+		# 维持客户端取消传播。SSE 基于 Content-Type 即时刷新，其他块最迟 10ms。
+		flush_interval 10ms
+		# 显式摘除旧实例并 reload 时，给既有升级连接留出排空时间。
+		stream_close_delay 5m
 		transport http {
 			keepalive 300s
 			keepalive_idle_conns 2048
@@ -67,6 +75,10 @@
 		}
 		lb_policy round_robin
 		lb_try_duration 5s
+		lb_retry_match {
+			method GET HEAD
+			path /healthz /readyz
+		}
 		fail_duration 30s
 	}
 }
@@ -102,7 +114,7 @@
 	}
 
 	@gateway_plane {
-		path /api /api/v3/* /api/compatible/* /api/v1/services/* /api/v1/tools/* /api/v1/tools-sync/* /api/v1/tasks/* /v1/* /v1beta/* /anthropic/* /compatible-mode/* /compatible-api/* /mj/* /ent/v2/* /v2/* /text-to-video/* /image-to-video/* /omni-video/* /tasks
+		path /api /api/v3/* /api/compatible/* /api/v1/services/* /api/v1/tools/* /api/v1/tools-sync/* /api/v1/tasks/* /v1/* /v1beta/* /anthropic/* /compatible-mode/* /compatible-api/* /mj/* /ent/v2/* /v2/* /text-to-video/* /image-to-video/* /omni-video/* /tasks /doubao/api/v3/* /vidu/ent/v2/* /hailuo/v2/* /hailuo/v1/* /kling/v1/* /kling/tasks /kling/text-to-video/* /kling/image-to-video/* /kling/omni-video/* /ali/api/v1/* /alibaba/api/v1/* /xai/v1/videos/* /jimeng/api/common/v3/* /api/common/v3/submit_task_v2 /api/common/v3/get_result_v2 /google/v1beta/models/* /v1beta1/projects/* /vertex-ai/v1/projects/* /vertex-ai/v1beta1/projects/* /suno/* /fast/mj/* /relax/mj/* /turbo/mj/*
 	}
 	handle @gateway_plane {
 		import gateway_proxy
@@ -110,7 +122,7 @@
 
 	@control_plane {
 		path /healthz /readyz /api/*
-		not path /api /api/v3/* /api/compatible/* /api/v1/services/* /api/v1/tools/* /api/v1/tools-sync/* /api/v1/tasks/*
+		not path /api /api/v3/* /api/compatible/* /api/v1/services/* /api/v1/tools/* /api/v1/tools-sync/* /api/v1/tasks/* /api/common/v3/submit_task_v2 /api/common/v3/get_result_v2
 	}
 	handle @control_plane {
 		import control_proxy

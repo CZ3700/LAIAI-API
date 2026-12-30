@@ -5,17 +5,20 @@ package relay
 import (
 	"log/slog"
 	"os"
+	"sync"
+
+	"github.com/laiai/laiai-next/core/internal/testredis"
 	"testing"
 	"time"
 )
 
-func newBreakerRelay() (*Relay, *time.Time) {
+func newBreakerRelay() (*legacyBreaker, *time.Time) {
 	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
 	r := &Relay{
 		Log: slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		Now: func() time.Time { return now },
 	}
-	return r, &now
+	return &legacyBreaker{Relay: r}, &now
 }
 
 func TestBreakerTripsAfterConsecutiveFailures(t *testing.T) {
@@ -116,6 +119,7 @@ func TestBreakerPickerReopenBypass(t *testing.T) {
 		r.breakerNote(7, false)
 	}
 	p := r.newBreakerPicker()
+	p.legacyBypass = true // historical policy comparison only
 	exclude := map[uint64]bool{}
 	if p.admit(7, exclude) {
 		t.Fatal("open channel must be rejected")
@@ -137,5 +141,115 @@ func TestBreakerPickerReopenBypass(t *testing.T) {
 	p2 := r.newBreakerPicker()
 	if p2.reopen(map[uint64]bool{}) {
 		t.Fatal("reopen without breaker skips must return false")
+	}
+}
+
+func TestR08SingleProbeAcrossNodes(t *testing.T) {
+	cli := testredis.Start(t)
+	ctx := t.Context()
+	la, now := newBreakerRelay()
+	lb, _ := newBreakerRelay()
+	a, b := la.Relay, lb.Relay
+	b.Now = a.Now
+	for _, r := range []*Relay{a, b} {
+		r.UseRedisRateLimiter(cli)
+		r.circuits.clock = r.Now
+	}
+	target := &Channel{ID: 31, SelectedConfigID: 77}
+	otherParent := &Channel{ID: 39, SelectedConfigID: 77}
+	sibling := &Channel{ID: 31, SelectedConfigID: 81}
+	hold, _, err := a.AdmitTarget(ctx, target)
+	if err != nil || hold == nil {
+		t.Fatal("first request denied")
+	}
+	for i := range breakerThreshold {
+		r := []*Relay{a, b}[i%2]
+		p, s, err := r.AdmitTarget(ctx, target)
+		if err != nil || p == nil || s.Failures != i {
+			t.Fatalf("failure %d %+v %v", i, s, err)
+		}
+		p.Finish(CircuitFailure)
+	}
+	hold.Finish(CircuitSuccess)
+	if p, s, err := b.AdmitTarget(ctx, otherParent); p != nil || err != nil || !s.Melted || s.Remaining != 30 {
+		t.Fatalf("stale success changed circuit %+v %v", s, err)
+	}
+	if p, _, err := b.AdmitTarget(ctx, sibling); p == nil || err != nil {
+		t.Fatal("sibling was ejected")
+	} else {
+		p.Finish(CircuitSuccess)
+	}
+	*now = now.Add(breakerCooldown)
+	leases := make(chan *CircuitPermit, 100)
+	var wg sync.WaitGroup
+	begin := make(chan struct{})
+	for i := range 100 {
+		wg.Go(func() {
+			<-begin
+			p, _, err := []*Relay{a, b}[i%2].AdmitTarget(ctx, target)
+			if err != nil {
+				t.Error(err)
+			}
+			if p != nil {
+				leases <- p
+			}
+		})
+	}
+	close(begin)
+	wg.Wait()
+	if len(leases) != 1 {
+		t.Fatalf("got %d probes", len(leases))
+	}
+	probe := <-leases
+	probe.Finish(CircuitCanceled)
+	probe.Finish(CircuitSuccess)
+	retry, status, err := a.AdmitTarget(ctx, target)
+	if retry == nil || !status.Melted || err != nil {
+		t.Fatalf("canceled probe did not relinquish claim: %+v %v", status, err)
+	}
+	retry.Finish(CircuitFailure)
+	if p, s, err := b.AdmitTarget(ctx, target); p != nil || err != nil || s.Remaining != 30 {
+		t.Fatalf("probe did not re-open %+v %v", s, err)
+	}
+	*now = now.Add(breakerCooldown)
+	probe, _, err = a.AdmitTarget(ctx, target)
+	if probe == nil || err != nil {
+		t.Fatal("re-probe blocked")
+	}
+	*now = now.Add(breakerProbeExpiry + time.Second)
+	retry, _, err = b.AdmitTarget(ctx, target)
+	if retry == nil || err != nil {
+		t.Fatal("expired probe did not release lease")
+	}
+	probe.Finish(CircuitSuccess)
+	if p, _, _ := a.AdmitTarget(ctx, target); p != nil {
+		t.Error("expired success cleared a later claim")
+	}
+	retry.Finish(CircuitSuccess)
+	if p, s, err := b.AdmitTarget(ctx, target); p == nil || s.Melted || err != nil {
+		t.Fatalf("valid terminal failed to close %+v", s)
+	}
+	for range breakerThreshold {
+		p, _, _ := a.AdmitTarget(ctx, target)
+		p.Finish(CircuitFailure)
+	}
+	*now = now.Add(breakerCooldown)
+	_ = cli.Close()
+	for _, r := range []*Relay{a, b} {
+		if p, s, err := r.AdmitTarget(ctx, target); err == nil || p != nil || s.Source != "unknown" {
+			t.Fatalf("unavailable coordinator produced a probe: %+v %v", s, err)
+		}
+	}
+}
+
+func TestR08LegacyBypassIsNotDefault(t *testing.T) {
+	r, _ := newBreakerRelay()
+	for range breakerThreshold {
+		r.breakerNote(100, false)
+	}
+	p := r.newBreakerPicker()
+	exclude := map[uint64]bool{}
+	if p.admit(100, exclude) || p.reopen(exclude) {
+		t.Error("legacy bypass enabled by default")
 	}
 }

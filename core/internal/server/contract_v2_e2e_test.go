@@ -72,7 +72,7 @@ func TestImageEditsHeaderOverrideMultipartProtected(t *testing.T) {
 		}
 		gotModel = r.FormValue("model")
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"url": "a"}}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"url": "https://assets.invalid/a.png"}}})
 	}))
 	defer up.Close()
 
@@ -98,7 +98,7 @@ func TestImageEditsHeaderOverrideMultipartProtected(t *testing.T) {
 	_ = mw.WriteField("model", "img-test")
 	_ = mw.WriteField("prompt", "add a hat")
 	fw, _ := mw.CreateFormFile("image", "x.png")
-	_, _ = fw.Write([]byte("PNGDATA"))
+	_, _ = fw.Write(fixtureImageBytes(t))
 	_ = mw.Close()
 
 	req := httptest.NewRequest("POST", "/v1/images/edits", &buf)

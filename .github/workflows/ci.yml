@@ -7,9 +7,15 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    # Review each dependent relay change against the stage it builds on.
+    branches: [main, 'codex/relay-*']
   workflow_dispatch:
     inputs:
+      verify_image:
+        description: "Build a local core image and verify its container behavior on the runner"
+        type: boolean
+        required: false
+        default: false
       full_race:
         description: "Run full -race suite across ./core/... ./relay/..."
         type: boolean
@@ -98,6 +104,20 @@ jobs:
     needs: gate
     if: needs.gate.outputs.skip != 'true'
     runs-on: ubuntu-latest
+    # This job has its own runner and database. Without a DSN, both normal
+    # tests and -race can silently skip PostgreSQL-only cases and subtests.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: laiai
+          POSTGRES_PASSWORD: laiai-ci-password
+          POSTGRES_DB: laiai_go_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U laiai -d laiai_go_ci"
+          --health-interval=5s --health-timeout=5s --health-retries=10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -118,9 +138,11 @@ jobs:
       - name: make ci (vet + migrate-lint + test + build)
         run: make ci
         env:
+          LAIAI_PG_TEST_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_go_ci?sslmode=disable
           GOPROXY: https://proxy.golang.org,direct
       - name: Go race detector (changed packages)
         env:
+          LAIAI_PG_TEST_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_go_ci?sslmode=disable
           GOPROXY: https://proxy.golang.org,direct
           EVENT_NAME: ${{ github.event_name }}
           FULL_RACE_INPUT: ${{ inputs.full_race }}
@@ -168,7 +190,7 @@ jobs:
 
           if [ "${RUN_FULL_RACE}" = "1" ]; then
             echo "Running full -race suite: ./core/... ./relay/..."
-            go test -tags=sonic -race -count=1 -timeout=10m ./core/... ./relay/...
+            go run scripts/relay-conformance/ci/groups.go -race ./core/... ./relay/...
             exit 0
           fi
 
@@ -179,7 +201,7 @@ jobs:
 
           mapfile -t RACE_PKGS < <(printf '%s\n' "${RAW_PKGS[@]}" | sort -u)
           echo "Running incremental -race on changed package(s): ${RACE_PKGS[*]}"
-          go test -tags=sonic -race -count=1 -timeout=10m "${RACE_PKGS[@]}"
+          go run scripts/relay-conformance/ci/groups.go -race "${RACE_PKGS[@]}"
 
   web-react:
     needs: gate
@@ -279,9 +301,59 @@ jobs:
           LAIAI_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_ci?sslmode=disable
           GOPROXY: https://proxy.golang.org,direct
 
+      - name: Check the current PostgreSQL layout and pending work
+        env:
+          PG_SERVICE: ${{ job.services.postgres.id }}
+        run: |
+          set -eu
+          root="$PWD/scripts/relay-conformance/upgrade"
+          # The service has the real migrations. Both production probes are read-only.
+          docker exec -i "$PG_SERVICE" psql -X -qAt -w -U laiai -d laiai_ci -v expected=27 -f - < "$root/pg-layout.sql"
+          docker exec -i "$PG_SERVICE" psql -X -qAt -w -U laiai -d laiai_ci -f - < "$root/pg-drain.sql"
+          # Keep negative fixtures on a fresh, socket-only cluster without service data.
+          docker run --rm --pull=never --network none --user postgres --read-only --cap-drop ALL \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=166m,mode=1777 \
+            --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,nodev,size=1m \
+            --mount "type=bind,source=$root,target=/cases,readonly" \
+            --entrypoint /bin/sh postgres:16-alpine /cases/test-pg-drain.sh
+
+      - name: Exercise the 0011 to 0027 upgrade and recover both snapshots
+        timeout-minutes: 8
+        run: |
+          set -eu
+          binary="$RUNNER_TEMP/volume-migrate"
+          (cd core && CGO_ENABLED=0 go build -tags=sonic -trimpath -buildvcs=false -o "$binary" ./cmd/migrate)
+          chmod 0555 "$binary"
+          docker run --rm --pull=never --network none --user postgres --read-only --cap-drop ALL \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=448m,mode=1777 \
+            --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,nodev,size=1m \
+            --mount "type=bind,source=$binary,target=/migrate,readonly" \
+            --mount "type=bind,source=$PWD/migrations,target=/migrations,readonly" \
+            --mount "type=bind,source=$PWD/scripts/relay-conformance/upgrade,target=/cases,readonly" \
+            --entrypoint /bin/sh postgres:16-alpine /cases/test-pg-volume.sh /migrate /migrations 1
+
+      - name: Check relay kernel inventory on the disposable PostgreSQL service
+        run: make relay-conformance
+        env:
+          LAIAI_PG_TEST_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_ci?sslmode=disable
+          GOPROXY: https://proxy.golang.org,direct
+
+      - name: Run usage, migration and scheduler regressions with PostgreSQL and -race
+        run: make relay-pg-regressions
+        env:
+          LAIAI_PG_TEST_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_ci?sslmode=disable
+          GOPROXY: https://proxy.golang.org,direct
+
   redline-and-infra:
     needs: gate
     if: needs.gate.outputs.skip != 'true'
+    # Reuse this PR's full CI for the relay release image. No registry push.
+    env:
+      VERIFY_CORE_IMAGE: >-
+        ${{ (github.event_name == 'workflow_dispatch' && inputs.verify_image) ||
+            (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+             github.event.pull_request.head.repo.full_name == github.repository &&
+             github.head_ref == 'codex/relay-release-candidate') }}
     # CLAUDE.md 平台红线与基础设施静态校验
     runs-on: ubuntu-latest
     steps:
@@ -319,7 +391,11 @@ jobs:
             exit 1
           fi
       - name: Shell script syntax check
-        run: bash -n infra/deploy.sh infra/backup.sh infra/release-manifest.sh infra/entrypoint.sh
+        run: |
+          for script in infra/deploy.sh infra/backup.sh infra/backup-verify.sh infra/release-manifest.sh infra/entrypoint.sh \
+            scripts/relay-conformance/packaging/{image,ci-image}.sh; do
+            bash -n "$script"
+          done
       - name: Caddyfile offline validation
         run: |
           docker run --rm -v "$PWD/infra/Caddyfile:/etc/caddy/Caddyfile:ro" \
@@ -332,6 +408,18 @@ jobs:
             -e LAIAI_GATEWAY_UPSTREAM=core-gateway \
             -e LAIAI_ADMIN_UPSTREAM=core-admin \
             caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+      - name: Check opt-in kernel overlays without accessing a Docker daemon
+        run: python3 -B scripts/relay-conformance/packaging/check.py
+      - name: Set up the independent image verifier toolchain
+        if: env.VERIFY_CORE_IMAGE == 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
+          cache-dependency-path: core/go.sum
+      - name: Build and verify the core image without publishing
+        if: env.VERIFY_CORE_IMAGE == 'true'
+        timeout-minutes: 30
+        run: bash scripts/relay-conformance/packaging/ci-image.sh
       - name: Docker Compose config validation
         env:
           POSTGRES_PASSWORD: ci

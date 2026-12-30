@@ -1,0 +1,6 @@
+{"id":"D01","operation":"chat","A":"connect_refused","B":"complete","expected_upstream_calls":["A","B"],"completed":true}
+{"id":"D02","operation":"chat","A":"delta_then_eof","B":"complete","expected_upstream_calls":["A"],"completed":false}
+{"id":"D03","operation":"chat","A":"504","B":"complete","expected_upstream_calls":["A"],"completed":false}
+{"id":"D04","operation":"responses","bind":"A","A":"open","B":"complete","expected_upstream_calls":[],"completed":false}
+{"id":"D05","operation":"video_create","A":"accepted_then_disconnect","B":"complete","expected_upstream_calls":["A"],"completed":false}
+{"id":"D06","operation":"chat","A":"complete_usage_zero","expected_upstream_calls":["A"],"completed":true,"usage_present":true}

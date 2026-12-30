@@ -46,11 +46,11 @@ var (
 
 // SyncMarketplaceRequest configures manual/API model marketplace collection and sync.
 type SyncMarketplaceRequest struct {
-	SourceURL            string `json:"source_url"`
-	SourceFormat         string `json:"source_format"` // auto (default) | marketplace | newapi
-	ExcludeSelfDeveloped *bool  `json:"exclude_self_developed"`
-	SyncIcons            *bool  `json:"sync_icons"`
-	SyncBillingRules     *bool  `json:"sync_billing_rules"`
+	SourceURL              string `json:"source_url"`
+	SourceFormat           string `json:"source_format"` // auto (default) | marketplace | newapi
+	ExcludeSelfDeveloped   *bool  `json:"exclude_self_developed"`
+	SyncIcons              *bool  `json:"sync_icons"`
+	SyncBillingRules       *bool  `json:"sync_billing_rules"`
 	SyncForwardRules       *bool  `json:"sync_forward_rules"`
 	OverwriteExisting      *bool  `json:"overwrite_existing"`
 	ResetExistingDiscounts *bool  `json:"reset_existing_discounts"`
@@ -751,8 +751,6 @@ func (s *Server) SyncMarketplaceCatalog(ctx context.Context, opts SyncMarketplac
 		return nil, errors.New("未采集到任何有效模型（请检查源站公开广场配置）")
 	}
 
-	_ = s.EnsureForwardRulePresetsAndMigrations(ctx)
-
 	// Reconcile brands & types with local model classifications.
 	providersList := s.listModelProvidersData()
 	apiProvidersList := s.listModelAPIProvidersData()
@@ -1162,7 +1160,32 @@ func (s *Server) SyncMarketplaceCatalog(ctx context.Context, opts SyncMarketplac
 			if hasExisting {
 				binding.IsActive = existingB.IsActive
 			}
-			if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "model"}}, UpdateAll: true}).Create(&binding).Error; err != nil {
+			cols := []string{"display_name", "provider_id", "api_provider_id", "type_id", "feature_attributes", "updated_at"}
+			if overwrite || existingB.BillingRuleID == 0 {
+				cols = append(cols, "billing_rule_id")
+			}
+			if overwrite || existingB.ForwardRuleIDs == "" || existingB.ForwardRuleIDs == "[]" {
+				cols = append(cols, "forward_rule_ids")
+			}
+			if existingB.UID == 0 {
+				cols = append(cols, "uid")
+			}
+			if existingB.Mid == "" {
+				cols = append(cols, "mid")
+			}
+			if overwrite || existingB.OriginalID == "" {
+				cols = append(cols, "original_id")
+			}
+			if activeChannelModels[modelKey] || overwrite {
+				cols = append(cols, "is_listed")
+			}
+			if m.SortOrder != 0 {
+				cols = append(cols, "sort_order")
+			}
+			if resetDiscounts {
+				cols = append(cols, "site_discount", "site_discount_enabled", "global_discount", "global_discount_enabled", "discount_schedule")
+			}
+			if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "model"}}, DoUpdates: clause.AssignmentColumns(cols)}).Create(&binding).Error; err != nil {
 				return fmt.Errorf("upsert model binding %s: %w", modelKey, err)
 			}
 

@@ -53,8 +53,8 @@ func TestMJParseSubmit(t *testing.T) {
 		}
 	}
 	// 24 敏感词 / 23 队列满：无任务，报错带描述
-	if _, err := (midjourneyTask{}).ParseSubmit(mk(200, `{"code":24,"description":"May contain sensitive words"}`)); err == nil || !strings.Contains(err.Error(), "sensitive") {
-		t.Fatalf("code 24 must error with description: %v", err)
+	if _, err := (midjourneyTask{}).ParseSubmit(mk(200, `{"code":24,"description":"May contain sensitive words: private-mj-input"}`)); err == nil || !strings.Contains(err.Error(), "sensitive") || strings.Contains(err.Error(), "private-mj-input") {
+		t.Fatalf("code 24 must report a safe category: %v", err)
 	}
 	// 非 200
 	if _, err := (midjourneyTask{}).ParseSubmit(mk(502, `bad gateway`)); err == nil {
@@ -93,5 +93,29 @@ func TestMJParseQuery(t *testing.T) {
 	q, err = (midjourneyTask{}).ParseQuery(mk(`{"status":"SUCCESS","properties":{"finalPrompt":"a described prompt"}}`))
 	if err != nil || q.Status != StatusSucceeded {
 		t.Fatalf("SUCCESS without image: %+v err=%v", q, err)
+	}
+}
+
+func TestMJNumericTaskIdentity(t *testing.T) {
+	resp := func(body string) *http.Response {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}
+	}
+	const want = "9007199254740993"
+	a := midjourneyTask{}
+	if got, err := a.ParseSubmit(resp(`{"code":1,"result":9007199254740993}`)); err != nil || got != want {
+		t.Errorf("result=%q err=%v", got, err)
+	}
+	if q, err := a.ParseQueryFor(resp(`{"id":9007199254740993,"status":"SUCCESS"}`), want); err != nil || q.Status != StatusSucceeded {
+		t.Errorf("query=%+v err=%v", q, err)
+	}
+	for _, id := range []string{"9007199254740992", "1.25", "1e20", "-1", "true", "{}"} {
+		if _, err := a.ParseQueryFor(resp(`{"id":`+id+`,"status":"SUCCESS"}`), want); err == nil {
+			t.Errorf("accepted conflicting ID %s", id)
+		}
+		if id != "9007199254740992" {
+			if _, err := a.ParseSubmit(resp(`{"code":1,"result":` + id + `}`)); err == nil {
+				t.Errorf("accepted malformed ID %s", id)
+			}
+		}
 	}
 }

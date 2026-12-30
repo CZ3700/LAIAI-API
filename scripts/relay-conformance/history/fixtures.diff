@@ -1,0 +1,286 @@
+--- a/core/internal/relay/anthropic_responseformat_test.go
++++ b/core/internal/relay/anthropic_responseformat_test.go
+@@ -148,0 +149 @@
++		"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+--- a/core/internal/relay/batch_a_fidelity_test.go
++++ b/core/internal/relay/batch_a_fidelity_test.go
+@@ -76,0 +77 @@
++		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n" +
+@@ -78 +79,4 @@
+-		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +
++		"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
++		"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\"}}\n\n" +
++		"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +
++		"data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" +
+--- a/core/internal/relay/bedrock_test.go
++++ b/core/internal/relay/bedrock_test.go
+@@ -10,0 +11 @@
++	"hash/crc32"
+@@ -121,0 +123 @@
++	stream.Write(awsEventFrame("messageStart", []byte(`{"role":"assistant"}`)))
+@@ -192 +194 @@
+-	_ = binary.Write(&buf, binary.BigEndian, uint32(0))
++	_ = binary.Write(&buf, binary.BigEndian, crc32.ChecksumIEEE(buf.Bytes()))
+@@ -195 +197 @@
+-	_ = binary.Write(&buf, binary.BigEndian, uint32(0))
++	_ = binary.Write(&buf, binary.BigEndian, crc32.ChecksumIEEE(buf.Bytes()))
+@@ -210,0 +213 @@
++	writeStrHeader(&hdr, ":message-type", "event")
+@@ -222 +225 @@
+-	_ = binary.Write(&buf, binary.BigEndian, uint32(0)) // prelude CRC (unchecked)
++	_ = binary.Write(&buf, binary.BigEndian, crc32.ChecksumIEEE(buf.Bytes()))
+@@ -225 +228 @@
+-	_ = binary.Write(&buf, binary.BigEndian, uint32(0)) // msg CRC (unchecked)
++	_ = binary.Write(&buf, binary.BigEndian, crc32.ChecksumIEEE(buf.Bytes()))
+--- a/core/internal/relay/optimizations_test.go
++++ b/core/internal/relay/optimizations_test.go
+@@ -210,0 +211 @@
++			`data: {"type":"content_block_stop","index":0}`,
+@@ -211,0 +213 @@
++			`data: {"type":"content_block_stop","index":1}`,
+@@ -213,0 +216 @@
++			`data: {"type":"content_block_stop","index":2}`,
+@@ -216 +219 @@
+-		}, "\n") + "\n"
++		}, "\n\n") + "\n\n"
+--- a/core/internal/relay/redirect_policy_test.go
++++ b/core/internal/relay/redirect_policy_test.go
+@@ -298 +298 @@
+-		_, _ = w.Write([]byte("image"))
++		_, _ = w.Write(controlPNG())
+@@ -317 +317 @@
+-	if err != nil || leaked.Load() || !strings.Contains(string(result), base64.StdEncoding.EncodeToString([]byte("image"))) {
++	if err != nil || leaked.Load() || !strings.Contains(string(result), base64.StdEncoding.EncodeToString(controlPNG())) {
+--- a/core/internal/relay/replicate_test.go
++++ b/core/internal/relay/replicate_test.go
+@@ -185 +185 @@
+-	imgBytes := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a}
++	imgBytes := controlPNG()
+@@ -209,0 +210,8 @@
++
++func controlPNG() []byte {
++	b, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGOoBwAAgQCA05RTSgAAAABJRU5ErkJggg==")
++	if err != nil {
++		panic(err)
++	}
++	return b
++}
+--- a/core/internal/relay/stream_p15_test.go
++++ b/core/internal/relay/stream_p15_test.go
+@@ -40 +40 @@
+-	r := &errAfterData{data: "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n"}
++	r := &errAfterData{data: "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"}
+--- a/core/internal/server/channel_model_probe_test.go
++++ b/core/internal/server/channel_model_probe_test.go
+@@ -862 +862 @@
+-			_, _ = w.Write([]byte("OGGS-FAKE-AUDIO-15"))
++			_, _ = w.Write(fixtureOpus())
+@@ -961 +961 @@
+-	if wOAI.Code != http.StatusOK || wOAI.Body.String() != "OGGS-FAKE-AUDIO-15" {
++	if wOAI.Code != http.StatusOK || wOAI.Body.String() != string(fixtureOpus()) {
+--- a/core/internal/server/contract_v2_e2e_test.go
++++ b/core/internal/server/contract_v2_e2e_test.go
+@@ -75 +75 @@
+-		_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"url": "a"}}})
++		_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"url": "https://assets.invalid/a.png"}}})
+@@ -101 +101 @@
+-	_, _ = fw.Write([]byte("PNGDATA"))
++	_, _ = fw.Write(fixtureImageBytes(t))
+--- a/core/internal/server/docs_api_smoke_e2e_test.go
++++ b/core/internal/server/docs_api_smoke_e2e_test.go
+@@ -190 +190 @@
+-				_, _ = fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":12}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"pong\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
++				_, _ = fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":12}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"pong\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+@@ -203 +203 @@
+-				_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"aGVsbG8="}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1}}`))
++				_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"` + fixtureImageBase64 + `"}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1}}`))
+@@ -210 +210,9 @@
+-			_, _ = w.Write([]byte(`{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"usage":{"prompt_tokens":1000,"total_tokens":1000}}`))
++			count := 1
++			if inputs, ok := bMap["input"].([]any); ok && len(inputs) > 1 {
++				count = len(inputs)
++			}
++			data := make([]map[string]any, count)
++			for i := range data {
++				data[i] = map[string]any{"object": "embedding", "index": i, "embedding": []float64{0.1, 0.2}}
++			}
++			_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data, "usage": map[string]int{"prompt_tokens": 1000, "total_tokens": 1000}})
+@@ -248 +256 @@
+-			_, _ = fmt.Fprint(w, "data: {\"data\":\"AAAA\"}\n\ndata: [DONE]\n\n")
++			_, _ = fmt.Fprint(w, "data: {\"data\":\""+fixtureMP3Base64()+"\"}\n\ndata: [DONE]\n\n")
+@@ -252 +260 @@
+-			_, _ = w.Write([]byte("ID3SMOKETTS"))
++			_, _ = w.Write(fixtureMP3())
+@@ -594 +602 @@
+-				{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}},
++				{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": fixtureImageBase64}},
+@@ -713 +721 @@
+-		_, _ = fw.Write([]byte("PNGDATA"))
++		_, _ = fw.Write(fixtureImageBytes(t))
+@@ -751 +759 @@
+-		_, _ = fw.Write([]byte("ID3"))
++		_, _ = fw.Write(fixtureMP3())
+--- a/core/internal/server/domestic_video_cascade_e2e_test.go
++++ b/core/internal/server/domestic_video_cascade_e2e_test.go
+@@ -360,0 +361 @@
++			taskID := strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/")
+@@ -362 +363 @@
+-				_, _ = w.Write([]byte(`{"task_id":"up-s2","status":"failed","error":"enhance gpu oom"}`))
++				_, _ = w.Write([]byte(`{"task_id":"` + taskID + `","status":"failed","error":"enhance gpu oom"}`))
+@@ -365 +366 @@
+-			_, _ = w.Write([]byte(`{"task_id":"up-s2","status":"success","result":{"video_url":"https://public.cdn.example.com/enhanced_1080p.mp4","resolution":"1920x1080"}}`))
++			_, _ = w.Write([]byte(`{"task_id":"` + taskID + `","status":"success","result":{"video_url":"https://public.cdn.example.com/enhanced_1080p.mp4","resolution":"1920x1080"}}`))
+--- a/core/internal/server/embeddings_e2e_test.go
++++ b/core/internal/server/embeddings_e2e_test.go
+@@ -47,2 +47,2 @@
+-		gotPath, gotAuth = r.URL.Path, r.Header.Get("Authorization")
+-		_ = json.NewDecoder(r.Body).Decode(&gotBody)
++		var request map[string]any
++		_ = json.NewDecoder(r.Body).Decode(&request)
+@@ -49,0 +50,5 @@
++		if inputs, ok := request["input"].([]any); ok && len(inputs) == 2 && inputs[0] == "the quick brown fox" {
++			gotPath, gotAuth, gotBody = r.URL.Path, r.Header.Get("Authorization"), request
++			fmt.Fprint(w, strings.Replace(embeddingsFixture, `0.003]}]`, `0.003]},{"object":"embedding","index":1,"embedding":[0.004,0.005,0.006]}]`, 1))
++			return
++		}
+@@ -70 +75 @@
+-	if out["object"] != "list" || len(out["data"].([]any)) != 1 {
++	if out["object"] != "list" || len(out["data"].([]any)) != 2 {
+--- a/core/internal/server/image_edit_e2e_test.go
++++ b/core/internal/server/image_edit_e2e_test.go
+@@ -4,0 +5 @@
++	"encoding/base64"
+@@ -25 +26 @@
+-		_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"url": "a"}, {"url": "b"}}})
++		_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"url": "https://assets.invalid/a.png"}, {"url": "https://assets.invalid/b.png"}}})
+@@ -37 +38 @@
+-	_, _ = fw.Write([]byte("PNGDATA"))
++	_, _ = fw.Write(fixtureImageBytes(t))
+@@ -60,0 +62,12 @@
++
++// One-pixel grayscale PNG used by native and compatible image fixtures.
++const fixtureImageBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGOoBwAAgQCA05RTSgAAAABJRU5ErkJggg=="
++
++func fixtureImageBytes(t *testing.T) []byte {
++	t.Helper()
++	p, err := base64.StdEncoding.DecodeString(fixtureImageBase64)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return p
++}
+--- a/core/internal/server/nclamp_test.go
++++ b/core/internal/server/nclamp_test.go
+@@ -5 +4,0 @@
+-	"fmt"
+@@ -23 +22,5 @@
+-		fmt.Fprint(w, `{"id":"x","choices":[{"message":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":5,"completion_tokens":5}}`)
++		choices := make([]map[string]any, 128)
++		for i := range choices {
++			choices[i] = map[string]any{"index": i, "message": map[string]string{"role": "assistant", "content": "hi"}, "finish_reason": "stop"}
++		}
++		_ = json.NewEncoder(w).Encode(map[string]any{"id": "x", "choices": choices, "usage": map[string]int{"prompt_tokens": 5, "completion_tokens": 5}})
+--- a/core/internal/server/partialusage_test.go
++++ b/core/internal/server/partialusage_test.go
+@@ -10,3 +10,2 @@
+-// BUG-H2：上游只给了 prompt、completion=0（如 Anthropic 流式中途断连），且有输出内容时，
+-// 必须按字节估算 completion 而非以 0 结算（否则已下发输出近乎免费）。用 openai 兼容 mock
+-// 返回 completion_tokens=0 + 非空 content 复现该分支。
++// An omitted completion count must be estimated independently. An explicitly
++// reported zero is a different state (covered by TestP12TerminalMatrix).
+@@ -17,2 +16 @@
+-		// prompt_tokens>0 但 completion_tokens=0，content 非空（已下发输出）
+-		fmt.Fprint(w, `{"id":"x","choices":[{"message":{"role":"assistant","content":"this is a fairly long assistant reply that clearly cost output tokens"}}],"usage":{"prompt_tokens":50,"completion_tokens":0}}`)
++		fmt.Fprint(w, `{"id":"x","choices":[{"message":{"role":"assistant","content":"this is a fairly long assistant reply that clearly cost output tokens"}}],"usage":{"prompt_tokens":50}}`)
+--- a/core/internal/server/pricing_p2f_test.go
++++ b/core/internal/server/pricing_p2f_test.go
+@@ -4,0 +5 @@
++	"encoding/base64"
+@@ -36 +37 @@
+-	_, _ = fw.Write([]byte("FAKEAUDIO"))
++	_, _ = fw.Write(fixtureMP3())
+@@ -70 +71 @@
+-			_, _ = w.Write([]byte("FAKEAUDIObytes"))
++			_, _ = w.Write(fixtureMP3())
+@@ -87 +88 @@
+-	if w.Body.String() != "FAKEAUDIObytes" {
++	if !bytes.Equal(w.Body.Bytes(), fixtureMP3()) {
+@@ -152,0 +154,13 @@
++
++// MPEG-1 Layer III silent frames and a 60 ms mono Opus silence fixture.
++func fixtureMP3() []byte {
++	return bytes.Repeat(append([]byte{0xff, 0xfb, 0x90, 0xc0}, make([]byte, 413)...), 3)
++}
++func fixtureOpus() []byte {
++	b, err := base64.StdEncoding.DecodeString("T2dnUwACAAAAAAAAAAAAAAAAAAAAAAIotXIBE09wdXNIZWFkAQE4AYC7AAAAAABPZ2dTAAAAAAAAAAAAAAAAAAABAAAASZW+VAEuT3B1c1RhZ3MGAAAAZmZtcGVnAQAAABQAAABlbmNvZGVyPUxhdmMgbGlib3B1c09nZ1MABHgMAAAAAAAAAAAAAAIAAAAQjI5CBA8REhJ4C+TBNuzFjYxJRpmkJrB4B8lyJ+FE6lXx8MDV3elSYHgHyXnIyVfAohIj+u9n82TA4HgHyXnIyVfAohIj+u9n82TA4A==")
++	if err != nil {
++		panic(err)
++	}
++	return b
++}
++func fixtureMP3Base64() string { return base64.StdEncoding.EncodeToString(fixtureMP3()) }
+--- a/core/internal/server/responses_inbound_e2e_test.go
++++ b/core/internal/server/responses_inbound_e2e_test.go
+@@ -105 +104,0 @@
+-			{"type": "web_search_preview"}, // 托管工具 → 应被丢弃
+@@ -130 +129 @@
+-	// tools：扁平 function → chat 嵌套；web_search_preview 丢弃（只剩 1 个）
++	// tools：保留唯一的函数工具。混合工具由 TestP03NativeJSON / TestP03NoSilentManagedTool 单独验证。
+@@ -133 +132 @@
+-		t.Fatalf("tools = %v, want 1 (managed tool dropped)", tools)
++		t.Fatalf("tools = %v, want 1 function", tools)
+--- a/core/internal/server/routing_groups_protocol_e2e_test.go
++++ b/core/internal/server/routing_groups_protocol_e2e_test.go
+@@ -399,0 +400 @@
++		w.Header().Set("X-Task-Accepted", "false") // Explicit refusal permits a second creation attempt.
+--- a/core/internal/server/task_admission_test.go
++++ b/core/internal/server/task_admission_test.go
+@@ -388 +387,0 @@
+-			id := "cgt-" + key // 任务 id 编码提交 key
+@@ -389,0 +389,2 @@
++			// 同一凭据可以提交多个独立任务，轮询必须使用每个任务提交时记录的凭据。
++			id := fmt.Sprintf("cgt-%d", len(submitKeyByTask)+1)
+@@ -435,0 +437 @@
++	credentials := make(map[uint64]bool)
+@@ -441,0 +444,4 @@
++		credentials[credID] = true
++	}
++	if len(credentials) != 2 {
++		t.Fatalf("four submissions should exercise both credentials, got %d", len(credentials))
+--- a/core/internal/server/volc_ark_assets_e2e_test.go
++++ b/core/internal/server/volc_ark_assets_e2e_test.go
+@@ -4,0 +5 @@
++	"fmt"
+@@ -202,0 +204 @@
++			taskNo := len(submittedBodies)
+@@ -204 +206 @@
+-			_, _ = w.Write([]byte(`{"id":"up-seedance-asset-1","status":"queued"}`))
++			_, _ = fmt.Fprintf(w, `{"id":"up-seedance-asset-%d","status":"queued"}`, taskNo)
+@@ -208 +210,2 @@
+-			_, _ = w.Write([]byte(`{"id":"up-seedance-asset-1","status":"succeeded","content":{"video_url":"https://cdn.example.com/res.mp4"},"usage":{"completion_tokens":1000}}`))
++			taskID := strings.TrimPrefix(r.URL.Path, "/api/v3/contents/generations/tasks/")
++			_, _ = fmt.Fprintf(w, `{"id":%q,"status":"succeeded","content":{"video_url":"https://cdn.example.com/res.mp4"},"usage":{"completion_tokens":1000}}`, taskID)
+--- a/core/internal/task/asset_failover_test.go
++++ b/core/internal/task/asset_failover_test.go
+@@ -355,0 +356,3 @@
++		if code == http.StatusServiceUnavailable {
++			w.Header().Set("X-Task-Accepted", "false") // explicit decline, no remote side effect
++		}
+--- a/core/internal/task/header_isolation_test.go
++++ b/core/internal/task/header_isolation_test.go
+@@ -62,2 +62,3 @@
+-		`CREATE TABLE tasks (id INTEGER PRIMARY KEY, task_id TEXT, org_id INTEGER, provider TEXT, status TEXT, channel_id INTEGER, credential_id INTEGER, group_name TEXT DEFAULT '', channel_config_id INTEGER DEFAULT 0, result_ref TEXT, result_url TEXT)`,
+-		`CREATE TABLE channels (id INTEGER PRIMARY KEY, provider TEXT, base_url TEXT, credential_enc TEXT)`,
++		`CREATE TABLE tasks (id INTEGER PRIMARY KEY, task_id TEXT, org_id INTEGER, api_key_id INTEGER DEFAULT 1, provider TEXT, status TEXT, channel_id INTEGER, credential_id INTEGER, group_name TEXT DEFAULT '', channel_config_id INTEGER DEFAULT 0, result_ref TEXT, result_url TEXT)`,
++		`CREATE TABLE channels (id INTEGER PRIMARY KEY, provider TEXT, base_url TEXT, credential_enc TEXT, owner_org_id INTEGER DEFAULT 0, status INTEGER DEFAULT 1)`,
++		`CREATE TABLE channel_credentials (id INTEGER PRIMARY KEY, channel_id INTEGER, status INTEGER, credential_enc TEXT)`,
+@@ -113 +114 @@
+-	if err := db.Exec(`INSERT INTO channels VALUES (1,'sora',?,?)`, origin.URL, enc).Error; err != nil {
++	if err := db.Exec(`INSERT INTO channels (id,provider,base_url,credential_enc) VALUES (1,'sora',?,?),(2,'veo',?,?)`, origin.URL, enc, origin.URL, enc).Error; err != nil {
+@@ -127 +128,5 @@
+-			if err := db.Exec(`INSERT INTO tasks (id, task_id, org_id, provider, status, channel_id, credential_id, result_ref, result_url) VALUES (?,?,1,?,'succeeded',1,0,?,?)`, i+1, tc.name, tc.provider, tc.ref, tc.url).Error; err != nil {
++			channelID := 1
++			if tc.provider == "veo" {
++				channelID = 2
++			}
++			if err := db.Exec(`INSERT INTO tasks (id, task_id, org_id, provider, status, channel_id, credential_id, result_ref, result_url) VALUES (?,?,1,?,'succeeded',?,0,?,?)`, i+1, tc.name, tc.provider, channelID, tc.ref, tc.url).Error; err != nil {

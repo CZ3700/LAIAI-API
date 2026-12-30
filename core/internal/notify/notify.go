@@ -213,14 +213,16 @@ func (d *Dispatcher) ProcessOnce(ctx context.Context, batch int) (sent, failed i
 		if res.Error != nil || res.RowsAffected != 1 {
 			continue // 被另一实例抢走 / DB 错误 → 跳过（不重复投递）
 		}
-		var err error
-		switch row.Channel {
-		case ChannelEmail:
-			err = d.sendEmail(row)
-		case ChannelWebhook:
-			err = d.sendWebhook(ctx, row)
-		default:
-			err = fmt.Errorf("unknown channel %q", row.Channel)
+		err := d.openTarget(row)
+		if err == nil {
+			switch row.Channel {
+			case ChannelEmail:
+				err = d.sendEmail(row)
+			case ChannelWebhook:
+				err = d.sendWebhook(ctx, row)
+			default:
+				err = fmt.Errorf("unknown channel %q", row.Channel)
+			}
 		}
 		if err == nil {
 			d.DB.Model(&Outbox{}).Where("id = ? AND status = ? AND attempts = ?", row.ID, StatusPending, row.Attempts).Updates(map[string]any{"status": StatusSent, "sent_at": d.Now()})

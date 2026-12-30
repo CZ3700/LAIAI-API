@@ -13,8 +13,10 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"github.com/laiai/laiai-next/core/internal/dberr"
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
@@ -53,13 +55,15 @@ func audioUpstreamURL(ch *Channel, model, suffix string) (string, string, string
 // HandleAudioSpeech：POST /v1/audio/speech —— TTS。按输入字符数计价，响应为二进制音频透传。
 func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	t0 := r.Now()
-	key, inv, finish, ok := r.audioPreamble(c, t0)
+	key, entry, ok := r.audioPreamble(c, t0)
 	if !ok {
 		return
 	}
+	defer entry.rejected()
+	inv, finish := entry.inv, entry.finish
 	inv.Modality = invocation.ModalityAudioSpeech
 
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
+	body, err := readResponseBody(c.Request.Body, maxRequestBodySize)
 	if err != nil {
 		relayErr(c, http.StatusBadRequest, "cannot read request body")
 		return
@@ -74,25 +78,52 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	var reqMap map[string]any
 	jerr := json.Unmarshal(body, &req)
 	_ = json.Unmarshal(body, &reqMap)
-	req.Model = cmp.Or(strings.TrimSpace(req.Model), strings.TrimSpace(c.GetHeader("X-Api-Resource-Id")))
-	inputText := cmp.Or(req.Input, req.ReqParams.Text, extractInboundAudioText(reqMap))
-	if jerr != nil || req.Model == "" || (inputText == "" && !hasNonEmptyContentArray(reqMap)) {
+	inboundResID := strings.TrimSpace(c.GetHeader("X-Api-Resource-Id"))
+	req.Model = cmp.Or(strings.TrimSpace(req.Model), inboundResID)
+	for _, selector := range c.Request.Header.Values("X-Api-Resource-Id") {
+		if id := strings.TrimSpace(selector); id != "" && id != req.Model {
+			relayErr(c, http.StatusBadRequest, "conflicting model and resource selectors")
+			return
+		}
+	}
+	inputText := extractInboundAudioText(reqMap)
+	if jerr != nil || !utf8.Valid(body) || req.Model == "" || (strings.TrimSpace(inputText) == "" && !hasNonEmptyContentArray(reqMap)) {
 		relayErr(c, http.StatusBadRequest, "model and input or content are required")
 		return
 	}
+	inv.Model = req.Model
 	if code, msg, gok := r.gateRelayKey(c.Request.Context(), key, c.ClientIP(), req.Model); !gok {
 		relayErr(c, code, msg)
 		return
 	}
-	if rok, _ := r.allowModelRate(key.OrgID, req.Model); !rok {
-		c.Header("Retry-After", "60")
-		relayErr(c, http.StatusTooManyRequests, "model rate limit exceeded, slow down")
+	if !r.modelAdmission(c, key, req.Model) {
 		return
 	}
-	inv.Model = req.Model
 
+	chars := int64(utf8.RuneCountInString(inputText))
+	events := strFromMap(reqMap, "stream_format") == "sse"
+	check := func(ch *Channel, upstream, target string) *relayInputError {
+		if target == "volcengine_tts" {
+			if problem := validateTTSOptions(reqMap); problem != nil {
+				return problem
+			}
+		}
+		output := strings.ToLower(speechOutputFormat(reqMap))
+		if events || strings.HasSuffix(c.Request.URL.Path, "/sse") {
+			output = "sse"
+		}
+		capability := mediaCapabilityFor(ch, key.OrgID, upstream, "audio-v1", "speech", "json", output)
+		if limit := speechCharacterLimit(target, upstream, capability); limit > 0 && chars > int64(limit) {
+			return audioLimitError(limit)
+		}
+		return nil
+	}
+	view := r.pinMode(c, key, finish, modeDemand{model: req.Model, mode: ModeAudioSpeech, check: check})
+	if view == nil {
+		return
+	}
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, req.Model)
-	logContentEnabled := binding != nil && binding.EnableLogContent == 1
+	logContentEnabled := r.beginCapture(c.Request.Context(), key, binding)
 	var capturedReqContent, capturedUpstreamReqContent string
 	if logContentEnabled {
 		capturedReqContent = invocation.SanitizeLogContent(string(body), invocation.DefaultMaxLogContentBytes)
@@ -100,9 +131,8 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	reqCat := inferInboundCategory(c.Request.URL.Path)
 	reqPath := c.Request.URL.Path
 
-	chars := int64(len([]rune(inputText)))
 	arkFeat := extractArkAudioPreHoldFeatures(reqMap)
-	groupRatio := r.prepareGroupRatio(key, inv, req.Model)
+	groupRatio := r.prepareGroupRatio(c.Request.Context(), view, key, inv, req.Model)
 	timeMult := decimal.NewFromInt(1)
 	var price *ModelPrice
 	var cost decimal.Decimal
@@ -112,7 +142,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		cost, _ = computeAudioRuleCostWithFeatures(binding, bRule, chars, arkFeat, groupRatio, timeMult)
 	} else {
 		var perr error
-		price, perr = r.cachedPrice(req.Model)
+		price, perr = r.routePrice(c.Request.Context(), req.Model)
 		if perr != nil {
 			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", req.Model))
 			return
@@ -128,28 +158,31 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		return
 	}
 	// API Key 额度原子预留（P0-3）；无限额 key 跳过预锁
-	if !r.reserveKeyQuota(key, cost) {
-		r.release(hold.ID)
-		finish(invocation.StatusInsufficientBalance, http.StatusPaymentRequired, "api key quota exceeded")
-		relayErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
+	quotaHold, quotaCode := r.reserveKeyQuota(key, hold.ID, cost)
+	if quotaCode != 0 {
+		rejectKeyQuota(c, quotaCode, finish)
 		return
 	}
 	quotaSettled := false
 	defer func() {
 		if !quotaSettled {
-			r.releaseKeyQuotaReservation(key, cost)
+			r.releaseKeyQuotaReservation(quotaHold)
 		}
 	}()
 
 	// 上游请求构建器（带模型映射）
-	inboundResID := strings.TrimSpace(c.GetHeader("X-Api-Resource-Id"))
-	respFormat := "mp3"
-	var winningFwd *forward.ResolvedForward
+	var attempt speechAttempt
+	defer func() { attempt.stop() }()
 	preferMP3 := strings.HasSuffix(strings.TrimRight(strings.ToLower(reqPath), "/"), "/audio/speech")
 	isNativeArkInbound := strings.HasPrefix(reqPath, "/api/")
 	build := func(ctx context.Context, ch *Channel, cred string) (*http.Request, error) {
-		fwd := r.resolveForwardRuleForChannel(ctx, ch, req.Model, reqCat, reqPath)
-		winningFwd = fwd
+		fwd, routeErr := r.resolveForwardRuleForChannel(ctx, ch, req.Model, reqCat, reqPath)
+		if routeErr != nil {
+			return nil, routeErr
+		}
+		attempt.stop()
+		attempt = speechAttempt{native: isNativeArkInbound, events: events}
+		respFormat := speechOutputFormat(reqMap)
 		if fwd != nil {
 			inv.ForwardRuleEID = fwd.EID
 		} else {
@@ -160,32 +193,53 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		if fwd != nil {
 			targetType = strings.ToLower(strings.TrimSpace(fwd.TargetType))
 		}
+		attempt.target = targetType
 		isVolcTTS := targetType == "volcengine_tts"
 		isVolcArkAudio := targetType == "volcengine_ark_audio"
 		isVolcAudio10 := targetType == "volcengine_audio_gen"
+		var upMap map[string]any
+		if isVolcArkAudio || isVolcAudio10 || isVolcTTS {
+			if json.Unmarshal(upBody, &upMap) != nil || !matchesSpeechText(upMap, inputText) || (inputText == "" && !isVolcArkAudio) {
+				return nil, &relayInputError{message: "speech text is missing or conflicting"}
+			}
+		}
 		switch {
 		case isVolcArkAudio:
-			var upMap map[string]any
-			_ = json.Unmarshal(upBody, &upMap)
 			builtBody, builtFmt, builtFeat, builtChars, bErr := buildVolcArkAudio15Body(upMap, upModel, preferMP3, upBody)
 			if bErr != nil {
-				return nil, fmt.Errorf("%w: %v", errAudioUnsupported, bErr)
+				if bad, ok := bErr.(*relayInputError); ok {
+					return nil, bad
+				}
+				return nil, errAudioUnsupported
 			}
 			upBody = builtBody
 			respFormat = builtFmt
 			arkFeat = builtFeat
-			if builtChars > 0 {
-				chars = builtChars
+			if builtChars != chars {
+				return nil, &relayInputError{message: "conflicting generation text"}
 			}
 		case isVolcAudio10:
-			var upMap map[string]any
-			_ = json.Unmarshal(upBody, &upMap)
-			upBody, respFormat = buildVolcAudio10Body(upMap, upModel, upBody)
+			var buildErr error
+			upBody, respFormat, buildErr = buildVolcAudio10Body(upMap, upModel, upBody)
+			if buildErr != nil {
+				return nil, buildErr
+			}
 		case isVolcTTS:
-			var upMap map[string]any
-			_ = json.Unmarshal(upBody, &upMap)
+			if problem := validateTTSOptions(upMap); problem != nil {
+				return nil, problem
+			}
 			upBody, respFormat = buildVolcengineTTSBody(upMap, upBody)
 		}
+		attempt.format = strings.ToLower(respFormat)
+		output := attempt.format
+		if attempt.events || strings.HasSuffix(reqPath, "/sse") {
+			output = "sse"
+		}
+		capability := mediaCapabilityFor(ch, key.OrgID, upModel, "audio-v1", "speech", "json", output)
+		if limit := speechCharacterLimit(targetType, upModel, capability); limit > 0 && speechExceedsLimit(upBody, chars, limit) {
+			return nil, audioLimitError(limit)
+		}
+		attempt.stream = capability != nil
 		hr, e := buildForwardModeRequest(ctx, ch, fwd, cred, "application/json", upBody, func() (*http.Request, error) {
 			if isNativeArkInbound && (strings.Contains(strings.ToLower(ch.BaseURL), "volces") || strings.Contains(strings.ToLower(upModel), "seed-audio")) {
 				u, uerr := forward.JoinUpstreamURL(ch.BaseURL, "/api/v3/contents/generations")
@@ -215,100 +269,53 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		if e != nil {
 			return nil, e
 		}
+		if (isVolcTTS || inboundResID != "") && hr.Header.Get("X-Api-Resource-Id") == "" {
+			hr.Header.Set("X-Api-Resource-Id", upModel)
+		}
 		if isVolcTTS {
-			if hr.Header.Get("X-Api-Resource-Id") == "" {
-				hr.Header.Set("X-Api-Resource-Id", cmp.Or(inboundResID, upModel))
-			}
 			if hr.Header.Get("X-Api-Request-Id") == "" {
 				hr.Header.Set("X-Api-Request-Id", inv.RequestID)
 			}
 			hr.Header.Set("X-Control-Require-Usage-Tokens-Return", "*")
-		} else if inboundResID != "" && hr.Header.Get("X-Api-Resource-Id") == "" {
-			hr.Header.Set("X-Api-Resource-Id", inboundResID)
 		}
 		// 渠道级 header override（contract v2 作用域扩展）
 		applyHeaderOverrideForMode(hr, ch.HeaderOverride, cred, ModeAudioSpeech)
 		if logContentEnabled {
 			capturedUpstreamReqContent = snapshotUpstreamRequestBody(hr)
 		}
-		return hr, nil
+		return attempt.bind(hr, r.speechRuntime(ch, t0, nil).firstProgress), nil
 	}
 	var attBudget time.Duration
 	if isNativeArkInbound || strings.Contains(strings.ToLower(req.Model), "seed-audio-1-5") || strings.Contains(strings.ToLower(req.Model), "seed-audio-1.5") {
 		attBudget = volcArkAudioAttemptTimeout
 	}
+	defer closeForward(c)
 	resp, winCh, ferr := r.forwardWithFailover(c, inv, finish, forwardOpts{
 		model: req.Model, key: key, hold: hold, unsupported: errAudioUnsupported, modality: "audio", logLabel: "audio", policy: resolveRoutePolicy(c, key), attemptTimeout: attBudget, build: build,
 	})
 	if ferr {
 		return
 	}
-	responseBody := wrapCompressedBody(resp)
-	defer responseBody.Close()
+	if attempt.headers != nil {
+		attempt.headers.Stop()
+	}
 	if rid := resp.Header.Get("x-request-id"); rid != "" {
 		inv.UpstreamRequestID = rid
 	}
 	inv.FRTMs = int(r.Now().Sub(t0).Milliseconds())
-
-	// 二进制音频透传（content-type 来自上游，如 audio/mpeg）。不做 JSON content-type 校验。
-	ct := resp.Header.Get("Content-Type")
-	if ct == "" {
-		ct = "audio/mpeg"
-	}
-	raw, err := readResponseBody(responseBody, maxJSONResponseBytes)
-	if err != nil {
+	delivered, deliveryErr := r.deliverSpeech(c, resp, winCh, &attempt, inv, &arkFeat, t0)
+	inv.IsStream = delivered.stream
+	if deliveryErr != nil {
+		a := c.MustGet(forwardKey).(*forwardAttempt)
+		a.mediaErr = deliveryErr
+		if delivered.emitted == 0 {
+			a.delivery = "none"
+		}
 		r.release(hold.ID)
-		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "upstream response body unreadable")
-		relayErr(c, http.StatusBadGateway, "upstream read failed")
+		code, brief := speechError(c, deliveryErr)
+		finish(invocation.StatusUpstreamError, code, brief)
 		return
 	}
-	winTargetType := ""
-	if winningFwd != nil {
-		winTargetType = strings.ToLower(strings.TrimSpace(winningFwd.TargetType))
-	}
-	switch {
-	case winTargetType == "volcengine_tts" && !strings.HasPrefix(c.Request.URL.Path, "/api/"):
-		trimmed := bytes.TrimSpace(raw)
-		if strings.Contains(strings.ToLower(ct), "event-stream") || bytes.HasPrefix(trimmed, []byte("data:")) || bytes.HasPrefix(trimmed, []byte("{")) {
-			decoded, derr := decodeVolcengineTTSSSE(raw)
-			if derr != nil {
-				r.release(hold.ID)
-				finish(invocation.StatusUpstreamError, http.StatusBadGateway, derr.Error())
-				relayErr(c, http.StatusBadGateway, "tts upstream synthesis failed")
-				return
-			}
-			if len(decoded) > 0 {
-				raw = decoded
-				ct = audioMIMEType(respFormat)
-			}
-		}
-	case winTargetType == "volcengine_ark_audio" || winTargetType == "volcengine_audio_gen":
-		respID, firstAudioURL, multiOrVideo, durSec, upErr := ParseVolcArkAudio15Response(raw)
-		if upErr != "" {
-			r.release(hold.ID)
-			finish(invocation.StatusUpstreamError, http.StatusBadGateway, upErr)
-			relayErr(c, http.StatusBadGateway, upErr)
-			return
-		}
-		if respID != "" {
-			inv.UpstreamRequestID = respID
-		}
-		if durSec != nil {
-			arkFeat.DurationSeconds = durSec
-			inv.UsageSource = invocation.UsageSourceUpstream
-		}
-		wantsJSON := isNativeArkInbound || strings.Contains(strings.ToLower(c.GetHeader("Accept")), "application/json") || multiOrVideo
-		if wantsJSON || firstAudioURL == "" {
-			ct = "application/json; charset=utf-8"
-		} else if audioBytes, dlCT, dlErr := r.downloadGeneratedAudio(c.Request.Context(), firstAudioURL); dlErr == nil && len(audioBytes) > 0 {
-			raw = audioBytes
-			ct = cmp.Or(dlCT, audioMIMEType(respFormat))
-		} else {
-			ct = "application/json; charset=utf-8"
-		}
-	}
-	c.Data(http.StatusOK, ct, raw)
-
 	// BYOK 费率（0044）：命中自有渠道按费率结算（非 BYOK=1，actual==cost 原语义不变）
 	byok := r.byokFactor(winCh, key.OrgID)
 	winBinding, winRule, winPrice, winTM := r.settleBillingContext(winCh, req.Model, bRule, timeMult, price, inv)
@@ -324,23 +331,19 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	actual := settleCost.Mul(byok).Round(8)
 	billingDetail := pricing.FormatBillingDetail(ruleDetail, effDisc, pricing.DiscountSourceLabel(winBinding, groupRatio, byok), cost, actual, pricing.CurrencyUnit(r.DB))
 	r.audioSettle(c, key, req.Model, hold, actual, fmt.Sprintf("tts model=%s chars=%d ×%s", req.Model, chars, groupRatio))
-	r.settleKeyQuota(context.Background(), key, cost, actual)
+	r.settleKeyQuota(context.Background(), quotaHold, actual)
 	quotaSettled = true
 	inv.PromptTokens = chars // 字符数记入 prompt 槽（语义：计价单位量）
 	inv.CostUSD = actual
 	inv.StatusCode = http.StatusOK
 	respForLog := ""
-	ctLower := strings.ToLower(ct)
-	isTextOrJSON := strings.Contains(ctLower, "json") || strings.Contains(ctLower, "text/")
 	if logContentEnabled {
-		respForLog = fmt.Sprintf(`{"content_type":%q,"bytes":%d}`, ct, len(raw))
-		if isTextOrJSON {
-			respForLog = string(raw)
+		respForLog = fmt.Sprintf(`{"content_type":%q,"bytes":%d}`, delivered.contentType, delivered.bytes)
+		if strings.Contains(delivered.contentType, "json") {
+			respForLog = string(delivered.pending)
 		}
-	} else if isTextOrJSON {
-		respForLog = string(raw)
 	}
-	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, respForLog, false, billingDetail, buildCountUsageJSON(chars, 0))
+	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedUpstreamReqContent, respForLog, inv.IsStream, billingDetail, buildCountUsageJSON(chars, 0))
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }
 
@@ -354,35 +357,49 @@ func (r *Relay) HandleAudioTranslation(c *gin.Context) { r.sttHandler(c, "transl
 // sttHandler：STT 共用实现。multipart(file+model)，按次固定价（时长不可靠，按次最稳妥），响应透传。
 func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	t0 := r.Now()
-	key, inv, finish, ok := r.audioPreamble(c, t0)
+	key, entry, ok := r.audioPreamble(c, t0)
 	if !ok {
 		return
 	}
+	defer entry.rejected()
+	inv, finish := entry.inv, entry.finish
 	inv.Modality = invocation.ModalityAudioSTT
 
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodySize))
+	body, err := readResponseBody(c.Request.Body, maxRequestBodySize)
 	if err != nil {
 		relayErr(c, http.StatusBadRequest, "cannot read request body")
 		return
 	}
 	ctHeader := c.GetHeader("Content-Type")
-	model := multipartField(body, ctHeader, "model")
-	if model == "" {
+	model, format, valid := speechForm(body, ctHeader)
+	if !valid {
 		relayErr(c, http.StatusBadRequest, "multipart form with a model field is required")
 		return
 	}
+	inv.Model = model
 	if code, msg, gok := r.gateRelayKey(c.Request.Context(), key, c.ClientIP(), model); !gok {
 		relayErr(c, code, msg)
 		return
 	}
-	if rok, _ := r.allowModelRate(key.OrgID, model); !rok {
-		c.Header("Retry-After", "60")
-		relayErr(c, http.StatusTooManyRequests, "model rate limit exceeded, slow down")
+	if !r.modelAdmission(c, key, model) {
 		return
 	}
-	inv.Model = model
+	hoMode := ModeAudioTranscriptions
+	if suffix == "translations" {
+		hoMode = ModeAudioTranslations
+	}
+	check := func(ch *Channel, actual, _ string) *relayInputError {
+		if !supportedTranscription(ch, key.OrgID, actual, suffix, format) {
+			return &relayInputError{message: "unsupported audio response_format for this model"}
+		}
+		return nil
+	}
+	view := r.pinMode(c, key, finish, modeDemand{model: model, mode: hoMode, check: check})
+	if view == nil {
+		return
+	}
 	binding, bRule := r.peekHoldBillingRule(c.Request.Context(), key, model)
-	logContentEnabled := binding != nil && binding.EnableLogContent == 1
+	logContentEnabled := r.beginCapture(c.Request.Context(), key, binding)
 	var capturedReqContent string
 	if logContentEnabled {
 		capturedReqContent = fmt.Sprintf(`{"model":%q,"content_type":%q,"bytes":%d}`, model, ctHeader, len(body))
@@ -390,7 +407,7 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	reqCat := inferInboundCategory(c.Request.URL.Path)
 	reqPath := c.Request.URL.Path
 
-	groupRatio := r.prepareGroupRatio(key, inv, model)
+	groupRatio := r.prepareGroupRatio(c.Request.Context(), view, key, inv, model)
 	timeMult := decimal.NewFromInt(1)
 	var price *ModelPrice
 	var cost decimal.Decimal
@@ -400,7 +417,7 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 		cost, _ = computeAudioRuleCost(binding, bRule, 0, groupRatio, timeMult)
 	} else {
 		var perr error
-		price, perr = r.cachedPrice(model)
+		price, perr = r.routePrice(c.Request.Context(), model)
 		if perr != nil {
 			relayErr(c, http.StatusBadRequest, fmt.Sprintf("model %q is not available", model))
 			return
@@ -416,31 +433,37 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 		return
 	}
 	// API Key 额度原子预留（P0-3）；无限额 key 跳过预锁
-	if !r.reserveKeyQuota(key, cost) {
-		r.release(hold.ID)
-		finish(invocation.StatusInsufficientBalance, http.StatusPaymentRequired, "api key quota exceeded")
-		relayErr(c, http.StatusPaymentRequired, "this api key has reached its quota limit")
+	quotaHold, quotaCode := r.reserveKeyQuota(key, hold.ID, cost)
+	if quotaCode != 0 {
+		rejectKeyQuota(c, quotaCode, finish)
 		return
 	}
 	quotaSettled := false
 	defer func() {
 		if !quotaSettled {
-			r.releaseKeyQuotaReservation(key, cost)
+			r.releaseKeyQuotaReservation(quotaHold)
 		}
 	}()
 
 	// P2-11：应用渠道模型映射——URL 用上游名（Azure deployment 形态），multipart 的 model
 	// 字段也重写为上游名（OpenAI 兼容 STT 模型在表单字段里）。无映射时原样透传。
 	build := func(ctx context.Context, ch *Channel, cred string) (*http.Request, error) {
-		fwd := r.resolveForwardRuleForChannel(ctx, ch, model, reqCat, reqPath)
+		fwd, routeErr := r.resolveForwardRuleForChannel(ctx, ch, model, reqCat, reqPath)
+		if routeErr != nil {
+			return nil, routeErr
+		}
 		if fwd != nil {
 			inv.ForwardRuleEID = fwd.EID
 		} else {
 			inv.ForwardRuleEID = ""
 		}
-		upBody, upCT := r.mappedMultipartBody(ch, body, ctHeader, model)
+		actual := r.ResolveUpstreamModel(ch, model)
+		if problem := check(ch, actual, ""); problem != nil {
+			return nil, problem
+		}
+		upBody, upCT := mappedMultipartWithUpstream(body, ctHeader, model, actual)
 		hr, e := buildForwardModeRequest(ctx, ch, fwd, cred, upCT, upBody, func() (*http.Request, error) {
-			url, ah, av, uerr := audioUpstreamURL(ch, r.ResolveUpstreamModel(ch, model), suffix)
+			url, ah, av, uerr := audioUpstreamURL(ch, actual, suffix)
 			if uerr != nil {
 				return nil, uerr
 			}
@@ -456,13 +479,10 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 			return nil, e
 		}
 		// 渠道级 header override（contract v2 作用域扩展）：multipart 模态 Content-Type 防御性跳过
-		hoMode := ModeAudioTranscriptions
-		if suffix == "translations" {
-			hoMode = ModeAudioTranslations
-		}
 		applyHeaderOverrideForMode(hr, ch.HeaderOverride, cred, hoMode)
 		return hr, nil
 	}
+	defer closeForward(c)
 	resp, winCh, ferr := r.forwardWithFailover(c, inv, finish, forwardOpts{
 		model: model, key: key, hold: hold, unsupported: errAudioUnsupported, modality: "audio", logLabel: "audio", policy: resolveRoutePolicy(c, key), build: build,
 	})
@@ -484,7 +504,13 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	}
 	ct := resp.Header.Get("Content-Type")
 	if ct == "" {
-		ct = "application/json"
+		ct = map[string]string{"json": "application/json", "verbose_json": "application/json", "vtt": "text/vtt", "text": "text/plain", "srt": "application/x-subrip"}[format]
+	}
+	if !validTranscription(raw, ct, format) {
+		r.release(hold.ID)
+		finish(invocation.StatusUpstreamError, http.StatusBadGateway, "invalid transcription format")
+		relayErr(c, http.StatusBadGateway, "invalid upstream audio transcription")
+		return
 	}
 	c.Data(http.StatusOK, ct, raw)
 
@@ -503,46 +529,35 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	actual := settleCost.Mul(byok).Round(8)
 	billingDetail := pricing.FormatBillingDetail(ruleDetail, effDisc, pricing.DiscountSourceLabel(winBinding, groupRatio, byok), cost, actual, pricing.CurrencyUnit(r.DB))
 	r.audioSettle(c, key, model, hold, actual, fmt.Sprintf("%s model=%s ×%s", suffix, model, groupRatio))
-	r.settleKeyQuota(context.Background(), key, cost, actual)
+	r.settleKeyQuota(context.Background(), quotaHold, actual)
 	quotaSettled = true
 	inv.CostUSD = actual
 	inv.StatusCode = http.StatusOK
-	attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedReqContent, string(raw), false, billingDetail, buildCountUsageJSON(inv.PromptTokens, inv.CompletionTokens))
+	r.attachInvocationContent(inv, logContentEnabled, capturedReqContent, capturedReqContent, string(raw), false, billingDetail, buildCountUsageJSON(inv.PromptTokens, inv.CompletionTokens))
 	finish(invocation.StatusSuccess, http.StatusOK, "")
 }
 
 // —— 音频处理共用件 ——
 
 // audioPreamble：auth + invocation 初始化 + finish 闭包（与 images 同构）。
-func (r *Relay) audioPreamble(c *gin.Context, t0 time.Time) (*identity.APIKey, *invocation.Invocation, func(string, int, string), bool) {
+func (r *Relay) audioPreamble(c *gin.Context, t0 time.Time) (*identity.APIKey, *requestLog, bool) {
 	rawKey := ExtractAPIKey(c)
 	if rawKey == "" {
 		relayErr(c, http.StatusUnauthorized, "missing api key")
-		return nil, nil, nil, false
+		return nil, nil, false
 	}
 	key, err := r.VerifyAPIKey(c.Request.Context(), rawKey)
 	if err != nil {
 		relayErr(c, http.StatusUnauthorized, "invalid api key")
-		return nil, nil, nil, false
+		return nil, nil, false
 	}
-	inv := &invocation.Invocation{OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, RequestID: newTaskRequestID()}
-	setClientMeta(inv, c)
-	c.Header("X-Request-Id", inv.RequestID)
-	finish := func(status string, code int, brief string) {
-		if r.Rec == nil {
-			return
-		}
-		inv.Status, inv.StatusCode, inv.ErrorBrief = status, code, brief
-		inv.DurationMs = int(r.Now().Sub(t0).Milliseconds())
-		r.Rec.Record(inv)
-	}
-	return key, inv, finish, true
+	return key, r.authenticatedLog(c, key, "", "", true, t0), true
 }
 
 // audioHold：建 hold（余额不足/失败已转译响应）。
 func (r *Relay) audioHold(c *gin.Context, key *identity.APIKey, model string, amount decimal.Decimal, finish func(string, int, string)) (*ledger.Hold, bool) {
 	var hold *ledger.Hold
-	err := r.DB.Transaction(func(tx *gorm.DB) error {
+	err := dberr.RetryTransaction(r.DB, func(tx *gorm.DB) error {
 		reqID := c.Writer.Header().Get("X-Request-Id")
 		// 分片感知 hold：org 未分片(n≤1)时与 CreateHold 逐字一致（零回归），分片后按 RequestID 散列打散写热点。
 		h, _, e := ledger.CreateHoldSharded(tx, key.OrgID, ledger.AccountUserCredit, reqID, ledger.HoldInput{
@@ -569,7 +584,7 @@ func (r *Relay) audioHold(c *gin.Context, key *identity.APIKey, model string, am
 // 注意：per-key 额度统计不在此处——调用方用 P0-3 的 reserve(cost)+quotaSettled 记账，避免双计。
 func (r *Relay) audioSettle(c *gin.Context, key *identity.APIKey, model string, hold *ledger.Hold, cost decimal.Decimal, reason string) {
 	_ = c
-	if err := r.DB.Transaction(func(tx *gorm.DB) error {
+	if err := dberr.RetryCompletionTransaction(r.DB, func(tx *gorm.DB) error {
 		_, e := ledger.SettleHoldExact(tx, hold.ID, cost, "usage", model, reason)
 		return e
 	}); err != nil {
@@ -625,7 +640,7 @@ func mappedMultipartWithUpstream(body []byte, contentType, platformModel, upstre
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	for {
-		p, e := mr.NextPart()
+		p, e := mr.NextRawPart()
 		if e == io.EOF {
 			break
 		}
@@ -634,7 +649,7 @@ func mappedMultipartWithUpstream(body []byte, contentType, platformModel, upstre
 		}
 		if p.FormName() == "model" && p.FileName() == "" {
 			_ = p.Close()
-			if w, we := mw.CreateFormField("model"); we != nil {
+			if w, we := mw.CreatePart(p.Header); we != nil {
 				return body, contentType
 			} else if _, we := io.WriteString(w, upstream); we != nil {
 				return body, contentType

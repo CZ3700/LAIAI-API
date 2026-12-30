@@ -47,7 +47,7 @@ func SanitizeLogContent(text string, maxBytes int) string {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxLogContentBytes
 	}
-	out := reDataURIBase64.ReplaceAllString(text, "base64数据")
+	out := diagnosticText(text)
 	out = reQuotedBase64.ReplaceAllString(out, `"base64数据"`)
 	if len(out) <= maxBytes {
 		return out
@@ -129,9 +129,7 @@ func ExtractUsageJSON(raw string, isStream bool) string {
 		var obj map[string]any
 		if json.Unmarshal([]byte(trimmed), &obj) == nil && obj != nil {
 			if u, key := extractUsageFromFrame(obj); u != nil {
-				if b, err := json.Marshal(map[string]any{key: u}); err == nil {
-					return string(b)
-				}
+				return usageEnvelope(key, u)
 			}
 		}
 	}
@@ -176,11 +174,7 @@ func ExtractUsageJSON(raw string, isStream bool) string {
 	if usageObj == nil || usageKey == "" {
 		return ""
 	}
-	b, err := json.Marshal(map[string]any{usageKey: usageObj})
-	if err != nil {
-		return ""
-	}
-	return string(b)
+	return usageEnvelope(usageKey, usageObj)
 }
 
 // EnsureUsageInJSON injects a fallback {"usage": ...} field into a JSON object response

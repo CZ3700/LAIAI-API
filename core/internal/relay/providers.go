@@ -46,6 +46,8 @@ var providerProfiles = map[string]providerProfile{
 		Notes: "MiniMax V2 原生 /v2/video_generation + /v2/query/video_generation/{task_id}"},
 	"jimeng_video": {DisplayName: "即梦 AI（火山 CV 视频任务）", DefaultBaseURL: "https://visual.volcengineapi.com", Adapter: "jimeng_video", TaskOnly: true,
 		Notes: "火山引擎 CV 视觉服务；AK:SK Signature V4 HMAC-SHA256"},
+	"jimeng_gateway": {DisplayName: "即梦兼容网关", Adapter: "jimeng_video", TaskOnly: true,
+		Notes: "级联即梦兼容 Bearer 网关，base_url 必填（网关根地址）"},
 	"tencent_vod_video": {DisplayName: "腾讯云 VOD AIGC（混元/多模型视频）", DefaultBaseURL: "https://vod.tencentcloudapi.com", Adapter: "tencent_vod_video", TaskOnly: true,
 		Notes: "腾讯云点播 AIGC CreateAigcVideoTask；SecretId:SecretKey:SubAppId TC3-HMAC-SHA256 签名"},
 	"volcengine_media_enhance": {DisplayName: "火山 MediaKit 画质增强（视频超分）", DefaultBaseURL: "https://ark.cn-beijing.volces.com", Adapter: "volcengine_media_enhance", TaskOnly: true,
@@ -64,6 +66,16 @@ var providerProfiles = map[string]providerProfile{
 		Notes: "上游只支持 /v1/responses（Codex 系/只暴露 Responses 的网关）；对内 chat 契约,adapter 双向转换。base_url 必填"},
 	"advanced_custom": {DisplayName: "Advanced Custom（自定义路由）", DefaultBaseURL: "", Adapter: "openai",
 		Notes: "不写代码接自定义上游：converter 选格式转换器 + upstream_path 自定义端点 + header_override 自定义认证；SSRF 拦内网/metadata。base_url 必填"},
+	ProviderSparkWS: {DisplayName: "讯飞星火 WebSocket", DefaultBaseURL: sparkRoot, Adapter: "spark_ws",
+		Notes: "原生文本 Chat，凭据格式 APPID|APISecret|APIKey。独立于 spark HTTP 兼容渠道，关闭自动模型同步。"},
+	ProviderCozeChat: {DisplayName: "Coze Chat", Adapter: "coze",
+		Notes: "base_url 必填，选择 api.coze.cn 或 api.coze.com。一个公开模型精确映射到一个机器人编号，限单轮文本。"},
+	ProviderDifyChat: {DisplayName: "Dify Cloud Chat", DefaultBaseURL: difyChatRoot, Adapter: "dify",
+		Notes: "限单个用户文本，应用须允许空 inputs。每次重新创建会话，派发后不再尝试其他渠道。"},
+	ProviderBedrockBearer: {DisplayName: "AWS Bedrock (API Key)", Adapter: "bedrock",
+		Notes: "Chat 经 Converse、ConverseStream。base_url 必填，使用选定区域的 Bedrock Runtime HTTPS 根地址。凭据为单个 Bedrock API Key。"},
+	ProviderVertexExpress: {DisplayName: "Vertex AI Express", DefaultBaseURL: vertexExpressRoot, Adapter: "vertex",
+		Notes: "Gemini Chat 使用全球 Express 端点与单个 API Key。无需项目、区域或服务账号。"},
 	"bedrock": {DisplayName: "AWS Bedrock", DefaultBaseURL: "", Adapter: "bedrock",
 		Notes: "Converse API（统一 Claude/Llama/Titan/Mistral/Nova）+ 手写 SigV4；凭证 ak|sk|region[|token]；model=Bedrock modelId；端点按 region 自动构造，base_url 留空即可（不填）。真机验证待补"},
 	"replicate": {DisplayName: "Replicate（生图）", DefaultBaseURL: "https://api.replicate.com", Adapter: "replicate",
@@ -73,6 +85,8 @@ var providerProfiles = map[string]providerProfile{
 
 	// —— OpenAI 兼容（西方系）——
 	"deepseek":   {DisplayName: "DeepSeek", DefaultBaseURL: "https://api.deepseek.com/v1", Adapter: "openai"},
+	"xai_video": {DisplayName: "xAI Grok 视频", DefaultBaseURL: "https://api.grok.com/v1", Adapter: "xai_video", TaskOnly: true,
+		Notes: "视频异步任务专用，仅显式授权的生成、编辑和延长"},
 	"xai":        {DisplayName: "xAI Grok", DefaultBaseURL: "https://api.x.ai/v1", Adapter: "openai"},
 	"mistral":    {DisplayName: "Mistral", DefaultBaseURL: "https://api.mistral.ai/v1", Adapter: "openai"},
 	"groq":       {DisplayName: "Groq", DefaultBaseURL: "https://api.groq.com/openai/v1", Adapter: "openai"},
@@ -106,9 +120,13 @@ var providerProfiles = map[string]providerProfile{
 	"oneapi": {DisplayName: "One/New API 上游", DefaultBaseURL: "", Adapter: "openai", Notes: "级联另一套 OpenAI 兼容网关，base_url 必填"},
 }
 
-// ProfileFor 返回厂商档案；未登记的 provider 按 OpenAI 兼容裸档案处理
-// （自建/聚合上游大多说 OpenAI 方言，base_url 必填即可工作）。
+// ProfileFor 返回内置只读档案。未登记渠道必须声明兼容协议或绑定已审核扩展。
 func ProfileFor(provider string) (providerProfile, bool) {
+	// Legacy explicit compatibility aliases require a caller-supplied base.
+	switch provider {
+	case "openai_compat", "openai_compatible", "openai-compatible", "兼容":
+		return providerProfile{DisplayName: "OpenAI compatible", Adapter: "openai"}, true
+	}
 	p, ok := providerProfiles[provider]
 	return p, ok
 }

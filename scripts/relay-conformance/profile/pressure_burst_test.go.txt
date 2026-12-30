@@ -1,0 +1,212 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/laiai/laiai-next/core/internal/dberr"
+	"gorm.io/gorm"
+)
+
+var burstTrial atomic.Int32
+
+// All callers must reach the fake model before the observer introduces pressure.
+// A fresh, single-key schema lets us reconcile every request and the entire batch.
+func TestR14CapacityBurst(t *testing.T) {
+	mode := os.Getenv("R14_CAPACITY_KEY_MODE")
+	if mode != "single" && mode != "limited" && mode != "coalesced" {
+		t.Fatal("unregistered key mode")
+	}
+	trial := int(burstTrial.Add(1))
+	for i, width := range []int{4, 8, 16} {
+		for j, ms := range []int{0, 2200} {
+			on := (trial+i+j)%2 == 0
+			for _, enabled := range []bool{on, !on} {
+				t.Run(fmt.Sprintf("n%d_ms%d_reserve%t", width, ms, enabled), func(t *testing.T) {
+					checkBurst(t, trial, width, ms, enabled, mode)
+				})
+			}
+		}
+	}
+}
+
+func checkBurst(t *testing.T, trial, width, ms int, enabled bool, mode string) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	cfg := checkedPressureCluster(t, ctx)
+	ready, reply := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct{ Content string }
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body) != nil || len(body.Messages) != 1 {
+			w.WriteHeader(400)
+			return
+		}
+		n := int(calls.Add(1))
+		if n > width {
+			w.WriteHeader(409)
+			return
+		}
+		if n == width {
+			close(ready)
+		}
+		select {
+		case <-ctx.Done():
+			w.WriteHeader(503)
+		case <-reply:
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"id":"reply","object":"chat.completion","model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500}}`, body.Messages[0].Content)
+		}
+	}))
+	defer model.Close()
+	defer cancel()
+	f := newMediaRigBeforeServe(t, model.URL, 60, func(db *gorm.DB) {
+		pool, err := db.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool.SetMaxOpenConns(4)
+		if enabled {
+			reserve, err := dberr.EnableCompletionReserve(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(reserve.Close)
+		}
+	})
+	setupChannelAndPrice(t, f.app, model.URL+"/v1")
+	if mode == "limited" {
+		mediaSQL(t, f.db, "UPDATE api_keys SET quota_limit=100,daily_quota_limit=100,weekly_quota_limit=100,monthly_quota_limit=100 WHERE org_id=?", f.org)
+	}
+	if mode == "coalesced" {
+		f.app.srv.EnableUsageCoalescing(200 * time.Millisecond)
+		t.Cleanup(f.app.srv.CloseUsageCoalescer)
+	}
+	pool, err := f.db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ids := make(chan string, width)
+	for i := range width {
+		go func() {
+			prompt := fmt.Sprintf("example-%02d", i)
+			payload := fmt.Sprintf(`{"model":"test-model","messages":[{"role":"user","content":%q}],"max_tokens":2048}`, prompt)
+			w, _ := mediaReq(f.app, "POST", "/v1/chat/completions", f.key, payload, nil)
+			var response struct {
+				Choices []struct{ Message struct{ Content string } }
+			}
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil ||
+				len(response.Choices) != 1 || response.Choices[0].Message.Content != prompt {
+				ids <- ""
+				return
+			}
+			ids <- w.Header().Get("X-Request-Id")
+		}()
+	}
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		t.Fatalf("incomplete barrier, got %d of %d", calls.Load(), width)
+	}
+	var pressure overload
+	var held []*pgx.Conn
+	if ms != 0 {
+		pool.SetMaxIdleConns(0)
+		pressure, held = fillPressureSlots(ctx, cfg)
+	}
+	start := time.Now()
+	close(reply)
+	var observed int64
+	if ms != 0 {
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+		observed = time.Since(start).Milliseconds()
+		for _, c := range held {
+			c.Close(ctx)
+		}
+	}
+
+	distinct := make(map[string]bool)
+	var delivered int
+	var requests []string
+	for range width {
+		select {
+		case id := <-ids:
+			if id != "" {
+				delivered++
+				if !distinct[id] {
+					distinct[id] = true
+					requests = append(requests, id)
+				}
+			}
+		case <-ctx.Done():
+			t.Fatal("response deadline")
+		}
+	}
+	rec := f.app.srv.relay.Rec
+	rec.Close()
+	if mode == "coalesced" {
+		f.app.srv.CloseUsageCoalescer()
+	}
+	elapsed := time.Since(start).Microseconds()
+	if len(distinct) != width || int(calls.Load()) != width {
+		t.Fatalf("incorrect dispatch or delivery, model=%d, delivered=%d, distinct=%d, expected=%d",
+			calls.Load(), delivered, len(distinct), width)
+	}
+
+	var out struct {
+		Holds, Active, Captured, Journal, Logs, Attempts, Matched int
+		Paid, Total, Day, Week, Month                             bool
+	}
+	// Check exact global counts as well as all four per-request joins. A missing
+	// receipt cannot be masked by a duplicate attached to a different request.
+	err = f.peer.Raw(`WITH expected AS (SELECT 0.005 * ?::integer AS amount)
+	SELECT
+	  (SELECT count(*) FROM ledger_holds) AS holds,
+	  (SELECT count(*) FROM ledger_holds WHERE status=0) AS active,
+	  (SELECT count(*) FROM ledger_holds WHERE status=1 AND captured_amount=0.005) AS captured,
+	  (SELECT count(*) FROM ledger_journal WHERE kind='capture') AS journal,
+	  (SELECT count(*) FROM logs) AS logs,
+	  (SELECT count(*) FROM invocation_attempts) AS attempts,
+	  (SELECT count(DISTINCT l.request_id)
+	   FROM logs l JOIN invocation_attempts a ON a.request_id=l.request_id
+	   JOIN ledger_holds h ON h.idempotency_key='relay:'||l.request_id
+	   JOIN ledger_journal j ON j.hold_id=h.id
+	   WHERE l.request_id IN ? AND l.status_code=200 AND l.cost_usd=0.005
+	     AND h.status=1 AND h.captured_amount=0.005 AND j.kind='capture' AND j.delta=-0.005) AS matched,
+	  EXISTS (SELECT 1 FROM ledger_accounts WHERE org_id=? AND posted_balance=5000-expected.amount AND held_amount=0) AS paid,
+	  k.used_amount=expected.amount AS total, k.daily_quota_used=expected.amount AS day,
+	  k.weekly_quota_used=expected.amount AS week, k.monthly_quota_used=expected.amount AS month
+	FROM expected CROSS JOIN api_keys k WHERE k.org_id=?`, width, requests, f.org, f.org).Scan(&out).Error
+	if err != nil {
+		t.Fatal("could not reconcile receipts")
+	}
+	stat := dberr.CompletionStats(f.db)
+	if stat.Enabled != enabled || stat.Ready != enabled {
+		t.Fatal("unavailable reserve")
+	}
+	raw, err := json.Marshal(map[string]any{
+		"mode": mode, "width": width, "hold_ms": ms, "trial": trial,
+		"state": pressure.State, "blocked": pressure.Busy, "observed_ms": observed,
+		"reserve": enabled, "used": stat.Used, "busy": stat.Busy,
+		"open_limit": pool.Stats().MaxOpenConnections, "elapsed_us": elapsed,
+		"sends": calls.Load(), "distinct": len(distinct), "delivered": delivered,
+		"holds": out.Holds, "active": out.Active, "captured": out.Captured,
+		"journal": out.Journal, "logs": out.Logs, "attempts": out.Attempts,
+		"dropped": rec.Dropped(), "attempt_drops": rec.AttemptDrops(), "matched": out.Matched,
+		"paid": out.Paid, "total": out.Total, "day": out.Day, "week": out.Week, "month": out.Month,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("R14_CAPACITY %s", raw)
+}

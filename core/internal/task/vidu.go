@@ -13,7 +13,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"strings"
@@ -31,12 +30,9 @@ func (viduTask) EstimateOutputTokens(model string, content []any, params map[str
 	// vidu credits 与 duration×resolution 相关；New API 无档表（靠模型名区分价）。保守上界：
 	// duration（默认 5s）线性 + 1080p 基准。未知/畸形 → 最高档。1 credit ≈ 5s/1080p 基准单位。
 	dur := 5.0
-	switch v := params["duration"].(type) {
-	case float64:
-		if v > 0 {
-			dur = v
-		}
-	case string:
+	if v, ok := jsonFloat(params["duration"]); ok && v > 0 {
+		dur = v
+	} else if _, isText := params["duration"].(string); isText {
 		return 40_000_000 // 畸形类型：最高档上界（40 credits，绝不低估）
 	}
 	resFactor := 1.0
@@ -104,7 +100,7 @@ func (viduTask) SubmitRequestWithForward(
 	credential string,
 	in SubmitInput,
 ) (*http.Request, error) {
-	if fwd == nil && len(in.RawBody) == 0 {
+	if fwd == nil && len(in.RawBody) == 0 && in.protocol.Version == "" {
 		return (viduTask{}).SubmitRequest(ctx, ch, credential, in)
 	}
 	raw := maps.Clone(in.RawBody)
@@ -124,12 +120,27 @@ func (viduTask) SubmitRequestWithForward(
 			raw["images"] = toAnySlice(imgs)
 		}
 	}
-	upstreamModel := ch.UpstreamModel(in.Model)
+	upstreamModel := in.wireModel(ch)
 	dynPath := forward.ResolveViduDynamicPath("/ent/v2/img2video", in.RequestPath, raw)
 	if strings.HasSuffix(dynPath, "/reference2video") && strings.Contains(upstreamModel, "viduq2") {
 		upstreamModel = "viduq2"
 	}
+	if in.protocol.Version != "" {
+		dynPath = "/ent/v2/" + in.protocol.Action
+		raw = conversionInput(in)
+		if raw["audio"] == nil && raw["generate_audio"] != nil {
+			raw["audio"] = raw["generate_audio"]
+		}
+	}
 	payload := forward.BuildViduVideoBody(upstreamModel, raw)
+	if in.protocol.Native {
+		payload = rawNativeBody(in, upstreamModel)
+	} else if in.protocol.Version != "" {
+		payload["model"] = upstreamModel
+		if raw["n"] != nil {
+			payload["n"] = raw["n"]
+		}
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -203,7 +214,7 @@ func (viduTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential
 		pathParams["images"] = toAnySlice(images)
 	}
 	path := viduSubmitPath(pathParams)
-	model := in.Model
+	model := in.wireModel(ch)
 	// reference2video 只接受裸 viduq2（去 -pro/-turbo 后缀，对标 New API，对抗 review LOW）
 	if path == "/reference2video" && strings.Contains(model, "viduq2") {
 		model = "viduq2"
@@ -227,12 +238,16 @@ func (viduTask) SubmitRequest(ctx context.Context, ch *relay.Channel, credential
 
 // viduSubmitResp：提交响应（task_id + state；state=="failed" 是同步失败）。
 type viduSubmitResp struct {
-	TaskID string `json:"task_id"`
-	State  string `json:"state"`
+	TaskStatus string `json:"task_status"`
+	Accepted   *bool  `json:"accepted"`
+	TaskID     string `json:"task_id"`
+	State      string `json:"state"`
+	Status     string `json:"status"`
+	ErrCode    string `json:"err_code"`
 }
 
 func (viduTask) ParseSubmit(resp *http.Response) (string, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readCreateReceipt(resp)
 	if err != nil {
 		return "", err
 	}
@@ -248,7 +263,19 @@ func (viduTask) ParseSubmit(resp *http.Response) (string, error) {
 	}
 	// 时序陷阱：提交响应自带 state，failed 即同步失败——ParseSubmit 阶段拦截触发 release，不等轮询。
 	if parsed.State == "failed" {
-		return "", fmt.Errorf("vidu: upstream rejected submit (state=failed)")
+		if parsed.Status != "" && parsed.Status != parsed.State ||
+			parsed.TaskStatus != "" && parsed.TaskStatus != parsed.State ||
+			parsed.Accepted != nil && *parsed.Accepted ||
+			parsed.TaskID != "" && !validRemoteID(parsed.TaskID) {
+			return "", ErrMissingUpstreamTaskID
+		}
+		// A failed receipt may include a job number. Retain it as rejection
+		// evidence, never as permission to issue another creation or poll.
+		message := "vidu: submit failed"
+		if parsed.ErrCode == "invalid_input" {
+			message += " (invalid_input)"
+		}
+		return parsed.TaskID, &UpstreamRejectedError{StatusCode: http.StatusBadRequest, Message: message}
 	}
 	if parsed.TaskID == "" {
 		return "", fmt.Errorf("vidu: submit response missing task id")
@@ -269,16 +296,19 @@ func (viduTask) QueryRequest(ctx context.Context, ch *relay.Channel, credential,
 
 // viduQueryResp：查询响应。state ∈ {created,queueing,processing,success,failed}（queueing 双 e）。
 type viduQueryResp struct {
-	State     string `json:"state"`
-	ErrCode   string `json:"err_code"`
-	Credits   int64  `json:"credits"` // 上游实耗点数（New API 弃用，我们用于 A 类结算）
-	Creations []struct {
-		URL string `json:"url"`
-	} `json:"creations"`
+	queryIdentity
+	State     string        `json:"state"`
+	ErrCode   string        `json:"err_code"`
+	Credits   int64         `json:"credits"` // 上游实耗点数（New API 弃用，我们用于 A 类结算）
+	Creations []videoOutput `json:"creations"`
 }
 
-func (viduTask) ParseQuery(resp *http.Response) (QueryResult, error) {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+func (a viduTask) ParseQuery(resp *http.Response) (QueryResult, error) {
+	return a.ParseQueryFor(resp, "")
+}
+
+func (viduTask) ParseQueryFor(resp *http.Response, remote string) (QueryResult, error) {
+	raw, err := readQueryReceipt(resp, remote)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -289,6 +319,9 @@ func (viduTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return QueryResult{}, fmt.Errorf("vidu: query parse: %w", err)
 	}
+	if !parsed.matches(remote) {
+		return QueryResult{}, errRemoteConflict
+	}
 	out := QueryResult{}
 	// 方言：queueing 双 e；终态 failed（非 failure）；全小写。
 	switch parsed.State {
@@ -298,8 +331,8 @@ func (viduTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 		out.Status = StatusRunning
 	case "success":
 		out.Status = StatusSucceeded
-		if len(parsed.Creations) > 0 {
-			out.ResultURL = parsed.Creations[0].URL // 多产物只取 [0]（cover_url 丢弃）
+		if err := out.addVideoOutputs(parsed.Creations); err != nil {
+			return QueryResult{}, err
 		}
 		if parsed.Credits > 0 { // A 类结算：credits × 1M 伪 token
 			out.CompletionTokens = parsed.Credits * 1_000_000
@@ -307,8 +340,10 @@ func (viduTask) ParseQuery(resp *http.Response) (QueryResult, error) {
 	case "failed":
 		out.Status = StatusFailed
 		out.FailReason = parsed.ErrCode // 失败只有 err_code 码，无 message
+	case "cancelled", "canceled":
+		out.Status = StatusCancelled
 	default:
-		out.Status = StatusRunning // 未知状态兜底，绝不误杀
+		out.unknown(parsed.State)
 	}
 	return out, nil
 }

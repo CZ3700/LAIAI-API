@@ -708,10 +708,6 @@ func (s *Server) v1ListChannelCategories(c *gin.Context) {
 
 func (s *Server) v1ListBillingRules(c *gin.Context) {
 	ctx := c.Request.Context()
-	_ = s.EnsureForwardRulePresetsAndMigrations(ctx)
-	if s.getSetting("v1_billing_rules_class_backfill_v1") != "1" {
-		_ = s.EnsureBillingRulesClassificationBackfill(ctx)
-	}
 	rows := []pricing.BillingRule{}
 	if err := s.readOnly().WithContext(ctx).Order("sort_order DESC, id DESC").Find(&rows).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "list billing rules failed")
@@ -763,7 +759,6 @@ func (s *Server) v1RestoreDefaultBillingRule(c *gin.Context) {
 
 func (s *Server) v1ListForwardRules(c *gin.Context) {
 	ctx := c.Request.Context()
-	_ = s.EnsureForwardRulePresetsAndMigrations(ctx)
 	rows := []forward.ForwardRule{}
 	if err := s.readOnly().WithContext(ctx).Order("sort_order DESC, id DESC").Find(&rows).Error; err != nil {
 		fail(c, http.StatusInternalServerError, "list forward rules failed")
@@ -780,7 +775,6 @@ func (s *Server) v1ListForwardRules(c *gin.Context) {
 
 func (s *Server) v1AdminListModels(c *gin.Context) {
 	ctx := c.Request.Context()
-	_ = s.EnsureForwardRulePresetsAndMigrations(ctx)
 	rdb := s.readOnly().WithContext(ctx)
 	q := parseClassificationQuery(c)
 
@@ -1085,10 +1079,16 @@ func (s *Server) v1AdminUpsertModel(c *gin.Context) {
 		if strings.HasPrefix(raw, `"`) {
 			var str string
 			if json.Unmarshal(req.ForwardRuleIDsRaw, &str) == nil {
-				parsedFwds = v1compat.ParseRuleIDList(str)
+				if str != "" && json.Unmarshal([]byte(str), &parsedFwds) != nil {
+					fail(c, 400, "invalid forward rule list")
+					return
+				}
 			}
 		} else {
-			_ = json.Unmarshal(req.ForwardRuleIDsRaw, &parsedFwds)
+			if json.Unmarshal(req.ForwardRuleIDsRaw, &parsedFwds) != nil {
+				fail(c, 400, "invalid forward rule list")
+				return
+			}
 		}
 	}
 
@@ -1130,29 +1130,26 @@ func (s *Server) v1AdminUpsertModel(c *gin.Context) {
 			}
 			return *p
 		}
-		if req.InputUSDPer1M != nil || req.OutputUSDPer1M != nil || req.ImageUSD != nil || req.PerCallUSD != nil || req.BillingRuleID > 0 {
-			var existingPrice relay.ModelPrice
-			_ = tx.Where("model = ?", model).First(&existingPrice).Error
-			p := relay.ModelPrice{
-				Model:          model,
-				InputUSDPer1M:  existingPrice.InputUSDPer1M,
-				OutputUSDPer1M: existingPrice.OutputUSDPer1M,
-				ImageUSD:       existingPrice.ImageUSD,
-				PerCallUSD:     existingPrice.PerCallUSD,
-			}
-			if req.InputUSDPer1M != nil {
-				p.InputUSDPer1M = dVal(req.InputUSDPer1M)
-			}
-			if req.OutputUSDPer1M != nil {
-				p.OutputUSDPer1M = dVal(req.OutputUSDPer1M)
-			}
-			if req.ImageUSD != nil {
-				p.ImageUSD = dVal(req.ImageUSD)
-			}
-			if req.PerCallUSD != nil {
-				p.PerCallUSD = dVal(req.PerCallUSD)
-			}
-			if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "model"}}, UpdateAll: true}).Create(&p).Error; err != nil {
+		p := relay.ModelPrice{Model: model}
+		var columns []string
+		if req.InputUSDPer1M != nil {
+			p.InputUSDPer1M = dVal(req.InputUSDPer1M)
+			columns = append(columns, "input_usd_per_1m")
+		}
+		if req.OutputUSDPer1M != nil {
+			p.OutputUSDPer1M = dVal(req.OutputUSDPer1M)
+			columns = append(columns, "output_usd_per_1m")
+		}
+		if req.ImageUSD != nil {
+			p.ImageUSD = dVal(req.ImageUSD)
+			columns = append(columns, "image_usd")
+		}
+		if req.PerCallUSD != nil {
+			p.PerCallUSD = dVal(req.PerCallUSD)
+			columns = append(columns, "per_call_usd")
+		}
+		if len(columns) != 0 || req.BillingRuleID > 0 {
+			if err := upsertPriceColumns(tx, &p, columns); err != nil {
 				return err
 			}
 		}
@@ -1224,9 +1221,12 @@ func (s *Server) v1AdminUpsertModel(c *gin.Context) {
 		if req.EnableLogContent != nil {
 			logContent = b2i8(bool(*req.EnableLogContent))
 		}
-		alias := cmp.Or(strings.TrimSpace(req.ModelIDAlias), strings.TrimSpace(req.ModelAlias), existingB.ModelAlias)
+		alias := existingB.ModelAlias
+		if rawFields["model_alias"] != nil || rawFields["model_id_alias"] != nil {
+			alias = cmp.Or(strings.TrimSpace(req.ModelIDAlias), strings.TrimSpace(req.ModelAlias))
+		}
 		bRuleID := req.BillingRuleID
-		if bRuleID == 0 && req.Model == "" && req.ModelID == "" && existingB.BillingRuleID > 0 {
+		if _, sent := rawFields["billing_rule_id"]; !sent {
 			bRuleID = existingB.BillingRuleID
 		}
 		globalDisc := cmp.Or(existingB.GlobalDiscount, decimal.NewFromInt(1))
@@ -1320,7 +1320,7 @@ func (s *Server) v1AdminUpsertModel(c *gin.Context) {
 			Remark:                remarkVal,
 			GroupRatiosJSON:       groupRatiosVal,
 		}
-		if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "model"}}, UpdateAll: true}).Create(&binding).Error; err != nil {
+		if err := upsertBindingPatch(tx, &binding, rawFields, true); err != nil {
 			return err
 		}
 		return s.updateV1ModelExt(tx, model, func(ext *v1ModelExt) {
@@ -1799,7 +1799,7 @@ func (s *Server) v1AdminTranslateDoc(c *gin.Context) {
 			continue
 		}
 		plain := s.decryptConfigSecret(ch.CredentialEnc)
-		if plain == "" || plain == "placeholder-key" {
+		if !usableChannelKey(plain) {
 			continue
 		}
 		if req.Model != "" && ch.ServesModel(req.Model) {

@@ -1,0 +1,173 @@
+// Gateway-process fixture for both LAIAI revisions. It is mounted with
+// go test -overlay, never installed in either server.
+package server
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"os"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/laiai/laiai-next/core/internal/config"
+	"github.com/laiai/laiai-next/core/internal/dbopen"
+	"github.com/laiai/laiai-next/core/internal/identity"
+	"github.com/laiai/laiai-next/core/internal/invocation"
+	"github.com/laiai/laiai-next/core/internal/migrate"
+	"github.com/redis/go-redis/v9"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+func TestReplayGateway(t *testing.T) {
+	r := loadEnv(t)
+	t.Setenv("LAIAI_DSN", r.dsn)
+	t.Setenv("LAIAI_AUTH_SECRET", string(testSecret))
+	t.Setenv("LAIAI_REDIS_ADDR", r.socket)
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := dbopen.Open(r.dsn, &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sql.Close()
+	r.primary = sql
+	sql.SetMaxOpenConns(cfg.DBMaxOpenConns)
+	sql.SetMaxIdleConns(cfg.DBMaxIdleConns)
+	sql.SetConnMaxIdleTime(2 * time.Minute)
+	sql.SetConnMaxLifetime(5 * time.Minute)
+	if r.first {
+		if _, err := migrate.Up(db, os.DirFS(os.Getenv("R14_MIGRATIONS"))); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Exec(`INSERT INTO ext_settings(name,value) VALUES('email_verification_enabled','false') ON CONFLICT(name) DO UPDATE SET value=excluded.value`).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache := redis.NewClient(&redis.Options{Network: "unix", Addr: r.socket, ContextTimeoutEnabled: true})
+	defer cache.Close()
+	if cache.Ping(t.Context()).Err() != nil {
+		t.Fatal("private Redis unavailable")
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	rec := invocation.NewRecorder(db, log)
+	opts := Options{AuthSecret: testSecret, AdminToken: []byte(testAdminToken), Keyring: testKeyring(t), Recorder: rec,
+		RedisRateLimiter: cache, Log: log, AuthRateBurst: 1000, MaxInflightRequests: cfg.MaxInflightRequests,
+		ChannelMaxConcurrent: cfg.ChannelMaxConcurrent, StreamMaxDuration: cfg.StreamMaxDuration,
+		UpstreamFirstByteTimeout: cfg.UpstreamFirstByteTimeout, StreamChunkIdleTimeout: cfg.StreamChunkIdleTimeout}
+	mode, policy := replayPolicy(r, cfg, &opts)
+	engine, srv := NewWithServer(db, opts)
+	defer srv.relay.StopInvalidations()
+	// Both pinned LAIAI main packages start this worker for unlimited keys.
+	// Settlement of balances and limited keys stays on the original path.
+	const interval = 200 * time.Millisecond
+	srv.EnableUsageCoalescing(interval)
+	defer srv.CloseUsageCoalescer()
+	if err := srv.WarmCaches(t.Context()); err != nil {
+		t.Fatal("settings cache did not warm")
+	}
+	app := &gin999{engine: engine, srv: srv}
+	var key string
+	if r.first {
+		key, _ = seedUserWithCredit(t, app, "r14@example.test", "100000")
+		models := []string{"gpt-4o-mini", "text-embedding-3-small"}
+		for _, name := range []string{"A", "B", "C", "D"} {
+			w, _ := app.doAdmin(t, "POST", "/api/admin/channels", map[string]any{"name": "fixture-" + name,
+				"provider": "openai", "api_key": "synthetic-" + name, "models": models, "weight": 100, "priority": 1, "base_url": r.urls[name] + "/v1"})
+			if w.Code != 201 {
+				t.Fatalf("channel %s failed %d", name, w.Code)
+			}
+		}
+		for _, model := range models {
+			w, _ := app.doAdmin(t, "POST", "/api/admin/model-prices", map[string]any{"model": model, "input_usd_per_1m": "2", "output_usd_per_1m": "6"})
+			if w.Code != 200 {
+				t.Fatalf("test rate failed %d", w.Code)
+			}
+		}
+		if result := db.Exec("UPDATE api_keys SET route_policy=? WHERE key_hash=?", policy, identity.KeyHash(key)); result.Error != nil || result.RowsAffected != 1 {
+			t.Fatal("test-key policy failed")
+		}
+	}
+	settings := observation{"kind": "config", "mode": mode, "policy": policy, "sql_open": cfg.DBMaxOpenConns,
+		"usage_window_ms": interval.Milliseconds(), "settings_warmed": true,
+		"sql_idle": cfg.DBMaxIdleConns, "first_byte_seconds": cfg.UpstreamFirstByteTimeout.Seconds(),
+		"stream_idle_seconds": cfg.StreamChunkIdleTimeout.Seconds(), "max_inflight": cfg.MaxInflightRequests,
+		"channel_cap": cfg.ChannelMaxConcurrent, "sql_lifetime": 300, "redis": true}
+	replaySettings(cfg, settings)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	observe, attempts, finish := replayObservers(t, ctx, r, srv, cache, mode)
+	r.flushUsage = func() error { return srv.relay.FlushKeyUsage(ctx) }
+	r.run(t, engine, srv.relay.Client, key, "X-Request-Id", settings, observe, func(ids []string) {
+		r.log.record(observation{"kind": "summary", "drops": rec.Dropped(), "active": r.inflight.Load(), "settlement": replayUsage(t, db)})
+		attempts(ids)
+		for batch := range slices.Chunk(ids, 4096) {
+			rows, err := db.Raw("SELECT request_id,status,attempts,channel_id FROM logs WHERE request_id IN ?", batch).Rows()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for rows.Next() {
+				var id, status string
+				var count, channel int
+				if err := rows.Scan(&id, &status, &count, &channel); err != nil {
+					t.Fatal(err)
+				}
+				r.log.record(observation{"kind": "invocation", "request_id": id, "success": status == "success", "status": status, "attempts": count, "channel": channel})
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			if err := rows.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	cancel()
+	finish()
+	rec.Close()
+}
+
+// Every isolated arm has one synthetic key and exactly USD 100000 initial credit.
+// Use one consistent database snapshot after every node has drained. Export only
+// integer aggregates, never individual rows, identifiers, or credentials.
+func replayUsage(t *testing.T, db *gorm.DB) map[string]int64 {
+	t.Helper()
+	var keys, accounts, active, held, captures, entries, reserved, journal, overage, used, spent int64
+	err := db.Raw(`WITH k AS (
+  SELECT org_id, used_amount FROM api_keys WHERE name = 'relay-test' AND quota_limit = 0
+), a AS (
+  SELECT id, posted_balance, held_amount FROM ledger_accounts
+  WHERE type = 'user_credit' AND org_id IN (SELECT org_id FROM k)
+), h AS (
+  SELECT COUNT(*) FILTER (WHERE status = 0) AS pending,
+         COUNT(*) FILTER (WHERE status = 1 AND captured_amount > 0) AS captures,
+         COALESCE(SUM(captured_amount) FILTER (WHERE status = 1), 0) AS amount
+  FROM ledger_holds WHERE account_id IN (SELECT id FROM a)
+), j AS (
+  SELECT COUNT(*) FILTER (WHERE kind = 'capture') AS entries,
+         -COALESCE(SUM(delta) FILTER (WHERE kind = 'capture'),0) AS charged,
+         -COALESCE(SUM(delta) FILTER (WHERE kind = 'debit' AND ref_type = 'usage_overage'),0) AS extra
+  FROM ledger_journal WHERE account_id IN (SELECT id FROM a)
+)
+SELECT (SELECT COUNT(*) FROM k), (SELECT COUNT(*) FROM a), h.pending,
+       (SELECT COALESCE(SUM(held_amount),0)*100000000 FROM a)::bigint, h.captures, j.entries,
+       (h.amount*100000000)::bigint,(j.charged*100000000)::bigint,(j.extra*100000000)::bigint,
+       (SELECT COALESCE(SUM(used_amount),0)*100000000 FROM k)::bigint,
+       (SELECT (100000-COALESCE(SUM(posted_balance),0))*100000000 FROM a)::bigint
+FROM h CROSS JOIN j`).Row().Scan(&keys, &accounts, &active, &held, &captures, &entries, &reserved, &journal, &overage, &used, &spent)
+	if err != nil {
+		t.Fatal("usage reconciliation query failed", err)
+	}
+	return map[string]int64{
+		"keys": keys, "accounts": accounts, "active": active, "held": held, "captured": captures, "entries": entries,
+		"reserved_spent": reserved, "journal_spent": journal, "overage": overage, "key_spent": used, "balance_spent": spent,
+	}
+}

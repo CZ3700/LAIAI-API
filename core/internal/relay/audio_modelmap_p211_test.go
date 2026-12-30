@@ -15,7 +15,7 @@ func buildMultipart(t *testing.T, model string) ([]byte, string) {
 	w := multipart.NewWriter(&buf)
 	_ = w.WriteField("model", model)
 	fw, _ := w.CreateFormFile("file", "audio.mp3")
-	_, _ = fw.Write([]byte("FAKEAUDIOBYTES"))
+	_, _ = fw.Write(silentFrames(2))
 	_ = w.Close()
 	return buf.Bytes(), w.FormDataContentType()
 }
@@ -50,7 +50,7 @@ func TestMappedMultipartBodyRewritesModel(t *testing.T) {
 		t.Fatalf("model field = %q, want whisper-1 (mapped)", got)
 	}
 	// 文件 part 仍在且内容不变
-	if got := readFileField(t, newBody, newCT); got != "FAKEAUDIOBYTES" {
+	if got := readFileField(t, newBody, newCT); got != string(silentFrames(2)) {
 		t.Fatalf("file content = %q, want preserved", got)
 	}
 }

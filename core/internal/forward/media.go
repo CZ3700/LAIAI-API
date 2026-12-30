@@ -2,6 +2,7 @@ package forward
 
 import (
 	"cmp"
+	"encoding/json"
 	"math"
 	"strconv"
 	"strings"
@@ -35,6 +36,9 @@ func JSONTruthy(v any) bool {
 	switch x := v.(type) {
 	case bool:
 		return x
+	case json.Number:
+		n, err := x.Float64()
+		return err == nil && n != 0
 	case float64:
 		return x != 0
 	case int:

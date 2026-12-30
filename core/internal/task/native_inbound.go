@@ -1,7 +1,6 @@
 package task
 
 import (
-	"bytes"
 	"cmp"
 	"errors"
 	"io"
@@ -20,39 +19,7 @@ import (
 
 // authKeyFlexible 支持 Bearer/Token <key>、x-api-key、x-goog-api-key 及 ?key= 参数。
 func (s *Service) authKeyFlexible(c *gin.Context) (*identity.APIKey, bool) {
-	raw := relay.ExtractAPIKey(c)
-	if raw == "" {
-		taskErr(c, http.StatusUnauthorized, "missing api key")
-		return nil, false
-	}
-	key, err := s.verifyKey(c.Request.Context(), raw)
-	if err != nil {
-		taskErr(c, http.StatusUnauthorized, "invalid api key")
-		return nil, false
-	}
-	return key, true
-}
-
-func (s *Service) gateVideoCreate(c *gin.Context, key *identity.APIKey, model string) bool {
-	if ent, err := identity.LoadEntitlements(s.DB, key.OrgID); err == nil && !ent.FeatureVideo {
-		taskErr(c, http.StatusForbidden, "video generation is not enabled for this organization")
-		return false
-	}
-	if s.Gate == nil {
-		s.Log.Error("task admission gate not wired — refusing request")
-		taskErr(c, http.StatusInternalServerError, "server misconfigured")
-		return false
-	}
-	if code, msg, allowed := s.Gate.GateKey(key, c.ClientIP(), model); !allowed {
-		taskErr(c, code, msg)
-		return false
-	}
-	if allowed, _ := s.Gate.AllowModelRate(key.OrgID, model); !allowed {
-		c.Header("Retry-After", "60")
-		taskErr(c, http.StatusTooManyRequests, "model rate limit exceeded, slow down")
-		return false
-	}
-	return true
+	return s.authKey(c)
 }
 
 // AuthKeyFlexible 对外暴露多 header API Key 鉴权（Bearer / Token / x-api-key）。
@@ -61,6 +28,23 @@ func (s *Service) AuthKeyFlexible(c *gin.Context) (*identity.APIKey, bool) {
 }
 
 func (s *Service) writeSubmitError(c *gin.Context, err error) {
+	if limited, ok := errors.AsType[*taskThrottle](err); ok {
+		c.Header("Retry-After", strconv.Itoa(limited.seconds()))
+		taskErr(c, http.StatusTooManyRequests, limited.Error())
+		return
+	}
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		taskErr(c, 413, "video input too large")
+		return
+	}
+	if field, ok := errors.AsType[unsupportedField](err); ok {
+		taskErr(c, 422, field.Error())
+		return
+	}
+	if errors.Is(err, errUnsupportedAction) {
+		taskErr(c, 422, errUnsupportedAction.Error())
+		return
+	}
 	if assetErr, ok := errors.AsType[*AssetConvertError](err); ok {
 		taskErr(c, http.StatusBadRequest, clipReason(assetErr.Message, 300))
 		return
@@ -70,6 +54,22 @@ func (s *Service) writeSubmitError(c *gin.Context, err error) {
 		return
 	}
 	switch {
+	case errors.Is(err, errPinnedCredential):
+		c.Header("Retry-After", "5")
+		taskErr(c, 503, errPinnedCredential.Error())
+	case errors.Is(err, errParentPending):
+		taskErr(c, 409, errParentPending.Error())
+	case errors.Is(err, errUnavailable), errors.Is(err, errStaleRun):
+		denyUnavailable(c)
+	case errors.Is(err, errCreateWindow):
+		c.Header("Retry-After", "60")
+		taskErr(c, http.StatusTooManyRequests, errCreateWindow.Error())
+	case errors.Is(err, errIdempotencyDisabled):
+		taskErr(c, 422, errIdempotencyDisabled.Error())
+	case errors.Is(err, errIdempotencyConflict), errors.Is(err, errRemoteConflict):
+		taskErr(c, 409, err.Error())
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		taskErr(c, 404, "task not found")
 	case errors.Is(err, relay.ErrModelNotPriced) || errors.Is(err, relay.ErrNoChannel):
 		taskErr(c, http.StatusBadRequest, "model not available")
 	case errors.Is(err, ErrConcurrencyLimit):
@@ -80,45 +80,80 @@ func (s *Service) writeSubmitError(c *gin.Context, err error) {
 	case errors.Is(err, ledger.ErrInsufficientBalance):
 		taskErr(c, http.StatusPaymentRequired, "insufficient balance")
 	default:
-		s.Log.Error("native task submit failed", "err", summarizeSubmitErr(err))
+		s.Log.Error("native task submit failed")
 		taskErr(c, http.StatusBadGateway, "task submit failed")
 	}
 }
 
+// Read the entire bounded body so trailing JSON, duplicate top-level keys
+// and a valid prefix followed by an oversized tail cannot pass admission.
 func readJSONBodyMap(c *gin.Context) (map[string]any, error) {
-	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, relay.MaxRequestBodySize))
+	// Keep extension numbers in their original decimal form across every
+	// JSON ingress. Only typed consumers may convert a pricing control.
+	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, relay.MaxRequestBodySize+1))
 	if err != nil {
 		return nil, err
 	}
-	c.Request.Body = io.NopCloser(bytes.NewReader(raw))
-	var m map[string]any
-	if err := c.ShouldBindJSON(&m); err != nil {
-		return nil, err
+	if len(raw) > relay.MaxRequestBodySize {
+		return nil, &http.MaxBytesError{Limit: relay.MaxRequestBodySize}
 	}
-	if m == nil {
-		m = map[string]any{}
+	return decodeTaskMap(raw, true)
+}
+
+func nativeBodyError(c *gin.Context, err error) {
+	if _, large := errors.AsType[*http.MaxBytesError](err); large {
+		taskErr(c, 413, "request body too large")
+		return
 	}
-	return m, nil
+	taskErr(c, 400, "invalid JSON request body")
 }
 
 func taskToOfficialView(t *Task) forward.OfficialTaskView {
 	meta := parseTaskRequestMeta(t.RequestMetaJSON)
+	var results []forward.OfficialVideoResult
+	for _, a := range t.Artifacts {
+		switch a.Kind {
+		case "video":
+			results = append(results, forward.OfficialVideoResult{URL: a.URL, DurationMS: a.DurationMS, DurationSource: a.DurationSource})
+		case "cover", "last_frame":
+			index := max(a.PrimaryOrdinal-1, 0)
+			if index >= len(results) {
+				continue
+			}
+			if a.Kind == "cover" {
+				results[index].CoverURL = a.URL
+			} else {
+				results[index].LastFrameURL = a.URL
+			}
+		}
+	}
+	if t.hideArtifacts {
+		meta.LastFrameURL = ""
+		if len(results) > 0 {
+			results = results[:1]
+			results[0].URL = t.ResultURL
+			results[0].CoverURL = ""
+			results[0].LastFrameURL = ""
+		}
+	}
 	return forward.OfficialTaskView{
-		TaskID:           t.TaskID,
-		Model:            t.Model,
-		Status:           t.Status,
-		Progress:         t.Progress,
-		ResultURL:        t.ResultURL,
-		LastFrameURL:     meta.LastFrameURL,
-		CompletionTokens: t.ActualTokens,
-		CostUSD:          t.CostUSD,
-		BillingDetail:    t.BillingDetail,
-		ForwardRuleEID:   t.ForwardRuleEID,
-		BillingRulePID:   t.BillingRulePID,
-		FailReason:       t.FailReason,
-		SubmittedAt:      t.SubmittedAt,
-		StartedAt:        t.StartedAt,
-		FinishedAt:       t.FinishedAt,
+		Phase: t.Phase, ReasonCode: t.ReasonCode, NextPollMS: t.NextPollMS,
+		Versioned: t.WorkflowVersion == 2, DurationMS: durationMS(meta.Duration), DurationSource: meta.DurationSource, Results: results,
+		TaskID:                t.TaskID,
+		Model:                 t.Model,
+		Status:                t.Status,
+		Progress:              t.Progress,
+		ResultURL:             t.publicResultURL(meta),
+		LastFrameURL:          meta.LastFrameURL,
+		CompletionTokens:      t.ActualTokens,
+		CostUSD:               t.CostUSD,
+		BillingDetail:         t.BillingDetail,
+		ForwardRuleEID:        t.ForwardRuleEID,
+		BillingRulePID:        t.BillingRulePID,
+		FailReason:            t.FailReason,
+		SubmittedAt:           t.SubmittedAt,
+		StartedAt:             t.StartedAt,
+		FinishedAt:            t.FinishedAt,
 		Resolution:            meta.Resolution,
 		Ratio:                 meta.Ratio,
 		Duration:              int64(meta.Duration),
@@ -195,7 +230,7 @@ func contentFromAnyMap(all map[string]any) []any {
 
 // HandleArkNativeList 处理 GET /api/v3/contents/generations/tasks（租户隔离分页列表）。
 func (s *Service) HandleArkNativeList(c *gin.Context) {
-	key, ok := s.authKeyFresh(c)
+	key, ok := s.authKey(c)
 	if !ok {
 		return
 	}
@@ -208,25 +243,25 @@ func (s *Service) HandleArkNativeList(c *gin.Context) {
 	pageNum = max(1, pageNum)
 	pageSize = min(100, max(1, pageSize))
 
-	q := s.DB.WithContext(c.Request.Context()).Model(&Task{}).Where("org_id = ?", key.OrgID)
-	if status := strings.TrimSpace(c.Query("filter.status")); status != "" {
-		q = q.Where("status = ?", status)
-	}
-	if model := strings.TrimSpace(c.Query("filter.model")); model != "" {
-		q = q.Where("model = ?", model)
-	}
-	var total int64
-	_ = q.Count(&total).Error
-	rows := []Task{}
-	if err := q.Order("id DESC").Offset((pageNum - 1) * pageSize).Limit(pageSize).Find(&rows).Error; err != nil {
-		taskErr(c, http.StatusInternalServerError, "task list failed")
+	page, ok := s.listForKey(c, key, taskListFilter{
+		providers: []string{"volcengine", "ark", "modelark", "atp_video"},
+		offset:    (pageNum - 1) * pageSize, limit: pageSize,
+		status: strings.TrimSpace(c.Query("filter.status")),
+		model:  strings.TrimSpace(c.Query("filter.model")),
+	})
+	if !ok {
 		return
 	}
+	rows := page.rows
 	items := make([]map[string]any, 0, len(rows))
 	for i := range rows {
 		items = append(items, forward.WrapVolcengineQuery(taskToOfficialView(&rows[i])))
 	}
-	c.JSON(http.StatusOK, gin.H{"items": items, "total": total})
+	resp := gin.H{"items": items, "total": page.total}
+	if len(rows) == pageSize {
+		resp["next_cursor"] = strconv.FormatUint(rows[len(rows)-1].ID, 10)
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // ── Vidu 官方 /ent/v2/* ──────────────────
@@ -239,7 +274,7 @@ func (s *Service) HandleViduNativeCreate(c *gin.Context) {
 	}
 	all, err := readJSONBodyMap(c)
 	if err != nil {
-		taskErr(c, http.StatusBadRequest, "invalid JSON request body")
+		nativeBodyError(c, err)
 		return
 	}
 	model, _ := all["model"].(string)
@@ -253,15 +288,11 @@ func (s *Service) HandleViduNativeCreate(c *gin.Context) {
 	}
 	rawCopy := maps.Clone(all)
 	delete(all, "model")
-	t, err := s.Submit(c.Request.Context(), SubmitInput{
-		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, GroupName: key.GroupName,
-		Model:       model,
-		Content:     contentFromAnyMap(all),
-		Params:      all,
-		RawBody:     rawCopy,
-		RequestPath:    c.Request.URL.Path,
-		InboundPath:    c.Request.URL.Path,
-		RequestBaseURL: InferPublicBaseURL(c.Request, s.DB),
+	t, err := s.submitHTTP(c, key, SubmitInput{
+		Model:   model,
+		Content: contentFromAnyMap(all),
+		Params:  all,
+		RawBody: rawCopy,
 	})
 	if err != nil {
 		s.writeSubmitError(c, err)
@@ -269,12 +300,12 @@ func (s *Service) HandleViduNativeCreate(c *gin.Context) {
 	}
 	view := taskToOfficialView(t)
 	view.ViduType = forward.InferViduType(c.Request.URL.Path)
-	c.JSON(http.StatusOK, forward.WrapViduCreate(view, rawCopy))
+	writeVendorReceipt(c, t, forward.WrapViduCreate(view, rawCopy))
 }
 
 // HandleViduNativeGet 处理 GET /ent/v2/tasks/:id/creations。
 func (s *Service) HandleViduNativeGet(c *gin.Context) {
-	key, ok := s.authKeyFresh(c)
+	key, ok := s.authKey(c)
 	if !ok {
 		return
 	}
@@ -282,13 +313,9 @@ func (s *Service) HandleViduNativeGet(c *gin.Context) {
 		taskErr(c, http.StatusForbidden, "this api key is not allowed from your ip address")
 		return
 	}
-	t, err := s.Get(key.OrgID, c.Param("id"))
+	t, err := s.getForKey(c.Request.Context(), key, c.Param("id"), true)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			taskErr(c, http.StatusNotFound, "task not found")
-			return
-		}
-		taskErr(c, http.StatusInternalServerError, "task query failed")
+		taskLookupError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, forward.WrapViduQuery(taskToOfficialView(t)))
@@ -304,7 +331,7 @@ func (s *Service) HandleMiniMaxV2NativeCreate(c *gin.Context) {
 	}
 	all, err := readJSONBodyMap(c)
 	if err != nil {
-		taskErr(c, http.StatusBadRequest, "invalid JSON request body")
+		nativeBodyError(c, err)
 		return
 	}
 	model, _ := all["model"].(string)
@@ -318,26 +345,22 @@ func (s *Service) HandleMiniMaxV2NativeCreate(c *gin.Context) {
 	}
 	rawCopy := maps.Clone(all)
 	delete(all, "model")
-	t, err := s.Submit(c.Request.Context(), SubmitInput{
-		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, GroupName: key.GroupName,
-		Model:       model,
-		Content:     contentFromAnyMap(all),
-		Params:      all,
-		RawBody:     rawCopy,
-		RequestPath:    c.Request.URL.Path,
-		InboundPath:    c.Request.URL.Path,
-		RequestBaseURL: InferPublicBaseURL(c.Request, s.DB),
+	t, err := s.submitHTTP(c, key, SubmitInput{
+		Model:   model,
+		Content: contentFromAnyMap(all),
+		Params:  all,
+		RawBody: rawCopy,
 	})
 	if err != nil {
 		s.writeSubmitError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, forward.WrapMiniMaxV2Create(taskToOfficialView(t)))
+	writeVendorReceipt(c, t, forward.WrapMiniMaxV2Create(taskToOfficialView(t)))
 }
 
 // HandleMiniMaxV2NativeGet 处理 GET /v2/query/video_generation/:id 与 ?task_id=...。
 func (s *Service) HandleMiniMaxV2NativeGet(c *gin.Context) {
-	key, ok := s.authKeyFresh(c)
+	key, ok := s.authKey(c)
 	if !ok {
 		return
 	}
@@ -346,13 +369,9 @@ func (s *Service) HandleMiniMaxV2NativeGet(c *gin.Context) {
 		return
 	}
 	id := cmp.Or(strings.TrimSpace(c.Param("id")), strings.TrimSpace(c.Query("task_id")))
-	t, err := s.Get(key.OrgID, id)
+	t, err := s.getForKey(c.Request.Context(), key, id, true)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			taskErr(c, http.StatusNotFound, "task not found")
-			return
-		}
-		taskErr(c, http.StatusInternalServerError, "task query failed")
+		taskLookupError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, forward.WrapMiniMaxV2Query(taskToOfficialView(t)))
@@ -368,7 +387,7 @@ func (s *Service) HandleKlingV3NativeCreate(c *gin.Context) {
 	}
 	all, err := readJSONBodyMap(c)
 	if err != nil {
-		taskErr(c, http.StatusBadRequest, "invalid JSON request body")
+		nativeBodyError(c, err)
 		return
 	}
 	model := cmp.Or(strings.TrimSpace(c.Param("model_id")), firstStrFromMap(all, "model"))
@@ -381,26 +400,22 @@ func (s *Service) HandleKlingV3NativeCreate(c *gin.Context) {
 	}
 	rawCopy := maps.Clone(all)
 	delete(all, "model")
-	t, err := s.Submit(c.Request.Context(), SubmitInput{
-		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, GroupName: key.GroupName,
-		Model:       model,
-		Content:     contentFromAnyMap(all),
-		Params:      all,
-		RawBody:     rawCopy,
-		RequestPath:    c.Request.URL.Path,
-		InboundPath:    c.Request.URL.Path,
-		RequestBaseURL: InferPublicBaseURL(c.Request, s.DB),
+	t, err := s.submitHTTP(c, key, SubmitInput{
+		Model:   model,
+		Content: contentFromAnyMap(all),
+		Params:  all,
+		RawBody: rawCopy,
 	})
 	if err != nil {
 		s.writeSubmitError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, forward.WrapKlingV3Create(taskToOfficialView(t)))
+	writeVendorReceipt(c, t, forward.WrapKlingV3Create(taskToOfficialView(t)))
 }
 
 // HandleKlingV3NativeList 处理 GET /tasks?task_ids=id1,id2。
 func (s *Service) HandleKlingV3NativeList(c *gin.Context) {
-	key, ok := s.authKeyFresh(c)
+	key, ok := s.authKey(c)
 	if !ok {
 		return
 	}
@@ -423,13 +438,15 @@ func (s *Service) HandleKlingV3NativeList(c *gin.Context) {
 		taskErr(c, http.StatusBadRequest, "task_ids query parameter is required")
 		return
 	}
-	rows := []Task{}
-	if err := s.DB.WithContext(c.Request.Context()).
-		Where("org_id = ? AND task_id IN ?", key.OrgID, ids).
-		Find(&rows).Error; err != nil {
-		taskErr(c, http.StatusInternalServerError, "task query failed")
+	if len(ids) > 100 {
+		taskErr(c, 400, "at most 100 task ids are allowed")
 		return
 	}
+	page, ok := s.listForKey(c, key, taskListFilter{providers: []string{"kling", "kling_video"}, ids: ids})
+	if !ok {
+		return
+	}
+	rows := page.rows
 	if len(rows) == 0 {
 		taskErr(c, http.StatusNotFound, "task not found")
 		return
@@ -451,7 +468,7 @@ func (s *Service) HandleDashScopeNativeCreate(c *gin.Context) {
 	}
 	all, err := readJSONBodyMap(c)
 	if err != nil {
-		taskErr(c, http.StatusBadRequest, "invalid JSON request body")
+		nativeBodyError(c, err)
 		return
 	}
 	model := firstStrFromMap(all, "model")
@@ -463,33 +480,23 @@ func (s *Service) HandleDashScopeNativeCreate(c *gin.Context) {
 		return
 	}
 	rawCopy := maps.Clone(all)
-	params := maps.Clone(all)
-	if dsParams, ok := all["parameters"].(map[string]any); ok {
-		for k, v := range dsParams {
-			params[k] = v
-		}
-	}
-	delete(params, "model")
-	t, err := s.Submit(c.Request.Context(), SubmitInput{
-		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, GroupName: key.GroupName,
-		Model:       model,
-		Content:     contentFromAnyMap(all),
-		Params:      params,
-		RawBody:     rawCopy,
-		RequestPath:    c.Request.URL.Path,
-		InboundPath:    c.Request.URL.Path,
-		RequestBaseURL: InferPublicBaseURL(c.Request, s.DB),
+	params := dashScopeLegacyParams(all)
+	t, err := s.submitHTTP(c, key, SubmitInput{
+		Model:   model,
+		Content: contentFromAnyMap(all),
+		Params:  params,
+		RawBody: rawCopy,
 	})
 	if err != nil {
 		s.writeSubmitError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, forward.WrapDashScopeCreate(taskToOfficialView(t)))
+	writeVendorReceipt(c, t, forward.WrapDashScopeCreate(taskToOfficialView(t)))
 }
 
 // HandleDashScopeNativeGet 处理 GET /api/v1/tasks/:id（按任务所属原始入站路径自动回包 DashScope / OpenAI）。
 func (s *Service) HandleDashScopeNativeGet(c *gin.Context) {
-	key, ok := s.authKeyFresh(c)
+	key, ok := s.authKey(c)
 	if !ok {
 		return
 	}
@@ -497,54 +504,72 @@ func (s *Service) HandleDashScopeNativeGet(c *gin.Context) {
 		taskErr(c, http.StatusForbidden, "this api key is not allowed from your ip address")
 		return
 	}
-	t, err := s.Get(key.OrgID, c.Param("id"))
+	t, err := s.getForKey(c.Request.Context(), key, c.Param("id"), true)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			taskErr(c, http.StatusNotFound, "task not found")
-			return
-		}
-		taskErr(c, http.StatusInternalServerError, "task query failed")
+		taskLookupError(c, err)
 		return
 	}
 	meta := parseTaskRequestMeta(t.RequestMetaJSON)
-	if strings.HasPrefix(meta.InboundPath, "/api/v1/tools/") ||
-		strings.HasPrefix(strings.ToLower(t.Model), "vve-") ||
-		strings.HasPrefix(strings.ToLower(t.Model), "vvs-") {
-		mkStatus := "running"
-		switch t.Status {
-		case StatusQueued:
-			mkStatus = "pending"
-		case StatusSucceeded:
-			mkStatus = "success"
-		case StatusFailed:
-			mkStatus = "failed"
-		case StatusCancelled:
-			mkStatus = "cancelled"
-		}
-		resp := gin.H{
-			"task_id": t.TaskID,
-			"status":  mkStatus,
-		}
-		if mkStatus == "success" && t.ResultURL != "" {
-			resultObj := gin.H{"video_url": t.ResultURL}
-			if meta.Duration > 0 {
-				resultObj["duration"] = meta.Duration
-			}
-			if meta.Resolution != "" {
-				resultObj["resolution"] = meta.Resolution
-			}
-			if meta.FPS > 0 {
-				resultObj["fps"] = meta.FPS
-			}
-			resp["result"] = resultObj
-		}
-		if (mkStatus == "failed" || mkStatus == "cancelled") && t.FailReason != "" {
-			resp["error"] = t.FailReason
-		}
-		c.JSON(http.StatusOK, resp)
+	if t.dashScopeImage() {
+		c.JSON(http.StatusOK, dashScopeImageQuery(t))
 		return
 	}
-	c.JSON(http.StatusOK, forward.WrapDashScopeQuery(taskToOfficialView(t)))
+	if t.Provider == "volcengine_media_enhance" || strings.HasPrefix(meta.InboundPath, "/api/v1/tools/") ||
+		strings.HasPrefix(strings.ToLower(t.Model), "vve-") ||
+		strings.HasPrefix(strings.ToLower(t.Model), "vvs-") {
+		c.JSON(http.StatusOK, mediaKitResponse(t, meta))
+		return
+	}
+	view := taskToOfficialView(t)
+	if meta.DashScopeNative || relay.VendorFamily(c.Request.Context()) == "alibaba" {
+		// v1 persisted the vendor URL itself. The existing authenticated
+		// content handler can stream it without disclosing its signature.
+		if !view.Versioned && view.ResultURL != "" {
+			view.ResultURL = "/v1/videos/" + t.TaskID + "/content"
+		}
+		if view.FailReason != "" {
+			view.FailReason = "DashScope task failed"
+		}
+	}
+	c.JSON(http.StatusOK, forward.WrapDashScopeQuery(view))
+}
+
+func mediaKitResponse(t *Task, meta *taskRequestMeta) map[string]any {
+	view := taskToOfficialView(t)
+	mkStatus := "running"
+	switch t.Status {
+	case StatusQueued:
+		mkStatus = "pending"
+	case StatusSucceeded:
+		mkStatus = "success"
+	case StatusFailed:
+		mkStatus = "failed"
+	case StatusCancelled:
+		mkStatus = "cancelled"
+	}
+	resp := gin.H{
+		"task_id": t.TaskID,
+		"status":  mkStatus,
+	}
+	if mkStatus == "success" && view.ResultURL != "" {
+		resultObj := gin.H{"video_url": view.ResultURL}
+		if t.WorkflowVersion == 2 {
+			view.WriteDuration(resultObj)
+		} else if meta.Duration > 0 {
+			resultObj["duration"] = meta.Duration
+		}
+		if meta.Resolution != "" {
+			resultObj["resolution"] = meta.Resolution
+		}
+		if meta.FPS > 0 {
+			resultObj["fps"] = meta.FPS
+		}
+		resp["result"] = resultObj
+	}
+	if (mkStatus == "failed" || mkStatus == "cancelled") && t.FailReason != "" {
+		resp["error"] = t.FailReason
+	}
+	return view.WithState(resp)
 }
 
 // HandleMediaKitNativeCreate 处理 POST /api/v1/tools/enhance-video*（火山 MediaKit 画质增强）。
@@ -555,7 +580,7 @@ func (s *Service) HandleMediaKitNativeCreate(c *gin.Context) {
 	}
 	all, err := readJSONBodyMap(c)
 	if err != nil {
-		taskErr(c, http.StatusBadRequest, "invalid JSON request body")
+		nativeBodyError(c, err)
 		return
 	}
 	model := cmp.Or(firstStrFromMap(all, "model"), "vve-sd")
@@ -564,21 +589,17 @@ func (s *Service) HandleMediaKitNativeCreate(c *gin.Context) {
 	}
 	rawCopy := maps.Clone(all)
 	delete(all, "model")
-	t, err := s.Submit(c.Request.Context(), SubmitInput{
-		OrgID: key.OrgID, UserID: key.UserID, APIKeyID: key.ID, GroupName: key.GroupName,
-		Model:       model,
-		Content:     contentFromAnyMap(all),
-		Params:      all,
-		RawBody:     rawCopy,
-		RequestPath:    c.Request.URL.Path,
-		InboundPath:    c.Request.URL.Path,
-		RequestBaseURL: InferPublicBaseURL(c.Request, s.DB),
+	t, err := s.submitHTTP(c, key, SubmitInput{
+		Model:   model,
+		Content: contentFromAnyMap(all),
+		Params:  all,
+		RawBody: rawCopy,
 	})
 	if err != nil {
 		s.writeSubmitError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"task_id": t.TaskID, "status": "pending"})
+	c.JSON(http.StatusOK, mediaKitResponse(t, parseTaskRequestMeta(t.RequestMetaJSON)))
 }
 
 func firstStrFromMap(m map[string]any, key string) string {
