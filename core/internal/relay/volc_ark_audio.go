@@ -617,9 +617,19 @@ func buildVolcAudio10Body(rawMap map[string]any, upModel string, orig []byte) ([
 			}
 			config["sample_rate"] = sr
 		}
-		for _, key := range []string{"speech_rate", "loudness_rate", "pitch_rate"} {
-			if config[key] == nil {
-				config[key] = 0
+		// The studio sends signed adjustments at the top level for both
+		// Seed-Audio versions. Preserve explicit native audio_config values.
+		for _, field := range []struct {
+			key      string
+			min, max int
+		}{
+			{"speech_rate", -50, 100},
+			{"loudness_rate", -50, 100},
+			{"pitch_rate", -12, 12},
+		} {
+			if config[field.key] == nil {
+				value, _ := numFromAnyOk(rawMap[field.key])
+				config[field.key] = clampIntRange(value, field.min, field.max)
 			}
 		}
 	}

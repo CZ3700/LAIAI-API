@@ -414,6 +414,12 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	if bRule != nil {
 		timeMult = pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
 		inv.BillingRulePID = bRule.PID
+		// Recognition receives a file, so a nonzero TTS rate would always
+		// see zero input characters. Reject before a hold or upstream call.
+		if bRule.BillingRule == "characters" && bRule.FixedRate.IsPositive() {
+			relayErr(c, http.StatusBadRequest, "pricing unavailable: transcription cannot use a speech character rate")
+			return
+		}
 		cost, _ = computeAudioRuleCost(binding, bRule, 0, groupRatio, timeMult)
 	} else {
 		var perr error

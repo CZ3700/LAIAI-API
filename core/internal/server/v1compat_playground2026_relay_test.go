@@ -3,6 +3,7 @@
 package server
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,6 +20,55 @@ import (
 	"github.com/laiai/laiai-next/core/internal/server/v1compat"
 )
 
+// Require the native request shape and signed controls of both presets.
+// Two results keep the response a manifest, just as the studio receives it.
+func studioSeedAudioUpstream() *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model   string `json:"model"`
+			Prompt  string `json:"text_prompt"`
+			Content []struct {
+				Text  string `json:"text"`
+				Audio struct {
+					URL string `json:"url"`
+				} `json:"audio_url"`
+			} `json:"content"`
+			AudioConfig struct {
+				Speed  int `json:"speech_rate"`
+				Volume int `json:"loudness_rate"`
+				Pitch  int `json:"pitch_rate"`
+			} `json:"audio_config"`
+		}
+		if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&body) != nil {
+			http.Error(w, "invalid audio request", http.StatusBadRequest)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v3/tts/create":
+			if body.Model != "seed-audio-1.0" || body.Prompt != "Sea" {
+				http.Error(w, "missing 1.0 audio prompt", http.StatusBadRequest)
+				return
+			}
+		case "/api/v3/contents/generations":
+			if body.Model != "doubao-seed-audio-1-5-261128" || len(body.Content) != 2 ||
+				body.Content[0].Audio.URL != "https://cdn.example.com/reference.mp3" || body.Content[1].Text != "Sea" {
+				http.Error(w, "missing 1.5 audio prompt or reference", http.StatusBadRequest)
+				return
+			}
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		c := body.AudioConfig
+		if c.Speed != -20 || c.Volume != 12 || c.Pitch != 3 {
+			http.Error(w, "missing audio adjustments", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"fixture","content":{"audios":[{"url":"https://cdn.example.com/first.mp3"},{"url":"https://cdn.example.com/second.mp3"}]}}`)
+	}))
+}
+
 // Exercise the actual preset rules used by the model catalog, not just the
 // fallback OpenAI adapter. The gateway must accept studio sessions and the
 // normalized task query must work for a native media-kit submission.
@@ -27,7 +77,9 @@ func TestPlayground2026SchemeRelayPG(t *testing.T) {
 	var mu sync.Mutex
 	up := startDocsSmokeUpstream(t, &paths, &mu)
 	defer up.Close()
-	rig := newMediaRig(t, up.URL, 5)
+	seed := studioSeedAudioUpstream()
+	defer seed.Close()
+	rig := newMediaRig(t, up.URL, 20)
 	if err := v1compat.EnsurePresetRules(t.Context(), rig.db); err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +90,16 @@ func TestPlayground2026SchemeRelayPG(t *testing.T) {
 		{"mediakit-img-enh", "openai", "78243", "13366"},
 		{"mediakit-img-bg", "openai", "78244", "12070"},
 		{"tts-1", "openai", "78511", "12887"},
+		{"gpt-image-1", "openai", "79321", "18257"},
+		{"gpt-image-compatible", "openai", "79321", "19823"},
+		{"whisper-1", "openai", "79321", "12887"},
+		{"whisper-misconfigured", "openai", "78511", "12887"},
+		{"qwen-audio-gen", "openai", "78511", "12887"},
+		{"seed-audio-1.0", "openai", "77403", "15884"},
+		{"doubao-seed-audio-1-5-261128", "openai", "77404", "15885"},
 		{"vve-sd", "volcengine_media_enhance", "78242", "17799"},
+		{"vve-ft", "volcengine_media_enhance", "78242", "17799"},
+		{"vve-gt", "volcengine_media_enhance", "78242", "17799"},
 	} {
 		var bill pricing.BillingRule
 		if err := rig.db.Where("pid = ?", tc.billing).First(&bill).Error; err != nil {
@@ -49,14 +110,18 @@ func TestPlayground2026SchemeRelayPG(t *testing.T) {
 			t.Fatal(err)
 		}
 		row := pricing.ModelRuleBinding{
-			Model: tc.model, Mid: "studio-" + tc.model, DisplayName: tc.model, UID: uint64(91000 + i),
+			Model: tc.model, Mid: fmt.Sprintf("studio-%d", i), DisplayName: tc.model, UID: uint64(91000 + i),
 			BillingRuleID: bill.ID, ForwardRuleIDs: fmt.Sprintf("[%d]", rule.ID), IsListed: 1, IsActive: 1,
 		}
 		if err := rig.db.Save(&row).Error; err != nil {
 			t.Fatal(err)
 		}
+		endpoint := up.URL
+		if strings.Contains(tc.model, "seed-audio") {
+			endpoint = seed.URL
+		}
 		w, _ := rig.app.do(t, http.MethodPost, "/api/v1/channels", admin, map[string]any{
-			"name": "studio-" + tc.model, "provider_type": tc.provider, "base_url": up.URL,
+			"name": "studio-" + tc.model, "provider_type": tc.provider, "base_url": endpoint,
 			"api_key": "test-only", "models": []string{tc.model}, "status": 1,
 		})
 		if w.Code != http.StatusCreated {
@@ -74,7 +139,8 @@ func TestPlayground2026SchemeRelayPG(t *testing.T) {
 		{"enhance", "/api/v1/tools-sync/enhance-image", map[string]any{"model": "mediakit-img-enh", "image": "https://example.com/input.png"}},
 		{"remove", "/api/v1/tools-sync/remove-image-background", map[string]any{"model": "mediakit-img-bg", "image": "https://example.com/input.png"}},
 		{"speech", "/v1/audio/speech", map[string]any{"model": "tts-1", "input": "Hello", "voice": "alloy", "response_format": "mp3"}},
-		{"video", "/api/v1/tools/enhance-video", map[string]any{"model": "vve-sd", "video_url": "https://example.com/raw.mp4", "resolution": "1080p", "mode": "standard", "scene": "aigc", "fps": 60}},
+		{"audio", "/v1/audio/generations", map[string]any{"model": "qwen-audio-gen", "input": "Sea", "voice": "alloy", "response_format": "mp3"}},
+		{"generate", "/v1/images/generations", map[string]any{"model": "gpt-image-1", "prompt": "Reef", "n": 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w, out := gate.do(t, http.MethodPost, pg2026RelayPrefix+tc.path, rig.token, tc.body)
@@ -82,24 +148,84 @@ func TestPlayground2026SchemeRelayPG(t *testing.T) {
 				t.Fatalf("submit %s = %d %v", tc.name, w.Code, out["error"])
 			}
 			switch tc.name {
-			case "speech":
+			case "speech", "audio":
 				if !strings.HasPrefix(w.Header().Get("Content-Type"), "audio/") || w.Body.Len() == 0 {
-					t.Fatal("missing speech content")
-				}
-			case "video":
-				id, _ := out["task_id"].(string)
-				if id == "" {
-					t.Fatal("missing task id")
-				}
-				rig.app.srv.taskService.PollOnce(t.Context())
-				w, task := gate.do(t, http.MethodGet, pg2026RelayPrefix+"/v1/tasks/"+id, rig.token, nil)
-				if w.Code != http.StatusOK || task["status"] != "succeeded" || !strings.Contains(w.Body.String(), "mediakit.mp4") {
-					t.Fatalf("studio query = %d status=%v", w.Code, task["status"])
+					t.Fatal("missing audio content")
 				}
 			default:
 				if !strings.Contains(w.Body.String(), "img-0.png") {
 					t.Fatal("missing image result")
 				}
+			}
+		})
+	}
+	for _, model := range []string{"seed-audio-1.0", "doubao-seed-audio-1-5-261128"} {
+		t.Run(model, func(t *testing.T) {
+			payload := map[string]any{
+				"model": model, "input": "Sea", "response_format": "mp3",
+				"speech_rate": -20, "loudness_rate": 12, "pitch_rate": 3,
+			}
+			if model != "seed-audio-1.0" {
+				payload["references"] = []map[string]string{{"audio_url": "https://cdn.example.com/reference.mp3"}}
+			}
+			data, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w, _ := mediaReq(gate, http.MethodPost, pg2026RelayPrefix+"/v1/audio/generations", rig.token, string(data), map[string]string{"Accept": "audio/*"})
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "second.mp3") {
+				t.Fatalf("expected audio manifest, status=%d", w.Code)
+			}
+		})
+	}
+	for _, model := range []string{"gpt-image-1", "gpt-image-compatible"} {
+		t.Run("edit/"+model, func(t *testing.T) {
+			w, _ := postMultipart(t, gate, pg2026RelayPrefix+"/v1/images/edits", rig.token,
+				"image", "reef.png", "image/png", fixtureImageBytes(t), map[string]string{"model": model, "prompt": "Reef"})
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "/edited.png") {
+				t.Fatalf("missing edited image, status=%d", w.Code)
+			}
+		})
+	}
+	t.Run("transcription", func(t *testing.T) {
+		w, out := postMultipart(t, gate, pg2026RelayPrefix+"/v1/audio/transcriptions", rig.token,
+			"file", "clip.mp3", "audio/mpeg", fixtureMP3(), map[string]string{"model": "whisper-1"})
+		if w.Code != http.StatusOK || out["text"] != "smoke transcription ok" {
+			t.Fatalf("missing transcription, status=%d", w.Code)
+		}
+	})
+	t.Run("no transcription against a character rate", func(t *testing.T) {
+		mu.Lock()
+		before := len(paths)
+		mu.Unlock()
+		w, _ := postMultipart(t, gate, pg2026RelayPrefix+"/v1/audio/transcriptions", rig.token,
+			"file", "clip.mp3", "audio/mpeg", fixtureMP3(), map[string]string{"model": "whisper-misconfigured"})
+		mu.Lock()
+		defer mu.Unlock()
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "pricing unavailable") || len(paths) != before {
+			t.Fatalf("expected rejection before upstream, status=%d upstream calls=%d", w.Code, len(paths)-before)
+		}
+	})
+	// All three paths can return a task ID even if the submit fails later.
+	// Check the result specific to each mode through the shared task API.
+	for _, tc := range []struct{ mode, model, path, result string }{
+		{"standard", "vve-sd", "/api/v1/tools/enhance-video", "/mediakit.mp4"},
+		{"fast", "vve-ft", "/api/v1/tools/enhance-video-fast", "/fast-mediakit.mp4"},
+		{"generative", "vve-gt", "/api/v1/tools/enhance-video-generative", "/generative-mediakit.mp4"},
+	} {
+		t.Run("video/"+tc.mode, func(t *testing.T) {
+			w, out := gate.do(t, http.MethodPost, pg2026RelayPrefix+tc.path, rig.token, map[string]any{
+				"model": tc.model, "video_url": "https://example.com/raw.mp4", "resolution": "1080p",
+				"mode": tc.mode, "scene": "aigc", "fps": 60,
+			})
+			id, _ := out["task_id"].(string)
+			if w.Code != http.StatusOK || id == "" {
+				t.Fatalf("missing task id, status=%d", w.Code)
+			}
+			rig.app.srv.taskService.PollOnce(t.Context())
+			w, task := gate.do(t, http.MethodGet, pg2026RelayPrefix+"/v1/tasks/"+id, rig.token, nil)
+			if w.Code != http.StatusOK || task["status"] != "succeeded" || !strings.Contains(w.Body.String(), tc.result) {
+				t.Fatalf("expected %s, query=%d status=%v", tc.result, w.Code, task["status"])
 			}
 		})
 	}
@@ -308,6 +434,13 @@ func TestPlayground2026RelayTaskContentPG(t *testing.T) {
 		if uploads.Load() != 1 {
 			t.Fatalf("storage PUT requests: %d", uploads.Load())
 		}
+		t.Run("fallback multipart upload", func(t *testing.T) {
+			w, row := postMultipart(t, f, assets+"/upload", owner,
+				"file", "clip.mp4", "video/mp4", []byte("sample-video"), map[string]string{"media_type": "video"})
+			if w.Code != http.StatusCreated || row["source_type"] != "upload" || row["file_size"] != float64(12) || uploads.Load() != 2 {
+				t.Fatalf("fallback upload: status=%d source=%v size=%v writes=%d", w.Code, row["source_type"], row["file_size"], uploads.Load())
+			}
+		})
 
 		// End-to-end: save a task result, favorite it, and use that same
 		// stored object in both the original workflow and its independent copy.

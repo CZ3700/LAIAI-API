@@ -75,11 +75,24 @@ func TestPlayground2026SplitIngressPG(t *testing.T) {
 	if res.Code != http.StatusOK {
 		t.Fatalf("user catalog = %d", res.Code)
 	}
-	res, _ = gateway.do(t, http.MethodPost, pg2026RelayPrefix+"/v1/video/generations", user, map[string]any{
+	res, accepted := gateway.do(t, http.MethodPost, pg2026RelayPrefix+"/v1/video/generations", user, map[string]any{
 		"model":   "seedance-test",
 		"content": []map[string]any{{"type": "text", "text": "snow"}},
 	})
 	if res.Code != http.StatusAccepted {
 		t.Fatalf("split gateway should admit and queue the video, got %d", res.Code)
+	}
+	id, _ := accepted["id"].(string)
+	if id == "" {
+		t.Fatal("missing id for queued video")
+	}
+	taskPath := pg2026RelayPrefix + "/v1/tasks/" + id
+	res, _ = gateway.do(t, http.MethodDelete, taskPath, user, nil)
+	if res.Code != http.StatusOK {
+		t.Fatalf("cancel queued task: %d", res.Code)
+	}
+	res, task := gateway.do(t, http.MethodGet, taskPath, user, nil)
+	if res.Code != http.StatusOK || task["status"] != "cancelled" {
+		t.Fatalf("after cancel: %d status=%v", res.Code, task["status"])
 	}
 }

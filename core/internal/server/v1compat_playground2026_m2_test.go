@@ -231,6 +231,25 @@ func TestPlayground2026M2SkillsPromptOptimizeAndAdminConfig(t *testing.T) {
 	if wGrant.Code != http.StatusOK {
 		t.Fatalf("upsert space grant = %d", wGrant.Code)
 	}
+	t.Run("admin settings and quota page agree", func(t *testing.T) {
+		const base = "/api/v1/admin/playground-2026/"
+		for _, tc := range []struct{ name, key string }{
+			{"config", "space_grants"},
+			{"space-grants", "data"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				w, out := f.do(t, http.MethodGet, base+tc.name, admTok, nil)
+				rows, _ := out[tc.key].([]any)
+				if w.Code != http.StatusOK || len(rows) != 1 {
+					t.Fatalf("get %s returned %d with %d grants", tc.name, w.Code, len(rows))
+				}
+				grant := rows[0].(map[string]any)
+				if grant["user_id"] != float64(u1.ID) || grant["quota_mb"] != float64(500) {
+					t.Fatal("admin view shows a different grant")
+				}
+			})
+		}
+	})
 	wStats1, st1 := f.do(t, http.MethodGet, "/api/v1/playground-2026/storage-stats", u1Tok, nil)
 	if wStats1.Code != http.StatusOK || int64(st1["quota_bytes"].(float64)) != 500*1024*1024 {
 		t.Fatalf("expected granted quota 500MB for u1, got %d %v", wStats1.Code, st1)

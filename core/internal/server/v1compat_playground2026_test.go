@@ -353,6 +353,77 @@ func TestPlayground2026ConfigAssetsAlbumsConversationsAndIsolation(t *testing.T)
 		t.Fatalf("expected 404 for cross-tenant album delete, got %d", wBAlb.Code)
 	}
 
+	// Now exercise the owner's actions on the same records. A failed
+	// cross-organization request must have left the originals intact.
+	member := func(t *testing.T, method, path string, body any) map[string]any {
+		t.Helper()
+		w, out := f.do(t, method, "/api/v1/playground-2026"+path, tokA, body)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s %s returned %d", method, path, w.Code)
+		}
+		return out
+	}
+	t.Run("preferences and model lock", func(t *testing.T) {
+		member(t, http.MethodPut, "/prefs", map[string]any{"prefs": map[string]bool{"sidebar_collapsed": true}})
+		prefs := member(t, http.MethodGet, "/prefs", nil)["prefs"].(map[string]any)
+		if prefs["sidebar_collapsed"] != true {
+			t.Fatal("sidebar preference did not persist")
+		}
+		const path = "/model-configs/m-seedream-test"
+		member(t, http.MethodPut, path, map[string]any{"param_values": map[string]int{"n": 2}, "is_locked": 1})
+		config := member(t, http.MethodGet, path, nil)
+		if config["is_locked"] != float64(1) || config["param_values"].(map[string]any)["n"] != float64(2) {
+			t.Fatal("locked model parameters did not persist")
+		}
+		member(t, http.MethodDelete, path, nil)
+		reset := member(t, http.MethodGet, path, nil)
+		if reset["is_locked"] != float64(0) || len(reset["param_values"].(map[string]any)) != 0 {
+			t.Fatal("model reset left a saved override")
+		}
+	})
+	t.Run("conversation history", func(t *testing.T) {
+		const title = "Final script"
+		path := "/conversations/" + convID
+		member(t, http.MethodPatch, path, map[string]string{"title": title})
+		history := member(t, http.MethodGet, path, nil)
+		if history["conversation"].(map[string]any)["title"] != title || len(history["messages"].([]any)) != 1 {
+			t.Fatal("rename did not preserve the conversation")
+		}
+		list := member(t, http.MethodGet, "/conversations", nil)["data"].([]any)
+		if len(list) != 1 || list[0].(map[string]any)["title"] != title {
+			t.Fatal("renamed conversation missing from list")
+		}
+		member(t, http.MethodDelete, path, nil)
+		if len(member(t, http.MethodGet, "/conversations", nil)["data"].([]any)) != 0 {
+			t.Fatal("deleted conversation is still listed")
+		}
+	})
+	t.Run("organize then remove", func(t *testing.T) {
+		aid := strconv.FormatUint(albumID, 10)
+		path := "/albums/" + aid
+		member(t, http.MethodPatch, path, map[string]string{"name": "Tide"})
+		list := member(t, http.MethodGet, "/albums", nil)["data"].([]any)
+		found := false
+		for _, item := range list {
+			row := item.(map[string]any)
+			if row["id"] == float64(albumID) && row["name"] == "Tide" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("renamed album missing from list")
+		}
+		member(t, http.MethodDelete, path+"/items/"+strconv.FormatUint(assetID, 10), nil)
+		if member(t, http.MethodGet, "/assets?album_id="+aid, nil)["total"] != float64(0) {
+			t.Fatal("removed item still in album")
+		}
+		member(t, http.MethodDelete, path, nil)
+		deleted := member(t, http.MethodPost, "/assets/batch-delete", map[string][]uint64{"ids": {assetID}})
+		if deleted["deleted"] != float64(1) {
+			t.Fatal("removing an item from an album must not delete the asset")
+		}
+	})
+
 	// 6. Presign quota check rejects oversized file.
 	wPresign, _ := f.do(t, http.MethodPost, "/api/v1/playground-2026/assets/presign", tokA, map[string]any{
 		"file_name":    "huge.mp4",

@@ -280,6 +280,14 @@ func startDocsSmokeUpstream(t *testing.T, seenPaths *[]string, mu *sync.Mutex) *
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tasks/up-mk-1":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"task_id":"up-mk-1","status":"success","result":{"video_url":"https://cdn.example.com/mediakit.mp4","duration":5}}`))
+		case r.Method == http.MethodPost && (r.URL.Path == "/api/v1/tools/enhance-video-fast" || r.URL.Path == "/api/v1/tools/enhance-video-generative"):
+			variant := strings.TrimPrefix(r.URL.Path, "/api/v1/tools/enhance-video-")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"task_id":"up-mk-%s","status":"pending"}`, variant)
+		case r.Method == http.MethodGet && (r.URL.Path == "/api/v1/tasks/up-mk-fast" || r.URL.Path == "/api/v1/tasks/up-mk-generative"):
+			variant := strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/up-mk-")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"task_id":"up-mk-%s","status":"success","result":{"video_url":"https://cdn.example.com/%s-mediakit.mp4","duration":5}}`, variant, variant)
 
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/services/aigc/video-generation/video-synthesis":
 			w.Header().Set("Content-Type", "application/json")

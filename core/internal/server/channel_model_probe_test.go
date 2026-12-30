@@ -725,6 +725,33 @@ func TestChannelProbeAsyncAudioImageAndUsageLogBilling(t *testing.T) {
 	}
 }
 
+func TestTranscriptionRuleSuggestion(t *testing.T) {
+	bills := []pricing.BillingRule{
+		{ID: 1, PID: "78511", BillingType: pricing.BillingTypeRequests, BillingRule: "characters", IsActive: 1},
+		{ID: 2, PID: "79321", BillingType: pricing.BillingTypeRequests, BillingRule: "standard", IsActive: 1},
+	}
+	routes := []forward.ForwardRule{{ID: 3, EID: "12887", IsActive: 1, Category: "音频"}}
+	server := &Server{}
+	for _, tc := range []struct {
+		model string
+		bill  uint64
+	}{
+		{"whisper-1", 2}, {"gpt-4o-mini-transcribe", 2}, {"qwen3-asr-flash", 2}, {"tts-1", 1},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			_, provider, _, category, _ := v1compat.InferModelProviderAndType("", "", tc.model)
+			bID, fID := server.matchRulesForProviderAndType(provider, category, tc.model, "", "", bills, routes)
+			if category != "音频" || bID != tc.bill || fID != 3 {
+				t.Fatalf("category=%q billing=%d forward=%d", category, bID, fID)
+			}
+		})
+	}
+	bID, _ := server.matchRulesForProviderAndType("OpenAI", "音频", "whisper-1", "", "", bills[:1], routes)
+	if bID != 0 {
+		t.Fatal("a speech rule must not be substituted for a missing per-request price")
+	}
+}
+
 func TestSeedAudio15MigrationProbeGatewayAndBackfill(t *testing.T) {
 	f, db, _, _, apiKey := setupStage2Server(t)
 	db.Exec("INSERT OR REPLACE INTO ext_settings (name, value) VALUES ('advanced_custom_allow_private', 'true')")

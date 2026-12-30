@@ -245,6 +245,17 @@ func (s *Server) matchRulesForProviderAndType(
 		}
 
 	case "音频":
+		if v1compat.IsTranscriptionModel(lowerModel) {
+			// Only suggest the site's per-request preset. Missing prices
+			// must not fall through to TTS or the first unrelated rule.
+			for _, rule := range billingRules {
+				if rule.IsActive == 1 && rule.PID == "79321" && rule.BillingType == pricing.BillingTypeRequests && rule.BillingRule == "standard" {
+					bID = rule.ID
+					break
+				}
+			}
+			return bID, findFwd([]string{"12887"}, []string{"OpenAI 兼容原生通道 (语音)"}, "音频", "openai 兼容原生通道")
+		}
 		if strings.Contains(lowerModel, "seed-audio") || lowerRuleHint == "volc_audio_gen" {
 			if isVolcSeedAudio10(lowerModel, lowerURL) && lowerRuleHint != "volc_audio_gen" {
 				bID = cmp.Or(findBillingByPID("77403"), findBillingByPID("78511"), findBillingByType(pricing.BillingTypeDuration))

@@ -253,6 +253,15 @@ func matchesProviderAlias(value, alias string) bool {
 	}
 }
 
+// IsTranscriptionModel identifies recognition models before the generic
+// speech synthesis and chat defaults are applied during catalog import.
+func IsTranscriptionModel(model string) bool {
+	m := strings.ToLower(model)
+	return strings.Contains(m, "whisper") || strings.Contains(m, "transcri") ||
+		strings.Contains(m, "asr") || strings.Contains(m, "语音识别") ||
+		strings.Contains(m, "语音转文字") || strings.Contains(m, "录音转文字") || strings.Contains(m, "语音转写")
+}
+
 func resolveType(rawCategory, billingType, billingRule, model string) typeProfile {
 	combined := strings.ToLower(strings.TrimSpace(rawCategory) + " " + strings.TrimSpace(billingRule) + " " + strings.TrimSpace(model))
 	if strings.Contains(combined, "enhance-video") ||
@@ -304,7 +313,7 @@ func resolveType(rawCategory, billingType, billingRule, model string) typeProfil
 	if strings.Contains(combined, "audio") ||
 		strings.Contains(combined, "speech") ||
 		strings.Contains(combined, "tts") ||
-		strings.Contains(combined, "whisper") ||
+		IsTranscriptionModel(combined) ||
 		strings.Contains(combined, "characters") ||
 		strings.Contains(combined, "seed-audio") ||
 		strings.Contains(combined, "volc_audio_gen") ||

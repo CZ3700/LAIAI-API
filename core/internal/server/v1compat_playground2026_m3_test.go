@@ -72,6 +72,15 @@ func TestPlayground2026M3WorkflowsCRUDAssetsAndIsolation(t *testing.T) {
 		t.Fatalf("patch workflow = %d %v", wPatch.Code, patchOut)
 	}
 
+	t.Run("compatible PUT preserves omitted fields", func(t *testing.T) {
+		path := fmt.Sprintf("/api/v1/playground-2026/workflows/%d", wfID)
+		w, out := f.do(t, http.MethodPut, path, tokA, map[string]string{"description": "Studio"})
+		if w.Code != http.StatusOK || out["description"] != "Studio" || out["name"] != patchOut["name"] ||
+			out["is_pinned"] != patchOut["is_pinned"] || out["canvas_data"] != patchOut["canvas_data"] {
+			t.Fatal("workflow PUT changed the saved canvas, pin or name")
+		}
+	})
+
 	// 4. List with query & pinned filter.
 	wList, listOut := f.do(t, http.MethodGet, "/api/v1/playground-2026/workflows?q=电商&pinned=1", tokA, nil)
 	if wList.Code != http.StatusOK || listOut["total"].(float64) != 1 {

@@ -55,8 +55,18 @@ func selectPath(cfg ForwardConfig, standard, request string) (string, bool) {
 	// Public compatibility aliases use the canonical ingress only when
 	// the rule did not explicitly bind the alias itself.
 	switch request {
+	case "/v1/audio/transcriptions":
+		// The stock OpenAI audio rule declares only an identity mapping
+		// for speech. Never forward a recording to a synthesis endpoint.
+		if standard == "/v1/audio/speech" && (cfg.TargetType == "" || cfg.TargetType == "openai") {
+			for _, p := range pairs {
+				if p.Old == standard && p.New == standard {
+					return request, true
+				}
+			}
+		}
 	case "/v1/images/edits", "/v1/images/variations":
-		if cfg.TargetType == "" || cfg.TargetType == "openai" {
+		if cfg.TargetType == "" || cfg.TargetType == "openai" || (cfg.TargetType == "gpt" && request == "/v1/images/edits") {
 			for _, p := range pairs {
 				if p.Old == "/v1/images/generations" && strings.HasSuffix(p.New, "/images/generations") {
 					return strings.TrimSuffix(p.New, "/images/generations") + strings.TrimPrefix(request, "/v1"), true
@@ -104,6 +114,11 @@ func selectPath(cfg ForwardConfig, standard, request string) (string, bool) {
 		if len(pairs) == 0 {
 			return standard, true
 		}
+	}
+	// Studio separates generation from TTS. Older audio presets only
+	// bind the speech route. Keep explicit generation mappings above.
+	if request == "/v1/audio/generations" && standard == "/v1/audio/speech" {
+		return selectPath(cfg, standard, standard)
 	}
 	if PathMatches(request, standard) {
 		if len(pairs) == 1 && pairs[0].Old == "" && pairs[0].New != "" {
