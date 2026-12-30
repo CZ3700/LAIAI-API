@@ -392,6 +392,13 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 		if !supportedTranscription(ch, key.OrgID, actual, suffix, format) {
 			return &relayInputError{message: "unsupported audio response_format for this model"}
 		}
+		// Audio files have no input character count. Check each channel's
+		// effective price before priority selection, including retries.
+		_, rule := r.resolveBillingRuleForChannel(ch, model)
+		speechRate := rule != nil && rule.BillingRule == "characters" && rule.FixedRate.IsPositive()
+		if speechRate {
+			return &relayInputError{message: "pricing unavailable: transcription cannot use a speech character rate"}
+		}
 		return nil
 	}
 	view := r.pinMode(c, key, finish, modeDemand{model: model, mode: hoMode, check: check})
@@ -414,12 +421,6 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	if bRule != nil {
 		timeMult = pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
 		inv.BillingRulePID = bRule.PID
-		// Recognition receives a file, so a nonzero TTS rate would always
-		// see zero input characters. Reject before a hold or upstream call.
-		if bRule.BillingRule == "characters" && bRule.FixedRate.IsPositive() {
-			relayErr(c, http.StatusBadRequest, "pricing unavailable: transcription cannot use a speech character rate")
-			return
-		}
 		cost, _ = computeAudioRuleCost(binding, bRule, 0, groupRatio, timeMult)
 	} else {
 		var perr error

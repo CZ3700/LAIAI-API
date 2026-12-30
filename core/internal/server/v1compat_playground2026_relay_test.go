@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/laiai/laiai-next/core/internal/forward"
+	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/laiai/laiai-next/core/internal/server/v1compat"
 )
@@ -128,6 +129,31 @@ func TestPlayground2026SchemeRelayPG(t *testing.T) {
 			t.Fatalf("create channel for %s = %d", tc.model, w.Code)
 		}
 	}
+	// The most preferred channel overrides a valid ASR price with a TTS
+	// rate. It must never receive recordings, even on a retry.
+	var invalidCalls atomic.Int32
+	invalid := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		invalidCalls.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer invalid.Close()
+	speechChannel := addVendorTarget(
+		t,
+		rig,
+		"only-speech",
+		"openai",
+		invalid.URL,
+		"whisper-1",
+		10000,
+	)
+	mediaSQL(
+		t,
+		rig.db,
+		`INSERT INTO channel_models(channel_id, model, billing_rule_id)
+			SELECT ?, 'whisper-1', id FROM billing_rules WHERE pid='78511'
+			ON CONFLICT(channel_id, model) DO UPDATE SET billing_rule_id=excluded.billing_rule_id`,
+		speechChannel,
+	)
 	gate := mediaServer(t, rig.peer, "gateway")
 	if err := gate.srv.warmCaches(t.Context(), func() {}); err != nil {
 		t.Fatal(err)
@@ -190,8 +216,17 @@ func TestPlayground2026SchemeRelayPG(t *testing.T) {
 	t.Run("transcription", func(t *testing.T) {
 		w, out := postMultipart(t, gate, pg2026RelayPrefix+"/v1/audio/transcriptions", rig.token,
 			"file", "clip.mp3", "audio/mpeg", fixtureMP3(), map[string]string{"model": "whisper-1"})
-		if w.Code != http.StatusOK || out["text"] != "smoke transcription ok" {
-			t.Fatalf("missing transcription, status=%d", w.Code)
+		transcribed := w.Code == http.StatusOK && out["text"] == "smoke transcription ok"
+		if !transcribed || invalidCalls.Load() != 0 {
+			t.Fatalf("transcription status=%d calls to mispriced channel=%d", w.Code, invalidCalls.Load())
+		}
+		var exact bool
+		err := rig.peer.Raw(`SELECT count(*)=1 AND count(j.id)=1 AND bool_and(h.status=? AND h.amount=0.1
+			AND h.captured_amount=h.amount AND j.delta=-h.amount)
+			FROM ledger_holds h LEFT JOIN ledger_journal j ON j.hold_id=h.id AND j.kind=?
+			WHERE h.ref_type='usage' AND h.ref_id='whisper-1'`, ledger.HoldCaptured, ledger.KindCapture).Scan(&exact).Error
+		if err != nil || !exact {
+			t.Fatalf("expected one capture at the per-request rate, err=%v", err)
 		}
 	})
 	t.Run("no transcription against a character rate", func(t *testing.T) {
@@ -201,9 +236,16 @@ func TestPlayground2026SchemeRelayPG(t *testing.T) {
 		w, _ := postMultipart(t, gate, pg2026RelayPrefix+"/v1/audio/transcriptions", rig.token,
 			"file", "clip.mp3", "audio/mpeg", fixtureMP3(), map[string]string{"model": "whisper-misconfigured"})
 		mu.Lock()
-		defer mu.Unlock()
-		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "pricing unavailable") || len(paths) != before {
-			t.Fatalf("expected rejection before upstream, status=%d upstream calls=%d", w.Code, len(paths)-before)
+		calls := len(paths) - before
+		mu.Unlock()
+		rejected := w.Code == http.StatusBadRequest && strings.Contains(w.Body.String(), "pricing unavailable")
+		if !rejected || calls != 0 {
+			t.Fatalf("expected rejection before upstream, status=%d upstream calls=%d", w.Code, calls)
+		}
+		var holds int64
+		err := rig.peer.Model(&ledger.Hold{}).Where("ref_id = ?", "whisper-misconfigured").Count(&holds).Error
+		if err != nil || holds != 0 {
+			t.Fatalf("unexpected hold for unpriced audio, holds=%d err=%v", holds, err)
 		}
 	})
 	// All three paths can return a task ID even if the submit fails later.
