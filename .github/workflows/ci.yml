@@ -308,7 +308,7 @@ jobs:
           set -eu
           root="$PWD/scripts/relay-conformance/upgrade"
           # The service has the real migrations. Both production probes are read-only.
-          docker exec -i "$PG_SERVICE" psql -X -qAt -w -U laiai -d laiai_ci -v expected=27 -f - < "$root/pg-layout.sql"
+          docker exec -i "$PG_SERVICE" psql -X -qAt -w -U laiai -d laiai_ci -v expected=28 -f - < "$root/pg-layout.sql"
           docker exec -i "$PG_SERVICE" psql -X -qAt -w -U laiai -d laiai_ci -f - < "$root/pg-drain.sql"
           # Keep negative fixtures on a fresh, socket-only cluster without service data.
           docker run --rm --pull=never --network none --user postgres --read-only --cap-drop ALL \

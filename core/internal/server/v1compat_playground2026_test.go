@@ -139,8 +139,8 @@ func setupPG2026Tables(t *testing.T, db *gorm.DB) {
 	if err := db.Exec(pg2026TestSchema).Error; err != nil {
 		t.Fatalf("pg2026 test schema: %v", err)
 	}
-	if err := db.AutoMigrate(&pricing.ModelRuleBinding{}, &pricing.BillingRule{}, &ModelClassificationRow{}); err != nil {
-		t.Fatalf("pg2026 automigrate: %v", err)
+	if err := db.Exec(rulesAdminTestSchema).Error; err != nil {
+		t.Fatalf("pg2026 rules schema: %v", err)
 	}
 }
 
