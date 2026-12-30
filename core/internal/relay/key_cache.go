@@ -20,6 +20,9 @@ import (
 // VerifyAPIKey validates rawKey with a short-TTL auth identity cache (KindAPIKey).
 // Expiration is re-checked on every hit and invalidated on any token/org/user write.
 func (r *Relay) VerifyAPIKey(ctx context.Context, rawKey string) (*identity.APIKey, error) {
+	if k, ok := identity.PreVerifiedAPIKeyFromContext(ctx); ok && k != nil {
+		return k, nil
+	}
 	if r == nil || r.DB == nil {
 		return nil, identity.ErrKeyInvalid
 	}

@@ -16,6 +16,7 @@ const PortalContact = lazy(() => import('./pages/Portal/PortalContact'));
 const ModelMarketplace = lazy(() => import('./pages/Plugins/ModelMarketplace/ModelMarketplace'));
 const RelayAPI = lazy(() => import('./pages/Plugins/DocsApi/RelayAPI'));
 const DocsManager = lazy(() => import('./pages/Plugins/DocsApi/DocsManager'));
+const Playground2026Shell = lazy(() => import('./pages/Plugins/Playground2026/Playground2026Shell'));
 
 // Shared & User Console Pages
 const Dashboard = lazy(() => import('./pages/Dashboard/Dashboard'));
@@ -40,6 +41,7 @@ const RechargeRecords = lazy(() => import('./pages/Finance/RechargeRecords'));
 const OrderDetails = lazy(() => import('./pages/Finance/OrderDetails'));
 const FinanceDataAnalysis = lazy(() => import('./pages/Finance/FinanceDataAnalysis'));
 const Settings = lazy(() => import('./pages/Admin/Settings'));
+const PlaygroundConfigPage = lazy(() => import('./pages/Admin/PlaygroundConfigPage'));
 const PaymentSettings = lazy(() => import('./pages/Admin/PaymentSettings'));
 const MessageNotification = lazy(() => import('./pages/Admin/MessageNotification'));
 const OAuthSettings = lazy(() => import('./pages/Admin/OAuthSettings'));
@@ -117,6 +119,45 @@ const App: React.FC = () => {
         <Route path="/console" element={<Navigate to="/dashboard" replace />} />
         <Route path="/console/*" element={<Navigate to="/dashboard" replace />} />
 
+        {/* 创作中心 2026 统一路由组（共享常驻外壳，切换子模块不卸载不闪屏） */}
+        <Route
+          path="/playground-2026"
+          element={
+            <RequireAuth adminPath={adminPath}>
+              <Playground2026Shell />
+            </RequireAuth>
+          }
+        >
+          <Route index element={<Navigate to="/playground-2026/home" replace />} />
+          <Route path="images/generate" element={<Navigate to="/playground-2026/images" replace />} />
+          <Route path="generate-image" element={<Navigate to="/playground-2026/images" replace />} />
+          <Route path="videos/generate" element={<Navigate to="/playground-2026/videos" replace />} />
+          <Route path="generate-video" element={<Navigate to="/playground-2026/videos" replace />} />
+          <Route path="audio" element={<Navigate to="/playground-2026/audios" replace />} />
+          <Route path="audios/generate" element={<Navigate to="/playground-2026/audios" replace />} />
+          <Route path="assets/uploads" element={<Navigate to="/playground-2026/assets/all" replace />} />
+          <Route path="resources/works" element={<Navigate to="/playground-2026/assets/works" replace />} />
+          <Route path="resources/uploads" element={<Navigate to="/playground-2026/assets/all" replace />} />
+          <Route path="resources/favorites" element={<Navigate to="/playground-2026/assets/favorites" replace />} />
+          <Route path="works" element={<Navigate to="/playground-2026/assets/works" replace />} />
+          <Route path="works/favorites" element={<Navigate to="/playground-2026/assets/favorites" replace />} />
+          <Route path="home" element={null} />
+          <Route path="images" element={null} />
+          <Route path="videos" element={null} />
+          <Route path="video-enhance" element={null} />
+          <Route path="audios" element={null} />
+          <Route path="chats" element={null} />
+          <Route path="chats/:conversationId" element={null} />
+          <Route path="skills" element={null} />
+          <Route path="skills/:skillId" element={null} />
+          <Route path="workflows" element={null} />
+          <Route path="workflows/:workflowId" element={null} />
+          <Route path="assets/all" element={null} />
+          <Route path="assets/works" element={null} />
+          <Route path="assets/favorites" element={null} />
+          <Route path="assets/albums/:albumId" element={null} />
+        </Route>
+
         <Route element={<RequireAuth adminPath={adminPath}><DashboardLayout mode="user" /></RequireAuth>}>
           <Route path="/dashboard" element={<Dashboard />} />
           <Route path="/dashboard/model-distribution" element={<ModelDistribution30dPage />} />
@@ -185,6 +226,7 @@ const App: React.FC = () => {
             <Route path={`/${adminPath}/finance/analysis`} element={<FinanceDataAnalysis />} />
 
             <Route path={`/${adminPath}/settings`} element={<Settings />} />
+            <Route path={`/${adminPath}/playground-config`} element={<PlaygroundConfigPage />} />
             <Route path={`/${adminPath}/payment-settings`} element={<PaymentSettings />} />
             <Route path={`/${adminPath}/message-notification`} element={<MessageNotification />} />
             <Route path={`/${adminPath}/oauth-settings`} element={<OAuthSettings />} />

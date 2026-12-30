@@ -1,5 +1,5 @@
--- An inventory of two known layouts, not a migration or cutover command.
--- Run with psql -X -v expected=11 or -v expected=27 in the public schema.
+-- An inventory of known layouts, not a migration or cutover command.
+-- Run with psql -X -v expected=11, -v expected=27, or -v expected=28 in the public schema.
 -- Only the migration history and catalog metadata are read.
 \set ON_ERROR_STOP on
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
@@ -39,7 +39,8 @@ WITH versions AS (
         '0024_scoped_route_revision_pg',
         '0025_task_step_trace_pg',
         '0026_adapter_account_pg',
-        '0027_key_usage_checkpoints_pg'
+        '0027_key_usage_checkpoints_pg',
+        '0028_playground_2026_pg'
     ]::text[] AS manifest, :'expected'::integer AS n
 ), relations AS (
     SELECT c.relname, c.oid, c.relkind
@@ -77,11 +78,13 @@ WITH versions AS (
 ), checks AS (
     SELECT current_setting('transaction_read_only') = 'on' AS read_only,
            current_setting('server_version_num')::integer / 10000 = 16 AS pg16,
-           n IN (11,27) AND applied=manifest[1:n] AS history_ok,
+           n IN (11,27,28) AND applied=manifest[1:n] AS history_ok,
            common_ok AND CASE n
             WHEN 11 THEN legacy_tables=2 AND head_names=0 AND NOT has_uid AND
                 daily_pk=ARRAY['stat_date','org_id','model'] AND daily_dims IS NULL
             WHEN 27 THEN legacy_names=0 AND head_tables=17 AND has_partitions AND has_uid AND
+                daily_pk=ARRAY['id'] AND daily_dims=ARRAY['stat_date','org_id','user_id','model','api_key_id','channel_id','action_type']
+            WHEN 28 THEN legacy_names=0 AND head_tables=17 AND has_partitions AND has_uid AND
                 daily_pk=ARRAY['id'] AND daily_dims=ARRAY['stat_date','org_id','user_id','model','api_key_id','channel_id','action_type']
             ELSE false
            END AS tables_ok

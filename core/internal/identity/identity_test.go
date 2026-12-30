@@ -89,6 +89,7 @@ CREATE TABLE api_keys (
     rps_limit INTEGER NOT NULL DEFAULT 0, rpm_limit INTEGER NOT NULL DEFAULT 0, tpm_limit INTEGER NOT NULL DEFAULT 0, route_policy TEXT NOT NULL DEFAULT '',
     group_name TEXT NOT NULL DEFAULT '',
     high_availability INTEGER NOT NULL DEFAULT 1,
+    only_playground_2026 INTEGER NOT NULL DEFAULT 0,
     last_used_at DATETIME,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP

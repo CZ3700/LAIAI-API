@@ -1,4 +1,4 @@
--- Run pg-layout.sql for 27 first. A quiet sample is not a write barrier.
+-- Run pg-layout.sql for 27 or 28 first. A quiet sample is not a write barrier.
 -- psql -X -qAt -w -f pg-drain.sql, using the primary and an unfiltered reader.
 \set ON_ERROR_STOP on
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
@@ -13,7 +13,8 @@ SELECT 1 AS expected_current
 WHERE current_setting('transaction_read_only')='on'
   AND current_setting('server_version_num')::int/10000=16
   AND NOT pg_is_in_recovery()
-  AND (SELECT count(*)=27 AND max(version COLLATE "C")='0027_key_usage_checkpoints_pg'
+  AND (SELECT (count(*)=27 AND max(version COLLATE "C")='0027_key_usage_checkpoints_pg')
+           OR (count(*)=28 AND max(version COLLATE "C")='0028_playground_2026_pg')
        FROM public.schema_migrations)
   AND (SELECT count(*)=9 AND bool_and(c.relkind='r' AND NOT c.relispartition
                                       AND NOT row_security_active(c.oid))
