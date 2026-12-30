@@ -52,6 +52,14 @@ WITH versions AS (
         'route_revisions','task_runs','task_steps','task_events','task_artifacts','task_invocation_receipts',
         'adapter_versions','adapter_bindings','relay_response_jobs','relay_response_references','key_usage_checkpoints'
     )
+), studio AS (
+    SELECT relkind FROM relations WHERE relname IN (
+        'playground_2026_assets','playground_2026_albums','playground_2026_album_items',
+        'playground_2026_conversations','playground_2026_conversation_messages',
+        'playground_2026_user_prefs','playground_2026_user_model_configs','playground_2026_space_grants',
+        'playground_2026_skill_categories','playground_2026_skills',
+        'playground_2026_workflows','playground_2026_workflow_assets'
+    )
 ), shape AS (
     SELECT
         (SELECT count(*) FROM relations WHERE relname IN
@@ -60,6 +68,11 @@ WITH versions AS (
         (SELECT count(*) FROM relations WHERE relname IN ('invocations','invocations_archive') AND relkind = 'r') AS legacy_tables,
         (SELECT count(*) FROM relations WHERE relname IN ('invocations','invocations_archive')) AS legacy_names,
         (SELECT count(*) FROM added WHERE relkind='r') AS head_tables,
+        (SELECT count(*) FROM studio WHERE relkind='r') = 12 AND
+            EXISTS(SELECT 1 FROM pg_attribute a JOIN relations r ON a.attrelid=r.oid
+                   WHERE r.relname='api_keys' AND a.attname='only_playground_2026'
+                     AND NOT a.attisdropped AND a.atttypid='int2'::regtype
+                     AND a.attnotnull AND a.atthasdef) AS studio_ok,
         (SELECT count(*) FROM added) + (SELECT count(*) FROM relations WHERE relname='invocation_attempts') AS head_names,
         EXISTS(SELECT 1 FROM relations WHERE relname='invocation_attempts' AND relkind='p') AS has_partitions,
         (SELECT array_agg(a.attname::text ORDER BY k.pos)
@@ -79,12 +92,10 @@ WITH versions AS (
     SELECT current_setting('transaction_read_only') = 'on' AS read_only,
            current_setting('server_version_num')::integer / 10000 = 16 AS pg16,
            n IN (11,27,28) AND applied=manifest[1:n] AS history_ok,
-           common_ok AND CASE n
-            WHEN 11 THEN legacy_tables=2 AND head_names=0 AND NOT has_uid AND
+           common_ok AND (n <> 28 OR studio_ok) AND CASE
+            WHEN n = 11 THEN legacy_tables=2 AND head_names=0 AND NOT has_uid AND
                 daily_pk=ARRAY['stat_date','org_id','model'] AND daily_dims IS NULL
-            WHEN 27 THEN legacy_names=0 AND head_tables=17 AND has_partitions AND has_uid AND
-                daily_pk=ARRAY['id'] AND daily_dims=ARRAY['stat_date','org_id','user_id','model','api_key_id','channel_id','action_type']
-            WHEN 28 THEN legacy_names=0 AND head_tables=17 AND has_partitions AND has_uid AND
+            WHEN n IN (27,28) THEN legacy_names=0 AND head_tables=17 AND has_partitions AND has_uid AND
                 daily_pk=ARRAY['id'] AND daily_dims=ARRAY['stat_date','org_id','user_id','model','api_key_id','channel_id','action_type']
             ELSE false
            END AS tables_ok

@@ -50,7 +50,7 @@ timed() {
 }
 
 # Use unmodified SQL files, with separate directories for the staged run.
-for n in 11 13 14; do
+for n in 11 13 14 27; do
     mkdir "$work/m$n"
     head -n "$n" "$migrations/versions.txt" >"$work/manifest"
     while IFS= read -r name; do
@@ -95,15 +95,15 @@ same() {
     cmp "$work/$1.sql" "$work/$2.sql"
     cmp "$work/$1.rows" "$work/$2.rows"
 }
-verify_head() {
-    layout 27
+verify_version() {
+    layout "$1"
     db -v scale="$scale" -f "$dir/volume-check.sql"
     db -f "$work/original-columns.sql" >"$work/$database.legacy"
     cmp "$work/legacy.rows" "$work/$database.legacy"
     tag=repeat
-    migrate "$migrations"
+    migrate "$2"
     [ "$(cat "$work/migrate.out")" = 'up to date' ]
-    echo "verified=$database five_legacy_tables=unchanged repeat=0"
+    echo "verified=$database version=$1 five_legacy_tables=unchanged repeat=0"
 }
 
 # Record both 0014 executions using only the seven named index statements
@@ -145,20 +145,25 @@ database=volume_source
 apply part13 "$work/m13" 2 13
 apply part14 "$work/m14" 1 14
 index_times part14
-apply part27 "$migrations" 13 27
-verify_head
+apply part27 "$work/m27" 13 27
+verify_version 27 "$work/m27"
+apply part28 "$migrations" 1 28
+verify_version 28 "$migrations"
 
 database=volume_clone
-apply once27 "$migrations" 16 27
-index_times once27
-verify_head
+apply once28 "$migrations" 17 28
+index_times once28
+verify_version 28 "$migrations"
+# Exercise a nonempty studio table as well as the built-in seeds on restore.
+db -c "INSERT INTO playground_2026_user_prefs (user_id, prefs_json)
+       SELECT min(id), '{\"favorites\":[]}' FROM users"
 snapshot head
-timed dump27 dump new
+timed dump28 dump new
 database=volume_recovered
-timed restore27 restore new
+timed restore28 restore new
 snapshot recovered
 same head recovered
-verify_head
+verify_version 28 "$migrations"
 
 # Destructive controls run only in the throwaway third database, after
 # matching both transfers. Check that only the intended row/sequence differs.
@@ -172,13 +177,23 @@ changed() {
       END {if (different != 1) exit 1}' "$work/head.rows" "$work/changed.rows"
 }
 [ "$database" = volume_recovered ]
-code=0
-db -v expected=11 -f "$dir/pg-layout.sql" >/dev/null 2>&1 || code=$?
-[ "$code" = 3 ]
+reject_layout() {
+    code=0
+    db -v expected="$1" -f "$dir/pg-layout.sql" >/dev/null 2>&1 || code=$?
+    [ "$code" = 3 ]
+}
+reject_layout 11
+db -c 'ALTER TABLE playground_2026_workflow_assets RENAME TO missing_links'
+reject_layout 28
+db -c 'ALTER TABLE missing_links RENAME TO playground_2026_workflow_assets'
+db -c 'ALTER TABLE api_keys RENAME only_playground_2026 TO missing_marker'
+reject_layout 28
+db -c 'ALTER TABLE api_keys RENAME missing_marker TO only_playground_2026'
+layout 28
 db -c "UPDATE invocation_contents SET response_content = 'changed' WHERE invocation_id = 100"
 changed rel:invocation_contents
 db -c "UPDATE invocation_contents SET response_content = 'output-100' WHERE invocation_id = 100"
 db -c "SELECT nextval(pg_get_serial_sequence('users', 'id'))" >/dev/null
 changed seq:users_id_seq
-echo "dump11_bytes=$(wc -c <"$work/old.dump") dump27_bytes=$(wc -c <"$work/new.dump")"
-echo "PASS scale=$scale backups=2 restores=2 heads=3 controls=3"
+echo "dump11_bytes=$(wc -c <"$work/old.dump") dump28_bytes=$(wc -c <"$work/new.dump")"
+echo "PASS scale=$scale backups=2 restores=2 heads=3 controls=5"

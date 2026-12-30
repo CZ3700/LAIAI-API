@@ -507,7 +507,7 @@ jobs:
                 migrations/*|core/internal/migrate/*|core/cmd/migrate/*|core/cmd/schema-doctor/*)
                   RUN_SMOKE=1
                   ;;
-                scripts/relay-conformance/upgrade/*)
+                scripts/relay-conformance/upgrade/*|infra/backup-verify.sh)
                   RUN_SMOKE=1
                   RUN_UPGRADE_FIXTURES=1
                   ;;
@@ -568,8 +568,8 @@ jobs:
             --mount "type=bind,source=$root,target=/cases,readonly" \
             --entrypoint /bin/sh postgres:16-alpine /cases/test-pg-drain.sh
 
-      - name: Exercise the 0011 to 0027 upgrade and recover both snapshots
-        if: steps.detect.outputs.run_kernel_pg == 'true'
+      - name: Exercise direct and staged upgrades from 0011 through 0028 and recover both snapshots
+        if: steps.detect.outputs.run_kernel_pg == 'true' || steps.detect.outputs.run_upgrade_fixtures == 'true'
         timeout-minutes: 8
         run: |
           set -eu
